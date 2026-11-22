@@ -47,5 +47,6 @@
 23-fill.henosis 9 3
 24-alias.henosis 8 4
 25-slist.henosis 6 5
+26-maps-null.henosis 6 6
 main.henosis 0 4
 math.henosis 4 0

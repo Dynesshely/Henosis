@@ -1,0 +1,12 @@
+// intent: 映射的缺失值与 ?? 的区分
+// shows: get 命中 0 与缺失是两回事，?? 只对缺失生效
+let m = {
+    "a": 0
+    "b": 7
+}
+print(m.length)
+print(m.keys().sorted())
+print(m.get("a") ?? 99)
+print(m.get("b") ?? 99)
+print(m.get("missing") ?? 99)
+print(m.get("missing") ?? 0)
