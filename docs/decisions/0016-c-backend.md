@@ -40,7 +40,8 @@
 | `record` | 做（C struct + 专用打印函数） |
 | `List`（整数元素）+ `for i, x in xs` | 做（静态数组 + 结构体） |
 | 字符串插值 | 做（拆成字面段与表达式段逐段输出） |
-| `class` / `Result` / lambda / 浮点列表 | 不做（后端遇到直接报错） |
+| `Result<T, E>` + `?` 传播 + `Ok(v)`/`Err(e)` 模式 | 做（hi_result 结构体） |
+| `class` / lambda / 浮点列表 | 不做（后端遇到直接报错） |
 
 **遇到不支持的构造必须报错退出，不得生成错误的 C。**
 
@@ -59,8 +60,8 @@
 
 | 项 | 结果 |
 |---|---|
-| 可编译用例 | 7 / 20（hello、fib、sum、countdown、**enumerate**、switch、records） |
-| 输出一致性 | **7 / 7 逐字节一致** |
+| 可编译用例 | 8 / 20（hello、fib、sum、countdown、enumerate、switch、records、**result**） |
+| 输出一致性 | **8 / 8 逐字节一致** |
 | 编译耗时 | 单文件 < 1s（clang -O2） |
 
 两个测试守住这条线：`compiled_output_matches_interpreter`（一致性）与 `cbackend_coverage_baseline`（覆盖率不得下降）。
