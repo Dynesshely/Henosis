@@ -32,6 +32,11 @@ pub struct Diagnostic {
 }
 
 pub fn lint(src: &str) -> Vec<Diagnostic> {
+    lint_with_path(src, None)
+}
+
+/// 带文件路径的检查：额外解析 import（需要项目位置）。
+pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnostic> {
     let parsed = parse(src);
     let mut out = Vec::new();
 
@@ -82,6 +87,32 @@ pub fn lint(src: &str) -> Vec<Diagnostic> {
         });
     }
 
+    // 3.5 模块解析：import 的目标必须存在
+    if let Some(path) = path {
+        let resolver = crate::modules::Resolver::new(path.parent().unwrap_or(std::path::Path::new(".")));
+        for node in &parsed.root.children {
+            if node.kind != NodeKind::Import {
+                continue;
+            }
+            let Some(module) = crate::modules::module_path_of(node) else {
+                continue;
+            };
+            if let Err(error) = resolver.resolve(path, &module) {
+                let byte = parsed.tokens.get(node.start).map(|t| t.start).unwrap_or(0);
+                // 标准库尚未提供时按警告处理：语法合法，缺的是实现
+                let std_module = module.starts_with("@std/") || module.starts_with("@extra/");
+                out.push(Diagnostic {
+                    line: line_of(src, byte),
+                    column: column_of(src, byte),
+                    length: 6,
+                    severity: if std_module { Severity::Warning } else { Severity::Error },
+                    code: "module-not-found",
+                    message: error,
+                });
+            }
+        }
+    }
+
     // 4. 命名约定：类型声明用 PascalCase
     for node in &parsed.root.children {
         if matches!(
@@ -108,8 +139,26 @@ pub fn lint(src: &str) -> Vec<Diagnostic> {
 
     // 5. 未使用的绑定（近似：名字从未出现在任何解析结果里）
     let resolution = resolve(&parsed.root, &table);
-    let used: std::collections::HashSet<&str> =
-        resolution.resolved.iter().map(|r| r.name.as_str()).collect();
+    let mut used: std::collections::HashSet<String> =
+        resolution.resolved.iter().map(|r| r.name.clone()).collect();
+    // 字符串插值里的名字不会被解析成 Name 节点，这里补上
+    for token in &parsed.tokens {
+        let slice = &src[token.start.min(src.len())..token.end.min(src.len())];
+        if !slice.starts_with('"') {
+            continue;
+        }
+        let mut rest = slice;
+        while let Some(open) = rest.find('{') {
+            let Some(close) = rest[open..].find('}') else { break };
+            let inner = &rest[open + 1..open + close];
+            for part in inner.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+                if !part.is_empty() && part.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+                    used.insert(part.to_string());
+                }
+            }
+            rest = &rest[open + close + 1..];
+        }
+    }
     fn collect_decls<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
         if node.kind == NodeKind::Decl {
             out.push(node);

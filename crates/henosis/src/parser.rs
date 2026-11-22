@@ -837,6 +837,23 @@ impl<'a> Parser<'a> {
         }
         let mut node = self.node(NodeKind::Import, start);
         node.children = children;
+        // 记录模块路径，供模块解析与诊断使用
+        let begin = self.tokens.get(start).map(|t| t.start).unwrap_or(0);
+        let finish = self
+            .tokens
+            .get(self.pos.saturating_sub(1))
+            .map(|t| t.end)
+            .unwrap_or(begin)
+            .min(self.src.len());
+        let raw = self.src[begin..finish].to_string();
+        let rest = raw.strip_prefix("import").unwrap_or(&raw).trim();
+        let path = match rest.find(" from ") {
+            Some(index) => rest[index + 6..].trim().to_string(),
+            None => rest.split(" as ").next().unwrap_or(rest).trim().to_string(),
+        };
+        if !path.is_empty() {
+            node.text = Some(path);
+        }
         node
     }
 

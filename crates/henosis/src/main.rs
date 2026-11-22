@@ -36,6 +36,7 @@ fn main() -> ExitCode {
         "lint" => run_lint(&args[1..]),
         "lsp" => run_lsp(&args[1..]),
         "cst" => run_cst(&args[1..]),
+        "modules" => run_modules(&args[1..]),
         "--version" | "-V" | "version" => {
             println!("henosis {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -82,7 +83,11 @@ fn run_format(args: &[String]) -> ExitCode {
             eprintln!("读取标准输入失败");
             return ExitCode::from(2);
         }
-        let prepared = if reindent { henosis::fmt::reindent(&input) } else { input };
+        let prepared = if reindent {
+            henosis::fmt::normalize_spacing(&henosis::fmt::reindent(&input))
+        } else {
+            input
+        };
         print!("{}", format_source(&prepared));
         return ExitCode::SUCCESS;
     }
@@ -210,6 +215,39 @@ fn run_resolve(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn run_modules(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("用法: henosis modules <文件>");
+        return ExitCode::from(2);
+    };
+    let path = std::path::PathBuf::from(path);
+    let src = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("读取失败: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let parsed = henosis::parser::parse(&src);
+    let resolver = henosis::modules::Resolver::new(path.parent().unwrap_or(Path::new(".")));
+    println!("lib 根: {}", resolver.lib_root.display());
+    let mut failed = 0usize;
+    for module in henosis::modules::imports_of(&parsed.root) {
+        match resolver.resolve(&path, &module) {
+            Ok(found) => println!("  {module} -> {}", found.display()),
+            Err(error) => {
+                println!("  {module} -> ERROR: {error}");
+                failed += 1;
+            }
+        }
+    }
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
 fn run_cst(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!("用法: henosis cst <文件>");
@@ -295,7 +333,7 @@ fn run_lint(args: &[String]) -> ExitCode {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        for d in henosis::lint::lint(&src) {
+        for d in henosis::lint::lint_with_path(&src, Some(file)) {
             total += 1;
             if d.severity == henosis::lint::Severity::Error {
                 errors += 1;
