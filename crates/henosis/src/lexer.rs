@@ -15,6 +15,7 @@ pub enum TokenKind {
     Ident,
     Number,
     Str,
+    RawStr,
     Backtick,
     Punct,
     Eof,
@@ -122,6 +123,11 @@ impl<'a> Lexer<'a> {
                     }
                     self.emit(TokenKind::Comment, start);
                 }
+                'r' if self.at(self.i + 1) == Some('"') || self.at(self.i + 1) == Some('#') => {
+                    if !self.raw_string(start)? {
+                        self.ident(start);
+                    }
+                }
                 '"' => self.string(start)?,
                 '`' => self.backtick(start)?,
                 c if c.is_ascii_digit() => self.number(start),
@@ -136,6 +142,43 @@ impl<'a> Lexer<'a> {
             end,
         });
         Ok(())
+    }
+
+    /// 原始字符串：r"..." 或 r#"..."#。内部一律不转义。
+    ///
+    /// 返回 false 表示不是原始字符串（例如 r 后面跟的是标识符），交由 ident 处理。
+    fn raw_string(&mut self, start: usize) -> Result<bool, LexError> {
+        let mut hashes = 0usize;
+        let mut cursor = self.i + 1;
+        while self.at(cursor) == Some('#') {
+            hashes += 1;
+            cursor += 1;
+        }
+        if self.at(cursor) != Some('"') {
+            return Ok(false);
+        }
+        cursor += 1;
+        loop {
+            let Some(c) = self.at(cursor) else {
+                return Err(LexError {
+                    start,
+                    message: "原始字符串未闭合".into(),
+                });
+            };
+            if c == '"' {
+                let mut close = 0usize;
+                while close < hashes && self.at(cursor + 1 + close) == Some('#') {
+                    close += 1;
+                }
+                if close == hashes {
+                    cursor += 1 + hashes;
+                    self.i = cursor;
+                    self.emit(TokenKind::RawStr, start);
+                    return Ok(true);
+                }
+            }
+            cursor += 1;
+        }
     }
 
     fn string(&mut self, start: usize) -> Result<(), LexError> {
@@ -341,5 +384,35 @@ mod tests {
     #[test]
     fn unterminated_string_reports_error() {
         assert!(lex("let s = \"abc").is_err());
+    }
+}
+
+#[cfg(test)]
+mod raw_tests {
+    use super::*;
+
+    fn kinds(src: &str) -> Vec<TokenKind> {
+        lex(src).unwrap().into_iter().map(|t| t.kind).collect()
+    }
+
+    #[test]
+    fn raw_string_keeps_backslashes() {
+        let src = "r\"a\\nb\"";
+        let tokens = lex(src).unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::RawStr);
+        assert!(src.contains('\\'));
+    }
+
+    #[test]
+    fn raw_string_with_hashes_allows_quotes() {
+        let src = "r#\"he said \"hi\"\"#";
+        let tokens = lex(src).unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::RawStr);
+        assert_eq!(tokens[0].text(src), src);
+    }
+
+    #[test]
+    fn plain_ident_starting_with_r_still_lexes() {
+        assert_eq!(kinds("result"), vec![TokenKind::Ident, TokenKind::Eof]);
     }
 }

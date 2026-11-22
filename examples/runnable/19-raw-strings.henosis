@@ -1,0 +1,14 @@
+// intent: 原始字符串（不转义、不插值）
+// shows: r"..." 与 r#"..."# 处理 JSON 与正则
+let json = r#"{"name": "ada", "age": 36}"#
+print(json)
+print(Json.parse(json))
+
+let pattern = r"\d+"
+switch Regex.compile(pattern) {
+    Ok(re) => print(re.findAll("a1 b22"))
+    Err(e) => print("bad")
+}
+
+let braces = r"{not interpolation}"
+print(braces)

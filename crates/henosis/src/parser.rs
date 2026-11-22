@@ -115,8 +115,14 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn kind(&self) -> TokenKind { self.tokens[self.pos].kind }
-    fn text(&self) -> &'a str { self.tokens[self.pos].text(self.src) }
+    /// 越界读取一律降级为 EOF：解析器在错误恢复时可能把 `pos` 推过 Eof token，
+    /// 直接索引会 panic（例如不完整输入 `name.to(.`）。
+    fn kind(&self) -> TokenKind {
+        self.tokens.get(self.pos).map(|t| t.kind).unwrap_or(TokenKind::Eof)
+    }
+    fn text(&self) -> &'a str {
+        self.tokens.get(self.pos).map(|t| t.text(self.src)).unwrap_or("")
+    }
     fn text_at(&self, i: usize) -> &'a str {
         self.tokens.get(i).map(|t| t.text(self.src)).unwrap_or("")
     }
@@ -1573,10 +1579,19 @@ impl<'a> Parser<'a> {
         self.skip_newlines();
         let start = self.pos;
         match self.kind() {
-            TokenKind::Number | TokenKind::Str | TokenKind::Backtick => {
+            TokenKind::Number | TokenKind::Str | TokenKind::RawStr | TokenKind::Backtick => {
+                let raw = self.kind() == TokenKind::RawStr;
                 self.pos += 1;
+                let mut text = self.text_at(start).to_string();
+                if raw {
+                    // 去掉 r###" 与 "###，内部内容原样保留（用 \u{1} 标记避免与普通字符串混淆）
+                    let open = text.find('"').unwrap_or(0);
+                    let body = text[open + 1..].to_string();
+                    let close = body.rfind('"').unwrap_or(body.len());
+                    text = format!("\u{1}{}", &body[..close]);
+                }
                 Some(Node { kind: NodeKind::Literal, start, end: self.pos,
-                    text: Some(self.text_at(start).to_string()), children: Vec::new() })
+                    text: Some(text), children: Vec::new() })
             }
             TokenKind::Ident => {
                 let t = self.text();
@@ -2035,5 +2050,30 @@ mod tests {
         let node = expr_of("if a then b else c");
         assert_eq!(node.kind, NodeKind::IfExpr);
         assert_eq!(node.children.len(), 3);
+    }
+
+    /// 回归：不完整输入不能让解析器越界 panic。
+    /// 编辑器里每天都在输入半截代码，这里挂掉会连带 LSP 进程一起退出。
+    #[test]
+    fn incomplete_input_does_not_panic() {
+        let cases = [
+            "name.to(.",
+            "let a = name.to(.",
+            "for i in 1..9 {",
+            "switch x {",
+            "fn f( {",
+            "let a = [",
+            "let a = {",
+            "(",
+            ".",
+            "a.",
+            "..",
+            "f(",
+        ];
+        for src in cases {
+            // 只要不 panic 就算通过：这些输入的诊断内容不是本用例的断言对象。
+            let result = parse(src);
+            assert_eq!(result.root.kind, NodeKind::Module, "{src}");
+        }
     }
 }
