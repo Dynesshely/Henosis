@@ -39,6 +39,17 @@
 | M11 | LSP | ✅ 八类能力 | [ecosystem/](ecosystem/README.md) |
 | M12 | 元编程（`comptime` / `macro`） | ❌ 只可解析 | [0004](decisions/0004-syntax-baseline.md) |
 
+## 规模
+
+| 项 | 数量 |
+|---|---|
+| `.henosis` 示例 | 47（17 basic / 3 scenarios / 2 demos / 22 runnable / 1 network / 2 modules） |
+| 可运行用例 | 22，全部有期望输出断言 |
+| 测试 | 234 个 |
+| Rust 源码 | 约 1.77 万行，26 个文件 |
+| ADR | 21 份 |
+| 标准库模块 | 14 个 |
+
 ## 三个后端的分工
 
 ```
