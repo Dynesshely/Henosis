@@ -191,12 +191,15 @@ fn run_resolve(args: &[String]) -> ExitCode {
 }
 
 fn run_test(args: &[String]) -> ExitCode {
+    // 不给参数时默认跑可执行用例集
+    let default = ["examples/runnable".to_string()];
+    let paths: &[String] = if args.is_empty() { &default } else { args };
     let mut files = Vec::new();
-    for p in args {
+    for p in paths {
         collect(Path::new(p), &mut files);
     }
     if files.is_empty() {
-        eprintln!("用法: henosis test <路径>...");
+        eprintln!("用法: henosis test [路径...]（默认 examples/runnable）");
         return ExitCode::from(2);
     }
     files.sort();
