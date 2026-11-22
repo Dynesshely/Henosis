@@ -5,6 +5,7 @@
 | [roadmap.md](roadmap.md) | **单一事实源**：做到哪、还剩什么、下一步先做什么 |
 | [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
+| [0023-native-value-model.md](decisions/0023-native-value-model.md) | 原生后端的值模型：lambda 与字符串列表 |
 | [0022-assignment-value.md](decisions/0022-assignment-value.md) | 赋值表达式的值 + `let` 的可变范围（待确认） |
 | [0021-module-system.md](decisions/0021-module-system.md) | 模块系统：命名空间 + 文件即模块 + 包管理意图 |
 | [0020-cross-file-compilation.md](decisions/0020-cross-file-compilation.md) | 跨文件编译：依赖图 + 拓扑序合并 |

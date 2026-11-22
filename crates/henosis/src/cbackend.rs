@@ -37,6 +37,10 @@ pub struct Backend<'a> {
     class_vars: std::collections::HashMap<String, String>,
     /// 变量名 → 是整数列表
     lists: HashSet<String>,
+    /// lambda：名字 → (函数名, 形参数)
+    lambdas: std::collections::HashMap<String, (String, usize)>,
+    /// 已生成的 lambda 函数定义
+    lambda_defs: Vec<String>,
     /// 静态数组：名字 → 元素
     arrays: Vec<(String, Vec<String>)>,
     lines: Vec<String>,
@@ -69,6 +73,8 @@ pub fn compile(src: &str) -> Result<String, String> {
         class_methods: std::collections::HashMap::new(),
         class_vars: std::collections::HashMap::new(),
         lists: HashSet::new(),
+        lambdas: std::collections::HashMap::new(),
+        lambda_defs: Vec::new(),
         arrays: Vec::new(),
         lines: Vec::new(),
     };
@@ -351,7 +357,8 @@ impl<'a> Backend<'a> {
                 self.emit_fn(item)?;
             }
         }
-        self.lines.push("int main(void) {".to_string());
+        // 先把 main 的语句生成好（其间可能产生新的 lambda 定义），再拼装
+        let body_start = self.lines.len();
         self.indent = 1;
         self.line("hi_init();".to_string());
         for item in &root.children {
@@ -361,14 +368,27 @@ impl<'a> Backend<'a> {
                 | NodeKind::TypeAlias
                 | NodeKind::Import
                 | NodeKind::Record
+                | NodeKind::Class
+                | NodeKind::Interface
+                | NodeKind::Extend
                 | NodeKind::Namespace
                 | NodeKind::Using
+                | NodeKind::Test
             ) {
                 continue;
             }
             self.emit_stmt(item)?;
         }
         self.line("return 0;".to_string());
+        let main_body: Vec<String> = self.lines.split_off(body_start);
+
+        // lambda 的静态函数定义（必须在 main 之前）
+        for def in std::mem::take(&mut self.lambda_defs) {
+            self.lines.push(def);
+            self.lines.push(String::new());
+        }
+        self.lines.push("int main(void) {".to_string());
+        self.lines.extend(main_body);
         self.lines.push("}".to_string());
         Ok(())
     }
@@ -854,6 +874,12 @@ impl<'a> Backend<'a> {
         let Some(value_node) = value_node else {
             return Err(format!("声明 {name} 缺少初始值（C 后端要求显式初值）"));
         };
+        // 命名 lambda：把绑定名登记为静态函数的别名（见 0023）
+        if value_node.kind == NodeKind::Lambda {
+            let fn_name = self.emit_lambda(value_node)?;
+            self.lambdas.insert(name.clone(), (fn_name, 0));
+            return Ok(());
+        }
         let value = self.emit_expr(value_node)?;
         let ty = self.expr_ctype(value_node);
         if self.classes.contains_key(&ty) {
@@ -992,7 +1018,9 @@ impl<'a> Backend<'a> {
                             .trim_start_matches('.')
                             .to_string();
                         match builtin.as_str() {
-                            "sorted" | "clone" => return "hi_ilist".to_string(),
+                            "sorted" | "clone" | "map" | "filter" => {
+                                return "hi_ilist".to_string()
+                            }
                             "join" | "to" => return "const char*".to_string(),
                             "sum" => return "hi_int".to_string(),
                             _ => {}
@@ -1353,6 +1381,7 @@ impl<'a> Backend<'a> {
                 };
                 return Ok(format!("({base_code}.items[{index}])"));
             }
+            NodeKind::Lambda => Ok(self.emit_lambda(node)?),
             NodeKind::ListFill => {
                 let length = match node.children.first() {
                     Some(child) => self.emit_expr(child)?,
@@ -1371,6 +1400,130 @@ impl<'a> Backend<'a> {
             }
             other => Err(format!("C 后端暂不支持表达式 {}", other.as_str())),
         }
+    }
+
+    /// 把 lambda 字面量编译成静态 C 函数，返回函数名。
+    ///
+    /// 只支持**非捕获** lambda：引用外部变量会报错（见 0023）。
+    fn emit_lambda(&mut self, node: &Node) -> Result<String, String> {
+        let params: Vec<&Node> = node
+            .children
+            .iter()
+            .filter(|c| c.kind == NodeKind::Param)
+            .collect();
+        let body = crate::eval::body_for(node)
+            .ok_or_else(|| "lambda 缺少函数体".to_string())?;
+
+        // 捕获检查：形参之外、函数里用到的名字一律视为捕获
+        let mut allowed: std::collections::HashSet<String> =
+            params.iter().filter_map(|p| p.text.clone()).collect();
+        let mut referenced: Vec<String> = Vec::new();
+        collect_names(&body, &mut referenced);
+        for name in referenced {
+            if allowed.contains(&name) {
+                continue;
+            }
+            if self.fns.contains(&name) || name == "print" {
+                continue;
+            }
+            // 全局函数、内建名之外的名字都算捕获
+            if self.classes.contains_key(&name) || self.records.contains_key(&name) {
+                continue;
+            }
+            return Err(format!(
+                "C 后端暂不支持捕获环境的 lambda（引用了 {name}；需要先有类型系统，见 0023）"
+            ));
+        }
+        let _ = &mut allowed;
+
+        let name = format!("hi_lam_{}", self.lambda_defs.len());
+        // 无标注的形参按 hi_int——列表元素是整数，lambda 的实参来自那里（见 0023）
+        let param_types: Vec<String> = params
+            .iter()
+            .map(|p| {
+                let annotated = p
+                    .children
+                    .iter()
+                    .any(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
+                if annotated {
+                    self.ctype_of(p)
+                } else {
+                    "hi_int".to_string()
+                }
+            })
+            .collect();
+        let annotated_ret = node
+            .children
+            .iter()
+            .rev()
+            .any(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
+        let ret = if annotated_ret {
+            self.return_ctype(node)
+        } else {
+            // 无标注：按函数体尾表达式的类型推断（见 0023）
+            match crate::eval::body_for(node) {
+                Some(body) => {
+                    let tail = match body.kind {
+                        NodeKind::Block => body
+                            .children
+                            .last()
+                            .and_then(|stmt| stmt.children.first())
+                            .unwrap_or(body),
+                        _ => body,
+                    };
+                    let ty = self.expr_ctype(tail);
+                    if ty == "const char*" && !self.strings.is_empty() {
+                        ty
+                    } else if ty == "hi_float" {
+                        ty
+                    } else {
+                        "hi_int".to_string()
+                    }
+                }
+                None => "hi_int".to_string(),
+            }
+        };
+        let signature: Vec<String> = params
+            .iter()
+            .zip(param_types.iter())
+            .map(|(p, ty)| format!("{ty} {}", p.text.clone().unwrap_or_default()))
+            .collect();
+
+        // 保存上下文
+        let saved_lines = std::mem::take(&mut self.lines);
+        let saved_indent = self.indent;
+        let saved_vars = std::mem::take(&mut self.fn_returns);
+        let saved_ints = std::mem::take(&mut self.ints);
+        let saved_floats = std::mem::take(&mut self.floats);
+        let saved_strings = std::mem::take(&mut self.strings);
+        for (p, ty) in params.iter().zip(param_types.iter()) {
+            let param = p.text.clone().unwrap_or_default();
+            match ty.as_str() {
+                "hi_float" => {
+                    self.floats.insert(param);
+                }
+                "const char*" => {
+                    self.strings.insert(param);
+                }
+                _ => {
+                    self.ints.insert(param);
+                }
+            }
+        }
+        self.indent = 1;
+        self.line(format!("static {ret} {name}({}) {{", signature.join(", ")));
+        self.indent = 1;
+        self.emit_body(body, &ret)?;
+        self.lines.push("}".to_string());
+        let def = self.lines.join("\n");
+        self.lines = saved_lines;
+        self.indent = saved_indent;
+        self.fn_returns = saved_vars;
+        self.ints = saved_ints;
+        self.floats = saved_floats;
+        self.strings = saved_strings;
+        self.lambda_defs.push(def);
+        Ok(name)
     }
 
     fn emit_literal(&mut self, node: &Node) -> Result<String, String> {
@@ -1616,6 +1769,55 @@ impl<'a> Backend<'a> {
             if receiver_ty == "hi_ilist" {
                 let value = self.emit_expr(receiver)?;
                 let rendered = match method {
+                    "map" | "filter" => {
+                        let Some(param) = node
+                            .children
+                            .iter()
+                            .skip(1)
+                            .find(|c| c.kind == NodeKind::Param)
+                        else {
+                            return Err(format!("{method} 需要一个 lambda"));
+                        };
+                        let Some(lambda) = param.children.first() else {
+                            return Err(format!("{method} 需要一个 lambda"));
+                        };
+                        if lambda.kind != NodeKind::Lambda {
+                            return Err(format!(
+                                "C 后端的 {method} 只支持 lambda 实参（见 0023）"
+                            ));
+                        }
+                        let fn_name = self.emit_lambda(lambda)?;
+                        let runtime = if method == "map" {
+                            "hi_list_map_fields"
+                        } else {
+                            "hi_list_filter_fields"
+                        };
+                        format!("{runtime}({value}.len, {value}.items, {fn_name})")
+                    }
+                    "fold" => {
+                        let mut it = node
+                            .children
+                            .iter()
+                            .skip(1)
+                            .filter(|c| c.kind == NodeKind::Param);
+                        let init_param = it.next().ok_or_else(|| "fold 需要初始值".to_string())?;
+                        let init = match init_param.children.first() {
+                            Some(expr) => self.emit_expr(expr)?,
+                            None => "0".to_string(),
+                        };
+                        let lambda_param = it.next().ok_or_else(|| "fold 需要 lambda".to_string())?;
+                        let lambda = lambda_param
+                            .children
+                            .first()
+                            .ok_or_else(|| "fold 需要 lambda".to_string())?;
+                        if lambda.kind != NodeKind::Lambda {
+                            return Err("C 后端的 fold 只支持 lambda 实参（见 0023）".into());
+                        }
+                        let fn_name = self.emit_lambda(lambda)?;
+                        format!(
+                            "hi_list_fold_fields({value}.len, {value}.items, {init}, {fn_name})"
+                        )
+                    }
                     "sum" => format!("hi_list_sum_fields({value}.len, {value}.items)"),
                     "sorted" => format!("hi_list_sorted_fields({value}.len, {value}.items)"),
                     "clone" => format!("hi_list_clone_fields({value}.len, {value}.items)"),
@@ -1772,6 +1974,15 @@ impl<'a> Backend<'a> {
             };
             return Ok(format!("(hi_int)atoll({text})"));
         }
+        if let Some((fn_name, _)) = self.lambdas.get(&name).cloned() {
+            let mut rendered = Vec::new();
+            for param in node.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
+                if let Some(expr) = param.children.first() {
+                    rendered.push(self.emit_expr(expr)?);
+                }
+            }
+            return Ok(format!("{fn_name}({})", rendered.join(", ")));
+        }
         if !self.fns.contains(&name) {
             return Err(format!("C 后端未知函数 {name}"));
         }
@@ -1906,6 +2117,22 @@ fn zero_of_ctype(ty: &str) -> &'static str {
         "const char*" => "\"\"",
         "void" => "",
         _ => "0",
+    }
+}
+
+/// 收集表达式里引用到的名字（用于 lambda 捕获检查）。
+fn collect_names(node: &Node, out: &mut Vec<String>) {
+    if node.kind == NodeKind::Name {
+        if let Some(name) = &node.text {
+            out.push(name.clone());
+        }
+        return;
+    }
+    if node.kind == NodeKind::Param {
+        return; // 形参名不算引用
+    }
+    for child in &node.children {
+        collect_names(child, out);
     }
 }
 
