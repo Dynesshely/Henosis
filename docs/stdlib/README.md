@@ -47,19 +47,21 @@
 
 ## 模块索引
 
-| 模块 | 层 | 状态 |
+14 个模块全部落地（实现状态见 [0009](../decisions/0009-stdlib-implementation.md) 与后续 ADR）。
+
+| 模块 | 层 | 实现 |
 |---|---|---|
-| [integer](core/integer.md) | core | 已设计（范例） |
-| [text](core/text.md) | core | 已设计（范例） |
-| [list](core/list.md) | core | 已设计 |
-| [map](core/map.md) | core | 已设计 |
-| [iter](core/iter.md) | core | 已设计 |
-| [math](core/math.md) | core | 已设计 |
-| [time](core/time.md) | core | 已设计 |
-| [regex](core/regex.md) | core | 已设计 |
-| [json](core/json.md) | core | 已设计 |
-| [log](core/log.md) | core | 已设计 |
-| [fs](std/fs.md) | std | 已设计 |
-| [net](std/net.md) | std | 已设计 |
-| [process](std/process.md) | std | 已设计 |
-| [test](std/test.md) | std | 已设计 |
+| [integer](core/integer.md) | core | ✅ `Integer.parse` / `tryParse` |
+| [text](core/text.md) | core | ✅ 14 个方法 |
+| [list](core/list.md) | core | ✅ 15 个方法 |
+| [map](core/map.md) | core | ✅ 字面量与 6 个方法 |
+| [iter](core/iter.md) | core | ⚠️ 部分：`map`/`filter`/`fold` 在 List 上立即求值，惰性 Iter 未实现 |
+| [math](core/math.md) | core | ✅ `abs` / `round` / `floor` / `ceil` / `max` / `min` / `pow` |
+| [time](core/time.md) | core | ✅ record 形态，见 0011 |
+| [regex](core/regex.md) | core | ✅ 绑定 `regex` crate，见 0010 |
+| [json](core/json.md) | core | ✅ 自研，见 0010 |
+| [log](core/log.md) | core | ✅ 四级 + 结构化字段，见 0015 |
+| [fs](std/fs.md) | std | ✅ 14 个函数，见 0012 |
+| [net](std/net.md) | std | ✅ HTTP 客户端，见 0013 |
+| [process](std/process.md) | std | ✅ 8 个函数，见 0012 |
+| [test](std/test.md) | std | ✅ `test` 块 + `henosis test`（property / snapshot 未实现） |
