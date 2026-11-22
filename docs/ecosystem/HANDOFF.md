@@ -19,7 +19,7 @@
 | [textmate.md](textmate.md) | 41 个 scope 与**可直接加载的 grammar 骨架** |
 | [completion.md](completion.md) / [semantic-tokens.md](semantic-tokens.md) | 阶段二要用的约定 |
 
-`lsp.md` 是**尚未实现的服务端契约**，阶段一不用读。
+`lsp.md` 记录服务端契约；阶段一不用读，阶段二对接时以此为准。
 
 ## 阶段一（现在就能做完）
 
@@ -34,7 +34,7 @@
 
 ## 阶段二（等服务端）
 
-`henosis lsp --stdio` **目前不存在**。等语言仓库实现后再接：
+`henosis lsp --stdio` **已可用**（诊断 / 语义高亮 / 格式化 / 补全 / 悬停 / 跳转 / 折叠 / 修复）。接入方式：
 
 - `vscode-languageclient`，documentSelector `{ language: 'henosis' }`
 - 启动命令 `<henosis.executable> lsp --stdio`

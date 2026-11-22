@@ -187,8 +187,10 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
         }
     }
 
-    // 6. 模块卫生：被导入的模块不应有顶层副作用
-    if !is_entry_file(path) {
+    // 6. 模块卫生：被导入的模块不应有顶层副作用。
+    //    判据是"声明了 namespace"——入口文件按 0021 属于全局命名空间。
+    let is_library_module = crate::modules::namespace_of(&parsed.root).is_some();
+    if is_library_module {
         for item in &parsed.root.children {
             if matches!(
                 item.kind,
@@ -288,18 +290,6 @@ fn escape(text: &str) -> String {
     out
 }
 
-
-/// 入口文件（能直接 run）的判断：文件名为 main。
-fn is_entry_file(path: Option<&std::path::Path>) -> bool {
-    match path {
-        Some(path) => path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .as_deref()
-            == Some("main"),
-        None => true,
-    }
-}
 
 pub fn line_of(src: &str, byte: usize) -> usize {
     src[..byte.min(src.len())].matches('\n').count() + 1

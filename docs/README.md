@@ -2,6 +2,7 @@
 
 | 文件 | 内容 |
 |---|---|
+| [roadmap.md](roadmap.md) | **单一事实源**：做到哪、还剩什么、下一步先做什么 |
 | [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
 | [0021-module-system.md](decisions/0021-module-system.md) | 模块系统：命名空间 + 文件即模块 + 包管理意图 |
