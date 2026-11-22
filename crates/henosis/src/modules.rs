@@ -99,6 +99,42 @@ mod tests {
     }
 
     #[test]
+    fn load_graph_orders_dependencies_first() {
+        let dir = std::env::temp_dir().join("henosis-loader-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("leaf.henosis"), "fn leaf() -> Integer => 1\n").unwrap();
+        std::fs::write(
+            dir.join("mid.henosis"),
+            "import ./leaf\nfn mid() -> Integer => leaf()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.henosis"),
+            "import ./mid\nprint(mid())\n",
+        )
+        .unwrap();
+
+        let units = load_graph(&dir.join("main.henosis")).unwrap();
+        let names: Vec<String> = units
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["leaf.henosis", "mid.henosis", "main.henosis"]);
+    }
+
+    #[test]
+    fn load_graph_is_cycle_safe() {
+        let dir = std::env::temp_dir().join("henosis-loader-cycle");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.henosis"), "import ./b\nfn a() -> Integer => 1\n").unwrap();
+        std::fs::write(dir.join("b.henosis"), "import ./a\nfn b() -> Integer => 2\n").unwrap();
+        let units = load_graph(&dir.join("a.henosis")).unwrap();
+        assert_eq!(units.len(), 2);
+    }
+
+    #[test]
     fn resolves_relative_and_lib_paths() {
         let dir = std::env::temp_dir().join("henosis-module-test");
         let lib = dir.join("lib");
@@ -118,4 +154,33 @@ mod tests {
         assert!(resolver.resolve(&importer, "@std/missing").is_err());
         assert!(resolver.resolve(&importer, "bare/name").is_err());
     }
+}
+
+/// 按 import 递归加载，返回**依赖在前、入口在后**的 (路径, 源码) 列表。
+pub fn load_graph(entry: &Path) -> Result<Vec<(std::path::PathBuf, String)>, String> {
+    let mut out: Vec<(std::path::PathBuf, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
+    visit(entry, &mut out, &mut seen)?;
+    Ok(out)
+}
+
+fn visit(
+    path: &Path,
+    out: &mut Vec<(std::path::PathBuf, String)>,
+    seen: &mut std::collections::HashSet<std::path::PathBuf>,
+) -> Result<(), String> {
+    let normalized = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !seen.insert(normalized.clone()) {
+        return Ok(());
+    }
+    let src = std::fs::read_to_string(path)
+        .map_err(|e| format!("读取失败 {}: {e}", path.display()))?;
+    let parsed = crate::parser::parse(&src);
+    let resolver = Resolver::new(path.parent().unwrap_or(std::path::Path::new(".")));
+    for module in imports_of(&parsed.root) {
+        let found = resolver.resolve(path, &module)?;
+        visit(&found, out, seen)?;
+    }
+    out.push((normalized, src));
+    Ok(())
 }

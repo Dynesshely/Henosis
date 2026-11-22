@@ -393,12 +393,21 @@ fn run_build(args: &[String]) -> ExitCode {
         }
     }
 
-    let src = match fs::read_to_string(path) {
+    let entry_src = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("读取失败 {path}: {e}");
             return ExitCode::from(2);
         }
+    };
+    // 有 import 时按依赖图拼接源码（依赖在前，入口在后）
+    let src = match henosis::modules::load_graph(Path::new(path)) {
+        Ok(units) if units.len() > 1 => units
+            .iter()
+            .map(|(_, text)| text.clone())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => entry_src.clone(),
     };
     // LLVM 路线：生成 .ll，再用 clang 链接运行时
     if let Some(llvm_path) = emit_llvm.clone() {
@@ -625,7 +634,19 @@ fn run_program(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match henosis::eval::run(&src) {
+    let units: Vec<(String, String)> = match henosis::modules::load_graph(Path::new(path)) {
+        Ok(loaded) => loaded
+            .into_iter()
+            .map(|(p, s)| (p.to_string_lossy().to_string(), s))
+            .collect(),
+        Err(_) => vec![(path.clone(), src.clone())],
+    };
+    let result = if units.len() > 1 {
+        henosis::eval::run_modules(&units)
+    } else {
+        henosis::eval::run(&src)
+    };
+    match result {
         Ok(out) => {
             print!("{out}");
             ExitCode::SUCCESS

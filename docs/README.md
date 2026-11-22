@@ -4,6 +4,7 @@
 |---|---|
 | [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
+| [0020-cross-file-compilation.md](decisions/0020-cross-file-compilation.md) | 跨文件编译：依赖图 + 拓扑序合并 |
 | [0019-llvm-backend.md](decisions/0019-llvm-backend.md) | LLVM 后端：直接生成 IR 文本、alloca+load/store |
 | [0018-property-and-snapshot.md](decisions/0018-property-and-snapshot.md) | 属性测试与快照测试 |
 | [0017-lazy-iter.md](decisions/0017-lazy-iter.md) | 惰性迭代器：源 + 步骤链 |
