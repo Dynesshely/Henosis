@@ -1,0 +1,22 @@
+// intent: Result 与 ? 传播
+// shows: Ok / Err / ? / switch 匹配 Ok(值) 与 Err(原因)
+fn parseNumber(raw: String) -> Result<Integer, String> {
+    if raw == "bad" {
+        Err("not a number")
+    } else {
+        Ok(7)
+    }
+}
+
+fn doubled(raw: String) -> Result<Integer, String> {
+    let value = parseNumber(raw)?
+    Ok(value * 2)
+}
+
+print(doubled("ok"))
+print(doubled("bad"))
+
+switch doubled("bad") {
+    Ok(v) => print("ok: {v}")
+    Err(e) => print("err: {e}")
+}
