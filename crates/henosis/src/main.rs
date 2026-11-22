@@ -26,6 +26,7 @@ fn main() -> ExitCode {
     match cmd.as_str() {
         "format" => run_format(&args[1..]),
         "lex" => run_lex(&args[1..]),
+        "parse" => run_parse(&args[1..]),
         "--version" | "-V" | "version" => {
             println!("henosis {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -118,6 +119,59 @@ fn run_format(args: &[String]) -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+fn run_parse(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("用法: henosis parse <文件>");
+        return ExitCode::from(2);
+    };
+    let src = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("读取失败 {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = henosis::parser::parse(&src);
+    print_node(&result.root, &result.tokens, &src, 0);
+    for diag in &result.diags {
+        epilogue_warn(&format!(
+            "{}..{} 解析错误: {}",
+            diag.start, diag.end, diag.message
+        ));
+    }
+    if result.diags.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn epilogue_warn(message: &str) {
+    eprintln!("{message}");
+}
+
+fn print_node(node: &henosis::parser::Node, tokens: &[henosis::lexer::Token], src: &str, depth: usize) {
+    let start_byte = tokens.get(node.start).map(|t| t.start).unwrap_or(0);
+    let end_byte = tokens
+        .get(node.end.saturating_sub(1))
+        .map(|t| t.end)
+        .unwrap_or(start_byte);
+    let preview: String = src
+        .get(start_byte..end_byte)
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(58)
+        .collect();
+    println!("{}{} {}", "  ".repeat(depth), node.kind.as_str(), preview);
+    for child in &node.children {
+        print_node(child, tokens, src, depth + 1);
     }
 }
 

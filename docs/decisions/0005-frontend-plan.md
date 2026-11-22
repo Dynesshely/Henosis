@@ -35,7 +35,15 @@ henosis format --write <path...>    # 就地格式化
 |---|---|---|
 | M0 | 扫描器（引号感知）+ 三遍格式化（声明组 / 字段组 / 注释列）+ CLI + corpus 测试 | ✅ 完成（21 个文件全绿） |
 | M1 | 词法器：token 化（含反引号逃逸、kebab 标识符、`?.`、范围运算符） | ✅ 完成（无损往返覆盖 21 个文件） |
-| M2 | CST（rowan 风格）+ 递归下降解析器，corpus 全绿 | 待开始 |
+| M2a | 模块与语句结构解析（块、控制流、顶层项），诊断 + `parse` 子命令，corpus 全绿 | ✅ 完成 |
+| M2b | 表达式 Pratt 解析、参数/字段/模式节点、无损 CST | 待开始 |
+
+## M2a 结论
+
+- 已能识别：`import` / `type` / `let|var|const` / `fn|function|class|record|interface|extend|macro|comptime|test|snapshot|decoration-set|view|transaction` / `for|while|if|switch`，以及"无关键字函数"（`main() { }`）。
+- 诊断覆盖：块未闭合、多余 `}`、括号未闭合、解析无法推进。
+- **块头必须跟踪括号深度**：`test "..." for [ ... ] { ... }` 的 `{` 在方括号之后，先生成过一版"在第一个 `{` 处开块"的实现，直接把列表元素切成独立语句。
+- 表达式目前是不透明区间（保留 span，不建树）；`=>`、`when`、链式续行（`.foo` / `|>`）已按 0004 处理。
 
 ## M1 结论
 
