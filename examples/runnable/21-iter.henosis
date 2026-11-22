@@ -1,0 +1,13 @@
+// intent: 惰性迭代器
+// shows: xs.iter() / map / filter / take / to(.list) / Iter.repeat
+let xs = [1, 2, 3, 4, 5, 6]
+
+let squares = xs.iter().map(x => x * x).filter(x => x % 2 == 0).take(2).to(.list)
+print(squares)
+
+print(Iter.repeat(7).take(3).to(.list))
+print(xs.iter().drop(3).to(.list))
+
+for block in xs.iter().chunk(2) {
+    print(block)
+}
