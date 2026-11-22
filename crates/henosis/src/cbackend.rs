@@ -21,6 +21,10 @@ pub struct Backend<'a> {
     records: std::collections::HashMap<String, Vec<(String, String)>>,
     /// 变量名 → 记录名
     record_vars: std::collections::HashMap<String, String>,
+    /// 变量名 → 是整数列表
+    lists: HashSet<String>,
+    /// 静态数组：名字 → 元素
+    arrays: Vec<(String, Vec<String>)>,
     lines: Vec<String>,
 }
 
@@ -43,6 +47,8 @@ pub fn compile(src: &str) -> Result<String, String> {
         fn_returns: std::collections::HashMap::new(),
         records: std::collections::HashMap::new(),
         record_vars: std::collections::HashMap::new(),
+        lists: HashSet::new(),
+        arrays: Vec::new(),
         lines: Vec::new(),
     };
     backend.collect(&parsed.root);
@@ -408,6 +414,12 @@ impl<'a> Backend<'a> {
         let mut out = String::new();
         out.push_str(RUNTIME);
         out.push('\n');
+        for (name, items) in &self.arrays {
+            out.push_str(&format!("static hi_int {name}[] = {{ {} }};\n", items.join(", ")));
+        }
+        if !self.arrays.is_empty() {
+            out.push('\n');
+        }
         for line in &self.lines {
             out.push_str(line);
             out.push('\n');
@@ -468,6 +480,11 @@ impl<'a> Backend<'a> {
             self.line(format!("{ty} {name} = {value};"));
             return Ok(());
         }
+        if ty == "hi_ilist" {
+            self.lists.insert(name.clone());
+            self.line(format!("hi_ilist {name} = {value};"));
+            return Ok(());
+        }
         match ty.as_str() {
             "hi_int" => self.declare_int(&name),
             "hi_float" => self.declare_float(&name),
@@ -499,6 +516,9 @@ impl<'a> Backend<'a> {
                 }
                 if let Some(record) = self.record_vars.get(&name) {
                     return record.clone();
+                }
+                if self.lists.contains(&name) {
+                    return "hi_ilist".to_string();
                 }
                 if self.floats.contains(&name) {
                     "hi_float".to_string()
@@ -546,9 +566,13 @@ impl<'a> Backend<'a> {
                         .unwrap_or_else(|| "hi_int".to_string())
                 }
             }
+            NodeKind::List => "hi_ilist".to_string(),
             NodeKind::Member => {
                 let label = node.text.clone().unwrap_or_default();
                 let field = label.trim_start_matches("?.").trim_start_matches('.');
+                if field == "length" {
+                    return "hi_int".to_string();
+                }
                 if let Some(inner) = node.children.first() {
                     if inner.kind == NodeKind::Name {
                         let base = inner.text.clone().unwrap_or_default();
@@ -567,9 +591,6 @@ impl<'a> Backend<'a> {
                     .first()
                     .and_then(|c| c.text.clone())
                     .unwrap_or_default();
-                if name == "print" || name == "write" {
-                    return "".to_string();
-                }
                 if name == "Integer.parse" || name == "Integer.tryParse" {
                     return "hi_int".to_string();
                 }
@@ -756,7 +777,40 @@ impl<'a> Backend<'a> {
                 return Ok(());
             }
         }
-        Err("C 后端只支持区间 for（列表迭代尚未支持）".to_string())
+        // 列表迭代：for x in xs / for i, x in xs
+        let bindings: Vec<String> = pattern
+            .children
+            .iter()
+            .filter_map(|c| c.text.clone())
+            .collect();
+        if iterable.kind == NodeKind::Name {
+            let list_name = iterable.text.clone().unwrap_or_default();
+            if !self.lists.contains(&list_name) {
+                return Err(format!("C 后端无法确定 {list_name} 是整数列表"));
+            }
+            if bindings.is_empty() {
+                return Err("for 绑定为空".into());
+            }
+            let index_name = self.fresh();
+            self.declare_int(&index_name);
+            self.line(format!(
+                "for (hi_int {index_name} = 0; {index_name} < {list_name}.len; {index_name}++) {{"
+            ));
+            self.indent += 1;
+            self.declare_int(&bindings[0]);
+            if bindings.len() >= 2 {
+                self.line(format!("hi_int {} = {index_name};", bindings[0]));
+                self.declare_int(&bindings[1]);
+                self.line(format!("hi_int {} = {list_name}.items[{index_name}];", bindings[1]));
+            } else {
+                self.line(format!("hi_int {} = {list_name}.items[{index_name}];", bindings[0]));
+            }
+            self.emit_stmt(body)?;
+            self.indent -= 1;
+            self.line("}".to_string());
+            return Ok(());
+        }
+        Err("C 后端只支持区间或列表 for".to_string())
     }
 
     fn emit_expr(&mut self, node: &Node) -> Result<String, String> {
@@ -792,7 +846,19 @@ impl<'a> Backend<'a> {
                     .first()
                     .ok_or_else(|| "成员访问缺少接收者".to_string())?;
                 let base = self.emit_expr(inner)?;
+                if field == "length" && self.expr_ctype(inner) == "hi_ilist" {
+                    return Ok(format!("{base}.len"));
+                }
                 Ok(format!("{base}.{field}"))
+            }
+            NodeKind::List => {
+                let mut items = Vec::new();
+                for child in &node.children {
+                    items.push(self.emit_expr(child)?);
+                }
+                let name = format!("hi_arr_{}", self.arrays.len());
+                self.arrays.push((name.clone(), items.clone()));
+                Ok(format!("(hi_ilist){{ {}, {name} }}", items.len()))
             }
             other => Err(format!("C 后端暂不支持表达式 {}", other.as_str())),
         }
@@ -900,22 +966,56 @@ impl<'a> Backend<'a> {
             return Err("C 后端只支持按名调用".into());
         }
         let name = callee.text.clone().unwrap_or_default();
-        let mut args = Vec::new();
-        for arg in node.children.iter().skip(1) {
-            if arg.kind == NodeKind::Param {
-                if let Some(value) = arg.children.first() {
-                    args.push((value.kind, self.emit_expr(value)?, self.expr_ctype(value)));
-                }
-            }
-        }
-        if let Some(fields) = self.records.get(&name).cloned() {
-            let mut inits = Vec::new();
-            for arg in node.children.iter().skip(1) {
-                if arg.kind != NodeKind::Param {
+        let params: Vec<&Node> = node
+            .children
+            .iter()
+            .skip(1)
+            .filter(|c| c.kind == NodeKind::Param)
+            .collect();
+
+        if name == "print" || name == "write" {
+            let mut code = String::new();
+            for param in &params {
+                let Some(value) = param.children.first() else {
+                    continue;
+                };
+                if let Some(body) = interpolated_body(value) {
+                    for segment in split_interpolation(&body) {
+                        match segment {
+                            Segment::Text(text) => {
+                                let unescaped = unescape_henosis(&text);
+                                if !unescaped.is_empty() {
+                                    code.push_str(&format!(
+                                        "hi_print_str({}); ",
+                                        c_string(&unescaped)
+                                    ));
+                                }
+                            }
+                            Segment::Expr(expr) => {
+                                let inner = parse_expression(&expr)?;
+                                let rendered = self.emit_expr(&inner)?;
+                                let printer = self.printer_for(&inner);
+                                code.push_str(&format!("{printer}({rendered}); "));
+                            }
+                        }
+                    }
                     continue;
                 }
-                let field = arg.text.clone().unwrap_or_default();
-                let value = match arg.children.first() {
+                let rendered = self.emit_expr(value)?;
+                let printer = self.printer_for(value);
+                code.push_str(&format!("{printer}({rendered}); "));
+            }
+            if name == "print" {
+                code.push_str("hi_nl(); ");
+            }
+            return Ok(code.trim_end().to_string());
+        }
+
+        if let Some(fields) = self.records.get(&name).cloned() {
+            let mut inits = Vec::new();
+            for param in &params {
+                let field = param.text.clone().unwrap_or_default();
+                let value = match param.children.first() {
                     Some(expr) => self.emit_expr(expr)?,
                     None => "0".to_string(),
                 };
@@ -926,34 +1026,16 @@ impl<'a> Backend<'a> {
             }
             return Ok(format!("({name}){{ {} }}", inits.join(", ")));
         }
-        if name == "print" || name == "write" {
-            if args.is_empty() {
-                return Ok(String::new());
+
+        let mut args = Vec::new();
+        for param in &params {
+            if let Some(value) = param.children.first() {
+                args.push(self.emit_expr(value)?);
             }
-            let mut code = String::new();
-            for (kind, text, ty) in &args {
-                let _ = kind;
-                let printer = if let Some(record) = self.record_of_ctype(ty) {
-                    let function = format!("hi_print_{record}");
-                    code.push_str(&format!("{function}({text}); "));
-                    continue;
-                } else {
-                    match ty.as_str() {
-                        "hi_float" => "hi_print_float",
-                        "const char*" => "hi_print_str",
-                        "int" => "hi_print_bool",
-                        _ => "hi_print_int",
-                    }
-                };
-                code.push_str(&format!("{printer}({text}); "));
-            }
-            if name == "print" {
-                code.push_str("hi_nl(); ");
-            }
-            return Ok(code.trim_end().to_string());
         }
+
         if name == "Integer.parse" || name == "Integer.tryParse" {
-            let Some((_, text, _)) = args.first() else {
+            let Some(text) = args.first() else {
                 return Err("Integer.parse 需要实参".into());
             };
             return Ok(format!("(hi_int)atoll({text})"));
@@ -961,9 +1043,106 @@ impl<'a> Backend<'a> {
         if !self.fns.contains(&name) {
             return Err(format!("C 后端未知函数 {name}"));
         }
-        let rendered: Vec<String> = args.into_iter().map(|(_, text, _)| text).collect();
-        Ok(format!("{name}({})", rendered.join(", ")))
+        Ok(format!("{name}({})", args.join(", ")))
     }
+
+
+    /// 返回打印表达式所需的 C 函数名。
+    fn printer_for(&self, node: &Node) -> String {
+        let ty = self.expr_ctype(node);
+        if self.records.contains_key(&ty) {
+            return format!("hi_print_{ty}");
+        }
+        match ty.as_str() {
+            "hi_float" => "hi_print_float",
+            "const char*" => "hi_print_str",
+            "int" => "hi_print_bool",
+            "hi_ilist" => "hi_print_ilist",
+            _ => "hi_print_int",
+        }
+        .to_string()
+    }
+}
+
+/// 若是含 { } 的普通字符串字面量，返回其内部文本。
+fn interpolated_body(node: &Node) -> Option<String> {
+    if node.kind != NodeKind::Literal {
+        return None;
+    }
+    let text = node.text.clone()?;
+    if text.starts_with('\u{1}') || !text.starts_with('"') || !text.contains('{') {
+        return None;
+    }
+    Some(
+        text.trim_start_matches('"')
+            .trim_end_matches('"')
+            .to_string(),
+    )
+}
+
+fn unescape_henosis(text: &str) -> String {
+    text.replace("\\n", "\n")
+        .replace("\\t", "\t")
+        .replace("\\r", "\r")
+        .replace("\\\"", "\"")
+        .replace("\\\\", "\\")
+}
+
+/// 把一段 Henosis 表达式文本解析成节点。
+fn parse_expression(text: &str) -> Result<Node, String> {
+    let parsed = crate::parser::parse(&format!("{text}\n"));
+    if let Some(diag) = parsed.diags.first() {
+        return Err(format!("插值里的表达式无法解析: {}", diag.message));
+    }
+    parsed
+        .root
+        .children
+        .first()
+        .and_then(|stmt| stmt.children.first().cloned())
+        .ok_or_else(|| format!("插值里的表达式为空: {text}"))
+}
+
+enum Segment {
+    Text(String),
+    Expr(String),
+}
+
+/// 把插值字符串切成字面段与表达式段。
+fn split_interpolation(body: &str) -> Vec<Segment> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = body.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' if index + 1 < chars.len() => {
+                current.push(chars[index]);
+                current.push(chars[index + 1]);
+                index += 2;
+            }
+            '{' => {
+                if !current.is_empty() {
+                    out.push(Segment::Text(std::mem::take(&mut current)));
+                }
+                let mut inner = String::new();
+                index += 1;
+                while index < chars.len() && chars[index] != '}' {
+                    inner.push(chars[index]);
+                    index += 1;
+                }
+                index += 1;
+                out.push(Segment::Expr(inner));
+            }
+            c => {
+                current.push(c);
+                index += 1;
+            }
+        }
+    }
+    if !current.is_empty() {
+        out.push(Segment::Text(current));
+    }
+    out
 }
 
 /// C 字符串字面量转义。
