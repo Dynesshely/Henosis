@@ -1791,6 +1791,7 @@ impl<'a> Parser<'a> {
             self.skip_newlines();
             if self.at_eof() { break; }
             if self.at_punct("}") { self.pos += 1; break; }
+            let before = self.pos;
             let key = self.try_parse_expr();
             self.skip_newlines();
             if !self.at_punct(":") { break; }
@@ -1806,8 +1807,11 @@ impl<'a> Parser<'a> {
             }
             self.skip_newlines();
             if self.at_punct(",") { self.pos += 1; continue; }
-            if self.at_punct("}") { self.pos += 1; }
-            break;
+            if self.at_punct("}") { self.pos += 1; break; }
+            // 换行也能分隔条目；若本轮没有任何进展则强制前进，避免死循环
+            if self.pos == before {
+                self.pos += 1;
+            }
         }
         Some(Node { kind: NodeKind::Map, start, end: self.pos, text: None, children: pairs })
     }

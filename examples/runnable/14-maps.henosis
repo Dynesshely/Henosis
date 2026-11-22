@@ -1,0 +1,11 @@
+// intent: Map 字面量与方法
+// shows: { key: value } / keys / get / length
+let scores = {
+    "ada": 1
+    "alan": 2
+}
+
+print(scores.length)
+print(scores.keys().sorted())
+print(scores.get("ada"))
+print(scores.get("nobody") ?? 0)

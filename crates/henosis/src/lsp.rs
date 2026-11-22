@@ -646,7 +646,7 @@ fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
 }
 
 fn path_to_uri(path: &std::path::Path) -> String {
-    let text = path.to_string_lossy().replace('\\', "/");
+    let text = path.to_string_lossy().trim_start_matches("\\\\?\\").replace('\\', "/");
     format!("file:///{text}")
 }
 

@@ -720,6 +720,17 @@ impl<'a> Interp<'a> {
                 Flow::Return(v) => v,
                 _ => Value::Unit,
             }),
+            NodeKind::Map => {
+                let mut entries = Vec::new();
+                for child in &node.children {
+                    if child.kind == NodeKind::Binary && child.children.len() == 2 {
+                        let key = self.eval(&child.children[0])?;
+                        let value = self.eval(&child.children[1])?;
+                        entries.push((key, value));
+                    }
+                }
+                Ok(Value::Map(entries))
+            }
             NodeKind::List => {
                 let mut items = Vec::new();
                 for child in &node.children {
@@ -1136,6 +1147,12 @@ impl<'a> Interp<'a> {
                 .map(|(_, v)| v.clone())
                 .ok_or_else(|| self.err(node.start, format!("没有字段 {field_name}"))),
             (Value::List(items), "length") => Ok(Value::Int(items.len() as i128)),
+            (Value::Map(entries), "length") => Ok(Value::Int(entries.len() as i128)),
+            (Value::Map(entries), key) => entries
+                .iter()
+                .find(|(k, _)| k.to_string() == key)
+                .map(|(_, v)| v.clone())
+                .ok_or_else(|| self.err(node.start, format!("没有键 {key}"))),
             (Value::Str(s), "length") => Ok(Value::Int(s.chars().count() as i128)),
             _ => Err(self.err(node.start, format!("未实现的成员 {label}"))),
         }
@@ -1417,6 +1434,26 @@ impl<'a> Interp<'a> {
                 }
                 _ => Ok(None),
             },
+            Value::Map(entries) => match name {
+                "isEmpty" => Ok(Some(Value::Bool(entries.is_empty()))),
+                "get" => {
+                    let key = args.first().cloned().unwrap_or(Value::Null);
+                    Ok(Some(
+                        entries
+                            .iter()
+                            .find(|(k, _)| *k == key)
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or(Value::Null),
+                    ))
+                }
+                "keys" => Ok(Some(Value::List(entries.iter().map(|(k, _)| k.clone()).collect()))),
+                "values" => Ok(Some(Value::List(entries.iter().map(|(_, v)| v.clone()).collect()))),
+                "contains" => {
+                    let key = args.first().cloned().unwrap_or(Value::Null);
+                    Ok(Some(Value::Bool(entries.iter().any(|(k, _)| *k == key))))
+                }
+                _ => Ok(None),
+            },
             Value::Str(text) => match name {
                 "isEmpty" => Ok(Some(Value::Bool(text.is_empty()))),
                 "count" => {
@@ -1650,6 +1687,18 @@ mod tests {
     fn division_by_zero_is_runtime_error() {
         let err = run("print(1 / 0)").unwrap_err();
         assert!(err.message.contains("除零"), "{}", err.message);
+    }
+
+    #[test]
+    fn map_literal_and_methods() {
+        let src = "let m = { \"a\": 1, \"b\": 2 }\nprint(m.length)\nprint(m.get(\"a\"))\nprint(m.get(\"z\") ?? 0)\n";
+        assert_eq!(out(src), "2\n1\n0\n");
+    }
+
+    #[test]
+    fn switching_on_break_and_continue() {
+        let src = "var total = 0\nfor n in 1...10 {\n    if n > 3 {\n        break\n    }\n    total += n\n}\nprint(total)\n";
+        assert_eq!(out(src), "6\n");
     }
 
     #[test]
