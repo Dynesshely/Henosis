@@ -104,7 +104,7 @@ See [docs/roadmap.md](docs/roadmap.md) for what works today, what is left, and w
 
 ```text
 crates/henosis/   lexer, parser, formatter, semantic checks, interpreter, C + LLVM backends
-                  (18k lines of Rust, 238 tests)
+                  (18.2k lines of Rust, 244 tests)
 examples/         executable specification — syntax samples, runnable programs, real scenarios
 docs/             architecture, ADRs, standard library reference
 editors/vscode/   language server client and editor integration

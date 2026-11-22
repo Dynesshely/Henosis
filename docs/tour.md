@@ -87,6 +87,28 @@ print(xs)                 // [0, 1, 4, 9, 16]
 
 后置 `when` 是单语句 `if` 的糖：`stmt when cond` 在条件成立时执行一次。
 
+赋值**是表达式**，值是写进去的那个值（[0022](decisions/0022-assignment-value.md)）：
+
+```henosis
+var a = 0
+print(a = 5)          // 5
+print(a += 1)         // 6
+
+let xs = [0, 0]
+print(xs[1] = 9)      // 9
+```
+
+所以路径压缩能写成一行——`else` 分支的赋值表达式就是函数的返回值：
+
+```henosis
+fn find(x: int) -> int {
+    if parent[x] == x then x else parent[x] = find(parent[x])
+}
+```
+
+`let` 约束的是**绑定**而不是内容：`let xs = [...]` 之后 `xs[i] = v` 可以，`xs = [...]` 报错。
+
+
 链式调用是标准库的主入口，`|>` 把链的结果送进类型命名空间下的函数（[08-chain-and-pipeline.henosis](../examples/basic/08-chain-and-pipeline.henosis)）：
 
 ```henosis

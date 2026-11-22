@@ -92,8 +92,13 @@ impl<'a> Lexer<'a> {
                     self.i += 1;
                     self.emit(TokenKind::Newline, start);
                 }
-                ' ' | '\t' | '\r' => {
-                    while matches!(self.at(self.i), Some(' ') | Some('\t') | Some('\r')) {
+                // U+FEFF（BOM）出现在文件头时是编码标记，出现在别处是零宽空格：
+                // 两种情况都当空白，既不进入语法，也不破坏 CST 往返。
+                ' ' | '\t' | '\r' | '\u{feff}' => {
+                    while matches!(
+                        self.at(self.i),
+                        Some(' ') | Some('\t') | Some('\r') | Some('\u{feff}')
+                    ) {
                         self.i += 1;
                     }
                     self.emit(TokenKind::Whitespace, start);
@@ -319,6 +324,29 @@ impl<'a> Lexer<'a> {
     }
 }
 
+
+    #[test]
+    fn bom_is_whitespace() {
+        let tokens = lex("\u{feff}let x = 1").unwrap();
+        let first_code = tokens
+            .iter()
+            .find(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment));
+        assert_eq!(first_code.map(|t| t.kind), Some(TokenKind::Ident));
+    }
+
+    #[test]
+    fn crlf_lexes_like_lf() {
+        let crlf = lex("let x = 1\r\nprint(x)\r\n").unwrap();
+        let lf = lex("let x = 1\nprint(x)\n").unwrap();
+        let shape = |tokens: &[Token]| -> Vec<TokenKind> {
+            tokens
+                .iter()
+                .filter(|t| !matches!(t.kind, TokenKind::Whitespace))
+                .map(|t| t.kind)
+                .collect()
+        };
+        assert_eq!(shape(&crlf), shape(&lf));
+    }
 #[cfg(test)]
 mod tests {
     use super::*;

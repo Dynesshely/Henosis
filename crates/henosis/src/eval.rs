@@ -2748,6 +2748,30 @@ mod tests {
     }
 
     #[test]
+    fn assignment_expression_yields_value() {
+        let src = "var a = 0\nprint(a = 5)\nprint(a)\nvar b = 1\nprint(b += 4)\n";
+        assert_eq!(out(src), "5\n5\n5\n");
+    }
+
+    #[test]
+    fn index_assignment_expression_yields_value() {
+        let src = "let xs = [0, 0]\nprint(xs[1] = 9)\nprint(xs)\n";
+        assert_eq!(out(src), "9\n[0, 9]\n");
+    }
+
+    #[test]
+    fn chained_assignment_is_right_associative() {
+        let src = "var p = 0\nvar q = 0\nprint(p = q = 3)\nprint(p)\nprint(q)\n";
+        assert_eq!(out(src), "3\n3\n3\n");
+    }
+
+    #[test]
+    fn assignment_as_tail_expression_returns_value() {
+        let src = "fn f() -> int {\n    var x = 1\n    if x == 1 then 100 else x = 200\n}\nprint(f())\n";
+        assert_eq!(out(src), "100\n");
+    }
+
+    #[test]
     fn fixed_length_list_initializes_zeros() {
         let src = "let n = 3\nlet xs = [ ... n ]\nprint(xs)\nprint(xs.length)\n";
         assert_eq!(out(src), "[0, 0, 0]\n3\n");
