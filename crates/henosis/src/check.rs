@@ -2,6 +2,12 @@
 
 use crate::parser::{Node, NodeKind};
 use crate::symbols::{Resolution, SymbolTable, resolve};
+use std::collections::{HashMap, HashSet};
+
+/// 任何类型上都不会报错的成员：语言内建或标准库约定。
+const UNIVERSAL_MEMBERS: &[&str] = &[
+    "clone", "to", "format", "length", "isEmpty", "toString", "equals", "hash", "okOr", "map",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckError {
@@ -11,9 +17,194 @@ pub struct CheckError {
 
 pub fn check(root: &Node, table: &SymbolTable) -> Vec<CheckError> {
     let resolution = resolve(root, table);
+    let types = build_types(root);
+    let vars = infer_bindings(root, &types);
+    let pattern_bindings = collect_pattern_bindings(root);
     let mut errors = Vec::new();
-    walk(root, root, table, &resolution, &mut errors);
+    walk(
+        root,
+        root,
+        table,
+        &resolution,
+        &types,
+        &vars,
+        &pattern_bindings,
+        &mut errors,
+    );
     errors
+}
+
+#[derive(Debug, Default)]
+struct TypeInfo {
+    fields: Vec<String>,
+    methods: Vec<String>,
+}
+
+fn build_types(root: &Node) -> HashMap<String, TypeInfo> {
+    let mut types = HashMap::new();
+    fn walk(node: &Node, types: &mut HashMap<String, TypeInfo>) {
+        if matches!(
+            node.kind,
+            NodeKind::Record | NodeKind::Class | NodeKind::Interface
+        ) {
+            if let Some(name) = &node.text {
+                let mut info = TypeInfo::default();
+                for child in &node.children {
+                    if child.kind == NodeKind::Block {
+                        for item in &child.children {
+                            match item.kind {
+                                NodeKind::Field => {
+                                    if let Some(f) = &item.text {
+                                        info.fields.push(f.clone());
+                                    }
+                                }
+                                NodeKind::Fn => {
+                                    if let Some(m) = &item.text {
+                                        info.methods.push(m.clone());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                types.insert(name.clone(), info);
+            }
+        }
+        for child in &node.children {
+            walk(child, types);
+        }
+    }
+    walk(root, &mut types);
+    types
+}
+
+/// 变量名 → 类型名。只有两类来源：显式注解，或 `let x = TypeName(...)`。
+fn infer_bindings(root: &Node, types: &HashMap<String, TypeInfo>) -> HashMap<String, String> {
+    let mut vars = HashMap::new();
+    fn walk(node: &Node, types: &HashMap<String, TypeInfo>, vars: &mut HashMap<String, String>) {
+        if node.kind == NodeKind::Decl {
+            let annotated = node.children.iter().any(|c| {
+                matches!(
+                    c.kind,
+                    NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                )
+            });
+            if annotated {
+                for child in &node.children {
+                    walk(child, types, vars);
+                }
+                return;
+            }
+            if let (Some(name), Some(value)) = (&node.text, node.children.last()) {
+                if value.kind == NodeKind::Call {
+                    if let Some(callee) = value.children.first() {
+                        if callee.kind == NodeKind::Name {
+                            if let Some(ty) = &callee.text {
+                                if types.contains_key(ty) {
+                                    vars.insert(name.clone(), ty.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for child in &node.children {
+            walk(child, types, vars);
+        }
+    }
+    walk(root, types, &mut vars);
+    vars
+}
+
+fn collect_pattern_bindings(root: &Node) -> HashSet<String> {
+    let mut names = HashSet::new();
+    fn walk(node: &Node, names: &mut HashSet<String>) {
+        if node.kind == NodeKind::Pattern {
+            fn gather(node: &Node, names: &mut HashSet<String>) {
+                if node.kind == NodeKind::Name {
+                    if let Some(name) = &node.text {
+                        names.insert(name.clone());
+                    }
+                }
+                for child in &node.children {
+                    gather(child, names);
+                }
+            }
+            gather(node, names);
+        }
+        for child in &node.children {
+            walk(child, names);
+        }
+    }
+    walk(root, &mut names);
+    names
+}
+
+fn type_of(
+    expr: &Node,
+    table: &SymbolTable,
+    vars: &HashMap<String, String>,
+    pattern_bindings: &HashSet<String>,
+) -> Option<String> {
+    match expr.kind {
+        NodeKind::Name => {
+            let name = expr.text.as_deref()?;
+            if pattern_bindings.contains(name) {
+                return None;
+            }
+            if let Some(ty) = vars.get(name) {
+                return Some(ty.clone());
+            }
+            table
+                .symbols
+                .iter()
+                .rev()
+                .find(|s| s.name == name && s.type_name.is_some())
+                .and_then(|s| s.type_name.clone())
+        }
+        NodeKind::Call => {
+            let callee = expr.children.first()?;
+            if callee.kind == NodeKind::Name {
+                let name = callee.text.as_deref()?;
+                table
+                    .symbols
+                    .iter()
+                    .rev()
+                    .find(|s| s.name == name && s.kind == "fn")
+                    .and_then(|s| s.type_name.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn check_member(
+    node: &Node,
+    table: &SymbolTable,
+    types: &HashMap<String, TypeInfo>,
+    vars: &HashMap<String, String>,
+    pattern_bindings: &HashSet<String>,
+    errors: &mut Vec<CheckError>,
+) {
+    let Some(receiver) = node.children.first() else { return };
+    let Some(label) = node.text.as_deref() else { return };
+    let member = label.trim_start_matches("?.").trim_start_matches('.');
+    if UNIVERSAL_MEMBERS.contains(&member) {
+        return;
+    }
+    let Some(ty) = type_of(receiver, table, vars, pattern_bindings) else { return };
+    let Some(info) = types.get(&ty) else { return };
+    if info.fields.iter().any(|f| f == member) || info.methods.iter().any(|m| m == member) {
+        return;
+    }
+    errors.push(CheckError {
+        start: node.start,
+        message: format!("类型 {ty} 没有成员 {member}"),
+    });
 }
 
 #[derive(Debug, Default)]
@@ -48,13 +239,19 @@ fn walk(
     root: &Node,
     table: &SymbolTable,
     resolution: &Resolution,
+    types: &HashMap<String, TypeInfo>,
+    vars: &HashMap<String, String>,
+    pattern_bindings: &HashSet<String>,
     errors: &mut Vec<CheckError>,
 ) {
     if node.kind == NodeKind::Call {
         check_call(node, root, table, resolution, errors);
     }
+    if node.kind == NodeKind::Member {
+        check_member(node, table, types, vars, pattern_bindings, errors);
+    }
     for child in &node.children {
-        walk(child, root, table, resolution, errors);
+        walk(child, root, table, resolution, types, vars, pattern_bindings, errors);
     }
 }
 
@@ -177,6 +374,37 @@ mod tests {
         let errors = errors_of("fn f(a: Integer) -> Integer => a\nf(b: 1)\n");
         assert_eq!(errors.len(), 1);
         assert!(errors[0].message.contains("没有名为"), "{errors:?}");
+    }
+
+    #[test]
+    fn existing_field_is_ok() {
+        let errors = errors_of(
+            "record Point {\n    x: Integer\n    y: Integer\n}\nlet p = Point(x: 1, y: 2)\nlet a = p.x\n",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn missing_field_is_reported() {
+        let errors = errors_of(
+            "record Point {\n    x: Integer\n}\nlet p = Point(x: 1)\nlet a = p.z\n",
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].message.contains("没有成员 z"), "{errors:?}");
+    }
+
+    #[test]
+    fn method_call_is_ok() {
+        let errors = errors_of(
+            "class Counter {\n    prv_n: Integer\n    fn bump() -> Integer => prv_n\n}\nlet c = Counter(prv_n: 0)\nlet v = c.bump()\n",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn unknown_receiver_type_is_skipped() {
+        let errors = errors_of("let s = \"x\"\nlet n = s.length\n");
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]

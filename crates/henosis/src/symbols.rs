@@ -11,6 +11,8 @@ pub struct Symbol {
     pub kind: &'static str,
     pub scope: usize,
     pub start: usize,
+    /// 声明的类型名（变量/字段/形参的注解，或函数返回类型）
+    pub type_name: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -147,6 +149,7 @@ fn walk(
                 kind,
                 scope,
                 start: node.start,
+                type_name: crate::symbols::type_name_of(node),
             };
             if UNIQUE_KINDS.contains(&kind)
                 && table
@@ -174,6 +177,7 @@ fn walk(
                         kind: "variant",
                         scope,
                         start: member.start,
+                        type_name: None,
                     });
                 }
             }
@@ -275,4 +279,21 @@ mod resolve_tests {
         let resolution = resolve(&root, &table);
         assert!(resolution.unresolved.iter().any(|u| u.name == "missing"));
     }
+}
+
+/// 取出节点上直接挂着的类型名（Type / TypeNullable / DecoratedType 的第一个基础类型）。
+pub fn type_name_of(node: &Node) -> Option<String> {
+    fn base(node: &Node) -> Option<String> {
+        match node.kind {
+            NodeKind::Type => node.text.clone(),
+            NodeKind::TypeNullable | NodeKind::DecoratedType => {
+                node.children.first().and_then(base)
+            }
+            _ => None,
+        }
+    }
+    node.children
+        .iter()
+        .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType))
+        .and_then(base)
 }
