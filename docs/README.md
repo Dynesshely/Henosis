@@ -1,0 +1,13 @@
+# 文档索引
+
+| 文件 | 内容 |
+|---|---|
+| [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
+| [open-questions.md](open-questions.md) | 待决问题登记表（语法 / 解析 / 语义 / 工具链） |
+| [dev-environment.md](dev-environment.md) | 构建环境与本机 MSVC 问题 |
+| [decisions/0001](decisions/0001-codename-henosis.md) | 项目代号 |
+| [decisions/0002](decisions/0002-tech-stack.md) | 技术栈与工程边界 |
+| [decisions/0003](decisions/0003-core-model.md) | 核心模型 |
+| [decisions/0004](decisions/0004-syntax-baseline.md) | 语法基线 |
+| [decisions/0005](decisions/0005-frontend-plan.md) | 前端计划与里程碑结论 |
+| [examples/README.md](../examples/README.md) | 示例目录约定 |
