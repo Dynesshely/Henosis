@@ -62,6 +62,21 @@ fn format_preserves_content() {
 }
 
 #[test]
+fn corpus_uses_lf() {
+    let mut bad = Vec::new();
+    for file in corpus() {
+        let src = fs::read_to_string(&file).unwrap();
+        if src.contains('\r') {
+            bad.push(file);
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "以下文件包含 CRLF（检查 .gitattributes 的 eol=lf）: {bad:#?}"
+    );
+}
+
+#[test]
 fn corpus_is_formatted() {
     let mut bad = Vec::new();
     for file in corpus() {
