@@ -42,7 +42,17 @@ henosis format --write <path...>    # 就地格式化
 | M2e | `for` 头解析（链式子句、绑定模式、区间、`for(x)` 标记） | ✅ 完成（for_opaque = 0） |
 | M2f | 剩余语句形式：`with` / `expect` / `override` / `on fail` / `view` 体 / `quote` / `@path` | ✅ 完成（兜底全为 0） |
 | M3a | 类型表达式结构化（泛型 / 可空 / 修饰器 / 联合） | ✅ 完成 |
-| M3b | 无损 CST（trivia 挂回），format 改从树输出 | 待开始 |
+| M3b | 符号收集（声明分作用域 + 重复定义检测） | ✅ 完成 |
+| M3c | 无损 CST（trivia 挂回），format 改从树输出 | 待开始 |
+
+## M3b 结论
+
+`symbols::collect(root)` 收集声明并分配作用域，**不做名字解析、不做类型检查**。
+
+- 作用域：模块 → 类型体（`type-body`）→ 函数体，逐层新建。
+- 名字来源：解析阶段把声明名写进 `Node.text`（`Fn` / `Class` / `Record` / `Interface` / `TypeAlias` / `View` / `Macro` / `Decl` / `Field` / `Param`）。
+- **只有函数与类型查重**：变量允许重复声明（语言规定后声明取代前值）。
+- `henosis symbols <file>` 输出符号表并把重复定义报为错误（退出码 1）。
 
 ## M3a 结论
 

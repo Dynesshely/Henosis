@@ -162,3 +162,35 @@ fn for_headers_all_parse() {
     }
     assert!(bad.is_empty(), "for 头未能解析: {bad:#?}");
 }
+
+#[test]
+fn types_all_parse() {
+    let mut bad = Vec::new();
+    for file in corpus() {
+        let src = fs::read_to_string(&file).unwrap();
+        let result = henosis::parser::parse(&src);
+        if result.stats.type_fallback > 0 {
+            bad.push((file, result.stats.type_fallback));
+        }
+    }
+    assert!(bad.is_empty(), "类型注解回退: {bad:#?}");
+}
+
+#[test]
+fn no_duplicate_definitions() {
+    let mut bad = Vec::new();
+    for file in corpus() {
+        let src = fs::read_to_string(&file).unwrap();
+        let result = henosis::parser::parse(&src);
+        let table = henosis::symbols::collect(&result.root);
+        if !table.duplicates.is_empty() {
+            let names: Vec<String> = table
+                .duplicates
+                .iter()
+                .map(|s| format!("{}({})", s.name, s.kind))
+                .collect();
+            bad.push((file, names.join(" ")));
+        }
+    }
+    assert!(bad.is_empty(), "存在重复定义: {bad:#?}");
+}

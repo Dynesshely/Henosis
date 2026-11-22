@@ -27,6 +27,7 @@ fn main() -> ExitCode {
         "format" => run_format(&args[1..]),
         "lex" => run_lex(&args[1..]),
         "parse" => run_parse(&args[1..]),
+        "symbols" => run_symbols(&args[1..]),
         "--version" | "-V" | "version" => {
             println!("henosis {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -122,6 +123,35 @@ fn run_format(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_symbols(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("用法: henosis symbols <文件>");
+        return ExitCode::from(2);
+    };
+    let src = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("读取失败 {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = henosis::parser::parse(&src);
+    let table = henosis::symbols::collect(&result.root);
+    for symbol in &table.symbols {
+        let byte = result.tokens.get(symbol.start).map(|t| t.start).unwrap_or(0);
+        let line = src[..byte].matches('\n').count() + 1;
+        println!("{:>4}  {:<8} scope {:<3} {}", line, symbol.kind, symbol.scope, symbol.name);
+    }
+    for dup in &table.duplicates {
+        eprintln!("重复定义: {} ({})", dup.name, dup.kind);
+    }
+    if table.duplicates.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
 fn run_parse(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!("用法: henosis parse <文件>");
@@ -146,8 +176,11 @@ fn run_parse(args: &[String]) -> ExitCode {
         ));
     }
     eprintln!(
-        "stats: decl_fallback={} exprstmt_fallback={} for_opaque={}",
-        result.stats.decl_fallback, result.stats.exprstmt_fallback, result.stats.for_opaque
+        "stats: decl_fallback={} exprstmt_fallback={} for_opaque={} type_fallback={}",
+        result.stats.decl_fallback,
+        result.stats.exprstmt_fallback,
+        result.stats.for_opaque,
+        result.stats.type_fallback
     );
     if result.diags.is_empty() {
         ExitCode::SUCCESS

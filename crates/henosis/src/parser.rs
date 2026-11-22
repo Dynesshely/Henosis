@@ -62,6 +62,8 @@ pub struct Stats {
     pub exprstmt_fallback: usize,
     /// for 头未能按结构解析的次数
     pub for_opaque: usize,
+    /// 类型注解未能按结构解析、退回原文区间的次数
+    pub type_fallback: usize,
 }
 
 #[derive(Debug)]
@@ -184,11 +186,16 @@ impl<'a> Parser<'a> {
     fn parse_decl(&mut self, start: usize) -> Node {
         self.pos += 1;
         let mut children = Vec::new();
-        if !self.at_eof() && self.kind() != TokenKind::Newline { self.pos += 1; }
+        let mut name: Option<String> = None;
+        if matches!(self.kind(), TokenKind::Ident | TokenKind::Backtick) {
+            name = Some(self.text().to_string());
+            self.pos += 1;
+        }
         if self.at_punct(":") {
             self.pos += 1;
-            if let Some(t) = self.parse_type() {
-                children.push(t);
+            match self.parse_type() {
+                Some(t) => children.push(t),
+                None => self.stats.type_fallback += 1,
             }
         }
         if self.at_punct("=") {
@@ -203,6 +210,7 @@ impl<'a> Parser<'a> {
         }
         let mut node = self.node(NodeKind::Decl, start);
         node.children = children;
+        node.text = name;
         node
     }
 
@@ -210,17 +218,24 @@ impl<'a> Parser<'a> {
         let mut children = Vec::new();
         self.pos += 1; // 关键字
 
+        let mut name: Option<String> = None;
+        if matches!(self.kind(), TokenKind::Ident | TokenKind::Backtick) {
+            name = Some(self.text().to_string());
+            self.pos += 1;
+        } else if matches!(self.kind(), TokenKind::Str | TokenKind::Backtick) {
+            name = Some(self.src[self.tokens[self.pos].start..self.tokens[self.pos].end].to_string());
+            self.pos += 1;
+        }
+
         if kind == NodeKind::Fn {
-            if self.kind() == TokenKind::Ident {
-                self.pos += 1; // 函数名
-            }
             if self.at_punct("(") {
                 children.extend(self.parse_params_until_rparen());
             }
             if self.at_punct("->") {
                 self.pos += 1;
-                if let Some(t) = self.parse_type() {
-                    children.push(t);
+                match self.parse_type() {
+                    Some(t) => children.push(t),
+                    None => self.stats.type_fallback += 1,
                 }
             }
         }
@@ -262,6 +277,7 @@ impl<'a> Parser<'a> {
         }
         let mut node = self.node(kind, start);
         node.children = children;
+        node.text = name;
         node
     }
 
@@ -293,6 +309,7 @@ impl<'a> Parser<'a> {
                 let ty_start = self.pos;
                 let parsed_ty = self.parse_type();
                 if parsed_ty.is_none() {
+                    self.stats.type_fallback += 1;
                     self.pos = ty_start;
                     let mut depth = 0i32;
                     while !self.at_eof() && self.kind() != TokenKind::Newline {
@@ -409,6 +426,7 @@ impl<'a> Parser<'a> {
         let ty_start = self.pos;
         let parsed = self.parse_type();
         if parsed.is_none() {
+            self.stats.type_fallback += 1;
             self.pos = ty_start;
             let mut depth = 0i32;
             while !self.at_eof() && self.kind() != TokenKind::Newline {
@@ -818,9 +836,7 @@ impl<'a> Parser<'a> {
 
     fn parse_override(&mut self, start: usize) -> Node {
         self.pos += 1;
-        let mut node = self.parse_block_stmt(start, NodeKind::Fn);
-        node.text = Some("override".into());
-        node
+        self.parse_block_stmt(start, NodeKind::Fn)
     }
 
     fn parse_on_fail(&mut self, start: usize) -> Node {
