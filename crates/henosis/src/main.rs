@@ -29,6 +29,7 @@ fn main() -> ExitCode {
         "parse" => run_parse(&args[1..]),
         "symbols" => run_symbols(&args[1..]),
         "resolve" => run_resolve(&args[1..]),
+        "check" => run_check(&args[1..]),
         "--version" | "-V" | "version" => {
             println!("henosis {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -184,6 +185,33 @@ fn run_resolve(args: &[String]) -> ExitCode {
         println!("unresolved: {}", names.join(" "));
     }
     ExitCode::SUCCESS
+}
+
+fn run_check(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("用法: henosis check <文件>");
+        return ExitCode::from(2);
+    };
+    let src = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("读取失败 {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = henosis::parser::parse(&src);
+    let table = henosis::symbols::collect(&result.root);
+    let errors = henosis::check::check(&result.root, &table);
+    for error in &errors {
+        let byte = result.tokens.get(error.start).map(|t| t.start).unwrap_or(0);
+        let line = src[..byte].matches('\n').count() + 1;
+        eprintln!("{line}: {}", error.message);
+    }
+    if errors.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
 }
 
 fn run_parse(args: &[String]) -> ExitCode {

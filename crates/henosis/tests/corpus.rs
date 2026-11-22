@@ -225,3 +225,19 @@ fn name_resolution_is_stable() {
         unresolved
     );
 }
+
+#[test]
+fn check_reports_no_errors() {
+    let mut bad = Vec::new();
+    for file in corpus() {
+        let src = fs::read_to_string(&file).unwrap();
+        let result = henosis::parser::parse(&src);
+        let table = henosis::symbols::collect(&result.root);
+        let errors = henosis::check::check(&result.root, &table);
+        if !errors.is_empty() {
+            let msgs: Vec<String> = errors.iter().map(|e| e.message.clone()).collect();
+            bad.push((file, msgs.join("; ")));
+        }
+    }
+    assert!(bad.is_empty(), "检查报错: {bad:#?}");
+}
