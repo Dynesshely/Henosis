@@ -1,0 +1,67 @@
+# 语言服务器契约
+
+`henosis lsp --stdio` 尚未实现。本文是**实现规格**，扩展按此对接。
+
+## 启动
+
+```
+henosis lsp --stdio
+```
+
+- 通信：LSP over stdio（`Content-Length` 分帧）。
+- 不做 socket / 端口模式（避免防火墙与多实例问题）。
+- 进程退出条件：`exit` 通知或 stdin 关闭。
+
+## 位置编码
+
+LSP 规定 `Position.character` 以 **UTF-16 code unit** 计。仓库内部所有位置都是**字节偏移**（`Node.start` 指向 token 下标，token 带字节区间）。
+
+> 实现者必须在 server 内部完成 byte ↔ UTF-16 转换，**不要**让客户端做。含 emoji 或中文注释的行是必测项。
+
+## 能力清单
+
+| 能力 | LSP 方法 | 状态 | 说明 |
+|---|---|---|---|
+| 诊断 | `textDocument/publishDiagnostics` | 待实现 | 数据来自 `check`：实参数目、成员访问、`?` 传播、符号重复定义 |
+| 语义高亮 | `textDocument/semanticTokens/full` | 待实现 | 映射见 [semantic-tokens.md](semantic-tokens.md) |
+| 补全 | `textDocument/completion` | 待实现 | 场景见 [completion.md](completion.md) |
+| 悬停 | `textDocument/hover` | 待实现 | 显示声明类型与标准库文档摘要 |
+| 跳转定义 | `textDocument/definition` | 待实现 | 依赖 `symbols::resolve` 的结果 |
+| 文档符号 | `textDocument/documentSymbol` | 待实现 | 模块 → 类型 → 方法三层 |
+| 格式化 | `textDocument/formatting` | 待实现 | 复用 `fmt::format_source`，整文件替换 |
+| 折叠 | `textDocument/foldingRange` | 可选 | 按 Block 节点 |
+| 代码操作 | `textDocument/codeAction` | 可选 | 例如"未解析名字 → 添加 import" |
+
+未列出的能力一律不声明（`capabilities` 里不出现），避免客户端期待落空。
+
+## 诊断
+
+- 每条诊断必须有 `range`、`severity`、`message`、`source: "henosis"`。
+- 严重级别：语法/检查错误 `Error`；已知欠账（如未解析的标准库名字）不出诊断。
+- **一次解析产出全部诊断**，不要按需分次计算。
+- 解析失败时：只报语法错误，且**清空**上一次的语义诊断（避免残留）。
+
+## 补全的返回约定
+
+- `CompletionItem.kind` 必须区分：`Variable` / `Field` / `Method` / `Function` / `EnumMember`（union 变体）/ `Keyword` / `Module`。
+- 需要排序时给 `sortText`：局部（`0`）< 模块级（`1`）< import（`2`）< 标准库（`3`）。
+- 前导点补全（`.to(.|`）只返回该选项集的成员，**不要**混入普通成员。
+
+## 配置（`workspace/configuration`）
+
+| 键 | 类型 | 默认 | 含义 |
+|---|---|---|---|
+| `henosis.checkOnSave` | boolean | `true` | 保存时跑 `check` |
+| `henosis.formatOnSave` | boolean | `false` | 保存时格式化 |
+| `henosis.maxDiagnostics` | number | `200` | 单文件诊断上限 |
+
+## 失败与降级
+
+- 解析器目前**没有错误恢复**：语法错误后可能整文件退化。因此 server 必须在解析失败时仍返回空的补全/高亮结果，而不是断开连接。
+- server 崩溃不应导致扩展失效：客户端负责重启，最多 3 次，之后提示用户检查 `henosis` 路径。
+
+## 版本
+
+- `initialize` 返回 `serverInfo: { name: "henosis", version: <cargo 版本> }`。
+- 协议版本跟随 LSP 3.17。
+- 本项目处于原型阶段，**不承诺** LSP 接口的向后兼容；破坏性变更会写进 `docs/decisions/`。
