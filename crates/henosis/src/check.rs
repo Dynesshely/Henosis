@@ -245,6 +245,74 @@ fn build_types(root: &Node) -> HashMap<String, TypeInfo> {
         }
     }
     walk(root, &mut types);
+
+    // 接口默认方法与 extend 追加的方法也算"存在的成员"
+    let mut implements: HashMap<String, Vec<String>> = HashMap::new();
+    let mut extensions: HashMap<String, Vec<String>> = HashMap::new();
+    fn collect_relations(
+        node: &Node,
+        implements: &mut HashMap<String, Vec<String>>,
+        extensions: &mut HashMap<String, Vec<String>>,
+    ) {
+        if node.kind == NodeKind::Class {
+            if let Some(name) = &node.text {
+                let list: Vec<String> = node
+                    .children
+                    .iter()
+                    .filter(|c| c.kind == NodeKind::Implements)
+                    .flat_map(|c| c.children.iter())
+                    .filter_map(|t| t.text.clone())
+                    .collect();
+                if !list.is_empty() {
+                    implements.insert(name.clone(), list);
+                }
+            }
+        }
+        if node.kind == NodeKind::Extend {
+            if let Some(name) = &node.text {
+                let entry = extensions.entry(name.clone()).or_default();
+                for child in &node.children {
+                    if child.kind == NodeKind::Block {
+                        for member in &child.children {
+                            if member.kind == NodeKind::Fn {
+                                if let Some(method) = &member.text {
+                                    entry.push(method.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for child in &node.children {
+            collect_relations(child, implements, extensions);
+        }
+    }
+    collect_relations(root, &mut implements, &mut extensions);
+
+    let inherited: Vec<(String, Vec<String>)> = implements
+        .iter()
+        .map(|(class, list)| {
+            let mut methods = Vec::new();
+            for interface in list {
+                if let Some(info) = types.get(interface) {
+                    methods.extend(info.methods.iter().cloned());
+                }
+            }
+            (class.clone(), methods)
+        })
+        .collect();
+    for (class, methods) in inherited {
+        if let Some(info) = types.get_mut(&class) {
+            info.methods.extend(methods);
+        }
+    }
+    for (target, methods) in extensions {
+        if let Some(info) = types.get_mut(&target) {
+            info.methods.extend(methods);
+        }
+    }
+
     types
 }
 
