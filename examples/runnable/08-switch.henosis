@@ -1,0 +1,15 @@
+// intent: union 变体与 switch
+// shows: type 别名 / 变体值 / switch 分支
+type Action = Attack | Defend | UsePotion
+
+fn describe(action: Action) -> String {
+    switch action {
+        Attack => "attack"
+        Defend => "defend"
+        UsePotion => "potion"
+    }
+}
+
+print(describe(Attack))
+print(describe(Defend))
+print(describe(UsePotion))

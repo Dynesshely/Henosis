@@ -31,6 +31,7 @@ pub struct Interp<'a> {
     tokens: &'a [Token],
     fns: HashMap<String, Node>,
     records: HashMap<String, Vec<String>>,
+    variants: std::collections::HashSet<String>,
     scopes: Vec<HashMap<String, Binding>>,
     out: String,
     steps: usize,
@@ -51,6 +52,7 @@ pub fn run(src: &str) -> R<String> {
         tokens: &parsed.tokens,
         fns: HashMap::new(),
         records: HashMap::new(),
+        variants: std::collections::HashSet::new(),
         scopes: vec![HashMap::new()],
         out: String::new(),
         steps: 0,
@@ -62,6 +64,7 @@ pub fn run(src: &str) -> R<String> {
                 interp.fns.insert(name.clone(), item.clone());
             }
         }
+        collect_variants(item, &mut interp.variants);
         if item.kind == NodeKind::Record {
             if let Some(name) = &item.text {
                 let fields = collect_fields(item);
@@ -80,6 +83,22 @@ pub fn run(src: &str) -> R<String> {
         }
     }
     Ok(interp.out)
+}
+
+/// union 变体：`type Action = Attack | Defend | UsePotion` 的成员可直接当值用。
+fn collect_variants(node: &Node, out: &mut std::collections::HashSet<String>) {
+    if node.kind == NodeKind::UnionType {
+        for child in &node.children {
+            if let Some(name) = &child.text {
+                if name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    out.insert(name.clone());
+                }
+            }
+        }
+    }
+    for child in &node.children {
+        collect_variants(child, out);
+    }
 }
 
 /// 记录的字段可能直接挂在 Record 下，也可能挂在它的 Block 里。
@@ -204,10 +223,25 @@ impl<'a> Interp<'a> {
                 None => Ok(Flow::Value(Value::Unit)),
             },
             NodeKind::Block => self.exec_block(node),
+            NodeKind::Switch => self.eval_switch(node).map(Flow::Value),
             NodeKind::If => self.exec_if(node),
             NodeKind::While => self.exec_while(node),
             NodeKind::For => self.exec_for(node),
-            _ => Ok(Flow::Value(Value::Unit)),
+            // 声明类节点在解释器里没有运行时效果，直接跳过
+            NodeKind::Fn
+            | NodeKind::Class
+            | NodeKind::Interface
+            | NodeKind::Record
+            | NodeKind::TypeAlias
+            | NodeKind::Import
+            | NodeKind::View
+            | NodeKind::Test
+            | NodeKind::Extend
+            | NodeKind::Macro
+            | NodeKind::DecorationSet
+            | NodeKind::Transaction => Ok(Flow::Value(Value::Unit)),
+            // 其余节点按表达式求值（switch 分支体可能是裸表达式）
+            _ => self.eval(node).map(Flow::Value),
         }
     }
 
@@ -237,6 +271,96 @@ impl<'a> Interp<'a> {
         }
         self.scopes.pop();
         Ok(Flow::Value(last))
+    }
+
+    fn eval_switch(&mut self, node: &Node) -> R<Value> {
+        let scrutinee = match node.children.first() {
+            Some(s) => self.eval(s)?,
+            None => return Ok(Value::Unit),
+        };
+        let Some(body) = node.children.iter().find(|c| c.kind == NodeKind::Block) else {
+            return Err(self.err(node.start, "switch 缺少分支"));
+        };
+        for arm in &body.children {
+            if arm.kind != NodeKind::Binary || arm.children.len() < 2 {
+                continue;
+            }
+            let pattern = &arm.children[0];
+            if let Some(bindings) = self.match_pattern(pattern, &scrutinee)? {
+                self.scopes.push(bindings);
+                let result = self.exec_stmt(&arm.children[1]);
+                self.scopes.pop();
+                return match result? {
+                    Flow::Value(v) => Ok(v),
+                    Flow::Return(v) => Ok(v),
+                    _ => Ok(Value::Unit),
+                };
+            }
+        }
+        Err(self.err(node.start, "switch 没有匹配到任何分支"))
+    }
+
+    fn match_pattern(
+        &mut self,
+        pattern: &Node,
+        value: &Value,
+    ) -> R<Option<HashMap<String, Binding>>> {
+        match pattern.kind {
+            NodeKind::Wildcard => return Ok(Some(HashMap::new())),
+            NodeKind::Pattern => {
+                let children: Vec<&Node> = pattern.children.iter().collect();
+                if children.len() > 1 {
+                    // 元组模式：按位置匹配列表
+                    let Value::List(items) = value else {
+                        return Ok(None);
+                    };
+                    if items.len() != children.len() {
+                        return Ok(None);
+                    }
+                    let mut bindings = HashMap::new();
+                    for (child, item) in children.iter().zip(items.iter()) {
+                        match self.match_pattern(child, item)? {
+                            Some(more) => bindings.extend(more),
+                            None => return Ok(None),
+                        }
+                    }
+                    return Ok(Some(bindings));
+                }
+                let Some(inner) = pattern.children.first() else {
+                    return Ok(Some(HashMap::new()));
+                };
+                return self.match_pattern(inner, value);
+            }
+            NodeKind::Name => {
+                let name = pattern.text.clone().unwrap_or_default();
+                if self.variants.contains(&name) {
+                    return Ok(if *value == Value::Variant(name) {
+                        Some(HashMap::new())
+                    } else {
+                        None
+                    });
+                }
+                // 小写名字视为绑定
+                let mut bindings = HashMap::new();
+                bindings.insert(
+                    name,
+                    Binding {
+                        value: value.clone(),
+                        mutable: false,
+                    },
+                );
+                Ok(Some(bindings))
+            }
+            NodeKind::Literal => {
+                let literal = self.literal(pattern)?;
+                Ok(if literal == *value {
+                    Some(HashMap::new())
+                } else {
+                    None
+                })
+            }
+            _ => Ok(None),
+        }
     }
 
     fn exec_if(&mut self, node: &Node) -> R<Flow> {
@@ -401,11 +525,17 @@ impl<'a> Interp<'a> {
                         _ => Value::Null,
                     });
                 }
-                self.lookup(&name)
-                    .ok_or_else(|| self.err(node.start, format!("未定义的变量 {name}")))
+                if let Some(value) = self.lookup(&name) {
+                    return Ok(value);
+                }
+                if self.variants.contains(&name) {
+                    return Ok(Value::Variant(name));
+                }
+                Err(self.err(node.start, format!("未定义的变量 {name}")))
             }
             NodeKind::Unary => self.eval_unary(node),
             NodeKind::Binary => self.eval_binary(node),
+            NodeKind::SwitchExpr | NodeKind::Switch => self.eval_switch(node),
             NodeKind::IfExpr => self.exec_if(node).map(|flow| match flow {
                 Flow::Value(v) => v,
                 Flow::Return(v) => v,
