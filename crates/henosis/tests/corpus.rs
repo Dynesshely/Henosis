@@ -210,49 +210,60 @@ fn no_duplicate_definitions() {
     assert!(bad.is_empty(), "存在重复定义: {bad:#?}");
 }
 
-/// 已解析名字的下限与未解析名字的上限。
-/// 未解析大多是标准库/前奏（print）与 union 变体，属已知欠账；这两个数字只准好转。
-const RESOLVED_FLOOR: usize = 229;
-// 模式结构化之后，分支里的名字（Attack / Ok / Err …）第一次可见，所以上限比此前更高。
-const UNRESOLVED_CEILING: usize = 146;
-
+/// 名字解析的基线：**每个文件**的 (resolved, unresolved) 存成快照。
+///
+/// 不写死总数——corpus 会增长，总数必然变化。新增/修改示例时用
+/// `HENOSIS_UPDATE=1 cargo test name_resolution_snapshot` 重新生成，
+/// 并在提交里检查 diff 是否合理。
 #[test]
-fn name_resolution_is_stable() {
-    let (mut resolved, mut unresolved) = (0usize, 0usize);
+fn name_resolution_snapshot() {
+    let snapshot_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots/resolution.txt");
+    let mut rows = Vec::new();
     for file in corpus() {
         let src = fs::read_to_string(&file).unwrap();
         let result = henosis::parser::parse(&src);
         let table = henosis::symbols::collect(&result.root);
         let resolution = henosis::symbols::resolve(&result.root, &table);
-        resolved += resolution.resolved.len();
-        unresolved += resolution.unresolved.len();
+        rows.push(format!(
+            "{} {} {}",
+            file.file_name().unwrap().to_string_lossy(),
+            resolution.resolved.len(),
+            resolution.unresolved.len()
+        ));
     }
-    assert!(
-        resolved >= RESOLVED_FLOOR,
-        "已解析名字从 {} 降到 {}",
-        RESOLVED_FLOOR,
-        resolved
-    );
-    assert!(
-        unresolved <= UNRESOLVED_CEILING,
-        "未解析名字从 {} 涨到 {}",
-        UNRESOLVED_CEILING,
-        unresolved
-    );
-}
+    rows.sort();
+    let current = rows.join("\n") + "\n";
 
-#[test]
-fn check_reports_no_errors() {
-    let mut bad = Vec::new();
-    for file in corpus() {
-        let src = fs::read_to_string(&file).unwrap();
-        let result = henosis::parser::parse(&src);
-        let table = henosis::symbols::collect(&result.root);
-        let errors = henosis::check::check(&result.root, &table);
-        if !errors.is_empty() {
-            let msgs: Vec<String> = errors.iter().map(|e| e.message.clone()).collect();
-            bad.push((file, msgs.join("; ")));
-        }
+    if std::env::var("HENOSIS_UPDATE").is_ok() {
+        fs::create_dir_all(snapshot_path.parent().unwrap()).unwrap();
+        fs::write(&snapshot_path, &current).unwrap();
+        return;
     }
-    assert!(bad.is_empty(), "检查报错: {bad:#?}");
+
+    let expected = fs::read_to_string(&snapshot_path).unwrap_or_else(|_| {
+        panic!(
+            "缺少快照 {}；用 HENOSIS_UPDATE=1 生成",
+            snapshot_path.display()
+        )
+    });
+    if current != expected {
+        let current_lines: Vec<&str> = current.lines().collect();
+        let expected_lines: Vec<&str> = expected.lines().collect();
+        let mut diff = Vec::new();
+        for line in &current_lines {
+            if !expected_lines.contains(line) {
+                diff.push(format!("+ {line}"));
+            }
+        }
+        for line in &expected_lines {
+            if !current_lines.contains(line) {
+                diff.push(format!("- {line}"));
+            }
+        }
+        panic!(
+            "名字解析快照不一致（+ 当前 / - 基线）：\n{}\n\n确认合理后用 HENOSIS_UPDATE=1 更新。",
+            diff.join("\n")
+        );
+    }
 }

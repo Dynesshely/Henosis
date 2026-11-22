@@ -1,0 +1,3 @@
+// intent: 最小可运行程序；也是解释器的第一个验收用例
+// shows: print / 字符串
+print("hello, world")

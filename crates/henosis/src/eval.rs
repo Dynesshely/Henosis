@@ -1,0 +1,791 @@
+//! 树遍历解释器（阶段 1 起步）。范围与偏离见 docs/decisions/0006-interpreter-plan.md。
+
+use crate::lexer::Token;
+use crate::parser::{Node, NodeKind, parse};
+use crate::value::Value;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone)]
+pub struct RuntimeError {
+    pub line: usize,
+    pub message: String,
+}
+
+type R<T> = Result<T, RuntimeError>;
+
+enum Flow {
+    Value(Value),
+    Return(Value),
+    Break,
+    Continue,
+}
+
+#[derive(Clone)]
+struct Binding {
+    value: Value,
+    mutable: bool,
+}
+
+pub struct Interp<'a> {
+    src: &'a str,
+    tokens: &'a [Token],
+    fns: HashMap<String, Node>,
+    scopes: Vec<HashMap<String, Binding>>,
+    out: String,
+    steps: usize,
+}
+
+const STEP_LIMIT: usize = 5_000_000;
+
+pub fn run(src: &str) -> R<String> {
+    let parsed = parse(src);
+    if let Some(diag) = parsed.diags.first() {
+        return Err(RuntimeError {
+            line: line_of(src, diag.start),
+            message: format!("语法错误: {}", diag.message),
+        });
+    }
+    let mut interp = Interp {
+        src,
+        tokens: &parsed.tokens,
+        fns: HashMap::new(),
+        scopes: vec![HashMap::new()],
+        out: String::new(),
+        steps: 0,
+    };
+    // 先登记顶层函数，允许前向调用
+    for item in &parsed.root.children {
+        if item.kind == NodeKind::Fn {
+            if let Some(name) = &item.text {
+                interp.fns.insert(name.clone(), item.clone());
+            }
+        }
+    }
+    for item in &parsed.root.children {
+        if item.kind == NodeKind::Fn {
+            continue;
+        }
+        match interp.exec_stmt(item)? {
+            Flow::Value(_) | Flow::Continue => {}
+            Flow::Return(v) => return Ok(format!("{}{}", interp.out, v)),
+            Flow::Break => return Err(interp.err(item.start, "break 出现在循环之外")),
+        }
+    }
+    Ok(interp.out)
+}
+
+fn line_of(src: &str, byte: usize) -> usize {
+    src[..byte.min(src.len())].matches('\n').count() + 1
+}
+
+impl<'a> Interp<'a> {
+    fn err(&self, start: usize, message: impl Into<String>) -> RuntimeError {
+        RuntimeError {
+            line: line_of(self.src, start),
+            message: message.into(),
+        }
+    }
+
+    fn tick(&mut self) -> R<()> {
+        self.steps += 1;
+        if self.steps > STEP_LIMIT {
+            return Err(RuntimeError {
+                line: 0,
+                message: "执行步数超限（疑似死循环）".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn lookup(&self, name: &str) -> Option<Value> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(b) = scope.get(name) {
+                return Some(b.value.clone());
+            }
+        }
+        None
+    }
+
+    fn assign(&mut self, name: &str, value: Value, start: usize) -> R<()> {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(b) = scope.get_mut(name) {
+                if !b.mutable {
+                    return Err(self.err(start, format!("{name} 是不可变绑定")));
+                }
+                b.value = value;
+                return Ok(());
+            }
+        }
+        Err(self.err(start, format!("未定义的变量 {name}")))
+    }
+
+    fn bind(&mut self, name: &str, value: Value, mutable: bool) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), Binding { value, mutable });
+        }
+    }
+
+    fn exec_stmt(&mut self, node: &Node) -> R<Flow> {
+        self.tick()?;
+        match node.kind {
+            NodeKind::Decl => {
+                let name = node.text.clone().unwrap_or_default();
+                let keyword = self
+                    .tokens
+                    .get(node.start)
+                    .map(|t| t.text(self.src).to_string())
+                    .unwrap_or_default();
+                let mutable = keyword == "var";
+                let value = match node.children.last() {
+                    Some(last)
+                        if !matches!(
+                            last.kind,
+                            NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                        ) =>
+                    {
+                        self.eval(last)?
+                    }
+                    _ => Value::Null,
+                };
+                self.bind(&name, value, mutable);
+                Ok(Flow::Value(Value::Unit))
+            }
+            NodeKind::ExprStmt if node.text.as_deref() == Some("break") => Ok(Flow::Break),
+            NodeKind::ExprStmt if node.text.as_deref() == Some("continue") => Ok(Flow::Continue),
+            NodeKind::ExprStmt => match node.children.first() {
+                Some(expr) => {
+                    if let NodeKind::Unary = expr.kind {
+                        if expr.text.as_deref() == Some("return") {
+                            let value = match expr.children.first() {
+                                Some(inner) => self.eval(inner)?,
+                                None => Value::Unit,
+                            };
+                            return Ok(Flow::Return(value));
+                        }
+                    }
+                    Ok(Flow::Value(self.eval(expr)?))
+                }
+                None => Ok(Flow::Value(Value::Unit)),
+            },
+            NodeKind::Block => self.exec_block(node),
+            NodeKind::If => self.exec_if(node),
+            NodeKind::While => self.exec_while(node),
+            NodeKind::For => self.exec_for(node),
+            _ => Ok(Flow::Value(Value::Unit)),
+        }
+    }
+
+    fn exec_block(&mut self, node: &Node) -> R<Flow> {
+        self.scopes.push(HashMap::new());
+        let mut last = Value::Unit;
+        for stmt in &node.children {
+            match self.exec_stmt(stmt) {
+                Ok(Flow::Value(v)) => last = v,
+                Ok(Flow::Return(v)) => {
+                    self.scopes.pop();
+                    return Ok(Flow::Return(v));
+                }
+                Ok(Flow::Break) => {
+                    self.scopes.pop();
+                    return Ok(Flow::Break);
+                }
+                Ok(Flow::Continue) => {
+                    self.scopes.pop();
+                    return Ok(Flow::Continue);
+                }
+                Err(e) => {
+                    self.scopes.pop();
+                    return Err(e);
+                }
+            }
+        }
+        self.scopes.pop();
+        Ok(Flow::Value(last))
+    }
+
+    fn exec_if(&mut self, node: &Node) -> R<Flow> {
+        let cond = match node.children.first() {
+            Some(c) => c,
+            None => return Ok(Flow::Value(Value::Unit)),
+        };
+        let cond_value = self.eval(cond)?;
+        let taken = cond_value.truthy().ok_or_else(|| self.err(cond.start, "if 条件不是布尔值"))?;
+        let branches: Vec<&Node> = node.children.iter().skip(1).collect();
+        // then 分支是第一个非条件子节点，else 是第二个
+        if taken {
+            if let Some(then_branch) = branches.first() {
+                return self.exec_stmt(then_branch);
+            }
+            Ok(Flow::Value(Value::Unit))
+        } else if let Some(else_branch) = branches.get(1) {
+            self.exec_stmt(else_branch)
+        } else {
+            Ok(Flow::Value(Value::Unit))
+        }
+    }
+
+    fn exec_while(&mut self, node: &Node) -> R<Flow> {
+        let Some(cond) = node.children.first() else {
+            return Ok(Flow::Value(Value::Unit));
+        };
+        let Some(body) = node.children.last() else {
+            return Ok(Flow::Value(Value::Unit));
+        };
+        while self.eval(cond)?.truthy().unwrap_or(false) {
+            self.tick()?;
+            match self.exec_stmt(body)? {
+                Flow::Return(v) => return Ok(Flow::Return(v)),
+                Flow::Break => break,
+                _ => {}
+            }
+        }
+        Ok(Flow::Value(Value::Unit))
+    }
+
+    fn exec_for(&mut self, node: &Node) -> R<Flow> {
+        let clauses: Vec<&Node> = node
+            .children
+            .iter()
+            .filter(|c| c.kind == NodeKind::ForClause)
+            .collect();
+        let body = node
+            .children
+            .iter()
+            .find(|c| c.kind == NodeKind::Block || c.kind == NodeKind::ExprStmt);
+        if clauses.is_empty() {
+            return Ok(Flow::Value(Value::Unit));
+        }
+        self.run_clauses(&clauses, 0, body)
+    }
+
+    fn run_clauses(&mut self, clauses: &[&Node], index: usize, body: Option<&Node>) -> R<Flow> {
+        let clause = clauses[index];
+        let pattern = match clause.children.first() {
+            Some(p) if p.kind == NodeKind::Pattern => p,
+            _ => return Ok(Flow::Value(Value::Unit)),
+        };
+        let iterable = match clause.children.get(1) {
+            Some(i) => i,
+            None => return Ok(Flow::Value(Value::Unit)),
+        };
+        let items: Vec<(Option<usize>, Value)> = self.iterable(iterable)?;
+        let bindings: Vec<String> = pattern
+            .children
+            .iter()
+            .filter_map(|c| c.text.clone())
+            .collect();
+
+        self.scopes.push(HashMap::new());
+        let mut result = Flow::Value(Value::Unit);
+        'outer: for (idx, value) in items {
+            self.tick()?;
+            {
+                let scope = self.scopes.last_mut().unwrap();
+                if bindings.len() >= 2 {
+                    scope.insert(
+                        bindings[0].clone(),
+                        Binding { value: Value::Int(idx.unwrap_or(0) as i128), mutable: false },
+                    );
+                    scope.insert(bindings[1].clone(), Binding { value, mutable: false });
+                } else if let Some(name) = bindings.first() {
+                    scope.insert(name.clone(), Binding { value, mutable: false });
+                }
+            }
+            let step = if index + 1 < clauses.len() {
+                self.run_clauses(clauses, index + 1, body)?
+            } else if let Some(b) = body {
+                self.exec_stmt(b)?
+            } else {
+                Flow::Value(Value::Unit)
+            };
+            match step {
+                Flow::Return(v) => {
+                    result = Flow::Return(v);
+                    break 'outer;
+                }
+                Flow::Break => {
+                    result = Flow::Value(Value::Unit);
+                    break 'outer;
+                }
+                Flow::Continue => continue,
+                Flow::Value(_) => {}
+            }
+        }
+        self.scopes.pop();
+        Ok(result)
+    }
+
+    fn iterable(&mut self, node: &Node) -> R<Vec<(Option<usize>, Value)>> {
+        if node.kind == NodeKind::Binary {
+            match node.text.as_deref() {
+                Some("..") | Some("...") => {
+                    let lo = self.eval(&node.children[0])?;
+                    let hi = self.eval(&node.children[1])?;
+                    let (Value::Int(lo), Value::Int(hi)) = (lo, hi) else {
+                        return Err(self.err(node.start, "区间端点必须是整数"));
+                    };
+                    let inclusive = node.text.as_deref() == Some("...");
+                    let end = if inclusive { hi + 1 } else { hi };
+                    let mut items = Vec::new();
+                    let mut i = lo;
+                    while i < end {
+                        items.push((None, Value::Int(i)));
+                        i += 1;
+                    }
+                    return Ok(items);
+                }
+                _ => {}
+            }
+        }
+        match self.eval(node)? {
+            Value::List(items) => Ok(items
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| (Some(i), v))
+                .collect()),
+            Value::Str(s) => Ok(s
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (Some(i), Value::Str(c.to_string())))
+                .collect()),
+            _ => Err(self.err(node.start, "for 的迭代表达式不是可迭代值")),
+        }
+    }
+
+    fn eval(&mut self, node: &Node) -> R<Value> {
+        self.tick()?;
+        match node.kind {
+            NodeKind::Literal => self.literal(node),
+            NodeKind::Name => {
+                let name = node.text.clone().unwrap_or_default();
+                if matches!(name.as_str(), "true" | "false" | "null") {
+                    return Ok(match name.as_str() {
+                        "true" => Value::Bool(true),
+                        "false" => Value::Bool(false),
+                        _ => Value::Null,
+                    });
+                }
+                self.lookup(&name)
+                    .ok_or_else(|| self.err(node.start, format!("未定义的变量 {name}")))
+            }
+            NodeKind::Unary => self.eval_unary(node),
+            NodeKind::Binary => self.eval_binary(node),
+            NodeKind::IfExpr => self.exec_if(node).map(|flow| match flow {
+                Flow::Value(v) => v,
+                Flow::Return(v) => v,
+                _ => Value::Unit,
+            }),
+            NodeKind::List => {
+                let mut items = Vec::new();
+                for child in &node.children {
+                    if child.kind == NodeKind::Hole {
+                        items.push(Value::Null);
+                        continue;
+                    }
+                    items.push(self.eval(child)?);
+                }
+                Ok(Value::List(items))
+            }
+            NodeKind::Index => {
+                let target = self.eval(&node.children[0])?;
+                let index = self.eval(&node.children[1])?;
+                match (target, index) {
+                    (Value::List(items), Value::Int(i)) => items
+                        .get(i as usize)
+                        .cloned()
+                        .ok_or_else(|| self.err(node.start, format!("下标越界: {i}"))),
+                    _ => Err(self.err(node.start, "只支持列表下标")),
+                }
+            }
+            NodeKind::Call => self.eval_call(node),
+            NodeKind::Postfix => Err(self.err(node.start, "? 传播在解释器中尚未实现")),
+            NodeKind::Member => Err(self.err(node.start, "方法调用在解释器中尚未实现")),
+            NodeKind::Lambda => Err(self.err(node.start, "lambda 在解释器中尚未实现")),
+            _ => Err(self.err(node.start, "该表达式在解释器中尚未实现")),
+        }
+    }
+
+    fn literal(&mut self, node: &Node) -> R<Value> {
+        let text = node.text.clone().unwrap_or_default();
+        match text.as_str() {
+            "true" => return Ok(Value::Bool(true)),
+            "false" => return Ok(Value::Bool(false)),
+            "null" => return Ok(Value::Null),
+            _ => {}
+        }
+        if text.starts_with('"') {
+            let inner = text.trim_start_matches('"').trim_end_matches('"');
+            return self.interpolate(inner, node.start);
+        }
+        if let Some(hex) = text.strip_prefix("0x") {
+            let digits = hex.replace('_', "").replace('b', "");
+            return i128::from_str_radix(&digits, 16)
+                .map(Value::Int)
+                .map_err(|_| self.err(node.start, format!("无法解析整数 {text}")));
+        }
+        let cleaned = text.replace('_', "");
+        if cleaned.contains('.') || cleaned.contains('e') || cleaned.contains('E') {
+            return cleaned
+                .parse::<f64>()
+                .map(Value::Float)
+                .map_err(|_| self.err(node.start, format!("无法解析数值 {text}")));
+        }
+        if let Some(num) = cleaned.strip_suffix('b') {
+            if let Ok(v) = num.parse::<i128>() {
+                return Ok(Value::Int(v));
+            }
+        }
+        cleaned
+            .parse::<i128>()
+            .map(Value::Int)
+            .map_err(|_| self.err(node.start, format!("无法解析整数 {text}")))
+    }
+
+    fn interpolate(&mut self, text: &str, start: usize) -> R<Value> {
+        let mut out = String::new();
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '\\' if i + 1 < chars.len() => {
+                    out.push(match chars[i + 1] {
+                        'n' => '\n',
+                        't' => '\t',
+                        other => other,
+                    });
+                    i += 2;
+                }
+                '{' => {
+                    let mut j = i + 1;
+                    let mut inner = String::new();
+                    while j < chars.len() && chars[j] != '}' {
+                        inner.push(chars[j]);
+                        j += 1;
+                    }
+                    let value = self.eval_str(&inner, start)?;
+                    out.push_str(&value.to_string());
+                    i = j + 1;
+                }
+                c => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        Ok(Value::Str(out))
+    }
+
+    fn eval_str(&mut self, expr: &str, start: usize) -> R<Value> {
+        let parsed = parse(expr);
+        if let Some(diag) = parsed.diags.first() {
+            return Err(self.err(start, format!("插值表达式有语法错误: {}", diag.message)));
+        }
+        let Some(first) = parsed.root.children.first() else {
+            return Ok(Value::Unit);
+        };
+        match first.kind {
+            NodeKind::ExprStmt => {
+                if let Some(inner) = first.children.first() {
+                    self.eval(inner)
+                } else {
+                    Ok(Value::Unit)
+                }
+            }
+            _ => Err(self.err(start, "插值里只能是表达式")),
+        }
+    }
+
+    fn eval_unary(&mut self, node: &Node) -> R<Value> {
+        let op = node.text.clone().unwrap_or_default();
+        let value = match node.children.first() {
+            Some(inner) => self.eval(inner)?,
+            None => Value::Unit,
+        };
+        match op.as_str() {
+            "-" => match value {
+                Value::Int(i) => Ok(Value::Int(-i)),
+                Value::Float(f) => Ok(Value::Float(-f)),
+                _ => Err(self.err(node.start, "一元 - 需要数值")),
+            },
+            "not" | "!" => match value.truthy() {
+                Some(b) => Ok(Value::Bool(!b)),
+                None => Err(self.err(node.start, "not 需要布尔值")),
+            },
+            "assert" => {
+                if value.truthy() == Some(true) {
+                    Ok(value)
+                } else {
+                    Err(self.err(node.start, "断言失败"))
+                }
+            }
+            "return" => Ok(value),
+            other => Err(self.err(node.start, format!("未知一元运算符 {other}"))),
+        }
+    }
+
+    fn eval_binary(&mut self, node: &Node) -> R<Value> {
+        let op = node.text.clone().unwrap_or_default();
+        // 赋值类是右结合的，且左侧不求值
+        if matches!(op.as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=") {
+            return self.eval_assign(node, &op);
+        }
+        // 短路
+        match op.as_str() {
+            "and" => {
+                let lhs = self.eval(&node.children[0])?;
+                if lhs.truthy() == Some(false) {
+                    return Ok(Value::Bool(false));
+                }
+                let rhs = self.eval(&node.children[1])?;
+                return Ok(Value::Bool(rhs.truthy().unwrap_or(false)));
+            }
+            "or" => {
+                let lhs = self.eval(&node.children[0])?;
+                if lhs.truthy() == Some(true) {
+                    return Ok(Value::Bool(true));
+                }
+                let rhs = self.eval(&node.children[1])?;
+                return Ok(Value::Bool(rhs.truthy().unwrap_or(false)));
+            }
+            "??" => {
+                let lhs = self.eval(&node.children[0])?;
+                if lhs == Value::Null {
+                    return self.eval(&node.children[1]);
+                }
+                return Ok(lhs);
+            }
+            _ => {}
+        }
+        let lhs = self.eval(&node.children[0])?;
+        let rhs = self.eval(&node.children[1])?;
+        match op.as_str() {
+            "is" => Ok(Value::Bool(lhs == rhs)),
+            "is not" => Ok(Value::Bool(lhs != rhs)),
+            "==" => Ok(Value::Bool(lhs == rhs)),
+            "!=" => Ok(Value::Bool(lhs != rhs)),
+            "<" | "<=" | ">" | ">=" => compare(&lhs, &rhs, &op, self, node.start),
+            "+" => add(&lhs, &rhs, self, node.start),
+            "-" | "*" | "/" | "%" | "**" => arith(&lhs, &rhs, &op, self, node.start),
+            other => Err(self.err(node.start, format!("未知二元运算符 {other}"))),
+        }
+    }
+
+    fn eval_assign(&mut self, node: &Node, op: &str) -> R<Value> {
+        let target = &node.children[0];
+        if target.kind != NodeKind::Name {
+            return Err(self.err(node.start, "目前只支持给变量赋值"));
+        }
+        let name = target.text.clone().unwrap_or_default();
+        let rhs = self.eval(&node.children[1])?;
+        let value = if op == "=" {
+            rhs
+        } else {
+            let current = self
+                .lookup(&name)
+                .ok_or_else(|| self.err(node.start, format!("未定义的变量 {name}")))?;
+            let bin = &op[..op.len() - 1];
+            match bin {
+                "+" => add(&current, &rhs, self, node.start)?,
+                "-" | "*" | "/" | "%" => arith(&current, &rhs, bin, self, node.start)?,
+                _ => return Err(self.err(node.start, "未知复合赋值")),
+            }
+        };
+        self.assign(&name, value.clone(), node.start)?;
+        Ok(value)
+    }
+
+    fn eval_call(&mut self, node: &Node) -> R<Value> {
+        let callee = match node.children.first() {
+            Some(c) => c,
+            None => return Err(self.err(node.start, "调用缺少被调者")),
+        };
+        if callee.kind != NodeKind::Name {
+            return Err(self.err(node.start, "目前只支持按名调用"));
+        }
+        let name = callee.text.clone().unwrap_or_default();
+        let mut args = Vec::new();
+        for arg in node.children.iter().skip(1) {
+            if arg.kind == NodeKind::Param {
+                if let Some(value) = arg.children.first() {
+                    args.push(self.eval(value)?);
+                }
+            }
+        }
+        match name.as_str() {
+            "print" | "write" => {
+                for value in &args {
+                    let text = value.to_string();
+                    self.out.push_str(&text);
+                }
+                if name == "print" {
+                    self.out.push('\n');
+                }
+                return Ok(Value::Unit);
+            }
+            _ => {}
+        }
+        let Some(f) = self.fns.get(&name).cloned() else {
+            return Err(self.err(node.start, format!("未定义的函数 {name}")));
+        };
+        let params: Vec<String> = f
+            .children
+            .iter()
+            .filter(|c| c.kind == NodeKind::Param)
+            .filter_map(|p| p.text.clone())
+            .collect();
+        if args.len() != params.len() {
+            return Err(self.err(
+                node.start,
+                format!("{name} 需要 {} 个实参，实际 {}", params.len(), args.len()),
+            ));
+        }
+        self.scopes.push(HashMap::new());
+        for (param, value) in params.iter().zip(args) {
+            self.bind(param, value, true);
+        }
+        let body = f.children.iter().find(|c| c.kind == NodeKind::Block);
+        let mut result = Value::Unit;
+        if let Some(body) = body {
+            match self.exec_stmt(body)? {
+                Flow::Return(v) => result = v,
+                Flow::Value(v) => result = v,
+                Flow::Break => {
+                    self.scopes.pop();
+                    return Err(self.err(node.start, "break 出现在函数体之外"));
+                }
+                Flow::Continue => {}
+            }
+        }
+        self.scopes.pop();
+        Ok(result)
+    }
+}
+
+fn add(lhs: &Value, rhs: &Value, interp: &Interp, start: usize) -> R<Value> {
+    match (lhs, rhs) {
+        (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a + b)),
+        (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
+        (Value::Int(a), Value::Float(b)) => Ok(Value::Float(*a as f64 + b)),
+        (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a + *b as f64)),
+        (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
+        (Value::Str(a), other) => Ok(Value::Str(format!("{a}{other}"))),
+        (other, Value::Str(b)) => Ok(Value::Str(format!("{other}{b}"))),
+        _ => Err(interp.err(start, "+ 需要数值或字符串")),
+    }
+}
+
+fn arith(lhs: &Value, rhs: &Value, op: &str, interp: &Interp, start: usize) -> R<Value> {
+    let to_float = |v: &Value| -> Option<f64> {
+        match v {
+            Value::Int(i) => Some(*i as f64),
+            Value::Float(f) => Some(*f),
+            _ => None,
+        }
+    };
+    if let (Value::Int(a), Value::Int(b)) = (lhs, rhs) {
+        let (a, b) = (*a, *b);
+        return match op {
+            "-" => Ok(Value::Int(a - b)),
+            "*" => Ok(Value::Int(a * b)),
+            "/" => {
+                if b == 0 {
+                    Err(interp.err(start, "除零"))
+                } else {
+                    Ok(Value::Int(a / b))
+                }
+            }
+            "%" => {
+                if b == 0 {
+                    Err(interp.err(start, "取模零"))
+                } else {
+                    Ok(Value::Int(a % b))
+                }
+            }
+            "**" => {
+                if b < 0 || b > 63 {
+                    Err(interp.err(start, "指数超出解释器支持范围"))
+                } else {
+                    Ok(Value::Int(a.pow(b as u32)))
+                }
+            }
+            _ => Err(interp.err(start, format!("未知运算符 {op}"))),
+        };
+    }
+    match (to_float(lhs), to_float(rhs)) {
+        (Some(a), Some(b)) => match op {
+            "-" => Ok(Value::Float(a - b)),
+            "*" => Ok(Value::Float(a * b)),
+            "/" => Ok(Value::Float(a / b)),
+            "%" => Ok(Value::Float(a % b)),
+            "**" => Ok(Value::Float(a.powf(b))),
+            _ => Err(interp.err(start, format!("未知运算符 {op}"))),
+        },
+        _ => Err(interp.err(start, format!("{op} 需要数值"))),
+    }
+}
+
+fn compare(lhs: &Value, rhs: &Value, op: &str, interp: &Interp, start: usize) -> R<Value> {
+    let ord = match (lhs, rhs) {
+        (Value::Int(a), Value::Int(b)) => a.partial_cmp(b),
+        (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
+        (Value::Int(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
+        (Value::Float(a), Value::Int(b)) => a.partial_cmp(&(*b as f64)),
+        (Value::Str(a), Value::Str(b)) => a.partial_cmp(b),
+        _ => return Err(interp.err(start, "比较需要同类型数值或字符串")),
+    };
+    let Some(ord) = ord else {
+        return Ok(Value::Bool(false));
+    };
+    use std::cmp::Ordering::*;
+    Ok(Value::Bool(match op {
+        "<" => ord == Less,
+        "<=" => ord != Greater,
+        ">" => ord == Greater,
+        _ => ord != Less,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn out(src: &str) -> String {
+        run(src).unwrap_or_else(|e| panic!("第 {} 行: {}", e.line, e.message))
+    }
+
+    #[test]
+    fn arithmetic_precedence() {
+        assert_eq!(out("print(2 * 3 + 4)"), "10\n");
+        assert_eq!(out("print(2 ** 3 ** 2)"), "512\n");
+    }
+
+    #[test]
+    fn null_coalescing() {
+        assert_eq!(out("let x = null\nprint(x ?? 7)"), "7\n");
+    }
+
+    #[test]
+    fn string_interpolation() {
+        assert_eq!(out("let n = 2\nprint(\"n={n}\")"), "n=2\n");
+    }
+
+    #[test]
+    fn immutable_binding_cannot_be_reassigned() {
+        assert!(run("let a = 1\na = 2\n").is_err());
+        assert!(run("var a = 1\na = 2\nprint(a)").is_ok());
+    }
+
+    #[test]
+    fn division_by_zero_is_runtime_error() {
+        let err = run("print(1 / 0)").unwrap_err();
+        assert!(err.message.contains("除零"), "{}", err.message);
+    }
+
+    #[test]
+    fn recursion_returns_value() {
+        assert_eq!(
+            out("fn f(n: Integer) -> Integer {\n    if n < 2 {\n        n\n    } else {\n        f(n - 1) + f(n - 2)\n    }\n}\nprint(f(7))"),
+            "13\n"
+        );
+    }
+}

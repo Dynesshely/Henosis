@@ -1,0 +1,8 @@
+// intent: while 循环与可变绑定
+// shows: while / -= / 字符串插值
+var n = 3
+while n > 0 {
+    print(n)
+    n -= 1
+}
+print("done")

@@ -1,0 +1,6 @@
+// intent: 列表上的双绑定迭代
+// shows: for i, x in xs / 插值
+let xs = [10, 20, 30]
+for i, x in xs {
+    print("{i}: {x}")
+}

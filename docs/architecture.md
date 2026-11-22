@@ -24,7 +24,8 @@
 | 词法器 | ✅ 无损词法，含反引号、kebab、最长匹配 |
 | 解析器 | ✅ 语句 + 表达式（Pratt），三项兜底计数全为 0 |
 | 格式化器 | ✅ 行级三遍对齐，幂等 |
-| 语义层 | 部分：符号收集、名字解析、实参数目、成员访问；无完整类型检查 |
+| 语义层 | 部分：符号收集、名字解析、实参数目、成员访问、`?` 传播 |
+| 解释器 | ✅ 子集可运行（表达式 / 控制流 / 函数 / print），见 [0006](decisions/0006-interpreter-plan.md) |
 | 后端 | ❌ 未开始 |
 
 ## 仓库结构
@@ -36,7 +37,9 @@ crates/henosis/          前端原型（单 crate，后续可拆）
   src/parser.rs          解析：Node 树 + 三项兜底计数
   src/fmt.rs             格式化：声明组 / 字段组 / 注释列
   src/symbols.rs         符号收集与名字解析
-  src/check.rs           检查骨架（实参数目 + 成员访问）
+  src/check.rs           检查骨架（实参数目 + 成员访问 + ? 传播）
+  src/value.rs           运行时值（近似模型，见 0006）
+  src/eval.rs            树遍历解释器
   src/scan.rs            引号感知的扫描工具
   tests/corpus.rs        corpus 测试（示例即规范）
 examples/                语法样本与场景示例
@@ -73,6 +76,7 @@ scripts/cargo.ps1        构建封装（本机 MSVC 环境适配）
 | `henosis resolve <文件>` | 名字解析结果与新统计 |
 | `henosis check <文件>` | 检查（实参数目、成员访问、`?` 传播） |
 | `henosis stats <路径>` | 汇总四项兜底、解析计数与错误数 |
+| `henosis run <文件>` | 运行程序（解释器子集） |
 
 ## 示例即规范
 

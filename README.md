@@ -16,7 +16,8 @@
 | 词法器 | ✅ 无损词法 |
 | 解析器 | ✅ 语句 + 表达式（Pratt） |
 | 格式化器 | ✅ 幂等、内容保持 |
-| 语义层 / 后端 | ❌ 未开始 |
+| 解释器 | ✅ 子集可运行（`henosis run`） |
+| 语义层 | 部分：符号 / 名字解析 / 基础检查 |
 
 **32 个测试全绿**（22 单元 + 10 corpus）。
 
@@ -27,6 +28,7 @@ pwsh -NoProfile -File .\scripts\cargo.ps1 test
 pwsh -NoProfile -File .\scripts\cargo.ps1 run -- format --check examples
 pwsh -NoProfile -File .\scripts\cargo.ps1 run -- parse examples\demos\01-prettier-loop.henosis
 pwsh -NoProfile -File .\scripts\cargo.ps1 run -- stats examples
+pwsh -NoProfile -File .\scripts\cargo.ps1 run -- run examples\runnable\02-fib.henosis
 ```
 
 > 为什么要用封装脚本：本机 VS 的某个 MSVC 工具集缺少 `msvcrt.lib`，脚本会挑一个完整的。详见 [dev-environment.md](docs/dev-environment.md)。

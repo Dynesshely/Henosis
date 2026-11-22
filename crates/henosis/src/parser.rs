@@ -166,7 +166,9 @@ impl<'a> Parser<'a> {
         if matches!(first, "let" | "var" | "const") { return Some(self.parse_decl(start)); }
         if first == "break" || first == "continue" {
             self.consume_line();
-            return Some(self.node(NodeKind::ExprStmt, start));
+            let mut node = self.node(NodeKind::ExprStmt, start);
+            node.text = Some(first.to_string());
+            return Some(node);
         }
         if first == "with" { return Some(self.parse_with(start)); }
         if first == "expect" { return Some(self.parse_expect(start)); }
