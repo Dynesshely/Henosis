@@ -40,6 +40,8 @@ pub struct Interp<'a> {
     variants: std::collections::HashSet<String>,
     closures: Vec<ClosureDef>,
     classes: HashMap<String, HashMap<String, Node>>,
+    /// `?` 遇到 Err 时设置的提前返回
+    early_return: Option<Value>,
     scopes: Vec<HashMap<String, Binding>>,
     out: String,
     steps: usize,
@@ -63,6 +65,7 @@ pub fn run(src: &str) -> R<String> {
         variants: std::collections::HashSet::new(),
         closures: Vec::new(),
         classes: HashMap::new(),
+        early_return: None,
         scopes: vec![HashMap::new()],
         out: String::new(),
         steps: 0,
@@ -279,6 +282,10 @@ impl<'a> Interp<'a> {
         self.scopes.push(HashMap::new());
         let mut last = Value::Unit;
         for stmt in &node.children {
+            if let Some(value) = self.early_return.take() {
+                self.scopes.pop();
+                return Ok(Flow::Return(value));
+            }
             match self.exec_stmt(stmt) {
                 Ok(Flow::Value(v)) => last = v,
                 Ok(Flow::Return(v)) => {
@@ -380,6 +387,24 @@ impl<'a> Interp<'a> {
                     },
                 );
                 Ok(Some(bindings))
+            }
+            NodeKind::Call => {
+                let callee = pattern.children.first().map(|c| c.text.clone().unwrap_or_default());
+                let payload = pattern
+                    .children
+                    .iter()
+                    .skip(1)
+                    .find(|c| c.kind == NodeKind::Param)
+                    .and_then(|p| p.children.first());
+                let Some(payload_pattern) = payload else {
+                    return Ok(None);
+                };
+                let inner = match (callee.as_deref(), value) {
+                    (Some("Ok"), Value::Ok(inner)) => inner.as_ref().clone(),
+                    (Some("Err"), Value::Err(inner)) => inner.as_ref().clone(),
+                    _ => return Ok(None),
+                };
+                return self.match_pattern(payload_pattern, &inner);
             }
             NodeKind::Literal => {
                 let literal = self.literal(pattern)?;
@@ -595,7 +620,24 @@ impl<'a> Interp<'a> {
             }
             NodeKind::Call => self.eval_call(node),
             NodeKind::DotName => Ok(Value::Str(node.text.clone().unwrap_or_default())),
-            NodeKind::Postfix => Err(self.err(node.start, "? 传播在解释器中尚未实现")),
+            NodeKind::Postfix => {
+                let inner = match node.children.first() {
+                    Some(c) => self.eval(c)?,
+                    None => return Ok(Value::Unit),
+                };
+                match inner {
+                    Value::Ok(v) => Ok(*v),
+                    Value::Err(e) => {
+                        self.early_return = Some(Value::Err(e));
+                        Ok(Value::Unit)
+                    }
+                    Value::Null => {
+                        self.early_return = Some(Value::Null);
+                        Ok(Value::Unit)
+                    }
+                    other => Ok(other),
+                }
+            }
             NodeKind::Member => self.member_property(node),
             NodeKind::Lambda => {
                 let params = node
@@ -903,6 +945,8 @@ impl<'a> Interp<'a> {
         }
 
         match name.as_str() {
+            "Ok" => return Ok(Value::Ok(Box::new(args.into_iter().next().unwrap_or(Value::Unit)))),
+            "Err" => return Ok(Value::Err(Box::new(args.into_iter().next().unwrap_or(Value::Unit)))),
             "print" | "write" => {
                 for value in &args {
                     let text = value.to_string();
@@ -1458,6 +1502,24 @@ mod tests {
     fn division_by_zero_is_runtime_error() {
         let err = run("print(1 / 0)").unwrap_err();
         assert!(err.message.contains("除零"), "{}", err.message);
+    }
+
+    #[test]
+    fn question_propagates_err() {
+        let src = "fn inner() -> Result<Integer, String> {\n    Err(\"boom\")\n}\nfn outer() -> Result<Integer, String> {\n    let v = inner()?\n    Ok(v + 1)\n}\nprint(outer())\n";
+        assert_eq!(out(src), "Err(boom)\n");
+    }
+
+    #[test]
+    fn question_unwraps_ok() {
+        let src = "fn inner() -> Result<Integer, String> {\n    Ok(41)\n}\nfn outer() -> Result<Integer, String> {\n    let v = inner()?\n    Ok(v + 1)\n}\nprint(outer())\n";
+        assert_eq!(out(src), "Ok(42)\n");
+    }
+
+    #[test]
+    fn switch_matches_result_patterns() {
+        let src = "print(\"x\")\nswitch Ok(3) {\n    Ok(v) => print(\"ok {v}\")\n    Err(e) => print(\"err\")\n}\n";
+        assert_eq!(out(src), "x\nok 3\n");
     }
 
     #[test]
