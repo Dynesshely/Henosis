@@ -1,9 +1,7 @@
-// 入口模块：导入并使用依赖模块的函数
-namespace demo.app
-
+// 入口模块：不声明命名空间，即全局；导入用点分模块名
 using demo.math
 
-import ./mathx as mathx show add, square
+import demo.math as math show add, square
 
 print(add(2, 3))
 print(square(4))

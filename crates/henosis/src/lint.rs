@@ -217,6 +217,37 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
         }
     }
 
+    // 7. 命名空间的最后一段必须与文件名一致（0021）
+    if let Some(path) = path {
+        if let Some(declared) = crate::modules::namespace_of(&parsed.root) {
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let last = declared.rsplit('.').next().unwrap_or("").to_string();
+            if last != stem {
+                let byte = parsed
+                    .root
+                    .children
+                    .iter()
+                    .find(|c| c.kind == NodeKind::Namespace)
+                    .and_then(|c| parsed.tokens.get(c.start))
+                    .map(|t| t.start)
+                    .unwrap_or(0);
+                out.push(Diagnostic {
+                    line: line_of(src, byte),
+                    column: column_of(src, byte),
+                    length: 1,
+                    severity: Severity::Warning,
+                    code: "namespace/path-mismatch",
+                    message: format!(
+                        "命名空间 {declared} 的最后一段应为文件名 {stem}"
+                    ),
+                });
+            }
+        }
+    }
+
     out.sort_by_key(|d| (d.line, d.column));
     out
 }
