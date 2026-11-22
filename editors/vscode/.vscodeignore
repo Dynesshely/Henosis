@@ -1,0 +1,14 @@
+.vscode/**
+.github/**
+src/**
+tools/**
+docs/**
+**/*.map
+**/*.ts
+tsconfig.json
+.gitignore
+.gitattributes
+.editorconfig
+node_modules/**
+dist/**
+package-lock.json

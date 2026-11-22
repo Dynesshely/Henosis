@@ -1,0 +1,102 @@
+{
+  "name": "vscode-henosis",
+  "displayName": "Henosis",
+  "description": "Henosis 语言支持：语法高亮、语言配置、格式化命令（调用 henosis CLI，不实现语言逻辑）。",
+  "version": "0.1.0",
+  "publisher": "Dynesshely",
+  "private": true,
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Formatters"
+  ],
+  "keywords": [
+    "henosis",
+    "syntax highlighting",
+    "formatter"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Dynesshely/Henosis.git",
+    "directory": "editors/vscode"
+  },
+  "bugs": {
+    "url": "https://github.com/Dynesshely/Henosis/issues"
+  },
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onLanguage:henosis"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "henosis",
+        "aliases": [
+          "Henosis",
+          "henosis"
+        ],
+        "extensions": [
+          ".henosis"
+        ],
+        "configuration": "./language-configuration.json",
+        "icon": "./icons/henosis.svg"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "henosis",
+        "scopeName": "source.henosis",
+        "path": "./syntaxes/henosis.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "henosis.formatFile",
+        "title": "Henosis: Format File"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "henosis.formatFile",
+          "when": "editorLangId == henosis"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Henosis",
+      "properties": {
+        "henosis.executable": {
+          "type": "string",
+          "default": "henosis",
+          "markdownDescription": "`henosis` 可执行文件的路径或命令名。相对路径按工作区根目录解析。"
+        },
+        "henosis.formatOnSave": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "保存 `.henosis` 文件时自动格式化（调用 `henosis format --stdout`）。与 `editor.formatOnSave` 互不冲突：后者为 `true` 时本项不再重复调用。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p .",
+    "watch": "tsc -w -p .",
+    "check:grammar": "node tools/grammar-check/run.mjs",
+    "check:format": "node tools/format-check/run.mjs",
+    "check": "npm run compile && npm run check:grammar && npm run check:format",
+    "package": "vsce package --no-dependencies --out dist/vscode-henosis.vsix"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^4.1.1",
+    "typescript": "^5.9.3",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.3.2"
+  }
+}

@@ -1,0 +1,383 @@
+{
+  "name": "Henosis",
+  "scopeName": "source.henosis",
+  "fileTypes": [
+    "henosis"
+  ],
+  "patterns": [
+    {
+      "include": "#comment"
+    },
+    {
+      "include": "#string"
+    },
+    {
+      "include": "#backtick"
+    },
+    {
+      "include": "#namespace"
+    },
+    {
+      "include": "#marker"
+    },
+    {
+      "include": "#number"
+    },
+    {
+      "include": "#function-name"
+    },
+    {
+      "include": "#decorator"
+    },
+    {
+      "include": "#keyword-pair"
+    },
+    {
+      "include": "#keyword"
+    },
+    {
+      "include": "#builtin-type"
+    },
+    {
+      "include": "#type-name"
+    },
+    {
+      "include": "#member"
+    },
+    {
+      "include": "#language-var"
+    },
+    {
+      "include": "#operator"
+    },
+    {
+      "include": "#ident"
+    }
+  ],
+  "repository": {
+    "comment": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.henosis",
+          "begin": "//",
+          "end": "$",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.henosis"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#header-tag"
+            }
+          ]
+        },
+        {
+          "name": "comment.block.henosis",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.henosis"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.henosis"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#header-tag"
+            }
+          ]
+        }
+      ]
+    },
+    "header-tag": {
+      "name": "keyword.other.header-tag.henosis",
+      "match": "(?<![\\w-])(?:intent|shows|open|compare):"
+    },
+    "string": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.henosis",
+          "begin": "\"\"\"",
+          "end": "\"\"\""
+        },
+        {
+          "name": "string.quoted.double.henosis",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "include": "#escape"
+            },
+            {
+              "include": "#interpolation"
+            }
+          ]
+        }
+      ]
+    },
+    "escape": {
+      "name": "constant.character.escape.henosis",
+      "match": "\\\\(?:[{}()\"'`\\\\ntr0])"
+    },
+    "interpolation": {
+      "name": "meta.interpolation.henosis",
+      "begin": "\\{",
+      "end": "\\}",
+      "patterns": [
+        {
+          "include": "#number"
+        },
+        {
+          "include": "#keyword"
+        },
+        {
+          "include": "#member"
+        },
+        {
+          "include": "#operator"
+        },
+        {
+          "include": "#ident"
+        }
+      ]
+    },
+    "backtick": {
+      "name": "string.unquoted.backtick.henosis",
+      "begin": "`",
+      "end": "`",
+      "patterns": [
+        {
+          "name": "constant.character.escape.henosis",
+          "match": "\\\\."
+        }
+      ]
+    },
+    "namespace": {
+      "patterns": [
+        {
+          "name": "entity.name.namespace.henosis",
+          "match": "@[A-Za-z][\\w-]*(?:/[\\w-]+)+"
+        },
+        {
+          "name": "storage.modifier.annotation.henosis",
+          "match": "@[A-Za-z][\\w-]*"
+        }
+      ]
+    },
+    "marker": {
+      "match": "(?<![\\w-])(for)(\\s*\\()(\\s*[A-Za-z_]\\w*)(\\s*\\))(\\s*=>)",
+      "captures": {
+        "1": {
+          "name": "keyword.control.marker.loop.henosis"
+        },
+        "3": {
+          "name": "variable.parameter.loop.henosis"
+        },
+        "5": {
+          "name": "keyword.operator.henosis"
+        }
+      }
+    },
+    "number": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.henosis",
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b"
+        },
+        {
+          "match": "\\b(\\d[\\d_]*)(?![eE][+-]?\\d)([A-Za-z]+)\\b",
+          "captures": {
+            "1": {
+              "name": "constant.numeric.henosis"
+            },
+            "2": {
+              "name": "keyword.other.unit.henosis"
+            }
+          }
+        },
+        {
+          "name": "constant.numeric.henosis",
+          "match": "\\b\\d[\\d_]*(?:\\.[0-9][\\d_]*)?(?:[eE][+-]?\\d+)?\\b"
+        }
+      ]
+    },
+    "function-name": {
+      "match": "(?<![\\w-])(fn|function)(\\s+)([A-Za-z_][\\w-]*)",
+      "captures": {
+        "1": {
+          "name": "storage.type.function.henosis"
+        },
+        "3": {
+          "name": "entity.name.function.henosis"
+        }
+      }
+    },
+    "decorator": {
+      "name": "entity.name.tag.decorator.henosis",
+      "match": "(?<![\\w-])(?:positive-only|negative-only|not-zero|signed|unsigned|preferred-binary-format)(?![\\w-])"
+    },
+    "keyword-pair": {
+      "name": "keyword.control.henosis",
+      "match": "(?<![\\w-])(?:on\\s+fail|expect\\s+error|by\\s+(?:ref|value))(?![\\w-])"
+    },
+    "keyword": {
+      "patterns": [
+        {
+          "name": "storage.type.henosis",
+          "match": "(?<![\\w-])(?:let|var|const)(?![\\w-])"
+        },
+        {
+          "name": "storage.type.function.henosis",
+          "match": "(?<![\\w-])(?:fn|function)(?![\\w-])"
+        },
+        {
+          "name": "storage.type.class.henosis",
+          "match": "(?<![\\w-])(?:class|record|interface|view|decoration-set)(?![\\w-])"
+        },
+        {
+          "name": "storage.type.class.henosis",
+          "match": "(?<![\\w-])type(?=\\s+[A-Z][A-Za-z0-9_]*)(?![\\w-])"
+        },
+        {
+          "name": "storage.type.meta.henosis",
+          "match": "(?<![\\w-])(?:macro|comptime|quote)(?![\\w-])"
+        },
+        {
+          "name": "storage.modifier.henosis",
+          "match": "(?<![\\w-])(?:extends|extend|implements|override)(?![\\w-])"
+        },
+        {
+          "name": "keyword.control.henosis",
+          "match": "(?<![\\w-])(?:if|then|else|for|in|while|switch|when|return|break|continue|transaction)(?![\\w-])"
+        },
+        {
+          "name": "keyword.other.test.henosis",
+          "match": "(?<![\\w-])(?:test|snapshot|assert|property)(?![\\w-])"
+        },
+        {
+          "name": "keyword.control.import.henosis",
+          "match": "(?<![\\w-])(?:import|as|from)(?![\\w-])"
+        },
+        {
+          "name": "keyword.other.contextual.henosis",
+          "match": "(?<![\\w-])(?:with|parts)(?![\\w-])"
+        },
+        {
+          "name": "keyword.operator.word.henosis",
+          "match": "(?<![\\w-])(?:and|or|not|mod|is)(?![\\w-])"
+        },
+        {
+          "name": "constant.language.boolean.henosis",
+          "match": "(?<![\\w-])(?:true|false)(?![\\w-])"
+        },
+        {
+          "name": "constant.language.null.henosis",
+          "match": "(?<![\\w-])null(?![\\w-])"
+        }
+      ]
+    },
+    "builtin-type": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.henosis",
+          "match": "(?<![\\w-])(?:int|integer|number|string|bool|decimal)(?![\\w-])"
+        },
+        {
+          "name": "support.type.henosis",
+          "match": "(?<![\\w-])(?:Integer|String|Boolean|Number|Decimal|List|Map|Result|None|DateTime|Error|Function|Schema|Expression|Syntax|Block)(?![\\w-])"
+        }
+      ]
+    },
+    "type-name": {
+      "name": "entity.name.type.henosis",
+      "match": "(?<![\\w-])[A-Z][A-Za-z0-9]*(?![\\w-])"
+    },
+    "member": {
+      "patterns": [
+        {
+          "match": "(\\()(\\s*)(\\.)([A-Za-z][\\w-]*)",
+          "captures": {
+            "4": {
+              "name": "variable.other.enummember.henosis"
+            }
+          }
+        },
+        {
+          "match": "(,)(\\s*)(\\.)([A-Za-z][\\w-]*)",
+          "captures": {
+            "4": {
+              "name": "variable.other.enummember.henosis"
+            }
+          }
+        },
+        {
+          "match": "(:)(\\s*)(\\.)([A-Za-z][\\w-]*)",
+          "captures": {
+            "4": {
+              "name": "variable.other.enummember.henosis"
+            }
+          }
+        },
+        {
+          "match": "(\\?\\.)(\\s*)([A-Za-z_][\\w-]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.operator.null-conditional.henosis"
+            },
+            "3": {
+              "name": "variable.other.member.henosis"
+            }
+          }
+        },
+        {
+          "match": "(\\.)(\\s*)([A-Za-z_][\\w-]*)",
+          "captures": {
+            "3": {
+              "name": "variable.other.member.henosis"
+            }
+          }
+        }
+      ]
+    },
+    "language-var": {
+      "patterns": [
+        {
+          "name": "support.variable.henosis",
+          "match": "(?<![\\w-])builtIn(?![\\w-])"
+        },
+        {
+          "name": "variable.language.henosis",
+          "match": "(?<![\\w-])(?:this|super)(?![\\w-])"
+        },
+        {
+          "name": "variable.language.wildcard.henosis",
+          "match": "(?<![\\w-])_(?![\\w-])"
+        }
+      ]
+    },
+    "operator": {
+      "patterns": [
+        {
+          "name": "keyword.operator.null-coalescing.henosis",
+          "match": "\\?\\?"
+        },
+        {
+          "name": "keyword.operator.null-conditional.henosis",
+          "match": "\\?\\."
+        },
+        {
+          "name": "keyword.operator.henosis",
+          "match": "\\|>|=>|->|\\*\\*|\\.\\.\\.|\\.\\.|==|!=|<=|>=|\\+=|-=|\\*=|/=|%=|::|&&|\\|\\||<-|[+*/%=<>!?-]"
+        }
+      ]
+    },
+    "ident": {
+      "match": "[A-Za-z_][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)*"
+    }
+  }
+}

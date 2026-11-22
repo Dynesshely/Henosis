@@ -398,8 +398,9 @@ impl<'a> Interp<'a> {
                 }
             }
             NodeKind::Call => self.eval_call(node),
+            NodeKind::DotName => Ok(Value::Str(node.text.clone().unwrap_or_default())),
             NodeKind::Postfix => Err(self.err(node.start, "? 传播在解释器中尚未实现")),
-            NodeKind::Member => Err(self.err(node.start, "方法调用在解释器中尚未实现")),
+            NodeKind::Member => self.member_property(node),
             NodeKind::Lambda => Err(self.err(node.start, "lambda 在解释器中尚未实现")),
             _ => Err(self.err(node.start, "该表达式在解释器中尚未实现")),
         }
@@ -599,6 +600,26 @@ impl<'a> Interp<'a> {
             Some(c) => c,
             None => return Err(self.err(node.start, "调用缺少被调者")),
         };
+        if callee.kind == NodeKind::Member {
+            let receiver = match callee.children.first() {
+                Some(r) => self.eval(r)?,
+                None => return Err(self.err(node.start, "成员调用缺少接收者")),
+            };
+            let label = callee.text.clone().unwrap_or_default();
+            let name = label.trim_start_matches("?.").trim_start_matches('.');
+            let mut args = Vec::new();
+            for arg in node.children.iter().skip(1) {
+                if arg.kind == NodeKind::Param {
+                    if let Some(value) = arg.children.first() {
+                        args.push(self.eval(value)?);
+                    }
+                }
+            }
+            return match self.call_builtin(&receiver, name, &args, node.start)? {
+                Some(v) => Ok(v),
+                None => Err(self.err(node.start, format!("未实现的方法 {label}"))),
+            };
+        }
         if callee.kind != NodeKind::Name {
             return Err(self.err(node.start, "目前只支持按名调用"));
         }
@@ -658,6 +679,283 @@ impl<'a> Interp<'a> {
         }
         self.scopes.pop();
         Ok(result)
+    }
+}
+
+impl<'a> Interp<'a> {
+    fn member_property(&mut self, node: &Node) -> R<Value> {
+        let receiver = match node.children.first() {
+            Some(r) => self.eval(r)?,
+            None => return Err(self.err(node.start, "成员访问缺少接收者")),
+        };
+        let label = node.text.clone().unwrap_or_default();
+        let name = label.trim_start_matches("?.").trim_start_matches('.');
+        match (&receiver, name) {
+            (Value::List(items), "length") => Ok(Value::Int(items.len() as i128)),
+            (Value::Str(s), "length") => Ok(Value::Int(s.chars().count() as i128)),
+            _ => Err(self.err(node.start, format!("未实现的成员 {label}"))),
+        }
+    }
+
+    fn call_builtin(
+        &mut self,
+        receiver: &Value,
+        name: &str,
+        args: &[Value],
+        start: usize,
+    ) -> R<Option<Value>> {
+        let bad = |interp: &Interp, msg: &str| interp.err(start, msg.to_string());
+        match receiver {
+            Value::List(items) => match name {
+                "isEmpty" => Ok(Some(Value::Bool(items.is_empty()))),
+                "get" => {
+                    let index = match args.first() {
+                        Some(Value::Int(i)) => *i,
+                        _ => return Err(bad(self, "get 需要整数下标")),
+                    };
+                    Ok(Some(if index < 0 || index as usize >= items.len() {
+                        Value::Null
+                    } else {
+                        items[index as usize].clone()
+                    }))
+                }
+                "slice" => {
+                    let from = arg_int(args, 0).unwrap_or(0).max(0) as usize;
+                    let to = arg_int(args, 1).unwrap_or(items.len() as i128).max(0) as usize;
+                    let to = to.min(items.len());
+                    let from = from.min(to);
+                    Ok(Some(Value::List(items[from..to].to_vec())))
+                }
+                "concat" => match args.first() {
+                    Some(Value::List(other)) => {
+                        let mut out = items.clone();
+                        out.extend(other.clone());
+                        Ok(Some(Value::List(out)))
+                    }
+                    _ => Err(bad(self, "concat 需要列表")),
+                },
+                "join" => {
+                    let sep = match args.first() {
+                        Some(Value::Str(s)) => s.clone(),
+                        _ => return Err(bad(self, "join 需要字符串分隔符")),
+                    };
+                    let parts: Vec<String> = items.iter().map(|v| v.to_string()).collect();
+                    Ok(Some(Value::Str(parts.join(&sep))))
+                }
+                "sum" => {
+                    let mut int_total: i128 = 0;
+                    let mut float_total: f64 = 0.0;
+                    let mut is_float = false;
+                    for item in items {
+                        match item {
+                            Value::Int(i) => {
+                                int_total += i;
+                                float_total += *i as f64;
+                            }
+                            Value::Float(f) => {
+                                is_float = true;
+                                float_total += f;
+                            }
+                            _ => return Err(bad(self, "sum 需要数值列表")),
+                        }
+                    }
+                    Ok(Some(if is_float {
+                        Value::Float(float_total)
+                    } else {
+                        Value::Int(int_total)
+                    }))
+                }
+                "product" => {
+                    let mut total: i128 = 1;
+                    for item in items {
+                        match item {
+                            Value::Int(i) => total *= i,
+                            _ => return Err(bad(self, "product 需要整数列表")),
+                        }
+                    }
+                    Ok(Some(Value::Int(total)))
+                }
+                "mean" => {
+                    if items.is_empty() {
+                        return Ok(Some(Value::Null));
+                    }
+                    let mut total = 0.0;
+                    for item in items {
+                        match item {
+                            Value::Int(i) => total += *i as f64,
+                            Value::Float(f) => total += f,
+                            _ => return Err(bad(self, "mean 需要数值列表")),
+                        }
+                    }
+                    Ok(Some(Value::Float(total / items.len() as f64)))
+                }
+                "min" | "max" => {
+                    if items.is_empty() {
+                        return Ok(Some(Value::Null));
+                    }
+                    let mut best = items[0].clone();
+                    for item in items.iter().skip(1) {
+                        let replace = match (name, item, &best) {
+                            ("min", Value::Int(a), Value::Int(b)) => a < b,
+                            ("max", Value::Int(a), Value::Int(b)) => a > b,
+                            ("min", Value::Float(a), Value::Float(b)) => a < b,
+                            ("max", Value::Float(a), Value::Float(b)) => a > b,
+                            ("min", Value::Str(a), Value::Str(b)) => a < b,
+                            ("max", Value::Str(a), Value::Str(b)) => a > b,
+                            _ => return Err(bad(self, "min/max 需要同类型列表")),
+                        };
+                        if replace {
+                            best = item.clone();
+                        }
+                    }
+                    Ok(Some(best))
+                }
+                "contains" => {
+                    let needle = args.first().cloned().unwrap_or(Value::Null);
+                    Ok(Some(Value::Bool(items.iter().any(|v| *v == needle))))
+                }
+                "sorted" => {
+                    let mut out = items.clone();
+                    let mut error = None;
+                    out.sort_by(|a, b| match (a, b) {
+                        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+                        (Value::Float(x), Value::Float(y)) => {
+                            x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
+                        }
+                        (Value::Str(x), Value::Str(y)) => x.cmp(y),
+                        _ => {
+                            error = Some("sorted 需要同类型元素");
+                            std::cmp::Ordering::Equal
+                        }
+                    });
+                    if let Some(msg) = error {
+                        return Err(bad(self, msg));
+                    }
+                    Ok(Some(Value::List(out)))
+                }
+                "distinct" => {
+                    let mut out: Vec<Value> = Vec::new();
+                    for item in items {
+                        if !out.contains(item) {
+                            out.push(item.clone());
+                        }
+                    }
+                    Ok(Some(Value::List(out)))
+                }
+                _ => Ok(None),
+            },
+            Value::Str(text) => match name {
+                "isEmpty" => Ok(Some(Value::Bool(text.is_empty()))),
+                "count" => {
+                    let unit = match args.first() {
+                        Some(Value::Str(u)) => u.as_str(),
+                        _ => "inGrapheme",
+                    };
+                    let n = if unit == "inByte" {
+                        text.len()
+                    } else {
+                        // 近似：grapheme 统一按 char 计（无 unicode 依赖，已记录偏离）
+                        text.chars().count()
+                    };
+                    Ok(Some(Value::Int(n as i128)))
+                }
+                "to" => {
+                    let mode = match args.first() {
+                        Some(Value::Str(m)) => m.as_str(),
+                        _ => return Err(bad(self, "to 需要 .upper / .lower 之类的选项")),
+                    };
+                    Ok(Some(Value::Str(match mode {
+                        "upper" => text.to_uppercase(),
+                        "lower" => text.to_lowercase(),
+                        _ => return Err(bad(self, "未知的大小写选项")),
+                    })))
+                }
+                "trim" => Ok(Some(Value::Str(text.trim().to_string()))),
+                "split" => {
+                    let sep = match args.first() {
+                        Some(Value::Str(s)) => s.clone(),
+                        _ => return Err(bad(self, "split 需要字符串分隔符")),
+                    };
+                    let parts: Vec<Value> = if sep.is_empty() {
+                        text.chars().map(|c| Value::Str(c.to_string())).collect()
+                    } else {
+                        text.split(&sep).map(|s| Value::Str(s.to_string())).collect()
+                    };
+                    Ok(Some(Value::List(parts)))
+                }
+                "replace" => {
+                    let (old, new) = match (args.first(), args.get(1)) {
+                        (Some(Value::Str(o)), Some(Value::Str(n))) => (o.clone(), n.clone()),
+                        _ => return Err(bad(self, "replace 需要两个字符串")),
+                    };
+                    Ok(Some(Value::Str(text.replace(&old, &new))))
+                }
+                "startsWith" | "endsWith" | "contains" => {
+                    let needle = match args.first() {
+                        Some(Value::Str(s)) => s.clone(),
+                        _ => return Err(bad(self, "需要字符串参数")),
+                    };
+                    let hit = match name {
+                        "startsWith" => text.starts_with(&needle),
+                        "endsWith" => text.ends_with(&needle),
+                        _ => text.contains(&needle),
+                    };
+                    Ok(Some(Value::Bool(hit)))
+                }
+                "indexOf" => {
+                    let needle = match args.first() {
+                        Some(Value::Str(s)) => s.clone(),
+                        _ => return Err(bad(self, "indexOf 需要字符串")),
+                    };
+                    Ok(Some(match text.find(&needle) {
+                        Some(byte) => Value::Int(text[..byte].chars().count() as i128),
+                        None => Value::Null,
+                    }))
+                }
+                "grapheme" => {
+                    let index = arg_int(args, 0).unwrap_or(0);
+                    Ok(Some(match text.chars().nth(index.max(0) as usize) {
+                        Some(c) => Value::Str(c.to_string()),
+                        None => Value::Str(String::new()),
+                    }))
+                }
+                "slice" => {
+                    let chars: Vec<char> = text.chars().collect();
+                    let from = arg_int(args, 0).unwrap_or(0).max(0) as usize;
+                    let to = arg_int(args, 1).unwrap_or(chars.len() as i128).max(0) as usize;
+                    let to = to.min(chars.len());
+                    let from = from.min(to);
+                    Ok(Some(Value::Str(chars[from..to].iter().collect())))
+                }
+                "padStart" | "padEnd" => {
+                    let width = arg_int(args, 0).unwrap_or(0).max(0) as usize;
+                    let fill = match args.get(1) {
+                        Some(Value::Str(s)) => s.clone(),
+                        _ => " ".to_string(),
+                    };
+                    let fill_char = fill.chars().next().unwrap_or(' ');
+                    let current = text.chars().count();
+                    if current >= width {
+                        return Ok(Some(Value::Str(text.clone())));
+                    }
+                    let pad: String = std::iter::repeat(fill_char).take(width - current).collect();
+                    Ok(Some(Value::Str(if name == "padStart" {
+                        format!("{pad}{text}")
+                    } else {
+                        format!("{text}{pad}")
+                    })))
+                }
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+}
+
+fn arg_int(args: &[Value], index: usize) -> Option<i128> {
+    match args.get(index) {
+        Some(Value::Int(i)) => Some(*i),
+        _ => None,
     }
 }
 

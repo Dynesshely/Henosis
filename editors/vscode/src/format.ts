@@ -1,0 +1,363 @@
+/**
+ * Henosis 格式化调用的纯逻辑层。
+ *
+ * 这一层不 import `vscode`，可以在普通 Node 进程里直接使用
+ * （`tools/format-check/run.mjs` 就是这样测试它的）。
+ *
+ * 硬约束：格式化规则只在 `henosis` 可执行文件里。这里只负责：
+ *   - 解析可执行文件路径（绝对路径 / 相对工作区根目录 / PATH 命令名）
+ *   - 把文本统一成 LF 后写进临时文件
+ *   - 调 `henosis format --stdout <file>`
+ *   - 读回 stdout，清理临时文件
+ *   - 把失败归一化成可展示的错误对象（绝不抛未捕获异常）
+ */
+
+import { spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+/** CLI 调用默认超时（毫秒）。 */
+export const DEFAULT_TIMEOUT_MS = 10_000;
+
+/** stdout 上限，超出视为异常输出并终止子进程。 */
+export const MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
+
+const MAX_MESSAGE_LENGTH = 300;
+
+export type FormatFailureCode =
+  | 'missing-executable'
+  | 'timeout'
+  | 'non-zero-exit'
+  | 'spawn-failed'
+  | 'output-too-large'
+  | 'empty-output'
+  | 'temporary-file';
+
+export interface FormatFailure {
+  readonly ok: false;
+  readonly code: FormatFailureCode;
+  /** 单行、可直接展示给用户的中文说明（已截断）。 */
+  readonly message: string;
+  /** 原始 stderr 等细节，可能多行，便于日志排查。 */
+  readonly detail: string;
+  /** 实际使用的可执行文件（已解析）。 */
+  readonly executable: string;
+  readonly exitCode?: number;
+}
+
+export interface FormatSuccess {
+  readonly ok: true;
+  /** CLI 的 stdout，逐字节还原后的文本（只会包含 LF）。 */
+  readonly text: string;
+  readonly executable: string;
+}
+
+export type FormatResult = FormatSuccess | FormatFailure;
+
+export interface FormatOptions {
+  /** 配置项 `henosis.executable` 的原始值；为空时使用 PATH 上的 `henosis`。 */
+  readonly executable?: string;
+  /** 相对路径的解析基准（通常是 VS Code 工作区根目录）。 */
+  readonly workspaceRoot?: string;
+  /** 超时毫秒数，默认 {@link DEFAULT_TIMEOUT_MS}。 */
+  readonly timeoutMs?: number;
+  /** 临时目录，默认系统临时目录；测试可指定。 */
+  readonly tempDir?: string;
+}
+
+/** 把任意换行统一成 LF。 */
+export function normalizeToLf(text: string): string {
+  return text.replace(/\r\n?/g, '\n');
+}
+
+/** 根据文本内容判断原文档的行尾（用于写回）。 */
+export function detectEol(text: string): '\r\n' | '\n' {
+  return text.includes('\r\n') ? '\r\n' : '\n';
+}
+
+/** 把 LF 文本还原成指定行尾，保证 CRLF 文档不会被静默改成 LF。 */
+export function applyEol(text: string, eol: '\r\n' | '\n'): string {
+  const lf = normalizeToLf(text);
+  return eol === '\r\n' ? lf.replace(/\n/g, '\r\n') : lf;
+}
+
+/** 折叠成单行并截断，用于 showErrorMessage 一类的 UI。 */
+export function oneLine(text: string, maxLength: number = MAX_MESSAGE_LENGTH): string {
+  const collapsed = text.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  return collapsed.length > maxLength ? collapsed.slice(0, maxLength - 1) + '\u2026' : collapsed;
+}
+
+/**
+ * 解析 `henosis.executable`：
+ *   - 绝对路径 → 规范化后直接使用
+ *   - 含路径分隔符或 `.` / `~` 开头 → 相对工作区根目录（或当前目录）解析
+ *   - 其余 → 当作 PATH 上的命令名原样交给 spawn
+ */
+export function resolveExecutable(executable: string | undefined, workspaceRoot?: string): string {
+  const raw = stripWrappingQuotes((executable ?? '').trim());
+  if (raw === '') {
+    return 'henosis';
+  }
+  if (path.isAbsolute(raw)) {
+    return path.normalize(raw);
+  }
+  const looksLikePath = /[\\/]/.test(raw) || raw.startsWith('.') || raw.startsWith('~');
+  if (!looksLikePath) {
+    // PATH 上的命令名：原样交给 spawn，由系统解析（不要在扩展里拼 shell）。
+    return raw;
+  }
+  const base = workspaceRoot !== undefined && workspaceRoot.trim() !== '' ? workspaceRoot : process.cwd();
+  const expanded = raw.startsWith('~') ? path.join(os.homedir(), raw.slice(1)) : raw;
+  return path.normalize(path.resolve(base, expanded));
+}
+
+/**
+ * 用 `henosis format --stdout` 格式化一段文本。
+ *
+ * 永远返回 {@link FormatResult}，不会抛异常（包括进程不存在、超时、非 0 退出）。
+ * 返回的 `text` 与直接运行 CLI 的 stdout 逐字节一致，且不含 CR。
+ */
+export async function formatText(text: string, options: FormatOptions = {}): Promise<FormatResult> {
+  const executable = resolveExecutable(options.executable, options.workspaceRoot);
+  const requestedTimeout = options.timeoutMs;
+  const timeoutMs =
+    typeof requestedTimeout === 'number' && Number.isFinite(requestedTimeout) && requestedTimeout >= 0
+      ? requestedTimeout
+      : DEFAULT_TIMEOUT_MS;
+
+  let tempDir: string | undefined;
+  try {
+    tempDir = await fs.mkdtemp(path.join(options.tempDir ?? os.tmpdir(), 'henosis-format-'));
+    const tempFile = path.join(tempDir, 'document.henosis');
+    // 语言仓库强制 LF：CRLF 会让 CLI 把整篇判定为“需要格式化”。
+    await fs.writeFile(tempFile, normalizeToLf(text), 'utf8');
+
+    const outcome = await runChild(executable, ['format', '--stdout', tempFile], {
+      timeoutMs,
+      cwd: tempDir,
+    });
+
+    const stderrText = outcome.stderr.toString('utf8');
+
+    if (outcome.spawnError) {
+      const error = outcome.spawnError;
+      if (error.code === 'ENOENT') {
+        return failure(
+          'missing-executable',
+          executable,
+          `找不到 henosis 可执行文件：${executable}。请安装 henosis CLI，或在设置 henosis.executable 中指定可执行文件的绝对路径。`,
+          { detail: error.message },
+        );
+      }
+      return failure(
+        'spawn-failed',
+        executable,
+        `无法启动 henosis（${executable}）：${oneLine(error.message)}`,
+        { detail: error.message },
+      );
+    }
+
+    if (outcome.timedOut) {
+      return failure(
+        'timeout',
+        executable,
+        `henosis format 超过 ${timeoutMs} ms 未返回，已终止进程，文档保持原样。`,
+        { detail: stderrText },
+      );
+    }
+
+    if (outcome.oversized) {
+      return failure(
+        'output-too-large',
+        executable,
+        `henosis format 输出超过 ${MAX_OUTPUT_BYTES} 字节，已终止进程，文档保持原样。`,
+        { detail: stderrText },
+      );
+    }
+
+    const code = outcome.code;
+    if (code !== 0) {
+      const reason = oneLine(stderrText);
+      return failure(
+        'non-zero-exit',
+        executable,
+        reason === ''
+          ? `henosis format 退出码 ${code ?? 'null'}，文档保持原样。`
+          : `henosis format 失败（退出码 ${code ?? 'null'}）：${reason}`,
+        { detail: stderrText, exitCode: code ?? undefined },
+      );
+    }
+
+    const formatted = outcome.stdout.toString('utf8');
+    if (formatted.length === 0) {
+      return failure(
+        'empty-output',
+        executable,
+        'henosis format 没有输出任何内容，已保持原文。',
+        { detail: stderrText },
+      );
+    }
+
+    return { ok: true, text: formatted, executable };
+  } catch (error) {
+    return failure(
+      'temporary-file',
+      executable,
+      `无法写入临时文件：${oneLine(errorMessage(error))}`,
+      { detail: errorMessage(error) },
+    );
+  } finally {
+    if (tempDir !== undefined) {
+      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+}
+
+interface ChildOutcome {
+  readonly timedOut: boolean;
+  readonly oversized: boolean;
+  readonly code: number | null;
+  readonly stdout: Buffer;
+  readonly stderr: Buffer;
+  readonly spawnError?: NodeJS.ErrnoException;
+}
+
+interface RunOptions {
+  readonly timeoutMs: number;
+  readonly cwd?: string;
+}
+
+/**
+ * 启动子进程并收集输出。绝不用 shell 拼字符串，路径含空格也能正常工作。
+ */
+function runChild(executable: string, args: readonly string[], options: RunOptions): Promise<ChildOutcome> {
+  return new Promise<ChildOutcome>((resolve) => {
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let timedOut = false;
+    let oversized = false;
+    let spawnError: NodeJS.ErrnoException | undefined;
+    let timeoutHandle: NodeJS.Timeout | undefined;
+    let killFallbackHandle: NodeJS.Timeout | undefined;
+    let child: ChildProcess | undefined;
+
+    const finish = (code: number | null): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timeoutHandle !== undefined) {
+        clearTimeout(timeoutHandle);
+      }
+      if (killFallbackHandle !== undefined) {
+        clearTimeout(killFallbackHandle);
+      }
+      resolve({
+        timedOut,
+        oversized,
+        code,
+        stdout: Buffer.concat(stdoutChunks),
+        stderr: Buffer.concat(stderrChunks),
+        spawnError,
+      });
+    };
+
+    const killChild = (): void => {
+      try {
+        child?.kill();
+      } catch {
+        // 进程可能已经退出，忽略。
+      }
+      // 万一 kill 没让进程退出，也别让调用方挂起。
+      killFallbackHandle = setTimeout(() => finish(null), 1_500);
+      killFallbackHandle.unref();
+    };
+
+    try {
+      child = spawn(executable, [...args], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        cwd: options.cwd,
+      });
+    } catch (error) {
+      spawnError = error as NodeJS.ErrnoException;
+      finish(null);
+      return;
+    }
+
+    timeoutHandle = setTimeout(() => {
+      timedOut = true;
+      killChild();
+    }, Math.max(0, options.timeoutMs));
+    timeoutHandle.unref();
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (oversized) {
+        return;
+      }
+      stdoutBytes += chunk.length;
+      stdoutChunks.push(chunk);
+      if (stdoutBytes > MAX_OUTPUT_BYTES) {
+        oversized = true;
+        killChild();
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderrBytes > MAX_OUTPUT_BYTES) {
+        return;
+      }
+      stderrBytes += chunk.length;
+      stderrChunks.push(chunk);
+    });
+
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      spawnError = error;
+      finish(null);
+    });
+
+    child.on('close', (code) => {
+      finish(code);
+    });
+  });
+}
+
+function failure(
+  code: FormatFailureCode,
+  executable: string,
+  message: string,
+  extra: { detail?: string; exitCode?: number } = {},
+): FormatFailure {
+  const result: FormatFailure = {
+    ok: false,
+    code,
+    message: oneLine(message),
+    detail: extra.detail ?? '',
+    executable,
+    ...(extra.exitCode !== undefined ? { exitCode: extra.exitCode } : {}),
+  };
+  return result;
+}
+
+function stripWrappingQuotes(value: string): string {
+  if (value.length >= 2) {
+    const first = value[0];
+    const last = value[value.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      return value.slice(1, -1).trim();
+    }
+  }
+  return value;
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  return String(error);
+}

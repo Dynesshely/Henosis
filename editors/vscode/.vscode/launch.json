@@ -1,0 +1,17 @@
+{
+  // F5：编译后启动 Extension Development Host，并把本目录（editors/vscode）当作扩展根。
+  // 在新窗口里打开任意 .henosis 文件即可调试格式化与高亮。
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "运行扩展（Extension Development Host）",
+      "type": "extensionHost",
+      "request": "launch",
+      "args": ["--extensionDevelopmentPath=${workspaceFolder}"],
+      "outFiles": ["${workspaceFolder}/out/**/*.js"],
+      "sourceMaps": true,
+      "preLaunchTask": "npm: compile",
+      "internalConsoleOptions": "openOnSessionStart"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" role="img" aria-label="Henosis">
+  <g fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M5.5 4.5v15" />
+    <path d="M18.5 4.5v15" />
+    <path d="M5.5 12h13" />
+  </g>
+  <g fill="currentColor">
+    <circle cx="5.5" cy="4.5" r="2" />
+    <circle cx="18.5" cy="4.5" r="2" />
+  </g>
+</svg>
