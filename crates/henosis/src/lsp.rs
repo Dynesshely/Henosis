@@ -78,6 +78,35 @@ fn handle(
                                 Json::Arr(vec![Json::Str(".".into()), Json::Str(":".into())]),
                             )]),
                         ),
+                        (
+                            "semanticTokensProvider".into(),
+                            Json::Obj(vec![
+                                (
+                                    "legend".into(),
+                                    Json::Obj(vec![
+                                        (
+                                            "tokenTypes".into(),
+                                            Json::Arr(
+                                                crate::semantic::TOKEN_TYPES
+                                                    .iter()
+                                                    .map(|t| Json::Str((*t).into()))
+                                                    .collect(),
+                                            ),
+                                        ),
+                                        (
+                                            "tokenModifiers".into(),
+                                            Json::Arr(
+                                                crate::semantic::TOKEN_MODIFIERS
+                                                    .iter()
+                                                    .map(|m| Json::Str((*m).into()))
+                                                    .collect(),
+                                            ),
+                                        ),
+                                    ]),
+                                ),
+                                ("full".into(), Json::Bool(true)),
+                            ]),
+                        ),
                         ("hoverProvider".into(), Json::Bool(false)),
                         ("definitionProvider".into(), Json::Bool(false)),
                     ]),
@@ -150,6 +179,19 @@ fn handle(
                 ("newText".into(), Json::Str(formatted)),
             ]);
             vec![respond(id, Json::Arr(vec![edit]))]
+        }
+        "textDocument/semanticTokens/full" => {
+            let Some(uri) = uri_of(params) else {
+                return vec![respond(id, Json::Obj(vec![("data".into(), Json::Arr(Vec::new()))]))];
+            };
+            let Some(text) = docs.get(&uri) else {
+                return vec![respond(id, Json::Obj(vec![("data".into(), Json::Arr(Vec::new()))]))];
+            };
+            let data = crate::semantic::tokens_data(text)
+                .into_iter()
+                .map(|n| Json::Num(n as f64))
+                .collect();
+            vec![respond(id, Json::Obj(vec![("data".into(), Json::Arr(data))]))]
         }
         "textDocument/documentSymbol" => {
             let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Arr(Vec::new()))] };

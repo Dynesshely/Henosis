@@ -10,5 +10,6 @@ pub mod eval;
 pub mod json;
 pub mod lsp;
 pub mod lint;
+pub mod semantic;
 pub mod value;
 pub mod scan;
