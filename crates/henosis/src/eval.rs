@@ -991,6 +991,33 @@ impl<'a> Interp<'a> {
             None => return Err(self.err(node.start, "调用缺少被调者")),
         };
         if callee.kind == NodeKind::Member {
+            // Type.member(...) —— 接收者是类型名时不求值，改为内建调用 "Type.member"
+            if let Some(inner) = callee.children.first() {
+                if inner.kind == NodeKind::Name {
+                    let base = inner.text.clone().unwrap_or_default();
+                    let label = callee.text.clone().unwrap_or_default();
+                    let member = label.trim_start_matches("?.").trim_start_matches('.');
+                    let qualified = format!("{base}.{member}");
+                    let mut args = Vec::new();
+                    for arg in node.children.iter().skip(1) {
+                        if arg.kind == NodeKind::Param {
+                            if let Some(value) = arg.children.first() {
+                                args.push(self.eval(value)?);
+                            }
+                        }
+                    }
+                    match self.call_global(&qualified, &args, node.start)? {
+                        Some(v) => return Ok(v),
+                        None => {}
+                    }
+                    // 落到普通成员调用（值上的方法）
+                    let receiver = self.eval(inner)?;
+                    return match self.call_builtin(&receiver, member, &args, node.start)? {
+                        Some(v) => Ok(v),
+                        None => Err(self.err(node.start, format!("未实现的方法 {label}"))),
+                    };
+                }
+            }
             let receiver = match callee.children.first() {
                 Some(r) => self.eval(r)?,
                 None => return Err(self.err(node.start, "成员调用缺少接收者")),
@@ -1020,6 +1047,18 @@ impl<'a> Interp<'a> {
             return Err(self.err(node.start, "目前只支持按名调用"));
         }
         let name = callee.text.clone().unwrap_or_default();
+        // Type.member(...) 形式：把接收者名字并进被调者名
+        let name = match callee.children.first() {
+            Some(inner) if inner.kind == NodeKind::Name => {
+                let base = inner.text.clone().unwrap_or_default();
+                if self.classes.contains_key(&base) || self.records.contains_key(&base) {
+                    name
+                } else {
+                    format!("{base}.{name}")
+                }
+            }
+            _ => name,
+        };
         let mut args = Vec::new();
         for arg in node.children.iter().skip(1) {
             if arg.kind == NodeKind::Param {
@@ -1077,6 +1116,9 @@ impl<'a> Interp<'a> {
             return Ok(Value::Record { name, fields });
         }
 
+        if let Some(value) = self.call_global(&name, &args, node.start)? {
+            return Ok(value);
+        }
         match name.as_str() {
             "Ok" => return Ok(Value::Ok(Box::new(args.into_iter().next().unwrap_or(Value::Unit)))),
             "Err" => return Ok(Value::Err(Box::new(args.into_iter().next().unwrap_or(Value::Unit)))),
@@ -1249,6 +1291,105 @@ impl<'a> Interp<'a> {
         };
         self.scopes = saved;
         result
+    }
+
+}
+impl<'a> Interp<'a> {
+    /// 内建自由函数（含 Type.member 形式）。未命中返回 None。
+    fn call_global(&mut self, name: &str, args: &[Value], start: usize) -> R<Option<Value>> {
+        let first = args.first().cloned().unwrap_or(Value::Null);
+        let number = |v: &Value| -> Option<f64> {
+            match v {
+                Value::Int(i) => Some(*i as f64),
+                Value::Float(f) => Some(*f),
+                _ => None,
+            }
+        };
+        let text_arg = |v: &Value| -> String {
+            match v {
+                Value::Str(s) => s.trim().to_string(),
+                other => other.to_string(),
+            }
+        };
+        let value = match name {
+            "Integer.parse" => match text_arg(&first).parse::<i128>() {
+                Ok(v) => Value::Ok(Box::new(Value::Int(v))),
+                Err(_) => Value::Err(Box::new(Value::Str(format!("无法解析整数: {}", text_arg(&first))))),
+            },
+            "Number.parse" => match text_arg(&first).parse::<f64>() {
+                Ok(v) => Value::Ok(Box::new(Value::Float(v))),
+                Err(_) => Value::Err(Box::new(Value::Str(format!("无法解析数值: {}", text_arg(&first))))),
+            },
+            "Integer.tryParse" => match text_arg(&first).parse::<i128>() {
+                Ok(v) => Value::Int(v),
+                Err(_) => Value::Null,
+            },
+            "Number.tryParse" => match text_arg(&first).parse::<f64>() {
+                Ok(v) => Value::Float(v),
+                Err(_) => Value::Null,
+            },
+            "Math.abs" => match &first {
+                Value::Int(v) => Value::Int(v.abs()),
+                Value::Float(v) => Value::Float(v.abs()),
+                _ => return Err(self.err(start, "Math.abs 需要数值")),
+            },
+            "Math.round" => match &first {
+                Value::Int(v) => Value::Int(*v),
+                Value::Float(v) => Value::Int(v.round() as i128),
+                _ => return Err(self.err(start, "Math.round 需要数值")),
+            },
+            "Math.floor" => match &first {
+                Value::Int(v) => Value::Int(*v),
+                Value::Float(v) => Value::Int(v.floor() as i128),
+                _ => return Err(self.err(start, "Math.floor 需要数值")),
+            },
+            "Math.ceil" => match &first {
+                Value::Int(v) => Value::Int(*v),
+                Value::Float(v) => Value::Int(v.ceil() as i128),
+                _ => return Err(self.err(start, "Math.ceil 需要数值")),
+            },
+            "Math.max" | "Math.min" => {
+                let want_max = name.ends_with("max");
+                let mut best: Option<(f64, Value)> = None;
+                for value in args {
+                    let Some(n) = number(value) else {
+                        return Err(self.err(start, "Math.max/min 需要数值"));
+                    };
+                    match &best {
+                        Some((bn, _)) if (!want_max && n >= *bn) || (want_max && n <= *bn) => {}
+                        _ => best = Some((n, value.clone())),
+                    }
+                }
+                match best {
+                    Some((_, v)) => v,
+                    None => return Ok(None),
+                }
+            }
+            "Math.pow" => {
+                let base = number(&first);
+                let exp = args.get(1).and_then(number);
+                match (base, exp) {
+                    (Some(b), Some(e)) => Value::Float(b.powf(e)),
+                    _ => return Err(self.err(start, "Math.pow 需要两个数值")),
+                }
+            }
+            "Text.join" => {
+                let sep = match args.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => return Err(self.err(start, "Text.join 需要分隔符")),
+                };
+                let mut parts = Vec::new();
+                for value in args.iter().skip(1) {
+                    match value {
+                        Value::List(items) => parts.extend(items.iter().map(|v| v.to_string())),
+                        other => parts.push(other.to_string()),
+                    }
+                }
+                Value::Str(parts.join(&sep))
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
     }
 
     fn call_builtin(
