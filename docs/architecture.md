@@ -26,7 +26,7 @@
 | 格式化器 | ✅ 行级三遍对齐，幂等 |
 | 语义层 | ✅ 符号收集、名字解析、实参数目、成员访问、`?` 传播、命名空间校验 |
 | 解释器 | ✅ **24 / 24 可运行用例**，语义权威（[0006](decisions/0006-interpreter-plan.md)） |
-| C 后端 | ✅ **12 / 24**，输出与解释器逐字节一致（[0016](decisions/0016-c-backend.md)） |
+| C 后端 | ✅ **15 / 24**，输出与解释器逐字节一致（[0016](decisions/0016-c-backend.md)） |
 | LLVM 后端 | ✅ **12 / 24**，输出与解释器逐字节一致（[0019](decisions/0019-llvm-backend.md)） |
 | 标准库 | ✅ **14 个模块**全部落地（[stdlib/](stdlib/README.md)） |
 | LSP | ✅ 诊断 / 语义高亮 / 格式化 / 补全 / 悬停 / 跳转 / 折叠 / 修复 |
@@ -115,10 +115,10 @@ scripts/cargo.ps1        构建封装（本机 MSVC 环境适配）
 | 路径 | 定位 | 覆盖 |
 |---|---|---|
 | 解释器 | 语义定义 | 24 / 24 |
-| C 后端 | 证明「语义可移植」 | 12 / 24 |
+| C 后端 | 证明「语义可移植」 | 15 / 24 |
 | LLVM 后端 | 优化路线 | 12 / 24 |
 
-两个原生后端覆盖**完全相同的 12 个用例**：hello、fib、sum、countdown、enumerate、records、switch、classes、result、interfaces、fill、alias。
+C 后端覆盖 15 个用例，LLVM 后端覆盖 12 个（差在 lambda，见 [0023](decisions/0023-native-value-model.md)）。
 剩余缺口集中在 lambda / Map / 标准库——属于运行时特性而非语义核心。
 
 验收由 `tests/cbackend.rs` 与 `tests/llvm.rs` 强制：编译产物输出必须与解释器逐字节相同，且覆盖率有基线守卫。

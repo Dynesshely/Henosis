@@ -293,3 +293,34 @@ hi_ilist hi_list_clone_fields(hi_int len, hi_int *items) {
     out.items = hi_list_clone(len, items);
     return out;
 }
+
+/* ---- 高阶方法（lambda 是 C 函数指针，见 0023）---- */
+
+hi_ilist hi_list_map_fields(hi_int len, hi_int *items, hi_int (*f)(hi_int)) {
+    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < len; i++) out[i] = f(items[i]);
+    hi_ilist result;
+    result.len = len;
+    result.items = out;
+    return result;
+}
+
+hi_ilist hi_list_filter_fields(hi_int len, hi_int *items, hi_int (*f)(hi_int)) {
+    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
+    hi_int count = 0;
+    for (hi_int i = 0; i < len; i++) {
+        if (f(items[i])) out[count++] = items[i];
+    }
+    hi_ilist result;
+    result.len = count;
+    result.items = out;
+    return result;
+}
+
+hi_int hi_list_fold_fields(hi_int len, hi_int *items, hi_int init, hi_int (*f)(hi_int, hi_int)) {
+    hi_int acc = init;
+    for (hi_int i = 0; i < len; i++) acc = f(acc, items[i]);
+    return acc;
+}
