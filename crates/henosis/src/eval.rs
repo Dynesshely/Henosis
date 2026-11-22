@@ -799,7 +799,11 @@ impl<'a> Interp<'a> {
     }
 
     fn literal(&mut self, node: &Node) -> R<Value> {
-        let text = node.text.clone().unwrap_or_default();
+        let mut text = node.text.clone().unwrap_or_default();
+        // 原始字符串：\u{1} 前缀标记，不做转义与插值
+        if let Some(rest) = text.strip_prefix('\u{1}') {
+            return Ok(Value::Str(rest.to_string()));
+        }
         match text.as_str() {
             "true" => return Ok(Value::Bool(true)),
             "false" => return Ok(Value::Bool(false)),
@@ -2135,6 +2139,21 @@ mod tests {
     fn division_by_zero_is_runtime_error() {
         let err = run("print(1 / 0)").unwrap_err();
         assert!(err.message.contains("除零"), "{}", err.message);
+    }
+
+    #[test]
+    fn raw_strings_are_not_interpreted() {
+        // 插值与转义在原始字符串里都不生效
+        assert_eq!(out("print(r\"{x}\")"), "{x}\n");
+        assert_eq!(out("print(r\"a\\\\nb\")"), "a\\\\nb\n");
+    }
+
+    #[test]
+    fn raw_string_holds_json() {
+        // Henosis 源码：let wire = r#"{"a": 1}"#
+        let quote = char::from(34);
+        let src = format!("let wire = r#\"{{{quote}a{quote}: 1}}\"#\nprint(wire)\n");
+        assert_eq!(out(&src), "{\"a\": 1}\n");
     }
 
     #[test]

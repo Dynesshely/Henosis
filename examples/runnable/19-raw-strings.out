@@ -1,0 +1,4 @@
+{"name": "ada", "age": 36}
+Ok({name: ada, age: 36})
+[1, 22]
+{not interpolation}
