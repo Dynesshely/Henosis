@@ -1,0 +1,34 @@
+// intent: 继承（开放集合）与 Union（封闭集合）的分工
+// shows: interface / class / 默认实现 / union type / switch 穷尽性
+// open: 是否需要显式 override；final 的必要性
+
+interface Shape {
+    fn name() -> String
+    fn area() -> Number
+
+    fn describe() -> String => "{name()} with area {area()}"   // 接口默认实现
+}
+
+class Circle(let radius: Number) implements Shape {
+    fn name() -> String => "circle"
+    fn area() -> Number => 3.14159 * radius * radius
+}
+
+class ColoredCircle(let color: String, radius: Number) extends Circle(radius) {
+    fn name() -> String => "colored circle"
+    override fn describe() -> String => "{super.describe()}, color {color}"
+}
+
+let s: Shape = ColoredCircle(color: "red", radius: 2.0)
+print(s.describe())
+
+// 封闭集合改用 union + switch：穷尽性由编译器检查
+type Shape2D = Circle | Square
+
+fn areaOf(shape: Shape2D) -> Number => switch shape {
+    Circle(c) => 3.14159 * c.radius * c.radius
+    Square(s) => s.side * s.side
+}
+
+// 新增一种形状时，上面的 switch 立刻变成非穷尽 → 编译错误。
+// 这是继承方案给不了的保障。

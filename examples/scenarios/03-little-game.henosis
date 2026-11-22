@@ -1,0 +1,81 @@
+// intent: 小游戏 —— 回合制战斗，联合类型 + 穷尽 switch + 循环
+// shows: union / switch 穷尽性 / record / 随机数 / while / break
+// compare: 同功能 Python 约 90 行
+// open: switch 元组模式的穷尽性检查细节
+
+import @std/random as random
+import @std/term as term
+
+// 行动与结局都是封闭集合 → union；switch 分支必须穷尽
+type Action = Attack | Defend | UsePotion | Flee
+
+record Hero {
+    name:    String
+    hp:      Integer
+    potions: Integer
+}
+
+fn parseAction(input: String) -> Action? {
+    switch input.trim().to(.lower) {
+        "a", "attack" => Attack
+        "d", "defend" => Defend
+        "p", "potion" => UsePotion
+        "f", "flee" => Flee
+        _ => null
+    }
+}
+
+fn main() {
+    let hero      = Hero(name: "ada", hp: 40, potions: 2)
+    var heroHp    = hero.hp
+    var potions   = hero.potions
+    var enemyHp   = 30
+    var round     = 0
+    var defending = false
+
+    while heroHp > 0 and enemyHp > 0 {
+        round += 1
+        defending = false
+        print("--- round {round}: you {heroHp} / enemy {enemyHp} ---")
+
+        let action = parseAction(term.readLine(prompt: "action [a/d/p/f]> ")) ?? Attack
+
+        switch action {
+            Attack => {
+                let damage = random.int(4...9)
+                enemyHp -= damage
+                print("you hit for {damage}")
+            }
+            Defend => {
+                defending = true
+                print("you brace")
+            }
+            UsePotion => {
+                if potions > 0 {
+                    potions -= 1
+                    heroHp += 12
+                    print("you drink a potion")
+                } else {
+                    print("no potions left")
+                }
+            }
+            Flee => {
+                print("you flee from the fight")
+                break
+            }
+        }
+
+        if enemyHp > 0 {
+            let damage = random.int(2...6) - (if defending then 2 else 0)
+            heroHp -= damage
+            print("enemy hits for {damage}")
+        }
+    }
+
+    switch (heroHp <= 0, enemyHp <= 0) {
+        (false, true) => print("you won in {round} rounds")
+        (true, false) => print("you died")
+        (true, true) => print("mutual destruction")
+        (false, false) => print("you fled after {round} rounds")
+    }
+}

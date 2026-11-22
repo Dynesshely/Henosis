@@ -1,0 +1,18 @@
+// intent: 绑定、可变性、作用域
+// shows: let / var / 赋值 / for / 区间
+// open: var 是否只允许局部；全局可变状态是否一律禁止
+
+let name:  String  = "ada"              // 不可变
+var total: Integer = 0                  // 可变（局部）
+
+for n in 1...10 {                       // 1..10 左闭右开，1...10 左闭右闭
+    total += n
+}
+
+print("{name} {total}")
+
+// name = "bob"                        // 编译错误：let 绑定不可重新赋值
+
+// 跨闭包共享的可变状态必须显式：
+let counter = Cell(0)
+counter.set(counter.get() + 1)

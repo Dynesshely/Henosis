@@ -1,0 +1,33 @@
+// intent: 数据与处理的分野（复制/移动只属于数据）
+// shows: record / 深克隆 / 函数作为数据 / 常量 / None
+// open: `@shared` 与修饰器 `with` 是两套修饰语法（S-16）
+
+record Order {
+    id:    String
+    items: List<OrderItem>
+    total: Decimal
+}
+
+let order = Order(id: "A-1", items: [], total: 0)
+let copy  = order.clone()               // 显式，语言保证深克隆
+let same  = order                       // 不可变，无复制成本
+
+fn totalOf(o: Order) -> Decimal {
+    o.items.map(i => i.price * i.quantity).sum()
+}
+
+const LINE_LIMIT = 80                           // 常量 SCREAMING_SNAKE
+
+fn log(message: String) -> None {               // 无返回值用 None
+    print(message)
+}
+
+// 函数也是数据（不可变代码对象），可入容器、比较、序列化
+let ops: List<Function> = [totalOf, o => o.total]
+let first               = ops[0](order)
+
+// record 内可声明"按引用共享"的字段，避免克隆时连带复制昂贵资源
+record Session {
+    id: String
+    @shared prv_pool: ConnectionPool
+}

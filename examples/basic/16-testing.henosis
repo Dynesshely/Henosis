@@ -1,0 +1,33 @@
+// intent: 内建测试框架的形态
+// shows: test / 断言 / 错误断言 / 参数化 / property / 快照 / 替身
+// open: 断言是表达式还是语句；快照文件默认位置
+
+test "adds" {
+    assert add(1, 1) == 2
+}
+
+test "user rejects negative age" {
+    expect error { User(age: -1) }
+}
+
+test "every order has positive total" for [
+    (items: [], total: 0),
+    (items: [one], total: 9.99),
+] {
+    assert order.total >= 0
+}
+
+test "addition is commutative" {
+    property((a: Integer, b: Integer) => add(a, b) == add(b, a))
+}
+
+snapshot "rendered report" {
+    render(report)
+}
+
+// 替身：借助模块替换，无需专门的 mock 框架
+test "repository uses fake pool" {
+    with builtIn.modules.replaced(@std/db/pool, FakePool()) {
+        assert Repository.find(1) is not null
+    }
+}

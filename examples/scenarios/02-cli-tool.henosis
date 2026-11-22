@@ -1,0 +1,67 @@
+// intent: CLI —— 参数解析、文件遍历、正则、退出码
+// shows: Command 链式构建 / for + 后缀 when / Result / 常量 / 变参 print
+// compare: 同功能 Rust(clap) 约 80 行
+// open: main 的返回类型是否直接映射进程退出码；`?.` 在 Result 接收者上的判定
+
+import { Command } from @std/cli
+import { readText, listFiles } from @std/core/io
+import @std/text/regex as regex
+
+const APP_NAME  = "greplite"
+const VERSION   = "0.1.0"
+const MAX_PRINT = 1_000
+
+record Options {
+    pattern: String
+    target:  String
+    dryRun:  Boolean
+    verbose: Boolean
+}
+
+let cli = Command(name: APP_NAME, version: VERSION)
+    .argument("pattern", help: "正则表达式")
+    .argument("target", default: ".")
+    .flag("dry-run", short: "n", help: "只统计，不输出")
+    .flag("verbose", short: "v", help: "输出统计")
+
+fn collect(opts: Options) -> Result<List<String>, Error> {
+    var hits: List<String> = []
+    for file in listFiles(opts.target)? {
+        let lines = readText(file)?.split("\n")
+        for (index, line) in lines.enumerate() {
+            hits.add("{file}:{index + 1}: {line}") when regex.match(opts.pattern, line)
+        }
+    }
+    Ok(hits)
+}
+
+fn run(opts: Options) -> Integer {
+    switch collect(opts) {
+        Ok(hits) => {
+            hits.take(MAX_PRINT).each(hit => print(hit)) when !opts.dryRun
+            print("{hits.length} hit(s)") when opts.verbose
+            if hits.isEmpty() then 1 else 0
+        }
+        Err(e) => {
+            print("error: {e.message()}")
+            2
+        }
+    }
+}
+
+fn main() -> Integer {
+    switch cli.parse(args: environment.arguments) {
+        Ok(opts) => run(opts)
+        Err(e) => {
+            print("invalid arguments: {e.message()}")
+            print(cli.help())
+            2
+        }
+    }
+}
+
+test "collects matching lines" {
+    let opts = Options(pattern: "^fn ", target: "./fixtures", dryRun: false, verbose: false)
+    let hits = collect(opts)?
+    assert hits.length > 0
+}

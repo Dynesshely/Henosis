@@ -1,0 +1,12 @@
+// intent: 最小可运行程序，确认入口约定
+// shows: 入口 / String / 标准库调用
+// open: 顶层语句能否作为入口（与"省略关键字仅限 main"冲突）
+
+main() {
+    let message: string = "hello, world"
+    print(message)
+}
+
+// or
+
+print("hello, world")

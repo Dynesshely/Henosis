@@ -1,0 +1,20 @@
+// intent: 闭包与捕获模型
+// shows: 不可变快照捕获 / 显式 Cell / 处理与数据的接缝
+// open: 捕获列表语法是否保留
+
+let factor = 10
+let scale  = x => x * factor            // 捕获 factor 的不可变快照
+
+let base    = 1
+let addBase = x => x + base
+
+// 可变局部变量不可被捕获 —— 编译错误，提示改用 Cell
+// var count = 0
+// let bad = () => count += 1
+
+let counter = Cell(0)
+let bump    = () => counter.set(counter.get() + 1)              // 显式共享
+bump()
+bump()
+
+print("{scale(3)} {addBase(1)} {counter.get()}")   // 30 2 2

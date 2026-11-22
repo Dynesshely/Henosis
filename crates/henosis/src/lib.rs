@@ -1,0 +1,5 @@
+//! Henosis 前端原型：扫描、词法、格式化（阶段 0）。
+
+pub mod fmt;
+pub mod lexer;
+pub mod scan;

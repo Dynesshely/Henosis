@@ -1,0 +1,20 @@
+// intent: 列表、映射、空值、常用高阶操作
+// shows: List / Map / nullable / ?? / 链式处理
+// open: 映射字面量 {} 与代码块的消歧规则
+
+let xs: List<Integer>        = [1, 2, 3, 4, 5]
+let m:  Map<String, Integer> = { "a": 1, "b": 2 }
+
+let doubled = xs
+                .map(x => x * 2)
+                .filter(x => x > 4)
+                .to(.list)                              // 统一 .to(.xxx)，不提供 .toList()
+
+let lookup: Integer? = m.get(key: "a")                  // 可能为 null
+let missing          = m.get(key: "z") ?? 0             // 空值兜底
+
+print("{doubled} {lookup} {missing}")
+
+for (index, value) in xs.enumerate() {
+    print("{index}: {value}")
+}

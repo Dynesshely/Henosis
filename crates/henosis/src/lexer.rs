@@ -1,0 +1,345 @@
+//! 词法器（M1）。
+//!
+//! 设计约束来自 `docs/decisions/0004-syntax-baseline.md`：
+//! - 标识符允许连字符，且 `x-1` 这类"两侧无空白"的形式整体算标识符；
+//! - 反引号是词法逃逸，内部按最宽松规则整体取词；
+//! - 运算符按最长匹配（`?` 与 `?.`、`..` 与 `...`、`**` 等）。
+//!
+//! 词法器是**无损**的：所有 token 的原文拼接起来必须等于输入。
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    Whitespace,
+    Newline,
+    Comment,
+    Ident,
+    Number,
+    Str,
+    Backtick,
+    Punct,
+    Eof,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Token {
+    pub fn text<'a>(&self, src: &'a str) -> &'a str {
+        &src[self.start..self.end]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LexError {
+    pub start: usize,
+    pub message: String,
+}
+
+/// 多字符运算符，按长度降序尝试。
+const PUNCTUATION: &[&str] = &[
+    "...", "..", "?.", "??", "|>", "=>", "->", "**", "==", "!=", "<=", ">=", "+=", "-=", "*=",
+    "/=", "%=", "::", "&&", "||", "<-", "+", "-", "*", "/", "%", "=", "<", ">", "!", "?", ":", ";",
+    ",", ".", "(", ")", "[", "]", "{", "}", "@", "#", "|", "&", "^", "~", "$",
+];
+
+pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
+    let chars: Vec<(usize, char)> = src.char_indices().collect();
+    let mut lexer = Lexer {
+        chars: &chars,
+        i: 0,
+        end_of_input: src.len(),
+        tokens: Vec::new(),
+    };
+    lexer.run()?;
+    Ok(lexer.tokens)
+}
+
+struct Lexer<'a> {
+    chars: &'a [(usize, char)],
+    i: usize,
+    end_of_input: usize,
+    tokens: Vec<Token>,
+}
+
+impl<'a> Lexer<'a> {
+    fn at(&self, n: usize) -> Option<char> {
+        self.chars.get(n).map(|(_, c)| *c)
+    }
+
+    fn pos(&self) -> usize {
+        match self.chars.get(self.i) {
+            Some((b, _)) => *b,
+            None => self.end_of_input,
+        }
+    }
+
+    fn emit(&mut self, kind: TokenKind, start: usize) {
+        let end = self.pos();
+        self.tokens.push(Token { kind, start, end });
+    }
+
+    fn run(&mut self) -> Result<(), LexError> {
+        while self.i < self.chars.len() {
+            let start = self.pos();
+            let c = self.chars[self.i].1;
+            match c {
+                '\n' => {
+                    self.i += 1;
+                    self.emit(TokenKind::Newline, start);
+                }
+                ' ' | '\t' | '\r' => {
+                    while matches!(self.at(self.i), Some(' ') | Some('\t') | Some('\r')) {
+                        self.i += 1;
+                    }
+                    self.emit(TokenKind::Whitespace, start);
+                }
+                '/' if self.at(self.i + 1) == Some('/') => {
+                    while self.at(self.i).is_some_and(|c| c != '\n') {
+                        self.i += 1;
+                    }
+                    self.emit(TokenKind::Comment, start);
+                }
+                '/' if self.at(self.i + 1) == Some('*') => {
+                    self.i += 2;
+                    loop {
+                        match self.at(self.i) {
+                            None => {
+                                return Err(LexError {
+                                    start,
+                                    message: "块注释未闭合".into(),
+                                });
+                            }
+                            Some('*') if self.at(self.i + 1) == Some('/') => {
+                                self.i += 2;
+                                break;
+                            }
+                            Some(_) => self.i += 1,
+                        }
+                    }
+                    self.emit(TokenKind::Comment, start);
+                }
+                '"' => self.string(start)?,
+                '`' => self.backtick(start)?,
+                c if c.is_ascii_digit() => self.number(start),
+                c if c.is_alphabetic() || c == '_' => self.ident(start),
+                _ => self.punct(start),
+            }
+        }
+        let end = self.end_of_input;
+        self.tokens.push(Token {
+            kind: TokenKind::Eof,
+            start: end,
+            end,
+        });
+        Ok(())
+    }
+
+    fn string(&mut self, start: usize) -> Result<(), LexError> {
+        let triple = self.at(self.i + 1) == Some('"') && self.at(self.i + 2) == Some('"');
+        if triple {
+            self.i += 3;
+            loop {
+                if self.at(self.i).is_none() {
+                    return Err(LexError {
+                        start,
+                        message: "多行字符串未闭合".into(),
+                    });
+                }
+                if self.at(self.i) == Some('"')
+                    && self.at(self.i + 1) == Some('"')
+                    && self.at(self.i + 2) == Some('"')
+                {
+                    self.i += 3;
+                    break;
+                }
+                self.i += 1;
+            }
+        } else {
+            self.i += 1;
+            loop {
+                match self.at(self.i) {
+                    None => {
+                        return Err(LexError {
+                            start,
+                            message: "字符串未闭合".into(),
+                        })
+                    }
+                    Some('\\') => self.i = (self.i + 2).min(self.chars.len()),
+                    Some('"') => {
+                        self.i += 1;
+                        break;
+                    }
+                    Some(_) => self.i += 1,
+                }
+            }
+        }
+        self.emit(TokenKind::Str, start);
+        Ok(())
+    }
+
+    fn backtick(&mut self, start: usize) -> Result<(), LexError> {
+        self.i += 1;
+        loop {
+            match self.at(self.i) {
+                None => {
+                    return Err(LexError {
+                        start,
+                        message: "反引号未闭合".into(),
+                    })
+                }
+                Some('\\') => self.i = (self.i + 2).min(self.chars.len()),
+                Some('`') => {
+                    self.i += 1;
+                    break;
+                }
+                Some(_) => self.i += 1,
+            }
+        }
+        self.emit(TokenKind::Backtick, start);
+        Ok(())
+    }
+
+    fn number(&mut self, start: usize) {
+        if self.at(self.i) == Some('0') && matches!(self.at(self.i + 1), Some('x') | Some('X')) {
+            self.i += 2;
+            while self.at(self.i).is_some_and(|c| c.is_ascii_hexdigit() || c == '_') {
+                self.i += 1;
+            }
+        } else {
+            while self.at(self.i).is_some_and(|c| c.is_ascii_digit() || c == '_') {
+                self.i += 1;
+            }
+            // 小数点：只有后跟数字才算小数部分，避免把 1...9 吃成 1.  ..
+            if self.at(self.i) == Some('.') && self.at(self.i + 1).is_some_and(|c| c.is_ascii_digit())
+            {
+                self.i += 1;
+                while self.at(self.i).is_some_and(|c| c.is_ascii_digit() || c == '_') {
+                    self.i += 1;
+                }
+            }
+            if matches!(self.at(self.i), Some('e') | Some('E')) {
+                let sign = matches!(self.at(self.i + 1), Some('+') | Some('-'));
+                let digits_at = if sign { self.i + 2 } else { self.i + 1 };
+                if self.at(digits_at).is_some_and(|c| c.is_ascii_digit()) {
+                    self.i = digits_at;
+                    while self.at(self.i).is_some_and(|c| c.is_ascii_digit()) {
+                        self.i += 1;
+                    }
+                }
+            }
+        }
+        // 位宽等单位后缀：32b
+        while self.at(self.i).is_some_and(|c| c.is_ascii_alphabetic()) {
+            self.i += 1;
+        }
+        self.emit(TokenKind::Number, start);
+    }
+
+    fn ident(&mut self, start: usize) {
+        while let Some(c) = self.at(self.i) {
+            let continue_ident = c.is_alphanumeric() || c == '_';
+            let hyphen_join = c == '-'
+                && self.at(self.i + 1).is_some_and(|n| n.is_alphanumeric() || n == '_');
+            if continue_ident || hyphen_join {
+                self.i += 1;
+            } else {
+                break;
+            }
+        }
+        self.emit(TokenKind::Ident, start);
+    }
+
+    fn punct(&mut self, start: usize) {
+        for op in PUNCTUATION {
+            if self.matches(op) {
+                self.i += op.chars().count();
+                self.emit(TokenKind::Punct, start);
+                return;
+            }
+        }
+        // 未知字符：单字符兜底，保证无损
+        self.i += 1;
+        self.emit(TokenKind::Punct, start);
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        for (k, ch) in text.chars().enumerate() {
+            if self.at(self.i + k) != Some(ch) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(src: &str) -> Vec<TokenKind> {
+        lex(src)
+            .unwrap()
+            .into_iter()
+            .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Eof))
+            .map(|t| t.kind)
+            .collect()
+    }
+
+    fn texts(src: &str) -> Vec<&str> {
+        lex(src).unwrap().into_iter().filter(|t| t.kind != TokenKind::Eof).map(|t| t.text(src)).collect()
+    }
+
+    #[test]
+    fn hyphen_is_part_of_ident() {
+        assert_eq!(texts("x-1"), vec!["x-1"]);
+        assert_eq!(texts("x - 1"), vec!["x", " ", "-", " ", "1"]);
+        assert_eq!(texts("user-count"), vec!["user-count"]);
+        assert_eq!(texts("a--b"), vec!["a", "-", "-", "b"]);
+    }
+
+    #[test]
+    fn backtick_is_single_token() {
+        assert_eq!(kinds("`1,000,000`"), vec![TokenKind::Backtick]);
+        assert_eq!(kinds("`type`"), vec![TokenKind::Backtick]);
+    }
+
+    #[test]
+    fn operators_use_longest_match() {
+        assert_eq!(texts("a?.b"), vec!["a", "?.", "b"]);
+        assert_eq!(texts("1...9"), vec!["1", "...", "9"]);
+        assert_eq!(texts("0..n"), vec!["0", "..", "n"]);
+        assert_eq!(texts("2 ** 10"), vec!["2", " ", "**", " ", "10"]);
+        assert_eq!(texts("a |> b"), vec!["a", " ", "|>", " ", "b"]);
+    }
+
+    #[test]
+    fn numbers_keep_units_and_separators() {
+        assert_eq!(texts("1_000_000"), vec!["1_000_000"]);
+        assert_eq!(texts("0xFFFF_FFFF"), vec!["0xFFFF_FFFF"]);
+        assert_eq!(texts("32b"), vec!["32b"]);
+        assert_eq!(texts("1.5"), vec!["1.5"]);
+        assert_eq!(texts("1e-5"), vec!["1e-5"]);
+    }
+
+    #[test]
+    fn comment_stops_at_newline() {
+        let src = "// hi\nlet a = 1";
+        let k = kinds(src);
+        assert_eq!(&k[..3], &[TokenKind::Comment, TokenKind::Newline, TokenKind::Ident]);
+    }
+
+    #[test]
+    fn multiline_string_is_one_token() {
+        let src = "let s = \"\"\"\n  a: b\n\"\"\"\n";
+        assert_eq!(kinds(src), vec![TokenKind::Ident, TokenKind::Ident, TokenKind::Punct, TokenKind::Str, TokenKind::Newline]);
+    }
+
+    #[test]
+    fn unterminated_string_reports_error() {
+        assert!(lex("let s = \"abc").is_err());
+    }
+}

@@ -1,0 +1,26 @@
+// intent: 函数定义、命名实参、一等公民
+// shows: fn / function / 两种返回类型位置 / 四种 lambda
+// open: 多参数调用是否强制命名实参
+
+fn add(a: Integer, b: Integer) -> Integer {             // 声明关键字仅 fn 与 function；省略只允许 main
+    a + b                                               // 末尾表达式即返回值
+}
+
+fn square(n: int) -> int => n * n                           // 表达式体只用 =>
+
+Integer add2(a: Integer, b: Integer) => a + b               // 返回类型前置
+
+function greet(name: string, punct: string = "!") -> String => "hello, {name}{punct}"
+
+let f     = add                             // 函数是一等公民
+let v     = f(1, 2)                         // 3
+let named = add(a: 1, b: 2)                 // 命名实参
+let d     = greet(name: "ada")              // 默认参数
+
+// 四种 lambda 形态
+let l1 = x => x * 2
+let l2 = (x) => x * 2
+let l3 = (x: Integer) -> Integer => x * 2
+let l4 = (x: Integer) -> Integer { x * 2 }
+
+print("{v} {named} {d} {l1(1)} {l2(1)} {l3(1)} {l4(1)}")
