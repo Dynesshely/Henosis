@@ -34,6 +34,7 @@ fn main() -> ExitCode {
         "run" => run_program(&args[1..]),
         "test" => run_test(&args[1..]),
         "lint" => run_lint(&args[1..]),
+        "lsp" => run_lsp(&args[1..]),
         "--version" | "-V" | "version" => {
             println!("henosis {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -203,6 +204,20 @@ fn run_resolve(args: &[String]) -> ExitCode {
         println!("unresolved: {}", names.join(" "));
     }
     ExitCode::SUCCESS
+}
+
+fn run_lsp(args: &[String]) -> ExitCode {
+    if !args.iter().any(|a| a == "--stdio") {
+        eprintln!("用法: henosis lsp --stdio");
+        return ExitCode::from(2);
+    }
+    match henosis::lsp::serve_stdio() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("LSP 退出: {e}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn run_lint(args: &[String]) -> ExitCode {
