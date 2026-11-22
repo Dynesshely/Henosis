@@ -107,6 +107,14 @@ fn handle(
                                 ("full".into(), Json::Bool(true)),
                             ]),
                         ),
+                        ("foldingRangeProvider".into(), Json::Bool(true)),
+                        (
+                            "codeActionProvider".into(),
+                            Json::Obj(vec![(
+                                "codeActionKinds".into(),
+                                Json::Arr(vec![Json::Str("quickfix".into())]),
+                            )]),
+                        ),
                         ("hoverProvider".into(), Json::Bool(true)),
                         ("definitionProvider".into(), Json::Bool(true)),
                     ]),
@@ -192,6 +200,17 @@ fn handle(
                 .map(|n| Json::Num(n as f64))
                 .collect();
             vec![respond(id, Json::Obj(vec![("data".into(), Json::Arr(data))]))]
+        }
+        "textDocument/foldingRange" => {
+            let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Arr(Vec::new()))] };
+            let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Arr(Vec::new()))] };
+            vec![respond(id, Json::Arr(folding_ranges(text)))]
+        }
+        "textDocument/codeAction" => {
+            let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Arr(Vec::new()))] };
+            let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Arr(Vec::new()))] };
+            let range = params.get("range").cloned().unwrap_or(Json::Null);
+            vec![respond(id, Json::Arr(code_actions(text, &range)))]
         }
         "textDocument/hover" => {
             let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Null)] };
@@ -380,6 +399,125 @@ fn offset_position(text: &str, byte: usize) -> (usize, usize) {
     let line = upto.matches('\n').count();
     let line_start = upto.rfind('\n').map(|i| i + 1).unwrap_or(0);
     (line, text[line_start..byte.min(text.len())].chars().count())
+}
+
+/// 折叠范围：由花括号/圆括号配对得出（跨行才折叠）。
+fn folding_ranges(text: &str) -> Vec<Json> {
+    use crate::lexer::{lex, TokenKind};
+    let tokens = lex(text).unwrap_or_default();
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    let mut out = Vec::new();
+    for token in &tokens {
+        let slice = &text[token.start.min(text.len())..token.end.min(text.len())];
+        if token.kind != TokenKind::Punct {
+            continue;
+        }
+        match slice {
+            "{" | "(" | "[" => {
+                let (line, _) = offset_position(text, token.start);
+                stack.push((slice.to_string(), line));
+            }
+            "}" | ")" | "]" => {
+                if let Some((open, start_line)) = stack.pop() {
+                    let _ = open;
+                    let (end_line, _) = offset_position(text, token.start);
+                    if end_line > start_line {
+                        out.push(Json::Obj(vec![
+                            ("startLine".into(), Json::Num(start_line as f64)),
+                            ("endLine".into(), Json::Num(end_line as f64)),
+                            ("kind".into(), Json::Str("region".into())),
+                        ]));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn code_actions(text: &str, range: &Json) -> Vec<Json> {
+    let mut out = Vec::new();
+    let line = range.get("start").and_then(|s| s.get("line")).and_then(|v| v.as_usize()).unwrap_or(0);
+    for diagnostic in lint::lint(text) {
+        if diagnostic.line.saturating_sub(1) != line {
+            continue;
+        }
+        let (title, replacement) = match diagnostic.code {
+            "unused-variable" => {
+                let name = text
+                    .lines()
+                    .nth(diagnostic.line.saturating_sub(1))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or_default()
+                    .trim_end_matches(':')
+                    .to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                (
+                    format!("标记 {name} 为有意未使用（加下划线前缀）"),
+                    format!("_{name}"),
+                )
+            }
+            "naming/type" => {
+                let raw = text
+                    .lines()
+                    .nth(diagnostic.line.saturating_sub(1))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or_default()
+                    .to_string();
+                if raw.is_empty() {
+                    continue;
+                }
+                let mut chars = raw.chars();
+                let Some(first) = chars.next() else { continue };
+                (
+                    format!("改为 PascalCase：{}", first.to_uppercase().collect::<String>() + chars.as_str()),
+                    first.to_uppercase().collect::<String>() + chars.as_str(),
+                )
+            }
+            _ => continue,
+        };
+        let start = line;
+        let range = Json::Obj(vec![
+            (
+                "start".into(),
+                Json::Obj(vec![
+                    ("line".into(), Json::Num(start as f64)),
+                    ("character".into(), Json::Num(diagnostic.column as f64 - 1.0)),
+                ]),
+            ),
+            (
+                "end".into(),
+                Json::Obj(vec![
+                    ("line".into(), Json::Num(start as f64)),
+                    (
+                        "character".into(),
+                        Json::Num((diagnostic.column - 1 + diagnostic.length) as f64),
+                    ),
+                ]),
+            ),
+        ]);
+        out.push(Json::Obj(vec![
+            ("title".into(), Json::Str(title)),
+            ("kind".into(), Json::Str("quickfix".into())),
+            (
+                "edit".into(),
+                Json::Obj(vec![(
+                    "changes".into(),
+                    Json::Obj(vec![(
+                        "*".into(),
+                        Json::Arr(vec![Json::Obj(vec![
+                            ("range".into(), range),
+                            ("newText".into(), Json::Str(replacement)),
+                        ])]),
+                    )]),
+                )]),
+            ),
+        ]));
+    }
+    out
 }
 
 fn range_json(start_line: usize, start_char: usize, end_line: usize, end_char: usize) -> Json {
