@@ -36,7 +36,7 @@
 
 ```
 Cargo.toml               workspace
-crates/henosis/          前端原型（单 crate，后续可拆）
+crates/henosis/          单 crate：前端 + 解释器 + 双后端 + LSP
   src/lexer.rs           词法：无损 token 流
   src/parser.rs          解析：Node 树 + 三项兜底计数
   src/fmt.rs             格式化：声明组 / 字段组 / 注释列
