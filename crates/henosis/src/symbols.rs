@@ -48,7 +48,7 @@ pub struct Resolution {
 pub fn resolve(root: &Node, table: &SymbolTable) -> Resolution {
     let mut resolution = Resolution::default();
     let mut next_scope = 1usize;
-    walk_resolve(root, 0, table, &mut resolution, &mut next_scope);
+    walk_resolve(root, None, 0, table, &mut resolution, &mut next_scope);
     resolution
 }
 
@@ -71,11 +71,16 @@ fn lookup(table: &SymbolTable, scope: usize, name: &str) -> Option<usize> {
 
 fn walk_resolve(
     node: &Node,
+    parent: Option<NodeKind>,
     scope: usize,
     table: &SymbolTable,
     resolution: &mut Resolution,
     next_scope: &mut usize,
 ) {
+    // for 的绑定模式里的名字是声明，不是引用
+    if node.kind == NodeKind::Pattern && parent == Some(NodeKind::ForClause) {
+        return;
+    }
     if node.kind == NodeKind::Name {
         if let Some(name) = &node.text {
             match lookup(table, scope, name) {
@@ -102,7 +107,7 @@ fn walk_resolve(
     };
 
     for child in &node.children {
-        walk_resolve(child, child_scope, table, resolution, next_scope);
+        walk_resolve(child, Some(node.kind), child_scope, table, resolution, next_scope);
     }
 }
 
@@ -160,6 +165,25 @@ fn walk(
                 table.duplicates.push(symbol.clone());
             }
             table.symbols.push(symbol);
+        }
+    }
+
+    // for 的绑定模式是声明，不是引用
+    if node.kind == NodeKind::ForClause {
+        for child in &node.children {
+            if child.kind == NodeKind::Pattern {
+                for binding in &child.children {
+                    if let Some(name) = binding.text.clone() {
+                        table.symbols.push(Symbol {
+                            name,
+                            kind: "binding",
+                            scope,
+                            start: binding.start,
+                            type_name: None,
+                        });
+                    }
+                }
+            }
         }
     }
 
