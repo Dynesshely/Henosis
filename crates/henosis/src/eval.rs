@@ -43,6 +43,8 @@ pub struct Interp<'a> {
     regexes: Vec<regex::Regex>,
     iters: Vec<crate::iter::Iter>,
     classes: HashMap<String, HashMap<String, Node>>,
+    /// 类名 → [(字段名, 声明类型)]
+    class_field_types: HashMap<String, Vec<(String, String)>>,
     /// 接口的默认方法
     interfaces: HashMap<String, HashMap<String, Node>>,
     /// 类 → 实现的接口
@@ -243,6 +245,62 @@ pub fn run(src: &str) -> R<String> {
     Ok(interp.out)
 }
 
+
+/// 解析类头部的构造字段：class X(let a: T, ...)。
+///
+/// 解析器把整体文本记在 Class 节点上，这里按需切出括号里的 let name: Type。
+pub fn class_fields(
+    src: &str,
+    tokens: &[crate::lexer::Token],
+    node: &Node,
+) -> Vec<(String, String)> {
+    let start = tokens.get(node.start).map(|t| t.start).unwrap_or(0);
+    let end = tokens
+        .get(node.end.saturating_sub(1))
+        .map(|t| t.end)
+        .unwrap_or(start);
+    let text = &src[start.min(src.len())..end.min(src.len())];
+    let Some(open) = text.find('(') else {
+        return Vec::new();
+    };
+    let mut depth = 0i32;
+    let mut close = None;
+    for (offset, ch) in text[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + offset);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close) = close else {
+        return Vec::new();
+    };
+    let inner = &text[open + 1..close];
+    let mut fields = Vec::new();
+    for piece in inner.split(',') {
+        let piece = piece.trim();
+        let piece = piece.strip_prefix("let ").unwrap_or(piece).trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let (name, ty) = match piece.split_once(':') {
+            Some((name, ty)) => (name.trim(), ty.trim()),
+            None => (piece, "Integer"),
+        };
+        if name.is_empty() {
+            continue;
+        }
+        fields.push((name.to_string(), ty.to_string()));
+    }
+    fields
+}
+
 /// union 变体：`type Action = Attack | Defend | UsePotion` 的成员可直接当值用。
 fn collect_variants(node: &Node, out: &mut std::collections::HashSet<String>) {
     if node.kind == NodeKind::UnionType {
@@ -312,6 +370,7 @@ impl<'a> Interp<'a> {
         regexes: Vec::new(),
         iters: Vec::new(),
             classes: HashMap::new(),
+            class_field_types: HashMap::new(),
             interfaces: HashMap::new(),
             implements: HashMap::new(),
             extensions: HashMap::new(),
@@ -366,6 +425,8 @@ impl<'a> Interp<'a> {
             }
             if item.kind == NodeKind::Class {
                 if let Some(name) = &item.text {
+                    self.class_field_types
+                        .insert(name.clone(), class_fields(self.src, self.tokens, item));
                     let mut methods = HashMap::new();
                     for child in &item.children {
                         if child.kind == NodeKind::Block {
@@ -1206,16 +1267,29 @@ impl<'a> Interp<'a> {
             }
         }
         if let Some(methods) = self.classes.get(&name).cloned() {
+            let declared = self
+                .class_field_types
+                .get(&name)
+                .cloned()
+                .unwrap_or_default();
             let mut fields: Vec<(String, Value)> = Vec::new();
             for arg in node.children.iter().skip(1) {
                 if arg.kind != NodeKind::Param {
                     continue;
                 }
                 let field = arg.text.clone().unwrap_or_default();
-                let value = match arg.children.first() {
+                let mut value = match arg.children.first() {
                     Some(expr) => self.eval(expr)?,
                     None => Value::Null,
                 };
+                // 类型标注优先：声明为 Number 的字段用浮点承载
+                if let Some((_, ty)) = declared.iter().find(|(f, _)| *f == field) {
+                    if matches!(ty.as_str(), "Number" | "number" | "Decimal" | "decimal") {
+                        if let Value::Int(n) = value {
+                            value = Value::Float(n as f64);
+                        }
+                    }
+                }
                 fields.push((field, value));
             }
             let _ = methods;
