@@ -15,7 +15,7 @@ pub enum NodeKind {
     Module, Import, Decl, TypeAlias, Fn, Class, Record, Interface, Extend, Test, Macro,
     DecorationSet, View, Transaction, For, While, If, Switch, Block, ExprStmt,
     Literal, Name, DotName, Member, Call, Index, Binary, Unary, Postfix, List, Map, Tuple,
-    Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker, With, Expect, OnFail, ViewItem, ModulePath, Quote, TypeNullable, DecoratedType, Decorator, UnionType, ImportBinding, Wildcard, DefaultValue,
+    Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker, With, Expect, OnFail, ViewItem, ModulePath, Quote, TypeNullable, DecoratedType, Decorator, UnionType, ImportBinding, Wildcard, DefaultValue, Implements, Extends, Partition, Hole,
 }
 
 impl NodeKind {
@@ -40,7 +40,7 @@ impl NodeKind {
             NodeKind::ViewItem => "ViewItem", NodeKind::ModulePath => "ModulePath",
             NodeKind::Quote => "Quote", NodeKind::TypeNullable => "TypeNullable",
             NodeKind::DecoratedType => "DecoratedType", NodeKind::Decorator => "Decorator",
-            NodeKind::UnionType => "UnionType", NodeKind::ImportBinding => "ImportBinding", NodeKind::Wildcard => "Wildcard", NodeKind::DefaultValue => "DefaultValue",
+            NodeKind::UnionType => "UnionType", NodeKind::ImportBinding => "ImportBinding", NodeKind::Wildcard => "Wildcard", NodeKind::DefaultValue => "DefaultValue", NodeKind::Implements => "Implements", NodeKind::Extends => "Extends", NodeKind::Partition => "Partition", NodeKind::Hole => "Hole",
         }
     }
 }
@@ -256,6 +256,32 @@ impl<'a> Parser<'a> {
         let mut depth = 0i32;
         while !self.at_eof() {
             let here = self.kind();
+            if depth <= 0 && (self.at_word("implements") || self.at_word("extends")) {
+                let relation = if self.text() == "implements" {
+                    NodeKind::Implements
+                } else {
+                    NodeKind::Extends
+                };
+                let rel_start = self.pos;
+                self.pos += 1;
+                let mut members = Vec::new();
+                loop {
+                    self.skip_newlines();
+                    match self.parse_type() {
+                        Some(t) => members.push(t),
+                        None => break,
+                    }
+                    if self.at_punct(",") {
+                        self.pos += 1;
+                        continue;
+                    }
+                    break;
+                }
+                let mut rel = self.node(relation, rel_start);
+                rel.children = members;
+                children.push(rel);
+                continue;
+            }
             if here == TokenKind::Punct {
                 match self.text() {
                     "(" | "[" => depth += 1,
@@ -658,13 +684,37 @@ impl<'a> Parser<'a> {
                     break;
                 }
             };
-            let end = iterable.end;
+            let mut clause_end = iterable.end;
+            let mut clause_children = vec![pattern, iterable];
+            if self.at_word("with") {
+                let part_start = self.pos;
+                self.pos += 1;
+                match self.try_parse_expr() {
+                    Some(count) => {
+                        if self.at_word("parts") {
+                            self.pos += 1;
+                        }
+                        clause_end = count.end;
+                        clause_children.push(Node {
+                            kind: NodeKind::Partition,
+                            start: part_start,
+                            end: self.pos,
+                            text: None,
+                            children: vec![count],
+                        });
+                    }
+                    None => {
+                        self.diag("with 之后缺少分区数");
+                        self.stats.for_opaque += 1;
+                    }
+                }
+            }
             children.push(Node {
                 kind: NodeKind::ForClause,
                 start: clause_start,
-                end,
+                end: clause_end,
                 text: None,
-                children: vec![pattern, iterable],
+                children: clause_children,
             });
             self.skip_newlines();
             if self.at_word("for") {
@@ -677,7 +727,10 @@ impl<'a> Parser<'a> {
         if self.at_punct("{") {
             children.push(self.parse_block());
         } else if !self.at_stmt_end() {
-            self.consume_expression_until_line_end();
+            // 单语句循环体（无花括号）
+            if let Some(stmt) = self.parse_stmt() {
+                children.push(stmt);
+            }
         }
 
         Node {
@@ -1657,16 +1710,33 @@ impl<'a> Parser<'a> {
     fn parse_list(&mut self, start: usize) -> Option<Node> {
         self.pos += 1;
         let mut items = Vec::new();
+        let mut just_comma = false;
         loop {
             self.skip_newlines();
             if self.at_eof() { break; }
-            if self.at_punct("]") { self.pos += 1; break; }
+            if self.at_punct("]") {
+                if just_comma {
+                    items.push(Node { kind: NodeKind::Hole, start: self.pos, end: self.pos,
+                        text: None, children: Vec::new() });
+                }
+                self.pos += 1;
+                break;
+            }
+            if self.at_punct(",") {
+                // 空槽：[ , , ] 表示未初始化位置
+                just_comma = true;
+                items.push(Node { kind: NodeKind::Hole, start: self.pos, end: self.pos + 1,
+                    text: None, children: Vec::new() });
+                self.pos += 1;
+                continue;
+            }
+            just_comma = false;
             match self.try_parse_expr() {
                 Some(e) => items.push(e),
                 None => break,
             }
             self.skip_newlines();
-            if self.at_punct(",") { self.pos += 1; continue; }
+            if self.at_punct(",") { just_comma = true; self.pos += 1; continue; }
             if self.at_punct("]") { self.pos += 1; }
             break;
         }

@@ -48,6 +48,21 @@ henosis format --write <path...>    # 就地格式化
 | M3e | 无损 CST（trivia 挂回），format 改从树输出 | 待开始 |
 | M4a | 类型检查骨架：调用实参数目（必需/总数/命名实参） | ✅ 完成 |
 | M4b | 成员访问检查（字段 / 方法是否存在于目标类型） | ✅ 完成 |
+| M4c | `for … with N parts` / 空槽列表 / 单语句循环体（响应 `demos/02`） | ✅ 完成 |
+
+## M4c 结论
+
+响应 `demos/02-some-candies.henosis` 引入的三个语法点：
+
+- `for x in E with N parts`：`ForClause` 多一个 `Partition` 子节点（`with` + 分区数 + `parts`）。
+- `[ , , ]`：`List` 的空槽元素记为 `Hole`；因此**列表字面量不允许尾随逗号**（逗号后面紧跟 `]` 视为一个空槽）。
+- **单语句循环体**：`for` 后没有 `{` 时，循环体是其后的一条语句。
+
+### 待定：分区的语义
+
+示例注释期望 `[6, 15, 24]`（三段连续区间各自求和），但按 `sum[i] += arr[i]` 与"i 是分区序号"无法得到该结果——`arr[i]` 只读前三个元素。
+
+需要补一个"当前元素"的绑定，例如 `for i, x in arr with 3 parts`，循环体写 `sum[i] += x`。
 
 ## M4b 结论
 
