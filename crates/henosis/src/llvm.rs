@@ -25,6 +25,10 @@ pub struct Llvm<'a> {
     counter: usize,
     indent: usize,
     fns: HashSet<String>,
+    variants: Vec<String>,
+    union_types: HashSet<String>,
+    fn_ret: HashMap<String, String>,
+    fn_params: HashMap<String, Vec<String>>,
     /// 当前函数的返回类型
     ret_ty: String,
 }
@@ -44,6 +48,10 @@ pub fn compile(src: &str) -> Result<String, String> {
         counter: 0,
         indent: 0,
         fns: HashSet::new(),
+        variants: Vec::new(),
+        union_types: HashSet::new(),
+        fn_ret: HashMap::new(),
+        fn_params: HashMap::new(),
         ret_ty: "void".to_string(),
     };
     backend.emit_program(&parsed.root)?;
@@ -89,6 +97,31 @@ impl<'a> Llvm<'a> {
                     self.fns.insert(name.clone());
                 }
             }
+            if item.kind == NodeKind::TypeAlias {
+                collect_variants(item, &mut self.variants);
+                if item.children.iter().any(|c| c.kind == NodeKind::UnionType) {
+                    let name = self.text(item.start + 1).to_string();
+                    if !name.is_empty() {
+                        self.union_types.insert(name);
+                    }
+                }
+            }
+        }
+        // 先登记所有函数签名（union 类型集合也在此前已确定）
+        for item in &root.children {
+            if item.kind == NodeKind::Fn {
+                if let Some(name) = &item.text {
+                    let ret = self.return_ty(item);
+                    let params: Vec<String> = item
+                        .children
+                        .iter()
+                        .filter(|c| c.kind == NodeKind::Param)
+                        .map(|p| self.param_ty(p))
+                        .collect();
+                    self.fn_ret.insert(name.clone(), ret);
+                    self.fn_params.insert(name.clone(), params);
+                }
+            }
         }
         let mut functions = String::new();
         for item in &root.children {
@@ -106,6 +139,11 @@ impl<'a> Llvm<'a> {
 
         let mut out = String::new();
         out.push_str(LLVM_TYPES_PRELUDE);
+        out.push('\n');
+        for (index, name) in self.variants.iter().enumerate() {
+            let _ = writeln!(out, "@{name} = private constant i64 {index}");
+        }
+        let _ = &self.variants;
         out.push('\n');
         out.push_str("declare void @hi_print_int(i64);\n");
         out.push_str("declare void @hi_print_float(double);\n");
@@ -216,7 +254,13 @@ impl<'a> Llvm<'a> {
             .children
             .iter()
             .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
-        match annotation.and_then(|a| a.text.clone()).as_deref() {
+        let name = annotation.and_then(|a| a.text.clone());
+        if let Some(name) = &name {
+            if self.union_types.contains(name) {
+                return "i64".to_string();
+            }
+        }
+        match name.as_deref() {
             Some("Integer") | Some("int") => "i64".to_string(),
             Some("Number") | Some("number") | Some("Decimal") | Some("decimal") => {
                 "double".to_string()
@@ -256,7 +300,7 @@ impl<'a> Llvm<'a> {
                         }
                     }
                 }
-                if stmt.kind == NodeKind::If {
+                if stmt.kind == NodeKind::If || stmt.kind == NodeKind::Switch {
                     return self.emit_tail(stmt, ret);
                 }
             }
@@ -290,6 +334,72 @@ impl<'a> Llvm<'a> {
             }
             self.line(format!("{end_label}:"));
             self.line(format!("ret {ret} {}", self.zero_of(ret)));
+            return Ok(());
+        }
+        if node.kind == NodeKind::Switch {
+            let subject = node
+                .children
+                .first()
+                .ok_or_else(|| "switch 缺少被匹配值".to_string())?;
+            let (value, ty) = self.emit_expr(subject)?;
+            let body = node
+                .children
+                .iter()
+                .find(|c| c.kind == NodeKind::Block)
+                .ok_or_else(|| "switch 缺少分支".to_string())?;
+
+            // 第一阶段：逐个比较并跳到对应分支块
+            let mut arms: Vec<(Option<String>, String)> = Vec::new();
+            for arm in &body.children {
+                if arm.kind != NodeKind::Binary || arm.children.len() < 2 {
+                    continue;
+                }
+                let pattern = &arm.children[0];
+                let inner = match pattern.kind {
+                    NodeKind::Pattern => pattern.children.first().unwrap_or(pattern),
+                    _ => pattern,
+                };
+                let expected = match inner.kind {
+                    NodeKind::Wildcard => None,
+                    NodeKind::Name => {
+                        let name = inner.text.clone().unwrap_or_default();
+                        match self.variants.iter().position(|v| *v == name) {
+                            Some(index) => Some(index.to_string()),
+                            None => return Err(format!("LLVM 后端不支持 switch 绑定 {name}")),
+                        }
+                    }
+                    other => return Err(format!("LLVM 后端不支持该模式 {}", other.as_str())),
+                };
+                arms.push((expected, self.fresh_label("case")));
+            }
+            let mut default_label: Option<String> = None;
+            for (expected, label) in &arms {
+                match expected {
+                    Some(expected) => {
+                        let cmp = self.fresh();
+                        let kind = if ty == "double" { "fcmp oeq" } else { "icmp eq" };
+                        self.line(format!("{cmp} = {kind} {ty} {value}, {expected}"));
+                        let next = self.fresh_label("next");
+                        self.line(format!("br i1 {cmp}, label %{label}, label %{next}"));
+                        self.line(format!("{next}:"));
+                    }
+                    None => default_label = Some(label.clone()),
+                }
+            }
+            self.line(format!("ret {ret} {}", self.zero_of(ret)));
+
+            // 第二阶段：各分支块
+            let mut index = 0;
+            for arm in &body.children {
+                if arm.kind != NodeKind::Binary || arm.children.len() < 2 {
+                    continue;
+                }
+                let (_, label) = &arms[index];
+                index += 1;
+                self.line(format!("{label}:"));
+                self.emit_tail(&arm.children[1], ret)?;
+            }
+            let _ = default_label;
             return Ok(());
         }
         if node.kind == NodeKind::Block {
@@ -336,6 +446,7 @@ impl<'a> Llvm<'a> {
             NodeKind::If => self.emit_if(node),
             NodeKind::While => self.emit_while(node),
             NodeKind::For => self.emit_for(node),
+            NodeKind::Switch => self.emit_switch(node),
             NodeKind::Block => {
                 for stmt in &node.children {
                     self.emit_stmt(stmt)?;
@@ -343,6 +454,12 @@ impl<'a> Llvm<'a> {
                 Ok(())
             }
             NodeKind::TypeAlias | NodeKind::Import | NodeKind::Fn => Ok(()),
+            // 裸表达式（switch 分支体、末尾表达式等）
+            NodeKind::Call | NodeKind::Binary | NodeKind::Unary | NodeKind::Literal
+            | NodeKind::Name => {
+                self.emit_expr(node)?;
+                Ok(())
+            }
             other => Err(format!("LLVM 后端暂不支持 {}", other.as_str())),
         }
     }
@@ -411,6 +528,84 @@ impl<'a> Llvm<'a> {
             self.emit_stmt(body)?;
         }
         self.line(format!("br label %{head}"));
+        self.line(format!("{end}:"));
+        Ok(())
+    }
+
+    fn emit_switch(&mut self, node: &Node) -> Result<(), String> {
+        let subject = node
+            .children
+            .first()
+            .ok_or_else(|| "switch 缺少被匹配值".to_string())?;
+        let (value, ty) = self.emit_expr(subject)?;
+        let body = node
+            .children
+            .iter()
+            .find(|c| c.kind == NodeKind::Block)
+            .ok_or_else(|| "switch 缺少分支".to_string())?;
+
+        let end = self.fresh_label("esac");
+        let mut pending_labels: Vec<(Option<String>, String)> = Vec::new();
+
+        for arm in &body.children {
+            if arm.kind != NodeKind::Binary || arm.children.len() < 2 {
+                continue;
+            }
+            let pattern = &arm.children[0];
+            let inner = match pattern.kind {
+                NodeKind::Pattern => pattern.children.first().unwrap_or(pattern),
+                _ => pattern,
+            };
+            let test = match inner.kind {
+                NodeKind::Wildcard => None,
+                NodeKind::Name => {
+                    let name = inner.text.clone().unwrap_or_default();
+                    match self.variants.iter().position(|v| *v == name) {
+                        Some(index) => Some(format!("%{index}")),
+                        None => return Err(format!("LLVM 后端不支持 switch 绑定 {name}")),
+                    }
+                }
+                NodeKind::Literal => Some(self.emit_literal(inner)?.0),
+                other => return Err(format!("LLVM 后端不支持该模式 {}", other.as_str())),
+            };
+            let label = self.fresh_label("case");
+            pending_labels.push((test, label));
+        }
+
+        // 依次比较；命中即跳进对应块
+        let mut default_label: Option<String> = None;
+        for (test, label) in &pending_labels {
+            match test {
+                Some(expected) => {
+                    let cmp = self.fresh();
+                    let kind = if ty == "double" { "fcmp oeq" } else { "icmp eq" };
+                    self.line(format!("{cmp} = {kind} {ty} {value}, {expected}"));
+                    let next = self.fresh_label("next");
+                    self.line(format!("br i1 {cmp}, label %{label}, label %{next}"));
+                    self.line(format!("{next}:"));
+                }
+                None => {
+                    default_label = Some(label.clone());
+                }
+            }
+        }
+        match &default_label {
+            Some(label) => self.line(format!("br label %{label}")),
+            None => self.line(format!("br label %{end}")),
+        }
+
+        // 依次发射各分支块
+        let mut index = 0;
+        for arm in &body.children {
+            if arm.kind != NodeKind::Binary || arm.children.len() < 2 {
+                continue;
+            }
+            let (_, label) = &pending_labels[index];
+            index += 1;
+            self.line(format!("{label}:"));
+            self.emit_stmt(&arm.children[1])?;
+            self.line(format!("br label %{end}"));
+        }
         self.line(format!("{end}:"));
         Ok(())
     }
@@ -496,6 +691,9 @@ impl<'a> Llvm<'a> {
                 }
                 if name == "false" {
                     return Ok(("0".to_string(), "i32".to_string()));
+                }
+                if let Some(index) = self.variants.iter().position(|v| *v == name) {
+                    return Ok((index.to_string(), "i64".to_string()));
                 }
                 let Some(slot) = self.slots.get(&name).cloned() else {
                     return Err(format!("LLVM 后端未知变量 {name}"));
@@ -758,16 +956,53 @@ impl<'a> Llvm<'a> {
         if !self.fns.contains(&name) {
             return Err(format!("LLVM 后端未知函数 {name}"));
         }
-        let rendered: Vec<String> = args
-            .iter()
-            .map(|(value, ty)| format!("{ty} {value}"))
-            .collect();
+        let expected: Vec<String> = self
+            .fn_params
+            .get(&name)
+            .cloned()
+            .unwrap_or_default();
+        let mut rendered = Vec::new();
+        for (index, (value, ty)) in args.iter().enumerate() {
+            let target = expected.get(index).cloned().unwrap_or_else(|| ty.clone());
+            let widened = if target != *ty {
+                self.widen(value, ty, &target)?
+            } else {
+                value.clone()
+            };
+            rendered.push(format!("{target} {widened}"));
+        }
+        let ret = self
+            .fn_ret
+            .get(&name)
+            .cloned()
+            .unwrap_or_else(|| "i64".to_string());
+        if ret == "void" {
+            self.line(format!("call void @{name}({})", rendered.join(", ")));
+            return Ok(("0".to_string(), "void".to_string()));
+        }
         let out = self.fresh();
         self.line(format!(
-            "{out} = call i64 @{name}({})",
+            "{out} = call {ret} @{name}({})",
             rendered.join(", ")
         ));
-        Ok((out, "i64".to_string()))
+        Ok((out, ret))
+    }
+}
+
+fn collect_variants(node: &Node, out: &mut Vec<String>) {
+    if node.kind == NodeKind::UnionType {
+        for child in &node.children {
+            if let Some(name) = &child.text {
+                if name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    && !out.contains(name)
+                {
+                    out.push(name.clone());
+                }
+            }
+        }
+    }
+    for child in &node.children {
+        collect_variants(child, out);
     }
 }
 
