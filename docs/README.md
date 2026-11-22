@@ -4,6 +4,7 @@
 |---|---|
 | [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
+| [0007-lossless-cst.md](decisions/0007-lossless-cst.md) | 无损 CST：不变量、字节偏移、重排缩进 |
 | [engineering-notes.md](engineering-notes.md) | **工程笔记**：歧义的四个层、兜底计数、踩过的 8 个坑 |
 | [stdlib/](stdlib/README.md) | **标准库门面**：三层划分、门面原则、各模块 API 面 |
 | [ecosystem/](ecosystem/README.md) | **编辑器生态**：语法高亮、语义高亮、补全、LSP 契约、VS Code 扩展骨架 |

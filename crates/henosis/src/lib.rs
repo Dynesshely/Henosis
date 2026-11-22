@@ -5,6 +5,7 @@ pub mod lexer;
 pub mod parser;
 pub mod symbols;
 pub mod check;
+pub mod cst;
 pub mod eval;
 pub mod json;
 pub mod lsp;

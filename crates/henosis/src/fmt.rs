@@ -413,3 +413,41 @@ mod normalize_tests {
         assert_eq!(format_source(&once), once);
     }
 }
+
+/// 缩进重排：按 CST 算出的嵌套深度重写行首空白。
+///
+/// 以 . 或 |> 开头的续行额外缩进一级；多行字符串内部不动。
+pub fn reindent(src: &str) -> String {
+    use crate::cst::line_depths;
+    use crate::lexer::lex;
+
+    let full = lex(src).unwrap_or_default();
+    let depths = line_depths(src, &full);
+    let lines: Vec<&str> = src.split('\n').collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut inside_string = false;
+
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        if inside_string {
+            out.push((*line).to_string());
+            if trimmed.matches("\"\"\"").count() % 2 == 1 {
+                inside_string = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("\"\"\"") && trimmed.matches("\"\"\"").count() % 2 == 1 {
+            inside_string = true;
+        }
+        let mut depth = depths.get(index).copied().unwrap_or(0);
+        if trimmed.starts_with('.') || trimmed.starts_with("|>") {
+            depth += 1;
+        }
+        out.push(format!("{}{}", "    ".repeat(depth), trimmed));
+    }
+    out.join("\n")
+}
