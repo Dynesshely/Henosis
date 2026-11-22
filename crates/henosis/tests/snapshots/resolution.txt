@@ -18,6 +18,7 @@
 07-closures.henosis 6 4
 07-records.henosis 4 2
 08-chain-and-pipeline.henosis 0 7
+08-switch.henosis 10 3
 09-error-handling.henosis 9 19
 10-inheritance.henosis 8 6
 11-composition-and-extension.henosis 5 3
