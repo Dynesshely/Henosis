@@ -282,3 +282,47 @@ fn cst_roundtrip_is_lossless() {
     }
     assert!(bad.is_empty(), "CST 往返丢失字节: {bad:#?}");
 }
+
+fn token_texts(src: &str) -> Vec<String> {
+    henosis::lexer::lex(src)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| {
+            !matches!(
+                t.kind,
+                henosis::lexer::TokenKind::Whitespace
+                    | henosis::lexer::TokenKind::Newline
+                    | henosis::lexer::TokenKind::Comment
+                    | henosis::lexer::TokenKind::Eof
+            )
+        })
+        .map(|t| src[t.start..t.end].to_string())
+        .collect()
+}
+
+#[test]
+fn canonical_formatting_is_stable() {
+    let mut bad = Vec::new();
+    for file in corpus() {
+        let src = fs::read_to_string(&file).unwrap();
+        let once = henosis::fmt::format_source(&henosis::fmt::normalize_spacing(
+            &henosis::fmt::reindent(&src),
+        ));
+        let twice = henosis::fmt::format_source(&henosis::fmt::normalize_spacing(
+            &henosis::fmt::reindent(&once),
+        ));
+        if once != twice {
+            bad.push(format!("{} 规范化不幂等", file.display()));
+            continue;
+        }
+        let parsed = henosis::parser::parse(&once);
+        if !parsed.diags.is_empty() {
+            bad.push(format!("{} 规范化后出现语法错误", file.display()));
+            continue;
+        }
+        if token_texts(&src) != token_texts(&once) {
+            bad.push(format!("{} 规范化改变了 token 序列", file.display()));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}

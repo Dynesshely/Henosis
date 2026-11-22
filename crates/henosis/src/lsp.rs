@@ -122,7 +122,7 @@ fn handle(
         "textDocument/formatting" => {
             let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Arr(Vec::new()))] };
             let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Arr(Vec::new()))] };
-            let formatted = format_source(text);
+            let formatted = format_source(&crate::fmt::normalize_spacing(&crate::fmt::reindent(text)));
             if formatted == *text {
                 return vec![respond(id, Json::Arr(Vec::new()))];
             }
