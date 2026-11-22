@@ -31,6 +31,7 @@ fn main() -> ExitCode {
         "resolve" => run_resolve(&args[1..]),
         "check" => run_check(&args[1..]),
         "stats" => run_stats(&args[1..]),
+        "run" => run_program(&args[1..]),
         "--version" | "-V" | "version" => {
             println!("henosis {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -186,6 +187,30 @@ fn run_resolve(args: &[String]) -> ExitCode {
         println!("unresolved: {}", names.join(" "));
     }
     ExitCode::SUCCESS
+}
+
+fn run_program(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("用法: henosis run <文件>");
+        return ExitCode::from(2);
+    };
+    let src = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("读取失败 {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match henosis::eval::run(&src) {
+        Ok(out) => {
+            print!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{}: {}", e.line, e.message);
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn run_stats(args: &[String]) -> ExitCode {

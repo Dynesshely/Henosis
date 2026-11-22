@@ -1,0 +1,7 @@
+// intent: 区间循环与复合赋值
+// shows: for over 1...10 / +=
+var total: Integer = 0
+for n in 1...10 {
+    total += n
+}
+print(total)

@@ -1,0 +1,11 @@
+// intent: 递归函数与 if 表达式
+// shows: fn / 递归 / if 作为值
+fn fib(n: Integer) -> Integer {
+    if n < 2 {
+        n
+    } else {
+        fib(n - 1) + fib(n - 2)
+    }
+}
+
+print(fib(10))
