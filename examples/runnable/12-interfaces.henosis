@@ -1,0 +1,24 @@
+// intent: 接口默认方法与 extend
+// shows: interface 默认实现 / implements / extend 给已有类型加方法
+interface Shape {
+    fn describe() -> String => "shape"
+    fn area() -> Number
+}
+
+class Circle(let radius: Number) implements Shape {
+    fn area() -> Number => radius * radius
+}
+
+record User {
+    name: String
+}
+
+extend User {
+    fn greet() -> String => "hi {name}"
+}
+
+let c = Circle(radius: 2)
+print(c.describe())
+print(c.area())
+let u = User(name: "ada")
+print(u.greet())

@@ -40,6 +40,12 @@ pub struct Interp<'a> {
     variants: std::collections::HashSet<String>,
     closures: Vec<ClosureDef>,
     classes: HashMap<String, HashMap<String, Node>>,
+    /// 接口的默认方法
+    interfaces: HashMap<String, HashMap<String, Node>>,
+    /// 类 → 实现的接口
+    implements: HashMap<String, Vec<String>>,
+    /// extend 块给已有类型追加的方法
+    extensions: HashMap<String, HashMap<String, Node>>,
     /// `?` 遇到 Err 时设置的提前返回
     early_return: Option<Value>,
     scopes: Vec<HashMap<String, Binding>>,
@@ -65,6 +71,9 @@ pub fn run(src: &str) -> R<String> {
         variants: std::collections::HashSet::new(),
         closures: Vec::new(),
         classes: HashMap::new(),
+        interfaces: HashMap::new(),
+        implements: HashMap::new(),
+        extensions: HashMap::new(),
         early_return: None,
         scopes: vec![HashMap::new()],
         out: String::new(),
@@ -78,6 +87,39 @@ pub fn run(src: &str) -> R<String> {
             }
         }
         collect_variants(item, &mut interp.variants);
+        if item.kind == NodeKind::Interface {
+            if let Some(name) = &item.text {
+                let mut methods = HashMap::new();
+                for child in &item.children {
+                    if child.kind == NodeKind::Block {
+                        for member in &child.children {
+                            if member.kind == NodeKind::Fn {
+                                if let Some(method) = &member.text {
+                                    methods.insert(method.clone(), member.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                interp.interfaces.insert(name.clone(), methods);
+            }
+        }
+        if item.kind == NodeKind::Extend {
+            if let Some(name) = &item.text {
+                let entry = interp.extensions.entry(name.clone()).or_default();
+                for child in &item.children {
+                    if child.kind == NodeKind::Block {
+                        for member in &child.children {
+                            if member.kind == NodeKind::Fn {
+                                if let Some(method) = &member.text {
+                                    entry.insert(method.clone(), member.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if item.kind == NodeKind::Class {
             if let Some(name) = &item.text {
                 let mut methods = HashMap::new();
@@ -91,6 +133,16 @@ pub fn run(src: &str) -> R<String> {
                             }
                         }
                     }
+                }
+                let implemented: Vec<String> = item
+                    .children
+                    .iter()
+                    .filter(|c| c.kind == NodeKind::Implements)
+                    .flat_map(|c| c.children.iter())
+                    .filter_map(|t| t.text.clone())
+                    .collect();
+                if !implemented.is_empty() {
+                    interp.implements.insert(name.clone(), implemented);
                 }
                 interp.classes.insert(name.clone(), methods);
             }
@@ -870,12 +922,10 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
-            if let Value::Record { name: class_name, fields } = &receiver {
-                if let Some(methods) = self.classes.get(class_name) {
-                    if let Some(method) = methods.get(name).cloned() {
-                        let fields = fields.clone();
-                        return self.call_method(&method, fields, args, node.start);
-                    }
+            if let Value::Record { name: type_name, fields } = &receiver {
+                if let Some(method) = self.find_method(type_name, name) {
+                    let fields = fields.clone();
+                    return self.call_method(&method, fields, args, node.start);
                 }
             }
             return match self.call_builtin(&receiver, name, &args, node.start)? {
@@ -1019,6 +1069,35 @@ impl<'a> Interp<'a> {
         }
     }
 
+    fn find_method(&self, type_name: &str, method: &str) -> Option<Node> {
+        if let Some(found) = self.classes.get(type_name).and_then(|m| m.get(method)) {
+            return Some(found.clone());
+        }
+        if let Some(found) = self.extensions.get(type_name).and_then(|m| m.get(method)) {
+            return Some(found.clone());
+        }
+        if let Some(list) = self.implements.get(type_name) {
+            for interface in list {
+                if let Some(found) = self.interfaces.get(interface).and_then(|m| m.get(method)) {
+                    // 只取有默认实现的方法（除形参与返回类型外还有别的子节点）
+                    let has_body = found.children.iter().any(|c| {
+                        !matches!(
+                            c.kind,
+                            NodeKind::Param
+                                | NodeKind::Type
+                                | NodeKind::TypeNullable
+                                | NodeKind::DecoratedType
+                        )
+                    });
+                    if has_body {
+                        return Some(found.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn call_method(
         &mut self,
         method: &Node,
@@ -1042,10 +1121,13 @@ impl<'a> Interp<'a> {
         for (param, value) in params.iter().zip(args) {
             self.bind(param, value, true);
         }
-        let body = method
-            .children
-            .iter()
-            .find(|c| matches!(c.kind, NodeKind::Block | NodeKind::ExprStmt | NodeKind::Binary));
+        // 方法体是最后一个「非形参、非返回类型」的子节点（可能是块，也可能是裸表达式）
+        let body = method.children.iter().rev().find(|c| {
+            !matches!(
+                c.kind,
+                NodeKind::Param | NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+            )
+        });
         let result = match body {
             Some(body) => match self.exec_stmt(body) {
                 Ok(Flow::Return(v)) | Ok(Flow::Value(v)) => Ok(v),
@@ -1502,6 +1584,12 @@ mod tests {
     fn division_by_zero_is_runtime_error() {
         let err = run("print(1 / 0)").unwrap_err();
         assert!(err.message.contains("除零"), "{}", err.message);
+    }
+
+    #[test]
+    fn interface_default_and_extend_methods() {
+        let src = "interface Shape {\n    fn describe() -> String => \"shape\"\n}\nclass Circle(let r: Integer) implements Shape {\n    fn area() -> Integer => r * r\n}\nextend Circle {\n    fn twice() -> Integer => 2\n}\nlet c = Circle(r: 3)\nprint(c.describe())\nprint(c.area())\nprint(c.twice())\n";
+        assert_eq!(out(src), "shape\n9\n2\n");
     }
 
     #[test]
