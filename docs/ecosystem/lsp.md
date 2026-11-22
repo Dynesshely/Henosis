@@ -26,7 +26,7 @@ LSP 规定 `Position.character` 以 **UTF-16 code unit** 计。仓库内部所�
 | 语义高亮 | `textDocument/semanticTokens/full` | ✅ 已实现（17 类 token） | 映射见 [semantic-tokens.md](semantic-tokens.md) |
 | 补全 | `textDocument/completion` | ✅ 基础版（声明 + 关键字） | 场景见 [completion.md](completion.md) |
 | 悬停 | `textDocument/hover` | ✅ 已实现（种类 + 类型） | 显示声明类型与标准库文档摘要 |
-| 跳转定义 | `textDocument/definition` | ✅ 已实现（符号表定位） | 依赖 `symbols::resolve` 的结果 |
+| 跳转定义 | `textDocument/definition` | ✅ 已实现（本地 + 单层导入模块） | 依赖 `symbols::resolve` 的结果 |
 | 文档符号 | `textDocument/documentSymbol` | ✅ 已实现 | 模块 → 类型 → 方法三层 |
 | 格式化 | `textDocument/formatting` | ✅ 已实现（整文件替换） | 复用 `fmt::format_source`，整文件替换 |
 | 折叠 | `textDocument/foldingRange` | ✅ 已实现 |
