@@ -171,6 +171,11 @@ fn collect_fields(node: &Node) -> Vec<String> {
     fields
 }
 
+/// 供 C 后端复用：函数体是最后一个非形参、非返回类型的子节点。
+pub fn body_for(node: &Node) -> Option<&Node> {
+    body_of(node)
+}
+
 /// 函数/方法/lambda 的函数体：最后一个不是形参、也不是返回类型的子节点。
 fn body_of(node: &Node) -> Option<&Node> {
     node.children.iter().rev().find(|c| {

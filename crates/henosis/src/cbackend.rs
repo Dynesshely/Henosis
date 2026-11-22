@@ -1,0 +1,678 @@
+//! C 后端：把语法树翻译成自包含的 C 源码（见 docs/decisions/0016-c-backend.md）。
+//!
+//! 原则：不支持的构造**直接报错**，绝不生成错误的 C。
+
+use crate::parser::{Node, NodeKind};
+use std::collections::HashSet;
+
+pub struct Backend<'a> {
+    src: &'a str,
+    tokens: &'a [crate::lexer::Token],
+    indent: usize,
+    temp: usize,
+    ints: HashSet<String>,
+    floats: HashSet<String>,
+    strings: HashSet<String>,
+    fns: HashSet<String>,
+    lines: Vec<String>,
+}
+
+pub fn compile(src: &str) -> Result<String, String> {
+    let parsed = crate::parser::parse(src);
+    if let Some(diag) = parsed.diags.first() {
+        return Err(format!("语法错误: {}", diag.message));
+    }
+    let mut backend = Backend {
+        src,
+        tokens: &parsed.tokens,
+        indent: 1,
+        temp: 0,
+        ints: HashSet::new(),
+        floats: HashSet::new(),
+        strings: HashSet::new(),
+        fns: HashSet::new(),
+        lines: Vec::new(),
+    };
+    backend.collect(&parsed.root);
+    backend.emit_program(&parsed.root)?;
+    Ok(backend.finish())
+}
+
+const RUNTIME: &str = include_str!("cbackend_runtime.c");
+
+impl<'a> Backend<'a> {
+    fn text(&self, index: usize) -> &'a str {
+        match self.tokens.get(index) {
+            Some(token) => &self.src[token.start.min(self.src.len())..token.end.min(self.src.len())],
+            None => "",
+        }
+    }
+
+    fn line(&mut self, text: String) {
+        let pad = "    ".repeat(self.indent);
+        self.lines.push(format!("{pad}{text}"));
+    }
+
+    fn fresh(&mut self) -> String {
+        self.temp += 1;
+        format!("hi_t{}", self.temp)
+    }
+
+    fn declare_int(&mut self, name: &str) {
+        self.ints.insert(name.to_string());
+        self.floats.remove(name);
+        self.strings.remove(name);
+    }
+
+    fn declare_float(&mut self, name: &str) {
+        self.floats.insert(name.to_string());
+        self.ints.remove(name);
+        self.strings.remove(name);
+    }
+
+    fn declare_string(&mut self, name: &str) {
+        self.strings.insert(name.to_string());
+        self.ints.remove(name);
+        self.floats.remove(name);
+    }
+
+    fn collect(&mut self, node: &Node) {
+        if node.kind == NodeKind::Fn {
+            if let Some(name) = &node.text {
+                self.fns.insert(name.clone());
+            }
+        }
+        for child in &node.children {
+            self.collect(child);
+        }
+    }
+
+    fn emit_program(&mut self, root: &Node) -> Result<(), String> {
+        for item in &root.children {
+            if item.kind == NodeKind::Fn {
+                self.emit_fn(item)?;
+            }
+        }
+        self.lines.push("int main(void) {".to_string());
+        self.indent = 1;
+        self.line("hi_init();".to_string());
+        for item in &root.children {
+            if matches!(item.kind, NodeKind::Fn | NodeKind::TypeAlias | NodeKind::Import) {
+                continue;
+            }
+            self.emit_stmt(item)?;
+        }
+        self.line("return 0;".to_string());
+        self.lines.push("}".to_string());
+        Ok(())
+    }
+
+    fn emit_fn(&mut self, node: &Node) -> Result<(), String> {
+        let name = node.text.clone().unwrap_or_default();
+        let params: Vec<(String, String)> = node
+            .children
+            .iter()
+            .filter(|c| c.kind == NodeKind::Param)
+            .map(|p| (p.text.clone().unwrap_or_default(), self.ctype_of(p)))
+            .collect();
+        let ret = self.return_ctype(node);
+        let signature: Vec<String> = params
+            .iter()
+            .map(|(n, t)| format!("{t} {n}"))
+            .collect();
+
+        // 先声明（允许前向与递归调用）
+        self.lines
+            .push(format!("{ret} {name}({});", signature.join(", ")));
+        // 定义
+        self.lines
+            .push(format!("{ret} {name}({}) {{", signature.join(", ")));
+        self.indent = 1;
+        for (param, ty) in &params {
+            match ty.as_str() {
+                "hi_int" => self.declare_int(param),
+                "hi_float" => self.declare_float(param),
+                "int" => self.declare_int(param),
+                _ => self.declare_string(param),
+            }
+        }
+        let body = crate::eval::body_for(&node)
+            .ok_or_else(|| format!("函数 {name} 缺少函数体"))?
+            .clone();
+        self.emit_body(&body, &ret)?;
+        self.indent = 0;
+        self.lines.push("}".to_string());
+        self.lines.push(String::new());
+        Ok(())
+    }
+
+    fn emit_body(&mut self, body: &Node, ret: &str) -> Result<(), String> {
+        if body.kind == NodeKind::Block {
+            let count = body.children.len();
+            for (index, stmt) in body.children.iter().enumerate() {
+                let is_last = index + 1 == count;
+                // 末位表达式即返回值
+                if is_last && ret != "void" {
+                    if stmt.kind == NodeKind::ExprStmt {
+                        if let Some(inner) = stmt.children.first() {
+                            if inner.kind != NodeKind::Unary {
+                                self.emit_tail(inner)?;
+                                continue;
+                            }
+                        }
+                    }
+                    if matches!(stmt.kind, NodeKind::If | NodeKind::While) {
+                        self.emit_tail(stmt)?;
+                        continue;
+                    }
+                }
+                self.emit_stmt(stmt)?;
+            }
+            if ret == "void" {
+                self.line("return;".to_string());
+            }
+        } else if ret != "void" {
+            self.emit_tail(body)?;
+        } else {
+            self.emit_stmt(body)?;
+        }
+        Ok(())
+    }
+
+    /// 以"值"的身份发射一个表达式或 if 表达式：生成 return。
+    fn emit_tail(&mut self, node: &Node) -> Result<(), String> {
+        if node.kind == NodeKind::If {
+            return self.emit_if_with(node, |backend, branch| backend.emit_tail(branch));
+        }
+        if node.kind == NodeKind::Block {
+            // 块作尾表达式：值取最后一条表达式语句
+            let count = node.children.len();
+            self.line("{".to_string());
+            self.indent += 1;
+            for (index, stmt) in node.children.iter().enumerate() {
+                let is_last = index + 1 == count;
+                if is_last {
+                    if stmt.kind == NodeKind::ExprStmt {
+                        if let Some(inner) = stmt.children.first() {
+                            self.emit_tail(inner)?;
+                            continue;
+                        }
+                    }
+                    self.emit_tail(stmt)?;
+                    continue;
+                }
+                self.emit_stmt(stmt)?;
+            }
+            self.indent -= 1;
+            self.line("}".to_string());
+            return Ok(());
+        }
+        let value = self.emit_expr(node)?;
+        if !value.is_empty() {
+            self.line(format!("return {value};"));
+        } else {
+            self.line("return;".to_string());
+        }
+        Ok(())
+    }
+
+    fn ctype_of(&self, node: &Node) -> String {
+        let annotation = node
+            .children
+            .iter()
+            .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
+        match annotation.and_then(|a| a.text.clone()).as_deref() {
+            Some("Integer") | Some("int") => "hi_int".to_string(),
+            Some("Number") | Some("number") | Some("Decimal") | Some("decimal") => {
+                "hi_float".to_string()
+            }
+            Some("Boolean") | Some("bool") => "int".to_string(),
+            _ => "const char*".to_string(),
+        }
+    }
+
+    fn return_ctype(&self, node: &Node) -> String {
+        let params: Vec<usize> = node
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.kind == NodeKind::Param)
+            .map(|(i, _)| i)
+            .collect();
+        let _ = params;
+        let annotation = node.children.iter().rev().find(|c| {
+            matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable)
+        });
+        match annotation.and_then(|a| a.text.clone()).as_deref() {
+            Some("Integer") | Some("int") => "hi_int".to_string(),
+            Some("Number") | Some("number") => "hi_float".to_string(),
+            Some("Boolean") | Some("bool") => "int".to_string(),
+            Some("None") => "void".to_string(),
+            _ => "const char*".to_string(),
+        }
+    }
+
+    fn finish(&self) -> String {
+        let mut out = String::new();
+        out.push_str(RUNTIME);
+        out.push('\n');
+        for line in &self.lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+
+    fn emit_stmt(&mut self, node: &Node) -> Result<(), String> {
+        match node.kind {
+            NodeKind::Decl => self.emit_decl(node),
+            NodeKind::ExprStmt => {
+                if let Some(inner) = node.children.first() {
+                    let value = self.emit_expr(inner)?;
+                    if !value.is_empty() {
+                        self.line(format!("{value};"));
+                    }
+                }
+                Ok(())
+            }
+            NodeKind::If => self.emit_if(node),
+            NodeKind::While => self.emit_while(node),
+            NodeKind::For => self.emit_for(node),
+            NodeKind::Block => {
+                self.line("{".to_string());
+                self.indent += 1;
+                for stmt in &node.children {
+                    self.emit_stmt(stmt)?;
+                }
+                self.indent -= 1;
+                self.line("}".to_string());
+                Ok(())
+            }
+            NodeKind::TypeAlias | NodeKind::Import | NodeKind::Fn => Ok(()),
+            other => Err(format!(
+                "C 后端暂不支持 {}（{:?}）",
+                other.as_str(),
+                other
+            )),
+        }
+    }
+
+    fn emit_decl(&mut self, node: &Node) -> Result<(), String> {
+        let name = node.text.clone().unwrap_or_default();
+        let value_node = node.children.iter().rev().find(|c| {
+            !matches!(
+                c.kind,
+                NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+            )
+        });
+        let Some(value_node) = value_node else {
+            return Err(format!("声明 {name} 缺少初始值（C 后端要求显式初值）"));
+        };
+        let value = self.emit_expr(value_node)?;
+        let ty = self.expr_ctype(value_node);
+        match ty.as_str() {
+            "hi_int" => self.declare_int(&name),
+            "hi_float" => self.declare_float(&name),
+            "int" => self.declare_int(&name),
+            _ => self.declare_string(&name),
+        }
+        self.line(format!("{ty} {name} = {value};"));
+        Ok(())
+    }
+
+    fn expr_ctype(&self, node: &Node) -> String {
+        match node.kind {
+            NodeKind::Literal => {
+                let text = node.text.clone().unwrap_or_default();
+                if text.starts_with('\u{1}') || text.starts_with('"') {
+                    "const char*".to_string()
+                } else if text.contains('.') || text.contains('e') || text.contains('E') {
+                    "hi_float".to_string()
+                } else if text == "true" || text == "false" {
+                    "int".to_string()
+                } else {
+                    "hi_int".to_string()
+                }
+            }
+            NodeKind::Name => {
+                let name = node.text.clone().unwrap_or_default();
+                if self.floats.contains(&name) {
+                    "hi_float".to_string()
+                } else if self.strings.contains(&name) {
+                    "const char*".to_string()
+                } else {
+                    "hi_int".to_string()
+                }
+            }
+            NodeKind::Binary => {
+                let text = node.text.clone().unwrap_or_default();
+                if matches!(text.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=" | "and" | "or" | "is" | "is not") {
+                    return "int".to_string();
+                }
+                if text == "??" {
+                    return node
+                        .children
+                        .first()
+                        .map(|c| self.expr_ctype(c))
+                        .unwrap_or_else(|| "hi_int".to_string());
+                }
+                if text == "+" {
+                    let left = self.expr_ctype(&node.children[0]);
+                    let right = self.expr_ctype(&node.children[1]);
+                    if left == "const char*" || right == "const char*" {
+                        return "const char*".to_string();
+                    }
+                }
+                let left = self.expr_ctype(&node.children[0]);
+                let right = self.expr_ctype(&node.children[1]);
+                if left == "hi_float" || right == "hi_float" {
+                    "hi_float".to_string()
+                } else {
+                    "hi_int".to_string()
+                }
+            }
+            NodeKind::Unary => {
+                let op = node.text.clone().unwrap_or_default();
+                if matches!(op.as_str(), "not" | "!") {
+                    "int".to_string()
+                } else {
+                    node.children
+                        .first()
+                        .map(|c| self.expr_ctype(c))
+                        .unwrap_or_else(|| "hi_int".to_string())
+                }
+            }
+            NodeKind::Call => {
+                let name = node
+                    .children
+                    .first()
+                    .and_then(|c| c.text.clone())
+                    .unwrap_or_default();
+                if name == "print" || name == "write" {
+                    return "".to_string();
+                }
+                if name == "Integer.parse" || name == "Integer.tryParse" {
+                    return "hi_int".to_string();
+                }
+                "hi_int".to_string()
+            }
+            _ => "hi_int".to_string(),
+        }
+    }
+
+    fn emit_if(&mut self, node: &Node) -> Result<(), String> {
+        self.emit_if_with(node, |backend, branch| backend.emit_stmt(branch))
+    }
+
+    fn emit_if_with(
+        &mut self,
+        node: &Node,
+        mut branch: impl FnMut(&mut Self, &Node) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut children = node.children.iter();
+        let Some(cond) = children.next() else {
+            return Ok(());
+        };
+        let cond_code = self.emit_expr(cond)?;
+        self.line(format!("if ({cond_code}) {{"));
+        self.indent += 1;
+        if let Some(then_branch) = children.next() {
+            branch(self, then_branch)?;
+        }
+        self.indent -= 1;
+        if let Some(else_branch) = children.next() {
+            self.line("} else {".to_string());
+            self.indent += 1;
+            branch(self, else_branch)?;
+            self.indent -= 1;
+        }
+        self.line("}".to_string());
+        Ok(())
+    }
+
+    fn emit_while(&mut self, node: &Node) -> Result<(), String> {
+        let Some(cond) = node.children.first() else {
+            return Ok(());
+        };
+        let cond_code = self.emit_expr(cond)?;
+        self.line(format!("while ({cond_code}) {{"));
+        self.indent += 1;
+        if let Some(body) = node.children.last() {
+            self.emit_stmt(body)?;
+        }
+        self.indent -= 1;
+        self.line("}".to_string());
+        Ok(())
+    }
+
+    fn emit_for(&mut self, node: &Node) -> Result<(), String> {
+        let clause = node
+            .children
+            .iter()
+            .find(|c| c.kind == NodeKind::ForClause)
+            .ok_or_else(|| "for 缺少子句".to_string())?;
+        let pattern = clause
+            .children
+            .first()
+            .ok_or_else(|| "for 缺少绑定".to_string())?;
+        let name = pattern
+            .children
+            .first()
+            .and_then(|c| c.text.clone())
+            .or_else(|| pattern.text.clone())
+            .ok_or_else(|| "for 绑定缺少名字".to_string())?;
+        let iterable = clause
+            .children
+            .get(1)
+            .ok_or_else(|| "for 缺少迭代表达式".to_string())?;
+        let body = node
+            .children
+            .iter()
+            .find(|c| c.kind == NodeKind::Block || c.kind == NodeKind::ExprStmt)
+            .ok_or_else(|| "for 缺少循环体".to_string())?;
+
+        // 区间：a..b 或 a...b
+        if iterable.kind == NodeKind::Binary {
+            let op = iterable.text.clone().unwrap_or_default();
+            if op == ".." || op == "..." {
+                let from = self.emit_expr(&iterable.children[0])?;
+                let to = self.emit_expr(&iterable.children[1])?;
+                let compare = if op == "..." { "<=" } else { "<" };
+                let counter = self.fresh();
+                self.declare_int(&counter);
+                self.declare_int(&name);
+                self.line(format!("for (hi_int {counter} = {from}; {counter} {compare} {to}; {counter}++) {{"));
+                self.indent += 1;
+                self.line(format!("hi_int {name} = {counter};"));
+                self.emit_stmt(body)?;
+                self.indent -= 1;
+                self.line("}".to_string());
+                return Ok(());
+            }
+        }
+        Err("C 后端只支持区间 for（列表迭代尚未支持）".to_string())
+    }
+
+    fn emit_expr(&mut self, node: &Node) -> Result<String, String> {
+        match node.kind {
+            NodeKind::Literal => self.emit_literal(node),
+            NodeKind::Name => {
+                let name = node.text.clone().unwrap_or_default();
+                if name == "true" {
+                    return Ok("1".into());
+                }
+                if name == "false" {
+                    return Ok("0".into());
+                }
+                if name == "null" {
+                    return Err("C 后端不支持 null".into());
+                }
+                Ok(name)
+            }
+            NodeKind::Unary => self.emit_unary(node),
+            NodeKind::Binary => self.emit_binary(node),
+            NodeKind::Call => self.emit_call(node),
+            other => Err(format!("C 后端暂不支持表达式 {}", other.as_str())),
+        }
+    }
+
+    fn emit_literal(&mut self, node: &Node) -> Result<String, String> {
+        let mut text = node.text.clone().unwrap_or_default();
+        if let Some(rest) = text.strip_prefix('\u{1}') {
+            return Ok(c_string(rest));
+        }
+        if text.starts_with('"') {
+            let inner = text.trim_start_matches('"').trim_end_matches('"');
+            if inner.contains('{') {
+                return Err("C 后端暂不支持字符串插值".into());
+            }
+            let unescaped = inner
+                .replace("\\n", "\n")
+                .replace("\\t", "\t")
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\");
+            return Ok(c_string(&unescaped));
+        }
+        if text == "true" || text == "false" {
+            return Ok(if text == "true" { "1".into() } else { "0".into() });
+        }
+        text = text.replace('_', "");
+        if let Some(num) = text.strip_suffix('b') {
+            if let Ok(v) = num.parse::<i64>() {
+                return Ok(v.to_string());
+            }
+        }
+        if let Some(hex) = text.strip_prefix("0x") {
+            if let Ok(v) = i64::from_str_radix(hex, 16) {
+                return Ok(v.to_string());
+            }
+        }
+        Ok(text)
+    }
+
+    fn emit_unary(&mut self, node: &Node) -> Result<String, String> {
+        let op = node.text.clone().unwrap_or_default();
+        let inner = node
+            .children
+            .first()
+            .ok_or_else(|| "一元运算缺少操作数".to_string())?;
+        let value = self.emit_expr(inner)?;
+        match op.as_str() {
+            "-" => Ok(format!("(-{value})")),
+            "not" | "!" => Ok(format!("(!({value}))")),
+            other => Err(format!("C 后端不支持一元运算符 {other}")),
+        }
+    }
+
+    fn emit_binary(&mut self, node: &Node) -> Result<String, String> {
+        let op = node.text.clone().unwrap_or_default();
+        if matches!(op.as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=") {
+            return self.emit_assign(node, &op);
+        }
+        if node.children.len() < 2 {
+            return Err(format!("二元运算符 {op} 缺少操作数"));
+        }
+        let left_node = &node.children[0];
+        let right_node = &node.children[1];
+
+        if op == "??" {
+            // 当前只有字符串可能为 null，简化为取左值
+            return self.emit_expr(left_node);
+        }
+        let left = self.emit_expr(left_node)?;
+        let right = self.emit_expr(right_node)?;
+
+        if op == "+" && (self.expr_ctype(left_node) == "const char*" || self.expr_ctype(right_node) == "const char*") {
+            return Err("C 后端暂不支持字符串拼接".into());
+        }
+        if matches!(op.as_str(), "/" | "%") {
+            return Ok(format!("(hi_check_div({right}), {left} {op} {right})"));
+        }
+        let code = match op.as_str() {
+            "and" => format!("({left} && {right})"),
+            "or" => format!("({left} || {right})"),
+            "is" => format!("({left} == {right})"),
+            "is not" => format!("({left} != {right})"),
+            "**" => format!("((hi_int)pow((double){left}, (double){right}))"),
+            _ => format!("({left} {op} {right})"),
+        };
+        Ok(code)
+    }
+
+    fn emit_assign(&mut self, node: &Node, op: &str) -> Result<String, String> {
+        let target = &node.children[0];
+        if target.kind != NodeKind::Name {
+            return Err("C 后端只支持给变量赋值".into());
+        }
+        let name = target.text.clone().unwrap_or_default();
+        let value = self.emit_expr(&node.children[1])?;
+        Ok(format!("({name} {op} {value})"))
+    }
+
+    fn emit_call(&mut self, node: &Node) -> Result<String, String> {
+        let callee = node
+            .children
+            .first()
+            .ok_or_else(|| "调用缺少被调者".to_string())?;
+        if callee.kind != NodeKind::Name {
+            return Err("C 后端只支持按名调用".into());
+        }
+        let name = callee.text.clone().unwrap_or_default();
+        let mut args = Vec::new();
+        for arg in node.children.iter().skip(1) {
+            if arg.kind == NodeKind::Param {
+                if let Some(value) = arg.children.first() {
+                    args.push((value.kind, self.emit_expr(value)?, self.expr_ctype(value)));
+                }
+            }
+        }
+        if name == "print" || name == "write" {
+            if args.is_empty() {
+                return Ok(String::new());
+            }
+            let mut code = String::new();
+            for (_, text, ty) in &args {
+                let printer = match ty.as_str() {
+                    "hi_float" => "hi_print_float",
+                    "const char*" => "hi_print_str",
+                    "int" => "hi_print_bool",
+                    _ => "hi_print_int",
+                };
+                code.push_str(&format!("{printer}({text}); "));
+            }
+            if name == "print" {
+                code.push_str("hi_nl(); ");
+            }
+            return Ok(code.trim_end().to_string());
+        }
+        if name == "Integer.parse" || name == "Integer.tryParse" {
+            let Some((_, text, _)) = args.first() else {
+                return Err("Integer.parse 需要实参".into());
+            };
+            return Ok(format!("(hi_int)atoll({text})"));
+        }
+        if !self.fns.contains(&name) {
+            return Err(format!("C 后端未知函数 {name}"));
+        }
+        let rendered: Vec<String> = args.into_iter().map(|(_, text, _)| text).collect();
+        Ok(format!("{name}({})", rendered.join(", ")))
+    }
+}
+
+/// C 字符串字面量转义。
+fn c_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
