@@ -83,3 +83,34 @@ fn lex_roundtrip() {
         assert_eq!(joined, src, "词法往返失败: {}", file.display());
     }
 }
+
+#[test]
+fn parse_has_no_diagnostics() {
+    let mut bad: Vec<(std::path::PathBuf, String)> = Vec::new();
+    for file in corpus() {
+        let src = fs::read_to_string(&file).unwrap();
+        let result = henosis::parser::parse(&src);
+        if !result.diags.is_empty() {
+            let msgs: Vec<String> = result
+                .diags
+                .iter()
+                .map(|d| format!("{}..{} {}", d.start, d.end, d.message))
+                .collect();
+            bad.push((file, msgs.join("; ")));
+        }
+    }
+    assert!(bad.is_empty(), "解析出现诊断: {bad:#?}");
+}
+
+#[test]
+fn parse_produces_items() {
+    let mut bad = Vec::new();
+    for file in corpus() {
+        let src = fs::read_to_string(&file).unwrap();
+        let result = henosis::parser::parse(&src);
+        if result.root.children.is_empty() {
+            bad.push(file);
+        }
+    }
+    assert!(bad.is_empty(), "未产出任何顶层项: {bad:#?}");
+}
