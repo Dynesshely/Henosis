@@ -106,7 +106,21 @@ fn find(x: int) -> int {
 }
 ```
 
-`let` 约束的是**绑定**而不是内容：`let xs = [...]` 之后 `xs[i] = v` 可以，`xs = [...]` 报错。
+`let` 约束的是**绑定与引用**，不是内容：`let xs = [...]` 之后 `xs[i] = v` 可以，`xs = [...]` 报错。
+
+列表是**共享引用**——赋值不复制，要独立副本必须显式 `clone()`（[0022](decisions/0022-assignment-value.md)）：
+
+```henosis
+let r = [1, 2]
+let alias = r
+alias[0] = 9
+print(r)              // [9, 2] —— 别名共享
+
+let copy = r.clone()
+copy[1] = 7
+print(r)              // [9, 2] —— 不受影响
+```
+
 
 
 链式调用是标准库的主入口，`|>` 把链的结果送进类型命名空间下的函数（[08-chain-and-pipeline.henosis](../examples/basic/08-chain-and-pipeline.henosis)）：

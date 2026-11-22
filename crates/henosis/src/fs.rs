@@ -109,7 +109,7 @@ pub fn list(path: &Value) -> Value {
                 .map(|e| e.file_name().to_string_lossy().to_string())
                 .collect();
             names.sort();
-            ok(Value::List(names.into_iter().map(Value::Str).collect()))
+            ok(Value::list(names.into_iter().map(Value::Str).collect()))
         }
         Err(e) => err(format!("列目录失败 {path}: {e}")),
     }

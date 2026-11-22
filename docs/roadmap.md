@@ -43,9 +43,9 @@
 
 | 项 | 数量 |
 |---|---|
-| `.henosis` 示例 | 49（17 basic / 4 scenarios / 2 demos / 23 runnable / 1 network / 2 modules） |
-| 可运行用例 | 23，全部有期望输出断言 |
-| 测试 | 244 个 |
+| `.henosis` 示例 | 50（17 basic / 4 scenarios / 2 demos / 24 runnable / 1 network / 2 modules） |
+| 可运行用例 | 24，全部有期望输出断言 |
+| 测试 | 250 个 |
 | Rust 源码 | 约 1.77 万行，26 个文件 |
 | ADR | 21 份 |
 | 标准库模块 | 14 个 |

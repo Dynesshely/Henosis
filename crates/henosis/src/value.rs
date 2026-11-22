@@ -1,6 +1,12 @@
 //! 运行时值（本轮近似，见 docs/decisions/0006-interpreter-plan.md）。
 
+use std::cell::{Ref, RefCell, RefMut};
 use std::fmt;
+use std::rc::Rc;
+
+/// 列表是共享引用：let t = r 让两者指向同一个列表（见 0003「不隐式复制」）。
+/// 要独立副本必须显式 clone（深度克隆）。
+pub type SharedList = Rc<RefCell<Vec<Value>>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -9,7 +15,7 @@ pub enum Value {
     Int(i128),
     Float(f64),
     Str(String),
-    List(Vec<Value>),
+    List(SharedList),
     Map(Vec<(Value, Value)>),
     Record { name: String, fields: Vec<(String, Value)> },
     Variant(String),
@@ -23,6 +29,58 @@ pub enum Value {
 }
 
 impl Value {
+    /// 用 Vec 构造共享列表。
+    pub fn list(items: Vec<Value>) -> Value {
+        Value::List(Rc::new(RefCell::new(items)))
+    }
+
+    /// 借用列表内容（只读）。
+    pub fn as_list(&self) -> Option<Ref<'_, Vec<Value>>> {
+        match self {
+            Value::List(shared) => Some(shared.borrow()),
+            _ => None,
+        }
+    }
+
+    /// 借用列表内容（可写）。
+    pub fn as_list_mut(&self) -> Option<RefMut<'_, Vec<Value>>> {
+        match self {
+            Value::List(shared) => Some(shared.borrow_mut()),
+            _ => None,
+        }
+    }
+
+    /// 列表长度；非列表返回 None。
+    pub fn list_len(&self) -> Option<usize> {
+        self.as_list().map(|items| items.len())
+    }
+
+    /// 深拷贝（显式 clone 用）。
+    pub fn deep_clone(&self) -> Value {
+        match self {
+            Value::List(shared) => {
+                let items = shared.borrow();
+                Value::list(items.iter().map(|v| v.deep_clone()).collect())
+            }
+            Value::Map(entries) => Value::Map(
+                entries
+                    .iter()
+                    .map(|(k, v)| (k.deep_clone(), v.deep_clone()))
+                    .collect(),
+            ),
+            Value::Record { name, fields } => Value::Record {
+                name: name.clone(),
+                fields: fields
+                    .iter()
+                    .map(|(f, v)| (f.clone(), v.deep_clone()))
+                    .collect(),
+            },
+            Value::Ok(inner) => Value::Ok(Box::new(inner.deep_clone())),
+            Value::Err(inner) => Value::Err(Box::new(inner.deep_clone())),
+            other => other.clone(),
+        }
+    }
+
     pub fn truthy(&self) -> Option<bool> {
         match self {
             Value::Bool(b) => Some(*b),
@@ -46,7 +104,8 @@ impl fmt::Display for Value {
                 }
             }
             Value::Str(s) => write!(f, "{s}"),
-            Value::List(items) => {
+            Value::List(shared) => {
+                let items = shared.borrow();
                 write!(f, "[")?;
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {

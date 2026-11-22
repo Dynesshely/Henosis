@@ -654,7 +654,7 @@ impl<'a> Interp<'a> {
                 let children: Vec<&Node> = pattern.children.iter().collect();
                 if children.len() > 1 {
                     // 元组模式：按位置匹配列表
-                    let Value::List(items) = value else {
+                    let Some(items) = value.as_list() else {
                         return Ok(None);
                     };
                     if items.len() != children.len() {
@@ -867,8 +867,10 @@ impl<'a> Interp<'a> {
                     .map(|(i, v)| (Some(i), v))
                     .collect())
             }
-            Value::List(items) => Ok(items
-                .into_iter()
+            Value::List(shared) => Ok(shared
+                .borrow()
+                .iter()
+                .cloned()
                 .enumerate()
                 .map(|(i, v)| (Some(i), v))
                 .collect()),
@@ -941,7 +943,7 @@ impl<'a> Interp<'a> {
                     }
                 };
                 // 元素类型未知时按 Integer 的零值填充（见 0004「定长空列表」）
-                Ok(Value::List(vec![Value::Int(0); count]))
+                Ok(Value::list(vec![Value::Int(0); count]))
             }
             NodeKind::List => {
                 let mut items = Vec::new();
@@ -952,13 +954,14 @@ impl<'a> Interp<'a> {
                     }
                     items.push(self.eval(child)?);
                 }
-                Ok(Value::List(items))
+                Ok(Value::list(items))
             }
             NodeKind::Index => {
                 let target = self.eval(&node.children[0])?;
                 let index = self.eval(&node.children[1])?;
                 match (target, index) {
-                    (Value::List(items), Value::Int(i)) => items
+                    (Value::List(shared), Value::Int(i)) => shared
+                        .borrow()
                         .get(i as usize)
                         .cloned()
                         .ok_or_else(|| self.err(node.start, format!("下标越界: {i}"))),
@@ -1261,30 +1264,20 @@ impl<'a> Interp<'a> {
         };
         let rhs = self.eval(&node.children[1])?;
 
-        // 先把旧值与长度取出来，算完再写回——避免借用 self 的冲突
-        let (current, length) = {
-            let Some(current) = self.lookup(&name) else {
-                return Err(self.err(node.start, format!("未定义的变量 {name}")));
-            };
-            let Value::List(items) = &current else {
-                return Err(self.err(
-                    node.start,
-                    format!("{name} 不是列表，不能用下标赋值"),
-                ));
-            };
-            let Some(item) = items.get(index.max(0) as usize) else {
-                return Err(self.err(
-                    node.start,
-                    format!("下标越界: {index}（长度 {}）", items.len()),
-                ));
-            };
-            (item.clone(), items.len())
+        let Some(target) = self.lookup(&name) else {
+            return Err(self.err(node.start, format!("未定义的变量 {name}")));
         };
-        if index < 0 {
+        let Some(current) = self
+            .lookup(&name)
+            .and_then(|value| value.as_list().and_then(|items| items.get(index.max(0) as usize).cloned()))
+        else {
             return Err(self.err(
                 node.start,
-                format!("下标越界: {index}（长度 {length}）"),
+                format!("{name} 不是列表或下标越界: {index}"),
             ));
+        };
+        if index < 0 {
+            return Err(self.err(node.start, format!("下标越界: {index}")));
         }
         let value = if op == "=" {
             rhs
@@ -1296,21 +1289,15 @@ impl<'a> Interp<'a> {
                 _ => return Err(self.err(node.start, "未知复合赋值")),
             }
         };
-
-        for scope in self.scopes.iter_mut().rev() {
-            let Some(binding) = scope.get_mut(&name) else {
-                continue;
-            };
-            let Value::List(items) = &mut binding.value else {
-                return Err(self.err(
-                    node.start,
-                    format!("{name} 不是列表，不能用下标赋值"),
-                ));
-            };
-            items[index as usize] = value.clone();
-            return Ok(value);
-        }
-        Err(self.err(node.start, format!("未定义的变量 {name}")))
+        // 列表是共享引用：直接改内容，所有别名都能看到
+        let Some(mut items) = target.as_list_mut() else {
+            return Err(self.err(
+                node.start,
+                format!("{name} 不是列表，不能用下标赋值"),
+            ));
+        };
+        items[index as usize] = value.clone();
+        Ok(value)
     }
 
     fn eval_call(&mut self, node: &Node) -> R<Value> {
@@ -1535,7 +1522,7 @@ impl<'a> Interp<'a> {
                 .find(|(f, _)| f == field_name)
                 .map(|(_, v)| v.clone())
                 .ok_or_else(|| self.err(node.start, format!("没有字段 {field_name}"))),
-            (Value::List(items), "length") => Ok(Value::Int(items.len() as i128)),
+            (Value::List(shared), "length") => Ok(Value::Int(shared.borrow().len() as i128)),
             (Value::Map(entries), "length") => Ok(Value::Int(entries.len() as i128)),
             (Value::Map(entries), key) => entries
                 .iter()
@@ -1899,7 +1886,9 @@ impl<'a> Interp<'a> {
                 let mut parts = Vec::new();
                 for value in args.iter().skip(1) {
                     match value {
-                        Value::List(items) => parts.extend(items.iter().map(|v| v.to_string())),
+                        Value::List(shared) => {
+                            parts.extend(shared.borrow().iter().map(|v| v.to_string()))
+                        }
                         other => parts.push(other.to_string()),
                     }
                 }
@@ -2062,7 +2051,7 @@ impl<'a> Interp<'a> {
                     return Err(self.err(start, "Iter.to 目前只支持 .list"));
                 }
                 let items = self.drain_iter(index, start)?;
-                Value::List(items)
+                Value::list(items)
             }
             _ => return Ok(None),
         }))
@@ -2202,7 +2191,7 @@ impl<'a> Interp<'a> {
                     Step::Chunk(size) => {
                         pending.push(value.clone());
                         if pending.len() == *size {
-                            out.push(Value::List(std::mem::take(&mut pending)));
+                            out.push(Value::list(std::mem::take(&mut pending)));
                         }
                         keep = false;
                         break;
@@ -2218,7 +2207,7 @@ impl<'a> Interp<'a> {
             }
         }
         if !pending.is_empty() {
-            out.push(Value::List(pending));
+            out.push(Value::list(pending));
         }
         Ok(out)
     }
@@ -2256,8 +2245,15 @@ impl<'a> Interp<'a> {
             }
         }
         match receiver {
-            Value::List(items) => match name {
+            // 列表方法都是只读的：先取一份元素快照，避免与闭包调用时的借用冲突
+            Value::List(shared) => {
+                let items: Vec<Value> = shared.borrow().clone();
+                match name {
                 "isEmpty" => Ok(Some(Value::Bool(items.is_empty()))),
+                // 显式深拷贝：列表默认共享，独立副本只能靠 clone（见 0003）
+                "clone" => Ok(Some(Value::list(
+                    items.iter().map(|v| v.deep_clone()).collect(),
+                ))),
                 "get" => {
                     let index = match args.first() {
                         Some(Value::Int(i)) => *i,
@@ -2274,13 +2270,13 @@ impl<'a> Interp<'a> {
                     let to = arg_int(args, 1).unwrap_or(items.len() as i128).max(0) as usize;
                     let to = to.min(items.len());
                     let from = from.min(to);
-                    Ok(Some(Value::List(items[from..to].to_vec())))
+                    Ok(Some(Value::list(items[from..to].to_vec())))
                 }
                 "concat" => match args.first() {
                     Some(Value::List(other)) => {
                         let mut out = items.clone();
-                        out.extend(other.clone());
-                        Ok(Some(Value::List(out)))
+                        out.extend(other.borrow().iter().cloned());
+                        Ok(Some(Value::list(out)))
                     }
                     _ => Err(bad(self, "concat 需要列表")),
                 },
@@ -2296,15 +2292,15 @@ impl<'a> Interp<'a> {
                     let mut int_total: i128 = 0;
                     let mut float_total: f64 = 0.0;
                     let mut is_float = false;
-                    for item in items {
+                    for item in &items {
                         match item {
                             Value::Int(i) => {
-                                int_total += i;
+                                int_total += *i;
                                 float_total += *i as f64;
                             }
                             Value::Float(f) => {
                                 is_float = true;
-                                float_total += f;
+                                float_total += *f;
                             }
                             _ => return Err(bad(self, "sum 需要数值列表")),
                         }
@@ -2317,9 +2313,9 @@ impl<'a> Interp<'a> {
                 }
                 "product" => {
                     let mut total: i128 = 1;
-                    for item in items {
+                    for item in &items {
                         match item {
-                            Value::Int(i) => total *= i,
+                            Value::Int(i) => total *= *i,
                             _ => return Err(bad(self, "product 需要整数列表")),
                         }
                     }
@@ -2330,7 +2326,7 @@ impl<'a> Interp<'a> {
                         return Ok(Some(Value::Null));
                     }
                     let mut total = 0.0;
-                    for item in items {
+                    for item in &items {
                         match item {
                             Value::Int(i) => total += *i as f64,
                             Value::Float(f) => total += f,
@@ -2377,7 +2373,7 @@ impl<'a> Interp<'a> {
                     for item in items.clone() {
                         out.push(self.call_closure(index, vec![item], start)?);
                     }
-                    Ok(Some(Value::List(out)))
+                    Ok(Some(Value::list(out)))
                 }
                 "filter" => {
                     let Some(Value::Closure(index)) = args.first() else {
@@ -2391,7 +2387,7 @@ impl<'a> Interp<'a> {
                             out.push(item);
                         }
                     }
-                    Ok(Some(Value::List(out)))
+                    Ok(Some(Value::list(out)))
                 }
                 "fold" => {
                     let mut acc = args.first().cloned().unwrap_or(Value::Null);
@@ -2421,19 +2417,20 @@ impl<'a> Interp<'a> {
                     if let Some(msg) = error {
                         return Err(bad(self, msg));
                     }
-                    Ok(Some(Value::List(out)))
+                    Ok(Some(Value::list(out)))
                 }
                 "distinct" => {
                     let mut out: Vec<Value> = Vec::new();
-                    for item in items {
+                    for item in &items {
                         if !out.contains(item) {
                             out.push(item.clone());
                         }
                     }
-                    Ok(Some(Value::List(out)))
+                    Ok(Some(Value::list(out)))
                 }
                 _ => Ok(None),
-            },
+                }
+            }
             Value::Map(entries) => match name {
                 "isEmpty" => Ok(Some(Value::Bool(entries.is_empty()))),
                 "get" => {
@@ -2446,8 +2443,8 @@ impl<'a> Interp<'a> {
                             .unwrap_or(Value::Null),
                     ))
                 }
-                "keys" => Ok(Some(Value::List(entries.iter().map(|(k, _)| k.clone()).collect()))),
-                "values" => Ok(Some(Value::List(entries.iter().map(|(_, v)| v.clone()).collect()))),
+                "keys" => Ok(Some(Value::list(entries.iter().map(|(k, _)| k.clone()).collect()))),
+                "values" => Ok(Some(Value::list(entries.iter().map(|(_, v)| v.clone()).collect()))),
                 "contains" => {
                     let key = args.first().cloned().unwrap_or(Value::Null);
                     Ok(Some(Value::Bool(entries.iter().any(|(k, _)| *k == key))))
@@ -2468,7 +2465,7 @@ impl<'a> Interp<'a> {
                         Some(m) => Value::Str(m.as_str().to_string()),
                         None => Value::Null,
                     })),
-                    "findAll" => Ok(Some(Value::List(
+                    "findAll" => Ok(Some(Value::list(
                         re.find_iter(&text)
                             .map(|m| Value::Str(m.as_str().to_string()))
                             .collect(),
@@ -2480,7 +2477,7 @@ impl<'a> Interp<'a> {
                         };
                         Ok(Some(Value::Str(re.replace_all(&text, with.as_str()).to_string())))
                     }
-                    "split" => Ok(Some(Value::List(
+                    "split" => Ok(Some(Value::list(
                         re.split(&text)
                             .map(|s| Value::Str(s.to_string()))
                             .collect(),
@@ -2525,7 +2522,7 @@ impl<'a> Interp<'a> {
                     } else {
                         text.split(&sep).map(|s| Value::Str(s.to_string())).collect()
                     };
-                    Ok(Some(Value::List(parts)))
+                    Ok(Some(Value::list(parts)))
                 }
                 "replace" => {
                     let (old, new) = match (args.first(), args.get(1)) {
@@ -2745,6 +2742,24 @@ mod tests {
         let outcomes = run_tests(src).unwrap();
         assert_eq!(outcomes[0].kind, TestKind::Snapshot);
         assert_eq!(outcomes[0].snapshot.as_deref(), Some("hi\n"));
+    }
+
+    #[test]
+    fn lists_share_by_reference() {
+        let src = "let r = [1, 2]\nlet t = r\nt[0] = 7\nprint(r)\nprint(t)\n";
+        assert_eq!(out(src), "[7, 2]\n[7, 2]\n");
+    }
+
+    #[test]
+    fn clone_makes_an_independent_copy() {
+        let src = "let r = [1, 2]\nlet t = r.clone()\nt[0] = 7\nprint(r)\nprint(t)\n";
+        assert_eq!(out(src), "[1, 2]\n[7, 2]\n");
+    }
+
+    #[test]
+    fn clone_is_deep() {
+        let src = "let inner = [1]\nlet outer = [inner]\nlet copy = outer.clone()\ninner[0] = 9\nprint(inner)\nprint(copy)\n";
+        assert_eq!(out(src), "[9]\n[[1]]\n");
     }
 
     #[test]

@@ -375,7 +375,7 @@ impl<'a> Llvm<'a> {
                 .collect();
             let _ = writeln!(
                 out,
-                "{name} = private constant [{count} x i64] [{}]",
+                "{name} = private global [{count} x i64] [{}]",
                 elements.join(", ")
             );
         }
@@ -387,6 +387,7 @@ impl<'a> Llvm<'a> {
         out.push_str("declare void @hi_nl();\n");
         out.push_str("declare void @hi_init();\n");
         out.push_str("declare i64* @hi_list_zeroed(i64);\n");
+        out.push_str("declare i64* @hi_list_clone(i64, i64*);\n");
         out.push_str("declare void @hi_print_ilist_fields(i64, i64*);\n");
         out.push_str("declare i32 @strcmp(i8*, i8*);\n");
         out.push_str("declare void @hi_print_result_fields(i32, i64, i8*);\n");
@@ -394,6 +395,7 @@ impl<'a> Llvm<'a> {
         out.push_str("declare void @hi_fmt_str(i8*, i8*);\n");
         out.push_str("declare void @hi_fmt_int(i8*, i64);\n");
         out.push_str("declare void @hi_fmt_float(i8*, double);\n");
+        out.push_str("declare void @hi_fmt_ilist(i8*, i64, i64*);\n");
         out.push('\n');
         for (text, name) in &self.strings {
             let escaped = c_escape(text);
@@ -1567,6 +1569,29 @@ impl<'a> Llvm<'a> {
         Ok(())
     }
 
+    /// 把 %hi_ilist 值打印出来（含插值场景）。
+    fn print_ilist_value(&mut self, value: &str) -> Result<(), String> {
+        let holder = self.fresh();
+        self.line(format!("{holder} = alloca %hi_ilist"));
+        self.line(format!("store %hi_ilist {value}, %hi_ilist* {holder}"));
+        let len_ptr = self.fresh();
+        self.line(format!(
+            "{len_ptr} = getelementptr %hi_ilist, %hi_ilist* {holder}, i32 0, i32 0"
+        ));
+        let len_value = self.fresh();
+        self.line(format!("{len_value} = load i64, i64* {len_ptr}"));
+        let items_ptr = self.fresh();
+        self.line(format!(
+            "{items_ptr} = getelementptr %hi_ilist, %hi_ilist* {holder}, i32 0, i32 1"
+        ));
+        let items = self.fresh();
+        self.line(format!("{items} = load i64*, i64** {items_ptr}"));
+        self.line(format!(
+            "call void @hi_print_ilist_fields(i64 {len_value}, i64* {items})"
+        ));
+        Ok(())
+    }
+
     fn print_text(&mut self, text: &str) {
         let (name, len) = self.string_constant(text);
         let pointer = self.fresh();
@@ -1665,9 +1690,30 @@ impl<'a> Llvm<'a> {
                                 "i8*" => self.line(format!(
                                     "call void @hi_fmt_str(i8* {slot}, i8* {value})"
                                 )),
-                                other => {
+                                "%hi_ilist" => {
+                                    let holder = self.fresh();
+                                    self.line(format!("{holder} = alloca %hi_ilist"));
+                                    self.line(format!(
+                                        "store %hi_ilist {value}, %hi_ilist* {holder}"
+                                    ));
+                                    let len_ptr = self.fresh();
+                                    self.line(format!(
+                                        "{len_ptr} = getelementptr %hi_ilist, %hi_ilist* {holder}, i32 0, i32 0"
+                                    ));
+                                    let len_value = self.fresh();
+                                    self.line(format!("{len_value} = load i64, i64* {len_ptr}"));
+                                    let items_ptr = self.fresh();
+                                    self.line(format!(
+                                        "{items_ptr} = getelementptr %hi_ilist, %hi_ilist* {holder}, i32 0, i32 1"
+                                    ));
+                                    let items = self.fresh();
+                                    self.line(format!("{items} = load i64*, i64** {items_ptr}"));
+                                    self.line(format!(
+                                        "call void @hi_fmt_ilist(i8* {slot}, i64 {len_value}, i64* {items})"
+                                    ));
+                                }
+                                _ => {
                                     let widened = self.widen(&value, &ty, "i64")?;
-                                    let _ = other;
                                     self.line(format!(
                                         "call void @hi_fmt_int(i8* {slot}, i64 {widened})"
                                     ));
@@ -1953,6 +1999,51 @@ impl<'a> Llvm<'a> {
             .children
             .first()
             .ok_or_else(|| "调用缺少被调者".to_string())?;
+        // 列表方法 clone：hi_list_clone_fields(len, items)
+        if callee.kind == NodeKind::Member {
+            let method = callee
+                .text
+                .clone()
+                .unwrap_or_default()
+                .trim_start_matches("?.")
+                .trim_start_matches('.')
+                .to_string();
+            if method == "clone" {
+                if let Some(receiver) = callee.children.first() {
+                    if let Some(base) = receiver.text.clone() {
+                        if self.lists.contains(&base) {
+                            if let Some(slot) = self.slots.get(&base).cloned() {
+                                let len_ptr = self.fresh();
+                                self.line(format!(
+                                    "{len_ptr} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 0"
+                                ));
+                                let len_value = self.fresh();
+                                self.line(format!("{len_value} = load i64, i64* {len_ptr}"));
+                                let items_ptr = self.fresh();
+                                self.line(format!(
+                                    "{items_ptr} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 1"
+                                ));
+                                let items = self.fresh();
+                                self.line(format!("{items} = load i64*, i64** {items_ptr}"));
+                                let copied = self.fresh();
+                                self.line(format!(
+                                    "{copied} = call i64* @hi_list_clone(i64 {len_value}, i64* {items})"
+                                ));
+                                let with_len = self.fresh();
+                                self.line(format!(
+                                    "{with_len} = insertvalue %hi_ilist undef, i64 {len_value}, 0"
+                                ));
+                                let complete = self.fresh();
+                                self.line(format!(
+                                    "{complete} = insertvalue %hi_ilist {with_len}, i64* {copied}, 1"
+                                ));
+                                return Ok((complete, "%hi_ilist".to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // 方法调用：c.area() → @hi_cls_Circle_area(c)
         if callee.kind == NodeKind::Member {
             let method = callee
@@ -2198,6 +2289,9 @@ impl<'a> Llvm<'a> {
                                         .line(format!("call void @hi_print_float(double {value})")),
                                     "i8*" => self
                                         .line(format!("call void @hi_print_str(i8* {value})")),
+                                    "%hi_ilist" => {
+                                        self.print_ilist_value(&value)?;
+                                    }
                                     _ => {
                                         let widened = self.widen(&value, &ty, "i64")?;
                                         self.line(format!(

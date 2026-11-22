@@ -1,0 +1,12 @@
+// intent: 列表是共享引用，独立副本要显式 clone
+// shows: let 别名共享 / xs[i] = v 影响所有别名 / xs.clone() 深拷贝
+let r     = [1, 2, 3]
+let alias = r
+alias[0] = 9
+print(r)
+print(alias)
+
+let copy = r.clone()
+copy[1] = 7
+print(r)
+print(copy)

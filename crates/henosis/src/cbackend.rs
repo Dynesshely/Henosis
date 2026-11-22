@@ -992,7 +992,7 @@ impl<'a> Backend<'a> {
                             .trim_start_matches('.')
                             .to_string();
                         match builtin.as_str() {
-                            "sorted" => return "hi_ilist".to_string(),
+                            "sorted" | "clone" => return "hi_ilist".to_string(),
                             "join" | "to" => return "const char*".to_string(),
                             "sum" => return "hi_int".to_string(),
                             _ => {}
@@ -1399,6 +1399,12 @@ impl<'a> Backend<'a> {
                         Segment::Expr(expr) => {
                             let inner_node = parse_expression(&expr)?;
                             let rendered = self.emit_expr(&inner_node)?;
+                            if self.expr_ctype(&inner_node) == "hi_ilist" {
+                                code.push_str(&format!(
+                                    "hi_fmt_ilist({slot}, {rendered}.len, {rendered}.items);"
+                                ));
+                                continue;
+                            }
                             let appender = match self.expr_ctype(&inner_node).as_str() {
                                 "hi_float" => "hi_fmt_float",
                                 "const char*" => "hi_fmt_str",
@@ -1612,6 +1618,7 @@ impl<'a> Backend<'a> {
                 let rendered = match method {
                     "sum" => format!("hi_list_sum_fields({value}.len, {value}.items)"),
                     "sorted" => format!("hi_list_sorted_fields({value}.len, {value}.items)"),
+                    "clone" => format!("hi_list_clone_fields({value}.len, {value}.items)"),
                     "join" => format!(
                         "hi_list_join_fields({value}.len, {value}.items, {})",
                         args.first().cloned().unwrap_or_else(|| "\", \"".to_string())

@@ -259,7 +259,7 @@ fn to_value(json: &Json) -> Value {
             }
         }
         Json::Str(s) => Value::Str(s.clone()),
-        Json::Arr(items) => Value::List(items.iter().map(to_value).collect()),
+        Json::Arr(items) => Value::list(items.iter().map(to_value).collect()),
         Json::Obj(items) => Value::Map(
             items
                 .iter()
@@ -285,8 +285,9 @@ fn to_json(value: &Value, depth: usize) -> Result<Json, String> {
         Value::Float(f) => Json::Num(*f),
         Value::Str(s) => Json::Str(s.clone()),
         Value::Variant(name) => Json::Str(name.clone()),
-        Value::List(items) => Json::Arr(
-            items
+        Value::List(shared) => Json::Arr(
+            shared
+                .borrow()
                 .iter()
                 .map(|v| to_json(v, depth + 1))
                 .collect::<Result<Vec<_>, _>>()?,
