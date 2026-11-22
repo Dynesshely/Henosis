@@ -1,0 +1,17 @@
+// intent: 正则与 JSON（标准库内置）
+// shows: Regex.compile / isMatch / findAll / replace；Json.parse / stringify
+// open: 字符串插值用 { }，JSON 文本里的花括号必须转义为 \{ \}
+switch Regex.compile("\\d+") {
+    Ok(re) => {
+        print(re.isMatch("abc 123"))
+        print(re.findAll("a1 b22 c333"))
+        print(re.replace("a1 b22", "#"))
+    }
+    Err(e) => print("bad pattern: {e}")
+}
+
+let wire = "\{\"name\":\"ada\",\"age\":36}"
+switch Json.parse(wire) {
+    Ok(doc) => print(Json.stringify(doc))
+    Err(e) => print("bad json: {e}")
+}

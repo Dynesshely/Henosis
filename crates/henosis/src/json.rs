@@ -238,3 +238,95 @@ mod tests {
         assert_eq!(parse(&rendered).unwrap(), value);
     }
 }
+
+use crate::value::Value;
+
+/// JSON 文本 → 运行时值。
+pub fn value_from_text(text: &str) -> Result<Value, String> {
+    let json = parse(text).ok_or_else(|| format!("JSON 解析失败（位置 {}）", text.len()))?;
+    Ok(to_value(&json))
+}
+
+fn to_value(json: &Json) -> Value {
+    match json {
+        Json::Null => Value::Null,
+        Json::Bool(b) => Value::Bool(*b),
+        Json::Num(n) => {
+            if n.fract() == 0.0 && n.is_finite() && n.abs() < 9e15 {
+                Value::Int(*n as i128)
+            } else {
+                Value::Float(*n)
+            }
+        }
+        Json::Str(s) => Value::Str(s.clone()),
+        Json::Arr(items) => Value::List(items.iter().map(to_value).collect()),
+        Json::Obj(items) => Value::Map(
+            items
+                .iter()
+                .map(|(k, v)| (Value::Str(k.clone()), to_value(v)))
+                .collect(),
+        ),
+    }
+}
+
+/// 运行时值 → JSON 文本。
+pub fn value_to_text(value: &Value) -> Result<String, String> {
+    Ok(render(&to_json(value, 0)?))
+}
+
+fn to_json(value: &Value, depth: usize) -> Result<Json, String> {
+    if depth > 128 {
+        return Err("JSON 嵌套过深".into());
+    }
+    Ok(match value {
+        Value::Null | Value::Unit => Json::Null,
+        Value::Bool(b) => Json::Bool(*b),
+        Value::Int(i) => Json::Num(*i as f64),
+        Value::Float(f) => Json::Num(*f),
+        Value::Str(s) => Json::Str(s.clone()),
+        Value::Variant(name) => Json::Str(name.clone()),
+        Value::List(items) => Json::Arr(
+            items
+                .iter()
+                .map(|v| to_json(v, depth + 1))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Value::Map(entries) => Json::Obj(
+            entries
+                .iter()
+                .map(|(k, v)| Ok((k.to_string(), to_json(v, depth + 1)?)))
+                .collect::<Result<Vec<_>, String>>()?,
+        ),
+        Value::Record { name, fields } => {
+            let mut items = vec![("__type".to_string(), Json::Str(name.clone()))];
+            for (field, value) in fields {
+                items.push((field.clone(), to_json(value, depth + 1)?));
+            }
+            Json::Obj(items)
+        }
+        Value::Ok(inner) => Json::Obj(vec![("ok".to_string(), to_json(inner, depth + 1)?)]),
+        Value::Err(inner) => Json::Obj(vec![("err".to_string(), to_json(inner, depth + 1)?)]),
+        Value::Closure(_) => return Err("闭包不能序列化为 JSON".into()),
+        Value::Fn(_) => return Err("函数不能序列化为 JSON".into()),
+        Value::Regex(_) => return Err("正则对象不能序列化为 JSON".into()),
+    })
+}
+
+#[cfg(test)]
+mod value_tests {
+    use super::*;
+
+    #[test]
+    fn value_roundtrip() {
+        let text = r#"{"name":"ada","age":36,"tags":["x","y"],"ok":true}"#;
+        let value = value_from_text(text).unwrap();
+        let back = value_to_text(&value).unwrap();
+        assert_eq!(parse(&back).unwrap(), parse(text).unwrap());
+    }
+
+    #[test]
+    fn integers_stay_integers() {
+        let value = value_from_text("42").unwrap();
+        assert_eq!(value, Value::Int(42));
+    }
+}
