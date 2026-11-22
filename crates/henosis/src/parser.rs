@@ -1436,7 +1436,8 @@ impl<'a> Parser<'a> {
         if self.at_word("assert") || self.at_word("return") {
             let op = self.text().to_string();
             self.pos += 1;
-            let operand = self.unary()?;
+            // assert / return 的作用对象是**整个表达式**，不是紧邻的一元操作数
+            let operand = self.expr(0)?;
             let end = operand.end;
             return Some(Node { kind: NodeKind::Unary, start, end, text: Some(op), children: vec![operand] });
         }

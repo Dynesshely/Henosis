@@ -28,6 +28,7 @@
 12-data-and-processing.henosis 8 4
 12-interfaces.henosis 5 5
 13-numerics-and-decorators.henosis 0 7
+13-tests.henosis 6 0
 14-naming.henosis 1 4
 15-modules.henosis 5 1
 16-testing.henosis 0 15
