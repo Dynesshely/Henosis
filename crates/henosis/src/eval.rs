@@ -1010,8 +1010,14 @@ impl<'a> Interp<'a> {
                         Some(v) => return Ok(v),
                         None => {}
                     }
-                    // 落到普通成员调用（值上的方法）
+                    // 落到普通成员调用：先查类方法，再查内建
                     let receiver = self.eval(inner)?;
+                    if let Value::Record { name: type_name, fields } = &receiver {
+                        if let Some(method) = self.find_method(type_name, member) {
+                            let fields = fields.clone();
+                            return self.call_method(&method, fields, args, node.start);
+                        }
+                    }
                     return match self.call_builtin(&receiver, member, &args, node.start)? {
                         Some(v) => Ok(v),
                         None => Err(self.err(node.start, format!("未实现的方法 {label}"))),
