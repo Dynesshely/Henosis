@@ -372,12 +372,17 @@ fn run_build(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let mut emit_c: Option<String> = None;
+    let mut emit_llvm: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--emit-c" => {
                 emit_c = args.get(index + 1).cloned();
+                index += 2;
+            }
+            "--emit-llvm" => {
+                emit_llvm = args.get(index + 1).cloned();
                 index += 2;
             }
             "--out" => {
@@ -395,6 +400,83 @@ fn run_build(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // LLVM 路线：生成 .ll，再用 clang 链接运行时
+    if let Some(llvm_path) = emit_llvm.clone() {
+        let ir = match henosis::llvm::compile(&src) {
+            Ok(ir) => ir,
+            Err(e) => {
+                eprintln!("LLVM 代码生成失败: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        if let Err(e) = fs::write(&llvm_path, &ir) {
+            eprintln!("写入 IR 失败 {llvm_path}: {e}");
+            return ExitCode::from(2);
+        }
+        let input = Path::new(path);
+        let stem = input
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "out".into());
+        let exe_path = out_path.clone().unwrap_or_else(|| {
+            if cfg!(windows) {
+                format!("{stem}.exe")
+            } else {
+                stem.clone()
+            }
+        });
+        let compiler = std::env::var("HENOSIS_CC").unwrap_or_else(|_| {
+            if cfg!(windows) {
+                "clang".to_string()
+            } else {
+                "cc".to_string()
+            }
+        });
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cbackend_runtime.c");
+        // 先编成目标文件，再与运行时一起链接（避免 -x c 作用到 .ll 上）
+        let object_path = format!("{llvm_path}.o");
+        let compile_object = std::process::Command::new(&compiler)
+            .arg("-O2")
+            .arg("-c")
+            .arg(&llvm_path)
+            .arg("-o")
+            .arg(&object_path)
+            .output();
+        match compile_object {
+            Ok(result) if result.status.success() => {}
+            Ok(result) => {
+                eprintln!("clang 编译 IR 失败:\n{}", String::from_utf8_lossy(&result.stderr));
+                return ExitCode::from(1);
+            }
+            Err(e) => {
+                eprintln!("无法调用 clang: {e}");
+                return ExitCode::from(2);
+            }
+        }
+        let output = std::process::Command::new(&compiler)
+            .arg("-O2")
+            .arg("-o")
+            .arg(&exe_path)
+            .arg(&object_path)
+            .arg(&runtime)
+            .arg("-lm")
+            .output();
+        match output {
+            Ok(result) if result.status.success() => {
+                println!("已生成 {exe_path}（LLVM IR {llvm_path}）");
+                return ExitCode::SUCCESS;
+            }
+            Ok(result) => {
+                eprintln!("clang 编译 IR 失败:\n{}", String::from_utf8_lossy(&result.stderr));
+                return ExitCode::from(1);
+            }
+            Err(e) => {
+                eprintln!("无法调用 clang: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
     let c_code = match henosis::cbackend::compile(&src) {
         Ok(code) => code,
         Err(e) => {

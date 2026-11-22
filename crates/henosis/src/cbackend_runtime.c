@@ -9,7 +9,7 @@
 #endif
 
 /* Windows 上 stdout 默认是文本模式，会把 \n 写成 \r\n，与解释器输出不一致。 */
-static void hi_init(void) {
+void hi_init(void) {
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
@@ -19,9 +19,9 @@ static void hi_init(void) {
 typedef long long hi_int;
 typedef double hi_float;
 
-static void hi_print_int(hi_int v) { printf("%lld", v); }
+void hi_print_int(hi_int v) { printf("%lld", v); }
 
-static void hi_print_float(hi_float v) {
+void hi_print_float(hi_float v) {
     if (fabs(v) < 1e15 && v == (hi_float)(hi_int)v) {
         printf("%.1f", v);
     } else {
@@ -29,11 +29,11 @@ static void hi_print_float(hi_float v) {
     }
 }
 
-static void hi_print_str(const char *s) { fputs(s, stdout); }
-static void hi_print_bool(int v) { fputs(v ? "true" : "false", stdout); }
-static void hi_nl(void) { fputc('\n', stdout); }
+void hi_print_str(const char *s) { fputs(s, stdout); }
+void hi_print_bool(int v) { fputs(v ? "true" : "false", stdout); }
+void hi_nl(void) { fputc('\n', stdout); }
 
-static void hi_check_div(hi_int b) {
+void hi_check_div(hi_int b) {
     if (b == 0) {
         fputs("运行时错误: 除零\n", stderr);
         exit(1);
@@ -46,7 +46,7 @@ typedef struct {
     hi_int *items;
 } hi_ilist;
 
-static void hi_print_ilist(hi_ilist list) {
+void hi_print_ilist(hi_ilist list) {
     hi_print_str("[");
     for (hi_int i = 0; i < list.len; i++) {
         if (i > 0) hi_print_str(", ");
@@ -55,7 +55,7 @@ static void hi_print_ilist(hi_ilist list) {
     hi_print_str("]");
 }
 
-static hi_int hi_ilist_sum(hi_ilist list) {
+hi_int hi_ilist_sum(hi_ilist list) {
     hi_int total = 0;
     for (hi_int i = 0; i < list.len; i++) total += list.items[i];
     return total;
@@ -68,7 +68,7 @@ typedef struct {
     const char *error;
 } hi_result;
 
-static void hi_print_result(hi_result r) {
+void hi_print_result(hi_result r) {
     if (r.is_err) {
         hi_print_str("Err(");
         hi_print_str(r.error ? r.error : "null");

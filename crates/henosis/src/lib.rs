@@ -12,6 +12,7 @@ pub mod eval;
 pub mod fs;
 pub mod iter;
 pub mod json;
+pub mod llvm;
 pub mod log;
 pub mod lsp;
 pub mod lint;
