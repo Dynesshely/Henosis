@@ -1,0 +1,11 @@
+// intent: 标准库自由函数的第一批
+// shows: Integer.parse / tryParse / Math.abs / Math.round
+switch Integer.parse("42") {
+    Ok(v) => print("parsed {v}")
+    Err(e) => print("failed: {e}")
+}
+
+print(Integer.tryParse("nope") ?? -1)
+print(Math.abs(-7))
+print(Math.round(2.6))
+print(Math.max(3, 9))

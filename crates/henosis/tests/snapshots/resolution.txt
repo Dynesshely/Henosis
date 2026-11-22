@@ -32,5 +32,6 @@
 14-maps.henosis 4 4
 14-naming.henosis 1 4
 15-modules.henosis 5 1
+15-stdlib.henosis 0 15
 16-testing.henosis 0 15
 17-metaprogramming.henosis 0 10
