@@ -15,7 +15,7 @@ pub enum NodeKind {
     Module, Import, Decl, TypeAlias, Fn, Class, Record, Interface, Extend, Test, Macro,
     DecorationSet, View, Transaction, For, While, If, Switch, Block, ExprStmt,
     Literal, Name, DotName, Member, Call, Index, Binary, Unary, Postfix, List, Map, Tuple,
-    Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker, With, Expect, OnFail, ViewItem, ModulePath, Quote, TypeNullable, DecoratedType, Decorator, UnionType,
+    Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker, With, Expect, OnFail, ViewItem, ModulePath, Quote, TypeNullable, DecoratedType, Decorator, UnionType, ImportBinding,
 }
 
 impl NodeKind {
@@ -40,7 +40,7 @@ impl NodeKind {
             NodeKind::ViewItem => "ViewItem", NodeKind::ModulePath => "ModulePath",
             NodeKind::Quote => "Quote", NodeKind::TypeNullable => "TypeNullable",
             NodeKind::DecoratedType => "DecoratedType", NodeKind::Decorator => "Decorator",
-            NodeKind::UnionType => "UnionType",
+            NodeKind::UnionType => "UnionType", NodeKind::ImportBinding => "ImportBinding",
         }
     }
 }
@@ -152,9 +152,13 @@ impl<'a> Parser<'a> {
         if self.at_eof() || self.at_punct("}") { return None; }
         let start = self.pos;
         let first = self.text();
-        if first == "import" { self.consume_line(); return Some(self.node(NodeKind::Import, start)); }
+        if first == "import" { return Some(self.parse_import(start)); }
         if first == "type" { return Some(self.parse_type_alias(start)); }
         if matches!(first, "let" | "var" | "const") { return Some(self.parse_decl(start)); }
+        if first == "break" || first == "continue" {
+            self.consume_line();
+            return Some(self.node(NodeKind::ExprStmt, start));
+        }
         if first == "with" { return Some(self.parse_with(start)); }
         if first == "expect" { return Some(self.parse_expect(start)); }
         if first == "override" { return Some(self.parse_override(start)); }
@@ -661,6 +665,80 @@ impl<'a> Parser<'a> {
             text: None,
             children,
         }
+    }
+
+    fn parse_import(&mut self, start: usize) -> Node {
+        self.pos += 1; // import
+        let mut children = Vec::new();
+        if self.at_punct("{") {
+            self.pos += 1;
+            loop {
+                self.skip_newlines();
+                if self.at_eof() || self.at_punct("}") {
+                    if self.at_punct("}") {
+                        self.pos += 1;
+                    }
+                    break;
+                }
+                if self.kind() == TokenKind::Ident {
+                    let b_start = self.pos;
+                    let mut bound = self.text().to_string();
+                    self.pos += 1;
+                    if self.at_word("as") && self.kind_at(self.pos + 1) == TokenKind::Ident {
+                        bound = self.text_at(self.pos + 1).to_string();
+                        self.pos += 2;
+                    }
+                    children.push(Node {
+                        kind: NodeKind::ImportBinding,
+                        start: b_start,
+                        end: self.pos,
+                        text: Some(bound),
+                        children: Vec::new(),
+                    });
+                } else {
+                    self.pos += 1;
+                }
+                if self.at_punct(",") {
+                    self.pos += 1;
+                    continue;
+                }
+            }
+            self.consume_line();
+        } else {
+            let mut last_segment: Option<String> = None;
+            while !self.at_eof() && self.kind() != TokenKind::Newline {
+                if self.kind() == TokenKind::Ident {
+                    last_segment = Some(self.text().to_string());
+                }
+                if self.at_word("as") && self.kind_at(self.pos + 1) == TokenKind::Ident {
+                    let b_start = self.pos + 1;
+                    let bound = self.text_at(b_start).to_string();
+                    self.pos += 2;
+                    children.push(Node {
+                        kind: NodeKind::ImportBinding,
+                        start: b_start,
+                        end: self.pos,
+                        text: Some(bound),
+                        children: Vec::new(),
+                    });
+                    last_segment = None;
+                    continue;
+                }
+                self.pos += 1;
+            }
+            if let Some(bound) = last_segment {
+                children.push(Node {
+                    kind: NodeKind::ImportBinding,
+                    start,
+                    end: self.pos,
+                    text: Some(bound),
+                    children: Vec::new(),
+                });
+            }
+        }
+        let mut node = self.node(NodeKind::Import, start);
+        node.children = children;
+        node
     }
 
     /// 类型表达式：Name[.Name]* [<Args>] ['?' ] ['with' Decorator, ...]
@@ -1291,6 +1369,11 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident => {
                 let t = self.text();
+                if matches!(t, "true" | "false" | "null") {
+                    self.pos += 1;
+                    return Some(Node { kind: NodeKind::Literal, start, end: self.pos,
+                        text: Some(t.to_string()), children: Vec::new() });
+                }
                 if t == "quote" && self.text_at(self.pos + 1) == "{" {
                     self.pos += 1;
                     let block = self.parse_block();

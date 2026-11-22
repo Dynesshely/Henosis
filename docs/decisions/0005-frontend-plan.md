@@ -43,7 +43,16 @@ henosis format --write <path...>    # 就地格式化
 | M2f | 剩余语句形式：`with` / `expect` / `override` / `on fail` / `view` 体 / `quote` / `@path` | ✅ 完成（兜底全为 0） |
 | M3a | 类型表达式结构化（泛型 / 可空 / 修饰器 / 联合） | ✅ 完成 |
 | M3b | 符号收集（声明分作用域 + 重复定义检测） | ✅ 完成 |
-| M3c | 无损 CST（trivia 挂回），format 改从树输出 | 待开始 |
+| M3c | 名字解析（Name → 最近作用域声明）+ 正则化地板/上限断言 | ✅ 完成 |
+| M3d | 无损 CST（trivia 挂回），format 改从树输出 | 待开始 |
+
+## M3c 结论
+
+- `symbols::resolve` 把每个 `Name` 绑到**最近作用域内**的声明（同名多声明取最后一个，符合"后声明取代前值"）。
+- 作用域父链存在 `SymbolTable.scopes`，查找沿链向外。
+- 附带三项修正：`true` / `false` / `null` 归为字面量（不再当 Name）、`import` 绑定记入模块作用域、`break` / `continue` 作为语句而非表达式。
+- corpus 统计：**resolved = 191，unresolved = 154**，二者作为"只准好转"的基线。
+- 剩余未解析主要是标准库前奏（`print`）与 union 变体当值使用（`Attack` / `Flee`），都属已知欠账。
 
 ## M3b 结论
 

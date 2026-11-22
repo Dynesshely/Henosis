@@ -18,12 +18,99 @@ pub struct SymbolTable {
     pub symbols: Vec<Symbol>,
     /// 同一作用域内重复定义的函数 / 类型
     pub duplicates: Vec<Symbol>,
+    /// 作用域父链：scopes[i] 是第 i 个作用域的父作用域
+    pub scopes: Vec<Option<usize>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    pub name: String,
+    /// 指向 symbols 下标
+    pub target: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Unresolved {
+    pub name: String,
+    pub start: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct Resolution {
+    pub resolved: Vec<Resolved>,
+    pub unresolved: Vec<Unresolved>,
+}
+
+/// 把 Name 节点绑到最近作用域内的声明。
+/// 只解析 `Name`；`Member` 的成员名、`Param` 的标签、`Type` 都不参与。
+pub fn resolve(root: &Node, table: &SymbolTable) -> Resolution {
+    let mut resolution = Resolution::default();
+    let mut next_scope = 1usize;
+    walk_resolve(root, 0, table, &mut resolution, &mut next_scope);
+    resolution
+}
+
+fn lookup(table: &SymbolTable, scope: usize, name: &str) -> Option<usize> {
+    let mut current = Some(scope);
+    while let Some(scope_id) = current {
+        if let Some((index, _)) = table
+            .symbols
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, symbol)| symbol.scope == scope_id && symbol.name == name)
+        {
+            return Some(index);
+        }
+        current = table.scopes.get(scope_id).copied().flatten();
+    }
+    None
+}
+
+fn walk_resolve(
+    node: &Node,
+    scope: usize,
+    table: &SymbolTable,
+    resolution: &mut Resolution,
+    next_scope: &mut usize,
+) {
+    if node.kind == NodeKind::Name {
+        if let Some(name) = &node.text {
+            match lookup(table, scope, name) {
+                Some(target) => resolution.resolved.push(Resolved {
+                    name: name.clone(),
+                    target,
+                }),
+                None => resolution.unresolved.push(Unresolved {
+                    name: name.clone(),
+                    start: node.start,
+                }),
+            }
+        }
+    }
+
+    let child_scope = if matches!(node.kind, NodeKind::Fn)
+        || (node.kind == NodeKind::Block && node.text.as_deref() == Some("type-body"))
+    {
+        let id = *next_scope;
+        *next_scope += 1;
+        id
+    } else {
+        scope
+    };
+
+    for child in &node.children {
+        walk_resolve(child, child_scope, table, resolution, next_scope);
+    }
 }
 
 const UNIQUE_KINDS: &[&str] = &["fn", "class", "record", "interface", "type", "view", "macro"];
 
 pub fn collect(root: &Node) -> SymbolTable {
-    let mut table = SymbolTable::default();
+    let mut table = SymbolTable {
+        scopes: vec![None],
+        ..SymbolTable::default()
+    };
     let mut next_scope = 1usize;
     walk(root, None, 0, &mut table, &mut next_scope);
     table
@@ -39,6 +126,7 @@ fn kind_name(node: &Node, parent: Option<NodeKind>) -> Option<&'static str> {
         NodeKind::View => "view",
         NodeKind::Macro => "macro",
         NodeKind::Decl => "binding",
+        NodeKind::ImportBinding => "import",
         NodeKind::Field if parent == Some(NodeKind::Block) => "field",
         NodeKind::Param if parent == Some(NodeKind::Fn) => "param",
         _ => return None,
@@ -79,6 +167,7 @@ fn walk(
     {
         let id = *next_scope;
         *next_scope += 1;
+        table.scopes.push(Some(scope));
         id
     } else {
         scope
@@ -125,5 +214,36 @@ mod tests {
         let local = table.symbols.iter().find(|s| s.name == "y").unwrap();
         assert_eq!(param.kind, "param");
         assert_eq!(param.scope, local.scope);
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+    use crate::parser::parse;
+
+    #[test]
+    fn local_name_resolves() {
+        let root = parse("fn f() {\n    let x = 1\n    print(x)\n}\n").root;
+        let table = collect(&root);
+        let resolution = resolve(&root, &table);
+        assert!(resolution.resolved.iter().any(|r| r.name == "x"));
+    }
+
+    #[test]
+    fn shadowing_prefers_inner_scope() {
+        let root = parse("let x = 1\nfn f() {\n    let x = 2\n    print(x)\n}\n").root;
+        let table = collect(&root);
+        let resolution = resolve(&root, &table);
+        let hit = resolution.resolved.iter().find(|r| r.name == "x").unwrap();
+        assert_ne!(table.symbols[hit.target].scope, 0);
+    }
+
+    #[test]
+    fn unknown_name_is_unresolved() {
+        let root = parse("fn f() {\n    missing()\n}\n").root;
+        let table = collect(&root);
+        let resolution = resolve(&root, &table);
+        assert!(resolution.unresolved.iter().any(|u| u.name == "missing"));
     }
 }

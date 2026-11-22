@@ -194,3 +194,33 @@ fn no_duplicate_definitions() {
     }
     assert!(bad.is_empty(), "存在重复定义: {bad:#?}");
 }
+
+/// 已解析名字的下限与未解析名字的上限。
+/// 未解析大多是标准库/前奏（print）与 union 变体，属已知欠账；这两个数字只准好转。
+const RESOLVED_FLOOR: usize = 191;
+const UNRESOLVED_CEILING: usize = 154;
+
+#[test]
+fn name_resolution_is_stable() {
+    let (mut resolved, mut unresolved) = (0usize, 0usize);
+    for file in corpus() {
+        let src = fs::read_to_string(&file).unwrap();
+        let result = henosis::parser::parse(&src);
+        let table = henosis::symbols::collect(&result.root);
+        let resolution = henosis::symbols::resolve(&result.root, &table);
+        resolved += resolution.resolved.len();
+        unresolved += resolution.unresolved.len();
+    }
+    assert!(
+        resolved >= RESOLVED_FLOOR,
+        "已解析名字从 {} 降到 {}",
+        RESOLVED_FLOOR,
+        resolved
+    );
+    assert!(
+        unresolved <= UNRESOLVED_CEILING,
+        "未解析名字从 {} 涨到 {}",
+        UNRESOLVED_CEILING,
+        unresolved
+    );
+}
