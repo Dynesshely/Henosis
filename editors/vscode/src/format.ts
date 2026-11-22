@@ -147,7 +147,7 @@ export async function formatText(text: string, options: FormatOptions = {}): Pro
         return failure(
           'missing-executable',
           executable,
-          `找不到 henosis 可执行文件：${executable}。请安装 henosis CLI，或在设置 henosis.executable 中指定可执行文件的绝对路径。`,
+          `找不到 henosis 可执行文件：${executable}。请安装 henosis CLI（https://github.com/Dynesshely/Henosis），或在设置 henosis.executable 中指定可执行文件的绝对路径。`,
           { detail: error.message },
         );
       }
@@ -191,6 +191,10 @@ export async function formatText(text: string, options: FormatOptions = {}): Pro
     }
 
     const formatted = outcome.stdout.toString('utf8');
+    if (formatted.length === 0 && normalizeToLf(text).length === 0) {
+      // 空文档没有可格式化的内容：CLI 输出空串属于正常，不当作失败。
+      return { ok: true, text: '', executable };
+    }
     if (formatted.length === 0) {
       return failure(
         'empty-output',

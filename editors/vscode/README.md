@@ -1,6 +1,6 @@
 # Henosis for VS Code
 
-VS Code 对 [Henosis](https://github.com/Dynesshely/Henosis) 语言的支持：语言注册、TextMate 语法着色、语言配置，以及`调用 `henosis` CLI` 的格式化。
+VS Code 对 [Henosis](https://github.com/Dynesshely/Henosis) 语言的支持：语言注册、TextMate 语法着色、语言配置，以及**调用 `henosis` CLI** 的格式化。
 
 > 阶段一（运行时部分）**不包含任何 LSP 代码**。诊断、补全、跳转、语义高亮要等语言仓库实现 `henosis lsp --stdio` 后接入（阶段二）。
 
@@ -19,9 +19,9 @@ VS Code 对 [Henosis](https://github.com/Dynesshely/Henosis) 语言的支持：�
 扩展不打包 `henosis` 二进制，也不会自己实现格式化规则。先在语言仓库构建：
 
 ```powershell
-cd Henosis
+cd <Henosis 仓库根>
 pwsh -NoProfile -File .\scripts\cargo.ps1 build
-# 产物：target\debug\henosis.exe
+# 产物：<Henosis 仓库根>\target\debug\henosis.exe
 ```
 
 然后二选一：
@@ -67,11 +67,11 @@ pwsh -NoProfile -File .\scripts\cargo.ps1 build
 4. 用 stdout **整篇替换**文档内容，并按文档原 EOL 还原（CRLF 文档不会被静默改成 LF）。
 5. 删除临时文件。
 
-超时 10 秒；超时、非 0 退出、输出为空都会保留原文并弹出错误（stderr 折叠成单行并截断）。可执行文件不存在（ENOENT）只提示一次，并带“打开设置”按钮跳到 `henosis.executable`。
+超时 10 秒；超时、非 0 退出、非空文档却输出为空，都会保留原文并弹出错误（stderr 折叠成单行并截断）。空文档本身没有可格式化的内容，CLI 输出空串按正常处理、不弹错。可执行文件不存在（ENOENT）只提示一次，并带“打开设置”按钮跳到 `henosis.executable`。
 
 ## 调试：F5 启动 Extension Development Host
 
-1. 安装依赖（仓库里已带 `node_modules` 时跳过）：
+1. 安装依赖（`node_modules` 不入库，首次需要执行；本机已装好可跳过）：
 
 ```powershell
 cd editors\vscode
@@ -89,11 +89,13 @@ npm install
 
 ```powershell
 cd editors\vscode
-npm run package   # = npx vsce package --no-dependencies --out dist/vscode-henosis.vsix
+npm run package   # = node scripts/ensure-dist.mjs && vsce package --no-dependencies --out dist/vscode-henosis.vsix
 code --install-extension dist\vscode-henosis.vsix
 ```
 
-打包前 `vscode:prepublish` 会自动执行 `npm run compile`。
+`scripts/ensure-dist.mjs` 只是先建出 `dist/`（它被 `.gitignore` 忽略，干净检出时不存在，`vsce --out dist/...` 会 ENOENT）；`vscode:prepublish` 负责先 `npm run compile`。
+
+CI：仓库根的 `.github/workflows/vscode-extension.yml` 在 `editors/vscode/**` 变动时跑编译 + 语法校验 + 打包，并上传 vsix 产物。
 
 ## 边界声明：扩展不实现语言逻辑
 
@@ -111,15 +113,28 @@ code --install-extension dist\vscode-henosis.vsix
 - **没有工作区时**，`henosis.executable` 的相对路径按当前文档所在目录解析。
 - Windows 上 PATH 命令名只支持 `.exe`（不使用 shell）。
 
+## 语法着色自检（离线，不需要启动 VS Code）
+
+```powershell
+cd editors\vscode
+npm run check:grammar   # = node tools/grammar-check/run.mjs
+```
+
+脚本用 `vscode-textmate` + `vscode-oniguruma` 直接加载 `syntaxes/henosis.tmLanguage.json`，把 `examples/` 下全部
+`.henosis` 逐行 tokenize，并对照一张断言表（片段 → 期望 scope）。当前结果：**71 条断言 + 13 项结构自检全 PASS**，
+设计表 41 个 scope 全部有覆盖。每次运行会把明细写到 [`tools/grammar-check/report.md`](tools/grammar-check/report.md)
+（含每个示例的 token 概况、未命中任何 scope 的 token 清单）。
+
 ## 验收自检
 
 在 `editors\vscode` 下：
 
 ```powershell
-npm run compile                       # 1. tsc 无错误（无输出即通过）
-node tools/format-check/run.mjs       # 2. 纯逻辑校验，7 项全 PASS
-npm run check:format                  # 等价写法
-npx vsce package --no-dependencies --out dist/vscode-henosis.vsix  # 3. 能出 vsix
+npm run compile          # 1. tsc 无错误（无输出即通过）
+npm run check:grammar    # 2. TextMate 断言全 PASS
+npm run check:format     # 3. 格式化纯逻辑校验，7 项全 PASS
+npm run package          # 4. 能出 dist/vscode-henosis.vsix
+npm run check            # = 1 + 2 + 3（整体回归）
 ```
 
 手工验收：
@@ -147,7 +162,12 @@ editors/vscode/
 │   ├── extension.ts             activate/deactivate、命令、格式化 provider、保存钩子
 │   └── format.ts                与 VS Code 解耦的 CLI 调用层（可被 node 直接 import）
 ├── tools/
-│   └── format-check/run.mjs     纯 node 校验脚本（npm run check:format）
+│   ├── format-check/run.mjs     纯 node 格式化校验（npm run check:format）
+│   └── grammar-check/
+│       ├── run.mjs              TextMate 离线校验（npm run check:grammar）
+│       └── report.md            校验报告（脚本生成，勿手改）
+├── scripts/
+│   └── ensure-dist.mjs          打包前创建 dist/
 ├── .vscode/                     F5 调试与编译任务
 ├── README.md
 └── CHANGELOG.md
@@ -157,7 +177,7 @@ editors/vscode/
 
 - `src/format.ts` 不 import `vscode`：解析可执行文件 → 写 LF 临时文件 → `spawn` → 读 stdout → 清理 → 归一化错误。永远返回结果对象，不抛异常。
 - `src/extension.ts` 只做编辑器接线：命令、`DocumentFormattingEditProvider`、`onWillSaveTextDocument`；同一文档的进行中请求复用同一个 Promise。
-- 失败一律保留原文；`--stdout` 输出为空也视为失败，避免把文档清空。
+- 失败一律保留原文；非空文档的 `--stdout` 输出为空视为失败，避免把文档清空（空文档除外）。
 - 可执行文件缺失只提示一次；`henosis.executable` 变化后重置提示状态。
 
 ## 打包已知告警
