@@ -37,7 +37,16 @@ henosis format --write <path...>    # 就地格式化
 | M1 | 词法器：token 化（含反引号逃逸、kebab 标识符、`?.`、范围运算符） | ✅ 完成（无损往返覆盖 21 个文件） |
 | M2a | 模块与语句结构解析（块、控制流、顶层项），诊断 + `parse` 子命令，corpus 全绿 | ✅ 完成 |
 | M2b | 表达式 Pratt 解析（优先级表 + 后缀链 + lambda + if/switch 表达式），接入 Decl / If / While / Switch | ✅ 完成 |
-| M2c | 参数 / 字段 / 模式节点类型化、无损 CST（trivia 挂回） | 待开始 |
+| M2c | 兜底计数、表达式语句覆盖（assert/return 前缀、by ref、when、块体 lambda） | ✅ 完成 |
+| M2d | 字段 / 形参 / 模式节点类型化（预期把兜底从 72 降到 ~40） | 待开始 |
+| M3 | 无损 CST（trivia 挂回），format 改从树输出 | 待开始 |
+
+## M2c 结论
+
+- **兜底必须计数**：`Stats { decl_fallback, exprstmt_fallback }`。`decl_fallback` 在 corpus 上必须为 0；`exprstmt_fallback` 有基线（当前 72），只准降不准升。
+- 表达式语句现在先按表达式解析，只有"恰好吃到语句结尾"才接受，否则回退。
+- 补齐了 `assert` / `return` 前缀、`by ref` 后缀、`when` 最低优先级二元、以及 `(x: T) -> T { ... }` 块体 lambda。
+- **已知剩余兜底来源**：`record` / `class` 体内的字段声明（`id: Integer`）、`with ... { }`、`expect error { }`、`view` 体内的 `column ... -> ...`。前两项是 M2d 的主要目标。
 
 ## M2b 结论
 

@@ -114,3 +114,38 @@ fn parse_produces_items() {
     }
     assert!(bad.is_empty(), "未产出任何顶层项: {bad:#?}");
 }
+
+#[test]
+fn decl_expressions_all_parse() {
+    let mut bad = Vec::new();
+    for file in corpus() {
+        let src = fs::read_to_string(&file).unwrap();
+        let result = henosis::parser::parse(&src);
+        if result.stats.decl_fallback > 0 {
+            bad.push((file, result.stats.decl_fallback));
+        }
+    }
+    assert!(bad.is_empty(), "声明右值未能解析: {bad:#?}");
+}
+
+/// 表达式语句的兜底次数基线。
+///
+/// 这个数字只应该下降：下降表示表达式覆盖率提升；上升说明新语法让更多语句退回
+/// "不透明区间"。兜底本身不报错，所以必须靠这个计数防止覆盖率悄悄退化。
+const EXPRSTMT_FALLBACK_BASELINE: usize = 72;
+
+#[test]
+fn exprstmt_fallbacks_do_not_grow() {
+    let mut total = 0;
+    for file in corpus() {
+        let src = fs::read_to_string(&file).unwrap();
+        let result = henosis::parser::parse(&src);
+        total += result.stats.exprstmt_fallback;
+    }
+    assert!(
+        total <= EXPRSTMT_FALLBACK_BASELINE,
+        "表达式语句兜底次数从 {} 涨到 {}",
+        EXPRSTMT_FALLBACK_BASELINE,
+        total
+    );
+}

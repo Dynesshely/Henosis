@@ -142,6 +142,10 @@ fn run_parse(args: &[String]) -> ExitCode {
             diag.start, diag.end, diag.message
         ));
     }
+    eprintln!(
+        "stats: decl_fallback={} exprstmt_fallback={}",
+        result.stats.decl_fallback, result.stats.exprstmt_fallback
+    );
     if result.diags.is_empty() {
         ExitCode::SUCCESS
     } else {
