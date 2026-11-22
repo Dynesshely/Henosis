@@ -14,6 +14,9 @@ pub struct Backend<'a> {
     floats: HashSet<String>,
     strings: HashSet<String>,
     fns: HashSet<String>,
+    variants: Vec<String>,
+    union_types: HashSet<String>,
+    fn_returns: std::collections::HashMap<String, String>,
     lines: Vec<String>,
 }
 
@@ -31,6 +34,9 @@ pub fn compile(src: &str) -> Result<String, String> {
         floats: HashSet::new(),
         strings: HashSet::new(),
         fns: HashSet::new(),
+        variants: Vec::new(),
+        union_types: HashSet::new(),
+        fn_returns: std::collections::HashMap::new(),
         lines: Vec::new(),
     };
     backend.collect(&parsed.root);
@@ -82,12 +88,41 @@ impl<'a> Backend<'a> {
                 self.fns.insert(name.clone());
             }
         }
+        if node.kind == NodeKind::TypeAlias {
+            // TypeAlias 的 text 为空，别名在关键字后的第一个 token
+            let name = self.text(node.start + 1).to_string();
+            if !name.is_empty() && node.children.iter().any(|c| c.kind == NodeKind::UnionType) {
+                self.union_types.insert(name);
+            }
+        }
+        if node.kind == NodeKind::UnionType {
+            for child in &node.children {
+                if let Some(name) = &child.text {
+                    if name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        && !self.variants.contains(name)
+                    {
+                        self.variants.push(name.clone());
+                    }
+                }
+            }
+        }
         for child in &node.children {
             self.collect(child);
         }
     }
 
     fn emit_program(&mut self, root: &Node) -> Result<(), String> {
+        if !self.variants.is_empty() {
+            let entries: Vec<String> = self
+                .variants
+                .iter()
+                .enumerate()
+                .map(|(index, name)| format!("{name} = {index}"))
+                .collect();
+            self.lines
+                .push(format!("enum {{ {} }};", entries.join(", ")));
+            self.lines.push(String::new());
+        }
         for item in &root.children {
             if item.kind == NodeKind::Fn {
                 self.emit_fn(item)?;
@@ -116,6 +151,7 @@ impl<'a> Backend<'a> {
             .map(|p| (p.text.clone().unwrap_or_default(), self.ctype_of(p)))
             .collect();
         let ret = self.return_ctype(node);
+        self.fn_returns.insert(name.clone(), ret.clone());
         let signature: Vec<String> = params
             .iter()
             .map(|(n, t)| format!("{t} {n}"))
@@ -161,7 +197,7 @@ impl<'a> Backend<'a> {
                             }
                         }
                     }
-                    if matches!(stmt.kind, NodeKind::If | NodeKind::While) {
+                    if matches!(stmt.kind, NodeKind::If | NodeKind::While | NodeKind::Switch) {
                         self.emit_tail(stmt)?;
                         continue;
                     }
@@ -170,6 +206,15 @@ impl<'a> Backend<'a> {
             }
             if ret == "void" {
                 self.line("return;".to_string());
+            } else {
+                // 保证所有控制路径都有返回值（switch 完整覆盖时不可达）
+                let fallback = match ret {
+                    "hi_int" => "0",
+                    "hi_float" => "0.0",
+                    "int" => "0",
+                    _ => "\"\"",
+                };
+                self.line(format!("return {fallback};"));
             }
         } else if ret != "void" {
             self.emit_tail(body)?;
@@ -183,6 +228,9 @@ impl<'a> Backend<'a> {
     fn emit_tail(&mut self, node: &Node) -> Result<(), String> {
         if node.kind == NodeKind::If {
             return self.emit_if_with(node, |backend, branch| backend.emit_tail(branch));
+        }
+        if node.kind == NodeKind::Switch {
+            return self.emit_switch_with(node, |backend, arm| backend.emit_tail(arm));
         }
         if node.kind == NodeKind::Block {
             // 块作尾表达式：值取最后一条表达式语句
@@ -221,7 +269,13 @@ impl<'a> Backend<'a> {
             .children
             .iter()
             .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
-        match annotation.and_then(|a| a.text.clone()).as_deref() {
+        let name = annotation.and_then(|a| a.text.clone());
+        if let Some(name) = &name {
+            if self.union_types.contains(name) {
+                return "hi_int".to_string();
+            }
+        }
+        match name.as_deref() {
             Some("Integer") | Some("int") => "hi_int".to_string(),
             Some("Number") | Some("number") | Some("Decimal") | Some("decimal") => {
                 "hi_float".to_string()
@@ -243,7 +297,13 @@ impl<'a> Backend<'a> {
         let annotation = node.children.iter().rev().find(|c| {
             matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable)
         });
-        match annotation.and_then(|a| a.text.clone()).as_deref() {
+        let name = annotation.and_then(|a| a.text.clone());
+        if let Some(name) = &name {
+            if self.union_types.contains(name) {
+                return "hi_int".to_string();
+            }
+        }
+        match name.as_deref() {
             Some("Integer") | Some("int") => "hi_int".to_string(),
             Some("Number") | Some("number") => "hi_float".to_string(),
             Some("Boolean") | Some("bool") => "int".to_string(),
@@ -278,6 +338,7 @@ impl<'a> Backend<'a> {
             NodeKind::If => self.emit_if(node),
             NodeKind::While => self.emit_while(node),
             NodeKind::For => self.emit_for(node),
+            NodeKind::Switch => self.emit_switch(node),
             NodeKind::Block => {
                 self.line("{".to_string());
                 self.indent += 1;
@@ -336,6 +397,9 @@ impl<'a> Backend<'a> {
             }
             NodeKind::Name => {
                 let name = node.text.clone().unwrap_or_default();
+                if self.variants.contains(&name) {
+                    return "hi_int".to_string();
+                }
                 if self.floats.contains(&name) {
                     "hi_float".to_string()
                 } else if self.strings.contains(&name) {
@@ -394,6 +458,9 @@ impl<'a> Backend<'a> {
                 if name == "Integer.parse" || name == "Integer.tryParse" {
                     return "hi_int".to_string();
                 }
+                if let Some(ret) = self.fn_returns.get(&name) {
+                    return ret.clone();
+                }
                 "hi_int".to_string()
             }
             _ => "hi_int".to_string(),
@@ -443,6 +510,87 @@ impl<'a> Backend<'a> {
         self.indent -= 1;
         self.line("}".to_string());
         Ok(())
+    }
+
+    fn emit_switch(&mut self, node: &Node) -> Result<(), String> {
+        self.emit_switch_with(node, |backend, arm| backend.emit_stmt(arm))
+    }
+
+    fn emit_switch_with(
+        &mut self,
+        node: &Node,
+        mut branch: impl FnMut(&mut Self, &Node) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let subject = node
+            .children
+            .first()
+            .ok_or_else(|| "switch 缺少被匹配值".to_string())?;
+        let value = self.emit_expr(subject)?;
+        let holder = self.fresh();
+        self.declare_int(&holder);
+        self.line(format!("hi_int {holder} = {value};"));
+        let body = node
+            .children
+            .iter()
+            .find(|c| c.kind == NodeKind::Block)
+            .ok_or_else(|| "switch 缺少分支".to_string())?;
+        let mut first = true;
+        for arm in &body.children {
+            if arm.kind != NodeKind::Binary || arm.children.len() < 2 {
+                continue;
+            }
+            let pattern = &arm.children[0];
+            let test = self.pattern_test(pattern, &holder)?;
+            match test {
+                Some(condition) => {
+                    if first {
+                        self.line(format!("if ({condition}) {{"));
+                        first = false;
+                    } else {
+                        self.line(format!("}} else if ({condition}) {{"));
+                    }
+                }
+                None => {
+                    if first {
+                        self.line("{".to_string());
+                        first = false;
+                    } else {
+                        self.line("} else {".to_string());
+                    }
+                }
+            }
+            self.indent += 1;
+            branch(self, &arm.children[1])?;
+            self.indent -= 1;
+        }
+        if !first {
+            self.line("}".to_string());
+        }
+        Ok(())
+    }
+
+    /// 分支模式 → C 条件；返回 None 表示通配符。
+    fn pattern_test(&mut self, pattern: &Node, holder: &str) -> Result<Option<String>, String> {
+        match pattern.kind {
+            NodeKind::Wildcard => Ok(None),
+            NodeKind::Pattern => match pattern.children.first() {
+                Some(inner) => self.pattern_test(inner, holder),
+                None => Ok(None),
+            },
+            NodeKind::Name => {
+                let name = pattern.text.clone().unwrap_or_default();
+                if self.variants.contains(&name) {
+                    Ok(Some(format!("{holder} == {name}")))
+                } else {
+                    Err(format!("C 后端暂不支持 switch 绑定模式（{name}）"))
+                }
+            }
+            NodeKind::Literal => {
+                let value = self.emit_literal(pattern)?;
+                Ok(Some(format!("{holder} == {value}")))
+            }
+            other => Err(format!("C 后端暂不支持该模式 {}", other.as_str())),
+        }
     }
 
     fn emit_for(&mut self, node: &Node) -> Result<(), String> {
@@ -498,6 +646,9 @@ impl<'a> Backend<'a> {
             NodeKind::Literal => self.emit_literal(node),
             NodeKind::Name => {
                 let name = node.text.clone().unwrap_or_default();
+                if self.variants.contains(&name) {
+                    return Ok(name);
+                }
                 if name == "true" {
                     return Ok("1".into());
                 }
@@ -506,6 +657,9 @@ impl<'a> Backend<'a> {
                 }
                 if name == "null" {
                     return Err("C 后端不支持 null".into());
+                }
+                if self.variants.contains(&name) {
+                    return Ok(name);
                 }
                 Ok(name)
             }

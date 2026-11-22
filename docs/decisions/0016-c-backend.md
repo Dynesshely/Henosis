@@ -36,7 +36,8 @@
 | 函数 / 递归 / `return` | 做 |
 | `print` / `write` | 做 |
 | 字符串插值 | 做（转成多次输出） |
-| `record` / `class` / `switch` / `Result` / lambda | 不做（解释器有，后端遇到直接报错） |
+| `switch` + union 变体 | 做（变体编译为整数枚举） |
+| `record` / `class` / `List` / `Result` / lambda / 字符串插值 | 不做（后端遇到直接报错） |
 
 **遇到不支持的构造必须报错退出，不得生成错误的 C。**
 
@@ -55,8 +56,8 @@
 
 | 项 | 结果 |
 |---|---|
-| 可编译用例 | 4 / 20（hello、fib、sum、countdown） |
-| 输出一致性 | **4 / 4 逐字节一致** |
+| 可编译用例 | 5 / 20（hello、fib、sum、countdown、switch） |
+| 输出一致性 | **5 / 5 逐字节一致** |
 | 编译耗时 | 单文件 < 1s（clang -O2） |
 
 两个测试守住这条线：`compiled_output_matches_interpreter`（一致性）与 `cbackend_coverage_baseline`（覆盖率不得下降）。
