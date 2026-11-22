@@ -1,9 +1,14 @@
-// forpart 语法糖
+// intent: forparts 语法糖 —— 把一次遍历切成 N 段，每段独立跑一遍循环体
+// shows: for i, x in E with N parts / 空槽列表
+// compare: 同功能的 Python 需要 enumerate + 手动切片
+// open: 分段之间是否真正并行由运行时决定；空槽的默认值未定
 
 let arr = [1, 2, 3, 4, 5, 6, 7, 8, 9]
 let sum = [ , , ]
 
-for i in arr with 3 parts
-    sum[i] += arr[i]
+// i 是分区序号，x 是当前元素：三段分别是 (1,2,3) (4,5,6) (7,8,9)
+for i, x in arr with 3 parts {
+    sum[i] += x
+}
 
 print(sum)                              // [6, 15, 24]
