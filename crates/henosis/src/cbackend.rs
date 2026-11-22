@@ -958,6 +958,19 @@ impl<'a> Backend<'a> {
                 // 方法调用：按 (类名, 方法名) 查返回类型
                 if let Some(callee) = node.children.first() {
                     if callee.kind == NodeKind::Member {
+                        let builtin = callee
+                            .text
+                            .clone()
+                            .unwrap_or_default()
+                            .trim_start_matches("?.")
+                            .trim_start_matches('.')
+                            .to_string();
+                        match builtin.as_str() {
+                            "sorted" => return "hi_ilist".to_string(),
+                            "join" | "to" => return "const char*".to_string(),
+                            "sum" => return "hi_int".to_string(),
+                            _ => {}
+                        }
                         let method = callee
                             .text
                             .clone()
@@ -1461,10 +1474,11 @@ impl<'a> Backend<'a> {
             let Some(receiver) = callee.children.first() else {
                 return Err("成员调用缺少接收者".into());
             };
-            if receiver.kind != NodeKind::Name {
-                return Err("C 后端只支持对变量调用方法".into());
-            }
-            let base = receiver.text.clone().unwrap_or_default();
+            let base = if receiver.kind == NodeKind::Name {
+                receiver.text.clone().unwrap_or_default()
+            } else {
+                String::new()
+            };
             // record 上的 extend 方法
             if let Some(record) = self.record_vars.get(&base).cloned() {
                 if let Some(methods) = self.extend_methods.get(&record) {
@@ -1487,6 +1501,63 @@ impl<'a> Backend<'a> {
                         ));
                     }
                 }
+            }
+            // 按接收者类型分派内建方法
+            // 字符串的 to(.upper / .lower)：参数是枚举文字，不能当表达式求值
+            if method == "to" {
+                let value = self.emit_expr(receiver)?;
+                let label = node
+                    .children
+                    .iter()
+                    .skip(1)
+                    .filter(|c| c.kind == NodeKind::Param)
+                    .filter_map(|p| p.children.first())
+                    .filter_map(|e| e.text.clone())
+                    .next()
+                    .unwrap_or_default();
+                let label = label.trim_start_matches('.').trim_start_matches('?').to_string();
+                return match label.as_str() {
+                    "upper" => Ok(format!("hi_str_upper({value})")),
+                    "lower" => Ok(format!("hi_str_lower({value})")),
+                    other => Err(format!("C 后端不支持的 to(.{other})")),
+                };
+            }
+            let receiver_ty = self.expr_ctype(receiver);
+            let mut args: Vec<String> = Vec::new();
+            let mut arg_texts: Vec<String> = Vec::new();
+            for param in node.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
+                match param.children.first() {
+                    Some(expr) => {
+                        let label = expr.text.clone().unwrap_or_default();
+                        arg_texts.push(
+                            label.trim_start_matches('.').trim_start_matches('?').to_string(),
+                        );
+                        args.push(self.emit_expr(expr)?);
+                    }
+                    None => {
+                        args.push("0".to_string());
+                        arg_texts.push(String::new());
+                    }
+                }
+            }
+            if receiver_ty == "hi_ilist" {
+                let value = self.emit_expr(receiver)?;
+                let rendered = match method {
+                    "sum" => format!("hi_list_sum_fields({value}.len, {value}.items)"),
+                    "sorted" => format!("hi_list_sorted_fields({value}.len, {value}.items)"),
+                    "join" => format!(
+                        "hi_list_join_fields({value}.len, {value}.items, {})",
+                        args.first().cloned().unwrap_or_else(|| "\", \"".to_string())
+                    ),
+                    other => return Err(format!("C 后端不支持的列表方法 {other}")),
+                };
+                return Ok(rendered);
+            }
+            if receiver_ty == "const char*" {
+                // split 产生的是字符串列表，而当前 hi_ilist 只承载整数
+                return Err(format!(
+                    "C 后端暂不支持字符串方法 {method}（字符串列表需要独立的列表类型）"
+                ));
             }
             let Some(class) = self.class_vars.get(&base).cloned() else {
                 // 不是类实例：按 Type.member 交给静态方法处理

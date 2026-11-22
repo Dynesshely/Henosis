@@ -152,3 +152,103 @@ void hi_print_result_fields(int is_err, hi_int value, const char *error) {
     result.error = error;
     hi_print_result(result);
 }
+
+/* ---- 列表与字符串的内建方法（供两个后端共用） ----
+ * 结构体按值传参会踩平台 ABI，这里统一用 (len, items) 标量形式。 */
+
+static int hi_cmp_int(const void *a, const void *b) {
+    hi_int left = *(const hi_int *)a;
+    hi_int right = *(const hi_int *)b;
+    if (left < right) return -1;
+    if (left > right) return 1;
+    return 0;
+}
+
+hi_ilist hi_list_sorted_fields(hi_int len, hi_int *items) {
+    hi_int *copy = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    for (hi_int i = 0; i < len; i++) copy[i] = items[i];
+    qsort(copy, (size_t)len, sizeof(hi_int), hi_cmp_int);
+    hi_ilist out;
+    out.len = len;
+    out.items = copy;
+    return out;
+}
+
+hi_int hi_list_sum_fields(hi_int len, hi_int *items) {
+    hi_int total = 0;
+    for (hi_int i = 0; i < len; i++) total += items[i];
+    return total;
+}
+
+char *hi_list_join_fields(hi_int len, hi_int *items, const char *sep) {
+    char *slot = hi_fmt_begin();
+    for (hi_int i = 0; i < len; i++) {
+        if (i > 0) hi_fmt_str(slot, sep);
+        char buffer[32];
+        snprintf(buffer, sizeof buffer, "%lld", (long long)items[i]);
+        hi_fmt_str(slot, buffer);
+    }
+    return slot;
+}
+
+char *hi_str_upper(const char *text) {
+    char *slot = hi_fmt_begin();
+    size_t index = 0;
+    for (; text[index] && index + 1 < HI_FMT_CAP; index++) {
+        char c = text[index];
+        slot[index] = (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
+    }
+    slot[index] = '\0';
+    return slot;
+}
+
+char *hi_str_lower(const char *text) {
+    char *slot = hi_fmt_begin();
+    size_t index = 0;
+    for (; text[index] && index + 1 < HI_FMT_CAP; index++) {
+        char c = text[index];
+        slot[index] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    slot[index] = '\0';
+    return slot;
+}
+
+hi_ilist hi_str_split(const char *text, const char *sep) {
+    hi_int capacity = 8;
+    hi_int count = 0;
+    hi_int *items = (hi_int *)malloc(sizeof(hi_int) * (size_t)capacity);
+    size_t sep_len = strlen(sep);
+    if (sep_len == 0) {
+        hi_ilist out;
+        out.len = 0;
+        out.items = items;
+        return out;
+    }
+    const char *cursor = text;
+    const char *next;
+    while ((next = strstr(cursor, sep)) != NULL) {
+        size_t len = (size_t)(next - cursor);
+        char *piece = (char *)malloc(len + 1);
+        memcpy(piece, cursor, len);
+        piece[len] = '\0';
+        if (count == capacity) {
+            capacity *= 2;
+            items = (hi_int *)realloc(items, sizeof(hi_int) * (size_t)capacity);
+        }
+        items[count++] = (hi_int)(size_t)piece;
+        cursor = next + sep_len;
+    }
+    size_t len = strlen(cursor);
+    char *piece = (char *)malloc(len + 1);
+    memcpy(piece, cursor, len);
+    piece[len] = '\0';
+    if (count == capacity) {
+        capacity += 1;
+        items = (hi_int *)realloc(items, sizeof(hi_int) * (size_t)capacity);
+    }
+    items[count++] = (hi_int)(size_t)piece;
+    hi_ilist out;
+    out.len = count;
+    out.items = items;
+    return out;
+}
