@@ -41,7 +41,26 @@ henosis format --write <path...>    # 就地格式化
 | M2d | 字段 / 形参节点类型化（兜底 72 → 46） | ✅ 完成 |
 | M2e | `for` 头解析（链式子句、绑定模式、区间、`for(x)` 标记） | ✅ 完成（for_opaque = 0） |
 | M2f | 剩余语句形式：`with` / `expect` / `override` / `on fail` / `view` 体 / `quote` / `@path` | ✅ 完成（兜底全为 0） |
-| M3 | 无损 CST（trivia 挂回），format 改从树输出 | 待开始 |
+| M3a | 类型表达式结构化（泛型 / 可空 / 修饰器 / 联合） | ✅ 完成 |
+| M3b | 无损 CST（trivia 挂回），format 改从树输出 | 待开始 |
+
+## M3a 结论
+
+类型注解从"原文区间"变成结构：
+
+```
+Type            text = 基础名（List / db.Row / Integer），children = 类型实参
+TypeNullable    children = [内层类型]        —— 对应 Integer?
+DecoratedType   children = [类型, Decorator…] —— 对应 int with 32b, unsigned
+UnionType       children = [成员类型…]        —— 对应 type Action = A | B | C
+Decorator       text = 修饰器名
+```
+
+接线位置：字段类型、形参类型、`fn` 返回类型、`let|var|const` 的类型注解、`type` 别名。
+
+### 踩到的坑
+
+解析字段类型时漏了消费冒号，`parse_type` 看到 `:` 直接失败并走了原文回退，结果是 `Type` 节点的文本变成 `:   Integer` 这种带冒号的形式。**兜底路径掩盖了错误**——计数器只统计表达式回退，不统计"类型解析失败后回退"，所以三项依然全 0。需要给类型解析也加一个失败计数。
 
 ## M2f 结论
 
