@@ -29,5 +29,15 @@
 | [decisions/0002](decisions/0002-tech-stack.md) | 技术栈与工程边界 |
 | [decisions/0003](decisions/0003-core-model.md) | 核心模型 |
 | [decisions/0004](decisions/0004-syntax-baseline.md) | 语法基线 |
+| [decisions/0006](decisions/0006-interpreter-plan.md) | 解释器计划与求值模型 |
+| [decisions/0007](decisions/0007-lossless-cst.md) | 无损 CST |
+| [decisions/0008](decisions/0008-module-resolution.md) | 模块解析规则 |
+| [decisions/0009](decisions/0009-stdlib-implementation.md) | 标准库落地进度 |
+| [decisions/0010](decisions/0010-regex-and-json.md) | 正则与 JSON |
+| [decisions/0011](decisions/0011-datetime-as-record.md) | DateTime 的表示 |
+| [decisions/0012](decisions/0012-stdlib-std-layer.md) | std 层落地 |
+| [decisions/0013](decisions/0013-network.md) | 网络层取舍 |
+| [decisions/0014](decisions/0014-raw-strings.md) | 原始字符串语法 |
+| [decisions/0015](decisions/0015-log.md) | 日志模块 |
 | [decisions/0005](decisions/0005-frontend-plan.md) | 前端计划与里程碑结论 |
 | [examples/README.md](../examples/README.md) | 示例目录约定 |

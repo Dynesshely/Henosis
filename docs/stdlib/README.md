@@ -53,7 +53,7 @@
 |---|---|---|
 | [integer](core/integer.md) | core | ✅ `Integer.parse` / `tryParse` |
 | [text](core/text.md) | core | ✅ 14 个方法 |
-| [list](core/list.md) | core | ✅ 15 个方法 |
+| [list](core/list.md) | core | ✅ 17 个方法 + `.length` |
 | [map](core/map.md) | core | ✅ 字面量与 6 个方法 |
 | [iter](core/iter.md) | core | ✅ 惰性步骤链，见 0017 |
 | [math](core/math.md) | core | ✅ `abs` / `round` / `floor` / `ceil` / `max` / `min` / `pow` |

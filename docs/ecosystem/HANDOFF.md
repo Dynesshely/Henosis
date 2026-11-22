@@ -8,7 +8,7 @@
 
 - 语言仓库（只读参考）：<https://github.com/Dynesshely/Henosis>
 - 本机克隆：`Henosis`
-- 建议的扩展仓库：`Dynesshely/vscode-henosis`（独立仓库，不要往语言仓库里加代码）
+- 本仓库内已有骨架：`editors/vscode/`（`src/client.ts`、`syntaxes/henosis.tmLanguage.json`、`dist/*.vsix`）；独立仓库 `Dynesshely/vscode-henosis` 作为正式发布位置
 
 ## 先读这四份（按顺序）
 
@@ -32,7 +32,7 @@
 
 **阶段一不写任何 LSP 代码。**
 
-## 阶段二（等服务端）
+## 阶段二（服务端已就绪）
 
 `henosis lsp --stdio` **已可用**（诊断 / 语义高亮 / 格式化 / 补全 / 悬停 / 跳转 / 折叠 / 修复）。接入方式：
 
@@ -52,7 +52,9 @@
 | 类型简写 | `Integer`/`int`、`Number`/`number`、`String`/`string`、`Boolean`/`bool`、`Decimal`/`decimal` |
 | 运算符（易错） | `|>` `??` `?.` `=>` `->` `**` `..` `...` `+=` |
 | 特殊语法 | 前导点隐式成员 `.to(.upper)`、修饰器 `int with 32b`、扁平循环 `for x in A for y in B { }`、分区 `for i, x in arr with 3 parts`、空槽列表 `[ , , ]` |
-| 完整语法 | [`../decisions/0004-syntax-baseline.md`](../decisions/0004-syntax-baseline.md)（唯一事实源） |
+| 原始字符串 | `r"..."` / `r#"..."#`，用于 JSON 与正则（见 [0014](../decisions/0014-raw-strings.md)） |
+| 模块 | `namespace a.b.c`（由文件结构决定）、`using a.b.c`、`import a.b.c as x show/hide`（见 [0021](../decisions/0021-module-system.md)） |
+| 完整语法 | [`../decisions/0004-syntax-baseline.md`](../decisions/0004-syntax-baseline.md)（唯一事实源），另见 [roadmap](../roadmap.md) |
 
 ## 怎么验证
 

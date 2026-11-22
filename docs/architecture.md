@@ -22,7 +22,7 @@
 | 语法设计 | 基线已定（`0004`），开放项见 `open-questions.md` |
 | 示例 corpus | 47 个 `.henosis`：17 basic / 3 scenarios / 2 demos / **22 runnable** / 1 network / 2 modules |
 | 词法器 | ✅ 无损词法，含反引号、kebab、原始字符串、最长匹配 |
-| 解析器 | ✅ 语句 + 表达式（Pratt），五项兜底计数全为 0 |
+| 解析器 | ✅ 语句 + 表达式（Pratt），四项兜底计数全为 0 |
 | 格式化器 | ✅ 行级三遍对齐，幂等 |
 | 语义层 | ✅ 符号收集、名字解析、实参数目、成员访问、`?` 传播、命名空间校验 |
 | 解释器 | ✅ **22 / 22 可运行用例**，语义权威（[0006](decisions/0006-interpreter-plan.md)） |
@@ -38,7 +38,7 @@
 Cargo.toml               workspace
 crates/henosis/          单 crate：前端 + 解释器 + 双后端 + LSP
   src/lexer.rs           词法：无损 token 流
-  src/parser.rs          解析：Node 树 + 三项兜底计数
+  src/parser.rs          解析：Node 树 + 四项兜底计数
   src/fmt.rs             格式化：声明组 / 字段组 / 注释列
   src/symbols.rs         符号收集与名字解析
   src/cst.rs             无损 CST（含 trivia，往返可验证）
@@ -94,7 +94,8 @@ scripts/cargo.ps1        构建封装（本机 MSVC 环境适配）
 | `henosis resolve <文件>` | 名字解析结果与新统计 |
 | `henosis check <文件>` | 检查（实参数目、成员访问、`?` 传播） |
 | `henosis cst <文件>` | 打印无损 CST |
-| `henosis stats <路径>` | 汇总五项兜底、解析计数与错误数 |
+| `henosis modules <文件>` | 打印模块依赖图与命名空间 |
+| `henosis stats <路径>` | 汇总四项兜底、解析计数与错误数 |
 | `henosis run <文件>` | 解释执行（支持多模块） |
 | `henosis build <文件> [--out <exe>]` | 编译为原生可执行（C 后端） |
 | `henosis build <文件> --emit-llvm <ll> --out <exe>` | 编译为原生可执行（LLVM 后端） |
@@ -123,11 +124,10 @@ scripts/cargo.ps1        构建封装（本机 MSVC 环境适配）
 验收由 `tests/cbackend.rs` 与 `tests/llvm.rs` 强制：编译产物输出必须与解释器逐字节相同，且覆盖率有基线守卫。
 
 ## 示例即规范
-## 示例即规范
 
 没有单独的语法规范文本。"是什么"由 corpus 表达，"为什么"由 ADR 记录。任何语法改动必须让 corpus 继续全绿。
 
-`crates/henosis/tests/corpus.rs` 的 10 条测试对应这一约定：文件存在、词法往返、格式化幂等、内容保持、corpus 即格式化结果、解析零诊断、解析有产出、三项兜底为 0。
+`crates/henosis/tests/corpus.rs` 的 **16 条测试**对应这一约定，覆盖：文件存在、词法往返、格式化幂等与稳定、内容保持、corpus 即格式化结果、解析零诊断、解析有产出、四项兜底为 0、类型/声明/`for` 头部全部解析、无重复定义、名字解析快照、CST 往返无损。
 
 工程方法（歧义消解、兜底计数、基线）见 [engineering-notes.md](engineering-notes.md)。
 
@@ -140,15 +140,32 @@ scripts/cargo.ps1        构建封装（本机 MSVC 环境适配）
 | [0003](decisions/0003-core-model.md) | 核心模型：继承/复制/命名/数值/字符串 |
 | [0004](decisions/0004-syntax-baseline.md) | 语法基线：类型、控制流、格式化规则 |
 | [0005](decisions/0005-frontend-plan.md) | 前端计划与各里程碑结论 |
+| [0006](decisions/0006-interpreter-plan.md) | 解释器计划与求值模型 |
+| [0007](decisions/0007-lossless-cst.md) | 无损 CST：不变量、字节偏移、重排缩进 |
+| [0008](decisions/0008-module-resolution.md) | 模块解析规则与限制 |
+| [0009](decisions/0009-stdlib-implementation.md) | 标准库落地进度 |
+| [0010](decisions/0010-regex-and-json.md) | 正则与 JSON 的落地与取舍 |
+| [0011](decisions/0011-datetime-as-record.md) | DateTime 的表示与理由 |
+| [0012](decisions/0012-stdlib-std-layer.md) | std 层落地 |
+| [0013](decisions/0013-network.md) | 网络层的取舍 |
+| [0014](decisions/0014-raw-strings.md) | 原始字符串语法 |
+| [0015](decisions/0015-log.md) | 日志模块 |
+| [0016](decisions/0016-c-backend.md) | C 后端：覆盖范围与验收 |
+| [0017](decisions/0017-lazy-iter.md) | 惰性迭代器：源 + 步骤链 |
+| [0018](decisions/0018-property-and-snapshot.md) | 属性测试与快照测试 |
+| [0019](decisions/0019-llvm-backend.md) | LLVM 后端：直接生成 IR 文本 |
+| [0020](decisions/0020-cross-file-compilation.md) | 跨文件编译：依赖图 + 拓扑序合并 |
+| [0021](decisions/0021-module-system.md) | 模块系统：命名空间绑定文件结构 |
 
 ## 已知限制
 
-- 字符串插值 `{expr}` 仍是 `Str` token 的一部分，未拆成片段。
-- 语法树**不含空白与注释**（不是无损 CST）；格式化因此按行而非按树。
-- 类型注解与 `switch` 模式保留为原文区间，未结构化。
+- 字符串插值 `{expr}` 在词法层属于 `Str` token，由使用者按 `{` 切分；没有独立的片段节点。
+- 语法树（`Node`）不含空白与注释；无损 CST 由 `src/cst.rs` 单独提供，格式化重排缩进时用 CST。
+- `switch` 模式已结构化为 `NodeKind::Pattern`，但部分修饰器组合仍退化为原文区间。
 - `x-1` 的延迟消歧只在词法层按"名称"处理，尚未实现真正的两遍消歧。
 - `->` 不是二元运算符（仅出现在类型位置与 `view` 的列声明里）。
-- 没有名字解析、类型检查、错误恢复策略（只有跳过与诊断）。
+- 类型检查目前只覆盖实参数目、成员访问与 `?` 传播；完整的类型系统尚未开始。
+- 错误恢复策略只有跳过节与诊断，没有自动修复。
 
 ## 构建与验证
 
