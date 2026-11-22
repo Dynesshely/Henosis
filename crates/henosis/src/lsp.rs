@@ -107,8 +107,8 @@ fn handle(
                                 ("full".into(), Json::Bool(true)),
                             ]),
                         ),
-                        ("hoverProvider".into(), Json::Bool(false)),
-                        ("definitionProvider".into(), Json::Bool(false)),
+                        ("hoverProvider".into(), Json::Bool(true)),
+                        ("definitionProvider".into(), Json::Bool(true)),
                     ]),
                 ),
                 (
@@ -192,6 +192,64 @@ fn handle(
                 .map(|n| Json::Num(n as f64))
                 .collect();
             vec![respond(id, Json::Obj(vec![("data".into(), Json::Arr(data))]))]
+        }
+        "textDocument/hover" => {
+            let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Null)] };
+            let position = params.get("position").cloned().unwrap_or(Json::Null);
+            let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Null)] };
+            let byte = position_to_byte(text, &position);
+            match word_at(text, byte) {
+                Some((start, end, word)) => match find_symbol(text, &word, start) {
+                    Some((kind, type_name, decl)) => {
+                        let mut value = format!("{kind} {word}");
+                        if let Some(ty) = type_name {
+                            value.push_str(&format!(": {ty}"));
+                        }
+                        let (line, character) = offset_position(text, start);
+                        let (end_line, end_character) = offset_position(text, end);
+                        vec![respond(
+                            id,
+                            Json::Obj(vec![
+                                (
+                                    "contents".into(),
+                                    Json::Obj(vec![
+                                        ("kind".into(), Json::Str("markdown".into())),
+                                        ("value".into(), Json::Str(format!("```henosis\n{value}\n```"))),
+                                    ]),
+                                ),
+                                (
+                                    "range".into(),
+                                    range_json(line, character, end_line, end_character),
+                                ),
+                            ]),
+                        )]
+                    }
+                    None => vec![respond(id, Json::Null)],
+                },
+                None => vec![respond(id, Json::Null)],
+            }
+        }
+        "textDocument/definition" => {
+            let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Null)] };
+            let position = params.get("position").cloned().unwrap_or(Json::Null);
+            let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Null)] };
+            let byte = position_to_byte(text, &position);
+            match word_at(text, byte) {
+                Some((start, _, word)) => match find_symbol(text, &word, start) {
+                    Some((_, _, decl)) => {
+                        let (line, character) = offset_position(text, decl);
+                        vec![respond(
+                            id,
+                            Json::Obj(vec![
+                                ("uri".into(), Json::Str(uri.clone())),
+                                ("range".into(), range_json(line, character, line, character + word.chars().count())),
+                            ]),
+                        )]
+                    }
+                    None => vec![respond(id, Json::Null)],
+                },
+                None => vec![respond(id, Json::Null)],
+            }
         }
         "textDocument/documentSymbol" => {
             let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Arr(Vec::new()))] };
@@ -324,6 +382,115 @@ fn offset_position(text: &str, byte: usize) -> (usize, usize) {
     (line, text[line_start..byte.min(text.len())].chars().count())
 }
 
+fn range_json(start_line: usize, start_char: usize, end_line: usize, end_char: usize) -> Json {
+    Json::Obj(vec![
+        (
+            "start".into(),
+            Json::Obj(vec![
+                ("line".into(), Json::Num(start_line as f64)),
+                ("character".into(), Json::Num(start_char as f64)),
+            ]),
+        ),
+        (
+            "end".into(),
+            Json::Obj(vec![
+                ("line".into(), Json::Num(end_line as f64)),
+                ("character".into(), Json::Num(end_char as f64)),
+            ]),
+        ),
+    ])
+}
+
+fn position_to_byte(text: &str, position: &Json) -> usize {
+    let line = position.get("line").and_then(|v| v.as_usize()).unwrap_or(0);
+    let character = position.get("character").and_then(|v| v.as_usize()).unwrap_or(0);
+    let mut byte = 0usize;
+    let mut current = 0usize;
+    for (index, ch) in text.char_indices() {
+        if current == line {
+            break;
+        }
+        if ch == '\n' {
+            current += 1;
+            byte = index + 1;
+        }
+    }
+    let mut units = 0usize;
+    let mut index = byte;
+    while index < text.len() && units < character {
+        let ch = text[index..].chars().next().unwrap();
+        units += ch.len_utf16();
+        index += ch.len_utf8();
+    }
+    index
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+fn word_at(text: &str, byte: usize) -> Option<(usize, usize, String)> {
+    let mut start = byte.min(text.len());
+    while start > 0 {
+        let prev = text[..start].chars().next_back()?;
+        if !is_word_char(prev) {
+            break;
+        }
+        start -= prev.len_utf8();
+    }
+    let mut end = byte.min(text.len());
+    while end < text.len() {
+        let next = text[end..].chars().next()?;
+        if !is_word_char(next) {
+            break;
+        }
+        end += next.len_utf8();
+    }
+    if start == end {
+        return None;
+    }
+    Some((start, end, text[start..end].to_string()))
+}
+
+fn find_symbol(text: &str, word: &str, at: usize) -> Option<(String, Option<String>, usize)> {
+    let parsed = parse(text);
+    let table = collect(&parsed.root);
+    let mut candidates: Vec<_> = table
+        .symbols
+        .iter()
+        .filter(|s| s.name == word)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by_key(|s| s.start);
+    let byte_of = |index: usize| parsed.tokens.get(index).map(|t| t.start).unwrap_or(0);
+    let chosen = candidates
+        .iter()
+        .filter(|s| byte_of(s.start) <= at)
+        .next_back()
+        .copied()
+        .unwrap_or(candidates[0]);
+    // 声明关键字本身不是标识符：跳到紧随其后的名字
+    let mut decl = byte_of(chosen.start);
+    if let Some(token) = parsed.tokens.get(chosen.start) {
+        let text_of = &text[token.start.min(text.len())..token.end.min(text.len())];
+        if matches!(
+            text_of,
+            "fn" | "function" | "record" | "class" | "interface" | "let" | "var" | "const"
+        ) {
+            if let Some(next) = parsed.tokens.get(chosen.start + 1) {
+                decl = next.start;
+            }
+        }
+    }
+    Some((
+        chosen.kind.to_string(),
+        chosen.type_name.clone(),
+        decl,
+    ))
+}
+
 fn document_symbols(text: &str) -> Vec<Json> {
     let parsed = parse(text);
     let mut out = Vec::new();
@@ -445,5 +612,33 @@ mod tests {
         let out = handle("textDocument/didOpen", &params, &mut docs, None);
         assert_eq!(out.len(), 1);
         assert!(out[0].contains("duplicate-definition"), "{}", out[0]);
+    }
+}
+
+#[cfg(test)]
+mod nav_tests {
+    use super::*;
+
+    #[test]
+    fn word_at_matches_kebab_names() {
+        let text = "let user-count = 1\n";
+        let (start, end, word) = word_at(text, 6).unwrap();
+        assert_eq!(word, "user-count");
+        assert_eq!(&text[start..end], "user-count");
+    }
+
+    #[test]
+    fn position_maps_to_byte() {
+        let text = "let a = 1\nlet b = 2\n";
+        let position = json::parse(r#"{"line":1,"character":4}"#).unwrap();
+        assert_eq!(position_to_byte(text, &position), 14);
+    }
+
+    #[test]
+    fn find_symbol_points_at_the_name() {
+        let text = "fn area() -> Integer => 1\nprint(area())\n";
+        let (kind, _, decl) = find_symbol(text, "area", text.len() - 3).unwrap();
+        assert_eq!(kind, "fn");
+        assert_eq!(&text[decl..decl + 4], "area");
     }
 }
