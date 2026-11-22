@@ -34,8 +34,20 @@ parse() 过滤掉了空白与注释，AST 里的 token 下标指向过滤后的�
 2. henosis format --stdin --reindent：按嵌套深度重排缩进（.foo() 与 |> 续行额外缩进一级；多行字符串内部不动）。
 3. cst::line_depths：给编辑器用的行级深度，后续语义高亮与折叠范围可以直接复用。
 
+## 后续：运算符空格归一
+
+`normalize_spacing` 按 token 重排水平空白：赋值与复合赋值、=> / -> / |> / ??、逗号、冒号、四则、== / !=、逻辑词两侧留空格；调用与成员保持紧贴。`<` `>` 与泛型同形，暂不处理。
+
+管线是 reindent 然后 normalize_spacing 然后 format_source（对齐）。三条 corpus 级断言：
+
+1. 全线幂等（再跑一次结果不变）
+2. 规范化后仍可解析（零诊断）
+3. **token 序列不变**（只改空白，不改内容）
+
+`henosis format --stdin --reindent` 与 LSP 的 formatting 都走这条管线。
+
 ## 仍未做
 
-- 运算符空格归一（a=1 变成 a = 1）：需要 token 级重打印，与对齐规则耦合，留待下一步。
-- 格式化器默认仍是行级对齐（--reindent 为 opt-in），因为把全部示例一次性重排会产生巨大 diff，需要单独一轮。
+- 命令行默认仍是行级对齐（--reindent 为 opt-in），避免一次性重排全部示例产生巨大 diff；编辑器侧已默认规范化。
+- `<` `>` 与泛型同形，暂不归一空格。
 - 语义高亮（semanticTokens）尚未接 CST。

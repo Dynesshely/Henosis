@@ -132,7 +132,10 @@ impl<'a> Builder<'a> {
 }
 
 fn is_trivia(token: &Token) -> bool {
-    matches!(token.kind, TokenKind::Whitespace | TokenKind::Comment)
+    matches!(
+        token.kind,
+        TokenKind::Whitespace | TokenKind::Comment | TokenKind::Newline
+    )
 }
 
 pub fn roundtrip_matches(src: &str, full: &[Token], cst: &CstNode) -> bool {

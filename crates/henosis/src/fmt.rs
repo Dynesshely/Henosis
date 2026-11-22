@@ -28,9 +28,12 @@ fn round4(n: usize) -> usize {
 
 /// 格式化整段源码。
 pub fn format_source(src: &str) -> String {
-    let mut lines: Vec<String> = src
-        .split('\n')
-        .map(|l| l.trim_end().to_string())
+    let raw: Vec<&str> = src.split('\n').collect();
+    let mask = string_mask_raw(&raw);
+    let mut lines: Vec<String> = raw
+        .iter()
+        .zip(mask.iter())
+        .map(|(line, inside)| if *inside { (*line).to_string() } else { line.trim_end().to_string() })
         .collect();
     // split 会在末尾多出一段空串（源码以换行结尾时）
     if lines.last().is_some_and(|l| l.is_empty()) {
@@ -69,6 +72,19 @@ fn normalize_blank_lines(lines: Vec<String>) -> Vec<String> {
         out.pop();
     }
     out
+}
+
+/// 标记位于多行字符串内部的物理行（避免改动其中的空白）。
+fn string_mask_raw(lines: &[&str]) -> Vec<bool> {
+    let mut mask = Vec::with_capacity(lines.len());
+    let mut inside = false;
+    for line in lines {
+        mask.push(inside);
+        if line.matches("\"\"\"").count() % 2 == 1 {
+            inside = !inside;
+        }
+    }
+    mask
 }
 
 /// 标记位于 `"""` 多行字符串内部的物理行。
@@ -440,7 +456,7 @@ pub fn reindent(src: &str) -> String {
             }
             continue;
         }
-        if trimmed.starts_with("\"\"\"") && trimmed.matches("\"\"\"").count() % 2 == 1 {
+        if trimmed.matches("\"\"\"").count() % 2 == 1 {
             inside_string = true;
         }
         let mut depth = depths.get(index).copied().unwrap_or(0);
@@ -450,4 +466,160 @@ pub fn reindent(src: &str) -> String {
         out.push(format!("{}{}", "    ".repeat(depth), trimmed));
     }
     out.join("\n")
+}
+
+/// 运算符空格归一：按 token 重排每行的水平空白。
+///
+/// 只处理无歧义的记号：赋值与复合赋值、=> / -> / |> / ??、逗号、冒号、四则、
+/// 比较（== !=）、逻辑词；`<` `>` 因与泛型同形，保持原样。
+pub fn normalize_spacing(src: &str) -> String {
+    use crate::lexer::{lex, TokenKind};
+
+    let tokens = lex(src).unwrap_or_default();
+    let mut out = String::with_capacity(src.len());
+    let mut pending_indent = String::new();
+    let mut pending_space = false;
+    let mut pending_newlines = 0usize;
+    let mut prev: Option<String> = None;
+
+    for token in &tokens {
+        let text = &src[token.start.min(src.len())..token.end.min(src.len())];
+        match token.kind {
+            TokenKind::Whitespace => {
+                let newlines = text.matches('\n').count();
+                if newlines > 0 {
+                    pending_newlines += newlines;
+                    pending_space = false;
+                    pending_indent = text.rsplit('\n').next().unwrap_or("").to_string();
+                } else if pending_newlines > 0 {
+                    pending_indent.push_str(text);
+                } else {
+                    pending_space = true;
+                }
+            }
+            TokenKind::Comment => {
+                for _ in 0..pending_newlines {
+                    out.push('\n');
+                }
+                if pending_newlines > 0 && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                if out.is_empty() || out.ends_with('\n') {
+                    let indent = pending_indent.clone();
+                    out.push_str(&indent);
+                }
+                if prev.is_some() && !out.ends_with(' ') && !out.ends_with('\n') {
+                    out.push(' ');
+                }
+                out.push_str(text.trim_end());
+                pending_newlines = 0;
+                pending_space = false;
+                prev = None;
+            }
+            TokenKind::Newline => {
+                pending_newlines += 1;
+                pending_indent.clear();
+                pending_space = false;
+            }
+            TokenKind::Eof => {}
+            _ => {
+                for _ in 0..pending_newlines {
+                    out.push('\n');
+                }
+                if pending_newlines > 0 {
+                    prev = None;
+                }
+                pending_newlines = 0;
+                if out.is_empty() || out.ends_with('\n') {
+                    let indent = pending_indent.clone();
+                    out.push_str(&indent);
+                }
+                let space = needs_space(prev.as_deref(), text, pending_space);
+                if space && !out.ends_with(' ') && !out.ends_with('\n') {
+                    out.push(' ');
+                }
+                out.push_str(text);
+                pending_space = false;
+                prev = Some(text.to_string());
+            }
+        }
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn is_word_like(text: &str) -> bool {
+    text.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn is_operator(text: &str) -> bool {
+    matches!(
+        text,
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "=>" | "->" | "|>" | "??" | "+" | "-"
+            | "*" | "/" | "%" | "**" | "==" | "!=" | "and" | "or" | "is" | "not" | "by"
+    )
+}
+
+fn needs_space(prev: Option<&str>, current: &str, had_space: bool) -> bool {
+    let Some(prev) = prev else {
+        return false;
+    };
+    // 这些记号前不加空格
+    if matches!(current, "," | ")" | "]" | "}" | "." | "?." | ":" | "?") {
+        return false;
+    }
+    // 这些记号后不加空格
+    if matches!(prev, "(" | "[" | "." | "?.") {
+        return false;
+    }
+    // 调用与下标：name( / name[
+    if matches!(current, "(" | "[") && (is_word_like(prev) || matches!(prev, ")" | "]")) {
+        return false;
+    }
+    // 一元正负号与逻辑非：只在前一个记号是标点类运算符时紧贴，
+    // 否则 "is not" 会被粘成 "isnot"。
+    if matches!(current, "-" | "!" | "not")
+        && matches!(
+            prev,
+            "(" | "[" | "," | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "=>" | "->" | "|>" | "??"
+                | "+" | "-" | "*" | "/" | "%" | "**" | "==" | "!="
+        )
+    {
+        return false;
+    }
+    // 逗号后、冒号后
+    if matches!(prev, "," | ":") {
+        return true;
+    }
+    // 运算符两侧
+    if is_operator(prev) || is_operator(current) {
+        return true;
+    }
+    had_space
+}
+
+#[cfg(test)]
+mod spacing_tests {
+    use super::*;
+
+    #[test]
+    fn spaces_around_assignment_and_operators() {
+        assert_eq!(normalize_spacing("let a=1\n"), "let a = 1\n");
+        assert_eq!(normalize_spacing("let b=a+2*3\n"), "let b = a + 2 * 3\n");
+        assert_eq!(normalize_spacing("print(a,b)\n"), "print(a, b)\n");
+    }
+
+    #[test]
+    fn keeps_calls_and_members_tight() {
+        assert_eq!(normalize_spacing("print ( x )\n"), "print(x)\n");
+        assert_eq!(normalize_spacing("a . b\n"), "a.b\n");
+    }
+
+    #[test]
+    fn spacing_is_idempotent() {
+        let once = normalize_spacing("let a=1\nif a==1 {\n print(a)\n}\n");
+        assert_eq!(normalize_spacing(&once), once);
+    }
 }
