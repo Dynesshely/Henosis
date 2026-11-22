@@ -132,7 +132,7 @@ fn decl_expressions_all_parse() {
 ///
 /// 这个数字只应该下降：下降表示表达式覆盖率提升；上升说明新语法让更多语句退回
 /// "不透明区间"。兜底本身不报错，所以必须靠这个计数防止覆盖率悄悄退化。
-const EXPRSTMT_FALLBACK_BASELINE: usize = 9;
+const EXPRSTMT_FALLBACK_BASELINE: usize = 0;
 
 #[test]
 fn exprstmt_fallbacks_do_not_grow() {
