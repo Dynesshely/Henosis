@@ -42,8 +42,21 @@ impl Resolver {
             base.join(format!("{module}.henosis"))
         } else if let Some(rest) = module.strip_prefix('@') {
             self.lib_root.join(format!("{rest}.henosis"))
+        } else if module.contains('.') && !module.contains('/') {
+            // 点分模块名：与文件结构一一对应
+            let candidate = match path_from_namespace(module, &self.project_root) {
+                Some(path) => path,
+                None => return Err(format!("无效的模块名：{module}")),
+            };
+            if candidate.exists() {
+                return Ok(candidate);
+            }
+            return Err(format!(
+                "找不到模块 {module}（查找 {}）",
+                candidate.display()
+            ));
         } else {
-            return Err(format!("模块路径必须以 ./ ../ 或 @ 开头：{module}"));
+            return Err(format!("模块路径必须以 ./ ../ @ 开头，或点分模块名：{module}"));
         };
         if candidate.exists() {
             Ok(candidate)
@@ -57,7 +70,11 @@ impl Resolver {
 pub fn module_path_of(import: &Node) -> Option<String> {
     // 解析器已经把模块路径写在 text 上
     if let Some(text) = import.text.clone() {
-        if text.starts_with('@') || text.starts_with("./") || text.starts_with("../") {
+        if text.starts_with('@')
+            || text.starts_with("./")
+            || text.starts_with("../")
+            || is_dotted_module(&text)
+        {
             return Some(text);
         }
     }
@@ -72,6 +89,40 @@ pub fn module_path_of(import: &Node) -> Option<String> {
     } else {
         Some(head.to_string())
     }
+}
+
+/// 推断源码根：从文件所在目录向上，找到第一条使 namespace 能对上路径的目录。
+pub fn scan_root(hint: &Path, path: &Path) -> std::path::PathBuf {
+    let parsed = std::fs::read_to_string(path)
+        .ok()
+        .map(|src| crate::parser::parse(&src))
+        .and_then(|parsed| namespace_of(&parsed.root));
+    let Some(declared) = parsed else {
+        return hint.to_path_buf();
+    };
+    let depth = declared.split('.').count().saturating_sub(1);
+    let mut candidate = hint.to_path_buf();
+    for _ in 0..depth {
+        match candidate.parent() {
+            Some(parent) => candidate = parent.to_path_buf(),
+            None => break,
+        }
+    }
+    candidate
+}
+
+/// 点分模块名：每段是标识符，至少两段（单段歧义太大）。
+pub fn is_dotted_module(name: &str) -> bool {
+    if name.contains('/') || name.contains(' ') || name.contains('"') {
+        return false;
+    }
+    let segments: Vec<&str> = name.split('.').collect();
+    segments.len() >= 2
+        && segments.iter().all(|s| {
+            !s.is_empty()
+                && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
 }
 
 /// 收集顶层 import 的模块路径。
@@ -96,6 +147,35 @@ mod tests {
             imports_of(&parsed.root),
             vec!["@std/core/io".to_string(), "@std/web/http".to_string()]
         );
+    }
+
+    #[test]
+    fn namespace_matches_path() {
+        let root = Path::new("/src");
+        let cases = [
+            ("/src/demo/math.henosis", "demo.math"),
+            ("/src/app/models/user.henosis", "app.models.user"),
+            ("/src/main.henosis", "main"),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                namespace_from_path(Path::new(path), root).as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            path_from_namespace("demo.math", root).unwrap(),
+            Path::new("/src/demo/math.henosis")
+        );
+    }
+
+    #[test]
+    fn dotted_module_names_are_recognized() {
+        assert!(is_dotted_module("demo.math"));
+        assert!(is_dotted_module("app.models.user"));
+        assert!(!is_dotted_module("demo"));
+        assert!(!is_dotted_module("./demo.math"));
+        assert!(!is_dotted_module("demo/math"));
     }
 
     #[test]
@@ -179,7 +259,27 @@ mod tests {
 pub fn load_graph(entry: &Path) -> Result<Vec<(std::path::PathBuf, String)>, String> {
     let mut out: Vec<(std::path::PathBuf, String)> = Vec::new();
     let mut seen: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
+    let root = entry
+        .parent()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
     visit(entry, &mut out, &mut seen)?;
+    // 命名空间必须与文件结构一致（0021 的强制约束）
+    for (path, src) in &out {
+        let parsed = crate::parser::parse(src);
+        if let Some(declared) = namespace_of(&parsed.root) {
+            // 以入口目录为根，允许更上层的目录参与命名空间
+            let expected = namespace_from_path(path, &root);
+            if let Some(expected) = expected {
+                if declared != expected && !declared.ends_with(&format!(".{expected}")) {
+                    return Err(format!(
+                        "{} 声明了命名空间 {declared}，但按文件结构应为 {expected}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                }
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -204,6 +304,43 @@ fn visit(
     Ok(())
 }
 
+
+/// 由文件路径推导命名空间：相对源码根的目录层级，用点连接。
+///
+/// 例：root = `src`，文件 `src/app/models/user.henosis` → `app.models.user`。
+pub fn namespace_from_path(path: &Path, root: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    let without_ext = relative.with_extension("");
+    let mut segments: Vec<String> = Vec::new();
+    for component in without_ext.components() {
+        let text = component.as_os_str().to_string_lossy().to_string();
+        if text.is_empty() {
+            continue;
+        }
+        segments.push(text);
+    }
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join("."))
+    }
+}
+
+/// 点分模块名 → 相对源码根的路径。<root>/a/b/c.henosis
+pub fn path_from_namespace(name: &str, root: &Path) -> Option<std::path::PathBuf> {
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let mut path = root.to_path_buf();
+    for segment in name.split('.') {
+        if segment.is_empty() {
+            return None;
+        }
+        path.push(segment);
+    }
+    path.set_extension("henosis");
+    Some(path)
+}
 /// 模块的命名空间（文件级声明）。没有声明时为 None，表示全局命名空间。
 pub fn namespace_of(root: &Node) -> Option<String> {
     root.children

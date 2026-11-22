@@ -1,4 +1,4 @@
-// 一个被导入的模块：声明自己的命名空间，只导出函数
+// 命名空间由文件结构决定：examples/modules/demo/math.henosis → demo.math
 namespace demo.math
 
 fn add(a: Integer, b: Integer) -> Integer => a + b

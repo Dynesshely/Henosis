@@ -407,7 +407,11 @@ fn run_build(args: &[String]) -> ExitCode {
             .map(|(_, text)| text.clone())
             .collect::<Vec<_>>()
             .join("\n"),
-        _ => entry_src.clone(),
+        Ok(_) => entry_src.clone(),
+        Err(e) => {
+            eprintln!("模块加载失败: {e}");
+            return ExitCode::from(1);
+        }
     };
     // LLVM 路线：生成 .ll，再用 clang 链接运行时
     if let Some(llvm_path) = emit_llvm.clone() {
@@ -639,7 +643,10 @@ fn run_program(args: &[String]) -> ExitCode {
             .into_iter()
             .map(|(p, s)| (p.to_string_lossy().to_string(), s))
             .collect(),
-        Err(_) => vec![(path.clone(), src.clone())],
+        Err(e) => {
+            eprintln!("模块加载失败: {e}");
+            return ExitCode::from(1);
+        }
     };
     let result = if units.len() > 1 {
         henosis::eval::run_modules(&units)
