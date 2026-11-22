@@ -252,3 +252,17 @@ hi_ilist hi_str_split(const char *text, const char *sep) {
     out.items = items;
     return out;
 }
+
+/* ---- 定长空列表 [ ... n ] ----
+ * 长度在运行时才确定，因此不能用静态数组，只能分配一段零初始化内存。 */
+hi_int *hi_list_zeroed(hi_int len) {
+    if (len < 0) len = 0;
+    size_t bytes = sizeof(hi_int) * (size_t)(len > 0 ? len : 1);
+    hi_int *items = (hi_int *)calloc((size_t)(len > 0 ? len : 1), sizeof(hi_int));
+    if (!items) {
+        fputs("内存分配失败\n", stderr);
+        exit(1);
+    }
+    (void)bytes;
+    return items;
+}

@@ -1,0 +1,10 @@
+// intent: 定长空列表 [ ... n ] 与索引赋值
+// shows: [ ... n ] / xs[i] = v / 后置 when
+var n  = 5
+let xs = [ ... n ]
+for i in 0..n {
+    xs[i] = i * i
+}
+print(xs)
+print(xs.length)
+print("非负") when xs[0] == 0

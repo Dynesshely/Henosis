@@ -20,18 +20,18 @@
 | 层 | 状态 |
 |---|---|
 | 语法设计 | 基线已定（`0004`），开放项见 `open-questions.md` |
-| 示例 corpus | 47 个 `.henosis`：17 basic / 3 scenarios / 2 demos / **22 runnable** / 1 network / 2 modules |
+| 示例 corpus | 49 个 `.henosis`：17 basic / 4 scenarios / 2 demos / **23 runnable** / 1 network / 2 modules |
 | 词法器 | ✅ 无损词法，含反引号、kebab、原始字符串、最长匹配 |
 | 解析器 | ✅ 语句 + 表达式（Pratt），四项兜底计数全为 0 |
 | 格式化器 | ✅ 行级三遍对齐，幂等 |
 | 语义层 | ✅ 符号收集、名字解析、实参数目、成员访问、`?` 传播、命名空间校验 |
-| 解释器 | ✅ **22 / 22 可运行用例**，语义权威（[0006](decisions/0006-interpreter-plan.md)） |
-| C 后端 | ✅ **10 / 22**，输出与解释器逐字节一致（[0016](decisions/0016-c-backend.md)） |
-| LLVM 后端 | ✅ **10 / 22**，输出与解释器逐字节一致（[0019](decisions/0019-llvm-backend.md)） |
+| 解释器 | ✅ **23 / 23 可运行用例**，语义权威（[0006](decisions/0006-interpreter-plan.md)） |
+| C 后端 | ✅ **11 / 23**，输出与解释器逐字节一致（[0016](decisions/0016-c-backend.md)） |
+| LLVM 后端 | ✅ **11 / 23**，输出与解释器逐字节一致（[0019](decisions/0019-llvm-backend.md)） |
 | 标准库 | ✅ **14 个模块**全部落地（[stdlib/](stdlib/README.md)） |
 | LSP | ✅ 诊断 / 语义高亮 / 格式化 / 补全 / 悬停 / 跳转 / 折叠 / 修复 |
 | 模块系统 | ✅ 命名空间绑定文件结构，`import` / `using`（[0021](decisions/0021-module-system.md)） |
-| 测试 | **234 个**，源码约 1.77 万行 |
+| 测试 | **238 个**，源码约 1.8 万行 |
 ## 仓库结构
 
 ```
@@ -114,11 +114,11 @@ scripts/cargo.ps1        构建封装（本机 MSVC 环境适配）
 
 | 路径 | 定位 | 覆盖 |
 |---|---|---|
-| 解释器 | 语义定义 | 22 / 22 |
-| C 后端 | 证明「语义可移植」 | 10 / 22 |
-| LLVM 后端 | 优化路线 | 10 / 22 |
+| 解释器 | 语义定义 | 23 / 23 |
+| C 后端 | 证明「语义可移植」 | 11 / 23 |
+| LLVM 后端 | 优化路线 | 11 / 23 |
 
-两个原生后端覆盖**完全相同**的 10 个用例：hello、fib、sum、countdown、enumerate、records、switch、classes、result、interfaces。
+两个原生后端覆盖**完全相同的 11 个用例**：hello、fib、sum、countdown、enumerate、records、switch、classes、result、interfaces、fill。
 剩余缺口集中在 lambda / Map / 标准库——属于运行时特性而非语义核心。
 
 验收由 `tests/cbackend.rs` 与 `tests/llvm.rs` 强制：编译产物输出必须与解释器逐字节相同，且覆盖率有基线守卫。
