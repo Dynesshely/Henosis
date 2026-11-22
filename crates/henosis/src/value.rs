@@ -12,6 +12,7 @@ pub enum Value {
     List(Vec<Value>),
     Record { name: String, fields: Vec<(String, Value)> },
     Variant(String),
+    Closure(usize),
     Unit,
     Fn(String),
 }
@@ -61,6 +62,7 @@ impl fmt::Display for Value {
                 write!(f, " }}")
             }
             Value::Variant(name) => write!(f, "{name}"),
+            Value::Closure(_) => write!(f, "<lambda>"),
             Value::Unit => Ok(()),
             Value::Fn(name) => write!(f, "<fn {name}>"),
         }
