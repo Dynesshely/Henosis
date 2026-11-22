@@ -84,10 +84,6 @@ switch Integer.parse("42") {
 }
 ```
 
-## Working in this repository
-
-Multiple agent sessions share one working tree here. **Read [AGENTS.md](AGENTS.md) before committing** — it is mandatory: commit only your own changes, and verify with `git diff --cached --stat` that the stat matches what you actually did.
-
 ## How to contribute
 
 - **Read the decisions first.** Every syntax rule has an ADR in `docs/decisions/` explaining why it exists; proposals without that context are hard to evaluate.
