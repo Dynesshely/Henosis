@@ -1373,6 +1373,25 @@ impl<'a> Interp<'a> {
                     None => return Ok(None),
                 }
             }
+            "Net.get" => {
+                let second = args.get(1).cloned().unwrap_or(Value::Unit);
+                crate::net::get(&first, &second)
+            }
+            "Net.post" => {
+                let second = args.get(1).cloned().unwrap_or(Value::Unit);
+                let third = args.get(2).cloned().unwrap_or(Value::Unit);
+                crate::net::post(&first, &second, &third)
+            }
+            "Net.put" => {
+                let second = args.get(1).cloned().unwrap_or(Value::Unit);
+                let third = args.get(2).cloned().unwrap_or(Value::Unit);
+                crate::net::put(&first, &second, &third)
+            }
+            "Net.delete" => {
+                let second = args.get(1).cloned().unwrap_or(Value::Unit);
+                crate::net::delete(&first, &second)
+            }
+            "Net.urlEncode" => crate::net::url_encode(&first),
             "Fs.read" => crate::fs::read(&first),
             "Fs.write" => {
                 let second = args.get(1).cloned().unwrap_or(Value::Null);
@@ -1525,6 +1544,10 @@ impl<'a> Interp<'a> {
         self.regexes.get(index)
     }
 
+    fn is_response(value: &Value) -> bool {
+        matches!(value, Value::Record { name, .. } if name == "HttpResponse")
+    }
+
     fn is_datetime(value: &Value) -> bool {
         matches!(value, Value::Record { name, .. } if name == "DateTime")
     }
@@ -1631,6 +1654,15 @@ impl<'a> Interp<'a> {
         start: usize,
     ) -> R<Option<Value>> {
         let bad = |interp: &Interp, msg: &str| interp.err(start, msg.to_string());
+        if Self::is_response(receiver) {
+            if name == "isOk" {
+                let status = match Self::field(receiver, "status") {
+                    Value::Int(v) => v,
+                    _ => 0,
+                };
+                return Ok(Some(Value::Bool(status >= 200 && status < 300)));
+            }
+        }
         if Self::is_datetime(receiver) {
             if let Some(value) = self.call_datetime(receiver, name, args, start)? {
                 return Ok(Some(value));

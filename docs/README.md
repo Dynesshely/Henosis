@@ -4,6 +4,7 @@
 |---|---|
 | [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
+| [0013-network.md](decisions/0013-network.md) | 网络层的取舍 |
 | [0012-stdlib-std-layer.md](decisions/0012-stdlib-std-layer.md) | std 层落地 |
 | [0011-datetime-as-record.md](decisions/0011-datetime-as-record.md) | DateTime 的表示与理由 |
 | [0010-regex-and-json.md](decisions/0010-regex-and-json.md) | 正则与 JSON 的落地与取舍 |

@@ -13,6 +13,7 @@ pub mod json;
 pub mod lsp;
 pub mod lint;
 pub mod modules;
+pub mod net;
 pub mod process;
 pub mod semantic;
 pub mod time;
