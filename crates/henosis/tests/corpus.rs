@@ -132,7 +132,7 @@ fn decl_expressions_all_parse() {
 ///
 /// 这个数字只应该下降：下降表示表达式覆盖率提升；上升说明新语法让更多语句退回
 /// "不透明区间"。兜底本身不报错，所以必须靠这个计数防止覆盖率悄悄退化。
-const EXPRSTMT_FALLBACK_BASELINE: usize = 46;
+const EXPRSTMT_FALLBACK_BASELINE: usize = 9;
 
 #[test]
 fn exprstmt_fallbacks_do_not_grow() {
@@ -148,4 +148,17 @@ fn exprstmt_fallbacks_do_not_grow() {
         EXPRSTMT_FALLBACK_BASELINE,
         total
     );
+}
+
+#[test]
+fn for_headers_all_parse() {
+    let mut bad = Vec::new();
+    for file in corpus() {
+        let src = fs::read_to_string(&file).unwrap();
+        let result = henosis::parser::parse(&src);
+        if result.stats.for_opaque > 0 {
+            bad.push((file, result.stats.for_opaque));
+        }
+    }
+    assert!(bad.is_empty(), "for 头未能解析: {bad:#?}");
 }

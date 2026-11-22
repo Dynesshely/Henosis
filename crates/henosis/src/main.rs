@@ -136,6 +136,9 @@ fn run_parse(args: &[String]) -> ExitCode {
     };
     let result = henosis::parser::parse(&src);
     print_node(&result.root, &result.tokens, &src, 0);
+    if args.iter().any(|a| a == "--fallbacks") {
+        report_fallbacks(&result.root, &result.tokens, &src);
+    }
     for diag in &result.diags {
         epilogue_warn(&format!(
             "{}..{} 解析错误: {}",
@@ -143,13 +146,26 @@ fn run_parse(args: &[String]) -> ExitCode {
         ));
     }
     eprintln!(
-        "stats: decl_fallback={} exprstmt_fallback={}",
-        result.stats.decl_fallback, result.stats.exprstmt_fallback
+        "stats: decl_fallback={} exprstmt_fallback={} for_opaque={}",
+        result.stats.decl_fallback, result.stats.exprstmt_fallback, result.stats.for_opaque
     );
     if result.diags.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
+    }
+}
+
+fn report_fallbacks(node: &henosis::parser::Node, tokens: &[henosis::lexer::Token], src: &str) {
+    use henosis::parser::NodeKind;
+    if node.kind == NodeKind::ExprStmt && node.children.is_empty() {
+        let byte = tokens.get(node.start).map(|t| t.start).unwrap_or(0);
+        let line = src[..byte].matches('\n').count() + 1;
+        let text: String = src[byte..].lines().next().unwrap_or("").trim().chars().take(50).collect();
+        eprintln!("fallback line {line}: {text}");
+    }
+    for child in &node.children {
+        report_fallbacks(child, tokens, src);
     }
 }
 
