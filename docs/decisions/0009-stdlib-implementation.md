@@ -14,6 +14,7 @@
 | list | map / filter / fold / sorted / distinct / join / sum / product / min / max / mean / get / slice / concat / contains | 立即求值 |
 | text | count / to / trim / split / replace / startsWith / endsWith / contains / indexOf / grapheme / slice / padStart / padEnd | grapheme 仍是 char 近似 |
 | integer | Integer.parse / tryParse、Number.parse / tryParse | 返回 Result / 可空 |
+| iter | `iter` / `map` / `filter` / `take` / `takeWhile` / `drop` / `chunk` / `to(.list)` / `Iter.repeat` | 惰性，见 0017 |
 | map | 字面量、get / keys / values / contains / isEmpty / .length | 键按相等比较 |
 | math | Math.abs / round / floor / ceil / max / min / pow | 纯函数，无上下文 |
 

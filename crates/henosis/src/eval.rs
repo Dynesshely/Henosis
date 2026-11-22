@@ -20,6 +20,7 @@ enum Flow {
     Continue,
 }
 
+#[derive(Clone)]
 struct ClosureDef {
     params: Vec<String>,
     body: Node,
@@ -40,6 +41,7 @@ pub struct Interp<'a> {
     variants: std::collections::HashSet<String>,
     closures: Vec<ClosureDef>,
     regexes: Vec<regex::Regex>,
+    iters: Vec<crate::iter::Iter>,
     classes: HashMap<String, HashMap<String, Node>>,
     /// 接口的默认方法
     interfaces: HashMap<String, HashMap<String, Node>>,
@@ -200,6 +202,7 @@ impl<'a> Interp<'a> {
             variants: std::collections::HashSet::new(),
             closures: Vec::new(),
         regexes: Vec::new(),
+        iters: Vec::new(),
             classes: HashMap::new(),
             interfaces: HashMap::new(),
             implements: HashMap::new(),
@@ -684,6 +687,14 @@ impl<'a> Interp<'a> {
             }
         }
         match self.eval(node)? {
+            Value::Iter(index) => {
+                let items = self.drain_iter(index, node.start)?;
+                Ok(items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| (Some(i), v))
+                    .collect())
+            }
             Value::List(items) => Ok(items
                 .into_iter()
                 .enumerate()
@@ -1519,6 +1530,10 @@ impl<'a> Interp<'a> {
                 };
                 crate::time::duration_value(millis)
             }
+            "Iter.repeat" => {
+                self.iters.push(crate::iter::Iter::repeat(first.clone()));
+                Value::Iter(self.iters.len() - 1)
+            }
             "Regex.compile" => {
                 let pattern = match args.first() {
                     Some(Value::Str(s)) => s.clone(),
@@ -1682,6 +1697,134 @@ impl<'a> Interp<'a> {
         }))
     }
 
+    fn call_iter(
+        &mut self,
+        index: usize,
+        name: &str,
+        args: &[Value],
+        start: usize,
+    ) -> R<Option<Value>> {
+        use crate::iter::Step;
+        let Some(base) = self.iters.get(index).cloned() else {
+            return Err(self.err(start, "无效的迭代器"));
+        };
+        let step_of = |value: &Value| -> R<usize> {
+            match value {
+                Value::Closure(c) => Ok(*c),
+                _ => Err(RuntimeError { line: 0, message: "需要 lambda".into() }),
+            }
+        };
+        let next = |interp: &mut Self, step: Step| {
+            interp.iters.push(base.clone().with_step(step));
+            Value::Iter(interp.iters.len() - 1)
+        };
+        Ok(Some(match name {
+            "map" => next(self, Step::Map(step_of(&args[0])?)),
+            "filter" => next(self, Step::Filter(step_of(&args[0])?)),
+            "takeWhile" => next(self, Step::TakeWhile(step_of(&args[0])?)),
+            "take" => match args.first() {
+                Some(Value::Int(n)) => next(self, Step::Take((*n).max(0) as usize)),
+                _ => return Err(self.err(start, "take 需要整数")),
+            },
+            "drop" => match args.first() {
+                Some(Value::Int(n)) => next(self, Step::Skip((*n).max(0) as usize)),
+                _ => return Err(self.err(start, "drop 需要整数")),
+            },
+            "chunk" => match args.first() {
+                Some(Value::Int(n)) => next(self, Step::Chunk((*n).max(1) as usize)),
+                _ => return Err(self.err(start, "chunk 需要整数")),
+            },
+            "to" => {
+                let mode = match args.first() {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "list",
+                };
+                if mode != "list" {
+                    return Err(self.err(start, "Iter.to 目前只支持 .list"));
+                }
+                let items = self.drain_iter(index, start)?;
+                Value::List(items)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    fn drain_iter(&mut self, index: usize, start: usize) -> R<Vec<Value>> {
+        let Some(iter) = self.iters.get(index).cloned() else {
+            return Err(self.err(start, "无效的迭代器"));
+        };
+        let mut out: Vec<Value> = Vec::new();
+        let mut pending: Vec<Value> = Vec::new();
+        let mut taken = 0usize;
+        let mut skipped = 0usize;
+        let mut cursor = 0usize;
+
+        loop {
+            let next = match &iter.source {
+                crate::iter::Source::List(items) => items.get(cursor).cloned(),
+                crate::iter::Source::Repeat(value) => Some(value.clone()),
+            };
+            let Some(mut value) = next else { break };
+            cursor += 1;
+
+            let mut keep = true;
+            let mut stop = false;
+            for step in &iter.steps {
+                use crate::iter::Step;
+                match step {
+                    Step::Skip(n) => {
+                        if skipped < *n {
+                            skipped += 1;
+                            keep = false;
+                        }
+                    }
+                    Step::Take(n) => {
+                        if taken >= *n {
+                            stop = true;
+                            break;
+                        }
+                    }
+                    Step::Map(closure) => {
+                        value = self.call_closure(*closure, vec![value], start)?;
+                    }
+                    Step::Filter(closure) => {
+                        let verdict = self.call_closure(*closure, vec![value.clone()], start)?;
+                        if verdict.truthy() != Some(true) {
+                            keep = false;
+                            break;
+                        }
+                    }
+                    Step::TakeWhile(closure) => {
+                        let verdict = self.call_closure(*closure, vec![value.clone()], start)?;
+                        if verdict.truthy() != Some(true) {
+                            stop = true;
+                            break;
+                        }
+                    }
+                    Step::Chunk(size) => {
+                        pending.push(value.clone());
+                        if pending.len() == *size {
+                            out.push(Value::List(std::mem::take(&mut pending)));
+                        }
+                        keep = false;
+                        break;
+                    }
+                }
+            }
+            if stop {
+                break;
+            }
+            if keep {
+                taken += 1;
+                out.push(value);
+            }
+        }
+        if !pending.is_empty() {
+            out.push(Value::List(pending));
+        }
+        Ok(out)
+    }
+
     fn call_builtin(
         &mut self,
         receiver: &Value,
@@ -1697,6 +1840,11 @@ impl<'a> Interp<'a> {
                     _ => 0,
                 };
                 return Ok(Some(Value::Bool(status >= 200 && status < 300)));
+            }
+        }
+        if let Value::Iter(index) = receiver {
+            if let Some(value) = self.call_iter(*index, name, args, start)? {
+                return Ok(Some(value));
             }
         }
         if Self::is_datetime(receiver) {
@@ -1817,6 +1965,10 @@ impl<'a> Interp<'a> {
                 "contains" => {
                     let needle = args.first().cloned().unwrap_or(Value::Null);
                     Ok(Some(Value::Bool(items.iter().any(|v| *v == needle))))
+                }
+                "iter" => {
+                    self.iters.push(crate::iter::Iter::from_list(items.clone()));
+                    Ok(Some(Value::Iter(self.iters.len() - 1)))
                 }
                 "map" => {
                     let Some(Value::Closure(index)) = args.first() else {
@@ -2171,6 +2323,18 @@ mod tests {
     fn division_by_zero_is_runtime_error() {
         let err = run("print(1 / 0)").unwrap_err();
         assert!(err.message.contains("除零"), "{}", err.message);
+    }
+
+    #[test]
+    fn lazy_iterator_chains() {
+        let src = "let xs = [1, 2, 3, 4]\nprint(xs.iter().map(x => x * 2).to(.list))\nprint(xs.iter().filter(x => x > 2).to(.list))\nprint(Iter.repeat(1).take(2).to(.list))\n";
+        assert_eq!(out(src), "[2, 4, 6, 8]\n[3, 4]\n[1, 1]\n");
+    }
+
+    #[test]
+    fn lazy_iterator_in_for() {
+        let src = "for b in [1, 2, 3].iter().chunk(2) {\n    print(b)\n}\n";
+        assert_eq!(out(src), "[1, 2]\n[3]\n");
     }
 
     #[test]

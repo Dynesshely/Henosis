@@ -309,6 +309,7 @@ fn to_json(value: &Value, depth: usize) -> Result<Json, String> {
         Value::Closure(_) => return Err("闭包不能序列化为 JSON".into()),
         Value::Fn(_) => return Err("函数不能序列化为 JSON".into()),
         Value::Regex(_) => return Err("正则对象不能序列化为 JSON".into()),
+        Value::Iter(_) => return Err("迭代器不能序列化为 JSON".into()),
     })
 }
 
