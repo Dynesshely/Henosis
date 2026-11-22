@@ -12,7 +12,7 @@ pub struct Diag {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
-    Module, Import, Decl, TypeAlias, Fn, Class, Record, Interface, Extend, Test, Macro,
+    Module, Namespace, Using, Import, Decl, TypeAlias, Fn, Class, Record, Interface, Extend, Test, Macro,
     DecorationSet, View, Transaction, For, While, If, Switch, Block, ExprStmt,
     Literal, Name, DotName, Member, Call, Index, Binary, Unary, Postfix, List, Map, Tuple,
     Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker, With, Expect, OnFail, ViewItem, ModulePath, Quote, TypeNullable, DecoratedType, Decorator, UnionType, ImportBinding, Wildcard, DefaultValue, Implements, Extends, Partition, Hole,
@@ -21,7 +21,7 @@ pub enum NodeKind {
 impl NodeKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            NodeKind::Module => "Module", NodeKind::Import => "Import", NodeKind::Decl => "Decl",
+            NodeKind::Module => "Module", NodeKind::Namespace => "Namespace", NodeKind::Using => "Using", NodeKind::Import => "Import", NodeKind::Decl => "Decl",
             NodeKind::TypeAlias => "TypeAlias", NodeKind::Fn => "Fn", NodeKind::Class => "Class",
             NodeKind::Record => "Record", NodeKind::Interface => "Interface",
             NodeKind::Extend => "Extend", NodeKind::Test => "Test", NodeKind::Macro => "Macro",
@@ -168,6 +168,8 @@ impl<'a> Parser<'a> {
         let start = self.pos;
         let first = self.text();
         if first == "import" { return Some(self.parse_import(start)); }
+        if first == "namespace" { return Some(self.parse_dotted_clause(start, NodeKind::Namespace)); }
+        if first == "using" { return Some(self.parse_dotted_clause(start, NodeKind::Using)); }
         if first == "type" { return Some(self.parse_type_alias(start)); }
         if matches!(first, "let" | "var" | "const") { return Some(self.parse_decl(start)); }
         if first == "break" || first == "continue" {
@@ -772,6 +774,35 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// namespace / using：关键字后跟点分名字，如 app.models.user。
+    fn parse_dotted_clause(&mut self, start: usize, kind: NodeKind) -> Node {
+        self.pos += 1; // 关键字
+        let mut node = self.node(kind, start);
+        self.skip_newlines();
+        let mut segments: Vec<String> = Vec::new();
+        if self.kind() == TokenKind::Ident || self.kind() == TokenKind::Backtick {
+            segments.push(self.text().to_string());
+            self.pos += 1;
+            while self.at_punct(".") {
+                self.pos += 1;
+                if self.kind() == TokenKind::Ident || self.kind() == TokenKind::Backtick {
+                    segments.push(self.text().to_string());
+                    self.pos += 1;
+                } else {
+                    self.diag("点分名字的段不能为空");
+                    break;
+                }
+            }
+        } else {
+            self.diag("namespace / using 缺少名字");
+        }
+        if !segments.is_empty() {
+            node.text = Some(segments.join("."));
+        }
+        node.end = self.pos;
+        node
+    }
+
     fn parse_import(&mut self, start: usize) -> Node {
         self.pos += 1; // import
         let mut children = Vec::new();
@@ -812,6 +843,31 @@ impl<'a> Parser<'a> {
         } else {
             let mut last_segment: Option<String> = None;
             while !self.at_eof() && self.kind() != TokenKind::Newline {
+                if self.at_word("show") || self.at_word("hide") {
+                    let mode = self.text().to_string();
+                    self.pos += 1;
+                    let mut picked: Vec<String> = Vec::new();
+                    loop {
+                        if self.kind() == TokenKind::Ident {
+                            picked.push(self.text().to_string());
+                            self.pos += 1;
+                            if self.at_punct(",") {
+                                self.pos += 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    children.push(Node {
+                        kind: NodeKind::ImportBinding,
+                        start,
+                        end: self.pos,
+                        text: Some(format!("{mode} {}", picked.join(","))),
+                        children: Vec::new(),
+                    });
+                    last_segment = None;
+                    continue;
+                }
                 if self.kind() == TokenKind::Ident {
                     last_segment = Some(self.text().to_string());
                 }

@@ -99,6 +99,25 @@ mod tests {
     }
 
     #[test]
+    fn namespace_and_usings_are_readable() {
+        let src = "namespace app.models.user\n\nusing app.core\n\nfn f() -> Integer => 1\n";
+        let parsed = crate::parser::parse(src);
+        assert_eq!(namespace_of(&parsed.root).as_deref(), Some("app.models.user"));
+        assert_eq!(usings_of(&parsed.root), vec!["app.core".to_string()]);
+        assert_eq!(declared_names(&parsed.root), vec![("f".to_string(), "fn")]);
+    }
+
+    #[test]
+    fn import_filter_parses_show() {
+        let src = "import ./helper as h show add, sub\n";
+        let parsed = crate::parser::parse(src);
+        let import = parsed.root.children.first().unwrap();
+        let (mode, names) = import_filter(import).unwrap();
+        assert_eq!(mode, "show");
+        assert_eq!(names, vec!["add".to_string(), "sub".to_string()]);
+    }
+
+    #[test]
     fn load_graph_orders_dependencies_first() {
         let dir = std::env::temp_dir().join("henosis-loader-test");
         let _ = std::fs::remove_dir_all(&dir);
@@ -183,4 +202,62 @@ fn visit(
     }
     out.push((normalized, src));
     Ok(())
+}
+
+/// 模块的命名空间（文件级声明）。没有声明时为 None，表示全局命名空间。
+pub fn namespace_of(root: &Node) -> Option<String> {
+    root.children
+        .iter()
+        .find(|c| c.kind == NodeKind::Namespace)
+        .and_then(|c| c.text.clone())
+}
+
+/// 本文件 using 了哪些命名空间。
+pub fn usings_of(root: &Node) -> Vec<String> {
+    root.children
+        .iter()
+        .filter(|c| c.kind == NodeKind::Using)
+        .filter_map(|c| c.text.clone())
+        .collect()
+}
+
+/// import 的 show / hide 组合子：返回 (模式, 名字列表)。
+pub fn import_filter(import: &Node) -> Option<(String, Vec<String>)> {
+    for child in &import.children {
+        if child.kind != NodeKind::ImportBinding {
+            continue;
+        }
+        let Some(text) = &child.text else { continue };
+        if let Some(rest) = text.strip_prefix("show ") {
+            return Some((
+                "show".to_string(),
+                rest.split(',').map(|s| s.trim().to_string()).collect(),
+            ));
+        }
+        if let Some(rest) = text.strip_prefix("hide ") {
+            return Some((
+                "hide".to_string(),
+                rest.split(',').map(|s| s.trim().to_string()).collect(),
+            ));
+        }
+    }
+    None
+}
+
+/// 模块的公开声明名（顶层 fn / record / class / interface）。
+pub fn declared_names(root: &Node) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    for item in &root.children {
+        let kind = match item.kind {
+            NodeKind::Fn => "fn",
+            NodeKind::Record => "record",
+            NodeKind::Class => "class",
+            NodeKind::Interface => "interface",
+            _ => continue,
+        };
+        if let Some(name) = &item.text {
+            out.push((name.clone(), kind));
+        }
+    }
+    out
 }

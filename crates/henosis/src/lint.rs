@@ -187,6 +187,36 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
         }
     }
 
+    // 6. 模块卫生：被导入的模块不应有顶层副作用
+    if !is_entry_file(path) {
+        for item in &parsed.root.children {
+            if matches!(
+                item.kind,
+                NodeKind::Fn
+                    | NodeKind::Record
+                    | NodeKind::Class
+                    | NodeKind::Interface
+                    | NodeKind::TypeAlias
+                    | NodeKind::Import
+                    | NodeKind::Namespace
+                    | NodeKind::Using
+                    | NodeKind::Test
+                    | NodeKind::Extend
+            ) {
+                continue;
+            }
+            let byte = parsed.tokens.get(item.start).map(|t| t.start).unwrap_or(0);
+            out.push(Diagnostic {
+                line: line_of(src, byte),
+                column: column_of(src, byte),
+                length: 1,
+                severity: Severity::Warning,
+                code: "module-top-level-side-effect",
+                message: "被导入的模块不应在顶层执行语句（解释器不会执行它们）".into(),
+            });
+        }
+    }
+
     out.sort_by_key(|d| (d.line, d.column));
     out
 }
@@ -225,6 +255,19 @@ fn escape(text: &str) -> String {
         }
     }
     out
+}
+
+
+/// 入口文件（能直接 run）的判断：文件名为 main。
+fn is_entry_file(path: Option<&std::path::Path>) -> bool {
+    match path {
+        Some(path) => path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .as_deref()
+            == Some("main"),
+        None => true,
+    }
 }
 
 pub fn line_of(src: &str, byte: usize) -> usize {

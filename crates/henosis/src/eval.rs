@@ -511,6 +511,8 @@ impl<'a> Interp<'a> {
             | NodeKind::Import
             | NodeKind::View
             | NodeKind::Test
+            | NodeKind::Namespace
+            | NodeKind::Using
             | NodeKind::Extend
             | NodeKind::Macro
             | NodeKind::DecorationSet

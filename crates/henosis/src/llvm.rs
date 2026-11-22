@@ -188,6 +188,8 @@ impl<'a> Llvm<'a> {
         out.push_str("declare void @hi_print_str(i8*);\n");
         out.push_str("declare void @hi_nl();\n");
         out.push_str("declare void @hi_init();\n");
+        out.push_str("declare i32 @strcmp(i8*, i8*);\n");
+        out.push_str("declare void @hi_print_result_fields(i32, i64, i8*);\n");
         out.push('\n');
         for (text, name) in &self.strings {
             let escaped = c_escape(text);
@@ -211,7 +213,12 @@ impl<'a> Llvm<'a> {
         for item in &root.children {
             if matches!(
                 item.kind,
-                NodeKind::Fn | NodeKind::TypeAlias | NodeKind::Import | NodeKind::Record
+                NodeKind::Fn
+                | NodeKind::TypeAlias
+                | NodeKind::Import
+                | NodeKind::Record
+                | NodeKind::Namespace
+                | NodeKind::Using
             ) {
                 continue;
             }
@@ -286,6 +293,7 @@ impl<'a> Llvm<'a> {
             "void" => String::new(),
             "double" => "0.0".to_string(),
             "i8*" => "null".to_string(),
+            other if other.starts_with('%') => "zeroinitializer".to_string(),
             _ => "0".to_string(),
         }
     }
@@ -297,6 +305,9 @@ impl<'a> Llvm<'a> {
             .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
         let name = annotation.and_then(|a| a.text.clone());
         if let Some(name) = &name {
+            if name.starts_with("Result") {
+                return "%hi_result".to_string();
+            }
             if self.union_types.contains(name) {
                 return "i64".to_string();
             }
@@ -317,7 +328,16 @@ impl<'a> Llvm<'a> {
             .iter()
             .rev()
             .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
-        match annotation.and_then(|a| a.text.clone()).as_deref() {
+        let name = annotation.and_then(|a| a.text.clone());
+        if let Some(name) = &name {
+            if name.starts_with("Result") {
+                return "%hi_result".to_string();
+            }
+            if self.union_types.contains(name) {
+                return "i64".to_string();
+            }
+        }
+        match name.as_deref() {
             Some("Integer") | Some("int") => "i64".to_string(),
             Some("Number") | Some("number") => "double".to_string(),
             Some("Boolean") | Some("bool") => "i32".to_string(),
@@ -494,7 +514,12 @@ impl<'a> Llvm<'a> {
                 }
                 Ok(())
             }
-            NodeKind::TypeAlias | NodeKind::Import | NodeKind::Fn | NodeKind::Record => Ok(()),
+            NodeKind::TypeAlias
+            | NodeKind::Import
+            | NodeKind::Fn
+            | NodeKind::Record
+            | NodeKind::Namespace
+            | NodeKind::Using => Ok(()),
             // 裸表达式（switch 分支体、末尾表达式等）
             NodeKind::Call | NodeKind::Binary | NodeKind::Unary | NodeKind::Literal
             | NodeKind::Name => {
@@ -516,6 +541,46 @@ impl<'a> Llvm<'a> {
         let Some(value_node) = value_node else {
             return Err(format!("声明 {name} 缺少初始值"));
         };
+        // let x = expr? —— 失败时原样向上返回
+        if value_node.kind == NodeKind::Postfix && value_node.text.as_deref() == Some("?") {
+            let Some(inner) = value_node.children.first() else {
+                return Err("? 缺少操作数".to_string());
+            };
+            let (value, ty) = self.emit_expr(inner)?;
+            if ty != "%hi_result" {
+                return Err("? 只支持 Result".to_string());
+            }
+            let holder = format!("%{name}.result");
+            self.line(format!("{holder} = alloca %hi_result"));
+            self.line(format!("store %hi_result {value}, %hi_result* {holder}"));
+            let flag_ptr = self.fresh();
+            self.line(format!(
+                "{flag_ptr} = getelementptr %hi_result, %hi_result* {holder}, i32 0, i32 0"
+            ));
+            let flag = self.fresh();
+            self.line(format!("{flag} = load i32, i32* {flag_ptr}"));
+            let failed = self.fresh();
+            self.line(format!("{failed} = icmp ne i32 {flag}, 0"));
+            let ok_label = self.fresh_label("ok");
+            let err_label = self.fresh_label("err");
+            self.line(format!("br i1 {failed}, label %{err_label}, label %{ok_label}"));
+            self.line(format!("{err_label}:"));
+            let whole = self.fresh();
+            self.line(format!("{whole} = load %hi_result, %hi_result* {holder}"));
+            self.line(format!("ret %hi_result {whole}"));
+            self.line(format!("{ok_label}:"));
+            let value_ptr = self.fresh();
+            self.line(format!(
+                "{value_ptr} = getelementptr %hi_result, %hi_result* {holder}, i32 0, i32 1"
+            ));
+            let extracted = self.fresh();
+            self.line(format!("{extracted} = load i64, i64* {value_ptr}"));
+            let slot = format!("%{name}.slot");
+            self.line(format!("{slot} = alloca i64"));
+            self.line(format!("store i64 {extracted}, i64* {slot}"));
+            self.slots.insert(name.clone(), slot);
+            return Ok(());
+        }
         let (value, ty) = self.emit_expr(value_node)?;
         if ty == "%hi_ilist" {
             let slot = format!("%{name}.slot");
@@ -601,9 +666,24 @@ impl<'a> Llvm<'a> {
             .find(|c| c.kind == NodeKind::Block)
             .ok_or_else(|| "switch 缺少分支".to_string())?;
 
-        let end = self.fresh_label("esac");
-        let mut pending_labels: Vec<(Option<String>, String)> = Vec::new();
+        // 主语落栈，供 Ok(v) / Err(e) 绑定使用
+        let subject_slot = format!("%switch.{}.slot", self.counter);
+        self.counter += 1;
+        if ty == "%hi_result" {
+            self.line(format!("{subject_slot} = alloca %hi_result"));
+            self.line(format!("store %hi_result {value}, %hi_result* {subject_slot}"));
+        } else {
+            self.line(format!("{subject_slot} = alloca {ty}"));
+            self.line(format!("store {ty} {value}, {ty}* {subject_slot}"));
+        }
 
+        struct Arm {
+            test: Option<String>,
+            label: String,
+            binding: Option<(String, String)>,
+        }
+
+        let mut arms: Vec<Arm> = Vec::new();
         for arm in &body.children {
             if arm.kind != NodeKind::Binary || arm.children.len() < 2 {
                 continue;
@@ -613,57 +693,131 @@ impl<'a> Llvm<'a> {
                 NodeKind::Pattern => pattern.children.first().unwrap_or(pattern),
                 _ => pattern,
             };
+            let mut binding = None;
             let test = match inner.kind {
                 NodeKind::Wildcard => None,
+                NodeKind::Call => {
+                    let callee = inner
+                        .children
+                        .first()
+                        .and_then(|c| c.text.clone())
+                        .unwrap_or_default();
+                    let name = inner
+                        .children
+                        .iter()
+                        .skip(1)
+                        .find(|c| c.kind == NodeKind::Param)
+                        .and_then(|p| p.children.first())
+                        .and_then(|b| b.text.clone())
+                        .ok_or_else(|| "Result 模式缺少绑定".to_string())?;
+                    let tag = match callee.as_str() {
+                        "Ok" => "0",
+                        "Err" => "1",
+                        other => return Err(format!("LLVM 后端不支持该模式 {other}")),
+                    };
+                    binding = Some((callee, name.clone()));
+                    Some(tag.to_string())
+                }
                 NodeKind::Name => {
                     let name = inner.text.clone().unwrap_or_default();
                     match self.variants.iter().position(|v| *v == name) {
-                        Some(index) => Some(format!("%{index}")),
+                        Some(index) => Some(index.to_string()),
                         None => return Err(format!("LLVM 后端不支持 switch 绑定 {name}")),
                     }
                 }
                 NodeKind::Literal => Some(self.emit_literal(inner)?.0),
                 other => return Err(format!("LLVM 后端不支持该模式 {}", other.as_str())),
             };
-            let label = self.fresh_label("case");
-            pending_labels.push((test, label));
+            arms.push(Arm {
+                test,
+                label: self.fresh_label("case"),
+                binding,
+            });
         }
 
-        // 依次比较；命中即跳进对应块
-        let mut default_label: Option<String> = None;
-        for (test, label) in &pending_labels {
-            match test {
+        // 第一阶段：比较并跳转
+        let mut default_index: Option<usize> = None;
+        for (index, arm) in arms.iter().enumerate() {
+            match &arm.test {
                 Some(expected) => {
-                    let cmp = self.fresh();
-                    let kind = if ty == "double" { "fcmp oeq" } else { "icmp eq" };
-                    self.line(format!("{cmp} = {kind} {ty} {value}, {expected}"));
+                    let compare_val = if ty == "%hi_result" {
+                        let flag_ptr = self.fresh();
+                        self.line(format!(
+                            "{flag_ptr} = getelementptr %hi_result, %hi_result* {subject_slot}, i32 0, i32 0"
+                        ));
+                        let flag = self.fresh();
+                        self.line(format!("{flag} = load i32, i32* {flag_ptr}"));
+                        let failed = self.fresh();
+                        self.line(format!("{failed} = icmp eq i32 {flag}, 1"));
+                        // Ok 匹配 !failed，Err 匹配 failed
+                        if expected == "0" {
+                            let not_failed = self.fresh();
+                            self.line(format!("{not_failed} = xor i1 {failed}, true"));
+                            (not_failed, "i1".to_string())
+                        } else {
+                            (failed, "i1".to_string())
+                        }
+                    } else {
+                        let loaded = self.fresh();
+                        self.line(format!("{loaded} = load {ty}, {ty}* {subject_slot}"));
+                        let cmp = self.fresh();
+                        let kind = if ty == "double" { "fcmp oeq" } else { "icmp eq" };
+                        self.line(format!("{cmp} = {kind} {ty} {loaded}, {expected}"));
+                        (cmp, "i1".to_string())
+                    };
                     let next = self.fresh_label("next");
-                    self.line(format!("br i1 {cmp}, label %{label}, label %{next}"));
+                    self.line(format!(
+                        "br i1 {}, label %{}, label %{next}",
+                        compare_val.0, arm.label
+                    ));
                     self.line(format!("{next}:"));
                 }
-                None => {
-                    default_label = Some(label.clone());
-                }
+                None => default_index = Some(index),
             }
         }
-        match &default_label {
-            Some(label) => self.line(format!("br label %{label}")),
-            None => self.line(format!("br label %{end}")),
+        let end_label = self.fresh_label("esac");
+        match default_index {
+            Some(index) => self.line(format!("br label %{}", arms[index].label)),
+            None => self.line(format!("br label %{end_label}")),
         }
 
-        // 依次发射各分支块
-        let mut index = 0;
-        for arm in &body.children {
-            if arm.kind != NodeKind::Binary || arm.children.len() < 2 {
-                continue;
+        // 第二阶段：分支体
+        for (index, arm) in arms.iter().enumerate() {
+            self.line(format!("{}:", arm.label));
+            if let Some((kind, variable)) = &arm.binding {
+                let variable = variable.clone();
+                let field: usize = if kind == "Ok" { 1 } else { 2 };
+                let pointer = self.fresh();
+                self.line(format!(
+                    "{pointer} = getelementptr %hi_result, %hi_result* {subject_slot}, i32 0, i32 {field}"
+                ));
+                if kind == "Ok" {
+                    let slot = format!("%{variable}.value");
+                    self.line(format!("{slot} = alloca i64"));
+                    let loaded = self.fresh();
+                    self.line(format!("{loaded} = load i64, i64* {pointer}"));
+                    self.line(format!("store i64 {loaded}, i64* {slot}"));
+                    self.slots.insert(variable, slot);
+                } else {
+                    let slot = format!("%{variable}.err");
+                    self.line(format!("{slot} = alloca i8*"));
+                    let loaded = self.fresh();
+                    self.line(format!("{loaded} = load i8*, i8** {pointer}"));
+                    self.line(format!("store i8* {loaded}, i8** {slot}"));
+                    self.slots.insert(variable.clone(), slot);
+                    self.str_vars.insert(variable);
+                }
             }
-            let (_, label) = &pending_labels[index];
-            index += 1;
-            self.line(format!("{label}:"));
-            self.emit_stmt(&arm.children[1])?;
-            self.line(format!("br label %{end}"));
+            let arm_node = body
+                .children
+                .iter()
+                .filter(|a| a.kind == NodeKind::Binary && a.children.len() >= 2)
+                .nth(index)
+                .unwrap();
+            self.emit_stmt(&arm_node.children[1])?;
+            self.line(format!("br label %{end_label}"));
         }
-        self.line(format!("{end}:"));
+        self.line(format!("{end_label}:"));
         Ok(())
     }
 
@@ -1061,6 +1215,24 @@ impl<'a> Llvm<'a> {
         }
         let (left, left_t) = self.emit_expr(&node.children[0])?;
         let (right, right_t) = self.emit_expr(&node.children[1])?;
+        // 字符串比较：用 strcmp，避免比较指针
+        if matches!(op.as_str(), "==" | "!=") && (left_t == "i8*" || right_t == "i8*") {
+            let call = self.fresh();
+            self.line(format!(
+                "{call} = call i32 @strcmp(i8* {left}, i8* {right})"
+            ));
+            let equal = self.fresh();
+            self.line(format!("{equal} = icmp eq i32 {call}, 0"));
+            let as_int = self.fresh();
+            if op == "==" {
+                self.line(format!("{as_int} = zext i1 {equal} to i32"));
+            } else {
+                let negated = self.fresh();
+                self.line(format!("{negated} = xor i1 {equal}, true"));
+                self.line(format!("{as_int} = zext i1 {negated} to i32"));
+            }
+            return Ok((as_int, "i32".to_string()));
+        }
         let ty = if left_t == "double" || right_t == "double" {
             "double".to_string()
         } else {
@@ -1154,7 +1326,9 @@ impl<'a> Llvm<'a> {
             ("i32", "i64") => self.line(format!("{out} = sext i32 {value} to i64")),
             ("i32", "double") => self.line(format!("{out} = sitofp i32 {value} to double")),
             ("double", "i64") => self.line(format!("{out} = fptosi double {value} to i64")),
-            _ => return Err(format!("LLVM 后端无法把 {from} 提升到 {to}")),
+            _ => {
+                return Err(format!("LLVM 后端无法把 {from} 提升到 {to}"));
+            }
         }
         Ok(out)
     }
@@ -1201,6 +1375,46 @@ impl<'a> Llvm<'a> {
             return Err("LLVM 后端只支持按名调用".to_string());
         }
         let name = callee.text.clone().unwrap_or_default();
+        if name == "Ok" || name == "Err" {
+            let Some(param) = node
+                .children
+                .iter()
+                .skip(1)
+                .find(|c| c.kind == NodeKind::Param)
+            else {
+                return Err(format!("{name} 需要一个实参"));
+            };
+            let Some(value_node) = param.children.first() else {
+                return Err(format!("{name} 需要一个实参"));
+            };
+            let (value, ty) = self.emit_expr(value_node)?;
+            let (field_index, field_ty, converted) = if name == "Ok" {
+                let converted = if ty == "i64" {
+                    value
+                } else {
+                    self.widen(&value, &ty, "i64")?
+                };
+                (1, "i64", converted)
+            } else {
+                (2, "i8*", value)
+            };
+            let mut current = if name == "Ok" {
+                "zeroinitializer".to_string()
+            } else {
+                // is_err 置 1
+                let tagged = self.fresh();
+                self.line(format!(
+                    "{tagged} = insertvalue %hi_result zeroinitializer, i32 1, 0"
+                ));
+                tagged
+            };
+            let next = self.fresh();
+            self.line(format!(
+                "{next} = insertvalue %hi_result {current}, {field_ty} {converted}, {field_index}"
+            ));
+            current = next;
+            return Ok((current, "%hi_result".to_string()));
+        }
         if let Some(fields) = self.records.get(&name).cloned() {
             let mut current = format!("zeroinitializer");
             // 逐个字段插入
@@ -1284,6 +1498,31 @@ impl<'a> Llvm<'a> {
                 }
             }
             for (value, ty) in &args {
+                if ty == "%hi_result" {
+                    let slot = self.fresh();
+                    self.line(format!("{slot} = alloca %hi_result"));
+                    self.line(format!("store %hi_result {value}, %hi_result* {slot}"));
+                    let mut parts = Vec::new();
+                    for index in 0..3 {
+                        let pointer = self.fresh();
+                        self.line(format!(
+                            "{pointer} = getelementptr %hi_result, %hi_result* {slot}, i32 0, i32 {index}"
+                        ));
+                        let field_ty = match index {
+                            0 => "i32",
+                            1 => "i64",
+                            _ => "i8*",
+                        };
+                        let loaded = self.fresh();
+                        self.line(format!("{loaded} = load {field_ty}, {field_ty}* {pointer}"));
+                        parts.push(format!("{field_ty} {loaded}"));
+                    }
+                    self.line(format!(
+                        "call void @hi_print_result_fields({})",
+                        parts.join(", ")
+                    ));
+                    continue;
+                }
                 if ty == "%hi_ilist" {
                     let slot = self.fresh();
                     self.line(format!("{slot} = alloca %hi_ilist"));
@@ -1301,7 +1540,7 @@ impl<'a> Llvm<'a> {
                     let items = self.fresh();
                     self.line(format!("{items} = load i64*, i64** {items_ptr}"));
                     self.line(format!(
-                        "call void @hi_print_ilist(i64 {len_value}, i64* {items})"
+                        "call void @hi_print_ilist_fields(i64 {len_value}, i64* {items})"
                     ));
                     continue;
                 }
