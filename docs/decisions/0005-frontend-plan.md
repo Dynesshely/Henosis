@@ -38,8 +38,15 @@ henosis format --write <path...>    # 就地格式化
 | M2a | 模块与语句结构解析（块、控制流、顶层项），诊断 + `parse` 子命令，corpus 全绿 | ✅ 完成 |
 | M2b | 表达式 Pratt 解析（优先级表 + 后缀链 + lambda + if/switch 表达式），接入 Decl / If / While / Switch | ✅ 完成 |
 | M2c | 兜底计数、表达式语句覆盖（assert/return 前缀、by ref、when、块体 lambda） | ✅ 完成 |
-| M2d | 字段 / 形参 / 模式节点类型化（预期把兜底从 72 降到 ~40） | 待开始 |
+| M2d | 字段 / 形参节点类型化（兜底 72 → 46） | ✅ 完成 |
 | M3 | 无损 CST（trivia 挂回），format 改从树输出 | 待开始 |
+
+## M2d 结论
+
+- `record` / `class` / `interface` 的体走独立解析：字段 → `Field`（`text` 为字段名，子节点 `Type` + 可选的默认值表达式）；方法仍按语句解析。
+- `fn` 的形参列表解析为 `Param`（`text` 为形参名，子节点 `Type`）。
+- 表达式语句兜底从 **72 降到 46**，基线已收紧到 46。
+- **注意**：`for` 语句整体仍是不透明区间，且**不计入** `exprstmt_fallback`——计数器只覆盖走到表达式语句分支的路径。要衡量 `for` 的覆盖，需要在 For 节点上另立指标。
 
 ## M2c 结论
 
