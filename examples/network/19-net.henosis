@@ -1,0 +1,22 @@
+// intent: HTTP 客户端（std 层）
+// shows: Net.get / post、响应对象的 status / body / isOk
+// open: 需要网络；String 里的 { } 是插值语法，JSON 文本必须写成 \{ \}
+let base = Process.get("HENOSIS_HTTP_BASE") ?? "http://127.0.0.1:56895"
+
+let path = "hello"
+switch Net.get("{base}/{path}", {}) {
+    Ok(response) => {
+        print(response.status)
+        print(response.isOk())
+        print(response.body.contains("/hello"))
+    }
+    Err(e) => print("request failed: {e}")
+}
+
+let payload = "\{\"name\":\"ada\"}"
+switch Net.post("{base}/items", {}, payload) {
+    Ok(response) => print(response.body.contains("ada"))
+    Err(e) => print("post failed: {e}")
+}
+
+print(Net.urlEncode("a b&c"))
