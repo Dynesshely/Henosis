@@ -39,7 +39,24 @@ henosis format --write <path...>    # 就地格式化
 | M2b | 表达式 Pratt 解析（优先级表 + 后缀链 + lambda + if/switch 表达式），接入 Decl / If / While / Switch | ✅ 完成 |
 | M2c | 兜底计数、表达式语句覆盖（assert/return 前缀、by ref、when、块体 lambda） | ✅ 完成 |
 | M2d | 字段 / 形参节点类型化（兜底 72 → 46） | ✅ 完成 |
+| M2e | `for` 头解析（链式子句、绑定模式、区间、`for(x)` 标记） | ✅ 完成（for_opaque = 0） |
 | M3 | 无损 CST（trivia 挂回），format 改从树输出 | 待开始 |
+
+## M2e 结论
+
+- `for` 解析为 `For` + 若干 `ForClause`（`Pattern` + 迭代表达式）+ 体 `Block`。
+- `for(i) => stmt` 解析为 `ForMarker`（`text` 为目标层变量名，子节点为被移动的语句）。
+- **兜底次数：72 → 46（M2d）→ 9（M2e）**。`for_opaque` 全库为 0。
+
+### 三处关键修复
+
+1. **表达式循环吃掉尾随换行**：`expr` 每轮 `skip_newlines()` 后再找运算符，导致表达式一结束就把换行吞掉，`at_stmt_end` 永远不成立——几乎所有 `print(...)` 都在悄悄回退。改为"跳过换行后仍无运算符就回滚位置"。
+2. **多行链式续接**：同样的回滚机制让 `.filter(...)` / `|> ...` 开头的行可以接到上一行，而不必单独立语句。
+3. **类型前置函数的误判**：`on fail (e) => { ... }` 被当成 `Type Name(...)` 的声明，把事务的收尾块解析成了 Map。现在用"首字母大写"区分类型与普通标识符（与命名规范一致），并要求后接 `{` 或 `=>`。
+
+### 剩余 9 处兜底
+
+`view` 体（`heading` / `column`）、`with { }`、`expect error { }`、`override fn`、`on fail`、`quote { }`。这些不是表达式，需要各自的语句形式或宏语法。
 
 ## M2d 结论
 

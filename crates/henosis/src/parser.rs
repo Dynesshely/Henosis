@@ -15,7 +15,7 @@ pub enum NodeKind {
     Module, Import, Decl, TypeAlias, Fn, Class, Record, Interface, Extend, Test, Macro,
     DecorationSet, View, Transaction, For, While, If, Switch, Block, ExprStmt,
     Literal, Name, DotName, Member, Call, Index, Binary, Unary, Postfix, List, Map, Tuple,
-    Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type,
+    Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker,
 }
 
 impl NodeKind {
@@ -35,7 +35,7 @@ impl NodeKind {
             NodeKind::List => "List", NodeKind::Map => "Map", NodeKind::Tuple => "Tuple",
             NodeKind::Lambda => "Lambda", NodeKind::IfExpr => "IfExpr",
             NodeKind::SwitchExpr => "SwitchExpr", NodeKind::Pattern => "Pattern",
-            NodeKind::Param => "Param", NodeKind::Field => "Field", NodeKind::Type => "Type",
+            NodeKind::Param => "Param", NodeKind::Field => "Field", NodeKind::Type => "Type", NodeKind::ForClause => "ForClause", NodeKind::ForMarker => "ForMarker",
         }
     }
 }
@@ -55,6 +55,8 @@ pub struct Stats {
     pub decl_fallback: usize,
     /// 表达式语句未能按表达式解析的次数
     pub exprstmt_fallback: usize,
+    /// for 头未能按结构解析的次数
+    pub for_opaque: usize,
 }
 
 #[derive(Debug)]
@@ -148,6 +150,9 @@ impl<'a> Parser<'a> {
         if matches!(first, "let" | "var" | "const") { return Some(self.parse_decl(start)); }
         if BLOCK_KEYWORDS.contains(&first) { return Some(self.parse_block_stmt(start, kind_for(first))); }
         if matches!(first, "for" | "while" | "if" | "switch") { return Some(self.parse_control(start, first)); }
+        if self.looks_like_type_first_fn() {
+            return Some(self.parse_block_stmt(start, NodeKind::Fn));
+        }
         if self.call_shape_followed_by_block() { return Some(self.parse_block_stmt(start, NodeKind::Fn)); }
 
         // 先按表达式解析；必须正好吃到语句结尾，否则回退为不透明区间
@@ -212,6 +217,13 @@ impl<'a> Parser<'a> {
                 match self.text() {
                     "(" | "[" => depth += 1,
                     ")" | "]" => depth -= 1,
+                    "=>" if depth <= 0 => {
+                        self.pos += 1;
+                        if let Some(e) = self.try_parse_expr() {
+                            children.push(e);
+                        }
+                        break;
+                    }
                     "{" if depth <= 0 => {
                         let body = if matches!(
                             kind,
@@ -410,6 +422,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_control(&mut self, start: usize, keyword: &str) -> Node {
+        if keyword == "for" {
+            return self.parse_for(start);
+        }
         let kind = match keyword {
             "for" => NodeKind::For, "while" => NodeKind::While,
             "if" => NodeKind::If, _ => NodeKind::Switch,
@@ -462,6 +477,137 @@ impl<'a> Parser<'a> {
         let mut node = self.node(kind, start);
         node.children = children;
         node
+    }
+
+    fn parse_for(&mut self, start: usize) -> Node {
+        // 标记形式：for(i) => stmt
+        if self.text_at(self.pos + 1) == "(" {
+            let mut depth = 0i32;
+            let mut i = self.pos + 1;
+            while i < self.tokens.len() {
+                match self.text_at(i) {
+                    "(" => depth += 1,
+                    ")" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if self.text_at(i + 1) == "=>" {
+                let target = self.src[self.tokens[self.pos + 2].start
+                    ..self.tokens[i.saturating_sub(1)].end]
+                    .to_string();
+                self.pos = i + 2;
+                self.skip_newlines();
+                let body = match self.parse_stmt() {
+                    Some(n) => n,
+                    None => {
+                        self.stats.for_opaque += 1;
+                        self.consume_expression_until_line_end();
+                        self.node(NodeKind::ExprStmt, self.pos)
+                    }
+                };
+                let end = body.end;
+                return Node {
+                    kind: NodeKind::ForMarker,
+                    start,
+                    end,
+                    text: Some(target),
+                    children: vec![body],
+                };
+            }
+        }
+
+        let mut children = Vec::new();
+        loop {
+            if !self.at_word("for") {
+                break;
+            }
+            let clause_start = self.pos;
+            self.pos += 1;
+
+            let pat_start = self.pos;
+            if self.at_punct("(") {
+                let mut depth = 0i32;
+                while !self.at_eof() {
+                    match self.text() {
+                        "(" => depth += 1,
+                        ")" => {
+                            depth -= 1;
+                            if depth == 0 {
+                                self.pos += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.pos += 1;
+                }
+            } else if self.kind() == TokenKind::Ident || self.kind() == TokenKind::Backtick {
+                self.pos += 1;
+            } else {
+                self.diag("for 子句缺少绑定模式");
+                self.stats.for_opaque += 1;
+                break;
+            }
+            let pattern = Node {
+                kind: NodeKind::Pattern,
+                start: pat_start,
+                end: self.pos,
+                text: None,
+                children: Vec::new(),
+            };
+
+            if self.at_word("in") {
+                self.pos += 1;
+            } else {
+                self.diag("for 子句缺少 in");
+                self.stats.for_opaque += 1;
+                break;
+            }
+            self.skip_newlines();
+            let iterable = match self.try_parse_expr() {
+                Some(e) => e,
+                None => {
+                    self.diag("for 的迭代表达式无法解析");
+                    self.stats.for_opaque += 1;
+                    self.consume_expression_until_line_end();
+                    break;
+                }
+            };
+            let end = iterable.end;
+            children.push(Node {
+                kind: NodeKind::ForClause,
+                start: clause_start,
+                end,
+                text: None,
+                children: vec![pattern, iterable],
+            });
+            self.skip_newlines();
+            if self.at_word("for") {
+                continue;
+            }
+            break;
+        }
+
+        self.skip_newlines();
+        if self.at_punct("{") {
+            children.push(self.parse_block());
+        } else if !self.at_stmt_end() {
+            self.consume_expression_until_line_end();
+        }
+
+        Node {
+            kind: NodeKind::For,
+            start,
+            end: self.pos,
+            text: None,
+            children,
+        }
     }
 
     fn parse_switch_body(&mut self) -> Node {
@@ -569,6 +715,41 @@ impl<'a> Parser<'a> {
         self.skip_newlines();
     }
 
+    /// 类型前置函数声明：TypeName Ident(params) 后接 { 或 =>。
+    /// 用"首字母大写"区分类型与普通标识符（语言命名规范已要求类型为 PascalCase）。
+    fn looks_like_type_first_fn(&self) -> bool {
+        if self.kind() != TokenKind::Ident {
+            return false;
+        }
+        let first = self.text();
+        if !first.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+            return false;
+        }
+        if self.kind_at(self.pos + 1) != TokenKind::Ident || self.text_at(self.pos + 2) != "(" {
+            return false;
+        }
+        let mut depth = 0i32;
+        let mut i = self.pos + 2;
+        while i < self.tokens.len() {
+            match self.text_at(i) {
+                "(" => depth += 1,
+                ")" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            if self.kind_at(i) == TokenKind::Eof {
+                return false;
+            }
+            i += 1;
+        }
+        matches!(self.text_at(i), "{" | "=>")
+    }
+
     fn call_shape_followed_by_block(&self) -> bool {
         if self.kind() != TokenKind::Ident || self.text_at(self.pos + 1) != "(" { return false; }
         let mut depth = 0i32;
@@ -598,9 +779,16 @@ impl<'a> Parser<'a> {
         self.skip_newlines();
         let mut lhs = self.unary()?;
         loop {
+            let save = self.pos;
             self.skip_newlines();
-            let Some((op, lprec, rprec, right, used)) = self.peek_binary() else { break };
-            if lprec < min_prec { break; }
+            let Some((op, lprec, rprec, right, used)) = self.peek_binary() else {
+                self.pos = save;
+                break;
+            };
+            if lprec < min_prec {
+                self.pos = save;
+                break;
+            }
             let start = lhs.start;
             self.pos += used;
             self.skip_newlines();
@@ -616,6 +804,12 @@ impl<'a> Parser<'a> {
         let t = self.text();
         let hit = |p: u8, q: u8, r: bool, n: usize| Some((t.to_string(), p, q, r, n));
         match (k, t) {
+            (TokenKind::Punct, "=")
+            | (TokenKind::Punct, "+=")
+            | (TokenKind::Punct, "-=")
+            | (TokenKind::Punct, "*=")
+            | (TokenKind::Punct, "/=")
+            | (TokenKind::Punct, "%=") => hit(0, 0, true, 1),
             (TokenKind::Ident, "when") => hit(0, 0, false, 1),
             (TokenKind::Punct, "|>") => hit(1, 1, false, 1),
             (TokenKind::Punct, "??") => hit(4, 4, true, 1),
@@ -662,52 +856,27 @@ impl<'a> Parser<'a> {
     fn postfix(&mut self) -> Option<Node> {
         let mut node = self.primary()?;
         loop {
+            let save = self.pos;
+            self.skip_newlines();
             if self.at_punct("?") {
                 let start = node.start;
                 self.pos += 1;
-                let end = self.pos;
-                node = Node { kind: NodeKind::Postfix, start, end, text: Some("?".into()), children: vec![node] };
+                node = Node { kind: NodeKind::Postfix, start, end: self.pos,
+                    text: Some("?".into()), children: vec![node] };
                 continue;
             }
             if self.at_punct(".") || self.at_punct("?.") {
+                if self.kind_at(self.pos + 1) != TokenKind::Ident {
+                    self.pos = save;
+                    break;
+                }
                 let op = self.text().to_string();
-                if self.kind_at(self.pos + 1) != TokenKind::Ident { break; }
                 let name = self.text_at(self.pos + 1).to_string();
                 let start = node.start;
                 self.pos += 2;
                 let label = if op == "?." { format!("?.{name}") } else { format!(".{name}") };
-                node = Node { kind: NodeKind::Member, start, end: self.pos, text: Some(label), children: vec![node] };
-                continue;
-            }
-            if self.at_punct("(") {
-                let start = node.start;
-                self.pos += 1;
-                let mut args = Vec::new();
-                loop {
-                    self.skip_newlines();
-                    if self.at_eof() { self.diag("调用参数未闭合"); break; }
-                    if self.at_punct(")") { self.pos += 1; break; }
-                    let arg_start = self.pos;
-                    let arg_name = if self.kind() == TokenKind::Ident && self.text_at(self.pos + 1) == ":" {
-                        let n = self.text().to_string();
-                        self.pos += 2;
-                        Some(n)
-                    } else { None };
-                    match self.try_parse_expr() {
-                        Some(value) => args.push(Node {
-                            kind: NodeKind::Param, start: arg_start, end: value.end,
-                            text: arg_name, children: vec![value],
-                        }),
-                        None => { self.diag("无法解析实参"); break; }
-                    }
-                    self.skip_newlines();
-                    if self.at_punct(",") { self.pos += 1; continue; }
-                    if self.at_punct(")") { self.pos += 1; }
-                    break;
-                }
-                let mut children = vec![node];
-                children.extend(args);
-                node = Node { kind: NodeKind::Call, start, end: self.pos, text: None, children };
+                node = Node { kind: NodeKind::Member, start, end: self.pos,
+                    text: Some(label), children: vec![node] };
                 continue;
             }
             if self.at_word("by") && self.text_at(self.pos + 1) == "ref" {
@@ -717,17 +886,69 @@ impl<'a> Parser<'a> {
                     text: Some("by ref".into()), children: vec![node] };
                 continue;
             }
+            if self.at_punct("(") {
+                let start = node.start;
+                self.pos += 1;
+                let mut args = Vec::new();
+                loop {
+                    self.skip_newlines();
+                    if self.at_eof() {
+                        self.pos = save;
+                        return Some(node);
+                    }
+                    if self.at_punct(")") {
+                        self.pos += 1;
+                        break;
+                    }
+                    let arg_start = self.pos;
+                    let arg_name = if self.kind() == TokenKind::Ident && self.text_at(self.pos + 1) == ":" {
+                        let n = self.text().to_string();
+                        self.pos += 2;
+                        Some(n)
+                    } else {
+                        None
+                    };
+                    match self.try_parse_expr() {
+                        Some(value) => args.push(Node {
+                            kind: NodeKind::Param, start: arg_start, end: value.end,
+                            text: arg_name, children: vec![value],
+                        }),
+                        None => {
+                            self.pos = save;
+                            return Some(node);
+                        }
+                    }
+                    self.skip_newlines();
+                    if self.at_punct(",") {
+                        self.pos += 1;
+                        continue;
+                    }
+                    if self.at_punct(")") {
+                        self.pos += 1;
+                    }
+                    break;
+                }
+                let mut children = vec![node];
+                children.extend(args);
+                node = Node { kind: NodeKind::Call, start, end: self.pos, text: None, children };
+                continue;
+            }
             if self.at_punct("[") {
                 let start = node.start;
                 self.pos += 1;
                 let index = self.try_parse_expr();
                 self.skip_newlines();
-                if self.at_punct("]") { self.pos += 1; }
+                if self.at_punct("]") {
+                    self.pos += 1;
+                }
                 let mut children = vec![node];
-                if let Some(i) = index { children.push(i); }
+                if let Some(i) = index {
+                    children.push(i);
+                }
                 node = Node { kind: NodeKind::Index, start, end: self.pos, text: None, children };
                 continue;
             }
+            self.pos = save;
             break;
         }
         Some(node)
@@ -1026,6 +1247,44 @@ mod tests {
         let node = expr_of("(a, b) => a + b");
         assert_eq!(node.kind, NodeKind::Lambda);
         assert_eq!(node.children.len(), 3);
+    }
+
+    #[test]
+    fn for_chain_produces_clauses() {
+        let src = "fn f() {\n    for x in 1...9 for y in 1...x {\n        print(y)\n    }\n}\n";
+        let r = parse(src);
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        assert_eq!(r.stats.for_opaque, 0);
+        let mut found = 0;
+        fn walk(node: &Node, found: &mut usize) {
+            if node.kind == NodeKind::ForClause {
+                *found += 1;
+            }
+            for c in &node.children {
+                walk(c, found);
+            }
+        }
+        walk(&r.root, &mut found);
+        assert_eq!(found, 2);
+    }
+
+    #[test]
+    fn for_marker_captures_target() {
+        let src = "fn f() {\n    for(i) => var m = i\n}\n";
+        let r = parse(src);
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        fn find<'a>(node: &'a Node, out: &mut Option<&'a Node>) {
+            if node.kind == NodeKind::ForMarker {
+                *out = Some(node);
+            }
+            for c in &node.children {
+                find(c, out);
+            }
+        }
+        let mut marker = None;
+        find(&r.root, &mut marker);
+        let marker = marker.expect("未找到 ForMarker");
+        assert_eq!(marker.text.as_deref(), Some("i"));
     }
 
     #[test]
