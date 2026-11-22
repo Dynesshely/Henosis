@@ -28,6 +28,7 @@ fn main() -> ExitCode {
         "lex" => run_lex(&args[1..]),
         "parse" => run_parse(&args[1..]),
         "symbols" => run_symbols(&args[1..]),
+        "resolve" => run_resolve(&args[1..]),
         "--version" | "-V" | "version" => {
             println!("henosis {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -150,6 +151,39 @@ fn run_symbols(args: &[String]) -> ExitCode {
     } else {
         ExitCode::from(1)
     }
+}
+
+fn run_resolve(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("用法: henosis resolve <文件>");
+        return ExitCode::from(2);
+    };
+    let src = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("读取失败 {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = henosis::parser::parse(&src);
+    let table = henosis::symbols::collect(&result.root);
+    let resolution = henosis::symbols::resolve(&result.root, &table);
+    for item in resolution.resolved.iter().take(12) {
+        let symbol = &table.symbols[item.target];
+        println!("{:<16} -> {:<8} scope {}", item.name, symbol.kind, symbol.scope);
+    }
+    println!(
+        "resolved={} unresolved={}",
+        resolution.resolved.len(),
+        resolution.unresolved.len()
+    );
+    let mut names: Vec<String> = resolution.unresolved.iter().map(|u| u.name.clone()).collect();
+    names.sort();
+    names.dedup();
+    if !names.is_empty() {
+        println!("unresolved: {}", names.join(" "));
+    }
+    ExitCode::SUCCESS
 }
 
 fn run_parse(args: &[String]) -> ExitCode {
