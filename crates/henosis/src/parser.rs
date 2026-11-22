@@ -15,7 +15,7 @@ pub enum NodeKind {
     Module, Import, Decl, TypeAlias, Fn, Class, Record, Interface, Extend, Test, Macro,
     DecorationSet, View, Transaction, For, While, If, Switch, Block, ExprStmt,
     Literal, Name, DotName, Member, Call, Index, Binary, Unary, Postfix, List, Map, Tuple,
-    Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker, With, Expect, OnFail, ViewItem, ModulePath, Quote,
+    Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker, With, Expect, OnFail, ViewItem, ModulePath, Quote, TypeNullable, DecoratedType, Decorator, UnionType,
 }
 
 impl NodeKind {
@@ -38,7 +38,9 @@ impl NodeKind {
             NodeKind::Param => "Param", NodeKind::Field => "Field", NodeKind::Type => "Type", NodeKind::ForClause => "ForClause", NodeKind::ForMarker => "ForMarker",
             NodeKind::With => "With", NodeKind::Expect => "Expect", NodeKind::OnFail => "OnFail",
             NodeKind::ViewItem => "ViewItem", NodeKind::ModulePath => "ModulePath",
-            NodeKind::Quote => "Quote",
+            NodeKind::Quote => "Quote", NodeKind::TypeNullable => "TypeNullable",
+            NodeKind::DecoratedType => "DecoratedType", NodeKind::Decorator => "Decorator",
+            NodeKind::UnionType => "UnionType",
         }
     }
 }
@@ -149,7 +151,7 @@ impl<'a> Parser<'a> {
         let start = self.pos;
         let first = self.text();
         if first == "import" { self.consume_line(); return Some(self.node(NodeKind::Import, start)); }
-        if first == "type" { self.consume_line(); return Some(self.node(NodeKind::TypeAlias, start)); }
+        if first == "type" { return Some(self.parse_type_alias(start)); }
         if matches!(first, "let" | "var" | "const") { return Some(self.parse_decl(start)); }
         if first == "with" { return Some(self.parse_with(start)); }
         if first == "expect" { return Some(self.parse_expect(start)); }
@@ -183,11 +185,11 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         let mut children = Vec::new();
         if !self.at_eof() && self.kind() != TokenKind::Newline { self.pos += 1; }
-        let mut guard = 0;
-        while !self.at_eof() && self.kind() != TokenKind::Newline && !self.at_punct("=") {
+        if self.at_punct(":") {
             self.pos += 1;
-            guard += 1;
-            if guard > 64 { break; }
+            if let Some(t) = self.parse_type() {
+                children.push(t);
+            }
         }
         if self.at_punct("=") {
             self.pos += 1;
@@ -214,6 +216,12 @@ impl<'a> Parser<'a> {
             }
             if self.at_punct("(") {
                 children.extend(self.parse_params_until_rparen());
+            }
+            if self.at_punct("->") {
+                self.pos += 1;
+                if let Some(t) = self.parse_type() {
+                    children.push(t);
+                }
             }
         }
 
@@ -281,30 +289,39 @@ impl<'a> Parser<'a> {
             };
             let mut children = Vec::new();
             if self.at_punct(":") {
-                self.pos += 1;
+                self.pos += 1; // ':'
                 let ty_start = self.pos;
-                let mut depth = 0i32;
-                while !self.at_eof() && self.kind() != TokenKind::Newline {
-                    if self.at_punct("(") || self.at_punct("[") || self.at_punct("<") {
-                        depth += 1;
-                    } else if self.at_punct(")") || self.at_punct("]") || self.at_punct(">") {
-                        depth -= 1;
+                let parsed_ty = self.parse_type();
+                if parsed_ty.is_none() {
+                    self.pos = ty_start;
+                    let mut depth = 0i32;
+                    while !self.at_eof() && self.kind() != TokenKind::Newline {
+                        if self.at_punct("(") || self.at_punct("[") || self.at_punct("<") {
+                            depth += 1;
+                        } else if self.at_punct(")") || self.at_punct("]") || self.at_punct(">") {
+                            depth -= 1;
+                        }
+                        if depth <= 0 && (self.at_punct(",") || self.at_punct(")")) {
+                            break;
+                        }
+                        self.pos += 1;
                     }
-                    if depth <= 0 && (self.at_punct(",") || self.at_punct(")")) {
-                        break;
-                    }
-                    self.pos += 1;
                 }
-                let text = self.src
-                    [self.tokens[ty_start].start..self.tokens[self.pos.saturating_sub(1)].end]
-                    .to_string();
-                children.push(Node {
-                    kind: NodeKind::Type,
-                    start: ty_start,
-                    end: self.pos,
-                    text: Some(text),
-                    children: Vec::new(),
-                });
+                match parsed_ty {
+                    Some(t) => children.push(t),
+                    None => {
+                        let text = self.src
+                            [self.tokens[ty_start].start..self.tokens[self.pos.saturating_sub(1)].end]
+                            .to_string();
+                        children.push(Node {
+                            kind: NodeKind::Type,
+                            start: ty_start,
+                            end: self.pos,
+                            text: Some(text),
+                            children: Vec::new(),
+                        });
+                    }
+                }
             }
             params.push(Node {
                 kind: NodeKind::Param,
@@ -388,32 +405,41 @@ impl<'a> Parser<'a> {
             self.pos = start;
             return None;
         }
-        self.pos += 1;
+        self.pos += 1; // ':'
         let ty_start = self.pos;
-        let mut depth = 0i32;
-        while !self.at_eof() && self.kind() != TokenKind::Newline {
-            if self.at_punct("(") || self.at_punct("[") || self.at_punct("<") {
-                depth += 1;
-            } else if self.at_punct(")") || self.at_punct("]") || self.at_punct(">") {
-                depth -= 1;
+        let parsed = self.parse_type();
+        if parsed.is_none() {
+            self.pos = ty_start;
+            let mut depth = 0i32;
+            while !self.at_eof() && self.kind() != TokenKind::Newline {
+                if self.at_punct("(") || self.at_punct("[") || self.at_punct("<") {
+                    depth += 1;
+                } else if self.at_punct(")") || self.at_punct("]") || self.at_punct(">") {
+                    depth -= 1;
+                }
+                if depth <= 0 && self.at_punct("=") {
+                    break;
+                }
+                self.pos += 1;
             }
-            if depth <= 0 && self.at_punct("=") {
-                break;
-            }
-            self.pos += 1;
         }
         let mut children = Vec::new();
-        if self.pos > ty_start {
-            let text = self.src
-                [self.tokens[ty_start].start..self.tokens[self.pos.saturating_sub(1)].end]
-                .to_string();
-            children.push(Node {
-                kind: NodeKind::Type,
-                start: ty_start,
-                end: self.pos,
-                text: Some(text),
-                children: Vec::new(),
-            });
+        match parsed {
+            Some(t) => children.push(t),
+            None => {
+                if self.pos > ty_start {
+                    let text = self.src
+                        [self.tokens[ty_start].start..self.tokens[self.pos.saturating_sub(1)].end]
+                        .to_string();
+                    children.push(Node {
+                        kind: NodeKind::Type,
+                        start: ty_start,
+                        end: self.pos,
+                        text: Some(text),
+                        children: Vec::new(),
+                    });
+                }
+            }
         }
         if self.at_punct("=") {
             self.pos += 1;
@@ -617,6 +643,143 @@ impl<'a> Parser<'a> {
             text: None,
             children,
         }
+    }
+
+    /// 类型表达式：Name[.Name]* [<Args>] ['?' ] ['with' Decorator, ...]
+    fn parse_type(&mut self) -> Option<Node> {
+        self.skip_newlines();
+        let start = self.pos;
+        let mut node = self.parse_type_primary()?;
+        while self.at_punct("?") {
+            self.pos += 1;
+            node = Node {
+                kind: NodeKind::TypeNullable,
+                start,
+                end: self.pos,
+                text: None,
+                children: vec![node],
+            };
+        }
+        if self.at_word("with") {
+            self.pos += 1;
+            let mut children = vec![node];
+            loop {
+                self.skip_newlines();
+                let d_start = self.pos;
+                let text = match self.kind() {
+                    TokenKind::Ident | TokenKind::Number => {
+                        let t = self.text().to_string();
+                        self.pos += 1;
+                        t
+                    }
+                    _ => break,
+                };
+                children.push(Node {
+                    kind: NodeKind::Decorator,
+                    start: d_start,
+                    end: self.pos,
+                    text: Some(text),
+                    children: Vec::new(),
+                });
+                if self.at_punct(",") {
+                    self.pos += 1;
+                    continue;
+                }
+                break;
+            }
+            node = Node {
+                kind: NodeKind::DecoratedType,
+                start,
+                end: self.pos,
+                text: None,
+                children,
+            };
+        }
+        Some(node)
+    }
+
+    fn parse_type_primary(&mut self) -> Option<Node> {
+        let start = self.pos;
+        if self.kind() != TokenKind::Ident {
+            return None;
+        }
+        let mut name = self.text().to_string();
+        self.pos += 1;
+        while self.at_punct(".") && self.kind_at(self.pos + 1) == TokenKind::Ident {
+            name.push('.');
+            name.push_str(self.text_at(self.pos + 1));
+            self.pos += 2;
+        }
+        let mut children = Vec::new();
+        if self.at_punct("<") {
+            self.pos += 1;
+            loop {
+                self.skip_newlines();
+                if self.at_punct(">") {
+                    self.pos += 1;
+                    break;
+                }
+                match self.parse_type() {
+                    Some(t) => children.push(t),
+                    None => break,
+                }
+                self.skip_newlines();
+                if self.at_punct(",") {
+                    self.pos += 1;
+                    continue;
+                }
+                if self.at_punct(">") {
+                    self.pos += 1;
+                }
+                break;
+            }
+        }
+        Some(Node {
+            kind: NodeKind::Type,
+            start,
+            end: self.pos,
+            text: Some(name),
+            children,
+        })
+    }
+
+    fn parse_type_alias(&mut self, start: usize) -> Node {
+        self.pos += 1; // type
+        if self.kind() == TokenKind::Ident {
+            self.pos += 1; // 别名
+        }
+        let mut children = Vec::new();
+        if self.at_punct("=") {
+            self.pos += 1;
+            let mut members = Vec::new();
+            loop {
+                self.skip_newlines();
+                match self.parse_type() {
+                    Some(t) => members.push(t),
+                    None => break,
+                }
+                if self.at_punct("|") {
+                    self.pos += 1;
+                    continue;
+                }
+                break;
+            }
+            if members.len() == 1 {
+                children.push(members.remove(0));
+            } else if !members.is_empty() {
+                children.push(Node {
+                    kind: NodeKind::UnionType,
+                    start,
+                    end: self.pos,
+                    text: None,
+                    children: members,
+                });
+            }
+        }
+        self.consume_expression_until_line_end();
+        let mut node = self.node(NodeKind::TypeAlias, start);
+        node.children = children;
+        node
     }
 
     fn parse_with(&mut self, start: usize) -> Node {
@@ -1415,6 +1578,52 @@ mod tests {
         let node = expr_of("(a, b) => a + b");
         assert_eq!(node.kind, NodeKind::Lambda);
         assert_eq!(node.children.len(), 3);
+    }
+
+    fn first_decl_type(src: &str) -> Node {
+        let r = parse(src);
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        let decl = &r.root.children[0];
+        decl.children[0].clone()
+    }
+
+    #[test]
+    fn generic_type_nests() {
+        let t = first_decl_type("let x: List<Map<String, Integer>> = a\n");
+        assert_eq!(t.kind, NodeKind::Type);
+        assert_eq!(t.text.as_deref(), Some("List"));
+        assert_eq!(t.children[0].text.as_deref(), Some("Map"));
+        assert_eq!(t.children[0].children.len(), 2);
+    }
+
+    #[test]
+    fn nullable_type_wraps() {
+        let t = first_decl_type("let x: Integer? = null\n");
+        assert_eq!(t.kind, NodeKind::TypeNullable);
+        assert_eq!(t.children[0].text.as_deref(), Some("Integer"));
+    }
+
+    #[test]
+    fn decorated_type_collects_decorators() {
+        let t = first_decl_type("let x: int with 32b, unsigned = 1\n");
+        assert_eq!(t.kind, NodeKind::DecoratedType);
+        let names: Vec<&str> = t.children[1..]
+            .iter()
+            .filter_map(|c| c.text.as_deref())
+            .collect();
+        assert_eq!(names, vec!["32b", "unsigned"]);
+    }
+
+    #[test]
+    fn union_type_alias() {
+        let src = "type Action = Attack | Defend | Flee\n";
+        let r = parse(src);
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        let alias = &r.root.children[0];
+        assert_eq!(alias.kind, NodeKind::TypeAlias);
+        let union = &alias.children[0];
+        assert_eq!(union.kind, NodeKind::UnionType);
+        assert_eq!(union.children.len(), 3);
     }
 
     #[test]
