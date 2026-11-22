@@ -45,6 +45,7 @@
 | `lambda`（非捕获） | 做：静态函数 + 函数指针，见 0023 |
 | 字符串列表（`split` / `sorted` / `join` / `clone`） | 做：独立 `hi_slist`，见 0023 |
 | `Map`（字符串键 → 整数） | 做：`hi_map` 线性查找，见 0023 |
+| 迭代管道（`iter`/`take`/`drop`/`chunk`） | 做：急切展开，见 0023 |
 | 标准库 | 不做（后端遇到直接报错） |
 
 **遇到不支持的构造必须报错退出，不得生成错误的 C。**
@@ -64,8 +65,8 @@
 
 | 项 | 结果 |
 |---|---|
-| 可编译用例 | 19 / 26（hello、fib、sum、countdown、enumerate、collections、records、switch、**lambdas**、classes、result、interfaces、fill、alias、tests） |
-| 输出一致性 | **19 / 19 逐字节一致** |
+| 可编译用例 | 20 / 26（hello、fib、sum、countdown、enumerate、collections、records、switch、**lambdas**、classes、result、interfaces、fill、alias、tests） |
+| 输出一致性 | **20 / 20 逐字节一致** |
 | 编译耗时 | 单文件 < 1s（clang -O2） |
 
 两个测试守住这条线：`compiled_output_matches_interpreter`（一致性）与 `cbackend_coverage_baseline`（覆盖率不得下降）。

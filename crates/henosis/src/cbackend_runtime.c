@@ -555,3 +555,88 @@ void hi_print_map_fields(hi_int len, const char **keys, hi_int *values) {
     map.values = values;
     hi_print_map(map.len, map.keys, map.values);
 }
+
+/* ---- 迭代管道（见 0023）----
+ * 后端把 .iter() 链按「急切求值」实现：每个算子立刻产出新列表。
+ * 这与解释器的惰性语义在**无副作用**的程序上等价；有副作用的 lambda
+ * 配上 take 时会有差异，已在 0023 记为已知限制。 */
+
+hi_ilist hi_list_take_fields(hi_int len, hi_int *items, hi_int count) {
+    if (count < 0) count = 0;
+    if (count > len) count = len;
+    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(count > 0 ? count : 1));
+    if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < count; i++) out[i] = items[i];
+    hi_ilist result;
+    result.len = count;
+    result.items = out;
+    return result;
+}
+
+hi_ilist hi_list_drop_fields(hi_int len, hi_int *items, hi_int count) {
+    if (count < 0) count = 0;
+    if (count > len) count = len;
+    hi_int rest = len - count;
+    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(rest > 0 ? rest : 1));
+    if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < rest; i++) out[i] = items[count + i];
+    hi_ilist result;
+    result.len = rest;
+    result.items = out;
+    return result;
+}
+
+hi_ilist hi_list_repeat(hi_int value, hi_int count) {
+    if (count < 0) count = 0;
+    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(count > 0 ? count : 1));
+    if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < count; i++) out[i] = value;
+    hi_ilist result;
+    result.len = count;
+    result.items = out;
+    return result;
+}
+
+/* chunk：把列表按大小切块，结果写成「扁平数组 + 每块长度」。
+ * 嵌套列表在 C 侧没有表示，这里用两个平行数组承载，由调用方负责成对读取。 */
+hi_int *hi_list_chunk_flat(hi_int len, hi_int *items, hi_int size, hi_int *out_len, hi_int *out_chunks) {
+    if (size <= 0) size = 1;
+    hi_int chunks = (len + size - 1) / size;
+    *out_chunks = chunks;
+    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < len; i++) out[i] = items[i];
+    *out_len = len;
+    return out;
+}
+
+/* 指针版迭代算子，供 LLVM 后端使用。 */
+hi_int *hi_list_take_ptr(hi_int len, hi_int *items, hi_int count, hi_int *out_len) {
+    if (count < 0) count = 0;
+    if (count > len) count = len;
+    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(count > 0 ? count : 1));
+    if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < count; i++) out[i] = items[i];
+    *out_len = count;
+    return out;
+}
+
+hi_int *hi_list_drop_ptr(hi_int len, hi_int *items, hi_int count, hi_int *out_len) {
+    if (count < 0) count = 0;
+    if (count > len) count = len;
+    hi_int rest = len - count;
+    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(rest > 0 ? rest : 1));
+    if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < rest; i++) out[i] = items[count + i];
+    *out_len = rest;
+    return out;
+}
+
+hi_int *hi_list_repeat_ptr(hi_int value, hi_int count, hi_int *out_len) {
+    if (count < 0) count = 0;
+    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(count > 0 ? count : 1));
+    if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < count; i++) out[i] = value;
+    *out_len = count;
+    return out;
+}

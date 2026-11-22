@@ -1060,6 +1060,27 @@ impl<'a> Backend<'a> {
                         match builtin.as_str() {
                             "split" => return "hi_slist".to_string(),
                             "keys" => return "hi_slist".to_string(),
+                            "iter" | "take" | "drop" | "repeat" => {
+                                return "hi_ilist".to_string()
+                            }
+                            "to" => {
+                                // to(.list) 是迭代链的终点；to(.upper/.lower) 返回字符串
+                                let label = node
+                                    .children
+                                    .iter()
+                                    .skip(1)
+                                    .filter(|c| c.kind == NodeKind::Param)
+                                    .filter_map(|p| p.children.first())
+                                    .filter_map(|e| e.text.clone())
+                                    .next()
+                                    .unwrap_or_default();
+                                let label = label.trim_start_matches('.').to_string();
+                                return if label == "list" {
+                                    "hi_ilist".to_string()
+                                } else {
+                                    "const char*".to_string()
+                                };
+                            }
                             "get" => return "hi_int".to_string(),
                             "sorted" | "clone" | "map" | "filter" => {
                                 // sorted / clone 保持元素类型
@@ -1343,6 +1364,37 @@ impl<'a> Backend<'a> {
                 self.line("}".to_string());
                 return Ok(());
             }
+        }
+        // chunk 迭代：for block in xs.iter().chunk(n) —— 展开成按块取子列表
+        if let Some((source, size_node)) = iter_as_chunk(iterable) {
+            let source_code = self.emit_expr(&source)?;
+            let size = self.emit_expr(&size_node)?;
+            let holder = self.fresh();
+            self.line(format!("hi_ilist {holder} = {source_code};"));
+            let counter = self.fresh();
+            self.declare_int(&counter);
+            self.declare_int(&name);
+            self.line(format!(
+                "for (hi_int {counter} = 0; {counter} < {holder}.len; {counter} += {size}) {{"
+            ));
+            self.indent += 1;
+            let take = self.fresh();
+            self.line(format!(
+                "hi_int {take} = ({holder}.len - {counter} < {size}) ? ({holder}.len - {counter}) : {size};"
+            ));
+            let slice_items = self.fresh();
+            self.line(format!(
+                "hi_int *{slice_items} = malloc(sizeof(hi_int) * (size_t){take});"
+            ));
+            self.line(format!(
+                "for (hi_int j = 0; j < {take}; j++) {slice_items}[j] = {holder}.items[{counter} + j];"
+            ));
+            self.line(format!("hi_ilist {name} = {{ {take}, {slice_items} }};"));
+            self.lists.insert(name.clone());
+            self.emit_stmt(body)?;
+            self.indent -= 1;
+            self.line("}".to_string());
+            return Ok(());
         }
         // 列表迭代：for x in xs / for i, x in xs
         let bindings: Vec<String> = pattern
@@ -1874,6 +1926,8 @@ impl<'a> Backend<'a> {
                 return match label.as_str() {
                     "upper" => Ok(format!("hi_str_upper({value})")),
                     "lower" => Ok(format!("hi_str_lower({value})")),
+                    // .to(.list)：迭代管道的结果本来就是列表，恒等
+                    "list" => Ok(value),
                     other => Err(format!("C 后端不支持的 to(.{other})")),
                 };
             }
@@ -1896,8 +1950,46 @@ impl<'a> Backend<'a> {
                 }
             }
             if receiver_ty == "hi_ilist" {
+                // Iter.repeat(v).take(n)：无限源唯一的用法，直接生成定长列表
+                if method == "take" {
+                    if let Some(inner) = receiver_as_iter_repeat(receiver) {
+                        let value_code = self.emit_expr(&inner)?;
+                        let count = match node
+                            .children
+                            .iter()
+                            .skip(1)
+                            .filter(|c| c.kind == NodeKind::Param)
+                            .filter_map(|p| p.children.first())
+                            .next()
+                        {
+                            Some(expr) => self.emit_expr(expr)?,
+                            None => "0".to_string(),
+                        };
+                        return Ok(format!("hi_list_repeat({value_code}, {count})"));
+                    }
+                }
                 let value = self.emit_expr(receiver)?;
                 let rendered = match method {
+                    "iter" => value.clone(),
+                    "take" | "drop" => {
+                        let count = match node
+                            .children
+                            .iter()
+                            .skip(1)
+                            .filter(|c| c.kind == NodeKind::Param)
+                            .filter_map(|p| p.children.first())
+                            .next()
+                        {
+                            Some(expr) => self.emit_expr(expr)?,
+                            None => "0".to_string(),
+                        };
+                        let runtime = if method == "take" {
+                            "hi_list_take_fields"
+                        } else {
+                            "hi_list_drop_fields"
+                        };
+                        format!("{runtime}({value}.len, {value}.items, {count})")
+                    }
                     "map" | "filter" => {
                         let Some(param) = node
                             .children
@@ -2281,6 +2373,91 @@ fn zero_of_ctype(ty: &str) -> &'static str {
         "void" => "",
         _ => "0",
     }
+}
+
+/// 识别 `xs.iter().chunk(n)`，返回 (源表达式, 块大小表达式)。
+fn iter_as_chunk(node: &Node) -> Option<(Node, Node)> {
+    if node.kind != NodeKind::Call {
+        return None;
+    }
+    let callee = node.children.first()?;
+    if callee.kind != NodeKind::Member {
+        return None;
+    }
+    let method = callee
+        .text
+        .clone()
+        .unwrap_or_default()
+        .trim_start_matches("?.")
+        .trim_start_matches('.')
+        .to_string();
+    if method != "chunk" {
+        return None;
+    }
+    let receiver = callee.children.first()?;
+    // 接收者是 xs.iter() 时，真正的源是 xs
+    let source = if receiver.kind == NodeKind::Call {
+        let inner_callee = receiver.children.first()?;
+        if inner_callee.kind == NodeKind::Member {
+            let inner_method = inner_callee
+                .text
+                .clone()
+                .unwrap_or_default()
+                .trim_start_matches("?.")
+                .trim_start_matches('.')
+                .to_string();
+            if inner_method == "iter" {
+                inner_callee.children.first()?.clone()
+            } else {
+                receiver.clone()
+            }
+        } else {
+            receiver.clone()
+        }
+    } else {
+        receiver.clone()
+    };
+    let size = node
+        .children
+        .iter()
+        .skip(1)
+        .filter(|c| c.kind == NodeKind::Param)
+        .filter_map(|p| p.children.first())
+        .next()?
+        .clone();
+    Some((source, size))
+}
+
+/// 识别 `Iter.repeat(v)` 这个调用，返回它的实参。
+fn receiver_as_iter_repeat(node: &Node) -> Option<Node> {
+    if node.kind != NodeKind::Call {
+        return None;
+    }
+    let callee = node.children.first()?;
+    if callee.kind != NodeKind::Member {
+        return None;
+    }
+    let method = callee
+        .text
+        .clone()
+        .unwrap_or_default()
+        .trim_start_matches("?.")
+        .trim_start_matches('.')
+        .to_string();
+    if method != "repeat" {
+        return None;
+    }
+    let base = callee.children.first()?;
+    if base.text.as_deref() != Some("Iter") {
+        return None;
+    }
+    node.children
+        .iter()
+        .skip(1)
+        .filter(|c| c.kind == NodeKind::Param)
+        .filter_map(|p| p.children.first())
+        .next()
+        .cloned()
 }
 
 /// 收集表达式里引用到的名字（用于 lambda 捕获检查）。

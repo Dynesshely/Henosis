@@ -422,6 +422,9 @@ impl<'a> Llvm<'a> {
         out.push_str("declare i64* @hi_list_clone(i64, i64*);\n");
         out.push_str("declare i64* @hi_list_map(i64, i64*, i64 (i64)*, i64*);\n");
         out.push_str("declare i64* @hi_list_sorted(i64, i64*);\n");
+        out.push_str("declare i64* @hi_list_take_ptr(i64, i64*, i64, i64*);\n");
+        out.push_str("declare i64* @hi_list_drop_ptr(i64, i64*, i64, i64*);\n");
+        out.push_str("declare i64* @hi_list_repeat_ptr(i64, i64, i64*);\n");
         out.push_str("declare i64 @hi_list_sum(i64, i64*);\n");
         out.push_str("declare i8* @hi_list_join(i64, i64*, i8*);\n");
         out.push_str("declare i64* @hi_list_filter(i64, i64*, i64 (i64)*, i64*);\n");
@@ -720,6 +723,10 @@ impl<'a> Llvm<'a> {
                     .map(|r| self.expr_type_of(r))
                     .unwrap_or_else(|| "i64".to_string());
                 match (receiver_ty.as_str(), method.as_str()) {
+                    ("%hi_ilist", "iter" | "take" | "drop") => "%hi_ilist".to_string(),
+                    ("%hi_ilist", "to") => "%hi_ilist".to_string(),
+                    (_, "repeat") => "%hi_ilist".to_string(),
+                    (_, "to") => "%hi_ilist".to_string(),
                     ("%hi_map", "keys") => "%hi_slist".to_string(),
                     ("%hi_map", "get") => "i64".to_string(),
                     ("%hi_map", "length") => "i64".to_string(),
@@ -1163,6 +1170,7 @@ impl<'a> Llvm<'a> {
             | NodeKind::Extend
             | NodeKind::Namespace
             | NodeKind::Using
+            | NodeKind::Test
             | NodeKind::Class
             | NodeKind::Interface
             | NodeKind::Extend => Ok(()),
@@ -1527,6 +1535,83 @@ impl<'a> Llvm<'a> {
             .iter()
             .find(|c| c.kind == NodeKind::Block || c.kind == NodeKind::ExprStmt)
             .ok_or_else(|| "for 缺少循环体".to_string())?;
+
+        // chunk 迭代：for block in xs.iter().chunk(n)
+        // 每块是源列表的连续切片，直接取指针即可，不必复制。
+        if let Some((source, size_node)) = iter_as_chunk(iterable) {
+            let (source_value, _) = self.emit_expr(&source)?;
+            let (size_value, size_ty) = self.emit_expr(&size_node)?;
+            let size_value = if size_ty != "i64" {
+                self.widen(&size_value, &size_ty, "i64")?
+            } else {
+                size_value
+            };
+            let holder = self.fresh();
+            self.line(format!("{holder} = alloca %hi_ilist"));
+            self.line(format!("store %hi_ilist {source_value}, %hi_ilist* {holder}"));
+            let len_ptr = self.fresh();
+            self.line(format!(
+                "{len_ptr} = getelementptr %hi_ilist, %hi_ilist* {holder}, i32 0, i32 0"
+            ));
+            let len_value = self.fresh();
+            self.line(format!("{len_value} = load i64, i64* {len_ptr}"));
+            let items_ptr = self.fresh();
+            self.line(format!(
+                "{items_ptr} = getelementptr %hi_ilist, %hi_ilist* {holder}, i32 0, i32 1"
+            ));
+            let items = self.fresh();
+            self.line(format!("{items} = load i64*, i64** {items_ptr}"));
+
+            let counter_slot = format!("%{}.chunk.counter", name);
+            self.line(format!("{counter_slot} = alloca i64"));
+            self.line(format!("store i64 0, i64* {counter_slot}"));
+            let head = self.fresh_label("chunk_head");
+            let body_label = self.fresh_label("chunk_body");
+            let done_label = self.fresh_label("chunk_done");
+            self.line(format!("br label %{head}"));
+            self.line(format!("{head}:"));
+            let i_value = self.fresh();
+            self.line(format!("{i_value} = load i64, i64* {counter_slot}"));
+            let more = self.fresh();
+            self.line(format!("{more} = icmp slt i64 {i_value}, {len_value}"));
+            self.line(format!("br i1 {more}, label %{body_label}, label %{done_label}"));
+            self.line(format!("{body_label}:"));
+
+            let remaining = self.fresh();
+            self.line(format!("{remaining} = sub i64 {len_value}, {i_value}"));
+            let over = self.fresh();
+            self.line(format!("{over} = icmp slt i64 {remaining}, {size_value}"));
+            let take = self.fresh();
+            self.line(format!(
+                "{take} = select i1 {over}, i64 {remaining}, i64 {size_value}"
+            ));
+            let slice_ptr = self.fresh();
+            self.line(format!(
+                "{slice_ptr} = getelementptr i64, i64* {items}, i64 {i_value}"
+            ));
+            let block_slot = format!("%{}.chunk.block", name);
+            self.line(format!("{block_slot} = alloca %hi_ilist"));
+            let with_len = self.fresh();
+            self.line(format!("{with_len} = insertvalue %hi_ilist undef, i64 {take}, 0"));
+            let complete = self.fresh();
+            self.line(format!(
+                "{complete} = insertvalue %hi_ilist {with_len}, i64* {slice_ptr}, 1"
+            ));
+            self.line(format!("store %hi_ilist {complete}, %hi_ilist* {block_slot}"));
+            self.slots.insert(name.clone(), block_slot);
+            self.lists.insert(name.clone());
+
+            self.emit_stmt(body)?;
+
+            let next_value = self.fresh();
+            self.line(format!("{next_value} = load i64, i64* {counter_slot}"));
+            let advanced = self.fresh();
+            self.line(format!("{advanced} = add i64 {next_value}, {size_value}"));
+            self.line(format!("store i64 {advanced}, i64* {counter_slot}"));
+            self.line(format!("br label %{head}"));
+            self.line(format!("{done_label}:"));
+            return Ok(());
+        }
 
         // 列表迭代：for x in xs / for i, x in xs
         if iterable.kind == NodeKind::Name {
@@ -2561,8 +2646,9 @@ impl<'a> Llvm<'a> {
                     return Err("to 缺少接收者".to_string());
                 };
                 let (value, ty) = self.emit_expr(receiver_node)?;
-                if ty != "i8*" {
-                    return Err("to 需要字符串接收者".to_string());
+                let is_list = ty == "%hi_ilist";
+                if ty != "i8*" && !is_list {
+                    return Err("to 需要字符串或列表接收者".to_string());
                 }
                 let label = node
                     .children
@@ -2575,6 +2661,8 @@ impl<'a> Llvm<'a> {
                     .unwrap_or_default();
                 let label = label.trim_start_matches('.').trim_start_matches('?').to_string();
                 let fname = match label.as_str() {
+                    // .to(.list)：迭代管道的结果本来就是列表，恒等
+                    "list" => return Ok((value, ty)),
                     "upper" => "hi_str_upper",
                     "lower" => "hi_str_lower",
                     other => return Err(format!("LLVM 后端不支持的 to(.{other})")),
@@ -2627,8 +2715,55 @@ impl<'a> Llvm<'a> {
                 ));
                 return Ok((complete, "%hi_slist".to_string()));
             }
-            if receiver_ty == "%hi_ilist" && matches!(method.as_str(), "sorted" | "join" | "sum")
+            if receiver_ty == "%hi_ilist"
+                && matches!(method.as_str(), "sorted" | "join" | "sum" | "iter" | "take" | "drop")
             {
+                // Iter.repeat(v).take(n)：无限源唯一的用法
+                if method == "take" {
+                    if let Some(inner) = receiver_as_iter_repeat(callee.children.first()) {
+                        let (value_code, value_ty) = self.emit_expr(&inner)?;
+                        let value_code = if value_ty != "i64" {
+                            self.widen(&value_code, &value_ty, "i64")?
+                        } else {
+                            value_code
+                        };
+                        let count = match node
+                            .children
+                            .iter()
+                            .skip(1)
+                            .filter(|c| c.kind == NodeKind::Param)
+                            .filter_map(|p| p.children.first())
+                            .next()
+                        {
+                            Some(expr) => {
+                                let (v, t) = self.emit_expr(expr)?;
+                                if t != "i64" {
+                                    self.widen(&v, &t, "i64")?
+                                } else {
+                                    v
+                                }
+                            }
+                            None => "0".to_string(),
+                        };
+                        let out_len = self.fresh();
+                        self.line(format!("{out_len} = alloca i64"));
+                        let copied = self.fresh();
+                        self.line(format!(
+                            "{copied} = call i64* @hi_list_repeat_ptr(i64 {value_code}, i64 {count}, i64* {out_len})"
+                        ));
+                        let real_len = self.fresh();
+                        self.line(format!("{real_len} = load i64, i64* {out_len}"));
+                        let with_len = self.fresh();
+                        self.line(format!(
+                            "{with_len} = insertvalue %hi_ilist undef, i64 {real_len}, 0"
+                        ));
+                        let complete = self.fresh();
+                        self.line(format!(
+                            "{complete} = insertvalue %hi_ilist {with_len}, i64* {copied}, 1"
+                        ));
+                        return Ok((complete, "%hi_ilist".to_string()));
+                    }
+                }
                 let receiver_node = callee
                     .children
                     .first()
@@ -2664,6 +2799,60 @@ impl<'a> Llvm<'a> {
                 let items = self.fresh();
                 self.line(format!("{items} = load i64*, i64** {items_ptr}"));
                 match method.as_str() {
+                    "iter" | "take" | "drop" => {
+                        if method == "iter" {
+                            // .iter() 恒等：把值重新包成 %hi_ilist
+                            let with_len = self.fresh();
+                            self.line(format!(
+                                "{with_len} = insertvalue %hi_ilist undef, i64 {len_value}, 0"
+                            ));
+                            let complete = self.fresh();
+                            self.line(format!(
+                                "{complete} = insertvalue %hi_ilist {with_len}, i64* {items}, 1"
+                            ));
+                            return Ok((complete, "%hi_ilist".to_string()));
+                        }
+                        let count = match node
+                            .children
+                            .iter()
+                            .skip(1)
+                            .filter(|c| c.kind == NodeKind::Param)
+                            .filter_map(|p| p.children.first())
+                            .next()
+                        {
+                            Some(expr) => {
+                                let (v, t) = self.emit_expr(expr)?;
+                                if t != "i64" {
+                                    self.widen(&v, &t, "i64")?
+                                } else {
+                                    v
+                                }
+                            }
+                            None => "0".to_string(),
+                        };
+                        let out_len = self.fresh();
+                        self.line(format!("{out_len} = alloca i64"));
+                        let runtime = if method == "take" {
+                            "hi_list_take_ptr"
+                        } else {
+                            "hi_list_drop_ptr"
+                        };
+                        let copied = self.fresh();
+                        self.line(format!(
+                            "{copied} = call i64* @{runtime}(i64 {len_value}, i64* {items}, i64 {count}, i64* {out_len})"
+                        ));
+                        let real_len = self.fresh();
+                        self.line(format!("{real_len} = load i64, i64* {out_len}"));
+                        let with_len = self.fresh();
+                        self.line(format!(
+                            "{with_len} = insertvalue %hi_ilist undef, i64 {real_len}, 0"
+                        ));
+                        let complete = self.fresh();
+                        self.line(format!(
+                            "{complete} = insertvalue %hi_ilist {with_len}, i64* {copied}, 1"
+                        ));
+                        return Ok((complete, "%hi_ilist".to_string()));
+                    }
                     "sum" => {
                         let out = self.fresh();
                         self.line(format!(
@@ -2817,9 +3006,29 @@ impl<'a> Llvm<'a> {
                 .to_string();
             if matches!(method.as_str(), "map" | "filter" | "fold") {
                 if let Some(receiver) = callee.children.first() {
-                    if let Some(base) = receiver.text.clone() {
-                        if self.lists.contains(&base) {
-                            if let Some(slot) = self.slots.get(&base).cloned() {
+                    {
+                        // 接收者可以是变量，也可以是前一步的结果（链式）
+                        let slot = match receiver.text.clone().filter(|_| {
+                            receiver.kind == NodeKind::Name
+                                && self
+                                    .slots
+                                    .contains_key(&receiver.text.clone().unwrap_or_default())
+                        }) {
+                            Some(base) => Some(self.slots.get(&base).cloned().unwrap()),
+                            None => match self.emit_expr(receiver) {
+                                Ok((value, ty)) if ty == "%hi_ilist" => {
+                                    let temp = self.fresh();
+                                    self.line(format!("{temp} = alloca %hi_ilist"));
+                                    self.line(format!(
+                                        "store %hi_ilist {value}, %hi_ilist* {temp}"
+                                    ));
+                                    Some(temp)
+                                }
+                                _ => None,
+                            },
+                        };
+                        if let Some(slot) = slot {
+                            {
                                 let len_ptr = self.fresh();
                                 self.line(format!(
                                     "{len_ptr} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 0"
@@ -3483,6 +3692,90 @@ fn is_postfix_when(node: &Node) -> bool {
         return false;
     };
     inner.kind == NodeKind::Binary && inner.text.as_deref() == Some("when")
+}
+
+/// 识别 `xs.iter().chunk(n)`，返回 (源表达式, 块大小表达式)。
+fn iter_as_chunk(node: &Node) -> Option<(Node, Node)> {
+    if node.kind != NodeKind::Call {
+        return None;
+    }
+    let callee = node.children.first()?;
+    if callee.kind != NodeKind::Member {
+        return None;
+    }
+    let method = callee
+        .text
+        .clone()
+        .unwrap_or_default()
+        .trim_start_matches("?.")
+        .trim_start_matches('.')
+        .to_string();
+    if method != "chunk" {
+        return None;
+    }
+    let receiver = callee.children.first()?;
+    let source = if receiver.kind == NodeKind::Call {
+        let inner = receiver.children.first()?;
+        if inner.kind == NodeKind::Member {
+            let inner_method = inner
+                .text
+                .clone()
+                .unwrap_or_default()
+                .trim_start_matches("?.")
+                .trim_start_matches('.')
+                .to_string();
+            if inner_method == "iter" {
+                inner.children.first()?.clone()
+            } else {
+                receiver.clone()
+            }
+        } else {
+            receiver.clone()
+        }
+    } else {
+        receiver.clone()
+    };
+    let size = node
+        .children
+        .iter()
+        .skip(1)
+        .filter(|c| c.kind == NodeKind::Param)
+        .filter_map(|p| p.children.first())
+        .next()?
+        .clone();
+    Some((source, size))
+}
+
+/// 识别 `Iter.repeat(v)`，返回它的实参。
+fn receiver_as_iter_repeat(node: Option<&Node>) -> Option<Node> {
+    let node = node?;
+    if node.kind != NodeKind::Call {
+        return None;
+    }
+    let callee = node.children.first()?;
+    if callee.kind != NodeKind::Member {
+        return None;
+    }
+    let method = callee
+        .text
+        .clone()
+        .unwrap_or_default()
+        .trim_start_matches("?.")
+        .trim_start_matches('.')
+        .to_string();
+    if method != "repeat" {
+        return None;
+    }
+    if callee.children.first()?.text.as_deref() != Some("Iter") {
+        return None;
+    }
+    node.children
+        .iter()
+        .skip(1)
+        .filter(|c| c.kind == NodeKind::Param)
+        .filter_map(|p| p.children.first())
+        .next()
+        .cloned()
 }
 
 /// 收集表达式里引用到的名字（lambda 捕获检查用）。
