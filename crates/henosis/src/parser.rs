@@ -15,7 +15,7 @@ pub enum NodeKind {
     Module, Import, Decl, TypeAlias, Fn, Class, Record, Interface, Extend, Test, Macro,
     DecorationSet, View, Transaction, For, While, If, Switch, Block, ExprStmt,
     Literal, Name, DotName, Member, Call, Index, Binary, Unary, Postfix, List, Map, Tuple,
-    Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker, With, Expect, OnFail, ViewItem, ModulePath, Quote, TypeNullable, DecoratedType, Decorator, UnionType, ImportBinding, Wildcard,
+    Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker, With, Expect, OnFail, ViewItem, ModulePath, Quote, TypeNullable, DecoratedType, Decorator, UnionType, ImportBinding, Wildcard, DefaultValue,
 }
 
 impl NodeKind {
@@ -40,7 +40,7 @@ impl NodeKind {
             NodeKind::ViewItem => "ViewItem", NodeKind::ModulePath => "ModulePath",
             NodeKind::Quote => "Quote", NodeKind::TypeNullable => "TypeNullable",
             NodeKind::DecoratedType => "DecoratedType", NodeKind::Decorator => "Decorator",
-            NodeKind::UnionType => "UnionType", NodeKind::ImportBinding => "ImportBinding", NodeKind::Wildcard => "Wildcard",
+            NodeKind::UnionType => "UnionType", NodeKind::ImportBinding => "ImportBinding", NodeKind::Wildcard => "Wildcard", NodeKind::DefaultValue => "DefaultValue",
         }
     }
 }
@@ -351,6 +351,19 @@ impl<'a> Parser<'a> {
                             children: Vec::new(),
                         });
                     }
+                }
+            }
+            if self.at_punct("=") {
+                self.pos += 1;
+                if let Some(expr) = self.try_parse_expr() {
+                    let end = expr.end;
+                    children.push(Node {
+                        kind: NodeKind::DefaultValue,
+                        start: param_start,
+                        end,
+                        text: None,
+                        children: vec![expr],
+                    });
                 }
             }
             params.push(Node {
