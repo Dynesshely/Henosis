@@ -28,9 +28,12 @@ fn round4(n: usize) -> usize {
 
 /// 格式化整段源码。
 pub fn format_source(src: &str) -> String {
-    let trailing_newline = src.ends_with('\n');
-    let mut lines: Vec<String> = src.split('\n').map(|l| l.trim_end().to_string()).collect();
-    if trailing_newline {
+    let mut lines: Vec<String> = src
+        .split('\n')
+        .map(|l| l.trim_end().to_string())
+        .collect();
+    // split 会在末尾多出一段空串（源码以换行结尾时）
+    if lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
     }
 
@@ -39,9 +42,31 @@ pub fn format_source(src: &str) -> String {
     lines = pass_field(&lines, &mask);
     lines = pass_comment(&lines, &mask);
 
+    let lines = normalize_blank_lines(lines);
     let mut out = lines.join("\n");
-    if trailing_newline {
-        out.push('\n');
+    out.push('\n');
+    out
+}
+
+/// 空行规范化：开头不留空行，连续空行压成一行，结尾恰好一个换行。
+fn normalize_blank_lines(lines: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut previous_blank = true; // 开头视为"已有空行"，从而丢掉前导空行
+    for line in lines {
+        let blank = line.trim().is_empty();
+        if blank {
+            if previous_blank {
+                continue;
+            }
+            previous_blank = true;
+            out.push(String::new());
+            continue;
+        }
+        previous_blank = false;
+        out.push(line);
+    }
+    while matches!(out.last(), Some(l) if l.trim().is_empty()) {
+        out.pop();
     }
     out
 }
@@ -354,8 +379,37 @@ mod tests {
     }
 
     #[test]
-    fn trailing_newline_preserved() {
-        assert!(format_source("let a = 1\n").ends_with('\n'));
-        assert!(!format_source("let a = 1").ends_with('\n'));
+    fn trailing_newline_is_added() {
+        // 约定：输出永远以恰好一个换行结尾（编辑器写入磁盘时更安全）
+        assert_eq!(format_source("let a = 1\n"), "let a = 1\n");
+        assert_eq!(format_source("let a = 1"), "let a = 1\n");
+    }
+}
+
+#[cfg(test)]
+mod normalize_tests {
+    use super::*;
+
+    #[test]
+    fn collapses_blank_runs() {
+        let out = format_source("let a = 1\n\n\n\nlet b = 2\n");
+        assert_eq!(out, "let a = 1\n\nlet b = 2\n");
+    }
+
+    #[test]
+    fn ensures_single_trailing_newline() {
+        assert_eq!(format_source("let a = 1"), "let a = 1\n");
+        assert_eq!(format_source("let a = 1\n\n\n"), "let a = 1\n");
+    }
+
+    #[test]
+    fn drops_leading_blank_lines() {
+        assert_eq!(format_source("\n\nlet a = 1\n"), "let a = 1\n");
+    }
+
+    #[test]
+    fn normalization_is_idempotent() {
+        let once = format_source("\n\nlet a = 1\n\n\n\nlet b = 2\n\n");
+        assert_eq!(format_source(&once), once);
     }
 }
