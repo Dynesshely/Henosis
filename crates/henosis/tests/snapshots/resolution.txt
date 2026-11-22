@@ -26,6 +26,7 @@
 11-composition-and-extension.henosis 5 3
 11-result.henosis 7 11
 12-data-and-processing.henosis 8 4
+12-interfaces.henosis 5 5
 13-numerics-and-decorators.henosis 0 7
 14-naming.henosis 1 4
 15-modules.henosis 5 1
