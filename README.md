@@ -37,7 +37,7 @@ The project is a **working prototype with three execution paths**. Lexer, parser
 
 ## How to install
 
-Henosis builds from source and needs **Rust 1.85 or newer** (edition 2024). A C compiler is required only for the C backend.
+Henosis builds from source and needs **Rust 1.85 or newer** (edition 2024). A C compiler (`clang` or `cc`, or `HENOSIS_CC` to override) is required for both native backends — the LLVM backend emits IR and then links it with the shared runtime using the same toolchain.
 
 ```bash
 git clone https://github.com/Dynesshely/Henosis.git

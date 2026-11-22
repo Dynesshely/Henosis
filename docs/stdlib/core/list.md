@@ -25,7 +25,13 @@
 | `sorted` | `xs.sorted(by: (T, T) => Integer = natural) -> List<T>` | 稳定排序；`T` 需可比较 |
 | `distinct` | `xs.distinct() -> List<T>` | 按首次出现保序 |
 | `contains` | `xs.contains(x: T) -> Boolean` | 按元素相等判定 |
-| `join` | `xs.join(sep: String) -> String` | 仅 `List<String>`；字符串归并的唯一实现 |
+| `join` | `xs.join(sep: String) -> String` | 仅 `List<Integer>` 目前；字符串归并属未来扩展 |
+| `sum` | `xs.sum() -> Number` | 求和；空表为 0 |
+| `product` | `xs.product() -> Number` | 求积；空表为 1 |
+| `mean` | `xs.mean() -> Number?` | 算术平均；空表为 null |
+| `min` | `xs.min() -> T?` | 最小元素；空表为 null |
+| `max` | `xs.max() -> T?` | 最大元素；空表为 null |
+| `iter` | `xs.iter() -> Iter<T>` | 转为惰性迭代器，见 [iter](iter.md) |
 
 ## 示例
 
