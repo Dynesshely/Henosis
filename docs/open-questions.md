@@ -25,7 +25,7 @@
 | LEX-08 | 字符串插值内不能出现字符串字面量 | CLOSED | 采用原始字符串 `r"..."` / `r#"..."#`，JSON 与正则走原始字符串 |
 | TOOL-01 | 格式化不重排缩进、不统一运算符空格：两者都需要 CST 才能安全重排 | OPEN | 随 M3e 无损 CST 一起做 |
 | SEM-10 | `DateTime` / `Duration` 是保留记录名，用户不能自定义同名 record | OPEN | 见 0011；需完整类型系统后解除 |
-| SEM-11 | 惰性 `Iter` 尚未实现，`list` 的变换一律立即求值 | OPEN | 见 docs/stdlib/core/iter.md |
+| SEM-11 | 惰性 `Iter` | CLOSED | 已实现，见 0017 |
 | SYN-17 | 模块级声明的引用顺序（使用先于声明） | OPEN | |
 | SYN-18 | `for … with N parts` 的语义 | CLOSED | 连续切分、余数归前段、`for i, x` 提供分区序号与元素、允许并行 |
 | SYN-19 | 空槽列表的默认值 | CLOSED | 元素类型的零值；类型不可确定时空槽报错 |

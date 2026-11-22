@@ -55,7 +55,7 @@
 | [text](core/text.md) | core | ✅ 14 个方法 |
 | [list](core/list.md) | core | ✅ 15 个方法 |
 | [map](core/map.md) | core | ✅ 字面量与 6 个方法 |
-| [iter](core/iter.md) | core | ⚠️ 部分：`map`/`filter`/`fold` 在 List 上立即求值，惰性 Iter 未实现 |
+| [iter](core/iter.md) | core | ✅ 惰性步骤链，见 0017 |
 | [math](core/math.md) | core | ✅ `abs` / `round` / `floor` / `ceil` / `max` / `min` / `pow` |
 | [time](core/time.md) | core | ✅ record 形态，见 0011 |
 | [regex](core/regex.md) | core | ✅ 绑定 `regex` crate，见 0010 |
@@ -64,4 +64,4 @@
 | [fs](std/fs.md) | std | ✅ 14 个函数，见 0012 |
 | [net](std/net.md) | std | ✅ HTTP 客户端，见 0013 |
 | [process](std/process.md) | std | ✅ 8 个函数，见 0012 |
-| [test](std/test.md) | std | ✅ `test` 块 + `henosis test`（property / snapshot 未实现） |
+| [test](std/test.md) | std | ✅ `test` / `property` / `snapshot`，见 0018 |
