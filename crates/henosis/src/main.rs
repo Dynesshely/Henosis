@@ -169,7 +169,11 @@ fn print_node(node: &henosis::parser::Node, tokens: &[henosis::lexer::Token], sr
         .chars()
         .take(58)
         .collect();
-    println!("{}{} {}", "  ".repeat(depth), node.kind.as_str(), preview);
+    let label = match &node.text {
+        Some(t) => format!("{} {}", node.kind.as_str(), t),
+        None => node.kind.as_str().to_string(),
+    };
+    println!("{}{} {}", "  ".repeat(depth), label, preview);
     for child in &node.children {
         print_node(child, tokens, src, depth + 1);
     }
