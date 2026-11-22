@@ -60,3 +60,22 @@ static hi_int hi_ilist_sum(hi_ilist list) {
     for (hi_int i = 0; i < list.len; i++) total += list.items[i];
     return total;
 }
+
+/* ---- Result<Integer, String> ---- */
+typedef struct {
+    int is_err;
+    hi_int value;
+    const char *error;
+} hi_result;
+
+static void hi_print_result(hi_result r) {
+    if (r.is_err) {
+        hi_print_str("Err(");
+        hi_print_str(r.error ? r.error : "null");
+        hi_print_str(")");
+    } else {
+        hi_print_str("Ok(");
+        hi_print_int(r.value);
+        hi_print_str(")");
+    }
+}

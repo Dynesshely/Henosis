@@ -310,6 +310,7 @@ impl<'a> Backend<'a> {
                     "hi_int" => "0",
                     "hi_float" => "0.0",
                     "int" => "0",
+                    "hi_result" => "(hi_result){ 0, 0, 0 }",
                     _ => "\"\"",
                 };
                 self.line(format!("return {fallback};"));
@@ -397,6 +398,9 @@ impl<'a> Backend<'a> {
         });
         let name = annotation.and_then(|a| a.text.clone());
         if let Some(name) = &name {
+            if name == "Result" || name.starts_with("Result<") {
+                return "hi_result".to_string();
+            }
             if self.union_types.contains(name) {
                 return "hi_int".to_string();
             }
@@ -454,6 +458,15 @@ impl<'a> Backend<'a> {
                 Ok(())
             }
             NodeKind::TypeAlias | NodeKind::Import | NodeKind::Fn | NodeKind::Record => Ok(()),
+            // 裸表达式（switch 分支体、函数体末项等）
+            NodeKind::Call | NodeKind::Binary | NodeKind::Unary | NodeKind::Literal
+            | NodeKind::Name | NodeKind::Member | NodeKind::List => {
+                let value = self.emit_expr(node)?;
+                if !value.is_empty() {
+                    self.line(format!("{value};"));
+                }
+                Ok(())
+            }
             other => Err(format!(
                 "C 后端暂不支持 {}（{:?}）",
                 other.as_str(),
@@ -464,6 +477,35 @@ impl<'a> Backend<'a> {
 
     fn emit_decl(&mut self, node: &Node) -> Result<(), String> {
         let name = node.text.clone().unwrap_or_default();
+        // let x = expr? —— 失败时原样向上返回
+        let value_node = node.children.iter().rev().find(|c| {
+            !matches!(
+                c.kind,
+                NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+            )
+        });
+        if let Some(value_node) = value_node {
+            if value_node.kind == NodeKind::Postfix
+                && value_node.text.as_deref() == Some("?")
+            {
+                let Some(inner) = value_node.children.first() else {
+                    return Err("? 缺少操作数".into());
+                };
+                let rendered = self.emit_expr(inner)?;
+                let holder = self.fresh();
+                self.lines.push(format!(
+                    "    hi_result {holder} = {rendered};"
+                ));
+                self.lines.push(format!(
+                    "    if ({holder}.is_err) return {holder};"
+                ));
+                self.declare_int(&name);
+                self.lines.push(format!(
+                    "    hi_int {name} = {holder}.value;"
+                ));
+                return Ok(());
+            }
+        }
         let value_node = node.children.iter().rev().find(|c| {
             !matches!(
                 c.kind,
@@ -666,8 +708,19 @@ impl<'a> Backend<'a> {
             .ok_or_else(|| "switch 缺少被匹配值".to_string())?;
         let value = self.emit_expr(subject)?;
         let holder = self.fresh();
-        self.declare_int(&holder);
-        self.line(format!("hi_int {holder} = {value};"));
+        let subject_ty = self.expr_ctype(subject);
+        if subject_ty == "hi_result" {
+            self.line(format!("hi_result {holder} = {value};"));
+        } else if subject_ty == "const char*" {
+            self.declare_string(&holder);
+            self.line(format!("const char* {holder} = {value};"));
+        } else if subject_ty == "hi_float" {
+            self.declare_float(&holder);
+            self.line(format!("hi_float {holder} = {value};"));
+        } else {
+            self.declare_int(&holder);
+            self.line(format!("hi_int {holder} = {value};"));
+        }
         let body = node
             .children
             .iter()
@@ -680,8 +733,10 @@ impl<'a> Backend<'a> {
             }
             let pattern = &arm.children[0];
             let test = self.pattern_test(pattern, &holder)?;
+            let mut binding_decl = None;
             match test {
-                Some(condition) => {
+                Some((condition, declaration)) => {
+                    binding_decl = declaration;
                     if first {
                         self.line(format!("if ({condition}) {{"));
                         first = false;
@@ -699,6 +754,9 @@ impl<'a> Backend<'a> {
                 }
             }
             self.indent += 1;
+            if let Some(declaration) = binding_decl {
+                self.line(declaration);
+            }
             branch(self, &arm.children[1])?;
             self.indent -= 1;
         }
@@ -709,9 +767,44 @@ impl<'a> Backend<'a> {
     }
 
     /// 分支模式 → C 条件；返回 None 表示通配符。
-    fn pattern_test(&mut self, pattern: &Node, holder: &str) -> Result<Option<String>, String> {
+    fn pattern_test(&mut self, pattern: &Node, holder: &str) -> Result<Option<(String, Option<String>)>, String> {
         match pattern.kind {
             NodeKind::Wildcard => Ok(None),
+            NodeKind::Call => {
+                let callee = pattern
+                    .children
+                    .first()
+                    .and_then(|c| c.text.clone())
+                    .unwrap_or_default();
+                let payload = pattern
+                    .children
+                    .iter()
+                    .skip(1)
+                    .find(|c| c.kind == NodeKind::Param)
+                    .and_then(|p| p.children.first());
+                let Some(payload) = payload else {
+                    return Err("Result 模式缺少绑定".into());
+                };
+                let binding = payload.text.clone().unwrap_or_default();
+                // 载荷类型：Ok 取 value，Err 取 error
+                match callee.as_str() {
+                    "Ok" => {
+                        self.declare_int(&binding);
+                        Ok(Some((
+                            format!("!{holder}.is_err"),
+                            Some(format!("hi_int {binding} = {holder}.value;")),
+                        )))
+                    }
+                    "Err" => {
+                        self.declare_string(&binding);
+                        Ok(Some((
+                            format!("{holder}.is_err"),
+                            Some(format!("const char* {binding} = {holder}.error;")),
+                        )))
+                    }
+                    other => Err(format!("C 后端不支持该模式 {other}")),
+                }
+            }
             NodeKind::Pattern => match pattern.children.first() {
                 Some(inner) => self.pattern_test(inner, holder),
                 None => Ok(None),
@@ -719,14 +812,14 @@ impl<'a> Backend<'a> {
             NodeKind::Name => {
                 let name = pattern.text.clone().unwrap_or_default();
                 if self.variants.contains(&name) {
-                    Ok(Some(format!("{holder} == {name}")))
+                    Ok(Some((format!("{holder} == {name}"), None)))
                 } else {
                     Err(format!("C 后端暂不支持 switch 绑定模式（{name}）"))
                 }
             }
             NodeKind::Literal => {
                 let value = self.emit_literal(pattern)?;
-                Ok(Some(format!("{holder} == {value}")))
+                Ok(Some((format!("{holder} == {value}"), None)))
             }
             other => Err(format!("C 后端暂不支持该模式 {}", other.as_str())),
         }
@@ -930,7 +1023,19 @@ impl<'a> Backend<'a> {
         let left = self.emit_expr(left_node)?;
         let right = self.emit_expr(right_node)?;
 
-        if op == "+" && (self.expr_ctype(left_node) == "const char*" || self.expr_ctype(right_node) == "const char*") {
+        let left_ty = self.expr_ctype(left_node);
+        let right_ty = self.expr_ctype(right_node);
+        if matches!(op.as_str(), "==" | "!=")
+            && (left_ty == "const char*" || right_ty == "const char*")
+        {
+            let call = format!("strcmp({left}, {right}) == 0");
+            return Ok(if op == "==" {
+                format!("({call})")
+            } else {
+                format!("(!{call})")
+            });
+        }
+        if op == "+" && (left_ty == "const char*" || right_ty == "const char*") {
             return Err("C 后端暂不支持字符串拼接".into());
         }
         if matches!(op.as_str(), "/" | "%") {
@@ -1034,6 +1139,17 @@ impl<'a> Backend<'a> {
             }
         }
 
+        if name == "Ok" || name == "Err" {
+            let Some(inner) = params.first().and_then(|p| p.children.first()) else {
+                return Err(format!("{name} 需要一个实参"));
+            };
+            let value = self.emit_expr(inner)?;
+            return if name == "Ok" {
+                Ok(format!("(hi_result){{ 0, {value}, 0 }}"))
+            } else {
+                Ok(format!("(hi_result){{ 1, 0, {value} }}"))
+            };
+        }
         if name == "Integer.parse" || name == "Integer.tryParse" {
             let Some(text) = args.first() else {
                 return Err("Integer.parse 需要实参".into());
@@ -1058,6 +1174,7 @@ impl<'a> Backend<'a> {
             "const char*" => "hi_print_str",
             "int" => "hi_print_bool",
             "hi_ilist" => "hi_print_ilist",
+            "hi_result" => "hi_print_result",
             _ => "hi_print_int",
         }
         .to_string()
