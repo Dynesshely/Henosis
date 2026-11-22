@@ -492,3 +492,66 @@ const char *hi_list_join(hi_int len, hi_int *items, const char *sep) {
     }
     return slot;
 }
+
+/* ---- 字符串键 → 整数值的映射（见 0023）----
+ * 线性查找：语料里的 Map 都是小表，哈希表要附带键的哈希实现与冲突策略，
+ * 收益在这个规模上不存在。换成哈希的那天由基准数据说话。 */
+typedef struct {
+    hi_int len;
+    const char **keys;
+    hi_int *values;
+} hi_map;
+
+void hi_print_map(hi_int len, const char **keys, hi_int *values) {
+    hi_print_str("{");
+    for (hi_int i = 0; i < len; i++) {
+        if (i > 0) hi_print_str(", ");
+        hi_print_str(keys[i]);
+        hi_print_str(": ");
+        hi_print_int(values[i]);
+    }
+    hi_print_str("}");
+}
+
+hi_int hi_map_get(hi_int len, const char **keys, hi_int *values, const char *key) {
+    for (hi_int i = 0; i < len; i++) {
+        if (strcmp(keys[i], key) == 0) return values[i];
+    }
+    return 0;
+}
+
+/* 返回 1 表示命中，0 表示缺失——用出参传递，避免与合法值 0 混淆。 */
+hi_int hi_map_try_get(hi_int len, const char **keys, hi_int *values, const char *key, hi_int *out) {
+    for (hi_int i = 0; i < len; i++) {
+        if (strcmp(keys[i], key) == 0) {
+            *out = values[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* keys() 的结果是字符串列表，直接复用 hi_slist 的排序/join（见 0023） */
+const char **hi_map_keys(hi_int len, const char **keys) {
+    const char **out = (const char **)malloc(sizeof(const char *) * (size_t)(len > 0 ? len : 1));
+    if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < len; i++) out[i] = keys[i];
+    return out;
+}
+
+/* 标量版 map 入口，供 LLVM 后端使用（结构体按值传参会踩 ABI，见 0019）。 */
+const char **hi_map_keys_ptr(hi_int len, const char **keys) {
+    return hi_map_keys(len, keys);
+}
+
+hi_int hi_map_try_get_ptr(hi_int len, const char **keys, hi_int *values, const char *key, hi_int *out) {
+    return hi_map_try_get(len, keys, values, key, out);
+}
+
+void hi_print_map_fields(hi_int len, const char **keys, hi_int *values) {
+    hi_map map;
+    map.len = len;
+    map.keys = keys;
+    map.values = values;
+    hi_print_map(map.len, map.keys, map.values);
+}

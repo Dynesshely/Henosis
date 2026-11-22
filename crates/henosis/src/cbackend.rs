@@ -39,6 +39,8 @@ pub struct Backend<'a> {
     lists: HashSet<String>,
     /// 变量名 → 是字符串列表
     str_lists: HashSet<String>,
+    /// 变量名 → 是字符串键的映射
+    maps: HashSet<String>,
     /// lambda：名字 → (函数名, 形参数)
     lambdas: std::collections::HashMap<String, (String, usize)>,
     /// 已生成的 lambda 函数定义
@@ -76,6 +78,7 @@ pub fn compile(src: &str) -> Result<String, String> {
         class_vars: std::collections::HashMap::new(),
         lists: HashSet::new(),
         str_lists: HashSet::new(),
+        maps: HashSet::new(),
         lambdas: std::collections::HashMap::new(),
         lambda_defs: Vec::new(),
         arrays: Vec::new(),
@@ -755,7 +758,13 @@ impl<'a> Backend<'a> {
         out.push_str(RUNTIME);
         out.push('\n');
         for (name, items) in &self.arrays {
-            out.push_str(&format!("static hi_int {name}[] = {{ {} }};\n", items.join(", ")));
+            // 元素是字符串字面量时用 const char*，否则是整数
+            let is_str = items.iter().any(|v| v.trim_start().starts_with('"'));
+            let elem = if is_str { "const char*" } else { "hi_int" };
+            out.push_str(&format!(
+                "static {elem} {name}[] = {{ {} }};\n",
+                items.join(", ")
+            ));
         }
         if !self.arrays.is_empty() {
             out.push('\n');
@@ -896,6 +905,11 @@ impl<'a> Backend<'a> {
             self.line(format!("{ty} {name} = {value};"));
             return Ok(());
         }
+        if ty == "hi_map" {
+            self.maps.insert(name.clone());
+            self.line(format!("hi_map {name} = {value};"));
+            return Ok(());
+        }
         if ty == "hi_slist" {
             self.str_lists.insert(name.clone());
             self.line(format!("hi_slist {name} = {value};"));
@@ -943,6 +957,9 @@ impl<'a> Backend<'a> {
                 }
                 if self.str_lists.contains(&name) {
                     return "hi_slist".to_string();
+                }
+                if self.maps.contains(&name) {
+                    return "hi_map".to_string();
                 }
                 if self.floats.contains(&name) {
                     "hi_float".to_string()
@@ -998,6 +1015,7 @@ impl<'a> Backend<'a> {
                         .unwrap_or_else(|| "hi_int".to_string())
                 }
             }
+            NodeKind::Map => "hi_map".to_string(),
             NodeKind::List | NodeKind::ListFill => {
                 let all_strings = !node.children.is_empty()
                     && node
@@ -1041,6 +1059,8 @@ impl<'a> Backend<'a> {
                             .to_string();
                         match builtin.as_str() {
                             "split" => return "hi_slist".to_string(),
+                            "keys" => return "hi_slist".to_string(),
+                            "get" => return "hi_int".to_string(),
                             "sorted" | "clone" | "map" | "filter" => {
                                 // sorted / clone 保持元素类型
                                 if let Some(receiver) = callee.children.first() {
@@ -1394,7 +1414,10 @@ impl<'a> Backend<'a> {
                     .ok_or_else(|| "成员访问缺少接收者".to_string())?;
                 let base = self.emit_expr(inner)?;
                 if field == "length"
-                    && matches!(self.expr_ctype(inner).as_str(), "hi_ilist" | "hi_slist")
+                    && matches!(
+                        self.expr_ctype(inner).as_str(),
+                        "hi_ilist" | "hi_slist" | "hi_map"
+                    )
                 {
                     return Ok(format!("{base}.len"));
                 }
@@ -1419,6 +1442,25 @@ impl<'a> Backend<'a> {
                     None => return Err("定长列表缺少长度表达式".to_string()),
                 };
                 return Ok(format!("(hi_ilist){{ {length}, hi_list_zeroed({length}) }}"));
+            }
+            NodeKind::Map => {
+                let mut keys = Vec::new();
+                let mut values = Vec::new();
+                for entry in &node.children {
+                    if entry.kind != NodeKind::Binary || entry.children.len() < 2 {
+                        continue;
+                    }
+                    keys.push(self.emit_expr(&entry.children[0])?);
+                    values.push(self.emit_expr(&entry.children[1])?);
+                }
+                let count = keys.len();
+                let key_arr = format!("hi_mk_{}", self.arrays.len());
+                self.arrays.push((key_arr.clone(), keys.clone()));
+                let val_arr = format!("hi_mv_{}", self.arrays.len());
+                self.arrays.push((val_arr.clone(), values.clone()));
+                return Ok(format!(
+                    "(hi_map){{ {count}, {key_arr}, {val_arr} }}"
+                ));
             }
             NodeKind::List => {
                 let all_strings = !node.children.is_empty()
@@ -1671,7 +1713,44 @@ impl<'a> Backend<'a> {
         let right_node = &node.children[1];
 
         if op == "??" {
-            // 当前只有字符串可能为 null，简化为取左值
+            // Map.get(k) ?? d：用 try_get 区分「缺失」与「值为 0」
+            if let NodeKind::Call = left_node.kind {
+                if let Some(callee) = left_node.children.first() {
+                    if callee.kind == NodeKind::Member {
+                        let method = callee
+                            .text
+                            .clone()
+                            .unwrap_or_default()
+                            .trim_start_matches("?.")
+                            .trim_start_matches('.')
+                            .to_string();
+                        if method == "get" {
+                            if let Some(receiver) = callee.children.first() {
+                                if self.expr_ctype(receiver) == "hi_map" {
+                                    let receiver_code = self.emit_expr(receiver)?;
+                                    let key = left_node
+                                        .children
+                                        .iter()
+                                        .skip(1)
+                                        .filter(|c| c.kind == NodeKind::Param)
+                                        .filter_map(|p| p.children.first())
+                                        .next();
+                                    let key_code = match key {
+                                        Some(expr) => self.emit_expr(expr)?,
+                                        None => "\"\"".to_string(),
+                                    };
+                                    let fallback = self.emit_expr(right_node)?;
+                                    let holder = self.fresh();
+                                    return Ok(format!(
+                                        "({{ hi_int {holder} = 0; hi_map_try_get({receiver_code}.len, {receiver_code}.keys, {receiver_code}.values, {key_code}, &{holder}) ? {holder} : ({fallback}); }})"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 其余情况：非空值直接取左
             return self.emit_expr(left_node);
         }
         let left = self.emit_expr(left_node)?;
@@ -1879,6 +1958,18 @@ impl<'a> Backend<'a> {
                 };
                 return Ok(rendered);
             }
+            if receiver_ty == "hi_map" {
+                let value = self.emit_expr(receiver)?;
+                let rendered = match method {
+                    "keys" => format!("hi_slist_from({value}.len, hi_map_keys({value}.len, {value}.keys))"),
+                    "get" => {
+                        let key = args.first().cloned().unwrap_or_else(|| "\"\"".to_string());
+                        format!("hi_map_get({value}.len, {value}.keys, {value}.values, {key})")
+                    }
+                    other => return Err(format!("C 后端不支持的映射方法 {other}")),
+                };
+                return Ok(rendered);
+            }
             if receiver_ty == "hi_slist" {
                 let value = self.emit_expr(receiver)?;
                 let rendered = match method {
@@ -2075,6 +2166,7 @@ impl<'a> Backend<'a> {
             "int" => "hi_print_bool",
             "hi_ilist" => "hi_print_ilist",
             "hi_slist" => "hi_print_slist",
+            "hi_map" => "hi_print_map",
             "hi_result" => "hi_print_result",
             _ => "hi_print_int",
         }
