@@ -747,6 +747,24 @@ impl<'a> Backend<'a> {
     fn emit_stmt(&mut self, node: &Node) -> Result<(), String> {
         match node.kind {
             NodeKind::Decl => self.emit_decl(node),
+            // 语句位置的后置 when：条件成立才执行
+            NodeKind::ExprStmt if is_postfix_when(node) => {
+                let binary = node
+                    .children
+                    .first()
+                    .ok_or_else(|| "when 缺少内容".to_string())?;
+                let cond = self.emit_expr(&binary.children[1])?;
+                self.line(format!("if ({cond}) {{"));
+                self.indent += 1;
+                // 分支体是一条语句：表达式求值后作为语句落地
+                let code = self.emit_expr(&binary.children[0])?;
+                if !code.is_empty() {
+                    self.line(format!("{code};"));
+                }
+                self.indent -= 1;
+                self.line("}".to_string());
+                Ok(())
+            }
             NodeKind::ExprStmt => {
                 if let Some(inner) = node.children.first() {
                     let value = self.emit_expr(inner)?;
@@ -935,7 +953,7 @@ impl<'a> Backend<'a> {
                         .unwrap_or_else(|| "hi_int".to_string())
                 }
             }
-            NodeKind::List => "hi_ilist".to_string(),
+            NodeKind::List | NodeKind::ListFill => "hi_ilist".to_string(),
             NodeKind::Member => {
                 let label = node.text.clone().unwrap_or_default();
                 let field = label.trim_start_matches("?.").trim_start_matches('.');
@@ -1315,6 +1333,25 @@ impl<'a> Backend<'a> {
                 }
                 Ok(format!("{base}.{field}"))
             }
+            NodeKind::Index => {
+                let base = node
+                    .children
+                    .first()
+                    .ok_or_else(|| "下标缺少目标".to_string())?;
+                let base_code = self.emit_expr(base)?;
+                let index = match node.children.get(1) {
+                    Some(node) => self.emit_expr(node)?,
+                    None => return Err("下标缺少索引".to_string()),
+                };
+                return Ok(format!("({base_code}.items[{index}])"));
+            }
+            NodeKind::ListFill => {
+                let length = match node.children.first() {
+                    Some(child) => self.emit_expr(child)?,
+                    None => return Err("定长列表缺少长度表达式".to_string()),
+                };
+                return Ok(format!("(hi_ilist){{ {length}, hi_list_zeroed({length}) }}"));
+            }
             NodeKind::List => {
                 let mut items = Vec::new();
                 for child in &node.children {
@@ -1446,6 +1483,7 @@ impl<'a> Backend<'a> {
             "or" => format!("({left} || {right})"),
             "is" => format!("({left} == {right})"),
             "is not" => format!("({left} != {right})"),
+            // 后置 when：stmt when cond —— 条件成立才求值 stmt
             "**" => format!("((hi_int)pow((double){left}, (double){right}))"),
             _ => format!("({left} {op} {right})"),
         };
@@ -1454,8 +1492,29 @@ impl<'a> Backend<'a> {
 
     fn emit_assign(&mut self, node: &Node, op: &str) -> Result<String, String> {
         let target = &node.children[0];
+        // 索引赋值：xs[i] = v
+        if target.kind == NodeKind::Index {
+            let base = target
+                .children
+                .first()
+                .filter(|c| c.kind == NodeKind::Name)
+                .map(|c| self.emit_expr(c))
+                .transpose()?
+                .ok_or_else(|| "C 后端的下标赋值只支持「变量[下标]」".to_string())?;
+            let index = match target.children.get(1) {
+                Some(node) => self.emit_expr(node)?,
+                None => return Err("下标赋值缺少下标".to_string()),
+            };
+            let value = self.emit_expr(&node.children[1])?;
+            let current = format!("{base}.items[{index}]");
+            let bin = op.trim_end_matches('=');
+            if op == "=" {
+                return Ok(format!("({current} = {value})"));
+            }
+            return Ok(format!("({current} {bin}= {value})"));
+        }
         if target.kind != NodeKind::Name {
-            return Err("C 后端只支持给变量赋值".into());
+            return Err("C 后端只支持给变量或列表元素赋值".into());
         }
         let name = target.text.clone().unwrap_or_default();
         let value = self.emit_expr(&node.children[1])?;
@@ -1816,6 +1875,14 @@ fn static_method_call(qualified: &str, args: &[String]) -> Option<String> {
         "Integer.tryParse" => format!("hi_parse_int({first})"),
         _ => return None,
     })
+}
+
+/// 语句是否是后置 `when`：`stmt when cond`。
+fn is_postfix_when(node: &Node) -> bool {
+    let Some(inner) = node.children.first() else {
+        return false;
+    };
+    inner.kind == NodeKind::Binary && inner.text.as_deref() == Some("when")
 }
 
 fn zero_of_ctype(ty: &str) -> &'static str {

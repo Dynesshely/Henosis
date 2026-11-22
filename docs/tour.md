@@ -73,6 +73,20 @@ class Circle(let radius: Number) implements Shape {
 
 ## 5. 链式、管道与声明式 view
 
+定长空列表用 `...` 声明长度，运行期求值，元素初始化为零值（[0004](decisions/0004-syntax-baseline.md)）：
+
+```henosis
+var n = 5
+let xs = [ ... n ]        // 相当于 C++ 的 int xs[n] = {}
+
+for i in 0..n {
+    xs[i] = i * i         // 索引赋值只改元素，不动绑定
+}
+print(xs)                 // [0, 1, 4, 9, 16]
+```
+
+后置 `when` 是单语句 `if` 的糖：`stmt when cond` 在条件成立时执行一次。
+
 链式调用是标准库的主入口，`|>` 把链的结果送进类型命名空间下的函数（[08-chain-and-pipeline.henosis](../examples/basic/08-chain-and-pipeline.henosis)）：
 
 ```henosis

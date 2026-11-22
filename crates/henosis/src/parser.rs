@@ -15,7 +15,7 @@ pub enum NodeKind {
     Module, Namespace, Using, Import, Decl, TypeAlias, Fn, Class, Record, Interface, Extend, Test, Macro,
     DecorationSet, View, Transaction, For, While, If, Switch, Block, ExprStmt,
     Literal, Name, DotName, Member, Call, Index, Binary, Unary, Postfix, List, Map, Tuple,
-    Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker, With, Expect, OnFail, ViewItem, ModulePath, Quote, TypeNullable, DecoratedType, Decorator, UnionType, ImportBinding, Wildcard, DefaultValue, Implements, Extends, Partition, Hole,
+    Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker, With, Expect, OnFail, ViewItem, ModulePath, Quote, TypeNullable, DecoratedType, Decorator, UnionType, ImportBinding, Wildcard, DefaultValue, Implements, Extends, Partition, Hole, ListFill,
 }
 
 impl NodeKind {
@@ -40,7 +40,7 @@ impl NodeKind {
             NodeKind::ViewItem => "ViewItem", NodeKind::ModulePath => "ModulePath",
             NodeKind::Quote => "Quote", NodeKind::TypeNullable => "TypeNullable",
             NodeKind::DecoratedType => "DecoratedType", NodeKind::Decorator => "Decorator",
-            NodeKind::UnionType => "UnionType", NodeKind::ImportBinding => "ImportBinding", NodeKind::Wildcard => "Wildcard", NodeKind::DefaultValue => "DefaultValue", NodeKind::Implements => "Implements", NodeKind::Extends => "Extends", NodeKind::Partition => "Partition", NodeKind::Hole => "Hole",
+            NodeKind::UnionType => "UnionType", NodeKind::ImportBinding => "ImportBinding", NodeKind::Wildcard => "Wildcard", NodeKind::DefaultValue => "DefaultValue", NodeKind::Implements => "Implements", NodeKind::Extends => "Extends", NodeKind::Partition => "Partition", NodeKind::Hole => "Hole", NodeKind::ListFill => "ListFill",
         }
     }
 }
@@ -91,9 +91,15 @@ pub fn parse(src: &str) -> ParseResult {
         diags: Vec::new(),
         stats: Stats::default(),
         in_pattern: false,
+        depth: 0,
+        depth_diag: None,
+        depth_exceeded: false,
     };
     let root = parser.parse_module();
-    let diags = std::mem::take(&mut parser.diags);
+    let mut diags = std::mem::take(&mut parser.diags);
+    if let Some(diag) = parser.depth_diag.take() {
+        diags.push(diag);
+    }
     let stats = parser.stats;
     drop(parser);
     ParseResult { root, diags, tokens, src_len: src.len(), stats }
@@ -104,6 +110,17 @@ const BLOCK_KEYWORDS: &[&str] = &[
     "test", "snapshot", "decoration-set", "view", "transaction",
 ];
 
+/// 递归下降的嵌套上限。
+///
+/// 深嵌套输入（`((((1))))`、几千层 `if` 块）在递归下降里会线性吃栈：
+/// 500 层就能打爆 Windows 默认 1 MiB 主线程栈，而栈溢出（0xC00000FD）
+/// 是 `catch_unwind` 兜不住的，整个语言服务器会直接死。
+/// 取 64：debug 构建下一层嵌套约吃掉 8 KiB 栈（expr→unary→postfix→primary→
+/// try_parse_expr 一串帧），实测 128 层贴着 Windows 默认 1 MiB 主线程栈的边界
+/// （ASLR 会让它时崩时不崩），64 层留出 2 倍余量。正常代码（corpus 里最大约 30 层）
+/// 距这个上限还远；校验见 tests/stack_safety.rs。
+pub const MAX_DEPTH: usize = 64;
+
 struct Parser<'a> {
     src: &'a str,
     tokens: &'a [Token],
@@ -112,6 +129,15 @@ struct Parser<'a> {
     stats: Stats,
     /// 处于模式位置时为真：禁止把 `标识符 =>` 解析成裸 lambda
     in_pattern: bool,
+    /// 当前递归深度（由 enter_depth / leave_depth 维护）。
+    depth: usize,
+    /// 深度超限的诊断。单独存放：try_parse_expr 失败时会 truncate diags，
+    /// 挂在 diags 里的诊断会被回滚掉，超限就永远报不出来。
+    depth_diag: Option<Diag>,
+    /// 本次语句里已经撞到深度上限：后置链（`a[..][..]`、`f(..)(..)`）与二元链
+    /// 必须停止继续包节点，否则回退路径会**迭代地**把 AST 叠成 n 层深，
+    /// 后续递归 walk（打印 / 语义高亮 / drop）照样爆栈。
+    depth_exceeded: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -139,6 +165,29 @@ impl<'a> Parser<'a> {
         self.diags.push(Diag { start: t.start, end: t.end, message: message.into() });
     }
 
+    /// 递归下降的深度闸门。返回 false 表示已到上限：调用方必须走回退路径
+    /// （返回 None 或跳过剩余输入），不能再往下递归。
+    fn enter_depth(&mut self) -> bool {
+        if self.depth >= MAX_DEPTH {
+            self.depth_exceeded = true;
+            if self.depth_diag.is_none() {
+                let token = &self.tokens[self.pos.min(self.tokens.len() - 1)];
+                self.depth_diag = Some(Diag {
+                    start: token.start,
+                    end: token.end,
+                    message: format!("嵌套过深：超过 {MAX_DEPTH} 层，已从该处起按不透明区间收尾"),
+                });
+            }
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
     fn node(&self, kind: NodeKind, start: usize) -> Node {
         Node { kind, start, end: self.pos, text: None, children: Vec::new() }
     }
@@ -163,6 +212,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt(&mut self) -> Option<Node> {
+        // 新语句：上一条撞深度上限的语句已经用不透明区间跳过，这里恢复正常的解析。
+        self.depth_exceeded = false;
+        if !self.enter_depth() {
+            return None;
+        }
+        let out = self.parse_stmt_inner();
+        self.leave_depth();
+        out
+    }
+
+    fn parse_stmt_inner(&mut self) -> Option<Node> {
         self.skip_newlines();
         if self.at_eof() || self.at_punct("}") { return None; }
         let start = self.pos;
@@ -239,7 +299,15 @@ impl<'a> Parser<'a> {
 
     fn parse_block_stmt(&mut self, start: usize, kind: NodeKind) -> Node {
         let mut children = Vec::new();
-        self.pos += 1; // 关键字
+        // 省略关键字的形态（只允许 main）：首个 token 就是名字，不能跳过
+        let keywordless = matches!(
+            self.kind(),
+            TokenKind::Ident | TokenKind::Backtick
+        ) && self.text_at(self.pos + 1) == "("
+            && !BLOCK_KEYWORDS.contains(&self.text());
+        if !keywordless {
+            self.pos += 1; // 关键字
+        }
 
         let mut name: Option<String> = None;
         if matches!(self.kind(), TokenKind::Ident | TokenKind::Backtick) {
@@ -921,6 +989,15 @@ impl<'a> Parser<'a> {
 
     /// 类型表达式：Name[.Name]* [<Args>] ['?' ] ['with' Decorator, ...]
     fn parse_type(&mut self) -> Option<Node> {
+        if !self.enter_depth() {
+            return None;
+        }
+        let out = self.parse_type_inner();
+        self.leave_depth();
+        out
+    }
+
+    fn parse_type_inner(&mut self) -> Option<Node> {
         self.skip_newlines();
         let start = self.pos;
         let mut node = self.parse_type_primary()?;
@@ -1194,10 +1271,14 @@ impl<'a> Parser<'a> {
 
     /// 模式：`_` / 字面量 / 名字 / 元组 / 变体调用。
     fn parse_pattern(&mut self) -> Option<Node> {
+        if !self.enter_depth() {
+            return None;
+        }
         let was_in_pattern = self.in_pattern;
         self.in_pattern = true;
         let result = self.parse_pattern_inner();
         self.in_pattern = was_in_pattern;
+        self.leave_depth();
         result
     }
 
@@ -1452,9 +1533,21 @@ impl<'a> Parser<'a> {
     }
 
     fn expr(&mut self, min_prec: u8) -> Option<Node> {
+        if !self.enter_depth() {
+            return None;
+        }
+        let out = self.expr_inner(min_prec);
+        self.leave_depth();
+        out
+    }
+
+    fn expr_inner(&mut self, min_prec: u8) -> Option<Node> {
         self.skip_newlines();
         let mut lhs = self.unary()?;
         loop {
+            if self.depth_exceeded {
+                break;
+            }
             let save = self.pos;
             self.skip_newlines();
             let Some((op, lprec, rprec, right, used)) = self.peek_binary() else {
@@ -1523,7 +1616,13 @@ impl<'a> Parser<'a> {
         if self.at_punct("-") || self.at_punct("!") || self.at_word("not") {
             let op = self.text().to_string();
             self.pos += 1;
-            let operand = self.unary()?;
+            // `!!!!…x` 也是一条无界递归：这里才计一层。
+            if !self.enter_depth() {
+                return None;
+            }
+            let operand = self.unary();
+            self.leave_depth();
+            let operand = operand?;
             let end = operand.end;
             return Some(Node { kind: NodeKind::Unary, start, end, text: Some(op), children: vec![operand] });
         }
@@ -1533,6 +1632,9 @@ impl<'a> Parser<'a> {
     fn postfix(&mut self) -> Option<Node> {
         let mut node = self.primary()?;
         loop {
+            if self.depth_exceeded {
+                break;
+            }
             let save = self.pos;
             self.skip_newlines();
             if self.at_punct("?") {
@@ -1822,6 +1924,30 @@ impl<'a> Parser<'a> {
 
     fn parse_list(&mut self, start: usize) -> Option<Node> {
         self.pos += 1;
+        // 定长空列表：[ ... 长度表达式 ]，等价于 C++ 的 int parent[n] 零初始化
+        if self.at_punct("...") {
+            self.pos += 1;
+            let length = self.try_parse_expr();
+            self.skip_newlines();
+            if self.at_punct("]") {
+                self.pos += 1;
+            } else {
+                self.diag("定长列表缺少 ]");
+            }
+            let mut children = Vec::new();
+            if let Some(length) = length {
+                children.push(length);
+            } else {
+                self.diag("定长列表缺少长度表达式");
+            }
+            return Some(Node {
+                kind: NodeKind::ListFill,
+                start,
+                end: self.pos,
+                text: None,
+                children,
+            });
+        }
         let mut items = Vec::new();
         let mut just_comma = false;
         loop {

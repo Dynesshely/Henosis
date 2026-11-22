@@ -242,6 +242,7 @@ pub fn run(src: &str) -> R<String> {
             Flow::Break => return Err(interp.err(item.start, "break 出现在循环之外")),
         }
     }
+    interp.run_entry_main()?;
     Ok(interp.out)
 }
 
@@ -920,6 +921,28 @@ impl<'a> Interp<'a> {
                 }
                 Ok(Value::Map(entries))
             }
+            NodeKind::ListFill => {
+                let length = match node.children.first() {
+                    Some(child) => self.eval(child)?,
+                    None => {
+                        return Err(self.err(node.start, "定长列表缺少长度表达式"))
+                    }
+                };
+                let count = match length {
+                    Value::Int(n) if n >= 0 => n as usize,
+                    Value::Int(n) => {
+                        return Err(self.err(node.start, format!("定长列表长度不能为负: {n}")))
+                    }
+                    other => {
+                        return Err(self.err(
+                            node.start,
+                            format!("定长列表长度必须是整数，得到 {other}"),
+                        ))
+                    }
+                };
+                // 元素类型未知时按 Integer 的零值填充（见 0004「定长空列表」）
+                Ok(Value::List(vec![Value::Int(0); count]))
+            }
             NodeKind::List => {
                 let mut items = Vec::new();
                 for child in &node.children {
@@ -1131,6 +1154,14 @@ impl<'a> Interp<'a> {
                 let rhs = self.eval(&node.children[1])?;
                 return Ok(Value::Bool(rhs.truthy().unwrap_or(false)));
             }
+            "when" => {
+                // 后置 when：`stmt when cond` 是单语句 if 的糖
+                let cond = self.eval(&node.children[1])?;
+                if cond.truthy() != Some(true) {
+                    return Ok(Value::Unit);
+                }
+                return self.eval(&node.children[0]);
+            }
             "??" => {
                 let lhs = self.eval(&node.children[0])?;
                 if lhs == Value::Null {
@@ -1154,10 +1185,41 @@ impl<'a> Interp<'a> {
         }
     }
 
+
+    /// 入口约定：文件里定义了 `main` 就调用它（见 0004「省略关键字只允许用于 main」）。
+    fn run_entry_main(&mut self) -> R<()> {
+        let Some(main) = self.fns.get("main").cloned() else {
+            return Ok(());
+        };
+        if main.children.iter().any(|c| c.kind == NodeKind::Param) {
+            return Err(self.err(
+                main.start,
+                "main 不能有形参（命令行参数另有约定，尚未实现）",
+            ));
+        }
+        let Some(body) = body_of(&main) else {
+            return Ok(());
+        };
+        self.scopes.push(HashMap::new());
+        let result = self.exec_stmt(&body);
+        self.scopes.pop();
+        match result {
+            Ok(Flow::Return(_)) | Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn eval_assign(&mut self, node: &Node, op: &str) -> R<Value> {
         let target = &node.children[0];
+        // 索引赋值：xs[i] = v —— 只改变元素内容，不改变绑定
+        if target.kind == NodeKind::Index {
+            return self.eval_index_assign(node, target, op);
+        }
         if target.kind != NodeKind::Name {
-            return Err(self.err(node.start, "目前只支持给变量赋值"));
+            return Err(self.err(
+                node.start,
+                "赋值目标只能是变量或列表元素（xs[i]）",
+            ));
         }
         let name = target.text.clone().unwrap_or_default();
         let rhs = self.eval(&node.children[1])?;
@@ -1176,6 +1238,79 @@ impl<'a> Interp<'a> {
         };
         self.assign(&name, value.clone(), node.start)?;
         Ok(value)
+    }
+
+    /// 索引赋值：只替换元素，绑定本身仍然遵守 let / var。
+    fn eval_index_assign(&mut self, node: &Node, target: &Node, op: &str) -> R<Value> {
+        let Some(base_node) = target.children.first() else {
+            return Err(self.err(node.start, "下标赋值缺少目标"));
+        };
+        if base_node.kind != NodeKind::Name {
+            return Err(self.err(
+                node.start,
+                "下标赋值只支持「变量[下标]」形式",
+            ));
+        }
+        let name = base_node.text.clone().unwrap_or_default();
+        let Some(index_node) = target.children.get(1) else {
+            return Err(self.err(node.start, "下标赋值缺少下标"));
+        };
+        let index_value = self.eval(index_node)?;
+        let Value::Int(index) = index_value else {
+            return Err(self.err(node.start, "下标必须是整数"));
+        };
+        let rhs = self.eval(&node.children[1])?;
+
+        // 先把旧值与长度取出来，算完再写回——避免借用 self 的冲突
+        let (current, length) = {
+            let Some(current) = self.lookup(&name) else {
+                return Err(self.err(node.start, format!("未定义的变量 {name}")));
+            };
+            let Value::List(items) = &current else {
+                return Err(self.err(
+                    node.start,
+                    format!("{name} 不是列表，不能用下标赋值"),
+                ));
+            };
+            let Some(item) = items.get(index.max(0) as usize) else {
+                return Err(self.err(
+                    node.start,
+                    format!("下标越界: {index}（长度 {}）", items.len()),
+                ));
+            };
+            (item.clone(), items.len())
+        };
+        if index < 0 {
+            return Err(self.err(
+                node.start,
+                format!("下标越界: {index}（长度 {length}）"),
+            ));
+        }
+        let value = if op == "=" {
+            rhs
+        } else {
+            let bin = &op[..op.len() - 1];
+            match bin {
+                "+" => add(&current, &rhs, self, node.start)?,
+                "-" | "*" | "/" | "%" => arith(&current, &rhs, bin, self, node.start)?,
+                _ => return Err(self.err(node.start, "未知复合赋值")),
+            }
+        };
+
+        for scope in self.scopes.iter_mut().rev() {
+            let Some(binding) = scope.get_mut(&name) else {
+                continue;
+            };
+            let Value::List(items) = &mut binding.value else {
+                return Err(self.err(
+                    node.start,
+                    format!("{name} 不是列表，不能用下标赋值"),
+                ));
+            };
+            items[index as usize] = value.clone();
+            return Ok(value);
+        }
+        Err(self.err(node.start, format!("未定义的变量 {name}")))
     }
 
     fn eval_call(&mut self, node: &Node) -> R<Value> {
@@ -2610,6 +2745,30 @@ mod tests {
         let outcomes = run_tests(src).unwrap();
         assert_eq!(outcomes[0].kind, TestKind::Snapshot);
         assert_eq!(outcomes[0].snapshot.as_deref(), Some("hi\n"));
+    }
+
+    #[test]
+    fn fixed_length_list_initializes_zeros() {
+        let src = "let n = 3\nlet xs = [ ... n ]\nprint(xs)\nprint(xs.length)\n";
+        assert_eq!(out(src), "[0, 0, 0]\n3\n");
+    }
+
+    #[test]
+    fn index_assignment_mutates_in_place() {
+        let src = "let xs = [ ... 3 ]\nxs[1] = 7\nprint(xs)\n";
+        assert_eq!(out(src), "[0, 7, 0]\n");
+    }
+
+    #[test]
+    fn postfix_when_guards_statement() {
+        let src = "var ok = true\nprint(\"a\") when ok\nprint(\"b\") when false\n";
+        assert_eq!(out(src), "a\n");
+    }
+
+    #[test]
+    fn fixed_length_list_rejects_negative() {
+        let src = "let n = 0 - 1\nlet xs = [ ... n ]\nprint(xs)\n";
+        assert!(run(src).is_err());
     }
 
     #[test]

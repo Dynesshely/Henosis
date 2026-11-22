@@ -386,6 +386,8 @@ impl<'a> Llvm<'a> {
         out.push_str("declare void @hi_print_str(i8*);\n");
         out.push_str("declare void @hi_nl();\n");
         out.push_str("declare void @hi_init();\n");
+        out.push_str("declare i64* @hi_list_zeroed(i64);\n");
+        out.push_str("declare void @hi_print_ilist_fields(i64, i64*);\n");
         out.push_str("declare i32 @strcmp(i8*, i8*);\n");
         out.push_str("declare void @hi_print_result_fields(i32, i64, i8*);\n");
         out.push_str("declare i8* @hi_fmt_begin();\n");
@@ -886,6 +888,23 @@ impl<'a> Llvm<'a> {
     fn emit_stmt(&mut self, node: &Node) -> Result<(), String> {
         match node.kind {
             NodeKind::Decl => self.emit_decl(node),
+            // 语句位置的后置 when
+            NodeKind::ExprStmt if is_postfix_when(node) => {
+                let binary = node
+                    .children
+                    .first()
+                    .ok_or_else(|| "when 缺少内容".to_string())?;
+                let (cond, cond_ty) = self.emit_expr(&binary.children[1])?;
+                let condition = self.as_i1(&cond, &cond_ty);
+                let then_label = self.fresh_label("when");
+                let end_label = self.fresh_label("done");
+                self.line(format!("br i1 {condition}, label %{then_label}, label %{end_label}"));
+                self.line(format!("{then_label}:"));
+                self.emit_expr(&binary.children[0])?;
+                self.line(format!("br label %{end_label}"));
+                self.line(format!("{end_label}:"));
+                Ok(())
+            }
             NodeKind::ExprStmt => {
                 if let Some(inner) = node.children.first() {
                     self.emit_expr(inner)?;
@@ -1402,6 +1421,8 @@ impl<'a> Llvm<'a> {
                     "i8*"
                 } else if self.float_vars.contains(&name) {
                     "double"
+                } else if self.lists.contains(&name) {
+                    "%hi_ilist"
                 } else {
                     "i64"
                 };
@@ -1412,6 +1433,64 @@ impl<'a> Llvm<'a> {
             NodeKind::Unary => self.emit_unary(node),
             NodeKind::Binary => self.emit_binary(node),
             NodeKind::Call => self.emit_call(node),
+            NodeKind::Index => {
+                let base = node
+                    .children
+                    .first()
+                    .ok_or_else(|| "下标缺少目标".to_string())?;
+                let base_name = base.text.clone().unwrap_or_default();
+                let slot = self
+                    .slots
+                    .get(&base_name)
+                    .cloned()
+                    .ok_or_else(|| format!("LLVM 后端的下标只支持列表变量"))?;
+                let index = match node.children.get(1) {
+                    Some(index_node) => {
+                        let (value, ty) = self.emit_expr(index_node)?;
+                        if ty != "i64" {
+                            self.widen(&value, &ty, "i64")?
+                        } else {
+                            value
+                        }
+                    }
+                    None => return Err("下标缺少索引".to_string()),
+                };
+                // %slot 是 %hi_ilist*，取 items 指针后做 GEP
+                let items_ptr = self.fresh();
+                self.line(format!(
+                    "{items_ptr} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 1"
+                ));
+                let items = self.fresh();
+                self.line(format!("{items} = load i64*, i64** {items_ptr}"));
+                let element_ptr = self.fresh();
+                self.line(format!(
+                    "{element_ptr} = getelementptr i64, i64* {items}, i64 {index}"
+                ));
+                let value = self.fresh();
+                self.line(format!("{value} = load i64, i64* {element_ptr}"));
+                return Ok((value, "i64".to_string()));
+            }
+            NodeKind::ListFill => {
+                let length_node = node
+                    .children
+                    .first()
+                    .ok_or_else(|| "定长列表缺少长度表达式".to_string())?;
+                let (length, length_ty) = self.emit_expr(length_node)?;
+                let count = if length_ty == "i64" {
+                    length
+                } else {
+                    self.widen(&length, &length_ty, "i64")?
+                };
+                let items = self.fresh();
+                self.line(format!("{items} = call i64* @hi_list_zeroed(i64 {count})"));
+                let with_len = self.fresh();
+                self.line(format!("{with_len} = insertvalue %hi_ilist undef, i64 {count}, 0"));
+                let complete = self.fresh();
+                self.line(format!(
+                    "{complete} = insertvalue %hi_ilist {with_len}, i64* {items}, 1"
+                ));
+                Ok((complete, "%hi_ilist".to_string()))
+            }
             NodeKind::List => {
                 let mut values = Vec::new();
                 for child in &node.children {
@@ -1783,8 +1862,63 @@ impl<'a> Llvm<'a> {
 
     fn emit_assign(&mut self, node: &Node, op: &str) -> Result<(String, String), String> {
         let target = &node.children[0];
+        // 索引赋值：xs[i] = v
+        if target.kind == NodeKind::Index {
+            let base = target
+                .children
+                .first()
+                .ok_or_else(|| "下标赋值缺少目标".to_string())?;
+            let Some(base_name) = base.text.clone() else {
+                return Err("LLVM 后端的下标赋值只支持变量".to_string());
+            };
+            let slot = self
+                .slots
+                .get(&base_name)
+                .cloned()
+                .ok_or_else(|| format!("LLVM 后端未知变量 {base_name}"))?;
+            let index = match target.children.get(1) {
+                Some(index_node) => {
+                    let (value, ty) = self.emit_expr(index_node)?;
+                    if ty != "i64" {
+                        self.widen(&value, &ty, "i64")?
+                    } else {
+                        value
+                    }
+                }
+                None => return Err("下标赋值缺少下标".to_string()),
+            };
+            let items_ptr = self.fresh();
+            self.line(format!(
+                "{items_ptr} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 1"
+            ));
+            let items = self.fresh();
+            self.line(format!("{items} = load i64*, i64** {items_ptr}"));
+            let element_ptr = self.fresh();
+            self.line(format!(
+                "{element_ptr} = getelementptr i64, i64* {items}, i64 {index}"
+            ));
+            let (value, ty) = self.emit_expr(&node.children[1])?;
+            if op != "=" {
+                let old = self.fresh();
+                self.line(format!("{old} = load i64, i64* {element_ptr}"));
+                let out = self.fresh();
+                let instruction = match op.trim_end_matches('=') {
+                    "+" => "add",
+                    "-" => "sub",
+                    "*" => "mul",
+                    "/" => "sdiv",
+                    "%" => "srem",
+                    other => return Err(format!("LLVM 后端不支持复合赋值 {other}")),
+                };
+                self.line(format!("{out} = {instruction} i64 {old}, {value}"));
+                self.line(format!("store i64 {out}, i64* {element_ptr}"));
+                return Ok((out, "i64".to_string()));
+            }
+            self.line(format!("store i64 {value}, i64* {element_ptr}"));
+            return Ok((value, "i64".to_string()));
+        }
         if target.kind != NodeKind::Name {
-            return Err("LLVM 后端只支持给变量赋值".to_string());
+            return Err("LLVM 后端只支持给变量或列表元素赋值".to_string());
         }
         let name = target.text.clone().unwrap_or_default();
         let Some(slot) = self.slots.get(&name).cloned() else {
@@ -2282,6 +2416,14 @@ fn split_interpolation(body: &str) -> Vec<Segment> {
         out.push(Segment::Text(current));
     }
     out
+}
+
+/// 语句是否是后置 `when`：`stmt when cond`。
+fn is_postfix_when(node: &Node) -> bool {
+    let Some(inner) = node.children.first() else {
+        return false;
+    };
+    inner.kind == NodeKind::Binary && inner.text.as_deref() == Some("when")
 }
 
 fn llvm_type_of(ty: &str) -> &'static str {

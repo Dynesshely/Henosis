@@ -1,0 +1,27 @@
+let prv_n  = 100005
+let parent = [ ... prv_n ]
+
+fn init(n: int) -> None {
+    for i in 1...n
+        parent[i] = i
+}
+
+fn find(x: int) -> int {
+    if parent[x] == x then x else parent[x] = find(parent[x])
+}
+
+fn unite(x: int, y: int) -> None {
+    let rootX = find(x)
+    let rootY = find(y)
+    parent[rootX] = rootY when rootX != rootY
+}
+
+main() {
+    init(10)
+
+    unite(1, 2)
+    unite(3, 4)
+    unite(2, 3)
+
+    print("1 和 4 连通") when find(1) == find(4)
+}

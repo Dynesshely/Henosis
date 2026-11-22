@@ -481,6 +481,9 @@ pub fn normalize_spacing(src: &str) -> String {
     let mut pending_space = false;
     let mut pending_newlines = 0usize;
     let mut prev: Option<String> = None;
+    /// 上一个 token 是否是紧贴操作数的一元符号（`-a` / `!ok`）：
+    /// 一元符号**前**要正常空格，**后**不能有空格。
+    let mut prev_unary = false;
 
     for token in &tokens {
         let text = &src[token.start.min(src.len())..token.end.min(src.len())];
@@ -534,12 +537,14 @@ pub fn normalize_spacing(src: &str) -> String {
                     let indent = pending_indent.clone();
                     out.push_str(&indent);
                 }
-                let space = needs_space(prev.as_deref(), text, pending_space);
+                let prev_before = prev.as_deref();
+                let space = needs_space(prev_before, text, pending_space, prev_unary);
                 if space && !out.ends_with(' ') && !out.ends_with('\n') {
                     out.push(' ');
                 }
                 out.push_str(text);
                 pending_space = false;
+                prev_unary = is_unary_sign(text, prev_before);
                 prev = Some(text.to_string());
             }
         }
@@ -562,10 +567,37 @@ fn is_operator(text: &str) -> bool {
     )
 }
 
-fn needs_space(prev: Option<&str>, current: &str, had_space: bool) -> bool {
+/// 判断 `current` 是不是紧贴操作数的一元符号（而不是二元运算符）。
+fn is_unary_sign(current: &str, prev: Option<&str>) -> bool {
+    if !matches!(current, "-" | "+" | "!") {
+        return false;
+    }
+    match prev {
+        None => true,
+        Some(p) => matches!(
+            p,
+            "(" | "[" | "{" | "," | ":" | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "=>"
+                | "->" | "|>" | "??" | "==" | "!=" | "and" | "or" | "not" | "is" | "by"
+                | "+" | "-" | "*" | "/" | "%" | "**" | "when" | "then" | "else"
+        ),
+    }
+}
+
+fn needs_space(prev: Option<&str>, current: &str, had_space: bool, prev_unary: bool) -> bool {
     let Some(prev) = prev else {
         return false;
     };
+    // 一元符号与它的操作数之间不加空格（`-a`、`!ok`）。
+    if prev_unary {
+        return false;
+    }
+    // 定长列表标记：[ ... n ] 的 ... 两侧各一个空格（与区间 1...n 不同）
+    if current == "..." && matches!(prev, "[" | ",") {
+        return true;
+    }
+    if prev == "..." {
+        return true;
+    }
     // 这些记号前不加空格
     if matches!(current, "," | ")" | "]" | "}" | "." | "?." | ":" | "?") {
         return false;
@@ -576,17 +608,6 @@ fn needs_space(prev: Option<&str>, current: &str, had_space: bool) -> bool {
     }
     // 调用与下标：name( / name[
     if matches!(current, "(" | "[") && (is_word_like(prev) || matches!(prev, ")" | "]")) {
-        return false;
-    }
-    // 一元正负号与逻辑非：只在前一个记号是标点类运算符时紧贴，
-    // 否则 "is not" 会被粘成 "isnot"。
-    if matches!(current, "-" | "!" | "not")
-        && matches!(
-            prev,
-            "(" | "[" | "," | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "=>" | "->" | "|>" | "??"
-                | "+" | "-" | "*" | "/" | "%" | "**" | "==" | "!="
-        )
-    {
         return false;
     }
     // 逗号后、冒号后
@@ -621,5 +642,23 @@ mod spacing_tests {
     fn spacing_is_idempotent() {
         let once = normalize_spacing("let a=1\nif a==1 {\n print(a)\n}\n");
         assert_eq!(normalize_spacing(&once), once);
+    }
+
+    /// 回归：`= -a` 曾被写成 `=- a`（一元符号前后的空格都反了）。
+    #[test]
+    fn unary_sign_stays_attached_to_operand() {
+        assert_eq!(normalize_spacing("let m = -a\n"), "let m = -a\n");
+        assert_eq!(normalize_spacing("let m=-a\n"), "let m = -a\n");
+        assert_eq!(normalize_spacing("let m = a - -b\n"), "let m = a - -b\n");
+        assert_eq!(normalize_spacing("print(a,-b)\n"), "print(a, -b)\n");
+        assert_eq!(normalize_spacing("let n = -1 + -2\n"), "let n = -1 + -2\n");
+        assert_eq!(normalize_spacing("let k = !ok\n"), "let k = !ok\n");
+    }
+
+    /// 逻辑非是词形运算符，两侧都要空格，不能粘成 `isnot`。
+    #[test]
+    fn word_operators_keep_both_sides_spaced() {
+        assert_eq!(normalize_spacing("let z = not x\n"), "let z = not x\n");
+        assert_eq!(normalize_spacing("let w = x is not null\n"), "let w = x is not null\n");
     }
 }
