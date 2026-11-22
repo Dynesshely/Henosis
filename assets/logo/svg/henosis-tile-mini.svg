@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="Henosis">
+<title>Henosis 应用图标（小尺寸）</title>
+<rect width="512" height="512" rx="112.64" fill="#16161A"/>
+<g transform="translate(66.85,66.85) scale(3.78)">
+  <path d="M25 50 Q50 32 75 50 Q50 68 25 50 Z" fill="#E5A33C"/>
+  <g fill="none" stroke="#FAF9F6" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M25 16 V84"/><path d="M75 16 V84"/>
+    <path d="M25 50 Q50 32 75 50" stroke-width="9"/>
+    <path d="M25 50 Q50 68 75 50" stroke-width="9"/></g>
+</g>
+</svg>
