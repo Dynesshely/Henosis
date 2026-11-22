@@ -17,6 +17,10 @@ pub struct Backend<'a> {
     variants: Vec<String>,
     union_types: HashSet<String>,
     fn_returns: std::collections::HashMap<String, String>,
+    /// 记录名 → [(字段名, C 类型)]
+    records: std::collections::HashMap<String, Vec<(String, String)>>,
+    /// 变量名 → 记录名
+    record_vars: std::collections::HashMap<String, String>,
     lines: Vec<String>,
 }
 
@@ -37,6 +41,8 @@ pub fn compile(src: &str) -> Result<String, String> {
         variants: Vec::new(),
         union_types: HashSet::new(),
         fn_returns: std::collections::HashMap::new(),
+        records: std::collections::HashMap::new(),
+        record_vars: std::collections::HashMap::new(),
         lines: Vec::new(),
     };
     backend.collect(&parsed.root);
@@ -76,6 +82,13 @@ impl<'a> Backend<'a> {
         self.strings.remove(name);
     }
 
+    fn record_of_ctype(&self, ty: &str) -> Option<String> {
+        if self.records.contains_key(ty) {
+            return Some(ty.to_string());
+        }
+        None
+    }
+
     fn declare_string(&mut self, name: &str) {
         self.strings.insert(name.to_string());
         self.ints.remove(name);
@@ -93,6 +106,36 @@ impl<'a> Backend<'a> {
             let name = self.text(node.start + 1).to_string();
             if !name.is_empty() && node.children.iter().any(|c| c.kind == NodeKind::UnionType) {
                 self.union_types.insert(name);
+            }
+        }
+        if node.kind == NodeKind::Record {
+            if let Some(name) = &node.text {
+                let mut fields = Vec::new();
+                fn gather_fields(node: &Node, fields: &mut Vec<(String, String)>) {
+                    for child in &node.children {
+                        if child.kind == NodeKind::Field {
+                            let field_name = child.text.clone().unwrap_or_default();
+                            let ty = child
+                                .children
+                                .iter()
+                                .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
+                                .and_then(|c| c.text.clone())
+                                .unwrap_or_else(|| "Integer".to_string());
+                            let ctype = match ty.as_str() {
+                                "Integer" | "int" => "hi_int",
+                                "Number" | "number" | "Decimal" | "decimal" => "hi_float",
+                                "Boolean" | "bool" => "int",
+                                _ => "const char*",
+                            };
+                            fields.push((field_name, ctype.to_string()));
+                        }
+                        gather_fields(child, fields);
+                    }
+                }
+                gather_fields(node, &mut fields);
+                if !fields.is_empty() {
+                    self.records.insert(name.clone(), fields);
+                }
             }
         }
         if node.kind == NodeKind::UnionType {
@@ -123,6 +166,24 @@ impl<'a> Backend<'a> {
                 .push(format!("enum {{ {} }};", entries.join(", ")));
             self.lines.push(String::new());
         }
+        let records: Vec<(String, Vec<(String, String)>)> = self
+            .records
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (name, fields) in &records {
+            self.lines.push(format!("typedef struct {{"));
+            for (field, ty) in fields {
+                self.lines.push(format!("    {ty} {field};"));
+            }
+            self.lines.push(format!("}} {name};"));
+        }
+        if !records.is_empty() {
+            self.lines.push(String::new());
+        }
+        for (name, fields) in &records {
+            self.emit_record_printer(name, fields);
+        }
         for item in &root.children {
             if item.kind == NodeKind::Fn {
                 self.emit_fn(item)?;
@@ -132,7 +193,10 @@ impl<'a> Backend<'a> {
         self.indent = 1;
         self.line("hi_init();".to_string());
         for item in &root.children {
-            if matches!(item.kind, NodeKind::Fn | NodeKind::TypeAlias | NodeKind::Import) {
+            if matches!(
+                item.kind,
+                NodeKind::Fn | NodeKind::TypeAlias | NodeKind::Import | NodeKind::Record
+            ) {
                 continue;
             }
             self.emit_stmt(item)?;
@@ -140,6 +204,34 @@ impl<'a> Backend<'a> {
         self.line("return 0;".to_string());
         self.lines.push("}".to_string());
         Ok(())
+    }
+
+    /// 生成 hi_print_<记录>(值) —— 与解释器的 Display 完全一致。
+    fn emit_record_printer(&mut self, name: &str, fields: &[(String, String)]) {
+        self.lines
+            .push(format!("static void hi_print_{name}({name} v) {{"));
+        self.lines
+            .push(format!("    hi_print_str(\"{name} {{\");"));
+        for (index, (field, ty)) in fields.iter().enumerate() {
+            let prefix = if index == 0 {
+                " ".to_string()
+            } else {
+                ", ".to_string()
+            };
+            self.lines.push(format!(
+                "    hi_print_str(\"{prefix}{field}: \");"
+            ));
+            let printer = match ty.as_str() {
+                "hi_float" => "hi_print_float",
+                "const char*" => "hi_print_str",
+                "int" => "hi_print_bool",
+                _ => "hi_print_int",
+            };
+            self.lines.push(format!("    {printer}(v.{field});"));
+        }
+        self.lines.push("    hi_print_str(\" }\");".to_string());
+        self.lines.push("}".to_string());
+        self.lines.push(String::new());
     }
 
     fn emit_fn(&mut self, node: &Node) -> Result<(), String> {
@@ -349,7 +441,7 @@ impl<'a> Backend<'a> {
                 self.line("}".to_string());
                 Ok(())
             }
-            NodeKind::TypeAlias | NodeKind::Import | NodeKind::Fn => Ok(()),
+            NodeKind::TypeAlias | NodeKind::Import | NodeKind::Fn | NodeKind::Record => Ok(()),
             other => Err(format!(
                 "C 后端暂不支持 {}（{:?}）",
                 other.as_str(),
@@ -371,6 +463,11 @@ impl<'a> Backend<'a> {
         };
         let value = self.emit_expr(value_node)?;
         let ty = self.expr_ctype(value_node);
+        if self.records.contains_key(&ty) {
+            self.record_vars.insert(name.clone(), ty.clone());
+            self.line(format!("{ty} {name} = {value};"));
+            return Ok(());
+        }
         match ty.as_str() {
             "hi_int" => self.declare_int(&name),
             "hi_float" => self.declare_float(&name),
@@ -399,6 +496,9 @@ impl<'a> Backend<'a> {
                 let name = node.text.clone().unwrap_or_default();
                 if self.variants.contains(&name) {
                     return "hi_int".to_string();
+                }
+                if let Some(record) = self.record_vars.get(&name) {
+                    return record.clone();
                 }
                 if self.floats.contains(&name) {
                     "hi_float".to_string()
@@ -446,6 +546,21 @@ impl<'a> Backend<'a> {
                         .unwrap_or_else(|| "hi_int".to_string())
                 }
             }
+            NodeKind::Member => {
+                let label = node.text.clone().unwrap_or_default();
+                let field = label.trim_start_matches("?.").trim_start_matches('.');
+                if let Some(inner) = node.children.first() {
+                    if inner.kind == NodeKind::Name {
+                        let base = inner.text.clone().unwrap_or_default();
+                        if let Some(fields) = self.records.get(&base) {
+                            if let Some((_, ty)) = fields.iter().find(|(f, _)| f == field) {
+                                return ty.clone();
+                            }
+                        }
+                    }
+                }
+                "hi_int".to_string()
+            }
             NodeKind::Call => {
                 let name = node
                     .children
@@ -457,6 +572,9 @@ impl<'a> Backend<'a> {
                 }
                 if name == "Integer.parse" || name == "Integer.tryParse" {
                     return "hi_int".to_string();
+                }
+                if self.records.contains_key(&name) {
+                    return name.clone();
                 }
                 if let Some(ret) = self.fn_returns.get(&name) {
                     return ret.clone();
@@ -666,6 +784,16 @@ impl<'a> Backend<'a> {
             NodeKind::Unary => self.emit_unary(node),
             NodeKind::Binary => self.emit_binary(node),
             NodeKind::Call => self.emit_call(node),
+            NodeKind::Member => {
+                let label = node.text.clone().unwrap_or_default();
+                let field = label.trim_start_matches("?.").trim_start_matches('.');
+                let inner = node
+                    .children
+                    .first()
+                    .ok_or_else(|| "成员访问缺少接收者".to_string())?;
+                let base = self.emit_expr(inner)?;
+                Ok(format!("{base}.{field}"))
+            }
             other => Err(format!("C 后端暂不支持表达式 {}", other.as_str())),
         }
     }
@@ -780,17 +908,42 @@ impl<'a> Backend<'a> {
                 }
             }
         }
+        if let Some(fields) = self.records.get(&name).cloned() {
+            let mut inits = Vec::new();
+            for arg in node.children.iter().skip(1) {
+                if arg.kind != NodeKind::Param {
+                    continue;
+                }
+                let field = arg.text.clone().unwrap_or_default();
+                let value = match arg.children.first() {
+                    Some(expr) => self.emit_expr(expr)?,
+                    None => "0".to_string(),
+                };
+                inits.push(format!(".{field} = {value}"));
+            }
+            if inits.len() != fields.len() {
+                return Err(format!("{name} 构造缺少字段（C 后端要求全部字段）"));
+            }
+            return Ok(format!("({name}){{ {} }}", inits.join(", ")));
+        }
         if name == "print" || name == "write" {
             if args.is_empty() {
                 return Ok(String::new());
             }
             let mut code = String::new();
-            for (_, text, ty) in &args {
-                let printer = match ty.as_str() {
-                    "hi_float" => "hi_print_float",
-                    "const char*" => "hi_print_str",
-                    "int" => "hi_print_bool",
-                    _ => "hi_print_int",
+            for (kind, text, ty) in &args {
+                let _ = kind;
+                let printer = if let Some(record) = self.record_of_ctype(ty) {
+                    let function = format!("hi_print_{record}");
+                    code.push_str(&format!("{function}({text}); "));
+                    continue;
+                } else {
+                    match ty.as_str() {
+                        "hi_float" => "hi_print_float",
+                        "const char*" => "hi_print_str",
+                        "int" => "hi_print_bool",
+                        _ => "hi_print_int",
+                    }
                 };
                 code.push_str(&format!("{printer}({text}); "));
             }
