@@ -1,0 +1,37 @@
+name: VS Code 扩展
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "editors/vscode/**"
+      - ".github/workflows/vscode-extension.yml"
+  pull_request:
+    paths:
+      - "editors/vscode/**"
+      - ".github/workflows/vscode-extension.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: editors/vscode
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+      - run: npm ci
+      - name: TypeScript 编译
+        run: npm run compile
+      - name: TextMate 语法离线校验
+        run: npm run check:grammar
+      - name: 打包 vsix
+        run: npx vsce package --no-dependencies --out dist/vscode-henosis.vsix
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vscode-henosis-vsix
+          path: editors/vscode/dist/vscode-henosis.vsix

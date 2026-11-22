@@ -1,0 +1,7 @@
+// intent: 标准库内建方法的第一批（list / text）
+// shows: sorted / join / sum / to(.upper) / split
+let xs = [3, 1, 2]
+print(xs.sorted().join(", "))
+print(xs.sum())
+print("Henosis".to(.upper))
+print("a,b,c".split(",").join("|"))
