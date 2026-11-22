@@ -562,7 +562,13 @@ impl<'a> Parser<'a> {
                 node.children = children;
                 return node;
             }
-            if self.at_punct("{") { children.push(self.parse_block()); }
+            if self.at_punct("{") {
+                children.push(self.parse_block());
+            } else if kind == NodeKind::While && !self.at_stmt_end() {
+                if let Some(stmt) = self.parse_stmt() {
+                    children.push(stmt);
+                }
+            }
             if kind == NodeKind::If {
                 let save = self.pos;
                 self.skip_newlines();
@@ -636,25 +642,41 @@ impl<'a> Parser<'a> {
             self.pos += 1;
 
             let pat_start = self.pos;
-            if self.at_punct("(") {
-                let mut depth = 0i32;
-                while !self.at_eof() {
-                    match self.text() {
-                        "(" => depth += 1,
-                        ")" => {
-                            depth -= 1;
-                            if depth == 0 {
-                                self.pos += 1;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
+            let mut bindings = Vec::new();
+            let parenthesized = self.at_punct("(");
+            if parenthesized {
+                self.pos += 1;
+            }
+            loop {
+                self.skip_newlines();
+                if parenthesized && self.at_punct(")") {
+                    self.pos += 1;
+                    break;
+                }
+                if self.kind() == TokenKind::Ident || self.kind() == TokenKind::Backtick {
+                    let b_start = self.pos;
+                    let name = self.text().to_string();
+                    self.pos += 1;
+                    bindings.push(Node {
+                        kind: NodeKind::Name,
+                        start: b_start,
+                        end: self.pos,
+                        text: Some(name),
+                        children: Vec::new(),
+                    });
+                } else {
+                    break;
+                }
+                if self.at_punct(",") {
+                    self.pos += 1;
+                    continue;
+                }
+                if parenthesized && self.at_punct(")") {
                     self.pos += 1;
                 }
-            } else if self.kind() == TokenKind::Ident || self.kind() == TokenKind::Backtick {
-                self.pos += 1;
-            } else {
+                break;
+            }
+            if bindings.is_empty() {
                 self.diag("for 子句缺少绑定模式");
                 self.stats.for_opaque += 1;
                 break;
@@ -664,7 +686,7 @@ impl<'a> Parser<'a> {
                 start: pat_start,
                 end: self.pos,
                 text: None,
-                children: Vec::new(),
+                children: bindings,
             };
 
             if self.at_word("in") {
@@ -1949,6 +1971,21 @@ mod tests {
         }
         walk(&r.root, &mut found);
         assert_eq!(found, 2);
+    }
+
+    #[test]
+    fn for_supports_two_bindings() {
+        let src = "fn f() {\n    for i, x in xs {\n        print(i)\n    }\n}\n";
+        let r = parse(src);
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        fn find_pattern(node: &Node) -> Option<&Node> {
+            if node.kind == NodeKind::Pattern {
+                return Some(node);
+            }
+            node.children.iter().find_map(find_pattern)
+        }
+        let pattern = find_pattern(&r.root).expect("未找到 for 绑定模式");
+        assert_eq!(pattern.children.len(), 2);
     }
 
     #[test]

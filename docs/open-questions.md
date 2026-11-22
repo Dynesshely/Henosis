@@ -23,9 +23,9 @@
 | SYN-15 | `switch` 的元组分支模式 `(a, b) =>` | OPEN | |
 | SYN-16 | 标准库零参成员用属性还是方法（`.length` vs `.isEmpty()`） | OPEN | |
 | SYN-17 | 模块级声明的引用顺序（使用先于声明） | OPEN | |
-| SYN-18 | `for … with N parts` 的语义：分区如何切分、是否并行、循环体如何拿到当前元素 | OPEN | |
+| SYN-18 | `for … with N parts` 的语义 | CLOSED | 连续切分、余数归前段、`for i, x` 提供分区序号与元素、允许并行 |
 | SYN-19 | 空槽列表 `[ , , ]` 的默认值与可变性 | OPEN | |
-| SYN-20 | 单语句循环体与"必须用大括号"的既有规则是否冲突 | OPEN | |
+| SYN-20 | 单语句循环体 | CLOSED | `for` / `while` 允许；`if` 必须 `{}` 或 `then` |
 
 ## 词法与解析
 
