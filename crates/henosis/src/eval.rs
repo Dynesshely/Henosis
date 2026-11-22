@@ -2107,8 +2107,14 @@ mod tests {
 
     #[test]
     fn fs_functions_return_results() {
-        let src = "switch Fs.write(\"target/test-fs.txt\", \"abc\") {\n    Ok(_) => print(\"w\")\n    Err(e) => print(\"e\")\n}\nswitch Fs.read(\"target/test-fs.txt\") {\n    Ok(t) => print(t)\n    Err(e) => print(\"e\")\n}\n";
-        assert_eq!(out(src), "w\nabc\n");
+        // 测试进程的工作目录是 crate 根，用临时目录避免相对路径歧义
+        let dir = std::env::temp_dir().join("henosis-eval-fs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt").to_string_lossy().replace('\\', "/");
+        let src = format!(
+            "switch Fs.write(\"{file}\", \"abc\") {{\n    Ok(_) => print(\"w\")\n    Err(e) => print(\"e\")\n}}\nswitch Fs.read(\"{file}\") {{\n    Ok(t) => print(t)\n    Err(e) => print(\"e\")\n}}\n"
+        );
+        assert_eq!(out(&src), "w\nabc\n");
     }
 
     #[test]
