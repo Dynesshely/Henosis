@@ -31,6 +31,8 @@ pub struct Llvm<'a> {
     fn_params: HashMap<String, Vec<String>>,
     records: HashMap<String, Vec<(String, String)>>,
     record_vars: HashMap<String, String>,
+    lists: HashSet<String>,
+    arrays: Vec<(String, Vec<String>)>,
     /// 当前函数的返回类型
     ret_ty: String,
 }
@@ -56,6 +58,8 @@ pub fn compile(src: &str) -> Result<String, String> {
         fn_params: HashMap::new(),
         records: HashMap::new(),
         record_vars: HashMap::new(),
+        lists: HashSet::new(),
+        arrays: Vec::new(),
         ret_ty: "void".to_string(),
     };
     backend.emit_program(&parsed.root)?;
@@ -153,6 +157,8 @@ impl<'a> Llvm<'a> {
         let mut out = String::new();
         out.push_str(LLVM_TYPES_PRELUDE);
         out.push('\n');
+        out.push_str("%hi_ilist = type { i64, i64* }\n");
+        out.push_str("declare void @hi_print_ilist(i64, i64*)\n");
         let mut record_names: Vec<String> = self.records.keys().cloned().collect();
         record_names.sort();
         for name in &record_names {
@@ -162,6 +168,18 @@ impl<'a> Llvm<'a> {
         }
         for (index, name) in self.variants.iter().enumerate() {
             let _ = writeln!(out, "@{name} = private constant i64 {index}");
+        }
+        for (name, values) in &self.arrays {
+            let count = values.len();
+            let elements: Vec<String> = values
+                .iter()
+                .map(|v| format!("i64 {v}"))
+                .collect();
+            let _ = writeln!(
+                out,
+                "{name} = private constant [{count} x i64] [{}]",
+                elements.join(", ")
+            );
         }
         let _ = &self.variants;
         out.push('\n');
@@ -499,6 +517,14 @@ impl<'a> Llvm<'a> {
             return Err(format!("声明 {name} 缺少初始值"));
         };
         let (value, ty) = self.emit_expr(value_node)?;
+        if ty == "%hi_ilist" {
+            let slot = format!("%{name}.slot");
+            self.line(format!("{slot} = alloca %hi_ilist"));
+            self.line(format!("store %hi_ilist {value}, %hi_ilist* {slot}"));
+            self.slots.insert(name.clone(), slot);
+            self.lists.insert(name);
+            return Ok(());
+        }
         if self.records.contains_key(&ty) {
             let slot = format!("%{name}.slot");
             self.line(format!("{slot} = alloca %{ty}"));
@@ -667,6 +693,84 @@ impl<'a> Llvm<'a> {
             .find(|c| c.kind == NodeKind::Block || c.kind == NodeKind::ExprStmt)
             .ok_or_else(|| "for 缺少循环体".to_string())?;
 
+        // 列表迭代：for x in xs / for i, x in xs
+        if iterable.kind == NodeKind::Name {
+            let list_name = iterable.text.clone().unwrap_or_default();
+            if self.lists.contains(&list_name) {
+                let bindings: Vec<String> = pattern
+                    .children
+                    .iter()
+                    .filter_map(|c| c.text.clone())
+                    .collect();
+                if bindings.is_empty() {
+                    return Err("for 绑定为空".to_string());
+                }
+                let slot = self
+                    .slots
+                    .get(&list_name)
+                    .cloned()
+                    .ok_or_else(|| format!("LLVM 后端未知变量 {list_name}"))?;
+                let len_ptr = self.fresh();
+                self.line(format!(
+                    "{len_ptr} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 0"
+                ));
+                let len_value = self.fresh();
+                self.line(format!("{len_value} = load i64, i64* {len_ptr}"));
+                let items_ptr = self.fresh();
+                self.line(format!(
+                    "{items_ptr} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 1"
+                ));
+                let items = self.fresh();
+                self.line(format!("{items} = load i64*, i64** {items_ptr}"));
+
+                let index_slot = format!("%{list_name}.i.slot");
+                self.line(format!("{index_slot} = alloca i64"));
+                self.line(format!("store i64 0, i64* {index_slot}"));
+
+                let head = self.fresh_label("iter");
+                let body_label = self.fresh_label("each");
+                let end = self.fresh_label("done");
+                self.line(format!("br label %{head}"));
+                self.line(format!("{head}:"));
+                let index = self.fresh();
+                self.line(format!("{index} = load i64, i64* {index_slot}"));
+                let verdict = self.fresh();
+                self.line(format!("{verdict} = icmp slt i64 {index}, {len_value}"));
+                self.line(format!("br i1 {verdict}, label %{body_label}, label %{end}"));
+                self.line(format!("{body_label}:"));
+
+                let element_ptr = self.fresh();
+                self.line(format!("{element_ptr} = getelementptr i64, i64* {items}, i64 {index}"));
+                let element = self.fresh();
+                self.line(format!("{element} = load i64, i64* {element_ptr}"));
+
+                if bindings.len() >= 2 {
+                    let i_slot = format!("%{}.slot", bindings[0]);
+                    self.line(format!("{i_slot} = alloca i64"));
+                    self.line(format!("store i64 {index}, i64* {i_slot}"));
+                    self.slots.insert(bindings[0].clone(), i_slot);
+                    let x_slot = format!("%{}.slot", bindings[1]);
+                    self.line(format!("{x_slot} = alloca i64"));
+                    self.line(format!("store i64 {element}, i64* {x_slot}"));
+                    self.slots.insert(bindings[1].clone(), x_slot);
+                } else {
+                    let x_slot = format!("%{}.slot", bindings[0]);
+                    self.line(format!("{x_slot} = alloca i64"));
+                    self.line(format!("store i64 {element}, i64* {x_slot}"));
+                    self.slots.insert(bindings[0].clone(), x_slot);
+                }
+
+                self.emit_stmt(body)?;
+                let next_index = self.fresh();
+                let reloaded = self.fresh();
+                self.line(format!("{reloaded} = load i64, i64* {index_slot}"));
+                self.line(format!("{next_index} = add i64 {reloaded}, 1"));
+                self.line(format!("store i64 {next_index}, i64* {index_slot}"));
+                self.line(format!("br label %{head}"));
+                self.line(format!("{end}:"));
+                return Ok(());
+            }
+        }
         if iterable.kind != NodeKind::Binary {
             return Err("LLVM 后端只支持区间 for".to_string());
         }
@@ -745,6 +849,32 @@ impl<'a> Llvm<'a> {
             NodeKind::Unary => self.emit_unary(node),
             NodeKind::Binary => self.emit_binary(node),
             NodeKind::Call => self.emit_call(node),
+            NodeKind::List => {
+                let mut values = Vec::new();
+                for child in &node.children {
+                    let (value, ty) = self.emit_expr(child)?;
+                    if ty != "i64" {
+                        let widened = self.widen(&value, &ty, "i64")?;
+                        values.push(widened);
+                    } else {
+                        values.push(value);
+                    }
+                }
+                let index = self.arrays.len();
+                let array_name = format!("@.arr.{index}");
+                self.arrays.push((array_name.clone(), values.clone()));
+                // 值形式：{ i64, i64* }，数组指针用 GEP 得到
+                let count = values.len();
+                let pointer = self.fresh();
+                self.line(format!(
+                    "{pointer} = getelementptr inbounds [{count} x i64], [{count} x i64]* {array_name}, i64 0, i64 0"
+                ));
+                let with_len = self.fresh();
+                self.line(format!("{with_len} = insertvalue %hi_ilist undef, i64 {count}, 0"));
+                let complete = self.fresh();
+                self.line(format!("{complete} = insertvalue %hi_ilist {with_len}, i64* {pointer}, 1"));
+                Ok((complete, "%hi_ilist".to_string()))
+            }
             NodeKind::Member => self.emit_member(node),
             other => Err(format!("LLVM 后端暂不支持表达式 {}", other.as_str())),
         }
@@ -811,6 +941,23 @@ impl<'a> Llvm<'a> {
             .children
             .first()
             .ok_or_else(|| "成员访问缺少接收者".to_string())?;
+        if field == "length" && inner.kind == NodeKind::Name {
+            let base = inner.text.clone().unwrap_or_default();
+            if self.lists.contains(&base) {
+                let slot = self
+                    .slots
+                    .get(&base)
+                    .cloned()
+                    .ok_or_else(|| format!("LLVM 后端未知变量 {base}"))?;
+                let pointer = self.fresh();
+                self.line(format!(
+                    "{pointer} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 0"
+                ));
+                let value = self.fresh();
+                self.line(format!("{value} = load i64, i64* {pointer}"));
+                return Ok((value, "i64".to_string()));
+            }
+        }
         if inner.kind != NodeKind::Name {
             return Err("LLVM 后端只支持对变量取字段".to_string());
         }
@@ -1054,12 +1201,6 @@ impl<'a> Llvm<'a> {
             return Err("LLVM 后端只支持按名调用".to_string());
         }
         let name = callee.text.clone().unwrap_or_default();
-        let mut args: Vec<(String, String)> = Vec::new();
-        for param in node.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
-            if let Some(value) = param.children.first() {
-                args.push(self.emit_expr(value)?);
-            }
-        }
         if let Some(fields) = self.records.get(&name).cloned() {
             let mut current = format!("zeroinitializer");
             // 逐个字段插入
@@ -1087,7 +1228,83 @@ impl<'a> Llvm<'a> {
             return Ok((current, name.clone()));
         }
         if name == "print" || name == "write" {
+            // 含插值的字符串：拆成字面段与表达式段逐段输出
+            for param in node.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
+                let Some(value_node) = param.children.first() else {
+                    continue;
+                };
+                if let Some(body) = interpolated_body(value_node) {
+                    for segment in split_interpolation(&body) {
+                        match segment {
+                            Segment::Text(text) => {
+                                let unescaped = unescape_henosis(&text);
+                                if !unescaped.is_empty() {
+                                    self.print_text(&unescaped);
+                                }
+                            }
+                            Segment::Expr(expr) => {
+                                let inner = parse_expression(&expr)?;
+                                let (value, ty) = self.emit_expr(&inner)?;
+                                match ty.as_str() {
+                                    "double" => self
+                                        .line(format!("call void @hi_print_float(double {value})")),
+                                    "i8*" => self
+                                        .line(format!("call void @hi_print_str(i8* {value})")),
+                                    _ => {
+                                        let widened = self.widen(&value, &ty, "i64")?;
+                                        self.line(format!(
+                                            "call void @hi_print_int(i64 {widened})"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if node
+                .children
+                .iter()
+                .skip(1)
+                .filter(|c| c.kind == NodeKind::Param)
+                .filter_map(|p| p.children.first())
+                .any(|v| interpolated_body(v).is_some())
+            {
+                if name == "print" {
+                    self.line("call void @hi_nl()".to_string());
+                }
+                return Ok(("0".to_string(), "void".to_string()));
+            }
+            let mut args: Vec<(String, String)> = Vec::new();
+            for param in node.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
+                if let Some(value) = param.children.first() {
+                    if interpolated_body(value).is_none() {
+                        args.push(self.emit_expr(value)?);
+                    }
+                }
+            }
             for (value, ty) in &args {
+                if ty == "%hi_ilist" {
+                    let slot = self.fresh();
+                    self.line(format!("{slot} = alloca %hi_ilist"));
+                    self.line(format!("store %hi_ilist {value}, %hi_ilist* {slot}"));
+                    let len_ptr = self.fresh();
+                    self.line(format!(
+                        "{len_ptr} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 0"
+                    ));
+                    let len_value = self.fresh();
+                    self.line(format!("{len_value} = load i64, i64* {len_ptr}"));
+                    let items_ptr = self.fresh();
+                    self.line(format!(
+                        "{items_ptr} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 1"
+                    ));
+                    let items = self.fresh();
+                    self.line(format!("{items} = load i64*, i64** {items_ptr}"));
+                    self.line(format!(
+                        "call void @hi_print_ilist(i64 {len_value}, i64* {items})"
+                    ));
+                    continue;
+                }
                 let bare = ty.trim_start_matches('%').trim_end_matches('*').to_string();
                 if let Some(fields) = self.records.get(&bare).cloned() {
                     self.print_record(&bare, value, &fields, ty.ends_with('*'))?;
@@ -1109,6 +1326,12 @@ impl<'a> Llvm<'a> {
         }
         if !self.fns.contains(&name) {
             return Err(format!("LLVM 后端未知函数 {name}"));
+        }
+        let mut args: Vec<(String, String)> = Vec::new();
+        for param in node.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
+            if let Some(value) = param.children.first() {
+                args.push(self.emit_expr(value)?);
+            }
         }
         let expected: Vec<String> = self
             .fn_params
@@ -1141,6 +1364,85 @@ impl<'a> Llvm<'a> {
         ));
         Ok((out, ret))
     }
+}
+
+/// 若是含 { } 的普通字符串字面量，返回其内部文本。
+fn interpolated_body(node: &Node) -> Option<String> {
+    if node.kind != NodeKind::Literal {
+        return None;
+    }
+    let text = node.text.clone()?;
+    if text.starts_with('\u{1}') || !text.starts_with('"') || !text.contains('{') {
+        return None;
+    }
+    Some(
+        text.trim_start_matches('"')
+            .trim_end_matches('"')
+            .to_string(),
+    )
+}
+
+fn unescape_henosis(text: &str) -> String {
+    text.replace("\\n", "\n")
+        .replace("\\t", "\t")
+        .replace("\\r", "\r")
+        .replace("\\\"", "\"")
+        .replace("\\\\", "\\")
+}
+
+fn parse_expression(text: &str) -> Result<Node, String> {
+    let parsed = crate::parser::parse(&format!("{text}\n"));
+    if let Some(diag) = parsed.diags.first() {
+        return Err(format!("插值里的表达式无法解析: {}", diag.message));
+    }
+    parsed
+        .root
+        .children
+        .first()
+        .and_then(|stmt| stmt.children.first().cloned())
+        .ok_or_else(|| format!("插值里的表达式为空: {text}"))
+}
+
+enum Segment {
+    Text(String),
+    Expr(String),
+}
+
+fn split_interpolation(body: &str) -> Vec<Segment> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = body.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' if index + 1 < chars.len() => {
+                current.push(chars[index]);
+                current.push(chars[index + 1]);
+                index += 2;
+            }
+            '{' => {
+                if !current.is_empty() {
+                    out.push(Segment::Text(std::mem::take(&mut current)));
+                }
+                let mut inner = String::new();
+                index += 1;
+                while index < chars.len() && chars[index] != '}' {
+                    inner.push(chars[index]);
+                    index += 1;
+                }
+                index += 1;
+                out.push(Segment::Expr(inner));
+            }
+            c => {
+                current.push(c);
+                index += 1;
+            }
+        }
+    }
+    if !current.is_empty() {
+        out.push(Segment::Text(current));
+    }
+    out
 }
 
 fn collect_record_fields(node: &Node, out: &mut Vec<(String, String)>) {
