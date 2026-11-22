@@ -1,0 +1,2 @@
+# 全仓库统一 LF：格式化规则按行比较，CRLF 会让 corpus 测试失败
+* text=auto eol=lf
