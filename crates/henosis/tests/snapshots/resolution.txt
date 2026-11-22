@@ -16,6 +16,7 @@
 06-collections.henosis 2 4
 06-functions.henosis 10 5
 07-closures.henosis 6 4
+07-records.henosis 4 2
 08-chain-and-pipeline.henosis 0 7
 09-error-handling.henosis 9 19
 10-inheritance.henosis 8 6

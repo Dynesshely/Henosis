@@ -10,6 +10,7 @@ pub enum Value {
     Float(f64),
     Str(String),
     List(Vec<Value>),
+    Record { name: String, fields: Vec<(String, Value)> },
     Unit,
     Fn(String),
 }
@@ -47,6 +48,16 @@ impl fmt::Display for Value {
                     write!(f, "{item}")?;
                 }
                 write!(f, "]")
+            }
+            Value::Record { name, fields } => {
+                write!(f, "{name} {{")?;
+                for (i, (field, value)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ",")?;
+                    }
+                    write!(f, " {field}: {value}")?;
+                }
+                write!(f, " }}")
             }
             Value::Unit => Ok(()),
             Value::Fn(name) => write!(f, "<fn {name}>"),

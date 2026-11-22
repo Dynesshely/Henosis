@@ -30,6 +30,7 @@ pub struct Interp<'a> {
     src: &'a str,
     tokens: &'a [Token],
     fns: HashMap<String, Node>,
+    records: HashMap<String, Vec<String>>,
     scopes: Vec<HashMap<String, Binding>>,
     out: String,
     steps: usize,
@@ -49,20 +50,27 @@ pub fn run(src: &str) -> R<String> {
         src,
         tokens: &parsed.tokens,
         fns: HashMap::new(),
+        records: HashMap::new(),
         scopes: vec![HashMap::new()],
         out: String::new(),
         steps: 0,
     };
-    // 先登记顶层函数，允许前向调用
+    // 先登记顶层函数与记录，允许前向引用
     for item in &parsed.root.children {
         if item.kind == NodeKind::Fn {
             if let Some(name) = &item.text {
                 interp.fns.insert(name.clone(), item.clone());
             }
         }
+        if item.kind == NodeKind::Record {
+            if let Some(name) = &item.text {
+                let fields = collect_fields(item);
+                interp.records.insert(name.clone(), fields);
+            }
+        }
     }
     for item in &parsed.root.children {
-        if item.kind == NodeKind::Fn {
+        if matches!(item.kind, NodeKind::Fn | NodeKind::Record) {
             continue;
         }
         match interp.exec_stmt(item)? {
@@ -74,14 +82,42 @@ pub fn run(src: &str) -> R<String> {
     Ok(interp.out)
 }
 
+/// 记录的字段可能直接挂在 Record 下，也可能挂在它的 Block 里。
+fn collect_fields(node: &Node) -> Vec<String> {
+    let mut fields = Vec::new();
+    for child in &node.children {
+        if child.kind == NodeKind::Field {
+            if let Some(name) = &child.text {
+                fields.push(name.clone());
+            }
+        }
+        if child.kind == NodeKind::Block {
+            for item in &child.children {
+                if item.kind == NodeKind::Field {
+                    if let Some(name) = &item.text {
+                        fields.push(name.clone());
+                    }
+                }
+            }
+        }
+    }
+    fields
+}
+
 fn line_of(src: &str, byte: usize) -> usize {
     src[..byte.min(src.len())].matches('\n').count() + 1
 }
 
 impl<'a> Interp<'a> {
     fn err(&self, start: usize, message: impl Into<String>) -> RuntimeError {
+        // start 是 token 下标，转成字节偏移再算行号
+        let byte = self
+            .tokens
+            .get(start)
+            .map(|t| t.start)
+            .unwrap_or_else(|| self.tokens.last().map(|t| t.start).unwrap_or(0));
         RuntimeError {
-            line: line_of(self.src, start),
+            line: line_of(self.src, byte),
             message: message.into(),
         }
     }
@@ -632,6 +668,38 @@ impl<'a> Interp<'a> {
                 }
             }
         }
+        if let Some(field_names) = self.records.get(&name).cloned() {
+            let mut values: HashMap<String, Value> = HashMap::new();
+            let mut positional: Vec<Value> = Vec::new();
+            for arg in node.children.iter().skip(1) {
+                if arg.kind != NodeKind::Param {
+                    continue;
+                }
+                let value = match arg.children.first() {
+                    Some(expr) => self.eval(expr)?,
+                    None => Value::Null,
+                };
+                match &arg.text {
+                    Some(field) => {
+                        if !field_names.contains(field) {
+                            return Err(self.err(arg.start, format!("{name} 没有字段 {field}")));
+                        }
+                        values.insert(field.clone(), value);
+                    }
+                    None => positional.push(value),
+                }
+            }
+            let mut fields = Vec::new();
+            for (i, field) in field_names.iter().enumerate() {
+                let value = values
+                    .remove(field)
+                    .or_else(|| positional.get(i).cloned())
+                    .unwrap_or(Value::Null);
+                fields.push((field.clone(), value));
+            }
+            return Ok(Value::Record { name, fields });
+        }
+
         match name.as_str() {
             "print" | "write" => {
                 for value in &args {
@@ -691,6 +759,11 @@ impl<'a> Interp<'a> {
         let label = node.text.clone().unwrap_or_default();
         let name = label.trim_start_matches("?.").trim_start_matches('.');
         match (&receiver, name) {
+            (Value::Record { fields, .. }, field_name) => fields
+                .iter()
+                .find(|(f, _)| f == field_name)
+                .map(|(_, v)| v.clone())
+                .ok_or_else(|| self.err(node.start, format!("没有字段 {field_name}"))),
             (Value::List(items), "length") => Ok(Value::Int(items.len() as i128)),
             (Value::Str(s), "length") => Ok(Value::Int(s.chars().count() as i128)),
             _ => Err(self.err(node.start, format!("未实现的成员 {label}"))),
@@ -1077,6 +1150,19 @@ mod tests {
     fn division_by_zero_is_runtime_error() {
         let err = run("print(1 / 0)").unwrap_err();
         assert!(err.message.contains("除零"), "{}", err.message);
+    }
+
+    #[test]
+    fn record_construction_and_field_access() {
+        let src = "record Point {\n    x: Integer\n    y: Integer\n}\nlet p = Point(x: 3, y: 4)\nprint(p.x + p.y)\n";
+        assert_eq!(out(src), "7\n");
+    }
+
+    #[test]
+    fn unknown_record_field_is_runtime_error() {
+        let src = "record Point {\n    x: Integer\n}\nlet p = Point(x: 1)\nprint(p.z)\n";
+        let err = run(src).unwrap_err();
+        assert!(err.message.contains("z"), "{}", err.message);
     }
 
     #[test]

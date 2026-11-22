@@ -1,0 +1,10 @@
+// intent: record 的构造与字段访问
+// shows: record / 命名实参构造 / 字段
+record Point {
+    x: Integer
+    y: Integer
+}
+
+let p = Point(x: 3, y: 4)
+print(p)
+print(p.x + p.y)
