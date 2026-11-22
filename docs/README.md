@@ -4,6 +4,7 @@
 |---|---|
 | [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
+| [0016-c-backend.md](decisions/0016-c-backend.md) | C 后端计划 |
 | [0015-log.md](decisions/0015-log.md) | 日志模块 |
 | [0014-raw-strings.md](decisions/0014-raw-strings.md) | 原始字符串语法 |
 | [0013-network.md](decisions/0013-network.md) | 网络层的取舍 |

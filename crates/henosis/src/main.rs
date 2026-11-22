@@ -32,6 +32,7 @@ fn main() -> ExitCode {
         "check" => run_check(&args[1..]),
         "stats" => run_stats(&args[1..]),
         "run" => run_program(&args[1..]),
+        "build" => run_build(&args[1..]),
         "test" => run_test(&args[1..]),
         "lint" => run_lint(&args[1..]),
         "lsp" => run_lsp(&args[1..]),
@@ -407,6 +408,85 @@ fn run_test(args: &[String]) -> ExitCode {
     }
     println!("{passed} passed, {failed} failed");
     if failed == 0 { ExitCode::SUCCESS } else { ExitCode::from(1) }
+}
+
+fn run_build(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("用法: henosis build <文件> [--emit-c <输出.c>] [--out <可执行>]");
+        return ExitCode::from(2);
+    };
+    // 允许第一个参数是 --emit-c 之前的位置参数
+    let mut emit_c: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--emit-c" => {
+                emit_c = args.get(index + 1).cloned();
+                index += 2;
+            }
+            "--out" => {
+                out_path = args.get(index + 1).cloned();
+                index += 2;
+            }
+            _ => index += 1,
+        }
+    }
+
+    let src = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("读取失败 {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let c_code = match henosis::cbackend::compile(&src) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("编译失败: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let input = Path::new(path);
+    let stem = input.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "out".into());
+    let c_path = emit_c.unwrap_or_else(|| format!("{stem}.c"));
+    if let Err(e) = fs::write(&c_path, &c_code) {
+        eprintln!("写入 C 源码失败 {c_path}: {e}");
+        return ExitCode::from(2);
+    }
+
+    let exe_path = out_path.unwrap_or_else(|| {
+        if cfg!(windows) {
+            format!("{stem}.exe")
+        } else {
+            stem.clone()
+        }
+    });
+
+    let compiler = std::env::var("HENOSIS_CC").unwrap_or_else(|_| {
+        if cfg!(windows) { "clang".to_string() } else { "cc".to_string() }
+    });
+    let mut command = std::process::Command::new(&compiler);
+    if cfg!(windows) && compiler == "cl" {
+        command.args(["/nologo", "/Fe:", &exe_path, &c_path]);
+    } else {
+        command.args(["-O2", "-o", &exe_path, &c_path]);
+    }
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(e) => {
+            eprintln!("无法调用 C 编译器 {compiler}: {e}");
+            eprintln!("请设置 HENOSIS_CC 或安装 clang/cl/gcc");
+            return ExitCode::from(2);
+        }
+    };
+    if !output.status.success() {
+        eprintln!("C 编译失败:\n{}", String::from_utf8_lossy(&output.stderr));
+        return ExitCode::from(1);
+    }
+    println!("已生成 {exe_path}（C 源码 {c_path}）");
+    ExitCode::SUCCESS
 }
 
 fn run_program(args: &[String]) -> ExitCode {

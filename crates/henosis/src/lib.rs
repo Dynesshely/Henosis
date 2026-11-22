@@ -4,6 +4,7 @@ pub mod fmt;
 pub mod lexer;
 pub mod parser;
 pub mod symbols;
+pub mod cbackend;
 pub mod check;
 pub mod completion;
 pub mod cst;
