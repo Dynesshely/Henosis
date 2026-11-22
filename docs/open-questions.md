@@ -24,7 +24,7 @@
 | SYN-16 | 标准库零参成员用属性还是方法（`.length` vs `.isEmpty()`） | OPEN | |
 | SYN-17 | 模块级声明的引用顺序（使用先于声明） | OPEN | |
 | SYN-18 | `for … with N parts` 的语义 | CLOSED | 连续切分、余数归前段、`for i, x` 提供分区序号与元素、允许并行 |
-| SYN-19 | 空槽列表 `[ , , ]` 的默认值与可变性 | OPEN | |
+| SYN-19 | 空槽列表的默认值 | CLOSED | 元素类型的零值；类型不可确定时空槽报错 |
 | SYN-20 | 单语句循环体 | CLOSED | `for` / `while` 允许；`if` 必须 `{}` 或 `then` |
 
 ## 词法与解析

@@ -15,8 +15,176 @@ pub struct CheckError {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum Ty {
+    Named(String),
+    Generic(String, Vec<Ty>),
+    Nullable(Box<Ty>),
+    Unknown,
+}
+
+fn ty_from_node(node: &Node) -> Ty {
+    match node.kind {
+        NodeKind::Type => {
+            let base = node.text.clone().unwrap_or_default();
+            if node.children.is_empty() {
+                Ty::Named(base)
+            } else {
+                Ty::Generic(base, node.children.iter().map(ty_from_node).collect())
+            }
+        }
+        NodeKind::TypeNullable => node
+            .children
+            .first()
+            .map(|c| Ty::Nullable(Box::new(ty_from_node(c))))
+            .unwrap_or(Ty::Unknown),
+        NodeKind::DecoratedType => node
+            .children
+            .first()
+            .map(ty_from_node)
+            .unwrap_or(Ty::Unknown),
+        _ => Ty::Unknown,
+    }
+}
+
+fn annotation_of(node: &Node) -> Option<Ty> {
+    node.children
+        .iter()
+        .find(|c| {
+            matches!(
+                c.kind,
+                NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+            )
+        })
+        .map(ty_from_node)
+}
+
+fn build_env(root: &Node) -> (HashMap<String, Ty>, HashMap<String, Ty>, HashMap<String, Vec<String>>) {
+    let mut vars: HashMap<String, Ty> = HashMap::new();
+    let mut fns: HashMap<String, Ty> = HashMap::new();
+    let mut is_a: HashMap<String, Vec<String>> = HashMap::new();
+
+    fn walk(
+        node: &Node,
+        vars: &mut HashMap<String, Ty>,
+        fns: &mut HashMap<String, Ty>,
+        is_a: &mut HashMap<String, Vec<String>>,
+    ) {
+        match node.kind {
+            NodeKind::Fn => {
+                if let (Some(name), Some(ret)) = (&node.text, annotation_of(node)) {
+                    fns.insert(name.clone(), ret);
+                }
+            }
+            NodeKind::Decl => {
+                if let Some(name) = &node.text {
+                    if let Some(ty) = annotation_of(node) {
+                        vars.insert(name.clone(), ty);
+                    } else if let Some(value) = node.children.last() {
+                        if value.kind == NodeKind::Call {
+                            if let Some(callee) = value.children.first() {
+                                if let Some(ty_name) = &callee.text {
+                                    vars.insert(name.clone(), Ty::Named(ty_name.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            NodeKind::Param => {
+                if let (Some(name), Some(ty)) = (&node.text, annotation_of(node)) {
+                    vars.insert(name.clone(), ty);
+                }
+            }
+            _ => {}
+        }
+        if matches!(node.kind, NodeKind::Class | NodeKind::Record) {
+            if let Some(name) = &node.text {
+                for child in &node.children {
+                    if matches!(child.kind, NodeKind::Implements | NodeKind::Extends) {
+                        for ty in &child.children {
+                            if let Some(base) = &ty.text {
+                                is_a.entry(name.clone()).or_default().push(base.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for child in &node.children {
+            walk(child, vars, fns, is_a);
+        }
+    }
+    walk(root, &mut vars, &mut fns, &mut is_a);
+    (vars, fns, is_a)
+}
+
+fn is_sub(a: &Ty, b: &Ty, is_a: &HashMap<String, Vec<String>>) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (Ty::Named(x), Ty::Named(y)) => {
+            if y == "Error" {
+                return true;
+            }
+            let mut stack = vec![x.clone()];
+            let mut seen = HashSet::new();
+            while let Some(current) = stack.pop() {
+                if !seen.insert(current.clone()) {
+                    continue;
+                }
+                if let Some(bases) = is_a.get(&current) {
+                    for base in bases {
+                        if base == y {
+                            return true;
+                        }
+                        stack.push(base.clone());
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn ty_of_expr(
+    expr: &Node,
+    vars: &HashMap<String, Ty>,
+    fns: &HashMap<String, Ty>,
+) -> Ty {
+    match expr.kind {
+        NodeKind::Name => expr
+            .text
+            .as_ref()
+            .and_then(|n| vars.get(n).cloned())
+            .unwrap_or(Ty::Unknown),
+        NodeKind::Call => expr
+            .children
+            .first()
+            .filter(|c| c.kind == NodeKind::Name)
+            .and_then(|c| c.text.as_ref())
+            .and_then(|n| fns.get(n).cloned())
+            .unwrap_or(Ty::Unknown),
+        NodeKind::Postfix if expr.text.as_deref() == Some("?") => {
+            match expr.children.first().map(|c| ty_of_expr(c, vars, fns)) {
+                Some(Ty::Generic(base, args)) if base == "Result" && args.len() == 2 => {
+                    args[0].clone()
+                }
+                Some(Ty::Nullable(inner)) => *inner,
+                _ => Ty::Unknown,
+            }
+        }
+        _ => Ty::Unknown,
+    }
+}
+
 pub fn check(root: &Node, table: &SymbolTable) -> Vec<CheckError> {
     let resolution = resolve(root, table);
+    let (vars, fns, is_a) = build_env(root);
+    let mut question_errors = Vec::new();
+    walk_question(root, &vars, &fns, &is_a, &Ty::Unknown, &mut question_errors);
     let types = build_types(root);
     let vars = infer_bindings(root, &types);
     let pattern_bindings = collect_pattern_bindings(root);
@@ -31,6 +199,7 @@ pub fn check(root: &Node, table: &SymbolTable) -> Vec<CheckError> {
         &pattern_bindings,
         &mut errors,
     );
+    errors.extend(question_errors);
     errors
 }
 
@@ -234,6 +403,56 @@ fn signature_of(fn_node: &Node) -> Signature {
     }
 }
 
+fn walk_question(
+    node: &Node,
+    vars: &HashMap<String, Ty>,
+    fns: &HashMap<String, Ty>,
+    is_a: &HashMap<String, Vec<String>>,
+    current_ret: &Ty,
+    errors: &mut Vec<CheckError>,
+) {
+    let mut ret = current_ret.clone();
+    if node.kind == NodeKind::Fn {
+        if let Some(annotation) = annotation_of(node) {
+            ret = annotation;
+        }
+    }
+    if node.kind == NodeKind::Postfix && node.text.as_deref() == Some("?") {
+        if let Some(inner) = node.children.first() {
+            let ty = ty_of_expr(inner, vars, fns);
+            match &ty {
+                Ty::Generic(base, args) if base == "Result" && args.len() == 2 => match &ret {
+                    Ty::Generic(rbase, rargs) if rbase == "Result" && rargs.len() == 2 => {
+                        if !is_sub(&args[1], &rargs[1], is_a) {
+                            errors.push(CheckError {
+                                start: node.start,
+                                message: "? 传播的错误类型与函数返回的错误类型不兼容".into(),
+                            });
+                        }
+                    }
+                    Ty::Unknown => {}
+                    _ => errors.push(CheckError {
+                        start: node.start,
+                        message: "? 传播 Result，但所在函数不返回 Result".into(),
+                    }),
+                },
+                Ty::Nullable(_) => {
+                    if !matches!(ret, Ty::Nullable(_) | Ty::Unknown) {
+                        errors.push(CheckError {
+                            start: node.start,
+                            message: "? 传播可空值，但所在函数不返回可空类型".into(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for child in &node.children {
+        walk_question(child, vars, fns, is_a, &ret, errors);
+    }
+}
+
 fn walk(
     node: &Node,
     root: &Node,
@@ -374,6 +593,32 @@ mod tests {
         let errors = errors_of("fn f(a: Integer) -> Integer => a\nf(b: 1)\n");
         assert_eq!(errors.len(), 1);
         assert!(errors[0].message.contains("没有名为"), "{errors:?}");
+    }
+
+    #[test]
+    fn result_propagation_is_ok() {
+        let errors = errors_of(
+            "fn a() -> Result<Integer, Error> { Ok(1) }\nfn b() -> Result<Integer, Error> {\n    let x = a()?\n    Ok(x)\n}\n",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn result_propagation_in_plain_fn_is_error() {
+        let errors = errors_of(
+            "fn a() -> Result<Integer, Error> { Ok(1) }\nfn b() -> Integer {\n    let x = a()?\n    x\n}\n",
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].message.contains("不返回 Result"), "{errors:?}");
+    }
+
+    #[test]
+    fn nullable_propagation_in_plain_fn_is_error() {
+        let errors = errors_of(
+            "fn o() -> Integer? { null }\nfn b() -> Result<Integer, Error> {\n    let x = o()?\n    Ok(x)\n}\n",
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].message.contains("可空"), "{errors:?}");
     }
 
     #[test]

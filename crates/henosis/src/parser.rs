@@ -1752,7 +1752,6 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 continue;
             }
-            just_comma = false;
             match self.try_parse_expr() {
                 Some(e) => items.push(e),
                 None => break,
