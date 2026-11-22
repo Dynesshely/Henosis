@@ -39,6 +39,7 @@ pub struct Interp<'a> {
     records: HashMap<String, Vec<String>>,
     variants: std::collections::HashSet<String>,
     closures: Vec<ClosureDef>,
+    regexes: Vec<regex::Regex>,
     classes: HashMap<String, HashMap<String, Node>>,
     /// 接口的默认方法
     interfaces: HashMap<String, HashMap<String, Node>>,
@@ -193,6 +194,7 @@ impl<'a> Interp<'a> {
             records: HashMap::new(),
             variants: std::collections::HashSet::new(),
             closures: Vec::new(),
+        regexes: Vec::new(),
             classes: HashMap::new(),
             interfaces: HashMap::new(),
             implements: HashMap::new(),
@@ -1371,6 +1373,36 @@ impl<'a> Interp<'a> {
                     None => return Ok(None),
                 }
             }
+            "Regex.compile" => {
+                let pattern = match args.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => return Err(self.err(start, "Regex.compile 需要字符串")),
+                };
+                match regex::Regex::new(&pattern) {
+                    Ok(re) => {
+                        self.regexes.push(re);
+                        Value::Ok(Box::new(Value::Regex(self.regexes.len() - 1)))
+                    }
+                    Err(e) => Value::Err(Box::new(Value::Str(e.to_string()))),
+                }
+            }
+            "Regex.escape" => Value::Str(regex::escape(&text_arg(&first))),
+            "Json.parse" => {
+                let text = match args.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => return Err(self.err(start, "Json.parse 需要字符串")),
+                };
+                match crate::json::value_from_text(&text) {
+                    Ok(v) => Value::Ok(Box::new(v)),
+                    Err(e) => Value::Err(Box::new(Value::Str(e))),
+                }
+            }
+            "Json.stringify" => {
+                match crate::json::value_to_text(&first) {
+                    Ok(text) => Value::Ok(Box::new(Value::Str(text))),
+                    Err(e) => Value::Err(Box::new(Value::Str(e))),
+                }
+            }
             "Math.pow" => {
                 let base = number(&first);
                 let exp = args.get(1).and_then(number);
@@ -1396,6 +1428,10 @@ impl<'a> Interp<'a> {
             _ => return Ok(None),
         };
         Ok(Some(value))
+    }
+
+    fn regex_of(&self, index: usize) -> Option<&regex::Regex> {
+        self.regexes.get(index)
     }
 
     fn call_builtin(
@@ -1601,6 +1637,40 @@ impl<'a> Interp<'a> {
                 }
                 _ => Ok(None),
             },
+            Value::Regex(index) => {
+                let Some(re) = self.regex_of(*index).cloned() else {
+                    return Err(bad(self, "无效的正则对象"));
+                };
+                let text = match args.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => return Err(bad(self, "正则方法需要字符串实参")),
+                };
+                match name {
+                    "isMatch" => Ok(Some(Value::Bool(re.is_match(&text)))),
+                    "find" => Ok(Some(match re.find(&text) {
+                        Some(m) => Value::Str(m.as_str().to_string()),
+                        None => Value::Null,
+                    })),
+                    "findAll" => Ok(Some(Value::List(
+                        re.find_iter(&text)
+                            .map(|m| Value::Str(m.as_str().to_string()))
+                            .collect(),
+                    ))),
+                    "replace" => {
+                        let with = match args.get(1) {
+                            Some(Value::Str(s)) => s.clone(),
+                            _ => return Err(bad(self, "replace 需要替换文本")),
+                        };
+                        Ok(Some(Value::Str(re.replace_all(&text, with.as_str()).to_string())))
+                    }
+                    "split" => Ok(Some(Value::List(
+                        re.split(&text)
+                            .map(|s| Value::Str(s.to_string()))
+                            .collect(),
+                    ))),
+                    _ => Ok(None),
+                }
+            }
             Value::Str(text) => match name {
                 "isEmpty" => Ok(Some(Value::Bool(text.is_empty()))),
                 "count" => {
@@ -1834,6 +1904,18 @@ mod tests {
     fn division_by_zero_is_runtime_error() {
         let err = run("print(1 / 0)").unwrap_err();
         assert!(err.message.contains("除零"), "{}", err.message);
+    }
+
+    #[test]
+    fn regex_methods() {
+        let src = "fn use() -> None {\n    switch Regex.compile(\"\\\\d+\") {\n        Ok(re) => {\n            print(re.isMatch(\"a1\"))\n            print(re.findAll(\"a1 b22\"))\n        }\n        Err(e) => print(\"bad\")\n    }\n}\n\nuse()\n";
+        assert_eq!(out(src), "true\n[1, 22]\n");
+    }
+
+    #[test]
+    fn json_roundtrip_through_runtime() {
+        let src = "let wire = \"\\\\{\\\"a\\\":1}\"\nswitch Json.parse(wire) {\n    Ok(doc) => print(Json.stringify(doc))\n    Err(e) => print(\"bad\")\n}\n";
+        assert_eq!(out(src), "\"{\\\"a\\\":1}\"\n");
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub enum Value {
     Record { name: String, fields: Vec<(String, Value)> },
     Variant(String),
     Closure(usize),
+    Regex(usize),
     Ok(Box<Value>),
     Err(Box<Value>),
     Unit,
@@ -66,6 +67,7 @@ impl fmt::Display for Value {
             }
             Value::Variant(name) => write!(f, "{name}"),
             Value::Closure(_) => write!(f, "<lambda>"),
+            Value::Regex(pattern) => write!(f, "<regex #{pattern}>"),
             Value::Ok(inner) => write!(f, "Ok({inner})"),
             Value::Err(inner) => write!(f, "Err({inner})"),
             Value::Map(entries) => {
