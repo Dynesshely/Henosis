@@ -47,6 +47,12 @@ pub struct Llvm<'a> {
     method_returns: HashMap<(String, String), String>,
     /// (类名, 方法名) → [LLVM 形参类型]
     method_params: HashMap<(String, String), Vec<String>>,
+    /// 接口名 → [(方法名, 节点)]
+    interfaces: HashMap<String, Vec<(String, Node)>>,
+    /// 类名 → 实现的接口
+    class_implements: HashMap<String, Vec<String>>,
+    /// 记录名 → extend 加上的方法
+    extend_methods: HashMap<String, Vec<(String, Node)>>,
 }
 
 pub fn compile(src: &str) -> Result<String, String> {
@@ -79,6 +85,9 @@ pub fn compile(src: &str) -> Result<String, String> {
         class_vars: HashMap::new(),
         method_returns: HashMap::new(),
         method_params: HashMap::new(),
+        interfaces: HashMap::new(),
+        class_implements: HashMap::new(),
+        extend_methods: HashMap::new(),
     };
     backend.emit_program(&parsed.root)?;
     Ok(backend.finish())
@@ -132,6 +141,40 @@ impl<'a> Llvm<'a> {
                     }
                 }
             }
+            if item.kind == NodeKind::Interface {
+                if let Some(name) = &item.text {
+                    let mut methods: Vec<(String, Node)> = Vec::new();
+                    for child in &item.children {
+                        if child.kind == NodeKind::Block {
+                            for member in &child.children {
+                                if member.kind == NodeKind::Fn {
+                                    if let Some(method) = &member.text {
+                                        methods.push((method.clone(), member.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.interfaces.insert(name.clone(), methods);
+                }
+            }
+            if item.kind == NodeKind::Extend {
+                if let Some(name) = &item.text {
+                    let mut methods: Vec<(String, Node)> = Vec::new();
+                    for child in &item.children {
+                        if child.kind == NodeKind::Block {
+                            for member in &child.children {
+                                if member.kind == NodeKind::Fn {
+                                    if let Some(method) = &member.text {
+                                        methods.push((method.clone(), member.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.extend_methods.insert(name.clone(), methods);
+                }
+            }
             if item.kind == NodeKind::Class {
                 if let Some(name) = &item.text {
                     let fields: Vec<(String, String)> =
@@ -153,6 +196,16 @@ impl<'a> Llvm<'a> {
                     }
                     self.classes.insert(name.clone(), fields);
                     self.class_methods.insert(name.clone(), methods);
+                    let implemented: Vec<String> = item
+                        .children
+                        .iter()
+                        .filter(|c| c.kind == NodeKind::Implements)
+                        .flat_map(|c| c.children.iter())
+                        .filter_map(|t| t.text.clone())
+                        .collect();
+                    if !implemented.is_empty() {
+                        self.class_implements.insert(name.clone(), implemented);
+                    }
                 }
             }
             if item.kind == NodeKind::TypeAlias {
@@ -199,7 +252,73 @@ impl<'a> Llvm<'a> {
                     .insert((name.clone(), method.clone()), params);
             }
         }
+        // extend 方法：只对 record 生效
+        let mut extend_names: Vec<String> = self.extend_methods.keys().cloned().collect();
+        extend_names.sort();
+        for record in &extend_names {
+            let methods = self.extend_methods[record].clone();
+            for (method, node) in &methods {
+                self.method_returns
+                    .insert((record.clone(), method.clone()), self.return_ty(node));
+                let params: Vec<String> = node
+                    .children
+                    .iter()
+                    .filter(|c| c.kind == NodeKind::Param)
+                    .map(|p| self.param_ty(p))
+                    .collect();
+                self.method_params
+                    .insert((record.clone(), method.clone()), params);
+            }
+        }
         let mut methods_text = String::new();
+        for record in &extend_names {
+            let methods = self.extend_methods[record].clone();
+            for (method, node) in &methods {
+                let saved = std::mem::take(&mut self.buf);
+                self.emit_receiver_method(record, true, method, node)?;
+                methods_text.push_str(&self.buf);
+                self.buf = saved;
+            }
+        }
+        // 接口默认方法：为每个实现类各生成一份（类自己实现的优先）
+        let mut interface_names: Vec<String> = self.interfaces.keys().cloned().collect();
+        interface_names.sort();
+        for interface in &interface_names {
+            let methods = self.interfaces[interface].clone();
+            let mut implementors: Vec<String> = self
+                .class_implements
+                .iter()
+                .filter(|(_, list)| list.contains(interface))
+                .map(|(name, _)| name.clone())
+                .collect();
+            implementors.sort();
+            for class in &implementors {
+                let own: Vec<String> = self
+                    .class_methods
+                    .get(class)
+                    .map(|list| list.iter().map(|(m, _)| m.clone()).collect())
+                    .unwrap_or_default();
+                for (method, node) in &methods {
+                    if own.contains(method) {
+                        continue;
+                    }
+                    self.method_returns
+                        .insert((class.clone(), method.clone()), self.return_ty(node));
+                    let params: Vec<String> = node
+                        .children
+                        .iter()
+                        .filter(|c| c.kind == NodeKind::Param)
+                        .map(|p| self.param_ty(p))
+                        .collect();
+                    self.method_params
+                        .insert((class.clone(), method.clone()), params);
+                    let saved = std::mem::take(&mut self.buf);
+                    self.emit_receiver_method(class, false, method, node)?;
+                    methods_text.push_str(&self.buf);
+                    self.buf = saved;
+                }
+            }
+        }
         for name in &class_names {
             let methods = self.class_methods.get(name).cloned().unwrap_or_default();
             for (method, node) in &methods {
@@ -269,6 +388,10 @@ impl<'a> Llvm<'a> {
         out.push_str("declare void @hi_init();\n");
         out.push_str("declare i32 @strcmp(i8*, i8*);\n");
         out.push_str("declare void @hi_print_result_fields(i32, i64, i8*);\n");
+        out.push_str("declare i8* @hi_fmt_begin();\n");
+        out.push_str("declare void @hi_fmt_str(i8*, i8*);\n");
+        out.push_str("declare void @hi_fmt_int(i8*, i64);\n");
+        out.push_str("declare void @hi_fmt_float(i8*, double);\n");
         out.push('\n');
         for (text, name) in &self.strings {
             let escaped = c_escape(text);
@@ -318,6 +441,103 @@ impl<'a> Llvm<'a> {
     }
 }
 impl<'a> Llvm<'a> {
+    /// 生成"接收者方法"：类方法 / extend 方法 / 接口默认方法共用。
+    ///
+    /// - is_record = true  → @hi_ext_{Record}_{method}(%{Record}* %self, ...)
+    /// - is_record = false → @hi_cls_{Class}_{method}(%hi_cls_{Class}* %self, ...)
+    fn emit_receiver_method(
+        &mut self,
+        owner: &str,
+        is_record: bool,
+        method: &str,
+        node: &Node,
+    ) -> Result<(), String> {
+        let (record, prefix, fields) = if is_record {
+            (
+                owner.to_string(),
+                format!("hi_ext_{owner}"),
+                self.records.get(owner).cloned().unwrap_or_default(),
+            )
+        } else {
+            (
+                format!("hi_cls_{owner}"),
+                format!("hi_cls_{owner}"),
+                self.classes.get(owner).cloned().unwrap_or_default(),
+            )
+        };
+        let ret = self
+            .method_returns
+            .get(&(owner.to_string(), method.to_string()))
+            .cloned()
+            .unwrap_or_else(|| "i64".to_string());
+        self.slots.clear();
+        self.str_vars.clear();
+        self.float_vars.clear();
+        self.ret_ty = ret.clone();
+        self.indent = 1;
+
+        let mut head = String::new();
+        let mut params = vec![format!("%{record}* %self")];
+        let mut param_tys: Vec<(String, String)> = Vec::new();
+        for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
+            let name = param.text.clone().unwrap_or_default();
+            let ty = param
+                .children
+                .iter()
+                .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
+                .and_then(|c| c.text.clone())
+                .unwrap_or_else(|| "Integer".to_string());
+            let llvm_ty = llvm_type_of(&ty).to_string();
+            param_tys.push((name.clone(), llvm_ty.clone()));
+            params.push(format!("{llvm_ty} %{name}.arg"));
+        }
+        let _ = writeln!(head, "define {ret} @{prefix}_{method}({}) {{", params.join(", "));
+        head.push_str("entry:\n");
+        for (index, (field, ty)) in fields.iter().enumerate() {
+            let field_ptr = self.fresh();
+            let _ = writeln!(
+                head,
+                "  {field_ptr} = getelementptr %{record}, %{record}* %self, i32 0, i32 {index}"
+            );
+            let field_value = self.fresh();
+            let _ = writeln!(head, "  {field_value} = load {ty}, {ty}* {field_ptr}");
+            let slot = format!("%{field}.slot");
+            let _ = writeln!(head, "  {slot} = alloca {ty}");
+            let _ = writeln!(head, "  store {ty} {field_value}, {ty}* {slot}");
+            self.slots.insert(field.clone(), slot);
+            if ty == "i8*" {
+                self.str_vars.insert(field.clone());
+            } else if ty == "double" {
+                self.float_vars.insert(field.clone());
+            }
+        }
+        for (name, llvm_ty) in &param_tys {
+            let slot = format!("%{name}.slot");
+            let _ = writeln!(head, "  {slot} = alloca {llvm_ty}");
+            let _ = writeln!(head, "  store {llvm_ty} %{name}.arg, {llvm_ty}* {slot}");
+            self.slots.insert(name.clone(), slot);
+            if llvm_ty == "i8*" {
+                self.str_vars.insert(name.clone());
+            } else if llvm_ty == "double" {
+                self.float_vars.insert(name.clone());
+            }
+        }
+
+        let saved = std::mem::take(&mut self.buf);
+        if let Some(body) = crate::eval::body_for(node) {
+            self.emit_body(body, &ret)?;
+        } else {
+            self.line(format!("ret {ret} {}", self.zero_of(&ret)));
+        }
+        let body_text = std::mem::replace(&mut self.buf, saved);
+        let mut out = std::mem::take(&mut self.buf);
+        out.push_str(&head);
+        out.push_str(&body_text);
+        out.push_str("}\n\n");
+        self.buf = out;
+        Ok(())
+    }
+
     /// 类方法：define %ret @hi_cls_X_m(%hi_cls_X* %self, ...)。
     fn emit_class_method(
         &mut self,
@@ -690,7 +910,10 @@ impl<'a> Llvm<'a> {
             | NodeKind::Interface
             | NodeKind::Extend
             | NodeKind::Namespace
-            | NodeKind::Using => Ok(()),
+            | NodeKind::Using
+            | NodeKind::Class
+            | NodeKind::Interface
+            | NodeKind::Extend => Ok(()),
             // 裸表达式（switch 分支体、末尾表达式等）
             NodeKind::Call | NodeKind::Binary | NodeKind::Unary | NodeKind::Literal
             | NodeKind::Name => {
@@ -1335,7 +1558,46 @@ impl<'a> Llvm<'a> {
         if text.starts_with('"') {
             let inner = text.trim_start_matches('"').trim_end_matches('"');
             if inner.contains('{') {
-                return Err("LLVM 后端暂不支持字符串插值".to_string());
+                // 拼接：hi_fmt_begin() → 逐段追加 → 结束
+                let slot = self.fresh();
+                self.line(format!("{slot} = call i8* @hi_fmt_begin()"));
+                for segment in split_interpolation(&inner) {
+                    match segment {
+                        Segment::Text(text) => {
+                            let unescaped = unescape_henosis(&text);
+                            if !unescaped.is_empty() {
+                                let (name, len) = self.string_constant(&unescaped);
+                                let pointer = self.fresh();
+                                self.line(format!(
+                                    "{pointer} = getelementptr inbounds [{len} x i8], [{len} x i8]* {name}, i64 0, i64 0"
+                                ));
+                                self.line(format!(
+                                    "call void @hi_fmt_str(i8* {slot}, i8* {pointer})"
+                                ));
+                            }
+                        }
+                        Segment::Expr(expr) => {
+                            let inner_node = parse_expression(&expr)?;
+                            let (value, ty) = self.emit_expr(&inner_node)?;
+                            match ty.as_str() {
+                                "double" => self.line(format!(
+                                    "call void @hi_fmt_float(i8* {slot}, double {value})"
+                                )),
+                                "i8*" => self.line(format!(
+                                    "call void @hi_fmt_str(i8* {slot}, i8* {value})"
+                                )),
+                                other => {
+                                    let widened = self.widen(&value, &ty, "i64")?;
+                                    let _ = other;
+                                    self.line(format!(
+                                        "call void @hi_fmt_int(i8* {slot}, i64 {widened})"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok((slot, "i8*".to_string()));
             }
             let unescaped = inner
                 .replace("\\n", "\n")
@@ -1570,6 +1832,62 @@ impl<'a> Llvm<'a> {
                 return Err("成员调用缺少接收者".to_string());
             };
             let base = receiver.text.clone().unwrap_or_default();
+            // record 上的 extend 方法
+            if let Some(record) = self.record_vars.get(&base).cloned() {
+                if let Some(methods) = self.extend_methods.get(&record) {
+                    if methods.iter().any(|(m, _)| *m == method) {
+                        let slot = self
+                            .slots
+                            .get(&base)
+                            .cloned()
+                            .ok_or_else(|| format!("LLVM 后端未知变量 {base}"))?;
+                        let ret = self
+                            .method_returns
+                            .get(&(record.clone(), method.clone()))
+                            .cloned()
+                            .unwrap_or_else(|| "i64".to_string());
+                        let expected = self
+                            .method_params
+                            .get(&(record.clone(), method.clone()))
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut rendered = vec![format!("%{record}* {slot}")];
+                        let mut index = 0;
+                        for param in node
+                            .children
+                            .iter()
+                            .skip(1)
+                            .filter(|c| c.kind == NodeKind::Param)
+                        {
+                            if let Some(value_node) = param.children.first() {
+                                let (value, ty) = self.emit_expr(value_node)?;
+                                let target =
+                                    expected.get(index).cloned().unwrap_or_else(|| ty.clone());
+                                let converted = if target != ty {
+                                    self.widen(&value, &ty, &target)?
+                                } else {
+                                    value
+                                };
+                                rendered.push(format!("{target} {converted}"));
+                            }
+                            index += 1;
+                        }
+                        if ret == "void" {
+                            self.line(format!(
+                                "call void @hi_ext_{record}_{method}({})",
+                                rendered.join(", ")
+                            ));
+                            return Ok(("0".to_string(), "void".to_string()));
+                        }
+                        let out = self.fresh();
+                        self.line(format!(
+                            "{out} = call {ret} @hi_ext_{record}_{method}({})",
+                            rendered.join(", ")
+                        ));
+                        return Ok((out, ret));
+                    }
+                }
+            }
             let Some(class) = self.class_vars.get(&base).cloned() else {
                 return Err(format!("LLVM 后端无法确定 {base} 的类"));
             };
