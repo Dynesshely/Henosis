@@ -35,6 +35,7 @@ fn main() -> ExitCode {
         "test" => run_test(&args[1..]),
         "lint" => run_lint(&args[1..]),
         "lsp" => run_lsp(&args[1..]),
+        "cst" => run_cst(&args[1..]),
         "--version" | "-V" | "version" => {
             println!("henosis {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -62,12 +63,14 @@ fn run_format(args: &[String]) -> ExitCode {
     let mut mode = Mode::Check;
     let mut paths: Vec<String> = Vec::new();
     let mut use_stdin = false;
+    let mut reindent = false;
     for arg in args {
         match arg.as_str() {
             "--check" => mode = Mode::Check,
             "--write" | "-w" => mode = Mode::Write,
             "--stdout" => mode = Mode::Stdout,
             "--stdin" => use_stdin = true,
+            "--reindent" => reindent = true,
             other => paths.push(other.to_string()),
         }
     }
@@ -79,7 +82,8 @@ fn run_format(args: &[String]) -> ExitCode {
             eprintln!("读取标准输入失败");
             return ExitCode::from(2);
         }
-        print!("{}", format_source(&input));
+        let prepared = if reindent { henosis::fmt::reindent(&input) } else { input };
+        print!("{}", format_source(&prepared));
         return ExitCode::SUCCESS;
     }
 
@@ -204,6 +208,54 @@ fn run_resolve(args: &[String]) -> ExitCode {
         println!("unresolved: {}", names.join(" "));
     }
     ExitCode::SUCCESS
+}
+
+fn run_cst(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("用法: henosis cst <文件>");
+        return ExitCode::from(2);
+    };
+    let src = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("读取失败 {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let parsed = henosis::parser::parse(&src);
+    let full = henosis::lexer::lex(&src).unwrap_or_default();
+    let cst = henosis::cst::build(&src, &full, &parsed.tokens, &parsed.root);
+    print_cst(&cst, &src, &full, 0);
+    if henosis::cst::roundtrip_matches(&src, &full, &cst) {
+        println!("lossless: ok（{} 个 trivia 叶子）", cst.trivia_count());
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("lossless: FAILED");
+        ExitCode::from(1)
+    }
+}
+
+fn print_cst(
+    node: &henosis::cst::CstNode,
+    src: &str,
+    full: &[henosis::lexer::Token],
+    depth: usize,
+) {
+    let pad = "  ".repeat(depth);
+    let label = node.text.clone().unwrap_or_default();
+    println!("{pad}{} {label}", node.kind.as_str());
+    for child in &node.children {
+        match child {
+            henosis::cst::CstChild::Node(inner) => print_cst(inner, src, full, depth + 1),
+            henosis::cst::CstChild::Token { start, trivia } => {
+                let token = &full[*start];
+                let text = &src[token.start.min(src.len())..token.end.min(src.len())];
+                let visible = text.replace('\n', "\\n").replace('\t', "\\t");
+                let tag = if *trivia { "trivia" } else { "token " };
+                println!("{}{tag} {:?}", "  ".repeat(depth + 1), visible);
+            }
+        }
+    }
 }
 
 fn run_lsp(args: &[String]) -> ExitCode {

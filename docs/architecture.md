@@ -37,6 +37,10 @@ crates/henosis/          前端原型（单 crate，后续可拆）
   src/parser.rs          解析：Node 树 + 三项兜底计数
   src/fmt.rs             格式化：声明组 / 字段组 / 注释列
   src/symbols.rs         符号收集与名字解析
+  src/cst.rs             无损 CST（含 trivia，往返可验证）
+  src/lint.rs            编辑器诊断聚合
+  src/lsp.rs             LSP 服务（stdio JSON-RPC）
+  src/json.rs            最小 JSON（LSP 用）
   src/check.rs           检查骨架（实参数目 + 成员访问 + ? 传播）
   src/value.rs           运行时值（近似模型，见 0006）
   src/eval.rs            树遍历解释器

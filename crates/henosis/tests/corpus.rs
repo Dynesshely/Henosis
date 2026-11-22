@@ -267,3 +267,18 @@ fn name_resolution_snapshot() {
         );
     }
 }
+
+#[test]
+fn cst_roundtrip_is_lossless() {
+    let mut bad = Vec::new();
+    for file in corpus() {
+        let src = fs::read_to_string(&file).unwrap();
+        let parsed = henosis::parser::parse(&src);
+        let full = henosis::lexer::lex(&src).unwrap_or_default();
+        let cst = henosis::cst::build(&src, &full, &parsed.tokens, &parsed.root);
+        if cst.reconstruct(&src, &full) != src {
+            bad.push(file);
+        }
+    }
+    assert!(bad.is_empty(), "CST 往返丢失字节: {bad:#?}");
+}
