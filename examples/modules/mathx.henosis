@@ -1,0 +1,4 @@
+// 一个被导入的模块：只导出函数
+fn add(a: Integer, b: Integer) -> Integer => a + b
+
+fn square(n: Integer) -> Integer => n * n

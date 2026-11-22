@@ -162,6 +162,53 @@ pub fn run_tests(src: &str) -> R<Vec<TestOutcome>> {
     Ok(outcomes)
 }
 
+/// 执行多模块程序：依赖模块只跑声明，入口模块跑全部语句。
+pub fn run_modules(units: &[(String, String)]) -> R<String> {
+    let Some((_, entry)) = units.last() else {
+        return Ok(String::new());
+    };
+    let parsed_entry = parse(entry);
+    if let Some(diag) = parsed_entry.diags.first() {
+        return Err(RuntimeError {
+            line: line_of(entry, diag.start),
+            message: format!("语法错误: {}", diag.message),
+        });
+    }
+    let mut interp = Interp::new(entry, &parsed_entry);
+    for (_, src) in units {
+        let parsed = parse(src);
+        if let Some(diag) = parsed.diags.first() {
+            return Err(RuntimeError {
+                line: line_of(src, diag.start),
+                message: format!("语法错误: {}", diag.message),
+            });
+        }
+        interp.prepare(&parsed.root);
+    }
+    for item in &parsed_entry.root.children {
+        if matches!(
+            item.kind,
+            NodeKind::Fn
+                | NodeKind::Record
+                | NodeKind::Class
+                | NodeKind::Interface
+                | NodeKind::Test
+                | NodeKind::Extend
+                | NodeKind::TypeAlias
+                | NodeKind::Macro
+                | NodeKind::DecorationSet
+        ) {
+            continue;
+        }
+        match interp.exec_stmt(item)? {
+            Flow::Value(_) | Flow::Continue => {}
+            Flow::Return(v) => return Ok(format!("{}{}", interp.out, v)),
+            Flow::Break => return Err(interp.err(item.start, "break 出现在循环之外")),
+        }
+    }
+    Ok(interp.out)
+}
+
 pub fn run(src: &str) -> R<String> {
     let parsed = parse(src);
     if let Some(diag) = parsed.diags.first() {
