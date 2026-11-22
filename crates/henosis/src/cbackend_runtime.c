@@ -324,3 +324,27 @@ hi_int hi_list_fold_fields(hi_int len, hi_int *items, hi_int init, hi_int (*f)(h
     for (hi_int i = 0; i < len; i++) acc = f(acc, items[i]);
     return acc;
 }
+
+/* 指针版高阶方法，供 LLVM 后端使用。 */
+hi_int *hi_list_map(hi_int len, hi_int *items, hi_int (*f)(hi_int), hi_int *out_len) {
+    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < len; i++) out[i] = f(items[i]);
+    *out_len = len;
+    return out;
+}
+
+hi_int *hi_list_filter(hi_int len, hi_int *items, hi_int (*f)(hi_int), hi_int *out_len) {
+    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
+    hi_int count = 0;
+    for (hi_int i = 0; i < len; i++) if (f(items[i])) out[count++] = items[i];
+    *out_len = count;
+    return out;
+}
+
+hi_int hi_list_fold(hi_int len, hi_int *items, hi_int init, hi_int (*f)(hi_int, hi_int)) {
+    hi_int acc = init;
+    for (hi_int i = 0; i < len; i++) acc = f(acc, items[i]);
+    return acc;
+}

@@ -24,7 +24,7 @@ The project is a **working prototype with three execution paths**. Lexer, parser
 |---|---|---|
 | Interpreter | the semantic definition | 24 / 24 runnable examples |
 | C backend | proves the semantics are portable | 15 / 24, byte-identical output |
-| LLVM backend | the optimisation route | 12 / 24, byte-identical output |
+| LLVM backend | the optimisation route | 13 / 24, byte-identical output |
 
 "Byte-identical" is enforced by tests, not promised by documentation: every backend's compiled output must match the interpreter exactly.
 

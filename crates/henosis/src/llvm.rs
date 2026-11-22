@@ -51,6 +51,10 @@ pub struct Llvm<'a> {
     interfaces: HashMap<String, Vec<(String, Node)>>,
     /// 类名 → 实现的接口
     class_implements: HashMap<String, Vec<String>>,
+    /// lambda：绑定名 → 全局函数名
+    lambdas: HashMap<String, String>,
+    /// 已生成的 lambda 函数定义
+    lambda_defs: Vec<String>,
     /// 记录名 → extend 加上的方法
     extend_methods: HashMap<String, Vec<(String, Node)>>,
 }
@@ -87,6 +91,8 @@ pub fn compile(src: &str) -> Result<String, String> {
         method_params: HashMap::new(),
         interfaces: HashMap::new(),
         class_implements: HashMap::new(),
+        lambdas: HashMap::new(),
+        lambda_defs: Vec::new(),
         extend_methods: HashMap::new(),
     };
     backend.emit_program(&parsed.root)?;
@@ -388,6 +394,9 @@ impl<'a> Llvm<'a> {
         out.push_str("declare void @hi_init();\n");
         out.push_str("declare i64* @hi_list_zeroed(i64);\n");
         out.push_str("declare i64* @hi_list_clone(i64, i64*);\n");
+        out.push_str("declare i64* @hi_list_map(i64, i64*, i64 (i64)*, i64*);\n");
+        out.push_str("declare i64* @hi_list_filter(i64, i64*, i64 (i64)*, i64*);\n");
+        out.push_str("declare i64 @hi_list_fold_fields(i64, i64*, i64, i64 (i64, i64)*);\n");
         out.push_str("declare void @hi_print_ilist_fields(i64, i64*);\n");
         out.push_str("declare i32 @strcmp(i8*, i8*);\n");
         out.push_str("declare void @hi_print_result_fields(i32, i64, i8*);\n");
@@ -403,6 +412,9 @@ impl<'a> Llvm<'a> {
             let _ = writeln!(out, "{name} = private constant [{len} x i8] c\"{escaped}\"");
         }
         out.push('\n');
+        for def in std::mem::take(&mut self.lambda_defs) {
+            out.push_str(&def);
+        }
         out.push_str(&methods_text);
         out.push_str(&functions);
         out.push_str(&main_body);
@@ -625,6 +637,119 @@ impl<'a> Llvm<'a> {
         out.push_str("}\n\n");
         self.buf = out;
         Ok(())
+    }
+
+    /// 把非捕获 lambda 编译成全局函数，返回函数名（见 0023）。
+    fn emit_lambda(&mut self, node: &Node) -> Result<String, String> {
+        let params: Vec<&Node> = node
+            .children
+            .iter()
+            .filter(|c| c.kind == NodeKind::Param)
+            .collect();
+        let body = crate::eval::body_for(node)
+            .ok_or_else(|| "lambda 缺少函数体".to_string())?;
+
+        // 捕获检查
+        let mut referenced: Vec<String> = Vec::new();
+        collect_referenced_names(&body, &mut referenced);
+        let allowed: Vec<String> = params.iter().filter_map(|p| p.text.clone()).collect();
+        for name in referenced {
+            if allowed.contains(&name) {
+                continue;
+            }
+            if self.fns.contains(&name)
+                || self.classes.contains_key(&name)
+                || self.records.contains_key(&name)
+                || name == "print"
+                || name == "true"
+                || name == "false"
+            {
+                continue;
+            }
+            return Err(format!(
+                "LLVM 后端暂不支持捕获环境的 lambda（引用了 {name}；见 0023）"
+            ));
+        }
+
+        let name = format!("hi_lam_{}", self.lambda_defs.len());
+        let param_types: Vec<String> = params
+            .iter()
+            .map(|p| {
+                let annotated = p
+                    .children
+                    .iter()
+                    .any(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
+                if annotated {
+                    llvm_type_of(
+                        &p.children
+                            .iter()
+                            .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
+                            .and_then(|c| c.text.clone())
+                            .unwrap_or_else(|| "Integer".to_string()),
+                    )
+                    .to_string()
+                } else {
+                    "i64".to_string()
+                }
+            })
+            .collect();
+        let annotated_ret = node
+            .children
+            .iter()
+            .rev()
+            .any(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
+        let ret = if annotated_ret {
+            self.return_ty(node)
+        } else {
+            "i64".to_string()
+        };
+
+        // 保存外层作用域：lambda 有独立的 slots / 变量集合，生成完要还原
+        let saved_slots = std::mem::take(&mut self.slots);
+        let saved_strs = std::mem::take(&mut self.str_vars);
+        let saved_floats = std::mem::take(&mut self.float_vars);
+        let saved_ret = std::mem::replace(&mut self.ret_ty, ret.clone());
+        let saved_indent = self.indent;
+        self.indent = 1;
+
+        let mut head = String::new();
+        let signature: Vec<String> = params
+            .iter()
+            .zip(param_types.iter())
+            .map(|(p, ty)| format!("{ty} %{}.arg", p.text.clone().unwrap_or_default()))
+            .collect();
+        let _ = writeln!(head, "define {ret} @{name}({}) {{", signature.join(", "));
+        head.push_str("entry:\n");
+        for (p, ty) in params.iter().zip(param_types.iter()) {
+            let param = p.text.clone().unwrap_or_default();
+            let slot = format!("%{param}.slot");
+            let _ = writeln!(head, "  {slot} = alloca {ty}");
+            let _ = writeln!(head, "  store {ty} %{param}.arg, {ty}* {slot}");
+            self.slots.insert(param.clone(), slot);
+            if ty == "i8*" {
+                self.str_vars.insert(param);
+            } else if ty == "double" {
+                self.float_vars.insert(param);
+            }
+        }
+
+        // 外层 buf 必须原样保留：lambda 体写进临时缓冲，拼好后放进 lambda_defs
+        let saved = std::mem::take(&mut self.buf);
+        let result = self.emit_body(body, &ret);
+        let body_text = std::mem::replace(&mut self.buf, saved);
+        // 还原外层作用域
+        self.slots = saved_slots;
+        self.str_vars = saved_strs;
+        self.float_vars = saved_floats;
+        self.ret_ty = saved_ret;
+        self.indent = saved_indent;
+        result?;
+        let mut def = String::new();
+        def.push_str(&head);
+        def.push_str(&body_text);
+        def.push_str("}\n\n");
+        self.lambda_defs.push(def);
+        Ok(name)
     }
 
     fn emit_fn(&mut self, node: &Node) -> Result<(), String> {
@@ -994,6 +1119,12 @@ impl<'a> Llvm<'a> {
             self.line(format!("{slot} = alloca i64"));
             self.line(format!("store i64 {extracted}, i64* {slot}"));
             self.slots.insert(name.clone(), slot);
+            return Ok(());
+        }
+        // 命名 lambda：把绑定名登记为全局函数的别名（见 0023）
+        if value_node.kind == NodeKind::Lambda {
+            let fn_name = self.emit_lambda(value_node)?;
+            self.lambdas.insert(name.clone(), fn_name);
             return Ok(());
         }
         let (value, ty) = self.emit_expr(value_node)?;
@@ -1472,6 +1603,7 @@ impl<'a> Llvm<'a> {
                 self.line(format!("{value} = load i64, i64* {element_ptr}"));
                 return Ok((value, "i64".to_string()));
             }
+            NodeKind::Lambda => Ok((self.emit_lambda(node)?, "fn".to_string())),
             NodeKind::ListFill => {
                 let length_node = node
                     .children
@@ -1999,6 +2131,104 @@ impl<'a> Llvm<'a> {
             .children
             .first()
             .ok_or_else(|| "调用缺少被调者".to_string())?;
+        // 列表高阶方法：map / filter / fold（lambda 是函数指针，见 0023）
+        if callee.kind == NodeKind::Member {
+            let method = callee
+                .text
+                .clone()
+                .unwrap_or_default()
+                .trim_start_matches("?.")
+                .trim_start_matches('.')
+                .to_string();
+            if matches!(method.as_str(), "map" | "filter" | "fold") {
+                if let Some(receiver) = callee.children.first() {
+                    if let Some(base) = receiver.text.clone() {
+                        if self.lists.contains(&base) {
+                            if let Some(slot) = self.slots.get(&base).cloned() {
+                                let len_ptr = self.fresh();
+                                self.line(format!(
+                                    "{len_ptr} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 0"
+                                ));
+                                let len_value = self.fresh();
+                                self.line(format!("{len_value} = load i64, i64* {len_ptr}"));
+                                let items_ptr = self.fresh();
+                                self.line(format!(
+                                    "{items_ptr} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 1"
+                                ));
+                                let items = self.fresh();
+                                self.line(format!("{items} = load i64*, i64** {items_ptr}"));
+                                let params: Vec<&Node> = node
+                                    .children
+                                    .iter()
+                                    .skip(1)
+                                    .filter(|c| c.kind == NodeKind::Param)
+                                    .collect();
+                                if method == "fold" {
+                                    let init = match params.first().and_then(|p| p.children.first()) {
+                                        Some(expr) => {
+                                            let (v, t) = self.emit_expr(expr)?;
+                                            if t != "i64" {
+                                                self.widen(&v, &t, "i64")?
+                                            } else {
+                                                v
+                                            }
+                                        }
+                                        None => "0".to_string(),
+                                    };
+                                    let lambda = params
+                                        .get(1)
+                                        .and_then(|p| p.children.first())
+                                        .filter(|n| n.kind == NodeKind::Lambda)
+                                        .ok_or_else(|| {
+                                            "LLVM 后端的 fold 只支持 lambda 实参（见 0023）"
+                                                .to_string()
+                                        })?;
+                                    let fn_name = self.emit_lambda(lambda)?;
+                                    let out = self.fresh();
+                                    self.line(format!(
+                                        "{out} = call i64 @hi_list_fold_fields(i64 {len_value}, i64* {items}, i64 {init}, i64 (i64, i64)* @{fn_name})"
+                                    ));
+                                    return Ok((out, "i64".to_string()));
+                                }
+                                let lambda = params
+                                    .first()
+                                    .and_then(|p| p.children.first())
+                                    .filter(|n| n.kind == NodeKind::Lambda)
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "LLVM 后端的 {method} 只支持 lambda 实参（见 0023）"
+                                        )
+                                    })?;
+                                let fn_name = self.emit_lambda(lambda)?;
+                                let runtime = if method == "map" {
+                                    "hi_list_map"
+                                } else {
+                                    "hi_list_filter"
+                                };
+                                // 长度出参：filter 的结果可能比源短
+                                let out_len_ptr = self.fresh();
+                                self.line(format!("{out_len_ptr} = alloca i64"));
+                                let copied = self.fresh();
+                                self.line(format!(
+                                    "{copied} = call i64* @{runtime}(i64 {len_value}, i64* {items}, i64 (i64)* @{fn_name}, i64* {out_len_ptr})"
+                                ));
+                                let real_len = self.fresh();
+                                self.line(format!("{real_len} = load i64, i64* {out_len_ptr}"));
+                                let with_len = self.fresh();
+                                self.line(format!(
+                                    "{with_len} = insertvalue %hi_ilist undef, i64 {real_len}, 0"
+                                ));
+                                let complete = self.fresh();
+                                self.line(format!(
+                                    "{complete} = insertvalue %hi_ilist {with_len}, i64* {copied}, 1"
+                                ));
+                                return Ok((complete, "%hi_ilist".to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // 列表方法 clone：hi_list_clone_fields(len, items)
         if callee.kind == NodeKind::Member {
             let method = callee
@@ -2391,6 +2621,18 @@ impl<'a> Llvm<'a> {
             }
             return Ok(("0".to_string(), "void".to_string()));
         }
+        if let Some(fn_name) = self.lambdas.get(&name).cloned() {
+            let mut rendered: Vec<String> = Vec::new();
+            for param in node.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
+                if let Some(expr) = param.children.first() {
+                    let (v, t) = self.emit_expr(expr)?;
+                    rendered.push(format!("{t} {v}"));
+                }
+            }
+            let out = self.fresh();
+            self.line(format!("{out} = call i64 @{fn_name}({})", rendered.join(", ")));
+            return Ok((out, "i64".to_string()));
+        }
         if !self.fns.contains(&name) {
             return Err(format!("LLVM 后端未知函数 {name}"));
         }
@@ -2518,6 +2760,22 @@ fn is_postfix_when(node: &Node) -> bool {
         return false;
     };
     inner.kind == NodeKind::Binary && inner.text.as_deref() == Some("when")
+}
+
+/// 收集表达式里引用到的名字（lambda 捕获检查用）。
+fn collect_referenced_names(node: &Node, out: &mut Vec<String>) {
+    if node.kind == NodeKind::Name {
+        if let Some(name) = &node.text {
+            out.push(name.clone());
+        }
+        return;
+    }
+    if node.kind == NodeKind::Param {
+        return;
+    }
+    for child in &node.children {
+        collect_referenced_names(child, out);
+    }
 }
 
 fn llvm_type_of(ty: &str) -> &'static str {
