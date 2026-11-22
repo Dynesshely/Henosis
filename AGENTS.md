@@ -93,19 +93,19 @@ git add crates/henosis/src/cbackend.rs docs/decisions/0016-c-backend.md
 | `editors/` 与 VS Code 扩展 | 由扩展仓库的维护者负责，不在本仓库讨论 |
 | 远端 | **不要 push**。推不推、什么时候推，由仓库所有者决定 |
 
-## 五、构建与测试的并发安全
+## 五、构建与测试
 
-多会话共用 `target/` 会互相锁死可执行文件（`failed to remove file ...henosis.exe`，`os error 5`）。
+直接用默认的 `target/`：
 
 ```powershell
-$env:CARGO_TARGET_DIR = 'D:\Projects\Dynesshely\Henosis\target-isolated'
 pwsh -NoProfile -File .\scripts\cargo.ps1 test
+.\target\debug\henosis.exe format --check examples
 ```
 
-- 每个会话用自己的 `target-*` 目录（`target-isolated`、`target-lead` 等），**已在 `.gitignore` 中忽略**。
-- **不要**为了解锁去结束进程。先确认 PID 与可执行文件路径，是本仓库的测试进程才可终止；
-  不确定就换 `CARGO_TARGET_DIR`，不要去杀别人的进程。
-
+- 早前有过「另一个会话的进程占用 `henosis.exe` 导致链接失败」的问题，现在已消失；
+  `target-isolated/` 之类的隔离目录**不再需要**（仍留在 `.gitignore` 里，出现也不影响）。
+- 如果再次遇到 `failed to remove file ...henosis.exe` / `os error 5`：先确认占用者的 PID 与可执行文件路径，
+  **是本仓库的测试进程**才可终止；不确定就换个 `CARGO_TARGET_DIR`，不要去杀别人的进程。
 ## 六、提交本身
 
 | 项 | 约定 |
@@ -126,10 +126,10 @@ git diff --cached --stat
 pwsh -NoProfile -File .\scripts\cargo.ps1 test
 
 # 3. 格式化 0 违规
-.\target-isolated\debug\henosis.exe format --check examples
+.\target\debug\henosis.exe format --check examples
 
 # 4. lint 0 诊断
-.\target-isolated\debug\henosis.exe lint examples\runnable
+.\target\debug\henosis.exe lint examples\runnable
 ```
 
 四条全过再提交。任一条不确定，就先别提交，把情况报告给用户。
@@ -157,7 +157,7 @@ pwsh -NoProfile -File .\scripts\gen-stdlib-members.ps1
 `henosis build <file>` 不带 `--out` 时会在 **当前目录**生成 `.c` / `.exe`。仓库根目录出现 `01-hello.c`、`main.c`、`sw3.c` 之类就是踩了这个。
 
 ```powershell
-.\target-isolated\debug\henosis.exe build examples\runnable\10-classes.henosis --out target-isolated\demo.exe
+.\target\debug\henosis.exe build examples\runnable\10-classes.henosis --out target\demo.exe
 ```
 
 **一律显式给 `--out`，且落在 `target*/` 下。**
