@@ -1575,6 +1575,12 @@ impl<'a> Backend<'a> {
                 if let Some(rendered) = static_method_call(&qualified, &args) {
                     return Ok(rendered);
                 }
+                // 链式调用的内层（如 a.b().c()）走不到类型分派，给出可操作的提示
+                if receiver.kind != NodeKind::Name {
+                    return Err(format!(
+                        "C 后端暂不支持链式调用的内层方法 .{method}（接收者是表达式而非变量）"
+                    ));
+                }
                 return Err(format!("C 后端未知的静态方法 {qualified}"));
             };
             let ctype = format!("hi_cls_{class}");
