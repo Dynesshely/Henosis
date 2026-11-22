@@ -26,6 +26,7 @@
 pwsh -NoProfile -File .\scripts\cargo.ps1 test
 pwsh -NoProfile -File .\scripts\cargo.ps1 run -- format --check examples
 pwsh -NoProfile -File .\scripts\cargo.ps1 run -- parse examples\demos\01-prettier-loop.henosis
+pwsh -NoProfile -File .\scripts\cargo.ps1 run -- stats examples
 ```
 
 > 为什么要用封装脚本：本机 VS 的某个 MSVC 工具集缺少 `msvcrt.lib`，脚本会挑一个完整的。详见 [dev-environment.md](docs/dev-environment.md)。
@@ -45,7 +46,7 @@ pwsh -NoProfile -File .\scripts\cargo.ps1 run -- parse examples\demos\01-prettie
 
 | 路径 | 内容 |
 |---|---|
-| `docs/` | [架构总览](docs/architecture.md)、[待决问题](docs/open-questions.md)、[决策记录](docs/decisions/) |
+| `docs/` | [语言导览](docs/tour.md)、[架构总览](docs/architecture.md)、[工程笔记](docs/engineering-notes.md)、[决策记录](docs/decisions/) |
 | `crates/henosis` | 前端原型：词法、解析、格式化、CLI |
 | `examples/` | 语法样本（**示例即规范**） |
 | `scripts/cargo.ps1` | 构建封装 |

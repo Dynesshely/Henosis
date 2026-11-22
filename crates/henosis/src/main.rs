@@ -30,6 +30,7 @@ fn main() -> ExitCode {
         "symbols" => run_symbols(&args[1..]),
         "resolve" => run_resolve(&args[1..]),
         "check" => run_check(&args[1..]),
+        "stats" => run_stats(&args[1..]),
         "--version" | "-V" | "version" => {
             println!("henosis {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -184,6 +185,56 @@ fn run_resolve(args: &[String]) -> ExitCode {
     if !names.is_empty() {
         println!("unresolved: {}", names.join(" "));
     }
+    ExitCode::SUCCESS
+}
+
+fn run_stats(args: &[String]) -> ExitCode {
+    let mut files = Vec::new();
+    for p in args {
+        collect(Path::new(p), &mut files);
+    }
+    if files.is_empty() {
+        eprintln!("用法: henosis stats <路径>...");
+        return ExitCode::from(2);
+    }
+    files.sort();
+    files.dedup();
+
+    let mut total = [0usize; 8];
+    println!(
+        "{:<34} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5}",
+        "file", "decl", "expr", "for", "type", "resv", "unrs", "errs"
+    );
+    for file in &files {
+        let Ok(src) = fs::read_to_string(file) else { continue };
+        let parsed = henosis::parser::parse(&src);
+        let table = henosis::symbols::collect(&parsed.root);
+        let resolution = henosis::symbols::resolve(&parsed.root, &table);
+        let errors = henosis::check::check(&parsed.root, &table);
+        let row = [
+            parsed.stats.decl_fallback,
+            parsed.stats.exprstmt_fallback,
+            parsed.stats.for_opaque,
+            parsed.stats.type_fallback,
+            resolution.resolved.len(),
+            resolution.unresolved.len(),
+            errors.len(),
+            table.symbols.len(),
+        ];
+        for (i, v) in row.iter().enumerate() {
+            total[i] += v;
+        }
+        let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        println!(
+            "{:<34} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5}",
+            name, row[0], row[1], row[2], row[3], row[4], row[5], row[6]
+        );
+    }
+    println!(
+        "{:<34} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5}",
+        format!("总计（符号 {}）", total[7]),
+        total[0], total[1], total[2], total[3], total[4], total[5], total[6]
+    );
     ExitCode::SUCCESS
 }
 
