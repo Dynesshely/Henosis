@@ -1,0 +1,25 @@
+// intent: 组合、扩展方法，以及继承与组合的分工
+// shows: 私有字段 prv_ / 组合 / extend / ?? 兜底
+// open: 扩展方法优先于实例方法还是相反
+
+class ConnectionPool(let url: String) {
+    fn acquire() -> Connection => Connection(url)
+}
+
+class Repository {
+    prv_pool:   ConnectionPool
+    prv_logger: Logger
+    prv_cache:  Map<Integer, User>
+
+    fn find(id: Integer) -> User? {
+        let cached = prv_cache.get(key: id)
+        cached ?? fetchFrom(prv_pool, id)
+    }
+}
+
+extend User {
+    fn displayName() -> String => "{this.name} ({this.id})"
+}
+
+// 判据：开放集合（第三方要扩展）→ interface；封闭集合 → union + switch；
+//       复用行为但不想绑死父类 → 组合。

@@ -1,0 +1,27 @@
+// intent: 链式调用、管道，以及"声明式"的落点
+// shows: 链式 / 管道 / record / view 块
+// open: S-12 声明式形态
+
+let adultNames: List<String> = users
+                                   .filter(u => u.age >= 18)
+                                   .map(u => u.name)
+                                   .sorted()
+                                   |> List.distinct()      // 管道把链的结果送入类型命名空间下的函数
+
+let report = users
+                 |> filterAdults
+                 |> toNames
+
+record Report {
+    title:       String
+    generatedAt: DateTime
+    items:       List<ReportItem>
+}
+
+view ReportPage(report: Report) {
+    heading report.title
+    table(report.items) {
+        column "name" -> item.name
+        column "total" -> item.total.format("0.00")
+    }
+}

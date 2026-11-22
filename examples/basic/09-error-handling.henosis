@@ -1,0 +1,52 @@
+// intent: 错误模型定稿 —— Result 是 union，switch 穷尽解构，? 传播
+// shows: Error 基类 / Result / switch / ? / ?? / ?. / 流敏感收敛
+// open: ? 处理 E 子类向上转型的细节（见 0004 开放项）
+
+// --- 错误类型一律继承 Error
+interface Error {
+    fn message() -> String
+}
+
+class IoError(let path: String) implements Error {
+    fn message() -> String => "io failed: {path}"
+}
+
+class ConfigError(let detail: String) implements Error {
+    fn message() -> String => "invalid config: {detail}"
+}
+
+type ConfigResult = Result<Config, Error>
+
+// --- ? 把 Err 短路返回；Ok 则取出值
+fn loadConfig(path: string) -> ConfigResult {
+    let text   = read(path)?                // Result<String, IoError> → 向上转为 Error
+    let parsed = parse(text)?
+    parsed.validate()?
+}
+
+// --- 取出值只能靠 switch，没有 unwrap
+let config = switch loadConfig("app.toml") {
+    Ok(c)  => c
+    Err(e) => {
+        log(e.message())
+        defaultConfig()
+    }
+}
+
+// --- 可空值：三条路
+let port: Integer? = config.port
+let actualPort     = port ?? 8080
+let host           = config.host?.to(.upper)
+
+if port is not null {
+    let fine = port + 1             // 流敏感收敛
+}
+
+// --- 补偿机制是独立特性，与 Result 并存
+transaction {
+    let fromBalance = getBalance(from)
+    let toBalance   = getBalance(to)
+    transfer(from, to, amount)
+} on fail (e) => {
+    log("transfer failed: {e.message()}")
+}

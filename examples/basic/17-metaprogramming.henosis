@@ -1,0 +1,28 @@
+// intent: 元编程的形态（稳定层 + 完整层）
+// shows: macro / 语法模型 / 构建期快照 / 分层
+// open: 宏声明形式；稳定层暴露哪些节点；quote 展开规则
+
+// 稳定层：操作语义语法模型
+macro unless(condition: Expression, body: Block) -> Expression {
+    if !condition { body }
+}
+
+macro logCalls(fnDef: Syntax) -> Syntax {
+    fnDef.walk(node => {
+        if node is Call {
+            node.replace(quote {
+                print("call {node.name}")
+                node
+            })
+        }
+    })
+}
+
+// 构建期执行：IO 只能经由构建工具快照
+comptime fn loadSchema() -> Schema {
+    json.parse(build.snapshot("schema.json"))
+}
+
+// 完整层（unstable）：直接访问词法树，不承诺任何兼容
+// import @std/meta/cst as cst
+// cst.parse(source).tokens().filter(t => t is Whitespace)

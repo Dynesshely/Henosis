@@ -1,0 +1,31 @@
+// intent: 数值双模式 + 修饰器（独立于泛型）+ 修饰器模板
+// shows: Integer / Number / Decimal / 修饰器 / 模板协议
+// open: S-10 修饰器符号：with（本文采用）/ : / @
+
+let big:   Integer = 1_000_000_000_000_000_000              // 自动处理长度
+let ratio: Number  = 0.1 + 0.2
+let money: Decimal = 0.10                                   // 内建十进制定点
+
+let a: int with 32b           = 2_147_483_647
+let b: int with 32b, unsigned = 4_294_967_295
+
+// 修饰器由类型作者暴露，决定内部表示与处理方式
+let age:   integer with positive-only                          = 30
+let delta: integer with signed                                 = -5
+let count: integer with not-zero                               = 1
+let raw:   int     with 32b, unsigned, preferred-binary-format = 0xFFFF_FFFF
+
+// 修饰器模板：约定一批近似类型应提供的修饰器名称
+decoration-set @decorations/numbers {
+    positive-only
+    negative-only
+    signed
+    unsigned
+    not-zero
+    preferred-binary-format
+}
+
+type Integer implements @decorations/numbers
+type Decimal implements @decorations/numbers
+
+print("{big} {ratio} {money} {a} {b} {age} {delta} {count} {raw}")

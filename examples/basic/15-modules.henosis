@@ -1,0 +1,20 @@
+// intent: 模块导入、标准库路径、运行时替换
+// shows: import / @ 绝对命名空间 / builtIn.modules
+// open: 版本号是否进路径
+
+import { read, write, exists } from @std/core/io
+import @std/web/http as http
+import @std/data/json as json
+import @app/models/user as user
+import @std/collections/list
+
+fn main() {
+    let body   = http.get("https://example.com")?.text()            // ?. 可选链
+    let config = json.parse(body)?
+    write("config.json", body)
+}
+
+// 运行时替换：标准库提供默认实现，可整体替换
+builtIn.modules.replace(@std/core/io, @mystd/core/io)
+
+// 替换只对"函数 + 数据接口"模块生效；含可继承类的模块不可运行时替换

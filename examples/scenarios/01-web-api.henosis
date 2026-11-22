@@ -1,0 +1,118 @@
+// intent: Web API —— 路由、校验、持久化、错误、中间件、测试
+// shows: record（含字段默认值） / class / Result + ? / switch / 链式 / 内建测试
+// compare: 同功能 Rust(axum + sqlx) 约 120 行；Spring Boot 约 90 行
+// open: 路由表用链式还是声明式（S-12）；record 字段默认值的求值时机
+
+import { App, Router, Request, Response, middleware } from @std/web/server
+import @std/data/json as json
+import @std/db/sqlite as db
+import @std/log as log
+
+const SELECT_ALL = "select id, title, created_at, done, completion_time from todos"
+const SELECT_ONE = "select id, title, created_at, done, completion_time from todos where id = ?"
+const INSERT_ONE = "insert into todos(title, created_at, done) values (?, ?, 0)"
+const MARK_DONE  = "update todos set done = 1, completion_time = ? where id = ?"
+
+record Todo {
+    id:             Integer
+    title:          String
+    createdAt:      DateTime  = DateTime.now()
+    done:           Boolean
+    completionTime: DateTime? = null
+}
+
+class TodoError(let detail: String) implements Error {
+    fn message() -> String => detail
+}
+
+fn todoFrom(row: db.Row) -> Todo {
+    Todo(
+        id:             row.int(0),
+        title:          row.str(1),
+        createdAt:      row.dateTime(2),
+        done:           row.bool(3),
+        completionTime: row.dateTimeOrNull(4),
+    )
+}
+
+class TodoStore {
+    prv_conn: db.Connection
+
+    fn findAll() -> Result<List<Todo>, Error> {
+        prv_conn.query(SELECT_ALL)?
+            .map(todoFrom)
+            .to(.list)
+    }
+
+    fn findById(id: Integer) -> Result<Todo, Error> {
+        prv_conn.one(SELECT_ONE, id)?
+            .map(todoFrom)
+            .okOr(TodoError("todo {id} not found"))
+    }
+
+    fn create(title: String) -> Result<Todo, Error> {
+        validateTitle(title)?
+        let now = DateTime.now()
+        let id  = prv_conn.insert(INSERT_ONE, title, now)?
+        Ok(Todo(id: id, title: title, createdAt: now, done: false))
+    }
+
+    fn check(id: Integer) -> Result<Todo, Error> {
+        prv_conn.exec(MARK_DONE, DateTime.now(), id)?
+        findById(id)
+    }
+}
+
+fn validateTitle(title: String) -> Result<None, Error> {
+    switch title.count(.inGrapheme) {
+        0 => Err(TodoError("title is required"))
+        1...200 => Ok(None)
+        _ => Err(TodoError("title too long"))
+    }
+}
+
+fn listTodos(req: Request) -> Result<Response, Error> {
+    Ok(Response.json(store.findAll()?))
+}
+
+fn createTodo(req: Request) -> Result<Response, Error> {
+    let body = json.parse(req.body())?
+    Ok(Response.json(store.create(body.title)?, status: 201))
+}
+
+fn checkTodo(req: Request) -> Result<Response, Error> {
+    Ok(Response.json(store.check(req.intParam("id")?)?))
+}
+
+let store = TodoStore(prv_conn: db.open(environment.get("DB_URL") ?? "todos.db"))
+
+main() {
+    App(
+        Router()
+            .get("/todos", listTodos)
+            .post("/todos", createTodo)
+            .patch("/todos/:id", checkTodo),
+    )
+        .use(middleware.Logger(level: .info))
+        .use(middleware.Cors(origins: ["*"]))
+        .listen(port: environment.int("PORT") ?? 8080)
+}
+
+test "rejects empty title" {
+    let result = store.create("")
+    assert switch result {
+        Ok(_) => false
+        Err(_) => true
+    }
+}
+
+test "created todo is retrievable" {
+    let created = store.create("buy milk")?
+    assert store.findById(created.id)?.title == "buy milk"
+}
+
+test "checking a todo stamps completion time" {
+    let created = store.create("ship it")?
+    let checked = store.check(created.id)?
+    assert checked.done and checked.completionTime is not null
+}

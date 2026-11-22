@@ -1,0 +1,51 @@
+// intent: 类型命名、首字母折叠、私有前缀、常量、kebab、反引号
+// shows: C# 侧类型命名 / 简写 / 隐式代理 / prv_ / SCREAMING_SNAKE
+// open: 常量是否必须 const；prv_ 前缀检查是否区分大小写
+
+// --- 类型命名：C# 侧，基础类型有简写，其余无简写
+//   String  → string
+//   Integer → int
+//   Number  → number
+//   Boolean → bool
+//   Decimal → decimal
+//   List / Result / Map / None / DateTime  无简写
+
+let title: String       = "ada"
+let count: int          = 3
+let ratio: number       = 0.5
+let ok:    Boolean      = true
+let items: List<String> = []
+
+// --- 目标风格（标准库与官方示例强制；普通项目由 linter 约束）
+//   类型 / 类 / 接口 / record   PascalCase
+//   方法                       camelCase 或 PascalCase，首字母折叠，二者互为隐式代理
+//   属性 / 字段                lowerCamel
+//   私有成员                   prv_ 开头的 lowerCamel
+//   常量                       SCREAMING_SNAKE
+//   局部变量 / 参数            camelCase
+
+// 首字母折叠只在函数上生效：定义一方，另一方自动获得同签名代理
+fn GetName() -> String => "ada"
+let n1 = getName()              // 编译器隐式生成的代理
+
+fn getUserName() -> String => "ada"
+let n2 = GetUserName()              // 反向代理
+
+// 私有成员
+class Account {
+    prv_balance: Decimal
+    owner:       String
+}
+
+const MAX_RETRIES = 3
+
+// --- kebab 仍然合法（历史代码与第三方风格）
+let user-count = 3
+let x          = 10
+let subtracted = x - 1              // 两侧有空格 → 减号
+let named      = x-1                // 两侧无空格 → 名称；未声明则报错提示 x - 1
+
+// --- 反引号：词法逃逸，包裹与否等价
+let `type`  = 1
+let type2   = type                      // 同一标识符
+let million = `1,000,000`

@@ -1,0 +1,19 @@
+// intent: 字面量、算术、优先级、整数与浮点的分野
+// shows: Integer / Number 及简写 / 运算符 / 可读分隔符
+// open: 整数除法的符号与语义；Number 的精度模型
+
+let a: Integer   = 1 + 1                        // 与 int 等价
+let b: Number    = 1.5                          // 与 number 等价
+let c            = 2 * 3 + 4                    // 14
+let d            = (2 + 3) * 4                  // 20
+let e            = 7 / 2                        // Integer 除法 → 3
+let f            = 7.0 / 2                      // Number → 3.5
+let g            = 2 ** 10                      // 1024
+let h            = 1_000_000                    // 1000000
+let i            = `1,000,000`                  // 千分位：反引号包裹
+let j            = 10 % 3                       // 1
+let k            = 10 mod 3                     // 1
+let m            = -a                           // 一元负号
+let cmp: Boolean = 1 < 2 and 2 <= 2             // true
+
+print("{a} {b} {c} {d} {e} {f} {g} {h} {i} {j} {k} {m} {cmp}")

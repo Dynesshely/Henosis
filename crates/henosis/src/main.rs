@@ -1,0 +1,161 @@
+//! Henosis 命令行前端原型（阶段 0）。
+
+use henosis::fmt::format_source;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+henosis — 语言前端原型
+
+用法:
+  henosis format [--check|--write|--stdout] <路径>...
+
+  --check    只检查，不符合格式化规则时退出码为 1（默认）
+  --write    就地重写文件
+  --stdout   把结果打印到标准输出（仅接受单个文件）
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let Some(cmd) = args.first() else {
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    match cmd.as_str() {
+        "format" => run_format(&args[1..]),
+        "lex" => run_lex(&args[1..]),
+        "--version" | "-V" | "version" => {
+            println!("henosis {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        "--help" | "-h" | "help" => {
+            print!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!("未知子命令: {other}");
+            print!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Check,
+    Write,
+    Stdout,
+}
+
+fn run_format(args: &[String]) -> ExitCode {
+    let mut mode = Mode::Check;
+    let mut paths: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--check" => mode = Mode::Check,
+            "--write" | "-w" => mode = Mode::Write,
+            "--stdout" => mode = Mode::Stdout,
+            other => paths.push(other.to_string()),
+        }
+    }
+    if paths.is_empty() {
+        eprintln!("缺少路径");
+        return ExitCode::from(2);
+    }
+
+    let mut files = Vec::new();
+    for p in &paths {
+        collect(Path::new(p), &mut files);
+    }
+    if files.is_empty() {
+        eprintln!("没有找到 .henosis 文件");
+        return ExitCode::from(2);
+    }
+    files.sort();
+    files.dedup();
+
+    let mut failed = false;
+    for file in &files {
+        let src = match fs::read_to_string(file) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("读取失败 {}: {e}", file.display());
+                failed = true;
+                continue;
+            }
+        };
+        let formatted = format_source(&src);
+        match mode {
+            Mode::Stdout => {
+                if files.len() > 1 {
+                    eprintln!("--stdout 只接受单个文件");
+                    return ExitCode::from(2);
+                }
+                print!("{formatted}");
+            }
+            Mode::Write => {
+                if formatted != src {
+                    if let Err(e) = fs::write(file, &formatted) {
+                        eprintln!("写入失败 {}: {e}", file.display());
+                        failed = true;
+                    } else {
+                        println!("已格式化 {}", file.display());
+                    }
+                }
+            }
+            Mode::Check => {
+                if formatted != src {
+                    println!("需要格式化 {}", file.display());
+                    failed = true;
+                }
+            }
+        }
+    }
+
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn run_lex(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("用法: henosis lex <文件>");
+        return ExitCode::from(2);
+    };
+    let src = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("读取失败 {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match henosis::lexer::lex(&src) {
+        Ok(tokens) => {
+            for token in &tokens {
+                let text = token.text(&src);
+                let shown = text.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t");
+                println!("{:>5}..{:<5} {:<12} {:?}", token.start, token.end, format!("{:?}", token.kind), shown);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("词法错误 @{}: {}", e.start, e.message);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn collect(path: &Path, out: &mut Vec<PathBuf>) {
+    if path.is_dir() {
+        let Ok(entries) = fs::read_dir(path) else { return };
+        for entry in entries.flatten() {
+            collect(&entry.path(), out);
+        }
+    } else if path.extension().is_some_and(|e| e == "henosis") {
+        out.push(path.to_path_buf());
+    }
+}

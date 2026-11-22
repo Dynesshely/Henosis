@@ -1,0 +1,20 @@
+// intent: 字符串、插值、多行、grapheme 感知
+// shows: String / 插值 / 多行 / grapheme 索引 / 前导点隐式成员
+// open: 多行字符串的缩进裁剪规则细节
+
+let name: String = "ada"
+let greeting     = "hello, {name}!"                             // 插值
+let escaped      = "brace: \{ not interpolation }"
+
+let paragraph = """
+    多行字符串，
+    缩进按结束符对齐位置裁剪。
+    """
+
+let hello: String  = "héllo"
+let n: Integer     = hello.count(.inGrapheme)               // 5（不是 6 字节，也不是 6 个 code point）
+let first          = hello.grapheme(1)                      // "é"
+let upper          = name.to(.upper)                        // "ADA"，展开为 name.to(String.cases.upper)
+let bytes: Integer = hello.count(.inByte)                   // 6
+
+print("{greeting} {n} {first} {upper} {bytes}")
