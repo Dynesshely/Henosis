@@ -45,5 +45,6 @@
 21-iter.henosis 5 8
 22-property.henosis 5 6
 23-fill.henosis 9 3
+24-alias.henosis 8 4
 main.henosis 0 4
 math.henosis 4 0

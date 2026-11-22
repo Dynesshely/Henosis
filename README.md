@@ -22,9 +22,9 @@ The project is a **working prototype with three execution paths**. Lexer, parser
 
 | Path | What it is | Coverage |
 |---|---|---|
-| Interpreter | the semantic definition | 23 / 23 runnable examples |
-| C backend | proves the semantics are portable | 11 / 23, byte-identical output |
-| LLVM backend | the optimisation route | 11 / 23, byte-identical output |
+| Interpreter | the semantic definition | 24 / 24 runnable examples |
+| C backend | proves the semantics are portable | 12 / 24, byte-identical output |
+| LLVM backend | the optimisation route | 12 / 24, byte-identical output |
 
 "Byte-identical" is enforced by tests, not promised by documentation: every backend's compiled output must match the interpreter exactly.
 
@@ -104,7 +104,7 @@ See [docs/roadmap.md](docs/roadmap.md) for what works today, what is left, and w
 
 ```text
 crates/henosis/   lexer, parser, formatter, semantic checks, interpreter, C + LLVM backends
-                  (18.2k lines of Rust, 244 tests)
+                  (18.5k lines of Rust, 250 tests)
 examples/         executable specification — syntax samples, runnable programs, real scenarios
 docs/             architecture, ADRs, standard library reference
 editors/vscode/   language server client and editor integration

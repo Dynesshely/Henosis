@@ -96,7 +96,7 @@ impl Iter {
                     Step::Chunk(size) => {
                         pending.push(value.clone());
                         if pending.len() == *size {
-                            out.push(Value::List(std::mem::take(&mut pending)));
+                            out.push(Value::list(std::mem::take(&mut pending)));
                         }
                         keep = false;
                         break;
@@ -112,7 +112,7 @@ impl Iter {
             }
         }
         if !pending.is_empty() {
-            out.push(Value::List(pending));
+            out.push(Value::list(pending));
         }
         Ok(out)
     }

@@ -78,6 +78,15 @@ void hi_fmt_float(char *slot, hi_float value) {
     hi_fmt_append(slot, buffer);
 }
 
+void hi_fmt_ilist(char *slot, hi_int len, hi_int *items) {
+    hi_fmt_str(slot, "[");
+    for (hi_int i = 0; i < len; i++) {
+        if (i > 0) hi_fmt_str(slot, ", ");
+        hi_fmt_int(slot, items[i]);
+    }
+    hi_fmt_str(slot, "]");
+}
+
 void hi_print_float(hi_float v) {
     char buffer[64];
     hi_float_text(buffer, sizeof buffer, v);
@@ -265,4 +274,22 @@ hi_int *hi_list_zeroed(hi_int len) {
     }
     (void)bytes;
     return items;
+}
+
+/* 指针版深拷贝，供 LLVM 后端使用（返回新的 items 数组）。 */
+hi_int *hi_list_clone(hi_int len, hi_int *items) {
+    hi_int *copy = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    if (!copy) {
+        fputs("内存分配失败\n", stderr);
+        exit(1);
+    }
+    for (hi_int i = 0; i < len; i++) copy[i] = items[i];
+    return copy;
+}
+
+hi_ilist hi_list_clone_fields(hi_int len, hi_int *items) {
+    hi_ilist out;
+    out.len = len;
+    out.items = hi_list_clone(len, items);
+    return out;
 }

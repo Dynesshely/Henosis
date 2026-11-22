@@ -16,7 +16,7 @@ fn text(value: &Value) -> Option<String> {
 
 /// Process.args() -> List<String>
 pub fn args() -> Value {
-    Value::List(
+    Value::list(
         std::env::args()
             .skip(1)
             .map(Value::Str)
@@ -75,8 +75,8 @@ pub fn run(program: &Value, arguments: &Value) -> Value {
         return err("Process.run 需要程序名");
     };
     let mut args: Vec<String> = Vec::new();
-    if let Value::List(items) = arguments {
-        for item in items {
+    if let Some(items) = arguments.as_list() {
+        for item in items.iter() {
             match item {
                 Value::Str(s) => args.push(s.clone()),
                 other => args.push(other.to_string()),
