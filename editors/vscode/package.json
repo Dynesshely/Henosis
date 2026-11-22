@@ -1,8 +1,8 @@
 {
   "name": "vscode-henosis",
   "displayName": "Henosis",
-  "description": "Henosis 语言支持：语法高亮、语言配置、格式化命令（调用 henosis CLI，不实现语言逻辑）。",
-  "version": "0.1.0",
+  "description": "Henosis 语言支持：语法高亮、语言配置、LSP 客户端（补全/诊断/语义高亮/格式化），语言知识全部来自 henosis 可执行文件。",
+  "version": "0.2.1",
   "publisher": "Dynesshely",
   "private": true,
   "license": "UNLICENSED",
@@ -11,12 +11,15 @@
   },
   "categories": [
     "Programming Languages",
-    "Formatters"
+    "Formatters",
+    "Linters"
   ],
   "keywords": [
     "henosis",
     "syntax highlighting",
-    "formatter"
+    "formatter",
+    "lsp",
+    "language server"
   ],
   "repository": {
     "type": "git",
@@ -42,7 +45,10 @@
           ".henosis"
         ],
         "configuration": "./language-configuration.json",
-        "icon": "./icons/henosis.svg"
+        "icon": {
+          "light": "./icons/henosis-light.svg",
+          "dark": "./icons/henosis-dark.svg"
+        }
       }
     ],
     "grammars": [
@@ -56,6 +62,10 @@
       {
         "command": "henosis.formatFile",
         "title": "Henosis: Format File"
+      },
+      {
+        "command": "henosis.showLanguageServerLog",
+        "title": "Henosis: Show Language Server Log"
       }
     ],
     "menus": {
@@ -63,6 +73,9 @@
         {
           "command": "henosis.formatFile",
           "when": "editorLangId == henosis"
+        },
+        {
+          "command": "henosis.showLanguageServerLog"
         }
       ]
     },
@@ -77,26 +90,56 @@
         "henosis.formatOnSave": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "保存 `.henosis` 文件时自动格式化（调用 `henosis format --stdout`）。与 `editor.formatOnSave` 互不冲突：后者为 `true` 时本项不再重复调用。"
+          "markdownDescription": "保存 `.henosis` 文件时自动格式化。语言服务器可用时走服务端格式化，否则调用 `henosis format --stdin`。与 `editor.formatOnSave` 互不冲突：后者为 `true` 时本项不再重复调用。"
+        },
+        "henosis.format.reindent": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "完整重排版：在常规格式化前先做 `normalize_spacing` + `reindent`，会重排缩进与运算符空格，**可能改变既有风格**；corpus 文件默认不参与。CLI（`henosis format --stdin --reindent`）与语言服务器（`initializationOptions.format.reindent`）使用同一开关。修改后需要重载窗口才能让语言服务器按新设置重启。"
+        },
+        "henosis.lsp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "启用语言服务器（`henosis lsp --stdio`），提供补全、诊断、语义高亮、文档符号与服务端格式化。关闭后完全回到阶段一行为：仅语法高亮 + CLI 格式化。修改后需要重载窗口。"
+        },
+        "henosis.lsp.trace": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "markdownDescription": "语言服务器协议日志级别（转给 `client.setTrace`）。输出在通道 `Henosis Language Server`，立即生效，无需重载。"
         }
       }
     }
   },
   "scripts": {
-    "vscode:prepublish": "npm run compile",
-    "compile": "tsc -p .",
-    "watch": "tsc -w -p .",
+    "vscode:prepublish": "npm run typecheck && npm run bundle",
+    "typecheck": "tsc -p . --noEmit",
+    "compile": "npm run typecheck && npm run bundle",
+    "watch": "node scripts/bundle.mjs --watch",
+    "bundle": "node scripts/bundle.mjs",
     "check:grammar": "node tools/grammar-check/run.mjs",
     "check:format": "node tools/format-check/run.mjs",
-    "check": "npm run compile && npm run check:grammar && npm run check:format",
-    "package": "node scripts/ensure-dist.mjs && vsce package --no-dependencies --out dist/vscode-henosis.vsix"
+    "check:lsp": "node tools/lsp-smoke/run.mjs",
+    "check:degradation": "node tools/degradation-check/run.mjs && node tools/degradation-check/run-disabled.mjs && node tools/degradation-check/run-with-lsp.mjs",
+    "check": "npm run compile && npm run check:grammar && npm run check:format && npm run check:lsp && npm run check:degradation",
+    "package": "node scripts/ensure-dist.mjs && vsce package --no-dependencies --out dist/vscode-henosis.vsix",
+    "deploy:local": "pwsh -NoProfile -File scripts/install-local.ps1"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
   },
   "devDependencies": {
     "@types/node": "^20.19.0",
     "@types/vscode": "^1.85.0",
     "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.25.12",
     "typescript": "^5.9.3",
     "vscode-oniguruma": "^2.0.1",
     "vscode-textmate": "^9.3.2"
-  }
+  },
+  "icon": "./icons/icon.png"
 }

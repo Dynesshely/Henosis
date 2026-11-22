@@ -7,8 +7,9 @@
  *   node tools/format-check/run.mjs [--exe <henosis 可执行文件>] [--examples <示例目录>]
  * 可执行文件路径也可用环境变量 HENOSIS_EXE，示例目录可用 HENOSIS_EXAMPLES_DIR。
  *
- * 覆盖：与 CLI 逐字节一致、幂等、CRLF 归一、可执行文件缺失、语法错误输入、
- * 含空格的路径、超时终止。全部 PASS 时退出码 0，否则 1。
+ * 覆盖：stdin 管线与 CLI 逐字节一致、幂等、CRLF 归一、可执行文件缺失、语法错误输入、
+ * 含空格的路径（stdin 模式）、超时终止、`--reindent`、子进程提前退出（EPIPE）。
+ * 全部 PASS 时退出码 0，否则 1。
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, promises as fs } from 'node:fs';
@@ -123,11 +124,14 @@ async function collectHenosisFiles(directory) {
   return files.sort();
 }
 
-function runCli(exe, filePath) {
-  const result = spawnSync(exe, ['format', '--stdout', filePath], {
+/** 直接跑 CLI 的 stdin 管线，作为扩展 formatText 的对照。 */
+function runCli(exe, input, extraArgs = []) {
+  const result = spawnSync(exe, ['format', '--stdin', ...extraArgs], {
+    input: Buffer.from(input, 'utf8'),
     encoding: 'buffer',
     windowsHide: true,
     timeout: 60_000,
+    maxBuffer: 64 * 1024 * 1024,
   });
   if (result.error) {
     throw new Error('直接调用 CLI 失败：' + result.error.message);
@@ -178,7 +182,7 @@ async function main() {
     const name = relativeToExamples(examplesDir, file);
     try {
       const source = await fs.readFile(file, 'utf8');
-      const expected = runCli(exe, file);
+      const expected = runCli(exe, source.replace(/\r\n?/g, '\n'));
       const actual = await formatText(source, { executable: exe });
       if (!actual.ok) {
         mismatches.push(name + '：formatText 返回错误 ' + actual.code + '（' + actual.message + '）');
@@ -195,7 +199,7 @@ async function main() {
     }
   }
   record(
-    '1. 全部示例与 henosis format --stdout 逐字节一致',
+    '1. 全部示例与 henosis format --stdin 逐字节一致',
     mismatches.length === 0,
     (files.length - mismatches.length) + '/' + files.length + ' 个文件',
   );
@@ -208,7 +212,7 @@ async function main() {
   for (const file of files) {
     const name = relativeToExamples(examplesDir, file);
     try {
-      const base = formatted.get(file) ?? runCli(exe, file).text;
+      const base = formatted.get(file) ?? runCli(exe, (await fs.readFile(file, 'utf8')).replace(/\r\n?/g, '\n'));
       const twice = await formatText(base, { executable: exe });
       if (!twice.ok) {
         idempotencyProblems.push(name + '：第二次格式化失败 ' + twice.code);
@@ -293,16 +297,16 @@ async function main() {
     console.log('      ' + line);
   }
 
-  // 6. 路径含空格也能工作（不经 shell）
+  // 6. 可执行文件路径含空格也能工作（stdin 管线不再需要临时文件，仍然不经 shell）
   const spaceProblems = [];
   try {
     const spacedDir = await fs.mkdtemp(path.join(os.tmpdir(), 'henosis check '));
     temporaryDirectories.push(spacedDir);
-    const spacedFile = path.join(spacedDir, 'sample with space.henosis');
+    const spacedExe = path.join(spacedDir, 'henosis copy' + (process.platform === 'win32' ? '.exe' : ''));
+    await fs.copyFile(exe, spacedExe);
     const spacedText = await fs.readFile(sample, 'utf8');
-    await fs.writeFile(spacedFile, spacedText, 'utf8');
-    const expected = runCli(exe, spacedFile);
-    const actual = await formatText(spacedText, { executable: exe });
+    const expected = runCli(exe, spacedText.replace(/\r\n?/g, '\n'));
+    const actual = await formatText(spacedText, { executable: spacedExe });
     if (!actual.ok) {
       spaceProblems.push('返回错误 ' + actual.code + '（' + actual.message + '）');
     } else if (!Buffer.from(actual.text, 'utf8').equals(expected.buffer)) {
@@ -311,7 +315,7 @@ async function main() {
   } catch (error) {
     spaceProblems.push('抛出异常 ' + (error instanceof Error ? error.message : String(error)));
   }
-  record('6. 临时文件路径含空格可用', spaceProblems.length === 0, 'henosis check <随机>/sample with space.henosis');
+  record('6. 可执行文件路径含空格可用（stdin 模式，不经 shell）', spaceProblems.length === 0, 'henosis check <随机>/henosis copy.exe');
   for (const line of spaceProblems) {
     console.log('      ' + line);
   }
@@ -330,6 +334,76 @@ async function main() {
   }
   record('7. 超时会终止进程并返回错误', timeoutProblems.length === 0, 'timeoutMs=0');
   for (const line of timeoutProblems) {
+    console.log('      ' + line);
+  }
+
+  // 8. reindent=true → CLI 收到 --stdin --reindent，且一元符号不被破坏
+  const reindentProblems = [];
+  const messy = 'fn   add( a:Integer,b:Integer ) {\nlet m = -a\nif m == 1 {\nprint( m )\n}\n}\n';
+  try {
+    const plain = await formatText(messy, { executable: exe });
+    const deep = await formatText(messy, { executable: exe, reindent: true });
+    const expectedDeep = runCli(exe, messy, ['--reindent']);
+    if (!plain.ok || !deep.ok) {
+      reindentProblems.push('格式化失败：' + (plain.ok ? deep.message : plain.message));
+    } else {
+      if (plain.text === deep.text) {
+        reindentProblems.push('reindent=false 与 true 输出相同（没有走 --reindent）');
+      }
+      if (!Buffer.from(deep.text, 'utf8').equals(expectedDeep.buffer)) {
+        reindentProblems.push('reindent=true 的输出与 CLI --stdin --reindent 不一致');
+      }
+      if (!deep.text.includes('= -a')) {
+        reindentProblems.push('重排版丢失了 "= -a" 的一元符号空格');
+      }
+      if (deep.text.includes('=- a')) {
+        reindentProblems.push('重排版产生了 "=- a"（一元符号回归）');
+      }
+    }
+  } catch (error) {
+    reindentProblems.push('抛出异常 ' + (error instanceof Error ? error.message : String(error)));
+  }
+  record('8. reindent=true 与 CLI --stdin --reindent 一致', reindentProblems.length === 0, 'fn   add( a:Integer,b:Integer )');
+  for (const line of reindentProblems) {
+    console.log('      ' + line);
+  }
+
+  // 9. 子进程提前退出（EPIPE）：写 stdin 时进程已经死了，不能崩、不能挂起
+  const epipeProblems = [];
+  try {
+    // Node 会把第一个非选项参数当成脚本名：node format --stdin 立刻以非 0 退出。
+    const huge = 'let a = 1\n'.repeat(300_000);
+    const epipe = await formatText(huge, { executable: process.execPath, timeoutMs: 10_000 });
+    if (epipe.ok) {
+      epipeProblems.push('子进程立刻退出时却返回成功');
+    } else if (typeof epipe.message !== 'string' || epipe.message.length === 0) {
+      epipeProblems.push('错误消息为空');
+    } else if (epipe.code !== 'non-zero-exit' && epipe.code !== 'spawn-failed') {
+      epipeProblems.push('错误码是 ' + epipe.code + '，期望 non-zero-exit / spawn-failed');
+    }
+  } catch (error) {
+    epipeProblems.push('抛出了异常（应返回错误对象）：' + (error instanceof Error ? error.message : String(error)));
+  }
+  record('9. 子进程提前退出（EPIPE）不崩溃、不挂起', epipeProblems.length === 0, 'node format --stdin + 3 MB stdin');
+  for (const line of epipeProblems) {
+    console.log('      ' + line);
+  }
+
+  // 10. 空文档：不当作失败，且与 CLI 的 stdin 输出保持一致
+  const emptyProblems = [];
+  try {
+    const empty = await formatText('', { executable: exe });
+    const expectedEmpty = runCli(exe, '');
+    if (!empty.ok) {
+      emptyProblems.push('返回错误 ' + empty.code + '（' + empty.message + '）');
+    } else if (!Buffer.from(empty.text, 'utf8').equals(expectedEmpty.buffer)) {
+      emptyProblems.push('空文档输出与 CLI 不一致：' + JSON.stringify(empty.text));
+    }
+  } catch (error) {
+    emptyProblems.push('抛出异常 ' + (error instanceof Error ? error.message : String(error)));
+  }
+  record('10. 空文档返回成功且与 CLI 一致', emptyProblems.length === 0, '空字符串');
+  for (const line of emptyProblems) {
     console.log('      ' + line);
   }
 
