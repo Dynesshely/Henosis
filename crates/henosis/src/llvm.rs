@@ -29,6 +29,8 @@ pub struct Llvm<'a> {
     union_types: HashSet<String>,
     fn_ret: HashMap<String, String>,
     fn_params: HashMap<String, Vec<String>>,
+    records: HashMap<String, Vec<(String, String)>>,
+    record_vars: HashMap<String, String>,
     /// 当前函数的返回类型
     ret_ty: String,
 }
@@ -52,6 +54,8 @@ pub fn compile(src: &str) -> Result<String, String> {
         union_types: HashSet::new(),
         fn_ret: HashMap::new(),
         fn_params: HashMap::new(),
+        records: HashMap::new(),
+        record_vars: HashMap::new(),
         ret_ty: "void".to_string(),
     };
     backend.emit_program(&parsed.root)?;
@@ -97,6 +101,15 @@ impl<'a> Llvm<'a> {
                     self.fns.insert(name.clone());
                 }
             }
+            if item.kind == NodeKind::Record {
+                if let Some(name) = &item.text {
+                    let mut fields: Vec<(String, String)> = Vec::new();
+                    collect_record_fields(item, &mut fields);
+                    if !fields.is_empty() {
+                        self.records.insert(name.clone(), fields);
+                    }
+                }
+            }
             if item.kind == NodeKind::TypeAlias {
                 collect_variants(item, &mut self.variants);
                 if item.children.iter().any(|c| c.kind == NodeKind::UnionType) {
@@ -140,6 +153,13 @@ impl<'a> Llvm<'a> {
         let mut out = String::new();
         out.push_str(LLVM_TYPES_PRELUDE);
         out.push('\n');
+        let mut record_names: Vec<String> = self.records.keys().cloned().collect();
+        record_names.sort();
+        for name in &record_names {
+            let fields = &self.records[name];
+            let types: Vec<String> = fields.iter().map(|(_, t)| t.clone()).collect();
+            let _ = writeln!(out, "%{name} = type {{ {} }}", types.join(", "));
+        }
         for (index, name) in self.variants.iter().enumerate() {
             let _ = writeln!(out, "@{name} = private constant i64 {index}");
         }
@@ -171,7 +191,10 @@ impl<'a> Llvm<'a> {
         std::mem::swap(&mut self.buf, &mut body);
         self.indent = 1;
         for item in &root.children {
-            if matches!(item.kind, NodeKind::Fn | NodeKind::TypeAlias | NodeKind::Import) {
+            if matches!(
+                item.kind,
+                NodeKind::Fn | NodeKind::TypeAlias | NodeKind::Import | NodeKind::Record
+            ) {
                 continue;
             }
             self.emit_stmt(item)?;
@@ -453,7 +476,7 @@ impl<'a> Llvm<'a> {
                 }
                 Ok(())
             }
-            NodeKind::TypeAlias | NodeKind::Import | NodeKind::Fn => Ok(()),
+            NodeKind::TypeAlias | NodeKind::Import | NodeKind::Fn | NodeKind::Record => Ok(()),
             // 裸表达式（switch 分支体、末尾表达式等）
             NodeKind::Call | NodeKind::Binary | NodeKind::Unary | NodeKind::Literal
             | NodeKind::Name => {
@@ -476,6 +499,14 @@ impl<'a> Llvm<'a> {
             return Err(format!("声明 {name} 缺少初始值"));
         };
         let (value, ty) = self.emit_expr(value_node)?;
+        if self.records.contains_key(&ty) {
+            let slot = format!("%{name}.slot");
+            self.line(format!("{slot} = alloca %{ty}"));
+            self.line(format!("store %{ty} {value}, %{ty}* {slot}"));
+            self.slots.insert(name.clone(), slot);
+            self.record_vars.insert(name, ty);
+            return Ok(());
+        }
         let slot = format!("%{name}.slot");
         self.line(format!("{slot} = alloca {ty}"));
         self.line(format!("store {ty} {value}, {ty}* {slot}"));
@@ -698,6 +729,10 @@ impl<'a> Llvm<'a> {
                 let Some(slot) = self.slots.get(&name).cloned() else {
                     return Err(format!("LLVM 后端未知变量 {name}"));
                 };
+                // 记录类型的变量以指针形式传递（避免整体拷贝）
+                if let Some(record) = self.record_vars.get(&name).cloned() {
+                    return Ok((slot, format!("%{record}*")));
+                }
                 let ty = if self.str_vars.contains(&name) {
                     "i8*"
                 } else {
@@ -710,8 +745,96 @@ impl<'a> Llvm<'a> {
             NodeKind::Unary => self.emit_unary(node),
             NodeKind::Binary => self.emit_binary(node),
             NodeKind::Call => self.emit_call(node),
+            NodeKind::Member => self.emit_member(node),
             other => Err(format!("LLVM 后端暂不支持表达式 {}", other.as_str())),
         }
+    }
+
+    /// 按解释器的格式打印记录：Name { f1: v1, f2: v2 }。
+    fn print_record(
+        &mut self,
+        name: &str,
+        value: &str,
+        fields: &[(String, String)],
+        is_pointer: bool,
+    ) -> Result<(), String> {
+        // 是指针就直接用；是值就先落栈
+        let holder = if is_pointer {
+            value.to_string()
+        } else {
+            let slot = format!("%print.{}.slot", self.counter);
+            self.counter += 1;
+            self.line(format!("{slot} = alloca %{name}"));
+            self.line(format!("store %{name} {value}, %{name}* {slot}"));
+            slot
+        };
+        self.print_text(&format!("{name} {{"));
+        for (index, (field, ty)) in fields.iter().enumerate() {
+            let prefix = if index == 0 {
+                format!(" {field}: ")
+            } else {
+                format!(", {field}: ")
+            };
+            self.print_text(&prefix);
+            let pointer = self.fresh();
+            self.line(format!(
+                "{pointer} = getelementptr %{name}, %{name}* {holder}, i32 0, i32 {index}"
+            ));
+            let loaded = self.fresh();
+            self.line(format!("{loaded} = load {ty}, {ty}* {pointer}"));
+            match ty.as_str() {
+                "double" => self.line(format!("call void @hi_print_float(double {loaded})")),
+                "i8*" => self.line(format!("call void @hi_print_str(i8* {loaded})")),
+                _ => {
+                    let widened = self.widen(&loaded, ty, "i64")?;
+                    self.line(format!("call void @hi_print_int(i64 {widened})"));
+                }
+            }
+        }
+        self.print_text(" }");
+        Ok(())
+    }
+
+    fn print_text(&mut self, text: &str) {
+        let (name, len) = self.string_constant(text);
+        let pointer = self.fresh();
+        self.line(format!(
+            "{pointer} = getelementptr inbounds [{len} x i8], [{len} x i8]* {name}, i64 0, i64 0"
+        ));
+        self.line(format!("call void @hi_print_str(i8* {pointer})"));
+    }
+
+    fn emit_member(&mut self, node: &Node) -> Result<(String, String), String> {
+        let label = node.text.clone().unwrap_or_default();
+        let field = label.trim_start_matches("?.").trim_start_matches('.');
+        let inner = node
+            .children
+            .first()
+            .ok_or_else(|| "成员访问缺少接收者".to_string())?;
+        if inner.kind != NodeKind::Name {
+            return Err("LLVM 后端只支持对变量取字段".to_string());
+        }
+        let base = inner.text.clone().unwrap_or_default();
+        let Some(record) = self.record_vars.get(&base).cloned() else {
+            return Err(format!("LLVM 后端无法确定 {base} 的记录类型"));
+        };
+        let Some(fields) = self.records.get(&record).cloned() else {
+            return Err(format!("LLVM 后端未知记录 {record}"));
+        };
+        let Some(index) = fields.iter().position(|(f, _)| *f == field) else {
+            return Err(format!("{record} 没有字段 {field}"));
+        };
+        let Some(slot) = self.slots.get(&base).cloned() else {
+            return Err(format!("LLVM 后端未知变量 {base}"));
+        };
+        let pointer = self.fresh();
+        self.line(format!(
+            "{pointer} = getelementptr %{record}, %{record}* {slot}, i32 0, i32 {index}"
+        ));
+        let ty = fields[index].1.clone();
+        let value = self.fresh();
+        self.line(format!("{value} = load {ty}, {ty}* {pointer}"));
+        Ok((value, ty))
     }
 
     fn emit_literal(&mut self, node: &Node) -> Result<(String, String), String> {
@@ -937,8 +1060,39 @@ impl<'a> Llvm<'a> {
                 args.push(self.emit_expr(value)?);
             }
         }
+        if let Some(fields) = self.records.get(&name).cloned() {
+            let mut current = format!("zeroinitializer");
+            // 逐个字段插入
+            for param in node.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
+                let field = param.text.clone().unwrap_or_default();
+                let Some(index) = fields.iter().position(|(f, _)| *f == field) else {
+                    return Err(format!("{name} 没有字段 {field}"));
+                };
+                let Some(value_node) = param.children.first() else {
+                    return Err("记录构造缺少值".to_string());
+                };
+                let (value, value_ty) = self.emit_expr(value_node)?;
+                let target_ty = fields[index].1.clone();
+                let converted = if target_ty != value_ty {
+                    self.widen(&value, &value_ty, &target_ty)?
+                } else {
+                    value
+                };
+                let next = self.fresh();
+                self.line(format!(
+                    "{next} = insertvalue %{name} {current}, {target_ty} {converted}, {index}"
+                ));
+                current = next;
+            }
+            return Ok((current, name.clone()));
+        }
         if name == "print" || name == "write" {
             for (value, ty) in &args {
+                let bare = ty.trim_start_matches('%').trim_end_matches('*').to_string();
+                if let Some(fields) = self.records.get(&bare).cloned() {
+                    self.print_record(&bare, value, &fields, ty.ends_with('*'))?;
+                    continue;
+                }
                 match ty.as_str() {
                     "double" => self.line(format!("call void @hi_print_float(double {value})")),
                     "i8*" => self.line(format!("call void @hi_print_str(i8* {value})")),
@@ -986,6 +1140,28 @@ impl<'a> Llvm<'a> {
             rendered.join(", ")
         ));
         Ok((out, ret))
+    }
+}
+
+fn collect_record_fields(node: &Node, out: &mut Vec<(String, String)>) {
+    for child in &node.children {
+        if child.kind == NodeKind::Field {
+            let name = child.text.clone().unwrap_or_default();
+            let ty = child
+                .children
+                .iter()
+                .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
+                .and_then(|c| c.text.clone())
+                .unwrap_or_else(|| "Integer".to_string());
+            let llvm_ty = match ty.as_str() {
+                "Integer" | "int" => "i64",
+                "Number" | "number" | "Decimal" | "decimal" => "double",
+                "Boolean" | "bool" => "i32",
+                _ => "i8*",
+            };
+            out.push((name, llvm_ty.to_string()));
+        }
+        collect_record_fields(child, out);
     }
 }
 

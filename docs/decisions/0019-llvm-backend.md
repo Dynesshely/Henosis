@@ -46,11 +46,11 @@ clang prog.ll cbackend_runtime.c -o prog
 
 | 项 | 结果 |
 |---|---|
-| 可编译用例 | 5 / 22（hello、fib、sum、countdown、**switch**） |
-| 输出一致性 | **5 / 5 逐字节一致** |
+| 可编译用例 | 6 / 22（hello、fib、sum、countdown、switch、**records**） |
+| 输出一致性 | **6 / 6 逐字节一致** |
 | 生成的 IR | 每用例约 60–80 行 `.ll` |
 
-覆盖范围：字面量、变量、算术、比较、逻辑、if/while、区间 for、函数递归、print、switch + union 变体。两个测试守住这条线：`llvm_output_matches_interpreter` 与 `llvm_coverage_baseline`。
+覆盖范围：字面量、变量、算术、比较、逻辑、if/while、区间 for、函数递归、print、switch + union 变体、record。两个测试守住这条线：`llvm_output_matches_interpreter` 与 `llvm_coverage_baseline`。
 
 ## 踩到的三个坑
 
@@ -60,6 +60,8 @@ clang prog.ll cbackend_runtime.c -o prog
 
 4. **变体不能直接用全局常量名**。`%0` 这种写法在 IR 里无效（`%` 是寄存器前缀）。改用立即数后简单可靠。
 5. **调用必须按真实签名传参**。早期一律按 `i64` 调用，遇到返回 `i8*` 的函数就错。修法是先登记所有函数签名，再生成调用。
+
+6. **record 用指针传递而不是传值**。`%Point` 整体拷贝代价高且容易与 `alloca` 的地址计算冲突；改成 `%Point*` 后 GEP 直接可用，打印函数也只需落一次栈。
 
 Windows 换行同样要在 `main` 里调 `hi_init()`，与 C 后端一致。
 
