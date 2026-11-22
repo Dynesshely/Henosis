@@ -1,0 +1,10 @@
+// intent: class 的构造与方法分派
+// shows: class / 构造实参成为字段 / 方法体内直接可见字段
+class Circle(let radius: Number) {
+    fn area() -> Number => 3.14159 * radius * radius
+    fn scaled(factor: Number) -> Number => radius * factor
+}
+
+let c = Circle(radius: 2)
+print(c.area())
+print(c.scaled(3))

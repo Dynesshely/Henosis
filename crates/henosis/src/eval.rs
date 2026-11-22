@@ -39,6 +39,7 @@ pub struct Interp<'a> {
     records: HashMap<String, Vec<String>>,
     variants: std::collections::HashSet<String>,
     closures: Vec<ClosureDef>,
+    classes: HashMap<String, HashMap<String, Node>>,
     scopes: Vec<HashMap<String, Binding>>,
     out: String,
     steps: usize,
@@ -61,6 +62,7 @@ pub fn run(src: &str) -> R<String> {
         records: HashMap::new(),
         variants: std::collections::HashSet::new(),
         closures: Vec::new(),
+        classes: HashMap::new(),
         scopes: vec![HashMap::new()],
         out: String::new(),
         steps: 0,
@@ -73,6 +75,23 @@ pub fn run(src: &str) -> R<String> {
             }
         }
         collect_variants(item, &mut interp.variants);
+        if item.kind == NodeKind::Class {
+            if let Some(name) = &item.text {
+                let mut methods = HashMap::new();
+                for child in &item.children {
+                    if child.kind == NodeKind::Block {
+                        for member in &child.children {
+                            if member.kind == NodeKind::Fn {
+                                if let Some(method) = &member.text {
+                                    methods.insert(method.clone(), member.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                interp.classes.insert(name.clone(), methods);
+            }
+        }
         if item.kind == NodeKind::Record {
             if let Some(name) = &item.text {
                 let fields = collect_fields(item);
@@ -81,7 +100,10 @@ pub fn run(src: &str) -> R<String> {
         }
     }
     for item in &parsed.root.children {
-        if matches!(item.kind, NodeKind::Fn | NodeKind::Record) {
+        if matches!(
+            item.kind,
+            NodeKind::Fn | NodeKind::Record | NodeKind::Class | NodeKind::Interface
+        ) {
             continue;
         }
         match interp.exec_stmt(item)? {
@@ -806,6 +828,14 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
+            if let Value::Record { name: class_name, fields } = &receiver {
+                if let Some(methods) = self.classes.get(class_name) {
+                    if let Some(method) = methods.get(name).cloned() {
+                        let fields = fields.clone();
+                        return self.call_method(&method, fields, args, node.start);
+                    }
+                }
+            }
             return match self.call_builtin(&receiver, name, &args, node.start)? {
                 Some(v) => Ok(v),
                 None => Err(self.err(node.start, format!("未实现的方法 {label}"))),
@@ -823,6 +853,23 @@ impl<'a> Interp<'a> {
                 }
             }
         }
+        if let Some(methods) = self.classes.get(&name).cloned() {
+            let mut fields: Vec<(String, Value)> = Vec::new();
+            for arg in node.children.iter().skip(1) {
+                if arg.kind != NodeKind::Param {
+                    continue;
+                }
+                let field = arg.text.clone().unwrap_or_default();
+                let value = match arg.children.first() {
+                    Some(expr) => self.eval(expr)?,
+                    None => Value::Null,
+                };
+                fields.push((field, value));
+            }
+            let _ = methods;
+            return Ok(Value::Record { name, fields });
+        }
+
         if let Some(field_names) = self.records.get(&name).cloned() {
             let mut values: HashMap<String, Value> = HashMap::new();
             let mut positional: Vec<Value> = Vec::new();
@@ -926,6 +973,45 @@ impl<'a> Interp<'a> {
             (Value::Str(s), "length") => Ok(Value::Int(s.chars().count() as i128)),
             _ => Err(self.err(node.start, format!("未实现的成员 {label}"))),
         }
+    }
+
+    fn call_method(
+        &mut self,
+        method: &Node,
+        fields: Vec<(String, Value)>,
+        args: Vec<Value>,
+        start: usize,
+    ) -> R<Value> {
+        let params: Vec<String> = method
+            .children
+            .iter()
+            .filter(|c| c.kind == NodeKind::Param)
+            .filter_map(|p| p.text.clone())
+            .collect();
+        if args.len() > params.len() {
+            return Err(self.err(start, "方法实参过多"));
+        }
+        self.scopes.push(HashMap::new());
+        for (name, value) in &fields {
+            self.bind(name, value.clone(), false);
+        }
+        for (param, value) in params.iter().zip(args) {
+            self.bind(param, value, true);
+        }
+        let body = method
+            .children
+            .iter()
+            .find(|c| matches!(c.kind, NodeKind::Block | NodeKind::ExprStmt | NodeKind::Binary));
+        let result = match body {
+            Some(body) => match self.exec_stmt(body) {
+                Ok(Flow::Return(v)) | Ok(Flow::Value(v)) => Ok(v),
+                Ok(_) => Ok(Value::Unit),
+                Err(e) => Err(e),
+            },
+            None => Ok(Value::Unit),
+        };
+        self.scopes.pop();
+        result
     }
 
     fn call_closure(&mut self, index: usize, args: Vec<Value>, start: usize) -> R<Value> {
@@ -1372,6 +1458,12 @@ mod tests {
     fn division_by_zero_is_runtime_error() {
         let err = run("print(1 / 0)").unwrap_err();
         assert!(err.message.contains("除零"), "{}", err.message);
+    }
+
+    #[test]
+    fn class_method_dispatch() {
+        let src = "class Box(let value: Integer) {\n    fn doubled() -> Integer => value * 2\n}\nlet b = Box(value: 5)\nprint(b.doubled())\n";
+        assert_eq!(out(src), "10\n");
     }
 
     #[test]
