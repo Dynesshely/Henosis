@@ -1,5 +1,7 @@
 # 构建产物
 /target/
+/target-isolated/
+/target-lead/
 /build/
 /dist/
 /out/
