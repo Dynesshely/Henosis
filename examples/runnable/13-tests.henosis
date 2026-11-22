@@ -1,0 +1,14 @@
+// intent: 内建测试块
+// shows: test "名字" { assert ... } —— 由 henosis test 执行，正常运行时跳过
+fn add(a: Integer, b: Integer) -> Integer => a + b
+
+test "adds" {
+    assert add(1, 1) == 2
+    assert add(2, 3) == 5
+}
+
+test "string" {
+    let word = "henosis"
+    assert word.count(.inGrapheme) == 7
+    assert word.to(.upper) == "HENOSIS"
+}

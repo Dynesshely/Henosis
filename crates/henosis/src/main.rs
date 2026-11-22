@@ -32,6 +32,7 @@ fn main() -> ExitCode {
         "check" => run_check(&args[1..]),
         "stats" => run_stats(&args[1..]),
         "run" => run_program(&args[1..]),
+        "test" => run_test(&args[1..]),
         "--version" | "-V" | "version" => {
             println!("henosis {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -187,6 +188,47 @@ fn run_resolve(args: &[String]) -> ExitCode {
         println!("unresolved: {}", names.join(" "));
     }
     ExitCode::SUCCESS
+}
+
+fn run_test(args: &[String]) -> ExitCode {
+    let mut files = Vec::new();
+    for p in args {
+        collect(Path::new(p), &mut files);
+    }
+    if files.is_empty() {
+        eprintln!("用法: henosis test <路径>...");
+        return ExitCode::from(2);
+    }
+    files.sort();
+    files.dedup();
+
+    let (mut passed, mut failed) = (0usize, 0usize);
+    for file in &files {
+        let Ok(src) = fs::read_to_string(file) else { continue };
+        let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        match henosis::eval::run_tests(&src) {
+            Ok(outcomes) => {
+                for outcome in outcomes {
+                    match outcome.error {
+                        None => {
+                            passed += 1;
+                            println!("PASS {name} / {}", outcome.name);
+                        }
+                        Some(e) => {
+                            failed += 1;
+                            println!("FAIL {name} / {} —— 第 {} 行: {}", outcome.name, e.line, e.message);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                println!("FAIL {name} —— 第 {} 行: {}", e.line, e.message);
+            }
+        }
+    }
+    println!("{passed} passed, {failed} failed");
+    if failed == 0 { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
 
 fn run_program(args: &[String]) -> ExitCode {
