@@ -40,7 +40,24 @@ henosis format --write <path...>    # 就地格式化
 | M2c | 兜底计数、表达式语句覆盖（assert/return 前缀、by ref、when、块体 lambda） | ✅ 完成 |
 | M2d | 字段 / 形参节点类型化（兜底 72 → 46） | ✅ 完成 |
 | M2e | `for` 头解析（链式子句、绑定模式、区间、`for(x)` 标记） | ✅ 完成（for_opaque = 0） |
+| M2f | 剩余语句形式：`with` / `expect` / `override` / `on fail` / `view` 体 / `quote` / `@path` | ✅ 完成（兜底全为 0） |
 | M3 | 无损 CST（trivia 挂回），format 改从树输出 | 待开始 |
+
+## M2f 结论
+
+三项计数全部归零（`decl_fallback` / `exprstmt_fallback` / `for_opaque`），corpus 基线收紧为 **0**——任何语句退回不透明区间都会让测试失败。
+
+新增语句形式：
+
+| 形式 | 节点 |
+|---|---|
+| `with expr { ... }` | `With` |
+| `expect error { ... }` | `Expect` |
+| `override fn ...` | `Fn`（`text = "override"`） |
+| `... on fail (e) => { ... }` | `OnFail` |
+| `view X(...) { heading … column … }` | `View` + `ViewItem`（可嵌套） |
+| `quote { ... }` | `Quote` |
+| `@std/core/io` | `ModulePath` |
 
 ## M2e 结论
 

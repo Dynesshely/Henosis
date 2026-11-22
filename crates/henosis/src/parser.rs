@@ -15,7 +15,7 @@ pub enum NodeKind {
     Module, Import, Decl, TypeAlias, Fn, Class, Record, Interface, Extend, Test, Macro,
     DecorationSet, View, Transaction, For, While, If, Switch, Block, ExprStmt,
     Literal, Name, DotName, Member, Call, Index, Binary, Unary, Postfix, List, Map, Tuple,
-    Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker,
+    Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker, With, Expect, OnFail, ViewItem, ModulePath, Quote,
 }
 
 impl NodeKind {
@@ -36,6 +36,9 @@ impl NodeKind {
             NodeKind::Lambda => "Lambda", NodeKind::IfExpr => "IfExpr",
             NodeKind::SwitchExpr => "SwitchExpr", NodeKind::Pattern => "Pattern",
             NodeKind::Param => "Param", NodeKind::Field => "Field", NodeKind::Type => "Type", NodeKind::ForClause => "ForClause", NodeKind::ForMarker => "ForMarker",
+            NodeKind::With => "With", NodeKind::Expect => "Expect", NodeKind::OnFail => "OnFail",
+            NodeKind::ViewItem => "ViewItem", NodeKind::ModulePath => "ModulePath",
+            NodeKind::Quote => "Quote",
         }
     }
 }
@@ -148,6 +151,10 @@ impl<'a> Parser<'a> {
         if first == "import" { self.consume_line(); return Some(self.node(NodeKind::Import, start)); }
         if first == "type" { self.consume_line(); return Some(self.node(NodeKind::TypeAlias, start)); }
         if matches!(first, "let" | "var" | "const") { return Some(self.parse_decl(start)); }
+        if first == "with" { return Some(self.parse_with(start)); }
+        if first == "expect" { return Some(self.parse_expect(start)); }
+        if first == "override" { return Some(self.parse_override(start)); }
+        if first == "on" && self.text_at(self.pos + 1) == "fail" { return Some(self.parse_on_fail(start)); }
         if BLOCK_KEYWORDS.contains(&first) { return Some(self.parse_block_stmt(start, kind_for(first))); }
         if matches!(first, "for" | "while" | "if" | "switch") { return Some(self.parse_control(start, first)); }
         if self.looks_like_type_first_fn() {
@@ -225,7 +232,9 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     "{" if depth <= 0 => {
-                        let body = if matches!(
+                        let body = if kind == NodeKind::View {
+                            self.parse_view_body()
+                        } else if matches!(
                             kind,
                             NodeKind::Record | NodeKind::Class | NodeKind::Interface
                         ) {
@@ -610,6 +619,144 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_with(&mut self, start: usize) -> Node {
+        self.pos += 1;
+        let mut children = Vec::new();
+        if let Some(e) = self.try_parse_expr() {
+            children.push(e);
+        }
+        self.skip_newlines();
+        if self.at_punct("{") {
+            children.push(self.parse_block());
+        } else {
+            self.consume_expression_until_line_end();
+        }
+        let mut node = self.node(NodeKind::With, start);
+        node.children = children;
+        node
+    }
+
+    fn parse_expect(&mut self, start: usize) -> Node {
+        self.pos += 1;
+        if self.kind() == TokenKind::Ident {
+            self.pos += 1;
+        }
+        self.skip_newlines();
+        let mut children = Vec::new();
+        if self.at_punct("{") {
+            children.push(self.parse_block());
+        } else {
+            self.consume_expression_until_line_end();
+        }
+        let mut node = self.node(NodeKind::Expect, start);
+        node.children = children;
+        node
+    }
+
+    fn parse_override(&mut self, start: usize) -> Node {
+        self.pos += 1;
+        let mut node = self.parse_block_stmt(start, NodeKind::Fn);
+        node.text = Some("override".into());
+        node
+    }
+
+    fn parse_on_fail(&mut self, start: usize) -> Node {
+        self.pos += 2;
+        if self.at_punct("(") {
+            let mut depth = 0i32;
+            while !self.at_eof() {
+                match self.text() {
+                    "(" => depth += 1,
+                    ")" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            self.pos += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                self.pos += 1;
+            }
+        }
+        if self.at_punct("=>") {
+            self.pos += 1;
+        }
+        self.skip_newlines();
+        let mut children = Vec::new();
+        if self.at_punct("{") {
+            children.push(self.parse_block());
+        } else {
+            self.consume_expression_until_line_end();
+        }
+        let mut node = self.node(NodeKind::OnFail, start);
+        node.children = children;
+        node
+    }
+
+    /// view 体：每条是"关键字 + 参数"的声明式行，可带一个子块。
+    fn parse_view_body(&mut self) -> Node {
+        let start = self.pos;
+        self.pos += 1;
+        let mut children = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.at_eof() {
+                self.diag("view 体未闭合");
+                break;
+            }
+            if self.at_punct("}") {
+                self.pos += 1;
+                break;
+            }
+            let item_start = self.pos;
+            let mut depth = 0i32;
+            let mut nested = None;
+            while !self.at_eof() {
+                let here = self.kind();
+                if here == TokenKind::Punct {
+                    match self.text() {
+                        "(" | "[" => depth += 1,
+                        ")" | "]" => depth -= 1,
+                        "{" if depth <= 0 => {
+                            nested = Some(self.parse_view_body());
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if here == TokenKind::Newline && depth <= 0 {
+                    break;
+                }
+                self.pos += 1;
+            }
+            let end = nested.as_ref().map(|n| n.end).unwrap_or(self.pos);
+            if self.pos == item_start {
+                self.diag("view 体解析无法推进");
+                self.pos += 1;
+                continue;
+            }
+            let mut node = Node {
+                kind: NodeKind::ViewItem,
+                start: item_start,
+                end,
+                text: None,
+                children: Vec::new(),
+            };
+            if let Some(n) = nested {
+                node.children.push(n);
+            }
+            children.push(node);
+        }
+        Node {
+            kind: NodeKind::Block,
+            start,
+            end: self.pos,
+            text: Some("view-body".into()),
+            children,
+        }
+    }
+
     fn parse_switch_body(&mut self) -> Node {
         let start = self.pos;
         self.pos += 1;
@@ -965,6 +1112,12 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident => {
                 let t = self.text();
+                if t == "quote" && self.text_at(self.pos + 1) == "{" {
+                    self.pos += 1;
+                    let block = self.parse_block();
+                    let end = block.end;
+                    return Some(Node { kind: NodeKind::Quote, start, end, text: None, children: vec![block] });
+                }
                 if t == "if" { return self.parse_if_expr(start); }
                 if t == "switch" { return self.parse_switch_expr(start); }
                 if self.text_at(self.pos + 1) == "=>" {
@@ -982,6 +1135,21 @@ impl<'a> Parser<'a> {
                     text: Some(t.to_string()), children: Vec::new() })
             }
             TokenKind::Punct => match self.text() {
+                "@" => {
+                    self.pos += 1;
+                    while !self.at_eof() {
+                        if self.kind() == TokenKind::Ident {
+                            self.pos += 1;
+                        } else if self.at_punct("/") {
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    Some(Node { kind: NodeKind::ModulePath, start, end: self.pos,
+                        text: Some(self.src[self.tokens[start].start..self.tokens[self.pos - 1].end].to_string()),
+                        children: Vec::new() })
+                }
                 "(" => self.parse_paren_or_lambda(start),
                 "[" => self.parse_list(start),
                 "{" => self.parse_map(start),
