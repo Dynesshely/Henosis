@@ -1373,6 +1373,56 @@ impl<'a> Interp<'a> {
                     None => return Ok(None),
                 }
             }
+            "Time.now" => {
+                let offset = match args.first() {
+                    Some(Value::Int(m)) => *m as i64,
+                    _ => 0,
+                };
+                crate::time::now_value(offset as i64)
+            }
+            "Time.parse" => {
+                let text = match args.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => return Err(self.err(start, "Time.parse 需要字符串")),
+                };
+                match crate::time::parse_iso(&text) {
+                    Some((millis, offset)) => {
+                        Value::Ok(Box::new(crate::time::datetime_value(millis, offset)))
+                    }
+                    None => Value::Err(Box::new(Value::Str(format!("无法解析时间: {text}")))),
+                }
+            }
+            "Time.fromMillis" => {
+                let millis = match args.first() {
+                    Some(Value::Int(v)) => *v as i64,
+                    _ => 0,
+                };
+                let offset = match args.get(1) {
+                    Some(Value::Int(v)) => *v as i64,
+                    _ => 0,
+                };
+                crate::time::datetime_value(millis, offset)
+            }
+            "Time.duration" => {
+                let unit = match args.first() {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "ms",
+                };
+                let amount = match args.get(1) {
+                    Some(Value::Int(v)) => *v as i64,
+                    Some(Value::Float(v)) => *v as i64,
+                    _ => 0,
+                };
+                let millis = match unit {
+                    "ms" => amount,
+                    "s" => amount * 1000,
+                    "m" => amount * 60_000,
+                    "h" => amount * 3_600_000,
+                    "d" => amount * 86_400_000,
+                    _ => return Err(self.err(start, "Time.duration 的单位只能是 ms/s/m/h/d")),
+                };
+                crate::time::duration_value(millis)
+            }
             "Regex.compile" => {
                 let pattern = match args.first() {
                     Some(Value::Str(s)) => s.clone(),
@@ -1434,6 +1484,104 @@ impl<'a> Interp<'a> {
         self.regexes.get(index)
     }
 
+    fn is_datetime(value: &Value) -> bool {
+        matches!(value, Value::Record { name, .. } if name == "DateTime")
+    }
+
+    fn is_duration(value: &Value) -> bool {
+        matches!(value, Value::Record { name, .. } if name == "Duration")
+    }
+
+    fn field(value: &Value, name: &str) -> Value {
+        match value {
+            Value::Record { fields, .. } => fields
+                .iter()
+                .find(|(f, _)| f == name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or(Value::Null),
+            _ => Value::Null,
+        }
+    }
+
+    fn call_datetime(
+        &mut self,
+        receiver: &Value,
+        name: &str,
+        args: &[Value],
+        start: usize,
+    ) -> R<Option<Value>> {
+        let millis = match Self::field(receiver, "unixMillis") {
+            Value::Int(v) => v,
+            _ => return Ok(None),
+        };
+        let offset = match Self::field(receiver, "offsetMinutes") {
+            Value::Int(v) => v,
+            _ => 0i128,
+        };
+        let _ = start;
+        Ok(Some(match name {
+            "toIso" => Value::Str(crate::time::iso_string(millis, offset)),
+            "toDate" => Value::Str(crate::time::date_string(millis, offset)),
+            "toTime" => Value::Str(crate::time::time_string(millis, offset)),
+            "year" => Value::Int(crate::time::parts_of_i128(millis, offset).year as i128),
+            "month" => Value::Int(crate::time::parts_of_i128(millis, offset).month as i128),
+            "day" => Value::Int(crate::time::parts_of_i128(millis, offset).day as i128),
+            "hour" => Value::Int(crate::time::parts_of_i128(millis, offset).hour as i128),
+            "minute" => Value::Int(crate::time::parts_of_i128(millis, offset).minute as i128),
+            "second" => Value::Int(crate::time::parts_of_i128(millis, offset).second as i128),
+            "weekday" => Value::Int(crate::time::parts_of_i128(millis, offset).weekday as i128),
+            "unixMillis" => Value::Int(millis),
+            "add" => {
+                let delta = match args.first() {
+                    Some(v) if Self::is_duration(v) => match Self::field(v, "millis") {
+                        Value::Int(d) => d,
+                        _ => 0,
+                    },
+                    _ => return Err(self.err(start, "add 需要 Duration")),
+                };
+                crate::time::datetime_value((millis + delta) as i64, offset as i64)
+            }
+            "until" => {
+                let other = match args.first() {
+                    Some(v) if Self::is_datetime(v) => match Self::field(v, "unixMillis") {
+                        Value::Int(d) => d,
+                        _ => 0,
+                    },
+                    _ => return Err(self.err(start, "until 需要 DateTime")),
+                };
+                crate::time::duration_value((other - millis) as i64)
+            }
+            "inZone" => {
+                let new_offset = match args.first() {
+                    Some(Value::Int(v)) => *v,
+                    _ => return Err(self.err(start, "inZone 需要分钟偏移")),
+                };
+                crate::time::datetime_value(millis as i64, new_offset as i64)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    fn call_duration(
+        &mut self,
+        receiver: &Value,
+        name: &str,
+    ) -> R<Option<Value>> {
+        let millis = match Self::field(receiver, "millis") {
+            Value::Int(v) => v,
+            _ => return Ok(None),
+        };
+        Ok(Some(match name {
+            "toMillis" => Value::Int(millis),
+            "toSeconds" => Value::Float(millis as f64 / 1000.0),
+            "toMinutes" => Value::Float(millis as f64 / 60_000.0),
+            "toHours" => Value::Float(millis as f64 / 3_600_000.0),
+            "toDays" => Value::Float(millis as f64 / 86_400_000.0),
+            "isNegative" => Value::Bool(millis < 0),
+            _ => return Ok(None),
+        }))
+    }
+
     fn call_builtin(
         &mut self,
         receiver: &Value,
@@ -1442,6 +1590,16 @@ impl<'a> Interp<'a> {
         start: usize,
     ) -> R<Option<Value>> {
         let bad = |interp: &Interp, msg: &str| interp.err(start, msg.to_string());
+        if Self::is_datetime(receiver) {
+            if let Some(value) = self.call_datetime(receiver, name, args, start)? {
+                return Ok(Some(value));
+            }
+        }
+        if Self::is_duration(receiver) {
+            if let Some(value) = self.call_duration(receiver, name)? {
+                return Ok(Some(value));
+            }
+        }
         match receiver {
             Value::List(items) => match name {
                 "isEmpty" => Ok(Some(Value::Bool(items.is_empty()))),
@@ -1904,6 +2062,18 @@ mod tests {
     fn division_by_zero_is_runtime_error() {
         let err = run("print(1 / 0)").unwrap_err();
         assert!(err.message.contains("除零"), "{}", err.message);
+    }
+
+    #[test]
+    fn datetime_is_a_record_with_methods() {
+        let src = "let t = Time.fromMillis(0, 0)\nprint(t.year())\nprint(t.toIso())\nprint(t.weekday())\n";
+        assert_eq!(out(src), "1970\n1970-01-01T00:00:00.000+00:00\n4\n");
+    }
+
+    #[test]
+    fn duration_arithmetic() {
+        let src = "let t = Time.fromMillis(0, 0)\nlet later = t.add(Time.duration(\"h\", 2))\nprint(t.until(later).toMinutes())\n";
+        assert_eq!(out(src), "120.0\n");
     }
 
     #[test]

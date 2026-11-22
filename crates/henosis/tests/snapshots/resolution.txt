@@ -36,3 +36,4 @@
 16-regex-json.henosis 1 21
 16-testing.henosis 0 15
 17-metaprogramming.henosis 0 10
+17-time.henosis 4 19

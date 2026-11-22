@@ -1,0 +1,16 @@
+// intent: DateTime 与 Duration（DateTime 是 record）
+// shows: Time.parse / toIso / year / add / until
+let stamp = Time.parse("2026-11-23T01:30:05+08:00")
+switch stamp {
+    Ok(t) => {
+        print(t.toIso())
+        print(t.toDate())
+        print(t.year())
+        print(t.month())
+        let later = t.add(Time.duration("h", 2))
+        print(later.toIso())
+        let gap = t.until(later)
+        print(gap.toMinutes())
+    }
+    Err(e) => print("bad time")
+}
