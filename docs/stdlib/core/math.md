@@ -6,7 +6,7 @@
 
 ## 入口
 
-- `Math` —— 静态命名空间；成员写作 `Math.sum(xs)`，可接入管道：`xs |> Math.sum()`。
+- `Math` —— 静态命名空间；成员写作 `Math.factorial(n)`，可接入管道：`n |> Math.isqrt`。
 - `MathError` —— 继承 `Error`，用 `e.message()` 读取原因。
 - 常量：`Math.PI`、`Math.E`（`Number` 语境，精度见待定）。
 - 判定规则：输入违反定义域是**错误**，返回 `Result<T, MathError>`；没有"空集合"这种情形（聚合已移出）。
