@@ -104,6 +104,139 @@ void hi_check_div(hi_int b) {
     }
 }
 
+/* ---- 字符串列表 ----
+ * 与 hi_ilist 并列的独立类型：元素是 const char*，不做任何强转（见 0023）。
+ * 两套列表是刻意接受的技术债：整数列表已在 15 个用例上稳定，迁移风险高于收益。 */
+typedef struct {
+    hi_int len;
+    const char **items;
+} hi_slist;
+
+void hi_print_slist(hi_slist list) {
+    hi_print_str("[");
+    for (hi_int i = 0; i < list.len; i++) {
+        if (i > 0) hi_print_str(", ");
+        hi_print_str(list.items[i]);
+    }
+    hi_print_str("]");
+}
+
+/* 标量参数版本：Windows x64 上结构体按值传参会变成传指针（见 0019 的 ABI 坑） */
+void hi_print_slist_fields(hi_int len, const char **items) {
+    hi_slist list;
+    list.len = len;
+    list.items = items;
+    hi_print_slist(list);
+}
+
+hi_slist hi_slist_from(hi_int len, const char **items) {
+    hi_slist out;
+    out.len = len;
+    out.items = items;
+    return out;
+}
+
+/* split：按分隔符切分，返回字符串列表。空分隔符按字符切。 */
+hi_slist hi_str_split_fields(const char *text, const char *sep) {
+    hi_int capacity = 8;
+    hi_int count = 0;
+    const char **items = (const char **)malloc(sizeof(const char *) * (size_t)capacity);
+    if (!items) { fputs("内存分配失败\n", stderr); exit(1); }
+    size_t sep_len = strlen(sep);
+    if (sep_len == 0) {
+        size_t len = strlen(text);
+        for (size_t i = 0; i < len; i++) {
+            if (count == capacity) {
+                capacity *= 2;
+                items = (const char **)realloc(items, sizeof(const char *) * (size_t)capacity);
+            }
+            char *piece = (char *)malloc(2);
+            piece[0] = text[i];
+            piece[1] = '\0';
+            items[count++] = piece;
+        }
+        hi_slist out;
+        out.len = count;
+        out.items = items;
+        return out;
+    }
+    const char *cursor = text;
+    const char *next;
+    while ((next = strstr(cursor, sep)) != NULL) {
+        size_t len = (size_t)(next - cursor);
+        char *piece = (char *)malloc(len + 1);
+        memcpy(piece, cursor, len);
+        piece[len] = '\0';
+        if (count == capacity) {
+            capacity *= 2;
+            items = (const char **)realloc(items, sizeof(const char *) * (size_t)capacity);
+        }
+        items[count++] = piece;
+        cursor = next + sep_len;
+    }
+    size_t tail = strlen(cursor);
+    char *piece = (char *)malloc(tail + 1);
+    memcpy(piece, cursor, tail);
+    piece[tail] = '\0';
+    if (count == capacity) {
+        capacity += 1;
+        items = (const char **)realloc(items, sizeof(const char *) * (size_t)capacity);
+    }
+    items[count++] = piece;
+    hi_slist out;
+    out.len = count;
+    out.items = items;
+    return out;
+}
+
+static int hi_cmp_str(const void *a, const void *b) {
+    const char *left = *(const char *const *)a;
+    const char *right = *(const char *const *)b;
+    return strcmp(left, right);
+}
+
+hi_slist hi_slist_sorted_fields(hi_int len, const char **items) {
+    const char **copy = (const char **)malloc(sizeof(const char *) * (size_t)(len > 0 ? len : 1));
+    if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < len; i++) copy[i] = items[i];
+    qsort(copy, (size_t)len, sizeof(const char *), hi_cmp_str);
+    hi_slist out;
+    out.len = len;
+    out.items = copy;
+    return out;
+}
+
+/* join：字符串列表的归并，返回拼接结果。 */
+char *hi_slist_join_fields(hi_int len, const char **items, const char *sep) {
+    char *slot = hi_fmt_begin();
+    for (hi_int i = 0; i < len; i++) {
+        if (i > 0) hi_fmt_str(slot, sep);
+        hi_fmt_str(slot, items[i]);
+    }
+    return slot;
+}
+
+hi_slist hi_slist_clone_fields(hi_int len, const char **items) {
+    const char **copy = (const char **)malloc(sizeof(const char *) * (size_t)(len > 0 ? len : 1));
+    if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < len; i++) {
+        size_t n = strlen(items[i]);
+        char *dup = (char *)malloc(n + 1);
+        memcpy(dup, items[i], n + 1);
+        copy[i] = dup;
+    }
+    hi_slist out;
+    out.len = len;
+    out.items = copy;
+    return out;
+}
+
+/* 字符串列表的元素读取（越界时返回空串，由解释器侧保证不越界） */
+const char *hi_slist_get(hi_slist list, hi_int index) {
+    if (index < 0 || index >= list.len) return "";
+    return list.items[index];
+}
+
 /* ---- 列表（整数元素） ---- */
 typedef struct {
     hi_int len;
@@ -222,45 +355,6 @@ char *hi_str_lower(const char *text) {
     return slot;
 }
 
-hi_ilist hi_str_split(const char *text, const char *sep) {
-    hi_int capacity = 8;
-    hi_int count = 0;
-    hi_int *items = (hi_int *)malloc(sizeof(hi_int) * (size_t)capacity);
-    size_t sep_len = strlen(sep);
-    if (sep_len == 0) {
-        hi_ilist out;
-        out.len = 0;
-        out.items = items;
-        return out;
-    }
-    const char *cursor = text;
-    const char *next;
-    while ((next = strstr(cursor, sep)) != NULL) {
-        size_t len = (size_t)(next - cursor);
-        char *piece = (char *)malloc(len + 1);
-        memcpy(piece, cursor, len);
-        piece[len] = '\0';
-        if (count == capacity) {
-            capacity *= 2;
-            items = (hi_int *)realloc(items, sizeof(hi_int) * (size_t)capacity);
-        }
-        items[count++] = (hi_int)(size_t)piece;
-        cursor = next + sep_len;
-    }
-    size_t len = strlen(cursor);
-    char *piece = (char *)malloc(len + 1);
-    memcpy(piece, cursor, len);
-    piece[len] = '\0';
-    if (count == capacity) {
-        capacity += 1;
-        items = (hi_int *)realloc(items, sizeof(hi_int) * (size_t)capacity);
-    }
-    items[count++] = (hi_int)(size_t)piece;
-    hi_ilist out;
-    out.len = count;
-    out.items = items;
-    return out;
-}
 
 /* ---- 定长空列表 [ ... n ] ----
  * 长度在运行时才确定，因此不能用静态数组，只能分配一段零初始化内存。 */
@@ -347,4 +441,54 @@ hi_int hi_list_fold(hi_int len, hi_int *items, hi_int init, hi_int (*f)(hi_int, 
     hi_int acc = init;
     for (hi_int i = 0; i < len; i++) acc = f(acc, items[i]);
     return acc;
+}
+
+/* 指针版字符串列表操作，供 LLVM 后端使用（见 0023）。 */
+
+const char **hi_str_split_ptr(hi_int len_unused, const char *text, const char *sep, hi_int *out_len) {
+    (void)len_unused;
+    hi_slist list = hi_str_split_fields(text, sep);
+    *out_len = list.len;
+    return list.items;
+}
+
+const char **hi_slist_sorted(hi_int len, const char **items) {
+    hi_slist list = hi_slist_sorted_fields(len, items);
+    return list.items;
+}
+
+const char *hi_slist_join(hi_int len, const char **items, const char *sep) {
+    return hi_slist_join_fields(len, items, sep);
+}
+
+const char **hi_slist_clone(hi_int len, const char **items) {
+    hi_slist list = hi_slist_clone_fields(len, items);
+    return list.items;
+}
+
+/* 指针版整数列表方法，供 LLVM 后端使用。 */
+
+hi_int *hi_list_sorted(hi_int len, hi_int *items) {
+    hi_int *copy = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < len; i++) copy[i] = items[i];
+    qsort(copy, (size_t)len, sizeof(hi_int), hi_cmp_int);
+    return copy;
+}
+
+hi_int hi_list_sum(hi_int len, hi_int *items) {
+    hi_int total = 0;
+    for (hi_int i = 0; i < len; i++) total += items[i];
+    return total;
+}
+
+const char *hi_list_join(hi_int len, hi_int *items, const char *sep) {
+    char *slot = hi_fmt_begin();
+    for (hi_int i = 0; i < len; i++) {
+        if (i > 0) hi_fmt_str(slot, sep);
+        char buffer[32];
+        snprintf(buffer, sizeof buffer, "%lld", (long long)items[i]);
+        hi_fmt_str(slot, buffer);
+    }
+    return slot;
 }

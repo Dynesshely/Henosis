@@ -37,6 +37,8 @@ pub struct Backend<'a> {
     class_vars: std::collections::HashMap<String, String>,
     /// 变量名 → 是整数列表
     lists: HashSet<String>,
+    /// 变量名 → 是字符串列表
+    str_lists: HashSet<String>,
     /// lambda：名字 → (函数名, 形参数)
     lambdas: std::collections::HashMap<String, (String, usize)>,
     /// 已生成的 lambda 函数定义
@@ -73,6 +75,7 @@ pub fn compile(src: &str) -> Result<String, String> {
         class_methods: std::collections::HashMap::new(),
         class_vars: std::collections::HashMap::new(),
         lists: HashSet::new(),
+        str_lists: HashSet::new(),
         lambdas: std::collections::HashMap::new(),
         lambda_defs: Vec::new(),
         arrays: Vec::new(),
@@ -893,6 +896,11 @@ impl<'a> Backend<'a> {
             self.line(format!("{ty} {name} = {value};"));
             return Ok(());
         }
+        if ty == "hi_slist" {
+            self.str_lists.insert(name.clone());
+            self.line(format!("hi_slist {name} = {value};"));
+            return Ok(());
+        }
         if ty == "hi_ilist" {
             self.lists.insert(name.clone());
             self.line(format!("hi_ilist {name} = {value};"));
@@ -932,6 +940,9 @@ impl<'a> Backend<'a> {
                 }
                 if self.lists.contains(&name) {
                     return "hi_ilist".to_string();
+                }
+                if self.str_lists.contains(&name) {
+                    return "hi_slist".to_string();
                 }
                 if self.floats.contains(&name) {
                     "hi_float".to_string()
@@ -987,7 +998,18 @@ impl<'a> Backend<'a> {
                         .unwrap_or_else(|| "hi_int".to_string())
                 }
             }
-            NodeKind::List | NodeKind::ListFill => "hi_ilist".to_string(),
+            NodeKind::List | NodeKind::ListFill => {
+                let all_strings = !node.children.is_empty()
+                    && node
+                        .children
+                        .iter()
+                        .all(|child| self.expr_ctype(child) == "const char*");
+                if all_strings {
+                    "hi_slist".to_string()
+                } else {
+                    "hi_ilist".to_string()
+                }
+            }
             NodeKind::Member => {
                 let label = node.text.clone().unwrap_or_default();
                 let field = label.trim_start_matches("?.").trim_start_matches('.');
@@ -1018,7 +1040,14 @@ impl<'a> Backend<'a> {
                             .trim_start_matches('.')
                             .to_string();
                         match builtin.as_str() {
+                            "split" => return "hi_slist".to_string(),
                             "sorted" | "clone" | "map" | "filter" => {
+                                // sorted / clone 保持元素类型
+                                if let Some(receiver) = callee.children.first() {
+                                    if self.expr_ctype(receiver) == "hi_slist" {
+                                        return "hi_slist".to_string();
+                                    }
+                                }
                                 return "hi_ilist".to_string()
                             }
                             "join" | "to" => return "const char*".to_string(),
@@ -1364,7 +1393,9 @@ impl<'a> Backend<'a> {
                     .first()
                     .ok_or_else(|| "成员访问缺少接收者".to_string())?;
                 let base = self.emit_expr(inner)?;
-                if field == "length" && self.expr_ctype(inner) == "hi_ilist" {
+                if field == "length"
+                    && matches!(self.expr_ctype(inner).as_str(), "hi_ilist" | "hi_slist")
+                {
                     return Ok(format!("{base}.len"));
                 }
                 Ok(format!("{base}.{field}"))
@@ -1390,6 +1421,25 @@ impl<'a> Backend<'a> {
                 return Ok(format!("(hi_ilist){{ {length}, hi_list_zeroed({length}) }}"));
             }
             NodeKind::List => {
+                let all_strings = !node.children.is_empty()
+                    && node
+                        .children
+                        .iter()
+                        .all(|child| self.expr_ctype(child) == "const char*");
+                if all_strings {
+                    let mut items = Vec::new();
+                    for child in &node.children {
+                        items.push(self.emit_expr(child)?);
+                    }
+                    let name = format!("hi_sarr_{}", self.arrays.len());
+                    let rendered: Vec<String> =
+                        items.iter().map(|v| format!("{v}")).collect();
+                    self.arrays.push((name.clone(), rendered));
+                    return Ok(format!(
+                        "hi_slist_from({}, {name})",
+                        items.len()
+                    ));
+                }
                 let mut items = Vec::new();
                 for child in &node.children {
                     items.push(self.emit_expr(child)?);
@@ -1829,11 +1879,31 @@ impl<'a> Backend<'a> {
                 };
                 return Ok(rendered);
             }
+            if receiver_ty == "hi_slist" {
+                let value = self.emit_expr(receiver)?;
+                let rendered = match method {
+                    "sorted" => format!("hi_slist_sorted_fields({value}.len, {value}.items)"),
+                    "clone" => format!("hi_slist_clone_fields({value}.len, {value}.items)"),
+                    "join" => format!(
+                        "hi_slist_join_fields({value}.len, {value}.items, {})",
+                        args.first().cloned().unwrap_or_else(|| "\", \"".to_string())
+                    ),
+                    other => return Err(format!("C 后端不支持的字符串列表方法 {other}")),
+                };
+                return Ok(rendered);
+            }
             if receiver_ty == "const char*" {
-                // split 产生的是字符串列表，而当前 hi_ilist 只承载整数
-                return Err(format!(
-                    "C 后端暂不支持字符串方法 {method}（字符串列表需要独立的列表类型）"
-                ));
+                let value = self.emit_expr(receiver)?;
+                let rendered = match method {
+                    "split" => format!(
+                        "hi_str_split_fields({value}, {})",
+                        args.first().cloned().unwrap_or_else(|| "\"\"".to_string())
+                    ),
+                    other => {
+                        return Err(format!("C 后端暂不支持字符串方法 {other}"))
+                    }
+                };
+                return Ok(rendered);
             }
             let Some(class) = self.class_vars.get(&base).cloned() else {
                 // 不是类实例：按 Type.member 交给静态方法处理
@@ -2004,6 +2074,7 @@ impl<'a> Backend<'a> {
             "const char*" => "hi_print_str",
             "int" => "hi_print_bool",
             "hi_ilist" => "hi_print_ilist",
+            "hi_slist" => "hi_print_slist",
             "hi_result" => "hi_print_result",
             _ => "hi_print_int",
         }

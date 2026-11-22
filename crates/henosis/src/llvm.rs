@@ -34,6 +34,8 @@ pub struct Llvm<'a> {
     records: HashMap<String, Vec<(String, String)>>,
     record_vars: HashMap<String, String>,
     lists: HashSet<String>,
+    /// 变量名 → 是字符串列表
+    str_lists: HashSet<String>,
     arrays: Vec<(String, Vec<String>)>,
     /// 当前函数的返回类型
     ret_ty: String,
@@ -82,6 +84,7 @@ pub fn compile(src: &str) -> Result<String, String> {
         records: HashMap::new(),
         record_vars: HashMap::new(),
         lists: HashSet::new(),
+        str_lists: HashSet::new(),
         arrays: Vec::new(),
         ret_ty: "void".to_string(),
         classes: HashMap::new(),
@@ -353,6 +356,14 @@ impl<'a> Llvm<'a> {
         out.push_str(LLVM_TYPES_PRELUDE);
         out.push('\n');
         out.push_str("%hi_ilist = type { i64, i64* }\n");
+        out.push_str("%hi_slist = type { i64, i8** }\n");
+        out.push_str("declare void @hi_print_slist_fields(i64, i8**)\n");
+        out.push_str("declare i8** @hi_str_split_ptr(i64, i8*, i8*, i64*)\n");
+        out.push_str("declare i8** @hi_slist_sorted(i64, i8**)\n");
+        out.push_str("declare i8* @hi_slist_join(i64, i8**, i8*)\n");
+        out.push_str("declare i8** @hi_slist_clone(i64, i8**)\n");
+        out.push_str("declare i8* @hi_str_upper(i8*)\n");
+        out.push_str("declare i8* @hi_str_lower(i8*)\n");
         out.push_str("declare void @hi_print_ilist(i64, i64*)\n");
         for name in &class_names {
             let fields = &self.classes[name];
@@ -375,15 +386,23 @@ impl<'a> Llvm<'a> {
         }
         for (name, values) in &self.arrays {
             let count = values.len();
-            let elements: Vec<String> = values
-                .iter()
-                .map(|v| format!("i64 {v}"))
-                .collect();
-            let _ = writeln!(
-                out,
-                "{name} = private global [{count} x i64] [{}]",
-                elements.join(", ")
-            );
+            // 字符串数组的元素已经是 "i8* @.str.N" 形式，整数数组是纯数字
+            let is_str = values.iter().any(|v| v.starts_with("i8*"));
+            if is_str {
+                let _ = writeln!(
+                    out,
+                    "{name} = private global [{count} x i8*] [{}]",
+                    values.join(", ")
+                );
+            } else {
+                let elements: Vec<String> =
+                    values.iter().map(|v| format!("i64 {v}")).collect();
+                let _ = writeln!(
+                    out,
+                    "{name} = private global [{count} x i64] [{}]",
+                    elements.join(", ")
+                );
+            }
         }
         let _ = &self.variants;
         out.push('\n');
@@ -395,6 +414,9 @@ impl<'a> Llvm<'a> {
         out.push_str("declare i64* @hi_list_zeroed(i64);\n");
         out.push_str("declare i64* @hi_list_clone(i64, i64*);\n");
         out.push_str("declare i64* @hi_list_map(i64, i64*, i64 (i64)*, i64*);\n");
+        out.push_str("declare i64* @hi_list_sorted(i64, i64*);\n");
+        out.push_str("declare i64 @hi_list_sum(i64, i64*);\n");
+        out.push_str("declare i8* @hi_list_join(i64, i64*, i8*);\n");
         out.push_str("declare i64* @hi_list_filter(i64, i64*, i64 (i64)*, i64*);\n");
         out.push_str("declare i64 @hi_list_fold_fields(i64, i64*, i64, i64 (i64, i64)*);\n");
         out.push_str("declare void @hi_print_ilist_fields(i64, i64*);\n");
@@ -640,6 +662,78 @@ impl<'a> Llvm<'a> {
     }
 
     /// 把非捕获 lambda 编译成全局函数，返回函数名（见 0023）。
+    /// 列表字面量的元素是否全是字符串（决定用 hi_slist 还是 hi_ilist）。
+    /// 轻量类型探测：只看名字与字面量，不做代码生成。
+    fn expr_type_of(&self, node: &Node) -> String {
+        match node.kind {
+            NodeKind::Literal => {
+                let text = node.text.clone().unwrap_or_default();
+                if text.starts_with('"') || text.starts_with('\u{1}') {
+                    "i8*".to_string()
+                } else if text.contains('.') {
+                    "double".to_string()
+                } else {
+                    "i64".to_string()
+                }
+            }
+            NodeKind::Name => {
+                let name = node.text.clone().unwrap_or_default();
+                if self.str_vars.contains(&name) {
+                    "i8*".to_string()
+                } else if self.float_vars.contains(&name) {
+                    "double".to_string()
+                } else if self.lists.contains(&name) {
+                    "%hi_ilist".to_string()
+                } else if self.str_lists.contains(&name) {
+                    "%hi_slist".to_string()
+                } else {
+                    "i64".to_string()
+                }
+            }
+            NodeKind::Call => {
+                // 方法调用的结果类型：链式调用要靠它继续分派
+                let Some(callee) = node.children.first() else {
+                    return "i64".to_string();
+                };
+                if callee.kind != NodeKind::Member {
+                    return "i64".to_string();
+                }
+                let method = callee
+                    .text
+                    .clone()
+                    .unwrap_or_default()
+                    .trim_start_matches("?.")
+                    .trim_start_matches('.')
+                    .to_string();
+                let receiver_ty = callee
+                    .children
+                    .first()
+                    .map(|r| self.expr_type_of(r))
+                    .unwrap_or_else(|| "i64".to_string());
+                match (receiver_ty.as_str(), method.as_str()) {
+                    ("i8*", "split") => "%hi_slist".to_string(),
+                    ("%hi_slist", "sorted") | ("%hi_slist", "clone") => "%hi_slist".to_string(),
+                    ("%hi_slist", "join") => "i8*".to_string(),
+                    ("%hi_ilist", "sorted") | ("%hi_ilist", "clone") => "%hi_ilist".to_string(),
+                    ("%hi_ilist", "map") | ("%hi_ilist", "filter") => "%hi_ilist".to_string(),
+                    ("%hi_ilist", "join") => "i8*".to_string(),
+                    ("%hi_ilist", "sum") | ("%hi_ilist", "fold") => "i64".to_string(),
+                    ("%hi_ilist", "length") => "i64".to_string(),
+                    _ => "i64".to_string(),
+                }
+            }
+            _ => "i64".to_string(),
+        }
+    }
+
+    fn children_are_all_strings(&self, node: &Node) -> bool {
+        node.children.iter().all(|child| {
+            let text = child.text.clone().unwrap_or_default();
+            child.kind == NodeKind::Literal
+                && (text.starts_with('"') || text.starts_with('\u{1}'))
+        })
+    }
+
     fn emit_lambda(&mut self, node: &Node) -> Result<String, String> {
         let params: Vec<&Node> = node
             .children
@@ -1139,6 +1233,14 @@ impl<'a> Llvm<'a> {
             self.class_vars.insert(name.clone(), class_name);
             return Ok(());
         }
+        if ty == "%hi_slist" {
+            let slot = format!("%{name}.slot");
+            self.line(format!("{slot} = alloca %hi_slist"));
+            self.line(format!("store %hi_slist {value}, %hi_slist* {slot}"));
+            self.slots.insert(name.clone(), slot);
+            self.str_lists.insert(name);
+            return Ok(());
+        }
         if ty == "%hi_ilist" {
             let slot = format!("%{name}.slot");
             self.line(format!("{slot} = alloca %hi_ilist"));
@@ -1556,6 +1658,8 @@ impl<'a> Llvm<'a> {
                     "double"
                 } else if self.lists.contains(&name) {
                     "%hi_ilist"
+                } else if self.str_lists.contains(&name) {
+                    "%hi_slist"
                 } else {
                     "i64"
                 };
@@ -1624,6 +1728,49 @@ impl<'a> Llvm<'a> {
                     "{complete} = insertvalue %hi_ilist {with_len}, i64* {items}, 1"
                 ));
                 Ok((complete, "%hi_ilist".to_string()))
+            }
+            NodeKind::List
+                if !node.children.is_empty()
+                    && self
+                        .children_are_all_strings(node) =>
+            {
+                // 全局初始化器必须是常量：这里直接用字符串常量名，不走寄存器
+                let mut pointers: Vec<String> = Vec::new();
+                for child in &node.children {
+                    let text = child.text.clone().unwrap_or_default();
+                    let raw = text.strip_prefix('\u{1}').map(|s| s.to_string()).or_else(|| {
+                        text.strip_prefix('"')
+                            .and_then(|t| t.strip_suffix('"'))
+                            .map(|t| unescape_henosis(t))
+                    });
+                    let Some(raw) = raw else {
+                        let (value, _) = self.emit_expr(child)?;
+                        pointers.push(value);
+                        continue;
+                    };
+                    let (name, _len) = self.string_constant(&raw);
+                    pointers.push(name);
+                }
+                let count = pointers.len();
+                let array_name = format!("@.sarr.{}", self.arrays.len());
+                self.arrays.push((
+                    array_name.clone(),
+                    pointers
+                        .iter()
+                        .map(|p| format!("i8* {p}"))
+                        .collect(),
+                ));
+                let pointer = self.fresh();
+                self.line(format!(
+                    "{pointer} = getelementptr inbounds [{count} x i8*], [{count} x i8*]* {array_name}, i64 0, i64 0"
+                ));
+                let with_len = self.fresh();
+                self.line(format!("{with_len} = insertvalue %hi_slist undef, i64 {count}, 0"));
+                let complete = self.fresh();
+                self.line(format!(
+                    "{complete} = insertvalue %hi_slist {with_len}, i8** {pointer}, 1"
+                ));
+                return Ok((complete, "%hi_slist".to_string()));
             }
             NodeKind::List => {
                 let mut values = Vec::new();
@@ -1742,6 +1889,20 @@ impl<'a> Llvm<'a> {
             .ok_or_else(|| "成员访问缺少接收者".to_string())?;
         if field == "length" && inner.kind == NodeKind::Name {
             let base = inner.text.clone().unwrap_or_default();
+            if self.str_lists.contains(&base) {
+                let slot = self
+                    .slots
+                    .get(&base)
+                    .cloned()
+                    .ok_or_else(|| format!("LLVM 后端未知变量 {base}"))?;
+                let pointer = self.fresh();
+                self.line(format!(
+                    "{pointer} = getelementptr %hi_slist, %hi_slist* {slot}, i32 0, i32 0"
+                ));
+                let value = self.fresh();
+                self.line(format!("{value} = load i64, i64* {pointer}"));
+                return Ok((value, "i64".to_string()));
+            }
             if self.lists.contains(&base) {
                 let slot = self
                     .slots
@@ -2131,6 +2292,265 @@ impl<'a> Llvm<'a> {
             .children
             .first()
             .ok_or_else(|| "调用缺少被调者".to_string())?;
+        // 字符串方法 to(.upper / .lower)：接收者可以是任意字符串表达式
+        if callee.kind == NodeKind::Member {
+            let method = callee
+                .text
+                .clone()
+                .unwrap_or_default()
+                .trim_start_matches("?.")
+                .trim_start_matches('.')
+                .to_string();
+            if method == "to" {
+                let Some(receiver_node) = callee.children.first() else {
+                    return Err("to 缺少接收者".to_string());
+                };
+                let (value, ty) = self.emit_expr(receiver_node)?;
+                if ty != "i8*" {
+                    return Err("to 需要字符串接收者".to_string());
+                }
+                let label = node
+                    .children
+                    .iter()
+                    .skip(1)
+                    .filter(|c| c.kind == NodeKind::Param)
+                    .filter_map(|p| p.children.first())
+                    .filter_map(|e| e.text.clone())
+                    .next()
+                    .unwrap_or_default();
+                let label = label.trim_start_matches('.').trim_start_matches('?').to_string();
+                let fname = match label.as_str() {
+                    "upper" => "hi_str_upper",
+                    "lower" => "hi_str_lower",
+                    other => return Err(format!("LLVM 后端不支持的 to(.{other})")),
+                };
+                let out = self.fresh();
+                self.line(format!("{out} = call i8* @{fname}(i8* {value})"));
+                return Ok((out, "i8*".to_string()));
+            }
+        }
+        // 字符串列表方法与 split（见 0023）
+        if callee.kind == NodeKind::Member {
+            let method = callee
+                .text
+                .clone()
+                .unwrap_or_default()
+                .trim_start_matches("?.")
+                .trim_start_matches('.')
+                .to_string();
+            let receiver_ty = callee
+                .children
+                .first()
+                .map(|r| self.expr_type_of(r))
+                .unwrap_or_else(|| "i64".to_string());
+            if receiver_ty == "i8*" && method == "split" {
+                let (text, _) = self.emit_expr(
+                    callee.children.first().unwrap(),
+                )?;
+                let sep = node
+                    .children
+                    .iter()
+                    .skip(1)
+                    .filter(|c| c.kind == NodeKind::Param)
+                    .filter_map(|p| p.children.first())
+                    .next()
+                    .ok_or_else(|| "split 需要分隔符".to_string())?;
+                let (sep_value, _) = self.emit_expr(sep)?;
+                let out_len = self.fresh();
+                self.line(format!("{out_len} = alloca i64"));
+                let items = self.fresh();
+                self.line(format!(
+                    "{items} = call i8** @hi_str_split_ptr(i64 0, i8* {text}, i8* {sep_value}, i64* {out_len})"
+                ));
+                let real_len = self.fresh();
+                self.line(format!("{real_len} = load i64, i64* {out_len}"));
+                let with_len = self.fresh();
+                self.line(format!("{with_len} = insertvalue %hi_slist undef, i64 {real_len}, 0"));
+                let complete = self.fresh();
+                self.line(format!(
+                    "{complete} = insertvalue %hi_slist {with_len}, i8** {items}, 1"
+                ));
+                return Ok((complete, "%hi_slist".to_string()));
+            }
+            if receiver_ty == "%hi_ilist" && matches!(method.as_str(), "sorted" | "join" | "sum")
+            {
+                let receiver_node = callee
+                    .children
+                    .first()
+                    .ok_or_else(|| "列表方法缺少接收者".to_string())?;
+                let slot = match receiver_node.text.clone().filter(|_| {
+                    receiver_node.kind == NodeKind::Name
+                        && self
+                            .slots
+                            .contains_key(&receiver_node.text.clone().unwrap_or_default())
+                }) {
+                    Some(base) => self.slots.get(&base).cloned().unwrap(),
+                    None => {
+                        let (value, value_ty) = self.emit_expr(receiver_node)?;
+                        if value_ty != "%hi_ilist" {
+                            return Err("列表方法需要 hi_ilist 接收者".to_string());
+                        }
+                        let temp = self.fresh();
+                        self.line(format!("{temp} = alloca %hi_ilist"));
+                        self.line(format!("store %hi_ilist {value}, %hi_ilist* {temp}"));
+                        temp
+                    }
+                };
+                let len_ptr = self.fresh();
+                self.line(format!(
+                    "{len_ptr} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 0"
+                ));
+                let len_value = self.fresh();
+                self.line(format!("{len_value} = load i64, i64* {len_ptr}"));
+                let items_ptr = self.fresh();
+                self.line(format!(
+                    "{items_ptr} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 1"
+                ));
+                let items = self.fresh();
+                self.line(format!("{items} = load i64*, i64** {items_ptr}"));
+                match method.as_str() {
+                    "sum" => {
+                        let out = self.fresh();
+                        self.line(format!(
+                            "{out} = call i64 @hi_list_sum(i64 {len_value}, i64* {items})"
+                        ));
+                        return Ok((out, "i64".to_string()));
+                    }
+                    "join" => {
+                        let sep = node
+                            .children
+                            .iter()
+                            .skip(1)
+                            .filter(|c| c.kind == NodeKind::Param)
+                            .filter_map(|p| p.children.first())
+                            .next();
+                        let sep_value = match sep {
+                            Some(expr) => self.emit_expr(expr)?.0,
+                            None => {
+                                let (name, len) = self.string_constant(", ");
+                                let ptr = self.fresh();
+                                self.line(format!(
+                                    "{ptr} = getelementptr inbounds [{len} x i8], [{len} x i8]* {name}, i64 0, i64 0"
+                                ));
+                                ptr
+                            }
+                        };
+                        let out = self.fresh();
+                        self.line(format!(
+                            "{out} = call i8* @hi_list_join(i64 {len_value}, i64* {items}, i8* {sep_value})"
+                        ));
+                        return Ok((out, "i8*".to_string()));
+                    }
+                    _ => {
+                        let copied = self.fresh();
+                        self.line(format!(
+                            "{copied} = call i64* @hi_list_sorted(i64 {len_value}, i64* {items})"
+                        ));
+                        let with_len = self.fresh();
+                        self.line(format!(
+                            "{with_len} = insertvalue %hi_ilist undef, i64 {len_value}, 0"
+                        ));
+                        let complete = self.fresh();
+                        self.line(format!(
+                            "{complete} = insertvalue %hi_ilist {with_len}, i64* {copied}, 1"
+                        ));
+                        return Ok((complete, "%hi_ilist".to_string()));
+                    }
+                }
+            }
+            if receiver_ty == "%hi_slist" && matches!(method.as_str(), "sorted" | "join" | "clone")
+            {
+                // 接收者可能是表达式（链式调用）：不是变量就先落栈
+                let Some(receiver_node) = callee.children.first() else {
+                    return Err("字符串列表方法缺少接收者".to_string());
+                };
+                let slot = match receiver_node.text.clone().filter(|_| {
+                    receiver_node.kind == NodeKind::Name
+                        && self.slots.contains_key(&receiver_node.text.clone().unwrap_or_default())
+                }) {
+                    Some(base) => self.slots.get(&base).cloned().unwrap(),
+                    None => {
+                        let (value, value_ty) = self.emit_expr(receiver_node)?;
+                        if value_ty != "%hi_slist" {
+                            return Err("字符串列表方法需要 hi_slist 接收者".to_string());
+                        }
+                        let temp = self.fresh();
+                        self.line(format!("{temp} = alloca %hi_slist"));
+                        self.line(format!("store %hi_slist {value}, %hi_slist* {temp}"));
+                        temp
+                    }
+                };
+                let len_ptr = self.fresh();
+                self.line(format!(
+                    "{len_ptr} = getelementptr %hi_slist, %hi_slist* {slot}, i32 0, i32 0"
+                ));
+                let len_value = self.fresh();
+                self.line(format!("{len_value} = load i64, i64* {len_ptr}"));
+                let items_ptr = self.fresh();
+                self.line(format!(
+                    "{items_ptr} = getelementptr %hi_slist, %hi_slist* {slot}, i32 0, i32 1"
+                ));
+                let items = self.fresh();
+                self.line(format!("{items} = load i8**, i8*** {items_ptr}"));
+                match method.as_str() {
+                    "join" => {
+                        let sep = node
+                            .children
+                            .iter()
+                            .skip(1)
+                            .filter(|c| c.kind == NodeKind::Param)
+                            .filter_map(|p| p.children.first())
+                            .next();
+                        let sep_value = match sep {
+                            Some(expr) => self.emit_expr(expr)?.0,
+                            None => {
+                                let (name, len) = self.string_constant(", ");
+                                let ptr = self.fresh();
+                                self.line(format!(
+                                    "{ptr} = getelementptr inbounds [{len} x i8], [{len} x i8]* {name}, i64 0, i64 0"
+                                ));
+                                ptr
+                            }
+                        };
+                        let out = self.fresh();
+                        self.line(format!(
+                            "{out} = call i8* @hi_slist_join(i64 {len_value}, i8** {items}, i8* {sep_value})"
+                        ));
+                        return Ok((out, "i8*".to_string()));
+                    }
+                    "sorted" => {
+                        let copied = self.fresh();
+                        self.line(format!(
+                            "{copied} = call i8** @hi_slist_sorted(i64 {len_value}, i8** {items})"
+                        ));
+                        let with_len = self.fresh();
+                        self.line(format!(
+                            "{with_len} = insertvalue %hi_slist undef, i64 {len_value}, 0"
+                        ));
+                        let complete = self.fresh();
+                        self.line(format!(
+                            "{complete} = insertvalue %hi_slist {with_len}, i8** {copied}, 1"
+                        ));
+                        return Ok((complete, "%hi_slist".to_string()));
+                    }
+                    _ => {
+                        let copied = self.fresh();
+                        self.line(format!(
+                            "{copied} = call i8** @hi_slist_clone(i64 {len_value}, i8** {items})"
+                        ));
+                        let with_len = self.fresh();
+                        self.line(format!(
+                            "{with_len} = insertvalue %hi_slist undef, i64 {len_value}, 0"
+                        ));
+                        let complete = self.fresh();
+                        self.line(format!(
+                            "{complete} = insertvalue %hi_slist {with_len}, i8** {copied}, 1"
+                        ));
+                        return Ok((complete, "%hi_slist".to_string()));
+                    }
+                }
+            }
+        }
         // 列表高阶方法：map / filter / fold（lambda 是函数指针，见 0023）
         if callee.kind == NodeKind::Member {
             let method = callee
@@ -2578,6 +2998,27 @@ impl<'a> Llvm<'a> {
                     self.line(format!(
                         "call void @hi_print_result_fields({})",
                         parts.join(", ")
+                    ));
+                    continue;
+                }
+                if ty == "%hi_slist" {
+                    let slot = self.fresh();
+                    self.line(format!("{slot} = alloca %hi_slist"));
+                    self.line(format!("store %hi_slist {value}, %hi_slist* {slot}"));
+                    let len_ptr = self.fresh();
+                    self.line(format!(
+                        "{len_ptr} = getelementptr %hi_slist, %hi_slist* {slot}, i32 0, i32 0"
+                    ));
+                    let len_value = self.fresh();
+                    self.line(format!("{len_value} = load i64, i64* {len_ptr}"));
+                    let items_ptr = self.fresh();
+                    self.line(format!(
+                        "{items_ptr} = getelementptr %hi_slist, %hi_slist* {slot}, i32 0, i32 1"
+                    ));
+                    let items = self.fresh();
+                    self.line(format!("{items} = load i8**, i8*** {items_ptr}"));
+                    self.line(format!(
+                        "call void @hi_print_slist_fields(i64 {len_value}, i8** {items})"
                     ));
                     continue;
                 }
