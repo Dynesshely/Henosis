@@ -917,6 +917,14 @@ impl<'a> Backend<'a> {
             }
             NodeKind::Binary => {
                 let text = node.text.clone().unwrap_or_default();
+                // 赋值表达式的值就是右值，类型取右值
+                if matches!(text.as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=") {
+                    return node
+                        .children
+                        .get(1)
+                        .map(|c| self.expr_ctype(c))
+                        .unwrap_or_else(|| "hi_int".to_string());
+                }
                 if matches!(text.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=" | "and" | "or" | "is" | "is not") {
                     return "int".to_string();
                 }
