@@ -4,47 +4,113 @@ import {
   DEFAULT_TIMEOUT_MS,
   applyEol,
   formatText,
+  resolveExecutable,
   type FormatFailure,
   type FormatResult,
 } from './format';
-
-/** 语言 id，与 package.json 的 contributes.languages 一致。 */
-const LANGUAGE_ID = 'henosis';
+import {
+  LANGUAGE_ID,
+  OUTPUT_CHANNEL_NAME,
+  SETTING_EXECUTABLE,
+  SETTING_FORMAT_REINDENT,
+  SETTING_LSP_ENABLED,
+  SETTING_LSP_TRACE,
+  HenosisLanguageClient,
+  readEnabledSetting,
+  readTraceSetting,
+} from './client';
 
 const COMMAND_FORMAT_FILE = 'henosis.formatFile';
-const SETTING_EXECUTABLE = 'henosis.executable';
+const COMMAND_SHOW_LOG = 'henosis.showLanguageServerLog';
 
 interface HenosisSettings {
   readonly executable: string;
   readonly workspaceRoot: string | undefined;
+  readonly reindent: boolean;
 }
 
 /** “找不到可执行文件”只提示一次，避免每次保存都弹窗。 */
 let missingExecutableNotified = false;
 
-/** 同一文档的进行中格式化调用，用于去重（并发触发时复用同一次 spawn）。 */
+/** 同一文档的进行中 CLI 格式化调用，用于去重（并发触发时复用同一次 spawn）。 */
 const inFlightFormats = new Map<string, Promise<FormatResult>>();
 
-export function activate(context: vscode.ExtensionContext): void {
-  const provider = new HenosisFormattingEditProvider();
+/** 语言服务器客户端；undefined 表示尚未激活。 */
+let languageClient: HenosisLanguageClient | undefined;
 
+/** 当前生效的 CLI provider 注册句柄；LSP 可用时置空，避免两条格式化路径打架。 */
+let cliFormattingRegistration: vscode.Disposable | undefined;
+
+export function activate(context: vscode.ExtensionContext): void {
+  const output = vscode.window.createOutputChannel(OUTPUT_CHANNEL_NAME);
+  context.subscriptions.push(output);
+
+  const client = new HenosisLanguageClient(output, readTraceSetting());
+  languageClient = client;
+
+  // LSP 可用性变化时切换格式化归属：可用则交给服务端，不可用则退回 CLI。
   context.subscriptions.push(
+    client.onDidChangeAvailability((available) => applyFormattingOwner(available)),
     vscode.commands.registerCommand(COMMAND_FORMAT_FILE, () => formatActiveDocument()),
-    // 让 Shift+Alt+F（以及 editor.formatOnSave）走同一条 CLI 路径。
-    vscode.languages.registerDocumentFormattingEditProvider({ language: LANGUAGE_ID }, provider),
+    vscode.commands.registerCommand(COMMAND_SHOW_LOG, () => client.showOutput()),
     vscode.workspace.onWillSaveTextDocument(handleWillSave),
-    vscode.workspace.onDidChangeConfiguration((event) => {
-      if (event.affectsConfiguration(SETTING_EXECUTABLE)) {
-        // 用户改完路径后允许再次提示。
-        missingExecutableNotified = false;
-      }
-    }),
+    vscode.workspace.onDidChangeConfiguration(handleConfigurationChange),
+    client,
   );
+
+  // 先按 CLI 注册 provider（阶段一行为），LSP 就绪后自动让位给服务端。
+  setCliFormattingOwner(true);
+
+  const settings = readSettings();
+  if (!readEnabledSetting()) {
+    output.appendLine('[client] henosis.lsp.enabled = false，不启动语言服务器（阶段一行为）。');
+    return;
+  }
+  void client.start({
+    executable: resolveExecutable(settings.executable, settings.workspaceRoot),
+    workspaceRoot: settings.workspaceRoot,
+    reindent: settings.reindent,
+  });
 }
 
 export function deactivate(): void {
   inFlightFormats.clear();
+  setCliFormattingOwner(false);
+  languageClient = undefined;
 }
+
+function isLspAvailable(): boolean {
+  return languageClient !== undefined && languageClient.isAvailable();
+}
+
+/**
+ * LSP 可用 = 服务端 textDocument/formatting 负责格式化（默认与 CLI `format --stdin` 同语义，
+ * `henosis.format.reindent` 开启后与 `--reindent` 同语义）。
+ * 因此这时不注册 CLI 的 DocumentFormattingEditProvider，避免一次格式化跑两遍。
+ */
+function applyFormattingOwner(lspAvailable: boolean): void {
+  setCliFormattingOwner(!lspAvailable);
+}
+
+function setCliFormattingOwner(enabled: boolean): void {
+  if (enabled === (cliFormattingRegistration !== undefined)) {
+    return;
+  }
+  if (enabled) {
+    cliProvider ??= new HenosisFormattingEditProvider();
+    cliFormattingRegistration = vscode.languages.registerDocumentFormattingEditProvider(
+      { language: LANGUAGE_ID },
+      cliProvider,
+    );
+    return;
+  }
+  const registration = cliFormattingRegistration;
+  cliFormattingRegistration = undefined;
+  registration?.dispose();
+}
+
+/** CLI 格式化 provider 实例（重注册时复用；懒创建，避免类声明前引用）。 */
+let cliProvider: HenosisFormattingEditProvider | undefined;
 
 class HenosisFormattingEditProvider implements vscode.DocumentFormattingEditProvider {
   public async provideDocumentFormattingEdits(
@@ -68,7 +134,11 @@ class HenosisFormattingEditProvider implements vscode.DocumentFormattingEditProv
   }
 }
 
-/** `Henosis: Format File` 命令：整篇替换活动编辑器内容。 */
+/**
+ * Henosis: Format File 命令：整篇替换活动编辑器内容。
+ * LSP 可用时通过 vscode.executeFormatDocumentProvider 让服务端算编辑；
+ * 否则走 CLI（阶段一行为）。
+ */
 async function formatActiveDocument(): Promise<void> {
   const editor = vscode.window.activeTextEditor;
   if (editor === undefined) {
@@ -86,6 +156,11 @@ async function formatActiveDocument(): Promise<void> {
     return;
   }
 
+  if (isLspAvailable()) {
+    await formatWithLanguageServer(document);
+    return;
+  }
+
   const result = await runFormat(document);
   if (!result.ok) {
     reportFailure(result);
@@ -95,25 +170,80 @@ async function formatActiveDocument(): Promise<void> {
     return;
   }
 
-  const edits = buildEdits(document, result.text);
+  applyEditsIfNeeded(document, buildEdits(document, result.text));
+}
+
+/**
+ * 让 VS Code 去问当前注册的格式化 provider（LSP 可用时就是服务端）并应用结果。
+ * 服务端不可用 / 请求失败时保留原文并提示，绝不半途改文档。
+ */
+async function formatWithLanguageServer(document: vscode.TextDocument): Promise<void> {
+  const versionAtStart = document.version;
+  const edits = await requestServerFormattingEdits(document, currentFormattingOptions());
+  if (edits === undefined) {
+    void vscode.window.showErrorMessage(
+      'Henosis：语言服务器没有返回格式化结果，已保留原文。详细日志见输出通道 ' + OUTPUT_CHANNEL_NAME + '。',
+    );
+    return;
+  }
+  if (document.isClosed || document.version !== versionAtStart) {
+    return;
+  }
+  applyEditsIfNeeded(document, edits);
+}
+
+/**
+ * 向格式化 provider 请求整篇编辑。
+ * 返回 undefined 表示请求失败（provider 不存在 / 抛错 / 返回值不是数组）。
+ */
+async function requestServerFormattingEdits(
+  document: vscode.TextDocument,
+  options: vscode.FormattingOptions,
+): Promise<vscode.TextEdit[] | undefined> {
+  try {
+    const result: unknown = await vscode.commands.executeCommand(
+      'vscode.executeFormatDocumentProvider',
+      document.uri,
+      options,
+    );
+    return Array.isArray(result) ? (result as vscode.TextEdit[]) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function currentFormattingOptions(): vscode.FormattingOptions {
+  const editor = vscode.window.activeTextEditor;
+  if (editor === undefined) {
+    return { tabSize: 4, insertSpaces: true };
+  }
+  const tabSize = Number(editor.options.tabSize);
+  return {
+    tabSize: Number.isFinite(tabSize) && tabSize > 0 ? tabSize : 4,
+    insertSpaces: editor.options.insertSpaces !== false,
+  };
+}
+
+/** 应用编辑；没有变化时给一条状态栏提示。 */
+function applyEditsIfNeeded(document: vscode.TextDocument, edits: vscode.TextEdit[]): void {
   if (edits.length === 0) {
     vscode.window.setStatusBarMessage('Henosis：文档已是格式化状态', 3_000);
     return;
   }
-
   const workspaceEdit = new vscode.WorkspaceEdit();
   workspaceEdit.set(document.uri, edits);
-  const applied = await vscode.workspace.applyEdit(workspaceEdit);
-  if (!applied) {
-    void vscode.window.showErrorMessage(
-      'Henosis：无法应用格式化结果，文档可能已被其他操作修改，已保留原文。',
-    );
-    return;
-  }
-  vscode.window.setStatusBarMessage('Henosis：已格式化', 3_000);
+  void vscode.workspace.applyEdit(workspaceEdit).then((applied) => {
+    if (!applied) {
+      void vscode.window.showErrorMessage(
+        'Henosis：无法应用格式化结果，文档可能已被其他操作修改，已保留原文。',
+      );
+      return;
+    }
+    vscode.window.setStatusBarMessage('Henosis：已格式化', 3_000);
+  });
 }
 
-/** `henosis.formatOnSave` 为 true 时，在保存前格式化。 */
+/** henosis.formatOnSave 为 true 时，在保存前格式化（LSP / CLI 两条路径都必须正确）。 */
 function handleWillSave(event: vscode.TextDocumentWillSaveEvent): void {
   const document = event.document;
   if (document.languageId !== LANGUAGE_ID || !isSupportedDocument(document)) {
@@ -122,8 +252,9 @@ function handleWillSave(event: vscode.TextDocumentWillSaveEvent): void {
   if (!isHenosisFormatOnSaveEnabled(document)) {
     return;
   }
-  // editor.formatOnSave 已经为 true 时，VS Code 自己会调用上面的 provider；
-  // 这里直接退出，避免一次保存 spawn 两次 CLI。
+  // editor.formatOnSave 已经为 true 时，VS Code 自己会调用格式化 provider
+  // （LSP 可用时是服务端的，否则是本扩展的 CLI provider），这里直接退出，
+  // 避免一次保存格式化两遍。
   if (isEditorFormatOnSaveEnabled(document)) {
     return;
   }
@@ -135,6 +266,20 @@ function handleWillSave(event: vscode.TextDocumentWillSaveEvent): void {
 
 async function computeSaveEdits(document: vscode.TextDocument): Promise<vscode.TextEdit[]> {
   const versionAtStart = document.version;
+
+  if (isLspAvailable()) {
+    const edits = await requestServerFormattingEdits(document, currentFormattingOptions());
+    if (edits === undefined) {
+      // 服务端在保存瞬间不可用：静默放弃这次写回，下一次保存会重新计算，
+      // 不在保存路径上弹窗打断用户。
+      return [];
+    }
+    if (document.isClosed || document.version !== versionAtStart) {
+      return [];
+    }
+    return edits;
+  }
+
   const result = await runFormat(document);
   if (!result.ok) {
     reportFailure(result);
@@ -163,6 +308,7 @@ function runFormat(document: vscode.TextDocument): Promise<FormatResult> {
     executable: settings.executable,
     workspaceRoot: settings.workspaceRoot,
     timeoutMs: DEFAULT_TIMEOUT_MS,
+    reindent: settings.reindent,
   }).finally(() => {
     if (inFlightFormats.get(key) === task) {
       inFlightFormats.delete(key);
@@ -192,10 +338,12 @@ function readSettings(document?: vscode.TextDocument): HenosisSettings {
     document === undefined
       ? vscode.workspace.getConfiguration('henosis')
       : vscode.workspace.getConfiguration('henosis', document.uri);
-  const executable = configuration.get<string>('executable') ?? '';
+  const executable = configuration.get<string>(SETTING_EXECUTABLE) ?? '';
   return {
     executable,
     workspaceRoot: resolveWorkspaceRoot(document),
+    // CLI 与 LSP 共用同一个开关：false 只做 format_source，true 才做完整重排版。
+    reindent: configuration.get<boolean>(SETTING_FORMAT_REINDENT) === true,
   };
 }
 
@@ -223,7 +371,7 @@ function isHenosisFormatOnSaveEnabled(document: vscode.TextDocument): boolean {
 
 /**
  * 读取对当前文档生效的 editor.formatOnSave（含语言级覆盖）。
- * 为 true 时 VS Code 保存时会调用本扩展的 provider，这里不再额外 spawn。
+ * 为 true 时 VS Code 保存时会调用格式化 provider，这里不再额外请求一次。
  */
 function isEditorFormatOnSaveEnabled(document: vscode.TextDocument): boolean {
   return (
@@ -234,6 +382,39 @@ function isEditorFormatOnSaveEnabled(document: vscode.TextDocument): boolean {
 function isSupportedDocument(document: vscode.TextDocument): boolean {
   const scheme = document.uri.scheme;
   return scheme === 'file' || scheme === 'untitled';
+}
+
+/**
+ * 配置变更：trace 立即生效；可执行文件 / LSP 开关改了以后提示重载窗口
+ * （语言服务器进程与 provider 注册都在激活时定下，热改容易半新半旧）。
+ */
+function handleConfigurationChange(event: vscode.ConfigurationChangeEvent): void {
+  if (event.affectsConfiguration(SETTING_EXECUTABLE)) {
+    // 用户改完路径后允许再次提示。
+    missingExecutableNotified = false;
+  }
+  if (event.affectsConfiguration(SETTING_LSP_TRACE)) {
+    void languageClient?.applyTrace(readTraceSetting());
+  }
+  if (
+    event.affectsConfiguration(SETTING_LSP_ENABLED) ||
+    event.affectsConfiguration(SETTING_EXECUTABLE) ||
+    event.affectsConfiguration(SETTING_FORMAT_REINDENT)
+  ) {
+    if (!readEnabledSetting()) {
+      void languageClient?.setEnabled(false);
+    }
+    void vscode.window
+      .showInformationMessage(
+        'Henosis：配置已修改，需要重载窗口才能让语言服务器按新设置重启。',
+        '重新加载窗口',
+      )
+      .then((choice) => {
+        if (choice === '重新加载窗口') {
+          void vscode.commands.executeCommand('workbench.action.reloadWindow');
+        }
+      });
+  }
 }
 
 /**

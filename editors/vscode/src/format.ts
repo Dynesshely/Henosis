@@ -6,15 +6,14 @@
  *
  * 硬约束：格式化规则只在 `henosis` 可执行文件里。这里只负责：
  *   - 解析可执行文件路径（绝对路径 / 相对工作区根目录 / PATH 命令名）
- *   - 把文本统一成 LF 后写进临时文件
- *   - 调 `henosis format --stdout <file>`
- *   - 读回 stdout，清理临时文件
+ *   - 把文本统一成 LF 后写进子进程 stdin
+ *   - 调 `henosis format --stdin [--reindent]`
+ *   - 读回 stdout
  *   - 把失败归一化成可展示的错误对象（绝不抛未捕获异常）
  */
 
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -59,12 +58,16 @@ export type FormatResult = FormatSuccess | FormatFailure;
 export interface FormatOptions {
   /** 配置项 `henosis.executable` 的原始值；为空时使用 PATH 上的 `henosis`。 */
   readonly executable?: string;
-  /** 相对路径的解析基准（通常是 VS Code 工作区根目录）。 */
+  /** 相对路径的解析基准（通常是 VS Code 工作区根目录）；同时用作子进程 cwd。 */
   readonly workspaceRoot?: string;
   /** 超时毫秒数，默认 {@link DEFAULT_TIMEOUT_MS}。 */
   readonly timeoutMs?: number;
-  /** 临时目录，默认系统临时目录；测试可指定。 */
-  readonly tempDir?: string;
+  /**
+   * 是否做完整重排版（`--reindent`）：在 `format_source` 之前先
+   * `normalize_spacing` + `reindent`，会重排缩进与运算符空格。
+   * 默认 false，与 CLI 的 `format --stdin` 一致。
+   */
+  readonly reindent?: boolean;
 }
 
 /** 把任意换行统一成 LF。 */
@@ -113,8 +116,13 @@ export function resolveExecutable(executable: string | undefined, workspaceRoot?
   return path.normalize(path.resolve(base, expanded));
 }
 
+/** 构造 stdin 管线的 CLI 参数；`--reindent` 只在显式要求时追加。 */
+export function formatArguments(reindent: boolean): string[] {
+  return reindent ? ['format', '--stdin', '--reindent'] : ['format', '--stdin'];
+}
+
 /**
- * 用 `henosis format --stdout` 格式化一段文本。
+ * 用 `henosis format --stdin` 格式化一段文本（文本写 stdin，结果读 stdout）。
  *
  * 永远返回 {@link FormatResult}，不会抛异常（包括进程不存在、超时、非 0 退出）。
  * 返回的 `text` 与直接运行 CLI 的 stdout 逐字节一致，且不含 CR。
@@ -126,17 +134,15 @@ export async function formatText(text: string, options: FormatOptions = {}): Pro
     typeof requestedTimeout === 'number' && Number.isFinite(requestedTimeout) && requestedTimeout >= 0
       ? requestedTimeout
       : DEFAULT_TIMEOUT_MS;
+  const reindent = options.reindent === true;
 
-  let tempDir: string | undefined;
   try {
-    tempDir = await fs.mkdtemp(path.join(options.tempDir ?? os.tmpdir(), 'henosis-format-'));
-    const tempFile = path.join(tempDir, 'document.henosis');
     // 语言仓库强制 LF：CRLF 会让 CLI 把整篇判定为“需要格式化”。
-    await fs.writeFile(tempFile, normalizeToLf(text), 'utf8');
-
-    const outcome = await runChild(executable, ['format', '--stdout', tempFile], {
+    const input = Buffer.from(normalizeToLf(text), 'utf8');
+    const outcome = await runChild(executable, formatArguments(reindent), {
       timeoutMs,
-      cwd: tempDir,
+      cwd: options.workspaceRoot,
+      input,
     });
 
     const stderrText = outcome.stderr.toString('utf8');
@@ -206,16 +212,13 @@ export async function formatText(text: string, options: FormatOptions = {}): Pro
 
     return { ok: true, text: formatted, executable };
   } catch (error) {
+    // 走 stdin 管线后不再写临时文件；这里只兜意外异常，错误码沿用既有集合。
     return failure(
-      'temporary-file',
+      'spawn-failed',
       executable,
-      `无法写入临时文件：${oneLine(errorMessage(error))}`,
+      `调用 henosis 失败：${oneLine(errorMessage(error))}`,
       { detail: errorMessage(error) },
     );
-  } finally {
-    if (tempDir !== undefined) {
-      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
-    }
   }
 }
 
@@ -231,6 +234,8 @@ interface ChildOutcome {
 interface RunOptions {
   readonly timeoutMs: number;
   readonly cwd?: string;
+  /** 写进子进程 stdin 的内容（UTF-8 字节）。 */
+  readonly input?: Buffer;
 }
 
 /**
@@ -285,7 +290,7 @@ function runChild(executable: string, args: readonly string[], options: RunOptio
     try {
       child = spawn(executable, [...args], {
         windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
         cwd: options.cwd,
       });
     } catch (error) {
@@ -299,6 +304,13 @@ function runChild(executable: string, args: readonly string[], options: RunOptio
       killChild();
     }, Math.max(0, options.timeoutMs));
     timeoutHandle.unref();
+
+    // 子进程提前退出（例如 CLI 不认参数、崩溃）会让写入 stdin 触发 EPIPE。
+    // 那是“进程已结束”的副作用，不是失败原因：结果由 stdout / 退出码判定，
+    // 这里必须挂上监听器，否则 Node 会把 EPIPE 当成未捕获错误抛出去。
+    child.stdin?.on('error', () => {
+      // 忽略：stdio 管道错误不影响对 code / stdout 的判定。
+    });
 
     child.stdout?.on('data', (chunk: Buffer) => {
       if (oversized) {
@@ -328,6 +340,10 @@ function runChild(executable: string, args: readonly string[], options: RunOptio
     child.on('close', (code) => {
       finish(code);
     });
+
+    // 写入后必须 end()：CLI 的 read_to_string 要等到 EOF 才返回。
+    // 写入本身是异步的，EPIPE 由上面的 error 监听器兜住。
+    child.stdin?.end(options.input);
   });
 }
 

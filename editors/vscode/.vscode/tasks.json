@@ -6,7 +6,6 @@
       "type": "npm",
       "script": "compile",
       "group": "build",
-      "problemMatcher": "$tsc",
       "presentation": {
         "reveal": "silent",
         "panel": "shared",
@@ -18,7 +17,6 @@
       "type": "npm",
       "script": "watch",
       "isBackground": true,
-      "problemMatcher": "$tsc-watch",
       "presentation": {
         "reveal": "never",
         "panel": "dedicated",

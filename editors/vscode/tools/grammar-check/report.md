@@ -6,8 +6,8 @@
 |---|---|
 | 语法文件 | `syntaxes/henosis.tmLanguage.json`（scopeName `source.henosis`，fileTypes `["henosis"]`） |
 | 语料目录 | `examples/`（相对仓库根） |
-| 示例文件 | 31 个 `.henosis`，共 902 行 |
-| token | 6069 个；无 scope 1894 个（31.2%）；空白 token 不计入清单 |
+| 示例文件 | 43 个 `.henosis`，共 1107 行 |
+| token | 7615 个；无 scope 2490 个（32.7%）；空白 token 不计入清单 |
 | 断言 | 74 条：PASS 74 / FAIL 0 |
 | 语法结构自检 | 13 项：PASS 13 / FAIL 0 |
 | 语料 tokenize | 全部通过，无异常 |
@@ -133,6 +133,7 @@
 | `basic/17-metaprogramming.henosis` | 28 | 107 | 58 | 49 |
 | `demos/01-prettier-loop.henosis` | 71 | 381 | 260 | 121 |
 | `demos/02-some-candies.henosis` | 14 | 67 | 39 | 28 |
+| `network/19-net.henosis` | 22 | 164 | 99 | 65 |
 | `runnable/01-hello.henosis` | 3 | 14 | 11 | 3 |
 | `runnable/02-fib.henosis` | 11 | 48 | 23 | 25 |
 | `runnable/03-sum.henosis` | 7 | 29 | 18 | 11 |
@@ -142,6 +143,17 @@
 | `runnable/07-records.henosis` | 10 | 45 | 20 | 25 |
 | `runnable/08-switch.henosis` | 15 | 64 | 38 | 26 |
 | `runnable/09-lambdas.henosis` | 15 | 105 | 43 | 62 |
+| `runnable/10-classes.henosis` | 10 | 64 | 34 | 30 |
+| `runnable/11-result.henosis` | 22 | 127 | 70 | 57 |
+| `runnable/12-interfaces.henosis` | 24 | 108 | 63 | 45 |
+| `runnable/13-tests.henosis` | 14 | 81 | 51 | 30 |
+| `runnable/14-maps.henosis` | 11 | 61 | 31 | 30 |
+| `runnable/15-stdlib.henosis` | 11 | 87 | 49 | 38 |
+| `runnable/16-regex-json.henosis` | 17 | 131 | 76 | 55 |
+| `runnable/17-time.henosis` | 16 | 103 | 41 | 62 |
+| `runnable/18-fs.henosis` | 35 | 239 | 120 | 119 |
+| `runnable/19-raw-strings.henosis` | 14 | 94 | 52 | 42 |
+| `runnable/20-log.henosis` | 9 | 72 | 49 | 23 |
 | `scenarios/01-web-api.henosis` | 118 | 719 | 355 | 364 |
 | `scenarios/02-cli-tool.henosis` | 67 | 433 | 224 | 209 |
 | `scenarios/03-little-game.henosis` | 81 | 400 | 243 | 157 |
@@ -503,6 +515,25 @@
 - L12: `}`
 - L14: `print` `(` `sum` `)                              `
 
+### network/19-net.henosis
+
+- L4: `base` `.` `(` `) `
+- L6: `path`
+- L7: `.` `(` `, {}) {`
+- L8: `(` `response` `) ` ` {`
+- L9: `print` `(` `response` `.` `)`
+- L10: `print` `(` `response` `.` `())`
+- L11: `print` `(` `response` `.` `.` `(` `))`
+- L12: `    }`
+- L13: `(` `e` `) ` `print` `(` `)`
+- L14: `}`
+- L16: `payload`
+- L17: `.` `(` `, {}, ` `payload` `) {`
+- L18: `(` `response` `) ` `print` `(` `response` `.` `.` `(` `))`
+- L19: `(` `e` `) ` `print` `(` `)`
+- L20: `}`
+- L22: `print` `(` `.` `(` `))`
+
 ### runnable/01-hello.henosis
 
 - L3: `print` `(` `)`
@@ -582,6 +613,177 @@
 - L12: `print` `(` `total` `)`
 - L14: `add` ` (` `a` `: ` `, ` `b` `: ` `) ` ` { ` `a` `b` ` }`
 - L15: `print` `(` `add` `(` `, ` `))`
+
+### runnable/10-classes.henosis
+
+- L3: `(` `radius` `: ` `) {`
+- L4: `() ` `radius` `radius`
+- L5: `(` `factor` `: ` `) ` `radius` `factor`
+- L6: `}`
+- L8: `c` `(` `radius` `: ` `)`
+- L9: `print` `(` `c` `.` `())`
+- L10: `print` `(` `c` `.` `(` `))`
+
+### runnable/11-result.henosis
+
+- L3: `(` `raw` `: ` `) ` `, ` ` {`
+- L4: `raw` ` {`
+- L5: `(` `)`
+- L6: `    } ` ` {`
+- L7: `(` `)`
+- L8: `    }`
+- L9: `}`
+- L11: `(` `raw` `: ` `) ` `, ` ` {`
+- L12: `value` `parseNumber` `(` `raw` `)`
+- L13: `(` `value` `)`
+- L14: `}`
+- L16: `print` `(` `doubled` `(` `))`
+- L17: `print` `(` `doubled` `(` `))`
+- L19: `doubled` `(` `) {`
+- L20: `(` `v` `) ` `print` `(` `)`
+- L21: `(` `e` `) ` `print` `(` `)`
+- L22: `}`
+
+### runnable/12-interfaces.henosis
+
+- L3: ` {`
+- L4: `() `
+- L5: `() `
+- L6: `}`
+- L8: `(` `radius` `: ` `) ` ` {`
+- L9: `() ` `radius` `radius`
+- L10: `}`
+- L12: ` {`
+- L13: `name` `: `
+- L14: `}`
+- L16: ` {`
+- L17: `() `
+- L18: `}`
+- L20: `c` `(` `radius` `: ` `)`
+- L21: `print` `(` `c` `.` `())`
+- L22: `print` `(` `c` `.` `())`
+- L23: `u` `(` `name` `: ` `)`
+- L24: `print` `(` `u` `.` `())`
+
+### runnable/13-tests.henosis
+
+- L3: `(` `a` `: ` `, ` `b` `: ` `) ` `a` `b`
+- L5: ` {`
+- L6: `add` `(` `, ` `) `
+- L7: `add` `(` `, ` `) `
+- L8: `}`
+- L10: ` {`
+- L11: `word`
+- L12: `word` `.` `(.` `) `
+- L13: `word` `.` `(.` `) `
+- L14: `}`
+
+### runnable/14-maps.henosis
+
+- L3: `scores` ` {`
+- L4: `: `
+- L5: `: `
+- L6: `}`
+- L8: `print` `(` `scores` `.` `)`
+- L9: `print` `(` `scores` `.` `()` `.` `())`
+- L10: `print` `(` `scores` `.` `(` `))`
+- L11: `print` `(` `scores` `.` `(` `) ` `)`
+
+### runnable/15-stdlib.henosis
+
+- L3: `.` `(` `) {`
+- L4: `(` `v` `) ` `print` `(` `)`
+- L5: `(` `e` `) ` `print` `(` `)`
+- L6: `}`
+- L8: `print` `(` `.` `(` `) ` `)`
+- L9: `print` `(` `.` `(` `))`
+- L10: `print` `(` `.` `(` `))`
+- L11: `print` `(` `.` `(` `, ` `))`
+
+### runnable/16-regex-json.henosis
+
+- L4: `.` `(` `) {`
+- L5: `(` `re` `) ` ` {`
+- L6: `print` `(` `re` `.` `(` `))`
+- L7: `print` `(` `re` `.` `(` `))`
+- L8: `print` `(` `re` `.` `(` `, ` `))`
+- L9: `    }`
+- L10: `(` `e` `) ` `print` `(` `)`
+- L11: `}`
+- L13: `wire`
+- L14: `.` `(` `wire` `) {`
+- L15: `(` `doc` `) ` `print` `(` `.` `(` `doc` `))`
+- L16: `(` `e` `) ` `print` `(` `)`
+- L17: `}`
+
+### runnable/17-time.henosis
+
+- L3: `stamp` `.` `(` `)`
+- L4: `stamp` ` {`
+- L5: `(` `t` `) ` ` {`
+- L6: `print` `(` `t` `.` `())`
+- L7: `print` `(` `t` `.` `())`
+- L8: `print` `(` `t` `.` `())`
+- L9: `print` `(` `t` `.` `())`
+- L10: `later` `t` `.` `(` `.` `(` `, ` `))`
+- L11: `print` `(` `later` `.` `())`
+- L12: `gap` `t` `.` `(` `later` `)`
+- L13: `print` `(` `gap` `.` `())`
+- L14: `    }`
+- L15: `(` `e` `) ` `print` `(` `)`
+- L16: `}`
+
+### runnable/18-fs.henosis
+
+- L3: `dir`
+- L4: `.` `(` `dir` `) {`
+- L5: `(` `) ` `print` `(` `)`
+- L6: `(` `e` `) ` `print` `(` `)`
+- L7: `}`
+- L9: `file` `.` `(` `dir` `, ` `)`
+- L10: `.` `(` `file` `, ` `) {`
+- L11: `(` `) ` `print` `(` `)`
+- L12: `(` `e` `) ` `print` `(` `)`
+- L13: `}`
+- L15: `.` `(` `file` `) {`
+- L16: `(` `text` `) ` `print` `(` `)`
+- L17: `(` `e` `) ` `print` `(` `)`
+- L18: `}`
+- L20: `print` `(` `.` `(` `file` `))`
+- L22: `.` `(` `dir` `) {`
+- L23: `(` `names` `) ` `print` `(` `names` `)`
+- L24: `(` `e` `) ` `print` `(` `)`
+- L25: `}`
+- L27: `print` `(` `.` `(` `file` `))`
+- L28: `print` `(` `.` `(` `file` `))`
+- L29: `print` `(` `.` `())`
+- L30: `print` `(` `.` `(` `) ` `)`
+- L32: `.` `(` `file` `) {`
+- L33: `(` `) ` `print` `(` `)`
+- L34: `(` `e` `) ` `print` `(` `)`
+- L35: `}`
+
+### runnable/19-raw-strings.henosis
+
+- L3: `json` `r` `#` `#`
+- L4: `print` `(` `json` `)`
+- L5: `print` `(` `.` `(` `json` `))`
+- L7: `pattern` `r`
+- L8: `.` `(` `pattern` `) {`
+- L9: `(` `re` `) ` `print` `(` `re` `.` `(` `))`
+- L10: `(` `e` `) ` `print` `(` `)`
+- L11: `}`
+- L13: `braces` `r`
+- L14: `print` `(` `braces` `)`
+
+### runnable/20-log.henosis
+
+- L4: `.` `(` `)`
+- L5: `.` `(` `)`
+- L6: `.` `(` `)`
+- L7: `.` `(` `, {` `: ` `})`
+- L8: `.` `(` `, {` `: ` `})`
+- L9: `print` `(` `.` `())`
 
 ### scenarios/01-web-api.henosis
 
