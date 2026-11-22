@@ -58,12 +58,24 @@ pub struct Interp<'a> {
 
 const STEP_LIMIT: usize = 5_000_000;
 
-pub struct TestOutcome {
-    pub name: String,
-    pub error: Option<RuntimeError>,
+/// 测试产物的种类。
+#[derive(Debug, Clone, PartialEq)]
+pub enum TestKind {
+    Plain,
+    Property,
+    Snapshot,
 }
 
-/// 运行文件里的所有 `test` 块。
+#[derive(Debug, Clone)]
+pub struct TestOutcome {
+    pub name: String,
+    pub kind: TestKind,
+    pub error: Option<RuntimeError>,
+    /// 快照测试的实际输出（用于写回 .snap）
+    pub snapshot: Option<String>,
+}
+
+/// 运行文件里的所有测试块（test / snapshot）。
 pub fn run_tests(src: &str) -> R<Vec<TestOutcome>> {
     let parsed = parse(src);
     if let Some(diag) = parsed.diags.first() {
@@ -80,22 +92,71 @@ pub fn run_tests(src: &str) -> R<Vec<TestOutcome>> {
         if item.kind != NodeKind::Test {
             continue;
         }
-        let name = item
-            .text
-            .clone()
-            .unwrap_or_default()
-            .trim_matches('"')
-            .to_string();
+        let raw_name = item.text.clone().unwrap_or_default();
+        let name = raw_name.trim_matches('"').to_string();
+        let is_snapshot = parsed
+            .tokens
+            .get(item.start)
+            .map(|t| src[t.start.min(src.len())..t.end.min(src.len())].to_string())
+            .as_deref()
+            == Some("snapshot");
+
         interp.scopes = vec![HashMap::new()];
         interp.early_return = None;
-        let body = item.children.iter().find(|c| c.kind == NodeKind::Block);
+        interp.out.clear();
+
+        let body = item
+            .children
+            .iter()
+            .find(|c| c.kind == NodeKind::Block);
+
+        // property(...)：块内唯一的调用
+        let property_closure = body.and_then(|body| {
+            body.children.iter().find_map(|stmt| {
+                stmt.children
+                    .first()
+                    .filter(|call| call.kind == NodeKind::Call)
+                    .filter(|call| {
+                        call.children
+                            .first()
+                            .and_then(|c| c.text.as_deref())
+                            == Some("property")
+                    })
+                    .and_then(|call| {
+                        call.children
+                            .iter()
+                            .skip(1)
+                            .find(|c| c.kind == NodeKind::Param)
+                            .and_then(|p| p.children.first().cloned())
+                    })
+                    .filter(|lambda| lambda.kind == NodeKind::Lambda)
+            })
+        });
+
+        if let Some(lambda) = property_closure {
+            let outcome = interp.run_property(&name, &lambda);
+            outcomes.push(outcome);
+            continue;
+        }
+
         let result = match body {
             Some(body) => interp.exec_stmt(body).map(|_| ()),
             None => Ok(()),
         };
+        let snapshot = if is_snapshot && result.is_ok() {
+            Some(interp.out.clone())
+        } else {
+            None
+        };
         outcomes.push(TestOutcome {
             name,
+            kind: if is_snapshot {
+                TestKind::Snapshot
+            } else {
+                TestKind::Plain
+            },
             error: result.err(),
+            snapshot,
         });
     }
     Ok(outcomes)
@@ -1749,6 +1810,85 @@ impl<'a> Interp<'a> {
         }))
     }
 
+    /// 对 lambda 的每个整数参数跑遍 [-100, 100]，全部为真才算通过。
+    fn run_property(&mut self, name: &str, lambda: &Node) -> TestOutcome {
+        let params: Vec<String> = lambda
+            .children
+            .iter()
+            .filter(|c| c.kind == NodeKind::Param)
+            .filter_map(|p| p.text.clone())
+            .collect();
+        let Some(body) = body_of(lambda) else {
+            return TestOutcome {
+                name: name.to_string(),
+                kind: TestKind::Property,
+                error: Some(RuntimeError {
+                    line: 0,
+                    message: "property 缺少函数体".into(),
+                }),
+                snapshot: None,
+            };
+        };
+
+        let bound = 100i128;
+        let cases: u64 = match params.len() {
+            0 => 1,
+            1 => (bound * 2 + 1) as u64,
+            _ => 2000,
+        };
+        for index in 0..cases {
+            let mut args = Vec::new();
+            for slot in 0..params.len() {
+                let value = if slot == 0 {
+                    (index as i128 % (bound * 2 + 1)) - bound
+                } else {
+                    (index as i128 * 7 + 3) % (bound * 2 + 1) - bound
+                };
+                args.push(Value::Int(value));
+            }
+            self.scopes = vec![HashMap::new()];
+            self.scopes.push(HashMap::new());
+            for (param, value) in params.iter().zip(args.iter()) {
+                self.bind(param, value.clone(), true);
+            }
+            let result = self.exec_stmt(&body);
+            self.scopes.pop();
+            match result {
+                // property 的表达式体为布尔：假即反例
+                Ok(Flow::Value(Value::Bool(false))) => {
+                    return TestOutcome {
+                        name: name.to_string(),
+                        kind: TestKind::Property,
+                        error: Some(RuntimeError {
+                            line: 0,
+                            message: format!("反例: {}", args
+                                .iter()
+                                .map(|v| v.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")),
+                        }),
+                        snapshot: None,
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return TestOutcome {
+                        name: name.to_string(),
+                        kind: TestKind::Property,
+                        error: Some(error),
+                        snapshot: None,
+                    }
+                }
+            }
+        }
+        TestOutcome {
+            name: name.to_string(),
+            kind: TestKind::Property,
+            error: None,
+            snapshot: None,
+        }
+    }
+
     fn drain_iter(&mut self, index: usize, start: usize) -> R<Vec<Value>> {
         let Some(iter) = self.iters.get(index).cloned() else {
             return Err(self.err(start, "无效的迭代器"));
@@ -2323,6 +2463,30 @@ mod tests {
     fn division_by_zero_is_runtime_error() {
         let err = run("print(1 / 0)").unwrap_err();
         assert!(err.message.contains("除零"), "{}", err.message);
+    }
+
+    #[test]
+    fn property_passes_for_commutative_add() {
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\ntest \"commutative\" {\n    property((a: Integer, b: Integer) => add(a, b) == add(b, a))\n}\n";
+        let outcomes = run_tests(src).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].error.is_none());
+        assert_eq!(outcomes[0].kind, TestKind::Property);
+    }
+
+    #[test]
+    fn property_catches_counterexample() {
+        let src = "fn sub(a: Integer, b: Integer) -> Integer => a - b\ntest \"commutative\" {\n    property((a: Integer, b: Integer) => sub(a, b) == sub(b, a))\n}\n";
+        let outcomes = run_tests(src).unwrap();
+        assert!(outcomes[0].error.is_some());
+    }
+
+    #[test]
+    fn snapshot_captures_output() {
+        let src = "snapshot \"greeting\" {\n    print(\"hi\")\n}\n";
+        let outcomes = run_tests(src).unwrap();
+        assert_eq!(outcomes[0].kind, TestKind::Snapshot);
+        assert_eq!(outcomes[0].snapshot.as_deref(), Some("hi\n"));
     }
 
     #[test]

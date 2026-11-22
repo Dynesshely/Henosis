@@ -366,56 +366,11 @@ fn run_lint(args: &[String]) -> ExitCode {
     }
 }
 
-fn run_test(args: &[String]) -> ExitCode {
-    // 不给参数时默认跑可执行用例集
-    let default = ["examples/runnable".to_string()];
-    let paths: &[String] = if args.is_empty() { &default } else { args };
-    let mut files = Vec::new();
-    for p in paths {
-        collect(Path::new(p), &mut files);
-    }
-    if files.is_empty() {
-        eprintln!("用法: henosis test [路径...]（默认 examples/runnable）");
-        return ExitCode::from(2);
-    }
-    files.sort();
-    files.dedup();
-
-    let (mut passed, mut failed) = (0usize, 0usize);
-    for file in &files {
-        let Ok(src) = fs::read_to_string(file) else { continue };
-        let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        match henosis::eval::run_tests(&src) {
-            Ok(outcomes) => {
-                for outcome in outcomes {
-                    match outcome.error {
-                        None => {
-                            passed += 1;
-                            println!("PASS {name} / {}", outcome.name);
-                        }
-                        Some(e) => {
-                            failed += 1;
-                            println!("FAIL {name} / {} —— 第 {} 行: {}", outcome.name, e.line, e.message);
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                failed += 1;
-                println!("FAIL {name} —— 第 {} 行: {}", e.line, e.message);
-            }
-        }
-    }
-    println!("{passed} passed, {failed} failed");
-    if failed == 0 { ExitCode::SUCCESS } else { ExitCode::from(1) }
-}
-
 fn run_build(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!("用法: henosis build <文件> [--emit-c <输出.c>] [--out <可执行>]");
         return ExitCode::from(2);
     };
-    // 允许第一个参数是 --emit-c 之前的位置参数
     let mut emit_c: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut index = 0;
@@ -449,7 +404,10 @@ fn run_build(args: &[String]) -> ExitCode {
     };
 
     let input = Path::new(path);
-    let stem = input.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "out".into());
+    let stem = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "out".into());
     let c_path = emit_c.unwrap_or_else(|| format!("{stem}.c"));
     if let Err(e) = fs::write(&c_path, &c_code) {
         eprintln!("写入 C 源码失败 {c_path}: {e}");
@@ -465,7 +423,11 @@ fn run_build(args: &[String]) -> ExitCode {
     });
 
     let compiler = std::env::var("HENOSIS_CC").unwrap_or_else(|_| {
-        if cfg!(windows) { "clang".to_string() } else { "cc".to_string() }
+        if cfg!(windows) {
+            "clang".to_string()
+        } else {
+            "cc".to_string()
+        }
     });
     let mut command = std::process::Command::new(&compiler);
     if cfg!(windows) && compiler == "cl" {
@@ -487,6 +449,86 @@ fn run_build(args: &[String]) -> ExitCode {
     }
     println!("已生成 {exe_path}（C 源码 {c_path}）");
     ExitCode::SUCCESS
+}
+
+fn run_test(args: &[String]) -> ExitCode {
+    // 不给参数时默认跑可执行用例集
+    let default = ["examples/runnable".to_string()];
+    let update = args.iter().any(|a| a == "--update");
+    let paths_owned: Vec<String> = args
+        .iter()
+        .filter(|a| !a.starts_with("--"))
+        .cloned()
+        .collect();
+    let paths: &[String] = if paths_owned.is_empty() { &default } else { &paths_owned };
+    let mut files = Vec::new();
+    for p in paths {
+        collect(Path::new(p), &mut files);
+    }
+    if files.is_empty() {
+        eprintln!("用法: henosis test [--update] [路径...]（默认 examples/runnable）");
+        return ExitCode::from(2);
+    }
+    files.sort();
+    files.dedup();
+
+    let (mut passed, mut failed) = (0usize, 0usize);
+    for file in &files {
+        let Ok(src) = fs::read_to_string(file) else { continue };
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        match henosis::eval::run_tests(&src) {
+            Ok(outcomes) => {
+                for outcome in outcomes {
+                    if let Some(snapshot) = &outcome.snapshot {
+                        let snap_path = file.with_extension("snap");
+                        let label = format!("{name} / {}", outcome.name);
+                        if update {
+                            let _ = fs::write(&snap_path, snapshot);
+                            passed += 1;
+                            println!("UPDATED {label}");
+                            continue;
+                        }
+                        let expected = fs::read_to_string(&snap_path).unwrap_or_default();
+                        if expected == *snapshot {
+                            passed += 1;
+                            println!("PASS {label}");
+                        } else {
+                            failed += 1;
+                            println!("FAIL {label} —— 快照不一致（用 --update 更新）");
+                        }
+                        continue;
+                    }
+                    match outcome.error {
+                        None => {
+                            passed += 1;
+                            let tag = match outcome.kind {
+                                henosis::eval::TestKind::Property => "PROPERTY",
+                                _ => "PASS",
+                            };
+                            println!("{tag} {name} / {}", outcome.name);
+                        }
+                        Some(e) => {
+                            failed += 1;
+                            println!("FAIL {name} / {} —— 第 {} 行: {}", outcome.name, e.line, e.message);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                println!("FAIL {name} —— 第 {} 行: {}", e.line, e.message);
+            }
+        }
+    }
+    println!("{passed} passed, {failed} failed");
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
 }
 
 fn run_program(args: &[String]) -> ExitCode {
