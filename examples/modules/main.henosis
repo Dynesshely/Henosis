@@ -1,5 +1,9 @@
 // 入口模块：导入并使用依赖模块的函数
-import ./mathx
+namespace demo.app
+
+using demo.math
+
+import ./mathx as mathx show add, square
 
 print(add(2, 3))
 print(square(4))

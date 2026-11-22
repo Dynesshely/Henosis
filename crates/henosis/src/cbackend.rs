@@ -201,7 +201,12 @@ impl<'a> Backend<'a> {
         for item in &root.children {
             if matches!(
                 item.kind,
-                NodeKind::Fn | NodeKind::TypeAlias | NodeKind::Import | NodeKind::Record
+                NodeKind::Fn
+                | NodeKind::TypeAlias
+                | NodeKind::Import
+                | NodeKind::Record
+                | NodeKind::Namespace
+                | NodeKind::Using
             ) {
                 continue;
             }
@@ -457,7 +462,12 @@ impl<'a> Backend<'a> {
                 self.line("}".to_string());
                 Ok(())
             }
-            NodeKind::TypeAlias | NodeKind::Import | NodeKind::Fn | NodeKind::Record => Ok(()),
+            NodeKind::TypeAlias
+            | NodeKind::Import
+            | NodeKind::Fn
+            | NodeKind::Record
+            | NodeKind::Namespace
+            | NodeKind::Using => Ok(()),
             // 裸表达式（switch 分支体、函数体末项等）
             NodeKind::Call | NodeKind::Binary | NodeKind::Unary | NodeKind::Literal
             | NodeKind::Name | NodeKind::Member | NodeKind::List => {

@@ -1,4 +1,6 @@
-// 一个被导入的模块：只导出函数
+// 一个被导入的模块：声明自己的命名空间，只导出函数
+namespace demo.math
+
 fn add(a: Integer, b: Integer) -> Integer => a + b
 
 fn square(n: Integer) -> Integer => n * n

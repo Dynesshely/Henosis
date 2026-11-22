@@ -4,6 +4,7 @@
 |---|---|
 | [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
+| [0021-module-system.md](decisions/0021-module-system.md) | 模块系统：命名空间 + 文件即模块 + 包管理意图 |
 | [0020-cross-file-compilation.md](decisions/0020-cross-file-compilation.md) | 跨文件编译：依赖图 + 拓扑序合并 |
 | [0019-llvm-backend.md](decisions/0019-llvm-backend.md) | LLVM 后端：直接生成 IR 文本、alloca+load/store |
 | [0018-property-and-snapshot.md](decisions/0018-property-and-snapshot.md) | 属性测试与快照测试 |
