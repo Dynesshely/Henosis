@@ -1,0 +1,794 @@
+//! LLVM IR 后端：直接生成 .ll 文本（见 docs/decisions/0019-llvm-backend.md）。
+//!
+//! 设计：每个变量一个 alloca，读写走 load/store，因此不需要手写 phi。
+//! 运行时复用 C 后端的 cbackend_runtime.c，保证打印语义逐字节一致。
+
+use crate::parser::{Node, NodeKind};
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
+const LLVM_TYPES_PRELUDE: &str = r#"
+%hi_result = type { i32, i64, i8* }
+"#;
+
+pub struct Llvm<'a> {
+    src: &'a str,
+    tokens: &'a [crate::lexer::Token],
+    buf: String,
+    /// 变量名 → 栈槽（%slot.N，类型为 i64）
+    slots: HashMap<String, String>,
+    /// 字符串常量池
+    strings: Vec<(String, String)>,
+    /// 字符串变量名集合
+    str_vars: HashSet<String>,
+    counter: usize,
+    indent: usize,
+    fns: HashSet<String>,
+    /// 当前函数的返回类型
+    ret_ty: String,
+}
+
+pub fn compile(src: &str) -> Result<String, String> {
+    let parsed = crate::parser::parse(src);
+    if let Some(diag) = parsed.diags.first() {
+        return Err(format!("语法错误: {}", diag.message));
+    }
+    let mut backend = Llvm {
+        src,
+        tokens: &parsed.tokens,
+        buf: String::new(),
+        slots: HashMap::new(),
+        strings: Vec::new(),
+        str_vars: HashSet::new(),
+        counter: 0,
+        indent: 0,
+        fns: HashSet::new(),
+        ret_ty: "void".to_string(),
+    };
+    backend.emit_program(&parsed.root)?;
+    Ok(backend.finish())
+}
+
+impl<'a> Llvm<'a> {
+    fn text(&self, index: usize) -> &'a str {
+        match self.tokens.get(index) {
+            Some(token) => &self.src[token.start.min(self.src.len())..token.end.min(self.src.len())],
+            None => "",
+        }
+    }
+
+    fn fresh(&mut self) -> String {
+        self.counter += 1;
+        format!("%t{}", self.counter)
+    }
+
+    fn line(&mut self, text: String) {
+        let pad = "  ".repeat(self.indent);
+        let _ = writeln!(self.buf, "{pad}{text}");
+    }
+
+    fn string_constant(&mut self, text: &str) -> (String, usize) {
+        for (existing, name) in &self.strings {
+            if existing == text {
+                let len = text.as_bytes().len() + 1;
+                return (name.clone(), len);
+            }
+        }
+        let name = format!("@.str.{}", self.strings.len());
+        self.strings
+            .push((text.to_string(), name.clone()));
+        let len = text.as_bytes().len() + 1;
+        (name, len)
+    }
+
+    fn emit_program(&mut self, root: &Node) -> Result<(), String> {
+        for item in &root.children {
+            if item.kind == NodeKind::Fn {
+                if let Some(name) = &item.text {
+                    self.fns.insert(name.clone());
+                }
+            }
+        }
+        let mut functions = String::new();
+        for item in &root.children {
+            if item.kind == NodeKind::Fn {
+                let saved = std::mem::take(&mut self.buf);
+                self.emit_fn(item)?;
+                functions.push_str(&self.buf);
+                self.buf = saved;
+            }
+        }
+        let saved = std::mem::take(&mut self.buf);
+        self.emit_main(root)?;
+        let main_body = self.buf.clone();
+        self.buf = saved;
+
+        let mut out = String::new();
+        out.push_str(LLVM_TYPES_PRELUDE);
+        out.push('\n');
+        out.push_str("declare void @hi_print_int(i64);\n");
+        out.push_str("declare void @hi_print_float(double);\n");
+        out.push_str("declare void @hi_print_str(i8*);\n");
+        out.push_str("declare void @hi_nl();\n");
+        out.push_str("declare void @hi_init();\n");
+        out.push('\n');
+        for (text, name) in &self.strings {
+            let escaped = c_escape(text);
+            let len = text.as_bytes().len() + 1;
+            let _ = writeln!(out, "{name} = private constant [{len} x i8] c\"{escaped}\"");
+        }
+        out.push('\n');
+        out.push_str(&functions);
+        out.push_str(&main_body);
+        self.buf = out;
+        Ok(())
+    }
+
+    fn emit_main(&mut self, root: &Node) -> Result<(), String> {
+        self.slots.clear();
+        self.str_vars.clear();
+        self.ret_ty = "void".to_string();
+        let mut body = String::new();
+        std::mem::swap(&mut self.buf, &mut body);
+        self.indent = 1;
+        for item in &root.children {
+            if matches!(item.kind, NodeKind::Fn | NodeKind::TypeAlias | NodeKind::Import) {
+                continue;
+            }
+            self.emit_stmt(item)?;
+        }
+        self.line("ret i32 0".to_string());
+        let body = std::mem::replace(&mut self.buf, body);
+        let mut out = String::new();
+        out.push_str("define i32 @main() {\n");
+        out.push_str("entry:\n");
+        out.push_str("  call void @hi_init()\n");
+        out.push_str(&body);
+        out.push_str("}\n");
+        self.buf = out;
+        Ok(())
+    }
+}
+impl<'a> Llvm<'a> {
+    fn emit_fn(&mut self, node: &Node) -> Result<(), String> {
+        let name = node.text.clone().unwrap_or_default();
+        let params: Vec<(String, String)> = node
+            .children
+            .iter()
+            .filter(|c| c.kind == NodeKind::Param)
+            .map(|p| (p.text.clone().unwrap_or_default(), self.param_ty(p)))
+            .collect();
+        let ret = self.return_ty(node);
+        self.slots.clear();
+        self.str_vars.clear();
+        self.ret_ty = ret.clone();
+        self.indent = 1;
+
+        let mut head = String::new();
+        let signature: Vec<String> = params
+            .iter()
+            .map(|(n, t)| format!("{t} %{n}.arg"))
+            .collect();
+        let _ = writeln!(
+            head,
+            "define {ret} @{name}({}) {{",
+            signature.join(", ")
+        );
+        head.push_str("entry:\n");
+
+        for (param, ty) in &params {
+            let slot = format!("%{param}.slot");
+            let _ = writeln!(head, "  {slot} = alloca {ty}");
+            let _ = writeln!(head, "  store {ty} %{param}.arg, {ty}* {slot}");
+            self.slots.insert(param.clone(), slot);
+            if ty == "i8*" {
+                self.str_vars.insert(param.clone());
+            }
+        }
+
+        let saved = std::mem::take(&mut self.buf);
+        if let Some(body) = crate::eval::body_for(node) {
+            self.emit_body(body, &ret)?;
+        } else {
+            self.line(format!("ret {ret} {}", self.zero_of(&ret)));
+        }
+        let body_text = std::mem::replace(&mut self.buf, saved);
+        let mut out = std::mem::take(&mut self.buf);
+        out.push_str(&head);
+        out.push_str(&body_text);
+        out.push_str("}\n\n");
+        self.buf = out;
+        Ok(())
+    }
+
+    fn zero_of(&self, ty: &str) -> String {
+        match ty {
+            "void" => String::new(),
+            "double" => "0.0".to_string(),
+            "i8*" => "null".to_string(),
+            _ => "0".to_string(),
+        }
+    }
+
+    fn param_ty(&self, node: &Node) -> String {
+        let annotation = node
+            .children
+            .iter()
+            .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
+        match annotation.and_then(|a| a.text.clone()).as_deref() {
+            Some("Integer") | Some("int") => "i64".to_string(),
+            Some("Number") | Some("number") | Some("Decimal") | Some("decimal") => {
+                "double".to_string()
+            }
+            Some("Boolean") | Some("bool") => "i32".to_string(),
+            _ => "i8*".to_string(),
+        }
+    }
+
+    fn return_ty(&self, node: &Node) -> String {
+        let annotation = node
+            .children
+            .iter()
+            .rev()
+            .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
+        match annotation.and_then(|a| a.text.clone()).as_deref() {
+            Some("Integer") | Some("int") => "i64".to_string(),
+            Some("Number") | Some("number") => "double".to_string(),
+            Some("Boolean") | Some("bool") => "i32".to_string(),
+            Some("None") => "void".to_string(),
+            _ => "i8*".to_string(),
+        }
+    }
+
+    fn emit_body(&mut self, body: &Node, ret: &str) -> Result<(), String> {
+        if body.kind != NodeKind::Block {
+            return self.emit_tail(body, ret);
+        }
+        let count = body.children.len();
+        for (index, stmt) in body.children.iter().enumerate() {
+            let is_last = index + 1 == count;
+            if is_last && ret != "void" {
+                if stmt.kind == NodeKind::ExprStmt {
+                    if let Some(inner) = stmt.children.first() {
+                        if inner.kind != NodeKind::Unary {
+                            return self.emit_tail(inner, ret);
+                        }
+                    }
+                }
+                if stmt.kind == NodeKind::If {
+                    return self.emit_tail(stmt, ret);
+                }
+            }
+            self.emit_stmt(stmt)?;
+        }
+        if ret == "void" {
+            self.line("ret void".to_string());
+        } else {
+            self.line(format!("ret {ret} {}", self.zero_of(ret)));
+        }
+        Ok(())
+    }
+
+    fn emit_tail(&mut self, node: &Node, ret: &str) -> Result<(), String> {
+        if node.kind == NodeKind::If {
+            let branches: Vec<&Node> = node.children.iter().skip(1).collect();
+            let cond = &node.children[0];
+            let (cond_v, cond_t) = self.emit_expr(cond)?;
+            let condition = self.as_i1(&cond_v, &cond_t);
+            let then_label = self.fresh_label("then");
+            let else_label = self.fresh_label("else");
+            let end_label = self.fresh_label("end");
+            self.line(format!("br i1 {condition}, label %{then_label}, label %{else_label}"));
+            self.line(format!("{then_label}:"));
+            self.emit_tail(branches[0], ret)?;
+            self.line(format!("{else_label}:"));
+            if let Some(else_branch) = branches.get(1) {
+                self.emit_tail(else_branch, ret)?;
+            } else {
+                self.line(format!("ret {ret} {}", self.zero_of(ret)));
+            }
+            self.line(format!("{end_label}:"));
+            self.line(format!("ret {ret} {}", self.zero_of(ret)));
+            return Ok(());
+        }
+        if node.kind == NodeKind::Block {
+            let count = node.children.len();
+            for (index, stmt) in node.children.iter().enumerate() {
+                if index + 1 == count {
+                    if stmt.kind == NodeKind::ExprStmt {
+                        if let Some(inner) = stmt.children.first() {
+                            return self.emit_tail(inner, ret);
+                        }
+                    }
+                    return self.emit_tail(stmt, ret);
+                }
+                self.emit_stmt(stmt)?;
+            }
+            self.line(format!("ret {ret} {}", self.zero_of(ret)));
+            return Ok(());
+        }
+        let (value, ty) = self.emit_expr(node)?;
+        if ty != ret && ret != "void" {
+            let widened = self.widen(&value, &ty, ret)?;
+            self.line(format!("ret {ret} {widened}"));
+            return Ok(());
+        }
+        self.line(format!("ret {ty} {value}"));
+        Ok(())
+    }
+
+    fn fresh_label(&mut self, prefix: &str) -> String {
+        self.counter += 1;
+        format!("{prefix}{}", self.counter)
+    }
+}
+impl<'a> Llvm<'a> {
+    fn emit_stmt(&mut self, node: &Node) -> Result<(), String> {
+        match node.kind {
+            NodeKind::Decl => self.emit_decl(node),
+            NodeKind::ExprStmt => {
+                if let Some(inner) = node.children.first() {
+                    self.emit_expr(inner)?;
+                }
+                Ok(())
+            }
+            NodeKind::If => self.emit_if(node),
+            NodeKind::While => self.emit_while(node),
+            NodeKind::For => self.emit_for(node),
+            NodeKind::Block => {
+                for stmt in &node.children {
+                    self.emit_stmt(stmt)?;
+                }
+                Ok(())
+            }
+            NodeKind::TypeAlias | NodeKind::Import | NodeKind::Fn => Ok(()),
+            other => Err(format!("LLVM 后端暂不支持 {}", other.as_str())),
+        }
+    }
+
+    fn emit_decl(&mut self, node: &Node) -> Result<(), String> {
+        let name = node.text.clone().unwrap_or_default();
+        let value_node = node.children.iter().rev().find(|c| {
+            !matches!(
+                c.kind,
+                NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+            )
+        });
+        let Some(value_node) = value_node else {
+            return Err(format!("声明 {name} 缺少初始值"));
+        };
+        let (value, ty) = self.emit_expr(value_node)?;
+        let slot = format!("%{name}.slot");
+        self.line(format!("{slot} = alloca {ty}"));
+        self.line(format!("store {ty} {value}, {ty}* {slot}"));
+        self.slots.insert(name.clone(), slot);
+        if ty == "i8*" {
+            self.str_vars.insert(name);
+        }
+        Ok(())
+    }
+
+    fn emit_if(&mut self, node: &Node) -> Result<(), String> {
+        let mut children = node.children.iter();
+        let Some(cond) = children.next() else {
+            return Ok(());
+        };
+        let (cond_v, cond_t) = self.emit_expr(cond)?;
+        let condition = self.as_i1(&cond_v, &cond_t);
+        let then_label = self.fresh_label("then");
+        let else_label = self.fresh_label("else");
+        let end_label = self.fresh_label("fi");
+        self.line(format!("br i1 {condition}, label %{then_label}, label %{else_label}"));
+        self.line(format!("{then_label}:"));
+        if let Some(then_branch) = children.next() {
+            self.emit_stmt(then_branch)?;
+        }
+        self.line(format!("br label %{end_label}"));
+        self.line(format!("{else_label}:"));
+        if let Some(else_branch) = children.next() {
+            self.emit_stmt(else_branch)?;
+        }
+        self.line(format!("br label %{end_label}"));
+        self.line(format!("{end_label}:"));
+        Ok(())
+    }
+
+    fn emit_while(&mut self, node: &Node) -> Result<(), String> {
+        let Some(cond) = node.children.first() else {
+            return Ok(());
+        };
+        let head = self.fresh_label("while");
+        let body_label = self.fresh_label("do");
+        let end = self.fresh_label("done");
+        self.line(format!("br label %{head}"));
+        self.line(format!("{head}:"));
+        let (cond_v, cond_t) = self.emit_expr(cond)?;
+        let condition = self.as_i1(&cond_v, &cond_t);
+        self.line(format!("br i1 {condition}, label %{body_label}, label %{end}"));
+        self.line(format!("{body_label}:"));
+        if let Some(body) = node.children.last() {
+            self.emit_stmt(body)?;
+        }
+        self.line(format!("br label %{head}"));
+        self.line(format!("{end}:"));
+        Ok(())
+    }
+
+    fn emit_for(&mut self, node: &Node) -> Result<(), String> {
+        let clause = node
+            .children
+            .iter()
+            .find(|c| c.kind == NodeKind::ForClause)
+            .ok_or_else(|| "for 缺少子句".to_string())?;
+        let pattern = clause
+            .children
+            .first()
+            .ok_or_else(|| "for 缺少绑定".to_string())?;
+        let name = pattern
+            .children
+            .first()
+            .and_then(|c| c.text.clone())
+            .or_else(|| pattern.text.clone())
+            .ok_or_else(|| "for 绑定缺少名字".to_string())?;
+        let iterable = clause
+            .children
+            .get(1)
+            .ok_or_else(|| "for 缺少迭代表达式".to_string())?;
+        let body = node
+            .children
+            .iter()
+            .find(|c| c.kind == NodeKind::Block || c.kind == NodeKind::ExprStmt)
+            .ok_or_else(|| "for 缺少循环体".to_string())?;
+
+        if iterable.kind != NodeKind::Binary {
+            return Err("LLVM 后端只支持区间 for".to_string());
+        }
+        let op = iterable.text.clone().unwrap_or_default();
+        if op != ".." && op != "..." {
+            return Err("LLVM 后端只支持区间 for".to_string());
+        }
+        let (from, from_t) = self.emit_expr(&iterable.children[0])?;
+        let (to, to_t) = self.emit_expr(&iterable.children[1])?;
+        let compare = if op == "..." { "sle" } else { "slt" };
+
+        let slot = format!("%{name}.slot");
+        self.line(format!("{slot} = alloca i64"));
+        self.line(format!("store i64 {from}, i64* {slot}"));
+        self.slots.insert(name.clone(), slot.clone());
+
+        let head = self.fresh_label("for");
+        let body_label = self.fresh_label("body");
+        let end = self.fresh_label("rof");
+        self.line(format!("br label %{head}"));
+        self.line(format!("{head}:"));
+        let current = self.fresh();
+        self.line(format!("{current} = load i64, i64* {slot}"));
+        let verdict = self.fresh();
+        self.line(format!("{verdict} = icmp {compare} i64 {current}, {to}"));
+        self.line(format!("br i1 {verdict}, label %{body_label}, label %{end}"));
+        self.line(format!("{body_label}:"));
+        self.emit_stmt(body)?;
+        let next = self.fresh();
+        let reloaded = self.fresh();
+        self.line(format!("{reloaded} = load i64, i64* {slot}"));
+        self.line(format!("{next} = add i64 {reloaded}, 1"));
+        self.line(format!("store i64 {next}, i64* {slot}"));
+        self.line(format!("br label %{head}"));
+        self.line(format!("{end}:"));
+        let _ = (from_t, to_t);
+        Ok(())
+    }
+}
+impl<'a> Llvm<'a> {
+    fn finish(&self) -> String {
+        self.buf.clone()
+    }
+
+    /// 返回 (值文本, LLVM 类型)。
+    fn emit_expr(&mut self, node: &Node) -> Result<(String, String), String> {
+        match node.kind {
+            NodeKind::Literal => self.emit_literal(node),
+            NodeKind::Name => {
+                let name = node.text.clone().unwrap_or_default();
+                if name == "true" {
+                    return Ok(("1".to_string(), "i32".to_string()));
+                }
+                if name == "false" {
+                    return Ok(("0".to_string(), "i32".to_string()));
+                }
+                let Some(slot) = self.slots.get(&name).cloned() else {
+                    return Err(format!("LLVM 后端未知变量 {name}"));
+                };
+                let ty = if self.str_vars.contains(&name) {
+                    "i8*"
+                } else {
+                    "i64"
+                };
+                let value = self.fresh();
+                self.line(format!("{value} = load {ty}, {ty}* {slot}"));
+                Ok((value, ty.to_string()))
+            }
+            NodeKind::Unary => self.emit_unary(node),
+            NodeKind::Binary => self.emit_binary(node),
+            NodeKind::Call => self.emit_call(node),
+            other => Err(format!("LLVM 后端暂不支持表达式 {}", other.as_str())),
+        }
+    }
+
+    fn emit_literal(&mut self, node: &Node) -> Result<(String, String), String> {
+        let text = node.text.clone().unwrap_or_default();
+        if let Some(raw) = text.strip_prefix('\u{1}') {
+            let (name, len) = self.string_constant(raw);
+            let pointer = self.fresh();
+            self.line(format!("{pointer} = getelementptr inbounds [{len} x i8], [{len} x i8]* {name}, i64 0, i64 0"));
+            return Ok((pointer, "i8*".to_string()));
+        }
+        if text.starts_with('"') {
+            let inner = text.trim_start_matches('"').trim_end_matches('"');
+            if inner.contains('{') {
+                return Err("LLVM 后端暂不支持字符串插值".to_string());
+            }
+            let unescaped = inner
+                .replace("\\n", "\n")
+                .replace("\\t", "\t")
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\");
+            let (name, len) = self.string_constant(&unescaped);
+            let pointer = self.fresh();
+            self.line(format!("{pointer} = getelementptr inbounds [{len} x i8], [{len} x i8]* {name}, i64 0, i64 0"));
+            return Ok((pointer, "i8*".to_string()));
+        }
+        if text == "true" {
+            return Ok(("1".to_string(), "i32".to_string()));
+        }
+        if text == "false" {
+            return Ok(("0".to_string(), "i32".to_string()));
+        }
+        let cleaned = text.replace('_', "");
+        if cleaned.contains('.') || cleaned.contains('e') || cleaned.contains('E') {
+            return Ok((cleaned, "double".to_string()));
+        }
+        if let Some(num) = cleaned.strip_suffix('b') {
+            if num.parse::<i64>().is_ok() {
+                return Ok((num.to_string(), "i64".to_string()));
+            }
+        }
+        Ok((cleaned, "i64".to_string()))
+    }
+
+    fn emit_unary(&mut self, node: &Node) -> Result<(String, String), String> {
+        let op = node.text.clone().unwrap_or_default();
+        let inner = node
+            .children
+            .first()
+            .ok_or_else(|| "一元运算缺少操作数".to_string())?;
+        let (value, ty) = self.emit_expr(inner)?;
+        match op.as_str() {
+            "-" => {
+                let out = self.fresh();
+                if ty == "double" {
+                    self.line(format!("{out} = fneg double {value}"));
+                } else {
+                    self.line(format!("{out} = sub {ty} 0, {value}"));
+                }
+                Ok((out, ty))
+            }
+            "not" | "!" => {
+                let out = self.fresh();
+                self.line(format!("{out} = xor i32 {value}, 1"));
+                Ok((out, "i32".to_string()))
+            }
+            other => Err(format!("LLVM 后端不支持一元运算符 {other}")),
+        }
+    }
+
+    fn emit_binary(&mut self, node: &Node) -> Result<(String, String), String> {
+        let op = node.text.clone().unwrap_or_default();
+        if matches!(op.as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=") {
+            return self.emit_assign(node, &op);
+        }
+        if node.children.len() < 2 {
+            return Err(format!("二元运算符 {op} 缺少操作数"));
+        }
+        let (left, left_t) = self.emit_expr(&node.children[0])?;
+        let (right, right_t) = self.emit_expr(&node.children[1])?;
+        let ty = if left_t == "double" || right_t == "double" {
+            "double".to_string()
+        } else {
+            "i64".to_string()
+        };
+        let cast_left = self.widen(&left, &left_t, &ty)?;
+        let cast_right = self.widen(&right, &right_t, &ty)?;
+        let out = self.fresh();
+        let is_float = ty == "double";
+        match op.as_str() {
+            "+" => self.line(format!(
+                "{out} = {} {ty} {cast_left}, {cast_right}",
+                if is_float { "fadd" } else { "add" }
+            )),
+            "-" => self.line(format!(
+                "{out} = {} {ty} {cast_left}, {cast_right}",
+                if is_float { "fsub" } else { "sub" }
+            )),
+            "*" => self.line(format!(
+                "{out} = {} {ty} {cast_left}, {cast_right}",
+                if is_float { "fmul" } else { "mul" }
+            )),
+            "/" => self.line(format!(
+                "{out} = {} {ty} {cast_left}, {cast_right}",
+                if is_float { "fdiv" } else { "sdiv" }
+            )),
+            "%" => self.line(format!(
+                "{out} = {} {ty} {cast_left}, {cast_right}",
+                if is_float { "frem" } else { "srem" }
+            )),
+            "**" => {
+                self.line(format!("declare double @pow(double, double)"));
+                self.line(format!("{out} = call double @pow(double {cast_left}, double {cast_right})"));
+                let truncated = self.fresh();
+                self.line(format!("{truncated} = fptosi double {out} to i64"));
+                return Ok((truncated, "i64".to_string()));
+            }
+            // 比较：结果恒为 i1，再扩展成 i32 以便作条件使用
+            "<" | "<=" | ">" | ">=" | "==" | "!=" => {
+                let predicate = match (op.as_str(), ty.as_str()) {
+                    ("<", "double") => "olt",
+                    ("<=", "double") => "ole",
+                    (">", "double") => "ogt",
+                    (">=", "double") => "oge",
+                    ("==", "double") => "oeq",
+                    ("!=", "double") => "one",
+                    ("<", _) => "slt",
+                    ("<=", _) => "sle",
+                    (">", _) => "sgt",
+                    (">=", _) => "sge",
+                    ("==", _) => "eq",
+                    _ => "ne",
+                };
+                let kind = if ty == "double" { "fcmp" } else { "icmp" };
+                let cmp = self.fresh();
+                self.line(format!("{cmp} = {kind} {predicate} {ty} {cast_left}, {cast_right}"));
+                let as_int = self.fresh();
+                self.line(format!("{as_int} = zext i1 {cmp} to i32"));
+                return Ok((as_int, "i32".to_string()));
+            }
+            other => return Err(format!("LLVM 后端不支持运算符 {other}")),
+        }
+        let _ = cast_right;
+        Ok((out, ty))
+    }
+
+    /// 把条件值转成 i1。
+    fn as_i1(&mut self, value: &str, ty: &str) -> String {
+        if ty == "i1" {
+            return value.to_string();
+        }
+        let out = self.fresh();
+        if ty == "double" {
+            let cmp = self.fresh();
+            self.line(format!("{cmp} = fcmp one double {value}, 0.0"));
+            self.line(format!("{out} = or i1 {cmp}, false"));
+            return cmp;
+        }
+        let width = if ty == "i32" { "i32" } else { "i64" };
+        self.line(format!("{out} = icmp ne {width} {value}, 0"));
+        out
+    }
+
+    fn widen(&mut self, value: &str, from: &str, to: &str) -> Result<String, String> {
+        if from == to {
+            return Ok(value.to_string());
+        }
+        let out = self.fresh();
+        match (from, to) {
+            ("i64", "double") => self.line(format!("{out} = sitofp i64 {value} to double")),
+            ("i32", "i64") => self.line(format!("{out} = sext i32 {value} to i64")),
+            ("i32", "double") => self.line(format!("{out} = sitofp i32 {value} to double")),
+            ("double", "i64") => self.line(format!("{out} = fptosi double {value} to i64")),
+            _ => return Err(format!("LLVM 后端无法把 {from} 提升到 {to}")),
+        }
+        Ok(out)
+    }
+
+    fn emit_assign(&mut self, node: &Node, op: &str) -> Result<(String, String), String> {
+        let target = &node.children[0];
+        if target.kind != NodeKind::Name {
+            return Err("LLVM 后端只支持给变量赋值".to_string());
+        }
+        let name = target.text.clone().unwrap_or_default();
+        let Some(slot) = self.slots.get(&name).cloned() else {
+            return Err(format!("LLVM 后端未知变量 {name}"));
+        };
+        let (value, ty) = self.emit_expr(&node.children[1])?;
+        if op == "=" {
+            self.line(format!("store {ty} {value}, {ty}* {slot}"));
+            return Ok((value, ty));
+        }
+        // 复合赋值：读出旧值再运算
+        let old = self.fresh();
+        self.line(format!("{old} = load {ty}, {ty}* {slot}"));
+        let out = self.fresh();
+        let bin = &op[..op.len() - 1];
+        let is_float = ty == "double";
+        let instruction = match bin {
+            "+" => if is_float { "fadd" } else { "add" },
+            "-" => if is_float { "fsub" } else { "sub" },
+            "*" => if is_float { "fmul" } else { "mul" },
+            "/" => if is_float { "fdiv" } else { "sdiv" },
+            "%" => if is_float { "frem" } else { "srem" },
+            other => return Err(format!("LLVM 后端不支持复合赋值 {other}")),
+        };
+        self.line(format!("{out} = {instruction} {ty} {old}, {value}"));
+        self.line(format!("store {ty} {out}, {ty}* {slot}"));
+        Ok((out, ty))
+    }
+
+    fn emit_call(&mut self, node: &Node) -> Result<(String, String), String> {
+        let callee = node
+            .children
+            .first()
+            .ok_or_else(|| "调用缺少被调者".to_string())?;
+        if callee.kind != NodeKind::Name {
+            return Err("LLVM 后端只支持按名调用".to_string());
+        }
+        let name = callee.text.clone().unwrap_or_default();
+        let mut args: Vec<(String, String)> = Vec::new();
+        for param in node.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
+            if let Some(value) = param.children.first() {
+                args.push(self.emit_expr(value)?);
+            }
+        }
+        if name == "print" || name == "write" {
+            for (value, ty) in &args {
+                match ty.as_str() {
+                    "double" => self.line(format!("call void @hi_print_float(double {value})")),
+                    "i8*" => self.line(format!("call void @hi_print_str(i8* {value})")),
+                    _ => {
+                        let widened = self.widen(value, ty, "i64")?;
+                        self.line(format!("call void @hi_print_int(i64 {widened})"));
+                    }
+                }
+            }
+            if name == "print" {
+                self.line("call void @hi_nl()".to_string());
+            }
+            return Ok(("0".to_string(), "void".to_string()));
+        }
+        if !self.fns.contains(&name) {
+            return Err(format!("LLVM 后端未知函数 {name}"));
+        }
+        let rendered: Vec<String> = args
+            .iter()
+            .map(|(value, ty)| format!("{ty} {value}"))
+            .collect();
+        let out = self.fresh();
+        self.line(format!(
+            "{out} = call i64 @{name}({})",
+            rendered.join(", ")
+        ));
+        Ok((out, "i64".to_string()))
+    }
+}
+
+fn c_escape(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\22"),
+            '\\' => out.push_str("\\5C"),
+            '\n' => out.push_str("\\0A"),
+            '\t' => out.push_str("\\09"),
+            '\r' => out.push_str("\\0D"),
+            c if (c as u32) < 0x20 || (c as u32) > 0x7e => {
+                let mut buf = [0u8; 4];
+                for byte in c.encode_utf8(&mut buf).as_bytes() {
+                    out.push_str(&format!("\\{:02X}", byte));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push_str("\\00");
+    out
+}
