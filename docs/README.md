@@ -3,6 +3,7 @@
 | 文件 | 内容 |
 |---|---|
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
+| [engineering-notes.md](engineering-notes.md) | **工程笔记**：歧义的四个层、兜底计数、踩过的 8 个坑 |
 | [open-questions.md](open-questions.md) | 待决问题登记表（语法 / 解析 / 语义 / 工具链） |
 | [dev-environment.md](dev-environment.md) | 构建环境与本机 MSVC 问题 |
 | [decisions/0001](decisions/0001-codename-henosis.md) | 项目代号 |

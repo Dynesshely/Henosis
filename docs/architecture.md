@@ -68,6 +68,8 @@ scripts/cargo.ps1        构建封装（本机 MSVC 环境适配）
 
 `crates/henosis/tests/corpus.rs` 的 10 条测试对应这一约定：文件存在、词法往返、格式化幂等、内容保持、corpus 即格式化结果、解析零诊断、解析有产出、三项兜底为 0。
 
+工程方法（歧义消解、兜底计数、基线）见 [engineering-notes.md](engineering-notes.md)。
+
 ## 决策记录
 
 | 编号 | 内容 |
