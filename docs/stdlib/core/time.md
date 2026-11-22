@@ -1,0 +1,64 @@
+# time
+
+时间与日期。`DateTime` 是「瞬时 + 显式偏移」，`Duration` 是精确跨度；两者都不读环境。
+
+## 入口
+
+- `DateTime` —— 瞬时（内部按 UTC 基准）+ 显示偏移；偏移永远显式存在。
+- `Duration` —— 精确时长；日历月/年不在本模块（见「待定」）。
+- `DateTime.now()` 返回 UTC；要本地呈现必须显式 `at(...)`。
+- 闭合选项集：`Time.fields`（`.year` / `.month` / `.day` / `.hour` / `.minute` / `.second` / `.weekday`）、`Time.units`（`.days` / `.hours` / `.minutes` / `.seconds` / `.milliseconds`）。
+- 常量：`Time.ISO_8601`、`Time.ISO_DATE` —— 交给 `text` 的 `format` 使用的 pattern。
+
+## 函数表
+
+| 名称 | 签名 | 说明 |
+|---|---|---|
+| `now` | `DateTime.now() -> DateTime` | 当前瞬时，偏移恒为 `0`（UTC） |
+| `parse` | `DateTime.parse(s: String) -> Result<DateTime, TimeError>` | ISO-8601 / RFC 3339；缺偏移按 UTC 解释 |
+| `at` | `t.at(zone: String) -> DateTime` | 同一瞬时换 IANA 时区呈现，瞬时不变 |
+| `zone` | `t.zone -> String` | 偏移的 IANA 名；UTC 写作 `"UTC"` |
+| `add` | `t.add(d: Duration) -> DateTime` | 唯一加减写法，减法传负 `Duration` |
+| `until` | `a.until(b: DateTime) -> Duration` | 有向差；`b` 早于 `a` 时为负 |
+| `part` | `t.part(.year) -> Integer` | 按当前偏移读日历字段 |
+| `truncate` | `t.truncate(.day) -> DateTime` | 截断到单位边界，保留偏移 |
+| `Duration.of` | `Duration.of(days: Integer = 0, hours: Integer = 0, minutes: Integer = 0, seconds: Integer = 0) -> Duration` | 命名实参构造；负数表示反向 |
+| `Duration.parse` | `Duration.parse(s: String) -> Result<Duration, TimeError>` | ISO-8601 duration，如 `"P1DT2H"` |
+| `Duration.to` | `d.to(.milliseconds) -> Integer` | 换算为整数单位，向零截断 |
+| `unix` | `t.unix -> Integer` | 自 epoch 的秒数（属性，不带括号） |
+| `fromUnix` | `DateTime.fromUnix(seconds: Integer) -> DateTime` | 从秒数构造，偏移为 UTC |
+
+## 示例
+
+```henosis
+// 时区一律用 IANA 名；tzdata 的来源见「待定」
+let start = DateTime.parse("2026-11-22T09:30:00+08:00")
+
+let began = switch start {
+    Ok(t)  => t
+    Err(e) => { log(e.message()); DateTime.now() }
+}
+
+let day    = began.at("Asia/Hong_Kong").truncate(.day)
+let spent  = day.until(DateTime.now())          // Duration，可正可负
+let millis = spent.to(.milliseconds)
+
+let label = day.format(Time.ISO_DATE)           // 格式化归 text，本模块不另开一套
+print("{label} spent {millis} ms, hour {day.part(.hour)}")
+```
+
+## 边界（不做什么）
+
+- 不做格式化 —— `value.format(pattern)` 归 `text`；本模块只给出 `Time.ISO_8601` / `Time.ISO_DATE` 两个 pattern 常量与占位符表，避免出现两个格式化器。
+- 不做定时器、延时、超时 —— 那是事件源，归 `std.process`；`time` 只表示时间值，不产生时间事件，也不睡眠。
+- 不读系统本地时区 —— 读环境是平台行为；本地偏移只能由 `std.process` 的环境访问显式取出再传给 `at(...)`。core 不做隐式本地化，否则同一份代码在两台机器上打印不同结果。
+- 不做日历规则（农历、节假日、营业日、按月相加）—— 需要规则表，放 `extra`；`add(Duration)` 只做精确算术。
+- 不做单调时钟与性能计时 —— 需要平台调用，且语义与墙钟不同；由 `std` 层提供，core 不伪造一个近似物。
+
+## 待定
+
+- 时区数据来源与更新策略：内嵌 tzdata、平台 API，还是按需加载。
+- `Duration` 是否补一个「日历跨度」（1 个月 ≠ 30 天）；当前只有精确时长。
+- pattern 占位符集合：自定义 `{y}-{M}-{d}` 还是沿用 strftime 风格；占位符表归 `text` 还是归本模块。
+- 秒以下精度（毫秒 / 微秒 / 纳秒）的默认截断规则。
+- 是否提供 `Time.UTC` 常量字符串，避免手写 `"UTC"` 字面量。
