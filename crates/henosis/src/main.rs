@@ -33,6 +33,7 @@ fn main() -> ExitCode {
         "stats" => run_stats(&args[1..]),
         "run" => run_program(&args[1..]),
         "test" => run_test(&args[1..]),
+        "lint" => run_lint(&args[1..]),
         "--version" | "-V" | "version" => {
             println!("henosis {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -59,14 +60,28 @@ enum Mode {
 fn run_format(args: &[String]) -> ExitCode {
     let mut mode = Mode::Check;
     let mut paths: Vec<String> = Vec::new();
+    let mut use_stdin = false;
     for arg in args {
         match arg.as_str() {
             "--check" => mode = Mode::Check,
             "--write" | "-w" => mode = Mode::Write,
             "--stdout" => mode = Mode::Stdout,
+            "--stdin" => use_stdin = true,
             other => paths.push(other.to_string()),
         }
     }
+
+    // 编辑器场景：从标准输入读源码，格式化结果写标准输出
+    if use_stdin {
+        let mut input = String::new();
+        if std::io::Read::read_to_string(&mut std::io::stdin(), &mut input).is_err() {
+            eprintln!("读取标准输入失败");
+            return ExitCode::from(2);
+        }
+        print!("{}", format_source(&input));
+        return ExitCode::SUCCESS;
+    }
+
     if paths.is_empty() {
         eprintln!("缺少路径");
         return ExitCode::from(2);
@@ -188,6 +203,61 @@ fn run_resolve(args: &[String]) -> ExitCode {
         println!("unresolved: {}", names.join(" "));
     }
     ExitCode::SUCCESS
+}
+
+fn run_lint(args: &[String]) -> ExitCode {
+    let json = args.iter().any(|a| a == "--json");
+    let paths: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    if paths.is_empty() {
+        eprintln!("用法: henosis lint [--json] <路径>...");
+        return ExitCode::from(2);
+    }
+    let mut files = Vec::new();
+    for p in paths {
+        collect(Path::new(p), &mut files);
+    }
+    files.sort();
+    files.dedup();
+
+    let mut total = 0usize;
+    let mut errors = 0usize;
+    let mut items: Vec<String> = Vec::new();
+    for file in &files {
+        let Ok(src) = fs::read_to_string(file) else { continue };
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        for d in henosis::lint::lint(&src) {
+            total += 1;
+            if d.severity == henosis::lint::Severity::Error {
+                errors += 1;
+            }
+            if json {
+                items.push(henosis::lint::to_json(std::slice::from_ref(&d), &name));
+            } else {
+                println!(
+                    "{}:{}:{} {} [{}] {}",
+                    name,
+                    d.line,
+                    d.column,
+                    d.severity.as_str(),
+                    d.code,
+                    d.message
+                );
+            }
+        }
+    }
+    if json {
+        println!("[{}]", items.join(","));
+    } else {
+        println!("{total} 条诊断（{errors} 个错误）");
+    }
+    if errors == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
 }
 
 fn run_test(args: &[String]) -> ExitCode {

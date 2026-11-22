@@ -6,5 +6,6 @@ pub mod parser;
 pub mod symbols;
 pub mod check;
 pub mod eval;
+pub mod lint;
 pub mod value;
 pub mod scan;
