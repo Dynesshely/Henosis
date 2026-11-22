@@ -1,69 +1,127 @@
+<p align="center">
+  <img src="assets/logo/henosis-banner.svg" alt="Henosis — the standard library is the language" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://github.com/Dynesshely/Henosis/actions/workflows/ci.yml"><img src="https://github.com/Dynesshely/Henosis/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-3B6EA5?style=flat-square&logo=gnu&logoColor=white" alt="License: AGPL-3.0"></a>
+  <img src="https://img.shields.io/badge/rust-1.85%2B-D96539?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.85+">
+  <img src="https://img.shields.io/badge/status-prototype-E5A33C?style=flat-square" alt="Status: prototype">
+  <a href="https://github.com/Dynesshely/Henosis/stargazers"><img src="https://img.shields.io/github/stars/Dynesshely/Henosis?style=flat-square&logo=github&color=16161A" alt="Stars"></a>
+</p>
+
 # Henosis
 
-> 一门把「标准库」当作语言本体来设计的编程语言。
+## Introduction
 
-**Henosis**（希腊语 *ἕνωσις*，"合一"）是一个处于**前端原型阶段**的编程语言项目。它的取舍不在语法糖，而在于一个刻意的选择：
+Henosis (Greek *ἕνωσις*, "union") is a programming language built on a single bet: **the standard library is not an ecosystem attached to the language — it is part of the language.**
 
-> 传统语言把"标准库"当作语言附带的一小堆基础设施，其余交给第三方生态；
-> Henosis 把"标准库"当作语言的一部分来设计——凡是通用领域的能力，都应当开箱即得、口径一致、随语言版本一同演进。
+Most languages stay small and leave general-purpose work to third-party packages. Henosis ships it: text, collections, iterators, time, regular expressions, JSON, HTTP, files, processes, logging and testing all arrive with the compiler, share one naming scheme, and move with the language version.
 
-## 现状
+The project is a **front-end prototype**. Lexer, parser, formatter, language server and a tree-walking interpreter work today; the C and LLVM backends are in progress, and the language itself is not yet stable.
 
-| 层 | 状态 |
-|---|---|
-| 语法设计 | 基线已定（[0004](docs/decisions/0004-syntax-baseline.md)） |
-| 示例 corpus | 21 个 `.henosis`（17 基础 / 3 场景 / 1 专题） |
-| 词法器 | ✅ 无损词法 |
-| 解析器 | ✅ 语句 + 表达式（Pratt） |
-| 格式化器 | ✅ 幂等、内容保持 |
-| 解释器 | ✅ 子集可运行（`henosis run`） |
-| 语义层 | 部分：符号 / 名字解析 / 基础检查 |
+## Why a new language
 
-**32 个测试全绿**（22 单元 + 10 corpus）。
+- **One way to do a thing.** A closed library surface is cheaper to learn than five competing idioms for the same job.
+- **Declarative first.** `record` and `view` describe data and interface; chains and `|>` describe flow.
+- **Failure is a value.** `Result` and `T?`, with no `unwrap` and no exceptions — the compiler will not let you skip handling it.
+- **Machine-checkable by construction.** The examples are the specification and formatting is enforced, so tooling can reason about source code instead of guessing.
 
-## 快速开始
+## How to install
 
-```powershell
-pwsh -NoProfile -File .\scripts\cargo.ps1 test
-pwsh -NoProfile -File .\scripts\cargo.ps1 run -- format --check examples
-pwsh -NoProfile -File .\scripts\cargo.ps1 run -- parse examples\demos\01-prettier-loop.henosis
-pwsh -NoProfile -File .\scripts\cargo.ps1 run -- stats examples
-pwsh -NoProfile -File .\scripts\cargo.ps1 run -- run examples\runnable\02-fib.henosis
+Henosis builds from source and needs **Rust 1.85 or newer** (edition 2024). A C compiler is required only for the C backend.
+
+```bash
+git clone https://github.com/Dynesshely/Henosis.git
+cd Henosis
+cargo build --release
+./target/release/henosis --version
 ```
 
-> 为什么要用封装脚本：本机 VS 的某个 MSVC 工具集缺少 `msvcrt.lib`，脚本会挑一个完整的。详见 [dev-environment.md](docs/dev-environment.md)。
+On Windows, use the wrapper script — it picks a complete MSVC toolset when the default one is missing:
 
-## 看几个例子
+```powershell
+pwsh -NoProfile -File .\scripts\cargo.ps1 build --release
+```
 
-| 文件 | 展示什么 |
-|---|---|
-| [01-hello-world](examples/basic/01-hello-world.henosis) | 入口约定 |
-| [08-chain-and-pipeline](examples/basic/08-chain-and-pipeline.henosis) | 链式 / 管道 / `record` / `view` |
-| [09-error-handling](examples/basic/09-error-handling.henosis) | `Result` + `?` + 可空值，没有 `unwrap` |
-| [13-numerics-and-decorators](examples/basic/13-numerics-and-decorators.henosis) | 数值双模式与修饰器 |
-| [demos/01-prettier-loop](examples/demos/01-prettier-loop.henosis) | 扁平化嵌套循环与 `for(x)` 标记 |
-| [scenarios/01-web-api](examples/scenarios/01-web-api.henosis) | 真实场景：路由、校验、持久化、测试 |
+Editor support ships separately: a VS Code extension with syntax highlighting, completion and LSP integration lives in `editors/vscode`.
 
-## 目录
+## Your first Henosis
 
-| 路径 | 内容 |
-|---|---|
-| `docs/` | [语言导览](docs/tour.md)、[架构总览](docs/architecture.md)、[工程笔记](docs/engineering-notes.md)、[决策记录](docs/decisions/) |
-| `crates/henosis` | 前端原型：词法、解析、格式化、CLI |
-| `examples/` | 语法样本（**示例即规范**） |
-| `scripts/cargo.ps1` | 构建封装 |
+Write `hello.henosis`:
 
-## 设计原则
+```henosis
+print("hello, world")
+```
 
-1. **标准库即语言本体**——三层：`core` / `std` / `extra`，随 SDK 预编译分发。
-2. **链式 + 声明式为主**——`a.b().c()`、`|>`、`record`、`view`。
-3. **数据与处理分离**——复制/移动只属于数据；函数是不可变代码对象。
-4. **可机器验证**——强制格式化、结构化诊断、示例即测试。
+Run it:
 
-## 命名
+```bash
+henosis run hello.henosis
+```
 
-`Henosis` 取自希腊语"合一"。选它是因为这个项目的核心主张是"收束为一"，而不是"自给自足"或"拒绝外部"——后者会把语言做成一种防御姿态。
+Chains are the everyday surface — collections, lazy iterators and closed option sets:
 
----
+```henosis
+let xs = [1, 2, 3, 4, 5, 6]
+print(xs.iter().map(x => x * x).filter(x => x % 2 == 0).to(.list))
+```
 
-English: **Henosis** is a programming language in which the standard library is designed as part of the language itself, not as an optional attached ecosystem. Currently in front-end prototype stage: lexer, parser and formatter are implemented and covered by a corpus of 21 example programs.
+Errors are values too:
+
+```henosis
+switch Integer.parse("42") {
+    Ok(v) => print("parsed {v}")
+    Err(e) => print("failed: {e}")
+}
+```
+
+## How to contribute
+
+- **Read the decisions first.** Every syntax rule has an ADR in `docs/decisions/` explaining why it exists; proposals without that context are hard to evaluate.
+- **Examples are the specification.** A syntax change is accepted only when the whole corpus still passes:
+
+```bash
+cargo test
+cargo run --quiet -- format --check examples
+```
+
+- **Open questions go to `docs/open-questions.md`** before they become pull requests.
+- Issues and pull requests are welcome; small, focused changes with a test are the easiest to merge.
+
+## Structure
+
+```text
+crates/henosis/   lexer, parser, formatter, semantic checks, interpreter, backends
+examples/         executable specification — syntax samples, runnable programs, real scenarios
+docs/             architecture, ADRs, standard library reference
+editors/vscode/   language server client and editor integration
+assets/           brand assets (banner, logo, icons)
+scripts/          build helpers
+```
+
+## Stars History
+
+<p align="center">
+  <a href="https://star-history.com/#Dynesshely/Henosis&Date">
+    <img alt="Star history" src="https://api.star-history.com/svg?repos=Dynesshely/Henosis&type=Date&theme=dark" width="92%">
+  </a>
+</p>
+
+## Contributors
+
+<p align="center">
+  <a href="https://github.com/Dynesshely/Henosis/graphs/contributors">
+    <img alt="Contributors" src="https://contrib.rocks/image?repo=Dynesshely/Henosis">
+  </a>
+</p>
+
+## LICENSE
+
+Henosis is released under the **GNU Affero General Public License v3.0**. The full text is in [LICENSE](LICENSE).
+
+AGPL-3.0 keeps modified versions open — including versions offered to users over a network.
+
+**Additional licensing.** If AGPL-3.0 does not fit your case — for example, embedding Henosis in a closed-source product, or operating a modified version as a service without publishing your changes — a separate license can be granted. Open an issue, reach out to [@Dynesshely](https://github.com/Dynesshely), or write to dynesshely@gmail.com.
+
+Copyright © 2026 Dynesshely.
