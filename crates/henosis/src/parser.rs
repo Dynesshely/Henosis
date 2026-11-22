@@ -15,7 +15,7 @@ pub enum NodeKind {
     Module, Import, Decl, TypeAlias, Fn, Class, Record, Interface, Extend, Test, Macro,
     DecorationSet, View, Transaction, For, While, If, Switch, Block, ExprStmt,
     Literal, Name, DotName, Member, Call, Index, Binary, Unary, Postfix, List, Map, Tuple,
-    Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker, With, Expect, OnFail, ViewItem, ModulePath, Quote, TypeNullable, DecoratedType, Decorator, UnionType, ImportBinding,
+    Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker, With, Expect, OnFail, ViewItem, ModulePath, Quote, TypeNullable, DecoratedType, Decorator, UnionType, ImportBinding, Wildcard,
 }
 
 impl NodeKind {
@@ -40,7 +40,7 @@ impl NodeKind {
             NodeKind::ViewItem => "ViewItem", NodeKind::ModulePath => "ModulePath",
             NodeKind::Quote => "Quote", NodeKind::TypeNullable => "TypeNullable",
             NodeKind::DecoratedType => "DecoratedType", NodeKind::Decorator => "Decorator",
-            NodeKind::UnionType => "UnionType", NodeKind::ImportBinding => "ImportBinding",
+            NodeKind::UnionType => "UnionType", NodeKind::ImportBinding => "ImportBinding", NodeKind::Wildcard => "Wildcard",
         }
     }
 }
@@ -84,7 +84,14 @@ pub fn parse(src: &str) -> ParseResult {
     if tokens.last().map(|t| t.kind) != Some(TokenKind::Eof) {
         tokens.push(Token { kind: TokenKind::Eof, start: src.len(), end: src.len() });
     }
-    let mut parser = Parser { src, tokens: &tokens, pos: 0, diags: Vec::new(), stats: Stats::default() };
+    let mut parser = Parser {
+        src,
+        tokens: &tokens,
+        pos: 0,
+        diags: Vec::new(),
+        stats: Stats::default(),
+        in_pattern: false,
+    };
     let root = parser.parse_module();
     let diags = std::mem::take(&mut parser.diags);
     let stats = parser.stats;
@@ -103,6 +110,8 @@ struct Parser<'a> {
     pos: usize,
     diags: Vec<Diag>,
     stats: Stats,
+    /// 处于模式位置时为真：禁止把 `标识符 =>` 解析成裸 lambda
+    in_pattern: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -1014,52 +1023,146 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// 模式：`_` / 字面量 / 名字 / 元组 / 变体调用。
+    fn parse_pattern(&mut self) -> Option<Node> {
+        let was_in_pattern = self.in_pattern;
+        self.in_pattern = true;
+        let result = self.parse_pattern_inner();
+        self.in_pattern = was_in_pattern;
+        result
+    }
+
+    fn parse_pattern_inner(&mut self) -> Option<Node> {
+        let save = self.pos;
+        self.skip_newlines();
+        if self.at_word("_") {
+            let start = self.pos;
+            self.pos += 1;
+            return Some(Node { kind: NodeKind::Wildcard, start, end: self.pos, text: None, children: Vec::new() });
+        }
+        if self.at_punct("(") {
+            let start = self.pos;
+            self.pos += 1;
+            let mut items = Vec::new();
+            loop {
+                self.skip_newlines();
+                if self.at_eof() || self.at_punct(")") {
+                    if self.at_punct(")") {
+                        self.pos += 1;
+                    }
+                    break;
+                }
+                match self.parse_pattern() {
+                    Some(node) => items.push(node),
+                    None => break,
+                }
+                self.skip_newlines();
+                if self.at_punct(",") {
+                    self.pos += 1;
+                    continue;
+                }
+                if self.at_punct(")") {
+                    self.pos += 1;
+                }
+                break;
+            }
+            return Some(Node { kind: NodeKind::Tuple, start, end: self.pos, text: None, children: items });
+        }
+        match self.try_parse_expr() {
+            Some(node) => Some(node),
+            None => {
+                self.pos = save;
+                None
+            }
+        }
+    }
+
     fn parse_switch_body(&mut self) -> Node {
         let start = self.pos;
         self.pos += 1;
         let mut children = Vec::new();
         loop {
             self.skip_newlines();
-            while self.at_punct(",") { self.pos += 1; self.skip_newlines(); }
-            if self.at_eof() { self.diag("switch 分支未闭合"); break; }
-            if self.at_punct("}") { self.pos += 1; break; }
+            while self.at_punct(",") {
+                self.pos += 1;
+                self.skip_newlines();
+            }
+            if self.at_eof() {
+                self.diag("switch 分支未闭合");
+                break;
+            }
+            if self.at_punct("}") {
+                self.pos += 1;
+                break;
+            }
+
+            // 一个分支可以有多个逗号分隔的模式
             let pat_start = self.pos;
-            let mut depth = 0i32;
-            while !self.at_eof() {
-                let here = self.kind();
-                if here == TokenKind::Punct {
-                    match self.text() {
-                        "(" | "[" | "{" => depth += 1,
-                        ")" | "]" | "}" if depth > 0 => depth -= 1,
-                        "=>" if depth == 0 => break,
-                        ")" | "]" | "}" => break,
-                        _ => {}
+            let mut patterns = Vec::new();
+            loop {
+                match self.parse_pattern() {
+                    Some(p) => patterns.push(p),
+                    None => break,
+                }
+                let save = self.pos;
+                self.skip_newlines();
+                if self.at_punct(",") {
+                    self.pos += 1;
+                    continue;
+                }
+                self.pos = save;
+                break;
+            }
+            if patterns.is_empty() {
+                // 回退：直接扫到 =>
+                while !self.at_eof() && !self.at_punct("=>") && self.kind() != TokenKind::Newline {
+                    self.pos += 1;
+                }
+            }
+            if !self.at_punct("=>") {
+                self.diag("switch 分支缺少 =>");
+                self.consume_expression_until_line_end();
+                continue;
+            }
+            let pat_end = self.pos;
+            self.pos += 1; // =>
+            self.skip_newlines();
+            let body_node = if self.at_punct("{") {
+                self.parse_block()
+            } else {
+                match self.try_parse_expr() {
+                    Some(e) => e,
+                    None => {
+                        self.consume_expression_until_line_end();
+                        continue;
                     }
                 }
-                if here == TokenKind::Newline && depth == 0 { break; }
-                self.pos += 1;
-            }
-            let pattern = Node {
-                kind: NodeKind::Pattern, start: pat_start, end: self.pos,
-                text: None, children: Vec::new(),
             };
-            if !self.at_punct("=>") { children.push(pattern); break; }
-            self.pos += 1;
-            self.skip_newlines();
-            let body = if self.at_punct("{") { self.parse_block() }
-                else {
-                    match self.try_parse_expr() {
-                        Some(e) => e,
-                        None => { self.consume_expression_until_line_end(); continue; }
-                    }
-                };
-            let (s, e) = (pattern.start, body.end);
+            let end = body_node.end;
             children.push(Node {
-                kind: NodeKind::Binary, start: s, end: e,
-                text: Some("=>".into()), children: vec![pattern, body],
+                kind: NodeKind::Binary,
+                start: pat_start,
+                end,
+                text: Some("=>".into()),
+                children: vec![
+                    Node {
+                        kind: NodeKind::Pattern,
+                        start: pat_start,
+                        end: pat_end,
+                        text: None,
+                        children: patterns,
+                    },
+                    body_node,
+                ],
             });
         }
-        Node { kind: NodeKind::Block, start, end: self.pos, text: Some("switch".into()), children }
+        Node {
+            kind: NodeKind::Block,
+            start,
+            end: self.pos,
+            text: Some("switch".into()),
+            children,
+        }
     }
 
     fn parse_block(&mut self) -> Node {
@@ -1382,7 +1485,7 @@ impl<'a> Parser<'a> {
                 }
                 if t == "if" { return self.parse_if_expr(start); }
                 if t == "switch" { return self.parse_switch_expr(start); }
-                if self.text_at(self.pos + 1) == "=>" {
+                if self.text_at(self.pos + 1) == "=>" && !self.in_pattern {
                     self.pos += 1;
                     let param = Node { kind: NodeKind::Param, start, end: self.pos,
                         text: Some(t.to_string()), children: Vec::new() };
@@ -1723,6 +1826,27 @@ mod tests {
         let union = &alias.children[0];
         assert_eq!(union.kind, NodeKind::UnionType);
         assert_eq!(union.children.len(), 3);
+    }
+
+    #[test]
+    fn switch_arm_supports_multiple_patterns() {
+        let src = "fn f() {\n    switch x {\n        \"a\", \"b\" => 1\n        _ => 2\n    }\n}\n";
+        let r = parse(src);
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        fn first_arm(node: &Node) -> Option<&Node> {
+            if node.kind == NodeKind::Pattern && node.children.len() == 2 {
+                return Some(node);
+            }
+            node.children.iter().find_map(first_arm)
+        }
+        assert!(first_arm(&r.root).is_some());
+    }
+
+    #[test]
+    fn bare_lambda_still_works_outside_patterns() {
+        let r = parse("let f = x => x + 1\n");
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        assert_eq!(r.root.children[0].children[0].kind, NodeKind::Lambda);
     }
 
     #[test]

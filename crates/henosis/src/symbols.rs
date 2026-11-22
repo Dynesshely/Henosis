@@ -160,6 +160,26 @@ fn walk(
         }
     }
 
+    // union 变体：type X = A | B | C 的成员在当作用域可见
+    if node.kind == NodeKind::TypeAlias {
+        if let Some(union) = node
+            .children
+            .iter()
+            .find(|c| c.kind == NodeKind::UnionType)
+        {
+            for member in &union.children {
+                if let Some(name) = member.text.clone() {
+                    table.symbols.push(Symbol {
+                        name,
+                        kind: "variant",
+                        scope,
+                        start: member.start,
+                    });
+                }
+            }
+        }
+    }
+
     // 进入新作用域
     let child_scope = if matches!(node.kind, NodeKind::Fn)
         || (node.kind == NodeKind::Block
@@ -219,6 +239,15 @@ mod tests {
 
 #[cfg(test)]
 mod resolve_tests {
+    #[test]
+    fn union_variant_resolves_as_value() {
+        let root = parse("type Action = Attack | Flee\nlet a = Attack\n").root;
+        let table = collect(&root);
+        let resolution = resolve(&root, &table);
+        let hit = resolution.resolved.iter().find(|r| r.name == "Attack").unwrap();
+        assert_eq!(table.symbols[hit.target].kind, "variant");
+    }
+
     use super::*;
     use crate::parser::parse;
 

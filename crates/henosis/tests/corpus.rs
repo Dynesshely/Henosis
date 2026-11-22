@@ -197,8 +197,9 @@ fn no_duplicate_definitions() {
 
 /// 已解析名字的下限与未解析名字的上限。
 /// 未解析大多是标准库/前奏（print）与 union 变体，属已知欠账；这两个数字只准好转。
-const RESOLVED_FLOOR: usize = 191;
-const UNRESOLVED_CEILING: usize = 154;
+const RESOLVED_FLOOR: usize = 205;
+// 模式结构化之后，分支里的名字（Attack / Ok / Err …）第一次可见，所以上限比此前更高。
+const UNRESOLVED_CEILING: usize = 164;
 
 #[test]
 fn name_resolution_is_stable() {
