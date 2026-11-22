@@ -15,7 +15,7 @@ pub enum NodeKind {
     Module, Import, Decl, TypeAlias, Fn, Class, Record, Interface, Extend, Test, Macro,
     DecorationSet, View, Transaction, For, While, If, Switch, Block, ExprStmt,
     Literal, Name, DotName, Member, Call, Index, Binary, Unary, Postfix, List, Map, Tuple,
-    Lambda, IfExpr, SwitchExpr, Pattern, Param,
+    Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type,
 }
 
 impl NodeKind {
@@ -35,7 +35,7 @@ impl NodeKind {
             NodeKind::List => "List", NodeKind::Map => "Map", NodeKind::Tuple => "Tuple",
             NodeKind::Lambda => "Lambda", NodeKind::IfExpr => "IfExpr",
             NodeKind::SwitchExpr => "SwitchExpr", NodeKind::Pattern => "Pattern",
-            NodeKind::Param => "Param",
+            NodeKind::Param => "Param", NodeKind::Field => "Field", NodeKind::Type => "Type",
         }
     }
 }
@@ -194,6 +194,17 @@ impl<'a> Parser<'a> {
 
     fn parse_block_stmt(&mut self, start: usize, kind: NodeKind) -> Node {
         let mut children = Vec::new();
+        self.pos += 1; // 关键字
+
+        if kind == NodeKind::Fn {
+            if self.kind() == TokenKind::Ident {
+                self.pos += 1; // 函数名
+            }
+            if self.at_punct("(") {
+                children.extend(self.parse_params_until_rparen());
+            }
+        }
+
         let mut depth = 0i32;
         while !self.at_eof() {
             let here = self.kind();
@@ -201,15 +212,201 @@ impl<'a> Parser<'a> {
                 match self.text() {
                     "(" | "[" => depth += 1,
                     ")" | "]" => depth -= 1,
-                    "{" if depth <= 0 => { children.push(self.parse_block()); break; }
+                    "{" if depth <= 0 => {
+                        let body = if matches!(
+                            kind,
+                            NodeKind::Record | NodeKind::Class | NodeKind::Interface
+                        ) {
+                            self.parse_type_body()
+                        } else {
+                            self.parse_block()
+                        };
+                        children.push(body);
+                        break;
+                    }
                     _ => {}
                 }
-            } else if here == TokenKind::Newline && depth <= 0 { break; }
+            } else if here == TokenKind::Newline && depth <= 0 {
+                break;
+            }
             self.pos += 1;
         }
         let mut node = self.node(kind, start);
         node.children = children;
         node
+    }
+
+    /// 形参列表：解析到匹配的 ) 为止，返回 Param 节点。
+    fn parse_params_until_rparen(&mut self) -> Vec<Node> {
+        let mut params = Vec::new();
+        self.pos += 1; // '('
+        loop {
+            self.skip_newlines();
+            if self.at_eof() {
+                self.diag("形参列表未闭合");
+                break;
+            }
+            if self.at_punct(")") {
+                self.pos += 1;
+                break;
+            }
+            let param_start = self.pos;
+            let name = if self.kind() == TokenKind::Ident || self.kind() == TokenKind::Backtick {
+                let n = self.text().to_string();
+                self.pos += 1;
+                n
+            } else {
+                String::new()
+            };
+            let mut children = Vec::new();
+            if self.at_punct(":") {
+                self.pos += 1;
+                let ty_start = self.pos;
+                let mut depth = 0i32;
+                while !self.at_eof() && self.kind() != TokenKind::Newline {
+                    if self.at_punct("(") || self.at_punct("[") || self.at_punct("<") {
+                        depth += 1;
+                    } else if self.at_punct(")") || self.at_punct("]") || self.at_punct(">") {
+                        depth -= 1;
+                    }
+                    if depth <= 0 && (self.at_punct(",") || self.at_punct(")")) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                let text = self.src
+                    [self.tokens[ty_start].start..self.tokens[self.pos.saturating_sub(1)].end]
+                    .to_string();
+                children.push(Node {
+                    kind: NodeKind::Type,
+                    start: ty_start,
+                    end: self.pos,
+                    text: Some(text),
+                    children: Vec::new(),
+                });
+            }
+            params.push(Node {
+                kind: NodeKind::Param,
+                start: param_start,
+                end: self.pos,
+                text: Some(name),
+                children,
+            });
+            self.skip_newlines();
+            if self.at_punct(",") {
+                self.pos += 1;
+                continue;
+            }
+            if self.at_punct(")") {
+                self.pos += 1;
+                break;
+            }
+            break;
+        }
+        params
+    }
+
+    /// record / class / interface 的体：字段与方法混排。
+    fn parse_type_body(&mut self) -> Node {
+        let start = self.pos;
+        self.pos += 1; // '{'
+        let mut children = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.at_eof() {
+                self.diag("类型体未闭合");
+                break;
+            }
+            if self.at_punct("}") {
+                self.pos += 1;
+                break;
+            }
+            let before = self.pos;
+            let first = self.text();
+            let node = if BLOCK_KEYWORDS.contains(&first)
+                || matches!(first, "for" | "while" | "if" | "switch")
+                || self.call_shape_followed_by_block()
+            {
+                self.parse_stmt()
+            } else {
+                self.parse_field().or_else(|| self.parse_stmt())
+            };
+            if let Some(n) = node {
+                children.push(n);
+            }
+            if self.pos == before {
+                self.diag("类型体解析无法推进");
+                self.pos += 1;
+            }
+        }
+        Node {
+            kind: NodeKind::Block,
+            start,
+            end: self.pos,
+            text: Some("type-body".into()),
+            children,
+        }
+    }
+
+    /// 字段声明：可选 @decorator、name、可选 : Type、可选 = default。
+    fn parse_field(&mut self) -> Option<Node> {
+        let start = self.pos;
+        while self.at_punct("@") {
+            self.pos += 1;
+            if self.kind() == TokenKind::Ident {
+                self.pos += 1;
+            }
+        }
+        if self.kind() != TokenKind::Ident && self.kind() != TokenKind::Backtick {
+            self.pos = start;
+            return None;
+        }
+        let name = self.text().to_string();
+        self.pos += 1;
+        if !self.at_punct(":") {
+            self.pos = start;
+            return None;
+        }
+        self.pos += 1;
+        let ty_start = self.pos;
+        let mut depth = 0i32;
+        while !self.at_eof() && self.kind() != TokenKind::Newline {
+            if self.at_punct("(") || self.at_punct("[") || self.at_punct("<") {
+                depth += 1;
+            } else if self.at_punct(")") || self.at_punct("]") || self.at_punct(">") {
+                depth -= 1;
+            }
+            if depth <= 0 && self.at_punct("=") {
+                break;
+            }
+            self.pos += 1;
+        }
+        let mut children = Vec::new();
+        if self.pos > ty_start {
+            let text = self.src
+                [self.tokens[ty_start].start..self.tokens[self.pos.saturating_sub(1)].end]
+                .to_string();
+            children.push(Node {
+                kind: NodeKind::Type,
+                start: ty_start,
+                end: self.pos,
+                text: Some(text),
+                children: Vec::new(),
+            });
+        }
+        if self.at_punct("=") {
+            self.pos += 1;
+            if let Some(expr) = self.try_parse_expr() {
+                children.push(expr);
+            }
+        }
+        Some(Node {
+            kind: NodeKind::Field,
+            start,
+            end: self.pos,
+            text: Some(name),
+            children,
+        })
     }
 
     fn parse_control(&mut self, start: usize, keyword: &str) -> Node {
