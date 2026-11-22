@@ -39,3 +39,24 @@ static void hi_check_div(hi_int b) {
         exit(1);
     }
 }
+
+/* ---- 列表（整数元素） ---- */
+typedef struct {
+    hi_int len;
+    hi_int *items;
+} hi_ilist;
+
+static void hi_print_ilist(hi_ilist list) {
+    hi_print_str("[");
+    for (hi_int i = 0; i < list.len; i++) {
+        if (i > 0) hi_print_str(", ");
+        hi_print_int(list.items[i]);
+    }
+    hi_print_str("]");
+}
+
+static hi_int hi_ilist_sum(hi_ilist list) {
+    hi_int total = 0;
+    for (hi_int i = 0; i < list.len; i++) total += list.items[i];
+    return total;
+}
