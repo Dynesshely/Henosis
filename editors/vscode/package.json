@@ -89,7 +89,7 @@
     "check:grammar": "node tools/grammar-check/run.mjs",
     "check:format": "node tools/format-check/run.mjs",
     "check": "npm run compile && npm run check:grammar && npm run check:format",
-    "package": "vsce package --no-dependencies --out dist/vscode-henosis.vsix"
+    "package": "node scripts/ensure-dist.mjs && vsce package --no-dependencies --out dist/vscode-henosis.vsix"
   },
   "devDependencies": {
     "@types/node": "^20.19.0",

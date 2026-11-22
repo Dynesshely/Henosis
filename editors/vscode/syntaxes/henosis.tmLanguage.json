@@ -122,7 +122,7 @@
     },
     "escape": {
       "name": "constant.character.escape.henosis",
-      "match": "\\\\(?:[{}()\"'`\\\\ntr0])"
+      "match": "\\\\(?:[{}\"ntr]|\\\\)"
     },
     "interpolation": {
       "name": "meta.interpolation.henosis",
@@ -134,6 +134,9 @@
         },
         {
           "include": "#keyword"
+        },
+        {
+          "include": "#language-var"
         },
         {
           "include": "#member"

@@ -22,8 +22,10 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const extensionRoot = path.resolve(here, '..', '..');
 const compiledPath = path.join(extensionRoot, 'out', 'format.js');
 
-const DEFAULT_EXE = 'D:\\Projects\\Dynesshely\\Henosis\\target\\debug\\henosis.exe';
-const DEFAULT_EXAMPLES = 'D:\\Projects\\Dynesshely\\Henosis\\examples';
+// 默认值按仓库相对位置推导：editors/vscode → 仓库根 → target/debug/henosis.exe、examples。
+const REPO_ROOT = path.resolve(extensionRoot, '..', '..');
+const DEFAULT_EXE = path.join(REPO_ROOT, 'target', 'debug', process.platform === 'win32' ? 'henosis.exe' : 'henosis');
+const DEFAULT_EXAMPLES = path.join(REPO_ROOT, 'examples');
 
 const results = [];
 let unhandledRejection = '';

@@ -2,6 +2,7 @@
 .github/**
 src/**
 tools/**
+scripts/**
 docs/**
 **/*.map
 **/*.ts
