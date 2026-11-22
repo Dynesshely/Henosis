@@ -21,6 +21,20 @@ pub struct Backend<'a> {
     records: std::collections::HashMap<String, Vec<(String, String)>>,
     /// 变量名 → 记录名
     record_vars: std::collections::HashMap<String, String>,
+    /// 类名 → [(字段名, C 类型)]
+    classes: std::collections::HashMap<String, Vec<(String, String)>>,
+    /// (类名, 方法名) → C 返回类型
+    method_returns: std::collections::HashMap<(String, String), String>,
+    /// 记录名 → extend 加上的方法
+    extend_methods: std::collections::HashMap<String, Vec<(String, Node)>>,
+    /// 接口名 → [(方法名, 节点)]
+    interfaces: std::collections::HashMap<String, Vec<(String, Node)>>,
+    /// 类名 → 实现的接口名
+    class_implements: std::collections::HashMap<String, Vec<String>>,
+    /// 类名 → [(方法名, 节点)]
+    class_methods: std::collections::HashMap<String, Vec<(String, Node)>>,
+    /// 变量名 → 类名
+    class_vars: std::collections::HashMap<String, String>,
     /// 变量名 → 是整数列表
     lists: HashSet<String>,
     /// 静态数组：名字 → 元素
@@ -47,6 +61,13 @@ pub fn compile(src: &str) -> Result<String, String> {
         fn_returns: std::collections::HashMap::new(),
         records: std::collections::HashMap::new(),
         record_vars: std::collections::HashMap::new(),
+        method_returns: std::collections::HashMap::new(),
+        extend_methods: std::collections::HashMap::new(),
+        interfaces: std::collections::HashMap::new(),
+        class_implements: std::collections::HashMap::new(),
+        classes: std::collections::HashMap::new(),
+        class_methods: std::collections::HashMap::new(),
+        class_vars: std::collections::HashMap::new(),
         lists: HashSet::new(),
         arrays: Vec::new(),
         lines: Vec::new(),
@@ -112,6 +133,75 @@ impl<'a> Backend<'a> {
             let name = self.text(node.start + 1).to_string();
             if !name.is_empty() && node.children.iter().any(|c| c.kind == NodeKind::UnionType) {
                 self.union_types.insert(name);
+            }
+        }
+        if node.kind == NodeKind::Extend {
+            if let Some(name) = &node.text {
+                if let Some(fields) = self.records.get(name).cloned() {
+                    let mut methods: Vec<(String, Node)> = Vec::new();
+                    for child in &node.children {
+                        if child.kind == NodeKind::Block {
+                            for member in &child.children {
+                                if member.kind == NodeKind::Fn {
+                                    if let Some(method) = &member.text {
+                                        methods.push((method.clone(), member.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.extend_methods.insert(name.clone(), methods);
+                    let _ = fields;
+                }
+            }
+        }
+        if node.kind == NodeKind::Interface {
+            if let Some(name) = &node.text {
+                let mut methods: Vec<(String, Node)> = Vec::new();
+                for child in &node.children {
+                    if child.kind == NodeKind::Block {
+                        for member in &child.children {
+                            if member.kind == NodeKind::Fn {
+                                if let Some(method) = &member.text {
+                                    methods.push((method.clone(), member.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                self.interfaces.insert(name.clone(), methods);
+            }
+        }
+        if node.kind == NodeKind::Class {
+            if let Some(name) = &node.text {
+                let implemented: Vec<String> = node
+                    .children
+                    .iter()
+                    .filter(|c| c.kind == NodeKind::Implements)
+                    .flat_map(|c| c.children.iter())
+                    .filter_map(|t| t.text.clone())
+                    .collect();
+                if !implemented.is_empty() {
+                    self.class_implements.insert(name.clone(), implemented);
+                }
+                let fields = crate::eval::class_fields(self.src, self.tokens, node)
+                    .into_iter()
+                    .map(|(field, ty)| (field, c_type_of(&ty).to_string()))
+                    .collect::<Vec<_>>();
+                let mut methods: Vec<(String, Node)> = Vec::new();
+                for child in &node.children {
+                    if child.kind == NodeKind::Block {
+                        for member in &child.children {
+                            if member.kind == NodeKind::Fn {
+                                if let Some(method) = &member.text {
+                                    methods.push((method.clone(), member.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                self.classes.insert(name.clone(), fields);
+                self.class_methods.insert(name.clone(), methods);
             }
         }
         if node.kind == NodeKind::Record {
@@ -184,12 +274,78 @@ impl<'a> Backend<'a> {
             }
             self.lines.push(format!("}} {name};"));
         }
+        // 接口：默认方法生成 hi_iface_Interface_method(hi_cls_Class self, ...)
+        let interface_names: Vec<String> = self.interfaces.keys().cloned().collect();
+
+        // 类：typedef struct + 方法函数（静态分派）
+        let mut class_names: Vec<String> = self.classes.keys().cloned().collect();
+        class_names.sort();
+        for name in &class_names {
+            let fields = &self.classes[name];
+            let cname = format!("hi_cls_{name}");
+            if fields.is_empty() {
+                self.lines.push(format!("typedef struct {{ char _empty; }} {cname};"));
+            } else {
+                self.lines.push("typedef struct {".to_string());
+                for (field, ty) in fields {
+                    self.lines
+                        .push(format!("    {ty} {field};"));
+                }
+                self.lines.push(format!("}} {cname};"));
+            }
+        }
+        self.lines.push(String::new());
+
         if !records.is_empty() {
             self.lines.push(String::new());
         }
         for (name, fields) in &records {
             self.emit_record_printer(name, fields);
         }
+        // extend 方法：hi_ext_Record_method(Record self, ...)
+        let mut extend_names: Vec<String> = self.extend_methods.keys().cloned().collect();
+        extend_names.sort();
+        for record in &extend_names {
+            let methods = self.extend_methods[record].clone();
+            for (method, node) in &methods {
+                self.emit_extend_method(record, method, node)?;
+            }
+        }
+
+        // 接口默认方法：为每个实现了该接口的类各生成一份
+        for interface in &interface_names {
+            let methods = self.interfaces[interface].clone();
+            let mut implementors: Vec<String> = self
+                .class_implements
+                .iter()
+                .filter(|(_, list)| list.contains(interface))
+                .map(|(name, _)| name.clone())
+                .collect();
+            implementors.sort();
+            for class in &implementors {
+                let implemented = self
+                    .class_methods
+                    .get(class)
+                    .map(|list| list.iter().map(|(m, _)| m.clone()).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                for (method, node) in &methods {
+                    if implemented.contains(method) {
+                        continue; // 类自己实现了，优先用自己的
+                    }
+                    self.emit_iface_method(class, interface, method, node)?;
+                }
+            }
+        }
+
+        // 类方法：静态分派，第一个参数是 self
+        for name in &class_names {
+            let fields = self.classes[name].clone();
+            let methods = self.class_methods.get(name).cloned().unwrap_or_default();
+            for (method, node) in &methods {
+                self.emit_class_method(name, &fields, method, node)?;
+            }
+        }
+
         for item in &root.children {
             if item.kind == NodeKind::Fn {
                 self.emit_fn(item)?;
@@ -243,6 +399,158 @@ impl<'a> Backend<'a> {
         self.lines.push("    hi_print_str(\" }\");".to_string());
         self.lines.push("}".to_string());
         self.lines.push(String::new());
+    }
+
+    /// 接口默认方法：hi_cls_Class_method(hi_cls_Class self, ...)。
+    fn emit_iface_method(
+        &mut self,
+        class: &str,
+        _interface: &str,
+        method: &str,
+        node: &Node,
+    ) -> Result<(), String> {
+        let ctype = format!("hi_cls_{class}");
+        let fields = self.classes.get(class).cloned().unwrap_or_default();
+        for (field, ty) in &fields {
+            match ty.as_str() {
+                "hi_float" => self.declare_float(field),
+                "const char*" => self.declare_string(field),
+                _ => self.declare_int(field),
+            }
+        }
+        let mut params = vec![format!("{ctype} self")];
+        for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
+            let name = param.text.clone().unwrap_or_default();
+            let ty = param
+                .children
+                .iter()
+                .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
+                .and_then(|c| c.text.clone())
+                .unwrap_or_else(|| "Integer".to_string());
+            params.push(format!("{} {name}", c_type_of(&ty)));
+        }
+        let ret = self.return_ctype(node);
+        self.method_returns
+            .insert((class.to_string(), method.to_string()), ret.clone());
+        self.lines.push(format!(
+            "{ret} {ctype}_{method}({}) {{",
+            params.join(", ")
+        ));
+        self.indent += 1;
+        for (field, ty) in &fields {
+            self.lines
+                .push(format!("    {ty} {field} = self.{field};"));
+        }
+        let _ = &fields;
+        if let Some(body) = crate::eval::body_for(node) {
+            self.emit_body(body, &ret)?;
+        } else {
+            self.line(format!("return {};", zero_of_ctype(&ret)));
+        }
+        self.indent -= 1;
+        self.lines.push("}".to_string());
+        self.lines.push(String::new());
+        Ok(())
+    }
+
+    /// extend 方法：hi_ext_Record_method(Record self, ...)，字段在方法体内可见。
+    fn emit_extend_method(
+        &mut self,
+        record: &str,
+        method: &str,
+        node: &Node,
+    ) -> Result<(), String> {
+        let fields = self.records.get(record).cloned().unwrap_or_default();
+        for (field, ty) in &fields {
+            match ty.as_str() {
+                "hi_float" => self.declare_float(field),
+                "const char*" => self.declare_string(field),
+                _ => self.declare_int(field),
+            }
+        }
+        let mut params = vec![format!("{record} self")];
+        for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
+            let name = param.text.clone().unwrap_or_default();
+            let ty = param
+                .children
+                .iter()
+                .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
+                .and_then(|c| c.text.clone())
+                .unwrap_or_else(|| "Integer".to_string());
+            params.push(format!("{} {name}", c_type_of(&ty)));
+        }
+        let ret = self.return_ctype(node);
+        self.method_returns
+            .insert((record.to_string(), method.to_string()), ret.clone());
+        self.lines.push(format!(
+            "{ret} hi_ext_{record}_{method}({}) {{",
+            params.join(", ")
+        ));
+        self.indent += 1;
+        for (field, ty) in &fields {
+            self.lines
+                .push(format!("    {ty} {field} = self.{field};"));
+        }
+        if let Some(body) = crate::eval::body_for(node) {
+            self.emit_body(body, &ret)?;
+        } else {
+            self.line(format!("return {};", zero_of_ctype(&ret)));
+        }
+        self.indent -= 1;
+        self.lines.push("}".to_string());
+        self.lines.push(String::new());
+        Ok(())
+    }
+
+    /// 类方法：hi_cls_X_method(hi_cls_X self, ...)，方法体内字段直接可见。
+    fn emit_class_method(
+        &mut self,
+        class: &str,
+        fields: &[(String, String)],
+        method: &str,
+        node: &Node,
+    ) -> Result<(), String> {
+        let ctype = format!("hi_cls_{class}");
+        for (field, ty) in fields {
+            match ty.as_str() {
+                "hi_float" => self.declare_float(field),
+                "const char*" => self.declare_string(field),
+                _ => self.declare_int(field),
+            }
+        }
+        let mut params = vec![format!("{ctype} self")];
+        for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
+            let name = param.text.clone().unwrap_or_default();
+            let ty = param
+                .children
+                .iter()
+                .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
+                .and_then(|c| c.text.clone())
+                .unwrap_or_else(|| "Integer".to_string());
+            params.push(format!("{} {name}", c_type_of(&ty)));
+        }
+        let ret = self.return_ctype(node);
+        self.method_returns
+            .insert((class.to_string(), method.to_string()), ret.clone());
+        self.lines.push(format!(
+            "{ret} {ctype}_{method}({}) {{",
+            params.join(", ")
+        ));
+        self.indent += 1;
+        // 字段绑定为局部变量，方法体里直接可见
+        for (field, ty) in fields {
+            self.lines
+                .push(format!("    {ty} {field} = self.{field};"));
+        }
+        if let Some(body) = crate::eval::body_for(node) {
+            self.emit_body(body, &ret)?;
+        } else {
+            self.line(format!("return {};", zero_of_ctype(&ret)));
+        }
+        self.indent -= 1;
+        self.lines.push("}".to_string());
+        self.lines.push(String::new());
+        Ok(())
     }
 
     fn emit_fn(&mut self, node: &Node) -> Result<(), String> {
@@ -466,6 +774,9 @@ impl<'a> Backend<'a> {
             | NodeKind::Import
             | NodeKind::Fn
             | NodeKind::Record
+            | NodeKind::Class
+            | NodeKind::Interface
+            | NodeKind::Extend
             | NodeKind::Namespace
             | NodeKind::Using => Ok(()),
             // 裸表达式（switch 分支体、函数体末项等）
@@ -527,6 +838,12 @@ impl<'a> Backend<'a> {
         };
         let value = self.emit_expr(value_node)?;
         let ty = self.expr_ctype(value_node);
+        if self.classes.contains_key(&ty) {
+            let ctype = format!("hi_cls_{ty}");
+            self.line(format!("{ctype} {name} = {value};"));
+            self.class_vars.insert(name.clone(), ty.clone());
+            return Ok(());
+        }
         if self.records.contains_key(&ty) {
             self.record_vars.insert(name.clone(), ty.clone());
             self.line(format!("{ty} {name} = {value};"));
@@ -638,6 +955,34 @@ impl<'a> Backend<'a> {
                 "hi_int".to_string()
             }
             NodeKind::Call => {
+                // 方法调用：按 (类名, 方法名) 查返回类型
+                if let Some(callee) = node.children.first() {
+                    if callee.kind == NodeKind::Member {
+                        let method = callee
+                            .text
+                            .clone()
+                            .unwrap_or_default()
+                            .trim_start_matches("?.")
+                            .trim_start_matches('.')
+                            .to_string();
+                        if let Some(receiver) = callee.children.first() {
+                            let base = receiver.text.clone().unwrap_or_default();
+                            let owner = self
+                                .class_vars
+                                .get(&base)
+                                .cloned()
+                                .or_else(|| self.record_vars.get(&base).cloned());
+                            if let Some(owner) = owner {
+                                if let Some(ret) = self
+                                    .method_returns
+                                    .get(&(owner, method))
+                                {
+                                    return ret.clone();
+                                }
+                            }
+                        }
+                    }
+                }
                 let name = node
                     .children
                     .first()
@@ -647,6 +992,9 @@ impl<'a> Backend<'a> {
                     return "hi_int".to_string();
                 }
                 if self.records.contains_key(&name) {
+                    return name.clone();
+                }
+                if self.classes.contains_key(&name) {
                     return name.clone();
                 }
                 if let Some(ret) = self.fn_returns.get(&name) {
@@ -975,7 +1323,36 @@ impl<'a> Backend<'a> {
         if text.starts_with('"') {
             let inner = text.trim_start_matches('"').trim_end_matches('"');
             if inner.contains('{') {
-                return Err("C 后端暂不支持字符串插值".into());
+                // 字符串插值：拼成 hi_fmt_begin() + 逐段追加
+                let segments = split_interpolation(&inner);
+                let slot = self.fresh();
+                let mut code = format!("({{ char *{slot} = hi_fmt_begin();");
+                for segment in segments {
+                    match segment {
+                        Segment::Text(text) => {
+                            let unescaped = unescape_henosis(&text);
+                            if !unescaped.is_empty() {
+                                code.push_str(&format!(
+                                    "hi_fmt_str({slot}, {});",
+                                    c_string(&unescaped)
+                                ));
+                            }
+                        }
+                        Segment::Expr(expr) => {
+                            let inner_node = parse_expression(&expr)?;
+                            let rendered = self.emit_expr(&inner_node)?;
+                            let appender = match self.expr_ctype(&inner_node).as_str() {
+                                "hi_float" => "hi_fmt_float",
+                                "const char*" => "hi_fmt_str",
+                                "int" => "hi_fmt_int",
+                                _ => "hi_fmt_int",
+                            };
+                            code.push_str(&format!("{appender}({slot}, {rendered});"));
+                        }
+                    }
+                }
+                code.push_str(&format!("{slot}; }})"));
+                return Ok(code);
             }
             let unescaped = inner
                 .replace("\\n", "\n")
@@ -1077,6 +1454,68 @@ impl<'a> Backend<'a> {
             .children
             .first()
             .ok_or_else(|| "调用缺少被调者".to_string())?;
+        // 方法调用：c.area() —— 静态分派到 hi_cls_Circle_area(c, ...)
+        if callee.kind == NodeKind::Member {
+            let label = callee.text.clone().unwrap_or_default();
+            let method = label.trim_start_matches("?.").trim_start_matches('.');
+            let Some(receiver) = callee.children.first() else {
+                return Err("成员调用缺少接收者".into());
+            };
+            if receiver.kind != NodeKind::Name {
+                return Err("C 后端只支持对变量调用方法".into());
+            }
+            let base = receiver.text.clone().unwrap_or_default();
+            // record 上的 extend 方法
+            if let Some(record) = self.record_vars.get(&base).cloned() {
+                if let Some(methods) = self.extend_methods.get(&record) {
+                    if methods.iter().any(|(m, _)| m == method) {
+                        let mut args = vec![base];
+                        for param in node
+                            .children
+                            .iter()
+                            .skip(1)
+                            .filter(|c| c.kind == NodeKind::Param)
+                        {
+                            match param.children.first() {
+                                Some(expr) => args.push(self.emit_expr(expr)?),
+                                None => args.push("0".to_string()),
+                            }
+                        }
+                        return Ok(format!(
+                            "hi_ext_{record}_{method}({})",
+                            args.join(", ")
+                        ));
+                    }
+                }
+            }
+            let Some(class) = self.class_vars.get(&base).cloned() else {
+                // 不是类实例：按 Type.member 交给静态方法处理
+                let qualified = format!("{base}.{method}");
+                let mut args = Vec::new();
+                for param in node.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
+                    match param.children.first() {
+                        Some(expr) => args.push(self.emit_expr(expr)?),
+                        None => args.push("0".to_string()),
+                    }
+                }
+                if self.fns.contains(&qualified) {
+                    return Ok(format!("{qualified}({})", args.join(", ")));
+                }
+                if let Some(rendered) = static_method_call(&qualified, &args) {
+                    return Ok(rendered);
+                }
+                return Err(format!("C 后端未知的静态方法 {qualified}"));
+            };
+            let ctype = format!("hi_cls_{class}");
+            let mut args = vec![base];
+            for param in node.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
+                match param.children.first() {
+                    Some(expr) => args.push(self.emit_expr(expr)?),
+                    None => args.push("0".to_string()),
+                }
+            }
+            return Ok(format!("{ctype}_{method}({})", args.join(", ")));
+        }
         if callee.kind != NodeKind::Name {
             return Err("C 后端只支持按名调用".into());
         }
@@ -1126,6 +1565,22 @@ impl<'a> Backend<'a> {
             return Ok(code.trim_end().to_string());
         }
 
+        if let Some(fields) = self.classes.get(&name).cloned() {
+            let ctype = format!("hi_cls_{name}");
+            let mut inits = Vec::new();
+            for param in &params {
+                let field = param.text.clone().unwrap_or_default();
+                let value = match param.children.first() {
+                    Some(expr) => self.emit_expr(expr)?,
+                    None => "0".to_string(),
+                };
+                if !fields.iter().any(|(f, _)| *f == field) {
+                    return Err(format!("{name} 没有字段 {field}"));
+                }
+                inits.push(format!(".{field} = {value}"));
+            }
+            return Ok(format!("({ctype}){{ {} }}", inits.join(", ")));
+        }
         if let Some(fields) = self.records.get(&name).cloned() {
             let mut inits = Vec::new();
             for param in &params {
@@ -1178,6 +1633,9 @@ impl<'a> Backend<'a> {
         let ty = self.expr_ctype(node);
         if self.records.contains_key(&ty) {
             return format!("hi_print_{ty}");
+        }
+        if self.classes.contains_key(&ty) {
+            return "hi_print_int".to_string();
         }
         match ty.as_str() {
             "hi_float" => "hi_print_float",
@@ -1273,6 +1731,34 @@ fn split_interpolation(body: &str) -> Vec<Segment> {
 }
 
 /// C 字符串字面量转义。
+/// 标准库静态方法的内建展开。返回 None 表示不认识的静态方法。
+fn static_method_call(qualified: &str, args: &[String]) -> Option<String> {
+    let first = args.first().map(|s| s.as_str()).unwrap_or("");
+    Some(match qualified {
+        "Integer.parse" => format!("hi_parse_int({first})"),
+        "Integer.tryParse" => format!("hi_parse_int({first})"),
+        _ => return None,
+    })
+}
+
+fn zero_of_ctype(ty: &str) -> &'static str {
+    match ty {
+        "hi_float" => "0.0",
+        "const char*" => "\"\"",
+        "void" => "",
+        _ => "0",
+    }
+}
+
+fn c_type_of(ty: &str) -> &'static str {
+    match ty {
+        "Integer" | "int" => "hi_int",
+        "Number" | "number" | "Decimal" | "decimal" => "hi_float",
+        "Boolean" | "bool" => "int",
+        _ => "const char*",
+    }
+}
+
 fn c_string(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
