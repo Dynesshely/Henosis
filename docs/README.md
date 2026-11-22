@@ -2,6 +2,7 @@
 
 | 文件 | 内容 |
 |---|---|
+| [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
 | [engineering-notes.md](engineering-notes.md) | **工程笔记**：歧义的四个层、兜底计数、踩过的 8 个坑 |
 | [open-questions.md](open-questions.md) | 待决问题登记表（语法 / 解析 / 语义 / 工具链） |

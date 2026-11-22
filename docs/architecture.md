@@ -62,6 +62,18 @@ scripts/cargo.ps1        构建封装（本机 MSVC 环境适配）
 
 **格式化**：三遍处理（声明组 → 字段组 → 注释列），完全行级。规则本身是"列对齐"，不需要 AST；这也是它能在解析器完成之前就先跑起来的原因。
 
+## 命令行
+
+| 命令 | 作用 |
+|---|---|
+| `henosis format [--check\|--write\|--stdout] <路径>` | 按 `0004` 的对齐规则格式化 |
+| `henosis lex <文件>` | 打印 token 流 |
+| `henosis parse [--fallbacks] <文件>` | 打印语法树 / 兜底语句 |
+| `henosis symbols <文件>` | 符号表（含重复定义检查） |
+| `henosis resolve <文件>` | 名字解析结果与新统计 |
+| `henosis check <文件>` | 检查（实参数目、成员访问、`?` 传播） |
+| `henosis stats <路径>` | 汇总四项兜底、解析计数与错误数 |
+
 ## 示例即规范
 
 没有单独的语法规范文本。"是什么"由 corpus 表达，"为什么"由 ADR 记录。任何语法改动必须让 corpus 继续全绿。
