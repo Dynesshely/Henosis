@@ -110,7 +110,17 @@ pub fn lint(src: &str) -> Vec<Diagnostic> {
     let resolution = resolve(&parsed.root, &table);
     let used: std::collections::HashSet<&str> =
         resolution.resolved.iter().map(|r| r.name.as_str()).collect();
-    for node in &parsed.root.children {
+    fn collect_decls<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
+        if node.kind == NodeKind::Decl {
+            out.push(node);
+        }
+        for child in &node.children {
+            collect_decls(child, out);
+        }
+    }
+    let mut decls = Vec::new();
+    collect_decls(&parsed.root, &mut decls);
+    for node in decls {
         if node.kind == NodeKind::Decl {
             if let Some(name) = &node.text {
                 if !used.contains(name.as_str()) && !name.starts_with('_') {

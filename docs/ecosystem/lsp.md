@@ -29,8 +29,9 @@ LSP 规定 `Position.character` 以 **UTF-16 code unit** 计。仓库内部所�
 | 跳转定义 | `textDocument/definition` | ✅ 已实现（符号表定位） | 依赖 `symbols::resolve` 的结果 |
 | 文档符号 | `textDocument/documentSymbol` | ✅ 已实现 | 模块 → 类型 → 方法三层 |
 | 格式化 | `textDocument/formatting` | ✅ 已实现（整文件替换） | 复用 `fmt::format_source`，整文件替换 |
-| 折叠 | `textDocument/foldingRange` | 可选 | 按 Block 节点 |
-| 代码操作 | `textDocument/codeAction` | 可选 | 例如"未解析名字 → 添加 import" |
+| 折叠 | `textDocument/foldingRange` | ✅ 已实现 |
+| 代码操作 | `textDocument/codeAction` | ✅ 已实现 |
+| 代码操作细节 | — | 已实现 | 未使用变量加下划线前缀、类型名改 PascalCase |
 
 未列出的能力一律不声明（`capabilities` 里不出现），避免客户端期待落空。
 
