@@ -1373,6 +1373,47 @@ impl<'a> Interp<'a> {
                     None => return Ok(None),
                 }
             }
+            "Fs.read" => crate::fs::read(&first),
+            "Fs.write" => {
+                let second = args.get(1).cloned().unwrap_or(Value::Null);
+                crate::fs::write(&first, &second)
+            }
+            "Fs.append" => {
+                let second = args.get(1).cloned().unwrap_or(Value::Null);
+                crate::fs::append(&first, &second)
+            }
+            "Fs.exists" => crate::fs::exists(&first),
+            "Fs.isFile" => crate::fs::is_file(&first),
+            "Fs.isDirectory" => crate::fs::is_directory(&first),
+            "Fs.remove" => crate::fs::remove(&first),
+            "Fs.list" => crate::fs::list(&first),
+            "Fs.mkdir" => crate::fs::mkdir(&first),
+            "Fs.join" => {
+                let second = args.get(1).cloned().unwrap_or(Value::Null);
+                crate::fs::join(&first, &second)
+            }
+            "Fs.basename" => crate::fs::basename(&first),
+            "Fs.dirname" => crate::fs::dirname(&first),
+            "Fs.extension" => crate::fs::extension(&first),
+            "Fs.currentDirectory" => crate::fs::current_directory(),
+            "Process.args" => crate::process::args(),
+            "Process.get" => crate::process::get(&first),
+            "Process.set" => {
+                let second = args.get(1).cloned().unwrap_or(Value::Null);
+                crate::process::set(&first, &second)
+            }
+            "Process.environment" => crate::process::environment(),
+            "Process.exit" => crate::process::exit(&first),
+            "Process.run" => {
+                let second = args.get(1).cloned().unwrap_or(Value::Null);
+                crate::process::run(&first, &second)
+            }
+            "Process.platform" => crate::process::platform(),
+            "Process.architecture" => crate::process::architecture(),
+            "Log.write" => {
+                eprintln!("{}", first);
+                Value::Unit
+            }
             "Time.now" => {
                 let offset = match args.first() {
                     Some(Value::Int(m)) => *m as i64,
@@ -2062,6 +2103,19 @@ mod tests {
     fn division_by_zero_is_runtime_error() {
         let err = run("print(1 / 0)").unwrap_err();
         assert!(err.message.contains("除零"), "{}", err.message);
+    }
+
+    #[test]
+    fn fs_functions_return_results() {
+        let src = "switch Fs.write(\"target/test-fs.txt\", \"abc\") {\n    Ok(_) => print(\"w\")\n    Err(e) => print(\"e\")\n}\nswitch Fs.read(\"target/test-fs.txt\") {\n    Ok(t) => print(t)\n    Err(e) => print(\"e\")\n}\n";
+        assert_eq!(out(src), "w\nabc\n");
+    }
+
+    #[test]
+    fn process_platform_is_string() {
+        let src = "print(Process.platform())\n";
+        let value = out(src);
+        assert!(value.trim().len() > 2, "{value}");
     }
 
     #[test]

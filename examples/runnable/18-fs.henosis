@@ -1,0 +1,35 @@
+// intent: 文件系统与进程（std 层，全部以 Result 返回失败）
+// shows: Fs.write / read / exists / list / remove；Process.get / platform
+let dir = "target/fs-demo"
+switch Fs.mkdir(dir) {
+    Ok(_) => print("dir ok")
+    Err(e) => print("dir fail: {e}")
+}
+
+let file = Fs.join(dir, "note.txt")
+switch Fs.write(file, "hello henosis") {
+    Ok(_) => print("write ok")
+    Err(e) => print("write fail: {e}")
+}
+
+switch Fs.read(file) {
+    Ok(text) => print("read: {text}")
+    Err(e) => print("read fail: {e}")
+}
+
+print(Fs.exists(file))
+
+switch Fs.list(dir) {
+    Ok(names) => print(names)
+    Err(e) => print("list fail")
+}
+
+print(Fs.basename(file))
+print(Fs.extension(file))
+print(Process.platform())
+print(Process.get("HENOSIS_NOT_SET") ?? "unset")
+
+switch Fs.remove(file) {
+    Ok(_) => print("removed")
+    Err(e) => print("remove fail: {e}")
+}
