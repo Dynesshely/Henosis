@@ -265,7 +265,17 @@ fn handle(
                             ]),
                         )]
                     }
-                    None => vec![respond(id, Json::Null)],
+                    // 本地找不到就查导入的模块
+                    None => match find_imported_symbol(&uri, text, &word) {
+                        Some((target_uri, line, character)) => vec![respond(
+                            id,
+                            Json::Obj(vec![
+                                ("uri".into(), Json::Str(target_uri)),
+                                ("range".into(), range_json(line, character, line, character + word.chars().count())),
+                            ]),
+                        )],
+                        None => vec![respond(id, Json::Null)],
+                    },
                 },
                 None => vec![respond(id, Json::Null)],
             }
@@ -627,6 +637,54 @@ fn find_symbol(text: &str, word: &str, at: usize) -> Option<(String, Option<Stri
         chosen.type_name.clone(),
         decl,
     ))
+}
+
+fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
+    let rest = uri.strip_prefix("file:///")?;
+    let decoded = rest.replace("%20", " ");
+    Some(std::path::PathBuf::from(decoded))
+}
+
+fn path_to_uri(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    format!("file:///{text}")
+}
+
+/// 在导入的模块里找顶层声明（单层）。
+fn find_imported_symbol(uri: &str, text: &str, word: &str) -> Option<(String, usize, usize)> {
+    let path = uri_to_path(uri)?;
+    let parsed = parse(text);
+    let resolver = crate::modules::Resolver::new(path.parent().unwrap_or(std::path::Path::new(".")));
+    for module in crate::modules::imports_of(&parsed.root) {
+        let Ok(found) = resolver.resolve(&path, &module) else { continue };
+        let Ok(source) = std::fs::read_to_string(&found) else { continue };
+        let other = parse(&source);
+        for node in &other.root.children {
+            if !matches!(
+                node.kind,
+                NodeKind::Fn | NodeKind::Record | NodeKind::Class | NodeKind::Interface | NodeKind::TypeAlias
+            ) {
+                continue;
+            }
+            if node.text.as_deref() != Some(word) {
+                continue;
+            }
+            let start = other.tokens.get(node.start).map(|t| t.start).unwrap_or(0);
+            let mut byte = start;
+            if let Some(token) = other.tokens.get(node.start) {
+                let head = &source[token.start.min(source.len())..token.end.min(source.len())];
+                if matches!(head, "fn" | "function" | "record" | "class" | "interface" | "type") {
+                    if let Some(next) = other.tokens.get(node.start + 1) {
+                        byte = next.start;
+                    }
+                }
+            }
+            let (line, character) = offset_position(&source, byte);
+            let normalized = std::fs::canonicalize(&found).unwrap_or(found);
+            return Some((path_to_uri(&normalized), line, character));
+        }
+    }
+    None
 }
 
 fn document_symbols(text: &str) -> Vec<Json> {
