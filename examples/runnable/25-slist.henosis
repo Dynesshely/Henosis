@@ -1,0 +1,10 @@
+// intent: 字符串列表（split / sorted / join）
+// shows: hi_slist 与 hi_ilist 的分工：元素是字符串，不做指针强转
+let parts = "delta,alpha,charlie".split(",")
+print(parts)
+print(parts.sorted())
+print(parts.sorted().join(" | "))
+print(parts.length)
+
+let copy = parts.clone()
+print(copy)

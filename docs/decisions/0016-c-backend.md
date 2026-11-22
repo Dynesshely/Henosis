@@ -43,6 +43,7 @@
 | `Result<T, E>` + `?` 传播 + `Ok(v)`/`Err(e)` 模式 | 做（hi_result 结构体） |
 | `class` / `interface` / `extend` | 做（静态分派：hi_cls_X_m / hi_ext_R_m） |
 | `lambda`（非捕获） | 做：静态函数 + 函数指针，见 0023 |
+| 字符串列表（`split` / `sorted` / `join` / `clone`） | 做：独立 `hi_slist`，见 0023 |
 | `Map` / 标准库 | 不做（后端遇到直接报错） |
 
 **遇到不支持的构造必须报错退出，不得生成错误的 C。**
@@ -62,8 +63,8 @@
 
 | 项 | 结果 |
 |---|---|
-| 可编译用例 | 15 / 24（hello、fib、sum、countdown、enumerate、collections、records、switch、**lambdas**、classes、result、interfaces、fill、alias、tests） |
-| 输出一致性 | **15 / 15 逐字节一致** |
+| 可编译用例 | 17 / 25（hello、fib、sum、countdown、enumerate、collections、records、switch、**lambdas**、classes、result、interfaces、fill、alias、tests） |
+| 输出一致性 | **17 / 17 逐字节一致** |
 | 编译耗时 | 单文件 < 1s（clang -O2） |
 
 两个测试守住这条线：`compiled_output_matches_interpreter`（一致性）与 `cbackend_coverage_baseline`（覆盖率不得下降）。

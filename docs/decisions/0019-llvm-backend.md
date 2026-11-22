@@ -46,8 +46,8 @@ clang prog.ll cbackend_runtime.c -o prog
 
 | 项 | 结果 |
 |---|---|
-| 可编译用例 | 13 / 24（hello、fib、sum、countdown、enumerate、records、switch、classes、result、interfaces、fill、alias、**lambdas**） |
-| 输出一致性 | **13 / 13 逐字节一致** |
+| 可编译用例 | 15 / 25（hello、fib、sum、countdown、enumerate、records、switch、classes、result、interfaces、fill、alias、**lambdas**） |
+| 输出一致性 | **15 / 15 逐字节一致** |
 | 生成的 IR | 每用例约 60–80 行 `.ll` |
 
 覆盖范围：字面量、变量、算术、比较、逻辑、if/while、区间 for、函数递归、print、switch + union 变体、record、整数列表、字符串插值、Result、class、interface 默认方法、extend。两个测试守住这条线：`llvm_output_matches_interpreter` 与 `llvm_coverage_baseline`。
