@@ -1,0 +1,9 @@
+// intent: 日志级别与结构化字段
+// shows: Log.setLevel / info / warn / debug / level
+// note: 日志写标准错误，不属于程序输出，因此 .out 里只有第一行
+Log.setLevel("warn")
+Log.debug("这条会被丢弃")
+Log.info("这条也会被丢弃")
+Log.warn("磁盘将满", {"free": "2GiB"})
+Log.error("写入失败", {"path": "/tmp/a"})
+print(Log.level())

@@ -1433,6 +1433,33 @@ impl<'a> Interp<'a> {
             }
             "Process.platform" => crate::process::platform(),
             "Process.architecture" => crate::process::architecture(),
+            "Log.setLevel" => {
+                let name = match args.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                match crate::log::set_level(&name) {
+                    Ok(()) => Value::Unit,
+                    Err(e) => Value::Err(Box::new(Value::Str(e))),
+                }
+            }
+            "Log.level" => Value::Str(crate::log::current_level().to_string()),
+            "Log.debug" => {
+                let fields = args.get(1).cloned().unwrap_or(Value::Unit);
+                crate::log::log_at("debug", &first, &fields)
+            }
+            "Log.info" => {
+                let fields = args.get(1).cloned().unwrap_or(Value::Unit);
+                crate::log::log_at("info", &first, &fields)
+            }
+            "Log.warn" => {
+                let fields = args.get(1).cloned().unwrap_or(Value::Unit);
+                crate::log::log_at("warn", &first, &fields)
+            }
+            "Log.error" => {
+                let fields = args.get(1).cloned().unwrap_or(Value::Unit);
+                crate::log::log_at("error", &first, &fields)
+            }
             "Log.write" => {
                 eprintln!("{}", first);
                 Value::Unit
@@ -2139,6 +2166,12 @@ mod tests {
     fn division_by_zero_is_runtime_error() {
         let err = run("print(1 / 0)").unwrap_err();
         assert!(err.message.contains("除零"), "{}", err.message);
+    }
+
+    #[test]
+    fn log_level_filters() {
+        let src = "Log.setLevel(\"error\")\nLog.info(\"dropped\")\nprint(Log.level())\n";
+        assert_eq!(out(src), "error\n");
     }
 
     #[test]

@@ -10,6 +10,7 @@ pub mod cst;
 pub mod eval;
 pub mod fs;
 pub mod json;
+pub mod log;
 pub mod lsp;
 pub mod lint;
 pub mod modules;
