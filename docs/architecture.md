@@ -19,15 +19,19 @@
 
 | 层 | 状态 |
 |---|---|
-| 语法设计 | 基线已定（`0004`），仍有少量开放项（`open-questions.md`） |
-| 示例 corpus | 21 个 `.henosis`：17 基础 / 3 场景 / 1 专题 |
-| 词法器 | ✅ 无损词法，含反引号、kebab、最长匹配 |
-| 解析器 | ✅ 语句 + 表达式（Pratt），三项兜底计数全为 0 |
+| 语法设计 | 基线已定（`0004`），开放项见 `open-questions.md` |
+| 示例 corpus | 47 个 `.henosis`：17 basic / 3 scenarios / 2 demos / **22 runnable** / 1 network / 2 modules |
+| 词法器 | ✅ 无损词法，含反引号、kebab、原始字符串、最长匹配 |
+| 解析器 | ✅ 语句 + 表达式（Pratt），五项兜底计数全为 0 |
 | 格式化器 | ✅ 行级三遍对齐，幂等 |
-| 语义层 | 部分：符号收集、名字解析、实参数目、成员访问、`?` 传播 |
-| 解释器 | ✅ 子集可运行（表达式 / 控制流 / 函数 / print），见 [0006](decisions/0006-interpreter-plan.md) |
-| 后端 | ❌ 未开始 |
-
+| 语义层 | ✅ 符号收集、名字解析、实参数目、成员访问、`?` 传播、命名空间校验 |
+| 解释器 | ✅ **22 / 22 可运行用例**，语义权威（[0006](decisions/0006-interpreter-plan.md)） |
+| C 后端 | ✅ **10 / 22**，输出与解释器逐字节一致（[0016](decisions/0016-c-backend.md)） |
+| LLVM 后端 | ✅ **10 / 22**，输出与解释器逐字节一致（[0019](decisions/0019-llvm-backend.md)） |
+| 标准库 | ✅ **14 个模块**全部落地（[stdlib/](stdlib/README.md)） |
+| LSP | ✅ 诊断 / 语义高亮 / 格式化 / 补全 / 悬停 / 跳转 / 折叠 / 修复 |
+| 模块系统 | ✅ 命名空间绑定文件结构，`import` / `using`（[0021](decisions/0021-module-system.md)） |
+| 测试 | **234 个**，源码约 1.77 万行 |
 ## 仓库结构
 
 ```
@@ -43,9 +47,19 @@ crates/henosis/          前端原型（单 crate，后续可拆）
   src/json.rs            最小 JSON（LSP 用）
   src/check.rs           检查骨架（实参数目 + 成员访问 + ? 传播）
   src/value.rs           运行时值（近似模型，见 0006）
-  src/eval.rs            树遍历解释器
+  src/eval.rs            树遍历解释器 + 标准库内建
+  src/iter.rs            惰性迭代器（源 + 步骤链，见 0017）
+  src/cbackend.rs        C 后端（+ cbackend_runtime.c）
+  src/llvm.rs            LLVM IR 后端（见 0019）
+  src/modules.rs         模块解析、命名空间、依赖图（见 0020/0021）
+  src/fs.rs   net.rs  process.rs  log.rs  time.rs    标准库 std 层
+  src/semantic.rs        语义高亮的 token 分类
+  src/completion.rs      补全候选
   src/scan.rs            引号感知的扫描工具
   tests/corpus.rs        corpus 测试（示例即规范）
+  tests/runnable.rs      22 个可运行用例的期望输出
+  tests/cbackend.rs      C 后端一致性 + 覆盖率基线
+  tests/llvm.rs          LLVM 后端一致性 + 覆盖率基线
 examples/                语法样本与场景示例
 docs/decisions/          架构决策记录（ADR）
 scripts/cargo.ps1        构建封装（本机 MSVC 环境适配）
@@ -79,9 +93,36 @@ scripts/cargo.ps1        构建封装（本机 MSVC 环境适配）
 | `henosis symbols <文件>` | 符号表（含重复定义检查） |
 | `henosis resolve <文件>` | 名字解析结果与新统计 |
 | `henosis check <文件>` | 检查（实参数目、成员访问、`?` 传播） |
-| `henosis stats <路径>` | 汇总四项兜底、解析计数与错误数 |
-| `henosis run <文件>` | 运行程序（解释器子集） |
+| `henosis cst <文件>` | 打印无损 CST |
+| `henosis stats <路径>` | 汇总五项兜底、解析计数与错误数 |
+| `henosis run <文件>` | 解释执行（支持多模块） |
+| `henosis build <文件> [--out <exe>]` | 编译为原生可执行（C 后端） |
+| `henosis build <文件> --emit-llvm <ll> --out <exe>` | 编译为原生可执行（LLVM 后端） |
+| `henosis test [--update] [路径...]` | 跑 `test` / `property` / `snapshot` 块 |
+| `henosis lint <路径>` | 诊断汇总（编辑器用） |
+| `henosis lsp --stdio` | 启动语言服务器 |
+## 三条执行路径
 
+同一份源码有三种执行方式，**输出必须逐字节一致**——这是后端的唯一真理标准。
+
+```
+             ┌── 解释器（语义权威）
+源码 ────────┼── C 后端    → clang → 可执行
+             └── LLVM 后端 → clang → 可执行
+```
+
+| 路径 | 定位 | 覆盖 |
+|---|---|---|
+| 解释器 | 语义定义 | 22 / 22 |
+| C 后端 | 证明「语义可移植」 | 10 / 22 |
+| LLVM 后端 | 优化路线 | 10 / 22 |
+
+两个原生后端覆盖**完全相同**的 10 个用例：hello、fib、sum、countdown、enumerate、records、switch、classes、result、interfaces。
+剩余缺口集中在 lambda / Map / 标准库——属于运行时特性而非语义核心。
+
+验收由 `tests/cbackend.rs` 与 `tests/llvm.rs` 强制：编译产物输出必须与解释器逐字节相同，且覆盖率有基线守卫。
+
+## 示例即规范
 ## 示例即规范
 
 没有单独的语法规范文本。"是什么"由 corpus 表达，"为什么"由 ADR 记录。任何语法改动必须让 corpus 继续全绿。

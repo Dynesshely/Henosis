@@ -16,9 +16,17 @@
 
 Henosis (Greek *ἕνωσις*, "union") is a programming language built on a single bet: **the standard library is not an ecosystem attached to the language — it is part of the language.**
 
-Most languages stay small and leave general-purpose work to third-party packages. Henosis ships it: text, collections, iterators, time, regular expressions, JSON, HTTP, files, processes, logging and testing all arrive with the compiler, share one naming scheme, and move with the language version.
+Most languages stay small and leave general-purpose work to third-party packages. Henosis ships it: text, collections, iterators, time, regular expressions, JSON, HTTP, files, processes, logging and testing all arrive with the compiler, share one naming scheme, and move with the language version — **14 modules, all implemented.**
 
-The project is a **front-end prototype**. Lexer, parser, formatter, language server and a tree-walking interpreter work today; the C and LLVM backends are in progress, and the language itself is not yet stable.
+The project is a **working prototype with three execution paths**. Lexer, parser, formatter, language server, tree-walking interpreter and the full standard library work today; the C and LLVM backends cover the language core, and the language itself is not yet stable.
+
+| Path | What it is | Coverage |
+|---|---|---|
+| Interpreter | the semantic definition | 22 / 22 runnable examples |
+| C backend | proves the semantics are portable | 10 / 22, byte-identical output |
+| LLVM backend | the optimisation route | 10 / 22, byte-identical output |
+
+"Byte-identical" is enforced by tests, not promised by documentation: every backend's compiled output must match the interpreter exactly.
 
 ## Why a new language
 
@@ -84,15 +92,19 @@ switch Integer.parse("42") {
 ```bash
 cargo test
 cargo run --quiet -- format --check examples
+cargo run --quiet -- lint examples/runnable
 ```
 
 - **Open questions go to `docs/open-questions.md`** before they become pull requests.
 - Issues and pull requests are welcome; small, focused changes with a test are the easiest to merge.
 
+See [docs/roadmap.md](docs/roadmap.md) for what works today, what is left, and what comes next.
+
 ## Structure
 
 ```text
-crates/henosis/   lexer, parser, formatter, semantic checks, interpreter, backends
+crates/henosis/   lexer, parser, formatter, semantic checks, interpreter, C + LLVM backends
+                  (17.7k lines of Rust, 234 tests)
 examples/         executable specification — syntax samples, runnable programs, real scenarios
 docs/             architecture, ADRs, standard library reference
 editors/vscode/   language server client and editor integration
