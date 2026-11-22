@@ -1914,8 +1914,17 @@ mod tests {
 
     #[test]
     fn json_roundtrip_through_runtime() {
-        let src = "let wire = \"\\\\{\\\"a\\\":1}\"\nswitch Json.parse(wire) {\n    Ok(doc) => print(Json.stringify(doc))\n    Err(e) => print(\"bad\")\n}\n";
-        assert_eq!(out(src), "\"{\\\"a\\\":1}\"\n");
+        // Henosis 源码：let wire = "\{\"a\":1}"
+        let src = concat!(
+            "let wire = ",
+            "\"",
+            "\\{",
+            "\\\"a\\\":1}",
+            "\"",
+            "\nswitch Json.parse(wire) {\n    Ok(doc) => print(Json.stringify(doc))\n    Err(e) => print(\"bad\")\n}\n"
+        );
+        // stringify 返回 Ok(文本)，与 0010 的约定一致
+        assert_eq!(out(src), "Ok({\"a\":1})\n");
     }
 
     #[test]
