@@ -20,6 +20,7 @@
 08-chain-and-pipeline.henosis 0 7
 08-switch.henosis 10 3
 09-error-handling.henosis 9 19
+09-lambdas.henosis 7 10
 10-inheritance.henosis 8 6
 11-composition-and-extension.henosis 5 3
 12-data-and-processing.henosis 8 4

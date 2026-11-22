@@ -1,0 +1,15 @@
+// intent: lambda 与高阶方法
+// shows: x => ... / (a, b) => ... / map / filter / fold
+let xs = [1, 2, 3, 4]
+
+let doubled = xs.map(x => x * 2)
+print(doubled)
+
+let evens = xs.filter(x => x % 2 == 0)
+print(evens)
+
+let total = xs.fold(0, (acc, x) => acc + x)
+print(total)
+
+let add = (a: Integer, b: Integer) -> Integer { a + b }
+print(add(2, 3))

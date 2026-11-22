@@ -20,6 +20,12 @@ enum Flow {
     Continue,
 }
 
+struct ClosureDef {
+    params: Vec<String>,
+    body: Node,
+    env: Vec<HashMap<String, Binding>>,
+}
+
 #[derive(Clone)]
 struct Binding {
     value: Value,
@@ -32,6 +38,7 @@ pub struct Interp<'a> {
     fns: HashMap<String, Node>,
     records: HashMap<String, Vec<String>>,
     variants: std::collections::HashSet<String>,
+    closures: Vec<ClosureDef>,
     scopes: Vec<HashMap<String, Binding>>,
     out: String,
     steps: usize,
@@ -53,6 +60,7 @@ pub fn run(src: &str) -> R<String> {
         fns: HashMap::new(),
         records: HashMap::new(),
         variants: std::collections::HashSet::new(),
+        closures: Vec::new(),
         scopes: vec![HashMap::new()],
         out: String::new(),
         steps: 0,
@@ -567,7 +575,24 @@ impl<'a> Interp<'a> {
             NodeKind::DotName => Ok(Value::Str(node.text.clone().unwrap_or_default())),
             NodeKind::Postfix => Err(self.err(node.start, "? 传播在解释器中尚未实现")),
             NodeKind::Member => self.member_property(node),
-            NodeKind::Lambda => Err(self.err(node.start, "lambda 在解释器中尚未实现")),
+            NodeKind::Lambda => {
+                let params = node
+                    .children
+                    .iter()
+                    .filter(|c| c.kind == NodeKind::Param)
+                    .filter_map(|p| p.text.clone())
+                    .collect();
+                let body = match node.children.iter().rev().find(|c| c.kind != NodeKind::Param) {
+                    Some(b) => b.clone(),
+                    None => return Err(self.err(node.start, "lambda 缺少函数体")),
+                };
+                self.closures.push(ClosureDef {
+                    params,
+                    body,
+                    env: self.scopes.clone(),
+                });
+                Ok(Value::Closure(self.closures.len() - 1))
+            }
             _ => Err(self.err(node.start, "该表达式在解释器中尚未实现")),
         }
     }
@@ -843,6 +868,9 @@ impl<'a> Interp<'a> {
             }
             _ => {}
         }
+        if let Some(Value::Closure(index)) = self.lookup(&name) {
+            return self.call_closure(index, args, node.start);
+        }
         let Some(f) = self.fns.get(&name).cloned() else {
             return Err(self.err(node.start, format!("未定义的函数 {name}")));
         };
@@ -898,6 +926,34 @@ impl<'a> Interp<'a> {
             (Value::Str(s), "length") => Ok(Value::Int(s.chars().count() as i128)),
             _ => Err(self.err(node.start, format!("未实现的成员 {label}"))),
         }
+    }
+
+    fn call_closure(&mut self, index: usize, args: Vec<Value>, start: usize) -> R<Value> {
+        let Some(def) = self.closures.get(index) else {
+            return Err(self.err(start, "无效的闭包"));
+        };
+        if args.len() != def.params.len() {
+            return Err(self.err(
+                start,
+                format!("lambda 需要 {} 个实参，实际 {}", def.params.len(), args.len()),
+            ));
+        }
+        let params = def.params.clone();
+        let body = def.body.clone();
+        let env = def.env.clone();
+
+        let saved = std::mem::replace(&mut self.scopes, env);
+        self.scopes.push(HashMap::new());
+        for (param, value) in params.iter().zip(args) {
+            self.bind(param, value, true);
+        }
+        let result = match self.exec_stmt(&body) {
+            Ok(Flow::Return(v)) | Ok(Flow::Value(v)) => Ok(v),
+            Ok(_) => Ok(Value::Unit),
+            Err(e) => Err(e),
+        };
+        self.scopes = saved;
+        result
     }
 
     fn call_builtin(
@@ -1016,6 +1072,42 @@ impl<'a> Interp<'a> {
                 "contains" => {
                     let needle = args.first().cloned().unwrap_or(Value::Null);
                     Ok(Some(Value::Bool(items.iter().any(|v| *v == needle))))
+                }
+                "map" => {
+                    let Some(Value::Closure(index)) = args.first() else {
+                        return Err(bad(self, "map 需要 lambda"));
+                    };
+                    let index = *index;
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items.clone() {
+                        out.push(self.call_closure(index, vec![item], start)?);
+                    }
+                    Ok(Some(Value::List(out)))
+                }
+                "filter" => {
+                    let Some(Value::Closure(index)) = args.first() else {
+                        return Err(bad(self, "filter 需要 lambda"));
+                    };
+                    let index = *index;
+                    let mut out = Vec::new();
+                    for item in items.clone() {
+                        let keep = self.call_closure(index, vec![item.clone()], start)?;
+                        if keep.truthy() == Some(true) {
+                            out.push(item);
+                        }
+                    }
+                    Ok(Some(Value::List(out)))
+                }
+                "fold" => {
+                    let mut acc = args.first().cloned().unwrap_or(Value::Null);
+                    let Some(Value::Closure(index)) = args.get(1) else {
+                        return Err(bad(self, "fold 需要初始值与 lambda"));
+                    };
+                    let index = *index;
+                    for item in items.clone() {
+                        acc = self.call_closure(index, vec![acc, item], start)?;
+                    }
+                    Ok(Some(acc))
                 }
                 "sorted" => {
                     let mut out = items.clone();
@@ -1280,6 +1372,25 @@ mod tests {
     fn division_by_zero_is_runtime_error() {
         let err = run("print(1 / 0)").unwrap_err();
         assert!(err.message.contains("除零"), "{}", err.message);
+    }
+
+    #[test]
+    fn switch_matches_variants() {
+        let src = "type Action = Attack | Defend\nfn f(a: Action) -> String {\n    switch a {\n        Attack => \"a\"\n        _ => \"b\"\n    }\n}\nprint(f(Attack))\nprint(f(Defend))\n";
+        assert_eq!(out(src), "a\nb\n");
+    }
+
+    #[test]
+    fn lambda_and_higher_order_methods() {
+        assert_eq!(out("print([1, 2, 3].map(x => x * 2))"), "[2, 4, 6]\n");
+        assert_eq!(out("print([1, 2, 3, 4].filter(x => x % 2 == 0))"), "[2, 4]\n");
+        assert_eq!(out("print([1, 2, 3].fold(0, (a, b) => a + b))"), "6\n");
+    }
+
+    #[test]
+    fn closure_snapshots_outer_binding() {
+        let src = "var n = 1\nlet f = x => x + n\nprint(f(10))\n";
+        assert_eq!(out(src), "11\n");
     }
 
     #[test]
