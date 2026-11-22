@@ -92,6 +92,14 @@ henosis run <file.henosis>
 | `Ok` / `Err` | 内建构造器；`?` 遇 Ok 取值、遇 Err 置提前返回 |
 | `switch` 模式 | 新增 `Ok(v)` / `Err(e)` 解构 |
 
+## 第四轮：Map 与循环控制
+
+| 能力 | 说明 |
+|---|---|
+| `Map` 字面量 | `{ "a": 1 }`，条目可用逗号或换行分隔 |
+| Map 方法 | `get` / `keys` / `values` / `contains` / `isEmpty` / `.length` |
+| `break` / `continue` | 在 `while` 与 `for` 中生效 |
+
 ## 不做的事（明确边界）
 
 - 不追求与 `0004` 的 `Integer` 语义一致（大整数是后续独立里程碑）。

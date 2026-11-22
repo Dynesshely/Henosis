@@ -10,6 +10,7 @@ pub enum Value {
     Float(f64),
     Str(String),
     List(Vec<Value>),
+    Map(Vec<(Value, Value)>),
     Record { name: String, fields: Vec<(String, Value)> },
     Variant(String),
     Closure(usize),
@@ -67,6 +68,16 @@ impl fmt::Display for Value {
             Value::Closure(_) => write!(f, "<lambda>"),
             Value::Ok(inner) => write!(f, "Ok({inner})"),
             Value::Err(inner) => write!(f, "Err({inner})"),
+            Value::Map(entries) => {
+                write!(f, "{{")?;
+                for (i, (key, value)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{key}: {value}")?;
+                }
+                write!(f, "}}")
+            }
             Value::Unit => Ok(()),
             Value::Fn(name) => write!(f, "<fn {name}>"),
         }
