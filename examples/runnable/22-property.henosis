@@ -1,0 +1,15 @@
+// intent: property 测试与快照测试
+// shows: property(lambda) 遍历参数区间；snapshot 与 .snap 比对
+fn add(a: Integer, b: Integer) -> Integer => a + b
+
+test "addition is commutative" {
+    property((a: Integer, b: Integer) => add(a, b) == add(b, a))
+}
+
+test "adds" {
+    assert add(1, 1) == 2
+}
+
+snapshot "greeting" {
+    print("hello, henosis")
+}
