@@ -12,6 +12,7 @@
 02-fib.henosis 7 1
 02-loop.henosis 4 1
 02-loop.henosis 4 1
+02-primes.henosis 2 0
 02-some-candies.henosis 5 1
 03-bindings.henosis 4 2
 03-list.henosis 4 1
@@ -57,5 +58,6 @@
 25-slist.henosis 6 5
 26-maps-null.henosis 6 6
 27-metaprogramming.henosis 6 6
+28-macros.henosis 10 10
 main.henosis 0 4
 math.henosis 4 0

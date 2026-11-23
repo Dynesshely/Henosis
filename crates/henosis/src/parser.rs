@@ -14,7 +14,7 @@ pub struct Diag {
 pub enum NodeKind {
     Module, Namespace, Using, Import, Decl, TypeAlias, Fn, Class, Record, Interface, Extend, Test, Macro,
     DecorationSet, View, Transaction, For, While, If, Switch, Block, ExprStmt,
-    Literal, Name, DotName, Member, Call, Index, Binary, Unary, Postfix, List, Map, Tuple,
+    Literal, Name, DotName, Member, Call, MacroCall, Index, Binary, Unary, Postfix, List, Map, Tuple,
     Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker, With, Expect, OnFail, ViewItem, ModulePath, Quote, TypeNullable, DecoratedType, Decorator, UnionType, ImportBinding, Wildcard, DefaultValue, Implements, Extends, Partition, Hole, ListFill,
 }
 
@@ -30,7 +30,7 @@ impl NodeKind {
             NodeKind::While => "While", NodeKind::If => "If", NodeKind::Switch => "Switch",
             NodeKind::Block => "Block", NodeKind::ExprStmt => "ExprStmt",
             NodeKind::Literal => "Literal", NodeKind::Name => "Name", NodeKind::DotName => "DotName",
-            NodeKind::Member => "Member", NodeKind::Call => "Call", NodeKind::Index => "Index",
+            NodeKind::Member => "Member", NodeKind::Call => "Call", NodeKind::MacroCall => "MacroCall", NodeKind::Index => "Index",
             NodeKind::Binary => "Binary", NodeKind::Unary => "Unary", NodeKind::Postfix => "Postfix",
             NodeKind::List => "List", NodeKind::Map => "Map", NodeKind::Tuple => "Tuple",
             NodeKind::Lambda => "Lambda", NodeKind::IfExpr => "IfExpr",
@@ -225,6 +225,13 @@ impl<'a> Parser<'a> {
     fn parse_stmt_inner(&mut self) -> Option<Node> {
         self.skip_newlines();
         if self.at_eof() || self.at_punct("}") { return None; }
+        // 单独的 `;` 是空语句：at_stmt_end 已经把 `;` 当语句结尾，
+        // 入口这里也要能跳过，否则 `let x = 1;` 后面会多出一个兜底节点。
+        while self.at_punct(";") {
+            self.pos += 1;
+            self.skip_newlines();
+            if self.at_eof() || self.at_punct("}") { return None; }
+        }
         let start = self.pos;
         let first = self.text();
         if first == "import" { return Some(self.parse_import(start)); }
@@ -1789,6 +1796,22 @@ impl<'a> Parser<'a> {
                     text: Some(t.to_string()), children: Vec::new() })
             }
             TokenKind::Punct => match self.text() {
+                // $name(args)$：宏调用（见 0027）
+                "$$" => {
+                    self.pos += 1;
+                    let inner = self.try_parse_expr()?;
+                    if self.text() == "$$" {
+                        self.pos += 1;
+                    }
+                    let end = self.pos;
+                    Some(Node {
+                        kind: NodeKind::MacroCall,
+                        start,
+                        end,
+                        text: None,
+                        children: vec![inner],
+                    })
+                }
                 "@" => {
                     self.pos += 1;
                     while !self.at_eof() {

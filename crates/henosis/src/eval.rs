@@ -27,6 +27,68 @@ struct ClosureDef {
     env: Vec<Scope>,
 }
 
+/// 宏展开时的语法重写：先替换形参，再把宏体自己声明的名字改名。
+///
+/// 改名是**纯语法替换**——子树上同名的声明与引用一起改，与词法作用域一致，
+/// 不需要名字解析（见 0027）。
+fn rewrite_macro_body(
+    node: &Node,
+    rename: &HashMap<String, String>,
+    params: &HashMap<String, Node>,
+) -> Node {
+    // 形参：整个节点换成实参的语法
+    if node.kind == NodeKind::Name {
+        if let Some(text) = &node.text {
+            if let Some(argument) = params.get(text) {
+                return argument.clone();
+            }
+        }
+    }
+    let mut out = node.clone();
+    // 只改「承载声明或引用」的节点，避免把字段名、成员名、类型名一起改掉
+    if matches!(
+        node.kind,
+        NodeKind::Decl | NodeKind::Name | NodeKind::Param | NodeKind::Pattern
+    ) {
+        if let Some(text) = &node.text {
+            if let Some(fresh) = rename.get(text) {
+                out.text = Some(fresh.clone());
+            }
+        }
+    }
+    out.children = node
+        .children
+        .iter()
+        .map(|child| rewrite_macro_body(child, rename, params))
+        .collect();
+    out
+}
+
+/// 收集一个子树里自己声明的名字（`let` / `var` 与 `for` 绑定）。
+fn declared_names(node: &Node, out: &mut Vec<String>) {
+    match node.kind {
+        NodeKind::Decl => {
+            if let Some(name) = &node.text {
+                out.push(name.clone());
+            }
+        }
+        NodeKind::Pattern => {
+            for child in &node.children {
+                if let Some(name) = &child.text {
+                    out.push(name.clone());
+                }
+            }
+            if let Some(name) = &node.text {
+                out.push(name.clone());
+            }
+            return;
+        }
+        _ => {}
+    }
+    for child in &node.children {
+        declared_names(child, out);
+    }
+}
 /// 收集「自己直接声明了变量」的块。其余块不建作用域——空作用域对语义没有影响，
 /// 但每轮循环都建一个就是纯开销。
 fn blocks_with_bindings(root: &Node) -> std::collections::HashSet<usize> {
@@ -171,6 +233,12 @@ pub struct Interp<'a> {
     in_comptime: bool,
     /// comptime 块的结果缓存（按节点起点）
     comptime_cache: HashMap<usize, Value>,
+    /// 具名宏：名字 → 声明节点
+    macros: HashMap<String, Node>,
+    /// 宏展开的序号（用于给宏体局部变量改名）
+    expansion_seq: u64,
+    /// 当前展开深度
+    expand_depth: u32,
     out: String,
     steps: usize,
 }
@@ -511,6 +579,9 @@ impl<'a> Interp<'a> {
             last_hit: None,
             in_comptime: false,
             comptime_cache: HashMap::new(),
+            macros: HashMap::new(),
+            expansion_seq: 0,
+            expand_depth: 0,
             out: String::new(),
             steps: 0,
         }
@@ -519,6 +590,12 @@ impl<'a> Interp<'a> {
     /// 登记顶层声明（函数、记录、类、接口、extend、union 变体），允许前向引用。
     fn prepare(&mut self, root: &Node) {
         for item in &root.children {
+            // 具名宏：comptime 块没有名字，不是宏（见 0026）
+            if item.kind == NodeKind::Macro {
+                if let Some(name) = &item.text {
+                    self.macros.insert(name.clone(), item.clone());
+                }
+            }
             if item.kind == NodeKind::Fn {
                 if let Some(name) = &item.text {
                     self.fns.insert(name.clone(), item.clone());
@@ -706,6 +783,86 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// `$name(args)$` 的展开：形参换成实参语法，宏体局部改名（见 0027）。
+    fn expand_macro(&mut self, node: &Node) -> R<Value> {
+        const MAX_DEPTH: u32 = 64;
+        if self.expand_depth >= MAX_DEPTH {
+            return Err(self.err(
+                node.start,
+                format!("宏展开超过 {MAX_DEPTH} 层，疑似无限递归"),
+            ));
+        }
+        let Some(inner) = node.children.first() else {
+            return Err(self.err(node.start, "宏调用缺少内容"));
+        };
+        if inner.kind != NodeKind::Call {
+            return Err(self.err(node.start, "$ ... $ 里必须是一次宏调用"));
+        }
+        let Some(callee) = inner.children.first() else {
+            return Err(self.err(node.start, "宏调用缺少名字"));
+        };
+        let Some(name) = callee.text.clone() else {
+            return Err(self.err(node.start, "宏调用缺少名字"));
+        };
+        let Some(def) = self.macros.get(&name).cloned() else {
+            return Err(self.err(node.start, format!("未定义的宏 {name}")));
+        };
+
+        // 形参名按位置对应实参语法
+        let formal: Vec<String> = def
+            .children
+            .iter()
+            .filter(|c| c.kind == NodeKind::Param)
+            .filter_map(|c| c.text.clone())
+            .collect();
+        let actual: Vec<Node> = inner
+            .children
+            .iter()
+            .skip(1)
+            .filter(|c| c.kind == NodeKind::Param)
+            .filter_map(|p| p.children.first().cloned())
+            .collect();
+        if formal.len() != actual.len() {
+            return Err(self.err(
+                node.start,
+                format!(
+                    "宏 {name} 需要 {} 个参数，这里给了 {}",
+                    formal.len(),
+                    actual.len()
+                ),
+            ));
+        }
+        let params: HashMap<String, Node> = formal.into_iter().zip(actual).collect();
+
+        let Some(body) = crate::eval::body_for(&def) else {
+            return Err(self.err(node.start, format!("宏 {name} 缺少宏体")));
+        };
+
+        // 宏体自己声明的名字统一改名，防止捕获实参里的同名变量
+        let mut declared = Vec::new();
+        declared_names(body, &mut declared);
+        self.expansion_seq += 1;
+        let suffix = self.expansion_seq;
+        let mut rename = HashMap::new();
+        for original in declared {
+            rename
+                .entry(original.clone())
+                .or_insert_with(|| format!("{original}${suffix}"));
+        }
+
+        let expanded = rewrite_macro_body(body, &rename, &params);
+        self.expand_depth += 1;
+        let result = self.exec_stmt(&expanded);
+        self.expand_depth -= 1;
+        match result? {
+            Flow::Value(value) => Ok(value),
+            Flow::Return(value) => {
+                self.early_return = Some(value.clone());
+                Ok(value)
+            }
+            Flow::Break | Flow::Continue => Ok(Value::Unit),
+        }
+    }
     /// comptime 块的求值：按节点缓存，块内禁止 IO（见 0026）。
     fn eval_comptime(&mut self, node: &Node) -> R<Value> {
         if let Some(cached) = self.comptime_cache.get(&node.start) {
@@ -1359,6 +1516,8 @@ fn node_span(node: &Node) -> usize {
                 }
             }
             NodeKind::Member => self.member_property(node),
+            // $name(args)$：宏调用（见 0027）
+            NodeKind::MacroCall => self.expand_macro(node),
             // comptime { ... } 作为表达式（见 0026）
             NodeKind::Macro if node.text.is_none() => self.eval_comptime(node),
             // quote { ... }：产出语法片段的源码文本（见 0026）
@@ -3411,6 +3570,48 @@ mod tests {
     fn comptime_rejects_io() {
         let err = run("comptime { print(1) }\n").unwrap_err();
         assert!(err.message.contains("comptime 块内不能执行 IO"), "{}", err.message);
+    }
+
+
+    #[test]
+    fn macro_substitutes_arguments() {
+        let src = "macro twice(expr) {\n    expr + expr\n}\nprint($$twice(3)$$)\n";
+        assert_eq!(out(src), "6\n");
+    }
+
+    #[test]
+    fn macro_locals_do_not_capture_arguments() {
+        // 宏体里的 let tmp 会被改名，实参的 tmp 保持指向调用点
+        let src = "macro m(expr) {\n    let tmp = 1\n    expr + expr + tmp\n}\nlet tmp = 100\nprint($$m(tmp)$$)\n";
+        assert_eq!(out(src), "201\n");
+    }
+
+    #[test]
+    fn macro_arguments_are_evaluated_per_use() {
+        let src = concat!(
+            "macro twice(c) {\n    c + c\n}\n",
+            "var n = 0\nfn bump() -> Integer {\n    n = n + 1\n    n\n}\n",
+            "print($$twice(bump())$$)\nprint(n)\n"
+        );
+        assert_eq!(out(src), "3\n2\n");
+    }
+
+    #[test]
+    fn macro_reports_argument_count_mismatch() {
+        let err = run("macro one(a) {\n    a\n}\nprint($$one(1, 2)$$)\n").unwrap_err();
+        assert!(err.message.contains("需要 1 个参数"), "{}", err.message);
+    }
+
+    #[test]
+    fn macro_reports_unknown_name() {
+        let err = run("print($$nope(1)$$)\n").unwrap_err();
+        assert!(err.message.contains("未定义的宏"), "{}", err.message);
+    }
+
+    #[test]
+    fn macro_expansion_is_depth_limited() {
+        let err = run("macro loop() {\n    $$loop()$$\n}\nprint($$loop()$$)\n").unwrap_err();
+        assert!(err.message.contains("宏展开超过"), "{}", err.message);
     }
 
 }

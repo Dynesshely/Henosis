@@ -22,7 +22,7 @@ The project is a **working prototype with three execution paths**. Lexer, parser
 
 | Path | What it is | Coverage |
 |---|---|---|
-| Interpreter | the semantic definition | 27 / 27 runnable examples |
+| Interpreter | the semantic definition | 28 / 28 runnable examples |
 | C backend | proves the semantics are portable | 20 / 26, byte-identical output |
 | LLVM backend | the optimisation route | 20 / 26, byte-identical output |
 
