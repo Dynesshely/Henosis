@@ -55,6 +55,13 @@ pub fn compile(src: &str) -> Result<String, String> {
     if let Some(diag) = parsed.diags.first() {
         return Err(format!("语法错误: {}", diag.message));
     }
+    // 不透明区间在生成时会被静默丢掉——拒绝生成，而不是产出少了一段的程序
+    if let Some((line, text)) = crate::parser::first_opaque(src, &parsed) {
+        return Err(format!(
+            "第 {line} 行是不支持的语法（{}），生成的产物会少一段，因此拒绝生成",
+            text.trim()
+        ));
+    }
     let mut backend = Backend {
         src,
         tokens: &parsed.tokens,

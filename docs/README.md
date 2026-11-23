@@ -6,6 +6,7 @@
 | [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
 | [type-system-report.md](type-system-report.md) | **专题报告**：类型系统是否图灵完备、能否做类型体操 |
+| [0028-syntax-revision.md](decisions/0028-syntax-revision.md) | 语法批改：when / then / 算符族 / 拒绝静默跳过 |
 | [0027-macro-expansion.md](decisions/0027-macro-expansion.md) | 宏展开设计（提案，未实现） |
 | [0026-metaprogramming-stage-one.md](decisions/0026-metaprogramming-stage-one.md) | 元编程第一阶段：quote 与 comptime |
 | [0025-optimization-evidence.md](decisions/0025-optimization-evidence.md) | 优化级别的实测证据 |
