@@ -1,0 +1,363 @@
+//! 标准库门面成员表的生成器与守护测试。
+//!
+//! 事实源是 `docs/stdlib/**/*.md`：只读文档的「入口」小节与「函数表」，
+//! 不在这里手抄任何成员名。生成物是 `crates/henosis/src/stdlib_members.rs`
+//! （运行时零解析，只查表）。
+//!
+//! 重新生成：
+//!
+//! ```pwsh -NoProfile -File ./scripts/gen-stdlib-members.ps1
+//! ```
+//!
+//! 本文件里的 `generated_table_matches_docs` 是守护测试：docs 改了却忘了重新生成，
+//! 或者生成规则与这里不一致，都会失败。
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// 一条成员：(名称, 签名原文, 是否静态)。
+type Row = (String, String, bool);
+
+fn docs_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/stdlib")
+}
+
+/// 所有模块文档，返回 (相对路径如 "core/regex", 绝对路径)，按路径排序。
+fn module_docs() -> Vec<(String, PathBuf)> {
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, root, out);
+            } else if path.extension().is_some_and(|e| e == "md")
+                && path.file_name().is_some_and(|n| n != "README.md")
+            {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .with_extension("")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((rel, path));
+            }
+        }
+    }
+    let root = docs_root();
+    let mut out = Vec::new();
+    walk(&root, &root, &mut out);
+    out.sort();
+    out
+}
+
+/// 反引号里的第一个代码片段（没有反引号时返回原文）。
+fn first_code_span(cell: &str) -> &str {
+    let Some(open) = cell.find('`') else {
+        return cell.trim();
+    };
+    let rest = &cell[open + 1..];
+    let Some(close) = rest.find('`') else {
+        return cell.trim();
+    };
+    rest[..close].trim()
+}
+
+fn is_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// 签名里「类型名/接收者」的边界：第一个 `(` 或 ` -> ` 之前的部分。
+fn signature_head(sig: &str) -> &str {
+    let stop = match (sig.find('('), sig.find(" -> ")) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => sig.len(),
+    };
+    sig[..stop].trim()
+}
+
+/// 文档里「入口」小节声明的入口类型（有序、去重）。
+fn entry_types(src: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_entry = false;
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("## ") {
+            in_entry = trimmed.contains("入口");
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        // 只认「以代码片段开头的条目」：入口类型写在条目最前面。
+        let Some(rest) = trimmed.strip_prefix("- `") else {
+            continue;
+        };
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && !out.iter().any(|existing| existing == &name)
+        {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// 「常量：`Type.NAME`」这类正文里声明的静态常量（SCREAMING_SNAKE 才收）。
+fn constants(src: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        if !line.contains("常量：") {
+            continue;
+        }
+        for span in line.split('`').skip(1).step_by(2) {
+            let Some((ty, name)) = span.split_once('.') else {
+                continue;
+            };
+            let name_ok = name.starts_with(|c: char| c.is_ascii_uppercase())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            if is_ident(ty) && name_ok && !out.iter().any(|(t, n): &(String, String)| t == ty && n == name)
+            {
+                out.push((ty.to_string(), name.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// 小写接收者 → 所属入口类型：首字母匹配入口类型名；没有匹配就退回主入口类型。
+fn resolve_receiver(recv: &str, entries: &[String], facades: &[&str]) -> Option<String> {
+    let first = recv.chars().next()?.to_ascii_lowercase();
+    entries
+        .iter()
+        .find(|name| name.chars().next().map(|c| c.to_ascii_lowercase()) == Some(first))
+        .cloned()
+        .or_else(|| entries.first().cloned())
+        .or_else(|| facades.first().map(|name| (*name).to_string()))
+}
+
+/// 解析一篇模块文档，返回 (类型, 成员表)。
+fn parse_doc(rel: &str, src: &str, facades: &[&str]) -> BTreeMap<String, Vec<Row>> {
+    let entries = entry_types(src);
+    let stem = rel.rsplit('/').next().unwrap_or(rel);
+    let mut types: BTreeMap<String, Vec<Row>> = BTreeMap::new();
+    let mut add = |owner: String, name: String, detail: String, is_static: bool| {
+        let rows = types.entry(owner).or_default();
+        if rows.iter().any(|(existing, _, _)| existing == &name) {
+            return;
+        }
+        rows.push((name, detail, is_static));
+    };
+
+    for (ty, name) in constants(src) {
+        add(ty.clone(), name.clone(), format!("{ty}.{name}"), true);
+    }
+
+    let mut in_table = false;
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("## ") {
+            in_table = trimmed.contains("函数表");
+            continue;
+        }
+        if !in_table || !trimmed.starts_with('|') {
+            continue;
+        }
+        let cells: Vec<&str> = trimmed
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        if cells.len() < 2 {
+            continue;
+        }
+        if cells[0].contains("名称") || cells.iter().all(|c| c.chars().all(|ch| "-:| ".contains(ch)))
+        {
+            continue;
+        }
+        let name_cell = first_code_span(cells[0]);
+        let sig = first_code_span(cells[1]);
+        if name_cell.is_empty() || sig.is_empty() || name_cell.contains('…') {
+            continue;
+        }
+        let head = signature_head(sig);
+        let Some((recv_raw, _)) = head.split_once('.') else {
+            // 自由函数 / 语言构造，不是某个类型的成员。
+            continue;
+        };
+        let recv_raw = recv_raw.trim();
+        let (recv, generic) = match recv_raw.find('<') {
+            Some(i) => (&recv_raw[..i], true),
+            None => (recv_raw, false),
+        };
+        if !is_ident(recv) {
+            continue;
+        }
+        let label = head
+            .rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if !is_ident(&label) {
+            continue;
+        }
+        // 名称列写成 `Type.member` 时，以它为准（如 `Duration.to`）。
+        let name_owner = name_cell.split_once('.').and_then(|(ty, _)| {
+            let ty_ok = ty.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && is_ident(ty);
+            ty_ok.then_some(ty.to_string())
+        });
+        let uppercase = recv.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+        let (owner, is_static, label) = if let Some(owner) = name_owner {
+            (owner, uppercase, label)
+        } else if uppercase {
+            (recv.to_string(), !generic, label)
+        } else if recv == stem && !facades.is_empty() {
+            // 模块级函数：fs.read / net.fetch / process.run
+            let rest = head.split_once('.').map(|(_, rest)| rest).unwrap_or(&label);
+            (facades[0].to_string(), true, rest.to_string())
+        } else if let Some(owner) = resolve_receiver(recv, &entries, facades) {
+            (owner, false, label)
+        } else {
+            continue;
+        };
+        add(owner, label, sig.to_string(), is_static);
+    }
+    types
+}
+
+/// 文档路径 → 该文档对应的门面类型名（来自 completion 的 STD_NAMES）。
+fn facades_for(rel: &str) -> Vec<&'static str> {
+    henosis::completion::STD_NAMES
+        .iter()
+        .filter(|(_, path, _)| *path == rel)
+        .map(|(name, _, _)| *name)
+        .collect()
+}
+
+fn parse_all() -> BTreeMap<String, Vec<Row>> {
+    let mut all: BTreeMap<String, Vec<Row>> = BTreeMap::new();
+    for (rel, path) in module_docs() {
+        let src = fs::read_to_string(&path).unwrap_or_else(|e| panic!("读不了 {}: {e}", path.display()));
+        let facades = facades_for(&rel);
+        for (ty, rows) in parse_doc(&rel, &src, &facades) {
+            let slot = all.entry(ty).or_default();
+            for (name, detail, is_static) in rows {
+                if !slot.iter().any(|(existing, _, _)| existing == &name) {
+                    slot.push((name, detail, is_static));
+                }
+            }
+        }
+    }
+    all
+}
+
+fn escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn render(table: &BTreeMap<String, Vec<Row>>) -> String {
+    let mut out = String::new();
+    out.push_str("//! 标准库门面成员表：由 `scripts/gen-stdlib-members.ps1` 从\n");
+    out.push_str("//! `docs/stdlib/**/*.md` 的「入口」与「函数表」小节生成，**不要手改**。\n");
+    out.push_str("//!\n");
+    out.push_str("//! 每条是 (成员名, 签名原文, 是否静态)；生成规则与守护测试见\n");
+    out.push_str("//! `crates/henosis/tests/stdlib_members.rs`。\n\n");
+    out.push_str("pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[\n");
+    for (ty, rows) in table {
+        let _ = writeln!(out, "    (\"{}\", &[", escape(ty));
+        for (name, detail, is_static) in rows {
+            let _ = writeln!(
+                out,
+                "        (\"{}\", \"{}\", {}),",
+                escape(name),
+                escape(detail),
+                is_static
+            );
+        }
+        out.push_str("    ]),\n");
+    }
+    out.push_str("];\n\n");
+    out.push_str("/// 按类型名查成员；`int` / `string` 等别名先归一。\n");
+    out.push_str("pub fn members_of(type_name: &str) -> Option<&'static [(&'static str, &'static str, bool)]> {\n");
+    out.push_str("    let canonical = match type_name {\n");
+    out.push_str("        \"int\" | \"integer\" => \"Integer\",\n");
+    out.push_str("        \"string\" => \"String\",\n");
+    out.push_str("        other => other,\n");
+    out.push_str("    };\n");
+    out.push_str("    STD_MEMBERS\n");
+    out.push_str("        .iter()\n");
+    out.push_str("        .find(|(name, _)| *name == canonical)\n");
+    out.push_str("        .map(|(_, rows)| *rows)\n");
+    out.push_str("}\n");
+    out
+}
+
+fn generated_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src/stdlib_members.rs")
+}
+
+#[test]
+fn generated_table_matches_docs() {
+    let table = parse_all();
+    let rendered = render(&table);
+    // 生成模式：scripts/gen-stdlib-members.ps1 设置这个变量后跑同一个测试。
+    if std::env::var_os("HENOSIS_REGENERATE_STDLIB").is_some() {
+        fs::write(generated_path(), rendered.as_bytes()).expect("写不了 src/stdlib_members.rs");
+        let total: usize = table.values().map(|rows| rows.len()).sum();
+        println!(
+            "已生成 src/stdlib_members.rs：{} 个类型 / {} 条成员",
+            table.len(),
+            total
+        );
+        return;
+    }
+    let actual = fs::read_to_string(generated_path()).expect("读不到 src/stdlib_members.rs");
+    let actual = actual.replace("\r\n", "\n");
+    assert_eq!(
+        actual,
+        rendered,
+        "src/stdlib_members.rs 与 docs/stdlib 不一致：docs 改了之后要重新跑 \
+         scripts/gen-stdlib-members.ps1"
+    );
+}
+
+#[test]
+fn required_facades_have_members() {
+    let table = parse_all();
+    let labels = |ty: &str| -> Vec<String> {
+        table
+            .get(ty)
+            .map(|rows| rows.iter().map(|(n, _, _)| n.clone()).collect())
+            .unwrap_or_default()
+    };
+    for ty in [
+        "Regex", "Integer", "String", "List", "Map", "Math", "Json", "Log", "Time", "DateTime",
+        "Duration", "Iter", "File", "Net", "Process",
+    ] {
+        assert!(!labels(ty).is_empty(), "{ty}. 没有从 docs/stdlib 生成出成员");
+    }
+    let regex = labels("Regex");
+    for name in ["compile", "escape"] {
+        assert!(regex.contains(&name.to_string()), "Regex. 缺静态成员 {name}: {regex:?}");
+    }
+    for name in ["isMatch", "first", "all", "replace", "split"] {
+        assert!(regex.contains(&name.to_string()), "Regex. 缺实例成员 {name}: {regex:?}");
+    }
+    for name in ["isEven", "tryParse", "abs"] {
+        assert!(labels("Integer").contains(&name.to_string()), "Integer. 缺 {name}");
+    }
+}
