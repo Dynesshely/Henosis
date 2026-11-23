@@ -640,3 +640,11 @@ hi_int *hi_list_repeat_ptr(hi_int value, hi_int count, hi_int *out_len) {
     *out_len = count;
     return out;
 }
+
+/* 带初值的定长列表（见 0028）：初值只求值一次，再复制到每个槽。 */
+hi_int *hi_list_filled(hi_int len, hi_int value) {
+    hi_int *items = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    if (!items) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < len; i++) items[i] = value;
+    return items;
+}
