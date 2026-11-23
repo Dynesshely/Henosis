@@ -1,0 +1,27 @@
+// 欧拉筛：每个合数只被它的最小质因子筛掉一次
+// 用 0028 定下的语法：没有 C 式 for、没有 ++，计数器用 count += 1
+let capacity = 10_000_010
+
+var primes       = [ ... capacity ]
+var count        = 0
+var is-composite = [ ... capacity ] filled with false
+
+fn get-primes(n: Integer) -> None {
+    for i in 2...n {
+        if not is-composite[i] {
+            primes[count] = i
+            count += 1
+        }
+        var j = 0
+        while primes[j] * i <= n {
+            is-composite[primes[j] * i] = true
+            break when i mod primes[j] == 0
+            j += 1
+        }
+    }
+}
+
+main() {
+    get-primes(100)
+    print(count)
+}
