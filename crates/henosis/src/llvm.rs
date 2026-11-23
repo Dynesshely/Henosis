@@ -372,6 +372,9 @@ impl<'a> Llvm<'a> {
         out.push_str("%hi_ilist = type { i64, i64* }\n");
         out.push_str("%hi_slist = type { i64, i8** }\n");
         out.push_str("%hi_map = type { i64, i8**, i64* }\n");
+        out.push_str("%hi_opt_str = type { i32, i8* }\n");
+        out.push_str("%hi_str_result = type { i32, i8*, i8* }\n");
+        out.push_str("%hi_slist_result = type { i32, %hi_slist, i8* }\n");
         out.push_str("%hi_cell = type { i64 }\n");
         out.push_str("declare %hi_cell* @hi_cell_new(i64)\n");
         out.push_str("declare i64 @hi_cell_after(%hi_cell*, i64)\n");
@@ -451,6 +454,30 @@ impl<'a> Llvm<'a> {
         out.push_str("declare i32 @strcmp(i8*, i8*);\n");
         out.push_str("declare void @hi_print_result_fields(i32, i64, i8*);\n");
         out.push_str("declare void @hi_print_opt_int_fields(i32, i64);\n");
+        out.push_str("declare void @hi_print_opt_str_fields(i32, i8*);\n");
+        out.push_str("declare void @hi_print_str_result_fields(i32, i8*, i8*);\n");
+        out.push_str("declare void @hi_print_slist_result_fields(i32, i64, i8**, i8*);\n");
+        out.push_str("declare void @hi_env_get_ptr(i8*, i32*, i8**);\n");
+        out.push_str("declare void @hi_fs_read_ptr(i8*, i32*, i8**, i8**);\n");
+        out.push_str("declare void @hi_fs_write_ptr(i8*, i8*, i32*, i8**);\n");
+        out.push_str("declare void @hi_fs_append_ptr(i8*, i8*, i32*, i8**);\n");
+        out.push_str("declare void @hi_fs_mkdir_ptr(i8*, i32*, i8**);\n");
+        out.push_str("declare void @hi_fs_remove_ptr(i8*, i32*, i8**);\n");
+        out.push_str("declare void @hi_fs_list_ptr(i8*, i32*, i64*, i8***, i8**);\n");
+        out.push_str("declare i32 @hi_fs_exists(i8*);\n");
+        out.push_str("declare i32 @hi_fs_is_file(i8*);\n");
+        out.push_str("declare i32 @hi_fs_is_directory(i8*);\n");
+        out.push_str("declare i8* @hi_fs_join(i8*, i8*);\n");
+        out.push_str("declare i8* @hi_fs_basename(i8*);\n");
+        out.push_str("declare i8* @hi_fs_dirname(i8*);\n");
+        out.push_str("declare i8* @hi_fs_extension(i8*);\n");
+        out.push_str("declare i8* @hi_fs_current_directory();\n");
+        out.push_str("declare i8* @hi_platform();\n");
+        out.push_str("declare i8* @hi_log_level();\n");
+        out.push_str("declare void @hi_log_set_level_ptr(i8*, i32*, i8**);\n");
+        out.push_str("declare i64 @hi_log_write(i8*, i8*, i64, i8**, i8**);\n");
+        out.push_str("declare i8* @hi_text_int(i64);\n");
+        out.push_str("declare i8* @hi_text_float(double);\n");
         out.push_str("declare void @hi_parse_int_result_ptr(i8*, i32*, i64*, i8**);\n");
         out.push_str("declare void @hi_parse_int_opt_ptr(i8*, i32*, i64*);\n");
         out.push_str("declare i64 @hi_math_abs_int(i64);\n");
@@ -712,6 +739,29 @@ impl<'a> Llvm<'a> {
                 | "Math.round"
                 | "Math.max"
                 | "Math.min"
+                | "Fs.read"
+                | "Fs.write"
+                | "Fs.append"
+                | "Fs.exists"
+                | "Fs.isFile"
+                | "Fs.isDirectory"
+                | "Fs.remove"
+                | "Fs.list"
+                | "Fs.mkdir"
+                | "Fs.join"
+                | "Fs.basename"
+                | "Fs.dirname"
+                | "Fs.extension"
+                | "Fs.currentDirectory"
+                | "Process.get"
+                | "Process.platform"
+                | "Process.architecture"
+                | "Log.setLevel"
+                | "Log.level"
+                | "Log.debug"
+                | "Log.info"
+                | "Log.warn"
+                | "Log.error"
         ) {
             return Ok(None);
         }
@@ -877,8 +927,390 @@ impl<'a> Llvm<'a> {
                 }
                 Ok(Some((acc, common.to_string())))
             }
+            "Fs.read" => {
+                let Some(expr) = first_expr else {
+                    return Err("Fs.read 需要路径字符串".into());
+                };
+                let (arg, ty) = self.emit_expr(expr)?;
+                if ty != "i8*" {
+                    return Err("LLVM 后端 Fs.read 需要字符串实参".into());
+                }
+                let (flag, value, error) = self.alloc_three();
+                self.line(format!(
+                    "call void @hi_fs_read_ptr(i8* {arg}, i32* {flag}, i8** {value}, i8** {error})"
+                ));
+                let complete = self.build_str_result(&flag, &value, &error);
+                Ok(Some((complete, "%hi_str_result".to_string())))
+            }
+            "Fs.write" | "Fs.append" => {
+                let (Some(path), Some(text)) = (
+                    first_expr,
+                    params.get(1).and_then(|p| p.children.first()),
+                ) else {
+                    return Err(format!("{qualified} 需要路径与文本"));
+                };
+                let (path, path_ty) = self.emit_expr(path)?;
+                let (text, text_ty) = self.emit_expr(text)?;
+                if path_ty != "i8*" || text_ty != "i8*" {
+                    return Err(format!("LLVM 后端 {qualified} 需要字符串实参"));
+                }
+                let (flag, _value, error) = self.alloc_three();
+                let call = if qualified == "Fs.write" {
+                    "hi_fs_write_ptr"
+                } else {
+                    "hi_fs_append_ptr"
+                };
+                self.line(format!(
+                    "call void @{call}(i8* {path}, i8* {text}, i32* {flag}, i8** {error})"
+                ));
+                let complete = self.build_unit_result(&flag, &error);
+                Ok(Some((complete, "%hi_result".to_string())))
+            }
+            "Fs.mkdir" | "Fs.remove" => {
+                let Some(path) = first_expr else {
+                    return Err(format!("{qualified} 需要路径"));
+                };
+                let (path, path_ty) = self.emit_expr(path)?;
+                if path_ty != "i8*" {
+                    return Err(format!("LLVM 后端 {qualified} 需要字符串实参"));
+                }
+                let (flag, _value, error) = self.alloc_three();
+                let call = if qualified == "Fs.mkdir" {
+                    "hi_fs_mkdir_ptr"
+                } else {
+                    "hi_fs_remove_ptr"
+                };
+                self.line(format!(
+                    "call void @{call}(i8* {path}, i32* {flag}, i8** {error})"
+                ));
+                let complete = self.build_unit_result(&flag, &error);
+                Ok(Some((complete, "%hi_result".to_string())))
+            }
+            "Fs.exists" | "Fs.isFile" | "Fs.isDirectory" => {
+                let Some(path) = first_expr else {
+                    return Err(format!("{qualified} 需要路径"));
+                };
+                let (path, path_ty) = self.emit_expr(path)?;
+                if path_ty != "i8*" {
+                    return Err(format!("LLVM 后端 {qualified} 需要字符串实参"));
+                }
+                let call = match qualified {
+                    "Fs.exists" => "hi_fs_exists",
+                    "Fs.isFile" => "hi_fs_is_file",
+                    _ => "hi_fs_is_directory",
+                };
+                let out = self.fresh();
+                self.line(format!("{out} = call i32 @{call}(i8* {path})"));
+                Ok(Some((out, "i32".to_string())))
+            }
+            "Fs.list" => {
+                let Some(path) = first_expr else {
+                    return Err("Fs.list 需要路径".into());
+                };
+                let (path, path_ty) = self.emit_expr(path)?;
+                if path_ty != "i8*" {
+                    return Err("LLVM 后端 Fs.list 需要字符串实参".into());
+                }
+                let flag = self.fresh();
+                self.line(format!("{flag} = alloca i32"));
+                self.line(format!("store i32 0, i32* {flag}"));
+                let len = self.fresh();
+                self.line(format!("{len} = alloca i64"));
+                self.line(format!("store i64 0, i64* {len}"));
+                let items = self.fresh();
+                self.line(format!("{items} = alloca i8**"));
+                self.line(format!("store i8** null, i8*** {items}"));
+                let error = self.fresh();
+                self.line(format!("{error} = alloca i8*"));
+                self.line(format!("store i8* null, i8** {error}"));
+                self.line(format!(
+                    "call void @hi_fs_list_ptr(i8* {path}, i32* {flag}, i64* {len}, i8*** {items}, i8** {error})"
+                ));
+                let complete = self.build_slist_result(&flag, &len, &items, &error);
+                Ok(Some((complete, "%hi_slist_result".to_string())))
+            }
+            "Fs.basename" | "Fs.dirname" | "Fs.extension" | "Fs.currentDirectory" => {
+                let call = match qualified {
+                    "Fs.basename" => "hi_fs_basename",
+                    "Fs.dirname" => "hi_fs_dirname",
+                    "Fs.extension" => "hi_fs_extension",
+                    _ => "hi_fs_current_directory",
+                };
+                if qualified == "Fs.currentDirectory" {
+                    let out = self.fresh();
+                    self.line(format!("{out} = call i8* @{call}()"));
+                    return Ok(Some((out, "i8*".to_string())));
+                }
+                let Some(path) = first_expr else {
+                    return Err(format!("{qualified} 需要路径"));
+                };
+                let (path, path_ty) = self.emit_expr(path)?;
+                if path_ty != "i8*" {
+                    return Err(format!("LLVM 后端 {qualified} 需要字符串实参"));
+                }
+                let out = self.fresh();
+                self.line(format!("{out} = call i8* @{call}(i8* {path})"));
+                Ok(Some((out, "i8*".to_string())))
+            }
+            "Fs.join" => {
+                let (Some(a), Some(b)) = (
+                    first_expr,
+                    params.get(1).and_then(|p| p.children.first()),
+                ) else {
+                    return Err("Fs.join 需要两个字符串".into());
+                };
+                let (a, a_ty) = self.emit_expr(a)?;
+                let (b, b_ty) = self.emit_expr(b)?;
+                if a_ty != "i8*" || b_ty != "i8*" {
+                    return Err("LLVM 后端 Fs.join 需要字符串实参".into());
+                }
+                let out = self.fresh();
+                self.line(format!("{out} = call i8* @hi_fs_join(i8* {a}, i8* {b})"));
+                Ok(Some((out, "i8*".to_string())))
+            }
+            "Process.platform" => {
+                let out = self.fresh();
+                self.line(format!("{out} = call i8* @hi_platform()"));
+                Ok(Some((out, "i8*".to_string())))
+            }
+            "Process.architecture" => {
+                let (name, _) = self.string_constant(std::env::consts::ARCH);
+                Ok(Some((name, "i8*".to_string())))
+            }
+            "Process.get" => {
+                let Some(name) = first_expr else {
+                    return Err("Process.get 需要变量名".into());
+                };
+                let (name, name_ty) = self.emit_expr(name)?;
+                if name_ty != "i8*" {
+                    return Err("LLVM 后端 Process.get 需要字符串实参".into());
+                }
+                let has = self.fresh();
+                self.line(format!("{has} = alloca i32"));
+                self.line(format!("store i32 0, i32* {has}"));
+                let value = self.fresh();
+                self.line(format!("{value} = alloca i8*"));
+                self.line(format!("store i8* null, i8** {value}"));
+                self.line(format!(
+                    "call void @hi_env_get_ptr(i8* {name}, i32* {has}, i8** {value})"
+                ));
+                let loaded_has = self.fresh();
+                self.line(format!("{loaded_has} = load i32, i32* {has}"));
+                let loaded_value = self.fresh();
+                self.line(format!("{loaded_value} = load i8*, i8** {value}"));
+                let with_has = self.fresh();
+                self.line(format!(
+                    "{with_has} = insertvalue %hi_opt_str undef, i32 {loaded_has}, 0"
+                ));
+                let complete = self.fresh();
+                self.line(format!(
+                    "{complete} = insertvalue %hi_opt_str {with_has}, i8* {loaded_value}, 1"
+                ));
+                Ok(Some((complete, "%hi_opt_str".to_string())))
+            }
+            "Log.level" => {
+                let out = self.fresh();
+                self.line(format!("{out} = call i8* @hi_log_level()"));
+                Ok(Some((out, "i8*".to_string())))
+            }
+            "Log.setLevel" => {
+                let Some(name) = first_expr else {
+                    return Err("Log.setLevel 需要级别名".into());
+                };
+                let (name, name_ty) = self.emit_expr(name)?;
+                if name_ty != "i8*" {
+                    return Err("LLVM 后端 Log.setLevel 需要字符串实参".into());
+                }
+                let (flag, _value, error) = self.alloc_three();
+                self.line(format!(
+                    "call void @hi_log_set_level_ptr(i8* {name}, i32* {flag}, i8** {error})"
+                ));
+                let complete = self.build_unit_result(&flag, &error);
+                Ok(Some((complete, "%hi_result".to_string())))
+            }
+            "Log.debug" | "Log.info" | "Log.warn" | "Log.error" => {
+                let level = qualified.trim_start_matches("Log.");
+                let (level_name, _) = self.string_constant(level);
+                let message = match first_expr {
+                    Some(expr) => {
+                        let (value, ty) = self.emit_expr(expr)?;
+                        if ty != "i8*" {
+                            return Err("LLVM 后端 Log 的消息需要字符串".into());
+                        }
+                        value
+                    }
+                    None => "null".to_string(),
+                };
+                let fields = params.get(1).and_then(|p| p.children.first());
+                let mut count = 0usize;
+                let mut keys_ptr = "null".to_string();
+                let mut values_ptr = "null".to_string();
+                if let Some(fields) = fields {
+                    if fields.kind == NodeKind::Map {
+                        let mut keys = Vec::new();
+                        let mut values = Vec::new();
+                        for entry in &fields.children {
+                            if entry.kind != NodeKind::Binary || entry.children.len() < 2 {
+                                continue;
+                            }
+                            let (key, key_ty) = self.emit_expr(&entry.children[0])?;
+                            if key_ty != "i8*" {
+                                return Err("LLVM 后端 Log 的字段名需要字符串".into());
+                            }
+                            let (value, ty) = self.emit_expr(&entry.children[1])?;
+                            let rendered = match ty.as_str() {
+                                "i8*" => value,
+                                "double" => {
+                                    let out = self.fresh();
+                                    self.line(format!(
+                                        "{out} = call i8* @hi_text_float(double {value})"
+                                    ));
+                                    out
+                                }
+                                _ => {
+                                    let widened = if ty != "i64" {
+                                        self.widen(&value, &ty, "i64")?
+                                    } else {
+                                        value
+                                    };
+                                    let out = self.fresh();
+                                    self.line(format!(
+                                        "{out} = call i8* @hi_text_int(i64 {widened})"
+                                    ));
+                                    out
+                                }
+                            };
+                            keys.push(key);
+                            values.push(rendered);
+                        }
+                        count = keys.len();
+                        if count > 0 {
+                            keys_ptr = self.stack_str_array(&keys);
+                            values_ptr = self.stack_str_array(&values);
+                        }
+                    }
+                }
+                let out = self.fresh();
+                self.line(format!(
+                    "{out} = call i64 @hi_log_write(i8* {level_name}, i8* {message}, i64 {count}, i8** {keys_ptr}, i8** {values_ptr})"
+                ));
+                Ok(Some((out, "i64".to_string())))
+            }
             _ => Ok(None),
         }
+    }
+
+    /// 为带出参的运行时调用分配 flag/value/error 三个槽。
+    fn alloc_three(&mut self) -> (String, String, String) {
+        let flag = self.fresh();
+        self.line(format!("{flag} = alloca i32"));
+        self.line(format!("store i32 0, i32* {flag}"));
+        let value = self.fresh();
+        self.line(format!("{value} = alloca i64"));
+        self.line(format!("store i64 0, i64* {value}"));
+        let error = self.fresh();
+        self.line(format!("{error} = alloca i8*"));
+        self.line(format!("store i8* null, i8** {error}"));
+        (flag, value, error)
+    }
+
+    fn build_unit_result(&mut self, flag: &str, error: &str) -> String {
+        let loaded_flag = self.fresh();
+        self.line(format!("{loaded_flag} = load i32, i32* {flag}"));
+        let loaded_error = self.fresh();
+        self.line(format!("{loaded_error} = load i8*, i8** {error}"));
+        let with_flag = self.fresh();
+        self.line(format!(
+            "{with_flag} = insertvalue %hi_result undef, i32 {loaded_flag}, 0"
+        ));
+        let with_value = self.fresh();
+        self.line(format!(
+            "{with_value} = insertvalue %hi_result {with_flag}, i64 0, 1"
+        ));
+        let complete = self.fresh();
+        self.line(format!(
+            "{complete} = insertvalue %hi_result {with_value}, i8* {loaded_error}, 2"
+        ));
+        complete
+    }
+
+    fn build_str_result(&mut self, flag: &str, value: &str, error: &str) -> String {
+        let loaded_flag = self.fresh();
+        self.line(format!("{loaded_flag} = load i32, i32* {flag}"));
+        let loaded_value = self.fresh();
+        self.line(format!("{loaded_value} = load i8*, i8** {value}"));
+        let loaded_error = self.fresh();
+        self.line(format!("{loaded_error} = load i8*, i8** {error}"));
+        let with_flag = self.fresh();
+        self.line(format!(
+            "{with_flag} = insertvalue %hi_str_result undef, i32 {loaded_flag}, 0"
+        ));
+        let with_value = self.fresh();
+        self.line(format!(
+            "{with_value} = insertvalue %hi_str_result {with_flag}, i8* {loaded_value}, 1"
+        ));
+        let complete = self.fresh();
+        self.line(format!(
+            "{complete} = insertvalue %hi_str_result {with_value}, i8* {loaded_error}, 2"
+        ));
+        complete
+    }
+
+    fn build_slist_result(
+        &mut self,
+        flag: &str,
+        len: &str,
+        items: &str,
+        error: &str,
+    ) -> String {
+        let loaded_flag = self.fresh();
+        self.line(format!("{loaded_flag} = load i32, i32* {flag}"));
+        let loaded_len = self.fresh();
+        self.line(format!("{loaded_len} = load i64, i64* {len}"));
+        let loaded_items = self.fresh();
+        self.line(format!("{loaded_items} = load i8**, i8*** {items}"));
+        let loaded_error = self.fresh();
+        self.line(format!("{loaded_error} = load i8*, i8** {error}"));
+        let with_len = self.fresh();
+        self.line(format!(
+            "{with_len} = insertvalue %hi_slist undef, i64 {loaded_len}, 0"
+        ));
+        let list = self.fresh();
+        self.line(format!(
+            "{list} = insertvalue %hi_slist {with_len}, i8** {loaded_items}, 1"
+        ));
+        let with_flag = self.fresh();
+        self.line(format!(
+            "{with_flag} = insertvalue %hi_slist_result undef, i32 {loaded_flag}, 0"
+        ));
+        let with_value = self.fresh();
+        self.line(format!(
+            "{with_value} = insertvalue %hi_slist_result {with_flag}, %hi_slist {list}, 1"
+        ));
+        let complete = self.fresh();
+        self.line(format!(
+            "{complete} = insertvalue %hi_slist_result {with_value}, i8* {loaded_error}, 2"
+        ));
+        complete
+    }
+
+    /// 在栈上分配 [n x i8*] 并逐项存储，返回数组起始指针。
+    fn stack_str_array(&mut self, values: &[String]) -> String {
+        let count = values.len();
+        let array = self.fresh();
+        self.line(format!("{array} = alloca [{count} x i8*]"));
+        for (index, value) in values.iter().enumerate() {
+            let pointer = self.fresh();
+            self.line(format!(
+                "{pointer} = getelementptr inbounds [{count} x i8*], [{count} x i8*]* {array}, i64 0, i64 {index}"
+            ));
+            self.line(format!("store i8* {value}, i8** {pointer}"));
+        }
+        let start = self.fresh();
+        self.line(format!(
+            "{start} = getelementptr inbounds [{count} x i8*], [{count} x i8*]* {array}, i64 0, i64 0"
+        ));
+        start
     }
 
     fn expr_type_of(&self, node: &Node) -> String {
@@ -928,6 +1360,25 @@ impl<'a> Llvm<'a> {
                     match qualified.as_str() {
                         "Integer.parse" => return "%hi_result".to_string(),
                         "Integer.tryParse" => return "%hi_opt_int".to_string(),
+                        "Fs.read" => return "%hi_str_result".to_string(),
+                        "Fs.list" => return "%hi_slist_result".to_string(),
+                        "Fs.exists" | "Fs.isFile" | "Fs.isDirectory" => {
+                            return "i32".to_string()
+                        }
+                        "Fs.mkdir" | "Fs.write" | "Fs.append" | "Fs.remove" => {
+                            return "%hi_result".to_string()
+                        }
+                        "Fs.join" | "Fs.basename" | "Fs.dirname" | "Fs.extension"
+                        | "Fs.currentDirectory" => return "i8*".to_string(),
+                        "Process.platform" | "Process.architecture" => {
+                            return "i8*".to_string()
+                        }
+                        "Process.get" => return "%hi_opt_str".to_string(),
+                        "Log.setLevel" => return "%hi_result".to_string(),
+                        "Log.level" => return "i8*".to_string(),
+                        "Log.debug" | "Log.info" | "Log.warn" | "Log.error" => {
+                            return "i64".to_string()
+                        }
                         "Math.abs" => {
                             let arg = node
                                 .children
@@ -1693,10 +2144,13 @@ impl<'a> Llvm<'a> {
         for (index, arm) in arms.iter().enumerate() {
             match &arm.test {
                 Some(expected) => {
-                    let compare_val = if ty == "%hi_result" {
+                    let compare_val = if ty == "%hi_result"
+                        || ty == "%hi_str_result"
+                        || ty == "%hi_slist_result"
+                    {
                         let flag_ptr = self.fresh();
                         self.line(format!(
-                            "{flag_ptr} = getelementptr %hi_result, %hi_result* {subject_slot}, i32 0, i32 0"
+                            "{flag_ptr} = getelementptr {ty}, {ty}* {subject_slot}, i32 0, i32 0"
                         ));
                         let flag = self.fresh();
                         self.line(format!("{flag} = load i32, i32* {flag_ptr}"));
@@ -1742,17 +2196,37 @@ impl<'a> Llvm<'a> {
                 let field: usize = if kind == "Ok" { 1 } else { 2 };
                 let pointer = self.fresh();
                 self.line(format!(
-                    "{pointer} = getelementptr %hi_result, %hi_result* {subject_slot}, i32 0, i32 {field}"
+                    "{pointer} = getelementptr {ty}, {ty}* {subject_slot}, i32 0, i32 {field}"
                 ));
-                if kind == "Ok" {
-                    let slot = format!("%{variable}.value");
+                if kind == "Ok" && ty == "%hi_str_result" {
+                    let slot = format!("%{variable}.value.{}", self.counter);
+                    self.counter += 1;
+                    self.line(format!("{slot} = alloca i8*"));
+                    let loaded = self.fresh();
+                    self.line(format!("{loaded} = load i8*, i8** {pointer}"));
+                    self.line(format!("store i8* {loaded}, i8** {slot}"));
+                    self.slots.insert(variable.clone(), slot);
+                    self.str_vars.insert(variable);
+                } else if kind == "Ok" && ty == "%hi_slist_result" {
+                    let slot = format!("%{variable}.value.{}", self.counter);
+                    self.counter += 1;
+                    self.line(format!("{slot} = alloca %hi_slist"));
+                    let loaded = self.fresh();
+                    self.line(format!("{loaded} = load %hi_slist, %hi_slist* {pointer}"));
+                    self.line(format!("store %hi_slist {loaded}, %hi_slist* {slot}"));
+                    self.slots.insert(variable.clone(), slot);
+                    self.str_lists.insert(variable);
+                } else if kind == "Ok" {
+                    let slot = format!("%{variable}.value.{}", self.counter);
+                    self.counter += 1;
                     self.line(format!("{slot} = alloca i64"));
                     let loaded = self.fresh();
                     self.line(format!("{loaded} = load i64, i64* {pointer}"));
                     self.line(format!("store i64 {loaded}, i64* {slot}"));
                     self.slots.insert(variable, slot);
                 } else {
-                    let slot = format!("%{variable}.err");
+                    let slot = format!("%{variable}.err.{}", self.counter);
+                    self.counter += 1;
                     self.line(format!("{slot} = alloca i8*"));
                     let loaded = self.fresh();
                     self.line(format!("{loaded} = load i8*, i8** {pointer}"));
@@ -2667,6 +3141,36 @@ impl<'a> Llvm<'a> {
                     "{result} = select i1 {hit}, i64 {value}, i64 {fallback}"
                 ));
                 return Ok((result, "i64".to_string()));
+            }
+            // Process.get(...) ?? d：变量不存在（null）时取右值
+            if self.expr_type_of(left_node) == "%hi_opt_str" {
+                let (option, _) = self.emit_expr(left_node)?;
+                let holder = self.fresh();
+                self.line(format!("{holder} = alloca %hi_opt_str"));
+                self.line(format!("store %hi_opt_str {option}, %hi_opt_str* {holder}"));
+                let has_ptr = self.fresh();
+                self.line(format!(
+                    "{has_ptr} = getelementptr %hi_opt_str, %hi_opt_str* {holder}, i32 0, i32 0"
+                ));
+                let has = self.fresh();
+                self.line(format!("{has} = load i32, i32* {has_ptr}"));
+                let value_ptr = self.fresh();
+                self.line(format!(
+                    "{value_ptr} = getelementptr %hi_opt_str, %hi_opt_str* {holder}, i32 0, i32 1"
+                ));
+                let value = self.fresh();
+                self.line(format!("{value} = load i8*, i8** {value_ptr}"));
+                let (fallback, fallback_ty) = self.emit_expr(right_node)?;
+                if fallback_ty != "i8*" {
+                    return Err("LLVM 后端 Process.get 的默认值需要字符串".into());
+                }
+                let hit = self.fresh();
+                self.line(format!("{hit} = icmp ne i32 {has}, 0"));
+                let result = self.fresh();
+                self.line(format!(
+                    "{result} = select i1 {hit}, i8* {value}, i8* {fallback}"
+                ));
+                return Ok((result, "i8*".to_string()));
             }
             // 其余情况：非空值直接取左
             return self.emit_expr(left_node);
@@ -3920,6 +4424,95 @@ impl<'a> Llvm<'a> {
                     self.line(format!(
                         "call void @hi_print_result_fields({})",
                         parts.join(", ")
+                    ));
+                    continue;
+                }
+                if ty == "%hi_opt_str" {
+                    let slot = self.fresh();
+                    self.line(format!("{slot} = alloca %hi_opt_str"));
+                    self.line(format!("store %hi_opt_str {value}, %hi_opt_str* {slot}"));
+                    let has_ptr = self.fresh();
+                    self.line(format!(
+                        "{has_ptr} = getelementptr %hi_opt_str, %hi_opt_str* {slot}, i32 0, i32 0"
+                    ));
+                    let has = self.fresh();
+                    self.line(format!("{has} = load i32, i32* {has_ptr}"));
+                    let value_ptr = self.fresh();
+                    self.line(format!(
+                        "{value_ptr} = getelementptr %hi_opt_str, %hi_opt_str* {slot}, i32 0, i32 1"
+                    ));
+                    let inner = self.fresh();
+                    self.line(format!("{inner} = load i8*, i8** {value_ptr}"));
+                    self.line(format!(
+                        "call void @hi_print_opt_str_fields(i32 {has}, i8* {inner})"
+                    ));
+                    continue;
+                }
+                if ty == "%hi_str_result" {
+                    let slot = self.fresh();
+                    self.line(format!("{slot} = alloca %hi_str_result"));
+                    self.line(format!("store %hi_str_result {value}, %hi_str_result* {slot}"));
+                    let mut parts = Vec::new();
+                    for index in 0..3 {
+                        let pointer = self.fresh();
+                        self.line(format!(
+                            "{pointer} = getelementptr %hi_str_result, %hi_str_result* {slot}, i32 0, i32 {index}"
+                        ));
+                        let field_ty = match index {
+                            0 => "i32",
+                            _ => "i8*",
+                        };
+                        let loaded = self.fresh();
+                        self.line(format!("{loaded} = load {field_ty}, {field_ty}* {pointer}"));
+                        parts.push(format!("{field_ty} {loaded}"));
+                    }
+                    self.line(format!(
+                        "call void @hi_print_str_result_fields({})",
+                        parts.join(", ")
+                    ));
+                    continue;
+                }
+                if ty == "%hi_slist_result" {
+                    let slot = self.fresh();
+                    self.line(format!("{slot} = alloca %hi_slist_result"));
+                    self.line(format!(
+                        "store %hi_slist_result {value}, %hi_slist_result* {slot}"
+                    ));
+                    let flag_ptr = self.fresh();
+                    self.line(format!(
+                        "{flag_ptr} = getelementptr %hi_slist_result, %hi_slist_result* {slot}, i32 0, i32 0"
+                    ));
+                    let flag = self.fresh();
+                    self.line(format!("{flag} = load i32, i32* {flag_ptr}"));
+                    let value_ptr = self.fresh();
+                    self.line(format!(
+                        "{value_ptr} = getelementptr %hi_slist_result, %hi_slist_result* {slot}, i32 0, i32 1"
+                    ));
+                    let list = self.fresh();
+                    self.line(format!(
+                        "{list} = load %hi_slist, %hi_slist* {value_ptr}"
+                    ));
+                    let len_ptr = self.fresh();
+                    self.line(format!(
+                        "{len_ptr} = getelementptr %hi_slist, %hi_slist* {value_ptr}, i32 0, i32 0"
+                    ));
+                    let len = self.fresh();
+                    self.line(format!("{len} = load i64, i64* {len_ptr}"));
+                    let items_ptr = self.fresh();
+                    self.line(format!(
+                        "{items_ptr} = getelementptr %hi_slist, %hi_slist* {value_ptr}, i32 0, i32 1"
+                    ));
+                    let items = self.fresh();
+                    self.line(format!("{items} = load i8**, i8*** {items_ptr}"));
+                    let error_ptr = self.fresh();
+                    self.line(format!(
+                        "{error_ptr} = getelementptr %hi_slist_result, %hi_slist_result* {slot}, i32 0, i32 2"
+                    ));
+                    let error = self.fresh();
+                    self.line(format!("{error} = load i8*, i8** {error_ptr}"));
+                    let _ = list;
+                    self.line(format!(
+                        "call void @hi_print_slist_result_fields(i32 {flag}, i64 {len}, i8** {items}, i8* {error})"
                     ));
                     continue;
                 }

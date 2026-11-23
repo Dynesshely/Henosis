@@ -2,10 +2,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <errno.h>
 
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#include <windows.h>
+#else
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
 #endif
 
 /* Windows 上 stdout 默认是文本模式，会把 \n 写成 \r\n，与解释器输出不一致。 */
@@ -801,5 +808,843 @@ double hi_math_abs_float(double value) {
 /* Rust 的 f64::round 是「远离零」取整，C 的 round 同义。 */
 hi_int hi_math_round_float(double value) {
     return (hi_int)round(value);
+}
+
+/* ---- Fs / Process / Log 运行时（std 层）----
+ * 语义对齐 crates/henosis/src/{fs,process,log}.rs：错误文案、返回形状、级别阈值全部照抄。
+ * 文件系统在 Windows 上用宽字符 API（路径按 UTF-8 传入），错误码因此与 Rust 的
+ * io::Error（GetLastError）一致；POSIX 上用 fopen/opendir 与 errno。 */
+
+typedef struct {
+    int has;
+    const char *value;
+} hi_opt_str;
+
+void hi_print_opt_str(hi_opt_str value) {
+    if (value.has) {
+        hi_print_str(value.value);
+    } else {
+        hi_print_str("null");
+    }
+}
+
+void hi_print_opt_str_fields(int has, const char *value) {
+    hi_opt_str option;
+    option.has = has;
+    option.value = value;
+    hi_print_opt_str(option);
+}
+
+typedef struct {
+    int is_err;
+    const char *value;
+    const char *error;
+} hi_str_result;
+
+typedef struct {
+    int is_err;
+    hi_slist value;
+    const char *error;
+} hi_slist_result;
+
+void hi_print_str_result(hi_str_result result) {
+    if (result.is_err) {
+        hi_print_str("Err(");
+        hi_print_str(result.error ? result.error : "null");
+        hi_print_str(")");
+    } else {
+        hi_print_str("Ok(");
+        hi_print_str(result.value);
+        hi_print_str(")");
+    }
+}
+
+void hi_print_str_result_fields(int is_err, const char *value, const char *error) {
+    hi_str_result result;
+    result.is_err = is_err;
+    result.value = value;
+    result.error = error;
+    hi_print_str_result(result);
+}
+
+void hi_print_slist_result(hi_slist_result result) {
+    if (result.is_err) {
+        hi_print_str("Err(");
+        hi_print_str(result.error ? result.error : "null");
+        hi_print_str(")");
+    } else {
+        hi_print_str("Ok(");
+        hi_print_slist(result.value);
+        hi_print_str(")");
+    }
+}
+
+void hi_print_slist_result_fields(int is_err, hi_int len, const char **items, const char *error) {
+    hi_slist_result result;
+    result.is_err = is_err;
+    result.value.len = len;
+    result.value.items = items;
+    result.error = error;
+    hi_print_slist_result(result);
+}
+
+/* 把整数/浮点渲染成文本（日志字段用），复用插值缓冲池。 */
+const char *hi_text_int(hi_int value) {
+    char *slot = hi_fmt_begin();
+    snprintf(slot, HI_FMT_CAP, "%lld", (long long)value);
+    return slot;
+}
+
+const char *hi_text_float(hi_float value) {
+    char *slot = hi_fmt_begin();
+    hi_float_text(slot, HI_FMT_CAP, value);
+    return slot;
+}
+
+const char *hi_platform(void) {
+#if defined(_WIN32)
+    return "windows";
+#elif defined(__APPLE__)
+    return "macos";
+#else
+    return "linux";
+#endif
+}
+
+/* ---- 路径工具（逐字节对齐 Rust 的 Path/PathBuf）---- */
+
+static int hi_is_sep(char c) {
+#if defined(_WIN32)
+    return c == '/' || c == '\\';
+#else
+    return c == '/';
+#endif
+}
+
+static int hi_path_is_absolute(const char *path) {
+    if (!path || !path[0]) return 0;
+#if defined(_WIN32)
+    if (path[0] == '/' || path[0] == '\\') return 1;
+    if (((path[0] >= 'a' && path[0] <= 'z') || (path[0] >= 'A' && path[0] <= 'Z')) && path[1] == ':') {
+        return 1;
+    }
+    return 0;
+#else
+    return path[0] == '/';
+#endif
+}
+
+const char *hi_fs_join(const char *a, const char *b) {
+    char *slot = hi_fmt_begin();
+    if (!b) b = "";
+    if (!a) a = "";
+    if (hi_path_is_absolute(b) || a[0] == '\0') {
+        snprintf(slot, HI_FMT_CAP, "%s", b);
+        return slot;
+    }
+    size_t len = strlen(a);
+    int ends_sep = len > 0 && hi_is_sep(a[len - 1]);
+#if defined(_WIN32)
+    const char *sep = "\\";
+#else
+    const char *sep = "/";
+#endif
+    snprintf(slot, HI_FMT_CAP, "%s%s%s", a, ends_sep ? "" : sep, b);
+    return slot;
+}
+
+/* 返回 basename 在 path 中的起止下标；越界或空表示没有名字。 */
+static void hi_base_bounds(const char *path, size_t *start, size_t *end) {
+    size_t len = path ? strlen(path) : 0;
+    /* 尾部连续的分隔符先去掉 */
+    while (len > 0 && hi_is_sep(path[len - 1])) len--;
+    /* Rust 的 Path 会忽略尾部的 "." 组件（"a/." 的 file_name 是 "a"） */
+    while (len > 0) {
+        size_t comp = len;
+        while (comp > 0 && !hi_is_sep(path[comp - 1])) comp--;
+        size_t n = len - comp;
+        if (n == 1 && path[comp] == '.') {
+            len = comp;
+            while (len > 0 && hi_is_sep(path[len - 1])) len--;
+            continue;
+        }
+        if (n == 2 && path[comp] == '.' && path[comp + 1] == '.') {
+            len = 0;
+        }
+        break;
+    }
+    size_t begin = len;
+    while (begin > 0 && !hi_is_sep(path[begin - 1])) begin--;
+    *start = begin;
+    *end = len;
+}
+
+const char *hi_fs_basename(const char *path) {
+    char *slot = hi_fmt_begin();
+    const char *text = path ? path : "";
+    size_t start = 0, end = 0;
+    hi_base_bounds(text, &start, &end);
+    size_t n = end > start ? end - start : 0;
+    if (n >= HI_FMT_CAP) n = HI_FMT_CAP - 1;
+    memcpy(slot, text + start, n);
+    slot[n] = '\0';
+    return slot;
+}
+
+const char *hi_fs_extension(const char *path) {
+    char *slot = hi_fmt_begin();
+    const char *text = path ? path : "";
+    size_t start = 0, end = 0;
+    hi_base_bounds(text, &start, &end);
+    size_t dot = end;
+    while (dot > start && text[dot - 1] != '.') dot--;
+    if (dot == start || dot == 0 || text[dot - 1] != '.') {
+        slot[0] = '\0';
+        return slot;
+    }
+    /* dot 指向 "." 之后的位置；"." 在 basename 首位时 Rust 认为没有扩展名 */
+    if (dot - 1 == start) {
+        slot[0] = '\0';
+        return slot;
+    }
+    size_t n = end - dot;
+    if (n >= HI_FMT_CAP) n = HI_FMT_CAP - 1;
+    memcpy(slot, text + dot, n);
+    slot[n] = '\0';
+    return slot;
+}
+
+const char *hi_fs_dirname(const char *path) {
+    char *slot = hi_fmt_begin();
+    if (!path) path = "";
+    size_t len = strlen(path);
+    while (len > 0 && hi_is_sep(path[len - 1])) len--;
+    /* 去掉尾部的 "." 组件 */
+    while (len > 0) {
+        size_t comp = len;
+        while (comp > 0 && !hi_is_sep(path[comp - 1])) comp--;
+        if (len - comp == 1 && path[comp] == '.') {
+            len = comp;
+            while (len > 0 && hi_is_sep(path[len - 1])) len--;
+            continue;
+        }
+        break;
+    }
+    size_t cut = len;
+    while (cut > 0 && !hi_is_sep(path[cut - 1])) cut--;
+    if (cut == 0) {
+        slot[0] = '\0';
+        return slot;
+    }
+    /* 去掉父路径尾部的分隔符，但保留根（"/"、"C:\"） */
+    size_t end = cut;
+    while (end > 1 && hi_is_sep(path[end - 1])) end--;
+#if defined(_WIN32)
+    if (end == 2 && path[1] == ':') end = cut; /* "C:" → "C:\\" */
+#endif
+    size_t n = end >= HI_FMT_CAP ? HI_FMT_CAP - 1 : end;
+    memcpy(slot, path, n);
+    slot[n] = '\0';
+    return slot;
+}
+
+#if defined(_WIN32)
+
+static wchar_t *hi_to_wide(const char *text) {
+    if (!text) text = "";
+    int len = MultiByteToWideChar(CP_UTF8, 0, text, -1, NULL, 0);
+    if (len <= 0) len = 1;
+    wchar_t *out = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)len);
+    if (!out) {
+        fputs("内存分配失败\n", stderr);
+        exit(1);
+    }
+    if (MultiByteToWideChar(CP_UTF8, 0, text, -1, out, len) <= 0) out[0] = L'\0';
+    return out;
+}
+
+static char *hi_from_wide(const wchar_t *text) {
+    if (!text) text = L"";
+    int len = WideCharToMultiByte(CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL);
+    if (len <= 0) len = 1;
+    char *out = (char *)malloc((size_t)len);
+    if (!out) {
+        fputs("内存分配失败\n", stderr);
+        exit(1);
+    }
+    if (WideCharToMultiByte(CP_UTF8, 0, text, -1, out, len, NULL, NULL) <= 0) out[0] = '\0';
+    return out;
+}
+
+/* 与 Rust io::Error 在本机的 Display 完全一致：系统消息（去尾部换行）+ " (os error N)"。 */
+static const char *hi_os_error_win(DWORD code) {
+    wchar_t *message = NULL;
+    DWORD len = FormatMessageW(
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL, code, 0, (LPWSTR)&message, 0, NULL);
+    char *text;
+    if (len > 0 && message) {
+        while (len > 0) {
+            wchar_t c = message[len - 1];
+            if (c == L'\r' || c == L'\n') {
+                message[--len] = L'\0';
+            } else {
+                break;
+            }
+        }
+        text = hi_from_wide(message);
+        LocalFree(message);
+    } else {
+        text = (char *)malloc(14);
+        memcpy(text, "Unknown error", 14);
+    }
+    char *slot = hi_fmt_begin();
+    snprintf(slot, HI_FMT_CAP, "%s (os error %lu)", text, (unsigned long)code);
+    free(text);
+    return slot;
+}
+
+static const char *hi_os_error_text(long code) {
+    return hi_os_error_win((DWORD)code);
+}
+
+#else
+
+static const char *hi_os_error_text(long code) {
+    char *slot = hi_fmt_begin();
+    snprintf(slot, HI_FMT_CAP, "%s (os error %ld)", strerror((int)code), code);
+    return slot;
+}
+
+#endif
+
+static const char *hi_fs_fail(const char *prefix, const char *path, long code) {
+    const char *detail = hi_os_error_text(code);
+    char *slot = hi_fmt_begin();
+    snprintf(slot, HI_FMT_CAP, "%s%s: %s", prefix, path, detail);
+    return slot;
+}
+
+/* 读取全部字节并补 NUL；错误文案与 fs.rs 一致。 */
+void hi_fs_read_ptr(const char *path, int *is_err, const char **value, const char **error) {
+    *is_err = 0;
+    *value = "";
+    *error = NULL;
+#if defined(_WIN32)
+    wchar_t *wpath = hi_to_wide(path);
+    HANDLE handle = CreateFileW(wpath, GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD code = GetLastError();
+        free(wpath);
+        *is_err = 1;
+        *error = hi_fs_fail("读取失败 ", path, (long)code);
+        return;
+    }
+    free(wpath);
+    LARGE_INTEGER size;
+    size.QuadPart = 0;
+    GetFileSizeEx(handle, &size);
+    size_t capacity = (size_t)size.QuadPart;
+    char *buffer = (char *)malloc(capacity + 1);
+    if (!buffer) {
+        fputs("内存分配失败\n", stderr);
+        exit(1);
+    }
+    size_t used = 0;
+    while (used < capacity) {
+        DWORD got = 0;
+        DWORD want = (DWORD)(capacity - used);
+        if (!ReadFile(handle, buffer + used, want, &got, NULL) || got == 0) break;
+        used += (size_t)got;
+    }
+    CloseHandle(handle);
+    buffer[used] = '\0';
+    *value = buffer;
+#else
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        *is_err = 1;
+        *error = hi_fs_fail("读取失败 ", path, (long)errno);
+        return;
+    }
+    size_t capacity = 4096;
+    size_t used = 0;
+    char *buffer = (char *)malloc(capacity);
+    if (!buffer) {
+        fputs("内存分配失败\n", stderr);
+        exit(1);
+    }
+    for (;;) {
+        if (used + 4096 + 1 > capacity) {
+            capacity *= 2;
+            buffer = (char *)realloc(buffer, capacity);
+        }
+        size_t got = fread(buffer + used, 1, 4096, file);
+        used += got;
+        if (got < 4096) break;
+    }
+    fclose(file);
+    buffer[used] = '\0';
+    *value = buffer;
+#endif
+}
+
+static int hi_fs_write_common(const char *path, const char *text, int append, const char **error) {
+#if defined(_WIN32)
+    wchar_t *wpath = hi_to_wide(path);
+    HANDLE handle = CreateFileW(wpath, append ? FILE_APPEND_DATA : GENERIC_WRITE, 0, NULL,
+                                append ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD code = GetLastError();
+        free(wpath);
+        *error = hi_fs_fail(append ? "追加失败 " : "写入失败 ", path, (long)code);
+        return 1;
+    }
+    free(wpath);
+    const char *cursor = text ? text : "";
+    size_t left = strlen(cursor);
+    while (left > 0) {
+        DWORD written = 0;
+        DWORD want = left > 0x7fffffff ? 0x7fffffff : (DWORD)left;
+        if (!WriteFile(handle, cursor, want, &written, NULL) || written == 0) {
+            DWORD code = GetLastError();
+            CloseHandle(handle);
+            *error = hi_fs_fail(append ? "追加失败 " : "写入失败 ", path, (long)code);
+            return 1;
+        }
+        cursor += written;
+        left -= written;
+    }
+    CloseHandle(handle);
+    return 0;
+#else
+    FILE *file = fopen(path, append ? "ab" : "wb");
+    if (!file) {
+        *error = hi_fs_fail(append ? "追加失败 " : "写入失败 ", path, (long)errno);
+        return 1;
+    }
+    const char *cursor = text ? text : "";
+    size_t left = strlen(cursor);
+    if (left > 0 && fwrite(cursor, 1, left, file) != left) {
+        int code = errno;
+        fclose(file);
+        *error = hi_fs_fail(append ? "追加失败 " : "写入失败 ", path, (long)code);
+        return 1;
+    }
+    fclose(file);
+    return 0;
+#endif
+}
+
+void hi_fs_write_ptr(const char *path, const char *text, int *is_err, const char **error) {
+    *error = NULL;
+    *is_err = hi_fs_write_common(path, text, 0, error);
+}
+
+void hi_fs_append_ptr(const char *path, const char *text, int *is_err, const char **error) {
+    *error = NULL;
+    *is_err = hi_fs_write_common(path, text, 1, error);
+}
+
+#if defined(_WIN32)
+static DWORD hi_mkdir_all_win(const wchar_t *path) {
+    size_t len = wcslen(path);
+    if (len == 0) return 0;
+    wchar_t *buffer = (wchar_t *)malloc(sizeof(wchar_t) * (len + 1));
+    if (!buffer) {
+        fputs("内存分配失败\n", stderr);
+        exit(1);
+    }
+    wcscpy(buffer, path);
+    for (size_t i = 1; i <= len; i++) {
+        if (buffer[i] != L'\\' && buffer[i] != L'/' && buffer[i] != L'\0') continue;
+        wchar_t saved = buffer[i];
+        buffer[i] = L'\0';
+        size_t part = wcslen(buffer);
+        int is_drive = part == 2 && buffer[1] == L':';
+        if (part > 0 && !is_drive) {
+            if (!CreateDirectoryW(buffer, NULL)) {
+                DWORD code = GetLastError();
+                if (code != ERROR_ALREADY_EXISTS) {
+                    free(buffer);
+                    return code;
+                }
+                /* create_dir_all 只在「已存在且是目录」时视为成功 */
+                DWORD attrs = GetFileAttributesW(buffer);
+                if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    free(buffer);
+                    return code;
+                }
+            }
+        }
+        buffer[i] = saved;
+    }
+    free(buffer);
+    return 0;
+}
+#endif
+
+void hi_fs_mkdir_ptr(const char *path, int *is_err, const char **error) {
+    *is_err = 0;
+    *error = NULL;
+    if (!path || path[0] == '\0') return; /* Rust create_dir_all("") 是 Ok */
+#if defined(_WIN32)
+    wchar_t *wpath = hi_to_wide(path);
+    DWORD code = hi_mkdir_all_win(wpath);
+    free(wpath);
+    if (code != 0) {
+        *is_err = 1;
+        *error = hi_fs_fail("创建目录失败 ", path, (long)code);
+    }
+#else
+    char *copy = (char *)malloc(strlen(path) + 1);
+    if (!copy) {
+        fputs("内存分配失败\n", stderr);
+        exit(1);
+    }
+    strcpy(copy, path);
+    for (char *p = copy + 1; ; p++) {
+        if (*p == '/' || *p == '\0') {
+            char saved = *p;
+            *p = '\0';
+            if (mkdir(copy, 0777) != 0 && errno != EEXIST) {
+                int code = errno;
+                *p = saved;
+                free(copy);
+                *is_err = 1;
+                *error = hi_fs_fail("创建目录失败 ", path, (long)code);
+                return;
+            }
+            *p = saved;
+            if (saved == '\0') break;
+        }
+    }
+    free(copy);
+#endif
+}
+
+void hi_fs_remove_ptr(const char *path, int *is_err, const char **error) {
+    *is_err = 0;
+    *error = NULL;
+#if defined(_WIN32)
+    wchar_t *wpath = hi_to_wide(path);
+    DWORD attrs = GetFileAttributesW(wpath);
+    BOOL ok;
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        ok = RemoveDirectoryW(wpath);
+    } else {
+        ok = DeleteFileW(wpath);
+    }
+    if (!ok) {
+        DWORD code = GetLastError();
+        free(wpath);
+        *is_err = 1;
+        *error = hi_fs_fail("删除失败 ", path, (long)code);
+        return;
+    }
+    free(wpath);
+#else
+    struct stat info;
+    int ok;
+    if (stat(path, &info) == 0 && S_ISDIR(info.st_mode)) {
+        ok = rmdir(path) == 0;
+    } else {
+        ok = remove(path) == 0;
+    }
+    if (!ok) {
+        *is_err = 1;
+        *error = hi_fs_fail("删除失败 ", path, (long)errno);
+    }
+#endif
+}
+
+void hi_fs_list_ptr(const char *path, int *is_err, hi_int *len, const char ***items, const char **error) {
+    *is_err = 0;
+    *len = 0;
+    *items = NULL;
+    *error = NULL;
+    if (!path) path = "";
+#if defined(_WIN32)
+    size_t path_len = strlen(path);
+    int ends_sep = path_len > 0 && hi_is_sep(path[path_len - 1]);
+    char *pattern = (char *)malloc(path_len + 3);
+    if (!pattern) {
+        fputs("内存分配失败\n", stderr);
+        exit(1);
+    }
+    memcpy(pattern, path, path_len);
+    if (!ends_sep) pattern[path_len++] = '\\';
+    pattern[path_len++] = '*';
+    pattern[path_len] = '\0';
+    wchar_t *wpattern = hi_to_wide(pattern);
+    free(pattern);
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileW(wpattern, &data);
+    free(wpattern);
+    if (find == INVALID_HANDLE_VALUE) {
+        DWORD code = GetLastError();
+        *is_err = 1;
+        *error = hi_fs_fail("列目录失败 ", path, (long)code);
+        return;
+    }
+    hi_int capacity = 16;
+    hi_int count = 0;
+    const char **names = (const char **)malloc(sizeof(const char *) * (size_t)capacity);
+    if (!names) {
+        fputs("内存分配失败\n", stderr);
+        exit(1);
+    }
+    do {
+        if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+        if (count == capacity) {
+            capacity *= 2;
+            names = (const char **)realloc(names, sizeof(const char *) * (size_t)capacity);
+        }
+        names[count++] = hi_from_wide(data.cFileName);
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+#else
+    DIR *dir = opendir(path);
+    if (!dir) {
+        *is_err = 1;
+        *error = hi_fs_fail("列目录失败 ", path, (long)errno);
+        return;
+    }
+    hi_int capacity = 16;
+    hi_int count = 0;
+    const char **names = (const char **)malloc(sizeof(const char *) * (size_t)capacity);
+    if (!names) {
+        fputs("内存分配失败\n", stderr);
+        exit(1);
+    }
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+        if (count == capacity) {
+            capacity *= 2;
+            names = (const char **)realloc(names, sizeof(const char *) * (size_t)capacity);
+        }
+        size_t n = strlen(entry->d_name);
+        char *copy = (char *)malloc(n + 1);
+        memcpy(copy, entry->d_name, n + 1);
+        names[count++] = copy;
+    }
+    closedir(dir);
+#endif
+    /* fs.rs 对 read_dir 的结果调用 sort()：按字节序升序 */
+    qsort(names, (size_t)count, sizeof(const char *), hi_cmp_str);
+    *len = count;
+    *items = names;
+}
+
+int hi_fs_exists(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wpath = hi_to_wide(path);
+    DWORD attrs = GetFileAttributesW(wpath);
+    free(wpath);
+    return attrs != INVALID_FILE_ATTRIBUTES;
+#else
+    struct stat info;
+    return stat(path, &info) == 0;
+#endif
+}
+
+int hi_fs_is_file(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wpath = hi_to_wide(path);
+    DWORD attrs = GetFileAttributesW(wpath);
+    free(wpath);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+#else
+    struct stat info;
+    return stat(path, &info) == 0 && S_ISREG(info.st_mode);
+#endif
+}
+
+int hi_fs_is_directory(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wpath = hi_to_wide(path);
+    DWORD attrs = GetFileAttributesW(wpath);
+    free(wpath);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    struct stat info;
+    return stat(path, &info) == 0 && S_ISDIR(info.st_mode);
+#endif
+}
+
+const char *hi_fs_current_directory(void) {
+#if defined(_WIN32)
+    DWORD capacity = GetCurrentDirectoryW(0, NULL);
+    if (capacity == 0) {
+        char *slot = hi_fmt_begin();
+        snprintf(slot, HI_FMT_CAP, "<无法读取工作目录: os error %lu>", (unsigned long)GetLastError());
+        return slot;
+    }
+    wchar_t *buffer = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)capacity);
+    if (!buffer) {
+        fputs("内存分配失败\n", stderr);
+        exit(1);
+    }
+    if (GetCurrentDirectoryW(capacity, buffer) == 0) {
+        DWORD code = GetLastError();
+        free(buffer);
+        char *slot = hi_fmt_begin();
+        snprintf(slot, HI_FMT_CAP, "<无法读取工作目录: %s>", hi_os_error_text((long)code));
+        return slot;
+    }
+    char *text = hi_from_wide(buffer);
+    free(buffer);
+    char *slot = hi_fmt_begin();
+    snprintf(slot, HI_FMT_CAP, "%s", text);
+    free(text);
+    return slot;
+#else
+    char buffer[4096];
+    if (!getcwd(buffer, sizeof buffer)) {
+        char *slot = hi_fmt_begin();
+        snprintf(slot, HI_FMT_CAP, "<无法读取工作目录: %s>", hi_os_error_text((long)errno));
+        return slot;
+    }
+    char *slot = hi_fmt_begin();
+    snprintf(slot, HI_FMT_CAP, "%s", buffer);
+    return slot;
+#endif
+}
+
+void hi_env_get_ptr(const char *name, int *has, const char **value) {
+    *has = 0;
+    *value = "";
+#if defined(_WIN32)
+    wchar_t *wname = hi_to_wide(name);
+    DWORD capacity = GetEnvironmentVariableW(wname, NULL, 0);
+    if (capacity == 0) {
+        free(wname);
+        return;
+    }
+    wchar_t *buffer = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)capacity);
+    if (!buffer) {
+        fputs("内存分配失败\n", stderr);
+        exit(1);
+    }
+    DWORD got = GetEnvironmentVariableW(wname, buffer, capacity);
+    free(wname);
+    if (got == 0) {
+        free(buffer);
+        return;
+    }
+    *value = hi_from_wide(buffer);
+    free(buffer);
+    *has = 1;
+#else
+    const char *found = getenv(name);
+    if (found) {
+        *has = 1;
+        *value = found;
+    }
+#endif
+}
+
+/* ---- C 后端使用的结构体返回包装（LLVM 走上面的 *_ptr 版本）---- */
+
+hi_str_result hi_fs_read(const char *path) {
+    hi_str_result result;
+    hi_fs_read_ptr(path, &result.is_err, &result.value, &result.error);
+    return result;
+}
+
+hi_result hi_fs_write(const char *path, const char *text) {
+    hi_result result;
+    hi_fs_write_ptr(path, text, &result.is_err, &result.error);
+    result.value = 0;
+    return result;
+}
+
+hi_result hi_fs_append(const char *path, const char *text) {
+    hi_result result;
+    hi_fs_append_ptr(path, text, &result.is_err, &result.error);
+    result.value = 0;
+    return result;
+}
+
+hi_result hi_fs_mkdir(const char *path) {
+    hi_result result;
+    hi_fs_mkdir_ptr(path, &result.is_err, &result.error);
+    result.value = 0;
+    return result;
+}
+
+hi_result hi_fs_remove(const char *path) {
+    hi_result result;
+    hi_fs_remove_ptr(path, &result.is_err, &result.error);
+    result.value = 0;
+    return result;
+}
+
+hi_slist_result hi_fs_list(const char *path) {
+    hi_slist_result result;
+    const char **items = NULL;
+    hi_int len = 0;
+    hi_fs_list_ptr(path, &result.is_err, &len, &items, &result.error);
+    result.value.len = len;
+    result.value.items = items;
+    return result;
+}
+
+hi_opt_str hi_env_get(const char *name) {
+    hi_opt_str option;
+    hi_env_get_ptr(name, &option.has, &option.value);
+    return option;
+}
+
+/* ---- Log（阈值、级别名与 stderr 输出对齐 log.rs）---- */
+
+static int hi_log_current = 1; /* 默认 info */
+static const char *hi_log_names[4] = {"debug", "info", "warn", "error"};
+
+static int hi_log_index(const char *name) {
+    for (int i = 0; i < 4; i++) {
+        if (strcmp(hi_log_names[i], name) == 0) return i;
+    }
+    return -1;
+}
+
+const char *hi_log_level(void) {
+    return hi_log_names[hi_log_current];
+}
+
+void hi_log_set_level_ptr(const char *name, int *is_err, const char **error) {
+    int index = hi_log_index(name ? name : "");
+    if (index < 0) {
+        *is_err = 1;
+        *error = hi_fmt_begin();
+        snprintf((char *)*error, HI_FMT_CAP, "未知日志级别 %s（可用: debug/info/warn/error）", name ? name : "");
+        return;
+    }
+    *is_err = 0;
+    *error = NULL;
+    hi_log_current = index;
+}
+
+hi_result hi_log_set_level(const char *name) {
+    hi_result result;
+    hi_log_set_level_ptr(name, &result.is_err, &result.error);
+    result.value = 0;
+    return result;
+}
+
+/* 日志写标准错误；格式与 log.rs 的 eprintln! 一致。 */
+int hi_log_write(const char *level, const char *message, hi_int count, const char **keys, const char **values) {
+    int index = hi_log_index(level);
+    if (index < 0) return 0;
+    if (index < hi_log_current) return 0;
+    fprintf(stderr, "[%s] %s", level, message ? message : "");
+    for (hi_int i = 0; i < count; i++) {
+        fprintf(stderr, " %s=%s", keys[i], values[i]);
+    }
+    fputc('\n', stderr);
+    return 0;
 }
 
