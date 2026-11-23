@@ -318,7 +318,8 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
 
-        if kind == NodeKind::Fn {
+        // macro 与 fn 同形：都要收集形参与返回类型（见 0027）
+        if matches!(kind, NodeKind::Fn | NodeKind::Macro) && name.is_some() {
             if self.at_punct("(") {
                 children.extend(self.parse_params_until_rparen());
             }
@@ -2265,4 +2266,23 @@ mod tests {
             assert_eq!(result.root.kind, NodeKind::Module, "{src}");
         }
     }
+
+    #[test]
+    fn macro_keeps_its_parameters() {
+        let src = "macro unless(condition: Expression, body: Block) -> Expression { condition }\n";
+        let r = parse(src);
+        assert!(r.diags.is_empty(), "diags: {:?}", r.diags);
+        let node = &r.root.children[0];
+        assert_eq!(node.kind, NodeKind::Macro);
+        assert_eq!(node.text.as_deref(), Some("unless"));
+        let params: Vec<&str> = node
+            .children
+            .iter()
+            .filter(|c| c.kind == NodeKind::Param)
+            .filter_map(|c| c.text.as_deref())
+            .collect();
+        assert_eq!(params, vec!["condition", "body"]);
+        assert!(node.children.iter().any(|c| c.kind == NodeKind::Type));
+    }
+
 }
