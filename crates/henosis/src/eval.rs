@@ -27,6 +27,34 @@ struct ClosureDef {
     env: Vec<Scope>,
 }
 
+/// 收集「自己直接声明了变量」的块。其余块不建作用域——空作用域对语义没有影响，
+/// 但每轮循环都建一个就是纯开销。
+fn blocks_with_bindings(root: &Node) -> std::collections::HashSet<usize> {
+    let mut out = std::collections::HashSet::new();
+    fn declares(node: &Node) -> bool {
+        node.children.iter().any(|child| {
+            if child.kind == NodeKind::Decl {
+                return true;
+            }
+            if child.kind == NodeKind::Block
+            {
+                // 嵌套块自己管自己
+                return false;
+            }
+            declares(child)
+        })
+    }
+    fn walk(node: &Node, out: &mut std::collections::HashSet<usize>) {
+        if matches!(node.kind, NodeKind::Block | NodeKind::ExprStmt) && declares(node) {
+            out.insert(node.start);
+        }
+        for child in &node.children {
+            walk(child, out);
+        }
+    }
+    walk(root, &mut out);
+    out
+}
 /// 名字驻留：同一个名字只分配一次 `Rc<str>`，绑定与查找都不再分配。
 fn rent(name: &str) -> std::rc::Rc<str> {
     thread_local! {
@@ -135,6 +163,10 @@ pub struct Interp<'a> {
     scopes: Vec<Scope>,
     /// 空作用域池：块进出不再分配
     scope_pool: Vec<Scope>,
+    /// 需要建作用域的块（按节点起点）
+    scoped_blocks: std::collections::HashSet<usize>,
+    /// 最内层作用域的命中缓存：(名字, 条目下标)
+    last_hit: Option<(std::rc::Rc<str>, usize)>,
     out: String,
     steps: usize,
 }
@@ -472,7 +504,9 @@ impl<'a> Interp<'a> {
             extensions: HashMap::new(),
             early_return: None,
             scopes: vec![Scope::default()],
-        scope_pool: Vec::new(),
+            scope_pool: Vec::new(),
+            scoped_blocks: blocks_with_bindings(&parsed.root),
+            last_hit: None,
             out: String::new(),
             steps: 0,
         }
@@ -616,6 +650,39 @@ impl<'a> Interp<'a> {
         None
     }
 
+    /// 带缓存的读取：命中过的最内层变量直接取下标，不再扫名字。
+    fn lookup_cached(&mut self, name: &str) -> Option<Value> {
+        if let Some((cached, index)) = &self.last_hit {
+            if &**cached == name {
+                if let Some(scope) = self.scopes.last() {
+                    if let Some((key, binding)) = scope.entries.get(*index) {
+                        if &**key == name {
+                            return Some(binding.value.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let hit = {
+            let mut found = None;
+            if let Some(scope) = self.scopes.last() {
+                if let Some(index) = scope
+                    .entries
+                    .iter()
+                    .rposition(|(key, _)| &**key == name)
+                {
+                    found = Some((scope.entries[index].0.clone(), index, scope.entries[index].1.value.clone()));
+                }
+            }
+            found
+        };
+        if let Some((key, index, value)) = hit {
+            self.last_hit = Some((key, index));
+            return Some(value);
+        }
+        self.lookup(name)
+    }
+
     fn assign(&mut self, name: &str, value: Value, start: usize) -> R<()> {
         for scope in self.scopes.iter_mut().rev() {
             if let Some(b) = scope.get_mut(name) {
@@ -703,6 +770,22 @@ impl<'a> Interp<'a> {
     }
 
     fn exec_block(&mut self, node: &Node) -> R<Flow> {
+        // 没有声明的块不需要作用域：空作用域对语义无影响，但每轮循环都是一笔分配
+        if !self.scoped_blocks.contains(&node.start) {
+            let mut last = Value::Unit;
+            for stmt in &node.children {
+                if let Some(value) = self.early_return.take() {
+                    return Ok(Flow::Return(value));
+                }
+                match self.exec_stmt(stmt)? {
+                    Flow::Value(v) => last = v,
+                    Flow::Return(v) => return Ok(Flow::Return(v)),
+                    Flow::Break => return Ok(Flow::Break),
+                    Flow::Continue => return Ok(Flow::Continue),
+                }
+            }
+            return Ok(Flow::Value(last));
+        }
         self.push_scope();
         let mut last = Value::Unit;
         for stmt in &node.children {
@@ -1476,7 +1559,7 @@ fn node_span(node: &Node) -> usize {
             rhs
         } else {
             let current = self
-                .lookup(name)
+                .lookup_cached(name)
                 .ok_or_else(|| self.err(node.start, format!("未定义的变量 {name}")))?;
             let bin = &op[..op.len() - 1];
             match bin {
