@@ -1,0 +1,14 @@
+// intent: quote 与 comptime 的第一阶段能力
+// shows: quote 产出语法片段 / comptime 只求值一次 / comptime 块内禁止 IO
+let snippet = quote { a + b }
+print(snippet)
+
+let table = comptime { 3 * 4 }
+print(table)
+
+var runs = 0
+for i in 0..3 {
+    let v = comptime { runs = runs + 1 }
+    print(v)
+}
+print(runs)

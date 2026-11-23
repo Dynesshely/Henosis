@@ -20,12 +20,12 @@
 | 层 | 状态 |
 |---|---|
 | 语法设计 | 基线已定（`0004`），开放项见 `open-questions.md` |
-| 示例 corpus | 60 个 `.henosis`：17 basic / 4 scenarios / 2 demos / **26 runnable** / 8 bench / 1 network / 2 modules |
+| 示例 corpus | 61 个 `.henosis`：17 basic / 4 scenarios / 2 demos / **27 runnable** / 8 bench / 1 network / 2 modules |
 | 词法器 | ✅ 无损词法，含反引号、kebab、原始字符串、最长匹配 |
 | 解析器 | ✅ 语句 + 表达式（Pratt），四项兜底计数全为 0 |
 | 格式化器 | ✅ 行级三遍对齐，幂等 |
 | 语义层 | ✅ 符号收集、名字解析、实参数目、成员访问、`?` 传播、命名空间校验 |
-| 解释器 | ✅ **26 / 26 可运行用例**，语义权威（[0006](decisions/0006-interpreter-plan.md)） |
+| 解释器 | ✅ **27 / 27 可运行用例**，语义权威（[0006](decisions/0006-interpreter-plan.md)） |
 | C 后端 | ✅ **20 / 26**，输出与解释器逐字节一致（[0016](decisions/0016-c-backend.md)） |
 | LLVM 后端 | ✅ **20 / 26**，输出与解释器逐字节一致（[0019](decisions/0019-llvm-backend.md)） |
 | 标准库 | ✅ **14 个模块**全部落地（[stdlib/](stdlib/README.md)） |
@@ -116,7 +116,7 @@ examples/bench/          微基准（light 三后端可比，heavy 只比原生�
 
 | 路径 | 定位 | 覆盖 |
 |---|---|---|
-| 解释器 | 语义定义 | 26 / 26 |
+| 解释器 | 语义定义 | 27 / 27 |
 | C 后端 | 证明「语义可移植」 | 20 / 26 |
 | LLVM 后端 | 优化路线 | 20 / 26 |
 

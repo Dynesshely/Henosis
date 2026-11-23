@@ -197,3 +197,19 @@ for i, x in arr with 3 parts {
 - 字符串插值 `{expr}` 仍是单个 `Str` token；语法树不含空白与注释（不是无损 CST），格式化因此按行而非按树。
 - 类型注解与 `switch` 模式保留为原文区间；`x-1` 只在词法层按“名称”处理，尚未实现真正的两遍消歧。
 - `->` 仅出现在类型位置与 `view` 的列声明里；没有名字解析、类型检查、错误恢复策略（只有跳过与诊断）。
+## 元编程：`quote` 与 `comptime`（第一阶段）
+
+`quote { ... }` 把一段语法变成值，`comptime` 在启动时求值一次：
+
+```henosis
+let snippet = quote { a + b }
+print(snippet)               // a + b
+
+let table = comptime { 3 * 4 }
+print(table)                 // 12
+```
+
+`comptime` 块里**不能执行 IO**（`print` / `fs` / `net` / `process`），否则报错——
+编译期跑 IO 会让构建结果依赖环境。
+
+宏展开（`macro` 的调用点替换）**尚未实现**，见 [0026](decisions/0026-metaprogramming-stage-one.md)。
