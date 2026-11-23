@@ -6,10 +6,10 @@
 |---|---|
 | 语法文件 | `syntaxes/henosis.tmLanguage.json`（scopeName `source.henosis`，fileTypes `["henosis"]`） |
 | 语料目录 | `examples/`（相对仓库根） |
-| 示例文件 | 43 个 `.henosis`，共 1107 行 |
-| token | 7615 个；无 scope 2490 个（32.7%）；空白 token 不计入清单 |
-| 断言 | 74 条：PASS 74 / FAIL 0 |
-| 语法结构自检 | 13 项：PASS 13 / FAIL 0 |
+| 示例文件 | 51 个 `.henosis`，共 1207 行 |
+| token | 8333 个；无 scope 2818 个（33.8%）；空白 token 不计入清单 |
+| 断言 | 76 条：PASS 76 / FAIL 0 |
+| 语法结构自检 | 14 项：PASS 14 / FAIL 0 |
 | 语料 tokenize | 全部通过，无异常 |
 | 语料命中 scope | 40 个（设计表 41 个） |
 
@@ -19,17 +19,18 @@
 |---|---|---|
 | 1 | scopeName 是 source.henosis | PASS |
 | 2 | fileTypes 含 henosis | PASS |
-| 3 | 顶层 include 有 16 条且以 #comment / #string 开头 | PASS |
-| 4 | marker / number / function-name 都排在通用 #keyword 之前 | PASS |
-| 5 | #namespace 排在 #keyword 之前（@ 路径优先） | PASS |
-| 6 | #keyword 排在 #ident 之前，且 #ident 是最后一条兜底 | PASS |
-| 7 | 三引号规则排在双引号规则之前 | PASS |
-| 8 | 字符串里 escape 排在 interpolation 之前 | PASS |
-| 9 | 运算符 ... 排在 .. 之前 | PASS |
-| 10 | namespace 的路径规则排在注解规则之前 | PASS |
-| 11 | 数字的小数部分写作 \.[0-9]（1...9 不会被吃成小数） | PASS |
-| 12 | Oniguruma 兼容：lookbehind 只有固定长度 (?<![\w-]) | PASS |
-| 13 | 32b 的单位后缀用捕获组单独染色（不把后缀当标识符） | PASS |
+| 3 | 顶层 include 有 17 条且以 #comment / #string 开头 | PASS |
+| 4 | #main-declaration 排在 #function-name 与 #ident 之前 | PASS |
+| 5 | marker / number / function-name 都排在通用 #keyword 之前 | PASS |
+| 6 | #namespace 排在 #keyword 之前（@ 路径优先） | PASS |
+| 7 | #keyword 排在 #ident 之前，且 #ident 是最后一条兜底 | PASS |
+| 8 | 三引号规则排在双引号规则之前 | PASS |
+| 9 | 字符串里 escape 排在 interpolation 之前 | PASS |
+| 10 | 运算符 ... 排在 .. 之前 | PASS |
+| 11 | namespace 的路径规则排在注解规则之前 | PASS |
+| 12 | 数字的小数部分写作 \.[0-9]（1...9 不会被吃成小数） | PASS |
+| 13 | Oniguruma 兼容：lookbehind 只有固定长度 (?<![\w-]) | PASS |
+| 14 | 32b 的单位后缀用捕获组单独染色（不把后缀当标识符） | PASS |
 
 ## 2. 断言结果（片段 → 期望 scope）
 
@@ -86,35 +87,37 @@
 | 49 | @shared（不含 /）→ storage.modifier.annotation | basic/12-data-and-processing.henosis:32 | PASS |
 | 50 | let items: List<String>：List / String → support.type | basic/14-naming.henosis:17 | PASS |
 | 51 | Integer? ：可空标记 ? 与类型名各归其位 | basic/09-error-handling.henosis:37 | PASS |
-| 52 | test "adds"：test → keyword.other.test | basic/16-testing.henosis:5 | PASS |
-| 53 | expect error 整体 → keyword.control（不得拆成两个字面量） | basic/16-testing.henosis:10 | PASS |
-| 54 | by ref when：by ref 整体 → keyword.control，when 也是 keyword.control | demos/01-prettier-loop.henosis:30 | PASS |
-| 55 | macro unless(…)：macro → storage.type.meta | basic/17-metaprogramming.henosis:6 | PASS |
-| 56 | quote { 与 .replace(：quote → meta，replace → member | basic/17-metaprogramming.henosis:13 | PASS |
-| 57 | override fn describe()：override/fn/describe/super 与插值各归其位 | basic/10-inheritance.henosis:19 | PASS |
-| 58 | let 绑定 → storage.type；Integer → support.type；+ → operator | basic/02-arithmetic.henosis:5 | PASS |
-| 59 | 词运算符 and：1 < 2 and 2 <= 2 → keyword.operator.word | basic/02-arithmetic.henosis:17 | PASS |
-| 60 | is not null：is / not → 词运算符，null → constant.language.null | basic/09-error-handling.henosis:41 | PASS |
-| 61 | 布尔字面量 true → constant.language.boolean | basic/14-naming.henosis:16 | PASS |
-| 62 | record 字段默认 null → constant.language.null（DateTime 仍是 support.type） | scenarios/01-web-api.henosis:21 | PASS |
-| 63 | switch 的 _ 分支 → variable.language.wildcard | scenarios/01-web-api.henosis:70 | PASS |
-| 64 | builtIn → support.variable，.modules → member | basic/15-modules.henosis:18 | PASS |
-| 65 | view ReportPage：view → storage.type.class | basic/08-chain-and-pipeline.henosis:21 | PASS |
-| 66 | function greet：function 与 fn 等价，都染声明关键字与函数名 | basic/06-functions.henosis:13 | PASS |
-| 67 | type ConfigResult = Result<Config, Error>：PascalCase 类型名 → entity.name.type | basic/09-error-handling.henosis:18 | PASS |
-| 68 | 链式 .sorted()：sorted → variable.other.member | basic/08-chain-and-pipeline.henosis:8 | PASS |
-| 69 | 块注释 /* … */ → comment.block（语料无样本，内联补测） | 内联片段 | PASS |
-| 70 | switch 分支 Attack => ：Attack → entity.name.type，=> → operator | scenarios/03-little-game.henosis:44 | PASS |
-| 71 | 元组模式 (false, true) => ：布尔字面量与 => 各归其位 | scenarios/03-little-game.henosis:76 | PASS |
-| 72 | 10 mod 3：mod → keyword.operator.word（% 另有 operator） | basic/02-arithmetic.henosis:15 | PASS |
-| 73 | lambda (x: Integer) -> Integer => x * 2：-> 与 => 都是 operator | basic/06-functions.henosis:23 | PASS |
-| 74 | const MAX_RETRIES：const → storage.type | basic/14-naming.henosis:40 | PASS |
+| 52 | main() {} 省略 fn：main → entity.name.function | 内联片段 | PASS |
+| 53 | main 出现在表达式里不误染（mainValue 不是 main） | 内联片段 | PASS |
+| 54 | test "adds"：test → keyword.other.test | basic/16-testing.henosis:5 | PASS |
+| 55 | expect error 整体 → keyword.control（不得拆成两个字面量） | basic/16-testing.henosis:10 | PASS |
+| 56 | by ref when：by ref 整体 → keyword.control，when 也是 keyword.control | demos/01-prettier-loop.henosis:30 | PASS |
+| 57 | macro unless(…)：macro → storage.type.meta | basic/17-metaprogramming.henosis:6 | PASS |
+| 58 | quote { 与 .replace(：quote → meta，replace → member | basic/17-metaprogramming.henosis:13 | PASS |
+| 59 | override fn describe()：override/fn/describe/super 与插值各归其位 | basic/10-inheritance.henosis:19 | PASS |
+| 60 | let 绑定 → storage.type；Integer → support.type；+ → operator | basic/02-arithmetic.henosis:5 | PASS |
+| 61 | 词运算符 and：1 < 2 and 2 <= 2 → keyword.operator.word | basic/02-arithmetic.henosis:17 | PASS |
+| 62 | is not null：is / not → 词运算符，null → constant.language.null | basic/09-error-handling.henosis:41 | PASS |
+| 63 | 布尔字面量 true → constant.language.boolean | basic/14-naming.henosis:16 | PASS |
+| 64 | record 字段默认 null → constant.language.null（DateTime 仍是 support.type） | scenarios/01-web-api.henosis:21 | PASS |
+| 65 | switch 的 _ 分支 → variable.language.wildcard | scenarios/01-web-api.henosis:70 | PASS |
+| 66 | builtIn → support.variable，.modules → member | basic/15-modules.henosis:18 | PASS |
+| 67 | view ReportPage：view → storage.type.class | basic/08-chain-and-pipeline.henosis:21 | PASS |
+| 68 | function greet：function 与 fn 等价，都染声明关键字与函数名 | basic/06-functions.henosis:13 | PASS |
+| 69 | type ConfigResult = Result<Config, Error>：PascalCase 类型名 → entity.name.type | basic/09-error-handling.henosis:18 | PASS |
+| 70 | 链式 .sorted()：sorted → variable.other.member | basic/08-chain-and-pipeline.henosis:8 | PASS |
+| 71 | 块注释 /* … */ → comment.block（语料无样本，内联补测） | 内联片段 | PASS |
+| 72 | switch 分支 Attack => ：Attack → entity.name.type，=> → operator | scenarios/03-little-game.henosis:44 | PASS |
+| 73 | 元组模式 (false, true) => ：布尔字面量与 => 各归其位 | scenarios/03-little-game.henosis:76 | PASS |
+| 74 | 10 mod 3：mod → keyword.operator.word（% 另有 operator） | basic/02-arithmetic.henosis:15 | PASS |
+| 75 | lambda (x: Integer) -> Integer => x * 2：-> 与 => 都是 operator | basic/06-functions.henosis:23 | PASS |
+| 76 | const MAX_RETRIES：const → storage.type | basic/14-naming.henosis:40 | PASS |
 
 ## 3. 每个示例的 token 概况
 
 | 文件 | 行 | token | 有 scope | 无 scope |
 |---|---:|---:|---:|---:|
-| `basic/01-hello-world.henosis` | 12 | 35 | 23 | 12 |
+| `basic/01-hello-world.henosis` | 12 | 35 | 24 | 11 |
 | `basic/02-arithmetic.henosis` | 19 | 183 | 161 | 22 |
 | `basic/03-bindings.henosis` | 18 | 77 | 55 | 22 |
 | `basic/04-strings.henosis` | 20 | 128 | 96 | 32 |
@@ -133,6 +136,8 @@
 | `basic/17-metaprogramming.henosis` | 28 | 107 | 58 | 49 |
 | `demos/01-prettier-loop.henosis` | 71 | 381 | 260 | 121 |
 | `demos/02-some-candies.henosis` | 14 | 67 | 39 | 28 |
+| `modules/demo/math.henosis` | 6 | 36 | 18 | 18 |
+| `modules/main.henosis` | 7 | 30 | 9 | 21 |
 | `network/19-net.henosis` | 22 | 164 | 99 | 65 |
 | `runnable/01-hello.henosis` | 3 | 14 | 11 | 3 |
 | `runnable/02-fib.henosis` | 11 | 48 | 23 | 25 |
@@ -154,9 +159,15 @@
 | `runnable/18-fs.henosis` | 35 | 239 | 120 | 119 |
 | `runnable/19-raw-strings.henosis` | 14 | 94 | 52 | 42 |
 | `runnable/20-log.henosis` | 9 | 72 | 49 | 23 |
-| `scenarios/01-web-api.henosis` | 118 | 719 | 355 | 364 |
+| `runnable/21-iter.henosis` | 13 | 116 | 49 | 67 |
+| `runnable/22-property.henosis` | 15 | 82 | 41 | 41 |
+| `runnable/23-fill.henosis` | 10 | 58 | 28 | 30 |
+| `runnable/24-alias.henosis` | 12 | 57 | 24 | 33 |
+| `runnable/25-slist.henosis` | 10 | 61 | 33 | 28 |
+| `scenarios/01-web-api.henosis` | 118 | 719 | 356 | 363 |
 | `scenarios/02-cli-tool.henosis` | 67 | 433 | 224 | 209 |
 | `scenarios/03-little-game.henosis` | 81 | 400 | 243 | 157 |
+| `scenarios/algorithms/01-unite.henosis` | 27 | 146 | 54 | 92 |
 
 ## 4. 未命中任何 scope 的 token 清单
 
@@ -165,7 +176,7 @@
 
 ### basic/01-hello-world.henosis
 
-- L5: `main` `() {`
+- L5: `() {`
 - L6: `message` `: `
 - L7: `print` `(` `message` `)`
 - L8: `}`
@@ -515,6 +526,19 @@
 - L12: `}`
 - L14: `print` `(` `sum` `)                              `
 
+### modules/demo/math.henosis
+
+- L2: `namespace` `demo` `.`
+- L4: `(` `a` `: ` `, ` `b` `: ` `) ` `a` `b`
+- L6: `(` `n` `: ` `) ` `n` `n`
+
+### modules/main.henosis
+
+- L2: `using` `demo` `.`
+- L4: `demo` `.` `math` `show` `add` `, ` `square`
+- L6: `print` `(` `add` `(` `, ` `))`
+- L7: `print` `(` `square` `(` `))`
+
 ### network/19-net.henosis
 
 - L4: `base` `.` `(` `) `
@@ -785,6 +809,63 @@
 - L8: `.` `(` `, {` `: ` `})`
 - L9: `print` `(` `.` `())`
 
+### runnable/21-iter.henosis
+
+- L3: `xs` ` [` `, ` `, ` `, ` `, ` `, ` `]`
+- L5: `squares` `xs` `.` `()` `.` `(` `x` `x` `x` `)` `.` `(` `x` `x` `)` `.` `(` `)` `.` `(.` `)`
+- L6: `print` `(` `squares` `)`
+- L8: `print` `(` `.` `(` `)` `.` `(` `)` `.` `(.` `))`
+- L9: `print` `(` `xs` `.` `()` `.` `(` `)` `.` `(.` `))`
+- L11: `block` `xs` `.` `()` `.` `(` `) {`
+- L12: `print` `(` `block` `)`
+- L13: `}`
+
+### runnable/22-property.henosis
+
+- L3: `(` `a` `: ` `, ` `b` `: ` `) ` `a` `b`
+- L5: ` {`
+- L6: `((` `a` `: ` `, ` `b` `: ` `) ` `add` `(` `a` `, ` `b` `) ` `add` `(` `b` `, ` `a` `))`
+- L7: `}`
+- L9: ` {`
+- L10: `add` `(` `, ` `) `
+- L11: `}`
+- L13: ` {`
+- L14: `print` `(` `)`
+- L15: `}`
+
+### runnable/23-fill.henosis
+
+- L3: `n`
+- L4: `xs` ` [ ` `n` ` ]`
+- L5: `i` `n` ` {`
+- L6: `xs` `[` `i` `] ` `i` `i`
+- L7: `}`
+- L8: `print` `(` `xs` `)`
+- L9: `print` `(` `xs` `.` `)`
+- L10: `print` `(` `) ` `xs` `[` `] `
+
+### runnable/24-alias.henosis
+
+- L3: `r` ` [` `, ` `, ` `]`
+- L4: `alias` `r`
+- L5: `alias` `[` `] `
+- L6: `print` `(` `r` `)`
+- L7: `print` `(` `alias` `)`
+- L9: `copy` `r` `.` `()`
+- L10: `copy` `[` `] `
+- L11: `print` `(` `r` `)`
+- L12: `print` `(` `copy` `)`
+
+### runnable/25-slist.henosis
+
+- L3: `.` `(` `)`
+- L4: `print` `(` `)`
+- L5: `print` `(` `.` `())`
+- L6: `print` `(` `.` `()` `.` `(` `))`
+- L7: `print` `(` `.` `)`
+- L9: `copy` `.` `()`
+- L10: `print` `(` `copy` `)`
+
 ### scenarios/01-web-api.henosis
 
 - L6: ` { ` `, ` `, ` `, ` `, ` `middleware` ` } `
@@ -855,7 +936,7 @@
 - L84: `(` `.` `(` `store` `.` `(` `req` `.` `(` `)` `)` `))`
 - L85: `}`
 - L87: `store` `(` `prv_conn` `: ` `db` `.` `(` `environment` `.` `(` `) ` `))`
-- L89: `main` `() {`
+- L89: `() {`
 - L90: `(`
 - L91: `()`
 - L92: `.` `(` `, ` `listTodos` `)`
@@ -1004,6 +1085,30 @@
 - L79: `        (` `, ` `) ` `print` `(` `)`
 - L80: `    }`
 - L81: `}`
+
+### scenarios/algorithms/01-unite.henosis
+
+- L1: `prv_n`
+- L2: `parent` ` [ ` `prv_n` ` ]`
+- L4: `(` `n` `: ` `) ` ` {`
+- L5: `i` `n`
+- L6: `parent` `[` `i` `] ` `i`
+- L7: `}`
+- L9: `(` `x` `: ` `) ` ` {`
+- L10: `parent` `[` `x` `] ` `x` `x` `parent` `[` `x` `] ` `find` `(` `parent` `[` `x` `])`
+- L11: `}`
+- L13: `(` `x` `: ` `, ` `y` `: ` `) ` ` {`
+- L14: `rootX` `find` `(` `x` `)`
+- L15: `rootY` `find` `(` `y` `)`
+- L16: `parent` `[` `rootX` `] ` `rootY` `rootX` `rootY`
+- L17: `}`
+- L19: `() {`
+- L20: `init` `(` `)`
+- L22: `unite` `(` `, ` `)`
+- L23: `unite` `(` `, ` `)`
+- L24: `unite` `(` `, ` `)`
+- L26: `print` `(` `) ` `find` `(` `) ` `find` `(` `)`
+- L27: `}`
 
 ## 5. 设计表 41 个 scope 的覆盖
 

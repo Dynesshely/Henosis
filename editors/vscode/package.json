@@ -2,7 +2,7 @@
   "name": "vscode-henosis",
   "displayName": "Henosis",
   "description": "Henosis 语言支持：语法高亮、语言配置、LSP 客户端（补全/诊断/语义高亮/格式化），语言知识全部来自 henosis 可执行文件。",
-  "version": "0.2.1",
+  "version": "0.2.8",
   "publisher": "Dynesshely",
   "private": true,
   "license": "UNLICENSED",
@@ -66,6 +66,10 @@
       {
         "command": "henosis.showLanguageServerLog",
         "title": "Henosis: Show Language Server Log"
+      },
+      {
+        "command": "henosis.restartLanguageServer",
+        "title": "Henosis: Restart Language Server"
       }
     ],
     "menus": {
@@ -76,6 +80,9 @@
         },
         {
           "command": "henosis.showLanguageServerLog"
+        },
+        {
+          "command": "henosis.restartLanguageServer"
         }
       ]
     },
@@ -102,6 +109,11 @@
           "default": true,
           "markdownDescription": "启用语言服务器（`henosis lsp --stdio`），提供补全、诊断、语义高亮、文档符号与服务端格式化。关闭后完全回到阶段一行为：仅语法高亮 + CLI 格式化。修改后需要重载窗口。"
         },
+        "henosis.lsp.copyExecutable": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "把 `henosis.executable` 复制到扩展存储目录后再启动语言服务器（默认开启）。副本名带 mtime + size 指纹，源文件变化时自动重新复制；这样别的进程重建源 exe 时不会因文件被占用而失败。复制失败会自动回退为直接启动源文件。"
+        },
         "henosis.lsp.trace": {
           "type": "string",
           "enum": [
@@ -112,6 +124,11 @@
           "default": "off",
           "markdownDescription": "语言服务器协议日志级别（转给 `client.setTrace`）。输出在通道 `Henosis Language Server`，立即生效，无需重载。"
         }
+      }
+    },
+    "configurationDefaults": {
+      "[henosis]": {
+        "editor.semanticHighlighting.enabled": true
       }
     }
   },
@@ -124,7 +141,7 @@
     "check:grammar": "node tools/grammar-check/run.mjs",
     "check:format": "node tools/format-check/run.mjs",
     "check:lsp": "node tools/lsp-smoke/run.mjs",
-    "check:degradation": "node tools/degradation-check/run.mjs && node tools/degradation-check/run-disabled.mjs && node tools/degradation-check/run-with-lsp.mjs",
+    "check:degradation": "node tools/degradation-check/run.mjs && node tools/degradation-check/run-disabled.mjs && node tools/degradation-check/run-with-lsp.mjs && node tools/degradation-check/run-with-workspace-variable.mjs && node tools/degradation-check/run-crash.mjs && node tools/degradation-check/run-command.mjs",
     "check": "npm run compile && npm run check:grammar && npm run check:format && npm run check:lsp && npm run check:degradation",
     "package": "node scripts/ensure-dist.mjs && vsce package --no-dependencies --out dist/vscode-henosis.vsix",
     "deploy:local": "pwsh -NoProfile -File scripts/install-local.ps1"

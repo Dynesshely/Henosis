@@ -8,6 +8,7 @@ import {
   type FormatFailure,
   type FormatResult,
 } from './format';
+import { FileLogger, TeeOutputChannel } from './logger';
 import {
   LANGUAGE_ID,
   OUTPUT_CHANNEL_NAME,
@@ -16,17 +17,33 @@ import {
   SETTING_LSP_ENABLED,
   SETTING_LSP_TRACE,
   HenosisLanguageClient,
+  RESTART_COMMAND_ID,
   readEnabledSetting,
   readTraceSetting,
 } from './client';
 
 const COMMAND_FORMAT_FILE = 'henosis.formatFile';
 const COMMAND_SHOW_LOG = 'henosis.showLanguageServerLog';
+const COMMAND_RESTART_LANGUAGE_SERVER = RESTART_COMMAND_ID;
+
+/**
+ * `getConfiguration('henosis')` 之后的相对键。
+ *
+ * VS Code 的 `WorkspaceConfiguration.get()` 只认**相对**键：
+ * `getConfiguration('henosis').get('executable')`。传全键 `'henosis.executable'`
+ * 不会报错，只会查不到、静默回落默认值——这一条曾经让语言服务器读了空配置，
+ * 表现为 `spawn henosis ENOENT`。
+ */
+const RELATIVE_EXECUTABLE = 'executable';
+const RELATIVE_FORMAT_REINDENT = 'format.reindent';
+const RELATIVE_LSP_COPY = 'lsp.copyExecutable';
 
 interface HenosisSettings {
   readonly executable: string;
   readonly workspaceRoot: string | undefined;
   readonly reindent: boolean;
+  /** henosis.lsp.copyExecutable：从扩展存储目录的副本启动（默认开启）。 */
+  readonly copyExecutable: boolean;
 }
 
 /** “找不到可执行文件”只提示一次，避免每次保存都弹窗。 */
@@ -35,6 +52,9 @@ let missingExecutableNotified = false;
 /** 同一文档的进行中 CLI 格式化调用，用于去重（并发触发时复用同一次 spawn）。 */
 const inFlightFormats = new Map<string, Promise<FormatResult>>();
 
+/** 扩展存储目录（副本放这里）；激活时写入。 */
+let extensionStorageDir: string | undefined;
+
 /** 语言服务器客户端；undefined 表示尚未激活。 */
 let languageClient: HenosisLanguageClient | undefined;
 
@@ -42,8 +62,17 @@ let languageClient: HenosisLanguageClient | undefined;
 let cliFormattingRegistration: vscode.Disposable | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
-  const output = vscode.window.createOutputChannel(OUTPUT_CHANNEL_NAME);
-  context.subscriptions.push(output);
+  const channel = vscode.window.createOutputChannel(OUTPUT_CHANNEL_NAME);
+  context.subscriptions.push(channel);
+
+  // 输出通道只在内存里，语言服务器起不来时最需要的恰恰是重载之前那几行。
+  // 这里把它镜像到扩展日志目录（context.logUri），重载后可复查。
+  extensionStorageDir = context.globalStorageUri?.fsPath;
+  const logger = new FileLogger(context.logUri);
+  const output = new TeeOutputChannel(channel, logger);
+  context.subscriptions.push({ dispose: () => output.dispose() });
+  logger.line(`扩展激活：version=${context.extension?.packageJSON?.version ?? '(未知)'}，平台=${process.platform}，node=${process.version}`);
+  logger.line(`日志文件：${logger.path === '' ? '(不可用)' : logger.path}`);
 
   const client = new HenosisLanguageClient(output, readTraceSetting());
   languageClient = client;
@@ -53,6 +82,8 @@ export function activate(context: vscode.ExtensionContext): void {
     client.onDidChangeAvailability((available) => applyFormattingOwner(available)),
     vscode.commands.registerCommand(COMMAND_FORMAT_FILE, () => formatActiveDocument()),
     vscode.commands.registerCommand(COMMAND_SHOW_LOG, () => client.showOutput()),
+    // 降级后不必重载窗口：清空重连预算并立刻重连（服务端可能已经能起来了）。
+    vscode.commands.registerCommand(COMMAND_RESTART_LANGUAGE_SERVER, () => restartLanguageServer(client)),
     vscode.workspace.onWillSaveTextDocument(handleWillSave),
     vscode.workspace.onDidChangeConfiguration(handleConfigurationChange),
     client,
@@ -62,6 +93,9 @@ export function activate(context: vscode.ExtensionContext): void {
   setCliFormattingOwner(true);
 
   const settings = readSettings();
+  logger.line(
+    `配置：executable=${JSON.stringify(settings.executable)}，workspaceRoot=${JSON.stringify(settings.workspaceRoot)}，reindent=${settings.reindent}，copyExecutable=${settings.copyExecutable}，lspEnabled=${readEnabledSetting()}，trace=${readTraceSetting()}`,
+  );
   if (!readEnabledSetting()) {
     output.appendLine('[client] henosis.lsp.enabled = false，不启动语言服务器（阶段一行为）。');
     return;
@@ -70,6 +104,9 @@ export function activate(context: vscode.ExtensionContext): void {
     executable: resolveExecutable(settings.executable, settings.workspaceRoot),
     workspaceRoot: settings.workspaceRoot,
     reindent: settings.reindent,
+    // 从扩展存储目录里的副本启动：源 exe 被别的会话重建时不会互相锁文件。
+    storageDir: context.globalStorageUri?.fsPath,
+    copyServer: settings.copyExecutable,
   });
 }
 
@@ -77,6 +114,22 @@ export function deactivate(): void {
   inFlightFormats.clear();
   setCliFormattingOwner(false);
   languageClient = undefined;
+}
+
+/**
+ * 命令 Henosis: Restart Language Server：重新读设置再重连，用户改完
+ * henosis.executable 后不必重载窗口。
+ */
+async function restartLanguageServer(client: HenosisLanguageClient): Promise<void> {
+  const settings = readSettings();
+  missingExecutableNotified = false;
+  await client.restartNow({
+    executable: resolveExecutable(settings.executable, settings.workspaceRoot),
+    workspaceRoot: settings.workspaceRoot,
+    reindent: settings.reindent,
+    storageDir: extensionStorageDir,
+    copyServer: settings.copyExecutable,
+  });
 }
 
 function isLspAvailable(): boolean {
@@ -338,12 +391,15 @@ function readSettings(document?: vscode.TextDocument): HenosisSettings {
     document === undefined
       ? vscode.workspace.getConfiguration('henosis')
       : vscode.workspace.getConfiguration('henosis', document.uri);
-  const executable = configuration.get<string>(SETTING_EXECUTABLE) ?? '';
+  // 注意：getConfiguration('henosis') 之后，get() 只接受相对键（'executable'）。
+  // 传全键 'henosis.executable' 在真实 VS Code 里拿不到值（会静默回落默认值）。
+  const executable = configuration.get<string>(RELATIVE_EXECUTABLE) ?? '';
   return {
     executable,
     workspaceRoot: resolveWorkspaceRoot(document),
     // CLI 与 LSP 共用同一个开关：false 只做 format_source，true 才做完整重排版。
-    reindent: configuration.get<boolean>(SETTING_FORMAT_REINDENT) === true,
+    reindent: configuration.get<boolean>(RELATIVE_FORMAT_REINDENT) === true,
+    copyExecutable: configuration.get<boolean>(RELATIVE_LSP_COPY) !== false,
   };
 }
 

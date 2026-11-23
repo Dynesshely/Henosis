@@ -93,13 +93,32 @@ export function oneLine(text: string, maxLength: number = MAX_MESSAGE_LENGTH): s
 }
 
 /**
+ * 展开设置值里的变量。
+ *
+ * VS Code **不会**替扩展设置做变量替换（`${workspaceFolder}` 会原样返回），
+ * 所以这里自己处理，否则拼出来的路径会变成
+ * `<root>\${workspaceFolder}\target\debug\henosis.exe` 而启动失败。
+ *
+ * 支持：`${workspaceFolder}` / `${workspaceRoot}`（同义）、`${env:NAME}`。
+ * 变量无法解析时**保留原文**：错误提示里能直接看到用户写错的占位符，比静默给出怪路径好。
+ */
+export function expandVariables(raw: string, workspaceRoot?: string): string {
+  return raw
+    .replace(/\$\{(?:workspaceFolder|workspaceRoot)\}/gi, () =>
+      workspaceRoot !== undefined && workspaceRoot.trim() !== '' ? workspaceRoot : '${workspaceFolder}',
+    )
+    .replace(/\$\{env:([^}]+)\}/gi, (match, name: string) => process.env[name] ?? match);
+}
+
+/**
  * 解析 `henosis.executable`：
+ *   - 先展开 `${workspaceFolder}` / `${env:NAME}` 等变量
  *   - 绝对路径 → 规范化后直接使用
  *   - 含路径分隔符或 `.` / `~` 开头 → 相对工作区根目录（或当前目录）解析
  *   - 其余 → 当作 PATH 上的命令名原样交给 spawn
  */
 export function resolveExecutable(executable: string | undefined, workspaceRoot?: string): string {
-  const raw = stripWrappingQuotes((executable ?? '').trim());
+  const raw = stripWrappingQuotes(expandVariables((executable ?? '').trim(), workspaceRoot));
   if (raw === '') {
     return 'henosis';
   }
