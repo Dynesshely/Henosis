@@ -27,11 +27,66 @@ fn round4(n: usize) -> usize {
     n.div_ceil(4) * 4
 }
 
+/// 定点：只保证 `<=` / `>=` 两侧各有一个空格，其余字节原样拷贝。
+///
+/// 这两个记号在词法上是**单一 token**，与泛型 `List<Integer>` 没有歧义，
+/// 因此可以安全地进入默认管线（`format_source` 的第一遍）——编辑器、`format --stdin`、
+/// `format --check`、`--reindent` 由此共用同一条路径。
+///
+/// **不要把 `normalize_spacing` 整体并进默认管线**（2026-11 实测：examples 会有 17 处回归），
+/// 它有下面三类副作用，且 `format_source` 后续三遍都修不回来：
+/// 1. `{ body }` 的 `}` 前空格被吞成 `{ body}`（`}` 在 needs_space 的"前面不加空格"名单里）；
+/// 2. 行尾注释的对齐列被压成单个空格（`pass_comment` 不会恢复原列宽）；
+/// 3. 模块 / 装饰器路径里的 `/` 被当二元运算符，`@std/core/io` → `@std / core / io`（语义级破坏）。
+///
+/// 只补缺失的空格、不删多余空格，因此对已规范文本字节不变 → 幂等。
+fn space_comparison_operators(src: &str) -> String {
+    use crate::lexer::{lex, TokenKind};
+
+    fn is_comparison(text: &str) -> bool {
+        matches!(text, "<=" | ">=")
+    }
+
+    let Ok(tokens) = lex(src) else {
+        // 词法失败时保守处理：整段原样返回，交给下游既有逻辑。
+        return src.to_string();
+    };
+    if !tokens
+        .iter()
+        .any(|t| t.kind == TokenKind::Punct && is_comparison(&src[t.start..t.end]))
+    {
+        return src.to_string();
+    }
+
+    let mut out = String::with_capacity(src.len() + 8);
+    let mut copied = 0usize;
+    for token in &tokens {
+        if token.kind != TokenKind::Punct || !is_comparison(&src[token.start..token.end]) {
+            continue;
+        }
+        out.push_str(&src[copied..token.start]);
+        // 左侧：行首（或仅有缩进）不补，已有空白不补。
+        if out.chars().last().is_some_and(|c| !c.is_whitespace()) {
+            out.push(' ');
+        }
+        out.push_str(&src[token.start..token.end]);
+        // 右侧：行尾 / 文件尾不补（避免制造行尾空白），已有空白不补。
+        if src[token.end..].chars().next().is_some_and(|c| !c.is_whitespace()) {
+            out.push(' ');
+        }
+        copied = token.end;
+    }
+    out.push_str(&src[copied..]);
+    out
+}
+
 /// 格式化整段源码。
 pub fn format_source(src: &str) -> String {
+    // 定点：只给 `<=` / `>=` 两侧补空格（默认管线也做运算符合格化，见函数注释）。
+    let src = space_comparison_operators(src);
     // 先把两种列表字面量定点规范成 0004 的带空格写法：越早做，后面的对齐列
     // 才能按最终宽度计算（否则注释列会短一截）。
-    let src = normalize_list_literals(src);
+    let src = normalize_list_literals(&src);
     let raw: Vec<&str> = src.split('\n').collect();
     let mask = string_mask_raw(&raw);
     let mut lines: Vec<String> = raw
@@ -765,7 +820,8 @@ pub fn reindent(src: &str) -> String {
 /// 运算符空格归一：按 token 重排每行的水平空白。
 ///
 /// 只处理无歧义的记号：赋值与复合赋值、=> / -> / |> / ??、逗号、冒号、四则、
-/// 比较（== !=）、逻辑词；`<` `>` 因与泛型同形，保持原样。
+/// 比较（== != <= >=）、逻辑词；`<` `>` 因与泛型同形，保持原样
+/// （`<=` / `>=` 是单一 token，不存在泛型歧义，故一并归一）。
 pub fn normalize_spacing(src: &str) -> String {
     use crate::lexer::{lex, TokenKind};
 
@@ -880,7 +936,8 @@ fn is_operator(text: &str) -> bool {
     matches!(
         text,
         "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "=>" | "->" | "|>" | "??" | "+" | "-"
-            | "*" | "/" | "%" | "**" | "==" | "!=" | "and" | "or" | "is" | "not" | "by"
+            | "*" | "/" | "%" | "**" | "==" | "!=" | "<=" | ">=" | "and" | "or" | "is" | "not"
+            | "by"
     )
 }
 
@@ -972,6 +1029,90 @@ mod spacing_tests {
         assert_eq!(normalize_spacing("print(a,-b)\n"), "print(a, -b)\n");
         assert_eq!(normalize_spacing("let n = -1 + -2\n"), "let n = -1 + -2\n");
         assert_eq!(normalize_spacing("let k = !ok\n"), "let k = !ok\n");
+    }
+
+    /// `<=` / `>=` 是单一 token，与泛型无歧义，两侧必须各留一个空格。
+    #[test]
+    fn comparison_operators_are_spaced() {
+        assert_eq!(normalize_spacing("let a = x<=y\n"), "let a = x <= y\n");
+        assert_eq!(normalize_spacing("let b = x >=y\n"), "let b = x >= y\n");
+        assert_eq!(
+            normalize_spacing("while primes[j] * i <=n {\n}\n"),
+            "while primes[j] * i <= n {\n}\n"
+        );
+        // 完整管线（与 LSP / corpus 一致）= reindent → normalize_spacing → format_source
+        assert_eq!(
+            format_source(&normalize_spacing(&reindent("while primes[j] * i <=n {\n}\n"))),
+            "while primes[j] * i <= n {\n}\n"
+        );
+    }
+
+    /// 默认管线（不含 `normalize_spacing`）：`format_source` 自己就要把 `<=` / `>=` 归一。
+    /// 编辑器、`format --stdin`、`format --check` 都走这里。
+    #[test]
+    fn default_pipeline_spaces_comparisons() {
+        assert_eq!(format_source("let a = x<=y\n"), "let a = x <= y\n");
+        assert_eq!(format_source("let b = x >=y\n"), "let b = x >= y\n");
+        assert_eq!(
+            format_source("while primes[j] * i <=n {\n}\n"),
+            "while primes[j] * i <= n {\n}\n"
+        );
+        // 列表内部同样归一
+        assert_eq!(format_source("let xs = [a<=b, c]\n"), "let xs = [a <= b, c]\n");
+    }
+
+    /// A 方案的核心边界：只补 `<=` / `>=` 的空格，其余字节一律原样。
+    #[test]
+    fn default_pipeline_leaves_other_bytes_intact() {
+        let src = "import { read, write, exists } from @std/core/io\n\
+                   if !condition { body }\n\
+                   let m: List<Integer> = xs\n";
+        assert_eq!(format_source(src), src);
+    }
+
+    /// 默认管线的比较运算符空格归一必须幂等（两遍字节相同）。
+    #[test]
+    fn default_pipeline_comparison_is_idempotent() {
+        let samples = [
+            "let a = x<=y\n",
+            "let b = x >=y\n",
+            "while primes[j] * i <=n {\n}\n",
+            "let xs = [a<=b, c]\n",
+        ];
+        for src in samples {
+            let once = format_source(src);
+            assert_eq!(format_source(&once), once, "not idempotent for {src:?}");
+        }
+    }
+
+    /// 反例：`<` / `>` 与泛型同形，不能跟着归一成 `List < Integer >`。
+    #[test]
+    fn generic_angle_brackets_are_left_alone() {
+        assert_eq!(
+            normalize_spacing("let m: List<Integer> = xs\n"),
+            "let m: List<Integer> = xs\n"
+        );
+        assert_eq!(
+            format_source(&normalize_spacing(&reindent("let m: List<Integer> = xs\n"))),
+            "let m: List<Integer> = xs\n"
+        );
+    }
+
+    /// 比较运算符的空格归一必须幂等（跑完整管线，与 LSP / corpus 一致）。
+    #[test]
+    fn comparison_spacing_is_idempotent() {
+        fn canonical(src: &str) -> String {
+            format_source(&normalize_spacing(&reindent(src)))
+        }
+        let samples = [
+            "let a = x<=y\n",
+            "let b = x >=y\n",
+            "while primes[j] * i <=n {\n}\n",
+        ];
+        for src in samples {
+            let once = canonical(src);
+            assert_eq!(canonical(&once), once, "not idempotent for {src:?}");
+        }
     }
 
     /// 逻辑非是词形运算符，两侧都要空格，不能粘成 `isnot`。
