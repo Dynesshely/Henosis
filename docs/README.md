@@ -5,6 +5,7 @@
 | [roadmap.md](roadmap.md) | **单一事实源**：做到哪、还剩什么、下一步先做什么 |
 | [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
+| [type-system-report.md](type-system-report.md) | **专题报告**：类型系统是否图灵完备、能否做类型体操 |
 | [0025-optimization-evidence.md](decisions/0025-optimization-evidence.md) | 优化级别的实测证据 |
 | [0024-type-system.md](decisions/0024-type-system.md) | 类型系统：分阶段推进的范围与判据 |
 | [0023-native-value-model.md](decisions/0023-native-value-model.md) | 原生后端的值模型：lambda 与字符串列表 |
@@ -45,3 +46,5 @@
 | [decisions/0015](decisions/0015-log.md) | 日志模块 |
 | [decisions/0005](decisions/0005-frontend-plan.md) | 前端计划与里程碑结论 |
 | [examples/README.md](../examples/README.md) | 示例目录约定 |
+
+- [type-system-report.md](type-system-report.md) —— 类型系统是否图灵完备、能否做类型体操
