@@ -142,40 +142,66 @@ pub fn roundtrip_matches(src: &str, full: &[Token], cst: &CstNode) -> bool {
     cst.reconstruct(src, full) == src
 }
 
-/// 每一行开头应处的嵌套深度（用于缩进重排）。
-pub fn line_depths(src: &str, full: &[Token]) -> Vec<usize> {
-    let mut depths = vec![0usize; src.lines().count().max(1)];
-    let mut depth = 0usize;
-    let mut line = 0usize;
-    let mut at_line_start = true;
+/// 该行是否开启一个「无花括号的单语句循环体」头部。
+///
+/// 0004：`for` / `while` 后只有一条语句时可省略大括号。`for(i) => stmt` 是标记
+/// 语句而不是循环体头部，必须排除。保守起见，头部行里出现 `{` 就不当无花括号体。
+fn is_braceless_loop_header(trimmed: &str) -> bool {
+    let head = if let Some(rest) = trimmed.strip_prefix("for") {
+        // for(i) / for(i) => stmt 是标记形式
+        if rest.starts_with('(') {
+            return false;
+        }
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("while") {
+        rest
+    } else {
+        return false;
+    };
+    if !head.starts_with(char::is_whitespace) {
+        return false;
+    }
+    !trimmed.contains('{')
+}
 
-    for token in full {
-        if token.kind == TokenKind::Eof {
-            break;
+/// 每一行开头应处的嵌套深度（用于缩进重排）。
+///
+/// 括号深度之外，无花括号的单语句循环体（`for` / `while` 头部不带 `{`）也要
+/// 多缩进一级；单语句体只影响紧接的一行，块状体则跟随到配对花括号结束。
+pub fn line_depths(src: &str, _full: &[Token]) -> Vec<usize> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut depths = vec![0usize; lines.len().max(1)];
+    let mut depth = 0usize;
+    // 尚未结束的无花括号循环体：记各自头部所在行的花括号深度。
+    let mut bodies: Vec<usize> = Vec::new();
+
+    for (index, raw) in lines.iter().enumerate() {
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
         }
-        let text = &src[token.start.min(src.len())..token.end.min(src.len())];
-        if at_line_start && !text.trim().is_empty() {
-            let d = if text.starts_with('}') || text.starts_with(')') || text.starts_with(']') {
-                depth.saturating_sub(1)
-            } else {
-                depth
-            };
-            if let Some(slot) = depths.get_mut(line) {
-                *slot = d;
-            }
-            at_line_start = false;
+        let dedent =
+            trimmed.starts_with('}') || trimmed.starts_with(')') || trimmed.starts_with(']');
+        let base = if dedent { depth.saturating_sub(1) } else { depth };
+        if let Some(slot) = depths.get_mut(index) {
+            *slot = base + bodies.len();
         }
-        for c in text.chars() {
+
+        for c in line.chars() {
             match c {
                 '{' | '(' | '[' => depth += 1,
                 '}' | ')' | ']' => depth = depth.saturating_sub(1),
                 _ => {}
             }
         }
-        let newlines = text.matches('\n').count();
-        if newlines > 0 {
-            line += newlines;
-            at_line_start = true;
+
+        // 收掉已经结束的循环体：单语句体在本行之后结束；开了块的体要等深度回到头部
+        // 那一层才算结束（`if` 体内仍算循环体内容）。
+        bodies.retain(|base| depth > *base);
+
+        if is_braceless_loop_header(trimmed) {
+            bodies.push(depth);
         }
     }
     depths
@@ -219,5 +245,47 @@ mod tests {
         assert_eq!(depths[3], 2);
         assert_eq!(depths[4], 1);
         assert_eq!(depths[5], 0);
+    }
+
+    /// 0004：无花括号的单语句循环体要计入缩进层级。
+    #[test]
+    fn braceless_loop_body_gets_one_more_level() {
+        let src = "for i in 1...n\nparent[i] = i\n";
+        let full = crate::lexer::lex(src).unwrap_or_default();
+        let depths = line_depths(src, &full);
+        assert_eq!(depths[0], 0);
+        assert_eq!(depths[1], 1);
+    }
+
+    /// 循环体只有一行时，不能把缩进泄漏到后续行。
+    #[test]
+    fn braceless_loop_body_does_not_leak_to_next_line() {
+        let src = "for i in 1...n\nparent[i] = i\nprint(1)\n";
+        let full = crate::lexer::lex(src).unwrap_or_default();
+        let depths = line_depths(src, &full);
+        assert_eq!(depths[1], 1);
+        assert_eq!(depths[2], 0);
+    }
+
+    /// 体是块时，缩进跟随到配对花括号结束。
+    #[test]
+    fn braceless_loop_with_block_body_tracks_block() {
+        let src = "for i in xs\nif i > 0 {\nprint(i)\n}\nprint(0)\n";
+        let full = crate::lexer::lex(src).unwrap_or_default();
+        let depths = line_depths(src, &full);
+        assert_eq!(depths[0], 0);
+        assert_eq!(depths[1], 1);
+        assert_eq!(depths[2], 2);
+        assert_eq!(depths[3], 1);
+        assert_eq!(depths[4], 0);
+    }
+
+    /// `for(i) => stmt` 是标记语句，不是无花括号循环体头部。
+    #[test]
+    fn for_marker_is_not_a_loop_header() {
+        let src = "for(i) => var m = i\nprint(m)\n";
+        let full = crate::lexer::lex(src).unwrap_or_default();
+        let depths = line_depths(src, &full);
+        assert_eq!(depths[1], 0);
     }
 }

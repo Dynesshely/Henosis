@@ -2,6 +2,7 @@
 //!
 //! 规则来源见 `docs/decisions/0004-syntax-baseline.md` 的「格式化器」一节。
 
+use crate::lexer::Token;
 use crate::scan::{find_top, is_comment_line};
 
 const KEYWORDS: &[&str] = &[
@@ -28,6 +29,9 @@ fn round4(n: usize) -> usize {
 
 /// 格式化整段源码。
 pub fn format_source(src: &str) -> String {
+    // 先把两种列表字面量定点规范成 0004 的带空格写法：越早做，后面的对齐列
+    // 才能按最终宽度计算（否则注释列会短一截）。
+    let src = normalize_list_literals(src);
     let raw: Vec<&str> = src.split('\n').collect();
     let mask = string_mask_raw(&raw);
     let mut lines: Vec<String> = raw
@@ -49,6 +53,282 @@ pub fn format_source(src: &str) -> String {
     let mut out = lines.join("\n");
     out.push('\n');
     out
+}
+
+/// 定点规范化方括号字面量的空白：
+///
+/// - 定长空列表 `[ ... n ]`（0004 第 43-45 行）：括号内只有 `...` 加一个表达式；
+/// - 空槽列表 `[ , , ]`（0004 第 46-48 行）：括号内只有逗号，长度由逗号个数决定；
+/// - 普通数组 `[1, 2]`：元素之间统一 `, `，方括号内侧不留额外空白；若**首元素或
+///   末元素本身是数组字面量**，内侧两侧各留一个空格（`[ [1, 2], [3, 4] ]`），
+///   这是刻意与 Prettier 不同的形态。
+///
+/// 元素表达式按 `normalize_spacing` 同一套 `needs_space` 规则重排空格（不另写一套），
+/// 元素内的嵌套列表递归处理；字符串 / 注释 / 反引号 token 原样保留。
+/// 跨行片段、下标 / 泛型实参、以及不认识的形状一律整体不动；字符串内部天然
+/// 不受影响，因为字符串是单个 token，里面的 `[` `]` 不参与配对。
+fn normalize_list_literals(src: &str) -> String {
+    use crate::lexer::{lex, TokenKind};
+
+    let Ok(tokens) = lex(src) else {
+        return src.to_string();
+    };
+    // 参与括号配对的 token 下标：空白 / 换行 / 注释全部跳过
+    let sig: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            !matches!(
+                t.kind,
+                TokenKind::Whitespace | TokenKind::Newline | TokenKind::Comment | TokenKind::Eof
+            )
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    let mut out = String::with_capacity(src.len());
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < sig.len() {
+        if tokens[sig[i]].text(src) != "[" {
+            i += 1;
+            continue;
+        }
+        let open = tokens[sig[i]];
+        let Some(close) = matching_bracket(src, &tokens, &sig, i) else {
+            i += 1;
+            continue;
+        };
+        let shut = tokens[sig[close]];
+        // 跨行片段与下标 / 泛型实参整体保持原样（含嵌套）
+        if src[open.end..shut.start].contains('\n') || is_subscript_bracket(src, &tokens, &sig, i) {
+            i = close + 1;
+            continue;
+        }
+        match render_group(src, &tokens, &sig[i + 1..close]) {
+            Some(rewritten) => {
+                out.push_str(&src[copied..open.start]);
+                out.push_str(&rewritten);
+                copied = shut.end;
+            }
+            // 不认识的形状整组保持原样
+            None => {}
+        }
+        i = close + 1;
+    }
+    out.push_str(&src[copied..]);
+    out
+}
+
+/// 找到 `sig[at]` 处的 `[` 所配对的 `]` 在 `sig` 里的下标。
+fn matching_bracket(src: &str, tokens: &[Token], sig: &[usize], at: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (j, &k) in sig.iter().enumerate().skip(at) {
+        match tokens[k].text(src) {
+            "[" => depth += 1,
+            "]" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `[` 是否紧贴前一个值（`xs[i]` / `List[Integer]`）：那样它是下标或泛型实参，
+/// 不是列表字面量，不能按数组排版。
+fn is_subscript_bracket(src: &str, tokens: &[Token], sig: &[usize], at: usize) -> bool {
+    if at == 0 {
+        return false;
+    }
+    let prev = tokens[sig[at - 1]];
+    let open = tokens[sig[at]];
+    if prev.end != open.start {
+        return false;
+    }
+    matches!(
+        prev.kind,
+        crate::lexer::TokenKind::Ident
+            | crate::lexer::TokenKind::Number
+            | crate::lexer::TokenKind::Str
+            | crate::lexer::TokenKind::RawStr
+            | crate::lexer::TokenKind::Backtick
+    ) || matches!(prev.text(src), "]" | ")" | "}")
+}
+
+/// 渲染一个完整的方括号组（含两侧括号）；`inner` 是括号内的有效 token 下标。
+/// 返回 `None` 表示不是可规范的形状（保持原样）。
+fn render_group(src: &str, tokens: &[Token], inner: &[usize]) -> Option<String> {
+    if inner.is_empty() {
+        return Some("[]".to_string());
+    }
+    if tokens[inner[0]].text(src) == "..." {
+        return render_sized_list(src, tokens, inner);
+    }
+    if inner.iter().all(|&k| tokens[k].text(src) == ",") {
+        // 空槽列表：逗号个数决定长度
+        return Some(format!("[ {}{} ]", ", ".repeat(inner.len() - 1), ","));
+    }
+    // 普通数组：按顶层逗号切元素；空槽（`[1, , 2]`）与尾随逗号不插手
+    let mut elements: Vec<&[usize]> = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (pos, &k) in inner.iter().enumerate() {
+        match tokens[k].text(src) {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            "," if depth == 0 => {
+                if pos == start {
+                    return None;
+                }
+                elements.push(&inner[start..pos]);
+                start = pos + 1;
+            }
+            _ => {}
+        }
+    }
+    if start == inner.len() {
+        return None;
+    }
+    elements.push(&inner[start..]);
+
+    let mut rendered = Vec::with_capacity(elements.len());
+    for element in &elements {
+        rendered.push(render_element(src, tokens, element)?);
+    }
+    // 首元素或末元素本身是列表：内侧两侧都留一个空格（对称）
+    let spaced = is_whole_list(src, tokens, elements[0])
+        || is_whole_list(src, tokens, *elements.last()?);
+    let joined = rendered.join(", ");
+    Some(if spaced {
+        format!("[ {joined} ]")
+    } else {
+        format!("[{joined}]")
+    })
+}
+
+/// 定长空列表 `[ ... n ]`：`...` 之后恰好一个表达式，顶层不允许逗号。
+fn render_sized_list(src: &str, tokens: &[Token], inner: &[usize]) -> Option<String> {
+    if inner.len() < 2 {
+        return None;
+    }
+    let mut depth = 0i32;
+    for &k in inner {
+        match tokens[k].text(src) {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            "," if depth == 0 => return None,
+            _ => {}
+        }
+        if depth < 0 {
+            return None;
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let expr_start = tokens[inner[1]].start;
+    let expr_end = tokens[*inner.last()?].end;
+    Some(format!("[ ... {} ]", &src[expr_start..expr_end]))
+}
+
+/// 渲染一个数组元素：本身是列表就递归，否则按 `needs_space` 归一空格。
+fn render_element(src: &str, tokens: &[Token], element: &[usize]) -> Option<String> {
+    if is_whole_list(src, tokens, element) {
+        return render_group(src, tokens, &element[1..element.len() - 1]);
+    }
+    Some(render_inline(src, tokens, element))
+}
+
+/// 对一串单行 token 归一空格。规则与 `normalize_spacing` 共用 `needs_space`，
+/// 只是不带行首缩进与换行处理；嵌套的方括号字面量递归交给 `render_group`。
+fn render_inline(src: &str, tokens: &[Token], sig: &[usize]) -> String {
+    let mut out = String::new();
+    let mut prev: Option<String> = None;
+    let mut prev_unary = false;
+    let mut prev_end: Option<usize> = None;
+    // 与 normalize_spacing 一致：括号组内部是否留了空格
+    let mut open_spaced: Vec<Option<bool>> = Vec::new();
+
+    let mut i = 0usize;
+    while i < sig.len() {
+        let token = tokens[sig[i]];
+        let text = token.text(src);
+        // 嵌套列表：先递归渲染，再当作一个整体（相当于一个 `]` 之后的 token）
+        let mut group: Option<String> = None;
+        let mut next = i + 1;
+        if text == "[" && !is_subscript_bracket(src, tokens, sig, i) {
+            if let Some(close) = matching_bracket(src, tokens, sig, i) {
+                if let Some(rendered) = render_group(src, tokens, &sig[i + 1..close]) {
+                    group = Some(rendered);
+                    next = close + 1;
+                }
+            }
+        }
+        let had_space = prev_end.is_some_and(|end| end < token.start);
+        let mut space = needs_space(prev.as_deref(), text, had_space, prev_unary);
+        if group.is_none() {
+            if matches!(text, ")" | "]") {
+                if let Some(style) = open_spaced.pop() {
+                    space = had_space && style == Some(true);
+                }
+            } else if text == "}" {
+                open_spaced.pop();
+            }
+        }
+        if space && !out.is_empty() && !out.ends_with(' ') {
+            out.push(' ');
+        }
+        match &group {
+            Some(rendered) => out.push_str(rendered),
+            None => out.push_str(text),
+        }
+        if let Some(slot) = open_spaced.last_mut() {
+            if slot.is_none() {
+                *slot = Some(space);
+            }
+        }
+        if group.is_none() && matches!(text, "(" | "[" | "{") {
+            open_spaced.push(None);
+        }
+        prev_unary = is_unary_sign(text, prev.as_deref());
+        prev_end = Some(if group.is_some() {
+            tokens[sig[next - 1]].end
+        } else {
+            token.end
+        });
+        prev = Some(if group.is_some() {
+            "]".to_string()
+        } else {
+            text.to_string()
+        });
+        i = next;
+    }
+    out
+}
+
+/// 这串 token 是否恰好是一个方括号字面量（无前后缀）。
+fn is_whole_list(src: &str, tokens: &[Token], element: &[usize]) -> bool {
+    if element.len() < 2 || tokens[element[0]].text(src) != "[" {
+        return false;
+    }
+    let mut depth = 0i32;
+    for (pos, &k) in element.iter().enumerate() {
+        match tokens[k].text(src) {
+            "[" => depth += 1,
+            "]" => {
+                depth -= 1;
+                if depth == 0 {
+                    return pos + 1 == element.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// 空行规范化：开头不留空行，连续空行压成一行，结尾恰好一个换行。
@@ -400,6 +680,20 @@ mod tests {
         assert_eq!(format_source("let a = 1\n"), "let a = 1\n");
         assert_eq!(format_source("let a = 1"), "let a = 1\n");
     }
+
+    /// 0004：`for` / `while` 后单语句可省大括号，重排缩进时体要多缩进一级；
+    /// 只有一行体时也不得影响后续行。
+    #[test]
+    fn braceless_loop_body_is_indented_one_level() {
+        assert_eq!(
+            reindent("for i in 1...n\nparent[i] = i\n"),
+            "for i in 1...n\n    parent[i] = i\n"
+        );
+        assert_eq!(
+            reindent("while n > 0\nprint(n)\nprint(0)\n"),
+            "while n > 0\n    print(n)\nprint(0)\n"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -484,6 +778,12 @@ pub fn normalize_spacing(src: &str) -> String {
     /// 上一个 token 是否是紧贴操作数的一元符号（`-a` / `!ok`）：
     /// 一元符号**前**要正常空格，**后**不能有空格。
     let mut prev_unary = false;
+    // 每个未闭合括号组内部是否"留了空格"（`[ ... n ]` 为 `Some(true)`，
+    // `print(x)` 为 `Some(false)`，刚开括号尚未见到内容时为 `None`）。
+    //
+    // 右括号 `)` / `]` 只有在"留空格"的组里才保留自己的前置空格：这样既保住
+    // `[ ... n ]`，又不会把 `print ( x )` 变成 `print(x )`。
+    let mut open_spaced: Vec<Option<bool>> = Vec::new();
 
     for token in &tokens {
         let text = &src[token.start.min(src.len())..token.end.min(src.len())];
@@ -538,11 +838,28 @@ pub fn normalize_spacing(src: &str) -> String {
                     out.push_str(&indent);
                 }
                 let prev_before = prev.as_deref();
-                let space = needs_space(prev_before, text, pending_space, prev_unary);
+                let mut space = needs_space(prev_before, text, pending_space, prev_unary);
+                // 右括号前的空格保守保留：只认"组内本身留了空格"的写法（保守优先）。
+                if matches!(text, ")" | "]") {
+                    if let Some(style) = open_spaced.pop() {
+                        space = pending_space && style == Some(true);
+                    }
+                } else if text == "}" {
+                    open_spaced.pop();
+                }
                 if space && !out.ends_with(' ') && !out.ends_with('\n') {
                     out.push(' ');
                 }
                 out.push_str(text);
+                // 记录外层括号组"第一个内容 token 前是否留了空格"。
+                if let Some(slot) = open_spaced.last_mut() {
+                    if slot.is_none() {
+                        *slot = Some(space);
+                    }
+                }
+                if matches!(text, "(" | "[" | "{") {
+                    open_spaced.push(None);
+                }
                 pending_space = false;
                 prev_unary = is_unary_sign(text, prev_before);
                 prev = Some(text.to_string());
@@ -591,15 +908,17 @@ fn needs_space(prev: Option<&str>, current: &str, had_space: bool, prev_unary: b
     if prev_unary {
         return false;
     }
-    // 定长列表标记：[ ... n ] 的 ... 两侧各一个空格（与区间 1...n 不同）
-    if current == "..." && matches!(prev, "[" | ",") {
-        return true;
+    // 区间（1...9、0..n）与定长列表标记（[ ... n ]）共用 `...` / `..`：
+    // 两侧一律保持原有空白——既不给 1...9 加空格，也不删 [ ... n ] 里的空格。
+    if matches!(current, "..." | "..") || matches!(prev, "..." | "..") {
+        return had_space;
     }
-    if prev == "..." {
-        return true;
+    // 逗号前的空白同样保留原文：[ , , ] 有空格就留着，print(a, b) 没有就不加。
+    if current == "," {
+        return had_space;
     }
-    // 这些记号前不加空格
-    if matches!(current, "," | ")" | "]" | "}" | "." | "?." | ":" | "?") {
+    // 这些记号前不加空格（右括号另见 normalize_spacing 里的"括号组风格"判定）
+    if matches!(current, ")" | "]" | "}" | "." | "?." | ":" | "?") {
         return false;
     }
     // 这些记号后不加空格
@@ -660,5 +979,103 @@ mod spacing_tests {
     fn word_operators_keep_both_sides_spaced() {
         assert_eq!(normalize_spacing("let z = not x\n"), "let z = not x\n");
         assert_eq!(normalize_spacing("let w = x is not null\n"), "let w = x is not null\n");
+    }
+
+    /// 0004：`...` / `..` 两侧一律保持原有空白——不给 `1...n` 加空格，
+    /// 也不删 `[ ... n ]` 里的空格。
+    #[test]
+    fn range_and_sized_list_dots_keep_original_spaces() {
+        assert_eq!(normalize_spacing("let x = 1...n\n"), "let x = 1...n\n");
+        assert_eq!(normalize_spacing("let x = 1 ... n\n"), "let x = 1 ... n\n");
+        assert_eq!(normalize_spacing("let x = 1..n\n"), "let x = 1..n\n");
+        assert_eq!(normalize_spacing("let a = [ ... n ]\n"), "let a = [ ... n ]\n");
+    }
+
+    /// 右括号与逗号保留原有前置空格：`[ , , ]` / `[ ... n ]` 有空格就留着，
+    /// `print(a, b)` 原本紧贴就不加——也绝不能变成 `print(a, b )`。
+    #[test]
+    fn closers_and_commas_keep_leading_space() {
+        assert_eq!(normalize_spacing("let a = [ ... n ]\n"), "let a = [ ... n ]\n");
+        assert_eq!(normalize_spacing("let b = [ , , ]\n"), "let b = [ , , ]\n");
+        assert_eq!(normalize_spacing("print(a, b)\n"), "print(a, b)\n");
+        assert_eq!(normalize_spacing("print ( x )\n"), "print(x)\n");
+    }
+
+    /// 默认管线：把两种特殊列表字面量与普通数组都规范成约定写法，并保持幂等。
+    #[test]
+    fn default_pipeline_normalizes_list_literals() {
+        let cases = [
+            // 定长空列表 / 空槽列表（0004 第 43-48 行）
+            ("let a = [...n]\n", "let a = [ ... n ]\n"),
+            ("let a = [ ...n]\n", "let a = [ ... n ]\n"),
+            ("let a = [... n ]\n", "let a = [ ... n ]\n"),
+            ("let a = [  ...  n  ]\n", "let a = [ ... n ]\n"),
+            ("let a = [... f(x)]\n", "let a = [ ... f(x) ]\n"),
+            ("let b = [,,]\n", "let b = [ , , ]\n"),
+            ("let b = [, ,]\n", "let b = [ , , ]\n"),
+            ("let b = [ ,, ]\n", "let b = [ , , ]\n"),
+            ("let a = [ ... n ]\n", "let a = [ ... n ]\n"),
+            ("let b = [ , , ]\n", "let b = [ , , ]\n"),
+            // 普通数组：元素之间统一 ", "，内侧不留多余空白
+            ("let a = [1,1]\n", "let a = [1, 1]\n"),
+            ("let a = [ 1 , 2 ]\n", "let a = [1, 2]\n"),
+            ("let a = [1,2,3]\n", "let a = [1, 2, 3]\n"),
+            ("let a = [1]\n", "let a = [1]\n"),
+            ("let a = []\n", "let a = []\n"),
+            ("let a = [1, 2]\n", "let a = [1, 2]\n"),
+            // 首 / 末元素是列表：内侧两侧各留一个空格（对称）
+            ("let a = [ [1,2] , [3,4] ]\n", "let a = [ [1, 2], [3, 4] ]\n"),
+            ("let a = [[1,2],[3,4]]\n", "let a = [ [1, 2], [3, 4] ]\n"),
+            ("let a = [[[1]]]\n", "let a = [ [ [1] ] ]\n"),
+            // 元素表达式按 needs_space 归一
+            ("let a = [a+b,c]\n", "let a = [a + b, c]\n"),
+            ("let a = [a+ b ,c ]\n", "let a = [a + b, c]\n"),
+            ("let a = [x*2, y]\n", "let a = [x * 2, y]\n"),
+            ("let a = [o => o.total, f(x)]\n", "let a = [o => o.total, f(x)]\n"),
+            ("let a = [[a+ b, c], [d*2]]\n", "let a = [ [a + b, c], [d * 2] ]\n"),
+        ];
+        for (src, want) in cases {
+            let once = format_source(src);
+            assert_eq!(once, want, "输入 {src:?}");
+            assert_eq!(format_source(&once), once, "幂等失败：{src:?}");
+        }
+    }
+
+    /// `y-1` 在词法上是**一个标识符**（0004：两侧无空白的连字符整体算标识符，
+    /// 见 `lexer::hyphen_is_part_of_ident`），所以元素归一只会得到 `x * 2`，
+    /// 不会把 `y-1` 拆成 `y - 1`。
+    #[test]
+    fn element_hyphen_stays_one_identifier() {
+        assert_eq!(format_source("let a = [x*2, y-1]\n"), "let a = [x * 2, y-1]\n");
+    }
+
+    /// 反例：已规范的普通列表、字符串内容、跨行列表、下标、两种特殊形态都不许动。
+    #[test]
+    fn default_pipeline_leaves_untouchable_forms_alone() {
+        for src in [
+            "let a = [a, b, c]\n",
+            "print(\"[a+b, c]\")\n",
+            "print(\"[...n]\")\n",
+            "print(\"[,,]\")\n",
+            "let y = xs[0]\n",
+            "let y = xs[ 0 ]\n",
+        ] {
+            assert_eq!(format_source(src), src, "不该改：{src:?}");
+        }
+        // 跨行列表整体保持原样（含嵌套），corpus 的 `test "..." for [` 就是这种写法
+        for src in [
+            "let a = [\n    1,\n    2,\n]\n",
+            "let a = [[1,2],\n    [3,4]]\n",
+            "test \"t\" for [\n    (items: [], total: 0),\n] {\n}\n",
+        ] {
+            assert_eq!(normalize_list_literals(src), src, "跨行不该改：{src:?}");
+        }
+    }
+
+    /// 区间运算符不能被当作普通二元运算符加空格。
+    #[test]
+    fn default_pipeline_keeps_range_operator_tight() {
+        assert_eq!(format_source("let x = 1...n\n"), "let x = 1...n\n");
+        assert_eq!(normalize_spacing("for i in 1...n\n"), "for i in 1...n\n");
     }
 }
