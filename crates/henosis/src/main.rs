@@ -37,6 +37,16 @@ fn main() -> ExitCode {
         "lint" => run_lint(&args[1..]),
         "lsp" => run_lsp(&args[1..]),
         "cst" => run_cst(&args[1..]),
+        "describe" => {
+            for arg in &args[1..] {
+                if arg != "--json" {
+                    eprintln!("用法: henosis describe --json");
+                    return ExitCode::from(2);
+                }
+            }
+            println!("{}", henosis::parser::describe_json());
+            ExitCode::SUCCESS
+        }
         "modules" => run_modules(&args[1..]),
         "--version" | "-V" | "version" => {
             println!("henosis {}", env!("CARGO_PKG_VERSION"));
