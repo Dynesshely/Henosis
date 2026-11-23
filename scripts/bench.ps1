@@ -8,7 +8,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $root 'target\debug\henosis.exe'
+# 解释器要用 release 版：debug 版是未优化的 Rust，拿它和 -O2 的 C 比不公平。
+$exe = Join-Path $root 'target\release\henosis.exe'
+if (-not (Test-Path $exe)) {
+    $exe = Join-Path $root 'target\debug\henosis.exe'
+    Write-Host '（未找到 release 版解释器，退回 debug 版；解释器数字会偏高）'
+    Write-Host ''
+}
+Write-Host ('解释器：' + $exe)
+Write-Host ''
 $benchDir = Join-Path $root 'examples\bench'
 $outDir = Join-Path $root 'target\bench'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
