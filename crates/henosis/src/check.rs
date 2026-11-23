@@ -743,6 +743,7 @@ enum Vty {
     NoneTy,
     List(Box<Vty>),
     Map(Box<Vty>, Box<Vty>),
+    Nullable(Box<Vty>),
     Named(String),
     Unknown,
 }
@@ -761,6 +762,7 @@ impl Vty {
             Vty::NoneTy => "None".to_string(),
             Vty::List(inner) => format!("List<{}>", inner.describe()),
             Vty::Map(k, v) => format!("Map<{}, {}>", k.describe(), v.describe()),
+            Vty::Nullable(inner) => format!("{}?", inner.describe()),
             Vty::Named(name) => name.clone(),
             Vty::Unknown => "?".to_string(),
         }
@@ -799,8 +801,18 @@ fn vty_of_type_node(node: &Node) -> Vty {
             }
             vty_of_name(&node.text.clone().unwrap_or_default())
         }
-        // 可空类型不做流分析，整体放行
-        NodeKind::TypeNullable => Vty::Unknown,
+        NodeKind::TypeNullable => {
+            let inner = node
+                .children
+                .first()
+                .map(vty_of_type_node)
+                .unwrap_or(Vty::Unknown);
+            if inner.is_known() {
+                Vty::Nullable(Box::new(inner))
+            } else {
+                Vty::Unknown
+            }
+        }
         NodeKind::DecoratedType => node
             .children
             .first()
@@ -822,6 +834,11 @@ fn is_sub_vty(actual: &Vty, expected: &Vty) -> bool {
         (Vty::Int, Vty::Num) => true,
         // Error 接受任何错误类型
         (_, Vty::Named(name)) if name == "Error" => true,
+        // null 字面量可以给任何可空类型
+        (Vty::NoneTy, Vty::Nullable(_)) => true,
+        // 可能为 null 的值不能当成非空用——这是本阶段最想要的那类错误
+        (Vty::Nullable(_), _) => false,
+        (actual, Vty::Nullable(b)) => is_sub_vty(actual, b),
         (Vty::List(a), Vty::List(b)) => is_sub_vty(a, b),
         (Vty::Map(ak, av), Vty::Map(bk, bv)) => is_sub_vty(ak, bk) && is_sub_vty(av, bv),
         (Vty::Named(a), Vty::Named(b)) => a == b,
@@ -837,8 +854,7 @@ fn literal_vty(text: &str) -> Vty {
         return Vty::Bool;
     }
     if text == "null" {
-        // 可空性由标注决定，本阶段不做流分析：按 Unknown 放行（见 0024）
-        return Vty::Unknown;
+        return Vty::NoneTy;
     }
     if text.contains('.') || text.contains('e') || text.contains('E') {
         return Vty::Num;
@@ -926,11 +942,29 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
                 "==" | "!=" | "<" | "<=" | ">" | ">=" | "and" | "or" | "is" | "is not" => {
                     Vty::Bool
                 }
-                "??" => node
-                    .children
-                    .get(1)
-                    .map(|c| infer_vty(c, env))
-                    .unwrap_or(Vty::Unknown),
+                "??" => {
+                    let left = node
+                        .children
+                        .first()
+                        .map(|c| infer_vty(c, env))
+                        .unwrap_or(Vty::Unknown);
+                    let right = node
+                        .children
+                        .get(1)
+                        .map(|c| infer_vty(c, env))
+                        .unwrap_or(Vty::Unknown);
+                    // ?? 的结果一定非空：左值可空就取里面那个
+                    match left {
+                        Vty::Nullable(inner) => {
+                            if inner.is_known() {
+                                *inner
+                            } else {
+                                right
+                            }
+                        }
+                        _ => right,
+                    }
+                }
                 "+" | "-" | "*" | "/" | "%" => {
                     let left = node
                         .children
@@ -1001,7 +1035,24 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
                 .trim_start_matches("?.")
                 .trim_start_matches('.')
                 .to_string();
-            builtin_member_vty(&infer_vty(receiver, env), &member)
+            let mut receiver_ty = infer_vty(receiver, env);
+            let is_optional = node
+                .text
+                .clone()
+                .unwrap_or_default()
+                .starts_with("?.");
+            // 可选链：先在非空类型上算成员，再把结果包成可空
+            let mut wrap = is_optional;
+            if let Vty::Nullable(inner) = &receiver_ty {
+                receiver_ty = (**inner).clone();
+                wrap = true;
+            }
+            let result = builtin_member_vty(&receiver_ty, &member);
+            if wrap && result.is_known() {
+                Vty::Nullable(Box::new(result))
+            } else {
+                result
+            }
         }
         NodeKind::Index => match node
             .children
@@ -1055,6 +1106,34 @@ fn builtin_member_vty(receiver: &Vty, member: &str) -> Vty {
         (Vty::Map(_, _), "isEmpty") => Vty::Bool,
         _ => Vty::Unknown,
     }
+}
+
+
+/// 从 `x != null` / `x == null` 条件里取出被窄化的变量名与「when-true 时的类型」。
+fn narrow_from_condition(cond: &Node, env: &TyEnv) -> Option<(String, Vty)> {
+    if cond.kind != NodeKind::Binary {
+        return None;
+    }
+    let op = cond.text.clone().unwrap_or_default();
+    if op != "!=" && op != "==" {
+        return None;
+    }
+    let left = cond.children.first()?;
+    let right = cond.children.get(1)?;
+    // 只认 `变量 != null` 这一种形状，其余不猜
+    if left.kind != NodeKind::Name || literal_vty(&right.text.clone().unwrap_or_default()) != Vty::NoneTy {
+        return None;
+    }
+    let name = left.text.clone()?;
+    let current = env.vars.get(&name)?.clone();
+    let Vty::Nullable(inner) = current else {
+        return None;
+    };
+    if !inner.is_known() {
+        return None;
+    }
+    // `x != null` 在 then 分支成立；`x == null` 在 else 分支成立
+    Some((name, *inner))
 }
 
 fn typing_check(root: &Node) -> Vec<CheckError> {
@@ -1134,6 +1213,40 @@ fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
                     }
                     _ => {}
                 }
+            }
+        }
+        // 空值窄化：if x != null { ... } else { ... }
+        NodeKind::If => {
+            let mut handled = false;
+            if let Some(cond) = node.children.first() {
+                if let Some((name, inner)) = narrow_from_condition(cond, env) {
+                    let truthy = cond.text.as_deref() != Some("==");
+                    let then_branch = node.children.get(1);
+                    let else_branch = node.children.get(2);
+                    let mut then_env = env.clone();
+                    let mut else_env = env.clone();
+                    if truthy {
+                        then_env.vars.insert(name.clone(), inner.clone());
+                        else_env.vars.insert(name, Vty::NoneTy);
+                    } else {
+                        then_env.vars.insert(name.clone(), Vty::NoneTy);
+                        else_env.vars.insert(name, inner);
+                    }
+                    if let Some(branch) = then_branch {
+                        walk_typing(branch, &then_env, errors);
+                    }
+                    if let Some(branch) = else_branch {
+                        walk_typing(branch, &else_env, errors);
+                    }
+                    handled = true;
+                }
+            }
+            if handled {
+                // 条件本身还要走一遍（其中可能有调用要检查）
+                if let Some(cond) = node.children.first() {
+                    walk_typing(cond, env, errors);
+                }
+                return;
             }
         }
         // 实参标注 vs 传入值
@@ -1239,6 +1352,47 @@ mod typing_tests {
         // 推不出来的必须放行：宁可漏报，不可误报
         assert!(messages("let x: Integer = mystery()\nfn mystery() -> Integer => 1\n").is_empty());
         assert!(messages("let xs: List<Integer> = [1]\n").is_empty());
-        assert!(messages("let n: Integer = null\n").is_empty());
+        // null 给非空标注是确定错了，不算"推不出来"
+        assert!(!messages("let n: Integer = null\n").is_empty());
     }
+    #[test]
+    fn nullable_cannot_be_used_as_non_null() {
+        let found = messages("let a: Integer? = null\nlet b: Integer = a\n");
+        assert!(found.iter().any(|m| m.contains("初值是 Integer?")), "{found:?}");
+    }
+
+    #[test]
+    fn null_fits_any_nullable() {
+        assert!(messages("let a: Integer? = null\nprint(a)\n").is_empty());
+    }
+
+    #[test]
+    fn coalesce_strips_nullability() {
+        assert!(messages(
+            "let a: Integer? = null\nlet b: Integer = a ?? 0\nprint(b)\n"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn not_equal_null_narrows_the_then_branch() {
+        let src = "let a: Integer? = null\nif a != null { let x: Integer = a\n print(x) }\n";
+        assert!(messages(src).is_empty());
+    }
+
+    #[test]
+    fn equal_null_narrows_the_else_branch() {
+        let src = "let a: Integer? = null\nif a == null { print(0) } else { let x: Integer = a\n print(x) }\n";
+        assert!(messages(src).is_empty());
+    }
+
+    #[test]
+    fn optional_chain_result_stays_nullable() {
+        // a 是 Text?，a?.length 是 Integer?，直接给 Integer 是确定错了
+        let found = messages(
+            "let a: Text? = null\nlet n: Integer = a?.length\nprint(n)\n"
+        );
+        assert!(!found.is_empty(), "可空链的结果不该被当成非空");
+    }
+
 }
