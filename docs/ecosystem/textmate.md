@@ -153,3 +153,24 @@
 - [ ] [03-little-game](../../examples/scenarios/03-little-game.henosis)：`Attack =>` 与 `x =>` 同色属预期；`(false, true) =>` 元组模式不报错。
 
 跨行结构只看首行是否开启、末行是否关闭；行内 token 逐个对照第 2 节。
+## 7. 实现现状：与本文骨架的差异
+
+`editors/vscode/syntaxes/henosis.tmLanguage.json` 按第 3 节骨架实现，下面几处**有意偏离骨架**（每处都有断言钉住，见 `editors/vscode/tools/grammar-check/run.mjs`）：
+
+1. **`"""` 内不挂 escape / interpolation**：词法器的 triple 分支逐字符扫描、不认反斜杠；挂了会让 `\"""` 的收尾位置与词法不一致。
+2. **`?.` 拆成独立的 member 规则**：骨架里它排在 operator 之前，`keyword.operator.null-conditional` 实际产不出来。
+3. **`is` / `not` 拆成两个 token（同 scope）**：整段匹配会漏染单用的 `is`（`x is null`）。
+4. **marker 用 `(?<![\w-])for` 而不是 `\bfor`**：`\b` 会命中 `not-for(i) =>` 这类 kebab 名。
+5. **转义集合回到骨架的 `[{}\@ntr]`**：不为未定义的转义发明 scope。
+
+骨架之外**新增**的规则（语言演进带来）：
+
+- `main` 声明：`0004` 允许只有 `main` 省略 `fn`；
+- `namespace` / `using` / `xor` / `filled` 与位运算词形 `bitand` / `bitor` / `bitxor` / `bitshl` / `bitshr` / `bitnot`；
+- `Text` 与 `float`（`describe --json` 的新内建类型名与别名，过渡期与 `String` / `decimal` 并存）。
+
+清单以 **`henosis describe --json`** 为准：`tools/describe-drift` 做单向比对——
+describe 里有而 grammar 里没有 → 失败（扩展落后）；grammar 有而 describe 没有 → 只提示（过渡期别名）。
+因此语言仓库新增关键字时，扩展 CI 会立刻报出「高亮表落后」。
+
+当前规模：**79 条断言 + 14 项结构自检**，语料覆盖 63 个 `.henosis`。
