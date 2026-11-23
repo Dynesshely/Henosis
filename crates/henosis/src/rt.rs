@@ -1,0 +1,202 @@
+//! 内嵌的原生运行时静态库（`henosis-rt`）。
+//!
+//! `build.rs` 把按 C 编译器 ABI 编译好的 `.a` 复制进 `OUT_DIR`，这里
+//! 用 `include_bytes!` 内嵌；`henosis build` 需要时把它解到临时目录再链接。
+//!
+//! 平台细节：
+//! - Windows 上 `build.rs` 用 `x86_64-pc-windows-gnu`（或对应架构）编译，
+//!   因为本机 `henosis build` 用的 clang 是 MSYS2 UCRT64 的 gnu 目标；
+//! - 交叉编译失败时构建脚本会置 `no_rt_lib`，此时 `embedded_archive()` 返回
+//!   `None`，依赖它的程序在构建阶段得到明确报错，而不是产出坏产物。
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// 内嵌库的内容指纹：库一变，本 crate 就必须重编（见 `build.rs`）。
+pub const STAMP: &str = env!("HENOSIS_RT_STAMP");
+
+/// 内嵌库的目标 triple；没有内嵌库时为空串。
+pub const TRIPLE: &str = env!("HENOSIS_RT_TRIPLE");
+
+/// Windows gnu 目标链接 Rust 静态库所需的系统库。
+pub const SYSTEM_LIBS: &[&str] = &[
+    "ws2_32",
+    "bcrypt",
+    "userenv",
+    "ntdll",
+    "advapi32",
+    "ole32",
+    "shell32",
+    "user32",
+];
+
+#[cfg(not(no_rt_lib))]
+static ARCHIVE: &[u8] = include_bytes!(env!("HENOSIS_RT_LIB"));
+
+/// 内嵌的静态库内容；没有可用库时为 `None`。
+#[cfg(not(no_rt_lib))]
+pub fn embedded_archive() -> Option<&'static [u8]> {
+    Some(ARCHIVE)
+}
+
+/// 内嵌的静态库内容；没有可用库时为 `None`。
+#[cfg(no_rt_lib)]
+pub fn embedded_archive() -> Option<&'static [u8]> {
+    None
+}
+
+/// 把内嵌的 `.a` 写到 `dir` 下的唯一文件名，返回路径。
+///
+/// 每次调用都产生新名字，避免并发构建互相覆盖；调用方负责删除。
+pub fn materialize_archive(dir: &Path) -> Result<PathBuf, String> {
+    let Some(bytes) = embedded_archive() else {
+        return Err("当前 henosis 没有内嵌 henosis-rt 静态库".to_string());
+    };
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建 {} 失败: {e}", dir.display()))?;
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!(
+        "henosis_rt_{}_{}.a",
+        std::process::id(),
+        seq
+    ));
+    std::fs::write(&path, bytes).map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// 一次链接所需的原生库支持：解出的静态库临时目录 + 要追加的编译参数。
+///
+/// 构造时把内嵌库写进系统临时目录下的唯一名字；`Drop` 时整个目录删除，
+/// 因此调用方要保证它在链接命令执行完之前一直存活。
+pub struct NativeLib {
+    dir: PathBuf,
+    /// 直接追加到编译器命令行的参数（静态库路径 + 系统库）。
+    pub args: Vec<String>,
+}
+
+impl Drop for NativeLib {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// 为一次链接准备内嵌的 henosis-rt 与所需的系统库。
+///
+/// 在 Windows 上会先探测 C 编译器的目标 ABI：内嵌库是按 gnu 目标编译的，
+/// 与 MSVC 目标混链必然失败，因此这里**明确报错**而不是产出坏产物。
+pub fn link_support(compiler: &str) -> Result<NativeLib, String> {
+    let embedded_triple = if TRIPLE.is_empty() {
+        if cfg!(windows) {
+            "x86_64-pc-windows-gnu"
+        } else {
+            "宿主目标"
+        }
+    } else {
+        TRIPLE
+    };
+    if embedded_archive().is_none() {
+        return Err(format!(
+            "该程序用到了 Time，需要原生时间库 henosis-rt，但当前 henosis 构建没有内嵌它。\n\
+             常见原因：本机没有安装 gnu 目标的 Rust 标准库（build.rs 在编译期已给出 cargo:warning）。\n\
+             解决：rustup target add {embedded_triple}，或改用 'henosis run <文件>' 走解释器。"
+        ));
+    }
+    if cfg!(windows) {
+        let abi = if is_msvc_driver(compiler) {
+            Abi::Msvc
+        } else {
+            probe_abi(compiler)?
+        };
+        match abi {
+            Abi::Gnu => {}
+            Abi::Msvc => {
+                return Err(format!(
+                    "Time 的原生后端需要 ABI 匹配的静态库：当前 C 编译器 {compiler} 是 MSVC 目标，\n\
+                     而内嵌的 henosis-rt 是为 {embedded_triple} 编译的，二者不能混链。\n\
+                     请把 HENOSIS_CC 指向 gnu 工具链（例如 MSYS2 UCRT64 的 clang），或用 'henosis run' 运行。"
+                ));
+            }
+            Abi::Other(triple) => {
+                return Err(format!(
+                    "无法确定 C 编译器 ABI（{compiler} -dumpmachine = {triple}）：\n\
+                     内嵌的 henosis-rt 为 {embedded_triple} 编译，无法确认可以链接。\n\
+                     请使用 gnu 目标的 clang，或用 'henosis run' 运行。"
+                ));
+            }
+        }
+    }
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("henosis-rt-{}-{unique}", std::process::id()));
+    let archive = match materialize_archive(&dir) {
+        Ok(path) => path,
+        Err(message) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(message);
+        }
+    };
+    let mut args = vec![archive.display().to_string()];
+    if cfg!(windows) {
+        for lib in SYSTEM_LIBS {
+            args.push(format!("-l{lib}"));
+        }
+    } else {
+        args.extend(["-lm", "-lpthread", "-ldl"].map(|s| s.to_string()));
+    }
+    Ok(NativeLib { dir, args })
+}
+
+/// C 编译器的目标 ABI 分类。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Abi {
+    /// MSYS2 / MinGW 一类 gnu 目标
+    Gnu,
+    /// MSVC 目标
+    Msvc,
+    /// 其它（例如 Linux 的 `x86_64-pc-linux-gnu` 也会归到 Gnu；
+    /// 这里只剩无法归类的 triple）
+    Other(String),
+}
+
+pub fn classify_abi(triple: &str) -> Abi {
+    let lower = triple.to_ascii_lowercase();
+    if lower.contains("msvc") {
+        Abi::Msvc
+    } else if lower.contains("gnu") || lower.contains("mingw") {
+        // clang 报 x86_64-w64-windows-gnu，MinGW 的 gcc 报 x86_64-w64-mingw32，
+        // 两者都是 gnu ABI，可以链接同一份静态库。
+        Abi::Gnu
+    } else {
+        Abi::Other(triple.to_string())
+    }
+}
+
+/// 跑 `<cc> -dumpmachine` 探测 C 编译器的目标 triple。
+pub fn probe_abi(compiler: &str) -> Result<Abi, String> {
+    let output = std::process::Command::new(compiler)
+        .arg("-dumpmachine")
+        .output()
+        .map_err(|e| format!("无法调用 {compiler} -dumpmachine: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{compiler} -dumpmachine 失败（退出码 {:?}）",
+            output.status.code()
+        ));
+    }
+    let triple = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if triple.is_empty() {
+        return Err(format!("{compiler} -dumpmachine 没有输出目标 triple"));
+    }
+    Ok(classify_abi(&triple))
+}
+
+/// 编译器名是否就是 MSVC 的 `cl`（它不支持 `-dumpmachine`）。
+pub fn is_msvc_driver(compiler: &str) -> bool {
+    let name = Path::new(compiler)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    name == "cl"
+}

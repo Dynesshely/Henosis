@@ -19,6 +19,7 @@ pub mod lint;
 pub mod modules;
 pub mod net;
 pub mod process;
+pub mod rt;
 pub mod semantic;
 pub mod stdlib_members;
 pub mod time;

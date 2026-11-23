@@ -112,6 +112,90 @@ pub fn time_string(unix_millis: i128, offset_minutes: i128) -> String {
     )
 }
 
+/// 原生后端（`henosis-rt`）与代码生成之间的稳定 ABI 编号。
+///
+/// 这些整数会写进生成的 C / LLVM 产物，改值等于破坏二进制兼容；
+/// 单位、格式化种类与字段名的唯一事实源都在本模块。
+pub const DURATION_UNIT_MS: i32 = 0;
+pub const DURATION_UNIT_SECOND: i32 = 1;
+pub const DURATION_UNIT_MINUTE: i32 = 2;
+pub const DURATION_UNIT_HOUR: i32 = 3;
+pub const DURATION_UNIT_DAY: i32 = 4;
+
+pub fn duration_unit_code(unit: &str) -> Option<i32> {
+    match unit {
+        "ms" => Some(DURATION_UNIT_MS),
+        "s" => Some(DURATION_UNIT_SECOND),
+        "m" => Some(DURATION_UNIT_MINUTE),
+        "h" => Some(DURATION_UNIT_HOUR),
+        "d" => Some(DURATION_UNIT_DAY),
+        _ => None,
+    }
+}
+
+pub fn duration_unit_name(code: i32) -> Option<&'static str> {
+    match code {
+        DURATION_UNIT_MS => Some("ms"),
+        DURATION_UNIT_SECOND => Some("s"),
+        DURATION_UNIT_MINUTE => Some("m"),
+        DURATION_UNIT_HOUR => Some("h"),
+        DURATION_UNIT_DAY => Some("d"),
+        _ => None,
+    }
+}
+
+/// `Time.duration(unit, amount)` 的毫秒数；未知单位返回 None。
+pub fn duration_millis(unit: &str, amount: i64) -> Option<i64> {
+    let factor = match unit {
+        "ms" => 1,
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    Some(amount * factor)
+}
+
+pub fn duration_millis_by_code(code: i32, amount: i64) -> Option<i64> {
+    duration_unit_name(code).and_then(|unit| duration_millis(unit, amount))
+}
+
+pub const FORMAT_ISO: i32 = 0;
+pub const FORMAT_DATE: i32 = 1;
+pub const FORMAT_TIME: i32 = 2;
+
+pub fn format_by_code(unix_millis: i64, offset_minutes: i64, kind: i32) -> Option<String> {
+    Some(match kind {
+        FORMAT_ISO => iso_string(unix_millis as i128, offset_minutes as i128),
+        FORMAT_DATE => date_string(unix_millis as i128, offset_minutes as i128),
+        FORMAT_TIME => time_string(unix_millis as i128, offset_minutes as i128),
+        _ => return None,
+    })
+}
+
+pub const PART_YEAR: i32 = 0;
+pub const PART_MONTH: i32 = 1;
+pub const PART_DAY: i32 = 2;
+pub const PART_HOUR: i32 = 3;
+pub const PART_MINUTE: i32 = 4;
+pub const PART_SECOND: i32 = 5;
+pub const PART_WEEKDAY: i32 = 6;
+
+pub fn part_by_code(unix_millis: i64, offset_minutes: i64, part: i32) -> Option<i64> {
+    let p = parts_of(unix_millis, offset_minutes);
+    Some(match part {
+        PART_YEAR => p.year,
+        PART_MONTH => p.month as i64,
+        PART_DAY => p.day as i64,
+        PART_HOUR => p.hour as i64,
+        PART_MINUTE => p.minute as i64,
+        PART_SECOND => p.second as i64,
+        PART_WEEKDAY => p.weekday as i64,
+        _ => return None,
+    })
+}
+
 pub fn now_millis() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     match SystemTime::now().duration_since(UNIX_EPOCH) {

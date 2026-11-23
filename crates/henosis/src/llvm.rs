@@ -41,6 +41,12 @@ pub struct Llvm<'a> {
     maps: HashSet<String>,
     /// 变量名 → 是共享单元（%hi_cell*）
     cells: HashSet<String>,
+    /// 变量名 → 是 DateTime 值（%hi_datetime）
+    datetime_vars: HashSet<String>,
+    /// 变量名 → 是 Duration 值（%hi_duration）
+    duration_vars: HashSet<String>,
+    /// 变量名 → 是 Result<DateTime, TimeError>
+    dt_result_vars: HashSet<String>,
     arrays: Vec<(String, Vec<String>)>,
     /// 当前函数的返回类型
     ret_ty: String,
@@ -99,6 +105,9 @@ pub fn compile(src: &str) -> Result<String, String> {
         str_lists: HashSet::new(),
         maps: HashSet::new(),
         cells: HashSet::new(),
+        datetime_vars: HashSet::new(),
+        duration_vars: HashSet::new(),
+        dt_result_vars: HashSet::new(),
         arrays: Vec::new(),
         ret_ty: "void".to_string(),
         classes: HashMap::new(),
@@ -376,6 +385,9 @@ impl<'a> Llvm<'a> {
         out.push_str("%hi_str_result = type { i32, i8*, i8* }\n");
         out.push_str("%hi_slist_result = type { i32, %hi_slist, i8* }\n");
         out.push_str("%hi_cell = type { i64 }\n");
+        out.push_str("%hi_datetime = type { i64, i64 }\n");
+        out.push_str("%hi_duration = type { i64 }\n");
+        out.push_str("%hi_dt_result = type { i32, %hi_datetime, i8* }\n");
         out.push_str("declare %hi_cell* @hi_cell_new(i64)\n");
         out.push_str("declare i64 @hi_cell_after(%hi_cell*, i64)\n");
         out.push_str("declare i64 @hi_cell_before(%hi_cell*, i64)\n");
@@ -483,6 +495,17 @@ impl<'a> Llvm<'a> {
         out.push_str("declare i64 @hi_math_abs_int(i64);\n");
         out.push_str("declare double @hi_math_abs_float(double);\n");
         out.push_str("declare i64 @hi_math_round_float(double);\n");
+        out.push_str("declare i64 @strlen(i8*);\n");
+        out.push_str("declare i32 @rt_time_parse(i8*, i64, i64*, i64*, i8*, i64);\n");
+        out.push_str("declare i32 @rt_time_now(i64, i64*, i64*);\n");
+        out.push_str("declare i64 @rt_time_format(i64, i64, i32, i8*, i64);\n");
+        out.push_str("declare i64 @rt_time_part(i64, i64, i32);\n");
+        out.push_str("declare i32 @rt_time_add(i64, i64, i64*);\n");
+        out.push_str("declare i32 @rt_time_until(i64, i64, i64*);\n");
+        out.push_str("declare i32 @rt_time_duration(i32, i64, i64*);\n");
+        out.push_str("declare void @hi_print_datetime_fields(i64, i64);\n");
+        out.push_str("declare void @hi_print_duration_fields(i64);\n");
+        out.push_str("declare void @hi_print_dt_result_fields(i32, i64, i64, i8*);\n");
         out.push_str("declare i8* @hi_fmt_begin();\n");
         out.push_str("declare void @hi_fmt_str(i8*, i8*);\n");
         out.push_str("declare void @hi_fmt_int(i8*, i64);\n");
@@ -762,6 +785,9 @@ impl<'a> Llvm<'a> {
                 | "Log.info"
                 | "Log.warn"
                 | "Log.error"
+                | "Time.parse"
+                | "Time.now"
+                | "Time.duration"
         ) {
             return Ok(None);
         }
@@ -773,6 +799,120 @@ impl<'a> Llvm<'a> {
             .collect();
         let first_expr = params.first().and_then(|p| p.children.first());
         match qualified {
+            "Time.parse" => {
+                let Some(expr) = first_expr else {
+                    return Err("Time.parse 需要字符串实参".into());
+                };
+                let (arg, arg_ty) = self.emit_expr(expr)?;
+                if arg_ty != "i8*" {
+                    return Err("LLVM 后端 Time.parse 需要字符串实参".into());
+                }
+                let len = self.fresh();
+                self.line(format!("{len} = call i64 @strlen(i8* {arg})"));
+                let millis = self.fresh();
+                self.line(format!("{millis} = alloca i64"));
+                self.line(format!("store i64 0, i64* {millis}"));
+                let offset = self.fresh();
+                self.line(format!("{offset} = alloca i64"));
+                self.line(format!("store i64 0, i64* {offset}"));
+                let err_buf = self.fresh();
+                self.line(format!("{err_buf} = alloca [256 x i8]"));
+                let err_ptr = self.fresh();
+                self.line(format!(
+                    "{err_ptr} = getelementptr inbounds [256 x i8], [256 x i8]* {err_buf}, i64 0, i64 0"
+                ));
+                self.line(format!("store i8 0, i8* {err_ptr}"));
+                let flag = self.fresh();
+                self.line(format!(
+                    "{flag} = call i32 @rt_time_parse(i8* {arg}, i64 {len}, i64* {millis}, i64* {offset}, i8* {err_ptr}, i64 256)"
+                ));
+                let loaded_millis = self.fresh();
+                self.line(format!("{loaded_millis} = load i64, i64* {millis}"));
+                let loaded_offset = self.fresh();
+                self.line(format!("{loaded_offset} = load i64, i64* {offset}"));
+                let failed = self.fresh();
+                self.line(format!("{failed} = icmp eq i32 {flag}, 0"));
+                let is_err = self.fresh();
+                self.line(format!("{is_err} = zext i1 {failed} to i32"));
+                let datetime = self.build_datetime(&loaded_millis, &loaded_offset);
+                let with_flag = self.fresh();
+                self.line(format!(
+                    "{with_flag} = insertvalue %hi_dt_result zeroinitializer, i32 {is_err}, 0"
+                ));
+                let with_value = self.fresh();
+                self.line(format!(
+                    "{with_value} = insertvalue %hi_dt_result {with_flag}, %hi_datetime {datetime}, 1"
+                ));
+                let complete = self.fresh();
+                self.line(format!(
+                    "{complete} = insertvalue %hi_dt_result {with_value}, i8* {err_ptr}, 2"
+                ));
+                Ok(Some((complete, "%hi_dt_result".to_string())))
+            }
+            "Time.now" => {
+                let offset_value = match first_expr {
+                    Some(expr) => {
+                        let (value, ty) = self.emit_expr(expr)?;
+                        if ty != "i64" {
+                            self.widen(&value, &ty, "i64")?
+                        } else {
+                            value
+                        }
+                    }
+                    None => "0".to_string(),
+                };
+                let millis = self.fresh();
+                self.line(format!("{millis} = alloca i64"));
+                self.line(format!("store i64 0, i64* {millis}"));
+                let offset = self.fresh();
+                self.line(format!("{offset} = alloca i64"));
+                self.line(format!("store i64 {offset_value}, i64* {offset}"));
+                let flag = self.fresh();
+                self.line(format!(
+                    "{flag} = call i32 @rt_time_now(i64 {offset_value}, i64* {millis}, i64* {offset})"
+                ));
+                let loaded_millis = self.fresh();
+                self.line(format!("{loaded_millis} = load i64, i64* {millis}"));
+                let loaded_offset = self.fresh();
+                self.line(format!("{loaded_offset} = load i64, i64* {offset}"));
+                let datetime = self.build_datetime(&loaded_millis, &loaded_offset);
+                Ok(Some((datetime, "%hi_datetime".to_string())))
+            }
+            "Time.duration" => {
+                let Some(unit_expr) = first_expr else {
+                    return Err("Time.duration 需要单位".into());
+                };
+                if unit_expr.kind != NodeKind::Literal {
+                    return Err("LLVM 后端的 Time.duration 单位必须是字符串字面量".into());
+                }
+                let unit_text = unit_expr.text.clone().unwrap_or_default();
+                let unit = unit_text.trim_start_matches('"').trim_end_matches('"');
+                let Some(code) = crate::time::duration_unit_code(unit) else {
+                    return Err("Time.duration 的单位只能是 ms/s/m/h/d".into());
+                };
+                let amount = match params.get(1).and_then(|p| p.children.first()) {
+                    Some(expr) => {
+                        let (value, ty) = self.emit_expr(expr)?;
+                        if ty != "i64" {
+                            self.widen(&value, &ty, "i64")?
+                        } else {
+                            value
+                        }
+                    }
+                    None => "0".to_string(),
+                };
+                let out = self.fresh();
+                self.line(format!("{out} = alloca i64"));
+                self.line(format!("store i64 0, i64* {out}"));
+                let flag = self.fresh();
+                self.line(format!(
+                    "{flag} = call i32 @rt_time_duration(i32 {code}, i64 {amount}, i64* {out})"
+                ));
+                let loaded = self.fresh();
+                self.line(format!("{loaded} = load i64, i64* {out}"));
+                let duration = self.build_duration(&loaded);
+                Ok(Some((duration, "%hi_duration".to_string())))
+            }
             "Integer.parse" => {
                 let Some(expr) = first_expr else {
                     return Err("Integer.parse 需要实参".into());
@@ -1200,6 +1340,211 @@ impl<'a> Llvm<'a> {
         }
     }
 
+    /// 从 `%hi_datetime` 值里取 (millis, offset)。
+    fn datetime_parts(&mut self, value: &str) -> (String, String) {
+        let holder = self.fresh();
+        self.line(format!("{holder} = alloca %hi_datetime"));
+        self.line(format!("store %hi_datetime {value}, %hi_datetime* {holder}"));
+        let millis_ptr = self.fresh();
+        self.line(format!(
+            "{millis_ptr} = getelementptr %hi_datetime, %hi_datetime* {holder}, i32 0, i32 0"
+        ));
+        let millis = self.fresh();
+        self.line(format!("{millis} = load i64, i64* {millis_ptr}"));
+        let offset_ptr = self.fresh();
+        self.line(format!(
+            "{offset_ptr} = getelementptr %hi_datetime, %hi_datetime* {holder}, i32 0, i32 1"
+        ));
+        let offset = self.fresh();
+        self.line(format!("{offset} = load i64, i64* {offset_ptr}"));
+        (millis, offset)
+    }
+
+    fn build_datetime(&mut self, millis: &str, offset: &str) -> String {
+        let first = self.fresh();
+        self.line(format!("{first} = insertvalue %hi_datetime undef, i64 {millis}, 0"));
+        let complete = self.fresh();
+        self.line(format!("{complete} = insertvalue %hi_datetime {first}, i64 {offset}, 1"));
+        complete
+    }
+
+    fn build_duration(&mut self, millis: &str) -> String {
+        let complete = self.fresh();
+        self.line(format!("{complete} = insertvalue %hi_duration undef, i64 {millis}, 0"));
+        complete
+    }
+
+    fn duration_millis(&mut self, value: &str) -> String {
+        let holder = self.fresh();
+        self.line(format!("{holder} = alloca %hi_duration"));
+        self.line(format!("store %hi_duration {value}, %hi_duration* {holder}"));
+        let ptr = self.fresh();
+        self.line(format!(
+            "{ptr} = getelementptr %hi_duration, %hi_duration* {holder}, i32 0, i32 0"
+        ));
+        let millis = self.fresh();
+        self.line(format!("{millis} = load i64, i64* {ptr}"));
+        millis
+    }
+
+    fn datetime_part(&mut self, millis: &str, offset: &str, part: i32) -> String {
+        let out = self.fresh();
+        self.line(format!(
+            "{out} = call i64 @rt_time_part(i64 {millis}, i64 {offset}, i32 {part})"
+        ));
+        out
+    }
+
+    fn emit_datetime_method(
+        &mut self,
+        receiver: &Node,
+        method: &str,
+        node: &Node,
+    ) -> Result<(String, String), String> {
+        let (value, _) = self.emit_expr(receiver)?;
+        let (millis, offset) = self.datetime_parts(&value);
+        let param = |index: usize| {
+            node.children
+                .iter()
+                .skip(1)
+                .filter(|c| c.kind == NodeKind::Param)
+                .filter_map(|p| p.children.first())
+                .nth(index)
+        };
+        match method {
+            "toIso" | "toDate" | "toTime" => {
+                let kind = match method {
+                    "toDate" => crate::time::FORMAT_DATE,
+                    "toTime" => crate::time::FORMAT_TIME,
+                    _ => crate::time::FORMAT_ISO,
+                };
+                let buffer = self.fresh();
+                self.line(format!("{buffer} = alloca [64 x i8]"));
+                let pointer = self.fresh();
+                self.line(format!(
+                    "{pointer} = getelementptr inbounds [64 x i8], [64 x i8]* {buffer}, i64 0, i64 0"
+                ));
+                let written = self.fresh();
+                self.line(format!(
+                    "{written} = call i64 @rt_time_format(i64 {millis}, i64 {offset}, i32 {kind}, i8* {pointer}, i64 64)"
+                ));
+                let _ = written;
+                Ok((pointer, "i8*".to_string()))
+            }
+            "year" => Ok((
+                self.datetime_part(&millis, &offset, crate::time::PART_YEAR),
+                "i64".to_string(),
+            )),
+            "month" => Ok((
+                self.datetime_part(&millis, &offset, crate::time::PART_MONTH),
+                "i64".to_string(),
+            )),
+            "day" => Ok((
+                self.datetime_part(&millis, &offset, crate::time::PART_DAY),
+                "i64".to_string(),
+            )),
+            "hour" => Ok((
+                self.datetime_part(&millis, &offset, crate::time::PART_HOUR),
+                "i64".to_string(),
+            )),
+            "minute" => Ok((
+                self.datetime_part(&millis, &offset, crate::time::PART_MINUTE),
+                "i64".to_string(),
+            )),
+            "second" => Ok((
+                self.datetime_part(&millis, &offset, crate::time::PART_SECOND),
+                "i64".to_string(),
+            )),
+            "weekday" => Ok((
+                self.datetime_part(&millis, &offset, crate::time::PART_WEEKDAY),
+                "i64".to_string(),
+            )),
+            "unixMillis" => Ok((millis, "i64".to_string())),
+            "add" => {
+                let Some(arg) = param(0) else {
+                    return Err("DateTime.add 需要 Duration".into());
+                };
+                let (delta_value, delta_ty) = self.emit_expr(arg)?;
+                if delta_ty != "%hi_duration" {
+                    return Err("DateTime.add 需要 Duration".into());
+                }
+                let delta = self.duration_millis(&delta_value);
+                let out = self.fresh();
+                self.line(format!("{out} = alloca i64"));
+                self.line(format!("store i64 0, i64* {out}"));
+                let flag = self.fresh();
+                self.line(format!(
+                    "{flag} = call i32 @rt_time_add(i64 {millis}, i64 {delta}, i64* {out})"
+                ));
+                let loaded = self.fresh();
+                self.line(format!("{loaded} = load i64, i64* {out}"));
+                Ok((self.build_datetime(&loaded, &offset), "%hi_datetime".to_string()))
+            }
+            "until" => {
+                let Some(arg) = param(0) else {
+                    return Err("DateTime.until 需要 DateTime".into());
+                };
+                let (other_value, other_ty) = self.emit_expr(arg)?;
+                if other_ty != "%hi_datetime" {
+                    return Err("DateTime.until 需要 DateTime".into());
+                }
+                let (other_millis, _other_offset) = self.datetime_parts(&other_value);
+                let out = self.fresh();
+                self.line(format!("{out} = alloca i64"));
+                self.line(format!("store i64 0, i64* {out}"));
+                let flag = self.fresh();
+                self.line(format!(
+                    "{flag} = call i32 @rt_time_until(i64 {millis}, i64 {other_millis}, i64* {out})"
+                ));
+                let loaded = self.fresh();
+                self.line(format!("{loaded} = load i64, i64* {out}"));
+                Ok((self.build_duration(&loaded), "%hi_duration".to_string()))
+            }
+            "inZone" => {
+                let Some(arg) = param(0) else {
+                    return Err("DateTime.inZone 需要分钟偏移".into());
+                };
+                let (zone_value, zone_ty) = self.emit_expr(arg)?;
+                let zone = if zone_ty != "i64" {
+                    self.widen(&zone_value, &zone_ty, "i64")?
+                } else {
+                    zone_value
+                };
+                Ok((self.build_datetime(&millis, &zone), "%hi_datetime".to_string()))
+            }
+            other => Err(format!("LLVM 后端不支持的 DateTime 方法 {other}")),
+        }
+    }
+
+    fn emit_duration_method(
+        &mut self,
+        receiver: &Node,
+        method: &str,
+    ) -> Result<(String, String), String> {
+        let (value, _) = self.emit_expr(receiver)?;
+        let millis = self.duration_millis(&value);
+        match method {
+            "toMillis" => Ok((millis, "i64".to_string())),
+            "toSeconds" => self.duration_divisor(millis, "1.000000e+03"),
+            "toMinutes" => self.duration_divisor(millis, "6.000000e+04"),
+            "toHours" => self.duration_divisor(millis, "3.600000e+06"),
+            "toDays" => self.duration_divisor(millis, "8.640000e+07"),
+            other => Err(format!("LLVM 后端不支持的 Duration 方法 {other}")),
+        }
+    }
+
+    fn duration_divisor(
+        &mut self,
+        millis: String,
+        divisor: &str,
+    ) -> Result<(String, String), String> {
+        let as_float = self.fresh();
+        self.line(format!("{as_float} = sitofp i64 {millis} to double"));
+        let out = self.fresh();
+        self.line(format!("{out} = fdiv double {as_float}, {divisor}"));
+        Ok((out, "double".to_string()))
+    }
+
     /// 为带出参的运行时调用分配 flag/value/error 三个槽。
     fn alloc_three(&mut self) -> (String, String, String) {
         let flag = self.fresh();
@@ -1327,7 +1672,13 @@ impl<'a> Llvm<'a> {
             }
             NodeKind::Name => {
                 let name = node.text.clone().unwrap_or_default();
-                if self.str_vars.contains(&name) {
+                if self.datetime_vars.contains(&name) {
+                    "%hi_datetime".to_string()
+                } else if self.duration_vars.contains(&name) {
+                    "%hi_duration".to_string()
+                } else if self.dt_result_vars.contains(&name) {
+                    "%hi_dt_result".to_string()
+                } else if self.str_vars.contains(&name) {
                     "i8*".to_string()
                 } else if self.float_vars.contains(&name) {
                     "double".to_string()
@@ -1376,6 +1727,9 @@ impl<'a> Llvm<'a> {
                         "Process.get" => return "%hi_opt_str".to_string(),
                         "Log.setLevel" => return "%hi_result".to_string(),
                         "Log.level" => return "i8*".to_string(),
+                        "Time.parse" => return "%hi_dt_result".to_string(),
+                        "Time.now" => return "%hi_datetime".to_string(),
+                        "Time.duration" => return "%hi_duration".to_string(),
                         "Log.debug" | "Log.info" | "Log.warn" | "Log.error" => {
                             return "i64".to_string()
                         }
@@ -1445,6 +1799,18 @@ impl<'a> Llvm<'a> {
                     ("%hi_ilist", "join") => "i8*".to_string(),
                     ("%hi_ilist", "sum") | ("%hi_ilist", "fold") => "i64".to_string(),
                     ("%hi_ilist", "length") => "i64".to_string(),
+                    ("%hi_datetime", "toIso") | ("%hi_datetime", "toDate")
+                    | ("%hi_datetime", "toTime") => "i8*".to_string(),
+                    ("%hi_datetime", "add") | ("%hi_datetime", "inZone") => {
+                        "%hi_datetime".to_string()
+                    }
+                    ("%hi_datetime", "until") => "%hi_duration".to_string(),
+                    ("%hi_datetime", _) => "i64".to_string(),
+                    ("%hi_duration", "toSeconds") | ("%hi_duration", "toMinutes")
+                    | ("%hi_duration", "toHours") | ("%hi_duration", "toDays") => {
+                        "double".to_string()
+                    }
+                    ("%hi_duration", _) => "i64".to_string(),
                     _ => "i64".to_string(),
                 }
             }
@@ -2000,6 +2366,18 @@ impl<'a> Llvm<'a> {
             self.record_vars.insert(name, ty);
             return Ok(());
         }
+        if ty == "%hi_datetime" || ty == "%hi_duration" || ty == "%hi_dt_result" {
+            let slot = format!("%{name}.slot");
+            self.line(format!("{slot} = alloca {ty}"));
+            self.line(format!("store {ty} {value}, {ty}* {slot}"));
+            self.slots.insert(name.clone(), slot);
+            match ty.as_str() {
+                "%hi_datetime" => self.datetime_vars.insert(name),
+                "%hi_duration" => self.duration_vars.insert(name),
+                _ => self.dt_result_vars.insert(name),
+            };
+            return Ok(());
+        }
         let slot = format!("%{name}.slot");
         self.line(format!("{slot} = alloca {ty}"));
         self.line(format!("store {ty} {value}, {ty}* {slot}"));
@@ -2147,6 +2525,7 @@ impl<'a> Llvm<'a> {
                     let compare_val = if ty == "%hi_result"
                         || ty == "%hi_str_result"
                         || ty == "%hi_slist_result"
+                        || ty == "%hi_dt_result"
                     {
                         let flag_ptr = self.fresh();
                         self.line(format!(
@@ -2216,6 +2595,15 @@ impl<'a> Llvm<'a> {
                     self.line(format!("store %hi_slist {loaded}, %hi_slist* {slot}"));
                     self.slots.insert(variable.clone(), slot);
                     self.str_lists.insert(variable);
+                } else if kind == "Ok" && ty == "%hi_dt_result" {
+                    let slot = format!("%{variable}.value.{}", self.counter);
+                    self.counter += 1;
+                    self.line(format!("{slot} = alloca %hi_datetime"));
+                    let loaded = self.fresh();
+                    self.line(format!("{loaded} = load %hi_datetime, %hi_datetime* {pointer}"));
+                    self.line(format!("store %hi_datetime {loaded}, %hi_datetime* {slot}"));
+                    self.slots.insert(variable.clone(), slot);
+                    self.datetime_vars.insert(variable);
                 } else if kind == "Ok" {
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
@@ -2495,7 +2883,13 @@ impl<'a> Llvm<'a> {
                 if let Some(record) = self.record_vars.get(&name).cloned() {
                     return Ok((slot, format!("%{record}*")));
                 }
-                let ty = if self.str_vars.contains(&name) {
+                let ty = if self.datetime_vars.contains(&name) {
+                    "%hi_datetime"
+                } else if self.duration_vars.contains(&name) {
+                    "%hi_duration"
+                } else if self.dt_result_vars.contains(&name) {
+                    "%hi_dt_result"
+                } else if self.str_vars.contains(&name) {
                     "i8*"
                 } else if self.float_vars.contains(&name) {
                     "double"
@@ -3514,6 +3908,25 @@ impl<'a> Llvm<'a> {
                 }
             }
         }
+        // DateTime / Duration 的实例方法（原生时间库）
+        if callee.kind == NodeKind::Member {
+            let method = callee
+                .text
+                .clone()
+                .unwrap_or_default()
+                .trim_start_matches("?.")
+                .trim_start_matches('.')
+                .to_string();
+            if let Some(receiver) = callee.children.first() {
+                let receiver_ty = self.expr_type_of(receiver);
+                if receiver_ty == "%hi_datetime" {
+                    return self.emit_datetime_method(receiver, &method, node);
+                }
+                if receiver_ty == "%hi_duration" {
+                    return self.emit_duration_method(receiver, &method);
+                }
+            }
+        }
         // Map 方法：keys / get（见 0023）
         if callee.kind == NodeKind::Member {
             let method = callee
@@ -4402,6 +4815,71 @@ impl<'a> Llvm<'a> {
                 }
             }
             for (value, ty) in &args {
+                if ty == "%hi_datetime" {
+                    let slot = self.fresh();
+                    self.line(format!("{slot} = alloca %hi_datetime"));
+                    self.line(format!("store %hi_datetime {value}, %hi_datetime* {slot}"));
+                    let millis_ptr = self.fresh();
+                    self.line(format!(
+                        "{millis_ptr} = getelementptr %hi_datetime, %hi_datetime* {slot}, i32 0, i32 0"
+                    ));
+                    let millis = self.fresh();
+                    self.line(format!("{millis} = load i64, i64* {millis_ptr}"));
+                    let offset_ptr = self.fresh();
+                    self.line(format!(
+                        "{offset_ptr} = getelementptr %hi_datetime, %hi_datetime* {slot}, i32 0, i32 1"
+                    ));
+                    let offset = self.fresh();
+                    self.line(format!("{offset} = load i64, i64* {offset_ptr}"));
+                    self.line(format!(
+                        "call void @hi_print_datetime_fields(i64 {millis}, i64 {offset})"
+                    ));
+                    continue;
+                }
+                if ty == "%hi_duration" {
+                    let millis = self.duration_millis(value);
+                    self.line(format!(
+                        "call void @hi_print_duration_fields(i64 {millis})"
+                    ));
+                    continue;
+                }
+                if ty == "%hi_dt_result" {
+                    let slot = self.fresh();
+                    self.line(format!("{slot} = alloca %hi_dt_result"));
+                    self.line(format!("store %hi_dt_result {value}, %hi_dt_result* {slot}"));
+                    let flag_ptr = self.fresh();
+                    self.line(format!(
+                        "{flag_ptr} = getelementptr %hi_dt_result, %hi_dt_result* {slot}, i32 0, i32 0"
+                    ));
+                    let flag = self.fresh();
+                    self.line(format!("{flag} = load i32, i32* {flag_ptr}"));
+                    let datetime_ptr = self.fresh();
+                    self.line(format!(
+                        "{datetime_ptr} = getelementptr %hi_dt_result, %hi_dt_result* {slot}, i32 0, i32 1"
+                    ));
+                    let millis_ptr = self.fresh();
+                    self.line(format!(
+                        "{millis_ptr} = getelementptr %hi_datetime, %hi_datetime* {datetime_ptr}, i32 0, i32 0"
+                    ));
+                    let millis = self.fresh();
+                    self.line(format!("{millis} = load i64, i64* {millis_ptr}"));
+                    let offset_ptr = self.fresh();
+                    self.line(format!(
+                        "{offset_ptr} = getelementptr %hi_datetime, %hi_datetime* {datetime_ptr}, i32 0, i32 1"
+                    ));
+                    let offset = self.fresh();
+                    self.line(format!("{offset} = load i64, i64* {offset_ptr}"));
+                    let error_ptr = self.fresh();
+                    self.line(format!(
+                        "{error_ptr} = getelementptr %hi_dt_result, %hi_dt_result* {slot}, i32 0, i32 2"
+                    ));
+                    let error = self.fresh();
+                    self.line(format!("{error} = load i8*, i8** {error_ptr}"));
+                    self.line(format!(
+                        "call void @hi_print_dt_result_fields(i32 {flag}, i64 {millis}, i64 {offset}, i8* {error})"
+                    ));
+                    continue;
+                }
                 if ty == "%hi_result" {
                     let slot = self.fresh();
                     self.line(format!("{slot} = alloca %hi_result"));

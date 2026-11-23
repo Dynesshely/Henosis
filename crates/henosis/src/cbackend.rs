@@ -43,6 +43,14 @@ pub struct Backend<'a> {
     maps: HashSet<String>,
     /// 变量名 → 是共享单元（hi_cell*）
     cells: HashSet<String>,
+    /// 变量名 → 是 DateTime 值
+    datetimes: HashSet<String>,
+    /// 变量名 → 是 Duration 值
+    durations: HashSet<String>,
+    /// 变量名 → 是 Result<DateTime, TimeError>
+    dt_results: HashSet<String>,
+    /// 是否用到原生时间库（决定是否生成 time prelude）
+    used_time: bool,
     /// lambda：名字 → (函数名, 形参数)
     lambdas: std::collections::HashMap<String, (String, usize)>,
     /// 已生成的 lambda 函数定义
@@ -89,6 +97,10 @@ pub fn compile(src: &str) -> Result<String, String> {
         str_lists: HashSet::new(),
         maps: HashSet::new(),
         cells: HashSet::new(),
+        datetimes: HashSet::new(),
+        durations: HashSet::new(),
+        dt_results: HashSet::new(),
+        used_time: false,
         lambdas: std::collections::HashMap::new(),
         lambda_defs: Vec::new(),
         arrays: Vec::new(),
@@ -100,6 +112,110 @@ pub fn compile(src: &str) -> Result<String, String> {
 }
 
 const RUNTIME: &str = include_str!("cbackend_runtime.c");
+
+/// 只有在程序用到 `Time` 时才拼进产物：里面的 helper 引用了 `rt_time_*`，
+/// 若常驻 `cbackend_runtime.c`，任何不用 Time 的程序也会被迫链接 henosis-rt。
+const TIME_PRELUDE: &str = r#"
+/* ---- 原生时间库（henosis-rt）---- */
+typedef long long hi_duration;
+typedef struct { hi_int unix_millis; hi_int offset_minutes; } hi_datetime;
+typedef struct { int is_err; hi_datetime value; const char *error; } hi_dt_result;
+
+extern int rt_time_parse(const unsigned char *s, size_t n, long long *out_millis, long long *out_offset, char *err, size_t err_cap);
+extern int rt_time_now(long long offset, long long *out_millis, long long *out_offset);
+extern long long rt_time_format(long long millis, long long offset, int kind, unsigned char *buf, size_t cap);
+extern long long rt_time_part(long long millis, long long offset, int part);
+extern int rt_time_add(long long millis, long long delta, long long *out);
+extern int rt_time_until(long long millis, long long other, long long *out);
+extern int rt_time_duration(int unit, long long amount, long long *out);
+
+static void hi_time_fail(const char *message) {
+    fprintf(stderr, "运行时错误: %s\n", message ? message : "未知错误");
+    exit(1);
+}
+
+static char hi_time_err_pool[4][256];
+static int hi_time_err_next = 0;
+static char *hi_time_err_slot(void) {
+    char *slot = hi_time_err_pool[hi_time_err_next % 4];
+    hi_time_err_next++;
+    slot[0] = '\0';
+    return slot;
+}
+
+static hi_dt_result hi_time_parse(const char *text) {
+    hi_dt_result result;
+    char *error = hi_time_err_slot();
+    result.is_err = !rt_time_parse((const unsigned char *)text, strlen(text),
+                                   &result.value.unix_millis, &result.value.offset_minutes,
+                                   error, 256);
+    if (result.is_err) {
+        result.value.unix_millis = 0;
+        result.value.offset_minutes = 0;
+    }
+    result.error = error;
+    return result;
+}
+
+static hi_datetime hi_time_now(hi_int offset_minutes) {
+    hi_datetime value;
+    value.unix_millis = 0;
+    value.offset_minutes = offset_minutes;
+    if (!rt_time_now(offset_minutes, &value.unix_millis, &value.offset_minutes)) {
+        hi_time_fail("Time.now 失败");
+    }
+    return value;
+}
+
+static hi_duration hi_time_duration(int unit, hi_int amount) {
+    hi_int millis = 0;
+    if (!rt_time_duration(unit, amount, &millis)) {
+        hi_time_fail("Time.duration 只接受 ms/s/m/h/d");
+    }
+    return millis;
+}
+
+static hi_datetime hi_time_add(hi_datetime value, hi_duration delta) {
+    hi_int millis = 0;
+    if (!rt_time_add(value.unix_millis, delta, &millis)) {
+        hi_time_fail("DateTime.add 溢出");
+    }
+    value.unix_millis = millis;
+    return value;
+}
+
+static hi_duration hi_time_until(hi_datetime a, hi_datetime b) {
+    hi_int delta = 0;
+    if (!rt_time_until(a.unix_millis, b.unix_millis, &delta)) {
+        hi_time_fail("DateTime.until 溢出");
+    }
+    return delta;
+}
+
+static hi_datetime hi_time_in_zone(hi_datetime value, hi_int offset_minutes) {
+    value.offset_minutes = offset_minutes;
+    return value;
+}
+
+static hi_int hi_time_part(hi_datetime value, int part) {
+    return (hi_int)rt_time_part(value.unix_millis, value.offset_minutes, part);
+}
+
+static const char *hi_time_format(hi_datetime value, int kind) {
+    static char pool[8][64];
+    static int next = 0;
+    char *slot = pool[next % 8];
+    next++;
+    if (rt_time_format(value.unix_millis, value.offset_minutes, kind, (unsigned char *)slot, sizeof(pool[0])) < 0) {
+        hi_time_fail("时间格式化失败");
+    }
+    return slot;
+}
+
+static const char *hi_time_iso(hi_datetime value) { return hi_time_format(value, 0); }
+static const char *hi_time_date(hi_datetime value) { return hi_time_format(value, 1); }
+static const char *hi_time_time(hi_datetime value) { return hi_time_format(value, 2); }
+"#;
 
 impl<'a> Backend<'a> {
     fn text(&self, index: usize) -> &'a str {
@@ -767,6 +883,10 @@ impl<'a> Backend<'a> {
         let mut out = String::new();
         out.push_str(RUNTIME);
         out.push('\n');
+        if self.used_time {
+            out.push_str(TIME_PRELUDE);
+            out.push('\n');
+        }
         for (name, items) in &self.arrays {
             // 元素是字符串字面量时用 const char*，否则是整数
             let is_str = items.iter().any(|v| v.trim_start().starts_with('"'));
@@ -915,6 +1035,21 @@ impl<'a> Backend<'a> {
             self.line(format!("{ty} {name} = {value};"));
             return Ok(());
         }
+        if ty == "hi_datetime" {
+            self.datetimes.insert(name.clone());
+            self.line(format!("hi_datetime {name} = {value};"));
+            return Ok(());
+        }
+        if ty == "hi_duration" {
+            self.durations.insert(name.clone());
+            self.line(format!("hi_duration {name} = {value};"));
+            return Ok(());
+        }
+        if ty == "hi_dt_result" {
+            self.dt_results.insert(name.clone());
+            self.line(format!("hi_dt_result {name} = {value};"));
+            return Ok(());
+        }
         if ty == "hi_map" {
             self.maps.insert(name.clone());
             self.line(format!("hi_map {name} = {value};"));
@@ -964,6 +1099,15 @@ impl<'a> Backend<'a> {
                 let name = node.text.clone().unwrap_or_default();
                 if self.variants.contains(&name) {
                     return "hi_int".to_string();
+                }
+                if self.datetimes.contains(&name) {
+                    return "hi_datetime".to_string();
+                }
+                if self.durations.contains(&name) {
+                    return "hi_duration".to_string();
+                }
+                if self.dt_results.contains(&name) {
+                    return "hi_dt_result".to_string();
                 }
                 if let Some(record) = self.record_vars.get(&name) {
                     return record.clone();
@@ -1129,6 +1273,9 @@ impl<'a> Backend<'a> {
                         "Process.get" => return "hi_opt_str".to_string(),
                         "Log.setLevel" => return "hi_result".to_string(),
                         "Log.level" => return "const char*".to_string(),
+                        "Time.parse" => return "hi_dt_result".to_string(),
+                        "Time.now" => return "hi_datetime".to_string(),
+                        "Time.duration" => return "hi_duration".to_string(),
                         "Log.debug" | "Log.info" | "Log.warn" | "Log.error" => {
                             return "hi_int".to_string()
                         }
@@ -1168,6 +1315,29 @@ impl<'a> Backend<'a> {
                             .trim_start_matches("?.")
                             .trim_start_matches('.')
                             .to_string();
+                        if let Some(receiver) = callee.children.first() {
+                            match self.expr_ctype(receiver).as_str() {
+                                "hi_datetime" => {
+                                    return match builtin.as_str() {
+                                        "toIso" | "toDate" | "toTime" => "const char*",
+                                        "add" | "inZone" => "hi_datetime",
+                                        "until" => "hi_duration",
+                                        _ => "hi_int",
+                                    }
+                                    .to_string();
+                                }
+                                "hi_duration" => {
+                                    return match builtin.as_str() {
+                                        "toSeconds" | "toMinutes" | "toHours" | "toDays" => {
+                                            "hi_float"
+                                        }
+                                        _ => "hi_int",
+                                    }
+                                    .to_string();
+                                }
+                                _ => {}
+                            }
+                        }
                         match builtin.as_str() {
                             "split" => return "hi_slist".to_string(),
                             "keys" => return "hi_slist".to_string(),
@@ -1315,13 +1485,19 @@ impl<'a> Backend<'a> {
         let value = self.emit_expr(subject)?;
         let holder = self.fresh();
         let subject_ty = self.expr_ctype(subject);
-        let ok_payload = result_payload_ctype(&self.fn_returns, subject);
+        let ok_payload = if subject_ty == "hi_dt_result" {
+            "hi_datetime".to_string()
+        } else {
+            result_payload_ctype(&self.fn_returns, subject)
+        };
         if subject_ty == "hi_result" {
             self.line(format!("hi_result {holder} = {value};"));
         } else if subject_ty == "hi_str_result" {
             self.line(format!("hi_str_result {holder} = {value};"));
         } else if subject_ty == "hi_slist_result" {
             self.line(format!("hi_slist_result {holder} = {value};"));
+        } else if subject_ty == "hi_dt_result" {
+            self.line(format!("hi_dt_result {holder} = {value};"));
         } else if subject_ty == "const char*" {
             self.declare_string(&holder);
             self.line(format!("const char* {holder} = {value};"));
@@ -1417,6 +1593,13 @@ impl<'a> Backend<'a> {
                             Ok(Some((
                                 format!("!{holder}.is_err"),
                                 Some(format!("hi_slist {binding} = {holder}.value;")),
+                            )))
+                        }
+                        "hi_datetime" => {
+                            self.datetimes.insert(binding.clone());
+                            Ok(Some((
+                                format!("!{holder}.is_err"),
+                                Some(format!("hi_datetime {binding} = {holder}.value;")),
                             )))
                         }
                         _ => {
@@ -2169,6 +2352,12 @@ impl<'a> Backend<'a> {
                     }
                 }
             }
+            if receiver_ty == "hi_datetime" {
+                return self.emit_datetime_method(&base, method, node);
+            }
+            if receiver_ty == "hi_duration" {
+                return self.emit_duration_method(&base, method, node);
+            }
             if receiver_ty == "hi_ilist" {
                 // Iter.repeat(v).take(n)：无限源唯一的用法，直接生成定长列表
                 if method == "take" {
@@ -2374,16 +2563,16 @@ impl<'a> Backend<'a> {
                             Segment::Expr(expr) => {
                                 let inner = parse_expression(&expr)?;
                                 let rendered = self.emit_expr(&inner)?;
-                                let printer = self.printer_for(&inner);
-                                code.push_str(&format!("{printer}({rendered}); "));
+                                let call = self.print_call(&inner, &rendered);
+                                code.push_str(&format!("{call}; "));
                             }
                         }
                     }
                     continue;
                 }
                 let rendered = self.emit_expr(value)?;
-                let printer = self.printer_for(value);
-                code.push_str(&format!("{printer}({rendered}); "));
+                let call = self.print_call(value, &rendered);
+                code.push_str(&format!("{call}; "));
             }
             if name == "print" {
                 code.push_str("hi_nl(); ");
@@ -2471,6 +2660,102 @@ impl<'a> Backend<'a> {
     }
 
 
+    /// 生成"打印这个值"的完整 C 调用。
+    ///
+    /// DateTime / Duration / Result<DateTime> 是结构体，必须拆字段传给运行时打印函数；
+    /// 其余类型沿用 `hi_print_<type>` 的单实参形式。
+    fn print_call(&self, node: &Node, rendered: &str) -> String {
+        match self.expr_ctype(node).as_str() {
+            "hi_datetime" => format!(
+                "hi_print_datetime_fields({rendered}.unix_millis, {rendered}.offset_minutes)"
+            ),
+            "hi_duration" => format!("hi_print_duration_fields({rendered})"),
+            "hi_dt_result" => format!(
+                "hi_print_dt_result_fields({rendered}.is_err, {rendered}.value.unix_millis, {rendered}.value.offset_minutes, {rendered}.error)"
+            ),
+            _ => format!("{}({rendered})", self.printer_for(node)),
+        }
+    }
+
+    /// DateTime 的实例方法：接收者必须是已绑定的变量（结果结构体不便在 C 表达式里传递）。
+    fn emit_datetime_method(
+        &mut self,
+        base: &str,
+        method: &str,
+        node: &Node,
+    ) -> Result<String, String> {
+        if base.is_empty() {
+            return Err(format!(
+                "C 后端暂不支持链式调用的内层方法 .{method}（DateTime 需要先绑定到变量）"
+            ));
+        }
+        self.used_time = true;
+        let args = self.method_args(node)?;
+        let first = || {
+            args.first().cloned().ok_or_else(|| {
+                format!("DateTime.{method} 需要实参")
+            })
+        };
+        match method {
+            "toIso" => Ok(format!("hi_time_iso({base})")),
+            "toDate" => Ok(format!("hi_time_date({base})")),
+            "toTime" => Ok(format!("hi_time_time({base})")),
+            "year" => Ok(format!("hi_time_part({base}, {})", crate::time::PART_YEAR)),
+            "month" => Ok(format!("hi_time_part({base}, {})", crate::time::PART_MONTH)),
+            "day" => Ok(format!("hi_time_part({base}, {})", crate::time::PART_DAY)),
+            "hour" => Ok(format!("hi_time_part({base}, {})", crate::time::PART_HOUR)),
+            "minute" => Ok(format!("hi_time_part({base}, {})", crate::time::PART_MINUTE)),
+            "second" => Ok(format!("hi_time_part({base}, {})", crate::time::PART_SECOND)),
+            "weekday" => Ok(format!(
+                "hi_time_part({base}, {})",
+                crate::time::PART_WEEKDAY
+            )),
+            "unixMillis" => Ok(format!("{base}.unix_millis")),
+            "add" => Ok(format!("hi_time_add({base}, {})", first()?)),
+            "until" => Ok(format!("hi_time_until({base}, {})", first()?)),
+            "inZone" => Ok(format!("hi_time_in_zone({base}, {})", first()?)),
+            other => Err(format!("C 后端不支持的 DateTime 方法 {other}")),
+        }
+    }
+
+    /// Duration 的实例方法：Duration 在 C 侧就是毫秒整数。
+    fn emit_duration_method(
+        &mut self,
+        base: &str,
+        method: &str,
+        _node: &Node,
+    ) -> Result<String, String> {
+        if base.is_empty() {
+            return Err(format!(
+                "C 后端暂不支持链式调用的内层方法 .{method}（Duration 需要先绑定到变量）"
+            ));
+        }
+        match method {
+            "toMillis" => Ok(base.to_string()),
+            "toSeconds" => Ok(format!("((hi_float)({base}) / 1000.0)")),
+            "toMinutes" => Ok(format!("((hi_float)({base}) / 60000.0)")),
+            "toHours" => Ok(format!("((hi_float)({base}) / 3600000.0)")),
+            "toDays" => Ok(format!("((hi_float)({base}) / 86400000.0)")),
+            other => Err(format!("C 后端不支持的 Duration 方法 {other}")),
+        }
+    }
+
+    fn method_args(&mut self, node: &Node) -> Result<Vec<String>, String> {
+        let mut args = Vec::new();
+        for param in node
+            .children
+            .iter()
+            .skip(1)
+            .filter(|c| c.kind == NodeKind::Param)
+        {
+            match param.children.first() {
+                Some(expr) => args.push(self.emit_expr(expr)?),
+                None => args.push("0".to_string()),
+            }
+        }
+        Ok(args)
+    }
+
     /// 返回打印表达式所需的 C 函数名。
     fn printer_for(&self, node: &Node) -> String {
         let ty = self.expr_ctype(node);
@@ -2534,6 +2819,9 @@ impl<'a> Backend<'a> {
                 | "Log.info"
                 | "Log.warn"
                 | "Log.error"
+                | "Time.parse"
+                | "Time.now"
+                | "Time.duration"
         ) {
             return Ok(None);
         }
@@ -2689,6 +2977,52 @@ impl<'a> Backend<'a> {
                 let level = qualified.trim_start_matches("Log.");
                 let rendered = self.emit_log_write(level, node)?;
                 Ok(Some(rendered))
+            }
+            "Time.parse" => {
+                let Some(expr) = first_expr else {
+                    return Err("Time.parse 需要字符串实参".into());
+                };
+                if self.expr_ctype(expr) != "const char*" {
+                    return Err("Time.parse 需要字符串实参".into());
+                }
+                let arg = self.emit_expr(expr)?;
+                self.used_time = true;
+                Ok(Some(format!("hi_time_parse({arg})")))
+            }
+            "Time.now" => {
+                let offset = match first_expr {
+                    Some(expr) => self.emit_expr(expr)?,
+                    None => "0".to_string(),
+                };
+                self.used_time = true;
+                Ok(Some(format!("hi_time_now({offset})")))
+            }
+            "Time.duration" => {
+                let Some(unit_expr) = first_expr else {
+                    return Err("Time.duration 需要单位".into());
+                };
+                if unit_expr.kind != NodeKind::Literal {
+                    return Err("C 后端的 Time.duration 单位必须是字符串字面量".into());
+                }
+                let unit_text = unit_expr.text.clone().unwrap_or_default();
+                let unit = unit_text.trim_start_matches('"').trim_end_matches('"');
+                let Some(code) = crate::time::duration_unit_code(unit) else {
+                    return Err("Time.duration 的单位只能是 ms/s/m/h/d".into());
+                };
+                let amount = match params.get(1).and_then(|p| p.children.first()) {
+                    Some(expr) => {
+                        let ty = self.expr_ctype(expr);
+                        let value = self.emit_expr(expr)?;
+                        if ty == "hi_float" {
+                            format!("(hi_int)({value})")
+                        } else {
+                            value
+                        }
+                    }
+                    None => "0".to_string(),
+                };
+                self.used_time = true;
+                Ok(Some(format!("hi_time_duration({code}, {amount})")))
             }
             _ => Ok(None),
         }

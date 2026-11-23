@@ -76,15 +76,29 @@ fn llvm_output_matches_interpreter() {
             mismatched.push(format!("{stem}: clang 编译 IR 失败\n{}", String::from_utf8_lossy(&object.stderr)));
             continue;
         }
-        let link = Command::new(compiler_name())
-            .arg("-O2")
+        // 用到 Time 的产物还需要链接内嵌的 henosis-rt；没有可用库时跳过该用例并说明原因。
+        let native = if ir.contains("@rt_time_") {
+            match henosis::rt::link_support(&compiler_name()) {
+                Ok(lib) => Some(lib),
+                Err(message) => {
+                    eprintln!("跳过 {stem}: {message}");
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let mut link = Command::new(compiler_name());
+        link.arg("-O2")
             .arg("-o")
             .arg(&exe_path)
             .arg(&obj_path)
             .arg(runtime_path())
-            .arg("-lm")
-            .output()
-            .unwrap();
+            .arg("-lm");
+        if let Some(native) = &native {
+            link.args(&native.args);
+        }
+        let link = link.output().unwrap();
         if !link.status.success() {
             mismatched.push(format!("{stem}: 链接失败\n{}", String::from_utf8_lossy(&link.stderr)));
             continue;
@@ -104,7 +118,7 @@ fn llvm_output_matches_interpreter() {
 /// 覆盖率基线：LLVM 后端能编译的用例数不得下降。
 #[test]
 fn llvm_coverage_baseline() {
-    const BASELINE: usize = 24;
+    const BASELINE: usize = 25;
     let dir = runnable_dir();
     let mut supported = 0;
     for entry in fs::read_dir(&dir).expect("缺少 examples/runnable").flatten() {

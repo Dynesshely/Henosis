@@ -466,6 +466,14 @@ fn run_build(args: &[String]) -> ExitCode {
                 "cc".to_string()
             }
         });
+        // 用到 Time 时把内嵌的 henosis-rt 解到临时目录，链接后随 NativeLib 的 Drop 清理。
+        let native = match native_rt_for(&compiler, ir.contains("@rt_time_")) {
+            Ok(value) => value,
+            Err(message) => {
+                eprintln!("{message}");
+                return ExitCode::from(1);
+            }
+        };
         let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cbackend_runtime.c");
         // 先编成目标文件，再与运行时一起链接（避免 -x c 作用到 .ll 上）
         let object_path = format!("{llvm_path}.o");
@@ -487,14 +495,17 @@ fn run_build(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         }
-        let output = std::process::Command::new(&compiler)
-            .arg(format!("-O{opt_level}"))
+        let mut link = std::process::Command::new(&compiler);
+        link.arg(format!("-O{opt_level}"))
             .arg("-o")
             .arg(&exe_path)
             .arg(&object_path)
             .arg(&runtime)
-            .arg("-lm")
-            .output();
+            .arg("-lm");
+        if let Some(native) = &native {
+            link.args(&native.args);
+        }
+        let output = link.output();
         match output {
             Ok(result) if result.status.success() => {
                 println!("已生成 {exe_path}（LLVM IR {llvm_path}）");
@@ -545,11 +556,21 @@ fn run_build(args: &[String]) -> ExitCode {
             "cc".to_string()
         }
     });
+    let native = match native_rt_for(&compiler, c_code.contains("rt_time_")) {
+        Ok(value) => value,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(1);
+        }
+    };
     let mut command = std::process::Command::new(&compiler);
     if cfg!(windows) && compiler == "cl" {
         command.args(["/nologo", "/Fe:", &exe_path, &c_path]);
     } else {
         command.args([format!("-O{opt_level}").as_str(), "-o", &exe_path, &c_path]);
+    }
+    if let Some(native) = &native {
+        command.args(&native.args);
     }
     let output = match command.output() {
         Ok(output) => output,
@@ -565,6 +586,17 @@ fn run_build(args: &[String]) -> ExitCode {
     }
     println!("已生成 {exe_path}（C 源码 {c_path}）");
     ExitCode::SUCCESS
+}
+
+/// 用到原生时间库时准备内嵌静态库；ABI 不匹配或没有内嵌库时返回明确错误。
+fn native_rt_for(
+    compiler: &str,
+    needed: bool,
+) -> Result<Option<henosis::rt::NativeLib>, String> {
+    if !needed {
+        return Ok(None);
+    }
+    henosis::rt::link_support(compiler).map(Some)
 }
 
 fn run_test(args: &[String]) -> ExitCode {

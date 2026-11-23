@@ -302,6 +302,38 @@ void hi_print_result_fields(int is_err, hi_int value, const char *error) {
     hi_print_result(result);
 }
 
+/* ---- DateTime / Duration 的打印 ----
+ * 与解释器 Value::Display 逐字节一致：
+ *   DateTime { unixMillis: 1, offsetMinutes: 2 }
+ *   Duration { millis: 3 }
+ *   Ok(DateTime { ... }) / Err(message)
+ * 两个后端都传拆开的字段，避免结构体按值传参的 ABI 差异。 */
+void hi_print_datetime_fields(hi_int unix_millis, hi_int offset_minutes) {
+    hi_print_str("DateTime { unixMillis: ");
+    hi_print_int(unix_millis);
+    hi_print_str(", offsetMinutes: ");
+    hi_print_int(offset_minutes);
+    hi_print_str(" }");
+}
+
+void hi_print_duration_fields(hi_int millis) {
+    hi_print_str("Duration { millis: ");
+    hi_print_int(millis);
+    hi_print_str(" }");
+}
+
+void hi_print_dt_result_fields(int is_err, hi_int unix_millis, hi_int offset_minutes, const char *error) {
+    if (is_err) {
+        hi_print_str("Err(");
+        hi_print_str(error ? error : "null");
+        hi_print_str(")");
+    } else {
+        hi_print_str("Ok(");
+        hi_print_datetime_fields(unix_millis, offset_minutes);
+        hi_print_str(")");
+    }
+}
+
 /* ---- 列表与字符串的内建方法（供两个后端共用） ----
  * 结构体按值传参会踩平台 ABI，这里统一用 (len, items) 标量形式。 */
 
