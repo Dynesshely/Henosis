@@ -1013,11 +1013,24 @@ impl<'a> Backend<'a> {
                     return "hi_int".to_string();
                 }
                 if text == "??" {
-                    return node
+                    let left = node
                         .children
                         .first()
                         .map(|c| self.expr_ctype(c))
                         .unwrap_or_else(|| "hi_int".to_string());
+                    if left == "hi_opt_int" {
+                        let right = node
+                            .children
+                            .get(1)
+                            .map(|c| self.expr_ctype(c))
+                            .unwrap_or_else(|| "hi_int".to_string());
+                        return if right == "hi_float" {
+                            "hi_float".to_string()
+                        } else {
+                            "hi_int".to_string()
+                        };
+                    }
+                    return left;
                 }
                 if text == "+" {
                     let left = self.expr_ctype(&node.children[0]);
@@ -1093,6 +1106,36 @@ impl<'a> Backend<'a> {
                 "hi_int".to_string()
             }
             NodeKind::Call => {
+                if let Some(qualified) = call_qualified(node) {
+                    match qualified.as_str() {
+                        "Integer.parse" => return "hi_result".to_string(),
+                        "Integer.tryParse" => return "hi_opt_int".to_string(),
+                        "Math.abs" => {
+                            let arg = node
+                                .children
+                                .iter()
+                                .skip(1)
+                                .filter(|c| c.kind == NodeKind::Param)
+                                .filter_map(|p| p.children.first())
+                                .next();
+                            if let Some(arg) = arg {
+                                return self.expr_ctype(arg);
+                            }
+                        }
+                        "Math.round" => return "hi_int".to_string(),
+                        "Math.max" | "Math.min" => {
+                            let float = node
+                                .children
+                                .iter()
+                                .skip(1)
+                                .filter(|c| c.kind == NodeKind::Param)
+                                .filter_map(|p| p.children.first())
+                                .any(|e| self.expr_ctype(e) == "hi_float");
+                            return if float { "hi_float" } else { "hi_int" }.to_string();
+                        }
+                        _ => {}
+                    }
+                }
                 // 方法调用：按 (类名, 方法名) 查返回类型
                 if let Some(callee) = node.children.first() {
                     if callee.kind == NodeKind::Member {
@@ -1857,6 +1900,20 @@ impl<'a> Backend<'a> {
                     }
                 }
             }
+            // Integer.tryParse(...) ?? d：失败（null）时取右值
+            if self.expr_ctype(left_node) == "hi_opt_int" {
+                let option = self.emit_expr(left_node)?;
+                let fallback = self.emit_expr(right_node)?;
+                let holder = self.fresh();
+                if self.expr_ctype(right_node) == "hi_float" {
+                    return Ok(format!(
+                        "({{ hi_opt_int {holder} = {option}; {holder}.has ? (hi_float){holder}.value : (hi_float)({fallback}); }})"
+                    ));
+                }
+                return Ok(format!(
+                    "({{ hi_opt_int {holder} = {option}; {holder}.has ? {holder}.value : (hi_int)({fallback}); }})"
+                ));
+            }
             // 其余情况：非空值直接取左
             return self.emit_expr(left_node);
         }
@@ -2195,8 +2252,11 @@ impl<'a> Backend<'a> {
                 return Ok(rendered);
             }
             let Some(class) = self.class_vars.get(&base).cloned() else {
-                // 不是类实例：按 Type.member 交给静态方法处理
+                // 不是类实例：按 Type.member 交给内建静态方法处理
                 let qualified = format!("{base}.{method}");
+                if let Some(rendered) = self.emit_static_method(&qualified, node)? {
+                    return Ok(rendered);
+                }
                 let mut args = Vec::new();
                 for param in node.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
                     match param.children.first() {
@@ -2206,9 +2266,6 @@ impl<'a> Backend<'a> {
                 }
                 if self.fns.contains(&qualified) {
                     return Ok(format!("{qualified}({})", args.join(", ")));
-                }
-                if let Some(rendered) = static_method_call(&qualified, &args) {
-                    return Ok(rendered);
                 }
                 // 链式调用的内层（如 a.b().c()）走不到类型分派，给出可操作的提示
                 if receiver.kind != NodeKind::Name {
@@ -2374,9 +2431,108 @@ impl<'a> Backend<'a> {
             "hi_slist" => "hi_print_slist",
             "hi_map" => "hi_print_map",
             "hi_result" => "hi_print_result",
+            "hi_opt_int" => "hi_print_opt_int",
             _ => "hi_print_int",
         }
         .to_string()
+    }
+
+    /// 内建静态方法（Integer / Math 的纯函数）。None 表示不是内建。
+    fn emit_static_method(
+        &mut self,
+        qualified: &str,
+        node: &Node,
+    ) -> Result<Option<String>, String> {
+        if !matches!(
+            qualified,
+            "Integer.parse"
+                | "Integer.tryParse"
+                | "Math.abs"
+                | "Math.round"
+                | "Math.max"
+                | "Math.min"
+        ) {
+            return Ok(None);
+        }
+        let params: Vec<&Node> = node
+            .children
+            .iter()
+            .skip(1)
+            .filter(|c| c.kind == NodeKind::Param)
+            .collect();
+        let first_expr = params.first().and_then(|p| p.children.first());
+        match qualified {
+            "Integer.parse" | "Integer.tryParse" => {
+                let Some(expr) = first_expr else {
+                    return Err(format!("{qualified} 需要实参"));
+                };
+                let arg = self.emit_expr(expr)?;
+                let call = if qualified == "Integer.parse" {
+                    format!("hi_parse_int_result({arg})")
+                } else {
+                    format!("hi_parse_int_opt({arg})")
+                };
+                Ok(Some(call))
+            }
+            "Math.abs" => {
+                let Some(expr) = first_expr else {
+                    return Err("Math.abs 需要数值".into());
+                };
+                let ty = self.expr_ctype(expr);
+                let arg = self.emit_expr(expr)?;
+                match ty.as_str() {
+                    "hi_int" => Ok(Some(format!("hi_math_abs_int({arg})"))),
+                    "hi_float" => Ok(Some(format!("hi_math_abs_float({arg})"))),
+                    _ => Err("C 后端 Math.abs 需要数值".into()),
+                }
+            }
+            "Math.round" => {
+                let Some(expr) = first_expr else {
+                    return Err("Math.round 需要数值".into());
+                };
+                let ty = self.expr_ctype(expr);
+                let arg = self.emit_expr(expr)?;
+                match ty.as_str() {
+                    "hi_int" => Ok(Some(format!("(hi_int)({arg})"))),
+                    "hi_float" => Ok(Some(format!("hi_math_round_float({arg})"))),
+                    _ => Err("C 后端 Math.round 需要数值".into()),
+                }
+            }
+            "Math.max" | "Math.min" => {
+                let nodes: Vec<&Node> = params
+                    .iter()
+                    .filter_map(|p| p.children.first())
+                    .collect();
+                if nodes.is_empty() {
+                    return Err("Math.max/min 需要数值".into());
+                }
+                let mut float = false;
+                for expr in &nodes {
+                    match self.expr_ctype(expr).as_str() {
+                        "hi_int" => {}
+                        "hi_float" => float = true,
+                        _ => return Err("C 后端 Math.max/min 需要数值".into()),
+                    }
+                }
+                let mut values = Vec::new();
+                for expr in &nodes {
+                    values.push(self.emit_expr(expr)?);
+                }
+                let common = if float { "hi_float" } else { "hi_int" };
+                let compare = if qualified == "Math.max" { ">=" } else { "<=" };
+                let acc = self.fresh();
+                let mut code = format!("({{ {common} {acc} = ({common})({}); ", values[0]);
+                for value in &values[1..] {
+                    let next = self.fresh();
+                    code.push_str(&format!(
+                        "{common} {next} = ({common})({value}); {acc} = ({acc} {compare} {next} ? {acc} : {next}); "
+                    ));
+                }
+                code.push_str(&format!("{acc}; }})"));
+                Ok(Some(code))
+            }
+            _ => Ok(None),
+        }
     }
 }
 
@@ -2461,15 +2617,24 @@ fn split_interpolation(body: &str) -> Vec<Segment> {
     out
 }
 
-/// C 字符串字面量转义。
-/// 标准库静态方法的内建展开。返回 None 表示不认识的静态方法。
-fn static_method_call(qualified: &str, args: &[String]) -> Option<String> {
-    let first = args.first().map(|s| s.as_str()).unwrap_or("");
-    Some(match qualified {
-        "Integer.parse" => format!("hi_parse_int({first})"),
-        "Integer.tryParse" => format!("hi_parse_int({first})"),
-        _ => return None,
-    })
+/// 若 node 是 `Type.member(...)` 调用，返回 "Type.member"。
+fn call_qualified(node: &Node) -> Option<String> {
+    let callee = node.children.first()?;
+    if callee.kind != NodeKind::Member {
+        return None;
+    }
+    let receiver = callee.children.first()?;
+    if receiver.kind != NodeKind::Name {
+        return None;
+    }
+    let base = receiver.text.clone()?;
+    let method = callee
+        .text
+        .clone()?
+        .trim_start_matches("?.")
+        .trim_start_matches('.')
+        .to_string();
+    Some(format!("{base}.{method}"))
 }
 
 /// 语句是否是后置 `when`：`stmt when cond`。
