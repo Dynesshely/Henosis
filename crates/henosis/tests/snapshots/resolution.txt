@@ -59,5 +59,6 @@
 26-maps-null.henosis 6 6
 27-metaprogramming.henosis 6 6
 28-macros.henosis 10 10
+29-cells.henosis 7 7
 main.henosis 0 4
 math.henosis 4 0

@@ -38,6 +38,8 @@ pub struct Llvm<'a> {
     str_lists: HashSet<String>,
     /// 变量名 → 是字符串键映射
     maps: HashSet<String>,
+    /// 变量名 → 是共享单元（%hi_cell*）
+    cells: HashSet<String>,
     arrays: Vec<(String, Vec<String>)>,
     /// 当前函数的返回类型
     ret_ty: String,
@@ -95,6 +97,7 @@ pub fn compile(src: &str) -> Result<String, String> {
         lists: HashSet::new(),
         str_lists: HashSet::new(),
         maps: HashSet::new(),
+        cells: HashSet::new(),
         arrays: Vec::new(),
         ret_ty: "void".to_string(),
         classes: HashMap::new(),
@@ -368,6 +371,11 @@ impl<'a> Llvm<'a> {
         out.push_str("%hi_ilist = type { i64, i64* }\n");
         out.push_str("%hi_slist = type { i64, i8** }\n");
         out.push_str("%hi_map = type { i64, i8**, i64* }\n");
+        out.push_str("%hi_cell = type { i64 }\n");
+        out.push_str("declare %hi_cell* @hi_cell_new(i64)\n");
+        out.push_str("declare i64 @hi_cell_after(%hi_cell*, i64)\n");
+        out.push_str("declare i64 @hi_cell_before(%hi_cell*, i64)\n");
+        out.push_str("declare i64 @hi_cell_jump(%hi_cell*, i64)\n");
         out.push_str("declare void @hi_print_map_fields(i64, i8**, i64*)\n");
         out.push_str("declare i8** @hi_map_keys_ptr(i64, i8**)\n");
         out.push_str("declare i64 @hi_map_try_get_ptr(i64, i8**, i64*, i8*, i64*)\n");
@@ -421,6 +429,7 @@ impl<'a> Llvm<'a> {
         let _ = &self.variants;
         out.push('\n');
         out.push_str("declare void @hi_print_int(i64);\n");
+        out.push_str("declare void @hi_print_bool(i32);\n");
         out.push_str("declare void @hi_print_float(double);\n");
         out.push_str("declare void @hi_print_str(i8*);\n");
         out.push_str("declare void @hi_nl();\n");
@@ -706,6 +715,20 @@ impl<'a> Llvm<'a> {
                     "%hi_slist".to_string()
                 } else if self.maps.contains(&name) {
                     "%hi_map".to_string()
+                } else if self.cells.contains(&name) {
+                    "%hi_cell*".to_string()
+                } else {
+                    "i64".to_string()
+                }
+            }
+            NodeKind::Binary => {
+                let op = node.text.clone().unwrap_or_default();
+                if matches!(
+                    op.as_str(),
+                    "==" | "!=" | "<" | "<=" | ">" | ">=" | "and" | "or" | "xor" | "is"
+                        | "is not"
+                ) {
+                    "i32".to_string()
                 } else {
                     "i64".to_string()
                 }
@@ -715,6 +738,11 @@ impl<'a> Llvm<'a> {
                 let Some(callee) = node.children.first() else {
                     return "i64".to_string();
                 };
+                if callee.kind == NodeKind::Name
+                    && callee.text.as_deref() == Some("Cell")
+                {
+                    return "%hi_cell*".to_string();
+                }
                 if callee.kind != NodeKind::Member {
                     return "i64".to_string();
                 }
@@ -1261,6 +1289,14 @@ impl<'a> Llvm<'a> {
             self.class_vars.insert(name.clone(), class_name);
             return Ok(());
         }
+        if ty == "%hi_cell*" {
+            let slot = format!("%{name}.slot");
+            self.line(format!("{slot} = alloca %hi_cell*"));
+            self.line(format!("store %hi_cell* {value}, %hi_cell** {slot}"));
+            self.slots.insert(name.clone(), slot);
+            self.cells.insert(name);
+            return Ok(());
+        }
         if ty == "%hi_map" {
             let slot = format!("%{name}.slot");
             self.line(format!("{slot} = alloca %hi_map"));
@@ -1775,6 +1811,8 @@ impl<'a> Llvm<'a> {
                     "%hi_slist"
                 } else if self.maps.contains(&name) {
                     "%hi_map"
+                } else if self.cells.contains(&name) {
+                    "%hi_cell*"
                 } else {
                     "i64"
                 };
@@ -2076,6 +2114,26 @@ impl<'a> Llvm<'a> {
             .children
             .first()
             .ok_or_else(|| "成员访问缺少接收者".to_string())?;
+        // 共享单元：.value = getelementptr %hi_cell + load
+        if field == "value" && inner.kind == NodeKind::Name {
+            let base = inner.text.clone().unwrap_or_default();
+            if self.cells.contains(&base) {
+                let slot = self
+                    .slots
+                    .get(&base)
+                    .cloned()
+                    .ok_or_else(|| format!("LLVM 后端未知变量 {base}"))?;
+                let cell = self.fresh();
+                self.line(format!("{cell} = load %hi_cell*, %hi_cell** {slot}"));
+                let pointer = self.fresh();
+                self.line(format!(
+                    "{pointer} = getelementptr %hi_cell, %hi_cell* {cell}, i32 0, i32 0"
+                ));
+                let value = self.fresh();
+                self.line(format!("{value} = load i64, i64* {pointer}"));
+                return Ok((value, "i64".to_string()));
+            }
+        }
         if field == "length" && inner.kind == NodeKind::Name {
             let base = inner.text.clone().unwrap_or_default();
             if self.maps.contains(&base) {
@@ -2385,6 +2443,18 @@ impl<'a> Llvm<'a> {
             }
             return Ok((as_int, "i32".to_string()));
         }
+        // 逻辑异或：先按真值转 i1，再 xor，最后扩展成布尔 i32（与 == / and / or 同类）
+        if op == "xor" {
+            let left_bool = self.as_i1(&left, &left_t);
+            let right_bool = self.as_i1(&right, &right_t);
+            let difference = self.fresh();
+            self.line(format!(
+                "{difference} = xor i1 {left_bool}, {right_bool}"
+            ));
+            let as_int = self.fresh();
+            self.line(format!("{as_int} = zext i1 {difference} to i32"));
+            return Ok((as_int, "i32".to_string()));
+        }
         let ty = if left_t == "double" || right_t == "double" {
             "double".to_string()
         } else {
@@ -2583,6 +2653,107 @@ impl<'a> Llvm<'a> {
             .children
             .first()
             .ok_or_else(|| "调用缺少被调者".to_string())?;
+        // 共享单元（Cell）：构造与方法分派。advance 的 .after/.before 是 DotName，
+        // 必须在通用实参求值之前处理。
+        if callee.kind == NodeKind::Name && callee.text.as_deref() == Some("Cell") {
+            let value = match node
+                .children
+                .iter()
+                .skip(1)
+                .find(|c| c.kind == NodeKind::Param)
+                .and_then(|p| p.children.first())
+            {
+                Some(expr) => {
+                    let (rendered, ty) = self.emit_expr(expr)?;
+                    if ty != "i64" {
+                        self.widen(&rendered, &ty, "i64")?
+                    } else {
+                        rendered
+                    }
+                }
+                None => "0".to_string(),
+            };
+            let out = self.fresh();
+            self.line(format!("{out} = call %hi_cell* @hi_cell_new(i64 {value})"));
+            return Ok((out, "%hi_cell*".to_string()));
+        }
+        if callee.kind == NodeKind::Member {
+            if let Some(receiver) = callee.children.first() {
+                if self.expr_type_of(receiver) == "%hi_cell*" {
+                    let method = callee
+                        .text
+                        .clone()
+                        .unwrap_or_default()
+                        .trim_start_matches("?.")
+                        .trim_start_matches('.')
+                        .to_string();
+                    let (cell, _) = self.emit_expr(receiver)?;
+                    let params: Vec<&Node> = node
+                        .children
+                        .iter()
+                        .skip(1)
+                        .filter(|c| c.kind == NodeKind::Param)
+                        .collect();
+                    return match method.as_str() {
+                        "advance" => {
+                            let mode = params
+                                .first()
+                                .and_then(|p| p.children.first())
+                                .and_then(|e| e.text.clone())
+                                .unwrap_or_default();
+                            let mode = mode
+                                .trim_start_matches('.')
+                                .trim_start_matches('?')
+                                .to_string();
+                            let runtime = match mode.as_str() {
+                                "after" => "hi_cell_after",
+                                "before" => "hi_cell_before",
+                                other => {
+                                    return Err(format!(
+                                        "LLVM 后端 advance 不认识 .{other}"
+                                    ))
+                                }
+                            };
+                            let step = match params.get(1).and_then(|p| p.children.first()) {
+                                Some(expr) => {
+                                    let (rendered, ty) = self.emit_expr(expr)?;
+                                    if ty != "i64" {
+                                        self.widen(&rendered, &ty, "i64")?
+                                    } else {
+                                        rendered
+                                    }
+                                }
+                                None => "1".to_string(),
+                            };
+                            let out = self.fresh();
+                            self.line(format!(
+                                "{out} = call i64 @{runtime}(%hi_cell* {cell}, i64 {step})"
+                            ));
+                            Ok((out, "i64".to_string()))
+                        }
+                        "jump" => {
+                            let target = match params.first().and_then(|p| p.children.first()) {
+                                Some(expr) => {
+                                    let (rendered, ty) = self.emit_expr(expr)?;
+                                    if ty != "i64" {
+                                        self.widen(&rendered, &ty, "i64")?
+                                    } else {
+                                        rendered
+                                    }
+                                }
+                                None => "0".to_string(),
+                            };
+                            let out = self.fresh();
+                            self.line(format!(
+                                "{out} = call i64 @hi_cell_jump(%hi_cell* {cell}, i64 {target})"
+                            ));
+                            Ok((out, "i64".to_string()))
+                        }
+                        other => Err(format!("LLVM 后端不支持的 Cell 方法 {other}")),
+                    };
+                }
+            }
+        }
         // Map 方法：keys / get（见 0023）
         if callee.kind == NodeKind::Member {
             let method = callee
@@ -3426,6 +3597,8 @@ impl<'a> Llvm<'a> {
                                 match ty.as_str() {
                                     "double" => self
                                         .line(format!("call void @hi_print_float(double {value})")),
+                                    "i32" => self
+                                        .line(format!("call void @hi_print_bool(i32 {value})")),
                                     "i8*" => self
                                         .line(format!("call void @hi_print_str(i8* {value})")),
                                     "%hi_ilist" => {
@@ -3566,6 +3739,7 @@ impl<'a> Llvm<'a> {
                 }
                 match ty.as_str() {
                     "double" => self.line(format!("call void @hi_print_float(double {value})")),
+                    "i32" => self.line(format!("call void @hi_print_bool(i32 {value})")),
                     "i8*" => self.line(format!("call void @hi_print_str(i8* {value})")),
                     _ => {
                         let widened = self.widen(value, ty, "i64")?;
