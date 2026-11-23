@@ -24,9 +24,88 @@ enum Flow {
 struct ClosureDef {
     params: Vec<String>,
     body: Node,
-    env: Vec<HashMap<String, Binding>>,
+    env: Vec<Scope>,
 }
 
+/// 名字驻留：同一个名字只分配一次 `Rc<str>`，绑定与查找都不再分配。
+fn rent(name: &str) -> std::rc::Rc<str> {
+    thread_local! {
+        static POOL: std::cell::RefCell<HashMap<String, std::rc::Rc<str>>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if let Some(existing) = pool.get(name) {
+            return existing.clone();
+        }
+        let fresh: std::rc::Rc<str> = std::rc::Rc::from(name);
+        pool.insert(name.to_string(), fresh.clone());
+        fresh
+    })
+}
+
+/// 从若干具名绑定造一个作用域。
+fn scope_from(pairs: Vec<(String, Binding)>) -> Scope {
+    let mut scope = Scope::default();
+    for (name, binding) in pairs {
+        scope.insert(rent(&name), binding);
+    }
+    scope
+}
+/// 一个作用域。变量少（通常个位数），线性扫描比哈希更快；
+/// 名字用 `Rc<str>` 驻留，绑定与查找都不再分配。
+struct Scope {
+    entries: Vec<(std::rc::Rc<str>, Binding)>,
+}
+
+impl Default for Scope {
+    fn default() -> Self {
+        Scope { entries: Vec::new() }
+    }
+}
+
+impl Clone for Scope {
+    fn clone(&self) -> Self {
+        Scope {
+            entries: self.entries.clone(),
+        }
+    }
+}
+
+impl Scope {
+    fn get(&self, name: &str) -> Option<&Binding> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(key, _)| &**key == name)
+            .map(|(_, binding)| binding)
+    }
+
+    fn get_mut(&mut self, name: &str) -> Option<&mut Binding> {
+        self.entries
+            .iter_mut()
+            .rev()
+            .find(|(key, _)| &**key == name)
+            .map(|(_, binding)| binding)
+    }
+
+    fn insert(&mut self, name: std::rc::Rc<str>, binding: Binding) {
+        if let Some(slot) = self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|(key, _)| *key == name)
+        {
+            slot.1 = binding;
+            return;
+        }
+        self.entries.push((name, binding));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
 #[derive(Clone)]
 struct Binding {
     value: Value,
@@ -53,7 +132,9 @@ pub struct Interp<'a> {
     extensions: HashMap<String, HashMap<String, Node>>,
     /// `?` 遇到 Err 时设置的提前返回
     early_return: Option<Value>,
-    scopes: Vec<HashMap<String, Binding>>,
+    scopes: Vec<Scope>,
+    /// 空作用域池：块进出不再分配
+    scope_pool: Vec<Scope>,
     out: String,
     steps: usize,
 }
@@ -117,7 +198,7 @@ pub fn run_tests(src: &str) -> R<Vec<TestOutcome>> {
             .as_deref()
             == Some("snapshot");
 
-        interp.scopes = vec![HashMap::new()];
+        interp.scopes = vec![Scope::default()];
         interp.early_return = None;
         interp.out.clear();
 
@@ -390,7 +471,8 @@ impl<'a> Interp<'a> {
             implements: HashMap::new(),
             extensions: HashMap::new(),
             early_return: None,
-            scopes: vec![HashMap::new()],
+            scopes: vec![Scope::default()],
+        scope_pool: Vec::new(),
             out: String::new(),
             steps: 0,
         }
@@ -503,6 +585,28 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
+    /// 进入作用域：优先复用池里的空作用域，避免每轮循环都分配。
+    fn push_scope(&mut self) {
+        let mut scope = self.scope_pool.pop().unwrap_or_default();
+        scope.clear();
+        self.scopes.push(scope);
+    }
+
+    /// 用一组绑定进入作用域（switch 分支的模式绑定用）。
+    fn push_scope_with(&mut self, pairs: Vec<(String, Binding)>) {
+        self.scopes.push(scope_from(pairs));
+    }
+
+    /// 离开作用域：清空后归还池里。
+    fn pop_scope(&mut self) {
+        if let Some(mut scope) = self.scopes.pop() {
+            scope.clear();
+            if self.scope_pool.len() < 64 {
+                self.scope_pool.push(scope);
+            }
+        }
+    }
+
     fn lookup(&self, name: &str) -> Option<Value> {
         for scope in self.scopes.iter().rev() {
             if let Some(b) = scope.get(name) {
@@ -527,7 +631,7 @@ impl<'a> Interp<'a> {
 
     fn bind(&mut self, name: &str, value: Value, mutable: bool) {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_string(), Binding { value, mutable });
+            scope.insert(rent(name), Binding { value, mutable });
         }
     }
 
@@ -599,34 +703,34 @@ impl<'a> Interp<'a> {
     }
 
     fn exec_block(&mut self, node: &Node) -> R<Flow> {
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         let mut last = Value::Unit;
         for stmt in &node.children {
             if let Some(value) = self.early_return.take() {
-                self.scopes.pop();
+                self.pop_scope();
                 return Ok(Flow::Return(value));
             }
             match self.exec_stmt(stmt) {
                 Ok(Flow::Value(v)) => last = v,
                 Ok(Flow::Return(v)) => {
-                    self.scopes.pop();
+                    self.pop_scope();
                     return Ok(Flow::Return(v));
                 }
                 Ok(Flow::Break) => {
-                    self.scopes.pop();
+                    self.pop_scope();
                     return Ok(Flow::Break);
                 }
                 Ok(Flow::Continue) => {
-                    self.scopes.pop();
+                    self.pop_scope();
                     return Ok(Flow::Continue);
                 }
                 Err(e) => {
-                    self.scopes.pop();
+                    self.pop_scope();
                     return Err(e);
                 }
             }
         }
-        self.scopes.pop();
+        self.pop_scope();
         Ok(Flow::Value(last))
     }
 
@@ -644,9 +748,9 @@ impl<'a> Interp<'a> {
             }
             let pattern = &arm.children[0];
             if let Some(bindings) = self.match_pattern(pattern, &scrutinee)? {
-                self.scopes.push(bindings);
+                self.push_scope_with(bindings.into_iter().collect());
                 let result = self.exec_stmt(&arm.children[1]);
-                self.scopes.pop();
+                self.pop_scope();
                 return match result? {
                     Flow::Value(v) => Ok(v),
                     Flow::Return(v) => Ok(v),
@@ -814,15 +918,17 @@ impl<'a> Interp<'a> {
                 [single] => single.clone(),
                 _ => return self.run_range_with_items(lo, end, &bindings, clauses, index, body),
             };
-            self.scopes.push(HashMap::new());
+            self.push_scope();
             let mut result = Flow::Value(Value::Unit);
             let mut counter = lo;
+            // 驻留名只取一次：每轮都查一次 thread-local 哈希表是笔冤枉钱
+            let interned = rent(&name);
             'outer: while counter < end {
                 self.tick()?;
                 {
                     let scope = self.scopes.last_mut().unwrap();
                     scope.insert(
-                        name.clone(),
+                        interned.clone(),
                         Binding { value: Value::Int(counter as i128), mutable: false },
                     );
                 }
@@ -846,7 +952,7 @@ impl<'a> Interp<'a> {
                 }
                 counter += 1;
             }
-            self.scopes.pop();
+            self.pop_scope();
             return Ok(result);
         }
 
@@ -857,7 +963,7 @@ impl<'a> Interp<'a> {
             .filter_map(|c| c.text.clone())
             .collect();
 
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         let mut result = Flow::Value(Value::Unit);
         'outer: for (idx, value) in items {
             self.tick()?;
@@ -865,12 +971,12 @@ impl<'a> Interp<'a> {
                 let scope = self.scopes.last_mut().unwrap();
                 if bindings.len() >= 2 {
                     scope.insert(
-                        bindings[0].clone(),
+                        rent(&bindings[0]),
                         Binding { value: Value::Int(idx.unwrap_or(0) as i128), mutable: false },
                     );
-                    scope.insert(bindings[1].clone(), Binding { value, mutable: false });
+                    scope.insert(rent(&bindings[1]), Binding { value, mutable: false });
                 } else if let Some(name) = bindings.first() {
-                    scope.insert(name.clone(), Binding { value, mutable: false });
+                    scope.insert(rent(name), Binding { value, mutable: false });
                 }
             }
             let step = if index + 1 < clauses.len() {
@@ -893,7 +999,7 @@ impl<'a> Interp<'a> {
                 Flow::Value(_) => {}
             }
         }
-        self.scopes.pop();
+        self.pop_scope();
         Ok(result)
     }
 
@@ -916,7 +1022,7 @@ fn node_span(node: &Node) -> usize {
             .enumerate()
             .map(|(i, value)| (Some(i), Value::Int(value)))
             .collect();
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         let mut result = Flow::Value(Value::Unit);
         'outer: for (idx, value) in items {
             self.tick()?;
@@ -924,12 +1030,12 @@ fn node_span(node: &Node) -> usize {
                 let scope = self.scopes.last_mut().unwrap();
                 if bindings.len() >= 2 {
                     scope.insert(
-                        bindings[0].clone(),
+                        rent(&bindings[0]),
                         Binding { value: Value::Int(idx.unwrap_or(0) as i128), mutable: false },
                     );
-                    scope.insert(bindings[1].clone(), Binding { value, mutable: false });
+                    scope.insert(rent(&bindings[1]), Binding { value, mutable: false });
                 } else if let Some(name) = bindings.first() {
-                    scope.insert(name.clone(), Binding { value, mutable: false });
+                    scope.insert(rent(name), Binding { value, mutable: false });
                 }
             }
             let step = if index + 1 < clauses.len() {
@@ -951,7 +1057,7 @@ fn node_span(node: &Node) -> usize {
                 Flow::Value(_) | Flow::Continue => {}
             }
         }
-        self.scopes.pop();
+        self.pop_scope();
         Ok(result)
     }
 
@@ -1343,9 +1449,9 @@ fn node_span(node: &Node) -> usize {
         let Some(body) = body_of(&main) else {
             return Ok(());
         };
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         let result = self.exec_stmt(&body);
-        self.scopes.pop();
+        self.pop_scope();
         match result {
             Ok(Flow::Return(_)) | Ok(_) => Ok(()),
             Err(error) => Err(error),
@@ -1626,7 +1732,7 @@ fn node_span(node: &Node) -> usize {
                 format!("{name} 需要 {} 个实参，实际 {}", params.len(), args.len()),
             ));
         }
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         for (param, value) in params.iter().zip(args) {
             self.bind(param, value, true);
         }
@@ -1637,13 +1743,13 @@ fn node_span(node: &Node) -> usize {
                 Flow::Return(v) => result = v,
                 Flow::Value(v) => result = v,
                 Flow::Break => {
-                    self.scopes.pop();
+                    self.pop_scope();
                     return Err(self.err(node.start, "break 出现在函数体之外"));
                 }
                 Flow::Continue => {}
             }
         }
-        self.scopes.pop();
+        self.pop_scope();
         Ok(result)
     }
 }
@@ -1719,7 +1825,7 @@ impl<'a> Interp<'a> {
         if args.len() > params.len() {
             return Err(self.err(start, "方法实参过多"));
         }
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         for (name, value) in &fields {
             self.bind(name, value.clone(), false);
         }
@@ -1735,7 +1841,7 @@ impl<'a> Interp<'a> {
             },
             None => Ok(Value::Unit),
         };
-        self.scopes.pop();
+        self.pop_scope();
         result
     }
 
@@ -1754,7 +1860,7 @@ impl<'a> Interp<'a> {
         let env = def.env.clone();
 
         let saved = std::mem::replace(&mut self.scopes, env);
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         for (param, value) in params.iter().zip(args) {
             self.bind(param, value, true);
         }
@@ -2233,13 +2339,13 @@ impl<'a> Interp<'a> {
                 };
                 args.push(Value::Int(value));
             }
-            self.scopes = vec![HashMap::new()];
-            self.scopes.push(HashMap::new());
+            self.scopes = vec![Scope::default()];
+            self.push_scope();
             for (param, value) in params.iter().zip(args.iter()) {
                 self.bind(param, value.clone(), true);
             }
             let result = self.exec_stmt(&body);
-            self.scopes.pop();
+            self.pop_scope();
             match result {
                 // property 的表达式体为布尔：假即反例
                 Ok(Flow::Value(Value::Bool(false))) => {
