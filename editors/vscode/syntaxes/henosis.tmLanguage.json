@@ -24,6 +24,9 @@
       "include": "#number"
     },
     {
+      "include": "#main-declaration"
+    },
+    {
       "include": "#function-name"
     },
     {
@@ -381,6 +384,14 @@
     },
     "ident": {
       "match": "[A-Za-z_][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)*"
+    },
+    "main-declaration": {
+      "match": "(?<![\\w-])(main)(?=\\s*\\()",
+      "captures": {
+        "1": {
+          "name": "entity.name.function.henosis"
+        }
+      }
     }
   }
 }

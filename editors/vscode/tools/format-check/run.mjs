@@ -407,6 +407,39 @@ async function main() {
     console.log('      ' + line);
   }
 
+  // 11. 设置里的变量：VS Code 不会替扩展展开 ${workspaceFolder}，扩展必须自己展开
+  const { resolveExecutable } = require(compiledPath);
+  const variableProblems = [];
+  if (typeof resolveExecutable !== 'function') {
+    variableProblems.push('out/format.js 没有导出 resolveExecutable');
+  } else {
+    const resolvedExe = path.resolve(exe);
+    const root = path.dirname(path.dirname(path.dirname(resolvedExe)));
+    const workspaceCase = resolveExecutable('${workspaceFolder}\\target\\debug\\henosis.exe', root);
+    const expected = path.normalize(path.join(root, 'target', 'debug', 'henosis.exe'));
+    if (workspaceCase !== expected) {
+      variableProblems.push('${workspaceFolder} 展开错误：' + workspaceCase + '（期望 ' + expected + '）');
+    }
+    const slashCase = resolveExecutable('${workspaceFolder}/target/debug/henosis.exe', root);
+    if (slashCase !== expected) {
+      variableProblems.push('正斜杠写法展开错误：' + slashCase);
+    }
+    process.env.HENOSIS_CHECK_ENV_PROBE = path.join(root, 'probe.exe');
+    const envCase = resolveExecutable('${env:HENOSIS_CHECK_ENV_PROBE}', root);
+    if (envCase !== path.normalize(process.env.HENOSIS_CHECK_ENV_PROBE)) {
+      variableProblems.push('${env:...} 展开错误：' + envCase);
+    }
+    // 没有工作区时保留占位符，让报错信息直接暴露写错的变量
+    const unresolved = resolveExecutable('${workspaceFolder}\\x.exe', undefined);
+    if (!unresolved.includes('${workspaceFolder}')) {
+      variableProblems.push('无工作区时应保留占位符，实际为：' + unresolved);
+    }
+  }
+  record('11. 设置变量 ${workspaceFolder} / ${env:} 被正确展开', variableProblems.length === 0, '扩展自行展开（VS Code 不做）');
+  for (const line of variableProblems) {
+    console.log('      ' + line);
+  }
+
   for (const directory of temporaryDirectories) {
     await fs.rm(directory, { recursive: true, force: true }).catch(() => undefined);
   }

@@ -511,6 +511,18 @@ const ASSERTIONS = [
 
   // ——— 测试 / 多词关键字 / 元编程 / 其他 ———
   {
+    // 0004：只有 main 允许省 fn。省略时不染色，入口函数看起来就和普通调用一样。
+    desc: 'main() {} 省略 fn：main → entity.name.function',
+    code: 'main() {\n    print("hi")\n}',
+    probes: [{ text: 'main', scope: 'entity.name.function.henosis' }],
+  },
+  {
+    // 不能把普通调用也当成声明：main 必须是「名字 + (」，而不是出现在别处的标识符
+    desc: 'main 出现在表达式里不误染（mainValue 不是 main）',
+    code: 'let mainValue = 1',
+    probes: [{ text: 'mainValue', scope: null }],
+  },
+  {
     desc: 'test "adds"：test → keyword.other.test',
     file: 'basic/16-testing.henosis',
     find: 'test "adds"',
@@ -874,11 +886,23 @@ function buildStructureChecks(json) {
           : '实际 ' + JSON.stringify(json.fileTypes),
     },
     {
-      desc: '顶层 include 有 16 条且以 #comment / #string 开头',
+      desc: '顶层 include 有 17 条且以 #comment / #string 开头',
       run: () =>
-        top.length === 16 && top[0] === '#comment' && top[1] === '#string'
+        top.length === 17 && top[0] === '#comment' && top[1] === '#string'
           ? null
           : '实际 ' + JSON.stringify(top),
+    },
+    {
+      // 0004：只有 main 允许省略 fn 关键字。省略时不染色会让入口函数看起来像普通标识符。
+      desc: '#main-declaration 排在 #function-name 与 #ident 之前',
+      run: () => {
+        const atMain = top.indexOf('#main-declaration');
+        const atFn = top.indexOf('#function-name');
+        const atIdent = top.indexOf('#ident');
+        return atMain >= 0 && atMain < atFn && atMain < atIdent
+          ? null
+          : '顺序 ' + JSON.stringify({ atMain, atFn, atIdent });
+      },
     },
     {
       desc: 'marker / number / function-name 都排在通用 #keyword 之前',

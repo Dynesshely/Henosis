@@ -74,6 +74,8 @@ class Disposable {
 const state = {
   outputChannels: [],
   errorMessages: [],
+  /** 由 createFileSystemWatcher 登记；测试用 __state.emitFileChange 触发。 */
+  fileWatchers: [],
   infoMessages: [],
   statusMessages: [],
   registeredCommands: new Map(),
@@ -114,16 +116,58 @@ function createOutputChannel(name) {
   return channel;
 }
 
+/**
+ * 文件监视：`RelativePattern` + `createFileSystemWatcher`。
+ *
+ * 真实 VS Code 用它们监视 `henosis.exe` 是否被重建；离线校验里只记录注册，
+ * 并由 `__state.emitFileChange(path)` 手动触发 onDidChange，便于断言自动重启。
+ */
+class RelativePattern {
+  constructor(base, pattern) {
+    this.base = base;
+    this.pattern = pattern;
+  }
+}
+
+function createFileSystemWatcher(globPattern) {
+  const watchers = [];
+  const watcher = {
+    pattern: globPattern,
+    ignoreCreateEvents: false,
+    ignoreChangeEvents: false,
+    ignoreDeleteEvents: false,
+    onDidChange: (handler) => registerWatcher(watchers, 'change', handler),
+    onDidCreate: (handler) => registerWatcher(watchers, 'create', handler),
+    onDidDelete: (handler) => registerWatcher(watchers, 'delete', handler),
+    dispose: () => {
+      watchers.length = 0;
+    },
+  };
+  state.fileWatchers.push({ globPattern, watchers });
+  return watcher;
+}
+
+function registerWatcher(watchers, kind, handler) {
+  watchers.push({ kind, handler });
+  return { dispose() {} };
+}
+
 function getConfiguration(section) {
   const bucket = state.config[section] ?? {};
   return {
     get(key, fallback) {
-      // 与真实 VS Code 一致：getConfiguration('henosis').get('executable')，
-      // 但也允许传完整键名 'henosis.executable'，这里做一次去前缀。
-      const parts = String(key).split('.');
-      if (parts.length > 1 && parts[0] === section) {
-        parts.shift();
+      // 严格模拟真实 VS Code：getConfiguration('henosis') 之后只接受**相对**键。
+      // 传全键 'henosis.executable' 在真实环境里查不到、静默回落默认值——
+      // 这个差异曾让「设置读不到」的 bug 在离线测试里完全隐身，因此这里不去前缀，
+      // 并且直接抛错：真实 VS Code 是静默的，我们不能再静默第二次。
+      const text = String(key);
+      if (section !== undefined && text.startsWith(section + '.')) {
+        throw new Error(
+          "getConfiguration('" + section + "').get('" + text + "') 传了全键；" +
+            "真实 VS Code 只接受相对键，请改成 '" + text.slice(section.length + 1) + "'",
+        );
       }
+      const parts = text.split('.');
       let value = bucket;
       for (const part of parts) {
         if (value === undefined || value === null) break;
@@ -218,6 +262,21 @@ function fallbackMember(name) {
   return placeholder;
 }
 
+/** 让测试能手动模拟「可执行文件被重建」。 */
+state.emitFileChange = (filePath) => {
+  for (const entry of state.fileWatchers) {
+    for (const watcher of entry.watchers) {
+      if (watcher.kind === 'change' || watcher.kind === 'create') {
+        try {
+          watcher.handler({ fsPath: filePath, path: filePath });
+        } catch {
+          // 处理器里的异常属于被测代码，交给调用方断言。
+        }
+      }
+    }
+  }
+};
+
 const base = {
   version: '1.85.0',
   EventEmitter,
@@ -250,7 +309,8 @@ const base = {
   window: {
     createOutputChannel,
     showErrorMessage: (message, ...actions) => {
-      state.errorMessages.push({ message, actions });
+      // stack 只用于排查「这条弹窗是谁发的」，不参与断言。
+      state.errorMessages.push({ message, actions, stack: new Error().stack });
       return Promise.resolve(undefined);
     },
     showInformationMessage: (message, ...actions) => {
@@ -304,6 +364,7 @@ const base = {
       state.appliedEdits.push(edit);
       return Promise.resolve(true);
     },
+    createFileSystemWatcher,
     onWillSaveTextDocument: () => ({ dispose() {} }),
     onDidChangeConfiguration: () => ({ dispose() {} }),
     onDidOpenTextDocument: () => ({ dispose() {} }),
@@ -335,6 +396,8 @@ const base = {
     }
   },
   languages,
+  RelativePattern,
+  StatusBarAlignment: { Left: 1, Right: 2 },
   __state: state,
 };
 
