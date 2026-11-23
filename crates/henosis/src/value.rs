@@ -146,3 +146,15 @@ impl fmt::Display for Value {
         }
     }
 }
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn value_size_report() {
+        println!("size_of::<Value>() = {}", std::mem::size_of::<Value>());
+        println!("size_of::<BindingLike>() = {}", std::mem::size_of::<(String, Value)>());
+        assert!(std::mem::size_of::<Value>() <= 64);
+    }
+}
