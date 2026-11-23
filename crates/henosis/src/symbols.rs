@@ -238,6 +238,20 @@ mod tests {
         assert_eq!(table.duplicates[0].name, "f");
     }
 
+    /// 补全要靠符号表看到「同名不同签名」的每一条声明；这里钉住符号表不会只留最后一条。
+    /// （重载在 lint 视角仍是重复声明，duplicates 的行为不在本测试覆盖范围。）
+    #[test]
+    fn same_name_functions_keep_every_declaration() {
+        let table = collect(&parse("fn f(a: Integer) {}\nfn f(b: String) {}\n").root);
+        let declarations: Vec<&Symbol> = table
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind == "fn" && symbol.name == "f")
+            .collect();
+        assert_eq!(declarations.len(), 2);
+        assert_ne!(declarations[0].start, declarations[1].start);
+    }
+
     #[test]
     fn variable_redeclaration_is_allowed() {
         let table = collect(&parse("let a = 1\nlet a = 2\n").root);

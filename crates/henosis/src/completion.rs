@@ -17,16 +17,25 @@ const BACKTICK: char = '\u{60}';
 /// 一条补全候选。sort_key 直接作为 LSP 的 sortText。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
+    /// 可读标签：函数带签名（`greet(name: String)`）。
     pub label: String,
     /// LSP CompletionItemKind（数字）。
     pub kind: u8,
     /// 签名 / 类型 / 注释。
     pub detail: String,
-    /// 插入文本（命名实参带 "name: "）。
+    /// 插入文本：函数是带 tabstop 的 snippet，命名实参是 `name: ${1}`。
     pub insert_text: String,
+    /// LSP insertTextFormat：1 = 纯文本，2 = snippet。
+    pub insert_text_format: u8,
+    /// LSP filterText：函数用纯名字，保证按名字过滤仍命中所有重载。
+    pub filter_text: Option<String>,
     /// 排序键：来源前缀（00/01/02/10/20/30/40）+ 前缀质量 + 序号。
     pub sort_key: String,
 }
+
+/// LSP CompletionItem.insertTextFormat 的两种取值。
+pub const INSERT_TEXT_PLAIN: u8 = 1;
+pub const INSERT_TEXT_SNIPPET: u8 = 2;
 
 // ---- LSP CompletionItemKind（只列本模块用到的） ----
 const KIND_METHOD: u8 = 2;
@@ -174,7 +183,7 @@ pub fn complete_at(text: &str, offset: usize) -> Vec<Item> {
     let table = collect(&parsed.root);
     let scopes = collect_scopes(&parsed);
     let types = collect_types(&parsed);
-    let (module_fns, signatures) = collect_fns(&parsed);
+    let (module_fns, signatures, fn_decls) = collect_fns(&parsed);
 
     let mut tokens: Vec<&Token> = Vec::new();
     let mut orig: Vec<usize> = Vec::new();
@@ -209,6 +218,7 @@ pub fn complete_at(text: &str, offset: usize) -> Vec<Item> {
         types: &types,
         module_fns: &module_fns,
         signatures: &signatures,
+        fn_decls: &fn_decls,
     };
 
     // §3 规则 2–8，第一个命中即生效。
@@ -435,6 +445,8 @@ struct Member {
     name: String,
     kind: u8,
     detail: String,
+    /// 方法形参（字段为空）；函数补全据此生成 snippet 与带签名的标签。
+    params: Vec<ParamInfo>,
     start: usize,
     prv: bool,
 }
@@ -470,20 +482,23 @@ fn fn_params(node: &Node) -> Vec<ParamInfo> {
         .collect()
 }
 
+/// 单个形参在标签里的写法：`name: Type`（有默认值再加 ` = …`）。
+fn param_label(param: &ParamInfo) -> String {
+    let mut s = param.name.clone();
+    if let Some(ty) = &param.type_name {
+        s.push_str(": ");
+        s.push_str(ty);
+    }
+    if param.has_default {
+        s.push_str(" = …");
+    }
+    s
+}
+
 fn fn_signature(name: &str, params: &[ParamInfo], ret: Option<&str>) -> String {
     let list = params
         .iter()
-        .map(|p| {
-            let mut s = p.name.clone();
-            if let Some(ty) = &p.type_name {
-                s.push_str(": ");
-                s.push_str(ty);
-            }
-            if p.has_default {
-                s.push_str(" = …");
-            }
-            s
-        })
+        .map(param_label)
         .collect::<Vec<_>>()
         .join(", ");
     match ret {
@@ -492,9 +507,57 @@ fn fn_signature(name: &str, params: &[ParamInfo], ret: Option<&str>) -> String {
     }
 }
 
-fn collect_fns(parsed: &ParseResult) -> (HashMap<String, FnInfo>, HashMap<String, String>) {
+/// 补全标签：`greet(name: String, age: Integer)`（不带 `fn` 与返回类型）。
+/// 参数列表不同 → 标签不同，同名重载因此能各自占一项而不被去重吃掉。
+fn fn_label(name: &str, params: &[ParamInfo]) -> String {
+    let list = params
+        .iter()
+        .map(param_label)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{name}({list})")
+}
+
+/// snippet 里需要转义的字符（参数名一般是标识符，这里只防反引号名字里的怪字符）。
+fn snippet_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '$' | '}' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 函数补全的插入文本：`greet(${1:name}, ${2:age})`；无参数就是 `greet()`。
+fn snippet_call(name: &str, params: &[ParamInfo]) -> String {
+    let list = params
+        .iter()
+        .enumerate()
+        .map(|(i, param)| format!("${{{}:{}}}", 1 + i, snippet_escape(&param.name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{name}({list})")
+}
+
+/// 一条函数声明的补全信息（按 AST 起始 token 下标索引，符号表里每个 fn 各对一条）。
+#[derive(Debug, Clone)]
+struct FnDecl {
+    signature: String,
+    params: Vec<ParamInfo>,
+}
+
+fn collect_fns(
+    parsed: &ParseResult,
+) -> (
+    HashMap<String, FnInfo>,
+    HashMap<String, String>,
+    HashMap<usize, FnDecl>,
+) {
     let mut module_fns: HashMap<String, FnInfo> = HashMap::new();
     let mut signatures: HashMap<String, String> = HashMap::new();
+    let mut decls: HashMap<usize, FnDecl> = HashMap::new();
 
     for node in &parsed.root.children {
         if node.kind != NodeKind::Fn {
@@ -509,25 +572,38 @@ fn collect_fns(parsed: &ParseResult) -> (HashMap<String, FnInfo>, HashMap<String
         signatures
             .entry(name.clone())
             .or_insert_with(|| signature.clone());
-        module_fns.insert(name, FnInfo { signature, params });
+        module_fns.insert(
+            name,
+            FnInfo {
+                signature,
+                params,
+            },
+        );
     }
 
-    fn walk(node: &Node, signatures: &mut HashMap<String, String>) {
+    fn walk(
+        node: &Node,
+        signatures: &mut HashMap<String, String>,
+        decls: &mut HashMap<usize, FnDecl>,
+    ) {
         if node.kind == NodeKind::Fn {
             if let Some(name) = node.text.clone() {
                 let params = fn_params(node);
                 let ret = crate::symbols::type_name_of(node);
-                signatures
-                    .entry(name.clone())
-                    .or_insert_with(|| fn_signature(&name, &params, ret.as_deref()));
+                let signature = fn_signature(&name, &params, ret.as_deref());
+                decls.entry(node.start).or_insert(FnDecl {
+                    signature: signature.clone(),
+                    params,
+                });
+                signatures.entry(name).or_insert(signature);
             }
         }
         for child in &node.children {
-            walk(child, signatures);
+            walk(child, signatures, decls);
         }
     }
-    walk(&parsed.root, &mut signatures);
-    (module_fns, signatures)
+    walk(&parsed.root, &mut signatures, &mut decls);
+    (module_fns, signatures, decls)
 }
 
 fn collect_types(parsed: &ParseResult) -> HashMap<String, TypeBody> {
@@ -561,6 +637,7 @@ fn collect_types(parsed: &ParseResult) -> HashMap<String, TypeBody> {
                                     name: field.to_string(),
                                     kind: KIND_FIELD,
                                     detail,
+                                    params: Vec::new(),
                                     start: item.start,
                                     prv: field.starts_with("prv_"),
                                 });
@@ -579,6 +656,7 @@ fn collect_types(parsed: &ParseResult) -> HashMap<String, TypeBody> {
                                     name: method.clone(),
                                     kind: KIND_METHOD,
                                     detail: fn_signature(&method, &params, ret.as_deref()),
+                                    params,
                                     start: item.start,
                                     prv: method.starts_with("prv_"),
                                 });
@@ -644,8 +722,15 @@ struct RawItem {
     kind: u8,
     detail: String,
     insert_text: String,
+    insert_text_format: u8,
+    filter_text: Option<String>,
     quality: u8,
     order: usize,
+}
+
+/// 过滤 / 排序时用的「纯名字」：函数取 filterText（重载共用），其它取标签。
+fn base_name(raw: &RawItem) -> &str {
+    raw.filter_text.as_deref().unwrap_or(&raw.label)
 }
 
 #[derive(Debug, Clone)]
@@ -671,6 +756,7 @@ struct Ctx<'a> {
     types: &'a HashMap<String, TypeBody>,
     module_fns: &'a HashMap<String, FnInfo>,
     signatures: &'a HashMap<String, String>,
+    fn_decls: &'a HashMap<usize, FnDecl>,
 }
 
 impl<'a> Ctx<'a> {
@@ -858,6 +944,8 @@ impl<'a> Ctx<'a> {
                 kind: KIND_MODULE,
                 detail: format!("@{}", segments.join("/")),
                 insert_text: (*name).to_string(),
+                insert_text_format: INSERT_TEXT_PLAIN,
+                filter_text: None,
                 quality: 0,
                 order: i,
             });
@@ -937,6 +1025,8 @@ impl<'a> Ctx<'a> {
                 kind,
                 detail: (*detail).to_string(),
                 insert_text: (*label).to_string(),
+                insert_text_format: INSERT_TEXT_PLAIN,
+                filter_text: None,
                 quality,
                 order: i,
             });
@@ -956,15 +1046,33 @@ impl<'a> Ctx<'a> {
             else {
                 continue;
             };
+            let method = member.kind == KIND_METHOD;
+            let (label, insert_text, insert_text_format, filter_text) = if method {
+                (
+                    fn_label(&member.name, &member.params),
+                    snippet_call(&member.name, &member.params),
+                    INSERT_TEXT_SNIPPET,
+                    Some(member.name.clone()),
+                )
+            } else {
+                (
+                    member.name.clone(),
+                    member.name.clone(),
+                    INSERT_TEXT_PLAIN,
+                    None,
+                )
+            };
             raw.push(RawItem {
-                label: member.name.clone(),
+                label,
                 kind: member.kind,
                 detail: if guess {
                     format!("(guess) {}", member.detail)
                 } else {
                     member.detail.clone()
                 },
-                insert_text: member.name.clone(),
+                insert_text,
+                insert_text_format,
+                filter_text,
                 quality,
                 order: member.start.min(i),
             });
@@ -996,11 +1104,29 @@ impl<'a> Ctx<'a> {
                 else {
                     continue;
                 };
+                let method = member.kind == KIND_METHOD;
+                let (label, insert_text, insert_text_format, filter_text) = if method {
+                    (
+                        fn_label(&member.name, &member.params),
+                        snippet_call(&member.name, &member.params),
+                        INSERT_TEXT_SNIPPET,
+                        Some(member.name.clone()),
+                    )
+                } else {
+                    (
+                        member.name.clone(),
+                        member.name.clone(),
+                        INSERT_TEXT_PLAIN,
+                        None,
+                    )
+                };
                 raw.push(RawItem {
-                    label: member.name.clone(),
+                    label,
                     kind: member.kind,
                     detail: format!("(guess) {}", member.detail),
-                    insert_text: member.name.clone(),
+                    insert_text,
+                    insert_text_format,
+                    filter_text,
                     quality,
                     order,
                 });
@@ -1077,6 +1203,8 @@ impl<'a> Ctx<'a> {
                         (*set_name).to_string()
                     },
                     insert_text: (*member).to_string(),
+                    insert_text_format: INSERT_TEXT_PLAIN,
+                    filter_text: None,
                     quality,
                     order,
                 });
@@ -1192,6 +1320,8 @@ impl<'a> Ctx<'a> {
                 kind,
                 detail: detail.to_string(),
                 insert_text: name.to_string(),
+                insert_text_format: INSERT_TEXT_PLAIN,
+                filter_text: None,
                 quality,
                 order: i,
             });
@@ -1257,7 +1387,9 @@ impl<'a> Ctx<'a> {
                     label: member.name.clone(),
                     kind: KIND_FIELD,
                     detail: member.detail.clone(),
-                    insert_text: format!("{}: ", member.name),
+                    insert_text: format!("{}: ${{1}}", member.name),
+                    insert_text_format: INSERT_TEXT_SNIPPET,
+                    filter_text: None,
                     quality,
                     order: i,
                 });
@@ -1278,7 +1410,9 @@ impl<'a> Ctx<'a> {
                     label: param.name.clone(),
                     kind: KIND_VARIABLE,
                     detail: param_detail(param),
-                    insert_text: format!("{}: ", param.name),
+                    insert_text: format!("{}: ${{1}}", param.name),
+                    insert_text_format: INSERT_TEXT_SNIPPET,
+                    filter_text: None,
                     quality,
                     order: i,
                 });
@@ -1356,13 +1490,34 @@ impl<'a> Ctx<'a> {
             let Some(quality) = prefix_quality(&name, &self.prefix, foldable) else {
                 continue;
             };
+            let decl = if symbol.kind == "fn" {
+                self.fn_decls.get(&symbol.start)
+            } else {
+                None
+            };
+            let (label, insert_text, insert_text_format, filter_text) = match decl {
+                Some(decl) => (
+                    fn_label(&name, &decl.params),
+                    snippet_call(&name, &decl.params),
+                    INSERT_TEXT_SNIPPET,
+                    Some(name.clone()),
+                ),
+                None => (
+                    name.clone(),
+                    name.clone(),
+                    INSERT_TEXT_PLAIN,
+                    None,
+                ),
+            };
             candidates.push((
                 layer,
                 RawItem {
-                    label: name.clone(),
+                    label,
                     kind,
                     detail: self.symbol_detail(symbol, kind),
-                    insert_text: name,
+                    insert_text,
+                    insert_text_format,
+                    filter_text,
                     quality,
                     order: symbol.start,
                 },
@@ -1384,6 +1539,8 @@ impl<'a> Ctx<'a> {
                         kind: *kind,
                         detail: format!("stdlib {module}"),
                         insert_text: (*name).to_string(),
+                        insert_text_format: INSERT_TEXT_PLAIN,
+                        filter_text: None,
                         quality,
                         order: i,
                     },
@@ -1405,6 +1562,8 @@ impl<'a> Ctx<'a> {
                         kind: KIND_FUNCTION,
                         detail: (*signature).to_string(),
                         insert_text: (*name).to_string(),
+                        insert_text_format: INSERT_TEXT_PLAIN,
+                        filter_text: None,
                         quality,
                         order: i,
                     },
@@ -1412,22 +1571,51 @@ impl<'a> Ctx<'a> {
             }
         }
 
-        // ① 同名只留最内层；同层留后声明者
+        // ① 同名只留最内层（局部声明遮蔽模块声明）；**同层保留不同签名**（重载），
+        //    签名完全相同（重复声明）才只留后声明的那一个。
         candidates.sort_by(|a, b| {
             a.0.rank()
                 .cmp(&b.0.rank())
                 .then(b.1.order.cmp(&a.1.order))
                 .then(a.1.label.cmp(&b.1.label))
         });
+        let mut min_rank: HashMap<String, u8> = HashMap::new();
+        for (layer, raw) in &candidates {
+            min_rank
+                .entry(base_name(raw).to_string())
+                .or_insert_with(|| layer.rank());
+        }
+        candidates.retain(|(layer, raw)| min_rank.get(base_name(raw)) == Some(&layer.rank()));
         let mut seen = HashSet::new();
         candidates.retain(|(_, raw)| seen.insert(raw.label.clone()));
 
-        // ② 来源 → 前缀质量 → 声明顺序
+        // ② 来源 → 前缀质量 → 首次出现位置（同名重载结组）→ 声明顺序
+        let mut group_start: HashMap<(u8, u8, String), usize> = HashMap::new();
+        for (layer, raw) in &candidates {
+            if let Some(name) = raw.filter_text.as_deref() {
+                let key = (layer.rank(), raw.quality, name.to_string());
+                let slot = group_start.entry(key).or_insert(raw.order);
+                *slot = (*slot).min(raw.order);
+            }
+        }
+        let order_key = |layer: &Layer, raw: &RawItem| {
+            raw.filter_text
+                .as_deref()
+                .and_then(|name| {
+                    group_start
+                        .get(&(layer.rank(), raw.quality, name.to_string()))
+                        .copied()
+                })
+                .unwrap_or(raw.order)
+        };
         candidates.sort_by(|a, b| {
             a.0.rank()
                 .cmp(&b.0.rank())
                 .then(a.1.quality.cmp(&b.1.quality))
+                .then(order_key(&a.0, &a.1).cmp(&order_key(&b.0, &b.1)))
+                .then(base_name(&a.1).cmp(base_name(&b.1)))
                 .then(a.1.order.cmp(&b.1.order))
+                .then(a.1.label.cmp(&b.1.label))
         });
 
         let mut items = Vec::new();
@@ -1437,6 +1625,8 @@ impl<'a> Ctx<'a> {
                 kind: raw.kind,
                 detail: raw.detail,
                 insert_text: raw.insert_text,
+                insert_text_format: raw.insert_text_format,
+                filter_text: raw.filter_text,
                 sort_key: format!("{}{}{:03}", layer.prefix(), raw.quality, i),
             });
         }
@@ -1446,6 +1636,9 @@ impl<'a> Ctx<'a> {
     fn symbol_detail(&self, symbol: &Symbol, kind: u8) -> String {
         let name = strip_backticks(&symbol.name);
         if symbol.kind == "fn" {
+            if let Some(decl) = self.fn_decls.get(&symbol.start) {
+                return decl.signature.clone();
+            }
             if let Some(signature) = self.signatures.get(name) {
                 return signature.clone();
             }
@@ -1508,15 +1701,32 @@ fn prefix_quality(name: &str, prefix: &str, foldable: bool) -> Option<u8> {
 }
 
 fn finish(mut raw: Vec<RawItem>, layer_prefix: &str) -> Vec<Item> {
+    // 同名函数/方法按「第一次出现的位置」结组，让重载相邻，同时不改变与字段的先后。
+    let mut group_start: HashMap<String, usize> = HashMap::new();
+    for entry in &raw {
+        if let Some(name) = entry.filter_text.as_deref() {
+            let slot = group_start.entry(name.to_string()).or_insert(entry.order);
+            *slot = (*slot).min(entry.order);
+        }
+    }
+    let order_key = |raw: &RawItem| {
+        raw.filter_text
+            .as_deref()
+            .and_then(|name| group_start.get(name).copied())
+            .unwrap_or(raw.order)
+    };
     raw.sort_by(|a, b| {
         a.quality
             .cmp(&b.quality)
+            .then(order_key(a).cmp(&order_key(b)))
+            .then(base_name(a).cmp(base_name(b)))
             .then(a.order.cmp(&b.order))
             .then(a.label.cmp(&b.label))
     });
     let mut seen = HashSet::new();
     let mut items = Vec::new();
     for (i, entry) in raw.into_iter().enumerate() {
+        // 标签带签名：同名不同签名保留（重载），完全相同才去重。
         if !seen.insert(entry.label.clone()) {
             continue;
         }
@@ -1525,6 +1735,8 @@ fn finish(mut raw: Vec<RawItem>, layer_prefix: &str) -> Vec<Item> {
             kind: entry.kind,
             detail: entry.detail,
             insert_text: entry.insert_text,
+            insert_text_format: entry.insert_text_format,
+            filter_text: entry.filter_text,
             sort_key: format!("{}{}{:03}", layer_prefix, entry.quality, i),
         });
     }
@@ -1720,12 +1932,15 @@ mod tests {
     // ---- S3 命名实参 ----
 
     #[test]
-    fn s3_named_arguments_carry_colon_and_space() {
+    fn s3_named_arguments_carry_colon_and_placeholder() {
         let src = "fn greet(name: string, punct: string = \"!\") -> String {\n    \"hi\"\n}\nfn f() {\n    greet(\n}\n";
         let items = after(src, "    greet(");
         assert_eq!(labels(&items), vec!["name", "punct"]);
-        assert_eq!(items[0].insert_text, "name: ");
-        assert_eq!(items[1].insert_text, "punct: ");
+        assert_eq!(items[0].insert_text, "name: ${1}");
+        assert_eq!(items[1].insert_text, "punct: ${1}");
+        assert!(items
+            .iter()
+            .all(|item| item.insert_text_format == INSERT_TEXT_SNIPPET));
         assert!(items[1].detail.contains("default"), "{}", items[1].detail);
     }
 
@@ -1734,6 +1949,78 @@ mod tests {
         let src = "fn greet(name: string, punct: string = \"!\") -> String {\n    \"hi\"\n}\nfn f() {\n    greet(name: \"ada\", )\n}\n";
         let items = after(src, "greet(name: \"ada\", ");
         assert_eq!(labels(&items), vec!["punct"]);
+    }
+
+    // ---- 函数补全：snippet 与重载 ----
+
+    #[test]
+    fn function_completion_inserts_parameter_placeholders() {
+        let src = "fn greet(name: String, age: Integer) -> String {\n    \"hi\"\n}\nfn f() {\n    gre\n}\n";
+        let items = after(src, "    gre");
+        assert_eq!(items.len(), 1, "{:?}", labels(&items));
+        let item = &items[0];
+        assert_eq!(item.label, "greet(name: String, age: Integer)");
+        assert_eq!(item.insert_text, "greet(${1:name}, ${2:age})");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+        assert_eq!(item.filter_text.as_deref(), Some("greet"));
+        assert_eq!(item.kind, KIND_FUNCTION);
+        assert!(item.sort_key.starts_with("10"), "{}", item.sort_key);
+        assert!(item.detail.starts_with("fn greet("), "{}", item.detail);
+    }
+
+    #[test]
+    fn function_without_parameters_inserts_an_empty_call() {
+        let src = "fn ping() -> Integer => 1\nfn f() {\n    pin\n}\n";
+        let items = after(src, "    pin");
+        assert_eq!(items.len(), 1, "{:?}", labels(&items));
+        assert_eq!(items[0].label, "ping()");
+        assert_eq!(items[0].insert_text, "ping()");
+        assert_eq!(items[0].insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    #[test]
+    fn overloaded_functions_are_all_completed_and_adjacent() {
+        let src = "fn greet(name: String) -> String {\n    name\n}\nfn greet(age: Integer) -> String {\n    \"hi\"\n}\nfn f() {\n    gre\n}\n";
+        let items = after(src, "    gre");
+        assert_eq!(items.len(), 2, "{:?}", labels(&items));
+        assert_eq!(items[0].filter_text.as_deref(), Some("greet"));
+        assert_eq!(items[1].filter_text.as_deref(), Some("greet"));
+        assert_eq!(
+            labels(&items),
+            vec![
+                "greet(name: String)".to_string(),
+                "greet(age: Integer)".to_string()
+            ]
+        );
+        assert_eq!(items[0].insert_text, "greet(${1:name})");
+        assert_eq!(items[1].insert_text, "greet(${1:age})");
+        assert!(items
+            .iter()
+            .all(|item| item.insert_text_format == INSERT_TEXT_SNIPPET));
+        // 同一个来源前缀，sortText 序号连续 → 重载相邻。
+        assert_eq!(items[0].sort_key[..3], items[1].sort_key[..3]);
+        let first: u32 = items[0].sort_key[3..].parse().unwrap();
+        let second: u32 = items[1].sort_key[3..].parse().unwrap();
+        assert_eq!(second, first + 1, "{} / {}", items[0].sort_key, items[1].sort_key);
+    }
+
+    #[test]
+    fn duplicate_identical_signature_is_completed_once() {
+        let src = "fn dup(a: Integer) -> Integer {\n    a\n}\nfn dup(a: Integer) -> Integer {\n    a\n}\nfn f() {\n    du\n}\n";
+        let items = after(src, "    du");
+        assert_eq!(items.len(), 1, "{:?}", labels(&items));
+        assert_eq!(items[0].label, "dup(a: Integer)");
+    }
+
+    #[test]
+    fn methods_also_get_signature_labels_and_snippets() {
+        let src = "class Counter {\n    fn inc(by: Integer) -> Integer {\n        by\n    }\n}\nfn f(c: Counter) {\n    c.inc\n}\n";
+        let items = after(src, "    c.inc");
+        assert_eq!(items.len(), 1, "{:?}", labels(&items));
+        assert_eq!(items[0].label, "inc(by: Integer)");
+        assert_eq!(items[0].insert_text, "inc(${1:by})");
+        assert_eq!(items[0].insert_text_format, INSERT_TEXT_SNIPPET);
+        assert_eq!(items[0].filter_text.as_deref(), Some("inc"));
     }
 
     // ---- S4 修饰器 ----
@@ -1820,7 +2107,8 @@ mod tests {
         let items = after(src, "Todo(");
         assert_eq!(labels(&items), vec!["id", "title", "createdAt"]);
         assert!(items.iter().all(|item| item.kind == KIND_FIELD));
-        assert_eq!(items[0].insert_text, "id: ");
+        assert_eq!(items[0].insert_text, "id: ${1}");
+        assert_eq!(items[0].insert_text_format, INSERT_TEXT_SNIPPET);
         assert!(items[2].detail.contains("default"), "{}", items[2].detail);
     }
 
@@ -1900,7 +2188,8 @@ mod tests {
     fn folding_matches_functions_but_yields_one_item() {
         let src = "fn GetName() -> Integer => 1\nfn f() {\n    get\n}\n";
         let items = after(src, "    get");
-        assert_eq!(labels(&items), vec!["GetName"]);
+        assert_eq!(labels(&items), vec!["GetName()"]);
+        assert_eq!(items[0].filter_text.as_deref(), Some("GetName"));
         assert_eq!(items[0].kind, KIND_FUNCTION);
         assert_eq!(items[0].sort_key.chars().nth(2), Some('1'));
     }
@@ -1909,7 +2198,8 @@ mod tests {
     fn case_sensitive_prefix_quality_is_zero() {
         let src = "fn getName() -> Integer => 1\nfn f() {\n    getName\n}\n";
         let items = after(src, "    getName");
-        assert_eq!(labels(&items), vec!["getName"]);
+        assert_eq!(labels(&items), vec!["getName()"]);
+        assert_eq!(items[0].filter_text.as_deref(), Some("getName"));
         assert_eq!(items[0].sort_key.chars().nth(2), Some('0'));
     }
 
