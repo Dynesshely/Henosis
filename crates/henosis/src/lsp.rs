@@ -4,7 +4,7 @@
 //! documentSymbol、completion（基础）、shutdown / exit。
 //! 未实现：semanticTokens、definition、hover、codeAction。
 
-use crate::fmt::format_source;
+use crate::fmt::{format_source, normalize_spacing, reindent};
 use crate::json::{self, Json};
 use crate::lint;
 use crate::parser::{Node, NodeKind, parse};
@@ -12,12 +12,40 @@ use crate::symbols::collect;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 
+/// LSP 主循环的栈大小。深嵌套源码即使有 parser 的深度上限兜底，
+/// 32 MiB 也是第二道防线：编辑器里出现的任何一处栈溢出都会直接杀掉进程。
+const LSP_STACK_SIZE: usize = 32 * 1024 * 1024;
+
 pub fn serve_stdio() -> std::io::Result<()> {
+    // 主循环跑在大栈线程里；请求级 panic 仍由循环内的 catch_unwind 兜住。
+    let builder = std::thread::Builder::new()
+        .name("henosis-lsp".to_string())
+        .stack_size(LSP_STACK_SIZE);
+    let worker = match builder.spawn(serve_stdio_loop) {
+        Ok(handle) => handle,
+        Err(err) => {
+            eprintln!("henosis lsp: 建不出 32 MiB 栈的线程（{err}），退回当前线程运行");
+            return serve_stdio_loop();
+        }
+    };
+    match worker.join() {
+        Ok(result) => result,
+        Err(payload) => {
+            eprintln!(
+                "henosis lsp: 主循环线程 panic：{}（已打印，进程按正常退出收尾）",
+                panic_message(&payload)
+            );
+            Ok(())
+        }
+    }
+}
+
+fn serve_stdio_loop() -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let stdout = std::io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
-    let mut docs: HashMap<String, String> = HashMap::new();
+    let mut state = ServerState::default();
 
     loop {
         let Some(body) = read_message(&mut reader)? else {
@@ -36,9 +64,39 @@ pub fn serve_stdio() -> std::io::Result<()> {
         }
         let id = message.get("id").cloned();
         let params = message.get("params").cloned().unwrap_or(Json::Null);
-        for out in handle(&method, &params, &mut docs, id.as_ref()) {
+        // 单次请求的 panic 不能带走整个语言服务器：编辑器正在输入半截代码时，
+        // 解析器偶发越界是必须兜住的，否则补全/高亮会整条断线。
+        let outputs = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle(&method, &params, &mut state, id.as_ref())
+        })) {
+            Ok(outputs) => outputs,
+            Err(payload) => {
+                eprintln!(
+                    "henosis lsp: 处理 `{method}` 时 panic：{}（已丢弃本次请求，进程继续）",
+                    panic_message(&payload)
+                );
+                if id.is_some() {
+                    // 请求方还在等响应，回 null 而不是让它挂到超时。
+                    vec![respond(id.as_ref(), Json::Null)]
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        for out in outputs {
             write_message(&mut writer, &out)?;
         }
+    }
+}
+
+/// 从 `catch_unwind` 的 payload 里取出可读信息。
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<非字符串 panic>".to_string()
     }
 }
 
@@ -55,19 +113,59 @@ fn empty_object() -> Json {
     Json::Obj(Vec::new())
 }
 
+/// 语言服务器跨请求保存的状态：打开中的文档 + initialize 传入的格式化选项。
+/// 放在 `docs` 旁边而不是全局 static，多实例（测试、并行客户端）互不串味。
+#[derive(Debug, Default)]
+struct ServerState {
+    docs: HashMap<String, String>,
+    /// `initializationOptions.format.reindent`，默认 false（与 CLI `format --stdin` 一致）。
+    format_reindent: bool,
+}
+
+/// core 格式化管线：与 CLI 的 `format --stdin [--reindent]` 完全一致。
+fn formatting_text(src: &str, reindent_enabled: bool) -> String {
+    if reindent_enabled {
+        format_source(&normalize_spacing(&reindent(src)))
+    } else {
+        format_source(src)
+    }
+}
+
+/// 从 initialize 参数里读 `initializationOptions.format.reindent`；缺失 / 非布尔按 false。
+fn reindent_option(params: &Json) -> bool {
+    matches!(
+        params
+            .get("initializationOptions")
+            .and_then(|options| options.get("format"))
+            .and_then(|format| format.get("reindent")),
+        Some(Json::Bool(true))
+    )
+}
+
 fn handle(
     method: &str,
     params: &Json,
-    docs: &mut HashMap<String, String>,
+    state: &mut ServerState,
     id: Option<&Json>,
 ) -> Vec<String> {
+    let docs = &mut state.docs;
     match method {
-        "initialize" => vec![respond(
+        "initialize" => {
+            state.format_reindent = reindent_option(params);
+            vec![respond(
             id,
             Json::Obj(vec![
                 (
                     "capabilities".into(),
                     Json::Obj(vec![
+                        // 扩展用它判断服务端 API 版本（缺省视为 1，破坏性变化 +1）
+                        (
+                            "experimental".into(),
+                            Json::Obj(vec![(
+                                "henosis".into(),
+                                Json::Obj(vec![("api".into(), Json::Num(1.0))]),
+                            )]),
+                        ),
                         ("textDocumentSync".into(), Json::Num(1.0)),
                         ("documentFormattingProvider".into(), Json::Bool(true)),
                         ("documentSymbolProvider".into(), Json::Bool(true)),
@@ -75,7 +173,13 @@ fn handle(
                             "completionProvider".into(),
                             Json::Obj(vec![(
                                 "triggerCharacters".into(),
-                                Json::Arr(vec![Json::Str(".".into()), Json::Str(":".into())]),
+                                Json::Arr(vec![
+                                    Json::Str(".".into()),
+                                    Json::Str(":".into()),
+                                    Json::Str("(".into()),
+                                    Json::Str(",".into()),
+                                    Json::Str("@".into()),
+                                ]),
                             )]),
                         ),
                         (
@@ -127,7 +231,8 @@ fn handle(
                     ]),
                 ),
             ]),
-        )],
+            )]
+        }
         "initialized" | "$/setTrace" => Vec::new(),
         "shutdown" => vec![respond(id, Json::Null)],
         "textDocument/didOpen" => {
@@ -159,7 +264,7 @@ fn handle(
         "textDocument/formatting" => {
             let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Arr(Vec::new()))] };
             let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Arr(Vec::new()))] };
-            let formatted = format_source(&crate::fmt::normalize_spacing(&crate::fmt::reindent(text)));
+            let formatted = formatting_text(text, state.format_reindent);
             if formatted == *text {
                 return vec![respond(id, Json::Arr(Vec::new()))];
             }
@@ -288,7 +393,11 @@ fn handle(
         "textDocument/completion" => {
             let Some(uri) = uri_of(params) else { return vec![respond(id, empty_object())] };
             let Some(text) = docs.get(&uri) else { return vec![respond(id, empty_object())] };
-            let items = completion_items(text);
+            // LSP 的 character 是 UTF-16 code unit；先换回字节偏移，再拆成行内字节列
+            let position = params.get("position").cloned().unwrap_or(Json::Null);
+            let byte = position_to_byte(text, &position);
+            let (line, column) = line_and_byte_column(text, byte);
+            let items = completion_items(text, line as u32, column as u32);
             vec![respond(
                 id,
                 Json::Obj(vec![("items".into(), Json::Arr(items))]),
@@ -703,29 +812,59 @@ fn document_symbols(text: &str) -> Vec<Json> {
         };
         let Some(name) = name else { continue };
         let start = parsed.tokens.get(node.start).map(|t| t.start).unwrap_or(0);
-        let (line, character) = offset_position(text, start);
+        // 声明的完整跨度：从首 token 到末 token 的结束位置。
+        let end = node
+            .end
+            .checked_sub(1)
+            .and_then(|i| parsed.tokens.get(i))
+            .map(|t| t.end)
+            .unwrap_or(start);
+        // 名字本身的范围：LSP 要求 selectionRange 是 range 的子区间，
+        // 名字长度按字节取，与源码里的标识符一致。
+        let name_end = (start + name.len()).min(text.len()).max(start);
+        let (start_line, start_char) = offset_position(text, start);
+        let (end_line, end_char) = offset_position(text, end.max(start));
+        let (sel_end_line, sel_end_char) = offset_position(text, name_end);
+        let range = Json::Obj(vec![
+            (
+                "start".into(),
+                Json::Obj(vec![
+                    ("line".into(), Json::Num(start_line as f64)),
+                    ("character".into(), Json::Num(start_char as f64)),
+                ]),
+            ),
+            (
+                "end".into(),
+                Json::Obj(vec![
+                    ("line".into(), Json::Num(end_line as f64)),
+                    ("character".into(), Json::Num(end_char as f64)),
+                ]),
+            ),
+        ]);
+        let selection_range = Json::Obj(vec![
+            (
+                "start".into(),
+                Json::Obj(vec![
+                    ("line".into(), Json::Num(start_line as f64)),
+                    ("character".into(), Json::Num(start_char as f64)),
+                ]),
+            ),
+            (
+                "end".into(),
+                Json::Obj(vec![
+                    ("line".into(), Json::Num(sel_end_line as f64)),
+                    ("character".into(), Json::Num(sel_end_char as f64)),
+                ]),
+            ),
+        ]);
         out.push(Json::Obj(vec![
             ("name".into(), Json::Str(name)),
             ("kind".into(), Json::Num(kind)),
-            (
-                "range".into(),
-                Json::Obj(vec![
-                    (
-                        "start".into(),
-                        Json::Obj(vec![
-                            ("line".into(), Json::Num(line as f64)),
-                            ("character".into(), Json::Num(character as f64)),
-                        ]),
-                    ),
-                    (
-                        "end".into(),
-                        Json::Obj(vec![
-                            ("line".into(), Json::Num(line as f64)),
-                            ("character".into(), Json::Num((character + 1) as f64)),
-                        ]),
-                    ),
-                ]),
-            ),
+            ("range".into(), range),
+            // 缺了 selectionRange，vscode-languageclient 会把它当成 SymbolInformation
+            // （那条路径要求 location），进而抛 Cannot read properties of undefined，
+            // 大纲与 Ctrl+Shift+O 直接失效。
+            ("selectionRange".into(), selection_range),
         ]));
     }
     out
@@ -738,38 +877,29 @@ fn type_alias_name(node: &Node) -> Option<String> {
         .and_then(|c| c.text.clone())
 }
 
-const KEYWORDS: &[&str] = &[
-    "let", "var", "const", "fn", "function", "class", "record", "interface", "extend", "implements",
-    "override", "macro", "comptime", "import", "as", "from", "for", "in", "while", "if", "then",
-    "else", "switch", "when", "return", "break", "continue", "test", "snapshot", "view",
-    "transaction", "on", "fail", "expect", "with", "quote", "builtIn", "true", "false", "null",
-    "and", "or", "not", "is", "by", "ref", "value",
-];
+/// 字节偏移 →（行号, 行内字节列）。补全逻辑要的是字节列，不是 UTF-16 列。
+fn line_and_byte_column(text: &str, byte: usize) -> (usize, usize) {
+    let byte = byte.min(text.len());
+    let upto = &text[..byte];
+    let line = upto.matches('\n').count();
+    let line_start = upto.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    (line, byte - line_start)
+}
 
-fn completion_items(text: &str) -> Vec<Json> {
-    let parsed = parse(text);
-    let table = collect(&parsed.root);
-    let mut items: Vec<Json> = Vec::new();
-    for symbol in table.symbols.iter().take(400) {
-        let kind = match symbol.kind {
-            "fn" => 3.0,
-            "class" | "record" | "interface" => 7.0,
-            "variant" => 20.0,
-            _ => 6.0,
-        };
-        items.push(Json::Obj(vec![
-            ("label".into(), Json::Str(symbol.name.clone())),
-            ("kind".into(), Json::Num(kind)),
-            ("detail".into(), Json::Str(symbol.kind.to_string())),
-        ]));
-    }
-    for keyword in KEYWORDS {
-        items.push(Json::Obj(vec![
-            ("label".into(), Json::Str((*keyword).into())),
-            ("kind".into(), Json::Num(14.0)),
-        ]));
-    }
-    items
+/// 把补全候选序列化成 LSP CompletionItem（排序走 sortText）。
+fn completion_items(text: &str, line: u32, column: u32) -> Vec<Json> {
+    crate::completion::complete(text, line, column)
+        .into_iter()
+        .map(|item| {
+            Json::Obj(vec![
+                ("label".into(), Json::Str(item.label)),
+                ("kind".into(), Json::Num(item.kind as f64)),
+                ("detail".into(), Json::Str(item.detail)),
+                ("insertText".into(), Json::Str(item.insert_text)),
+                ("sortText".into(), Json::Str(item.sort_key)),
+            ])
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -790,24 +920,58 @@ mod tests {
     }
 
     #[test]
-    fn completion_includes_declarations_and_keywords() {
-        let items = completion_items("fn helper() -> Integer => 1\n");
+    fn completion_is_context_aware() {
+        let text = "record Todo {\n    id: Integer\n    title: String\n}\nfn f(todo: Todo) {\n    todo.\n}\n";
+        let items = completion_items(text, 5, 9);
         let labels: Vec<String> = items
             .iter()
             .filter_map(|i| i.get("label").and_then(|l| l.as_str()).map(|l| l.to_string()))
             .collect();
-        assert!(labels.contains(&"helper".to_string()));
-        assert!(labels.contains(&"fn".to_string()));
+        assert_eq!(labels, vec!["id".to_string(), "title".to_string()], "{items:?}");
+    }
+
+    #[test]
+    fn completion_item_carries_lsp_fields() {
+        let text = "fn helper(a: Integer) {\n    hel\n}\n";
+        let items = completion_items(text, 1, 7);
+        assert_eq!(items.len(), 1, "{items:?}");
+        let item = &items[0];
+        assert_eq!(item.get("label").and_then(|v| v.as_str()), Some("helper"));
+        assert!(item.get("insertText").is_some());
+        assert!(item.get("sortText").is_some());
+        assert_eq!(item.get("kind").and_then(|v| v.as_num()), Some(3.0));
     }
 
     #[test]
     fn diagnostics_are_reported_for_open_document() {
-        let mut docs = HashMap::new();
+        let mut state = ServerState::default();
         let params = json::parse(r#"{"textDocument":{"uri":"file:///a.henosis","text":"fn f() -> Integer => 1\nfn f() -> Integer => 2\n"}}"#).unwrap();
-        docs.insert("file:///a.henosis".to_string(), "fn f() -> Integer => 1\nfn f() -> Integer => 2\n".to_string());
-        let out = handle("textDocument/didOpen", &params, &mut docs, None);
+        state.docs.insert("file:///a.henosis".to_string(), "fn f() -> Integer => 1\nfn f() -> Integer => 2\n".to_string());
+        let out = handle("textDocument/didOpen", &params, &mut state, None);
         assert_eq!(out.len(), 1);
         assert!(out[0].contains("duplicate-definition"), "{}", out[0]);
+    }
+
+    /// 格式化开关必须与 CLI 的 `--stdin` / `--stdin --reindent` 逐字对应：
+    /// 默认不重排版；开了以后结果等于 normalize_spacing(reindent(src))。
+    #[test]
+    fn formatting_reindent_option_selects_pipeline() {
+        let src = "fn   add( a:Integer,b:Integer ) {\nlet m = -a\nprint(m)\n}\n";
+        let plain = formatting_text(src, false);
+        let deep = formatting_text(src, true);
+        assert_ne!(plain, deep, "重排版开关没有产生差异");
+        assert_eq!(plain, format_source(src));
+        assert_eq!(deep, format_source(&normalize_spacing(&reindent(src))));
+        // 一元符号回归：重排版后仍应是 `= -a`，不能变成 `=- a`。
+        assert!(deep.contains("= -a"), "{deep}");
+        assert!(!deep.contains("=- a"), "{deep}");
+
+        let on = json::parse(r#"{"initializationOptions":{"format":{"reindent":true}}}"#).unwrap();
+        let off = json::parse(r#"{"initializationOptions":{"format":{"reindent":false}}}"#).unwrap();
+        let absent = json::parse("{}").unwrap();
+        assert!(reindent_option(&on));
+        assert!(!reindent_option(&off));
+        assert!(!reindent_option(&absent));
     }
 }
 

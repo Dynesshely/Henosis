@@ -20,6 +20,7 @@ pub mod modules;
 pub mod net;
 pub mod process;
 pub mod semantic;
+pub mod stdlib_members;
 pub mod time;
 pub mod value;
 pub mod scan;
