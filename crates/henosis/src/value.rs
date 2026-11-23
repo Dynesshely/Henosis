@@ -28,6 +28,8 @@ pub enum Value {
     Fn(String),
     /// `quote { ... }` 的产物：语法片段的源码文本（见 0026）
     Ast(String),
+    /// 共享可变单元：闭包按值捕获句柄即可共享状态（见 0028）
+    Cell(Rc<RefCell<Value>>),
 }
 
 impl Value {
@@ -146,6 +148,7 @@ impl fmt::Display for Value {
             Value::Unit => Ok(()),
             Value::Fn(name) => write!(f, "<fn {name}>"),
             Value::Ast(text) => write!(f, "{text}"),
+            Value::Cell(inner) => write!(f, "<cell {}>", inner.borrow()),
         }
     }
 }

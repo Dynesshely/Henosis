@@ -231,6 +231,8 @@ pub struct Interp<'a> {
     last_hit: Option<(std::rc::Rc<str>, usize)>,
     /// 正在求值 comptime 块（块内禁止 IO）
     in_comptime: bool,
+    /// 闭包执行时，捕获环境占的作用域层数；用于拒绝「改外层 var」
+    closure_env_depth: Option<usize>,
     /// comptime 块的结果缓存（按节点起点）
     comptime_cache: HashMap<usize, Value>,
     /// 具名宏：名字 → 声明节点
@@ -588,6 +590,7 @@ impl<'a> Interp<'a> {
             scoped_blocks: blocks_with_bindings(&parsed.root),
             last_hit: None,
             in_comptime: false,
+            closure_env_depth: None,
             comptime_cache: HashMap::new(),
             macros: HashMap::new(),
             expansion_seq: 0,
@@ -775,8 +778,17 @@ impl<'a> Interp<'a> {
     }
 
     fn assign(&mut self, name: &str, value: Value, start: usize) -> R<()> {
-        for scope in self.scopes.iter_mut().rev() {
+        for (index, scope) in self.scopes.iter_mut().enumerate().rev() {
             if let Some(b) = scope.get_mut(name) {
+                // 闭包按值捕获环境，改它只会改副本——静默无效比报错更糟
+                if let Some(depth) = self.closure_env_depth {
+                    if index < depth {
+                        return Err(self.err(
+                            start,
+                            format!("闭包不能修改外层绑定 {name}；要共享状态请用 Cell"),
+                        ));
+                    }
+                }
                 if !b.mutable {
                     return Err(self.err(start, format!("{name} 是不可变绑定")));
                 }
@@ -2111,6 +2123,10 @@ fn node_span(node: &Node) -> usize {
                     )),
                 };
             }
+            "Cell" => {
+                let inner = args.into_iter().next().unwrap_or(Value::Unit);
+                return Ok(Value::Cell(std::rc::Rc::new(std::cell::RefCell::new(inner))));
+            }
             "Ok" => return Ok(Value::Ok(Box::new(args.into_iter().next().unwrap_or(Value::Unit)))),
             "Err" => return Ok(Value::Err(Box::new(args.into_iter().next().unwrap_or(Value::Unit)))),
             "print" | "write" => {
@@ -2181,6 +2197,7 @@ impl<'a> Interp<'a> {
                 .map(|(_, v)| v.clone())
                 .ok_or_else(|| self.err(node.start, format!("没有字段 {field_name}"))),
             (Value::List(shared), "length") => Ok(Value::Int(shared.borrow().len() as i128)),
+            (Value::Cell(inner), "value") => Ok(inner.borrow().clone()),
             (Value::Map(entries), "length") => Ok(Value::Int(entries.len() as i128)),
             (Value::Map(entries), key) => entries
                 .iter()
@@ -2272,6 +2289,8 @@ impl<'a> Interp<'a> {
         let env = def.env.clone();
 
         let saved = std::mem::replace(&mut self.scopes, env);
+        let env_depth = self.scopes.len();
+        let previous_depth = self.closure_env_depth.replace(env_depth);
         self.push_scope();
         for (param, value) in params.iter().zip(args) {
             self.bind(param, value, true);
@@ -3089,6 +3108,42 @@ impl<'a> Interp<'a> {
                 _ => Ok(None),
                 }
             }
+            Value::Cell(inner) => match name {
+                // advance(.after) = 先取当前值再推进；advance(.before) = 先推进再取
+                "advance" => {
+                    let mode = match args.first() {
+                        Some(Value::Str(text)) => text.trim_start_matches('.').to_string(),
+                        _ => return Err(bad(self, "advance 需要 .after 或 .before")),
+                    };
+                    let step = match args.get(1) {
+                        Some(Value::Int(n)) => *n,
+                        Some(_) => return Err(bad(self, "advance 的步长必须是整数")),
+                        None => 1,
+                    };
+                    let current = inner.borrow().clone();
+                    let Value::Int(value) = current else {
+                        return Err(bad(self, "advance 需要整数单元"));
+                    };
+                    let next = value + step;
+                    match mode.as_str() {
+                        "after" => {
+                            *inner.borrow_mut() = Value::Int(next);
+                            Ok(Some(Value::Int(value)))
+                        }
+                        "before" => {
+                            *inner.borrow_mut() = Value::Int(next);
+                            Ok(Some(Value::Int(next)))
+                        }
+                        other => Err(self.err(start, format!("advance 不认识 .{other}"))),
+                    }
+                }
+                "jump" => {
+                    let value = args.first().cloned().unwrap_or(Value::Int(0));
+                    *inner.borrow_mut() = value;
+                    Ok(Some(Value::Unit))
+                }
+                _ => Ok(None),
+            },
             Value::Map(entries) => match name {
                 "isEmpty" => Ok(Some(Value::Bool(entries.is_empty()))),
                 "get" => {
@@ -3773,6 +3828,25 @@ mod tests {
         assert_eq!(out("print(Integer(1e7))\n"), "10000000\n");
         let err = run("print(Integer(1.5))\n").unwrap_err();
         assert!(err.message.contains("不能精确表示"), "{}", err.message);
+    }
+
+
+    #[test]
+    fn cell_advances_in_both_directions() {
+        let src = concat!(
+            "let i = Cell(0)\n",
+            "print(i.advance(.after))\n",   // 先用后改 → 0\n",
+            "print(i.value)\n",             // 1\n",
+            "print(i.advance(.before))\n"   // 先改后用 → 2\n"
+        );
+        assert_eq!(out(src), "0\n1\n2\n");
+    }
+
+    #[test]
+    fn closures_cannot_write_outer_bindings() {
+        let src = "var c = 0\nlet f = () => {\n    c = c + 1\n    c\n}\nprint(f())\n";
+        let err = run(src).unwrap_err();
+        assert!(err.message.contains("请用 Cell"), "{}", err.message);
     }
 
 }

@@ -287,6 +287,8 @@ fn to_json(value: &Value, depth: usize) -> Result<Json, String> {
         Value::Variant(name) => Json::Str(name.clone()),
         // 语法片段没有结构化表示，按文本序列化（见 0026）
         Value::Ast(text) => Json::Str(text.clone()),
+        // 共享单元没有结构化表示，按内部值序列化
+        Value::Cell(inner) => to_json(&inner.borrow(), depth + 1)?,
         Value::List(shared) => Json::Arr(
             shared
                 .borrow()
