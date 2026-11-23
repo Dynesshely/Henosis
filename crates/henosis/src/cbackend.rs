@@ -986,8 +986,19 @@ impl<'a> Backend<'a> {
                         .map(|c| self.expr_ctype(c))
                         .unwrap_or_else(|| "hi_int".to_string());
                 }
-                if matches!(text.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=" | "and" | "or" | "is" | "is not") {
+                if matches!(
+                    text.as_str(),
+                    "==" | "!=" | "<" | "<=" | ">" | ">=" | "and" | "or" | "xor" | "is" | "is not"
+                ) {
                     return "int".to_string();
+                }
+                // 位运算与取模是整数，不是布尔（Boolean 在 C 侧用 int 表示）
+                if matches!(
+                    text.as_str(),
+                    "|" | "bitor" | "^" | "bitxor" | "&" | "bitand" | "<<" | "bitshl" | ">>"
+                        | "bitshr" | "mod"
+                ) {
+                    return "hi_int".to_string();
                 }
                 if text == "??" {
                     return node
@@ -1500,6 +1511,12 @@ impl<'a> Backend<'a> {
                     Some(child) => self.emit_expr(child)?,
                     None => return Err("定长列表缺少长度表达式".to_string()),
                 };
+                if let Some(seed) = node.children.get(1) {
+                    let value = self.emit_expr(seed)?;
+                    return Ok(format!(
+                        "(hi_ilist){{ {length}, hi_list_filled({length}, {value}) }}"
+                    ));
+                }
                 return Ok(format!("(hi_ilist){{ {length}, hi_list_zeroed({length}) }}"));
             }
             NodeKind::Map => {
@@ -1835,6 +1852,13 @@ impl<'a> Backend<'a> {
         }
         let code = match op.as_str() {
             "and" => format!("({left} && {right})"),
+            "xor" => format!("({left} != {right})"),
+            "|" | "bitor" => format!("({left} | {right})"),
+            "^" | "bitxor" => format!("({left} ^ {right})"),
+            "&" | "bitand" => format!("({left} & {right})"),
+            "<<" | "bitshl" => format!("({left} << {right})"),
+            ">>" | "bitshr" => format!("({left} >> {right})"),
+            "mod" => format!("(hi_check_div({right}), {left} % {right})"),
             "or" => format!("({left} || {right})"),
             "is" => format!("({left} == {right})"),
             "is not" => format!("({left} != {right})"),
