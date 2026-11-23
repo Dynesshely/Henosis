@@ -1013,7 +1013,25 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
                     .trim_start_matches("?.")
                     .trim_start_matches('.')
                     .to_string();
-                return builtin_member_vty(&infer_vty(receiver, env), &member);
+                // 静态调用：Json.parse(x) —— 接收者是类型名，不是变量
+                if receiver.kind == NodeKind::Name {
+                    let base = receiver.text.clone().unwrap_or_default();
+                    if !env.vars.contains_key(&base) && is_stdlib_type(&base) {
+                        if let Some(ty) = stdlib_member_vty(&base, &member, true) {
+                            return ty;
+                        }
+                    }
+                }
+                let receiver_ty = infer_vty(receiver, env);
+                let mut result = builtin_member_vty(&receiver_ty, &member);
+                if !result.is_known() {
+                    if let Vty::Named(name) = &receiver_ty {
+                        if let Some(ty) = stdlib_member_vty(name, &member, false) {
+                            result = ty;
+                        }
+                    }
+                }
+                return result;
             }
             if callee.kind != NodeKind::Name {
                 return Vty::Unknown;
@@ -1047,7 +1065,15 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
                 receiver_ty = (**inner).clone();
                 wrap = true;
             }
-            let result = builtin_member_vty(&receiver_ty, &member);
+            let mut result = builtin_member_vty(&receiver_ty, &member);
+            // 标准库门面类型的属性，如 t.zone / t.unix
+            if !result.is_known() {
+                if let Vty::Named(name) = &receiver_ty {
+                    if let Some(ty) = stdlib_member_vty(name, &member, false) {
+                        result = ty;
+                    }
+                }
+            }
             if wrap && result.is_known() {
                 Vty::Nullable(Box::new(result))
             } else {
@@ -1134,6 +1160,82 @@ fn narrow_from_condition(cond: &Node, env: &TyEnv) -> Option<(String, Vty)> {
     }
     // `x != null` 在 then 分支成立；`x == null` 在 else 分支成立
     Some((name, *inner))
+}
+
+// ---- 标准库 API 面的类型（见 0024）----
+//
+// 签名的事实源是 docs/stdlib，经 scripts/gen-stdlib-members.ps1 生成到
+// stdlib_members.rs。这里只做「从签名里取返回类型」这一件事，不再手抄一份。
+
+/// 从签名原文里取 `-> 返回类型` 那一段。
+fn return_type_text(signature: &str) -> Option<&str> {
+    let at = signature.find("-> ")?;
+    Some(signature[at + 3..].trim())
+}
+
+/// 把类型名文本转成 Vty。认不出来的（泛型参数、未知类型）返回 Unknown。
+fn vty_of_type_text(text: &str) -> Vty {
+    let text = text.trim();
+    if text.is_empty() {
+        return Vty::Unknown;
+    }
+    if let Some(inner) = text.strip_suffix('?') {
+        let inner = vty_of_type_text(inner);
+        return if inner.is_known() {
+            Vty::Nullable(Box::new(inner))
+        } else {
+            Vty::Unknown
+        };
+    }
+    if let Some(rest) = text.strip_prefix("List<") {
+        let inner = rest.trim_end_matches('>');
+        let inner = vty_of_type_text(inner);
+        return if inner.is_known() {
+            Vty::List(Box::new(inner))
+        } else {
+            Vty::Unknown
+        };
+    }
+    if text.starts_with("Map<") || text.starts_with("Result<") {
+        // 多参数泛型本阶段不展开：拆开容易猜错，宁可不猜
+        return Vty::Unknown;
+    }
+    if text.contains('<') {
+        return Vty::Unknown;
+    }
+    // 单个大写字母是类型参数（T / U / E），不是具体类型
+    if text.len() == 1 && text.chars().all(|c| c.is_ascii_uppercase()) {
+        return Vty::Unknown;
+    }
+    vty_of_name(text)
+}
+
+/// 查标准库成员表：给类型名与成员名，返回它的返回类型。
+///
+/// `want_static` 区分 `Json.parse(...)` 与 `d.add(...)`——同名成员在两者上可能有不同签名。
+fn stdlib_member_vty(type_name: &str, member: &str, want_static: bool) -> Option<Vty> {
+    for (owner, members) in crate::stdlib_members::STD_MEMBERS {
+        if *owner != type_name {
+            continue;
+        }
+        for (name, signature, is_static) in *members {
+            if *name != member || *is_static != want_static {
+                continue;
+            }
+            let ty = return_type_text(signature)
+                .map(vty_of_type_text)
+                .unwrap_or(Vty::Unknown);
+            return Some(ty);
+        }
+    }
+    None
+}
+
+/// 这个类型名是不是标准库门面里的类型。
+fn is_stdlib_type(name: &str) -> bool {
+    crate::stdlib_members::STD_MEMBERS
+        .iter()
+        .any(|(owner, _)| *owner == name)
 }
 
 fn typing_check(root: &Node) -> Vec<CheckError> {
@@ -1395,4 +1497,32 @@ mod typing_tests {
         assert!(!found.is_empty(), "可空链的结果不该被当成非空");
     }
 
+
+    #[test]
+    fn stdlib_property_types_are_known() {
+        // t.unix 的签名是 t.unix -> Integer
+        let found = messages(
+            "let t: DateTime = DateTime.now()\nlet u: Text = t.unix\nprint(u)\n"
+        );
+        assert!(found.iter().any(|m| m.contains("初值是 Integer")), "{found:?}");
+    }
+
+    #[test]
+    fn stdlib_instance_method_types_are_known() {
+        // t.add(...) 的签名是 t.add(d: Duration) -> DateTime
+        let found = messages(
+            "let t: DateTime = DateTime.now()\nlet n: Integer = t.add(Duration.of(days: 1))\nprint(n)\n"
+        );
+        assert!(found.iter().any(|m| m.contains("初值是 DateTime")), "{found:?}");
+    }
+
+    #[test]
+    fn result_returning_stdlib_calls_stay_unknown() {
+        // DateTime.parse 返回 Result<...>，本阶段不展开，放行
+        assert!(messages(
+            "let d: DateTime = DateTime.parse(\"2026-01-01\")\nprint(d)\n"
+        )
+        .is_empty());
+    }
 }
+
