@@ -26,6 +26,8 @@ pub enum Value {
     Err(Box<Value>),
     Unit,
     Fn(String),
+    /// `quote { ... }` 的产物：语法片段的源码文本（见 0026）
+    Ast(String),
 }
 
 impl Value {
@@ -143,6 +145,7 @@ impl fmt::Display for Value {
             }
             Value::Unit => Ok(()),
             Value::Fn(name) => write!(f, "<fn {name}>"),
+            Value::Ast(text) => write!(f, "{text}"),
         }
     }
 }

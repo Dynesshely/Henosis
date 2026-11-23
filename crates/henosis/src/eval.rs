@@ -167,6 +167,10 @@ pub struct Interp<'a> {
     scoped_blocks: std::collections::HashSet<usize>,
     /// 最内层作用域的命中缓存：(名字, 条目下标)
     last_hit: Option<(std::rc::Rc<str>, usize)>,
+    /// 正在求值 comptime 块（块内禁止 IO）
+    in_comptime: bool,
+    /// comptime 块的结果缓存（按节点起点）
+    comptime_cache: HashMap<usize, Value>,
     out: String,
     steps: usize,
 }
@@ -324,7 +328,6 @@ pub fn run_modules(units: &[(String, String)]) -> R<String> {
                 | NodeKind::Test
                 | NodeKind::Extend
                 | NodeKind::TypeAlias
-                | NodeKind::Macro
                 | NodeKind::DecorationSet
         ) {
             continue;
@@ -358,7 +361,6 @@ pub fn run(src: &str) -> R<String> {
                 | NodeKind::Test
                 | NodeKind::Extend
                 | NodeKind::TypeAlias
-                | NodeKind::Macro
                 | NodeKind::DecorationSet
         ) {
             continue;
@@ -507,6 +509,8 @@ impl<'a> Interp<'a> {
             scope_pool: Vec::new(),
             scoped_blocks: blocks_with_bindings(&parsed.root),
             last_hit: None,
+            in_comptime: false,
+            comptime_cache: HashMap::new(),
             out: String::new(),
             steps: 0,
         }
@@ -702,6 +706,38 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// comptime 块的求值：按节点缓存，块内禁止 IO（见 0026）。
+    fn eval_comptime(&mut self, node: &Node) -> R<Value> {
+        if let Some(cached) = self.comptime_cache.get(&node.start) {
+            return Ok(cached.clone());
+        }
+        let saved = self.in_comptime;
+        self.in_comptime = true;
+        let result = node
+            .children
+            .iter()
+            .find(|c| matches!(c.kind, NodeKind::Block | NodeKind::ExprStmt))
+            .map(|body| self.exec_stmt(body))
+            .unwrap_or(Ok(Flow::Value(Value::Unit)));
+        self.in_comptime = saved;
+        let value = match result? {
+            Flow::Value(v) => v,
+            Flow::Return(v) => v,
+            Flow::Break | Flow::Continue => Value::Unit,
+        };
+        self.comptime_cache.insert(node.start, value.clone());
+        Ok(value)
+    }
+    /// comptime 块内禁止 IO（见 0026）。
+    fn forbid_io_in_comptime(&self, start: usize, what: &str) -> R<()> {
+        if self.in_comptime {
+            return Err(self.err(
+                start,
+                format!("comptime 块内不能执行 IO：{what}（见 0026）"),
+            ));
+        }
+        Ok(())
+    }
     fn exec_stmt(&mut self, node: &Node) -> R<Flow> {
         self.tick()?;
         match node.kind {
@@ -748,6 +784,12 @@ impl<'a> Interp<'a> {
             NodeKind::Switch => self.eval_switch(node).map(Flow::Value),
             NodeKind::If => self.exec_if(node),
             NodeKind::While => self.exec_while(node),
+            // comptime { ... }：同一次运行内只求值一次，块内禁止 IO（见 0026）
+            NodeKind::Macro if node.text.is_none() => {
+                let value = self.eval_comptime(node)?;
+                Ok(Flow::Value(value))
+            }
+            NodeKind::Macro => Ok(Flow::Value(Value::Unit)),
             NodeKind::For => self.exec_for(node),
             // 声明类节点在解释器里没有运行时效果，直接跳过
             NodeKind::Fn
@@ -761,7 +803,6 @@ impl<'a> Interp<'a> {
             | NodeKind::Namespace
             | NodeKind::Using
             | NodeKind::Extend
-            | NodeKind::Macro
             | NodeKind::DecorationSet
             | NodeKind::Transaction => Ok(Flow::Value(Value::Unit)),
             // 其余节点按表达式求值（switch 分支体可能是裸表达式）
@@ -1318,6 +1359,34 @@ fn node_span(node: &Node) -> usize {
                 }
             }
             NodeKind::Member => self.member_property(node),
+            // comptime { ... } 作为表达式（见 0026）
+            NodeKind::Macro if node.text.is_none() => self.eval_comptime(node),
+            // quote { ... }：产出语法片段的源码文本（见 0026）
+            NodeKind::Quote => {
+                let block = node
+                    .children
+                    .first()
+                    .ok_or_else(|| self.err(node.start, "quote 缺少内容"))?;
+                let start = self
+                    .tokens
+                    .get(block.start)
+                    .map(|t| t.start)
+                    .unwrap_or(0);
+                let end = self
+                    .tokens
+                    .get(block.end.saturating_sub(1))
+                    .map(|t| t.end)
+                    .unwrap_or(start);
+                let text = self.src[start.min(self.src.len())..end.min(self.src.len())]
+                    .trim();
+                // 去掉最外层花括号，只留里面的片段
+                let inner = text
+                    .strip_prefix('{')
+                    .and_then(|t| t.strip_suffix('}'))
+                    .unwrap_or(text)
+                    .trim();
+                Ok(Value::Ast(inner.to_string()))
+            }
             NodeKind::Lambda => {
                 let params = node
                     .children
@@ -1786,6 +1855,7 @@ fn node_span(node: &Node) -> usize {
             "Ok" => return Ok(Value::Ok(Box::new(args.into_iter().next().unwrap_or(Value::Unit)))),
             "Err" => return Ok(Value::Err(Box::new(args.into_iter().next().unwrap_or(Value::Unit)))),
             "print" | "write" => {
+                self.forbid_io_in_comptime(node.start, &name)?;
                 for value in &args {
                     let text = value.to_string();
                     self.out.push_str(&text);
@@ -3320,4 +3390,27 @@ mod tests {
             "13\n"
         );
     }
+
+    #[test]
+    fn quote_yields_source_text() {
+        assert_eq!(out("print(quote { a + b })\n"), "a + b\n");
+    }
+
+    #[test]
+    fn comptime_evaluates_to_a_value() {
+        assert_eq!(out("let t = comptime { 3 * 4 }\nprint(t)\n"), "12\n");
+    }
+
+    #[test]
+    fn comptime_runs_only_once() {
+        let src = "var n = 0\nfor i in 0..3 {\n    let v = comptime { n = n + 1 }\n    print(v)\n}\nprint(n)\n";
+        assert_eq!(out(src), "1\n1\n1\n1\n");
+    }
+
+    #[test]
+    fn comptime_rejects_io() {
+        let err = run("comptime { print(1) }\n").unwrap_err();
+        assert!(err.message.contains("comptime 块内不能执行 IO"), "{}", err.message);
+    }
+
 }

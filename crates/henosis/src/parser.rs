@@ -1764,6 +1764,13 @@ impl<'a> Parser<'a> {
                     let end = block.end;
                     return Some(Node { kind: NodeKind::Quote, start, end, text: None, children: vec![block] });
                 }
+                // comptime { ... } 在表达式位置也成立（见 0026）
+                if t == "comptime" && self.text_at(self.pos + 1) == "{" {
+                    self.pos += 1;
+                    let block = self.parse_block();
+                    let end = block.end;
+                    return Some(Node { kind: NodeKind::Macro, start, end, text: None, children: vec![block] });
+                }
                 if t == "if" { return self.parse_if_expr(start); }
                 if t == "switch" { return self.parse_switch_expr(start); }
                 if self.text_at(self.pos + 1) == "=>" && !self.in_pattern {
