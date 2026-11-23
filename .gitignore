@@ -17,6 +17,9 @@
 *.ilk
 *.wasm
 
+# henosis build 不带 --out 时会在当前目录生成的产物（AGENTS.md 第九条）
+/*.c
+
 # 依赖与缓存
 node_modules/
 __pycache__/

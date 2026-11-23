@@ -1,6 +1,6 @@
 # 生态：编辑器支持
 
-本目录面向**实现者**：另一个会话会据此开发 VS Code 扩展。文档只描述约定与事实，不描述编辑器插件的内部实现。
+本目录面向**实现者**：描述编辑器支持的全部约定与事实。扩展本身在 `editors/vscode/`，与 CLI 同仓演进。
 
 ## 文档地图
 
@@ -23,15 +23,19 @@
 
 | 依赖 | 状态 |
 |---|---|
-| `henosis format` | ✅ 已实现 |
-| `henosis parse` / `symbols` / `resolve` / `check` / `stats` | ✅ 已实现（调试用，非稳定接口） |
-| `henosis lsp --stdio` | ❌ **未实现**，契约见 [lsp.md](lsp.md) |
-| `.henosis` 文件关联与图标 | ❌ 未提供 |
+| `henosis format`（含 `--stdin` / `--reindent`） | ✅ 已实现 |
+| `henosis lint` / `parse` / `symbols` / `check` / `stats` | ✅ 已实现（`lint` 稳定，其余调试用） |
+| `henosis lsp --stdio`（补全 / 诊断 / 语义高亮 / 符号 / 悬停 / 定义 / 格式化） | ✅ 已实现，契约见 [lsp.md](lsp.md) |
+| `henosis describe --json` | ✅ 已实现（关键字 / 类型 / 别名 / 运算符 / 修饰器清单） |
+| `.henosis` 文件关联与图标 | ✅ 已提供（`editors/vscode`） |
 
-因此扩展的第一阶段可以**不依赖 LSP** 就能上线：
+两个阶段都已完成：
 
-1. 阶段一：语言注册 + TextMate 语法 + 文件图标 + 格式化命令（调用 `henosis format --stdout`）。**零协议代码**。
-2. 阶段二：等 `henosis lsp` 就绪后接入诊断、补全、语义高亮、跳转。
+1. 阶段一（无协议）：语言注册 + TextMate 语法 + 图标 + 格式化命令。
+2. 阶段二（LSP）：补全、诊断、语义高亮、符号、悬停、定义、服务端格式化；服务端不可用时回退 CLI 格式化。
+
+扩展侧现在只做绑定：可执行文件定位（ADR 0029）、进程生命周期、能力展示、UI 入口。
+语言清单由 `henosis describe --json` 提供，`tools/describe-drift` 守护语法高亮表不落后。
 
 ## 语言 id 与文件
 
@@ -39,8 +43,8 @@
 |---|---|
 | 语言 id | `henosis` |
 | 扩展名 | `.henosis` |
-| 配置文件名 | `henosis.toml`（预留，尚未定义） |
-| 格式化命令 | `henosis format --stdout <file>` |
+| 配置文件名 | `henosis.toml`（已定义，见 [ADR 0029](../decisions/0029-henosis.toml.md)） |
+| 格式化命令 | `henosis format --stdin`（编辑器）/ `format --check`（CI） |
 
 ## 与语言本身的边界
 
