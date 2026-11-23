@@ -137,7 +137,7 @@ pub fn parse(src: &str) -> ParseResult {
     ParseResult { root, diags, tokens, src_len: src.len(), stats }
 }
 
-const BLOCK_KEYWORDS: &[&str] = &[
+pub const BLOCK_KEYWORDS: &[&str] = &[
     "fn", "function", "class", "record", "interface", "extend", "macro", "comptime",
     "test", "snapshot", "decoration-set", "view", "transaction",
 ];
@@ -2405,4 +2405,47 @@ mod tests {
         assert!(node.children.iter().any(|c| c.kind == NodeKind::Type));
     }
 
+}
+
+/// 机器可读清单：关键字、内建类型、运算符与 API 版本。
+///
+/// 编辑器的高亮表、补全候选、lint 规则都应当从这里取，而不是各自抄一份。
+pub fn describe_json() -> String {
+    const OTHER_KEYWORDS: &[&str] = &[
+        "let", "var", "const", "import", "namespace", "using", "type", "break",
+        "continue", "with", "expect", "override", "on", "fail", "for", "while",
+        "if", "switch", "then", "when", "quote", "not", "and", "or", "xor", "mod",
+        "is", "true", "false", "null", "by", "ref", "filled",
+    ];
+    let mut out = String::from("{\"api\":1,\"keywords\":[");
+    let mut first = true;
+    for word in BLOCK_KEYWORDS.iter().chain(OTHER_KEYWORDS.iter()) {
+        if !first { out.push(','); }
+        first = false;
+        out.push_str(&format!("\"{word}\""));
+    }
+    out.push(']');
+    out.push_str(",\"builtin_types\":[\"Integer\",\"Number\",\"Text\",\"Boolean\",\"None\",\"List\",\"Map\",\"Result\"]");
+    out.push_str(",\"type_aliases\":{\"int\":\"Integer\",\"bool\":\"Boolean\",\"string\":\"Text\",\"float\":\"Number\"}");
+    out.push_str(",\"unary_operators\":[\"not\",\"!\",\"-\",\"~\",\"bitnot\",\"assert\",\"return\"]");
+    out.push_str(",\"operators\":[");
+    let ops: &[(&str, u8)] = &[
+        ("=", 0), ("|>", 1), ("or", 2), ("xor", 3), ("and", 4), ("??", 5),
+        ("==", 6), ("!=", 6), ("<", 6), ("<=", 6), (">", 6), (">=", 6), ("is", 6),
+        ("..", 7), ("...", 7),
+        ("|", 8), ("bitor", 8), ("^", 9), ("bitxor", 9), ("&", 10), ("bitand", 10),
+        ("<<", 11), ("bitshl", 11), (">>", 11), ("bitshr", 11),
+        ("+", 12), ("-", 12), ("*", 13), ("/", 13), ("%", 13), ("mod", 13), ("**", 14),
+    ];
+    for (index, (text, prec)) in ops.iter().enumerate() {
+        if index > 0 { out.push(','); }
+        out.push_str(&format!("{{\"text\":\"{text}\",\"precedence\":{prec}}}"));
+    }
+    out.push(']');
+    out.push_str(",\"pairs\":[{\"open\":\"(\",\"close\":\")\"},{\"open\":\"[\",\"close\":\"]\"},{\"open\":\"{\",\"close\":\"}\"},{\"open\":\"$$\",\"close\":\"$$\"}]");
+    out.push_str(",\"decorators\":[]");
+    out.push_str(",\"file_header_markers\":[]");
+    out.push_str(",\"numeric_suffixes\":[]");
+    out.push('}');
+    out
 }
