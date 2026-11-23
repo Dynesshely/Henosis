@@ -1,6 +1,6 @@
 # 交接：`Cell` 的原生后端支持
 
-日期：2026-11-23　状态：**未完成**（解释器已可用，两个后端明确报错）
+日期：2026-11-23　状态：**已完成**（2026-11-23，提交 `4a219fe`；三路输出逐字节一致）
 
 ## 目标
 
@@ -153,3 +153,33 @@ LLVM 侧 `xor` 没有实现（会报「不支持运算符 xor」）。原因是*
 
 **不要把半成品留在树里。** 这次尝试失败后我选择整批回滚而不是留个「大概能用」的补丁，
 因为后端的错误是静默的——它不会让你看见红字，只会让程序输出不对的数字。
+---
+
+## 完成后记（2026-11-23）
+
+两个后端都已支持 `Cell`，提交为 `4a219fe`。
+
+### 与本文的偏差（实施时发现）
+
+1. **方法分派比文档更靠前**：必须放在「通用实参求值」之前——`.after` 是 `DotName`，先走参数循环会报「不支持表达式 DotName」。
+   仍然满足文档要求的「在 `hi_map` 分派之前」。
+2. **文档漏了 `expr_ctype` 的 Name → `hi_cell*`**：不加则 `i.advance(...)` 的接收者被当成 `hi_int`，分派根本走不到。
+3. **`.value` 的类型判断收紧**为「接收者确实在 `cells` 里」，避免和其它 record 的同名 `value` 字段冲突。
+4. **顺带修了一个既有 bug**：C 后端把字面量 `false` 先当浮点（因为含 `e`），导致 `print(true)` 输出 `1.0`。三路对拍时暴露，`true`/`false` 判断已提到浮点判断之前。
+5. **LLVM 覆盖率基线也 +1**（文档只提了 C 侧）。
+
+### 验证（可复现）
+
+```powershell
+.\target\debug\henosis.exe run  examples\runnable\29-cells.henosis
+.\target\debug\henosis.exe build examples\runnable\29-cells.henosis --out target\c.exe     ; target\c.exe
+.\target\debug\henosis.exe build examples\runnable\29-cells.henosis --llvm --out target\l.exe ; target\l.exe
+```
+
+三路输出均为 `0 1 2 2 4 10`，SHA-256 相同（`c9b3606d…`），与 `29-cells.out` 逐字节一致。
+`cargo test` 全绿（268 库 + 16 corpus + runnable + 两个后端），`format --check examples` 退出 0，`lint examples/runnable` 零诊断。
+
+### 仍然存在的偏差（已知、可接受）
+
+1. **`jump` 的返回值**：解释器返回 `Unit`，而 `hi_cell_jump` 返回设定值；`print(i.jump(10))` 这类写法仍不一致。要彻底对齐需要引入 void/Unit 的运行时表示。
+2. **`Cell` 只支持局部变量**：后端靠「变量名集合」识别，作为函数参数或字段时不支持——与现有后端的无类型限制一致。
