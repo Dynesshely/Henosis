@@ -31,7 +31,7 @@
 | 标准库 | ✅ **14 个模块**全部落地（[stdlib/](stdlib/README.md)） |
 | LSP | ✅ 诊断 / 语义高亮 / 格式化 / 补全 / 悬停 / 跳转 / 折叠 / 修复 |
 | 模块系统 | ✅ 命名空间绑定文件结构，`import` / `using`（[0021](decisions/0021-module-system.md)） |
-| 测试 | **250 个**，源码约 1.8 万行 |
+| 测试 | **256 个**，源码约 1.8 万行 |
 ## 仓库结构
 
 ```
@@ -57,7 +57,7 @@ crates/henosis/          单 crate：前端 + 解释器 + 双后端 + LSP
   src/completion.rs      补全候选
   src/scan.rs            引号感知的扫描工具
   tests/corpus.rs        corpus 测试（示例即规范）
-  tests/runnable.rs      22 个可运行用例的期望输出
+  tests/runnable.rs      26 个可运行用例的期望输出
   tests/cbackend.rs      C 后端一致性 + 覆盖率基线
   tests/llvm.rs          LLVM 后端一致性 + 覆盖率基线
 examples/                语法样本与场景示例

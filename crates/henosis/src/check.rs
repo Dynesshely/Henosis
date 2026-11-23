@@ -200,6 +200,7 @@ pub fn check(root: &Node, table: &SymbolTable) -> Vec<CheckError> {
         &mut errors,
     );
     errors.extend(question_errors);
+    errors.extend(typing_check(root));
     errors
 }
 
@@ -724,5 +725,467 @@ mod tests {
     fn unknown_callee_is_ignored() {
         let errors = errors_of("print(1)\n");
         assert!(errors.is_empty());
+    }
+}
+
+// ---- 第一阶段类型推导（见 0024）----
+//
+// 只做「表达式类型推导 + 标注一致性」。推导不出来一律 Unknown 并放行：
+// 每个报错都必须是「确定错了」，宁可漏报。
+
+/// 第一阶段的值类型。
+#[derive(Debug, Clone, PartialEq)]
+enum Vty {
+    Int,
+    Num,
+    Text,
+    Bool,
+    NoneTy,
+    List(Box<Vty>),
+    Map(Box<Vty>, Box<Vty>),
+    Named(String),
+    Unknown,
+}
+
+impl Vty {
+    fn is_known(&self) -> bool {
+        !matches!(self, Vty::Unknown)
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Vty::Int => "Integer".to_string(),
+            Vty::Num => "Number".to_string(),
+            Vty::Text => "Text".to_string(),
+            Vty::Bool => "Boolean".to_string(),
+            Vty::NoneTy => "None".to_string(),
+            Vty::List(inner) => format!("List<{}>", inner.describe()),
+            Vty::Map(k, v) => format!("Map<{}, {}>", k.describe(), v.describe()),
+            Vty::Named(name) => name.clone(),
+            Vty::Unknown => "?".to_string(),
+        }
+    }
+}
+
+fn vty_of_name(name: &str) -> Vty {
+    // 内建类型名大小写不敏感（语料里 integer / Integer 混用）
+    match name.to_lowercase().as_str() {
+        "integer" | "int" => Vty::Int,
+        "number" | "decimal" | "float" => Vty::Num,
+        "text" | "string" => Vty::Text,
+        "boolean" | "bool" => Vty::Bool,
+        "none" => Vty::NoneTy,
+        _ => Vty::Named(name.to_string()),
+    }
+}
+
+/// 从类型标注节点取类型；泛型与可空标注本阶段一律 Unknown（不猜）。
+fn vty_of_annotation(node: &Node) -> Option<Vty> {
+    let annotation = node.children.iter().find(|c| {
+        matches!(
+            c.kind,
+            NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+        )
+    })?;
+    Some(vty_of_type_node(annotation))
+}
+
+fn vty_of_type_node(node: &Node) -> Vty {
+    match node.kind {
+        NodeKind::Type => {
+            // 泛型实参本阶段不推导
+            if !node.children.is_empty() {
+                return Vty::Unknown;
+            }
+            vty_of_name(&node.text.clone().unwrap_or_default())
+        }
+        // 可空类型不做流分析，整体放行
+        NodeKind::TypeNullable => Vty::Unknown,
+        NodeKind::DecoratedType => node
+            .children
+            .first()
+            .map(vty_of_type_node)
+            .unwrap_or(Vty::Unknown),
+        _ => Vty::Unknown,
+    }
+}
+
+fn is_sub_vty(actual: &Vty, expected: &Vty) -> bool {
+    if !actual.is_known() || !expected.is_known() {
+        return true;
+    }
+    if actual == expected {
+        return true;
+    }
+    match (actual, expected) {
+        // Integer 可以喂给 Number
+        (Vty::Int, Vty::Num) => true,
+        // Error 接受任何错误类型
+        (_, Vty::Named(name)) if name == "Error" => true,
+        (Vty::List(a), Vty::List(b)) => is_sub_vty(a, b),
+        (Vty::Map(ak, av), Vty::Map(bk, bv)) => is_sub_vty(ak, bk) && is_sub_vty(av, bv),
+        (Vty::Named(a), Vty::Named(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn literal_vty(text: &str) -> Vty {
+    if text.starts_with('"') || text.starts_with('\u{1}') {
+        return Vty::Text;
+    }
+    if text == "true" || text == "false" {
+        return Vty::Bool;
+    }
+    if text == "null" {
+        // 可空性由标注决定，本阶段不做流分析：按 Unknown 放行（见 0024）
+        return Vty::Unknown;
+    }
+    if text.contains('.') || text.contains('e') || text.contains('E') {
+        return Vty::Num;
+    }
+    Vty::Int
+}
+#[derive(Debug, Default, Clone)]
+struct TyEnv {
+    vars: HashMap<String, Vty>,
+    fns: HashMap<String, Vty>,
+    /// 函数名 → 形参类型（只对同一文件内的具名函数生效）
+    params_of: HashMap<String, Vec<Vty>>,
+}
+
+fn collect_ty_env(root: &Node) -> TyEnv {
+    let mut env = TyEnv::default();
+    fn walk(node: &Node, env: &mut TyEnv) {
+        match node.kind {
+            NodeKind::Fn => {
+                if let Some(name) = &node.text {
+                    if let Some(ret) = vty_of_annotation(node) {
+                        env.fns.insert(name.clone(), ret);
+                    }
+                    let params: Vec<Vty> = node
+                        .children
+                        .iter()
+                        .filter(|c| c.kind == NodeKind::Param)
+                        .map(|p| vty_of_annotation(p).unwrap_or(Vty::Unknown))
+                        .collect();
+                    if !params.is_empty() {
+                        env.params_of.insert(name.clone(), params);
+                    }
+                }
+                for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
+                    if let (Some(name), Some(ty)) = (&param.text, vty_of_annotation(param)) {
+                        env.vars.insert(name.clone(), ty);
+                    }
+                }
+            }
+            NodeKind::Decl => {
+                if let Some(name) = &node.text {
+                    if let Some(ty) = vty_of_annotation(node) {
+                        env.vars.insert(name.clone(), ty);
+                    }
+                }
+            }
+            _ => {}
+        }
+        for child in &node.children {
+            walk(child, env);
+        }
+    }
+    walk(root, &mut env);
+    env
+}
+
+/// 推导表达式类型。推不出来返回 Unknown——永远不报错。
+fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
+    match node.kind {
+        NodeKind::Literal => literal_vty(&node.text.clone().unwrap_or_default()),
+        NodeKind::Name => node
+            .text
+            .as_ref()
+            .and_then(|n| env.vars.get(n).cloned())
+            .unwrap_or(Vty::Unknown),
+        NodeKind::List => {
+            let mut element = Vty::Unknown;
+            for child in &node.children {
+                let ty = infer_vty(child, env);
+                if !ty.is_known() {
+                    continue;
+                }
+                if !element.is_known() {
+                    element = ty;
+                } else if element != ty {
+                    // 元素不一致：交给专门的检查报错，这里不猜
+                    return Vty::List(Box::new(Vty::Unknown));
+                }
+            }
+            Vty::List(Box::new(element))
+        }
+        NodeKind::Binary => {
+            let op = node.text.clone().unwrap_or_default();
+            match op.as_str() {
+                "==" | "!=" | "<" | "<=" | ">" | ">=" | "and" | "or" | "is" | "is not" => {
+                    Vty::Bool
+                }
+                "??" => node
+                    .children
+                    .get(1)
+                    .map(|c| infer_vty(c, env))
+                    .unwrap_or(Vty::Unknown),
+                "+" | "-" | "*" | "/" | "%" => {
+                    let left = node
+                        .children
+                        .first()
+                        .map(|c| infer_vty(c, env))
+                        .unwrap_or(Vty::Unknown);
+                    let right = node
+                        .children
+                        .get(1)
+                        .map(|c| infer_vty(c, env))
+                        .unwrap_or(Vty::Unknown);
+                    match (left, right) {
+                        (Vty::Num, _) | (_, Vty::Num) => Vty::Num,
+                        (Vty::Int, Vty::Int) => Vty::Int,
+                        (Vty::Text, Vty::Text) => Vty::Text,
+                        _ => Vty::Unknown,
+                    }
+                }
+                _ => Vty::Unknown,
+            }
+        }
+        NodeKind::Unary => {
+            let op = node.text.clone().unwrap_or_default();
+            match op.as_str() {
+                "not" => Vty::Bool,
+                "-" | "+" => node
+                    .children
+                    .first()
+                    .map(|c| infer_vty(c, env))
+                    .unwrap_or(Vty::Unknown),
+                _ => Vty::Unknown,
+            }
+        }
+        NodeKind::Call => {
+            let Some(callee) = node.children.first() else {
+                return Vty::Unknown;
+            };
+            if callee.kind != NodeKind::Name {
+                return Vty::Unknown;
+            }
+            callee
+                .text
+                .as_ref()
+                .and_then(|n| env.fns.get(n).cloned())
+                .unwrap_or(Vty::Unknown)
+        }
+        NodeKind::Index => match node
+            .children
+            .first()
+            .map(|c| infer_vty(c, env))
+            .unwrap_or(Vty::Unknown)
+        {
+            Vty::List(inner) => *inner,
+            _ => Vty::Unknown,
+        },
+        _ => Vty::Unknown,
+    }
+}
+/// 函数体的尾表达式（=> 形式，或块的最后一条表达式语句）。
+fn tail_expression(body: &Node) -> Option<&Node> {
+    match body.kind {
+        NodeKind::Block => body.children.last().and_then(|stmt| {
+            if stmt.kind == NodeKind::ExprStmt {
+                stmt.children.first()
+            } else {
+                None
+            }
+        }),
+        NodeKind::ExprStmt => body.children.first(),
+        _ => Some(body),
+    }
+}
+
+fn typing_check(root: &Node) -> Vec<CheckError> {
+    let env = collect_ty_env(root);
+    let mut errors = Vec::new();
+    walk_typing(root, &env, &mut errors);
+    errors
+}
+
+fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
+    match node.kind {
+        // let 标注 vs 初值
+        NodeKind::Decl => {
+            if let Some(annotation) = vty_of_annotation(node) {
+                if let Some(value) = node.children.last() {
+                    if !matches!(
+                        value.kind,
+                        NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                    ) {
+                        let actual = infer_vty(value, env);
+                        if !is_sub_vty(&actual, &annotation) {
+                            errors.push(CheckError {
+                                start: node.start,
+                                message: format!(
+                                    "{} 标注为 {}，初值是 {}",
+                                    node.text.clone().unwrap_or_default(),
+                                    annotation.describe(),
+                                    actual.describe()
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // 返回标注 vs 返回表达式
+        NodeKind::Fn => {
+            if let Some(expected) = vty_of_annotation(node) {
+                if let Some(body) = crate::eval::body_for(node) {
+                    if let Some(tail) = tail_expression(body) {
+                        let actual = infer_vty(tail, env);
+                        if !is_sub_vty(&actual, &expected) {
+                            errors.push(CheckError {
+                                start: node.start,
+                                message: format!(
+                                    "{} 声明的返回类型是 {}，函数体给出的是 {}",
+                                    node.text.clone().unwrap_or_default(),
+                                    expected.describe(),
+                                    actual.describe()
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // 列表元素必须同类型
+        NodeKind::List => {
+            let mut seen: Option<Vty> = None;
+            for child in &node.children {
+                let ty = infer_vty(child, env);
+                if !ty.is_known() {
+                    continue;
+                }
+                match &seen {
+                    None => seen = Some(ty),
+                    Some(first) if *first != ty => {
+                        errors.push(CheckError {
+                            start: child.start,
+                            message: format!(
+                                "列表元素类型不一致：先是 {}，这里是 {}",
+                                first.describe(),
+                                ty.describe()
+                            ),
+                        });
+                        seen = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // 实参标注 vs 传入值
+        NodeKind::Call => check_call_types(node, env, errors),
+        _ => {}
+    }
+    for child in &node.children {
+        walk_typing(child, env, errors);
+    }
+}
+
+fn check_call_types(call: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
+    let Some(callee) = call.children.first() else {
+        return;
+    };
+    if callee.kind != NodeKind::Name {
+        return;
+    }
+    let Some(name) = callee.text.as_deref() else {
+        return;
+    };
+    let Some(params) = env.params_of.get(name) else {
+        return;
+    };
+    let args: Vec<&Node> = call
+        .children
+        .iter()
+        .skip(1)
+        .filter(|c| c.kind == NodeKind::Param)
+        .collect();
+    for (index, arg) in args.iter().enumerate() {
+        if arg.text.is_some() {
+            continue; // 具名实参本阶段不检查
+        }
+        let Some(expected) = params.get(index) else {
+            break;
+        };
+        if !expected.is_known() {
+            continue;
+        }
+        let Some(expr) = arg.children.first() else {
+            continue;
+        };
+        let actual = infer_vty(expr, env);
+        if !is_sub_vty(&actual, expected) {
+            errors.push(CheckError {
+                start: arg.start,
+                message: format!(
+                    "{} 的第 {} 个形参是 {}，传入的是 {}",
+                    name,
+                    index + 1,
+                    expected.describe(),
+                    actual.describe()
+                ),
+            });
+        }
+    }
+}
+#[cfg(test)]
+mod typing_tests {
+    use super::*;
+
+    fn messages(src: &str) -> Vec<String> {
+        let root = crate::parser::parse(src).root;
+        let table = crate::symbols::collect(&root);
+        check(&root, &table)
+            .into_iter()
+            .map(|e| e.message)
+            .collect()
+    }
+
+    #[test]
+    fn let_annotation_must_match() {
+        let found = messages("let n: Integer = \"abc\"\n");
+        assert!(found.iter().any(|m| m.contains("标注为 Integer")), "{found:?}");
+    }
+
+    #[test]
+    fn integer_flows_into_number() {
+        assert!(messages("let n: Number = 1\n").is_empty());
+    }
+
+    #[test]
+    fn return_annotation_must_match() {
+        let found = messages("fn f(a: Integer) -> Text { a }\n");
+        assert!(found.iter().any(|m| m.contains("声明的返回类型是 Text")), "{found:?}");
+    }
+
+    #[test]
+    fn list_elements_must_agree() {
+        let found = messages("let xs = [1, \"a\"]\n");
+        assert!(found.iter().any(|m| m.contains("列表元素类型不一致")), "{found:?}");
+    }
+
+    #[test]
+    fn argument_types_are_checked() {
+        let found = messages("fn g(x: Integer) -> Integer { x }\nprint(g(\"oops\"))\n");
+        assert!(found.iter().any(|m| m.contains("第 1 个形参是 Integer")), "{found:?}");
+    }
+
+    #[test]
+    fn unknown_types_are_never_errors() {
+        // 推不出来的必须放行：宁可漏报，不可误报
+        assert!(messages("let x: Integer = mystery()\nfn mystery() -> Integer => 1\n").is_empty());
+        assert!(messages("let xs: List<Integer> = [1]\n").is_empty());
+        assert!(messages("let n: Integer = null\n").is_empty());
     }
 }
