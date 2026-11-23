@@ -34,8 +34,8 @@
 | M6 | 惰性迭代器 | ✅ | [0017](decisions/0017-lazy-iter.md) |
 | M7 | 模块系统（命名空间绑定文件结构） | ✅ | [0020](decisions/0020-cross-file-compilation.md) · [0021](decisions/0021-module-system.md) |
 | M8 | property / snapshot 测试 | ✅ | [0018](decisions/0018-property-and-snapshot.md) |
-| M9 | C 后端 | ✅ 22 / 29，输出逐字节一致 | [0016](decisions/0016-c-backend.md) |
-| M10 | LLVM 后端 | ✅ 22 / 29，输出逐字节一致 | [0019](decisions/0019-llvm-backend.md) |
+| M9 | C 后端 | ✅ 24 / 29，输出逐字节一致 | [0016](decisions/0016-c-backend.md) |
+| M10 | LLVM 后端 | ✅ 24 / 29，输出逐字节一致 | [0019](decisions/0019-llvm-backend.md) |
 | M11 | LSP | ✅ 八类能力 | [ecosystem/](ecosystem/README.md) |
 | M12 | 元编程（`comptime` / `macro`） | 🟡 `quote` / `comptime` / 语法宏（`$$...$$`）可用；语法树 API 未做 | [0026](decisions/0026-metaprogramming-stage-one.md) · [0027](decisions/0027-macro-expansion.md) |
 
@@ -54,8 +54,8 @@
 
 ```
              ┌── 解释器（语义权威）  29 / 29
-源码 ────────┼── C 后端             22 / 29 ┐
-             └── LLVM 后端          22 / 29 ┴ 输出与解释器逐字节一致
+源码 ────────┼── C 后端             24 / 29 ┐
+             └── LLVM 后端          24 / 29 ┴ 输出与解释器逐字节一致
 ```
 
 **逐字节一致由测试强制**，不是文档承诺：
@@ -64,15 +64,15 @@
 - `tests/llvm.rs`：`llvm_output_matches_interpreter` + `llvm_coverage_baseline`
 - `tests/runnable.rs`：22 个可运行用例的期望输出
 
-两个原生后端覆盖**完全相同**的 22 个用例：
+两个原生后端覆盖**完全相同**的 24 个用例：
 `hello` `fib` `sum` `countdown` `enumerate` `collections` `records` `switch` `lambdas` `classes`
-`result` `interfaces` `tests` `maps` `iter` `property` `fill` `alias` `slist` `maps-null` `cells` `stdlib`
+`result` `interfaces` `tests` `maps` `iter` `property` `fill` `alias` `slist` `maps-null` `cells` `stdlib` `fs` `log`
 
-## 剩余缺口（7 / 29）
+## 剩余缺口（5 / 29）
 
 | 类别 | 用例 | 缺什么 |
 |---|---|---|
-| 标准库（有副作用或带引擎） | 16 17 18 19 20 | `Regex.compile` / `Json.parse` / `Time.parse` / `Fs.mkdir` / `Log.setLevel`；纯函数类（`Integer` / `Math`）已支持 |
+| 标准库（带引擎） | 16 17 19 | `Regex.compile` / `Json.parse` / `Time.parse`；纯函数类（`Integer` / `Math`）与 `Fs` / `Process` / `Log` 已支持 |
 | 元编程 | 27 28 | `quote` 与语法宏（`$$...$$`）在 C 后端没有展开 |
 
 两者都是「可继续做」的缺口，不是设计阻塞；解释器与 LSP 不受影响。
