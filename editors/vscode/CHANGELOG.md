@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.4.1
+
+状态栏从「事件驱动的临时提示」改成**常驻状态项**，但只在 `.henosis` 文件里出现 ——
+开发者一眼就能看到扩展 / 语言服务器是否加载完毕。定位不变：扩展仍然只是绑定层，
+状态只来自「扩展自己知道的事实」（服务器是否就绪、是否降级、配置来源、API 版本），
+不推断任何语言语义。
+
+### 变化
+
+- **常驻状态栏状态项**（全扩展只有**一个** item，状态变化就地改 `text` / `command` / `tooltip`，
+  不 dispose → create，底栏不会闪烁）：
+
+  | 状态 | 文案 | 点击行为 |
+  |---|---|---|
+  | 启动中 | `$(sync~spin) Henosis 启动中` | `henosis.restartLanguageServer` |
+  | 就绪 | `$(check) Henosis 就绪` | `henosis.showServerCapabilities` |
+  | 降级（服务器不可用 / 放弃重连） | `$(warning) Henosis 已降级` | `henosis.restartLanguageServer` |
+  | 设置里关掉 `henosis.lsp.enabled` | `$(circle-slash) Henosis 已关闭` | 打开设置 `henosis.lsp.enabled` |
+  | 重连中 | `$(sync~spin) Henosis 重连中（n / m）` | `henosis.restartLanguageServer` |
+
+- **可见性**：只在当前活动编辑器是 `henosis` 语言时显示，切到别的文件立即隐藏；
+  监听 `onDidChangeActiveTextEditor`、`onDidOpenTextDocument`，以及窗口重新获得焦点
+  （`onDidChangeWindowState`）时刷新。
+- **tooltip**：可执行文件来源（env / toml / setting / path）+ 命中的 `henosis.toml` 路径 +
+  服务端 API 版本（含扩展支持上限）+ 已运行时长。取数复用 `capabilities.ts` 的同一份快照
+  （`readServerApi` / `describeExecutableSource` / `currentCapabilitySnapshot`），
+  **没有第二套状态推导**。
+- **去掉 0.4.0 的「就绪闪 2 秒」**：常驻项已经在同一位置说清就绪，两套状态只会互相顶掉。
+  删除 `READY_FLASH_MS` / `describeStatusTooltip` 与 client 内的 `StatusBarItem` 归属。
+- **统一控制器**：`client.ts` 不再持有状态项，改为通过 `StatusReporter` 上报阶段；
+  UI 归 `src/statusBar.ts`，文案 / 点击行为归纯逻辑的 `src/status.ts`（不 import `vscode`）。
+- 启动重试次数用尽（放弃启动）时也切到「已降级」—— 0.4.0 里这种情况只会停在「重连中」后静默。
+- 不新增设置、不改 `package.json` 的 commands 列表（复用 `henosis.restartLanguageServer` /
+  `henosis.showServerCapabilities` 与内置的 `workbench.action.openSettings`）。
+
+### 测试
+
+- 新增 `tools/ux-check/run-statusbar.mjs`（19 项）：活动编辑器切换 / 打开文档 / 窗口焦点三条
+  可见性路径，四种状态的 `text` 与 `command` 对应关系，重连中带次数，tooltip 含来源、
+  `henosis.toml` 路径、API 版本与固定时钟下的运行时长，`createStatusBarItem` 只调用一次，
+  dispose 后事件不再改动状态项。
+- `vscode-stub` 补 `window.onDidChangeWindowState` / `window.state`（非函数 listener 直接抛错，
+  不比真实 VS Code 宽松）。
+- `run-status.mjs` 保留全部既有断言，只把「就绪 2 秒后收起」改成「2 秒后仍可见且文案为
+  `$(check) Henosis 就绪`」（行为按需求变更，不是削弱）。
+- `run-manifest.mjs` 版本号与 CHANGELOG 断言升到 0.4.1，并新增 README「状态栏」小节与
+  `check:statusbar` 接线两条断言（共 18 项）。
+
+### 验证
+
+- `npm run check` 全绿；`npm run package` 产出 `dist/vscode-henosis.vsix`。
+
 ## 0.4.0
 
 定位不变：**扩展只是绑定层** —— 补全 / 诊断 / 格式化 / 语义高亮 100% 来自 `henosis` 可执行文件，

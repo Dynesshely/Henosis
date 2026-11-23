@@ -48,11 +48,14 @@ import { prepareServerExecutable } from './serverCopy';
 import {
   CAPABILITIES_COMMAND_ID,
   SUPPORTED_SERVER_API,
-  describeExecutableSource,
   readServerApi,
   type CapabilitySnapshot,
 } from './capabilities';
 import type { ExecutableSource } from './toolchain';
+import { LANGUAGE_ID, RESTART_COMMAND_ID, SETTING_LSP_ENABLED, type StatusReporter } from './status';
+
+// 状态栏的常量定义在 status.ts（纯逻辑），这里转出去保持既有 import 路径不变。
+export { LANGUAGE_ID, RESTART_COMMAND_ID, SETTING_LSP_ENABLED };
 
 /**
  * 把库自身的通知压成日志。
@@ -100,12 +103,8 @@ class QuietLanguageClient extends LanguageClient {
   }
 }
 
-/** 语言 id，与 package.json 的 contributes.languages 一致。 */
-export const LANGUAGE_ID = 'henosis';
-
 export const SETTING_EXECUTABLE = 'henosis.executable';
 export const SETTING_FORMAT_REINDENT = 'henosis.format.reindent';
-export const SETTING_LSP_ENABLED = 'henosis.lsp.enabled';
 export const SETTING_LSP_TRACE = 'henosis.lsp.trace';
 
 export const OUTPUT_CHANNEL_NAME = 'Henosis Language Server';
@@ -165,37 +164,6 @@ function suppressLibraryPopups(log: (text: string) => void): { dispose(): void }
   };
 }
 
-/** 手动重启命令 id（package.json contributes.commands 与 extension.ts 共用）。 */
-export const RESTART_COMMAND_ID = 'henosis.restartLanguageServer';
-
-/** 就绪瞬间显示的状态项停留时长（毫秒）：看完就收起，不做常驻占位。 */
-export const READY_FLASH_MS = 2_000;
-
-/**
- * 状态栏 tooltip：当前可执行文件的**来源**与命中的 `henosis.toml`。
- *
- * 「跑的是哪一个 henosis」是这套绑定层最容易误判的问题（env / toml / setting / path
- * 四层优先级，加副本启动），所以把来源直接写进 tooltip，不用先开日志才知道。
- * 纯字符串（不用 MarkdownString）：状态项在降级/重连期也要能显示，少一层依赖少一处失败。
- */
-export function describeStatusTooltip(options?: LspLaunchOptions): string {
-  const executable = options?.executable ?? '';
-  const source = options?.executableSource ?? 'default';
-  const lines = [
-    'Henosis 语言服务器',
-    '可执行文件：' + (executable === '' ? '(未解析)' : executable),
-    '来源：' + source + '（' + describeExecutableSource(source) + '）',
-  ];
-  if (options?.tomlPath !== undefined && options.tomlPath !== '') {
-    lines.push('henosis.toml：' + options.tomlPath);
-  }
-  if (options?.executableRaw !== undefined && options.executableRaw !== '' && options.executableRaw !== executable) {
-    lines.push('原始值：' + options.executableRaw);
-  }
-  lines.push('点击：重连 / 查看服务端能力');
-  return lines.join('\n');
-}
-
 export type LspTraceLevel = 'off' | 'messages' | 'verbose';
 
 /** 启动语言服务器所需的参数。 */
@@ -228,6 +196,11 @@ export interface LanguageClientDeps {
   readonly limits?: Partial<RetryLimits>;
   /** 替换「准备可执行文件」的钩子（离线校验用）。 */
   readonly prepare?: (options: LspLaunchOptions) => PreparedServer;
+  /**
+   * 状态上报：扩展把它接到状态栏控制器（status.ts / statusBar.ts）。
+   * client 只说「现在处于哪个阶段」，不碰 UI、不推导文案。
+   */
+  readonly report?: StatusReporter;
 }
 
 /**
@@ -242,6 +215,8 @@ export class HenosisLanguageClient implements vscode.Disposable {
   private readonly clock: SupervisorClock;
   private readonly limits: RetryLimits;
   private readonly prepareHook: ((options: LspLaunchOptions) => PreparedServer) | undefined;
+  /** 状态上报口（默认空实现，便于离线单独构造 client）。 */
+  private readonly report: StatusReporter;
   private readonly supervisor: RestartSupervisor;
 
   /** 语言服务器是否可用（initialize 成功且进程仍活着）。 */
@@ -287,11 +262,6 @@ export class HenosisLanguageClient implements vscode.Disposable {
 
   /** 可执行文件变化 → 自动重启（见 watchServerExecutable）。 */
   private executableWatcher: vscode.Disposable | undefined;
-  private statusItem: vscode.StatusBarItem | undefined;
-  /** 「刚刚就绪」那 2 秒的定时器：到点自动收起，就绪不是常驻状态。 */
-  private readyFlashTimer: unknown;
-  /** 状态项当前显示的是否就是「刚刚就绪」。 */
-  private readyFlashVisible = false;
   /** 当前子进程（主动停止时用来区分「预期退出」与「崩溃」）。 */
   private currentChild: ChildProcess | undefined;
   /** 主动停止的那个子进程：它的 exit 是预期行为，不写崩溃日志。 */
@@ -309,6 +279,7 @@ export class HenosisLanguageClient implements vscode.Disposable {
     this.clock = deps.clock ?? systemClock;
     this.limits = resolveLimits(deps.limits);
     this.prepareHook = deps.prepare;
+    this.report = deps.report ?? (() => undefined);
     this.supervisor = new RestartSupervisor(this.clock, this.limits, () => this.handleStable());
   }
 
@@ -360,6 +331,7 @@ export class HenosisLanguageClient implements vscode.Disposable {
     this.apiWarningShown = false;
     this.supervisor.onManualRestart();
     this.backoffReset();
+    this.report({ phase: 'starting' });
     await this.startAttempt();
   }
 
@@ -390,7 +362,6 @@ export class HenosisLanguageClient implements vscode.Disposable {
     this.apiWarningShown = false;
     this.supervisor.onManualRestart();
     this.backoffReset();
-    this.hideReconnecting();
     this.attempt += 1;
     const previous = this.client;
     this.client = undefined;
@@ -405,8 +376,8 @@ export class HenosisLanguageClient implements vscode.Disposable {
     this.enabled = enabled;
     if (!enabled) {
       this.log('henosis.lsp.enabled = false，停止语言服务器，仅保留语法高亮 + CLI 格式化。');
-      this.hideReconnecting();
       await this.stopClient();
+      this.report({ phase: 'disabled' });
       return;
     }
     if (this.client === undefined && !this.disposed) {
@@ -450,10 +421,6 @@ export class HenosisLanguageClient implements vscode.Disposable {
     this.disposed = true;
     this.enabled = false;
     this.unwatchServerExecutable();
-    this.hideReconnecting();
-    this.cancelReadyFlash();
-    this.statusItem?.dispose();
-    this.statusItem = undefined;
     this.supervisor.dispose();
     await this.stopClient();
     this.availabilityEmitter.dispose();
@@ -502,16 +469,10 @@ export class HenosisLanguageClient implements vscode.Disposable {
     }
     // 二进制被换掉的这一刻，旧进程本身可能已被外部结束；重置计数避免误降级。
     this.supervisor.onManualRestart();
-    this.cancelReadyFlash();
-    const item = this.ensureStatusItem();
-    item.text = '$(sync~spin) Henosis: 已检测到新的 henosis，正在重启…';
-    item.command = RESTART_COMMAND_ID;
-    item.tooltip = describeStatusTooltip(this.launchOptions);
-    item.show();
+    this.report({ phase: 'starting' });
     await this.stopClient();
     this.lastPrepared = undefined;
     await this.startAttempt();
-    this.hideReconnecting();
   }
 
   private async startAttempt(): Promise<void> {
@@ -524,6 +485,8 @@ export class HenosisLanguageClient implements vscode.Disposable {
     this.attemptStartedAt = this.clock.now();
     this.spawnError = undefined;
     this.ring = new LineRingBuffer(this.limits.stderrRingLines);
+    // 每次真的尝试启动都回到「启动中」；退避等待期由 handleCrash 上报的「重连中」覆盖。
+    this.report({ phase: 'starting' });
 
     const previous = this.client;
     this.client = undefined;
@@ -594,9 +557,10 @@ export class HenosisLanguageClient implements vscode.Disposable {
     this.client = client;
     this.degraded = false;
     this.setAvailable(true);
-    // 就绪瞬间显示 2 秒状态项（点击 → 能力文档），随后自动收起：
-    // 就绪不是异常状态，不该常驻占位。
-    this.flashReady();
+    // 就绪：状态栏常驻项直接改成「就绪」（点击 → 能力文档）。
+    // 0.4.0 的「就绪闪 2 秒」在这里合并掉了：常驻状态项已经把同一件事说清楚，
+    // 两套状态并存只会互相顶掉。
+    this.report({ phase: 'ready' });
     // 就绪即开始计「稳定存活」：存活到阈值（默认 60s）后清零重连预算。
     this.supervisor.onReady();
     this.log(`语言服务器已就绪（启动 ${new Date(this.attemptStartedAt).toISOString()}）。`);
@@ -742,7 +706,6 @@ export class HenosisLanguageClient implements vscode.Disposable {
     // 使 in-flight 的 startAttempt 与旧实例的状态回调全部过期。
     this.attempt += 1;
     this.setAvailable(false);
-    this.hideReconnecting();
     // 立刻销毁旧实例：它的 provider 注册（补全 / 诊断 / 格式化）必须先下线，
     // 否则降级期间编辑器会继续调用一个已经死掉的连接。
     const client = this.client;
@@ -779,7 +742,7 @@ export class HenosisLanguageClient implements vscode.Disposable {
           ? `；已用尽 ${decision.maxAttempts} 次快速重连，继续按上限重试，累计满 ${Math.round(this.limits.giveUpAfterMs / 1000)}s 才降级。`
           : '。'),
     );
-    this.showReconnecting(decision.attempt, decision.maxAttempts);
+    this.report({ phase: 'reconnecting', attempt: decision.attempt, maxAttempts: decision.maxAttempts });
     this.schedule(decision.delayMs);
   }
 
@@ -794,6 +757,8 @@ export class HenosisLanguageClient implements vscode.Disposable {
           SETTING_EXECUTABLE +
           ` 或执行「Henosis: Restart Language Server」可重试。`,
       );
+      // 放弃启动重试 = 降级；不报的话状态栏会永远停在「启动中」。
+      this.report({ phase: 'degraded' });
       return;
     }
     const delay =
@@ -875,71 +840,16 @@ export class HenosisLanguageClient implements vscode.Disposable {
     this.apiWarningShown = false;
     this.degraded = false;
     this.log(`语言服务器已稳定存活 ${Math.round(this.limits.stableUptimeMs / 1000)} 秒，重连预算已重置。`);
-    this.hideReconnecting();
+    // 稳定存活即确认「就绪」：重连中 / 降级的残留状态在这里收敛。
+    // 已经关闭 / 已停机时不上报，避免「已关闭」又被改回「就绪」。
+    if (this.enabled && this.available) {
+      this.report({ phase: 'ready' });
+    }
     if (this.sawFault) {
       // 只有真的发生过故障才提示「已重新连接」，正常启动 60 秒后不打扰用户。
       void vscode.window.setStatusBarMessage('$(check) Henosis：语言服务器已重新连接', 3_000);
     }
     this.sawFault = false;
-  }
-
-  /**
-   * 「重连中」状态项：**可点击**，点一下就执行 `henosis.restartLanguageServer`
-   * （清零预算、立刻重连），不用先去命令面板找；tooltip 写明当前可执行文件的来源
-   * 与命中的 `henosis.toml`。
-   */
-  private showReconnecting(attempt: number, maxAttempts: number): void {
-    if (this.disposed) {
-      return;
-    }
-    this.cancelReadyFlash();
-    const item = this.ensureStatusItem();
-    item.text = `$(sync~spin) Henosis: 语言服务器重连中…（第 ${attempt} / ${maxAttempts} 次）`;
-    item.command = RESTART_COMMAND_ID;
-    item.tooltip = describeStatusTooltip(this.launchOptions);
-    item.show();
-  }
-
-  private hideReconnecting(): void {
-    this.cancelReadyFlash();
-    this.statusItem?.hide();
-  }
-
-  /** 就绪瞬间：`$(check) Henosis` 显示 {@link READY_FLASH_MS}，点击打开能力文档。 */
-  private flashReady(): void {
-    if (this.disposed) {
-      return;
-    }
-    this.cancelReadyFlash();
-    const item = this.ensureStatusItem();
-    item.text = '$(check) Henosis';
-    item.command = CAPABILITIES_COMMAND_ID;
-    item.tooltip = describeStatusTooltip(this.launchOptions);
-    item.show();
-    this.readyFlashVisible = true;
-    this.readyFlashTimer = this.clock.setTimeout(() => {
-      this.readyFlashTimer = undefined;
-      if (!this.readyFlashVisible) {
-        return;
-      }
-      this.readyFlashVisible = false;
-      item.hide();
-    }, READY_FLASH_MS);
-  }
-
-  /** 收起「刚刚就绪」（重连 / 降级 / 销毁时先调它，避免 2 秒计时器把新状态顶掉）。 */
-  private cancelReadyFlash(): void {
-    this.readyFlashVisible = false;
-    if (this.readyFlashTimer !== undefined) {
-      this.clock.clearTimeout(this.readyFlashTimer);
-      this.readyFlashTimer = undefined;
-    }
-  }
-
-  /** 懒创建状态项（右对齐、优先级 100，与内部其它状态项一致）。 */
-  private ensureStatusItem(): vscode.StatusBarItem {
-    this.statusItem ??= vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-    return this.statusItem;
   }
 
   private setAvailable(next: boolean): void {
@@ -995,6 +905,8 @@ export class HenosisLanguageClient implements vscode.Disposable {
     }
     this.degradedNotified = true;
     this.degraded = true;
+    // 降级是长期状态：状态栏切到「已降级」（点击仍可手动重启）。
+    this.report({ phase: 'degraded' });
     const executable = this.launchOptions?.executable ?? '(未解析)';
     this.log(`降级：${reason}。补全 / 诊断 / 语义高亮 / 服务端格式化暂不可用。`);
     this.log(`启动命令：${executable} lsp --stdio`);

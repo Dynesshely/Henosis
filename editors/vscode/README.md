@@ -248,7 +248,7 @@ code --install-extension dist\vscode-henosis.vsix --force
 ## 语言服务器：状态、日志、重连
 
 - 语言服务器进程退出属于**可恢复事件** —— 这个仓库会被别的会话反复重建 `henosis.exe`，运行中的进程被杀是常态。
-- 因此按 1s / 2s / 4s / 8s / 16s 退避重连（上限 30s），最多 10 次、累计满 5 分钟才降级；期间只在状态栏显示"重连中"，**不弹错误框**。
+- 因此按 1s / 2s / 4s / 8s / 16s 退避重连（上限 30s），最多 10 次、累计满 5 分钟才降级；期间状态栏显示「重连中（n / m）」，**不弹错误框**。
 - 任意一次稳定存活 60 秒即重置预算。
 - 可执行文件被重建后，扩展会**自动重启**语言服务器，不需要重载窗口。
 - 真的降级了：命令面板执行 **`Henosis: Restart Language Server`**。
@@ -262,6 +262,27 @@ code --install-extension dist\vscode-henosis.vsix --force
 **为什么从副本启动**（`henosis.lsp.copyExecutable`）：直接 spawn `target\debug\henosis.exe` 会让扩展锁住该文件，别的会话 `cargo build` 覆盖失败就会去结束进程。改为先复制到扩展存储目录再启动，源文件可自由重建；副本名带 mtime+size 指纹，源文件变化时自动重换。
 
 > 实测（服务端运行期间）：`target\debug\henosis.exe` 可以被独占打开、改名、覆盖写入 —— 也就是说别的会话的 `cargo build` 不会再因为扩展锁文件而失败。只有在复制失败回退到源路径时才会短暂锁定，日志里会明确写出这一点。
+
+## 状态栏
+
+状态栏有**一个常驻状态项**，只在当前活动编辑器是 `.henosis` 时出现（切到别的文件立即隐藏），
+让你不用开日志就能判断「扩展 / 语言服务器到底加载到哪一步了」。它只反映扩展自己知道的事实，
+不推断任何语言语义。
+
+| 状态 | 文案 | 点击行为 |
+|---|---|---|
+| 启动中（正在拉起进程 / 等待 initialize） | `$(sync~spin) Henosis 启动中` | 重启语言服务器（`henosis.restartLanguageServer`） |
+| 就绪 | `$(check) Henosis 就绪` | 打开服务端能力文档（`henosis.showServerCapabilities`） |
+| 降级（服务器不可用 / 已放弃自动重连） | `$(warning) Henosis 已降级` | 重启语言服务器 |
+| 设置里关掉了 `henosis.lsp.enabled` | `$(circle-slash) Henosis 已关闭` | 打开设置 `henosis.lsp.enabled` |
+| 崩溃后的退避重连中 | `$(sync~spin) Henosis 重连中（n / m）` | 重启语言服务器 |
+
+- **可见性**：监听 `onDidChangeActiveTextEditor` 与 `onDidOpenTextDocument`；窗口重新获得焦点时也会刷新一次。
+- **不抖动**：状态变化就地改 `text` / `tooltip`，全扩展只创建一次 `StatusBarItem`，不会 dispose → create 循环。
+- **tooltip**：可执行文件来源（env / toml / setting / path）、命中的 `henosis.toml` 路径、
+  服务端 API 版本（含扩展支持上限）与已运行时长 —— 取数复用能力文档那一份快照逻辑，不另做一套推导。
+- 状态推导在 `src/status.ts`（纯逻辑，不 import `vscode`），状态项归属 `src/statusBar.ts`，
+  语言服务器客户端只通过 `StatusReporter` 上报阶段。
 
 ## 故障排查
 
@@ -288,9 +309,10 @@ npm run check:degradation  # 降级/重连/命令/能力/工具链定位：9 + 5
 npm run check:words        # 词选中：21 项（连字符标识符、a - b 分开、数字 1-2 不合并…）
 npm run check:tasks        # 运行 / 构建：22 项（产物落点、终端复用、「运行」按钮、无文档只提示…）
 npm run check:follow       # 切换项目：12 项（该重启 / 不该重启 / 清单有错 / 关掉开关）
-npm run check:status       # 状态栏状态项：11 项（command、tooltip、就绪 2 秒收起）
-npm run check:manifest     # 清单与文档：16 项（版本 / 命令 / when / 设置 / configurationDefaults / README / CHANGELOG）
-npm run check:ux           # 上面 5 个 ux 校验一起跑
+npm run check:status       # 状态栏状态项（真实重连路径）：11 项（command、tooltip、就绪后常驻）
+npm run check:statusbar    # 状态栏控制器（纯离线）：19 项（可见性 / 四种状态 / 重连次数 / 不重建 item / tooltip）
+npm run check:manifest     # 清单与文档：18 项（版本 / 命令 / when / 设置 / configurationDefaults / README / CHANGELOG）
+npm run check:ux           # 上面 6 个 ux 校验一起跑
 npm run package            # 打包 vsix
 pwsh -NoProfile -File .\scripts\install-local.ps1   # 编译 + 打包 + 装默认 profile
 ```
@@ -328,8 +350,10 @@ editors/vscode/
 ├── icons/                       语言图标（light/dark）、市场图标、横幅
 ├── src/
 │   ├── extension.ts             激活、命令、格式化归属切换、配置
-│   ├── client.ts                语言服务器生命周期（重连、静默、API 门禁、能力快照）
+│   ├── client.ts                语言服务器生命周期（重连、静默、API 门禁、能力快照、状态上报）
 │   ├── capabilities.ts          服务端能力快照 → Markdown（纯逻辑，不 import vscode）
+│   ├── status.ts                状态栏状态模型：文案 / 点击 / tooltip（纯逻辑，不 import vscode）
+│   ├── statusBar.ts             状态栏控制器：唯一的 StatusBarItem、可见性、就地更新
 │   ├── toolchain.ts             向上找 henosis.toml + 解析优先级（ADR 0029，纯逻辑）
 │   ├── toml.ts                  极简 TOML 解析器（只做语法，错误带行号）
 │   ├── executableScan.ts        构建产物扫描与排序（纯逻辑，不 import vscode）
@@ -340,7 +364,7 @@ editors/vscode/
 │   ├── format.ts                CLI 格式化与可执行文件解析（不依赖 vscode）
 │   ├── humanize.ts              时间 / 字节格式化
 │   └── logger.ts                输出通道 + 持久化日志
-├── tools/                       离线校验：grammar / format / lsp / completion / describe / degradation / ux（18 个脚本）
+├── tools/                       离线校验：grammar / format / lsp / completion / describe / degradation / ux（19 个脚本）
 └── scripts/                     打包与本地安装
 ```
 

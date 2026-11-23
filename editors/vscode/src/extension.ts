@@ -34,6 +34,7 @@ import {
   type LspLaunchOptions,
 } from './client';
 import { BUILD_COMMAND_ID, RUN_COMMAND_ID, TaskController, type TaskLaunchSettings } from './tasks';
+import { StatusBarController } from './statusBar';
 import {
   ActiveProjectFollower,
   SETTING_FOLLOW_ACTIVE_PROJECT,
@@ -96,6 +97,9 @@ let toolchainErrorSignature = '';
 /** 语言服务器客户端；undefined 表示尚未激活。 */
 let languageClient: HenosisLanguageClient | undefined;
 
+/** 状态栏控制器（唯一的状态项所有者）；undefined 表示尚未激活。 */
+let statusBar: StatusBarController | undefined;
+
 /** 当前生效的 CLI provider 注册句柄；LSP 可用时置空，避免两条格式化路径打架。 */
 let cliFormattingRegistration: vscode.Disposable | undefined;
 
@@ -114,7 +118,15 @@ export function activate(context: vscode.ExtensionContext): void {
   logger.line(`扩展激活：version=${context.extension?.packageJSON?.version ?? '(未知)'}，平台=${process.platform}，node=${process.version}`);
   logger.line(`日志文件：${logger.path === '' ? '(不可用)' : logger.path}`);
 
-  const client = new HenosisLanguageClient(output, readTraceSetting());
+  // 状态栏状态项：只有一个控制器，client 通过 report 上报阶段。
+  // 快照按需取（激活早期 languageClient 还没有赋值，闭包里延迟读取）。
+  const controller = new StatusBarController({
+    getSnapshot: () => currentCapabilitySnapshot(),
+  });
+  statusBar = controller;
+  const client = new HenosisLanguageClient(output, readTraceSetting(), {
+    report: (state) => controller.setState(state),
+  });
   languageClient = client;
 
   // LSP 可用性变化时切换格式化归属：可用则交给服务端，不可用则退回 CLI。
@@ -130,6 +142,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand(COMMAND_SELECT_EXECUTABLE, () => selectExecutable()),
     vscode.workspace.onWillSaveTextDocument(handleWillSave),
     vscode.workspace.onDidChangeConfiguration(handleConfigurationChange),
+    controller,
     client,
   );
 
@@ -188,6 +201,7 @@ export function activate(context: vscode.ExtensionContext): void {
   reportToolchainConfig(settings.toolchain);
   if (!readEnabledSetting()) {
     output.appendLine('[client] henosis.lsp.enabled = false，不启动语言服务器（阶段一行为）。');
+    controller.setState({ phase: 'disabled' });
     return;
   }
   if (settings.executable === '') {
@@ -196,14 +210,19 @@ export function activate(context: vscode.ExtensionContext): void {
       '[client] henosis.toml 配置有误，没有可用的可执行文件；语言服务器不会启动。' +
         '修好配置后执行「Henosis: Restart Language Server」即可，无需重载窗口。',
     );
+    // 没有可执行文件 = 服务器不可用：状态栏给「已降级」，点击仍可手动重启。
+    controller.setState({ phase: 'degraded' });
     return;
   }
+  controller.setState({ phase: 'starting' });
   void client.start(launchOptionsFor(settings));
 }
 
 export function deactivate(): void {
   inFlightFormats.clear();
   setCliFormattingOwner(false);
+  statusBar?.dispose();
+  statusBar = undefined;
   languageClient = undefined;
 }
 
@@ -657,14 +676,16 @@ function samePath(left: string, right: string): boolean {
 }
 
 /**
- * 命令 `Henosis: Server Capabilities`：把服务端 `initialize` 结果渲染成一份 Markdown 文档。
+ * 当前服务端快照：**状态栏 tooltip 与能力文档共用这一份取数逻辑**。
  *
- * 只读、不弹模态框；未就绪时输出「语言服务器未就绪」+ 日志路径，而不是报错。
- * 文档内容全部来自服务端声明与本地进程状态，扩展不追加任何语言规则。
+ * 进程状态来自 client（是否可用 / 是否降级 / initialize 结果 / 启动时间），
+ * 配置状态来自 toolchain（可执行文件来源、命中的 henosis.toml、配置诊断）。
+ * 两半合起来才是「现在到底跑的是哪个 henosis」。
+ *
+ * 只读、无副作用：不触发工具链诊断弹窗（那条路径留给命令与激活时）。
  */
-async function showServerCapabilities(): Promise<void> {
+function currentCapabilitySnapshot(): CapabilitySnapshot {
   const settings = readSettings();
-  reportToolchainConfig(settings.toolchain);
   const client = languageClient;
   const processSnapshot: CapabilitySnapshot =
     client !== undefined
@@ -683,8 +704,7 @@ async function showServerCapabilities(): Promise<void> {
           logPath: logFilePath,
           notReadyReason: '扩展还没有启动语言服务器（henosis.lsp.enabled = false 或尚未激活）',
         };
-  // 进程状态来自 client，配置状态来自 toolchain：两半合起来才是「现在到底跑的是哪个」。
-  const snapshot: CapabilitySnapshot = {
+  return {
     ...processSnapshot,
     executable: processSnapshot.executable === '' ? settings.executable : processSnapshot.executable,
     executableSource: processSnapshot.executableSource,
@@ -692,6 +712,18 @@ async function showServerCapabilities(): Promise<void> {
     toolchainErrors: settings.toolchain.errors,
     toolchainWarnings: settings.toolchain.warnings,
   };
+}
+
+/**
+ * 命令 `Henosis: Server Capabilities`：把服务端 `initialize` 结果渲染成一份 Markdown 文档。
+ *
+ * 只读、不弹模态框；未就绪时输出「语言服务器未就绪」+ 日志路径，而不是报错。
+ * 文档内容全部来自服务端声明与本地进程状态，扩展不追加任何语言规则。
+ */
+async function showServerCapabilities(): Promise<void> {
+  const settings = readSettings();
+  reportToolchainConfig(settings.toolchain);
+  const snapshot = currentCapabilitySnapshot();
   try {
     const document = await vscode.workspace.openTextDocument({
       content: renderCapabilitiesMarkdown(snapshot),

@@ -117,8 +117,10 @@ const state = {
   terminalShows: [],
   /** window.createStatusBarItem 创建的状态项（command / tooltip 断言用它）。 */
   statusBarItems: [],
-  /** 文本编辑器 / 文档事件：测试用 __state.fireActiveTextEditor / fireDidOpenTextDocument 触发。 */
+  /** 文本编辑器 / 文档 / 窗口焦点事件：测试用 __state.fire* 触发。 */
   activeTextEditorEmitter: new EventEmitter(),
+  /** window.onDidChangeWindowState。 */
+  windowStateEmitter: new EventEmitter(),
   openTextDocumentEmitter: new EventEmitter(),
   closeTerminalEmitter: new EventEmitter(),
   closeTextDocumentEmitter: new EventEmitter(),
@@ -462,6 +464,18 @@ state.fireDidCloseTextDocument = (document) => {
   state.closeTextDocumentEmitter.fire(document);
 };
 
+/**
+ * 让测试能手动模拟「窗口焦点变化」。
+ *
+ * 真实契约：`onDidChangeWindowState(listener: (e: WindowState) => any)`，
+ * WindowState = { focused: boolean, active: boolean }。这里按真实形状造事件。
+ */
+state.fireWindowState = (focused = true) => {
+  const windowState = { focused, active: focused };
+  state.windowState = windowState;
+  state.windowStateEmitter.fire(windowState);
+};
+
 /** 让测试能手动模拟「可执行文件被重建」。 */
 state.emitFileChange = (filePath) => {
   for (const entry of state.fileWatchers) {
@@ -552,6 +566,20 @@ const base = {
     /** 真实签名：`onDidCloseTerminal(listener: (e: Terminal) => any)`。 */
     onDidCloseTerminal: (listener) => state.closeTerminalEmitter.event(listener),
     onDidChangeActiveTextEditor: (listener) => state.activeTextEditorEmitter.event(listener),
+    /**
+     * 真实签名：`onDidChangeWindowState(listener: (e: WindowState) => any)`。
+     * 与其它事件一样，非函数 listener 直接抛错（不比真实 API 宽松）。
+     */
+    onDidChangeWindowState: (listener) => {
+      if (typeof listener !== 'function') {
+        throw new TypeError('vscode stub 的 onDidChangeWindowState 需要 listener 函数');
+      }
+      return state.windowStateEmitter.event(listener);
+    },
+    /** 当前窗口状态；真实 API 也有这个只读属性。 */
+    get state() {
+      return state.windowState ?? { focused: true, active: true };
+    },
     withProgress: (options, task) =>
       task(
         { report() {} },
