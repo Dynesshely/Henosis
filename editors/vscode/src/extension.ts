@@ -31,13 +31,22 @@ import {
   RESTART_COMMAND_ID,
   readEnabledSetting,
   readTraceSetting,
+  type LspLaunchOptions,
 } from './client';
+import { BUILD_COMMAND_ID, RUN_COMMAND_ID, TaskController, type TaskLaunchSettings } from './tasks';
+import {
+  ActiveProjectFollower,
+  SETTING_FOLLOW_ACTIVE_PROJECT,
+  type ProjectResolution,
+} from './follow';
 
 const COMMAND_FORMAT_FILE = 'henosis.formatFile';
 const COMMAND_SHOW_LOG = 'henosis.showLanguageServerLog';
 const COMMAND_RESTART_LANGUAGE_SERVER = RESTART_COMMAND_ID;
 const COMMAND_CAPABILITIES = CAPABILITIES_COMMAND_ID;
 const COMMAND_SELECT_EXECUTABLE = SELECT_EXECUTABLE_COMMAND_ID;
+const COMMAND_RUN_FILE = RUN_COMMAND_ID;
+const COMMAND_BUILD_FILE = BUILD_COMMAND_ID;
 
 /**
  * `getConfiguration('henosis')` 之后的相对键。
@@ -124,6 +133,45 @@ export function activate(context: vscode.ExtensionContext): void {
     client,
   );
 
+  // 「运行 / 构建」：只把 henosis CLI 原样跑起来（终端复用、产物落 target/）。
+  const tasks = new TaskController({
+    // 复用 readSettings：可执行文件来自 resolveToolchain（env > toml > setting > path），
+    // 与语言服务器同一套定位，绝不直接拿设置值去 spawn。
+    resolveSettings: (document): TaskLaunchSettings => {
+      const resolved = readSettings(document);
+      return { executable: resolved.executable, toolchainErrors: resolved.toolchain.errors.length };
+    },
+    reportToolchain: (document) => reportToolchainConfig(readSettings(document).toolchain),
+    output,
+  });
+  context.subscriptions.push(
+    tasks,
+    vscode.commands.registerCommand(COMMAND_RUN_FILE, () => tasks.runActiveFile()),
+    vscode.commands.registerCommand(COMMAND_BUILD_FILE, () => tasks.buildActiveFile()),
+  );
+
+  // 切换项目时自动重解析工具链（henosis.lsp.followActiveProject，默认开启）。
+  const follower = new ActiveProjectFollower({
+    // 语言服务器本身关掉时跟随没有意义（没有进程可重启）。
+    isEnabled: () => readEnabledSetting() && readFollowSetting(),
+    currentExecutable: () => languageClient?.currentExecutable() ?? '',
+    resolveFor: (document) => projectResolution(document),
+    restartWith: (document) => {
+      void restartForProject(document).catch((error: unknown) => {
+        output.appendLine('[client] 项目切换后重启语言服务器失败：' + errorMessage(error));
+      });
+    },
+    log: (line) => output.appendLine('[client] ' + line),
+    notify: (message) => {
+      void vscode.window.setStatusBarMessage(message, 8_000);
+    },
+  });
+  context.subscriptions.push(
+    follower,
+    vscode.window.onDidChangeActiveTextEditor((editor) => follower.onActiveEditorChanged(editor)),
+    vscode.workspace.onDidOpenTextDocument((document) => follower.onDocumentOpened(document)),
+  );
+
   // 先按 CLI 注册 provider（阶段一行为），LSP 就绪后自动让位给服务端。
   setCliFormattingOwner(true);
 
@@ -150,16 +198,7 @@ export function activate(context: vscode.ExtensionContext): void {
     );
     return;
   }
-  void client.start({
-    executable: settings.executable,
-    workspaceRoot: settings.workspaceRoot,
-    reindent: settings.reindent,
-    // 从扩展存储目录里的副本启动：源 exe 被别的会话重建时不会互相锁文件。
-    storageDir: context.globalStorageUri?.fsPath,
-    copyServer: settings.copyExecutable,
-    executableSource: settings.executableSource,
-    executableRaw: settings.executableRaw,
-  });
+  void client.start(launchOptionsFor(settings));
 }
 
 export function deactivate(): void {
@@ -181,15 +220,60 @@ async function restartLanguageServer(client: HenosisLanguageClient): Promise<voi
     void vscode.window.setStatusBarMessage('Henosis：henosis.toml 配置有误，未启动语言服务器', 4_000);
     return;
   }
-  await client.restartNow({
+  await client.restartNow(launchOptionsFor(settings));
+}
+
+/**
+ * 一次工具链解析结果 → 语言服务器启动参数。
+ *
+ * `tomlPath` 一并带上：状态栏 tooltip 要写清「这个可执行文件是哪份 henosis.toml 定的」。
+ */
+function launchOptionsFor(settings: HenosisSettings): LspLaunchOptions {
+  return {
     executable: settings.executable,
     workspaceRoot: settings.workspaceRoot,
     reindent: settings.reindent,
+    // 从扩展存储目录里的副本启动：源 exe 被别的会话重建时不会互相锁文件。
     storageDir: extensionStorageDir,
     copyServer: settings.copyExecutable,
     executableSource: settings.executableSource,
     executableRaw: settings.executableRaw,
-  });
+    tomlPath: settings.toolchain.tomlPath,
+  };
+}
+
+/**
+ * 跟随活动项目：用**该文档所在目录**重新解析工具链（与启动时同一套 ADR 0029 逻辑）。
+ * 只把判断需要的东西交给 {@link ActiveProjectFollower}，重启由它决定时机。
+ */
+function projectResolution(document: vscode.TextDocument): ProjectResolution {
+  const settings = readSettings(document);
+  return {
+    executable: settings.executable,
+    source: settings.executableSource,
+    raw: settings.executableRaw,
+    tomlPath: settings.toolchain.tomlPath,
+    errors: settings.toolchain.errors.map(
+      (error) => (error.line > 0 ? '第 ' + error.line + ' 行：' : '') + error.message,
+    ),
+  };
+}
+
+/**
+ * 按新项目的工具链重启语言服务器。
+ *
+ * 重启后已打开的文档由 vscode-languageclient 在 start 时重新 `didOpen`（它按
+ * `documentSelector` 接管所有已打开文档），因此诊断不会丢，客户端侧不需要额外补偿。
+ */
+async function restartForProject(document: vscode.TextDocument): Promise<void> {
+  const settings = readSettings(document);
+  reportToolchainConfig(settings.toolchain);
+  await languageClient?.restartNow(launchOptionsFor(settings));
+}
+
+/** `henosis.lsp.followActiveProject`：默认 true，关掉即回到 0.3.0 的行为。 */
+function readFollowSetting(): boolean {
+  return vscode.workspace.getConfiguration('henosis').get<boolean>('lsp.followActiveProject') !== false;
 }
 
 function isLspAvailable(): boolean {
@@ -716,6 +800,12 @@ function handleConfigurationChange(event: vscode.ConfigurationChangeEvent): void
   }
   if (event.affectsConfiguration(SETTING_LSP_TRACE)) {
     void languageClient?.applyTrace(readTraceSetting());
+  }
+  if (event.affectsConfiguration(SETTING_FOLLOW_ACTIVE_PROJECT)) {
+    // 跟随开关是**立即生效**的（只是决定要不要重启），不需要重载窗口。
+    outputChannel?.appendLine(
+      '[client] henosis.lsp.followActiveProject = ' + readFollowSetting() + '（立即生效，无需重载）',
+    );
   }
   if (
     event.affectsConfiguration(SETTING_LSP_ENABLED) ||

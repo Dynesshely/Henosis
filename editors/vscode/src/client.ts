@@ -48,6 +48,7 @@ import { prepareServerExecutable } from './serverCopy';
 import {
   CAPABILITIES_COMMAND_ID,
   SUPPORTED_SERVER_API,
+  describeExecutableSource,
   readServerApi,
   type CapabilitySnapshot,
 } from './capabilities';
@@ -167,6 +168,34 @@ function suppressLibraryPopups(log: (text: string) => void): { dispose(): void }
 /** 手动重启命令 id（package.json contributes.commands 与 extension.ts 共用）。 */
 export const RESTART_COMMAND_ID = 'henosis.restartLanguageServer';
 
+/** 就绪瞬间显示的状态项停留时长（毫秒）：看完就收起，不做常驻占位。 */
+export const READY_FLASH_MS = 2_000;
+
+/**
+ * 状态栏 tooltip：当前可执行文件的**来源**与命中的 `henosis.toml`。
+ *
+ * 「跑的是哪一个 henosis」是这套绑定层最容易误判的问题（env / toml / setting / path
+ * 四层优先级，加副本启动），所以把来源直接写进 tooltip，不用先开日志才知道。
+ * 纯字符串（不用 MarkdownString）：状态项在降级/重连期也要能显示，少一层依赖少一处失败。
+ */
+export function describeStatusTooltip(options?: LspLaunchOptions): string {
+  const executable = options?.executable ?? '';
+  const source = options?.executableSource ?? 'default';
+  const lines = [
+    'Henosis 语言服务器',
+    '可执行文件：' + (executable === '' ? '(未解析)' : executable),
+    '来源：' + source + '（' + describeExecutableSource(source) + '）',
+  ];
+  if (options?.tomlPath !== undefined && options.tomlPath !== '') {
+    lines.push('henosis.toml：' + options.tomlPath);
+  }
+  if (options?.executableRaw !== undefined && options.executableRaw !== '' && options.executableRaw !== executable) {
+    lines.push('原始值：' + options.executableRaw);
+  }
+  lines.push('点击：重连 / 查看服务端能力');
+  return lines.join('\n');
+}
+
 export type LspTraceLevel = 'off' | 'messages' | 'verbose';
 
 /** 启动语言服务器所需的参数。 */
@@ -188,6 +217,8 @@ export interface LspLaunchOptions {
   readonly executableSource?: ExecutableSource;
   /** 命中来源的原始值（设置值 / 环境变量值 / toml 值）。 */
   readonly executableRaw?: string;
+  /** 命中的 `henosis.toml`；状态栏 tooltip 里要写出「这个可执行文件是哪份清单定的」。 */
+  readonly tomlPath?: string;
 }
 
 export interface LanguageClientDeps {
@@ -257,6 +288,10 @@ export class HenosisLanguageClient implements vscode.Disposable {
   /** 可执行文件变化 → 自动重启（见 watchServerExecutable）。 */
   private executableWatcher: vscode.Disposable | undefined;
   private statusItem: vscode.StatusBarItem | undefined;
+  /** 「刚刚就绪」那 2 秒的定时器：到点自动收起，就绪不是常驻状态。 */
+  private readyFlashTimer: unknown;
+  /** 状态项当前显示的是否就是「刚刚就绪」。 */
+  private readyFlashVisible = false;
   /** 当前子进程（主动停止时用来区分「预期退出」与「崩溃」）。 */
   private currentChild: ChildProcess | undefined;
   /** 主动停止的那个子进程：它的 exit 是预期行为，不写崩溃日志。 */
@@ -280,6 +315,14 @@ export class HenosisLanguageClient implements vscode.Disposable {
   /** 语言服务器当前是否可用；不可用时调用方应走「仅语法高亮 + CLI 格式化」。 */
   public isAvailable(): boolean {
     return this.available;
+  }
+
+  /**
+   * 当前语言服务器**正在跑**的可执行文件（未启动 / 已降级为空串）。
+   * 供「跟随活动项目」判断「新旧可执行文件是否同一个」。
+   */
+  public currentExecutable(): string {
+    return this.launchOptions?.executable ?? '';
   }
 
   /**
@@ -408,6 +451,7 @@ export class HenosisLanguageClient implements vscode.Disposable {
     this.enabled = false;
     this.unwatchServerExecutable();
     this.hideReconnecting();
+    this.cancelReadyFlash();
     this.statusItem?.dispose();
     this.statusItem = undefined;
     this.supervisor.dispose();
@@ -458,9 +502,12 @@ export class HenosisLanguageClient implements vscode.Disposable {
     }
     // 二进制被换掉的这一刻，旧进程本身可能已被外部结束；重置计数避免误降级。
     this.supervisor.onManualRestart();
-    this.statusItem ??= vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-    this.statusItem.text = '$(sync~spin) Henosis: 已检测到新的 henosis，正在重启…';
-    this.statusItem.show();
+    this.cancelReadyFlash();
+    const item = this.ensureStatusItem();
+    item.text = '$(sync~spin) Henosis: 已检测到新的 henosis，正在重启…';
+    item.command = RESTART_COMMAND_ID;
+    item.tooltip = describeStatusTooltip(this.launchOptions);
+    item.show();
     await this.stopClient();
     this.lastPrepared = undefined;
     await this.startAttempt();
@@ -547,7 +594,9 @@ export class HenosisLanguageClient implements vscode.Disposable {
     this.client = client;
     this.degraded = false;
     this.setAvailable(true);
-    this.hideReconnecting();
+    // 就绪瞬间显示 2 秒状态项（点击 → 能力文档），随后自动收起：
+    // 就绪不是异常状态，不该常驻占位。
+    this.flashReady();
     // 就绪即开始计「稳定存活」：存活到阈值（默认 60s）后清零重连预算。
     this.supervisor.onReady();
     this.log(`语言服务器已就绪（启动 ${new Date(this.attemptStartedAt).toISOString()}）。`);
@@ -834,17 +883,63 @@ export class HenosisLanguageClient implements vscode.Disposable {
     this.sawFault = false;
   }
 
+  /**
+   * 「重连中」状态项：**可点击**，点一下就执行 `henosis.restartLanguageServer`
+   * （清零预算、立刻重连），不用先去命令面板找；tooltip 写明当前可执行文件的来源
+   * 与命中的 `henosis.toml`。
+   */
   private showReconnecting(attempt: number, maxAttempts: number): void {
     if (this.disposed) {
       return;
     }
-    this.statusItem ??= vscode.window.createStatusBarItem(1, 100);
-    this.statusItem.text = `$(sync~spin) Henosis: 语言服务器重连中…（第 ${attempt} / ${maxAttempts} 次）`;
-    this.statusItem.show();
+    this.cancelReadyFlash();
+    const item = this.ensureStatusItem();
+    item.text = `$(sync~spin) Henosis: 语言服务器重连中…（第 ${attempt} / ${maxAttempts} 次）`;
+    item.command = RESTART_COMMAND_ID;
+    item.tooltip = describeStatusTooltip(this.launchOptions);
+    item.show();
   }
 
   private hideReconnecting(): void {
+    this.cancelReadyFlash();
     this.statusItem?.hide();
+  }
+
+  /** 就绪瞬间：`$(check) Henosis` 显示 {@link READY_FLASH_MS}，点击打开能力文档。 */
+  private flashReady(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.cancelReadyFlash();
+    const item = this.ensureStatusItem();
+    item.text = '$(check) Henosis';
+    item.command = CAPABILITIES_COMMAND_ID;
+    item.tooltip = describeStatusTooltip(this.launchOptions);
+    item.show();
+    this.readyFlashVisible = true;
+    this.readyFlashTimer = this.clock.setTimeout(() => {
+      this.readyFlashTimer = undefined;
+      if (!this.readyFlashVisible) {
+        return;
+      }
+      this.readyFlashVisible = false;
+      item.hide();
+    }, READY_FLASH_MS);
+  }
+
+  /** 收起「刚刚就绪」（重连 / 降级 / 销毁时先调它，避免 2 秒计时器把新状态顶掉）。 */
+  private cancelReadyFlash(): void {
+    this.readyFlashVisible = false;
+    if (this.readyFlashTimer !== undefined) {
+      this.clock.clearTimeout(this.readyFlashTimer);
+      this.readyFlashTimer = undefined;
+    }
+  }
+
+  /** 懒创建状态项（右对齐、优先级 100，与内部其它状态项一致）。 */
+  private ensureStatusItem(): vscode.StatusBarItem {
+    this.statusItem ??= vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+    return this.statusItem;
   }
 
   private setAvailable(next: boolean): void {

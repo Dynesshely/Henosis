@@ -56,6 +56,8 @@
 | Henosis: Restart Language Server | `henosis.restartLanguageServer` | 清零重连预算并立即重连（不需重载窗口） |
 | Henosis: Server Capabilities | `henosis.showServerCapabilities` | 打开能力文档（见下文） |
 | Henosis: Select Executable | `henosis.selectExecutable` | 扫描构建产物并写工作区设置（见下文） |
+| Henosis: Run File | `henosis.runFile` | 在终端里跑 `<exe> run <当前文件>`（见「运行与构建」） |
+| Henosis: Build File | `henosis.buildFile` | 构建到 `target/henosis-build/`，完成后可一键运行（见「运行与构建」） |
 
 ## 前置条件：需要 `henosis` 可执行文件
 
@@ -102,6 +104,7 @@ code --install-extension dist\vscode-henosis.vsix --force
 | `henosis.lsp.enabled` | `true` | 关闭后回到"仅语法高亮 + CLI 格式化" |
 | `henosis.lsp.copyExecutable` | `true` | 先把 exe 复制到扩展存储目录再启动（见下文"为什么从副本启动"） |
 | `henosis.lsp.trace` | `off` | LSP 协议日志（`off / messages / verbose`），立即生效 |
+| `henosis.lsp.followActiveProject` | `true` | 切换项目时自动重解析工具链并按需重启语言服务器（见「切换项目」）；关闭后回到"只在激活时定位一次"。立即生效 |
 
 ## 补全能补什么
 
@@ -130,6 +133,45 @@ code --install-extension dist\vscode-henosis.vsix --force
 - 失败（超时 / 非 0 退出 / 输出为空）一律**保留原文**并提示，不会写坏文件。
 
 **关于 `reindent`**：默认关闭。开启后会在常规格式化前做 `normalize_spacing` + `reindent`，对乱写的代码效果显著，但对齐策略与 corpus 现有风格不同（实测 42 个示例里 18 个会被改动），所以不设为默认。
+
+## 运行与构建
+
+| 命令 | id | 在终端里执行 |
+|---|---|---|
+| Henosis: Run File | `henosis.runFile` | `<exe> run <当前文件>` |
+| Henosis: Build File | `henosis.buildFile` | `<exe> build <当前文件> --out <产物>` |
+
+两条命令都只出现在命令面板的 `editorLangId == henosis` 下（`menus.commandPalette` 的 `when`）。
+
+- **`<exe>` 是 `resolveToolchain` 的结果**（`HENOSIS_EXE` > `henosis.toml` > 设置 > `PATH`，见「可执行文件定位」），
+  与语言服务器同一套定位；**不**直接拿 `henosis.executable` 拼命令。
+- **终端复用**：同一目录复用一个名为 `Henosis` 的终端（`cwd` = 文件所在工作区根；没有工作区时用文件所在目录），
+  跑多少次都不会堆出一排终端；终端被关掉后下次自动重建。
+- **构建产物必须落在 `target/` 下**（语言仓库 AGENTS.md 第九条：绝不能落在仓库根）：
+  - 有工作区：`<workspace>/target/henosis-build/<文件名去扩展名><平台后缀>`（Windows 为 `.exe`）；
+  - 没有工作区：系统临时目录下的 `henosis-build/`；
+  - 目录先 `mkdir -p` 建好。扩展只决定 `--out` 落在哪里，编译参数与语义都归可执行文件。
+- **构建完成后**提示产物路径，并给一个「运行」按钮（在同一个终端里执行该产物）；
+  180 秒内没看到产物只提示「请查看终端输出」，**不猜测**编译失败的原因。
+- **没有活动 `.henosis` 文档**（或文档尚未保存）：只给一条信息提示，不报错、不启动终端。
+
+> 「构建成功」的判据是**产物落地**（文件存在且 mtime 属于本次构建）。命令跑在终端里（这样编译告警你看得见），
+> 扩展拿不到它的退出码，因此**不解析终端输出** —— 那不属于绑定层。
+
+## 切换项目
+
+`henosis.lsp.followActiveProject`（默认 `true`）：切换项目时自动重解析工具链。
+
+- 观察 `onDidChangeActiveTextEditor` 与 `onDidOpenTextDocument`，只看**已保存**的 `.henosis` 文档；
+- 用**该文档所在目录**向上找最近的 `henosis.toml` 重新解析（ADR 0029，与启动时同一套逻辑）；
+- 解析出的可执行文件与当前运行的**不同** → **防抖 400ms** 后自动重启语言服务器，日志写一行
+  `项目切换：可执行文件 <路径>（来源 <env/toml/setting/path>，henosis.toml：<路径>），重启语言服务器。`；
+- 可执行文件**相同** → 什么都不做（在同一个项目里来回切文件不会重启）；
+- 新项目的 `henosis.toml` **有错误** → **不重启**（继续用当前可用的服务器），只写日志 + 状态栏提示一次，
+  同一份错误不重复提示；
+- 关掉这一项就回到 0.3.0 的行为（只在激活时定位一次）；开关**立即生效**，不需要重载窗口；
+- 重启后已打开的文档由 vscode-languageclient 重新 `didOpen`（它按 `documentSelector` 接管所有已打开文档），
+  **诊断不会因为这次重启而丢失**。
 
 ## 能力查看与版本门禁
 
@@ -236,12 +278,19 @@ code --install-extension dist\vscode-henosis.vsix --force
 ## 开发与校验
 
 ```powershell
-npm run check              # 类型检查 + 打包 + 全部离线校验（grammar / format / lsp / completion / degradation）
-npm run check:grammar      # TextMate：76 条断言 + 14 项结构自检
+npm run check              # 类型检查 + 打包 + 全部离线校验（grammar / format / lsp / completion / describe / degradation / ux）
+npm run check:grammar      # TextMate：79 条断言 + 14 项结构自检
 npm run check:format       # 格式化：11 项（逐字节一致、幂等、CRLF、EPIPE…）
 npm run check:lsp          # 语言服务器冒烟：10 项
 npm run check:completion   # 补全回归：7 个场景（真实 stdio，包含式断言）
+npm run check:describe     # describe 漂移：3 项（关键字 / 内建类型 / 类型别名）
 npm run check:degradation  # 降级/重连/命令/能力/工具链定位：9 + 5 + 3 + 4 + 16 + 9 + 24 + 25 项
+npm run check:words        # 词选中：21 项（连字符标识符、a - b 分开、数字 1-2 不合并…）
+npm run check:tasks        # 运行 / 构建：22 项（产物落点、终端复用、「运行」按钮、无文档只提示…）
+npm run check:follow       # 切换项目：12 项（该重启 / 不该重启 / 清单有错 / 关掉开关）
+npm run check:status       # 状态栏状态项：11 项（command、tooltip、就绪 2 秒收起）
+npm run check:manifest     # 清单与文档：16 项（版本 / 命令 / when / 设置 / configurationDefaults / README / CHANGELOG）
+npm run check:ux           # 上面 5 个 ux 校验一起跑
 npm run package            # 打包 vsix
 pwsh -NoProfile -File .\scripts\install-local.ps1   # 编译 + 打包 + 装默认 profile
 ```
@@ -284,12 +333,14 @@ editors/vscode/
 │   ├── toolchain.ts             向上找 henosis.toml + 解析优先级（ADR 0029，纯逻辑）
 │   ├── toml.ts                  极简 TOML 解析器（只做语法，错误带行号）
 │   ├── executableScan.ts        构建产物扫描与排序（纯逻辑，不 import vscode）
+│   ├── tasks.ts                 运行 / 构建命令（产物落点、终端池、等产物）
+│   ├── follow.ts                切换项目时重解析工具链（防抖、该不该重启）
 │   ├── supervisor.ts            重连策略（退避、计数、稳定窗口）—— 纯逻辑、可注入时钟
 │   ├── serverCopy.ts            可执行文件副本（mtime+size 指纹）
 │   ├── format.ts                CLI 格式化与可执行文件解析（不依赖 vscode）
 │   ├── humanize.ts              时间 / 字节格式化
 │   └── logger.ts                输出通道 + 持久化日志
-├── tools/                       离线校验：grammar / format / lsp / completion / degradation（内含 8 个脚本）
+├── tools/                       离线校验：grammar / format / lsp / completion / describe / degradation / ux（18 个脚本）
 └── scripts/                     打包与本地安装
 ```
 

@@ -1,6 +1,11 @@
 'use strict';
 // 离线降级验证用的 vscode 模块替身：只实现扩展与 vscode-languageclient 实际触达的 API。
 // 不是 VS Code 的完整模拟，够跑通 activate → 降级 → deactivate 即可。
+//
+// 严格原则：**宁可比真实 VS Code 更严格，也不要更宽松**。全键配置直接抛错、
+// 缺参数直接抛错，让"只有线上才会出现的差异"在离线校验里就暴露出来。
+
+const path = require('node:path');
 
 class EventEmitter {
   constructor() {
@@ -94,6 +99,8 @@ const state = {
   quickPickResult: undefined,
   /** showWarningMessage 的返回值（点了哪个按钮）。 */
   warningAnswer: undefined,
+  /** showInformationMessage 的返回值（点了哪个按钮）。 */
+  infoAnswer: undefined,
   /** WorkspaceConfiguration.update 的调用记录（section / key / value / target）。 */
   configUpdates: [],
   config: {
@@ -102,6 +109,19 @@ const state = {
   },
   workspaceFolders: undefined,
   appliedEdits: [],
+  /** window.createTerminal 创建的终端（终端复用断言用它）。 */
+  terminals: [],
+  /** Terminal.sendText 的记录（text / shouldExecute / 终端）。 */
+  terminalWrites: [],
+  /** Terminal.show 的记录（preserveFocus）。 */
+  terminalShows: [],
+  /** window.createStatusBarItem 创建的状态项（command / tooltip 断言用它）。 */
+  statusBarItems: [],
+  /** 文本编辑器 / 文档事件：测试用 __state.fireActiveTextEditor / fireDidOpenTextDocument 触发。 */
+  activeTextEditorEmitter: new EventEmitter(),
+  openTextDocumentEmitter: new EventEmitter(),
+  closeTerminalEmitter: new EventEmitter(),
+  closeTextDocumentEmitter: new EventEmitter(),
 };
 
 function createOutputChannel(name) {
@@ -128,6 +148,87 @@ function createOutputChannel(name) {
   };
   state.outputChannels.push(channel);
   return channel;
+}
+
+/**
+ * `window.createTerminal`：真实签名接受 `string | TerminalOptions`。
+ *
+ * 只实现扩展实际用到的成员，但语义按真实契约来：
+ *   - `sendText(text, shouldExecute = true)` **不追加换行**（换行由宿主加）；
+ *   - `dispose()` 之后 `onDidCloseTerminal` 会收到这个终端；
+ *   - `show(preserveFocus)` 记录参数，便于断言「没抢焦点」。
+ */
+function createTerminal(input) {
+  if (input === undefined) {
+    throw new Error('vscode stub 的 createTerminal 需要 name 或 TerminalOptions');
+  }
+  const options = typeof input === 'string' ? { name: input } : { ...input };
+  if (typeof options.name !== 'string' || options.name === '') {
+    throw new Error('vscode stub 的 createTerminal 需要非空的 name');
+  }
+  const terminal = {
+    name: options.name,
+    creationOptions: options,
+    creationOptionsWasString: typeof input === 'string',
+    exitStatus: undefined,
+    visible: false,
+    disposed: false,
+    sentText: [],
+    show(preserveFocus) {
+      this.visible = true;
+      state.terminalShows.push({ terminal: this, preserveFocus });
+    },
+    hide() {
+      this.visible = false;
+    },
+    sendText(text, shouldExecute = true) {
+      const value = String(text);
+      this.sentText.push(value);
+      state.terminalWrites.push({ terminal: this, text: value, shouldExecute });
+    },
+    dispose() {
+      if (this.disposed) {
+        return;
+      }
+      this.disposed = true;
+      this.visible = false;
+      state.closeTerminalEmitter.fire(this);
+    },
+  };
+  state.terminals.push(terminal);
+  return terminal;
+}
+
+let statusBarSeq = 0;
+
+/**
+ * `window.createStatusBarItem`：真实签名是 `(id, alignment?, priority?)` 或
+ * `(alignment?, priority?)`。测试要断言 `command` / `tooltip` / 是否可见。
+ */
+function createStatusBarItem(first, second, third) {
+  const hasId = typeof first === 'string';
+  const item = {
+    id: hasId ? first : 'stub-status-' + ++statusBarSeq,
+    alignment: hasId ? second : first,
+    priority: hasId ? third : second,
+    text: '',
+    tooltip: undefined,
+    command: undefined,
+    visible: false,
+    disposed: false,
+    show() {
+      this.visible = true;
+    },
+    hide() {
+      this.visible = false;
+    },
+    dispose() {
+      this.disposed = true;
+      this.visible = false;
+    },
+  };
+  state.statusBarItems.push(item);
+  return item;
 }
 
 /**
@@ -304,6 +405,63 @@ function fallbackMember(name) {
   return placeholder;
 }
 
+/** 文件 URI（Uri.file / Uri.joinPath 共用；真实 Uri 也是纯值对象）。 */
+function fileUri(filePath) {
+  const value = String(filePath);
+  return {
+    scheme: 'file',
+    fsPath: value,
+    path: value,
+    toString: () => 'file://' + value.replace(/\\/g, '/'),
+  };
+}
+
+function normalizeForCompare(filePath) {
+  const normalized = path.resolve(String(filePath));
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+/** 真实语义：包含该路径的工作区文件夹；多根时取嵌套最深的。 */
+function folderContaining(uri) {
+  const folders = state.workspaceFolders;
+  if (!Array.isArray(folders) || uri === undefined || typeof uri.fsPath !== 'string') {
+    return undefined;
+  }
+  const target = normalizeForCompare(uri.fsPath);
+  let best;
+  let bestLength = -1;
+  for (const folder of folders) {
+    if (folder === undefined || folder.uri === undefined || typeof folder.uri.fsPath !== 'string') {
+      continue;
+    }
+    const root = normalizeForCompare(folder.uri.fsPath);
+    const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+    if (target === root || target.startsWith(prefix)) {
+      if (root.length > bestLength) {
+        best = folder;
+        bestLength = root.length;
+      }
+    }
+  }
+  return best;
+}
+
+/** 让测试能手动模拟「活动编辑器切换」。 */
+state.fireActiveTextEditor = (editor) => {
+  state.activeTextEditor = editor;
+  state.activeTextEditorEmitter.fire(editor);
+};
+
+/** 让测试能手动模拟「打开了一个文档」。 */
+state.fireDidOpenTextDocument = (document) => {
+  state.openTextDocumentEmitter.fire(document);
+};
+
+/** 让测试能手动模拟「关闭了一个文档」。 */
+state.fireDidCloseTextDocument = (document) => {
+  state.closeTextDocumentEmitter.fire(document);
+};
+
 /** 让测试能手动模拟「可执行文件被重建」。 */
 state.emitFileChange = (filePath) => {
   for (const entry of state.fileWatchers) {
@@ -334,9 +492,10 @@ const base = {
   ProgressLocation: { Notification: 15 },
   UIKind: { Desktop: 1, Web: 2 },
   Uri: {
-    file: (p) => ({ scheme: 'file', fsPath: p, path: p, toString: () => 'file://' + String(p).replace(/\\/g, '/') }),
+    file: (p) => fileUri(p),
     parse: (s) => ({ scheme: 'file', fsPath: String(s).replace(/^file:\/\//, ''), path: s, toString: () => s }),
-    joinPath: (base, ...parts) => base,
+    // 真实语义：把若干路径段拼到 base 后面（多余的分隔符会被规范化）。
+    joinPath: (base, ...parts) => fileUri(path.join(base.fsPath, ...parts.map((part) => String(part)))),
   },
   env: {
     appName: 'Visual Studio Code',
@@ -355,9 +514,10 @@ const base = {
       state.errorMessages.push({ message, actions, stack: new Error().stack });
       return Promise.resolve(undefined);
     },
+    /** 返回值由 __state.infoAnswer 决定（模拟用户点了哪个按钮；默认 undefined = 直接关掉）。 */
     showInformationMessage: (message, ...actions) => {
       state.infoMessages.push({ message, actions });
-      return Promise.resolve(undefined);
+      return Promise.resolve(state.infoAnswer);
     },
     showWarningMessage: (message, ...actions) => {
       state.warningMessages.push({ message, actions, stack: new Error().stack });
@@ -387,7 +547,11 @@ const base = {
         return preset;
       });
     },
-    createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
+    createStatusBarItem,
+    createTerminal,
+    /** 真实签名：`onDidCloseTerminal(listener: (e: Terminal) => any)`。 */
+    onDidCloseTerminal: (listener) => state.closeTerminalEmitter.event(listener),
+    onDidChangeActiveTextEditor: (listener) => state.activeTextEditorEmitter.event(listener),
     withProgress: (options, task) =>
       task(
         { report() {} },
@@ -420,7 +584,11 @@ const base = {
       return state.workspaceFolders;
     },
     getConfiguration,
-    getWorkspaceFolder: () => undefined,
+    /**
+     * 真实语义：返回包含该 URI 的工作区文件夹（多根时取嵌套最深的那个）。
+     * 之前恒为 undefined 会让「按文档判断产物落点」的逻辑在离线测试里完全隐身。
+     */
+    getWorkspaceFolder: (uri) => folderContaining(uri),
     applyEdit: (edit) => {
       state.appliedEdits.push(edit);
       return Promise.resolve(true);
@@ -428,8 +596,8 @@ const base = {
     createFileSystemWatcher,
     onWillSaveTextDocument: () => ({ dispose() {} }),
     onDidChangeConfiguration: () => ({ dispose() {} }),
-    onDidOpenTextDocument: () => ({ dispose() {} }),
-    onDidCloseTextDocument: () => ({ dispose() {} }),
+    onDidOpenTextDocument: (listener) => state.openTextDocumentEmitter.event(listener),
+    onDidCloseTextDocument: (listener) => state.closeTextDocumentEmitter.event(listener),
     onDidChangeTextDocument: () => ({ dispose() {} }),
     onDidSaveTextDocument: () => ({ dispose() {} }),
     onDidChangeWorkspaceFolders: () => ({ dispose() {} }),
