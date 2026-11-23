@@ -1,0 +1,5 @@
+// benchmark(heavy): 递归 fibonacci(32)，只用于比较原生后端
+fn fib(n: Integer) -> Integer {
+    if n < 2 then n else fib(n - 1) + fib(n - 2)
+}
+print(fib(32))

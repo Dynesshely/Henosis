@@ -60,6 +60,15 @@ pub struct Interp<'a> {
 
 const STEP_LIMIT: usize = 5_000_000;
 
+/// 实际生效的步数上限。基准脚本与长跑程序可以用 HENOSIS_STEP_LIMIT 放宽；
+/// 默认仍是 STEP_LIMIT，死循环照样会被抓住。
+fn step_limit() -> usize {
+    std::env::var("HENOSIS_STEP_LIMIT")
+        .ok()
+        .and_then(|text| text.parse::<usize>().ok())
+        .unwrap_or(STEP_LIMIT)
+}
+
 /// 测试产物的种类。
 #[derive(Debug, Clone, PartialEq)]
 pub enum TestKind {
@@ -480,7 +489,7 @@ impl<'a> Interp<'a> {
 
     fn tick(&mut self) -> R<()> {
         self.steps += 1;
-        if self.steps > STEP_LIMIT {
+        if self.steps > step_limit() {
             return Err(RuntimeError {
                 line: 0,
                 message: "执行步数超限（疑似死循环）".into(),

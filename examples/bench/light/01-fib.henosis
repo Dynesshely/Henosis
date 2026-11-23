@@ -1,0 +1,5 @@
+// benchmark(light): 递归 fibonacci(22)
+fn fib(n: Integer) -> Integer {
+    if n < 2 then n else fib(n - 1) + fib(n - 2)
+}
+print(fib(22))

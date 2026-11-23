@@ -1,0 +1,2 @@
+// baseline: 进程启动开销
+let x = 1

@@ -5,6 +5,7 @@
 | [roadmap.md](roadmap.md) | **单一事实源**：做到哪、还剩什么、下一步先做什么 |
 | [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
+| [0025-optimization-evidence.md](decisions/0025-optimization-evidence.md) | 优化级别的实测证据 |
 | [0024-type-system.md](decisions/0024-type-system.md) | 类型系统：分阶段推进的范围与判据 |
 | [0023-native-value-model.md](decisions/0023-native-value-model.md) | 原生后端的值模型：lambda 与字符串列表 |
 | [0022-assignment-value.md](decisions/0022-assignment-value.md) | 赋值表达式的值 + `let` 的可变范围（待确认） |

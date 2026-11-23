@@ -1,0 +1,6 @@
+// benchmark(light): 一百万次循环累加
+var total: Integer = 0
+for i in 0..1000000 {
+    total = total + i
+}
+print(total)

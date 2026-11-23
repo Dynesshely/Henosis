@@ -1,0 +1,6 @@
+// benchmark(light): 两万元素的列表填充与求和
+var xs = [ ... 20000 ]
+for i in 0..20000 {
+    xs[i] = i * 2
+}
+print(xs.sum())

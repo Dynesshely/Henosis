@@ -1,3 +1,7 @@
+00-noop.henosis 0 0
+00-noop.henosis 0 0
+01-fib.henosis 7 1
+01-fib.henosis 7 1
 01-hello-world.henosis 1 2
 01-hello.henosis 0 1
 01-prettier-loop.henosis 33 7
@@ -6,8 +10,12 @@
 02-arithmetic.henosis 1 1
 02-cli-tool.henosis 30 14
 02-fib.henosis 7 1
+02-loop.henosis 4 1
+02-loop.henosis 4 1
 02-some-candies.henosis 5 1
 03-bindings.henosis 4 2
+03-list.henosis 4 1
+03-list.henosis 4 1
 03-little-game.henosis 34 11
 03-sum.henosis 3 1
 04-countdown.henosis 3 2
