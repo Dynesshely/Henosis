@@ -194,7 +194,21 @@ const SCENARIOS = [
     name: '命名实参（greet(）',
     text: 'fn greet(name: String, punct: String) {\n}\n\ngreet(',
     includes: ['name', 'punct'],
-    insertTextSuffix: { labels: ['name', 'punct'], suffix: ': ' },
+    // 命名实参现在也插入 snippet tabstop：`name: ${1}`。
+    insertTextSuffix: { labels: ['name', 'punct'], suffix: ': ${1}' },
+  },
+  {
+    name: '函数补全 snippet（gre）',
+    text: 'fn greet(name: String, age: Integer) {\n}\n\ngre',
+    includes: ['greet(name: String, age: Integer)'],
+    expectItems: [
+      {
+        label: 'greet(name: String, age: Integer)',
+        insertText: 'greet(${1:name}, ${2:age})',
+        insertTextFormat: 2,
+        filterText: 'greet',
+      },
+    ],
   },
   {
     name: '修饰器（let a: int with ）',
@@ -309,6 +323,23 @@ async function main() {
       for (const forbidden of scenario.excludes ?? []) {
         if (labelSet.has(forbidden)) {
           problems.push('不该出现 ' + forbidden);
+        }
+      }
+      for (const expected of scenario.expectItems ?? []) {
+        const item = items === undefined
+          ? undefined
+          : items.find((candidate) => String(candidate.label) === expected.label);
+        if (item === undefined) {
+          problems.push('缺少 ' + expected.label);
+          continue;
+        }
+        for (const key of ['insertText', 'insertTextFormat', 'filterText']) {
+          if (expected[key] !== undefined && item[key] !== expected[key]) {
+            problems.push(
+              expected.label + ' 的 ' + key + ' 期望 ' + JSON.stringify(expected[key]) +
+                '（实际 ' + JSON.stringify(item[key]) + '）',
+            );
+          }
         }
       }
       if (scenario.insertTextSuffix !== undefined && items !== undefined) {

@@ -891,13 +891,22 @@ fn completion_items(text: &str, line: u32, column: u32) -> Vec<Json> {
     crate::completion::complete(text, line, column)
         .into_iter()
         .map(|item| {
-            Json::Obj(vec![
+            let mut fields = vec![
                 ("label".into(), Json::Str(item.label)),
                 ("kind".into(), Json::Num(item.kind as f64)),
                 ("detail".into(), Json::Str(item.detail)),
                 ("insertText".into(), Json::Str(item.insert_text)),
+                // 1 = PlainText，2 = Snippet：VS Code 据此启用 Tab 跳转参数占位。
+                (
+                    "insertTextFormat".into(),
+                    Json::Num(item.insert_text_format as f64),
+                ),
                 ("sortText".into(), Json::Str(item.sort_key)),
-            ])
+            ];
+            if let Some(filter) = item.filter_text {
+                fields.push(("filterText".into(), Json::Str(filter)));
+            }
+            Json::Obj(fields)
         })
         .collect()
 }
@@ -936,10 +945,57 @@ mod tests {
         let items = completion_items(text, 1, 7);
         assert_eq!(items.len(), 1, "{items:?}");
         let item = &items[0];
-        assert_eq!(item.get("label").and_then(|v| v.as_str()), Some("helper"));
-        assert!(item.get("insertText").is_some());
-        assert!(item.get("sortText").is_some());
+        assert_eq!(
+            item.get("label").and_then(|v| v.as_str()),
+            Some("helper(a: Integer)")
+        );
+        // snippet：参数占位 + insertTextFormat=2 + filterText 纯名字，缺一不可。
+        assert_eq!(
+            item.get("insertText").and_then(|v| v.as_str()),
+            Some("helper(${1:a})")
+        );
+        assert_eq!(
+            item.get("insertTextFormat").and_then(|v| v.as_num()),
+            Some(2.0)
+        );
+        assert_eq!(
+            item.get("filterText").and_then(|v| v.as_str()),
+            Some("helper")
+        );
+        assert!(item
+            .get("sortText")
+            .and_then(|v| v.as_str())
+            .is_some_and(|key| key.starts_with("10")));
         assert_eq!(item.get("kind").and_then(|v| v.as_num()), Some(3.0));
+    }
+
+    #[test]
+    fn completion_items_include_every_overload() {
+        let text = "fn greet(name: String) {\n}\nfn greet(age: Integer) {\n}\nfn f() {\n    gre\n}\n";
+        let items = completion_items(text, 5, 7);
+        assert_eq!(items.len(), 2, "{items:?}");
+        let labels: Vec<&str> = items
+            .iter()
+            .filter_map(|item| item.get("label").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["greet(name: String)", "greet(age: Integer)"],
+            "{items:?}"
+        );
+        let inserts: Vec<&str> = items
+            .iter()
+            .filter_map(|item| item.get("insertText").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(
+            inserts,
+            vec!["greet(${1:name})", "greet(${1:age})"],
+            "{items:?}"
+        );
+        assert!(items.iter().all(|item| {
+            item.get("insertTextFormat").and_then(|v| v.as_num()) == Some(2.0)
+                && item.get("filterText").and_then(|v| v.as_str()) == Some("greet")
+        }));
     }
 
     #[test]
