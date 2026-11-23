@@ -35,7 +35,7 @@ function summarize() {
   return FAIL.length === 0;
 }
 
-record('1. 版本升到 0.4.0', manifest.version === '0.4.0', String(manifest.version));
+record('1. 版本升到 0.4.1', manifest.version === '0.4.1', String(manifest.version));
 
 const runCommand = commands.find((item) => item.command === 'henosis.runFile');
 const buildCommand = commands.find((item) => item.command === 'henosis.buildFile');
@@ -105,19 +105,24 @@ record(
 
 // —— npm 脚本接线 ——
 const scripts = manifest.scripts ?? {};
-const uxScripts = ['check:words', 'check:tasks', 'check:follow', 'check:status', 'check:manifest'];
+const uxScripts = ['check:words', 'check:tasks', 'check:follow', 'check:status', 'check:statusbar', 'check:manifest'];
 record(
-  '12. npm 脚本里新增 5 个 ux 校验，且 check 链包含 check:ux',
+  '12. npm 脚本里 6 个 ux 校验都接线，且 check 链包含 check:ux',
   uxScripts.every((name) => typeof scripts[name] === 'string') &&
     String(scripts.check ?? '').includes('npm run check:ux') &&
     uxScripts.every((name) => String(scripts['check:ux'] ?? '').includes('npm run ' + name)),
   String(scripts['check:ux'] ?? '(无)'),
 );
 record(
-  '13. 5 个 ux 校验脚本文件都存在',
-  ['run-words.mjs', 'run-tasks.mjs', 'run-follow.mjs', 'run-status.mjs', 'run-manifest.mjs'].every((file) =>
-    existsSync(path.join(extensionRoot, 'tools', 'ux-check', file)),
-  ),
+  '13. 6 个 ux 校验脚本文件都存在',
+  [
+    'run-words.mjs',
+    'run-tasks.mjs',
+    'run-follow.mjs',
+    'run-status.mjs',
+    'run-statusbar.mjs',
+    'run-manifest.mjs',
+  ].every((file) => existsSync(path.join(extensionRoot, 'tools', 'ux-check', file))),
   'tools/ux-check/',
 );
 
@@ -140,9 +145,19 @@ record(
 );
 const changelog = readFileSync(path.join(extensionRoot, 'CHANGELOG.md'), 'utf8');
 record(
-  '16. CHANGELOG 记录了 0.4.0',
-  /^## 0\.4\.0/m.test(changelog),
+  '16. CHANGELOG 记录了 0.4.1',
+  /^## 0\.4\.1/m.test(changelog),
   (changelog.split('\n').find((line) => line.startsWith('## ')) ?? '(无)'),
+);
+record(
+  '17. README 增加「状态栏」小节',
+  readme.includes('## 状态栏'),
+  String(readme.includes('## 状态栏')),
+);
+record(
+  '18. README 的校验清单写明 check:statusbar',
+  readme.includes('npm run check:statusbar'),
+  String(readme.includes('npm run check:statusbar')),
 );
 
 process.exit(summarize() ? 0 : 1);

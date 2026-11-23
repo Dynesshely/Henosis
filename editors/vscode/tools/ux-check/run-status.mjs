@@ -5,8 +5,10 @@
  * 断言：
  *   1. 「重连中」状态项的 `command` 是 henosis.restartLanguageServer（点一下就重连）；
  *   2. 它的 tooltip 写明当前可执行文件的**来源**与命中的 **henosis.toml** 路径；
- *   3. 就绪瞬间出现 `$(check) Henosis`，`command` 是 henosis.showServerCapabilities；
- *   4. 那 2 秒过后自动收起 —— 就绪不做常驻占位。
+ *   3. 就绪后就地变成 `$(check) Henosis 就绪`，`command` 是 henosis.showServerCapabilities；
+ *   4. 该状态项**常驻**（0.4.1 起不再 2 秒后收起：常驻项与「闪一下」合并成一套）。
+ *
+ * 可见性由活动编辑器决定，所以先把活动编辑器设成 .henosis 文档。
  *
  * 假服务器第一次启动就崩（plan.crashLaunches = 1），第二次才正常握手：
  * 于是「崩溃 → 重连中 → 就绪」这条完整路径会被真的走一遍。
@@ -17,7 +19,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import path from 'node:path';
 import { createFakeServer, ignoreLibraryRejections, waitFor } from '../degradation-check/lib.mjs';
-import { loadExtension, makeContext, record, summarize } from './lib.mjs';
+import { loadExtension, makeContext, makeDocument, makeEditor, record, summarize } from './lib.mjs';
 
 ignoreLibraryRejections();
 delete process.env.HENOSIS_EXE;
@@ -41,6 +43,9 @@ const { vscode, extension, state } = loadExtension();
 state.config.henosis.executable = '';
 state.config.henosis.lsp.enabled = true;
 state.workspaceFolders = [{ uri: vscode.Uri.file(projectRoot), name: 'root', index: 0 }];
+// 状态项只在活动编辑器是 .henosis 时显示。
+const activeDocument = makeDocument(vscode, path.join(projectRoot, 'src', 'a.henosis'));
+state.activeTextEditor = makeEditor(activeDocument);
 
 const context = makeContext(vscode, work, storageDir);
 let activateError;
@@ -84,7 +89,7 @@ record(
   (reconnect?.tooltip ?? '').split('\n').join(' / '),
 );
 
-// —— 就绪瞬间：$(check) Henosis，点击 → 能力文档 ——
+// —— 就绪：$(check) Henosis 就绪，点击 → 能力文档 ——
 let flash;
 const sawFlash = await waitFor(
   () => {
@@ -100,7 +105,7 @@ const sawFlash = await waitFor(
   15_000,
   '就绪瞬间出现 $(check) Henosis',
 ).catch(() => false);
-record('6. 就绪瞬间出现 $(check) Henosis 状态项', sawFlash === true, flash?.text ?? '(没有出现)');
+record('6. 就绪后状态项变成 $(check) Henosis 就绪', sawFlash === true, flash?.text ?? '(没有出现)');
 record(
   '7. 就绪状态项点击执行 henosis.showServerCapabilities',
   flash?.command === 'henosis.showServerCapabilities',
@@ -114,14 +119,14 @@ record(
   (flash?.tooltip ?? '').split('\n').join(' / '),
 );
 
-// —— 2 秒后自动收起：就绪不常驻 ——
+// —— 2 秒后仍然在：0.4.1 起状态项常驻（不再「闪一下」）——
 if (flash !== undefined) {
   await new Promise((resolve) => setTimeout(resolve, 2_600));
 }
 record(
-  '9. 就绪状态项 2 秒后自动收起（不做常驻占位）',
-  flash === undefined ? false : flash.visible === false,
-  flash === undefined ? '(没有出现)' : 'visible=' + flash.visible,
+  '9. 就绪状态项 2 秒后仍然可见（常驻，不再闪一下就收起）',
+  flash === undefined ? false : flash.visible === true && flash.text === '$(check) Henosis 就绪',
+  flash === undefined ? '(没有出现)' : 'visible=' + flash.visible + '，text=' + flash.text,
 );
 
 record(
