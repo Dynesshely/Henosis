@@ -63,10 +63,15 @@ const STEP_LIMIT: usize = 5_000_000;
 /// 实际生效的步数上限。基准脚本与长跑程序可以用 HENOSIS_STEP_LIMIT 放宽；
 /// 默认仍是 STEP_LIMIT，死循环照样会被抓住。
 fn step_limit() -> usize {
-    std::env::var("HENOSIS_STEP_LIMIT")
-        .ok()
-        .and_then(|text| text.parse::<usize>().ok())
-        .unwrap_or(STEP_LIMIT)
+    // 每个 tick 都会走到这里：环境变量只读一次，缓存起来。
+    // （曾经每步都调用 env::var，光这一项就让解释器慢了一倍多。）
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("HENOSIS_STEP_LIMIT")
+            .ok()
+            .and_then(|text| text.parse::<usize>().ok())
+            .unwrap_or(STEP_LIMIT)
+    })
 }
 
 /// 测试产物的种类。
@@ -798,6 +803,53 @@ impl<'a> Interp<'a> {
             Some(i) => i,
             None => return Ok(Flow::Value(Value::Unit)),
         };
+        // 区间是热路径：不能把 0..1000000 展开成一百万个 Value 再遍历
+        if let Some((lo, end)) = self.range_bounds(iterable)? {
+            let bindings: Vec<String> = pattern
+                .children
+                .iter()
+                .filter_map(|c| c.text.clone())
+                .collect();
+            let name = match bindings.as_slice() {
+                [single] => single.clone(),
+                _ => return self.run_range_with_items(lo, end, &bindings, clauses, index, body),
+            };
+            self.scopes.push(HashMap::new());
+            let mut result = Flow::Value(Value::Unit);
+            let mut counter = lo;
+            'outer: while counter < end {
+                self.tick()?;
+                {
+                    let scope = self.scopes.last_mut().unwrap();
+                    scope.insert(
+                        name.clone(),
+                        Binding { value: Value::Int(counter as i128), mutable: false },
+                    );
+                }
+                let step = if index + 1 < clauses.len() {
+                    self.run_clauses(clauses, index + 1, body)?
+                } else if let Some(b) = body {
+                    self.exec_stmt(b)?
+                } else {
+                    Flow::Value(Value::Unit)
+                };
+                match step {
+                    Flow::Return(v) => {
+                        result = Flow::Return(v);
+                        break 'outer;
+                    }
+                    Flow::Break => {
+                        result = Flow::Value(Value::Unit);
+                        break 'outer;
+                    }
+                    Flow::Value(_) | Flow::Continue => {}
+                }
+                counter += 1;
+            }
+            self.scopes.pop();
+            return Ok(result);
+        }
+
         let items: Vec<(Option<usize>, Value)> = self.iterable(iterable)?;
         let bindings: Vec<String> = pattern
             .children
@@ -843,6 +895,85 @@ impl<'a> Interp<'a> {
         }
         self.scopes.pop();
         Ok(result)
+    }
+
+
+/// 若迭代表达式是 `a..b` / `a...b`，返回半开区间端点；否则 None。
+fn node_span(node: &Node) -> usize {
+    node.start
+}
+    /// 多绑定的区间迭代：`for i, x in 0..n` 的序号来自分区，不能走计数器快路。
+    fn run_range_with_items(
+        &mut self,
+        lo: i128,
+        end: i128,
+        bindings: &[String],
+        clauses: &[&Node],
+        index: usize,
+        body: Option<&Node>,
+    ) -> R<Flow> {
+        let items: Vec<(Option<usize>, Value)> = (lo..end)
+            .enumerate()
+            .map(|(i, value)| (Some(i), Value::Int(value)))
+            .collect();
+        self.scopes.push(HashMap::new());
+        let mut result = Flow::Value(Value::Unit);
+        'outer: for (idx, value) in items {
+            self.tick()?;
+            {
+                let scope = self.scopes.last_mut().unwrap();
+                if bindings.len() >= 2 {
+                    scope.insert(
+                        bindings[0].clone(),
+                        Binding { value: Value::Int(idx.unwrap_or(0) as i128), mutable: false },
+                    );
+                    scope.insert(bindings[1].clone(), Binding { value, mutable: false });
+                } else if let Some(name) = bindings.first() {
+                    scope.insert(name.clone(), Binding { value, mutable: false });
+                }
+            }
+            let step = if index + 1 < clauses.len() {
+                self.run_clauses(clauses, index + 1, body)?
+            } else if let Some(b) = body {
+                self.exec_stmt(b)?
+            } else {
+                Flow::Value(Value::Unit)
+            };
+            match step {
+                Flow::Return(v) => {
+                    result = Flow::Return(v);
+                    break 'outer;
+                }
+                Flow::Break => {
+                    result = Flow::Value(Value::Unit);
+                    break 'outer;
+                }
+                Flow::Value(_) | Flow::Continue => {}
+            }
+        }
+        self.scopes.pop();
+        Ok(result)
+    }
+
+    /// 区间端点的求值（不展开成列表）。
+    fn range_bounds(&mut self, node: &Node) -> R<Option<(i128, i128)>> {
+        if node.kind != NodeKind::Binary {
+            return Ok(None);
+        }
+        if !matches!(node.text.as_deref(), Some("..") | Some("...")) {
+            return Ok(None);
+        }
+        let lo = self.eval(&node.children[0])?;
+        let hi = self.eval(&node.children[1])?;
+        let (Value::Int(lo), Value::Int(hi)) = (lo, hi) else {
+            return Err(self.err(node.start, "区间端点必须是整数"));
+        };
+        let end = if node.text.as_deref() == Some("...") {
+            hi + 1
+        } else {
+            hi
+        };
+        Ok(Some((lo, end)))
     }
 
     fn iterable(&mut self, node: &Node) -> R<Vec<(Option<usize>, Value)>> {
@@ -1233,13 +1364,13 @@ impl<'a> Interp<'a> {
                 "赋值目标只能是变量或列表元素（xs[i]）",
             ));
         }
-        let name = target.text.clone().unwrap_or_default();
+        let name = target.text.as_deref().unwrap_or_default();
         let rhs = self.eval(&node.children[1])?;
         let value = if op == "=" {
             rhs
         } else {
             let current = self
-                .lookup(&name)
+                .lookup(name)
                 .ok_or_else(|| self.err(node.start, format!("未定义的变量 {name}")))?;
             let bin = &op[..op.len() - 1];
             match bin {
@@ -1248,7 +1379,7 @@ impl<'a> Interp<'a> {
                 _ => return Err(self.err(node.start, "未知复合赋值")),
             }
         };
-        self.assign(&name, value.clone(), node.start)?;
+        self.assign(name, value.clone(), node.start)?;
         Ok(value)
     }
 
