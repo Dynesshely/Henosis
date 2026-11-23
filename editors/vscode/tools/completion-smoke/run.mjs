@@ -1,0 +1,353 @@
+#!/usr/bin/env node
+/**
+ * Henosis 扩展：**补全回归**的离线冒烟测试（纯 Node，不需要 VS Code）。
+ *
+ * 直接 spawn `<henosis> lsp --stdio`，走真实 stdio + JSON-RPC，对若干「用户真的会敲」
+ * 的场景发 `textDocument/completion`，按**包含式**断言判定：
+ *
+ *   - 服务端新增成员**不算失败**（只要求表里的那些还在）；
+ *   - 缺了 / 退化了（例如前置点闭合集又混进了 hex）才算失败。
+ *
+ * 这不是补全规则的第二套实现：断言的期望值来自 README「补全能补什么」，
+ * 规则本身只在 `henosis` 可执行文件里。这条脚本的价值是：服务端能力变化时
+ * 扩展这边能自动发现「编辑器里补全坏了」。
+ *
+ * 用法：
+ *   node tools/completion-smoke/run.mjs [--exe <路径>]
+ * 也可用环境变量 HENOSIS_EXE。默认 `<repo>/target/debug/henosis(.exe)`。
+ */
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const extensionRoot = path.resolve(here, '..', '..');
+const REPO_ROOT = path.resolve(extensionRoot, '..', '..');
+const DEFAULT_EXE = path.join(REPO_ROOT, 'target', 'debug', process.platform === 'win32' ? 'henosis.exe' : 'henosis');
+
+const results = [];
+function record(name, ok, summary) {
+  results.push({ name, ok });
+  console.log((ok ? 'PASS  ' : 'FAIL  ') + name + (summary === undefined ? '' : '  — ' + summary));
+}
+
+function parseArgs(argv) {
+  const options = { exe: '' };
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === '--exe') {
+      options.exe = argv[index + 1] ?? '';
+      index += 1;
+    } else if (arg.startsWith('--exe=')) {
+      options.exe = arg.slice('--exe='.length);
+    } else if (arg === '--help' || arg === '-h') {
+      console.log('用法：node tools/completion-smoke/run.mjs [--exe <henosis 可执行文件>]');
+      process.exit(0);
+    } else {
+      console.error('未知参数：' + arg);
+      process.exit(1);
+    }
+  }
+  return options;
+}
+
+function pickExe(fromArg) {
+  const candidates = [];
+  if (fromArg !== '') candidates.push({ source: '--exe', value: fromArg });
+  if (process.env.HENOSIS_EXE) candidates.push({ source: 'HENOSIS_EXE', value: process.env.HENOSIS_EXE });
+  if (existsSync(DEFAULT_EXE)) candidates.push({ source: '默认本机路径', value: DEFAULT_EXE });
+  if (candidates.length === 0) {
+    console.error('找不到 henosis 可执行文件：请用 --exe <路径> 或环境变量 HENOSIS_EXE 指定。');
+    process.exit(1);
+  }
+  const chosen = candidates[0];
+  if (!existsSync(chosen.value)) {
+    console.error('henosis 可执行文件不存在：' + chosen.value + '（来自 ' + chosen.source + '）');
+    process.exit(1);
+  }
+  return chosen.value;
+}
+
+/** 极简 LSP 客户端：只做 Content-Length 分帧，够用来问补全。 */
+class LspProbe {
+  constructor(exe, cwd) {
+    this.messages = [];
+    this.stderr = '';
+    this.buffer = Buffer.alloc(0);
+    this.nextId = 1;
+    this.child = spawn(exe, ['lsp', '--stdio'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, cwd });
+    this.child.stdout.on('data', (chunk) => this.#onData(chunk));
+    this.child.stderr.on('data', (chunk) => {
+      this.stderr += chunk.toString('utf8');
+      if (this.stderr.length > 64 * 1024) this.stderr = this.stderr.slice(-64 * 1024);
+    });
+    this.exited = new Promise((resolve) => {
+      this.child.on('exit', (code, signal) => resolve({ code, signal }));
+    });
+  }
+
+  #onData(chunk) {
+    this.buffer = Buffer.concat([this.buffer, chunk]);
+    for (;;) {
+      const headerEnd = this.buffer.indexOf('\r\n\r\n');
+      if (headerEnd < 0) return;
+      const header = this.buffer.subarray(0, headerEnd).toString('ascii');
+      const match = /Content-Length:\s*(\d+)/i.exec(header);
+      if (match === null) {
+        this.buffer = this.buffer.subarray(headerEnd + 4);
+        continue;
+      }
+      const length = Number(match[1]);
+      const bodyStart = headerEnd + 4;
+      if (this.buffer.length < bodyStart + length) return;
+      const body = this.buffer.subarray(bodyStart, bodyStart + length).toString('utf8');
+      this.buffer = this.buffer.subarray(bodyStart + length);
+      try {
+        this.messages.push(JSON.parse(body));
+      } catch {
+        // 非 JSON 的帧直接忽略。
+      }
+    }
+  }
+
+  send(message) {
+    const body = JSON.stringify({ jsonrpc: '2.0', ...message });
+    this.child.stdin.write('Content-Length: ' + Buffer.byteLength(body, 'utf8') + '\r\n\r\n' + body);
+  }
+
+  request(method, params) {
+    const id = this.nextId++;
+    const promise = this.waitFor((message) => message.id === id, 20_000);
+    this.send({ id, method, params });
+    return promise;
+  }
+
+  notify(method, params) {
+    this.send({ method, params });
+  }
+
+  waitFor(predicate, timeoutMs = 20_000) {
+    return new Promise((resolve) => {
+      const started = Date.now();
+      const timer = setInterval(() => {
+        for (const message of this.messages) {
+          if (predicate(message)) {
+            clearInterval(timer);
+            resolve(message);
+            return;
+          }
+        }
+        if (Date.now() - started > timeoutMs) {
+          clearInterval(timer);
+          resolve(undefined);
+        }
+      }, 25);
+    });
+  }
+
+  async close() {
+    try {
+      this.child.stdin.end();
+    } catch {
+      // 忽略
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    if (this.child.exitCode === null) {
+      this.child.kill();
+    }
+    return this.exited;
+  }
+}
+
+/**
+ * 场景表。`includes` / `excludes` 都是**精确 label 匹配**：
+ * 新增成员不会让断言失败，缺了或退化了才会。
+ */
+const SCENARIOS = [
+  {
+    name: 'record Todo 的成员（todo.）',
+    text:
+      'record Todo {\n' +
+      '    id: Integer\n' +
+      '    title: String\n' +
+      '    done: Boolean\n' +
+      '}\n' +
+      '\n' +
+      'let todo = Todo(id: 1, title: "x", done: false)\n' +
+      'todo.',
+    includes: ['id', 'title', 'done'],
+    excludes: ['let', 'fn', 'if', 'while', 'return', 'record', 'import', 'type'],
+  },
+  {
+    name: '标准库门面（Regex.）',
+    text: 'let re = Regex.',
+    includes: ['compile', 'isMatch', 'replace'],
+  },
+  {
+    name: '前置点闭合选项集（name.to(.）',
+    text: 'fn greet(name: String) {\n    let lower = name.to(.',
+    includes: ['upper', 'lower', 'title'],
+    excludes: ['hex'],
+  },
+  {
+    name: '命名实参（greet(）',
+    text: 'fn greet(name: String, punct: String) {\n}\n\ngreet(',
+    includes: ['name', 'punct'],
+    insertTextSuffix: { labels: ['name', 'punct'], suffix: ': ' },
+  },
+  {
+    name: '修饰器（let a: int with ）',
+    text: 'let a: int with ',
+    includes: [
+      'positive-only',
+      'negative-only',
+      'signed',
+      'unsigned',
+      'not-zero',
+      'preferred-binary-format',
+      '32b',
+      '64b',
+    ],
+  },
+  {
+    name: 'import 顶层段（import @std/）',
+    text: 'import @std/',
+    includes: ['core', 'web', 'text'],
+  },
+  {
+    name: '内建函数前缀（pri）',
+    text: 'pri',
+    includes: ['print'],
+  },
+];
+
+/** 完成结果可能是 CompletionItem[] 或 CompletionList（{ items }）。 */
+function normaliseItems(result) {
+  if (Array.isArray(result)) {
+    return result;
+  }
+  if (result !== null && typeof result === 'object' && Array.isArray(result.items)) {
+    return result.items;
+  }
+  return undefined;
+}
+
+function positionOf(scenario) {
+  if (scenario.position !== undefined) {
+    return scenario.position;
+  }
+  const lines = scenario.text.split('\n');
+  return { line: lines.length - 1, character: lines[lines.length - 1].length };
+}
+
+async function main() {
+  const options = parseArgs(process.argv.slice(2));
+  const exe = pickExe(options.exe);
+  // 场景表的期望值对应的是「扩展自己的设置解析」，环境变量 HENOSIS_EXE 在这里已经被
+  // pickExe 消费掉了；不删掉会让扩展侧（run-with-lsp 等）被环境变量改写。
+  delete process.env.HENOSIS_EXE;
+
+  console.log('henosis CLI：' + exe);
+  console.log('');
+  console.log('场景 ' + SCENARIOS.length + ' 个（包含式断言：新增成员不算失败）');
+  console.log('');
+
+  const probe = new LspProbe(exe, REPO_ROOT);
+  try {
+    const init = await probe.request('initialize', {
+      processId: process.pid,
+      rootUri: 'file:///' + REPO_ROOT.replace(/\\/g, '/').replace(/^\/+/, ''),
+      capabilities: { textDocument: { synchronization: { dynamicRegistration: false } } },
+      workspaceFolders: [],
+    });
+    if (init === undefined || init.error !== undefined) {
+      throw new Error('initialize 失败：' + JSON.stringify(init?.error ?? '没有响应'));
+    }
+    probe.notify('initialized', {});
+
+    const uri = 'file:///henosis-completion-smoke/smoke.henosis';
+    const first = SCENARIOS[0];
+    probe.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'henosis', version: 1, text: first.text },
+    });
+
+    let version = 1;
+    for (let index = 0; index < SCENARIOS.length; index += 1) {
+      const scenario = SCENARIOS[index];
+      // 每个场景都用独立的 didChange 重置整篇文档，避免上一个场景的声明污染这一个。
+      version += 1;
+      probe.notify('textDocument/didChange', {
+        textDocument: { uri, version },
+        contentChanges: [{ text: scenario.text }],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      const position = positionOf(scenario);
+      const response = await probe.request('textDocument/completion', {
+        textDocument: { uri },
+        position,
+        context: { triggerKind: 1 },
+      });
+      const items = normaliseItems(response?.result);
+      const problems = [];
+      if (response === undefined) {
+        problems.push('没有响应');
+      } else if (response.error !== undefined) {
+        problems.push('协议错误 ' + JSON.stringify(response.error));
+      } else if (items === undefined) {
+        problems.push('返回值不是 CompletionItem[] / CompletionList：' + JSON.stringify(response.result));
+      }
+
+      const labels = items === undefined ? [] : items.map((item) => String(item.label));
+      const labelSet = new Set(labels);
+      for (const expected of scenario.includes ?? []) {
+        if (!labelSet.has(expected)) {
+          problems.push('缺少 ' + expected);
+        }
+      }
+      for (const forbidden of scenario.excludes ?? []) {
+        if (labelSet.has(forbidden)) {
+          problems.push('不该出现 ' + forbidden);
+        }
+      }
+      if (scenario.insertTextSuffix !== undefined && items !== undefined) {
+        for (const label of scenario.insertTextSuffix.labels) {
+          const item = items.find((candidate) => String(candidate.label) === label);
+          const insertText = item === undefined ? undefined : item.insertText;
+          const text = typeof insertText === 'string' ? insertText : label;
+          if (!text.endsWith(scenario.insertTextSuffix.suffix)) {
+            problems.push(label + ' 的 insertText 不是以 ' + JSON.stringify(scenario.insertTextSuffix.suffix) + ' 结尾（实际 ' + JSON.stringify(text) + '）');
+          }
+        }
+      }
+
+      record(
+        '场景 ' + (index + 1) + '：' + scenario.name,
+        problems.length === 0,
+        problems.length === 0
+          ? labels.length + ' 个候选（' + labels.slice(0, 8).join(' ') + (labels.length > 8 ? ' …' : '') + '）'
+          : problems.join('；'),
+      );
+    }
+  } finally {
+    if (probe.child.exitCode === null) {
+      await probe.close();
+    }
+    if (probe.stderr.trim() !== '') {
+      console.log('');
+      console.log('服务端 stderr（截断到 2000 字符）：');
+      console.log(probe.stderr.trim().slice(0, 2_000));
+    }
+  }
+
+  console.log('');
+  const failed = results.filter((item) => !item.ok);
+  console.log('汇总：' + (results.length - failed.length) + ' / ' + results.length + ' 项通过');
+  process.exitCode = failed.length === 0 ? 0 : 1;
+}
+
+main().catch((error) => {
+  console.error('校验脚本自身异常：' + (error instanceof Error ? error.stack : String(error)));
+  process.exitCode = 1;
+});

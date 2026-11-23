@@ -523,6 +523,33 @@ const ASSERTIONS = [
     probes: [{ text: 'mainValue', scope: null }],
   },
   {
+    // henosis describe --json 导出的关键字：namespace / using / xor / filled 等
+    desc: 'namespace / using / xor / filled 都按关键字着色',
+    code: 'namespace app\nusing Todo\nlet a = 1 xor 2\nlet b = [ ... 3 ] filled with 0',
+    probes: [
+      { text: 'namespace', scope: 'storage.type.class.henosis' },
+      { line: 1, text: 'using', scope: 'keyword.control.import.henosis' },
+      { line: 2, text: 'xor', scope: 'keyword.operator.word.henosis' },
+      { line: 3, text: 'filled', scope: 'keyword.other.contextual.henosis' },
+    ],
+  },
+  {
+    desc: '位运算词形 bitand / bitor / bitxor / bitshl / bitshr / bitnot',
+    code: 'let m = 1 bitand 2 bitor 3 bitxor 4 bitshl 5 bitshr 6 bitnot 7',
+    probes: [
+      { text: 'bitand', scope: 'keyword.operator.word.henosis' },
+      { text: 'bitnot', scope: 'keyword.operator.word.henosis' },
+    ],
+  },
+  {
+    desc: 'Text / float：新的内建类型名与别名',
+    code: 'let t: Text = "a"\nlet f: float = 1.5',
+    probes: [
+      { text: 'Text', scope: 'support.type.henosis' },
+      { line: 1, text: 'float', scope: 'support.type.primitive.henosis' },
+    ],
+  },
+  {
     desc: 'test "adds"：test → keyword.other.test',
     file: 'basic/16-testing.henosis',
     find: 'test "adds"',

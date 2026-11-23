@@ -243,7 +243,7 @@
         },
         {
           "name": "storage.type.class.henosis",
-          "match": "(?<![\\w-])(?:class|record|interface|view|decoration-set)(?![\\w-])"
+          "match": "(?<![\\w-])(?:class|record|interface|view|decoration-set|namespace)(?![\\w-])"
         },
         {
           "name": "storage.type.class.henosis",
@@ -267,15 +267,15 @@
         },
         {
           "name": "keyword.control.import.henosis",
-          "match": "(?<![\\w-])(?:import|as|from)(?![\\w-])"
+          "match": "(?<![\\w-])(?:import|as|from|using)(?![\\w-])"
         },
         {
           "name": "keyword.other.contextual.henosis",
-          "match": "(?<![\\w-])(?:with|parts)(?![\\w-])"
+          "match": "(?<![\\w-])(?:with|parts|filled)(?![\\w-])"
         },
         {
           "name": "keyword.operator.word.henosis",
-          "match": "(?<![\\w-])(?:and|or|not|mod|is)(?![\\w-])"
+          "match": "(?<![\\w-])(?:and|or|not|mod|is|xor|bitnot|bitor|bitxor|bitand|bitshl|bitshr)(?![\\w-])"
         },
         {
           "name": "constant.language.boolean.henosis",
@@ -291,11 +291,11 @@
       "patterns": [
         {
           "name": "support.type.primitive.henosis",
-          "match": "(?<![\\w-])(?:int|integer|number|string|bool|decimal)(?![\\w-])"
+          "match": "(?<![\\w-])(?:float|int|integer|number|string|bool|decimal)(?![\\w-])"
         },
         {
           "name": "support.type.henosis",
-          "match": "(?<![\\w-])(?:Integer|String|Boolean|Number|Decimal|List|Map|Result|None|DateTime|Error|Function|Schema|Expression|Syntax|Block)(?![\\w-])"
+          "match": "(?<![\\w-])(?:Integer|Text|String|Boolean|Number|Decimal|List|Map|Result|None|DateTime|Error|Function|Schema|Expression|Syntax|Block)(?![\\w-])"
         }
       ]
     },

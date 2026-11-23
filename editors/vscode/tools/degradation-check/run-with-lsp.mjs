@@ -34,6 +34,9 @@ function parseExe(argv) {
 
 const requestedExe = parseExe(process.argv.slice(2));
 const exe = requestedExe !== '' ? requestedExe : DEFAULT_EXE;
+// HENOSIS_EXE 的优先级高于设置（见 src/format.ts）；本脚本断言的是「设置指向哪个就起哪个」，
+// 因此把环境变量清掉（--exe / 默认路径已经在这里解析过了）。
+delete process.env.HENOSIS_EXE;
 if (!existsSync(exe)) {
   console.error('找不到 henosis 可执行文件：' + exe + '（用 --exe 或 HENOSIS_EXE 指定）');
   process.exit(1);

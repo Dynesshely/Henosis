@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.3.0
+
+定位不变、更明确：**扩展只是绑定层**——补全 / 诊断 / 格式化 / 语义高亮 100% 来自 `henosis` 可执行文件，
+TextMate 语法着色是唯一允许的正则层。本次把「服务端能力变化」做成可自动感知、可诊断、可回归，
+并按 **ADR 0029** 重写了工具链定位。
+
+### 新增
+
+- **命令 `Henosis: Server Capabilities`**（`henosis.showServerCapabilities`）：把 `initialize` 的 result 渲染成一份
+  Markdown 文档（新标签页，**不弹模态框**）。包含 `serverInfo`、服务端 API 版本与扩展支持上限、
+  实际运行的可执行文件（路径 / 命中来源 / **所用 henosis.toml** / 是否副本 / 源构建时间 / 大小）、启动时间、
+  是否降级、启动次数、日志路径，以及 7 项能力摘要：`completionProvider`（`triggerCharacters`、
+`resolveProvider`）、`semanticTokensProvider`（full / range / delta）、`documentFormattingProvider`、
+`documentSymbolProvider`、`hoverProvider`、`definitionProvider`、`diagnosticProvider`。
+  未就绪时输出「语言服务器未就绪」+ 日志路径，不抛错；配置有问题时多一节**带行号**的「工具链配置诊断」。
+- **服务端 API 版本门禁（只警告、不阻断）**：读 `initializeResult.capabilities.experimental.henosis.api`
+  （缺失 / 非整数按 1 处理），扩展内置 `SUPPORTED_SERVER_API = 1`。服务端更高时日志写一条并弹一次
+  「服务端 API vN 高于扩展支持的 vM，部分功能可能不可用；请升级扩展」（按钮「查看能力」），
+  **每个故障周期之内只提示一次**（周期边界：手动重启 / 稳定存活 60 秒 / 激活）；等于、低于、缺失、类型不对一律不提示。
+- **命令 `Henosis: Select Executable`**（`henosis.selectExecutable`）：扫 `target/{debug,release}` 与
+  每个 `target-` 前缀目录的 `debug`/`release` 下的 `henosis(.exe)`，加上当前**生效**的那个，
+  按**构建时间倒序**列进 QuickPick（label = 相对工作区根，description = 构建时间 + 大小，detail = 绝对路径）；
+  选中后写**工作区**配置 `henosis.executable`（工作区内用相对路径），随后走既有的「需要重载窗口」提示；
+  扫不到候选时只给一条信息提示。
+- **可执行文件定位按 ADR 0029 重写**（`src/toolchain.ts` + `src/toml.ts`，都不 import vscode）：
+  - **查找**：从**入口文件所在目录**（活动 `.henosis` 文档所在目录；没有则工作区根）向上逐级找 `henosis.toml`，取最近的一个，不做合并；
+  - **优先级**：`HENOSIS_EXE`（存在才用）> `[toolchain].executable` > 设置 `henosis.executable` > `PATH`；
+  - **路径语义**：`[toolchain].executable` 的相对路径**相对 henosis.toml 所在目录**（上一版按工作区根解析，指错位置）；
+  - **错误处理与 CLI 一致**：文件不存在静默；**TOML 语法错误报错并带行号、不回退**（语言服务器拒绝启动，弹一条错误 + 日志）；
+    未知键只警告；未知段忽略；`executable` 指向不存在时报错并给出**尝试过的绝对路径**；
+  - 读取范围：`[toolchain].executable` 与 `[project].entry`（后者暂未使用）；
+    `[build]` / `lint` / `format` / `dependencies` 预留段整段忽略。
+- **补全回归脚本 `tools/completion-smoke/run.mjs`**（`npm run check:completion`）：真实 stdio 对
+  `henosis lsp --stdio` 发 `initialize` / `didOpen` / `didChange` / `textDocument/completion`，覆盖 7 个场景
+  （record 成员、`Regex.`、`name.to(.` 闭集、命名实参、修饰器、`import @std/`、`pri`），
+  **包含式断言**：服务端新增成员不算失败，缺了或退化了才失败。已接入 `npm run check`。
+
+### 变化
+
+- 扩展在激活 / 重启时解析一次可执行文件，向下（LSP / CLI）传的都是同一个绝对路径；`formatText` 只解析「设置」这一层，
+  不碰 `HENOSIS_EXE` / `henosis.toml`（否则「设置指向缺失文件」会被环境变量静默掩盖）。
+- 激活日志新增一行 `[client] 可执行文件：<路径> ← <命中来源>（henosis.toml：<路径>）`；启动日志带 `可执行文件来源`。
+- `henosis.executable` 是纯命令名且 `PATH` 命中时，现在返回**绝对路径**（于是文件监视生效，重建即自动重启）。
+- 配置写错（语法错误 / 类型错误）时**不再静默降级**：不启动语言服务器、格式化保留原文并提示原因，修好后
+  执行 `Henosis: Restart Language Server` 即可（无需重载窗口）。
+
+### 测试
+
+- 新增 `tools/degradation-check/run-capabilities.mjs`（24 项）：两个命令在 manifest 与运行时都注册；
+  能力文档包含 `serverInfo` 与 7 项能力摘要、打开的是 Markdown 文档而非模态框、写出所用 `henosis.toml` 路径；
+  配置写错时文档列出带行号的诊断、只弹一条错误、重启命令不会拿回退值启动；API 高于上限时警告恰好 1 条、
+  同周期崩溃重连不再提示、新周期允许再提示；等于上限 / 缺失 / 类型不对时 0 条；未就绪文档与 `readServerApi` 的边界。
+- 新增 `tools/degradation-check/run-executable-sources.mjs`（25 项，按 ADR 0029）：向上查找取最近一份、
+  相对路径按 **toml 所在目录** 解析、env > toml > setting > path 两两组合、语法错误带行号且**不回退**、
+  未闭合字符串同样带行号、未知键只警告 / 未知段静默、`[project].entry` 被读出、`executable` 指向不存在时
+  错误里含**尝试过的绝对路径**；候选扫描的目录覆盖 / 倒序 / 相对 label / 去重；`Select Executable` 的 QuickPick 与写配置。
+- `tools/degradation-check/lib.mjs` 的假服务端支持 `plan.initializeResult`（协议级注入点）与
+  `plan.crashAfterReadyMs`（就绪后再崩）；`vscode-stub` 补齐 `openTextDocument` / `showTextDocument` /
+  `showQuickPick` / `showWarningMessage` / `ConfigurationTarget` / `WorkspaceConfiguration.update`，
+  且 `update` 与真实 VS Code 一样只接受相对键（传全键直接抛错）。
+- 既有脚本全部保持全绿：grammar 76 + 14、format 11、lsp 10、degradation 9 + 5 + 3 + 4 + 16 + 9。
+- `npm run check` 全绿；`npm run package` 产出 `dist/vscode-henosis.vsix`。
+
 ## 0.2.8
 
 ### 改进

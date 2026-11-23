@@ -45,6 +45,13 @@ import {
   type SupervisorClock,
 } from './supervisor';
 import { prepareServerExecutable } from './serverCopy';
+import {
+  CAPABILITIES_COMMAND_ID,
+  SUPPORTED_SERVER_API,
+  readServerApi,
+  type CapabilitySnapshot,
+} from './capabilities';
+import type { ExecutableSource } from './toolchain';
 
 /**
  * 把库自身的通知压成日志。
@@ -177,6 +184,10 @@ export interface LspLaunchOptions {
   readonly storageDir?: string;
   /** 关掉「从副本启动」；默认开启。 */
   readonly copyServer?: boolean;
+  /** 可执行文件的命中来源（env / toml / setting / path / default），写日志与能力文档用。 */
+  readonly executableSource?: ExecutableSource;
+  /** 命中来源的原始值（设置值 / 环境变量值 / toml 值）。 */
+  readonly executableRaw?: string;
 }
 
 export interface LanguageClientDeps {
@@ -221,6 +232,18 @@ export class HenosisLanguageClient implements vscode.Disposable {
   private degradedNotified = false;
   private traceLevel: LspTraceLevel;
 
+  /** 累计启动次数（每次真的 spawn 都算）；能力文档的「启动次数 / 重启次数」用它。 */
+  private startCount = 0;
+  /** 最近一次启动的时间戳。 */
+  private lastStartAt: number | undefined;
+  /** 是否已放弃自动重连（降级）。与 degradeNotified 不同：恢复后会被清回 false。 */
+  private degraded = false;
+  /**
+   * 本故障周期内是否已经就「服务端 API 高于扩展上限」提示过。
+   * 周期边界 = 手动重启 / 稳定存活到阈值（与重连预算同一个周期）。
+   */
+  private apiWarningShown = false;
+
   /** 当前尝试：启动时间、是否到过就绪、spawn 错误。 */
   private attemptStartedAt = 0;
   private spawnError: string | undefined;
@@ -259,6 +282,31 @@ export class HenosisLanguageClient implements vscode.Disposable {
     return this.available;
   }
 
+  /**
+   * 当前服务端状态的快照，供命令 `Henosis: Server Capabilities` 渲染。
+   *
+   * 只读、不触发任何请求：`initializeResult` 直接取 `LanguageClient` 缓存下来的那一份
+   * （库在 initialize 成功后保存，重连时会换成新实例的）。未就绪时它是 undefined，
+   * 调用方据此输出「语言服务器未就绪」，而不是报错。
+   */
+  public getServerSnapshot(logPath: string, notReadyReason?: string): CapabilitySnapshot {
+    const client = this.client;
+    const ready = this.available && client?.initializeResult !== undefined;
+    const options = this.launchOptions;
+    return {
+      initializeResult: ready ? client?.initializeResult : undefined,
+      available: this.available,
+      degraded: this.degraded,
+      starts: this.startCount,
+      startedAt: this.lastStartAt,
+      prepared: this.lastPrepared,
+      executable: options?.executable ?? '',
+      executableSource: options?.executableSource ?? 'setting',
+      logPath,
+      notReadyReason,
+    };
+  }
+
   /** 激活时调用一次；重置重启预算，然后尝试启动（不阻塞激活）。 */
   public async start(options: LspLaunchOptions): Promise<void> {
     this.launchOptions = options;
@@ -266,6 +314,7 @@ export class HenosisLanguageClient implements vscode.Disposable {
     this.watchServerExecutable(options.executable);
     this.launchRestarts = 0;
     this.degradedNotified = false;
+    this.apiWarningShown = false;
     this.supervisor.onManualRestart();
     this.backoffReset();
     await this.startAttempt();
@@ -295,6 +344,7 @@ export class HenosisLanguageClient implements vscode.Disposable {
     this.log('收到手动重启请求：清零重连预算并立即重连。');
     this.launchRestarts = 0;
     this.degradedNotified = false;
+    this.apiWarningShown = false;
     this.supervisor.onManualRestart();
     this.backoffReset();
     this.hideReconnecting();
@@ -442,8 +492,15 @@ export class HenosisLanguageClient implements vscode.Disposable {
         : this.launchRestarts === 0
           ? '首次启动'
           : `第 ${this.launchRestarts} / ${MAX_LAUNCH_RESTARTS} 次重启`;
+    const rawNote =
+      options.executableRaw !== undefined &&
+      options.executableRaw !== '' &&
+      options.executableRaw !== options.executable
+        ? `（原值 ${options.executableRaw}）`
+        : '';
     this.log(
       `${describeAttempt}：${options.executable} lsp --stdio（cwd = ${options.workspaceRoot ?? '继承'}）` +
+        `，可执行文件来源 ${options.executableSource ?? 'setting'}${rawNote}` +
         `，启动时间 ${new Date(this.attemptStartedAt).toISOString()}`,
     );
     const prepared = this.lastPrepared;
@@ -488,11 +545,14 @@ export class HenosisLanguageClient implements vscode.Disposable {
       return;
     }
     this.client = client;
+    this.degraded = false;
     this.setAvailable(true);
     this.hideReconnecting();
     // 就绪即开始计「稳定存活」：存活到阈值（默认 60s）后清零重连预算。
     this.supervisor.onReady();
     this.log(`语言服务器已就绪（启动 ${new Date(this.attemptStartedAt).toISOString()}）。`);
+    // 服务端能力变化要可感知：API 版本门禁（只警告、不阻断）。
+    this.enforceServerApi(client);
     await this.syncTrace(client);
   }
 
@@ -538,6 +598,8 @@ export class HenosisLanguageClient implements vscode.Disposable {
     const prepared = this.prepareServer(options);
     this.lastPrepared = prepared;
     const startedAt = this.clock.now();
+    this.startCount += 1;
+    this.lastStartAt = startedAt;
     const child: ChildProcess = spawn(prepared.spawnPath, ['lsp', '--stdio'], spawnOptions);
     this.currentChild = child;
     const ring = this.ring;
@@ -760,6 +822,9 @@ export class HenosisLanguageClient implements vscode.Disposable {
     }
     this.launchRestarts = 0;
     this.degradedNotified = false;
+    // 稳定存活 = 新的故障周期：API 版本提示可以再发一次（每周期最多一条）。
+    this.apiWarningShown = false;
+    this.degraded = false;
     this.log(`语言服务器已稳定存活 ${Math.round(this.limits.stableUptimeMs / 1000)} 秒，重连预算已重置。`);
     this.hideReconnecting();
     if (this.sawFault) {
@@ -791,6 +856,41 @@ export class HenosisLanguageClient implements vscode.Disposable {
   }
 
   /**
+   * 服务端 API 版本门禁：**只警告、不阻断**。
+   *
+   * 约定：服务端在 `initializeResult.capabilities.experimental.henosis.api` 里给一个整数
+   * （缺失按 1 处理）。高于扩展内置的 {@link SUPPORTED_SERVER_API} 时写一条日志并弹一条
+   * 警告（带「查看能力」按钮），**每个故障周期之内只弹一次**；等于或低于则完全不提示。
+   *
+   * 这里不修改任何行为：补全 / 诊断 / 格式化照旧由服务端返回什么就用什么。
+   */
+  private enforceServerApi(client: LanguageClient): void {
+    const api = readServerApi(client.initializeResult);
+    this.log(`服务端 API v${api}（扩展支持上限 v${SUPPORTED_SERVER_API}）。`);
+    if (api <= SUPPORTED_SERVER_API) {
+      return;
+    }
+    if (this.apiWarningShown) {
+      this.log('本故障周期内已提示过「服务端 API 高于扩展支持上限」，本次只记日志。');
+      return;
+    }
+    this.apiWarningShown = true;
+    this.log(
+      `警告：服务端 API v${api} 高于扩展支持的 v${SUPPORTED_SERVER_API}，部分功能可能不可用；请升级扩展。`,
+    );
+    void vscode.window
+      .showWarningMessage(
+        `Henosis：服务端 API v${api} 高于扩展支持的 v${SUPPORTED_SERVER_API}，部分功能可能不可用；请升级扩展。`,
+        '查看能力',
+      )
+      .then((choice) => {
+        if (choice === '查看能力') {
+          void vscode.commands.executeCommand(CAPABILITIES_COMMAND_ID);
+        }
+      });
+  }
+
+  /**
    * 降级提示：每次「故障 → 恢复」周期只弹一次，且不带任何服务器原始报错，
    * 避免反复崩溃时刷屏。详细原因（含 stderr 末 N 行）在输出通道与持久化日志里。
    */
@@ -799,6 +899,7 @@ export class HenosisLanguageClient implements vscode.Disposable {
       return;
     }
     this.degradedNotified = true;
+    this.degraded = true;
     const executable = this.launchOptions?.executable ?? '(未解析)';
     this.log(`降级：${reason}。补全 / 诊断 / 语义高亮 / 服务端格式化暂不可用。`);
     this.log(`启动命令：${executable} lsp --stdio`);

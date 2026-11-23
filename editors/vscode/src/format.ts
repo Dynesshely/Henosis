@@ -16,6 +16,7 @@ import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { resolveOnPath } from './serverCopy';
 
 /** CLI 调用默认超时（毫秒）。 */
 export const DEFAULT_TIMEOUT_MS = 10_000;
@@ -32,7 +33,9 @@ export type FormatFailureCode =
   | 'spawn-failed'
   | 'output-too-large'
   | 'empty-output'
-  | 'temporary-file';
+  | 'temporary-file'
+  /** henosis.toml 配置有误（语法错误 / executable 指向不存在），不能回退默认值。 */
+  | 'toolchain-config';
 
 export interface FormatFailure {
   readonly ok: false;
@@ -102,37 +105,75 @@ export function oneLine(text: string, maxLength: number = MAX_MESSAGE_LENGTH): s
  * 支持：`${workspaceFolder}` / `${workspaceRoot}`（同义）、`${env:NAME}`。
  * 变量无法解析时**保留原文**：错误提示里能直接看到用户写错的占位符，比静默给出怪路径好。
  */
-export function expandVariables(raw: string, workspaceRoot?: string): string {
+export function expandVariables(
+  raw: string,
+  workspaceRoot?: string,
+  env: Record<string, string | undefined> = process.env,
+): string {
   return raw
     .replace(/\$\{(?:workspaceFolder|workspaceRoot)\}/gi, () =>
       workspaceRoot !== undefined && workspaceRoot.trim() !== '' ? workspaceRoot : '${workspaceFolder}',
     )
-    .replace(/\$\{env:([^}]+)\}/gi, (match, name: string) => process.env[name] ?? match);
+    .replace(/\$\{env:([^}]+)\}/gi, (match, name: string) => env[name] ?? match);
 }
 
 /**
- * 解析 `henosis.executable`：
- *   - 先展开 `${workspaceFolder}` / `${env:NAME}` 等变量
- *   - 绝对路径 → 规范化后直接使用
- *   - 含路径分隔符或 `.` / `~` 开头 → 相对工作区根目录（或当前目录）解析
- *   - 其余 → 当作 PATH 上的命令名原样交给 spawn
+ * 设置值（`henosis.executable`）解析后的来源：
+ *   - `setting`：设置里就是一个路径（绝对路径，或相对工作区根）；
+ *   - `path`：设置是命令名且在 `PATH` 上找到了（返回绝对路径，便于监视重建）；
+ *   - `default`：以上都不是，保留命令名交给 spawn 报 ENOENT。
  */
+export type SettingSource = 'setting' | 'path' | 'default';
+
+export interface ResolvedSetting {
+  readonly executable: string;
+  readonly source: SettingSource;
+  /** 命中的原始设置值（已去引号、已展开变量），写日志用。 */
+  readonly raw: string;
+}
+
+/**
+ * 解析设置 `henosis.executable`（只处理「设置」这一层）。
+ *
+ * 先展开 `${workspaceFolder}` / `${env:NAME}`，路径按工作区根解析，命令名交给 `PATH`。
+ * **环境变量 `HENOSIS_EXE` 与 `henosis.toml` 不在这里处理**：完整的优先级
+ * （env > toml > setting > path，见 ADR 0029）在 `toolchain.ts`。
+ *
+ * 这样 `formatText` 的行为只取决于调用方传入的值，不会被机器上的环境变量顶掉。
+ */
+export function resolveSettingExecutable(
+  executable: string | undefined,
+  workspaceRoot?: string,
+  env: Record<string, string | undefined> = process.env,
+): ResolvedSetting {
+  const root = workspaceRoot !== undefined && workspaceRoot.trim() !== '' ? workspaceRoot : undefined;
+  const raw = stripWrappingQuotes(expandVariables((executable ?? '').trim(), root, env));
+  if (raw !== '') {
+    if (path.isAbsolute(raw)) {
+      return { executable: path.normalize(raw), source: 'setting', raw };
+    }
+    const looksLikePath = /[\\/]/.test(raw) || raw.startsWith('.') || raw.startsWith('~');
+    if (looksLikePath) {
+      const base = root ?? process.cwd();
+      const expanded = raw.startsWith('~') ? path.join(os.homedir(), raw.slice(1)) : raw;
+      return { executable: path.normalize(path.resolve(base, expanded)), source: 'setting', raw };
+    }
+    const onPath = resolveOnPath(raw, env);
+    if (onPath !== undefined) {
+      return { executable: path.normalize(onPath), source: 'path', raw };
+    }
+    return { executable: raw, source: 'default', raw };
+  }
+  const onPath = resolveOnPath('henosis', env);
+  if (onPath !== undefined) {
+    return { executable: path.normalize(onPath), source: 'path', raw: 'henosis' };
+  }
+  return { executable: 'henosis', source: 'default', raw: 'henosis' };
+}
+
+/** 兼容入口：只返回路径字符串（`formatText` 与简单调用方用）。 */
 export function resolveExecutable(executable: string | undefined, workspaceRoot?: string): string {
-  const raw = stripWrappingQuotes(expandVariables((executable ?? '').trim(), workspaceRoot));
-  if (raw === '') {
-    return 'henosis';
-  }
-  if (path.isAbsolute(raw)) {
-    return path.normalize(raw);
-  }
-  const looksLikePath = /[\\/]/.test(raw) || raw.startsWith('.') || raw.startsWith('~');
-  if (!looksLikePath) {
-    // PATH 上的命令名：原样交给 spawn，由系统解析（不要在扩展里拼 shell）。
-    return raw;
-  }
-  const base = workspaceRoot !== undefined && workspaceRoot.trim() !== '' ? workspaceRoot : process.cwd();
-  const expanded = raw.startsWith('~') ? path.join(os.homedir(), raw.slice(1)) : raw;
-  return path.normalize(path.resolve(base, expanded));
+  return resolveSettingExecutable(executable, workspaceRoot).executable;
 }
 
 /** 构造 stdin 管线的 CLI 参数；`--reindent` 只在显式要求时追加。 */
@@ -147,6 +188,9 @@ export function formatArguments(reindent: boolean): string[] {
  * 返回的 `text` 与直接运行 CLI 的 stdout 逐字节一致，且不含 CR。
  */
 export async function formatText(text: string, options: FormatOptions = {}): Promise<FormatResult> {
+  // 调用方（扩展 / 校验脚本）传进来的是已经按 ADR 0029 解析好的路径，或明确要用的设置值。
+  // 这里只做「设置」这一层的解析，不碰 HENOSIS_EXE / henosis.toml：
+  // 否则「设置指向了不存在的文件」会被环境变量静默掩盖，测试也会因机器环境而抖动。
   const executable = resolveExecutable(options.executable, options.workspaceRoot);
   const requestedTimeout = options.timeoutMs;
   const timeoutMs =

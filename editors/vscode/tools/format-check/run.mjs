@@ -415,6 +415,8 @@ async function main() {
   } else {
     const resolvedExe = path.resolve(exe);
     const root = path.dirname(path.dirname(path.dirname(resolvedExe)));
+    // resolveExecutable 只解析「设置」这一层（env / toml 的优先级在 src/toolchain.ts），
+    // 因此这里不需要额外清环境变量，展开结果只取决于传入的设置值。
     const workspaceCase = resolveExecutable('${workspaceFolder}\\target\\debug\\henosis.exe', root);
     const expected = path.normalize(path.join(root, 'target', 'debug', 'henosis.exe'));
     if (workspaceCase !== expected) {
