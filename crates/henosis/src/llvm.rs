@@ -426,6 +426,7 @@ impl<'a> Llvm<'a> {
         out.push_str("declare void @hi_nl();\n");
         out.push_str("declare void @hi_init();\n");
         out.push_str("declare i64* @hi_list_zeroed(i64);\n");
+        out.push_str("declare i64* @hi_list_filled(i64, i64);\n");
         out.push_str("declare i64* @hi_list_clone(i64, i64*);\n");
         out.push_str("declare i64* @hi_list_map(i64, i64*, i64 (i64)*, i64*);\n");
         out.push_str("declare i64* @hi_list_sorted(i64, i64*);\n");
@@ -1834,7 +1835,19 @@ impl<'a> Llvm<'a> {
                     self.widen(&length, &length_ty, "i64")?
                 };
                 let items = self.fresh();
-                self.line(format!("{items} = call i64* @hi_list_zeroed(i64 {count})"));
+                if let Some(seed) = node.children.get(1) {
+                let (seed_value, seed_ty) = self.emit_expr(seed)?;
+                let seed_value = if seed_ty != "i64" {
+                    self.widen(&seed_value, &seed_ty, "i64")?
+                } else {
+                    seed_value
+                };
+                self.line(format!(
+                    "{items} = call i64* @hi_list_filled(i64 {count}, i64 {seed_value})"
+                ));
+            } else {
+            self.line(format!("{items} = call i64* @hi_list_zeroed(i64 {count})"));
+            }
                 let with_len = self.fresh();
                 self.line(format!("{with_len} = insertvalue %hi_ilist undef, i64 {count}, 0"));
                 let complete = self.fresh();
@@ -2398,10 +2411,15 @@ impl<'a> Llvm<'a> {
                 "{out} = {} {ty} {cast_left}, {cast_right}",
                 if is_float { "fdiv" } else { "sdiv" }
             )),
-            "%" => self.line(format!(
+            "%" | "mod" => self.line(format!(
                 "{out} = {} {ty} {cast_left}, {cast_right}",
                 if is_float { "frem" } else { "srem" }
             )),
+            "&" | "bitand" => self.line(format!("{out} = and {ty} {cast_left}, {cast_right}")),
+            "|" | "bitor" => self.line(format!("{out} = or {ty} {cast_left}, {cast_right}")),
+            "^" | "bitxor" => self.line(format!("{out} = xor {ty} {cast_left}, {cast_right}")),
+            "<<" | "bitshl" => self.line(format!("{out} = shl {ty} {cast_left}, {cast_right}")),
+            ">>" | "bitshr" => self.line(format!("{out} = ashr {ty} {cast_left}, {cast_right}")),
             "**" => {
                 self.line(format!("declare double @pow(double, double)"));
                 self.line(format!("{out} = call double @pow(double {cast_left}, double {cast_right})"));
