@@ -20,7 +20,7 @@
 | 层 | 状态 |
 |---|---|
 | 语法设计 | 基线已定（`0004`），开放项见 `open-questions.md` |
-| 示例 corpus | 52 个 `.henosis`：17 basic / 4 scenarios / 2 demos / **26 runnable** / 1 network / 2 modules |
+| 示例 corpus | 60 个 `.henosis`：17 basic / 4 scenarios / 2 demos / **26 runnable** / 8 bench / 1 network / 2 modules |
 | 词法器 | ✅ 无损词法，含反引号、kebab、原始字符串、最长匹配 |
 | 解析器 | ✅ 语句 + 表达式（Pratt），四项兜底计数全为 0 |
 | 格式化器 | ✅ 行级三遍对齐，幂等 |
@@ -63,6 +63,8 @@ crates/henosis/          单 crate：前端 + 解释器 + 双后端 + LSP
 examples/                语法样本与场景示例
 docs/decisions/          架构决策记录（ADR）
 scripts/cargo.ps1        构建封装（本机 MSVC 环境适配）
+scripts/bench.ps1        后端耗时对照（见 0025）
+examples/bench/          微基准（light 三后端可比，heavy 只比原生）
 ```
 
 ## 前端管线

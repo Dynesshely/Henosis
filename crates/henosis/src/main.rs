@@ -374,6 +374,7 @@ fn run_build(args: &[String]) -> ExitCode {
     let mut emit_c: Option<String> = None;
     let mut emit_llvm: Option<String> = None;
     let mut out_path: Option<String> = None;
+    let mut opt_level = "2".to_string();
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -387,6 +388,16 @@ fn run_build(args: &[String]) -> ExitCode {
             }
             "--out" => {
                 out_path = args.get(index + 1).cloned();
+                index += 2;
+            }
+            "--opt" => {
+                match args.get(index + 1).map(|s| s.as_str()) {
+                    Some(level @ ("0" | "1" | "2" | "3")) => opt_level = level.to_string(),
+                    _ => {
+                        eprintln!("--opt 需要 0 / 1 / 2 / 3");
+                        return ExitCode::from(2);
+                    }
+                }
                 index += 2;
             }
             _ => index += 1,
@@ -449,7 +460,7 @@ fn run_build(args: &[String]) -> ExitCode {
         // 先编成目标文件，再与运行时一起链接（避免 -x c 作用到 .ll 上）
         let object_path = format!("{llvm_path}.o");
         let compile_object = std::process::Command::new(&compiler)
-            .arg("-O2")
+            .arg(format!("-O{opt_level}"))
             .arg("-c")
             .arg(&llvm_path)
             .arg("-o")
@@ -467,7 +478,7 @@ fn run_build(args: &[String]) -> ExitCode {
             }
         }
         let output = std::process::Command::new(&compiler)
-            .arg("-O2")
+            .arg(format!("-O{opt_level}"))
             .arg("-o")
             .arg(&exe_path)
             .arg(&object_path)
@@ -528,7 +539,7 @@ fn run_build(args: &[String]) -> ExitCode {
     if cfg!(windows) && compiler == "cl" {
         command.args(["/nologo", "/Fe:", &exe_path, &c_path]);
     } else {
-        command.args(["-O2", "-o", &exe_path, &c_path]);
+        command.args([format!("-O{opt_level}").as_str(), "-o", &exe_path, &c_path]);
     }
     let output = match command.output() {
         Ok(output) => output,

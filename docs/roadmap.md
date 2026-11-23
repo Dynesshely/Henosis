@@ -43,11 +43,11 @@
 
 | 项 | 数量 |
 |---|---|
-| `.henosis` 示例 | 52（17 basic / 4 scenarios / 2 demos / 26 runnable / 1 network / 2 modules） |
+| `.henosis` 示例 | 60（17 basic / 4 scenarios / 2 demos / 26 runnable / 8 bench / 1 network / 2 modules） |
 | 可运行用例 | 26，全部有期望输出断言 |
 | 测试 | 268 个 |
 | Rust 源码 | 约 1.9 万行，26 个文件 |
-| ADR | 24 份 |
+| ADR | 25 份 |
 | 标准库模块 | 14 个 |
 
 ## 三个后端的分工
@@ -85,7 +85,7 @@
 | A | lambda / Map 的运行时表示 | 先出 ADR |
 | B | 元编程（`comptime` / `macro`） | 语法块从未实现 |
 | C | 包管理（`<user>/<package>` + GitHub 托管） | 命名空间已稳定，见 [0021](decisions/0021-module-system.md) |
-| D | 优化验证（`-O0` vs `-O2`） | LLVM 的卖点尚无数值证据 |
+| ~~D~~ | 优化验证（`-O0` vs `-O2`） | ✅ 已测，见 [0025](decisions/0025-optimization-evidence.md) |
 
 ## 工程约束
 
