@@ -744,6 +744,7 @@ enum Vty {
     List(Box<Vty>),
     Map(Box<Vty>, Box<Vty>),
     Nullable(Box<Vty>),
+    Result(Box<Vty>, Box<Vty>),
     Named(String),
     Unknown,
 }
@@ -763,6 +764,7 @@ impl Vty {
             Vty::List(inner) => format!("List<{}>", inner.describe()),
             Vty::Map(k, v) => format!("Map<{}, {}>", k.describe(), v.describe()),
             Vty::Nullable(inner) => format!("{}?", inner.describe()),
+            Vty::Result(ok, err) => format!("Result<{}, {}>", ok.describe(), err.describe()),
             Vty::Named(name) => name.clone(),
             Vty::Unknown => "?".to_string(),
         }
@@ -795,11 +797,18 @@ fn vty_of_annotation(node: &Node) -> Option<Vty> {
 fn vty_of_type_node(node: &Node) -> Vty {
     match node.kind {
         NodeKind::Type => {
-            // 泛型实参本阶段不推导
-            if !node.children.is_empty() {
-                return Vty::Unknown;
+            let base = node.text.clone().unwrap_or_default();
+            if node.children.is_empty() {
+                return vty_of_name(&base);
             }
-            vty_of_name(&node.text.clone().unwrap_or_default())
+            // 带泛型实参：只认能在 Vty 里表达的三个容器
+            let args: Vec<Vty> = node.children.iter().map(vty_of_type_node).collect();
+            match (base.to_lowercase().as_str(), args.len()) {
+                ("list", 1) => Vty::List(Box::new(args[0].clone())),
+                ("map", 2) => Vty::Map(Box::new(args[0].clone()), Box::new(args[1].clone())),
+                ("result", 2) => Vty::Result(Box::new(args[0].clone()), Box::new(args[1].clone())),
+                _ => Vty::Unknown,
+            }
         }
         NodeKind::TypeNullable => {
             let inner = node
@@ -840,6 +849,7 @@ fn is_sub_vty(actual: &Vty, expected: &Vty) -> bool {
         (Vty::Nullable(_), _) => false,
         (actual, Vty::Nullable(b)) => is_sub_vty(actual, b),
         (Vty::List(a), Vty::List(b)) => is_sub_vty(a, b),
+        (Vty::Result(a1, b1), Vty::Result(a2, b2)) => is_sub_vty(a1, a2) && is_sub_vty(b1, b2),
         (Vty::Map(ak, av), Vty::Map(bk, bv)) => is_sub_vty(ak, bk) && is_sub_vty(av, bv),
         (Vty::Named(a), Vty::Named(b)) => a == b,
         _ => false,
@@ -1023,15 +1033,10 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
                     }
                 }
                 let receiver_ty = infer_vty(receiver, env);
-                let mut result = builtin_member_vty(&receiver_ty, &member);
-                if !result.is_known() {
-                    if let Vty::Named(name) = &receiver_ty {
-                        if let Some(ty) = stdlib_member_vty(name, &member, false) {
-                            result = ty;
-                        }
-                    }
+                if let Some(ty) = stdlib_member_vty_on(&receiver_ty, &member, false) {
+                    return ty;
                 }
-                return result;
+                return builtin_member_vty(&receiver_ty, &member);
             }
             if callee.kind != NodeKind::Name {
                 return Vty::Unknown;
@@ -1065,19 +1070,26 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
                 receiver_ty = (**inner).clone();
                 wrap = true;
             }
-            let mut result = builtin_member_vty(&receiver_ty, &member);
-            // 标准库门面类型的属性，如 t.zone / t.unix
-            if !result.is_known() {
-                if let Vty::Named(name) = &receiver_ty {
-                    if let Some(ty) = stdlib_member_vty(name, &member, false) {
-                        result = ty;
-                    }
-                }
-            }
+            // 属性（不带括号）也走标准库表，如 t.zone / t.unix
+            let mut result = stdlib_member_vty_on(&receiver_ty, &member, false)
+                .unwrap_or_else(|| builtin_member_vty(&receiver_ty, &member));
             if wrap && result.is_known() {
                 Vty::Nullable(Box::new(result))
             } else {
                 result
+            }
+        }
+        // x? 传播：Result<T, E> 取出 T；可空取出非空
+        NodeKind::Postfix if node.text.as_deref() == Some("?") => {
+            match node
+                .children
+                .first()
+                .map(|inner| infer_vty(inner, env))
+                .unwrap_or(Vty::Unknown)
+            {
+                Vty::Result(ok, _) => *ok,
+                Vty::Nullable(inner) => *inner,
+                _ => Vty::Unknown,
             }
         }
         NodeKind::Index => match node
@@ -1173,6 +1185,33 @@ fn return_type_text(signature: &str) -> Option<&str> {
     Some(signature[at + 3..].trim())
 }
 
+/// 按顶层逗号切分泛型实参，忽略嵌套尖括号里的逗号。
+fn split_generic_args(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut current = String::new();
+    for ch in text.chars() {
+        match ch {
+            '<' => {
+                depth += 1;
+                current.push(ch);
+            }
+            '>' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                parts.push(current.trim().to_string());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.trim().is_empty() {
+        parts.push(current.trim().to_string());
+    }
+    parts
+}
 /// 把类型名文本转成 Vty。认不出来的（泛型参数、未知类型）返回 Unknown。
 fn vty_of_type_text(text: &str) -> Vty {
     let text = text.trim();
@@ -1196,8 +1235,32 @@ fn vty_of_type_text(text: &str) -> Vty {
             Vty::Unknown
         };
     }
-    if text.starts_with("Map<") || text.starts_with("Result<") {
-        // 多参数泛型本阶段不展开：拆开容易猜错，宁可不猜
+    if let Some(rest) = text.strip_prefix("Map<") {
+        let inner = rest.trim_end_matches('>');
+        let parts = split_generic_args(inner);
+        if parts.len() == 2 {
+            let key = vty_of_type_text(&parts[0]);
+            let value = vty_of_type_text(&parts[1]);
+            return if key.is_known() && value.is_known() {
+                Vty::Map(Box::new(key), Box::new(value))
+            } else {
+                Vty::Unknown
+            };
+        }
+        return Vty::Unknown;
+    }
+    if let Some(rest) = text.strip_prefix("Result<") {
+        let inner = rest.trim_end_matches('>');
+        let parts = split_generic_args(inner);
+        if parts.len() == 2 {
+            let ok = vty_of_type_text(&parts[0]);
+            let err = vty_of_type_text(&parts[1]);
+            return if ok.is_known() && err.is_known() {
+                Vty::Result(Box::new(ok), Box::new(err))
+            } else {
+                Vty::Unknown
+            };
+        }
         return Vty::Unknown;
     }
     if text.contains('<') {
@@ -1231,6 +1294,102 @@ fn stdlib_member_vty(type_name: &str, member: &str, want_static: bool) -> Option
     None
 }
 
+
+/// 类型名 → 它的类型形参名，顺序与文档一致。
+///
+/// 这份顺序是**手写约定**，无法从签名文本里可靠地反推。
+/// 只覆盖 `Vty` 能表达的几个容器；其余类型的泛型实参直接不绑定。
+fn type_params_of(owner: &str) -> &'static [&'static str] {
+    match owner {
+        "List" | "Iter" => &["T"],
+        "Map" => &["K", "V"],
+        "Result" => &["T", "E"],
+        _ => &[],
+    }
+}
+
+/// 把带泛型的接收者拆成 (类型名, 实参)。
+fn owner_and_args(vty: &Vty) -> Option<(&'static str, Vec<Vty>)> {
+    match vty {
+        Vty::List(inner) => Some(("List", vec![(**inner).clone()])),
+        Vty::Map(k, v) => Some(("Map", vec![(**k).clone(), (**v).clone()])),
+        Vty::Result(a, b) => Some(("Result", vec![(**a).clone(), (**b).clone()])),
+        Vty::Named(name) => Some((Box::leak(name.clone().into_boxed_str()) as &str, vec![])),
+        _ => None,
+    }
+}
+
+/// 按类型参数绑定把签名里的返回类型实例化。
+fn instantiate_return(text: &str, bindings: &HashMap<String, Vty>) -> Vty {
+    let text = text.trim();
+    if let Some(inner) = text.strip_suffix('?') {
+        let inner = instantiate_return(inner, bindings);
+        return if inner.is_known() {
+            Vty::Nullable(Box::new(inner))
+        } else {
+            Vty::Unknown
+        };
+    }
+    if let Some(bound) = bindings.get(text) {
+        return bound.clone();
+    }
+    for (prefix, arity) in [("List<", 1usize), ("Iter<", 1), ("Map<", 2), ("Result<", 2)] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            let parts = split_generic_args(rest.trim_end_matches('>'));
+            if parts.len() != arity {
+                return Vty::Unknown;
+            }
+            let args: Vec<Vty> = parts
+                .iter()
+                .map(|p| instantiate_return(p, bindings))
+                .collect();
+            return match arity {
+                1 => {
+                    if args[0].is_known() {
+                        Vty::List(Box::new(args[0].clone()))
+                    } else {
+                        Vty::Unknown
+                    }
+                }
+                _ => {
+                    if args[0].is_known() && args[1].is_known() {
+                        if prefix == "Result<" {
+                            Vty::Result(Box::new(args[0].clone()), Box::new(args[1].clone()))
+                        } else {
+                            Vty::Map(Box::new(args[0].clone()), Box::new(args[1].clone()))
+                        }
+                    } else {
+                        Vty::Unknown
+                    }
+                }
+            };
+        }
+    }
+    vty_of_type_text(text)
+}
+
+/// 带类型参数替换的标准库成员查询。
+fn stdlib_member_vty_on(receiver: &Vty, member: &str, want_static: bool) -> Option<Vty> {
+    let (owner, args) = owner_and_args(receiver)?;
+    let names = type_params_of(owner);
+    let mut bindings: HashMap<String, Vty> = HashMap::new();
+    for (name, value) in names.iter().zip(args.iter()) {
+        bindings.insert((*name).to_string(), value.clone());
+    }
+    for (type_name, members) in crate::stdlib_members::STD_MEMBERS {
+        if *type_name != owner {
+            continue;
+        }
+        for (name, signature, is_static) in *members {
+            if *name != member || *is_static != want_static {
+                continue;
+            }
+            let text = return_type_text(signature)?;
+            return Some(instantiate_return(text, &bindings));
+        }
+    }
+    None
+}
 /// 这个类型名是不是标准库门面里的类型。
 fn is_stdlib_type(name: &str) -> bool {
     crate::stdlib_members::STD_MEMBERS
@@ -1517,12 +1676,35 @@ mod typing_tests {
     }
 
     #[test]
-    fn result_returning_stdlib_calls_stay_unknown() {
-        // DateTime.parse 返回 Result<...>，本阶段不展开，放行
-        assert!(messages(
-            "let d: DateTime = DateTime.parse(\"2026-01-01\")\nprint(d)\n"
-        )
-        .is_empty());
+    fn result_returning_calls_are_not_plain_values() {
+        // DateTime.parse 返回 Result<DateTime, TimeError>，不能直接当 DateTime 用
+        let found = messages("let d: DateTime = DateTime.parse(\"2026-01-01\")\nprint(d)\n");
+        assert!(
+            found.iter().any(|m| m.contains("Result<DateTime, TimeError>")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn question_mark_unwraps_result() {
+        let src = "let r: Result<Integer, Text> = Ok(1)\nlet n: Integer = r?\nprint(n)\n";
+        assert!(messages(src).is_empty());
+    }
+
+    #[test]
+    fn list_element_type_flows_through_methods() {
+        // xs.sorted() 的签名是 List<T>，T 由接收者绑定为 Integer
+        let found = messages("let xs: List<Integer> = [1, 2]\nlet s: List<Text> = xs.sorted()\n");
+        assert!(
+            found.iter().any(|m| m.contains("List<Integer>")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn map_value_type_flows_through_get() {
+        let src = "let m: Map<Text, Integer> = { \"a\": 1 }\nlet v: Integer = m.get(\"a\") ?? 0\nprint(v)\n";
+        assert!(messages(src).is_empty());
     }
 }
 
