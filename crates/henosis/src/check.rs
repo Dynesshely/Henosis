@@ -831,6 +831,23 @@ fn vty_of_type_node(node: &Node) -> Vty {
     }
 }
 
+
+/// 字面量的整数化：`let n: Integer = 1e7` 允许，`1.5` 仍然报错。
+/// 只在**标注已经是 Integer** 时生效，且值必须精确可表示（见 0028）。
+fn loosen_integral_literal(actual: &Vty, expr: &Node) -> Vty {
+    if *actual != Vty::Num || expr.kind != NodeKind::Literal {
+        return actual.clone();
+    }
+    let text = expr.text.clone().unwrap_or_default();
+    let Ok(value) = text.parse::<f64>() else {
+        return actual.clone();
+    };
+    if value.fract() == 0.0 && value.is_finite() {
+        Vty::Int
+    } else {
+        actual.clone()
+    }
+}
 fn is_sub_vty(actual: &Vty, expected: &Vty) -> bool {
     if !actual.is_known() || !expected.is_known() {
         return true;
@@ -1414,7 +1431,7 @@ fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
                         value.kind,
                         NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
                     ) {
-                        let actual = infer_vty(value, env);
+                        let actual = loosen_integral_literal(&infer_vty(value, env), value);
                         if !is_sub_vty(&actual, &annotation) {
                             errors.push(CheckError {
                                 start: node.start,
@@ -1435,7 +1452,7 @@ fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
             if let Some(expected) = vty_of_annotation(node) {
                 if let Some(body) = crate::eval::body_for(node) {
                     if let Some(tail) = tail_expression(body) {
-                        let actual = infer_vty(tail, env);
+                        let actual = loosen_integral_literal(&infer_vty(tail, env), tail);
                         if !is_sub_vty(&actual, &expected) {
                             errors.push(CheckError {
                                 start: node.start,
@@ -1551,7 +1568,7 @@ fn check_call_types(call: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
         let Some(expr) = arg.children.first() else {
             continue;
         };
-        let actual = infer_vty(expr, env);
+        let actual = loosen_integral_literal(&infer_vty(expr, env), expr);
         if !is_sub_vty(&actual, expected) {
             errors.push(CheckError {
                 start: arg.start,
@@ -1706,5 +1723,13 @@ mod typing_tests {
         let src = "let m: Map<Text, Integer> = { \"a\": 1 }\nlet v: Integer = m.get(\"a\") ?? 0\nprint(v)\n";
         assert!(messages(src).is_empty());
     }
+
+    #[test]
+    fn integral_literal_fits_an_integer_annotation() {
+        assert!(messages("let n: Integer = 1e7\nprint(n)\n").is_empty());
+        let found = messages("let n: Integer = 1.5\nprint(n)\n");
+        assert!(found.iter().any(|m| m.contains("初值是 Number")), "{found:?}");
+    }
+
 }
 
