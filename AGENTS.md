@@ -161,3 +161,30 @@ pwsh -NoProfile -File .\scripts\gen-stdlib-members.ps1
 ```
 
 **一律显式给 `--out`，且落在 `target*/` 下。**
+
+## 语法变更的工具链同步（硬性）
+
+**任何语法上的变更，必须立刻同步到 LSP、智能补全、Linter、Formatter 上。**
+
+"改完解析器就算完"是不允许的：语法是编辑器体验的唯一来源，解析器接受而 LSP 不认，等于让用户对着红波浪线写正确的代码。
+
+同步清单（缺一不可）：
+
+| 组件 | 位置 | 同步什么 |
+|---|---|---|
+| LSP | `src/lsp.rs` | 语义高亮、符号大纲、格式化能力、诊断范围 |
+| 智能补全 | `src/completion.rs` | 新关键字、新上下文、新成员 |
+| Linter | `src/lint.rs` | 新语法的误用检测与命名规则 |
+| Formatter | `src/fmt.rs` | 新语法的空格/换行/缩进规则 |
+
+而且这些能力**全部内建在 `henosis` 可执行文件里**（`henosis lsp` / `henosis format` / `henosis lint`，无独立进程或外部工具依赖）：
+
+> `henosis.exe` 一更新，编辑器就立刻能用上最新的补全、Linter、Formatter。
+
+推论：
+
+- 不允许把 LSP 能力做成单独的可执行文件或 npm 包里的第二套实现；
+- 不允许编辑器侧复制一份语法规则（那必然与解析器漂移）；
+- 客户端（VS Code 扩展）只做绑定层：启动进程、说 JSON-RPC、渲染结果。
+- 新增语法时，若 LSP/补全/Linter/Formatter 任一处未同步，视为**该语法变更未完成**。
+
