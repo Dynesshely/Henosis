@@ -1,0 +1,10 @@
+// intent: 共享单元（Cell）：取值 / 推进 / 设定
+// shows: advance(.after) 取旧值再推进 / advance(.before) 先推进再取值 / 带步长 / jump 直接设定
+let i = Cell(0)
+print(i.advance(.after))
+print(i.value)
+print(i.advance(.before))
+print(i.advance(.after, 2))
+print(i.value)
+i.jump(10)
+print(i.value)

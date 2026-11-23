@@ -648,3 +648,29 @@ hi_int *hi_list_filled(hi_int len, hi_int value) {
     for (hi_int i = 0; i < len; i++) items[i] = value;
     return items;
 }
+
+/* 共享单元（见 0028）：advance 取旧值再推进 / 先推进再取值，jump 直接设定。 */
+typedef struct { hi_int value; } hi_cell;
+
+hi_cell *hi_cell_new(hi_int v) {
+    hi_cell *cell = (hi_cell *)malloc(sizeof(hi_cell));
+    if (!cell) { fputs("内存分配失败\n", stderr); exit(1); }
+    cell->value = v;
+    return cell;
+}
+
+hi_int hi_cell_after(hi_cell *cell, hi_int step) {
+    hi_int old = cell->value;
+    cell->value += step;
+    return old;
+}
+
+hi_int hi_cell_before(hi_cell *cell, hi_int step) {
+    cell->value += step;
+    return cell->value;
+}
+
+hi_int hi_cell_jump(hi_cell *cell, hi_int value) {
+    cell->value = value;
+    return value;
+}

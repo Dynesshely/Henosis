@@ -41,6 +41,8 @@ pub struct Backend<'a> {
     str_lists: HashSet<String>,
     /// 变量名 → 是字符串键的映射
     maps: HashSet<String>,
+    /// 变量名 → 是共享单元（hi_cell*）
+    cells: HashSet<String>,
     /// lambda：名字 → (函数名, 形参数)
     lambdas: std::collections::HashMap<String, (String, usize)>,
     /// 已生成的 lambda 函数定义
@@ -86,6 +88,7 @@ pub fn compile(src: &str) -> Result<String, String> {
         lists: HashSet::new(),
         str_lists: HashSet::new(),
         maps: HashSet::new(),
+        cells: HashSet::new(),
         lambdas: std::collections::HashMap::new(),
         lambda_defs: Vec::new(),
         arrays: Vec::new(),
@@ -917,6 +920,11 @@ impl<'a> Backend<'a> {
             self.line(format!("hi_map {name} = {value};"));
             return Ok(());
         }
+        if ty == "hi_cell*" {
+            self.cells.insert(name.clone());
+            self.line(format!("hi_cell *{name} = {value};"));
+            return Ok(());
+        }
         if ty == "hi_slist" {
             self.str_lists.insert(name.clone());
             self.line(format!("hi_slist {name} = {value};"));
@@ -943,10 +951,11 @@ impl<'a> Backend<'a> {
                 let text = node.text.clone().unwrap_or_default();
                 if text.starts_with('\u{1}') || text.starts_with('"') {
                     "const char*".to_string()
+                } else if text == "true" || text == "false" {
+                    // 布尔字面量必须先于浮点判断：false 含 'e'，否则会被当成浮点
+                    "int".to_string()
                 } else if text.contains('.') || text.contains('e') || text.contains('E') {
                     "hi_float".to_string()
-                } else if text == "true" || text == "false" {
-                    "int".to_string()
                 } else {
                     "hi_int".to_string()
                 }
@@ -967,6 +976,9 @@ impl<'a> Backend<'a> {
                 }
                 if self.maps.contains(&name) {
                     return "hi_map".to_string();
+                }
+                if self.cells.contains(&name) {
+                    return "hi_cell*".to_string();
                 }
                 if self.floats.contains(&name) {
                     "hi_float".to_string()
@@ -1062,6 +1074,22 @@ impl<'a> Backend<'a> {
                         }
                     }
                 }
+                "hi_int".to_string()
+            }
+            NodeKind::Call
+                if node.children.first().and_then(|c| c.text.as_deref()) == Some("Cell") =>
+            {
+                "hi_cell*".to_string()
+            }
+            NodeKind::Member
+                if node.text.as_deref().map(|t| t.ends_with(".value")).unwrap_or(false)
+                    && node
+                        .children
+                        .first()
+                        .and_then(|c| c.text.as_deref())
+                        .map(|b| self.cells.contains(b))
+                        .unwrap_or(false) =>
+            {
                 "hi_int".to_string()
             }
             NodeKind::Call => {
@@ -1483,6 +1511,9 @@ impl<'a> Backend<'a> {
                     .first()
                     .ok_or_else(|| "成员访问缺少接收者".to_string())?;
                 let base = self.emit_expr(inner)?;
+                if field == "value" && self.cells.contains(&base) {
+                    return Ok(format!("(*{base}).value"));
+                }
                 if field == "length"
                     && matches!(
                         self.expr_ctype(inner).as_str(),
@@ -1963,6 +1994,50 @@ impl<'a> Backend<'a> {
                 };
             }
             let receiver_ty = self.expr_ctype(receiver);
+            // 共享单元（Cell）：advance(.after/.before[, step]) / jump(v)。
+            // 在通用实参求值之前分派：.after 是 DotName，不能当普通表达式生成。
+            if receiver_ty == "hi_cell*" {
+                let value = self.emit_expr(receiver)?;
+                let params: Vec<&Node> = node
+                    .children
+                    .iter()
+                    .skip(1)
+                    .filter(|c| c.kind == NodeKind::Param)
+                    .collect();
+                return match method {
+                    "advance" => {
+                        let mode = params
+                            .first()
+                            .and_then(|p| p.children.first())
+                            .and_then(|e| e.text.clone())
+                            .unwrap_or_default();
+                        let mode = mode
+                            .trim_start_matches('.')
+                            .trim_start_matches('?')
+                            .to_string();
+                        let runtime = match mode.as_str() {
+                            "after" => "hi_cell_after",
+                            "before" => "hi_cell_before",
+                            other => {
+                                return Err(format!("C 后端 advance 不认识 .{other}"))
+                            }
+                        };
+                        let step = match params.get(1).and_then(|p| p.children.first()) {
+                            Some(expr) => self.emit_expr(expr)?,
+                            None => "1".to_string(),
+                        };
+                        Ok(format!("{runtime}({value}, {step})"))
+                    }
+                    "jump" => {
+                        let target = match params.first().and_then(|p| p.children.first()) {
+                            Some(expr) => self.emit_expr(expr)?,
+                            None => "0".to_string(),
+                        };
+                        Ok(format!("hi_cell_jump({value}, {target})"))
+                    }
+                    other => Err(format!("C 后端不支持的 Cell 方法 {other}")),
+                };
+            }
             let mut args: Vec<String> = Vec::new();
             let mut arg_texts: Vec<String> = Vec::new();
             for param in node.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
@@ -2232,6 +2307,14 @@ impl<'a> Backend<'a> {
                 return Err(format!("{name} 构造缺少字段（C 后端要求全部字段）"));
             }
             return Ok(format!("({name}){{ {} }}", inits.join(", ")));
+        }
+
+        if name == "Cell" {
+            let inner = match params.first().and_then(|p| p.children.first()) {
+                Some(expr) => self.emit_expr(expr)?,
+                None => "0".to_string(),
+            };
+            return Ok(format!("hi_cell_new({inner})"));
         }
 
         let mut args = Vec::new();
