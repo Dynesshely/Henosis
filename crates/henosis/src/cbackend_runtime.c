@@ -674,3 +674,132 @@ hi_int hi_cell_jump(hi_cell *cell, hi_int value) {
     cell->value = value;
     return value;
 }
+
+/* ---- 纯函数类静态方法（Integer / Math，见 0030）---- */
+
+/* Integer.tryParse 的返回形态：失败对应解释器的 null。 */
+typedef struct {
+    int has;
+    hi_int value;
+} hi_opt_int;
+
+void hi_print_opt_int(hi_opt_int value) {
+    if (value.has) {
+        hi_print_int(value.value);
+    } else {
+        hi_print_str("null");
+    }
+}
+
+void hi_print_opt_int_fields(int has, hi_int value) {
+    hi_opt_int option;
+    option.has = has;
+    option.value = value;
+    hi_print_opt_int(option);
+}
+
+static int hi_is_ascii_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+/* 十进制解析：先按 Rust 的 trim() 去掉两端空白，再允许前导 + / -。
+ * 失败返回 0；成功写入 out 并返回 1。 */
+static int hi_parse_int64(const char *text, hi_int *out) {
+    const char *begin = text;
+    const char *end = text + strlen(text);
+    while (begin < end && hi_is_ascii_space(*begin)) begin++;
+    while (end > begin && hi_is_ascii_space(end[-1])) end--;
+    int negative = 0;
+    if (begin < end && (*begin == '+' || *begin == '-')) {
+        negative = (*begin == '-');
+        begin++;
+    }
+    if (begin == end) return 0;
+    const unsigned long long limit =
+        negative ? 9223372036854775808ULL : 9223372036854775807ULL;
+    unsigned long long acc = 0;
+    for (const char *p = begin; p < end; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c < '0' || c > '9') return 0;
+        unsigned digit = (unsigned)(c - '0');
+        if (acc > (limit - digit) / 10ULL) return 0;
+        acc = acc * 10ULL + digit;
+    }
+    if (!negative) {
+        *out = (hi_int)acc;
+    } else if (acc == 9223372036854775808ULL) {
+        *out = (-9223372036854775807LL - 1);
+    } else {
+        *out = -(hi_int)acc;
+    }
+    return 1;
+}
+
+/* 错误信息与解释器一致：无法解析整数: <trim 后的原文>。 */
+static char *hi_parse_error_text(const char *prefix, const char *text) {
+    const char *begin = text;
+    const char *end = text + strlen(text);
+    while (begin < end && hi_is_ascii_space(*begin)) begin++;
+    while (end > begin && hi_is_ascii_space(end[-1])) end--;
+    size_t prefix_len = strlen(prefix);
+    size_t body_len = (size_t)(end - begin);
+    char *out = (char *)malloc(prefix_len + body_len + 1);
+    if (!out) {
+        fputs("内存分配失败\n", stderr);
+        exit(1);
+    }
+    memcpy(out, prefix, prefix_len);
+    memcpy(out + prefix_len, begin, body_len);
+    out[prefix_len + body_len] = '\0';
+    return out;
+}
+
+hi_result hi_parse_int_result(const char *text) {
+    hi_result result;
+    hi_int value = 0;
+    if (hi_parse_int64(text, &value)) {
+        result.is_err = 0;
+        result.value = value;
+        result.error = NULL;
+    } else {
+        result.is_err = 1;
+        result.value = 0;
+        result.error = hi_parse_error_text("无法解析整数: ", text);
+    }
+    return result;
+}
+
+hi_opt_int hi_parse_int_opt(const char *text) {
+    hi_opt_int option;
+    option.value = 0;
+    option.has = hi_parse_int64(text, &option.value);
+    return option;
+}
+
+/* 标量出参版本，供 LLVM 后端使用（避免结构体按值返回踩 ABI，见 0019）。 */
+void hi_parse_int_result_ptr(const char *text, int *is_err, hi_int *value, const char **error) {
+    hi_result result = hi_parse_int_result(text);
+    *is_err = result.is_err;
+    *value = result.value;
+    *error = result.error;
+}
+
+void hi_parse_int_opt_ptr(const char *text, int *has, hi_int *value) {
+    hi_opt_int option = hi_parse_int_opt(text);
+    *has = option.has;
+    *value = option.value;
+}
+
+hi_int hi_math_abs_int(hi_int value) {
+    return value < 0 ? -value : value;
+}
+
+double hi_math_abs_float(double value) {
+    return fabs(value);
+}
+
+/* Rust 的 f64::round 是「远离零」取整，C 的 round 同义。 */
+hi_int hi_math_round_float(double value) {
+    return (hi_int)round(value);
+}
+

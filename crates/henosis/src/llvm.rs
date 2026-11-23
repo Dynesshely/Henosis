@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 
 const LLVM_TYPES_PRELUDE: &str = r#"
 %hi_result = type { i32, i64, i8* }
+%hi_opt_int = type { i32, i64 }
 "#;
 
 pub struct Llvm<'a> {
@@ -449,6 +450,12 @@ impl<'a> Llvm<'a> {
         out.push_str("declare void @hi_print_ilist_fields(i64, i64*);\n");
         out.push_str("declare i32 @strcmp(i8*, i8*);\n");
         out.push_str("declare void @hi_print_result_fields(i32, i64, i8*);\n");
+        out.push_str("declare void @hi_print_opt_int_fields(i32, i64);\n");
+        out.push_str("declare void @hi_parse_int_result_ptr(i8*, i32*, i64*, i8**);\n");
+        out.push_str("declare void @hi_parse_int_opt_ptr(i8*, i32*, i64*);\n");
+        out.push_str("declare i64 @hi_math_abs_int(i64);\n");
+        out.push_str("declare double @hi_math_abs_float(double);\n");
+        out.push_str("declare i64 @hi_math_round_float(double);\n");
         out.push_str("declare i8* @hi_fmt_begin();\n");
         out.push_str("declare void @hi_fmt_str(i8*, i8*);\n");
         out.push_str("declare void @hi_fmt_int(i8*, i64);\n");
@@ -691,6 +698,189 @@ impl<'a> Llvm<'a> {
     /// 把非捕获 lambda 编译成全局函数，返回函数名（见 0023）。
     /// 列表字面量的元素是否全是字符串（决定用 hi_slist 还是 hi_ilist）。
     /// 轻量类型探测：只看名字与字面量，不做代码生成。
+    /// 内建静态方法（Integer / Math 的纯函数）。None 表示不是内建。
+    fn emit_static_call(
+        &mut self,
+        qualified: &str,
+        node: &Node,
+    ) -> Result<Option<(String, String)>, String> {
+        if !matches!(
+            qualified,
+            "Integer.parse"
+                | "Integer.tryParse"
+                | "Math.abs"
+                | "Math.round"
+                | "Math.max"
+                | "Math.min"
+        ) {
+            return Ok(None);
+        }
+        let params: Vec<&Node> = node
+            .children
+            .iter()
+            .skip(1)
+            .filter(|c| c.kind == NodeKind::Param)
+            .collect();
+        let first_expr = params.first().and_then(|p| p.children.first());
+        match qualified {
+            "Integer.parse" => {
+                let Some(expr) = first_expr else {
+                    return Err("Integer.parse 需要实参".into());
+                };
+                let (arg, arg_ty) = self.emit_expr(expr)?;
+                if arg_ty != "i8*" {
+                    return Err("LLVM 后端 Integer.parse 需要字符串实参".into());
+                }
+                let flag = self.fresh();
+                self.line(format!("{flag} = alloca i32"));
+                self.line(format!("store i32 0, i32* {flag}"));
+                let value = self.fresh();
+                self.line(format!("{value} = alloca i64"));
+                self.line(format!("store i64 0, i64* {value}"));
+                let error = self.fresh();
+                self.line(format!("{error} = alloca i8*"));
+                self.line(format!("store i8* null, i8** {error}"));
+                self.line(format!(
+                    "call void @hi_parse_int_result_ptr(i8* {arg}, i32* {flag}, i64* {value}, i8** {error})"
+                ));
+                let loaded_flag = self.fresh();
+                self.line(format!("{loaded_flag} = load i32, i32* {flag}"));
+                let loaded_value = self.fresh();
+                self.line(format!("{loaded_value} = load i64, i64* {value}"));
+                let loaded_error = self.fresh();
+                self.line(format!("{loaded_error} = load i8*, i8** {error}"));
+                let with_flag = self.fresh();
+                self.line(format!(
+                    "{with_flag} = insertvalue %hi_result zeroinitializer, i32 {loaded_flag}, 0"
+                ));
+                let with_value = self.fresh();
+                self.line(format!(
+                    "{with_value} = insertvalue %hi_result {with_flag}, i64 {loaded_value}, 1"
+                ));
+                let complete = self.fresh();
+                self.line(format!(
+                    "{complete} = insertvalue %hi_result {with_value}, i8* {loaded_error}, 2"
+                ));
+                Ok(Some((complete, "%hi_result".to_string())))
+            }
+            "Integer.tryParse" => {
+                let Some(expr) = first_expr else {
+                    return Err("Integer.tryParse 需要实参".into());
+                };
+                let (arg, arg_ty) = self.emit_expr(expr)?;
+                if arg_ty != "i8*" {
+                    return Err("LLVM 后端 Integer.tryParse 需要字符串实参".into());
+                }
+                let has = self.fresh();
+                self.line(format!("{has} = alloca i32"));
+                self.line(format!("store i32 0, i32* {has}"));
+                let value = self.fresh();
+                self.line(format!("{value} = alloca i64"));
+                self.line(format!("store i64 0, i64* {value}"));
+                self.line(format!(
+                    "call void @hi_parse_int_opt_ptr(i8* {arg}, i32* {has}, i64* {value})"
+                ));
+                let loaded_has = self.fresh();
+                self.line(format!("{loaded_has} = load i32, i32* {has}"));
+                let loaded_value = self.fresh();
+                self.line(format!("{loaded_value} = load i64, i64* {value}"));
+                let with_has = self.fresh();
+                self.line(format!(
+                    "{with_has} = insertvalue %hi_opt_int zeroinitializer, i32 {loaded_has}, 0"
+                ));
+                let complete = self.fresh();
+                self.line(format!(
+                    "{complete} = insertvalue %hi_opt_int {with_has}, i64 {loaded_value}, 1"
+                ));
+                Ok(Some((complete, "%hi_opt_int".to_string())))
+            }
+            "Math.abs" => {
+                let Some(expr) = first_expr else {
+                    return Err("Math.abs 需要数值".into());
+                };
+                let (arg, ty) = self.emit_expr(expr)?;
+                match ty.as_str() {
+                    "i64" => {
+                        let out = self.fresh();
+                        self.line(format!("{out} = call i64 @hi_math_abs_int(i64 {arg})"));
+                        Ok(Some((out, "i64".to_string())))
+                    }
+                    "double" => {
+                        let out = self.fresh();
+                        self.line(format!(
+                            "{out} = call double @hi_math_abs_float(double {arg})"
+                        ));
+                        Ok(Some((out, "double".to_string())))
+                    }
+                    _ => Err("LLVM 后端 Math.abs 需要数值".into()),
+                }
+            }
+            "Math.round" => {
+                let Some(expr) = first_expr else {
+                    return Err("Math.round 需要数值".into());
+                };
+                let (arg, ty) = self.emit_expr(expr)?;
+                match ty.as_str() {
+                    "i64" => Ok(Some((arg, "i64".to_string()))),
+                    "double" => {
+                        let out = self.fresh();
+                        self.line(format!(
+                            "{out} = call i64 @hi_math_round_float(double {arg})"
+                        ));
+                        Ok(Some((out, "i64".to_string())))
+                    }
+                    _ => Err("LLVM 后端 Math.round 需要数值".into()),
+                }
+            }
+            "Math.max" | "Math.min" => {
+                let nodes: Vec<&Node> = params
+                    .iter()
+                    .filter_map(|p| p.children.first())
+                    .collect();
+                if nodes.is_empty() {
+                    return Err("Math.max/min 需要数值".into());
+                }
+                let mut types = Vec::new();
+                let mut float = false;
+                for expr in &nodes {
+                    let ty = self.expr_type_of(expr);
+                    match ty.as_str() {
+                        "i64" => {}
+                        "double" => float = true,
+                        _ => return Err("LLVM 后端 Math.max/min 需要数值".into()),
+                    }
+                    types.push(ty);
+                }
+                let common = if float { "double" } else { "i64" };
+                let mut values = Vec::new();
+                for (expr, ty) in nodes.iter().zip(types.iter()) {
+                    let (value, _) = self.emit_expr(expr)?;
+                    let widened = self.widen(&value, ty, common)?;
+                    values.push(widened);
+                }
+                let compare = if qualified == "Math.max" {
+                    if float { "fcmp oge" } else { "icmp sge" }
+                } else if float {
+                    "fcmp ole"
+                } else {
+                    "icmp sle"
+                };
+                let mut acc = values[0].clone();
+                for value in &values[1..] {
+                    let hit = self.fresh();
+                    self.line(format!("{hit} = {compare} {common} {acc}, {value}"));
+                    let next = self.fresh();
+                    self.line(format!(
+                        "{next} = select i1 {hit}, {common} {acc}, {common} {value}"
+                    ));
+                    acc = next;
+                }
+                Ok(Some((acc, common.to_string())))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn expr_type_of(&self, node: &Node) -> String {
         match node.kind {
             NodeKind::Literal => {
@@ -734,6 +924,36 @@ impl<'a> Llvm<'a> {
                 }
             }
             NodeKind::Call => {
+                if let Some(qualified) = call_qualified(node) {
+                    match qualified.as_str() {
+                        "Integer.parse" => return "%hi_result".to_string(),
+                        "Integer.tryParse" => return "%hi_opt_int".to_string(),
+                        "Math.abs" => {
+                            let arg = node
+                                .children
+                                .iter()
+                                .skip(1)
+                                .filter(|c| c.kind == NodeKind::Param)
+                                .filter_map(|p| p.children.first())
+                                .next();
+                            if let Some(arg) = arg {
+                                return self.expr_type_of(arg);
+                            }
+                        }
+                        "Math.round" => return "i64".to_string(),
+                        "Math.max" | "Math.min" => {
+                            let float = node
+                                .children
+                                .iter()
+                                .skip(1)
+                                .filter(|c| c.kind == NodeKind::Param)
+                                .filter_map(|p| p.children.first())
+                                .any(|e| self.expr_type_of(e) == "double");
+                            return if float { "double" } else { "i64" }.to_string();
+                        }
+                        _ => {}
+                    }
+                }
                 // 方法调用的结果类型：链式调用要靠它继续分派
                 let Some(callee) = node.children.first() else {
                     return "i64".to_string();
@@ -2412,6 +2632,42 @@ impl<'a> Llvm<'a> {
                     }
                 }
             }
+            // Integer.tryParse(...) ?? d：失败（null）时取右值
+            if self.expr_type_of(left_node) == "%hi_opt_int" {
+                let (option, _) = self.emit_expr(left_node)?;
+                let holder = self.fresh();
+                self.line(format!("{holder} = alloca %hi_opt_int"));
+                self.line(format!("store %hi_opt_int {option}, %hi_opt_int* {holder}"));
+                let has_ptr = self.fresh();
+                self.line(format!(
+                    "{has_ptr} = getelementptr %hi_opt_int, %hi_opt_int* {holder}, i32 0, i32 0"
+                ));
+                let has = self.fresh();
+                self.line(format!("{has} = load i32, i32* {has_ptr}"));
+                let value_ptr = self.fresh();
+                self.line(format!(
+                    "{value_ptr} = getelementptr %hi_opt_int, %hi_opt_int* {holder}, i32 0, i32 1"
+                ));
+                let value = self.fresh();
+                self.line(format!("{value} = load i64, i64* {value_ptr}"));
+                let (fallback, fallback_ty) = self.emit_expr(right_node)?;
+                let hit = self.fresh();
+                self.line(format!("{hit} = icmp ne i32 {has}, 0"));
+                if fallback_ty == "double" {
+                    let widened = self.widen(&value, "i64", "double")?;
+                    let result = self.fresh();
+                    self.line(format!(
+                        "{result} = select i1 {hit}, double {widened}, double {fallback}"
+                    ));
+                    return Ok((result, "double".to_string()));
+                }
+                let fallback = self.widen(&fallback, &fallback_ty, "i64")?;
+                let result = self.fresh();
+                self.line(format!(
+                    "{result} = select i1 {hit}, i64 {value}, i64 {fallback}"
+                ));
+                return Ok((result, "i64".to_string()));
+            }
             // 其余情况：非空值直接取左
             return self.emit_expr(left_node);
         }
@@ -3423,6 +3679,10 @@ impl<'a> Llvm<'a> {
                     }
                 }
             }
+            let qualified = format!("{base}.{method}");
+            if let Some(rendered) = self.emit_static_call(&qualified, node)? {
+                return Ok(rendered);
+            }
             let Some(class) = self.class_vars.get(&base).cloned() else {
                 return Err(format!("LLVM 后端无法确定 {base} 的类"));
             };
@@ -3660,6 +3920,27 @@ impl<'a> Llvm<'a> {
                     self.line(format!(
                         "call void @hi_print_result_fields({})",
                         parts.join(", ")
+                    ));
+                    continue;
+                }
+                if ty == "%hi_opt_int" {
+                    let slot = self.fresh();
+                    self.line(format!("{slot} = alloca %hi_opt_int"));
+                    self.line(format!("store %hi_opt_int {value}, %hi_opt_int* {slot}"));
+                    let has_ptr = self.fresh();
+                    self.line(format!(
+                        "{has_ptr} = getelementptr %hi_opt_int, %hi_opt_int* {slot}, i32 0, i32 0"
+                    ));
+                    let has = self.fresh();
+                    self.line(format!("{has} = load i32, i32* {has_ptr}"));
+                    let value_ptr = self.fresh();
+                    self.line(format!(
+                        "{value_ptr} = getelementptr %hi_opt_int, %hi_opt_int* {slot}, i32 0, i32 1"
+                    ));
+                    let inner = self.fresh();
+                    self.line(format!("{inner} = load i64, i64* {value_ptr}"));
+                    self.line(format!(
+                        "call void @hi_print_opt_int_fields(i32 {has}, i64 {inner})"
                     ));
                     continue;
                 }
@@ -3991,6 +4272,26 @@ fn collect_referenced_names(node: &Node, out: &mut Vec<String>) {
     for child in &node.children {
         collect_referenced_names(child, out);
     }
+}
+
+/// 若 node 是 `Type.member(...)` 调用，返回 "Type.member"。
+fn call_qualified(node: &Node) -> Option<String> {
+    let callee = node.children.first()?;
+    if callee.kind != NodeKind::Member {
+        return None;
+    }
+    let receiver = callee.children.first()?;
+    if receiver.kind != NodeKind::Name {
+        return None;
+    }
+    let base = receiver.text.clone()?;
+    let method = callee
+        .text
+        .clone()?
+        .trim_start_matches("?.")
+        .trim_start_matches('.')
+        .to_string();
+    Some(format!("{base}.{method}"))
 }
 
 fn llvm_type_of(ty: &str) -> &'static str {
