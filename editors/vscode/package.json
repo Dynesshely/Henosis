@@ -2,7 +2,7 @@
   "name": "vscode-henosis",
   "displayName": "Henosis",
   "description": "Henosis 语言支持：语法高亮、语言配置、LSP 客户端（补全/诊断/语义高亮/格式化），语言知识全部来自 henosis 可执行文件。",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "Dynesshely",
   "private": true,
   "license": "UNLICENSED",
@@ -78,6 +78,14 @@
       {
         "command": "henosis.selectExecutable",
         "title": "Henosis: Select Executable"
+      },
+      {
+        "command": "henosis.runFile",
+        "title": "Henosis: Run File"
+      },
+      {
+        "command": "henosis.buildFile",
+        "title": "Henosis: Build File"
       }
     ],
     "menus": {
@@ -97,6 +105,14 @@
         },
         {
           "command": "henosis.selectExecutable"
+        },
+        {
+          "command": "henosis.runFile",
+          "when": "editorLangId == henosis"
+        },
+        {
+          "command": "henosis.buildFile",
+          "when": "editorLangId == henosis"
         }
       ]
     },
@@ -137,12 +153,20 @@
           ],
           "default": "off",
           "markdownDescription": "语言服务器协议日志级别（转给 `client.setTrace`）。输出在通道 `Henosis Language Server`，立即生效，无需重载。"
+        },
+        "henosis.lsp.followActiveProject": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "切换项目时自动重解析工具链：打开或激活另一目录下的 `.henosis` 文件后，按**该文件所在目录**重新找 `henosis.toml`（ADR 0029）；解析出的可执行文件与当前运行的不同就在 400ms 防抖后重启语言服务器。新项目的清单有错误时**不重启**，只写日志并在状态栏提示一次。关闭后回到 0.3.0 的行为（只在激活时定位一次）。立即生效，无需重载。"
         }
       }
     },
     "configurationDefaults": {
       "[henosis]": {
-        "editor.semanticHighlighting.enabled": true
+        "editor.semanticHighlighting.enabled": true,
+        "editor.insertSpaces": true,
+        "editor.tabSize": 4,
+        "editor.detectIndentation": false
       }
     }
   },
@@ -157,7 +181,13 @@
     "check:lsp": "node tools/lsp-smoke/run.mjs",
     "check:completion": "node tools/completion-smoke/run.mjs",
     "check:degradation": "node tools/degradation-check/run.mjs && node tools/degradation-check/run-disabled.mjs && node tools/degradation-check/run-with-lsp.mjs && node tools/degradation-check/run-with-workspace-variable.mjs && node tools/degradation-check/run-crash.mjs && node tools/degradation-check/run-command.mjs && node tools/degradation-check/run-capabilities.mjs && node tools/degradation-check/run-executable-sources.mjs",
-    "check": "npm run compile && npm run check:grammar && npm run check:format && npm run check:lsp && npm run check:completion && npm run check:describe && npm run check:degradation",
+    "check": "npm run compile && npm run check:grammar && npm run check:format && npm run check:lsp && npm run check:completion && npm run check:describe && npm run check:degradation && npm run check:ux",
+    "check:words": "node tools/ux-check/run-words.mjs",
+    "check:tasks": "node tools/ux-check/run-tasks.mjs",
+    "check:follow": "node tools/ux-check/run-follow.mjs",
+    "check:status": "node tools/ux-check/run-status.mjs",
+    "check:manifest": "node tools/ux-check/run-manifest.mjs",
+    "check:ux": "npm run check:words && npm run check:tasks && npm run check:follow && npm run check:status && npm run check:manifest",
     "package": "node scripts/ensure-dist.mjs && vsce package --no-dependencies --out dist/vscode-henosis.vsix",
     "deploy:local": "pwsh -NoProfile -File scripts/install-local.ps1",
     "check:describe": "node tools/describe-drift/run.mjs"

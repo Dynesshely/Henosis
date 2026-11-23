@@ -1,5 +1,69 @@
 # Changelog
 
+## 0.4.0
+
+定位不变：**扩展只是绑定层** —— 补全 / 诊断 / 格式化 / 语义高亮 100% 来自 `henosis` 可执行文件，
+TextMate 仍然只是语法着色。本次五个改动都落在「编辑器体验」这一层：连字符标识符的词选中、
+两条把 CLI 原样跑起来的命令、切项目自动重解析工具链、可点击的状态栏、语言级编辑器默认值。
+
+### 新增
+
+- **命令 `Henosis: Run File`（`henosis.runFile`）/ `Henosis: Build File`（`henosis.buildFile`）**：
+  在终端里执行 `<exe> run <当前文件>` 与 `<exe> build <当前文件> --out <产物>`。
+  `<exe>` 来自 `resolveToolchain`（与语言服务器同一套 ADR 0029 定位），**不是**直接读设置；
+  同一目录复用名为 `Henosis` 的终端（`cwd` = 工作区根，无工作区时用文件所在目录）；
+  产物固定落在 `<workspace>/target/henosis-build/<stem><平台后缀>`（无工作区时系统临时目录），
+  目录先 `mkdir -p`；构建完成后提示产物路径并提供「运行」按钮；
+  没有活动 `.henosis` 文档（或文档未保存）时只给信息提示，不报错、不起终端。
+  两条命令在命令面板里只在 `editorLangId == henosis` 时出现。
+- **设置 `henosis.lsp.followActiveProject`（默认 `true`）**：切换项目时用新文档所在目录重新解析工具链。
+  可执行文件不同 → 400ms 防抖后自动重启语言服务器（日志写「项目切换」+ 新来源 + 新 `henosis.toml` 路径）；
+  相同 → 不重启；新项目的 `henosis.toml` 有错误 → 不重启（沿用当前可用的服务器），
+  只写日志 + 状态栏提示一次。改动**立即生效**，无需重载窗口。
+- **状态栏状态项可点击**：重连中的状态项点击执行 `henosis.restartLanguageServer`；
+  tooltip 写明当前可执行文件来源（env / toml / setting / path）与命中的 `henosis.toml` 路径；
+  就绪瞬间显示 2 秒 `$(check) Henosis`（点击 → `henosis.showServerCapabilities`），随后自动收起 —— 就绪不做常驻占位。
+- **`configurationDefaults` 的 `[henosis]` 补齐编辑器默认值**：`editor.insertSpaces: true`、
+  `editor.tabSize: 4`（与格式化器 reindent 的 4 空格一致）、`editor.detectIndentation: false`
+  （避免打开 2 空格的旧文件后缩进与格式化打架），保留 `editor.semanticHighlighting.enabled: true`；
+  **不**默认打开 `editor.formatOnSave`（那是用户自己的选择）。VS Code 的 defaults 不覆盖用户显式设置。
+- **词选中支持连字符标识符**：`language-configuration.json` 的 `wordPattern` 现在让
+  `foo-bar` / `x-1` / `_tmp-2` 整体成一个词（与 `lexer.rs:294-297` 的「连字符后紧跟字母 / 数字 / 下划线才并入」一致），
+  `a - b`（两侧有空格）仍然分别选中；数字 `1-2` **不**合并成整体 —— 词法器里它是
+  `Number(1)` + `Punct(-)` + `Number(2)`，选词跟着词法走。
+
+### 变化
+
+- 状态栏「就绪」不再一声不响：就绪瞬间有 2 秒 `$(check) Henosis`（可点击），之后照旧收起。
+- `LspLaunchOptions` 增加 `tomlPath`：状态栏 tooltip、能力文档与跟随项目共用同一份定位结果。
+- `resolveToolchain` 的结果现在同时喂给：语言服务器、CLI 格式化、运行 / 构建命令、跟随项目 —— 仍是**一处实现**。
+
+### 测试
+
+- 新增 `tools/ux-check/run-words.mjs`（21 项）：直接读 `language-configuration.json` 的正则做分词断言 ——
+  `foo-bar` / `parent-count` / `x-1` / `_tmp-2` / `a-b-c` / `preferred-binary-format` 整体，
+  `a - b` 与 `1-2` 分开，`1.5` 仍是整体，`foo-` / `a--b` 不并入，另含双击位置（`wordAt`）语义。
+- 新增 `tools/ux-check/run-tasks.mjs`（22 项）：产物路径（工作区 → `target/henosis-build/`，无工作区 → 临时目录，
+  非 Windows 无后缀、绝不落仓库根）、命令行引号与 PowerShell `&` 调用运算符、终端复用（1 个终端、cwd 正确、
+  两次 `sendText`）、构建提示带「运行」按钮且点击后在同一终端执行产物、无活动文档 / 未保存文档只提示、
+  等产物时旧产物不算成功。
+- 新增 `tools/ux-check/run-follow.mjs`（12 项）：真的起两个假语言服务器 —— 同项目不重启、切到不同可执行文件
+  重启一次（防抖只 1 次）、日志含「项目切换」+ 来源 + 新 toml 路径、清单有错不重启且只提示一次、
+  关掉开关不重启、重新打开开关恢复。
+- 新增 `tools/ux-check/run-status.mjs`（11 项）：重连中状态项的 `command` 与 tooltip（来源 + toml 路径）、
+  就绪状态项的 `command` 与 2 秒后自动收起。
+- 新增 `tools/ux-check/run-manifest.mjs`（16 项）：版本 0.4.0、两条命令与 `when`、`followActiveProject` 设置、
+  `configurationDefaults` 四项取值（并断言没有 `editor.formatOnSave`、没有多余键）、npm 脚本接线、
+  README 两节与 CHANGELOG 0.4.0。
+- `vscode-stub` 补齐 `window.createTerminal` / `Terminal.sendText` / `window.onDidCloseTerminal` /
+  `createStatusBarItem`（记录 `text` / `command` / `tooltip` / `visible`）/
+  `workspace.getWorkspaceFolder`（按前缀匹配，多根取最深的）/`Uri.joinPath`（真的拼接）/
+  `onDidOpenTextDocument` 与 `onDidChangeActiveTextEditor` 事件；语义按真实契约实现
+  （`sendText` 不追加换行、`dispose()` 才触发 `onDidCloseTerminal`），**没有**比真实 VS Code 更宽松。
+- 既有 14 组断言**一条未改、一条未削弱**：grammar 79 + 14、format 11、lsp 10、completion 7、describe 3、
+  degradation 9 + 5 + 3 + 4 + 16 + 9 + 24 + 25。
+- `npm run check` 全绿（19 组）；`npm run package` 产出 `dist/vscode-henosis.vsix`。
+
 ## 0.3.0
 
 定位不变、更明确：**扩展只是绑定层**——补全 / 诊断 / 格式化 / 语义高亮 100% 来自 `henosis` 可执行文件，
