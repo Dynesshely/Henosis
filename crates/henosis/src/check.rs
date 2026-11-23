@@ -968,6 +968,19 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
             let Some(callee) = node.children.first() else {
                 return Vty::Unknown;
             };
+            if callee.kind == NodeKind::Member {
+                let Some(receiver) = callee.children.first() else {
+                    return Vty::Unknown;
+                };
+                let member = callee
+                    .text
+                    .clone()
+                    .unwrap_or_default()
+                    .trim_start_matches("?.")
+                    .trim_start_matches('.')
+                    .to_string();
+                return builtin_member_vty(&infer_vty(receiver, env), &member);
+            }
             if callee.kind != NodeKind::Name {
                 return Vty::Unknown;
             }
@@ -976,6 +989,19 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
                 .as_ref()
                 .and_then(|n| env.fns.get(n).cloned())
                 .unwrap_or(Vty::Unknown)
+        }
+        NodeKind::Member => {
+            let Some(receiver) = node.children.first() else {
+                return Vty::Unknown;
+            };
+            let member = node
+                .text
+                .clone()
+                .unwrap_or_default()
+                .trim_start_matches("?.")
+                .trim_start_matches('.')
+                .to_string();
+            builtin_member_vty(&infer_vty(receiver, env), &member)
         }
         NodeKind::Index => match node
             .children
@@ -1001,6 +1027,33 @@ fn tail_expression(body: &Node) -> Option<&Node> {
         }),
         NodeKind::ExprStmt => body.children.first(),
         _ => Some(body),
+    }
+}
+
+
+/// 内建成员与方法的结果类型。只看得出确定答案的那些，其余一律 Unknown。
+fn builtin_member_vty(receiver: &Vty, member: &str) -> Vty {
+    match (receiver, member) {
+        (_, "length") => match receiver {
+            Vty::List(_) | Vty::Map(_, _) | Vty::Text => Vty::Int,
+            _ => Vty::Unknown,
+        },
+        (Vty::List(inner), "get") => (**inner).clone(),
+        (Vty::List(inner), "sorted" | "clone" | "iter" | "take" | "drop" | "filter") => {
+            Vty::List(inner.clone())
+        }
+        (Vty::List(inner), "map") => Vty::List(inner.clone()),
+        (Vty::List(_), "sum") => Vty::Int,
+        (Vty::List(_), "join") => Vty::Text,
+        (Vty::List(_), "to") => Vty::List(Box::new(Vty::Unknown)),
+        (Vty::Map(key, _), "keys") => Vty::List(key.clone()),
+        (Vty::Map(_, value), "get") => (**value).clone(),
+        (Vty::Text, "split") => Vty::List(Box::new(Vty::Text)),
+        (Vty::Text, "to") => Vty::Text,
+        (Vty::Text, "contains" | "startsWith" | "endsWith" | "isMatch") => Vty::Bool,
+        (Vty::List(_), "isEmpty") => Vty::Bool,
+        (Vty::Map(_, _), "isEmpty") => Vty::Bool,
+        _ => Vty::Unknown,
     }
 }
 
