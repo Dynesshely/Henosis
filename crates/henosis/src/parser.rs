@@ -2059,6 +2059,15 @@ impl<'a> Parser<'a> {
             } else {
                 self.diag("定长列表缺少长度表达式");
             }
+            // [ ... n ] filled with v：带初值的定长列表（见 0028）
+            if self.at_word("filled") && self.text_at(self.pos + 1) == "with" {
+                self.pos += 2;
+                self.skip_newlines();
+                match self.try_parse_expr() {
+                    Some(value) => children.push(value),
+                    None => self.diag("filled with 缺少初值表达式"),
+                }
+            }
             return Some(Node {
                 kind: NodeKind::ListFill,
                 start,

@@ -1480,7 +1480,18 @@ fn node_span(node: &Node) -> usize {
                     }
                 };
                 // 元素类型未知时按 Integer 的零值填充（见 0004「定长空列表」）
-                Ok(Value::list(vec![Value::Int(0); count]))
+                let Some(seed_node) = node.children.get(1) else {
+                    return Ok(Value::list(vec![Value::Int(0); count]));
+                };
+                // 初值只求值一次，然后复制到每个槽（见 0028）
+                let seed = self.eval(seed_node)?;
+                if matches!(seed, Value::List(_) | Value::Map(_) | Value::Record { .. }) {
+                    return Err(self.err(
+                        seed_node.start,
+                        "filled with 的初值是引用类型，所有槽会共享同一个对象；\n                                     需要独立副本请写 filled with <值>.clone()".to_string(),
+                    ));
+                }
+                Ok(Value::list(vec![seed; count]))
             }
             NodeKind::List => {
                 let mut items = Vec::new();
@@ -2068,6 +2079,38 @@ fn node_span(node: &Node) -> usize {
             return Ok(value);
         }
         match name.as_str() {
+            // 显式数值转换：只允许精确可表示（见 0028）
+            "Integer" => {
+                let arg = args.first().cloned().unwrap_or(Value::Unit);
+                return match arg {
+                    Value::Int(i) => Ok(Value::Int(i)),
+                    Value::Float(f) => {
+                        if f.fract() == 0.0 && f.is_finite() && f.abs() < 1e38 {
+                            Ok(Value::Int(f as i128))
+                        } else {
+                            Err(self.err(
+                                node.start,
+                                format!("Integer({f}) 不能精确表示为整数；要截断请用 .to(.integer)"),
+                            ))
+                        }
+                    }
+                    other => Err(self.err(
+                        node.start,
+                        format!("Integer(...) 需要数值，得到 {other}"),
+                    )),
+                };
+            }
+            "Number" => {
+                let arg = args.first().cloned().unwrap_or(Value::Unit);
+                return match arg {
+                    Value::Int(i) => Ok(Value::Float(i as f64)),
+                    Value::Float(f) => Ok(Value::Float(f)),
+                    other => Err(self.err(
+                        node.start,
+                        format!("Number(...) 需要数值，得到 {other}"),
+                    )),
+                };
+            }
             "Ok" => return Ok(Value::Ok(Box::new(args.into_iter().next().unwrap_or(Value::Unit)))),
             "Err" => return Ok(Value::Err(Box::new(args.into_iter().next().unwrap_or(Value::Unit)))),
             "print" | "write" => {
@@ -3710,6 +3753,26 @@ mod tests {
         // 解析不出来的语句在运行期会被静默跳过，所以宁可拒绝执行
         let err = run("print(1 @ 2)\n").unwrap_err();
         assert!(err.message.contains("不支持的语法"), "{}", err.message);
+    }
+
+
+    #[test]
+    fn filled_with_gives_every_slot_the_seed() {
+        assert_eq!(out("print([ ... 3 ] filled with 7)\n"), "[7, 7, 7]\n");
+        assert_eq!(out("print([ ... 2 ] filled with false)\n"), "[false, false]\n");
+    }
+
+    #[test]
+    fn filled_with_refuses_reference_values() {
+        let err = run("print([ ... 2 ] filled with [0])\n").unwrap_err();
+        assert!(err.message.contains("引用类型"), "{}", err.message);
+    }
+
+    #[test]
+    fn numeric_conversions_are_exact_only() {
+        assert_eq!(out("print(Integer(1e7))\n"), "10000000\n");
+        let err = run("print(Integer(1.5))\n").unwrap_err();
+        assert!(err.message.contains("不能精确表示"), "{}", err.message);
     }
 
 }
