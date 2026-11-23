@@ -5,6 +5,7 @@
 | [roadmap.md](roadmap.md) | **单一事实源**：做到哪、还剩什么、下一步先做什么 |
 | [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
+| [handoff-cell-backends.md](handoff-cell-backends.md) | **交接**：`Cell` 的原生后端支持（未完成） |
 | [type-system-report.md](type-system-report.md) | **专题报告**：类型系统是否图灵完备、能否做类型体操 |
 | [0029-toolchain-config.md](decisions/0029-toolchain-config.md) | `henosis.toml`：工具链与项目配置 |
 | [0028-syntax-revision.md](decisions/0028-syntax-revision.md) | 语法批改：when / then / 算符族 / 拒绝静默跳过 |
