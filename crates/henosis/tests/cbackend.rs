@@ -59,13 +59,24 @@ fn compiled_output_matches_interpreter() {
         let exe_path = out_dir.join(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
         fs::write(&c_path, &code).unwrap();
 
-        let build = Command::new(compiler_name())
-            .arg("-O2")
-            .arg("-o")
-            .arg(&exe_path)
-            .arg(&c_path)
-            .output()
-            .unwrap();
+        // 用到 Time 的产物还需要链接内嵌的 henosis-rt；没有可用库时跳过该用例并说明原因。
+        let native = if code.contains("rt_time_") {
+            match henosis::rt::link_support(&compiler_name()) {
+                Ok(lib) => Some(lib),
+                Err(message) => {
+                    eprintln!("跳过 {stem}: {message}");
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let mut build = Command::new(compiler_name());
+        build.arg("-O2").arg("-o").arg(&exe_path).arg(&c_path);
+        if let Some(native) = &native {
+            build.args(&native.args);
+        }
+        let build = build.output().unwrap();
         if !build.status.success() {
             mismatched.push(format!("{stem}: C 编译失败\n{}", String::from_utf8_lossy(&build.stderr)));
             continue;
@@ -87,7 +98,7 @@ fn compiled_output_matches_interpreter() {
 /// 覆盖率基线：后端能编译的用例数不得下降。
 #[test]
 fn cbackend_coverage_baseline() {
-    const BASELINE: usize = 24;
+    const BASELINE: usize = 25;
     let dir = runnable_dir();
     let mut supported = 0;
     for entry in fs::read_dir(&dir).expect("缺少 examples/runnable").flatten() {

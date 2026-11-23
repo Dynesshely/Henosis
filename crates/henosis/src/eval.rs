@@ -2503,13 +2503,8 @@ impl<'a> Interp<'a> {
                     Some(Value::Float(v)) => *v as i64,
                     _ => 0,
                 };
-                let millis = match unit {
-                    "ms" => amount,
-                    "s" => amount * 1000,
-                    "m" => amount * 60_000,
-                    "h" => amount * 3_600_000,
-                    "d" => amount * 86_400_000,
-                    _ => return Err(self.err(start, "Time.duration 的单位只能是 ms/s/m/h/d")),
+                let Some(millis) = crate::time::duration_millis(unit, amount) else {
+                    return Err(self.err(start, "Time.duration 的单位只能是 ms/s/m/h/d"));
                 };
                 crate::time::duration_value(millis)
             }

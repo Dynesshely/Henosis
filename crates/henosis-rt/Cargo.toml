@@ -1,0 +1,11 @@
+[package]
+name = "henosis-rt"
+version = "0.0.1"
+edition = "2024"
+
+[lib]
+name = "henosis_rt"
+crate-type = ["staticlib"]
+
+[dependencies]
+henosis = { path = "../henosis" }
