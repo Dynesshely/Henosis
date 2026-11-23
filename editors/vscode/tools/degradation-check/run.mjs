@@ -24,6 +24,10 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const extensionRoot = path.resolve(here, '..', '..');
 const stubPath = path.join(here, 'vscode-stub', 'index.cjs');
 
+// HENOSIS_EXE 的优先级高于设置（见 src/format.ts）；本脚本要的是「设置里写什么就用什么」，
+// 所以先把环境变量清掉，避免机器上的 HENOSIS_EXE 把被测路径顶掉。
+delete process.env.HENOSIS_EXE;
+
 // require('vscode') → 替身实现（VS Code 宿主在运行时才提供真模块）。
 const resolveFilename = Module._resolveFilename;
 Module._resolveFilename = function (request, ...rest) {

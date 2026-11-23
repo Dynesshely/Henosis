@@ -4,10 +4,21 @@ import {
   DEFAULT_TIMEOUT_MS,
   applyEol,
   formatText,
-  resolveExecutable,
   type FormatFailure,
   type FormatResult,
 } from './format';
+import {
+  resolveToolchain,
+  type ExecutableSource,
+  type ToolchainResolution,
+} from './toolchain';
+import {
+  CAPABILITIES_COMMAND_ID,
+  describeExecutableSource,
+  renderCapabilitiesMarkdown,
+  type CapabilitySnapshot,
+} from './capabilities';
+import { SELECT_EXECUTABLE_COMMAND_ID, scanExecutableCandidates, toSettingValue } from './executableScan';
 import { FileLogger, TeeOutputChannel } from './logger';
 import {
   LANGUAGE_ID,
@@ -25,6 +36,8 @@ import {
 const COMMAND_FORMAT_FILE = 'henosis.formatFile';
 const COMMAND_SHOW_LOG = 'henosis.showLanguageServerLog';
 const COMMAND_RESTART_LANGUAGE_SERVER = RESTART_COMMAND_ID;
+const COMMAND_CAPABILITIES = CAPABILITIES_COMMAND_ID;
+const COMMAND_SELECT_EXECUTABLE = SELECT_EXECUTABLE_COMMAND_ID;
 
 /**
  * `getConfiguration('henosis')` 之后的相对键。
@@ -39,7 +52,14 @@ const RELATIVE_FORMAT_REINDENT = 'format.reindent';
 const RELATIVE_LSP_COPY = 'lsp.copyExecutable';
 
 interface HenosisSettings {
+  /** 已解析的可执行文件：绝对路径，或没法解析时的命令名；配置有误时为空串。 */
   readonly executable: string;
+  /** 命中来源（env / toml / setting / path / default）。 */
+  readonly executableSource: ExecutableSource;
+  /** 命中来源的原始值（设置值 / 环境变量值 / toml 值）。 */
+  readonly executableRaw: string;
+  /** 完整解析结果（含 henosis.toml 路径与带行号的错误 / 警告）。 */
+  readonly toolchain: ToolchainResolution;
   readonly workspaceRoot: string | undefined;
   readonly reindent: boolean;
   /** henosis.lsp.copyExecutable：从扩展存储目录的副本启动（默认开启）。 */
@@ -55,6 +75,15 @@ const inFlightFormats = new Map<string, Promise<FormatResult>>();
 /** 扩展存储目录（副本放这里）；激活时写入。 */
 let extensionStorageDir: string | undefined;
 
+/** 持久化日志路径；能力文档里要写出来，激活时写入。 */
+let logFilePath = '';
+
+/** 输出通道（Tee：同时写日志文件）；工具链配置诊断要记在这里。 */
+let outputChannel: vscode.OutputChannel | undefined;
+
+/** 已提示过的工具链错误签名：同一份错误只弹一次窗，日志每次写。 */
+let toolchainErrorSignature = '';
+
 /** 语言服务器客户端；undefined 表示尚未激活。 */
 let languageClient: HenosisLanguageClient | undefined;
 
@@ -69,7 +98,9 @@ export function activate(context: vscode.ExtensionContext): void {
   // 这里把它镜像到扩展日志目录（context.logUri），重载后可复查。
   extensionStorageDir = context.globalStorageUri?.fsPath;
   const logger = new FileLogger(context.logUri);
+  logFilePath = logger.path;
   const output = new TeeOutputChannel(channel, logger);
+  outputChannel = output;
   context.subscriptions.push({ dispose: () => output.dispose() });
   logger.line(`扩展激活：version=${context.extension?.packageJSON?.version ?? '(未知)'}，平台=${process.platform}，node=${process.version}`);
   logger.line(`日志文件：${logger.path === '' ? '(不可用)' : logger.path}`);
@@ -84,6 +115,10 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand(COMMAND_SHOW_LOG, () => client.showOutput()),
     // 降级后不必重载窗口：清空重连预算并立刻重连（服务端可能已经能起来了）。
     vscode.commands.registerCommand(COMMAND_RESTART_LANGUAGE_SERVER, () => restartLanguageServer(client)),
+    // 能力可见化：把服务端 initialize 结果渲染成一份 Markdown，不做任何模态弹窗。
+    vscode.commands.registerCommand(COMMAND_CAPABILITIES, () => showServerCapabilities()),
+    // 多来源定位：扫 target* 的构建产物，选中后写工作区设置。
+    vscode.commands.registerCommand(COMMAND_SELECT_EXECUTABLE, () => selectExecutable()),
     vscode.workspace.onWillSaveTextDocument(handleWillSave),
     vscode.workspace.onDidChangeConfiguration(handleConfigurationChange),
     client,
@@ -94,19 +129,36 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const settings = readSettings();
   logger.line(
-    `配置：executable=${JSON.stringify(settings.executable)}，workspaceRoot=${JSON.stringify(settings.workspaceRoot)}，reindent=${settings.reindent}，copyExecutable=${settings.copyExecutable}，lspEnabled=${readEnabledSetting()}，trace=${readTraceSetting()}`,
+    `配置：executable=${JSON.stringify(settings.executable)}（来源 ${settings.executableSource}，原值 ${JSON.stringify(settings.executableRaw)}），workspaceRoot=${JSON.stringify(settings.workspaceRoot)}，reindent=${settings.reindent}，copyExecutable=${settings.copyExecutable}，lspEnabled=${readEnabledSetting()}，trace=${readTraceSetting()}`,
   );
+  // 写输出通道（同时镜像进持久化日志）：排查「跑的是哪个 henosis」时第一眼看这里。
+  output.appendLine(
+    `[client] 可执行文件：${settings.executable === '' ? '(未解析)' : settings.executable} ← ` +
+      describeExecutableSource(settings.executableSource) +
+      (settings.toolchain.tomlPath === undefined ? '' : `（henosis.toml：${settings.toolchain.tomlPath}）`),
+  );
+  reportToolchainConfig(settings.toolchain);
   if (!readEnabledSetting()) {
     output.appendLine('[client] henosis.lsp.enabled = false，不启动语言服务器（阶段一行为）。');
     return;
   }
+  if (settings.executable === '') {
+    // ADR 0029：配置写错不回退默认值 —— 宁可不启动，也不要跑一个"看起来能用"的错误版本。
+    output.appendLine(
+      '[client] henosis.toml 配置有误，没有可用的可执行文件；语言服务器不会启动。' +
+        '修好配置后执行「Henosis: Restart Language Server」即可，无需重载窗口。',
+    );
+    return;
+  }
   void client.start({
-    executable: resolveExecutable(settings.executable, settings.workspaceRoot),
+    executable: settings.executable,
     workspaceRoot: settings.workspaceRoot,
     reindent: settings.reindent,
     // 从扩展存储目录里的副本启动：源 exe 被别的会话重建时不会互相锁文件。
     storageDir: context.globalStorageUri?.fsPath,
     copyServer: settings.copyExecutable,
+    executableSource: settings.executableSource,
+    executableRaw: settings.executableRaw,
   });
 }
 
@@ -123,12 +175,20 @@ export function deactivate(): void {
 async function restartLanguageServer(client: HenosisLanguageClient): Promise<void> {
   const settings = readSettings();
   missingExecutableNotified = false;
+  reportToolchainConfig(settings.toolchain);
+  if (settings.executable === '') {
+    client.showOutput();
+    void vscode.window.setStatusBarMessage('Henosis：henosis.toml 配置有误，未启动语言服务器', 4_000);
+    return;
+  }
   await client.restartNow({
-    executable: resolveExecutable(settings.executable, settings.workspaceRoot),
+    executable: settings.executable,
     workspaceRoot: settings.workspaceRoot,
     reindent: settings.reindent,
     storageDir: extensionStorageDir,
     copyServer: settings.copyExecutable,
+    executableSource: settings.executableSource,
+    executableRaw: settings.executableRaw,
   });
 }
 
@@ -356,6 +416,10 @@ function runFormat(document: vscode.TextDocument): Promise<FormatResult> {
   }
 
   const settings = readSettings(document);
+  if (settings.executable === '') {
+    reportToolchainConfig(settings.toolchain);
+    return Promise.resolve(toolchainConfigFailure(settings.toolchain));
+  }
   let task: Promise<FormatResult>;
   task = formatText(document.getText(), {
     executable: settings.executable,
@@ -393,14 +457,215 @@ function readSettings(document?: vscode.TextDocument): HenosisSettings {
       : vscode.workspace.getConfiguration('henosis', document.uri);
   // 注意：getConfiguration('henosis') 之后，get() 只接受相对键（'executable'）。
   // 传全键 'henosis.executable' 在真实 VS Code 里拿不到值（会静默回落默认值）。
-  const executable = configuration.get<string>(RELATIVE_EXECUTABLE) ?? '';
+  const rawExecutable = configuration.get<string>(RELATIVE_EXECUTABLE) ?? '';
+  const workspaceRoot = resolveWorkspaceRoot(document);
+  // ADR 0029：从**入口文件所在目录**向上逐级找最近的 henosis.toml；没有活动文档时退化为工作区根。
+  // 优先级 env > toml > setting > path 全在 toolchain.ts（纯逻辑），这里只喂输入。
+  const toolchain = resolveToolchain({
+    startDir: entryDirectory(document) ?? workspaceRoot,
+    settingValue: rawExecutable,
+    workspaceRoot,
+  });
   return {
-    executable,
-    workspaceRoot: resolveWorkspaceRoot(document),
+    executable: toolchain.executable,
+    executableSource: toolchain.source,
+    executableRaw: toolchain.raw,
+    toolchain,
+    workspaceRoot,
     // CLI 与 LSP 共用同一个开关：false 只做 format_source，true 才做完整重排版。
     reindent: configuration.get<boolean>(RELATIVE_FORMAT_REINDENT) === true,
     copyExecutable: configuration.get<boolean>(RELATIVE_LSP_COPY) !== false,
   };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** 入口文件所在目录：优先传入的文档，其次当前活动的 .henosis 文档（ADR 0029 的"入口文件"）。 */
+function entryDirectory(document?: vscode.TextDocument): string | undefined {
+  const target = document ?? activeHenosisDocument();
+  if (target === undefined || target.uri.scheme !== 'file') {
+    return undefined;
+  }
+  return path.dirname(target.uri.fsPath);
+}
+
+function activeHenosisDocument(): vscode.TextDocument | undefined {
+  const editor = vscode.window.activeTextEditor;
+  if (editor === undefined || editor.document.languageId !== LANGUAGE_ID) {
+    return undefined;
+  }
+  return editor.document;
+}
+
+/**
+ * 工具链配置诊断：警告与错误都写进输出通道；错误另外弹**一条** errorMessage。
+ *
+ * ADR 0029 明确要求「语法错误报错并指出行号，不回退默认值」：静默降级会让用户以为
+ * 是工具链坏了。同一份错误（行号 + 文本 + 文件）只弹一次，避免每次保存都打断。
+ */
+function reportToolchainConfig(resolution: ToolchainResolution): void {
+  for (const warning of resolution.warnings) {
+    outputChannel?.appendLine(
+      '[toolchain] 警告' + (warning.line > 0 ? '（第 ' + warning.line + ' 行）' : '') + '：' + warning.message,
+    );
+  }
+  if (resolution.errors.length === 0) {
+    toolchainErrorSignature = '';
+    return;
+  }
+  const location = resolution.tomlPath ?? '(未找到 henosis.toml)';
+  for (const error of resolution.errors) {
+    outputChannel?.appendLine(
+      '[toolchain] 错误' + (error.line > 0 ? '（第 ' + error.line + ' 行）' : '') + '：' + error.message,
+    );
+  }
+  const signature =
+    location + '\n' + resolution.errors.map((error) => String(error.line) + ':' + error.message).join('\n');
+  if (signature === toolchainErrorSignature) {
+    return;
+  }
+  toolchainErrorSignature = signature;
+  const first = resolution.errors[0];
+  const message =
+    'Henosis：henosis.toml 配置有误（' +
+    location +
+    '）：' +
+    (first.line > 0 ? '第 ' + first.line + ' 行：' : '') +
+    first.message +
+    (resolution.errors.length > 1 ? '（共 ' + resolution.errors.length + ' 条，详见日志）' : '') +
+    '。扩展不会回退到其它来源，先修好配置。';
+  void vscode.window.showErrorMessage(message, '打开 henosis.toml', '查看日志').then((choice) => {
+    if (choice === '打开 henosis.toml' && resolution.tomlPath !== undefined) {
+      void vscode.window.showTextDocument(vscode.Uri.file(resolution.tomlPath));
+    } else if (choice === '查看日志') {
+      languageClient?.showOutput();
+    }
+  });
+}
+
+/** 配置有误、没有可执行文件时的格式化结果（保留原文，不误报"找不到 henosis"）。 */
+function toolchainConfigFailure(resolution: ToolchainResolution): FormatFailure {
+  const first = resolution.errors[0];
+  return {
+    ok: false,
+    code: 'toolchain-config',
+    message:
+      first === undefined
+        ? 'henosis.toml 配置有误，没有可用的可执行文件；已保留原文。'
+        : 'henosis.toml 配置有误：' + first.message + '（已保留原文）',
+    detail: resolution.errors.map((error) => String(error.line) + ': ' + error.message).join('\n'),
+    executable: resolution.tomlPath ?? '',
+  };
+}
+
+/** 路径比较：Windows 大小写不敏感，避免同一个文件被当成两个候选。 */
+function samePath(left: string, right: string): boolean {
+  if (left === '' || right === '') {
+    return false;
+  }
+  const normalize = (value: string): string => {
+    const normalized = path.normalize(value);
+    return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  };
+  return normalize(left) === normalize(right);
+}
+
+/**
+ * 命令 `Henosis: Server Capabilities`：把服务端 `initialize` 结果渲染成一份 Markdown 文档。
+ *
+ * 只读、不弹模态框；未就绪时输出「语言服务器未就绪」+ 日志路径，而不是报错。
+ * 文档内容全部来自服务端声明与本地进程状态，扩展不追加任何语言规则。
+ */
+async function showServerCapabilities(): Promise<void> {
+  const settings = readSettings();
+  reportToolchainConfig(settings.toolchain);
+  const client = languageClient;
+  const processSnapshot: CapabilitySnapshot =
+    client !== undefined
+      ? client.getServerSnapshot(
+          logFilePath,
+          readEnabledSetting()
+            ? undefined
+            : 'henosis.lsp.enabled = false，语言服务器未启动（仅语法高亮 + CLI 格式化）',
+        )
+      : {
+          available: false,
+          degraded: false,
+          starts: 0,
+          executable: settings.executable,
+          executableSource: settings.executableSource,
+          logPath: logFilePath,
+          notReadyReason: '扩展还没有启动语言服务器（henosis.lsp.enabled = false 或尚未激活）',
+        };
+  // 进程状态来自 client，配置状态来自 toolchain：两半合起来才是「现在到底跑的是哪个」。
+  const snapshot: CapabilitySnapshot = {
+    ...processSnapshot,
+    executable: processSnapshot.executable === '' ? settings.executable : processSnapshot.executable,
+    executableSource: processSnapshot.executableSource,
+    tomlPath: settings.toolchain.tomlPath,
+    toolchainErrors: settings.toolchain.errors,
+    toolchainWarnings: settings.toolchain.warnings,
+  };
+  try {
+    const document = await vscode.workspace.openTextDocument({
+      content: renderCapabilitiesMarkdown(snapshot),
+      language: 'markdown',
+    });
+    await vscode.window.showTextDocument(document, { preview: true });
+  } catch (error) {
+    void vscode.window.showErrorMessage('Henosis：无法打开能力文档：' + errorMessage(error));
+  }
+}
+
+/**
+ * 命令 `Henosis: Select Executable`：扫描本仓库的构建产物，选中后写**工作区**设置。
+ *
+ * 候选 = `target/{debug,release}` 与每个 `target-` 前缀目录下的 {debug,release} 里的 henosis(.exe)，
+ * 外加当前设置解析出来的路径（含 PATH 命中）。按构建时间倒序，最新的排最上。
+ * 扫不到任何候选时只给一条信息提示，不报错。
+ */
+async function selectExecutable(): Promise<void> {
+  const settings = readSettings();
+  const root = settings.workspaceRoot;
+  if (root === undefined) {
+    void vscode.window.showInformationMessage(
+      'Henosis：请先打开一个文件夹再选择可执行文件（候选路径按工作区根解析）。',
+    );
+    return;
+  }
+  const candidates = scanExecutableCandidates(root, [settings.executable]);
+  if (candidates.length === 0) {
+    void vscode.window.showInformationMessage(
+      'Henosis：在 ' +
+        root +
+        ' 下没有找到可执行文件（已查 target/debug、target/release、target-*/debug、target-*/release，' +
+        '以及当前设置与 PATH 命中）。先构建 henosis，或用 henosis.executable 指定路径。',
+    );
+    return;
+  }
+  const current = settings.executable;
+  const items = candidates.map((candidate) => ({
+    label: candidate.label,
+    description: candidate.description + (samePath(candidate.executable, current) ? ' · 当前生效' : ''),
+    detail: candidate.executable,
+    executable: candidate.executable,
+  }));
+  const picked = await vscode.window.showQuickPick(items, {
+    placeHolder: '选择 henosis 可执行文件（按构建时间倒序，最新的在最上面）',
+    matchOnDescription: true,
+    matchOnDetail: true,
+  });
+  if (picked === undefined) {
+    return;
+  }
+  // 工作区内的候选写成相对路径（可随仓库迁移）；工作区外用绝对路径。
+  // 写入后由 onDidChangeConfiguration 走既有的「需要重载窗口」提示。
+  await vscode.workspace
+    .getConfiguration('henosis')
+    .update(RELATIVE_EXECUTABLE, toSettingValue(root, picked.executable), vscode.ConfigurationTarget.Workspace);
+  vscode.window.setStatusBarMessage('Henosis：已选择 ' + picked.label + '（需要重载窗口生效）', 4_000);
 }
 
 function resolveWorkspaceRoot(document?: vscode.TextDocument): string | undefined {
@@ -478,6 +743,10 @@ function handleConfigurationChange(event: vscode.ConfigurationChangeEvent): void
  * 其余错误每次都给一条 errorMessage（stderr 已折叠成单行并截断）。
  */
 function reportFailure(failure: FormatFailure): void {
+  if (failure.code === 'toolchain-config') {
+    // 已经在 reportToolchainConfig 里弹过（带行号与按钮），这里不重复弹。
+    return;
+  }
   if (failure.code === 'missing-executable') {
     if (missingExecutableNotified) {
       return;

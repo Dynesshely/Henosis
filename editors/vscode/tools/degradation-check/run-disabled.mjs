@@ -16,6 +16,10 @@ const REPO_ROOT = path.resolve(extensionRoot, '..', '..');
 const stubPath = path.join(here, 'vscode-stub', 'index.cjs');
 const EXE = path.join(REPO_ROOT, 'target', 'debug', process.platform === 'win32' ? 'henosis.exe' : 'henosis');
 
+// HENOSIS_EXE 的优先级高于设置（见 src/format.ts）；本脚本要的是「设置里写什么就用什么」，
+// 所以先把环境变量清掉，避免机器上的 HENOSIS_EXE 把被测路径顶掉。
+delete process.env.HENOSIS_EXE;
+
 const resolveFilename = Module._resolveFilename;
 Module._resolveFilename = function (request, ...rest) {
   if (request === 'vscode') {

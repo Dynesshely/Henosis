@@ -193,7 +193,15 @@ process.stdin.on('data', (chunk) => {
     buffer = buffer.slice(start + length);
     const message = JSON.parse(body);
     if (message.method === 'initialize') {
-      process.stdout.write(frame({ jsonrpc: '2.0', id: message.id, result: { capabilities: {} } }));
+      // plan.initializeResult 是离线校验的**注入点**：serverInfo / capabilities /
+      // experimental.henosis.api 都能在这里造，走的是完全真实的 JSON-RPC 路径。
+      const result = plan.initializeResult ?? { capabilities: {} };
+      process.stdout.write(frame({ jsonrpc: '2.0', id: message.id, result }));
+      const crashAfter = Number(plan.crashAfterReadyMs ?? 0);
+      if (crashAfter > 0) {
+        // 就绪之后再崩：用于验证「同一故障周期内只提示一次」。
+        setTimeout(() => process.exit(plan.exitCode ?? -1), crashAfter);
+      }
     } else if (message.method === 'shutdown') {
       process.stdout.write(frame({ jsonrpc: '2.0', id: message.id, result: null }));
     } else if (message.method === 'exit') {

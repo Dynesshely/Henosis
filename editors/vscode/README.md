@@ -27,6 +27,36 @@
 > **边界**：补全规则、诊断规则、语义分类、格式化规则都不在这个仓库里，扩展只做接线。
 > 发现语言行为不对，请到[语言仓库](https://github.com/Dynesshely/Henosis)开 issue，不要在这里绕开 —— 绕开会产生第二套"事实"。
 
+## 扩展只是绑定层
+
+这个扩展**不含任何语言规则**。它只做四件事：
+
+1. 启动语言服务器（`henosis lsp --stdio`）；
+2. 原样透传 LSP（补全 / 诊断 / 语义高亮 / 悬停 / 定义 / 文档符号 / 服务端格式化）；
+3. 提供 UI 入口（命令、输出通道、状态栏、能力文档）；
+4. 定位 `henosis` 可执行文件（环境变量 / `henosis.toml` / 设置 / `PATH`）。
+
+| 能力 | 谁实现 | 扩展里有没有第二套实现 |
+|---|---|---|
+| 补全 | `henosis` 可执行文件 | 没有：不注册 middleware，不改 `kind` / `detail` / `insertText`，不自行追加 `triggerCharacters` |
+| 诊断 | `henosis` 可执行文件 | 没有：只把服务端推送的诊断交给 VS Code |
+| 格式化 | `henosis` 可执行文件 | 没有：服务端不可用时回退 `henosis format --stdin`，调的还是同一个可执行文件 |
+| 语义高亮 | `henosis` 可执行文件 | 没有：不追加 legend、不改 token |
+| 语法着色 | TextMate（正则） | **唯一**允许的正则层：`syntaxes/henosis.tmLanguage.json` |
+
+判据很简单：**如果某条语言行为只能在扩展里改，那它一定放错了地方** —— 请改语言仓库。
+服务端能力变化由 `npm run check:completion`（补全回归）与 API 版本门禁自动发现，而不是靠人肉发现"编辑器里的补全坏了"。
+
+## 命令
+
+| 命令 | id | 作用 |
+|---|---|---|
+| Henosis: Format File | `henosis.formatFile` | 整篇格式化：LSP 可用走服务端，否则 CLI |
+| Henosis: Show Language Server Log | `henosis.showLanguageServerLog` | 打开输出通道 |
+| Henosis: Restart Language Server | `henosis.restartLanguageServer` | 清零重连预算并立即重连（不需重载窗口） |
+| Henosis: Server Capabilities | `henosis.showServerCapabilities` | 打开能力文档（见下文） |
+| Henosis: Select Executable | `henosis.selectExecutable` | 扫描构建产物并写工作区设置（见下文） |
+
 ## 前置条件：需要 `henosis` 可执行文件
 
 扩展不打包二进制（体积与平台矩阵都不可控）。先在语言仓库构建：
@@ -66,7 +96,7 @@ code --install-extension dist\vscode-henosis.vsix --force
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
-| `henosis.executable` | `henosis` | 可执行文件路径、相对工作区根的路径，或 `PATH` 上的命令名 |
+| `henosis.executable` | `henosis` | 可执行文件路径、相对工作区根的路径，或 `PATH` 上的命令名。**优先级低于** `HENOSIS_EXE` 与最近的 `henosis.toml`（见「可执行文件定位（ADR 0029）」） |
 | `henosis.formatOnSave` | `false` | 保存时格式化。与 `editor.formatOnSave` 不双跑：后者为 true 时本项不再触发 |
 | `henosis.format.reindent` | `false` | 完整重排版（重排缩进与运算符空格）。**会改变既有风格**，corpus 文件默认不参与；改后需重载 |
 | `henosis.lsp.enabled` | `true` | 关闭后回到"仅语法高亮 + CLI 格式化" |
@@ -101,6 +131,78 @@ code --install-extension dist\vscode-henosis.vsix --force
 
 **关于 `reindent`**：默认关闭。开启后会在常规格式化前做 `normalize_spacing` + `reindent`，对乱写的代码效果显著，但对齐策略与 corpus 现有风格不同（实测 42 个示例里 18 个会被改动），所以不设为默认。
 
+## 能力查看与版本门禁
+
+命令面板：**`Henosis: Server Capabilities`**（`henosis.showServerCapabilities`）。
+
+它把语言服务器 `initialize` 的 result 渲染成一份 Markdown 文档（新标签页，**不弹模态框**）：
+
+- `serverInfo.name` / `serverInfo.version`；
+- 服务端 API 版本与扩展支持的上限；
+- **实际运行的可执行文件**：路径、命中来源（env / toml / setting / path）、所用 `henosis.toml` 路径、是副本还是源文件、源构建时间、大小；
+- 配置有问题时，多一节「工具链配置诊断」：**带行号**的错误与警告（ADR 0029）；
+- 启动时间、是否降级、启动次数（含重启次数）、日志路径；
+- 能力摘要表：`completionProvider`（`triggerCharacters`、`resolveProvider`）、`semanticTokensProvider`（full / range / delta）、`documentFormattingProvider`、`documentSymbolProvider`、`hoverProvider`、`definitionProvider`、`diagnosticProvider`。
+
+还没就绪时它输出「语言服务器未就绪」+ 当前日志路径，**不会抛错**（这正是最需要这份文档的时刻）。
+
+**服务端 API 版本门禁（只警告、不阻断）**
+
+约定：服务端在 `initializeResult.capabilities.experimental.henosis.api` 里给一个整数，扩展内置 `SUPPORTED_SERVER_API = 1`。
+
+| 情况 | 行为 |
+|---|---|
+| 服务端 > 上限 | 日志写一条 + 弹一次警告「服务端 API vN 高于扩展支持的 vM，部分功能可能不可用；请升级扩展」，按钮「查看能力」跳到上面的文档 |
+| 每周期次数 | **每个故障周期之内只提示一次**（周期边界：手动重启 / 稳定存活 60 秒 / 激活） |
+| 服务端 = 上限 / 低于 / 字段缺失 / 类型不对（如字符串） | **完全不提示**（缺失按 v1 处理） |
+
+无论提不提示，扩展都**不改变**任何行为：服务端返回什么就用什么。这条可以离线校验：假服务端的 `initializeResult` 就是注入点（`tools/degradation-check/lib.mjs` 的 `plan.initializeResult`）。
+
+## 可执行文件定位（ADR 0029）
+
+实现分两层，都可离线单测：`src/toolchain.ts`（查找 + 解析 `henosis.toml`）与 `src/toml.ts`（只做语法）。
+
+**怎么找**：从**入口文件所在目录**向上逐级查找 `henosis.toml`，取**最近的一个**。
+
+- 编辑器里「入口文件」= 当前活动 `.henosis` 文档所在目录；没有活动文档时退化为工作区根；
+- 找不到就用默认值，**静默、不报错**；
+- 不做多文件合并（一份项目一个清单）。
+
+**优先级**（先到先得，不合并）：
+
+| # | 来源 | 规则 |
+|---|---|---|
+| 1 | 环境变量 `HENOSIS_EXE` | 绝对路径，或相对**工作区根**的路径；**文件存在才用** |
+| 2 | 最近的 `henosis.toml` 的 `[toolchain].executable` | 相对路径**相对 henosis.toml 所在目录**解析（不是工作区根） |
+| 3 | 设置 `henosis.executable` | 展开 `${workspaceFolder}` / `${env:NAME}` 后按路径解析；相对路径以工作区根为基准 |
+| 4 | `PATH` 上的 `henosis` | 命中后返回绝对路径（于是文件监视生效：重建即自动重启） |
+| 5 | 都没有 | 保留命令名 `henosis`，交给 spawn 报 ENOENT（错误信息里能直接看到） |
+
+**读哪些键**：`[toolchain].executable` 与 `[project].entry`（后者暂未使用，留给后续命令）。
+`[build]` / `lint` / `format` / `dependencies` 是预留段，键**一律忽略、不报错**；其它未知段同样忽略。
+
+**错误处理**（与 CLI 一致，故意「吵」）：
+
+| 情况 | 行为 |
+|---|---|
+| 文件不存在 | 用默认值，静默 |
+| TOML 语法错误 | **报错并指出行号**，弹一条错误 + 写日志，**不回退**设置 / `PATH`，语言服务器**不启动**（修好后执行 `Henosis: Restart Language Server`） |
+| 未知的键 | 警告（写日志），继续 |
+| 未知的段 | 忽略（视为预留段） |
+| `executable` 指向不存在 | 报错并说明**尝试过的绝对路径**，同样不回退 |
+
+> Windows 路径请用**单引号字面字符串**或正斜杠：`executable = 'C:\tools\henosis.exe'`。
+> TOML 的基本字符串（双引号）会把 `\` 当转义，`\U` 之类会直接报语法错误 —— 这是 ADR 0029 要的行为，不是扩展的怪脾气。
+
+命中来源（`env` / `toml` / `setting` / `path` / `default`）与**所用 `henosis.toml` 的路径**会写进输出通道、持久化日志与能力文档（含「工具链配置诊断」小节），「到底跑的是哪一个、为什么」不用猜。
+
+**命令 `Henosis: Select Executable`**（`henosis.selectExecutable`）
+
+- 候选：`target/debug`、`target/release`，以及每个 `target-` 前缀目录（`target-lead` / `target-isolated` …）下的 `debug` / `release` 里的 `henosis` / `henosis.exe`，再加上当前**生效**的那个（可能来自 `henosis.toml` / `HENOSIS_EXE` / 设置 / `PATH`）；
+- QuickPick：label = 相对工作区根的路径，description = 构建时间 + 大小（当前生效的那个带「当前生效」），detail = 绝对路径；**按构建时间倒序**，最新的排最上；
+- 选中后写**工作区**设置 `henosis.executable`（工作区内用相对路径，工作区外用绝对路径），随后照常走既有的「配置已修改，需要重载窗口」提示；
+- 一个候选都没有时只给一条信息提示，**不报错**。
+
 ## 语言服务器：状态、日志、重连
 
 - 语言服务器进程退出属于**可恢复事件** —— 这个仓库会被别的会话反复重建 `henosis.exe`，运行中的进程被杀是常态。
@@ -128,20 +230,35 @@ code --install-extension dist\vscode-henosis.vsix --force
 | 补全内容像是旧版本 | 日志里"已准备服务端副本"那行括号内的**源构建时间**；对照 `target\debug\henosis.exe` 的时间戳 |
 | 语言仓库已修好，编辑器里还报错 | 大概率 `target\debug\henosis.exe` 没重建：本仓库多会话并行时，各会话会用自己的 `CARGO_TARGET_DIR`（`target-isolated` / `target-lead`），`target\debug` 可能停留在旧版本。用默认 target 重建一次，或把 `henosis.executable` 指向那一份 |
 | 保存时格式化没反应 | `henosis.formatOnSave` 与 `editor.formatOnSave` 的关系；日志里的失败原因 |
+| 补全 / 诊断突然全没了 | 先看有没有「henosis.toml 配置有误」的弹窗或日志（语法错误**不会**回退默认值，语言服务器会拒绝启动）；修好后执行 `Henosis: Restart Language Server` |
+| 用的不是我以为的那个 henosis | 输出通道第一行 `[client] 可执行文件：… ← <来源>（henosis.toml：…）`；或执行 `Henosis: Server Capabilities` |
 
 ## 开发与校验
 
 ```powershell
-npm run check              # 类型检查 + 打包 + 6 组离线校验
-npm run check:grammar      # TextMate：74 条断言 + 13 项结构自检
+npm run check              # 类型检查 + 打包 + 全部离线校验（grammar / format / lsp / completion / degradation）
+npm run check:grammar      # TextMate：76 条断言 + 14 项结构自检
 npm run check:format       # 格式化：11 项（逐字节一致、幂等、CRLF、EPIPE…）
 npm run check:lsp          # 语言服务器冒烟：10 项
-npm run check:degradation  # 降级/重连/命令：9 + 5 + 3 + 4 + 16 + 9 项
+npm run check:completion   # 补全回归：7 个场景（真实 stdio，包含式断言）
+npm run check:degradation  # 降级/重连/命令/能力/工具链定位：9 + 5 + 3 + 4 + 16 + 9 + 24 + 25 项
 npm run package            # 打包 vsix
 pwsh -NoProfile -File .\scripts\install-local.ps1   # 编译 + 打包 + 装默认 profile
 ```
 
-这些脚本**不需要启动 VS Code**：语法用 `vscode-textmate` + `vscode-oniguruma` 离线分词；降级与重连路径用 `tools/degradation-check/vscode-stub` 跑真实的 bundle 产物。
+这些脚本**不需要启动 VS Code**：语法用 `vscode-textmate` + `vscode-oniguruma` 离线分词；降级与重连路径用 `tools/degradation-check/vscode-stub` 跑真实的 bundle 产物；补全回归直接 spawn `henosis lsp --stdio` 走真实 JSON-RPC（`--exe` / `HENOSIS_EXE` 可指定可执行文件，默认 `target/debug/henosis(.exe)`）。
+
+`check:completion` 的 7 个场景（**包含式断言**：服务端新增成员不算失败，缺了或退化了才失败）：
+
+| 场景 | 断言 |
+|---|---|
+| `record Todo { id, title, done }` 后 `todo.` | 含 `id` / `title` / `done`，且不含关键字 |
+| `Regex.` | 含 `compile` / `isMatch` / `replace` |
+| `name.to(.` | 含 `upper` / `lower` / `title`，且不含 `hex` |
+| `greet(` | 含命名实参 `name` / `punct`，且 insertText 以 `": "` 结尾 |
+| `let a: int with ` | 含 6 个修饰器与 `32b` / `64b` |
+| `import @std/` | 含 `core` / `web` / `text` |
+| `pri` | 含 `print` |
 
 ## 已知限制
 
@@ -149,7 +266,8 @@ pwsh -NoProfile -File .\scripts\install-local.ps1   # 编译 + 打包 + 装默�
 - **没有类型推导**：`xs.map(...).` 这类表达式结果的成员只能猜；继承与泛型成员不参与补全；
 - **格式化以语言为准**：`reindent` 默认关闭，因为对齐策略与 corpus 尚未统一；
 - **`Result.` 暂无成员**：`docs/stdlib` 里 Result 是 union，没有函数表 —— 补全不臆造；
-- 语言仓库处于活跃开发，**服务端能力会变**：扩展只接线，不做兼容性兜底。
+- 语言仓库处于活跃开发，**服务端能力会变**：扩展只接线，不做兼容性兜底；变化由 `npm run check:completion` 与 API 版本门禁自动发现。
+- `henosis.toml` 按 [ADR 0029](https://github.com/Dynesshely/Henosis/blob/main/docs/decisions/0029-toolchain-config.md) 实现：`[toolchain].executable` 已定；`[project].entry` 会被读出但**暂未使用**；预留段（`[build]` / `[lint]` / `[format]` / `[dependencies]`）整段忽略。
 
 ## 目录结构
 
@@ -161,12 +279,17 @@ editors/vscode/
 ├── icons/                       语言图标（light/dark）、市场图标、横幅
 ├── src/
 │   ├── extension.ts             激活、命令、格式化归属切换、配置
-│   ├── client.ts                语言服务器生命周期（重连、静默、主循环接线）
+│   ├── client.ts                语言服务器生命周期（重连、静默、API 门禁、能力快照）
+│   ├── capabilities.ts          服务端能力快照 → Markdown（纯逻辑，不 import vscode）
+│   ├── toolchain.ts             向上找 henosis.toml + 解析优先级（ADR 0029，纯逻辑）
+│   ├── toml.ts                  极简 TOML 解析器（只做语法，错误带行号）
+│   ├── executableScan.ts        构建产物扫描与排序（纯逻辑，不 import vscode）
 │   ├── supervisor.ts            重连策略（退避、计数、稳定窗口）—— 纯逻辑、可注入时钟
 │   ├── serverCopy.ts            可执行文件副本（mtime+size 指纹）
 │   ├── format.ts                CLI 格式化与可执行文件解析（不依赖 vscode）
+│   ├── humanize.ts              时间 / 字节格式化
 │   └── logger.ts                输出通道 + 持久化日志
-├── tools/                       6 组离线校验
+├── tools/                       离线校验：grammar / format / lsp / completion / degradation（内含 8 个脚本）
 └── scripts/                     打包与本地安装
 ```
 

@@ -74,6 +74,8 @@ class Disposable {
 const state = {
   outputChannels: [],
   errorMessages: [],
+  /** showWarningMessage 的记录（与 errorMessages 分开：API 版本门禁断言的是这一组）。 */
+  warningMessages: [],
   /** 由 createFileSystemWatcher 登记；测试用 __state.emitFileChange 触发。 */
   fileWatchers: [],
   infoMessages: [],
@@ -82,6 +84,18 @@ const state = {
   formattingProviders: [],
   diagnosticsCollections: [],
   executedCommands: [],
+  /** workspace.openTextDocument 打开过的文档（能力文档的 content 在这里）。 */
+  openedDocuments: [],
+  /** window.showTextDocument 打开过的文档（断言「没有弹模态框、而是开文档」）。 */
+  shownDocuments: [],
+  /** window.showQuickPick 的调用记录（items / options）。 */
+  quickPicks: [],
+  /** showQuickPick 的返回值：对象、函数（按 items 选），或 undefined（用户取消）。 */
+  quickPickResult: undefined,
+  /** showWarningMessage 的返回值（点了哪个按钮）。 */
+  warningAnswer: undefined,
+  /** WorkspaceConfiguration.update 的调用记录（section / key / value / target）。 */
+  configUpdates: [],
   config: {
     henosis: { executable: '', formatOnSave: false, lsp: { enabled: true, trace: 'off' } },
     editor: {},
@@ -181,7 +195,35 @@ function getConfiguration(section) {
     inspect() {
       return undefined;
     },
-    update() {
+    /**
+     * 真实 VS Code 的 update(section, ...) 同样只接受**相对**键；传全键会写出一份
+     * 无效配置（而且不会报错）。这里与 get() 一样直接抛错，避免把 bug 藏进离线测试。
+     * 写入会真的落到 state.config 里，后续 getConfiguration().get() 能读到——
+     * 真实 VS Code 就是这个语义。
+     */
+    update(key, value, target) {
+      const text = String(key);
+      if (section !== undefined && text.startsWith(section + '.')) {
+        throw new Error(
+          "getConfiguration('" + section + "').update('" + text + "') 传了全键；" +
+            "真实 VS Code 只接受相对键，请改成 '" + text.slice(section.length + 1) + "'",
+        );
+      }
+      const parts = text.split('.');
+      let bucket = state.config[section];
+      if (bucket === undefined || bucket === null || typeof bucket !== 'object') {
+        bucket = {};
+        state.config[section] = bucket;
+      }
+      for (let index = 0; index < parts.length - 1; index += 1) {
+        const part = parts[index];
+        if (typeof bucket[part] !== 'object' || bucket[part] === null) {
+          bucket[part] = {};
+        }
+        bucket = bucket[part];
+      }
+      bucket[parts[parts.length - 1]] = value;
+      state.configUpdates.push({ section, key: text, value, target });
       return Promise.resolve();
     },
   };
@@ -318,14 +360,33 @@ const base = {
       return Promise.resolve(undefined);
     },
     showWarningMessage: (message, ...actions) => {
-      state.infoMessages.push({ message, actions, level: 'warning' });
-      return Promise.resolve(undefined);
+      state.warningMessages.push({ message, actions, stack: new Error().stack });
+      return Promise.resolve(state.warningAnswer);
     },
     setStatusBarMessage: (message) => {
       state.statusMessages.push(message);
       return { dispose() {} };
     },
-    showTextDocument: () => Promise.resolve(undefined),
+    // 真实签名支持 (Uri | TextDocument) + options；这里记录并回显文档对象。
+    showTextDocument: (document, options) => {
+      state.shownDocuments.push({ document, options });
+      return Promise.resolve(document);
+    },
+    /**
+     * QuickPick：items 可以是数组或 thenable，选中项由 __state.quickPickResult 决定
+     * （对象、或 items => 选中项 的函数；undefined = 用户取消，与真实行为一致）。
+     */
+    showQuickPick: (items, options) => {
+      state.quickPicks.push({ items, options });
+      const resolved = Promise.resolve(items).then((list) => (Array.isArray(list) ? list : []));
+      return resolved.then((list) => {
+        const preset = state.quickPickResult;
+        if (typeof preset === 'function') {
+          return preset(list);
+        }
+        return preset;
+      });
+    },
     createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
     withProgress: (options, task) =>
       task(
@@ -380,7 +441,50 @@ const base = {
       return [];
     },
     asRelativePath: (p) => p,
-    openTextDocument: () => Promise.resolve(undefined),
+    /**
+     * 支持扩展实际用到的两种入参：
+     *   - { content, language }：untitled 文档（能力文档走这条）；
+     *   - Uri：返回一个空文档（真实 VS Code 会读文件；测试里没有需要，先给最小实现）。
+     * 打开的文档记录在 __state.openedDocuments，正文用 getText() 取。
+     */
+    openTextDocument: (arg) => {
+      if (typeof arg === 'object' && arg !== null && typeof arg.content === 'string') {
+        const document = {
+          uri: {
+            scheme: 'untitled',
+            fsPath: 'untitled:' + state.openedDocuments.length,
+            path: '',
+            toString: () => 'untitled:' + state.openedDocuments.length,
+          },
+          languageId: typeof arg.language === 'string' ? arg.language : 'plaintext',
+          fileName: '',
+          isUntitled: true,
+          isClosed: false,
+          isDirty: false,
+          version: 1,
+          getText: () => String(arg.content),
+          content: String(arg.content),
+        };
+        state.openedDocuments.push(document);
+        return Promise.resolve(document);
+      }
+      if (typeof arg === 'object' && arg !== null && arg.scheme !== undefined) {
+        const document = {
+          uri: arg,
+          languageId: 'plaintext',
+          fileName: arg.fsPath,
+          isUntitled: false,
+          isClosed: false,
+          isDirty: false,
+          version: 1,
+          getText: () => '',
+          content: '',
+        };
+        state.openedDocuments.push(document);
+        return Promise.resolve(document);
+      }
+      throw new Error('vscode stub 的 workspace.openTextDocument 只支持 { content, language } 与 Uri：' + JSON.stringify(arg));
+    },
   },
   CodeActionKind: {
     Empty: { value: '' },
@@ -397,6 +501,8 @@ const base = {
   },
   languages,
   RelativePattern,
+  // 真实取值：Global=1 / Workspace=2 / WorkspaceFolder=3。
+  ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
   StatusBarAlignment: { Left: 1, Right: 2 },
   __state: state,
 };
