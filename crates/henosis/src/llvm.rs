@@ -70,6 +70,18 @@ pub struct Llvm<'a> {
     lambda_defs: Vec<String>,
     /// 记录名 → extend 加上的方法
     extend_methods: HashMap<String, Vec<(String, Node)>>,
+    /// 是否用到原生正则 / JSON 模块（决定是否声明 native 适配层符号）
+    used_native: bool,
+    /// 变量名 → 是已编译的正则句柄（%hi_regex*）
+    regex_vars: HashSet<String>,
+    /// 变量名 → 是 JSON 值句柄（%hi_json*）
+    json_vars: HashSet<String>,
+    /// 变量名 → 是 Result<regex, String>
+    regex_result_vars: HashSet<String>,
+    /// 变量名 → 是 Result<JSON 值, String>
+    json_result_vars: HashSet<String>,
+    /// 当前函数入口块里待发射的 alloca（循环内的临时量必须放这里，否则每轮涨栈）
+    entry_allocas: Vec<String>,
 }
 
 pub fn compile(src: &str) -> Result<String, String> {
@@ -120,6 +132,12 @@ pub fn compile(src: &str) -> Result<String, String> {
         lambdas: HashMap::new(),
         lambda_defs: Vec::new(),
         extend_methods: HashMap::new(),
+        used_native: false,
+        regex_vars: HashSet::new(),
+        json_vars: HashSet::new(),
+        regex_result_vars: HashSet::new(),
+        json_result_vars: HashSet::new(),
+        entry_allocas: Vec::new(),
     };
     backend.emit_program(&parsed.root)?;
     Ok(backend.finish())
@@ -141,6 +159,22 @@ impl<'a> Llvm<'a> {
     fn line(&mut self, text: String) {
         let pad = "  ".repeat(self.indent);
         let _ = writeln!(self.buf, "{pad}{text}");
+    }
+
+    /// 在函数入口块分配栈槽。循环体里的临时量不能就地 alloca，否则每轮都涨栈。
+    fn entry_alloca(&mut self, ty: &str) -> String {
+        let name = self.fresh();
+        self.entry_allocas.push(format!("{name} = alloca {ty}"));
+        name
+    }
+
+    /// 取出当前函数累积的入口 alloca 文本（插在 `entry:` 之后）。
+    fn take_entry_allocas(&mut self) -> String {
+        let mut out = String::new();
+        for line in self.entry_allocas.drain(..) {
+            let _ = writeln!(out, "  {line}");
+        }
+        out
     }
 
     fn string_constant(&mut self, text: &str) -> (String, usize) {
@@ -388,6 +422,11 @@ impl<'a> Llvm<'a> {
         out.push_str("%hi_datetime = type { i64, i64 }\n");
         out.push_str("%hi_duration = type { i64 }\n");
         out.push_str("%hi_dt_result = type { i32, %hi_datetime, i8* }\n");
+        // Regex / JSON：句柄在 IR 里是真正的"不透明指针"，C 侧只用 hi_regex* / hi_json*。
+        out.push_str("%hi_regex = type opaque\n");
+        out.push_str("%hi_json = type opaque\n");
+        out.push_str("%hi_regex_result = type { i32, %hi_regex*, i8* }\n");
+        out.push_str("%hi_json_result = type { i32, %hi_json*, i8* }\n");
         out.push_str("declare %hi_cell* @hi_cell_new(i64)\n");
         out.push_str("declare i64 @hi_cell_after(%hi_cell*, i64)\n");
         out.push_str("declare i64 @hi_cell_before(%hi_cell*, i64)\n");
@@ -506,6 +545,18 @@ impl<'a> Llvm<'a> {
         out.push_str("declare void @hi_print_datetime_fields(i64, i64);\n");
         out.push_str("declare void @hi_print_duration_fields(i64);\n");
         out.push_str("declare void @hi_print_dt_result_fields(i32, i64, i64, i8*);\n");
+        if self.used_native {
+            // cbackend_native.c：正则 / JSON 的适配层（只在用到时参与链接）
+            out.push_str("declare void @hi_regex_compile_ptr(i8*, i32*, %hi_regex**, i8**);\n");
+            out.push_str("declare i32 @hi_regex_is_match_text(%hi_regex*, i8*);\n");
+            out.push_str("declare void @hi_regex_find_all_ptr(%hi_regex*, i8*, i64*, i8***);\n");
+            out.push_str("declare i8* @hi_regex_replace_text(%hi_regex*, i8*, i8*);\n");
+            out.push_str("declare void @hi_json_parse_ptr(i8*, i32*, %hi_json**, i8**);\n");
+            out.push_str("declare void @hi_json_stringify_ptr(%hi_json*, i32*, i8**, i8**);\n");
+            out.push_str("declare void @hi_print_json_result_fields(i32, %hi_json*, i8*);\n");
+            out.push_str("declare i64 @hi_native_mark();\n");
+            out.push_str("declare void @hi_native_release(i64);\n");
+        }
         out.push_str("declare i8* @hi_fmt_begin();\n");
         out.push_str("declare void @hi_fmt_str(i8*, i8*);\n");
         out.push_str("declare void @hi_fmt_int(i8*, i64);\n");
@@ -532,6 +583,7 @@ impl<'a> Llvm<'a> {
         self.slots.clear();
         self.str_vars.clear();
         self.float_vars.clear();
+        self.entry_allocas.clear();
         self.ret_ty = "void".to_string();
         let mut body = String::new();
         std::mem::swap(&mut self.buf, &mut body);
@@ -552,9 +604,11 @@ impl<'a> Llvm<'a> {
         }
         self.line("ret i32 0".to_string());
         let body = std::mem::replace(&mut self.buf, body);
+        let entry = self.take_entry_allocas();
         let mut out = String::new();
         out.push_str("define i32 @main() {\n");
         out.push_str("entry:\n");
+        out.push_str(&entry);
         out.push_str("  call void @hi_init()\n");
         out.push_str(&body);
         out.push_str("}\n");
@@ -595,6 +649,7 @@ impl<'a> Llvm<'a> {
         self.slots.clear();
         self.str_vars.clear();
         self.float_vars.clear();
+        self.entry_allocas.clear();
         self.ret_ty = ret.clone();
         self.indent = 1;
 
@@ -652,8 +707,10 @@ impl<'a> Llvm<'a> {
             self.line(format!("ret {ret} {}", self.zero_of(&ret)));
         }
         let body_text = std::mem::replace(&mut self.buf, saved);
+        let entry = self.take_entry_allocas();
         let mut out = std::mem::take(&mut self.buf);
         out.push_str(&head);
+        out.push_str(&entry);
         out.push_str(&body_text);
         out.push_str("}\n\n");
         self.buf = out;
@@ -737,8 +794,10 @@ impl<'a> Llvm<'a> {
             self.line(format!("ret {ret} {}", self.zero_of(&ret)));
         }
         let body_text = std::mem::replace(&mut self.buf, saved);
+        let entry = self.take_entry_allocas();
         let mut out = std::mem::take(&mut self.buf);
         out.push_str(&head);
+        out.push_str(&entry);
         out.push_str(&body_text);
         out.push_str("}\n\n");
         self.buf = out;
@@ -788,6 +847,9 @@ impl<'a> Llvm<'a> {
                 | "Time.parse"
                 | "Time.now"
                 | "Time.duration"
+                | "Regex.compile"
+                | "Json.parse"
+                | "Json.stringify"
         ) {
             return Ok(None);
         }
@@ -799,6 +861,123 @@ impl<'a> Llvm<'a> {
             .collect();
         let first_expr = params.first().and_then(|p| p.children.first());
         match qualified {
+            "Regex.compile" => {
+                let Some(expr) = first_expr else {
+                    return Err("Regex.compile 需要字符串实参".into());
+                };
+                let (arg, arg_ty) = self.emit_expr(expr)?;
+                if arg_ty != "i8*" {
+                    return Err("LLVM 后端 Regex.compile 需要字符串实参".into());
+                }
+                self.used_native = true;
+                let flag = self.entry_alloca("i32");
+                self.line(format!("store i32 0, i32* {flag}"));
+                let value = self.entry_alloca("%hi_regex*");
+                self.line(format!("store %hi_regex* null, %hi_regex** {value}"));
+                let error = self.entry_alloca("i8*");
+                self.line(format!("store i8* null, i8** {error}"));
+                self.line(format!(
+                    "call void @hi_regex_compile_ptr(i8* {arg}, i32* {flag}, %hi_regex** {value}, i8** {error})"
+                ));
+                let is_err = self.fresh();
+                self.line(format!("{is_err} = load i32, i32* {flag}"));
+                let handle = self.fresh();
+                self.line(format!("{handle} = load %hi_regex*, %hi_regex** {value}"));
+                let message = self.fresh();
+                self.line(format!("{message} = load i8*, i8** {error}"));
+                let part = self.fresh();
+                self.line(format!(
+                    "{part} = insertvalue %hi_regex_result zeroinitializer, i32 {is_err}, 0"
+                ));
+                let with_value = self.fresh();
+                self.line(format!(
+                    "{with_value} = insertvalue %hi_regex_result {part}, %hi_regex* {handle}, 1"
+                ));
+                let complete = self.fresh();
+                self.line(format!(
+                    "{complete} = insertvalue %hi_regex_result {with_value}, i8* {message}, 2"
+                ));
+                Ok(Some((complete, "%hi_regex_result".to_string())))
+            }
+            "Json.parse" => {
+                let Some(expr) = first_expr else {
+                    return Err("Json.parse 需要字符串实参".into());
+                };
+                let (arg, arg_ty) = self.emit_expr(expr)?;
+                if arg_ty != "i8*" {
+                    return Err("LLVM 后端 Json.parse 需要字符串实参".into());
+                }
+                self.used_native = true;
+                let flag = self.entry_alloca("i32");
+                self.line(format!("store i32 0, i32* {flag}"));
+                let value = self.entry_alloca("%hi_json*");
+                self.line(format!("store %hi_json* null, %hi_json** {value}"));
+                let error = self.entry_alloca("i8*");
+                self.line(format!("store i8* null, i8** {error}"));
+                self.line(format!(
+                    "call void @hi_json_parse_ptr(i8* {arg}, i32* {flag}, %hi_json** {value}, i8** {error})"
+                ));
+                let is_err = self.fresh();
+                self.line(format!("{is_err} = load i32, i32* {flag}"));
+                let handle = self.fresh();
+                self.line(format!("{handle} = load %hi_json*, %hi_json** {value}"));
+                let message = self.fresh();
+                self.line(format!("{message} = load i8*, i8** {error}"));
+                let part = self.fresh();
+                self.line(format!(
+                    "{part} = insertvalue %hi_json_result zeroinitializer, i32 {is_err}, 0"
+                ));
+                let with_value = self.fresh();
+                self.line(format!(
+                    "{with_value} = insertvalue %hi_json_result {part}, %hi_json* {handle}, 1"
+                ));
+                let complete = self.fresh();
+                self.line(format!(
+                    "{complete} = insertvalue %hi_json_result {with_value}, i8* {message}, 2"
+                ));
+                Ok(Some((complete, "%hi_json_result".to_string())))
+            }
+            "Json.stringify" => {
+                let Some(expr) = first_expr else {
+                    return Err("Json.stringify 需要一个值".into());
+                };
+                let (value, value_ty) = self.emit_expr(expr)?;
+                if value_ty != "%hi_json*" {
+                    return Err(
+                        "LLVM 后端的 Json.stringify 只支持 Json.parse 的产物（动态值没有静态类型）"
+                            .into(),
+                    );
+                }
+                self.used_native = true;
+                let flag = self.entry_alloca("i32");
+                self.line(format!("store i32 0, i32* {flag}"));
+                let text = self.entry_alloca("i8*");
+                self.line(format!("store i8* null, i8** {text}"));
+                let error = self.entry_alloca("i8*");
+                self.line(format!("store i8* null, i8** {error}"));
+                self.line(format!(
+                    "call void @hi_json_stringify_ptr(%hi_json* {value}, i32* {flag}, i8** {text}, i8** {error})"
+                ));
+                let is_err = self.fresh();
+                self.line(format!("{is_err} = load i32, i32* {flag}"));
+                let rendered = self.fresh();
+                self.line(format!("{rendered} = load i8*, i8** {text}"));
+                let message = self.fresh();
+                self.line(format!("{message} = load i8*, i8** {error}"));
+                let part = self.fresh();
+                self.line(format!(
+                    "{part} = insertvalue %hi_str_result zeroinitializer, i32 {is_err}, 0"
+                ));
+                let with_value = self.fresh();
+                self.line(format!(
+                    "{with_value} = insertvalue %hi_str_result {part}, i8* {rendered}, 1"
+                ));
+                let complete = self.fresh();
+                self.line(format!(
+                    "{complete} = insertvalue %hi_str_result {with_value}, i8* {message}, 2"
+                ));
+                Ok(Some((complete, "%hi_str_result".to_string())))
+            }
             "Time.parse" => {
                 let Some(expr) = first_expr else {
                     return Err("Time.parse 需要字符串实参".into());
@@ -1690,6 +1869,14 @@ impl<'a> Llvm<'a> {
                     "%hi_map".to_string()
                 } else if self.cells.contains(&name) {
                     "%hi_cell*".to_string()
+                } else if self.regex_vars.contains(&name) {
+                    "%hi_regex*".to_string()
+                } else if self.json_vars.contains(&name) {
+                    "%hi_json*".to_string()
+                } else if self.regex_result_vars.contains(&name) {
+                    "%hi_regex_result".to_string()
+                } else if self.json_result_vars.contains(&name) {
+                    "%hi_json_result".to_string()
                 } else {
                     "i64".to_string()
                 }
@@ -1728,6 +1915,9 @@ impl<'a> Llvm<'a> {
                         "Log.setLevel" => return "%hi_result".to_string(),
                         "Log.level" => return "i8*".to_string(),
                         "Time.parse" => return "%hi_dt_result".to_string(),
+                        "Regex.compile" => return "%hi_regex_result".to_string(),
+                        "Json.parse" => return "%hi_json_result".to_string(),
+                        "Json.stringify" => return "%hi_str_result".to_string(),
                         "Time.now" => return "%hi_datetime".to_string(),
                         "Time.duration" => return "%hi_duration".to_string(),
                         "Log.debug" | "Log.info" | "Log.warn" | "Log.error" => {
@@ -1811,6 +2001,9 @@ impl<'a> Llvm<'a> {
                         "double".to_string()
                     }
                     ("%hi_duration", _) => "i64".to_string(),
+                    ("%hi_regex*", "isMatch") => "i32".to_string(),
+                    ("%hi_regex*", "findAll") => "%hi_slist".to_string(),
+                    ("%hi_regex*", "replace") => "i8*".to_string(),
                     _ => "i64".to_string(),
                 }
             }
@@ -1896,6 +2089,7 @@ impl<'a> Llvm<'a> {
         let saved_floats = std::mem::take(&mut self.float_vars);
         let saved_ret = std::mem::replace(&mut self.ret_ty, ret.clone());
         let saved_indent = self.indent;
+        let saved_entry = std::mem::take(&mut self.entry_allocas);
         self.indent = 1;
 
         let mut head = String::new();
@@ -1923,15 +2117,18 @@ impl<'a> Llvm<'a> {
         let saved = std::mem::take(&mut self.buf);
         let result = self.emit_body(body, &ret);
         let body_text = std::mem::replace(&mut self.buf, saved);
+        let entry = self.take_entry_allocas();
         // 还原外层作用域
         self.slots = saved_slots;
         self.str_vars = saved_strs;
         self.float_vars = saved_floats;
         self.ret_ty = saved_ret;
         self.indent = saved_indent;
+        self.entry_allocas = saved_entry;
         result?;
         let mut def = String::new();
         def.push_str(&head);
+        def.push_str(&entry);
         def.push_str(&body_text);
         def.push_str("}\n\n");
         self.lambda_defs.push(def);
@@ -1949,6 +2146,7 @@ impl<'a> Llvm<'a> {
         let ret = self.return_ty(node);
         self.slots.clear();
         self.str_vars.clear();
+        self.entry_allocas.clear();
         self.ret_ty = ret.clone();
         self.indent = 1;
 
@@ -1983,8 +2181,10 @@ impl<'a> Llvm<'a> {
             self.line(format!("ret {ret} {}", self.zero_of(&ret)));
         }
         let body_text = std::mem::replace(&mut self.buf, saved);
+        let entry = self.take_entry_allocas();
         let mut out = std::mem::take(&mut self.buf);
         out.push_str(&head);
+        out.push_str(&entry);
         out.push_str(&body_text);
         out.push_str("}\n\n");
         self.buf = out;
@@ -2229,8 +2429,20 @@ impl<'a> Llvm<'a> {
             NodeKind::For => self.emit_for(node),
             NodeKind::Switch => self.emit_switch(node),
             NodeKind::Block => {
+                // 块内若解析了 JSON / 编译了正则，就在块入口记标记、出口归还句柄，
+                // 循环体每轮都会释放（见 cbackend_native.c）。
+                let mark = if contains_native_alloc(node) {
+                    let name = self.fresh();
+                    self.line(format!("{name} = call i64 @hi_native_mark()"));
+                    Some(name)
+                } else {
+                    None
+                };
                 for stmt in &node.children {
                     self.emit_stmt(stmt)?;
+                }
+                if let Some(mark) = mark {
+                    self.line(format!("call void @hi_native_release(i64 {mark})"));
                 }
                 Ok(())
             }
@@ -2366,6 +2578,22 @@ impl<'a> Llvm<'a> {
             self.record_vars.insert(name, ty);
             return Ok(());
         }
+        if matches!(
+            ty.as_str(),
+            "%hi_regex_result" | "%hi_json_result" | "%hi_regex*" | "%hi_json*"
+        ) {
+            let slot = format!("%{name}.slot");
+            self.line(format!("{slot} = alloca {ty}"));
+            self.line(format!("store {ty} {value}, {ty}* {slot}"));
+            self.slots.insert(name.clone(), slot);
+            match ty.as_str() {
+                "%hi_regex_result" => self.regex_result_vars.insert(name),
+                "%hi_json_result" => self.json_result_vars.insert(name),
+                "%hi_regex*" => self.regex_vars.insert(name),
+                _ => self.json_vars.insert(name),
+            };
+            return Ok(());
+        }
         if ty == "%hi_datetime" || ty == "%hi_duration" || ty == "%hi_dt_result" {
             let slot = format!("%{name}.slot");
             self.line(format!("{slot} = alloca {ty}"));
@@ -2448,16 +2676,10 @@ impl<'a> Llvm<'a> {
             .find(|c| c.kind == NodeKind::Block)
             .ok_or_else(|| "switch 缺少分支".to_string())?;
 
-        // 主语落栈，供 Ok(v) / Err(e) 绑定使用
-        let subject_slot = format!("%switch.{}.slot", self.counter);
-        self.counter += 1;
-        if ty == "%hi_result" {
-            self.line(format!("{subject_slot} = alloca %hi_result"));
-            self.line(format!("store %hi_result {value}, %hi_result* {subject_slot}"));
-        } else {
-            self.line(format!("{subject_slot} = alloca {ty}"));
-            self.line(format!("store {ty} {value}, {ty}* {subject_slot}"));
-        }
+        // 主语落栈，供 Ok(v) / Err(e) 绑定使用。
+        // 循环里的 switch 很常见，栈槽必须放函数入口，否则每轮都涨栈。
+        let subject_slot = self.entry_alloca(&ty);
+        self.line(format!("store {ty} {value}, {ty}* {subject_slot}"));
 
         struct Arm {
             test: Option<String>,
@@ -2526,6 +2748,8 @@ impl<'a> Llvm<'a> {
                         || ty == "%hi_str_result"
                         || ty == "%hi_slist_result"
                         || ty == "%hi_dt_result"
+                        || ty == "%hi_regex_result"
+                        || ty == "%hi_json_result"
                     {
                         let flag_ptr = self.fresh();
                         self.line(format!(
@@ -2595,6 +2819,24 @@ impl<'a> Llvm<'a> {
                     self.line(format!("store %hi_slist {loaded}, %hi_slist* {slot}"));
                     self.slots.insert(variable.clone(), slot);
                     self.str_lists.insert(variable);
+                } else if kind == "Ok" && ty == "%hi_regex_result" {
+                    let slot = format!("%{variable}.value.{}", self.counter);
+                    self.counter += 1;
+                    self.line(format!("{slot} = alloca %hi_regex*"));
+                    let loaded = self.fresh();
+                    self.line(format!("{loaded} = load %hi_regex*, %hi_regex** {pointer}"));
+                    self.line(format!("store %hi_regex* {loaded}, %hi_regex** {slot}"));
+                    self.slots.insert(variable.clone(), slot);
+                    self.regex_vars.insert(variable);
+                } else if kind == "Ok" && ty == "%hi_json_result" {
+                    let slot = format!("%{variable}.value.{}", self.counter);
+                    self.counter += 1;
+                    self.line(format!("{slot} = alloca %hi_json*"));
+                    let loaded = self.fresh();
+                    self.line(format!("{loaded} = load %hi_json*, %hi_json** {pointer}"));
+                    self.line(format!("store %hi_json* {loaded}, %hi_json** {slot}"));
+                    self.slots.insert(variable.clone(), slot);
+                    self.json_vars.insert(variable);
                 } else if kind == "Ok" && ty == "%hi_dt_result" {
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
@@ -2901,6 +3143,14 @@ impl<'a> Llvm<'a> {
                     "%hi_map"
                 } else if self.cells.contains(&name) {
                     "%hi_cell*"
+                } else if self.regex_vars.contains(&name) {
+                    "%hi_regex*"
+                } else if self.json_vars.contains(&name) {
+                    "%hi_json*"
+                } else if self.regex_result_vars.contains(&name) {
+                    "%hi_regex_result"
+                } else if self.json_result_vars.contains(&name) {
+                    "%hi_json_result"
                 } else {
                     "i64"
                 };
@@ -2998,7 +3248,7 @@ impl<'a> Llvm<'a> {
                             key_text
                                 .strip_prefix('"')
                                 .and_then(|t| t.strip_suffix('"'))
-                                .map(|t| unescape_henosis(t))
+                                .map(|t| crate::cbackend::unescape_interpolation(t))
                         });
                     let Some(raw) = raw else {
                         return Err("LLVM 后端的映射键必须是字符串字面量".to_string());
@@ -3056,7 +3306,7 @@ impl<'a> Llvm<'a> {
                     let raw = text.strip_prefix('\u{1}').map(|s| s.to_string()).or_else(|| {
                         text.strip_prefix('"')
                             .and_then(|t| t.strip_suffix('"'))
-                            .map(|t| unescape_henosis(t))
+                            .map(|t| crate::cbackend::unescape_interpolation(t))
                     });
                     let Some(raw) = raw else {
                         let (value, _) = self.emit_expr(child)?;
@@ -3310,7 +3560,7 @@ impl<'a> Llvm<'a> {
                 for segment in split_interpolation(&inner) {
                     match segment {
                         Segment::Text(text) => {
-                            let unescaped = unescape_henosis(&text);
+                            let unescaped = crate::cbackend::unescape_interpolation(&text);
                             if !unescaped.is_empty() {
                                 let (name, len) = self.string_constant(&unescaped);
                                 let pointer = self.fresh();
@@ -3366,11 +3616,7 @@ impl<'a> Llvm<'a> {
                 }
                 return Ok((slot, "i8*".to_string()));
             }
-            let unescaped = inner
-                .replace("\\n", "\n")
-                .replace("\\t", "\t")
-                .replace("\\\"", "\"")
-                .replace("\\\\", "\\");
+            let unescaped = crate::cbackend::unescape_interpolation(inner);
             let (name, len) = self.string_constant(&unescaped);
             let pointer = self.fresh();
             self.line(format!("{pointer} = getelementptr inbounds [{len} x i8], [{len} x i8]* {name}, i64 0, i64 0"));
@@ -4364,6 +4610,85 @@ impl<'a> Llvm<'a> {
                 }
             }
         }
+        // 正则方法：isMatch / findAll / replace（句柄来自 Regex.compile）
+        if callee.kind == NodeKind::Member {
+            let method = callee
+                .text
+                .clone()
+                .unwrap_or_default()
+                .trim_start_matches("?.")
+                .trim_start_matches('.')
+                .to_string();
+            if matches!(method.as_str(), "isMatch" | "findAll" | "replace") {
+                if let Some(receiver) = callee.children.first() {
+                    if self.expr_type_of(receiver) == "%hi_regex*" {
+                        let (handle, _) = self.emit_expr(receiver)?;
+                        let params: Vec<&Node> = node
+                            .children
+                            .iter()
+                            .skip(1)
+                            .filter(|c| c.kind == NodeKind::Param)
+                            .collect();
+                        let Some(text_node) = params.first().and_then(|p| p.children.first())
+                        else {
+                            return Err(format!("正则方法 {method} 需要字符串实参"));
+                        };
+                        let (text, text_ty) = self.emit_expr(text_node)?;
+                        if text_ty != "i8*" {
+                            return Err(format!("正则方法 {method} 需要字符串实参"));
+                        }
+                        self.used_native = true;
+                        return match method.as_str() {
+                            "isMatch" => {
+                                let out = self.fresh();
+                                self.line(format!(
+                                    "{out} = call i32 @hi_regex_is_match_text(%hi_regex* {handle}, i8* {text})"
+                                ));
+                                Ok((out, "i32".to_string()))
+                            }
+                            "findAll" => {
+                                let len_ptr = self.entry_alloca("i64");
+                                self.line(format!("store i64 0, i64* {len_ptr}"));
+                                let items_ptr = self.entry_alloca("i8**");
+                                self.line(format!("store i8** null, i8*** {items_ptr}"));
+                                self.line(format!(
+                                    "call void @hi_regex_find_all_ptr(%hi_regex* {handle}, i8* {text}, i64* {len_ptr}, i8*** {items_ptr})"
+                                ));
+                                let len = self.fresh();
+                                self.line(format!("{len} = load i64, i64* {len_ptr}"));
+                                let items = self.fresh();
+                                self.line(format!("{items} = load i8**, i8*** {items_ptr}"));
+                                let part = self.fresh();
+                                self.line(format!(
+                                    "{part} = insertvalue %hi_slist zeroinitializer, i64 {len}, 0"
+                                ));
+                                let complete = self.fresh();
+                                self.line(format!(
+                                    "{complete} = insertvalue %hi_slist {part}, i8** {items}, 1"
+                                ));
+                                Ok((complete, "%hi_slist".to_string()))
+                            }
+                            "replace" => {
+                                let Some(with_node) = params.get(1).and_then(|p| p.children.first())
+                                else {
+                                    return Err("replace 需要替换文本".into());
+                                };
+                                let (with, with_ty) = self.emit_expr(with_node)?;
+                                if with_ty != "i8*" {
+                                    return Err("replace 需要替换文本".into());
+                                }
+                                let out = self.fresh();
+                                self.line(format!(
+                                    "{out} = call i8* @hi_regex_replace_text(%hi_regex* {handle}, i8* {text}, i8* {with})"
+                                ));
+                                Ok((out, "i8*".to_string()))
+                            }
+                            _ => unreachable!(),
+                        };
+                    }
+                }
+            }
+        }
         // 列表高阶方法：map / filter / fold（lambda 是函数指针，见 0023）
         if callee.kind == NodeKind::Member {
             let method = callee
@@ -4763,7 +5088,7 @@ impl<'a> Llvm<'a> {
                     for segment in split_interpolation(&body) {
                         match segment {
                             Segment::Text(text) => {
-                                let unescaped = unescape_henosis(&text);
+                                let unescaped = crate::cbackend::unescape_interpolation(&text);
                                 if !unescaped.is_empty() {
                                     self.print_text(&unescaped);
                                 }
@@ -4877,6 +5202,37 @@ impl<'a> Llvm<'a> {
                     self.line(format!("{error} = load i8*, i8** {error_ptr}"));
                     self.line(format!(
                         "call void @hi_print_dt_result_fields(i32 {flag}, i64 {millis}, i64 {offset}, i8* {error})"
+                    ));
+                    continue;
+                }
+                if ty == "%hi_json_result" {
+                    let slot = self.fresh();
+                    self.line(format!("{slot} = alloca %hi_json_result"));
+                    self.line(format!(
+                        "store %hi_json_result {value}, %hi_json_result* {slot}"
+                    ));
+                    let flag_ptr = self.fresh();
+                    self.line(format!(
+                        "{flag_ptr} = getelementptr %hi_json_result, %hi_json_result* {slot}, i32 0, i32 0"
+                    ));
+                    let flag = self.fresh();
+                    self.line(format!("{flag} = load i32, i32* {flag_ptr}"));
+                    let handle_ptr = self.fresh();
+                    self.line(format!(
+                        "{handle_ptr} = getelementptr %hi_json_result, %hi_json_result* {slot}, i32 0, i32 1"
+                    ));
+                    let handle = self.fresh();
+                    self.line(format!(
+                        "{handle} = load %hi_json*, %hi_json** {handle_ptr}"
+                    ));
+                    let error_ptr = self.fresh();
+                    self.line(format!(
+                        "{error_ptr} = getelementptr %hi_json_result, %hi_json_result* {slot}, i32 0, i32 2"
+                    ));
+                    let error = self.fresh();
+                    self.line(format!("{error} = load i8*, i8** {error_ptr}"));
+                    self.line(format!(
+                        "call void @hi_print_json_result_fields(i32 {flag}, %hi_json* {handle}, i8* {error})"
                     ));
                     continue;
                 }
@@ -5174,13 +5530,7 @@ fn interpolated_body(node: &Node) -> Option<String> {
     )
 }
 
-fn unescape_henosis(text: &str) -> String {
-    text.replace("\\n", "\n")
-        .replace("\\t", "\t")
-        .replace("\\r", "\r")
-        .replace("\\\"", "\"")
-        .replace("\\\\", "\\")
-}
+
 
 fn parse_expression(text: &str) -> Result<Node, String> {
     let parsed = crate::parser::parse(&format!("{text}\n"));
@@ -5238,6 +5588,18 @@ fn split_interpolation(body: &str) -> Vec<Segment> {
 }
 
 /// 语句是否是后置 `when`：`stmt when cond`。
+/// 递归判断子树里是否有会产生原生句柄的调用（Regex.compile / Json.parse）。
+fn contains_native_alloc(node: &Node) -> bool {
+    if node.kind == NodeKind::Call {
+        if let Some(qualified) = call_qualified(node) {
+            if qualified == "Regex.compile" || qualified == "Json.parse" {
+                return true;
+            }
+        }
+    }
+    node.children.iter().any(contains_native_alloc)
+}
+
 fn is_postfix_when(node: &Node) -> bool {
     let Some(inner) = node.children.first() else {
         return false;

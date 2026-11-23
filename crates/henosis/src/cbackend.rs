@@ -51,6 +51,16 @@ pub struct Backend<'a> {
     dt_results: HashSet<String>,
     /// 是否用到原生时间库（决定是否生成 time prelude）
     used_time: bool,
+    /// 是否用到原生正则 / JSON 模块（决定是否内嵌 native prelude）
+    used_native: bool,
+    /// 变量名 → 是已编译的正则句柄
+    regexes: HashSet<String>,
+    /// 变量名 → 是 JSON 值句柄
+    jsons: HashSet<String>,
+    /// 变量名 → 是 Result<regex, String>
+    regex_results: HashSet<String>,
+    /// 变量名 → 是 Result<JSON 值, String>
+    json_results: HashSet<String>,
     /// lambda：名字 → (函数名, 形参数)
     lambdas: std::collections::HashMap<String, (String, usize)>,
     /// 已生成的 lambda 函数定义
@@ -101,6 +111,11 @@ pub fn compile(src: &str) -> Result<String, String> {
         durations: HashSet::new(),
         dt_results: HashSet::new(),
         used_time: false,
+        used_native: false,
+        regexes: HashSet::new(),
+        jsons: HashSet::new(),
+        regex_results: HashSet::new(),
+        json_results: HashSet::new(),
         lambdas: std::collections::HashMap::new(),
         lambda_defs: Vec::new(),
         arrays: Vec::new(),
@@ -112,6 +127,10 @@ pub fn compile(src: &str) -> Result<String, String> {
 }
 
 const RUNTIME: &str = include_str!("cbackend_runtime.c");
+
+/// Regex / JSON 的 C 适配层：只在程序用到它们时内嵌（其中的 helper 引用了
+/// `rt_regex_*` / `rt_json_*`，常驻会让所有程序都被迫链接 henosis-rt）。
+const NATIVE_RUNTIME: &str = include_str!("cbackend_native.c");
 
 /// 只有在程序用到 `Time` 时才拼进产物：里面的 helper 引用了 `rt_time_*`，
 /// 若常驻 `cbackend_runtime.c`，任何不用 Time 的程序也会被迫链接 henosis-rt。
@@ -887,6 +906,10 @@ impl<'a> Backend<'a> {
             out.push_str(TIME_PRELUDE);
             out.push('\n');
         }
+        if self.used_native {
+            out.push_str(NATIVE_RUNTIME);
+            out.push('\n');
+        }
         for (name, items) in &self.arrays {
             // 元素是字符串字面量时用 const char*，否则是整数
             let is_str = items.iter().any(|v| v.trim_start().starts_with('"'));
@@ -943,8 +966,20 @@ impl<'a> Backend<'a> {
             NodeKind::Block => {
                 self.line("{".to_string());
                 self.indent += 1;
+                // 块内若解析了 JSON / 编译了正则，就在块入口记标记、出口归还句柄，
+                // 这样循环体每轮都会释放，不会越跑越涨（见 cbackend_native.c）。
+                let mark = if contains_native_alloc(node) {
+                    let name = self.fresh();
+                    self.line(format!("hi_int {name} = hi_native_mark();"));
+                    Some(name)
+                } else {
+                    None
+                };
                 for stmt in &node.children {
                     self.emit_stmt(stmt)?;
+                }
+                if let Some(mark) = mark {
+                    self.line(format!("hi_native_release({mark});"));
                 }
                 self.indent -= 1;
                 self.line("}".to_string());
@@ -1050,6 +1085,26 @@ impl<'a> Backend<'a> {
             self.line(format!("hi_dt_result {name} = {value};"));
             return Ok(());
         }
+        if ty == "hi_regex_result" {
+            self.regex_results.insert(name.clone());
+            self.line(format!("hi_regex_result {name} = {value};"));
+            return Ok(());
+        }
+        if ty == "hi_json_result" {
+            self.json_results.insert(name.clone());
+            self.line(format!("hi_json_result {name} = {value};"));
+            return Ok(());
+        }
+        if ty == "hi_regex*" {
+            self.regexes.insert(name.clone());
+            self.line(format!("hi_regex *{name} = {value};"));
+            return Ok(());
+        }
+        if ty == "hi_json*" {
+            self.jsons.insert(name.clone());
+            self.line(format!("hi_json *{name} = {value};"));
+            return Ok(());
+        }
         if ty == "hi_map" {
             self.maps.insert(name.clone());
             self.line(format!("hi_map {name} = {value};"));
@@ -1108,6 +1163,18 @@ impl<'a> Backend<'a> {
                 }
                 if self.dt_results.contains(&name) {
                     return "hi_dt_result".to_string();
+                }
+                if self.regex_results.contains(&name) {
+                    return "hi_regex_result".to_string();
+                }
+                if self.json_results.contains(&name) {
+                    return "hi_json_result".to_string();
+                }
+                if self.regexes.contains(&name) {
+                    return "hi_regex*".to_string();
+                }
+                if self.jsons.contains(&name) {
+                    return "hi_json*".to_string();
                 }
                 if let Some(record) = self.record_vars.get(&name) {
                     return record.clone();
@@ -1274,6 +1341,9 @@ impl<'a> Backend<'a> {
                         "Log.setLevel" => return "hi_result".to_string(),
                         "Log.level" => return "const char*".to_string(),
                         "Time.parse" => return "hi_dt_result".to_string(),
+                        "Regex.compile" => return "hi_regex_result".to_string(),
+                        "Json.parse" => return "hi_json_result".to_string(),
+                        "Json.stringify" => return "hi_str_result".to_string(),
                         "Time.now" => return "hi_datetime".to_string(),
                         "Time.duration" => return "hi_duration".to_string(),
                         "Log.debug" | "Log.info" | "Log.warn" | "Log.error" => {
@@ -1331,6 +1401,15 @@ impl<'a> Backend<'a> {
                                         "toSeconds" | "toMinutes" | "toHours" | "toDays" => {
                                             "hi_float"
                                         }
+                                        _ => "hi_int",
+                                    }
+                                    .to_string();
+                                }
+                                "hi_regex*" => {
+                                    return match builtin.as_str() {
+                                        "isMatch" => "int",
+                                        "findAll" | "split" => "hi_slist",
+                                        "replace" | "find" => "const char*",
                                         _ => "hi_int",
                                     }
                                     .to_string();
@@ -1487,6 +1566,10 @@ impl<'a> Backend<'a> {
         let subject_ty = self.expr_ctype(subject);
         let ok_payload = if subject_ty == "hi_dt_result" {
             "hi_datetime".to_string()
+        } else if subject_ty == "hi_regex_result" {
+            "hi_regex*".to_string()
+        } else if subject_ty == "hi_json_result" {
+            "hi_json*".to_string()
         } else {
             result_payload_ctype(&self.fn_returns, subject)
         };
@@ -1498,6 +1581,10 @@ impl<'a> Backend<'a> {
             self.line(format!("hi_slist_result {holder} = {value};"));
         } else if subject_ty == "hi_dt_result" {
             self.line(format!("hi_dt_result {holder} = {value};"));
+        } else if subject_ty == "hi_regex_result" {
+            self.line(format!("hi_regex_result {holder} = {value};"));
+        } else if subject_ty == "hi_json_result" {
+            self.line(format!("hi_json_result {holder} = {value};"));
         } else if subject_ty == "const char*" {
             self.declare_string(&holder);
             self.line(format!("const char* {holder} = {value};"));
@@ -1600,6 +1687,20 @@ impl<'a> Backend<'a> {
                             Ok(Some((
                                 format!("!{holder}.is_err"),
                                 Some(format!("hi_datetime {binding} = {holder}.value;")),
+                            )))
+                        }
+                        "hi_regex*" => {
+                            self.regexes.insert(binding.clone());
+                            Ok(Some((
+                                format!("!{holder}.is_err"),
+                                Some(format!("hi_regex *{binding} = {holder}.value;")),
+                            )))
+                        }
+                        "hi_json*" => {
+                            self.jsons.insert(binding.clone());
+                            Ok(Some((
+                                format!("!{holder}.is_err"),
+                                Some(format!("hi_json *{binding} = {holder}.value;")),
                             )))
                         }
                         _ => {
@@ -2014,7 +2115,7 @@ impl<'a> Backend<'a> {
                 for segment in segments {
                     match segment {
                         Segment::Text(text) => {
-                            let unescaped = unescape_henosis(&text);
+                            let unescaped = unescape_interpolation(&text);
                             if !unescaped.is_empty() {
                                 code.push_str(&format!(
                                     "hi_fmt_str({slot}, {});",
@@ -2044,12 +2145,7 @@ impl<'a> Backend<'a> {
                 code.push_str(&format!("{slot}; }})"));
                 return Ok(code);
             }
-            let unescaped = inner
-                .replace("\\n", "\n")
-                .replace("\\t", "\t")
-                .replace("\\\"", "\"")
-                .replace("\\\\", "\\");
-            return Ok(c_string(&unescaped));
+            return Ok(c_string(&unescape_interpolation(inner)));
         }
         if text == "true" || text == "false" {
             return Ok(if text == "true" { "1".into() } else { "0".into() });
@@ -2352,6 +2448,26 @@ impl<'a> Backend<'a> {
                     }
                 }
             }
+            if receiver_ty == "hi_regex*" {
+                let value = self.emit_expr(receiver)?;
+                let text = args
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "\"\"".to_string());
+                self.used_native = true;
+                let rendered = match method {
+                    "isMatch" => format!("hi_regex_is_match_text({value}, {text})"),
+                    "findAll" => format!("hi_regex_find_all_text({value}, {text})"),
+                    "replace" => format!(
+                        "hi_regex_replace_text({value}, {text}, {})",
+                        args.get(1).cloned().unwrap_or_else(|| "\"\"".to_string())
+                    ),
+                    other => {
+                        return Err(format!("C 后端暂不支持正则方法 {other}"))
+                    }
+                };
+                return Ok(rendered);
+            }
             if receiver_ty == "hi_datetime" {
                 return self.emit_datetime_method(&base, method, node);
             }
@@ -2552,7 +2668,7 @@ impl<'a> Backend<'a> {
                     for segment in split_interpolation(&body) {
                         match segment {
                             Segment::Text(text) => {
-                                let unescaped = unescape_henosis(&text);
+                                let unescaped = unescape_interpolation(&text);
                                 if !unescaped.is_empty() {
                                     code.push_str(&format!(
                                         "hi_print_str({}); ",
@@ -2672,6 +2788,9 @@ impl<'a> Backend<'a> {
             "hi_duration" => format!("hi_print_duration_fields({rendered})"),
             "hi_dt_result" => format!(
                 "hi_print_dt_result_fields({rendered}.is_err, {rendered}.value.unix_millis, {rendered}.value.offset_minutes, {rendered}.error)"
+            ),
+            "hi_json_result" => format!(
+                "hi_print_json_result_fields({rendered}.is_err, {rendered}.value, {rendered}.error)"
             ),
             _ => format!("{}({rendered})", self.printer_for(node)),
         }
@@ -2822,6 +2941,9 @@ impl<'a> Backend<'a> {
                 | "Time.parse"
                 | "Time.now"
                 | "Time.duration"
+                | "Regex.compile"
+                | "Json.parse"
+                | "Json.stringify"
         ) {
             return Ok(None);
         }
@@ -2997,6 +3119,42 @@ impl<'a> Backend<'a> {
                 self.used_time = true;
                 Ok(Some(format!("hi_time_now({offset})")))
             }
+            "Regex.compile" => {
+                let Some(expr) = first_expr else {
+                    return Err("Regex.compile 需要字符串实参".into());
+                };
+                if self.expr_ctype(expr) != "const char*" {
+                    return Err("Regex.compile 需要字符串实参".into());
+                }
+                let arg = self.emit_expr(expr)?;
+                self.used_native = true;
+                Ok(Some(format!("hi_regex_compile_text({arg})")))
+            }
+            "Json.parse" => {
+                let Some(expr) = first_expr else {
+                    return Err("Json.parse 需要字符串实参".into());
+                };
+                if self.expr_ctype(expr) != "const char*" {
+                    return Err("Json.parse 需要字符串实参".into());
+                }
+                let arg = self.emit_expr(expr)?;
+                self.used_native = true;
+                Ok(Some(format!("hi_json_parse_text({arg})")))
+            }
+            "Json.stringify" => {
+                let Some(expr) = first_expr else {
+                    return Err("Json.stringify 需要一个值".into());
+                };
+                // JSON 解析结果是动态值，C 里只有不透明句柄这一种表示
+                if self.expr_ctype(expr) != "hi_json*" {
+                    return Err(
+                        "C 后端的 Json.stringify 只支持 Json.parse 的产物（动态值没有静态类型）".into()
+                    );
+                }
+                let arg = self.emit_expr(expr)?;
+                self.used_native = true;
+                Ok(Some(format!("hi_json_stringify_text({arg})")))
+            }
             "Time.duration" => {
                 let Some(unit_expr) = first_expr else {
                     return Err("Time.duration 需要单位".into());
@@ -3091,12 +3249,30 @@ fn interpolated_body(node: &Node) -> Option<String> {
     )
 }
 
-fn unescape_henosis(text: &str) -> String {
-    text.replace("\\n", "\n")
-        .replace("\\t", "\t")
-        .replace("\\r", "\r")
-        .replace("\\\"", "\"")
-        .replace("\\\\", "\\")
+/// 还原 Henosis 字符串字面量里的反斜杠转义。
+///
+/// 与解释器 `Interp::interpolate` **逐字符一致**：`\n` 是换行、`\t` 是制表符，
+/// 其余 `\X` 一律还原成 `X`（包括插值转义 `\{` / `\}` 与 `\r`）。
+/// 之前的 replace 链把 `\r` 当成回车、却没处理 `\{`，与解释器漂移，
+/// 直接导致 16-regex-json 里的 JSON 文本带上了多余反斜杠。
+pub(crate) fn unescape_interpolation(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '\\' && index + 1 < chars.len() {
+            out.push(match chars[index + 1] {
+                'n' => '\n',
+                't' => '\t',
+                other => other,
+            });
+            index += 2;
+        } else {
+            out.push(chars[index]);
+            index += 1;
+        }
+    }
+    out
 }
 
 /// 把一段 Henosis 表达式文本解析成节点。
@@ -3192,6 +3368,18 @@ fn call_qualified(node: &Node) -> Option<String> {
 }
 
 /// 语句是否是后置 `when`：`stmt when cond`。
+/// 递归判断子树里是否有会产生原生句柄的调用（Regex.compile / Json.parse）。
+fn contains_native_alloc(node: &Node) -> bool {
+    if node.kind == NodeKind::Call {
+        if let Some(qualified) = call_qualified(node) {
+            if qualified == "Regex.compile" || qualified == "Json.parse" {
+                return true;
+            }
+        }
+    }
+    node.children.iter().any(contains_native_alloc)
+}
+
 fn is_postfix_when(node: &Node) -> bool {
     let Some(inner) = node.children.first() else {
         return false;

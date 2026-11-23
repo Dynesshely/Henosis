@@ -24,6 +24,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/time.rs");
     println!("cargo:rerun-if-changed=src/value.rs");
+    println!("cargo:rerun-if-changed=src/json.rs");
+    println!("cargo:rerun-if-changed=src/regexrt.rs");
     println!("cargo:rerun-if-changed=../henosis-rt/Cargo.toml");
     println!("cargo:rerun-if-changed=../henosis-rt/src/lib.rs");
     println!("cargo:rerun-if-env-changed=HENOSIS_RT_CHILD");

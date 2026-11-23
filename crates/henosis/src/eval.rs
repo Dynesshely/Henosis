@@ -209,7 +209,7 @@ pub struct Interp<'a> {
     records: HashMap<String, Vec<String>>,
     variants: std::collections::HashSet<String>,
     closures: Vec<ClosureDef>,
-    regexes: Vec<regex::Regex>,
+    regexes: Vec<crate::regexrt::Regex>,
     iters: Vec<crate::iter::Iter>,
     classes: HashMap<String, HashMap<String, Node>>,
     /// 类名 → [(字段名, 声明类型)]
@@ -2517,15 +2517,15 @@ impl<'a> Interp<'a> {
                     Some(Value::Str(s)) => s.clone(),
                     _ => return Err(self.err(start, "Regex.compile 需要字符串")),
                 };
-                match regex::Regex::new(&pattern) {
+                match crate::regexrt::compile(&pattern) {
                     Ok(re) => {
                         self.regexes.push(re);
                         Value::Ok(Box::new(Value::Regex(self.regexes.len() - 1)))
                     }
-                    Err(e) => Value::Err(Box::new(Value::Str(e.to_string()))),
+                    Err(e) => Value::Err(Box::new(Value::Str(e))),
                 }
             }
-            "Regex.escape" => Value::Str(regex::escape(&text_arg(&first))),
+            "Regex.escape" => Value::Str(crate::regexrt::escape(&text_arg(&first))),
             "Json.parse" => {
                 let text = match args.first() {
                     Some(Value::Str(s)) => s.clone(),
@@ -2571,7 +2571,7 @@ impl<'a> Interp<'a> {
         Ok(Some(value))
     }
 
-    fn regex_of(&self, index: usize) -> Option<&regex::Regex> {
+    fn regex_of(&self, index: usize) -> Option<&crate::regexrt::Regex> {
         self.regexes.get(index)
     }
 
@@ -3170,25 +3170,21 @@ impl<'a> Interp<'a> {
                 match name {
                     "isMatch" => Ok(Some(Value::Bool(re.is_match(&text)))),
                     "find" => Ok(Some(match re.find(&text) {
-                        Some(m) => Value::Str(m.as_str().to_string()),
+                        Some(m) => Value::Str(m),
                         None => Value::Null,
                     })),
                     "findAll" => Ok(Some(Value::list(
-                        re.find_iter(&text)
-                            .map(|m| Value::Str(m.as_str().to_string()))
-                            .collect(),
+                        re.find_all(&text).into_iter().map(Value::Str).collect(),
                     ))),
                     "replace" => {
                         let with = match args.get(1) {
                             Some(Value::Str(s)) => s.clone(),
                             _ => return Err(bad(self, "replace 需要替换文本")),
                         };
-                        Ok(Some(Value::Str(re.replace_all(&text, with.as_str()).to_string())))
+                        Ok(Some(Value::Str(re.replace_all(&text, &with))))
                     }
                     "split" => Ok(Some(Value::list(
-                        re.split(&text)
-                            .map(|s| Value::Str(s.to_string()))
-                            .collect(),
+                        re.split(&text).into_iter().map(Value::Str).collect(),
                     ))),
                     _ => Ok(None),
                 }

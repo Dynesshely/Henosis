@@ -59,8 +59,12 @@ fn compiled_output_matches_interpreter() {
         let exe_path = out_dir.join(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
         fs::write(&c_path, &code).unwrap();
 
-        // 用到 Time 的产物还需要链接内嵌的 henosis-rt；没有可用库时跳过该用例并说明原因。
-        let native = if code.contains("rt_time_") {
+        // 用到原生运行时（时间 / 正则 / JSON）的产物还需要链接内嵌的 henosis-rt；
+        // 没有可用库时跳过该用例并说明原因。
+        let native = if code.contains("rt_time_")
+            || code.contains("rt_regex_")
+            || code.contains("rt_json_")
+        {
             match henosis::rt::link_support(&compiler_name()) {
                 Ok(lib) => Some(lib),
                 Err(message) => {
@@ -98,7 +102,7 @@ fn compiled_output_matches_interpreter() {
 /// 覆盖率基线：后端能编译的用例数不得下降。
 #[test]
 fn cbackend_coverage_baseline() {
-    const BASELINE: usize = 25;
+    const BASELINE: usize = 27;
     let dir = runnable_dir();
     let mut supported = 0;
     for entry in fs::read_dir(&dir).expect("缺少 examples/runnable").flatten() {

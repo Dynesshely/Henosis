@@ -466,8 +466,9 @@ fn run_build(args: &[String]) -> ExitCode {
                 "cc".to_string()
             }
         });
-        // 用到 Time 时把内嵌的 henosis-rt 解到临时目录，链接后随 NativeLib 的 Drop 清理。
-        let native = match native_rt_for(&compiler, ir.contains("@rt_time_")) {
+        // 用到原生模块时把内嵌的 henosis-rt 解到临时目录，链接后随 NativeLib 的 Drop 清理。
+        let uses_native_module = ir_needs_native_module(&ir);
+        let native = match native_rt_for(&compiler, ir.contains("@rt_time_") || uses_native_module) {
             Ok(value) => value,
             Err(message) => {
                 eprintln!("{message}");
@@ -500,8 +501,15 @@ fn run_build(args: &[String]) -> ExitCode {
             .arg("-o")
             .arg(&exe_path)
             .arg(&object_path)
-            .arg(&runtime)
-            .arg("-lm");
+            .arg(&runtime);
+        // Regex / JSON 的适配层单独成文件：只在产物用到时才参与链接，
+        // 否则所有 LLVM 产物都会被它拖去链接 henosis-rt。
+        if uses_native_module {
+            link.arg(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cbackend_native.c"),
+            );
+        }
+        link.arg("-lm");
         if let Some(native) = &native {
             link.args(&native.args);
         }
@@ -556,7 +564,7 @@ fn run_build(args: &[String]) -> ExitCode {
             "cc".to_string()
         }
     });
-    let native = match native_rt_for(&compiler, c_code.contains("rt_time_")) {
+    let native = match native_rt_for(&compiler, c_code_needs_native(&c_code)) {
         Ok(value) => value,
         Err(message) => {
             eprintln!("{message}");
@@ -586,6 +594,16 @@ fn run_build(args: &[String]) -> ExitCode {
     }
     println!("已生成 {exe_path}（C 源码 {c_path}）");
     ExitCode::SUCCESS
+}
+
+/// C 产物是否引用了内嵌运行时（时间 / 正则 / JSON 的 ABI 符号）。
+fn c_code_needs_native(code: &str) -> bool {
+    code.contains("rt_time_") || code.contains("rt_regex_") || code.contains("rt_json_")
+}
+
+/// LLVM 产物是否调用了 native 适配层（其定义在 cbackend_native.c 里）。
+fn ir_needs_native_module(ir: &str) -> bool {
+    ir.contains("@hi_regex_") || ir.contains("@hi_json_") || ir.contains("@hi_native_")
 }
 
 /// 用到原生时间库时准备内嵌静态库；ABI 不匹配或没有内嵌库时返回明确错误。
