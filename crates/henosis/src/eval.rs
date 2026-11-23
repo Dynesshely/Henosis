@@ -417,6 +417,16 @@ pub fn run(src: &str) -> R<String> {
             message: format!("语法错误: {}", diag.message),
         });
     }
+    // 解析不出来的语句在运行期会被静默跳过——宁可拒绝执行，也不装作跑过了
+    if let Some((line, text)) = crate::parser::first_opaque(src, &parsed) {
+        return Err(RuntimeError {
+            line,
+            message: format!(
+                "这里还不支持的语法，整条语句会被静默跳过，因此拒绝执行：{}",
+                text.trim()
+            ),
+        });
+    }
     let mut interp = Interp::new(src, &parsed);
     interp.prepare(&parsed.root);
     for item in &parsed.root.children {
@@ -1678,6 +1688,10 @@ fn node_span(node: &Node) -> usize {
                 Some(b) => Ok(Value::Bool(!b)),
                 None => Err(self.err(node.start, "not 需要布尔值")),
             },
+            "~" | "bitnot" => match value {
+                Value::Int(i) => Ok(Value::Int(!i)),
+                _ => Err(self.err(node.start, "bitnot 需要整数")),
+            },
             "assert" => {
                 if value.truthy() == Some(true) {
                     Ok(value)
@@ -1713,6 +1727,49 @@ fn node_span(node: &Node) -> usize {
                 }
                 let rhs = self.eval(&node.children[1])?;
                 return Ok(Value::Bool(rhs.truthy().unwrap_or(false)));
+            }
+            // 异或：不求值顺序有副作用问题，但不短路
+            "xor" => {
+                let lhs = self.eval(&node.children[0])?;
+                let rhs = self.eval(&node.children[1])?;
+                let (Some(a), Some(b)) = (lhs.truthy(), rhs.truthy()) else {
+                    return Err(self.err(node.start, "xor 需要布尔操作数"));
+                };
+                return Ok(Value::Bool(a != b));
+            }
+            // 位运算：只接受整数
+            "|" | "bitor" | "^" | "bitxor" | "&" | "bitand" | "<<" | "bitshl" | ">>" | "bitshr"
+            | "mod" => {
+                let lhs = self.eval(&node.children[0])?;
+                let rhs = self.eval(&node.children[1])?;
+                let (Value::Int(a), Value::Int(b)) = (&lhs, &rhs) else {
+                    return Err(self.err(node.start, format!("{op} 需要整数操作数")));
+                };
+                let (a, b) = (*a, *b);
+                let value = match op.as_str() {
+                    "|" | "bitor" => a | b,
+                    "^" | "bitxor" => a ^ b,
+                    "&" | "bitand" => a & b,
+                    "<<" | "bitshl" => {
+                        if !(0..128).contains(&b) {
+                            return Err(self.err(node.start, "移位次数必须在 0..128"));
+                        }
+                        a << b
+                    }
+                    ">>" | "bitshr" => {
+                        if !(0..128).contains(&b) {
+                            return Err(self.err(node.start, "移位次数必须在 0..128"));
+                        }
+                        a >> b
+                    }
+                    _ => {
+                        if b == 0 {
+                            return Err(self.err(node.start, "mod 的除数为 0"));
+                        }
+                        a % b
+                    }
+                };
+                return Ok(Value::Int(value));
             }
             "when" => {
                 // 后置 when：`stmt when cond` 是单语句 if 的糖
@@ -3612,6 +3669,47 @@ mod tests {
     fn macro_expansion_is_depth_limited() {
         let err = run("macro loop() {\n    $$loop()$$\n}\nprint($$loop()$$)\n").unwrap_err();
         assert!(err.message.contains("宏展开超过"), "{}", err.message);
+    }
+
+
+    #[test]
+    fn when_guard_skips_the_whole_statement() {
+        // when 是单句 if 的语法糖：条件为假时整条语句不执行，
+        // 而不是把右值变成 Unit 再赋值（见 0028）
+        assert_eq!(out("var x = 5\nx = 9 when false\nprint(x)\n"), "5\n");
+        let src = "var a = [ ... 3 ]\na[0] = 9 when false\nprint(a)\n";
+        assert_eq!(out(src), "[0, 0, 0]\n");
+    }
+
+    #[test]
+    fn break_and_continue_respect_their_guard() {
+        let src = "for i in 0..5 {\n    print(i)\n    break when i == 2\n}\n";
+        assert_eq!(out(src), "0\n1\n2\n");
+        let src = "for i in 0..5 {\n    continue when i % 2 == 1\n    print(i)\n}\n";
+        assert_eq!(out(src), "0\n2\n4\n");
+    }
+
+    #[test]
+    fn then_sequences_statements_in_one_scope() {
+        assert_eq!(out("print(1) then print(2)\n"), "1\n2\n");
+        // 整条链是一个隐式块：n 出块即失效
+        let err = run("var n = 1 then while n < 3 {\n    n += 1\n}\nprint(n)\n");
+        assert!(err.is_err(), "n 不该泄漏到块外");
+    }
+
+    #[test]
+    fn bitwise_binds_tighter_than_comparison() {
+        // a & b == c 读作 (a & b) == c —— 有意避开 C 的那个坑
+        assert_eq!(out("print(6 & 3 == 2)\n"), "true\n");
+        assert_eq!(out("print(1 + 2 & 6)\n"), "2\n");
+        assert_eq!(out("print(7 mod 3)  then print(1 << 4)\n"), "1\n16\n");
+    }
+
+    #[test]
+    fn opaque_statements_are_refused() {
+        // 解析不出来的语句在运行期会被静默跳过，所以宁可拒绝执行
+        let err = run("print(1 @ 2)\n").unwrap_err();
+        assert!(err.message.contains("不支持的语法"), "{}", err.message);
     }
 
 }

@@ -66,6 +66,38 @@ pub struct Stats {
     pub type_fallback: usize,
 }
 
+
+/// 找出第一个「解析不出来、退化成不透明区间」的语句位置。
+///
+/// 这类节点在运行期**什么都不做**，静默跳过——所以 `run` / `build` 要拒绝执行，
+/// 而不是让用户以为程序跑过了。
+pub fn first_opaque(src: &str, result: &ParseResult) -> Option<(usize, String)> {
+    fn walk(node: &Node) -> Option<usize> {
+        // 表达式语句：没有子节点、也没有关键字文本，说明是兜底产物
+        if node.kind == NodeKind::ExprStmt && node.children.is_empty() && node.text.is_none() {
+            return Some(node.start);
+        }
+        // 声明：连名字都没有，说明整行没解析出来
+        if node.kind == NodeKind::Decl && node.children.is_empty() && node.text.is_none() {
+            return Some(node.start);
+        }
+        for child in &node.children {
+            if let Some(found) = walk(child) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let token = walk(&result.root)?;
+    let byte = result.tokens.get(token).map(|t| t.start).unwrap_or(0);
+    let line = src[..byte.min(src.len())].matches('\n').count() + 1;
+    let text = result
+        .tokens
+        .get(token)
+        .map(|t| &src[t.start.min(src.len())..t.end.min(src.len())])
+        .unwrap_or("");
+    Some((line, text.to_string()))
+}
 #[derive(Debug)]
 pub struct ParseResult {
     pub root: Node,
@@ -219,7 +251,24 @@ impl<'a> Parser<'a> {
         }
         let out = self.parse_stmt_inner();
         self.leave_depth();
-        out
+        let first = out?;
+        // `A then B`：语句序列器，整条链构成一个隐式块（见 0028）
+        if !self.at_word("then") {
+            return Some(first);
+        }
+        let start = first.start;
+        let mut children = vec![first];
+        while self.at_word("then") {
+            self.pos += 1;
+            self.skip_newlines();
+            let Some(next) = self.parse_stmt_inner() else {
+                break;
+            };
+            children.push(next);
+        }
+        let mut node = self.node(NodeKind::Block, start);
+        node.children = children;
+        Some(node)
     }
 
     fn parse_stmt_inner(&mut self) -> Option<Node> {
@@ -240,10 +289,11 @@ impl<'a> Parser<'a> {
         if first == "type" { return Some(self.parse_type_alias(start)); }
         if matches!(first, "let" | "var" | "const") { return Some(self.parse_decl(start)); }
         if first == "break" || first == "continue" {
-            self.consume_line();
+            self.pos += 1;
             let mut node = self.node(NodeKind::ExprStmt, start);
             node.text = Some(first.to_string());
-            return Some(node);
+            // 后面可能跟 `when cond`，所以不能直接跳到行尾
+            return self.wrap_when(node);
         }
         if first == "with" { return Some(self.parse_with(start)); }
         if first == "expect" { return Some(self.parse_expect(start)); }
@@ -260,10 +310,10 @@ impl<'a> Parser<'a> {
         let save_pos = self.pos;
         let save_diags = self.diags.len();
         if let Some(expr) = self.try_parse_expr() {
-            if self.at_stmt_end() {
+            if self.at_stmt_end() || self.at_word("when") || self.at_word("then") {
                 let mut node = self.node(NodeKind::ExprStmt, start);
                 node.children = vec![expr];
-                return Some(node);
+                return self.wrap_when(node);
             }
         }
         self.pos = save_pos;
@@ -273,6 +323,36 @@ impl<'a> Parser<'a> {
         Some(self.node(NodeKind::ExprStmt, start))
     }
 
+    /// `stmt when cond` 是单句 `if` 的语法糖（见 0028）：
+    /// 一律翻译成 `if cond then stmt`，不再允许 `when` 出现在表达式里。
+    fn wrap_when(&mut self, stmt: Node) -> Option<Node> {
+        if !self.at_word("when") {
+            return Some(stmt);
+        }
+        let start = stmt.start;
+        if stmt.kind == NodeKind::Decl {
+            let at = self.tokens.get(start).map(|t| t.start).unwrap_or(0);
+            self.diags.push(Diag {
+                start: at,
+                end: at,
+                message: "when 不能用在声明上（名字的作用域会跟着 if 跑），请改写为 if".into(),
+            });
+            return Some(stmt);
+        }
+        self.pos += 1;
+        let cond = self.try_parse_expr()?;
+        if self.at_word("when") {
+            let at = self.tokens.get(self.pos).map(|t| t.start).unwrap_or(0);
+            self.diags.push(Diag {
+                start: at,
+                end: at,
+                message: "when 不能连续使用，嵌套条件请写成嵌套 if".into(),
+            });
+        }
+        let mut node = self.node(NodeKind::If, start);
+        node.children = vec![cond, stmt];
+        Some(node)
+    }
     fn parse_decl(&mut self, start: usize) -> Node {
         self.pos += 1;
         let mut children = Vec::new();
@@ -1587,18 +1667,24 @@ impl<'a> Parser<'a> {
             | (TokenKind::Punct, "*=")
             | (TokenKind::Punct, "/=")
             | (TokenKind::Punct, "%=") => hit(0, 0, true, 1),
-            (TokenKind::Ident, "when") => hit(0, 0, false, 1),
             (TokenKind::Punct, "|>") => hit(1, 1, false, 1),
-            (TokenKind::Punct, "??") => hit(4, 4, true, 1),
-            (TokenKind::Punct, "==") | (TokenKind::Punct, "!=") | (TokenKind::Punct, "<")
-            | (TokenKind::Punct, "<=") | (TokenKind::Punct, ">") | (TokenKind::Punct, ">=") => hit(5, 5, false, 1),
-            (TokenKind::Punct, "..") | (TokenKind::Punct, "...") => hit(6, 6, false, 1),
-            (TokenKind::Punct, "+") | (TokenKind::Punct, "-") => hit(7, 7, false, 1),
-            (TokenKind::Punct, "*") | (TokenKind::Punct, "/") | (TokenKind::Punct, "%") => hit(8, 8, false, 1),
-            (TokenKind::Punct, "**") => hit(9, 9, true, 1),
             (TokenKind::Ident, "or") => hit(2, 2, false, 1),
-            (TokenKind::Ident, "and") => hit(3, 3, false, 1),
-            (TokenKind::Ident, "mod") => hit(8, 8, false, 1),
+            (TokenKind::Ident, "xor") => hit(3, 3, false, 1),
+            (TokenKind::Ident, "and") => hit(4, 4, false, 1),
+            (TokenKind::Punct, "??") => hit(5, 5, true, 1),
+            (TokenKind::Punct, "==") | (TokenKind::Punct, "!=") | (TokenKind::Punct, "<")
+            | (TokenKind::Punct, "<=") | (TokenKind::Punct, ">") | (TokenKind::Punct, ">=") => hit(6, 6, false, 1),
+            (TokenKind::Punct, "..") | (TokenKind::Punct, "...") => hit(7, 7, false, 1),
+            // 位运算比比较更紧：a & b == c 读作 (a & b) == c，避开 C 的那个坑
+            (TokenKind::Punct, "|") | (TokenKind::Ident, "bitor") => hit(8, 8, false, 1),
+            (TokenKind::Punct, "^") | (TokenKind::Ident, "bitxor") => hit(9, 9, false, 1),
+            (TokenKind::Punct, "&") | (TokenKind::Ident, "bitand") => hit(10, 10, false, 1),
+            (TokenKind::Punct, "<<") | (TokenKind::Ident, "bitshl") => hit(11, 11, false, 1),
+            (TokenKind::Punct, ">>") | (TokenKind::Ident, "bitshr") => hit(11, 11, false, 1),
+            (TokenKind::Punct, "+") | (TokenKind::Punct, "-") => hit(12, 12, false, 1),
+            (TokenKind::Punct, "*") | (TokenKind::Punct, "/") | (TokenKind::Punct, "%")
+            | (TokenKind::Ident, "mod") => hit(13, 13, false, 1),
+            (TokenKind::Punct, "**") => hit(14, 14, true, 1),
             (TokenKind::Ident, "is") => {
                 if self.text_at(self.pos + 1) == "not" {
                     Some(("is not".into(), 5, 5, false, 2))
@@ -1621,7 +1707,9 @@ impl<'a> Parser<'a> {
             let end = operand.end;
             return Some(Node { kind: NodeKind::Unary, start, end, text: Some(op), children: vec![operand] });
         }
-        if self.at_punct("-") || self.at_punct("!") || self.at_word("not") {
+        if self.at_punct("-") || self.at_punct("!") || self.at_punct("~") || self.at_word("not")
+            || self.at_word("bitnot")
+        {
             let op = self.text().to_string();
             self.pos += 1;
             // `!!!!…x` 也是一条无界递归：这里才计一层。
