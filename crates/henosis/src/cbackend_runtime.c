@@ -26,6 +26,9 @@ void hi_init(void) {
 typedef long long hi_int;
 typedef double hi_float;
 
+/* 标记运行时类型已定义：cbackend_native.c 内嵌进同一翻译单元时跳过重复 typedef。 */
+#define HI_RUNTIME_TYPES 1
+
 void hi_print_int(hi_int v) { printf("%lld", v); }
 
 /* 与解释器（Rust 的 {} 对 f64）保持一致：最短可往返表示。

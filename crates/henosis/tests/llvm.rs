@@ -76,8 +76,12 @@ fn llvm_output_matches_interpreter() {
             mismatched.push(format!("{stem}: clang 编译 IR 失败\n{}", String::from_utf8_lossy(&object.stderr)));
             continue;
         }
-        // 用到 Time 的产物还需要链接内嵌的 henosis-rt；没有可用库时跳过该用例并说明原因。
-        let native = if ir.contains("@rt_time_") {
+        // 用到原生运行时（时间 / 正则 / JSON）的产物还需要链接内嵌的 henosis-rt；
+        // Regex / JSON 的适配层是独立的 C 文件，用到时才参与链接。
+        let uses_native_module = ir.contains("@hi_regex_")
+            || ir.contains("@hi_json_")
+            || ir.contains("@hi_native_");
+        let native = if ir.contains("@rt_time_") || uses_native_module {
             match henosis::rt::link_support(&compiler_name()) {
                 Ok(lib) => Some(lib),
                 Err(message) => {
@@ -93,8 +97,13 @@ fn llvm_output_matches_interpreter() {
             .arg("-o")
             .arg(&exe_path)
             .arg(&obj_path)
-            .arg(runtime_path())
-            .arg("-lm");
+            .arg(runtime_path());
+        if uses_native_module {
+            link.arg(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cbackend_native.c"),
+            );
+        }
+        link.arg("-lm");
         if let Some(native) = &native {
             link.args(&native.args);
         }
@@ -118,7 +127,7 @@ fn llvm_output_matches_interpreter() {
 /// 覆盖率基线：LLVM 后端能编译的用例数不得下降。
 #[test]
 fn llvm_coverage_baseline() {
-    const BASELINE: usize = 25;
+    const BASELINE: usize = 27;
     let dir = runnable_dir();
     let mut supported = 0;
     for entry in fs::read_dir(&dir).expect("缺少 examples/runnable").flatten() {
