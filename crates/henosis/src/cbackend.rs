@@ -1030,6 +1030,9 @@ impl<'a> Backend<'a> {
                             "hi_int".to_string()
                         };
                     }
+                    if left == "hi_opt_str" {
+                        return "const char*".to_string();
+                    }
                     return left;
                 }
                 if text == "+" {
@@ -1110,6 +1113,25 @@ impl<'a> Backend<'a> {
                     match qualified.as_str() {
                         "Integer.parse" => return "hi_result".to_string(),
                         "Integer.tryParse" => return "hi_opt_int".to_string(),
+                        "Fs.read" => return "hi_str_result".to_string(),
+                        "Fs.list" => return "hi_slist_result".to_string(),
+                        "Fs.exists" | "Fs.isFile" | "Fs.isDirectory" => {
+                            return "int".to_string()
+                        }
+                        "Fs.mkdir" | "Fs.write" | "Fs.append" | "Fs.remove" => {
+                            return "hi_result".to_string()
+                        }
+                        "Fs.join" | "Fs.basename" | "Fs.dirname" | "Fs.extension"
+                        | "Fs.currentDirectory" => return "const char*".to_string(),
+                        "Process.platform" | "Process.architecture" => {
+                            return "const char*".to_string()
+                        }
+                        "Process.get" => return "hi_opt_str".to_string(),
+                        "Log.setLevel" => return "hi_result".to_string(),
+                        "Log.level" => return "const char*".to_string(),
+                        "Log.debug" | "Log.info" | "Log.warn" | "Log.error" => {
+                            return "hi_int".to_string()
+                        }
                         "Math.abs" => {
                             let arg = node
                                 .children
@@ -1293,8 +1315,13 @@ impl<'a> Backend<'a> {
         let value = self.emit_expr(subject)?;
         let holder = self.fresh();
         let subject_ty = self.expr_ctype(subject);
+        let ok_payload = result_payload_ctype(&self.fn_returns, subject);
         if subject_ty == "hi_result" {
             self.line(format!("hi_result {holder} = {value};"));
+        } else if subject_ty == "hi_str_result" {
+            self.line(format!("hi_str_result {holder} = {value};"));
+        } else if subject_ty == "hi_slist_result" {
+            self.line(format!("hi_slist_result {holder} = {value};"));
         } else if subject_ty == "const char*" {
             self.declare_string(&holder);
             self.line(format!("const char* {holder} = {value};"));
@@ -1316,7 +1343,7 @@ impl<'a> Backend<'a> {
                 continue;
             }
             let pattern = &arm.children[0];
-            let test = self.pattern_test(pattern, &holder)?;
+            let test = self.pattern_test(pattern, &holder, &ok_payload)?;
             let mut binding_decl = None;
             match test {
                 Some((condition, declaration)) => {
@@ -1351,7 +1378,12 @@ impl<'a> Backend<'a> {
     }
 
     /// 分支模式 → C 条件；返回 None 表示通配符。
-    fn pattern_test(&mut self, pattern: &Node, holder: &str) -> Result<Option<(String, Option<String>)>, String> {
+    fn pattern_test(
+        &mut self,
+        pattern: &Node,
+        holder: &str,
+        ok_payload: &str,
+    ) -> Result<Option<(String, Option<String>)>, String> {
         match pattern.kind {
             NodeKind::Wildcard => Ok(None),
             NodeKind::Call => {
@@ -1372,13 +1404,29 @@ impl<'a> Backend<'a> {
                 let binding = payload.text.clone().unwrap_or_default();
                 // 载荷类型：Ok 取 value，Err 取 error
                 match callee.as_str() {
-                    "Ok" => {
-                        self.declare_int(&binding);
-                        Ok(Some((
-                            format!("!{holder}.is_err"),
-                            Some(format!("hi_int {binding} = {holder}.value;")),
-                        )))
-                    }
+                    "Ok" => match ok_payload {
+                        "const char*" => {
+                            self.declare_string(&binding);
+                            Ok(Some((
+                                format!("!{holder}.is_err"),
+                                Some(format!("const char* {binding} = {holder}.value;")),
+                            )))
+                        }
+                        "hi_slist" => {
+                            self.str_lists.insert(binding.clone());
+                            Ok(Some((
+                                format!("!{holder}.is_err"),
+                                Some(format!("hi_slist {binding} = {holder}.value;")),
+                            )))
+                        }
+                        _ => {
+                            self.declare_int(&binding);
+                            Ok(Some((
+                                format!("!{holder}.is_err"),
+                                Some(format!("hi_int {binding} = {holder}.value;")),
+                            )))
+                        }
+                    },
                     "Err" => {
                         self.declare_string(&binding);
                         Ok(Some((
@@ -1390,7 +1438,7 @@ impl<'a> Backend<'a> {
                 }
             }
             NodeKind::Pattern => match pattern.children.first() {
-                Some(inner) => self.pattern_test(inner, holder),
+                Some(inner) => self.pattern_test(inner, holder, ok_payload),
                 None => Ok(None),
             },
             NodeKind::Name => {
@@ -1899,6 +1947,15 @@ impl<'a> Backend<'a> {
                         }
                     }
                 }
+            }
+            // Process.get(...) ?? d：变量不存在（null）时取右值
+            if self.expr_ctype(left_node) == "hi_opt_str" {
+                let option = self.emit_expr(left_node)?;
+                let fallback = self.emit_expr(right_node)?;
+                let holder = self.fresh();
+                return Ok(format!(
+                    "({{ hi_opt_str {holder} = {option}; {holder}.has ? {holder}.value : (const char*)({fallback}); }})"
+                ));
             }
             // Integer.tryParse(...) ?? d：失败（null）时取右值
             if self.expr_ctype(left_node) == "hi_opt_int" {
@@ -2432,6 +2489,9 @@ impl<'a> Backend<'a> {
             "hi_map" => "hi_print_map",
             "hi_result" => "hi_print_result",
             "hi_opt_int" => "hi_print_opt_int",
+            "hi_opt_str" => "hi_print_opt_str",
+            "hi_str_result" => "hi_print_str_result",
+            "hi_slist_result" => "hi_print_slist_result",
             _ => "hi_print_int",
         }
         .to_string()
@@ -2451,6 +2511,29 @@ impl<'a> Backend<'a> {
                 | "Math.round"
                 | "Math.max"
                 | "Math.min"
+                | "Fs.read"
+                | "Fs.write"
+                | "Fs.append"
+                | "Fs.exists"
+                | "Fs.isFile"
+                | "Fs.isDirectory"
+                | "Fs.remove"
+                | "Fs.list"
+                | "Fs.mkdir"
+                | "Fs.join"
+                | "Fs.basename"
+                | "Fs.dirname"
+                | "Fs.extension"
+                | "Fs.currentDirectory"
+                | "Process.get"
+                | "Process.platform"
+                | "Process.architecture"
+                | "Log.setLevel"
+                | "Log.level"
+                | "Log.debug"
+                | "Log.info"
+                | "Log.warn"
+                | "Log.error"
         ) {
             return Ok(None);
         }
@@ -2531,8 +2614,130 @@ impl<'a> Backend<'a> {
                 code.push_str(&format!("{acc}; }})"));
                 Ok(Some(code))
             }
+            "Fs.read" => {
+                let Some(expr) = first_expr else {
+                    return Err("Fs.read 需要路径字符串".into());
+                };
+                let arg = self.emit_expr(expr)?;
+                Ok(Some(format!("hi_fs_read({arg})")))
+            }
+            "Fs.write" | "Fs.append" => {
+                let (Some(path), Some(text)) = (first_expr, params.get(1).and_then(|p| p.children.first())) else {
+                    return Err(format!("{qualified} 需要路径与文本"));
+                };
+                let path = self.emit_expr(path)?;
+                let text = self.emit_expr(text)?;
+                let call = if qualified == "Fs.write" {
+                    "hi_fs_write"
+                } else {
+                    "hi_fs_append"
+                };
+                Ok(Some(format!("{call}({path}, {text})")))
+            }
+            "Fs.exists" | "Fs.isFile" | "Fs.isDirectory" | "Fs.remove" | "Fs.mkdir"
+            | "Fs.basename" | "Fs.dirname" | "Fs.extension" => {
+                let Some(expr) = first_expr else {
+                    return Err(format!("{qualified} 需要路径"));
+                };
+                let arg = self.emit_expr(expr)?;
+                let call = match qualified {
+                    "Fs.exists" => "hi_fs_exists",
+                    "Fs.isFile" => "hi_fs_is_file",
+                    "Fs.isDirectory" => "hi_fs_is_directory",
+                    "Fs.remove" => "hi_fs_remove",
+                    "Fs.mkdir" => "hi_fs_mkdir",
+                    "Fs.basename" => "hi_fs_basename",
+                    "Fs.dirname" => "hi_fs_dirname",
+                    _ => "hi_fs_extension",
+                };
+                Ok(Some(format!("{call}({arg})")))
+            }
+            "Fs.list" => {
+                let Some(expr) = first_expr else {
+                    return Err("Fs.list 需要路径".into());
+                };
+                let arg = self.emit_expr(expr)?;
+                Ok(Some(format!("hi_fs_list({arg})")))
+            }
+            "Fs.join" => {
+                let (Some(a), Some(b)) = (first_expr, params.get(1).and_then(|p| p.children.first())) else {
+                    return Err("Fs.join 需要两个字符串".into());
+                };
+                let a = self.emit_expr(a)?;
+                let b = self.emit_expr(b)?;
+                Ok(Some(format!("hi_fs_join({a}, {b})")))
+            }
+            "Fs.currentDirectory" => Ok(Some("hi_fs_current_directory()".to_string())),
+            "Process.get" => {
+                let Some(expr) = first_expr else {
+                    return Err("Process.get 需要变量名".into());
+                };
+                let arg = self.emit_expr(expr)?;
+                Ok(Some(format!("hi_env_get({arg})")))
+            }
+            "Process.platform" => Ok(Some("hi_platform()".to_string())),
+            "Process.architecture" => Ok(Some(format!("\"{}\"", std::env::consts::ARCH))),
+            "Log.level" => Ok(Some("hi_log_level()".to_string())),
+            "Log.setLevel" => {
+                let Some(expr) = first_expr else {
+                    return Err("Log.setLevel 需要级别名".into());
+                };
+                let arg = self.emit_expr(expr)?;
+                Ok(Some(format!("hi_log_set_level({arg})")))
+            }
+            "Log.debug" | "Log.info" | "Log.warn" | "Log.error" => {
+                let level = qualified.trim_start_matches("Log.");
+                let rendered = self.emit_log_write(level, node)?;
+                Ok(Some(rendered))
+            }
             _ => Ok(None),
         }
+    }
+
+    /// Log.<level>(message[, fields])：字段表按 " key=value" 渲染到标准错误。
+    fn emit_log_write(&mut self, level: &str, node: &Node) -> Result<String, String> {
+        let params: Vec<&Node> = node
+            .children
+            .iter()
+            .skip(1)
+            .filter(|c| c.kind == NodeKind::Param)
+            .collect();
+        let message = match params.first().and_then(|p| p.children.first()) {
+            Some(expr) => self.emit_expr(expr)?,
+            None => "\"\"".to_string(),
+        };
+        let fields = params.get(1).and_then(|p| p.children.first());
+        if let Some(fields) = fields {
+            if fields.kind == NodeKind::Map {
+                let mut keys = Vec::new();
+                let mut values = Vec::new();
+                for entry in &fields.children {
+                    if entry.kind != NodeKind::Binary || entry.children.len() < 2 {
+                        continue;
+                    }
+                    keys.push(self.emit_expr(&entry.children[0])?);
+                    let value_node = &entry.children[1];
+                    let ty = self.expr_ctype(value_node);
+                    let value = self.emit_expr(value_node)?;
+                    values.push(match ty.as_str() {
+                        "const char*" => value,
+                        "hi_float" => format!("hi_text_float({value})"),
+                        _ => format!("hi_text_int({value})"),
+                    });
+                }
+                if !keys.is_empty() {
+                    let count = keys.len();
+                    let key_arr = format!("hi_logk_{}", self.arrays.len());
+                    self.arrays.push((key_arr.clone(), keys));
+                    let val_arr = format!("hi_logv_{}", self.arrays.len());
+                    self.arrays.push((val_arr.clone(), values));
+                    return Ok(format!(
+                        "hi_log_write(\"{level}\", {message}, {count}, {key_arr}, {val_arr})"
+                    ));
+                }
+            }
+        }
+        Ok(format!("hi_log_write(\"{level}\", {message}, 0, 0, 0)"))
     }
 }
 
@@ -2615,6 +2820,21 @@ fn split_interpolation(body: &str) -> Vec<Segment> {
         out.push(Segment::Text(current));
     }
     out
+}
+
+/// switch 的 Ok 载荷类型：Result 在 C 侧分为整数/字符串/字符串列表三种结构体。
+fn result_payload_ctype(
+    _fn_returns: &std::collections::HashMap<String, String>,
+    subject: &Node,
+) -> String {
+    if let Some(qualified) = call_qualified(subject) {
+        return match qualified.as_str() {
+            "Fs.read" => "const char*".to_string(),
+            "Fs.list" => "hi_slist".to_string(),
+            _ => "hi_int".to_string(),
+        };
+    }
+    "hi_int".to_string()
 }
 
 /// 若 node 是 `Type.member(...)` 调用，返回 "Type.member"。
