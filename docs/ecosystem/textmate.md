@@ -15,7 +15,7 @@
 
 ## 2. scope 设计表
 
-共 **41** 个 scope。示例列括号里是文件号（`02` 即 `examples/basic/02-arithmetic.henosis`；`demos/`、`01-web-api`、`03-little-game` 前缀已在编号里）。
+共 **45** 个 scope。示例列括号里是文件号（`02` 即 `examples/basic/02-arithmetic.henosis`；`demos/`、`01-web-api`、`03-little-game` 前缀已在编号里）。
 
 | 类别 | TextMate scope | 真实示例 | 注意 |
 |---|---|---|---|
@@ -35,7 +35,7 @@
 | 数字 | `constant.numeric.henosis`、`constant.numeric.hex.henosis`、`keyword.other.unit.henosis` | `1_000_000`、`1.5`、`1e-5`、`2_147_483_647`（02/13）、`0xFFFF_FFFF`、`32b`（13） | 后缀用捕获组单独染色；`1...9` 不能吃成小数 |
 | 字符串 | `string.quoted.double.henosis`、`string.quoted.triple.henosis` | `"hello, {name}!"`、`"brace: \{ not interpolation }"`（04）、`"""` 块（04） | 单引号不是定界符；`"""` 规则排在 `"` 之前 |
 | 插值与转义 | `meta.interpolation.henosis`、`constant.character.escape.henosis` | `"{x} x {y} = {x * y}"`（demos/01）、`\{`（04）、`"\t"`（demos/01） | 转义规则必须排在插值之前 |
-| 反引号 | `string.unquoted.backtick.henosis` | `` `1,000,000` ``（02）、`` `type` ``（14） | 内部只能是标识符或数字形态，整体一个 token |
+| 反引号 | `string.unquoted.backtick.henosis`、`constant.numeric.henosis` | `` `1,000,000` ``（02）、`` `type` ``（14） | 反引号内是数字时整段 `constant.numeric`（定界符仍是 `string.unquoted.backtick`），非数字仍是逃逸标识符 |
 | 注释 | `comment.line.double-slash.henosis`、`punctuation.definition.comment.henosis`、`keyword.other.header-tag.henosis`、`comment.block.henosis` | `// intent: ...`（全部示例）、`// shows:`/`// open:`/`// compare:`；块注释无示例 | `/* */` 词法器支持（lexer.rs:106），corpus 未使用 |
 | 运算符 | `keyword.operator.henosis`、`keyword.operator.null-coalescing.henosis`、`keyword.operator.null-conditional.henosis` | `\|>`（08）、`=>`（06）、`->`（06）、`**`（02）、`...`/`..`（03）、`+=`（03）、`port ?? 8080`、`config.host?.to(.upper)`（09） | `...` 排在 `..` 前；`??`/`?.` 排在通用运算符前 |
 | 前导点隐式成员 | `variable.other.enummember.henosis` | `.inGrapheme`（04）、`.to(.upper)`（04）、`.to(.list)`（05） | 只在 `(`/`,`/`:` 之后成立 |
@@ -58,7 +58,7 @@
   "fileTypes": ["henosis"],
   "patterns": [
     {"include":"#comment"}, {"include":"#string"}, {"include":"#backtick"}, {"include":"#namespace"},
-    {"include":"#marker"}, {"include":"#number"}, {"include":"#function-name"}, {"include":"#keyword-pair"},
+    {"include":"#marker"}, {"include":"#macro-call"}, {"include":"#number"}, {"include":"#function-name"}, {"include":"#keyword-pair"},
     {"include":"#keyword"}, {"include":"#builtin-type"}, {"include":"#type-name"}, {"include":"#member"},
     {"include":"#decorator"}, {"include":"#language-var"}, {"include":"#operator"}, {"include":"#ident"}
   ],
@@ -72,7 +72,8 @@
     ] },
     "escape": { "patterns": [{"name":"constant.character.escape.henosis","match":"\\\\(?:[{}\"ntr]|\\\\)"}] },
     "interpolation": {"name":"meta.interpolation.henosis","begin":"\\{","end":"\\}","patterns":[{"include":"#number"},{"include":"#keyword"},{"include":"#operator"},{"include":"#ident"}]},
-    "backtick": {"name":"string.unquoted.backtick.henosis","begin":"`","end":"`","patterns":[{"name":"constant.character.escape.henosis","match":"\\\\."}]},
+    "backtick": {"patterns":[{"match":"`(0[xX][0-9a-fA-F_]+|\\d[\\d,_]*(?:\\.[0-9][\\d_]*)?(?:[eE][+-]?\\d+)?)`","captures":{"0":{"name":"string.unquoted.backtick.henosis"},"1":{"name":"constant.numeric.henosis"}}},{"name":"string.unquoted.backtick.henosis","begin":"`","end":"`","patterns":[{"name":"constant.character.escape.henosis","match":"\\\\."}]}]},
+    "macro-call": {"name":"meta.macro-call.henosis","begin":"\\$\\$","end":"\\$\\$","beginCaptures":{"0":{"name":"punctuation.definition.macro.begin.henosis"}},"endCaptures":{"0":{"name":"punctuation.definition.macro.end.henosis"}},"patterns":[{"match":"([A-Za-z_][\\w-]*)(?=\\s*\\()","captures":{"1":{"name":"entity.name.function.macro.henosis"}}},{"include":"#ident"}]},
     "namespace": { "patterns": [
       {"name":"entity.name.namespace.henosis","match":"@[A-Za-z][\\w-]*(?:/[\\w-]+)+"}, {"name":"storage.modifier.annotation.henosis","match":"@[A-Za-z][\\w-]*"}
     ] },
@@ -173,4 +174,4 @@
 describe 里有而 grammar 里没有 → 失败（扩展落后）；grammar 有而 describe 没有 → 只提示（过渡期别名）。
 因此语言仓库新增关键字时，扩展 CI 会立刻报出「高亮表落后」。
 
-当前规模：**79 条断言 + 14 项结构自检**，语料覆盖 63 个 `.henosis`。
+当前规模：**96 条断言 + 15 项结构自检**，语料覆盖 65 个 `.henosis`。

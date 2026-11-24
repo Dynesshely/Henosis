@@ -67,6 +67,8 @@
 | `scores.get(key: "ada")` 的 `get` | method | —（引用；接收者是类型名时再加 static） |
 | `Integer.parse` 的 `parse` | method | static, defaultLibrary |
 | `Integer.Constants.Max` / `Math.Constants.Pi` / `Time.Constants.Iso8601` | property | static, readonly, defaultLibrary |
+| `Math` / `Time` / `Json` / `Regex` 等标准库门面（含 `Math.Constants.Pi` 的接收者） | type | defaultLibrary |
+| `return 42`、裸 `return`、`assert cond` | keyword | —（一元运算符形态，但按关键字着色，与 TextMate 的 `keyword.control` / `keyword.other.test` 对齐） |
 | 前导点隐式成员 `.upper` / `.inGrapheme` / `.list` | enumMember | defaultLibrary（与 TextMate 的 `variable.other.enummember` 对齐） |
 | `with positive-only` | decorator | —（声明在 `decoration-set` 体内时 declaration） |
 | 关键字与 `true` / `false` / `null` | keyword | — |
@@ -74,6 +76,8 @@
 
 - 同一个名字的声明与引用用**同一 type**；只有修饰符不同。`32b` / `64b` 是数字单位后缀，TextMate 已用 `keyword.other.unit` 覆盖，语义层不发送。
 - 接收者是类型名的成员（`Integer.parse`、`DateTime.now`）用 `static`；接收者是值的成员（`scores.get`、`name.to`）不带 `static`。语义层只按"接收者是不是模块级类型名"判定，不做类型推导。
+- **`Math` / `Time` 用 `type`，不用 `namespace`**：`namespace` 在本语言专指模块路径 `@std/…` 与 `import … as x` 的别名（§1），而 `Math` / `Time` 是标准库门面、与 `Integer` / `List` 同类，成员（`Constants.Pi`）也是静态成员。统一发 `type` + `defaultLibrary` 后，"接收者是类型名 ⇒ 成员带 `static`"这条判定对门面与内建类型完全一致，不必为门面另开分支。
+- 两级命名空间（`Math.Constants.Pi` 的 `Constants`）不是独立类型，成员表里以 `Constants.Pi` 这种带点名字登记；语义层取首段识别接收者，因此 `Constants` / `Pi` / `Iso8601` 都是 `property` + `static` + `readonly` + `defaultLibrary`。
 
 ## 4. 与 TextMate 的分工
 

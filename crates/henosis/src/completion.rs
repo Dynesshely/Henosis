@@ -194,6 +194,24 @@ const KEYWORD_SNIPPETS: &[KeywordSnippet] = &[
         insert: "expect error { ${1:expression} }",
     },
     KeywordSnippet {
+        keyword: "return",
+        label: "return",
+        detail: "return <expression>（裸 return 用于无返回值；两者语义层都是 keyword）",
+        insert: "return ${1:expression}",
+    },
+    KeywordSnippet {
+        keyword: "break",
+        label: "break",
+        detail: "break when <condition>（语句后缀）；无后缀即无条件跳出",
+        insert: "break when ${1:condition}",
+    },
+    KeywordSnippet {
+        keyword: "continue",
+        label: "continue",
+        detail: "continue（跳过本轮剩余语句，进入下一轮）",
+        insert: "continue",
+    },
+    KeywordSnippet {
         keyword: "decoration-set",
         label: "decoration-set",
         detail: "decoration-set @<path> { … }（0004 / 13-numerics-and-decorators）",
@@ -332,6 +350,12 @@ const STRUCT_SNIPPETS: &[KeywordSnippet] = &[KeywordSnippet {
 /// let / var / const 只在行首触发：避免和标识符补全抢前缀。
 fn is_line_only_keyword(keyword: &str) -> bool {
     matches!(keyword, "let" | "var" | "const")
+}
+
+/// 既可以当语句、也可以当表达式（`let q = quote { … }` / `let t = comptime { … }`）。
+/// 其余关键字结构只在语句起始处出现，表达式位置不倾倒。
+fn is_expression_keyword(keyword: &str) -> bool {
+    matches!(keyword, "quote" | "comptime")
 }
 
 /// 语句起始处没有前缀时不倾倒（与标准库门面同一策略）；单字符前缀先让给标识符。
@@ -1991,6 +2015,29 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// 表达式起始处：`=`、「(」「[」「,」、二元运算符，或 return / then / else 等之后。
+    ///
+    /// 只用于 `quote` / `comptime` 这类同时是表达式的关键字结构；语句专用结构
+    /// （if / for / fn …）仍然只在 [`Self::at_statement_start`] 出现。
+    fn at_expression_start(&self) -> bool {
+        const EXPRESSION_PUNCT: &[&str] = &[
+            "=", "(", "[", ",", "=>", "|>", "??", "+", "-", "*", "/", "%", "**", "..", "...", "==",
+            "!=", "<", ">", "<=", ">=", "&", "|", "^",
+        ];
+        const EXPRESSION_WORDS: &[&str] = &[
+            "then", "else", "in", "and", "or", "xor", "mod", "is", "not", "return", "when", "by",
+            "ref",
+        ];
+        let Some(prev) = self.prev else {
+            return false;
+        };
+        match self.tokens[prev].kind {
+            TokenKind::Punct => EXPRESSION_PUNCT.contains(&self.text_of(prev)),
+            TokenKind::Ident => EXPRESSION_WORDS.contains(&self.text_of(prev)),
+            _ => false,
+        }
+    }
+
     /// 该 token 能否作为一条表达式的结尾（后置 when / by ref 的原料）。
     fn can_end_expression(&self, index: usize) -> bool {
         match self.tokens[index].kind {
@@ -2088,9 +2135,13 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// 语句起始处的关键字结构补全（前缀至少 2 个字符，避免与标识符抢单字符前缀）。
+    /// 语句 / 表达式起始处的关键字结构补全（前缀至少 2 个字符，避免与标识符抢单字符前缀）。
     fn keyword_snippets(&self) -> Vec<Item> {
-        if self.prefix.chars().count() < MIN_KEYWORD_PREFIX || !self.at_statement_start() {
+        if self.prefix.chars().count() < MIN_KEYWORD_PREFIX {
+            return Vec::new();
+        }
+        let statement = self.at_statement_start();
+        if !statement && !self.at_expression_start() {
             return Vec::new();
         }
         let mut raw = Vec::new();
@@ -2099,6 +2150,10 @@ impl<'a> Ctx<'a> {
             .chain(STRUCT_SNIPPETS.iter())
             .enumerate()
         {
+            // 表达式位置只放行 quote / comptime：其它结构（if / for / fn …）只在语句起始。
+            if !statement && !is_expression_keyword(snippet.keyword) {
+                continue;
+            }
             if is_line_only_keyword(snippet.keyword) && !self.at_line_start() {
                 continue;
             }
@@ -3480,6 +3535,32 @@ mod tests {
         let item = find(&after("quo\n", "quo"), "quote");
         assert_eq!(item.insert_text, "quote {\n\t${1}\n}");
         assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// return / break / continue：之前不在 KEYWORD_SNIPPETS 里，`ret` / `bre` 没有候选。
+    #[test]
+    fn ctx_return_break_continue() {
+        let item = find(&after("fn f() {\n    ret\n}\n", "ret"), "return");
+        assert_eq!(item.insert_text, "return ${1:expression}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+        let item = find(&after("fn f() {\n    bre\n}\n", "bre"), "break");
+        assert_eq!(item.insert_text, "break when ${1:condition}");
+        let item = find(&after("fn f() {\n    con\n}\n", "con"), "continue");
+        assert_eq!(item.insert_text, "continue");
+    }
+
+    /// quote / comptime 也是表达式：`let q = quo` 必须给候选，且不倾倒语句结构。
+    #[test]
+    fn ctx_quote_and_comptime_at_expression_position() {
+        let items = after("fn f() {\n    let q = quo\n}\n", "let q = quo");
+        assert!(has(&items, "quote"), "{:?}", labels(&items));
+        assert!(
+            !has(&items, "if then else"),
+            "表达式位置不应倾倒语句结构：{:?}",
+            labels(&items)
+        );
+        let items = after("fn f() {\n    let c = com\n}\n", "let c = com");
+        assert!(has(&items, "comptime"), "{:?}", labels(&items));
     }
 
     /// macro name(params) { … }。

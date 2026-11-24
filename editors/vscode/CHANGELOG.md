@@ -35,19 +35,20 @@ TextMate 补 3 处漏染，语义高亮与补全各加一套审计。**服务端
   连字符标识符不被拆开，`Constants` / `Pi` / `Iso8601` 是 `property`（不是 `variable`），
   宏名是 `function`，反引号数字不被标成 `variable`。
 - `tools/completion-smoke`：16 → **25 个场景**，新增表达式 `then`、`break when`、`comptime`、
-  `quote`、`Math.Constants.` / `Time.Constants.` 前缀；`return` / `break` / 表达式位置 `quote`
-  三个**已知服务端缺口**只 `WARN`、不计失败（缺口修好时脚本会提示删掉 `knownGap` 标记）。
+  `quote`、`Math.Constants.` / `Time.Constants.` 前缀。
 
-### 已知服务端缺口（只记录，交语言仓库维护者）
+### 服务端缺口已全部补齐（原 6 条，现已转成正式断言）
 
-| 位置 | 现状 | 期望 |
+语言侧在同一天补齐了这 6 条，`knownGap` 逃生口已删除：
+
+| 位置 | 修前 | 修后 |
 |---|---|---|
-| `return 42` / 裸 `return` | 语义 token 是 `variable` | `keyword` |
-| `Math` / `Time` 接收者 | 语义 token 是 `variable`，无 `defaultLibrary` | `type` 或 `namespace` + `defaultLibrary` |
-| `Constants` / `Pi` / `Iso8601` | `property`，但无 `static` / `readonly` / `defaultLibrary` | 按 semantic-tokens.md §3 补三个修饰符 |
-| `macro twice(...)` 的声明名 | `function`，无修饰符 | `declaration` + `definition` |
-| 补全 `ret` / `bre` | 无候选（`KEYWORD_SNIPPETS` 没有 `return` / `break` / `continue`） | 有候选 |
-| 补全 `let q = quo` | 无候选（关键字补全要求语句起始） | 表达式位置也给 `quote` / `comptime` |
+| `return 42` / 裸 `return` / `assert` | `variable` / `function` | `keyword` |
+| `Math` / `Time` 接收者 | `variable` | `type` + `defaultLibrary` |
+| `Constants` / `Pi` / `Iso8601` | `property` + 无修饰符 | `property` + `static` + `readonly` + `defaultLibrary` |
+| `macro twice(...)` 的声明名 | `function` + 无修饰符 | `function` + `declaration` + `definition` |
+| 补全 `ret` / `bre` | 0 候选 | `return` / `break` / `continue` 候选 |
+| 补全 `let q = quo` | 0 候选 | 表达式位置给 `quote` / `comptime` |
 
 ## 0.4.2
 ### 修复
