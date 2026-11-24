@@ -158,11 +158,15 @@ const ASSERTIONS = [
     probes: [{ text: 'type', scope: 'string.unquoted.backtick.henosis' }],
   },
   {
-    desc: '反引号千分位 1,000,000 整体是 backtick，不得拆出 numeric',
+    // lexer.rs 的 clean_number_literal：反引号可读数字是 Number 字面量（`10,000,010`），
+    // 整段一个 token，定界符仍是反引号 scope；不得拆成 1 / ,000 两截。
+    desc: '反引号千分位 1,000,000：整段 constant.numeric，不得拆成 1 / ,000',
     file: 'basic/14-naming.henosis',
     find: 'let million',
-    probes: [{ text: '1,000,000', scope: 'string.unquoted.backtick.henosis' }],
-    absent: [{ scope: 'constant.numeric.henosis' }],
+    probes: [
+      { text: '1,000,000', scope: 'string.unquoted.backtick.henosis' },
+      { text: '1,000,000', scope: 'constant.numeric.henosis' },
+    ],
   },
 
   // ——— 声明关键字 ———
@@ -747,10 +751,150 @@ const ASSERTIONS = [
     find: 'const MAX_RETRIES',
     probes: [{ text: 'const', scope: 'storage.type.henosis' }],
   },
+
+  // ——— 0028 / 近期语法：then 序列、连字符标识符、filled with、break when、可读数字、元编程、二级命名空间 ———
+  {
+    // 语句层的 then 早就有断言（demos/01 的 `by ref when`）；这里钉表达式层：
+    // `a then b` 的 then 是序列器，不是 if 的 then，但两者都必须是 keyword.control。
+    desc: '表达式层 then（a then b）→ keyword.control，不得落到无 scope 的标识符',
+    code: 'let r = a then b',
+    probes: [{ text: 'then', scope: 'keyword.control.henosis' }],
+  },
+  {
+    desc: 'if 条件里的 then 仍是 keyword.control（位置互斥，scope 相同）',
+    code: 'let r = if a then b else c',
+    probes: [
+      { text: 'if', scope: 'keyword.control.henosis' },
+      { text: 'then', scope: 'keyword.control.henosis' },
+      { text: 'else', scope: 'keyword.control.henosis' },
+    ],
+  },
+  {
+    // 0028：A then B when C 的 when 守整条链；两个词都必须是 keyword.control
+    desc: 'A then B when C：then 与 when 都是 keyword.control',
+    code: 'let r = A then B when C',
+    probes: [
+      { text: 'then', scope: 'keyword.control.henosis' },
+      { text: 'when', scope: 'keyword.control.henosis' },
+    ],
+  },
+  {
+    // 词法器把连字符并进标识符（x-1）；调用位置的 get-primes 必须整段一个 token，
+    // 否则 - 会被 operator 规则吃成减法。
+    desc: 'get-primes( 整段一个标识符（不是 get + - + primes）',
+    code: 'get-primes(10)',
+    probes: [
+      { text: 'get-primes', unscoped: true },
+      { text: '10', scope: 'constant.numeric.henosis' },
+    ],
+    absent: [{ scope: 'keyword.operator.henosis' }],
+  },
+  {
+    desc: 'is-composite(n)：连字符标识符整段一个 token，参数仍是普通标识符',
+    code: 'is-composite(n)',
+    probes: [
+      { text: 'is-composite', unscoped: true },
+      { text: 'n', unscoped: true },
+    ],
+    absent: [{ scope: 'keyword.operator.henosis' }],
+  },
+  {
+    // 0028：定长列表带初值 `[ ... n ] filled with v`；filled 与 with 各是一个上下文关键字
+    desc: 'filled with：filled / with 都是 keyword.other.contextual，初值仍是 numeric',
+    code: 'let b = [ ... 3 ] filled with 0',
+    probes: [
+      { text: 'filled', scope: 'keyword.other.contextual.henosis' },
+      { text: 'with', scope: 'keyword.other.contextual.henosis' },
+      { text: '0', scope: 'constant.numeric.henosis' },
+    ],
+  },
+  {
+    desc: 'break when cond：break 与 when 都是 keyword.control',
+    code: 'break when i > 3',
+    probes: [
+      { text: 'break', scope: 'keyword.control.henosis' },
+      { text: 'when', scope: 'keyword.control.henosis' },
+      { text: '>', scope: 'keyword.operator.henosis' },
+    ],
+  },
+  {
+    desc: 'return 值：return → keyword.control，返回值仍是 numeric',
+    code: 'return 42',
+    probes: [
+      { text: 'return', scope: 'keyword.control.henosis' },
+      { text: '42', scope: 'constant.numeric.henosis' },
+    ],
+  },
+  {
+    desc: '裸 return：return → keyword.control（不是无 scope 的标识符）',
+    code: 'return',
+    probes: [{ text: 'return', scope: 'keyword.control.henosis' }],
+  },
+  {
+    // 语料里 02-arithmetic 的 `1,000,000` 也走同一条规则；这里用题目里的 `10,000,010` 直接钉住。
+    desc: '可读数字 `10,000,010`：整段 constant.numeric，不被 10 / ,000 切开',
+    code: 'let n = `10,000,010`',
+    probes: [
+      { text: '10,000,010', scope: 'constant.numeric.henosis' },
+      { text: '10,000,010', scope: 'string.unquoted.backtick.henosis' },
+    ],
+  },
+  {
+    // 反引号不是数字时必须退回词法逃逸，不能被数字规则误伤
+    desc: '反引号包裹的关键字 `return` 仍是 string.unquoted.backtick，不得有 numeric',
+    code: 'let `return` = 1',
+    probes: [{ text: 'return', scope: 'string.unquoted.backtick.henosis' }],
+    absent: [{ scope: 'keyword.control.henosis' }],
+  },
+  {
+    desc: 'quote { … }：quote → storage.type.meta',
+    code: 'let q = quote { 1 + 2 }',
+    probes: [{ text: 'quote', scope: 'storage.type.meta.henosis' }],
+  },
+  {
+    desc: 'comptime { … }：comptime → storage.type.meta',
+    code: 'comptime { print(1) }',
+    probes: [{ text: 'comptime', scope: 'storage.type.meta.henosis' }],
+  },
+  {
+    // describe --json 把 $$ 声明为定界符对；整段必须落在 meta.macro-call 里
+    desc: '$$twice(3)$$：整段 meta.macro-call，定界符与宏名各有 scope',
+    code: 'let v = $$twice(3)$$',
+    probes: [
+      { text: '$$', scope: 'punctuation.definition.macro.begin.henosis' },
+      { text: 'twice', scope: 'entity.name.function.macro.henosis' },
+      { text: '$$', scope: 'punctuation.definition.macro.end.henosis', nth: 1 },
+      { text: '3', scope: 'meta.macro-call.henosis' },
+    ],
+  },
+  {
+    desc: 'Math.Constants.Pi：Constants → entity.name.namespace（不是变量），Pi → member',
+    code: 'let p = Math.Constants.Pi',
+    probes: [
+      { text: 'Math', scope: 'entity.name.type.henosis' },
+      { text: 'Constants', scope: 'entity.name.namespace.henosis' },
+      { text: 'Constants', noScope: 'variable.other.member.henosis' },
+      { text: 'Pi', scope: 'variable.other.member.henosis' },
+    ],
+  },
+  {
+    desc: 'Time.Constants.Iso8601：Constants → entity.name.namespace',
+    code: 'let t = Time.Constants.Iso8601',
+    probes: [
+      { text: 'Constants', scope: 'entity.name.namespace.henosis' },
+      { text: 'Iso8601', scope: 'variable.other.member.henosis' },
+    ],
+  },
+  {
+    // 只有「.Constants.」这一截是二级命名空间；普通成员不受影响
+    desc: 'Math.pi：普通成员仍是 variable.other.member，不被 Constants 规则波及',
+    code: 'let p = Math.pi',
+    probes: [{ text: 'pi', scope: 'variable.other.member.henosis' }],
+  },
 ];
 
 // ---------------------------------------------------------------------------
-// 设计表里的 41 个 scope（docs/ecosystem/textmate.md §2），用于报告里的覆盖统计。
+// 设计表里的 scope（docs/ecosystem/textmate.md §2 + 0.4.3 新增的宏调用 4 个），用于报告里的覆盖统计。
 // ---------------------------------------------------------------------------
 const DESIGN_SCOPES = [
   ['storage.type.henosis', '绑定声明 let/var/const'],
@@ -794,6 +938,10 @@ const DESIGN_SCOPES = [
   ['variable.language.henosis', 'this/super'],
   ['variable.language.wildcard.henosis', '_ 通配'],
   ['support.variable.henosis', 'builtIn'],
+  ['meta.macro-call.henosis', '宏调用 $$…$$ 整段'],
+  ['punctuation.definition.macro.begin.henosis', '$$ 开始定界符'],
+  ['punctuation.definition.macro.end.henosis', '$$ 结束定界符'],
+  ['entity.name.function.macro.henosis', '宏名'],
 ];
 
 // ---------------------------------------------------------------------------
@@ -913,11 +1061,25 @@ function buildStructureChecks(json) {
           : '实际 ' + JSON.stringify(json.fileTypes),
     },
     {
-      desc: '顶层 include 有 17 条且以 #comment / #string 开头',
+      desc: '顶层 include 有 18 条且以 #comment / #string 开头',
       run: () =>
-        top.length === 17 && top[0] === '#comment' && top[1] === '#string'
+        top.length === 18 && top[0] === '#comment' && top[1] === '#string'
           ? null
           : '实际 ' + JSON.stringify(top),
+    },
+    {
+      // $$ … $$ 是 describe --json 里声明的定界符对（pairs），必须排在 #ident 兜底之前
+      desc: '#macro-call 存在、begin/end 都是 \\$\\$，且排在 #ident 之前',
+      run: () => {
+        const macro = repo['macro-call'] || {};
+        const ok =
+          macro.name === 'meta.macro-call.henosis' &&
+          macro.begin === '\\$\\$' &&
+          macro.end === '\\$\\$' &&
+          at('#macro-call') >= 0 &&
+          at('#macro-call') < at('#ident');
+        return ok ? null : 'macro-call 规则缺失或顺序不对：' + JSON.stringify({ begin: macro.begin, end: macro.end, at: at('#macro-call') });
+      },
     },
     {
       // 0004：只有 main 允许省略 fn 关键字。省略时不染色会让入口函数看起来像普通标识符。
@@ -1185,7 +1347,7 @@ function buildReport({ structureResults, assertionResults, corpus, corpusFiles, 
   push('| 断言 | ' + assertionResults.length + ' 条：PASS ' + (assertionResults.length - failedAssertions.length) + ' / FAIL ' + failedAssertions.length + ' |');
   push('| 语法结构自检 | ' + structureResults.length + ' 项：PASS ' + (structureResults.length - failedStructure.length) + ' / FAIL ' + failedStructure.length + ' |');
   push('| 语料 tokenize | ' + (stats.errors === 0 ? '全部通过，无异常' : stats.errors + ' 处异常') + ' |');
-  push('| 语料命中 scope | ' + scopesUsed.size + ' 个（设计表 41 个） |');
+  push('| 语料命中 scope | ' + scopesUsed.size + ' 个（设计表 ' + DESIGN_SCOPES.length + ' 个） |');
   push();
 
   push('## 1. 语法文件结构自检');
@@ -1259,7 +1421,7 @@ function buildReport({ structureResults, assertionResults, corpus, corpusFiles, 
     push();
   }
 
-  push('## 5. 设计表 41 个 scope 的覆盖');
+  push('## 5. 设计表 ' + DESIGN_SCOPES.length + ' 个 scope 的覆盖');
   push();
   push('「语料命中」= 该 scope 在示例语料里实际出现过；「断言覆盖」= 断言表里有条目钉住它。');
   push();
@@ -1407,7 +1569,9 @@ async function main() {
   );
   console.log('语料 ' + corpusFiles.length + ' 个文件：' + (stats.errors === 0 ? '全部 tokenize 无异常' : stats.errors + ' 个异常'));
   console.log(
-    '设计表 41 个 scope：语料命中 ' +
+    '设计表 ' +
+      DESIGN_SCOPES.length +
+      ' 个 scope：语料命中 ' +
       DESIGN_SCOPES.filter(([s]) => scopesUsed.has(s)).length +
       ' 个（详见 report.md 第 5 节）',
   );

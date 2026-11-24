@@ -7,11 +7,11 @@
 | 语法文件 | `syntaxes/henosis.tmLanguage.json`（scopeName `source.henosis`，fileTypes `["henosis"]`） |
 | 语料目录 | `examples/`（相对仓库根） |
 | 示例文件 | 65 个 `.henosis`，共 1356 行 |
-| token | 9312 个；无 scope 3222 个（34.6%）；空白 token 不计入清单 |
-| 断言 | 79 条：PASS 79 / FAIL 0 |
-| 语法结构自检 | 14 项：PASS 14 / FAIL 0 |
+| token | 9321 个；无 scope 3214 个（34.5%）；空白 token 不计入清单 |
+| 断言 | 96 条：PASS 96 / FAIL 0 |
+| 语法结构自检 | 15 项：PASS 15 / FAIL 0 |
 | 语料 tokenize | 全部通过，无异常 |
-| 语料命中 scope | 40 个（设计表 41 个） |
+| 语料命中 scope | 44 个（设计表 45 个） |
 
 ## 1. 语法文件结构自检
 
@@ -19,18 +19,19 @@
 |---|---|---|
 | 1 | scopeName 是 source.henosis | PASS |
 | 2 | fileTypes 含 henosis | PASS |
-| 3 | 顶层 include 有 17 条且以 #comment / #string 开头 | PASS |
-| 4 | #main-declaration 排在 #function-name 与 #ident 之前 | PASS |
-| 5 | marker / number / function-name 都排在通用 #keyword 之前 | PASS |
-| 6 | #namespace 排在 #keyword 之前（@ 路径优先） | PASS |
-| 7 | #keyword 排在 #ident 之前，且 #ident 是最后一条兜底 | PASS |
-| 8 | 三引号规则排在双引号规则之前 | PASS |
-| 9 | 字符串里 escape 排在 interpolation 之前 | PASS |
-| 10 | 运算符 ... 排在 .. 之前 | PASS |
-| 11 | namespace 的路径规则排在注解规则之前 | PASS |
-| 12 | 数字的小数部分写作 \.[0-9]（1...9 不会被吃成小数） | PASS |
-| 13 | Oniguruma 兼容：lookbehind 只有固定长度 (?<![\w-]) | PASS |
-| 14 | 32b 的单位后缀用捕获组单独染色（不把后缀当标识符） | PASS |
+| 3 | 顶层 include 有 18 条且以 #comment / #string 开头 | PASS |
+| 4 | #macro-call 存在、begin/end 都是 \$\$，且排在 #ident 之前 | PASS |
+| 5 | #main-declaration 排在 #function-name 与 #ident 之前 | PASS |
+| 6 | marker / number / function-name 都排在通用 #keyword 之前 | PASS |
+| 7 | #namespace 排在 #keyword 之前（@ 路径优先） | PASS |
+| 8 | #keyword 排在 #ident 之前，且 #ident 是最后一条兜底 | PASS |
+| 9 | 三引号规则排在双引号规则之前 | PASS |
+| 10 | 字符串里 escape 排在 interpolation 之前 | PASS |
+| 11 | 运算符 ... 排在 .. 之前 | PASS |
+| 12 | namespace 的路径规则排在注解规则之前 | PASS |
+| 13 | 数字的小数部分写作 \.[0-9]（1...9 不会被吃成小数） | PASS |
+| 14 | Oniguruma 兼容：lookbehind 只有固定长度 (?<![\w-]) | PASS |
+| 15 | 32b 的单位后缀用捕获组单独染色（不把后缀当标识符） | PASS |
 
 ## 2. 断言结果（片段 → 期望 scope）
 
@@ -47,7 +48,7 @@
 | 9 | x-1 整体是单个无 scope 标识符，行内不得出现 numeric | basic/14-naming.henosis:46 | PASS |
 | 10 | let type2 = type：type2 与第二个 type 都不得命中类型声明关键字 | basic/14-naming.henosis:50 | PASS |
 | 11 | 反引号包裹的 type 整体是词法逃逸 → string.unquoted.backtick | basic/14-naming.henosis:49 | PASS |
-| 12 | 反引号千分位 1,000,000 整体是 backtick，不得拆出 numeric | basic/14-naming.henosis:51 | PASS |
+| 12 | 反引号千分位 1,000,000：整段 constant.numeric，不得拆成 1 / ,000 | basic/14-naming.henosis:51 | PASS |
 | 13 | fn add( ：fn → storage.type.function，add → entity.name.function | basic/06-functions.henosis:5 | PASS |
 | 14 | fn square 行：-> 与 => 各自是 keyword.operator | basic/06-functions.henosis:9 | PASS |
 | 15 | type Shape2D = …：type → storage.type.class | basic/10-inheritance.henosis:26 | PASS |
@@ -115,6 +116,23 @@
 | 77 | 10 mod 3：mod → keyword.operator.word（% 另有 operator） | basic/02-arithmetic.henosis:15 | PASS |
 | 78 | lambda (x: Integer) -> Integer => x * 2：-> 与 => 都是 operator | basic/06-functions.henosis:23 | PASS |
 | 79 | const MAX_RETRIES：const → storage.type | basic/14-naming.henosis:40 | PASS |
+| 80 | 表达式层 then（a then b）→ keyword.control，不得落到无 scope 的标识符 | 内联片段 | PASS |
+| 81 | if 条件里的 then 仍是 keyword.control（位置互斥，scope 相同） | 内联片段 | PASS |
+| 82 | A then B when C：then 与 when 都是 keyword.control | 内联片段 | PASS |
+| 83 | get-primes( 整段一个标识符（不是 get + - + primes） | 内联片段 | PASS |
+| 84 | is-composite(n)：连字符标识符整段一个 token，参数仍是普通标识符 | 内联片段 | PASS |
+| 85 | filled with：filled / with 都是 keyword.other.contextual，初值仍是 numeric | 内联片段 | PASS |
+| 86 | break when cond：break 与 when 都是 keyword.control | 内联片段 | PASS |
+| 87 | return 值：return → keyword.control，返回值仍是 numeric | 内联片段 | PASS |
+| 88 | 裸 return：return → keyword.control（不是无 scope 的标识符） | 内联片段 | PASS |
+| 89 | 可读数字 `10,000,010`：整段 constant.numeric，不被 10 / ,000 切开 | 内联片段 | PASS |
+| 90 | 反引号包裹的关键字 `return` 仍是 string.unquoted.backtick，不得有 numeric | 内联片段 | PASS |
+| 91 | quote { … }：quote → storage.type.meta | 内联片段 | PASS |
+| 92 | comptime { … }：comptime → storage.type.meta | 内联片段 | PASS |
+| 93 | $$twice(3)$$：整段 meta.macro-call，定界符与宏名各有 scope | 内联片段 | PASS |
+| 94 | Math.Constants.Pi：Constants → entity.name.namespace（不是变量），Pi → member | 内联片段 | PASS |
+| 95 | Time.Constants.Iso8601：Constants → entity.name.namespace | 内联片段 | PASS |
+| 96 | Math.pi：普通成员仍是 variable.other.member，不被 Constants 规则波及 | 内联片段 | PASS |
 
 ## 3. 每个示例的 token 概况
 
@@ -177,7 +195,7 @@
 | `runnable/25-slist.henosis` | 10 | 61 | 33 | 28 |
 | `runnable/26-maps-null.henosis` | 12 | 90 | 45 | 45 |
 | `runnable/27-metaprogramming.henosis` | 14 | 65 | 32 | 33 |
-| `runnable/28-macros.henosis` | 26 | 88 | 36 | 52 |
+| `runnable/28-macros.henosis` | 26 | 97 | 53 | 44 |
 | `runnable/29-cells.henosis` | 10 | 65 | 24 | 41 |
 | `runnable/30-overloads.henosis` | 25 | 117 | 49 | 68 |
 | `scenarios/01-web-api.henosis` | 118 | 719 | 356 | 363 |
@@ -968,13 +986,13 @@
 - L3: `twice` `(` `expr` `) {`
 - L4: `expr` `expr`
 - L5: `}`
-- L6: `print` `($$` `twice` `(` `)$$)`
+- L6: `print` `(` `)`
 - L9: `withLocal` `(` `expr` `) {`
 - L10: `tmp`
 - L11: `expr` `expr` `tmp`
 - L12: `}`
 - L13: `tmp`
-- L14: `print` `($$` `withLocal` `(` `tmp` `)$$)`
+- L14: `print` `(` `)`
 - L17: `twiceCall` `(` `c` `) {`
 - L18: `c` `c`
 - L19: `}`
@@ -983,7 +1001,7 @@
 - L22: `calls` `calls`
 - L23: `calls`
 - L24: `}`
-- L25: `print` `($$` `twiceCall` `(` `bump` `())$$)`
+- L25: `print` `(` `)`
 - L26: `print` `(` `calls` `)`
 
 ### runnable/29-cells.henosis
@@ -1283,7 +1301,7 @@
 - L23: `print` `(` `get-primes` `(` `prv_n` `)` `.` `(` `count` `))`
 - L24: `}`
 
-## 5. 设计表 41 个 scope 的覆盖
+## 5. 设计表 45 个 scope 的覆盖
 
 「语料命中」= 该 scope 在示例语料里实际出现过；「断言覆盖」= 断言表里有条目钉住它。
 
@@ -1330,6 +1348,10 @@
 | 39 | `variable.language.henosis` | this/super | 是 | 是 |
 | 40 | `variable.language.wildcard.henosis` | _ 通配 | 是 | 是 |
 | 41 | `support.variable.henosis` | builtIn | 是 | 是 |
+| 42 | `meta.macro-call.henosis` | 宏调用 $$…$$ 整段 | 是 | 是 |
+| 43 | `punctuation.definition.macro.begin.henosis` | $$ 开始定界符 | 是 | 是 |
+| 44 | `punctuation.definition.macro.end.henosis` | $$ 结束定界符 | 是 | 是 |
+| 45 | `entity.name.function.macro.henosis` | 宏名 | 是 | 是 |
 
 `comment.block.henosis` 属于设计表里就注明「corpus 未使用」的一项：块注释没有示例样本，
 但 grammar 里保留了规则，词法器也支持（lexer.rs），不因缺样本判失败。

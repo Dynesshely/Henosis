@@ -35,7 +35,7 @@ function summarize() {
   return FAIL.length === 0;
 }
 
-record('1. 版本升到 0.4.2', manifest.version === '0.4.2', String(manifest.version));
+record('1. 版本升到 0.4.3', manifest.version === '0.4.3', String(manifest.version));
 
 const runCommand = commands.find((item) => item.command === 'henosis.runFile');
 const buildCommand = commands.find((item) => item.command === 'henosis.buildFile');
@@ -152,8 +152,8 @@ record(
 );
 const changelog = readFileSync(path.join(extensionRoot, 'CHANGELOG.md'), 'utf8');
 record(
-  '16. CHANGELOG 记录了 0.4.2',
-  /^## 0\.4\.1/m.test(changelog),
+  '16. CHANGELOG 记录了 0.4.3',
+  /^## 0\.4\.3/m.test(changelog),
   (changelog.split('\n').find((line) => line.startsWith('## ')) ?? '(无)'),
 );
 record(

@@ -320,6 +320,60 @@ const SCENARIOS = [
       },
     ],
   },
+
+  // ——— 近期新增语法（0028 起的 then / filled with / 元编程 / 二级命名空间）的补全 ———
+  {
+    name: '表达式 then（let a = 1 th）',
+    text: 'fn f() {\n    let a = 1 th',
+    includes: ['then ...'],
+    expectItems: [{ label: 'then ...', insertText: 'then ${1:}', insertTextFormat: 2 }],
+  },
+  {
+    // 已知服务端缺口：return / break / continue 不在 completion.rs 的 KEYWORD_SNIPPETS 里
+    name: 'return 关键字（ret）',
+    text: 'fn f() {\n    ret',
+    includes: ['return'],
+    knownGap: 'completion.rs 的 KEYWORD_SNIPPETS 没有 return（describe 里只出现在 unary_operators）',
+  },
+  {
+    name: 'break 关键字（bre）',
+    text: 'fn f() {\n    bre',
+    includes: ['break'],
+    knownGap: 'completion.rs 的 KEYWORD_SNIPPETS 没有 break / continue',
+  },
+  {
+    name: 'break when（break wh）',
+    text: 'fn f(i: Integer) {\n    break wh',
+    includes: ['when condition'],
+    expectItems: [{ label: 'when condition', insertText: 'when ${1:condition}', insertTextFormat: 2 }],
+  },
+  {
+    name: 'comptime（com，语句起始）',
+    text: 'fn f() {\n    com',
+    includes: ['comptime'],
+  },
+  {
+    name: 'quote（quo，语句起始）',
+    text: 'fn f() {\n    quo',
+    includes: ['quote'],
+  },
+  {
+    // quote 作为表达式（let q = quote { … }）是合法写法，但关键字补全只在语句起始触发
+    name: 'quote 在表达式位置（let q = quo）',
+    text: 'fn f() {\n    let q = quo',
+    includes: ['quote'],
+    knownGap: 'completion.rs 的关键字补全要求 at_statement_start，表达式位置的 quote 没有候选',
+  },
+  {
+    name: '二级命名空间 Math.Constants. 前缀',
+    text: 'let p = Math.Constants.',
+    includes: ['Pi', 'E'],
+  },
+  {
+    name: '二级命名空间 Time.Constants. 前缀',
+    text: 'let t = Time.Constants.',
+    includes: ['Iso8601'],
+  },
 ];
 
 /** 完成结果可能是 CompletionItem[] 或 CompletionList（{ items }）。 */
@@ -350,8 +404,12 @@ async function main() {
 
   console.log('henosis CLI：' + exe);
   console.log('');
-  console.log('场景 ' + SCENARIOS.length + ' 个（包含式断言：新增成员不算失败）');
+  const plannedGaps = SCENARIOS.filter((scenario) => scenario.knownGap !== undefined).length;
+  console.log(
+    '场景 ' + SCENARIOS.length + ' 个（包含式断言：新增成员不算失败；其中 ' + plannedGaps + ' 个是已知服务端缺口，只告警）',
+  );
   console.log('');
+  let knownGaps = 0;
 
   const probe = new LspProbe(exe, REPO_ROOT);
   try {
@@ -439,6 +497,21 @@ async function main() {
         }
       }
 
+      if (scenario.knownGap !== undefined) {
+        // 已知服务端缺口：断言照跑，但只告警，不计入失败（crates/ 不在扩展作用域）。
+        if (problems.length === 0) {
+          console.log(
+            'WARN  场景 ' + (index + 1) + '：' + scenario.name +
+              '  — 已知缺口看起来已经修好，请删掉场景上的 knownGap 标记（' + scenario.knownGap + '）',
+          );
+        } else {
+          console.log('WARN  场景 ' + (index + 1) + '：' + scenario.name + '  — ' + problems.join('；'));
+          console.log('      ↑ 已知服务端缺口：' + scenario.knownGap);
+        }
+        knownGaps += 1;
+        continue;
+      }
+
       record(
         '场景 ' + (index + 1) + '：' + scenario.name,
         problems.length === 0,
@@ -461,6 +534,9 @@ async function main() {
   console.log('');
   const failed = results.filter((item) => !item.ok);
   console.log('汇总：' + (results.length - failed.length) + ' / ' + results.length + ' 项通过');
+  if (knownGaps > 0) {
+    console.log('已知服务端缺口 ' + knownGaps + ' 条（只告警，不计失败；清单交给语言仓库维护者）');
+  }
   process.exitCode = failed.length === 0 ? 0 : 1;
 }
 
