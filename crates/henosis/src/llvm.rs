@@ -5530,6 +5530,8 @@ impl<'a> Llvm<'a> {
             test: Option<String>,
             label: String,
             binding: Option<(String, String)>,
+            /// 模式是文本（字符串字面量或 `.name`）：比较必须走 strcmp。
+            string_test: bool,
         }
 
         let mut arms: Vec<Arm> = Vec::new();
@@ -5543,6 +5545,7 @@ impl<'a> Llvm<'a> {
                 _ => pattern,
             };
             let mut binding = None;
+            let mut string_test = false;
             let test = match inner.kind {
                 NodeKind::Wildcard => None,
                 NodeKind::Call => {
@@ -5584,13 +5587,30 @@ impl<'a> Llvm<'a> {
                         }
                     }
                 }
-                NodeKind::Literal => Some(self.emit_literal(inner)?.0),
+                NodeKind::DotName => {
+                    // 模式位置的 `.name` 是**常量模式**：值是去掉前导点的文本，
+                    // 与 DotName 表达式一致，不登记成变体、也不绑定变量（见 0004）。
+                    let text = inner.text.clone().unwrap_or_default();
+                    if ty != "i8*" {
+                        return Err(format!(
+                            "模式 .{text} 是文本常量，只能匹配 Text，被匹配值的类型是 {ty}"
+                        ));
+                    }
+                    string_test = true;
+                    Some(self.string_pointer(&text))
+                }
+                NodeKind::Literal => {
+                    let (value, literal_ty) = self.emit_literal(inner)?;
+                    string_test = literal_ty == "i8*";
+                    Some(value)
+                }
                 other => return Err(format!("LLVM 后端不支持该模式 {}", other.as_str())),
             };
             arms.push(Arm {
                 test,
                 label: self.fresh_label("case"),
                 binding,
+                string_test,
             });
         }
 
@@ -5636,6 +5656,18 @@ impl<'a> Llvm<'a> {
                         let cmp = self.fresh();
                         self.line(format!("{cmp} = icmp eq i64 {kind}, {expected}"));
                         (cmp, "i1".to_string())
+                    } else if ty == "i8*" && arm.string_test {
+                        // 文本模式必须比内容：字面量池去重只保证同一份字面量共享指针，
+                        // 运行期字符串（形参、Json 解出的文本）与模式常量不是同一个指针。
+                        let loaded = self.fresh();
+                        self.line(format!("{loaded} = load i8*, i8** {subject_slot}"));
+                        let call = self.fresh();
+                        self.line(format!(
+                            "{call} = call i32 @strcmp(i8* {loaded}, i8* {expected})"
+                        ));
+                        let equal = self.fresh();
+                        self.line(format!("{equal} = icmp eq i32 {call}, 0"));
+                        (equal, "i1".to_string())
                     } else {
                         let loaded = self.fresh();
                         self.line(format!("{loaded} = load {ty}, {ty}* {subject_slot}"));

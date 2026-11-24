@@ -1302,6 +1302,17 @@ impl<'a> Interp<'a> {
                 );
                 Ok(Some(bindings))
             }
+            NodeKind::DotName => {
+                // 模式位置的 `.name` 是**常量模式**，不是绑定：它比较的对象就是
+                // DotName 表达式的值（去前导点的文本，`.debug` ⇒ `"debug"`）。
+                // 未登记的成员也照样按常量比较，不要求先登记成变体（见 0004）。
+                let name = pattern.text.clone().unwrap_or_default();
+                Ok(if *value == Value::Str(name) {
+                    Some(HashMap::new())
+                } else {
+                    None
+                })
+            }
             NodeKind::Call => {
                 let callee = pattern.children.first().map(|c| c.text.clone().unwrap_or_default());
                 let payload = pattern
@@ -4706,6 +4717,9 @@ mod tests {
 
     #[test]
     fn log_level_filters() {
+        let _guard = crate::log::TEST_LEVEL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let src = "Log.setLevel(\"error\")\nLog.info(\"dropped\")\nprint(Log.level())\n";
         assert_eq!(out(src), "error\n");
     }
@@ -4833,6 +4847,10 @@ print(back.get(key: "b") ?? 0.0)
 
     #[test]
     fn log_enabled_follows_the_threshold() {
+        // 级别是进程级全局量：与本文件里改级别的测试串行，避免两次调用之间被抬高阈值
+        let _guard = crate::log::TEST_LEVEL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // error 是最高档：无论当前阈值是多少都必须输出，因此这条断言与并发测试无关
         assert_eq!(out("print(Log.enabled(.error))\n"), "true\n");
         // 未知级别一律 false（签名返回 Boolean，没有第三态）
@@ -5031,6 +5049,32 @@ print(back.get(key: "b") ?? 0.0)
     fn switch_matches_variants() {
         let src = "type Action = Attack | Defend\nfn f(a: Action) -> String {\n    switch a {\n        Attack => \"a\"\n        _ => \"b\"\n    }\n}\nprint(f(Attack))\nprint(f(Defend))\n";
         assert_eq!(out(src), "a\nb\n");
+    }
+
+    /// 模式位置的 `.name` 是常量模式：与 DotName 表达式的值比较，不是绑定。
+    #[test]
+    fn switch_dot_name_is_constant_pattern() {
+        let src = r#"fn classify(m) -> Text {
+    switch m {
+        .get => "get"
+        .post => "post"
+        _ => "other"
+    }
+}
+print(classify(.get))
+print(classify(.post))
+print(classify(.dns))
+"#;
+        assert_eq!(out(src), "get\npost\nother\n");
+        // switch .get { .get => … }：主语与模式取同一个值
+        assert_eq!(
+            out(r#"switch .get {
+    .get => print("G")
+    _ => print("other")
+}
+"#),
+            "G\n"
+        );
     }
 
     #[test]

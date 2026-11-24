@@ -3804,6 +3804,18 @@ impl<'a> Backend<'a> {
                 Some(inner) => self.pattern_test(inner, holder, ok_payload, subject_ty, err_json),
                 None => Ok(None),
             },
+            NodeKind::DotName => {
+                // 模式位置的 `.name` 是**常量模式**：值是去掉前导点的文本，与
+                // DotName 表达式一致，不登记成变体、也不绑定变量（见 0004）。
+                let name = pattern.text.clone().unwrap_or_default();
+                if subject_ty != "const char*" {
+                    return Err(format!(
+                        "模式 .{name} 是文本常量，只能匹配 Text，被匹配值的类型是 {subject_ty}"
+                    ));
+                }
+                let expected = c_string(&name);
+                Ok(Some((format!("strcmp({holder}, {expected}) == 0"), None)))
+            }
             NodeKind::Name => {
                 let name = pattern.text.clone().unwrap_or_default();
                 // Json 的六个变体名都是保留字：裸模式按种类编号判断

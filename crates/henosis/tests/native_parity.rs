@@ -457,6 +457,102 @@ fn return_values_run_three_way() {
     run_three_way("return-values", RETURN_VALUES);
 }
 
+/// 模式位置的 `.name` 是**常量模式**（见 0004）：三路都按 DotName 的值比较，
+/// 与 DotName 表达式（`.debug` ⇒ `"debug"`）一致。
+///
+/// 覆盖三种命中（`.get` / `.post`）、未命中落到 `_`（`.dns`），
+/// 以及运行期才拼出来的字符串（`parts.join("")`）——后者必须比内容，
+/// 比指针会静默失配。
+const DOT_NAME_SWITCH: &str = r#"fn classify(m: Text) -> Text {
+    switch m {
+        .get => "get"
+        .post => "post"
+        _ => "other"
+    }
+}
+
+main() {
+    print(classify(.get))
+    print(classify(.post))
+    print(classify(.dns))
+    let parts = ["ge", "t"]
+    print(classify(parts.join("")))
+}
+"#;
+
+#[test]
+fn dot_name_patterns_run_three_way() {
+    run_three_way("dot-name-switch", DOT_NAME_SWITCH);
+}
+
+/// 结构回归：分支行尾的 `.name` 不能被上一行吞成成员链。
+///
+/// 曾经 `.get => "get"` 的下一行 `.post => …` 被续成 `"get".post`，
+/// 于是第二个分支的模式退化成**空模式**（万能匹配），所有分支静默走第二条。
+#[test]
+fn dot_name_arm_does_not_swallow_next_line() {
+    let parsed = henosis::parser::parse(DOT_NAME_SWITCH);
+    assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+    fn find_switch(node: &henosis::parser::Node) -> Option<&henosis::parser::Node> {
+        if node.kind == henosis::parser::NodeKind::Switch {
+            return Some(node);
+        }
+        node.children.iter().find_map(find_switch)
+    }
+    let switch = find_switch(&parsed.root).expect("没有找到 switch");
+    let body = switch
+        .children
+        .iter()
+        .find(|c| c.kind == henosis::parser::NodeKind::Block)
+        .expect("switch 缺少分支块");
+    assert_eq!(body.children.len(), 3, "分支被续行吞掉了");
+    for (index, expected) in [(0usize, "get"), (1, "post")] {
+        let arm = &body.children[index];
+        let pattern = &arm.children[0];
+        assert_eq!(pattern.kind, henosis::parser::NodeKind::Pattern);
+        assert_eq!(pattern.children.len(), 1, "分支 {index} 的模式被成员链污染");
+        let inner = &pattern.children[0];
+        assert_eq!(inner.kind, henosis::parser::NodeKind::DotName);
+        assert_eq!(inner.text.as_deref(), Some(expected));
+        assert_eq!(
+            arm.children[1].kind,
+            henosis::parser::NodeKind::Literal,
+            "分支 {index} 的体被下一行吞掉了"
+        );
+    }
+}
+
+/// Json 的六个构造器模式（`JsonObject(fields)` 之类）不受 `.name` 常量模式影响：
+/// 它们仍按运行时种类编号分派，不走文本比较。
+#[test]
+fn json_constructor_patterns_are_not_dot_name_patterns() {
+    let src = r#"main() {
+    let tree: Json = switch Json.parse("\{\"a\":1,\"b\":2}") {
+        Ok(j) => j
+        Err(e) => Json.Constants.Null
+    }
+    print(switch tree {
+        JsonObject(fields) => "{fields.length} keys"
+        JsonArray(items) => "{items.length} items"
+        _ => "scalar"
+    })
+}
+"#;
+    let expected = henosis::eval::run(src)
+        .unwrap_or_else(|e| panic!("解释器失败 {}: {}", e.line, e.message));
+    assert_eq!(expected, "2 keys\n", "既有的 Json 构造器模式用例行为变了");
+    let c = henosis::cbackend::compile(src).expect("C 代码生成失败");
+    assert!(
+        c.contains("hi_json_kind_value("),
+        "C 产物里没有 Json 种类分派：\n{c}"
+    );
+    let ll = henosis::llvm::compile(src).expect("LLVM 代码生成失败");
+    assert!(
+        ll.contains("@hi_json_kind_value"),
+        "LLVM 产物里没有 Json 种类分派：\n{ll}"
+    );
+}
+
 /// 产物形状：C 是 return 语句，LLVM 是 ret 指令；void 函数是裸 return。
 /// IR 的合法性（每个基本块以终结指令收尾）由 run_three_way 里的 clang 编译验证。
 #[test]
