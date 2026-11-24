@@ -344,6 +344,16 @@ void hi_print_result_fields(int is_err, hi_int value, const char *error) {
     hi_print_result(result);
 }
 
+/* ---- 秒 → 毫秒（DateTime.fromUnix / Duration.seconds 共用）----
+ * 与解释器同一口径：越界即失败，绝不静默回绕。 */
+hi_int hi_time_unix_millis(hi_int seconds) {
+    if (seconds > 9223372036854775LL || seconds < -9223372036854775LL) {
+        fputs("运行时错误: 秒数超出范围\n", stderr);
+        exit(1);
+    }
+    return seconds * 1000;
+}
+
 /* ---- DateTime / Duration 的打印 ----
  * 与解释器 Value::Display 逐字节一致：
  *   DateTime { unixMillis: 1, offsetMinutes: 2 }
@@ -635,6 +645,69 @@ void hi_print_map_fields(hi_int len, const char **keys, hi_int *values) {
     map.keys = keys;
     map.values = values;
     hi_print_map(map.len, map.keys, map.values);
+}
+
+/* ---- MapEntry 列表：`Map.entries()` 的产物 / `Map.from` 的入参 ----
+ * 见 docs/stdlib/core/map.md：`List<MapEntry<K, V>>` 与 `Map<K, V>` 是同一个
+ * 「键数组 + 值数组」形状，只是成员语义不同（前者是 list，后者是 map）。
+ * 元素按 (key, value) 逐对存放，与 hi_map 保持一致：字符串键、整数值。 */
+typedef struct {
+    hi_int len;
+    const char **keys;
+    hi_int *values;
+} hi_entries;
+
+/* 与解释器的 Value::Display 逐字节一致：
+ *   [MapEntry { key: a, value: 1 }, MapEntry { key: b, value: 2 }] */
+void hi_print_entries_fields(hi_int len, const char **keys, hi_int *values) {
+    hi_print_str("[");
+    for (hi_int i = 0; i < len; i++) {
+        if (i > 0) hi_print_str(", ");
+        hi_print_str("MapEntry { key: ");
+        hi_print_str(keys[i]);
+        hi_print_str(", value: ");
+        hi_print_int(values[i]);
+        hi_print_str(" }");
+    }
+    hi_print_str("]");
+}
+
+/* Map.from(entries)：重复键后者胜（见 map.md 函数表）。
+ * 与解释器同一策略：先删掉同键的旧条目，再把新条目追加到末尾——
+ * 因此重复键的位置是它**最后一次**出现的位置。 */
+void hi_map_from_entries_ptr(hi_int len, const char **keys, hi_int *values,
+                             hi_int *out_len, const char ***out_keys, hi_int **out_values) {
+    const char **out_k = (const char **)malloc(sizeof(const char *) * (size_t)(len > 0 ? len : 1));
+    hi_int *out_v = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    if (out_k == NULL || out_v == NULL) {
+        fputs("运行时错误: 内存不足\n", stderr);
+        exit(1);
+    }
+    hi_int n = 0;
+    for (hi_int i = 0; i < len; i++) {
+        const char *key = keys[i];
+        hi_int value = values[i];
+        hi_int found = -1;
+        for (hi_int j = 0; j < n; j++) {
+            if (strcmp(out_k[j], key) == 0) {
+                found = j;
+                break;
+            }
+        }
+        if (found >= 0) {
+            for (hi_int j = found; j + 1 < n; j++) {
+                out_k[j] = out_k[j + 1];
+                out_v[j] = out_v[j + 1];
+            }
+            n -= 1;
+        }
+        out_k[n] = key;
+        out_v[n] = value;
+        n += 1;
+    }
+    *out_len = n;
+    *out_keys = out_k;
+    *out_values = out_v;
 }
 
 /* ---- 迭代管道（见 0023）----
@@ -2015,6 +2088,13 @@ static int hi_log_index(const char *name) {
 
 const char *hi_log_level(void) {
     return hi_log_names[hi_log_current];
+}
+
+/* Log.enabled(level)：未知级别一律 false（签名返回 Boolean，没有第三态）。 */
+int hi_log_enabled(const char *name) {
+    int index = hi_log_index(name ? name : "");
+    if (index < 0) return 0;
+    return index >= hi_log_current;
 }
 
 void hi_log_set_level_ptr(const char *name, int *is_err, const char **error) {

@@ -634,7 +634,11 @@ impl<'a> Interp<'a> {
             tokens: &parsed.tokens,
             fns: HashMap::new(),
             typer: crate::check::CallTyper::new(&parsed.root),
-            records: HashMap::new(),
+            // MapEntry 是内建记录：entries() 的产物、Map.from 的入参（见 map.md）。
+            records: HashMap::from([(
+                "MapEntry".to_string(),
+                vec!["key".to_string(), "value".to_string()],
+            )]),
             variants: std::collections::HashSet::new(),
             closures: Vec::new(),
         regexes: Vec::new(),
@@ -2306,7 +2310,7 @@ impl<'a> Interp<'a> {
         // 只读常量命名空间：Math.Constants.Pi / Math.Constants.E /
         // Integer.Constants.Max / Integer.Constants.Min
         if let Some(path) = crate::parser::member_path(node) {
-            if path == "Math.Constants" || path == "Integer.Constants" {
+            if path == "Math.Constants" || path == "Integer.Constants" || path == "Time.Constants" {
                 return Err(self.err(
                     node.start,
                     format!("{path} 是只读命名空间，不能单独取值"),
@@ -2317,6 +2321,9 @@ impl<'a> Interp<'a> {
             }
             if let Some(value) = integer_constant(&path) {
                 return Ok(Value::Int(value));
+            }
+            if let Some(value) = crate::time::time_constant(&path) {
+                return Ok(Value::Str(value.to_string()));
             }
         }
         let receiver = match node.children.first() {
@@ -2730,17 +2737,19 @@ impl<'a> Interp<'a> {
                 eprintln!("{}", first);
                 Value::Unit
             }
-            "Time.now" => {
+            // DateTime.* 是文档里的正式 API；Time.* 是同义的兼容别名（见 time.md「别名」）。
+            "Time.now" | "DateTime.now" => {
                 let offset = match args.first() {
                     Some(Value::Int(m)) => *m as i64,
                     _ => 0,
                 };
-                crate::time::now_value(offset as i64)
+                // DateTime.now() 的偏移恒为 0（UTC）；Time.now(offset) 是带偏移的低层形式。
+                crate::time::now_value(offset)
             }
-            "Time.parse" => {
+            "Time.parse" | "DateTime.parse" => {
                 let text = match args.first() {
                     Some(Value::Str(s)) => s.clone(),
-                    _ => return Err(self.err(start, "Time.parse 需要字符串")),
+                    _ => return Err(self.err(start, format!("{name} 需要字符串"))),
                 };
                 match crate::time::parse_iso(&text) {
                     Some((millis, offset)) => {
@@ -2760,6 +2769,20 @@ impl<'a> Interp<'a> {
                 };
                 crate::time::datetime_value(millis, offset)
             }
+            "Time.fromUnix" | "DateTime.fromUnix" => {
+                let seconds = match args.first() {
+                    Some(Value::Int(v)) => *v,
+                    Some(Value::Float(v)) => *v as i128,
+                    _ => return Err(self.err(start, format!("{name} 需要秒数"))),
+                };
+                let Some(millis) = seconds.checked_mul(1000) else {
+                    return Err(self.err(start, format!("{name} 的秒数超出范围")));
+                };
+                let Ok(millis) = i64::try_from(millis) else {
+                    return Err(self.err(start, format!("{name} 的秒数超出范围")));
+                };
+                crate::time::datetime_value(millis, 0)
+            }
             "Time.duration" => {
                 let unit = match args.first() {
                     Some(Value::Str(s)) => s.as_str(),
@@ -2774,6 +2797,58 @@ impl<'a> Interp<'a> {
                     return Err(self.err(start, "Time.duration 的单位只能是 ms/s/m/h/d"));
                 };
                 crate::time::duration_value(millis)
+            }
+            // 单位对形式之外的构造：Duration.seconds(n) ≡ Duration.of(seconds: n) ≡ Time.duration("s", n)
+            "Duration.seconds" => {
+                let seconds = match args.first() {
+                    Some(Value::Int(v)) => *v as i128,
+                    Some(Value::Float(v)) => *v as i128,
+                    _ => return Err(self.err(start, "Duration.seconds 需要秒数")),
+                };
+                let Some(millis) = seconds.checked_mul(1000) else {
+                    return Err(self.err(start, "Duration.seconds 的秒数超出范围"));
+                };
+                let Ok(millis) = i64::try_from(millis) else {
+                    return Err(self.err(start, "Duration.seconds 的秒数超出范围"));
+                };
+                crate::time::duration_value(millis)
+            }
+            // List<MapEntry<K, V>> -> Map<K, V>：重复键后者胜（见 map.md 函数表）。
+            "Map.from" => {
+                let Some(Value::List(items)) = args.first() else {
+                    return Err(self.err(start, "Map.from 需要一个 MapEntry 列表"));
+                };
+                let items = items.borrow().clone();
+                let mut out: Vec<(Value, Value)> = Vec::new();
+                for item in items {
+                    let Value::Record { name, fields } = &item else {
+                        return Err(self.err(start, "Map.from 的元素必须是 MapEntry"));
+                    };
+                    if name != "MapEntry" {
+                        return Err(self.err(start, "Map.from 的元素必须是 MapEntry"));
+                    }
+                    let field = |want: &str| {
+                        fields
+                            .iter()
+                            .find(|(f, _)| f == want)
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or(Value::Null)
+                    };
+                    let key = field("key");
+                    let value = field("value");
+                    // 后来者胜：旧键原位删除，新值追加到末尾。
+                    out.retain(|(existing, _)| *existing != key);
+                    out.push((key, value));
+                }
+                Value::Map(out)
+            }
+            "Log.enabled" => {
+                let level = match args.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                    None => return Err(self.err(start, "Log.enabled 需要级别名")),
+                };
+                Value::Bool(crate::log::enabled(&level))
             }
             "Iter.repeat" => {
                 self.iters.push(crate::iter::Iter::repeat(first.clone()));
@@ -3477,6 +3552,16 @@ impl<'a> Interp<'a> {
                 }
                 "keys" => Ok(Some(Value::list(entries.iter().map(|(k, _)| k.clone()).collect()))),
                 "values" => Ok(Some(Value::list(entries.iter().map(|(_, v)| v.clone()).collect()))),
+                // List 到 Map 的唯一入口是 Map.from；这是 Map 到 List 的唯一出口。
+                "entries" => Ok(Some(Value::list(
+                    entries
+                        .iter()
+                        .map(|(k, v)| Value::Record {
+                            name: "MapEntry".to_string(),
+                            fields: vec![("key".to_string(), k.clone()), ("value".to_string(), v.clone())],
+                        })
+                        .collect(),
+                ))),
                 "contains" => {
                     let key = args.first().cloned().unwrap_or(Value::Null);
                     Ok(Some(Value::Bool(entries.iter().any(|(k, _)| *k == key))))
@@ -4202,6 +4287,73 @@ mod tests {
     fn log_level_filters() {
         let src = "Log.setLevel(\"error\")\nLog.info(\"dropped\")\nprint(Log.level())\n";
         assert_eq!(out(src), "error\n");
+    }
+
+    #[test]
+    fn datetime_static_api_works_and_time_aliases_agree() {
+        // 文档 API 是 DateTime.*；Time.* 是同义别名（见 docs/stdlib/core/time.md）
+        let from_unix = "let t = DateTime.fromUnix(1795368605)\nprint(t.toIso())\nprint(t.offsetMinutes)\n";
+        let via_alias = "let t = Time.fromUnix(1795368605)\nprint(t.toIso())\nprint(t.offsetMinutes)\n";
+        assert_eq!(out(from_unix), "2026-11-22T17:30:05.000+00:00\n0\n");
+        assert_eq!(out(via_alias), out(from_unix));
+        // now() 的偏移恒为 0（UTC）
+        let now = "let t = DateTime.now()\nprint(t.offsetMinutes)\nprint(t.unixMillis > 0)\n";
+        assert_eq!(out(now), "0\ntrue\n");
+        // parse 返回 Result，Time.parse 与之等价
+        let parse = "switch DateTime.parse(\"2026-11-23T01:30:05+08:00\") { Ok(t) => print(t.toIso()) Err(e) => print(e.message()) }\n";
+        let parse_alias = "switch Time.parse(\"2026-11-23T01:30:05+08:00\") { Ok(t) => print(t.toIso()) Err(e) => print(e.message()) }\n";
+        assert_eq!(out(parse), "2026-11-23T01:30:05.000+08:00\n");
+        assert_eq!(out(parse_alias), out(parse));
+    }
+
+    #[test]
+    fn time_constants_are_iso_patterns() {
+        // 常量取值与 toIso() / toDate() 的输出形状自洽（见 time.md 占位符表）
+        let src = "print(Time.Constants.Iso8601)\nprint(Time.Constants.IsoDate)\n";
+        assert_eq!(
+            out(src),
+            format!("{}\n{}\n", crate::time::ISO_8601_PATTERN, crate::time::ISO_DATE_PATTERN)
+        );
+        let error = run("print(Time.Constants)").unwrap_err();
+        assert_eq!(error.message, "Time.Constants 是只读命名空间，不能单独取值");
+    }
+
+    #[test]
+    fn map_entries_and_from_roundtrip() {
+        let src = "let m = { \"a\": 1, \"b\": 2 }\nlet es = m.entries()\nprint(es)\nprint(es.length)\nlet back = Map.from(es)\nprint(back)\nfor e in es { print(\"{e.key}={e.value}\") }\n";
+        assert_eq!(
+            out(src),
+            "[MapEntry { key: a, value: 1 }, MapEntry { key: b, value: 2 }]\n2\n{a: 1, b: 2}\na=1\nb=2\n"
+        );
+    }
+
+    #[test]
+    fn map_from_duplicate_keys_keep_the_last_value() {
+        // 重复键后者胜（map.md 函数表）
+        let src = "let es = [MapEntry(key: \"x\", value: 1), MapEntry(key: \"y\", value: 9), MapEntry(key: \"x\", value: 2)]\nlet m = Map.from(es)\nprint(m)\nprint(m.get(\"x\"))\nprint(m.length)\n";
+        assert_eq!(out(src), "{y: 9, x: 2}\n2\n2\n");
+    }
+
+    #[test]
+    fn log_enabled_follows_the_threshold() {
+        // error 是最高档：无论当前阈值是多少都必须输出，因此这条断言与并发测试无关
+        assert_eq!(out("print(Log.enabled(.error))\n"), "true\n");
+        // 未知级别一律 false（签名返回 Boolean，没有第三态）
+        assert_eq!(out("print(Log.enabled(.nope))\n"), "false\n");
+        // 当前阈值自身必然"已启用"
+        assert_eq!(
+            out("let l = Log.level()\nprint(Log.enabled(l))\n"),
+            "true\n"
+        );
+    }
+
+    #[test]
+    fn duration_seconds_builds_millis() {
+        // Duration.seconds(n) 与 Time.duration("s", n) 是同一语义（见 time.md）
+        let seconds = "let d = Duration.seconds(90)\nprint(d)\nprint(d.toMillis())\n";
+        let unit_pair = "let d = Time.duration(\"s\", 90)\nprint(d)\nprint(d.toMillis())\n";
+        assert_eq!(out(seconds), "Duration { millis: 90000 }\n90000\n");
+        assert_eq!(out(unit_pair), out(seconds));
     }
 
     #[test]

@@ -747,6 +747,8 @@ enum Vty {
     NoneTy,
     List(Box<Vty>),
     Map(Box<Vty>, Box<Vty>),
+    /// `MapEntry<K, V>`：`Map.entries()` 的元素类型，也是 `Map.from` 的入参元素。
+    MapEntry(Box<Vty>, Box<Vty>),
     Nullable(Box<Vty>),
     Result(Box<Vty>, Box<Vty>),
     Named(String),
@@ -768,6 +770,7 @@ impl Vty {
             Vty::Unknown => false,
             Vty::List(inner) => inner.is_concrete(),
             Vty::Map(key, value) => key.is_concrete() && value.is_concrete(),
+            Vty::MapEntry(key, value) => key.is_concrete() && value.is_concrete(),
             Vty::Nullable(inner) => inner.is_concrete(),
             Vty::Result(ok, err) => ok.is_concrete() && err.is_concrete(),
             _ => true,
@@ -783,6 +786,7 @@ impl Vty {
             Vty::NoneTy => "None".to_string(),
             Vty::List(inner) => format!("List<{}>", inner.describe()),
             Vty::Map(k, v) => format!("Map<{}, {}>", k.describe(), v.describe()),
+            Vty::MapEntry(k, v) => format!("MapEntry<{}, {}>", k.describe(), v.describe()),
             Vty::Nullable(inner) => format!("{}?", inner.describe()),
             Vty::Result(ok, err) => format!("Result<{}, {}>", ok.describe(), err.describe()),
             Vty::Named(name) => name.clone(),
@@ -830,6 +834,9 @@ impl From<&Vty> for OverloadType {
                 Box::new(OverloadType::from(&**err)),
             ),
             Vty::Named(name) => OverloadType::Named(name.clone()),
+            // MapEntry 没有进重载决议用的 SigType：条目流不参与重载匹配，
+            // 落成 Unknown 与「推不出来」同一档（不误报，也不假装匹配）。
+            Vty::MapEntry(_, _) => OverloadType::Unknown,
             Vty::Unknown => OverloadType::Unknown,
         }
     }
@@ -883,6 +890,7 @@ fn is_sub_vty(actual: &Vty, expected: &Vty) -> bool {
         (Vty::List(a), Vty::List(b)) => is_sub_vty(a, b),
         (Vty::Result(a1, b1), Vty::Result(a2, b2)) => is_sub_vty(a1, a2) && is_sub_vty(b1, b2),
         (Vty::Map(ak, av), Vty::Map(bk, bv)) => is_sub_vty(ak, bk) && is_sub_vty(av, bv),
+        (Vty::MapEntry(ak, av), Vty::MapEntry(bk, bv)) => is_sub_vty(ak, bk) && is_sub_vty(av, bv),
         (Vty::Named(a), Vty::Named(b)) => a == b,
         _ => false,
     }
@@ -1265,6 +1273,13 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
                                 return ty;
                             }
                         }
+                        // Map.from 的 K / V 从实参的 List<MapEntry<K, V>> 反推：
+                        // 生成表里的签名带 K / V，没有接收者可供绑定。
+                        if base == "Map" && member == "from" {
+                            if let Some(ty) = map_from_vty(node, env) {
+                                return ty;
+                            }
+                        }
                         if let Some(ty) = stdlib_member_vty(&base, &member, true) {
                             return ty;
                         }
@@ -1399,6 +1414,37 @@ fn builtin_constructor_vty(name: &str, call: &Node, env: &TyEnv) -> Vty {
             .unwrap_or(Vty::Unknown)
     };
     match name {
+        // MapEntry(key:, value:) 是 entries() 的元素构造器（见 map.md）
+        "MapEntry" => {
+            let mut key = Vty::Unknown;
+            let mut value = Vty::Unknown;
+            let mut positional = 0usize;
+            for param in call.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
+                let ty = param
+                    .children
+                    .first()
+                    .map(|expr| infer_vty(expr, env))
+                    .unwrap_or(Vty::Unknown);
+                match param.text.as_deref() {
+                    Some("key") => key = ty,
+                    Some("value") => value = ty,
+                    Some(_) => {}
+                    None => {
+                        if positional == 0 {
+                            key = ty;
+                        } else if positional == 1 {
+                            value = ty;
+                        }
+                        positional += 1;
+                    }
+                }
+            }
+            if key.is_known() && value.is_known() {
+                Vty::MapEntry(Box::new(key), Box::new(value))
+            } else {
+                Vty::Unknown
+            }
+        }
         "Integer" => Vty::Int,
         "Number" => Vty::Num,
         "Ok" => Vty::Result(Box::new(arg(0)), Box::new(Vty::Unknown)),
@@ -1556,6 +1602,20 @@ fn vty_of_type_text(text: &str) -> Vty {
         }
         return Vty::Unknown;
     }
+    if let Some(rest) = text.strip_prefix("MapEntry<") {
+        let inner = rest.trim_end_matches('>');
+        let parts = split_generic_args(inner);
+        if parts.len() == 2 {
+            let key = vty_of_type_text(&parts[0]);
+            let value = vty_of_type_text(&parts[1]);
+            return if key.is_known() && value.is_known() {
+                Vty::MapEntry(Box::new(key), Box::new(value))
+            } else {
+                Vty::Unknown
+            };
+        }
+        return Vty::Unknown;
+    }
     if let Some(rest) = text.strip_prefix("Result<") {
         let inner = rest.trim_end_matches('>');
         let parts = split_generic_args(inner);
@@ -1609,7 +1669,7 @@ fn stdlib_member_vty(type_name: &str, member: &str, want_static: bool) -> Option
 fn type_params_of(owner: &str) -> &'static [&'static str] {
     match owner {
         "List" | "Iter" => &["T"],
-        "Map" => &["K", "V"],
+        "Map" | "MapEntry" => &["K", "V"],
         "Result" => &["T", "E"],
         _ => &[],
     }
@@ -1623,6 +1683,7 @@ fn owner_and_args(vty: &Vty) -> Option<(&'static str, Vec<Vty>)> {
         Vty::Num => Some(("Number", vec![])),
         Vty::List(inner) => Some(("List", vec![(**inner).clone()])),
         Vty::Map(k, v) => Some(("Map", vec![(**k).clone(), (**v).clone()])),
+        Vty::MapEntry(k, v) => Some(("MapEntry", vec![(**k).clone(), (**v).clone()])),
         Vty::Result(a, b) => Some(("Result", vec![(**a).clone(), (**b).clone()])),
         Vty::Named(name) => Some((Box::leak(name.clone().into_boxed_str()) as &str, vec![])),
         _ => None,
@@ -1643,7 +1704,13 @@ fn instantiate_return(text: &str, bindings: &HashMap<String, Vty>) -> Vty {
     if let Some(bound) = bindings.get(text) {
         return bound.clone();
     }
-    for (prefix, arity) in [("List<", 1usize), ("Iter<", 1), ("Map<", 2), ("Result<", 2)] {
+    for (prefix, arity) in [
+        ("List<", 1usize),
+        ("Iter<", 1),
+        ("Map<", 2),
+        ("MapEntry<", 2),
+        ("Result<", 2),
+    ] {
         if let Some(rest) = text.strip_prefix(prefix) {
             let parts = split_generic_args(rest.trim_end_matches('>'));
             if parts.len() != arity {
@@ -1663,10 +1730,14 @@ fn instantiate_return(text: &str, bindings: &HashMap<String, Vty>) -> Vty {
                 }
                 _ => {
                     if args[0].is_known() && args[1].is_known() {
-                        if prefix == "Result<" {
-                            Vty::Result(Box::new(args[0].clone()), Box::new(args[1].clone()))
-                        } else {
-                            Vty::Map(Box::new(args[0].clone()), Box::new(args[1].clone()))
+                        match prefix {
+                            "Result<" => {
+                                Vty::Result(Box::new(args[0].clone()), Box::new(args[1].clone()))
+                            }
+                            "MapEntry<" => {
+                                Vty::MapEntry(Box::new(args[0].clone()), Box::new(args[1].clone()))
+                            }
+                            _ => Vty::Map(Box::new(args[0].clone()), Box::new(args[1].clone())),
                         }
                     } else {
                         Vty::Unknown
@@ -1715,6 +1786,26 @@ fn stdlib_constant_vty(path: &str) -> Option<Vty> {
         }
     }
     None
+}
+
+/// `Map.from(entries)` 的返回类型：K / V 取自实参元素的 `MapEntry<K, V>`。
+///
+/// 生成表里的签名是 `Map.from(entries: List<MapEntry<K, V>>) -> Map<K, V>`，
+/// 静态调用没有接收者可绑定 K / V，只能从实参类型反推；推不出来就放行（Unknown）。
+fn map_from_vty(call: &Node, env: &TyEnv) -> Option<Vty> {
+    let arg = call
+        .children
+        .iter()
+        .skip(1)
+        .filter(|c| c.kind == NodeKind::Param)
+        .find_map(|p| p.children.first())?;
+    match infer_vty(arg, env) {
+        Vty::List(inner) => match *inner {
+            Vty::MapEntry(k, v) => Some(Vty::Map(k, v)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// `Math.*` 静态调用的返回类型。
@@ -2269,6 +2360,35 @@ greet(pi)
         assert!(messages(ok).is_empty(), "{:?}", messages(ok));
         let found = messages("let x: Number = 2.5\nlet n: Integer = x.abs()\n");
         assert!(found.iter().any(|m| m.contains("初值是 Number")), "{found:?}");
+    }
+
+    #[test]
+    fn new_stdlib_apis_have_return_types() {
+        // DateTime.now / Duration.seconds / Log.enabled / Map.from 的返回类型都要能推出来
+        let ok = "let t: DateTime = DateTime.now()\nlet d: Duration = Duration.seconds(1)\nlet e: Boolean = Log.enabled(.debug)\nlet c: Text = Time.Constants.Iso8601\nlet m: Map<Text, Integer> = { \"a\": 1 }\nlet back: Map<Text, Integer> = Map.from(m.entries())\nprint(t)\nprint(d)\nprint(e)\nprint(c)\nprint(back)\n";
+        assert!(messages(ok).is_empty(), "{:?}", messages(ok));
+        // Map.from 的 K / V 从实参的 List<MapEntry<K, V>> 反推
+        let found = messages(
+            "let m: Map<Text, Integer> = { \"a\": 1 }\nlet back = Map.from(m.entries())\nlet n: Integer = back\nprint(n)\n",
+        );
+        assert!(
+            found.iter().any(|m| m.contains("Map<Text, Integer>")),
+            "{found:?}"
+        );
+        // entries() 的元素类型是 List<MapEntry<...>>，不是裸 Unknown
+        let ok = "let m: Map<Text, Integer> = { \"a\": 1 }\nlet es = m.entries()\nlet back: Map<Text, Integer> = Map.from(es)\nprint(back)\n";
+        assert!(messages(ok).is_empty(), "{:?}", messages(ok));
+        // Duration.seconds 不是 Integer
+        let found = messages("let n: Integer = Duration.seconds(1)\nprint(n)\n");
+        assert!(found.iter().any(|m| m.contains("初值是 Duration")), "{found:?}");
+        // Log.enabled 是 Boolean（不是 None / Unknown）
+        let found = messages(
+            "let n = Log.enabled(.debug)\nlet bad: Integer = n\nprint(bad)\n",
+        );
+        assert!(
+            found.iter().any(|m| m.contains("初值是 Boolean")),
+            "{found:?}"
+        );
     }
 
     #[test]

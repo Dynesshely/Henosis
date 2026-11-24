@@ -51,6 +51,8 @@ pub struct Backend<'a> {
     record_lists: std::collections::HashMap<String, String>,
     /// 函数名 → 返回的记录列表的元素记录名
     fn_rlist_returns: std::collections::HashMap<String, String>,
+    /// 变量名 → 是 MapEntry 列表（hi_entries，见 map.md 的 entries() / Map.from）
+    entry_lists: HashSet<String>,
     /// 变量名 → 是共享单元（hi_cell*）
     cells: HashSet<String>,
     /// 变量名 → 是 DateTime 值
@@ -120,6 +122,7 @@ pub fn compile(src: &str) -> Result<String, String> {
         maps: HashSet::new(),
         record_lists: std::collections::HashMap::new(),
         fn_rlist_returns: std::collections::HashMap::new(),
+        entry_lists: HashSet::new(),
         cells: HashSet::new(),
         datetimes: HashSet::new(),
         durations: HashSet::new(),
@@ -188,6 +191,13 @@ static hi_dt_result hi_time_parse(const char *text) {
     }
     result.error = error;
     return result;
+}
+
+static hi_datetime hi_time_from_unix(hi_int seconds) {
+    hi_datetime value;
+    value.unix_millis = hi_time_unix_millis(seconds);
+    value.offset_minutes = 0;
+    return value;
 }
 
 static hi_datetime hi_time_now(hi_int offset_minutes) {
@@ -374,6 +384,23 @@ impl<'a> Backend<'a> {
         }
     }
 
+    /// `[MapEntry(...), ...]` 这种列表字面量：元素全是 MapEntry 构造调用。
+    ///
+    /// 它对应 `List<MapEntry<K, V>>`，但 C 侧用「键数组 + 值数组」（hi_entries）
+    /// 表示，与 hi_rlist 不是同一套存储，必须在 record_element_of_expr 之前判掉。
+    fn is_mapentry_list(node: &Node) -> bool {
+        node.kind == NodeKind::List
+            && !node.children.is_empty()
+            && node.children.iter().all(|child| {
+                child.kind == NodeKind::Call
+                    && child
+                        .children
+                        .first()
+                        .and_then(|c| c.text.as_deref())
+                        .is_some_and(|name| name == "MapEntry")
+            })
+    }
+
     /// 表达式本身是记录列表时，返回元素记录名。
     fn record_element_of_expr(&self, node: &Node) -> Option<String> {
         if node.kind != NodeKind::List || node.children.is_empty() {
@@ -474,6 +501,21 @@ impl<'a> Backend<'a> {
     }
 
     fn collect(&mut self, node: &Node) {
+        // MapEntry 是内建记录（见 map.md）：只有程序真的用到 entries / Map.from /
+        // MapEntry 时才登记，避免给每个程序都塞一个用不到的 typedef 与打印器。
+        if !self.records.contains_key("MapEntry")
+            && (self.src.contains("MapEntry")
+                || self.src.contains("entries(")
+                || self.src.contains("Map.from"))
+        {
+            self.records.insert(
+                "MapEntry".to_string(),
+                vec![
+                    ("key".to_string(), "const char*".to_string()),
+                    ("value".to_string(), "hi_int".to_string()),
+                ],
+            );
+        }
         if node.kind == NodeKind::Fn {
             if let Some(name) = &node.text {
                 self.fns.insert(name.clone());
@@ -1431,6 +1473,15 @@ impl<'a> Backend<'a> {
             self.line(format!("hi_map {name} = {value};"));
             return Ok(());
         }
+        if ty == "hi_entries" {
+            self.entry_lists.insert(name.clone());
+            self.line(format!("hi_entries {name} = {value};"));
+            return Ok(());
+        }
+        if ty == "hi_mapentry" {
+            self.line(format!("MapEntry {name} = {value};"));
+            return Ok(());
+        }
         if ty == "hi_cell*" {
             self.cells.insert(name.clone());
             self.line(format!("hi_cell *{name} = {value};"));
@@ -1514,6 +1565,9 @@ impl<'a> Backend<'a> {
                 }
                 if self.maps.contains(&name) {
                     return "hi_map".to_string();
+                }
+                if self.entry_lists.contains(&name) {
+                    return "hi_entries".to_string();
                 }
                 if self.cells.contains(&name) {
                     return "hi_cell*".to_string();
@@ -1599,8 +1653,16 @@ impl<'a> Backend<'a> {
                         .unwrap_or_else(|| "hi_int".to_string())
                 }
             }
+            // 前导点隐式成员（.debug / .upper）：解释器求值成不带点的字符串
+            NodeKind::DotName => "const char*".to_string(),
+            // 前导点隐式成员（.debug / .upper）：解释器求值成不带点的字符串
+            NodeKind::DotName => "const char*".to_string(),
             NodeKind::Map => "hi_map".to_string(),
             NodeKind::List | NodeKind::ListFill => {
+                // [MapEntry(...), ...] 是 List<MapEntry<K, V>>；C 侧用 hi_entries
+                if Self::is_mapentry_list(node) {
+                    return "hi_entries".to_string();
+                }
                 if self.record_element_of_expr(node).is_some() {
                     return "hi_rlist".to_string();
                 }
@@ -1644,6 +1706,9 @@ impl<'a> Backend<'a> {
                     if path == "Integer.Constants" || crate::eval::integer_constant(&path).is_some()
                     {
                         return "hi_int".to_string();
+                    }
+                    if path == "Time.Constants" || crate::time::time_constant(&path).is_some() {
+                        return "const char*".to_string();
                     }
                 }
                 let label = node.text.clone().unwrap_or_default();
@@ -1703,11 +1768,17 @@ impl<'a> Backend<'a> {
                         "Process.get" => return "hi_opt_str".to_string(),
                         "Log.setLevel" => return "hi_result".to_string(),
                         "Log.level" => return "const char*".to_string(),
-                        "Time.parse" => return "hi_dt_result".to_string(),
+                        "Log.enabled" => return "int".to_string(),
+                        "Time.parse" | "DateTime.parse" => return "hi_dt_result".to_string(),
+                        "Map.from" => return "hi_map".to_string(),
+                        "Duration.seconds" => return "hi_duration".to_string(),
+                        "Time.fromMillis" | "DateTime.fromUnix" | "Time.fromUnix" => {
+                            return "hi_datetime".to_string()
+                        }
                         "Regex.compile" => return "hi_regex_result".to_string(),
                         "Json.parse" => return "hi_json_result".to_string(),
                         "Json.stringify" => return "hi_str_result".to_string(),
-                        "Time.now" => return "hi_datetime".to_string(),
+                        "Time.now" | "DateTime.now" => return "hi_datetime".to_string(),
                         "Time.duration" => return "hi_duration".to_string(),
                         "Log.debug" | "Log.info" | "Log.warn" | "Log.error" => {
                             return "hi_int".to_string()
@@ -1866,6 +1937,14 @@ impl<'a> Backend<'a> {
                                 .trim_start_matches("?.")
                                 .trim_start_matches('.'),
                         );
+                        // Map.entries()：hi_map → hi_entries（见 map.md）
+                        if method == "entries" {
+                            if let Some(receiver) = callee.children.first() {
+                                if self.expr_ctype(receiver) == "hi_map" {
+                                    return "hi_entries".to_string();
+                                }
+                            }
+                        }
                         if let Some(receiver) = callee.children.first() {
                             let base = receiver.text.clone().unwrap_or_default();
                             let owner = self
@@ -2240,6 +2319,51 @@ impl<'a> Backend<'a> {
             .iter()
             .filter_map(|c| c.text.clone())
             .collect();
+        // MapEntry 列表：for entry in m.entries() / for entry in es（见 map.md 示例）
+        let entries_source = match iterable.kind {
+            NodeKind::Name => {
+                let name = iterable.text.clone().unwrap_or_default();
+                if self.entry_lists.contains(&name) {
+                    Some(self.emit_expr(iterable)?)
+                } else {
+                    None
+                }
+            }
+            NodeKind::Call => {
+                if self.expr_ctype(iterable) == "hi_entries" {
+                    Some(self.emit_expr(iterable)?)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(source) = entries_source {
+            if bindings.is_empty() {
+                return Err("for 绑定为空".into());
+            }
+            let holder = self.fresh();
+            self.line(format!("hi_entries {holder} = {source};"));
+            let index_name = self.fresh();
+            self.declare_int(&index_name);
+            self.line(format!(
+                "for (hi_int {index_name} = 0; {index_name} < {holder}.len; {index_name}++) {{"
+            ));
+            self.indent += 1;
+            let entry = bindings.last().cloned().unwrap_or_default();
+            if bindings.len() >= 2 {
+                self.declare_int(&bindings[0]);
+                self.line(format!("hi_int {} = {index_name};", bindings[0]));
+            }
+            self.line(format!(
+                "MapEntry {entry} = (MapEntry){{ {holder}.keys[{index_name}], {holder}.values[{index_name}] }};"
+            ));
+            self.record_vars.insert(entry, "MapEntry".to_string());
+            self.emit_stmt(body)?;
+            self.indent -= 1;
+            self.line("}".to_string());
+            return Ok(());
+        }
         if iterable.kind == NodeKind::Name {
             let list_name = iterable.text.clone().unwrap_or_default();
             if let Some(record) = self.record_lists.get(&list_name).cloned() {
@@ -2324,10 +2448,18 @@ impl<'a> Backend<'a> {
             NodeKind::Unary => self.emit_unary(node),
             NodeKind::Binary => self.emit_binary(node),
             NodeKind::Call => self.emit_call(node),
+            // 前导点隐式成员：.debug 在解释器里就是字符串 "debug"（去掉点）
+            NodeKind::DotName => Ok(c_string(&node.text.clone().unwrap_or_default())),
             NodeKind::Member => {
                 if let Some(path) = crate::parser::member_path(node) {
-                    if path == "Math.Constants" || path == "Integer.Constants" {
+                    if path == "Math.Constants"
+                        || path == "Integer.Constants"
+                        || path == "Time.Constants"
+                    {
                         return Err(format!("{path} 是只读命名空间，不能单独取值"));
+                    }
+                    if let Some(value) = crate::time::time_constant(&path) {
+                        return Ok(c_string(value));
                     }
                     if let Some(value) = crate::eval::math_constant(&path) {
                         return Ok(format!("{value:?}"));
@@ -2355,7 +2487,7 @@ impl<'a> Backend<'a> {
                 if field == "length"
                     && matches!(
                         self.expr_ctype(inner).as_str(),
-                        "hi_ilist" | "hi_slist" | "hi_map"
+                        "hi_ilist" | "hi_slist" | "hi_map" | "hi_entries"
                     )
                 {
                     return Ok(format!("{base}.len"));
@@ -2421,6 +2553,41 @@ impl<'a> Backend<'a> {
                 ));
             }
             NodeKind::List => {
+                // [MapEntry(key: ..., value: ...), ...] → hi_entries（并行数组）
+                if Self::is_mapentry_list(node) {
+                    let mut keys = Vec::new();
+                    let mut values = Vec::new();
+                    for child in &node.children {
+                        let mut key = "\"\"".to_string();
+                        let mut value = "0".to_string();
+                        for param in child
+                            .children
+                            .iter()
+                            .skip(1)
+                            .filter(|c| c.kind == NodeKind::Param)
+                        {
+                            let Some(expr) = param.children.first() else {
+                                continue;
+                            };
+                            let rendered = self.emit_expr(expr)?;
+                            match param.text.as_deref() {
+                                Some("key") => key = rendered,
+                                Some("value") => value = rendered,
+                                _ => {}
+                            }
+                        }
+                        keys.push(key);
+                        values.push(value);
+                    }
+                    let count = keys.len();
+                    let key_arr = format!("hi_ek_{}", self.arrays.len());
+                    self.arrays.push((key_arr.clone(), keys));
+                    let val_arr = format!("hi_ev_{}", self.arrays.len());
+                    self.arrays.push((val_arr.clone(), values));
+                    return Ok(format!(
+                        "(hi_entries){{ {count}, {key_arr}, {val_arr} }}"
+                    ));
+                }
                 // 记录列表：元素是指向记录的指针，元素本身由 hi_record_box 复制
                 if let Some(record) = self.record_element_of_expr(node) {
                     let mut items = Vec::new();
@@ -3133,6 +3300,13 @@ impl<'a> Backend<'a> {
                         let key = args.first().cloned().unwrap_or_else(|| "\"\"".to_string());
                         format!("hi_map_get({value}.len, {value}.keys, {value}.values, {key})")
                     }
+                    // 唯一出口：Map → List<MapEntry>（见 map.md）
+                    "entries" => {
+                        let holder = self.fresh();
+                        format!(
+                            "({{ hi_map {holder} = {value};                              (hi_entries){{ {holder}.len, {holder}.keys, {holder}.values }}; }})"
+                        )
+                    }
                     other => return Err(format!("C 后端不支持的映射方法 {other}")),
                 };
                 return Ok(rendered);
@@ -3340,12 +3514,25 @@ impl<'a> Backend<'a> {
     ///
     /// DateTime / Duration / Result<DateTime> 是结构体，必须拆字段传给运行时打印函数；
     /// 其余类型沿用 `hi_print_<type>` 的单实参形式。
-    fn print_call(&self, node: &Node, rendered: &str) -> String {
+    fn print_call(&mut self, node: &Node, rendered: &str) -> String {
         match self.expr_ctype(node).as_str() {
             "hi_datetime" => format!(
                 "hi_print_datetime_fields({rendered}.unix_millis, {rendered}.offset_minutes)"
             ),
             "hi_duration" => format!("hi_print_duration_fields({rendered})"),
+            // 单次求值：rendered 可能是带分配的语句表达式，取三份字段不能重复求值
+            "hi_entries" => {
+                let holder = self.fresh();
+                format!(
+                    "({{ hi_entries {holder} = {rendered};                      hi_print_entries_fields({holder}.len, {holder}.keys, {holder}.values); 0; }})"
+                )
+            }
+            "hi_map" => {
+                let holder = self.fresh();
+                format!(
+                    "({{ hi_map {holder} = {rendered}; hi_print_map_fields({holder}.len, {holder}.keys, {holder}.values); 0; }})"
+                )
+            }
             "hi_dt_result" => format!(
                 "hi_print_dt_result_fields({rendered}.is_err, {rendered}.value.unix_millis, {rendered}.value.offset_minutes, {rendered}.error)"
             ),
@@ -3512,6 +3699,7 @@ impl<'a> Backend<'a> {
                 | "Process.architecture"
                 | "Log.setLevel"
                 | "Log.level"
+                | "Log.enabled"
                 | "Log.debug"
                 | "Log.info"
                 | "Log.warn"
@@ -3519,6 +3707,13 @@ impl<'a> Backend<'a> {
                 | "Time.parse"
                 | "Time.now"
                 | "Time.duration"
+                | "Time.fromMillis"
+                | "Time.fromUnix"
+                | "DateTime.now"
+                | "DateTime.parse"
+                | "DateTime.fromUnix"
+                | "Duration.seconds"
+                | "Map.from"
                 | "Regex.compile"
                 | "Json.parse"
                 | "Json.stringify"
@@ -3803,6 +3998,27 @@ impl<'a> Backend<'a> {
             "Process.platform" => Ok(Some("hi_platform()".to_string())),
             "Process.architecture" => Ok(Some(format!("\"{}\"", std::env::consts::ARCH))),
             "Log.level" => Ok(Some("hi_log_level()".to_string())),
+            // .debug / .info 是 DotName：直接取节点文本，不能当普通表达式生成
+            "Log.enabled" => {
+                let Some(expr) = first_expr else {
+                    return Err("Log.enabled 需要级别名".into());
+                };
+                let level = match expr.kind {
+                    NodeKind::DotName => expr.text.clone().unwrap_or_default(),
+                    NodeKind::Literal => expr
+                        .text
+                        .clone()
+                        .unwrap_or_default()
+                        .trim_matches('"')
+                        .to_string(),
+                    _ => {
+                        return Err(
+                            "C 后端的 Log.enabled 只接受 .level 或字符串字面量".into()
+                        )
+                    }
+                };
+                Ok(Some(format!("hi_log_enabled({})", c_string(&level))))
+            }
             "Log.setLevel" => {
                 let Some(expr) = first_expr else {
                     return Err("Log.setLevel 需要级别名".into());
@@ -3815,24 +4031,87 @@ impl<'a> Backend<'a> {
                 let rendered = self.emit_log_write(level, node)?;
                 Ok(Some(rendered))
             }
-            "Time.parse" => {
+            "Time.parse" | "DateTime.parse" => {
                 let Some(expr) = first_expr else {
-                    return Err("Time.parse 需要字符串实参".into());
+                    return Err(format!("{qualified} 需要字符串实参"));
                 };
                 if self.expr_ctype(expr) != "const char*" {
-                    return Err("Time.parse 需要字符串实参".into());
+                    return Err(format!("{qualified} 需要字符串实参"));
                 }
                 let arg = self.emit_expr(expr)?;
                 self.used_time = true;
                 Ok(Some(format!("hi_time_parse({arg})")))
             }
-            "Time.now" => {
+            "Time.now" | "DateTime.now" => {
                 let offset = match first_expr {
                     Some(expr) => self.emit_expr(expr)?,
                     None => "0".to_string(),
                 };
                 self.used_time = true;
                 Ok(Some(format!("hi_time_now({offset})")))
+            }
+            "Time.fromMillis" => {
+                let millis = match first_expr {
+                    Some(expr) => self.emit_expr(expr)?,
+                    None => "0".to_string(),
+                };
+                let offset = match params.get(1).and_then(|p| p.children.first()) {
+                    Some(expr) => self.emit_expr(expr)?,
+                    None => "0".to_string(),
+                };
+                self.used_time = true;
+                Ok(Some(format!(
+                    "((hi_datetime){{ {millis}, {offset} }})"
+                )))
+            }
+            "Time.fromUnix" | "DateTime.fromUnix" => {
+                let Some(expr) = first_expr else {
+                    return Err(format!("{qualified} 需要秒数"));
+                };
+                let ty = self.expr_ctype(expr);
+                let value = self.emit_expr(expr)?;
+                let value = if ty == "hi_float" {
+                    format!("(hi_int)({value})")
+                } else {
+                    value
+                };
+                self.used_time = true;
+                Ok(Some(format!("hi_time_from_unix({value})")))
+            }
+            // Duration 在 C 侧就是毫秒整数；seconds 走同一个「秒 → 毫秒」入口
+            "Duration.seconds" => {
+                let Some(expr) = first_expr else {
+                    return Err("Duration.seconds 需要秒数".into());
+                };
+                let ty = self.expr_ctype(expr);
+                let value = self.emit_expr(expr)?;
+                let value = if ty == "hi_float" {
+                    format!("(hi_int)({value})")
+                } else {
+                    value
+                };
+                self.used_time = true;
+                Ok(Some(format!("((hi_duration)hi_time_unix_millis({value}))")))
+            }
+            // 重复键后者胜由运行时统一处理（与解释器同一策略）
+            "Map.from" => {
+                let Some(expr) = first_expr else {
+                    return Err("Map.from 需要 MapEntry 列表".into());
+                };
+                if self.expr_ctype(expr) != "hi_entries" {
+                    return Err(
+                        "C 后端的 Map.from 只接受 m.entries() 或 [MapEntry(...)] 字面量"
+                            .into(),
+                    );
+                }
+                let value = self.emit_expr(expr)?;
+                let entries = self.fresh();
+                let out_len = self.fresh();
+                let out_keys = self.fresh();
+                let out_values = self.fresh();
+                Ok(Some(format!(
+                    "({{ hi_entries {entries} = {value}; hi_int {out_len} = 0;                      const char **{out_keys} = 0; hi_int *{out_values} = 0;                      hi_map_from_entries_ptr({entries}.len, {entries}.keys, {entries}.values,                      &{out_len}, &{out_keys}, &{out_values});                      (hi_map){{ {out_len}, {out_keys}, {out_values} }}; }})"
+                )))
             }
             "Regex.compile" => {
                 let Some(expr) = first_expr else {
@@ -4362,6 +4641,42 @@ mod stdlib_constant_and_error_tests {
     fn integer_constants_namespace_cannot_be_read() {
         let error = compile("print(Integer.Constants)\n").unwrap_err();
         assert_eq!(error, "Integer.Constants 是只读命名空间，不能单独取值");
+    }
+
+    #[test]
+    fn batch1_stdlib_apis_are_lowered() {
+        let code = compile(
+            "print(DateTime.fromUnix(0))
+print(Duration.seconds(90))
+Log.setLevel(.info)
+print(Log.enabled(.debug))
+print(Time.Constants.Iso8601)
+",
+        )
+        .unwrap();
+        assert!(code.contains("hi_time_from_unix("), "{code}");
+        assert!(code.contains("hi_time_unix_millis("), "{code}");
+        assert!(code.contains("hi_log_enabled("), "{code}");
+        assert!(code.contains("{y}-{M}-{d}"), "{code}");
+    }
+
+    #[test]
+    fn map_entries_and_from_are_lowered() {
+        let code = compile(
+            "let m = { \"a\": 1 }\nlet es = m.entries()\nprint(es)\nlet back = Map.from(es)\nprint(back)\n",
+        )
+        .unwrap();
+        assert!(code.contains("hi_entries es = "), "{code}");
+        assert!(code.contains("hi_print_entries_fields("), "{code}");
+        assert!(code.contains("hi_map_from_entries_ptr("), "{code}");
+        assert!(code.contains("hi_print_map_fields("), "{code}");
+    }
+
+    #[test]
+    fn time_constants_namespace_cannot_be_read() {
+        let error = compile("print(Time.Constants)
+").unwrap_err();
+        assert_eq!(error, "Time.Constants 是只读命名空间，不能单独取值");
     }
 
     #[test]

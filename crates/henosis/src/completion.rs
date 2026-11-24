@@ -2826,6 +2826,50 @@ mod tests {
         assert!(alias.contains(&"Constants".to_string()), "{alias:?}");
     }
 
+    /// 批次 1 新增/对齐的四个门面：补全来自 docs/stdlib 的生成表，必须都能列出。
+    #[test]
+    fn s1_time_log_map_duration_members_are_completed() {
+        let datetime = labels(&after("fn f() {\n    DateTime.\n}\n", "DateTime."));
+        for expected in ["now", "parse", "fromUnix"] {
+            assert!(
+                datetime.contains(&expected.to_string()),
+                "DateTime. 缺 {expected}: {datetime:?}"
+            );
+        }
+        // Time 门面保留同义别名，别名字段带说明
+        let time = after("fn f() {\n    Time.\n}\n", "Time.");
+        let time_labels = labels(&time);
+        for expected in ["now", "parse", "fromUnix", "fromMillis", "duration"] {
+            assert!(
+                time_labels.contains(&expected.to_string()),
+                "Time. 缺 {expected}: {time_labels:?}"
+            );
+        }
+        let now = time.iter().find(|item| item.label == "now").unwrap();
+        assert!(now.detail.contains("DateTime") || now.detail.contains("别名"), "{}", now.detail);
+        let duration = labels(&after("fn f() {\n    Duration.\n}\n", "Duration."));
+        assert!(
+            duration.contains(&"seconds".to_string()),
+            "Duration. 缺 seconds: {duration:?}"
+        );
+        let map = labels(&after("fn f() {\n    Map.\n}\n", "Map."));
+        assert!(map.contains(&"from".to_string()), "Map. 缺 from: {map:?}");
+        let log = labels(&after("fn f() {\n    Log.\n}\n", "Log."));
+        assert!(
+            log.contains(&"enabled".to_string()),
+            "Log. 缺 enabled: {log:?}"
+        );
+        // 实例方法同样来自生成表
+        let entries = labels(&after(
+            "fn f(m: Map<Text, Integer>) {\n    m.\n}\n",
+            "m.",
+        ));
+        assert!(
+            entries.contains(&"entries".to_string()),
+            "m. 缺 entries: {entries:?}"
+        );
+    }
+
     #[test]
     fn s1_facade_without_doc_table_stays_empty() {
         let src = "fn f() {\n    Result.\n}\n";

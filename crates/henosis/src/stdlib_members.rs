@@ -25,6 +25,7 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
     ]),
     ("Duration", &[
         ("of", "Duration.of(days: Integer = 0, hours: Integer = 0, minutes: Integer = 0, seconds: Integer = 0) -> Duration", true),
+        ("seconds", "Duration.seconds(n: Integer) -> Duration", true),
         ("parse", "Duration.parse(s: String) -> Result<Duration, TimeError>", true),
         ("to", "d.to(.milliseconds) -> Integer", false),
     ]),
@@ -225,6 +226,11 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
     ("Time", &[
         ("Constants.Iso8601", "Time.Constants.Iso8601: String", true),
         ("Constants.IsoDate", "Time.Constants.IsoDate: String", true),
+        ("now", "Time.now(offsetMinutes: Integer = 0) -> DateTime", true),
+        ("parse", "Time.parse(s: String) -> Result<DateTime, TimeError>", true),
+        ("fromUnix", "Time.fromUnix(seconds: Integer) -> DateTime", true),
+        ("fromMillis", "Time.fromMillis(millis: Integer, offsetMinutes: Integer = 0) -> DateTime", true),
+        ("duration", "Time.duration(unit: String, amount: Integer) -> Duration", true),
     ]),
     ("Url", &[
         ("parse", "Url.parse(s: String) -> Result<Url, NetError>", true),

@@ -7,13 +7,33 @@
 - `DateTime` —— 瞬时（内部按 UTC 基准）+ 显示偏移；偏移永远显式存在。
 - `Duration` —— 精确时长；日历月/年不在本模块（见「待定」）。
 - `DateTime.now()` 返回 UTC；要本地呈现必须显式 `at(...)`。
+- 别名门面 `Time` —— `DateTime` 的静态入口同义词，**不引入第二套语义**：`Time.now` / `Time.parse` /
+  `Time.fromUnix` 与同名的 `DateTime.*` 逐字等价（见下表「别名」行）。`Time.fromMillis` /
+  `Time.duration` 是更底层的形式（毫秒 + 偏移 / 单位对 + 数量），保留以兼容既有程序。
 - 闭合选项集：`Time.fields`（`.year` / `.month` / `.day` / `.hour` / `.minute` / `.second` / `.weekday`）、`Time.units`（`.days` / `.hours` / `.minutes` / `.seconds` / `.milliseconds`）。
 ## 常量
 
 | 名称 | 类型 | 说明 |
 |---|---|---|
-| `Time.Constants.Iso8601` | `String` | ISO-8601 完整时间 pattern，交给 `text` 的 `format` 使用 |
-| `Time.Constants.IsoDate` | `String` | 日期 pattern（`YYYY-MM-DD`），交给 `text` 的 `format` 使用 |
+| `Time.Constants.Iso8601` | `String` | ISO-8601 完整时间 pattern（`{y}-{M}-{d}T{H}:{m}:{s}.{f}{z}`），交给 `text` 的 `format` 使用 |
+| `Time.Constants.IsoDate` | `String` | 日期 pattern（`{y}-{M}-{d}`，即 `YYYY-MM-DD`），交给 `text` 的 `format` 使用 |
+
+### 占位符
+
+两个常量的取值是下面这套自定义 `{…}` 记号，与 `toIso()` / `toDate()` 的输出逐字节对应
+（`2026-11-23T01:30:05.250+08:00` / `2026-11-23`）。这套记号只描述 pattern 常量的内容，
+不改变「格式化归 `text`」的分工。
+
+| 记号 | 含义 | 例子 |
+|---|---|---|
+| `{y}` | 四位年 | `2026` |
+| `{M}` | 两位月 | `11` |
+| `{d}` | 两位日 | `23` |
+| `{H}` | 两位时（24 小时制） | `01` |
+| `{m}` | 两位分 | `30` |
+| `{s}` | 两位秒 | `05` |
+| `{f}` | 三位毫秒 | `250` |
+| `{z}` | 偏移 `+HH:MM`（UTC 写 `+00:00`） | `+08:00` |
 
 
 ## 函数表
@@ -29,10 +49,16 @@
 | `part` | `t.part(.year) -> Integer` | 按当前偏移读日历字段 |
 | `truncate` | `t.truncate(.day) -> DateTime` | 截断到单位边界，保留偏移 |
 | `Duration.of` | `Duration.of(days: Integer = 0, hours: Integer = 0, minutes: Integer = 0, seconds: Integer = 0) -> Duration` | 命名实参构造；负数表示反向 |
+| `Duration.seconds` | `Duration.seconds(n: Integer) -> Duration` | 秒数构造；等价于 `Duration.of(seconds: n)` 与 `Time.duration("s", n)` |
 | `Duration.parse` | `Duration.parse(s: String) -> Result<Duration, TimeError>` | ISO-8601 duration，如 `"P1DT2H"` |
 | `Duration.to` | `d.to(.milliseconds) -> Integer` | 换算为整数单位，向零截断 |
 | `unix` | `t.unix -> Integer` | 自 epoch 的秒数（属性，不带括号） |
 | `fromUnix` | `DateTime.fromUnix(seconds: Integer) -> DateTime` | 从秒数构造，偏移为 UTC |
+| `now`（别名） | `Time.now(offsetMinutes: Integer = 0) -> DateTime` | `DateTime.now()` 的等价别名；给非 0 偏移是低层形式，等价于再 `at(...)` |
+| `parse`（别名） | `Time.parse(s: String) -> Result<DateTime, TimeError>` | `DateTime.parse` 的等价别名 |
+| `fromUnix`（别名） | `Time.fromUnix(seconds: Integer) -> DateTime` | `DateTime.fromUnix` 的等价别名 |
+| `fromMillis` | `Time.fromMillis(millis: Integer, offsetMinutes: Integer = 0) -> DateTime` | 低层形式：毫秒 + 偏移分钟；`DateTime.fromUnix` 是它的秒级入口 |
+| `duration` | `Time.duration(unit: String, amount: Integer) -> Duration` | 低层形式：`unit` ∈ `ms`/`s`/`m`/`h`/`d`；`Duration.seconds(n)` ≡ `Time.duration("s", n)` |
 
 ## 示例
 
@@ -49,7 +75,7 @@ let day    = began.at("Asia/Hong_Kong").truncate(.day)
 let spent  = day.until(DateTime.now())          // Duration，可正可负
 let millis = spent.to(.milliseconds)
 
-let label = day.format(Time.ISO_DATE)           // 格式化归 text，本模块不另开一套
+let label = day.format(Time.Constants.IsoDate)  // 格式化归 text，本模块不另开一套
 print("{label} spent {millis} ms, hour {day.part(.hour)}")
 ```
 
@@ -60,11 +86,12 @@ print("{label} spent {millis} ms, hour {day.part(.hour)}")
 - 不读系统本地时区 —— 读环境是平台行为；本地偏移只能由 `std.process` 的环境访问显式取出再传给 `at(...)`。core 不做隐式本地化，否则同一份代码在两台机器上打印不同结果。
 - 不做日历规则（农历、节假日、营业日、按月相加）—— 需要规则表，放 `extra`；`add(Duration)` 只做精确算术。
 - 不做单调时钟与性能计时 —— 需要平台调用，且语义与墙钟不同；由 `std` 层提供，core 不伪造一个近似物。
+- 不为 `Time.*` 另开一套语义 —— 别名的判定标准就是「去掉 `Time.` 前缀后与 `DateTime.*` 的结果逐字节相同」。
 
 ## 待定
 
 - 时区数据来源与更新策略：内嵌 tzdata、平台 API，还是按需加载。
 - `Duration` 是否补一个「日历跨度」（1 个月 ≠ 30 天）；当前只有精确时长。
-- pattern 占位符集合：自定义 `{y}-{M}-{d}` 还是沿用 strftime 风格；占位符表归 `text` 还是归本模块。
+- pattern 占位符集合：本页已按自定义 `{y}-{M}-{d}` 记号给出取值；占位符表最终归 `text` 还是归本模块仍未定。
 - 秒以下精度（毫秒 / 微秒 / 纳秒）的默认截断规则。
 - 是否提供 `Time.UTC` 常量字符串，避免手写 `"UTC"` 字面量。

@@ -161,6 +161,26 @@ pub fn duration_millis_by_code(code: i32, amount: i64) -> Option<i64> {
     duration_unit_name(code).and_then(|unit| duration_millis(unit, amount))
 }
 
+/// `Time.Constants.Iso8601` 的 pattern 原文：与 `toIso()` 的输出形状一致。
+///
+/// 记号是自定义的 `{…}` 形式（见 docs/stdlib/core/time.md 的占位符表），
+/// 与 `iso_string` 的逐字节输出对齐：`2026-11-23T01:30:05.250+08:00`。
+pub const ISO_8601_PATTERN: &str = "{y}-{M}-{d}T{H}:{m}:{s}.{f}{z}";
+
+/// `Time.Constants.IsoDate` 的 pattern 原文：与 `toDate()` 一致（`YYYY-MM-DD`）。
+pub const ISO_DATE_PATTERN: &str = "{y}-{M}-{d}";
+
+/// `Time.Constants` 只读命名空间的常量值。
+///
+/// 三个后端（解释器 / C / LLVM）都从这里取同一个字符串，避免各写一份字面量。
+pub fn time_constant(path: &str) -> Option<&'static str> {
+    match path {
+        "Time.Constants.Iso8601" => Some(ISO_8601_PATTERN),
+        "Time.Constants.IsoDate" => Some(ISO_DATE_PATTERN),
+        _ => None,
+    }
+}
+
 pub const FORMAT_ISO: i32 = 0;
 pub const FORMAT_DATE: i32 = 1;
 pub const FORMAT_TIME: i32 = 2;
