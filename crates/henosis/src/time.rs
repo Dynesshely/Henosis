@@ -92,6 +92,18 @@ pub fn iso_string(unix_millis: i128, offset_minutes: i128) -> String {
     )
 }
 
+/// `toIso(true)`：UTC（偏移 0）写作 `Z`，其余偏移与 `zzz` 完全相同。
+pub fn iso_string_with_zulu(unix_millis: i128, offset_minutes: i128, zulu: bool) -> String {
+    if zulu && offset_minutes == 0 {
+        let regular = iso_string(unix_millis, 0);
+        // 去掉结尾的 "+00:00"（6 个字符）再换成 Z。
+        let cut = regular.len().saturating_sub(6);
+        format!("{}Z", &regular[..cut])
+    } else {
+        iso_string(unix_millis, offset_minutes)
+    }
+}
+
 pub fn date_string(unix_millis: i128, offset_minutes: i128) -> String {
     let p = parts_of_i128(unix_millis, offset_minutes);
     format!(
@@ -165,10 +177,15 @@ pub fn duration_millis_by_code(code: i32, amount: i64) -> Option<i64> {
 ///
 /// 记号是自定义的 `{…}` 形式（见 docs/stdlib/core/time.md 的占位符表），
 /// 与 `iso_string` 的逐字节输出对齐：`2026-11-23T01:30:05.250+08:00`。
-pub const ISO_8601_PATTERN: &str = "{y}-{M}-{d}T{H}:{m}:{s}.{f}{z}";
+pub const ISO_8601_PATTERN: &str = "yyyy-MM-ddTHH:mm:ss.fffzzz";
+
+/// `Time.Constants.Iso8601Z` 的 pattern 原文：UTC 写作 `Z`（记号 `XXX`）。
+///
+/// 非 UTC 偏移与 `zzz` 相同（`+08:00`）；只有偏移为 0 时结尾从 `+00:00` 变成 `Z`。
+pub const ISO_8601_Z_PATTERN: &str = "yyyy-MM-ddTHH:mm:ss.fffXXX";
 
 /// `Time.Constants.IsoDate` 的 pattern 原文：与 `toDate()` 一致（`YYYY-MM-DD`）。
-pub const ISO_DATE_PATTERN: &str = "{y}-{M}-{d}";
+pub const ISO_DATE_PATTERN: &str = "yyyy-MM-dd";
 
 /// `Time.Constants` 只读命名空间的常量值。
 ///
@@ -176,6 +193,7 @@ pub const ISO_DATE_PATTERN: &str = "{y}-{M}-{d}";
 pub fn time_constant(path: &str) -> Option<&'static str> {
     match path {
         "Time.Constants.Iso8601" => Some(ISO_8601_PATTERN),
+        "Time.Constants.Iso8601Z" => Some(ISO_8601_Z_PATTERN),
         "Time.Constants.IsoDate" => Some(ISO_DATE_PATTERN),
         _ => None,
     }
@@ -184,10 +202,15 @@ pub fn time_constant(path: &str) -> Option<&'static str> {
 pub const FORMAT_ISO: i32 = 0;
 pub const FORMAT_DATE: i32 = 1;
 pub const FORMAT_TIME: i32 = 2;
+/// `toIso(zulu: true)` 的格式化种类：UTC 写 `Z`。
+pub const FORMAT_ISO_Z: i32 = 3;
 
 pub fn format_by_code(unix_millis: i64, offset_minutes: i64, kind: i32) -> Option<String> {
     Some(match kind {
         FORMAT_ISO => iso_string(unix_millis as i128, offset_minutes as i128),
+        FORMAT_ISO_Z => {
+            iso_string_with_zulu(unix_millis as i128, offset_minutes as i128, true)
+        }
         FORMAT_DATE => date_string(unix_millis as i128, offset_minutes as i128),
         FORMAT_TIME => time_string(unix_millis as i128, offset_minutes as i128),
         _ => return None,
@@ -320,6 +343,31 @@ mod tests {
         let (back, offset) = parse_iso("2026-11-23T01:30:05.250+08:00").unwrap();
         assert_eq!(back, millis);
         assert_eq!(offset, 480);
+    }
+
+    #[test]
+    fn iso_zulu_only_affects_utc() {
+        let utc = to_millis(2026, 11, 23, 1, 30, 5, 250, 0);
+        assert_eq!(
+            iso_string_with_zulu(utc as i128, 0, false),
+            "2026-11-23T01:30:05.250+00:00"
+        );
+        assert_eq!(
+            iso_string_with_zulu(utc as i128, 0, true),
+            "2026-11-23T01:30:05.250Z"
+        );
+        // 非 UTC 偏移两种写法相同
+        let local = to_millis(2026, 11, 23, 1, 30, 5, 250, 480);
+        assert_eq!(
+            iso_string_with_zulu(local as i128, 480, true),
+            "2026-11-23T01:30:05.250+08:00"
+        );
+        assert_eq!(format_by_code(utc, 0, FORMAT_ISO_Z).as_deref(), Some("2026-11-23T01:30:05.250Z"));
+        assert_eq!(
+            time_constant("Time.Constants.Iso8601Z"),
+            Some(ISO_8601_Z_PATTERN)
+        );
+        assert_eq!(ISO_8601_Z_PATTERN, "yyyy-MM-ddTHH:mm:ss.fffXXX");
     }
 
     #[test]

@@ -414,17 +414,23 @@ pub fn quote(text: &str) -> String {
     out
 }
 
+/// 数字的 JSON 文本：整数形态不带小数点，其余按 f64 的 Display。
+///
+/// 超过 2^53（9e15）的整数值不再走整数格式化：f64 已经无法精确表示，
+/// 按整数打印会悄悄改变数值。
+pub fn render_number(n: f64) -> String {
+    if n.fract() == 0.0 && n.is_finite() && n.abs() < 9e15 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    }
+}
+
 pub fn render(value: &Json) -> String {
     match value {
         Json::Null => "null".into(),
         Json::Bool(b) => b.to_string(),
-        Json::Num(n) => {
-            if n.fract() == 0.0 {
-                format!("{}", *n as i64)
-            } else {
-                format!("{n}")
-            }
-        }
+        Json::Num(n) => render_number(*n),
         Json::Str(s) => quote(s),
         Json::Arr(items) => {
             let inner: Vec<String> = items.iter().map(render).collect();
@@ -438,6 +444,344 @@ pub fn render(value: &Json) -> String {
             format!("{{{}}}", inner.join(","))
         }
     }
+}
+
+/// 缩进渲染：`indent` 为每层空格数。
+///
+/// - `indent == 0` 与 `render` 逐字节一致（紧凑：无空格、无换行）；
+/// - `indent > 0` 时容器每层换行，键值之间固定 `: `，空容器仍写作 `[]` / `{}`。
+pub fn render_indented(value: &Json, indent: usize) -> String {
+    if indent == 0 {
+        return render(value);
+    }
+    let mut out = String::new();
+    write_indented(value, indent, 0, &mut out);
+    out
+}
+
+fn write_indented(value: &Json, indent: usize, level: usize, out: &mut String) {
+    match value {
+        Json::Arr(items) if !items.is_empty() => {
+            out.push_str("[\n");
+            for (index, item) in items.iter().enumerate() {
+                out.push_str(&" ".repeat(indent * (level + 1)));
+                write_indented(item, indent, level + 1, out);
+                if index + 1 < items.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&" ".repeat(indent * level));
+            out.push(']');
+        }
+        Json::Obj(items) if !items.is_empty() => {
+            out.push_str("{\n");
+            for (index, (key, value)) in items.iter().enumerate() {
+                out.push_str(&" ".repeat(indent * (level + 1)));
+                out.push_str(&quote(key));
+                out.push_str(": ");
+                write_indented(value, indent, level + 1, out);
+                if index + 1 < items.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&" ".repeat(indent * level));
+            out.push('}');
+        }
+        other => out.push_str(&render(other)),
+    }
+}
+
+/// 人读文本：与解释器 `Value::Display` 对同一份 JSON 的输出逐字节一致。
+///
+/// 这是 `print(Json 值)` 的事实源（C / LLVM 侧走 `rt_json_display`）：
+/// 字符串不带引号、对象写作 `{key: value, ...}`、数组写作 `[a, b]`。
+/// 要与 `Json.serialize`（真正的 JSON 文本）区分开。
+pub fn display(value: &Json) -> String {
+    let mut out = String::new();
+    write_display(value, &mut out);
+    out
+}
+
+fn write_display(value: &Json, out: &mut String) {
+    match value {
+        Json::Null => out.push_str("null"),
+        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Json::Num(n) => out.push_str(&render_number_display(*n)),
+        Json::Str(s) => out.push_str(s),
+        Json::Arr(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                write_display(item, out);
+            }
+            out.push(']');
+        }
+        Json::Obj(items) => {
+            out.push('{');
+            for (index, (key, item)) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(key);
+                out.push_str(": ");
+                write_display(item, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// 与 `Value::Display` 的 Float 分支一致：整数值补 `.0`。
+fn render_number_display(n: f64) -> String {
+    if n.fract() == 0.0 && n.is_finite() && n.abs() < 9e15 {
+        format!("{}", n as i64)
+    } else if n.fract() == 0.0 && n.is_finite() {
+        format!("{n:.1}")
+    } else {
+        format!("{n}")
+    }
+}
+
+/// 深比较：对象键顺序不参与。
+pub fn equal(a: &Json, b: &Json) -> bool {
+    match (a, b) {
+        (Json::Null, Json::Null) => true,
+        (Json::Bool(x), Json::Bool(y)) => x == y,
+        (Json::Num(x), Json::Num(y)) => x == y,
+        (Json::Str(x), Json::Str(y)) => x == y,
+        (Json::Arr(xs), Json::Arr(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| equal(x, y))
+        }
+        (Json::Obj(xs), Json::Obj(ys)) => {
+            if xs.len() != ys.len() {
+                return false;
+            }
+            // 重复键在解析时原样保留，因此按键查找时用「第一次出现」，
+            // 两边的重复键结构不同会被长度与逐项匹配共同拦下。
+            xs.iter().all(|(key, x)| {
+                ys.iter()
+                    .find(|(other, _)| other == key)
+                    .is_some_and(|(_, y)| equal(x, y))
+            })
+        }
+        _ => false,
+    }
+}
+
+/// RFC 6901 JSON Pointer：`""` 是根，`/items/0/id` 逐段下降。
+///
+/// 不存在的路径返回 `None`（对应语言层的 `Json?`），不是错误。
+pub fn pointer<'a>(value: &'a Json, path: &str) -> Option<&'a Json> {
+    if path.is_empty() {
+        return Some(value);
+    }
+    let rest = path.strip_prefix('/')?;
+    let mut current = value;
+    for raw in rest.split('/') {
+        let segment = unescape_pointer(raw);
+        current = match current {
+            Json::Obj(items) => {
+                // 重复键取第一次出现（与 equal 的查找口径一致）
+                &items.iter().find(|(key, _)| *key == segment)?.1
+            }
+            Json::Arr(items) => {
+                // RFC 6901：数组下标是「0 或非零开头的一串数字」
+                if segment.is_empty()
+                    || !segment.chars().all(|c| c.is_ascii_digit())
+                    || (segment.len() > 1 && segment.starts_with('0'))
+                {
+                    return None;
+                }
+                let index: usize = segment.parse().ok()?;
+                items.get(index)?
+            }
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+fn unescape_pointer(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    let mut chars = segment.chars();
+    while let Some(c) = chars.next() {
+        if c == '~' {
+            match chars.next() {
+                Some('0') => out.push('~'),
+                Some('1') => out.push('/'),
+                Some(other) => {
+                    out.push('~');
+                    out.push(other);
+                }
+                None => out.push('~'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// 元素数：数组与对象按元素计，其余（标量）为 0。
+pub fn length(value: &Json) -> usize {
+    match value {
+        Json::Arr(items) => items.len(),
+        Json::Obj(items) => items.len(),
+        _ => 0,
+    }
+}
+
+/// `Json.of` / `Json.serialize` 的入参拒绝信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonErrorInfo {
+    /// 面向用户的说明（`e.message()`）。
+    pub message: String,
+    /// 出错的 JSON Pointer（`e.path`）；`""` 表示根。
+    pub path: String,
+    /// 解析错误的字符下标（`e.position`）；形状 / 序列化错误为 `None`。
+    pub position: Option<usize>,
+}
+
+impl JsonErrorInfo {
+    pub fn shape(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            path: path.into(),
+            position: None,
+        }
+    }
+
+    pub fn parse(position: usize, message: impl Into<String>) -> Self {
+        Self {
+            message: format!("JSON 解析失败（位置 {position}：{}）", message.into()),
+            path: String::new(),
+            position: Some(position),
+        }
+    }
+}
+
+/// 值的 JSON 种类编号：0 不是 JSON，1..6 与文档的六个变体一一对应。
+///
+/// C / LLVM 的 `switch` 解构按这个编号分派（`rt_json_kind`）。
+pub const KIND_NULL: i64 = 1;
+pub const KIND_BOOL: i64 = 2;
+pub const KIND_NUMBER: i64 = 3;
+pub const KIND_STRING: i64 = 4;
+pub const KIND_ARRAY: i64 = 5;
+pub const KIND_OBJECT: i64 = 6;
+
+pub fn kind(value: &Json) -> i64 {
+    match value {
+        Json::Null => KIND_NULL,
+        Json::Bool(_) => KIND_BOOL,
+        Json::Num(_) => KIND_NUMBER,
+        Json::Str(_) => KIND_STRING,
+        Json::Arr(_) => KIND_ARRAY,
+        Json::Obj(_) => KIND_OBJECT,
+    }
+}
+
+/// 运行时值 → JSON 树（`Json.of` / `Json.serialize` 的共用规则）。
+///
+/// 与 LSP 的 `value_to_text` 不同：record **不加** `__type` 字段，
+/// 字段名即键名、顺序即声明顺序（见 docs/stdlib/core/json.md）。
+pub fn from_value(value: &Value) -> Result<Json, JsonErrorInfo> {
+    from_value_at(value, String::new(), 0)
+}
+
+fn from_value_at(value: &Value, path: String, depth: usize) -> Result<Json, JsonErrorInfo> {
+    if depth > MAX_DEPTH {
+        return Err(JsonErrorInfo::shape(
+            path,
+            format!("JSON 嵌套过深：超过 {MAX_DEPTH} 层"),
+        ));
+    }
+    Ok(match value {
+        Value::Null | Value::Unit => Json::Null,
+        Value::Bool(b) => Json::Bool(*b),
+        Value::Int(i) => {
+            let n = *i as f64;
+            if n.abs() >= 9e15 && (n as i128) != *i {
+                return Err(JsonErrorInfo::shape(
+                    path,
+                    format!("整数 {i} 超出 JSON 数字的精确表示范围"),
+                ));
+            }
+            Json::Num(n)
+        }
+        Value::Float(f) => {
+            if !f.is_finite() {
+                return Err(JsonErrorInfo::shape(
+                    path,
+                    format!("数值 {f} 不能表示为 JSON 数字"),
+                ));
+            }
+            Json::Num(*f)
+        }
+        Value::Str(s) => Json::Str(s.clone()),
+        Value::Variant(name) => Json::Str(name.clone()),
+        Value::Ast(text) => Json::Str(text.clone()),
+        Value::Json(tree) => (**tree).clone(),
+        Value::JsonError(info) => Json::Str(info.message.clone()),
+        Value::Cell(inner) => from_value_at(&inner.borrow(), path, depth + 1)?,
+        Value::List(shared) => {
+            let items = shared.borrow();
+            let mut out = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                out.push(from_value_at(item, push_pointer(&path, &index.to_string()), depth + 1)?);
+            }
+            Json::Arr(out)
+        }
+        Value::Map(entries) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for (key, item) in entries {
+                let name = key.to_string();
+                out.push((
+                    name.clone(),
+                    from_value_at(item, push_pointer(&path, &name), depth + 1)?,
+                ));
+            }
+            Json::Obj(out)
+        }
+        Value::Record { name: _, fields } => {
+            let mut out = Vec::with_capacity(fields.len());
+            for (field, item) in fields {
+                out.push((
+                    field.clone(),
+                    from_value_at(item, push_pointer(&path, field), depth + 1)?,
+                ));
+            }
+            Json::Obj(out)
+        }
+        Value::Ok(inner) => Json::Obj(vec![(
+            "ok".to_string(),
+            from_value_at(inner, push_pointer(&path, "ok"), depth + 1)?,
+        )]),
+        Value::Err(inner) => Json::Obj(vec![(
+            "err".to_string(),
+            from_value_at(inner, push_pointer(&path, "err"), depth + 1)?,
+        )]),
+        Value::Closure(_) => {
+            return Err(JsonErrorInfo::shape(path, "闭包不能序列化为 JSON"));
+        }
+        Value::Fn(_) => return Err(JsonErrorInfo::shape(path, "函数不能序列化为 JSON")),
+        Value::Regex(_) => {
+            return Err(JsonErrorInfo::shape(path, "正则对象不能序列化为 JSON"));
+        }
+        Value::Iter(_) => {
+            return Err(JsonErrorInfo::shape(path, "迭代器不能序列化为 JSON"));
+        }
+    })
+}
+
+/// 拼一段 JSON Pointer（键里的 `~` / `/` 按 RFC 6901 转义）。
+pub fn push_pointer(path: &str, segment: &str) -> String {
+    let escaped = segment.replace('~', "~0").replace('/', "~1");
+    format!("{path}/{escaped}")
 }
 
 #[cfg(test)]
@@ -676,7 +1020,77 @@ fn to_json(value: &Value, depth: usize) -> Result<Json, String> {
         Value::Fn(_) => return Err("函数不能序列化为 JSON".into()),
         Value::Regex(_) => return Err("正则对象不能序列化为 JSON".into()),
         Value::Iter(_) => return Err("迭代器不能序列化为 JSON".into()),
+        Value::Json(tree) => (**tree).clone(),
+        Value::JsonError(info) => Json::Str(info.message.clone()),
     })
+}
+
+#[cfg(test)]
+mod stdlib_tests {
+    use super::*;
+
+    #[test]
+    fn pointer_follows_rfc6901() {
+        let doc = parse(r#"{"items":[{"id":1},{"id":2}],"a/b":{"~x":true}}"#).unwrap();
+        assert!(pointer(&doc, "").is_some());
+        assert_eq!(pointer(&doc, "/items/1/id"), Some(&Json::Num(2.0)));
+        assert_eq!(pointer(&doc, "/a~1b/~0x"), Some(&Json::Bool(true)));
+        assert!(pointer(&doc, "/items/2").is_none());
+        assert!(pointer(&doc, "/items/01").is_none(), "不允许前导零下标");
+        assert!(pointer(&doc, "items").is_none(), "必须以 / 开头");
+        assert!(pointer(&doc, "/missing").is_none());
+    }
+
+    #[test]
+    fn equal_ignores_object_key_order() {
+        let a = parse(r#"{"a":1,"b":[true,null]}"#).unwrap();
+        let b = parse(r#"{"b":[true,null],"a":1}"#).unwrap();
+        assert!(equal(&a, &b));
+        let c = parse(r#"{"a":1,"b":[true,false]}"#).unwrap();
+        assert!(!equal(&a, &c));
+        assert!(!equal(&a, &Json::Null));
+    }
+
+    #[test]
+    fn length_counts_containers_only() {
+        assert_eq!(length(&parse("[1,2,3]").unwrap()), 3);
+        assert_eq!(length(&parse(r#"{"a":1,"b":2}"#).unwrap()), 2);
+        assert_eq!(length(&parse("\"abcd\"").unwrap()), 0);
+        assert_eq!(length(&Json::Null), 0);
+    }
+
+    #[test]
+    fn indented_render_is_stable() {
+        let value = parse(r#"{"a":[1,2],"b":{},"c":[]}"#).unwrap();
+        let pretty = render_indented(&value, 2);
+        assert_eq!(
+            pretty,
+            "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {},\n  \"c\": []\n}"
+        );
+        // indent: 0 与紧凑渲染逐字节一致
+        assert_eq!(render_indented(&value, 0), render(&value));
+    }
+
+    #[test]
+    fn display_matches_value_display() {
+        let value = parse(r#"{"name":"ada","age":36,"tags":["x"]}"#).unwrap();
+        assert_eq!(display(&value), "{name: ada, age: 36, tags: [x]}");
+    }
+
+    #[test]
+    fn from_value_maps_records_without_type_tag() {
+        let value = Value::Record {
+            name: "Order".into(),
+            fields: vec![
+                ("id".into(), Value::Str("A-1".into())),
+                ("total".into(), Value::Float(12.5)),
+            ],
+        };
+        let tree = from_value(&value).unwrap();
+        assert_eq!(render(&tree), r#"{"id":"A-1","total":12.5}"#);
+        // 闭包不可序列化，错误带路径
+        assert!(from_value(&Value::Closure(0)).is_err());
+    }
 }
 
 #[cfg(test)]

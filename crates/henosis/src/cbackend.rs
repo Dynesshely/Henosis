@@ -73,6 +73,10 @@ pub struct Backend<'a> {
     regex_results: HashSet<String>,
     /// 变量名 → 是 Result<JSON 值, String>
     json_results: HashSet<String>,
+    /// 变量名 → 是 Result<String, JsonError>（Json.serialize 的产物）
+    json_text_results: HashSet<String>,
+    /// 变量名 → 是 JSON 错误对象（switch 的 Err(e) 绑定）
+    json_errors: HashSet<String>,
     /// lambda：名字 → (函数名, 形参数)
     lambdas: std::collections::HashMap<String, (String, usize)>,
     /// 已生成的 lambda 函数定义
@@ -133,6 +137,8 @@ pub fn compile(src: &str) -> Result<String, String> {
         jsons: HashSet::new(),
         regex_results: HashSet::new(),
         json_results: HashSet::new(),
+        json_text_results: HashSet::new(),
+        json_errors: HashSet::new(),
         lambdas: std::collections::HashMap::new(),
         lambda_defs: Vec::new(),
         arrays: Vec::new(),
@@ -256,6 +262,10 @@ static const char *hi_time_format(hi_datetime value, int kind) {
 }
 
 static const char *hi_time_iso(hi_datetime value) { return hi_time_format(value, 0); }
+/* toIso(zulu: true)：UTC 写 Z（FORMAT_ISO_Z = 3） */
+static const char *hi_time_iso_mode(hi_datetime value, int zulu) {
+    return hi_time_format(value, zulu ? 3 : 0);
+}
 static const char *hi_time_date(hi_datetime value) { return hi_time_format(value, 1); }
 static const char *hi_time_time(hi_datetime value) { return hi_time_format(value, 2); }
 "#;
@@ -459,6 +469,12 @@ impl<'a> Backend<'a> {
             "hi_json_result" => {
                 self.json_results.insert(name.to_string());
             }
+            "hi_json_str_result" => {
+                self.json_text_results.insert(name.to_string());
+            }
+            "hi_json_error" => {
+                self.json_errors.insert(name.to_string());
+            }
             "hi_regex*" => {
                 self.regexes.insert(name.to_string());
             }
@@ -492,6 +508,8 @@ impl<'a> Backend<'a> {
         self.jsons.clear();
         self.regex_results.clear();
         self.json_results.clear();
+        self.json_text_results.clear();
+        self.json_errors.clear();
     }
 
     fn declare_string(&mut self, name: &str) {
@@ -1221,7 +1239,9 @@ impl<'a> Backend<'a> {
             "hi_opt_str" => "(hi_opt_str){ 0, 0 }".to_string(),
             "hi_result" => "(hi_result){ 0, 0, 0 }".to_string(),
             "hi_regex_result" => "(hi_regex_result){ 0, 0, 0 }".to_string(),
-            "hi_json_result" => "(hi_json_result){ 0, 0, 0 }".to_string(),
+            "hi_json_result" => "(hi_json_result){ 0, 0, 0, 0, 0, 0 }".to_string(),
+            "hi_json_str_result" => "(hi_json_str_result){ 0, 0, 0, 0, 0, 0 }".to_string(),
+            "hi_json_error" => "(hi_json_error){ 0, 0, 0, 0 }".to_string(),
             other => zero_of_ctype(other).to_string(),
         }
     }
@@ -1379,6 +1399,22 @@ impl<'a> Backend<'a> {
         let Some(value_node) = value_node else {
             return Err(format!("声明 {name} 缺少初始值（C 后端要求显式初值）"));
         };
+        // Json.parse 的目标类型：C 侧只支持 Json 树；Result<记录> 的载荷没有 C 载体。
+        if call_qualified(value_node).as_deref() == Some("Json.parse") {
+            if let Some(annotation) = Self::annotation_of(node) {
+                if annotation.text.as_deref() == Some("Result") {
+                    let inner = annotation.children.first();
+                    let inner_name = inner.and_then(|t| t.text.clone()).unwrap_or_default();
+                    if !inner_name.is_empty() && inner_name != "Json" {
+                        return Err(format!(
+                            "C 后端暂不支持带目标类型的 Json.parse（Result<{inner_name}>）：\
+                             原生后端的 Result 载荷是 i64 / 文本，没有记录载体；\
+                             请改用 Json 目标类型 + at(...) 取字段，见 docs/stdlib/core/json.md「原生后端边界」"
+                        ));
+                    }
+                }
+            }
+        }
         // 命名 lambda：把绑定名登记为静态函数的别名（见 0023）
         if value_node.kind == NodeKind::Lambda {
             let fn_name = self.emit_lambda(value_node)?;
@@ -1431,6 +1467,16 @@ impl<'a> Backend<'a> {
         if ty == "hi_json_result" {
             self.json_results.insert(name.clone());
             self.line(format!("hi_json_result {name} = {value};"));
+            return Ok(());
+        }
+        if ty == "hi_json_str_result" {
+            self.json_text_results.insert(name.clone());
+            self.line(format!("hi_json_str_result {name} = {value};"));
+            return Ok(());
+        }
+        if ty == "hi_json_error" {
+            self.json_errors.insert(name.clone());
+            self.line(format!("hi_json_error {name} = {value};"));
             return Ok(());
         }
         if ty == "hi_regex*" {
@@ -1541,6 +1587,12 @@ impl<'a> Backend<'a> {
                 }
                 if self.json_results.contains(&name) {
                     return "hi_json_result".to_string();
+                }
+                if self.json_text_results.contains(&name) {
+                    return "hi_json_str_result".to_string();
+                }
+                if self.json_errors.contains(&name) {
+                    return "hi_json_error".to_string();
                 }
                 if self.regexes.contains(&name) {
                     return "hi_regex*".to_string();
@@ -1657,6 +1709,39 @@ impl<'a> Backend<'a> {
             NodeKind::DotName => "const char*".to_string(),
             // 前导点隐式成员（.debug / .upper）：解释器求值成不带点的字符串
             NodeKind::DotName => "const char*".to_string(),
+            // switch 表达式：结果类型取第一个分支的尾表达式。
+            // 尾表达式就是 Ok(v)/Err(e) 的绑定时，类型由被匹配的 Result 决定。
+            NodeKind::SwitchExpr => {
+                let subject_ty = node
+                    .children
+                    .first()
+                    .map(|subject| self.expr_ctype(subject))
+                    .unwrap_or_default();
+                let arm = node
+                    .children
+                    .iter()
+                    .find(|c| c.kind == NodeKind::Block)
+                    .and_then(|body| {
+                        body.children
+                            .iter()
+                            .find(|arm| arm.kind == NodeKind::Binary && arm.children.len() >= 2)
+                    });
+                if let Some(arm) = arm {
+                    if let Some(tail) = switch_arm_value(&arm.children[1]) {
+                        if tail.kind == NodeKind::Name {
+                            if let Some(binding) = switch_binding_name(&arm.children[0]) {
+                                if tail.text.as_deref() == Some(binding.as_str()) {
+                                    if let Some(ty) = result_payload_ctype_str(&subject_ty) {
+                                        return ty.to_string();
+                                    }
+                                }
+                            }
+                        }
+                        return self.expr_ctype(tail);
+                    }
+                }
+                "const char*".to_string()
+            }
             NodeKind::Map => "hi_map".to_string(),
             NodeKind::List | NodeKind::ListFill => {
                 // [MapEntry(...), ...] 是 List<MapEntry<K, V>>；C 侧用 hi_entries
@@ -1710,6 +1795,9 @@ impl<'a> Backend<'a> {
                     if path == "Time.Constants" || crate::time::time_constant(&path).is_some() {
                         return "const char*".to_string();
                     }
+                    if path == "Json.Constants.Null" {
+                        return "hi_json*".to_string();
+                    }
                 }
                 let label = node.text.clone().unwrap_or_default();
                 let field = label.trim_start_matches("?.").trim_start_matches('.');
@@ -1718,6 +1806,13 @@ impl<'a> Backend<'a> {
                 }
                 if let Some(inner) = node.children.first() {
                     let base_ty = self.expr_ctype(inner);
+                    if base_ty == "hi_json_error" {
+                        return match field {
+                            "path" | "message" => "const char*".to_string(),
+                            "position" => "hi_opt_int".to_string(),
+                            _ => "hi_int".to_string(),
+                        };
+                    }
                     if let Some(fields) = self.records.get(&base_ty) {
                         if let Some((_, ty)) = fields.iter().find(|(f, _)| f == field) {
                             return ty.clone();
@@ -1777,6 +1872,9 @@ impl<'a> Backend<'a> {
                         }
                         "Regex.compile" => return "hi_regex_result".to_string(),
                         "Json.parse" => return "hi_json_result".to_string(),
+                        "Json.of" => return "hi_json*".to_string(),
+                        "Json.serialize" => return "hi_json_str_result".to_string(),
+                        "Json.equal" => return "int".to_string(),
                         "Json.stringify" => return "hi_str_result".to_string(),
                         "Time.now" | "DateTime.now" => return "hi_datetime".to_string(),
                         "Time.duration" => return "hi_duration".to_string(),
@@ -1857,6 +1955,18 @@ impl<'a> Backend<'a> {
                                         _ => "hi_int",
                                     }
                                     .to_string();
+                                }
+                                "hi_json*" => {
+                                    return match builtin.as_str() {
+                                        "at" => "hi_json*",
+                                        "length" => "hi_int",
+                                        "isEmpty" => "int",
+                                        _ => "hi_int",
+                                    }
+                                    .to_string();
+                                }
+                                "hi_json_error" if builtin == "message" => {
+                                    return "const char*".to_string();
                                 }
                                 "hi_float"
                                     if matches!(
@@ -2055,6 +2165,8 @@ impl<'a> Backend<'a> {
             "hi_regex*".to_string()
         } else if subject_ty == "hi_json_result" {
             "hi_json*".to_string()
+        } else if subject_ty == "hi_json_str_result" {
+            "const char*".to_string()
         } else if subject_ty == "hi_fresult" {
             "hi_float".to_string()
         } else {
@@ -2062,6 +2174,12 @@ impl<'a> Backend<'a> {
         };
         if subject_ty == "hi_result" {
             self.line(format!("hi_result {holder} = {value};"));
+        } else if subject_ty == "hi_json*" {
+            self.jsons.insert(holder.clone());
+            self.line(format!("hi_json *{holder} = {value};"));
+        } else if subject_ty == "hi_json_str_result" {
+            self.json_text_results.insert(holder.clone());
+            self.line(format!("hi_json_str_result {holder} = {value};"));
         } else if subject_ty == "hi_str_result" {
             self.line(format!("hi_str_result {holder} = {value};"));
         } else if subject_ty == "hi_slist_result" {
@@ -2095,7 +2213,7 @@ impl<'a> Backend<'a> {
                 continue;
             }
             let pattern = &arm.children[0];
-            let test = self.pattern_test(pattern, &holder, &ok_payload)?;
+            let test = self.pattern_test(pattern, &holder, &ok_payload, &subject_ty)?;
             let mut binding_decl = None;
             match test {
                 Some((condition, declaration)) => {
@@ -2129,12 +2247,156 @@ impl<'a> Backend<'a> {
         Ok(())
     }
 
+    /// switch 作为表达式：用 GNU 语句表达式 + 结果临时变量落地。
+    fn emit_switch_expr(&mut self, node: &Node) -> Result<String, String> {
+        let subject = node
+            .children
+            .first()
+            .ok_or_else(|| "switch 缺少被匹配值".to_string())?;
+        let body = node
+            .children
+            .iter()
+            .find(|c| c.kind == NodeKind::Block)
+            .ok_or_else(|| "switch 缺少分支".to_string())?;
+        let subject_ty = self.expr_ctype(subject);
+        let value = self.emit_expr(subject)?;
+        let holder = self.fresh();
+        let out = self.fresh();
+        let result_ty = self.expr_ctype(node);
+        let ok_payload = if subject_ty == "hi_json_result" {
+            "hi_json*".to_string()
+        } else if subject_ty == "hi_json_str_result" {
+            "const char*".to_string()
+        } else if subject_ty == "hi_dt_result" {
+            "hi_datetime".to_string()
+        } else if subject_ty == "hi_regex_result" {
+            "hi_regex*".to_string()
+        } else if subject_ty == "hi_fresult" {
+            "hi_float".to_string()
+        } else {
+            result_payload_ctype(&self.fn_returns, subject)
+        };
+        let start = self.lines.len();
+        self.line(format!("{result_ty} {out};"));
+        let subject_decl = match subject_ty.as_str() {
+            "hi_result" => format!("hi_result {holder} = {value};"),
+            "hi_str_result" => format!("hi_str_result {holder} = {value};"),
+            "hi_slist_result" => format!("hi_slist_result {holder} = {value};"),
+            "hi_dt_result" => format!("hi_dt_result {holder} = {value};"),
+            "hi_regex_result" => format!("hi_regex_result {holder} = {value};"),
+            "hi_json_result" => format!("hi_json_result {holder} = {value};"),
+            "hi_json_str_result" => format!("hi_json_str_result {holder} = {value};"),
+            "hi_json*" => {
+                self.jsons.insert(holder.clone());
+                format!("hi_json *{holder} = {value};")
+            }
+            "hi_fresult" => format!("hi_fresult {holder} = {value};"),
+            "const char*" => {
+                self.declare_string(&holder);
+                format!("const char* {holder} = {value};")
+            }
+            "hi_float" => {
+                self.declare_float(&holder);
+                format!("hi_float {holder} = {value};")
+            }
+            _ => {
+                self.declare_int(&holder);
+                format!("hi_int {holder} = {value};")
+            }
+        };
+        let mut first = true;
+        for arm in &body.children {
+            if arm.kind != NodeKind::Binary || arm.children.len() < 2 {
+                continue;
+            }
+            let test = self.pattern_test(&arm.children[0], &holder, &ok_payload, &subject_ty)?;
+            let mut binding_decl = None;
+            match test {
+                Some((condition, declaration)) => {
+                    binding_decl = declaration;
+                    if first {
+                        self.line(format!("if ({condition}) {{"));
+                        first = false;
+                    } else {
+                        self.line(format!("}} else if ({condition}) {{"));
+                    }
+                }
+                None => {
+                    if first {
+                        self.line("{".to_string());
+                        first = false;
+                    } else {
+                        self.line("} else {".to_string());
+                    }
+                }
+            }
+            self.indent += 1;
+            if let Some(declaration) = binding_decl {
+                self.line(declaration);
+            }
+            self.emit_switch_value(&arm.children[1], &out)?;
+            self.indent -= 1;
+        }
+        if !first {
+            self.line("}".to_string());
+        }
+        self.line(format!("{out};"));
+        let mut captured: Vec<String> = self.lines.drain(start..).collect();
+        let body_text = captured.drain(..).collect::<Vec<_>>().join("\n");
+        let _ = start;
+        Ok(format!(
+            "({{ {subject_decl}\n{body_text}\n}})"
+        ))
+    }
+
+    /// switch 表达式的分支体 → 给结果临时变量赋值。
+    fn emit_switch_value(&mut self, body: &Node, out: &str) -> Result<(), String> {
+        match body.kind {
+            NodeKind::Block => {
+                let count = body.children.len();
+                for (index, stmt) in body.children.iter().enumerate() {
+                    let is_last = index + 1 == count;
+                    if !is_last {
+                        self.emit_stmt(stmt)?;
+                        continue;
+                    }
+                    match stmt.kind {
+                        NodeKind::ExprStmt => {
+                            if let Some(inner) = stmt.children.first() {
+                                let value = self.emit_expr(inner)?;
+                                self.line(format!("{out} = {value};"));
+                            }
+                        }
+                        NodeKind::Decl => self.emit_stmt(stmt)?,
+                        _ => {
+                            return Err(
+                                "C 后端的 switch 表达式分支末尾不能是 if / switch 语句".into()
+                            )
+                        }
+                    }
+                }
+            }
+            NodeKind::ExprStmt => {
+                if let Some(inner) = body.children.first() {
+                    let value = self.emit_expr(inner)?;
+                    self.line(format!("{out} = {value};"));
+                }
+            }
+            _ => {
+                let value = self.emit_expr(body)?;
+                self.line(format!("{out} = {value};"));
+            }
+        }
+        Ok(())
+    }
+
     /// 分支模式 → C 条件；返回 None 表示通配符。
     fn pattern_test(
         &mut self,
         pattern: &Node,
         holder: &str,
         ok_payload: &str,
+        subject_ty: &str,
     ) -> Result<Option<(String, Option<String>)>, String> {
         match pattern.kind {
             NodeKind::Wildcard => Ok(None),
@@ -2151,17 +2413,57 @@ impl<'a> Backend<'a> {
                     .find(|c| c.kind == NodeKind::Param)
                     .and_then(|p| p.children.first());
                 let Some(payload) = payload else {
-                    return Err("Result 模式缺少绑定".into());
+                    return Err("结果模式缺少绑定".into());
                 };
                 let binding = payload.text.clone().unwrap_or_default();
+                // JSON 的封闭 union：按运行时种类编号分派（见 json.rs KIND_*）。
+                let json_kind = match callee.as_str() {
+                    "JsonBool" => Some(2),
+                    "JsonNumber" => Some(3),
+                    "JsonString" => Some(4),
+                    "JsonArray" => Some(5),
+                    "JsonObject" => Some(6),
+                    _ => None,
+                };
+                if let Some(kind) = json_kind {
+                    self.used_native = true;
+                    let test = format!("hi_json_kind_value({holder}) == {kind}");
+                    let declaration = match callee.as_str() {
+                        // 容器解构：绑定容器本身（可 .length），不是独立 Map / List
+                        "JsonArray" | "JsonObject" => {
+                            self.jsons.insert(binding.clone());
+                            Some(format!("hi_json *{binding} = {holder};"))
+                        }
+                        "JsonBool" => {
+                            self.declare_int(&binding);
+                            Some(format!("int {binding} = hi_json_bool_value({holder});"))
+                        }
+                        // JSON 数字在无类型树里按 Decimal 绑定
+                        "JsonNumber" => {
+                            self.declare_float(&binding);
+                            Some(format!("hi_float {binding} = hi_json_float_value({holder});"))
+                        }
+                        _ => {
+                            self.declare_string(&binding);
+                            Some(format!("const char *{binding} = hi_json_str_text({holder});"))
+                        }
+                    };
+                    return Ok(Some((test, declaration)));
+                }
                 // 载荷类型：Ok 取 value，Err 取 error
                 match callee.as_str() {
                     "Ok" => match ok_payload {
                         "const char*" => {
                             self.declare_string(&binding);
+                            // Json.serialize 的 Ok 载荷在 .text 字段；其余结果的文本在 .value
+                            let field = if subject_ty == "hi_json_str_result" {
+                                "text"
+                            } else {
+                                "value"
+                            };
                             Ok(Some((
                                 format!("!{holder}.is_err"),
-                                Some(format!("const char* {binding} = {holder}.value;")),
+                                Some(format!("const char* {binding} = {holder}.{field};")),
                             )))
                         }
                         "hi_slist" => {
@@ -2192,6 +2494,7 @@ impl<'a> Backend<'a> {
                                 Some(format!("hi_json *{binding} = {holder}.value;")),
                             )))
                         }
+
                         "hi_float" => {
                             self.declare_float(&binding);
                             Ok(Some((
@@ -2208,6 +2511,16 @@ impl<'a> Backend<'a> {
                         }
                     },
                     "Err" => {
+                        // Json 的错误对象带 path / position；其余 Result 的错误就是文本
+                        if subject_ty == "hi_json_result" || subject_ty == "hi_json_str_result" {
+                            self.json_errors.insert(binding.clone());
+                            return Ok(Some((
+                                format!("{holder}.is_err"),
+                                Some(format!(
+                                    "hi_json_error {binding} = {{ {holder}.error, {holder}.path, {holder}.position, {holder}.has_position }};"
+                                )),
+                            )));
+                        }
                         self.declare_string(&binding);
                         Ok(Some((
                             format!("{holder}.is_err"),
@@ -2218,11 +2531,25 @@ impl<'a> Backend<'a> {
                 }
             }
             NodeKind::Pattern => match pattern.children.first() {
-                Some(inner) => self.pattern_test(inner, holder, ok_payload),
+                Some(inner) => self.pattern_test(inner, holder, ok_payload, subject_ty),
                 None => Ok(None),
             },
             NodeKind::Name => {
                 let name = pattern.text.clone().unwrap_or_default();
+                // Json 的六个变体名都是保留字：裸模式按种类编号判断
+                let json_kind = match name.as_str() {
+                    "JsonNull" => Some(1),
+                    "JsonBool" => Some(2),
+                    "JsonNumber" => Some(3),
+                    "JsonString" => Some(4),
+                    "JsonArray" => Some(5),
+                    "JsonObject" => Some(6),
+                    _ => None,
+                };
+                if let Some(kind) = json_kind {
+                    self.used_native = true;
+                    return Ok(Some((format!("hi_json_kind_value({holder}) == {kind}"), None)));
+                }
                 if self.variants.contains(&name) {
                     Ok(Some((format!("{holder} == {name}"), None)))
                 } else {
@@ -2447,6 +2774,7 @@ impl<'a> Backend<'a> {
             }
             NodeKind::Unary => self.emit_unary(node),
             NodeKind::Binary => self.emit_binary(node),
+            NodeKind::SwitchExpr => self.emit_switch_expr(node),
             NodeKind::Call => self.emit_call(node),
             // 前导点隐式成员：.debug 在解释器里就是字符串 "debug"（去掉点）
             NodeKind::DotName => Ok(c_string(&node.text.clone().unwrap_or_default())),
@@ -2455,8 +2783,13 @@ impl<'a> Backend<'a> {
                     if path == "Math.Constants"
                         || path == "Integer.Constants"
                         || path == "Time.Constants"
+                        || path == "Json.Constants"
                     {
                         return Err(format!("{path} 是只读命名空间，不能单独取值"));
+                    }
+                    if path == "Json.Constants.Null" {
+                        self.used_native = true;
+                        return Ok("hi_json_null_value()".to_string());
                     }
                     if let Some(value) = crate::time::time_constant(&path) {
                         return Ok(c_string(value));
@@ -2494,6 +2827,19 @@ impl<'a> Backend<'a> {
                 }
                 if field == "length" && self.expr_ctype(inner) == "hi_rlist" {
                     return Ok(format!("hi_rlist_length({base})"));
+                }
+                // Json.length：非容器为 0
+                if field == "length" && self.expr_ctype(inner) == "hi_json*" {
+                    self.used_native = true;
+                    return Ok(format!("hi_json_length_value({base})"));
+                }
+                // JsonError 的字段（Err(e) 绑定的对象）
+                if self.expr_ctype(inner) == "hi_json_error" {
+                    return Ok(match field {
+                        "path" | "message" => format!("{base}.{field}"),
+                        "position" => format!("(hi_opt_int){{ {base}.has_position, {base}.position }}"),
+                        _ => format!("{base}.{field}"),
+                    });
                 }
                 // 记录列表的元素是记录指针，取值时解引用成记录本身
                 Ok(format!("{base}.{field}"))
@@ -2790,7 +3136,21 @@ impl<'a> Backend<'a> {
                                 ));
                                 continue;
                             }
-                            let appender = match self.expr_ctype(&inner_node).as_str() {
+                            let inner_ty = self.expr_ctype(&inner_node);
+                            if inner_ty == "hi_opt_int" {
+                                code.push_str(&format!(
+                                    "hi_fmt_opt_int({slot}, {rendered}.has, {rendered}.value);"
+                                ));
+                                continue;
+                            }
+                            if inner_ty == "hi_json*" {
+                                self.used_native = true;
+                                code.push_str(&format!(
+                                    "hi_fmt_str({slot}, hi_json_display_text({rendered}));"
+                                ));
+                                continue;
+                            }
+                            let appender = match inner_ty.as_str() {
                                 "hi_float" => "hi_fmt_float",
                                 "const char*" => "hi_fmt_str",
                                 "int" => "hi_fmt_int",
@@ -2906,6 +3266,15 @@ impl<'a> Backend<'a> {
                 }
                 return Ok(format!(
                     "({{ hi_opt_int {holder} = {option}; {holder}.has ? {holder}.value : (hi_int)({fallback}); }})"
+                ));
+            }
+            // Json.at(path) ?? 默认值：缺失在 C 侧是空指针
+            if self.expr_ctype(left_node) == "hi_json*" {
+                let option = self.emit_expr(left_node)?;
+                let fallback = self.emit_expr(right_node)?;
+                let holder = self.fresh();
+                return Ok(format!(
+                    "({{ hi_json *{holder} = {option}; {holder} ? {holder} : (hi_json*)({fallback}); }})"
                 ));
             }
             // 其余情况：非空值直接取左
@@ -3340,6 +3709,27 @@ impl<'a> Backend<'a> {
                 };
                 return Ok(rendered);
             }
+            // Json 实例方法：at / length / isEmpty
+            if receiver_ty == "hi_json*" {
+                let value = self.emit_expr(receiver)?;
+                self.used_native = true;
+                return match method {
+                    "at" => {
+                        let Some(path) = args.first() else {
+                            return Err("Json.at 需要字符串路径".into());
+                        };
+                        Ok(format!("hi_json_at_text({value}, {path})"))
+                    }
+                    "length" => Ok(format!("hi_json_length_value({value})")),
+                    "isEmpty" => Ok(format!("(hi_json_length_value({value}) == 0)")),
+                    other => Err(format!("C 后端不支持的 Json 方法 {other}")),
+                };
+            }
+            // JsonError 的 message()：错误对象里的说明字段
+            if receiver_ty == "hi_json_error" && method == "message" {
+                let value = self.emit_expr(receiver)?;
+                return Ok(format!("{value}.message"));
+            }
             let Some(class) = self.class_vars.get(&base).cloned() else {
                 // 不是类实例：按 Type.member 交给内建静态方法处理
                 let qualified = format!("{base}.{method}");
@@ -3539,6 +3929,12 @@ impl<'a> Backend<'a> {
             "hi_json_result" => format!(
                 "hi_print_json_result_fields({rendered}.is_err, {rendered}.value, {rendered}.error)"
             ),
+            "hi_json_str_result" => format!(
+                "hi_print_json_str_result_fields({rendered}.is_err, {rendered}.text, {rendered}.error)"
+            ),
+            // Json 值：走 rt_json_display（与解释器 Value::Display 逐字节一致）
+            "hi_json*" => format!("hi_print_json_value({rendered})"),
+            "hi_json_error" => format!("hi_print_str({rendered}.message)"),
             "hi_fresult" => format!(
                 "hi_print_fresult_fields({rendered}.is_err, {rendered}.value, {rendered}.error)"
             ),
@@ -3566,7 +3962,11 @@ impl<'a> Backend<'a> {
             })
         };
         match method {
-            "toIso" => Ok(format!("hi_time_iso({base})")),
+            // toIso(zulu: Boolean = false)：缺省不接受第二个实参，保持既有形状
+            "toIso" => match args.first() {
+                None => Ok(format!("hi_time_iso({base})")),
+                Some(zulu) => Ok(format!("hi_time_iso_mode({base}, {zulu})")),
+            },
             "toDate" => Ok(format!("hi_time_date({base})")),
             "toTime" => Ok(format!("hi_time_time({base})")),
             "year" => Ok(format!("hi_time_part({base}, {})", crate::time::PART_YEAR)),
@@ -3646,9 +4046,77 @@ impl<'a> Backend<'a> {
             "hi_opt_str" => "hi_print_opt_str",
             "hi_str_result" => "hi_print_str_result",
             "hi_slist_result" => "hi_print_slist_result",
+            "hi_json*" => "hi_print_json_value",
             _ => "hi_print_int",
         }
         .to_string()
+    }
+
+    /// 把一个 C 值编译成 JSON 树的构建代码（`Json.of` / `Json.serialize` 共用）。
+    ///
+    /// 每次 set 都由运行时深拷贝子节点，因此临时句柄互不依赖；
+    /// 所有句柄都登记在原生句柄表里，作用域结束统一释放。
+    fn json_build_value(&mut self, code: &str, ty: &str) -> Result<String, String> {
+        self.used_native = true;
+        match ty {
+            "hi_json*" => Ok(format!("hi_json_clone_value({code})")),
+            "const char*" => Ok(format!("hi_json_new_str({code})")),
+            // C 侧 Boolean 用 int 表示；整数是 hi_int。二者不能混。
+            "int" => Ok(format!("hi_json_new_bool({code})")),
+            "hi_int" => Ok(format!("hi_json_new_int((hi_int)({code}))")),
+            "hi_float" => Ok(format!("hi_json_new_float({code})")),
+            "hi_ilist" => {
+                let list = self.fresh();
+                let index = self.fresh();
+                let tree = self.fresh();
+                Ok(format!(
+                    "({{ hi_ilist {list} = {code}; hi_json *{tree} = hi_json_new_array({list}.len); \
+                     for (hi_int {index} = 0; {index} < {list}.len; {index}++) \
+                     hi_json_array_set({tree}, {index}, hi_json_new_int({list}.items[{index}])); {tree}; }})"
+                ))
+            }
+            "hi_slist" => {
+                let list = self.fresh();
+                let index = self.fresh();
+                let tree = self.fresh();
+                Ok(format!(
+                    "({{ hi_slist {list} = {code}; hi_json *{tree} = hi_json_new_array({list}.len); \
+                     for (hi_int {index} = 0; {index} < {list}.len; {index}++) \
+                     hi_json_array_set({tree}, {index}, hi_json_new_str({list}.items[{index}])); {tree}; }})"
+                ))
+            }
+            "hi_map" => {
+                let map = self.fresh();
+                let index = self.fresh();
+                let tree = self.fresh();
+                Ok(format!(
+                    "({{ hi_map {map} = {code}; hi_json *{tree} = hi_json_new_object({map}.len); \
+                     for (hi_int {index} = 0; {index} < {map}.len; {index}++) \
+                     hi_json_object_set({tree}, {index}, {map}.keys[{index}], hi_json_new_int({map}.values[{index}])); {tree}; }})"
+                ))
+            }
+            other if self.records.contains_key(other) => {
+                let fields = self.records.get(other).cloned().unwrap_or_default();
+                let value = self.fresh();
+                let tree = self.fresh();
+                let mut out = format!(
+                    "({{ {other} {value} = {code}; hi_json *{tree} = hi_json_new_object({}); ",
+                    fields.len()
+                );
+                for (index, (field, field_ty)) in fields.iter().enumerate() {
+                    let child = self.json_build_value(&format!("{value}.{field}"), field_ty)?;
+                    out.push_str(&format!(
+                        "hi_json_object_set({tree}, {index}, {}, {child}); ",
+                        c_string(field)
+                    ));
+                }
+                out.push_str(&format!("{tree}; }})"));
+                Ok(out)
+            }
+            other => Err(format!(
+                "C 后端暂不支持把 {other} 转成 Json（见 docs/stdlib/core/json.md「边界」）"
+            )),
+        }
     }
 
     /// 内建静态方法（Integer / Math 的纯函数）。None 表示不是内建。
@@ -3716,6 +4184,9 @@ impl<'a> Backend<'a> {
                 | "Map.from"
                 | "Regex.compile"
                 | "Json.parse"
+                | "Json.of"
+                | "Json.serialize"
+                | "Json.equal"
                 | "Json.stringify"
         ) {
             return Ok(None);
@@ -4135,6 +4606,70 @@ impl<'a> Backend<'a> {
                 self.used_native = true;
                 Ok(Some(format!("hi_json_parse_text({arg})")))
             }
+            "Json.of" => {
+                let Some(expr) = first_expr else {
+                    return Err("Json.of 需要一个值".into());
+                };
+                let ty = self.expr_ctype(expr);
+                let code = self.emit_expr(expr)?;
+                let holder = self.fresh();
+                let tree = self.json_build_value(&holder, &ty)?;
+                Ok(Some(format!("({{ {ty} {holder} = {code}; {tree}; }})")))
+            }
+            "Json.serialize" => {
+                let Some(expr) = first_expr else {
+                    return Err("Json.serialize 需要一个值".into());
+                };
+                let indent = match params.get(1).and_then(|p| p.children.first()) {
+                    Some(expr) => {
+                        let code = self.emit_expr(expr)?;
+                        if self.expr_ctype(expr) == "hi_float" {
+                            format!("(hi_int)({code})")
+                        } else {
+                            code
+                        }
+                    }
+                    None => "0".to_string(),
+                };
+                let ty = self.expr_ctype(expr);
+                let code = self.emit_expr(expr)?;
+                self.used_native = true;
+                // 不可序列化的静态类型：与解释器同文案的运行时 Err（不是编译错误）
+                let message = match ty.as_str() {
+                    "hi_regex*" => Some("正则对象不能序列化为 JSON"),
+                    "hi_cell*" => Some("闭包不能序列化为 JSON"),
+                    _ => None,
+                };
+                if let Some(message) = message {
+                    return Ok(Some(format!(
+                        "hi_json_serialize_unsupported({})",
+                        c_string(message)
+                    )));
+                }
+                if ty == "hi_json*" {
+                    return Ok(Some(format!("hi_json_serialize_text({code}, {indent})")));
+                }
+                let holder = self.fresh();
+                let tree = self.json_build_value(&holder, &ty)?;
+                Ok(Some(format!(
+                    "({{ {ty} {holder} = {code}; hi_json_serialize_text({tree}, {indent}); }})"
+                )))
+            }
+            "Json.equal" => {
+                let Some(left) = first_expr else {
+                    return Err("Json.equal 需要两个 Json".into());
+                };
+                let Some(right) = params.get(1).and_then(|p| p.children.first()) else {
+                    return Err("Json.equal 需要两个 Json".into());
+                };
+                if self.expr_ctype(left) != "hi_json*" || self.expr_ctype(right) != "hi_json*" {
+                    return Err("Json.equal 的两个实参都必须是 Json".into());
+                }
+                let left = self.emit_expr(left)?;
+                let right = self.emit_expr(right)?;
+                self.used_native = true;
+                Ok(Some(format!("hi_json_equal_value({left}, {right})")))
+            }
             "Json.stringify" => {
                 let Some(expr) = first_expr else {
                     return Err("Json.stringify 需要一个值".into());
@@ -4142,7 +4677,7 @@ impl<'a> Backend<'a> {
                 // JSON 解析结果是动态值，C 里只有不透明句柄这一种表示
                 if self.expr_ctype(expr) != "hi_json*" {
                     return Err(
-                        "C 后端的 Json.stringify 只支持 Json.parse 的产物（动态值没有静态类型）".into()
+                        "C 后端的 Json.stringify 只支持 Json 树（动态值没有静态类型）".into()
                     );
                 }
                 let arg = self.emit_expr(expr)?;
@@ -4363,15 +4898,77 @@ fn call_qualified(node: &Node) -> Option<String> {
     Some(format!("{base}.{method}"))
 }
 
+/// switch 分支模式里 Ok/Err 的绑定名（没有绑定时为 None）。
+pub(crate) fn switch_binding_name(pattern: &Node) -> Option<String> {
+    let inner = if pattern.kind == NodeKind::Pattern {
+        pattern.children.first()?
+    } else {
+        pattern
+    };
+    if inner.kind != NodeKind::Call {
+        return None;
+    }
+    inner
+        .children
+        .iter()
+        .skip(1)
+        .find(|c| c.kind == NodeKind::Param)
+        .and_then(|param| param.children.first())
+        .and_then(|binding| binding.text.clone())
+}
+
+/// 各种 Result 的 Ok 载荷在 C 里的类型（用于 switch 表达式的类型推导）。
+pub(crate) fn result_payload_ctype_str(ty: &str) -> Option<&'static str> {
+    match ty {
+        "hi_json_result" => Some("hi_json*"),
+        "hi_json_str_result" | "hi_str_result" => Some("const char*"),
+        "hi_slist_result" => Some("hi_slist"),
+        "hi_dt_result" => Some("hi_datetime"),
+        "hi_regex_result" => Some("hi_regex*"),
+        "hi_fresult" => Some("hi_float"),
+        _ => None,
+    }
+}
+
+/// switch 表达式的分支体 → 作为值的尾表达式（用于静态类型推导）。
+pub(crate) fn switch_arm_value(arm: &Node) -> Option<&Node> {
+    match arm.kind {
+        NodeKind::Block => arm.children.last().and_then(|stmt| match stmt.kind {
+            NodeKind::ExprStmt => stmt.children.first(),
+            _ => Some(stmt),
+        }),
+        NodeKind::ExprStmt => arm.children.first(),
+        _ => Some(arm),
+    }
+}
+
 /// 语句是否是后置 `when`：`stmt when cond`。
 /// 递归判断子树里是否有会产生原生句柄的调用（Regex.compile / Json.parse）。
 fn contains_native_alloc(node: &Node) -> bool {
     if node.kind == NodeKind::Call {
         if let Some(qualified) = call_qualified(node) {
-            if qualified == "Regex.compile" || qualified == "Json.parse" {
+            if matches!(
+                qualified.as_str(),
+                "Regex.compile" | "Json.parse" | "Json.of" | "Json.serialize"
+            ) {
                 return true;
             }
         }
+        // j.at(...) 每次返回一个新句柄（DateTime.at 不分配，误判只多一次空标记）
+        if let Some(callee) = node.children.first() {
+            if callee.kind == NodeKind::Member
+                && callee
+                    .text
+                    .as_deref()
+                    .map(|t| t.trim_start_matches("?.").trim_start_matches('.') == "at")
+                    .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+    }
+    if crate::parser::member_path(node).as_deref() == Some("Json.Constants.Null") {
+        return true;
     }
     node.children.iter().any(contains_native_alloc)
 }
@@ -4387,6 +4984,7 @@ fn zero_of_ctype(ty: &str) -> &'static str {
     match ty {
         "hi_float" => "0.0",
         "const char*" => "\"\"",
+        "hi_json*" => "0",
         "void" => "",
         _ => "0",
     }
@@ -4657,7 +5255,7 @@ print(Time.Constants.Iso8601)
         assert!(code.contains("hi_time_from_unix("), "{code}");
         assert!(code.contains("hi_time_unix_millis("), "{code}");
         assert!(code.contains("hi_log_enabled("), "{code}");
-        assert!(code.contains("{y}-{M}-{d}"), "{code}");
+        assert!(code.contains("yyyy-MM-dd"), "{code}");
     }
 
     #[test]

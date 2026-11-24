@@ -248,6 +248,82 @@ pub struct Interp<'a> {
     expand_depth: u32,
     out: String,
     steps: usize,
+    /// 当前表达式的期望类型（来自 let / var / const 的标注）。
+    ///
+    /// 只有 `Json.parse(s)` 会读它：「目标类型由接收端标注给出」。
+    /// 求值完初始化表达式后必须恢复，不能让标注泄漏到后续语句。
+    expected: Option<ExpectedType>,
+    /// 记录名 → [(字段名, 声明类型文本)]，供 `Json.parse` 按目标记录逐字段转换。
+    record_field_types: HashMap<String, Vec<(String, String)>>,
+}
+
+/// 注释里的类型，供 `Json.parse` 做目标类型转换（不做完整类型检查）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExpectedType {
+    Named(String),
+    Generic(String, Vec<ExpectedType>),
+    Nullable(Box<ExpectedType>),
+}
+
+impl ExpectedType {
+    fn from_node(node: &Node) -> ExpectedType {
+        match node.kind {
+            NodeKind::Type => {
+                let base = node.text.clone().unwrap_or_default();
+                if node.children.is_empty() {
+                    ExpectedType::Named(base)
+                } else {
+                    ExpectedType::Generic(
+                        base,
+                        node.children.iter().map(ExpectedType::from_node).collect(),
+                    )
+                }
+            }
+            NodeKind::TypeNullable => node
+                .children
+                .first()
+                .map(|inner| ExpectedType::Nullable(Box::new(ExpectedType::from_node(inner))))
+                .unwrap_or(ExpectedType::Named("Unknown".into())),
+            NodeKind::DecoratedType => node
+                .children
+                .first()
+                .map(ExpectedType::from_node)
+                .unwrap_or(ExpectedType::Named("Unknown".into())),
+            _ => ExpectedType::Named("Unknown".into()),
+        }
+    }
+
+    fn annotation_of(node: &Node) -> Option<ExpectedType> {
+        node.children
+            .iter()
+            .find(|c| {
+                matches!(
+                    c.kind,
+                    NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                )
+            })
+            .map(ExpectedType::from_node)
+    }
+}
+
+fn type_text_of(node: &Node) -> Option<String> {
+    match node.kind {
+        NodeKind::Type => {
+            let base = node.text.clone()?;
+            if node.children.is_empty() {
+                Some(base)
+            } else {
+                let args: Vec<String> = node.children.iter().filter_map(type_text_of).collect();
+                Some(format!("{base}<{}>", args.join(", ")))
+            }
+        }
+        NodeKind::TypeNullable => {
+            let inner = node.children.first().and_then(type_text_of)?;
+            Some(format!("{inner}?"))
+        }
+        NodeKind::DecoratedType => node.children.first().and_then(type_text_of),
+        _ => None,
+    }
 }
 
 const STEP_LIMIT: usize = 5_000_000;
@@ -554,6 +630,40 @@ fn collect_fields(node: &Node) -> Vec<String> {
     fields
 }
 
+/// 记录字段的声明类型（缺标注时为空串），供 `Json.parse` 按目标记录转换。
+fn collect_field_types(node: &Node) -> Vec<(String, String)> {
+    let mut fields = Vec::new();
+    let mut push = |item: &Node| {
+        if item.kind != NodeKind::Field {
+            return;
+        }
+        let Some(name) = &item.text else {
+            return;
+        };
+        let ty = item
+            .children
+            .iter()
+            .find(|c| {
+                matches!(
+                    c.kind,
+                    NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                )
+            })
+            .and_then(type_text_of)
+            .unwrap_or_default();
+        fields.push((name.clone(), ty));
+    };
+    for child in &node.children {
+        push(child);
+        if child.kind == NodeKind::Block {
+            for item in &child.children {
+                push(item);
+            }
+        }
+    }
+    fields
+}
+
 /// 供 C 后端复用：函数体是最后一个非形参、非返回类型的子节点。
 pub fn body_for(node: &Node) -> Option<&Node> {
     body_of(node)
@@ -596,6 +706,8 @@ fn sig_type_of_value(value: &Value) -> crate::overload::SigType {
         ),
         Value::Record { name, .. } => SigType::Named(name.clone()),
         Value::Variant(name) => SigType::Named(name.clone()),
+        Value::Json(_) => SigType::Named("Json".to_string()),
+        Value::JsonError(_) => SigType::Named("JsonError".to_string()),
         Value::Ok(inner) => SigType::Result(
             Box::new(sig_type_of_value(inner)),
             Box::new(SigType::Unknown),
@@ -611,6 +723,79 @@ fn sig_type_of_value(value: &Value) -> crate::overload::SigType {
         | Value::Ast(_)
         | Value::Cell(_) => SigType::Unknown,
     }
+}
+
+/// JSON 节点的中文种类名，用于形状错误的文案。
+fn json_kind_name(json: &crate::json::Json) -> &'static str {
+    match json {
+        crate::json::Json::Null => "null",
+        crate::json::Json::Bool(_) => "布尔值",
+        crate::json::Json::Num(_) => "数字",
+        crate::json::Json::Str(_) => "字符串",
+        crate::json::Json::Arr(_) => "数组",
+        crate::json::Json::Obj(_) => "对象",
+    }
+}
+
+/// 标注文本 → 期望类型（只覆盖 `Json.parse` 用得到的形状）。
+fn expected_type_from_text(text: &str) -> ExpectedType {
+    let text = text.trim();
+    if text.is_empty() {
+        return ExpectedType::Named("Unknown".into());
+    }
+    if let Some(inner) = text.strip_suffix('?') {
+        return ExpectedType::Nullable(Box::new(expected_type_from_text(inner)));
+    }
+    if let Some(open) = text.find('<') {
+        if text.ends_with('>') {
+            let base = text[..open].trim();
+            let inner = &text[open + 1..text.len() - 1];
+            return ExpectedType::Generic(
+                base.to_string(),
+                split_type_args(inner)
+                    .iter()
+                    .map(|part| expected_type_from_text(part))
+                    .collect(),
+            );
+        }
+    }
+    ExpectedType::Named(text.to_string())
+}
+
+/// 按顶层逗号切分类型实参，忽略嵌套尖括号里的逗号。
+fn split_type_args(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut current = String::new();
+    for ch in text.chars() {
+        match ch {
+            '<' => {
+                depth += 1;
+                current.push(ch);
+            }
+            '>' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                parts.push(current.trim().to_string());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.trim().is_empty() {
+        parts.push(current.trim().to_string());
+    }
+    parts
+}
+
+/// `JsonNumber(n)` 解构出的载荷：统一是 Decimal（Float）。
+///
+/// JSON 数字不区分 Integer / Decimal（见 json.md「待定」）；无类型树里一律按
+/// Decimal 绑定，三路才有一致的静态类型（C / LLVM 的数字只有一种宽类型）。
+fn number_value(n: f64) -> Value {
+    Value::Float(n)
 }
 
 /// 一组值的共同类型；空集合或类型不统一时返回 Unknown。
@@ -661,11 +846,25 @@ impl<'a> Interp<'a> {
             expand_depth: 0,
             out: String::new(),
             steps: 0,
+            expected: None,
+            record_field_types: HashMap::new(),
         }
     }
 
     /// 登记顶层声明（函数、记录、类、接口、extend、union 变体），允许前向引用。
     fn prepare(&mut self, root: &Node) {
+        // Json 是内建的封闭 union（见 docs/stdlib/core/json.md）：六个变体名
+        // 必须先于用户声明登记，switch 才能把它们当变体模式而不是绑定。
+        for name in [
+            "JsonNull",
+            "JsonBool",
+            "JsonNumber",
+            "JsonString",
+            "JsonArray",
+            "JsonObject",
+        ] {
+            self.variants.insert(name.to_string());
+        }
         for item in &root.children {
             // 具名宏：comptime 块没有名字，不是宏（见 0026）
             if item.kind == NodeKind::Macro {
@@ -763,6 +962,8 @@ impl<'a> Interp<'a> {
                 if let Some(name) = &item.text {
                     let fields = collect_fields(item);
                     self.records.insert(name.clone(), fields);
+                    self.record_field_types
+                        .insert(name.clone(), collect_field_types(item));
                 }
             }
         }
@@ -1014,7 +1215,12 @@ impl<'a> Interp<'a> {
                             NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
                         ) =>
                     {
-                        self.eval(last)?
+                        // 标注是 `Json.parse` 的目标类型来源；只作用于这一个表达式。
+                        let saved = self.expected.take();
+                        self.expected = ExpectedType::annotation_of(node);
+                        let result = self.eval(last);
+                        self.expected = saved;
+                        result?
                     }
                     _ => Value::Null,
                 };
@@ -1117,8 +1323,16 @@ impl<'a> Interp<'a> {
     }
 
     fn eval_switch(&mut self, node: &Node) -> R<Value> {
+        // 外层标注（如 `let tree: Json = switch ...`）只作用于被匹配值，
+        // 不能泄漏到分支体里——分支体里的 `Json.parse` 可能期望别的目标类型。
+        let saved = self.expected.take();
         let scrutinee = match node.children.first() {
-            Some(s) => self.eval(s)?,
+            Some(s) => {
+                self.expected = saved.clone();
+                let value = self.eval(s);
+                self.expected = saved;
+                value?
+            }
             None => return Ok(Value::Unit),
         };
         let Some(body) = node.children.iter().find(|c| c.kind == NodeKind::Block) else {
@@ -1176,6 +1390,14 @@ impl<'a> Interp<'a> {
             }
             NodeKind::Name => {
                 let name = pattern.text.clone().unwrap_or_default();
+                if name == "JsonNull" {
+                    return Ok(match value {
+                        Value::Json(tree) if matches!(**tree, crate::json::Json::Null) => {
+                            Some(HashMap::new())
+                        }
+                        _ => None,
+                    });
+                }
                 if self.variants.contains(&name) {
                     return Ok(if *value == Value::Variant(name) {
                         Some(HashMap::new())
@@ -1208,6 +1430,29 @@ impl<'a> Interp<'a> {
                 let inner = match (callee.as_deref(), value) {
                     (Some("Ok"), Value::Ok(inner)) => inner.as_ref().clone(),
                     (Some("Err"), Value::Err(inner)) => inner.as_ref().clone(),
+                    // Json 的封闭 union：解构出的载荷是该节点（容器即其载荷）。
+                    (Some("JsonBool"), Value::Json(tree)) => match **tree {
+                        crate::json::Json::Bool(b) => Value::Bool(b),
+                        _ => return Ok(None),
+                    },
+                    (Some("JsonNumber"), Value::Json(tree)) => match **tree {
+                        crate::json::Json::Num(n) => number_value(n),
+                        _ => return Ok(None),
+                    },
+                    (Some("JsonString"), Value::Json(tree)) => match &**tree {
+                        crate::json::Json::Str(s) => Value::Str(s.clone()),
+                        _ => return Ok(None),
+                    },
+                    (Some("JsonObject"), Value::Json(tree))
+                        if matches!(**tree, crate::json::Json::Obj(_)) =>
+                    {
+                        value.clone()
+                    }
+                    (Some("JsonArray"), Value::Json(tree))
+                        if matches!(**tree, crate::json::Json::Arr(_)) =>
+                    {
+                        value.clone()
+                    }
                     _ => return Ok(None),
                 };
                 return self.match_pattern(payload_pattern, &inner);
@@ -2310,11 +2555,19 @@ impl<'a> Interp<'a> {
         // 只读常量命名空间：Math.Constants.Pi / Math.Constants.E /
         // Integer.Constants.Max / Integer.Constants.Min
         if let Some(path) = crate::parser::member_path(node) {
-            if path == "Math.Constants" || path == "Integer.Constants" || path == "Time.Constants" {
+            if path == "Math.Constants"
+                || path == "Integer.Constants"
+                || path == "Time.Constants"
+                || path == "Json.Constants"
+            {
                 return Err(self.err(
                     node.start,
                     format!("{path} 是只读命名空间，不能单独取值"),
                 ));
+            }
+            // JSON 的 null 是一个**值**，与语言层表示缺席的 null 不同（见 json.md）。
+            if path == "Json.Constants.Null" {
+                return Ok(Value::json(crate::json::Json::Null));
             }
             if let Some(value) = math_constant(&path) {
                 return Ok(Value::Float(value));
@@ -2347,6 +2600,14 @@ impl<'a> Interp<'a> {
                 .map(|(_, v)| v.clone())
                 .ok_or_else(|| self.err(node.start, format!("没有键 {key}"))),
             (Value::Str(s), "length") => Ok(Value::Int(s.chars().count() as i128)),
+            // Json.length：非容器为 0（数组 / 对象的元素数）
+            (Value::Json(tree), "length") => Ok(Value::Int(crate::json::length(tree) as i128)),
+            // JsonError 的字段：path 是 JSON Pointer（"" 表示根），position 是解析位置
+            (Value::JsonError(info), "path") => Ok(Value::Str(info.path.clone())),
+            (Value::JsonError(info), "position") => Ok(match info.position {
+                Some(position) => Value::Int(position as i128),
+                None => Value::Null,
+            }),
             _ => Err(self.err(node.start, format!("未实现的成员 {label}"))),
         }
     }
@@ -2871,17 +3132,58 @@ impl<'a> Interp<'a> {
             "Json.parse" => {
                 let text = match args.first() {
                     Some(Value::Str(s)) => s.clone(),
-                    _ => return Err(self.err(start, "Json.parse 需要字符串")),
+                    Some(other) => other.to_string(),
+                    None => return Err(self.err(start, "Json.parse 需要字符串")),
                 };
-                match crate::json::value_from_text(&text) {
-                    Ok(v) => Value::Ok(Box::new(v)),
-                    Err(e) => Value::Err(Box::new(Value::Str(e))),
+                match self.parse_json(&text) {
+                    Ok(value) => value,
+                    Err(info) => Value::Err(Box::new(Value::JsonError(std::rc::Rc::new(info)))),
                 }
             }
+            "Json.of" => match crate::json::from_value(&first) {
+                Ok(tree) => Value::json(tree),
+                // of 的签名不是 Result：无法表示的值是调用错误，不是数据错误。
+                Err(info) => return Err(self.err(start, info.message)),
+            },
+            "Json.serialize" => {
+                let indent = match args.get(1) {
+                    Some(Value::Int(n)) if *n >= 0 => *n as usize,
+                    Some(Value::Int(_)) => {
+                        return Err(self.err(start, "Json.serialize 的 indent 不能为负数"))
+                    }
+                    Some(_) => {
+                        return Err(self.err(start, "Json.serialize 的 indent 必须是整数"))
+                    }
+                    None => 0,
+                };
+                let built = match &first {
+                    Value::Json(tree) => Ok((**tree).clone()),
+                    other => crate::json::from_value(other),
+                };
+                match built {
+                    Ok(tree) => Value::Ok(Box::new(Value::Str(
+                        crate::json::render_indented(&tree, indent),
+                    ))),
+                    Err(info) => Value::Err(Box::new(Value::JsonError(std::rc::Rc::new(info)))),
+                }
+            }
+            "Json.equal" => {
+                let (Some(a), Some(b)) = (args.first(), args.get(1)) else {
+                    return Err(self.err(start, "Json.equal 需要两个 Json"));
+                };
+                match (a, b) {
+                    (Value::Json(x), Value::Json(y)) => Value::Bool(crate::json::equal(x, y)),
+                    _ => return Err(self.err(start, "Json.equal 需要两个 Json")),
+                }
+            }
+            // 兼容旧名：文本 → Json 树 → 紧凑 JSON 文本
             "Json.stringify" => {
-                match crate::json::value_to_text(&first) {
-                    Ok(text) => Value::Ok(Box::new(Value::Str(text))),
-                    Err(e) => Value::Err(Box::new(Value::Str(e))),
+                match &first {
+                    Value::Json(tree) => Value::Ok(Box::new(Value::Str(crate::json::render(tree)))),
+                    other => match crate::json::value_to_text(other) {
+                        Ok(text) => Value::Ok(Box::new(Value::Str(text))),
+                        Err(e) => Value::Err(Box::new(Value::Str(e))),
+                    },
                 }
             }
             "Math.pow" => {
@@ -2955,9 +3257,16 @@ impl<'a> Interp<'a> {
             Value::Int(v) => v,
             _ => 0i128,
         };
-        let _ = start;
         Ok(Some(match name {
-            "toIso" => Value::Str(crate::time::iso_string(millis, offset)),
+            // toIso(zulu: Boolean = false)：true 时 UTC 写 Z（记号 XXX）
+            "toIso" => {
+                let zulu = match args.first() {
+                    None => false,
+                    Some(Value::Bool(value)) => *value,
+                    Some(_) => return Err(self.err(start, "toIso 的参数必须是 Boolean")),
+                };
+                Value::Str(crate::time::iso_string_with_zulu(millis, offset, zulu))
+            }
             "toDate" => Value::Str(crate::time::date_string(millis, offset)),
             "toTime" => Value::Str(crate::time::time_string(millis, offset)),
             "year" => Value::Int(crate::time::parts_of_i128(millis, offset).year as i128),
@@ -3224,6 +3533,163 @@ impl<'a> Interp<'a> {
             out.push(Value::list(pending));
         }
         Ok(out)
+    }
+
+    /// `Json.parse` 的完整语义：先解析成树，再按期望类型（来自 `let` 标注）转换。
+    ///
+    /// 没有目标标注时得到无类型树（`Ok(Json)`）；目标类型写 `Json` 也是树。
+    fn parse_json(&self, text: &str) -> Result<Value, crate::json::JsonErrorInfo> {
+        let tree = crate::json::parse_strict(text)
+            .map_err(|error| crate::json::JsonErrorInfo::parse(error.position, error.message))?;
+        let Some(expected) = self.expected.clone() else {
+            return Ok(Value::Ok(Box::new(Value::json(tree))));
+        };
+        let target = match &expected {
+            ExpectedType::Named(name) if name == "Json" => {
+                return Ok(Value::Ok(Box::new(Value::json(tree))));
+            }
+            // Result<T, E>：目标类型是 T；Json.parse 本身已经返回 Result。
+            ExpectedType::Generic(base, args) if base == "Result" && !args.is_empty() => {
+                args[0].clone()
+            }
+            other => other.clone(),
+        };
+        if matches!(&target, ExpectedType::Named(name) if name == "Json") {
+            return Ok(Value::Ok(Box::new(Value::json(tree))));
+        }
+        let value = self.json_to_expected(&tree, &target, "")?;
+        Ok(Value::Ok(Box::new(value)))
+    }
+
+    /// Json 树 → 目标类型的语言值；失败是 `ShapeError`（带 JSON Pointer）。
+    fn json_to_expected(
+        &self,
+        tree: &crate::json::Json,
+        expected: &ExpectedType,
+        path: &str,
+    ) -> Result<Value, crate::json::JsonErrorInfo> {
+        use crate::json::Json;
+        let mismatch = |want: &str, got: &Json| {
+            crate::json::JsonErrorInfo::shape(
+                path,
+                format!("期望{want}，实际是{}", json_kind_name(got)),
+            )
+        };
+        match expected {
+            ExpectedType::Nullable(inner) => {
+                if matches!(tree, Json::Null) {
+                    return Ok(Value::Null);
+                }
+                self.json_to_expected(tree, inner, path)
+            }
+            ExpectedType::Named(name) => match name.as_str() {
+                "Json" => Ok(Value::json(tree.clone())),
+                "String" | "Text" => match tree {
+                    Json::Str(text) => Ok(Value::Str(text.clone())),
+                    other => Err(mismatch("字符串", other)),
+                },
+                "Integer" => match tree {
+                    Json::Num(n) if n.fract() == 0.0 && n.is_finite() && n.abs() < 9e15 => {
+                        Ok(Value::Int(*n as i128))
+                    }
+                    other => Err(mismatch("整数", other)),
+                },
+                "Number" | "Decimal" => match tree {
+                    Json::Num(n) => Ok(Value::Float(*n)),
+                    other => Err(mismatch("数字", other)),
+                },
+                "Boolean" | "Bool" => match tree {
+                    Json::Bool(b) => Ok(Value::Bool(*b)),
+                    other => Err(mismatch("布尔值", other)),
+                },
+                // 没有类型实参的 List / Map：元素保留成 Json 树。
+                "List" | "Array" => match tree {
+                    Json::Arr(items) => Ok(Value::list(
+                        items.iter().map(|item| Value::json(item.clone())).collect(),
+                    )),
+                    other => Err(mismatch("数组", other)),
+                },
+                "Map" => match tree {
+                    Json::Obj(items) => Ok(Value::Map(
+                        items
+                            .iter()
+                            .map(|(key, value)| {
+                                (Value::Str(key.clone()), Value::json(value.clone()))
+                            })
+                            .collect(),
+                    )),
+                    other => Err(mismatch("对象", other)),
+                },
+                record if self.records.contains_key(record) => {
+                    let Json::Obj(items) = tree else {
+                        return Err(mismatch("对象", tree));
+                    };
+                    let field_types = self
+                        .record_field_types
+                        .get(record)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut fields = Vec::with_capacity(field_types.len());
+                    for (field, ty) in field_types {
+                        let field_path = crate::json::push_pointer(path, &field);
+                        let declared = expected_type_from_text(&ty);
+                        let found = items.iter().find(|(key, _)| *key == field);
+                        let value = match found {
+                            Some((_, value)) => {
+                                self.json_to_expected(value, &declared, &field_path)?
+                            }
+                            None if matches!(declared, ExpectedType::Nullable(_)) => Value::Null,
+                            None => {
+                                return Err(crate::json::JsonErrorInfo::shape(
+                                    field_path,
+                                    format!("缺少字段 {field}"),
+                                ));
+                            }
+                        };
+                        fields.push((field, value));
+                    }
+                    Ok(Value::Record {
+                        name: record.to_string(),
+                        fields,
+                    })
+                }
+                other => Err(crate::json::JsonErrorInfo::shape(
+                    path,
+                    format!("Json.parse 不支持的目标类型 {other}"),
+                )),
+            },
+            ExpectedType::Generic(base, args) if base == "List" => match tree {
+                Json::Arr(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for (index, item) in items.iter().enumerate() {
+                        let item_path = crate::json::push_pointer(path, &index.to_string());
+                        let inner = args.first().cloned().unwrap_or(ExpectedType::Named("Json".into()));
+                        out.push(self.json_to_expected(item, &inner, &item_path)?);
+                    }
+                    Ok(Value::list(out))
+                }
+                other => Err(mismatch("数组", other)),
+            },
+            ExpectedType::Generic(base, args) if base == "Map" => match tree {
+                Json::Obj(items) => {
+                    let inner = args.get(1).cloned().unwrap_or(ExpectedType::Named("Json".into()));
+                    let mut out = Vec::with_capacity(items.len());
+                    for (key, item) in items {
+                        let item_path = crate::json::push_pointer(path, key);
+                        out.push((
+                            Value::Str(key.clone()),
+                            self.json_to_expected(item, &inner, &item_path)?,
+                        ));
+                    }
+                    Ok(Value::Map(out))
+                }
+                other => Err(mismatch("对象", other)),
+            },
+            ExpectedType::Generic(base, _) => Err(crate::json::JsonErrorInfo::shape(
+                path,
+                format!("Json.parse 不支持的目标类型 {base}"),
+            )),
+        }
     }
 
     fn call_builtin(
@@ -3566,6 +4032,27 @@ impl<'a> Interp<'a> {
                     let key = args.first().cloned().unwrap_or(Value::Null);
                     Ok(Some(Value::Bool(entries.iter().any(|(k, _)| *k == key))))
                 }
+                _ => Ok(None),
+            },
+            // Json 的成员：at 是唯一的寻址入口；长度与 isEmpty 与 Countable 一致。
+            Value::Json(tree) => match name {
+                "at" => {
+                    let path = match args.first() {
+                        Some(Value::Str(text)) => text.clone(),
+                        Some(other) => return Err(bad(self, &format!("at 需要字符串路径，得到 {other}"))),
+                        None => return Err(bad(self, "at 需要字符串路径")),
+                    };
+                    Ok(Some(match crate::json::pointer(tree, &path) {
+                        Some(found) => Value::json(found.clone()),
+                        None => Value::Null,
+                    }))
+                }
+                "length" => Ok(Some(Value::Int(crate::json::length(tree) as i128))),
+                "isEmpty" => Ok(Some(Value::Bool(crate::json::length(tree) == 0))),
+                _ => Ok(None),
+            },
+            Value::JsonError(info) => match name {
+                "message" => Ok(Some(Value::Str(info.message.clone()))),
                 _ => Ok(None),
             },
             Value::Regex(index) => {
@@ -4421,6 +4908,56 @@ mod tests {
         );
         // stringify 返回 Ok(文本)，与 0010 的约定一致
         assert_eq!(out(src), "Ok({\"a\":1})\n");
+    }
+
+    #[test]
+    fn json_tree_union_pointers_and_equal() {
+        let src = concat!(
+            "record Order {\n    id: String\n    total: Decimal\n}\n",
+            "let order = Order(id: \"A-1\", total: 12.5)\n",
+            "let wire = switch Json.serialize(order, indent: 2) {\n",
+            "    Ok(t) => t\n    Err(e) => \"ERR\"\n}\n",
+            "let tree: Json = switch Json.parse(wire) {\n",
+            "    Ok(j) => j\n    Err(e) => Json.Constants.Null\n}\n",
+            "print(Json.equal(tree, Json.of(order)))\n",
+            "print(Json.equal(tree, tree))\n",
+            "print(tree.length)\n",
+            "let total = tree.at(\"/total\") ?? Json.Constants.Null\n",
+            "print(total)\n",
+            "print(tree.at(\"/nope\") ?? Json.Constants.Null)\n",
+            "let shape = switch tree {\n",
+            "    JsonObject(fields) => \"{fields.length} keys\"\n",
+            "    JsonArray(items) => \"{items.length} items\"\n",
+            "    _ => \"scalar\"\n}\n",
+            "print(shape)\n"
+        );
+        assert_eq!(
+            out(src),
+            "true\ntrue\n2\n12.5\nnull\n2 keys\n"
+        );
+    }
+
+    #[test]
+    fn json_errors_carry_path_and_position() {
+        // 解析错误：path 为空字符串，position 是字符下标
+        let src = concat!(
+            "let bad: Result<Json, JsonError> = Json.parse(\"\\{x\")\n",
+            "let why = switch bad {\n",
+            "    Ok(j) => \"ok\"\n",
+            "    Err(e) => \"[{e.path}] {e.position}\"\n}\n",
+            "print(why)\n"
+        );
+        assert_eq!(out(src), "[] 1\n");
+        // 形状错误：path 指向出错字段，position 为 null
+        let shape = concat!(
+            "record Order {\n    id: String\n}\n",
+            "let wrong: Result<Order, JsonError> = Json.parse(\"\\{\\\"id\\\": 3}\")\n",
+            "let why = switch wrong {\n",
+            "    Ok(o) => \"ok\"\n",
+            "    Err(e) => \"[{e.path}] {e.position}\"\n}\n",
+            "print(why)\n"
+        );
+        assert_eq!(out(shape), "[/id] null\n");
     }
 
     #[test]

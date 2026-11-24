@@ -30,6 +30,10 @@ pub enum Value {
     Ast(String),
     /// 共享可变单元：闭包按值捕获句柄即可共享状态（见 0028）
     Cell(Rc<RefCell<Value>>),
+    /// JSON 树：封闭 union，用 switch 穷尽解构（见 docs/stdlib/core/json.md）
+    Json(Rc<crate::json::Json>),
+    /// JSON 错误：ParseError / ShapeError 的统一载体（`e.message()` / `e.path` / `e.position`）
+    JsonError(Rc<crate::json::JsonErrorInfo>),
 }
 
 impl Value {
@@ -82,6 +86,19 @@ impl Value {
             Value::Ok(inner) => Value::Ok(Box::new(inner.deep_clone())),
             Value::Err(inner) => Value::Err(Box::new(inner.deep_clone())),
             other => other.clone(),
+        }
+    }
+
+    /// JSON 树（`Json.of` / `Json.parse` 的产物）。
+    pub fn json(tree: crate::json::Json) -> Value {
+        Value::Json(Rc::new(tree))
+    }
+
+    /// 取 JSON 树；不是 JSON 值时返回 None。
+    pub fn as_json(&self) -> Option<&crate::json::Json> {
+        match self {
+            Value::Json(tree) => Some(tree),
+            _ => None,
         }
     }
 
@@ -149,6 +166,8 @@ impl fmt::Display for Value {
             Value::Fn(name) => write!(f, "<fn {name}>"),
             Value::Ast(text) => write!(f, "{text}"),
             Value::Cell(inner) => write!(f, "<cell {}>", inner.borrow()),
+            Value::Json(tree) => write!(f, "{}", crate::json::display(tree)),
+            Value::JsonError(info) => write!(f, "{}", info.message),
         }
     }
 }
