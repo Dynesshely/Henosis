@@ -6,7 +6,7 @@ JSON 的读写。`record` 是唯一对象模型，JSON 只是它的文本形态�
 
 - `Json` —— 封闭 union：`JsonNull` / `JsonBool` / `JsonNumber` / `JsonString` / `JsonArray` / `JsonObject`，用 `switch` 穷尽解构。
 - `JsonError` —— 继承 `Error`；`ParseError`（带 `position`）与 `ShapeError`（带 `path`）是它的两个子类。
-- 常量：`Json.NULL` —— JSON 的 null 节点。刻意与语言层 `null` 不同拼写：语言 `null` 表示**缺席**（`T?`），JSON 的 null 是一个**值**。
+- 常量：`Json.Constants.Null` —— JSON 的 null 节点。刻意与语言层 `null` 不同拼写：语言 `null` 表示**缺席**（`T?`），JSON 的 null 是一个**值**。
 - `record` 的字段名即键名，序列化保持声明顺序。
 
 ## 函数表
@@ -50,7 +50,7 @@ let tree: Json = switch Json.parse(wire) {
     Ok(j)  => j
     Err(e) => Json.of(order)
 }
-let total = tree.at("/total") ?? Json.NULL
+let total = tree.at("/total") ?? Json.Constants.Null
 
 // 判别也走 switch：不额外提供 kind 之类的判别函数
 let shape = switch tree {
@@ -70,7 +70,7 @@ print("{title} {total} {shape}")
 - 不做流式与增量解析 —— 一次性 `parse`；超大文档用 `std.fs` 分块加 `extra` 的流式解析器，避免 API 面翻倍。
 - 不做第二套对象模型 —— 对象变体只是 `Map<String, Json>` 的薄载体，没有增删改 API；已知结构一律用 `record`，`Json` 树只在结构未知时使用。
 - 不做缩进风格协商 —— 只有一个 `indent` 参数；键序、空格、换行不开放。
-- 不把语言 `null` 与 JSON null 混同 —— `T?` 的 null 是缺席，`Json.NULL` 是值；两者不会互相隐式转换。
+- 不把语言 `null` 与 JSON null 混同 —— `T?` 的 null 是缺席，`Json.Constants.Null` 是值；两者不会互相隐式转换。
 
 ## 待定
 

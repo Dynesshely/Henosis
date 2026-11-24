@@ -74,7 +74,7 @@ fn build_env(root: &Node) -> (HashMap<String, Ty>, HashMap<String, Ty>, HashMap<
         match node.kind {
             NodeKind::Fn => {
                 if let (Some(name), Some(ret)) = (&node.text, annotation_of(node)) {
-                    fns.insert(name.clone(), ret);
+                    fns.insert(crate::overload::canonical_fn_name(name), ret);
                 }
             }
             NodeKind::Decl => {
@@ -166,7 +166,8 @@ fn ty_of_expr(
             .first()
             .filter(|c| c.kind == NodeKind::Name)
             .and_then(|c| c.text.as_ref())
-            .and_then(|n| fns.get(n).cloned())
+            .map(|n| crate::overload::canonical_fn_name(n))
+            .and_then(|n| fns.get(&n).cloned())
             .unwrap_or(Ty::Unknown),
         NodeKind::Postfix if expr.text.as_deref() == Some("?") => {
             match expr.children.first().map(|c| ty_of_expr(c, vars, fns)) {
@@ -388,7 +389,9 @@ fn type_of(
                     .symbols
                     .iter()
                     .rev()
-                    .find(|s| s.name == name && s.kind == "fn")
+                    .find(|s| {
+                        s.kind == "fn" && crate::overload::same_fn_name(&s.name, name)
+                    })
                     .and_then(|s| s.type_name.clone())
             } else {
                 None
@@ -414,7 +417,13 @@ fn check_member(
     }
     let Some(ty) = type_of(receiver, table, vars, pattern_bindings) else { return };
     let Some(info) = types.get(&ty) else { return };
-    if info.fields.iter().any(|f| f == member) || info.methods.iter().any(|m| m == member) {
+    // 字段不折叠；方法参与首字母折叠（0004）。
+    if info.fields.iter().any(|f| f == member)
+        || info
+            .methods
+            .iter()
+            .any(|m| crate::overload::same_fn_name(m, member))
+    {
         return;
     }
     errors.push(CheckError {
@@ -567,7 +576,11 @@ fn check_call(
         let declarations = table
             .symbols
             .iter()
-            .filter(|s| s.kind == "fn" && s.name == name && s.scope == scope)
+            .filter(|s| {
+                s.kind == "fn"
+                    && s.scope == scope
+                    && crate::overload::same_fn_name(&s.name, name)
+            })
             .count();
         if declarations > 1 {
             return;
@@ -893,6 +906,8 @@ fn literal_vty(text: &str) -> Vty {
 /// 一条具名函数声明（同一文件内）。
 #[derive(Debug, Clone)]
 struct FnDecl {
+    /// 声明处写的名字（mangling 与候选文案用；查表键是折叠后的规范名）。
+    name: String,
     params: Vec<Vty>,
     ret: Vty,
 }
@@ -996,9 +1011,13 @@ fn collect_ty_env(root: &Node) -> TyEnv {
                         .map(|p| vty_of_annotation(p).unwrap_or(Vty::Unknown))
                         .collect();
                         env.fns
-                            .entry(name.clone())
+                            .entry(crate::overload::canonical_fn_name(name))
                             .or_default()
-                            .push(FnDecl { params, ret });
+                            .push(FnDecl {
+                                name: name.clone(),
+                                params,
+                                ret,
+                            });
                     }
                 }
                 // 形参不写进全局绑定表：函数体的类型环境由 CallTyper::walk /
@@ -1226,13 +1245,15 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
                 let Some(receiver) = callee.children.first() else {
                     return Vty::Unknown;
                 };
-                let member = callee
-                    .text
-                    .clone()
-                    .unwrap_or_default()
-                    .trim_start_matches("?.")
-                    .trim_start_matches('.')
-                    .to_string();
+                // 这是调用点：成员名参与首字母折叠（0004）。字段 / 常量不在这里。
+                let member = crate::overload::canonical_fn_name(
+                    callee
+                        .text
+                        .clone()
+                        .unwrap_or_default()
+                        .trim_start_matches("?.")
+                        .trim_start_matches('.'),
+                );
                 // 静态调用：Json.parse(x) —— 接收者是类型名，不是变量
                 if receiver.kind == NodeKind::Name {
                     let base = receiver.text.clone().unwrap_or_default();
@@ -1265,7 +1286,7 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
             if env.named_types.contains(name) {
                 return Vty::Named(name.to_string());
             }
-            if let Some(decls) = env.fns.get(name) {
+            if let Some(decls) = env.fns.get(&crate::overload::canonical_fn_name(name)) {
                 if decls.len() == 1 {
                     return decls[0].ret.clone();
                 }
@@ -1425,6 +1446,9 @@ fn builtin_member_vty(receiver: &Vty, member: &str) -> Vty {
         (Vty::Text, "contains" | "startsWith" | "endsWith" | "isMatch") => Vty::Bool,
         (Vty::List(_), "isEmpty") => Vty::Bool,
         (Vty::Map(_, _), "isEmpty") => Vty::Bool,
+        // 错误对象取值：`Err(e)` 的载荷是 Text（内建全部如此），用户错误类按
+        // docs/stdlib/README.md 的约定实现 `fn message() -> String`；两者结果都是 Text。
+        (_, "message") => Vty::Text,
         _ => Vty::Unknown,
     }
 }
@@ -1885,12 +1909,12 @@ fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
 }
 
 /// 同名函数的全部候选签名（按声明顺序）。
-fn signatures_for(name: &str, decls: &[FnDecl]) -> Vec<overload::Signature> {
+fn signatures_for(_name: &str, decls: &[FnDecl]) -> Vec<overload::Signature> {
     decls
         .iter()
         .map(|decl| {
             overload::Signature::new(
-                name,
+                &decl.name,
                 decl.params.iter().map(OverloadType::from).collect(),
             )
         })
@@ -1920,7 +1944,7 @@ fn check_call_types(call: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
     let Some(name) = callee.text.as_deref() else {
         return;
     };
-    let Some(decls) = env.fns.get(name) else {
+    let Some(decls) = env.fns.get(&crate::overload::canonical_fn_name(name)) else {
         return;
     };
 
@@ -2015,6 +2039,24 @@ mod typing_tests {
     fn argument_types_are_checked() {
         let found = messages("fn g(x: Integer) -> Integer { x }\nprint(g(\"oops\"))\n");
         assert!(found.iter().any(|m| m.contains("第 1 个形参是 Integer")), "{found:?}");
+    }
+
+    #[test]
+    fn folded_function_call_is_resolved() {
+        assert!(messages("fn GetName() -> Integer => 1\nprint(getName())\n").is_empty());
+        assert!(messages("fn getValue() -> Integer => 2\nprint(GetValue())\n").is_empty());
+    }
+
+    #[test]
+    fn folded_static_and_instance_methods_are_typed() {
+        assert!(messages("print(Math.Abs(-7))\n").is_empty());
+        assert!(messages("print((-7).Abs())\n").is_empty());
+    }
+
+    #[test]
+    fn fields_do_not_fold() {
+        let found = messages("record R {\n    Value: Integer\n}\nlet r = R(Value: 1)\nprint(r.value)\n");
+        assert!(found.iter().any(|m| m.contains("没有成员 value")), "{found:?}");
     }
 
     #[test]
@@ -2131,6 +2173,26 @@ mod typing_tests {
 greet(pi)
 ");
         assert_eq!(resolved_ok(&src), vec![expected_mangled(SigType::Num)]);
+    }
+
+    #[test]
+    fn integer_constants_are_integers() {
+        // Integer.Constants.Max / Min 必须是 Integer（不是 Unknown / Named）
+        let src = format!("{GREET_OVERLOADS}let hi = Integer.Constants.Max\ngreet(hi)\n");
+        assert_eq!(resolved_ok(&src), vec![expected_mangled(SigType::Int)]);
+        let src = format!("{GREET_OVERLOADS}let lo = Integer.Constants.Min\ngreet(lo)\n");
+        assert_eq!(resolved_ok(&src), vec![expected_mangled(SigType::Int)]);
+    }
+
+    #[test]
+    fn error_message_result_is_text() {
+        // e.message() 的结果是 Text：标成 Text 通过，标成 Integer 是确定错了
+        let ok = "switch Math.factorial(-1) {\n    Ok(v) => print(v)\n    Err(e) => {\n        let m: Text = e.message()\n        print(m)\n    }\n}\n";
+        assert!(messages(ok).is_empty(), "{:?}", messages(ok));
+        let found = messages(
+            "switch Math.factorial(-1) {\n    Ok(v) => print(v)\n    Err(e) => {\n        let m: Integer = e.message()\n        print(m)\n    }\n}\n",
+        );
+        assert!(found.iter().any(|m| m.contains("初值是 Text")), "{found:?}");
     }
 
     #[test]

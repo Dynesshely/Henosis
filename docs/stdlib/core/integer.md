@@ -7,6 +7,19 @@
 - `Integer` / `int` —— 自动长度整数，溢出自动提升。
 - `int with 32b`、`int with 64b` —— 定宽。
 - 修饰器：`signed` / `unsigned` / `positive-only` / `negative-only` / `not-zero` / `preferred-binary-format`。
+- `Integer.Constants` —— 只读常量命名空间，只承载 `Max` / `Min`。它不能再往下挂别的成员，
+  也不能整体取值：`Integer.Constants` 单独出现是错误，必须写到常量名。
+
+## 常量
+
+| 名称 | 类型 | 说明 |
+|---|---|---|
+| `Integer.Constants.Max` | `Integer` | `9223372036854775807`，`i64` 上界 |
+| `Integer.Constants.Min` | `Integer` | `-9223372036854775808`，`i64` 下界 |
+
+**宽度**：与原生后端的 `i64` 对齐（两个后端的 `hi_int` 就是 `i64`），不随解释器内部的
+`i128` 放大——否则同一个常量在三条执行路径上会给出不同的值。解释器仍能算出超出
+`i64` 的中间结果，但那不是这两个常量的含义。
 
 ## 函数表
 
@@ -24,8 +37,6 @@
 | `lcm` | `n.lcm(m: Integer) -> Integer` | 最小公倍数；等价于 `Math.lcm(n, m)` |
 | `isEven` | `n.isEven() -> Boolean` | 偶数判定 |
 | `isOdd` | `n.isOdd() -> Boolean` | 奇数判定 |
-
-常量：`Integer.MAX`、`Integer.MIN`（仅定宽类型有定义）。
 
 ## 示例
 
@@ -48,4 +59,6 @@ print(age.to(.hex))                       // "1e"
 ## 待定
 
 - 定宽溢出策略（trap / wrap / saturate）由修饰器选择还是由全局配置决定。
+- `int with 32b` 这类定宽类型的上下界是否也走 `Integer.Constants`（以及如何区分）未定；
+  当前 `Integer.Constants.Max` / `.Min` 固定是默认 `Integer` 的 `i64` 边界。
 - `Integer.parse` 是否接受下划线分隔符（`1_000`）。

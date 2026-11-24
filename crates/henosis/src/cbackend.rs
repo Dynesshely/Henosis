@@ -680,7 +680,10 @@ impl<'a> Backend<'a> {
                     .map(|list| list.iter().map(|(m, _)| m.clone()).collect::<Vec<_>>())
                     .unwrap_or_default();
                 for (method, node) in &methods {
-                    if implemented.contains(method) {
+                    if implemented
+                        .iter()
+                        .any(|m| crate::overload::same_fn_name(m, method))
+                    {
                         continue; // 类自己实现了，优先用自己的
                     }
                     self.emit_iface_method(class, interface, method, node)?;
@@ -898,8 +901,13 @@ impl<'a> Backend<'a> {
             params.push(format!("{ty} {name}"));
         }
         let ret = self.return_ctype(node);
-        self.method_returns
-            .insert((class.to_string(), method.to_string()), ret.clone());
+        self.method_returns.insert(
+            (
+                class.to_string(),
+                crate::overload::canonical_fn_name(method),
+            ),
+            ret.clone(),
+        );
         self.lines.push(format!(
             "{ret} {ctype}_{method}({}) {{",
             params.join(", ")
@@ -933,9 +941,8 @@ impl<'a> Backend<'a> {
     /// 调用点决议出的 C 函数名。非重载直接原名；重载决议失败就是编译错误，
     /// 错误文案与 check / 解释器用的是同一份（overload::ResolveError）。
     fn call_target(&self, name: &str, call: &Node) -> Result<String, String> {
-        if !self.overloads.is_overloaded(name) {
-            return Ok(name.to_string());
-        }
+        // 非重载也可能被折叠名调用：resolve_call 会翻回声明名；只有真正的重载
+        // 才消费实参类型（非重载不会因为实参未知而报错）。
         let arg_types = self.typer.arg_types(call);
         self.overloads
             .resolve_call(name, &arg_types)
@@ -945,6 +952,51 @@ impl<'a> Backend<'a> {
     /// 只用于类型推导：决议失败时返回 None（诊断由 emit_call 统一报）。
     fn call_target_or_none(&self, name: &str, call: &Node) -> Option<String> {
         self.call_target(name, call).ok()
+    }
+
+    /// 方法调用点可以写折叠后的名字，但产物里的符号必须用声明处的名字。
+    fn declared_method_name(&self, class: &str, method: &str) -> String {
+        if let Some(methods) = self.class_methods.get(class) {
+            if let Some(name) = crate::overload::declared_fn_name(
+                methods.iter().map(|(name, _)| name.as_str()),
+                method,
+            ) {
+                return name.to_string();
+            }
+        }
+        if let Some(interfaces) = self.class_implements.get(class) {
+            for interface in interfaces {
+                if let Some(methods) = self.interfaces.get(interface) {
+                    if let Some(name) = crate::overload::declared_fn_name(
+                        methods.iter().map(|(name, _)| name.as_str()),
+                        method,
+                    ) {
+                        return name.to_string();
+                    }
+                }
+            }
+        }
+        method.to_string()
+    }
+
+    /// 函数集合只登记声明名；调用点可能写折叠后的另一种写法。
+    fn has_fn(&self, name: &str) -> bool {
+        self.fns.contains(name)
+            || crate::overload::fold_first_case(name)
+                .is_some_and(|folded| self.fns.contains(&folded))
+    }
+
+    fn declared_extend_name(&self, record: &str, method: &str) -> String {
+        self.extend_methods
+            .get(record)
+            .and_then(|methods| {
+                crate::overload::declared_fn_name(
+                    methods.iter().map(|(name, _)| name.as_str()),
+                    method,
+                )
+            })
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| method.to_string())
     }
 
     fn emit_fn(&mut self, node: &Node) -> Result<(), String> {
@@ -1583,10 +1635,15 @@ impl<'a> Backend<'a> {
                 }
             }
             NodeKind::Member => {
-                // 两级常量命名空间：Math.Constants.Pi / Math.Constants.E
+                // 两级常量命名空间：Math.Constants.Pi / Math.Constants.E /
+                // Integer.Constants.Max / Integer.Constants.Min
                 if let Some(path) = crate::parser::member_path(node) {
                     if path == "Math.Constants" || crate::eval::math_constant(&path).is_some() {
                         return "hi_float".to_string();
+                    }
+                    if path == "Integer.Constants" || crate::eval::integer_constant(&path).is_some()
+                    {
+                        return "hi_int".to_string();
                     }
                 }
                 let label = node.text.clone().unwrap_or_default();
@@ -1693,13 +1750,14 @@ impl<'a> Backend<'a> {
                 // 方法调用：按 (类名, 方法名) 查返回类型
                 if let Some(callee) = node.children.first() {
                     if callee.kind == NodeKind::Member {
-                        let builtin = callee
-                            .text
-                            .clone()
-                            .unwrap_or_default()
-                            .trim_start_matches("?.")
-                            .trim_start_matches('.')
-                            .to_string();
+                        let builtin = crate::overload::canonical_fn_name(
+                            callee
+                                .text
+                                .clone()
+                                .unwrap_or_default()
+                                .trim_start_matches("?.")
+                                .trim_start_matches('.'),
+                        );
                         if let Some(receiver) = callee.children.first() {
                             match self.expr_ctype(receiver).as_str() {
                                 "hi_datetime" => {
@@ -1755,6 +1813,10 @@ impl<'a> Backend<'a> {
                                     }
                                     .to_string();
                                 }
+                                // 错误载荷取值：`e` 在 C 里就是 const char*
+                                "const char*" if builtin == "message" => {
+                                    return "const char*".to_string();
+                                }
                                 _ => {}
                             }
                         }
@@ -1796,13 +1858,14 @@ impl<'a> Backend<'a> {
                             "sum" => return "hi_int".to_string(),
                             _ => {}
                         }
-                        let method = callee
-                            .text
-                            .clone()
-                            .unwrap_or_default()
-                            .trim_start_matches("?.")
-                            .trim_start_matches('.')
-                            .to_string();
+                        let method = crate::overload::canonical_fn_name(
+                            callee
+                                .text
+                                .clone()
+                                .unwrap_or_default()
+                                .trim_start_matches("?.")
+                                .trim_start_matches('.'),
+                        );
                         if let Some(receiver) = callee.children.first() {
                             let base = receiver.text.clone().unwrap_or_default();
                             let owner = self
@@ -2263,11 +2326,20 @@ impl<'a> Backend<'a> {
             NodeKind::Call => self.emit_call(node),
             NodeKind::Member => {
                 if let Some(path) = crate::parser::member_path(node) {
-                    if path == "Math.Constants" {
-                        return Err("Math.Constants 是只读命名空间，不能单独取值".into());
+                    if path == "Math.Constants" || path == "Integer.Constants" {
+                        return Err(format!("{path} 是只读命名空间，不能单独取值"));
                     }
                     if let Some(value) = crate::eval::math_constant(&path) {
                         return Ok(format!("{value:?}"));
+                    }
+                    if let Some(value) = crate::eval::integer_constant(&path) {
+                        // 带 LL 后缀：hi_int 是 long long；i64::MIN 写成「-max-1」，
+                        // 否则 9223372036854775808 超出 long long 字面量范围。
+                        return Ok(if value == i64::MIN as i128 {
+                            "(-9223372036854775807LL - 1)".to_string()
+                        } else {
+                            format!("{value}LL")
+                        });
                     }
                 }
                 let label = node.text.clone().unwrap_or_default();
@@ -2416,7 +2488,7 @@ impl<'a> Backend<'a> {
             if allowed.contains(&name) {
                 continue;
             }
-            if self.fns.contains(&name) || name == "print" {
+            if self.has_fn(&name) || name == "print" {
                 continue;
             }
             // 全局函数、内建名之外的名字都算捕获
@@ -2751,7 +2823,11 @@ impl<'a> Backend<'a> {
         // 方法调用：c.area() —— 静态分派到 hi_cls_Circle_area(c, ...)
         if callee.kind == NodeKind::Member {
             let label = callee.text.clone().unwrap_or_default();
-            let method = label.trim_start_matches("?.").trim_start_matches('.');
+            // 调用点的成员名参与首字母折叠；生成符号时再翻回声明名。
+            let folded_method = crate::overload::canonical_fn_name(
+                label.trim_start_matches("?.").trim_start_matches('.'),
+            );
+            let method = folded_method.as_str();
             let Some(receiver) = callee.children.first() else {
                 return Err("成员调用缺少接收者".into());
             };
@@ -2763,7 +2839,10 @@ impl<'a> Backend<'a> {
             // record 上的 extend 方法
             if let Some(record) = self.record_vars.get(&base).cloned() {
                 if let Some(methods) = self.extend_methods.get(&record) {
-                    if methods.iter().any(|(m, _)| m == method) {
+                    if methods.iter().any(|(m, _)| {
+                        crate::overload::same_fn_name(m, method)
+                    }) {
+                        let declared = self.declared_extend_name(&record, method);
                         let mut args = vec![base];
                         for param in node
                             .children
@@ -2777,7 +2856,7 @@ impl<'a> Backend<'a> {
                             }
                         }
                         return Ok(format!(
-                            "hi_ext_{record}_{method}({})",
+                            "hi_ext_{record}_{declared}({})",
                             args.join(", ")
                         ));
                     }
@@ -3078,6 +3157,9 @@ impl<'a> Backend<'a> {
                         "hi_str_split_fields({value}, {})",
                         args.first().cloned().unwrap_or_else(|| "\"\"".to_string())
                     ),
+                    // 错误载荷取值：Err(e) 绑定的 e 在 C 里就是 const char*，
+                    // message() 是恒等取值。
+                    "message" => value.clone(),
                     other => {
                         return Err(format!("C 后端暂不支持字符串方法 {other}"))
                     }
@@ -3097,7 +3179,7 @@ impl<'a> Backend<'a> {
                         None => args.push("0".to_string()),
                     }
                 }
-                if self.fns.contains(&qualified) {
+                if self.has_fn(&qualified) {
                     return Ok(format!("{qualified}({})", args.join(", ")));
                 }
                 // 链式调用的内层（如 a.b().c()）走不到类型分派，给出可操作的提示
@@ -3116,7 +3198,8 @@ impl<'a> Backend<'a> {
                     None => args.push("0".to_string()),
                 }
             }
-            return Ok(format!("{ctype}_{method}({})", args.join(", ")));
+            let declared = self.declared_method_name(&class, method);
+            return Ok(format!("{ctype}_{declared}({})", args.join(", ")));
         }
         if callee.kind != NodeKind::Name {
             return Err("C 后端只支持按名调用".into());
@@ -3245,7 +3328,7 @@ impl<'a> Backend<'a> {
             }
             return Ok(format!("{fn_name}({})", rendered.join(", ")));
         }
-        if !self.fns.contains(&name) {
+        if !self.has_fn(&name) {
             return Err(format!("C 后端未知函数 {name}"));
         }
         let target = self.call_target(&name, node)?;
@@ -3990,12 +4073,14 @@ fn call_qualified(node: &Node) -> Option<String> {
         return None;
     }
     let base = receiver.text.clone()?;
-    let method = callee
-        .text
-        .clone()?
-        .trim_start_matches("?.")
-        .trim_start_matches('.')
-        .to_string();
+    // 函数成员参与首字母折叠；命名空间段（base）不折叠。
+    let method = crate::overload::canonical_fn_name(
+        callee
+            .text
+            .clone()?
+            .trim_start_matches("?.")
+            .trim_start_matches('.'),
+    );
     Some(format!("{base}.{method}"))
 }
 
@@ -4260,3 +4345,34 @@ mod record_param_tests {
         assert!(!code.contains("hi_int f = u.name;"), "{code}");
     }
 }
+
+
+#[cfg(test)]
+mod stdlib_constant_and_error_tests {
+    use super::*;
+
+    #[test]
+    fn integer_constants_are_i64_literals() {
+        let code = compile("print(Integer.Constants.Max)\nprint(Integer.Constants.Min)\n").unwrap();
+        assert!(code.contains("9223372036854775807LL"), "{code}");
+        assert!(code.contains("(-9223372036854775807LL - 1)"), "{code}");
+    }
+
+    #[test]
+    fn integer_constants_namespace_cannot_be_read() {
+        let error = compile("print(Integer.Constants)\n").unwrap_err();
+        assert_eq!(error, "Integer.Constants 是只读命名空间，不能单独取值");
+    }
+
+    #[test]
+    fn error_payload_message_is_the_string_itself() {
+        let code = compile(
+            "switch Math.factorial(-1) {\n    Ok(v) => print(v)\n    Err(e) => print(e.message())\n}\n",
+        )
+        .unwrap();
+        // Err(e) 在 C 里就是 const char*，message() 不再包一层调用
+        assert!(code.contains("const char* e = "), "{code}");
+        assert!(code.contains("hi_print_str(e)"), "{code}");
+    }
+}
+

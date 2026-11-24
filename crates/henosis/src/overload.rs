@@ -12,6 +12,72 @@ use crate::parser::{Node, NodeKind};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+/// `name` 的首字符大小写翻转后的名字（0004「首字母大小写折叠」）。
+///
+/// 只有函数 / 方法参与折叠；首字符不是字母（数字、下划线、符号）时没有折叠对象。
+/// 折叠是**无向**的：`GetName` → `getName`，`getName` → `GetName`。
+pub fn fold_first_case(name: &str) -> Option<String> {
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    let mapped = if first.is_lowercase() {
+        single_char(first.to_uppercase())
+    } else if first.is_uppercase() {
+        single_char(first.to_lowercase())
+    } else {
+        None
+    }?;
+    let mut out = String::with_capacity(name.len());
+    out.push(mapped);
+    out.push_str(chars.as_str());
+    Some(out)
+}
+
+fn single_char(mut chars: impl Iterator<Item = char>) -> Option<char> {
+    let first = chars.next()?;
+    if chars.next().is_none() {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+/// 函数 / 方法查表时使用的规范键：把首字母压成小写。
+///
+/// 只用于「按名字找同一个符号」，**不**用于产物里的名字：mangling 仍然使用声明处
+/// 用户写的原名（见 `mangled_name` 的调用方）。
+pub fn canonical_fn_name(name: &str) -> String {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let lowered = if first.is_uppercase() {
+        single_char(first.to_lowercase()).unwrap_or(first)
+    } else {
+        first
+    };
+    let mut out = String::with_capacity(name.len());
+    out.push(lowered);
+    out.push_str(chars.as_str());
+    out
+}
+
+/// 两个函数 / 方法名字是否指向同一个符号（首字母折叠后相同）。
+pub fn same_fn_name(a: &str, b: &str) -> bool {
+    canonical_fn_name(a) == canonical_fn_name(b)
+}
+
+/// 在若干「声明时写的名字」里找出与 `requested` 折叠同名的那个。
+///
+/// 后端生成符号时要用声明处的名字，而调用点可以用任一写法，因此需要这一步反查。
+pub fn declared_fn_name<'a>(
+    declared: impl IntoIterator<Item = &'a str>,
+    requested: &str,
+) -> Option<&'a str> {
+    declared
+        .into_iter()
+        .find(|candidate| same_fn_name(candidate, requested))
+}
+
 /// 参与重载决议的类型。
 ///
 /// 与 check 的 Vty 一一对应：check 负责「表达式 -> 类型」，这里负责「类型 -> 决议与命名」。
@@ -391,6 +457,10 @@ pub struct Overloads {
 
 impl Overloads {
     /// 只收集顶层 fn：三个后端都只发射顶层函数定义。
+    ///
+    /// 声明表按**折叠后的规范名**分组：`GetName` 与 `getName` 是同一个符号的两种
+    /// 写法。每条 `Signature` 仍保留声明处写的原名，mangling 与产物里的符号因此
+    /// 始终使用声明名。
     pub fn from_root(root: &Node) -> Self {
         let mut declarations: HashMap<String, Vec<Signature>> = HashMap::new();
         let mut starts: HashMap<String, Vec<usize>> = HashMap::new();
@@ -399,27 +469,29 @@ impl Overloads {
                 continue;
             }
             if let Some(name) = &item.text {
+                let key = canonical_fn_name(name);
                 declarations
-                    .entry(name.clone())
+                    .entry(key.clone())
                     .or_default()
                     .push(signature_of(item));
-                starts.entry(name.clone()).or_default().push(item.start);
+                starts.entry(key).or_default().push(item.start);
             }
         }
         let mut names = HashMap::new();
         let mut overloaded = HashSet::new();
-        for (name, signatures) in &declarations {
+        for (key, signatures) in &declarations {
             let is_overloaded = signatures.len() > 1;
             if is_overloaded {
-                overloaded.insert(name.clone());
+                overloaded.insert(key.clone());
             }
-            let mut by_start = starts.get(name).cloned().unwrap_or_default();
+            let mut by_start = starts.get(key).cloned().unwrap_or_default();
             by_start.sort_unstable();
             for (signature, start) in signatures.iter().zip(by_start) {
                 let target = if is_overloaded {
-                    mangled_name(name, &signature.params)
+                    // 声明名参与 mangling：调用哪种写法都落到同一个产物符号。
+                    mangled_name(&signature.name, &signature.params)
                 } else {
-                    name.clone()
+                    signature.name.clone()
                 };
                 names.insert(start, target);
             }
@@ -432,12 +504,12 @@ impl Overloads {
     }
 
     pub fn is_overloaded(&self, name: &str) -> bool {
-        self.overloaded.contains(name)
+        self.overloaded.contains(&canonical_fn_name(name))
     }
 
     pub fn declaration_count(&self, name: &str) -> usize {
         self.declarations
-            .get(name)
+            .get(&canonical_fn_name(name))
             .map(|list| list.len())
             .unwrap_or(0)
     }
@@ -445,7 +517,7 @@ impl Overloads {
     /// 同名函数的全部候选签名。未知名字返回空切片。
     pub fn candidates(&self, name: &str) -> &[Signature] {
         self.declarations
-            .get(name)
+            .get(&canonical_fn_name(name))
             .map(|list| list.as_slice())
             .unwrap_or(&[])
     }
@@ -457,14 +529,21 @@ impl Overloads {
 
     /// 把调用点决议成产物里的函数名。
     ///
-    /// 非重载名字直接返回原名（不在这里引入新的错误），只有真正的重载才决议。
+    /// 非重载名字直接给出声明处的名字（调用点可以写折叠后的另一种写法）；
+    /// 真正的重载才按实参类型决议，mangling 仍然从声明的原名出发。
     pub fn resolve_call(&self, name: &str, arg_types: &[SigType]) -> Result<String, ResolveError> {
-        if !self.is_overloaded(name) {
-            return Ok(name.to_string());
-        }
         let candidates = self.candidates(name);
+        if !self.is_overloaded(name) {
+            return Ok(candidates
+                .first()
+                .map(|signature| signature.name.clone())
+                .unwrap_or_else(|| name.to_string()));
+        }
         let index = resolve(candidates, arg_types)?;
-        Ok(mangled_name(name, &candidates[index].params))
+        Ok(mangled_name(
+            &candidates[index].name,
+            &candidates[index].params,
+        ))
     }
 
     /// 重载名字的调用点决议，返回候选下标（解释器按声明顺序取函数体）。
@@ -587,6 +666,59 @@ mod tests {
                 "{name} 含非 C 标识符字符"
             );
         }
+    }
+
+    #[test]
+    fn fold_first_case_swaps_the_first_letter_only() {
+        assert_eq!(fold_first_case("GetName").as_deref(), Some("getName"));
+        assert_eq!(fold_first_case("getName").as_deref(), Some("GetName"));
+        assert_eq!(fold_first_case("A").as_deref(), Some("a"));
+        assert_eq!(fold_first_case("a").as_deref(), Some("A"));
+        assert_eq!(fold_first_case("get"), Some("Get".to_string()));
+        assert_eq!(fold_first_case("_getName"), None);
+        assert_eq!(fold_first_case("1name"), None);
+        assert_eq!(fold_first_case(""), None);
+        assert!(same_fn_name("GetName", "getName"));
+        assert!(!same_fn_name("GetName", "getname"));
+        assert_eq!(canonical_fn_name("GetName"), "getName");
+        assert_eq!(canonical_fn_name("getName"), "getName");
+        assert_eq!(canonical_fn_name("_Get"), "_Get");
+    }
+
+    #[test]
+    fn folded_names_are_one_declaration() {
+        let overloads = source_signatures("fn GetName() -> Integer => 1\n");
+        assert!(!overloads.is_overloaded("getName"));
+        assert_eq!(overloads.declaration_count("getName"), 1);
+        // 调用点写折叠后的名字，产物里仍用声明名。
+        assert_eq!(
+            overloads.resolve_call("getName", &[]).unwrap(),
+            "GetName"
+        );
+    }
+
+    #[test]
+    fn folded_names_share_overloads_but_keep_declared_mangling() {
+        let overloads = source_signatures(
+            "fn getValue(a: Integer) -> Integer => a\nfn GetValue(a: Text) -> Text => a\n",
+        );
+        assert!(overloads.is_overloaded("getValue"));
+        assert!(overloads.is_overloaded("GetValue"));
+        assert_eq!(
+            overloads
+                .resolve_call("GetValue", &[SigType::Int])
+                .unwrap(),
+            "getValue__1_Integer"
+        );
+        assert_eq!(
+            overloads
+                .resolve_call("getValue", &[SigType::Text])
+                .unwrap(),
+            "GetValue__1_Text"
+        );
+        assert!(overloads
+            .resolve_call("GetValue", &[SigType::Bool])
+            .is_err());
     }
 
     #[test]
