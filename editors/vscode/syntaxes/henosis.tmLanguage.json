@@ -21,6 +21,9 @@
       "include": "#marker"
     },
     {
+      "include": "#macro-call"
+    },
+    {
       "include": "#number"
     },
     {
@@ -153,13 +156,28 @@
       ]
     },
     "backtick": {
-      "name": "string.unquoted.backtick.henosis",
-      "begin": "`",
-      "end": "`",
       "patterns": [
         {
-          "name": "constant.character.escape.henosis",
-          "match": "\\\\."
+          "match": "`(0[xX][0-9a-fA-F_]+|\\d[\\d,_]*(?:\\.[0-9][\\d_]*)?(?:[eE][+-]?\\d+)?)`",
+          "captures": {
+            "0": {
+              "name": "string.unquoted.backtick.henosis"
+            },
+            "1": {
+              "name": "constant.numeric.henosis"
+            }
+          }
+        },
+        {
+          "name": "string.unquoted.backtick.henosis",
+          "begin": "`",
+          "end": "`",
+          "patterns": [
+            {
+              "name": "constant.character.escape.henosis",
+              "match": "\\\\."
+            }
+          ]
         }
       ]
     },
@@ -188,6 +206,47 @@
           "name": "keyword.operator.henosis"
         }
       }
+    },
+
+    "macro-call": {
+      "name": "meta.macro-call.henosis",
+      "begin": "\\$\\$",
+      "end": "\\$\\$",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.macro.begin.henosis"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.macro.end.henosis"
+        }
+      },
+      "patterns": [
+        {
+          "match": "([A-Za-z_][\\w-]*)(?=\\s*\\()",
+          "captures": {
+            "1": {
+              "name": "entity.name.function.macro.henosis"
+            }
+          }
+        },
+        {
+          "include": "#number"
+        },
+        {
+          "include": "#string"
+        },
+        {
+          "include": "#keyword"
+        },
+        {
+          "include": "#operator"
+        },
+        {
+          "include": "#ident"
+        }
+      ]
     },
     "number": {
       "patterns": [
@@ -305,6 +364,14 @@
     },
     "member": {
       "patterns": [
+        {
+          "match": "(\\.)(\\s*)(Constants)(?=\\s*\\.)",
+          "captures": {
+            "3": {
+              "name": "entity.name.namespace.henosis"
+            }
+          }
+        },
         {
           "match": "(\\()(\\s*)(\\.)([A-Za-z][\\w-]*)",
           "captures": {

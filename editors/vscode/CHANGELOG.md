@@ -1,7 +1,55 @@
 # Changelog
 
-## 0.4.2
+## 0.4.3
 
+对齐语言侧近期语法（0028 的 `then` 序列 / 连字符标识符 / `filled with` /
+`break when` / 可读数字 / `quote`·`comptime`·`$$...$$` / `Math.Constants.Pi`）的编辑器支持：
+TextMate 补 3 处漏染，语义高亮与补全各加一套审计。**服务端缺口只记录、不在本仓库修**（`crates/` 不属于扩展）。
+
+### 修复（TextMate）
+
+- **可读数字字面量 `` `10,000,010` `` 整段是 `constant.numeric`**：此前反引号一律按
+  `string.unquoted.backtick` 处理，数字没有任何数字着色，`` `1,000,000` `` 与 `` `10,000,010` ``
+  看起来和 `` `type` `` 一样。现在反引号内整段匹配 `\d[\d,_]*` 形态时整体染 `constant.numeric`，
+  定界符仍保留反引号 scope；不会被切成 `10` + `,000`，而 `x-1` 这类非数字逃逸不受影响。
+- **`$$twice(3)$$` 整段落在 `meta.macro-call`**：此前 `$$...$$` 与宏名完全没有 scope。
+  新增 `#macro-call`（begin/end 都是 `$$`）：定界符 `punctuation.definition.macro.begin/end`、
+  宏名 `entity.name.function.macro`，括号与实参也带 macro scope。
+- **`Math.Constants.Pi` 的 `Constants` 不再是「变量成员」**：`.Constants.` 这一截单独染
+  `entity.name.namespace`；`Pi` / `Iso8601` 仍是 `variable.other.member`（TextMate 判断不了
+  哪个成员是常量，宁可不猜）。普通成员如 `Math.pi` 完全不受影响。
+
+### 审计结论（本来就正确，这次用断言钉住）
+
+- 表达式层的 `then` 与 `if … then` 同 scope：`keyword.control`；
+- `get-primes` / `is-composite` / `x-1` 整段一个标识符，真正的减法 `a - b` 仍是运算符；
+- `filled` / `with` 都是 `keyword.other.contextual`，`break` / `when` / `return` 都是 `keyword.control`；
+- `quote { … }` / `comptime { … }` 的关键字是 `storage.type.meta`。
+
+### 测试
+
+- `tools/grammar-check`：79 → **96 条断言**、14 → **15 项结构自检**（新增 `#macro-call` 的
+  定界符与顺序断言），7 类语法逐条钉住 scope；`tools/grammar-check/report.md` 同步重新生成。
+- `tools/lsp-smoke`：10 → **12 项**。新增合成文档（7 类语法各一处）走 `semanticTokens/full`：
+  `then` / `filled` / `with` / `break` / `when` / `quote` / `comptime` 必须是 `keyword`，
+  连字符标识符不被拆开，`Constants` / `Pi` / `Iso8601` 是 `property`（不是 `variable`），
+  宏名是 `function`，反引号数字不被标成 `variable`。
+- `tools/completion-smoke`：16 → **25 个场景**，新增表达式 `then`、`break when`、`comptime`、
+  `quote`、`Math.Constants.` / `Time.Constants.` 前缀；`return` / `break` / 表达式位置 `quote`
+  三个**已知服务端缺口**只 `WARN`、不计失败（缺口修好时脚本会提示删掉 `knownGap` 标记）。
+
+### 已知服务端缺口（只记录，交语言仓库维护者）
+
+| 位置 | 现状 | 期望 |
+|---|---|---|
+| `return 42` / 裸 `return` | 语义 token 是 `variable` | `keyword` |
+| `Math` / `Time` 接收者 | 语义 token 是 `variable`，无 `defaultLibrary` | `type` 或 `namespace` + `defaultLibrary` |
+| `Constants` / `Pi` / `Iso8601` | `property`，但无 `static` / `readonly` / `defaultLibrary` | 按 semantic-tokens.md §3 补三个修饰符 |
+| `macro twice(...)` 的声明名 | `function`，无修饰符 | `declaration` + `definition` |
+| 补全 `ret` / `bre` | 无候选（`KEYWORD_SNIPPETS` 没有 `return` / `break` / `continue`） | 有候选 |
+| 补全 `let q = quo` | 无候选（关键字补全要求语句起始） | 表达式位置也给 `quote` / `comptime` |
+
+## 0.4.2
 ### 修复
 
 - `[henosis]` 增加 `editor.wordSeparators`（去掉 `-`）：此前 `get-primes` 这类连字符标识符在

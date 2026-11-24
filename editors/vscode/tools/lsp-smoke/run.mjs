@@ -11,7 +11,10 @@
  *   4. 服务端声明的 triggerCharacters 不被客户端篡改（只允许服务端给的那些）
  *   5. 文档符号 + 格式化 + hover + definition 能返回结果（不要求内容正确，只要求不报错）
  *   6. 格式化与 CLI 逐字一致：默认 = `format --stdin`，initializationOptions.format.reindent = true = `format --stdin --reindent`
- *   7. shutdown / exit 正常收尾，进程退出码 0
+ *   7. 语义 token 审计：近期新增的 7 类语法（then / 连字符标识符 / filled with /
+ *      break when / 可读数字 / quote·comptime·$$...$$ / Math.Constants.Pi）不被误标成 variable；
+ *      服务端已知缺口只打 WARN，不计失败（crates/ 不在扩展作用域）；
+ *   8. shutdown / exit 正常收尾，进程退出码 0
  *
  * 用法：
  *   node tools/lsp-smoke/run.mjs [--exe <henosis 可执行文件>] [--examples <示例目录>]
@@ -272,6 +275,86 @@ async function formatViaLsp(exe, text, initializationOptions) {
   }
 }
 
+/**
+ * 语义高亮审计用的合成文档：只覆盖近期新增的 7 类语法，全部 ASCII（列号 = UTF-16 列，免换算）。
+ * 行号在下面的断言里按 0 基引用，改动时请同步 SEMANTIC_EXPECT。
+ */
+const SEMANTIC_DOC = [
+  'macro twice(expr) {',
+  '    expr + expr',
+  '}',
+  '',
+  'fn is-composite(n: Integer) -> Boolean {',
+  '    return false',
+  '}',
+  '',
+  'fn get-primes(n: Integer) -> List<Integer> {',
+  '    let primes: List<Integer> = [ ... n ] filled with 0',
+  '    let big = `10,000,010`',
+  '    let sum = (1 then 2)',
+  '    let q = quote { 1 + 2 }',
+  '    let c = comptime { 1 + 2 }',
+  '    let d = $$twice(3)$$',
+  '    let pi = Math.Constants.Pi',
+  '    let iso = Time.Constants.Iso8601',
+  '    let delta = n-1',
+  '    let prime = is-composite(n)',
+  '    return primes',
+  '}',
+  '',
+  'fn scan(i: Integer) {',
+  '    break when i > 3',
+  '    return',
+  '}',
+].join('\n') + '\n';
+
+/** 把 semanticTokens/full 的 data 解成 { line, start, text, type, modifiers }（UTF-16 列）。 */
+function decodeSemanticTokens(data, text, legend) {
+  const lines = text.split('\n');
+  const out = [];
+  let line = 0;
+  let start = 0;
+  for (let index = 0; index + 4 < data.length; index += 5) {
+    const deltaLine = data[index];
+    const deltaStart = data[index + 1];
+    const length = data[index + 2];
+    const typeIndex = data[index + 3];
+    const modifierBits = data[index + 4];
+    line += deltaLine;
+    start = deltaLine === 0 ? start + deltaStart : deltaStart;
+    const modifiers = legend.tokenModifiers.filter((_, bit) => ((modifierBits >> bit) & 1) === 1);
+    out.push({
+      line,
+      start,
+      text: (lines[line] ?? '').slice(start, start + length),
+      type: legend.tokenTypes[typeIndex] ?? '#' + typeIndex,
+      modifiers,
+    });
+  }
+  return out;
+}
+
+/**
+ * 7 类语法的语义期望（0 基行号）。`type` 是想看到的 type，`modifiers` 是文档
+ * （docs/ecosystem/semantic-tokens.md §3）要求的修饰符集合。
+ */
+const SEMANTIC_EXPECT = [
+  { line: 11, text: 'then', type: 'keyword', label: '表达式层 then' },
+  { line: 9, text: 'filled', type: 'keyword', label: 'filled' },
+  { line: 9, text: 'with', type: 'keyword', label: 'filled with 的 with' },
+  { line: 23, text: 'break', type: 'keyword', label: 'break' },
+  { line: 23, text: 'when', type: 'keyword', label: 'break when 的 when' },
+  { line: 12, text: 'quote', type: 'keyword', label: 'quote' },
+  { line: 13, text: 'comptime', type: 'keyword', label: 'comptime' },
+  { line: 8, text: 'get-primes', type: 'function', label: 'fn get-primes 声明' },
+  { line: 18, text: 'is-composite', type: 'function', label: 'is-composite 引用' },
+  { line: 17, text: 'n-1', type: 'variable', label: 'x-1 连字符标识符' },
+  { line: 14, text: 'twice', type: 'function', label: '$$...$$ 里的宏名' },
+  { line: 15, text: 'Constants', type: 'property', label: 'Math.Constants 的 Constants' },
+  { line: 15, text: 'Pi', type: 'property', label: 'Math.Constants.Pi 的 Pi' },
+  { line: 16, text: 'Iso8601', type: 'property', label: 'Time.Constants.Iso8601 的 Iso8601' },
+];
+
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   const exe = pickPath(options.exe, 'HENOSIS_EXE', DEFAULT_EXE, 'henosis 可执行文件');
@@ -462,12 +545,115 @@ async function main() {
     );
     probe.notify('textDocument/didClose', { textDocument: { uri: brokenUri } });
 
-    // 10. shutdown / exit
+    // 11. 语义 token 审计：近期 7 类新语法不得被误标成 variable
+    const semanticUri = 'file:///henosis-smoke/semantics.henosis';
+    probe.notify('textDocument/didOpen', {
+      textDocument: { uri: semanticUri, languageId: 'henosis', version: 1, text: SEMANTIC_DOC },
+    });
+    const semanticDiagnostics = await probe.waitFor(
+      (message) =>
+        message.method === 'textDocument/publishDiagnostics' && message.params?.uri === semanticUri,
+      15_000,
+    );
+    // linter 的 warning（未使用变量等）不影响语义 token；这里只要求没有 Error 级语法错误。
+    const semanticDiagnosticsList = semanticDiagnostics?.params?.diagnostics;
+    const semanticErrors = (semanticDiagnosticsList ?? []).filter((item) => item.severity === 1);
+    const semanticDiagnosticsCount = Array.isArray(semanticDiagnosticsList) ? semanticErrors.length : -1;
+    const semanticLegend = capabilities.semanticTokensProvider?.legend;
+    const semanticProblems = [];
+    const gapLines = [];
+    let semanticRows = [];
+    if (semanticLegend === undefined) {
+      semanticProblems.push('initialize 没有返回 semanticTokensProvider.legend');
+    } else {
+      const semanticResponse = await probe.request('textDocument/semanticTokens/full', {
+        textDocument: { uri: semanticUri },
+      });
+      if (semanticResponse === undefined || semanticResponse.error !== undefined) {
+        semanticProblems.push('semanticTokens/full 没有响应或返回错误');
+      } else {
+        semanticRows = decodeSemanticTokens(semanticResponse.result?.data ?? [], SEMANTIC_DOC, semanticLegend);
+      }
+    }
+    if (semanticDiagnosticsCount !== 0) {
+      semanticProblems.push(
+        '合成文档不应有语法错误，实际 ' +
+          (semanticDiagnosticsCount < 0 ? '没有收到 publishDiagnostics' : semanticDiagnosticsCount + ' 条 Error 级诊断'),
+      );
+    }
+    if (semanticRows.length === 0) {
+      semanticProblems.push('语义 token 为空（按契约，解析有错时不发送）');
+    }
+    const tokenOn = (line, text) => semanticRows.find((row) => row.line === line && row.text === text);
+    for (const expect of SEMANTIC_EXPECT) {
+      const row = tokenOn(expect.line, expect.text);
+      if (row === undefined) {
+        semanticProblems.push(
+          expect.label + '：第 ' + (expect.line + 1) + ' 行找不到 token ' + JSON.stringify(expect.text),
+        );
+      } else if (row.type !== expect.type) {
+        semanticProblems.push(
+          expect.label + '：' + JSON.stringify(expect.text) + ' 期望 ' + expect.type + '，实际 ' + row.type,
+        );
+      }
+    }
+    record(
+      '11. 语义 token：7 类新语法没有被误标成 variable',
+      semanticProblems.length === 0,
+      semanticProblems.length === 0
+        ? semanticRows.length + ' 个语义 token，' + SEMANTIC_EXPECT.length + ' 条期望全部命中'
+        : semanticProblems.join('；'),
+    );
+
+    // 已知服务端缺口：只记录（crates/ 不在扩展作用域），不计失败。
+    const returns = semanticRows.filter((row) => row.text === 'return');
+    const wrongReturns = returns.filter((row) => row.type === 'variable');
+    if (wrongReturns.length > 0) {
+      gapLines.push(
+        'return 被标成 variable（应为 keyword）：' +
+          wrongReturns.map((row) => '第 ' + (row.line + 1) + ' 行').join('、'),
+      );
+    }
+    for (const [line, text] of [[15, 'Math'], [16, 'Time']]) {
+      const row = tokenOn(line, text);
+      if (row !== undefined && row.type === 'variable') {
+        gapLines.push(
+          JSON.stringify(text) + '（第 ' + (line + 1) + ' 行）被标成 variable（应为主题可见的类型 / 命名空间，且带 defaultLibrary）',
+        );
+      }
+    }
+    const constantRows = [tokenOn(15, 'Constants'), tokenOn(15, 'Pi'), tokenOn(16, 'Iso8601')].filter(
+      (row) => row !== undefined,
+    );
+    const missingModifiers = constantRows.filter(
+      (row) => !['static', 'readonly', 'defaultLibrary'].every((name) => row.modifiers.includes(name)),
+    );
+    if (missingModifiers.length > 0) {
+      gapLines.push(
+        'Math.Constants.Pi / Time.Constants.Iso8601 缺少修饰符 static / readonly / defaultLibrary：' +
+          missingModifiers
+            .map((row) => JSON.stringify(row.text) + ' 实际 [' + row.modifiers.join(', ') + ']')
+            .join('、'),
+      );
+    }
+    const macroName = tokenOn(0, 'twice');
+    if (macroName !== undefined && macroName.type === 'function' && !macroName.modifiers.includes('declaration')) {
+      gapLines.push('macro 声明名 twice（第 1 行）缺 declaration / definition 修饰符（实际 [' + macroName.modifiers.join(', ') + ']）');
+    }
+    if (gapLines.length > 0) {
+      console.log('');
+      console.log('已知服务端缺口（只记录，不计失败）：');
+      gapLines.forEach((line) => console.log('WARN  ' + line));
+      console.log('共 ' + gapLines.length + ' 条，清单见扩展 CHANGELOG / 交给语言仓库维护者。');
+    }
+    probe.notify('textDocument/didClose', { textDocument: { uri: semanticUri } });
+
+    // 12. shutdown / exit
     const shutdown = await probe.request('shutdown', null);
     probe.notify('exit', null);
     const exit = await probe.exited;
     record(
-      '10. shutdown / exit 正常收尾',
+      '12. shutdown / exit 正常收尾',
       shutdown !== undefined && shutdown.error === undefined && exit.code === 0,
       '退出码 ' + exit.code,
     );

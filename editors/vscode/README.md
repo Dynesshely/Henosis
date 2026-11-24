@@ -300,10 +300,10 @@ code --install-extension dist\vscode-henosis.vsix --force
 
 ```powershell
 npm run check              # 类型检查 + 打包 + 全部离线校验（grammar / format / lsp / completion / describe / degradation / ux）
-npm run check:grammar      # TextMate：79 条断言 + 14 项结构自检
+npm run check:grammar      # TextMate：96 条断言 + 15 项结构自检
 npm run check:format       # 格式化：11 项（逐字节一致、幂等、CRLF、EPIPE…）
-npm run check:lsp          # 语言服务器冒烟：10 项
-npm run check:completion   # 补全回归：7 个场景（真实 stdio，包含式断言）
+npm run check:lsp          # 语言服务器冒烟：12 项（含 7 类新语法的语义 token 审计）
+npm run check:completion   # 补全回归：25 个场景（真实 stdio，包含式断言；3 个已知服务端缺口只告警）
 npm run check:describe     # describe 漂移：3 项（关键字 / 内建类型 / 类型别名）
 npm run check:degradation  # 降级/重连/命令/能力/工具链定位：9 + 5 + 3 + 4 + 16 + 9 + 24 + 25 项
 npm run check:words        # 词选中：21 项（连字符标识符、a - b 分开、数字 1-2 不合并…）
@@ -319,7 +319,9 @@ pwsh -NoProfile -File .\scripts\install-local.ps1   # 编译 + 打包 + 装默�
 
 这些脚本**不需要启动 VS Code**：语法用 `vscode-textmate` + `vscode-oniguruma` 离线分词；降级与重连路径用 `tools/degradation-check/vscode-stub` 跑真实的 bundle 产物；补全回归直接 spawn `henosis lsp --stdio` 走真实 JSON-RPC（`--exe` / `HENOSIS_EXE` 可指定可执行文件，默认 `target/debug/henosis(.exe)`）。
 
-`check:completion` 的 7 个场景（**包含式断言**：服务端新增成员不算失败，缺了或退化了才失败）：
+`check:completion` 的 25 个场景（**包含式断言**：服务端新增成员不算失败，缺了或退化了才失败）。
+标「已知缺口」的场景是**服务端**还没提供的候选：脚本照样断言业务期望，但只打 `WARN` 不计失败，
+等服务端补齐后应当从场景上的 `knownGap` 标记里删掉（脚本会在缺口消失时提示）。
 
 | 场景 | 断言 |
 |---|---|
@@ -330,6 +332,13 @@ pwsh -NoProfile -File .\scripts\install-local.ps1   # 编译 + 打包 + 装默�
 | `let a: int with ` | 含 6 个修饰器与 `32b` / `64b` |
 | `import @std/` | 含 `core` / `web` / `text` |
 | `pri` | 含 `print` |
+| `let a = 1 th` | 含 `then ...`（表达式层 `then`） |
+| `break wh` | 含 `when condition`（`break when`） |
+| `com`（语句起始） | 含 `comptime` |
+| `quo`（语句起始） | 含 `quote` |
+| `Math.Constants.` / `Time.Constants.` | 含 `Pi` / `E` / `Iso8601` |
+| `ret` / `bre` | 已知缺口：服务端没有 `return` / `break` 候选 |
+| `let q = quo` | 已知缺口：表达式位置没有 `quote`（关键字补全只认语句起始） |
 
 ## 已知限制
 
