@@ -1,5 +1,6 @@
 //! 类型检查骨架（第一阶段：调用实参数目）。
 
+use crate::overload::{self, SigType as OverloadType};
 use crate::parser::{Node, NodeKind};
 use crate::symbols::{Resolution, SymbolTable, resolve};
 use std::collections::{HashMap, HashSet};
@@ -582,6 +583,19 @@ fn check_call(
     if table.symbols[target].kind != "fn" {
         return;
     }
+    // 重载：实参能不能对上由 overload::resolve 统一判定（参数个数也含在决议里），
+    // 这里只对「只有一个同名声明」的情况做原有的具名实参 / 个数检查。
+    {
+        let scope = table.symbols[target].scope;
+        let declarations = table
+            .symbols
+            .iter()
+            .filter(|s| s.kind == "fn" && s.name == name && s.scope == scope)
+            .count();
+        if declarations > 1 {
+            return;
+        }
+    }
     let Some(fn_node) = find_fn(root, table, target) else { return };
     let signature = signature_of(fn_node);
 
@@ -771,64 +785,59 @@ impl Vty {
     }
 }
 
-fn vty_of_name(name: &str) -> Vty {
-    // 内建类型名大小写不敏感（语料里 integer / Integer 混用）
-    match name.to_lowercase().as_str() {
-        "integer" | "int" => Vty::Int,
-        "number" | "decimal" | "float" => Vty::Num,
-        "text" | "string" => Vty::Text,
-        "boolean" | "bool" => Vty::Bool,
-        "none" => Vty::NoneTy,
-        _ => Vty::Named(name.to_string()),
+impl From<OverloadType> for Vty {
+    fn from(ty: OverloadType) -> Self {
+        match ty {
+            OverloadType::Int => Vty::Int,
+            OverloadType::Num => Vty::Num,
+            OverloadType::Text => Vty::Text,
+            OverloadType::Bool => Vty::Bool,
+            OverloadType::NoneTy => Vty::NoneTy,
+            OverloadType::List(inner) => Vty::List(Box::new(Vty::from(*inner))),
+            OverloadType::Map(k, v) => Vty::Map(Box::new(Vty::from(*k)), Box::new(Vty::from(*v))),
+            OverloadType::Nullable(inner) => Vty::Nullable(Box::new(Vty::from(*inner))),
+            OverloadType::Result(ok, err) => {
+                Vty::Result(Box::new(Vty::from(*ok)), Box::new(Vty::from(*err)))
+            }
+            OverloadType::Named(name) => Vty::Named(name),
+            OverloadType::Unknown => Vty::Unknown,
+        }
+    }
+}
+
+impl From<&Vty> for OverloadType {
+    fn from(ty: &Vty) -> Self {
+        match ty {
+            Vty::Int => OverloadType::Int,
+            Vty::Num => OverloadType::Num,
+            Vty::Text => OverloadType::Text,
+            Vty::Bool => OverloadType::Bool,
+            Vty::NoneTy => OverloadType::NoneTy,
+            Vty::List(inner) => OverloadType::List(Box::new(OverloadType::from(&**inner))),
+            Vty::Map(k, v) => OverloadType::Map(
+                Box::new(OverloadType::from(&**k)),
+                Box::new(OverloadType::from(&**v)),
+            ),
+            Vty::Nullable(inner) => OverloadType::Nullable(Box::new(OverloadType::from(&**inner))),
+            Vty::Result(ok, err) => OverloadType::Result(
+                Box::new(OverloadType::from(&**ok)),
+                Box::new(OverloadType::from(&**err)),
+            ),
+            Vty::Named(name) => OverloadType::Named(name.clone()),
+            Vty::Unknown => OverloadType::Unknown,
+        }
     }
 }
 
 /// 从类型标注节点取类型；泛型与可空标注本阶段一律 Unknown（不猜）。
+/// 解析规则的事实源在 overload 模块，避免「检查用一套、后端用另一套」。
 fn vty_of_annotation(node: &Node) -> Option<Vty> {
-    let annotation = node.children.iter().find(|c| {
-        matches!(
-            c.kind,
-            NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
-        )
-    })?;
-    Some(vty_of_type_node(annotation))
+    overload::type_of_annotation(node).map(Vty::from)
 }
 
-fn vty_of_type_node(node: &Node) -> Vty {
-    match node.kind {
-        NodeKind::Type => {
-            let base = node.text.clone().unwrap_or_default();
-            if node.children.is_empty() {
-                return vty_of_name(&base);
-            }
-            // 带泛型实参：只认能在 Vty 里表达的三个容器
-            let args: Vec<Vty> = node.children.iter().map(vty_of_type_node).collect();
-            match (base.to_lowercase().as_str(), args.len()) {
-                ("list", 1) => Vty::List(Box::new(args[0].clone())),
-                ("map", 2) => Vty::Map(Box::new(args[0].clone()), Box::new(args[1].clone())),
-                ("result", 2) => Vty::Result(Box::new(args[0].clone()), Box::new(args[1].clone())),
-                _ => Vty::Unknown,
-            }
-        }
-        NodeKind::TypeNullable => {
-            let inner = node
-                .children
-                .first()
-                .map(vty_of_type_node)
-                .unwrap_or(Vty::Unknown);
-            if inner.is_known() {
-                Vty::Nullable(Box::new(inner))
-            } else {
-                Vty::Unknown
-            }
-        }
-        NodeKind::DecoratedType => node
-            .children
-            .first()
-            .map(vty_of_type_node)
-            .unwrap_or(Vty::Unknown),
-        _ => Vty::Unknown,
-    }
+/// 单个类型名文本 -> Vty（标准库签名解析用）。
+fn vty_of_name(name: &str) -> Vty {
+    Vty::from(overload::type_of_name(name))
 }
 
 
@@ -888,31 +897,109 @@ fn literal_vty(text: &str) -> Vty {
     }
     Vty::Int
 }
+/// 一条具名函数声明（同一文件内）。
+#[derive(Debug, Clone)]
+struct FnDecl {
+    params: Vec<Vty>,
+    ret: Vty,
+}
+
 #[derive(Debug, Default, Clone)]
 struct TyEnv {
     vars: HashMap<String, Vty>,
-    fns: HashMap<String, Vty>,
-    /// 函数名 → 形参类型（只对同一文件内的具名函数生效）
-    params_of: HashMap<String, Vec<Vty>>,
+    /// 函数名 → 各条声明（按源码顺序）。单条声明与重载共用这一张表：
+    /// 只有多条时才走 overload 决议，单条保持原来的逐参数检查与错误文案。
+    fns: HashMap<String, Vec<FnDecl>>,
+}
+
+/// 供后端在生成代码前做重载决议：按与 check 完全相同的静态规则推导实参类型。
+///
+/// 后端不自己写一套「实参是什么类型」的判断——check / cbackend / llvm 用同一份推导，
+/// 解释器则用运行期 Value 的类别（规则与这份静态规则一致：不做隐式提升）。
+pub struct CallTyper {
+    env: TyEnv,
+    /// 函数体起点 -> 该函数的局部类型环境（形参覆盖全局近似）
+    scopes: HashMap<usize, TyEnv>,
+    /// 调用点起点 -> 所在函数的起点
+    owners: HashMap<usize, usize>,
+}
+
+impl CallTyper {
+    pub fn new(root: &Node) -> Self {
+        let env = collect_ty_env(root);
+        let mut typer = CallTyper {
+            env,
+            scopes: HashMap::new(),
+            owners: HashMap::new(),
+        };
+        let global = typer.env.clone();
+        typer.walk(root, None, &global);
+        typer
+    }
+
+    /// 逐层记录「这个调用点在哪个函数体里」，并给每个函数造一份带本函数形参的环境。
+    /// 这样重载声明可以用同名形参（value: Integer / value: Text），函数体内的调用
+    /// 不会拿到最后一条声明的注解。
+    fn walk(&mut self, node: &Node, owner: Option<usize>, env: &TyEnv) {
+        let mut scoped;
+        let env = if node.kind == NodeKind::Fn {
+            scoped = env.clone();
+            for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
+                if let (Some(name), Some(ty)) = (&param.text, vty_of_annotation(param)) {
+                    scoped.vars.insert(name.clone(), ty);
+                }
+            }
+            self.scopes.insert(node.start, scoped.clone());
+            &scoped
+        } else {
+            env
+        };
+        let owner = if node.kind == NodeKind::Fn {
+            Some(node.start)
+        } else {
+            owner
+        };
+        if node.kind == NodeKind::Call {
+            if let Some(owner) = owner {
+                self.owners.insert(node.start, owner);
+            }
+        }
+        for child in &node.children {
+            self.walk(child, owner, env);
+        }
+    }
+
+    /// 调用点的位置实参类型（按源码顺序；具名实参同样按位置取值——解释器本来就是这么绑定的）。
+    pub fn arg_types(&self, call: &Node) -> Vec<OverloadType> {
+        let env = self
+            .owners
+            .get(&call.start)
+            .and_then(|start| self.scopes.get(start))
+            .unwrap_or(&self.env);
+        call_arg_sig_types(call, env)
+    }
 }
 
 fn collect_ty_env(root: &Node) -> TyEnv {
     let mut env = TyEnv::default();
-    fn walk(node: &Node, env: &mut TyEnv) {
+    /// depth 0 是文件根，depth 1 才是顶层声明：只有顶层 fn 参与重载表，
+    /// 类/接口里的同名方法属于各自类型，不能和顶层函数混成一组候选。
+    fn walk(node: &Node, env: &mut TyEnv, depth: usize) {
         match node.kind {
             NodeKind::Fn => {
-                if let Some(name) = &node.text {
-                    if let Some(ret) = vty_of_annotation(node) {
-                        env.fns.insert(name.clone(), ret);
-                    }
+                if depth == 1 {
+                    if let Some(name) = &node.text {
+                    let ret = vty_of_annotation(node).unwrap_or(Vty::Unknown);
                     let params: Vec<Vty> = node
                         .children
                         .iter()
                         .filter(|c| c.kind == NodeKind::Param)
                         .map(|p| vty_of_annotation(p).unwrap_or(Vty::Unknown))
                         .collect();
-                    if !params.is_empty() {
-                        env.params_of.insert(name.clone(), params);
+                        env.fns
+                            .entry(name.clone())
+                            .or_default()
+                            .push(FnDecl { params, ret });
                     }
                 }
                 for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
@@ -931,10 +1018,10 @@ fn collect_ty_env(root: &Node) -> TyEnv {
             _ => {}
         }
         for child in &node.children {
-            walk(child, env);
+            walk(child, env, depth + 1);
         }
     }
-    walk(root, &mut env);
+    walk(root, &mut env, 0);
     env
 }
 
@@ -1058,11 +1145,23 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
             if callee.kind != NodeKind::Name {
                 return Vty::Unknown;
             }
-            callee
-                .text
-                .as_ref()
-                .and_then(|n| env.fns.get(n).cloned())
-                .unwrap_or(Vty::Unknown)
+            let Some(name) = callee.text.as_deref() else {
+                return Vty::Unknown;
+            };
+            let Some(decls) = env.fns.get(name) else {
+                return Vty::Unknown;
+            };
+            if decls.len() == 1 {
+                return decls[0].ret.clone();
+            }
+            // 重载：按实参静态类型选返回类型；决议失败返回 Unknown，
+            // 真正的诊断由 check_call_types 统一报（这里不重复报错）。
+            let signatures = signatures_for(name, decls);
+            let arg_types = call_arg_sig_types(node, env);
+            match overload::resolve(&signatures, &arg_types) {
+                Ok(index) => decls[index].ret.clone(),
+                Err(_) => Vty::Unknown,
+            }
         }
         NodeKind::Member => {
             let Some(receiver) = node.children.first() else {
@@ -1422,6 +1521,20 @@ fn typing_check(root: &Node) -> Vec<CheckError> {
 }
 
 fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
+    // 函数体用「本函数的形参」覆盖全局近似：重载里不同声明可以用同名形参
+    // （value: Integer / value: Text），不能用最后一条声明的注解去检查前一条的函数体。
+    let mut scoped;
+    let env = if node.kind == NodeKind::Fn {
+        scoped = env.clone();
+        for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
+            if let (Some(name), Some(ty)) = (&param.text, vty_of_annotation(param)) {
+                scoped.vars.insert(name.clone(), ty);
+            }
+        }
+        &scoped
+    } else {
+        env
+    };
     match node.kind {
         // let 标注 vs 初值
         NodeKind::Decl => {
@@ -1536,6 +1649,32 @@ fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
     }
 }
 
+/// 同名函数的全部候选签名（按声明顺序）。
+fn signatures_for(name: &str, decls: &[FnDecl]) -> Vec<overload::Signature> {
+    decls
+        .iter()
+        .map(|decl| {
+            overload::Signature::new(
+                name,
+                decl.params.iter().map(OverloadType::from).collect(),
+            )
+        })
+        .collect()
+}
+
+/// 调用点的位置实参类型（按源码顺序；具名实参也按位置取——解释器就是这么绑定的）。
+fn call_arg_sig_types(call: &Node, env: &TyEnv) -> Vec<OverloadType> {
+    call.children
+        .iter()
+        .skip(1)
+        .filter(|c| c.kind == NodeKind::Param)
+        .map(|arg| match arg.children.first() {
+            Some(expr) => OverloadType::from(&infer_vty(expr, env)),
+            None => OverloadType::Unknown,
+        })
+        .collect()
+}
+
 fn check_call_types(call: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
     let Some(callee) = call.children.first() else {
         return;
@@ -1546,9 +1685,27 @@ fn check_call_types(call: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
     let Some(name) = callee.text.as_deref() else {
         return;
     };
-    let Some(params) = env.params_of.get(name) else {
+    let Some(decls) = env.fns.get(name) else {
         return;
     };
+
+    // 重载：用 overload::resolve 统一决议。错误文案（候选签名 / 实参类型 / 第几个实参未知）
+    // 由 overload 模块给出，三个执行路径看到的都是这一份。
+    // TODO: 具名实参暂不做「按名字选形参」的映射，与解释器一样按位置参与决议。
+    if decls.len() > 1 {
+        let signatures = signatures_for(name, decls);
+        let arg_types = call_arg_sig_types(call, env);
+        if let Err(error) = overload::resolve(&signatures, &arg_types) {
+            errors.push(CheckError {
+                start: callee.start,
+                message: error.to_string(),
+            });
+        }
+        return;
+    }
+
+    // 单条声明：沿用原来的逐参数检查（错误文案不变）
+    let params = &decls[0].params;
     let args: Vec<&Node> = call
         .children
         .iter()
@@ -1623,6 +1780,46 @@ mod typing_tests {
     fn argument_types_are_checked() {
         let found = messages("fn g(x: Integer) -> Integer { x }\nprint(g(\"oops\"))\n");
         assert!(found.iter().any(|m| m.contains("第 1 个形参是 Integer")), "{found:?}");
+    }
+
+    #[test]
+    fn overload_resolves_by_exact_argument_types() {
+        let src = "fn g(x: Integer) -> Integer => x\nfn g(x: Text) -> Text => x\nprint(g(1))\nprint(g(\"a\"))\n";
+        assert!(messages(src).is_empty(), "{:?}", messages(src));
+    }
+
+    #[test]
+    fn overload_missing_signature_lists_candidates_and_argument_types() {
+        let src = "fn g(x: Integer) -> Integer => x\nfn g(x: Text) -> Text => x\nprint(g(true))\n";
+        let found = messages(src);
+        let message = found
+            .iter()
+            .find(|m| m.contains("找不到匹配的重载"))
+            .unwrap_or_else(|| panic!("{found:?}"));
+        assert!(message.contains("候选签名：g(Integer)、g(Text)"), "{message}");
+        assert!(message.contains("(Boolean)"), "{message}");
+    }
+
+    #[test]
+    fn overload_ambiguous_signatures_are_reported() {
+        // 参数类型列表完全相同 -> 既是重复定义，也是二义重载
+        let src = "fn g(x: Integer) -> Integer => x\nfn g(y: Integer) -> Integer => y\nprint(g(1))\n";
+        let found = messages(src);
+        assert!(
+            found.iter().any(|m| m.contains("二义重载")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn overload_unknown_argument_names_its_position() {
+        let src =
+            "fn g(x: Integer) -> Integer => x\nfn g(x: Text) -> Text => x\nprint(g([].get(0)))\n";
+        let found = messages(src);
+        assert!(
+            found.iter().any(|m| m.contains("第 1 个实参的类型无法确定")),
+            "{found:?}"
+        );
     }
 
     #[test]

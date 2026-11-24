@@ -1,0 +1,25 @@
+// intent: 函数重载：同名函数按参数类型列表区分
+// shows: 同参数个数不同类型 / 不同参数个数 / 文本与整数各调用一次 / 嵌套调用
+fn show(value: Integer) -> Integer {
+    value + 1
+}
+
+fn show(value: Text) -> Text {
+    value
+}
+
+fn show(a: Integer, b: Integer) -> Integer {
+    a * 10 + b
+}
+
+print(show(1))
+print(show("hello"))
+print(show(2, 3))
+
+let n: Integer = 7
+print(show(n))
+
+let label: Text = "world"
+print(show(label))
+
+print(show(show(1)) + show(2, 3))

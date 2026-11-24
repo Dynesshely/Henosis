@@ -18,6 +18,7 @@ pub mod lsp;
 pub mod lint;
 pub mod modules;
 pub mod net;
+pub mod overload;
 pub mod process;
 pub mod regexrt;
 pub mod rt;

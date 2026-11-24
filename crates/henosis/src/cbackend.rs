@@ -2,12 +2,18 @@
 //!
 //! 原则：不支持的构造**直接报错**，绝不生成错误的 C。
 
+use crate::check::CallTyper;
+use crate::overload::Overloads;
 use crate::parser::{Node, NodeKind};
 use std::collections::HashSet;
 
 pub struct Backend<'a> {
     src: &'a str,
     tokens: &'a [crate::lexer::Token],
+    /// 顶层函数的声明表：重载时定义与调用点都用 mangling 后的名字
+    overloads: Overloads,
+    /// 实参静态类型推导（与 check 同一套规则）
+    typer: CallTyper,
     indent: usize,
     temp: usize,
     ints: HashSet<String>,
@@ -85,6 +91,8 @@ pub fn compile(src: &str) -> Result<String, String> {
     let mut backend = Backend {
         src,
         tokens: &parsed.tokens,
+        overloads: Overloads::from_root(&parsed.root),
+        typer: CallTyper::new(&parsed.root),
         indent: 1,
         temp: 0,
         ints: HashSet::new(),
@@ -724,8 +732,34 @@ impl<'a> Backend<'a> {
         Ok(())
     }
 
+    /// 某条函数声明在产物里的名字：重载时是 mangling 后的唯一名字，单条声明就是原名。
+    fn definition_name(&self, node: &Node) -> String {
+        self.overloads
+            .declaration_name(node.start)
+            .map(|name| name.to_string())
+            .or_else(|| node.text.clone())
+            .unwrap_or_default()
+    }
+
+    /// 调用点决议出的 C 函数名。非重载直接原名；重载决议失败就是编译错误，
+    /// 错误文案与 check / 解释器用的是同一份（overload::ResolveError）。
+    fn call_target(&self, name: &str, call: &Node) -> Result<String, String> {
+        if !self.overloads.is_overloaded(name) {
+            return Ok(name.to_string());
+        }
+        let arg_types = self.typer.arg_types(call);
+        self.overloads
+            .resolve_call(name, &arg_types)
+            .map_err(|error| error.to_string())
+    }
+
+    /// 只用于类型推导：决议失败时返回 None（诊断由 emit_call 统一报）。
+    fn call_target_or_none(&self, name: &str, call: &Node) -> Option<String> {
+        self.call_target(name, call).ok()
+    }
+
     fn emit_fn(&mut self, node: &Node) -> Result<(), String> {
-        let name = node.text.clone().unwrap_or_default();
+        let name = self.definition_name(node);
         let params: Vec<(String, String)> = node
             .children
             .iter()
@@ -1494,8 +1528,10 @@ impl<'a> Backend<'a> {
                 if self.classes.contains_key(&name) {
                     return name.clone();
                 }
-                if let Some(ret) = self.fn_returns.get(&name) {
-                    return ret.clone();
+                if let Some(target) = self.call_target_or_none(&name, node) {
+                    if let Some(ret) = self.fn_returns.get(&target) {
+                        return ret.clone();
+                    }
                 }
                 "hi_int".to_string()
             }
@@ -2772,7 +2808,8 @@ impl<'a> Backend<'a> {
         if !self.fns.contains(&name) {
             return Err(format!("C 后端未知函数 {name}"));
         }
-        Ok(format!("{name}({})", args.join(", ")))
+        let target = self.call_target(&name, node)?;
+        Ok(format!("{target}({})", args.join(", ")))
     }
 
 
@@ -3521,4 +3558,55 @@ fn c_string(text: &str) -> String {
     }
     out.push('"');
     out
+}
+
+
+#[cfg(test)]
+mod overload_tests {
+    use super::*;
+
+    const MISMATCH_SOURCE: &str =
+        "fn f(x: Integer) -> Integer => x\nfn f(x: Text) -> Text => x\nprint(f(true))\n";
+
+    fn check_message(src: &str, needle: &str) -> String {
+        let root = crate::parser::parse(src).root;
+        let table = crate::symbols::collect(&root);
+        crate::check::check(&root, &table)
+            .into_iter()
+            .find(|error| error.message.contains(needle))
+            .unwrap_or_else(|| panic!("check 没有给出包含 {needle} 的诊断"))
+            .message
+    }
+
+    #[test]
+    fn overload_definition_names_are_mangled() {
+        let code = compile(
+            "fn f(x: Integer) -> Integer => x\nfn f(x: Text) -> Text => x\nprint(f(1))\nprint(f(\"a\"))\n",
+        )
+        .unwrap();
+        assert!(code.contains("f__1_Integer("), "{code}");
+        assert!(code.contains("f__1_Text("), "{code}");
+    }
+
+    #[test]
+    fn overload_resolution_error_matches_check() {
+        let error = compile(MISMATCH_SOURCE).unwrap_err();
+        assert_eq!(error, check_message(MISMATCH_SOURCE, "找不到匹配的重载"));
+    }
+
+    #[test]
+    fn overload_unknown_argument_error_matches_check() {
+        // 未标注的 let 在静态侧推不出类型：check / 后端 / 解释器报同一条错误
+        let src =
+            "fn f(x: Integer) -> Integer => x\nfn f(x: Text) -> Text => x\nlet v = 1\nprint(f(v))\n";
+        let error = compile(src).unwrap_err();
+        assert_eq!(error, check_message(src, "无法确定"));
+    }
+
+    #[test]
+    fn single_declaration_keeps_its_plain_name() {
+        let code = compile("fn f(x: Integer) -> Integer => x\nprint(f(1))\n").unwrap();
+        assert!(code.contains("hi_int f(hi_int x)"), "{code}");
+        assert!(!code.contains("f__1_Integer"), "{code}");
+    }
 }
