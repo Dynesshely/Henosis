@@ -1,0 +1,4 @@
+// intent: Math.clamp 的非法区间是运行时错误
+// shows: 三路 stderr 逐字节一致（含行号）
+
+print(Math.clamp(5, 9, 3))

@@ -1237,6 +1237,13 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
                 if receiver.kind == NodeKind::Name {
                     let base = receiver.text.clone().unwrap_or_default();
                     if !env.vars.contains_key(&base) && is_stdlib_type(&base) {
+                        // Math 的签名带 T / 联合返回，表里的文本推不出确定类型，
+                        // 由这里按实参类别给出（与解释器、两个后端的类别完全一致）。
+                        if base == "Math" {
+                            if let Some(ty) = math_static_vty(&member, node, env) {
+                                return ty;
+                            }
+                        }
                         if let Some(ty) = stdlib_member_vty(&base, &member, true) {
                             return ty;
                         }
@@ -1284,6 +1291,12 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
                 .trim_start_matches("?.")
                 .trim_start_matches('.')
                 .to_string();
+            // 两级常量命名空间：Math.Constants.Pi 的类型写在生成表的 detail 里
+            if let Some(path) = crate::parser::member_path(node) {
+                if let Some(ty) = stdlib_constant_vty(&path) {
+                    return ty;
+                }
+            }
             let mut receiver_ty = infer_vty(receiver, env);
             let is_optional = node
                 .text
@@ -1581,6 +1594,9 @@ fn type_params_of(owner: &str) -> &'static [&'static str] {
 /// 把带泛型的接收者拆成 (类型名, 实参)。
 fn owner_and_args(vty: &Vty) -> Option<(&'static str, Vec<Vty>)> {
     match vty {
+        // 标量也进标准库成员表：Integer / Number 的实例方法（abs / floor / sqrt ...）
+        Vty::Int => Some(("Integer", vec![])),
+        Vty::Num => Some(("Number", vec![])),
         Vty::List(inner) => Some(("List", vec![(**inner).clone()])),
         Vty::Map(k, v) => Some(("Map", vec![(**k).clone(), (**v).clone()])),
         Vty::Result(a, b) => Some(("Result", vec![(**a).clone(), (**b).clone()])),
@@ -1660,6 +1676,69 @@ fn stdlib_member_vty_on(receiver: &Vty, member: &str, want_static: bool) -> Opti
     }
     None
 }
+/// 生成表里的两级常量：detail 形如 `Math.Constants.Pi: Number`。
+fn stdlib_constant_vty(path: &str) -> Option<Vty> {
+    for (owner, members) in crate::stdlib_members::STD_MEMBERS {
+        for (name, detail, is_static) in *members {
+            if !*is_static || !name.contains('.') {
+                continue;
+            }
+            if format!("{owner}.{name}") != path {
+                continue;
+            }
+            let (_, ty) = detail.split_once(": ")?;
+            return Some(vty_of_type_text(ty));
+        }
+    }
+    None
+}
+
+/// `Math.*` 静态调用的返回类型。
+///
+/// 文档签名里的 `T` 表示「Integer 或 Number」，表驱动的 `vty_of_type_text` 推不出来，
+/// 这里按实参类别给出与解释器运行期一致的结果。
+fn math_static_vty(member: &str, call: &Node, env: &TyEnv) -> Option<Vty> {
+    let arg = |index: usize| -> Vty {
+        call.children
+            .iter()
+            .skip(1)
+            .filter(|c| c.kind == NodeKind::Param)
+            .nth(index)
+            .and_then(|p| p.children.first())
+            .map(|expr| infer_vty(expr, env))
+            .unwrap_or(Vty::Unknown)
+    };
+    let result = |ok: Vty| Vty::Result(Box::new(ok), Box::new(Vty::Named("MathError".to_string())));
+    Some(match member {
+        "abs" => match arg(0) {
+            Vty::Int => Vty::Int,
+            Vty::Num => Vty::Num,
+            _ => Vty::Unknown,
+        },
+        "sign" => Vty::Int,
+        "min" | "max" => match (arg(0), arg(1)) {
+            (Vty::Int, Vty::Int) => Vty::Int,
+            (Vty::Int, Vty::Num) | (Vty::Num, Vty::Int) | (Vty::Num, Vty::Num) => Vty::Num,
+            _ => Vty::Unknown,
+        },
+        "clamp" => match arg(0) {
+            Vty::Int => Vty::Int,
+            Vty::Num => Vty::Num,
+            _ => Vty::Unknown,
+        },
+        "floor" | "ceil" | "round" | "trunc" => Vty::Int,
+        "sqrt" => result(Vty::Num),
+        "pow" => Vty::Num,
+        "isqrt" | "factorial" | "binomial" | "powMod" => result(Vty::Int),
+        "gcd" | "lcm" => Vty::Int,
+        "isPrime" => Vty::Bool,
+        // Vty 里没有 Iter：按「整数元素的可迭代序列」给 List<Integer>，
+        // for 循环因此能推出元素类型；真正的形态由运行期决定。
+        "primes" => Vty::List(Box::new(Vty::Int)),
+        _ => return None,
+    })
+}
+
 /// 这个类型名是不是标准库门面里的类型。
 fn is_stdlib_type(name: &str) -> bool {
     crate::stdlib_members::STD_MEMBERS
@@ -2043,6 +2122,91 @@ mod typing_tests {
             "let t: DateTime = DateTime.now()\nlet n: Integer = t.add(Duration.of(days: 1))\nprint(n)\n"
         );
         assert!(found.iter().any(|m| m.contains("初值是 DateTime")), "{found:?}");
+    }
+
+    #[test]
+    fn math_constants_are_numbers() {
+        // `Math.Constants.Pi` 必须是 Number，不是 Unknown，也不是 Named
+        let src = format!("{GREET_OVERLOADS}let pi = Math.Constants.Pi
+greet(pi)
+");
+        assert_eq!(resolved_ok(&src), vec![expected_mangled(SigType::Num)]);
+    }
+
+    #[test]
+    fn math_static_return_types_are_known() {
+        let src = format!(
+            "{GREET_OVERLOADS}\
+             greet(Math.abs(-1))\n\
+             greet(Math.abs(-1.5))\n\
+             greet(Math.sign(-1))\n\
+             greet(Math.floor(2.5))\n\
+             greet(Math.ceil(2.5))\n\
+             greet(Math.round(2.5))\n\
+             greet(Math.trunc(2.5))\n\
+             greet(Math.pow(2, 3))\n\
+             greet(Math.gcd(4, 6))\n\
+             greet(Math.lcm(4, 6))\n\
+             greet(Math.isPrime(7))\n\
+             greet(Math.min(1, 2))\n\
+             greet(Math.min(1, 2.5))\n\
+             greet(Math.max(1.5, 2))\n\
+             greet(Math.clamp(5, 1, 3))\n"
+        );
+        assert_eq!(
+            resolved_ok(&src),
+            vec![
+                expected_mangled(SigType::Int),
+                expected_mangled(SigType::Num),
+                expected_mangled(SigType::Int),
+                expected_mangled(SigType::Int),
+                expected_mangled(SigType::Int),
+                expected_mangled(SigType::Int),
+                expected_mangled(SigType::Int),
+                expected_mangled(SigType::Num),
+                expected_mangled(SigType::Int),
+                expected_mangled(SigType::Int),
+                expected_mangled(SigType::Bool),
+                expected_mangled(SigType::Int),
+                expected_mangled(SigType::Num),
+                expected_mangled(SigType::Num),
+                expected_mangled(SigType::Int),
+            ]
+        );
+    }
+
+    #[test]
+    fn math_result_returning_calls_are_not_plain_values() {
+        let found = messages("let n: Integer = Math.sqrt(4.0)\nprint(n)\n");
+        assert!(
+            found
+                .iter()
+                .any(|m| m.contains("Result<Number, MathError>")),
+            "{found:?}"
+        );
+        let found = messages("let n: Integer = Math.isqrt(4)\nprint(n)\n");
+        assert!(
+            found
+                .iter()
+                .any(|m| m.contains("Result<Integer, MathError>")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn integer_instance_method_types_are_known() {
+        let ok = "let n: Integer = -3\nlet a: Integer = n.abs()\nlet s: Integer = n.sign()\nlet g: Integer = n.gcd(6)\nlet l: Integer = n.lcm(6)\nlet p: Integer = n.pow(2)\nlet e: Boolean = n.isEven()\nprint(a)\nprint(s)\nprint(g)\nprint(l)\nprint(p)\nprint(e)\n";
+        assert!(messages(ok).is_empty(), "{:?}", messages(ok));
+        let found = messages("let n: Integer = 3\nlet s: Text = n.abs()\n");
+        assert!(found.iter().any(|m| m.contains("初值是 Integer")), "{found:?}");
+    }
+
+    #[test]
+    fn number_instance_method_types_are_known() {
+        let ok = "let x: Number = 2.5\nlet a: Number = x.abs()\nlet f: Integer = x.floor()\nlet c: Integer = x.ceil()\nlet r: Integer = x.round()\nlet t: Integer = x.trunc()\nprint(a)\nprint(f)\nprint(c)\nprint(r)\nprint(t)\n";
+        assert!(messages(ok).is_empty(), "{:?}", messages(ok));
+        let found = messages("let x: Number = 2.5\nlet n: Integer = x.abs()\n");
+        assert!(found.iter().any(|m| m.contains("初值是 Number")), "{found:?}");
     }
 
     #[test]

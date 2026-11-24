@@ -37,7 +37,7 @@
 | `declaration` | 0 | 每个**声明名字**的 token：类 / 记录 / 接口 / 类型别名 / 函数 / 形参 / 绑定 / 字段 / 变体 / 修饰器 |
 | `definition` | 1 | 声明同时给出实现或初值：函数有 `{ }` 或 `=>` 体、绑定有右值、字段有默认值（如 `createdAt: DateTime = DateTime.now()`） |
 | `readonly` | 2 | 仅 `let` 与 `const`（0004：`let` 不可重赋值）；`var` 不标；字段的可写性未定，不标 |
-| `static` | 3 | 接收者是类型名的成员：`Integer.parse`、`DateTime.now`、`Math.PI`、`String.cases`。模块级 `fn` 不是类型成员，不标 |
+| `static` | 3 | 接收者是类型名的成员：`Integer.parse`、`DateTime.now`、`Math.Constants.Pi`、`String.cases`。模块级 `fn` 不是类型成员，不标 |
 | `defaultLibrary` | 4 | 标准库符号（`String`、`List`、`parse`、`upper`、`ISO_8601`）与语言内建 `print`；用户代码一律不标 |
 
 - `declaration` / `definition` / `readonly` 只出现在**声明处**；引用处只保留 `static` 与 `defaultLibrary`，避免同一个名字在文件里反复高亮。
@@ -66,7 +66,7 @@
 | 字段 `title: String` | property | declaration（带默认值再加 definition） |
 | `scores.get(key: "ada")` 的 `get` | method | —（引用；接收者是类型名时再加 static） |
 | `Integer.parse` 的 `parse` | method | static, defaultLibrary |
-| `Integer.MAX` / `Math.PI` / `Time.ISO_8601` | property | static, readonly, defaultLibrary |
+| `Integer.MAX` / `Math.Constants.Pi` / `Time.ISO_8601` | property | static, readonly, defaultLibrary |
 | 前导点隐式成员 `.upper` / `.inGrapheme` / `.list` | enumMember | defaultLibrary（与 TextMate 的 `variable.other.enummember` 对齐） |
 | `with positive-only` | decorator | —（声明在 `decoration-set` 体内时 declaration） |
 | 关键字与 `true` / `false` / `null` | keyword | — |

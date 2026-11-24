@@ -268,6 +268,45 @@ hi_int hi_ilist_sum(hi_ilist list) {
     return total;
 }
 
+/* ---- 列表（记录元素）----
+ * 元素在列表里存的是指向记录的指针：记录大小由生成代码用 sizeof(记录) 传入，
+ * 这样运行时不依赖任何具体记录类型（见 List<Record>）。 */
+typedef struct {
+    hi_int len;
+    void **items;
+} hi_rlist;
+
+/* 把一个记录值复制到堆上，返回指针。 */
+void *hi_record_box(hi_int size, const void *value) {
+    void *copy = malloc((size_t)(size > 0 ? size : 1));
+    if (copy == NULL) {
+        fprintf(stderr, "运行时错误: 内存不足\n");
+        exit(1);
+    }
+    if (value != NULL && size > 0) memcpy(copy, value, (size_t)size);
+    return copy;
+}
+
+hi_rlist hi_rlist_from(hi_int len, void **items) {
+    hi_rlist out;
+    out.len = len;
+    out.items = (void **)malloc(sizeof(void *) * (size_t)(len > 0 ? len : 1));
+    if (out.items == NULL) {
+        fprintf(stderr, "运行时错误: 内存不足\n");
+        exit(1);
+    }
+    for (hi_int i = 0; i < len; i++) out.items[i] = items[i];
+    return out;
+}
+
+/* 元素读取（越界返回 NULL，由解释器侧保证不越界） */
+void *hi_rlist_get(hi_rlist list, hi_int index) {
+    if (index < 0 || index >= list.len) return NULL;
+    return list.items[index];
+}
+
+hi_int hi_rlist_length(hi_rlist list) { return list.len; }
+
 /* ---- Result<Integer, String> ---- */
 typedef struct {
     int is_err;
@@ -843,6 +882,334 @@ double hi_math_abs_float(double value) {
 /* Rust 的 f64::round 是「远离零」取整，C 的 round 同义。 */
 hi_int hi_math_round_float(double value) {
     return (hi_int)round(value);
+}
+
+/* ---- Math：标量函数与整数数论（见 docs/stdlib/core/math.md）----
+ * 错误文案与解释器逐字一致；整数结果上限对齐 hi_int（i64），
+ * 超出时与解释器一样返回错误 / 运行时错误，而不是静默回绕。 */
+
+#define HI_INT_MAX 9223372036854775807LL
+
+/* 运行时错误：带行号，与解释器 stderr 的 `行号: 消息` 完全一致。 */
+void hi_runtime_error(hi_int line, const char *message) {
+    fprintf(stderr, "%lld: %s\n", (long long)line, message);
+    exit(1);
+}
+
+hi_int hi_math_clamp_int(hi_int x, hi_int lo, hi_int hi, hi_int line) {
+    if (lo > hi) hi_runtime_error(line, "clamp 的下界不能大于上界");
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+double hi_math_clamp_float(double x, double lo, double hi, hi_int line) {
+    if (lo > hi) hi_runtime_error(line, "clamp 的下界不能大于上界");
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+hi_int hi_math_sign_int(hi_int value) {
+    return value > 0 ? 1 : (value < 0 ? -1 : 0);
+}
+
+hi_int hi_math_sign_float(double value) {
+    return value > 0.0 ? 1 : (value < 0.0 ? -1 : 0);
+}
+
+hi_int hi_math_floor_float(double value) { return (hi_int)floor(value); }
+hi_int hi_math_ceil_float(double value) { return (hi_int)ceil(value); }
+hi_int hi_math_trunc_float(double value) { return (hi_int)trunc(value); }
+
+/* Result<Number, MathError> 的返回形态。 */
+typedef struct {
+    int is_err;
+    double value;
+    const char *error;
+} hi_fresult;
+
+void hi_print_fresult(hi_fresult result) {
+    if (result.is_err) {
+        hi_print_str("Err(");
+        hi_print_str(result.error ? result.error : "null");
+        hi_print_str(")");
+    } else {
+        hi_print_str("Ok(");
+        hi_print_float(result.value);
+        hi_print_str(")");
+    }
+}
+
+void hi_print_fresult_fields(int is_err, double value, const char *error) {
+    hi_fresult result;
+    result.is_err = is_err;
+    result.value = value;
+    result.error = error;
+    hi_print_fresult(result);
+}
+
+hi_fresult hi_math_sqrt(double value) {
+    hi_fresult result;
+    if (value < 0.0) {
+        result.is_err = 1;
+        result.value = 0.0;
+        result.error = "Math.sqrt 的参数不能为负";
+    } else {
+        result.is_err = 0;
+        result.value = sqrt(value);
+        result.error = NULL;
+    }
+    return result;
+}
+
+/* 标量出参版本，供 LLVM 后端使用（避免结构体按值返回踩 ABI）。 */
+void hi_math_sqrt_ptr(double value, int *is_err, double *out, const char **error) {
+    hi_fresult result = hi_math_sqrt(value);
+    *is_err = result.is_err;
+    *out = result.value;
+    *error = result.error;
+}
+
+static hi_int hi_math_isqrt_value(hi_int n) {
+    if (n < 2) return n;
+    hi_int x = (hi_int)sqrt((double)n);
+    if (x < 1) x = 1;
+    while (x > n / x) x--;
+    while ((x + 1) <= n / (x + 1)) x++;
+    return x;
+}
+
+hi_result hi_math_isqrt(hi_int n) {
+    hi_result result;
+    if (n < 0) {
+        result.is_err = 1;
+        result.value = 0;
+        result.error = "Math.isqrt 的参数不能为负";
+    } else {
+        result.is_err = 0;
+        result.value = hi_math_isqrt_value(n);
+        result.error = NULL;
+    }
+    return result;
+}
+
+void hi_math_isqrt_ptr(hi_int n, int *is_err, hi_int *out, const char **error) {
+    hi_result result = hi_math_isqrt(n);
+    *is_err = result.is_err;
+    *out = result.value;
+    *error = result.error;
+}
+
+static unsigned long long hi_math_abs_u(hi_int value) {
+    return value < 0 ? (unsigned long long)(-(value + 1)) + 1ULL : (unsigned long long)value;
+}
+
+static unsigned long long hi_math_gcd_u(unsigned long long a, unsigned long long b) {
+    while (b != 0) {
+        unsigned long long rest = a % b;
+        a = b;
+        b = rest;
+    }
+    return a;
+}
+
+hi_int hi_math_gcd(hi_int a, hi_int b) {
+    return (hi_int)hi_math_gcd_u(hi_math_abs_u(a), hi_math_abs_u(b));
+}
+
+hi_int hi_math_lcm(hi_int a, hi_int b, hi_int line) {
+    if (a == 0 || b == 0) return 0;
+    unsigned long long ua = hi_math_abs_u(a);
+    unsigned long long ub = hi_math_abs_u(b);
+    unsigned long long gcd = hi_math_gcd_u(ua, ub);
+    unsigned __int128 product = (unsigned __int128)(ua / gcd) * ub;
+    if (product > (unsigned __int128)HI_INT_MAX) {
+        hi_runtime_error(line, "Math.lcm 结果超出整数范围");
+    }
+    return (hi_int)product;
+}
+
+hi_result hi_math_factorial(hi_int n) {
+    hi_result result;
+    if (n < 0) {
+        result.is_err = 1;
+        result.value = 0;
+        result.error = "Math.factorial 的参数不能为负";
+        return result;
+    }
+    hi_int acc = 1;
+    for (hi_int i = 2; i <= n; i++) {
+        if (acc > HI_INT_MAX / i) {
+            result.is_err = 1;
+            result.value = 0;
+            result.error = "Math.factorial 结果超出整数范围";
+            return result;
+        }
+        acc *= i;
+    }
+    result.is_err = 0;
+    result.value = acc;
+    result.error = NULL;
+    return result;
+}
+
+void hi_math_factorial_ptr(hi_int n, int *is_err, hi_int *out, const char **error) {
+    hi_result result = hi_math_factorial(n);
+    *is_err = result.is_err;
+    *out = result.value;
+    *error = result.error;
+}
+
+hi_result hi_math_binomial(hi_int n, hi_int k) {
+    hi_result result;
+    if (n < 0) {
+        result.is_err = 1;
+        result.value = 0;
+        result.error = "Math.binomial 的参数不能为负";
+        return result;
+    }
+    if (k < 0 || k > n) {
+        result.is_err = 0;
+        result.value = 0;
+        result.error = NULL;
+        return result;
+    }
+    hi_int kk = (n - k < k) ? (n - k) : k;
+    unsigned __int128 value = 1;
+    for (hi_int i = 1; i <= kk; i++) {
+        value = value * (unsigned __int128)(n - kk + i) / (unsigned __int128)i;
+        if (value > (unsigned __int128)HI_INT_MAX) {
+            result.is_err = 1;
+            result.value = 0;
+            result.error = "Math.binomial 结果超出整数范围";
+            return result;
+        }
+    }
+    result.is_err = 0;
+    result.value = (hi_int)value;
+    result.error = NULL;
+    return result;
+}
+
+void hi_math_binomial_ptr(hi_int n, hi_int k, int *is_err, hi_int *out, const char **error) {
+    hi_result result = hi_math_binomial(n, k);
+    *is_err = result.is_err;
+    *out = result.value;
+    *error = result.error;
+}
+
+hi_result hi_math_pow_mod(hi_int base, hi_int exp, hi_int modulus) {
+    hi_result result;
+    if (modulus == 0) {
+        result.is_err = 1;
+        result.value = 0;
+        result.error = "Math.powMod 的模数不能为 0";
+        return result;
+    }
+    if (exp < 0) {
+        result.is_err = 1;
+        result.value = 0;
+        result.error = "Math.powMod 的指数不能为负";
+        return result;
+    }
+    unsigned long long m = hi_math_abs_u(modulus);
+    unsigned long long acc = 1 % m;
+    unsigned long long factor = hi_math_abs_u(base) % m;
+    if (base < 0 && factor != 0) factor = m - factor;
+    unsigned long long power = (unsigned long long)exp;
+    while (power > 0) {
+        if (power & 1ULL) {
+            acc = (unsigned long long)((unsigned __int128)acc * factor % m);
+        }
+        factor = (unsigned long long)((unsigned __int128)factor * factor % m);
+        power >>= 1;
+    }
+    result.is_err = 0;
+    result.value = (hi_int)acc;
+    result.error = NULL;
+    return result;
+}
+
+void hi_math_pow_mod_ptr(
+    hi_int base, hi_int exp, hi_int modulus, int *is_err, hi_int *out, const char **error
+) {
+    hi_result result = hi_math_pow_mod(base, exp, modulus);
+    *is_err = result.is_err;
+    *out = result.value;
+    *error = result.error;
+}
+
+hi_int hi_math_is_prime(hi_int n) {
+    if (n < 2) return 0;
+    if (n % 2 == 0) return n == 2;
+    if (n % 3 == 0) return n == 3;
+    for (hi_int i = 5; i <= n / i; i += 6) {
+        if (n % i == 0 || n % (i + 2) == 0) return 0;
+    }
+    return 1;
+}
+
+hi_int *hi_math_primes_ptr(hi_int limit, hi_int *out_len) {
+    hi_int count = 0;
+    for (hi_int n = 2; n < limit; n++) {
+        if (hi_math_is_prime(n)) count++;
+    }
+    hi_int *items = (hi_int *)malloc(sizeof(hi_int) * (size_t)(count > 0 ? count : 1));
+    if (!items) {
+        fputs("内存分配失败\n", stderr);
+        exit(1);
+    }
+    hi_int at = 0;
+    for (hi_int n = 2; n < limit; n++) {
+        if (hi_math_is_prime(n)) items[at++] = n;
+    }
+    *out_len = count;
+    return items;
+}
+
+hi_ilist hi_math_primes(hi_int limit) {
+    hi_ilist list;
+    list.items = hi_math_primes_ptr(limit, &list.len);
+    return list;
+}
+
+/* 有符号乘法溢出检查：与解释器的 checked_mul 结论一致。 */
+static int hi_math_mul_overflow(hi_int a, hi_int b, hi_int *out) {
+    if (a == 0 || b == 0) {
+        *out = 0;
+        return 0;
+    }
+    if (a == -1 && b == HI_INT_MAX) return 1;
+    if (b == -1 && a == HI_INT_MAX) return 1;
+    if (a > 0) {
+        if (b > 0) {
+            if (a > HI_INT_MAX / b) return 1;
+        } else if (b < -HI_INT_MAX / a) {
+            return 1;
+        }
+    } else if (b > 0) {
+        if (a < -HI_INT_MAX / b) return 1;
+    } else if (b < HI_INT_MAX / a) {
+        return 1;
+    }
+    *out = a * b;
+    return 0;
+}
+
+hi_int hi_math_pow_int(hi_int base, hi_int exp, hi_int line) {
+    if (exp < 0) hi_runtime_error(line, "pow 的指数不能为负");
+    hi_int acc = 1;
+    hi_int factor = base;
+    hi_int power = exp;
+    while (power > 0) {
+        if (power & 1) {
+            if (hi_math_mul_overflow(acc, factor, &acc)) {
+                hi_runtime_error(line, "pow 的结果超出整数范围");
+            }
+        }
+        power >>= 1;
+        if (power > 0 && hi_math_mul_overflow(factor, factor, &factor)) {
+            hi_runtime_error(line, "pow 的结果超出整数范围");
+        }
+    }
+    return acc;
 }
 
 /* ---- Fs / Process / Log 运行时（std 层）----

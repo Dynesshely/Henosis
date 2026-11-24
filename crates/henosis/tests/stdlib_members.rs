@@ -114,6 +114,55 @@ fn entry_types(src: &str) -> Vec<String> {
     out
 }
 
+/// 「## 常量」小节里的表：| 名称 | 类型 | 说明 |，名称写作 `Math.Constants.Pi`。
+///
+/// 返回 (限定名, 类型原文)，如 ("Math.Constants.Pi", "Number")。
+fn constant_table(src: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut in_constants = false;
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("## ") {
+            in_constants = trimmed.contains("常量");
+            continue;
+        }
+        if !in_constants || !trimmed.starts_with('|') {
+            continue;
+        }
+        let cells: Vec<&str> = trimmed
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        if cells.len() < 2 {
+            continue;
+        }
+        if cells[0].contains("名称") || cells.iter().all(|c| c.chars().all(|ch| "-:| ".contains(ch)))
+        {
+            continue;
+        }
+        let name = first_code_span(cells[0]).to_string();
+        let ty = first_code_span(cells[1]).to_string();
+        let Some((owner, rest)) = name.split_once('.') else {
+            continue;
+        };
+        // 限定名必须每段都是标识符，且最后一段（常量名）首字母大写。
+        let segments: Vec<&str> = rest.split('.').collect();
+        let shape_ok = !segments.is_empty()
+            && segments.iter().all(|segment| is_ident(segment))
+            && segments
+                .last()
+                .is_some_and(|last| last.chars().next().is_some_and(|c| c.is_ascii_uppercase()));
+        if !is_ident(owner) || !shape_ok || ty.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|(existing, _)| *existing == name) {
+            out.push((name, ty));
+        }
+    }
+    out
+}
+
 /// 「常量：`Type.NAME`」这类正文里声明的静态常量（SCREAMING_SNAKE 才收）。
 fn constants(src: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -164,6 +213,19 @@ fn parse_doc(rel: &str, src: &str, facades: &[&str]) -> BTreeMap<String, Vec<Row
 
     for (ty, name) in constants(src) {
         add(ty.clone(), name.clone(), format!("{ty}.{name}"), true);
+    }
+
+    // 「## 常量」表：两级命名空间写作 `Math.Constants.Pi`，成员名保留点分段。
+    for (qualified, ty) in constant_table(src) {
+        let Some((owner, rest)) = qualified.split_once('.') else {
+            continue;
+        };
+        add(
+            owner.to_string(),
+            rest.to_string(),
+            format!("{qualified}: {ty}"),
+            true,
+        );
     }
 
     let mut in_table = false;
@@ -345,8 +407,8 @@ fn required_facades_have_members() {
             .unwrap_or_default()
     };
     for ty in [
-        "Regex", "Integer", "String", "List", "Map", "Math", "Json", "Log", "Time", "DateTime",
-        "Duration", "Iter", "File", "Net", "Process",
+        "Regex", "Integer", "Number", "String", "List", "Map", "Math", "Json", "Log", "Time",
+        "DateTime", "Duration", "Iter", "File", "Net", "Process",
     ] {
         assert!(!labels(ty).is_empty(), "{ty}. 没有从 docs/stdlib 生成出成员");
     }
@@ -357,7 +419,19 @@ fn required_facades_have_members() {
     for name in ["isMatch", "first", "all", "replace", "split"] {
         assert!(regex.contains(&name.to_string()), "Regex. 缺实例成员 {name}: {regex:?}");
     }
-    for name in ["isEven", "tryParse", "abs"] {
+    for name in ["isEven", "tryParse", "abs", "sign", "gcd", "lcm", "pow", "clamp"] {
         assert!(labels("Integer").contains(&name.to_string()), "Integer. 缺 {name}");
+    }
+    for name in ["abs", "floor", "ceil", "round", "trunc", "sqrt", "parse", "tryParse"] {
+        assert!(labels("Number").contains(&name.to_string()), "Number. 缺 {name}");
+    }
+    // Math 的完整 API 面（docs/stdlib/core/math.md 是唯一事实源）
+    let math = labels("Math");
+    for name in [
+        "abs", "sign", "min", "max", "clamp", "floor", "ceil", "round", "trunc", "sqrt", "pow",
+        "isqrt", "gcd", "lcm", "factorial", "binomial", "powMod", "isPrime", "primes",
+        "Constants.Pi", "Constants.E",
+    ] {
+        assert!(math.contains(&name.to_string()), "Math. 缺 {name}: {math:?}");
     }
 }

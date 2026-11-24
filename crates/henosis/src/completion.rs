@@ -1021,26 +1021,19 @@ fn call_insert(name: &str, detail: &str) -> (String, u8) {
     }
 }
 
-/// 解释器与两个后端实际支持、但 docs/stdlib 函数表未收录的门面成员。
-///
-/// 证据：examples/runnable/15-stdlib.henosis 使用 `Math.abs(-7)`，
-/// eval.rs / cbackend.rs / llvm.rs 都有 "Math.abs" 分派；docs/stdlib/core/math.md
-/// 却把它归到 integer（文档与运行期不一致）。补全跟运行期对齐，docs 与生成表不动。
-const UNDOCUMENTED_STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[(
-    "Math",
-    &[("abs", "Math.abs(value: Integer) -> Integer", true)],
-)];
-
-/// 门面成员表（docs 生成表 + 运行期已支持但未收录的成员）。
+/// 门面成员表：只来自 docs/stdlib 的生成表，不再有手工兜底。
 fn std_rows(type_name: &str) -> Option<Vec<(&'static str, &'static str, bool)>> {
-    let mut rows: Vec<(&'static str, &'static str, bool)> =
-        crate::stdlib_members::members_of(type_name)?.to_vec();
-    for (owner, extra) in UNDOCUMENTED_STD_MEMBERS {
-        if *owner == type_name {
-            rows.extend(extra.iter().copied());
-        }
+    Some(crate::stdlib_members::members_of(type_name)?.to_vec())
+}
+
+/// 把点分成员（`Constants.Pi`）折叠成命名空间（`Constants`）。
+///
+/// 返回 (名字, 是否命名空间)。
+fn split_namespace(name: &str) -> (&str, bool) {
+    match name.split_once('.') {
+        Some((head, _)) => (head, true),
+        None => (name, false),
     }
-    Some(rows)
 }
 
 /// 一条函数声明的补全信息（按 AST 起始 token 下标索引，符号表里每个 fn 各对一条）。
@@ -1482,7 +1475,43 @@ impl<'a> Ctx<'a> {
         Some(self.members(prev))
     }
 
+    /// 光标前的点分标准库路径：`Math.Constants.` → ("Math", "Constants")。
+    ///
+    /// 只认「以标准库门面类型开头的成员链」，别的接收者仍走原来的解析。
+    fn std_namespace_before(&self, dot: usize) -> Option<(String, String)> {
+        let mut index = dot.checked_sub(1)?;
+        if !matches!(
+            self.tokens[index].kind,
+            TokenKind::Ident | TokenKind::Backtick
+        ) {
+            return None;
+        }
+        let mut segments = vec![strip_backticks(self.text_of(index)).to_string()];
+        while index >= 2
+            && self.is_punct(index - 1, ".")
+            && matches!(
+                self.tokens[index - 2].kind,
+                TokenKind::Ident | TokenKind::Backtick
+            )
+        {
+            index -= 2;
+            segments.push(strip_backticks(self.text_of(index)).to_string());
+        }
+        if segments.len() < 2 {
+            return None;
+        }
+        segments.reverse();
+        let owner = segments.remove(0);
+        if !is_std_type(&owner) {
+            return None;
+        }
+        Some((owner, segments.join(".")))
+    }
+
     fn members(&self, dot: usize) -> Vec<Item> {
+        if let Some((owner, namespace)) = self.std_namespace_before(dot) {
+            return self.std_namespace_items(&owner, &namespace);
+        }
         let receiver = self.receiver(dot - 1);
         match receiver {
             Recv::Type(name) => {
@@ -1511,7 +1540,29 @@ impl<'a> Ctx<'a> {
             return Vec::new();
         };
         let mut raw = Vec::new();
+        let mut namespaces: HashSet<&str> = HashSet::new();
         for (i, (label, detail, is_static)) in rows.iter().enumerate() {
+            // 两级成员（`Math.Constants.Pi`）在 `Math.` 上折叠成一个命名空间候选。
+            let (label, namespace) = split_namespace(label);
+            if namespace {
+                if !namespaces.insert(label) {
+                    continue;
+                }
+                let Some(quality) = prefix_quality(label, &self.prefix, false) else {
+                    continue;
+                };
+                raw.push(RawItem {
+                    label: label.to_string(),
+                    kind: KIND_MODULE,
+                    detail: format!("{type_name}.{label}（只读命名空间）"),
+                    insert_text: label.to_string(),
+                    insert_text_format: INSERT_TEXT_PLAIN,
+                    filter_text: None,
+                    quality,
+                    order: i,
+                });
+                continue;
+            }
             let callable = detail.contains('(');
             let kind = match (is_static, callable) {
                 (true, true) => KIND_FUNCTION,
@@ -1526,14 +1577,46 @@ impl<'a> Ctx<'a> {
             let (insert_text, insert_text_format) = if callable {
                 call_insert(label, detail)
             } else {
-                ((*label).to_string(), INSERT_TEXT_PLAIN)
+                (label.to_string(), INSERT_TEXT_PLAIN)
             };
             raw.push(RawItem {
-                label: (*label).to_string(),
+                label: label.to_string(),
                 kind,
                 detail: (*detail).to_string(),
                 insert_text,
                 insert_text_format,
+                filter_text: None,
+                quality,
+                order: i,
+            });
+        }
+        finish(raw, L_STD)
+    }
+
+    /// 命名空间下的成员：`Math.Constants.` → Pi / E。
+    fn std_namespace_items(&self, type_name: &str, namespace: &str) -> Vec<Item> {
+        let Some(rows) = std_rows(type_name) else {
+            return Vec::new();
+        };
+        let prefix = format!("{namespace}.");
+        let mut raw = Vec::new();
+        for (i, (name, detail, _)) in rows.iter().enumerate() {
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            if rest.contains('.') {
+                // 只展示直接成员，嵌套命名空间留给下一级
+                continue;
+            }
+            let Some(quality) = prefix_quality(rest, &self.prefix, false) else {
+                continue;
+            };
+            raw.push(RawItem {
+                label: rest.to_string(),
+                kind: KIND_CONSTANT,
+                detail: (*detail).to_string(),
+                insert_text: rest.to_string(),
+                insert_text_format: INSERT_TEXT_PLAIN,
                 filter_text: None,
                 quality,
                 order: i,
@@ -3495,20 +3578,54 @@ mod tests {
         assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
     }
 
-    /// Math.abs 虽未收录进生成表，但运行期支持：补全跟运行期对齐。
+    /// Math.abs 现在来自 docs 生成表（不再有手工兜底），仍带参数占位。
     #[test]
-    fn undocumented_math_abs_is_completed_as_a_call() {
+    fn documented_math_abs_is_completed_as_a_call() {
         let item = find(&after("let x = Math.", "Math."), "abs");
-        assert_eq!(item.insert_text, "abs(${1:value})");
+        assert_eq!(item.insert_text, "abs(${1:x})");
         assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// Math. 的候选覆盖完整 API，并把常量命名空间折叠成一项。
+    #[test]
+    fn math_facade_lists_full_api_and_constants_namespace() {
+        let items = after("let x = Math.", "Math.");
+        let names = labels(&items);
+        for expected in [
+            "abs", "sign", "min", "max", "clamp", "floor", "ceil", "round", "trunc", "sqrt",
+            "pow", "isqrt", "gcd", "lcm", "factorial", "binomial", "powMod", "isPrime", "primes",
+            "Constants",
+        ] {
+            assert!(names.contains(&expected.to_string()), "Math. 缺 {expected}: {names:?}");
+        }
+        // 点分成员不能再作为一级候选出现
+        assert!(!names.iter().any(|name| name.contains('.')), "{names:?}");
+        let namespace = find(&items, "Constants");
+        assert_eq!(namespace.kind, KIND_MODULE);
+        assert_eq!(namespace.insert_text_format, INSERT_TEXT_PLAIN);
+        // 命名空间成员本身也带参数占位
+        let sqrt = find(&items, "sqrt");
+        assert_eq!(sqrt.insert_text, "sqrt(${1:x})");
+        assert_eq!(sqrt.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// Math.Constants. 只给出只读常量 Pi / E。
+    #[test]
+    fn math_constants_namespace_lists_constants() {
+        let items = after("let x = Math.Constants.", "Math.Constants.");
+        assert_eq!(labels(&items), vec!["Pi", "E"]);
+        assert!(items.iter().all(|item| item.kind == KIND_CONSTANT));
+        let pi = find(&items, "Pi");
+        assert_eq!(pi.insert_text, "Pi");
+        assert_eq!(pi.detail, "Math.Constants.Pi: Number");
     }
 
     /// 标准库调用的实参位置：按签名给命名实参占位。
     #[test]
     fn stdlib_call_argument_position_offers_named_arguments() {
         let items = after("let x = Math.abs(", "Math.abs(");
-        let item = find(&items, "value");
-        assert_eq!(item.insert_text, "value: ${1}");
+        let item = find(&items, "x");
+        assert_eq!(item.insert_text, "x: ${1}");
         assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
     }
 

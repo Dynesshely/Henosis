@@ -16,12 +16,14 @@
 | `tryParse` | `Integer.tryParse(s: String) -> Integer?` | 失败不报错，返回 null |
 | `toString` | `n.to(.string) -> String` | 十进制 |
 | `to` | `n.to(.hex)` / `.bin` / `.oct` | 进制转换，结果为 `String` |
-| `abs` | `n.abs() -> Integer` | 无修饰器时为 `Integer` |
-| `clamp` | `n.clamp(min: Integer, max: Integer) -> Integer` | 越界钳制 |
-| `pow` | `n.pow(e: Integer) -> Integer` | 非负指数 |
-| `gcd` | `a.gcd(b: Integer) -> Integer` | 最大公约数 |
-| `isEven` | `n.isEven() -> Boolean` | |
-| `isOdd` | `n.isOdd() -> Boolean` | |
+| `abs` | `n.abs() -> Integer` | 绝对值；等价于 `Math.abs(n)` |
+| `sign` | `n.sign() -> Integer` | 负数 -1，零 0，正数 1；等价于 `Math.sign(n)` |
+| `clamp` | `n.clamp(min: Integer, max: Integer) -> Integer` | 钳制到 `[min, max]`；`min > max` 是运行时错误 |
+| `pow` | `n.pow(e: Integer) -> Integer` | 非负指数；负指数是运行时错误，结果超出 `i64` 也报错 |
+| `gcd` | `n.gcd(m: Integer) -> Integer` | 最大公约数；等价于 `Math.gcd(n, m)` |
+| `lcm` | `n.lcm(m: Integer) -> Integer` | 最小公倍数；等价于 `Math.lcm(n, m)` |
+| `isEven` | `n.isEven() -> Boolean` | 偶数判定 |
+| `isOdd` | `n.isOdd() -> Boolean` | 奇数判定 |
 
 常量：`Integer.MAX`、`Integer.MIN`（仅定宽类型有定义）。
 

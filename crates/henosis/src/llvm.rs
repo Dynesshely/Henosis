@@ -12,6 +12,7 @@ use std::fmt::Write as _;
 
 const LLVM_TYPES_PRELUDE: &str = r#"
 %hi_result = type { i32, i64, i8* }
+%hi_fresult = type { i32, double, i8* }
 %hi_opt_int = type { i32, i64 }
 "#;
 
@@ -40,6 +41,10 @@ pub struct Llvm<'a> {
     fn_params: HashMap<String, Vec<String>>,
     records: HashMap<String, Vec<(String, String)>>,
     record_vars: HashMap<String, String>,
+    /// 变量名 → 元素记录名（List<Record>，IR 里是 %hi_rlist）
+    record_lists: HashMap<String, String>,
+    /// 函数名 → 返回的记录列表的元素记录名
+    fn_rlist_returns: HashMap<String, String>,
     lists: HashSet<String>,
     /// 变量名 → 是字符串列表
     str_lists: HashSet<String>,
@@ -121,6 +126,8 @@ pub fn compile(src: &str) -> Result<String, String> {
         fn_params: HashMap::new(),
         records: HashMap::new(),
         record_vars: HashMap::new(),
+        record_lists: HashMap::new(),
+        fn_rlist_returns: HashMap::new(),
         lists: HashSet::new(),
         str_lists: HashSet::new(),
         maps: HashSet::new(),
@@ -162,6 +169,17 @@ impl<'a> Llvm<'a> {
     fn fresh(&mut self) -> String {
         self.counter += 1;
         format!("%t{}", self.counter)
+    }
+
+    /// token 下标 → 源码行号（运行时错误必须与解释器 stderr 完全一致）。
+    fn token_line(&self, start: usize) -> usize {
+        let byte = self
+            .tokens
+            .get(start)
+            .map(|token| token.start)
+            .unwrap_or(0)
+            .min(self.src.len());
+        self.src[..byte].bytes().filter(|b| *b == b'\n').count() + 1
     }
 
     fn line(&mut self, text: String) {
@@ -304,8 +322,15 @@ impl<'a> Llvm<'a> {
                     .filter(|c| c.kind == NodeKind::Param)
                     .map(|p| self.param_ty(p))
                     .collect();
-                self.fn_ret.insert(target.clone(), ret);
-                self.fn_params.insert(target, params);
+                self.fn_ret.insert(target.clone(), ret.clone());
+                self.fn_params.insert(target.clone(), params);
+                if ret == "%hi_rlist" {
+                    if let Some(record) = Self::return_type_node_of(item)
+                        .and_then(|annotation| self.record_element_of_annotation(annotation))
+                    {
+                        self.fn_rlist_returns.insert(target, record);
+                    }
+                }
             }
         }
         // 类方法：先登记返回类型，再逐个生成
@@ -422,6 +447,7 @@ impl<'a> Llvm<'a> {
         out.push('\n');
         out.push_str("%hi_ilist = type { i64, i64* }\n");
         out.push_str("%hi_slist = type { i64, i8** }\n");
+        out.push_str("%hi_rlist = type { i64, i8** }\n");
         out.push_str("%hi_map = type { i64, i8**, i64* }\n");
         out.push_str("%hi_opt_str = type { i32, i8* }\n");
         out.push_str("%hi_str_result = type { i32, i8*, i8* }\n");
@@ -497,6 +523,7 @@ impl<'a> Llvm<'a> {
         out.push_str("declare void @hi_print_str(i8*);\n");
         out.push_str("declare void @hi_nl();\n");
         out.push_str("declare void @hi_init();\n");
+        out.push_str("declare i8* @malloc(i64);\n");
         out.push_str("declare i64* @hi_list_zeroed(i64);\n");
         out.push_str("declare i64* @hi_list_filled(i64, i64);\n");
         out.push_str("declare i64* @hi_list_clone(i64, i64*);\n");
@@ -542,6 +569,26 @@ impl<'a> Llvm<'a> {
         out.push_str("declare i64 @hi_math_abs_int(i64);\n");
         out.push_str("declare double @hi_math_abs_float(double);\n");
         out.push_str("declare i64 @hi_math_round_float(double);\n");
+        out.push_str("declare i64 @hi_math_sign_int(i64);\n");
+        out.push_str("declare i64 @hi_math_sign_float(double);\n");
+        out.push_str("declare i64 @hi_math_floor_float(double);\n");
+        out.push_str("declare i64 @hi_math_ceil_float(double);\n");
+        out.push_str("declare i64 @hi_math_trunc_float(double);\n");
+        out.push_str("declare i64 @hi_math_clamp_int(i64, i64, i64, i64);\n");
+        out.push_str("declare double @hi_math_clamp_float(double, double, double, i64);\n");
+        out.push_str("declare void @hi_math_sqrt_ptr(double, i32*, double*, i8**);\n");
+        out.push_str("declare void @hi_math_isqrt_ptr(i64, i32*, i64*, i8**);\n");
+        out.push_str("declare i64 @hi_math_gcd(i64, i64);\n");
+        out.push_str("declare i64 @hi_math_lcm(i64, i64, i64);\n");
+        out.push_str("declare void @hi_math_factorial_ptr(i64, i32*, i64*, i8**);\n");
+        out.push_str("declare void @hi_math_binomial_ptr(i64, i64, i32*, i64*, i8**);\n");
+        out.push_str("declare void @hi_math_pow_mod_ptr(i64, i64, i64, i32*, i64*, i8**);\n");
+        out.push_str("declare i64 @hi_math_is_prime(i64);\n");
+        out.push_str("declare i64* @hi_math_primes_ptr(i64, i64*);\n");
+        out.push_str("declare i64 @hi_math_pow_int(i64, i64, i64);\n");
+        out.push_str("declare void @hi_runtime_error(i64, i8*);\n");
+        out.push_str("declare void @hi_print_fresult_fields(i32, double, i8*);\n");
+        out.push_str("declare double @pow(double, double);\n");
         out.push_str("declare i64 @strlen(i8*);\n");
         out.push_str("declare i32 @rt_time_parse(i8*, i64, i64*, i64*, i8*, i64);\n");
         out.push_str("declare i32 @rt_time_now(i64, i64*, i64*);\n");
@@ -588,9 +635,7 @@ impl<'a> Llvm<'a> {
     }
 
     fn emit_main(&mut self, root: &Node) -> Result<(), String> {
-        self.slots.clear();
-        self.str_vars.clear();
-        self.float_vars.clear();
+        self.reset_var_types();
         self.entry_allocas.clear();
         self.ret_ty = "void".to_string();
         let mut body = String::new();
@@ -654,9 +699,7 @@ impl<'a> Llvm<'a> {
             .get(&(owner.to_string(), method.to_string()))
             .cloned()
             .unwrap_or_else(|| "i64".to_string());
-        self.slots.clear();
-        self.str_vars.clear();
-        self.float_vars.clear();
+        self.reset_var_types();
         self.entry_allocas.clear();
         self.ret_ty = ret.clone();
         self.indent = 1;
@@ -666,13 +709,7 @@ impl<'a> Llvm<'a> {
         let mut param_tys: Vec<(String, String)> = Vec::new();
         for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
             let name = param.text.clone().unwrap_or_default();
-            let ty = param
-                .children
-                .iter()
-                .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
-                .and_then(|c| c.text.clone())
-                .unwrap_or_else(|| "Integer".to_string());
-            let llvm_ty = llvm_type_of(&ty).to_string();
+            let llvm_ty = self.param_ty(param);
             param_tys.push((name.clone(), llvm_ty.clone()));
             params.push(format!("{llvm_ty} %{name}.arg"));
         }
@@ -697,16 +734,9 @@ impl<'a> Llvm<'a> {
             }
         }
         for (name, llvm_ty) in &param_tys {
-            let slot = format!("%{name}.slot");
-            let _ = writeln!(head, "  {slot} = alloca {llvm_ty}");
-            let _ = writeln!(head, "  store {llvm_ty} %{name}.arg, {llvm_ty}* {slot}");
-            self.slots.insert(name.clone(), slot);
-            if llvm_ty == "i8*" {
-                self.str_vars.insert(name.clone());
-            } else if llvm_ty == "double" {
-                self.float_vars.insert(name.clone());
-            }
+            self.bind_param(&mut head, name, llvm_ty);
         }
+        self.register_rlist_params(node);
 
         let saved = std::mem::take(&mut self.buf);
         if let Some(body) = crate::eval::body_for(node) {
@@ -739,8 +769,8 @@ impl<'a> Llvm<'a> {
             .get(&(class.to_string(), method.to_string()))
             .cloned()
             .unwrap_or_else(|| "i64".to_string());
-        self.slots.clear();
-        self.str_vars.clear();
+        self.reset_var_types();
+        self.entry_allocas.clear();
         self.ret_ty = ret.clone();
         self.indent = 1;
 
@@ -749,13 +779,7 @@ impl<'a> Llvm<'a> {
         let mut param_tys: Vec<(String, String)> = Vec::new();
         for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
             let name = param.text.clone().unwrap_or_default();
-            let ty = param
-                .children
-                .iter()
-                .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
-                .and_then(|c| c.text.clone())
-                .unwrap_or_else(|| "Integer".to_string());
-            let llvm_ty = llvm_type_of(&ty).to_string();
+            let llvm_ty = self.param_ty(param);
             param_tys.push((name.clone(), llvm_ty.clone()));
             params.push(format!("{llvm_ty} %{name}.arg"));
         }
@@ -784,16 +808,9 @@ impl<'a> Llvm<'a> {
             }
         }
         for (name, llvm_ty) in &param_tys {
-            let slot = format!("%{name}.slot");
-            let _ = writeln!(head, "  {slot} = alloca {llvm_ty}");
-            let _ = writeln!(head, "  store {llvm_ty} %{name}.arg, {llvm_ty}* {slot}");
-            self.slots.insert(name.clone(), slot);
-            if llvm_ty == "i8*" {
-                self.str_vars.insert(name.clone());
-            } else if llvm_ty == "double" {
-                self.float_vars.insert(name.clone());
-            }
+            self.bind_param(&mut head, name, llvm_ty);
         }
+        self.register_rlist_params(node);
 
         let saved = std::mem::take(&mut self.buf);
         if let Some(body) = crate::eval::body_for(node) {
@@ -826,9 +843,24 @@ impl<'a> Llvm<'a> {
             "Integer.parse"
                 | "Integer.tryParse"
                 | "Math.abs"
+                | "Math.sign"
                 | "Math.round"
+                | "Math.floor"
+                | "Math.ceil"
+                | "Math.trunc"
                 | "Math.max"
                 | "Math.min"
+                | "Math.clamp"
+                | "Math.sqrt"
+                | "Math.pow"
+                | "Math.isqrt"
+                | "Math.gcd"
+                | "Math.lcm"
+                | "Math.factorial"
+                | "Math.binomial"
+                | "Math.powMod"
+                | "Math.isPrime"
+                | "Math.primes"
                 | "Fs.read"
                 | "Fs.write"
                 | "Fs.append"
@@ -1210,49 +1242,246 @@ impl<'a> Llvm<'a> {
                 }
             }
             "Math.max" | "Math.min" => {
+                // 两个标量；混合类型提升成 double（聚合在 list / iter）
                 let nodes: Vec<&Node> = params
                     .iter()
                     .filter_map(|p| p.children.first())
                     .collect();
-                if nodes.is_empty() {
-                    return Err("Math.max/min 需要数值".into());
+                if nodes.len() != 2 {
+                    return Err("Math.max/min 需要两个数值".into());
                 }
-                let mut types = Vec::new();
                 let mut float = false;
                 for expr in &nodes {
-                    let ty = self.expr_type_of(expr);
-                    match ty.as_str() {
+                    match self.expr_type_of(expr).as_str() {
                         "i64" => {}
                         "double" => float = true,
                         _ => return Err("LLVM 后端 Math.max/min 需要数值".into()),
                     }
-                    types.push(ty);
                 }
                 let common = if float { "double" } else { "i64" };
-                let mut values = Vec::new();
-                for (expr, ty) in nodes.iter().zip(types.iter()) {
-                    let (value, _) = self.emit_expr(expr)?;
-                    let widened = self.widen(&value, ty, common)?;
-                    values.push(widened);
-                }
-                let compare = if qualified == "Math.max" {
-                    if float { "fcmp oge" } else { "icmp sge" }
-                } else if float {
-                    "fcmp ole"
-                } else {
-                    "icmp sle"
+                let a = self.emit_numeric_arg(nodes[0], common)?;
+                let b = self.emit_numeric_arg(nodes[1], common)?;
+                let (compare, pick) = match (qualified == "Math.max", float) {
+                    (true, true) => ("fcmp oge", "select"),
+                    (true, false) => ("icmp sge", "select"),
+                    (false, true) => ("fcmp ole", "select"),
+                    (false, false) => ("icmp sle", "select"),
                 };
-                let mut acc = values[0].clone();
-                for value in &values[1..] {
-                    let hit = self.fresh();
-                    self.line(format!("{hit} = {compare} {common} {acc}, {value}"));
-                    let next = self.fresh();
-                    self.line(format!(
-                        "{next} = select i1 {hit}, {common} {acc}, {common} {value}"
-                    ));
-                    acc = next;
+                let hit = self.fresh();
+                self.line(format!("{hit} = {compare} {common} {a}, {b}"));
+                let out = self.fresh();
+                self.line(format!(
+                    "{out} = {pick} i1 {hit}, {common} {a}, {common} {b}"
+                ));
+                Ok(Some((out, common.to_string())))
+            }
+            "Math.sign" => {
+                let Some(expr) = first_expr else {
+                    return Err("Math.sign 需要数值".into());
+                };
+                let ty = self.expr_type_of(expr);
+                let arg = self.emit_numeric_arg(expr, &ty)?;
+                let call = if ty == "double" {
+                    "hi_math_sign_float"
+                } else {
+                    "hi_math_sign_int"
+                };
+                let out = self.fresh();
+                self.line(format!("{out} = call i64 @{call}({ty} {arg})"));
+                Ok(Some((out, "i64".to_string())))
+            }
+            "Math.floor" | "Math.ceil" | "Math.trunc" => {
+                let Some(expr) = first_expr else {
+                    return Err(format!("{qualified} 需要数值"));
+                };
+                let ty = self.expr_type_of(expr);
+                if ty == "double" {
+                    let arg = self.emit_numeric_arg(expr, "double")?;
+                    let runtime = match qualified {
+                        "Math.floor" => "hi_math_floor_float",
+                        "Math.ceil" => "hi_math_ceil_float",
+                        _ => "hi_math_trunc_float",
+                    };
+                    let out = self.fresh();
+                    self.line(format!("{out} = call i64 @{runtime}(double {arg})"));
+                    Ok(Some((out, "i64".to_string())))
+                } else {
+                    let arg = self.emit_numeric_arg(expr, "i64")?;
+                    Ok(Some((arg, "i64".to_string())))
                 }
-                Ok(Some((acc, common.to_string())))
+            }
+            "Math.clamp" => {
+                let (Some(x), Some(lo), Some(hi)) = (
+                    first_expr,
+                    params.get(1).and_then(|p| p.children.first()),
+                    params.get(2).and_then(|p| p.children.first()),
+                ) else {
+                    return Err("Math.clamp 需要三个数值".into());
+                };
+                let float = [x, lo, hi]
+                    .iter()
+                    .any(|expr| self.expr_type_of(expr) == "double");
+                let common = if float { "double" } else { "i64" };
+                let x = self.emit_numeric_arg(x, common)?;
+                let lo = self.emit_numeric_arg(lo, common)?;
+                let hi = self.emit_numeric_arg(hi, common)?;
+                let line = self.token_line(node.start);
+                let out = self.fresh();
+                let runtime = if float {
+                    self.line(format!(
+                        "{out} = call double @hi_math_clamp_float(double {x}, double {lo}, double {hi}, i64 {line})"
+                    ));
+                    "double"
+                } else {
+                    self.line(format!(
+                        "{out} = call i64 @hi_math_clamp_int(i64 {x}, i64 {lo}, i64 {hi}, i64 {line})"
+                    ));
+                    "i64"
+                };
+                Ok(Some((out, runtime.to_string())))
+            }
+            "Math.sqrt" => {
+                let Some(expr) = first_expr else {
+                    return Err("Math.sqrt 需要数值".into());
+                };
+                let arg = self.emit_numeric_arg(expr, "double")?;
+                let (flag, _value, error) = self.alloc_three();
+                let value = self.fresh();
+                self.line(format!("{value} = alloca double"));
+                self.line(format!("store double 0.0, double* {value}"));
+                self.line(format!(
+                    "call void @hi_math_sqrt_ptr(double {arg}, i32* {flag}, double* {value}, i8** {error})"
+                ));
+                let complete = self.build_float_result(&flag, &value, &error);
+                Ok(Some((complete, "%hi_fresult".to_string())))
+            }
+            "Math.pow" => {
+                let (Some(base), Some(exp)) = (
+                    first_expr,
+                    params.get(1).and_then(|p| p.children.first()),
+                ) else {
+                    return Err("Math.pow 需要两个数值".into());
+                };
+                let base = self.emit_numeric_arg(base, "double")?;
+                let exp = self.emit_numeric_arg(exp, "double")?;
+                let out = self.fresh();
+                self.line(format!("{out} = call double @pow(double {base}, double {exp})"));
+                Ok(Some((out, "double".to_string())))
+            }
+            "Math.isqrt" => {
+                let Some(expr) = first_expr else {
+                    return Err("Math.isqrt 需要整数".into());
+                };
+                let arg = self.emit_numeric_arg(expr, "i64")?;
+                let (flag, value, error) = self.alloc_three();
+                self.line(format!(
+                    "call void @hi_math_isqrt_ptr(i64 {arg}, i32* {flag}, i64* {value}, i8** {error})"
+                ));
+                let complete = self.build_int_result(&flag, &value, &error);
+                Ok(Some((complete, "%hi_result".to_string())))
+            }
+            "Math.gcd" | "Math.lcm" => {
+                let (Some(a), Some(b)) = (
+                    first_expr,
+                    params.get(1).and_then(|p| p.children.first()),
+                ) else {
+                    return Err("Math.gcd/lcm 需要两个整数".into());
+                };
+                let a = self.emit_numeric_arg(a, "i64")?;
+                let b = self.emit_numeric_arg(b, "i64")?;
+                let out = self.fresh();
+                if qualified == "Math.gcd" {
+                    self.line(format!("{out} = call i64 @hi_math_gcd(i64 {a}, i64 {b})"));
+                } else {
+                    let line = self.token_line(node.start);
+                    self.line(format!(
+                        "{out} = call i64 @hi_math_lcm(i64 {a}, i64 {b}, i64 {line})"
+                    ));
+                }
+                Ok(Some((out, "i64".to_string())))
+            }
+            "Math.factorial" => {
+                let Some(expr) = first_expr else {
+                    return Err("Math.factorial 需要整数".into());
+                };
+                let arg = self.emit_numeric_arg(expr, "i64")?;
+                let (flag, value, error) = self.alloc_three();
+                self.line(format!(
+                    "call void @hi_math_factorial_ptr(i64 {arg}, i32* {flag}, i64* {value}, i8** {error})"
+                ));
+                let complete = self.build_int_result(&flag, &value, &error);
+                Ok(Some((complete, "%hi_result".to_string())))
+            }
+            "Math.binomial" => {
+                let (Some(n), Some(k)) = (
+                    first_expr,
+                    params.get(1).and_then(|p| p.children.first()),
+                ) else {
+                    return Err("Math.binomial 需要整数".into());
+                };
+                let n = self.emit_numeric_arg(n, "i64")?;
+                let k = self.emit_numeric_arg(k, "i64")?;
+                let (flag, value, error) = self.alloc_three();
+                self.line(format!(
+                    "call void @hi_math_binomial_ptr(i64 {n}, i64 {k}, i32* {flag}, i64* {value}, i8** {error})"
+                ));
+                let complete = self.build_int_result(&flag, &value, &error);
+                Ok(Some((complete, "%hi_result".to_string())))
+            }
+            "Math.powMod" => {
+                let (Some(base), Some(exp), Some(modulus)) = (
+                    first_expr,
+                    params.get(1).and_then(|p| p.children.first()),
+                    params.get(2).and_then(|p| p.children.first()),
+                ) else {
+                    return Err("Math.powMod 需要三个整数".into());
+                };
+                let base = self.emit_numeric_arg(base, "i64")?;
+                let exp = self.emit_numeric_arg(exp, "i64")?;
+                let modulus = self.emit_numeric_arg(modulus, "i64")?;
+                let (flag, value, error) = self.alloc_three();
+                self.line(format!(
+                    "call void @hi_math_pow_mod_ptr(i64 {base}, i64 {exp}, i64 {modulus}, i32* {flag}, i64* {value}, i8** {error})"
+                ));
+                let complete = self.build_int_result(&flag, &value, &error);
+                Ok(Some((complete, "%hi_result".to_string())))
+            }
+            "Math.isPrime" => {
+                let Some(expr) = first_expr else {
+                    return Err("Math.isPrime 需要整数".into());
+                };
+                let arg = self.emit_numeric_arg(expr, "i64")?;
+                let raw = self.fresh();
+                self.line(format!("{raw} = call i64 @hi_math_is_prime(i64 {arg})"));
+                let flag = self.fresh();
+                self.line(format!("{flag} = icmp ne i64 {raw}, 0"));
+                let out = self.fresh();
+                self.line(format!("{out} = zext i1 {flag} to i32"));
+                Ok(Some((out, "i32".to_string())))
+            }
+            "Math.primes" => {
+                let Some(expr) = first_expr else {
+                    return Err("Math.primes 需要整数".into());
+                };
+                let arg = self.emit_numeric_arg(expr, "i64")?;
+                let len = self.fresh();
+                self.line(format!("{len} = alloca i64"));
+                self.line(format!("store i64 0, i64* {len}"));
+                let items = self.fresh();
+                self.line(format!(
+                    "{items} = call i64* @hi_math_primes_ptr(i64 {arg}, i64* {len})"
+                ));
+                let loaded_len = self.fresh();
+                self.line(format!("{loaded_len} = load i64, i64* {len}"));
+                let with_len = self.fresh();
+                self.line(format!(
+                    "{with_len} = insertvalue %hi_ilist undef, i64 {loaded_len}, 0"
+                ));
+                let complete = self.fresh();
+                self.line(format!(
+                    "{complete} = insertvalue %hi_ilist {with_len}, i64* {items}, 1"
+                ));
+                Ok(Some((complete, "%hi_ilist".to_string())))
             }
             "Fs.read" => {
                 let Some(expr) = first_expr else {
@@ -1788,6 +2017,52 @@ impl<'a> Llvm<'a> {
         complete
     }
 
+    /// Result<Integer, MathError>
+    fn build_int_result(&mut self, flag: &str, value: &str, error: &str) -> String {
+        let loaded_flag = self.fresh();
+        self.line(format!("{loaded_flag} = load i32, i32* {flag}"));
+        let loaded_value = self.fresh();
+        self.line(format!("{loaded_value} = load i64, i64* {value}"));
+        let loaded_error = self.fresh();
+        self.line(format!("{loaded_error} = load i8*, i8** {error}"));
+        let with_flag = self.fresh();
+        self.line(format!(
+            "{with_flag} = insertvalue %hi_result undef, i32 {loaded_flag}, 0"
+        ));
+        let with_value = self.fresh();
+        self.line(format!(
+            "{with_value} = insertvalue %hi_result {with_flag}, i64 {loaded_value}, 1"
+        ));
+        let complete = self.fresh();
+        self.line(format!(
+            "{complete} = insertvalue %hi_result {with_value}, i8* {loaded_error}, 2"
+        ));
+        complete
+    }
+
+    /// Result<Number, MathError>
+    fn build_float_result(&mut self, flag: &str, value: &str, error: &str) -> String {
+        let loaded_flag = self.fresh();
+        self.line(format!("{loaded_flag} = load i32, i32* {flag}"));
+        let loaded_value = self.fresh();
+        self.line(format!("{loaded_value} = load double, double* {value}"));
+        let loaded_error = self.fresh();
+        self.line(format!("{loaded_error} = load i8*, i8** {error}"));
+        let with_flag = self.fresh();
+        self.line(format!(
+            "{with_flag} = insertvalue %hi_fresult undef, i32 {loaded_flag}, 0"
+        ));
+        let with_value = self.fresh();
+        self.line(format!(
+            "{with_value} = insertvalue %hi_fresult {with_flag}, double {loaded_value}, 1"
+        ));
+        let complete = self.fresh();
+        self.line(format!(
+            "{complete} = insertvalue %hi_fresult {with_value}, i8* {loaded_error}, 2"
+        ));
+        complete
+    }
+
     fn build_slist_result(
         &mut self,
         flag: &str,
@@ -1859,6 +2134,15 @@ impl<'a> Llvm<'a> {
             }
             NodeKind::Name => {
                 let name = node.text.clone().unwrap_or_default();
+                if let Some(record) = self.record_vars.get(&name) {
+                    return format!("%{record}*");
+                }
+                if let Some(class) = self.class_vars.get(&name) {
+                    return format!("%hi_cls_{class}*");
+                }
+                if self.record_lists.contains_key(&name) {
+                    return "%hi_rlist".to_string();
+                }
                 if self.datetime_vars.contains(&name) {
                     "%hi_datetime".to_string()
                 } else if self.duration_vars.contains(&name) {
@@ -1887,6 +2171,18 @@ impl<'a> Llvm<'a> {
                     "%hi_json_result".to_string()
                 } else {
                     "i64".to_string()
+                }
+            }
+            NodeKind::Unary => {
+                // 一元 +/- 保持操作数的数值类型；其余（not 等）是布尔
+                let op = node.text.clone().unwrap_or_default();
+                if matches!(op.as_str(), "-" | "+") {
+                    node.children
+                        .first()
+                        .map(|inner| self.expr_type_of(inner))
+                        .unwrap_or_else(|| "i64".to_string())
+                } else {
+                    "i32".to_string()
                 }
             }
             NodeKind::Binary => {
@@ -1944,7 +2240,9 @@ impl<'a> Llvm<'a> {
                             }
                         }
                         "Math.round" => return "i64".to_string(),
-                        "Math.max" | "Math.min" => {
+                        "Math.sign" | "Math.floor" | "Math.ceil" | "Math.trunc" | "Math.gcd"
+                        | "Math.lcm" => return "i64".to_string(),
+                        "Math.max" | "Math.min" | "Math.clamp" => {
                             let float = node
                                 .children
                                 .iter()
@@ -1954,6 +2252,13 @@ impl<'a> Llvm<'a> {
                                 .any(|e| self.expr_type_of(e) == "double");
                             return if float { "double" } else { "i64" }.to_string();
                         }
+                        "Math.pow" => return "double".to_string(),
+                        "Math.sqrt" => return "%hi_fresult".to_string(),
+                        "Math.isqrt" | "Math.factorial" | "Math.binomial" | "Math.powMod" => {
+                            return "%hi_result".to_string()
+                        }
+                        "Math.isPrime" => return "i32".to_string(),
+                        "Math.primes" => return "%hi_ilist".to_string(),
                         _ => {}
                     }
                 }
@@ -1982,6 +2287,18 @@ impl<'a> Llvm<'a> {
                     .map(|r| self.expr_type_of(r))
                     .unwrap_or_else(|| "i64".to_string());
                 match (receiver_ty.as_str(), method.as_str()) {
+                    ("i64", "abs" | "sign" | "gcd" | "lcm" | "pow" | "clamp") => {
+                        "i64".to_string()
+                    }
+                    ("i64", "isEven" | "isOdd") => "i32".to_string(),
+                    ("double", "abs" | "floor" | "ceil" | "round" | "trunc") => {
+                        if method == "abs" {
+                            "double".to_string()
+                        } else {
+                            "i64".to_string()
+                        }
+                    }
+                    ("double", "sqrt") => "%hi_fresult".to_string(),
                     ("%hi_ilist", "iter" | "take" | "drop") => "%hi_ilist".to_string(),
                     ("%hi_ilist", "to") => "%hi_ilist".to_string(),
                     (_, "repeat") => "%hi_ilist".to_string(),
@@ -2014,6 +2331,50 @@ impl<'a> Llvm<'a> {
                     ("%hi_regex*", "replace") => "i8*".to_string(),
                     _ => "i64".to_string(),
                 }
+            }
+            NodeKind::Index => {
+                let base = node.children.first().map(|c| self.expr_type_of(c));
+                match base.as_deref() {
+                    Some("%hi_slist") => "i8*".to_string(),
+                    Some("%hi_ilist") => "i64".to_string(),
+                    Some("%hi_rlist") => {
+                        let name = node
+                            .children
+                            .first()
+                            .and_then(|c| c.text.clone())
+                            .unwrap_or_default();
+                        self.record_lists
+                            .get(&name)
+                            .map(|record| format!("%{record}*"))
+                            .unwrap_or_else(|| "i64".to_string())
+                    }
+                    _ => "i64".to_string(),
+                }
+            }
+            NodeKind::Member => {
+                if let Some(path) = crate::parser::member_path(node) {
+                    if crate::eval::math_constant(&path).is_some() {
+                        return "double".to_string();
+                    }
+                }
+                let label = node.text.clone().unwrap_or_default();
+                let field = label.trim_start_matches("?.").trim_start_matches('.');
+                if field == "length" {
+                    return "i64".to_string();
+                }
+                let base_ty = node
+                    .children
+                    .first()
+                    .map(|inner| self.expr_type_of(inner))
+                    .unwrap_or_default();
+                if let Some(record) = base_ty.strip_suffix('*') {
+                    if let Some(fields) = self.records.get(record) {
+                        if let Some((_, ty)) = fields.iter().find(|(f, _)| f == field) {
+                            return ty.clone();
+                        }
+                    }
+                }
+                "i64".to_string()
             }
             _ => "i64".to_string(),
         }
@@ -2166,15 +2527,14 @@ impl<'a> Llvm<'a> {
 
     fn emit_fn(&mut self, node: &Node) -> Result<(), String> {
         let name = self.definition_name(node);
-        let params: Vec<(String, String)> = node
-            .children
-            .iter()
-            .filter(|c| c.kind == NodeKind::Param)
-            .map(|p| (p.text.clone().unwrap_or_default(), self.param_ty(p)))
-            .collect();
+        self.reset_var_types();
+        let mut params: Vec<(String, String)> = Vec::new();
+        for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
+            let param_name = param.text.clone().unwrap_or_default();
+            let ty = self.param_ty(param);
+            params.push((param_name, ty));
+        }
         let ret = self.return_ty(node);
-        self.slots.clear();
-        self.str_vars.clear();
         self.entry_allocas.clear();
         self.ret_ty = ret.clone();
         self.indent = 1;
@@ -2192,16 +2552,9 @@ impl<'a> Llvm<'a> {
         head.push_str("entry:\n");
 
         for (param, ty) in &params {
-            let slot = format!("%{param}.slot");
-            let _ = writeln!(head, "  {slot} = alloca {ty}");
-            let _ = writeln!(head, "  store {ty} %{param}.arg, {ty}* {slot}");
-            self.slots.insert(param.clone(), slot);
-            if ty == "i8*" {
-                self.str_vars.insert(param.clone());
-            } else if ty == "double" {
-                self.float_vars.insert(param.clone());
-            }
+            self.bind_param(&mut head, param, ty);
         }
+        self.register_rlist_params(node);
 
         let saved = std::mem::take(&mut self.buf);
         if let Some(body) = crate::eval::body_for(node) {
@@ -2230,52 +2583,275 @@ impl<'a> Llvm<'a> {
         }
     }
 
-    fn param_ty(&self, node: &Node) -> String {
-        let annotation = node
-            .children
+    fn type_node_of(node: &Node) -> Option<&Node> {
+        node.children
             .iter()
-            .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
-        let name = annotation.and_then(|a| a.text.clone());
-        if let Some(name) = &name {
-            if name.starts_with("Result") {
-                return "%hi_result".to_string();
-            }
-            if self.union_types.contains(name) {
-                return "i64".to_string();
+            .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
+    }
+
+    fn return_type_node_of(node: &Node) -> Option<&Node> {
+        node.children
+            .iter()
+            .rev()
+            .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
+    }
+
+    /// 类型注解 → LLVM 值类型（返回位置）。
+    /// record / class 按值返回，因此这里是 %User / %hi_cls_X，不带指针。
+    fn llvm_value_type_of_annotation(&self, annotation: &Node) -> String {
+        // T? 在原生后端就按 T 表示（null 本身两边都还不支持）
+        if annotation.kind == NodeKind::TypeNullable {
+            if let Some(inner) = annotation.children.iter().find(|c| c.kind == NodeKind::Type) {
+                return self.llvm_value_type_of_annotation(inner);
             }
         }
-        match name.as_deref() {
-            Some("Integer") | Some("int") => "i64".to_string(),
-            Some("Number") | Some("number") | Some("Decimal") | Some("decimal") => {
-                "double".to_string()
+        let name = annotation
+            .text
+            .clone()
+            .unwrap_or_default()
+            .trim_end_matches('?')
+            .to_string();
+        if name == "List" {
+            let Some(element) = annotation.children.first() else {
+                return "%hi_ilist".to_string();
+            };
+            let element_name = element.text.clone().unwrap_or_default();
+            if self.records.contains_key(&element_name) {
+                return "%hi_rlist".to_string();
             }
-            Some("Boolean") | Some("bool") => "i32".to_string(),
-            _ => "i8*".to_string(),
+            let element_ty = self.llvm_value_type_of_annotation(element);
+            return if element_ty == "i8*" {
+                "%hi_slist".to_string()
+            } else {
+                "%hi_ilist".to_string()
+            };
+        }
+        if name == "Map" {
+            return "%hi_map".to_string();
+        }
+        if self.records.contains_key(&name) {
+            return format!("%{name}");
+        }
+        if self.classes.contains_key(&name) {
+            return format!("%hi_cls_{name}");
+        }
+        llvm_type_of(&name).to_string()
+    }
+
+    /// 类型注解 → LLVM 形参类型。record / class 以指针传递（避免整体拷贝）。
+    fn llvm_param_type_of_annotation(&self, annotation: &Node) -> String {
+        if annotation.kind == NodeKind::TypeNullable {
+            if let Some(inner) = annotation.children.iter().find(|c| c.kind == NodeKind::Type) {
+                return self.llvm_param_type_of_annotation(inner);
+            }
+        }
+        let name = annotation
+            .text
+            .clone()
+            .unwrap_or_default()
+            .trim_end_matches('?')
+            .to_string();
+        if self.records.contains_key(&name) {
+            return format!("%{name}*");
+        }
+        if self.classes.contains_key(&name) {
+            return format!("%hi_cls_{name}*");
+        }
+        self.llvm_value_type_of_annotation(annotation)
+    }
+
+    /// `List<Record>` 注解的元素记录名。
+    fn record_element_of_annotation(&self, annotation: &Node) -> Option<String> {
+        if annotation.kind == NodeKind::TypeNullable {
+            return annotation
+                .children
+                .first()
+                .and_then(|inner| self.record_element_of_annotation(inner));
+        }
+        if annotation.text.as_deref() != Some("List") {
+            return None;
+        }
+        let element = annotation.children.first()?;
+        let name = element.text.clone()?;
+        if self.records.contains_key(&name) {
+            Some(name)
+        } else {
+            None
         }
     }
 
+    /// 表达式本身是记录列表时，返回元素记录名。
+    fn record_element_of_expr(&self, node: &Node) -> Option<String> {
+        if node.kind != NodeKind::List || node.children.is_empty() {
+            return None;
+        }
+        let first = node.children.first()?;
+        let name = if first.kind == NodeKind::Call {
+            first.children.first().and_then(|c| c.text.clone())
+        } else if first.kind == NodeKind::Name {
+            first.text.clone()
+        } else {
+            None
+        }?;
+        if self.records.contains_key(&name) {
+            Some(name)
+        } else {
+            None
+        }
+    }
+
+    /// List<Record> 形参：登记元素记录名，函数体里的 users[0].name 才解析得出来。
+    fn register_rlist_params(&mut self, node: &Node) {
+        for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
+            if self.param_ty(param) != "%hi_rlist" {
+                continue;
+            }
+            if let Some(record) = Self::type_node_of(param)
+                .and_then(|annotation| self.record_element_of_annotation(annotation))
+            {
+                let name = param.text.clone().unwrap_or_default();
+                self.record_lists.insert(name, record);
+            }
+        }
+    }
+
+    /// 静态门面的根名。这些名字在函数体里不是变量（例如 Fs.list(...)），
+    /// 不能当成 i64 实例方法分派，否则会把门面名当变量求值。
+    fn is_static_facade_root(name: &str) -> bool {
+        matches!(
+            name,
+            "Integer"
+                | "Math"
+                | "Fs"
+                | "Process"
+                | "Log"
+                | "Time"
+                | "Regex"
+                | "Json"
+                | "Duration"
+                | "DateTime"
+                | "Iter"
+                | "Map"
+                | "String"
+                | "Text"
+        )
+    }
+
+    /// 清空上一轮函数体留下的变量类型记录。
+    fn reset_var_types(&mut self) {
+        self.slots.clear();
+        self.str_vars.clear();
+        self.float_vars.clear();
+        self.lists.clear();
+        self.str_lists.clear();
+        self.maps.clear();
+        self.cells.clear();
+        self.record_vars.clear();
+        self.record_lists.clear();
+        self.class_vars.clear();
+        self.datetime_vars.clear();
+        self.duration_vars.clear();
+        self.dt_result_vars.clear();
+        self.regex_vars.clear();
+        self.json_vars.clear();
+        self.regex_result_vars.clear();
+        self.json_result_vars.clear();
+    }
+
+    /// 绑定一个形参：record / class 以指针传入，直接把实参寄存器当作栈槽；
+    /// 其余类型在入口块 alloca + store。
+    fn bind_param(&mut self, head: &mut String, name: &str, ty: &str) {
+        if let Some(record) = ty.strip_suffix('*') {
+            if let Some(record) = record.strip_prefix('%') {
+                if self.records.contains_key(record) {
+                    self.slots.insert(name.to_string(), format!("%{name}.arg"));
+                    self.record_vars.insert(name.to_string(), record.to_string());
+                    return;
+                }
+            }
+        }
+        if let Some(class) = ty.strip_prefix("%hi_cls_").and_then(|c| c.strip_suffix('*')) {
+            self.slots.insert(name.to_string(), format!("%{name}.arg"));
+            self.class_vars.insert(name.to_string(), class.to_string());
+            return;
+        }
+        let slot = format!("%{name}.slot");
+        let _ = writeln!(head, "  {slot} = alloca {ty}");
+        let _ = writeln!(head, "  store {ty} %{name}.arg, {ty}* {slot}");
+        self.slots.insert(name.to_string(), slot);
+        match ty {
+            "i8*" => {
+                self.str_vars.insert(name.to_string());
+            }
+            "double" => {
+                self.float_vars.insert(name.to_string());
+            }
+            "%hi_ilist" => {
+                self.lists.insert(name.to_string());
+            }
+            "%hi_slist" => {
+                self.str_lists.insert(name.to_string());
+            }
+            "%hi_map" => {
+                self.maps.insert(name.to_string());
+            }
+            "%hi_cell*" => {
+                self.cells.insert(name.to_string());
+            }
+            "%hi_datetime" => {
+                self.datetime_vars.insert(name.to_string());
+            }
+            "%hi_duration" => {
+                self.duration_vars.insert(name.to_string());
+            }
+            "%hi_dt_result" => {
+                self.dt_result_vars.insert(name.to_string());
+            }
+            "%hi_regex*" => {
+                self.regex_vars.insert(name.to_string());
+            }
+            "%hi_json*" => {
+                self.json_vars.insert(name.to_string());
+            }
+            "%hi_regex_result" => {
+                self.regex_result_vars.insert(name.to_string());
+            }
+            "%hi_json_result" => {
+                self.json_result_vars.insert(name.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    fn param_ty(&self, node: &Node) -> String {
+        let Some(annotation) = Self::type_node_of(node) else {
+            return "i8*".to_string();
+        };
+        let name = annotation.text.clone().unwrap_or_default();
+        if name.starts_with("Result") {
+            return "%hi_result".to_string();
+        }
+        if self.union_types.contains(&name) {
+            return "i64".to_string();
+        }
+        self.llvm_param_type_of_annotation(annotation)
+    }
+
     fn return_ty(&self, node: &Node) -> String {
-        let annotation = node
-            .children
-            .iter()
-            .rev()
-            .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
-        let name = annotation.and_then(|a| a.text.clone());
-        if let Some(name) = &name {
-            if name.starts_with("Result") {
-                return "%hi_result".to_string();
-            }
-            if self.union_types.contains(name) {
-                return "i64".to_string();
-            }
+        let Some(annotation) = Self::return_type_node_of(node) else {
+            return "i8*".to_string();
+        };
+        let name = annotation.text.clone().unwrap_or_default();
+        if name.starts_with("Result") {
+            return "%hi_result".to_string();
         }
-        match name.as_deref() {
-            Some("Integer") | Some("int") => "i64".to_string(),
-            Some("Number") | Some("number") => "double".to_string(),
-            Some("Boolean") | Some("bool") => "i32".to_string(),
-            Some("None") => "void".to_string(),
-            _ => "i8*".to_string(),
+        if name == "None" {
+            return "void".to_string();
         }
+        if self.union_types.contains(&name) {
+            return "i64".to_string();
+        }
+        self.llvm_value_type_of_annotation(annotation)
     }
 
     fn emit_body(&mut self, body: &Node, ret: &str) -> Result<(), String> {
@@ -2567,6 +3143,50 @@ impl<'a> Llvm<'a> {
             self.class_vars.insert(name.clone(), class_name);
             return Ok(());
         }
+        if ty == "%hi_rlist" {
+            let record = self
+                .record_element_of_expr(value_node)
+                .or_else(|| {
+                    // 由返回 List<Record> 的函数初始化时，元素记录来自函数签名
+                    if value_node.kind != NodeKind::Call {
+                        return None;
+                    }
+                    let callee = value_node.children.first()?.text.clone()?;
+                    let target = self
+                        .call_target(&callee, value_node)
+                        .ok()
+                        .unwrap_or(callee);
+                    self.fn_rlist_returns.get(&target).cloned()
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "LLVM 后端无法确定 {name} 的元素记录类型（记录列表需要列表字面量初始化）"
+                    )
+                })?;
+            let slot = format!("%{name}.slot");
+            self.line(format!("{slot} = alloca %hi_rlist"));
+            self.line(format!("store %hi_rlist {value}, %hi_rlist* {slot}"));
+            self.slots.insert(name.clone(), slot);
+            self.record_lists.insert(name, record);
+            return Ok(());
+        }
+        if let Some(record) = ty
+            .strip_prefix('%')
+            .and_then(|rest| rest.strip_suffix('*'))
+            .map(|rest| rest.to_string())
+        {
+            // 记录列表元素（users[0]）是记录指针，落成一个记录值
+            if self.records.contains_key(&record) {
+                let slot = format!("%{name}.slot");
+                self.line(format!("{slot} = alloca %{record}"));
+                let loaded = self.fresh();
+                self.line(format!("{loaded} = load %{record}, %{record}* {value}"));
+                self.line(format!("store %{record} {loaded}, %{record}* {slot}"));
+                self.slots.insert(name.clone(), slot);
+                self.record_vars.insert(name, record);
+                return Ok(());
+            }
+        }
         if ty == "%hi_cell*" {
             let slot = format!("%{name}.slot");
             self.line(format!("{slot} = alloca %hi_cell*"));
@@ -2599,12 +3219,15 @@ impl<'a> Llvm<'a> {
             self.lists.insert(name);
             return Ok(());
         }
-        if self.records.contains_key(&ty) {
+        let bare_record = ty.trim_start_matches('%').to_string();
+        if self.records.contains_key(&bare_record) {
             let slot = format!("%{name}.slot");
-            self.line(format!("{slot} = alloca %{ty}"));
-            self.line(format!("store %{ty} {value}, %{ty}* {slot}"));
+            self.line(format!("{slot} = alloca %{bare_record}"));
+            self.line(format!(
+                "store %{bare_record} {value}, %{bare_record}* {slot}"
+            ));
             self.slots.insert(name.clone(), slot);
-            self.record_vars.insert(name, ty);
+            self.record_vars.insert(name, bare_record);
             return Ok(());
         }
         if matches!(
@@ -2774,6 +3397,7 @@ impl<'a> Llvm<'a> {
             match &arm.test {
                 Some(expected) => {
                     let compare_val = if ty == "%hi_result"
+                        || ty == "%hi_fresult"
                         || ty == "%hi_str_result"
                         || ty == "%hi_slist_result"
                         || ty == "%hi_dt_result"
@@ -2830,7 +3454,16 @@ impl<'a> Llvm<'a> {
                 self.line(format!(
                     "{pointer} = getelementptr {ty}, {ty}* {subject_slot}, i32 0, i32 {field}"
                 ));
-                if kind == "Ok" && ty == "%hi_str_result" {
+                if kind == "Ok" && ty == "%hi_fresult" {
+                    let slot = format!("%{variable}.value.{}", self.counter);
+                    self.counter += 1;
+                    self.line(format!("{slot} = alloca double"));
+                    let loaded = self.fresh();
+                    self.line(format!("{loaded} = load double, double* {pointer}"));
+                    self.line(format!("store double {loaded}, double* {slot}"));
+                    self.slots.insert(variable.clone(), slot);
+                    self.float_vars.insert(variable);
+                } else if kind == "Ok" && ty == "%hi_str_result" {
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
                     self.line(format!("{slot} = alloca i8*"));
@@ -3154,6 +3787,16 @@ impl<'a> Llvm<'a> {
                 if let Some(record) = self.record_vars.get(&name).cloned() {
                     return Ok((slot, format!("%{record}*")));
                 }
+                // 类实例同样按指针传递（方法调用的接收者就是这个指针）
+                if let Some(class) = self.class_vars.get(&name).cloned() {
+                    return Ok((slot, format!("%hi_cls_{class}*")));
+                }
+                if self.record_lists.contains_key(&name) {
+                    let list_ty = "%hi_rlist";
+                    let loaded = self.fresh();
+                    self.line(format!("{loaded} = load {list_ty}, {list_ty}* {slot}"));
+                    return Ok((loaded, list_ty.to_string()));
+                }
                 let ty = if self.datetime_vars.contains(&name) {
                     "%hi_datetime"
                 } else if self.duration_vars.contains(&name) {
@@ -3196,6 +3839,37 @@ impl<'a> Llvm<'a> {
                     .first()
                     .ok_or_else(|| "下标缺少目标".to_string())?;
                 let base_name = base.text.clone().unwrap_or_default();
+                if let Some(record) = self.record_lists.get(&base_name).cloned() {
+                    let slot = self
+                        .slots
+                        .get(&base_name)
+                        .cloned()
+                        .ok_or_else(|| format!("LLVM 后端未知变量 {base_name}"))?;
+                    let index = match node.children.get(1) {
+                        Some(index_node) => {
+                            let (value, ty) = self.emit_expr(index_node)?;
+                            if ty != "i64" {
+                                self.widen(&value, &ty, "i64")?
+                            } else {
+                                value
+                            }
+                        }
+                        None => return Err("下标缺少索引".to_string()),
+                    };
+                    let items_ptr = self.fresh();
+                    self.line(format!(
+                        "{items_ptr} = getelementptr %hi_rlist, %hi_rlist* {slot}, i32 0, i32 1"
+                    ));
+                    let items = self.fresh();
+                    self.line(format!("{items} = load i8**, i8*** {items_ptr}"));
+                    let element_ptr = self.fresh();
+                    self.line(format!(
+                        "{element_ptr} = getelementptr i8*, i8** {items}, i64 {index}"
+                    ));
+                    let raw = self.fresh();
+                    self.line(format!("{raw} = load i8*, i8** {element_ptr}"));
+                    return Ok((raw, format!("%{record}*")));
+                }
                 let slot = self
                     .slots
                     .get(&base_name)
@@ -3322,6 +3996,43 @@ impl<'a> Llvm<'a> {
                     "{complete} = insertvalue %hi_map {with_keys}, i64* {val_ptr}, 2"
                 ));
                 return Ok((complete, "%hi_map".to_string()));
+            }
+            NodeKind::List
+                if self.record_element_of_expr(node).is_some() =>
+            {
+                // 记录列表：每个元素复制到堆上，列表里存指针
+                let record = self.record_element_of_expr(node).unwrap();
+                let count = node.children.len();
+                let size_ptr = self.fresh();
+                self.line(format!(
+                    "{size_ptr} = getelementptr %{record}, %{record}* null, i32 1"
+                ));
+                let size = self.fresh();
+                self.line(format!("{size} = ptrtoint %{record}* {size_ptr} to i64"));
+                let bytes = self.fresh();
+                self.line(format!("{bytes} = mul i64 {count}, 8"));
+                let items = self.fresh();
+                self.line(format!("{items} = call i8* @malloc(i64 {bytes})"));
+                for (index, child) in node.children.iter().enumerate() {
+                    let (value, _) = self.emit_expr(child)?;
+                    let slot = self.fresh();
+                    self.line(format!("{slot} = call i8* @malloc(i64 {size})"));
+                    self.line(format!("store %{record} {value}, %{record}* {slot}"));
+                    let element_ptr = self.fresh();
+                    self.line(format!(
+                        "{element_ptr} = getelementptr i8*, i8** {items}, i64 {index}"
+                    ));
+                    self.line(format!("store i8* {slot}, i8** {element_ptr}"));
+                }
+                let with_len = self.fresh();
+                self.line(format!(
+                    "{with_len} = insertvalue %hi_rlist undef, i64 {count}, 0"
+                ));
+                let complete = self.fresh();
+                self.line(format!(
+                    "{complete} = insertvalue %hi_rlist {with_len}, i8** {items}, 1"
+                ));
+                return Ok((complete, "%hi_rlist".to_string()));
             }
             NodeKind::List
                 if !node.children.is_empty()
@@ -3475,6 +4186,16 @@ impl<'a> Llvm<'a> {
     }
 
     fn emit_member(&mut self, node: &Node) -> Result<(String, String), String> {
+        // 两级常量命名空间：Math.Constants.Pi / Math.Constants.E
+        if let Some(path) = crate::parser::member_path(node) {
+            if path == "Math.Constants" {
+                return Err("Math.Constants 是只读命名空间，不能单独取值".into());
+            }
+            if let Some(value) = crate::eval::math_constant(&path) {
+                // 十六进制浮点字面量：逐位精确，避免十进制解析的舍入差异
+                return Ok((format!("0x{:016X}", value.to_bits()), "double".to_string()));
+            }
+        }
         let label = node.text.clone().unwrap_or_default();
         let field = label.trim_start_matches("?.").trim_start_matches('.');
         let inner = node
@@ -3517,6 +4238,20 @@ impl<'a> Llvm<'a> {
                 self.line(format!("{value} = load i64, i64* {pointer}"));
                 return Ok((value, "i64".to_string()));
             }
+            if self.record_lists.contains_key(&base) {
+                let slot = self
+                    .slots
+                    .get(&base)
+                    .cloned()
+                    .ok_or_else(|| format!("LLVM 后端未知变量 {base}"))?;
+                let pointer = self.fresh();
+                self.line(format!(
+                    "{pointer} = getelementptr %hi_rlist, %hi_rlist* {slot}, i32 0, i32 0"
+                ));
+                let value = self.fresh();
+                self.line(format!("{value} = load i64, i64* {pointer}"));
+                return Ok((value, "i64".to_string()));
+            }
             if self.str_lists.contains(&base) {
                 let slot = self
                     .slots
@@ -3546,11 +4281,25 @@ impl<'a> Llvm<'a> {
                 return Ok((value, "i64".to_string()));
             }
         }
-        if inner.kind != NodeKind::Name {
-            return Err("LLVM 后端只支持对变量取字段".to_string());
+        // 记录字段：接收者可以是记录变量，也可以是记录列表元素（users[0]）
+        let record = if let Some(name) = inner.text.clone() {
+            self.record_vars.get(&name).cloned()
+        } else {
+            None
         }
-        let base = inner.text.clone().unwrap_or_default();
-        let Some(record) = self.record_vars.get(&base).cloned() else {
+        .or_else(|| {
+            if inner.kind == NodeKind::Index {
+                inner
+                    .children
+                    .first()
+                    .and_then(|c| c.text.clone())
+                    .and_then(|base| self.record_lists.get(&base).cloned())
+            } else {
+                None
+            }
+        });
+        let Some(record) = record else {
+            let base = inner.text.clone().unwrap_or_default();
             return Err(format!("LLVM 后端无法确定 {base} 的记录类型"));
         };
         let Some(fields) = self.records.get(&record).cloned() else {
@@ -3559,12 +4308,19 @@ impl<'a> Llvm<'a> {
         let Some(index) = fields.iter().position(|(f, _)| *f == field) else {
             return Err(format!("{record} 没有字段 {field}"));
         };
-        let Some(slot) = self.slots.get(&base).cloned() else {
-            return Err(format!("LLVM 后端未知变量 {base}"));
+        let base_ptr = if inner.kind == NodeKind::Name {
+            let base = inner.text.clone().unwrap_or_default();
+            self.slots
+                .get(&base)
+                .cloned()
+                .ok_or_else(|| format!("LLVM 后端未知变量 {base}"))?
+        } else {
+            let (value, _) = self.emit_expr(inner)?;
+            value
         };
         let pointer = self.fresh();
         self.line(format!(
-            "{pointer} = getelementptr %{record}, %{record}* {slot}, i32 0, i32 {index}"
+            "{pointer} = getelementptr %{record}, %{record}* {base_ptr}, i32 0, i32 {index}"
         ));
         let ty = fields[index].1.clone();
         let value = self.fresh();
@@ -3972,9 +4728,30 @@ impl<'a> Llvm<'a> {
         out
     }
 
+    /// 把实参求值并提升到目标数值类型（i64 / double）。
+    fn emit_numeric_arg(&mut self, expr: &Node, want: &str) -> Result<String, String> {
+        let (value, ty) = self.emit_expr(expr)?;
+        if ty == want {
+            Ok(value)
+        } else {
+            self.widen(&value, &ty, want)
+        }
+    }
+
     fn widen(&mut self, value: &str, from: &str, to: &str) -> Result<String, String> {
         if from == to {
             return Ok(value.to_string());
+        }
+        // 记录 / 类值 ↔ 指针：形参按指针传，返回值按值传
+        if to.ends_with('*') && from == to.trim_end_matches('*') {
+            let slot = self.entry_alloca(to.trim_end_matches('*'));
+            self.line(format!("store {from} {value}, {from}* {slot}"));
+            return Ok(slot);
+        }
+        if from.ends_with('*') && to == from.trim_end_matches('*') {
+            let out = self.fresh();
+            self.line(format!("{out} = load {to}, {to}* {value}"));
+            return Ok(out);
         }
         let out = self.fresh();
         match (from, to) {
@@ -4180,6 +4957,139 @@ impl<'a> Llvm<'a> {
                         }
                         other => Err(format!("LLVM 后端不支持的 Cell 方法 {other}")),
                     };
+                }
+            }
+        }
+        // 标量实例方法：与 Math.* 静态形式共用运行时函数，语义不分叉。
+        if callee.kind == NodeKind::Member {
+            if let Some(receiver) = callee.children.first() {
+                let method = callee
+                    .text
+                    .clone()
+                    .unwrap_or_default()
+                    .trim_start_matches("?.")
+                    .trim_start_matches('.')
+                    .to_string();
+                let receiver_ty = self.expr_type_of(receiver);
+                let receiver_base = receiver.text.clone().unwrap_or_default();
+                let is_static_facade = receiver.kind == NodeKind::Name
+                    && (crate::stdlib_members::members_of(&receiver_base).is_some()
+                        || Self::is_static_facade_root(&receiver_base));
+                let scalar_method = receiver_ty == "i64"
+                    && matches!(
+                        method.as_str(),
+                        "abs" | "sign" | "gcd" | "lcm" | "pow" | "clamp" | "isEven" | "isOdd"
+                    )
+                    || receiver_ty == "double"
+                        && matches!(
+                            method.as_str(),
+                            "abs" | "floor" | "ceil" | "round" | "trunc" | "sqrt"
+                        );
+                if !is_static_facade && scalar_method {
+                    let params: Vec<&Node> = node
+                        .children
+                        .iter()
+                        .skip(1)
+                        .filter(|c| c.kind == NodeKind::Param)
+                        .filter_map(|p| p.children.first())
+                        .collect();
+                    let line = self.token_line(node.start);
+                    let (value, _) = self.emit_expr(receiver)?;
+                    if receiver_ty == "i64" {
+                        match method.as_str() {
+                            "abs" => {
+                                let out = self.fresh();
+                                self.line(format!(
+                                    "{out} = call i64 @hi_math_abs_int(i64 {value})"
+                                ));
+                                return Ok((out, "i64".to_string()));
+                            }
+                            "sign" => {
+                                let out = self.fresh();
+                                self.line(format!(
+                                    "{out} = call i64 @hi_math_sign_int(i64 {value})"
+                                ));
+                                return Ok((out, "i64".to_string()));
+                            }
+                            "gcd" | "lcm" | "pow" | "clamp" => {
+                                let second = match params.get(1) {
+                                    Some(expr) => Some(self.emit_numeric_arg(expr, "i64")?),
+                                    None => None,
+                                };
+                                let first = match params.first() {
+                                    Some(expr) => self.emit_numeric_arg(expr, "i64")?,
+                                    None => "0".to_string(),
+                                };
+                                let out = self.fresh();
+                                match method.as_str() {
+                                    "gcd" => self.line(format!(
+                                        "{out} = call i64 @hi_math_gcd(i64 {value}, i64 {first})"
+                                    )),
+                                    "lcm" => self.line(format!(
+                                        "{out} = call i64 @hi_math_lcm(i64 {value}, i64 {first}, i64 {line})"
+                                    )),
+                                    "pow" => self.line(format!(
+                                        "{out} = call i64 @hi_math_pow_int(i64 {value}, i64 {first}, i64 {line})"
+                                    )),
+                                    _ => self.line(format!(
+                                        "{out} = call i64 @hi_math_clamp_int(i64 {value}, i64 {first}, i64 {}, i64 {line})",
+                                        second.unwrap_or_else(|| "0".to_string())
+                                    )),
+                                }
+                                return Ok((out, "i64".to_string()));
+                            }
+                            "isEven" | "isOdd" => {
+                                let rest = self.fresh();
+                                self.line(format!("{rest} = srem i64 {value}, 2"));
+                                let compare = if method == "isEven" {
+                                    "icmp eq"
+                                } else {
+                                    "icmp ne"
+                                };
+                                let flag = self.fresh();
+                                self.line(format!("{flag} = {compare} i64 {rest}, 0"));
+                                let out = self.fresh();
+                                self.line(format!("{out} = zext i1 {flag} to i32"));
+                                return Ok((out, "i32".to_string()));
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        match method.as_str() {
+                            "abs" => {
+                                let out = self.fresh();
+                                self.line(format!(
+                                    "{out} = call double @hi_math_abs_float(double {value})"
+                                ));
+                                return Ok((out, "double".to_string()));
+                            }
+                            "floor" | "ceil" | "round" | "trunc" => {
+                                let runtime = match method.as_str() {
+                                    "floor" => "hi_math_floor_float",
+                                    "ceil" => "hi_math_ceil_float",
+                                    "round" => "hi_math_round_float",
+                                    _ => "hi_math_trunc_float",
+                                };
+                                let out = self.fresh();
+                                self.line(format!(
+                                    "{out} = call i64 @{runtime}(double {value})"
+                                ));
+                                return Ok((out, "i64".to_string()));
+                            }
+                            "sqrt" => {
+                                let (flag, _unused, error) = self.alloc_three();
+                                let slot = self.fresh();
+                                self.line(format!("{slot} = alloca double"));
+                                self.line(format!("store double 0.0, double* {slot}"));
+                                self.line(format!(
+                                    "call void @hi_math_sqrt_ptr(double {value}, i32* {flag}, double* {slot}, i8** {error})"
+                                ));
+                                let complete = self.build_float_result(&flag, &slot, &error);
+                                return Ok((complete, "%hi_fresult".to_string()));
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
         }
@@ -5105,7 +6015,7 @@ impl<'a> Llvm<'a> {
                 ));
                 current = next;
             }
-            return Ok((current, name.clone()));
+            return Ok((current, format!("%{name}")));
         }
         if name == "print" || name == "write" {
             // 含插值的字符串：拆成字面段与表达式段逐段输出
@@ -5262,6 +6172,31 @@ impl<'a> Llvm<'a> {
                     self.line(format!("{error} = load i8*, i8** {error_ptr}"));
                     self.line(format!(
                         "call void @hi_print_json_result_fields(i32 {flag}, %hi_json* {handle}, i8* {error})"
+                    ));
+                    continue;
+                }
+                if ty == "%hi_fresult" {
+                    let slot = self.fresh();
+                    self.line(format!("{slot} = alloca %hi_fresult"));
+                    self.line(format!("store %hi_fresult {value}, %hi_fresult* {slot}"));
+                    let mut parts = Vec::new();
+                    for index in 0..3 {
+                        let pointer = self.fresh();
+                        self.line(format!(
+                            "{pointer} = getelementptr %hi_fresult, %hi_fresult* {slot}, i32 0, i32 {index}"
+                        ));
+                        let field_ty = match index {
+                            0 => "i32",
+                            1 => "double",
+                            _ => "i8*",
+                        };
+                        let loaded = self.fresh();
+                        self.line(format!("{loaded} = load {field_ty}, {field_ty}* {pointer}"));
+                        parts.push(format!("{field_ty} {loaded}"));
+                    }
+                    self.line(format!(
+                        "call void @hi_print_fresult_fields({}, {}, {})",
+                        parts[0], parts[1], parts[2]
                     ));
                     continue;
                 }
@@ -5468,6 +6403,11 @@ impl<'a> Llvm<'a> {
                         "call void @hi_print_ilist_fields(i64 {len_value}, i64* {items})"
                     ));
                     continue;
+                }
+                if ty == "%hi_rlist" {
+                    return Err(
+                        "LLVM 后端暂不支持直接打印记录列表（请索引后取字段）".to_string()
+                    );
                 }
                 let bare = ty.trim_start_matches('%').trim_end_matches('*').to_string();
                 if let Some(fields) = self.records.get(&bare).cloned() {
@@ -5874,5 +6814,60 @@ mod overload_tests {
         let ir = compile("fn f(x: Integer) -> Integer => x\nprint(f(1))\n").unwrap();
         assert!(ir.contains("@f(i64 %x.arg)"), "{ir}");
         assert!(!ir.contains("@f__1_Integer"), "{ir}");
+    }
+}
+
+#[cfg(test)]
+mod record_param_tests {
+    use super::*;
+
+    /// 用户给的复现程序：record 作参数，函数体读字段。
+    const RECORD_PARAM: &str = "record User {\n    name: Text\n    age: Integer\n}\nfn hi(u: User) -> Text => u.name\nlet u = User(name: \"ada\", age: 36)\nprint(hi(u))\n";
+
+    const RECORD_RETURN: &str = "record User {\n    name: Text\n    age: Integer\n}\nfn make(n: Text) -> User => User(name: n, age: 7)\nlet u = make(\"bob\")\nprint(u.name)\nprint(u.age)\n";
+
+    const CLASS_PARAM: &str = "class Box(let n: Integer) {\n    fn get() -> Integer => n\n}\nfn bump(b: Box) -> Integer => b.get() + 1\nlet b = Box(n: 4)\nprint(bump(b))\n";
+
+    const LIST_USER: &str = "record User {\n    name: Text\n}\nlet users = [User(name: \"a\"), User(name: \"b\")]\nprint(users[0].name)\n";
+
+    const FIELD_LET: &str = "record User {\n    name: Text\n    age: Integer\n}\nlet u = User(name: \"ada\", age: 36)\nlet f = u.name\nprint(f)\n";
+
+    #[test]
+    fn record_parameter_is_record_pointer() {
+        let ir = compile(RECORD_PARAM).unwrap();
+        assert!(ir.contains("define i8* @hi(%User* %u.arg) {"), "{ir}");
+        assert!(!ir.contains("@hi(i8* %u.arg)"), "{ir}");
+        // 字段读取：从 %User* 上取第 0 个字段（name: i8*）
+        assert!(ir.contains("getelementptr %User, %User* %u.arg, i32 0, i32 0"), "{ir}");
+    }
+
+    #[test]
+    fn record_return_is_record_value() {
+        let ir = compile(RECORD_RETURN).unwrap();
+        assert!(ir.contains("define %User @make(i8* %n.arg) {"), "{ir}");
+        assert!(ir.contains("%u.slot = alloca %User"), "{ir}");
+    }
+
+    #[test]
+    fn class_parameter_is_class_pointer() {
+        let ir = compile(CLASS_PARAM).unwrap();
+        assert!(ir.contains("define i64 @bump(%hi_cls_Box* %b.arg) {"), "{ir}");
+        assert!(!ir.contains("@bump(i8* %b.arg)"), "{ir}");
+    }
+
+    #[test]
+    fn record_list_index_reads_field() {
+        let ir = compile(LIST_USER).unwrap();
+        assert!(ir.contains("%hi_rlist = type { i64, i8** }"), "{ir}");
+        assert!(ir.contains("%users.slot = alloca %hi_rlist"), "{ir}");
+        assert!(ir.contains("getelementptr i8*, i8**"), "{ir}");
+        assert!(ir.contains("getelementptr %User, %User*"), "{ir}");
+    }
+
+    #[test]
+    fn record_field_binding_uses_field_type() {
+        let ir = compile(FIELD_LET).unwrap();
+        assert!(ir.contains("%f.slot = alloca i8*"), "{ir}");
+        assert!(!ir.contains("%f.slot = alloca i64"), "{ir}");
     }
 }
