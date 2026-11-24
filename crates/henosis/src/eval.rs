@@ -2286,6 +2286,18 @@ fn node_span(node: &Node) -> usize {
 
 impl<'a> Interp<'a> {
     fn member_property(&mut self, node: &Node) -> R<Value> {
+        // 只读常量命名空间：Math.Constants.Pi / Math.Constants.E
+        if let Some(path) = crate::parser::member_path(node) {
+            if path == "Math.Constants" {
+                return Err(self.err(
+                    node.start,
+                    "Math.Constants 是只读命名空间，不能单独取值",
+                ));
+            }
+            if let Some(value) = math_constant(&path) {
+                return Ok(Value::Float(value));
+            }
+        }
         let receiver = match node.children.first() {
             Some(r) => self.eval(r)?,
             None => return Err(self.err(node.start, "成员访问缺少接收者")),
@@ -2418,6 +2430,12 @@ impl<'a> Interp<'a> {
                 _ => None,
             }
         };
+        let int = |v: &Value| -> Option<i128> {
+            match v {
+                Value::Int(i) => Some(*i),
+                _ => None,
+            }
+        };
         let text_arg = |v: &Value| -> String {
             match v {
                 Value::Str(s) => s.trim().to_string(),
@@ -2446,6 +2464,17 @@ impl<'a> Interp<'a> {
                 Value::Float(v) => Value::Float(v.abs()),
                 _ => return Err(self.err(start, "Math.abs 需要数值")),
             },
+            "Math.sign" => match &first {
+                Value::Int(v) => Value::Int(math_sign_int(*v)),
+                Value::Float(v) => Value::Int(if *v > 0.0 {
+                    1
+                } else if *v < 0.0 {
+                    -1
+                } else {
+                    0
+                }),
+                _ => return Err(self.err(start, "Math.sign 需要数值")),
+            },
             "Math.round" => match &first {
                 Value::Int(v) => Value::Int(*v),
                 Value::Float(v) => Value::Int(v.round() as i128),
@@ -2461,22 +2490,137 @@ impl<'a> Interp<'a> {
                 Value::Float(v) => Value::Int(v.ceil() as i128),
                 _ => return Err(self.err(start, "Math.ceil 需要数值")),
             },
+            "Math.trunc" => match &first {
+                Value::Int(v) => Value::Int(*v),
+                Value::Float(v) => Value::Int(v.trunc() as i128),
+                _ => return Err(self.err(start, "Math.trunc 需要数值")),
+            },
             "Math.max" | "Math.min" => {
+                // 只接受两个标量；聚合在 iter / list（见 math.md 边界）
+                if args.len() != 2 {
+                    return Err(self.err(start, "Math.max/min 需要两个数值"));
+                }
                 let want_max = name.ends_with("max");
-                let mut best: Option<(f64, Value)> = None;
-                for value in args {
-                    let Some(n) = number(value) else {
-                        return Err(self.err(start, "Math.max/min 需要数值"));
-                    };
-                    match &best {
-                        Some((bn, _)) if (!want_max && n >= *bn) || (want_max && n <= *bn) => {}
-                        _ => best = Some((n, value.clone())),
+                match (&args[0], &args[1]) {
+                    (Value::Int(a), Value::Int(b)) => Value::Int(
+                        if (want_max && a >= b) || (!want_max && a <= b) {
+                            *a
+                        } else {
+                            *b
+                        },
+                    ),
+                    _ => {
+                        let (Some(a), Some(b)) = (number(&args[0]), number(&args[1])) else {
+                            return Err(self.err(start, "Math.max/min 需要数值"));
+                        };
+                        Value::Float(if (want_max && a >= b) || (!want_max && a <= b) {
+                            a
+                        } else {
+                            b
+                        })
                     }
                 }
-                match best {
-                    Some((_, v)) => v,
-                    None => return Ok(None),
+            }
+            "Math.clamp" => {
+                let (Some(x), Some(lo), Some(hi)) = (
+                    args.first().and_then(&number),
+                    args.get(1).and_then(&number),
+                    args.get(2).and_then(&number),
+                ) else {
+                    return Err(self.err(start, "Math.clamp 需要三个数值"));
+                };
+                if lo > hi {
+                    return Err(self.err(start, "clamp 的下界不能大于上界"));
                 }
+                match (args.first(), args.get(1), args.get(2)) {
+                    (Some(Value::Int(x)), Some(Value::Int(lo)), Some(Value::Int(hi))) => {
+                        Value::Int((*x).clamp(*lo, *hi))
+                    }
+                    _ => Value::Float(x.clamp(lo, hi)),
+                }
+            }
+            "Math.sqrt" => {
+                let Some(x) = args.first().and_then(&number) else {
+                    return Err(self.err(start, "Math.sqrt 需要数值"));
+                };
+                if x < 0.0 {
+                    Value::Err(Box::new(Value::Str("Math.sqrt 的参数不能为负".into())))
+                } else {
+                    Value::Ok(Box::new(Value::Float(x.sqrt())))
+                }
+            }
+            "Math.isqrt" => {
+                let Some(n) = args.first().and_then(&int) else {
+                    return Err(self.err(start, "Math.isqrt 需要整数"));
+                };
+                if n < 0 {
+                    Value::Err(Box::new(Value::Str("Math.isqrt 的参数不能为负".into())))
+                } else {
+                    Value::Ok(Box::new(Value::Int(math_isqrt(n))))
+                }
+            }
+            "Math.gcd" | "Math.lcm" => {
+                let (Some(a), Some(b)) = (args.first().and_then(&int), args.get(1).and_then(&int))
+                else {
+                    return Err(self.err(start, "Math.gcd/lcm 需要两个整数"));
+                };
+                if name.ends_with("gcd") {
+                    Value::Int(math_gcd(a, b))
+                } else {
+                    match math_lcm(a, b) {
+                        Ok(value) => Value::Int(value),
+                        Err(error) => return Err(self.err(start, error)),
+                    }
+                }
+            }
+            "Math.factorial" => {
+                let Some(n) = args.first().and_then(&int) else {
+                    return Err(self.err(start, "Math.factorial 需要整数"));
+                };
+                match math_factorial(n) {
+                    Ok(value) => Value::Ok(Box::new(Value::Int(value))),
+                    Err(error) => Value::Err(Box::new(Value::Str(error))),
+                }
+            }
+            "Math.binomial" => {
+                let Some(n) = args.first().and_then(&int) else {
+                    return Err(self.err(start, "Math.binomial 需要整数"));
+                };
+                let k = args.get(1).and_then(&int).unwrap_or(0);
+                match math_binomial(n, k) {
+                    Ok(value) => Value::Ok(Box::new(Value::Int(value))),
+                    Err(error) => Value::Err(Box::new(Value::Str(error))),
+                }
+            }
+            "Math.powMod" => {
+                let (Some(base), Some(exp), Some(modulus)) = (
+                    args.first().and_then(&int),
+                    args.get(1).and_then(&int),
+                    args.get(2).and_then(&int),
+                ) else {
+                    return Err(self.err(start, "Math.powMod 需要三个整数"));
+                };
+                match math_pow_mod(base, exp, modulus) {
+                    Ok(value) => Value::Ok(Box::new(Value::Int(value))),
+                    Err(error) => Value::Err(Box::new(Value::Str(error))),
+                }
+            }
+            "Math.isPrime" => {
+                let Some(n) = args.first().and_then(&int) else {
+                    return Err(self.err(start, "Math.isPrime 需要整数"));
+                };
+                Value::Bool(math_is_prime(n))
+            }
+            "Math.primes" => {
+                let Some(limit) = args.first().and_then(&int) else {
+                    return Err(self.err(start, "Math.primes 需要整数"));
+                };
+                let items: Vec<Value> = math_primes_below(limit)
+                    .into_iter()
+                    .map(Value::Int)
+                    .collect();
+                self.iters.push(crate::iter::Iter::from_list(items));
+                Value::Iter(self.iters.len() - 1)
             }
             "Net.get" => {
                 let second = args.get(1).cloned().unwrap_or(Value::Unit);
@@ -3205,6 +3349,63 @@ impl<'a> Interp<'a> {
                 _ => Ok(None),
                 }
             }
+            Value::Int(value) => match name {
+                "abs" => Ok(Some(Value::Int(value.abs()))),
+                "sign" => Ok(Some(Value::Int(math_sign_int(*value)))),
+                "gcd" => {
+                    let Some(other) = arg_int(args, 0) else {
+                        return Err(bad(self, "gcd 需要整数实参"));
+                    };
+                    Ok(Some(Value::Int(math_gcd(*value, other))))
+                }
+                "lcm" => {
+                    let Some(other) = arg_int(args, 0) else {
+                        return Err(bad(self, "lcm 需要整数实参"));
+                    };
+                    match math_lcm(*value, other) {
+                        Ok(result) => Ok(Some(Value::Int(result))),
+                        Err(error) => Err(bad(self, &error)),
+                    }
+                }
+                "pow" => {
+                    let Some(exponent) = arg_int(args, 0) else {
+                        return Err(bad(self, "pow 需要整数实参"));
+                    };
+                    match math_int_pow(*value, exponent) {
+                        Ok(result) => Ok(Some(Value::Int(result))),
+                        Err(error) => Err(bad(self, &error)),
+                    }
+                }
+                "clamp" => {
+                    let (Some(lo), Some(hi)) = (arg_int(args, 0), arg_int(args, 1)) else {
+                        return Err(bad(self, "clamp 需要两个整数实参"));
+                    };
+                    if lo > hi {
+                        return Err(bad(self, "clamp 的下界不能大于上界"));
+                    }
+                    Ok(Some(Value::Int((*value).clamp(lo, hi))))
+                }
+                "isEven" => Ok(Some(Value::Bool(value % 2 == 0))),
+                "isOdd" => Ok(Some(Value::Bool(value % 2 != 0))),
+                _ => Ok(None),
+            },
+            Value::Float(value) => match name {
+                "abs" => Ok(Some(Value::Float(value.abs()))),
+                "floor" => Ok(Some(Value::Int(value.floor() as i128))),
+                "ceil" => Ok(Some(Value::Int(value.ceil() as i128))),
+                "round" => Ok(Some(Value::Int(value.round() as i128))),
+                "trunc" => Ok(Some(Value::Int(value.trunc() as i128))),
+                "sqrt" => {
+                    if *value < 0.0 {
+                        Ok(Some(Value::Err(Box::new(Value::Str(
+                            "Math.sqrt 的参数不能为负".into(),
+                        )))))
+                    } else {
+                        Ok(Some(Value::Ok(Box::new(Value::Float(value.sqrt())))))
+                    }
+                }
+                _ => Ok(None),
+            },
             Value::Cell(inner) => match name {
                 // advance(.after) = 先取当前值再推进；advance(.before) = 先推进再取
                 "advance" => {
@@ -3490,6 +3691,190 @@ fn compare(lhs: &Value, rhs: &Value, op: &str, interp: &Interp, start: usize) ->
     }))
 }
 
+/// `Math.Constants` 只读命名空间的常量值。
+///
+/// 两个后端从这个函数取同一个 `f64`，避免三处各自写一份字面量。
+pub fn math_constant(path: &str) -> Option<f64> {
+    match path {
+        "Math.Constants.Pi" => Some(std::f64::consts::PI),
+        "Math.Constants.E" => Some(std::f64::consts::E),
+        _ => None,
+    }
+}
+
+/// 整数结果的上限：两个后端的 `hi_int` 是 `i64`，解释器是 `i128`。
+/// 数论函数需要跨三路一致，因此这里主动收敛到 `i64` 并报错，而不是让解释器继续算。
+const MATH_INT_MAX: i128 = i64::MAX as i128;
+const MATH_INT_MIN: i128 = i64::MIN as i128;
+
+fn math_fits_int(value: i128) -> bool {
+    (MATH_INT_MIN..=MATH_INT_MAX).contains(&value)
+}
+
+fn math_sign_int(value: i128) -> i128 {
+    if value > 0 {
+        1
+    } else if value < 0 {
+        -1
+    } else {
+        0
+    }
+}
+
+fn math_gcd(a: i128, b: i128) -> i128 {
+    let mut a = a.unsigned_abs();
+    let mut b = b.unsigned_abs();
+    while b != 0 {
+        let rest = a % b;
+        a = b;
+        b = rest;
+    }
+    a as i128
+}
+
+fn math_lcm(a: i128, b: i128) -> Result<i128, String> {
+    if a == 0 || b == 0 {
+        return Ok(0);
+    }
+    let gcd = math_gcd(a, b);
+    let product = (a / gcd).checked_mul(b).map(i128::abs);
+    match product {
+        Some(value) if math_fits_int(value) => Ok(value),
+        _ => Err("Math.lcm 结果超出整数范围".to_string()),
+    }
+}
+
+fn math_isqrt(n: i128) -> i128 {
+    if n < 2 {
+        return n.max(0);
+    }
+    let mut x = (n as f64).sqrt() as i128;
+    if x < 1 {
+        x = 1;
+    }
+    // 牛顿迭代，最后两次调整兜住浮点误差
+    loop {
+        let next = (x + n / x) / 2;
+        if next >= x {
+            break;
+        }
+        x = next;
+    }
+    while x > n / x {
+        x -= 1;
+    }
+    while (x + 1) <= n / (x + 1) {
+        x += 1;
+    }
+    x
+}
+
+fn math_factorial(n: i128) -> Result<i128, String> {
+    if n < 0 {
+        return Err("Math.factorial 的参数不能为负".to_string());
+    }
+    let mut acc: i128 = 1;
+    let mut i: i128 = 2;
+    while i <= n {
+        acc *= i;
+        if !math_fits_int(acc) {
+            return Err("Math.factorial 结果超出整数范围".to_string());
+        }
+        i += 1;
+    }
+    Ok(acc)
+}
+
+fn math_binomial(n: i128, k: i128) -> Result<i128, String> {
+    if n < 0 {
+        return Err("Math.binomial 的参数不能为负".to_string());
+    }
+    // k 越界（含负数）按组合数定义取 0
+    if k < 0 || k > n {
+        return Ok(0);
+    }
+    let k = k.min(n - k);
+    let mut result: i128 = 1;
+    let mut i: i128 = 1;
+    while i <= k {
+        let Some(product) = result.checked_mul(n - k + i) else {
+            return Err("Math.binomial 结果超出整数范围".to_string());
+        };
+        result = product / i;
+        if !math_fits_int(result) {
+            return Err("Math.binomial 结果超出整数范围".to_string());
+        }
+        i += 1;
+    }
+    Ok(result)
+}
+
+fn math_pow_mod(base: i128, exp: i128, modulus: i128) -> Result<i128, String> {
+    if modulus == 0 {
+        return Err("Math.powMod 的模数不能为 0".to_string());
+    }
+    if exp < 0 {
+        return Err("Math.powMod 的指数不能为负".to_string());
+    }
+    let m = modulus.unsigned_abs();
+    let mut acc: u128 = 1 % m;
+    let mut factor: u128 = base.rem_euclid(modulus) as u128;
+    let mut power = exp as u128;
+    while power > 0 {
+        if power & 1 == 1 {
+            acc = acc * factor % m;
+        }
+        factor = factor * factor % m;
+        power >>= 1;
+    }
+    Ok(acc as i128)
+}
+
+fn math_is_prime(n: i128) -> bool {
+    if n < 2 {
+        return false;
+    }
+    if n % 2 == 0 {
+        return n == 2;
+    }
+    if n % 3 == 0 {
+        return n == 3;
+    }
+    let mut i: i128 = 5;
+    while i <= n / i {
+        if n % i == 0 || n % (i + 2) == 0 {
+            return false;
+        }
+        i += 6;
+    }
+    true
+}
+
+fn math_primes_below(limit: i128) -> Vec<i128> {
+    let mut out = Vec::new();
+    let mut n: i128 = 2;
+    while n < limit {
+        if math_is_prime(n) {
+            out.push(n);
+        }
+        n += 1;
+    }
+    out
+}
+
+fn math_int_pow(base: i128, exp: i128) -> Result<i128, String> {
+    if exp < 0 {
+        return Err("pow 的指数不能为负".to_string());
+    }
+    let Ok(power) = u32::try_from(exp) else {
+        return Err("pow 的结果超出整数范围".to_string());
+    };
+    match base.checked_pow(power) {
+        Some(value) if math_fits_int(value) => Ok(value),
+        _ => Err("pow 的结果超出整数范围".to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3502,6 +3887,94 @@ mod tests {
     fn arithmetic_precedence() {
         assert_eq!(out("print(2 * 3 + 4)"), "10\n");
         assert_eq!(out("print(2 ** 3 ** 2)"), "512\n");
+    }
+
+    #[test]
+    fn math_library_semantics() {
+        // 常量（只读二级命名空间）
+        assert_eq!(
+            out("print(Math.Constants.Pi)"),
+            "3.141592653589793\n"
+        );
+        assert_eq!(out("print(Math.Constants.E)"), "2.718281828459045\n");
+        // 标量函数
+        assert_eq!(out("print(Math.abs(-7))"), "7\n");
+        assert_eq!(out("print(Math.abs(-7.5))"), "7.5\n");
+        assert_eq!(out("print(Math.sign(-3))"), "-1\n");
+        assert_eq!(out("print(Math.sign(0.0))"), "0\n");
+        assert_eq!(out("print(Math.min(3, 9))"), "3\n");
+        assert_eq!(out("print(Math.max(9, 3.5))"), "9.0\n");
+        assert_eq!(out("print(Math.clamp(5, 1, 3))"), "3\n");
+        assert_eq!(out("print(Math.clamp(5.5, 1.0, 3.0))"), "3.0\n");
+        assert_eq!(out("print(Math.floor(2.6))"), "2\n");
+        assert_eq!(out("print(Math.ceil(2.2))"), "3\n");
+        assert_eq!(out("print(Math.round(-2.5))"), "-3\n");
+        assert_eq!(out("print(Math.trunc(-2.5))"), "-2\n");
+        // Result 形式的标量函数
+        assert_eq!(out("print(Math.sqrt(9.0))"), "Ok(3.0)\n");
+        assert_eq!(
+            out("print(Math.sqrt(-1.0))"),
+            "Err(Math.sqrt 的参数不能为负)\n"
+        );
+        assert_eq!(out("print(Math.pow(2, 10))"), "1024.0\n");
+        assert_eq!(out("print(Math.isqrt(17))"), "Ok(4)\n");
+        assert_eq!(
+            out("print(Math.isqrt(-1))"),
+            "Err(Math.isqrt 的参数不能为负)\n"
+        );
+        // 数论
+        assert_eq!(out("print(Math.gcd(-12, 18))"), "6\n");
+        assert_eq!(out("print(Math.lcm(4, 6))"), "12\n");
+        assert_eq!(out("print(Math.factorial(5))"), "Ok(120)\n");
+        assert_eq!(
+            out("print(Math.factorial(-1))"),
+            "Err(Math.factorial 的参数不能为负)\n"
+        );
+        assert_eq!(out("print(Math.binomial(5, 2))"), "Ok(10)\n");
+        assert_eq!(out("print(Math.binomial(5, 9))"), "Ok(0)\n");
+        assert_eq!(out("print(Math.powMod(2, 10, 1000))"), "Ok(24)\n");
+        assert_eq!(
+            out("print(Math.powMod(2, 10, 0))"),
+            "Err(Math.powMod 的模数不能为 0)\n"
+        );
+        assert_eq!(out("print(Math.isPrime(97))"), "true\n");
+        assert_eq!(out("print(Math.isPrime(1))"), "false\n");
+        assert_eq!(
+            out("let ps = Math.primes(10)\nfor p in ps { print(p) }"),
+            "2\n3\n5\n7\n"
+        );
+        // 实例方法：静态形式的等价写法
+        assert_eq!(out("print((-7).abs())"), "7\n");
+        assert_eq!(out("print((-7).sign())"), "-1\n");
+        assert_eq!(out("print((-7).gcd(21))"), "7\n");
+        assert_eq!(out("print((-7).lcm(21))"), "21\n");
+        assert_eq!(out("print((-2).pow(3))"), "-8\n");
+        assert_eq!(out("print((4).isEven())"), "true\n");
+        assert_eq!(out("print((3).isOdd())"), "true\n");
+        assert_eq!(out("print((5).clamp(1, 3))"), "3\n");
+        assert_eq!(out("print((2.6).abs())"), "2.6\n");
+        assert_eq!(out("print((2.6).floor())"), "2\n");
+        assert_eq!(out("print((2.6).ceil())"), "3\n");
+        assert_eq!(out("print((-2.5).round())"), "-3\n");
+        assert_eq!(out("print((-2.5).trunc())"), "-2\n");
+        assert_eq!(
+            out("print((-1.0).sqrt())"),
+            "Err(Math.sqrt 的参数不能为负)\n"
+        );
+    }
+
+    #[test]
+    fn math_runtime_errors_match_the_contract() {
+        // 非 Result 签名：参数非法是运行时错误（带行号）
+        let error = run("print(Math.clamp(5, 9, 3))").unwrap_err();
+        assert_eq!(error.line, 1);
+        assert_eq!(error.message, "clamp 的下界不能大于上界");
+        let error = run("let n = 2\nprint(n.pow(-1))").unwrap_err();
+        assert_eq!(error.line, 2);
+        assert_eq!(error.message, "pow 的指数不能为负");
+        // 只读命名空间不能整体取值
+        let error = run("print(Math.Constants)").unwrap_err();
+        assert_eq!(error.message, "Math.Constants 是只读命名空间，不能单独取值");
     }
 
     #[test]

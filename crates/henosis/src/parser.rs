@@ -2407,6 +2407,31 @@ mod tests {
 
 }
 
+/// 把 `A.B.C` 形态的成员链还原成点分路径；不是「名字开头的成员链」时返回 None。
+///
+/// `Math.Constants.Pi` 的 AST 是 Member(Member(Name("Math"), ".Constants"), ".Pi")，
+/// 解释器、两个后端与类型检查都需要这条路径来识别只读常量命名空间。
+pub fn member_path(node: &Node) -> Option<String> {
+    match node.kind {
+        NodeKind::Name => node.text.clone(),
+        NodeKind::Member => {
+            let base = node.children.first()?;
+            let head = member_path(base)?;
+            let label = node
+                .text
+                .as_deref()?
+                .trim_start_matches("?.")
+                .trim_start_matches('.');
+            if label.is_empty() {
+                None
+            } else {
+                Some(format!("{head}.{label}"))
+            }
+        }
+        _ => None,
+    }
+}
+
 /// 机器可读清单：关键字、内建类型、运算符与 API 版本。
 ///
 /// 编辑器的高亮表、补全候选、lint 规则都应当从这里取，而不是各自抄一份。

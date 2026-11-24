@@ -5,7 +5,7 @@
 
 ## 原则
 
-标准库 API 面已在 docs/stdlib 定稿（14 个模块）。落地顺序按"示例出现频率"排，不按模块表顺序排。
+标准库 API 面已在 docs/stdlib 定稿（15 个模块）。落地顺序按"示例出现频率"排，不按模块表顺序排。
 
 ## 已落地
 
@@ -16,7 +16,8 @@
 | integer | Integer.parse / tryParse、Number.parse / tryParse | 返回 Result / 可空 |
 | iter | `iter` / `map` / `filter` / `take` / `takeWhile` / `drop` / `chunk` / `to(.list)` / `Iter.repeat` | 惰性，见 0017 |
 | map | 字面量、get / keys / values / contains / isEmpty / .length | 键按相等比较 |
-| math | Math.abs / round / floor / ceil / max / min / pow | 纯函数，无上下文 |
+| math | Math.abs / sign / min / max / clamp / floor / ceil / round / trunc / sqrt / pow / isqrt / gcd / lcm / factorial / binomial / powMod / isPrime / primes、常量 Math.Constants.Pi / .E | 纯函数，无上下文；三元到三路（解释器 / C / LLVM）逐字节一致，见 tests/math_api.rs |
+| number | `Number` 的实例方法 abs / floor / ceil / round / trunc / sqrt，与 Math.* 同名同义 | 与 integer 的实例方法一样是静态形式的等价写法 |
 
 ## 调用形态
 
@@ -28,5 +29,5 @@
 ## 尚未落地
 
 - `time` / `regex` / `json` / `log` / `fs` / `net` / `process` / `test`：需要平台能力或更复杂值模型。
-- `Math.factorial` / `isqrt` / `powMod` / `isPrime`：任意精度整数尚未实现（当前 i128）。
+- 任意精度整数：`Integer` 仍是 `i128`（后端是 `i64`），`Math.factorial` / `binomial` / `lcm` / `pow` 超出范围时报错而不是继续算；把 `Integer` 换成大整数仍未排期。
 - 集合的不可变语义：`List` 目前是值语义的 Vec，写时复制尚未强制。

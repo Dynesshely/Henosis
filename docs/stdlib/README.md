@@ -47,7 +47,7 @@
 
 ## 模块索引
 
-14 个模块全部落地（实现状态见 [0009](../decisions/0009-stdlib-implementation.md) 与后续 ADR）。
+15 个模块全部落地（实现状态见 [0009](../decisions/0009-stdlib-implementation.md) 与后续 ADR）。
 
 | 模块 | 层 | 实现 |
 |---|---|---|
@@ -56,7 +56,8 @@
 | [list](core/list.md) | core | ✅ 17 个方法 + `.length` |
 | [map](core/map.md) | core | ✅ 字面量与 6 个方法 |
 | [iter](core/iter.md) | core | ✅ 惰性步骤链，见 0017 |
-| [math](core/math.md) | core | ✅ `abs` / `round` / `floor` / `ceil` / `max` / `min` / `pow` |
+| [number](core/number.md) | core | ✅ 浮点实例方法 `abs` / `floor` / `ceil` / `round` / `trunc` / `sqrt` |
+| [math](core/math.md) | core | ✅ 常量 `Math.Constants.Pi` / `.E`，静态函数与整数数论算法 |
 | [time](core/time.md) | core | ✅ record 形态，见 0011 |
 | [regex](core/regex.md) | core | ✅ 绑定 `regex` crate，见 0010 |
 | [json](core/json.md) | core | ✅ 自研，见 0010 |

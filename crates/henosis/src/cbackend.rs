@@ -47,6 +47,10 @@ pub struct Backend<'a> {
     str_lists: HashSet<String>,
     /// 变量名 → 是字符串键的映射
     maps: HashSet<String>,
+    /// 变量名 → 元素记录名（List<Record>，C 侧是 hi_rlist）
+    record_lists: std::collections::HashMap<String, String>,
+    /// 函数名 → 返回的记录列表的元素记录名
+    fn_rlist_returns: std::collections::HashMap<String, String>,
     /// 变量名 → 是共享单元（hi_cell*）
     cells: HashSet<String>,
     /// 变量名 → 是 DateTime 值
@@ -114,6 +118,8 @@ pub fn compile(src: &str) -> Result<String, String> {
         lists: HashSet::new(),
         str_lists: HashSet::new(),
         maps: HashSet::new(),
+        record_lists: std::collections::HashMap::new(),
+        fn_rlist_returns: std::collections::HashMap::new(),
         cells: HashSet::new(),
         datetimes: HashSet::new(),
         durations: HashSet::new(),
@@ -262,6 +268,17 @@ impl<'a> Backend<'a> {
         format!("hi_t{}", self.temp)
     }
 
+    /// token 下标 → 源码行号（运行时错误要带行号，才能与解释器 stderr 逐字节一致）。
+    fn token_line(&self, start: usize) -> usize {
+        let byte = self
+            .tokens
+            .get(start)
+            .map(|token| token.start)
+            .unwrap_or(0)
+            .min(self.src.len());
+        self.src[..byte].bytes().filter(|b| *b == b'\n').count() + 1
+    }
+
     fn declare_int(&mut self, name: &str) {
         self.ints.insert(name.to_string());
         self.floats.remove(name);
@@ -279,6 +296,175 @@ impl<'a> Backend<'a> {
             return Some(ty.to_string());
         }
         None
+    }
+
+    /// 形参 / 返回类型位置上的类型注解节点（找第一个 / 最后一个）。
+    fn annotation_of(node: &Node) -> Option<&Node> {
+        node.children
+            .iter()
+            .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
+    }
+
+    fn return_annotation_of(node: &Node) -> Option<&Node> {
+        node.children
+            .iter()
+            .rev()
+            .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
+    }
+
+    /// 类型注解 → C 类型。record / class 用各自的 C 名字，
+    /// `List<T>` 按元素类型映射成 hi_slist / hi_ilist / hi_rlist。
+    fn ctype_of_type_node(&self, annotation: &Node) -> String {
+        // T? 在原生后端就按 T 表示（null 本身两边都还不支持）
+        if annotation.kind == NodeKind::TypeNullable {
+            if let Some(inner) = annotation.children.iter().find(|c| c.kind == NodeKind::Type) {
+                return self.ctype_of_type_node(inner);
+            }
+        }
+        let name = annotation
+            .text
+            .clone()
+            .unwrap_or_default()
+            .trim_end_matches('?')
+            .to_string();
+        match name.as_str() {
+            "List" => {
+                let element = annotation.children.first();
+                let element_ty = element
+                    .map(|element| self.ctype_of_type_node(element))
+                    .unwrap_or_else(|| "hi_int".to_string());
+                if element_ty == "const char*" {
+                    "hi_slist".to_string()
+                } else if self.records.contains_key(&element_ty) {
+                    "hi_rlist".to_string()
+                } else {
+                    "hi_ilist".to_string()
+                }
+            }
+            "Map" => "hi_map".to_string(),
+            _ => {
+                if self.records.contains_key(&name) {
+                    name
+                } else if self.classes.contains_key(&name) {
+                    format!("hi_cls_{name}")
+                } else {
+                    c_type_of(&name).to_string()
+                }
+            }
+        }
+    }
+
+    /// `List<Record>` 注解的元素记录名。
+    fn record_element_of_annotation(&self, annotation: &Node) -> Option<String> {
+        if annotation.kind == NodeKind::TypeNullable {
+            return annotation
+                .children
+                .first()
+                .and_then(|inner| self.record_element_of_annotation(inner));
+        }
+        if annotation.text.as_deref() != Some("List") {
+            return None;
+        }
+        let element = annotation.children.first()?;
+        let name = element.text.clone()?;
+        if self.records.contains_key(&name) {
+            Some(name)
+        } else {
+            None
+        }
+    }
+
+    /// 表达式本身是记录列表时，返回元素记录名。
+    fn record_element_of_expr(&self, node: &Node) -> Option<String> {
+        if node.kind != NodeKind::List || node.children.is_empty() {
+            return None;
+        }
+        let first = self.expr_ctype(&node.children[0]);
+        if self.records.contains_key(&first) {
+            let same = node
+                .children
+                .iter()
+                .all(|child| self.expr_ctype(child) == first);
+            if same {
+                return Some(first);
+            }
+        }
+        None
+    }
+
+    /// 把一个带 C 类型的绑定登记进对应的变量集合。
+    fn declare_typed(&mut self, name: &str, ty: &str) {
+        if self.records.contains_key(ty) {
+            self.record_vars.insert(name.to_string(), ty.to_string());
+            return;
+        }
+        if let Some(class) = ty.strip_prefix("hi_cls_") {
+            self.class_vars.insert(name.to_string(), class.to_string());
+            return;
+        }
+        match ty {
+            "hi_int" | "int" => self.declare_int(name),
+            "hi_float" => self.declare_float(name),
+            "hi_ilist" => {
+                self.lists.insert(name.to_string());
+            }
+            "hi_slist" => {
+                self.str_lists.insert(name.to_string());
+            }
+            "hi_map" => {
+                self.maps.insert(name.to_string());
+            }
+            "hi_cell*" => {
+                self.cells.insert(name.to_string());
+            }
+            "hi_datetime" => {
+                self.datetimes.insert(name.to_string());
+            }
+            "hi_duration" => {
+                self.durations.insert(name.to_string());
+            }
+            "hi_dt_result" => {
+                self.dt_results.insert(name.to_string());
+            }
+            "hi_regex_result" => {
+                self.regex_results.insert(name.to_string());
+            }
+            "hi_json_result" => {
+                self.json_results.insert(name.to_string());
+            }
+            "hi_regex*" => {
+                self.regexes.insert(name.to_string());
+            }
+            "hi_json*" => {
+                self.jsons.insert(name.to_string());
+            }
+            _ => {
+                if ty == "const char*" {
+                    self.declare_string(name);
+                }
+            }
+        }
+    }
+
+    /// 进入新的函数 / 方法体前清空上一轮的变量类型记录。
+    fn reset_var_types(&mut self) {
+        self.ints.clear();
+        self.floats.clear();
+        self.strings.clear();
+        self.record_vars.clear();
+        self.class_vars.clear();
+        self.lists.clear();
+        self.str_lists.clear();
+        self.maps.clear();
+        self.record_lists.clear();
+        self.cells.clear();
+        self.datetimes.clear();
+        self.durations.clear();
+        self.dt_results.clear();
+        self.regexes.clear();
+        self.jsons.clear();
+        self.regex_results.clear();
+        self.json_results.clear();
     }
 
     fn declare_string(&mut self, name: &str) {
@@ -590,23 +776,24 @@ impl<'a> Backend<'a> {
     ) -> Result<(), String> {
         let ctype = format!("hi_cls_{class}");
         let fields = self.classes.get(class).cloned().unwrap_or_default();
-        for (field, ty) in &fields {
-            match ty.as_str() {
-                "hi_float" => self.declare_float(field),
-                "const char*" => self.declare_string(field),
-                _ => self.declare_int(field),
-            }
-        }
+        self.reset_var_types();
         let mut params = vec![format!("{ctype} self")];
+        self.class_vars.insert("self".to_string(), class.to_string());
+        for (field, ty) in &fields {
+            self.declare_typed(field, ty);
+        }
         for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
             let name = param.text.clone().unwrap_or_default();
-            let ty = param
-                .children
-                .iter()
-                .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
-                .and_then(|c| c.text.clone())
-                .unwrap_or_else(|| "Integer".to_string());
-            params.push(format!("{} {name}", c_type_of(&ty)));
+            let ty = self.ctype_of(param);
+            self.declare_typed(&name, &ty);
+            if ty == "hi_rlist" {
+                if let Some(record) = Self::annotation_of(param)
+                    .and_then(|annotation| self.record_element_of_annotation(annotation))
+                {
+                    self.record_lists.insert(name.clone(), record);
+                }
+            }
+            params.push(format!("{ty} {name}"));
         }
         let ret = self.return_ctype(node);
         self.method_returns
@@ -640,23 +827,24 @@ impl<'a> Backend<'a> {
         node: &Node,
     ) -> Result<(), String> {
         let fields = self.records.get(record).cloned().unwrap_or_default();
-        for (field, ty) in &fields {
-            match ty.as_str() {
-                "hi_float" => self.declare_float(field),
-                "const char*" => self.declare_string(field),
-                _ => self.declare_int(field),
-            }
-        }
+        self.reset_var_types();
         let mut params = vec![format!("{record} self")];
+        self.record_vars.insert("self".to_string(), record.to_string());
+        for (field, ty) in &fields {
+            self.declare_typed(field, ty);
+        }
         for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
             let name = param.text.clone().unwrap_or_default();
-            let ty = param
-                .children
-                .iter()
-                .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
-                .and_then(|c| c.text.clone())
-                .unwrap_or_else(|| "Integer".to_string());
-            params.push(format!("{} {name}", c_type_of(&ty)));
+            let ty = self.ctype_of(param);
+            self.declare_typed(&name, &ty);
+            if ty == "hi_rlist" {
+                if let Some(element) = Self::annotation_of(param)
+                    .and_then(|annotation| self.record_element_of_annotation(annotation))
+                {
+                    self.record_lists.insert(name.clone(), element);
+                }
+            }
+            params.push(format!("{ty} {name}"));
         }
         let ret = self.return_ctype(node);
         self.method_returns
@@ -690,23 +878,24 @@ impl<'a> Backend<'a> {
         node: &Node,
     ) -> Result<(), String> {
         let ctype = format!("hi_cls_{class}");
-        for (field, ty) in fields {
-            match ty.as_str() {
-                "hi_float" => self.declare_float(field),
-                "const char*" => self.declare_string(field),
-                _ => self.declare_int(field),
-            }
-        }
+        self.reset_var_types();
         let mut params = vec![format!("{ctype} self")];
+        self.class_vars.insert("self".to_string(), class.to_string());
+        for (field, ty) in fields {
+            self.declare_typed(field, ty);
+        }
         for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
             let name = param.text.clone().unwrap_or_default();
-            let ty = param
-                .children
-                .iter()
-                .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
-                .and_then(|c| c.text.clone())
-                .unwrap_or_else(|| "Integer".to_string());
-            params.push(format!("{} {name}", c_type_of(&ty)));
+            let ty = self.ctype_of(param);
+            self.declare_typed(&name, &ty);
+            if ty == "hi_rlist" {
+                if let Some(element) = Self::annotation_of(param)
+                    .and_then(|annotation| self.record_element_of_annotation(annotation))
+                {
+                    self.record_lists.insert(name.clone(), element);
+                }
+            }
+            params.push(format!("{ty} {name}"));
         }
         let ret = self.return_ctype(node);
         self.method_returns
@@ -760,14 +949,30 @@ impl<'a> Backend<'a> {
 
     fn emit_fn(&mut self, node: &Node) -> Result<(), String> {
         let name = self.definition_name(node);
-        let params: Vec<(String, String)> = node
-            .children
-            .iter()
-            .filter(|c| c.kind == NodeKind::Param)
-            .map(|p| (p.text.clone().unwrap_or_default(), self.ctype_of(p)))
-            .collect();
+        self.reset_var_types();
+        let mut params: Vec<(String, String)> = Vec::new();
+        for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
+            let param_name = param.text.clone().unwrap_or_default();
+            let ty = self.ctype_of(param);
+            self.declare_typed(&param_name, &ty);
+            if ty == "hi_rlist" {
+                if let Some(record) = Self::annotation_of(param)
+                    .and_then(|annotation| self.record_element_of_annotation(annotation))
+                {
+                    self.record_lists.insert(param_name.clone(), record);
+                }
+            }
+            params.push((param_name, ty));
+        }
         let ret = self.return_ctype(node);
         self.fn_returns.insert(name.clone(), ret.clone());
+        if ret == "hi_rlist" {
+            if let Some(record) = Self::return_annotation_of(node)
+                .and_then(|annotation| self.record_element_of_annotation(annotation))
+            {
+                self.fn_rlist_returns.insert(name.clone(), record);
+            }
+        }
         let signature: Vec<String> = params
             .iter()
             .map(|(n, t)| format!("{t} {n}"))
@@ -780,14 +985,6 @@ impl<'a> Backend<'a> {
         self.lines
             .push(format!("{ret} {name}({}) {{", signature.join(", ")));
         self.indent = 1;
-        for (param, ty) in &params {
-            match ty.as_str() {
-                "hi_int" => self.declare_int(param),
-                "hi_float" => self.declare_float(param),
-                "int" => self.declare_int(param),
-                _ => self.declare_string(param),
-            }
-        }
         let body = crate::eval::body_for(&node)
             .ok_or_else(|| format!("函数 {name} 缺少函数体"))?
             .clone();
@@ -824,13 +1021,7 @@ impl<'a> Backend<'a> {
                 self.line("return;".to_string());
             } else {
                 // 保证所有控制路径都有返回值（switch 完整覆盖时不可达）
-                let fallback = match ret {
-                    "hi_int" => "0",
-                    "hi_float" => "0.0",
-                    "int" => "0",
-                    "hi_result" => "(hi_result){ 0, 0, 0 }",
-                    _ => "\"\"",
-                };
+                let fallback = self.default_return(ret);
                 self.line(format!("return {fallback};"));
             }
         } else if ret != "void" {
@@ -881,54 +1072,63 @@ impl<'a> Backend<'a> {
         Ok(())
     }
 
+    /// 形参的类型：按声明里的类型注解映射，record / class / List 都能落地。
     fn ctype_of(&self, node: &Node) -> String {
-        let annotation = node
-            .children
-            .iter()
-            .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
-        let name = annotation.and_then(|a| a.text.clone());
-        if let Some(name) = &name {
-            if self.union_types.contains(name) {
-                return "hi_int".to_string();
-            }
+        let annotation = Self::annotation_of(node);
+        let Some(annotation) = annotation else {
+            return "const char*".to_string();
+        };
+        let name = annotation.text.clone().unwrap_or_default();
+        if self.union_types.contains(&name) {
+            return "hi_int".to_string();
         }
-        match name.as_deref() {
-            Some("Integer") | Some("int") => "hi_int".to_string(),
-            Some("Number") | Some("number") | Some("Decimal") | Some("decimal") => {
-                "hi_float".to_string()
-            }
-            Some("Boolean") | Some("bool") => "int".to_string(),
-            _ => "const char*".to_string(),
-        }
+        self.ctype_of_type_node(annotation)
     }
 
     fn return_ctype(&self, node: &Node) -> String {
-        let params: Vec<usize> = node
-            .children
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.kind == NodeKind::Param)
-            .map(|(i, _)| i)
-            .collect();
-        let _ = params;
-        let annotation = node.children.iter().rev().find(|c| {
-            matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable)
-        });
-        let name = annotation.and_then(|a| a.text.clone());
-        if let Some(name) = &name {
-            if name == "Result" || name.starts_with("Result<") {
-                return "hi_result".to_string();
-            }
-            if self.union_types.contains(name) {
-                return "hi_int".to_string();
+        let annotation = Self::return_annotation_of(node);
+        let Some(annotation) = annotation else {
+            return "const char*".to_string();
+        };
+        let name = annotation.text.clone().unwrap_or_default();
+        if name == "Result" || name.starts_with("Result<") {
+            return "hi_result".to_string();
+        }
+        if name == "None" {
+            return "void".to_string();
+        }
+        if self.union_types.contains(&name) {
+            return "hi_int".to_string();
+        }
+        self.ctype_of_type_node(annotation)
+    }
+
+    /// 返回值类型的零值（保证所有控制路径都有 return）。
+    fn default_return(&self, ty: &str) -> String {
+        if self.records.contains_key(ty) {
+            return format!("({ty}){{0}}");
+        }
+        if let Some(class) = ty.strip_prefix("hi_cls_") {
+            if self.classes.contains_key(class) {
+                return format!("({ty}){{0}}");
             }
         }
-        match name.as_deref() {
-            Some("Integer") | Some("int") => "hi_int".to_string(),
-            Some("Number") | Some("number") => "hi_float".to_string(),
-            Some("Boolean") | Some("bool") => "int".to_string(),
-            Some("None") => "void".to_string(),
-            _ => "const char*".to_string(),
+        match ty {
+            "hi_ilist" => "(hi_ilist){ 0, 0 }".to_string(),
+            "hi_slist" => "(hi_slist){ 0, 0 }".to_string(),
+            "hi_rlist" => "(hi_rlist){ 0, 0 }".to_string(),
+            "hi_map" => "(hi_map){ 0, 0, 0 }".to_string(),
+            "hi_datetime" => "(hi_datetime){ 0, 0 }".to_string(),
+            "hi_duration" => "(hi_duration){ 0 }".to_string(),
+            "hi_dt_result" => "(hi_dt_result){ 0, { 0, 0 }, 0 }".to_string(),
+            "hi_str_result" => "(hi_str_result){ 0, 0, 0 }".to_string(),
+            "hi_slist_result" => "(hi_slist_result){ 0, { 0, 0 }, 0 }".to_string(),
+            "hi_opt_int" => "(hi_opt_int){ 0, 0 }".to_string(),
+            "hi_opt_str" => "(hi_opt_str){ 0, 0 }".to_string(),
+            "hi_result" => "(hi_result){ 0, 0, 0 }".to_string(),
+            "hi_regex_result" => "(hi_regex_result){ 0, 0, 0 }".to_string(),
+            "hi_json_result" => "(hi_json_result){ 0, 0, 0 }".to_string(),
+            other => zero_of_ctype(other).to_string(),
         }
     }
 
@@ -1099,6 +1299,16 @@ impl<'a> Backend<'a> {
             self.class_vars.insert(name.clone(), ty.clone());
             return Ok(());
         }
+        // 函数返回 / 变量拷贝得到的类实例：expr_ctype 给的是 hi_cls_X
+        if let Some(class) = ty.strip_prefix("hi_cls_") {
+            if self.classes.contains_key(class) {
+                let class = class.to_string();
+                let ctype = format!("hi_cls_{class}");
+                self.line(format!("{ctype} {name} = {value};"));
+                self.class_vars.insert(name.clone(), class);
+                return Ok(());
+            }
+        }
         if self.records.contains_key(&ty) {
             self.record_vars.insert(name.clone(), ty.clone());
             self.line(format!("{ty} {name} = {value};"));
@@ -1137,6 +1347,31 @@ impl<'a> Backend<'a> {
         if ty == "hi_json*" {
             self.jsons.insert(name.clone());
             self.line(format!("hi_json *{name} = {value};"));
+            return Ok(());
+        }
+        if ty == "hi_rlist" {
+            let record = self
+                .record_element_of_expr(value_node)
+                .or_else(|| {
+                    let source = value_node.text.clone().unwrap_or_default();
+                    self.record_lists.get(&source).cloned()
+                })
+                .or_else(|| {
+                    // 由返回 List<Record> 的函数初始化时，元素记录来自函数签名
+                    if value_node.kind != NodeKind::Call {
+                        return None;
+                    }
+                    let callee = value_node.children.first()?.text.clone()?;
+                    let target = self
+                        .call_target_or_none(&callee, value_node)
+                        .unwrap_or(callee);
+                    self.fn_rlist_returns.get(&target).cloned()
+                })
+                .ok_or_else(|| {
+                    format!("C 后端无法确定 {name} 的元素记录类型（记录列表需要列表字面量初始化）")
+                })?;
+            self.record_lists.insert(name.clone(), record);
+            self.line(format!("hi_rlist {name} = {value};"));
             return Ok(());
         }
         if ty == "hi_map" {
@@ -1212,6 +1447,12 @@ impl<'a> Backend<'a> {
                 }
                 if let Some(record) = self.record_vars.get(&name) {
                     return record.clone();
+                }
+                if let Some(class) = self.class_vars.get(&name) {
+                    return format!("hi_cls_{class}");
+                }
+                if self.record_lists.contains_key(&name) {
+                    return "hi_rlist".to_string();
                 }
                 if self.lists.contains(&name) {
                     return "hi_ilist".to_string();
@@ -1308,6 +1549,9 @@ impl<'a> Backend<'a> {
             }
             NodeKind::Map => "hi_map".to_string(),
             NodeKind::List | NodeKind::ListFill => {
+                if self.record_element_of_expr(node).is_some() {
+                    return "hi_rlist".to_string();
+                }
                 let all_strings = !node.children.is_empty()
                     && node
                         .children
@@ -1319,19 +1563,47 @@ impl<'a> Backend<'a> {
                     "hi_ilist".to_string()
                 }
             }
+            NodeKind::Index => {
+                let base = node.children.first().map(|c| self.expr_ctype(c));
+                match base.as_deref() {
+                    Some("hi_slist") => "const char*".to_string(),
+                    Some("hi_ilist") => "hi_int".to_string(),
+                    Some("hi_rlist") => {
+                        let name = node
+                            .children
+                            .first()
+                            .and_then(|c| c.text.clone())
+                            .unwrap_or_default();
+                        self.record_lists
+                            .get(&name)
+                            .cloned()
+                            .unwrap_or_else(|| "hi_int".to_string())
+                    }
+                    _ => "hi_int".to_string(),
+                }
+            }
             NodeKind::Member => {
+                // 两级常量命名空间：Math.Constants.Pi / Math.Constants.E
+                if let Some(path) = crate::parser::member_path(node) {
+                    if path == "Math.Constants" || crate::eval::math_constant(&path).is_some() {
+                        return "hi_float".to_string();
+                    }
+                }
                 let label = node.text.clone().unwrap_or_default();
                 let field = label.trim_start_matches("?.").trim_start_matches('.');
                 if field == "length" {
                     return "hi_int".to_string();
                 }
                 if let Some(inner) = node.children.first() {
-                    if inner.kind == NodeKind::Name {
-                        let base = inner.text.clone().unwrap_or_default();
-                        if let Some(fields) = self.records.get(&base) {
-                            if let Some((_, ty)) = fields.iter().find(|(f, _)| f == field) {
-                                return ty.clone();
-                            }
+                    let base_ty = self.expr_ctype(inner);
+                    if let Some(fields) = self.records.get(&base_ty) {
+                        if let Some((_, ty)) = fields.iter().find(|(f, _)| f == field) {
+                            return ty.clone();
+                        }
+                    }
+                    if let Some(fields) = self.classes.get(&base_ty) {
+                        if let Some((_, ty)) = fields.iter().find(|(f, _)| f == field) {
+                            return ty.clone();
                         }
                     }
                 }
@@ -1394,9 +1666,11 @@ impl<'a> Backend<'a> {
                             if let Some(arg) = arg {
                                 return self.expr_ctype(arg);
                             }
+                            return "hi_int".to_string();
                         }
-                        "Math.round" => return "hi_int".to_string(),
-                        "Math.max" | "Math.min" => {
+                        "Math.sign" | "Math.floor" | "Math.ceil" | "Math.round" | "Math.trunc"
+                        | "Math.gcd" | "Math.lcm" => return "hi_int".to_string(),
+                        "Math.min" | "Math.max" | "Math.clamp" => {
                             let float = node
                                 .children
                                 .iter()
@@ -1406,6 +1680,13 @@ impl<'a> Backend<'a> {
                                 .any(|e| self.expr_ctype(e) == "hi_float");
                             return if float { "hi_float" } else { "hi_int" }.to_string();
                         }
+                        "Math.pow" => return "hi_float".to_string(),
+                        "Math.sqrt" => return "hi_fresult".to_string(),
+                        "Math.isqrt" | "Math.factorial" | "Math.binomial" | "Math.powMod" => {
+                            return "hi_result".to_string()
+                        }
+                        "Math.isPrime" => return "int".to_string(),
+                        "Math.primes" => return "hi_ilist".to_string(),
                         _ => {}
                     }
                 }
@@ -1444,6 +1725,32 @@ impl<'a> Backend<'a> {
                                         "isMatch" => "int",
                                         "findAll" | "split" => "hi_slist",
                                         "replace" | "find" => "const char*",
+                                        _ => "hi_int",
+                                    }
+                                    .to_string();
+                                }
+                                "hi_float"
+                                    if matches!(
+                                        builtin.as_str(),
+                                        "abs" | "floor" | "ceil" | "round" | "trunc" | "sqrt"
+                                    ) =>
+                                {
+                                    return match builtin.as_str() {
+                                        "abs" => "hi_float",
+                                        "sqrt" => "hi_fresult",
+                                        _ => "hi_int",
+                                    }
+                                    .to_string();
+                                }
+                                "hi_int"
+                                    if matches!(
+                                        builtin.as_str(),
+                                        "abs" | "sign" | "gcd" | "lcm" | "pow" | "clamp"
+                                            | "isEven" | "isOdd"
+                                    ) =>
+                                {
+                                    return match builtin.as_str() {
+                                        "isEven" | "isOdd" => "int",
                                         _ => "hi_int",
                                     }
                                     .to_string();
@@ -1606,6 +1913,8 @@ impl<'a> Backend<'a> {
             "hi_regex*".to_string()
         } else if subject_ty == "hi_json_result" {
             "hi_json*".to_string()
+        } else if subject_ty == "hi_fresult" {
+            "hi_float".to_string()
         } else {
             result_payload_ctype(&self.fn_returns, subject)
         };
@@ -1621,6 +1930,8 @@ impl<'a> Backend<'a> {
             self.line(format!("hi_regex_result {holder} = {value};"));
         } else if subject_ty == "hi_json_result" {
             self.line(format!("hi_json_result {holder} = {value};"));
+        } else if subject_ty == "hi_fresult" {
+            self.line(format!("hi_fresult {holder} = {value};"));
         } else if subject_ty == "const char*" {
             self.declare_string(&holder);
             self.line(format!("const char* {holder} = {value};"));
@@ -1737,6 +2048,13 @@ impl<'a> Backend<'a> {
                             Ok(Some((
                                 format!("!{holder}.is_err"),
                                 Some(format!("hi_json *{binding} = {holder}.value;")),
+                            )))
+                        }
+                        "hi_float" => {
+                            self.declare_float(&binding);
+                            Ok(Some((
+                                format!("!{holder}.is_err"),
+                                Some(format!("hi_float {binding} = {holder}.value;")),
                             )))
                         }
                         _ => {
@@ -1861,6 +2179,35 @@ impl<'a> Backend<'a> {
             .collect();
         if iterable.kind == NodeKind::Name {
             let list_name = iterable.text.clone().unwrap_or_default();
+            if let Some(record) = self.record_lists.get(&list_name).cloned() {
+                if bindings.is_empty() {
+                    return Err("for 绑定为空".into());
+                }
+                let index_name = self.fresh();
+                self.declare_int(&index_name);
+                self.line(format!(
+                    "for (hi_int {index_name} = 0; {index_name} < {list_name}.len; {index_name}++) {{"
+                ));
+                self.indent += 1;
+                let element = format!(
+                    "(*( {record} *){list_name}.items[{index_name}])"
+                );
+                if bindings.len() >= 2 {
+                    self.declare_int(&bindings[0]);
+                    self.line(format!("hi_int {} = {index_name};", bindings[0]));
+                    self.record_vars
+                        .insert(bindings[1].clone(), record.clone());
+                    self.line(format!("{record} {} = {element};", bindings[1]));
+                } else {
+                    self.record_vars
+                        .insert(bindings[0].clone(), record.clone());
+                    self.line(format!("{record} {} = {element};", bindings[0]));
+                }
+                self.emit_stmt(body)?;
+                self.indent -= 1;
+                self.line("}".to_string());
+                return Ok(());
+            }
             if !self.lists.contains(&list_name) {
                 return Err(format!("C 后端无法确定 {list_name} 是整数列表"));
             }
@@ -1915,6 +2262,14 @@ impl<'a> Backend<'a> {
             NodeKind::Binary => self.emit_binary(node),
             NodeKind::Call => self.emit_call(node),
             NodeKind::Member => {
+                if let Some(path) = crate::parser::member_path(node) {
+                    if path == "Math.Constants" {
+                        return Err("Math.Constants 是只读命名空间，不能单独取值".into());
+                    }
+                    if let Some(value) = crate::eval::math_constant(&path) {
+                        return Ok(format!("{value:?}"));
+                    }
+                }
                 let label = node.text.clone().unwrap_or_default();
                 let field = label.trim_start_matches("?.").trim_start_matches('.');
                 let inner = node
@@ -1933,6 +2288,10 @@ impl<'a> Backend<'a> {
                 {
                     return Ok(format!("{base}.len"));
                 }
+                if field == "length" && self.expr_ctype(inner) == "hi_rlist" {
+                    return Ok(format!("hi_rlist_length({base})"));
+                }
+                // 记录列表的元素是记录指针，取值时解引用成记录本身
                 Ok(format!("{base}.{field}"))
             }
             NodeKind::Index => {
@@ -1945,6 +2304,15 @@ impl<'a> Backend<'a> {
                     Some(node) => self.emit_expr(node)?,
                     None => return Err("下标缺少索引".to_string()),
                 };
+                if self.expr_ctype(base) == "hi_rlist" {
+                    let name = base.text.clone().unwrap_or_default();
+                    let Some(record) = self.record_lists.get(&name).cloned() else {
+                        return Err(format!("C 后端无法确定 {name} 的元素记录类型"));
+                    };
+                    return Ok(format!(
+                        "(*( {record} *)hi_rlist_get({base_code}, {index}))"
+                    ));
+                }
                 return Ok(format!("({base_code}.items[{index}])"));
             }
             NodeKind::Lambda => Ok(self.emit_lambda(node)?),
@@ -1981,6 +2349,21 @@ impl<'a> Backend<'a> {
                 ));
             }
             NodeKind::List => {
+                // 记录列表：元素是指向记录的指针，元素本身由 hi_record_box 复制
+                if let Some(record) = self.record_element_of_expr(node) {
+                    let mut items = Vec::new();
+                    for child in &node.children {
+                        let value = self.emit_expr(child)?;
+                        items.push(format!(
+                            "hi_record_box((hi_int)sizeof({record}), ({record}[]){{ {value} }})"
+                        ));
+                    }
+                    return Ok(format!(
+                        "hi_rlist_from({}, (void*[]){{ {} }})",
+                        items.len(),
+                        items.join(", ")
+                    ));
+                }
                 let all_strings = !node.children.is_empty()
                     && node
                         .children
@@ -2484,6 +2867,58 @@ impl<'a> Backend<'a> {
                     }
                 }
             }
+            // 标量实例方法：与 Math.* 静态形式共用同一批运行时函数，语义不分叉。
+            // 门面类型名（Math / Integer / Number ...）上的调用是静态形式，交给 emit_static_method。
+            let receiver_base = receiver.text.clone().unwrap_or_default();
+            let is_static_facade = receiver.kind == NodeKind::Name
+                && crate::stdlib_members::members_of(&receiver_base).is_some();
+            let scalar_method = (receiver_ty == "hi_int"
+                && matches!(
+                    method,
+                    "abs" | "sign" | "gcd" | "lcm" | "pow" | "clamp" | "isEven" | "isOdd"
+                ))
+                || (receiver_ty == "hi_float"
+                    && matches!(method, "abs" | "floor" | "ceil" | "round" | "trunc" | "sqrt"));
+            if !is_static_facade && scalar_method {
+                let value = self.emit_expr(receiver)?;
+                let line = self.token_line(node.start);
+                let arg = |index: usize| -> String {
+                    args.get(index).cloned().unwrap_or_else(|| "0".to_string())
+                };
+                if receiver_ty == "hi_int" {
+                    let rendered = match method {
+                        "abs" => Some(format!("hi_math_abs_int({value})")),
+                        "sign" => Some(format!("hi_math_sign_int({value})")),
+                        "gcd" => Some(format!("hi_math_gcd({value}, {})", arg(0))),
+                        "lcm" => Some(format!("hi_math_lcm({value}, {}, {line})", arg(0))),
+                        "pow" => Some(format!("hi_math_pow_int({value}, {}, {line})", arg(0))),
+                        "clamp" => Some(format!(
+                            "hi_math_clamp_int({value}, {}, {}, {line})",
+                            arg(0),
+                            arg(1)
+                        )),
+                        "isEven" => Some(format!("((({value}) % 2) == 0)")),
+                        "isOdd" => Some(format!("((({value}) % 2) != 0)")),
+                        _ => None,
+                    };
+                    if let Some(rendered) = rendered {
+                        return Ok(rendered);
+                    }
+                } else {
+                    let rendered = match method {
+                        "abs" => Some(format!("hi_math_abs_float({value})")),
+                        "floor" => Some(format!("hi_math_floor_float({value})")),
+                        "ceil" => Some(format!("hi_math_ceil_float({value})")),
+                        "round" => Some(format!("hi_math_round_float({value})")),
+                        "trunc" => Some(format!("hi_math_trunc_float({value})")),
+                        "sqrt" => Some(format!("hi_math_sqrt({value})")),
+                        _ => None,
+                    };
+                    if let Some(rendered) = rendered {
+                        return Ok(rendered);
+                    }
+                }
+            }
             if receiver_ty == "hi_regex*" {
                 let value = self.emit_expr(receiver)?;
                 let text = args
@@ -2700,6 +3135,11 @@ impl<'a> Backend<'a> {
                 let Some(value) = param.children.first() else {
                     continue;
                 };
+                if self.expr_ctype(value) == "hi_rlist" {
+                    return Err(
+                        "C 后端暂不支持直接打印记录列表（请索引后取字段）".to_string()
+                    );
+                }
                 if let Some(body) = interpolated_body(value) {
                     for segment in split_interpolation(&body) {
                         match segment {
@@ -2829,6 +3269,9 @@ impl<'a> Backend<'a> {
             "hi_json_result" => format!(
                 "hi_print_json_result_fields({rendered}.is_err, {rendered}.value, {rendered}.error)"
             ),
+            "hi_fresult" => format!(
+                "hi_print_fresult_fields({rendered}.is_err, {rendered}.value, {rendered}.error)"
+            ),
             _ => format!("{}({rendered})", self.printer_for(node)),
         }
     }
@@ -2949,9 +3392,24 @@ impl<'a> Backend<'a> {
             "Integer.parse"
                 | "Integer.tryParse"
                 | "Math.abs"
+                | "Math.sign"
                 | "Math.round"
+                | "Math.floor"
+                | "Math.ceil"
+                | "Math.trunc"
                 | "Math.max"
                 | "Math.min"
+                | "Math.clamp"
+                | "Math.sqrt"
+                | "Math.pow"
+                | "Math.isqrt"
+                | "Math.gcd"
+                | "Math.lcm"
+                | "Math.factorial"
+                | "Math.binomial"
+                | "Math.powMod"
+                | "Math.isPrime"
+                | "Math.primes"
                 | "Fs.read"
                 | "Fs.write"
                 | "Fs.append"
@@ -3029,12 +3487,13 @@ impl<'a> Backend<'a> {
                 }
             }
             "Math.max" | "Math.min" => {
+                // 两个标量；混合类型提升成 hi_float（聚合在 list / iter）
                 let nodes: Vec<&Node> = params
                     .iter()
                     .filter_map(|p| p.children.first())
                     .collect();
-                if nodes.is_empty() {
-                    return Err("Math.max/min 需要数值".into());
+                if nodes.len() != 2 {
+                    return Err("Math.max/min 需要两个数值".into());
                 }
                 let mut float = false;
                 for expr in &nodes {
@@ -3050,16 +3509,152 @@ impl<'a> Backend<'a> {
                 }
                 let common = if float { "hi_float" } else { "hi_int" };
                 let compare = if qualified == "Math.max" { ">=" } else { "<=" };
-                let acc = self.fresh();
-                let mut code = format!("({{ {common} {acc} = ({common})({}); ", values[0]);
-                for value in &values[1..] {
-                    let next = self.fresh();
-                    code.push_str(&format!(
-                        "{common} {next} = ({common})({value}); {acc} = ({acc} {compare} {next} ? {acc} : {next}); "
-                    ));
+                Ok(Some(format!(
+                    "((({common})({a}) {compare} ({common})({b})) ? ({common})({a}) : ({common})({b}))",
+                    a = values[0],
+                    b = values[1]
+                )))
+            }
+            "Math.sign" => {
+                let Some(expr) = first_expr else {
+                    return Err("Math.sign 需要数值".into());
+                };
+                let ty = self.expr_ctype(expr);
+                let arg = self.emit_expr(expr)?;
+                match ty.as_str() {
+                    "hi_int" => Ok(Some(format!("hi_math_sign_int({arg})"))),
+                    "hi_float" => Ok(Some(format!("hi_math_sign_float({arg})"))),
+                    _ => Err("C 后端 Math.sign 需要数值".into()),
                 }
-                code.push_str(&format!("{acc}; }})"));
-                Ok(Some(code))
+            }
+            "Math.floor" | "Math.ceil" | "Math.trunc" => {
+                let Some(expr) = first_expr else {
+                    return Err(format!("{qualified} 需要数值"));
+                };
+                let ty = self.expr_ctype(expr);
+                let arg = self.emit_expr(expr)?;
+                match ty.as_str() {
+                    "hi_int" => Ok(Some(format!("(hi_int)({arg})"))),
+                    "hi_float" => {
+                        let runtime = match qualified {
+                            "Math.floor" => "hi_math_floor_float",
+                            "Math.ceil" => "hi_math_ceil_float",
+                            _ => "hi_math_trunc_float",
+                        };
+                        Ok(Some(format!("{runtime}({arg})")))
+                    }
+                    _ => Err(format!("C 后端 {qualified} 需要数值")),
+                }
+            }
+            "Math.clamp" => {
+                let (Some(x), Some(lo), Some(hi)) = (
+                    first_expr,
+                    params.get(1).and_then(|p| p.children.first()),
+                    params.get(2).and_then(|p| p.children.first()),
+                ) else {
+                    return Err("Math.clamp 需要三个数值".into());
+                };
+                let float = [x, lo, hi]
+                    .iter()
+                    .any(|expr| self.expr_ctype(expr) == "hi_float");
+                let x = self.emit_expr(x)?;
+                let lo = self.emit_expr(lo)?;
+                let hi = self.emit_expr(hi)?;
+                let line = self.token_line(node.start);
+                let call = if float {
+                    format!(
+                        "hi_math_clamp_float((double)({x}), (double)({lo}), (double)({hi}), {line})"
+                    )
+                } else {
+                    format!("hi_math_clamp_int((hi_int)({x}), (hi_int)({lo}), (hi_int)({hi}), {line})")
+                };
+                Ok(Some(call))
+            }
+            "Math.sqrt" => {
+                let Some(expr) = first_expr else {
+                    return Err("Math.sqrt 需要数值".into());
+                };
+                let arg = self.emit_expr(expr)?;
+                Ok(Some(format!("hi_math_sqrt((double)({arg}))")))
+            }
+            "Math.pow" => {
+                let (Some(base), Some(exp)) = (
+                    first_expr,
+                    params.get(1).and_then(|p| p.children.first()),
+                ) else {
+                    return Err("Math.pow 需要两个数值".into());
+                };
+                let base = self.emit_expr(base)?;
+                let exp = self.emit_expr(exp)?;
+                Ok(Some(format!("pow((double)({base}), (double)({exp}))")))
+            }
+            "Math.isqrt" => {
+                let Some(expr) = first_expr else {
+                    return Err("Math.isqrt 需要整数".into());
+                };
+                let arg = self.emit_expr(expr)?;
+                Ok(Some(format!("hi_math_isqrt({arg})")))
+            }
+            "Math.gcd" | "Math.lcm" => {
+                let (Some(a), Some(b)) = (
+                    first_expr,
+                    params.get(1).and_then(|p| p.children.first()),
+                ) else {
+                    return Err("Math.gcd/lcm 需要两个整数".into());
+                };
+                let a = self.emit_expr(a)?;
+                let b = self.emit_expr(b)?;
+                if qualified == "Math.gcd" {
+                    Ok(Some(format!("hi_math_gcd({a}, {b})")))
+                } else {
+                    let line = self.token_line(node.start);
+                    Ok(Some(format!("hi_math_lcm({a}, {b}, {line})")))
+                }
+            }
+            "Math.factorial" => {
+                let Some(expr) = first_expr else {
+                    return Err("Math.factorial 需要整数".into());
+                };
+                let arg = self.emit_expr(expr)?;
+                Ok(Some(format!("hi_math_factorial({arg})")))
+            }
+            "Math.binomial" => {
+                let (Some(n), Some(k)) = (
+                    first_expr,
+                    params.get(1).and_then(|p| p.children.first()),
+                ) else {
+                    return Err("Math.binomial 需要整数".into());
+                };
+                let n = self.emit_expr(n)?;
+                let k = self.emit_expr(k)?;
+                Ok(Some(format!("hi_math_binomial({n}, {k})")))
+            }
+            "Math.powMod" => {
+                let (Some(base), Some(exp), Some(modulus)) = (
+                    first_expr,
+                    params.get(1).and_then(|p| p.children.first()),
+                    params.get(2).and_then(|p| p.children.first()),
+                ) else {
+                    return Err("Math.powMod 需要三个整数".into());
+                };
+                let base = self.emit_expr(base)?;
+                let exp = self.emit_expr(exp)?;
+                let modulus = self.emit_expr(modulus)?;
+                Ok(Some(format!("hi_math_pow_mod({base}, {exp}, {modulus})")))
+            }
+            "Math.isPrime" => {
+                let Some(expr) = first_expr else {
+                    return Err("Math.isPrime 需要整数".into());
+                };
+                let arg = self.emit_expr(expr)?;
+                Ok(Some(format!("hi_math_is_prime({arg})")))
+            }
+            "Math.primes" => {
+                let Some(expr) = first_expr else {
+                    return Err("Math.primes 需要整数".into());
+                };
+                let arg = self.emit_expr(expr)?;
+                Ok(Some(format!("hi_math_primes({arg})")))
             }
             "Fs.read" => {
                 let Some(expr) = first_expr else {
@@ -3607,5 +4202,61 @@ mod overload_tests {
         let code = compile("fn f(x: Integer) -> Integer => x\nprint(f(1))\n").unwrap();
         assert!(code.contains("hi_int f(hi_int x)"), "{code}");
         assert!(!code.contains("f__1_Integer"), "{code}");
+    }
+}
+
+#[cfg(test)]
+mod record_param_tests {
+    use super::*;
+
+    /// 用户给的复现程序：record 作参数，函数体读字段。
+    const RECORD_PARAM: &str = "record User {\n    name: Text\n    age: Integer\n}\nfn hi(u: User) -> Text => u.name\nlet u = User(name: \"ada\", age: 36)\nprint(hi(u))\n";
+
+    const RECORD_RETURN: &str = "record User {\n    name: Text\n    age: Integer\n}\nfn make(n: Text) -> User => User(name: n, age: 7)\nlet u = make(\"bob\")\nprint(u.name)\nprint(u.age)\n";
+
+    const CLASS_PARAM: &str = "class Box(let n: Integer) {\n    fn get() -> Integer => n\n}\nfn bump(b: Box) -> Integer => b.get() + 1\nlet b = Box(n: 4)\nprint(bump(b))\n";
+
+    const LIST_USER: &str = "record User {\n    name: Text\n}\nlet users = [User(name: \"a\"), User(name: \"b\")]\nprint(users[0].name)\n";
+
+    const FIELD_LET: &str = "record User {\n    name: Text\n    age: Integer\n}\nlet u = User(name: \"ada\", age: 36)\nlet f = u.name\nprint(f)\n";
+
+    #[test]
+    fn record_parameter_maps_to_struct_type() {
+        let code = compile(RECORD_PARAM).unwrap();
+        assert!(code.contains("const char* hi(User u);"), "{code}");
+        assert!(code.contains("const char* hi(User u) {"), "{code}");
+        assert!(code.contains("return u.name;"), "{code}");
+        assert!(!code.contains("hi(const char* u)"), "{code}");
+    }
+
+    #[test]
+    fn record_return_maps_to_struct_type() {
+        let code = compile(RECORD_RETURN).unwrap();
+        assert!(code.contains("User make(const char* n);"), "{code}");
+        assert!(code.contains("User u = make(\"bob\");"), "{code}");
+        assert!(code.contains("hi_print_int(u.age);"), "{code}");
+    }
+
+    #[test]
+    fn class_parameter_maps_to_class_struct() {
+        let code = compile(CLASS_PARAM).unwrap();
+        assert!(code.contains("hi_int bump(hi_cls_Box b);"), "{code}");
+        assert!(code.contains("hi_cls_Box_get(b)"), "{code}");
+        assert!(!code.contains("bump(const char* b)"), "{code}");
+    }
+
+    #[test]
+    fn record_list_index_reads_field() {
+        let code = compile(LIST_USER).unwrap();
+        assert!(code.contains("hi_rlist users = hi_rlist_from(2"), "{code}");
+        assert!(code.contains("hi_rlist_get(users, 0)"), "{code}");
+        assert!(code.contains(").name"), "{code}");
+    }
+
+    #[test]
+    fn record_field_binding_uses_field_type() {
+        let code = compile(FIELD_LET).unwrap();
+        assert!(code.contains("const char* f = u.name;"), "{code}");
+        assert!(!code.contains("hi_int f = u.name;"), "{code}");
     }
 }
