@@ -27,68 +27,8 @@ struct ClosureDef {
     env: Vec<Scope>,
 }
 
-/// 宏展开时的语法重写：先替换形参，再把宏体自己声明的名字改名。
-///
-/// 改名是**纯语法替换**——子树上同名的声明与引用一起改，与词法作用域一致，
-/// 不需要名字解析（见 0027）。
-fn rewrite_macro_body(
-    node: &Node,
-    rename: &HashMap<String, String>,
-    params: &HashMap<String, Node>,
-) -> Node {
-    // 形参：整个节点换成实参的语法
-    if node.kind == NodeKind::Name {
-        if let Some(text) = &node.text {
-            if let Some(argument) = params.get(text) {
-                return argument.clone();
-            }
-        }
-    }
-    let mut out = node.clone();
-    // 只改「承载声明或引用」的节点，避免把字段名、成员名、类型名一起改掉
-    if matches!(
-        node.kind,
-        NodeKind::Decl | NodeKind::Name | NodeKind::Param | NodeKind::Pattern
-    ) {
-        if let Some(text) = &node.text {
-            if let Some(fresh) = rename.get(text) {
-                out.text = Some(fresh.clone());
-            }
-        }
-    }
-    out.children = node
-        .children
-        .iter()
-        .map(|child| rewrite_macro_body(child, rename, params))
-        .collect();
-    out
-}
-
-/// 收集一个子树里自己声明的名字（`let` / `var` 与 `for` 绑定）。
-fn declared_names(node: &Node, out: &mut Vec<String>) {
-    match node.kind {
-        NodeKind::Decl => {
-            if let Some(name) = &node.text {
-                out.push(name.clone());
-            }
-        }
-        NodeKind::Pattern => {
-            for child in &node.children {
-                if let Some(name) = &child.text {
-                    out.push(name.clone());
-                }
-            }
-            if let Some(name) = &node.text {
-                out.push(name.clone());
-            }
-            return;
-        }
-        _ => {}
-    }
-    for child in &node.children {
-        declared_names(child, out);
-    }
-}
+// 宏展开的语法改写（形参替换 + 卫生性改名）只有一份实现，在 meta.rs：
+// 解释器与 C / LLVM 两个原生后端都用它，避免展开口径漂移（见 0027）。
 /// 收集「自己直接声明了变量」的块。其余块不建作用域——空作用域对语义没有影响，
 /// 但每轮循环都建一个就是纯开销。
 fn blocks_with_bindings(root: &Node) -> std::collections::HashSet<usize> {
@@ -1087,72 +1027,18 @@ impl<'a> Interp<'a> {
 
     /// `$name(args)$` 的展开：形参换成实参语法，宏体局部改名（见 0027）。
     fn expand_macro(&mut self, node: &Node) -> R<Value> {
-        const MAX_DEPTH: u32 = 64;
-        if self.expand_depth >= MAX_DEPTH {
-            return Err(self.err(
-                node.start,
-                format!("宏展开超过 {MAX_DEPTH} 层，疑似无限递归"),
-            ));
+        if self.expand_depth >= crate::meta::MACRO_MAX_DEPTH {
+            return Err(self.err(node.start, crate::meta::macro_depth_message()));
         }
-        let Some(inner) = node.children.first() else {
-            return Err(self.err(node.start, "宏调用缺少内容"));
-        };
-        if inner.kind != NodeKind::Call {
-            return Err(self.err(node.start, "$ ... $ 里必须是一次宏调用"));
-        }
-        let Some(callee) = inner.children.first() else {
-            return Err(self.err(node.start, "宏调用缺少名字"));
-        };
-        let Some(name) = callee.text.clone() else {
-            return Err(self.err(node.start, "宏调用缺少名字"));
-        };
+        let (name, actual) = crate::meta::macro_call_parts(node)
+            .map_err(|message| self.err(node.start, message))?;
         let Some(def) = self.macros.get(&name).cloned() else {
             return Err(self.err(node.start, format!("未定义的宏 {name}")));
         };
-
-        // 形参名按位置对应实参语法
-        let formal: Vec<String> = def
-            .children
-            .iter()
-            .filter(|c| c.kind == NodeKind::Param)
-            .filter_map(|c| c.text.clone())
-            .collect();
-        let actual: Vec<Node> = inner
-            .children
-            .iter()
-            .skip(1)
-            .filter(|c| c.kind == NodeKind::Param)
-            .filter_map(|p| p.children.first().cloned())
-            .collect();
-        if formal.len() != actual.len() {
-            return Err(self.err(
-                node.start,
-                format!(
-                    "宏 {name} 需要 {} 个参数，这里给了 {}",
-                    formal.len(),
-                    actual.len()
-                ),
-            ));
-        }
-        let params: HashMap<String, Node> = formal.into_iter().zip(actual).collect();
-
-        let Some(body) = crate::eval::body_for(&def) else {
-            return Err(self.err(node.start, format!("宏 {name} 缺少宏体")));
-        };
-
-        // 宏体自己声明的名字统一改名，防止捕获实参里的同名变量
-        let mut declared = Vec::new();
-        declared_names(body, &mut declared);
+        // 形参替换 + 宏体局部改名（共享规则见 meta.rs）
         self.expansion_seq += 1;
-        let suffix = self.expansion_seq;
-        let mut rename = HashMap::new();
-        for original in declared {
-            rename
-                .entry(original.clone())
-                .or_insert_with(|| format!("{original}${suffix}"));
-        }
-
-        let expanded = rewrite_macro_body(body, &rename, &params);
+        let expanded = crate::meta::expand(&def, &actual, &format!("${}", self.expansion_seq))
+            .map_err(|message| self.err(node.start, message))?;
         self.expand_depth += 1;
         let result = self.exec_stmt(&expanded);
         self.expand_depth -= 1;
@@ -1900,24 +1786,8 @@ fn node_span(node: &Node) -> usize {
                     .children
                     .first()
                     .ok_or_else(|| self.err(node.start, "quote 缺少内容"))?;
-                let start = self
-                    .tokens
-                    .get(block.start)
-                    .map(|t| t.start)
-                    .unwrap_or(0);
-                let end = self
-                    .tokens
-                    .get(block.end.saturating_sub(1))
-                    .map(|t| t.end)
-                    .unwrap_or(start);
-                let text = self.src[start.min(self.src.len())..end.min(self.src.len())]
-                    .trim();
-                // 去掉最外层花括号，只留里面的片段
-                let inner = text
-                    .strip_prefix('{')
-                    .and_then(|t| t.strip_suffix('}'))
-                    .unwrap_or(text)
-                    .trim();
+                // 渲染规则只有一份：C / LLVM 后端调用同一个函数（见 meta.rs）
+                let inner = crate::meta::quote_text(self.src, self.tokens, block);
                 Ok(Value::Ast(inner.to_string()))
             }
             NodeKind::Lambda => {

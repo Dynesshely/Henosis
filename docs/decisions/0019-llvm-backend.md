@@ -129,3 +129,13 @@ Windows 换行同样要在 `main` 里调 `hi_init()`，与 C 后端一致。
 - **同为 `-O2`，LLVM 相对 C 没有可测的性能优势**（差距在启动噪声内）。
 
 所以「优化路线」应理解为**优化天花板**，不是当前已兑现的加速。
+
+## 元编程的落地形状（2026-11-24 补齐）
+
+`quote` 与 `comptime` 现在两个后端都支持（规则统一在 `meta.rs`）：
+
+- `quote { ... }`：字符串常量池 + 一次 GEP，返回 `i8*`；
+- `comptime { ... }`：模块级 `@hi_ct_done.N = internal global i1` + `@hi_ct_val.N = internal global T`，`load done → br → miss 分支求值并 store → hit 分支 load`；
+- 块内 IO 在**生成期**静态拒绝。
+
+`comptime` 刻意不做常量折叠：它保留副作用、只是「只算一次」，这样与解释器的 `comptime_cache` 口径一致。

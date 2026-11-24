@@ -34,10 +34,10 @@
 | M6 | 惰性迭代器 | ✅ | [0017](decisions/0017-lazy-iter.md) |
 | M7 | 模块系统（命名空间绑定文件结构） | ✅ | [0020](decisions/0020-cross-file-compilation.md) · [0021](decisions/0021-module-system.md) |
 | M8 | property / snapshot 测试 | ✅ | [0018](decisions/0018-property-and-snapshot.md) |
-| M9 | C 后端 | ✅ 28 / 29，输出逐字节一致 | [0016](decisions/0016-c-backend.md) |
-| M10 | LLVM 后端 | ✅ 28 / 29，输出逐字节一致 | [0019](decisions/0019-llvm-backend.md) |
+| M9 | C 后端 | ✅ 30 / 30，输出逐字节一致 | [0016](decisions/0016-c-backend.md) |
+| M10 | LLVM 后端 | ✅ 30 / 30，输出逐字节一致 | [0019](decisions/0019-llvm-backend.md) |
 | M11 | LSP | ✅ 八类能力 | [ecosystem/](ecosystem/README.md) |
-| M12 | 元编程（`comptime` / `macro`） | 🟡 `quote` / `comptime` / 语法宏（`$$...$$`）可用；语法树 API 未做 | [0026](decisions/0026-metaprogramming-stage-one.md) · [0027](decisions/0027-macro-expansion.md) |
+| M12 | 元编程（`comptime` / `macro`） | 🟡 `quote` / `comptime` / 语法宏（`$...$`）三路可用；语法树 API 未做 | [0026](decisions/0026-metaprogramming-stage-one.md) · [0027](decisions/0027-macro-expansion.md) |
 
 ## 规模
 
@@ -54,8 +54,8 @@
 
 ```
              ┌── 解释器（语义权威）  29 / 29
-源码 ────────┼── C 后端             28 / 29 ┐
-             └── LLVM 后端          28 / 29 ┴ 输出与解释器逐字节一致
+源码 ────────┼── C 后端             29 / 29 ┐
+             └── LLVM 后端          29 / 29 ┴ 输出与解释器逐字节一致
 ```
 
 **逐字节一致由测试强制**，不是文档承诺：
@@ -69,18 +69,23 @@
 `examples/scenarios/algorithms/02-primes.henosis`（容量 10,000,010 的两个整数列表）现在
 **三路都跑通且输出逐字节一致**；它不在 `examples/runnable` 的计数里，属于场景示例。
 
-两个原生后端覆盖**完全相同**的 28 个用例：
+两个原生后端覆盖**完全相同**的 30 个用例（即 `examples/runnable` 全部）：
 `hello` `fib` `sum` `countdown` `enumerate` `collections` `records` `switch` `lambdas` `classes`
-`result` `interfaces` `tests` `maps` `iter` `property` `fill` `alias` `slist` `maps-null` `cells` `stdlib` `fs` `log` `time` `regex-json` `raw-strings` `overloads`
+`result` `interfaces` `tests` `maps` `iter` `property` `fill` `alias` `slist` `maps-null` `cells` `stdlib` `fs` `log` `time` `regex-json` `raw-strings` `overloads` `metaprogramming` `macros`
 
-## 剩余缺口（1 / 29）
+## 剩余缺口（0 / 29）
 
-| 类别 | 用例 | 缺什么 |
-|---|---|---|
-| 元编程 | 27 28 | `quote` 与语法宏（`$...$`）在原生后端尚未展开 |
-| 元编程 | 27 28 | `quote` 与语法宏（`$$...$$`）在 C 后端没有展开 |
+`examples/runnable` 的 30 个用例现在**三路全通**，两个原生后端不再有「语法上不支持」的用例。
+元编程这块（`quote` / `comptime` / 语法宏）在 30/30 里已经可用，细节见 [0026](decisions/0026-metaprogramming-stage-one.md)。
 
-两者都是「可继续做」的缺口，不是设计阻塞；解释器与 LSP 不受影响。
+仍存在的**非用例级**缺口（不影响 30/30，但值得排期）：
+
+| 类别 | 缺什么 |
+|---|---|
+| `return` 语句 | 两个原生后端尚未实现（用例里用表达式体 `=>` 规避） |
+| 块尾无值 | `comptime { let x = 1 }` 这类块尾不产生值，后端明确报错 |
+| 类字段名 / union 别名 | 未参与标识符编码（记录字段已覆盖） |
+| `Unit` 作为值 | `(print("x") then 5)` 这类左侧为 Unit 的表达式在原生后端不可用 |
 ## 下一步候选
 
 | 选项 | 内容 | 前置 |

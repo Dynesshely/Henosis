@@ -14,6 +14,7 @@ pub mod iter;
 pub mod json;
 pub mod llvm;
 pub mod log;
+pub mod meta;
 pub mod lsp;
 pub mod lint;
 pub mod modules;
