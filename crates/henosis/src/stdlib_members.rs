@@ -13,6 +13,7 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
     ]),
     ("DateTime", &[
         ("now", "DateTime.now() -> DateTime", true),
+        ("toIso", "t.toIso(zulu: Boolean = false) -> String", false),
         ("parse", "DateTime.parse(s: String) -> Result<DateTime, TimeError>", true),
         ("at", "t.at(zone: String) -> DateTime", false),
         ("zone", "t.zone -> String", false),
@@ -85,6 +86,7 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
         ("mean", "it.mean() -> Decimal?", false),
     ]),
     ("Json", &[
+        ("Constants.Null", "Json.Constants.Null: Json", true),
         ("serialize", "Json.serialize(v: T, indent: Integer = 0) -> Result<String, JsonError>", true),
         ("parse", "Json.parse(s: String) -> Result<T, JsonError>", true),
         ("of", "Json.of(v: T) -> Json", true),
@@ -225,6 +227,7 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
     ]),
     ("Time", &[
         ("Constants.Iso8601", "Time.Constants.Iso8601: String", true),
+        ("Constants.Iso8601Z", "Time.Constants.Iso8601Z: String", true),
         ("Constants.IsoDate", "Time.Constants.IsoDate: String", true),
         ("now", "Time.now(offsetMinutes: Integer = 0) -> DateTime", true),
         ("parse", "Time.parse(s: String) -> Result<DateTime, TimeError>", true),

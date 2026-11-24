@@ -343,9 +343,30 @@ pub extern "C" fn rt_regex_replace(
     unsafe { write_result_text(buf, cap, &replaced) }
 }
 
-/* ---- JSON ---- */
+/* ---- JSON ----
+ *
+ * 句柄内部是 `Box<henosis::json::Json>`：后端只持有不透明指针，语义全部来自
+ * `henosis::json`（解释器与原生后端共用的唯一事实源）。
+ *
+ * 构建 API（`rt_json_new_*` / `rt_json_*_set`）服务于 `Json.of` / `Json.serialize`：
+ * 每次 set 都会把子节点**深拷贝**进父节点，因此各句柄互相独立、可以各自释放。
+ */
 
-/// `Json.parse`：成功时把 `Value` 写进 `out`（须用 `rt_json_free` 释放）。
+unsafe fn json_ref<'a>(value: *mut std::ffi::c_void) -> Option<&'a henosis::json::Json> {
+    unsafe { handle_of::<henosis::json::Json>(value) }
+}
+
+unsafe fn json_mut<'a>(value: *mut std::ffi::c_void) -> Option<&'a mut henosis::json::Json> {
+    if value.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *(value as *mut henosis::json::Json) })
+    }
+}
+
+/// `Json.parse`：成功时把 `Json` 树写进 `out`（须用 `rt_json_free` 释放）。
+///
+/// 失败时同时写回错误说明、路径（"" 表示根）与字符位置，供 `e.path` / `e.position`。
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_json_parse(
     text: *const u8,
@@ -353,6 +374,10 @@ pub extern "C" fn rt_json_parse(
     out: *mut *mut std::ffi::c_void,
     err: *mut c_char,
     err_cap: usize,
+    path: *mut u8,
+    path_cap: usize,
+    position: *mut i64,
+    has_position: *mut i32,
 ) -> i32 {
     if out.is_null() {
         write_error(err, err_cap, "rt_json_parse: 输出指针为空");
@@ -362,57 +387,273 @@ pub extern "C" fn rt_json_parse(
         write_error(err, err_cap, "rt_json_parse: 输入不是合法的 UTF-8");
         return 0;
     };
-    match henosis::json::value_from_text(text) {
-        Ok(value) => {
+    match henosis::json::parse_strict(text) {
+        Ok(json) => {
             unsafe {
-                *out = Box::into_raw(Box::new(value)) as *mut std::ffi::c_void;
+                *out = Box::into_raw(Box::new(json)) as *mut std::ffi::c_void;
             }
             1
         }
-        Err(message) => {
-            write_error(err, err_cap, &message);
+        Err(error) => {
+            let info = henosis::json::JsonErrorInfo::parse(error.position, error.message);
+            write_error(err, err_cap, &info.message);
+            if !path.is_null() && path_cap > 0 {
+                write_text(path, path_cap, &info.path);
+            }
+            if !position.is_null() {
+                unsafe {
+                    *position = info.position.unwrap_or(0) as i64;
+                }
+            }
+            if !has_position.is_null() {
+                unsafe {
+                    *has_position = i32::from(info.position.is_some());
+                }
+            }
             0
         }
     }
 }
 
-/// 释放 `rt_json_parse` 返回的句柄。
+/// 释放 JSON 句柄。
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_json_free(value: *mut std::ffi::c_void) {
     if value.is_null() {
         return;
     }
     unsafe {
-        drop(Box::from_raw(value as *mut henosis::value::Value));
+        drop(Box::from_raw(value as *mut henosis::json::Json));
     }
 }
 
-/// `Json.stringify`：把句柄序列化成 JSON 文本（走两次调用协议）。
+/// `Json.stringify` / `Json.serialize(v, indent: 0)`：紧凑 JSON 文本。
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_json_stringify(
     value: *mut std::ffi::c_void,
     buf: *mut u8,
     cap: usize,
 ) -> i64 {
-    let Some(value) = (unsafe { handle_of::<henosis::value::Value>(value) }) else {
+    let Some(value) = (unsafe { json_ref(value) }) else {
         return -1;
     };
-    match henosis::json::value_to_text(value) {
-        Ok(text) => unsafe { write_result_text(buf, cap, &text) },
-        Err(_) => -1,
-    }
+    let text = henosis::json::render(value);
+    unsafe { write_result_text(buf, cap, &text) }
 }
 
-/// 句柄的 `Value::Display` 文本：`print(Json.parse(...))` 与解释器逐字节一致（走两次调用协议）。
+/// `Json.serialize(v, indent: n)`：n 为每层空格数（0 与紧凑一致）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_stringify_indent(
+    value: *mut std::ffi::c_void,
+    indent: i64,
+    buf: *mut u8,
+    cap: usize,
+) -> i64 {
+    let Some(value) = (unsafe { json_ref(value) }) else {
+        return -1;
+    };
+    let indent = usize::try_from(indent).unwrap_or(0);
+    let text = henosis::json::render_indented(value, indent);
+    unsafe { write_result_text(buf, cap, &text) }
+}
+
+/// 句柄的人读文本：`print(Json 值)` 与解释器 `Value::Display` 逐字节一致。
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_json_display(
     value: *mut std::ffi::c_void,
     buf: *mut u8,
     cap: usize,
 ) -> i64 {
-    let Some(value) = (unsafe { handle_of::<henosis::value::Value>(value) }) else {
+    let Some(value) = (unsafe { json_ref(value) }) else {
         return -1;
     };
-    let text = value.to_string();
+    let text = henosis::json::display(value);
     unsafe { write_result_text(buf, cap, &text) }
+}
+
+/// `switch` 解构用的种类编号（见 `henosis::json::KIND_*`）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_kind(value: *mut std::ffi::c_void) -> i64 {
+    match unsafe { json_ref(value) } {
+        Some(value) => henosis::json::kind(value),
+        None => 0,
+    }
+}
+
+/// `j.length`：数组 / 对象的元素数，其余为 0。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_length(value: *mut std::ffi::c_void) -> i64 {
+    match unsafe { json_ref(value) } {
+        Some(value) => henosis::json::length(value) as i64,
+        None => 0,
+    }
+}
+
+/// `Json.equal(a, b)`：深比较，对象键顺序不参与。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_equal(a: *mut std::ffi::c_void, b: *mut std::ffi::c_void) -> i32 {
+    match (unsafe { json_ref(a) }, unsafe { json_ref(b) }) {
+        (Some(a), Some(b)) => i32::from(henosis::json::equal(a, b)),
+        _ => 0,
+    }
+}
+
+/// `j.at(path)`：命中时返回**新句柄**（调用方登记并释放），否则返回空指针。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_at(
+    value: *mut std::ffi::c_void,
+    path: *const u8,
+    n: usize,
+) -> *mut std::ffi::c_void {
+    let Some(value) = (unsafe { json_ref(value) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(path) = (unsafe { text_of(path, n) }) else {
+        return std::ptr::null_mut();
+    };
+    match henosis::json::pointer(value, path) {
+        Some(found) => Box::into_raw(Box::new(found.clone())) as *mut std::ffi::c_void,
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// 深拷贝一个 JSON 句柄（把 `Json` 值嵌进正在构建的树时用）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_clone(value: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+    match unsafe { json_ref(value) } {
+        Some(value) => Box::into_raw(Box::new(value.clone())) as *mut std::ffi::c_void,
+        None => Box::into_raw(Box::new(henosis::json::Json::Null)) as *mut std::ffi::c_void,
+    }
+}
+
+/// 构建一个 JSON null 节点。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_new_null() -> *mut std::ffi::c_void {
+    Box::into_raw(Box::new(henosis::json::Json::Null)) as *mut std::ffi::c_void
+}
+
+/// 构建一个 JSON 布尔节点。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_new_bool(value: i32) -> *mut std::ffi::c_void {
+    Box::into_raw(Box::new(henosis::json::Json::Bool(value != 0))) as *mut std::ffi::c_void
+}
+
+/// 构建一个 JSON 数字节点（整数形态）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_new_int(value: i64) -> *mut std::ffi::c_void {
+    Box::into_raw(Box::new(henosis::json::Json::Num(value as f64))) as *mut std::ffi::c_void
+}
+
+/// 构建一个 JSON 数字节点（浮点形态）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_new_float(value: f64) -> *mut std::ffi::c_void {
+    Box::into_raw(Box::new(henosis::json::Json::Num(value))) as *mut std::ffi::c_void
+}
+
+/// 构建一个 JSON 字符串节点。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_new_str(
+    text: *const u8,
+    n: usize,
+) -> *mut std::ffi::c_void {
+    let text = unsafe { text_of(text, n) }.unwrap_or_default().to_string();
+    Box::into_raw(Box::new(henosis::json::Json::Str(text))) as *mut std::ffi::c_void
+}
+
+/// 构建一个长度已知的 JSON 数组（元素先按 null 占位）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_new_array(len: i64) -> *mut std::ffi::c_void {
+    let len = usize::try_from(len).unwrap_or(0);
+    Box::into_raw(Box::new(henosis::json::Json::Arr(vec![
+        henosis::json::Json::Null;
+        len
+    ]))) as *mut std::ffi::c_void
+}
+
+/// 构建一个长度已知的 JSON 对象（键先占位为空串）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_new_object(len: i64) -> *mut std::ffi::c_void {
+    let len = usize::try_from(len).unwrap_or(0);
+    Box::into_raw(Box::new(henosis::json::Json::Obj(vec![
+        (String::new(), henosis::json::Json::Null);
+        len
+    ]))) as *mut std::ffi::c_void
+}
+
+/// 设置数组的第 `index` 个元素（深拷贝子节点）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_array_set(
+    target: *mut std::ffi::c_void,
+    index: i64,
+    child: *mut std::ffi::c_void,
+) {
+    let Some(henosis::json::Json::Arr(items)) = (unsafe { json_mut(target) }) else {
+        return;
+    };
+    let index = usize::try_from(index).unwrap_or(usize::MAX);
+    if index >= items.len() {
+        return;
+    }
+    let child = unsafe { json_ref(child) }.cloned().unwrap_or(henosis::json::Json::Null);
+    items[index] = child;
+}
+
+/// 设置对象的第 `index` 个键值（深拷贝子节点）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_object_set(
+    target: *mut std::ffi::c_void,
+    index: i64,
+    key: *const u8,
+    key_n: usize,
+    child: *mut std::ffi::c_void,
+) {
+    let Some(henosis::json::Json::Obj(items)) = (unsafe { json_mut(target) }) else {
+        return;
+    };
+    let index = usize::try_from(index).unwrap_or(usize::MAX);
+    if index >= items.len() {
+        return;
+    }
+    let key = unsafe { text_of(key, key_n) }.unwrap_or_default().to_string();
+    let child = unsafe { json_ref(child) }.cloned().unwrap_or(henosis::json::Json::Null);
+    items[index] = (key, child);
+}
+
+/// `JsonBool(b)` 的载荷。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_bool_value(value: *mut std::ffi::c_void) -> i32 {
+    match unsafe { json_ref(value) } {
+        Some(henosis::json::Json::Bool(b)) => i32::from(*b),
+        _ => 0,
+    }
+}
+
+/// `JsonNumber(n)` 的载荷（整数形态）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_int_value(value: *mut std::ffi::c_void) -> i64 {
+    match unsafe { json_ref(value) } {
+        Some(henosis::json::Json::Num(n)) => *n as i64,
+        _ => 0,
+    }
+}
+
+/// `JsonNumber(n)` 的载荷（Decimal 形态）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_float_value(value: *mut std::ffi::c_void) -> f64 {
+    match unsafe { json_ref(value) } {
+        Some(henosis::json::Json::Num(n)) => *n,
+        _ => 0.0,
+    }
+}
+
+/// `JsonString(s)` 的载荷（走两次调用协议）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_json_str_value(
+    value: *mut std::ffi::c_void,
+    buf: *mut u8,
+    cap: usize,
+) -> i64 {
+    match unsafe { json_ref(value) } {
+        Some(henosis::json::Json::Str(text)) => unsafe { write_result_text(buf, cap, text) },
+        _ => -1,
+    }
 }

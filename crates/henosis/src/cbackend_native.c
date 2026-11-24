@@ -41,10 +41,30 @@ extern int32_t rt_regex_is_match(void *regex, const uint8_t *text, size_t n);
 extern int64_t rt_regex_find_count(void *regex, const uint8_t *text, size_t n);
 extern int64_t rt_regex_find_at(void *regex, const uint8_t *text, size_t n, uint64_t index, uint8_t *buf, size_t cap);
 extern int64_t rt_regex_replace(void *regex, const uint8_t *text, size_t n, const uint8_t *with, size_t with_n, uint8_t *buf, size_t cap);
-extern int32_t rt_json_parse(const uint8_t *text, size_t n, void **out, char *err, size_t err_cap);
+extern int32_t rt_json_parse(const uint8_t *text, size_t n, void **out, char *err, size_t err_cap,
+                              uint8_t *path, size_t path_cap, int64_t *position, int32_t *has_position);
 extern int64_t rt_json_stringify(void *value, uint8_t *buf, size_t cap);
+extern int64_t rt_json_stringify_indent(void *value, int64_t indent, uint8_t *buf, size_t cap);
 extern int64_t rt_json_display(void *value, uint8_t *buf, size_t cap);
 extern void rt_json_free(void *value);
+extern int64_t rt_json_kind(void *value);
+extern int64_t rt_json_length(void *value);
+extern int32_t rt_json_equal(void *a, void *b);
+extern void *rt_json_at(void *value, const uint8_t *path, size_t n);
+extern void *rt_json_clone(void *value);
+extern void *rt_json_new_null(void);
+extern void *rt_json_new_bool(int32_t value);
+extern void *rt_json_new_int(int64_t value);
+extern void *rt_json_new_float(double value);
+extern void *rt_json_new_str(const uint8_t *text, size_t n);
+extern void *rt_json_new_array(int64_t len);
+extern void *rt_json_new_object(int64_t len);
+extern void rt_json_array_set(void *target, int64_t index, void *child);
+extern void rt_json_object_set(void *target, int64_t index, const uint8_t *key, size_t key_n, void *child);
+extern int32_t rt_json_bool_value(void *value);
+extern int64_t rt_json_int_value(void *value);
+extern double rt_json_float_value(void *value);
+extern int64_t rt_json_str_value(void *value, uint8_t *buf, size_t cap);
 
 static void hi_native_fail(const char *message) {
     fprintf(stderr, "运行时错误: %s\n", message ? message : "未知错误");
@@ -216,23 +236,75 @@ static char *hi_json_to_text(hi_json *value, int display) {
     return buffer;
 }
 
-void hi_json_parse_ptr(const char *text, int *is_err, hi_json **value, const char **error) {
+static char *hi_json_to_text_indent(hi_json *value, hi_int indent) {
+    int64_t needed = rt_json_stringify_indent((void *)value, (int64_t)indent, NULL, 0);
+    if (needed < 0) {
+        return NULL;
+    }
+    char *buffer = (char *)malloc((size_t)needed + 1);
+    if (!buffer) {
+        hi_native_fail("内存分配失败");
+    }
+    if (rt_json_stringify_indent((void *)value, (int64_t)indent, (uint8_t *)buffer, (size_t)needed + 1) < 0) {
+        free(buffer);
+        return NULL;
+    }
+    return buffer;
+}
+
+/* 新句柄一律登记：作用域结束与进程退出时统一 rt_json_free。 */
+static hi_json *hi_json_take(void *raw) {
+    if (raw == NULL) {
+        return NULL;
+    }
+    hi_native_track(raw, 1);
+    return (hi_json *)raw;
+}
+
+void hi_json_parse_ptr(const char *text, int *is_err, hi_json **value, const char **error,
+                       const char **path, hi_int *position, int *has_position) {
     char *slot = hi_native_err_slot();
+    char *path_slot = hi_native_err_slot();
     void *out = NULL;
-    if (!rt_json_parse((const uint8_t *)text, strlen(text), &out, slot, 256)) {
+    int64_t pos = 0;
+    int32_t has = 0;
+    path_slot[0] = '\0';
+    if (!rt_json_parse((const uint8_t *)text, strlen(text), &out, slot, 256,
+                       (uint8_t *)path_slot, 256, &pos, &has)) {
         *is_err = 1;
         *value = NULL;
         *error = slot;
+        *path = path_slot;
+        *position = (hi_int)pos;
+        *has_position = has != 0;
         return;
     }
     *is_err = 0;
-    *value = (hi_json *)out;
+    *value = hi_json_take(out);
     *error = NULL;
-    hi_native_track(out, 1);
+    *path = "";
+    *position = 0;
+    *has_position = 0;
 }
 
+/* 兼容旧接口：Json.stringify（紧凑文本）走同一套 serialize 实现。 */
+void hi_json_serialize_ptr(hi_json *value, hi_int indent, int *is_err, const char **text,
+                           const char **error, const char **path, hi_int *position,
+                           int *has_position);
 void hi_json_stringify_ptr(hi_json *value, int *is_err, const char **text, const char **error) {
-    char *rendered = hi_json_to_text(value, 0);
+    const char *path = "";
+    hi_int position = 0;
+    int has_position = 0;
+    hi_json_serialize_ptr(value, 0, is_err, text, error, &path, &position, &has_position);
+}
+
+void hi_json_serialize_ptr(hi_json *value, hi_int indent, int *is_err, const char **text,
+                           const char **error, const char **path, hi_int *position,
+                           int *has_position) {
+    char *rendered = hi_json_to_text_indent(value, indent);
+    *path = "";
+    *position = 0;
+    *has_position = 0;
     if (!rendered) {
         *is_err = 1;
         *text = NULL;
@@ -260,6 +332,95 @@ void hi_print_json_result_fields(int is_err, hi_json *value, const char *error) 
     fputs(")", stdout);
 }
 
+void hi_print_json_str_result_fields(int is_err, const char *text, const char *error) {
+    if (is_err) {
+        fputs("Err(", stdout);
+        fputs(error ? error : "null", stdout);
+        fputs(")", stdout);
+        return;
+    }
+    fputs("Ok(", stdout);
+    fputs(text ? text : "", stdout);
+    fputs(")", stdout);
+}
+
+/* print(Json 值) / 字符串插值里的 Json 段：与解释器 Value::Display 一致。 */
+void hi_print_json_value(hi_json *value) {
+    char *text = hi_json_to_text(value, 1);
+    if (text) {
+        fputs(text, stdout);
+        free(text);
+    }
+}
+
+/* 插值需要一个 const char*：与解释器的按调用分配同一策略（见遗留风险）。 */
+const char *hi_json_display_text(hi_json *value) {
+    char *text = hi_json_to_text(value, 1);
+    return text ? text : "";
+}
+
+hi_json *hi_json_at_text(hi_json *value, const char *path) {
+    return hi_json_take(rt_json_at((void *)value, (const uint8_t *)path, strlen(path)));
+}
+
+hi_int hi_json_length_value(hi_json *value) {
+    return (hi_int)rt_json_length((void *)value);
+}
+
+hi_int hi_json_kind_value(hi_json *value) {
+    return (hi_int)rt_json_kind((void *)value);
+}
+
+int hi_json_equal_value(hi_json *a, hi_json *b) {
+    return rt_json_equal((void *)a, (void *)b) != 0;
+}
+
+hi_json *hi_json_null_value(void) {
+    return hi_json_take(rt_json_new_null());
+}
+
+hi_json *hi_json_new_null(void) { return hi_json_take(rt_json_new_null()); }
+hi_json *hi_json_new_bool(int value) { return hi_json_take(rt_json_new_bool(value != 0)); }
+hi_json *hi_json_new_int(hi_int value) { return hi_json_take(rt_json_new_int((int64_t)value)); }
+hi_json *hi_json_new_float(double value) { return hi_json_take(rt_json_new_float(value)); }
+hi_json *hi_json_new_str(const char *text) {
+    return hi_json_take(rt_json_new_str((const uint8_t *)text, strlen(text)));
+}
+hi_json *hi_json_new_array(hi_int len) { return hi_json_take(rt_json_new_array((int64_t)len)); }
+hi_json *hi_json_new_object(hi_int len) { return hi_json_take(rt_json_new_object((int64_t)len)); }
+hi_json *hi_json_clone_value(hi_json *value) { return hi_json_take(rt_json_clone((void *)value)); }
+
+void hi_json_array_set(hi_json *target, hi_int index, hi_json *child) {
+    rt_json_array_set((void *)target, (int64_t)index, (void *)child);
+}
+
+void hi_json_object_set(hi_json *target, hi_int index, const char *key, hi_json *child) {
+    rt_json_object_set((void *)target, (int64_t)index, (const uint8_t *)key, strlen(key), (void *)child);
+}
+
+int hi_json_bool_value(hi_json *value) { return rt_json_bool_value((void *)value) != 0; }
+
+hi_int hi_json_int_value(hi_json *value) { return (hi_int)rt_json_int_value((void *)value); }
+
+double hi_json_float_value(hi_json *value) { return rt_json_float_value((void *)value); }
+
+/* JsonString(s) 的载荷：两次调用协议。 */
+const char *hi_json_str_text(hi_json *value) {
+    int64_t needed = rt_json_str_value((void *)value, NULL, 0);
+    if (needed < 0) {
+        return "";
+    }
+    char *buffer = (char *)malloc((size_t)needed + 1);
+    if (!buffer) {
+        hi_native_fail("内存分配失败");
+    }
+    if (rt_json_str_value((void *)value, (uint8_t *)buffer, (size_t)needed + 1) < 0) {
+        free(buffer);
+        return "";
+    }
+    return buffer;
+}
+
 /* ---- C 后端用的薄包装（结构体返回值只在 C 侧使用） ---- */
 
 typedef struct {
@@ -268,11 +429,33 @@ typedef struct {
     const char *error;
 } hi_regex_result;
 
+/* Json 的两种 Result：树（parse）与文本（serialize）。
+ * 两个结构体布局刻意不同，但都带 path / position 供 e.path / e.position 读取。 */
 typedef struct {
     int is_err;
     hi_json *value;
     const char *error;
+    const char *path;
+    hi_int position;
+    int has_position;
 } hi_json_result;
+
+typedef struct {
+    int is_err;
+    const char *text;
+    const char *error;
+    const char *path;
+    hi_int position;
+    int has_position;
+} hi_json_str_result;
+
+/* switch 的 Err(e) 绑定：JsonError 的可见字段（e.message() / e.path / e.position）。 */
+typedef struct {
+    const char *message;
+    const char *path;
+    hi_int position;
+    int has_position;
+} hi_json_error;
 
 hi_regex_result hi_regex_compile_text(const char *pattern) {
     hi_regex_result result;
@@ -282,13 +465,47 @@ hi_regex_result hi_regex_compile_text(const char *pattern) {
 
 hi_json_result hi_json_parse_text(const char *text) {
     hi_json_result result;
-    hi_json_parse_ptr(text, &result.is_err, &result.value, &result.error);
+    hi_json_parse_ptr(text, &result.is_err, &result.value, &result.error,
+                      &result.path, &result.position, &result.has_position);
     return result;
 }
 
+hi_json_str_result hi_json_serialize_text(hi_json *value, hi_int indent) {
+    hi_json_str_result result;
+    hi_json_serialize_ptr(value, indent, &result.is_err, &result.text, &result.error,
+                          &result.path, &result.position, &result.has_position);
+    return result;
+}
+
+/* 静态类型不可序列化（闭包 / 函数 / 正则 / 迭代器）：后端直接造一个 Err，
+ * 错误文案与解释器 json::from_value 的拒绝文案逐字节一致。 */
+void hi_json_serialize_unsupported_ptr(int *is_err, const char **text, const char **error,
+                                       const char **path, hi_int *position, int *has_position,
+                                       const char *message) {
+    *is_err = 1;
+    *text = NULL;
+    *error = message;
+    *path = "";
+    *position = 0;
+    *has_position = 0;
+}
+
+hi_json_str_result hi_json_serialize_unsupported(const char *message) {
+    hi_json_str_result result;
+    hi_json_serialize_unsupported_ptr(&result.is_err, &result.text, &result.error,
+                                      &result.path, &result.position, &result.has_position,
+                                      message);
+    return result;
+}
+
+/* 兼容旧接口：Json.stringify → 紧凑文本的 hi_str_result。 */
 hi_str_result hi_json_stringify_text(hi_json *value) {
     hi_str_result result;
-    hi_json_stringify_ptr(value, &result.is_err, &result.value, &result.error);
+    const char *path = "";
+    hi_int position = 0;
+    int has_position = 0;
+    hi_json_serialize_ptr(value, 0, &result.is_err, &result.value, &result.error,
+                          &path, &position, &has_position);
     return result;
 }
 

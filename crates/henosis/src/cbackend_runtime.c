@@ -88,6 +88,17 @@ void hi_fmt_float(char *slot, hi_float value) {
     hi_fmt_append(slot, buffer);
 }
 
+void hi_fmt_int(char *slot, hi_int value);
+
+/* 可选整数：与 hi_print_opt_int 一致——缺失写 "null"（见 JsonError.position）。 */
+void hi_fmt_opt_int(char *slot, int has, hi_int value) {
+    if (has) {
+        hi_fmt_int(slot, value);
+    } else {
+        hi_fmt_str(slot, "null");
+    }
+}
+
 void hi_fmt_ilist(char *slot, hi_int len, hi_int *items) {
     hi_fmt_str(slot, "[");
     for (hi_int i = 0; i < len; i++) {

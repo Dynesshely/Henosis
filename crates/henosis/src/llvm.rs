@@ -93,6 +93,10 @@ pub struct Llvm<'a> {
     regex_result_vars: HashSet<String>,
     /// 变量名 → 是 Result<JSON 值, String>
     json_result_vars: HashSet<String>,
+    /// 变量名 → 是 Result<String, JsonError>（Json.serialize 的产物）
+    json_str_result_vars: HashSet<String>,
+    /// 变量名 → 是 JSON 错误对象（switch 的 Err(e) 绑定）
+    json_error_vars: HashSet<String>,
     /// 当前函数入口块里待发射的 alloca（循环内的临时量必须放这里，否则每轮涨栈）
     entry_allocas: Vec<String>,
 }
@@ -155,6 +159,8 @@ pub fn compile(src: &str) -> Result<String, String> {
         json_vars: HashSet::new(),
         regex_result_vars: HashSet::new(),
         json_result_vars: HashSet::new(),
+        json_str_result_vars: HashSet::new(),
+        json_error_vars: HashSet::new(),
         entry_allocas: Vec::new(),
     };
     backend.emit_program(&parsed.root)?;
@@ -483,7 +489,10 @@ impl<'a> Llvm<'a> {
         out.push_str("%hi_regex = type opaque\n");
         out.push_str("%hi_json = type opaque\n");
         out.push_str("%hi_regex_result = type { i32, %hi_regex*, i8* }\n");
-        out.push_str("%hi_json_result = type { i32, %hi_json*, i8* }\n");
+        // Json 的两种 Result：默认带 path / position（e.path / e.position）
+        out.push_str("%hi_json_result = type { i32, %hi_json*, i8*, i8*, i64, i32 }\n");
+        out.push_str("%hi_json_str_result = type { i32, i8*, i8*, i8*, i64, i32 }\n");
+        out.push_str("%hi_json_error = type { i8*, i8*, i64, i32 }\n");
         out.push_str("declare %hi_cell* @hi_cell_new(i64)\n");
         out.push_str("declare i64 @hi_cell_after(%hi_cell*, i64)\n");
         out.push_str("declare i64 @hi_cell_before(%hi_cell*, i64)\n");
@@ -633,14 +642,36 @@ impl<'a> Llvm<'a> {
             out.push_str("declare i32 @hi_regex_is_match_text(%hi_regex*, i8*);\n");
             out.push_str("declare void @hi_regex_find_all_ptr(%hi_regex*, i8*, i64*, i8***);\n");
             out.push_str("declare i8* @hi_regex_replace_text(%hi_regex*, i8*, i8*);\n");
-            out.push_str("declare void @hi_json_parse_ptr(i8*, i32*, %hi_json**, i8**);\n");
+            out.push_str("declare void @hi_json_parse_ptr(i8*, i32*, %hi_json**, i8**, i8**, i64*, i32*);\n");
             out.push_str("declare void @hi_json_stringify_ptr(%hi_json*, i32*, i8**, i8**);\n");
             out.push_str("declare void @hi_print_json_result_fields(i32, %hi_json*, i8*);\n");
+            out.push_str("declare void @hi_print_json_str_result_fields(i32, i8*, i8*);\n");
+            out.push_str("declare void @hi_print_json_value(%hi_json*);\n");
+            out.push_str("declare i64 @hi_json_kind_value(%hi_json*);\n");
+            out.push_str("declare i64 @hi_json_length_value(%hi_json*);\n");
+            out.push_str("declare %hi_json* @hi_json_at_text(%hi_json*, i8*);\n");
+            out.push_str("declare %hi_json* @hi_json_null_value();\n");
+            out.push_str("declare %hi_json* @hi_json_clone_value(%hi_json*);\n");
+            out.push_str("declare i8* @hi_json_str_text(%hi_json*);\n");
+            out.push_str("declare i8* @hi_json_display_text(%hi_json*);\n");
+            out.push_str("declare i32 @hi_json_bool_value(%hi_json*);\n");
+            out.push_str("declare double @hi_json_float_value(%hi_json*);\n");
+            out.push_str("declare %hi_json* @hi_json_new_object(i64);\n");
+            out.push_str("declare %hi_json* @hi_json_new_int(i64);\n");
+            out.push_str("declare %hi_json* @hi_json_new_float(double);\n");
+            out.push_str("declare %hi_json* @hi_json_new_str(i8*);\n");
+            out.push_str("declare %hi_json* @hi_json_new_bool(i32);\n");
+            out.push_str("declare %hi_json* @hi_json_new_null();\n");
+            out.push_str("declare void @hi_json_object_set(%hi_json*, i64, i8*, %hi_json*);\n");
+            out.push_str("declare i32 @hi_json_equal_value(%hi_json*, %hi_json*);\n");
+            out.push_str("declare void @hi_json_serialize_ptr(%hi_json*, i64, i32*, i8**, i8**, i8**, i64*, i32*);\n");
+            out.push_str("declare void @hi_json_serialize_unsupported_ptr(i32*, i8**, i8**, i8**, i64*, i32*, i8*);\n");
             out.push_str("declare i64 @hi_native_mark();\n");
             out.push_str("declare void @hi_native_release(i64);\n");
         }
         out.push_str("declare i8* @hi_fmt_begin();\n");
         out.push_str("declare void @hi_fmt_str(i8*, i8*);\n");
+        out.push_str("declare void @hi_fmt_opt_int(i8*, i32, i64);\n");
         out.push_str("declare void @hi_fmt_int(i8*, i64);\n");
         out.push_str("declare void @hi_fmt_float(i8*, double);\n");
         out.push_str("declare void @hi_fmt_ilist(i8*, i64, i64*);\n");
@@ -923,6 +954,9 @@ impl<'a> Llvm<'a> {
                 | "Map.from"
                 | "Regex.compile"
                 | "Json.parse"
+                | "Json.of"
+                | "Json.serialize"
+                | "Json.equal"
                 | "Json.stringify"
         ) {
             return Ok(None);
@@ -988,8 +1022,14 @@ impl<'a> Llvm<'a> {
                 self.line(format!("store %hi_json* null, %hi_json** {value}"));
                 let error = self.entry_alloca("i8*");
                 self.line(format!("store i8* null, i8** {error}"));
+                let path = self.entry_alloca("i8*");
+                self.line(format!("store i8* null, i8** {path}"));
+                let position = self.entry_alloca("i64");
+                self.line(format!("store i64 0, i64* {position}"));
+                let has_position = self.entry_alloca("i32");
+                self.line(format!("store i32 0, i32* {has_position}"));
                 self.line(format!(
-                    "call void @hi_json_parse_ptr(i8* {arg}, i32* {flag}, %hi_json** {value}, i8** {error})"
+                    "call void @hi_json_parse_ptr(i8* {arg}, i32* {flag}, %hi_json** {value}, i8** {error}, i8** {path}, i64* {position}, i32* {has_position})"
                 ));
                 let is_err = self.fresh();
                 self.line(format!("{is_err} = load i32, i32* {flag}"));
@@ -997,19 +1037,147 @@ impl<'a> Llvm<'a> {
                 self.line(format!("{handle} = load %hi_json*, %hi_json** {value}"));
                 let message = self.fresh();
                 self.line(format!("{message} = load i8*, i8** {error}"));
-                let part = self.fresh();
+                let path_value = self.fresh();
+                self.line(format!("{path_value} = load i8*, i8** {path}"));
+                let position_value = self.fresh();
+                self.line(format!("{position_value} = load i64, i64* {position}"));
+                let has_value = self.fresh();
+                self.line(format!("{has_value} = load i32, i32* {has_position}"));
+                let mut current = self.fresh();
                 self.line(format!(
-                    "{part} = insertvalue %hi_json_result zeroinitializer, i32 {is_err}, 0"
+                    "{current} = insertvalue %hi_json_result zeroinitializer, i32 {is_err}, 0"
                 ));
-                let with_value = self.fresh();
+                for (index, (ty, value)) in [
+                    ("%hi_json*", handle.clone()),
+                    ("i8*", message.clone()),
+                    ("i8*", path_value.clone()),
+                    ("i64", position_value.clone()),
+                    ("i32", has_value.clone()),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let next = self.fresh();
+                    self.line(format!(
+                        "{next} = insertvalue %hi_json_result {current}, {ty} {value}, {}",
+                        index + 1
+                    ));
+                    current = next;
+                }
+                Ok(Some((current, "%hi_json_result".to_string())))
+            }
+            "Json.of" => {
+                let Some(expr) = first_expr else {
+                    return Err("Json.of 需要一个值".into());
+                };
+                let (value, ty) = self.emit_expr(expr)?;
+                let tree = self.build_json_tree(&value, &ty)?;
+                Ok(Some((tree, "%hi_json*".to_string())))
+            }
+            "Json.serialize" => {
+                let Some(expr) = first_expr else {
+                    return Err("Json.serialize 需要一个值".into());
+                };
+                let (value, ty) = self.emit_expr(expr)?;
+                self.used_native = true;
+                let indent = match params.get(1).and_then(|p| p.children.first()) {
+                    Some(expr) => {
+                        let (code, code_ty) = self.emit_expr(expr)?;
+                        if code_ty == "double" {
+                            let cast = self.fresh();
+                            self.line(format!("{cast} = fptosi double {code} to i64"));
+                            cast
+                        } else {
+                            code
+                        }
+                    }
+                    None => "0".to_string(),
+                };
+                let flag = self.entry_alloca("i32");
+                self.line(format!("store i32 0, i32* {flag}"));
+                let text = self.entry_alloca("i8*");
+                self.line(format!("store i8* null, i8** {text}"));
+                let error = self.entry_alloca("i8*");
+                self.line(format!("store i8* null, i8** {error}"));
+                let path = self.entry_alloca("i8*");
+                self.line(format!("store i8* null, i8** {path}"));
+                let position = self.entry_alloca("i64");
+                self.line(format!("store i64 0, i64* {position}"));
+                let has_position = self.entry_alloca("i32");
+                self.line(format!("store i32 0, i32* {has_position}"));
+                // 不可序列化的静态类型：运行时 Err，文案与解释器一致
+                let unsupported = match ty.as_str() {
+                    "%hi_regex*" => Some("正则对象不能序列化为 JSON"),
+                    _ => None,
+                };
+                if let Some(message) = unsupported {
+                    let (name, len) = self.string_constant(message);
+                    let pointer = self.fresh();
+                    self.line(format!(
+                        "{pointer} = getelementptr inbounds [{len} x i8], [{len} x i8]* {name}, i64 0, i64 0"
+                    ));
+                    self.line(format!(
+                        "call void @hi_json_serialize_unsupported_ptr(i32* {flag}, i8** {text}, i8** {error}, i8** {path}, i64* {position}, i32* {has_position}, i8* {pointer})"
+                    ));
+                } else {
+                    let tree = self.build_json_tree(&value, &ty)?;
+                    self.line(format!(
+                        "call void @hi_json_serialize_ptr(%hi_json* {tree}, i64 {indent}, i32* {flag}, i8** {text}, i8** {error}, i8** {path}, i64* {position}, i32* {has_position})"
+                    ));
+                }
+                let is_err = self.fresh();
+                self.line(format!("{is_err} = load i32, i32* {flag}"));
+                let rendered = self.fresh();
+                self.line(format!("{rendered} = load i8*, i8** {text}"));
+                let message = self.fresh();
+                self.line(format!("{message} = load i8*, i8** {error}"));
+                let path_value = self.fresh();
+                self.line(format!("{path_value} = load i8*, i8** {path}"));
+                let position_value = self.fresh();
+                self.line(format!("{position_value} = load i64, i64* {position}"));
+                let has_value = self.fresh();
+                self.line(format!("{has_value} = load i32, i32* {has_position}"));
+                let mut current = self.fresh();
                 self.line(format!(
-                    "{with_value} = insertvalue %hi_json_result {part}, %hi_json* {handle}, 1"
+                    "{current} = insertvalue %hi_json_str_result zeroinitializer, i32 {is_err}, 0"
                 ));
-                let complete = self.fresh();
+                for (index, (field_ty, field)) in [
+                    ("i8*", rendered.clone()),
+                    ("i8*", message.clone()),
+                    ("i8*", path_value.clone()),
+                    ("i64", position_value.clone()),
+                    ("i32", has_value.clone()),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let next = self.fresh();
+                    self.line(format!(
+                        "{next} = insertvalue %hi_json_str_result {current}, {field_ty} {field}, {}",
+                        index + 1
+                    ));
+                    current = next;
+                }
+                Ok(Some((current, "%hi_json_str_result".to_string())))
+            }
+            "Json.equal" => {
+                let Some(left) = first_expr else {
+                    return Err("Json.equal 需要两个 Json".into());
+                };
+                let Some(right) = params.get(1).and_then(|p| p.children.first()) else {
+                    return Err("Json.equal 需要两个 Json".into());
+                };
+                let (left, left_ty) = self.emit_expr(left)?;
+                let (right, right_ty) = self.emit_expr(right)?;
+                if left_ty != "%hi_json*" || right_ty != "%hi_json*" {
+                    return Err("Json.equal 的两个实参都必须是 Json".into());
+                }
+                self.used_native = true;
+                let result = self.fresh();
                 self.line(format!(
-                    "{complete} = insertvalue %hi_json_result {with_value}, i8* {message}, 2"
+                    "{result} = call i32 @hi_json_equal_value(%hi_json* {left}, %hi_json* {right})"
                 ));
-                Ok(Some((complete, "%hi_json_result".to_string())))
+                Ok(Some((result, "i32".to_string())))
             }
             "Json.stringify" => {
                 let Some(expr) = first_expr else {
@@ -1973,11 +2141,45 @@ impl<'a> Llvm<'a> {
                 .nth(index)
         };
         match method {
-            "toIso" | "toDate" | "toTime" => {
+            // toIso(zulu: Boolean = false)：zulu 为真时走 FORMAT_ISO_Z（UTC 写 Z）
+            "toIso" => {
+                let kind = match param(0) {
+                    Some(expr) => {
+                        let (value, ty) = self.emit_expr(expr)?;
+                        let value = if ty == "i32" {
+                            value
+                        } else {
+                            self.widen(&value, &ty, "i32")?
+                        };
+                        let nonzero = self.fresh();
+                        self.line(format!("{nonzero} = icmp ne i32 {value}, 0"));
+                        let selected = self.fresh();
+                        self.line(format!(
+                            "{selected} = select i1 {nonzero}, i32 {}, i32 {}",
+                            crate::time::FORMAT_ISO_Z,
+                            crate::time::FORMAT_ISO
+                        ));
+                        selected
+                    }
+                    None => crate::time::FORMAT_ISO.to_string(),
+                };
+                let buffer = self.fresh();
+                self.line(format!("{buffer} = alloca [64 x i8]"));
+                let pointer = self.fresh();
+                self.line(format!(
+                    "{pointer} = getelementptr inbounds [64 x i8], [64 x i8]* {buffer}, i64 0, i64 0"
+                ));
+                let written = self.fresh();
+                self.line(format!(
+                    "{written} = call i64 @rt_time_format(i64 {millis}, i64 {offset}, i32 {kind}, i8* {pointer}, i64 64)"
+                ));
+                let _ = written;
+                Ok((pointer, "i8*".to_string()))
+            }
+            "toDate" | "toTime" => {
                 let kind = match method {
                     "toDate" => crate::time::FORMAT_DATE,
-                    "toTime" => crate::time::FORMAT_TIME,
-                    _ => crate::time::FORMAT_ISO,
+                    _ => crate::time::FORMAT_TIME,
                 };
                 let buffer = self.fresh();
                 self.line(format!("{buffer} = alloca [64 x i8]"));
@@ -2317,6 +2519,10 @@ impl<'a> Llvm<'a> {
                     "%hi_regex_result".to_string()
                 } else if self.json_result_vars.contains(&name) {
                     "%hi_json_result".to_string()
+                } else if self.json_str_result_vars.contains(&name) {
+                    "%hi_json_str_result".to_string()
+                } else if self.json_error_vars.contains(&name) {
+                    "%hi_json_error".to_string()
                 } else {
                     "i64".to_string()
                 }
@@ -2341,6 +2547,12 @@ impl<'a> Llvm<'a> {
                         | "is not"
                 ) {
                     "i32".to_string()
+                } else if op == "??" {
+                    // 非空左值原样取左：结果类型与左值一致（Json? / 可空类型）
+                    node.children
+                        .first()
+                        .map(|left| self.expr_type_of(left))
+                        .unwrap_or_else(|| "i64".to_string())
                 } else {
                     "i64".to_string()
                 }
@@ -2375,6 +2587,9 @@ impl<'a> Llvm<'a> {
                         "Log.enabled" => return "i32".to_string(),
                         "Regex.compile" => return "%hi_regex_result".to_string(),
                         "Json.parse" => return "%hi_json_result".to_string(),
+                        "Json.of" => return "%hi_json*".to_string(),
+                        "Json.serialize" => return "%hi_json_str_result".to_string(),
+                        "Json.equal" => return "i32".to_string(),
                         "Json.stringify" => return "%hi_str_result".to_string(),
                         "Time.now" | "DateTime.now" => return "%hi_datetime".to_string(),
                         "Time.duration" => return "%hi_duration".to_string(),
@@ -2488,6 +2703,12 @@ impl<'a> Llvm<'a> {
                     ("%hi_regex*", "isMatch") => "i32".to_string(),
                     ("%hi_regex*", "findAll") => "%hi_slist".to_string(),
                     ("%hi_regex*", "replace") => "i8*".to_string(),
+                    ("%hi_json*", "at") => "%hi_json*".to_string(),
+                    ("%hi_json*", "length") => "i64".to_string(),
+                    ("%hi_json*", "isEmpty") => "i32".to_string(),
+                    ("%hi_json_error", "message") => "i8*".to_string(),
+                    ("%hi_json_error", "path") => "i8*".to_string(),
+                    ("%hi_json_error", "position") => "%hi_opt_int".to_string(),
                     _ => "i64".to_string(),
                 }
             }
@@ -2523,6 +2744,9 @@ impl<'a> Llvm<'a> {
                     if crate::time::time_constant(&path).is_some() {
                         return "i8*".to_string();
                     }
+                    if path == "Json.Constants.Null" {
+                        return "%hi_json*".to_string();
+                    }
                 }
                 let label = node.text.clone().unwrap_or_default();
                 let field = label.trim_start_matches("?.").trim_start_matches('.');
@@ -2534,11 +2758,51 @@ impl<'a> Llvm<'a> {
                     .first()
                     .map(|inner| self.expr_type_of(inner))
                     .unwrap_or_default();
+                if base_ty == "%hi_json_error" {
+                    return match field {
+                        "path" | "message" => "i8*",
+                        "position" => "%hi_opt_int",
+                        _ => "i64",
+                    }
+                    .to_string();
+                }
                 if let Some(record) = base_ty.strip_suffix('*') {
                     if let Some(fields) = self.records.get(record) {
                         if let Some((_, ty)) = fields.iter().find(|(f, _)| f == field) {
                             return ty.clone();
                         }
+                    }
+                }
+                "i64".to_string()
+            }
+            // switch 表达式：结果类型取首个分支的尾表达式；尾是 Ok/Err 绑定时按 Result 定
+            NodeKind::SwitchExpr => {
+                let subject_ty = node
+                    .children
+                    .first()
+                    .map(|subject| self.expr_type_of(subject))
+                    .unwrap_or_default();
+                let arm = node
+                    .children
+                    .iter()
+                    .find(|c| c.kind == NodeKind::Block)
+                    .and_then(|body| {
+                        body.children
+                            .iter()
+                            .find(|arm| arm.kind == NodeKind::Binary && arm.children.len() >= 2)
+                    });
+                if let Some(arm) = arm {
+                    if let Some(tail) = crate::cbackend::switch_arm_value(&arm.children[1]) {
+                        if tail.kind == NodeKind::Name {
+                            if let Some(binding) = crate::cbackend::switch_binding_name(&arm.children[0]) {
+                                if tail.text.as_deref() == Some(binding.as_str()) {
+                                    if let Some(ty) = result_payload_type(&subject_ty) {
+                                        return ty.to_string();
+                                    }
+                                }
+                            }
+                        }
+                        return self.expr_type_of(tail);
                     }
                 }
                 "i64".to_string()
@@ -2982,6 +3246,8 @@ impl<'a> Llvm<'a> {
         self.json_vars.clear();
         self.regex_result_vars.clear();
         self.json_result_vars.clear();
+        self.json_str_result_vars.clear();
+        self.json_error_vars.clear();
     }
 
     /// 绑定一个形参：record / class 以指针传入，直接把实参寄存器当作栈槽；
@@ -3311,6 +3577,25 @@ impl<'a> Llvm<'a> {
         let Some(value_node) = value_node else {
             return Err(format!("声明 {name} 缺少初始值"));
         };
+        // Json.parse 的目标类型：LLVM 侧只支持 Json 树；Result<记录> 没有载体。
+        if call_qualified(value_node).as_deref() == Some("Json.parse") {
+            if let Some(annotation) = Self::type_node_of(node) {
+                if annotation.text.as_deref() == Some("Result") {
+                    let inner = annotation
+                        .children
+                        .first()
+                        .and_then(|ty| ty.text.clone())
+                        .unwrap_or_default();
+                    if !inner.is_empty() && inner != "Json" {
+                        return Err(format!(
+                            "LLVM 后端暂不支持带目标类型的 Json.parse（Result<{inner}>）：\
+                             原生后端的 Result 载荷是整数 / 文本，没有记录载体；\
+                             请改用 Json 目标类型 + at(...) 取字段，见 docs/stdlib/core/json.md「原生后端边界」"
+                        ));
+                    }
+                }
+            }
+        }
         // let x = expr? —— 失败时原样向上返回
         if value_node.kind == NodeKind::Postfix && value_node.text.as_deref() == Some("?") {
             let Some(inner) = value_node.children.first() else {
@@ -3551,6 +3836,15 @@ impl<'a> Llvm<'a> {
     }
 
     fn emit_switch(&mut self, node: &Node) -> Result<(), String> {
+        self.emit_switch_with(node, |backend, arm| backend.emit_stmt(arm))
+    }
+
+    /// switch 的公共骨架（语句与表达式共用）：分支体交给调用方生成。
+    fn emit_switch_with(
+        &mut self,
+        node: &Node,
+        mut branch: impl FnMut(&mut Self, &Node) -> Result<(), String>,
+    ) -> Result<(), String> {
         let subject = node
             .children
             .first()
@@ -3599,10 +3893,16 @@ impl<'a> Llvm<'a> {
                         .find(|c| c.kind == NodeKind::Param)
                         .and_then(|p| p.children.first())
                         .and_then(|b| b.text.clone())
-                        .ok_or_else(|| "Result 模式缺少绑定".to_string())?;
+                        .ok_or_else(|| "结果模式缺少绑定".to_string())?;
                     let tag = match callee.as_str() {
                         "Ok" => "0",
                         "Err" => "1",
+                        // Json 的封闭 union：按种类编号分派（见 json.rs KIND_*）
+                        "JsonBool" => "2",
+                        "JsonNumber" => "3",
+                        "JsonString" => "4",
+                        "JsonArray" => "5",
+                        "JsonObject" => "6",
                         other => return Err(format!("LLVM 后端不支持该模式 {other}")),
                     };
                     binding = Some((callee, name.clone()));
@@ -3610,9 +3910,13 @@ impl<'a> Llvm<'a> {
                 }
                 NodeKind::Name => {
                     let name = inner.text.clone().unwrap_or_default();
-                    match self.variants.iter().position(|v| *v == name) {
-                        Some(index) => Some(index.to_string()),
-                        None => return Err(format!("LLVM 后端不支持 switch 绑定 {name}")),
+                    if let Some(kind) = json_kind_code(&name) {
+                        Some(kind.to_string())
+                    } else {
+                        match self.variants.iter().position(|v| *v == name) {
+                            Some(index) => Some(index.to_string()),
+                            None => return Err(format!("LLVM 后端不支持 switch 绑定 {name}")),
+                        }
                     }
                 }
                 NodeKind::Literal => Some(self.emit_literal(inner)?.0),
@@ -3637,6 +3941,7 @@ impl<'a> Llvm<'a> {
                         || ty == "%hi_dt_result"
                         || ty == "%hi_regex_result"
                         || ty == "%hi_json_result"
+                        || ty == "%hi_json_str_result"
                     {
                         let flag_ptr = self.fresh();
                         self.line(format!(
@@ -3654,6 +3959,18 @@ impl<'a> Llvm<'a> {
                         } else {
                             (failed, "i1".to_string())
                         }
+                    } else if ty == "%hi_json*" {
+                        // 模式里的 expected 是 Json 种类编号
+                        let loaded = self.fresh();
+                        self.line(format!("{loaded} = load %hi_json*, %hi_json** {subject_slot}"));
+                        self.used_native = true;
+                        let kind = self.fresh();
+                        self.line(format!(
+                            "{kind} = call i64 @hi_json_kind_value(%hi_json* {loaded})"
+                        ));
+                        let cmp = self.fresh();
+                        self.line(format!("{cmp} = icmp eq i64 {kind}, {expected}"));
+                        (cmp, "i1".to_string())
                     } else {
                         let loaded = self.fresh();
                         self.line(format!("{loaded} = load {ty}, {ty}* {subject_slot}"));
@@ -3684,11 +4001,126 @@ impl<'a> Llvm<'a> {
             if let Some((kind, variable)) = &arm.binding {
                 let variable = variable.clone();
                 let field: usize = if kind == "Ok" { 1 } else { 2 };
-                let pointer = self.fresh();
-                self.line(format!(
-                    "{pointer} = getelementptr {ty}, {ty}* {subject_slot}, i32 0, i32 {field}"
-                ));
-                if kind == "Ok" && ty == "%hi_fresult" {
+                // Json 变体模式直接读主语句柄，不按字段偏移取值（%hi_json* 是不透明指针）
+                let pointer = if kind.starts_with("Json") {
+                    String::new()
+                } else {
+                    let pointer = self.fresh();
+                    self.line(format!(
+                        "{pointer} = getelementptr {ty}, {ty}* {subject_slot}, i32 0, i32 {field}"
+                    ));
+                    pointer
+                };
+                if kind == "JsonObject" || kind == "JsonArray" {
+                    // 容器解构：绑定容器本身（可 .length），不是独立 Map / List
+                    let slot = format!("%{variable}.value.{}", self.counter);
+                    self.counter += 1;
+                    self.line(format!("{slot} = alloca %hi_json*"));
+                    let loaded = self.fresh();
+                    self.line(format!("{loaded} = load %hi_json*, %hi_json** {subject_slot}"));
+                    self.line(format!("store %hi_json* {loaded}, %hi_json** {slot}"));
+                    self.slots.insert(variable.clone(), slot);
+                    self.json_vars.insert(variable);
+                } else if kind == "JsonBool" {
+                    let slot = format!("%{variable}.value.{}", self.counter);
+                    self.counter += 1;
+                    self.line(format!("{slot} = alloca i32"));
+                    let loaded = self.fresh();
+                    self.line(format!("{loaded} = load %hi_json*, %hi_json** {subject_slot}"));
+                    self.used_native = true;
+                    let inner = self.fresh();
+                    self.line(format!(
+                        "{inner} = call i32 @hi_json_bool_value(%hi_json* {loaded})"
+                    ));
+                    self.line(format!("store i32 {inner}, i32* {slot}"));
+                    self.slots.insert(variable.clone(), slot);
+                } else if kind == "JsonNumber" {
+                    let slot = format!("%{variable}.value.{}", self.counter);
+                    self.counter += 1;
+                    self.line(format!("{slot} = alloca double"));
+                    let loaded = self.fresh();
+                    self.line(format!("{loaded} = load %hi_json*, %hi_json** {subject_slot}"));
+                    self.used_native = true;
+                    let inner = self.fresh();
+                    self.line(format!(
+                        "{inner} = call double @hi_json_float_value(%hi_json* {loaded})"
+                    ));
+                    self.line(format!("store double {inner}, double* {slot}"));
+                    self.slots.insert(variable.clone(), slot);
+                    self.float_vars.insert(variable);
+                } else if kind == "JsonString" {
+                    let slot = format!("%{variable}.value.{}", self.counter);
+                    self.counter += 1;
+                    self.line(format!("{slot} = alloca i8*"));
+                    let loaded = self.fresh();
+                    self.line(format!("{loaded} = load %hi_json*, %hi_json** {subject_slot}"));
+                    self.used_native = true;
+                    let inner = self.fresh();
+                    self.line(format!(
+                        "{inner} = call i8* @hi_json_str_text(%hi_json* {loaded})"
+                    ));
+                    self.line(format!("store i8* {inner}, i8** {slot}"));
+                    self.slots.insert(variable.clone(), slot);
+                    self.str_vars.insert(variable);
+                } else if kind == "Ok" && ty == "%hi_json_str_result" {
+                    let slot = format!("%{variable}.value.{}", self.counter);
+                    self.counter += 1;
+                    self.line(format!("{slot} = alloca i8*"));
+                    let pointer = self.fresh();
+                    self.line(format!(
+                        "{pointer} = getelementptr {ty}, {ty}* {subject_slot}, i32 0, i32 1"
+                    ));
+                    let loaded = self.fresh();
+                    self.line(format!("{loaded} = load i8*, i8** {pointer}"));
+                    self.line(format!("store i8* {loaded}, i8** {slot}"));
+                    self.slots.insert(variable.clone(), slot);
+                    self.str_vars.insert(variable);
+                } else if kind == "Err"
+                    && (ty == "%hi_json_result" || ty == "%hi_json_str_result")
+                {
+                    let slot = format!("%{variable}.err.{}", self.counter);
+                    self.counter += 1;
+                    self.line(format!("{slot} = alloca %hi_json_error"));
+                    let message = self.fresh();
+                    self.line(format!("{message} = load i8*, i8** {pointer}"));
+                    let path_ptr = self.fresh();
+                    self.line(format!(
+                        "{path_ptr} = getelementptr {ty}, {ty}* {subject_slot}, i32 0, i32 3"
+                    ));
+                    let path = self.fresh();
+                    self.line(format!("{path} = load i8*, i8** {path_ptr}"));
+                    let position_ptr = self.fresh();
+                    self.line(format!(
+                        "{position_ptr} = getelementptr {ty}, {ty}* {subject_slot}, i32 0, i32 4"
+                    ));
+                    let position = self.fresh();
+                    self.line(format!("{position} = load i64, i64* {position_ptr}"));
+                    let has_ptr = self.fresh();
+                    self.line(format!(
+                        "{has_ptr} = getelementptr {ty}, {ty}* {subject_slot}, i32 0, i32 5"
+                    ));
+                    let has = self.fresh();
+                    self.line(format!("{has} = load i32, i32* {has_ptr}"));
+                    let a = self.fresh();
+                    self.line(format!(
+                        "{a} = insertvalue %hi_json_error zeroinitializer, i8* {message}, 0"
+                    ));
+                    let b = self.fresh();
+                    self.line(format!(
+                        "{b} = insertvalue %hi_json_error {a}, i8* {path}, 1"
+                    ));
+                    let c = self.fresh();
+                    self.line(format!(
+                        "{c} = insertvalue %hi_json_error {b}, i64 {position}, 2"
+                    ));
+                    let d = self.fresh();
+                    self.line(format!(
+                        "{d} = insertvalue %hi_json_error {c}, i32 {has}, 3"
+                    ));
+                    self.line(format!("store %hi_json_error {d}, %hi_json_error* {slot}"));
+                    self.slots.insert(variable.clone(), slot);
+                    self.json_error_vars.insert(variable);
+                } else if kind == "Ok" && ty == "%hi_fresult" {
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
                     self.line(format!("{slot} = alloca double"));
@@ -3767,10 +4199,68 @@ impl<'a> Llvm<'a> {
                 .filter(|a| a.kind == NodeKind::Binary && a.children.len() >= 2)
                 .nth(index)
                 .unwrap();
-            self.emit_stmt(&arm_node.children[1])?;
+            branch(self, &arm_node.children[1])?;
             self.line(format!("br label %{end_label}"));
         }
         self.line(format!("{end_label}:"));
+        Ok(())
+    }
+
+    /// switch 作为表达式：结果落栈，各分支把值写进同一槽后跳出口。
+    fn emit_switch_expr(&mut self, node: &Node) -> Result<(String, String), String> {
+        let result_ty = self.expr_type_of(node);
+        let result_slot = self.entry_alloca(&result_ty);
+        let zero = self.zero_of(&result_ty);
+        self.line(format!(
+            "store {result_ty} {zero}, {result_ty}* {result_slot}"
+        ));
+        let slot = result_slot.clone();
+        let ty = result_ty.clone();
+        self.emit_switch_with(node, move |backend, arm| {
+            backend.emit_switch_value(arm, &slot, &ty)
+        })?;
+        let out = self.fresh();
+        self.line(format!(
+            "{out} = load {result_ty}, {result_ty}* {result_slot}"
+        ));
+        Ok((out, result_ty))
+    }
+
+    /// switch 表达式的分支体 → 写入结果槽。
+    fn emit_switch_value(
+        &mut self,
+        body: &Node,
+        slot: &str,
+        result_ty: &str,
+    ) -> Result<(), String> {
+        let tail = crate::cbackend::switch_arm_value(body)
+            .ok_or_else(|| "switch 表达式分支缺少值".to_string())?;
+        if body.kind == NodeKind::Block {
+            let count = body.children.len();
+            for (index, stmt) in body.children.iter().enumerate() {
+                let is_last = index + 1 == count;
+                if is_last
+                    && stmt.kind == NodeKind::ExprStmt
+                    && stmt
+                        .children
+                        .first()
+                        .map(|inner| std::ptr::eq(inner, tail))
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+                self.emit_stmt(stmt)?;
+            }
+        }
+        let (value, ty) = self.emit_expr(tail)?;
+        let converted = if ty == result_ty {
+            value
+        } else {
+            self.widen(&value, &ty, result_ty)?
+        };
+        self.line(format!(
+            "store {result_ty} {converted}, {result_ty}* {slot}"
+        ));
         Ok(())
     }
 
@@ -4170,6 +4660,10 @@ impl<'a> Llvm<'a> {
                     "%hi_regex_result"
                 } else if self.json_result_vars.contains(&name) {
                     "%hi_json_result"
+                } else if self.json_str_result_vars.contains(&name) {
+                    "%hi_json_str_result"
+                } else if self.json_error_vars.contains(&name) {
+                    "%hi_json_error"
                 } else {
                     "i64"
                 };
@@ -4179,6 +4673,7 @@ impl<'a> Llvm<'a> {
             }
             NodeKind::Unary => self.emit_unary(node),
             NodeKind::Binary => self.emit_binary(node),
+            NodeKind::SwitchExpr => self.emit_switch_expr(node),
             NodeKind::Call => self.emit_call(node),
             NodeKind::Index => {
                 let base = node
@@ -4626,8 +5121,15 @@ impl<'a> Llvm<'a> {
             if path == "Math.Constants"
                 || path == "Integer.Constants"
                 || path == "Time.Constants"
+                || path == "Json.Constants"
             {
                 return Err(format!("{path} 是只读命名空间，不能单独取值"));
+            }
+            if path == "Json.Constants.Null" {
+                self.used_native = true;
+                let value = self.fresh();
+                self.line(format!("{value} = call %hi_json* @hi_json_null_value()"));
+                return Ok((value, "%hi_json*".to_string()));
             }
             if let Some(value) = crate::time::time_constant(&path) {
                 let (name, len) = self.string_constant(value);
@@ -4670,6 +5172,54 @@ impl<'a> Llvm<'a> {
                 let value = self.fresh();
                 self.line(format!("{value} = load i64, i64* {pointer}"));
                 return Ok((value, "i64".to_string()));
+            }
+        }
+        // Json.length：非容器为 0
+        if field == "length" && self.expr_type_of(inner) == "%hi_json*" {
+            let (handle, _) = self.emit_expr(inner)?;
+            self.used_native = true;
+            let value = self.fresh();
+            self.line(format!(
+                "{value} = call i64 @hi_json_length_value(%hi_json* {handle})"
+            ));
+            return Ok((value, "i64".to_string()));
+        }
+        // JsonError 的 path / position 字段
+        if self.expr_type_of(inner) == "%hi_json_error" {
+            let (error, _) = self.emit_expr(inner)?;
+            let slot = self.entry_alloca("%hi_json_error");
+            self.line(format!("store %hi_json_error {error}, %hi_json_error* {slot}"));
+            if field == "path" {
+                let pointer = self.fresh();
+                self.line(format!(
+                    "{pointer} = getelementptr %hi_json_error, %hi_json_error* {slot}, i32 0, i32 1"
+                ));
+                let value = self.fresh();
+                self.line(format!("{value} = load i8*, i8** {pointer}"));
+                return Ok((value, "i8*".to_string()));
+            }
+            if field == "position" {
+                let position_ptr = self.fresh();
+                self.line(format!(
+                    "{position_ptr} = getelementptr %hi_json_error, %hi_json_error* {slot}, i32 0, i32 2"
+                ));
+                let position = self.fresh();
+                self.line(format!("{position} = load i64, i64* {position_ptr}"));
+                let has_ptr = self.fresh();
+                self.line(format!(
+                    "{has_ptr} = getelementptr %hi_json_error, %hi_json_error* {slot}, i32 0, i32 3"
+                ));
+                let has = self.fresh();
+                self.line(format!("{has} = load i32, i32* {has_ptr}"));
+                let with_position = self.fresh();
+                self.line(format!(
+                    "{with_position} = insertvalue %hi_opt_int zeroinitializer, i32 {has}, 0"
+                ));
+                let complete = self.fresh();
+                self.line(format!(
+                    "{complete} = insertvalue %hi_opt_int {with_position}, i64 {position}, 1"
+                ));
+                return Ok((complete, "%hi_opt_int".to_string()));
             }
         }
         if field == "length" && inner.kind == NodeKind::Name {
@@ -4853,6 +5403,38 @@ impl<'a> Llvm<'a> {
                                         "call void @hi_fmt_ilist(i8* {slot}, i64 {len_value}, i64* {items})"
                                     ));
                                 }
+                                "%hi_opt_int" => {
+                                    let holder = self.fresh();
+                                    self.line(format!("{holder} = alloca %hi_opt_int"));
+                                    self.line(format!(
+                                        "store %hi_opt_int {value}, %hi_opt_int* {holder}"
+                                    ));
+                                    let has_ptr = self.fresh();
+                                    self.line(format!(
+                                        "{has_ptr} = getelementptr %hi_opt_int, %hi_opt_int* {holder}, i32 0, i32 0"
+                                    ));
+                                    let has = self.fresh();
+                                    self.line(format!("{has} = load i32, i32* {has_ptr}"));
+                                    let inner_ptr = self.fresh();
+                                    self.line(format!(
+                                        "{inner_ptr} = getelementptr %hi_opt_int, %hi_opt_int* {holder}, i32 0, i32 1"
+                                    ));
+                                    let inner = self.fresh();
+                                    self.line(format!("{inner} = load i64, i64* {inner_ptr}"));
+                                    self.line(format!(
+                                        "call void @hi_fmt_opt_int(i8* {slot}, i32 {has}, i64 {inner})"
+                                    ));
+                                }
+                                "%hi_json*" => {
+                                    self.used_native = true;
+                                    let text = self.fresh();
+                                    self.line(format!(
+                                        "{text} = call i8* @hi_json_display_text(%hi_json* {value})"
+                                    ));
+                                    self.line(format!(
+                                        "call void @hi_fmt_str(i8* {slot}, i8* {text})"
+                                    ));
+                                }
                                 _ => {
                                     let widened = self.widen(&value, &ty, "i64")?;
                                     self.line(format!(
@@ -4995,6 +5577,20 @@ impl<'a> Llvm<'a> {
                         }
                     }
                 }
+            }
+            // Json.at(path) ?? 默认值：缺失在原生侧是空指针
+            if self.expr_type_of(left_node) == "%hi_json*" {
+                let (option, _) = self.emit_expr(left_node)?;
+                let (fallback, _) = self.emit_expr(right_node)?;
+                let missing = self.fresh();
+                self.line(format!(
+                    "{missing} = icmp eq %hi_json* {option}, null"
+                ));
+                let result = self.fresh();
+                self.line(format!(
+                    "{result} = select i1 {missing}, %hi_json* {fallback}, %hi_json* {option}"
+                ));
+                return Ok((result, "%hi_json*".to_string()));
             }
             // Integer.tryParse(...) ?? d：失败（null）时取右值
             if self.expr_type_of(left_node) == "%hi_opt_int" {
@@ -5317,6 +5913,77 @@ impl<'a> Llvm<'a> {
         self.line(format!("{out} = {instruction} {ty} {old}, {value}"));
         self.line(format!("store {ty} {out}, {ty}* {slot}"));
         Ok((out, ty))
+    }
+
+    /// 把一个值编译成 JSON 树（Json.of / Json.serialize 共用）。
+    ///
+    /// 只支持基础类型、Json 本身与 record；List / Map 的构建需要循环与
+    /// 元素类型分派，原生后端暂不提供（见 json.md「原生后端边界」）。
+    fn build_json_tree(&mut self, value: &str, ty: &str) -> Result<String, String> {
+        self.used_native = true;
+        match ty {
+            "%hi_json*" => {
+                let out = self.fresh();
+                self.line(format!("{out} = call %hi_json* @hi_json_clone_value(%hi_json* {value})"));
+                Ok(out)
+            }
+            "i8*" => {
+                let out = self.fresh();
+                self.line(format!("{out} = call %hi_json* @hi_json_new_str(i8* {value})"));
+                Ok(out)
+            }
+            "i64" => {
+                let out = self.fresh();
+                self.line(format!("{out} = call %hi_json* @hi_json_new_int(i64 {value})"));
+                Ok(out)
+            }
+            "double" => {
+                let out = self.fresh();
+                self.line(format!("{out} = call %hi_json* @hi_json_new_float(double {value})"));
+                Ok(out)
+            }
+            "i32" => {
+                let out = self.fresh();
+                self.line(format!("{out} = call %hi_json* @hi_json_new_bool(i32 {value})"));
+                Ok(out)
+            }
+            pointer if pointer.starts_with('%') && pointer.ends_with('*') => {
+                let record = pointer[1..pointer.len() - 1].to_string();
+                let Some(fields) = self.records.get(&record).cloned() else {
+                    return Err(format!(
+                        "LLVM 后端暂不支持把 {pointer} 转成 Json（见 docs/stdlib/core/json.md「边界」）"
+                    ));
+                };
+                let object = self.fresh();
+                self.line(format!(
+                    "{object} = call %hi_json* @hi_json_new_object(i64 {})",
+                    fields.len()
+                ));
+                for (index, (field, field_ty)) in fields.iter().enumerate() {
+                    let field_ptr = self.fresh();
+                    self.line(format!(
+                        "{field_ptr} = getelementptr %{record}, %{record}* {value}, i32 0, i32 {index}"
+                    ));
+                    let field_value = self.fresh();
+                    self.line(format!(
+                        "{field_value} = load {field_ty}, {field_ty}* {field_ptr}"
+                    ));
+                    let child = self.build_json_tree(&field_value, field_ty)?;
+                    let (key_name, key_len) = self.string_constant(field);
+                    let key_ptr = self.fresh();
+                    self.line(format!(
+                        "{key_ptr} = getelementptr inbounds [{key_len} x i8], [{key_len} x i8]* {key_name}, i64 0, i64 0"
+                    ));
+                    self.line(format!(
+                        "call void @hi_json_object_set(%hi_json* {object}, i64 {index}, i8* {key_ptr}, %hi_json* {child})"
+                    ));
+                }
+                Ok(object)
+            }
+            other => Err(format!(
+                "LLVM 后端暂不支持把 {other} 转成 Json（见 docs/stdlib/core/json.md「边界」）"
+            )),
+        }
     }
 
     fn emit_call(&mut self, node: &Node) -> Result<(String, String), String> {
@@ -6046,6 +6713,76 @@ impl<'a> Llvm<'a> {
                 }
             }
         }
+        // Json 实例方法：at / length / isEmpty；JsonError 的 message()
+        if callee.kind == NodeKind::Member {
+            let method = crate::overload::canonical_fn_name(
+                callee
+                    .text
+                    .clone()
+                    .unwrap_or_default()
+                    .trim_start_matches("?.")
+                    .trim_start_matches('.'),
+            );
+            if let Some(receiver) = callee.children.first() {
+                let receiver_ty = self.expr_type_of(receiver);
+                if receiver_ty == "%hi_json*" {
+                    let (handle, _) = self.emit_expr(receiver)?;
+                    self.used_native = true;
+                    return match method.as_str() {
+                        "at" => {
+                            let params: Vec<&Node> = node
+                                .children
+                                .iter()
+                                .skip(1)
+                                .filter(|c| c.kind == NodeKind::Param)
+                                .collect();
+                            let Some(path_node) = params.first().and_then(|p| p.children.first())
+                            else {
+                                return Err("Json.at 需要字符串路径".into());
+                            };
+                            let (path, path_ty) = self.emit_expr(path_node)?;
+                            if path_ty != "i8*" {
+                                return Err("Json.at 需要字符串路径".into());
+                            }
+                            let out = self.fresh();
+                            self.line(format!(
+                                "{out} = call %hi_json* @hi_json_at_text(%hi_json* {handle}, i8* {path})"
+                            ));
+                            Ok((out, "%hi_json*".to_string()))
+                        }
+                        "length" => {
+                            let out = self.fresh();
+                            self.line(format!(
+                                "{out} = call i64 @hi_json_length_value(%hi_json* {handle})"
+                            ));
+                            Ok((out, "i64".to_string()))
+                        }
+                        "isEmpty" => {
+                            let length = self.fresh();
+                            self.line(format!(
+                                "{length} = call i64 @hi_json_length_value(%hi_json* {handle})"
+                            ));
+                            let out = self.fresh();
+                            self.line(format!("{out} = icmp eq i64 {length}, 0"));
+                            Ok((out, "i32".to_string()))
+                        }
+                        other => Err(format!("LLVM 后端不支持的 Json 方法 {other}")),
+                    };
+                }
+                if receiver_ty == "%hi_json_error" && method == "message" {
+                    let (error, _) = self.emit_expr(receiver)?;
+                    let slot = self.entry_alloca("%hi_json_error");
+                    self.line(format!("store %hi_json_error {error}, %hi_json_error* {slot}"));
+                    let pointer = self.fresh();
+                    self.line(format!(
+                        "{pointer} = getelementptr %hi_json_error, %hi_json_error* {slot}, i32 0, i32 0"
+                    ));
+                    let out = self.fresh();
+                    self.line(format!("{out} = load i8*, i8** {pointer}"));
+                    return Ok((out, "i8*".to_string()));
+                }
+            }
+        }
         // 正则方法：isMatch / findAll / replace（句柄来自 Regex.compile）
         if callee.kind == NodeKind::Member {
             let method = crate::overload::canonical_fn_name(
@@ -6551,6 +7288,31 @@ impl<'a> Llvm<'a> {
                                     "%hi_ilist" => {
                                         self.print_ilist_value(&value)?;
                                     }
+                                    "%hi_json*" => self.line(format!(
+                                        "call void @hi_print_json_value(%hi_json* {value})"
+                                    )),
+                                    "%hi_opt_int" => {
+                                        let slot = self.fresh();
+                                        self.line(format!("{slot} = alloca %hi_opt_int"));
+                                        self.line(format!(
+                                            "store %hi_opt_int {value}, %hi_opt_int* {slot}"
+                                        ));
+                                        let has_ptr = self.fresh();
+                                        self.line(format!(
+                                            "{has_ptr} = getelementptr %hi_opt_int, %hi_opt_int* {slot}, i32 0, i32 0"
+                                        ));
+                                        let has = self.fresh();
+                                        self.line(format!("{has} = load i32, i32* {has_ptr}"));
+                                        let inner_ptr = self.fresh();
+                                        self.line(format!(
+                                            "{inner_ptr} = getelementptr %hi_opt_int, %hi_opt_int* {slot}, i32 0, i32 1"
+                                        ));
+                                        let inner = self.fresh();
+                                        self.line(format!("{inner} = load i64, i64* {inner_ptr}"));
+                                        self.line(format!(
+                                            "call void @hi_print_opt_int_fields(i32 {has}, i64 {inner})"
+                                        ));
+                                    }
                                     _ => {
                                         let widened = self.widen(&value, &ty, "i64")?;
                                         self.line(format!(
@@ -6679,6 +7441,54 @@ impl<'a> Llvm<'a> {
                     self.line(format!(
                         "call void @hi_print_json_result_fields(i32 {flag}, %hi_json* {handle}, i8* {error})"
                     ));
+                    continue;
+                }
+                if ty == "%hi_json_str_result" {
+                    let slot = self.fresh();
+                    self.line(format!("{slot} = alloca %hi_json_str_result"));
+                    self.line(format!(
+                        "store %hi_json_str_result {value}, %hi_json_str_result* {slot}"
+                    ));
+                    let flag_ptr = self.fresh();
+                    self.line(format!(
+                        "{flag_ptr} = getelementptr %hi_json_str_result, %hi_json_str_result* {slot}, i32 0, i32 0"
+                    ));
+                    let flag = self.fresh();
+                    self.line(format!("{flag} = load i32, i32* {flag_ptr}"));
+                    let text_ptr = self.fresh();
+                    self.line(format!(
+                        "{text_ptr} = getelementptr %hi_json_str_result, %hi_json_str_result* {slot}, i32 0, i32 1"
+                    ));
+                    let text = self.fresh();
+                    self.line(format!("{text} = load i8*, i8** {text_ptr}"));
+                    let error_ptr = self.fresh();
+                    self.line(format!(
+                        "{error_ptr} = getelementptr %hi_json_str_result, %hi_json_str_result* {slot}, i32 0, i32 2"
+                    ));
+                    let error = self.fresh();
+                    self.line(format!("{error} = load i8*, i8** {error_ptr}"));
+                    self.line(format!(
+                        "call void @hi_print_json_str_result_fields(i32 {flag}, i8* {text}, i8* {error})"
+                    ));
+                    continue;
+                }
+                if ty == "%hi_json*" {
+                    self.line(format!(
+                        "call void @hi_print_json_value(%hi_json* {value})"
+                    ));
+                    continue;
+                }
+                if ty == "%hi_json_error" {
+                    let slot = self.fresh();
+                    self.line(format!("{slot} = alloca %hi_json_error"));
+                    self.line(format!("store %hi_json_error {value}, %hi_json_error* {slot}"));
+                    let pointer = self.fresh();
+                    self.line(format!(
+                        "{pointer} = getelementptr %hi_json_error, %hi_json_error* {slot}, i32 0, i32 0"
+                    ));
+                    let message = self.fresh();
+                    self.line(format!("{message} = load i8*, i8** {pointer}"));
+                    self.line(format!("call void @hi_print_str(i8* {message})"));
                     continue;
                 }
                 if ty == "%hi_fresult" {
@@ -7234,6 +8044,32 @@ fn call_qualified(node: &Node) -> Option<String> {
     Some(format!("{base}.{method}"))
 }
 
+/// Json 变体名 → 种类编号（与 json.rs KIND_* 一致）。
+fn json_kind_code(name: &str) -> Option<i64> {
+    match name {
+        "JsonNull" => Some(1),
+        "JsonBool" => Some(2),
+        "JsonNumber" => Some(3),
+        "JsonString" => Some(4),
+        "JsonArray" => Some(5),
+        "JsonObject" => Some(6),
+        _ => None,
+    }
+}
+
+/// 各种 Result 的 Ok 载荷在 LLVM 里的类型（switch 表达式类型推导用）。
+fn result_payload_type(ty: &str) -> Option<&'static str> {
+    match ty {
+        "%hi_json_result" => Some("%hi_json*"),
+        "%hi_json_str_result" | "%hi_str_result" => Some("i8*"),
+        "%hi_slist_result" => Some("%hi_slist"),
+        "%hi_dt_result" => Some("%hi_datetime"),
+        "%hi_regex_result" => Some("%hi_regex*"),
+        "%hi_fresult" => Some("double"),
+        _ => None,
+    }
+}
+
 fn llvm_type_of(ty: &str) -> &'static str {
     match ty {
         "Integer" | "int" => "i64",
@@ -7440,7 +8276,7 @@ print(Time.Constants.Iso8601)
         .unwrap();
         assert!(ir.contains("@hi_time_unix_millis(i64"), "{ir}");
         assert!(ir.contains("@hi_log_enabled(i8*"), "{ir}");
-        assert!(ir.contains("{y}-{M}-{d}"), "{ir}");
+        assert!(ir.contains("yyyy-MM-dd"), "{ir}");
     }
 
     #[test]
