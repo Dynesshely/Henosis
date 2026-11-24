@@ -318,43 +318,20 @@ fn build_types(root: &Node) -> HashMap<String, TypeInfo> {
     types
 }
 
-/// 变量名 → 类型名。只有两类来源：显式注解，或 `let x = TypeName(...)`。
+/// 变量名 → 类型名，供成员访问检查使用。
+///
+/// 与重载决议共用同一份绑定推导（`TyEnv`）：显式注解、构造器调用与无标注绑定的
+/// 链式推导都在那里。这里只取「推成了具名类型」的绑定——内建类型名在
+/// `types`（record / class / interface）里查不到，成员检查本来也会放行。
 fn infer_bindings(root: &Node, types: &HashMap<String, TypeInfo>) -> HashMap<String, String> {
-    let mut vars = HashMap::new();
-    fn walk(node: &Node, types: &HashMap<String, TypeInfo>, vars: &mut HashMap<String, String>) {
-        if node.kind == NodeKind::Decl {
-            let annotated = node.children.iter().any(|c| {
-                matches!(
-                    c.kind,
-                    NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
-                )
-            });
-            if annotated {
-                for child in &node.children {
-                    walk(child, types, vars);
-                }
-                return;
-            }
-            if let (Some(name), Some(value)) = (&node.text, node.children.last()) {
-                if value.kind == NodeKind::Call {
-                    if let Some(callee) = value.children.first() {
-                        if callee.kind == NodeKind::Name {
-                            if let Some(ty) = &callee.text {
-                                if types.contains_key(ty) {
-                                    vars.insert(name.clone(), ty.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for child in &node.children {
-            walk(child, types, vars);
-        }
-    }
-    walk(root, types, &mut vars);
-    vars
+    collect_ty_env(root)
+        .vars
+        .into_iter()
+        .filter_map(|(name, ty)| match ty {
+            Vty::Named(ty) if types.contains_key(&ty) => Some((name, ty)),
+            _ => None,
+        })
+        .collect()
 }
 
 fn collect_pattern_bindings(root: &Node) -> HashSet<String> {
@@ -768,6 +745,22 @@ impl Vty {
         !matches!(self, Vty::Unknown)
     }
 
+    /// 能不能当成一个确定的类型写进绑定环境。
+    ///
+    /// `is_known` 只看最外层：`ListUnknown`（空列表）也算 known，但它匹配不上任何
+    /// 具体签名，写进绑定环境只会把「推不出来」伪装成「类型不对」。这里要求整个类型
+    /// 树里没有任何 Unknown，空列表 / 空映射 / `Ok(x)` 的未知错误类型都因此保持 Unknown。
+    fn is_concrete(&self) -> bool {
+        match self {
+            Vty::Unknown => false,
+            Vty::List(inner) => inner.is_concrete(),
+            Vty::Map(key, value) => key.is_concrete() && value.is_concrete(),
+            Vty::Nullable(inner) => inner.is_concrete(),
+            Vty::Result(ok, err) => ok.is_concrete() && err.is_concrete(),
+            _ => true,
+        }
+    }
+
     fn describe(&self) -> String {
         match self {
             Vty::Int => "Integer".to_string(),
@@ -910,6 +903,10 @@ struct TyEnv {
     /// 函数名 → 各条声明（按源码顺序）。单条声明与重载共用这一张表：
     /// 只有多条时才走 overload 决议，单条保持原来的逐参数检查与错误文案。
     fns: HashMap<String, Vec<FnDecl>>,
+    /// record / class / interface 名 → 字段名 → 字段类型（成员访问推导用）。
+    fields: HashMap<String, HashMap<String, Vty>>,
+    /// 能当构造器调用的具名类型（record / class / interface）。
+    named_types: HashSet<String>,
 }
 
 /// 供后端在生成代码前做重载决议：按与 check 完全相同的静态规则推导实参类型。
@@ -949,6 +946,8 @@ impl CallTyper {
                     scoped.vars.insert(name.clone(), ty);
                 }
             }
+            // 函数体内的无标注绑定也要按本函数的形参推导（全局推导时形参还不在环境里）
+            infer_decls_in(node, &mut scoped);
             self.scopes.insert(node.start, scoped.clone());
             &scoped
         } else {
@@ -1002,17 +1001,37 @@ fn collect_ty_env(root: &Node) -> TyEnv {
                             .push(FnDecl { params, ret });
                     }
                 }
-                for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
-                    if let (Some(name), Some(ty)) = (&param.text, vty_of_annotation(param)) {
-                        env.vars.insert(name.clone(), ty);
-                    }
-                }
+                // 形参不写进全局绑定表：函数体的类型环境由 CallTyper::walk /
+                // walk_typing 进入函数时单独叠加（同名形参不能污染文件级的 let）。
             }
             NodeKind::Decl => {
                 if let Some(name) = &node.text {
                     if let Some(ty) = vty_of_annotation(node) {
                         env.vars.insert(name.clone(), ty);
                     }
+                }
+            }
+            NodeKind::Record | NodeKind::Class | NodeKind::Interface => {
+                if let Some(name) = &node.text {
+                    env.named_types.insert(name.clone());
+                    let mut fields = HashMap::new();
+                    for child in &node.children {
+                        if child.kind != NodeKind::Block {
+                            continue;
+                        }
+                        for item in &child.children {
+                            if item.kind != NodeKind::Field {
+                                continue;
+                            }
+                            if let Some(field) = &item.text {
+                                fields.insert(
+                                    field.clone(),
+                                    vty_of_annotation(item).unwrap_or(Vty::Unknown),
+                                );
+                            }
+                        }
+                    }
+                    env.fields.insert(name.clone(), fields);
                 }
             }
             _ => {}
@@ -1022,7 +1041,63 @@ fn collect_ty_env(root: &Node) -> TyEnv {
         }
     }
     walk(root, &mut env, 0);
+    infer_decls_in(root, &mut env);
     env
+}
+
+/// 无标注 `let` / `var` / `const` 的绑定类型推导：每轮扫一遍全部绑定，迭代到不动点。
+///
+/// - 只做「Unknown → 具体类型」的单向写入：已有类型（显式注解、形参、上一轮推出来的）
+///   永远不被覆盖，所以每轮至少往前一步，最多写满「绑定个数」次就必然收敛；
+/// - 每轮都用同一份快照推导，链式绑定（a → b → c）因此与源码顺序无关；
+/// - 上限 16 轮，防止实现出错时把检查拖死（正常链再长也有确定上限）；
+/// - 推不出来（自引用、空列表、闭包、quote / comptime 等）保持 Unknown，绝不报错。
+const INFERENCE_ROUND_LIMIT: usize = 16;
+
+fn infer_decls_in(root: &Node, env: &mut TyEnv) {
+    fn gather<'a>(node: &'a Node, out: &mut Vec<(String, &'a Node)>) {
+        let annotated = node.children.iter().any(|c| {
+            matches!(
+                c.kind,
+                NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+            )
+        });
+        if node.kind == NodeKind::Decl && !annotated {
+            if let (Some(name), Some(value)) = (&node.text, node.children.last()) {
+                // 没有初值（或初值回退成不透明区间）就没有可推的东西
+                if !matches!(
+                    value.kind,
+                    NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                ) {
+                    out.push((name.clone(), value));
+                }
+            }
+        }
+        for child in &node.children {
+            gather(child, out);
+        }
+    }
+
+    let mut decls: Vec<(String, &Node)> = Vec::new();
+    gather(root, &mut decls);
+
+    for _ in 0..INFERENCE_ROUND_LIMIT {
+        let snapshot = env.clone();
+        let mut changed = false;
+        for (name, value) in &decls {
+            if matches!(snapshot.vars.get(name), Some(ty) if ty.is_known()) {
+                continue;
+            }
+            let ty = infer_vty(value, &snapshot);
+            if ty.is_concrete() {
+                env.vars.insert(name.clone(), ty);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 /// 推导表达式类型。推不出来返回 Unknown——永远不报错。
@@ -1049,6 +1124,37 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
                 }
             }
             Vty::List(Box::new(element))
+        }
+        // 映射字面量：解析器把每对写成 Binary{":", key, value}
+        NodeKind::Map => {
+            let mut key = Vty::Unknown;
+            let mut value = Vty::Unknown;
+            for pair in &node.children {
+                if pair.kind != NodeKind::Binary || pair.text.as_deref() != Some(":") {
+                    continue;
+                }
+                let pair_key = pair
+                    .children
+                    .first()
+                    .map(|c| infer_vty(c, env))
+                    .unwrap_or(Vty::Unknown);
+                let pair_value = pair
+                    .children
+                    .get(1)
+                    .map(|c| infer_vty(c, env))
+                    .unwrap_or(Vty::Unknown);
+                if !pair_key.is_known() || !pair_value.is_known() {
+                    continue;
+                }
+                if !key.is_known() {
+                    key = pair_key;
+                    value = pair_value;
+                } else if key != pair_key || value != pair_value {
+                    // 键/值类型不一致：交给专门的检查报错，这里不猜
+                    return Vty::Map(Box::new(Vty::Unknown), Box::new(Vty::Unknown));
+                }
+            }
+            Vty::Map(Box::new(key), Box::new(value))
         }
         NodeKind::Binary => {
             let op = node.text.clone().unwrap_or_default();
@@ -1148,20 +1254,24 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
             let Some(name) = callee.text.as_deref() else {
                 return Vty::Unknown;
             };
-            let Some(decls) = env.fns.get(name) else {
-                return Vty::Unknown;
-            };
-            if decls.len() == 1 {
-                return decls[0].ret.clone();
+            // 记录构造器：User(...) -> Named("User")。解释器也是先查 record 再查全局函数。
+            if env.named_types.contains(name) {
+                return Vty::Named(name.to_string());
             }
-            // 重载：按实参静态类型选返回类型；决议失败返回 Unknown，
-            // 真正的诊断由 check_call_types 统一报（这里不重复报错）。
-            let signatures = signatures_for(name, decls);
-            let arg_types = call_arg_sig_types(node, env);
-            match overload::resolve(&signatures, &arg_types) {
-                Ok(index) => decls[index].ret.clone(),
-                Err(_) => Vty::Unknown,
+            if let Some(decls) = env.fns.get(name) {
+                if decls.len() == 1 {
+                    return decls[0].ret.clone();
+                }
+                // 重载：按实参静态类型选返回类型；决议失败返回 Unknown，
+                // 真正的诊断由 check_call_types 统一报（这里不重复报错）。
+                let signatures = signatures_for(name, decls);
+                let arg_types = call_arg_sig_types(node, env);
+                return match overload::resolve(&signatures, &arg_types) {
+                    Ok(index) => decls[index].ret.clone(),
+                    Err(_) => Vty::Unknown,
+                };
             }
+            builtin_constructor_vty(name, node, env)
         }
         NodeKind::Member => {
             let Some(receiver) = node.children.first() else {
@@ -1186,9 +1296,20 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
                 receiver_ty = (**inner).clone();
                 wrap = true;
             }
+            // 用户类型的字段（record / class）：字段类型直接来自声明处的标注
+            let user_field = match &receiver_ty {
+                Vty::Named(name) => env
+                    .fields
+                    .get(name)
+                    .and_then(|fields| fields.get(&member))
+                    .cloned(),
+                _ => None,
+            };
             // 属性（不带括号）也走标准库表，如 t.zone / t.unix
-            let mut result = stdlib_member_vty_on(&receiver_ty, &member, false)
-                .unwrap_or_else(|| builtin_member_vty(&receiver_ty, &member));
+            let result = user_field.unwrap_or_else(|| {
+                stdlib_member_vty_on(&receiver_ty, &member, false)
+                    .unwrap_or_else(|| builtin_member_vty(&receiver_ty, &member))
+            });
             if wrap && result.is_known() {
                 Vty::Nullable(Box::new(result))
             } else {
@@ -1215,8 +1336,41 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
             .unwrap_or(Vty::Unknown)
         {
             Vty::List(inner) => *inner,
+            Vty::Map(_, value) => *value,
             _ => Vty::Unknown,
         },
+        // quote / comptime 是语法对象：运行期是 Value::Ast / 宏展开结果，静态侧一律 Unknown
+        NodeKind::Quote | NodeKind::Macro | NodeKind::Lambda => Vty::Unknown,
+        _ => Vty::Unknown,
+    }
+}
+
+/// 内建构造器 / 转换函数的结果类型。
+///
+/// 只覆盖结果确定、且与解释器运行期类别一致的那些：
+/// - `Integer(x)` / `Number(x)` 是显式数值转换；
+/// - `Ok(x)` / `Err(e)` 是 Result（另一半未知，绑定推导会因此保持 Unknown）；
+/// - `Cell(...)` 在运行期是 `Value::Cell`，动态侧把它算作 Unknown，这里必须一致，
+///   否则解释器与两个后端会选出不同的重载；
+/// - 其余内建（print / assert / quote 等）没有可当类型的返回值。
+fn builtin_constructor_vty(name: &str, call: &Node, env: &TyEnv) -> Vty {
+    let arg = |index: usize| {
+        call.children
+            .iter()
+            .skip(1)
+            .filter(|c| c.kind == NodeKind::Param)
+            .nth(index)
+            .and_then(|p| p.children.first())
+            .map(|expr| infer_vty(expr, env))
+            .unwrap_or(Vty::Unknown)
+    };
+    match name {
+        "Integer" => Vty::Int,
+        "Number" => Vty::Num,
+        "Ok" => Vty::Result(Box::new(arg(0)), Box::new(Vty::Unknown)),
+        "Err" => Vty::Result(Box::new(Vty::Unknown), Box::new(arg(0))),
+        // 运行期 Value::Cell 在 sig_type_of_value 里是 Unknown，静态侧不能比它更聪明
+        "Cell" => Vty::Unknown,
         _ => Vty::Unknown,
     }
 }
@@ -1531,6 +1685,8 @@ fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
                 scoped.vars.insert(name.clone(), ty);
             }
         }
+        // 局部绑定按本函数的形参推导（全局推导时形参还不在环境里）
+        infer_decls_in(node, &mut scoped);
         &scoped
     } else {
         env
@@ -1928,5 +2084,226 @@ mod typing_tests {
         assert!(found.iter().any(|m| m.contains("初值是 Number")), "{found:?}");
     }
 
+    // ---- 无标注绑定的类型推导（见 0024）----
+
+    use crate::overload::{SigType, Overloads};
+    use crate::parser::parse;
+
+    /// 一组按类型区分的 greet 重载：决议结果的名字直接说明实参被推成了什么。
+    const GREET_OVERLOADS: &str = "\
+fn greet(a: Integer) -> Text => \"int\"
+fn greet(a: Number) -> Text => \"num\"
+fn greet(a: Text) -> Text => \"text\"
+fn greet(a: Boolean) -> Text => \"bool\"
+fn greet(a: List<Integer>) -> Text => \"list\"
+fn greet(a: Map<Text, Integer>) -> Text => \"map\"
+fn greet(a: User) -> Text => \"user\"
+fn greet(a: None) -> Text => \"none\"
+";
+
+    fn expected_mangled(ty: SigType) -> String {
+        crate::overload::mangled_name("greet", &[ty])
+    }
+
+    /// 源码里每一次 greet(...) 的决议结果（含错误文案），按出现顺序。
+    fn resolved_calls(src: &str) -> Vec<Result<String, String>> {
+        fn gather<'a>(node: &'a Node, name: &str, out: &mut Vec<&'a Node>) {
+            if node.kind == NodeKind::Call
+                && node.children.first().and_then(|c| c.text.as_deref()) == Some(name)
+            {
+                out.push(node);
+            }
+            for child in &node.children {
+                gather(child, name, out);
+            }
+        }
+
+        let root = parse(src).root;
+        let typer = CallTyper::new(&root);
+        let overloads = Overloads::from_root(&root);
+        let mut calls = Vec::new();
+        gather(&root, "greet", &mut calls);
+        calls
+            .into_iter()
+            .map(|call| {
+                overloads
+                    .resolve_call("greet", &typer.arg_types(call))
+                    .map_err(|error| error.to_string())
+            })
+            .collect()
+    }
+
+    fn resolved_ok(src: &str) -> Vec<String> {
+        resolved_calls(src)
+            .into_iter()
+            .map(|result| result.unwrap_or_else(|error| panic!("{error}\n{src}")))
+            .collect()
+    }
+
+    #[test]
+    fn unannotated_bindings_infer_literal_types() {
+        // let / var / const 三种声明都要推
+        let src = format!(
+            "{GREET_OVERLOADS}let a = 1\nlet b = 1.5\nvar c = \"x\"\nconst d = true\ngreet(a)\ngreet(b)\ngreet(c)\ngreet(d)\n"
+        );
+        assert_eq!(
+            resolved_ok(&src),
+            vec![
+                expected_mangled(SigType::Int),
+                expected_mangled(SigType::Num),
+                expected_mangled(SigType::Text),
+                expected_mangled(SigType::Bool),
+            ]
+        );
+    }
+
+    #[test]
+    fn unannotated_bindings_propagate_through_chains() {
+        // 顺序故意打乱：c 依赖 b，b 依赖 a，但扫描顺序不应该是决定因素
+        let src = format!(
+            "{GREET_OVERLOADS}let c = b\nlet b = a\nlet a = 1\ngreet(c)\ngreet(b)\ngreet(a)\n"
+        );
+        assert_eq!(
+            resolved_ok(&src),
+            vec![
+                expected_mangled(SigType::Int),
+                expected_mangled(SigType::Int),
+                expected_mangled(SigType::Int),
+            ]
+        );
+    }
+
+    #[test]
+    fn unannotated_bindings_use_function_return_types() {
+        let src = format!(
+            "fn make() -> Integer => 1\n{GREET_OVERLOADS}let a = make()\ngreet(a)\n"
+        );
+        assert_eq!(resolved_ok(&src), vec![expected_mangled(SigType::Int)]);
+    }
+
+    #[test]
+    fn unannotated_bindings_read_record_fields() {
+        let src = format!(
+            "record User {{\n    name: Text\n    age: Integer\n}}\n{GREET_OVERLOADS}let u = User(name: \"a\", age: 1)\nlet n = u.age\ngreet(u)\ngreet(n)\n"
+        );
+        assert_eq!(
+            resolved_ok(&src),
+            vec![
+                expected_mangled(SigType::Named("User".into())),
+                expected_mangled(SigType::Int),
+            ]
+        );
+    }
+
+    #[test]
+    fn unannotated_bindings_infer_arithmetic_results() {
+        let src = format!(
+            "{GREET_OVERLOADS}let a = 1 + 2 * 3\nlet b = 1.5 + 1\ngreet(a)\ngreet(b)\n"
+        );
+        assert_eq!(
+            resolved_ok(&src),
+            vec![expected_mangled(SigType::Int), expected_mangled(SigType::Num)]
+        );
+    }
+
+    #[test]
+    fn unannotated_bindings_infer_comparisons() {
+        let src = format!("{GREET_OVERLOADS}let b = 1 < 2\ngreet(b)\n");
+        assert_eq!(resolved_ok(&src), vec![expected_mangled(SigType::Bool)]);
+    }
+
+    #[test]
+    fn unannotated_bindings_infer_null() {
+        let src = format!("{GREET_OVERLOADS}let n = null\ngreet(n)\n");
+        assert_eq!(resolved_ok(&src), vec![expected_mangled(SigType::NoneTy)]);
+    }
+
+    #[test]
+    fn unannotated_bindings_infer_list_and_map_literals() {
+        let src = format!(
+            "{GREET_OVERLOADS}let xs = [1, 2]\nlet m = {{ \"a\": 1 }}\ngreet(xs)\ngreet(m)\n"
+        );
+        assert_eq!(
+            resolved_ok(&src),
+            vec![
+                expected_mangled(SigType::List(Box::new(SigType::Int))),
+                expected_mangled(SigType::Map(
+                    Box::new(SigType::Text),
+                    Box::new(SigType::Int)
+                )),
+            ]
+        );
+    }
+
+    #[test]
+    fn unannotated_constructor_calls_infer_named_types() {
+        let src = format!(
+            "record User {{\n    name: Text\n}}\n{GREET_OVERLOADS}let u = User(name: \"a\")\ngreet(u)\n"
+        );
+        assert_eq!(
+            resolved_ok(&src),
+            vec![expected_mangled(SigType::Named("User".into()))]
+        );
+    }
+
+    #[test]
+    fn self_reference_stays_unknown() {
+        // 推导不出来就保持 Unknown：不能报类型错误，更不能猜一个类型
+        assert!(messages("let a = a\nprint(a)\n").is_empty());
+        let resolved = resolved_calls(&format!("{GREET_OVERLOADS}let a = a\ngreet(a)\n"));
+        assert_eq!(resolved.len(), 1);
+        assert!(
+            resolved[0].as_ref().unwrap_err().contains("无法确定"),
+            "{resolved:?}"
+        );
+    }
+
+    #[test]
+    fn empty_list_stays_unknown() {
+        let resolved = resolved_calls(&format!("{GREET_OVERLOADS}let xs = []\ngreet(xs)\n"));
+        assert_eq!(resolved.len(), 1);
+        assert!(
+            resolved[0].as_ref().unwrap_err().contains("无法确定"),
+            "{resolved:?}"
+        );
+    }
+
+    #[test]
+    fn closures_and_quotes_stay_unknown() {
+        // 闭包 / quote / comptime 都推不出可参与重载决议的类型
+        let resolved = resolved_calls(&format!(
+            "{GREET_OVERLOADS}let f = x => x\nlet q = quote {{ 1 }}\nlet c = comptime {{ 1 }}\ngreet(f)\ngreet(q)\ngreet(c)\n"
+        ));
+        assert_eq!(resolved.len(), 3);
+        for result in &resolved {
+            assert!(
+                result.as_ref().unwrap_err().contains("无法确定"),
+                "{resolved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn truly_unknown_types_still_report_unknown_argument() {
+        // 回归：不是「推不出来」而是真的未知的调用，仍然照旧报第几个实参未知
+        let src = format!("{GREET_OVERLOADS}let a = mystery()\ngreet(a)\n");
+        let found = messages(&src);
+        assert!(
+            found.iter().any(|m| m.contains("第 1 个实参的类型无法确定")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn annotations_still_win_over_inference() {
+        // 有标注时候选按标注走，且原有的「标注 vs 初值」检查文案不变
+        let src = format!("{GREET_OVERLOADS}let a: Text = 1\ngreet(a)\n");
+        let found = messages(&src);
+        assert!(found.iter().any(|m| m.contains("标注为 Text，初值是 Integer")), "{found:?}");
+        assert_eq!(
+            resolved_ok(&format!("{GREET_OVERLOADS}let a: Integer = 1\ngreet(a)\n")),
+            vec![expected_mangled(SigType::Int)]
+        );
+    }
 }
 
