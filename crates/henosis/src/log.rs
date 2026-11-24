@@ -26,6 +26,17 @@ pub fn current_level() -> &'static str {
     LEVELS[LEVEL.load(Ordering::Relaxed) as usize]
 }
 
+/// `Log.enabled(level)`：该级别是否会真的被写出。
+///
+/// 未知级别一律返回 `false`（签名返回 `Boolean`，没有第三个值可表达"级别名错了"）；
+/// 判定规则与 `log` 的过滤条件完全一致：`index >= 当前阈值`。
+pub fn enabled(level: &str) -> bool {
+    let Some(index) = level_index(level.trim_start_matches('.')) else {
+        return false;
+    };
+    index >= LEVEL.load(Ordering::Relaxed)
+}
+
 fn format_fields(entries: &[(Value, Value)]) -> String {
     if entries.is_empty() {
         return String::new();
