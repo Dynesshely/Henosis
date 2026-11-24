@@ -64,7 +64,8 @@
 - `tests/llvm.rs`：`llvm_output_matches_interpreter` + `llvm_coverage_baseline`
 - `tests/runnable.rs`：22 个可运行用例的期望输出
 - `tests/native_parity.rs`：本轮新补的表达力回归（连字符标识符、顶层变量被函数引用、
-  表达式 `if`、`break` / `continue`、LLVM 下标读写与同名局部变量），同样三路逐字节比
+  表达式 `if`、`break` / `continue`、`return` 语句、LLVM 下标读写与同名局部变量），
+  同样三路逐字节比
 
 `examples/scenarios/algorithms/02-primes.henosis`（容量 10,000,010 的两个整数列表）现在
 **三路都跑通且输出逐字节一致**；它不在 `examples/runnable` 的计数里，属于场景示例。
@@ -82,7 +83,8 @@
 
 | 类别 | 缺什么 |
 |---|---|
-| `return` 语句 | 两个原生后端尚未实现（用例里用表达式体 `=>` 规避） |
+| 顶层 `return` | 函数外的 `return` 三路未对齐：解释器把返回值当输出、C 明确报错、LLVM 落成 `ret i32 0` |
+| `return` 的边缘形状 | 非 void 函数的裸 `return`：解释器给 Unit、原生后端补零值；`comptime` / 宏体块中间的 `return` 原生后端明确报错 |
 | 块尾无值 | `comptime { let x = 1 }` 这类块尾不产生值，后端明确报错 |
 | 类字段名 / union 别名 | 未参与标识符编码（记录字段已覆盖） |
 | `Unit` 作为值 | `(print("x") then 5)` 这类左侧为 Unit 的表达式在原生后端不可用 |

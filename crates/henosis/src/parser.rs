@@ -1845,6 +1845,18 @@ impl<'a> Parser<'a> {
         if self.at_word("assert") || self.at_word("return") {
             let op = self.text().to_string();
             self.pos += 1;
+            // return 允许没有操作数（void 函数里的裸 return，见 0016 / 0019）；
+            // assert 必须有操作数。
+            if op == "return" && self.at_stmt_end() {
+                let end = self.pos;
+                return Some(Node {
+                    kind: NodeKind::Unary,
+                    start,
+                    end,
+                    text: Some(op),
+                    children: Vec::new(),
+                });
+            }
             // assert / return 的作用对象是**整个表达式**，不是紧邻的一元操作数
             let operand = self.expr(0)?;
             let end = operand.end;

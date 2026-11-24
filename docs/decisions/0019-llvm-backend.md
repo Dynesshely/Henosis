@@ -139,3 +139,38 @@ Windows 换行同样要在 `main` 里调 `hi_init()`，与 C 后端一致。
 - 块内 IO 在**生成期**静态拒绝。
 
 `comptime` 刻意不做常量折叠：它保留副作用、只是「只算一次」，这样与解释器的 `comptime_cache` 口径一致。
+
+## `return` 的落地形状（2026-11-24 补齐）
+
+与 C 后端同一套语义，产物换成 IR 指令：
+
+- 语句位置的 `return <expr>` → `ret <ty> <value>`，非 void 返回类型按声明映射
+  （`Integer → i64`、`Number → double`、`Text → i8*`、`record → %Record` 值、
+  `List<T> → %hi_ilist / %hi_slist / %hi_rlist`）；类型不一致时先 `widen`
+  （与尾表达式同一条路径）；
+- 裸 `return` → void 函数是 `ret void`，非 void 函数是 `ret <ty> <零值>`；
+- 生成后置 `terminated`：后续指令由 `line()` 先补一个死块标签，**每个基本块都以
+  终结指令收尾**（与 `break` / `continue` 共用这套机制，不再重复踩「终结指令后
+  还有指令」的坑）；
+- 出现在 `if` / `for` / `while` 体内时跳出整个函数：`emit_if` / 循环骨架在
+  已经终结的分支后仍会发 `br`，这些 `br` 由 `line()` 归到新建的死块里，IR 合法；
+- `return` 之后同一层的语句不可达，按普通语句生成（死块里可以有任何指令，只要
+  以终结指令收尾）；
+- 表达式位置的 `return` 在解释器里是恒等，IR 侧同样只是值（`emit_unary` 恒等）；
+- `comptime` 块内的 `return`：块值 = 操作数，且只支持作为块的最后一条语句
+  （块中间提前返回明确报错；宏体的块值同口径，两者共用 `emit_block_value`）；
+- 入口函数里用户 main 的 `return` 经 `rewrite_returns` 统一截断成 `ret i32`
+  作进程退出码，与 C 后端同口径。
+
+顺带修好一处既有缺陷：尾位置的 `switch` 原来自己再实现了一遍骨架，`_ => 20` 的默认分支
+标签记了却从没跳过去，比较链末尾直接落成零值。现在与语句位置共用 `emit_switch_with`
+（C 后端本来就是共用），默认分支与分支体里的 `return` 都能正确落地。
+
+已知缺口（与 C 后端同口径或明确报错）：
+
+- 函数外的**顶层 `return`**：`emit_main` 里按 `ret void` 生成，再被
+  `rewrite_returns` 改成 `ret i32 0`（进程立即退出）；与解释器（把返回值当输出）、
+  C（明确报错）三路尚未对齐，见 roadmap 缺口表；
+- **非 void 函数的裸 `return`**：解释器返回 Unit，LLVM 补该类型零值；
+- `comptime` / 宏体块中间（非末位）的 `return`：明确报错。
+

@@ -119,6 +119,10 @@ pub struct Backend<'a> {
     expand_depth: u32,
     /// 正在生成 comptime 块：此时展开出的 IO 调用也要拒绝
     in_comptime: bool,
+    /// 当前正在生成的函数的 C 返回类型（return 语句按它生成；空串 = 不在函数里）
+    current_ret: String,
+    /// 正在把用户 main 内联进入口：入口是 int main(void)，void 语义的 return 要落成 return 0;
+    entry_main_void: bool,
     lines: Vec<String>,
     /// 顶层 let/var 提升出的文件作用域变量声明（源序）。
     ///
@@ -220,6 +224,8 @@ pub fn compile(src: &str) -> Result<String, String> {
         macro_seq: 0,
         expand_depth: 0,
         in_comptime: false,
+        current_ret: String::new(),
+        entry_main_void: false,
         lines: Vec::new(),
         global_decls: Vec::new(),
         global_regs: Vec::new(),
@@ -1518,7 +1524,10 @@ impl<'a> Backend<'a> {
             // 函数体末项的值就是退出码（落到入口末尾的 return 0 之前一定已经返回）
             self.emit_body(&body, "int")?;
         } else {
+            // 入口是 int main(void)：main 内裸 return 要落成 return 0;（不是非法的 return;）
+            self.entry_main_void = true;
             self.emit_body(&body, "void")?;
+            self.entry_main_void = false;
             // emit_body 在末尾补的 return; 会让 int main(void) 报 -Wreturn-type，
             // 换成入口自己最后那句 return 0; —— 这里直接丢掉这一行。
             if self.lines.last().is_some_and(|line| line.trim() == "return;") {
@@ -1888,15 +1897,32 @@ impl<'a> Backend<'a> {
     }
 
     fn emit_body(&mut self, body: &Node, ret: &str) -> Result<(), String> {
+        // 嵌套生成（lambda 体、main 内联）不能把上层函数的返回类型带走：
+        // return 语句按当前函数声明的返回类型生成，方法 / lambda / 入口全部经过这里。
+        let saved = std::mem::replace(&mut self.current_ret, ret.to_string());
+        let result = self.emit_body_inner(body, ret);
+        self.current_ret = saved;
+        result
+    }
+
+    fn emit_body_inner(&mut self, body: &Node, ret: &str) -> Result<(), String> {
         if body.kind == NodeKind::Block {
             let count = body.children.len();
+            // 同一层里的显式 return 之后，后续语句不可达：它们按普通语句生成，
+            // 不再当作函数尾表达式（否则 return 后紧跟的 print 会被生成
+            // 「return <void 表达式>」，C / IR 都过不了）。
+            let mut dead = false;
             for (index, stmt) in body.children.iter().enumerate() {
                 let is_last = index + 1 == count;
                 // 末位表达式即返回值
-                if is_last && ret != "void" {
+                if !dead && is_last && ret != "void" {
                     if stmt.kind == NodeKind::ExprStmt {
                         if let Some(inner) = stmt.children.first() {
-                            if inner.kind != NodeKind::Unary {
+                            // return 是语句（交给 emit_stmt）；其余一元运算（-x / not / ~x）
+                            // 都是值，作为尾表达式返回（`-1` 曾经被误判成语句而丢成 0）
+                            let is_return = inner.kind == NodeKind::Unary
+                                && inner.text.as_deref() == Some("return");
+                            if !is_return {
                                 self.emit_tail(inner)?;
                                 continue;
                             }
@@ -1908,6 +1934,9 @@ impl<'a> Backend<'a> {
                     }
                 }
                 self.emit_stmt(stmt)?;
+                if stmt_is_return(stmt) {
+                    dead = true;
+                }
             }
             if ret == "void" {
                 self.line("return;".to_string());
@@ -1926,6 +1955,10 @@ impl<'a> Backend<'a> {
 
     /// 以"值"的身份发射一个表达式或 if 表达式：生成 return。
     fn emit_tail(&mut self, node: &Node) -> Result<(), String> {
+        // 显式 return 出现在尾位置（if 分支、块末位）时按 return 语句生成
+        if node.kind == NodeKind::Unary && node.text.as_deref() == Some("return") {
+            return self.emit_return(node);
+        }
         if node.kind == NodeKind::If {
             return self.emit_if_with(node, |backend, branch| backend.emit_tail(branch));
         }
@@ -1937,9 +1970,10 @@ impl<'a> Backend<'a> {
             let count = node.children.len();
             self.line("{".to_string());
             self.indent += 1;
+            let mut dead = false;
             for (index, stmt) in node.children.iter().enumerate() {
                 let is_last = index + 1 == count;
-                if is_last {
+                if !dead && is_last {
                     if stmt.kind == NodeKind::ExprStmt {
                         if let Some(inner) = stmt.children.first() {
                             self.emit_tail(inner)?;
@@ -1950,6 +1984,9 @@ impl<'a> Backend<'a> {
                     continue;
                 }
                 self.emit_stmt(stmt)?;
+                if stmt_is_return(stmt) {
+                    dead = true;
+                }
             }
             self.indent -= 1;
             self.line("}".to_string());
@@ -2026,6 +2063,50 @@ impl<'a> Backend<'a> {
         }
     }
 
+    /// `return <expr>` / 裸 `return`：按当前函数的返回类型生成。
+    ///
+    /// - 非 void：`return <expr>;`，无值时给零值（保持所有控制路径都有 return）；
+    /// - void：`return;`，带了表达式也只求值不返回（与解释器丢弃值的口径一致）。
+    fn emit_return(&mut self, node: &Node) -> Result<(), String> {
+        if self.current_ret.is_empty() {
+            return Err("return 出现在函数之外".to_string());
+        }
+        if self.in_comptime {
+            return Err(
+                "comptime 块内的 return 只能作为块的最后一条语句（解释器把它当作块值）".to_string(),
+            );
+        }
+        let ret = self.current_ret.clone();
+        if ret == "void" {
+            if let Some(value) = node.children.first() {
+                // 与 emit_stmt 同一落法：print 这类调用返回的 C 文本自带分号，
+                // 不能当普通表达式再包一层 (void)(…)；
+                let code = self.emit_expr(value)?;
+                if !code.is_empty() {
+                    self.line(format!("{code};"));
+                }
+            }
+            if self.entry_main_void {
+                // 用户 main 被内联进 int main(void)：void 语义的 return 必须给值
+                self.line("return 0;".to_string());
+            } else {
+                self.line("return;".to_string());
+            }
+            return Ok(());
+        }
+        match node.children.first() {
+            Some(value) => {
+                let code = self.emit_expr(value)?;
+                self.line(format!("return {code};"));
+            }
+            None => {
+                let fallback = self.default_return(&ret);
+                self.line(format!("return {fallback};"));
+            }
+        }
+        Ok(())
+    }
+
     fn finish(&self) -> String {
         let mut out = String::new();
         out.push_str(RUNTIME);
@@ -2087,6 +2168,9 @@ impl<'a> Backend<'a> {
                     }
                 }
                 if let Some(inner) = node.children.first() {
+                    if inner.kind == NodeKind::Unary && inner.text.as_deref() == Some("return") {
+                        return self.emit_return(inner);
+                    }
                     let value = self.emit_expr(inner)?;
                     if !value.is_empty() {
                         self.line(format!("{value};"));
@@ -4370,6 +4454,13 @@ impl<'a> Backend<'a> {
             return Err(format!("{what}是空的：需要一个产生值的表达式"));
         };
         for stmt in head {
+            // 解释器里块内的 return 会提前结束块、把值当块值（见 eval_comptime）；
+            // 原生后端目前只支持「return 作为块的最后一条语句」。
+            if contains_return(stmt) {
+                return Err(format!(
+                    "{what}内的 return 只能作为块的最后一条语句（解释器允许提前返回块值；原生后端暂不支持）"
+                ));
+            }
             self.emit_stmt(stmt)?;
         }
         let inner = match tail.kind {
@@ -4379,8 +4470,17 @@ impl<'a> Backend<'a> {
         .ok_or_else(|| {
             format!("{what}必须以产生值的表达式结尾（C 后端限制；let / for / if 结尾暂不支持）")
         })?;
+        if inner.kind == NodeKind::Unary && inner.text.as_deref() == Some("return") {
+            // 块值 = return 的操作数（解释器把 Flow::Return(v) 当块值 v）
+            let Some(payload) = inner.children.first() else {
+                return Err(format!("{what}内裸 return 不能产生值"));
+            };
+            let code = self.emit_expr(payload)?;
+            let ty = self.expr_ctype(payload);
+            return Ok((code, ty));
+        }
         if inner.kind == NodeKind::Unary {
-            return Err(format!("{what}内不支持 return"));
+            return Err(format!("{what}内不支持该一元运算"));
         }
         let value = self.emit_expr(inner)?;
         let ty = self.expr_ctype(inner);
@@ -4562,7 +4662,11 @@ impl<'a> Backend<'a> {
         self.indent = 1;
         self.line(format!("static {ret} {name}({}) {{", signature.join(", ")));
         self.indent = 1;
-        self.emit_body(body, &ret)?;
+        // lambda 不是入口 main：void 语义的 return 要落成 return;
+        let saved_entry = std::mem::replace(&mut self.entry_main_void, false);
+        let result = self.emit_body(body, &ret);
+        self.entry_main_void = saved_entry;
+        result?;
         self.lines.push("}".to_string());
         let def = self.lines.join("\n");
         self.lines = saved_lines;
@@ -4714,6 +4818,8 @@ impl<'a> Backend<'a> {
         match op.as_str() {
             "-" => Ok(format!("(-{value})")),
             "not" | "!" => Ok(format!("(!({value}))")),
+            // 表达式位置的 return 在解释器里就是恒等（只有语句位置才返回，见 eval_unary）
+            "return" => Ok(value),
             other => Err(format!("C 后端不支持一元运算符 {other}")),
         }
     }
@@ -6734,6 +6840,33 @@ fn contains_native_alloc(node: &Node) -> bool {
         return true;
     }
     node.children.iter().any(contains_native_alloc)
+}
+
+/// 语句是不是一个 `return ...`（解析器把它落成 Unary 节点）。
+fn stmt_is_return(node: &Node) -> bool {
+    match node.kind {
+        NodeKind::ExprStmt => node
+            .children
+            .first()
+            .is_some_and(|inner| inner.kind == NodeKind::Unary
+                && inner.text.as_deref() == Some("return")),
+        NodeKind::Unary => node.text.as_deref() == Some("return"),
+        _ => false,
+    }
+}
+
+/// 子树里有没有 `return`（lambda / 函数声明有自己的返回目标，不算）。
+///
+/// 块值（comptime / 宏体）里只有**最后一条** return 能当块值；
+/// 提前 return 在原生后端明确报错，而不是生成「返回整个函数」的错误语义。
+fn contains_return(node: &Node) -> bool {
+    if node.kind == NodeKind::Unary && node.text.as_deref() == Some("return") {
+        return true;
+    }
+    if matches!(node.kind, NodeKind::Lambda | NodeKind::Fn) {
+        return false;
+    }
+    node.children.iter().any(contains_return)
 }
 
 fn is_postfix_when(node: &Node) -> bool {
