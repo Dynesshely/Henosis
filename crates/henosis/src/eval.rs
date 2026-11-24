@@ -672,8 +672,10 @@ impl<'a> Interp<'a> {
             if item.kind == NodeKind::Fn {
                 if let Some(name) = &item.text {
                     let signature = crate::overload::signature_of(item);
+                    // 0004：首字母折叠后同名即同一符号。声明名保留在 Signature 里，
+                    // 解释器不需要 mangling（按声明顺序取函数体）。
                     self.fns
-                        .entry(name.clone())
+                        .entry(crate::overload::canonical_fn_name(name))
                         .or_default()
                         .push((signature, item.clone()));
                 }
@@ -687,7 +689,10 @@ impl<'a> Interp<'a> {
                             for member in &child.children {
                                 if member.kind == NodeKind::Fn {
                                     if let Some(method) = &member.text {
-                                        methods.insert(method.clone(), member.clone());
+                                        methods.insert(
+                                            crate::overload::canonical_fn_name(method),
+                                            member.clone(),
+                                        );
                                     }
                                 }
                             }
@@ -704,7 +709,10 @@ impl<'a> Interp<'a> {
                             for member in &child.children {
                                 if member.kind == NodeKind::Fn {
                                     if let Some(method) = &member.text {
-                                        entry.insert(method.clone(), member.clone());
+                                        entry.insert(
+                                            crate::overload::canonical_fn_name(method),
+                                            member.clone(),
+                                        );
                                     }
                                 }
                             }
@@ -725,7 +733,10 @@ impl<'a> Interp<'a> {
                                         self.classes
                                             .entry(name.clone())
                                             .or_default()
-                                            .insert(method.clone(), member.clone());
+                                            .insert(
+                                                crate::overload::canonical_fn_name(method),
+                                                member.clone(),
+                                            );
                                     }
                                 }
                             }
@@ -2017,7 +2028,10 @@ fn node_span(node: &Node) -> usize {
                 if inner.kind == NodeKind::Name {
                     let base = inner.text.clone().unwrap_or_default();
                     let label = callee.text.clone().unwrap_or_default();
-                    let member = label.trim_start_matches("?.").trim_start_matches('.');
+                    // 调用点的成员名参与首字母折叠；命名空间段（base）保持原样。
+                    let member = crate::overload::canonical_fn_name(
+                        label.trim_start_matches("?.").trim_start_matches('.'),
+                    );
                     let qualified = format!("{base}.{member}");
                     let mut args = Vec::new();
                     for arg in node.children.iter().skip(1) {
@@ -2034,12 +2048,12 @@ fn node_span(node: &Node) -> usize {
                     // 落到普通成员调用：先查类方法，再查内建
                     let receiver = self.eval(inner)?;
                     if let Value::Record { name: type_name, fields } = &receiver {
-                        if let Some(method) = self.find_method(type_name, member) {
+                        if let Some(method) = self.find_method(type_name, &member) {
                             let fields = fields.clone();
                             return self.call_method(&method, fields, args, node.start);
                         }
                     }
-                    return match self.call_builtin(&receiver, member, &args, node.start)? {
+                    return match self.call_builtin(&receiver, &member, &args, node.start)? {
                         Some(v) => Ok(v),
                         None => Err(self.err(node.start, format!("未实现的方法 {label}"))),
                     };
@@ -2050,7 +2064,9 @@ fn node_span(node: &Node) -> usize {
                 None => return Err(self.err(node.start, "成员调用缺少接收者")),
             };
             let label = callee.text.clone().unwrap_or_default();
-            let name = label.trim_start_matches("?.").trim_start_matches('.');
+            let name = crate::overload::canonical_fn_name(
+                label.trim_start_matches("?.").trim_start_matches('.'),
+            );
             let mut args = Vec::new();
             for arg in node.children.iter().skip(1) {
                 if arg.kind == NodeKind::Param {
@@ -2060,12 +2076,12 @@ fn node_span(node: &Node) -> usize {
                 }
             }
             if let Value::Record { name: type_name, fields } = &receiver {
-                if let Some(method) = self.find_method(type_name, name) {
+                if let Some(method) = self.find_method(type_name, &name) {
                     let fields = fields.clone();
                     return self.call_method(&method, fields, args, node.start);
                 }
             }
-            return match self.call_builtin(&receiver, name, &args, node.start)? {
+            return match self.call_builtin(&receiver, &name, &args, node.start)? {
                 Some(v) => Ok(v),
                 None => Err(self.err(node.start, format!("未实现的方法 {label}"))),
             };
@@ -2216,8 +2232,9 @@ fn node_span(node: &Node) -> usize {
         }
         // 重载：按运行期 Value 的类别决议签名（规则与静态侧一致：只做精确匹配，
         // 不做隐式提升）。同名只有一条声明时保持原行为，不引入新的拒绝。
+        let lookup = crate::overload::canonical_fn_name(&name);
         let index = {
-            let Some(declarations) = self.fns.get(&name) else {
+            let Some(declarations) = self.fns.get(&lookup) else {
                 return Err(self.err(node.start, format!("未定义的函数 {name}")));
             };
             if declarations.len() == 1 {
@@ -2246,7 +2263,7 @@ fn node_span(node: &Node) -> usize {
         };
         let f = self
             .fns
-            .get(&name)
+            .get(&lookup)
             .and_then(|declarations| declarations.get(index))
             .map(|(_, node)| node.clone())
             .unwrap_or_else(|| unreachable!("决议出的重载下标必然存在"));
@@ -2286,16 +2303,20 @@ fn node_span(node: &Node) -> usize {
 
 impl<'a> Interp<'a> {
     fn member_property(&mut self, node: &Node) -> R<Value> {
-        // 只读常量命名空间：Math.Constants.Pi / Math.Constants.E
+        // 只读常量命名空间：Math.Constants.Pi / Math.Constants.E /
+        // Integer.Constants.Max / Integer.Constants.Min
         if let Some(path) = crate::parser::member_path(node) {
-            if path == "Math.Constants" {
+            if path == "Math.Constants" || path == "Integer.Constants" {
                 return Err(self.err(
                     node.start,
-                    "Math.Constants 是只读命名空间，不能单独取值",
+                    format!("{path} 是只读命名空间，不能单独取值"),
                 ));
             }
             if let Some(value) = math_constant(&path) {
                 return Ok(Value::Float(value));
+            }
+            if let Some(value) = integer_constant(&path) {
+                return Ok(Value::Int(value));
             }
         }
         let receiver = match node.children.first() {
@@ -3593,6 +3614,9 @@ impl<'a> Interp<'a> {
                         format!("{text}{pad}")
                     })))
                 }
+                // 错误载荷取值：`Err(e)` 绑定的载荷当前统一是 Text，
+                // `e.message()` 因此是恒等取值（内建错误没有独立的错误对象）。
+                "message" => Ok(Some(Value::Str(text.clone()))),
                 _ => Ok(None),
             },
             _ => Ok(None),
@@ -3698,6 +3722,19 @@ pub fn math_constant(path: &str) -> Option<f64> {
     match path {
         "Math.Constants.Pi" => Some(std::f64::consts::PI),
         "Math.Constants.E" => Some(std::f64::consts::E),
+        _ => None,
+    }
+}
+
+/// `Integer.Constants` 只读命名空间的常量值。
+///
+/// 宽度取 **`i64` 的边界**，不是解释器内部的 `i128`：两个后端的 `hi_int` 就是
+/// `i64`，常量必须在三路输出一致。解释器内部仍能算更大的数，
+/// 但 `Integer.Constants.Max` 的含义是「原生后端的上界」。
+pub fn integer_constant(path: &str) -> Option<i128> {
+    match path {
+        "Integer.Constants.Max" => Some(i64::MAX as i128),
+        "Integer.Constants.Min" => Some(i64::MIN as i128),
         _ => None,
     }
 }
@@ -3897,6 +3934,9 @@ mod tests {
             "3.141592653589793\n"
         );
         assert_eq!(out("print(Math.Constants.E)"), "2.718281828459045\n");
+        // Integer.Constants：宽度按 i64（两个后端的 hi_int），解释器内部是 i128
+        assert_eq!(out("print(Integer.Constants.Max)"), "9223372036854775807\n");
+        assert_eq!(out("print(Integer.Constants.Min)"), "-9223372036854775808\n");
         // 标量函数
         assert_eq!(out("print(Math.abs(-7))"), "7\n");
         assert_eq!(out("print(Math.abs(-7.5))"), "7.5\n");
@@ -3975,6 +4015,35 @@ mod tests {
         // 只读命名空间不能整体取值
         let error = run("print(Math.Constants)").unwrap_err();
         assert_eq!(error.message, "Math.Constants 是只读命名空间，不能单独取值");
+        let error = run("print(Integer.Constants)").unwrap_err();
+        assert_eq!(
+            error.message,
+            "Integer.Constants 是只读命名空间，不能单独取值"
+        );
+    }
+
+    #[test]
+    fn error_payload_message_is_the_payload_text() {
+        // 内建错误载荷统一是 Text：`e.message()` 取回载荷本身
+        assert_eq!(
+            out("switch Math.factorial(-1) {\n    Ok(v) => print(v)\n    Err(e) => print(e.message())\n}"),
+            "Math.factorial 的参数不能为负\n"
+        );
+        assert_eq!(
+            out("switch Math.sqrt(-1.0) {\n    Ok(v) => print(v)\n    Err(e) => print(e.message())\n}"),
+            "Math.sqrt 的参数不能为负\n"
+        );
+    }
+
+    #[test]
+    fn user_error_class_message_is_dispatched() {
+        // 语言里没有内建的 Error 子类；用户 `class ... implements Error` 的
+        // `message()` 走普通方法分派（解释器路径）。
+        let src = "interface Error {\n    fn message() -> String\n}\n\
+                   class IoError(let path: String) implements Error {\n\
+                   \x20   fn message() -> String => \"io failed: {path}\"\n}\n\
+                   switch Err(IoError(path: \"/tmp/x\")) {\n    Ok(v) => print(v)\n    Err(e) => print(e.message())\n}";
+        assert_eq!(out(src), "io failed: /tmp/x\n");
     }
 
     #[test]

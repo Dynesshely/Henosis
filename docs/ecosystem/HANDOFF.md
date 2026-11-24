@@ -48,7 +48,7 @@
 | 注释 | `//` 行注释（`/* */` 词法器支持但示例没用） |
 | 字符串 | 只有 `"`；多行用 `"""`；插值 `{expr}`；转义 `\{` |
 | 标识符 | **允许连字符**（`user-count`、`positive-only`），因此 `x-1` 是一个名字 |
-| 命名约定 | 类型 PascalCase、方法 camelCase、常量 SCREAMING_SNAKE、私有成员 `prv_` 前缀、修饰器 kebab-case |
+| 命名约定 | 类型 PascalCase；方法 camelCase（首字母折叠后同一标识符）；常量放在 `Type.Constants` 下并用 PascalCase；私有成员 `prv_` 前缀；修饰器 kebab-case |
 | 类型简写 | `Integer`/`int`、`Number`/`number`、`String`/`string`、`Boolean`/`bool`、`Decimal`/`decimal` |
 | 运算符（易错） | `|>` `??` `?.` `=>` `->` `**` `..` `...` `+=` |
 | 特殊语法 | 前导点隐式成员 `.to(.upper)`、修饰器 `int with 32b`、扁平循环 `for x in A for y in B { }`、分区 `for i, x in arr with 3 parts`、空槽列表 `[ , , ]` |

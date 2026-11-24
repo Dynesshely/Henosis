@@ -52,8 +52,8 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
         ("with", "h.with(name: String, value: String) -> Header", false),
     ]),
     ("Integer", &[
-        ("MAX", "Integer.MAX", true),
-        ("MIN", "Integer.MIN", true),
+        ("Constants.Max", "Integer.Constants.Max: Integer", true),
+        ("Constants.Min", "Integer.Constants.Min: Integer", true),
         ("parse", "Integer.parse(s: String) -> Result<Integer, ParseError>", true),
         ("tryParse", "Integer.tryParse(s: String) -> Integer?", true),
         ("to", "n.to(.string) -> String", false),
@@ -84,7 +84,6 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
         ("mean", "it.mean() -> Decimal?", false),
     ]),
     ("Json", &[
-        ("NULL", "Json.NULL", true),
         ("serialize", "Json.serialize(v: T, indent: Integer = 0) -> Result<String, JsonError>", true),
         ("parse", "Json.parse(s: String) -> Result<T, JsonError>", true),
         ("of", "Json.of(v: T) -> Json", true),
@@ -224,8 +223,8 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
         ("format", "value.format(pattern: String) -> String", false),
     ]),
     ("Time", &[
-        ("ISO_8601", "Time.ISO_8601", true),
-        ("ISO_DATE", "Time.ISO_DATE", true),
+        ("Constants.Iso8601", "Time.Constants.Iso8601: String", true),
+        ("Constants.IsoDate", "Time.Constants.IsoDate: String", true),
     ]),
     ("Url", &[
         ("parse", "Url.parse(s: String) -> Result<Url, NetError>", true),

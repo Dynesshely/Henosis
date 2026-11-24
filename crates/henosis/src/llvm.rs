@@ -339,16 +339,16 @@ impl<'a> Llvm<'a> {
         for name in &class_names {
             let methods = self.class_methods.get(name).cloned().unwrap_or_default();
             for (method, node) in &methods {
+                let key = crate::overload::canonical_fn_name(method);
                 self.method_returns
-                    .insert((name.clone(), method.clone()), self.return_ty(node));
+                    .insert((name.clone(), key.clone()), self.return_ty(node));
                 let params: Vec<String> = node
                     .children
                     .iter()
                     .filter(|c| c.kind == NodeKind::Param)
                     .map(|p| self.param_ty(p))
                     .collect();
-                self.method_params
-                    .insert((name.clone(), method.clone()), params);
+                self.method_params.insert((name.clone(), key), params);
             }
         }
         // extend 方法：只对 record 生效
@@ -357,16 +357,16 @@ impl<'a> Llvm<'a> {
         for record in &extend_names {
             let methods = self.extend_methods[record].clone();
             for (method, node) in &methods {
+                let key = crate::overload::canonical_fn_name(method);
                 self.method_returns
-                    .insert((record.clone(), method.clone()), self.return_ty(node));
+                    .insert((record.clone(), key.clone()), self.return_ty(node));
                 let params: Vec<String> = node
                     .children
                     .iter()
                     .filter(|c| c.kind == NodeKind::Param)
                     .map(|p| self.param_ty(p))
                     .collect();
-                self.method_params
-                    .insert((record.clone(), method.clone()), params);
+                self.method_params.insert((record.clone(), key), params);
             }
         }
         let mut methods_text = String::new();
@@ -398,19 +398,22 @@ impl<'a> Llvm<'a> {
                     .map(|list| list.iter().map(|(m, _)| m.clone()).collect())
                     .unwrap_or_default();
                 for (method, node) in &methods {
-                    if own.contains(method) {
+                    if own
+                        .iter()
+                        .any(|m| crate::overload::same_fn_name(m, method))
+                    {
                         continue;
                     }
+                    let key = crate::overload::canonical_fn_name(method);
                     self.method_returns
-                        .insert((class.clone(), method.clone()), self.return_ty(node));
+                        .insert((class.clone(), key.clone()), self.return_ty(node));
                     let params: Vec<String> = node
                         .children
                         .iter()
                         .filter(|c| c.kind == NodeKind::Param)
                         .map(|p| self.param_ty(p))
                         .collect();
-                    self.method_params
-                        .insert((class.clone(), method.clone()), params);
+                    self.method_params.insert((class.clone(), key), params);
                     let saved = std::mem::take(&mut self.buf);
                     self.emit_receiver_method(class, false, method, node)?;
                     methods_text.push_str(&self.buf);
@@ -2274,13 +2277,14 @@ impl<'a> Llvm<'a> {
                 if callee.kind != NodeKind::Member {
                     return "i64".to_string();
                 }
-                let method = callee
-                    .text
-                    .clone()
-                    .unwrap_or_default()
-                    .trim_start_matches("?.")
-                    .trim_start_matches('.')
-                    .to_string();
+                let method = crate::overload::canonical_fn_name(
+                    callee
+                        .text
+                        .clone()
+                        .unwrap_or_default()
+                        .trim_start_matches("?.")
+                        .trim_start_matches('.'),
+                );
                 let receiver_ty = callee
                     .children
                     .first()
@@ -2307,6 +2311,8 @@ impl<'a> Llvm<'a> {
                     ("%hi_map", "get") => "i64".to_string(),
                     ("%hi_map", "length") => "i64".to_string(),
                     ("i8*", "split") => "%hi_slist".to_string(),
+                    // 错误载荷取值：Err(e) 绑定的 e 是 i8*，message() 取回自身
+                    ("i8*", "message") => "i8*".to_string(),
                     ("%hi_slist", "sorted") | ("%hi_slist", "clone") => "%hi_slist".to_string(),
                     ("%hi_slist", "join") => "i8*".to_string(),
                     ("%hi_ilist", "sorted") | ("%hi_ilist", "clone") => "%hi_ilist".to_string(),
@@ -2355,6 +2361,9 @@ impl<'a> Llvm<'a> {
                 if let Some(path) = crate::parser::member_path(node) {
                     if crate::eval::math_constant(&path).is_some() {
                         return "double".to_string();
+                    }
+                    if crate::eval::integer_constant(&path).is_some() {
+                        return "i64".to_string();
                     }
                 }
                 let label = node.text.clone().unwrap_or_default();
@@ -2405,7 +2414,7 @@ impl<'a> Llvm<'a> {
             if allowed.contains(&name) {
                 continue;
             }
-            if self.fns.contains(&name)
+            if self.has_fn(&name)
                 || self.classes.contains_key(&name)
                 || self.records.contains_key(&name)
                 || name == "print"
@@ -2516,13 +2525,57 @@ impl<'a> Llvm<'a> {
     /// 调用点决议出的函数名。非重载直接原名；重载决议失败就是编译错误，
     /// 文案与 check / 解释器来自同一份 overload::ResolveError。
     fn call_target(&self, name: &str, call: &Node) -> Result<String, String> {
-        if !self.overloads.is_overloaded(name) {
-            return Ok(name.to_string());
-        }
+        // 非重载也可能被折叠名调用：resolve_call 会翻回声明名；只有真正的重载
+        // 才消费实参类型（非重载不会因为实参未知而报错）。
         let arg_types = self.typer.arg_types(call);
         self.overloads
             .resolve_call(name, &arg_types)
             .map_err(|error| error.to_string())
+    }
+
+    /// 函数集合只登记声明名；调用点可能写折叠后的另一种写法。
+    fn has_fn(&self, name: &str) -> bool {
+        self.fns.contains(name)
+            || crate::overload::fold_first_case(name)
+                .is_some_and(|folded| self.fns.contains(&folded))
+    }
+
+    /// 方法调用点可以写折叠后的名字，但产物里的符号必须用声明处的名字。
+    fn declared_method_name(&self, class: &str, method: &str) -> String {
+        if let Some(methods) = self.class_methods.get(class) {
+            if let Some(name) = crate::overload::declared_fn_name(
+                methods.iter().map(|(name, _)| name.as_str()),
+                method,
+            ) {
+                return name.to_string();
+            }
+        }
+        if let Some(interfaces) = self.class_implements.get(class) {
+            for interface in interfaces {
+                if let Some(methods) = self.interfaces.get(interface) {
+                    if let Some(name) = crate::overload::declared_fn_name(
+                        methods.iter().map(|(name, _)| name.as_str()),
+                        method,
+                    ) {
+                        return name.to_string();
+                    }
+                }
+            }
+        }
+        method.to_string()
+    }
+
+    fn declared_extend_name(&self, record: &str, method: &str) -> String {
+        self.extend_methods
+            .get(record)
+            .and_then(|methods| {
+                crate::overload::declared_fn_name(
+                    methods.iter().map(|(name, _)| name.as_str()),
+                    method,
+                )
+            })
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| method.to_string())
     }
 
     fn emit_fn(&mut self, node: &Node) -> Result<(), String> {
@@ -4186,14 +4239,19 @@ impl<'a> Llvm<'a> {
     }
 
     fn emit_member(&mut self, node: &Node) -> Result<(String, String), String> {
-        // 两级常量命名空间：Math.Constants.Pi / Math.Constants.E
+        // 两级常量命名空间：Math.Constants.Pi / Math.Constants.E /
+        // Integer.Constants.Max / Integer.Constants.Min
         if let Some(path) = crate::parser::member_path(node) {
-            if path == "Math.Constants" {
-                return Err("Math.Constants 是只读命名空间，不能单独取值".into());
+            if path == "Math.Constants" || path == "Integer.Constants" {
+                return Err(format!("{path} 是只读命名空间，不能单独取值"));
             }
             if let Some(value) = crate::eval::math_constant(&path) {
                 // 十六进制浮点字面量：逐位精确，避免十进制解析的舍入差异
                 return Ok((format!("0x{:016X}", value.to_bits()), "double".to_string()));
+            }
+            if let Some(value) = crate::eval::integer_constant(&path) {
+                // i64 字面量：与 hi_int 的宽度一致，三路输出相同
+                return Ok((value.to_string(), "i64".to_string()));
             }
         }
         let label = node.text.clone().unwrap_or_default();
@@ -4460,13 +4518,14 @@ impl<'a> Llvm<'a> {
             if left_node.kind == NodeKind::Call {
                 if let Some(callee) = left_node.children.first() {
                     if callee.kind == NodeKind::Member {
-                        let method = callee
-                            .text
-                            .clone()
-                            .unwrap_or_default()
-                            .trim_start_matches("?.")
-                            .trim_start_matches('.')
-                            .to_string();
+                        let method = crate::overload::canonical_fn_name(
+                            callee
+                                .text
+                                .clone()
+                                .unwrap_or_default()
+                                .trim_start_matches("?.")
+                                .trim_start_matches('.'),
+                        );
                         if method == "get" {
                             if let Some(receiver) = callee.children.first() {
                                 if self.expr_type_of(receiver) == "%hi_map" {
@@ -4886,13 +4945,14 @@ impl<'a> Llvm<'a> {
         if callee.kind == NodeKind::Member {
             if let Some(receiver) = callee.children.first() {
                 if self.expr_type_of(receiver) == "%hi_cell*" {
-                    let method = callee
-                        .text
-                        .clone()
-                        .unwrap_or_default()
-                        .trim_start_matches("?.")
-                        .trim_start_matches('.')
-                        .to_string();
+                    let method = crate::overload::canonical_fn_name(
+                        callee
+                            .text
+                            .clone()
+                            .unwrap_or_default()
+                            .trim_start_matches("?.")
+                            .trim_start_matches('.'),
+                    );
                     let (cell, _) = self.emit_expr(receiver)?;
                     let params: Vec<&Node> = node
                         .children
@@ -4963,13 +5023,14 @@ impl<'a> Llvm<'a> {
         // 标量实例方法：与 Math.* 静态形式共用运行时函数，语义不分叉。
         if callee.kind == NodeKind::Member {
             if let Some(receiver) = callee.children.first() {
-                let method = callee
-                    .text
-                    .clone()
-                    .unwrap_or_default()
-                    .trim_start_matches("?.")
-                    .trim_start_matches('.')
-                    .to_string();
+                let method = crate::overload::canonical_fn_name(
+                    callee
+                        .text
+                        .clone()
+                        .unwrap_or_default()
+                        .trim_start_matches("?.")
+                        .trim_start_matches('.'),
+                );
                 let receiver_ty = self.expr_type_of(receiver);
                 let receiver_base = receiver.text.clone().unwrap_or_default();
                 let is_static_facade = receiver.kind == NodeKind::Name
@@ -5095,13 +5156,14 @@ impl<'a> Llvm<'a> {
         }
         // DateTime / Duration 的实例方法（原生时间库）
         if callee.kind == NodeKind::Member {
-            let method = callee
-                .text
-                .clone()
-                .unwrap_or_default()
-                .trim_start_matches("?.")
-                .trim_start_matches('.')
-                .to_string();
+            let method = crate::overload::canonical_fn_name(
+                callee
+                    .text
+                    .clone()
+                    .unwrap_or_default()
+                    .trim_start_matches("?.")
+                    .trim_start_matches('.'),
+            );
             if let Some(receiver) = callee.children.first() {
                 let receiver_ty = self.expr_type_of(receiver);
                 if receiver_ty == "%hi_datetime" {
@@ -5114,13 +5176,14 @@ impl<'a> Llvm<'a> {
         }
         // Map 方法：keys / get（见 0023）
         if callee.kind == NodeKind::Member {
-            let method = callee
-                .text
-                .clone()
-                .unwrap_or_default()
-                .trim_start_matches("?.")
-                .trim_start_matches('.')
-                .to_string();
+            let method = crate::overload::canonical_fn_name(
+                callee
+                    .text
+                    .clone()
+                    .unwrap_or_default()
+                    .trim_start_matches("?.")
+                    .trim_start_matches('.'),
+            );
             if matches!(method.as_str(), "keys" | "get") {
                 if let Some(receiver) = callee.children.first() {
                     if self.expr_type_of(receiver) == "%hi_map" {
@@ -5188,13 +5251,14 @@ impl<'a> Llvm<'a> {
         }
         // 字符串方法 to(.upper / .lower)：接收者可以是任意字符串表达式
         if callee.kind == NodeKind::Member {
-            let method = callee
-                .text
-                .clone()
-                .unwrap_or_default()
-                .trim_start_matches("?.")
-                .trim_start_matches('.')
-                .to_string();
+            let method = crate::overload::canonical_fn_name(
+                callee
+                    .text
+                    .clone()
+                    .unwrap_or_default()
+                    .trim_start_matches("?.")
+                    .trim_start_matches('.'),
+            );
             if method == "to" {
                 let Some(receiver_node) = callee.children.first() else {
                     return Err("to 缺少接收者".to_string());
@@ -5228,18 +5292,29 @@ impl<'a> Llvm<'a> {
         }
         // 字符串列表方法与 split（见 0023）
         if callee.kind == NodeKind::Member {
-            let method = callee
-                .text
-                .clone()
-                .unwrap_or_default()
-                .trim_start_matches("?.")
-                .trim_start_matches('.')
-                .to_string();
+            let method = crate::overload::canonical_fn_name(
+                callee
+                    .text
+                    .clone()
+                    .unwrap_or_default()
+                    .trim_start_matches("?.")
+                    .trim_start_matches('.'),
+            );
             let receiver_ty = callee
                 .children
                 .first()
                 .map(|r| self.expr_type_of(r))
                 .unwrap_or_else(|| "i64".to_string());
+            // 错误载荷取值：Err(e) 绑定的 e 是 i8*（文本），message() 取回自身。
+            if receiver_ty == "i8*" && method == "message" {
+                let (text, _) = self.emit_expr(
+                    callee
+                        .children
+                        .first()
+                        .ok_or_else(|| "message 缺少接收者".to_string())?,
+                )?;
+                return Ok((text, "i8*".to_string()));
+            }
             if receiver_ty == "i8*" && method == "split" {
                 let (text, _) = self.emit_expr(
                     callee.children.first().unwrap(),
@@ -5551,13 +5626,14 @@ impl<'a> Llvm<'a> {
         }
         // 正则方法：isMatch / findAll / replace（句柄来自 Regex.compile）
         if callee.kind == NodeKind::Member {
-            let method = callee
-                .text
-                .clone()
-                .unwrap_or_default()
-                .trim_start_matches("?.")
-                .trim_start_matches('.')
-                .to_string();
+            let method = crate::overload::canonical_fn_name(
+                callee
+                    .text
+                    .clone()
+                    .unwrap_or_default()
+                    .trim_start_matches("?.")
+                    .trim_start_matches('.'),
+            );
             if matches!(method.as_str(), "isMatch" | "findAll" | "replace") {
                 if let Some(receiver) = callee.children.first() {
                     if self.expr_type_of(receiver) == "%hi_regex*" {
@@ -5630,13 +5706,14 @@ impl<'a> Llvm<'a> {
         }
         // 列表高阶方法：map / filter / fold（lambda 是函数指针，见 0023）
         if callee.kind == NodeKind::Member {
-            let method = callee
-                .text
-                .clone()
-                .unwrap_or_default()
-                .trim_start_matches("?.")
-                .trim_start_matches('.')
-                .to_string();
+            let method = crate::overload::canonical_fn_name(
+                callee
+                    .text
+                    .clone()
+                    .unwrap_or_default()
+                    .trim_start_matches("?.")
+                    .trim_start_matches('.'),
+            );
             if matches!(method.as_str(), "map" | "filter" | "fold") {
                 if let Some(receiver) = callee.children.first() {
                     {
@@ -5748,13 +5825,14 @@ impl<'a> Llvm<'a> {
         }
         // 列表方法 clone：hi_list_clone_fields(len, items)
         if callee.kind == NodeKind::Member {
-            let method = callee
-                .text
-                .clone()
-                .unwrap_or_default()
-                .trim_start_matches("?.")
-                .trim_start_matches('.')
-                .to_string();
+            let method = crate::overload::canonical_fn_name(
+                callee
+                    .text
+                    .clone()
+                    .unwrap_or_default()
+                    .trim_start_matches("?.")
+                    .trim_start_matches('.'),
+            );
             if method == "clone" {
                 if let Some(receiver) = callee.children.first() {
                     if let Some(base) = receiver.text.clone() {
@@ -5793,13 +5871,14 @@ impl<'a> Llvm<'a> {
         }
         // 方法调用：c.area() → @hi_cls_Circle_area(c)
         if callee.kind == NodeKind::Member {
-            let method = callee
-                .text
-                .clone()
-                .unwrap_or_default()
-                .trim_start_matches("?.")
-                .trim_start_matches('.')
-                .to_string();
+            let method = crate::overload::canonical_fn_name(
+                callee
+                    .text
+                    .clone()
+                    .unwrap_or_default()
+                    .trim_start_matches("?.")
+                    .trim_start_matches('.'),
+            );
             let Some(receiver) = callee.children.first() else {
                 return Err("成员调用缺少接收者".to_string());
             };
@@ -5807,7 +5886,11 @@ impl<'a> Llvm<'a> {
             // record 上的 extend 方法
             if let Some(record) = self.record_vars.get(&base).cloned() {
                 if let Some(methods) = self.extend_methods.get(&record) {
-                    if methods.iter().any(|(m, _)| *m == method) {
+                    if methods
+                        .iter()
+                        .any(|(m, _)| crate::overload::same_fn_name(m, &method))
+                    {
+                        let declared = self.declared_extend_name(&record, &method);
                         let slot = self
                             .slots
                             .get(&base)
@@ -5846,14 +5929,14 @@ impl<'a> Llvm<'a> {
                         }
                         if ret == "void" {
                             self.line(format!(
-                                "call void @hi_ext_{record}_{method}({})",
+                                "call void @hi_ext_{record}_{declared}({})",
                                 rendered.join(", ")
                             ));
                             return Ok(("0".to_string(), "void".to_string()));
                         }
                         let out = self.fresh();
                         self.line(format!(
-                            "{out} = call {ret} @hi_ext_{record}_{method}({})",
+                            "{out} = call {ret} @hi_ext_{record}_{declared}({})",
                             rendered.join(", ")
                         ));
                         return Ok((out, ret));
@@ -5883,6 +5966,7 @@ impl<'a> Llvm<'a> {
                 .get(&(class.clone(), method.clone()))
                 .cloned()
                 .unwrap_or_default();
+            let declared = self.declared_method_name(&class, &method);
             let mut rendered = vec![format!("%{record}* {slot}")];
             for (index, param) in node
                 .children
@@ -5904,14 +5988,14 @@ impl<'a> Llvm<'a> {
             }
             if ret == "void" {
                 self.line(format!(
-                    "call void @{record}_{method}({})",
+                    "call void @{record}_{declared}({})",
                     rendered.join(", ")
                 ));
                 return Ok(("0".to_string(), "void".to_string()));
             }
             let out = self.fresh();
             self.line(format!(
-                "{out} = call {ret} @{record}_{method}({})",
+                "{out} = call {ret} @{record}_{declared}({})",
                 rendered.join(", ")
             ));
             return Ok((out, ret));
@@ -6441,7 +6525,7 @@ impl<'a> Llvm<'a> {
             self.line(format!("{out} = call i64 @{fn_name}({})", rendered.join(", ")));
             return Ok((out, "i64".to_string()));
         }
-        if !self.fns.contains(&name) {
+        if !self.has_fn(&name) {
             return Err(format!("LLVM 后端未知函数 {name}"));
         }
         let target = self.call_target(&name, node)?;
@@ -6586,13 +6670,14 @@ fn iter_as_chunk(node: &Node) -> Option<(Node, Node)> {
     if callee.kind != NodeKind::Member {
         return None;
     }
-    let method = callee
-        .text
-        .clone()
-        .unwrap_or_default()
-        .trim_start_matches("?.")
-        .trim_start_matches('.')
-        .to_string();
+    let method = crate::overload::canonical_fn_name(
+        callee
+            .text
+            .clone()
+            .unwrap_or_default()
+            .trim_start_matches("?.")
+            .trim_start_matches('.'),
+    );
     if method != "chunk" {
         return None;
     }
@@ -6639,13 +6724,14 @@ fn receiver_as_iter_repeat(node: Option<&Node>) -> Option<Node> {
     if callee.kind != NodeKind::Member {
         return None;
     }
-    let method = callee
-        .text
-        .clone()
-        .unwrap_or_default()
-        .trim_start_matches("?.")
-        .trim_start_matches('.')
-        .to_string();
+    let method = crate::overload::canonical_fn_name(
+        callee
+            .text
+            .clone()
+            .unwrap_or_default()
+            .trim_start_matches("?.")
+            .trim_start_matches('.'),
+    );
     if method != "repeat" {
         return None;
     }
@@ -6688,12 +6774,14 @@ fn call_qualified(node: &Node) -> Option<String> {
         return None;
     }
     let base = receiver.text.clone()?;
-    let method = callee
-        .text
-        .clone()?
-        .trim_start_matches("?.")
-        .trim_start_matches('.')
-        .to_string();
+    // 函数成员参与首字母折叠；命名空间段（base）不折叠。
+    let method = crate::overload::canonical_fn_name(
+        callee
+            .text
+            .clone()?
+            .trim_start_matches("?.")
+            .trim_start_matches('.'),
+    );
     Some(format!("{base}.{method}"))
 }
 
@@ -6871,3 +6959,34 @@ mod record_param_tests {
         assert!(!ir.contains("%f.slot = alloca i64"), "{ir}");
     }
 }
+
+
+#[cfg(test)]
+mod stdlib_constant_and_error_tests {
+    use super::*;
+
+    #[test]
+    fn integer_constants_are_i64_literals() {
+        let ir = compile("print(Integer.Constants.Max)\nprint(Integer.Constants.Min)\n").unwrap();
+        assert!(ir.contains("i64 9223372036854775807"), "{ir}");
+        assert!(ir.contains("i64 -9223372036854775808"), "{ir}");
+    }
+
+    #[test]
+    fn integer_constants_namespace_cannot_be_read() {
+        let error = compile("print(Integer.Constants)\n").unwrap_err();
+        assert_eq!(error, "Integer.Constants 是只读命名空间，不能单独取值");
+    }
+
+    #[test]
+    fn error_payload_message_is_the_string_itself() {
+        let ir = compile(
+            "switch Math.factorial(-1) {\n    Ok(v) => print(v)\n    Err(e) => print(e.message())\n}\n",
+        )
+        .unwrap();
+        // message() 不生成新的调用：直接把 e 的 i8* 取出来打印
+        assert!(ir.contains("call void @hi_print_str(i8*"), "{ir}");
+        assert!(!ir.contains("@hi_message"), "{ir}");
+    }
+}
+

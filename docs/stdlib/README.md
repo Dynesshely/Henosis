@@ -17,9 +17,14 @@
 1. **一个功能一种写法**。同一件事不允许两条 API。底层实现可替换，API 面不行。
 2. **闭合选项集用前导点隐式成员**：`s.to(.upper)`、`n.count(.inByte)`，而不是 `toUpper()`。
 3. **错误用 `Result<T, Error>`**，错误类型继承 `Error`；**不提供 `unwrap`**，取出只能用 `switch`。
+   载荷取值统一写 `e.message()`，结果类型是 `Text`：内建错误目前把原因直接存成文本
+   （所以 `message()` 是恒等取值），用户 `class ... implements Error` 的 `message()` 走普通方法分派。
 4. **缺席用 `T?` 与 `??`**；空值判定只能用 `is` / `is not`。
 5. **链式优先**：返回自身或容器的操作应可链式；会破坏链的（如失败）用 `Result` 显式表达。
-6. **命名**：类型 PascalCase、方法 camelCase、常量 SCREAMING_SNAKE、修饰器 kebab-case。
+6. **命名**：类型 PascalCase、方法 camelCase（首字母折叠后同一标识符，见 0004）、修饰器 kebab-case。
+   **常量一律放在类型下的只读二级命名空间 `Type.Constants` 里，且用 PascalCase**：
+   `Math.Constants.Pi`、`Integer.Constants.Max`、`Json.Constants.Null`、`Time.Constants.Iso8601`。
+   不再使用 SCREAMING_SNAKE，也不再允许 `Type.SOME_CONST` 这种直接挂在类型下的写法。
 7. **不发明语法**。文档里出现的语法必须在 `docs/decisions/0004-syntax-baseline.md` 里；需要新语法就标 `open:`。
 
 ## 模块文档模板

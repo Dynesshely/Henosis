@@ -2810,13 +2810,20 @@ mod tests {
     #[test]
     fn s1_integer_facade_has_documented_members() {
         let src = "fn f() {\n    Integer.\n}\n";
-        let names = labels(&after(src, "Integer."));
-        for expected in ["parse", "tryParse", "MAX", "MIN", "to", "abs", "clamp", "gcd"] {
+        let items = after(src, "Integer.");
+        let names = labels(&items);
+        for expected in ["parse", "tryParse", "Constants", "to", "abs", "clamp", "gcd"] {
             assert!(names.contains(&expected.to_string()), "Integer. 缺 {expected}: {names:?}");
         }
+        // 两级常量折叠成一个命名空间，不再作为一级候选出现。
+        assert!(!names.iter().any(|name| name.contains('.')), "{names:?}");
+        let namespace = find(&items, "Constants");
+        assert_eq!(namespace.kind, KIND_MODULE);
+        assert_eq!(namespace.insert_text_format, INSERT_TEXT_PLAIN);
         // `int` 是文档里的别名，查同一张表。
         let alias = labels(&after("fn f() {\n    int.\n}\n", "int."));
         assert!(alias.contains(&"tryParse".to_string()), "{alias:?}");
+        assert!(alias.contains(&"Constants".to_string()), "{alias:?}");
     }
 
     #[test]
@@ -3618,6 +3625,18 @@ mod tests {
         let pi = find(&items, "Pi");
         assert_eq!(pi.insert_text, "Pi");
         assert_eq!(pi.detail, "Math.Constants.Pi: Number");
+    }
+
+    /// Integer.Constants. 只给出只读常量 Max / Min（宽度与原生 i64 对齐）。
+    #[test]
+    fn integer_constants_namespace_lists_max_min() {
+        let items = after("let x = Integer.Constants.", "Integer.Constants.");
+        assert_eq!(labels(&items), vec!["Max", "Min"]);
+        assert!(items.iter().all(|item| item.kind == KIND_CONSTANT));
+        let max = find(&items, "Max");
+        assert_eq!(max.insert_text, "Max");
+        assert_eq!(max.insert_text_format, INSERT_TEXT_PLAIN);
+        assert_eq!(max.detail, "Integer.Constants.Max: Integer");
     }
 
     /// 标准库调用的实参位置：按签名给命名实参占位。

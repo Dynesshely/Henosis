@@ -59,7 +59,9 @@ pub fn resolve(root: &Node, table: &SymbolTable) -> Resolution {
 
 fn lookup(table: &SymbolTable, scope: usize, name: &str) -> Option<usize> {
     let mut current = Some(scope);
+    let folded = crate::overload::fold_first_case(name);
     while let Some(scope_id) = current {
+        // 先按原样找：变量 / 字段 / 类型名不折叠，局部同名绑定仍应正确遮蔽。
         if let Some((index, _)) = table
             .symbols
             .iter()
@@ -68,6 +70,14 @@ fn lookup(table: &SymbolTable, scope: usize, name: &str) -> Option<usize> {
             .find(|(_, symbol)| symbol.scope == scope_id && symbol.name == name)
         {
             return Some(index);
+        }
+        // 只有函数参与首字母折叠：`getName` 可以绑定到声明 `GetName`。
+        if let Some(folded) = &folded {
+            if let Some((index, _)) = table.symbols.iter().enumerate().rev().find(|(_, symbol)| {
+                symbol.scope == scope_id && symbol.kind == "fn" && symbol.name == *folded
+            }) {
+                return Some(index);
+            }
         }
         current = table.scopes.get(scope_id).copied().flatten();
     }
@@ -123,6 +133,16 @@ const UNIQUE_KINDS: &[&str] = &["fn", "class", "record", "interface", "type", "v
 /// 函数按**参数类型列表**区分：列表不同就是合法的重载，列表相同才是重复定义；
 /// 其他唯一符号（类 / 记录 / 接口 / 类型别名 / view / macro）没有签名，同名即重复。
 fn same_declaration(previous: &Symbol, current: &Symbol) -> bool {
+    // 函数名先按 0004 做首字母折叠：`GetName` 与 `getName` 是同一个符号，
+    // 再比较参数类型列表区分「重复定义」与「合法重载」。
+    let same_name = if previous.kind == "fn" && current.kind == "fn" {
+        crate::overload::same_fn_name(&previous.name, &current.name)
+    } else {
+        previous.name == current.name
+    };
+    if !same_name {
+        return false;
+    }
     match (&previous.signature, &current.signature) {
         (Some(a), Some(b)) => a.params == b.params,
         _ => true,
@@ -181,7 +201,6 @@ fn walk(
             if UNIQUE_KINDS.contains(&kind)
                 && table.symbols.iter().any(|s| {
                     s.scope == scope
-                        && s.name == symbol.name
                         && UNIQUE_KINDS.contains(&s.kind)
                         && same_declaration(s, &symbol)
                 })
@@ -293,6 +312,39 @@ mod tests {
             &parse("fn f(a: Integer) -> Integer => a\nfn f(b: Integer) -> Integer => b\n").root,
         );
         assert_eq!(table.duplicates.len(), 1);
+    }
+
+    #[test]
+    fn folded_same_signature_is_a_duplicate() {
+        let table = collect(&parse("fn GetName() {}\nfn getName() {}\n").root);
+        assert_eq!(table.duplicates.len(), 1);
+        assert!(crate::overload::same_fn_name(
+            &table.duplicates[0].name,
+            "GetName"
+        ));
+    }
+
+    #[test]
+    fn folded_different_signature_is_an_overload() {
+        let table = collect(
+            &parse("fn getValue(a: Integer) -> Integer => a\nfn GetValue(b: Text) -> Text => b\n")
+                .root,
+        );
+        assert!(table.duplicates.is_empty());
+        assert_eq!(table.symbols.iter().filter(|s| s.kind == "fn").count(), 2);
+    }
+
+    #[test]
+    fn folded_call_resolves_to_the_declaration() {
+        let root = parse("fn GetName() -> Integer => 1\nprint(getName())\n").root;
+        let table = collect(&root);
+        let resolution = resolve(&root, &table);
+        let hit = resolution
+            .resolved
+            .iter()
+            .find(|r| r.name == "getName")
+            .expect("折叠名应绑定到声明");
+        assert_eq!(table.symbols[hit.target].name, "GetName");
     }
 
     #[test]

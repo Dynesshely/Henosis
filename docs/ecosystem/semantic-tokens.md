@@ -66,7 +66,7 @@
 | 字段 `title: String` | property | declaration（带默认值再加 definition） |
 | `scores.get(key: "ada")` 的 `get` | method | —（引用；接收者是类型名时再加 static） |
 | `Integer.parse` 的 `parse` | method | static, defaultLibrary |
-| `Integer.MAX` / `Math.Constants.Pi` / `Time.ISO_8601` | property | static, readonly, defaultLibrary |
+| `Integer.Constants.Max` / `Math.Constants.Pi` / `Time.Constants.Iso8601` | property | static, readonly, defaultLibrary |
 | 前导点隐式成员 `.upper` / `.inGrapheme` / `.list` | enumMember | defaultLibrary（与 TextMate 的 `variable.other.enummember` 对齐） |
 | `with positive-only` | decorator | —（声明在 `decoration-set` 体内时 declaration） |
 | 关键字与 `true` / `false` / `null` | keyword | — |

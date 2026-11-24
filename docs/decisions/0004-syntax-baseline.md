@@ -80,7 +80,7 @@ x => x * 2
   | 方法 | PascalCase 或 camelCase（折叠后同一标识符） |
   | 属性 / 字段 | lowerCamel |
   | 私有成员 | `prv_` 开头的 lowerCamel，前缀必须存在 |
-  | 常量 | SCREAMING_SNAKE |
+  | 常量 | `Type.Constants` 下的 PascalCase（`Math.Constants.Pi`、`Integer.Constants.Max`） |
   | 修饰器（`with` 后的名字） | kebab-case：`positive-only`、`not-zero`、`preferred-binary-format` |
 
 - **`Countable` 接口**：凡可计数的集合类型必须实现 `length` **属性**与 `isEmpty()` **方法**（两者都由接口强制，不允许只给其中一个）。`.length` 不用括号，`isEmpty()` 带括号。
@@ -186,7 +186,7 @@ x => x * 2
 | S-09 | `??` 与 `.or-else()` 是否并存 |
 | S-10 | 修饰器符号 `with` / `:` / `@` |
 | S-12 | 声明式形态（`record`+`view` / builder 链 / `query{}`） |
-| S-13 | 常量声明关键字与 `SCREAMING_SNAKE` 是否强制 |
+| S-13 | 常量声明关键字 | CLOSED：常量一律放 `Type.Constants` 命名空间并用 PascalCase（见命名表） |
 | S-16 | 字段级 `@shared` 与类型级 `with` 是两套修饰语法，是否统一 |
 | S-17 | `?.` 可选链是否与 `?` 并存 |
 | S-18 | `quote { }`、`on fail`、`expect error` 这类多词/块状关键字的形式规范 |

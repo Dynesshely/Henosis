@@ -8,7 +8,13 @@
 - `Duration` —— 精确时长；日历月/年不在本模块（见「待定」）。
 - `DateTime.now()` 返回 UTC；要本地呈现必须显式 `at(...)`。
 - 闭合选项集：`Time.fields`（`.year` / `.month` / `.day` / `.hour` / `.minute` / `.second` / `.weekday`）、`Time.units`（`.days` / `.hours` / `.minutes` / `.seconds` / `.milliseconds`）。
-- 常量：`Time.ISO_8601`、`Time.ISO_DATE` —— 交给 `text` 的 `format` 使用的 pattern。
+## 常量
+
+| 名称 | 类型 | 说明 |
+|---|---|---|
+| `Time.Constants.Iso8601` | `String` | ISO-8601 完整时间 pattern，交给 `text` 的 `format` 使用 |
+| `Time.Constants.IsoDate` | `String` | 日期 pattern（`YYYY-MM-DD`），交给 `text` 的 `format` 使用 |
+
 
 ## 函数表
 
@@ -49,7 +55,7 @@ print("{label} spent {millis} ms, hour {day.part(.hour)}")
 
 ## 边界（不做什么）
 
-- 不做格式化 —— `value.format(pattern)` 归 `text`；本模块只给出 `Time.ISO_8601` / `Time.ISO_DATE` 两个 pattern 常量与占位符表，避免出现两个格式化器。
+- 不做格式化 —— `value.format(pattern)` 归 `text`；本模块只给出 `Time.Constants.Iso8601` / `Time.Constants.IsoDate` 两个 pattern 常量与占位符表，避免出现两个格式化器。
 - 不做定时器、延时、超时 —— 那是事件源，归 `std.process`；`time` 只表示时间值，不产生时间事件，也不睡眠。
 - 不读系统本地时区 —— 读环境是平台行为；本地偏移只能由 `std.process` 的环境访问显式取出再传给 `at(...)`。core 不做隐式本地化，否则同一份代码在两台机器上打印不同结果。
 - 不做日历规则（农历、节假日、营业日、按月相加）—— 需要规则表，放 `extra`；`add(Duration)` 只做精确算术。
