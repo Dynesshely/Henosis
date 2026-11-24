@@ -5863,9 +5863,8 @@ mod overload_tests {
 
     #[test]
     fn overload_unknown_argument_error_matches_check() {
-        // 未标注的 let 在静态侧推不出类型：check / 后端 / 解释器报同一条错误
-        let src =
-            "fn f(x: Integer) -> Integer => x\nfn f(x: Text) -> Text => x\nlet v = 1\nprint(f(v))\n";
+        // 真正推不出来的表达式（Cell 在运行期也是 Unknown）：check / 后端 / 解释器报同一条错误
+        let src = "fn f(x: Integer) -> Integer => x\nfn f(x: Text) -> Text => x\nlet v = Cell(0)\nprint(f(v))\n";
         let error = compile(src).unwrap_err();
         assert_eq!(error, check_message(src, "无法确定"));
     }
