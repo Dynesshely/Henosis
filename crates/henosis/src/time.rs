@@ -199,6 +199,242 @@ pub fn time_constant(path: &str) -> Option<&'static str> {
     }
 }
 
+/// 截断单位：与文档里的 `.day` / `.hour` / `.minute` / `.second` 一一对应。
+///
+/// 编号同样会写进 C / LLVM 产物，改值等于破坏二进制兼容。
+pub const TRUNCATE_DAY: i32 = 0;
+pub const TRUNCATE_HOUR: i32 = 1;
+pub const TRUNCATE_MINUTE: i32 = 2;
+pub const TRUNCATE_SECOND: i32 = 3;
+
+pub fn truncate_unit_code(unit: &str) -> Option<i32> {
+    match unit {
+        "day" => Some(TRUNCATE_DAY),
+        "hour" => Some(TRUNCATE_HOUR),
+        "minute" => Some(TRUNCATE_MINUTE),
+        "second" => Some(TRUNCATE_SECOND),
+        _ => None,
+    }
+}
+
+pub fn truncate_unit_name(code: i32) -> Option<&'static str> {
+    match code {
+        TRUNCATE_DAY => Some("day"),
+        TRUNCATE_HOUR => Some("hour"),
+        TRUNCATE_MINUTE => Some("minute"),
+        TRUNCATE_SECOND => Some("second"),
+        _ => None,
+    }
+}
+
+/// `t.truncate(.day)` 的毫秒：按**当前偏移**落到单位边界，偏移本身不变。
+///
+/// 只在本地时间上取整再换回 UTC，因此 `+08:00` 的 `.day` 是当地的 00:00
+/// （而不是 UTC 的 00:00）。单位非法或结果溢出返回 None。
+pub fn truncate_millis(unix_millis: i64, offset_minutes: i64, unit: i32) -> Option<i64> {
+    let span: i128 = match unit {
+        TRUNCATE_DAY => 86_400_000,
+        TRUNCATE_HOUR => 3_600_000,
+        TRUNCATE_MINUTE => 60_000,
+        TRUNCATE_SECOND => 1_000,
+        _ => return None,
+    };
+    let shift = offset_minutes as i128 * 60_000;
+    let local = unix_millis as i128 + shift;
+    let floored = local - local.rem_euclid(span);
+    let utc = floored - shift;
+    i64::try_from(utc).ok()
+}
+
+/// `t.at(zone)` 的**固定偏移**形式：`UTC` / `Z` / `GMT` / `±HH:MM` / `±HHMM` / `±HH`。
+///
+/// IANA 名（`Asia/Hong_Kong`）需要时区数据库，数据源未定（见 time.md「待定」），
+/// 因此这里返回 None 交给调用方报「不支持」，而不是静默当成 UTC。
+pub fn parse_offset_zone(text: &str) -> Option<i64> {
+    let text = text.trim();
+    match text {
+        "UTC" | "Z" | "GMT" | "utc" | "z" | "gmt" => return Some(0),
+        _ => {}
+    }
+    let (sign, body) = match text.as_bytes().first()? {
+        b'+' => (1i64, &text[1..]),
+        b'-' => (-1i64, &text[1..]),
+        _ => return None,
+    };
+    let (hours, minutes) = match body.find(':') {
+        Some(at) => (&body[..at], &body[at + 1..]),
+        None => match body.len() {
+            2 => (body, "0"),
+            4 => (&body[..2], &body[2..]),
+            _ => return None,
+        },
+    };
+    if hours.is_empty()
+        || !hours.chars().all(|c| c.is_ascii_digit())
+        || !minutes.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let hours: i64 = hours.parse().ok()?;
+    let minutes: i64 = minutes.parse().ok()?;
+    if minutes >= 60 {
+        return None;
+    }
+    Some(sign * (hours * 60 + minutes))
+}
+
+/// `t.at(zone)` 遇到非固定偏移时的统一报错文案（三路逐字节一致）。
+pub fn zone_unsupported_message(zone: &str) -> String {
+    format!("不支持时区 {zone}：IANA 时区需要时区数据库（见 time.md「待定」），目前只支持固定偏移（如 \"+08:00\" / \"UTC\"）")
+}
+
+/// `t.unix`：自 epoch 的**整秒**，向负无穷取整（与 `fromUnix` 往返一致）。
+pub fn unix_seconds(unix_millis: i64) -> i64 {
+    unix_millis.div_euclid(1_000)
+}
+
+/// `Duration.of(days:hours:minutes:seconds:)` 的毫秒数；溢出返回 None。
+///
+/// 各字段可正可负（负数表示反向），彼此相加；这是**精确**时长，不含日历规则。
+pub fn duration_of(
+    days: i64,
+    hours: i64,
+    minutes: i64,
+    seconds: i64,
+) -> Option<i64> {
+    let total = (days as i128) * 86_400_000
+        + (hours as i128) * 3_600_000
+        + (minutes as i128) * 60_000
+        + (seconds as i128) * 1_000;
+    i64::try_from(total).ok()
+}
+
+/// `d.to(.milliseconds) / .seconds / .minutes / .hours / .days` 的选项名 → 单位编号。
+///
+/// 选项用**全称**（与文档一致），而 `Time.duration` 用短名（`ms`/`s`/…）；
+/// 两套拼写都落到同一批 `DURATION_UNIT_*`，换算与截断因此只有一份实现。
+pub fn duration_option_code(label: &str) -> Option<i32> {
+    match label {
+        "milliseconds" => Some(DURATION_UNIT_MS),
+        "seconds" => Some(DURATION_UNIT_SECOND),
+        "minutes" => Some(DURATION_UNIT_MINUTE),
+        "hours" => Some(DURATION_UNIT_HOUR),
+        "days" => Some(DURATION_UNIT_DAY),
+        _ => None,
+    }
+}
+
+/// 把毫秒换算成整数单位，**向零截断**（`36h → 1 天`，`-5s → -5000 ms`）。
+pub fn duration_to_unit(millis: i64, unit: i32) -> Option<i64> {
+    let factor: i64 = match unit {
+        DURATION_UNIT_MS => 1,
+        DURATION_UNIT_SECOND => 1_000,
+        DURATION_UNIT_MINUTE => 60_000,
+        DURATION_UNIT_HOUR => 3_600_000,
+        DURATION_UNIT_DAY => 86_400_000,
+        _ => return None,
+    };
+    // 先拆商与余数再拼回：Rust 的 / 对整数本来就是向零截断，
+    // 但 i64::MIN 直接相除会溢出，这里用 i128 兜住边界。
+    let value = (millis as i128) / (factor as i128);
+    i64::try_from(value).ok()
+}
+
+/// `Duration.seconds(n)` 的毫秒数；溢出返回 None（与 `fromUnix` 同一口径）。
+pub fn duration_from_seconds(seconds: i64) -> Option<i64> {
+    i64::try_from((seconds as i128) * 1_000).ok()
+}
+
+/// `Duration.parse`：ISO-8601 duration 的子集（PnW、PnDTnHnMnS）。
+///
+/// 只认「周」或「天 + 时分秒」两种形状，不认年 / 月（日历跨度没有精确毫秒数，
+/// 见 time.md「待定」）。返回毫秒，或错误文案（与 `parse_iso` 同一口吻）。
+pub fn parse_iso_duration(text: &str) -> Result<i64, String> {
+    let raw = text.trim();
+    let invalid = || format!("无法解析时长: {text}");
+    let body = raw.strip_prefix('P').ok_or_else(invalid)?;
+    if body.is_empty() {
+        return Err(invalid());
+    }
+    // PnW：只表示周，不能再带 T 段
+    if let Some(weeks) = body.strip_suffix('W') {
+        let amount: i128 = weeks.parse().map_err(|_| invalid())?;
+        return i64::try_from(amount * 7 * 86_400_000).map_err(|_| invalid());
+    }
+    let (date_part, time_part) = match body.find('T') {
+        Some(at) => (&body[..at], Some(&body[at + 1..])),
+        None => (body, None),
+    };
+    let mut total: i128 = 0;
+    // 日期段只有 D：PnD
+    if !date_part.is_empty() {
+        let days = date_part.strip_suffix('D').ok_or_else(invalid)?;
+        let amount: i128 = days.parse().map_err(|_| invalid())?;
+        total += amount * 86_400_000;
+    }
+    let mut saw_any = !date_part.is_empty();
+    if let Some(time_part) = time_part {
+        if time_part.is_empty() {
+            return Err(invalid());
+        }
+        // 时分秒顺序固定、各出现至多一次；秒允许小数（最多毫秒精度）
+        let mut rest = time_part;
+        if let Some(at) = rest.find('H') {
+            let amount: i128 = rest[..at].parse().map_err(|_| invalid())?;
+            total += amount * 3_600_000;
+            rest = &rest[at + 1..];
+            saw_any = true;
+        }
+        if let Some(at) = rest.find('M') {
+            let amount: i128 = rest[..at].parse().map_err(|_| invalid())?;
+            total += amount * 60_000;
+            rest = &rest[at + 1..];
+            saw_any = true;
+        }
+        if let Some(at) = rest.find('S') {
+            total += parse_seconds_millis(&rest[..at])?;
+            rest = &rest[at + 1..];
+            saw_any = true;
+        }
+        if !rest.is_empty() {
+            return Err(invalid());
+        }
+    }
+    if !saw_any {
+        return Err(invalid());
+    }
+    i64::try_from(total).map_err(|_| invalid())
+}
+
+/// 秒段到毫秒：整数秒或至多 3 位小数（超出部分按毫秒截断）。
+fn parse_seconds_millis(text: &str) -> Result<i128, String> {
+    let invalid = || "无法解析时长".to_string();
+    if text.is_empty() {
+        return Ok(0);
+    }
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (text, None),
+    };
+    let seconds: i128 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().map_err(|_| invalid())?
+    };
+    let millis = match fraction {
+        None => 0,
+        Some(fraction) => {
+            if fraction.is_empty() || !fraction.chars().all(|c| c.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            let digits: String = fraction.chars().take(3).collect();
+            let padded = format!("{digits:0<3}");
+            padded.parse::<i128>().map_err(|_| invalid())?
+        }
+    };
+    Ok(seconds * 1_000 + millis)
+}
+
 pub const FORMAT_ISO: i32 = 0;
 pub const FORMAT_DATE: i32 = 1;
 pub const FORMAT_TIME: i32 = 2;
@@ -368,6 +604,63 @@ mod tests {
             Some(ISO_8601_Z_PATTERN)
         );
         assert_eq!(ISO_8601_Z_PATTERN, "yyyy-MM-ddTHH:mm:ss.fffXXX");
+    }
+
+    #[test]
+    fn truncate_keeps_the_offset() {
+        let millis = to_millis(2026, 11, 23, 1, 30, 5, 250, 480);
+        let day = truncate_millis(millis, 480, TRUNCATE_DAY).unwrap();
+        assert_eq!(iso_string(day as i128, 480), "2026-11-23T00:00:00.000+08:00");
+        let hour = truncate_millis(millis, 480, TRUNCATE_HOUR).unwrap();
+        assert_eq!(iso_string(hour as i128, 480), "2026-11-23T01:00:00.000+08:00");
+        let minute = truncate_millis(millis, 480, TRUNCATE_MINUTE).unwrap();
+        assert_eq!(iso_string(minute as i128, 480), "2026-11-23T01:30:00.000+08:00");
+        let second = truncate_millis(millis, 480, TRUNCATE_SECOND).unwrap();
+        assert_eq!(iso_string(second as i128, 480), "2026-11-23T01:30:05.000+08:00");
+        // UTC 与本地时间同一天：+08:00 的 01:30 在 UTC 还是 11-22
+        assert_eq!(iso_string(day as i128, 0), "2026-11-22T16:00:00.000+00:00");
+    }
+
+    #[test]
+    fn unix_seconds_round_trip() {
+        let millis = to_millis(2026, 11, 23, 1, 30, 5, 250, 480);
+        assert_eq!(unix_seconds(millis), 1_795_368_605);
+        // 负时间向负无穷取整：-1.5s 是 -2s
+        assert_eq!(unix_seconds(-1_500), -2);
+        assert_eq!(unix_seconds(-1_000), -1);
+    }
+
+    #[test]
+    fn duration_of_and_unit_conversion() {
+        assert_eq!(duration_of(1, 2, 3, 4), Some(93_784_000));
+        assert_eq!(duration_of(-1, 0, 0, 0), Some(-86_400_000));
+        assert_eq!(duration_to_unit(93_784_000, DURATION_UNIT_DAY), Some(1));
+        assert_eq!(duration_to_unit(-5_000, DURATION_UNIT_MS), Some(-5_000));
+        // 向零截断：-36h 是 -1 天（不是 -2）
+        let negative = duration_of(0, -36, 0, 0).unwrap();
+        assert_eq!(duration_to_unit(negative, DURATION_UNIT_DAY), Some(-1));
+    }
+
+    #[test]
+    fn parses_iso8601_durations() {
+        assert_eq!(parse_iso_duration("P1DT2H"), Ok(93_600_000));
+        assert_eq!(parse_iso_duration("P3W"), Ok(1_814_400_000));
+        assert_eq!(parse_iso_duration("PT1M30S"), Ok(90_000));
+        assert_eq!(parse_iso_duration("PT1.5S"), Ok(1_500));
+        for invalid in ["", "P", "PT", "P1Y", "P1M", "not a duration", "1DT"] {
+            assert!(parse_iso_duration(invalid).is_err(), "{invalid} 不该被接受");
+        }
+    }
+
+    #[test]
+    fn fixed_offset_zones_only() {
+        assert_eq!(parse_offset_zone("UTC"), Some(0));
+        assert_eq!(parse_offset_zone("+08:00"), Some(480));
+        assert_eq!(parse_offset_zone("+0800"), Some(480));
+        assert_eq!(parse_offset_zone("-05:30"), Some(-330));
+        assert_eq!(parse_offset_zone("+09"), Some(540));
+        // IANA 名需要时区数据库：明确不支持，而不是静默当成 UTC
+        assert_eq!(parse_offset_zone("Asia/Hong_Kong"), None);
     }
 
     #[test]

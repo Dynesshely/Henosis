@@ -73,6 +73,8 @@ pub struct Backend<'a> {
     fn_rlist_returns: std::collections::HashMap<String, String>,
     /// 变量名 → 是 MapEntry 列表（hi_entries，见 map.md 的 entries() / Map.from）
     entry_lists: HashSet<String>,
+    /// 变量名 → 是通用值槽列表（hi_vlist）时的元素类型（Number→hi_float、Boolean→int）
+    vlists: std::collections::HashMap<String, String>,
     /// 变量名 → 是共享单元（hi_cell*）
     cells: HashSet<String>,
     /// 变量名 → 是 DateTime 值
@@ -201,6 +203,7 @@ pub fn compile(src: &str) -> Result<String, String> {
         record_lists: std::collections::HashMap::new(),
         fn_rlist_returns: std::collections::HashMap::new(),
         entry_lists: HashSet::new(),
+        vlists: std::collections::HashMap::new(),
         cells: HashSet::new(),
         datetimes: HashSet::new(),
         durations: HashSet::new(),
@@ -258,6 +261,12 @@ extern long long rt_time_part(long long millis, long long offset, int part);
 extern int rt_time_add(long long millis, long long delta, long long *out);
 extern int rt_time_until(long long millis, long long other, long long *out);
 extern int rt_time_duration(int unit, long long amount, long long *out);
+extern long long rt_time_format_pattern(long long millis, long long offset, const unsigned char *pattern, size_t pattern_len, unsigned char *buf, size_t cap);
+extern int rt_time_truncate(long long millis, long long offset, int unit, long long *out);
+extern int rt_time_zone_offset(const unsigned char *s, size_t n, long long *out_minutes, char *err, size_t err_cap);
+extern int rt_time_duration_of(long long days, long long hours, long long minutes, long long seconds, long long *out);
+extern int rt_time_parse_duration(const unsigned char *s, size_t n, long long *out_millis, char *err, size_t err_cap);
+extern int rt_time_duration_to(long long millis, int unit, long long *out);
 
 static void hi_time_fail(const char *message) {
     fprintf(stderr, "运行时错误: %s\n", message ? message : "未知错误");
@@ -349,6 +358,84 @@ static const char *hi_time_format(hi_datetime value, int kind) {
     return slot;
 }
 
+/* value.format(pattern)：程序里给出的 pattern 文本，经 rt_time_format_pattern
+ * 回到 henosis::strfmt（记号映射的唯一实现）。缓冲区按 256 字节取，
+ * 短于 pattern 的可能性极低，超出时 runtime 侧返回 -1 并明确失败。 */
+static const char *hi_time_format_pattern(hi_datetime value, const char *pattern) {
+    static char pool[8][256];
+    static int next = 0;
+    char *slot = pool[next % 8];
+    next++;
+    if (rt_time_format_pattern(value.unix_millis, value.offset_minutes,
+                               (const unsigned char *)pattern, strlen(pattern),
+                               (unsigned char *)slot, sizeof(pool[0])) < 0) {
+        hi_time_fail("时间格式化失败");
+    }
+    return slot;
+}
+
+/* t.truncate(.unit)：保留偏移，只把本地时间落到单位边界 */
+static hi_datetime hi_time_truncate(hi_datetime value, int unit) {
+    hi_int millis = 0;
+    if (!rt_time_truncate(value.unix_millis, value.offset_minutes, unit, &millis)) {
+        hi_time_fail("DateTime.truncate 失败");
+    }
+    value.unix_millis = millis;
+    return value;
+}
+
+/* t.at(zone)：换呈现偏移，瞬时不变。目前只支持固定偏移（"+08:00" / "UTC"） */
+static hi_datetime hi_time_at(hi_datetime value, const char *zone) {
+    hi_int minutes = 0;
+    char error[256];
+    error[0] = '\0';
+    if (!rt_time_zone_offset((const unsigned char *)zone, strlen(zone), &minutes, error, sizeof error)) {
+        hi_time_fail(error);
+    }
+    value.offset_minutes = minutes;
+    return value;
+}
+
+/* t.unix：整秒（属性，不带括号） */
+static hi_int hi_time_unix_seconds(hi_datetime value) {
+    return value.unix_millis >= 0
+        ? value.unix_millis / 1000
+        : -(((-value.unix_millis) + 999) / 1000);
+}
+
+static hi_duration hi_duration_of(hi_int days, hi_int hours, hi_int minutes, hi_int seconds) {
+    hi_int millis = 0;
+    if (!rt_time_duration_of(days, hours, minutes, seconds, &millis)) {
+        hi_time_fail("Duration.of 溢出");
+    }
+    return millis;
+}
+
+/* Duration.parse：Ok 走 ms 载荷、Err 走错误文本，形状与 hi_result 完全一致
+ * （is_err / 载荷 / 错误文本 / 记录槽），因此 switch 与打印都复用既有规则。 */
+static hi_result hi_duration_parse(const char *text) {
+    hi_result result;
+    result.value = 0;
+    result.obj = 0;
+    char *error = hi_time_err_slot();
+    result.is_err = !rt_time_parse_duration((const unsigned char *)text, strlen(text),
+                                            &result.value, error, 256);
+    if (result.is_err) {
+        result.value = 0;
+    }
+    result.error = error;
+    return result;
+}
+
+/* d.to(.unit)：向零截断到整数单位 */
+static hi_int hi_duration_to(hi_duration value, int unit) {
+    hi_int out = 0;
+    if (!rt_time_duration_to(value, unit, &out)) {
+        hi_time_fail("Duration.to 失败");
+    }
+    return out;
+}
+
 static const char *hi_time_iso(hi_datetime value) { return hi_time_format(value, 0); }
 /* toIso(zulu: true)：UTC 写 Z（FORMAT_ISO_Z = 3） */
 static const char *hi_time_iso_mode(hi_datetime value, int zulu) {
@@ -414,6 +501,7 @@ impl<'a> Backend<'a> {
         self.maps.remove(name);
         self.map_values.remove(name);
         self.entry_values.remove(name);
+        self.vlists.remove(name);
         self.record_lists.remove(name);
         self.entry_lists.remove(name);
         self.cells.remove(name);
@@ -830,6 +918,10 @@ impl<'a> Backend<'a> {
                     "hi_slist".to_string()
                 } else if self.records.contains_key(&element_ty) {
                     "hi_rlist".to_string()
+                } else if element_ty == "hi_float" || element_ty == "int" {
+                    // Number / Boolean 没有强类型列表（见 map.md「原生后端边界」）：
+                    // 走带标签的值槽列表 hi_vlist。
+                    "hi_vlist".to_string()
                 } else {
                     "hi_ilist".to_string()
                 }
@@ -845,6 +937,55 @@ impl<'a> Backend<'a> {
                 }
             }
         }
+    }
+
+    /// 值槽列表的元素类型（只读版）：变量登记，或 `m.values()` 的 V。
+    fn vlist_element_ctype(&self, node: &Node) -> Option<String> {
+        if node.kind == NodeKind::Name {
+            let name = node.text.clone()?;
+            return self.vlists.get(&name).cloned().filter(|v| !v.is_empty());
+        }
+        if node.kind != NodeKind::Call {
+            return None;
+        }
+        let callee = node.children.first()?;
+        if Self::member_method_name(callee) != "values" {
+            return None;
+        }
+        self.map_value_ctype(callee.children.first()?)
+            .filter(|element| element == "hi_float" || element == "int")
+    }
+
+    /// 值槽列表的元素类型：变量登记，或 `m.values()` 的 V（Number→hi_float、Boolean→int）。
+    fn vlist_element_of(&mut self, node: &Node) -> Option<String> {
+        if node.kind == NodeKind::Name {
+            let name = node.text.clone()?;
+            return self.vlists.get(&name).cloned().filter(|v| !v.is_empty());
+        }
+        if node.kind != NodeKind::Call {
+            return None;
+        }
+        let callee = node.children.first()?;
+        if Self::member_method_name(callee) != "values" {
+            return None;
+        }
+        self.map_value_ctype_typed(callee.children.first()?)
+            .filter(|element| element == "hi_float" || element == "int")
+    }
+
+    /// `List<T>` 注解的元素 C 类型（`hi_vlist` 用它判断 Number / Boolean）。
+    fn list_element_of_annotation(&self, annotation: &Node) -> Option<String> {
+        if annotation.kind == NodeKind::TypeNullable {
+            return annotation
+                .children
+                .first()
+                .and_then(|inner| self.list_element_of_annotation(inner));
+        }
+        if annotation.text.as_deref() != Some("List") {
+            return None;
+        }
+        let element = annotation.children.first()?;
+        Some(self.ctype_of_type_node(element))
     }
 
     /// `List<Record>` 注解的元素记录名。
@@ -934,6 +1075,10 @@ impl<'a> Backend<'a> {
             "hi_duration" => {
                 self.durations.insert(name.to_string());
             }
+            // 元素类型未知的临时值槽列表：打印按值槽标签兜底
+            "hi_vlist" => {
+                self.vlists.entry(name.to_string()).or_default();
+            }
             "hi_dt_result" => {
                 self.dt_results.insert(name.to_string());
             }
@@ -976,6 +1121,7 @@ impl<'a> Backend<'a> {
         self.lists.clear();
         self.str_lists.clear();
         self.maps.clear();
+        self.vlists.clear();
         self.record_lists.clear();
         self.cells.clear();
         self.datetimes.clear();
@@ -1031,6 +1177,10 @@ impl<'a> Backend<'a> {
                 "entry" => {
                     self.entry_lists.insert(name.clone());
                     self.entry_values
+                        .insert(name, reg.value.clone().unwrap_or_default());
+                }
+                "vlist" => {
+                    self.vlists
                         .insert(name, reg.value.clone().unwrap_or_default());
                 }
                 "cell" => {
@@ -1101,6 +1251,9 @@ impl<'a> Backend<'a> {
         } else if self.entry_lists.contains(name) {
             reg.tag = "entry";
             reg.value = self.entry_values.get(name).cloned();
+        } else if self.vlists.contains_key(name) {
+            reg.tag = "vlist";
+            reg.value = self.vlists.get(name).cloned();
         } else if self.cells.contains(name) {
             reg.tag = "cell";
         } else if self.datetimes.contains(name) {
@@ -2049,6 +2202,7 @@ impl<'a> Backend<'a> {
             "hi_map" => "(hi_map){ 0, 0, 0 }".to_string(),
             "hi_datetime" => "(hi_datetime){ 0, 0 }".to_string(),
             "hi_duration" => "(hi_duration){ 0 }".to_string(),
+            "hi_vlist" => "(hi_vlist){ 0, 0 }".to_string(),
             "hi_dt_result" => "(hi_dt_result){ 0, { 0, 0 }, 0 }".to_string(),
             "hi_str_result" => "(hi_str_result){ 0, 0, 0 }".to_string(),
             "hi_slist_result" => "(hi_slist_result){ 0, { 0, 0 }, 0 }".to_string(),
@@ -2523,6 +2677,21 @@ impl<'a> Backend<'a> {
             self.line(format!("hi_entries {name} = {value};"));
             return Ok(());
         }
+        if ty == "hi_vlist" {
+            // 元素类型：标注优先，其次从初值反推（m.values() 的 V）
+            let element = Self::annotation_of(node)
+                .and_then(|annotation| self.list_element_of_annotation(annotation))
+                .filter(|element| element == "hi_float" || element == "int")
+                .or_else(|| self.vlist_element_of(value_node))
+                .ok_or_else(|| {
+                    format!(
+                        "C 后端无法确定 {name} 的元素类型（hi_vlist 只承载 Number / Boolean，需要 List<Number> / List<Boolean> 标注）"
+                    )
+                })?;
+            self.vlists.insert(name.clone(), element);
+            self.line(format!("hi_vlist {name} = {value};"));
+            return Ok(());
+        }
         if ty == "hi_mapentry" {
             self.line(format!("MapEntry {name} = {value};"));
             return Ok(());
@@ -2764,6 +2933,9 @@ impl<'a> Backend<'a> {
                 if self.entry_lists.contains(&name) {
                     return "hi_entries".to_string();
                 }
+                if self.vlists.contains_key(&name) {
+                    return "hi_vlist".to_string();
+                }
                 if self.cells.contains(&name) {
                     return "hi_cell*".to_string();
                 }
@@ -2939,6 +3111,12 @@ impl<'a> Backend<'a> {
                             .cloned()
                             .unwrap_or_else(|| "hi_int".to_string())
                     }
+                    // 值槽列表：元素类型来自变量登记或 values() 的 V
+                    Some("hi_vlist") => node
+                        .children
+                        .first()
+                        .and_then(|base| self.vlist_element_ctype(base))
+                        .unwrap_or_else(|| "hi_int".to_string()),
                     _ => "hi_int".to_string(),
                 }
             }
@@ -3052,6 +3230,8 @@ impl<'a> Backend<'a> {
                         "Time.parse" | "DateTime.parse" => return "hi_dt_result".to_string(),
                         "Map.from" => return "hi_map".to_string(),
                         "Duration.seconds" => return "hi_duration".to_string(),
+                        "Duration.of" => return "hi_duration".to_string(),
+                        "Duration.parse" => return "hi_result".to_string(),
                         "Time.fromMillis" | "DateTime.fromUnix" | "Time.fromUnix" => {
                             return "hi_datetime".to_string()
                         }
@@ -3116,8 +3296,8 @@ impl<'a> Backend<'a> {
                             match self.expr_ctype(receiver).as_str() {
                                 "hi_datetime" => {
                                     return match builtin.as_str() {
-                                        "toIso" | "toDate" | "toTime" => "const char*",
-                                        "add" | "inZone" => "hi_datetime",
+                                        "toIso" | "toDate" | "toTime" | "format" => "const char*",
+                                        "add" | "inZone" | "truncate" | "at" => "hi_datetime",
                                         "until" => "hi_duration",
                                         _ => "hi_int",
                                     }
@@ -3128,6 +3308,7 @@ impl<'a> Backend<'a> {
                                         "toSeconds" | "toMinutes" | "toHours" | "toDays" => {
                                             "hi_float"
                                         }
+                                        "to" => "hi_int",
                                         _ => "hi_int",
                                     }
                                     .to_string();
@@ -3205,6 +3386,9 @@ impl<'a> Backend<'a> {
                                         Some("const char*") => return "hi_slist".to_string(),
                                         Some(value) if self.records.contains_key(value) => {
                                             return "hi_rlist".to_string()
+                                        }
+                                        Some("hi_float") | Some("int") => {
+                                            return "hi_vlist".to_string()
                                         }
                                         Some(_) => return "hi_ilist".to_string(),
                                         None => {}
@@ -3729,6 +3913,13 @@ impl<'a> Backend<'a> {
                                 Some(format!("hi_datetime {binding} = {holder}.value;")),
                             )))
                         }
+                        "hi_duration" => {
+                            self.durations.insert(binding.clone());
+                            Ok(Some((
+                                format!("!{holder}.is_err"),
+                                Some(format!("hi_duration {binding} = {holder}.value;")),
+                            )))
+                        }
                         "hi_regex*" => {
                             self.regexes.insert(binding.clone());
                             Ok(Some((
@@ -4008,6 +4199,43 @@ impl<'a> Backend<'a> {
                 self.line("}".to_string());
                 return Ok(());
             }
+            // 值槽列表：for v in m.values() —— 元素按元素静态类型拆箱
+            if self.vlists.contains_key(&list_name) {
+                if bindings.is_empty() {
+                    return Err("for 绑定为空".into());
+                }
+                let element = self
+                    .vlists
+                    .get(&list_name)
+                    .cloned()
+                    .unwrap_or_default();
+                if element.is_empty() {
+                    return Err(format!(
+                        "C 后端无法确定 {list_name} 的元素类型（List<Number> / List<Boolean> 需要标注）"
+                    ));
+                }
+                let index_name = self.fresh();
+                self.declare_int(&index_name);
+                self.line(format!(
+                    "for (hi_int {index_name} = 0; {index_name} < {list_name}.len; {index_name}++) {{"
+                ));
+                self.indent += 1;
+                if bindings.len() >= 2 {
+                    self.declare_int(&bindings[0]);
+                    self.line(format!("hi_int {} = {index_name};", bindings[0]));
+                }
+                let element_name = bindings.last().cloned().unwrap_or_default();
+                let value = self.unbox_value(&element, &format!("{list_name}.items[{index_name}]"))?;
+                match element.as_str() {
+                    "hi_float" => self.declare_float(&element_name),
+                    _ => self.declare_int(&element_name),
+                }
+                self.line(format!("{element} {element_name} = {value};"));
+                self.emit_stmt(body)?;
+                self.indent -= 1;
+                self.line("}".to_string());
+                return Ok(());
+            }
             if !self.lists.contains(&list_name) {
                 return Err(format!("C 后端无法确定 {list_name} 是整数列表"));
             }
@@ -4210,6 +4438,18 @@ impl<'a> Backend<'a> {
                 if field == "value" && self.cells.contains(&base) {
                     return Ok(format!("(*{base}).value"));
                 }
+                // t.unix：**派生属性**（DateTime 里没有这个存储字段），自 epoch 的整秒
+                if field == "unix" && self.expr_ctype(inner) == "hi_datetime" {
+                    self.used_time = true;
+                    return Ok(format!("hi_time_unix_seconds({base})"));
+                }
+                if field == "length" && self.expr_ctype(inner) == "hi_vlist" {
+                    // 接收者可以是变量，也可以是 values() 这类表达式：先落地一次
+                    let holder = self.fresh();
+                    return Ok(format!(
+                        "({{ hi_vlist {holder} = {base}; {holder}.len; }})"
+                    ));
+                }
                 if field == "length"
                     && matches!(
                         self.expr_ctype(inner).as_str(),
@@ -4280,6 +4520,17 @@ impl<'a> Backend<'a> {
                     return Ok(format!(
                         "(*( {record} *)hi_rlist_get({base_code}, {index}))"
                     ));
+                }
+                // 值槽列表：元素是 hi_val，按元素静态类型拆箱（Number / Boolean）
+                if self.expr_ctype(base) == "hi_vlist" {
+                    let element = self.vlist_element_ctype(base).unwrap_or_default();
+                    if element.is_empty() {
+                        return Err(
+                            "C 后端无法确定值槽列表的元素类型（List<Number> / List<Boolean> 需要标注）"
+                                .to_string(),
+                        );
+                    }
+                    return self.unbox_value(&element, &format!("{base_code}.items[{index}]"));
                 }
                 return Ok(format!("({base_code}.items[{index}])"));
             }
@@ -5122,8 +5373,15 @@ impl<'a> Backend<'a> {
                 }
             }
             // 按接收者类型分派内建方法
-            // 字符串的 to(.upper / .lower)：参数是枚举文字，不能当表达式求值
-            if method == "to" {
+            // 字符串的 to(.upper / .lower)：参数是枚举文字，不能当表达式求值。
+            // Duration 的 d.to(.milliseconds) 也叫 to，但选项是单位名——
+            // 只有字符串 / 迭代链的接收者才走这里。
+            if method == "to"
+                && matches!(
+                    self.expr_ctype(receiver).as_str(),
+                    "const char*" | "hi_ilist"
+                )
+            {
                 let value = self.emit_expr(receiver)?;
                 let label = node
                     .children
@@ -5409,6 +5667,14 @@ impl<'a> Backend<'a> {
                             let items = self.fresh();
                             format!("({{ const char **{items} = 0; hi_map_values_texts({holder}.len, {holder}.values, &{items}); (hi_slist){{ {holder}.len, {items} }}; }})")
                         }
+                        "hi_float" => {
+                            let items = self.fresh();
+                            format!("({{ hi_val *{items} = 0; hi_map_values_slots({holder}.len, {holder}.values, &{items}); (hi_vlist){{ {holder}.len, {items} }}; }})")
+                        }
+                        "int" => {
+                            let items = self.fresh();
+                            format!("({{ hi_val *{items} = 0; hi_map_values_slots({holder}.len, {holder}.values, &{items}); (hi_vlist){{ {holder}.len, {items} }}; }})")
+                        }
                         other if self.records.contains_key(other) => {
                             let items = self.fresh();
                             format!("({{ void **{items} = 0; hi_map_values_objs({holder}.len, {holder}.values, &{items}); (hi_rlist){{ {holder}.len, {items} }}; }})")
@@ -5416,7 +5682,7 @@ impl<'a> Backend<'a> {
                         other => {
                             return Err(format!(
                                 "C 后端暂不支持 Map<Text, {other}>.values()：\
-                                 Number / Boolean / Json 没有对应的列表类型（见 map.md「原生后端边界」）"
+                                 Json 没有对应的列表类型（见 map.md「原生后端边界」）"
                             ))
                         }
                     },
@@ -5783,6 +6049,39 @@ impl<'a> Backend<'a> {
                     "({{ MapEntry {holder} = {rendered}; hi_print_str(\"MapEntry {{ key: \"); hi_print_str({holder}.key); hi_print_str(\", value: \"); {value_code}; hi_print_str(\" }}\"); 0; }})"
                 )
             }
+            // 值槽列表（List<Number> / List<Boolean>）：元素打印器按元素静态类型生成
+            "hi_vlist" => {
+                let element = node
+                    .text
+                    .clone()
+                    .and_then(|name| self.vlists.get(&name).cloned())
+                    .or_else(|| {
+                        // values() 的结果：元素类型就是 Map 的 V
+                        if node.kind != NodeKind::Call {
+                            return None;
+                        }
+                        let callee = node.children.first()?;
+                        if Self::member_method_name(callee) != "values" {
+                            return None;
+                        }
+                        self.map_value_ctype(callee.children.first()?)
+                    })
+                    .unwrap_or_else(|| "hi_float".to_string());
+                // 元素类型未知（例如 values() 的接收者没写注解）时不传打印器，
+                // 运行时按值槽自己的标签打印——与 Map 的 print 回调同一套兜底。
+                let printer = if element.is_empty() {
+                    "0".to_string()
+                } else {
+                    match self.val_printer(&element) {
+                        Ok(printer) => printer,
+                        Err(error) => return error,
+                    }
+                };
+                let holder = self.fresh();
+                format!(
+                    "({{ hi_vlist {holder} = {rendered}; hi_print_vlist_fields({holder}.len, {holder}.items, {printer}); 0; }})"
+                )
+            }
             "hi_dt_result" => format!(
                 "hi_print_dt_result_fields({rendered}.is_err, {rendered}.value.unix_millis, {rendered}.value.offset_minutes, {rendered}.error)"
             ),
@@ -5840,9 +6139,47 @@ impl<'a> Backend<'a> {
                 crate::time::PART_WEEKDAY
             )),
             "unixMillis" => Ok(format!("{base}.unix_millis")),
+            // t.unix：整秒属性（不带括号）
+            "unix" => Ok(format!("hi_time_unix_seconds({base})")),
+            // t.part(.year)：选项名 → ABI 编号（Part 的闭合选项集与 time.md 一致）
+            "part" => {
+                let option = self.option_name(node, method)?;
+                let code = match option.as_str() {
+                    "year" => crate::time::PART_YEAR,
+                    "month" => crate::time::PART_MONTH,
+                    "day" => crate::time::PART_DAY,
+                    "hour" => crate::time::PART_HOUR,
+                    "minute" => crate::time::PART_MINUTE,
+                    "second" => crate::time::PART_SECOND,
+                    "weekday" => crate::time::PART_WEEKDAY,
+                    other => {
+                        return Err(format!(
+                            "part 不认识 .{other}（只支持 .year / .month / .day / .hour / .minute / .second / .weekday）"
+                        ))
+                    }
+                };
+                Ok(format!("hi_time_part({base}, {code})"))
+            }
+            // t.truncate(.day)：截断到单位边界，偏移不变
+            "truncate" => {
+                let option = self.option_name(node, method)?;
+                let Some(code) = crate::time::truncate_unit_code(&option) else {
+                    return Err(format!(
+                        "truncate 不认识 .{option}（只支持 .day / .hour / .minute / .second）"
+                    ));
+                };
+                Ok(format!("hi_time_truncate({base}, {code})"))
+            }
+            // value.format(pattern)：pattern 是运行时字符串，交给同一份记号实现
+            "format" => {
+                let pattern = first()?;
+                Ok(format!("hi_time_format_pattern({base}, {pattern})"))
+            }
             "add" => Ok(format!("hi_time_add({base}, {})", first()?)),
             "until" => Ok(format!("hi_time_until({base}, {})", first()?)),
             "inZone" => Ok(format!("hi_time_in_zone({base}, {})", first()?)),
+            // t.at(zone)：固定偏移字符串（"+08:00" / "UTC"），瞬时不变
+            "at" => Ok(format!("hi_time_at({base}, {})", first()?)),
             other => Err(format!("C 后端不支持的 DateTime 方法 {other}")),
         }
     }
@@ -5852,7 +6189,7 @@ impl<'a> Backend<'a> {
         &mut self,
         base: &str,
         method: &str,
-        _node: &Node,
+        node: &Node,
     ) -> Result<String, String> {
         if base.is_empty() {
             return Err(format!(
@@ -5865,8 +6202,36 @@ impl<'a> Backend<'a> {
             "toMinutes" => Ok(format!("((hi_float)({base}) / 60000.0)")),
             "toHours" => Ok(format!("((hi_float)({base}) / 3600000.0)")),
             "toDays" => Ok(format!("((hi_float)({base}) / 86400000.0)")),
+            // d.to(.milliseconds)：选项名 → 单位编号，向零截断
+            "to" => {
+                let option = self.option_name(node, method)?;
+                let Some(code) = crate::time::duration_option_code(&option) else {
+                    return Err(format!(
+                        "to 不认识 .{option}（只支持 .milliseconds / .seconds / .minutes / .hours / .days）"
+                    ));
+                };
+                Ok(format!("hi_duration_to({base}, {code})"))
+            }
             other => Err(format!("C 后端不支持的 Duration 方法 {other}")),
         }
+    }
+
+    /// 取方法的**选项名实参**（`.year` 这类 DotName）：选项是闭合集合的名字，
+    /// 不能当普通表达式求值，因此单独从节点文本里读。
+    fn option_name(&self, node: &Node, method: &str) -> Result<String, String> {
+        let option = node
+            .children
+            .iter()
+            .skip(1)
+            .filter(|c| c.kind == NodeKind::Param)
+            .filter_map(|p| p.children.first())
+            .filter_map(|expr| expr.text.clone())
+            .next()
+            .ok_or_else(|| format!("{method} 需要一个选项实参（如 .year）"))?;
+        Ok(option
+            .trim_start_matches('.')
+            .trim_start_matches('?')
+            .to_string())
     }
 
     fn method_args(&mut self, node: &Node) -> Result<Vec<String>, String> {
@@ -6060,6 +6425,8 @@ impl<'a> Backend<'a> {
                 | "DateTime.parse"
                 | "DateTime.fromUnix"
                 | "Duration.seconds"
+                | "Duration.of"
+                | "Duration.parse"
                 | "Map.from"
                 | "Regex.compile"
                 | "Json.parse"
@@ -6443,6 +6810,57 @@ impl<'a> Backend<'a> {
                 self.used_time = true;
                 Ok(Some(format!("((hi_duration)hi_time_unix_millis({value}))")))
             }
+            // Duration.of(days:hours:minutes:seconds:)：命名实参，缺省为 0
+            "Duration.of" => {
+                let mut days = "0".to_string();
+                let mut hours = "0".to_string();
+                let mut minutes = "0".to_string();
+                let mut seconds = "0".to_string();
+                for param in node
+                    .children
+                    .iter()
+                    .skip(1)
+                    .filter(|c| c.kind == NodeKind::Param)
+                {
+                    let Some(expr) = param.children.first() else {
+                        continue;
+                    };
+                    let rendered = self.emit_expr(expr)?;
+                    let rendered = if self.expr_ctype(expr) == "hi_float" {
+                        format!("(hi_int)({rendered})")
+                    } else {
+                        rendered
+                    };
+                    match param.text.as_deref() {
+                        Some("days") => days = rendered,
+                        Some("hours") => hours = rendered,
+                        Some("minutes") => minutes = rendered,
+                        Some("seconds") => seconds = rendered,
+                        other => {
+                            return Err(format!(
+                                "Duration.of 没有参数 {}（只有 days / hours / minutes / seconds）",
+                                other.unwrap_or("")
+                            ))
+                        }
+                    }
+                }
+                self.used_time = true;
+                Ok(Some(format!(
+                    "hi_duration_of({days}, {hours}, {minutes}, {seconds})"
+                )))
+            }
+            // Duration.parse：Result<Duration, TimeError> 在 C 侧复用 hi_result 形状
+            "Duration.parse" => {
+                let Some(expr) = first_expr else {
+                    return Err("Duration.parse 需要字符串实参".into());
+                };
+                if self.expr_ctype(expr) != "const char*" {
+                    return Err("Duration.parse 需要字符串实参".into());
+                }
+                let text = self.emit_expr(expr)?;
+                self.used_time = true;
+                Ok(Some(format!("hi_duration_parse({text})")))
+            }
             // 重复键后者胜由运行时统一处理（与解释器同一策略）
             "Map.from" => {
                 let Some(expr) = first_expr else {
@@ -6751,6 +7169,8 @@ fn result_payload_ctype(
         return match qualified.as_str() {
             "Fs.read" => "const char*".to_string(),
             "Fs.list" => "hi_slist".to_string(),
+            // Duration 在 C 侧是毫秒整数，但绑定成 Duration 才能继续调 .to / .toMillis
+            "Duration.parse" => "hi_duration".to_string(),
             _ => "hi_int".to_string(),
         };
     }
@@ -7301,10 +7721,27 @@ print(back)
     }
 
     #[test]
-    fn values_reject_types_without_a_list_representation() {
-        let error = compile(r#"let m: Map<Text, Number> = { "a": 1.5 }
+    fn number_and_boolean_values_use_the_tagged_slot_list() {
+        // Number / Boolean 没有强类型列表：values() 走 %hi_vlist（元素是 hi_val 值槽）
+        let number = compile(r#"let m: Map<Text, Number> = { "a": 1.5 }
 print(m.values())
 "#)
+        .unwrap();
+        assert!(number.contains("hi_map_values_slots("), "{number}");
+        assert!(number.contains("hi_vlist"), "{number}");
+        let boolean = compile(r#"let m: Map<Text, Boolean> = { "a": true }
+print(m.values())
+"#)
+        .unwrap();
+        assert!(boolean.contains("hi_map_values_slots("), "{boolean}");
+    }
+
+    #[test]
+    fn values_reject_types_without_a_list_representation() {
+        // Json 仍然没有对应的列表类型（value 槽是句柄，不是值）——明确拒绝
+        let error = compile(
+            "let j: Json = Json.of(1)\nlet m: Map<Text, Json> = { \"a\": j }\nprint(m.values())\n",
+        )
         .unwrap_err();
         assert!(error.contains("values()"), "{error}");
     }

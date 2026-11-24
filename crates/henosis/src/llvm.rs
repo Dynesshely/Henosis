@@ -58,6 +58,8 @@ pub struct Llvm<'a> {
     entry_lists: HashSet<String>,
     /// 变量名 → MapEntry 列表的 V
     entry_values: HashMap<String, String>,
+    /// 变量名 → 值槽列表（%hi_vlist）的元素类型（double / i32）
+    vlists: HashMap<String, String>,
     /// 函数名 → 返回的 Map 的 V
     fn_map_values: HashMap<String, String>,
     /// 值打印器：V → 生成的函数名（每个 V 一份）
@@ -204,6 +206,7 @@ pub fn compile(src: &str) -> Result<String, String> {
         map_values: HashMap::new(),
         entry_lists: HashSet::new(),
         entry_values: HashMap::new(),
+        vlists: HashMap::new(),
         fn_map_values: HashMap::new(),
         val_printers: HashMap::new(),
         val_printer_defs: Vec::new(),
@@ -698,6 +701,9 @@ impl<'a> Llvm<'a> {
         out.push_str("%hi_cell = type { i64 }\n");
         out.push_str("%hi_datetime = type { i64, i64 }\n");
         out.push_str("%hi_duration = type { i64 }\n");
+        // 值槽列表（List<Number> / List<Boolean>）：元素是 %hi_val，
+        // 标签由生成代码按元素静态类型读写（与 Map 的值槽同一套规则）。
+        out.push_str("%hi_vlist = type { i64, %hi_val* }\n");
         out.push_str("%hi_dt_result = type { i32, %hi_datetime, i8* }\n");
         // Regex / JSON：句柄在 IR 里是真正的"不透明指针"，C 侧只用 hi_regex* / hi_json*。
         out.push_str("%hi_regex = type opaque\n");
@@ -870,6 +876,14 @@ impl<'a> Llvm<'a> {
         out.push_str("declare i32 @rt_time_add(i64, i64, i64*);\n");
         out.push_str("declare i32 @rt_time_until(i64, i64, i64*);\n");
         out.push_str("declare i32 @rt_time_duration(i32, i64, i64*);\n");
+        out.push_str("declare i64 @rt_time_format_pattern(i64, i64, i8*, i64, i8*, i64);\n");
+        out.push_str("declare i32 @rt_time_truncate(i64, i64, i32, i64*);\n");
+        out.push_str("declare i32 @rt_time_zone_offset(i8*, i64, i64*, i8*, i64);\n");
+        out.push_str("declare i32 @rt_time_duration_of(i64, i64, i64, i64, i64*);\n");
+        out.push_str("declare i32 @rt_time_parse_duration(i8*, i64, i64*, i8*, i64);\n");
+        out.push_str("declare i32 @rt_time_duration_to(i64, i32, i64*);\n");
+        out.push_str("declare void @hi_map_values_slots(i64, %hi_val*, %hi_val**);\n");
+        out.push_str("declare void @hi_print_vlist_fields(i64, %hi_val*, void (i8*)*);\n");
         out.push_str("declare void @hi_print_datetime_fields(i64, i64);\n");
         out.push_str("declare void @hi_print_duration_fields(i64);\n");
         out.push_str("declare void @hi_print_dt_result_fields(i32, i64, i64, i8*);\n");
@@ -1309,6 +1323,8 @@ impl<'a> Llvm<'a> {
                 | "DateTime.parse"
                 | "DateTime.fromUnix"
                 | "Duration.seconds"
+                | "Duration.of"
+                | "Duration.parse"
                 | "Map.from"
                 | "Regex.compile"
                 | "Json.parse"
@@ -1678,6 +1694,91 @@ impl<'a> Llvm<'a> {
                     let datetime = self.build_datetime(&millis, "0");
                     Ok(Some((datetime, "%hi_datetime".to_string())))
                 }
+            }
+            // Duration.of(days:hours:minutes:seconds:)：命名实参，缺省为 0
+            "Duration.of" => {
+                let mut values: [String; 4] = [
+                    "0".to_string(),
+                    "0".to_string(),
+                    "0".to_string(),
+                    "0".to_string(),
+                ];
+                for param in node
+                    .children
+                    .iter()
+                    .skip(1)
+                    .filter(|c| c.kind == NodeKind::Param)
+                {
+                    let Some(expr) = param.children.first() else {
+                        continue;
+                    };
+                    let (rendered, ty) = self.emit_expr(expr)?;
+                    let rendered = if ty != "i64" {
+                        self.widen(&rendered, &ty, "i64")?
+                    } else {
+                        rendered
+                    };
+                    let slot = match param.text.as_deref() {
+                        Some("days") => 0,
+                        Some("hours") => 1,
+                        Some("minutes") => 2,
+                        Some("seconds") => 3,
+                        other => {
+                            return Err(format!(
+                                "Duration.of 没有参数 {}（只有 days / hours / minutes / seconds）",
+                                other.unwrap_or("")
+                            ))
+                        }
+                    };
+                    values[slot] = rendered;
+                }
+                let out = self.entry_alloca("i64");
+                self.line(format!("store i64 0, i64* {out}"));
+                let flag = self.fresh();
+                self.line(format!(
+                    "{flag} = call i32 @rt_time_duration_of(i64 {}, i64 {}, i64 {}, i64 {}, i64* {out})",
+                    values[0], values[1], values[2], values[3]
+                ));
+                let loaded = self.fresh();
+                self.line(format!("{loaded} = load i64, i64* {out}"));
+                Ok(Some((self.build_duration(&loaded), "%hi_duration".to_string())))
+            }
+            // Duration.parse：Result<Duration, TimeError>，载荷是 i64 毫秒
+            "Duration.parse" => {
+                let Some(expr) = first_expr else {
+                    return Err("Duration.parse 需要字符串实参".into());
+                };
+                let (arg, arg_ty) = self.emit_expr(expr)?;
+                if arg_ty != "i8*" {
+                    return Err("LLVM 后端 Duration.parse 需要字符串实参".into());
+                }
+                let len = self.fresh();
+                self.line(format!("{len} = call i64 @strlen(i8* {arg})"));
+                let millis = self.entry_alloca("i64");
+                self.line(format!("store i64 0, i64* {millis}"));
+                let err_buf = self.entry_alloca("[256 x i8]");
+                let err_ptr = self.fresh();
+                self.line(format!(
+                    "{err_ptr} = getelementptr inbounds [256 x i8], [256 x i8]* {err_buf}, i64 0, i64 0"
+                ));
+                self.line(format!("store i8 0, i8* {err_ptr}"));
+                let flag = self.fresh();
+                self.line(format!(
+                    "{flag} = call i32 @rt_time_parse_duration(i8* {arg}, i64 {len}, i64* {millis}, i8* {err_ptr}, i64 256)"
+                ));
+                let loaded = self.fresh();
+                self.line(format!("{loaded} = load i64, i64* {millis}"));
+                let failed = self.fresh();
+                self.line(format!("{failed} = icmp eq i32 {flag}, 0"));
+                let is_err = self.fresh();
+                self.line(format!("{is_err} = zext i1 {failed} to i32"));
+                let a = self.fresh();
+                self.line(format!("{a} = insertvalue %hi_result zeroinitializer, i32 {is_err}, 0"));
+                let b = self.fresh();
+                self.line(format!("{b} = insertvalue %hi_result {a}, i64 {loaded}, 1"));
+                let c = self.fresh();
+                self.line(format!("{c} = insertvalue %hi_result {b}, i8* {err_ptr}, 2"));
+                Ok(Some((c, "%hi_result".to_string())))
             }
             "Log.enabled" => {
                 let Some(expr) = first_expr else {
@@ -2479,6 +2580,24 @@ impl<'a> Llvm<'a> {
         out
     }
 
+    /// 取方法的**选项名实参**（`.year` 这类 DotName）：选项是闭合集合的名字，
+    /// 不能当普通表达式求值，因此单独从节点文本里读。
+    fn option_name(&self, node: &Node, method: &str) -> Result<String, String> {
+        let option = node
+            .children
+            .iter()
+            .skip(1)
+            .filter(|c| c.kind == NodeKind::Param)
+            .filter_map(|p| p.children.first())
+            .filter_map(|expr| expr.text.clone())
+            .next()
+            .ok_or_else(|| format!("{method} 需要一个选项实参（如 .day）"))?;
+        Ok(option
+            .trim_start_matches('.')
+            .trim_start_matches('?')
+            .to_string())
+    }
+
     fn emit_datetime_method(
         &mut self,
         receiver: &Node,
@@ -2578,6 +2697,91 @@ impl<'a> Llvm<'a> {
                 "i64".to_string(),
             )),
             "unixMillis" => Ok((millis, "i64".to_string())),
+            // t.unix：整秒属性（不带括号）
+            "unix" => {
+                let secs = self.fresh();
+                self.line(format!(
+                    "{secs} = sdiv i64 {millis}, 1000"
+                ));
+                let negative = self.fresh();
+                self.line(format!("{negative} = icmp slt i64 {millis}, 0"));
+                let remainder = self.fresh();
+                self.line(format!("{remainder} = srem i64 {millis}, 1000"));
+                let adjust = self.fresh();
+                self.line(format!("{adjust} = icmp ne i64 {remainder}, 0"));
+                let both = self.fresh();
+                self.line(format!("{both} = and i1 {negative}, {adjust}"));
+                let delta = self.fresh();
+                self.line(format!("{delta} = select i1 {both}, i64 -1, i64 0"));
+                let out = self.fresh();
+                self.line(format!("{out} = add i64 {secs}, {delta}"));
+                Ok((out, "i64".to_string()))
+            }
+            // t.part(.field)：选项名 → ABI 编号
+            "part" => {
+                let option = self.option_name(node, method)?;
+                let code = match option.as_str() {
+                    "year" => crate::time::PART_YEAR,
+                    "month" => crate::time::PART_MONTH,
+                    "day" => crate::time::PART_DAY,
+                    "hour" => crate::time::PART_HOUR,
+                    "minute" => crate::time::PART_MINUTE,
+                    "second" => crate::time::PART_SECOND,
+                    "weekday" => crate::time::PART_WEEKDAY,
+                    other => {
+                        return Err(format!(
+                            "part 不认识 .{other}（只支持 .year / .month / .day / .hour / .minute / .second / .weekday）"
+                        ))
+                    }
+                };
+                Ok((
+                    self.datetime_part(&millis, &offset, code),
+                    "i64".to_string(),
+                ))
+            }
+            // t.truncate(.unit)：截断到单位边界，偏移不变
+            "truncate" => {
+                let option = self.option_name(node, method)?;
+                let Some(unit) = crate::time::truncate_unit_code(&option) else {
+                    return Err(format!(
+                        "truncate 不认识 .{option}（只支持 .day / .hour / .minute / .second）"
+                    ));
+                };
+                let out = self.entry_alloca("i64");
+                self.line(format!("store i64 0, i64* {out}"));
+                let flag = self.fresh();
+                self.line(format!(
+                    "{flag} = call i32 @rt_time_truncate(i64 {millis}, i64 {offset}, i32 {unit}, i64* {out})"
+                ));
+                let loaded = self.fresh();
+                self.line(format!("{loaded} = load i64, i64* {out}"));
+                Ok((
+                    self.build_datetime(&loaded, &offset),
+                    "%hi_datetime".to_string(),
+                ))
+            }
+            // value.format(pattern)：pattern 是运行时字符串，交给同一份记号实现
+            "format" => {
+                let Some(arg) = param(0) else {
+                    return Err("DateTime.format 需要 pattern 字符串".into());
+                };
+                let (pattern, pattern_ty) = self.emit_expr(arg)?;
+                if pattern_ty != "i8*" {
+                    return Err("DateTime.format 需要 pattern 字符串".into());
+                }
+                let len = self.fresh();
+                self.line(format!("{len} = call i64 @strlen(i8* {pattern})"));
+                let buffer = self.entry_alloca("[256 x i8]");
+                let pointer = self.fresh();
+                self.line(format!(
+                    "{pointer} = getelementptr inbounds [256 x i8], [256 x i8]* {buffer}, i64 0, i64 0"
+                ));
+                let written = self.fresh();
+                self.line(format!(
+                    "{written} = call i64 @rt_time_format_pattern(i64 {millis}, i64 {offset}, i8* {pattern}, i64 {len}, i8* {pointer}, i64 256)"
+                ));
+                Ok((pointer, "i8*".to_string()))
+            }
             "add" => {
                 let Some(arg) = param(0) else {
                     return Err("DateTime.add 需要 Duration".into());
@@ -2618,6 +2822,36 @@ impl<'a> Llvm<'a> {
                 self.line(format!("{loaded} = load i64, i64* {out}"));
                 Ok((self.build_duration(&loaded), "%hi_duration".to_string()))
             }
+            // t.at(zone)：固定偏移字符串（"+08:00" / "UTC"），瞬时不变
+            "at" => {
+                let Some(arg) = param(0) else {
+                    return Err("DateTime.at 需要时区名".into());
+                };
+                let (zone, zone_ty) = self.emit_expr(arg)?;
+                if zone_ty != "i8*" {
+                    return Err("DateTime.at 需要时区名".into());
+                }
+                let len = self.fresh();
+                self.line(format!("{len} = call i64 @strlen(i8* {zone})"));
+                let minutes = self.entry_alloca("i64");
+                self.line(format!("store i64 0, i64* {minutes}"));
+                let err_buf = self.entry_alloca("[256 x i8]");
+                let err_ptr = self.fresh();
+                self.line(format!(
+                    "{err_ptr} = getelementptr inbounds [256 x i8], [256 x i8]* {err_buf}, i64 0, i64 0"
+                ));
+                self.line(format!("store i8 0, i8* {err_ptr}"));
+                let flag = self.fresh();
+                self.line(format!(
+                    "{flag} = call i32 @rt_time_zone_offset(i8* {zone}, i64 {len}, i64* {minutes}, i8* {err_ptr}, i64 256)"
+                ));
+                let loaded = self.fresh();
+                self.line(format!("{loaded} = load i64, i64* {minutes}"));
+                Ok((
+                    self.build_datetime(&millis, &loaded),
+                    "%hi_datetime".to_string(),
+                ))
+            }
             "inZone" => {
                 let Some(arg) = param(0) else {
                     return Err("DateTime.inZone 需要分钟偏移".into());
@@ -2638,11 +2872,30 @@ impl<'a> Llvm<'a> {
         &mut self,
         receiver: &Node,
         method: &str,
+        node: &Node,
     ) -> Result<(String, String), String> {
         let (value, _) = self.emit_expr(receiver)?;
         let millis = self.duration_millis(&value);
         match method {
             "toMillis" => Ok((millis, "i64".to_string())),
+            // d.to(.milliseconds)：向零截断到整数单位
+            "to" => {
+                let option = self.option_name(node, method)?;
+                let Some(unit) = crate::time::duration_option_code(&option) else {
+                    return Err(format!(
+                        "to 不认识 .{option}（只支持 .milliseconds / .seconds / .minutes / .hours / .days）"
+                    ));
+                };
+                let out = self.entry_alloca("i64");
+                self.line(format!("store i64 0, i64* {out}"));
+                let flag = self.fresh();
+                self.line(format!(
+                    "{flag} = call i32 @rt_time_duration_to(i64 {millis}, i32 {unit}, i64* {out})"
+                ));
+                let loaded = self.fresh();
+                self.line(format!("{loaded} = load i64, i64* {out}"));
+                Ok((loaded, "i64".to_string()))
+            }
             "toSeconds" => self.duration_divisor(millis, "1.000000e+03"),
             "toMinutes" => self.duration_divisor(millis, "6.000000e+04"),
             "toHours" => self.duration_divisor(millis, "3.600000e+06"),
@@ -2860,6 +3113,9 @@ impl<'a> Llvm<'a> {
                 if self.entry_lists.contains(&name) {
                     return "%hi_entries".to_string();
                 }
+                if self.vlists.contains_key(&name) {
+                    return "%hi_vlist".to_string();
+                }
                 if self.datetime_vars.contains(&name) {
                     "%hi_datetime".to_string()
                 } else if self.duration_vars.contains(&name) {
@@ -2961,6 +3217,8 @@ impl<'a> Llvm<'a> {
                         "Time.parse" | "DateTime.parse" => return "%hi_dt_result".to_string(),
                         "Map.from" => return "%hi_map".to_string(),
                         "Duration.seconds" => return "%hi_duration".to_string(),
+                        "Duration.of" => return "%hi_duration".to_string(),
+                        "Duration.parse" => return "%hi_result".to_string(),
                         "Time.fromUnix" | "DateTime.fromUnix" => {
                             return "%hi_datetime".to_string()
                         }
@@ -3055,6 +3313,7 @@ impl<'a> Llvm<'a> {
                                 Some(other) if self.records.contains_key(other.trim_start_matches('%')) => {
                                     "%hi_rlist"
                                 }
+                                Some("double") | Some("i32") => "%hi_vlist",
                                 _ => "%hi_ilist",
                             }
                             .to_string()
@@ -3112,8 +3371,11 @@ impl<'a> Llvm<'a> {
                     ("%hi_ilist", "sum") | ("%hi_ilist", "fold") => "i64".to_string(),
                     ("%hi_ilist", "length") => "i64".to_string(),
                     ("%hi_datetime", "toIso") | ("%hi_datetime", "toDate")
-                    | ("%hi_datetime", "toTime") => "i8*".to_string(),
-                    ("%hi_datetime", "add") | ("%hi_datetime", "inZone") => {
+                    | ("%hi_datetime", "toTime") | ("%hi_datetime", "format") => {
+                        "i8*".to_string()
+                    }
+                    ("%hi_datetime", "add") | ("%hi_datetime", "inZone")
+                    | ("%hi_datetime", "at") | ("%hi_datetime", "truncate") => {
                         "%hi_datetime".to_string()
                     }
                     ("%hi_datetime", "until") => "%hi_duration".to_string(),
@@ -3251,6 +3513,10 @@ impl<'a> Llvm<'a> {
                                 if tail.text.as_deref() == Some(binding.as_str()) {
                                     if let Some(ty) = result_payload_type(&subject_ty) {
                                         return ty.to_string();
+                                    }
+                                    // Duration.parse 的 Ok 载荷在 switch 里绑成 Duration
+                                    if subject.is_some_and(Self::is_duration_parse) {
+                                        return "%hi_duration".to_string();
                                     }
                                     // 记录载荷：结果类型就是注解里的记录
                                     if let Some(record) =
@@ -3557,6 +3823,21 @@ impl<'a> Llvm<'a> {
         }
     }
 
+    /// `List<T>` 注解的元素 LLVM 类型（`%hi_vlist` 用它判断 Number / Boolean）。
+    fn list_element_of_annotation(&self, annotation: &Node) -> Option<String> {
+        if annotation.kind == NodeKind::TypeNullable {
+            return annotation
+                .children
+                .first()
+                .and_then(|inner| self.list_element_of_annotation(inner));
+        }
+        if annotation.text.as_deref() != Some("List") {
+            return None;
+        }
+        let element = annotation.children.first()?;
+        Some(self.llvm_value_type_of_annotation(element))
+    }
+
     fn type_node_of(node: &Node) -> Option<&Node> {
         node.children
             .iter()
@@ -3596,6 +3877,9 @@ impl<'a> Llvm<'a> {
             let element_ty = self.llvm_value_type_of_annotation(element);
             return if element_ty == "i8*" {
                 "%hi_slist".to_string()
+            } else if element_ty == "double" || element_ty == "i32" {
+                // Number / Boolean 没有强类型列表（见 map.md「原生后端边界」）
+                "%hi_vlist".to_string()
             } else {
                 "%hi_ilist".to_string()
             };
@@ -3894,6 +4178,34 @@ impl<'a> Llvm<'a> {
         ret
     }
 
+    /// 取 %hi_vlist 的第 index 个字段（形状与 %hi_map 前两个字段相同）。
+    fn vlist_field(&mut self, holder: &str, index: usize, ty: &str) -> String {
+        let ptr = self.fresh();
+        self.line(format!(
+            "{ptr} = getelementptr %hi_vlist, %hi_vlist* {holder}, i32 0, i32 {index}"
+        ));
+        let out = self.fresh();
+        self.line(format!("{out} = load {ty}, {ty}* {ptr}"));
+        out
+    }
+
+    /// 值槽列表的元素类型（变量登记或 values() 的 V）。
+    fn vlist_element_of(&mut self, node: &Node) -> Option<String> {
+        if let NodeKind::Name = node.kind {
+            let name = node.text.clone()?;
+            return self.vlists.get(&name).cloned().filter(|v| !v.is_empty());
+        }
+        if node.kind != NodeKind::Call {
+            return None;
+        }
+        let callee = node.children.first()?;
+        if Self::member_method_name(callee) != "values" {
+            return None;
+        }
+        self.map_value_llvm_typed(callee.children.first()?)
+            .filter(|element| element == "double" || element == "i32")
+    }
+
     /// 取 %hi_map 的第 index 个字段。
     fn map_field(&mut self, holder: &str, index: usize, ty: &str) -> String {
         let ptr = self.fresh();
@@ -3967,6 +4279,26 @@ impl<'a> Llvm<'a> {
         len_value: &str,
         values: &str,
     ) -> Result<(String, String), String> {
+        // Number / Boolean 没有强类型列表：走带标签的值槽列表 %hi_vlist，
+        // 元素就是 Map 里那份 %hi_val，打印与下标都按值槽标签处理。
+        if value_ty == "double" || value_ty == "i32" {
+            let out_ptr = self.entry_alloca("%hi_val*");
+            self.line(format!("store %hi_val* null, %hi_val** {out_ptr}"));
+            self.line(format!(
+                "call void @hi_map_values_slots(i64 {len_value}, %hi_val* {values}, %hi_val** {out_ptr})"
+            ));
+            let items = self.fresh();
+            self.line(format!("{items} = load %hi_val*, %hi_val** {out_ptr}"));
+            let with_len = self.fresh();
+            self.line(format!(
+                "{with_len} = insertvalue %hi_vlist undef, i64 {len_value}, 0"
+            ));
+            let complete = self.fresh();
+            self.line(format!(
+                "{complete} = insertvalue %hi_vlist {with_len}, %hi_val* {items}, 1"
+            ));
+            return Ok((complete, "%hi_vlist".to_string()));
+        }
         let (list_ty, elem_ty, runtime) = match value_ty {
             "i64" => ("%hi_ilist", "i64*", "hi_map_values_ints"),
             "i8*" => ("%hi_slist", "i8**", "hi_map_values_texts"),
@@ -3976,7 +4308,7 @@ impl<'a> Llvm<'a> {
             other => {
                 return Err(format!(
                     "LLVM 后端暂不支持 Map<Text, {other}>.values()：\
-                     Number / Boolean / Json 没有对应的列表类型（见 map.md「原生后端边界」）"
+                     Json 没有对应的列表类型（见 map.md「原生后端边界」）"
                 ))
             }
         };
@@ -4363,6 +4695,7 @@ impl<'a> Llvm<'a> {
         self.map_values.clear();
         self.entry_lists.clear();
         self.entry_values.clear();
+        self.vlists.clear();
         self.cells.clear();
         self.record_vars.clear();
         self.record_lists.clear();
@@ -4413,6 +4746,9 @@ impl<'a> Llvm<'a> {
                 "entry" => {
                     self.entry_values.insert(name.clone(), value);
                     self.entry_lists.insert(name);
+                }
+                "vlist" => {
+                    self.vlists.insert(name, value);
                 }
                 "cell" => {
                     self.cells.insert(name);
@@ -4491,6 +4827,9 @@ impl<'a> Llvm<'a> {
         } else if self.entry_lists.contains(name) {
             reg.tag = "entry";
             reg.value = self.entry_values.get(name).cloned();
+        } else if self.vlists.contains_key(name) {
+            reg.tag = "vlist";
+            reg.value = self.vlists.get(name).cloned();
         } else if self.cells.contains(name) {
             reg.tag = "cell";
         } else if self.datetime_vars.contains(name) {
@@ -4545,6 +4884,7 @@ impl<'a> Llvm<'a> {
         self.map_values.remove(name);
         self.entry_lists.remove(name);
         self.entry_values.remove(name);
+        self.vlists.remove(name);
         self.cells.remove(name);
         self.regex_vars.remove(name);
         self.json_vars.remove(name);
@@ -4592,6 +4932,9 @@ impl<'a> Llvm<'a> {
             }
             "%hi_slist" => {
                 self.str_lists.insert(name.to_string());
+            }
+            "%hi_vlist" => {
+                self.vlists.insert(name.to_string(), String::new());
             }
             "%hi_map" => {
                 self.maps.insert(name.to_string());
@@ -4951,6 +5294,11 @@ impl<'a> Llvm<'a> {
             .as_deref()
             == Some("JsonError");
         Some((ok, err_json))
+    }
+
+    /// 表达式是不是 `Duration.parse(...)`：它的 Ok 载荷要绑成 Duration。
+    fn is_duration_parse(node: &Node) -> bool {
+        call_qualified(node).as_deref() == Some("Duration.parse")
     }
 
     /// 记录载荷的 Result 变量，Err 侧是不是 JsonError。
@@ -5385,6 +5733,24 @@ impl<'a> Llvm<'a> {
             self.line(format!("store %hi_slist {value}, %hi_slist* {slot}"));
             self.slots.insert(name.clone(), slot);
             self.str_lists.insert(name);
+            return Ok(());
+        }
+        if ty == "%hi_vlist" {
+            // 元素类型：标注优先，其次从初值反推（m.values() 的 V）
+            let element = Self::type_node_of(node)
+                .and_then(|annotation| self.list_element_of_annotation(annotation))
+                .filter(|element| element == "double" || element == "i32")
+                .or_else(|| self.vlist_element_of(value_node))
+                .ok_or_else(|| {
+                    format!(
+                        "LLVM 后端无法确定 {name} 的元素类型（%hi_vlist 只承载 Number / Boolean，需要 List<Number> / List<Boolean> 标注）"
+                    )
+                })?;
+            let slot = self.slot_name(&name);
+            self.line(format!("{slot} = alloca %hi_vlist"));
+            self.line(format!("store %hi_vlist {value}, %hi_vlist* {slot}"));
+            self.slots.insert(name.clone(), slot);
+            self.vlists.insert(name, element);
             return Ok(());
         }
         if ty == "%hi_ilist" {
@@ -5913,6 +6279,21 @@ impl<'a> Llvm<'a> {
                     self.line(format!("store %hi_datetime {loaded}, %hi_datetime* {slot}"));
                     self.slots.insert(variable.clone(), slot);
                     self.datetime_vars.insert(variable);
+                } else if kind == "Ok" && Self::is_duration_parse(subject) {
+                    // Duration.parse 的 Ok 载荷是毫秒，但语义上是 Duration：
+                    // 绑成 %hi_duration 才能继续 .to / .toMillis
+                    let slot = format!("%{variable}.value.{}", self.counter);
+                    self.counter += 1;
+                    self.line(format!("{slot} = alloca %hi_duration"));
+                    let loaded = self.fresh();
+                    self.line(format!("{loaded} = load i64, i64* {pointer}"));
+                    let with_value = self.fresh();
+                    self.line(format!(
+                        "{with_value} = insertvalue %hi_duration undef, i64 {loaded}, 0"
+                    ));
+                    self.line(format!("store %hi_duration {with_value}, %hi_duration* {slot}"));
+                    self.slots.insert(variable.clone(), slot);
+                    self.duration_vars.insert(variable);
                 } else if kind == "Ok" {
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
@@ -6233,6 +6614,83 @@ impl<'a> Llvm<'a> {
             self.line(format!("{end}:"));
             return Ok(());
         }
+        // 值槽列表迭代：for v in m.values()
+        if self.expr_type_of(iterable) == "%hi_vlist" {
+            let bindings: Vec<String> = pattern
+                .children
+                .iter()
+                .filter_map(|c| c.text.clone())
+                .collect();
+            if bindings.is_empty() {
+                return Err("for 绑定为空".to_string());
+            }
+            let element = self.vlist_element_of(iterable).unwrap_or_default();
+            if element.is_empty() {
+                return Err(
+                    "LLVM 后端无法确定值槽列表的元素类型（List<Number> / List<Boolean> 需要标注）"
+                        .to_string(),
+                );
+            }
+            let (source, _) = self.emit_expr(iterable)?;
+            let holder = self.entry_alloca("%hi_vlist");
+            self.line(format!("store %hi_vlist {source}, %hi_vlist* {holder}"));
+            let len_value = self.vlist_field(&holder, 0, "i64");
+            let items = self.vlist_field(&holder, 1, "%hi_val*");
+            let index_slot = self.slot_name_tagged(&name, "v.slot");
+            self.line(format!("{index_slot} = alloca i64"));
+            self.line(format!("store i64 0, i64* {index_slot}"));
+            let head = self.fresh_label("viter");
+            let body_label = self.fresh_label("veach");
+            let end = self.fresh_label("vdone");
+            let cont_label = self.fresh_label("viter_cont");
+            self.line(format!("br label %{head}"));
+            self.line(format!("{head}:"));
+            let index = self.fresh();
+            self.line(format!("{index} = load i64, i64* {index_slot}"));
+            let verdict = self.fresh();
+            self.line(format!("{verdict} = icmp slt i64 {index}, {len_value}"));
+            self.line(format!("br i1 {verdict}, label %{body_label}, label %{end}"));
+            self.line(format!("{body_label}:"));
+            let element_ptr = self.fresh();
+            self.line(format!(
+                "{element_ptr} = getelementptr inbounds %hi_val, %hi_val* {items}, i64 {index}"
+            ));
+            let (loaded, loaded_ty) = self.load_slot(&element, &element_ptr)?;
+            if bindings.len() >= 2 {
+                let i_slot = self.slot_name(&bindings[0]);
+                self.line(format!("{i_slot} = alloca i64"));
+                self.line(format!("store i64 {index}, i64* {i_slot}"));
+                self.slots.insert(bindings[0].clone(), i_slot);
+                let value_slot = self.slot_name(&bindings[1]);
+                self.line(format!("{value_slot} = alloca {loaded_ty}"));
+                self.line(format!("store {loaded_ty} {loaded}, {loaded_ty}* {value_slot}"));
+                self.slots.insert(bindings[1].clone(), value_slot);
+                if loaded_ty == "double" {
+                    self.float_vars.insert(bindings[1].clone());
+                }
+            } else {
+                let value_slot = self.slot_name(&bindings[0]);
+                self.line(format!("{value_slot} = alloca {loaded_ty}"));
+                self.line(format!("store {loaded_ty} {loaded}, {loaded_ty}* {value_slot}"));
+                self.slots.insert(bindings[0].clone(), value_slot);
+                if loaded_ty == "double" {
+                    self.float_vars.insert(bindings[0].clone());
+                }
+            }
+            self.push_loop(&end, &cont_label);
+            self.emit_stmt(body)?;
+            self.pop_loop();
+            self.line(format!("br label %{cont_label}"));
+            self.line(format!("{cont_label}:"));
+            let reloaded = self.fresh();
+            self.line(format!("{reloaded} = load i64, i64* {index_slot}"));
+            let next_index = self.fresh();
+            self.line(format!("{next_index} = add i64 {reloaded}, 1"));
+            self.line(format!("store i64 {next_index}, i64* {index_slot}"));
+            self.line(format!("br label %{head}"));
+            self.line(format!("{end}:"));
+            return Ok(());
+        }
         // 列表迭代：for x in xs / for i, x in xs
         if iterable.kind == NodeKind::Name {
             let list_name = iterable.text.clone().unwrap_or_default();
@@ -6417,6 +6875,8 @@ impl<'a> Llvm<'a> {
                     "%hi_map"
                 } else if self.entry_lists.contains(&name) {
                     "%hi_entries"
+                } else if self.vlists.contains_key(&name) {
+                    "%hi_vlist"
                 } else if self.cells.contains(&name) {
                     "%hi_cell*"
                 } else if self.regex_vars.contains(&name) {
@@ -6536,18 +6996,47 @@ impl<'a> Llvm<'a> {
                     .ok_or_else(|| "下标缺少目标".to_string())?;
                 let base_ty = self.expr_type_of(base);
                 let base_name = base.text.clone().unwrap_or_default();
-                let slot = self
-                    .slots
-                    .get(&base_name)
-                    .cloned()
-                    .ok_or_else(|| {
-                        format!("LLVM 后端的下标只支持列表变量（{base_name} 不是当前作用域里的变量）")
-                    })?;
+                // 值槽列表可以来自表达式（m.values()[0]）：先落地到一个槽，
+                // 后续按变量同一套路径取值。
+                let slot = if self.vlists.contains_key(&base_name) {
+                    self.slots
+                        .get(&base_name)
+                        .cloned()
+                        .ok_or_else(|| format!("LLVM 后端未知变量 {base_name}"))?
+                } else if base_ty == "%hi_vlist" {
+                    let (value, _) = self.emit_expr(base)?;
+                    let slot = self.entry_alloca("%hi_vlist");
+                    self.line(format!("store %hi_vlist {value}, %hi_vlist* {slot}"));
+                    slot
+                } else {
+                    self.slots
+                        .get(&base_name)
+                        .cloned()
+                        .ok_or_else(|| {
+                            format!("LLVM 后端的下标只支持列表变量（{base_name} 不是当前作用域里的变量）")
+                        })?
+                };
                 let index = self.emit_index_expr(
                     node.children
                         .get(1)
                         .ok_or_else(|| "下标缺少索引".to_string())?,
                 )?;
+                // 值槽列表（List<Number> / List<Boolean>）：元素是 %hi_val，
+                // 按元素静态类型拆箱（与 C 侧同一口径）。
+                if base_ty == "%hi_vlist" {
+                    let element = self.vlist_element_of(base).unwrap_or_default();
+                    if element.is_empty() {
+                        return Err(format!(
+                            "LLVM 后端无法确定 {base_name} 的元素类型（List<Number> / List<Boolean> 需要标注）"
+                        ));
+                    }
+                    let items = self.vlist_field(&slot, 1, "%hi_val*");
+                    let slot_ptr = self.fresh();
+                    self.line(format!(
+                        "{slot_ptr} = getelementptr inbounds %hi_val, %hi_val* {items}, i64 {index}"
+                    ));
+                    return self.load_slot(&element, &slot_ptr);
+                }
                 let element_ty = match base_ty.as_str() {
                     "%hi_ilist" => "i64",
                     "%hi_slist" => "i8*",
@@ -7161,6 +7650,26 @@ impl<'a> Llvm<'a> {
                 return Ok((value, "i64".to_string()));
             }
         }
+        // t.unix：**派生属性**（%hi_datetime 里没有这个存储字段），自 epoch 的整秒
+        if field == "unix" && self.expr_type_of(inner) == "%hi_datetime" {
+            let (value, _) = self.emit_expr(inner)?;
+            let (millis, _offset) = self.datetime_parts(&value);
+            let secs = self.fresh();
+            self.line(format!("{secs} = sdiv i64 {millis}, 1000"));
+            let negative = self.fresh();
+            self.line(format!("{negative} = icmp slt i64 {millis}, 0"));
+            let remainder = self.fresh();
+            self.line(format!("{remainder} = srem i64 {millis}, 1000"));
+            let adjust = self.fresh();
+            self.line(format!("{adjust} = icmp ne i64 {remainder}, 0"));
+            let both = self.fresh();
+            self.line(format!("{both} = and i1 {negative}, {adjust}"));
+            let delta = self.fresh();
+            self.line(format!("{delta} = select i1 {both}, i64 -1, i64 0"));
+            let out = self.fresh();
+            self.line(format!("{out} = add i64 {secs}, {delta}"));
+            return Ok((out, "i64".to_string()));
+        }
         // Json.length：非容器为 0
         if field == "length" && self.expr_type_of(inner) == "%hi_json*" {
             let (handle, _) = self.emit_expr(inner)?;
@@ -7223,8 +7732,30 @@ impl<'a> Llvm<'a> {
                 return Ok((complete, "%hi_opt_int".to_string()));
             }
         }
+        // 值槽列表的 length：接收者可以是变量，也可以是 values() 这类表达式
+        if field == "length" && self.expr_type_of(inner) == "%hi_vlist" {
+            let (value, _) = self.emit_expr(inner)?;
+            let slot = self.entry_alloca("%hi_vlist");
+            self.line(format!("store %hi_vlist {value}, %hi_vlist* {slot}"));
+            let len_value = self.vlist_field(&slot, 0, "i64");
+            return Ok((len_value, "i64".to_string()));
+        }
         if field == "length" && inner.kind == NodeKind::Name {
             let base = inner.text.clone().unwrap_or_default();
+            if self.vlists.contains_key(&base) {
+                let slot = self
+                    .slots
+                    .get(&base)
+                    .cloned()
+                    .ok_or_else(|| format!("LLVM 后端未知变量 {base}"))?;
+                let pointer = self.fresh();
+                self.line(format!(
+                    "{pointer} = getelementptr %hi_vlist, %hi_vlist* {slot}, i32 0, i32 0"
+                ));
+                let value = self.fresh();
+                self.line(format!("{value} = load i64, i64* {pointer}"));
+                return Ok((value, "i64".to_string()));
+            }
             if self.entry_lists.contains(&base) {
                 let slot = self
                     .slots
@@ -8401,7 +8932,7 @@ impl<'a> Llvm<'a> {
                     return self.emit_datetime_method(receiver, &method, node);
                 }
                 if receiver_ty == "%hi_duration" {
-                    return self.emit_duration_method(receiver, &method);
+                    return self.emit_duration_method(receiver, &method, node);
                 }
             }
         }
@@ -9956,6 +10487,29 @@ impl<'a> Llvm<'a> {
                     };
                     self.line(format!(
                         "call void @hi_print_map_fields(i64 {len_value}, i8** {keys}, %hi_val* {values}, {printer})"
+                    ));
+                    continue;
+                }
+                if ty == "%hi_vlist" {
+                    // 元素打印器由元素静态类型决定（Number / Boolean）；拿不到就不传
+                    let element = match value_node {
+                        Some(node) => self.vlist_element_of(node).unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    let printer = if element.is_empty() {
+                        "void (i8*)* null".to_string()
+                    } else {
+                        match self.val_printer(&element) {
+                            Ok(name) => format!("void (i8*)* @{name}"),
+                            Err(error) => return Err(error),
+                        }
+                    };
+                    let slot = self.entry_alloca("%hi_vlist");
+                    self.line(format!("store %hi_vlist {value}, %hi_vlist* {slot}"));
+                    let len_value = self.vlist_field(&slot, 0, "i64");
+                    let items = self.vlist_field(&slot, 1, "%hi_val*");
+                    self.line(format!(
+                        "call void @hi_print_vlist_fields(i64 {len_value}, %hi_val* {items}, {printer})"
                     ));
                     continue;
                 }
