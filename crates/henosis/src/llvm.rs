@@ -3,6 +3,8 @@
 //! 设计：每个变量一个 alloca，读写走 load/store，因此不需要手写 phi。
 //! 运行时复用 C 后端的 cbackend_runtime.c，保证打印语义逐字节一致。
 
+use crate::check::CallTyper;
+use crate::overload::Overloads;
 use crate::parser::{Node, NodeKind};
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -16,6 +18,10 @@ const LLVM_TYPES_PRELUDE: &str = r#"
 pub struct Llvm<'a> {
     src: &'a str,
     tokens: &'a [crate::lexer::Token],
+    /// 顶层函数的声明表：重载时定义与调用点都用 mangling 后的名字
+    overloads: Overloads,
+    /// 实参静态类型推导（与 check 同一套规则）
+    typer: CallTyper,
     buf: String,
     /// 变量名 → 栈槽（%slot.N，类型为 i64）
     slots: HashMap<String, String>,
@@ -99,6 +105,8 @@ pub fn compile(src: &str) -> Result<String, String> {
     let mut backend = Llvm {
         src,
         tokens: &parsed.tokens,
+        overloads: Overloads::from_root(&parsed.root),
+        typer: CallTyper::new(&parsed.root),
         buf: String::new(),
         slots: HashMap::new(),
         strings: Vec::new(),
@@ -284,20 +292,20 @@ impl<'a> Llvm<'a> {
                 }
             }
         }
-        // 先登记所有函数签名（union 类型集合也在此前已确定）
+        // 先登记所有函数签名（union 类型集合也在此前已确定）。
+        // 重载时按 mangling 后的名字登记，调用点决议后按同一名字查表。
         for item in &root.children {
-            if item.kind == NodeKind::Fn {
-                if let Some(name) = &item.text {
-                    let ret = self.return_ty(item);
-                    let params: Vec<String> = item
-                        .children
-                        .iter()
-                        .filter(|c| c.kind == NodeKind::Param)
-                        .map(|p| self.param_ty(p))
-                        .collect();
-                    self.fn_ret.insert(name.clone(), ret);
-                    self.fn_params.insert(name.clone(), params);
-                }
+            if item.kind == NodeKind::Fn && item.text.is_some() {
+                let target = self.definition_name(item);
+                let ret = self.return_ty(item);
+                let params: Vec<String> = item
+                    .children
+                    .iter()
+                    .filter(|c| c.kind == NodeKind::Param)
+                    .map(|p| self.param_ty(p))
+                    .collect();
+                self.fn_ret.insert(target.clone(), ret);
+                self.fn_params.insert(target, params);
             }
         }
         // 类方法：先登记返回类型，再逐个生成
@@ -2135,8 +2143,29 @@ impl<'a> Llvm<'a> {
         Ok(name)
     }
 
+    /// 某条函数声明在产物里的名字：重载时是 mangling 后的唯一名字，单条声明就是原名。
+    fn definition_name(&self, node: &Node) -> String {
+        self.overloads
+            .declaration_name(node.start)
+            .map(|name| name.to_string())
+            .or_else(|| node.text.clone())
+            .unwrap_or_default()
+    }
+
+    /// 调用点决议出的函数名。非重载直接原名；重载决议失败就是编译错误，
+    /// 文案与 check / 解释器来自同一份 overload::ResolveError。
+    fn call_target(&self, name: &str, call: &Node) -> Result<String, String> {
+        if !self.overloads.is_overloaded(name) {
+            return Ok(name.to_string());
+        }
+        let arg_types = self.typer.arg_types(call);
+        self.overloads
+            .resolve_call(name, &arg_types)
+            .map_err(|error| error.to_string())
+    }
+
     fn emit_fn(&mut self, node: &Node) -> Result<(), String> {
-        let name = node.text.clone().unwrap_or_default();
+        let name = self.definition_name(node);
         let params: Vec<(String, String)> = node
             .children
             .iter()
@@ -5475,6 +5504,7 @@ impl<'a> Llvm<'a> {
         if !self.fns.contains(&name) {
             return Err(format!("LLVM 后端未知函数 {name}"));
         }
+        let target = self.call_target(&name, node)?;
         let mut args: Vec<(String, String)> = Vec::new();
         for param in node.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
             if let Some(value) = param.children.first() {
@@ -5483,7 +5513,7 @@ impl<'a> Llvm<'a> {
         }
         let expected: Vec<String> = self
             .fn_params
-            .get(&name)
+            .get(&target)
             .cloned()
             .unwrap_or_default();
         let mut rendered = Vec::new();
@@ -5498,16 +5528,16 @@ impl<'a> Llvm<'a> {
         }
         let ret = self
             .fn_ret
-            .get(&name)
+            .get(&target)
             .cloned()
             .unwrap_or_else(|| "i64".to_string());
         if ret == "void" {
-            self.line(format!("call void @{name}({})", rendered.join(", ")));
+            self.line(format!("call void @{target}({})", rendered.join(", ")));
             return Ok(("0".to_string(), "void".to_string()));
         }
         let out = self.fresh();
         self.line(format!(
-            "{out} = call {ret} @{name}({})",
+            "{out} = call {ret} @{target}({})",
             rendered.join(", ")
         ));
         Ok((out, ret))
@@ -5795,4 +5825,55 @@ fn c_escape(text: &str) -> String {
     }
     out.push_str("\\00");
     out
+}
+
+
+#[cfg(test)]
+mod overload_tests {
+    use super::*;
+
+    const MISMATCH_SOURCE: &str =
+        "fn f(x: Integer) -> Integer => x\nfn f(x: Text) -> Text => x\nprint(f(true))\n";
+
+    fn check_message(src: &str, needle: &str) -> String {
+        let root = crate::parser::parse(src).root;
+        let table = crate::symbols::collect(&root);
+        crate::check::check(&root, &table)
+            .into_iter()
+            .find(|error| error.message.contains(needle))
+            .unwrap_or_else(|| panic!("check 没有给出包含 {needle} 的诊断"))
+            .message
+    }
+
+    #[test]
+    fn overload_definition_names_are_mangled() {
+        let ir = compile(
+            "fn f(x: Integer) -> Integer => x\nfn f(x: Text) -> Text => x\nprint(f(1))\nprint(f(\"a\"))\n",
+        )
+        .unwrap();
+        assert!(ir.contains("@f__1_Integer("), "{ir}");
+        assert!(ir.contains("@f__1_Text("), "{ir}");
+    }
+
+    #[test]
+    fn overload_resolution_error_matches_check() {
+        let error = compile(MISMATCH_SOURCE).unwrap_err();
+        assert_eq!(error, check_message(MISMATCH_SOURCE, "找不到匹配的重载"));
+    }
+
+    #[test]
+    fn overload_unknown_argument_error_matches_check() {
+        // 未标注的 let 在静态侧推不出类型：check / 后端 / 解释器报同一条错误
+        let src =
+            "fn f(x: Integer) -> Integer => x\nfn f(x: Text) -> Text => x\nlet v = 1\nprint(f(v))\n";
+        let error = compile(src).unwrap_err();
+        assert_eq!(error, check_message(src, "无法确定"));
+    }
+
+    #[test]
+    fn single_declaration_keeps_its_plain_name() {
+        let ir = compile("fn f(x: Integer) -> Integer => x\nprint(f(1))\n").unwrap();
+        assert!(ir.contains("@f(i64 %x.arg)"), "{ir}");
+        assert!(!ir.contains("@f__1_Integer"), "{ir}");
+    }
 }

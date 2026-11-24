@@ -1,8 +1,10 @@
 //! 符号收集（语义层第一步）。
 //!
 //! 只做"把声明找出来并分作用域"，不做名字解析、不做类型检查。
-//! 变量允许重复声明（语言规定后声明取代前值），函数/类型不允许。
+//! 变量允许重复声明（语言规定后声明取代前值），函数/类型不允许；函数允许重载——
+//! 只有参数类型列表完全相同的两条声明才算重复定义（见 docs 与 overload 模块）。
 
+use crate::overload::Signature;
 use crate::parser::{Node, NodeKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +15,9 @@ pub struct Symbol {
     pub start: usize,
     /// 声明的类型名（变量/字段/形参的注解，或函数返回类型）
     pub type_name: Option<String>,
+    /// 函数声明的参数类型列表；其他符号为 None。
+    /// 重载的重复判定要用它比较两条声明是否「签名完全相同」。
+    pub signature: Option<Signature>,
 }
 
 #[derive(Debug, Default)]
@@ -113,6 +118,17 @@ fn walk_resolve(
 
 const UNIQUE_KINDS: &[&str] = &["fn", "class", "record", "interface", "type", "view", "macro"];
 
+/// 两条同名声明是否算「同一个定义」。
+///
+/// 函数按**参数类型列表**区分：列表不同就是合法的重载，列表相同才是重复定义；
+/// 其他唯一符号（类 / 记录 / 接口 / 类型别名 / view / macro）没有签名，同名即重复。
+fn same_declaration(previous: &Symbol, current: &Symbol) -> bool {
+    match (&previous.signature, &current.signature) {
+        (Some(a), Some(b)) => a.params == b.params,
+        _ => true,
+    }
+}
+
 pub fn collect(root: &Node) -> SymbolTable {
     let mut table = SymbolTable {
         scopes: vec![None],
@@ -149,18 +165,26 @@ fn walk(
 ) {
     if let Some(name) = node.text.clone() {
         if let Some(kind) = kind_name(node, parent) {
+            let signature = if kind == "fn" {
+                Some(crate::overload::signature_of(node))
+            } else {
+                None
+            };
             let symbol = Symbol {
                 name,
                 kind,
                 scope,
                 start: node.start,
                 type_name: crate::symbols::type_name_of(node),
+                signature,
             };
             if UNIQUE_KINDS.contains(&kind)
-                && table
-                    .symbols
-                    .iter()
-                    .any(|s| s.scope == scope && s.name == symbol.name && UNIQUE_KINDS.contains(&s.kind))
+                && table.symbols.iter().any(|s| {
+                    s.scope == scope
+                        && s.name == symbol.name
+                        && UNIQUE_KINDS.contains(&s.kind)
+                        && same_declaration(s, &symbol)
+                })
             {
                 table.duplicates.push(symbol.clone());
             }
@@ -180,6 +204,7 @@ fn walk(
                             scope,
                             start: binding.start,
                             type_name: None,
+                            signature: None,
                         });
                     }
                 }
@@ -202,6 +227,7 @@ fn walk(
                         scope,
                         start: member.start,
                         type_name: None,
+                        signature: None,
                     });
                 }
             }
@@ -239,7 +265,7 @@ mod tests {
     }
 
     /// 补全要靠符号表看到「同名不同签名」的每一条声明；这里钉住符号表不会只留最后一条。
-    /// （重载在 lint 视角仍是重复声明，duplicates 的行为不在本测试覆盖范围。）
+    /// 参数类型列表不同是合法重载，所以这些声明不进 duplicates（见 overloads_are_not_duplicates）。
     #[test]
     fn same_name_functions_keep_every_declaration() {
         let table = collect(&parse("fn f(a: Integer) {}\nfn f(b: String) {}\n").root);
@@ -250,6 +276,23 @@ mod tests {
             .collect();
         assert_eq!(declarations.len(), 2);
         assert_ne!(declarations[0].start, declarations[1].start);
+    }
+
+    #[test]
+    fn overloads_are_not_duplicates() {
+        let table = collect(
+            &parse("fn f(a: Integer) -> Integer => a\nfn f(b: Text) -> Text => b\n").root,
+        );
+        assert_eq!(table.duplicates.len(), 0);
+        assert_eq!(table.symbols.iter().filter(|s| s.kind == "fn").count(), 2);
+    }
+
+    #[test]
+    fn same_signature_with_other_param_names_is_still_duplicate() {
+        let table = collect(
+            &parse("fn f(a: Integer) -> Integer => a\nfn f(b: Integer) -> Integer => b\n").root,
+        );
+        assert_eq!(table.duplicates.len(), 1);
     }
 
     #[test]

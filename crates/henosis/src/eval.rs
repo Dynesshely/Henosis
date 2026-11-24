@@ -205,7 +205,12 @@ struct Binding {
 pub struct Interp<'a> {
     src: &'a str,
     tokens: &'a [Token],
-    fns: HashMap<String, Node>,
+    /// 函数名 → 各条声明（签名, 声明节点），按源码顺序。同名多条即重载；
+    /// 单条时保持原有行为（不尝试决议）。
+    fns: HashMap<String, Vec<(crate::overload::Signature, Node)>>,
+    /// 与 check / 后端共用的静态类型推导：重载调用先确认实参静态类型可知，
+    /// 这样「未标注变量」在解释器里也会得到与编译路径一模一样的报错。
+    typer: crate::check::CallTyper,
     records: HashMap<String, Vec<String>>,
     variants: std::collections::HashSet<String>,
     closures: Vec<ClosureDef>,
@@ -568,12 +573,67 @@ fn line_of(src: &str, byte: usize) -> usize {
     src[..byte.min(src.len())].matches('\n').count() + 1
 }
 
+/// 运行期 Value -> 重载决议用的类型类别。
+///
+/// 规则与静态侧一致：Integer 只有 Int，浮点只有 Number，不做隐式提升；
+/// 容器按元素类别推断（元素不统一就是 Unknown）。数组 / 闭包等无法用签名表达的值
+/// 返回 Unknown，于是会得到「第 N 个实参的类型无法确定」——与静态侧同一条文案。
+fn sig_type_of_value(value: &Value) -> crate::overload::SigType {
+    use crate::overload::SigType;
+    match value {
+        Value::Null | Value::Unit => SigType::NoneTy,
+        Value::Bool(_) => SigType::Bool,
+        Value::Int(_) => SigType::Int,
+        Value::Float(_) => SigType::Num,
+        Value::Str(_) => SigType::Text,
+        Value::List(items) => {
+            let items = items.borrow();
+            SigType::List(Box::new(common_value_type(items.iter())))
+        }
+        Value::Map(entries) => SigType::Map(
+            Box::new(common_value_type(entries.iter().map(|(key, _)| key))),
+            Box::new(common_value_type(entries.iter().map(|(_, value)| value))),
+        ),
+        Value::Record { name, .. } => SigType::Named(name.clone()),
+        Value::Variant(name) => SigType::Named(name.clone()),
+        Value::Ok(inner) => SigType::Result(
+            Box::new(sig_type_of_value(inner)),
+            Box::new(SigType::Unknown),
+        ),
+        Value::Err(inner) => SigType::Result(
+            Box::new(SigType::Unknown),
+            Box::new(sig_type_of_value(inner)),
+        ),
+        Value::Closure(_)
+        | Value::Regex(_)
+        | Value::Iter(_)
+        | Value::Fn(_)
+        | Value::Ast(_)
+        | Value::Cell(_) => SigType::Unknown,
+    }
+}
+
+/// 一组值的共同类型；空集合或类型不统一时返回 Unknown。
+fn common_value_type<'a>(mut items: impl Iterator<Item = &'a Value>) -> crate::overload::SigType {
+    let Some(first) = items.next() else {
+        return crate::overload::SigType::Unknown;
+    };
+    let first = sig_type_of_value(first);
+    for item in items {
+        if sig_type_of_value(item) != first {
+            return crate::overload::SigType::Unknown;
+        }
+    }
+    first
+}
+
 impl<'a> Interp<'a> {
     fn new(src: &'a str, parsed: &'a crate::parser::ParseResult) -> Self {
         Interp {
             src,
             tokens: &parsed.tokens,
             fns: HashMap::new(),
+            typer: crate::check::CallTyper::new(&parsed.root),
             records: HashMap::new(),
             variants: std::collections::HashSet::new(),
             closures: Vec::new(),
@@ -611,7 +671,11 @@ impl<'a> Interp<'a> {
             }
             if item.kind == NodeKind::Fn {
                 if let Some(name) = &item.text {
-                    self.fns.insert(name.clone(), item.clone());
+                    let signature = crate::overload::signature_of(item);
+                    self.fns
+                        .entry(name.clone())
+                        .or_default()
+                        .push((signature, item.clone()));
                 }
             }
             collect_variants(item, &mut self.variants);
@@ -1828,7 +1892,12 @@ fn node_span(node: &Node) -> usize {
 
     /// 入口约定：文件里定义了 `main` 就调用它（见 0004「省略关键字只允许用于 main」）。
     fn run_entry_main(&mut self) -> R<()> {
-        let Some(main) = self.fns.get("main").cloned() else {
+        let Some(main) = self
+            .fns
+            .get("main")
+            .and_then(|declarations| declarations.first())
+            .map(|(_, node)| node.clone())
+        else {
             return Ok(());
         };
         if main.children.iter().any(|c| c.kind == NodeKind::Param) {
@@ -2145,9 +2214,42 @@ fn node_span(node: &Node) -> usize {
         if let Some(Value::Closure(index)) = self.lookup(&name) {
             return self.call_closure(index, args, node.start);
         }
-        let Some(f) = self.fns.get(&name).cloned() else {
-            return Err(self.err(node.start, format!("未定义的函数 {name}")));
+        // 重载：按运行期 Value 的类别决议签名（规则与静态侧一致：只做精确匹配，
+        // 不做隐式提升）。同名只有一条声明时保持原行为，不引入新的拒绝。
+        let index = {
+            let Some(declarations) = self.fns.get(&name) else {
+                return Err(self.err(node.start, format!("未定义的函数 {name}")));
+            };
+            if declarations.len() == 1 {
+                0usize
+            } else {
+                let signatures: Vec<crate::overload::Signature> = declarations
+                    .iter()
+                    .map(|(signature, _)| signature.clone())
+                    .collect();
+                // 静态类型推不出来的实参，解释器也必须拒绝：否则同一程序
+                // 在 run 与 build 下结论不同。文案与 check / 后端完全一致。
+                let static_types = self.typer.arg_types(node);
+                if static_types.iter().any(|ty| !ty.is_known()) {
+                    let error = crate::overload::resolve(&signatures, &static_types)
+                        .expect_err("含未知实参的决议必然报未知实参");
+                    return Err(self.err(node.start, error.to_string()));
+                }
+                // 类型可知时按运行期 Value 的类别决议（与静态规则同一套精确匹配）。
+                let arg_types: Vec<crate::overload::SigType> =
+                    args.iter().map(sig_type_of_value).collect();
+                match crate::overload::resolve(&signatures, &arg_types) {
+                    Ok(index) => index,
+                    Err(error) => return Err(self.err(node.start, error.to_string())),
+                }
+            }
         };
+        let f = self
+            .fns
+            .get(&name)
+            .and_then(|declarations| declarations.get(index))
+            .map(|(_, node)| node.clone())
+            .unwrap_or_else(|| unreachable!("决议出的重载下标必然存在"));
         let params: Vec<String> = f
             .children
             .iter()
@@ -3416,6 +3518,34 @@ mod tests {
     fn immutable_binding_cannot_be_reassigned() {
         assert!(run("let a = 1\na = 2\n").is_err());
         assert!(run("var a = 1\na = 2\nprint(a)").is_ok());
+    }
+
+    #[test]
+    fn overloads_resolve_by_runtime_value_kind() {
+        let src = "fn show(value: Integer) -> Integer => value + 1\nfn show(value: Text) -> Text => value\nfn show(a: Integer, b: Integer) -> Integer => a * 10 + b\nprint(show(1))\nprint(show(\"hello\"))\nprint(show(2, 3))\n";
+        assert_eq!(out(src), "2\nhello\n23\n");
+    }
+
+    #[test]
+    fn overload_does_not_widen_int_to_number() {
+        let src = "fn f(x: Number) -> Number => x\nfn f(x: Text) -> Text => x\nprint(f(1))\n";
+        let error = run(src).unwrap_err();
+        assert!(
+            error.message.contains("找不到匹配的重载") && error.message.contains("f(Number)"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn overload_reports_unknown_runtime_argument() {
+        let src = "fn f(x: Integer) -> Integer => x\nfn f(x: Text) -> Text => x\nlet fnValue = (n: Integer) => n\nprint(f(fnValue))\n";
+        let error = run(src).unwrap_err();
+        assert!(
+            error.message.contains("第 1 个实参的类型无法确定"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
