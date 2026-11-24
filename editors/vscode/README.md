@@ -303,7 +303,7 @@ npm run check              # 类型检查 + 打包 + 全部离线校验（gramma
 npm run check:grammar      # TextMate：96 条断言 + 15 项结构自检
 npm run check:format       # 格式化：11 项（逐字节一致、幂等、CRLF、EPIPE…）
 npm run check:lsp          # 语言服务器冒烟：12 项（含 7 类新语法的语义 token 审计）
-npm run check:completion   # 补全回归：25 个场景（真实 stdio，包含式断言；3 个已知服务端缺口只告警）
+npm run check:completion   # 补全回归：25 个场景（真实 stdio，包含式断言；全部为正式断言，无告警放行）
 npm run check:describe     # describe 漂移：3 项（关键字 / 内建类型 / 类型别名）
 npm run check:degradation  # 降级/重连/命令/能力/工具链定位：9 + 5 + 3 + 4 + 16 + 9 + 24 + 25 项
 npm run check:words        # 词选中：21 项（连字符标识符、a - b 分开、数字 1-2 不合并…）
@@ -320,8 +320,8 @@ pwsh -NoProfile -File .\scripts\install-local.ps1   # 编译 + 打包 + 装默�
 这些脚本**不需要启动 VS Code**：语法用 `vscode-textmate` + `vscode-oniguruma` 离线分词；降级与重连路径用 `tools/degradation-check/vscode-stub` 跑真实的 bundle 产物；补全回归直接 spawn `henosis lsp --stdio` 走真实 JSON-RPC（`--exe` / `HENOSIS_EXE` 可指定可执行文件，默认 `target/debug/henosis(.exe)`）。
 
 `check:completion` 的 25 个场景（**包含式断言**：服务端新增成员不算失败，缺了或退化了才失败）。
-标「已知缺口」的场景是**服务端**还没提供的候选：脚本照样断言业务期望，但只打 `WARN` 不计失败，
-等服务端补齐后应当从场景上的 `knownGap` 标记里删掉（脚本会在缺口消失时提示）。
+0.4.3 之前有 3 个场景带 `knownGap` 标记（服务端还没提供候选，只打 `WARN` 不计失败）；
+服务端补上 'return' / 'break' / 表达式位置 'quote' 之后，标记已全部删除，25 个场景都是正式断言。
 
 | 场景 | 断言 |
 |---|---|

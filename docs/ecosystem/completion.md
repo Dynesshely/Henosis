@@ -72,6 +72,7 @@ fn completeMe(todo: Todo) -> String {
 | 8 | 其它位置 | 标识符（§1 六层） |
 
 - 3 与 4 靠节点区分，不靠字符：`Member` 的成员名位置是 3，新开一个 `DotName`（`parser::primary` 的 `"."` 分支）是 4。
+- 关键字结构与 `is` 判定没有单独一行：它们汇入第 8 行的标识符层，按 `sortText` 与标识符统一排序。语句结构（`if` / `for` / `fn` / `return` / `break` / `continue` …）只在语句起始出现；`quote` / `comptime` 同时是表达式，因此在 `=`、运算符等表达式起始处也给候选。
 - `with` 有三义：`for … with N parts`（分区数，不补）、`with expr { }`（语句，不补）、类型注解后的修饰器（S4）。前两者不在 `DecoratedType` 里，直接排除。
 - `?.` 在词法是单 token（`lexer.rs` 最长匹配），不会与 `?` + `.` 混淆。
 - `.` 之前必须是表达式结束的 token（`Name` / `)` / `]` / 字符串）；数字后的点按字面量处理，不触发成员补全。
@@ -87,7 +88,7 @@ fn completeMe(todo: Todo) -> String {
   - `prv_`：经接收者访问且在声明类型体之外 → 不出现；类型体内直接写 `prv_conn` → 正常出现。
   - 空前缀：成员、字段、闭集给全量；标识符只给 `00` / `01` 两层，不倾倒标准库。
   - 已写过的命名实参、已写过的修饰器不重复。
-- `CompletionItem`：`kind` 按 lsp.md（形参标签用 `Parameter`，record 字段用 `Field`，变体用 `EnumMember`，import 段用 `Module`；关键字不参与补全），`detail` 放签名或类型，`documentation` 取 `docs/stdlib` 对应表格行的说明。
+- `CompletionItem`：`kind` 按 lsp.md（形参标签用 `Parameter`，record 字段用 `Field`，变体用 `EnumMember`，import 段用 `Module`；关键字本身不出现在标识符层，只以关键字结构 snippet 出现），`detail` 放签名或类型，`documentation` 取 `docs/stdlib` 对应表格行的说明。
 
 ## 5. 已知边界
 

@@ -13,7 +13,8 @@
  *   6. 格式化与 CLI 逐字一致：默认 = `format --stdin`，initializationOptions.format.reindent = true = `format --stdin --reindent`
  *   7. 语义 token 审计：近期新增的 7 类语法（then / 连字符标识符 / filled with /
  *      break when / 可读数字 / quote·comptime·$$...$$ / Math.Constants.Pi）不被误标成 variable；
- *      服务端已知缺口只打 WARN，不计失败（crates/ 不在扩展作用域）；
+ *      以及曾经的服务端缺口（return 关键字、Math / Time 接收者、两级常量修饰符、macro 声明名）
+ *      都是正式断言——缺口退回去就 FAIL，没有 WARN 放行；
  *   8. shutdown / exit 正常收尾，进程退出码 0
  *
  * 用法：
@@ -561,7 +562,6 @@ async function main() {
     const semanticDiagnosticsCount = Array.isArray(semanticDiagnosticsList) ? semanticErrors.length : -1;
     const semanticLegend = capabilities.semanticTokensProvider?.legend;
     const semanticProblems = [];
-    const gapLines = [];
     let semanticRows = [];
     if (semanticLegend === undefined) {
       semanticProblems.push('initialize 没有返回 semanticTokensProvider.legend');
@@ -605,47 +605,77 @@ async function main() {
         : semanticProblems.join('；'),
     );
 
-    // 已知服务端缺口：只记录（crates/ 不在扩展作用域），不计失败。
-    const returns = semanticRows.filter((row) => row.text === 'return');
-    const wrongReturns = returns.filter((row) => row.type === 'variable');
-    if (wrongReturns.length > 0) {
-      gapLines.push(
-        'return 被标成 variable（应为 keyword）：' +
-          wrongReturns.map((row) => '第 ' + (row.line + 1) + ' 行').join('、'),
-      );
-    }
-    for (const [line, text] of [[15, 'Math'], [16, 'Time']]) {
-      const row = tokenOn(line, text);
-      if (row !== undefined && row.type === 'variable') {
-        gapLines.push(
-          JSON.stringify(text) + '（第 ' + (line + 1) + ' 行）被标成 variable（应为主题可见的类型 / 命名空间，且带 defaultLibrary）',
-        );
-      }
-    }
+    // 曾经的服务端缺口（return 关键字、Math / Time 接收者、两级常量修饰符、macro 声明名）
+    // 已经修好；这里转成正式断言，退回去就 FAIL，不再有 WARN 放行。
+    const returnRows = semanticRows.filter((row) => row.text === 'return');
+    const badReturns = returnRows.filter((row) => row.type !== 'keyword');
+    record(
+      '11a. return（含裸 return）是 keyword',
+      returnRows.length === 3 && badReturns.length === 0,
+      returnRows.length === 0
+        ? '第 6 / 20 / 25 行都找不到 return token'
+        : badReturns.length > 0
+          ? '非 keyword：' +
+            badReturns.map((row) => '第 ' + (row.line + 1) + ' 行是 ' + row.type).join('、')
+          : returnRows.length + ' 个 return，全部 keyword',
+    );
+
+    const facadeRows = [[15, 'Math'], [16, 'Time']].map(([line, text]) => ({ text, row: tokenOn(line, text) }));
+    const badFacades = facadeRows.filter(
+      (entry) =>
+        entry.row === undefined ||
+        !['type', 'namespace'].includes(entry.row.type) ||
+        !entry.row.modifiers.includes('defaultLibrary'),
+    );
+    record(
+      '11b. Math / Time 接收者是 type / namespace + defaultLibrary',
+      badFacades.length === 0,
+      badFacades.length === 0
+        ? facadeRows
+            .map(
+              (entry) => entry.text + ' → ' + entry.row.type + ' [' + entry.row.modifiers.join(', ') + ']',
+            )
+            .join('；')
+        : badFacades
+            .map(
+              (entry) =>
+                entry.text +
+                (entry.row === undefined
+                  ? ' 找不到 token'
+                  : ' → ' + entry.row.type + ' [' + entry.row.modifiers.join(', ') + ']'),
+            )
+            .join('；'),
+    );
+
     const constantRows = [tokenOn(15, 'Constants'), tokenOn(15, 'Pi'), tokenOn(16, 'Iso8601')].filter(
       (row) => row !== undefined,
     );
     const missingModifiers = constantRows.filter(
       (row) => !['static', 'readonly', 'defaultLibrary'].every((name) => row.modifiers.includes(name)),
     );
-    if (missingModifiers.length > 0) {
-      gapLines.push(
-        'Math.Constants.Pi / Time.Constants.Iso8601 缺少修饰符 static / readonly / defaultLibrary：' +
+    record(
+      '11c. 两级常量的 property 带 static / readonly / defaultLibrary',
+      constantRows.length === 3 && missingModifiers.length === 0,
+      missingModifiers.length === 0 && constantRows.length === 3
+        ? constantRows
+            .map((row) => row.text + ' [' + row.modifiers.join(', ') + ']')
+            .join('；')
+        : '常量 token 缺失，或修饰符不全：' +
           missingModifiers
-            .map((row) => JSON.stringify(row.text) + ' 实际 [' + row.modifiers.join(', ') + ']')
+            .map((row) => row.text + ' 实际 [' + row.modifiers.join(', ') + ']')
             .join('、'),
-      );
-    }
+    );
+
     const macroName = tokenOn(0, 'twice');
-    if (macroName !== undefined && macroName.type === 'function' && !macroName.modifiers.includes('declaration')) {
-      gapLines.push('macro 声明名 twice（第 1 行）缺 declaration / definition 修饰符（实际 [' + macroName.modifiers.join(', ') + ']）');
-    }
-    if (gapLines.length > 0) {
-      console.log('');
-      console.log('已知服务端缺口（只记录，不计失败）：');
-      gapLines.forEach((line) => console.log('WARN  ' + line));
-      console.log('共 ' + gapLines.length + ' 条，清单见扩展 CHANGELOG / 交给语言仓库维护者。');
-    }
+    record(
+      '11d. macro 声明名 twice 带 declaration / definition',
+      macroName !== undefined &&
+        macroName.type === 'function' &&
+        ['declaration', 'definition'].every((name) => macroName.modifiers.includes(name)),
+      macroName === undefined
+        ? '第 1 行找不到 twice token'
+        : macroName.type + ' [' + macroName.modifiers.join(', ') + ']',
+    );
     probe.notify('textDocument/didClose', { textDocument: { uri: semanticUri } });
 
     // 12. shutdown / exit

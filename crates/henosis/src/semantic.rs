@@ -128,14 +128,28 @@ struct Decls {
     named: HashMap<usize, (&'static str, Vec<&'static str>)>,
 }
 
-fn collect_decls(root: &Node, ast: &[crate::lexer::Token]) -> Decls {
+fn collect_decls(root: &Node, ast: &[crate::lexer::Token], src: &str) -> Decls {
     let mut decls = Decls::default();
-    fn walk(node: &Node, ast: &[crate::lexer::Token], decls: &mut Decls) {
+    fn walk(node: &Node, ast: &[crate::lexer::Token], src: &str, decls: &mut Decls) {
         let byte = |index: usize| ast.get(index).map(|t| t.start).unwrap_or(0);
         match node.kind {
             NodeKind::Fn => {
                 if let Some(name) = &node.text {
                     decls.fns.insert(name.clone());
+                }
+            }
+            NodeKind::Macro => {
+                // macro <name>(...) { … }：node.start 指向 macro 关键字，声明名是下一个 token。
+                // 只处理 macro 形态；comptime fn … 的名字解析沿用 parser 的既有行为。
+                if node.text.is_some()
+                    && ast
+                        .get(node.start)
+                        .is_some_and(|t| t.text(src) == "macro")
+                {
+                    decls.named.insert(
+                        byte(node.start + 1),
+                        ("function", vec!["declaration", "definition"]),
+                    );
                 }
             }
             NodeKind::Record => {
@@ -184,16 +198,24 @@ fn collect_decls(root: &Node, ast: &[crate::lexer::Token]) -> Decls {
             _ => {}
         }
         for child in &node.children {
-            walk(child, ast, decls);
+            walk(child, ast, src, decls);
         }
     }
-    walk(root, ast, &mut decls);
+    walk(root, ast, src, &mut decls);
     decls
 }
 
 const BUILTINS: &[&str] = &[
-    "print", "write", "Ok", "Err", "assert", "main",
+    "print", "write", "Ok", "Err", "main",
 ];
+
+/// 一元运算符形态的**关键字**：`return 42` / 裸 `return` / `assert cond`。
+///
+/// 它们不在 [`crate::parser::keyword_list`]（那边只收声明/控制流关键字），
+/// 而在 `describe --json` 的 `unary_operators` 里；语义层若漏掉，会被当成 `variable`
+/// 盖掉 TextMate 的关键字着色。与 describe 的同源由测试
+/// `unary_keywords_stay_in_sync_with_describe` 钉住。
+const UNARY_KEYWORDS: &[&str] = &["assert", "return"];
 
 const DECL_KEYWORDS: &[&str] = &["fn", "function", "record", "class", "interface", "type"];
 
@@ -223,10 +245,42 @@ const BUILTIN_TYPES: &[&str] = &[
     "Decimal", "decimal", "List", "Map", "Result", "None", "DateTime", "Duration",
 ];
 
+/// 标准库门面名（`docs/stdlib` 的入口名）：`Math` / `Time` / `Json` / `Regex` …
+///
+/// 取自补全的 [`crate::completion::STD_NAMES`]（单一事实源），不在这里手抄。
+fn is_std_facade(name: &str) -> bool {
+    crate::completion::STD_NAMES.iter().any(|(facade, _, _)| *facade == name)
+}
+
+/// 标准库的两级命名空间名（`Math.Constants.Pi` / `Time.Constants.Iso8601` 的 `Constants`）。
+///
+/// 从生成的成员表里取「含点的成员名」首段，避免手抄：`STD_MEMBERS` 是
+/// `scripts/gen-stdlib-members.ps1` 的产物，新增两级命名空间时这里自动跟上。
+fn std_inner_namespaces() -> &'static HashSet<&'static str> {
+    static ONCE: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        let mut set: HashSet<&'static str> = HashSet::new();
+        for (_, members) in crate::stdlib_members::STD_MEMBERS {
+            for (name, _, _) in members.iter() {
+                let name: &'static str = *name;
+                if let Some((head, _)) = name.split_once('.') {
+                    set.insert(head);
+                }
+            }
+        }
+        set
+    })
+}
+
+/// 成员访问的接收者是否属于标准库（内建类型 / 门面名 / 两级命名空间）。
+fn is_std_receiver(name: &str) -> bool {
+    BUILTIN_TYPES.contains(&name) || is_std_facade(name) || std_inner_namespaces().contains(name)
+}
+
 /// 生成 semanticTokens 的 data 数组（已按 LSP 的 delta 编码）。
 pub fn tokens_data(src: &str) -> Vec<u32> {
     let parsed = parse(src);
-    let mut decls = collect_decls(&parsed.root, &parsed.tokens);
+    let mut decls = collect_decls(&parsed.root, &parsed.tokens, src);
     let all = lex(src).unwrap_or_default();
 
     let mut spans: Vec<Span> = Vec::new();
@@ -514,7 +568,7 @@ fn classify(
     {
         return Some(("keyword", vec![]));
     }
-    if keywords().contains(text) {
+    if keywords().contains(text) || UNARY_KEYWORDS.contains(&text) {
         return Some(("keyword", vec![]));
     }
     // 内建命名空间对象：与 TextMate 的 support.variable 对齐
@@ -560,6 +614,12 @@ fn classify(
     if let Some(kind) = decls.types.get(text) {
         return Some((*kind, vec![]));
     }
+    // 标准库门面名（Math / Time / Json / Regex …）：统一按 type + defaultLibrary 发，
+    // 与 Integer / List 一致；成员访问的 static 判定复用同一组名字。理由见
+    // docs/ecosystem/semantic-tokens.md §3。
+    if is_std_facade(text) {
+        return Some(("type", vec!["defaultLibrary"]));
+    }
     if decls.fns.contains(text) {
         return Some(("function", vec![]));
     }
@@ -581,8 +641,8 @@ fn member(
     decls: &Decls,
 ) -> (&'static str, Vec<&'static str>) {
     let is_call = next == Some("(");
-    let type_receiver =
-        receiver.is_some_and(|r| BUILTIN_TYPES.contains(&r) || decls.types.contains_key(r));
+    let std_receiver = receiver.is_some_and(is_std_receiver);
+    let type_receiver = std_receiver || receiver.is_some_and(|r| decls.types.contains_key(r));
     let mut mods: Vec<&'static str> = Vec::new();
     if type_receiver {
         mods.push("static");
@@ -590,9 +650,7 @@ fn member(
             mods.push("readonly");
         }
     }
-    if type_receiver && receiver.is_some_and(|r| BUILTIN_TYPES.contains(&r)) {
-        mods.push("defaultLibrary");
-    } else if receiver == Some("builtIn") {
+    if std_receiver || receiver == Some("builtIn") {
         mods.push("defaultLibrary");
     }
     (if is_call { "method" } else { "property" }, mods)
@@ -933,6 +991,80 @@ mod tests {
             include_str!("../../../examples/basic/15-modules.henosis"),
         ] {
             assert_well_formed(src);
+        }
+    }
+
+    /// `return`（含裸 return）与 `assert` 在 describe 里是 unary_operators，
+    /// 但语义层必须按 keyword 发，否则会被 variable 盖掉 TextMate 的关键字着色。
+    #[test]
+    fn unary_keywords_are_keywords() {
+        let src = "fn f() -> Integer {\n    assert 1 < 2\n    return 1\n}\nfn g() {\n    return\n}\n";
+        let tokens = assert_well_formed(src);
+        let lines: Vec<&str> = src.split('\n').collect();
+        for (line, word) in [(1usize, "assert"), (2, "return"), (5, "return")] {
+            let col = lines[line].find(word).expect("源里应有该词") as u32;
+            let token = tokens
+                .iter()
+                .find(|t| t.line == line as u32 && t.start == col)
+                .unwrap_or_else(|| panic!("缺少 {word} @ {line}:{col}：{tokens:?}"));
+            assert_eq!(token.ty, "keyword", "{word} 应是 keyword：{tokens:?}");
+        }
+    }
+
+    /// 与 describe --json 的 unary_operators 同源，防止手抄漂移。
+    #[test]
+    fn unary_keywords_stay_in_sync_with_describe() {
+        let described = crate::parser::describe_json();
+        for word in UNARY_KEYWORDS {
+            assert!(
+                described.contains(&format!("\"{word}\"")),
+                "describe 缺 {word}"
+            );
+        }
+    }
+
+    /// macro 声明名：`function` + declaration + definition（0027）。
+    #[test]
+    fn macro_declaration_name_has_definition_modifiers() {
+        let src = "macro twice(expr) {\n    expr + expr\n}\nlet d = $$twice(3)$$\n";
+        let tokens = assert_well_formed(src);
+        let name = tokens
+            .iter()
+            .find(|t| t.line == 0 && t.start == 6)
+            .unwrap_or_else(|| panic!("{tokens:?}"));
+        assert_eq!(name.ty, "function", "{tokens:?}");
+        assert!(name.has("declaration") && name.has("definition"), "{tokens:?}");
+    }
+
+    /// 标准库门面与两级常量：Math / Time 是 type + defaultLibrary，
+    /// Constants / Pi / Iso8601 是 property + static + readonly + defaultLibrary。
+    #[test]
+    fn std_facades_and_two_level_constants_are_classified() {
+        let src = "let pi = Math.Constants.Pi\nlet iso = Time.Constants.Iso8601\n";
+        let tokens = assert_well_formed(src);
+        let at = |line: u32, col: u32| {
+            tokens
+                .iter()
+                .find(|t| t.line == line && t.start == col)
+                .unwrap_or_else(|| panic!("缺少 {line}:{col}：{tokens:?}"))
+        };
+        for (line, col, text) in [(0u32, 9u32, "Math"), (1, 10, "Time")] {
+            let token = at(line, col);
+            assert_eq!(token.ty, "type", "{text}：{tokens:?}");
+            assert!(token.has("defaultLibrary"), "{text}：{tokens:?}");
+        }
+        for (line, col, text, len) in [
+            (0u32, 14u32, "Constants", 9u32),
+            (0, 24, "Pi", 2),
+            (1, 15, "Constants", 9),
+            (1, 25, "Iso8601", 7),
+        ] {
+            let token = at(line, col);
+            assert_eq!(token.ty, "property", "{text}：{tokens:?}");
+            assert_eq!(token.len, len, "{text}：{tokens:?}");
+            for modifier in ["static", "readonly", "defaultLibrary"] {
+                assert!(token.has(modifier), "{text} 缺 {modifier}：{tokens:?}");
+            }
         }
     }
 }
