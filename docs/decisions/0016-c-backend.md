@@ -154,3 +154,42 @@ static hi_ilist primes;
 - 块内 IO 在**生成期**静态拒绝。
 
 `comptime` 刻意不做常量折叠：它保留副作用、只是「只算一次」，这样与解释器的 `comptime_cache` 口径一致。
+
+## `return` 的落地形状（2026-11-24 补齐）
+
+`return <expr>` 在解析器里是**一元形态**（`Unary("return")`，与 `assert` 同一分支），
+作用对象是整个表达式。裸 `return`（后面直接换行 / `}`）解析成**没有操作数**的
+`Unary("return")`，供 void 函数使用。
+
+C 侧：
+
+- 语句位置的 `return` 按**函数声明的返回类型**生成 `return <expr>;`：
+  `Integer → hi_int`、`Number → hi_float`、`Text → const char*`、
+  `record → 结构体值`（by value，与尾表达式的口径一致，不是指针）、
+  `List<T> → hi_ilist / hi_slist / hi_rlist`、`Map → hi_map`；
+- 裸 `return` → `return;`；非 void 函数里的裸 `return` 补该类型的零值，
+  保持「所有控制路径都有返回值」；
+- void 函数里带值的 `return <expr>`：只求值、丢弃值，生成 `(void)(expr); return;`；
+- 出现在 `if` / `for` / `while` 体内时就是 C 的 `return`，天然跳出**整个函数**，
+  不是只跳出循环；
+- `return` 之后**同一层**的语句不可达，按普通语句生成，不再当作函数尾表达式
+  （否则会生成「return 一个 void 表达式」这类非法 C）；
+- 表达式位置的 `return`（`let x = return 1`）在解释器里是恒等，C 侧同样落成值；
+- `comptime` 块内的 `return`：块值 = 该 `return` 的操作数（与解释器把
+  `Flow::Return(v)` 当块值一致）。只有**块的最后一条语句**支持；块中间提前
+  返回在原生后端明确报错，不静默生成错误语义。宏体的块值同口径（两者共用
+  `emit_block_value`），报错只在宏体自己的 lambda / 函数里的 `return` 之外生效。
+
+尾位置的一元运算判定顺带修正：C 后端原来把所有 `Unary` 都排除在尾表达式之外，
+导致 `fn f() -> Integer { ... -1 }` 的 `-1` 被当成语句丢掉、函数落回零值。
+现在只排除 `return`，`-x / not / ~x` 正常作为返回值。
+
+已知缺口（都有明确报错或明确口径，不静默生成错误 C）：
+
+- 函数外的**顶层 `return`**：C 报「return 出现在函数之外」（解释器把返回值当输出、
+  LLVM 落成 `ret i32 0`，三路尚未对齐，见 roadmap 缺口表）；
+- **非 void 函数的裸 `return`**：解释器返回 Unit（`print` 输出空），C 补该返回类型的
+  零值。这是唯一有意保留的口径差，属于用户写法错误；
+- `comptime` / 宏体块**中间**（非末位）的 `return`：解释器提前结束块并把值当块值，
+  C 明确报错。
+

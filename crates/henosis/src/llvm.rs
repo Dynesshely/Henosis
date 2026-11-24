@@ -4656,16 +4656,25 @@ impl<'a> Llvm<'a> {
     }
 
     fn emit_body(&mut self, body: &Node, ret: &str) -> Result<(), String> {
+        // return 语句按函数声明的返回类型生成；方法 / lambda / 入口全部经过这里。
+        self.ret_ty = ret.to_string();
         if body.kind != NodeKind::Block {
             return self.emit_tail(body, ret);
         }
         let count = body.children.len();
+        // 同一层里的显式 return 之后，后续语句不可达：它们按普通语句生成，
+        // 不再当作函数尾表达式（否则会把 void 表达式当成返回值去 widen）。
+        let mut dead = false;
         for (index, stmt) in body.children.iter().enumerate() {
             let is_last = index + 1 == count;
-            if is_last && ret != "void" {
+            if !dead && is_last && ret != "void" {
                 if stmt.kind == NodeKind::ExprStmt {
                     if let Some(inner) = stmt.children.first() {
-                        if inner.kind != NodeKind::Unary {
+                        // return 是语句（交给 emit_stmt）；其余一元运算（-x / not / ~x）
+                        // 都是值，作为尾表达式返回（`-1` 曾经被误判成语句而丢成 0）
+                        let is_return = inner.kind == NodeKind::Unary
+                            && inner.text.as_deref() == Some("return");
+                        if !is_return {
                             return self.emit_tail(inner, ret);
                         }
                     }
@@ -4675,6 +4684,9 @@ impl<'a> Llvm<'a> {
                 }
             }
             self.emit_stmt(stmt)?;
+            if stmt_is_return(stmt) {
+                dead = true;
+            }
         }
         if ret == "void" {
             self.line("ret void".to_string());
@@ -4685,6 +4697,10 @@ impl<'a> Llvm<'a> {
     }
 
     fn emit_tail(&mut self, node: &Node, ret: &str) -> Result<(), String> {
+        // 显式 return 出现在尾位置（if 分支、块末位）时按 return 语句生成
+        if node.kind == NodeKind::Unary && node.text.as_deref() == Some("return") {
+            return self.emit_return(node);
+        }
         if node.kind == NodeKind::If {
             let branches: Vec<&Node> = node.children.iter().skip(1).collect();
             let cond = &node.children[0];
@@ -4707,75 +4723,19 @@ impl<'a> Llvm<'a> {
             return Ok(());
         }
         if node.kind == NodeKind::Switch {
-            let subject = node
-                .children
-                .first()
-                .ok_or_else(|| "switch 缺少被匹配值".to_string())?;
-            let (value, ty) = self.emit_expr(subject)?;
-            let body = node
-                .children
-                .iter()
-                .find(|c| c.kind == NodeKind::Block)
-                .ok_or_else(|| "switch 缺少分支".to_string())?;
-
-            // 第一阶段：逐个比较并跳到对应分支块
-            let mut arms: Vec<(Option<String>, String)> = Vec::new();
-            for arm in &body.children {
-                if arm.kind != NodeKind::Binary || arm.children.len() < 2 {
-                    continue;
-                }
-                let pattern = &arm.children[0];
-                let inner = match pattern.kind {
-                    NodeKind::Pattern => pattern.children.first().unwrap_or(pattern),
-                    _ => pattern,
-                };
-                let expected = match inner.kind {
-                    NodeKind::Wildcard => None,
-                    NodeKind::Name => {
-                        let name = inner.text.clone().unwrap_or_default();
-                        match self.variants.iter().position(|v| *v == name) {
-                            Some(index) => Some(index.to_string()),
-                            None => return Err(format!("LLVM 后端不支持 switch 绑定 {name}")),
-                        }
-                    }
-                    other => return Err(format!("LLVM 后端不支持该模式 {}", other.as_str())),
-                };
-                arms.push((expected, self.fresh_label("case")));
-            }
-            let mut default_label: Option<String> = None;
-            for (expected, label) in &arms {
-                match expected {
-                    Some(expected) => {
-                        let cmp = self.fresh();
-                        let kind = if ty == "double" { "fcmp oeq" } else { "icmp eq" };
-                        self.line(format!("{cmp} = {kind} {ty} {value}, {expected}"));
-                        let next = self.fresh_label("next");
-                        self.line(format!("br i1 {cmp}, label %{label}, label %{next}"));
-                        self.line(format!("{next}:"));
-                    }
-                    None => default_label = Some(label.clone()),
-                }
-            }
+            // 尾位置的 switch 与语句位置共用同一套骨架（C 后端同样如此）。
+            // 这里曾经自己再实现一遍，结果 `_ => 20` 的默认分支标签记了却从没跳过去，
+            // 比较链末尾直接落成零值 —— switch 尾表达式在有默认分支时静默算错。
+            self.emit_switch_with(node, |backend, arm| backend.emit_tail(arm, ret))?;
+            // 所有分支都以 ret 收尾，汇合块不可达：给它一条终结指令
             self.line(format!("ret {ret} {}", self.zero_of(ret)));
-
-            // 第二阶段：各分支块
-            let mut index = 0;
-            for arm in &body.children {
-                if arm.kind != NodeKind::Binary || arm.children.len() < 2 {
-                    continue;
-                }
-                let (_, label) = &arms[index];
-                index += 1;
-                self.line(format!("{label}:"));
-                self.emit_tail(&arm.children[1], ret)?;
-            }
-            let _ = default_label;
             return Ok(());
         }
         if node.kind == NodeKind::Block {
             let count = node.children.len();
+            let mut dead = false;
             for (index, stmt) in node.children.iter().enumerate() {
-                if index + 1 == count {
+                if !dead && index + 1 == count {
                     if stmt.kind == NodeKind::ExprStmt {
                         if let Some(inner) = stmt.children.first() {
                             return self.emit_tail(inner, ret);
@@ -4784,6 +4744,9 @@ impl<'a> Llvm<'a> {
                     return self.emit_tail(stmt, ret);
                 }
                 self.emit_stmt(stmt)?;
+                if stmt_is_return(stmt) {
+                    dead = true;
+                }
             }
             self.line(format!("ret {ret} {}", self.zero_of(ret)));
             return Ok(());
@@ -4795,6 +4758,47 @@ impl<'a> Llvm<'a> {
             return Ok(());
         }
         self.line(format!("ret {ty} {value}"));
+        Ok(())
+    }
+
+    /// `return <expr>` / 裸 `return`：按当前函数的返回类型生成 `ret <ty> <value>`。
+    ///
+    /// 生成后把 `terminated` 置位：后续指令会由 `line()` 先补死块标签，
+    /// 保证每个基本块都以终结指令收尾（break / continue 走同一套机制）。
+    fn emit_return(&mut self, node: &Node) -> Result<(), String> {
+        let ret = self.ret_ty.clone();
+        if ret.is_empty() {
+            return Err("return 出现在函数之外".to_string());
+        }
+        if self.in_comptime {
+            return Err(
+                "comptime 块内的 return 只能作为块的最后一条语句（解释器把它当作块值）".to_string(),
+            );
+        }
+        if ret == "void" {
+            // void 函数里的 `return expr`：只求值，值被丢弃（与解释器一致）
+            if let Some(value) = node.children.first() {
+                self.emit_expr(value)?;
+            }
+            self.line("ret void".to_string());
+        } else {
+            match node.children.first() {
+                Some(value) => {
+                    let (raw, ty) = self.emit_expr(value)?;
+                    let value = if ty == ret {
+                        raw
+                    } else {
+                        self.widen(&raw, &ty, &ret)?
+                    };
+                    self.line(format!("ret {ret} {value}"));
+                }
+                None => {
+                    let zero = self.zero_of(&ret);
+                    self.line(format!("ret {ret} {zero}"));
+                }
+            }
+        }
+        self.terminated = true;
         Ok(())
     }
 
@@ -4868,6 +4872,9 @@ impl<'a> Llvm<'a> {
                     }
                 }
                 if let Some(inner) = node.children.first() {
+                    if inner.kind == NodeKind::Unary && inner.text.as_deref() == Some("return") {
+                        return self.emit_return(inner);
+                    }
                     self.emit_expr(inner)?;
                 }
                 Ok(())
@@ -6920,6 +6927,13 @@ impl<'a> Llvm<'a> {
             return Err(format!("{what}是空的：需要一个产生值的表达式"));
         };
         for stmt in head {
+            // 解释器里块内的 return 会提前结束块、把值当块值（见 eval_comptime）；
+            // 原生后端目前只支持「return 作为块的最后一条语句」。
+            if contains_return(stmt) {
+                return Err(format!(
+                    "{what}内的 return 只能作为块的最后一条语句（解释器允许提前返回块值；原生后端暂不支持）"
+                ));
+            }
             self.emit_stmt(stmt)?;
         }
         let inner = match tail.kind {
@@ -6929,8 +6943,15 @@ impl<'a> Llvm<'a> {
         .ok_or_else(|| {
             format!("{what}必须以产生值的表达式结尾（LLVM 后端限制；let / for / if 结尾暂不支持）")
         })?;
+        if inner.kind == NodeKind::Unary && inner.text.as_deref() == Some("return") {
+            // 块值 = return 的操作数（解释器把 Flow::Return(v) 当块值 v）
+            let Some(payload) = inner.children.first() else {
+                return Err(format!("{what}内裸 return 不能产生值"));
+            };
+            return self.emit_expr(payload);
+        }
         if inner.kind == NodeKind::Unary {
-            return Err(format!("{what}内不支持 return"));
+            return Err(format!("{what}内不支持该一元运算"));
         }
         self.emit_expr(inner)
     }
@@ -7475,6 +7496,8 @@ impl<'a> Llvm<'a> {
                 self.line(format!("{out} = zext i1 {negated} to i32"));
                 Ok((out, "i32".to_string()))
             }
+            // 表达式位置的 return 在解释器里就是恒等（只有语句位置才返回，见 eval_unary）
+            "return" => Ok((value, ty)),
             other => Err(format!("LLVM 后端不支持一元运算符 {other}")),
         }
     }
@@ -10130,6 +10153,33 @@ fn contains_native_alloc(node: &Node) -> bool {
         }
     }
     node.children.iter().any(contains_native_alloc)
+}
+
+/// 语句是不是一个 `return ...`（解析器把它落成 Unary 节点）。
+fn stmt_is_return(node: &Node) -> bool {
+    match node.kind {
+        NodeKind::ExprStmt => node
+            .children
+            .first()
+            .is_some_and(|inner| inner.kind == NodeKind::Unary
+                && inner.text.as_deref() == Some("return")),
+        NodeKind::Unary => node.text.as_deref() == Some("return"),
+        _ => false,
+    }
+}
+
+/// 子树里有没有 `return`（lambda / 函数声明有自己的返回目标，不算）。
+///
+/// 块值（comptime / 宏体）里只有**最后一条** return 能当块值；
+/// 提前 return 在原生后端明确报错，而不是生成「返回整个函数」的错误语义。
+fn contains_return(node: &Node) -> bool {
+    if node.kind == NodeKind::Unary && node.text.as_deref() == Some("return") {
+        return true;
+    }
+    if matches!(node.kind, NodeKind::Lambda | NodeKind::Fn) {
+        return false;
+    }
+    node.children.iter().any(contains_return)
 }
 
 fn is_postfix_when(node: &Node) -> bool {

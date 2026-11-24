@@ -332,3 +332,144 @@ fn integer_main_returns_exit_code() {
     let ll_run = Command::new(&ll_exe).output().unwrap();
     assert_eq!(ll_run.status.code(), Some(3), "LLVM 的退出码不是 main 的返回值");
 }
+
+/// 显式 return：中段返回、循环内跳出**整个函数**、if 两条分支都返回、
+/// void 函数的裸 return、递归函数里的 return。三路逐字节一致。
+const RETURN_STATEMENTS: &str = r#"fn mid(x: Integer) -> Integer {
+    if x > 0 {
+        return 1
+    }
+    print("mid")
+    return 2
+}
+
+fn first-even(xs: List<Integer>) -> Integer {
+    for x in xs {
+        if x % 2 == 0 {
+            return x
+        }
+    }
+    -1
+}
+
+fn loop-out(n: Integer) -> Integer {
+    var i = n
+    while i > 0 {
+        if i == 3 {
+            return i * 10
+        }
+        i -= 1
+    }
+    0
+}
+
+fn sign(x: Integer) -> Integer {
+    if x > 0 {
+        return 1
+    } else {
+        return -1
+    }
+}
+
+fn stop() {
+    print("before")
+    return
+    print("after")
+}
+
+fn fact(n: Integer) -> Integer {
+    if n <= 1 {
+        return 1
+    }
+    return n * fact(n - 1)
+}
+
+type Kind = A | B
+
+fn pick(k: Kind) -> Integer {
+    switch k {
+        A => return 10
+        _ => 20
+    }
+}
+
+print(mid(5))
+print(mid(-5))
+print(first-even([1, 3, 4, 5]))
+print(first-even([1, 3, 5]))
+print(loop-out(5))
+print(loop-out(2))
+print(sign(5))
+print(sign(-5))
+stop()
+print("done")
+print(fact(5))
+print(pick(A))
+print(pick(B))
+"#;
+
+#[test]
+fn return_statement_runs_three_way() {
+    run_three_way("return-statements", RETURN_STATEMENTS);
+}
+
+/// 字符串 / 记录返回值，以及 comptime 块里 return 当块值（与解释器同口径）。
+const RETURN_VALUES: &str = r#"record Pair {
+    a: Integer
+    b: Integer
+}
+
+fn label(n: Integer) -> Text {
+    if n > 0 {
+        return "positive"
+    }
+    return "non-positive"
+}
+
+fn mk(x: Integer) -> Pair {
+    return Pair(a: x, b: x + 1)
+}
+
+fn swap(p: Pair) -> Pair {
+    if p.a > p.b {
+        return Pair(a: p.b, b: p.a)
+    }
+    p
+}
+
+let k = comptime {
+    return 7
+}
+
+print(label(1))
+print(label(0))
+let p = mk(3)
+print(p.a)
+print(p.b)
+let q = swap(Pair(a: 9, b: 2))
+print(q.a)
+print(q.b)
+print(k)
+"#;
+
+#[test]
+fn return_values_run_three_way() {
+    run_three_way("return-values", RETURN_VALUES);
+}
+
+/// 产物形状：C 是 return 语句，LLVM 是 ret 指令；void 函数是裸 return。
+/// IR 的合法性（每个基本块以终结指令收尾）由 run_three_way 里的 clang 编译验证。
+#[test]
+fn return_lowers_to_native_return_statements() {
+    // stop 显式标注 -> None：没有 `->` 的函数按 `const char*` / `i8*` 返回（既有规则）
+    let src = "fn f(x: Integer) -> Integer {\n    if x > 0 {\n        return 1\n    }\n    return 2\n}\nfn stop() -> None {\n    return\n}\nmain() { print(f(1)); stop() }\n";
+    let c = henosis::cbackend::compile(src).expect("C 代码生成失败");
+    assert!(c.contains("return 1;"), "C 没有生成 return 1;：\n{c}");
+    assert!(c.contains("return 2;"), "C 没有生成 return 2;：\n{c}");
+    assert!(c.contains("    return;"), "C 没有生成裸 return;：\n{c}");
+    let ll = henosis::llvm::compile(src).expect("LLVM 代码生成失败");
+    assert!(ll.contains("ret i64 1"), "LLVM 没有生成 ret i64 1：\n{ll}");
+    assert!(ll.contains("ret i64 2"), "LLVM 没有生成 ret i64 2：\n{ll}");
+    assert!(ll.contains("ret void"), "LLVM 没有生成 ret void：\n{ll}");
+}
+
