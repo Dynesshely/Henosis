@@ -10,6 +10,11 @@ pub const LEVELS: [&str; 4] = ["debug", "info", "warn", "error"];
 
 static LEVEL: AtomicU8 = AtomicU8::new(1); // 默认 info
 
+/// 级别是**进程级全局量**：改级别的单元测试与「读级别再判断」的单元测试必须串行，
+/// 否则后者可能在两次调用之间被并发测试抬高阈值（实测偶发 `false` 断言失败）。
+#[cfg(test)]
+pub(crate) static TEST_LEVEL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn level_index(name: &str) -> Option<u8> {
     LEVELS.iter().position(|l| *l == name).map(|i| i as u8)
 }
@@ -94,6 +99,9 @@ mod tests {
 
     #[test]
     fn set_level_validates() {
+        let _guard = TEST_LEVEL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert!(set_level("warn").is_ok());
         assert_eq!(current_level(), "warn");
         assert!(set_level("nope").is_err());

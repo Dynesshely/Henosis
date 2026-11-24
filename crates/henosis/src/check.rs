@@ -733,6 +733,26 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
+    /// 模式位置的 `.name` 只能匹配 Text：确定不是文本才报，拿不准就放行。
+    #[test]
+    fn dot_name_pattern_requires_text_subject() {
+        let errors = errors_of(
+            "fn f(n: Integer) -> Text {\n    switch n {\n        .get => \"g\"\n        _ => \"x\"\n    }\n}\n",
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].message.contains("文本常量"), "{errors:?}");
+        // Text 主语正常
+        let text = errors_of(
+            "fn f(m: Text) -> Text {\n    switch m {\n        .get => \"g\"\n        _ => \"x\"\n    }\n}\n",
+        );
+        assert!(text.is_empty(), "{text:?}");
+        // 选项集别名（Log.level）本身是文本，不报
+        let option_set = errors_of(
+            "fn f(l: Log.level) -> Text {\n    switch l {\n        .debug => \"d\"\n        _ => \"x\"\n    }\n}\n",
+        );
+        assert!(option_set.is_empty(), "{option_set:?}");
+    }
+
     #[test]
     fn unknown_receiver_type_is_skipped() {
         let errors = errors_of("let s = \"x\"\nlet n = s.length\n");
@@ -2013,10 +2033,65 @@ fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
         }
         // 实参标注 vs 传入值
         NodeKind::Call => check_call_types(node, env, errors),
+        // 模式位置的 `.name` 是文本常量：被匹配值必须是 Text（见 0004）
+        NodeKind::Switch | NodeKind::SwitchExpr => check_switch_pattern_types(node, env, errors),
         _ => {}
     }
     for child in &node.children {
         walk_typing(child, env, errors);
+    }
+}
+
+/// 模式位置的 `.name` 一律是**常量模式**，值就是去点的文本。
+///
+/// 只报「确定错了」：被匹配值的类型能推出来、且不是 Text 时，该分支永远不可能匹配。
+/// 推不出来一律放行——与 0024 的「宁可漏报」同一口径。
+fn check_switch_pattern_types(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
+    let Some(subject) = node.children.first() else {
+        return;
+    };
+    let subject_ty = infer_vty(subject, env);
+    // 只对「确定不是文本」的类型报错：`Named`（可能是 `Log.level` 这类选项集别名）、
+    // `Text?`、`Result` 与推不出来的类型一律放行，避免把没建模的类型误判成错误。
+    let definitely_not_text = matches!(
+        subject_ty,
+        Vty::Int
+            | Vty::Num
+            | Vty::Bool
+            | Vty::NoneTy
+            | Vty::List(_)
+            | Vty::Map(_, _)
+            | Vty::MapEntry(_, _)
+    );
+    if !definitely_not_text {
+        return;
+    }
+    let Some(body) = node.children.iter().find(|c| c.kind == NodeKind::Block) else {
+        return;
+    };
+    fn find_dot(node: &Node) -> Option<&Node> {
+        if node.kind == NodeKind::DotName {
+            return Some(node);
+        }
+        node.children.iter().find_map(find_dot)
+    }
+    for arm in &body.children {
+        if arm.kind != NodeKind::Binary || arm.children.len() < 2 {
+            continue;
+        }
+        let Some(pattern) = arm.children.first() else {
+            continue;
+        };
+        if let Some(dot) = find_dot(pattern) {
+            errors.push(CheckError {
+                start: dot.start,
+                message: format!(
+                    "模式 .{} 是文本常量，只能匹配 Text；这里的被匹配值是 {}",
+                    dot.text.clone().unwrap_or_default(),
+                    subject_ty.describe()
+                ),
+            });
+        }
     }
 }
 

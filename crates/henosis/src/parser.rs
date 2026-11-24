@@ -128,6 +128,7 @@ pub fn parse(src: &str) -> ParseResult {
         depth_exceeded: false,
         defer_when: false,
         allow_then: false,
+        no_newline_chain: false,
     };
     let root = parser.parse_module();
     let mut diags = std::mem::take(&mut parser.diags);
@@ -197,6 +198,12 @@ struct Parser<'a> {
     /// 否则 `primes[count] = i then count += 1` 会变成 `primes[count] = (i then count += 1)`。
     /// 括号内、下标内、调用实参、声明右侧为 true（见 0028「二·补」）。
     allow_then: bool,
+    /// switch 分支的**模式**与单表达式体：后缀链不得跨换行续接。
+    ///
+    /// 没有这道闸门，`.get => "get"` 下一行的 `.post => …` 会被当成上一行末尾的
+    /// 成员链：分支 1 的模式变成 `.get.post`、体变成 `"get".post`，
+    /// 分支 2 的模式退化成**空模式**（= 万能匹配），后面的分支全部静默错配。
+    no_newline_chain: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -1519,9 +1526,13 @@ impl<'a> Parser<'a> {
                 break;
             }
 
-            // 一个分支可以有多个逗号分隔的模式
+            // 一个分支可以有多个逗号分隔的模式。
+            // 模式是单行语法：期间禁止后缀链跨换行续接（否则下一行 `.post => …`
+            // 会被吞进上一行，见 no_newline_chain 的说明）。
             let pat_start = self.pos;
             let mut patterns = Vec::new();
+            let saved_no_chain = self.no_newline_chain;
+            self.no_newline_chain = true;
             loop {
                 match self.parse_pattern() {
                     Some(p) => patterns.push(p),
@@ -1536,11 +1547,15 @@ impl<'a> Parser<'a> {
                 self.pos = save;
                 break;
             }
+            self.no_newline_chain = saved_no_chain;
             if patterns.is_empty() {
                 // 回退：直接扫到 =>
                 while !self.at_eof() && !self.at_punct("=>") && self.kind() != TokenKind::Newline {
                     self.pos += 1;
                 }
+            } else {
+                // 多模式可以分行写：箭头允许落在下一行（后缀链不跨行，箭头本身可以）。
+                self.skip_newlines();
             }
             if !self.at_punct("=>") {
                 self.diag("switch 分支缺少 =>");
@@ -1553,7 +1568,12 @@ impl<'a> Parser<'a> {
             let body_node = if self.at_punct("{") {
                 self.parse_block()
             } else {
-                match self.try_parse_expr() {
+                // 表达式体同样是单行语法：不能把下一行的 `.name` 续成成员链。
+                let saved_no_chain = self.no_newline_chain;
+                self.no_newline_chain = true;
+                let parsed = self.try_parse_expr();
+                self.no_newline_chain = saved_no_chain;
+                match parsed {
                     Some(e) => e,
                     None => {
                         self.consume_expression_until_line_end();
@@ -1888,6 +1908,11 @@ impl<'a> Parser<'a> {
             }
             let save = self.pos;
             self.skip_newlines();
+            if self.no_newline_chain && self.pos != save {
+                // switch 分支的模式 / 表达式体是单行语法：换行就是分支边界。
+                self.pos = save;
+                break;
+            }
             if self.at_punct("?") {
                 let start = node.start;
                 self.pos += 1;
@@ -2450,6 +2475,42 @@ mod tests {
             node.children.iter().find_map(first_arm)
         }
         assert!(first_arm(&r.root).is_some());
+    }
+
+    /// 回归：switch 分支是单行语法，行尾的 `.name` 不能被上一行吞成成员链。
+    /// 被吞掉时后一个分支的模式退化成空模式（万能匹配），整组分支静默错配。
+    #[test]
+    fn switch_arm_does_not_continue_member_chain_across_lines() {
+        let src = r#"fn f(m) {
+    switch m {
+        .get => "get"
+        .post => "post"
+        _ => "other"
+    }
+}
+"#;
+        let r = parse(src);
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        fn find_switch(node: &Node) -> Option<&Node> {
+            if node.kind == NodeKind::Switch {
+                return Some(node);
+            }
+            node.children.iter().find_map(find_switch)
+        }
+        let switch = find_switch(&r.root).expect("未找到 switch");
+        let body = switch
+            .children
+            .iter()
+            .find(|c| c.kind == NodeKind::Block)
+            .expect("switch 缺少分支块");
+        assert_eq!(body.children.len(), 3, "分支被续行吞掉了");
+        assert_eq!(body.children[0].children[0].children.len(), 1);
+        assert_eq!(body.children[0].children[0].children[0].kind, NodeKind::DotName);
+        assert_eq!(body.children[0].children[1].kind, NodeKind::Literal);
+        assert_eq!(
+            body.children[1].children[0].children[0].text.as_deref(),
+            Some("post")
+        );
     }
 
     #[test]
