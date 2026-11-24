@@ -52,8 +52,18 @@ pub struct Llvm<'a> {
     str_lists: HashSet<String>,
     /// 变量名 → 是字符串键映射
     maps: HashSet<String>,
-    /// 变量名 → 是 MapEntry 列表（%hi_entries，见 map.md）
+    /// 变量名 → Map 的 V（LLVM 值类型）；键固定 i8*（见 map.md 的键限制）
+    map_values: HashMap<String, String>,
+    /// 变量名 → MapEntry 列表（%hi_entries，见 map.md）
     entry_lists: HashSet<String>,
+    /// 变量名 → MapEntry 列表的 V
+    entry_values: HashMap<String, String>,
+    /// 函数名 → 返回的 Map 的 V
+    fn_map_values: HashMap<String, String>,
+    /// 值打印器：V → 生成的函数名（每个 V 一份）
+    val_printers: HashMap<String, String>,
+    /// 已生成的值打印器定义
+    val_printer_defs: Vec<String>,
     /// 变量名 → 是共享单元（%hi_cell*）
     cells: HashSet<String>,
     /// 变量名 → 是 DateTime 值（%hi_datetime）
@@ -149,7 +159,12 @@ pub fn compile(src: &str) -> Result<String, String> {
         lists: HashSet::new(),
         str_lists: HashSet::new(),
         maps: HashSet::new(),
+        map_values: HashMap::new(),
         entry_lists: HashSet::new(),
+        entry_values: HashMap::new(),
+        fn_map_values: HashMap::new(),
+        val_printers: HashMap::new(),
+        val_printer_defs: Vec::new(),
         cells: HashSet::new(),
         datetime_vars: HashSet::new(),
         duration_vars: HashSet::new(),
@@ -255,7 +270,7 @@ impl<'a> Llvm<'a> {
                 "MapEntry".to_string(),
                 vec![
                     ("key".to_string(), "i8*".to_string()),
-                    ("value".to_string(), "i64".to_string()),
+                    ("value".to_string(), "%hi_val".to_string()),
                 ],
             );
         }
@@ -373,7 +388,14 @@ impl<'a> Llvm<'a> {
                     if let Some(record) = Self::return_type_node_of(item)
                         .and_then(|annotation| self.record_element_of_annotation(annotation))
                     {
-                        self.fn_rlist_returns.insert(target, record);
+                        self.fn_rlist_returns.insert(target.clone(), record);
+                    }
+                }
+                if ret == "%hi_map" {
+                    if let Some(value) = Self::return_type_node_of(item)
+                        .and_then(|annotation| self.map_value_of_annotation(annotation))
+                    {
+                        self.fn_map_values.insert(target, value);
                     }
                 }
             }
@@ -496,9 +518,12 @@ impl<'a> Llvm<'a> {
         out.push_str("%hi_ilist = type { i64, i64* }\n");
         out.push_str("%hi_slist = type { i64, i8** }\n");
         out.push_str("%hi_rlist = type { i64, i8** }\n");
-        out.push_str("%hi_map = type { i64, i8**, i64* }\n");
+        // Map 的值槽（见 docs/stdlib/core/map.md）：标签 + 三个载荷字段，
+        // 与运行时 C 里的 hi_val 逐字段一致（i64 / i64 / double / i8*）。
+        out.push_str("%hi_val = type { i64, i64, double, i8* }\n");
+        out.push_str("%hi_map = type { i64, i8**, %hi_val* }\n");
         // List<MapEntry<K, V>>（entries() 的产物）：与 hi_map 同形状，语义是列表
-        out.push_str("%hi_entries = type { i64, i8**, i64* }\n");
+        out.push_str("%hi_entries = type { i64, i8**, %hi_val* }\n");
         out.push_str("%hi_opt_str = type { i32, i8* }\n");
         out.push_str("%hi_str_result = type { i32, i8*, i8* }\n");
         out.push_str("%hi_slist_result = type { i32, %hi_slist, i8* }\n");
@@ -518,13 +543,29 @@ impl<'a> Llvm<'a> {
         out.push_str("declare i64 @hi_cell_after(%hi_cell*, i64)\n");
         out.push_str("declare i64 @hi_cell_before(%hi_cell*, i64)\n");
         out.push_str("declare i64 @hi_cell_jump(%hi_cell*, i64)\n");
-        out.push_str("declare void @hi_print_map_fields(i64, i8**, i64*)\n");
-        out.push_str("declare void @hi_print_entries_fields(i64, i8**, i64*)\n");
-        out.push_str("declare void @hi_map_from_entries_ptr(i64, i8**, i64*, i64*, i8***, i64**)\n");
+        out.push_str("declare void @hi_print_map_fields(i64, i8**, %hi_val*, void (i8*)*)\n");
+        out.push_str("declare void @hi_print_entries_fields(i64, i8**, %hi_val*, void (i8*)*)\n");
+        out.push_str("declare void @hi_map_from_entries_ptr(i64, i8**, %hi_val*, i64*, i8***, %hi_val**)\n");
+        // 值槽的搬运与拆箱：标量入参 + 指针出参，不按值传结构体（见 0019）
+        out.push_str("declare %hi_val* @hi_vals(i64)\n");
+        out.push_str("declare i64 @hi_val_int_of(%hi_val*)\n");
+        out.push_str("declare i64 @hi_val_bool_of(%hi_val*)\n");
+        out.push_str("declare double @hi_val_float_of(%hi_val*)\n");
+        out.push_str("declare i8* @hi_val_text_of(%hi_val*)\n");
+        out.push_str("declare i8* @hi_val_obj_of(%hi_val*)\n");
+        out.push_str("declare void @hi_print_val_any(%hi_val*)\n");
+        out.push_str("declare i64 @hi_map_has(i64, i8**, i8*)\n");
+        out.push_str("declare void @hi_map_set_ptr(i64, i8**, %hi_val*, i8*, %hi_val*, i64*, i8***, %hi_val**)\n");
+        out.push_str("declare void @hi_map_remove_ptr(i64, i8**, %hi_val*, i8*, i64*, i8***, %hi_val**)\n");
+        out.push_str("declare %hi_val* @hi_map_map_values(i64, %hi_val*, void (%hi_val*, %hi_val*)*)\n");
+        out.push_str("declare void @hi_map_values_ints(i64, %hi_val*, i64**)\n");
+        out.push_str("declare void @hi_map_values_texts(i64, %hi_val*, i8***)\n");
+        out.push_str("declare void @hi_map_values_objs(i64, %hi_val*, i8***)\n");
+        out.push_str("declare i8* @hi_record_box(i64, i8*)\n");
         out.push_str("declare i64 @hi_time_unix_millis(i64)\n");
         out.push_str("declare i32 @hi_log_enabled(i8*)\n");
         out.push_str("declare i8** @hi_map_keys_ptr(i64, i8**)\n");
-        out.push_str("declare i64 @hi_map_try_get_ptr(i64, i8**, i64*, i8*, i64*)\n");
+        out.push_str("declare i64 @hi_map_try_get_ptr(i64, i8**, %hi_val*, i8*, %hi_val*)\n");
         out.push_str("declare void @hi_print_slist_fields(i64, i8**)\n");
         out.push_str("declare i8** @hi_str_split_ptr(i64, i8*, i8*, i64*)\n");
         out.push_str("declare i8** @hi_slist_sorted(i64, i8**)\n");
@@ -548,6 +589,13 @@ impl<'a> Llvm<'a> {
             let fields = &self.records[name];
             let types: Vec<String> = fields.iter().map(|(_, t)| t.clone()).collect();
             let _ = writeln!(out, "%{name} = type {{ {} }}", types.join(", "));
+        }
+        // 记录值槽缺失时的零值（拆箱用 select 挑选，避免解引用 null）
+        for name in &record_names {
+            let _ = writeln!(
+                out,
+                "@.hi_zero_{name} = private constant %{name} zeroinitializer"
+            );
         }
         for (index, name) in self.variants.iter().enumerate() {
             let _ = writeln!(out, "@{name} = private constant i64 {index}");
@@ -712,6 +760,10 @@ impl<'a> Llvm<'a> {
         out.push('\n');
         for def in std::mem::take(&mut self.lambda_defs) {
             out.push_str(&def);
+        }
+        for def in std::mem::take(&mut self.val_printer_defs) {
+            out.push_str(&def);
+            out.push('\n');
         }
         out.push_str(&methods_text);
         out.push_str(&functions);
@@ -1407,25 +1459,22 @@ impl<'a> Llvm<'a> {
                     "{values_ptr} = getelementptr %hi_entries, %hi_entries* {holder}, i32 0, i32 2"
                 ));
                 let values = self.fresh();
-                self.line(format!("{values} = load i64*, i64** {values_ptr}"));
-                let out_len = self.fresh();
-                self.line(format!("{out_len} = alloca i64"));
+                self.line(format!("{values} = load %hi_val*, %hi_val** {values_ptr}"));
+                let out_len = self.entry_alloca("i64");
                 self.line(format!("store i64 0, i64* {out_len}"));
-                let out_keys = self.fresh();
-                self.line(format!("{out_keys} = alloca i8**"));
+                let out_keys = self.entry_alloca("i8**");
                 self.line(format!("store i8** null, i8*** {out_keys}"));
-                let out_values = self.fresh();
-                self.line(format!("{out_values} = alloca i64*"));
-                self.line(format!("store i64* null, i64** {out_values}"));
+                let out_values = self.entry_alloca("%hi_val*");
+                self.line(format!("store %hi_val* null, %hi_val** {out_values}"));
                 self.line(format!(
-                    "call void @hi_map_from_entries_ptr(i64 {len_value}, i8** {keys}, i64* {values}, i64* {out_len}, i8*** {out_keys}, i64** {out_values})"
+                    "call void @hi_map_from_entries_ptr(i64 {len_value}, i8** {keys}, %hi_val* {values}, i64* {out_len}, i8*** {out_keys}, %hi_val** {out_values})"
                 ));
                 let n = self.fresh();
                 self.line(format!("{n} = load i64, i64* {out_len}"));
                 let k = self.fresh();
                 self.line(format!("{k} = load i8**, i8*** {out_keys}"));
                 let v = self.fresh();
-                self.line(format!("{v} = load i64*, i64** {out_values}"));
+                self.line(format!("{v} = load %hi_val*, %hi_val** {out_values}"));
                 let with_len = self.fresh();
                 self.line(format!("{with_len} = insertvalue %hi_map undef, i64 {n}, 0"));
                 let with_keys = self.fresh();
@@ -2507,6 +2556,11 @@ impl<'a> Llvm<'a> {
                     "i64".to_string()
                 }
             }
+            // 列表字面量在 LLVM 里恒为 %hi_ilist（emit_expr 的 List 分支就是这么建的）：
+            // 不声明的话 `[1, 2, 3].take(2)` 这类「字面量直接调方法」会落到类方法分派、
+            // 报「无法确定  的类」（接收者没有名字）。
+            // 例外：`[MapEntry(...), ...]` 是 %hi_entries，必须让下面的专用分支先认出来。
+            NodeKind::List if !Self::is_mapentry_list(node) => "%hi_ilist".to_string(),
             NodeKind::Name => {
                 let name = node.text.clone().unwrap_or_default();
                 if let Some(record) = self.record_vars.get(&name) {
@@ -2586,7 +2640,16 @@ impl<'a> Llvm<'a> {
                         .map(|left| self.expr_type_of(left))
                         .unwrap_or_else(|| "i64".to_string())
                 } else {
-                    "i64".to_string()
+                    // 算术：任一侧是 double 就按浮点（与 emit_binary 的实际产物一致）
+                    let float = node
+                        .children
+                        .iter()
+                        .any(|child| self.expr_type_of(child) == "double");
+                    if float {
+                        "double".to_string()
+                    } else {
+                        "i64".to_string()
+                    }
                 }
             }
             NodeKind::Call => {
@@ -2688,6 +2751,32 @@ impl<'a> Llvm<'a> {
                     .first()
                     .map(|r| self.expr_type_of(r))
                     .unwrap_or_else(|| "i64".to_string());
+                // Map 的成员：返回值一半由 V 的静态类型决定（见 map.md）
+                if receiver_ty == "%hi_map" {
+                    let receiver = callee.children.first();
+                    let value_ty = receiver.and_then(|receiver| self.map_value_llvm(receiver));
+                    match method.as_str() {
+                        "get" => {
+                            if let Some(value_ty) = value_ty.clone() {
+                                return value_ty;
+                            }
+                        }
+                        "has" | "contains" | "isEmpty" => return "i32".to_string(),
+                        "set" | "remove" | "mapValues" => return "%hi_map".to_string(),
+                        "values" => {
+                            return match value_ty.as_deref() {
+                                Some("i8*") => "%hi_slist",
+                                Some("i64") => "%hi_ilist",
+                                Some(other) if self.records.contains_key(other.trim_start_matches('%')) => {
+                                    "%hi_rlist"
+                                }
+                                _ => "%hi_ilist",
+                            }
+                            .to_string()
+                        }
+                        _ => {}
+                    }
+                }
                 match (receiver_ty.as_str(), method.as_str()) {
                     ("i64", "abs" | "sign" | "gcd" | "lcm" | "pow" | "clamp") => {
                         "i64".to_string()
@@ -2704,7 +2793,24 @@ impl<'a> Llvm<'a> {
                     ("%hi_ilist", "iter" | "take" | "drop") => "%hi_ilist".to_string(),
                     ("%hi_ilist", "to") => "%hi_ilist".to_string(),
                     (_, "repeat") => "%hi_ilist".to_string(),
-                    (_, "to") => "%hi_ilist".to_string(),
+                    (_, "to") => {
+                        // to(.list) 收在列表；to(.upper/.lower) 是字符串变换
+                        let label = node
+                            .children
+                            .iter()
+                            .skip(1)
+                            .filter(|c| c.kind == NodeKind::Param)
+                            .filter_map(|p| p.children.first())
+                            .filter_map(|e| e.text.clone())
+                            .next()
+                            .unwrap_or_default();
+                        let label = label.trim_start_matches('.').to_string();
+                        if label == "list" {
+                            "%hi_ilist".to_string()
+                        } else {
+                            "i8*".to_string()
+                        }
+                    }
                     ("%hi_map", "keys") => "%hi_slist".to_string(),
                     ("%hi_map", "entries") => "%hi_entries".to_string(),
                     ("%hi_entries", "length") => "i64".to_string(),
@@ -2798,8 +2904,20 @@ impl<'a> Llvm<'a> {
                     }
                     .to_string();
                 }
-                if let Some(record) = base_ty.strip_suffix('*') {
-                    if let Some(fields) = self.records.get(record) {
+                // 记录字段：接收者可能是 %User（值）或 %User*（指针），两种都要认
+                let record_name = base_ty.trim_start_matches('%').trim_end_matches('*');
+                if !record_name.is_empty() {
+                    if record_name == "MapEntry" && field == "value" {
+                        if let Some(value_ty) = node
+                            .children
+                            .first()
+                            .and_then(|inner| inner.text.clone())
+                            .and_then(|name| self.entry_values.get(&name).cloned())
+                        {
+                            return value_ty;
+                        }
+                    }
+                    if let Some(fields) = self.records.get(record_name) {
                         if let Some((_, ty)) = fields.iter().find(|(f, _)| f == field) {
                             return ty.clone();
                         }
@@ -2807,6 +2925,12 @@ impl<'a> Llvm<'a> {
                 }
                 "i64".to_string()
             }
+            // 表达式层 `then`：结果类型取**左侧**（值取左，见 0028「二·补」）
+            NodeKind::Then => node
+                .children
+                .first()
+                .map(|left| self.expr_type_of(left))
+                .unwrap_or_else(|| "i64".to_string()),
             // switch 表达式：结果类型取首个分支的尾表达式；尾是 Ok/Err 绑定时按 Result 定
             NodeKind::SwitchExpr => {
                 let subject = node.children.first();
@@ -2857,6 +2981,16 @@ impl<'a> Llvm<'a> {
     }
 
     fn emit_lambda(&mut self, node: &Node) -> Result<String, String> {
+        self.emit_lambda_typed(node, None, None)
+    }
+
+    /// lambda 的形参类型 / 返回类型可以由调用点指定（mapValues 需要）。
+    fn emit_lambda_typed(
+        &mut self,
+        node: &Node,
+        expected_params: Option<&[String]>,
+        expected_ret: Option<&str>,
+    ) -> Result<String, String> {
         let params: Vec<&Node> = node
             .children
             .iter()
@@ -2888,33 +3022,38 @@ impl<'a> Llvm<'a> {
         }
 
         let name = format!("hi_lam_{}", self.lambda_defs.len());
-        let param_types: Vec<String> = params
-            .iter()
-            .map(|p| {
-                let annotated = p
-                    .children
-                    .iter()
-                    .any(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
-                if annotated {
-                    llvm_type_of(
-                        &p.children
-                            .iter()
-                            .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
-                            .and_then(|c| c.text.clone())
-                            .unwrap_or_else(|| "Integer".to_string()),
-                    )
-                    .to_string()
-                } else {
-                    "i64".to_string()
-                }
-            })
-            .collect();
+        let param_types: Vec<String> = match expected_params {
+            Some(expected) => expected.to_vec(),
+            None => params
+                .iter()
+                .map(|p| {
+                    let annotated = p
+                        .children
+                        .iter()
+                        .any(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
+                    if annotated {
+                        llvm_type_of(
+                            &p.children
+                                .iter()
+                                .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
+                                .and_then(|c| c.text.clone())
+                                .unwrap_or_else(|| "Integer".to_string()),
+                        )
+                        .to_string()
+                    } else {
+                        "i64".to_string()
+                    }
+                })
+                .collect(),
+        };
         let annotated_ret = node
             .children
             .iter()
             .rev()
             .any(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
-        let ret = if annotated_ret {
+        let ret = if let Some(expected) = expected_ret {
+            expected.to_string()
+        } else if annotated_ret {
             self.return_ty(node)
         } else {
             "i64".to_string()
@@ -2924,6 +3063,7 @@ impl<'a> Llvm<'a> {
         let saved_slots = std::mem::take(&mut self.slots);
         let saved_strs = std::mem::take(&mut self.str_vars);
         let saved_floats = std::mem::take(&mut self.float_vars);
+        let saved_records = std::mem::take(&mut self.record_vars);
         let saved_ret = std::mem::replace(&mut self.ret_ty, ret.clone());
         let saved_indent = self.indent;
         let saved_entry = std::mem::take(&mut self.entry_allocas);
@@ -2939,6 +3079,14 @@ impl<'a> Llvm<'a> {
         head.push_str("entry:\n");
         for (p, ty) in params.iter().zip(param_types.iter()) {
             let param = p.text.clone().unwrap_or_default();
+            // 记录形参按指针传入（与函数形参同一口径），栈槽就是实参寄存器
+            if let Some(record) = ty.strip_prefix('%').and_then(|r| r.strip_suffix('*')) {
+                if self.records.contains_key(record) {
+                    self.slots.insert(param.clone(), format!("%{param}.arg"));
+                    self.record_vars.insert(param, record.to_string());
+                    continue;
+                }
+            }
             let slot = format!("%{param}.slot");
             let _ = writeln!(head, "  {slot} = alloca {ty}");
             let _ = writeln!(head, "  store {ty} %{param}.arg, {ty}* {slot}");
@@ -2959,6 +3107,7 @@ impl<'a> Llvm<'a> {
         self.slots = saved_slots;
         self.str_vars = saved_strs;
         self.float_vars = saved_floats;
+        self.record_vars = saved_records;
         self.ret_ty = saved_ret;
         self.indent = saved_indent;
         self.entry_allocas = saved_entry;
@@ -3241,6 +3390,611 @@ impl<'a> Llvm<'a> {
         }
     }
 
+    // ---- Map 的值槽（见 docs/stdlib/core/map.md）----
+
+    /// `Map<K, V>` 注解里的 V（LLVM 值类型）。
+    fn map_value_of_annotation(&self, annotation: &Node) -> Option<String> {
+        if annotation.kind == NodeKind::TypeNullable {
+            return annotation
+                .children
+                .first()
+                .and_then(|inner| self.map_value_of_annotation(inner));
+        }
+        if annotation.text.as_deref() != Some("Map") {
+            return None;
+        }
+        let value = annotation.children.get(1)?;
+        // Json 在 IR 里是 %hi_json*（llvm_type_of 会把未知名字退化成 i8*）
+        if value.text.as_deref() == Some("Json") {
+            return Some("%hi_json*".to_string());
+        }
+        Some(self.llvm_value_type_of_annotation(value))
+    }
+
+    /// `List<MapEntry<K, V>>` 注解里的 V。
+    fn entry_value_of_annotation(&self, annotation: &Node) -> Option<String> {
+        if annotation.kind == NodeKind::TypeNullable {
+            return annotation
+                .children
+                .first()
+                .and_then(|inner| self.entry_value_of_annotation(inner));
+        }
+        if annotation.text.as_deref() != Some("List") {
+            return None;
+        }
+        let element = annotation.children.first()?;
+        if element.text.as_deref() != Some("MapEntry") {
+            return None;
+        }
+        Some(self.llvm_value_type_of_annotation(element.children.get(1)?))
+    }
+
+    fn member_method_name(callee: &Node) -> String {
+        crate::overload::canonical_fn_name(
+            callee
+                .text
+                .clone()
+                .unwrap_or_default()
+                .trim_start_matches("?.")
+                .trim_start_matches('.'),
+        )
+    }
+
+    /// 表达式是 Map 时它的 V（LLVM 值类型）。拿不到就 None。
+    fn map_value_llvm(&self, node: &Node) -> Option<String> {
+        match node.kind {
+            NodeKind::Name => self.map_values.get(node.text.as_deref()?).cloned(),
+            NodeKind::Map => {
+                let first = node.children.first()?;
+                let ty = self.expr_type_of(first.children.get(1)?);
+                for entry in &node.children {
+                    if self.expr_type_of(entry.children.get(1)?) != ty {
+                        return None;
+                    }
+                }
+                Some(ty)
+            }
+            NodeKind::Call => {
+                let callee = node.children.first()?;
+                if Self::member_method_name(callee) == "Map.from"
+                    || call_qualified(node).as_deref() == Some("Map.from")
+                {
+                    let entries = node
+                        .children
+                        .iter()
+                        .skip(1)
+                        .find(|c| c.kind == NodeKind::Param)
+                        .and_then(|p| p.children.first())?;
+                    return self.entry_value_llvm(entries);
+                }
+                if callee.kind != NodeKind::Member {
+                    return None;
+                }
+                if matches!(
+                    Self::member_method_name(callee).as_str(),
+                    "set" | "remove"
+                ) {
+                    return self.map_value_llvm(callee.children.first()?);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// 表达式是 MapEntry 列表时它的 V。
+    fn entry_value_llvm(&self, node: &Node) -> Option<String> {
+        match node.kind {
+            NodeKind::Name => self.entry_values.get(node.text.as_deref()?).cloned(),
+            NodeKind::Call => {
+                let callee = node.children.first()?;
+                if Self::member_method_name(callee) != "entries" {
+                    return None;
+                }
+                self.map_value_llvm(callee.children.first()?)
+            }
+            NodeKind::List if Self::is_mapentry_list(node) => {
+                let first = node.children.first()?;
+                let params: Vec<&Node> = first
+                    .children
+                    .iter()
+                    .skip(1)
+                    .filter(|c| c.kind == NodeKind::Param)
+                    .collect();
+                let value = params
+                    .iter()
+                    .find(|p| p.text.as_deref() == Some("value"))
+                    .or_else(|| params.get(1))?;
+                Some(self.expr_type_of(value.children.first()?))
+            }
+            _ => None,
+        }
+    }
+
+    /// 同 map_value_llvm，但能处理 mapValues（需要把接收者的 V 当形参类型推断）。
+    fn map_value_llvm_typed(&mut self, node: &Node) -> Option<String> {
+        if node.kind == NodeKind::Call {
+            let callee = node.children.first()?;
+            if Self::member_method_name(callee) == "mapValues" {
+                let value_ty = self.map_value_llvm(callee.children.first()?)?;
+                let lambda = node
+                    .children
+                    .iter()
+                    .skip(1)
+                    .filter(|c| c.kind == NodeKind::Param)
+                    .filter_map(|p| p.children.first())
+                    .next()?;
+                return Some(self.lambda_return_typed(lambda, &[value_ty]));
+            }
+        }
+        self.map_value_llvm(node)
+    }
+
+    /// lambda 的返回类型：有标注用标注，没有就按尾表达式推断（形参类型已知）。
+    fn lambda_return_typed(&mut self, node: &Node, param_types: &[String]) -> String {
+        let annotated = node
+            .children
+            .iter()
+            .rev()
+            .any(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
+        if annotated {
+            return self.return_ty(node);
+        }
+        let saved_strs = std::mem::take(&mut self.str_vars);
+        let saved_floats = std::mem::take(&mut self.float_vars);
+        let saved_records = std::mem::take(&mut self.record_vars);
+        let params: Vec<String> = node
+            .children
+            .iter()
+            .filter(|c| c.kind == NodeKind::Param)
+            .filter_map(|p| p.text.clone())
+            .collect();
+        for (index, name) in params.iter().enumerate() {
+            let ty = param_types.get(index).cloned().unwrap_or_else(|| "i64".to_string());
+            match ty.as_str() {
+                "i8*" => {
+                    self.str_vars.insert(name.clone());
+                }
+                "double" => {
+                    self.float_vars.insert(name.clone());
+                }
+                other if other.starts_with('%') => {
+                    self.record_vars
+                        .insert(name.clone(), other.trim_start_matches('%').to_string());
+                }
+                // 整数是默认情形，不需要登记
+                _ => {}
+            }
+        }
+        let ret = match crate::eval::body_for(node) {
+            Some(body) => {
+                let tail = match body.kind {
+                    NodeKind::Block => body
+                        .children
+                        .last()
+                        .and_then(|stmt| stmt.children.first())
+                        .unwrap_or(body),
+                    _ => body,
+                };
+                // 恒等 lambda（v => v）：返回类型就是形参类型
+                if let Some(name) = tail.text.clone() {
+                    if let Some(index) =
+                        params.iter().position(|param| param == &name)
+                    {
+                        if let Some(ty) = param_types.get(index) {
+                            return ty.clone();
+                        }
+                    }
+                }
+                self.expr_type_of(tail)
+            }
+            None => "i64".to_string(),
+        };
+        self.str_vars = saved_strs;
+        self.float_vars = saved_floats;
+        self.record_vars = saved_records;
+        ret
+    }
+
+    /// 取 %hi_map 的第 index 个字段。
+    fn map_field(&mut self, holder: &str, index: usize, ty: &str) -> String {
+        let ptr = self.fresh();
+        self.line(format!(
+            "{ptr} = getelementptr %hi_map, %hi_map* {holder}, i32 0, i32 {index}"
+        ));
+        let out = self.fresh();
+        self.line(format!("{out} = load {ty}, {ty}* {ptr}"));
+        out
+    }
+
+    fn nth_arg(&mut self, node: &Node, index: usize) -> Result<(String, String), String> {
+        let expr = node
+            .children
+            .iter()
+            .skip(1)
+            .filter(|c| c.kind == NodeKind::Param)
+            .filter_map(|p| p.children.first())
+            .nth(index)
+            .ok_or_else(|| "缺少实参".to_string())?;
+        self.emit_expr(expr)
+    }
+
+    fn first_arg(&mut self, node: &Node) -> Result<(String, String), String> {
+        self.nth_arg(node, 0)
+    }
+
+    fn second_arg(&mut self, node: &Node) -> Result<(String, String), String> {
+        self.nth_arg(node, 1)
+    }
+
+    fn require_map_value(&self, value: Option<&str>, method: &str) -> Result<String, String> {
+        value.map(|value| value.to_string()).ok_or_else(|| {
+            format!(
+                "LLVM 后端无法确定映射的值类型（.{method} 需要 Map<Text, V> 的 V）：\
+                 请给变量写上 Map<Text, V> 标注"
+            )
+        })
+    }
+
+    /// 把 set / remove 的三个出参组装成 %hi_map。
+    fn build_map(
+        &mut self,
+        out_len: &str,
+        out_keys: &str,
+        out_values: &str,
+    ) -> Result<(String, String), String> {
+        let n = self.fresh();
+        self.line(format!("{n} = load i64, i64* {out_len}"));
+        let k = self.fresh();
+        self.line(format!("{k} = load i8**, i8*** {out_keys}"));
+        let v = self.fresh();
+        self.line(format!("{v} = load %hi_val*, %hi_val** {out_values}"));
+        let with_len = self.fresh();
+        self.line(format!("{with_len} = insertvalue %hi_map undef, i64 {n}, 0"));
+        let with_keys = self.fresh();
+        self.line(format!(
+            "{with_keys} = insertvalue %hi_map {with_len}, i8** {k}, 1"
+        ));
+        let complete = self.fresh();
+        self.line(format!(
+            "{complete} = insertvalue %hi_map {with_keys}, %hi_val* {v}, 2"
+        ));
+        Ok((complete, "%hi_map".to_string()))
+    }
+
+    /// values()：按 V 取一份快照。只有有对应列表类型的 V 才提供（见 map.md）。
+    fn emit_map_values(
+        &mut self,
+        value_ty: &str,
+        len_value: &str,
+        values: &str,
+    ) -> Result<(String, String), String> {
+        let (list_ty, elem_ty, runtime) = match value_ty {
+            "i64" => ("%hi_ilist", "i64*", "hi_map_values_ints"),
+            "i8*" => ("%hi_slist", "i8**", "hi_map_values_texts"),
+            other if self.records.contains_key(other.trim_start_matches('%')) => {
+                ("%hi_rlist", "i8**", "hi_map_values_objs")
+            }
+            other => {
+                return Err(format!(
+                    "LLVM 后端暂不支持 Map<Text, {other}>.values()：\
+                     Number / Boolean / Json 没有对应的列表类型（见 map.md「原生后端边界」）"
+                ))
+            }
+        };
+        let out_ptr = self.entry_alloca(elem_ty);
+        self.line(format!("store {elem_ty} null, {elem_ty}* {out_ptr}"));
+        self.line(format!(
+            "call void @{runtime}(i64 {len_value}, %hi_val* {values}, {elem_ty}* {out_ptr})"
+        ));
+        let items = self.fresh();
+        self.line(format!("{items} = load {elem_ty}, {elem_ty}* {out_ptr}"));
+        let with_len = self.fresh();
+        self.line(format!(
+            "{with_len} = insertvalue {list_ty} undef, i64 {len_value}, 0"
+        ));
+        let complete = self.fresh();
+        self.line(format!(
+            "{complete} = insertvalue {list_ty} {with_len}, {elem_ty} {items}, 1"
+        ));
+        Ok((complete, list_ty.to_string()))
+    }
+
+    /// lambda 是不是「把形参原样返回」（v => v）。
+    fn lambda_is_identity(node: &Node) -> bool {
+        let params: Vec<String> = node
+            .children
+            .iter()
+            .filter(|c| c.kind == NodeKind::Param)
+            .filter_map(|p| p.text.clone())
+            .collect();
+        let Some(body) = crate::eval::body_for(node) else {
+            return false;
+        };
+        let tail = match body.kind {
+            NodeKind::Block => body
+                .children
+                .last()
+                .and_then(|stmt| stmt.children.first())
+                .unwrap_or(body),
+            _ => body,
+        };
+        matches!(tail.kind, NodeKind::Name)
+            && tail.text.as_ref().is_some_and(|name| params.first() == Some(name))
+    }
+
+    /// mapValues 的桥接函数：%hi_val → 拆成 V → 调 lambda → 装成 V2 的槽。
+    fn emit_map_values_bridge(
+        &mut self,
+        node: &Node,
+        value_ty: &str,
+    ) -> Result<String, String> {
+        let name = format!("hi_lamv_{}", self.lambda_defs.len());
+        // 恒等（v => v）：直接搬运值槽
+        if Self::lambda_is_identity(node) {
+            let mut def = String::new();
+            def.push_str(&format!(
+                "define void @{name}(%hi_val* %out, %hi_val* %in) {{\nentry:\n"
+            ));
+            let value = self.fresh();
+            def.push_str(&format!("  {value} = load %hi_val, %hi_val* %in\n"));
+            def.push_str(&format!("  store %hi_val {value}, %hi_val* %out\n"));
+            def.push_str("  ret void\n}\n\n");
+            self.lambda_defs.push(def);
+            return Ok(name);
+        }
+        let new_ret = self.lambda_return_typed(node, &[value_ty.to_string()]);
+        let param_ty = if self.records.contains_key(value_ty.trim_start_matches('%')) {
+            format!("{value_ty}*")
+        } else {
+            value_ty.to_string()
+        };
+        let inner = self.emit_lambda_typed(node, Some(&[param_ty.clone()]), Some(&new_ret))?;
+        let name = format!("hi_lamv_{}", self.lambda_defs.len());
+        let in_ptr = "%in".to_string();
+
+        let saved = std::mem::take(&mut self.buf);
+        let saved_indent = self.indent;
+        let saved_allocas = std::mem::take(&mut self.entry_allocas);
+        self.indent = 1;
+        self.buf.clear();
+        let (unboxed, _) = self.load_slot(value_ty, &in_ptr)?;
+        // 记录形参在 lambda 里按指针接收（与函数形参同一口径）；其余按值
+        let argument = if self.records.contains_key(value_ty.trim_start_matches('%')) {
+            let slot = self.entry_alloca(value_ty);
+            self.line(format!("store {value_ty} {unboxed}, {value_ty}* {slot}"));
+            slot
+        } else {
+            unboxed
+        };
+        let called = self.fresh();
+        self.line(format!(
+            "{called} = call {new_ret} @{inner}({param_ty} {argument})"
+        ));
+        let boxed = self.box_value(&new_ret, &called)?;
+        self.line(format!("store %hi_val {boxed}, %hi_val* %out"));
+        self.line("ret void".to_string());
+        let body = std::mem::replace(&mut self.buf, saved);
+        let allocas = self.take_entry_allocas();
+        self.indent = saved_indent;
+        self.entry_allocas = saved_allocas;
+
+        let mut def = String::new();
+        // 出参 + 入参指针：Windows x64 上按值传 32 字节结构体的约定在
+        // C 与手写 IR 之间不一致（见 0019），所以桥接函数只用指针。
+        def.push_str(&format!(
+            "define void @{name}(%hi_val* %out, %hi_val* %in) {{\nentry:\n"
+        ));
+        def.push_str(&allocas);
+        def.push_str(&body);
+        def.push_str("}\n\n");
+        self.lambda_defs.push(def);
+        Ok(name)
+    }
+
+    /// 把值按 V 的静态类型装进 %hi_val（SSA 值）。
+    fn box_value(&mut self, ty: &str, value: &str) -> Result<String, String> {
+        let (kind, field_i, field_f, field_p) = match ty {
+            "i64" => ("1", value.to_string(), "0.0".to_string(), "null".to_string()),
+            "double" => ("2", "0".to_string(), value.to_string(), "null".to_string()),
+            "i32" => {
+                let widened = self.widen(value, "i32", "i64")?;
+                ("3", widened, "0.0".to_string(), "null".to_string())
+            }
+            "i8*" => ("4", "0".to_string(), "0.0".to_string(), value.to_string()),
+            "%hi_json*" => (
+                "6",
+                "0".to_string(),
+                "0.0".to_string(),
+                self.cast(value, "%hi_json*", "i8*")?,
+            ),
+            other if self.records.contains_key(other.trim_start_matches('%')) => {
+                let record = other.trim_start_matches('%').to_string();
+                let slot = self.entry_alloca(other);
+                self.line(format!("store {other} {value}, {other}* {slot}"));
+                let raw = self.cast(&slot, &format!("{other}*"), "i8*")?;
+                let size_ptr = self.fresh();
+                self.line(format!(
+                    "{size_ptr} = getelementptr %{record}, %{record}* null, i32 1"
+                ));
+                let size = self.fresh();
+                self.line(format!("{size} = ptrtoint %{record}* {size_ptr} to i64"));
+                let boxed = self.fresh();
+                self.line(format!("{boxed} = call i8* @hi_record_box(i64 {size}, i8* {raw})"));
+                ("5", "0".to_string(), "0.0".to_string(), boxed)
+            }
+            other => {
+                return Err(format!(
+                    "LLVM 后端暂不支持作为 Map 值的类型 {other}（只支持 Integer / Number / Boolean / Text / 记录 / Json）"
+                ))
+            }
+        };
+        let a = self.fresh();
+        self.line(format!("{a} = insertvalue %hi_val undef, i64 {kind}, 0"));
+        let b = self.fresh();
+        self.line(format!("{b} = insertvalue %hi_val {a}, i64 {field_i}, 1"));
+        let c = self.fresh();
+        self.line(format!("{c} = insertvalue %hi_val {b}, double {field_f}, 2"));
+        let d = self.fresh();
+        self.line(format!("{d} = insertvalue %hi_val {c}, i8* {field_p}, 3"));
+        Ok(d)
+    }
+
+    /// 装箱并落到一个 %hi_val 栈槽，返回槽指针（C 版 set / 数组元素写入用）。
+    fn box_value_ptr(&mut self, ty: &str, value: &str) -> Result<String, String> {
+        let boxed = self.box_value(ty, value)?;
+        let slot = self.entry_alloca("%hi_val");
+        self.line(format!("store %hi_val {boxed}, %hi_val* {slot}"));
+        Ok(slot)
+    }
+
+    /// 从一个 %hi_val 栈槽按 V 的静态类型拆箱，返回 (SSA 值, 类型)。
+    fn load_slot(&mut self, ty: &str, slot: &str) -> Result<(String, String), String> {
+        let value = self.fresh();
+        self.line(format!("{value} = load %hi_val, %hi_val* {slot}"));
+        match ty {
+            "i64" => {
+                let out = self.fresh();
+                self.line(format!("{out} = extractvalue %hi_val {value}, 1"));
+                Ok((out, "i64".to_string()))
+            }
+            "double" => {
+                let out = self.fresh();
+                self.line(format!("{out} = extractvalue %hi_val {value}, 2"));
+                Ok((out, "double".to_string()))
+            }
+            "i32" => {
+                let wide = self.fresh();
+                self.line(format!("{wide} = extractvalue %hi_val {value}, 1"));
+                let out = self.fresh();
+                self.line(format!("{out} = trunc i64 {wide} to i32"));
+                Ok((out, "i32".to_string()))
+            }
+            "i8*" => {
+                let out = self.fresh();
+                self.line(format!("{out} = extractvalue %hi_val {value}, 3"));
+                Ok((out, "i8*".to_string()))
+            }
+            "%hi_json*" => {
+                let raw = self.fresh();
+                self.line(format!("{raw} = extractvalue %hi_val {value}, 3"));
+                let out = self.cast(&raw, "i8*", "%hi_json*")?;
+                Ok((out, "%hi_json*".to_string()))
+            }
+            other if self.records.contains_key(other.trim_start_matches('%')) => {
+                let record = other.trim_start_matches('%').to_string();
+                let raw = self.fresh();
+                self.line(format!("{raw} = extractvalue %hi_val {value}, 3"));
+                // 缺失的槽（kind == 0）不能解引用：选择零值全局
+                let kind = self.fresh();
+                self.line(format!("{kind} = extractvalue %hi_val {value}, 0"));
+                let has = self.fresh();
+                self.line(format!("{has} = icmp ne i64 {kind}, 0"));
+                let zero = self.fresh();
+                self.line(format!(
+                    "{zero} = getelementptr %{record}, %{record}* @.hi_zero_{record}, i32 0, i32 0"
+                ));
+                let zero_raw = self.cast(&zero, &format!("%{record}*"), "i8*")?;
+                let chosen = self.fresh();
+                self.line(format!("{chosen} = select i1 {has}, i8* {raw}, i8* {zero_raw}"));
+                let pointer = self.cast(&chosen, "i8*", &format!("%{record}*"))?;
+                let out = self.fresh();
+                self.line(format!("{out} = load %{record}, %{record}* {pointer}"));
+                Ok((out, format!("%{record}")))
+            }
+            other => Err(format!("LLVM 后端暂不支持拆箱类型 {other}")),
+        }
+    }
+
+    /// 位转换（LLVM 的 bitcast 只接受同宽指针 / 标量）。
+    fn cast(&mut self, value: &str, from: &str, to: &str) -> Result<String, String> {
+        let out = self.fresh();
+        if from == to {
+            return Ok(value.to_string());
+        }
+        if from.ends_with('*') && to.ends_with('*') {
+            self.line(format!("{out} = bitcast {from} {value} to {to}"));
+        } else if from == "i64" && to == "i32" {
+            self.line(format!("{out} = trunc i64 {value} to i32"));
+        } else if from == "i32" && to == "i64" {
+            self.line(format!("{out} = sext i32 {value} to i64"));
+        } else {
+            return Err(format!("LLVM 后端不支持 {from} → {to} 的转换"));
+        }
+        Ok(out)
+    }
+
+    /// V 的值打印器：`define void @f(%hi_val*)`，给 hi_print_map_fields 当回调。
+    fn val_printer(&mut self, ty: &str) -> Result<String, String> {
+        if let Some(name) = self.val_printers.get(ty) {
+            return Ok(name.clone());
+        }
+        let name = format!("hi_valprint_{}", self.val_printers.len());
+        let slot = "%v".to_string();
+        let saved = std::mem::take(&mut self.buf);
+        let saved_indent = self.indent;
+        self.indent = 1;
+        self.line(format!("define void @{name}(%hi_val* {slot}) {{"));
+        self.line("entry:".to_string());
+        self.print_slot_inner(ty, &slot)?;
+        self.line("ret void".to_string());
+        self.line("}".to_string());
+        let def = std::mem::replace(&mut self.buf, saved);
+        self.indent = saved_indent;
+        self.val_printer_defs.push(def);
+        self.val_printers.insert(ty.to_string(), name.clone());
+        Ok(name)
+    }
+
+    fn print_slot_inner(&mut self, ty: &str, slot: &str) -> Result<(), String> {
+        let value = self.fresh();
+        self.line(format!("{value} = load %hi_val, %hi_val* {slot}"));
+        match ty {
+            "i64" => {
+                let out = self.fresh();
+                self.line(format!("{out} = extractvalue %hi_val {value}, 1"));
+                self.line(format!("call void @hi_print_int(i64 {out})"));
+            }
+            "double" => {
+                let out = self.fresh();
+                self.line(format!("{out} = extractvalue %hi_val {value}, 2"));
+                self.line(format!("call void @hi_print_float(double {out})"));
+            }
+            "i32" => {
+                let wide = self.fresh();
+                self.line(format!("{wide} = extractvalue %hi_val {value}, 1"));
+                let out = self.fresh();
+                self.line(format!("{out} = trunc i64 {wide} to i32"));
+                self.line(format!("call void @hi_print_bool(i32 {out})"));
+            }
+            "i8*" => {
+                let out = self.fresh();
+                self.line(format!("{out} = extractvalue %hi_val {value}, 3"));
+                self.line(format!("call void @hi_print_str(i8* {out})"));
+            }
+            "%hi_json*" => {
+                let raw = self.fresh();
+                self.line(format!("{raw} = extractvalue %hi_val {value}, 3"));
+                let out = self.cast(&raw, "i8*", "%hi_json*")?;
+                self.line(format!("call void @hi_print_json_value(%hi_json* {out})"));
+            }
+            other if self.records.contains_key(other.trim_start_matches('%')) => {
+                let record = other.trim_start_matches('%').to_string();
+                let raw = self.fresh();
+                self.line(format!("{raw} = extractvalue %hi_val {value}, 3"));
+                let pointer = self.cast(&raw, "i8*", &format!("%{record}*"))?;
+                let fields = self.records.get(&record).cloned().unwrap_or_default();
+                self.print_record(&record, &pointer, &fields, true)?;
+            }
+            other => {
+                return Err(format!(
+                    "LLVM 后端暂不支持打印值为 {other} 的 Map（只支持 Integer / Number / Boolean / Text / 记录 / Json）"
+                ))
+            }
+        }
+        Ok(())
+    }
+
     /// List<Record> 形参：登记元素记录名，函数体里的 users[0].name 才解析得出来。
     fn register_rlist_params(&mut self, node: &Node) {
         for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
@@ -3252,6 +4006,28 @@ impl<'a> Llvm<'a> {
             {
                 let name = param.text.clone().unwrap_or_default();
                 self.record_lists.insert(name, record);
+            }
+        }
+        // Map / MapEntry 列表形参的 V（形参注解里带着 K / V）
+        for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
+            let name = param.text.clone().unwrap_or_default();
+            let ty = self.param_ty(param);
+            match ty.as_str() {
+                "%hi_map" => {
+                    if let Some(value) = Self::type_node_of(param)
+                        .and_then(|annotation| self.map_value_of_annotation(annotation))
+                    {
+                        self.map_values.insert(name, value);
+                    }
+                }
+                "%hi_entries" => {
+                    if let Some(value) = Self::type_node_of(param)
+                        .and_then(|annotation| self.entry_value_of_annotation(annotation))
+                    {
+                        self.entry_values.insert(name, value);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -3286,7 +4062,9 @@ impl<'a> Llvm<'a> {
         self.lists.clear();
         self.str_lists.clear();
         self.maps.clear();
+        self.map_values.clear();
         self.entry_lists.clear();
+        self.entry_values.clear();
         self.cells.clear();
         self.record_vars.clear();
         self.record_lists.clear();
@@ -3318,7 +4096,9 @@ impl<'a> Llvm<'a> {
         self.lists.remove(name);
         self.str_lists.remove(name);
         self.maps.remove(name);
+        self.map_values.remove(name);
         self.entry_lists.remove(name);
+        self.entry_values.remove(name);
         self.cells.remove(name);
         self.regex_vars.remove(name);
         self.json_vars.remove(name);
@@ -4013,11 +4793,18 @@ impl<'a> Llvm<'a> {
             return Ok(());
         }
         if ty == "%hi_entries" {
+            let value_ty = Self::type_node_of(node)
+                .and_then(|annotation| self.entry_value_of_annotation(annotation))
+                .or_else(|| self.entry_value_llvm(value_node))
+                .ok_or_else(|| {
+                    format!("LLVM 后端无法确定 {name} 的 MapEntry 值类型（List<MapEntry<K, V>>）")
+                })?;
             let slot = format!("%{name}.slot");
             self.line(format!("{slot} = alloca %hi_entries"));
             self.line(format!("store %hi_entries {value}, %hi_entries* {slot}"));
             self.slots.insert(name.clone(), slot);
-            self.entry_lists.insert(name);
+            self.entry_lists.insert(name.clone());
+            self.entry_values.insert(name, value_ty);
             return Ok(());
         }
         if ty == "%hi_rlist" {
@@ -4073,11 +4860,21 @@ impl<'a> Llvm<'a> {
             return Ok(());
         }
         if ty == "%hi_map" {
+            let value_ty = Self::type_node_of(node)
+                .and_then(|annotation| self.map_value_of_annotation(annotation))
+                .or_else(|| self.map_value_llvm_typed(value_node))
+                .ok_or_else(|| {
+                    format!(
+                        "LLVM 后端无法确定 {name} 的值类型：请写成 Map<Text, V> 标注，\
+                         或用类型可推断的字面量 / m.entries() 初始化"
+                    )
+                })?;
             let slot = format!("%{name}.slot");
             self.line(format!("{slot} = alloca %hi_map"));
             self.line(format!("store %hi_map {value}, %hi_map* {slot}"));
             self.slots.insert(name.clone(), slot);
-            self.maps.insert(name);
+            self.maps.insert(name.clone());
+            self.map_values.insert(name, value_ty);
             return Ok(());
         }
         if ty == "%hi_slist" {
@@ -4823,7 +5620,7 @@ impl<'a> Llvm<'a> {
                 "{values_ptr} = getelementptr %hi_entries, %hi_entries* {holder}, i32 0, i32 2"
             ));
             let values = self.fresh();
-            self.line(format!("{values} = load i64*, i64** {values_ptr}"));
+            self.line(format!("{values} = load %hi_val*, %hi_val** {values_ptr}"));
 
             let index_slot = self.fresh();
             self.line(format!("{index_slot} = alloca i64"));
@@ -4856,23 +5653,27 @@ impl<'a> Llvm<'a> {
             self.line(format!("{key} = load i8*, i8** {key_ptr}"));
             let value_ptr = self.fresh();
             self.line(format!(
-                "{value_ptr} = getelementptr i64, i64* {values}, i64 {index}"
+                "{value_ptr} = getelementptr %hi_val, %hi_val* {values}, i64 {index}"
             ));
             let value = self.fresh();
-            self.line(format!("{value} = load i64, i64* {value_ptr}"));
+            self.line(format!("{value} = load %hi_val, %hi_val* {value_ptr}"));
             let with_key = self.fresh();
             self.line(format!(
                 "{with_key} = insertvalue %MapEntry undef, i8* {key}, 0"
             ));
             let complete = self.fresh();
             self.line(format!(
-                "{complete} = insertvalue %MapEntry {with_key}, i64 {value}, 1"
+                "{complete} = insertvalue %MapEntry {with_key}, %hi_val {value}, 1"
             ));
             let entry_slot = self.fresh();
             self.line(format!("{entry_slot} = alloca %MapEntry"));
             self.line(format!("store %MapEntry {complete}, %MapEntry* {entry_slot}"));
             self.slots.insert(entry.clone(), entry_slot);
-            self.record_vars.insert(entry, "MapEntry".to_string());
+            self.record_vars.insert(entry.clone(), "MapEntry".to_string());
+            // 循环变量的 V 决定 entry.value 的拆箱方式
+            if let Some(value_ty) = self.entry_value_llvm(iterable) {
+                self.entry_values.insert(entry, value_ty);
+            }
 
             self.emit_stmt(body)?;
             let reloaded = self.fresh();
@@ -5083,6 +5884,34 @@ impl<'a> Llvm<'a> {
             }
             NodeKind::Unary => self.emit_unary(node),
             NodeKind::Binary => self.emit_binary(node),
+            // 表达式层 `then`（见 0028「二·补」）：
+            //   A then B  ≡  { let __t = A; B; __t }
+            // 值取**左侧**：左侧结果先落进 entry alloca（循环里也不会长栈），
+            // 执行右侧（丢弃其值），最后 load 左值返回。
+            NodeKind::Then => {
+                let left = node
+                    .children
+                    .first()
+                    .ok_or_else(|| "then 缺少左操作数".to_string())?;
+                let right = node
+                    .children
+                    .get(1)
+                    .ok_or_else(|| "then 缺少右操作数".to_string())?;
+                let (left_value, left_ty) = self.emit_expr(left)?;
+                // 左侧是 Unit（print 之类）时没有可留住的值，整条表达式退化成语句序列
+                if left_ty == "void" {
+                    let _ = self.emit_expr(right)?;
+                    return Ok((String::new(), "void".to_string()));
+                }
+                let slot = self.entry_alloca(&left_ty);
+                self.line(format!(
+                    "store {left_ty} {left_value}, {left_ty}* {slot}"
+                ));
+                let _ = self.emit_expr(right)?;
+                let out = self.fresh();
+                self.line(format!("{out} = load {left_ty}, {left_ty}* {slot}"));
+                Ok((out, left_ty))
+            }
             NodeKind::SwitchExpr => self.emit_switch_expr(node),
             NodeKind::Call => self.emit_call(node),
             NodeKind::Index => {
@@ -5190,6 +6019,7 @@ impl<'a> Llvm<'a> {
             NodeKind::Map => {
                 let mut keys: Vec<String> = Vec::new();
                 let mut values: Vec<String> = Vec::new();
+                let mut value_types: Vec<String> = Vec::new();
                 for entry in &node.children {
                     if entry.kind != NodeKind::Binary || entry.children.len() < 2 {
                         continue;
@@ -5211,12 +6041,8 @@ impl<'a> Llvm<'a> {
                     let (name, _) = self.string_constant(&raw);
                     keys.push(name);
                     let (value, ty) = self.emit_expr(&entry.children[1])?;
-                    let widened = if ty != "i64" {
-                        self.widen(&value, &ty, "i64")?
-                    } else {
-                        value
-                    };
-                    values.push(widened);
+                    values.push(value);
+                    value_types.push(ty);
                 }
                 let count = keys.len();
                 let key_arr = format!("@.mkey.{}", self.arrays.len());
@@ -5224,19 +6050,21 @@ impl<'a> Llvm<'a> {
                     key_arr.clone(),
                     keys.iter().map(|k| format!("i8* {k}")).collect(),
                 ));
-                let val_arr = format!("@.mval.{}", self.arrays.len());
-                self.arrays.push((
-                    val_arr.clone(),
-                    values.clone(),
-                ));
                 let key_ptr = self.fresh();
                 self.line(format!(
                     "{key_ptr} = getelementptr inbounds [{count} x i8*], [{count} x i8*]* {key_arr}, i64 0, i64 0"
                 ));
+                // 值槽数组放堆上（hi_vals）：字面量可能出现在循环里，栈数组会互相踩
                 let val_ptr = self.fresh();
-                self.line(format!(
-                    "{val_ptr} = getelementptr inbounds [{count} x i64], [{count} x i64]* {val_arr}, i64 0, i64 0"
-                ));
+                self.line(format!("{val_ptr} = call %hi_val* @hi_vals(i64 {count})"));
+                for (index, (value, value_ty)) in values.iter().zip(value_types.iter()).enumerate() {
+                    let slot = self.fresh();
+                    self.line(format!(
+                        "{slot} = getelementptr %hi_val, %hi_val* {val_ptr}, i64 {index}"
+                    ));
+                    let boxed = self.box_value(value_ty, value)?;
+                    self.line(format!("store %hi_val {boxed}, %hi_val* {slot}"));
+                }
                 let with_len = self.fresh();
                 self.line(format!("{with_len} = insertvalue %hi_map undef, i64 {count}, 0"));
                 let with_keys = self.fresh();
@@ -5245,16 +6073,17 @@ impl<'a> Llvm<'a> {
                 ));
                 let complete = self.fresh();
                 self.line(format!(
-                    "{complete} = insertvalue %hi_map {with_keys}, i64* {val_ptr}, 2"
+                    "{complete} = insertvalue %hi_map {with_keys}, %hi_val* {val_ptr}, 2"
                 ));
                 return Ok((complete, "%hi_map".to_string()));
             }
             NodeKind::List if Self::is_mapentry_list(node) => {
                 let mut keys = Vec::new();
-                let mut values = Vec::new();
+                let mut values: Vec<(String, String)> = Vec::new();
                 for child in &node.children {
                     let mut key = "null".to_string();
                     let mut value = "0".to_string();
+                    let mut value_ty = "i64".to_string();
                     for param in child
                         .children
                         .iter()
@@ -5288,14 +6117,15 @@ impl<'a> Llvm<'a> {
                                 key = name;
                             }
                             Some("value") => {
-                                let (rendered, _ty) = self.emit_expr(expr)?;
+                                let (rendered, ty) = self.emit_expr(expr)?;
                                 value = rendered;
+                                value_ty = ty;
                             }
                             _ => {}
                         }
                     }
                     keys.push(key);
-                    values.push(value);
+                    values.push((value, value_ty));
                 }
                 let count = keys.len();
                 let key_arr = format!("@.ekey.{}", self.arrays.len());
@@ -5303,16 +6133,20 @@ impl<'a> Llvm<'a> {
                     key_arr.clone(),
                     keys.iter().map(|k| format!("i8* {k}")).collect(),
                 ));
-                let val_arr = format!("@.eval.{}", self.arrays.len());
-                self.arrays.push((val_arr.clone(), values));
                 let key_ptr = self.fresh();
                 self.line(format!(
                     "{key_ptr} = getelementptr inbounds [{count} x i8*], [{count} x i8*]* {key_arr}, i64 0, i64 0"
                 ));
                 let val_ptr = self.fresh();
-                self.line(format!(
-                    "{val_ptr} = getelementptr inbounds [{count} x i64], [{count} x i64]* {val_arr}, i64 0, i64 0"
-                ));
+                self.line(format!("{val_ptr} = call %hi_val* @hi_vals(i64 {count})"));
+                for (index, (value, value_ty)) in values.iter().enumerate() {
+                    let slot = self.fresh();
+                    self.line(format!(
+                        "{slot} = getelementptr %hi_val, %hi_val* {val_ptr}, i64 {index}"
+                    ));
+                    let boxed = self.box_value(value_ty, value)?;
+                    self.line(format!("store %hi_val {boxed}, %hi_val* {slot}"));
+                }
                 let with_len = self.fresh();
                 self.line(format!(
                     "{with_len} = insertvalue %hi_entries undef, i64 {count}, 0"
@@ -5323,7 +6157,7 @@ impl<'a> Llvm<'a> {
                 ));
                 let complete = self.fresh();
                 self.line(format!(
-                    "{complete} = insertvalue %hi_entries {with_keys}, i64* {val_ptr}, 2"
+                    "{complete} = insertvalue %hi_entries {with_keys}, %hi_val* {val_ptr}, 2"
                 ));
                 return Ok((complete, "%hi_entries".to_string()));
             }
@@ -5720,8 +6554,11 @@ impl<'a> Llvm<'a> {
             }
         }
         // 记录字段：接收者可以是记录变量，也可以是记录列表元素（users[0]）
-        let record = if let Some(name) = inner.text.clone() {
-            self.record_vars.get(&name).cloned()
+        let record = if inner.kind == NodeKind::Name {
+            inner
+                .text
+                .clone()
+                .and_then(|name| self.record_vars.get(&name).cloned())
         } else {
             None
         }
@@ -5732,6 +6569,16 @@ impl<'a> Llvm<'a> {
                     .first()
                     .and_then(|c| c.text.clone())
                     .and_then(|base| self.record_lists.get(&base).cloned())
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            // entry.value.name：成员链上的接收者本身是记录（值是 %User，指针是 %User*）
+            let ty = self.expr_type_of(inner);
+            let name = ty.trim_start_matches('%').trim_end_matches('*').to_string();
+            if !name.is_empty() && self.records.contains_key(&name) {
+                Some(name)
             } else {
                 None
             }
@@ -5753,14 +6600,31 @@ impl<'a> Llvm<'a> {
                 .cloned()
                 .ok_or_else(|| format!("LLVM 后端未知变量 {base}"))?
         } else {
-            let (value, _) = self.emit_expr(inner)?;
-            value
+            let (value, value_ty) = self.emit_expr(inner)?;
+            // 按值给出的记录要先落到栈槽，才能取字段地址
+            if value_ty == format!("%{record}") {
+                let slot = self.entry_alloca(&value_ty);
+                self.line(format!("store {value_ty} {value}, {value_ty}* {slot}"));
+                slot
+            } else {
+                value
+            }
         };
         let pointer = self.fresh();
         self.line(format!(
             "{pointer} = getelementptr %{record}, %{record}* {base_ptr}, i32 0, i32 {index}"
         ));
         let ty = fields[index].1.clone();
+        if ty == "%hi_val" {
+            // MapEntry.value 是值槽：按 V 的静态类型拆箱（见 map.md）
+            if let Some(value_ty) = inner
+                .text
+                .clone()
+                .and_then(|name| self.entry_values.get(&name).cloned())
+            {
+                return self.load_slot(&value_ty, &pointer);
+            }
+        }
         let value = self.fresh();
         self.line(format!("{value} = load {ty}, {ty}* {pointer}"));
         Ok((value, ty))
@@ -5883,7 +6747,7 @@ impl<'a> Llvm<'a> {
         if text == "false" {
             return Ok(("0".to_string(), "i32".to_string()));
         }
-        let cleaned = text.replace('_', "");
+        let cleaned = crate::lexer::clean_number_literal(&text);
         if cleaned.contains('.') || cleaned.contains('e') || cleaned.contains('E') {
             return Ok((cleaned, "double".to_string()));
         }
@@ -5941,61 +6805,41 @@ impl<'a> Llvm<'a> {
                         if method == "get" {
                             if let Some(receiver) = callee.children.first() {
                                 if self.expr_type_of(receiver) == "%hi_map" {
+                                    let value_ty = self.require_map_value(
+                                        self.map_value_llvm(receiver).as_deref(),
+                                        "get",
+                                    )?;
                                     let (map_value, _) = self.emit_expr(receiver)?;
-                                    let holder = self.fresh();
-                                    self.line(format!("{holder} = alloca %hi_map"));
+                                    let holder = self.entry_alloca("%hi_map");
                                     self.line(format!(
                                         "store %hi_map {map_value}, %hi_map* {holder}"
                                     ));
-                                    let len_ptr = self.fresh();
+                                    let len_value = self.map_field(&holder, 0, "i64");
+                                    let keys = self.map_field(&holder, 1, "i8**");
+                                    let values = self.map_field(&holder, 2, "%hi_val*");
+                                    let (key_value, _) = self.first_arg(left_node)?;
+                                    let slot = self.entry_alloca("%hi_val");
                                     self.line(format!(
-                                        "{len_ptr} = getelementptr %hi_map, %hi_map* {holder}, i32 0, i32 0"
+                                        "store %hi_val zeroinitializer, %hi_val* {slot}"
                                     ));
-                                    let len_value = self.fresh();
-                                    self.line(format!("{len_value} = load i64, i64* {len_ptr}"));
-                                    let keys_ptr = self.fresh();
-                                    self.line(format!(
-                                        "{keys_ptr} = getelementptr %hi_map, %hi_map* {holder}, i32 0, i32 1"
-                                    ));
-                                    let keys = self.fresh();
-                                    self.line(format!("{keys} = load i8**, i8*** {keys_ptr}"));
-                                    let values_ptr = self.fresh();
-                                    self.line(format!(
-                                        "{values_ptr} = getelementptr %hi_map, %hi_map* {holder}, i32 0, i32 2"
-                                    ));
-                                    let values = self.fresh();
-                                    self.line(format!("{values} = load i64*, i64** {values_ptr}"));
-                                    let key = left_node
-                                        .children
-                                        .iter()
-                                        .skip(1)
-                                        .filter(|c| c.kind == NodeKind::Param)
-                                        .filter_map(|p| p.children.first())
-                                        .next()
-                                        .ok_or_else(|| "get 需要键".to_string())?;
-                                    let (key_value, _) = self.emit_expr(key)?;
-                                    let slot = self.fresh();
-                                    self.line(format!("{slot} = alloca i64"));
-                                    self.line(format!("store i64 0, i64* {slot}"));
                                     let found = self.fresh();
                                     self.line(format!(
-                                        "{found} = call i64 @hi_map_try_get_ptr(i64 {len_value}, i8** {keys}, i64* {values}, i8* {key_value}, i64* {slot})"
+                                        "{found} = call i64 @hi_map_try_get_ptr(i64 {len_value}, i8** {keys}, %hi_val* {values}, i8* {key_value}, %hi_val* {slot})"
                                     ));
+                                    let (loaded, loaded_ty) = self.load_slot(&value_ty, &slot)?;
                                     let (fallback, fallback_ty) = self.emit_expr(right_node)?;
-                                    let fallback = if fallback_ty != "i64" {
-                                        self.widen(&fallback, &fallback_ty, "i64")?
+                                    let fallback = if fallback_ty != loaded_ty {
+                                        self.widen(&fallback, &fallback_ty, &loaded_ty)?
                                     } else {
                                         fallback
                                     };
-                                    let loaded = self.fresh();
-                                    self.line(format!("{loaded} = load i64, i64* {slot}"));
                                     let hit = self.fresh();
                                     self.line(format!("{hit} = icmp ne i64 {found}, 0"));
                                     let result = self.fresh();
                                     self.line(format!(
-                                        "{result} = select i1 {hit}, i64 {loaded}, i64 {fallback}"
+                                        "{result} = select i1 {hit}, {loaded_ty} {loaded}, {loaded_ty} {fallback}"
                                     ));
-                                    return Ok((result, "i64".to_string()));
+                                    return Ok((result, loaded_ty));
                                 }
                             }
                         }
@@ -6671,36 +7515,30 @@ impl<'a> Llvm<'a> {
                 }
             }
         }
-        // Map 方法：keys / get（见 0023）
+        // Map 的方法：keys / values / get / has / set / remove / entries / mapValues
         if callee.kind == NodeKind::Member {
-            let method = crate::overload::canonical_fn_name(
-                callee
-                    .text
-                    .clone()
-                    .unwrap_or_default()
-                    .trim_start_matches("?.")
-                    .trim_start_matches('.'),
-            );
-            if matches!(method.as_str(), "keys" | "get" | "entries") {
-                if let Some(receiver) = callee.children.first() {
-                    if self.expr_type_of(receiver) == "%hi_map" {
-                        let (map_value, _) = self.emit_expr(receiver)?;
-                        let holder = self.fresh();
-                        self.line(format!("{holder} = alloca %hi_map"));
-                        self.line(format!("store %hi_map {map_value}, %hi_map* {holder}"));
-                        let len_ptr = self.fresh();
-                        self.line(format!(
-                            "{len_ptr} = getelementptr %hi_map, %hi_map* {holder}, i32 0, i32 0"
-                        ));
-                        let len_value = self.fresh();
-                        self.line(format!("{len_value} = load i64, i64* {len_ptr}"));
-                        let keys_ptr = self.fresh();
-                        self.line(format!(
-                            "{keys_ptr} = getelementptr %hi_map, %hi_map* {holder}, i32 0, i32 1"
-                        ));
-                        let keys = self.fresh();
-                        self.line(format!("{keys} = load i8**, i8*** {keys_ptr}"));
-                        if method == "keys" {
+            let method = Self::member_method_name(callee);
+            if let Some(receiver) = callee.children.first() {
+                if self.expr_type_of(receiver) == "%hi_map"
+                    && matches!(
+                        method.as_str(),
+                        "keys" | "values" | "get" | "has" | "contains" | "isEmpty" | "entries"
+                            | "set" | "remove" | "mapValues"
+                    )
+                {
+                    let (map_value, _) = self.emit_expr(receiver)?;
+                    let holder = self.entry_alloca("%hi_map");
+                    self.line(format!("store %hi_map {map_value}, %hi_map* {holder}"));
+                    let len_value = self.map_field(&holder, 0, "i64");
+                    let keys = self.map_field(&holder, 1, "i8**");
+                    let values = self.map_field(&holder, 2, "%hi_val*");
+                    match method.as_str() {
+                        "isEmpty" => {
+                            let empty = self.fresh();
+                            self.line(format!("{empty} = icmp eq i64 {len_value}, 0"));
+                            return Ok((empty, "i32".to_string()));
+                        }
+                        "keys" => {
                             let copied = self.fresh();
                             self.line(format!(
                                 "{copied} = call i8** @hi_map_keys_ptr(i64 {len_value}, i8** {keys})"
@@ -6715,14 +7553,7 @@ impl<'a> Llvm<'a> {
                             ));
                             return Ok((complete, "%hi_slist".to_string()));
                         }
-                        let values_ptr = self.fresh();
-                        self.line(format!(
-                            "{values_ptr} = getelementptr %hi_map, %hi_map* {holder}, i32 0, i32 2"
-                        ));
-                        let values = self.fresh();
-                        self.line(format!("{values} = load i64*, i64** {values_ptr}"));
-                        // entries()：唯一出口，产出 %hi_entries（见 map.md）
-                        if method == "entries" {
+                        "entries" => {
                             let with_len = self.fresh();
                             self.line(format!(
                                 "{with_len} = insertvalue %hi_entries undef, i64 {len_value}, 0"
@@ -6733,32 +7564,107 @@ impl<'a> Llvm<'a> {
                             ));
                             let complete = self.fresh();
                             self.line(format!(
-                                "{complete} = insertvalue %hi_entries {with_keys}, i64* {values}, 2"
+                                "{complete} = insertvalue %hi_entries {with_keys}, %hi_val* {values}, 2"
                             ));
                             return Ok((complete, "%hi_entries".to_string()));
                         }
-                        let key = node
-                            .children
-                            .iter()
-                            .skip(1)
-                            .filter(|c| c.kind == NodeKind::Param)
-                            .filter_map(|p| p.children.first())
-                            .next()
-                            .ok_or_else(|| "get 需要键".to_string())?;
-                        let (key_value, _) = self.emit_expr(key)?;
-                        // ?? 的默认值由 emit_binary 处理；这里先按缺失返回 0
-                        let out = self.fresh();
-                        let found = self.fresh();
-                        self.line(format!("{out} = alloca i64"));
-                        self.line(format!("store i64 0, i64* {out}"));
-                        self.line(format!(
-                            "{found} = call i64 @hi_map_try_get_ptr(i64 {len_value}, i8** {keys}, i64* {values}, i8* {key_value}, i64* {out})"
-                        ));
-                        let value = self.fresh();
-                        self.line(format!("{value} = load i64, i64* {out}"));
-                        let _ = found;
-                        return Ok((value, "i64".to_string()));
+                        "has" | "contains" => {
+                            let key = self.first_arg(node)?.0;
+                            let found = self.fresh();
+                            self.line(format!(
+                                "{found} = call i64 @hi_map_has(i64 {len_value}, i8** {keys}, i8* {key})"
+                            ));
+                            let verdict = self.fresh();
+                            self.line(format!("{verdict} = icmp ne i64 {found}, 0"));
+                            let wide = self.fresh();
+                            self.line(format!("{wide} = zext i1 {verdict} to i32"));
+                            return Ok((wide, "i32".to_string()));
+                        }
+                        "values" => {
+                            let value_ty = self.require_map_value(
+                                self.map_value_llvm(receiver).as_deref(),
+                                "values",
+                            )?;
+                            return self.emit_map_values(&value_ty, &len_value, &values);
+                        }
+                        "set" => {
+                            let value_ty = self.require_map_value(
+                                self.map_value_llvm(receiver).as_deref(),
+                                "set",
+                            )?;
+                            let key = self.first_arg(node)?.0;
+                            let (raw, _) = self.second_arg(node)?;
+                            let boxed = self.box_value_ptr(&value_ty, &raw)?;
+                            let out_len = self.entry_alloca("i64");
+                            self.line(format!("store i64 0, i64* {out_len}"));
+                            let out_keys = self.entry_alloca("i8**");
+                            self.line(format!("store i8** null, i8*** {out_keys}"));
+                            let out_values = self.entry_alloca("%hi_val*");
+                            self.line(format!("store %hi_val* null, %hi_val** {out_values}"));
+                            self.line(format!(
+                                "call void @hi_map_set_ptr(i64 {len_value}, i8** {keys}, %hi_val* {values}, i8* {key}, %hi_val* {boxed}, i64* {out_len}, i8*** {out_keys}, %hi_val** {out_values})"
+                            ));
+                            return self.build_map(&out_len, &out_keys, &out_values);
+                        }
+                        "remove" => {
+                            let key = self.first_arg(node)?.0;
+                            let out_len = self.entry_alloca("i64");
+                            self.line(format!("store i64 0, i64* {out_len}"));
+                            let out_keys = self.entry_alloca("i8**");
+                            self.line(format!("store i8** null, i8*** {out_keys}"));
+                            let out_values = self.entry_alloca("%hi_val*");
+                            self.line(format!("store %hi_val* null, %hi_val** {out_values}"));
+                            self.line(format!(
+                                "call void @hi_map_remove_ptr(i64 {len_value}, i8** {keys}, %hi_val* {values}, i8* {key}, i64* {out_len}, i8*** {out_keys}, %hi_val** {out_values})"
+                            ));
+                            return self.build_map(&out_len, &out_keys, &out_values);
+                        }
+                        "mapValues" => {
+                            let value_ty = self.require_map_value(
+                                self.map_value_llvm(receiver).as_deref(),
+                                "mapValues",
+                            )?;
+                            let lambda = node
+                                .children
+                                .iter()
+                                .skip(1)
+                                .filter(|c| c.kind == NodeKind::Param)
+                                .filter_map(|p| p.children.first())
+                                .next()
+                                .ok_or_else(|| "mapValues 需要一个函数实参".to_string())?;
+                            let bridge = self.emit_map_values_bridge(lambda, &value_ty)?;
+                            let out_values = self.fresh();
+                            self.line(format!(
+                                "{out_values} = call %hi_val* @hi_map_map_values(i64 {len_value}, %hi_val* {values}, void (%hi_val*, %hi_val*)* @{bridge})"
+                            ));
+                            let with_len = self.fresh();
+                            self.line(format!(
+                                "{with_len} = insertvalue %hi_map undef, i64 {len_value}, 0"
+                            ));
+                            let with_keys = self.fresh();
+                            self.line(format!(
+                                "{with_keys} = insertvalue %hi_map {with_len}, i8** {keys}, 1"
+                            ));
+                            let complete = self.fresh();
+                            self.line(format!(
+                                "{complete} = insertvalue %hi_map {with_keys}, %hi_val* {out_values}, 2"
+                            ));
+                            return Ok((complete, "%hi_map".to_string()));
+                        }
+                        _ => {}
                     }
+                    // get：缺失时由 ?? 兜底，这里按缺失给出 V 的零值
+                    let value_ty = self.require_map_value(
+                        self.map_value_llvm(receiver).as_deref(),
+                        "get",
+                    )?;
+                    let key = self.first_arg(node)?.0;
+                    let slot = self.entry_alloca("%hi_val");
+                    self.line(format!("store %hi_val zeroinitializer, %hi_val* {slot}"));
+                    self.line(format!(
+                        "call i64 @hi_map_try_get_ptr(i64 {len_value}, i8** {keys}, %hi_val* {values}, i8* {key}, %hi_val* {slot})"
+                    ));
+                    return self.load_slot(&value_ty, &slot);
                 }
             }
         }
@@ -7828,14 +8734,18 @@ impl<'a> Llvm<'a> {
                 return Ok(("0".to_string(), "void".to_string()));
             }
             let mut args: Vec<(String, String)> = Vec::new();
+            // 打印分派还要知道实参节点：Map 的打印器取决于 V 的静态类型
+            let mut arg_nodes: Vec<Option<&Node>> = Vec::new();
             for param in node.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
                 if let Some(value) = param.children.first() {
                     if interpolated_body(value).is_none() {
                         args.push(self.emit_expr(value)?);
+                        arg_nodes.push(Some(value));
                     }
                 }
             }
-            for (value, ty) in &args {
+            for (arg_index, (value, ty)) in args.iter().enumerate() {
+                let value_node = arg_nodes.get(arg_index).copied().flatten();
                 if ty == "%hi_datetime" {
                     let slot = self.fresh();
                     self.line(format!("{slot} = alloca %hi_datetime"));
@@ -8141,29 +9051,21 @@ impl<'a> Llvm<'a> {
                     continue;
                 }
                 if ty == "%hi_map" {
-                    let slot = self.fresh();
-                    self.line(format!("{slot} = alloca %hi_map"));
+                    let slot = self.entry_alloca("%hi_map");
                     self.line(format!("store %hi_map {value}, %hi_map* {slot}"));
-                    let len_ptr = self.fresh();
+                    let len_value = self.map_field(&slot, 0, "i64");
+                    let keys = self.map_field(&slot, 1, "i8**");
+                    let values = self.map_field(&slot, 2, "%hi_val*");
+                    // V 的打印器（记录值只有生成代码能给）；拿不到类型就不传回调
+                    let printer = match value_node.and_then(|node| self.map_value_llvm_typed(node)) {
+                        Some(value_ty) => match self.val_printer(&value_ty) {
+                            Ok(name) => format!("void (i8*)* @{name}"),
+                            Err(error) => return Err(error),
+                        },
+                        None => "void (i8*)* null".to_string(),
+                    };
                     self.line(format!(
-                        "{len_ptr} = getelementptr %hi_map, %hi_map* {slot}, i32 0, i32 0"
-                    ));
-                    let len_value = self.fresh();
-                    self.line(format!("{len_value} = load i64, i64* {len_ptr}"));
-                    let keys_ptr = self.fresh();
-                    self.line(format!(
-                        "{keys_ptr} = getelementptr %hi_map, %hi_map* {slot}, i32 0, i32 1"
-                    ));
-                    let keys = self.fresh();
-                    self.line(format!("{keys} = load i8**, i8*** {keys_ptr}"));
-                    let values_ptr = self.fresh();
-                    self.line(format!(
-                        "{values_ptr} = getelementptr %hi_map, %hi_map* {slot}, i32 0, i32 2"
-                    ));
-                    let values = self.fresh();
-                    self.line(format!("{values} = load i64*, i64** {values_ptr}"));
-                    self.line(format!(
-                        "call void @hi_print_map_fields(i64 {len_value}, i8** {keys}, i64* {values})"
+                        "call void @hi_print_map_fields(i64 {len_value}, i8** {keys}, %hi_val* {values}, {printer})"
                     ));
                     continue;
                 }
@@ -8210,29 +9112,20 @@ impl<'a> Llvm<'a> {
                     continue;
                 }
                 if ty == "%hi_entries" {
-                    let slot = self.fresh();
-                    self.line(format!("{slot} = alloca %hi_entries"));
+                    let slot = self.entry_alloca("%hi_entries");
                     self.line(format!("store %hi_entries {value}, %hi_entries* {slot}"));
-                    let len_ptr = self.fresh();
+                    let len_value = self.map_field(&slot, 0, "i64");
+                    let keys = self.map_field(&slot, 1, "i8**");
+                    let values = self.map_field(&slot, 2, "%hi_val*");
+                    let printer = match value_node.and_then(|node| self.entry_value_llvm(node)) {
+                        Some(value_ty) => match self.val_printer(&value_ty) {
+                            Ok(name) => format!("void (i8*)* @{name}"),
+                            Err(error) => return Err(error),
+                        },
+                        None => "void (i8*)* null".to_string(),
+                    };
                     self.line(format!(
-                        "{len_ptr} = getelementptr %hi_entries, %hi_entries* {slot}, i32 0, i32 0"
-                    ));
-                    let len_value = self.fresh();
-                    self.line(format!("{len_value} = load i64, i64* {len_ptr}"));
-                    let keys_ptr = self.fresh();
-                    self.line(format!(
-                        "{keys_ptr} = getelementptr %hi_entries, %hi_entries* {slot}, i32 0, i32 1"
-                    ));
-                    let keys = self.fresh();
-                    self.line(format!("{keys} = load i8**, i8*** {keys_ptr}"));
-                    let values_ptr = self.fresh();
-                    self.line(format!(
-                        "{values_ptr} = getelementptr %hi_entries, %hi_entries* {slot}, i32 0, i32 2"
-                    ));
-                    let values = self.fresh();
-                    self.line(format!("{values} = load i64*, i64** {values_ptr}"));
-                    self.line(format!(
-                        "call void @hi_print_entries_fields(i64 {len_value}, i8** {keys}, i64* {values})"
+                        "call void @hi_print_entries_fields(i64 {len_value}, i8** {keys}, %hi_val* {values}, {printer})"
                     ));
                     continue;
                 }
@@ -8797,8 +9690,10 @@ print(Time.Constants.Iso8601)
             "let m = { \"a\": 1 }\nlet es = m.entries()\nprint(es)\nlet back = Map.from(es)\nprint(back)\n",
         )
         .unwrap();
-        assert!(ir.contains("%hi_entries = type { i64, i8**, i64* }"), "{ir}");
+        // 布局本身不是契约：只钉语义点（entries 是「键数组 + 值槽数组」的两段式）
+        assert!(ir.contains("%hi_val = type { i64, i64, double, i8* }"), "{ir}");
         assert!(ir.contains("alloca %hi_entries"), "{ir}");
+        assert!(ir.contains("getelementptr %hi_entries"), "{ir}");
         assert!(ir.contains("@hi_print_entries_fields("), "{ir}");
         assert!(ir.contains("@hi_map_from_entries_ptr("), "{ir}");
     }
@@ -8821,4 +9716,65 @@ print(Time.Constants.Iso8601)
         assert!(!ir.contains("@hi_message"), "{ir}");
     }
 }
+
+/// Map 的值槽：值可以是任意标量 / 记录（见 docs/stdlib/core/map.md）。
+#[cfg(test)]
+mod map_value_tests {
+    use super::*;
+
+    #[test]
+    fn value_slot_type_is_declared_once() {
+        let ir = compile(r#"let m: Map<Text, Integer> = { "a": 1 }
+print(m)
+"#)
+        .unwrap();
+        assert!(ir.contains("%hi_val = type { i64, i64, double, i8* }"), "{ir}");
+        assert!(ir.contains("%hi_map = type { i64, i8**, %hi_val* }"), "{ir}");
+    }
+
+    #[test]
+    fn integer_values_are_boxed_into_the_slot() {
+        let ir = compile(r#"let m: Map<Text, Integer> = { "a": 1 }
+print(m)
+"#)
+        .unwrap();
+        assert!(ir.contains("call %hi_val* @hi_vals(i64 1)"), "{ir}");
+        assert!(ir.contains("insertvalue %hi_val undef, i64 1, 0"), "{ir}");
+        assert!(ir.contains("@hi_valprint_0"), "{ir}");
+    }
+
+    #[test]
+    fn record_values_are_boxed_and_printed_by_the_generated_printer() {
+        let ir = compile(r#"record User {
+  name: Text
+}
+let m: Map<Text, User> = { "u": User(name: "ada") }
+print(m)
+"#)
+        .unwrap();
+        assert!(ir.contains("@hi_record_box(i64"), "{ir}");
+        assert!(ir.contains("@.hi_zero_User = private constant %User zeroinitializer"), "{ir}");
+        assert!(ir.contains("void (%hi_val*, %hi_val*)*"), "{ir}");
+    }
+
+    #[test]
+    fn documented_methods_are_lowered() {
+        let ir = compile(r#"let m: Map<Text, Integer> = { "a": 1 }
+print(m.has(key: "a"))
+print(m.set(key: "b", value: 2))
+print(m.remove(key: "a"))
+print(m.values())
+print(m.mapValues(v => v + 1))
+"#)
+        .unwrap();
+        assert!(ir.contains("@hi_map_has("), "{ir}");
+        assert!(ir.contains("@hi_map_set_ptr("), "{ir}");
+        assert!(ir.contains("@hi_map_remove_ptr("), "{ir}");
+        assert!(ir.contains("@hi_map_values_ints("), "{ir}");
+        assert!(ir.contains("@hi_map_map_values("), "{ir}");
+        // mapValues 走指针桥接，不按值传 hi_val（Win64 ABI 会不一致）
+        assert!(ir.contains("define void @hi_lamv_"), "{ir}");
+    }
+}
+
 

@@ -1840,6 +1840,23 @@ fn node_span(node: &Node) -> usize {
                 }
                 Ok(Value::list(items))
             }
+            // 表达式层的 `then`（见 0028「二·补」）：
+            //   A then B  ≡  { let __t = A; B; __t }
+            // 即求左并把值留住 → 执行右（值丢弃、副作用生效）→ 返回左的值。
+            // 铁律是左先于右；右侧的值在这里立刻 drop（Rc 归零即释放），左值继续带着走。
+            NodeKind::Then => {
+                let left = node
+                    .children
+                    .first()
+                    .ok_or_else(|| self.err(node.start, "then 缺少左操作数"))?;
+                let right = node
+                    .children
+                    .get(1)
+                    .ok_or_else(|| self.err(node.start, "then 缺少右操作数"))?;
+                let value = self.eval(left)?;
+                drop(self.eval(right)?);
+                Ok(value)
+            }
             NodeKind::Index => {
                 let target = self.eval(&node.children[0])?;
                 let index = self.eval(&node.children[1])?;
@@ -1941,13 +1958,14 @@ fn node_span(node: &Node) -> usize {
             let inner = text.trim_start_matches('"').trim_end_matches('"');
             return self.interpolate(inner, node.start);
         }
-        if let Some(hex) = text.strip_prefix("0x") {
-            let digits = hex.replace('_', "").replace('b', "");
+        let normalized = crate::lexer::clean_number_literal(&text);
+        if let Some(hex) = normalized.strip_prefix("0x") {
+            let digits = hex.replace('b', "");
             return i128::from_str_radix(&digits, 16)
                 .map(Value::Int)
                 .map_err(|_| self.err(node.start, format!("无法解析整数 {text}")));
         }
-        let cleaned = text.replace('_', "");
+        let cleaned = normalized;
         if cleaned.contains('.') || cleaned.contains('e') || cleaned.contains('E') {
             return cleaned
                 .parse::<f64>()
@@ -3908,6 +3926,21 @@ impl<'a> Interp<'a> {
                     }
                     Ok(Some(Value::list(out)))
                 }
+                // LINQ 风格的 take/drop：不足 / 超出都不报错。
+                // 这两个是 List 上的方法（Iter 上的同名方法在别处），语义一致：
+                // take(n) 取前 n 个，drop(n) 跳过前 n 个。
+                "take" => {
+                    let Some(n) = arg_int(args, 0) else {
+                        return Err(bad(self, "take 需要整数实参"));
+                    };
+                    Ok(Some(Value::list(items.iter().take(n.max(0) as usize).cloned().collect())))
+                }
+                "drop" => {
+                    let Some(n) = arg_int(args, 0) else {
+                        return Err(bad(self, "drop 需要整数实参"));
+                    };
+                    Ok(Some(Value::list(items.iter().skip(n.max(0) as usize).cloned().collect())))
+                }
                 _ => Ok(None),
                 }
             }
@@ -4028,9 +4061,40 @@ impl<'a> Interp<'a> {
                         })
                         .collect(),
                 ))),
-                "contains" => {
+                // 文档名是 has；contains 是早期实现的别名，保留以不打断既有程序。
+                "has" | "contains" => {
                     let key = args.first().cloned().unwrap_or(Value::Null);
                     Ok(Some(Value::Bool(entries.iter().any(|(k, _)| *k == key))))
+                }
+                // 更新一律返回新 Map，原值不动（见 map.md）
+                "set" => {
+                    let key = args.first().cloned().unwrap_or(Value::Null);
+                    let value = args.get(1).cloned().unwrap_or(Value::Null);
+                    let mut out = entries.clone();
+                    match out.iter().position(|(k, _)| *k == key) {
+                        Some(index) => out[index].1 = value,
+                        None => out.push((key, value)),
+                    }
+                    Ok(Some(Value::Map(out)))
+                }
+                "remove" => {
+                    let key = args.first().cloned().unwrap_or(Value::Null);
+                    let out: Vec<(Value, Value)> =
+                        entries.iter().filter(|(k, _)| *k != key).cloned().collect();
+                    Ok(Some(Value::Map(out)))
+                }
+                // 与列表的 map / filter 同一条限制：实参必须是 lambda（不是具名函数）
+                "mapValues" => {
+                    let Some(Value::Closure(index)) = args.first() else {
+                        return Err(bad(self, "mapValues 需要一个 lambda 实参"));
+                    };
+                    let index = *index;
+                    let mut out: Vec<(Value, Value)> = Vec::with_capacity(entries.len());
+                    for (key, value) in entries.iter() {
+                        let mapped = self.call_closure(index, vec![value.clone()], start)?;
+                        out.push((key.clone(), mapped));
+                    }
+                    Ok(Some(Value::Map(out)))
                 }
                 _ => Ok(None),
             },
@@ -4822,6 +4886,82 @@ mod tests {
     }
 
     #[test]
+    fn map_has_set_remove_return_new_maps() {
+        // 更新一律返回新 Map，原值保持可用（map.md「入口」第 4 条）
+        let src = r#"let m = { "a": 1, "b": 2 }
+print(m.has(key: "a"))
+print(m.has(key: "z"))
+print(m.set(key: "b", value: 9))
+print(m)
+print(m.set(key: "c", value: 3))
+print(m.remove(key: "a"))
+print(m)
+print(m.remove(key: "zzz"))
+"#;
+        assert_eq!(
+            out(src),
+            "true\nfalse\n{a: 1, b: 9}\n{a: 1, b: 2}\n{a: 1, b: 2, c: 3}\n{b: 2}\n{a: 1, b: 2}\n{a: 1, b: 2}\n"
+        );
+    }
+
+    #[test]
+    fn map_contains_is_an_alias_of_has() {
+        let with_contains = r#"let m = { "a": 1 }
+print(m.contains(key: "a"))
+"#;
+        let with_has = r#"let m = { "a": 1 }
+print(m.has(key: "a"))
+"#;
+        assert_eq!(out(with_contains), out(with_has));
+    }
+
+    #[test]
+    fn map_map_values_keeps_keys_and_changes_values() {
+        let src = r#"let m = { "a": 1, "b": 2 }
+print(m.mapValues(v => v * 10))
+print(m)
+print(m.mapValues(v => v > 1))
+"#;
+        assert_eq!(out(src), "{a: 10, b: 20}\n{a: 1, b: 2}\n{a: false, b: true}\n");
+    }
+
+    #[test]
+    fn map_values_by_value_kind() {
+        // 值可以是任意标量 / 记录（四条路径必须一致，见 map.md）
+        let src = r#"record User {
+  name: Text
+}
+let texts: Map<Text, Text> = { "a": "x" }
+let nums: Map<Text, Number> = { "n": 1.5 }
+let flags: Map<Text, Boolean> = { "f": true }
+let users: Map<Text, User> = { "u": User(name: "ada") }
+print(texts)
+print(nums)
+print(flags)
+print(users)
+print(texts.values())
+print(nums.get(key: "n") ?? 0.0)
+print(flags.get(key: "f") ?? false)
+print(users.get(key: "u") ?? User(name: "none"))
+"#;
+        assert_eq!(
+            out(src),
+            "{a: x}\n{n: 1.5}\n{f: true}\n{u: User { name: ada }}\n[x]\n1.5\ntrue\nUser { name: ada }\n"
+        );
+    }
+
+    #[test]
+    fn map_entries_roundtrip_keeps_value_kinds() {
+        let src = r#"let m: Map<Text, Number> = { "a": 1.5, "b": 2.5 }
+let back = Map.from(m.entries())
+print(back)
+print(back.get(key: "b") ?? 0.0)
+"#;
+        assert_eq!(out(src), "{a: 1.5, b: 2.5}\n2.5\n");
+    }
+
+
+    #[test]
     fn log_enabled_follows_the_threshold() {
         // error 是最高档：无论当前阈值是多少都必须输出，因此这条断言与并发测试无关
         assert_eq!(out("print(Log.enabled(.error))\n"), "true\n");
@@ -5192,6 +5332,49 @@ mod tests {
             "print(i.advance(.before))\n"   // 先改后用 → 2\n"
         );
         assert_eq!(out(src), "0\n1\n2\n");
+    }
+
+    /// 表达式层 `then`（0028「二·补」）：`A then B ≡ { let __t = A; B; __t }`，
+    /// 值取**左侧**，右侧只作副作用（Kotlin 的 `also`）。
+    #[test]
+    fn expression_then_keeps_left_value_and_runs_right_first() {
+        assert_eq!(out("print(1 then 2)"), "1\n");
+        // 右侧先执行（打印先发生），值取左侧
+        assert_eq!(out("print((1 then print(\"x\")))"), "x\n1\n");
+        // 链式：a then b then c ≡ { let t = a; b; c; t }，值取最左
+        assert_eq!(out("print((1 then 2 then 3))"), "1\n");
+        assert_eq!(
+            out("print((print(\"c1\") then print(\"c2\")) then print(\"c3\"))"),
+            "c1\nc2\nc3\n\n"
+        );
+        // 下标：i++ 写法 —— 下标取旧值，右侧才自增
+        assert_eq!(
+            out("var i = 0\nvar xs = [0, 0, 0]\nxs[i then i += 1] = 9\nprint(i)\nprint(xs[0])\nprint(xs[1])\n"),
+            "1\n9\n0\n"
+        );
+        // 下标：++i 写法 —— 先自增，下标取新值
+        assert_eq!(
+            out("var i = 0\nvar xs = [0, 0, 0]\nxs[i += 1 then i] = 9\nprint(i)\nprint(xs[0])\nprint(xs[1])\n"),
+            "1\n0\n9\n"
+        );
+        // 左侧求值先于右侧
+        assert_eq!(
+            out("var xs = [0, 0, 0]\nxs[1] = (5 then print(\"value\"))\nprint(xs[1])\n"),
+            "value\n5\n"
+        );
+    }
+
+    /// 语句层 `then` 仍然是隐式块：`var n = ... then while ...` 的 n 留在块内，
+    /// 循环初始化归循环（init 归循环，见 0028 §二）。
+    #[test]
+    fn statement_then_still_builds_an_implicit_block() {
+        assert_eq!(
+            out("var n = 1 then while n < 3 { n += 1 } then print(n)\n"),
+            "3\n"
+        );
+        // n 的作用域就是这一对，块外不可见
+        let err = run("var n = 1 then while n < 3 { n += 1 }\nprint(n)\n").unwrap_err();
+        assert!(err.message.contains("未定义的变量 n"), "{}", err.message);
     }
 
     #[test]

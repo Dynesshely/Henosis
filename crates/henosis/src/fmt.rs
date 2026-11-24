@@ -80,10 +80,73 @@ fn space_comparison_operators(src: &str) -> String {
     out
 }
 
+/// 定点规范 `then` 两侧的空白：两侧各一个空格。
+///
+/// 格式化器是「按 token 定点修订」而不是「重建 AST」，所以表达式层
+/// （0028「二·补」的 `a then b`）与语句层（`A then B`）天然走同一条规则——
+/// 两层写法必须看起来一样，正好是想要的。
+///
+/// 跨行的一侧保持原换行（不给行尾制造空格）；`)` / `]` / `,` / `;` 前不补空格。
+fn space_then_keyword(src: &str) -> String {
+    use crate::lexer::{lex, TokenKind};
+
+    let Ok(tokens) = lex(src) else {
+        // 词法失败时保守处理：整段原样返回
+        return src.to_string();
+    };
+    if !tokens
+        .iter()
+        .any(|t| t.kind == TokenKind::Ident && &src[t.start..t.end] == "then")
+    {
+        return src.to_string();
+    }
+
+    let mut out = String::with_capacity(src.len() + 8);
+    let mut copied = 0usize;
+    for token in &tokens {
+        if token.kind != TokenKind::Ident || &src[token.start..token.end] != "then" {
+            continue;
+        }
+        out.push_str(&src[copied..token.start]);
+        // 左侧：把紧邻的水平空白压成一个空格。
+        let tail_start = out
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !matches!(c, ' ' | '\t'))
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0);
+        let at_line_start = tail_start == 0 || out[..tail_start].ends_with('\n');
+        if !at_line_start {
+            out.truncate(tail_start);
+            out.push(' ');
+        }
+        out.push_str(&src[token.start..token.end]);
+        // 右侧：跳过水平空白后按需补一个空格。
+        let mut end = token.end;
+        while let Some(c) = src[end..].chars().next() {
+            if c == ' ' || c == '\t' {
+                end += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        match src[end..].chars().next() {
+            None | Some('\n') | Some('\r') | Some(')') | Some(']') | Some('}') | Some(',')
+            | Some(';') => {}
+            Some(_) => out.push(' '),
+        }
+        copied = end;
+    }
+    out.push_str(&src[copied..]);
+    out
+}
+
 /// 格式化整段源码。
 pub fn format_source(src: &str) -> String {
     // 定点：只给 `<=` / `>=` 两侧补空格（默认管线也做运算符合格化，见函数注释）。
     let src = space_comparison_operators(src);
+    // 定点：`then` 两侧各一个空格（表达式层与语句层同一条规则，见 0028「二·补」）。
+    let src = space_then_keyword(&src);
     // 先把两种列表字面量定点规范成 0004 的带空格写法：越早做，后面的对齐列
     // 才能按最终宽度计算（否则注释列会短一截）。
     let src = normalize_list_literals(&src);
@@ -1211,6 +1274,20 @@ mod spacing_tests {
         ] {
             assert_eq!(normalize_list_literals(src), src, "跨行不该改：{src:?}");
         }
+    }
+
+    /// `then` 两侧各一个空格，表达式层与语句层同一套规则（0028「二·补」）。
+    #[test]
+    fn then_gets_exactly_one_space_on_both_sides() {
+        assert_eq!(format_source("print(1 then  2)\n"), "print(1 then 2)\n");
+        assert_eq!(format_source("print((a)then b)\n"), "print((a) then b)\n");
+        // 语句层序列器也照同样规则
+        assert_eq!(
+            format_source("var n = 1 then while n < 3 { n += 1 }\n"),
+            "var n = 1 then while n < 3 { n += 1 }\n"
+        );
+        // 跨行的一侧保留换行，不制造行尾空格
+        assert_eq!(format_source("if a then\n    b\n"), "if a then\n    b\n");
     }
 
     /// 区间运算符不能被当作普通二元运算符加空格。

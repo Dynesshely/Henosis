@@ -250,8 +250,93 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
         }
     }
 
+    // 8. 表达式层 `then` 的右侧：`A then B ≡ { let __t = A; B; __t }`，右侧的值
+    //    一律被丢弃，只剩副作用（0028「二·补」）。右侧没有副作用 ⇒ B 完全冗余。
+    //    左侧不警告：模型 L 下它总是被当作值用（`print(a then a.clone())` 合法）。
+    //    语句层的 `then` 在解析器里已经变成隐式块，不是 `NodeKind::Then`，
+    //    所以这里天然只覆盖表达式层。
+    fn collect_then<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
+        if node.kind == NodeKind::Then {
+            out.push(node);
+        }
+        for child in &node.children {
+            collect_then(child, out);
+        }
+    }
+    let mut thens = Vec::new();
+    collect_then(&parsed.root, &mut thens);
+    for node in thens {
+        let Some(right) = node.children.get(1) else {
+            continue;
+        };
+        if !is_side_effect_free(right) {
+            continue;
+        }
+        let byte = parsed.tokens.get(right.start).map(|t| t.start).unwrap_or(0);
+        out.push(Diagnostic {
+            line: line_of(src, byte),
+            column: column_of(src, byte),
+            length: 1,
+            severity: Severity::Warning,
+            code: "then/discarded-value",
+            message: "then 右侧没有副作用，它的值也被丢弃，是冗余的".into(),
+        });
+    }
+
     out.sort_by_key(|d| (d.line, d.column));
     out
+}
+
+/// 判断一个表达式是否「只读」：没有赋值、调用、成员访问等可能的副作用。
+///
+/// 只认能确定的形态；拿不准一律当作有副作用（不报 diagnostic）。
+/// 给 lint 的 `then` 规则用，宁可漏报也不误报。
+fn is_side_effect_free(node: &Node) -> bool {
+    match node.kind {
+        NodeKind::Literal | NodeKind::Name => true,
+        NodeKind::Unary => node
+            .children
+            .first()
+            .map(is_side_effect_free)
+            .unwrap_or(false),
+        NodeKind::Binary => {
+            let op = node.text.as_deref().unwrap_or_default();
+            let pure_op = matches!(
+                op,
+                "+" | "-"
+                    | "*"
+                    | "/"
+                    | "%"
+                    | "**"
+                    | "=="
+                    | "!="
+                    | "<"
+                    | "<="
+                    | ">"
+                    | ">="
+                    | "and"
+                    | "or"
+                    | "xor"
+                    | "is"
+                    | "is not"
+                    | "&"
+                    | "|"
+                    | "^"
+                    | "<<"
+                    | ">>"
+                    | "bitand"
+                    | "bitor"
+                    | "bitxor"
+                    | "bitshl"
+                    | "bitshr"
+                    | "mod"
+            );
+            pure_op && node.children.iter().all(is_side_effect_free)
+        }
+        // 下标只是读元素；元素本身与下标都要只读
+        NodeKind::Index => node.children.iter().all(is_side_effect_free),
+        _ => false,
+    }
 }
 
 pub fn to_json(diagnostics: &[Diagnostic], file: &str) -> String {
@@ -340,6 +425,22 @@ mod tests {
     fn reports_non_pascal_type() {
         let found = codes("record lower { x: Integer }\n");
         assert!(found.contains(&"naming/type"), "{found:?}");
+    }
+
+    /// 表达式层 `then` 右侧无副作用 → 冗余警告；有副作用 / 语句层不报（0028「二·补」）。
+    #[test]
+    fn warns_when_then_right_has_no_side_effect() {
+        // 右侧纯读、值与副作用都没有 ⇒ 冗余
+        let found = codes("let a = 1\nlet b = 2\nprint(a then b)\n");
+        assert!(found.contains(&"then/discarded-value"), "{found:?}");
+
+        // 右侧自增（有副作用）⇒ 不报；左侧纯读也不再警告（模型 L 左侧是值）
+        let found = codes("var c = 0\nprint(c then c += 1)\n");
+        assert!(!found.contains(&"then/discarded-value"), "{found:?}");
+
+        // 语句层 then 是隐式块，不是 NodeKind::Then，不报
+        let found = codes("var n = 1 then while n < 3 { n += 1 }\n");
+        assert!(!found.contains(&"then/discarded-value"), "{found:?}");
     }
 
     #[test]

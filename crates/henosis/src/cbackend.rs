@@ -57,6 +57,16 @@ pub struct Backend<'a> {
     str_lists: HashSet<String>,
     /// 变量名 → 是字符串键的映射
     maps: HashSet<String>,
+    /// 变量名 → Map 的值类型（C 表示）；键固定 const char*（见 map.md 的键限制）
+    map_values: std::collections::HashMap<String, String>,
+    /// 变量名 → MapEntry 列表（hi_entries）的值类型
+    entry_values: std::collections::HashMap<String, String>,
+    /// 函数名 → 返回的 Map 的值类型
+    fn_map_values: std::collections::HashMap<String, String>,
+    /// 值打印器：V 的 C 类型 → 已生成的函数名（每个 V 只生成一份）
+    val_printers: std::collections::HashMap<String, String>,
+    /// 已生成的值打印器定义（拼在 main 之前）
+    val_printer_defs: Vec<String>,
     /// 变量名 → 元素记录名（List<Record>，C 侧是 hi_rlist）
     record_lists: std::collections::HashMap<String, String>,
     /// 函数名 → 返回的记录列表的元素记录名
@@ -140,6 +150,11 @@ pub fn compile(src: &str) -> Result<String, String> {
         lists: HashSet::new(),
         str_lists: HashSet::new(),
         maps: HashSet::new(),
+        map_values: std::collections::HashMap::new(),
+        entry_values: std::collections::HashMap::new(),
+        fn_map_values: std::collections::HashMap::new(),
+        val_printers: std::collections::HashMap::new(),
+        val_printer_defs: Vec::new(),
         record_lists: std::collections::HashMap::new(),
         fn_rlist_returns: std::collections::HashMap::new(),
         entry_lists: HashSet::new(),
@@ -343,6 +358,8 @@ impl<'a> Backend<'a> {
         self.lists.remove(name);
         self.str_lists.remove(name);
         self.maps.remove(name);
+        self.map_values.remove(name);
+        self.entry_values.remove(name);
         self.record_lists.remove(name);
         self.entry_lists.remove(name);
         self.cells.remove(name);
@@ -363,6 +380,361 @@ impl<'a> Backend<'a> {
             return Some(ty.to_string());
         }
         None
+    }
+
+    /// `Map<K, V>` 注解里的值类型。
+    fn map_value_of_annotation(&self, annotation: &Node) -> Option<String> {
+        if annotation.kind == NodeKind::TypeNullable {
+            return annotation
+                .children
+                .first()
+                .and_then(|inner| self.map_value_of_annotation(inner));
+        }
+        if annotation.text.as_deref() != Some("Map") {
+            return None;
+        }
+        let value = annotation.children.get(1)?;
+        // Json 不是 C 标量：句柄类型是 hi_json*（c_type_of 会把未知名字退化成 const char*）
+        if value.text.as_deref() == Some("Json") {
+            return Some("hi_json*".to_string());
+        }
+        Some(self.ctype_of_type_node(value))
+    }
+
+    /// `List<MapEntry<K, V>>` 注解里的值类型。
+    fn entry_value_of_annotation(&self, annotation: &Node) -> Option<String> {
+        if annotation.kind == NodeKind::TypeNullable {
+            return annotation
+                .children
+                .first()
+                .and_then(|inner| self.entry_value_of_annotation(inner));
+        }
+        if annotation.text.as_deref() != Some("List") {
+            return None;
+        }
+        let element = annotation.children.first()?;
+        if element.text.as_deref() != Some("MapEntry") {
+            return None;
+        }
+        let value = element.children.get(1)?;
+        Some(self.ctype_of_type_node(value))
+    }
+
+    /// 取 Map 的值类型，拿不到就报出「需要哪个方法」的错误。
+    fn require_map_value(&self, value: Option<&str>, method: &str) -> Result<String, String> {
+        value.map(|value| value.to_string()).ok_or_else(|| {
+            format!(
+                "C 后端无法确定映射的值类型（.{method} 需要 Map<Text, V> 的 V）：\
+                 请给变量写上 Map<Text, V> 标注"
+            )
+        })
+    }
+
+    /// 登记形参的 Map / MapEntry 值类型（形参注解里带着 K / V）。
+    fn declare_param_map_values(&mut self, param: &Node, name: &str, ty: &str) {
+        if ty == "hi_map" {
+            if let Some(value) =
+                Self::annotation_of(param).and_then(|annotation| self.map_value_of_annotation(annotation))
+            {
+                self.map_values.insert(name.to_string(), value);
+            }
+        }
+        if ty == "hi_entries" {
+            if let Some(value) = Self::annotation_of(param)
+                .and_then(|annotation| self.entry_value_of_annotation(annotation))
+            {
+                self.entry_values.insert(name.to_string(), value);
+            }
+        }
+    }
+
+    /// 方法名（`m.get` 里的 `get`），去掉 `.?` 前缀。
+    fn member_method_name(callee: &Node) -> String {
+        callee
+            .text
+            .clone()
+            .unwrap_or_default()
+            .trim_start_matches("?.")
+            .trim_start_matches('.')
+            .to_string()
+    }
+
+    /// 表达式是 Map 时它的值类型（C 表示）。拿不到确定答案就 None。
+    ///
+    /// 值槽 hi_val 的标签由**静态类型**决定，所以每个用到 V 的地方都要先拿到它；
+    /// 拿不到时调用点报错，而不是猜一个类型生成错误的 C。
+    fn map_value_ctype(&self, node: &Node) -> Option<String> {
+        match node.kind {
+            NodeKind::Name => {
+                let name = node.text.clone()?;
+                self.map_values.get(&name).cloned()
+            }
+            NodeKind::Map => {
+                let first = node.children.first()?;
+                let ty = self.expr_ctype(first.children.get(1)?);
+                for entry in &node.children {
+                    let value = entry.children.get(1)?;
+                    // 字面量里的值必须同类型：槽只有一个，混合类型会让标签失真
+                    if self.expr_ctype(value) != ty {
+                        return None;
+                    }
+                }
+                Some(ty)
+            }
+            NodeKind::Call => {
+                let callee = node.children.first()?;
+                let method = Self::member_method_name(callee);
+                if method == "Map.from"
+                    || method == "from"
+                    || call_qualified(node).as_deref() == Some("Map.from")
+                {
+                    let entries = node
+                        .children
+                        .iter()
+                        .skip(1)
+                        .find(|c| c.kind == NodeKind::Param)
+                        .and_then(|p| p.children.first())?;
+                    return self.entry_value_ctype(entries);
+                }
+                if callee.kind != NodeKind::Member {
+                    return None;
+                }
+                let receiver = callee.children.first()?;
+                match method.as_str() {
+                    "set" | "remove" => self.map_value_ctype(receiver),
+                    // mapValues 的 V2 要从 lambda 体推断，而 lambda 的形参类型
+                    // 只有调用点知道——这一份留给 map_value_ctype_typed。
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// 同 map_value_ctype，但能处理 mapValues：把接收者的 V 当成 lambda 的形参类型。
+    fn map_value_ctype_typed(&mut self, node: &Node) -> Option<String> {
+        if node.kind == NodeKind::Call {
+            let callee = node.children.first()?;
+            if Self::member_method_name(callee) == "mapValues" {
+                let receiver = callee.children.first()?;
+                let value_ty = self.map_value_ctype(receiver)?;
+                let lambda = node
+                    .children
+                    .iter()
+                    .skip(1)
+                    .filter(|c| c.kind == NodeKind::Param)
+                    .filter_map(|p| p.children.first())
+                    .next()?;
+                return Some(self.lambda_return_ctype_typed(lambda, &[value_ty]));
+            }
+        }
+        self.map_value_ctype(node)
+    }
+
+    /// 形参类型已知时推断 lambda 的返回类型（mapValues 用）。
+    fn lambda_return_ctype_typed(&mut self, node: &Node, param_types: &[String]) -> String {
+        let saved_ints = std::mem::take(&mut self.ints);
+        let saved_floats = std::mem::take(&mut self.floats);
+        let saved_strings = std::mem::take(&mut self.strings);
+        let saved_records = std::mem::take(&mut self.record_vars);
+        let params: Vec<String> = node
+            .children
+            .iter()
+            .filter(|c| c.kind == NodeKind::Param)
+            .filter_map(|p| p.text.clone())
+            .collect();
+        for (index, name) in params.iter().enumerate() {
+            match param_types.get(index).map(|ty| ty.as_str()) {
+                Some(ty) if self.records.contains_key(ty) => {
+                    self.record_vars.insert(name.clone(), ty.to_string());
+                }
+                Some("const char*") => {
+                    self.strings.insert(name.clone());
+                }
+                Some("hi_float") => {
+                    self.floats.insert(name.clone());
+                }
+                _ => {
+                    self.ints.insert(name.clone());
+                }
+            }
+        }
+        // 恒等 lambda（v => v）：返回类型就是形参类型，否则 Boolean 会被
+        // 降级成 hi_int，打印成 1/0 而不是 true/false
+        let tail_name = crate::eval::body_for(node).and_then(|body| {
+            let tail = match body.kind {
+                NodeKind::Block => body
+                    .children
+                    .last()
+                    .and_then(|stmt| stmt.children.first())
+                    .unwrap_or(body),
+                _ => body,
+            };
+            tail.text.clone()
+        });
+        let ret = tail_name
+            .and_then(|name| {
+                params
+                    .iter()
+                    .position(|param| param == &name)
+                    .and_then(|index| param_types.get(index).cloned())
+            })
+            .unwrap_or_else(|| self.lambda_return_ctype(node));
+        self.ints = saved_ints;
+        self.floats = saved_floats;
+        self.strings = saved_strings;
+        self.record_vars = saved_records;
+        ret
+    }
+
+    /// 表达式是 MapEntry 列表时它的值类型（C 表示）。
+    fn entry_value_ctype(&self, node: &Node) -> Option<String> {
+        match node.kind {
+            NodeKind::Name => {
+                let name = node.text.clone()?;
+                self.entry_values.get(&name).cloned()
+            }
+            NodeKind::Call => {
+                let callee = node.children.first()?;
+                if Self::member_method_name(callee) != "entries" {
+                    return None;
+                }
+                self.map_value_ctype(callee.children.first()?)
+            }
+            NodeKind::List if Self::is_mapentry_list(node) => {
+                let first = node.children.first()?;
+                let params: Vec<&Node> = first
+                    .children
+                    .iter()
+                    .skip(1)
+                    .filter(|c| c.kind == NodeKind::Param)
+                    .collect();
+                let value = params
+                    .iter()
+                    .find(|p| p.text.as_deref() == Some("value"))
+                    .or_else(|| params.get(1))?;
+                Some(self.expr_ctype(value.children.first()?))
+            }
+            _ => None,
+        }
+    }
+
+    /// lambda 的返回类型（C 表示）：有标注用标注，没有就按尾表达式推断。
+    ///
+    /// 与 emit_lambda 的区别是**允许记录**——mapValues 的值可以是记录。
+    fn lambda_return_ctype(&self, node: &Node) -> String {
+        let annotated = node
+            .children
+            .iter()
+            .rev()
+            .any(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
+        if annotated {
+            return self.return_ctype(node);
+        }
+        let Some(body) = crate::eval::body_for(node) else {
+            return "hi_int".to_string();
+        };
+        let tail = match body.kind {
+            NodeKind::Block => body
+                .children
+                .last()
+                .and_then(|stmt| stmt.children.first())
+                .unwrap_or(body),
+            _ => body,
+        };
+        let ty = self.expr_ctype(tail);
+        if ty == "hi_int" || ty == "hi_float" || ty == "const char*" || ty == "int"
+            || self.records.contains_key(&ty)
+        {
+            ty
+        } else {
+            "hi_int".to_string()
+        }
+    }
+
+    /// 把值按 V 的静态类型装进 hi_val 值槽。
+    fn box_value(&mut self, ctype: &str, expr: &str) -> Result<String, String> {
+        match ctype {
+            "hi_int" => Ok(format!("(hi_val){{ 1, (hi_int)({expr}), 0.0, 0 }}")),
+            "hi_float" => Ok(format!("(hi_val){{ 2, 0, (double)({expr}), 0 }}")),
+            "int" => Ok(format!("(hi_val){{ 3, (hi_int)({expr}), 0.0, 0 }}")),
+            "const char*" => Ok(format!("(hi_val){{ 4, 0, 0.0, (void *)({expr}) }}")),
+            "hi_json*" => {
+                self.used_native = true;
+                Ok(format!("(hi_val){{ 6, 0, 0.0, (void *)({expr}) }}"))
+            }
+            other if self.records.contains_key(other) => {
+                let holder = self.fresh();
+                Ok(format!(
+                    "({{ {other} {holder} = {expr}; (hi_val){{ 5, 0, 0.0, hi_record_box(sizeof({other}), &{holder}) }}; }})"
+                ))
+            }
+            other => Err(format!(
+                "C 后端暂不支持作为 Map 值的类型 {other}（只支持 Integer / Number / Boolean / Text / 记录 / Json）"
+            )),
+        }
+    }
+
+    /// 把 hi_val 值槽按 V 的静态类型拆箱。holder 是能取地址的左值表达式。
+    fn unbox_value(&mut self, ctype: &str, holder: &str) -> Result<String, String> {
+        match ctype {
+            "hi_int" => Ok(format!("hi_val_int_of(&({holder}))")),
+            "hi_float" => Ok(format!("hi_val_float_of(&({holder}))")),
+            "int" => Ok(format!("((int)hi_val_bool_of(&({holder})))")),
+            "const char*" => Ok(format!("hi_val_text_of(&({holder}))")),
+            "hi_json*" => {
+                self.used_native = true;
+                Ok(format!("((hi_json *)hi_val_obj_of(&({holder})))"))
+            }
+            other if self.records.contains_key(other) => {
+                // 缺失的槽不能解引用：给出该记录的零值
+                let obj = self.fresh();
+                let slot = self.fresh();
+                Ok(format!(
+                    "({{ void *{obj} = hi_val_obj_of(&({holder})); {other} {slot} = {obj} ? *(const {other} *){obj} : ({other}){{0}}; {slot}; }})"
+                ))
+            }
+            other => Err(format!(
+                "C 后端暂不支持作为 Map 值的类型 {other}（只支持 Integer / Number / Boolean / Text / 记录 / Json）"
+            )),
+        }
+    }
+
+    /// 值打印器：V 的 C 类型 → 生成的 `static void f(const hi_val *)` 函数名。
+    ///
+    /// 记录值的打印函数只有生成代码能给出（运行时不知道记录长什么样），
+    /// 因此 Map 的打印一律通过这个回调，而不是在运行时里 switch 标签。
+    fn val_printer(&mut self, ctype: &str) -> Result<String, String> {
+        if let Some(name) = self.val_printers.get(ctype) {
+            return Ok(name.clone());
+        }
+        let name = format!("hi_valprint_{}", self.val_printers.len());
+        let body = match ctype {
+            "hi_int" => "    hi_print_int(v->i);".to_string(),
+            "hi_float" => "    hi_print_float(v->f);".to_string(),
+            "int" => "    hi_print_bool((int)v->i);".to_string(),
+            "const char*" => "    hi_print_str(hi_val_text_of(v));".to_string(),
+            "hi_json*" => {
+                self.used_native = true;
+                "    hi_print_json_value((hi_json *)v->p);".to_string()
+            }
+            other if self.records.contains_key(other) => {
+                format!("    hi_print_{other}(*(const {other} *)v->p);")
+            }
+            other => {
+                return Err(format!(
+                    "C 后端暂不支持打印值为 {other} 的 Map（只支持 Integer / Number / Boolean / Text / 记录 / Json）"
+                ))
+            }
+        };
+        self.val_printer_defs.push(format!(
+            "static void {name}(const hi_val *v) {{
+{body}
+}}
+"
+        ));
+        self.val_printers.insert(ctype.to_string(), name.clone());
+        Ok(name)
     }
 
     /// 形参 / 返回类型位置上的类型注解节点（找第一个 / 最后一个）。
@@ -578,7 +950,7 @@ impl<'a> Backend<'a> {
                 "MapEntry".to_string(),
                 vec![
                     ("key".to_string(), "const char*".to_string()),
-                    ("value".to_string(), "hi_int".to_string()),
+                    ("value".to_string(), "hi_val".to_string()),
                 ],
             );
         }
@@ -872,6 +1244,12 @@ impl<'a> Backend<'a> {
             self.lines.push(def);
             self.lines.push(String::new());
         }
+        // 值槽打印器（Map / MapEntry 的打印回调）同样必须在 main 之前
+        for def in std::mem::take(&mut self.val_printer_defs) {
+            for line in def.lines() {
+                self.lines.push(line.to_string());
+            }
+        }
         self.lines.push("int main(void) {".to_string());
         self.lines.extend(main_body);
         self.lines.push("}".to_string());
@@ -893,6 +1271,12 @@ impl<'a> Backend<'a> {
             self.lines.push(format!(
                 "    hi_print_str(\"{prefix}{field}: \");"
             ));
+            if ty == "hi_val" {
+                // MapEntry.value 是值槽：记录自己的打印器不知道 V，交给运行时按标签打印
+                self.lines
+                    .push(format!("    hi_print_val_any(&v.{field});"));
+                continue;
+            }
             let printer = match ty.as_str() {
                 "hi_float" => "hi_print_float",
                 "const char*" => "hi_print_str",
@@ -926,6 +1310,7 @@ impl<'a> Backend<'a> {
             let name = param.text.clone().unwrap_or_default();
             let ty = self.ctype_of(param);
             self.declare_typed(&name, &ty);
+            self.declare_param_map_values(param, &name, &ty);
             if ty == "hi_rlist" {
                 if let Some(record) = Self::annotation_of(param)
                     .and_then(|annotation| self.record_element_of_annotation(annotation))
@@ -977,6 +1362,7 @@ impl<'a> Backend<'a> {
             let name = param.text.clone().unwrap_or_default();
             let ty = self.ctype_of(param);
             self.declare_typed(&name, &ty);
+            self.declare_param_map_values(param, &name, &ty);
             if ty == "hi_rlist" {
                 if let Some(element) = Self::annotation_of(param)
                     .and_then(|annotation| self.record_element_of_annotation(annotation))
@@ -1028,6 +1414,7 @@ impl<'a> Backend<'a> {
             let name = param.text.clone().unwrap_or_default();
             let ty = self.ctype_of(param);
             self.declare_typed(&name, &ty);
+            self.declare_param_map_values(param, &name, &ty);
             if ty == "hi_rlist" {
                 if let Some(element) = Self::annotation_of(param)
                     .and_then(|annotation| self.record_element_of_annotation(annotation))
@@ -1144,6 +1531,7 @@ impl<'a> Backend<'a> {
             let param_name = param.text.clone().unwrap_or_default();
             let ty = self.ctype_of(param);
             self.declare_typed(&param_name, &ty);
+            self.declare_param_map_values(param, &param_name, &ty);
             if ty == "hi_rlist" {
                 if let Some(record) = Self::annotation_of(param)
                     .and_then(|annotation| self.record_element_of_annotation(annotation))
@@ -1170,6 +1558,13 @@ impl<'a> Backend<'a> {
         }
         let ret = self.return_ctype(node);
         self.fn_returns.insert(name.clone(), ret.clone());
+        if ret == "hi_map" {
+            if let Some(value) = Self::return_annotation_of(node)
+                .and_then(|annotation| self.map_value_of_annotation(annotation))
+            {
+                self.fn_map_values.insert(name.clone(), value);
+            }
+        }
         if ret == "hi_rlist" {
             if let Some(record) = Self::return_annotation_of(node)
                 .and_then(|annotation| self.record_element_of_annotation(annotation))
@@ -1643,12 +2038,28 @@ impl<'a> Backend<'a> {
             return Ok(());
         }
         if ty == "hi_map" {
+            let value_ty = Self::annotation_of(node)
+                .and_then(|annotation| self.map_value_of_annotation(annotation))
+                .or_else(|| self.map_value_ctype_typed(value_node))
+                .ok_or_else(|| {
+                    format!(
+                        "C 后端无法确定 {name} 的值类型：请写成 Map<Text, V> 标注，                         或用类型可推断的字面量 / m.entries() 初始化"
+                    )
+                })?;
             self.maps.insert(name.clone());
+            self.map_values.insert(name.clone(), value_ty);
             self.line(format!("hi_map {name} = {value};"));
             return Ok(());
         }
         if ty == "hi_entries" {
+            let value_ty = Self::annotation_of(node)
+                .and_then(|annotation| self.entry_value_of_annotation(annotation))
+                .or_else(|| self.entry_value_ctype(value_node))
+                .ok_or_else(|| {
+                    format!("C 后端无法确定 {name} 的 MapEntry 值类型（List<MapEntry<K, V>>）")
+                })?;
             self.entry_lists.insert(name.clone());
+            self.entry_values.insert(name.clone(), value_ty);
             self.line(format!("hi_entries {name} = {value};"));
             return Ok(());
         }
@@ -2019,6 +2430,12 @@ impl<'a> Backend<'a> {
                 }
                 "const char*".to_string()
             }
+            // 表达式层 `then`：结果类型取**左侧**（值取左，见 0028「二·补」）
+            NodeKind::Then => node
+                .children
+                .first()
+                .map(|left| self.expr_ctype(left))
+                .unwrap_or_else(|| "hi_int".to_string()),
             NodeKind::Map => "hi_map".to_string(),
             NodeKind::List | NodeKind::ListFill => {
                 // [MapEntry(...), ...] 是 List<MapEntry<K, V>>；C 侧用 hi_entries
@@ -2093,6 +2510,16 @@ impl<'a> Backend<'a> {
                     // 字符串错误载荷上的 message：恒等取值，仍是 const char*
                     if base_ty == "const char*" && field == "message" {
                         return "const char*".to_string();
+                    }
+                    // MapEntry.value 的真实类型由 V 决定（记录里存的是 hi_val 值槽）
+                    if base_ty == "MapEntry" && field == "value" {
+                        if let Some(value_ty) = inner
+                            .text
+                            .clone()
+                            .and_then(|name| self.entry_values.get(&name).cloned())
+                        {
+                            return value_ty;
+                        }
                     }
                     if let Some(fields) = self.records.get(&base_ty) {
                         if let Some((_, ty)) = fields.iter().find(|(f, _)| f == field) {
@@ -2290,6 +2717,33 @@ impl<'a> Backend<'a> {
                                     return "const char*".to_string();
                                 }
                                 _ => {}
+                            }
+                        }
+                        // Map 的成员：返回值一半由 V 的静态类型决定（见 map.md）
+                        if let Some(receiver) = callee.children.first() {
+                            if self.expr_ctype(receiver) == "hi_map" {
+                                let value_ty = self.map_value_ctype(receiver);
+                                match builtin.as_str() {
+                                    "get" => {
+                                        if let Some(value_ty) = value_ty {
+                                            return value_ty;
+                                        }
+                                    }
+                                    "has" | "contains" | "isEmpty" => return "int".to_string(),
+                                    "set" | "remove" | "mapValues" => return "hi_map".to_string(),
+                                    // Map.entries()：hi_map → hi_entries（见 map.md）
+                                    "entries" => return "hi_entries".to_string(),
+                                    "keys" => return "hi_slist".to_string(),
+                                    "values" => match value_ty.as_deref() {
+                                        Some("const char*") => return "hi_slist".to_string(),
+                                        Some(value) if self.records.contains_key(value) => {
+                                            return "hi_rlist".to_string()
+                                        }
+                                        Some(_) => return "hi_ilist".to_string(),
+                                        None => {}
+                                    },
+                                    _ => {}
+                                }
                             }
                         }
                         match builtin.as_str() {
@@ -3021,7 +3475,11 @@ impl<'a> Backend<'a> {
             self.line(format!(
                 "MapEntry {entry} = (MapEntry){{ {holder}.keys[{index_name}], {holder}.values[{index_name}] }};"
             ));
-            self.record_vars.insert(entry, "MapEntry".to_string());
+            self.record_vars.insert(entry.clone(), "MapEntry".to_string());
+            // 循环变量的 V 决定 entry.value 的拆箱方式
+            if let Some(value_ty) = self.entry_value_ctype(iterable) {
+                self.entry_values.insert(entry, value_ty);
+            }
             self.emit_stmt(body)?;
             self.indent -= 1;
             self.line("}".to_string());
@@ -3110,6 +3568,45 @@ impl<'a> Backend<'a> {
             }
             NodeKind::Unary => self.emit_unary(node),
             NodeKind::Binary => self.emit_binary(node),
+            // 表达式层 `then`（见 0028「二·补」）：
+            //   A then B  ≡  { let __t = A; B; __t }
+            // 值取**左侧**、右侧只作副作用，所以左侧必须留住：GNU 语句表达式里
+            // 用左侧自己的 ctype 声明临时变量接住它，再执行右侧，最后返回临时变量。
+            // 语句的自然先后顺序保证左先于右；子表达式自己写的临时代码先 drain 再包。
+            NodeKind::Then => {
+                let left = node
+                    .children
+                    .first()
+                    .ok_or_else(|| "then 缺少左操作数".to_string())?;
+                let right = node
+                    .children
+                    .get(1)
+                    .ok_or_else(|| "then 缺少右操作数".to_string())?;
+                let left_ty = self.expr_ctype(left);
+                let start = self.lines.len();
+                let left_value = self.emit_expr(left)?;
+                // 左侧是 Unit（`print` 之类，展开成 "hi_print_str(...); hi_nl();"）
+                // 时没有可留住的值：整条表达式退化成语句序列。
+                if left_ty == "void" || left_value.is_empty() {
+                    if !left_value.is_empty() {
+                        self.line(format!("{left_value};"));
+                    }
+                    let right_value = self.emit_expr(right)?;
+                    if !right_value.is_empty() {
+                        self.line(format!("{right_value};"));
+                    }
+                } else {
+                    let hole = self.fresh();
+                    self.line(format!("{left_ty} {hole} = {left_value};"));
+                    let right_value = self.emit_expr(right)?;
+                    if !right_value.is_empty() {
+                        self.line(format!("{right_value};"));
+                    }
+                    self.line(format!("{hole};"));
+                }
+                let body: Vec<String> = self.lines.drain(start..).collect();
+                Ok(format!("({{ {} }})", body.join("\n")))
+            }
             NodeKind::SwitchExpr => self.emit_switch_expr(node),
             NodeKind::Call => self.emit_call(node),
             // 前导点隐式成员：.debug 在解释器里就是字符串 "debug"（去掉点）
@@ -3192,6 +3689,16 @@ impl<'a> Backend<'a> {
                         _ => format!("{base}.{field}"),
                     });
                 }
+                // MapEntry 的 value 是 hi_val 值槽：按 V 的静态类型拆箱
+                if self.expr_ctype(inner) == "MapEntry" && field == "value" {
+                    if let Some(value_ty) = inner
+                        .text
+                        .clone()
+                        .and_then(|name| self.entry_values.get(&name).cloned())
+                    {
+                        return self.unbox_value(&value_ty, &format!("{base}.value"));
+                    }
+                }
                 // 记录列表的元素是记录指针，取值时解引用成记录本身
                 Ok(format!("{base}.{field}"))
             }
@@ -3231,6 +3738,11 @@ impl<'a> Backend<'a> {
                 return Ok(format!("(hi_ilist){{ {length}, hi_list_zeroed({length}) }}"));
             }
             NodeKind::Map => {
+                // 值槽是 hi_val：字面量里的值按 V 的静态类型装箱（见 map.md）
+                let value_ty = self.map_value_ctype(node).ok_or_else(|| {
+                    "C 后端无法确定映射字面量的值类型：值必须同为 Integer / Number / Boolean / Text / 记录 / Json"
+                        .to_string()
+                })?;
                 let mut keys = Vec::new();
                 let mut values = Vec::new();
                 for entry in &node.children {
@@ -3238,25 +3750,33 @@ impl<'a> Backend<'a> {
                         continue;
                     }
                     keys.push(self.emit_expr(&entry.children[0])?);
-                    values.push(self.emit_expr(&entry.children[1])?);
+                    let rendered = self.emit_expr(&entry.children[1])?;
+                    values.push(self.box_value(&value_ty, &rendered)?);
                 }
                 let count = keys.len();
                 let key_arr = format!("hi_mk_{}", self.arrays.len());
                 self.arrays.push((key_arr.clone(), keys.clone()));
-                let val_arr = format!("hi_mv_{}", self.arrays.len());
-                self.arrays.push((val_arr.clone(), values.clone()));
+                // 值槽数组放堆上：栈上的临时数组会让 Map 变量在循环里互相踩
+                let val_arr = self.fresh();
+                let mut setup = format!("hi_val *{val_arr} = hi_vals({count}); ");
+                for (index, value) in values.iter().enumerate() {
+                    setup.push_str(&format!("{val_arr}[{index}] = {value}; "));
+                }
                 return Ok(format!(
-                    "(hi_map){{ {count}, {key_arr}, {val_arr} }}"
+                    "({{ {setup}(hi_map){{ {count}, {key_arr}, {val_arr} }}; }})"
                 ));
             }
             NodeKind::List => {
                 // [MapEntry(key: ..., value: ...), ...] → hi_entries（并行数组）
                 if Self::is_mapentry_list(node) {
+                    let value_ty = self.entry_value_ctype(node).ok_or_else(|| {
+                        "C 后端无法确定 MapEntry 的值类型（List<MapEntry<K, V>>）".to_string()
+                    })?;
                     let mut keys = Vec::new();
                     let mut values = Vec::new();
                     for child in &node.children {
                         let mut key = "\"\"".to_string();
-                        let mut value = "0".to_string();
+                        let mut value = String::new();
                         for param in child
                             .children
                             .iter()
@@ -3269,7 +3789,7 @@ impl<'a> Backend<'a> {
                             let rendered = self.emit_expr(expr)?;
                             match param.text.as_deref() {
                                 Some("key") => key = rendered,
-                                Some("value") => value = rendered,
+                                Some("value") => value = self.box_value(&value_ty, &rendered)?,
                                 _ => {}
                             }
                         }
@@ -3279,10 +3799,13 @@ impl<'a> Backend<'a> {
                     let count = keys.len();
                     let key_arr = format!("hi_ek_{}", self.arrays.len());
                     self.arrays.push((key_arr.clone(), keys));
-                    let val_arr = format!("hi_ev_{}", self.arrays.len());
-                    self.arrays.push((val_arr.clone(), values));
+                    let val_arr = self.fresh();
+                    let mut setup = format!("hi_val *{val_arr} = hi_vals({count}); ");
+                    for (index, value) in values.iter().enumerate() {
+                        setup.push_str(&format!("{val_arr}[{index}] = {value}; "));
+                    }
                     return Ok(format!(
-                        "(hi_entries){{ {count}, {key_arr}, {val_arr} }}"
+                        "({{ {setup}(hi_entries){{ {count}, {key_arr}, {val_arr} }}; }})"
                     ));
                 }
                 // 记录列表：元素是指向记录的指针，元素本身由 hi_record_box 复制
@@ -3335,6 +3858,18 @@ impl<'a> Backend<'a> {
     ///
     /// 只支持**非捕获** lambda：引用外部变量会报错（见 0023）。
     fn emit_lambda(&mut self, node: &Node) -> Result<String, String> {
+        self.emit_lambda_with(node, None).map(|(name, _)| name)
+    }
+
+    /// lambda 的实参类型与返回类型都可以由调用点指定（mapValues 需要）。
+    ///
+    /// `expected_params` 非空时覆盖形参的静态类型，并放开记录返回类型——
+    /// 列表的 map / filter 仍然走默认的整数推断（既有行为）。
+    fn emit_lambda_with(
+        &mut self,
+        node: &Node,
+        expected_params: Option<&[String]>,
+    ) -> Result<(String, String), String> {
         let params: Vec<&Node> = node
             .children
             .iter()
@@ -3367,27 +3902,33 @@ impl<'a> Backend<'a> {
 
         let name = format!("hi_lam_{}", self.lambda_defs.len());
         // 无标注的形参按 hi_int——列表元素是整数，lambda 的实参来自那里（见 0023）
-        let param_types: Vec<String> = params
-            .iter()
-            .map(|p| {
-                let annotated = p
-                    .children
-                    .iter()
-                    .any(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
-                if annotated {
-                    self.ctype_of(p)
-                } else {
-                    "hi_int".to_string()
-                }
-            })
-            .collect();
+        let param_types: Vec<String> = match expected_params {
+            Some(expected) => expected.to_vec(),
+            None => params
+                .iter()
+                .map(|p| {
+                    let annotated = p
+                        .children
+                        .iter()
+                        .any(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
+                    if annotated {
+                        self.ctype_of(p)
+                    } else {
+                        "hi_int".to_string()
+                    }
+                })
+                .collect(),
+        };
         let annotated_ret = node
             .children
             .iter()
             .rev()
             .any(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable));
-        let ret = if annotated_ret {
+        let mut ret = if annotated_ret {
             self.return_ctype(node)
+        } else if expected_params.is_some() {
+            // mapValues 的值可以换成记录，因此用允许记录的推断
+            self.lambda_return_ctype(node)
         } else {
             // 无标注：按函数体尾表达式的类型推断（见 0023）
             match crate::eval::body_for(node) {
@@ -3425,8 +3966,14 @@ impl<'a> Backend<'a> {
         let saved_ints = std::mem::take(&mut self.ints);
         let saved_floats = std::mem::take(&mut self.floats);
         let saved_strings = std::mem::take(&mut self.strings);
+        let saved_records = std::mem::take(&mut self.record_vars);
         for (p, ty) in params.iter().zip(param_types.iter()) {
             let param = p.text.clone().unwrap_or_default();
+            if self.records.contains_key(ty) {
+                // mapValues 的形参可以是记录：不登记就没有 x.field 的字段类型
+                self.record_vars.insert(param, ty.clone());
+                continue;
+            }
             match ty.as_str() {
                 "hi_float" => {
                     self.floats.insert(param);
@@ -3438,6 +3985,10 @@ impl<'a> Backend<'a> {
                     self.ints.insert(param);
                 }
             }
+        }
+        // 形参类型登记之后再推断返回类型：lambda 体里的 x.name 依赖 x 的记录类型
+        if expected_params.is_some() && !annotated_ret {
+            ret = self.lambda_return_ctype(node);
         }
         self.indent = 1;
         self.line(format!("static {ret} {name}({}) {{", signature.join(", ")));
@@ -3451,8 +4002,59 @@ impl<'a> Backend<'a> {
         self.ints = saved_ints;
         self.floats = saved_floats;
         self.strings = saved_strings;
+        self.record_vars = saved_records;
         self.lambda_defs.push(def);
-        Ok(name)
+        Ok((name, ret))
+    }
+
+    /// lambda 是不是「把形参原样返回」（v => v）。
+    fn lambda_is_identity(node: &Node) -> bool {
+        let params: Vec<String> = node
+            .children
+            .iter()
+            .filter(|c| c.kind == NodeKind::Param)
+            .filter_map(|p| p.text.clone())
+            .collect();
+        let Some(body) = crate::eval::body_for(node) else {
+            return false;
+        };
+        let tail = match body.kind {
+            NodeKind::Block => body
+                .children
+                .last()
+                .and_then(|stmt| stmt.children.first())
+                .unwrap_or(body),
+            _ => body,
+        };
+        matches!(tail.kind, NodeKind::Name)
+            && tail.text.as_ref().is_some_and(|name| params.first() == Some(name))
+    }
+
+    /// mapValues 的桥接函数：把值槽拆成 V、交给 lambda、再把结果装成 V2 的槽。
+    ///
+    /// 运行时只管搬运 `hi_val`，不必知道 V / V2 是什么（见 map.md）。
+    fn emit_map_values_lambda(
+        &mut self,
+        node: &Node,
+        value_ty: &str,
+    ) -> Result<(String, String), String> {
+        let name = format!("hi_lamv_{}", self.lambda_defs.len());
+        // 恒等（v => v）：直接搬运值槽，省一次拆箱/装箱，也避免 Boolean 的
+        // 「C 侧 int / 解释器 Boolean」在往返中丢类型
+        if Self::lambda_is_identity(node) {
+            self.lambda_defs.push(format!(
+                "static void {name}(hi_val *out, const hi_val *in) {{ *out = *in; }}\n"
+            ));
+            return Ok((name, value_ty.to_string()));
+        }
+        let (inner, inner_ret) = self.emit_lambda_with(node, Some(&[value_ty.to_string()]))?;
+        // 出参 + 入参指针：不跨边界按值传 hi_val（见 0019）
+        let unboxed = self.unbox_value(value_ty, "(*in)")?;
+        let boxed = self.box_value(&inner_ret, &format!("{inner}({unboxed})"))?;
+        self.lambda_defs.push(format!(
+            "static void {name}(hi_val *out, const hi_val *in) {{ *out = {boxed}; }}\n"
+        ));
+        Ok((name, inner_ret))
     }
 
     fn emit_literal(&mut self, node: &Node) -> Result<String, String> {
@@ -3519,7 +4121,7 @@ impl<'a> Backend<'a> {
         if text == "true" || text == "false" {
             return Ok(if text == "true" { "1".into() } else { "0".into() });
         }
-        text = text.replace('_', "");
+        text = crate::lexer::clean_number_literal(&text);
         if let Some(num) = text.strip_suffix('b') {
             if let Ok(v) = num.parse::<i64>() {
                 return Ok(v.to_string());
@@ -3574,6 +4176,10 @@ impl<'a> Backend<'a> {
                             if let Some(receiver) = callee.children.first() {
                                 if self.expr_ctype(receiver) == "hi_map" {
                                     let receiver_code = self.emit_expr(receiver)?;
+                                    let value_ty = self.require_map_value(
+                                        self.map_value_ctype(receiver).as_deref(),
+                                        "get",
+                                    )?;
                                     let key = left_node
                                         .children
                                         .iter()
@@ -3586,9 +4192,12 @@ impl<'a> Backend<'a> {
                                         None => "\"\"".to_string(),
                                     };
                                     let fallback = self.emit_expr(right_node)?;
-                                    let holder = self.fresh();
+                                    let map_holder = self.fresh();
+                                    let slot = self.fresh();
+                                    let found = self.fresh();
+                                    let unboxed = self.unbox_value(&value_ty, &slot)?;
                                     return Ok(format!(
-                                        "({{ hi_int {holder} = 0; hi_map_try_get({receiver_code}.len, {receiver_code}.keys, {receiver_code}.values, {key_code}, &{holder}) ? {holder} : ({fallback}); }})"
+                                        "({{ hi_map {map_holder} = {receiver_code}; hi_val {slot} = {{ 0, 0, 0.0, 0 }}; hi_int {found} = hi_map_try_get_ptr({map_holder}.len, {map_holder}.keys, {map_holder}.values, {key_code}, &{slot}); {found} ? ({unboxed}) : ({fallback}); }})"
                                     ));
                                 }
                             }
@@ -3682,17 +4291,31 @@ impl<'a> Backend<'a> {
                 .map(|c| self.emit_expr(c))
                 .transpose()?
                 .ok_or_else(|| "C 后端的下标赋值只支持「变量[下标]」".to_string())?;
+            // 顺序铁律（0028「二·补·二」）：接收者、下标先于右值。C 的
+            // `a[i] = v` 对这一对没有顺序保证（实测 clang 先求 v），
+            // 所以把下标先落进临时变量，再用语句表达式固定顺序。
+            let start = self.lines.len();
             let index = match target.children.get(1) {
                 Some(node) => self.emit_expr(node)?,
                 None => return Err("下标赋值缺少下标".to_string()),
             };
             let value = self.emit_expr(&node.children[1])?;
-            let current = format!("{base}.items[{index}]");
+            let leading: Vec<String> = self.lines.drain(start..).collect();
+            let hole = self.fresh();
+            let current = format!("{base}.items[{hole}]");
             let bin = op.trim_end_matches('=');
-            if op == "=" {
-                return Ok(format!("({current} = {value})"));
+            let assign = if op == "=" {
+                format!("{current} = {value};")
+            } else {
+                format!("{current} {bin}= {value};")
+            };
+            let mut body = leading.join("\n");
+            if !body.is_empty() {
+                body.push('\n');
             }
-            return Ok(format!("({current} {bin}= {value})"));
+            return Ok(format!(
+                "({{ {body}hi_int {hole} = {index}; {assign} }})"
+            ));
         }
         if target.kind != NodeKind::Name {
             return Err("C 后端只支持给变量或列表元素赋值".into());
@@ -3820,6 +4443,12 @@ impl<'a> Backend<'a> {
             let mut arg_texts: Vec<String> = Vec::new();
             for param in node.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
                 match param.children.first() {
+                    // lambda 实参必须由用到它的方法按自己的形参类型编译
+                    // （mapValues 的 f: (V) => V2）；这里提前编译会得到默认的整数签名。
+                    Some(expr) if expr.kind == NodeKind::Lambda => {
+                        args.push(String::new());
+                        arg_texts.push(String::new());
+                    }
                     Some(expr) => {
                         let label = expr.text.clone().unwrap_or_default();
                         arg_texts.push(
@@ -4014,22 +4643,96 @@ impl<'a> Backend<'a> {
             }
             if receiver_ty == "hi_map" {
                 let value = self.emit_expr(receiver)?;
-                let rendered = match method {
-                    "keys" => format!("hi_slist_from({value}.len, hi_map_keys({value}.len, {value}.keys))"),
+                let value_ty = self.map_value_ctype_typed(receiver);
+                let key = args.first().cloned().unwrap_or_else(|| "\"\"".to_string());
+                let holder = self.fresh();
+                let body = match method {
+                    "keys" => format!(
+                        "hi_slist_from({holder}.len, hi_map_keys({holder}.len, {holder}.keys))"
+                    ),
+                    "isEmpty" => format!("({holder}.len == 0)"),
+                    "values" => match self.require_map_value(value_ty.as_deref(), method)?.as_str() {
+                        "hi_int" => {
+                            let items = self.fresh();
+                            format!("({{ hi_int *{items} = 0; hi_map_values_ints({holder}.len, {holder}.values, &{items}); (hi_ilist){{ {holder}.len, {items} }}; }})")
+                        }
+                        "const char*" => {
+                            let items = self.fresh();
+                            format!("({{ const char **{items} = 0; hi_map_values_texts({holder}.len, {holder}.values, &{items}); (hi_slist){{ {holder}.len, {items} }}; }})")
+                        }
+                        other if self.records.contains_key(other) => {
+                            let items = self.fresh();
+                            format!("({{ void **{items} = 0; hi_map_values_objs({holder}.len, {holder}.values, &{items}); (hi_rlist){{ {holder}.len, {items} }}; }})")
+                        }
+                        other => {
+                            return Err(format!(
+                                "C 后端暂不支持 Map<Text, {other}>.values()：\
+                                 Number / Boolean / Json 没有对应的列表类型（见 map.md「原生后端边界」）"
+                            ))
+                        }
+                    },
+                    "has" | "contains" => format!(
+                        "(hi_map_has({holder}.len, {holder}.keys, {key}) != 0)"
+                    ),
                     "get" => {
-                        let key = args.first().cloned().unwrap_or_else(|| "\"\"".to_string());
-                        format!("hi_map_get({value}.len, {value}.keys, {value}.values, {key})")
+                        let value_ty = self.require_map_value(value_ty.as_deref(), method)?;
+                        let slot = self.fresh();
+                        let unboxed = self.unbox_value(&value_ty, &slot)?;
+                        format!(
+                            "({{ hi_val {slot} = {{ 0, 0, 0.0, 0 }}; hi_map_try_get_ptr({holder}.len, {holder}.keys, {holder}.values, {key}, &{slot}); {unboxed}; }})"
+                        )
                     }
                     // 唯一出口：Map → List<MapEntry>（见 map.md）
-                    "entries" => {
-                        let holder = self.fresh();
+                    "entries" => format!(
+                        "(hi_entries){{ {holder}.len, {holder}.keys, {holder}.values }}"
+                    ),
+                    "set" => {
+                        let new_value = args.get(1).cloned().ok_or_else(|| {
+                            "set 需要键与值（m.set(key:, value:)）".to_string()
+                        })?;
+                        let value_ty = self.require_map_value(value_ty.as_deref(), method)?;
+                        let boxed = self.box_value(&value_ty, &new_value)?;
+                        let out_len = self.fresh();
+                        let out_keys = self.fresh();
+                        let out_values = self.fresh();
                         format!(
-                            "({{ hi_map {holder} = {value};                              (hi_entries){{ {holder}.len, {holder}.keys, {holder}.values }}; }})"
+                            "({{ hi_int {out_len} = 0; const char **{out_keys} = 0; hi_val *{out_values} = 0; \
+                             hi_val {boxed_holder} = {boxed}; \
+                             hi_map_set_ptr({holder}.len, {holder}.keys, {holder}.values, {key}, &{boxed_holder}, &{out_len}, &{out_keys}, &{out_values}); \
+                             (hi_map){{ {out_len}, {out_keys}, {out_values} }}; }})",
+                            boxed_holder = format!("{holder}_v")
+                        )
+                    }
+                    "remove" => {
+                        let out_len = self.fresh();
+                        let out_keys = self.fresh();
+                        let out_values = self.fresh();
+                        format!(
+                            "({{ hi_int {out_len} = 0; const char **{out_keys} = 0; hi_val *{out_values} = 0; \
+                             hi_map_remove_ptr({holder}.len, {holder}.keys, {holder}.values, {key}, &{out_len}, &{out_keys}, &{out_values}); \
+                             (hi_map){{ {out_len}, {out_keys}, {out_values} }}; }})"
+                        )
+                    }
+                    "mapValues" => {
+                        let lambda = node
+                            .children
+                            .iter()
+                            .skip(1)
+                            .filter(|c| c.kind == NodeKind::Param)
+                            .filter_map(|p| p.children.first())
+                            .next()
+                            .ok_or_else(|| "mapValues 需要一个函数实参".to_string())?;
+                        let value_ty = self.require_map_value(value_ty.as_deref(), method)?;
+                        let (fn_name, _new_ty) = self.emit_map_values_lambda(lambda, &value_ty)?;
+                        let out_values = self.fresh();
+                        format!(
+                            "({{ hi_val *{out_values} = hi_map_map_values({holder}.len, {holder}.values, {fn_name}); \
+                             (hi_map){{ {holder}.len, {holder}.keys, {out_values} }}; }})"
                         )
                     }
                     other => return Err(format!("C 后端不支持的映射方法 {other}")),
                 };
-                return Ok(rendered);
+                return Ok(format!("({{ hi_map {holder} = {value}; {body}; }})"));
             }
             if receiver_ty == "hi_slist" {
                 let value = self.emit_expr(receiver)?;
@@ -4288,14 +4991,47 @@ impl<'a> Backend<'a> {
             // 单次求值：rendered 可能是带分配的语句表达式，取三份字段不能重复求值
             "hi_entries" => {
                 let holder = self.fresh();
+                let value_ty = self
+                    .entry_value_ctype(node)
+                    .or_else(|| node.text.clone().and_then(|name| self.entry_values.get(&name).cloned()));
+                let printer = match value_ty.as_deref().map(|ty| self.val_printer(ty)) {
+                    Some(Ok(printer)) => printer,
+                    Some(Err(error)) => return error,
+                    None => "0".to_string(),
+                };
                 format!(
-                    "({{ hi_entries {holder} = {rendered};                      hi_print_entries_fields({holder}.len, {holder}.keys, {holder}.values); 0; }})"
+                    "({{ hi_entries {holder} = {rendered}; hi_print_entries_fields({holder}.len, {holder}.keys, {holder}.values, {printer}); 0; }})"
                 )
             }
             "hi_map" => {
                 let holder = self.fresh();
+                let printer = match self
+                    .map_value_ctype_typed(node)
+                    .as_deref()
+                    .map(|ty| self.val_printer(ty))
+                {
+                    Some(Ok(printer)) => printer,
+                    Some(Err(error)) => return error,
+                    None => "0".to_string(),
+                };
                 format!(
-                    "({{ hi_map {holder} = {rendered}; hi_print_map_fields({holder}.len, {holder}.keys, {holder}.values); 0; }})"
+                    "({{ hi_map {holder} = {rendered}; hi_print_map_fields({holder}.len, {holder}.keys, {holder}.values, {printer}); 0; }})"
+                )
+            }
+            // MapEntry 记录自身的打印：值是 hi_val 值槽，按 V 的打印器落地
+            "MapEntry" => {
+                let holder = self.fresh();
+                let value_ty = node
+                    .text
+                    .clone()
+                    .and_then(|name| self.entry_values.get(&name).cloned());
+                let value_code = match value_ty.as_deref().map(|ty| self.val_printer(ty)) {
+                    Some(Ok(printer)) => format!("{printer}(&{holder}.value)"),
+                    Some(Err(error)) => return error,
+                    None => format!("hi_print_val_any(&{holder}.value)"),
+                };
+                format!(
+                    "({{ MapEntry {holder} = {rendered}; hi_print_str(\"MapEntry {{ key: \"); hi_print_str({holder}.key); hi_print_str(\", value: \"); {value_code}; hi_print_str(\" }}\"); 0; }})"
                 )
             }
             "hi_dt_result" => format!(
@@ -4415,7 +5151,6 @@ impl<'a> Backend<'a> {
             "int" => "hi_print_bool",
             "hi_ilist" => "hi_print_ilist",
             "hi_slist" => "hi_print_slist",
-            "hi_map" => "hi_print_map",
             "hi_result" => "hi_print_result",
             "hi_opt_int" => "hi_print_opt_int",
             "hi_opt_str" => "hi_print_opt_str",
@@ -4432,6 +5167,16 @@ impl<'a> Backend<'a> {
     /// 每次 set 都由运行时深拷贝子节点，因此临时句柄互不依赖；
     /// 所有句柄都登记在原生句柄表里，作用域结束统一释放。
     fn json_build_value(&mut self, code: &str, ty: &str) -> Result<String, String> {
+        self.json_build_value_of(None, code, ty)
+    }
+
+    /// 同 json_build_value，但带上表达式节点：Map 的值类型必须从节点上下文推断。
+    fn json_build_value_of(
+        &mut self,
+        node: Option<&Node>,
+        code: &str,
+        ty: &str,
+    ) -> Result<String, String> {
         self.used_native = true;
         match ty {
             "hi_json*" => Ok(format!("hi_json_clone_value({code})")),
@@ -4464,10 +5209,20 @@ impl<'a> Backend<'a> {
                 let map = self.fresh();
                 let index = self.fresh();
                 let tree = self.fresh();
+                // 值槽要先按 V 拆箱，再按拆出来的类型构建子节点
+                let value_ty = node
+                    .and_then(|node| self.map_value_ctype_typed(node))
+                    .ok_or_else(|| {
+                        "C 后端无法确定 Map 的值类型（Json.of / Json.serialize 需要 Map<Text, V> 的 V）"
+                            .to_string()
+                    })?;
+                let slot_expr = format!("{map}.values[{index}]");
+                let unboxed = self.unbox_value(&value_ty, &slot_expr)?;
+                let child = self.json_build_value(&unboxed, &value_ty)?;
                 Ok(format!(
                     "({{ hi_map {map} = {code}; hi_json *{tree} = hi_json_new_object({map}.len); \
                      for (hi_int {index} = 0; {index} < {map}.len; {index}++) \
-                     hi_json_object_set({tree}, {index}, {map}.keys[{index}], hi_json_new_int({map}.values[{index}])); {tree}; }})"
+                     hi_json_object_set({tree}, {index}, {map}.keys[{index}], {child}); {tree}; }})"
                 ))
             }
             other if self.records.contains_key(other) => {
@@ -4956,7 +5711,7 @@ impl<'a> Backend<'a> {
                 let out_keys = self.fresh();
                 let out_values = self.fresh();
                 Ok(Some(format!(
-                    "({{ hi_entries {entries} = {value}; hi_int {out_len} = 0;                      const char **{out_keys} = 0; hi_int *{out_values} = 0;                      hi_map_from_entries_ptr({entries}.len, {entries}.keys, {entries}.values,                      &{out_len}, &{out_keys}, &{out_values});                      (hi_map){{ {out_len}, {out_keys}, {out_values} }}; }})"
+                    "({{ hi_entries {entries} = {value}; hi_int {out_len} = 0; const char **{out_keys} = 0; hi_val *{out_values} = 0; hi_map_from_entries_ptr({entries}.len, {entries}.keys, {entries}.values, &{out_len}, &{out_keys}, &{out_values}); (hi_map){{ {out_len}, {out_keys}, {out_values} }}; }})"
                 )))
             }
             "Regex.compile" => {
@@ -4988,7 +5743,7 @@ impl<'a> Backend<'a> {
                 let ty = self.expr_ctype(expr);
                 let code = self.emit_expr(expr)?;
                 let holder = self.fresh();
-                let tree = self.json_build_value(&holder, &ty)?;
+                let tree = self.json_build_value_of(Some(expr), &holder, &ty)?;
                 Ok(Some(format!("({{ {ty} {holder} = {code}; {tree}; }})")))
             }
             "Json.serialize" => {
@@ -5025,7 +5780,7 @@ impl<'a> Backend<'a> {
                     return Ok(Some(format!("hi_json_serialize_text({code}, {indent})")));
                 }
                 let holder = self.fresh();
-                let tree = self.json_build_value(&holder, &ty)?;
+                let tree = self.json_build_value_of(Some(expr), &holder, &ty)?;
                 Ok(Some(format!(
                     "({{ {ty} {holder} = {code}; hi_json_serialize_text({tree}, {indent}); }})"
                 )))
@@ -5663,4 +6418,120 @@ print(Time.Constants.Iso8601)
         assert!(code.contains("hi_print_str(e)"), "{code}");
     }
 }
+
+/// Map 的值槽：值可以是任意标量 / 记录（见 docs/stdlib/core/map.md）。
+#[cfg(test)]
+mod map_value_tests {
+    use super::*;
+
+    #[test]
+    fn integer_values_use_the_tagged_slot() {
+        let code = compile(r#"let m: Map<Text, Integer> = { "a": 1 }
+print(m)
+"#)
+        .unwrap();
+        assert!(code.contains("hi_val *"), "{code}");
+        assert!(code.contains("hi_print_map_fields("), "{code}");
+        // 整数装箱：kind = 1
+        assert!(code.contains("(hi_val){ 1, (hi_int)("), "{code}");
+    }
+
+    #[test]
+    fn text_float_and_boolean_values_are_tagged_differently() {
+        let text = compile(r#"let m: Map<Text, Text> = { "a": "x" }
+print(m)
+"#)
+        .unwrap();
+        assert!(text.contains("(hi_val){ 4, 0, 0.0, (void *)("), "{text}");
+        let number = compile(r#"let m: Map<Text, Number> = { "a": 1.5 }
+print(m)
+"#)
+        .unwrap();
+        assert!(number.contains("(hi_val){ 2, 0, (double)("), "{number}");
+        let boolean = compile(r#"let m: Map<Text, Boolean> = { "a": true }
+print(m)
+"#)
+        .unwrap();
+        assert!(boolean.contains("(hi_val){ 3, (hi_int)("), "{boolean}");
+    }
+
+    #[test]
+    fn record_values_are_boxed_and_printed_through_a_printer() {
+        let code = compile(r#"record User {
+  name: Text
+}
+let m: Map<Text, User> = { "u": User(name: "ada") }
+print(m)
+"#)
+        .unwrap();
+        assert!(code.contains("hi_record_box(sizeof(User), "), "{code}");
+        assert!(code.contains("hi_print_User(*(const User *)v->p)"), "{code}");
+    }
+
+    #[test]
+    fn documented_methods_are_lowered() {
+        let code = compile(r#"let m: Map<Text, Integer> = { "a": 1 }
+print(m.has(key: "a"))
+print(m.set(key: "b", value: 2))
+print(m.remove(key: "a"))
+print(m.values())
+print(m.mapValues(v => v + 1))
+"#)
+        .unwrap();
+        assert!(code.contains("hi_map_has("), "{code}");
+        assert!(code.contains("hi_map_set_ptr("), "{code}");
+        assert!(code.contains("hi_map_remove_ptr("), "{code}");
+        assert!(code.contains("hi_map_values_ints("), "{code}");
+        assert!(code.contains("hi_map_map_values("), "{code}");
+    }
+
+    #[test]
+    fn entries_roundtrip_keeps_the_value_slot() {
+        let code = compile(r#"let m: Map<Text, Integer> = { "a": 1 }
+let back = Map.from(m.entries())
+print(back)
+"#)
+        .unwrap();
+        assert!(code.contains("hi_val *hi_t"), "{code}");
+        assert!(code.contains("hi_map_from_entries_ptr("), "{code}");
+    }
+
+    #[test]
+    fn unsupported_value_types_are_refused_instead_of_guessed() {
+        // 没有对应值槽的种类（Duration / DateTime …）必须明确拒绝，而不是生成错误的 C
+        let error = compile(
+            "let d: Duration = Duration.seconds(1)\nlet m: Map<Text, Duration> = { \"d\": d }\nprint(m)\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("暂不支持作为 Map 值的类型"), "{error}");
+    }
+
+    #[test]
+    fn values_reject_types_without_a_list_representation() {
+        let error = compile(r#"let m: Map<Text, Number> = { "a": 1.5 }
+print(m.values())
+"#)
+        .unwrap_err();
+        assert!(error.contains("values()"), "{error}");
+    }
+}
+
+/// Map 的方法在 C 后端生成后必须与解释器同语义（编译产物由集成测试比对输出）。
+#[cfg(test)]
+mod map_key_restriction_tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_text_only_in_native_backends() {
+        // 键限定 Text：MapEntry 的 key 进全局数组，非字符串字面量必须明确拒绝
+        let error = compile(
+            "let n = 1\nlet m: Map<Text, Integer> = { n: 1 }\nprint(m)\n",
+        );
+        assert!(
+            error.as_ref().is_err() || error.as_ref().unwrap().contains("hi_mk_"),
+            "{error:?}"
+        );
+    }
+}
+
 

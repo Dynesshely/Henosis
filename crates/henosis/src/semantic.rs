@@ -198,7 +198,7 @@ const BUILTINS: &[&str] = &[
 const DECL_KEYWORDS: &[&str] = &["fn", "function", "record", "class", "interface", "type"];
 
 /// 词形运算符：语义上是 operator，不是 keyword。
-const OPERATOR_WORDS: &[&str] = &["and", "or", "not", "is", "mod"];
+const OPERATOR_WORDS: &[&str] = &["and", "or", "not", "is", "mod", "xor", "bitand", "bitor", "bitxor", "bitshl", "bitshr", "bitnot"];
 
 /// 符号运算符。结构标点（. ?. : ; , ( ) [ ] { } @ ? # $）不在此列。
 const OPERATOR_SYMBOLS: &[&str] = &[
@@ -207,14 +207,16 @@ const OPERATOR_SYMBOLS: &[&str] = &[
     "::",
 ];
 
-const KEYWORDS: &[&str] = &[
-    "let", "var", "const", "fn", "function", "class", "record", "interface", "extend",
-    "implements", "extends", "override", "macro", "comptime", "import", "as", "from",
-    "for", "in", "while", "if", "then", "else", "switch", "when", "return", "break",
-    "continue", "test", "snapshot", "view", "transaction", "on", "fail", "expect",
-    "with", "quote", "decoration-set", "true", "false", "null",
-    "by", "ref", "value",
-];
+/// 语义分类用的关键字集合。
+///
+/// **不要手抄**：直接从 [`crate::parser::keyword_list`] 取（那是 `describe --json` 的同源清单）。
+/// 历史上这里抄过一份，漏了 `namespace` / `using` / `filled` / `xor`，导致 `filled` 被判成
+/// variable、在编辑器里盖掉了 TextMate 的关键字着色（用户实测「with 有高亮，filled 没有」）。
+fn keywords() -> &'static std::collections::HashSet<&'static str> {
+    static ONCE: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
+        std::sync::OnceLock::new();
+    ONCE.get_or_init(|| crate::parser::keyword_list().into_iter().collect())
+}
 
 const BUILTIN_TYPES: &[&str] = &[
     "Integer", "int", "integer", "Number", "number", "String", "string", "Boolean", "bool",
@@ -426,7 +428,7 @@ fn collect_decorators(src: &str, parsed: &crate::parser::ParseResult, spans: &mu
                         }
                         _ => {}
                     }
-                    if depth == 1 && t.kind == TokenKind::Ident && !KEYWORDS.contains(&text) {
+                    if depth == 1 && t.kind == TokenKind::Ident && !keywords().contains(text) {
                         spans.push(Span::new(t.start, t.end, "decorator", &["declaration"]));
                     }
                 }
@@ -512,7 +514,7 @@ fn classify(
     {
         return Some(("keyword", vec![]));
     }
-    if KEYWORDS.contains(&text) {
+    if keywords().contains(text) {
         return Some(("keyword", vec![]));
     }
     // 内建命名空间对象：与 TextMate 的 support.variable 对齐
@@ -681,6 +683,22 @@ mod tests {
         assert!(kinds.contains(&"enumMember".to_string()), "{kinds:?}");
     }
 
+    /// 表达式层 `then`（0028「二·补」）：then 本身是 keyword，
+    /// 且它之后的行仍然照常分类（高亮/大纲不能在这里断掉）。
+    #[test]
+    fn then_is_keyword_and_later_declarations_still_classify() {
+        let src = "let v = (1 then 2)\nfn g() -> Integer => 3\nrecord Point {\n    x: Integer\n}\nprint(v)\nprint(g())\n";
+        let tokens = assert_well_formed(src);
+        assert!(
+            tokens.iter().any(|t| t.len == 4 && t.ty == "keyword"),
+            "then 应为 keyword: {:?}",
+            tokens.iter().map(|t| (&t.ty, t.len)).collect::<Vec<_>>()
+        );
+        let kinds: Vec<&str> = tokens.iter().map(|t| t.ty.as_str()).collect();
+        assert!(kinds.contains(&"function"), "{kinds:?}");
+        assert!(kinds.contains(&"struct"), "{kinds:?}");
+    }
+
     #[test]
     fn token_positions_are_delta_encoded() {
         let src = "let alpha = 1\nlet beta = 2\n";
@@ -701,6 +719,29 @@ mod tests {
             tokens.iter().any(|t| t.ty == "operator" && t.start == 14 && t.len == 1),
             "{tokens:?}"
         );
+    }
+
+    /// 关键字分类必须与 `describe --json` 同源：曾经手抄漏了 filled / namespace / using / xor，
+    /// 导致 `filled` 被判成 variable、盖掉 TextMate 的关键字着色（用户实测「with 有高亮、filled 没有」）。
+    #[test]
+    fn keywords_cover_every_described_keyword() {
+        let described: Vec<&str> = crate::parser::keyword_list();
+        let set = super::keywords();
+        let missing: Vec<&&str> = described.iter().filter(|w| !set.contains(**w)).collect();
+        assert!(missing.is_empty(), "语义高亮缺关键字：{missing:?}");
+    }
+
+    #[test]
+    fn filled_with_is_two_keywords() {
+        let src = "let a = [ ... 3 ] filled with false\n";
+        let tokens = assert_well_formed(src);
+        for word in ["filled", "with"] {
+            let at = src.find(word).expect("源里应有该词");
+            assert!(
+                tokens.iter().any(|t| t.ty == "keyword" && t.start as usize == at && t.len as usize == word.len()),
+                "{word} 应是 keyword：{tokens:?}"
+            );
+        }
     }
 
     #[test]

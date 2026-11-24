@@ -12,7 +12,7 @@
 02-fib.henosis 7 1
 02-loop.henosis 4 1
 02-loop.henosis 4 1
-02-primes.henosis 23 1
+02-primes.henosis 25 1
 02-some-candies.henosis 5 1
 03-bindings.henosis 4 2
 03-list.henosis 4 1

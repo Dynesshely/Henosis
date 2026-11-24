@@ -14,7 +14,7 @@ pub struct Diag {
 pub enum NodeKind {
     Module, Namespace, Using, Import, Decl, TypeAlias, Fn, Class, Record, Interface, Extend, Test, Macro,
     DecorationSet, View, Transaction, For, While, If, Switch, Block, ExprStmt,
-    Literal, Name, DotName, Member, Call, MacroCall, Index, Binary, Unary, Postfix, List, Map, Tuple,
+    Literal, Name, DotName, Member, Call, MacroCall, Index, Binary, Then, Unary, Postfix, List, Map, Tuple,
     Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker, With, Expect, OnFail, ViewItem, ModulePath, Quote, TypeNullable, DecoratedType, Decorator, UnionType, ImportBinding, Wildcard, DefaultValue, Implements, Extends, Partition, Hole, ListFill,
 }
 
@@ -31,7 +31,7 @@ impl NodeKind {
             NodeKind::Block => "Block", NodeKind::ExprStmt => "ExprStmt",
             NodeKind::Literal => "Literal", NodeKind::Name => "Name", NodeKind::DotName => "DotName",
             NodeKind::Member => "Member", NodeKind::Call => "Call", NodeKind::MacroCall => "MacroCall", NodeKind::Index => "Index",
-            NodeKind::Binary => "Binary", NodeKind::Unary => "Unary", NodeKind::Postfix => "Postfix",
+            NodeKind::Binary => "Binary", NodeKind::Then => "Then", NodeKind::Unary => "Unary", NodeKind::Postfix => "Postfix",
             NodeKind::List => "List", NodeKind::Map => "Map", NodeKind::Tuple => "Tuple",
             NodeKind::Lambda => "Lambda", NodeKind::IfExpr => "IfExpr",
             NodeKind::SwitchExpr => "SwitchExpr", NodeKind::Pattern => "Pattern",
@@ -126,6 +126,8 @@ pub fn parse(src: &str) -> ParseResult {
         depth: 0,
         depth_diag: None,
         depth_exceeded: false,
+        defer_when: false,
+        allow_then: false,
     };
     let root = parser.parse_module();
     let mut diags = std::mem::take(&mut parser.diags);
@@ -141,6 +143,20 @@ pub const BLOCK_KEYWORDS: &[&str] = &[
     "fn", "function", "class", "record", "interface", "extend", "macro", "comptime",
     "test", "snapshot", "decoration-set", "view", "transaction",
 ];
+
+/// `then` 右侧以这些词开头时，**整条链归语句层**（隐式块），表达式层不得吞掉它。
+///
+/// 典型用途：`var n = 1 then while n < 3 { ... }` —— init 归循环，`n` 的作用域就是这一对。
+/// 少了这条判定，`while` 会被当成一个变量名解析成表达式，后面的语句就成了不透明区间。
+fn then_rhs_is_statement(word: &str) -> bool {
+    BLOCK_KEYWORDS.contains(&word)
+        || matches!(
+            word,
+            "while" | "if" | "for" | "switch" | "let" | "var" | "const" | "break"
+                | "continue" | "return" | "expect" | "on" | "with" | "override" | "import"
+                | "namespace" | "using" | "type"
+        )
+}
 
 /// 递归下降的嵌套上限。
 ///
@@ -170,6 +186,17 @@ struct Parser<'a> {
     /// 必须停止继续包节点，否则回退路径会**迭代地**把 AST 叠成 n 层深，
     /// 后续递归 walk（打印 / 语义高亮 / drop）照样爆栈。
     depth_exceeded: bool,
+    /// 正在解析 `then` 链的片段：此时不就地消费 `when`，留给整条链一起包。
+    ///
+    /// `A then B when C` 的语义是「守整个左侧表达式」（见 0028 的修订），
+    /// 而不是只守最后一段 B——后者会让 A 无条件生效（真踩过的坑）。
+    defer_when: bool,
+    /// 当前位置允许表达式层 `then`（顺序求值）。
+    ///
+    /// 语句顶层为 false：那里 `A then B` 是**语句序列器**（隐式块），不能被表达式解析器吞掉，
+    /// 否则 `primes[count] = i then count += 1` 会变成 `primes[count] = (i then count += 1)`。
+    /// 括号内、下标内、调用实参、声明右侧为 true（见 0028「二·补」）。
+    allow_then: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -249,15 +276,28 @@ impl<'a> Parser<'a> {
         if !self.enter_depth() {
             return None;
         }
+        // 语句内部先不消费 `when`：它守的是**整个左侧表达式**，
+        // `A then B when C` 要包住整条链，而不是只包最后一段。
+        let saved = self.defer_when;
+        self.defer_when = true;
         let out = self.parse_stmt_inner();
+        self.defer_when = saved;
         self.leave_depth();
         let first = out?;
         // `A then B`：语句序列器，整条链构成一个隐式块（见 0028）
         if !self.at_word("then") {
-            return Some(first);
+            // 自己是链的所有者：强制关掉 defer，否则嵌套语句会继承外层的 true，
+            // 内层 `when` 就永远没人消费（块里的语句全变成不透明区间）。
+            let outer = self.defer_when;
+            self.defer_when = false;
+            let wrapped = self.wrap_when(first);
+            self.defer_when = outer;
+            return Some(wrapped.expect("wrap_when 只会在解析条件失败时返回 None"));
         }
         let start = first.start;
         let mut children = vec![first];
+        let saved = self.defer_when;
+        self.defer_when = true;
         while self.at_word("then") {
             self.pos += 1;
             self.skip_newlines();
@@ -266,9 +306,16 @@ impl<'a> Parser<'a> {
             };
             children.push(next);
         }
+        self.defer_when = saved;
         let mut node = self.node(NodeKind::Block, start);
         node.children = children;
-        Some(node)
+        // 链已完整：`when` 现在包住整条链（守整个左侧表达式）。
+        // 同上，作为链的所有者必须强制关掉 defer 才能消费到它。
+        let outer = self.defer_when;
+        self.defer_when = false;
+        let wrapped = self.wrap_when(node.clone());
+        self.defer_when = outer;
+        Some(wrapped.unwrap_or(node))
     }
 
     fn parse_stmt_inner(&mut self) -> Option<Node> {
@@ -283,6 +330,34 @@ impl<'a> Parser<'a> {
         }
         let start = self.pos;
         let first = self.text();
+        // `(stmt)` 语句分组：用于把 `when` 的守卫范围缩到括号内（见 0028）。
+        // 括号里的 `when` 就地消费，不受外层 `then` 链的 defer 影响。
+        if first == "(" {
+            let save = self.pos;
+            let save_diags = self.diags.len();
+            self.pos += 1;
+            // 这里对 `(` 逐层递归，**必须**走 enter_depth：否则 `((((...))))` 会按括号层数
+            // 真递归下去，MAX_DEPTH 闸门永不触发（实测 20000 层括号直接爆栈，主线程也崩）。
+            if !self.enter_depth() {
+                self.pos = save;
+                self.diags.truncate(save_diags);
+            } else {
+                let saved_defer = self.defer_when;
+                self.defer_when = false;
+                let inner = self.parse_stmt_inner();
+                self.defer_when = saved_defer;
+                self.leave_depth();
+                self.skip_newlines();
+                if let Some(node) = inner {
+                    if self.at_punct(")") {
+                        self.pos += 1;
+                        return Some(node);
+                    }
+                }
+                self.pos = save;
+                self.diags.truncate(save_diags);
+            }
+        }
         if first == "import" { return Some(self.parse_import(start)); }
         if first == "namespace" { return Some(self.parse_dotted_clause(start, NodeKind::Namespace)); }
         if first == "using" { return Some(self.parse_dotted_clause(start, NodeKind::Using)); }
@@ -326,6 +401,11 @@ impl<'a> Parser<'a> {
     /// `stmt when cond` 是单句 `if` 的语法糖（见 0028）：
     /// 一律翻译成 `if cond then stmt`，不再允许 `when` 出现在表达式里。
     fn wrap_when(&mut self, stmt: Node) -> Option<Node> {
+        // `then` 链的片段先攒着：整条链解析完再统一包，
+        // 这样 `A then B when C` 守的是整条链（含 A 的副作用）。
+        if self.defer_when {
+            return Some(stmt);
+        }
         if !self.at_word("when") {
             return Some(stmt);
         }
@@ -340,7 +420,8 @@ impl<'a> Parser<'a> {
             return Some(stmt);
         }
         self.pos += 1;
-        let cond = self.try_parse_expr()?;
+        // 守卫条件里禁用表达式层 then，避免 `x when a then b` 被拆错。
+        let cond = self.try_parse_expr_no_then()?;
         if self.at_word("when") {
             let at = self.tokens.get(self.pos).map(|t| t.start).unwrap_or(0);
             self.diags.push(Diag {
@@ -370,6 +451,9 @@ impl<'a> Parser<'a> {
         }
         if self.at_punct("=") {
             self.pos += 1;
+            // 声明右侧的 `then` **归语句层**：`let v = a then b` 读作 `{ let v = a; b }`，
+            // 即先把 v 定为 a，再把 b 当后续语句执行（v 的作用域就是这一对，见 0028 二）。
+            // 要在声明里写表达式序列，用括号：`let v = (a then b)`。
             match self.try_parse_expr() {
                 Some(expr) => children.push(expr),
                 None => {
@@ -679,7 +763,7 @@ impl<'a> Parser<'a> {
         }
         if self.at_punct("=") {
             self.pos += 1;
-            if let Some(expr) = self.try_parse_expr() {
+            if let Some(expr) = self.try_parse_expr_allow_then() {
                 children.push(expr);
             }
         }
@@ -714,7 +798,8 @@ impl<'a> Parser<'a> {
         }
 
         if matches!(kind, NodeKind::If | NodeKind::While) {
-            if let Some(c) = self.try_parse_expr() { children.push(c); }
+            // 条件里禁用表达式层 then（见 0028「二·补」的禁用上下文）。
+            if let Some(c) = self.try_parse_expr_no_then() { children.push(c); }
             self.skip_newlines();
             if kind == NodeKind::If && self.at_word("then") {
                 self.pos += 1;
@@ -1614,10 +1699,68 @@ impl<'a> Parser<'a> {
     fn try_parse_expr(&mut self) -> Option<Node> {
         let save_pos = self.pos;
         let save_diags = self.diags.len();
-        match self.expr(0) {
+        match self.expr_with_then() {
             Some(node) if self.pos > save_pos && self.diags.len() == save_diags => Some(node),
             _ => { self.pos = save_pos; self.diags.truncate(save_diags); None }
         }
+    }
+
+    /// 在「允许表达式层 then」的上下文里解析一条表达式。
+    ///
+    /// 括号内、下标内、调用实参、声明右侧都走这里；用完立刻恢复标志，不会泄漏给外层。
+    fn try_parse_expr_allow_then(&mut self) -> Option<Node> {
+        let saved = self.allow_then;
+        self.allow_then = true;
+        let out = self.try_parse_expr();
+        self.allow_then = saved;
+        out
+    }
+
+    /// 在「禁用表达式层 then」的上下文里解析一条表达式。
+    ///
+    /// 用于 `if` / `while` / `when` 的**条件**：那里的 `then` 属于条件语法本身，
+    /// 不能被顺序求值的 `then` 吞掉（`if a then b` 的 `then` 恒属 `if`）。
+    fn try_parse_expr_no_then(&mut self) -> Option<Node> {
+        let saved = self.allow_then;
+        self.allow_then = false;
+        let out = self.try_parse_expr();
+        self.allow_then = saved;
+        out
+    }
+
+    /// 表达式 + 可选的 `then` 链（见 0028「二·补」）。
+    ///
+    /// `then` 的优先级**低于赋值**：先按常规优先级解析出一整条表达式，再在外层循环接 `then`。
+    /// 这样 `a = b then c` 是 `a = b` 再 `then c`，而不是 `a = (b then c)`；
+    /// 与语句层 `A then B` 的读法一致，避免同名 token 出现两种优先级。
+    fn expr_with_then(&mut self) -> Option<Node> {
+        let mut lhs = self.expr(0)?;
+        loop {
+            if !self.allow_then {
+                break;
+            }
+            let save = self.pos;
+            self.skip_newlines();
+            if !self.at_word("then") {
+                self.pos = save;
+                break;
+            }
+            self.pos += 1;
+            self.skip_newlines();
+            // 右侧是语句关键字 ⇒ 这是语句层的 `then` 链，交给 parse_stmt 处理。
+            if then_rhs_is_statement(self.text()) {
+                self.pos = save;
+                break;
+            }
+            let Some(rhs) = self.expr(0) else {
+                self.pos = save;
+                break;
+            };
+            let start = lhs.start;
+            let end = rhs.end;
+            lhs = Node { kind: NodeKind::Then, start, end, text: None, children: vec![lhs, rhs] };
+        }
+        Some(lhs)
     }
 
     fn expr(&mut self, min_prec: u8) -> Option<Node> {
@@ -1783,7 +1926,7 @@ impl<'a> Parser<'a> {
                     } else {
                         None
                     };
-                    match self.try_parse_expr() {
+                    match self.try_parse_expr_allow_then() {
                         Some(value) => args.push(Node {
                             kind: NodeKind::Param, start: arg_start, end: value.end,
                             text: arg_name, children: vec![value],
@@ -1811,7 +1954,7 @@ impl<'a> Parser<'a> {
             if self.at_punct("[") {
                 let start = node.start;
                 self.pos += 1;
-                let index = self.try_parse_expr();
+                let index = self.try_parse_expr_allow_then();
                 self.skip_newlines();
                 if self.at_punct("]") {
                     self.pos += 1;
@@ -1970,7 +2113,8 @@ impl<'a> Parser<'a> {
             self.skip_newlines();
             if self.at_eof() { break; }
             if self.at_punct(")") { self.pos += 1; break; }
-            match self.try_parse_expr() {
+            // 括号内允许表达式层 `then`：`(a then b)` 是最常用的显式分组写法。
+            match self.try_parse_expr_allow_then() {
                 Some(e) => items.push(e),
                 None => break,
             }
@@ -2012,7 +2156,8 @@ impl<'a> Parser<'a> {
 
     fn parse_if_expr(&mut self, start: usize) -> Option<Node> {
         self.pos += 1;
-        let mut children = vec![self.try_parse_expr()?];
+        // 条件里禁用表达式层 then：`if a then b else c` 的 then 属于 if。
+        let mut children = vec![self.try_parse_expr_no_then()?];
         self.skip_newlines();
         if self.at_word("then") {
             self.pos += 1;
@@ -2033,7 +2178,7 @@ impl<'a> Parser<'a> {
 
     fn parse_switch_expr(&mut self, start: usize) -> Option<Node> {
         self.pos += 1;
-        let scrutinee = self.try_parse_expr()?;
+        let scrutinee = self.try_parse_expr_no_then()?;
         self.skip_newlines();
         if !self.at_punct("{") { return None; }
         let body = self.parse_switch_body();
@@ -2435,13 +2580,25 @@ pub fn member_path(node: &Node) -> Option<String> {
 /// 机器可读清单：关键字、内建类型、运算符与 API 版本。
 ///
 /// 编辑器的高亮表、补全候选、lint 规则都应当从这里取，而不是各自抄一份。
+/// 全部关键字（不含词形运算符之外的分类），**单一事实源**。
+///
+/// `describe_json`、语义高亮的 keyword 分类、补全的关键字同步测试都从这里取；
+/// 以前 semantic.rs 手抄过一份，结果漏了 `namespace` / `using` / `filled` / `xor`，
+/// 导致 `filled` 被当成 variable、盖掉了 TextMate 的关键字着色。
+pub fn keyword_list() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = BLOCK_KEYWORDS.to_vec();
+    out.extend_from_slice(OTHER_KEYWORDS);
+    out
+}
+
+const OTHER_KEYWORDS: &[&str] = &[
+    "let", "var", "const", "import", "namespace", "using", "type", "break",
+    "continue", "with", "expect", "override", "on", "fail", "for", "while",
+    "if", "switch", "then", "when", "quote", "not", "and", "or", "xor", "mod",
+    "is", "true", "false", "null", "by", "ref", "filled",
+];
+
 pub fn describe_json() -> String {
-    const OTHER_KEYWORDS: &[&str] = &[
-        "let", "var", "const", "import", "namespace", "using", "type", "break",
-        "continue", "with", "expect", "override", "on", "fail", "for", "while",
-        "if", "switch", "then", "when", "quote", "not", "and", "or", "xor", "mod",
-        "is", "true", "false", "null", "by", "ref", "filled",
-    ];
     let mut out = String::from("{\"api\":1,\"keywords\":[");
     let mut first = true;
     for word in BLOCK_KEYWORDS.iter().chain(OTHER_KEYWORDS.iter()) {
