@@ -110,13 +110,42 @@ pub struct Backend<'a> {
     /// 静态数组：名字 → 元素
     arrays: Vec<(String, Vec<String>)>,
     lines: Vec<String>,
+    /// 顶层 let/var 提升出的文件作用域变量声明（源序）。
+    ///
+    /// 顶层语句仍在生成的 int main(void) 里按原顺序执行，但**变量本身是全局的**：
+    /// 这样函数体里也能读到 primes / is-composite 这些写在外面的变量（与解释器一致）。
+    global_decls: Vec<String>,
+    /// 全局变量的类型登记：进入函数体清空变量表之后要按它重建（否则函数里查不到类型）。
+    global_regs: Vec<GlobalReg>,
+    /// 当前是否处于顶层语句区（此处的 let/var 可能要提升成全局变量）。
+    at_global_scope: bool,
+    /// 被函数体引用到的名字：只有这些顶层变量需要提升成全局变量。
+    ///
+    /// 其余顶层 let/var 仍然落在入口函数里当局部变量，产物与既有案例保持一致。
+    exported: HashSet<String>,
+}
+
+/// 顶层变量在变量类型表里的登记种类。
+///
+/// 生成变量引用（xs.length / m.entries() / switch 解包……）时要靠这些登记判断类型，
+/// 而函数体开头会清空整张表，所以全局变量必须能原样装回去。
+pub(crate) struct GlobalReg {
+    name: String,
+    tag: &'static str,
+    /// Map / MapEntry 列表的值类型、记录 / 类名（其余登记为空）
+    value: Option<String>,
+    /// Result 变量的载荷形状（tag = "result" 时有效）
+    shape: Option<ResultShape>,
 }
 
 pub fn compile(src: &str) -> Result<String, String> {
-    let parsed = crate::parser::parse(src);
+    let mut parsed = crate::parser::parse(src);
     if let Some(diag) = parsed.diags.first() {
         return Err(format!("语法错误: {}", diag.message));
     }
+    // 连字符标识符（get-primes）在 C / IR 里非法：进生成阶段前统一编码一次，
+    // 之后所有名字查找、产物符号都用编码后的名字（见 names.rs）。
+    crate::names::encode_tree(&mut parsed.root)?;
     // 不透明区间在生成时会被静默丢掉——拒绝生成，而不是产出少了一段的程序
     if let Some((line, text)) = crate::parser::first_opaque(src, &parsed) {
         return Err(format!(
@@ -177,6 +206,10 @@ pub fn compile(src: &str) -> Result<String, String> {
         lambda_defs: Vec::new(),
         arrays: Vec::new(),
         lines: Vec::new(),
+        global_decls: Vec::new(),
+        global_regs: Vec::new(),
+        at_global_scope: false,
+        exported: HashSet::new(),
     };
     backend.collect(&parsed.root);
     backend.emit_program(&parsed.root)?;
@@ -910,6 +943,9 @@ impl<'a> Backend<'a> {
     }
 
     /// 进入新的函数 / 方法体前清空上一轮的变量类型记录。
+    ///
+    /// 顶层 let/var 是全局变量，函数体里同样要能查到它们的类型：清空之后按
+    /// global_regs 装回去（见 GlobalReg）。
     fn reset_var_types(&mut self) {
         self.ints.clear();
         self.floats.clear();
@@ -931,6 +967,152 @@ impl<'a> Backend<'a> {
         self.result_vars.clear();
         self.json_text_results.clear();
         self.json_errors.clear();
+        self.restore_global_regs();
+    }
+
+    /// 把全局变量的类型登记装回（清空变量表之后调用）。
+    fn restore_global_regs(&mut self) {
+        for reg in std::mem::take(&mut self.global_regs) {
+            let name = reg.name.clone();
+            match reg.tag {
+                "int" => {
+                    self.ints.insert(name);
+                }
+                "float" => {
+                    self.floats.insert(name);
+                }
+                "str" => {
+                    self.strings.insert(name);
+                }
+                "list" => {
+                    self.lists.insert(name);
+                }
+                "slist" => {
+                    self.str_lists.insert(name);
+                }
+                "rlist" => {
+                    self.record_lists
+                        .insert(name, reg.value.clone().unwrap_or_default());
+                }
+                "record" => {
+                    self.record_vars
+                        .insert(name, reg.value.clone().unwrap_or_default());
+                }
+                "class" => {
+                    self.class_vars
+                        .insert(name, reg.value.clone().unwrap_or_default());
+                }
+                "map" => {
+                    self.maps.insert(name.clone());
+                    self.map_values
+                        .insert(name, reg.value.clone().unwrap_or_default());
+                }
+                "entry" => {
+                    self.entry_lists.insert(name.clone());
+                    self.entry_values
+                        .insert(name, reg.value.clone().unwrap_or_default());
+                }
+                "cell" => {
+                    self.cells.insert(name);
+                }
+                "dt" => {
+                    self.datetimes.insert(name);
+                }
+                "dur" => {
+                    self.durations.insert(name);
+                }
+                "dt_result" => {
+                    self.dt_results.insert(name);
+                }
+                "regex" => {
+                    self.regexes.insert(name);
+                }
+                "json" => {
+                    self.jsons.insert(name);
+                }
+                "regex_result" => {
+                    self.regex_results.insert(name);
+                }
+                "json_result" => {
+                    self.json_results.insert(name);
+                }
+                "json_text_result" => {
+                    self.json_text_results.insert(name);
+                }
+                "json_error" => {
+                    self.json_errors.insert(name);
+                }
+                "result" => {
+                    if let Some(shape) = reg.shape.clone() {
+                        self.result_vars.insert(name, shape);
+                    }
+                }
+                _ => {}
+            }
+            self.global_regs.push(reg);
+        }
+    }
+
+    /// 顶层声明提升成全局变量之后，按它落地的登记反查种类，记进 global_regs。
+    fn capture_global_reg(&mut self, name: &str) {
+        let mut reg = GlobalReg {
+            name: name.to_string(),
+            tag: "",
+            value: None,
+            shape: None,
+        };
+        if self.lists.contains(name) {
+            reg.tag = "list";
+        } else if self.str_lists.contains(name) {
+            reg.tag = "slist";
+        } else if self.record_lists.contains_key(name) {
+            reg.tag = "rlist";
+            reg.value = self.record_lists.get(name).cloned();
+        } else if self.record_vars.contains_key(name) {
+            reg.tag = "record";
+            reg.value = self.record_vars.get(name).cloned();
+        } else if self.class_vars.contains_key(name) {
+            reg.tag = "class";
+            reg.value = self.class_vars.get(name).cloned();
+        } else if self.maps.contains(name) {
+            reg.tag = "map";
+            reg.value = self.map_values.get(name).cloned();
+        } else if self.entry_lists.contains(name) {
+            reg.tag = "entry";
+            reg.value = self.entry_values.get(name).cloned();
+        } else if self.cells.contains(name) {
+            reg.tag = "cell";
+        } else if self.datetimes.contains(name) {
+            reg.tag = "dt";
+        } else if self.durations.contains(name) {
+            reg.tag = "dur";
+        } else if self.dt_results.contains(name) {
+            reg.tag = "dt_result";
+        } else if self.regexes.contains(name) {
+            reg.tag = "regex";
+        } else if self.jsons.contains(name) {
+            reg.tag = "json";
+        } else if self.regex_results.contains(name) {
+            reg.tag = "regex_result";
+        } else if self.json_results.contains(name) {
+            reg.tag = "json_result";
+        } else if self.json_text_results.contains(name) {
+            reg.tag = "json_text_result";
+        } else if self.json_errors.contains(name) {
+            reg.tag = "json_error";
+        } else if let Some(shape) = self.result_vars.get(name).cloned() {
+            reg.tag = "result";
+            reg.shape = Some(shape);
+        } else if self.ints.contains(name) {
+            reg.tag = "int";
+        } else if self.floats.contains(name) {
+            reg.tag = "float";
+        } else if self.strings.contains(name) {
+            reg.tag = "str";
+        } else {
+            return;
+        }
+        self.global_regs.push(reg);
     }
 
     fn declare_string(&mut self, name: &str) {
@@ -1209,12 +1391,17 @@ impl<'a> Backend<'a> {
             }
         }
 
+        // 顶层变量只有被函数体引用时才提升成全局：其余保持入口函数里的局部变量。
+        self.exported = collect_exported_names(root);
+        // 先登记所有函数的返回类型：顶层初始化表达式可能调用用户函数，
+        // 而 fn_returns 原本是在 emit_fn 里才填的（函数体要晚于入口语句生成）。
         for item in &root.children {
             if item.kind == NodeKind::Fn {
-                self.emit_fn(item)?;
+                self.pre_register_fn_returns(item);
             }
         }
-        // 先把 main 的语句生成好（其间可能产生新的 lambda 定义），再拼装
+        // 顶层语句（入口函数体）先于函数体生成：这里的 let/var 要提升成全局变量，
+        // 函数体里才查得到它们的类型登记（见 reset_var_types）。
         let body_start = self.lines.len();
         self.indent = 1;
         self.line("hi_init();".to_string());
@@ -1234,11 +1421,35 @@ impl<'a> Backend<'a> {
             ) {
                 continue;
             }
+            // 只有**直接的**顶层声明才提升成全局；顶层 if / while 体里的声明留在块内
+            // （块自己会把 at_global_scope 关掉，这里再兜一层）。
+            self.at_global_scope = item.kind == NodeKind::Decl;
             self.emit_stmt(item)?;
+        }
+        self.at_global_scope = false;
+        // 用户写的 main：解释器在顶层语句之后调用它，C 侧把它的函数体内联进入口，
+        // 于是产物里只有一个 int main(void)（入口签名见 0016 / 本条注释）。
+        if let Some(main) = self.user_main(root) {
+            self.emit_user_main_body(&main)?;
         }
         self.line("return 0;".to_string());
         let main_body: Vec<String> = self.lines.split_off(body_start);
 
+        // 全局变量声明必须排在所有函数定义之前（函数体里要引用它们）
+        let global_decls = std::mem::take(&mut self.global_decls);
+        for decl in &global_decls {
+            self.lines.push(decl.clone());
+        }
+        if !global_decls.is_empty() {
+            self.lines.push(String::new());
+        }
+        // 函数体（用户 main 已内联，不再单独生成）
+        let user_main_start = self.user_main(root).map(|node| node.start);
+        for item in &root.children {
+            if item.kind == NodeKind::Fn && Some(item.start) != user_main_start {
+                self.emit_fn(item)?;
+            }
+        }
         // lambda 的静态函数定义（必须在 main 之前）
         for def in std::mem::take(&mut self.lambda_defs) {
             self.lines.push(def);
@@ -1254,6 +1465,63 @@ impl<'a> Backend<'a> {
         self.lines.extend(main_body);
         self.lines.push("}".to_string());
         Ok(())
+    }
+
+    /// 程序里用户写的 main（无参）。重载表取第一条声明，与解释器的 run_entry_main 一致。
+    fn user_main(&self, root: &Node) -> Option<Node> {
+        root.children
+            .iter()
+            .find(|item| {
+                item.kind == NodeKind::Fn
+                    && item.text.as_deref() == Some("main")
+                    && !item.children.iter().any(|c| c.kind == NodeKind::Param)
+            })
+            .cloned()
+    }
+
+    /// 把用户 main 的函数体内联进入口函数。
+    ///
+    /// - main()             → 执行完函数体后落到入口末尾的 return 0;
+    /// - main() -> Integer  → 函数体的值作进程退出码（与 LLVM 后端同一口径；
+    ///   解释器目前忽略这个返回值，见 docs/decisions/0016-c-backend.md）。
+    fn emit_user_main_body(&mut self, node: &Node) -> Result<(), String> {
+        let body = crate::eval::body_for(node)
+            .ok_or_else(|| "main 缺少函数体".to_string())?
+            .clone();
+        let ret = self.return_ctype(node);
+        if ret == "hi_int" || ret == "int" {
+            // 函数体末项的值就是退出码（落到入口末尾的 return 0 之前一定已经返回）
+            self.emit_body(&body, "int")?;
+        } else {
+            self.emit_body(&body, "void")?;
+            // emit_body 在末尾补的 return; 会让 int main(void) 报 -Wreturn-type，
+            // 换成入口自己最后那句 return 0; —— 这里直接丢掉这一行。
+            if self.lines.last().is_some_and(|line| line.trim() == "return;") {
+                self.lines.pop();
+            }
+        }
+        Ok(())
+    }
+
+    /// 只登记返回类型（不动变量表），供入口语句调用用户函数时查表。
+    fn pre_register_fn_returns(&mut self, node: &Node) {
+        let name = self.definition_name(node);
+        let ret = self.return_ctype(node);
+        self.fn_returns.insert(name.clone(), ret.clone());
+        if ret == "hi_map" {
+            if let Some(value) = Self::return_annotation_of(node)
+                .and_then(|annotation| self.map_value_of_annotation(annotation))
+            {
+                self.fn_map_values.insert(name.clone(), value);
+            }
+        }
+        if ret == "hi_rlist" {
+            if let Some(record) = Self::return_annotation_of(node)
+                .and_then(|annotation| self.record_element_of_annotation(annotation))
+            {
+                self.fn_rlist_returns.insert(name, record);
+            }
+        }
     }
 
     /// 生成 hi_print_<记录>(值) —— 与解释器的 Display 完全一致。
@@ -1786,6 +2054,13 @@ impl<'a> Backend<'a> {
                 Ok(())
             }
             NodeKind::ExprStmt => {
+                // break / continue 是带关键字文本、没有子节点的 ExprStmt（见 parser）。
+                if let Some(keyword) = node.text.as_deref() {
+                    if keyword == "break" || keyword == "continue" {
+                        self.line(format!("{keyword};"));
+                        return Ok(());
+                    }
+                }
                 if let Some(inner) = node.children.first() {
                     let value = self.emit_expr(inner)?;
                     if !value.is_empty() {
@@ -1799,6 +2074,10 @@ impl<'a> Backend<'a> {
             NodeKind::For => self.emit_for(node),
             NodeKind::Switch => self.emit_switch(node),
             NodeKind::Block => {
+                // 块里的 let/var 是局部变量：顶层语句区里的块（top-level if / while 体）
+                // 不能把它们提升成全局，否则同名块变量会在文件作用域撞车。
+                let outer_global = self.at_global_scope;
+                self.at_global_scope = false;
                 self.line("{".to_string());
                 self.indent += 1;
                 // 块内若解析了 JSON / 编译了正则，就在块入口记标记、出口归还句柄，
@@ -1818,6 +2097,7 @@ impl<'a> Backend<'a> {
                 }
                 self.indent -= 1;
                 self.line("}".to_string());
+                self.at_global_scope = outer_global;
                 Ok(())
             }
             NodeKind::TypeAlias
@@ -1846,7 +2126,67 @@ impl<'a> Backend<'a> {
         }
     }
 
+    /// 声明：顶层（at_global_scope）时把变量提升成文件作用域全局，函数体里也能引用。
+    ///
+    /// 做法是先生成原有的一行 "T name = 值;"，再拆成
+    ///   - 文件作用域声明 "static T name;"（进 global_decls，排在函数定义之前）
+    ///   - 入口函数里的赋值 "name = 值;"（留在 int main(void) 里，保持源序）
     fn emit_decl(&mut self, node: &Node) -> Result<(), String> {
+        let name = node.text.clone().unwrap_or_default();
+        if !self.at_global_scope || !self.exported.contains(&name) {
+            return self.emit_decl_inner(node);
+        }
+        let start = self.lines.len();
+        let result = self.emit_decl_inner(node);
+        let produced: Vec<String> = self.lines.split_off(start);
+        result?;
+        self.hoist_global_decl(node, produced)
+    }
+
+    /// 把顶层声明的生成结果一分为二：声明进 global_decls，赋值留在入口函数里。
+    fn hoist_global_decl(&mut self, node: &Node, produced: Vec<String>) -> Result<(), String> {
+        let name = node.text.clone().unwrap_or_default();
+        // 从后往前找第一条能拆的 "T name = 值;"：
+        // let x = expr? 会先吐若干行临时变量，可拆的是最后一行。
+        let mut split: Option<(usize, String, String)> = None;
+        for (index, line) in produced.iter().enumerate().rev() {
+            let trimmed = line.trim_end();
+            let Some(body) = trimmed.strip_suffix(';') else {
+                continue;
+            };
+            let Some(at) = body.find(" = ") else {
+                continue;
+            };
+            let declarator = body[..at].trim();
+            if declarator.is_empty() || !declarator.contains(' ') {
+                continue;
+            }
+            split = Some((index, declarator.to_string(), body[at + 3..].to_string()));
+            break;
+        }
+        let Some((index, declarator, value)) = split else {
+            // 没有可拆的声明（例如命名 lambda：它落地成静态函数而不是变量）：
+            // 原样留在入口函数里。
+            self.lines.extend(produced);
+            return Ok(());
+        };
+        self.global_decls.push(format!("static {declarator};"));
+        let indent = produced[index]
+            .len()
+            .saturating_sub(produced[index].trim_start().len());
+        let pad = " ".repeat(indent);
+        for (position, line) in produced.into_iter().enumerate() {
+            if position == index {
+                self.lines.push(format!("{pad}{name} = {value};"));
+            } else {
+                self.lines.push(line);
+            }
+        }
+        self.capture_global_reg(&name);
+        Ok(())
+    }
+
+    fn emit_decl_inner(&mut self, node: &Node) -> Result<(), String> {
         let name = node.text.clone().unwrap_or_default();
         // let x = expr? —— 失败时原样向上返回
         let value_node = node.children.iter().rev().find(|c| {
@@ -2392,6 +2732,13 @@ impl<'a> Backend<'a> {
             NodeKind::DotName => "const char*".to_string(),
             // 前导点隐式成员（.debug / .upper）：解释器求值成不带点的字符串
             NodeKind::DotName => "const char*".to_string(),
+            // 表达式 if：结果类型取 then / else 分支的静态类型
+            NodeKind::IfExpr => node
+                .children
+                .get(2)
+                .or_else(|| node.children.get(1))
+                .map(|branch| self.expr_ctype(branch))
+                .unwrap_or_else(|| "hi_int".to_string()),
             // switch 表达式：结果类型取第一个分支的尾表达式。
             // 尾表达式就是 Ok(v)/Err(e) 的绑定时，类型由被匹配的 Result 决定。
             NodeKind::SwitchExpr => {
@@ -3607,6 +3954,55 @@ impl<'a> Backend<'a> {
                 let body: Vec<String> = self.lines.drain(start..).collect();
                 Ok(format!("({{ {} }})", body.join("\n")))
             }
+            // 表达式位置的 if：let v = if c then a else b
+            // 用 GNU 语句表达式落地：({ T out; if (c) { ...; out = a; } else { ...; out = b; } out; })
+            NodeKind::IfExpr => {
+                let cond = node
+                    .children
+                    .first()
+                    .ok_or_else(|| "if 表达式缺少条件".to_string())?;
+                let then_node = node.children.get(1);
+                let else_node = node.children.get(2);
+                let out_ty = else_node
+                    .or(then_node)
+                    .map(|branch| self.expr_ctype(branch))
+                    .unwrap_or_else(|| "hi_int".to_string());
+                // 分支里的临时语句要挪进各自的块，不能无条件执行。
+                let start = self.lines.len();
+                let cond_code = self.emit_expr(cond)?;
+                let cond_lines: Vec<String> = self.lines.drain(start..).collect();
+                let start = self.lines.len();
+                let then_code = match then_node {
+                    Some(branch) => Some(self.emit_expr(branch)?),
+                    None => None,
+                };
+                let then_lines: Vec<String> = self.lines.drain(start..).collect();
+                let start = self.lines.len();
+                let else_code = match else_node {
+                    Some(branch) => Some(self.emit_expr(branch)?),
+                    None => None,
+                };
+                let else_lines: Vec<String> = self.lines.drain(start..).collect();
+
+                let out = self.fresh();
+                let zero = self.default_return(&out_ty);
+                let mut parts: Vec<String> = cond_lines;
+                parts.push(format!("{out_ty} {out} = {zero};"));
+                parts.push(format!("if ({cond_code}) {{"));
+                parts.extend(then_lines);
+                if let Some(code) = then_code {
+                    parts.push(format!("{out} = {code};"));
+                }
+                parts.push("}".to_string());
+                if let Some(code) = else_code {
+                    parts.push("else {".to_string());
+                    parts.extend(else_lines);
+                    parts.push(format!("{out} = {code};"));
+                    parts.push("}".to_string());
+                }
+                parts.push(format!("{out};"));
+                Ok(format!("({{ {} }})", parts.join("\n")))
+            }
             NodeKind::SwitchExpr => self.emit_switch_expr(node),
             NodeKind::Call => self.emit_call(node),
             // 前导点隐式成员：.debug 在解释器里就是字符串 "debug"（去掉点）
@@ -4325,7 +4721,69 @@ impl<'a> Backend<'a> {
         Ok(format!("({name} {op} {value})"))
     }
 
+    /// 方法调用的接收者若带副作用（调用表达式），返回它以便先落到临时变量。
+    fn receiver_to_hoist(node: &Node) -> Option<Node> {
+        let callee = node.children.first()?;
+        if callee.kind != NodeKind::Member {
+            return None;
+        }
+        let receiver = callee.children.first()?;
+        // Iter.repeat(v) 不是真正的值表达式（无限源），只能由 take 的特例直接消费，
+        // 落地成临时变量反而会丢掉这个形状。
+        if receiver_as_iter_repeat(receiver).is_some() {
+            return None;
+        }
+        match receiver.kind {
+            // 纯读取的接收者（Name / Member / Index / Literal）重复求值没有代价
+            NodeKind::Name | NodeKind::Member | NodeKind::Literal => None,
+            _ => Some(receiver.clone()),
+        }
+    }
+
+    /// 把调用点的接收者换成一个已经落地到临时变量的名字节点。
+    fn replace_receiver(node: &Node, temp: &str) -> Node {
+        let mut cloned = node.clone();
+        let Some(callee) = cloned.children.first_mut() else {
+            return cloned;
+        };
+        let Some(receiver) = callee.children.first_mut() else {
+            return cloned;
+        };
+        let start = receiver.start;
+        receiver.kind = NodeKind::Name;
+        receiver.text = Some(temp.to_string());
+        receiver.children.clear();
+        receiver.start = start;
+        cloned
+    }
+
     fn emit_call(&mut self, node: &Node) -> Result<String, String> {
+        // 方法调用的接收者若是调用表达式，先求值到临时变量再分派：
+        // 内建方法会**多次**展开接收者（take 要 .len 与 .items），
+        // 直接重复求值等于把接收者的副作用执行两遍（见 02-primes 的 get-primes(...).take）。
+        let rewritten;
+        let node = match Self::receiver_to_hoist(node) {
+            Some(receiver) => {
+                let ty = self.expr_ctype(&receiver);
+                let value = self.emit_expr(&receiver)?;
+                let temp = self.fresh();
+                self.line(format!("{ty} {temp} = {value};"));
+                self.declare_typed(&temp, &ty);
+                if ty == "hi_rlist" {
+                    if let Some(record) = self.record_element_of_expr(&receiver) {
+                        self.record_lists.insert(temp.clone(), record);
+                    }
+                } else if ty == "hi_entries" {
+                    if let Some(value_ty) = self.entry_value_ctype(&receiver) {
+                        self.entry_lists.insert(temp.clone());
+                        self.entry_values.insert(temp.clone(), value_ty);
+                    }
+                }
+                rewritten = Self::replace_receiver(node, &temp);
+                &rewritten
+            }
+            None => node,
+        };
         let callee = node
             .children
             .first()
@@ -5936,10 +6394,12 @@ pub(crate) fn unescape_interpolation(text: &str) -> String {
 
 /// 把一段 Henosis 表达式文本解析成节点。
 fn parse_expression(text: &str) -> Result<Node, String> {
-    let parsed = crate::parser::parse(&format!("{text}\n"));
+    let mut parsed = crate::parser::parse(&format!("{text}\n"));
     if let Some(diag) = parsed.diags.first() {
         return Err(format!("插值里的表达式无法解析: {}", diag.message));
     }
+    // 插值片段是临时解析的：同样要过标识符编码，否则引用连字符名字会漏掉。
+    crate::names::encode_tree(&mut parsed.root)?;
     parsed
         .root
         .children
@@ -6206,6 +6666,22 @@ fn receiver_as_iter_repeat(node: &Node) -> Option<Node> {
 }
 
 /// 收集表达式里引用到的名字（用于 lambda 捕获检查）。
+/// 函数体 / 类方法 / extend 方法里引用到的名字。
+///
+/// 顶层 let/var 只在这些名字被引用时才需要提升成全局变量（见 Backend::exported）。
+fn collect_exported_names(root: &Node) -> HashSet<String> {
+    let mut names: Vec<String> = Vec::new();
+    for item in &root.children {
+        if matches!(
+            item.kind,
+            NodeKind::Fn | NodeKind::Class | NodeKind::Interface | NodeKind::Extend
+        ) {
+            collect_names(item, &mut names);
+        }
+    }
+    names.into_iter().collect()
+}
+
 fn collect_names(node: &Node, out: &mut Vec<String>) {
     if node.kind == NodeKind::Name {
         if let Some(name) = &node.text {

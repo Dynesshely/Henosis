@@ -63,6 +63,11 @@
 - `tests/cbackend.rs`：`compiled_output_matches_interpreter` + `cbackend_coverage_baseline`
 - `tests/llvm.rs`：`llvm_output_matches_interpreter` + `llvm_coverage_baseline`
 - `tests/runnable.rs`：22 个可运行用例的期望输出
+- `tests/native_parity.rs`：本轮新补的表达力回归（连字符标识符、顶层变量被函数引用、
+  表达式 `if`、`break` / `continue`、LLVM 下标读写与同名局部变量），同样三路逐字节比
+
+`examples/scenarios/algorithms/02-primes.henosis`（容量 10,000,010 的两个整数列表）现在
+**三路都跑通且输出逐字节一致**；它不在 `examples/runnable` 的计数里，属于场景示例。
 
 两个原生后端覆盖**完全相同**的 28 个用例：
 `hello` `fib` `sum` `countdown` `enumerate` `collections` `records` `switch` `lambdas` `classes`

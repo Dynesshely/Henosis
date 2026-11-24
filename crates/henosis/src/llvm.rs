@@ -121,13 +121,43 @@ pub struct Llvm<'a> {
     record_field_types: HashMap<String, Vec<String>>,
     /// 当前函数入口块里待发射的 alloca（循环内的临时量必须放这里，否则每轮涨栈）
     entry_allocas: Vec<String>,
+    /// 本函数已经用掉的本地槽名：同名变量在不同作用域重新声明时不能再撞名，
+    /// 否则 .ll 会报 "multiple definition of local value named 'i.slot'"。
+    slot_names: HashSet<String>,
+    /// 顶层 let/var 提升出的 internal global：变量名 → 全局符号（如 @g_primes.slot）。
+    globals: HashMap<String, String>,
+    /// 全局符号定义（源序）：(符号, LLVM 类型)。
+    global_defs: Vec<(String, String)>,
+    /// 全局变量的类型登记：进入函数体清空变量表之后按它重建。
+    global_regs: Vec<GlobalReg>,
+    /// 被函数体引用到的顶层变量名：只有这些需要提升成全局。
+    exported: HashSet<String>,
+    /// 循环的跳转目标：break / continue 各一层。
+    break_labels: Vec<String>,
+    continue_labels: Vec<String>,
+    /// 当前块已经以 br / ret 结束：下一条指令前要补一个死块标签。
+    terminated: bool,
+    /// 上一行刚写过标签：再写标签会造出一个空块（IR 不允许），要先补 br。
+    last_was_label: bool,
+}
+
+/// 全局变量在变量类型表里的登记种类（进入函数体后按它重建）。
+///
+/// 生成函数体时变量表会被清空，而全局变量在函数里同样要能查到类型，
+/// 否则 primes[i] / xs.length 这类引用会落成错误的 LLVM 类型。
+struct GlobalReg {
+    name: String,
+    tag: &'static str,
+    value: Option<String>,
 }
 
 pub fn compile(src: &str) -> Result<String, String> {
-    let parsed = crate::parser::parse(src);
+    let mut parsed = crate::parser::parse(src);
     if let Some(diag) = parsed.diags.first() {
         return Err(format!("语法错误: {}", diag.message));
     }
+    // 与 C 后端同一套标识符编码（见 names.rs），产物符号才对得上。
+    crate::names::encode_tree(&mut parsed.root)?;
     // 不透明区间在生成时会被静默丢掉——拒绝生成，而不是产出少了一段的程序
     if let Some((line, text)) = crate::parser::first_opaque(src, &parsed) {
         return Err(format!(
@@ -194,6 +224,15 @@ pub fn compile(src: &str) -> Result<String, String> {
         record_nullable: HashMap::new(),
         record_field_types: HashMap::new(),
         entry_allocas: Vec::new(),
+        slot_names: HashSet::new(),
+        globals: HashMap::new(),
+        global_defs: Vec::new(),
+        global_regs: Vec::new(),
+        exported: HashSet::new(),
+        break_labels: Vec::new(),
+        continue_labels: Vec::new(),
+        terminated: false,
+        last_was_label: false,
     };
     backend.emit_program(&parsed.root)?;
     Ok(backend.finish())
@@ -224,11 +263,96 @@ impl<'a> Llvm<'a> {
     }
 
     fn line(&mut self, text: String) {
+        // 上一个块已经 br / ret 结束（break / continue 之后）：下一条指令前
+        // 必须补一个死块标签，否则 IR 里会出现"终结指令后面还有指令"。
+        let is_label = text.trim_end().ends_with(':');
+        if self.terminated {
+            if is_label {
+                self.terminated = false;
+            } else {
+                let dead = self.fresh_label("dead");
+                let pad = "  ".repeat(self.indent);
+                let _ = writeln!(self.buf, "{pad}{dead}:");
+                self.terminated = false;
+            }
+        }
+        // 两个标签挨在一起 = 空块，IR 不允许：给前一个块补一条跳转。
+        if is_label && self.last_was_label {
+            let pad = "  ".repeat(self.indent);
+            let _ = writeln!(self.buf, "{pad}br label %{}", text.trim_end().trim_end_matches(':'));
+        } else if !is_label && self.last_was_label && text.trim_start().starts_with('}') {
+            // 函数结束时最后留下一个空块：补 unreachable 收尾
+            let pad = "  ".repeat(self.indent);
+            let _ = writeln!(self.buf, "{pad}unreachable");
+        }
+        self.last_was_label = is_label;
         let pad = "  ".repeat(self.indent);
         let _ = writeln!(self.buf, "{pad}{text}");
     }
 
+    /// 本函数内唯一的本地槽名（默认后缀 .slot）。
+    ///
+    /// 同名变量在不同作用域重新声明（两个 for i in ...、两块里各有一个 let x）时，
+    /// 第一次仍然是 %name.slot，之后依次是 %name.slot.1、%name.slot.2……
+    fn slot_name(&mut self, base: &str) -> String {
+        self.slot_name_tagged(base, "slot")
+    }
+
+    /// 带自定义后缀的槽名（.slot / .result / .i / .chunk.counter ...）。
+    fn slot_name_tagged(&mut self, base: &str, tag: &str) -> String {
+        let stem = format!("%{base}.{tag}");
+        if self.slot_names.insert(stem.clone()) {
+            return stem;
+        }
+        loop {
+            self.counter += 1;
+            let candidate = format!("{stem}.{}", self.counter);
+            if self.slot_names.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+
     /// 在函数入口块分配栈槽。循环体里的临时量不能就地 alloca，否则每轮都涨栈。
+    /// 下标表达式统一提升成 i64（列表下标是有符号 64 位）。
+    fn emit_index_expr(&mut self, node: &Node) -> Result<String, String> {
+        let (value, ty) = self.emit_expr(node)?;
+        if ty == "i64" {
+            Ok(value)
+        } else {
+            self.widen(&value, &ty, "i64")
+        }
+    }
+
+    /// 列表第 index 个元素的地址（%hi_ilist / %hi_slist / %hi_rlist 共用）。
+    ///
+    /// 三个结构体的布局都是 { i64 长度, 元素指针* }，因此取第 1 个字段再 GEP 即可，
+    /// 与 C 后端的 xs.items[i] 完全对应（同样不做越界检查）。
+    fn list_element_ptr(
+        &mut self,
+        list_ty: &str,
+        slot: &str,
+        index: &str,
+        element_ty: &str,
+    ) -> String {
+        let items_ty = match list_ty {
+            "%hi_slist" | "%hi_rlist" => "i8*",
+            _ => "i64",
+        };
+        let items_ptr = self.fresh();
+        self.line(format!(
+            "{items_ptr} = getelementptr {list_ty}, {list_ty}* {slot}, i32 0, i32 1"
+        ));
+        let items = self.fresh();
+        let ptr_ty = format!("{items_ty}*");
+        self.line(format!("{items} = load {ptr_ty}, {ptr_ty}* {items_ptr}"));
+        let element_ptr = self.fresh();
+        self.line(format!(
+            "{element_ptr} = getelementptr {element_ty}, {element_ty}* {items}, i64 {index}"
+        ));
+        element_ptr
+    }
+
     fn entry_alloca(&mut self, ty: &str) -> String {
         let name = self.fresh();
         self.entry_allocas.push(format!("{name} = alloca {ty}"));
@@ -498,19 +622,25 @@ impl<'a> Llvm<'a> {
             }
         }
 
+        // 顶层变量只有被函数体引用时才提升成模块级 internal global。
+        self.exported = collect_exported_names(root);
+        // 先生成入口函数：顶层声明在这里提升成全局，之后生成函数体时才查得到它们的类型。
+        let saved = std::mem::take(&mut self.buf);
+        self.emit_main(root)?;
+        let main_body = self.buf.clone();
+        self.buf = saved;
+        // 再生成函数体（用户 main 已经内联进入口，不再单独生成）。
+        let user_main = Self::user_main(root);
+        let user_main_start = user_main.as_ref().map(|node| node.start);
         let mut functions = String::new();
         for item in &root.children {
-            if item.kind == NodeKind::Fn {
+            if item.kind == NodeKind::Fn && Some(item.start) != user_main_start {
                 let saved = std::mem::take(&mut self.buf);
                 self.emit_fn(item)?;
                 functions.push_str(&self.buf);
                 self.buf = saved;
             }
         }
-        let saved = std::mem::take(&mut self.buf);
-        self.emit_main(root)?;
-        let main_body = self.buf.clone();
-        self.buf = saved;
 
         let mut out = String::new();
         out.push_str(LLVM_TYPES_PRELUDE);
@@ -758,6 +888,10 @@ impl<'a> Llvm<'a> {
             let _ = writeln!(out, "{name} = private constant [{len} x i8] c\"{escaped}\"");
         }
         out.push('\n');
+        // 顶层变量的全局存储：internal 表示不导出符号，zeroinitializer 由入口函数赋值
+        for (symbol, ty) in &self.global_defs {
+            let _ = writeln!(out, "{symbol} = internal global {ty} zeroinitializer");
+        }
         for def in std::mem::take(&mut self.lambda_defs) {
             out.push_str(&def);
         }
@@ -793,8 +927,16 @@ impl<'a> Llvm<'a> {
             }
             self.emit_stmt(item)?;
         }
+        // 用户写的 main：解释器在顶层语句之后调用它，这里内联进入口函数。
+        if let Some(main) = Self::user_main(root) {
+            self.emit_user_main(&main)?;
+        }
         self.line("ret i32 0".to_string());
-        let body = std::mem::replace(&mut self.buf, body);
+        let mut body = std::mem::replace(&mut self.buf, body);
+        // 顶层变量：从入口函数的栈槽提升成模块级 internal global
+        body = self.hoist_globals(body);
+        // 用户 main 里显式 return 的值：截断成 i32 作进程退出码
+        body = self.rewrite_returns(body);
         let entry = self.take_entry_allocas();
         let mut out = String::new();
         out.push_str("define i32 @main() {\n");
@@ -805,6 +947,100 @@ impl<'a> Llvm<'a> {
         out.push_str("}\n");
         self.buf = out;
         Ok(())
+    }
+
+    /// 把入口函数里顶层变量的栈槽提升成模块级 internal global。
+    ///
+    /// 顶层 var primes = ... 原本只是 @main 里的一个 alloca；函数体里也要能引用它，
+    /// 所以改成模块级全局，并把入口函数里对它的 load/store 换成全局符号。
+    fn hoist_globals(&mut self, body: String) -> String {
+        let mut names: Vec<String> = self.exported.iter().cloned().collect();
+        names.sort();
+        let mut out = String::new();
+        let mut hoisted: Vec<(String, String, String)> = Vec::new();
+        for line in body.lines() {
+            let trimmed = line.trim();
+            let mut keep = true;
+            for name in &names {
+                let prefix = format!("%{name}.slot");
+                if !trimmed.starts_with(&prefix) {
+                    continue;
+                }
+                let Some(at) = trimmed.find(" = alloca ") else {
+                    continue;
+                };
+                let slot = trimmed[..at].trim().to_string();
+                let ty = trimmed[at + " = alloca ".len()..].trim().to_string();
+                hoisted.push((name.clone(), slot, ty));
+                keep = false;
+                break;
+            }
+            if keep {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        for (name, slot, ty) in hoisted {
+            let symbol = format!("@g_{name}.slot");
+            out = replace_symbol(&out, &slot, &symbol);
+            self.global_defs.push((symbol.clone(), ty));
+            self.globals.insert(name.clone(), symbol);
+            self.capture_global_reg(&name);
+        }
+        out
+    }
+
+    /// 用户写的 main（无参）。重载表取第一条声明，与解释器的 run_entry_main 一致。
+    fn user_main(root: &Node) -> Option<Node> {
+        root.children
+            .iter()
+            .find(|item| {
+                item.kind == NodeKind::Fn
+                    && item.text.as_deref() == Some("main")
+                    && !item.children.iter().any(|c| c.kind == NodeKind::Param)
+            })
+            .cloned()
+    }
+
+    /// 把用户 main 的函数体内联进入口。
+    ///
+    /// - main()             → 执行完落到入口末尾的 ret i32 0；
+    /// - main() -> Integer  → 函数体的值截断成 i32 作退出码（与 C 后端同一口径；
+    ///   解释器目前忽略这个返回值）。
+    fn emit_user_main(&mut self, node: &Node) -> Result<(), String> {
+        let body = crate::eval::body_for(node)
+            .ok_or_else(|| "main 缺少函数体".to_string())?
+            .clone();
+        let ret = self.return_ty(node);
+        if ret == "i64" && self.union_types.is_empty() {
+            self.emit_body(&body, "i64")?;
+        } else {
+            self.emit_body(&body, "void")?;
+        }
+        Ok(())
+    }
+
+    /// 入口函数里的 ret 统一改成 i32（define i32 @main 的返回类型）。
+    fn rewrite_returns(&mut self, body: String) -> String {
+        let mut out = String::new();
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if let Some(operand) = trimmed.strip_prefix("ret i64 ") {
+                let value = self.fresh();
+                let trunc = self.fresh();
+                out.push_str(&format!("  {value} = trunc i64 {operand} to i32\n"));
+                out.push_str(&format!("  {trunc} = add i32 {value}, 0\n"));
+                out.push_str(&format!("  ret i32 {trunc}\n"));
+                continue;
+            }
+            if trimmed == "ret void" {
+                out.push_str("  ret i32 0\n");
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
     }
 }
 impl<'a> Llvm<'a> {
@@ -861,7 +1097,7 @@ impl<'a> Llvm<'a> {
             );
             let field_value = self.fresh();
             let _ = writeln!(head, "  {field_value} = load {ty}, {ty}* {field_ptr}");
-            let slot = format!("%{field}.slot");
+            let slot = self.slot_name(&field);
             let _ = writeln!(head, "  {slot} = alloca {ty}");
             let _ = writeln!(head, "  store {ty} {field_value}, {ty}* {slot}");
             self.slots.insert(field.clone(), slot);
@@ -935,7 +1171,7 @@ impl<'a> Llvm<'a> {
             );
             let field_value = self.fresh();
             let _ = writeln!(head, "  {field_value} = load {ty}, {ty}* {field_ptr}");
-            let slot = format!("%{field}.slot");
+            let slot = self.slot_name(&field);
             let _ = writeln!(head, "  {slot} = alloca {ty}");
             let _ = writeln!(head, "  store {ty} {field_value}, {ty}* {slot}");
             self.slots.insert(field.clone(), slot);
@@ -2561,6 +2797,13 @@ impl<'a> Llvm<'a> {
             // 报「无法确定  的类」（接收者没有名字）。
             // 例外：`[MapEntry(...), ...]` 是 %hi_entries，必须让下面的专用分支先认出来。
             NodeKind::List if !Self::is_mapentry_list(node) => "%hi_ilist".to_string(),
+            // 表达式 if：结果类型取 then / else 分支的静态类型
+            NodeKind::IfExpr => node
+                .children
+                .get(2)
+                .or_else(|| node.children.get(1))
+                .map(|branch| self.expr_type_of(branch))
+                .unwrap_or_else(|| "i64".to_string()),
             NodeKind::Name => {
                 let name = node.text.clone().unwrap_or_default();
                 if let Some(record) = self.record_vars.get(&name) {
@@ -3087,7 +3330,7 @@ impl<'a> Llvm<'a> {
                     continue;
                 }
             }
-            let slot = format!("%{param}.slot");
+            let slot = self.slot_name(&param);
             let _ = writeln!(head, "  {slot} = alloca {ty}");
             let _ = writeln!(head, "  store {ty} %{param}.arg, {ty}* {slot}");
             self.slots.insert(param.clone(), slot);
@@ -4078,6 +4321,154 @@ impl<'a> Llvm<'a> {
         self.json_result_vars.clear();
         self.json_str_result_vars.clear();
         self.json_error_vars.clear();
+        self.slot_names.clear();
+        self.terminated = false;
+        self.last_was_label = false;
+        self.restore_globals();
+    }
+
+    /// 把顶层变量（internal global）登记回变量表：
+    /// 函数体里引用 primes / is-composite 时，槽名直接就是全局符号 @g_xxx.slot。
+    fn restore_globals(&mut self) {
+        let globals = self.globals.clone();
+        for (name, symbol) in globals {
+            self.slots.insert(name, symbol);
+        }
+        let regs = std::mem::take(&mut self.global_regs);
+        for reg in &regs {
+            let name = reg.name.clone();
+            let value = reg.value.clone().unwrap_or_default();
+            match reg.tag {
+                "str" => {
+                    self.str_vars.insert(name);
+                }
+                "float" => {
+                    self.float_vars.insert(name);
+                }
+                "list" => {
+                    self.lists.insert(name);
+                }
+                "slist" => {
+                    self.str_lists.insert(name);
+                }
+                "map" => {
+                    self.map_values.insert(name.clone(), value);
+                    self.maps.insert(name);
+                }
+                "entry" => {
+                    self.entry_values.insert(name.clone(), value);
+                    self.entry_lists.insert(name);
+                }
+                "cell" => {
+                    self.cells.insert(name);
+                }
+                "record" => {
+                    self.record_vars.insert(name, value);
+                }
+                "rlist" => {
+                    self.record_lists.insert(name, value);
+                }
+                "class" => {
+                    self.class_vars.insert(name, value);
+                }
+                "dt" => {
+                    self.datetime_vars.insert(name);
+                }
+                "dur" => {
+                    self.duration_vars.insert(name);
+                }
+                "dt_result" => {
+                    self.dt_result_vars.insert(name);
+                }
+                "regex" => {
+                    self.regex_vars.insert(name);
+                }
+                "json" => {
+                    self.json_vars.insert(name);
+                }
+                "regex_result" => {
+                    self.regex_result_vars.insert(name);
+                }
+                "json_result" => {
+                    self.json_result_vars.insert(name);
+                }
+                "json_str_result" => {
+                    self.json_str_result_vars.insert(name);
+                }
+                "json_error" => {
+                    self.json_error_vars.insert(name);
+                }
+                "record_result" => {
+                    self.record_result_vars.insert(name, value);
+                }
+                "plain_result" => {
+                    self.plain_result_vars.insert(name);
+                }
+                _ => {}
+            }
+        }
+        self.global_regs = regs;
+    }
+
+    /// 顶层声明落地之后，按它登记到的变量表反查种类，记进 global_regs。
+    fn capture_global_reg(&mut self, name: &str) {
+        let mut reg = GlobalReg {
+            name: name.to_string(),
+            tag: "",
+            value: None,
+        };
+        if self.lists.contains(name) {
+            reg.tag = "list";
+        } else if self.str_lists.contains(name) {
+            reg.tag = "slist";
+        } else if self.record_lists.contains_key(name) {
+            reg.tag = "rlist";
+            reg.value = self.record_lists.get(name).cloned();
+        } else if self.record_vars.contains_key(name) {
+            reg.tag = "record";
+            reg.value = self.record_vars.get(name).cloned();
+        } else if self.class_vars.contains_key(name) {
+            reg.tag = "class";
+            reg.value = self.class_vars.get(name).cloned();
+        } else if self.maps.contains(name) {
+            reg.tag = "map";
+            reg.value = self.map_values.get(name).cloned();
+        } else if self.entry_lists.contains(name) {
+            reg.tag = "entry";
+            reg.value = self.entry_values.get(name).cloned();
+        } else if self.cells.contains(name) {
+            reg.tag = "cell";
+        } else if self.datetime_vars.contains(name) {
+            reg.tag = "dt";
+        } else if self.duration_vars.contains(name) {
+            reg.tag = "dur";
+        } else if self.dt_result_vars.contains(name) {
+            reg.tag = "dt_result";
+        } else if self.regex_vars.contains(name) {
+            reg.tag = "regex";
+        } else if self.json_vars.contains(name) {
+            reg.tag = "json";
+        } else if self.regex_result_vars.contains(name) {
+            reg.tag = "regex_result";
+        } else if self.json_result_vars.contains(name) {
+            reg.tag = "json_result";
+        } else if self.json_str_result_vars.contains(name) {
+            reg.tag = "json_str_result";
+        } else if self.json_error_vars.contains(name) {
+            reg.tag = "json_error";
+        } else if let Some(record) = self.record_result_vars.get(name).cloned() {
+            reg.tag = "record_result";
+            reg.value = Some(record);
+        } else if self.plain_result_vars.contains(name) {
+            reg.tag = "plain_result";
+        } else if self.str_vars.contains(name) {
+            reg.tag = "str";
+        } else if self.float_vars.contains(name) {
+            reg.tag = "float";
+        } else {
+            return;
+        }
+        self.global_regs.push(reg);
     }
 
     /// 绑定一个形参：record / class 以指针传入，直接把实参寄存器当作栈槽；
@@ -4130,7 +4521,7 @@ impl<'a> Llvm<'a> {
             self.class_vars.insert(name.to_string(), class.to_string());
             return;
         }
-        let slot = format!("%{name}.slot");
+        let slot = self.slot_name(&name);
         let _ = writeln!(head, "  {slot} = alloca {ty}");
         let _ = writeln!(head, "  store {ty} %{name}.arg, {ty}* {slot}");
         self.slots.insert(name.to_string(), slot);
@@ -4352,6 +4743,17 @@ impl<'a> Llvm<'a> {
         Ok(())
     }
 
+    /// 进入一个循环体：记住 break / continue 的跳转目标。
+    fn push_loop(&mut self, break_label: &str, continue_label: &str) {
+        self.break_labels.push(break_label.to_string());
+        self.continue_labels.push(continue_label.to_string());
+    }
+
+    fn pop_loop(&mut self) {
+        self.break_labels.pop();
+        self.continue_labels.pop();
+    }
+
     fn fresh_label(&mut self, prefix: &str) -> String {
         self.counter += 1;
         format!("{prefix}{}", self.counter)
@@ -4373,12 +4775,43 @@ impl<'a> Llvm<'a> {
                 let end_label = self.fresh_label("done");
                 self.line(format!("br i1 {condition}, label %{then_label}, label %{end_label}"));
                 self.line(format!("{then_label}:"));
-                self.emit_expr(&binary.children[0])?;
+                // 分支体可能是语句（break / continue / 赋值），不能一律当表达式求值
+                let guarded = &binary.children[0];
+                if matches!(
+                    guarded.kind,
+                    NodeKind::Decl
+                        | NodeKind::If
+                        | NodeKind::While
+                        | NodeKind::For
+                        | NodeKind::Switch
+                        | NodeKind::Block
+                        | NodeKind::ExprStmt
+                ) {
+                    self.emit_stmt(guarded)?;
+                } else {
+                    self.emit_expr(guarded)?;
+                }
                 self.line(format!("br label %{end_label}"));
                 self.line(format!("{end_label}:"));
                 Ok(())
             }
             NodeKind::ExprStmt => {
+                // break / continue 是带关键字文本、没有子节点的 ExprStmt（见 parser）
+                if let Some(keyword) = node.text.as_deref() {
+                    if keyword == "break" || keyword == "continue" {
+                        let target = if keyword == "break" {
+                            self.break_labels.last().cloned()
+                        } else {
+                            self.continue_labels.last().cloned()
+                        };
+                        let Some(target) = target else {
+                            return Err(format!("{keyword} 出现在循环之外"));
+                        };
+                        self.line(format!("br label %{target}"));
+                        self.terminated = true;
+                        return Ok(());
+                    }
+                }
                 if let Some(inner) = node.children.first() {
                     self.emit_expr(inner)?;
                 }
@@ -4737,7 +5170,7 @@ impl<'a> Llvm<'a> {
             if ty != "%hi_result" {
                 return Err("? 只支持 Result".to_string());
             }
-            let holder = format!("%{name}.result");
+            let holder = self.slot_name_tagged(&name, "result");
             self.line(format!("{holder} = alloca %hi_result"));
             self.line(format!("store %hi_result {value}, %hi_result* {holder}"));
             let flag_ptr = self.fresh();
@@ -4762,7 +5195,7 @@ impl<'a> Llvm<'a> {
             ));
             let extracted = self.fresh();
             self.line(format!("{extracted} = load i64, i64* {value_ptr}"));
-            let slot = format!("%{name}.slot");
+            let slot = self.slot_name(&name);
             self.line(format!("{slot} = alloca i64"));
             self.line(format!("store i64 {extracted}, i64* {slot}"));
             self.forget_name(&name);
@@ -4785,7 +5218,7 @@ impl<'a> Llvm<'a> {
         let class_name = ty.trim_start_matches("%hi_cls_").to_string();
         if self.classes.contains_key(&class_name) {
             let record = format!("%hi_cls_{class_name}");
-            let slot = format!("%{name}.slot");
+            let slot = self.slot_name(&name);
             self.line(format!("{slot} = alloca {record}"));
             self.line(format!("store {record} {value}, {record}* {slot}"));
             self.slots.insert(name.clone(), slot);
@@ -4799,7 +5232,7 @@ impl<'a> Llvm<'a> {
                 .ok_or_else(|| {
                     format!("LLVM 后端无法确定 {name} 的 MapEntry 值类型（List<MapEntry<K, V>>）")
                 })?;
-            let slot = format!("%{name}.slot");
+            let slot = self.slot_name(&name);
             self.line(format!("{slot} = alloca %hi_entries"));
             self.line(format!("store %hi_entries {value}, %hi_entries* {slot}"));
             self.slots.insert(name.clone(), slot);
@@ -4827,7 +5260,7 @@ impl<'a> Llvm<'a> {
                         "LLVM 后端无法确定 {name} 的元素记录类型（记录列表需要列表字面量初始化）"
                     )
                 })?;
-            let slot = format!("%{name}.slot");
+            let slot = self.slot_name(&name);
             self.line(format!("{slot} = alloca %hi_rlist"));
             self.line(format!("store %hi_rlist {value}, %hi_rlist* {slot}"));
             self.slots.insert(name.clone(), slot);
@@ -4841,7 +5274,7 @@ impl<'a> Llvm<'a> {
         {
             // 记录列表元素（users[0]）是记录指针，落成一个记录值
             if self.records.contains_key(&record) {
-                let slot = format!("%{name}.slot");
+                let slot = self.slot_name(&name);
                 self.line(format!("{slot} = alloca %{record}"));
                 let loaded = self.fresh();
                 self.line(format!("{loaded} = load %{record}, %{record}* {value}"));
@@ -4852,7 +5285,7 @@ impl<'a> Llvm<'a> {
             }
         }
         if ty == "%hi_cell*" {
-            let slot = format!("%{name}.slot");
+            let slot = self.slot_name(&name);
             self.line(format!("{slot} = alloca %hi_cell*"));
             self.line(format!("store %hi_cell* {value}, %hi_cell** {slot}"));
             self.slots.insert(name.clone(), slot);
@@ -4869,7 +5302,7 @@ impl<'a> Llvm<'a> {
                          或用类型可推断的字面量 / m.entries() 初始化"
                     )
                 })?;
-            let slot = format!("%{name}.slot");
+            let slot = self.slot_name(&name);
             self.line(format!("{slot} = alloca %hi_map"));
             self.line(format!("store %hi_map {value}, %hi_map* {slot}"));
             self.slots.insert(name.clone(), slot);
@@ -4878,7 +5311,7 @@ impl<'a> Llvm<'a> {
             return Ok(());
         }
         if ty == "%hi_slist" {
-            let slot = format!("%{name}.slot");
+            let slot = self.slot_name(&name);
             self.line(format!("{slot} = alloca %hi_slist"));
             self.line(format!("store %hi_slist {value}, %hi_slist* {slot}"));
             self.slots.insert(name.clone(), slot);
@@ -4886,7 +5319,7 @@ impl<'a> Llvm<'a> {
             return Ok(());
         }
         if ty == "%hi_ilist" {
-            let slot = format!("%{name}.slot");
+            let slot = self.slot_name(&name);
             self.line(format!("{slot} = alloca %hi_ilist"));
             self.line(format!("store %hi_ilist {value}, %hi_ilist* {slot}"));
             self.slots.insert(name.clone(), slot);
@@ -4895,7 +5328,7 @@ impl<'a> Llvm<'a> {
         }
         let bare_record = ty.trim_start_matches('%').to_string();
         if self.records.contains_key(&bare_record) {
-            let slot = format!("%{name}.slot");
+            let slot = self.slot_name(&name);
             self.line(format!("{slot} = alloca %{bare_record}"));
             self.line(format!(
                 "store %{bare_record} {value}, %{bare_record}* {slot}"
@@ -4908,7 +5341,7 @@ impl<'a> Llvm<'a> {
             ty.as_str(),
             "%hi_regex_result" | "%hi_json_result" | "%hi_regex*" | "%hi_json*"
         ) {
-            let slot = format!("%{name}.slot");
+            let slot = self.slot_name(&name);
             self.line(format!("{slot} = alloca {ty}"));
             self.line(format!("store {ty} {value}, {ty}* {slot}"));
             self.slots.insert(name.clone(), slot);
@@ -4921,7 +5354,7 @@ impl<'a> Llvm<'a> {
             return Ok(());
         }
         if ty == "%hi_datetime" || ty == "%hi_duration" || ty == "%hi_dt_result" {
-            let slot = format!("%{name}.slot");
+            let slot = self.slot_name(&name);
             self.line(format!("{slot} = alloca {ty}"));
             self.line(format!("store {ty} {value}, {ty}* {slot}"));
             self.slots.insert(name.clone(), slot);
@@ -4932,7 +5365,7 @@ impl<'a> Llvm<'a> {
             };
             return Ok(());
         }
-        let slot = format!("%{name}.slot");
+        let slot = self.slot_name(&name);
         self.line(format!("{slot} = alloca {ty}"));
         self.line(format!("store {ty} {value}, {ty}* {slot}"));
         self.slots.insert(name.clone(), slot);
@@ -4984,9 +5417,11 @@ impl<'a> Llvm<'a> {
         let condition = self.as_i1(&cond_v, &cond_t);
         self.line(format!("br i1 {condition}, label %{body_label}, label %{end}"));
         self.line(format!("{body_label}:"));
+        self.push_loop(&end, &head);
         if let Some(body) = node.children.last() {
             self.emit_stmt(body)?;
         }
+        self.pop_loop();
         self.line(format!("br label %{head}"));
         self.line(format!("{end}:"));
         Ok(())
@@ -5519,12 +5954,13 @@ impl<'a> Llvm<'a> {
             let items = self.fresh();
             self.line(format!("{items} = load i64*, i64** {items_ptr}"));
 
-            let counter_slot = format!("%{}.chunk.counter", name);
+            let counter_slot = self.slot_name_tagged(&name, "chunk.counter");
             self.line(format!("{counter_slot} = alloca i64"));
             self.line(format!("store i64 0, i64* {counter_slot}"));
             let head = self.fresh_label("chunk_head");
             let body_label = self.fresh_label("chunk_body");
             let done_label = self.fresh_label("chunk_done");
+            let cont_label = self.fresh_label("chunk_cont");
             self.line(format!("br label %{head}"));
             self.line(format!("{head}:"));
             let i_value = self.fresh();
@@ -5546,7 +5982,7 @@ impl<'a> Llvm<'a> {
             self.line(format!(
                 "{slice_ptr} = getelementptr i64, i64* {items}, i64 {i_value}"
             ));
-            let block_slot = format!("%{}.chunk.block", name);
+            let block_slot = self.slot_name_tagged(&name, "chunk.block");
             self.line(format!("{block_slot} = alloca %hi_ilist"));
             let with_len = self.fresh();
             self.line(format!("{with_len} = insertvalue %hi_ilist undef, i64 {take}, 0"));
@@ -5558,8 +5994,13 @@ impl<'a> Llvm<'a> {
             self.slots.insert(name.clone(), block_slot);
             self.lists.insert(name.clone());
 
+            self.push_loop(&done_label, &cont_label);
             self.emit_stmt(body)?;
+            self.pop_loop();
 
+            // LLVM 要求每个基本块以终结指令结束：先跳到 cont 块，再由 cont 块做自增
+            self.line(format!("br label %{cont_label}"));
+            self.line(format!("{cont_label}:"));
             let next_value = self.fresh();
             self.line(format!("{next_value} = load i64, i64* {counter_slot}"));
             let advanced = self.fresh();
@@ -5628,6 +6069,7 @@ impl<'a> Llvm<'a> {
             let head = self.fresh_label("entries");
             let body_label = self.fresh_label("entry");
             let end = self.fresh_label("noentries");
+            let cont_label = self.fresh_label("entries_cont");
             self.line(format!("br label %{head}"));
             self.line(format!("{head}:"));
             let index = self.fresh();
@@ -5675,7 +6117,12 @@ impl<'a> Llvm<'a> {
                 self.entry_values.insert(entry, value_ty);
             }
 
+            self.push_loop(&end, &cont_label);
             self.emit_stmt(body)?;
+            self.pop_loop();
+            // LLVM 要求每个基本块以终结指令结束：先跳到 cont 块，再由 cont 块做自增
+            self.line(format!("br label %{cont_label}"));
+            self.line(format!("{cont_label}:"));
             let reloaded = self.fresh();
             self.line(format!("{reloaded} = load i64, i64* {index_slot}"));
             let next_index = self.fresh();
@@ -5715,13 +6162,14 @@ impl<'a> Llvm<'a> {
                 let items = self.fresh();
                 self.line(format!("{items} = load i64*, i64** {items_ptr}"));
 
-                let index_slot = format!("%{list_name}.i.slot");
+                let index_slot = self.slot_name_tagged(&list_name, "i.slot");
                 self.line(format!("{index_slot} = alloca i64"));
                 self.line(format!("store i64 0, i64* {index_slot}"));
 
                 let head = self.fresh_label("iter");
                 let body_label = self.fresh_label("each");
                 let end = self.fresh_label("done");
+                let cont_label = self.fresh_label("iter_cont");
                 self.line(format!("br label %{head}"));
                 self.line(format!("{head}:"));
                 let index = self.fresh();
@@ -5737,22 +6185,27 @@ impl<'a> Llvm<'a> {
                 self.line(format!("{element} = load i64, i64* {element_ptr}"));
 
                 if bindings.len() >= 2 {
-                    let i_slot = format!("%{}.slot", bindings[0]);
+                    let i_slot = self.slot_name(&bindings[0]);
                     self.line(format!("{i_slot} = alloca i64"));
                     self.line(format!("store i64 {index}, i64* {i_slot}"));
                     self.slots.insert(bindings[0].clone(), i_slot);
-                    let x_slot = format!("%{}.slot", bindings[1]);
+                    let x_slot = self.slot_name(&bindings[1]);
                     self.line(format!("{x_slot} = alloca i64"));
                     self.line(format!("store i64 {element}, i64* {x_slot}"));
                     self.slots.insert(bindings[1].clone(), x_slot);
                 } else {
-                    let x_slot = format!("%{}.slot", bindings[0]);
+                    let x_slot = self.slot_name(&bindings[0]);
                     self.line(format!("{x_slot} = alloca i64"));
                     self.line(format!("store i64 {element}, i64* {x_slot}"));
                     self.slots.insert(bindings[0].clone(), x_slot);
                 }
 
+                self.push_loop(&end, &cont_label);
                 self.emit_stmt(body)?;
+                self.pop_loop();
+                // LLVM 要求每个基本块以终结指令结束：先跳到 cont 块，再由 cont 块做自增
+            self.line(format!("br label %{cont_label}"));
+            self.line(format!("{cont_label}:"));
                 let next_index = self.fresh();
                 let reloaded = self.fresh();
                 self.line(format!("{reloaded} = load i64, i64* {index_slot}"));
@@ -5774,7 +6227,7 @@ impl<'a> Llvm<'a> {
         let (to, to_t) = self.emit_expr(&iterable.children[1])?;
         let compare = if op == "..." { "sle" } else { "slt" };
 
-        let slot = format!("%{name}.slot");
+        let slot = self.slot_name(&name);
         self.line(format!("{slot} = alloca i64"));
         self.line(format!("store i64 {from}, i64* {slot}"));
         self.slots.insert(name.clone(), slot.clone());
@@ -5782,6 +6235,7 @@ impl<'a> Llvm<'a> {
         let head = self.fresh_label("for");
         let body_label = self.fresh_label("body");
         let end = self.fresh_label("rof");
+        let cont_label = self.fresh_label("for_cont");
         self.line(format!("br label %{head}"));
         self.line(format!("{head}:"));
         let current = self.fresh();
@@ -5790,7 +6244,12 @@ impl<'a> Llvm<'a> {
         self.line(format!("{verdict} = icmp {compare} i64 {current}, {to}"));
         self.line(format!("br i1 {verdict}, label %{body_label}, label %{end}"));
         self.line(format!("{body_label}:"));
+        self.push_loop(&end, &cont_label);
         self.emit_stmt(body)?;
+        self.pop_loop();
+        // LLVM 要求每个基本块以终结指令结束：先跳到 cont 块，再由 cont 块做自增
+            self.line(format!("br label %{cont_label}"));
+            self.line(format!("{cont_label}:"));
         let next = self.fresh();
         let reloaded = self.fresh();
         self.line(format!("{reloaded} = load i64, i64* {slot}"));
@@ -5912,75 +6371,108 @@ impl<'a> Llvm<'a> {
                 self.line(format!("{out} = load {left_ty}, {left_ty}* {slot}"));
                 Ok((out, left_ty))
             }
+            // 表达式位置的 if：结果写进入口块的槽，两个分支各自 store 后汇合。
+            NodeKind::IfExpr => {
+                let result_ty = self.expr_type_of(node);
+                let result_slot = self.entry_alloca(&result_ty);
+                let zero = self.zero_of(&result_ty);
+                self.line(format!(
+                    "store {result_ty} {zero}, {result_ty}* {result_slot}"
+                ));
+                let cond = node
+                    .children
+                    .first()
+                    .ok_or_else(|| "if 表达式缺少条件".to_string())?;
+                let (cond_v, cond_t) = self.emit_expr(cond)?;
+                let condition = self.as_i1(&cond_v, &cond_t);
+                let then_label = self.fresh_label("ifexpr_then");
+                let else_label = self.fresh_label("ifexpr_else");
+                let end_label = self.fresh_label("ifexpr_end");
+                self.line(format!(
+                    "br i1 {condition}, label %{then_label}, label %{else_label}"
+                ));
+                self.line(format!("{then_label}:"));
+                if let Some(branch) = node.children.get(1) {
+                    let (value, ty) = self.emit_expr(branch)?;
+                    let value = if ty == result_ty {
+                        value
+                    } else {
+                        self.widen(&value, &ty, &result_ty)?
+                    };
+                    self.line(format!(
+                        "store {result_ty} {value}, {result_ty}* {result_slot}"
+                    ));
+                }
+                self.line(format!("br label %{end_label}"));
+                self.line(format!("{else_label}:"));
+                if let Some(branch) = node.children.get(2) {
+                    let (value, ty) = self.emit_expr(branch)?;
+                    let value = if ty == result_ty {
+                        value
+                    } else {
+                        self.widen(&value, &ty, &result_ty)?
+                    };
+                    self.line(format!(
+                        "store {result_ty} {value}, {result_ty}* {result_slot}"
+                    ));
+                }
+                self.line(format!("br label %{end_label}"));
+                self.line(format!("{end_label}:"));
+                let out = self.fresh();
+                self.line(format!(
+                    "{out} = load {result_ty}, {result_ty}* {result_slot}"
+                ));
+                Ok((out, result_ty))
+            }
             NodeKind::SwitchExpr => self.emit_switch_expr(node),
             NodeKind::Call => self.emit_call(node),
             NodeKind::Index => {
+                // 下标读：只支持列表变量（与 C 后端同一口径——C 侧生成 xs.items[i]，
+                // **不做越界检查**，越界即未定义行为）。
                 let base = node
                     .children
                     .first()
                     .ok_or_else(|| "下标缺少目标".to_string())?;
+                let base_ty = self.expr_type_of(base);
                 let base_name = base.text.clone().unwrap_or_default();
-                if let Some(record) = self.record_lists.get(&base_name).cloned() {
-                    let slot = self
-                        .slots
-                        .get(&base_name)
-                        .cloned()
-                        .ok_or_else(|| format!("LLVM 后端未知变量 {base_name}"))?;
-                    let index = match node.children.get(1) {
-                        Some(index_node) => {
-                            let (value, ty) = self.emit_expr(index_node)?;
-                            if ty != "i64" {
-                                self.widen(&value, &ty, "i64")?
-                            } else {
-                                value
-                            }
-                        }
-                        None => return Err("下标缺少索引".to_string()),
-                    };
-                    let items_ptr = self.fresh();
-                    self.line(format!(
-                        "{items_ptr} = getelementptr %hi_rlist, %hi_rlist* {slot}, i32 0, i32 1"
-                    ));
-                    let items = self.fresh();
-                    self.line(format!("{items} = load i8**, i8*** {items_ptr}"));
-                    let element_ptr = self.fresh();
-                    self.line(format!(
-                        "{element_ptr} = getelementptr i8*, i8** {items}, i64 {index}"
-                    ));
-                    let raw = self.fresh();
-                    self.line(format!("{raw} = load i8*, i8** {element_ptr}"));
-                    return Ok((raw, format!("%{record}*")));
-                }
                 let slot = self
                     .slots
                     .get(&base_name)
                     .cloned()
-                    .ok_or_else(|| format!("LLVM 后端的下标只支持列表变量"))?;
-                let index = match node.children.get(1) {
-                    Some(index_node) => {
-                        let (value, ty) = self.emit_expr(index_node)?;
-                        if ty != "i64" {
-                            self.widen(&value, &ty, "i64")?
-                        } else {
-                            value
-                        }
+                    .ok_or_else(|| {
+                        format!("LLVM 后端的下标只支持列表变量（{base_name} 不是当前作用域里的变量）")
+                    })?;
+                let index = self.emit_index_expr(
+                    node.children
+                        .get(1)
+                        .ok_or_else(|| "下标缺少索引".to_string())?,
+                )?;
+                let element_ty = match base_ty.as_str() {
+                    "%hi_ilist" => "i64",
+                    "%hi_slist" => "i8*",
+                    "%hi_rlist" => "i8*",
+                    other => {
+                        return Err(format!(
+                            "LLVM 后端的下标只支持列表（{base_name} 的类型是 {other}）"
+                        ))
                     }
-                    None => return Err("下标缺少索引".to_string()),
                 };
-                // %slot 是 %hi_ilist*，取 items 指针后做 GEP
-                let items_ptr = self.fresh();
-                self.line(format!(
-                    "{items_ptr} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 1"
-                ));
-                let items = self.fresh();
-                self.line(format!("{items} = load i64*, i64** {items_ptr}"));
-                let element_ptr = self.fresh();
-                self.line(format!(
-                    "{element_ptr} = getelementptr i64, i64* {items}, i64 {index}"
-                ));
+                let element_ptr = self.list_element_ptr(&base_ty, &slot, &index, element_ty);
                 let value = self.fresh();
-                self.line(format!("{value} = load i64, i64* {element_ptr}"));
-                return Ok((value, "i64".to_string()));
+                self.line(format!(
+                    "{value} = load {element_ty}, {element_ty}* {element_ptr}"
+                ));
+                if base_ty == "%hi_rlist" {
+                    let record = self
+                        .record_lists
+                        .get(&base_name)
+                        .cloned()
+                        .ok_or_else(|| {
+                            format!("LLVM 后端无法确定 {base_name} 的元素记录类型")
+                        })?;
+                    return Ok((value, format!("%{record}*")));
+                }
+                Ok((value, element_ty.to_string()))
             }
             NodeKind::Lambda => Ok((self.emit_lambda(node)?, "fn".to_string())),
             NodeKind::ListFill => {
@@ -6777,8 +7269,12 @@ impl<'a> Llvm<'a> {
                 Ok((out, ty))
             }
             "not" | "!" => {
+                // 操作数可能是 i64（列表元素）或 i1（比较结果），先统一成 i1 再取反
+                let flag = self.as_i1(&value, &ty);
+                let negated = self.fresh();
                 let out = self.fresh();
-                self.line(format!("{out} = xor i32 {value}, 1"));
+                self.line(format!("{negated} = xor i1 {flag}, true"));
+                self.line(format!("{out} = zext i1 {negated} to i32"));
                 Ok((out, "i32".to_string()))
             }
             other => Err(format!("LLVM 后端不支持一元运算符 {other}")),
@@ -7099,43 +7595,46 @@ impl<'a> Llvm<'a> {
         let target = &node.children[0];
         // 索引赋值：xs[i] = v
         if target.kind == NodeKind::Index {
+            // 下标写：与 C 后端同一口径（xs.items[i] = v，越界不检查）。
+            // 值按元素类型转换：bool / int 一律 sext 到 i64，字符串列表要 i8*。
             let base = target
                 .children
                 .first()
                 .ok_or_else(|| "下标赋值缺少目标".to_string())?;
+            let base_ty = self.expr_type_of(base);
             let Some(base_name) = base.text.clone() else {
-                return Err("LLVM 后端的下标赋值只支持变量".to_string());
+                return Err("LLVM 后端的下标赋值只支持列表变量".to_string());
             };
-            let slot = self
-                .slots
-                .get(&base_name)
-                .cloned()
-                .ok_or_else(|| format!("LLVM 后端未知变量 {base_name}"))?;
-            let index = match target.children.get(1) {
-                Some(index_node) => {
-                    let (value, ty) = self.emit_expr(index_node)?;
-                    if ty != "i64" {
-                        self.widen(&value, &ty, "i64")?
-                    } else {
-                        value
-                    }
+            let slot = self.slots.get(&base_name).cloned().ok_or_else(|| {
+                format!("LLVM 后端的下标赋值只支持列表变量（{base_name} 不是当前作用域里的变量）")
+            })?;
+            let index = self.emit_index_expr(
+                target
+                    .children
+                    .get(1)
+                    .ok_or_else(|| "下标赋值缺少下标".to_string())?,
+            )?;
+            let element_ty = match base_ty.as_str() {
+                "%hi_ilist" => "i64",
+                "%hi_slist" => "i8*",
+                other => {
+                    return Err(format!(
+                        "LLVM 后端的下标赋值只支持 List（{base_name} 的类型是 {other}）"
+                    ))
                 }
-                None => return Err("下标赋值缺少下标".to_string()),
             };
-            let items_ptr = self.fresh();
-            self.line(format!(
-                "{items_ptr} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 1"
-            ));
-            let items = self.fresh();
-            self.line(format!("{items} = load i64*, i64** {items_ptr}"));
-            let element_ptr = self.fresh();
-            self.line(format!(
-                "{element_ptr} = getelementptr i64, i64* {items}, i64 {index}"
-            ));
+            let element_ptr = self.list_element_ptr(&base_ty, &slot, &index, element_ty);
             let (value, ty) = self.emit_expr(&node.children[1])?;
+            let value = if ty == element_ty {
+                value
+            } else {
+                self.widen(&value, &ty, element_ty)?
+            };
             if op != "=" {
                 let old = self.fresh();
-                self.line(format!("{old} = load i64, i64* {element_ptr}"));
+                self.line(format!(
+                    "{old} = load {element_ty}, {element_ty}* {element_ptr}"
+                ));
                 let out = self.fresh();
                 let instruction = match op.trim_end_matches('=') {
                     "+" => "add",
@@ -7145,12 +7644,18 @@ impl<'a> Llvm<'a> {
                     "%" => "srem",
                     other => return Err(format!("LLVM 后端不支持复合赋值 {other}")),
                 };
-                self.line(format!("{out} = {instruction} i64 {old}, {value}"));
-                self.line(format!("store i64 {out}, i64* {element_ptr}"));
-                return Ok((out, "i64".to_string()));
+                self.line(format!(
+                    "{out} = {instruction} {element_ty} {old}, {value}"
+                ));
+                self.line(format!(
+                    "store {element_ty} {out}, {element_ty}* {element_ptr}"
+                ));
+                return Ok((out, element_ty.to_string()));
             }
-            self.line(format!("store i64 {value}, i64* {element_ptr}"));
-            return Ok((value, "i64".to_string()));
+            self.line(format!(
+                "store {element_ty} {value}, {element_ty}* {element_ptr}"
+            ));
+            return Ok((value, element_ty.to_string()));
         }
         if target.kind != NodeKind::Name {
             return Err("LLVM 后端只支持给变量或列表元素赋值".to_string());
@@ -7254,7 +7759,139 @@ impl<'a> Llvm<'a> {
         }
     }
 
+    /// 方法调用的接收者若是调用表达式，返回它以便先落到临时变量：
+    /// 内建方法会多次展开接收者（take 要 len 与 items），重复求值等于把副作用跑两遍。
+    fn receiver_to_hoist(node: &Node) -> Option<Node> {
+        let callee = node.children.first()?;
+        if callee.kind != NodeKind::Member {
+            return None;
+        }
+        let receiver = callee.children.first()?;
+        // Iter.repeat(v) 不是真正的值表达式（无限源），只由 take 的特例直接消费。
+        if receiver_as_iter_repeat(Some(receiver)).is_some() {
+            return None;
+        }
+        match receiver.kind {
+            NodeKind::Name | NodeKind::Member | NodeKind::Literal | NodeKind::Index => None,
+            _ => Some(receiver.clone()),
+        }
+    }
+
+    /// 把调用点的接收者换成一个已经落地到临时槽的名字节点。
+    fn replace_receiver(node: &Node, temp: &str) -> Node {
+        let mut cloned = node.clone();
+        let Some(callee) = cloned.children.first_mut() else {
+            return cloned;
+        };
+        let Some(receiver) = callee.children.first_mut() else {
+            return cloned;
+        };
+        receiver.kind = NodeKind::Name;
+        receiver.text = Some(temp.to_string());
+        receiver.children.clear();
+        cloned
+    }
+
+    /// 把一个已求值的值落到新的本地槽，并按类型登记变量表。
+    fn bind_value_slot(&mut self, name: &str, ty: &str, value: &str) -> String {
+        let slot = self.slot_name(name);
+        self.line(format!("{slot} = alloca {ty}"));
+        self.line(format!("store {ty} {value}, {ty}* {slot}"));
+        self.slots.insert(name.to_string(), slot.clone());
+        let own = name.to_string();
+        match ty {
+            "%hi_ilist" => {
+                self.lists.insert(own);
+            }
+            "%hi_slist" => {
+                self.str_lists.insert(own);
+            }
+            "%hi_map" => {
+                self.maps.insert(own);
+            }
+            "%hi_entries" => {
+                self.entry_lists.insert(own);
+            }
+            "%hi_rlist" => {
+                // 元素记录类型由调用方另行登记（它要从接收者表达式推）
+            }
+            "i8*" => {
+                self.str_vars.insert(own);
+            }
+            "double" => {
+                self.float_vars.insert(own);
+            }
+            "%hi_datetime" => {
+                self.datetime_vars.insert(own);
+            }
+            "%hi_duration" => {
+                self.duration_vars.insert(own);
+            }
+            "%hi_dt_result" => {
+                self.dt_result_vars.insert(own);
+            }
+            "%hi_cell*" => {
+                self.cells.insert(own);
+            }
+            "%hi_regex*" => {
+                self.regex_vars.insert(own);
+            }
+            "%hi_json*" => {
+                self.json_vars.insert(own);
+            }
+            "%hi_regex_result" => {
+                self.regex_result_vars.insert(own);
+            }
+            "%hi_json_result" => {
+                self.json_result_vars.insert(own);
+            }
+            "%hi_json_str_result" => {
+                self.json_str_result_vars.insert(own);
+            }
+            "%hi_json_error" => {
+                self.json_error_vars.insert(own);
+            }
+            "%hi_result" => {
+                self.plain_result_vars.insert(own);
+            }
+            other => {
+                let bare = other.trim_start_matches('%').trim_end_matches('*');
+                if self.records.contains_key(bare) {
+                    self.record_vars.insert(own, bare.to_string());
+                } else if let Some(class) = bare.strip_prefix("hi_cls_") {
+                    self.class_vars.insert(own, class.to_string());
+                }
+            }
+        }
+        slot
+    }
+
     fn emit_call(&mut self, node: &Node) -> Result<(String, String), String> {
+        // 方法调用的接收者若是调用表达式，先落地到临时槽再分派。
+        let rewritten;
+        let node = match Self::receiver_to_hoist(node) {
+            Some(receiver) => {
+                let (value, ty) = self.emit_expr(&receiver)?;
+                let temp = self.fresh().trim_start_matches('%').to_string();
+                self.bind_value_slot(&temp, &ty, &value);
+                if ty == "%hi_rlist" {
+                    if let Some(record) = self.record_element_of_expr(&receiver) {
+                        self.record_lists.insert(temp.clone(), record);
+                    }
+                } else if ty == "%hi_entries" {
+                    if let Some(value_ty) = self.entry_value_llvm(&receiver) {
+                        self.entry_values.insert(temp.clone(), value_ty);
+                    }
+                } else if ty == "%hi_map" {
+                    if let Some(value_ty) = self.map_value_llvm_typed(&receiver) {
+                        self.map_values.insert(temp.clone(), value_ty);
+                    }
+                }
+                rewritten = Self::replace_receiver(node, &temp);
+                &rewritten
+            }
+            None => node,
+        };
         let callee = node
             .children
             .first()
@@ -9228,10 +9865,12 @@ fn interpolated_body(node: &Node) -> Option<String> {
 
 
 fn parse_expression(text: &str) -> Result<Node, String> {
-    let parsed = crate::parser::parse(&format!("{text}\n"));
+    let mut parsed = crate::parser::parse(&format!("{text}\n"));
     if let Some(diag) = parsed.diags.first() {
         return Err(format!("插值里的表达式无法解析: {}", diag.message));
     }
+    // 插值片段是临时解析的：同样要过标识符编码。
+    crate::names::encode_tree(&mut parsed.root)?;
     parsed
         .root
         .children
@@ -9389,6 +10028,46 @@ fn receiver_as_iter_repeat(node: Option<&Node>) -> Option<Node> {
 }
 
 /// 收集表达式里引用到的名字（lambda 捕获检查用）。
+/// 函数体 / 类方法 / extend 方法里引用到的名字。
+///
+/// 顶层 let/var 只在这些名字被引用时才需要提升成模块级全局。
+fn collect_exported_names(root: &Node) -> HashSet<String> {
+    let mut names: Vec<String> = Vec::new();
+    for item in &root.children {
+        if matches!(
+            item.kind,
+            NodeKind::Fn | NodeKind::Class | NodeKind::Interface | NodeKind::Extend
+        ) {
+            collect_referenced_names(item, &mut names);
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// 把 text 里的符号 from 换成 to，要求 from 后面不是标识符延续字符
+/// （避免 %x.slot 把 %x.slot.1 也换掉）。
+fn replace_symbol(text: &str, from: &str, to: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find(from) {
+        out.push_str(&rest[..index]);
+        let after = &rest[index + from.len()..];
+        let boundary = after
+            .chars()
+            .next()
+            .map(|ch| !(ch.is_alphanumeric() || ch == '_' || ch == '.'))
+            .unwrap_or(true);
+        if boundary {
+            out.push_str(to);
+        } else {
+            out.push_str(from);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 fn collect_referenced_names(node: &Node, out: &mut Vec<String>) {
     if node.kind == NodeKind::Name {
         if let Some(name) = &node.text {
