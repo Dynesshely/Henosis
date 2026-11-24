@@ -318,11 +318,16 @@ void *hi_rlist_get(hi_rlist list, hi_int index) {
 
 hi_int hi_rlist_length(hi_rlist list) { return list.len; }
 
-/* ---- Result<Integer, String> ---- */
+/* ---- Result<T, E> ----
+ * 标量载荷走 value（i64）与 error（文本）；记录载荷走 obj：
+ * Ok(记录) 时 obj 指向堆上的记录实例（登记在原生句柄表里，按块回收），
+ * Err(JsonError) 时 obj 指向堆上的 hi_json_error（同一张表，同样按块回收）。
+ * 两种用途由静态类型区分，运行时不需要额外标签。 */
 typedef struct {
     int is_err;
     hi_int value;
     const char *error;
+    void *obj;
 } hi_result;
 
 void hi_print_result(hi_result r) {

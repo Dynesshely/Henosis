@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #ifndef HI_RUNTIME_TYPES
 typedef long long hi_int;
@@ -87,7 +88,9 @@ static char *hi_native_err_slot(void) {
  * 循环里解析 JSON 不会每轮都涨。 */
 typedef struct {
     void *pointer;
-    int is_json;
+    /* 0 = 正则句柄（rt_regex_free），1 = JSON 树（rt_json_free），
+     * 2 = 裸 malloc（记录实例 / hi_json_error / 字段字符串，直接 free）。 */
+    int kind;
 } hi_native_handle;
 
 static hi_native_handle *hi_native_handles = NULL;
@@ -95,18 +98,24 @@ static size_t hi_native_len = 0;
 static size_t hi_native_capacity = 0;
 static int hi_native_atexit_registered = 0;
 
-static void hi_native_release_all(void) {
-    while (hi_native_len > 0) {
-        hi_native_len--;
-        if (hi_native_handles[hi_native_len].is_json) {
-            rt_json_free(hi_native_handles[hi_native_len].pointer);
-        } else {
-            rt_regex_free(hi_native_handles[hi_native_len].pointer);
-        }
+static void hi_native_free_entry(hi_native_handle *entry) {
+    if (entry->kind == 1) {
+        rt_json_free(entry->pointer);
+    } else if (entry->kind == 2) {
+        free(entry->pointer);
+    } else {
+        rt_regex_free(entry->pointer);
     }
 }
 
-static void hi_native_track(void *pointer, int is_json) {
+static void hi_native_release_all(void) {
+    while (hi_native_len > 0) {
+        hi_native_len--;
+        hi_native_free_entry(&hi_native_handles[hi_native_len]);
+    }
+}
+
+static void hi_native_track(void *pointer, int kind) {
     if (hi_native_len == hi_native_capacity) {
         size_t capacity = hi_native_capacity == 0 ? 8 : hi_native_capacity * 2;
         hi_native_handle *grown = (hi_native_handle *)realloc(hi_native_handles, sizeof(hi_native_handle) * capacity);
@@ -117,7 +126,7 @@ static void hi_native_track(void *pointer, int is_json) {
         hi_native_capacity = capacity;
     }
     hi_native_handles[hi_native_len].pointer = pointer;
-    hi_native_handles[hi_native_len].is_json = is_json;
+    hi_native_handles[hi_native_len].kind = kind;
     hi_native_len++;
     if (!hi_native_atexit_registered) {
         atexit(hi_native_release_all);
@@ -134,11 +143,7 @@ void hi_native_release(int64_t mark) {
     size_t target = (size_t)mark;
     while (hi_native_len > target) {
         hi_native_len--;
-        if (hi_native_handles[hi_native_len].is_json) {
-            rt_json_free(hi_native_handles[hi_native_len].pointer);
-        } else {
-            rt_regex_free(hi_native_handles[hi_native_len].pointer);
-        }
+        hi_native_free_entry(&hi_native_handles[hi_native_len]);
     }
 }
 
@@ -421,6 +426,268 @@ const char *hi_json_str_text(hi_json *value) {
     return buffer;
 }
 
+/* ---- 带目标记录的 Json.parse ----
+ *
+ * 语义（与解释器 eval.rs 的 json_to_expected 逐字节一致）：树必须是对象，
+ * 按记录的声明顺序逐字段取值；缺字段 / 类型不符 / null 不许可是 Err，
+ * path 指向出错字段的 JSON Pointer，position 为 null。
+ *
+ * 两个后端都只负责"逐字段把值存进记录"，取值规则与错误文案全部在这里，
+ * 避免 C 与 LLVM 各写一套。 */
+typedef struct {
+    const char *message;
+    const char *path;
+    hi_int position;
+    int has_position;
+} hi_json_error;
+
+/* 原生句柄表登记一块裸 malloc 存储（记录实例 / 错误对象 / 字段字符串）。
+ * 与 cbackend_runtime.c 的 hi_record_box（记录列表元素，不登记）分开命名。 */
+void *hi_result_record_box(const void *source, size_t size) {
+    void *block = calloc(1, size > 0 ? size : 1);
+    if (!block) {
+        hi_native_fail("内存分配失败");
+    }
+    if (source != NULL) {
+        memcpy(block, source, size);
+    }
+    hi_native_track(block, 2);
+    return block;
+}
+
+/* 造一个 hi_json_error：结构体与两段文本在同一次分配里，按块统一释放。 */
+void *hi_json_error_new(const char *message, const char *path, hi_int position, int has_position) {
+    const char *safe_message = message ? message : "";
+    const char *safe_path = path ? path : "";
+    size_t message_len = strlen(safe_message);
+    size_t path_len = strlen(safe_path);
+    size_t total = sizeof(hi_json_error) + message_len + 1 + path_len + 1;
+    char *block = (char *)malloc(total);
+    if (!block) {
+        hi_native_fail("内存分配失败");
+    }
+    hi_json_error *error = (hi_json_error *)block;
+    char *message_copy = block + sizeof(hi_json_error);
+    char *path_copy = message_copy + message_len + 1;
+    memcpy(message_copy, safe_message, message_len + 1);
+    memcpy(path_copy, safe_path, path_len + 1);
+    error->message = message_copy;
+    error->path = path_copy;
+    error->position = position;
+    error->has_position = has_position;
+    hi_native_track(block, 2);
+    return block;
+}
+
+static const char *hi_json_kind_name(int kind) {
+    switch (kind) {
+        case 1: return "null";
+        case 2: return "布尔值";
+        case 3: return "数字";
+        case 4: return "字符串";
+        case 5: return "数组";
+        case 6: return "对象";
+        default: return "未知";
+    }
+}
+
+/* JSON Pointer 的一段（字段名是标识符，转义规则仍按 RFC 6901 保守实现）。 */
+static const char *hi_json_field_path(const char *name) {
+    char *slot = hi_native_err_slot();
+    size_t pos = 1;
+    slot[0] = '/';
+    for (const char *cursor = name; *cursor && pos < 250; cursor++) {
+        if (*cursor == '~') {
+            slot[pos++] = '~';
+            slot[pos++] = '0';
+        } else if (*cursor == '/') {
+            slot[pos++] = '~';
+            slot[pos++] = '1';
+        } else {
+            slot[pos++] = *cursor;
+        }
+    }
+    slot[pos] = '\0';
+    return slot;
+}
+
+static const char *hi_json_missing_message(const char *name) {
+    char *slot = hi_native_err_slot();
+    snprintf(slot, 256, "缺少字段 %s", name);
+    return slot;
+}
+
+static const char *hi_json_mismatch_message(const char *want, int kind) {
+    char *slot = hi_native_err_slot();
+    snprintf(slot, 256, "期望%s，实际是%s", want, hi_json_kind_name(kind));
+    return slot;
+}
+
+/* 定位字段：1 = 成功（*child 可能为 NULL，表示字段缺失）；
+ * 0 = 出错（*message / *path 已写入）。child 是 rt_json_at 的新句柄，用完要 rt_json_free。 */
+static int hi_json_field_lookup(hi_json *tree, const char *name, void **child,
+                                const char **message, const char **path) {
+    int kind = (int)rt_json_kind((void *)tree);
+    if (kind != 6) {
+        *message = hi_json_mismatch_message("对象", kind);
+        *path = hi_native_err_slot();
+        return 0;
+    }
+    size_t name_len = strlen(name);
+    char pointer[512];
+    if (name_len + 2 > sizeof(pointer)) {
+        hi_native_fail("字段名过长");
+    }
+    pointer[0] = '/';
+    memcpy(pointer + 1, name, name_len + 1);
+    *child = rt_json_at((void *)tree, (const uint8_t *)pointer, name_len + 1);
+    return 1;
+}
+
+/* 缺字段 / null 的公共处理：可空字段写零值并成功，否则报错。 */
+static int hi_json_field_missing(const char *name, int nullable, const char **message,
+                                 const char **path) {
+    if (nullable) {
+        return 1;
+    }
+    *message = hi_json_missing_message(name);
+    *path = hi_json_field_path(name);
+    return 0;
+}
+
+int hi_json_field_int(hi_json *tree, const char *name, int nullable, hi_int *out,
+                      const char **message, const char **path) {
+    void *child = NULL;
+    if (!hi_json_field_lookup(tree, name, &child, message, path)) {
+        return 0;
+    }
+    if (child == NULL) {
+        *out = 0;
+        return hi_json_field_missing(name, nullable, message, path);
+    }
+    int kind = (int)rt_json_kind(child);
+    if (kind == 1 && nullable) {
+        rt_json_free(child);
+        *out = 0;
+        return 1;
+    }
+    if (kind != 3) {
+        *message = hi_json_mismatch_message("整数", kind);
+        *path = hi_json_field_path(name);
+        rt_json_free(child);
+        return 0;
+    }
+    double number = rt_json_float_value(child);
+    rt_json_free(child);
+    if (!(number == number) || number != floor(number) || fabs(number) >= 9e15) {
+        *message = hi_json_mismatch_message("整数", 3);
+        *path = hi_json_field_path(name);
+        return 0;
+    }
+    *out = (hi_int)number;
+    return 1;
+}
+
+int hi_json_field_float(hi_json *tree, const char *name, int nullable, double *out,
+                        const char **message, const char **path) {
+    void *child = NULL;
+    if (!hi_json_field_lookup(tree, name, &child, message, path)) {
+        return 0;
+    }
+    if (child == NULL) {
+        *out = 0.0;
+        return hi_json_field_missing(name, nullable, message, path);
+    }
+    int kind = (int)rt_json_kind(child);
+    if (kind == 1 && nullable) {
+        rt_json_free(child);
+        *out = 0.0;
+        return 1;
+    }
+    if (kind != 3) {
+        *message = hi_json_mismatch_message("数字", kind);
+        *path = hi_json_field_path(name);
+        rt_json_free(child);
+        return 0;
+    }
+    *out = rt_json_float_value(child);
+    rt_json_free(child);
+    return 1;
+}
+
+int hi_json_field_bool(hi_json *tree, const char *name, int nullable, int *out,
+                       const char **message, const char **path) {
+    void *child = NULL;
+    if (!hi_json_field_lookup(tree, name, &child, message, path)) {
+        return 0;
+    }
+    if (child == NULL) {
+        *out = 0;
+        return hi_json_field_missing(name, nullable, message, path);
+    }
+    int kind = (int)rt_json_kind(child);
+    if (kind == 1 && nullable) {
+        rt_json_free(child);
+        *out = 0;
+        return 1;
+    }
+    if (kind != 2) {
+        *message = hi_json_mismatch_message("布尔值", kind);
+        *path = hi_json_field_path(name);
+        rt_json_free(child);
+        return 0;
+    }
+    *out = rt_json_bool_value(child) != 0;
+    rt_json_free(child);
+    return 1;
+}
+
+int hi_json_field_string(hi_json *tree, const char *name, int nullable, const char **out,
+                         const char **message, const char **path) {
+    void *child = NULL;
+    if (!hi_json_field_lookup(tree, name, &child, message, path)) {
+        return 0;
+    }
+    if (child == NULL) {
+        *out = NULL;
+        return hi_json_field_missing(name, nullable, message, path);
+    }
+    int kind = (int)rt_json_kind(child);
+    if (kind == 1 && nullable) {
+        rt_json_free(child);
+        *out = NULL;
+        return 1;
+    }
+    if (kind != 4) {
+        *message = hi_json_mismatch_message("字符串", kind);
+        *path = hi_json_field_path(name);
+        rt_json_free(child);
+        return 0;
+    }
+    int64_t needed = rt_json_str_value(child, NULL, 0);
+    if (needed < 0) {
+        rt_json_free(child);
+        *message = hi_json_mismatch_message("字符串", 4);
+        *path = hi_json_field_path(name);
+        return 0;
+    }
+    char *buffer = (char *)malloc((size_t)needed + 1);
+    if (!buffer) {
+        hi_native_fail("内存分配失败");
+    }
+    if (rt_json_str_value(child, (uint8_t *)buffer, (size_t)needed + 1) < 0) {
+        free(buffer);
+        rt_json_free(child);
+        *message = hi_json_mismatch_message("字符串", 4);
+        *path = hi_json_field_path(name);
+        return 0;
+    }
+    rt_json_free(child);
+    hi_native_track(buffer, 2);
+    *out = buffer;
+    return 1;
+}
+
 /* ---- C 后端用的薄包装（结构体返回值只在 C 侧使用） ---- */
 
 typedef struct {
@@ -449,13 +716,8 @@ typedef struct {
     int has_position;
 } hi_json_str_result;
 
-/* switch 的 Err(e) 绑定：JsonError 的可见字段（e.message() / e.path / e.position）。 */
-typedef struct {
-    const char *message;
-    const char *path;
-    hi_int position;
-    int has_position;
-} hi_json_error;
+/* hi_json_error 的定义在文件前部的「带目标记录的 Json.parse」一节：
+ * 记录载荷的 Err 侧与 Json 树共用同一结构，不引入第二套错误表示。 */
 
 hi_regex_result hi_regex_compile_text(const char *pattern) {
     hi_regex_result result;

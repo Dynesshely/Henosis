@@ -7,6 +7,16 @@ use crate::overload::Overloads;
 use crate::parser::{Node, NodeKind};
 use std::collections::HashSet;
 
+/// Result<T, E> 在 C 侧的载荷形状：T 是记录名，E 是不是 JsonError。
+///
+/// 记录载荷走 hi_result.obj（Ok 指向记录实例，Err 指向 hi_json_error），
+/// 与标量 Result 共用同一个结构体，靠静态类型区分。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ResultShape {
+    pub ok: String,
+    pub err_json: bool,
+}
+
 pub struct Backend<'a> {
     src: &'a str,
     tokens: &'a [crate::lexer::Token],
@@ -77,6 +87,12 @@ pub struct Backend<'a> {
     json_text_results: HashSet<String>,
     /// 变量名 → 是 JSON 错误对象（switch 的 Err(e) 绑定）
     json_errors: HashSet<String>,
+    /// 变量名 → Result 的载荷形状（记录载荷 / JsonError 错误载荷）
+    result_vars: std::collections::HashMap<String, ResultShape>,
+    /// 记录名 → 每个字段是否可空（Json.parse 的目标记录用）
+    record_nullable: std::collections::HashMap<String, Vec<bool>>,
+    /// 记录名 → 每个字段的声明类型文本（Json.parse 只接受标量字段）
+    record_field_types: std::collections::HashMap<String, Vec<String>>,
     /// lambda：名字 → (函数名, 形参数)
     lambdas: std::collections::HashMap<String, (String, usize)>,
     /// 已生成的 lambda 函数定义
@@ -139,6 +155,9 @@ pub fn compile(src: &str) -> Result<String, String> {
         json_results: HashSet::new(),
         json_text_results: HashSet::new(),
         json_errors: HashSet::new(),
+        result_vars: std::collections::HashMap::new(),
+        record_nullable: std::collections::HashMap::new(),
+        record_field_types: std::collections::HashMap::new(),
         lambdas: std::collections::HashMap::new(),
         lambda_defs: Vec::new(),
         arrays: Vec::new(),
@@ -300,15 +319,43 @@ impl<'a> Backend<'a> {
     }
 
     fn declare_int(&mut self, name: &str) {
+        self.forget_name(name);
         self.ints.insert(name.to_string());
-        self.floats.remove(name);
-        self.strings.remove(name);
     }
 
     fn declare_float(&mut self, name: &str) {
+        self.forget_name(name);
         self.floats.insert(name.to_string());
+    }
+
+    /// 同名绑定换了类型时，先把旧类型的登记清干净。
+    ///
+    /// 变量类型是按名字全局记账的（没有作用域栈）：同一个 `e` 可能先在
+    /// `Err(JsonError)` 上绑定成 `hi_json_error`，后面的分支又绑成纯文本。
+    /// 不清旧账的话，后者会被前者"串味"——例如 `e.message()` 被生成成
+    /// `e.message` 字段访问（见 result_record 的普通 Result 回归）。
+    fn forget_name(&mut self, name: &str) {
         self.ints.remove(name);
+        self.floats.remove(name);
         self.strings.remove(name);
+        self.record_vars.remove(name);
+        self.class_vars.remove(name);
+        self.lists.remove(name);
+        self.str_lists.remove(name);
+        self.maps.remove(name);
+        self.record_lists.remove(name);
+        self.entry_lists.remove(name);
+        self.cells.remove(name);
+        self.datetimes.remove(name);
+        self.durations.remove(name);
+        self.dt_results.remove(name);
+        self.regexes.remove(name);
+        self.jsons.remove(name);
+        self.regex_results.remove(name);
+        self.json_results.remove(name);
+        self.json_text_results.remove(name);
+        self.json_errors.remove(name);
+        self.result_vars.remove(name);
     }
 
     fn record_of_ctype(&self, ty: &str) -> Option<String> {
@@ -431,6 +478,7 @@ impl<'a> Backend<'a> {
 
     /// 把一个带 C 类型的绑定登记进对应的变量集合。
     fn declare_typed(&mut self, name: &str, ty: &str) {
+        self.forget_name(name);
         if self.records.contains_key(ty) {
             self.record_vars.insert(name.to_string(), ty.to_string());
             return;
@@ -508,14 +556,14 @@ impl<'a> Backend<'a> {
         self.jsons.clear();
         self.regex_results.clear();
         self.json_results.clear();
+        self.result_vars.clear();
         self.json_text_results.clear();
         self.json_errors.clear();
     }
 
     fn declare_string(&mut self, name: &str) {
+        self.forget_name(name);
         self.strings.insert(name.to_string());
-        self.ints.remove(name);
-        self.floats.remove(name);
     }
 
     fn collect(&mut self, node: &Node) {
@@ -618,15 +666,37 @@ impl<'a> Backend<'a> {
         if node.kind == NodeKind::Record {
             if let Some(name) = &node.text {
                 let mut fields = Vec::new();
-                fn gather_fields(node: &Node, fields: &mut Vec<(String, String)>) {
+                let mut nullable = Vec::new();
+                let mut field_types = Vec::new();
+                fn gather_fields(
+                    node: &Node,
+                    fields: &mut Vec<(String, String)>,
+                    nullable: &mut Vec<bool>,
+                    field_types: &mut Vec<String>,
+                ) {
                     for child in &node.children {
                         if child.kind == NodeKind::Field {
                             let field_name = child.text.clone().unwrap_or_default();
-                            let ty = child
-                                .children
-                                .iter()
-                                .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
+                            let annotation = child.children.iter().find(|c| {
+                                matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable)
+                            });
+                            // T? 的类型名在 TypeNullable 内层的 Type 上（标签本身没有文本）。
+                            // C 字段类型仍按既有口径（标注文本），保持产物布局不变；
+                            // 声明类型只为 Json.parse 的目标校验与报错文案服务。
+                            let ty = annotation
                                 .and_then(|c| c.text.clone())
+                                .unwrap_or_else(|| "Integer".to_string());
+                            let declared = annotation
+                                .and_then(|c| {
+                                    if c.kind == NodeKind::TypeNullable {
+                                        c.children
+                                            .iter()
+                                            .find(|inner| inner.kind == NodeKind::Type)
+                                            .and_then(|inner| inner.text.clone())
+                                    } else {
+                                        c.text.clone()
+                                    }
+                                })
                                 .unwrap_or_else(|| "Integer".to_string());
                             let ctype = match ty.as_str() {
                                 "Integer" | "int" => "hi_int",
@@ -634,14 +704,21 @@ impl<'a> Backend<'a> {
                                 "Boolean" | "bool" => "int",
                                 _ => "const char*",
                             };
+                            let is_nullable = annotation
+                                .map(|c| c.kind == NodeKind::TypeNullable)
+                                .unwrap_or(false);
                             fields.push((field_name, ctype.to_string()));
+                            nullable.push(is_nullable);
+                            field_types.push(declared);
                         }
-                        gather_fields(child, fields);
+                        gather_fields(child, fields, nullable, field_types);
                     }
                 }
-                gather_fields(node, &mut fields);
+                gather_fields(node, &mut fields, &mut nullable, &mut field_types);
                 if !fields.is_empty() {
                     self.records.insert(name.clone(), fields);
+                    self.record_nullable.insert(name.clone(), nullable);
+                    self.record_field_types.insert(name.clone(), field_types);
                 }
             }
         }
@@ -1076,6 +1153,21 @@ impl<'a> Backend<'a> {
             }
             params.push((param_name, ty));
         }
+        // 记录载荷只在 let 标注处解析：返回 Result<记录, ...> 的函数暂不支持
+        if let Some(annotation) = Self::return_annotation_of(node) {
+            if annotation.text.as_deref() == Some("Result") {
+                let ok = annotation
+                    .children
+                    .first()
+                    .and_then(|ty| ty.text.clone())
+                    .unwrap_or_default();
+                if self.records.contains_key(&ok) {
+                    return Err(format!(
+                        "C 后端暂不支持返回 Result<{ok}, ...>：记录载荷只在 let 标注处落地（见 docs/stdlib/core/json.md「原生后端边界」）"
+                    ));
+                }
+            }
+        }
         let ret = self.return_ctype(node);
         self.fn_returns.insert(name.clone(), ret.clone());
         if ret == "hi_rlist" {
@@ -1237,7 +1329,7 @@ impl<'a> Backend<'a> {
             "hi_slist_result" => "(hi_slist_result){ 0, { 0, 0 }, 0 }".to_string(),
             "hi_opt_int" => "(hi_opt_int){ 0, 0 }".to_string(),
             "hi_opt_str" => "(hi_opt_str){ 0, 0 }".to_string(),
-            "hi_result" => "(hi_result){ 0, 0, 0 }".to_string(),
+            "hi_result" => "(hi_result){ 0, 0, 0, 0 }".to_string(),
             "hi_regex_result" => "(hi_regex_result){ 0, 0, 0 }".to_string(),
             "hi_json_result" => "(hi_json_result){ 0, 0, 0, 0, 0, 0 }".to_string(),
             "hi_json_str_result" => "(hi_json_str_result){ 0, 0, 0, 0, 0, 0 }".to_string(),
@@ -1399,21 +1491,45 @@ impl<'a> Backend<'a> {
         let Some(value_node) = value_node else {
             return Err(format!("声明 {name} 缺少初始值（C 后端要求显式初值）"));
         };
-        // Json.parse 的目标类型：C 侧只支持 Json 树；Result<记录> 的载荷没有 C 载体。
+        // Result<记录, ...>：注解的 Ok 侧是记录名时走记录载荷（hi_result.obj）。
+        let result_shape = self.result_shape_of_annotation(node);
+        // Json.parse 的目标类型：记录载荷已落地；List / Map 仍然拒绝。
         if call_qualified(value_node).as_deref() == Some("Json.parse") {
             if let Some(annotation) = Self::annotation_of(node) {
                 if annotation.text.as_deref() == Some("Result") {
-                    let inner = annotation.children.first();
-                    let inner_name = inner.and_then(|t| t.text.clone()).unwrap_or_default();
-                    if !inner_name.is_empty() && inner_name != "Json" {
+                    let inner_name = annotation
+                        .children
+                        .first()
+                        .and_then(|t| t.text.clone())
+                        .unwrap_or_default();
+                    if !inner_name.is_empty()
+                        && inner_name != "Json"
+                        && !self.records.contains_key(&inner_name)
+                    {
                         return Err(format!(
                             "C 后端暂不支持带目标类型的 Json.parse（Result<{inner_name}>）：\
-                             原生后端的 Result 载荷是 i64 / 文本，没有记录载体；\
+                             记录载荷只覆盖 Result<记录, JsonError>，List / Map 目标尚未落地；\
                              请改用 Json 目标类型 + at(...) 取字段，见 docs/stdlib/core/json.md「原生后端边界」"
                         ));
                     }
                 }
             }
+        }
+        if let Some(shape) = result_shape {
+            self.result_vars.insert(name.clone(), shape.clone());
+            if call_qualified(value_node).as_deref() == Some("Json.parse") {
+                let text = value_node
+                    .children
+                    .iter()
+                    .skip(1)
+                    .find(|c| c.kind == NodeKind::Param)
+                    .and_then(|p| p.children.first())
+                    .ok_or_else(|| "Json.parse 需要字符串实参".to_string())?;
+                return self.emit_typed_json_parse(&name, &shape, text);
+            }
+            let value = self.emit_expr(value_node)?;
+            self.line(format!("hi_result {name} = {value};"));
+            return Ok(());
         }
         // 命名 lambda：把绑定名登记为静态函数的别名（见 0023）
         if value_node.kind == NodeKind::Lambda {
@@ -1489,6 +1605,18 @@ impl<'a> Backend<'a> {
             self.line(format!("hi_json *{name} = {value};"));
             return Ok(());
         }
+        if ty == "hi_result" {
+            // 标量载荷的 Result：不登记具体形状，switch 按 i64 取值（既有行为）
+            self.result_vars.insert(
+                name.clone(),
+                ResultShape {
+                    ok: "hi_int".to_string(),
+                    err_json: false,
+                },
+            );
+            self.line(format!("hi_result {name} = {value};"));
+            return Ok(());
+        }
         if ty == "hi_rlist" {
             let record = self
                 .record_element_of_expr(value_node)
@@ -1553,6 +1681,147 @@ impl<'a> Backend<'a> {
         Ok(())
     }
 
+    /// 表达式是 Result 变量时它的载荷形状（只有声明过的变量有形状信息）。
+    fn result_var_shape(&self, node: &Node) -> Option<ResultShape> {
+        if node.kind != NodeKind::Name {
+            return None;
+        }
+        let name = node.text.clone().unwrap_or_default();
+        self.result_vars.get(&name).cloned()
+    }
+
+    /// 声明注解里的 Result 载荷形状：Ok 侧必须是已声明的记录，Err 侧看是不是 JsonError。
+    fn result_shape_of_annotation(&self, node: &Node) -> Option<ResultShape> {
+        let annotation = Self::annotation_of(node)?;
+        if annotation.text.as_deref() != Some("Result") {
+            return None;
+        }
+        let ok = annotation.children.first()?.text.clone().unwrap_or_default();
+        if !self.records.contains_key(&ok) {
+            return None;
+        }
+        let err_json = annotation
+            .children
+            .get(1)
+            .and_then(|c| c.text.clone())
+            .as_deref()
+            == Some("JsonError");
+        Some(ResultShape { ok, err_json })
+    }
+
+    /// 带目标记录的 Json.parse：解析成树后逐字段填进堆上的记录实例。
+    ///
+    /// 逐字段的取值规则与错误文案在 cbackend_native.c 里（两个后端共用），
+    /// 这里只生成"取出一个字段并赋值"的语句。
+    fn emit_typed_json_parse(
+        &mut self,
+        name: &str,
+        shape: &ResultShape,
+        text: &Node,
+    ) -> Result<(), String> {
+        let record = shape.ok.clone();
+        let fields = self
+            .records
+            .get(&record)
+            .cloned()
+            .ok_or_else(|| format!("C 后端未知记录 {record}"))?;
+        let nullable = self
+            .record_nullable
+            .get(&record)
+            .cloned()
+            .unwrap_or_default();
+        let declared_types = self
+            .record_field_types
+            .get(&record)
+            .cloned()
+            .unwrap_or_default();
+        for (index, (field, _)) in fields.iter().enumerate() {
+            let declared = declared_types
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| "Integer".to_string());
+            let is_nullable = nullable.get(index).copied().unwrap_or(false);
+            let scalar = matches!(
+                declared.as_str(),
+                "Integer"
+                    | "int"
+                    | "Number"
+                    | "number"
+                    | "Decimal"
+                    | "decimal"
+                    | "Boolean"
+                    | "bool"
+                    | "String"
+                    | "Text"
+            );
+            if !scalar || is_nullable {
+                return Err(format!(
+                    "C 后端暂不支持把 Json.parse 落到 {record}.{field}：字段类型是 {declared}{}，记录载荷只覆盖非空标量字段（见 docs/stdlib/core/json.md「原生后端边界」）",
+                    if is_nullable { "?" } else { "" }
+                ));
+            }
+        }
+        self.used_native = true;
+        let text = self.emit_expr(text)?;
+        let flag = self.fresh();
+        let tree = self.fresh();
+        let message = self.fresh();
+        let path = self.fresh();
+        let position = self.fresh();
+        let has_position = self.fresh();
+        let failed = self.fresh();
+        let instance = self.fresh();
+        self.line(format!("int {flag} = 0;"));
+        self.line(format!("hi_json *{tree} = 0;"));
+        self.line(format!("const char *{message} = \"\";"));
+        self.line(format!("const char *{path} = \"\";"));
+        self.line(format!("hi_int {position} = 0;"));
+        self.line(format!("int {has_position} = 0;"));
+        self.line(format!(
+            "hi_json_parse_ptr({text}, &{flag}, &{tree}, &{message}, &{path}, &{position}, &{has_position});"
+        ));
+        self.line(format!("hi_result {name};"));
+        self.line(format!("if ({flag}) {{"));
+        self.indent += 1;
+        self.line(format!(
+            "{name} = (hi_result){{ 1, 0, {message}, hi_json_error_new({message}, {path}, {position}, {has_position}) }};"
+        ));
+        self.indent -= 1;
+        self.line("} else {".to_string());
+        self.indent += 1;
+        self.line(format!(
+            "{record} *{instance} = ({record} *)hi_result_record_box(0, sizeof({record}));"
+        ));
+        self.line(format!("int {failed} = 0;"));
+        for (index, (field, ctype)) in fields.iter().enumerate() {
+            let extractor = match ctype.as_str() {
+                "hi_int" => "hi_json_field_int",
+                "hi_float" => "hi_json_field_float",
+                "int" => "hi_json_field_bool",
+                _ => "hi_json_field_string",
+            };
+            let is_nullable = nullable.get(index).copied().unwrap_or(false) as i32;
+            self.line(format!(
+                "if (!{failed} && !{extractor}({tree}, {}, {is_nullable}, &{instance}->{field}, &{message}, &{path})) {failed} = 1;",
+                c_string(field)
+            ));
+        }
+        self.line(format!("if ({failed}) {{"));
+        self.indent += 1;
+        self.line(format!(
+            "{name} = (hi_result){{ 1, 0, {message}, hi_json_error_new({message}, {path}, 0, 0) }};"
+        ));
+        self.indent -= 1;
+        self.line("} else {".to_string());
+        self.indent += 1;
+        self.line(format!("{name} = (hi_result){{ 0, 0, 0, {instance} }};"));
+        self.indent -= 1;
+        self.line("}".to_string());
+        self.indent -= 1;
+        self.line("}".to_string());
+        Ok(())
+    }
+
     fn expr_ctype(&self, node: &Node) -> String {
         match node.kind {
             NodeKind::Literal => {
@@ -1593,6 +1862,9 @@ impl<'a> Backend<'a> {
                 }
                 if self.json_errors.contains(&name) {
                     return "hi_json_error".to_string();
+                }
+                if self.result_vars.contains_key(&name) {
+                    return "hi_result".to_string();
                 }
                 if self.regexes.contains(&name) {
                     return "hi_regex*".to_string();
@@ -1712,9 +1984,8 @@ impl<'a> Backend<'a> {
             // switch 表达式：结果类型取第一个分支的尾表达式。
             // 尾表达式就是 Ok(v)/Err(e) 的绑定时，类型由被匹配的 Result 决定。
             NodeKind::SwitchExpr => {
-                let subject_ty = node
-                    .children
-                    .first()
+                let subject = node.children.first();
+                let subject_ty = subject
                     .map(|subject| self.expr_ctype(subject))
                     .unwrap_or_default();
                 let arm = node
@@ -1733,6 +2004,12 @@ impl<'a> Backend<'a> {
                                 if tail.text.as_deref() == Some(binding.as_str()) {
                                     if let Some(ty) = result_payload_ctype_str(&subject_ty) {
                                         return ty.to_string();
+                                    }
+                                    // 记录载荷：结果类型就是注解里的记录
+                                    if let Some(shape) =
+                                        subject.and_then(|s| self.result_var_shape(s))
+                                    {
+                                        return shape.ok;
                                     }
                                 }
                             }
@@ -1813,6 +2090,10 @@ impl<'a> Backend<'a> {
                             _ => "hi_int".to_string(),
                         };
                     }
+                    // 字符串错误载荷上的 message：恒等取值，仍是 const char*
+                    if base_ty == "const char*" && field == "message" {
+                        return "const char*".to_string();
+                    }
                     if let Some(fields) = self.records.get(&base_ty) {
                         if let Some((_, ty)) = fields.iter().find(|(f, _)| f == field) {
                             return ty.clone();
@@ -1843,6 +2124,16 @@ impl<'a> Backend<'a> {
                 "hi_int".to_string()
             }
             NodeKind::Call => {
+                // Ok(x) / Err(e) 构造：载荷形状由实参决定（记录载荷见 emit_call）
+                if let Some(callee) = node.children.first() {
+                    if callee.kind == NodeKind::Name {
+                        if let Some(name) = callee.text.as_deref() {
+                            if name == "Ok" || name == "Err" {
+                                return "hi_result".to_string();
+                            }
+                        }
+                    }
+                }
                 if let Some(qualified) = call_qualified(node) {
                     match qualified.as_str() {
                         "Integer.parse" => return "hi_result".to_string(),
@@ -2159,6 +2450,7 @@ impl<'a> Backend<'a> {
         let value = self.emit_expr(subject)?;
         let holder = self.fresh();
         let subject_ty = self.expr_ctype(subject);
+        let subject_shape = self.result_var_shape(subject);
         let ok_payload = if subject_ty == "hi_dt_result" {
             "hi_datetime".to_string()
         } else if subject_ty == "hi_regex_result" {
@@ -2169,9 +2461,18 @@ impl<'a> Backend<'a> {
             "const char*".to_string()
         } else if subject_ty == "hi_fresult" {
             "hi_float".to_string()
+        } else if subject_ty == "hi_result" {
+            match &subject_shape {
+                Some(shape) => shape.ok.clone(),
+                None => result_payload_ctype(&self.fn_returns, subject),
+            }
         } else {
             result_payload_ctype(&self.fn_returns, subject)
         };
+        let err_json = subject_shape
+            .as_ref()
+            .map(|shape| shape.err_json)
+            .unwrap_or(false);
         if subject_ty == "hi_result" {
             self.line(format!("hi_result {holder} = {value};"));
         } else if subject_ty == "hi_json*" {
@@ -2213,7 +2514,7 @@ impl<'a> Backend<'a> {
                 continue;
             }
             let pattern = &arm.children[0];
-            let test = self.pattern_test(pattern, &holder, &ok_payload, &subject_ty)?;
+            let test = self.pattern_test(pattern, &holder, &ok_payload, &subject_ty, err_json)?;
             let mut binding_decl = None;
             match test {
                 Some((condition, declaration)) => {
@@ -2259,6 +2560,7 @@ impl<'a> Backend<'a> {
             .find(|c| c.kind == NodeKind::Block)
             .ok_or_else(|| "switch 缺少分支".to_string())?;
         let subject_ty = self.expr_ctype(subject);
+        let subject_shape = self.result_var_shape(subject);
         let value = self.emit_expr(subject)?;
         let holder = self.fresh();
         let out = self.fresh();
@@ -2273,9 +2575,18 @@ impl<'a> Backend<'a> {
             "hi_regex*".to_string()
         } else if subject_ty == "hi_fresult" {
             "hi_float".to_string()
+        } else if subject_ty == "hi_result" {
+            match &subject_shape {
+                Some(shape) => shape.ok.clone(),
+                None => result_payload_ctype(&self.fn_returns, subject),
+            }
         } else {
             result_payload_ctype(&self.fn_returns, subject)
         };
+        let err_json = subject_shape
+            .as_ref()
+            .map(|shape| shape.err_json)
+            .unwrap_or(false);
         let start = self.lines.len();
         self.line(format!("{result_ty} {out};"));
         let subject_decl = match subject_ty.as_str() {
@@ -2309,7 +2620,7 @@ impl<'a> Backend<'a> {
             if arm.kind != NodeKind::Binary || arm.children.len() < 2 {
                 continue;
             }
-            let test = self.pattern_test(&arm.children[0], &holder, &ok_payload, &subject_ty)?;
+            let test = self.pattern_test(&arm.children[0], &holder, &ok_payload, &subject_ty, err_json)?;
             let mut binding_decl = None;
             match test {
                 Some((condition, declaration)) => {
@@ -2397,6 +2708,7 @@ impl<'a> Backend<'a> {
         holder: &str,
         ok_payload: &str,
         subject_ty: &str,
+        err_json: bool,
     ) -> Result<Option<(String, Option<String>)>, String> {
         match pattern.kind {
             NodeKind::Wildcard => Ok(None),
@@ -2416,6 +2728,9 @@ impl<'a> Backend<'a> {
                     return Err("结果模式缺少绑定".into());
                 };
                 let binding = payload.text.clone().unwrap_or_default();
+                // 同一个名字可能在别的分支里绑过另一种载荷（例如先绑 JsonError、
+                // 再绑纯文本错误），绑定前先清掉旧类型的登记。
+                self.forget_name(&binding);
                 // JSON 的封闭 union：按运行时种类编号分派（见 json.rs KIND_*）。
                 let json_kind = match callee.as_str() {
                     "JsonBool" => Some(2),
@@ -2502,6 +2817,17 @@ impl<'a> Backend<'a> {
                                 Some(format!("hi_float {binding} = {holder}.value;")),
                             )))
                         }
+                        // 记录载荷：Ok 的实例在 obj 槽里，绑定时按值取出来
+                        other if self.records.contains_key(other) => {
+                            let record = other.to_string();
+                            self.record_vars.insert(binding.clone(), record.clone());
+                            Ok(Some((
+                                format!("!{holder}.is_err"),
+                                Some(format!(
+                                    "{record} {binding} = *({record}*){holder}.obj;"
+                                )),
+                            )))
+                        }
                         _ => {
                             self.declare_int(&binding);
                             Ok(Some((
@@ -2511,7 +2837,17 @@ impl<'a> Backend<'a> {
                         }
                     },
                     "Err" => {
-                        // Json 的错误对象带 path / position；其余 Result 的错误就是文本
+                        // Json 的错误对象带 path / position；其余 Result 的错误就是文本。
+                        // 记录载荷的 Err 侧同样由静态类型决定：JsonError 走 obj 槽。
+                        if err_json {
+                            self.json_errors.insert(binding.clone());
+                            return Ok(Some((
+                                format!("{holder}.is_err"),
+                                Some(format!(
+                                    "hi_json_error {binding} = *(hi_json_error*){holder}.obj;"
+                                )),
+                            )));
+                        }
                         if subject_ty == "hi_json_result" || subject_ty == "hi_json_str_result" {
                             self.json_errors.insert(binding.clone());
                             return Ok(Some((
@@ -2531,7 +2867,7 @@ impl<'a> Backend<'a> {
                 }
             }
             NodeKind::Pattern => match pattern.children.first() {
-                Some(inner) => self.pattern_test(inner, holder, ok_payload, subject_ty),
+                Some(inner) => self.pattern_test(inner, holder, ok_payload, subject_ty, err_json),
                 None => Ok(None),
             },
             NodeKind::Name => {
@@ -2832,6 +3168,21 @@ impl<'a> Backend<'a> {
                 if field == "length" && self.expr_ctype(inner) == "hi_json*" {
                     self.used_native = true;
                     return Ok(format!("hi_json_length_value({base})"));
+                }
+                // 字符串错误载荷：Err(e) 的 e 在 C 里就是 const char*。
+                // message 是恒等取值（与 Error.message() 的语义一致）；
+                // path / position 是 JsonError 专有字段，字符串上没有——明确报错，
+                // 而不是生成 e.path 这种编译不过的成员访问。
+                if self.expr_ctype(inner) == "const char*"
+                    && matches!(field, "message" | "path" | "position")
+                {
+                    return if field == "message" {
+                        Ok(base)
+                    } else {
+                        Err(format!(
+                            "字符串错误没有 {field}（path / position 只在 JsonError 上）；请用 e.message()"
+                        ))
+                    };
                 }
                 // JsonError 的字段（Err(e) 绑定的对象）
                 if self.expr_ctype(inner) == "hi_json_error" {
@@ -3787,6 +4138,13 @@ impl<'a> Backend<'a> {
                         "C 后端暂不支持直接打印记录列表（请索引后取字段）".to_string()
                     );
                 }
+                if let Some(shape) = self.result_var_shape(value) {
+                    if self.records.contains_key(&shape.ok) {
+                        return Err(
+                            "C 后端暂不支持打印 Result<记录>（请 switch 后打印载荷）".to_string()
+                        );
+                    }
+                }
                 if let Some(body) = interpolated_body(value) {
                     for segment in split_interpolation(&body) {
                         match segment {
@@ -3801,6 +4159,14 @@ impl<'a> Backend<'a> {
                             }
                             Segment::Expr(expr) => {
                                 let inner = parse_expression(&expr)?;
+                                if let Some(shape) = self.result_var_shape(&inner) {
+                                    if self.records.contains_key(&shape.ok) {
+                                        return Err(
+                                            "C 后端暂不支持打印 Result<记录>（请 switch 后打印载荷）"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
                                 let rendered = self.emit_expr(&inner)?;
                                 let call = self.print_call(&inner, &rendered);
                                 code.push_str(&format!("{call}; "));
@@ -3870,7 +4236,16 @@ impl<'a> Backend<'a> {
             let Some(inner) = params.first().and_then(|p| p.children.first()) else {
                 return Err(format!("{name} 需要一个实参"));
             };
+            let inner_ty = self.expr_ctype(inner);
             let value = self.emit_expr(inner)?;
+            // 记录载荷：拷进句柄表管理的一块存储，obj 槽指向它
+            if name == "Ok" && self.records.contains_key(&inner_ty) {
+                self.used_native = true;
+                let holder = self.fresh();
+                return Ok(format!(
+                    "({{ {inner_ty} {holder} = {value}; (hi_result){{ 0, 0, 0, hi_result_record_box(&{holder}, sizeof({inner_ty})) }}; }})"
+                ));
+            }
             return if name == "Ok" {
                 Ok(format!("(hi_result){{ 0, {value}, 0 }}"))
             } else {
