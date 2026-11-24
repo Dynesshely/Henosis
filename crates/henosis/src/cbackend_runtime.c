@@ -832,6 +832,38 @@ void hi_map_values_objs(hi_int len, const hi_val *values, void ***out) {
     *out = items;
 }
 
+/* ---- 通用值槽列表（List<Number> / List<Boolean>）----
+ * hi_ilist / hi_slist 都是"强类型"列表：元素类型决定存储。Number / Boolean
+ * 没有这样的存储（Boolean 在 C 侧是 int，混进 hi_ilist 会打印成 1/0），
+ * 因此给它们一份**带标签的值槽列表**：元素就是 hi_val，标签仍由生成代码
+ * 按 V 的静态类型读写（与 Map 的值槽同一套规则，见 map.md）。 */
+typedef struct {
+    hi_int len;
+    hi_val *items;
+} hi_vlist;
+
+/* values() 的槽快照：元素就是 Map 里那份 hi_val，逐个拷贝。 */
+void hi_map_values_slots(hi_int len, const hi_val *values, hi_val **out) {
+    hi_val *items = (hi_val *)malloc(sizeof(hi_val) * (size_t)(len > 0 ? len : 1));
+    if (items == NULL) { fputs("运行时错误: 内存不足\n", stderr); exit(1); }
+    for (hi_int i = 0; i < len; i++) items[i] = values[i];
+    *out = items;
+}
+
+/* 打印：与解释器的 Value::Display 一致（"[3.5, 4]"），元素打印器由生成代码给。 */
+void hi_print_vlist_fields(hi_int len, const hi_val *items, hi_val_printer print_one) {
+    hi_print_str("[");
+    for (hi_int i = 0; i < len; i++) {
+        if (i > 0) hi_print_str(", ");
+        if (print_one != NULL) {
+            print_one(&items[i]);
+        } else {
+            hi_print_val_any(&items[i]);
+        }
+    }
+    hi_print_str("]");
+}
+
 /* ---- MapEntry 列表：`Map.entries()` 的产物 / `Map.from` 的入参 ----
  * 见 docs/stdlib/core/map.md：`List<MapEntry<K, V>>` 与 `Map<K, V>` 是同一个
  * 「键数组 + 值数组」形状，只是成员语义不同（前者是 list，后者是 map）。

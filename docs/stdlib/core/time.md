@@ -87,6 +87,28 @@ let label = day.format(Time.Constants.IsoDate)  // 格式化归 text，本模块
 print("{label} spent {millis} ms, hour {day.part(.hour)}")
 ```
 
+## 当前实现
+
+- **已实现**：`now` / `parse` / `fromUnix` / `fromMillis` / `duration` / `toIso` / `toDate` / `toTime` /
+  `add` / `until` / `inZone`（分钟偏移）/ `part` / `truncate` / `unix`，以及 `Duration.of` /
+  `Duration.seconds` / `Duration.parse` / `Duration.to`。
+- `value.format(pattern)` 已落地，且是占位符表的**唯一实现**（`crates/henosis/src/strfmt.rs`）：
+  三个后端都调 `format_pattern`，C / LLVM 经 `henosis-rt` 的 `rt_time_format_pattern` 回到同一份
+  代码，因此 `t.format(Time.Constants.Iso8601)` / `Iso8601Z` / `IsoDate` 与 `toIso()` /
+  `toIso(true)` / `toDate()` 逐字节一致。
+- `part` / `truncate` / `to` 的选项是**闭合集合的名字**（`.year`、`.day`、`.milliseconds`）：
+  解释器按文本分派，两个后端编译期就定成 ABI 编号（`PART_*` / `TRUNCATE_*` / `DURATION_UNIT_*`），
+  遇到集合外的选项**报错**而不是猜一个含义。
+- `truncate` 在**本地时间**上取整：`+08:00` 的 `.day` 是当地 00:00，偏移本身不变。
+- `unix` 是**派生属性**（不是存储字段）：自 epoch 的整秒，负值向负无穷取整，
+  因此 `DateTime.fromUnix(t.unix)` 回到同一秒的瞬时。
+- `Duration.of` 走**命名实参**（`days:hours:minutes:seconds:`，缺省 0，可负）；`Duration.parse`
+  只认 `PnW` 与 `PnDTnHnMnS` 两种形状，非法输入是 `Err` 而不是 panic。`d.to(.unit)` 向零截断。
+- `at(zone)` **只实现固定偏移的一半**：`"UTC"` / `"Z"` / `"GMT"` / `"+08:00"` / `"+0800"` /
+  `"+09"` / `"-05:30"` 可用（换呈现、瞬时不变）；IANA 名（`"Asia/Hong_Kong"`）**明确报错**
+  「不支持时区 …（需要时区数据库）」，不会静默当成 UTC。契约测试 `time_at_iana_zone` /
+  `time_zone_name` 因此仍保持 `#[ignore]`。
+
 ## 边界（不做什么）
 
 - 不做格式化 —— `value.format(pattern)` 归 `text`；本模块只给出 `Time.Constants.Iso8601` / `Time.Constants.Iso8601Z` / `Time.Constants.IsoDate` 三个 pattern 常量与占位符表，避免出现两个格式化器。
@@ -98,8 +120,11 @@ print("{label} spent {millis} ms, hour {day.part(.hour)}")
 
 ## 待定
 
-- 时区数据来源与更新策略：内嵌 tzdata、平台 API，还是按需加载。
+- 时区数据来源与更新策略：内嵌 tzdata、平台 API，还是按需加载。**当前只支持固定偏移**，
+  `at("Asia/Hong_Kong")` 与 `t.zone`（偏移的 IANA 名）都还没有。
 - `Duration` 是否补一个「日历跨度」（1 个月 ≠ 30 天）；当前只有精确时长。
-- pattern 记号已定为 CLDR / .NET 风格（`yyyy-MM-ddTHH:mm:ss.fffzzz`）；但 `text` 的 `format` 尚未实现，「两者共用同一套记号」这件事仍待 `format` 落地后复核。
+- pattern 记号已定为 CLDR / .NET 风格（`yyyy-MM-ddTHH:mm:ss.fffzzz`），并与 `text` 的 `format`
+  共用同一套记号（`strfmt.rs` 是唯一实现，三路输出与 `toIso` 逐字节一致）。认不出的字符按字面
+  照抄（.NET 自定义格式串的规则），暂不支持 `${…}` 转义引号。
 - 秒以下精度（毫秒 / 微秒 / 纳秒）的默认截断规则。
 - 是否提供 `Time.UTC` 常量字符串，避免手写 `"UTC"` 字面量。

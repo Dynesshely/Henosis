@@ -2181,6 +2181,11 @@ fn node_span(node: &Node) -> usize {
                         label.trim_start_matches("?.").trim_start_matches('.'),
                     );
                     let qualified = format!("{base}.{member}");
+                    // Duration.of 只收命名实参：这里必须按参数名装配，走不到 args 列表
+                    // （args 只有值、没有名字）。
+                    if qualified == "Duration.of" {
+                        return self.duration_of_call(node);
+                    }
                     let mut args = Vec::new();
                     for arg in node.children.iter().skip(1) {
                         if arg.kind == NodeKind::Param {
@@ -2485,11 +2490,22 @@ impl<'a> Interp<'a> {
         let label = node.text.clone().unwrap_or_default();
         let name = label.trim_start_matches("?.").trim_start_matches('.');
         match (&receiver, name) {
-            (Value::Record { fields, .. }, field_name) => fields
-                .iter()
-                .find(|(f, _)| f == field_name)
-                .map(|(_, v)| v.clone())
-                .ok_or_else(|| self.err(node.start, format!("没有字段 {field_name}"))),
+            (Value::Record { name: type_name, fields }, field_name) => {
+                if let Some((_, value)) = fields.iter().find(|(f, _)| f == field_name) {
+                    return Ok(value.clone());
+                }
+                // t.unix：**派生属性**（不是存储字段），自 epoch 的整秒（见 time.md）
+                if type_name == "DateTime" && field_name == "unix" {
+                    let millis = match Self::field(&receiver, "unixMillis") {
+                        Value::Int(v) => v,
+                        _ => 0,
+                    };
+                    return Ok(Value::Int(
+                        crate::time::unix_seconds(i64::try_from(millis).unwrap_or(0)) as i128,
+                    ));
+                }
+                Err(self.err(node.start, format!("没有字段 {field_name}")))
+            }
             (Value::List(shared), "length") => Ok(Value::Int(shared.borrow().len() as i128)),
             (Value::Cell(inner), "value") => Ok(inner.borrow().clone()),
             (Value::Map(entries), "length") => Ok(Value::Int(entries.len() as i128)),
@@ -2973,6 +2989,17 @@ impl<'a> Interp<'a> {
                 };
                 crate::time::duration_value(millis)
             }
+            // Duration.parse："P1DT2H" 这样的 ISO-8601 duration 子集（见 time.md）
+            "Duration.parse" => {
+                let text = match args.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => return Err(self.err(start, "Duration.parse 需要字符串")),
+                };
+                match crate::time::parse_iso_duration(&text) {
+                    Ok(millis) => Value::Ok(Box::new(crate::time::duration_value(millis))),
+                    Err(message) => Value::Err(Box::new(Value::Str(message))),
+                }
+            }
             // List<MapEntry<K, V>> -> Map<K, V>：重复键后者胜（见 map.md 函数表）。
             "Map.from" => {
                 let Some(Value::List(items)) = args.first() else {
@@ -3203,6 +3230,68 @@ impl<'a> Interp<'a> {
                 };
                 crate::time::datetime_value(millis as i64, new_offset as i64)
             }
+            // t.at(zone)：换呈现偏移，瞬时不变（见 time.md 函数表）
+            // 目前只支持固定偏移（"+08:00" / "UTC"）；IANA 名需要时区数据库。
+            "at" => {
+                let zone = match args.first() {
+                    Some(Value::Str(text)) => text.clone(),
+                    _ => return Err(self.err(start, "at 需要时区名")),
+                };
+                match crate::time::parse_offset_zone(&zone) {
+                    Some(offset) => crate::time::datetime_value(millis as i64, offset),
+                    None => {
+                        return Err(self.err(start, crate::time::zone_unsupported_message(&zone)))
+                    }
+                }
+            }
+            // t.part(.year)：闭合选项集，按当前偏移读日历字段（见 time.md 函数表）
+            "part" => {
+                let field = match args.first() {
+                    Some(Value::Str(text)) => text.trim_start_matches('.').to_string(),
+                    _ => return Err(self.err(start, "part 需要 .year / .month / .day / .hour / .minute / .second / .weekday")),
+                };
+                let Some(code) = part_code(&field) else {
+                    return Err(self.err(
+                        start,
+                        format!("part 不认识 .{field}（只支持 .year / .month / .day / .hour / .minute / .second / .weekday）"),
+                    ));
+                };
+                match crate::time::part_by_code(millis as i64, offset as i64, code) {
+                    Some(value) => Value::Int(value as i128),
+                    None => return Err(self.err(start, format!("part 不认识 .{field}"))),
+                }
+            }
+            // t.truncate(.day)：截断到单位边界，**偏移不变**（见 time.md 边界）
+            "truncate" => {
+                let unit = match args.first() {
+                    Some(Value::Str(text)) => text.trim_start_matches('.').to_string(),
+                    _ => return Err(self.err(start, "truncate 需要 .day / .hour / .minute / .second")),
+                };
+                let Some(code) = crate::time::truncate_unit_code(&unit) else {
+                    return Err(self.err(
+                        start,
+                        format!("truncate 不认识 .{unit}（只支持 .day / .hour / .minute / .second）"),
+                    ));
+                };
+                let Some(truncated) = crate::time::truncate_millis(millis as i64, offset as i64, code)
+                else {
+                    return Err(self.err(start, "truncate 的结果超出范围"));
+                };
+                crate::time::datetime_value(truncated, offset as i64)
+            }
+            // t.unix：自 epoch 的整秒（属性，不带括号；属性读取见 member_property）
+            "unix" => Value::Int(crate::time::unix_seconds(millis as i64) as i128),
+            // t.format(pattern)：CLDR / .NET 记号的唯一实现（见 strfmt.rs）
+            "format" => {
+                let pattern = match args.first() {
+                    Some(Value::Str(text)) => text.clone(),
+                    _ => return Err(self.err(start, "format 需要 pattern 字符串")),
+                };
+                match crate::strfmt::format_pattern(millis as i64, offset as i64, &pattern) {
+                    Ok(text) => Value::Str(text),
+                    Err(message) => return Err(self.err(start, message)),
+                }
+            }
             _ => return Ok(None),
         }))
     }
@@ -3211,6 +3300,8 @@ impl<'a> Interp<'a> {
         &mut self,
         receiver: &Value,
         name: &str,
+        args: &[Value],
+        start: usize,
     ) -> R<Option<Value>> {
         let millis = match Self::field(receiver, "millis") {
             Value::Int(v) => v,
@@ -3223,8 +3314,73 @@ impl<'a> Interp<'a> {
             "toHours" => Value::Float(millis as f64 / 3_600_000.0),
             "toDays" => Value::Float(millis as f64 / 86_400_000.0),
             "isNegative" => Value::Bool(millis < 0),
+            // d.to(.milliseconds)：换算为整数单位，**向零截断**（见 time.md）
+            "to" => {
+                let unit = match args.first() {
+                    Some(Value::Str(text)) => text.trim_start_matches('.').to_string(),
+                    _ => return Err(self.err(start, "to 需要 .milliseconds / .seconds / .minutes / .hours / .days")),
+                };
+                let Some(code) = crate::time::duration_option_code(&unit) else {
+                    return Err(self.err(
+                        start,
+                        format!("to 不认识 .{unit}（只支持 .milliseconds / .seconds / .minutes / .hours / .days）"),
+                    ));
+                };
+                match crate::time::duration_to_unit(millis as i64, code) {
+                    Some(value) => Value::Int(value as i128),
+                    None => return Err(self.err(start, "to 的结果超出范围")),
+                }
+            }
             _ => return Ok(None),
         }))
+    }
+
+    /// `Duration.of(days:hours:minutes:seconds:)`：命名实参构造，缺省为 0。
+    ///
+    /// 名字是函数的一部分（与 `add` / `until` 的实参名同一条约定），因此这里
+    /// 读节点的 `Param.text` 而不是通用 `args` 列表——后者已经把名字丢掉了。
+    fn duration_of_call(&mut self, node: &Node) -> R<Value> {
+        let mut days = 0i64;
+        let mut hours = 0i64;
+        let mut minutes = 0i64;
+        let mut seconds = 0i64;
+        for param in node.children.iter().skip(1) {
+            if param.kind != NodeKind::Param {
+                continue;
+            }
+            let field = param.text.clone().unwrap_or_default();
+            let value = match param.children.first() {
+                Some(expr) => self.eval(expr)?,
+                None => continue,
+            };
+            let amount = match value {
+                Value::Int(v) => i64::try_from(v)
+                    .map_err(|_| self.err(node.start, format!("Duration.of 的 {field} 超出范围")))?,
+                Value::Float(v) => v as i64,
+                _ => {
+                    return Err(self.err(
+                        node.start,
+                        format!("Duration.of 的 {field} 需要整数"),
+                    ))
+                }
+            };
+            match field.as_str() {
+                "days" => days = amount,
+                "hours" => hours = amount,
+                "minutes" => minutes = amount,
+                "seconds" => seconds = amount,
+                other => {
+                    return Err(self.err(
+                        node.start,
+                        format!("Duration.of 没有参数 {other}（只有 days / hours / minutes / seconds）"),
+                    ))
+                }
+            }
+        }
+        match crate::time::duration_of(days, hours, minutes, seconds) {
+            Some(millis) => Ok(crate::time::duration_value(millis)),
+            None => Err(self.err(node.start, "Duration.of 的结果超出范围")),
+        }
     }
 
     fn call_iter(
@@ -3619,7 +3775,7 @@ impl<'a> Interp<'a> {
             }
         }
         if Self::is_duration(receiver) {
-            if let Some(value) = self.call_duration(receiver, name)? {
+            if let Some(value) = self.call_duration(receiver, name, args, start)? {
                 return Ok(Some(value));
             }
         }
@@ -4138,6 +4294,20 @@ impl<'a> Interp<'a> {
             },
             _ => Ok(None),
         }
+    }
+}
+
+/// `t.part(.year)` 的选项名 → ABI 编号（`crate::time::PART_*`）。
+fn part_code(field: &str) -> Option<i32> {
+    match field {
+        "year" => Some(crate::time::PART_YEAR),
+        "month" => Some(crate::time::PART_MONTH),
+        "day" => Some(crate::time::PART_DAY),
+        "hour" => Some(crate::time::PART_HOUR),
+        "minute" => Some(crate::time::PART_MINUTE),
+        "second" => Some(crate::time::PART_SECOND),
+        "weekday" => Some(crate::time::PART_WEEKDAY),
+        _ => None,
     }
 }
 

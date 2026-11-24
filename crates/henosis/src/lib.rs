@@ -26,6 +26,7 @@ pub mod regexrt;
 pub mod rt;
 pub mod semantic;
 pub mod stdlib_members;
+pub mod strfmt;
 pub mod time;
 pub mod value;
 pub mod scan;

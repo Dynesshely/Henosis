@@ -9,25 +9,25 @@
 //!
 //! ## 缺口清单
 //!
-//! | 缺口 | 测试 | 当前实际行为 |
+//! | 缺口 | 测试 | 状态 |
 //! |---|---|---|
-//! | `t.at(zone)` | `time_at_iana_zone` | `未实现的方法 .at` |
-//! | `t.zone` | `time_zone_name` | `没有字段 zone` |
-//! | `t.part(.year)` | `time_part_field` | `未实现的方法 .part` |
-//! | `t.truncate(.day)` | `time_truncate_to_unit` | `未实现的方法 .truncate` |
-//! | `t.unix` | `time_unix_seconds` | `没有字段 unix` |
-//! | `Duration.of(...)` | `duration_of_named_args` | `未定义的变量 Duration` |
-//! | `Duration.parse("P1DT2H")` | `duration_parse_iso8601` | `未定义的变量 Duration` |
-//! | `d.to(.milliseconds)` | `duration_to_unit` | `未实现的方法 .to` |
-//! | `Log.bind` + `Logger` | `log_bind_derived_logger` | `未定义的变量 Log` |
-//! | `Log.attach(LogSink)` | `log_attach_sink` | `未定义的变量 Log` |
-//! | 自由函数 `log(...)` | `log_free_function` | `未定义的函数 log` |
-//! | `Log.setLevel(.trace)` | `log_set_level_trace` | 静默无效，阈值仍是 `info` |
-//! | `value.format(pattern)` | `string_format_time_patterns` | `未实现的方法 .format` |
-//! | `Map<Text, Number>.values()` | `map_values_number` | C / LLVM 后端报编译错误 |
-//! | `Map<Text, Boolean>.values()` | `map_values_boolean` | C / LLVM 后端报编译错误 |
-//! | `Url.parse` / `join` / `query` | `net_url_parse_join_query` | `未定义的变量 Url` |
-//! | `fetch` / `Request` / `Response.status` | `net_fetch_response_status` | `未定义的函数 Request` |
+//! | `t.at(zone)` | `time_at_iana_zone` | 仍缺（IANA 时区库，见 time.md「待定」） |
+//! | `t.zone` | `time_zone_name` | 仍缺（同上） |
+//! | `t.part(.year)` | `time_part_field` | **已补**，测试转正 |
+//! | `t.truncate(.day)` | `time_truncate_to_unit` | **已补**，测试转正 |
+//! | `t.unix` | `time_unix_seconds` | **已补**，测试转正 |
+//! | `Duration.of(...)` | `duration_of_named_args` | **已补**，测试转正 |
+//! | `Duration.parse("P1DT2H")` | `duration_parse_iso8601` | **已补**，测试转正 |
+//! | `d.to(.milliseconds)` | `duration_to_unit` | **已补**，测试转正 |
+//! | `Log.bind` + `Logger` | `log_bind_derived_logger` | 仍缺 |
+//! | `Log.attach(LogSink)` | `log_attach_sink` | 仍缺 |
+//! | 自由函数 `log(...)` | `log_free_function` | 仍缺 |
+//! | `Log.setLevel(.trace)` | `log_set_level_trace` | 仍缺 |
+//! | `value.format(pattern)` | `string_format_time_patterns` | **已补**，测试转正 |
+//! | `Map<Text, Number>.values()` | `map_values_number` | **已补**，测试转正 |
+//! | `Map<Text, Boolean>.values()` | `map_values_boolean` | **已补**，测试转正 |
+//! | `Url.parse` / `join` / `query` | `net_url_parse_join_query` | 仍缺 |
+//! | `fetch` / `Request` / `Response.status` | `net_fetch_response_status` | 仍缺 |
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -252,7 +252,6 @@ print(utc.at("Asia/Hong_Kong").zone)
 }
 
 #[test]
-#[ignore = "缺口：DateTime.part(.field) 未实现（解释器报「未实现的方法 .part」）"]
 fn time_part_field() {
     let src = r#"let stamp = DateTime.parse("2026-11-23T01:30:05+08:00")
 switch stamp {
@@ -270,7 +269,6 @@ switch stamp {
 }
 
 #[test]
-#[ignore = "缺口：DateTime.truncate(.unit) 未实现（解释器报「未实现的方法 .truncate」）"]
 fn time_truncate_to_unit() {
     let src = r#"let stamp = DateTime.parse("2026-11-23T01:30:05.250+08:00")
 switch stamp {
@@ -289,7 +287,6 @@ switch stamp {
 }
 
 #[test]
-#[ignore = "缺口：DateTime 没有 unix 属性（解释器报「没有字段 unix」）"]
 fn time_unix_seconds() {
     let src = r#"let stamp = DateTime.parse("2026-11-23T01:30:05+08:00")
 switch stamp {
@@ -305,7 +302,6 @@ switch stamp {
 }
 
 #[test]
-#[ignore = "缺口：Duration.of(...) 不存在（解释器报「未定义的变量 Duration」）"]
 fn duration_of_named_args() {
     let src = r#"let d = Duration.of(days: 1, hours: 2, minutes: 3, seconds: 4)
 print(d.toMillis())
@@ -317,7 +313,6 @@ print(Duration.of(seconds: 90).toMillis())
 }
 
 #[test]
-#[ignore = "缺口：Duration.parse 不存在（解释器报「未定义的变量 Duration」）"]
 fn duration_parse_iso8601() {
     let src = r#"switch Duration.parse("P1DT2H") {
     Ok(d) => print(d.toMillis())
@@ -332,7 +327,6 @@ switch Duration.parse("not a duration") {
 }
 
 #[test]
-#[ignore = "缺口：Duration.to(.unit) 未实现（解释器报「未实现的方法 .to」）"]
 fn duration_to_unit() {
     let src = r#"print(Time.duration("s", 5).to(.milliseconds))
 print(Time.duration("m", 2).to(.seconds))
@@ -411,7 +405,6 @@ print(Log.enabled(.debug))
 // 事实源：docs/stdlib/core/text.md 的 format + core/time.md 的占位符表。
 
 #[test]
-#[ignore = "缺口：value.format(pattern) 未实现（解释器报「未实现的方法 .format」）"]
 fn string_format_time_patterns() {
     let src = r#"let stamp = DateTime.parse("2026-11-23T01:30:05.250+08:00")
 switch stamp {
@@ -438,7 +431,6 @@ print(DateTime.fromUnix(1795368605).format(Time.Constants.Iso8601Z))
 // 只是值类型换成 Number / Boolean。
 
 #[test]
-#[ignore = "缺口：原生后端不支持 Map<Text, Number>.values()（C / LLVM 报编译错误）"]
 fn map_values_number() {
     let src = r#"let m: Map<Text, Number> = { "pi": 3.5 }
 let vs = m.values()
@@ -449,7 +441,6 @@ print(vs)
 }
 
 #[test]
-#[ignore = "缺口：原生后端不支持 Map<Text, Boolean>.values()（C / LLVM 报编译错误）"]
 fn map_values_boolean() {
     let src = r#"let m: Map<Text, Boolean> = { "ok": true }
 let vs = m.values()

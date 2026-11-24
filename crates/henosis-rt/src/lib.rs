@@ -159,6 +159,150 @@ pub extern "C" fn rt_time_duration(unit: i32, amount: i64, out_millis: *mut i64)
     }
 }
 
+/// `value.format(pattern)`：CLDR / .NET 记号的格式化，语义就是 `henosis::strfmt::format_pattern`。
+///
+/// 返回写入的字节数（不含 NUL）；缓冲区不足或格式化失败时返回 -1。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_time_format_pattern(
+    unix_millis: i64,
+    offset_minutes: i64,
+    pattern: *const u8,
+    pattern_len: usize,
+    buf: *mut u8,
+    cap: usize,
+) -> i64 {
+    let Some(pattern) = (unsafe { text_of(pattern, pattern_len) }) else {
+        write_error(
+            std::ptr::null_mut(),
+            0,
+            "rt_time_format_pattern: pattern 不是合法的 UTF-8",
+        );
+        return -1;
+    };
+    let Ok(text) = henosis::strfmt::format_pattern(unix_millis, offset_minutes, pattern) else {
+        return -1;
+    };
+    if buf.is_null() || cap == 0 || text.len() + 1 > cap {
+        return -1;
+    }
+    write_text(buf, cap, &text);
+    text.len() as i64
+}
+
+/// `DateTime.at(zone)` 的**固定偏移**形式：`+08:00` / `+0800` / `+08` / `UTC` / `Z`。
+///
+/// 返回分钟偏移；IANA 名（`Asia/Hong_Kong`）需要时区数据库，未实现时返回 0
+/// 并写下明确错误（调用方据此报错，不会静默当成 UTC）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_time_zone_offset(s: *const u8, n: usize, out_minutes: *mut i64, err: *mut c_char, err_cap: usize) -> i32 {
+    if out_minutes.is_null() {
+        write_error(err, err_cap, "rt_time_zone_offset: 输出指针为空");
+        return 0;
+    }
+    let Some(text) = (unsafe { text_of(s, n) }) else {
+        write_error(err, err_cap, "rt_time_zone_offset: 输入不是合法的 UTF-8");
+        return 0;
+    };
+    match henosis::time::parse_offset_zone(text) {
+        Some(offset) => {
+            unsafe { *out_minutes = offset };
+            1
+        }
+        None => {
+            write_error(err, err_cap, &henosis::time::zone_unsupported_message(text));
+            0
+        }
+    }
+}
+
+/// `DateTime.truncate(.unit)`：unit 见 `henosis::time::TRUNCATE_*`，返回毫秒。
+///
+/// 非法单位返回 -1（调用方不产生这种编号，但保持失败可观测，不静默回绕）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_time_truncate(
+    unix_millis: i64,
+    offset_minutes: i64,
+    unit: i32,
+    out_millis: *mut i64,
+) -> i32 {
+    if out_millis.is_null() {
+        return 0;
+    }
+    match henosis::time::truncate_millis(unix_millis, offset_minutes, unit) {
+        Some(value) => {
+            unsafe { *out_millis = value };
+            1
+        }
+        None => 0,
+    }
+}
+
+/// `Duration.of(days:hours:minutes:seconds:)`：溢出返回 0（与 `now` / `add` 同一口径）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_time_duration_of(
+    days: i64,
+    hours: i64,
+    minutes: i64,
+    seconds: i64,
+    out_millis: *mut i64,
+) -> i32 {
+    if out_millis.is_null() {
+        return 0;
+    }
+    match henosis::time::duration_of(days, hours, minutes, seconds) {
+        Some(value) => {
+            unsafe { *out_millis = value };
+            1
+        }
+        None => 0,
+    }
+}
+
+/// `Duration.parse`：失败时把 `henosis::time::parse_iso_duration` 的错误文案写进 `err`
+/// （与 `rt_time_parse` 同一种报错形状，Err 载荷因此与解释器逐字节一致）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_time_parse_duration(
+    s: *const u8,
+    n: usize,
+    out_millis: *mut i64,
+    err: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    if out_millis.is_null() {
+        write_error(err, err_cap, "rt_time_parse_duration: 输出指针为空");
+        return 0;
+    }
+    let Some(text) = (unsafe { text_of(s, n) }) else {
+        write_error(err, err_cap, "rt_time_parse_duration: 输入不是合法的 UTF-8");
+        return 0;
+    };
+    match henosis::time::parse_iso_duration(text) {
+        Ok(value) => {
+            unsafe { *out_millis = value };
+            1
+        }
+        Err(message) => {
+            write_error(err, err_cap, &message);
+            0
+        }
+    }
+}
+
+/// `d.to(.unit)`：向零截断到整数单位；非法单位返回 0。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_time_duration_to(millis: i64, unit: i32, out: *mut i64) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    match henosis::time::duration_to_unit(millis, unit) {
+        Some(value) => {
+            unsafe { *out = value };
+            1
+        }
+        None => 0,
+    }
+}
+
 /// 两次调用协议：把 `text` 写进 `buf`；容量不足时只回报所需字节数（不含 NUL）。
 unsafe fn write_result_text(buf: *mut u8, cap: usize, text: &str) -> i64 {
     let bytes = text.as_bytes();
