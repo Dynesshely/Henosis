@@ -230,9 +230,94 @@ const SCENARIOS = [
     includes: ['core', 'web', 'text'],
   },
   {
+    // 内建也是可调用项：必须带括号与参数占位（不能只有裸名字）。
     name: '内建函数前缀（pri）',
     text: 'pri',
     includes: ['print'],
+    expectItems: [
+      { label: 'print', insertText: 'print(${1:value})', insertTextFormat: 2 },
+    ],
+  },
+  {
+    // 用户实测缺口：定长空列表 [ ... n ] 之后接 filled with <expr>（0028）。
+    name: '定长列表后的 filled with（[ ... n ] fi）',
+    text: 'fn f(n: Integer) {\n    let arr = [ ... n ] fi',
+    includes: ['filled with expression'],
+    expectItems: [
+      {
+        label: 'filled with expression',
+        insertText: 'filled with ${1:expression}',
+        insertTextFormat: 2,
+      },
+    ],
+  },
+  {
+    name: '后置 when（print(1) wh）',
+    text: 'fn f() {\n    print(1) wh',
+    includes: ['when condition'],
+    expectItems: [
+      { label: 'when condition', insertText: 'when ${1:condition}', insertTextFormat: 2 },
+    ],
+  },
+  {
+    name: '引用传参（swap(a, b) by）',
+    text: 'fn f(a: Integer, b: Integer) {\n    swap(a, b) by',
+    includes: ['by ref', 'by value'],
+    expectItems: [{ label: 'by ref', insertText: 'by ref', insertTextFormat: 2 }],
+  },
+  {
+    name: '分区循环（for i, x in arr wi）',
+    text: 'fn f(arr: List<Integer>) {\n    for i, x in arr wi',
+    includes: ['with count parts'],
+    expectItems: [
+      {
+        label: 'with count parts',
+        insertText: 'with ${1:count} parts',
+        insertTextFormat: 2,
+      },
+    ],
+  },
+  {
+    name: '补偿子句（} on）',
+    text: 'transaction {\n    step(1)\n}\non',
+    includes: ['on fail'],
+    expectItems: [
+      {
+        label: 'on fail',
+        insertText: 'on fail (${1:error}) => {\n\t${2}\n}',
+        insertTextFormat: 2,
+      },
+    ],
+  },
+  {
+    name: '错误断言（exp）',
+    text: 'fn f() {\n    exp',
+    includes: ['expect error'],
+    expectItems: [
+      { label: 'expect error', insertText: 'expect error { ${1:expression} }', insertTextFormat: 2 },
+    ],
+  },
+  {
+    // 标准库静态函数的实参位置：按签名给命名实参占位。
+    // Math.abs 未收录进 docs 生成表，但运行期支持（examples/runnable/15-stdlib.henosis）。
+    name: '标准库实参（Math.abs(）',
+    text: 'let x = Math.abs(',
+    includes: ['value'],
+    expectItems: [
+      { label: 'value', insertText: 'value: ${1}', insertTextFormat: 2 },
+    ],
+  },
+  {
+    name: 'while 结构（while）',
+    text: 'fn f() {\n    while',
+    includes: ['while'],
+    expectItems: [
+      {
+        label: 'while',
+        insertText: 'while ${1:condition} {\n\t${2}\n}',
+        insertTextFormat: 2,
+      },
+    ],
   },
 ];
 

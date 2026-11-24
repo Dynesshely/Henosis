@@ -969,6 +969,48 @@ mod tests {
         assert_eq!(item.get("kind").and_then(|v| v.as_num()), Some(3.0));
     }
 
+    /// 内建函数必须作为可调用 snippet 序列化（print(${1:value})）。
+    #[test]
+    fn completion_builtin_is_serialized_as_a_call_snippet() {
+        let items = completion_items("pri", 0, 3);
+        assert_eq!(items.len(), 1, "{items:?}");
+        let item = &items[0];
+        assert_eq!(item.get("label").and_then(|v| v.as_str()), Some("print"));
+        assert_eq!(
+            item.get("insertText").and_then(|v| v.as_str()),
+            Some("print(${1:value})")
+        );
+        assert_eq!(
+            item.get("insertTextFormat").and_then(|v| v.as_num()),
+            Some(2.0)
+        );
+    }
+
+    /// 上下文语法（[ ... n ] filled with）的 snippet 字段要走完整条 LSP 序列化。
+    #[test]
+    fn completion_context_syntax_is_serialized_as_a_snippet() {
+        let text = "fn f(n: Integer) {\n    let arr = [ ... n ] fi\n}\n";
+        let items = completion_items(text, 1, 26);
+        assert_eq!(items.len(), 1, "{items:?}");
+        let item = &items[0];
+        assert_eq!(
+            item.get("label").and_then(|v| v.as_str()),
+            Some("filled with expression")
+        );
+        assert_eq!(
+            item.get("insertText").and_then(|v| v.as_str()),
+            Some("filled with ${1:expression}")
+        );
+        assert_eq!(
+            item.get("insertTextFormat").and_then(|v| v.as_num()),
+            Some(2.0)
+        );
+        assert!(item
+            .get("sortText")
+            .and_then(|v| v.as_str())
+            .is_some_and(|key| key.starts_with("05")));
+    }
+
     #[test]
     fn completion_items_include_every_overload() {
         let text = "fn greet(name: String) {\n}\nfn greet(age: Integer) {\n}\nfn f() {\n    gre\n}\n";

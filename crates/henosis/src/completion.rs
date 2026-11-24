@@ -49,6 +49,7 @@ const KIND_UNIT: u8 = 11;
 const KIND_ENUM_MEMBER: u8 = 20;
 const KIND_CONSTANT: u8 = 21;
 const KIND_STRUCT: u8 = 22;
+const KIND_KEYWORD: u8 = 14;
 
 // ---- 来源前缀（completion.md §4 ①） ----
 const L_LOCAL: &str = "00";
@@ -58,6 +59,9 @@ const L_MODULE: &str = "10";
 const L_IMPORT: &str = "20";
 const L_STD: &str = "30";
 const L_GUESS: &str = "40";
+/// 上下文语法（关键字固定结构）：排在形参之后、模块级声明之前。
+/// 与 L_STD 等既有前缀并存，不改动它们的含义。
+const L_CTX: &str = "05";
 
 /// 闭合选项集：表来自 docs/stdlib。
 const STRING_CASES: (&str, &[&str]) = ("String.cases", &["upper", "lower", "title"]);
@@ -137,10 +141,202 @@ pub const STD_NAMES: &[(&str, &str, u8)] = &[
 /// 所以不会出现在 {@link STD_NAMES} 或生成表里——不显式列出来，用户敲 `pri` 就什么都补不到。
 ///
 /// 新增内建时两处都要改：这里是补全，`eval.rs` 是执行。
-pub const BUILTIN_FNS: &[(&str, &str)] = &[
-    ("print", "print(...) -> None"),
-    ("write", "write(...) -> None"),
+pub const BUILTIN_FNS: &[(&str, &str, &[&str])] = &[
+    ("print", "print(...) -> None", &["value"]),
+    ("write", "write(...) -> None", &["value"]),
 ];
+
+/// 上下文语法：语句起始处（关键字前缀）可补的固定结构。
+///
+/// 事实源：docs/decisions/0004（语法基线）、0026（quote / comptime）、0027（macro）、
+/// 0028（when / then / filled with / 算符族），触发条件与 parser.rs 的语句分派一致。
+/// 每条都是 snippet：占位默认文本取语法里的占位符（condition / pattern / expression …）。
+struct KeywordSnippet {
+    /// 前缀触发词（也是前缀匹配的基准）。
+    keyword: &'static str,
+    /// 下拉列表里显示的可读形态。
+    label: &'static str,
+    /// 语法形态（detail）。
+    detail: &'static str,
+    /// 插入文本（snippet，insertTextFormat = 2）。
+    insert: &'static str,
+}
+
+const KEYWORD_SNIPPETS: &[KeywordSnippet] = &[
+    KeywordSnippet {
+        keyword: "if",
+        label: "if then else",
+        detail: "if <condition> then <a> else <b>（0004：表达式形态必须带 then）",
+        insert: "if ${1:condition} then ${2:a} else ${3:b}",
+    },
+    KeywordSnippet {
+        keyword: "for",
+        label: "for in",
+        detail: "for <item> in <iterable> { … }（0028 的 for / with N parts 见 for 头）",
+        insert: "for ${1:item} in ${2:iterable} {\n\t${3}\n}",
+    },
+    KeywordSnippet {
+        keyword: "switch",
+        label: "switch",
+        detail: "switch <value> { <pattern> => <body> }（穷尽性检查见 0004）",
+        insert: "switch ${1:value} {\n\t${2:pattern} => ${3:body}\n}",
+    },
+    KeywordSnippet {
+        keyword: "on",
+        label: "on fail",
+        detail: "transaction { … } on fail (e) => { … }（0004 的补偿机制）",
+        insert: "on fail (${1:error}) => {\n\t${2}\n}",
+    },
+    KeywordSnippet {
+        keyword: "expect",
+        label: "expect error",
+        detail: "expect error { <expression> }（docs/std/test.md）",
+        insert: "expect error { ${1:expression} }",
+    },
+    KeywordSnippet {
+        keyword: "decoration-set",
+        label: "decoration-set",
+        detail: "decoration-set @<path> { … }（0004 / 13-numerics-and-decorators）",
+        insert: "decoration-set @${1:path} {\n\t${2}\n}",
+    },
+    KeywordSnippet {
+        keyword: "comptime",
+        label: "comptime",
+        detail: "comptime { … }（0026：启动时求值一次）",
+        insert: "comptime {\n\t${1}\n}",
+    },
+    KeywordSnippet {
+        keyword: "quote",
+        label: "quote",
+        detail: "quote { … }（0026：把一段语法变成值）",
+        insert: "quote {\n\t${1}\n}",
+    },
+    KeywordSnippet {
+        keyword: "macro",
+        label: "macro",
+        detail: "macro <name>(<params>) { … }（0027）",
+        insert: "macro ${1:name}(${2:params}) {\n\t${3}\n}",
+    },
+    KeywordSnippet {
+        keyword: "extend",
+        label: "extend",
+        detail: "extend <Type> { … }（0004：给已有类型加方法）",
+        insert: "extend ${1:Type} {\n\t${2}\n}",
+    },
+    KeywordSnippet {
+        keyword: "transaction",
+        label: "transaction on fail",
+        detail: "transaction { … } on fail (e) => { … }（0004）",
+        insert: "transaction {\n\t${1}\n} on fail (${2:error}) => {\n\t${3}\n}",
+    },
+    KeywordSnippet {
+        keyword: "with",
+        label: "with",
+        detail: "with <expression> { … }（0004：语句形态，不是修饰器）",
+        insert: "with ${1:expression} {\n\t${2}\n}",
+    },
+    KeywordSnippet {
+        keyword: "import",
+        label: "import from",
+        detail: "import { <names> } from @std/<segment>（0004 / 0015）",
+        insert: "import { ${1:names} } from @${2:std/core}",
+    },
+    KeywordSnippet {
+        keyword: "test",
+        label: "test",
+        detail: "test \"<name>\" { … }（docs/std/test.md）",
+        insert: "test \"${1:name}\" {\n\t${2}\n}",
+    },
+    KeywordSnippet {
+        keyword: "snapshot",
+        label: "snapshot",
+        detail: "snapshot \"<name>\" { … }（docs/std/test.md）",
+        insert: "snapshot \"${1:name}\" {\n\t${2}\n}",
+    },
+    KeywordSnippet {
+        keyword: "while",
+        label: "while",
+        detail: "while <condition> { … }（0004：普通循环语句）",
+        insert: "while ${1:condition} {\n\t${2}\n}",
+    },
+    KeywordSnippet {
+        keyword: "fn",
+        label: "fn",
+        detail: "fn <name>(<params>) -> <Return> { … }（0004）",
+        insert: "fn ${1:name}(${2:params}) -> ${3:Return} {\n\t${4}\n}",
+    },
+    KeywordSnippet {
+        keyword: "function",
+        label: "function",
+        detail: "function <name>(<params>) -> <Return> { … }（0004：与 fn 等价）",
+        insert: "function ${1:name}(${2:params}) -> ${3:Return} {\n\t${4}\n}",
+    },
+    KeywordSnippet {
+        keyword: "record",
+        label: "record",
+        detail: "record <Name> { <field>: <Type> }（0004）",
+        insert: "record ${1:Name} {\n\t${2:field}: ${3:Integer}\n}",
+    },
+    KeywordSnippet {
+        keyword: "class",
+        label: "class",
+        detail: "class <Name> { … }（0004）",
+        insert: "class ${1:Name} {\n\t${2}\n}",
+    },
+    KeywordSnippet {
+        keyword: "interface",
+        label: "interface",
+        detail: "interface <Name> { … }（0004）",
+        insert: "interface ${1:Name} {\n\t${2}\n}",
+    },
+    KeywordSnippet {
+        keyword: "view",
+        label: "view",
+        detail: "view <Name> { … }（0004：声明式块）",
+        insert: "view ${1:Name} {\n\t${2}\n}",
+    },
+    KeywordSnippet {
+        keyword: "namespace",
+        label: "namespace",
+        detail: "namespace <a.b.c>（0004：点分名字，无块）",
+        insert: "namespace ${1:app.models}",
+    },
+    KeywordSnippet {
+        keyword: "let",
+        label: "let",
+        detail: "let <name> = <value>（0004）",
+        insert: "let ${1:name} = ${2:value}",
+    },
+    KeywordSnippet {
+        keyword: "var",
+        label: "var",
+        detail: "var <name> = <value>（0004）",
+        insert: "var ${1:name} = ${2:value}",
+    },
+    KeywordSnippet {
+        keyword: "const",
+        label: "const",
+        detail: "const <name> = <value>（0004）",
+        insert: "const ${1:name} = ${2:value}",
+    },
+];
+
+/// main 是标识符而不是关键字（0004：省略 fn 只允许用于 main），不参与 describe 关键字校验。
+const STRUCT_SNIPPETS: &[KeywordSnippet] = &[KeywordSnippet {
+    keyword: "main",
+    label: "main",
+    detail: "main() { … }（0004：省略 fn 只允许用于 main）",
+    insert: "main() {\n\t${1}\n}",
+}];
+
+/// let / var / const 只在行首触发：避免和标识符补全抢前缀。
+fn is_line_only_keyword(keyword: &str) -> bool {
+    matches!(keyword, "let" | "var" | "const")
+}
+
+/// 语句起始处没有前缀时不倾倒（与标准库门面同一策略）；单字符前缀先让给标识符。
+const MIN_KEYWORD_PREFIX: usize = 2;
+
 
 /// 入口：line 从 0 开始，character 是行内**字节**列（调用方已完成 UTF-16 → 字节换算）。
 pub fn complete(text: &str, line: u32, character: u32) -> Vec<Item> {
@@ -234,7 +430,22 @@ pub fn complete_at(text: &str, offset: usize) -> Vec<Item> {
     if let Some(items) = ctx.call_args() {
         return items;
     }
-    ctx.identifiers()
+    // 上下文语法（互斥位置）：定长列表的 filled with、for 头的 with N parts、语句后缀。
+    if let Some(items) = ctx.list_fill_context() {
+        return items;
+    }
+    if let Some(items) = ctx.for_parts_context() {
+        return items;
+    }
+    if let Some(items) = ctx.statement_suffix() {
+        return items;
+    }
+    // 关键字结构与 is 判定汇入标识符层，按 sortText 统一排序。
+    let mut items = ctx.identifiers();
+    items.extend(ctx.keyword_snippets());
+    items.extend(ctx.is_operand_snippets());
+    items.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+    items
 }
 
 fn clamp_boundary(text: &str, mut offset: usize) -> usize {
@@ -539,6 +750,297 @@ fn snippet_call(name: &str, params: &[ParamInfo]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!("{name}({list})")
+}
+
+/// 上下文语法候选：固定结构一律走 snippet，占位默认文本取语法里的占位符。
+fn keyword_item(label: &str, detail: &str, insert: &str, quality: u8, order: usize) -> RawItem {
+    RawItem {
+        label: label.to_string(),
+        kind: KIND_KEYWORD,
+        detail: detail.to_string(),
+        insert_text: insert.to_string(),
+        insert_text_format: INSERT_TEXT_SNIPPET,
+        filter_text: None,
+        quality,
+        order,
+    }
+}
+
+
+/// 签名里的一个参数（只用于补全；不参与类型检查）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SignatureParam {
+    /// 占位默认文本：参数名，或隐式成员实参（.year）、可变参（...）。
+    placeholder: String,
+    /// 能否作为命名实参（隐式成员与可变参不作为命名实参）。
+    named: bool,
+    /// 签名里的原文，作为 detail。
+    raw: String,
+}
+
+/// 从签名原文的 (...) 里取参数表：按顶层逗号切分，参数名取 ':' 之前。
+///
+/// 例：`Regex.compile(pattern: String, flags: List<Regex.flags> = [])` →
+/// `[pattern, flags]`。解析失败返回 None，调用方退回纯名字——
+/// 不允许输出残缺的 `(${1:`。
+fn parse_signature_params(detail: &str) -> Option<Vec<SignatureParam>> {
+    let chars: Vec<char> = detail.chars().collect();
+    let open = chars.iter().position(|c| *c == '(')?;
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut close = None;
+    for (index, ch) in chars.iter().enumerate().skip(open) {
+        let ch = *ch;
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(index);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let inner: String = chars[open + 1..close].iter().collect();
+    if inner.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let mut params = Vec::new();
+    for piece in split_top_level(&inner, ',')? {
+        let text = piece.trim();
+        if text.is_empty() {
+            // 尾随逗号；中间的空段视为解析失败。
+            continue;
+        }
+        params.push(parse_signature_param(text)?);
+    }
+    Some(params)
+}
+
+fn parse_signature_param(text: &str) -> Option<SignatureParam> {
+    if text.starts_with("...") {
+        return Some(SignatureParam {
+            placeholder: "...".to_string(),
+            named: false,
+            raw: text.to_string(),
+        });
+    }
+    // 隐式成员实参（.upper / .year）：保留原样作占位，但不是命名实参。
+    if text.starts_with('.') {
+        return Some(SignatureParam {
+            placeholder: text.to_string(),
+            named: false,
+            raw: text.to_string(),
+        });
+    }
+    let colon = find_top_level(text, ':');
+    let end = colon.unwrap_or(text.len());
+    let name = text[..end].trim();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some(SignatureParam {
+        placeholder: name.to_string(),
+        named: true,
+        raw: text.to_string(),
+    })
+}
+
+/// 按顶层分隔符切分（忽略 () [] {} <> 内的分隔符与引号内文本）。
+fn split_top_level(text: &str, separator: char) -> Option<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut pieces = Vec::new();
+    let mut current = String::new();
+    let mut round = 0i32;
+    let mut square = 0i32;
+    let mut curly = 0i32;
+    let mut angle = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut previous = '\0';
+    for ch in chars {
+        if let Some(q) = quote {
+            current.push(ch);
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            previous = ch;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            '(' => {
+                round += 1;
+                current.push(ch);
+            }
+            ')' => {
+                round -= 1;
+                current.push(ch);
+            }
+            '[' => {
+                square += 1;
+                current.push(ch);
+            }
+            ']' => {
+                square -= 1;
+                current.push(ch);
+            }
+            '{' => {
+                curly += 1;
+                current.push(ch);
+            }
+            '}' => {
+                curly -= 1;
+                current.push(ch);
+            }
+            '<' => {
+                angle += 1;
+                current.push(ch);
+            }
+            '>' => {
+                // -> 与 => 里的 > 不是泛型收尾。
+                if previous != '-' && previous != '=' {
+                    angle -= 1;
+                }
+                current.push(ch);
+            }
+            c if c == separator && round == 0 && square == 0 && curly == 0 && angle == 0 => {
+                pieces.push(current.clone());
+                current.clear();
+            }
+            c => current.push(c),
+        }
+        previous = ch;
+    }
+    if round != 0 || square != 0 || curly != 0 || angle != 0 || quote.is_some() {
+        return None;
+    }
+    pieces.push(current);
+    Some(pieces)
+}
+
+/// 顶层查找字符（忽略括号与引号内的）。
+fn find_top_level(text: &str, target: char) -> Option<usize> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut round = 0i32;
+    let mut square = 0i32;
+    let mut curly = 0i32;
+    let mut angle = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut previous = '\0';
+    for (index, ch) in chars.iter().enumerate() {
+        let ch = *ch;
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            previous = ch;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => round += 1,
+            ')' => round -= 1,
+            '[' => square += 1,
+            ']' => square -= 1,
+            '{' => curly += 1,
+            '}' => curly -= 1,
+            '<' => angle += 1,
+            '>' => {
+                if previous != '-' && previous != '=' {
+                    angle -= 1;
+                }
+            }
+            c if c == target && round == 0 && square == 0 && curly == 0 && angle == 0 => {
+                return Some(text.char_indices().nth(index).map(|(byte, _)| byte).unwrap_or(0));
+            }
+            _ => {}
+        }
+        previous = ch;
+    }
+    None
+}
+
+/// 由参数名列表生成调用 snippet：`print(${1:value})`。
+fn call_insert_parts(name: &str, params: &[&str]) -> (String, u8) {
+    let list = params
+        .iter()
+        .enumerate()
+        .map(|(index, param)| format!("${{{}:{}}}", index + 1, snippet_escape(param)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    (format!("{name}({list})"), INSERT_TEXT_SNIPPET)
+}
+
+/// 由签名原文生成调用 snippet；解析失败退回纯名字（insertTextFormat = 1）。
+fn call_insert(name: &str, detail: &str) -> (String, u8) {
+    match parse_signature_params(detail) {
+        Some(params) => {
+            let list = params
+                .iter()
+                .enumerate()
+                .map(|(index, param)| {
+                    format!("${{{}:{}}}", index + 1, snippet_escape(&param.placeholder))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            (format!("{name}({list})"), INSERT_TEXT_SNIPPET)
+        }
+        None => (name.to_string(), INSERT_TEXT_PLAIN),
+    }
+}
+
+/// 解释器与两个后端实际支持、但 docs/stdlib 函数表未收录的门面成员。
+///
+/// 证据：examples/runnable/15-stdlib.henosis 使用 `Math.abs(-7)`，
+/// eval.rs / cbackend.rs / llvm.rs 都有 "Math.abs" 分派；docs/stdlib/core/math.md
+/// 却把它归到 integer（文档与运行期不一致）。补全跟运行期对齐，docs 与生成表不动。
+const UNDOCUMENTED_STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[(
+    "Math",
+    &[("abs", "Math.abs(value: Integer) -> Integer", true)],
+)];
+
+/// 门面成员表（docs 生成表 + 运行期已支持但未收录的成员）。
+fn std_rows(type_name: &str) -> Option<Vec<(&'static str, &'static str, bool)>> {
+    let mut rows: Vec<(&'static str, &'static str, bool)> =
+        crate::stdlib_members::members_of(type_name)?.to_vec();
+    for (owner, extra) in UNDOCUMENTED_STD_MEMBERS {
+        if *owner == type_name {
+            rows.extend(extra.iter().copied());
+        }
+    }
+    Some(rows)
 }
 
 /// 一条函数声明的补全信息（按 AST 起始 token 下标索引，符号表里每个 fn 各对一条）。
@@ -1005,7 +1507,7 @@ impl<'a> Ctx<'a> {
     /// 类型名接收者同时给出静态与实例成员——文档只写了 `r.isMatch` 这种调用形态，
     /// 用户敲 `Regex.` 时两种都应可见（见 docs/ecosystem/completion.md §2 S1）。
     fn std_member_items(&self, type_name: &str) -> Vec<Item> {
-        let Some(rows) = crate::stdlib_members::members_of(type_name) else {
+        let Some(rows) = std_rows(type_name) else {
             return Vec::new();
         };
         let mut raw = Vec::new();
@@ -1020,18 +1522,72 @@ impl<'a> Ctx<'a> {
             let Some(quality) = prefix_quality(label, &self.prefix, callable) else {
                 continue;
             };
+            // 可调用项一律带括号与参数占位（签名解析失败才退回纯名字）。
+            let (insert_text, insert_text_format) = if callable {
+                call_insert(label, detail)
+            } else {
+                ((*label).to_string(), INSERT_TEXT_PLAIN)
+            };
             raw.push(RawItem {
                 label: (*label).to_string(),
                 kind,
                 detail: (*detail).to_string(),
-                insert_text: (*label).to_string(),
-                insert_text_format: INSERT_TEXT_PLAIN,
+                insert_text,
+                insert_text_format,
                 filter_text: None,
                 quality,
                 order: i,
             });
         }
         finish(raw, L_STD)
+    }
+
+    /// 标准库调用的实参位置：按签名给出命名实参占位（`Math.abs( → value: ${1}`）。
+    fn stdlib_call_args(&self, open: usize, prev: usize) -> Option<Vec<Item>> {
+        let callee = open.checked_sub(1)?;
+        if !matches!(
+            self.tokens[callee].kind,
+            TokenKind::Ident | TokenKind::Backtick
+        ) {
+            return None;
+        }
+        if callee < 2 || !(self.is_punct(callee - 1, ".") || self.is_punct(callee - 1, "?.")) {
+            return None;
+        }
+        let method = strip_backticks(self.text_of(callee)).to_string();
+        let Recv::Type(type_name) = self.receiver(callee - 2) else {
+            return None;
+        };
+        let rows = std_rows(&type_name)?;
+        let detail = rows
+            .iter()
+            .find(|(label, _, _)| *label == method)
+            .map(|(_, detail, _)| *detail)?;
+        let params = parse_signature_params(detail)?;
+        let written = self.written_labels(open, prev);
+        let mut raw = Vec::new();
+        for (i, param) in params.iter().enumerate() {
+            if !param.named || written.contains(&param.placeholder) {
+                continue;
+            }
+            let Some(quality) = prefix_quality(&param.placeholder, &self.prefix, false) else {
+                continue;
+            };
+            raw.push(RawItem {
+                label: param.placeholder.clone(),
+                kind: KIND_VARIABLE,
+                detail: param.raw.clone(),
+                insert_text: format!("{}: ${{1}}", param.placeholder),
+                insert_text_format: INSERT_TEXT_SNIPPET,
+                filter_text: None,
+                quality,
+                order: i,
+            });
+        }
+        if raw.is_empty() {
+            return None;
+        }
+        Some(finish(raw, L_LOCAL))
     }
 
     fn member_items(&self, type_name: &str, body: &TypeBody, guess: bool) -> Vec<Item> {
@@ -1329,6 +1885,312 @@ impl<'a> Ctx<'a> {
         Some(finish(raw, L_LOCAL))
     }
 
+    // ---- 上下文语法：关键字固定结构 ----
+
+    /// 光标是否在行首（let / var / const 只在这里补）。
+    fn at_line_start(&self) -> bool {
+        match self.prev {
+            None => true,
+            Some(prev) => self.tokens[prev].kind == TokenKind::Newline,
+        }
+    }
+
+    /// 光标是否在语句起始处：行首、「{」「}」「;」「=>」之后，或 else / then 之后。
+    fn at_statement_start(&self) -> bool {
+        let Some(prev) = self.prev else {
+            return true;
+        };
+        match self.tokens[prev].kind {
+            TokenKind::Newline => true,
+            TokenKind::Punct => matches!(self.text_of(prev), "{" | "}" | ";" | "=>"),
+            TokenKind::Ident => matches!(self.text_of(prev), "else" | "then"),
+            _ => false,
+        }
+    }
+
+    /// 该 token 能否作为一条表达式的结尾（后置 when / by ref 的原料）。
+    fn can_end_expression(&self, index: usize) -> bool {
+        match self.tokens[index].kind {
+            TokenKind::Ident
+            | TokenKind::Number
+            | TokenKind::Str
+            | TokenKind::RawStr
+            | TokenKind::Backtick => true,
+            TokenKind::Punct => matches!(self.text_of(index), ")" | "]" | "?"),
+            _ => false,
+        }
+    }
+
+    /// 右括号是否闭了一次函数调用（swap(a, b) by ref 的左半边）。
+    fn call_ends_at(&self, close: usize) -> bool {
+        if !self.is_punct(close, ")") {
+            return false;
+        }
+        let mut depth = 0i32;
+        let mut index = close;
+        while index > 0 {
+            index -= 1;
+            if self.tokens[index].kind != TokenKind::Punct {
+                continue;
+            }
+            match self.text_of(index) {
+                ")" => depth += 1,
+                "(" => {
+                    if depth == 0 {
+                        let Some(callee) = index.checked_sub(1) else {
+                            return false;
+                        };
+                        if !matches!(
+                            self.tokens[callee].kind,
+                            TokenKind::Ident | TokenKind::Backtick
+                        ) {
+                            return false;
+                        }
+                        // 控制流关键字后面跟的括号不是调用。
+                        return !matches!(
+                            self.text_of(callee),
+                            "if"
+                                | "for"
+                                | "while"
+                                | "switch"
+                                | "fn"
+                                | "function"
+                                | "macro"
+                                | "class"
+                                | "record"
+                                | "interface"
+                                | "test"
+                                | "snapshot"
+                                | "comptime"
+                                | "view"
+                                | "decoration-set"
+                        );
+                    }
+                    depth -= 1;
+                }
+                "]" | "}" => depth += 1,
+                "[" | "{" => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// 与 close 配对的方括号 / 圆括号（跨行不打断，栈式匹配）。
+    fn matching_open(&self, close: usize, open_ch: &str, close_ch: &str) -> Option<usize> {
+        let mut depth = 0i32;
+        let mut index = close;
+        loop {
+            if index == 0 {
+                return None;
+            }
+            index -= 1;
+            if self.tokens[index].kind != TokenKind::Punct {
+                continue;
+            }
+            let text = self.text_of(index);
+            if text == close_ch {
+                depth += 1;
+            } else if text == open_ch {
+                if depth == 0 {
+                    return Some(index);
+                }
+                depth -= 1;
+            }
+        }
+    }
+
+    /// 语句起始处的关键字结构补全（前缀至少 2 个字符，避免与标识符抢单字符前缀）。
+    fn keyword_snippets(&self) -> Vec<Item> {
+        if self.prefix.chars().count() < MIN_KEYWORD_PREFIX || !self.at_statement_start() {
+            return Vec::new();
+        }
+        let mut raw = Vec::new();
+        for (order, snippet) in KEYWORD_SNIPPETS
+            .iter()
+            .chain(STRUCT_SNIPPETS.iter())
+            .enumerate()
+        {
+            if is_line_only_keyword(snippet.keyword) && !self.at_line_start() {
+                continue;
+            }
+            let Some(quality) = prefix_quality(snippet.keyword, &self.prefix, false) else {
+                continue;
+            };
+            raw.push(keyword_item(
+                snippet.label,
+                snippet.detail,
+                snippet.insert,
+                quality,
+                order,
+            ));
+        }
+        finish(raw, L_CTX)
+    }
+
+    /// x is ▮：可空判定只有 is null / is not null 两种（0004）。
+    fn is_operand_snippets(&self) -> Vec<Item> {
+        let Some(prev) = self.prev else {
+            return Vec::new();
+        };
+        let after_is = self.is_word(prev, "is");
+        let after_not = self.is_word(prev, "not") && prev > 0 && self.is_word(prev - 1, "is");
+        if !after_is && !after_not {
+            return Vec::new();
+        }
+        let mut raw = Vec::new();
+        if after_is {
+            if let Some(quality) = prefix_quality("not null", &self.prefix, false) {
+                raw.push(keyword_item(
+                    "not null",
+                    "x is not null（可空判定，0004）",
+                    "not null",
+                    quality,
+                    0,
+                ));
+            }
+            if let Some(quality) = prefix_quality("null", &self.prefix, false) {
+                raw.push(keyword_item("null", "x is null（0004）", "null", quality, 1));
+            }
+        } else if let Some(quality) = prefix_quality("null", &self.prefix, false) {
+            raw.push(keyword_item("null", "x is not null（0004）", "null", quality, 0));
+        }
+        finish(raw, L_CTX)
+    }
+
+    /// 语句结尾：后置 when cond（0028）与引用传参 by ref / by value（0004）。
+    fn statement_suffix(&self) -> Option<Vec<Item>> {
+        let prev = self.prev?;
+        if self.tokens[prev].kind == TokenKind::Newline || !self.can_end_expression(prev) {
+            return None;
+        }
+        // is / is not 之后是 is 判定（null / not null），交给 is_operand_snippets。
+        if self.is_word(prev, "is")
+            || (self.is_word(prev, "not") && prev > 0 && self.is_word(prev - 1, "is"))
+        {
+            return None;
+        }
+        let start = self.current_line_start(prev);
+        // 已经写过 when / then 的语句不再补（0028：不能连续 when）。
+        for index in start..=prev {
+            if self.is_word(index, "when") || self.is_word(index, "then") {
+                return None;
+            }
+        }
+        let decl_line = matches!(self.text_of(start), "let" | "var" | "const");
+        let mut raw = Vec::new();
+        if !decl_line {
+            if let Some(quality) = prefix_quality("when", &self.prefix, false) {
+                raw.push(keyword_item(
+                    "when condition",
+                    "stmt when cond ≡ if cond then stmt（0028）",
+                    "when ${1:condition}",
+                    quality,
+                    0,
+                ));
+            }
+        }
+        if self.call_ends_at(prev) {
+            if let Some(quality) = prefix_quality("by ref", &self.prefix, false) {
+                raw.push(keyword_item(
+                    "by ref",
+                    "f(a, b) by ref（就地交换，0004）",
+                    "by ref",
+                    quality,
+                    1,
+                ));
+            }
+            if let Some(quality) = prefix_quality("by value", &self.prefix, false) {
+                raw.push(keyword_item(
+                    "by value",
+                    "f(a, b) by value（返回交换后的值对，0004）",
+                    "by value",
+                    quality,
+                    2,
+                ));
+            }
+        }
+        Some(finish(raw, L_CTX))
+    }
+
+    /// for ... in <iterable> ▮：分区语法 with <n> parts（0004 / 0028）。
+    fn for_parts_context(&self) -> Option<Vec<Item>> {
+        if self.prefix.is_empty() {
+            return None;
+        }
+        let prev = self.prev?;
+        if self.tokens[prev].kind == TokenKind::Newline || !self.can_end_expression(prev) {
+            return None;
+        }
+        let start = self.current_line_start(prev);
+        let mut for_index = None;
+        let mut in_index = None;
+        for index in start..=prev {
+            if self.is_punct(index, "{") || self.is_punct(index, "}") || self.is_punct(index, ";") {
+                return None;
+            }
+            // 已写过 with：不再补 with N parts。
+            if self.is_word(index, "with") {
+                return None;
+            }
+            if self.is_word(index, "for") {
+                for_index = Some(index);
+            }
+            if self.is_word(index, "in") && for_index.is_some() {
+                in_index = Some(index);
+            }
+        }
+        let (for_index, in_index) = (for_index?, in_index?);
+        if in_index <= for_index || prev <= in_index {
+            return None;
+        }
+        let quality = prefix_quality("with", &self.prefix, false)?;
+        Some(finish(
+            vec![keyword_item(
+                "with count parts",
+                "for i, x in <iterable> with <n> parts（0004：连续切分、余数归前段）",
+                "with ${1:count} parts",
+                quality,
+                0,
+            )],
+            L_CTX,
+        ))
+    }
+
+    /// [ ... n ] ▮：唯一合法的后续是 filled with <expr>（0028）。
+    fn list_fill_context(&self) -> Option<Vec<Item>> {
+        let prev = self.prev?;
+        if !self.is_punct(prev, "]") {
+            return None;
+        }
+        let open = self.matching_open(prev, "[", "]")?;
+        if !self.is_punct(open + 1, "...") {
+            return None;
+        }
+        // 已经写了 filled with 就不再补。
+        for index in (open + 1)..=prev {
+            if self.is_word(index, "filled") {
+                return None;
+            }
+        }
+        let quality = prefix_quality("filled with", &self.prefix, false)?;
+        Some(finish(
+            vec![keyword_item(
+                "filled with expression",
+                "[ ... n ] filled with <expression>（0028：带初值的定长列表）",
+                "filled with ${1:expression}",
+                quality,
+                0,
+            )],
+            L_CTX,
+        ))
+    }
+
     // ---- S3 / S6：实参起点 ----
 
     fn call_args(&self) -> Option<Vec<Item>> {
@@ -1419,7 +2281,8 @@ impl<'a> Ctx<'a> {
             }
             return Some(finish(raw, L_LOCAL));
         }
-        None
+        // 标准库成员/静态函数的实参位置（Math.abs( / xs.map(）。
+        self.stdlib_call_args(open, prev)
     }
 
     fn written_labels(&self, open: usize, prev: usize) -> HashSet<String> {
@@ -1551,19 +2414,21 @@ impl<'a> Ctx<'a> {
         // 第 6 层之内，内建函数与标准库门面同源：都是「语言/标准库提供、用户未声明」的名字。
         // 空前缀时不倾倒（与标准库门面一致），否则每次空白处补全都会被 40+ 项淹没。
         if !empty_prefix {
-            for (i, (name, signature)) in BUILTIN_FNS.iter().enumerate() {
+            for (i, (name, signature, params)) in BUILTIN_FNS.iter().enumerate() {
                 let Some(quality) = prefix_quality(name, &self.prefix, true) else {
                     continue;
                 };
+                // 内建也是可调用项：一律带括号与参数占位（print → print(${1:value})）。
+                let (insert_text, insert_text_format) = call_insert_parts(name, params);
                 candidates.push((
                     Layer::Std,
                     RawItem {
                         label: (*name).to_string(),
                         kind: KIND_FUNCTION,
                         detail: (*signature).to_string(),
-                        insert_text: (*name).to_string(),
-                        insert_text_format: INSERT_TEXT_PLAIN,
-                        filter_text: None,
+                        insert_text,
+                        insert_text_format,
+                        filter_text: Some((*name).to_string()),
                         quality,
                         order: i,
                     },
@@ -2280,4 +3145,524 @@ mod tests {
         assert!(has(&items, "replace"), "{:?}", labels(&items));
         assert_eq!(items[0].sort_key.chars().next(), Some('3'), "{:?}", items[0].sort_key);
     }
+
+    // ---- 上下文语法：关键字固定结构（每条一个断言） ----
+
+    /// 补全用的关键字必须都在 describe --json 里，避免编辑器侧对不上。
+    #[test]
+    fn ctx_keywords_stay_in_sync_with_describe_json() {
+        let described = crate::parser::describe_json();
+        for snippet in KEYWORD_SNIPPETS {
+            let needle = format!("\"{}\"", snippet.keyword);
+            assert!(described.contains(&needle), "describe 缺 {}", snippet.keyword);
+        }
+        for keyword in ["filled", "when", "by", "ref"] {
+            let needle = format!("\"{}\"", keyword);
+            assert!(described.contains(&needle), "describe 缺 {keyword}");
+        }
+    }
+
+    fn find(items: &[Item], label: &str) -> Item {
+        items
+            .iter()
+            .find(|item| item.label == label)
+            .cloned()
+            .unwrap_or_else(|| panic!("缺少 {label}：{:?}", labels(items)))
+    }
+
+    /// [ ... n ] fi → filled with ${1:expression}（用户实测的第一个缺口）。
+    #[test]
+    fn ctx_filled_with_after_fixed_length_list() {
+        let src = "fn f(n: Integer) {\n    let arr = [ ... n ] fi\n}\n";
+        let items = after(src, "] fi");
+        assert_eq!(items.len(), 1, "{:?}", labels(&items));
+        let item = find(&items, "filled with expression");
+        assert_eq!(item.insert_text, "filled with ${1:expression}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+        assert!(item.sort_key.starts_with("05"), "{}", item.sort_key);
+    }
+
+    /// 单字符前缀 f 也要能补出 filled with。
+    #[test]
+    fn ctx_filled_with_triggers_on_single_letter_prefix() {
+        let src = "fn f(n: Integer) {\n    let arr = [ ... n ] f\n}\n";
+        let items = after(src, "] f");
+        assert!(has(&items, "filled with expression"), "{:?}", labels(&items));
+    }
+
+    /// 已经写了 filled with 就不再重复补。
+    #[test]
+    fn ctx_filled_with_is_not_offered_once_written() {
+        let src = "fn f(n: Integer) {\n    let arr = [ ... n ] filled with 0\n}\n";
+        let items = after(src, "filled with ");
+        assert!(!has(&items, "filled with expression"), "{:?}", labels(&items));
+    }
+
+    /// 普通列表 [1, 2] 后面没有 filled with。
+    #[test]
+    fn ctx_filled_with_is_not_offered_after_plain_list() {
+        let src = "fn f() {\n    let a = [1, 2] fi\n}\n";
+        let items = after(src, "] fi");
+        assert!(!has(&items, "filled with expression"), "{:?}", labels(&items));
+    }
+
+    /// 字符串里不产生 filled with。
+    #[test]
+    fn ctx_filled_with_is_not_offered_inside_string() {
+        let src = "let s = \"[ ... n ] fi\"\n";
+        let at = src.find("fi").unwrap() + 2;
+        assert!(complete_at(src, at).is_empty());
+    }
+
+    /// 注释里不产生 filled with。
+    #[test]
+    fn ctx_filled_with_is_not_offered_inside_comment() {
+        let src = "// [ ... n ] fi\n";
+        let items = after(src, "] fi");
+        assert!(items.is_empty(), "{:?}", labels(&items));
+    }
+
+    /// stmt when cond → when ${1:condition}。
+    #[test]
+    fn ctx_when_after_expression_statement() {
+        let src = "fn f() {\n    print(1) wh\n}\n";
+        let item = find(&after(src, "print(1) wh"), "when condition");
+        assert_eq!(item.insert_text, "when ${1:condition}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// 声明上不能写 when（0028），因此不补。
+    #[test]
+    fn ctx_when_is_not_offered_on_declarations() {
+        let src = "fn f() {\n    let x = 1 wh\n}\n";
+        let items = after(src, "let x = 1 wh");
+        assert!(!has(&items, "when condition"), "{:?}", labels(&items));
+    }
+
+    /// 连续 when 被拒绝，写完 when 后不再补。
+    #[test]
+    fn ctx_when_is_not_repeated() {
+        let src = "fn f() {\n    print(1) when true wh\n}\n";
+        let items = after(src, "when true wh");
+        assert!(!has(&items, "when condition"), "{:?}", labels(&items));
+    }
+
+    /// swap(a, b) by ref → by ref。
+    #[test]
+    fn ctx_by_ref_after_call() {
+        let src = "fn f(a: Integer, b: Integer) {\n    swap(a, b) by\n}\n";
+        let items = after(src, "swap(a, b) by");
+        let item = find(&items, "by ref");
+        assert_eq!(item.insert_text, "by ref");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+        assert!(has(&items, "by value"), "{:?}", labels(&items));
+    }
+
+    /// for i, x in arr with 3 parts → with ${1:count} parts。
+    #[test]
+    fn ctx_with_parts_in_for_header() {
+        let src = "fn f(arr: List<Integer>) {\n    for i, x in arr wi\n}\n";
+        let item = find(&after(src, "in arr wi"), "with count parts");
+        assert_eq!(item.insert_text, "with ${1:count} parts");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// 非 for 头不补 with N parts（with 的三义靠节点区分）。
+    #[test]
+    fn ctx_with_parts_is_not_offered_outside_a_for_header() {
+        let src = "fn f() {\n    let x = 1 wi\n}\n";
+        let items = after(src, "let x = 1 wi");
+        assert!(!has(&items, "with count parts"), "{:?}", labels(&items));
+    }
+
+    /// } on → on fail (e) => { … }。
+    #[test]
+    fn ctx_on_fail_at_statement_start() {
+        let src = "transaction {\n    step(1)\n}\non\n";
+        let item = find(&after(src, "}\non"), "on fail");
+        assert_eq!(item.insert_text, "on fail (${1:error}) => {\n\t${2}\n}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// expect error { … }。
+    #[test]
+    fn ctx_expect_error() {
+        let src = "fn f() {\n    exp\n}\n";
+        let item = find(&after(src, "\n    exp"), "expect error");
+        assert_eq!(item.insert_text, "expect error { ${1:expression} }");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// decoration-set @path { … }。
+    #[test]
+    fn ctx_decoration_set() {
+        let item = find(&after("dec\n", "dec"), "decoration-set");
+        assert_eq!(item.insert_text, "decoration-set @${1:path} {\n\t${2}\n}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// comptime { … }。
+    #[test]
+    fn ctx_comptime_block() {
+        let item = find(&after("com\n", "com"), "comptime");
+        assert_eq!(item.insert_text, "comptime {\n\t${1}\n}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// quote { … }。
+    #[test]
+    fn ctx_quote_block() {
+        let item = find(&after("quo\n", "quo"), "quote");
+        assert_eq!(item.insert_text, "quote {\n\t${1}\n}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// macro name(params) { … }。
+    #[test]
+    fn ctx_macro_declaration() {
+        let item = find(&after("mac\n", "mac"), "macro");
+        assert_eq!(item.insert_text, "macro ${1:name}(${2:params}) {\n\t${3}\n}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// extend Type { … }。
+    #[test]
+    fn ctx_extend_block() {
+        let item = find(&after("ext\n", "ext"), "extend");
+        assert_eq!(item.insert_text, "extend ${1:Type} {\n\t${2}\n}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// if <c> then <a> else <b>。
+    #[test]
+    fn ctx_if_then_else() {
+        let src = "fn f() {\n    if\n}\n";
+        let item = find(&after(src, "\n    if"), "if then else");
+        assert_eq!(item.insert_text, "if ${1:condition} then ${2:a} else ${3:b}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// for <x> in <iter> { … }。
+    #[test]
+    fn ctx_for_in_loop() {
+        let item = find(&after("fo\n", "fo"), "for in");
+        assert_eq!(item.insert_text, "for ${1:item} in ${2:iterable} {\n\t${3}\n}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// switch <x> { <pattern> => <body> }。
+    #[test]
+    fn ctx_switch_expression() {
+        let item = find(&after("swi\n", "swi"), "switch");
+        assert_eq!(
+            item.insert_text,
+            "switch ${1:value} {\n\t${2:pattern} => ${3:body}\n}"
+        );
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// transaction { … } on fail …。
+    #[test]
+    fn ctx_transaction_block() {
+        let item = find(&after("tra\n", "tra"), "transaction on fail");
+        assert_eq!(
+            item.insert_text,
+            "transaction {\n\t${1}\n} on fail (${2:error}) => {\n\t${3}\n}"
+        );
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// with <expr> { … } 语句（不是修饰器）。
+    #[test]
+    fn ctx_with_statement() {
+        let src = "fn f() {\n    wi\n}\n";
+        let item = find(&after(src, "\n    wi"), "with");
+        assert_eq!(item.insert_text, "with ${1:expression} {\n\t${2}\n}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// import { names } from @std/core。
+    #[test]
+    fn ctx_import_from_std() {
+        let item = find(&after("impo\n", "impo"), "import from");
+        assert_eq!(item.insert_text, "import { ${1:names} } from @${2:std/core}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// test "name" { … }。
+    #[test]
+    fn ctx_test_block() {
+        let item = find(&after("tes\n", "tes"), "test");
+        assert_eq!(item.insert_text, "test \"${1:name}\" {\n\t${2}\n}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// snapshot "name" { … }。
+    #[test]
+    fn ctx_snapshot_block() {
+        let item = find(&after("sna\n", "sna"), "snapshot");
+        assert_eq!(item.insert_text, "snapshot \"${1:name}\" {\n\t${2}\n}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// x is n → not null / null。
+    #[test]
+    fn ctx_is_not_null_after_is() {
+        let src = "fn f(port: Integer) {\n    let ok = port is n\n}\n";
+        let items = after(src, "port is n");
+        let item = find(&items, "not null");
+        assert_eq!(item.insert_text, "not null");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+        assert!(has(&items, "null"), "{:?}", labels(&items));
+    }
+
+    /// x is nu → 只补 null。
+    #[test]
+    fn ctx_is_null_after_is() {
+        let src = "fn f(port: Integer) {\n    let ok = port is nu\n}\n";
+        let items = after(src, "port is nu");
+        assert!(has(&items, "null"), "{:?}", labels(&items));
+        assert!(!has(&items, "not null"), "{:?}", labels(&items));
+    }
+
+    /// x is not n → 补 null。
+    #[test]
+    fn ctx_is_null_after_is_not() {
+        let src = "fn f(port: Integer) {\n    let ok = port is not n\n}\n";
+        let items = after(src, "port is not n");
+        assert!(has(&items, "null"), "{:?}", labels(&items));
+        assert!(!has(&items, "not null"), "{:?}", labels(&items));
+    }
+
+    // ---- 可调用项：括号 + 参数占位 ----
+
+    /// 内建 print 必须是可调用 snippet。
+    #[test]
+    fn builtin_print_is_completed_as_a_call_snippet() {
+        let item = find(&after("\npri", "pri"), "print");
+        assert_eq!(item.insert_text, "print(${1:value})");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// 内建 write 同样带括号与参数占位。
+    #[test]
+    fn builtin_write_is_completed_as_a_call_snippet() {
+        let item = find(&after("\nwri", "wri"), "write");
+        assert_eq!(item.insert_text, "write(${1:value})");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// 标准库静态成员：Regex.compile 逐个参数给占位。
+    #[test]
+    fn stdlib_static_member_carries_parameter_placeholders() {
+        let item = find(&after("let r = Regex.comp", "Regex.comp"), "compile");
+        assert_eq!(item.insert_text, "compile(${1:pattern}, ${2:flags})");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// 带默认值的参数仍占一个位，但默认值本身不进插入文本。
+    #[test]
+    fn stdlib_default_value_parameter_is_still_a_placeholder() {
+        let items = after("let r = Regex.comp", "Regex.comp");
+        let compile = items.iter().find(|item| item.label == "compile").unwrap();
+        assert!(compile.insert_text.contains("${2:flags}"), "{}", compile.insert_text);
+        assert!(!compile.insert_text.contains('='), "{}", compile.insert_text);
+    }
+
+    /// 无参成员：abs() 而不是 abs。
+    #[test]
+    fn stdlib_member_with_no_parameters_inserts_empty_parens() {
+        let item = find(&after("fn f(n: Integer) {\n    n.abs\n}\n", "n.abs"), "abs");
+        assert_eq!(item.insert_text, "abs()");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// 实例成员带参：xs.map → map(${1:f})。
+    #[test]
+    fn stdlib_instance_member_carries_parameter_placeholders() {
+        let src = "fn pick(xs: List<Integer>) {\n    xs.map\n}\n";
+        let item = find(&after(src, "xs.map"), "map");
+        assert_eq!(item.insert_text, "map(${1:f})");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// 隐式成员实参（.year）保留为占位。
+    #[test]
+    fn stdlib_implicit_member_parameter_is_kept_as_placeholder() {
+        let src = "fn f(t: DateTime) {\n    t.part\n}\n";
+        let item = find(&after(src, "t.part"), "part");
+        assert_eq!(item.insert_text, "part(${1:.year})");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// Math.abs 虽未收录进生成表，但运行期支持：补全跟运行期对齐。
+    #[test]
+    fn undocumented_math_abs_is_completed_as_a_call() {
+        let item = find(&after("let x = Math.", "Math."), "abs");
+        assert_eq!(item.insert_text, "abs(${1:value})");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// 标准库调用的实参位置：按签名给命名实参占位。
+    #[test]
+    fn stdlib_call_argument_position_offers_named_arguments() {
+        let items = after("let x = Math.abs(", "Math.abs(");
+        let item = find(&items, "value");
+        assert_eq!(item.insert_text, "value: ${1}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// 实参位置：已经写过的标签不重复补。
+    #[test]
+    fn stdlib_call_argument_position_skips_written_labels() {
+        let src = "let r = Regex.compile(pattern: \"a\", ";
+        let items = after(src, "pattern: \"a\", ");
+        assert_eq!(labels(&items), vec!["flags"]);
+        assert_eq!(items[0].insert_text, "flags: ${1}");
+    }
+
+    /// 签名解析：只按顶层逗号切分，泛型/默认值/函数类型都算同一个参数。
+    #[test]
+    fn signature_parser_splits_only_top_level_commas() {
+        let params =
+            parse_signature_params("f(a: Map<String, Integer> = {}, b: (T, T) => U = natural) -> X")
+                .expect("签名应可解析");
+        let names: Vec<&str> = params.iter().map(|p| p.placeholder.as_str()).collect();
+        assert_eq!(names, vec!["a", "b"]);
+        assert_eq!(params[0].raw, "a: Map<String, Integer> = {}");
+        assert!(params[0].named);
+    }
+
+    /// 解析失败退回纯名字，绝不输出残缺的 `(${1:`。
+    #[test]
+    fn broken_signature_falls_back_to_a_plain_name() {
+        assert!(parse_signature_params("Broken(x: Integer").is_none());
+        assert_eq!(
+            call_insert("Broken", "Broken(x: Integer"),
+            ("Broken".to_string(), INSERT_TEXT_PLAIN)
+        );
+        assert!(parse_signature_params("Broken(: Integer)").is_none());
+    }
+
+    /// 可变参保留 `...` 占位。
+    #[test]
+    fn variadic_parameter_keeps_the_ellipsis() {
+        assert_eq!(
+            call_insert("spread", "spread(...) -> None"),
+            ("spread(${1:...})".to_string(), INSERT_TEXT_SNIPPET)
+        );
+    }
+
+    // ---- 声明与控制结构 ----
+
+    #[test]
+    fn ctx_while_block() {
+        let item = find(&after("fn f() {\n    while\n}\n", "\n    while"), "while");
+        assert_eq!(item.insert_text, "while ${1:condition} {\n\t${2}\n}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    #[test]
+    fn ctx_fn_declaration() {
+        let item = find(&after("fn", "fn"), "fn");
+        assert_eq!(
+            item.insert_text,
+            "fn ${1:name}(${2:params}) -> ${3:Return} {\n\t${4}\n}"
+        );
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    #[test]
+    fn ctx_function_declaration() {
+        let item = find(&after("function", "function"), "function");
+        assert_eq!(
+            item.insert_text,
+            "function ${1:name}(${2:params}) -> ${3:Return} {\n\t${4}\n}"
+        );
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    #[test]
+    fn ctx_main_without_fn() {
+        let item = find(&after("mai", "mai"), "main");
+        assert_eq!(item.insert_text, "main() {\n\t${1}\n}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    #[test]
+    fn ctx_record_declaration() {
+        let item = find(&after("rec", "rec"), "record");
+        assert_eq!(
+            item.insert_text,
+            "record ${1:Name} {\n\t${2:field}: ${3:Integer}\n}"
+        );
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    #[test]
+    fn ctx_class_declaration() {
+        let item = find(&after("clas", "clas"), "class");
+        assert_eq!(item.insert_text, "class ${1:Name} {\n\t${2}\n}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    #[test]
+    fn ctx_interface_declaration() {
+        let item = find(&after("interf", "interf"), "interface");
+        assert_eq!(item.insert_text, "interface ${1:Name} {\n\t${2}\n}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    #[test]
+    fn ctx_view_declaration() {
+        let item = find(&after("vie", "vie"), "view");
+        assert_eq!(item.insert_text, "view ${1:Name} {\n\t${2}\n}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    #[test]
+    fn ctx_namespace_declaration() {
+        let item = find(&after("namesp", "namesp"), "namespace");
+        assert_eq!(item.insert_text, "namespace ${1:app.models}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    #[test]
+    fn ctx_let_binding_at_line_start() {
+        let item = find(&after("\nlet", "let"), "let");
+        assert_eq!(item.insert_text, "let ${1:name} = ${2:value}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// let 只在行首触发：语句中间不抢标识符前缀。
+    #[test]
+    fn ctx_let_is_not_offered_mid_statement() {
+        let items = after("fn f() {\n    x = 1; le\n}\n", "x = 1; le");
+        assert!(!has(&items, "let"), "{:?}", labels(&items));
+    }
+
+    #[test]
+    fn ctx_var_binding_at_line_start() {
+        let item = find(&after("\nvar", "var"), "var");
+        assert_eq!(item.insert_text, "var ${1:name} = ${2:value}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    #[test]
+    fn ctx_const_binding_at_line_start() {
+        let item = find(&after("\nconst", "const"), "const");
+        assert_eq!(item.insert_text, "const ${1:name} = ${2:value}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// 结构补全同样不进字符串与注释。
+    #[test]
+    fn structure_snippets_are_not_offered_inside_literals_or_comments() {
+        let comment = "// rec\n";
+        assert!(complete_at(comment, 6).is_empty());
+        let string = "let s = \"whil\"\n";
+        assert!(complete_at(string, 13).is_empty());
+    }
 }
+
+
