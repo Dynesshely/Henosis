@@ -68,6 +68,52 @@ clang prog.ll cbackend_runtime.c -o prog
 
 Windows 换行同样要在 `main` 里调 `hi_init()`，与 C 后端一致。
 
+## 补齐：与 C 后端对齐的四项（2026-11-24）
+
+为了让 `examples/scenarios/algorithms/02-primes.henosis` 三路跑通，LLVM 侧补齐：
+
+### 1. 标识符编码：与 C 同一套
+
+`crates/henosis/src/names.rs` 的 `encode_ident`：`_` → `__`、`-` → `_`。
+编码在解析后对整棵语法树做一次，因此 `.ll` 里的 `@get_primes` 与 C 里的 `get_primes`
+是同一个名字，两边产物可以直接对照（`tests/native_parity.rs` 有断言）。
+
+### 2. 入口签名
+
+用户写 `main()` → `define i32 @main()`，用户 main 的函数体**内联**进入口；
+`fn main() -> Integer` 时把返回值 `trunc` 成 i32 作退出码（入口里所有 `ret i64`
+都会统一改写成 `ret i32`，与 C 的口径相同；解释器忽略这个返回值）。
+
+### 3. 顶层变量 = 模块级 internal global
+
+被函数体引用的顶层 `let`/`var` 从入口函数的栈槽提升成
+
+```llvm
+@g_primes.slot = internal global %hi_ilist zeroinitializer
+```
+
+入口函数里对它的 `load`/`store` 直接把槽名换成全局符号；每个函数体开头重建变量表时，
+按 `global_regs` 把类型登记装回去（否则 `primes[i]` 会被当成 i64 读）。
+
+### 4. 下标读 / 写与同名局部变量
+
+- 下标**读**：`%hi_ilist` / `%hi_slist` / `%hi_rlist` 三种列表，都是
+  `getelementptr 结构体, i32 0, i32 1` 取元素指针再 `load`；下标表达式先统一
+  `sext`/`sitofp` 成 i64。**不做越界检查** —— 与 C 后端的 `xs.items[i]` 完全同一口径。
+- 下标**写**：值按元素类型转换（`i32` 的 `true` 先 `sext` 成 `i64`，字符串列表要 `i8*`），
+  复合赋值（`xs[i] += v`）同样按元素类型发指令。
+- 同名局部变量：槽名走 `slot_name`，同一函数里第二次声明 `i` 得到 `%i.slot.1`，
+  不再有 `multiple definition of local value named 'i.slot'`。
+
+### 附带修的三处
+
+- `break` / `continue`：原来静默丢掉；现在按循环栈发 `br label %…`。为了 IR 合法，
+  循环的「自增块」单独起一个 `*_cont` 标签，且**每个基本块都以终结指令收尾**
+  （两个标签相邻时会补 `br`，函数末尾留下空块时补 `unreachable`）。
+- 表达式 `if`：结果槽 + 两个分支各自 `store` 后汇合（不写 phi）。
+- `not x`：操作数可能是 i64（列表元素），先 `icmp ne` 归一成 i1 再取反，
+  不再无条件发 `xor i32`。
+
 ## 验收
 
 与 C 后端同一条真理标准：**编译产物的输出与解释器逐字节一致**。

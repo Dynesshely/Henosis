@@ -66,9 +66,10 @@ fn cases() -> Vec<Case> {
             name: "record-list-param",
             source: "record User {\n    name: Text\n}\nfn first_name(users: List<User>) -> Text => users[0].name\nlet users = [User(name: \"a\"), User(name: \"b\")]\nprint(first_name(users))\n",
             expected: "a\n",
-            c_needles: &["const char* first_name(hi_rlist users);", "hi_rlist_get(users, 0)"],
+            // 标识符编码（names.rs）：first_name -> first__name，users 不变
+        c_needles: &["const char* first__name(hi_rlist users);", "hi_rlist_get(users, 0)"],
             llvm_needles: &[
-                "define i8* @first_name(%hi_rlist %users.arg) {",
+                "define i8* @first__name(%hi_rlist %users.arg) {",
                 "getelementptr %hi_rlist, %hi_rlist* %users.slot",
             ],
         },

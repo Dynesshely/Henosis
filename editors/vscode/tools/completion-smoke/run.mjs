@@ -299,12 +299,13 @@ const SCENARIOS = [
   },
   {
     // 标准库静态函数的实参位置：按签名给命名实参占位。
-    // Math.abs 未收录进 docs 生成表，但运行期支持（examples/runnable/15-stdlib.henosis）。
+    // Math.abs 已收录进 docs 生成表（math.md：`Math.abs(x: T) -> T`），所以参数名是 x。
+    // 这里曾经期望 value——那是 Math 库还没写进文档时的占位名。
     name: '标准库实参（Math.abs(）',
     text: 'let x = Math.abs(',
-    includes: ['value'],
+    includes: ['x'],
     expectItems: [
-      { label: 'value', insertText: 'value: ${1}', insertTextFormat: 2 },
+      { label: 'x', insertText: 'x: ${1}', insertTextFormat: 2 },
     ],
   },
   {

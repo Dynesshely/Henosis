@@ -6,8 +6,8 @@
 |---|---|
 | 语法文件 | `syntaxes/henosis.tmLanguage.json`（scopeName `source.henosis`，fileTypes `["henosis"]`） |
 | 语料目录 | `examples/`（相对仓库根） |
-| 示例文件 | 64 个 `.henosis`，共 1334 行 |
-| token | 9154 个；无 scope 3150 个（34.4%）；空白 token 不计入清单 |
+| 示例文件 | 65 个 `.henosis`，共 1356 行 |
+| token | 9312 个；无 scope 3222 个（34.6%）；空白 token 不计入清单 |
 | 断言 | 79 条：PASS 79 / FAIL 0 |
 | 语法结构自检 | 14 项：PASS 14 / FAIL 0 |
 | 语料 tokenize | 全部通过，无异常 |
@@ -179,11 +179,12 @@
 | `runnable/27-metaprogramming.henosis` | 14 | 65 | 32 | 33 |
 | `runnable/28-macros.henosis` | 26 | 88 | 36 | 52 |
 | `runnable/29-cells.henosis` | 10 | 65 | 24 | 41 |
+| `runnable/30-overloads.henosis` | 25 | 117 | 49 | 68 |
 | `scenarios/01-web-api.henosis` | 118 | 719 | 356 | 363 |
 | `scenarios/02-cli-tool.henosis` | 67 | 433 | 224 | 209 |
 | `scenarios/03-little-game.henosis` | 81 | 400 | 243 | 157 |
 | `scenarios/algorithms/01-unite.henosis` | 27 | 146 | 54 | 92 |
-| `scenarios/algorithms/02-primes.henosis` | 27 | 114 | 51 | 63 |
+| `scenarios/algorithms/02-primes.henosis` | 24 | 128 | 61 | 67 |
 
 ## 4. 未命中任何 scope 的 token 清单
 
@@ -996,6 +997,26 @@
 - L9: `i` `.` `(` `)`
 - L10: `print` `(` `i` `.` `)`
 
+### runnable/30-overloads.henosis
+
+- L3: `(` `value` `: ` `) ` ` {`
+- L4: `value`
+- L5: `}`
+- L7: `(` `value` `: ` `) ` ` {`
+- L8: `value`
+- L9: `}`
+- L11: `(` `a` `: ` `, ` `b` `: ` `) ` ` {`
+- L12: `a` `b`
+- L13: `}`
+- L15: `print` `(` `show` `(` `))`
+- L16: `print` `(` `show` `(` `))`
+- L17: `print` `(` `show` `(` `, ` `))`
+- L19: `n` `: `
+- L20: `print` `(` `show` `(` `n` `))`
+- L22: `label` `: `
+- L23: `print` `(` `show` `(` `label` `))`
+- L25: `print` `(` `show` `(` `show` `(` `)) ` `show` `(` `, ` `))`
+
 ### scenarios/01-web-api.henosis
 
 - L6: ` { ` `, ` `, ` `, ` `, ` `middleware` ` } `
@@ -1242,28 +1263,25 @@
 
 ### scenarios/algorithms/02-primes.henosis
 
-- L3: `capacity`
-- L5: `primes` ` [ ` `capacity` ` ]`
-- L6: `count`
-- L7: `is-composite` ` [ ` `capacity` ` ] `
-- L9: `(` `n` `: ` `) ` ` {`
-- L10: `i` `n` ` {`
-- L11: `is-composite` `[` `i` `] {`
-- L12: `primes` `[` `count` `] ` `i`
-- L13: `count`
-- L14: `        }`
-- L15: `j`
-- L16: `primes` `[` `j` `] ` `i` `n` ` {`
-- L17: `is-composite` `[` `primes` `[` `j` `] ` `i` `] `
-- L18: `i` `primes` `[` `j` `] `
-- L19: `j`
-- L20: `        }`
-- L21: `    }`
-- L22: `}`
-- L24: `() {`
-- L25: `get-primes` `(` `)`
-- L26: `print` `(` `count` `)`
-- L27: `}`
+- L3: `prv_capacity`
+- L4: `prv_n`
+- L6: `primes` ` [ ` `prv_capacity` ` ]`
+- L7: `count`
+- L8: `is-composite` ` [ ` `prv_capacity` ` ] `
+- L10: `(` `n` `: ` `) ` ` {`
+- L11: `i` `n` ` {`
+- L12: `primes` `[` `count` `] ` `i` `count` `is-composite` `[` `i` `]`
+- L13: `j` `primes` `[` `j` `] ` `i` `n` ` {`
+- L14: `is-composite` `[` `primes` `[` `j` `] ` `i` `] `
+- L15: `i` `primes` `[` `j` `] `
+- L16: `j`
+- L17: `        }`
+- L18: `    }`
+- L19: `primes`
+- L20: `}`
+- L22: `() {`
+- L23: `print` `(` `get-primes` `(` `prv_n` `)` `.` `(` `count` `))`
+- L24: `}`
 
 ## 5. 设计表 41 个 scope 的覆盖
 

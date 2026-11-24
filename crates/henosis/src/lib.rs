@@ -17,6 +17,7 @@ pub mod log;
 pub mod lsp;
 pub mod lint;
 pub mod modules;
+pub mod names;
 pub mod net;
 pub mod overload;
 pub mod process;

@@ -1,0 +1,334 @@
+//! 原生后端（C / LLVM）本轮补齐的表达力验收：
+//!
+//! - 连字符标识符的编码（C 与 LLVM 必须落成同一批符号）；
+//! - 顶层变量提升成全局变量（函数体里能读到）；
+//! - `main()` / `main() -> Integer` 的入口签名；
+//! - 表达式 if（`let v = if c then a else b`）；
+//! - break / continue；
+//! - LLVM 的下标读 / 写与同名局部变量的 alloca 唯一化。
+//!
+//! 每个用例都要求三路（解释器 / C / LLVM）**逐字节**一致。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn compiler_name() -> String {
+    std::env::var("HENOSIS_CC").unwrap_or_else(|_| {
+        if cfg!(windows) {
+            "clang".to_string()
+        } else {
+            "cc".to_string()
+        }
+    })
+}
+
+fn have_compiler() -> bool {
+    Command::new(compiler_name())
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn runtime_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cbackend_runtime.c")
+}
+
+/// 小容量欧拉筛：与 examples/scenarios/algorithms/02-primes 同形（连字符标识符、
+/// 顶层数组被函数引用、break when、not、列表下标读与写），规模缩到能秒跑。
+const PRIMES: &str = r#"let prv_capacity = `80`
+let prv_n        = 60
+
+var primes       = [ ... prv_capacity ]
+var count        = 0
+var is-composite = [ ... prv_capacity ] filled with false
+
+fn get-primes(n: Integer) -> List<int> {
+    for i in 2...n {
+        primes[count] = i then count += 1 when not is-composite[i]
+        var j = 0 then while primes[j] * i <= n {
+            is-composite[primes[j] * i] = true
+            break when i mod primes[j] == 0
+            j += 1
+        }
+    }
+    primes
+}
+
+main() {
+    print(get-primes(prv_n).take(count))
+}
+"#;
+
+/// 同一函数里两处 for 绑定同名变量 + 嵌套块里重名的 let（LLVM alloca 不能撞名）。
+const SAME_NAME_BINDINGS: &str = r#"fn twice(n: Integer) -> List<int> {
+    var out = [ ... n ]
+    var k = 0
+    for i in 0...n - 1 {
+        out[i] = i
+    }
+    for i in 0...n - 1 {
+        let x = out[i]
+        if x mod 2 == 0 {
+            out[k] = x
+            k += 1
+        }
+    }
+    out
+}
+
+let base = 6
+main() {
+    print(twice(base).take(3))
+}
+"#;
+
+/// 表达式 if + 顶层变量被函数引用 + continue。
+const IF_EXPR: &str = r#"let mode = "odd"
+
+fn classify(n: Integer) -> Text {
+    if n mod 2 == 0 {
+        "even"
+    } else {
+        "odd"
+    }
+}
+
+fn only-odd(limit: Integer) -> List<int> {
+    var out = [ ... limit ]
+    var k = 0
+    for i in 0...limit - 1 {
+        continue when i mod 2 == 0
+        out[k] = i
+        k += 1
+    }
+    out
+}
+
+main() {
+    let label = if mode == "odd" then "奇" else "偶"
+    print(label)
+    print(classify(4))
+    print(only-odd(6).take(2))
+}
+"#;
+
+fn run_three_way(name: &str, src: &str) {
+    if !have_compiler() {
+        eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
+        return;
+    }
+    let expected = henosis::eval::run(src)
+        .unwrap_or_else(|e| panic!("{name}: 解释器失败 {}: {}", e.line, e.message));
+    let out_dir = std::env::temp_dir().join("henosis-native-parity");
+    let _ = fs::create_dir_all(&out_dir);
+
+    // C 路线
+    let code = henosis::cbackend::compile(src).unwrap_or_else(|e| panic!("{name}: C 代码生成失败 {e}"));
+    let c_path = out_dir.join(format!("{name}.c"));
+    let c_exe = out_dir.join(format!("{name}-c{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&c_path, &code).unwrap();
+    let build = Command::new(compiler_name())
+        .arg("-O1")
+        .arg("-o")
+        .arg(&c_exe)
+        .arg(&c_path)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{name}: C 编译失败\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let c_run = Command::new(&c_exe).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&c_run.stdout),
+        expected,
+        "{name}: C 产物输出与解释器不一致"
+    );
+
+    // LLVM 路线
+    let ir = henosis::llvm::compile(src).unwrap_or_else(|e| panic!("{name}: LLVM 代码生成失败 {e}"));
+    let ll_path = out_dir.join(format!("{name}.ll"));
+    let ll_obj = out_dir.join(format!("{name}.o"));
+    let ll_exe = out_dir.join(format!("{name}-ll{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&ll_path, &ir).unwrap();
+    let object = Command::new(compiler_name())
+        .arg("-O1")
+        .arg("-c")
+        .arg(&ll_path)
+        .arg("-o")
+        .arg(&ll_obj)
+        .output()
+        .unwrap();
+    assert!(
+        object.status.success(),
+        "{name}: clang 编译 IR 失败\n{}",
+        String::from_utf8_lossy(&object.stderr)
+    );
+    let link = Command::new(compiler_name())
+        .arg("-O1")
+        .arg("-o")
+        .arg(&ll_exe)
+        .arg(&ll_obj)
+        .arg(runtime_path())
+        .arg("-lm")
+        .output()
+        .unwrap();
+    assert!(
+        link.status.success(),
+        "{name}: 链接失败\n{}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+    let ll_run = Command::new(&ll_exe).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ll_run.stdout),
+        expected,
+        "{name}: LLVM 产物输出与解释器不一致"
+    );
+    assert_eq!(
+        c_run.stderr, ll_run.stderr,
+        "{name}: 两个后端的 stderr 不一致"
+    );
+}
+
+#[test]
+fn primes_like_program_runs_three_way() {
+    run_three_way("primes", PRIMES);
+}
+
+#[test]
+fn duplicate_loop_binding_names_run_three_way() {
+    run_three_way("bindings", SAME_NAME_BINDINGS);
+}
+
+#[test]
+fn expression_if_and_continue_run_three_way() {
+    run_three_way("ifexpr", IF_EXPR);
+}
+
+/// 名字编码：同一份程序在 C 与 .ll 产物里必须落成同一批符号，且连字符与下划线不撞名。
+#[test]
+fn both_backends_encode_identifiers_identically() {
+    let src = "fn get-primes(n: Integer) -> Integer { n }\nfn get_primes(n: Integer) -> Integer { n }\nmain() { print(get-primes(3)); print(get_primes(4)) }\n";
+    let c = henosis::cbackend::compile(src).expect("C 代码生成失败");
+    let ll = henosis::llvm::compile(src).expect("LLVM 代码生成失败");
+    for (label, artifact) in [("C", &c), ("LLVM", &ll)] {
+        assert!(artifact.contains("get_primes"), "{label} 产物里没有 get-primes 的编码");
+        assert!(artifact.contains("get__primes"), "{label} 产物里没有 get_primes 的编码");
+        assert!(
+            !artifact.contains("get-primes"),
+            "{label} 产物里出现了连字符标识符"
+        );
+    }
+}
+
+/// 相邻混排（a-_b）会被编码拦下：宁可报错，也不静默生成可能撞名的符号。
+#[test]
+fn ambiguous_identifier_is_rejected_by_both_backends() {
+    let src = "fn a-_b() -> Integer { 1 }\nmain() { print(a-_b()) }\n";
+    let c_error = henosis::cbackend::compile(src).unwrap_err();
+    let ll_error = henosis::llvm::compile(src).unwrap_err();
+    for error in [c_error, ll_error] {
+        assert!(error.contains("相邻"), "报错文案不对：{error}");
+    }
+}
+
+/// 顶层变量被函数引用时必须提升成全局：产物里应能看出这一点。
+#[test]
+fn top_level_values_referenced_by_functions_become_globals() {
+    let src = "var primes = [ ... 4 ]\nfn first-prime() -> Integer { primes[0] }\nmain() { primes[0] = 7; print(first-prime()) }\n";
+    let c = henosis::cbackend::compile(src).expect("C 代码生成失败");
+    assert!(c.contains("static hi_ilist primes;"), "C 没有把 primes 提升成全局：\n{c}");
+    let ll = henosis::llvm::compile(src).expect("LLVM 代码生成失败");
+    assert!(
+        ll.contains("internal global %hi_ilist"),
+        "LLVM 没有把 primes 提升成全局：\n{ll}"
+    );
+}
+
+/// 两个 for 绑定同名变量时，LLVM 的 alloca 名必须各不相同。
+#[test]
+fn llvm_alloca_names_are_unique_per_binding() {
+    let src = "fn f(n: Integer) -> Integer {\n    var total = 0\n    for i in 0...n { total += i }\n    for i in 0...n { total += i }\n    total\n}\nmain() { print(f(3)) }\n";
+    let ll = henosis::llvm::compile(src).expect("LLVM 代码生成失败");
+    let allocas: Vec<&str> = ll
+        .lines()
+        .filter(|line| line.contains("= alloca i64"))
+        .collect();
+    let mut slot_names: Vec<&str> = allocas
+        .iter()
+        .filter_map(|line| line.trim().split(" = ").next())
+        .collect();
+    let count = slot_names.len();
+    slot_names.sort();
+    slot_names.dedup();
+    assert_eq!(count, slot_names.len(), "LLVM 里有重名的 alloca：\n{ll}");
+}
+
+/// main() -> Integer：返回值作进程退出码（C 与 LLVM 同一口径；解释器忽略它）。
+#[test]
+fn integer_main_returns_exit_code() {
+    if !have_compiler() {
+        eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
+        return;
+    }
+    // 注意：省略 fn 关键字只对「无返回标注」的 main 生效（解析器既有规则），
+    // 带 -> Integer 时必须写 fn main，否则整条语句会退化成不透明区间。
+    let src = "fn main() -> Integer {\n    print(\"bye\")\n    3\n}\n";
+    let out_dir = std::env::temp_dir().join("henosis-native-parity");
+    let _ = fs::create_dir_all(&out_dir);
+
+    let code = henosis::cbackend::compile(src).expect("C 代码生成失败");
+    assert!(code.contains("int main(void)"), "C 入口签名不对：\n{code}");
+    let c_path = out_dir.join("exitcode.c");
+    let c_exe = out_dir.join(format!("exitcode-c{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&c_path, &code).unwrap();
+    let build = Command::new(compiler_name())
+        .arg("-O1")
+        .arg("-o")
+        .arg(&c_exe)
+        .arg(&c_path)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "C 编译失败\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let c_run = Command::new(&c_exe).output().unwrap();
+    assert_eq!(c_run.status.code(), Some(3), "C 的退出码不是 main 的返回值");
+
+    let ir = henosis::llvm::compile(src).expect("LLVM 代码生成失败");
+    assert!(ir.contains("define i32 @main()"), "LLVM 入口签名不对：\n{ir}");
+    let ll_path = out_dir.join("exitcode.ll");
+    let ll_obj = out_dir.join("exitcode.o");
+    let ll_exe = out_dir.join(format!("exitcode-ll{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&ll_path, &ir).unwrap();
+    let object = Command::new(compiler_name())
+        .arg("-O1")
+        .arg("-c")
+        .arg(&ll_path)
+        .arg("-o")
+        .arg(&ll_obj)
+        .output()
+        .unwrap();
+    assert!(
+        object.status.success(),
+        "clang 编译 IR 失败\n{}",
+        String::from_utf8_lossy(&object.stderr)
+    );
+    let link = Command::new(compiler_name())
+        .arg("-O1")
+        .arg("-o")
+        .arg(&ll_exe)
+        .arg(&ll_obj)
+        .arg(runtime_path())
+        .arg("-lm")
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let ll_run = Command::new(&ll_exe).output().unwrap();
+    assert_eq!(ll_run.status.code(), Some(3), "LLVM 的退出码不是 main 的返回值");
+}
