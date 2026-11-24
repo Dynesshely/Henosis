@@ -28,14 +28,14 @@
 |---|---|---|---|
 | M1 | 语法基线 | ✅ | [0004](decisions/0004-syntax-baseline.md) |
 | M2 | 词法 / 语法 / 格式化 / CST | ✅ | [0005](decisions/0005-frontend-plan.md) · [0007](decisions/0007-lossless-cst.md) |
-| M3 | 语义层（符号 / 名字 / 检查） | ✅ 子集 | [0006](decisions/0006-interpreter-plan.md) |
+| M3 | 语义层（符号 / 名字 / 检查 / 重载决议） | ✅ 子集 | [0006](decisions/0006-interpreter-plan.md) |
 | M4 | 解释器 | ✅ 22 / 22 用例 | [0006](decisions/0006-interpreter-plan.md) |
 | M5 | 标准库 14 模块 | ✅ 全部落地 | [0009](decisions/0009-stdlib-implementation.md) · [stdlib/](stdlib/README.md) |
 | M6 | 惰性迭代器 | ✅ | [0017](decisions/0017-lazy-iter.md) |
 | M7 | 模块系统（命名空间绑定文件结构） | ✅ | [0020](decisions/0020-cross-file-compilation.md) · [0021](decisions/0021-module-system.md) |
 | M8 | property / snapshot 测试 | ✅ | [0018](decisions/0018-property-and-snapshot.md) |
-| M9 | C 后端 | ✅ 27 / 29，输出逐字节一致 | [0016](decisions/0016-c-backend.md) |
-| M10 | LLVM 后端 | ✅ 27 / 29，输出逐字节一致 | [0019](decisions/0019-llvm-backend.md) |
+| M9 | C 后端 | ✅ 28 / 29，输出逐字节一致 | [0016](decisions/0016-c-backend.md) |
+| M10 | LLVM 后端 | ✅ 28 / 29，输出逐字节一致 | [0019](decisions/0019-llvm-backend.md) |
 | M11 | LSP | ✅ 八类能力 | [ecosystem/](ecosystem/README.md) |
 | M12 | 元编程（`comptime` / `macro`） | 🟡 `quote` / `comptime` / 语法宏（`$$...$$`）可用；语法树 API 未做 | [0026](decisions/0026-metaprogramming-stage-one.md) · [0027](decisions/0027-macro-expansion.md) |
 
@@ -54,8 +54,8 @@
 
 ```
              ┌── 解释器（语义权威）  29 / 29
-源码 ────────┼── C 后端             27 / 29 ┐
-             └── LLVM 后端          27 / 29 ┴ 输出与解释器逐字节一致
+源码 ────────┼── C 后端             28 / 29 ┐
+             └── LLVM 后端          28 / 29 ┴ 输出与解释器逐字节一致
 ```
 
 **逐字节一致由测试强制**，不是文档承诺：
@@ -64,11 +64,11 @@
 - `tests/llvm.rs`：`llvm_output_matches_interpreter` + `llvm_coverage_baseline`
 - `tests/runnable.rs`：22 个可运行用例的期望输出
 
-两个原生后端覆盖**完全相同**的 27 个用例：
+两个原生后端覆盖**完全相同**的 28 个用例：
 `hello` `fib` `sum` `countdown` `enumerate` `collections` `records` `switch` `lambdas` `classes`
-`result` `interfaces` `tests` `maps` `iter` `property` `fill` `alias` `slist` `maps-null` `cells` `stdlib` `fs` `log` `time` `regex-json` `raw-strings`
+`result` `interfaces` `tests` `maps` `iter` `property` `fill` `alias` `slist` `maps-null` `cells` `stdlib` `fs` `log` `time` `regex-json` `raw-strings` `overloads`
 
-## 剩余缺口（2 / 29）
+## 剩余缺口（1 / 29）
 
 | 类别 | 用例 | 缺什么 |
 |---|---|---|
