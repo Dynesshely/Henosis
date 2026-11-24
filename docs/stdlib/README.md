@@ -68,6 +68,6 @@
 | [json](core/json.md) | core | ✅ 自研，见 0010 |
 | [log](core/log.md) | core | ✅ 四级 + 结构化字段，见 0015 |
 | [fs](std/fs.md) | std | ✅ 14 个函数，见 0012 |
-| [net](std/net.md) | std | ✅ HTTP 客户端，见 0013 |
+| [net](std/net.md) | std | 🟡 旧 API（`Net.get/post/put/delete`）可用；`fetch`/`Url`/`Header`/`Response` 未实现，差距见 [0030](../decisions/0030-net-api.md) |
 | [process](std/process.md) | std | ✅ 8 个函数，见 0012 |
 | [test](std/test.md) | std | ✅ `test` / `property` / `snapshot`，见 0018 |
