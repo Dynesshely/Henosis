@@ -446,3 +446,15 @@ mod raw_tests {
         assert_eq!(kinds("result"), vec![TokenKind::Ident, TokenKind::Eof]);
     }
 }
+
+/// 数字字面量的可读形式：反引号包裹与 `_` / `,` 分隔符。
+///
+/// `10,000,010`、`1_000_000`、`0xFF_FF` 都归一成不含分隔符的文本。
+/// 只做字符清洗，不做合法性判断——合法性仍由调用方的 `parse` 决定。
+pub fn clean_number_literal(text: &str) -> String {
+    let inner = text
+        .strip_prefix('`')
+        .and_then(|rest| rest.strip_suffix('`'))
+        .unwrap_or(text);
+    inner.chars().filter(|c| *c != '_' && *c != ',').collect()
+}

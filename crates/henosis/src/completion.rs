@@ -2159,15 +2159,28 @@ impl<'a> Ctx<'a> {
             return None;
         }
         let start = self.current_line_start(prev);
-        // 已经写过 when / then 的语句不再补（0028：不能连续 when）。
+        // 已经写过 when / then 的语句不再补 when（0028：不能连续 when）。
+        // 但 then 本身可以链式重复（`a then b then c`），所以要分开判断。
+        let mut sequenced = false;
         for index in start..=prev {
             if self.is_word(index, "when") || self.is_word(index, "then") {
-                return None;
+                sequenced = true;
             }
         }
         let decl_line = matches!(self.text_of(start), "let" | "var" | "const");
         let mut raw = Vec::new();
-        if !decl_line {
+        // 声明右侧也允许表达式层 then（0028「二·补」：声明右侧不禁用），
+        // 所以这条候选不受 decl_line 限制。
+        if let Some(quality) = prefix_quality("then", &self.prefix, false) {
+            raw.push(keyword_item(
+                "then ...",
+                "A then B：先求 A（丢弃）、值取 B（0028「二·补」）",
+                "then ${1:}",
+                quality,
+                3,
+            ));
+        }
+        if !decl_line && !sequenced {
             if let Some(quality) = prefix_quality("when", &self.prefix, false) {
                 raw.push(keyword_item(
                     "when condition",
@@ -3363,6 +3376,24 @@ mod tests {
         let item = find(&after(src, "print(1) wh"), "when condition");
         assert_eq!(item.insert_text, "when ${1:condition}");
         assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// 表达式层 / 语句层 then（0028「二·补」）：语句结尾与声明右侧都补。
+    #[test]
+    fn ctx_then_after_expression_and_on_declaration_right_side() {
+        let src = "fn f() {
+    print(1) th
+}
+";
+        let item = find(&after(src, "print(1) th"), "then ...");
+        assert!(item.insert_text.starts_with("then "), "{}", item.insert_text);
+
+        // 声明右侧允许表达式层 then，所以这里也要补
+        let src = "fn f() {
+    var n = 1 th
+}
+";
+        assert!(has(&after(src, "var n = 1 th"), "then ..."), "{:?}", labels(&after(src, "var n = 1 th")));
     }
 
     /// 声明上不能写 when（0028），因此不补。

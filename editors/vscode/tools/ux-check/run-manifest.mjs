@@ -35,7 +35,7 @@ function summarize() {
   return FAIL.length === 0;
 }
 
-record('1. 版本升到 0.4.1', manifest.version === '0.4.1', String(manifest.version));
+record('1. 版本升到 0.4.2', manifest.version === '0.4.2', String(manifest.version));
 
 const runCommand = commands.find((item) => item.command === 'henosis.runFile');
 const buildCommand = commands.find((item) => item.command === 'henosis.buildFile');
@@ -87,18 +87,25 @@ record(
   String(henosisDefaults['editor.semanticHighlighting.enabled']),
 );
 record(
+  '10b. [henosis] 的 wordSeparators 不含 -（否则 get-primes 会被拆成两个词）',
+  typeof henosisDefaults['editor.wordSeparators'] === 'string' &&
+    !henosisDefaults['editor.wordSeparators'].includes('-'),
+  String(henosisDefaults['editor.wordSeparators']),
+);
+record(
   '10. 不默认打开 editor.formatOnSave（那是用户自己的选择）',
   !Object.prototype.hasOwnProperty.call(henosisDefaults, 'editor.formatOnSave'),
   Object.keys(henosisDefaults).join(', '),
 );
 record(
-  '11. [henosis] 默认值只包含上面四项（防止悄悄加别的默认值）',
+  '11. [henosis] 默认值只包含这五项（防止悄悄加别的默认值）',
   JSON.stringify(Object.keys(henosisDefaults).sort()) ===
     JSON.stringify([
       'editor.detectIndentation',
       'editor.insertSpaces',
       'editor.semanticHighlighting.enabled',
       'editor.tabSize',
+      'editor.wordSeparators',
     ]),
   Object.keys(henosisDefaults).sort().join(', '),
 );
@@ -145,7 +152,7 @@ record(
 );
 const changelog = readFileSync(path.join(extensionRoot, 'CHANGELOG.md'), 'utf8');
 record(
-  '16. CHANGELOG 记录了 0.4.1',
+  '16. CHANGELOG 记录了 0.4.2',
   /^## 0\.4\.1/m.test(changelog),
   (changelog.split('\n').find((line) => line.startsWith('## ')) ?? '(无)'),
 );

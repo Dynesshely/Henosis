@@ -600,42 +600,133 @@ const char *hi_list_join(hi_int len, hi_int *items, const char *sep) {
     return slot;
 }
 
-/* ---- 字符串键 → 整数值的映射（见 0023）----
+/* ---- 映射（见 0023 / docs/stdlib/core/map.md）----
  * 线性查找：语料里的 Map 都是小表，哈希表要附带键的哈希实现与冲突策略，
- * 收益在这个规模上不存在。换成哈希的那天由基准数据说话。 */
+ * 收益在这个规模上不存在。换成哈希的那天由基准数据说话。
+ *
+ * 键固定是 Text（见 map.md「当前实现的键限 Text」）；值可以是任意标量或
+ * 记录指针，用一个带标签的槽 hi_val 统一表示。标签由**生成代码按 V 的静态
+ * 类型**写入与读回：运行时只负责搬运，不猜类型。 */
+
+/* 值槽的种类标签。生成代码写死这些常量（C 侧是字面量，IR 侧是 i64 常量）。 */
+enum {
+    HI_VAL_NONE = 0,
+    HI_VAL_INT = 1,
+    HI_VAL_FLOAT = 2,
+    HI_VAL_BOOL = 3,
+    HI_VAL_TEXT = 4,
+    HI_VAL_RECORD = 5,
+    HI_VAL_JSON = 6
+};
+
+typedef struct {
+    hi_int kind;
+    hi_int i;      /* Integer / Boolean */
+    double f;      /* Number */
+    void *p;       /* Text（const char*）/ 记录指针 / Json 句柄 */
+} hi_val;
+
+typedef void (*hi_val_printer)(const hi_val *value);
+
+/* 拆箱：缺失槽返回该类型的零值。Text 的「缺失」取 "null"，
+ * 与解释器打印空值（Value::Null）的文本一致。 */
+hi_int hi_val_int_of(const hi_val *v) { return v ? v->i : 0; }
+double hi_val_float_of(const hi_val *v) { return v ? v->f : 0.0; }
+hi_int hi_val_bool_of(const hi_val *v) { return v ? v->i : 0; }
+const char *hi_val_text_of(const hi_val *v) {
+    if (v == NULL || v->kind == HI_VAL_NONE) return "null";
+    return v->p ? (const char *)v->p : "null";
+}
+void *hi_val_obj_of(const hi_val *v) {
+    return (v != NULL && v->kind != HI_VAL_NONE) ? v->p : NULL;
+}
+
 typedef struct {
     hi_int len;
     const char **keys;
-    hi_int *values;
+    hi_val *values;
 } hi_map;
 
-void hi_print_map(hi_int len, const char **keys, hi_int *values) {
+/* 值槽数组：堆上分配并清零（缺失即 HI_VAL_NONE），生成代码逐个写入。 */
+hi_val *hi_vals(hi_int len) {
+    hi_int count = len > 0 ? len : 1;
+    hi_val *out = (hi_val *)calloc((size_t)count, sizeof(hi_val));
+    if (out == NULL) {
+        fputs("运行时错误: 内存不足\n", stderr);
+        exit(1);
+    }
+    return out;
+}
+
+static hi_val hi_val_none(void) {
+    hi_val out;
+    out.kind = HI_VAL_NONE;
+    out.i = 0;
+    out.f = 0.0;
+    out.p = NULL;
+    return out;
+}
+
+/* Map 与 entries 的打印都靠调用方给的值打印器：V 的类型在生成期已知，
+ * 记录值的打印函数只有后端能生成，运行时不该猜。print_one 为 NULL 时
+ * 说明该槽没有值（正常不会发生），按 "null" 落地。 */
+/* 值槽的「不知道静态类型」打印：只给 MapEntry 记录自身的打印器用。
+ * 记录值在切到这里时已经丢了具体类型，所以打印成 <record>；
+ * 想要正确结果就打印 entry.value（那时 V 是已知的，走专用的值打印器）。 */
+void hi_print_val_any(const hi_val *v) {
+    if (v == NULL || v->kind == HI_VAL_NONE) {
+        hi_print_str("null");
+        return;
+    }
+    switch (v->kind) {
+        case HI_VAL_INT: hi_print_int(v->i); break;
+        case HI_VAL_BOOL: hi_print_bool((int)v->i); break;
+        case HI_VAL_FLOAT: hi_print_float(v->f); break;
+        case HI_VAL_TEXT: hi_print_str(v->p ? (const char *)v->p : "null"); break;
+        case HI_VAL_RECORD: hi_print_str("<record>"); break;
+        case HI_VAL_JSON: hi_print_str("<json>"); break;
+        default: hi_print_str("null"); break;
+    }
+}
+
+void hi_print_map_fields(hi_int len, const char **keys, const hi_val *values,
+                         hi_val_printer print_one) {
     hi_print_str("{");
     for (hi_int i = 0; i < len; i++) {
         if (i > 0) hi_print_str(", ");
         hi_print_str(keys[i]);
         hi_print_str(": ");
-        hi_print_int(values[i]);
+        if (print_one != NULL) {
+            print_one(&values[i]);
+        } else {
+            hi_print_str("null");
+        }
     }
     hi_print_str("}");
 }
 
-hi_int hi_map_get(hi_int len, const char **keys, hi_int *values, const char *key) {
+/* 键的位置；-1 表示缺失。 */
+hi_int hi_map_find(hi_int len, const char **keys, const char *key) {
     for (hi_int i = 0; i < len; i++) {
-        if (strcmp(keys[i], key) == 0) return values[i];
+        if (strcmp(keys[i], key) == 0) return i;
     }
-    return 0;
+    return -1;
 }
 
-/* 返回 1 表示命中，0 表示缺失——用出参传递，避免与合法值 0 混淆。 */
-hi_int hi_map_try_get(hi_int len, const char **keys, hi_int *values, const char *key, hi_int *out) {
-    for (hi_int i = 0; i < len; i++) {
-        if (strcmp(keys[i], key) == 0) {
-            *out = values[i];
-            return 1;
-        }
+hi_int hi_map_has(hi_int len, const char **keys, const char *key) {
+    return hi_map_find(len, keys, key) >= 0 ? 1 : 0;
+}
+
+/* 返回 1 表示命中，0 表示缺失——用出参传递，避免与合法值混淆。 */
+hi_int hi_map_try_get_ptr(hi_int len, const char **keys, const hi_val *values,
+                          const char *key, hi_val *out) {
+    hi_int at = hi_map_find(len, keys, key);
+    if (at < 0) {
+        if (out != NULL) *out = hi_val_none();
+        return 0;
     }
-    return 0;
+    if (out != NULL) *out = values[at];
+    return 1;
 }
 
 /* keys() 的结果是字符串列表，直接复用 hi_slist 的排序/join（见 0023） */
@@ -651,38 +742,121 @@ const char **hi_map_keys_ptr(hi_int len, const char **keys) {
     return hi_map_keys(len, keys);
 }
 
-hi_int hi_map_try_get_ptr(hi_int len, const char **keys, hi_int *values, const char *key, hi_int *out) {
-    return hi_map_try_get(len, keys, values, key, out);
+/* set / remove 一律产出**新数组**，入参的键值数组永不改写，
+ * 因此调用方手里的旧 Map 仍然可用（见 map.md「更新一律返回新 Map」）。 */
+void hi_map_set_ptr(hi_int len, const char **keys, const hi_val *values,
+                    const char *key, const hi_val *value,
+                    hi_int *out_len, const char ***out_keys, hi_val **out_values) {
+    hi_int at = hi_map_find(len, keys, key);
+    hi_int n = at >= 0 ? len : len + 1;
+    const char **out_k = (const char **)malloc(sizeof(const char *) * (size_t)(n > 0 ? n : 1));
+    hi_val *out_v = (hi_val *)malloc(sizeof(hi_val) * (size_t)(n > 0 ? n : 1));
+    if (out_k == NULL || out_v == NULL) {
+        fputs("运行时错误: 内存不足\n", stderr);
+        exit(1);
+    }
+    for (hi_int i = 0; i < len; i++) {
+        out_k[i] = keys[i];
+        out_v[i] = values[i];
+    }
+    if (at >= 0) {
+        out_v[at] = *value;
+    } else {
+        out_k[len] = key;
+        out_v[len] = *value;
+    }
+    *out_len = n;
+    *out_keys = out_k;
+    *out_values = out_v;
 }
 
-void hi_print_map_fields(hi_int len, const char **keys, hi_int *values) {
-    hi_map map;
-    map.len = len;
-    map.keys = keys;
-    map.values = values;
-    hi_print_map(map.len, map.keys, map.values);
+void hi_map_remove_ptr(hi_int len, const char **keys, const hi_val *values,
+                       const char *key,
+                       hi_int *out_len, const char ***out_keys, hi_val **out_values) {
+    hi_int at = hi_map_find(len, keys, key);
+    hi_int n = at < 0 ? len : len - 1;
+    const char **out_k = (const char **)malloc(sizeof(const char *) * (size_t)(n > 0 ? n : 1));
+    hi_val *out_v = (hi_val *)malloc(sizeof(hi_val) * (size_t)(n > 0 ? n : 1));
+    if (out_k == NULL || out_v == NULL) {
+        fputs("运行时错误: 内存不足\n", stderr);
+        exit(1);
+    }
+    hi_int w = 0;
+    for (hi_int i = 0; i < len; i++) {
+        if (i == at) continue;
+        out_k[w] = keys[i];
+        out_v[w] = values[i];
+        w += 1;
+    }
+    *out_len = n;
+    *out_keys = out_k;
+    *out_values = out_v;
+}
+
+/* mapValues(f)：键不动、值逐个变换。f 是生成代码给的桥接函数
+ * （把值槽拆成 V、调用用户 lambda、再把结果装成 V2 的槽），
+ * 运行时因此不需要知道 V / V2 是什么。
+ *
+ * 回调刻意用「出参 + 入参指针」而不是 hi_val 按值：结构体按值传参在
+ * Windows x64 上 C 与手写 IR 的约定不一致（见 0019 的同类教训）。 */
+typedef void (*hi_val_map_fn)(hi_val *out, const hi_val *in);
+
+hi_val *hi_map_map_values(hi_int len, const hi_val *values, hi_val_map_fn f) {
+    hi_val *out = hi_vals(len);
+    for (hi_int i = 0; i < len; i++) {
+        f(&out[i], &values[i]);
+    }
+    return out;
+}
+
+/* values()：按 V 的静态类型取出一份快照。只有有对应列表类型的 V 才提供
+ * （Integer → hi_ilist、Text → hi_slist、记录 → hi_rlist；见 map.md）。 */
+void hi_map_values_ints(hi_int len, const hi_val *values, hi_int **out) {
+    hi_int *items = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    if (items == NULL) { fputs("运行时错误: 内存不足\n", stderr); exit(1); }
+    for (hi_int i = 0; i < len; i++) items[i] = values[i].i;
+    *out = items;
+}
+
+void hi_map_values_texts(hi_int len, const hi_val *values, const char ***out) {
+    const char **items = (const char **)malloc(sizeof(const char *) * (size_t)(len > 0 ? len : 1));
+    if (items == NULL) { fputs("运行时错误: 内存不足\n", stderr); exit(1); }
+    for (hi_int i = 0; i < len; i++) items[i] = values[i].p ? (const char *)values[i].p : "";
+    *out = items;
+}
+
+void hi_map_values_objs(hi_int len, const hi_val *values, void ***out) {
+    void **items = (void **)malloc(sizeof(void *) * (size_t)(len > 0 ? len : 1));
+    if (items == NULL) { fputs("运行时错误: 内存不足\n", stderr); exit(1); }
+    for (hi_int i = 0; i < len; i++) items[i] = values[i].p;
+    *out = items;
 }
 
 /* ---- MapEntry 列表：`Map.entries()` 的产物 / `Map.from` 的入参 ----
  * 见 docs/stdlib/core/map.md：`List<MapEntry<K, V>>` 与 `Map<K, V>` 是同一个
  * 「键数组 + 值数组」形状，只是成员语义不同（前者是 list，后者是 map）。
- * 元素按 (key, value) 逐对存放，与 hi_map 保持一致：字符串键、整数值。 */
+ * 元素按 (key, value) 逐对存放，与 hi_map 保持一致：字符串键、hi_val 值。 */
 typedef struct {
     hi_int len;
     const char **keys;
-    hi_int *values;
+    hi_val *values;
 } hi_entries;
 
 /* 与解释器的 Value::Display 逐字节一致：
  *   [MapEntry { key: a, value: 1 }, MapEntry { key: b, value: 2 }] */
-void hi_print_entries_fields(hi_int len, const char **keys, hi_int *values) {
+void hi_print_entries_fields(hi_int len, const char **keys, const hi_val *values,
+                             hi_val_printer print_one) {
     hi_print_str("[");
     for (hi_int i = 0; i < len; i++) {
         if (i > 0) hi_print_str(", ");
         hi_print_str("MapEntry { key: ");
         hi_print_str(keys[i]);
         hi_print_str(", value: ");
-        hi_print_int(values[i]);
+        if (print_one != NULL) {
+            print_one(&values[i]);
+        } else {
+            hi_print_str("null");
+        }
         hi_print_str(" }");
     }
     hi_print_str("]");
@@ -691,10 +865,10 @@ void hi_print_entries_fields(hi_int len, const char **keys, hi_int *values) {
 /* Map.from(entries)：重复键后者胜（见 map.md 函数表）。
  * 与解释器同一策略：先删掉同键的旧条目，再把新条目追加到末尾——
  * 因此重复键的位置是它**最后一次**出现的位置。 */
-void hi_map_from_entries_ptr(hi_int len, const char **keys, hi_int *values,
-                             hi_int *out_len, const char ***out_keys, hi_int **out_values) {
+void hi_map_from_entries_ptr(hi_int len, const char **keys, const hi_val *values,
+                             hi_int *out_len, const char ***out_keys, hi_val **out_values) {
     const char **out_k = (const char **)malloc(sizeof(const char *) * (size_t)(len > 0 ? len : 1));
-    hi_int *out_v = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    hi_val *out_v = (hi_val *)malloc(sizeof(hi_val) * (size_t)(len > 0 ? len : 1));
     if (out_k == NULL || out_v == NULL) {
         fputs("运行时错误: 内存不足\n", stderr);
         exit(1);
@@ -702,7 +876,7 @@ void hi_map_from_entries_ptr(hi_int len, const char **keys, hi_int *values,
     hi_int n = 0;
     for (hi_int i = 0; i < len; i++) {
         const char *key = keys[i];
-        hi_int value = values[i];
+        hi_val value = values[i];
         hi_int found = -1;
         for (hi_int j = 0; j < n; j++) {
             if (strcmp(out_k[j], key) == 0) {
@@ -725,7 +899,6 @@ void hi_map_from_entries_ptr(hi_int len, const char **keys, hi_int *values,
     *out_keys = out_k;
     *out_values = out_v;
 }
-
 /* ---- 迭代管道（见 0023）----
  * 后端把 .iter() 链按「急切求值」实现：每个算子立刻产出新列表。
  * 这与解释器的惰性语义在**无副作用**的程序上等价；有副作用的 lambda

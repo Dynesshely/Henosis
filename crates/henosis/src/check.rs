@@ -1402,6 +1402,13 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
             Vty::Map(_, value) => *value,
             _ => Vty::Unknown,
         },
+        // 表达式层 `then`（见 0028「二·补」）：`A then B ≡ { let __t = A; B; __t }`，
+        // 值取**左侧**，右侧只作副作用。右侧仍要被 walk_typing 走一遍（通用递归负责）。
+        NodeKind::Then => node
+            .children
+            .first()
+            .map(|left| infer_vty(left, env))
+            .unwrap_or(Vty::Unknown),
         // quote / comptime 是语法对象：运行期是 Value::Ast / 宏展开结果，静态侧一律 Unknown
         NodeKind::Quote | NodeKind::Macro | NodeKind::Lambda => Vty::Unknown,
         _ => Vty::Unknown,
