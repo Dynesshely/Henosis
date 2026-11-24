@@ -669,6 +669,20 @@ mod tests {
     }
 
     #[test]
+    fn json_parse_target_record_is_inferred() {
+        // 标注 Result<记录, JsonError> 时，? 取出的是记录，不是标量
+        let errors = errors_of(
+            "record Order {\n    id: String\n}\nlet loaded: Result<Order, JsonError> = Json.parse(\"x\")\nlet n: Integer = loaded?\n",
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].message.contains("Order"), "{errors:?}");
+        let ok = errors_of(
+            "record Order {\n    id: String\n}\nlet loaded: Result<Order, JsonError> = Json.parse(\"x\")\nlet o: Order = loaded?\nprint(o.id)\n",
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+    }
+
+    #[test]
     fn result_propagation_is_ok() {
         let errors = errors_of(
             "fn a() -> Result<Integer, Error> { Ok(1) }\nfn b() -> Result<Integer, Error> {\n    let x = a()?\n    Ok(x)\n}\n",

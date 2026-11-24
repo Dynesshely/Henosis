@@ -79,7 +79,7 @@ print("{total} {shape} {Json.equal(tree, Json.of(order))}")
 `Json.serialize(order, indent: 2)` 的格式固定为：容器每层换行、每层两空格、
 键与值之间 `: `，空容器仍写作 `[]` / `{}`。
 
-## 带目标类型的 parse（仅解释器）
+## 带目标类型的 parse
 
 ```henosis
 // 反序列化：目标类型由标注给出，失败同样只有 switch 一条路
@@ -91,17 +91,38 @@ let title = switch loaded {
 print(title)
 ```
 
-**目前只有解释器实现这一段。** 原生后端（C / LLVM）的 `Result` 载荷是整数 /
-文本，没有记录载体（`Result<记录>` 本身也尚未在后端落地），因此对
-`Result<记录, ...> = Json.parse(...)` 直接报编译错误。要用原生后端时，
-按上面的示例把目标类型写成 `Json` 再用 `at(...)` 取字段。
+三路（解释器 / C / LLVM）输出逐字节一致。实现方式：`Result` 在原生后端是
+`hi_result` 结构体，除标量槽 `value` 与文本槽 `error` 外还有**一个对象指针槽
+`obj`**——
+
+- `Ok(记录)` 时 `obj` 指向堆上的记录实例（登记在原生句柄表里，随所在块归还）；
+- `Err(JsonError)` 时 `obj` 指向堆上的 `hi_json_error`（同一张表、同一套错误表示）；
+- 标量载荷的既有用法（`Integer.parse` / `Ok(7)` / `Err("...")`）完全不经过 `obj`。
+
+`switch` 的 `Ok(o)` 绑定按值取出记录（字段可读、可 `print(o)`），`Err(e)` 绑定
+出 `JsonError`（`e.path` / `e.position` / `e.message()`）。`Ok(Order(...))` 构造
+同样走记录载荷。
+
+**原生后端只接受记录目标**，且有两条明确限制（都在编译期报错，不静默降级）：
+
+- 目标记录字段必须是**非空标量**（`Integer` / `Number` / `Decimal` / `Boolean` /
+  `String`）。可空字段、嵌套记录、`List` / `Map` 字段暂不支持（解释器支持）。
+- `Result<记录, ...>` 只在 `let` 的标注位置落地；函数 / 方法**返回**
+  `Result<记录, ...>` 暂不支持。`print(Result<记录>)` 也暂不支持（先 `switch`）。
+
+目标类型是 `List<T>` / `Map<...>` 的 `parse` 在两个原生后端仍未落地。
 
 ## 原生后端（C / LLVM）边界
 
 | 能力 | 解释器 | C / LLVM |
 |---|---|---|
 | `parse` → `Json` 树、`at` / `length` / `Constants.Null` / `equal` | ✅ | ✅ |
-| `parse` → 目标记录（`Result<Order, ...>`） | ✅ | ❌ 编译错误（缺 `Result<记录>`） |
+| `parse` → 目标记录（`Result<Order, ...>`，非空标量字段） | ✅ | ✅（逐字段填值；失败带 `path`） |
+| `parse` → 目标记录的可空 / 嵌套 / `List` 字段 | ✅ | ❌ 编译错误（字段只能是非空标量） |
+| `parse` → 目标 `List<T>` / `Map<...>` | ✅ | ❌ 编译错误 |
+| `Ok(记录)` 构造 + `switch` 绑定 | ✅ | ✅ |
+| `print(Result<记录>)` | ✅ | ❌ 编译错误（先 `switch`） |
+| 函数返回 `Result<记录, ...>`（返回位置的标注不是 `parse` 的目标来源） | ❌ 运行期成员错误 | ❌ 编译错误 |
 | `serialize` / `of`：基础类型与「字段都是基础类型」的 `record` | ✅ | ✅ |
 | `serialize` / `of`：嵌套 `record` | ✅ | ❌ 编译错误（后端记录字段只支持基础类型） |
 | `serialize` / `of`：`List` / `Map` | ✅ | C ✅；LLVM ❌（缺循环构树） |
@@ -130,8 +151,9 @@ print(title)
   若要逐字保留原文，需要把 `JsonNumber` 改成「原文 + 解析值」双载体，目前不做。
 - 重复键：对象解析时原样保留（`at` / `equal` 取第一次出现），是否改为报错。
 - 键顺序：`serialize` 保持 record 声明顺序；`equal` 忽略顺序。
-- 目标类型的 `parse` 目前在原生后端不可用（缺 `Result<记录>` 载体）；若要保留
-  这一能力，先补齐 `Result<记录>`，而不是退回 `Json.parse(s, into: Order.schema)`。
+- 目标类型 `parse` 的 `List` / `Map` 目标，以及可空 / 嵌套字段的记录目标，目前在
+  原生后端不可用（记录载荷只覆盖非空标量字段）；要覆盖这些形状，应当扩展
+  `hi_result` 的对象槽与字段读取器，而不是退回 `Json.parse(s, into: Order.schema)`。
 - JSON 文本字面量里的 `{` 必须写作 `\{`，是否需要原始字符串（同 `regex`）。
 - `j.length` 对字符串按 0 计（只有数组 / 对象算容器）；若要把字符串也算 `Countable`，
   需要与 `isEmpty()` 一起定。
