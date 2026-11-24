@@ -1,6 +1,6 @@
 # 0026 — 元编程第一阶段：`quote` 与 `comptime`
 
-- 状态：第一阶段已落地（`quote` 求值 + `comptime` 纯块求值）；宏展开未实现
+- 状态：第一阶段已落地（`quote` 求值 + `comptime` 纯块求值）；宏展开见 [0027](0027-macro-expansion.md)；**解释器与两个原生后端三路一致**
 - 日期：2026-11-23
 
 ## M12 之前是什么状态
@@ -80,3 +80,23 @@ print(table)            // [2, 12]
 - `quote` 的文本与源码一致（含空白与注释边界按 token 区间取）；
 - `comptime` 块内调用 `print` 报错；
 - corpus 全绿、runnable 零诊断。
+
+## 原生后端怎么实现（2026-11-24 补齐）
+
+`quote` 与 `comptime` 现在在 C 与 LLVM 上都可用，口径由 `crates/henosis/src/meta.rs` 统一
+（`quote_text` / `block_value_node` / `comptime_io_call` 一处定义，解释器与两个后端都调它）。
+
+| 构造 | 解释器 | C | LLVM |
+|---|---|---|---|
+| `quote { ... }` | 按 token 跨度取源码 → `trim()` → 去最外层花括号 → `trim()` | 编译期直接落成字符串常量，**块内不编译** | 字符串常量池 + GEP |
+| `comptime { ... }` | 运行期首次求值一次，按节点起点缓存 | 函数内 `static done/value` 缓存，首次执行求值 | 模块级 `internal global { i1, T }` 缓存 + 分支 |
+| 块内 IO | 运行期报错 | **生成期**静态拒绝 | 同左 |
+
+两条必须记住的口径：
+
+- `comptime` **不是编译期常量折叠**：它保留副作用，只是「只算一次」。所以
+  `comptime { runs = runs + 1 }` 写在循环里，`runs` 只会加 1（解释器与两个后端一致）；
+- `quote` 块里的名字**不参与任何解析**：`quote { not-defined(x) }` 只是文本，三路都能跑。
+
+已知边界（两个原生后端明确报错，不静默降级）：块尾必须产生值（`comptime { let x = 1 }` 报错）、
+块内 IO 在生成期被拒（解释器是运行期拒，文案同句、阶段不同）。

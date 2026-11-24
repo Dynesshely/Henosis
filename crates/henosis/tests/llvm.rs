@@ -127,7 +127,7 @@ fn llvm_output_matches_interpreter() {
 /// 覆盖率基线：LLVM 后端能编译的用例数不得下降。
 #[test]
 fn llvm_coverage_baseline() {
-    const BASELINE: usize = 28;
+    const BASELINE: usize = 30;
     let dir = runnable_dir();
     let mut supported = 0;
     for entry in fs::read_dir(&dir).expect("缺少 examples/runnable").flatten() {

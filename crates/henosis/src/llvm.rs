@@ -128,6 +128,18 @@ pub struct Llvm<'a> {
     globals: HashMap<String, String>,
     /// 全局符号定义（源序）：(符号, LLVM 类型)。
     global_defs: Vec<(String, String)>,
+    /// comptime 块的静态缓存：(符号, LLVM 类型)，排在 global_defs 之后输出。
+    comptime_globals: Vec<(String, String)>,
+    /// comptime 块的序号：每个块一组唯一的全局符号
+    comptime_seq: usize,
+    /// 具名宏定义：名字 → 宏节点（生成期展开，见 0027）
+    macro_defs: HashMap<String, Node>,
+    /// 宏展开序号：每次展开给宏体局部名一个唯一后缀
+    macro_seq: usize,
+    /// 宏展开层数（自递归宏的上限，与解释器一致）
+    expand_depth: u32,
+    /// 正在生成 comptime 块：此时展开出的 IO 调用也要拒绝
+    in_comptime: bool,
     /// 全局变量的类型登记：进入函数体清空变量表之后按它重建。
     global_regs: Vec<GlobalReg>,
     /// 被函数体引用到的顶层变量名：只有这些需要提升成全局。
@@ -227,6 +239,12 @@ pub fn compile(src: &str) -> Result<String, String> {
         slot_names: HashSet::new(),
         globals: HashMap::new(),
         global_defs: Vec::new(),
+        comptime_globals: Vec::new(),
+        comptime_seq: 0,
+        macro_defs: HashMap::new(),
+        macro_seq: 0,
+        expand_depth: 0,
+        in_comptime: false,
         global_regs: Vec::new(),
         exported: HashSet::new(),
         break_labels: Vec::new(),
@@ -382,6 +400,16 @@ impl<'a> Llvm<'a> {
         (name, len)
     }
 
+    /// 字符串常量的 i8* 指针（常量池 + 一次 GEP）。
+    fn string_pointer(&mut self, text: &str) -> String {
+        let (name, len) = self.string_constant(text);
+        let pointer = self.fresh();
+        self.line(format!(
+            "{pointer} = getelementptr inbounds [{len} x i8], [{len} x i8]* {name}, i64 0, i64 0"
+        ));
+        pointer
+    }
+
     fn emit_program(&mut self, root: &Node) -> Result<(), String> {
         // MapEntry 是内建记录（见 map.md）：只有程序真的用到 entries / Map.from /
         // MapEntry 时才登记，避免给每个程序都塞一个用不到的 %MapEntry 类型。
@@ -399,6 +427,16 @@ impl<'a> Llvm<'a> {
             );
         }
         for item in &root.children {
+            // 具名宏：comptime 块没有名字，不是宏（与解释器 prepare 同口径）
+            if item.kind == NodeKind::Macro {
+                if let Some(name) = &item.text {
+                    if !name.is_empty() {
+                        self.macro_defs
+                            .entry(name.clone())
+                            .or_insert_with(|| item.clone());
+                    }
+                }
+            }
             if item.kind == NodeKind::Fn {
                 if let Some(name) = &item.text {
                     self.fns.insert(name.clone());
@@ -890,6 +928,10 @@ impl<'a> Llvm<'a> {
         out.push('\n');
         // 顶层变量的全局存储：internal 表示不导出符号，zeroinitializer 由入口函数赋值
         for (symbol, ty) in &self.global_defs {
+            let _ = writeln!(out, "{symbol} = internal global {ty} zeroinitializer");
+        }
+        // comptime 的静态缓存：i1 done + 值槽，语义与 C 后端的函数内静态变量一致
+        for (symbol, ty) in &self.comptime_globals {
             let _ = writeln!(out, "{symbol} = internal global {ty} zeroinitializer");
         }
         for def in std::mem::take(&mut self.lambda_defs) {
@@ -3168,6 +3210,19 @@ impl<'a> Llvm<'a> {
                 }
                 "i64".to_string()
             }
+            // quote { ... } 的产物是源码文本（i8*）
+            NodeKind::Quote => "i8*".to_string(),
+            // 宏调用：按展开后的块尾表达式定型
+            NodeKind::MacroCall => self
+                .macro_call_type(node)
+                .unwrap_or_else(|| "i64".to_string()),
+            // comptime { ... } 的类型就是块尾表达式的类型（与解释器取块值一致）
+            NodeKind::Macro if node.text.is_none() => node
+                .children
+                .first()
+                .and_then(crate::meta::block_value_node)
+                .map(|tail| self.expr_type_of(tail))
+                .unwrap_or_else(|| "i64".to_string()),
             // 表达式层 `then`：结果类型取**左侧**（值取左，见 0028「二·补」）
             NodeKind::Then => node
                 .children
@@ -4852,9 +4907,16 @@ impl<'a> Llvm<'a> {
             | NodeKind::Class
             | NodeKind::Interface
             | NodeKind::Extend => Ok(()),
+            // 语句位置的 comptime { ... }：求值一次后丢掉值（副作用仍只发生一次）
+            NodeKind::Macro if node.text.is_none() => {
+                self.emit_expr(node)?;
+                Ok(())
+            }
+            // 具名宏定义：生成期就展开掉了，没有运行期代码（与解释器同口径）
+            NodeKind::Macro => Ok(()),
             // 裸表达式（switch 分支体、末尾表达式等）
             NodeKind::Call | NodeKind::Binary | NodeKind::Unary | NodeKind::Literal
-            | NodeKind::Name => {
+            | NodeKind::Name | NodeKind::Quote | NodeKind::MacroCall => {
                 self.emit_expr(node)?;
                 Ok(())
             }
@@ -6760,6 +6822,26 @@ impl<'a> Llvm<'a> {
                 Ok((complete, "%hi_ilist".to_string()))
             }
             NodeKind::Member => self.emit_member(node),
+            // quote { ... }：编译期把源码文本变成字符串常量，块内**不求值**（见 0026）
+            NodeKind::Quote => {
+                let block = node
+                    .children
+                    .first()
+                    .ok_or_else(|| "quote 缺少内容".to_string())?;
+                let text = crate::meta::quote_text(self.src, self.tokens, block);
+                let pointer = self.string_pointer(text);
+                Ok((pointer, "i8*".to_string()))
+            }
+            // comptime { ... }：静态缓存 + 首次执行时求值一次（见 emit_comptime）
+            NodeKind::Macro if node.text.is_none() => self.emit_comptime(node),
+            // $$name(args)$$：展开成块后按普通表达式编译（见 0027）
+            NodeKind::MacroCall => {
+                let expanded = self.expand_macro(node)?;
+                self.expand_depth += 1;
+                let result = self.emit_block_value(&expanded, "宏体");
+                self.expand_depth -= 1;
+                result
+            }
             // 前导点隐式成员：.debug 在解释器里就是字符串 "debug"（去掉点）
             NodeKind::DotName => {
                 let (name, len) = self.string_constant(&node.text.clone().unwrap_or_default());
@@ -6771,6 +6853,122 @@ impl<'a> Llvm<'a> {
             }
             other => Err(format!("LLVM 后端暂不支持表达式 {}", other.as_str())),
         }
+    }
+
+    /// `comptime { ... }`：一次运行内只求值一次，但保留块内副作用（见 0026）。
+    ///
+    /// IR 形状（每个块一对 internal global：完成标记 + 值槽）：
+    ///
+    /// ```llvm
+    /// %d = load i1, i1* @hi_ct_done.1
+    /// br i1 %d, label %ct.hit.1, label %ct.miss.1
+    /// ct.miss.1:
+    ///   ...块内语句...
+    ///   store T %v, T* @hi_ct_val.1
+    ///   store i1 true, i1* @hi_ct_done.1
+    ///   br label %ct.hit.1
+    /// ct.hit.1:
+    ///   %r = load T, T* @hi_ct_val.1
+    /// ```
+    ///
+    /// 缓存放在模块级 global 而不是局部槽：`comptime` 的语义是「整个运行只算一次」，
+    /// 哪怕它写在会重复执行的循环体 / 函数体里。
+    fn emit_comptime(&mut self, node: &Node) -> Result<(String, String), String> {
+        let block = node
+            .children
+            .first()
+            .ok_or_else(|| "comptime 缺少块".to_string())?;
+        if let Some(what) = crate::meta::comptime_io_call(block) {
+            return Err(crate::meta::comptime_io_message(&what));
+        }
+        self.comptime_seq += 1;
+        let seq = self.comptime_seq;
+        let done_sym = format!("@hi_ct_done.{seq}");
+        let val_sym = format!("@hi_ct_val.{seq}");
+        let miss = self.fresh_label("ct.miss");
+        let hit = self.fresh_label("ct.hit");
+        let done = self.fresh();
+        self.line(format!("{done} = load i1, i1* {done_sym}"));
+        self.line(format!("br i1 {done}, label %{hit}, label %{miss}"));
+        self.line(format!("{miss}:"));
+        let saved = self.in_comptime;
+        self.in_comptime = true;
+        let body = self.emit_block_value(block, "comptime 块");
+        self.in_comptime = saved;
+        let (value, ty) = body?;
+        self.line(format!("store {ty} {value}, {ty}* {val_sym}"));
+        self.line(format!("store i1 true, i1* {done_sym}"));
+        self.line(format!("br label %{hit}"));
+        self.line(format!("{hit}:"));
+        let loaded = self.fresh();
+        self.line(format!("{loaded} = load {ty}, {ty}* {val_sym}"));
+        self.comptime_globals.push((done_sym, "i1".to_string()));
+        self.comptime_globals.push((val_sym, ty.clone()));
+        Ok((loaded, ty))
+    }
+
+    /// 一个**表达式块**的值：返回 (值, LLVM 类型)。
+    ///
+    /// comptime 块与宏体共用（两者都是一个 Block，值取末位表达式）。
+    /// 与解释器 exec_block 同口径：块的值取最后一条语句；只有表达式语句会产生值，
+    /// 末位是 let / for / if 时明确报错（不猜零值）。
+    fn emit_block_value(&mut self, block: &Node, what: &str) -> Result<(String, String), String> {
+        if block.kind != NodeKind::Block {
+            return self.emit_expr(block);
+        }
+        let Some((tail, head)) = block.children.split_last() else {
+            return Err(format!("{what}是空的：需要一个产生值的表达式"));
+        };
+        for stmt in head {
+            self.emit_stmt(stmt)?;
+        }
+        let inner = match tail.kind {
+            NodeKind::ExprStmt => tail.children.first(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            format!("{what}必须以产生值的表达式结尾（LLVM 后端限制；let / for / if 结尾暂不支持）")
+        })?;
+        if inner.kind == NodeKind::Unary {
+            return Err(format!("{what}内不支持 return"));
+        }
+        self.emit_expr(inner)
+    }
+
+    /// `$$name(args)$$`：编译期做纯语法展开，再把展开出来的块当普通表达式编译（见 0027）。
+    ///
+    /// 卫生性：宏体自己声明的名字统一加 `___macro序号` 后缀。三连下划线不会出现在任何
+    /// **用户**标识符的编码结果里（names.rs 把 `_` 翻倍、`-` 变 `_`，交界处的
+    /// 混排直接拒绝），所以不会与调用点的同名变量撞车。
+    fn expand_macro(&mut self, node: &Node) -> Result<Node, String> {
+        if self.expand_depth >= crate::meta::MACRO_MAX_DEPTH {
+            return Err(crate::meta::macro_depth_message());
+        }
+        let (name, actual) = crate::meta::macro_call_parts(node)?;
+        let def = self
+            .macro_defs
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| format!("未定义的宏 {name}"))?;
+        self.macro_seq += 1;
+        let expanded =
+            crate::meta::expand(&def, &actual, &format!("___macro{}", self.macro_seq))?;
+        // comptime 里展开出来的 IO 调用同样要拒绝（解释器在运行期拦，原生后端在生成期拦）
+        if self.in_comptime {
+            if let Some(what) = crate::meta::comptime_io_call(&expanded) {
+                return Err(crate::meta::comptime_io_message(&what));
+            }
+        }
+        Ok(expanded)
+    }
+
+    /// 宏调用的静态类型：把实参代进去，取展开块尾表达式的类型（纯推导，不发射代码）。
+    fn macro_call_type(&self, node: &Node) -> Option<String> {
+        let (name, actual) = crate::meta::macro_call_parts(node).ok()?;
+        let def = self.macro_defs.get(&name)?;
+        let expanded = crate::meta::expand(def, &actual, "___type").ok()?;
+        let tail = crate::meta::block_value_node(&expanded)?;
+        Some(self.expr_type_of(tail))
     }
 
     /// 按解释器的格式打印记录：Name { f1: v1, f2: v2 }。
@@ -10455,5 +10653,54 @@ print(m.mapValues(v => v + 1))
         assert!(ir.contains("define void @hi_lamv_"), "{ir}");
     }
 }
+
+/// 元编程（quote / comptime / 宏展开）在 LLVM 后端的落地口径（见 0026 / 0027）。
+#[cfg(test)]
+mod metaprogramming_tests {
+    use super::*;
+
+    #[test]
+    fn quote_becomes_a_string_constant() {
+        let ir = compile("let s = quote { a + b }\nprint(s)\n").unwrap();
+        assert!(ir.contains("c\"a + b\\00\""), "{ir}");
+    }
+
+    #[test]
+    fn comptime_caches_in_globals() {
+        let ir =
+            compile("var n = 0\nlet v = comptime { n = n + 1 }\nprint(v)\nprint(n)\n").unwrap();
+        assert!(
+            ir.contains("@hi_ct_done.1 = internal global i1 zeroinitializer"),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("@hi_ct_val.1 = internal global i64 zeroinitializer"),
+            "{ir}"
+        );
+        assert!(ir.contains("store i1 true, i1* @hi_ct_done.1"), "{ir}");
+    }
+
+    #[test]
+    fn comptime_rejects_io_at_generation_time() {
+        let error = compile("comptime { print(1) }\n").unwrap_err();
+        assert_eq!(error, "comptime 块内不能执行 IO：print（见 0026）");
+    }
+
+    #[test]
+    fn macro_call_expands_at_generation_time() {
+        let ir = compile("macro twice(expr) {\n    expr + expr\n}\nprint($$twice(3)$$)\n").unwrap();
+        assert!(ir.contains("add i64 3, 3"), "{ir}");
+    }
+
+    #[test]
+    fn macro_body_locals_are_renamed() {
+        let ir = compile(
+            "macro withLocal(expr) {\n    let tmp = 1\n    expr + expr + tmp\n}\nlet tmp = 100\nprint($$withLocal(tmp)$$)\n",
+        )
+        .unwrap();
+        assert!(ir.contains("%tmp___macro"), "{ir}");
+    }
+}
+
 
 

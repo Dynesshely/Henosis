@@ -109,6 +109,16 @@ pub struct Backend<'a> {
     lambda_defs: Vec<String>,
     /// 静态数组：名字 → 元素
     arrays: Vec<(String, Vec<String>)>,
+    /// comptime 块的序号：每个块拿到一组唯一的静态缓存变量名
+    comptime_seq: usize,
+    /// 具名宏定义：名字 → 宏节点（生成期展开，见 0027）
+    macro_defs: std::collections::HashMap<String, Node>,
+    /// 宏展开序号：每次展开给宏体局部名一个唯一后缀
+    macro_seq: usize,
+    /// 宏展开层数（自递归宏的上限，与解释器一致）
+    expand_depth: u32,
+    /// 正在生成 comptime 块：此时展开出的 IO 调用也要拒绝
+    in_comptime: bool,
     lines: Vec<String>,
     /// 顶层 let/var 提升出的文件作用域变量声明（源序）。
     ///
@@ -205,6 +215,11 @@ pub fn compile(src: &str) -> Result<String, String> {
         lambdas: std::collections::HashMap::new(),
         lambda_defs: Vec::new(),
         arrays: Vec::new(),
+        comptime_seq: 0,
+        macro_defs: std::collections::HashMap::new(),
+        macro_seq: 0,
+        expand_depth: 0,
+        in_comptime: false,
         lines: Vec::new(),
         global_decls: Vec::new(),
         global_regs: Vec::new(),
@@ -1121,6 +1136,16 @@ impl<'a> Backend<'a> {
     }
 
     fn collect(&mut self, node: &Node) {
+        // 具名宏：comptime 块没有名字，不是宏（与解释器 prepare 同口径）
+        if node.kind == NodeKind::Macro {
+            if let Some(name) = &node.text {
+                if !name.is_empty() {
+                    self.macro_defs
+                        .entry(name.clone())
+                        .or_insert_with(|| node.clone());
+                }
+            }
+        }
         // MapEntry 是内建记录（见 map.md）：只有程序真的用到 entries / Map.from /
         // MapEntry 时才登记，避免给每个程序都塞一个用不到的 typedef 与打印器。
         if !self.records.contains_key("MapEntry")
@@ -2109,9 +2134,20 @@ impl<'a> Backend<'a> {
             | NodeKind::Extend
             | NodeKind::Namespace
             | NodeKind::Using => Ok(()),
+            // 语句位置的 comptime { ... }：求值一次后丢掉值（副作用仍只发生一次）
+            NodeKind::Macro if node.text.is_none() => {
+                let value = self.emit_expr(node)?;
+                if !value.is_empty() {
+                    self.line(format!("{value};"));
+                }
+                Ok(())
+            }
+            // 具名宏定义：生成期就展开掉了，没有运行期代码（与解释器同口径）
+            NodeKind::Macro => Ok(()),
             // 裸表达式（switch 分支体、函数体末项等）
             NodeKind::Call | NodeKind::Binary | NodeKind::Unary | NodeKind::Literal
-            | NodeKind::Name | NodeKind::Member | NodeKind::List => {
+            | NodeKind::Name | NodeKind::Member | NodeKind::List | NodeKind::Quote
+            | NodeKind::MacroCall => {
                 let value = self.emit_expr(node)?;
                 if !value.is_empty() {
                     self.line(format!("{value};"));
@@ -3186,6 +3222,19 @@ impl<'a> Backend<'a> {
                 }
                 "hi_int".to_string()
             }
+            // quote { ... } 的产物是源码文本
+            NodeKind::Quote => "const char*".to_string(),
+            // 宏调用：按展开后的块尾表达式定型
+            NodeKind::MacroCall => self
+                .macro_call_ctype(node)
+                .unwrap_or_else(|| "hi_int".to_string()),
+            // comptime { ... } 的类型就是块尾表达式的类型（与解释器取块值一致）
+            NodeKind::Macro if node.text.is_none() => node
+                .children
+                .first()
+                .and_then(crate::meta::block_value_node)
+                .map(|tail| self.expr_ctype(tail))
+                .unwrap_or_else(|| "hi_int".to_string()),
             _ => "hi_int".to_string(),
         }
     }
@@ -4005,6 +4054,25 @@ impl<'a> Backend<'a> {
             }
             NodeKind::SwitchExpr => self.emit_switch_expr(node),
             NodeKind::Call => self.emit_call(node),
+            // quote { ... }：编译期就把源码文本变成字符串常量，块内**不求值**（见 0026）
+            NodeKind::Quote => {
+                let block = node
+                    .children
+                    .first()
+                    .ok_or_else(|| "quote 缺少内容".to_string())?;
+                let text = crate::meta::quote_text(self.src, self.tokens, block);
+                Ok(c_string(text))
+            }
+            // comptime { ... }：静态缓存，首次执行时求值一次，之后直接读（见下方 emit_comptime）
+            NodeKind::Macro if node.text.is_none() => self.emit_comptime(node),
+            // $$name(args)$$：展开成块后按普通表达式编译（见 0027）
+            NodeKind::MacroCall => {
+                let expanded = self.expand_macro(node)?;
+                self.expand_depth += 1;
+                let result = self.emit_block_value(&expanded, "宏体");
+                self.expand_depth -= 1;
+                result.map(|(value, _ty)| value)
+            }
             // 前导点隐式成员：.debug 在解释器里就是字符串 "debug"（去掉点）
             NodeKind::DotName => Ok(c_string(&node.text.clone().unwrap_or_default())),
             NodeKind::Member => {
@@ -4248,6 +4316,111 @@ impl<'a> Backend<'a> {
             }
             other => Err(format!("C 后端暂不支持表达式 {}", other.as_str())),
         }
+    }
+
+    /// `comptime { ... }`：**一次运行内只求值一次**，但保留块内副作用（见 0026）。
+    ///
+    /// 落地成 GNU 语句表达式 + 函数内静态缓存：
+    ///
+    /// ```c
+    /// ({ static int hi_ctdone_1 = 0; static hi_int hi_ctval_1;
+    ///    if (!hi_ctdone_1) { ...块内语句...; hi_ctval_1 = (块的值); hi_ctdone_1 = 1; }
+    ///    hi_ctval_1; })
+    /// ```
+    ///
+    /// 用**函数内**静态变量而不是文件作用域全局，是为了让块能引用外层局部变量
+    /// （缓存键就是编译到这个节点一次，与解释器按节点缓存等价）。
+    fn emit_comptime(&mut self, node: &Node) -> Result<String, String> {
+        let block = node
+            .children
+            .first()
+            .ok_or_else(|| "comptime 缺少块".to_string())?;
+        if let Some(what) = crate::meta::comptime_io_call(block) {
+            return Err(crate::meta::comptime_io_message(&what));
+        }
+        self.comptime_seq += 1;
+        let seq = self.comptime_seq;
+        let done = format!("hi_ctdone_{seq}");
+        let value = format!("hi_ctval_{seq}");
+        // 块内语句（含临时变量声明）先落进 lines，再整体搬进 if 的花括号里
+        let start = self.lines.len();
+        let saved = self.in_comptime;
+        self.in_comptime = true;
+        let body = self.emit_block_value(block, "comptime 块");
+        self.in_comptime = saved;
+        let (tail, ty) = body?;
+        let body = self.lines.drain(start..).collect::<Vec<String>>().join("\n");
+        Ok(format!(
+            "({{ static int {done} = 0; static {ty} {value}; if (!{done}) {{ {body} {value} = ({tail}); {done} = 1; }} {value}; }})"
+        ))
+    }
+
+    /// 一个**表达式块**的值：返回 (值的 C 表达式, 值的 C 类型)。
+    ///
+    /// comptime 块与宏体共用（两者都是一个 Block，值取末位表达式）。
+    /// 与解释器 exec_block 同口径：块的值取最后一条语句；只有表达式语句会产生值，
+    /// 末位是 let / for / if 时明确报错（不猜零值）。
+    fn emit_block_value(&mut self, block: &Node, what: &str) -> Result<(String, String), String> {
+        if block.kind != NodeKind::Block {
+            let value = self.emit_expr(block)?;
+            let ty = self.expr_ctype(block);
+            return Ok((value, ty));
+        }
+        let Some((tail, head)) = block.children.split_last() else {
+            return Err(format!("{what}是空的：需要一个产生值的表达式"));
+        };
+        for stmt in head {
+            self.emit_stmt(stmt)?;
+        }
+        let inner = match tail.kind {
+            NodeKind::ExprStmt => tail.children.first(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            format!("{what}必须以产生值的表达式结尾（C 后端限制；let / for / if 结尾暂不支持）")
+        })?;
+        if inner.kind == NodeKind::Unary {
+            return Err(format!("{what}内不支持 return"));
+        }
+        let value = self.emit_expr(inner)?;
+        let ty = self.expr_ctype(inner);
+        Ok((value, ty))
+    }
+
+    /// `$$name(args)$$`：编译期做纯语法展开，再把展开出来的块当普通表达式编译（见 0027）。
+    ///
+    /// 卫生性：宏体自己声明的名字统一加 `___macro序号` 后缀。三连下划线不会出现在任何
+    /// **用户**标识符的编码结果里（names.rs 把 `_` 翻倍、`-` 变 `_`，交界处的
+    /// 混排直接拒绝），所以不会与调用点的同名变量撞车。
+    fn expand_macro(&mut self, node: &Node) -> Result<Node, String> {
+        if self.expand_depth >= crate::meta::MACRO_MAX_DEPTH {
+            return Err(crate::meta::macro_depth_message());
+        }
+        let (name, actual) = crate::meta::macro_call_parts(node)?;
+        let def = self
+            .macro_defs
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| format!("未定义的宏 {name}"))?;
+        self.macro_seq += 1;
+        let expanded =
+            crate::meta::expand(&def, &actual, &format!("___macro{}", self.macro_seq))?;
+        // comptime 里展开出来的 IO 调用同样要拒绝（解释器在运行期拦，原生后端在生成期拦）
+        if self.in_comptime {
+            if let Some(what) = crate::meta::comptime_io_call(&expanded) {
+                return Err(crate::meta::comptime_io_message(&what));
+            }
+        }
+        Ok(expanded)
+    }
+
+    /// 宏调用的静态类型：把实参代进去，取展开块尾表达式的类型（纯推导，不发射代码）。
+    fn macro_call_ctype(&self, node: &Node) -> Option<String> {
+        let (name, actual) = crate::meta::macro_call_parts(node).ok()?;
+        let def = self.macro_defs.get(&name)?;
+        let expanded = crate::meta::expand(def, &actual, "___type").ok()?;
+        let tail = crate::meta::block_value_node(&expanded)?;
+        Some(self.expr_ctype(tail))
     }
 
     /// 把 lambda 字面量编译成静态 C 函数，返回函数名。
@@ -7009,5 +7182,53 @@ mod map_key_restriction_tests {
         );
     }
 }
+
+/// 元编程（quote / comptime / 宏展开）在 C 后端的落地口径（见 0026 / 0027）。
+#[cfg(test)]
+mod metaprogramming_tests {
+    use super::*;
+
+    #[test]
+    fn quote_becomes_a_string_constant() {
+        let code = compile("let s = quote { a + b }\nprint(s)\n").unwrap();
+        // 块内源码文本变成字符串常量；a、b 未定义也不参与编译
+        assert!(code.contains("const char* s = \"a + b\";"), "{code}");
+        assert!(code.contains("hi_print_str(s)"), "{code}");
+    }
+
+    #[test]
+    fn comptime_caches_in_a_static_slot() {
+        let code =
+            compile("var n = 0\nlet v = comptime { n = n + 1 }\nprint(v)\nprint(n)\n").unwrap();
+        assert!(code.contains("static int hi_ctdone_1 = 0;"), "{code}");
+        assert!(code.contains("if (!hi_ctdone_1)"), "{code}");
+        // 副作用只在 if 里发生一次
+        assert!(code.contains("hi_ctval_1 = ((n = (n + 1)));"), "{code}");
+    }
+
+    #[test]
+    fn comptime_rejects_io_at_generation_time() {
+        let error = compile("comptime { print(1) }\n").unwrap_err();
+        assert_eq!(error, "comptime 块内不能执行 IO：print（见 0026）");
+    }
+
+    #[test]
+    fn macro_call_expands_at_generation_time() {
+        let code = compile("macro twice(expr) {\n    expr + expr\n}\nprint($$twice(3)$$)\n").unwrap();
+        assert!(code.contains("hi_print_int((3 + 3))"), "{code}");
+    }
+
+    #[test]
+    fn macro_body_locals_are_renamed() {
+        let code = compile(
+            "macro withLocal(expr) {\n    let tmp = 1\n    expr + expr + tmp\n}\nlet tmp = 100\nprint($$withLocal(tmp)$$)\n",
+        )
+        .unwrap();
+        // 宏体的 tmp 改名，调用点的 tmp 不被捕获
+        assert!(code.contains("tmp___macro"), "{code}");
+        assert!(code.contains("hi_int tmp = 100;"), "{code}");
+    }
+}
+
 
 

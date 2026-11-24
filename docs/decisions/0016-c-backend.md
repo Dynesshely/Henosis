@@ -144,3 +144,13 @@ static hi_ilist primes;
 ## 依赖
 
 需要系统上有 C 编译器：`clang` 优先，其次 `gcc`，Windows 上 `cl`。用 `HENOSIS_CC` 环境变量可覆盖。找不到时报明确错误，不静默失败。
+
+## 元编程的落地形状（2026-11-24 补齐）
+
+`quote` 与 `comptime` 现在两个后端都支持（规则统一在 `meta.rs`）：
+
+- `quote { ... }`：编译期直接落成 `const char*` 字符串常量，块内不编译、不参与名字解析；
+- `comptime { ... }`：**函数内** `static int done; static T value;` 缓存，首次执行时求值（用函数内 static 而不是文件作用域，是为了缓存块能引用外层局部变量）；
+- 块内 IO 在**生成期**静态拒绝。
+
+`comptime` 刻意不做常量折叠：它保留副作用、只是「只算一次」，这样与解释器的 `comptime_cache` 口径一致。
