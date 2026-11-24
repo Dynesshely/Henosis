@@ -2,6 +2,9 @@
 
 HTTP 客户端：DNS、URL、TLS、超时。一次 `fetch` 就是一次请求，结果一律是 `Result`。
 
+> ⚠️ 本页是 **API 承诺**，不是当前实现。实现到哪一步、哪些行为与承诺不符，见下方「当前实现」一节；
+> 设计决定与分阶段计划见 [0030](../decisions/0030-net-api.md)。
+
 ## 入口
 
 - `@std/net`（`import { fetch, Url } from @std/net`）。
@@ -56,6 +59,63 @@ fn main() {
     }
 }
 ```
+
+## 当前实现（2026-11-24 实测）
+
+> 本页的承诺保留不动。这里是「实现到哪一步」与「哪些行为与承诺不符」，按 `henosis run` 探针实测（本地回显服务，无外网）。
+
+### 已可用（API 形态与上表不同）
+
+| 当前 API | 返回 | 说明 |
+|---|---|---|
+| `Net.get(url, headers)` | `Result<HttpResponse, String>` | headers 是 `Map<String, String>`，键需小写 |
+| `Net.post` / `Net.put` / `Net.delete` | 同上 | 无 `PATCH` / `HEAD`；`Net.patch(...)` 报未定义 |
+| `Net.urlEncode(text)` | `String` | 严格值编码：空格 `%20`，只保留 `-._~` 与字母数字 |
+| `HttpResponse` 字段 | `status` / `headers` / `body` | 无 `url` 字段；`isOk()` 可用 |
+
+### 与承诺不符的行为（按严重度）
+
+1. **入口不存在**：`fetch` / `Request` / `Response` / `Tls` / `Header` / `Url` / `resolve` 全部未定义；
+   `NetError` 不存在，错误是单条 `String`（`e.message()` 恒等返回文本，没有 `kind` / `url` / `status`）。
+2. **`import { ... } from @std/net` 不可用**：没有 `lib/std/net.henosis`，`@std/*` 一律报找不到模块；
+   文档里的 import 行是「模块系统落地后」的形态。今天所有 std 能力都是内建分派。
+3. **重复头丢值**：`headers` 是 `Map`。两条 `Set-Cookie` 变成两个同名键，`get("set-cookie")` 只拿到第一条，
+   第二条值不可达；`values()` 里两条都显示第一条的值。
+4. **头名大小写敏感**：存储时名字已小写，但 `get("Content-Type")` 得到 `null`（与承诺相反）。
+5. **POST 强制 JSON**：`Net.post` / `Net.put` 收到 `String` 体时**覆盖**用户给的 `Content-Type` 为
+   `application/json`；显式头不生效。
+6. **`List<Byte>` 请求体被静默丢弃**：`Net.post(url, {}, [65, 66])` 以空体发出、且不带 `Content-Type`（不报错）。
+7. **非 UTF-8 响应有损**：`body` 用有损 UTF-8 解码（`0xFF 0xFE 0x00 0x41` → 替换字符）；
+   没有 `bytes()` 可取原字节。
+8. **超时不可配**：写死连接 10s、读取 30s（`crates/henosis/src/net.rs`）；`Request.timeout` 无对应字段。
+9. **响应无 `url`**：跟随重定向后拿不到最终地址；`r.url` 报「没有字段 url」。
+10. **方法集缺 `PATCH` / `HEAD`**：上表承诺 7 种，实现只有 GET/POST/PUT/DELETE。
+11. **TLS 开关不存在**：`Tls` 类型未实现；传输层默认校验证书（自签 / 过期证书都失败），
+    但失败原因只能从字符串里读，没有 `kind = .tls`。
+
+### 已确认可用的底层行为
+
+- **默认跟随重定向**，上限 5 跳；超过返回错误（`Too Many Redirects`）。
+- **4xx / 5xx 不报错**：返回 `Ok`，`status` 是真实状态码、`isOk()` 为 `false`
+  （按 0013 的口径；与本页错误模型的冲突由 [0030](../decisions/0030-net-api.md) D1 裁决）。
+- **证书校验默认开启**：`https://self-signed.badssl.com/` → `UnknownIssuer`；
+  `https://expired.badssl.com/` → `certificate expired`。两者都只有字符串，没有 `kind`。
+- **不读系统代理环境变量**：设了 `HTTP_PROXY` / `HTTPS_PROXY` 仍直连（「待定」里此项仍未定）。
+
+### 语言侧前置依赖
+
+[0030](../decisions/0030-net-api.md) 的设计要求以下几项语言能力，今天还缺：
+
+- 封闭选项集成员未登记时，`switch .dns { .dns => … .tls => … }` 会走**最后一条**分支（`.dns` 被当成绑定名）；
+- 记录载荷上 `e.message()` 报「未实现的方法 .message」；
+- 记录体内联方法不生效（`extend` + 隐式字段可用）；
+- 带载荷的 union（`TextBody(String)`）不能构造；
+- `Map<String, List<String>>` 的 `>>` 解析失败。
+
+### 实测工具
+
+探针与本地回显服务不入库（工作区 `.meta/dynesshely/henosis/probes/`）：200 / 404 / 302、双 `Set-Cookie`、
+非 UTF-8 体、DNS 失败、自签 / 过期证书、重定向环、`HTTP_PROXY`。
 
 ## 边界（不做什么）
 
