@@ -126,6 +126,7 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
     ]),
     ("Logger", &[
         ("log", "l.log(message: String, level: Log.level = .info, fields: Map<String, Json> = {}) -> None", false),
+        ("fields", "l.fields -> Map<String, Json>", false),
         ("emit", "w.emit(e: LogEntry) -> None", false),
         ("format", "e.format() -> String", false),
     ]),

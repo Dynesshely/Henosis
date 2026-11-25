@@ -2297,11 +2297,17 @@ hi_opt_str hi_env_get(const char *name) {
 
 /* ---- Log（阈值、级别名与 stderr 输出对齐 log.rs）---- */
 
-static int hi_log_current = 1; /* 默认 info */
-static const char *hi_log_names[4] = {"debug", "info", "warn", "error"};
+#define HI_LOG_LEVELS 5
 
+static int hi_log_current = 2; /* 默认 info（trace < debug < info < warn < error） */
+static const char *hi_log_names[HI_LOG_LEVELS] = {"trace", "debug", "info", "warn", "error"};
+
+/* 级别实参可能是带前导点的 DotName（.trace）：解释器在求值后已去掉点，
+ * C / LLVM 侧传过来的是字符串字面量，这里兜底去一次点。 */
 static int hi_log_index(const char *name) {
-    for (int i = 0; i < 4; i++) {
+    if (name == NULL) return -1;
+    if (name[0] == '.') name++;
+    for (int i = 0; i < HI_LOG_LEVELS; i++) {
         if (strcmp(hi_log_names[i], name) == 0) return i;
     }
     return -1;
@@ -2323,7 +2329,8 @@ void hi_log_set_level_ptr(const char *name, int *is_err, const char **error) {
     if (index < 0) {
         *is_err = 1;
         *error = hi_fmt_begin();
-        snprintf((char *)*error, HI_FMT_CAP, "未知日志级别 %s（可用: debug/info/warn/error）", name ? name : "");
+        snprintf((char *)*error, HI_FMT_CAP,
+                 "未知日志级别 %s（可用: trace/debug/info/warn/error）", name ? name : "");
         return;
     }
     *is_err = 0;
@@ -2336,6 +2343,18 @@ hi_result hi_log_set_level(const char *name) {
     hi_log_set_level_ptr(name, &result.is_err, &result.error);
     result.value = 0;
     return result;
+}
+
+/* Log.setLevel(min) -> None：签名里没有可承载失败的返回值，未知级别是**调用错误**。
+ * 与解释器同一条规则：在语句位置抛出运行时错误（带行号），而不是返回一个
+ * 会被静默丢弃的 Err（见 0015「未知级别」）。 */
+void hi_log_set_level_at(const char *name, hi_int line) {
+    int is_err = 0;
+    const char *error = NULL;
+    hi_log_set_level_ptr(name, &is_err, &error);
+    if (is_err) {
+        hi_runtime_error(line, error ? error : "未知日志级别");
+    }
 }
 
 /* 日志写标准错误；格式与 log.rs 的 eprintln! 一致。 */

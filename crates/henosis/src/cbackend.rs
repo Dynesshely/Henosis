@@ -3243,7 +3243,7 @@ impl<'a> Backend<'a> {
                             return "const char*".to_string()
                         }
                         "Process.get" => return "hi_opt_str".to_string(),
-                        "Log.setLevel" => return "hi_result".to_string(),
+                        "Log.setLevel" => return "void".to_string(),
                         "Log.level" => return "const char*".to_string(),
                         "Log.enabled" => return "int".to_string(),
                         "Time.parse" | "DateTime.parse" => return "hi_dt_result".to_string(),
@@ -5470,6 +5470,12 @@ impl<'a> Backend<'a> {
                     other => Err(format!("C 后端不支持的 Cell 方法 {other}")),
                 };
             }
+            // Logger / LogSink 只在解释器实现：在实参求值之前给出边界说明，
+            // 否则 Log.bind({"a": Text, "b": Json}) 会先撞上映射值类型的编译错误，
+            // 看起来像「Map 不支持」而不是「这个 API 没有原生实现」。
+            if base == "Log" && matches!(method, "bind" | "attach") {
+                return Err(unsupported_log_api("C 后端", method));
+            }
             let mut args: Vec<String> = Vec::new();
             let mut arg_texts: Vec<String> = Vec::new();
             for param in node.children.iter().skip(1).filter(|c| c.kind == NodeKind::Param) {
@@ -5967,6 +5973,13 @@ impl<'a> Backend<'a> {
             return Ok(format!("hi_cell_new({inner})"));
         }
 
+        // 自由函数 `log(message, level = .info, fields = {})`：与 Log.<level> 同一条落地，
+        // 级别取自第 2 个实参（见 docs/stdlib/core/log.md）。
+        // 用户自己声明了 log(...) 时让位：内建不能遮蔽同名用户函数。
+        if name == "log" && !self.has_fn(&name) {
+            return self.emit_log_free(node);
+        }
+
         let mut args = Vec::new();
         for param in &params {
             if let Some(value) = param.children.first() {
@@ -6440,6 +6453,8 @@ impl<'a> Backend<'a> {
                 | "Log.info"
                 | "Log.warn"
                 | "Log.error"
+                | "Log.bind"
+                | "Log.attach"
                 | "Time.parse"
                 | "Time.now"
                 | "Time.duration"
@@ -6760,17 +6775,26 @@ impl<'a> Backend<'a> {
                 };
                 Ok(Some(format!("hi_log_enabled({})", c_string(&level))))
             }
+            // 签名是 -> None：未知级别只能在语句位置抛运行时错误，
+            // 返回 Err 会被丢掉、让 setLevel(.nope) 悄悄无效（见 0015「未知级别」）。
             "Log.setLevel" => {
                 let Some(expr) = first_expr else {
                     return Err("Log.setLevel 需要级别名".into());
                 };
                 let arg = self.emit_expr(expr)?;
-                Ok(Some(format!("hi_log_set_level({arg})")))
+                let line = self.token_line(node.start);
+                Ok(Some(format!("hi_log_set_level_at({arg}, {line})")))
             }
             "Log.debug" | "Log.info" | "Log.warn" | "Log.error" => {
                 let level = qualified.trim_start_matches("Log.");
                 let rendered = self.emit_log_write(level, node)?;
                 Ok(Some(rendered))
+            }
+            // Logger 是「固定字段 + log 方法」的派生值，LogSink 是动态派发对象：
+            // 两者都依赖解释器的记录/接口表示，原生后端没有对应物。明确报错，
+            // 不要落到「未知的静态方法」那种含糊文案（见 log.md「原生后端边界」）。
+            "Log.bind" | "Log.attach" => {
+                Err(unsupported_log_api("C 后端", qualified.trim_start_matches("Log.")))
             }
             "Time.parse" | "DateTime.parse" => {
                 let Some(expr) = first_expr else {
@@ -7044,11 +7068,55 @@ impl<'a> Backend<'a> {
             .skip(1)
             .filter(|c| c.kind == NodeKind::Param)
             .collect();
-        let message = match params.first().and_then(|p| p.children.first()) {
+        let message = params.first().and_then(|p| p.children.first());
+        let fields = params.get(1).and_then(|p| p.children.first());
+        self.emit_log_write_parts(level, message, fields)
+    }
+
+    /// 自由函数 `log(message, level, fields)`：级别是第 2 个实参。
+    ///
+    /// 级别必须是字面量（`.info` 或 `"info"`）：原生后端在生成期就把级别名写进
+    /// 产物，运行期才知道的级别名做不到（解释器可以）。
+    fn emit_log_free(&mut self, node: &Node) -> Result<String, String> {
+        let params: Vec<&Node> = node
+            .children
+            .iter()
+            .skip(1)
+            .filter(|c| c.kind == NodeKind::Param)
+            .collect();
+        let level = match params.get(1).and_then(|p| p.children.first()) {
+            Some(expr) => Self::log_level_literal(expr).ok_or_else(|| {
+                format!("C 后端的自由函数 log 只接受字面量级别（.info 或 \"info\"）").to_string()
+            })?,
+            None => "info".to_string(),
+        };
+        let message = params.first().and_then(|p| p.children.first());
+        let fields = params.get(2).and_then(|p| p.children.first());
+        self.emit_log_write_parts(&level, message, fields)
+    }
+
+    /// 级别实参的字面形态：`.info`（DotName）或 `"info"`（字符串字面量）。
+    fn log_level_literal(expr: &Node) -> Option<String> {
+        match expr.kind {
+            NodeKind::DotName => expr.text.clone(),
+            NodeKind::Literal => expr
+                .text
+                .clone()
+                .map(|text| text.trim_matches('"').to_string()),
+            _ => None,
+        }
+    }
+
+    fn emit_log_write_parts(
+        &mut self,
+        level: &str,
+        message: Option<&Node>,
+        fields: Option<&Node>,
+    ) -> Result<String, String> {
+        let message = match message {
             Some(expr) => self.emit_expr(expr)?,
             None => "\"\"".to_string(),
         };
-        let fields = params.get(1).and_then(|p| p.children.first());
         if let Some(fields) = fields {
             if fields.kind == NodeKind::Map {
                 let mut keys = Vec::new();
@@ -7064,23 +7132,47 @@ impl<'a> Backend<'a> {
                     values.push(match ty.as_str() {
                         "const char*" => value,
                         "hi_float" => format!("hi_text_float({value})"),
+                        // Json 字段值按人读文本渲染（与解释器的 Value::Json Display 一致）
+                        "hi_json*" => {
+                            self.used_native = true;
+                            format!("hi_json_display_text({value})")
+                        }
                         _ => format!("hi_text_int({value})"),
                     });
                 }
                 if !keys.is_empty() {
+                    // 字段值是**任意表达式**（如 `Json.of(...)` 生成的是语句表达式），
+                    // 不能放进文件作用域的 static 数组初始化器里。改成在调用点用
+                    // 语句表达式构造局部数组：仍在函数体内，求值顺序也保持。
                     let count = keys.len();
-                    let key_arr = format!("hi_logk_{}", self.arrays.len());
-                    self.arrays.push((key_arr.clone(), keys));
-                    let val_arr = format!("hi_logv_{}", self.arrays.len());
-                    self.arrays.push((val_arr.clone(), values));
+                    let key_arr = self.fresh();
+                    let val_arr = self.fresh();
                     return Ok(format!(
-                        "hi_log_write(\"{level}\", {message}, {count}, {key_arr}, {val_arr})"
+                        "({{ const char *{key_arr}[] = {{ {} }}; const char *{val_arr}[] = {{ {} }}; \
+                         hi_log_write(\"{level}\", {message}, {count}, {key_arr}, {val_arr}); }})",
+                        keys.join(", "),
+                        values.join(", ")
                     ));
                 }
             }
         }
         Ok(format!("hi_log_write(\"{level}\", {message}, 0, 0, 0)"))
     }
+}
+
+/// 只解释器实现的标准库 API 的**统一边界文案**。
+///
+/// C / LLVM 两个后端共用一份措辞，避免「解释器能跑、后端报错但没说明」的静默差
+/// （见 docs/stdlib/core/log.md「原生后端边界」）。
+pub(crate) fn unsupported_log_api(backend: &str, member: &str) -> String {
+    let capabilities = match member {
+        "bind" => "Logger 是解释器里的派生记录（固定字段 + log 方法），原生后端没有对应的记录表示",
+        "attach" => "LogSink 是运行期动态派发（接口实现的回调），原生后端没有动态派发",
+        _ => "该 API 只在解释器实现",
+    };
+    format!(
+        "{backend}不支持 Log.{member}：{capabilities}。请用解释器运行，或改用 Log.debug/info/warn/error 与自由函数 log（见 docs/stdlib/core/log.md「原生后端边界」）"
+    )
 }
 
 /// 若是含 { } 的普通字符串字面量，返回其内部文本。
@@ -7624,6 +7716,35 @@ print(Time.Constants.Iso8601)
         assert!(code.contains("hi_time_unix_millis("), "{code}");
         assert!(code.contains("hi_log_enabled("), "{code}");
         assert!(code.contains("yyyy-MM-dd"), "{code}");
+    }
+
+    #[test]
+    fn log_trace_level_and_free_function_are_lowered() {
+        let code = compile(
+            "Log.setLevel(.trace)
+print(Log.level())
+log(\"hello\", .info, { \"module\": \"checkout\" })
+",
+        )
+        .unwrap();
+        // trace 是合法级别：级别名按字面量写进产物
+        assert!(code.contains("\"trace\""), "{code}");
+        // setLevel 未知级别要在语句位置抛运行时错误（带行号），不返回可丢弃的 Err
+        assert!(code.contains("hi_log_set_level_at("), "{code}");
+        // 自由函数 log 与 Log.<level> 共用 hi_log_write
+        assert!(code.contains("hi_log_write(\"info\""), "{code}");
+    }
+
+    #[test]
+    fn log_bind_and_attach_are_explicit_backend_errors() {
+        // 解释器能做到、原生后端做不到：必须是**明确**的编译错误，
+        // 不能落到「未知的静态方法」或映射值类型那种看起来像别的缺口的文案。
+        let error = compile("let l = Log.bind({ \"module\": \"x\" })\n").unwrap_err();
+        assert!(error.contains("不支持 Log.bind"), "{error}");
+        assert!(error.contains("原生后端边界"), "{error}");
+        let src = "interface S {\n    fn emit(e: LogEntry) -> None\n}\nLog.attach(1)\n";
+        let error = compile(src).unwrap_err();
+        assert!(error.contains("不支持 Log.attach"), "{error}");
     }
 
     #[test]
