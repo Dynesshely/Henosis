@@ -118,6 +118,22 @@ Henosis 版的写法与 `examples/scenarios/algorithms/02-primes.henosis` 逐行
 
 ---
 
+## 图表
+
+`results/` 里的 `chart-*.png` 由 `plot-results.py` 生成（matplotlib，读同目录 CSV）：
+
+```powershell
+python benchmark/plot-results.py                       # 用首轮结果
+python benchmark/plot-results.py <CSV 文件名>          # 用其它轮次
+```
+
+| 图 | 内容 |
+|---|---|
+| `chart-1-net-time.png` | 净算法耗时（自校准，排除启动）双对数 |
+| `chart-2-wall-time.png` | 进程墙钟（含启动与分配）双对数 |
+| `chart-3-peak-memory.png` | 峰值工作集 |
+| `chart-4-o0-vs-o2.png` | 三组实现的 O0 vs O2 分组柱状 |
+| `chart-5-relative-to-c-o2.png` | 相对「C 后端 -O2」的倍数（1.0 = 持平） |
 ## 指标口径（重要）
 
 ### 1. 耗时：进程总墙钟（`WallMs`）
