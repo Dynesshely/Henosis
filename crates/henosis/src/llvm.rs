@@ -348,7 +348,6 @@ impl<'a> Llvm<'a> {
         }
     }
 
-    /// 在函数入口块分配栈槽。循环体里的临时量不能就地 alloca，否则每轮都涨栈。
     /// 下标表达式统一提升成 i64（列表下标是有符号 64 位）。
     fn emit_index_expr(&mut self, node: &Node) -> Result<String, String> {
         let (value, ty) = self.emit_expr(node)?;
@@ -388,10 +387,62 @@ impl<'a> Llvm<'a> {
         element_ptr
     }
 
+    /// 在函数入口块分配栈槽。循环体 / 分支体里的临时量必须走这里，
+    /// 否则每执行到那一行就再要一块栈（--opt=0 下会 0xC00000FD）。
     fn entry_alloca(&mut self, ty: &str) -> String {
         let name = self.fresh();
-        self.entry_allocas.push(format!("{name} = alloca {ty}"));
+        self.entry_alloca_named(&name, ty);
         name
+    }
+
+    /// 用**指定槽名**在入口块分配：具名局部量（%x.slot）也会被放进入口块，
+    /// 好让 IR 里所有 alloca 都只出现在 `entry:`（见 crate 里 "alloca 只在入口块" 的断言）。
+    fn entry_alloca_named(&mut self, slot: &str, ty: &str) {
+        self.entry_allocas.push(format!("{slot} = alloca {ty}"));
+    }
+
+    /// 入口块里给具名局部变量开一个槽：槽名按 slot_name 唯一化，和就地 alloca 时一致。
+    fn entry_slot(&mut self, base: &str, ty: &str) -> String {
+        let slot = self.slot_name(base);
+        self.entry_alloca_named(&slot, ty);
+        slot
+    }
+
+    /// 同上，但用自定义后缀（.chunk.counter / .i.slot / .result ...）。
+    fn entry_slot_tagged(&mut self, base: &str, tag: &str, ty: &str) -> String {
+        let slot = self.slot_name_tagged(base, tag);
+        self.entry_alloca_named(&slot, ty);
+        slot
+    }
+
+    /// 把栈上临时缓冲里的文本拷进运行时的轮转池，返回池里的稳定指针。
+    ///
+    /// 入口块的临时缓冲是**整个函数共用一块**：toIso() / t.zone / Time.parse 的
+    /// 错误文本都在同一块里，如果直接把 %buffer 当结果返回，函数里两次取值会互相覆盖
+    /// （C 后端的 hi_time_format 用 static pool[8] 逐次轮转，就是为避开这一点）。
+    /// 这里用同一个 hi_fmt 池（128 槽）拷一份，语义与 C 后端一致。
+    fn copy_to_format_pool(&mut self, text: &str) -> String {
+        let slot = self.fresh();
+        self.line(format!("{slot} = call i8* @hi_fmt_begin()"));
+        self.line(format!("call void @hi_fmt_str(i8* {slot}, i8* {text})"));
+        slot
+    }
+
+    /// 把入口 alloca 文本插到 `entry:` 之后（值打印器直接拼 define，走这里）。
+    fn insert_entry_allocas(def: String, entry: &str) -> String {
+        if entry.is_empty() {
+            return def;
+        }
+        let label = "  entry:\n";
+        let Some(at) = def.find(label) else {
+            return def;
+        };
+        let split = at + label.len();
+        let mut out = String::with_capacity(def.len() + entry.len());
+        out.push_str(&def[..split]);
+        out.push_str(entry);
+        out.push_str(&def[split..]);
+        out
     }
 
     /// 取出当前函数累积的入口 alloca 文本（插在 `entry:` 之后）。
@@ -1012,11 +1063,12 @@ impl<'a> Llvm<'a> {
         }
         self.line("ret i32 0".to_string());
         let mut body = std::mem::replace(&mut self.buf, body);
-        // 顶层变量：从入口函数的栈槽提升成模块级 internal global
-        body = self.hoist_globals(body);
+        // 顶层变量的栈槽现在由 entry_alloca 排进入口块，而引用它的 load/store 在 body 里：
+        // 两段都要过一遍全局提升（否则 @main 里会留下一个指向已删栈槽的引用）。
+        let entry = self.take_entry_allocas();
+        let (entry, mut body) = self.hoist_globals(entry, body);
         // 用户 main 里显式 return 的值：截断成 i32 作进程退出码
         body = self.rewrite_returns(body);
-        let entry = self.take_entry_allocas();
         let mut out = String::new();
         out.push_str("define i32 @main() {\n");
         out.push_str("entry:\n");
@@ -1032,7 +1084,7 @@ impl<'a> Llvm<'a> {
     ///
     /// 顶层 var primes = ... 原本只是 @main 里的一个 alloca；函数体里也要能引用它，
     /// 所以改成模块级全局，并把入口函数里对它的 load/store 换成全局符号。
-    fn hoist_globals(&mut self, body: String) -> String {
+    fn hoist_globals(&mut self, entry: String, body: String) -> (String, String) {
         // 只提升**声明出来的**顶层名字（`let` / `var` 的 Decl）。
         //
         // 早前直接用 exported（= 函数体里引用过的所有名字），于是循环绑定 `for i, x in xs`
@@ -1046,12 +1098,32 @@ impl<'a> Llvm<'a> {
             .cloned()
             .collect();
         names.sort();
+        let (mut entry, mut hoisted) = Self::strip_top_level_allocas(entry, &names);
+        let (body, more) = Self::strip_top_level_allocas(body, &names);
+        hoisted.extend(more);
+        let mut body = body;
+        for (name, slot, ty) in hoisted {
+            let symbol = format!("@g_{name}.slot");
+            entry = replace_symbol(&entry, &slot, &symbol);
+            body = replace_symbol(&body, &slot, &symbol);
+            self.global_defs.push((symbol.clone(), ty));
+            self.globals.insert(name.clone(), symbol);
+            self.capture_global_reg(&name);
+        }
+        (entry, body)
+    }
+
+    /// 从一段 IR 文本里摘掉顶层变量的栈槽 alloca，返回 (剩下的文本, [(名字, 槽, 类型)])。
+    fn strip_top_level_allocas(
+        text: String,
+        names: &[String],
+    ) -> (String, Vec<(String, String, String)>) {
         let mut out = String::new();
         let mut hoisted: Vec<(String, String, String)> = Vec::new();
-        for line in body.lines() {
+        for line in text.lines() {
             let trimmed = line.trim();
             let mut keep = true;
-            for name in &names {
+            for name in names {
                 let prefix = format!("%{name}.slot");
                 if !trimmed.starts_with(&prefix) {
                     continue;
@@ -1070,14 +1142,7 @@ impl<'a> Llvm<'a> {
                 out.push('\n');
             }
         }
-        for (name, slot, ty) in hoisted {
-            let symbol = format!("@g_{name}.slot");
-            out = replace_symbol(&out, &slot, &symbol);
-            self.global_defs.push((symbol.clone(), ty));
-            self.globals.insert(name.clone(), symbol);
-            self.capture_global_reg(&name);
-        }
-        out
+        (out, hoisted)
     }
 
     /// 用户写的 main（无参）。重载表取第一条声明，与解释器的 run_entry_main 一致。
@@ -1638,14 +1703,11 @@ impl<'a> Llvm<'a> {
                 }
                 let len = self.fresh();
                 self.line(format!("{len} = call i64 @strlen(i8* {arg})"));
-                let millis = self.fresh();
-                self.line(format!("{millis} = alloca i64"));
+                let millis = self.entry_alloca("i64");
                 self.line(format!("store i64 0, i64* {millis}"));
-                let offset = self.fresh();
-                self.line(format!("{offset} = alloca i64"));
+                let offset = self.entry_alloca("i64");
                 self.line(format!("store i64 0, i64* {offset}"));
-                let err_buf = self.fresh();
-                self.line(format!("{err_buf} = alloca [256 x i8]"));
+                let err_buf = self.entry_alloca("[256 x i8]");
                 let err_ptr = self.fresh();
                 self.line(format!(
                     "{err_ptr} = getelementptr inbounds [256 x i8], [256 x i8]* {err_buf}, i64 0, i64 0"
@@ -1655,6 +1717,9 @@ impl<'a> Llvm<'a> {
                 self.line(format!(
                     "{flag} = call i32 @rt_time_parse(i8* {arg}, i64 {len}, i64* {millis}, i64* {offset}, i8* {err_ptr}, i64 256)"
                 ));
+                // 错误文本要先拷贝进轮转池：err_ptr 是整个函数共用的一块栈缓冲，
+                // 同一个函数里第二次 parse 会把它覆盖掉（Err 载荷的生命周期跨语句）。
+                let err_text = self.copy_to_format_pool(&err_ptr);
                 let loaded_millis = self.fresh();
                 self.line(format!("{loaded_millis} = load i64, i64* {millis}"));
                 let loaded_offset = self.fresh();
@@ -1674,7 +1739,7 @@ impl<'a> Llvm<'a> {
                 ));
                 let complete = self.fresh();
                 self.line(format!(
-                    "{complete} = insertvalue %hi_dt_result {with_value}, i8* {err_ptr}, 2"
+                    "{complete} = insertvalue %hi_dt_result {with_value}, i8* {err_text}, 2"
                 ));
                 Ok(Some((complete, "%hi_dt_result".to_string())))
             }
@@ -1690,11 +1755,9 @@ impl<'a> Llvm<'a> {
                     }
                     None => "0".to_string(),
                 };
-                let millis = self.fresh();
-                self.line(format!("{millis} = alloca i64"));
+                let millis = self.entry_alloca("i64");
                 self.line(format!("store i64 0, i64* {millis}"));
-                let offset = self.fresh();
-                self.line(format!("{offset} = alloca i64"));
+                let offset = self.entry_alloca("i64");
                 self.line(format!("store i64 {offset_value}, i64* {offset}"));
                 let flag = self.fresh();
                 self.line(format!(
@@ -1800,6 +1863,7 @@ impl<'a> Llvm<'a> {
                 self.line(format!(
                     "{flag} = call i32 @rt_time_parse_duration(i8* {arg}, i64 {len}, i64* {millis}, i8* {err_ptr}, i64 256)"
                 ));
+                let err_text = self.copy_to_format_pool(&err_ptr);
                 let loaded = self.fresh();
                 self.line(format!("{loaded} = load i64, i64* {millis}"));
                 let failed = self.fresh();
@@ -1811,7 +1875,7 @@ impl<'a> Llvm<'a> {
                 let b = self.fresh();
                 self.line(format!("{b} = insertvalue %hi_result {a}, i64 {loaded}, 1"));
                 let c = self.fresh();
-                self.line(format!("{c} = insertvalue %hi_result {b}, i8* {err_ptr}, 2"));
+                self.line(format!("{c} = insertvalue %hi_result {b}, i8* {err_text}, 2"));
                 Ok(Some((c, "%hi_result".to_string())))
             }
             "Log.enabled" => {
@@ -1852,8 +1916,7 @@ impl<'a> Llvm<'a> {
                     );
                 }
                 let (entries, _) = self.emit_expr(expr)?;
-                let holder = self.fresh();
-                self.line(format!("{holder} = alloca %hi_entries"));
+                let holder = self.entry_alloca("%hi_entries");
                 self.line(format!("store %hi_entries {entries}, %hi_entries* {holder}"));
                 let len_ptr = self.fresh();
                 self.line(format!(
@@ -1923,8 +1986,7 @@ impl<'a> Llvm<'a> {
                     }
                     None => "0".to_string(),
                 };
-                let out = self.fresh();
-                self.line(format!("{out} = alloca i64"));
+                let out = self.entry_alloca("i64");
                 self.line(format!("store i64 0, i64* {out}"));
                 let flag = self.fresh();
                 self.line(format!(
@@ -1943,14 +2005,11 @@ impl<'a> Llvm<'a> {
                 if arg_ty != "i8*" {
                     return Err("LLVM 后端 Integer.parse 需要字符串实参".into());
                 }
-                let flag = self.fresh();
-                self.line(format!("{flag} = alloca i32"));
+                let flag = self.entry_alloca("i32");
                 self.line(format!("store i32 0, i32* {flag}"));
-                let value = self.fresh();
-                self.line(format!("{value} = alloca i64"));
+                let value = self.entry_alloca("i64");
                 self.line(format!("store i64 0, i64* {value}"));
-                let error = self.fresh();
-                self.line(format!("{error} = alloca i8*"));
+                let error = self.entry_alloca("i8*");
                 self.line(format!("store i8* null, i8** {error}"));
                 self.line(format!(
                     "call void @hi_parse_int_result_ptr(i8* {arg}, i32* {flag}, i64* {value}, i8** {error})"
@@ -1983,11 +2042,9 @@ impl<'a> Llvm<'a> {
                 if arg_ty != "i8*" {
                     return Err("LLVM 后端 Integer.tryParse 需要字符串实参".into());
                 }
-                let has = self.fresh();
-                self.line(format!("{has} = alloca i32"));
+                let has = self.entry_alloca("i32");
                 self.line(format!("store i32 0, i32* {has}"));
-                let value = self.fresh();
-                self.line(format!("{value} = alloca i64"));
+                let value = self.entry_alloca("i64");
                 self.line(format!("store i64 0, i64* {value}"));
                 self.line(format!(
                     "call void @hi_parse_int_opt_ptr(i8* {arg}, i32* {has}, i64* {value})"
@@ -2149,8 +2206,7 @@ impl<'a> Llvm<'a> {
                 };
                 let arg = self.emit_numeric_arg(expr, "double")?;
                 let (flag, _value, error) = self.alloc_three();
-                let value = self.fresh();
-                self.line(format!("{value} = alloca double"));
+                let value = self.entry_alloca("double");
                 self.line(format!("store double 0.0, double* {value}"));
                 self.line(format!(
                     "call void @hi_math_sqrt_ptr(double {arg}, i32* {flag}, double* {value}, i8** {error})"
@@ -2267,8 +2323,7 @@ impl<'a> Llvm<'a> {
                     return Err("Math.primes 需要整数".into());
                 };
                 let arg = self.emit_numeric_arg(expr, "i64")?;
-                let len = self.fresh();
-                self.line(format!("{len} = alloca i64"));
+                let len = self.entry_alloca("i64");
                 self.line(format!("store i64 0, i64* {len}"));
                 let items = self.fresh();
                 self.line(format!(
@@ -2370,17 +2425,13 @@ impl<'a> Llvm<'a> {
                 if path_ty != "i8*" {
                     return Err("LLVM 后端 Fs.list 需要字符串实参".into());
                 }
-                let flag = self.fresh();
-                self.line(format!("{flag} = alloca i32"));
+                let flag = self.entry_alloca("i32");
                 self.line(format!("store i32 0, i32* {flag}"));
-                let len = self.fresh();
-                self.line(format!("{len} = alloca i64"));
+                let len = self.entry_alloca("i64");
                 self.line(format!("store i64 0, i64* {len}"));
-                let items = self.fresh();
-                self.line(format!("{items} = alloca i8**"));
+                let items = self.entry_alloca("i8**");
                 self.line(format!("store i8** null, i8*** {items}"));
-                let error = self.fresh();
-                self.line(format!("{error} = alloca i8*"));
+                let error = self.entry_alloca("i8*");
                 self.line(format!("store i8* null, i8** {error}"));
                 self.line(format!(
                     "call void @hi_fs_list_ptr(i8* {path}, i32* {flag}, i64* {len}, i8*** {items}, i8** {error})"
@@ -2444,11 +2495,9 @@ impl<'a> Llvm<'a> {
                 if name_ty != "i8*" {
                     return Err("LLVM 后端 Process.get 需要字符串实参".into());
                 }
-                let has = self.fresh();
-                self.line(format!("{has} = alloca i32"));
+                let has = self.entry_alloca("i32");
                 self.line(format!("store i32 0, i32* {has}"));
-                let value = self.fresh();
-                self.line(format!("{value} = alloca i8*"));
+                let value = self.entry_alloca("i8*");
                 self.line(format!("store i8* null, i8** {value}"));
                 self.line(format!(
                     "call void @hi_env_get_ptr(i8* {name}, i32* {has}, i8** {value})"
@@ -2629,8 +2678,7 @@ impl<'a> Llvm<'a> {
 
     /// 从 `%hi_datetime` 值里取 (millis, offset)。
     fn datetime_parts(&mut self, value: &str) -> (String, String) {
-        let holder = self.fresh();
-        self.line(format!("{holder} = alloca %hi_datetime"));
+        let holder = self.entry_alloca("%hi_datetime");
         self.line(format!("store %hi_datetime {value}, %hi_datetime* {holder}"));
         let millis_ptr = self.fresh();
         self.line(format!(
@@ -2662,8 +2710,7 @@ impl<'a> Llvm<'a> {
     }
 
     fn duration_millis(&mut self, value: &str) -> String {
-        let holder = self.fresh();
-        self.line(format!("{holder} = alloca %hi_duration"));
+        let holder = self.entry_alloca("%hi_duration");
         self.line(format!("store %hi_duration {value}, %hi_duration* {holder}"));
         let ptr = self.fresh();
         self.line(format!(
@@ -2739,8 +2786,7 @@ impl<'a> Llvm<'a> {
                     }
                     None => crate::time::FORMAT_ISO.to_string(),
                 };
-                let buffer = self.fresh();
-                self.line(format!("{buffer} = alloca [64 x i8]"));
+                let buffer = self.entry_alloca("[64 x i8]");
                 let pointer = self.fresh();
                 self.line(format!(
                     "{pointer} = getelementptr inbounds [64 x i8], [64 x i8]* {buffer}, i64 0, i64 0"
@@ -2750,15 +2796,15 @@ impl<'a> Llvm<'a> {
                     "{written} = call i64 @rt_time_format(i64 {millis}, i64 {offset}, i32 {kind}, i8* {pointer}, i64 64)"
                 ));
                 let _ = written;
-                Ok((pointer, "i8*".to_string()))
+                let text = self.copy_to_format_pool(&pointer);
+                Ok((text, "i8*".to_string()))
             }
             "toDate" | "toTime" => {
                 let kind = match method {
                     "toDate" => crate::time::FORMAT_DATE,
                     _ => crate::time::FORMAT_TIME,
                 };
-                let buffer = self.fresh();
-                self.line(format!("{buffer} = alloca [64 x i8]"));
+                let buffer = self.entry_alloca("[64 x i8]");
                 let pointer = self.fresh();
                 self.line(format!(
                     "{pointer} = getelementptr inbounds [64 x i8], [64 x i8]* {buffer}, i64 0, i64 0"
@@ -2768,7 +2814,8 @@ impl<'a> Llvm<'a> {
                     "{written} = call i64 @rt_time_format(i64 {millis}, i64 {offset}, i32 {kind}, i8* {pointer}, i64 64)"
                 ));
                 let _ = written;
-                Ok((pointer, "i8*".to_string()))
+                let text = self.copy_to_format_pool(&pointer);
+                Ok((text, "i8*".to_string()))
             }
             "year" => Ok((
                 self.datetime_part(&millis, &offset, crate::time::PART_YEAR),
@@ -2882,7 +2929,9 @@ impl<'a> Llvm<'a> {
                 self.line(format!(
                     "{written} = call i64 @rt_time_format_pattern(i64 {millis}, i64 {offset}, i8* {pattern}, i64 {len}, i8* {pointer}, i64 256)"
                 ));
-                Ok((pointer, "i8*".to_string()))
+                let _ = written;
+                let text = self.copy_to_format_pool(&pointer);
+                Ok((text, "i8*".to_string()))
             }
             "add" => {
                 let Some(arg) = param(0) else {
@@ -2893,8 +2942,7 @@ impl<'a> Llvm<'a> {
                     return Err("DateTime.add 需要 Duration".into());
                 }
                 let delta = self.duration_millis(&delta_value);
-                let out = self.fresh();
-                self.line(format!("{out} = alloca i64"));
+                let out = self.entry_alloca("i64");
                 self.line(format!("store i64 0, i64* {out}"));
                 let flag = self.fresh();
                 self.line(format!(
@@ -2913,8 +2961,7 @@ impl<'a> Llvm<'a> {
                     return Err("DateTime.until 需要 DateTime".into());
                 }
                 let (other_millis, _other_offset) = self.datetime_parts(&other_value);
-                let out = self.fresh();
-                self.line(format!("{out} = alloca i64"));
+                let out = self.entry_alloca("i64");
                 self.line(format!("store i64 0, i64* {out}"));
                 let flag = self.fresh();
                 self.line(format!(
@@ -3012,14 +3059,11 @@ impl<'a> Llvm<'a> {
 
     /// 为带出参的运行时调用分配 flag/value/error 三个槽。
     fn alloc_three(&mut self) -> (String, String, String) {
-        let flag = self.fresh();
-        self.line(format!("{flag} = alloca i32"));
+        let flag = self.entry_alloca("i32");
         self.line(format!("store i32 0, i32* {flag}"));
-        let value = self.fresh();
-        self.line(format!("{value} = alloca i64"));
+        let value = self.entry_alloca("i64");
         self.line(format!("store i64 0, i64* {value}"));
-        let error = self.fresh();
-        self.line(format!("{error} = alloca i8*"));
+        let error = self.entry_alloca("i8*");
         self.line(format!("store i8* null, i8** {error}"));
         (flag, value, error)
     }
@@ -3153,8 +3197,7 @@ impl<'a> Llvm<'a> {
     /// 在栈上分配 [n x i8*] 并逐项存储，返回数组起始指针。
     fn stack_str_array(&mut self, values: &[String]) -> String {
         let count = values.len();
-        let array = self.fresh();
-        self.line(format!("{array} = alloca [{count} x i8*]"));
+        let array = self.entry_alloca(&format!("[{count} x i8*]"));
         for (index, value) in values.iter().enumerate() {
             let pointer = self.fresh();
             self.line(format!(
@@ -4664,10 +4707,14 @@ impl<'a> Llvm<'a> {
         self.indent = 1;
         self.line(format!("define void @{name}(%hi_val* {slot}) {{"));
         self.line("entry:".to_string());
+        // 打印器本身也是一个函数：它内部的临时槽同样必须落在入口块。
+        let saved_entry = std::mem::take(&mut self.entry_allocas);
         self.print_slot_inner(ty, &slot)?;
+        let entry = self.take_entry_allocas();
+        self.entry_allocas = saved_entry;
         self.line("ret void".to_string());
         self.line("}".to_string());
-        let def = std::mem::replace(&mut self.buf, saved);
+        let def = Self::insert_entry_allocas(std::mem::replace(&mut self.buf, saved), &entry);
         self.indent = saved_indent;
         self.val_printer_defs.push(def);
         self.val_printers.insert(ty.to_string(), name.clone());
@@ -5685,8 +5732,7 @@ impl<'a> Llvm<'a> {
             if ty != "%hi_result" {
                 return Err("? 只支持 Result".to_string());
             }
-            let holder = self.slot_name_tagged(&name, "result");
-            self.line(format!("{holder} = alloca %hi_result"));
+            let holder = self.entry_slot_tagged(&name, "result", "%hi_result");
             self.line(format!("store %hi_result {value}, %hi_result* {holder}"));
             let flag_ptr = self.fresh();
             self.line(format!(
@@ -5710,8 +5756,7 @@ impl<'a> Llvm<'a> {
             ));
             let extracted = self.fresh();
             self.line(format!("{extracted} = load i64, i64* {value_ptr}"));
-            let slot = self.slot_name(&name);
-            self.line(format!("{slot} = alloca i64"));
+            let slot = self.entry_slot(&name, "i64");
             self.line(format!("store i64 {extracted}, i64* {slot}"));
             self.forget_name(&name);
             self.slots.insert(name.clone(), slot);
@@ -5733,8 +5778,7 @@ impl<'a> Llvm<'a> {
         let class_name = ty.trim_start_matches("%hi_cls_").to_string();
         if self.classes.contains_key(&class_name) {
             let record = format!("%hi_cls_{class_name}");
-            let slot = self.slot_name(&name);
-            self.line(format!("{slot} = alloca {record}"));
+            let slot = self.entry_slot(&name, &record);
             self.line(format!("store {record} {value}, {record}* {slot}"));
             self.slots.insert(name.clone(), slot);
             self.class_vars.insert(name.clone(), class_name);
@@ -5747,8 +5791,7 @@ impl<'a> Llvm<'a> {
                 .ok_or_else(|| {
                     format!("LLVM 后端无法确定 {name} 的 MapEntry 值类型（List<MapEntry<K, V>>）")
                 })?;
-            let slot = self.slot_name(&name);
-            self.line(format!("{slot} = alloca %hi_entries"));
+            let slot = self.entry_slot(&name, "%hi_entries");
             self.line(format!("store %hi_entries {value}, %hi_entries* {slot}"));
             self.slots.insert(name.clone(), slot);
             self.entry_lists.insert(name.clone());
@@ -5775,8 +5818,7 @@ impl<'a> Llvm<'a> {
                         "LLVM 后端无法确定 {name} 的元素记录类型（记录列表需要列表字面量初始化）"
                     )
                 })?;
-            let slot = self.slot_name(&name);
-            self.line(format!("{slot} = alloca %hi_rlist"));
+            let slot = self.entry_slot(&name, "%hi_rlist");
             self.line(format!("store %hi_rlist {value}, %hi_rlist* {slot}"));
             self.slots.insert(name.clone(), slot);
             self.record_lists.insert(name, record);
@@ -5789,8 +5831,7 @@ impl<'a> Llvm<'a> {
         {
             // 记录列表元素（users[0]）是记录指针，落成一个记录值
             if self.records.contains_key(&record) {
-                let slot = self.slot_name(&name);
-                self.line(format!("{slot} = alloca %{record}"));
+                let slot = self.entry_slot(&name, &format!("%{record}"));
                 let loaded = self.fresh();
                 self.line(format!("{loaded} = load %{record}, %{record}* {value}"));
                 self.line(format!("store %{record} {loaded}, %{record}* {slot}"));
@@ -5800,8 +5841,7 @@ impl<'a> Llvm<'a> {
             }
         }
         if ty == "%hi_cell*" {
-            let slot = self.slot_name(&name);
-            self.line(format!("{slot} = alloca %hi_cell*"));
+            let slot = self.entry_slot(&name, "%hi_cell*");
             self.line(format!("store %hi_cell* {value}, %hi_cell** {slot}"));
             self.slots.insert(name.clone(), slot);
             self.cells.insert(name);
@@ -5817,8 +5857,7 @@ impl<'a> Llvm<'a> {
                          或用类型可推断的字面量 / m.entries() 初始化"
                     )
                 })?;
-            let slot = self.slot_name(&name);
-            self.line(format!("{slot} = alloca %hi_map"));
+            let slot = self.entry_slot(&name, "%hi_map");
             self.line(format!("store %hi_map {value}, %hi_map* {slot}"));
             self.slots.insert(name.clone(), slot);
             self.maps.insert(name.clone());
@@ -5826,8 +5865,7 @@ impl<'a> Llvm<'a> {
             return Ok(());
         }
         if ty == "%hi_slist" {
-            let slot = self.slot_name(&name);
-            self.line(format!("{slot} = alloca %hi_slist"));
+            let slot = self.entry_slot(&name, "%hi_slist");
             self.line(format!("store %hi_slist {value}, %hi_slist* {slot}"));
             self.slots.insert(name.clone(), slot);
             self.str_lists.insert(name);
@@ -5844,16 +5882,14 @@ impl<'a> Llvm<'a> {
                         "LLVM 后端无法确定 {name} 的元素类型（%hi_vlist 只承载 Number / Boolean，需要 List<Number> / List<Boolean> 标注）"
                     )
                 })?;
-            let slot = self.slot_name(&name);
-            self.line(format!("{slot} = alloca %hi_vlist"));
+            let slot = self.entry_slot(&name, "%hi_vlist");
             self.line(format!("store %hi_vlist {value}, %hi_vlist* {slot}"));
             self.slots.insert(name.clone(), slot);
             self.vlists.insert(name, element);
             return Ok(());
         }
         if ty == "%hi_ilist" {
-            let slot = self.slot_name(&name);
-            self.line(format!("{slot} = alloca %hi_ilist"));
+            let slot = self.entry_slot(&name, "%hi_ilist");
             self.line(format!("store %hi_ilist {value}, %hi_ilist* {slot}"));
             self.slots.insert(name.clone(), slot);
             self.lists.insert(name);
@@ -5861,8 +5897,7 @@ impl<'a> Llvm<'a> {
         }
         let bare_record = ty.trim_start_matches('%').to_string();
         if self.records.contains_key(&bare_record) {
-            let slot = self.slot_name(&name);
-            self.line(format!("{slot} = alloca %{bare_record}"));
+            let slot = self.entry_slot(&name, &format!("%{bare_record}"));
             self.line(format!(
                 "store %{bare_record} {value}, %{bare_record}* {slot}"
             ));
@@ -5874,8 +5909,7 @@ impl<'a> Llvm<'a> {
             ty.as_str(),
             "%hi_regex_result" | "%hi_json_result" | "%hi_regex*" | "%hi_json*"
         ) {
-            let slot = self.slot_name(&name);
-            self.line(format!("{slot} = alloca {ty}"));
+            let slot = self.entry_slot(&name, &ty);
             self.line(format!("store {ty} {value}, {ty}* {slot}"));
             self.slots.insert(name.clone(), slot);
             match ty.as_str() {
@@ -5887,8 +5921,7 @@ impl<'a> Llvm<'a> {
             return Ok(());
         }
         if ty == "%hi_datetime" || ty == "%hi_duration" || ty == "%hi_dt_result" {
-            let slot = self.slot_name(&name);
-            self.line(format!("{slot} = alloca {ty}"));
+            let slot = self.entry_slot(&name, &ty);
             self.line(format!("store {ty} {value}, {ty}* {slot}"));
             self.slots.insert(name.clone(), slot);
             match ty.as_str() {
@@ -5898,8 +5931,7 @@ impl<'a> Llvm<'a> {
             };
             return Ok(());
         }
-        let slot = self.slot_name(&name);
-        self.line(format!("{slot} = alloca {ty}"));
+        let slot = self.entry_slot(&name, &ty);
         self.line(format!("store {ty} {value}, {ty}* {slot}"));
         self.slots.insert(name.clone(), slot);
         if ty == "i8*" {
@@ -6179,7 +6211,7 @@ impl<'a> Llvm<'a> {
                     // 容器解构：绑定容器本身（可 .length），不是独立 Map / List
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
-                    self.line(format!("{slot} = alloca %hi_json*"));
+                    self.entry_alloca_named(&slot, "%hi_json*");
                     let loaded = self.fresh();
                     self.line(format!("{loaded} = load %hi_json*, %hi_json** {subject_slot}"));
                     self.line(format!("store %hi_json* {loaded}, %hi_json** {slot}"));
@@ -6188,7 +6220,7 @@ impl<'a> Llvm<'a> {
                 } else if kind == "JsonBool" {
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
-                    self.line(format!("{slot} = alloca i32"));
+                    self.entry_alloca_named(&slot, "i32");
                     let loaded = self.fresh();
                     self.line(format!("{loaded} = load %hi_json*, %hi_json** {subject_slot}"));
                     self.used_native = true;
@@ -6201,7 +6233,7 @@ impl<'a> Llvm<'a> {
                 } else if kind == "JsonNumber" {
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
-                    self.line(format!("{slot} = alloca double"));
+                    self.entry_alloca_named(&slot, "double");
                     let loaded = self.fresh();
                     self.line(format!("{loaded} = load %hi_json*, %hi_json** {subject_slot}"));
                     self.used_native = true;
@@ -6215,7 +6247,7 @@ impl<'a> Llvm<'a> {
                 } else if kind == "JsonString" {
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
-                    self.line(format!("{slot} = alloca i8*"));
+                    self.entry_alloca_named(&slot, "i8*");
                     let loaded = self.fresh();
                     self.line(format!("{loaded} = load %hi_json*, %hi_json** {subject_slot}"));
                     self.used_native = true;
@@ -6231,7 +6263,7 @@ impl<'a> Llvm<'a> {
                     let record = record_payload.clone().unwrap();
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
-                    self.line(format!("{slot} = alloca %{record}"));
+                    self.entry_alloca_named(&slot, &format!("%{record}"));
                     let obj_pointer = self.fresh();
                     self.line(format!(
                         "{obj_pointer} = getelementptr {ty}, {ty}* {subject_slot}, i32 0, i32 3"
@@ -6249,7 +6281,7 @@ impl<'a> Llvm<'a> {
                     // Err(JsonError)：obj 槽指向 hi_json_error
                     let slot = format!("%{variable}.err.{}", self.counter);
                     self.counter += 1;
-                    self.line(format!("{slot} = alloca %hi_json_error"));
+                    self.entry_alloca_named(&slot, "%hi_json_error");
                     let obj_pointer = self.fresh();
                     self.line(format!(
                         "{obj_pointer} = getelementptr {ty}, {ty}* {subject_slot}, i32 0, i32 3"
@@ -6268,7 +6300,7 @@ impl<'a> Llvm<'a> {
                 } else if kind == "Ok" && ty == "%hi_json_str_result" {
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
-                    self.line(format!("{slot} = alloca i8*"));
+                    self.entry_alloca_named(&slot, "i8*");
                     let pointer = self.fresh();
                     self.line(format!(
                         "{pointer} = getelementptr {ty}, {ty}* {subject_slot}, i32 0, i32 1"
@@ -6283,7 +6315,7 @@ impl<'a> Llvm<'a> {
                 {
                     let slot = format!("%{variable}.err.{}", self.counter);
                     self.counter += 1;
-                    self.line(format!("{slot} = alloca %hi_json_error"));
+                    self.entry_alloca_named(&slot, "%hi_json_error");
                     let message = self.fresh();
                     self.line(format!("{message} = load i8*, i8** {pointer}"));
                     let path_ptr = self.fresh();
@@ -6326,7 +6358,7 @@ impl<'a> Llvm<'a> {
                 } else if kind == "Ok" && ty == "%hi_fresult" {
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
-                    self.line(format!("{slot} = alloca double"));
+                    self.entry_alloca_named(&slot, "double");
                     let loaded = self.fresh();
                     self.line(format!("{loaded} = load double, double* {pointer}"));
                     self.line(format!("store double {loaded}, double* {slot}"));
@@ -6335,7 +6367,7 @@ impl<'a> Llvm<'a> {
                 } else if kind == "Ok" && ty == "%hi_str_result" {
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
-                    self.line(format!("{slot} = alloca i8*"));
+                    self.entry_alloca_named(&slot, "i8*");
                     let loaded = self.fresh();
                     self.line(format!("{loaded} = load i8*, i8** {pointer}"));
                     self.line(format!("store i8* {loaded}, i8** {slot}"));
@@ -6344,7 +6376,7 @@ impl<'a> Llvm<'a> {
                 } else if kind == "Ok" && ty == "%hi_slist_result" {
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
-                    self.line(format!("{slot} = alloca %hi_slist"));
+                    self.entry_alloca_named(&slot, "%hi_slist");
                     let loaded = self.fresh();
                     self.line(format!("{loaded} = load %hi_slist, %hi_slist* {pointer}"));
                     self.line(format!("store %hi_slist {loaded}, %hi_slist* {slot}"));
@@ -6353,7 +6385,7 @@ impl<'a> Llvm<'a> {
                 } else if kind == "Ok" && ty == "%hi_regex_result" {
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
-                    self.line(format!("{slot} = alloca %hi_regex*"));
+                    self.entry_alloca_named(&slot, "%hi_regex*");
                     let loaded = self.fresh();
                     self.line(format!("{loaded} = load %hi_regex*, %hi_regex** {pointer}"));
                     self.line(format!("store %hi_regex* {loaded}, %hi_regex** {slot}"));
@@ -6362,7 +6394,7 @@ impl<'a> Llvm<'a> {
                 } else if kind == "Ok" && ty == "%hi_json_result" {
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
-                    self.line(format!("{slot} = alloca %hi_json*"));
+                    self.entry_alloca_named(&slot, "%hi_json*");
                     let loaded = self.fresh();
                     self.line(format!("{loaded} = load %hi_json*, %hi_json** {pointer}"));
                     self.line(format!("store %hi_json* {loaded}, %hi_json** {slot}"));
@@ -6371,7 +6403,7 @@ impl<'a> Llvm<'a> {
                 } else if kind == "Ok" && ty == "%hi_dt_result" {
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
-                    self.line(format!("{slot} = alloca %hi_datetime"));
+                    self.entry_alloca_named(&slot, "%hi_datetime");
                     let loaded = self.fresh();
                     self.line(format!("{loaded} = load %hi_datetime, %hi_datetime* {pointer}"));
                     self.line(format!("store %hi_datetime {loaded}, %hi_datetime* {slot}"));
@@ -6382,7 +6414,7 @@ impl<'a> Llvm<'a> {
                     // 绑成 %hi_duration 才能继续 .to / .toMillis
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
-                    self.line(format!("{slot} = alloca %hi_duration"));
+                    self.entry_alloca_named(&slot, "%hi_duration");
                     let loaded = self.fresh();
                     self.line(format!("{loaded} = load i64, i64* {pointer}"));
                     let with_value = self.fresh();
@@ -6395,7 +6427,7 @@ impl<'a> Llvm<'a> {
                 } else if kind == "Ok" {
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
-                    self.line(format!("{slot} = alloca i64"));
+                    self.entry_alloca_named(&slot, "i64");
                     let loaded = self.fresh();
                     self.line(format!("{loaded} = load i64, i64* {pointer}"));
                     self.line(format!("store i64 {loaded}, i64* {slot}"));
@@ -6403,7 +6435,7 @@ impl<'a> Llvm<'a> {
                 } else {
                     let slot = format!("%{variable}.err.{}", self.counter);
                     self.counter += 1;
-                    self.line(format!("{slot} = alloca i8*"));
+                    self.entry_alloca_named(&slot, "i8*");
                     let loaded = self.fresh();
                     self.line(format!("{loaded} = load i8*, i8** {pointer}"));
                     self.line(format!("store i8* {loaded}, i8** {slot}"));
@@ -6616,8 +6648,7 @@ impl<'a> Llvm<'a> {
             } else {
                 size_value
             };
-            let holder = self.fresh();
-            self.line(format!("{holder} = alloca %hi_ilist"));
+            let holder = self.entry_alloca("%hi_ilist");
             self.line(format!("store %hi_ilist {source_value}, %hi_ilist* {holder}"));
             let len_ptr = self.fresh();
             self.line(format!(
@@ -6632,8 +6663,7 @@ impl<'a> Llvm<'a> {
             let items = self.fresh();
             self.line(format!("{items} = load i64*, i64** {items_ptr}"));
 
-            let counter_slot = self.slot_name_tagged(&name, "chunk.counter");
-            self.line(format!("{counter_slot} = alloca i64"));
+            let counter_slot = self.entry_slot_tagged(&name, "chunk.counter", "i64");
             self.line(format!("store i64 0, i64* {counter_slot}"));
             let head = self.fresh_label("chunk_head");
             let body_label = self.fresh_label("chunk_body");
@@ -6660,8 +6690,7 @@ impl<'a> Llvm<'a> {
             self.line(format!(
                 "{slice_ptr} = getelementptr i64, i64* {items}, i64 {i_value}"
             ));
-            let block_slot = self.slot_name_tagged(&name, "chunk.block");
-            self.line(format!("{block_slot} = alloca %hi_ilist"));
+            let block_slot = self.entry_slot_tagged(&name, "chunk.block", "%hi_ilist");
             let with_len = self.fresh();
             self.line(format!("{with_len} = insertvalue %hi_ilist undef, i64 {take}, 0"));
             let complete = self.fresh();
@@ -6719,8 +6748,7 @@ impl<'a> Llvm<'a> {
             if bindings.is_empty() {
                 return Err("for 绑定为空".to_string());
             }
-            let holder = self.fresh();
-            self.line(format!("{holder} = alloca %hi_entries"));
+            let holder = self.entry_alloca("%hi_entries");
             self.line(format!("store %hi_entries {entries}, %hi_entries* {holder}"));
             let len_ptr = self.fresh();
             self.line(format!(
@@ -6741,8 +6769,7 @@ impl<'a> Llvm<'a> {
             let values = self.fresh();
             self.line(format!("{values} = load %hi_val*, %hi_val** {values_ptr}"));
 
-            let index_slot = self.fresh();
-            self.line(format!("{index_slot} = alloca i64"));
+            let index_slot = self.entry_alloca("i64");
             self.line(format!("store i64 0, i64* {index_slot}"));
             let head = self.fresh_label("entries");
             let body_label = self.fresh_label("entry");
@@ -6760,8 +6787,7 @@ impl<'a> Llvm<'a> {
             let entry = bindings.last().cloned().unwrap_or_default();
             if bindings.len() >= 2 {
                 // 槽名必须唯一：同一个函数里可以有多个 for 绑定同名变量
-                let i_slot = self.fresh();
-                self.line(format!("{i_slot} = alloca i64"));
+                let i_slot = self.entry_alloca("i64");
                 self.line(format!("store i64 {index}, i64* {i_slot}"));
                 self.slots.insert(bindings[0].clone(), i_slot);
             }
@@ -6785,8 +6811,7 @@ impl<'a> Llvm<'a> {
             self.line(format!(
                 "{complete} = insertvalue %MapEntry {with_key}, %hi_val {value}, 1"
             ));
-            let entry_slot = self.fresh();
-            self.line(format!("{entry_slot} = alloca %MapEntry"));
+            let entry_slot = self.entry_alloca("%MapEntry");
             self.line(format!("store %MapEntry {complete}, %MapEntry* {entry_slot}"));
             self.slots.insert(entry.clone(), entry_slot);
             self.record_vars.insert(entry.clone(), "MapEntry".to_string());
@@ -6832,8 +6857,7 @@ impl<'a> Llvm<'a> {
             self.line(format!("store %hi_vlist {source}, %hi_vlist* {holder}"));
             let len_value = self.vlist_field(&holder, 0, "i64");
             let items = self.vlist_field(&holder, 1, "%hi_val*");
-            let index_slot = self.slot_name_tagged(&name, "v.slot");
-            self.line(format!("{index_slot} = alloca i64"));
+            let index_slot = self.entry_slot_tagged(&name, "v.slot", "i64");
             self.line(format!("store i64 0, i64* {index_slot}"));
             let head = self.fresh_label("viter");
             let body_label = self.fresh_label("veach");
@@ -6853,20 +6877,17 @@ impl<'a> Llvm<'a> {
             ));
             let (loaded, loaded_ty) = self.load_slot(&element, &element_ptr)?;
             if bindings.len() >= 2 {
-                let i_slot = self.slot_name(&bindings[0]);
-                self.line(format!("{i_slot} = alloca i64"));
+                let i_slot = self.entry_slot(&bindings[0], "i64");
                 self.line(format!("store i64 {index}, i64* {i_slot}"));
                 self.slots.insert(bindings[0].clone(), i_slot);
-                let value_slot = self.slot_name(&bindings[1]);
-                self.line(format!("{value_slot} = alloca {loaded_ty}"));
+                let value_slot = self.entry_slot(&bindings[1], &loaded_ty);
                 self.line(format!("store {loaded_ty} {loaded}, {loaded_ty}* {value_slot}"));
                 self.slots.insert(bindings[1].clone(), value_slot);
                 if loaded_ty == "double" {
                     self.float_vars.insert(bindings[1].clone());
                 }
             } else {
-                let value_slot = self.slot_name(&bindings[0]);
-                self.line(format!("{value_slot} = alloca {loaded_ty}"));
+                let value_slot = self.entry_slot(&bindings[0], &loaded_ty);
                 self.line(format!("store {loaded_ty} {loaded}, {loaded_ty}* {value_slot}"));
                 self.slots.insert(bindings[0].clone(), value_slot);
                 if loaded_ty == "double" {
@@ -6917,8 +6938,7 @@ impl<'a> Llvm<'a> {
                 let items = self.fresh();
                 self.line(format!("{items} = load i64*, i64** {items_ptr}"));
 
-                let index_slot = self.slot_name_tagged(&list_name, "i.slot");
-                self.line(format!("{index_slot} = alloca i64"));
+                let index_slot = self.entry_slot_tagged(&list_name, "i.slot", "i64");
                 self.line(format!("store i64 0, i64* {index_slot}"));
 
                 let head = self.fresh_label("iter");
@@ -6940,17 +6960,14 @@ impl<'a> Llvm<'a> {
                 self.line(format!("{element} = load i64, i64* {element_ptr}"));
 
                 if bindings.len() >= 2 {
-                    let i_slot = self.slot_name(&bindings[0]);
-                    self.line(format!("{i_slot} = alloca i64"));
+                    let i_slot = self.entry_slot(&bindings[0], "i64");
                     self.line(format!("store i64 {index}, i64* {i_slot}"));
                     self.slots.insert(bindings[0].clone(), i_slot);
-                    let x_slot = self.slot_name(&bindings[1]);
-                    self.line(format!("{x_slot} = alloca i64"));
+                    let x_slot = self.entry_slot(&bindings[1], "i64");
                     self.line(format!("store i64 {element}, i64* {x_slot}"));
                     self.slots.insert(bindings[1].clone(), x_slot);
                 } else {
-                    let x_slot = self.slot_name(&bindings[0]);
-                    self.line(format!("{x_slot} = alloca i64"));
+                    let x_slot = self.entry_slot(&bindings[0], "i64");
                     self.line(format!("store i64 {element}, i64* {x_slot}"));
                     self.slots.insert(bindings[0].clone(), x_slot);
                 }
@@ -6982,8 +6999,7 @@ impl<'a> Llvm<'a> {
         let (to, to_t) = self.emit_expr(&iterable.children[1])?;
         let compare = if op == "..." { "sle" } else { "slt" };
 
-        let slot = self.slot_name(&name);
-        self.line(format!("{slot} = alloca i64"));
+        let slot = self.entry_slot(&name, "i64");
         self.line(format!("store i64 {from}, i64* {slot}"));
         self.slots.insert(name.clone(), slot.clone());
 
@@ -7060,18 +7076,15 @@ impl<'a> Llvm<'a> {
         self.terminated = false;
         self.line(format!("{ok_label}:"));
 
-        let parts_slot = self.fresh();
-        self.line(format!("{parts_slot} = alloca i64"));
+        let parts_slot = self.entry_alloca("i64");
         self.line(format!("store i64 {count_value}, i64* {parts_slot}"));
         let base = self.fresh();
         self.line(format!("{base} = sdiv i64 {len_value}, {count_value}"));
         let extra = self.fresh();
         self.line(format!("{extra} = srem i64 {len_value}, {count_value}"));
-        let cursor_slot = self.fresh();
-        self.line(format!("{cursor_slot} = alloca i64"));
+        let cursor_slot = self.entry_alloca("i64");
         self.line(format!("store i64 0, i64* {cursor_slot}"));
-        let part_slot = self.fresh();
-        self.line(format!("{part_slot} = alloca i64"));
+        let part_slot = self.entry_alloca("i64");
         self.line(format!("store i64 0, i64* {part_slot}"));
 
         let head = self.fresh_label("parts_head");
@@ -7093,8 +7106,7 @@ impl<'a> Llvm<'a> {
         self.line(format!("{bump} = select i1 {under}, i64 1, i64 0"));
         self.line(format!("{size} = add i64 {base}, {bump}"));
 
-        let offset_slot = self.fresh();
-        self.line(format!("{offset_slot} = alloca i64"));
+        let offset_slot = self.entry_alloca("i64");
         let start = self.fresh();
         self.line(format!("{start} = load i64, i64* {cursor_slot}"));
         self.line(format!("store i64 {start}, i64* {offset_slot}"));
@@ -7118,8 +7130,7 @@ impl<'a> Llvm<'a> {
         ));
         self.line(format!("{inner_body}:"));
         if bindings.len() >= 2 {
-            let i_slot = self.slot_name(&bindings[0]);
-            self.line(format!("{i_slot} = alloca i64"));
+            let i_slot = self.entry_slot(&bindings[0], "i64");
             self.line(format!("store i64 {part}, i64* {i_slot}"));
             self.slots.insert(bindings[0].clone(), i_slot);
         }
@@ -7140,8 +7151,7 @@ impl<'a> Llvm<'a> {
                 (value, "i64".to_string())
             }
         };
-        let element_slot = self.slot_name(&element_name);
-        self.line(format!("{element_slot} = alloca {element_ty}"));
+        let element_slot = self.entry_slot(&element_name, &element_ty);
         self.line(format!(
             "store {element_ty} {element_value}, {element_ty}* {element_slot}"
         ));
@@ -7879,7 +7889,7 @@ impl<'a> Llvm<'a> {
         } else {
             let slot = format!("%print.{}.slot", self.counter);
             self.counter += 1;
-            self.line(format!("{slot} = alloca %{name}"));
+            self.entry_alloca_named(&slot, &format!("%{name}"));
             self.line(format!("store %{name} {value}, %{name}* {slot}"));
             slot
         };
@@ -7912,8 +7922,7 @@ impl<'a> Llvm<'a> {
 
     /// 把 %hi_ilist 值打印出来（含插值场景）。
     fn print_ilist_value(&mut self, value: &str) -> Result<(), String> {
-        let holder = self.fresh();
-        self.line(format!("{holder} = alloca %hi_ilist"));
+        let holder = self.entry_alloca("%hi_ilist");
         self.line(format!("store %hi_ilist {value}, %hi_ilist* {holder}"));
         let len_ptr = self.fresh();
         self.line(format!(
@@ -8011,10 +8020,13 @@ impl<'a> Llvm<'a> {
             self.line(format!(
                 "{pointer} = getelementptr inbounds [16 x i8], [16 x i8]* {buffer}, i64 0, i64 0"
             ));
+            let written = self.fresh();
             self.line(format!(
-                "call i64 @rt_time_zone_text(i64 {offset}, i8* {pointer}, i64 16)"
+                "{written} = call i64 @rt_time_zone_text(i64 {offset}, i8* {pointer}, i64 16)"
             ));
-            return Ok((pointer, "i8*".to_string()));
+            let _ = written;
+            let text = self.copy_to_format_pool(&pointer);
+            return Ok((text, "i8*".to_string()));
         }
         // t.unix：**派生属性**（%hi_datetime 里没有这个存储字段），自 epoch 的整秒
         if field == "unix" && self.expr_type_of(inner) == "%hi_datetime" {
@@ -8310,8 +8322,7 @@ impl<'a> Llvm<'a> {
                                     "call void @hi_fmt_str(i8* {slot}, i8* {value})"
                                 )),
                                 "%hi_ilist" => {
-                                    let holder = self.fresh();
-                                    self.line(format!("{holder} = alloca %hi_ilist"));
+                                    let holder = self.entry_alloca("%hi_ilist");
                                     self.line(format!(
                                         "store %hi_ilist {value}, %hi_ilist* {holder}"
                                     ));
@@ -8332,8 +8343,7 @@ impl<'a> Llvm<'a> {
                                     ));
                                 }
                                 "%hi_opt_int" => {
-                                    let holder = self.fresh();
-                                    self.line(format!("{holder} = alloca %hi_opt_int"));
+                                    let holder = self.entry_alloca("%hi_opt_int");
                                     self.line(format!(
                                         "store %hi_opt_int {value}, %hi_opt_int* {holder}"
                                     ));
@@ -8509,8 +8519,7 @@ impl<'a> Llvm<'a> {
             // Integer.tryParse(...) ?? d：失败（null）时取右值
             if self.expr_type_of(left_node) == "%hi_opt_int" {
                 let (option, _) = self.emit_expr(left_node)?;
-                let holder = self.fresh();
-                self.line(format!("{holder} = alloca %hi_opt_int"));
+                let holder = self.entry_alloca("%hi_opt_int");
                 self.line(format!("store %hi_opt_int {option}, %hi_opt_int* {holder}"));
                 let has_ptr = self.fresh();
                 self.line(format!(
@@ -8545,8 +8554,7 @@ impl<'a> Llvm<'a> {
             // Process.get(...) ?? d：变量不存在（null）时取右值
             if self.expr_type_of(left_node) == "%hi_opt_str" {
                 let (option, _) = self.emit_expr(left_node)?;
-                let holder = self.fresh();
-                self.line(format!("{holder} = alloca %hi_opt_str"));
+                let holder = self.entry_alloca("%hi_opt_str");
                 self.line(format!("store %hi_opt_str {option}, %hi_opt_str* {holder}"));
                 let has_ptr = self.fresh();
                 self.line(format!(
@@ -8944,8 +8952,7 @@ impl<'a> Llvm<'a> {
 
     /// 把一个已求值的值落到新的本地槽，并按类型登记变量表。
     fn bind_value_slot(&mut self, name: &str, ty: &str, value: &str) -> String {
-        let slot = self.slot_name(name);
-        self.line(format!("{slot} = alloca {ty}"));
+        let slot = self.entry_slot(&name, &ty);
         self.line(format!("store {ty} {value}, {ty}* {slot}"));
         self.slots.insert(name.to_string(), slot.clone());
         let own = name.to_string();
@@ -9267,8 +9274,7 @@ impl<'a> Llvm<'a> {
                             }
                             "sqrt" => {
                                 let (flag, _unused, error) = self.alloc_three();
-                                let slot = self.fresh();
-                                self.line(format!("{slot} = alloca double"));
+                                let slot = self.entry_alloca("double");
                                 self.line(format!("store double 0.0, double* {slot}"));
                                 self.line(format!(
                                     "call void @hi_math_sqrt_ptr(double {value}, i32* {flag}, double* {slot}, i8** {error})"
@@ -9534,8 +9540,7 @@ impl<'a> Llvm<'a> {
                     .next()
                     .ok_or_else(|| "split 需要分隔符".to_string())?;
                 let (sep_value, _) = self.emit_expr(sep)?;
-                let out_len = self.fresh();
-                self.line(format!("{out_len} = alloca i64"));
+                let out_len = self.entry_alloca("i64");
                 let items = self.fresh();
                 self.line(format!(
                     "{items} = call i8** @hi_str_split_ptr(i64 0, i8* {text}, i8* {sep_value}, i64* {out_len})"
@@ -9580,8 +9585,7 @@ impl<'a> Llvm<'a> {
                             }
                             None => "0".to_string(),
                         };
-                        let out_len = self.fresh();
-                        self.line(format!("{out_len} = alloca i64"));
+                        let out_len = self.entry_alloca("i64");
                         let copied = self.fresh();
                         self.line(format!(
                             "{copied} = call i64* @hi_list_repeat_ptr(i64 {value_code}, i64 {count}, i64* {out_len})"
@@ -9615,8 +9619,7 @@ impl<'a> Llvm<'a> {
                         if value_ty != "%hi_ilist" {
                             return Err("列表方法需要 hi_ilist 接收者".to_string());
                         }
-                        let temp = self.fresh();
-                        self.line(format!("{temp} = alloca %hi_ilist"));
+                        let temp = self.entry_alloca("%hi_ilist");
                         self.line(format!("store %hi_ilist {value}, %hi_ilist* {temp}"));
                         temp
                     }
@@ -9665,8 +9668,7 @@ impl<'a> Llvm<'a> {
                             }
                             None => "0".to_string(),
                         };
-                        let out_len = self.fresh();
-                        self.line(format!("{out_len} = alloca i64"));
+                        let out_len = self.entry_alloca("i64");
                         let runtime = if method == "take" {
                             "hi_list_take_ptr"
                         } else {
@@ -9753,8 +9755,7 @@ impl<'a> Llvm<'a> {
                         if value_ty != "%hi_slist" {
                             return Err("字符串列表方法需要 hi_slist 接收者".to_string());
                         }
-                        let temp = self.fresh();
-                        self.line(format!("{temp} = alloca %hi_slist"));
+                        let temp = self.entry_alloca("%hi_slist");
                         self.line(format!("store %hi_slist {value}, %hi_slist* {temp}"));
                         temp
                     }
@@ -10003,8 +10004,7 @@ impl<'a> Llvm<'a> {
                             Some(base) => Some(self.slots.get(&base).cloned().unwrap()),
                             None => match self.emit_expr(receiver) {
                                 Ok((value, ty)) if ty == "%hi_ilist" => {
-                                    let temp = self.fresh();
-                                    self.line(format!("{temp} = alloca %hi_ilist"));
+                                    let temp = self.entry_alloca("%hi_ilist");
                                     self.line(format!(
                                         "store %hi_ilist {value}, %hi_ilist* {temp}"
                                     ));
@@ -10076,8 +10076,7 @@ impl<'a> Llvm<'a> {
                                     "hi_list_filter"
                                 };
                                 // 长度出参：filter 的结果可能比源短
-                                let out_len_ptr = self.fresh();
-                                self.line(format!("{out_len_ptr} = alloca i64"));
+                                let out_len_ptr = self.entry_alloca("i64");
                                 let copied = self.fresh();
                                 self.line(format!(
                                     "{copied} = call i64* @{runtime}(i64 {len_value}, i64* {items}, i64 (i64)* @{fn_name}, i64* {out_len_ptr})"
@@ -10481,8 +10480,7 @@ impl<'a> Llvm<'a> {
                                     )),
                                     // JsonError 的插值：与 C 后端、print(e) 一致，输出 message
                                     "%hi_json_error" => {
-                                        let slot = self.fresh();
-                                        self.line(format!("{slot} = alloca %hi_json_error"));
+                                        let slot = self.entry_alloca("%hi_json_error");
                                         self.line(format!(
                                             "store %hi_json_error {value}, %hi_json_error* {slot}"
                                         ));
@@ -10499,8 +10497,7 @@ impl<'a> Llvm<'a> {
                                         ));
                                     }
                                     "%hi_opt_int" => {
-                                        let slot = self.fresh();
-                                        self.line(format!("{slot} = alloca %hi_opt_int"));
+                                        let slot = self.entry_alloca("%hi_opt_int");
                                         self.line(format!(
                                             "store %hi_opt_int {value}, %hi_opt_int* {slot}"
                                         ));
@@ -10559,8 +10556,7 @@ impl<'a> Llvm<'a> {
             for (arg_index, (value, ty)) in args.iter().enumerate() {
                 let value_node = arg_nodes.get(arg_index).copied().flatten();
                 if ty == "%hi_datetime" {
-                    let slot = self.fresh();
-                    self.line(format!("{slot} = alloca %hi_datetime"));
+                    let slot = self.entry_alloca("%hi_datetime");
                     self.line(format!("store %hi_datetime {value}, %hi_datetime* {slot}"));
                     let millis_ptr = self.fresh();
                     self.line(format!(
@@ -10587,8 +10583,7 @@ impl<'a> Llvm<'a> {
                     continue;
                 }
                 if ty == "%hi_dt_result" {
-                    let slot = self.fresh();
-                    self.line(format!("{slot} = alloca %hi_dt_result"));
+                    let slot = self.entry_alloca("%hi_dt_result");
                     self.line(format!("store %hi_dt_result {value}, %hi_dt_result* {slot}"));
                     let flag_ptr = self.fresh();
                     self.line(format!(
@@ -10624,8 +10619,7 @@ impl<'a> Llvm<'a> {
                     continue;
                 }
                 if ty == "%hi_json_result" {
-                    let slot = self.fresh();
-                    self.line(format!("{slot} = alloca %hi_json_result"));
+                    let slot = self.entry_alloca("%hi_json_result");
                     self.line(format!(
                         "store %hi_json_result {value}, %hi_json_result* {slot}"
                     ));
@@ -10655,8 +10649,7 @@ impl<'a> Llvm<'a> {
                     continue;
                 }
                 if ty == "%hi_json_str_result" {
-                    let slot = self.fresh();
-                    self.line(format!("{slot} = alloca %hi_json_str_result"));
+                    let slot = self.entry_alloca("%hi_json_str_result");
                     self.line(format!(
                         "store %hi_json_str_result {value}, %hi_json_str_result* {slot}"
                     ));
@@ -10690,8 +10683,7 @@ impl<'a> Llvm<'a> {
                     continue;
                 }
                 if ty == "%hi_json_error" {
-                    let slot = self.fresh();
-                    self.line(format!("{slot} = alloca %hi_json_error"));
+                    let slot = self.entry_alloca("%hi_json_error");
                     self.line(format!("store %hi_json_error {value}, %hi_json_error* {slot}"));
                     let pointer = self.fresh();
                     self.line(format!(
@@ -10703,8 +10695,7 @@ impl<'a> Llvm<'a> {
                     continue;
                 }
                 if ty == "%hi_fresult" {
-                    let slot = self.fresh();
-                    self.line(format!("{slot} = alloca %hi_fresult"));
+                    let slot = self.entry_alloca("%hi_fresult");
                     self.line(format!("store %hi_fresult {value}, %hi_fresult* {slot}"));
                     let mut parts = Vec::new();
                     for index in 0..3 {
@@ -10728,8 +10719,7 @@ impl<'a> Llvm<'a> {
                     continue;
                 }
                 if ty == "%hi_result" {
-                    let slot = self.fresh();
-                    self.line(format!("{slot} = alloca %hi_result"));
+                    let slot = self.entry_alloca("%hi_result");
                     self.line(format!("store %hi_result {value}, %hi_result* {slot}"));
                     let mut parts = Vec::new();
                     for index in 0..3 {
@@ -10753,8 +10743,7 @@ impl<'a> Llvm<'a> {
                     continue;
                 }
                 if ty == "%hi_opt_str" {
-                    let slot = self.fresh();
-                    self.line(format!("{slot} = alloca %hi_opt_str"));
+                    let slot = self.entry_alloca("%hi_opt_str");
                     self.line(format!("store %hi_opt_str {value}, %hi_opt_str* {slot}"));
                     let has_ptr = self.fresh();
                     self.line(format!(
@@ -10774,8 +10763,7 @@ impl<'a> Llvm<'a> {
                     continue;
                 }
                 if ty == "%hi_str_result" {
-                    let slot = self.fresh();
-                    self.line(format!("{slot} = alloca %hi_str_result"));
+                    let slot = self.entry_alloca("%hi_str_result");
                     self.line(format!("store %hi_str_result {value}, %hi_str_result* {slot}"));
                     let mut parts = Vec::new();
                     for index in 0..3 {
@@ -10798,8 +10786,7 @@ impl<'a> Llvm<'a> {
                     continue;
                 }
                 if ty == "%hi_slist_result" {
-                    let slot = self.fresh();
-                    self.line(format!("{slot} = alloca %hi_slist_result"));
+                    let slot = self.entry_alloca("%hi_slist_result");
                     self.line(format!(
                         "store %hi_slist_result {value}, %hi_slist_result* {slot}"
                     ));
@@ -10842,8 +10829,7 @@ impl<'a> Llvm<'a> {
                     continue;
                 }
                 if ty == "%hi_opt_int" {
-                    let slot = self.fresh();
-                    self.line(format!("{slot} = alloca %hi_opt_int"));
+                    let slot = self.entry_alloca("%hi_opt_int");
                     self.line(format!("store %hi_opt_int {value}, %hi_opt_int* {slot}"));
                     let has_ptr = self.fresh();
                     self.line(format!(
@@ -10905,8 +10891,7 @@ impl<'a> Llvm<'a> {
                     continue;
                 }
                 if ty == "%hi_slist" {
-                    let slot = self.fresh();
-                    self.line(format!("{slot} = alloca %hi_slist"));
+                    let slot = self.entry_alloca("%hi_slist");
                     self.line(format!("store %hi_slist {value}, %hi_slist* {slot}"));
                     let len_ptr = self.fresh();
                     self.line(format!(
@@ -10926,8 +10911,7 @@ impl<'a> Llvm<'a> {
                     continue;
                 }
                 if ty == "%hi_ilist" {
-                    let slot = self.fresh();
-                    self.line(format!("{slot} = alloca %hi_ilist"));
+                    let slot = self.entry_alloca("%hi_ilist");
                     self.line(format!("store %hi_ilist {value}, %hi_ilist* {slot}"));
                     let len_ptr = self.fresh();
                     self.line(format!(
