@@ -184,6 +184,8 @@ pub struct Interp<'a> {
     macros: HashMap<String, Node>,
     /// 宏展开的序号（用于给宏体局部变量改名）
     expansion_seq: u64,
+    /// 当前正在执行的分区循环层数：> 0 时说明在段内（0031 D7.2 的嵌套限制）
+    partition_depth: usize,
     /// 当前展开深度
     expand_depth: u32,
     out: String,
@@ -285,6 +287,48 @@ fn step_limit() -> usize {
             .and_then(|text| text.parse::<usize>().ok())
             .unwrap_or(STEP_LIMIT)
     })
+}
+
+/// 分区循环的被切分序列（0031 D7.1）。
+///
+/// 区间不能先展开成一百万个 Value 再切分，所以区间只存端点与长度；
+/// 其它可迭代值本来就是现成的 Vec。
+enum PartSource {
+    Items(Vec<(Option<usize>, Value)>),
+    Range { lo: i128, len: usize },
+}
+
+impl PartSource {
+    fn len(&self) -> usize {
+        match self {
+            PartSource::Items(items) => items.len(),
+            PartSource::Range { len, .. } => *len,
+        }
+    }
+
+    fn value_at(&self, offset: usize) -> Value {
+        match self {
+            PartSource::Items(items) => items[offset].1.clone(),
+            PartSource::Range { lo, .. } => Value::Int(lo + offset as i128),
+        }
+    }
+}
+
+/// 切分规则（0004:41-42 / 0031 D7.1）：连续切分，**余数归靠前的段**。
+///
+/// 7 个元素切 3 段 → 各 3 / 2 / 2；N ≥ len 时前 len 段各 1 个，其余是空段。
+/// 返回每段的 (起点, 长度)；N 必须 ≥ 1（调用方先校验）。
+fn partition_bounds(len: usize, parts: usize) -> Vec<(usize, usize)> {
+    let base = len / parts;
+    let extra = len % parts;
+    let mut out = Vec::with_capacity(parts);
+    let mut cursor = 0usize;
+    for part in 0..parts {
+        let size = base + usize::from(part < extra);
+        out.push((cursor, size));
+        cursor += size;
+    }
+    out
 }
 
 /// 测试产物的种类。
@@ -422,6 +466,18 @@ pub fn run_modules(units: &[(String, String)]) -> R<String> {
             message: format!("语法错误: {}", diag.message),
         });
     }
+    // 与单文件路径同一口径：分区循环的编译期规则在 run 上也生效
+    if let Some(error) = crate::check::partition_errors(&parsed_entry.root).first() {
+        let byte = parsed_entry
+            .tokens
+            .get(error.start)
+            .map(|t| t.start)
+            .unwrap_or(0);
+        return Err(RuntimeError {
+            line: line_of(entry, byte),
+            message: error.message.clone(),
+        });
+    }
     let mut interp = Interp::new(entry, &parsed_entry);
     for (_, src) in units {
         let parsed = parse(src);
@@ -476,6 +532,19 @@ pub fn run(src: &str) -> R<String> {
                 "这里还不支持的语法，整条语句会被静默跳过，因此拒绝执行：{}",
                 text.trim()
             ),
+        });
+    }
+    // 分区循环的编译期规则（0031 D7.2）在 run 路径上也要生效：
+    // lint 不是必跑步骤，不能指望用户先跑一遍。
+    if let Some(error) = crate::check::partition_errors(&parsed.root).first() {
+        let byte = parsed
+            .tokens
+            .get(error.start)
+            .map(|t| t.start)
+            .unwrap_or(0);
+        return Err(RuntimeError {
+            line: line_of(src, byte),
+            message: error.message.clone(),
         });
     }
     let mut interp = Interp::new(src, &parsed);
@@ -811,6 +880,7 @@ impl<'a> Interp<'a> {
             comptime_cache: HashMap::new(),
             macros: HashMap::new(),
             expansion_seq: 0,
+            partition_depth: 0,
             expand_depth: 0,
             out: String::new(),
             steps: 0,
@@ -1460,6 +1530,11 @@ impl<'a> Interp<'a> {
             Some(i) => i,
             None => return Ok(Flow::Value(Value::Unit)),
         };
+        // 分区循环：`for i, x in E with N parts`（0004:38-42 / 0005:83 / 0031 D7.1）。
+        // 必须先于"区间热路径"判定：分区循环要按段切分，不能走单计数器的普通迭代。
+        if let Some(partition) = clause.children.iter().find(|c| c.kind == NodeKind::Partition) {
+            return self.run_partition(partition, iterable, pattern, clauses, index, body);
+        }
         // 区间是热路径：不能把 0..1000000 展开成一百万个 Value 再遍历
         if let Some((lo, end)) = self.range_bounds(iterable)? {
             let bindings: Vec<String> = pattern
@@ -1556,11 +1631,140 @@ impl<'a> Interp<'a> {
         Ok(result)
     }
 
+    /// 分区循环：`for i, x in E with N parts { … }`（0004:38-42 / 0005:83 / 0031 D7.1）。
+    ///
+    /// P1 只做语义、不引入并行（0031 D2）：段按段号**升序**顺序执行，段内保持原顺序。
+    /// 段号从 0 开始；每一段是一个子作用域，`i` 是段号、`x` 是当前元素。
+    fn run_partition(
+        &mut self,
+        partition: &Node,
+        iterable: &Node,
+        pattern: &Node,
+        clauses: &[&Node],
+        index: usize,
+        body: Option<&Node>,
+    ) -> R<Flow> {
+        // 0031 D7.2：嵌套分区是编译期错误（check_partitions 报）。解释器仍然守住
+        // 这条不变量——lint 没跑不等于可以静默做一件没有定义的事。
+        if self.partition_depth > 0 {
+            return Err(self.err(
+                partition.start,
+                "分区循环不能嵌套（见 0031 D7.2）",
+            ));
+        }
+        let count_node = match partition.children.first() {
+            Some(node) => node,
+            None => return Err(self.err(partition.start, "with 之后缺少分区数")),
+        };
+        // 求值顺序：迭代表达式在 `with` 之前（0028 的"文本顺序 = 执行顺序"），
+        // 所以先求 E、再求分区数。
+        // 区间走端点（不展开），其它可迭代值走现成的序列
+        let source = match self.range_bounds(iterable)? {
+            Some((lo, end)) => {
+                let len = if end > lo { (end - lo) as usize } else { 0 };
+                PartSource::Range { lo, len }
+            }
+            None => PartSource::Items(self.iterable(iterable)?),
+        };
+        // 分区数是运行期表达式（`with n + 1 parts`）。字面量常量由 check 做编译期诊断；
+        // 这里兜住动态算出 0 / 负数的情形，绝不允许静默退化成整循环。
+        let parts = match self.eval(count_node)? {
+            Value::Int(n) if n >= 1 => n as usize,
+            // 文案与两个原生后端逐字节一致（三路 stderr 应当对得上）
+            Value::Int(_) => {
+                return Err(self.err(partition.start, "分区数必须 ≥ 1（见 0031）"))
+            }
+            other => {
+                return Err(self.err(
+                    partition.start,
+                    format!("分区数必须是整数（见 0031），得到 {other}"),
+                ))
+            }
+        };
+        let bindings: Vec<String> = pattern
+            .children
+            .iter()
+            .filter_map(|c| c.text.clone())
+            .collect();
+        let bounds = partition_bounds(source.len(), parts);
+        let outer_depth = self.partition_depth;
+        self.partition_depth = outer_depth + 1;
+        self.push_scope();
+        for (part, (start, size)) in bounds.into_iter().enumerate() {
+            // 空段（len(E) < N 时的靠后段）不执行循环体
+            for offset in start..start + size {
+                self.tick()?;
+                {
+                    let scope = self.scopes.last_mut().unwrap();
+                    if bindings.len() >= 2 {
+                        scope.insert(
+                            rent(&bindings[0]),
+                            Binding { value: Value::Int(part as i128), mutable: false },
+                        );
+                        scope.insert(
+                            rent(&bindings[1]),
+                            Binding { value: source.value_at(offset), mutable: false },
+                        );
+                    } else if let Some(name) = bindings.first() {
+                        scope.insert(
+                            rent(name),
+                            Binding { value: source.value_at(offset), mutable: false },
+                        );
+                    }
+                }
+                let step = if index + 1 < clauses.len() {
+                    self.run_clauses(clauses, index + 1, body)?
+                } else if let Some(b) = body {
+                    self.exec_stmt(b)?
+                } else {
+                    Flow::Value(Value::Unit)
+                };
+                match step {
+                    // 0031 D7.2：分区体内的 return 也是编译期错误（check 报）。解释器
+                    // 不退化成"提前离开整循环"——那等于在顺序执行下假装它有意义。
+                    Flow::Return(_) => {
+                        self.pop_scope();
+                        self.partition_depth = outer_depth;
+                        return Err(self.err(
+                            body.map(|b| b.start).unwrap_or(partition.start),
+                            "分区循环体内不能使用 return（见 0031 D7.2）：要提前结束就用 continue，或用分区序号索引的容器带出结果",
+                        ));
+                    }
+                    // 0031 D7.2：分区体内的 break 是编译期错误（check 报）。这里也绝不
+                    // 退化成"整循环 break"——那是此前最危险的静默假象。
+                    Flow::Break => {
+                        self.pop_scope();
+                        self.partition_depth = outer_depth;
+                        return Err(self.err(
+                            body.map(|b| b.start).unwrap_or(partition.start),
+                            "分区循环体内不能使用 break（见 0031 D7.2）；改用 continue 或提前 if",
+                        ));
+                    }
+                    Flow::Value(_) | Flow::Continue => {}
+                }
+                // `?` 的短路走 early_return（见 eval 的 Postfix）；在段内同样没有可传播的目标
+                if self.early_return.take().is_some() {
+                    self.pop_scope();
+                    self.partition_depth = outer_depth;
+                    return Err(self.err(
+                        body.map(|b| b.start).unwrap_or(partition.start),
+                        "分区循环体内不能使用 ? 传播（见 0031 D7.2）：段内没有可传播的目标",
+                    ));
+                }
+            }
+        }
+        self.pop_scope();
+        self.partition_depth = outer_depth;
+        // 段内没有可带出的值：结果只能通过以分区序号索引的容器 / Cell 带出（0031 D4）
+        Ok(Flow::Value(Value::Unit))
+    }
+
 
 /// 若迭代表达式是 `a..b` / `a...b`，返回半开区间端点；否则 None。
 fn node_span(node: &Node) -> usize {
     node.start
 }
+
     /// 多绑定的区间迭代：`for i, x in 0..n` 的序号来自分区，不能走计数器快路。
     fn run_range_with_items(
         &mut self,
@@ -1756,15 +1960,36 @@ fn node_span(node: &Node) -> usize {
                 Ok(Value::list(vec![seed; count]))
             }
             NodeKind::List => {
-                let mut items = Vec::new();
+                // 空槽 = 元素类型的零值（0004:46 / SYN-19）：Integer→0、Number→0.0、
+                // Boolean→false、Text→""、可空类型→null。元素类型先从同组其它元素看，
+                // 看不出来时按 Integer 的零值填（与定长列表 [ ... n ] 同一条兜底，
+                // 0004:45）。早前这里一律填 null，于是 0005:85 的 `sum[i] += x`
+                // 直接报「+ 需要数值或字符串」——空槽在算术里根本用不了。
+                // 求值仍然严格按文本顺序左到右（0028），空槽只是占位、没有副作用，
+                // 所以先按序求出非空槽元素，再据此决定零值，最后插回原位。
+                let mut evaluated: Vec<Option<Value>> = Vec::with_capacity(node.children.len());
+                let mut zero: Option<Value> = None;
                 for child in &node.children {
                     if child.kind == NodeKind::Hole {
-                        items.push(Value::Null);
+                        evaluated.push(None);
                         continue;
                     }
-                    items.push(self.eval(child)?);
+                    let value = self.eval(child)?;
+                    zero.get_or_insert_with(|| match &value {
+                        Value::Int(_) => Value::Int(0),
+                        Value::Float(_) => Value::Float(0.0),
+                        Value::Bool(_) => Value::Bool(false),
+                        Value::Str(_) => Value::Str(String::new()),
+                        // 其余类型（列表 / 记录 / Map / 闭包…）没有有意义的零值，
+                        // 按 0004:45 的兜底走 Integer 的零值
+                        _ => Value::Int(0),
+                    });
+                    evaluated.push(Some(value));
                 }
-                Ok(Value::list(items))
+                let zero = zero.unwrap_or(Value::Int(0));
+                Ok(Value::list(
+                    evaluated.into_iter().map(|slot| slot.unwrap_or_else(|| zero.clone())).collect(),
+                ))
             }
             // 表达式层的 `then`（见 0028「二·补」）：
             //   A then B  ≡  { let __t = A; B; __t }
@@ -5796,6 +6021,118 @@ print(classify(.dns))
         let src = "var c = 0\nlet f = () => {\n    c = c + 1\n    c\n}\nprint(f())\n";
         let err = run(src).unwrap_err();
         assert!(err.message.contains("请用 Cell"), "{}", err.message);
+    }
+
+
+    // ---- 分区循环（for i, x in E with N parts）：0004:38-42 / 0005:83 / 0031 D7 ----
+
+    /// 切分规则：连续切分、余数归靠前的段（0004:41-42 / 0031 D7.1）。
+    #[test]
+    fn partition_bounds_puts_remainder_on_the_front() {
+        assert_eq!(partition_bounds(7, 3), vec![(0, 3), (3, 2), (5, 2)]);
+        assert_eq!(partition_bounds(9, 3), vec![(0, 3), (3, 3), (6, 3)]);
+        assert_eq!(partition_bounds(1, 4), vec![(0, 1), (1, 0), (1, 0), (1, 0)]);
+        assert_eq!(partition_bounds(0, 3), vec![(0, 0), (0, 0), (0, 0)]);
+        assert_eq!(partition_bounds(5, 1), vec![(0, 5)]);
+        // 每段长度加起来恰好是 len：每元素恰一次
+        let bounds = partition_bounds(23, 7);
+        assert_eq!(bounds.iter().map(|(_, size)| size).sum::<usize>(), 23);
+    }
+
+    /// 7 个元素切 3 段：i 是**段号**（不是元素下标），x 仍是当前元素。
+    #[test]
+    fn partition_index_is_the_part_number() {
+        let src = "let xs = [10, 20, 30, 40, 50, 60, 70]\nfor i, x in xs with 3 parts { print(\"{i}={x}\") }\n";
+        assert_eq!(out(src), "0=10\n0=20\n0=30\n1=40\n1=50\n2=60\n2=70\n");
+    }
+
+    /// 0005:85 的原始示例（与 demos/02 同形）：空槽列表做预分配容器，
+    /// 以分区序号索引带出结果 → [6, 15, 24]。
+    #[test]
+    fn partition_official_sum_example() {
+        let src = "let arr = [1, 2, 3, 4, 5, 6, 7, 8, 9]\nlet sum = [ , , ]\nfor i, x in arr with 3 parts {\n    sum[i] += x\n}\nprint(sum)\n";
+        assert_eq!(out(src), "[6, 15, 24]\n");
+    }
+
+    /// N=1 等价于普通循环；N=len 时每段一个元素；N>len 时靠后的段是空段。
+    #[test]
+    fn partition_boundary_matrix() {
+        let xs = "let xs = [1, 2, 3, 4, 5]\n";
+        assert_eq!(
+            out(&format!("{xs}for i, x in xs with 1 parts {{ print(\"{{i}}={{x}}\") }}")),
+            "0=1\n0=2\n0=3\n0=4\n0=5\n"
+        );
+        assert_eq!(
+            out(&format!("{xs}for i, x in xs with 5 parts {{ print(\"{{i}}={{x}}\") }}")),
+            "0=1\n1=2\n2=3\n3=4\n4=5\n"
+        );
+        // N > len：超出元素数的段不执行循环体（不是越界、也不是补空元素）
+        assert_eq!(
+            out(&format!("{xs}for i, x in xs with 9 parts {{ print(\"{{i}}={{x}}\") }}")),
+            "0=1\n1=2\n2=3\n3=4\n4=5\n"
+        );
+        // 空列表：一次都不执行
+        assert_eq!(
+            out("let xs = [ ... 0 ]\nfor i, x in xs with 3 parts { print(\"{i}\") }\nprint(\"done\")"),
+            "done\n"
+        );
+    }
+
+    /// 区间迭代同规则：x 是元素值、i 是段号。
+    #[test]
+    fn partition_range_uses_part_numbers_too() {
+        assert_eq!(
+            out("for i, x in 0..7 with 3 parts { print(\"{i}={x}\") }"),
+            "0=0\n0=1\n0=2\n1=3\n1=4\n2=5\n2=6\n"
+        );
+    }
+
+    /// N ≥ 1：运行期兜底（动态算出的 0 / 负数绝不静默退化成整循环）。
+    #[test]
+    fn partition_count_must_be_positive() {
+        let error = run("let xs = [1, 2]\nfor i, x in xs with 0 parts { print(\"{i}\") }\n").unwrap_err();
+        assert!(error.message.contains("分区数必须 ≥ 1"), "{}", error.message);
+        let error = run("let n = -2\nlet xs = [1, 2]\nfor i, x in xs with n parts { print(\"{i}\") }\n").unwrap_err();
+        assert!(error.message.contains("分区数必须 ≥ 1"), "{}", error.message);
+    }
+
+    /// 控制流限制（0031 D7.2）：分区体内 break / return / 嵌套分区都拒绝。
+    #[test]
+    fn partition_body_rejects_break_return_question_and_nesting() {
+        let error = run("let xs = [1, 2]\nfor i, x in xs with 2 parts { break }\n").unwrap_err();
+        assert!(error.message.contains("不能使用 break"), "{}", error.message);
+
+        let error = run("fn f(xs: List<Integer>) -> Integer {\n    for i, x in xs with 2 parts { return x }\n    0\n}\nprint(f([1, 2]))\n").unwrap_err();
+        assert!(error.message.contains("不能使用 return"), "{}", error.message);
+
+        let error = run("let xs = [1, 2]\nfor i, x in xs with 2 parts {\n    for j, y in xs with 2 parts { print(\"{j}\") }\n}\n").unwrap_err();
+        assert!(error.message.contains("分区循环不能嵌套"), "{}", error.message);
+    }
+
+
+    /// 空槽列表 [ , , ] 的值是元素类型的零值（0004:46 / SYN-19），不是 null：
+    /// 0005:85 的 sum[i] += x 依赖这一点。
+    #[test]
+    fn hole_slots_are_element_type_zero_values() {
+        assert_eq!(out("let a = [ 1, , 3 ]\nprint(a)\n"), "[1, 0, 3]\n");
+        assert_eq!(out("let a = [ 1.5, , ]\nprint(a)\n"), "[1.5, 0.0, 0.0]\n");
+        assert_eq!(out("let a = [ true, , ]\nprint(a)\n"), "[true, false, false]\n");
+        assert_eq!(out("let a = [ \"x\", , ]\nprint(a)\n"), "[x, , ]\n");
+        // 看不出来元素类型时按 Integer 的零值（与 [ ... n ] 同一条兜底）
+        assert_eq!(out("let a = [ , , ]\nprint(a)\n"), "[0, 0, 0]\n");
+    }
+
+    /// 分区循环写在函数里、N 来自参数（动态值）时同样成立。
+    #[test]
+    fn partition_inside_function_with_dynamic_count() {
+        let src = "fn sums(xs: List<Integer>, n: Integer) -> List<Integer> {\n    var out = [ ... n ]\n    for i, x in xs with n parts {\n        out[i] += x\n    }\n    out\n}\nprint(sums([1, 2, 3, 4, 5, 6, 7], 3))\n";
+        assert_eq!(out(src), "[6, 9, 13]\n");
+    }
+    /// continue 合法：只放弃当前元素，其它元素照常处理。
+    #[test]
+    fn partition_body_allows_continue() {
+        let src = "let xs = [1, 2, 3, 4]\nfor i, x in xs with 2 parts {\n    continue when x % 2 == 0\n    print(\"{i}:{x}\")\n}\n";
+        assert_eq!(out(src), "0:1\n1:3\n");
     }
 
 }

@@ -1,6 +1,6 @@
 # 0031 — 并发模型：结构化并发 + 分区任务组（无 async）
 
-- 状态：设计已定（P1 未实现；现状与差距见 §1）
+- 状态：P1 已落地（三路一致、仍顺序执行）；P2/P3 未实现。落地清单见 §5.1
 - 日期：2026-11-25
 
 本文裁决 [0002](0002-tech-stack.md):67 的 **OPEN-04**，并回答该行阻塞的全部 IO API 面（`fetch` / `fs` / `process`）。
@@ -14,6 +14,10 @@
 解析器也吃下了它，但三个执行路径都当它不存在（§1.2）。所以本文的排期把"检查与语义修正"放在"真并行"之前（D7、§5）。
 
 ## 1. 现状：文档承诺 vs 实测（2026-11-25）
+
+> **P1 落地后的注记**：下面 §1.2 是 P1 开工前的实测快照，保留为「差距的证据」。
+> 其中分区语义相关的行（`i` 是元素下标、`with 0 parts` 被接受、`break` 静默退化、
+> `Partition` 零消费）**已在 P1 修掉**，逐条对照见 §5.1。
 
 ### 1.1 探针方法
 
@@ -341,6 +345,33 @@ P1 验收：
 4. `break`/`return`/`?` 在分区循环体内 → 编译期错误（文案给出"改用 `continue` 或提前 `if`"）。
 5. cx14 这类跨段共享写入 → `lint` 至少 1 条诊断（今天 0 条）；以 `i` 索引的写入 → 0 条。
 6. `examples/runnable` 30/30 三路逐字节一致不降级；`format --check` 与 `lint examples/runnable` 仍全绿。
+
+### 5.1 P1 落地状态（2026-11-25）
+
+P1 的语义部分**已全部落地**，三路（解释器 / C / LLVM）逐字节一致；仍然**顺序执行**，没有引入任何并行。
+
+| P1 交付 | 落地位置 | 状态 |
+|---|---|---|
+| 切分（连续、余数归前段） | `eval.rs::partition_bounds` / `cbackend.rs::emit_partition_loops` / `llvm.rs::emit_partition_loops` | ✅ 三路 |
+| `i` 是段号、`x` 是元素 | 同上 | ✅ 三路 |
+| `N ≥ 1` | 字面量：`check.rs::partition_errors`（编译期）；动态值：三处的运行期兜底 | ✅ |
+| `N > len(E)` 的空段不执行循环体 | 三处的段长公式 `len/N + (p < len%N)` | ✅ |
+| 三处消费 `Partition` 节点 | `eval.rs` / `cbackend.rs` / `llvm.rs` | ✅ |
+| `break` / `return` / `?` / 嵌套区 = 编译期错误 | `check.rs::check_partitions`（`lint` / `run` / `build` 都走它） | ✅ |
+| `continue` 合法 | 三路 | ✅ |
+| 跨段共享写的静态规则（D7.3） | `lint.rs::partition_shared_writes`（code `partition/shared-write`） | ✅ |
+| 0005:85 `sum[i] += x` 回归 | `eval.rs` 单测 + `tests/native_parity.rs::partition_official_sum_example_runs_three_way`（`[ , , ]` 形式） | ✅ |
+
+**顺带修掉的两处相邻缺口**（都是 P1 语义要成立的前置）：
+
+- 空槽列表 `[ , , ]` 的元素值此前是 `null`，`sum[i] += x` 直接报「+ 需要数值或字符串」；现在按 0004:46 的「元素类型的零值」填
+  （类型看不出来时按 Integer 的零值，与 `[ ... n ]` 同一条兜底）。三路一致，`examples/demos/02-some-candies.henosis` 现在输出 `[6, 15, 24]`。
+- LLVM 后端的顶层变量提升此前按「函数体引用过的所有名字」筛选，`for i, x in …` 的循环绑定也被提升成模块级 global，
+  同一个入口函数里两个循环用同名绑定就撞成 `@g_i.slot` 重定义；现在只提升真正的顶层 `let` / `var` 名。
+
+**P1 明确没做**（都属于 P2/P3）：`--jobs`、线程池、深克隆、取消点、`Cell` 原子化、循环头 `timeout:`。
+后端的两处已知限制：C / LLVM 的分区循环目前只支持**整数列表与区间**（`List<Number>`、记录列表、`MapEntry` 列表的分区会得到
+明确的「暂不支持」编译错误，而不是静默按普通循环跑）。
 
 ### P2 — 解释器并行执行器（真并行）
 

@@ -203,6 +203,8 @@ pub fn check(root: &Node, table: &SymbolTable) -> Vec<CheckError> {
     );
     errors.extend(question_errors);
     errors.extend(typing_check(root));
+    // 分区循环的编译期规则（0031 D7.1 / D7.2）：与语义收口一起落地
+    check_partitions(root, &mut errors);
     errors
 }
 
@@ -2092,6 +2094,162 @@ fn check_switch_pattern_types(node: &Node, env: &TyEnv, errors: &mut Vec<CheckEr
                 ),
             });
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 分区循环（for i, x in E with N parts）的编译期规则 —— 0031 D7.1 / D7.2
+//
+// 语义在 eval.rs / cbackend.rs / llvm.rs 三处落地；这里只管「写错了要报」：
+//   1. 分区数必须 ≥ 1（字面量直接判；动态值留运行期兜底）；
+//   2. 分区循环体内 break / return / ? / 嵌套分区 = 编译期错误；
+//   3. 同一个 for 头里 with N parts 只能出现一次。
+// ---------------------------------------------------------------------------
+
+/// 从字面量节点取出整数值（支持 `1_000` 与负号的 `-1`）。
+fn literal_int(node: &Node) -> Option<i128> {
+    match node.kind {
+        NodeKind::Literal => {
+            let text = node.text.as_deref()?.trim();
+            let digits: String = text.chars().filter(|c| *c != '_').collect();
+            digits.parse::<i128>().ok()
+        }
+        NodeKind::Unary if node.text.as_deref() == Some("-") => {
+            literal_int(node.children.first()?).map(|value| -value)
+        }
+        _ => None,
+    }
+}
+
+/// 分区循环的编译期规则（供 run / build 复用：这两个路径不跑完整的 lint）。
+///
+/// 只覆盖**顺序执行下也没有定义**的部分：D7.1 的分区数、D7.2 的控制流。
+/// D7.3 的跨段共享写不在这里——它在顺序执行下语义是确定的，是「一旦并行就会错」
+/// 的静态规则，落在 `lint`（`partition/shared-write`），不阻断 `run` / `build`。
+pub fn partition_errors(root: &Node) -> Vec<CheckError> {
+    let mut errors = Vec::new();
+    check_partitions(root, &mut errors);
+    errors
+}
+
+fn check_partitions(root: &Node, errors: &mut Vec<CheckError>) {
+    /// depth = 从最近的分区循环体往下数**内层循环**的层数。
+    /// depth == 0 表示 break 指向的正是分区循环本身（禁止）；
+    /// 内层 while / for 自己接住 break，所以它里面的 break 合法。
+    fn walk(node: &Node, inside: bool, depth: usize, errors: &mut Vec<CheckError>) {
+        // lambda 有自己的控制流：(x) => { return x } 在段内完全合法。
+        if node.kind == NodeKind::Lambda {
+            return;
+        }
+        // 函数声明是新的控制流边界：它里面的 return 返回的是它自己。
+        // （注意不能直接 return：否则整个函数体都不再被检查。）
+        if node.kind == NodeKind::Fn {
+            for child in &node.children {
+                walk(child, false, 0, errors);
+            }
+            return;
+        }
+        if node.kind == NodeKind::For || node.kind == NodeKind::While {
+            let partitions: Vec<&Node> = if node.kind == NodeKind::For {
+                node.children
+                    .iter()
+                    .filter(|c| c.kind == NodeKind::ForClause)
+                    .flat_map(|clause| clause.children.iter())
+                    .filter(|c| c.kind == NodeKind::Partition)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for partition in &partitions {
+                if inside {
+                    errors.push(CheckError {
+                        start: partition.start,
+                        message: "分区循环不能嵌套（见 0031 D7.2）：并行度组合无定义，P3 再议"
+                            .to_string(),
+                    });
+                }
+                match partition.children.first() {
+                    Some(count) => {
+                        if let Some(value) = literal_int(count) {
+                            if value < 1 {
+                                errors.push(CheckError {
+                                    start: count.start,
+                                    message: format!(
+                                        "分区数必须 ≥ 1（见 0031 D7.1），这里是 {value}"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    None => errors.push(CheckError {
+                        start: partition.start,
+                        message: "with 之后缺少分区数".to_string(),
+                    }),
+                }
+            }
+            if partitions.len() > 1 {
+                errors.push(CheckError {
+                    start: partitions[1].start,
+                    message: "同一个 for 头里 with N parts 只能写一次".to_string(),
+                });
+            }
+            let is_partition_loop = !partitions.is_empty();
+            let child_inside = inside || is_partition_loop;
+            // 新进入分区体的那一层把 depth 归零；普通内层循环则加一层。
+            let child_depth = if is_partition_loop {
+                0
+            } else if inside {
+                depth + 1
+            } else {
+                0
+            };
+            for child in &node.children {
+                walk(child, child_inside, child_depth, errors);
+            }
+            return;
+        }
+        if inside {
+            if depth == 0 {
+                check_partition_body_node(node, errors);
+            } else {
+                // 内层循环里的 return / ? 仍然是在段内提前离开外层函数
+                check_partition_exit_node(node, errors);
+            }
+        }
+        for child in &node.children {
+            walk(child, inside, depth, errors);
+        }
+    }
+    walk(root, false, 0, errors);
+}
+
+/// 段内直接（不在内层循环里）出现的非法构造（0031 D7.2）。
+fn check_partition_body_node(node: &Node, errors: &mut Vec<CheckError>) {
+    match node.kind {
+        // break 是「带关键字文本、没有子节点」的 ExprStmt（见 parser）
+        NodeKind::ExprStmt if node.text.as_deref() == Some("break") => errors.push(CheckError {
+            start: node.start,
+            message: "分区循环体内不能使用 break（见 0031 D7.2）：并行下没有确定语义；改用 continue 或提前 if"
+                .to_string(),
+        }),
+        _ => check_partition_exit_node(node, errors),
+    }
+}
+
+/// 段内任何深度都不允许提前离开函数（return / ?）。
+fn check_partition_exit_node(node: &Node, errors: &mut Vec<CheckError>) {
+    match node.kind {
+        NodeKind::Unary if node.text.as_deref() == Some("return") => errors.push(CheckError {
+            start: node.start,
+            message: "分区循环体内不能使用 return（见 0031 D7.2）：等于提前离开一个可能正在跑别的段的任务组；要提前结束就用 continue，或用分区序号索引的容器带出结果"
+                .to_string(),
+        }),
+        NodeKind::Postfix if node.text.as_deref() == Some("?") => errors.push(CheckError {
+            start: node.start,
+            message: "分区循环体内不能使用 ? 传播（见 0031 D7.2）：段内没有可传播的目标；改用 switch 显式处理"
+                .to_string(),
+        }),
+        _ => {}
     }
 }
 

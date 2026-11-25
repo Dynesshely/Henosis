@@ -283,6 +283,24 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
         });
     }
 
+    // 9. 分区循环的跨段共享写（0031 D7.3）。
+    //    禁止：对**外层**变量的赋值、以及对非分区序号下标的写入——
+    //    这些在顺序执行下「看起来对」，一旦真并行就会静默给出错误结果。
+    //    允许：以分区序号索引的写入（sum[i] = …，0005:85 的正规带出方式）、
+    //    Cell 的 jump / advance（不是赋值语句，天然不会被这里扫到）、
+    //    段内自己声明的局部变量。
+    for (start, message) in partition_shared_writes(&parsed.root) {
+        let byte = parsed.tokens.get(start).map(|t| t.start).unwrap_or(0);
+        out.push(Diagnostic {
+            line: line_of(src, byte),
+            column: column_of(src, byte),
+            length: 1,
+            severity: Severity::Error,
+            code: "partition/shared-write",
+            message,
+        });
+    }
+
     out.sort_by_key(|d| (d.line, d.column));
     out
 }
@@ -336,6 +354,187 @@ fn is_side_effect_free(node: &Node) -> bool {
         // 下标只是读元素；元素本身与下标都要只读
         NodeKind::Index => node.children.iter().all(is_side_effect_free),
         _ => false,
+    }
+}
+
+/// 分区循环体内的跨段共享写（0031 D7.3）。
+///
+/// 判据（允许 / 禁止），与 0031 D7.3 的表逐行对应：
+///
+/// | 写入目标 | 结果 |
+/// |---|---|
+/// | `sum[i] = …` / `m[i][k] = …`，下标**含分区序号** | 允许（0005:85 的正规带出方式） |
+/// | `Cell` 上的 `jump` / `advance` | 允许（显式共享原语，不是赋值） |
+/// | 段内自己声明的局部变量、段内新建的容器 | 允许（不跨段） |
+/// | 外层 `var` / `let` 的重新绑定 | 禁止 |
+/// | 外层容器的非分区序号下标 | 禁止 |
+///
+/// 这条规则是 0031「先检查、后并行」的落点：顺序执行下这类程序看起来全对
+/// （cx14 输出 21 / 21），真并行时会静默给出错误结果。
+fn partition_shared_writes(root: &Node) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    fn walk(node: &Node, out: &mut Vec<(usize, String)>) {
+        if node.kind == NodeKind::For {
+            if let Some(partition) = partition_of(node) {
+                let bindings = for_bindings(node);
+                // `for i, x in …` 的第一个绑定是分区序号；只写 x 时没有序号可用
+                let index_name = if bindings.len() >= 2 {
+                    Some(bindings[0].clone())
+                } else {
+                    None
+                };
+                if let Some(body) = node
+                    .children
+                    .iter()
+                    .find(|c| c.kind == NodeKind::Block || c.kind == NodeKind::ExprStmt)
+                {
+                    let mut locals: std::collections::HashSet<String> =
+                        bindings.iter().cloned().collect();
+                    collect_partition_locals(body, &mut locals);
+                    scan_partition_writes(body, index_name.as_deref(), &locals, partition, out);
+                }
+            }
+        }
+        for child in &node.children {
+            walk(child, out);
+        }
+    }
+    walk(root, &mut out);
+    out
+}
+
+fn partition_of(for_node: &Node) -> Option<&Node> {
+    for_node
+        .children
+        .iter()
+        .filter(|c| c.kind == NodeKind::ForClause)
+        .flat_map(|clause| clause.children.iter())
+        .find(|c| c.kind == NodeKind::Partition)
+}
+
+fn for_bindings(for_node: &Node) -> Vec<String> {
+    for_node
+        .children
+        .iter()
+        .filter(|c| c.kind == NodeKind::ForClause)
+        .filter_map(|clause| clause.children.first())
+        .filter(|pattern| pattern.kind == NodeKind::Pattern)
+        .flat_map(|pattern| pattern.children.iter())
+        .filter_map(|c| c.text.clone())
+        .collect()
+}
+
+/// 分区体内自己声明的名字（let / var / 内层循环绑定）：这些写入不跨段。
+fn collect_partition_locals(node: &Node, locals: &mut std::collections::HashSet<String>) {
+    if node.kind == NodeKind::Decl {
+        if let Some(name) = &node.text {
+            locals.insert(name.clone());
+        }
+    }
+    if node.kind == NodeKind::For {
+        for name in for_bindings(node) {
+            locals.insert(name);
+        }
+    }
+    for child in &node.children {
+        collect_partition_locals(child, locals);
+    }
+}
+
+fn is_assignment_op(op: &str) -> bool {
+    matches!(op, "=" | "+=" | "-=" | "*=" | "/=" | "%=")
+}
+
+fn scan_partition_writes(
+    node: &Node,
+    index_name: Option<&str>,
+    locals: &std::collections::HashSet<String>,
+    partition: &Node,
+    out: &mut Vec<(usize, String)>,
+) {
+    // 嵌套的分区循环是 check 的错误（D7.2）；这里仍然只看外层，避免重复报
+    if node.kind == NodeKind::For && partition_of(node).is_some() {
+        return;
+    }
+    if node.kind == NodeKind::Binary {
+        let op = node.text.as_deref().unwrap_or_default();
+        if is_assignment_op(op) {
+            if let Some(target) = node.children.first() {
+                check_write_target(target, index_name, locals, node, partition, out);
+            }
+        }
+    }
+    for child in &node.children {
+        scan_partition_writes(child, index_name, locals, partition, out);
+    }
+}
+
+fn check_write_target(
+    target: &Node,
+    index_name: Option<&str>,
+    locals: &std::collections::HashSet<String>,
+    partition: &Node,
+    assign: &Node,
+    out: &mut Vec<(usize, String)>,
+) {
+    let _ = partition;
+    match target.kind {
+        NodeKind::Name => {
+            let name = target.text.clone().unwrap_or_default();
+            if locals.contains(&name) {
+                return;
+            }
+            out.push((
+                assign.start,
+                format!(
+                    "分区循环体内不能改写外层变量 {name}：这会形成跨段共享状态，而分段执行顺序不作保证（0031 D7.3）；要共享请用 Cell，或用分区序号索引的容器（sum[i] = …）带出结果"
+                ),
+            ));
+        }
+        NodeKind::Index => {
+            // 顺着嵌套下标找根名字与全部下标表达式：`m[i][k]` 的 i 也算「以分区序号索引」
+            let mut indices: Vec<&Node> = Vec::new();
+            let mut cursor = target;
+            loop {
+                match cursor.kind {
+                    NodeKind::Index => {
+                        if let Some(index) = cursor.children.get(1) {
+                            indices.push(index);
+                        }
+                        match cursor.children.first() {
+                            Some(base) => cursor = base,
+                            None => return,
+                        }
+                    }
+                    NodeKind::Name => break,
+                    _ => return,
+                }
+            }
+            let base = cursor.text.clone().unwrap_or_default();
+            if locals.contains(&base) {
+                return;
+            }
+            let keyed_by_part = match index_name {
+                Some(name) => indices.iter().any(|index| {
+                    index.kind == NodeKind::Name && index.text.as_deref() == Some(name)
+                }),
+                None => false,
+            };
+            if keyed_by_part {
+                return;
+            }
+            let hint = match index_name {
+                Some(name) => format!("下标里没有分区序号 {name}"),
+                None => "循环头没有绑定分区序号（应写成 for i, x in …）".to_string(),
+            };
+            out.push((
+                assign.start,
+                format!(
+                    "分区循环体内不能按非分区序号下标写外层容器 {base}（{hint}）：这会形成跨段共享状态，而分段执行顺序不作保证（0031 D7.3）；要共享请用 Cell"
+                ),
+            ));
+        }
+        _ => {}
     }
 }
 
@@ -441,6 +640,61 @@ mod tests {
         // 语句层 then 是隐式块，不是 NodeKind::Then，不报
         let found = codes("var n = 1 then while n < 3 { n += 1 }\n");
         assert!(!found.contains(&"then/discarded-value"), "{found:?}");
+    }
+
+
+    /// 0031 D7.3：跨段共享写。
+    ///
+    /// 允许：以分区序号索引的写入（0005:85 的正规带出方式）、Cell、段内局部变量。
+    /// 禁止：外层变量的重新绑定、外层容器的非分区序号下标。
+    #[test]
+    fn allows_writes_keyed_by_the_part_number() {
+        // 0005:85 的正规带出方式
+        let found = codes(
+            "let arr = [1, 2, 3, 4, 5, 6]\nvar sum = [0, 0, 0]\nfor i, x in arr with 3 parts {\n    sum[i] += x\n}\nprint(sum)\n",
+        );
+        assert!(!found.contains(&"partition/shared-write"), "{found:?}");
+
+        // 嵌套下标里含分区序号（m[i][k]）
+        let found = codes(
+            "var m = [[0, 0], [0, 0]]\nlet xs = [1, 2]\nfor i, x in xs with 2 parts {\n    m[i][0] += x\n}\nprint(m)\n",
+        );
+        assert!(!found.contains(&"partition/shared-write"), "{found:?}");
+
+        // Cell 是显式共享原语
+        let found = codes(
+            "let xs = [1, 2, 3]\nlet total = Cell(0)\nfor i, x in xs with 2 parts {\n    total.advance(.after, x)\n}\nprint(total.value)\n",
+        );
+        assert!(!found.contains(&"partition/shared-write"), "{found:?}");
+
+        // 段内自己声明的变量
+        let found = codes(
+            "let xs = [1, 2, 3]\nfor i, x in xs with 2 parts {\n    var local = 0\n    local += x\n    print(local)\n}\n",
+        );
+        assert!(!found.contains(&"partition/shared-write"), "{found:?}");
+    }
+
+    #[test]
+    fn forbids_writes_to_outer_bindings_from_a_partition_body() {
+        let found = codes(
+            "let xs = [1, 2, 3, 4]\nvar total = 0\nfor i, x in xs with 2 parts {\n    total += x\n}\nprint(total)\n",
+        );
+        assert!(found.contains(&"partition/shared-write"), "{found:?}");
+    }
+
+    #[test]
+    fn forbids_writes_not_keyed_by_the_part_number() {
+        let found = codes(
+            "let xs = [1, 2, 3, 4]\nvar sum = [0, 0]\nfor i, x in xs with 2 parts {\n    sum[0] += x\n}\nprint(sum)\n",
+        );
+        assert!(found.contains(&"partition/shared-write"), "{found:?}");
+    }
+
+    /// 分区循环外的写入不受影响（这条规则只管分区循环体内）。
+    #[test]
+    fn regular_loops_may_still_write_outer_bindings() {
+        let found = codes("var total = 0\nfor x in [1, 2, 3] {\n    total += x\n}\nprint(total)\n");
+        assert!(!found.contains(&"partition/shared-write"), "{found:?}");
     }
 
     #[test]
