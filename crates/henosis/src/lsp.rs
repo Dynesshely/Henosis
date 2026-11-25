@@ -1,8 +1,9 @@
 //! 最小 LSP 服务（stdio + JSON-RPC），契约见 docs/ecosystem/lsp.md。
 //!
 //! 已实现：initialize / didOpen / didChange / didClose（诊断）、formatting、
-//! documentSymbol、completion（基础）、shutdown / exit。
-//! 未实现：semanticTokens、definition、hover、codeAction。
+//! documentSymbol、completion（基础）、hover（声明 + 内置词法）、semanticTokens、
+//! definition、shutdown / exit。
+//! 未实现：codeAction。
 
 use crate::fmt::{format_source, normalize_spacing, reindent};
 use crate::json::{self, Json};
@@ -323,33 +324,30 @@ fn handle(
             let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Null)] };
             let byte = position_to_byte(text, &position);
             match word_at(text, byte) {
-                Some((start, end, word)) => match find_symbol(text, &word, start) {
-                    Some((kind, type_name, decl)) => {
-                        let mut value = format!("{kind} {word}");
-                        if let Some(ty) = type_name {
-                            value.push_str(&format!(": {ty}"));
+                Some((start, end, word)) => {
+                    // 内建词法要知道前一个字符：`.trace` 这类选项集成员只在点号后成立。
+                    let prev = text[..start].chars().next_back();
+                    match find_symbol(text, &word, start) {
+                        Some((kind, type_name, _decl)) => {
+                            let mut value = format!("{kind} {word}");
+                            if let Some(ty) = type_name {
+                                value.push_str(&format!(": {ty}"));
+                            }
+                            vec![hover_response(
+                                id,
+                                text,
+                                start,
+                                end,
+                                &format!("```henosis\n{value}\n```"),
+                            )]
                         }
-                        let (line, character) = offset_position(text, start);
-                        let (end_line, end_character) = offset_position(text, end);
-                        vec![respond(
-                            id,
-                            Json::Obj(vec![
-                                (
-                                    "contents".into(),
-                                    Json::Obj(vec![
-                                        ("kind".into(), Json::Str("markdown".into())),
-                                        ("value".into(), Json::Str(format!("```henosis\n{value}\n```"))),
-                                    ]),
-                                ),
-                                (
-                                    "range".into(),
-                                    range_json(line, character, end_line, end_character),
-                                ),
-                            ]),
-                        )]
+                        // 声明里找不到（关键字 / 内建类型 / 内建函数 / 日志级别）时回落到内建词法表。
+                        None => match builtin_hover(&word, prev) {
+                            Some(markdown) => vec![hover_response(id, text, start, end, &markdown)],
+                            None => vec![respond(id, Json::Null)],
+                        },
                     }
-                    None => vec![respond(id, Json::Null)],
-                },
+                }
                 None => vec![respond(id, Json::Null)],
             }
         }
@@ -748,6 +746,236 @@ fn find_symbol(text: &str, word: &str, at: usize) -> Option<(String, Option<Stri
     ))
 }
 
+/// hover 响应的统一外壳：Markdown 正文 + 覆盖光标所在词的范围。
+fn hover_response(id: Option<&Json>, text: &str, start: usize, end: usize, markdown: &str) -> String {
+    let (line, character) = offset_position(text, start);
+    let (end_line, end_character) = offset_position(text, end);
+    respond(
+        id,
+        Json::Obj(vec![
+            (
+                "contents".into(),
+                Json::Obj(vec![
+                    ("kind".into(), Json::Str("markdown".into())),
+                    ("value".into(), Json::Str(markdown.to_string())),
+                ]),
+            ),
+            (
+                "range".into(),
+                range_json(line, character, end_line, end_character),
+            ),
+        ]),
+    )
+}
+
+/// `describe_json()` 的 `type_aliases`：别名 → 规范名。
+///
+/// 解析失败时返回空表：宁可少一条 hover，也不在 LSP 里手抄一份别名对照。
+fn type_alias_pairs() -> Vec<(String, String)> {
+    let Some(described) = json::parse(&crate::parser::describe_json()) else {
+        return Vec::new();
+    };
+    let Some(Json::Obj(items)) = described.get("type_aliases") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|(alias, target)| Some((alias.clone(), target.as_str()?.to_string())))
+        .collect()
+}
+
+/// `describe_json()` 的 `builtin_types`。
+fn builtin_type_names() -> Vec<String> {
+    let Some(described) = json::parse(&crate::parser::describe_json()) else {
+        return Vec::new();
+    };
+    described
+        .get("builtin_types")
+        .map(|list| {
+            list.as_arr()
+                .iter()
+                .filter_map(|item| item.as_str().map(|name| name.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 内建类型的一句话说明。键是规范名（别名的目标），缺键时走兜底。
+fn builtin_type_doc(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Integer" => "任意精度整数，溢出自动提升。",
+        "Number" => "双精度浮点（`f64`）；与整数混算时按需提升成 `Number`。",
+        "Text" => "UTF-8 存储、grapheme 感知索引的不可变文本序列。",
+        "Boolean" => "布尔值：`true` / `false`。",
+        "None" => "单元类型：只表示「没有值」（函数不返回值时的结果类型）。",
+        "List" => "有序序列 `List<T>`；下标从 0 开始，长度用 `.length`。",
+        "Map" => "键值表 `Map<K, V>`；用 `{ \"k\": v }` 建，遍历用 `.entries()`。",
+        "Result" => "可能失败的结果 `Result<T, E>`：`Ok(v)` 或 `Err(e)`，用 `switch` 分支取出。",
+        "DateTime" => "瞬时 + 显式偏移（内部按 UTC 基准）；`DateTime.now()` 返回 UTC。",
+        "Duration" => "精确时长；日历月 / 年不在该类型里。",
+        _ => return None,
+    })
+}
+
+/// 内建类型的 hover：先用 `builtin_types` + `type_aliases` 校验，再补说明与别名。
+///
+/// `DateTime` / `Duration` 不在 `builtin_types`（它们在 stdlib 的 time 模块里定义），
+/// 存在性用生成的成员表确认——同样是既有事实源，不在这里另立清单。
+fn builtin_type_hover(word: &str) -> Option<String> {
+    let aliases = type_alias_pairs();
+    let canonical = aliases
+        .iter()
+        .find(|(alias, _)| alias == word)
+        .map(|(_, target)| target.clone())
+        .unwrap_or_else(|| word.to_string());
+    let in_describe = builtin_type_names().iter().any(|name| *name == canonical);
+    let in_stdlib_table = matches!(canonical.as_str(), "DateTime" | "Duration")
+        && crate::stdlib_members::STD_MEMBERS
+            .iter()
+            .any(|(facade, _)| *facade == canonical);
+    if !in_describe && !in_stdlib_table {
+        return None;
+    }
+    let doc = builtin_type_doc(&canonical).unwrap_or("语言内建类型。");
+    let mut out = format!("**内建类型** `{canonical}`\n\n{doc}");
+    if word != canonical {
+        out.push_str(&format!("\n\n`{word}` 是 `{canonical}` 的别名。"));
+    }
+    let names: Vec<&str> = aliases
+        .iter()
+        .filter(|(_, target)| *target == canonical)
+        .map(|(alias, _)| alias.as_str())
+        .collect();
+    if !names.is_empty() && word == canonical {
+        let list: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+        out.push_str(&format!("\n\n别名：{}", list.join("、")));
+    }
+    Some(out)
+}
+
+/// 内建函数的一句话说明（签名另取，见 `builtin_fn_hover`）。
+fn builtin_fn_doc(name: &str) -> &'static str {
+    match name {
+        "print" => "把各实参依次写到标准输出，末尾补一个换行；返回 `None`。",
+        "write" => "把各实参依次写到标准输出，**不**补换行；返回 `None`。",
+        _ => "解释器直接分派的内建函数。",
+    }
+}
+
+/// 内建函数的 hover：签名 + 一句话。
+///
+/// `print` / `write` 的签名取补全表的同一份（`completion::BUILTIN_FNS`）；
+/// `assert` 是一元运算符形态、`log` 是 stdlib 的自由函数入口，签名在文档里。
+fn builtin_fn_hover(word: &str) -> Option<String> {
+    if let Some((_, signature, _)) = crate::completion::BUILTIN_FNS
+        .iter()
+        .find(|(name, _, _)| *name == word)
+    {
+        return Some(format!("```henosis\n{signature}\n```\n\n{}", builtin_fn_doc(word)));
+    }
+    match word {
+        "assert" => Some(
+            "```henosis\nassert condition\n```\n\n一元运算符形态的断言：条件为真时原样返回该值，否则抛运行时错误「断言失败」。"
+                .to_string(),
+        ),
+        "log" => Some(
+            "```henosis\nlog(message: String, level: Log.level = .info, fields: Map<String, Json> = {}) -> None\n```\n\n写一条带级别与结构化字段的诊断日志（级别缺省 `.info`，字段缺省空表），输出到标准错误；程序里自己声明了 `log(...)` 时让位给用户的函数。"
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
+/// 关键字的一句话说明。
+///
+/// 清单来自 `parser::keyword_list()`（`describe --json` 的同源清单），本函数只补文案：
+/// 表里没有的词条由调用方兜底成「关键字 `X`」，不会静默返回 null。
+fn keyword_doc(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "let" => "只读绑定：绑定之后不能再指向别的值（改内容仍合法，见 0022）。",
+        "var" => "可变绑定：绑定之后可以重新赋值。",
+        "const" => "只读绑定（与 `let` 同为浅不可变）：不能重新绑定，元素内容仍可修改。",
+        "fn" => "函数声明：`fn 名字(参数: 类型) -> 返回类型 { 体 }`，单表达式体可写 `=>`。",
+        "record" => "记录声明：一组具名字段的数据形状，按值传递。",
+        "class" => "类声明：可带内联构造参数、实现接口，成员方法写进体内。",
+        "interface" => "接口声明：一组方法签名（可带默认实现），由 `class` 通过 `implements` 实现。",
+        "extend" => "给已有类型（含 `record`）追加方法：`extend 类型 { fn ... }`。",
+        "if" => "条件语句：`if 条件 then 表达式` 或 `if 条件 { 块 } else { 块 }`。",
+        "for" => "循环语句：`for x in 区间 { 块 }`，区间用 `..`（左闭右开）或 `...`（左闭右闭）。",
+        "while" => "循环语句：条件为真时重复执行体；条件每轮重新求值。",
+        "switch" => "分支语句：按 union 变体 / 结果 / 字面量匹配，分支用 `=>` 引出。",
+        "when" => "语句级守卫（0028）：`stmt when cond` ≡ `if cond then stmt`；只能用在语句上，守卫范围是整个左侧表达式。",
+        "then" => "语句序列器与表达式序列器（0028）：语句层把多条语句串成隐式块；表达式层 `a then b` 先求 a 并留住它、执行 b、**值取左侧 a**（与 Kotlin 的 `also` 同义）。",
+        "break" => "跳出当前循环；也可写 `break when 条件` 作守卫。",
+        "continue" => "跳过本轮剩余部分，进入下一轮循环。",
+        "return" => "从当前函数返回；裸 `return` 返回 `None`。",
+        _ => return None,
+    })
+}
+
+/// 日志级别的选项集成员（`.trace` / `.debug` / `.info` / `.warn` / `.error`）。
+///
+/// 只在点号之后成立（`.error`），裸名字 `error` 不是关键字；顺序取自 `log::LEVELS`。
+fn log_level_hover(word: &str, prev: Option<char>) -> Option<String> {
+    if prev != Some('.') {
+        return None;
+    }
+    let levels = crate::log::LEVELS;
+    let index = levels.iter().position(|level| *level == word)?;
+    let chain = levels.join(" < ");
+    let rank = index + 1;
+    let total = levels.len();
+    Some(format!(
+        "**日志级别** `.{word}`\n\n严重度第 {rank}/{total} 档。级别顺序（严重度递增）：`{chain}`；默认阈值 `info`，低于阈值的记录在格式化之前就被丢弃。"
+    ))
+}
+
+/// 内置词法的 hover：关键字 / 内建类型 / 内建函数 / 日志级别选项集成员。
+///
+/// 只覆盖**词法层**就能确定的说明（不查符号表、不做类型推导）：`find_symbol` 已经在
+/// 声明里找过一遍，这里是它返回 None 之后的回落。名单一律来自既有事实源——
+/// `parser::keyword_list()`、`describe_json()` 的 `builtin_types` / `type_aliases`、
+/// 生成的 stdlib 成员表、`log::LEVELS`——本函数只补文案，不造第二份清单。
+fn described_keywords() -> Vec<String> {
+    let mut words: Vec<String> = crate::parser::keyword_list()
+        .into_iter()
+        .map(|word| word.to_string())
+        .collect();
+    // `return` / `assert` 是一元运算符形态的关键字：它们不在 keyword_list()，
+    // 而在 describe --json 的 unary_operators 里（同一份描述的同源字段）。
+    if let Some(described) = json::parse(&crate::parser::describe_json()) {
+        for item in described.get("unary_operators").map(|v| v.as_arr()).unwrap_or(&[]) {
+            if let Some(word) = item.as_str() {
+                if !words.iter().any(|existing| existing == word) {
+                    words.push(word.to_string());
+                }
+            }
+        }
+    }
+    words
+}
+
+fn builtin_hover(word: &str, prev: Option<char>) -> Option<String> {
+    if let Some(markdown) = log_level_hover(word, prev) {
+        return Some(markdown);
+    }
+    // 顺序：有关键字文案 ⇒ 关键字；否则 (assert 这类) 内建函数签名；再否则类型。
+    // 关键字表里没有文案的词条最后兜底成「关键字 X」，不静默 null。
+    if let Some(doc) = keyword_doc(word) {
+        return Some(format!("**关键字** `{word}`\n\n{doc}"));
+    }
+    if let Some(markdown) = builtin_fn_hover(word) {
+        return Some(markdown);
+    }
+    if let Some(markdown) = builtin_type_hover(word) {
+        return Some(markdown);
+    }
+    if described_keywords().iter().any(|keyword| keyword == word) {
+        return Some(format!("**关键字** `{word}`\n\n语言关键字（暂无逐条说明）。"));
+    }
+    None
+}
+
 fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
     let rest = uri.strip_prefix("file:///")?;
     let decoded = rest.replace("%20", " ");
@@ -1098,5 +1326,86 @@ mod nav_tests {
         let (kind, _, decl) = find_symbol(text, "area", text.len() - 3).unwrap();
         assert_eq!(kind, "fn");
         assert_eq!(&text[decl..decl + 4], "area");
+    }
+
+    /// 声明关键字要有说明，`var` 注明可变、`const` 注明只读。
+    #[test]
+    fn builtin_hover_covers_binding_keywords() {
+        for word in ["let", "var", "const", "fn", "record", "class", "interface", "extend"] {
+            let hover = builtin_hover(word, None).unwrap_or_else(|| panic!("{word} 没有 hover"));
+            assert!(hover.contains("关键字"), "{word}: {hover}");
+            assert!(hover.contains(word), "{word}: {hover}");
+        }
+        assert!(builtin_hover("var", None).unwrap().contains("可变"));
+        assert!(builtin_hover("const", None).unwrap().contains("只读"));
+    }
+
+    /// 控制关键字：`when` 与 `then` 必须提到 0028。
+    #[test]
+    fn builtin_hover_covers_control_keywords() {
+        for word in ["if", "for", "while", "switch", "when", "then", "break", "continue", "return"] {
+            let hover = builtin_hover(word, None).unwrap_or_else(|| panic!("{word} 没有 hover"));
+            assert!(hover.contains("关键字"), "{word}: {hover}");
+        }
+        assert!(builtin_hover("when", None).unwrap().contains("0028"));
+        let then = builtin_hover("then", None).unwrap();
+        assert!(then.contains("0028"), "{then}");
+        assert!(then.contains("左侧"), "then 要说明值取左侧：{then}");
+    }
+
+    /// 关键字表里没有文案的词条不能静默 null。
+    #[test]
+    fn keyword_hover_falls_back_instead_of_null() {
+        let hover = builtin_hover("transaction", None).expect("缺文案的关键字必须兜底");
+        assert!(hover.contains("关键字"), "{hover}");
+        assert!(hover.contains("transaction"), "{hover}");
+    }
+
+    /// 内建类型：说明里的别名必须来自 describe_json 的 type_aliases。
+    #[test]
+    fn builtin_hover_covers_types_with_describe_aliases() {
+        for name in ["Integer", "Text", "Number", "Boolean", "List", "Map", "Result", "DateTime", "Duration"] {
+            let hover = builtin_hover(name, None).unwrap_or_else(|| panic!("{name} 没有 hover"));
+            assert!(hover.contains("内建类型"), "{name}: {hover}");
+            assert!(hover.contains(name), "{name}: {hover}");
+        }
+        let aliases = type_alias_pairs();
+        assert!(!aliases.is_empty(), "type_aliases 没解析出来");
+        for (alias, target) in &aliases {
+            let hover = builtin_hover(alias, None).unwrap_or_else(|| panic!("别名 {alias} 没有 hover"));
+            assert!(hover.contains(target.as_str()), "{alias} → {target}: {hover}");
+        }
+    }
+
+    /// 内建函数要有签名，且 print / write 的签名与补全表同源。
+    #[test]
+    fn builtin_hover_covers_builtin_functions() {
+        assert!(builtin_hover("print", None).unwrap().contains("print(...) -> None"));
+        assert!(builtin_hover("write", None).unwrap().contains("write(...) -> None"));
+        assert!(builtin_hover("assert", None).unwrap().contains("assert condition"));
+        assert!(builtin_hover("log", None).unwrap().contains("log(message: String"));
+    }
+
+    /// 日志级别只在点号之后成立，且顺序要把 5 档写清。
+    #[test]
+    fn builtin_hover_covers_log_levels_only_after_dot() {
+        for level in crate::log::LEVELS {
+            let hover = builtin_hover(level, Some('.')).unwrap_or_else(|| panic!(".{level} 没有 hover"));
+            assert!(hover.contains("trace < debug < info < warn < error"), "{hover}");
+        }
+        assert!(builtin_hover("error", None).is_none(), "裸名字不该当级别");
+    }
+
+    /// 走完整条 LSP 路径：关键字 hover 的 range 覆盖光标所在词。
+    #[test]
+    fn hover_over_keyword_returns_markdown_with_range() {
+        let text = "fn f() {\n    var n = 1\n}\n";
+        let mut state = ServerState::default();
+        state.docs.insert("file:///a.henosis".to_string(), text.to_string());
+        let params = json::parse(r#"{"textDocument":{"uri":"file:///a.henosis"},"position":{"line":1,"character":6}}"#).unwrap();
+        let out = handle("textDocument/hover", &params, &mut state, Some(&Json::Num(1.0)));
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].contains("markdown"), "{}", out[0]);
+        assert!(out[0].contains("可变"), "{}", out[0]);
     }
 }
