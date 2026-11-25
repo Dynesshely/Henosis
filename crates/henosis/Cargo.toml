@@ -14,3 +14,7 @@ path = "src/main.rs"
 [dependencies]
 regex = "1"
 ureq = { version = "2", default-features = false, features = ["tls"] }
+# IANA 时区数据（内置 tzdata）：at(zone) / zone 的唯一数据源，
+# 口径见 docs/stdlib/core/time.md「实现说明：时区数据源」。
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "0.10"

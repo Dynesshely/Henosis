@@ -2494,6 +2494,18 @@ impl<'a> Interp<'a> {
                 if let Some((_, value)) = fields.iter().find(|(f, _)| f == field_name) {
                     return Ok(value.clone());
                 }
+                // t.zone：IANA 名回名字；固定偏移构造的**没有名字**，回其偏移文本
+                // （"+08:00" / "UTC"），不编造一个假区域名（见 time.md 函数表）
+                if type_name == "DateTime" && field_name == "zone" {
+                    if let Some(name) = crate::time::zone_name_of(&receiver) {
+                        return Ok(Value::Str(name.to_string()));
+                    }
+                    let offset = match Self::field(&receiver, "offsetMinutes") {
+                        Value::Int(v) => i64::try_from(v).unwrap_or(0),
+                        _ => 0,
+                    };
+                    return Ok(Value::Str(crate::time::zone_text(offset)));
+                }
                 // t.unix：**派生属性**（不是存储字段），自 epoch 的整秒（见 time.md）
                 if type_name == "DateTime" && field_name == "unix" {
                     let millis = match Self::field(&receiver, "unixMillis") {
@@ -3211,7 +3223,8 @@ impl<'a> Interp<'a> {
                     },
                     _ => return Err(self.err(start, "add 需要 Duration")),
                 };
-                crate::time::datetime_value((millis + delta) as i64, offset as i64)
+                // 带区域名的 DateTime 按 tzdata 在新瞬时重新求偏移（跨夏令时不留过期偏移）
+                crate::time::datetime_shifted(receiver, (millis + delta) as i64)
             }
             "until" => {
                 let other = match args.first() {
@@ -3231,17 +3244,23 @@ impl<'a> Interp<'a> {
                 crate::time::datetime_value(millis as i64, new_offset as i64)
             }
             // t.at(zone)：换呈现偏移，瞬时不变（见 time.md 函数表）
-            // 目前只支持固定偏移（"+08:00" / "UTC"）；IANA 名需要时区数据库。
+            // 固定偏移（"UTC" / "+08:00"）直接用；IANA 名按 tzdata 在**这个瞬时**求偏移（含夏令时）。
             "at" => {
                 let zone = match args.first() {
                     Some(Value::Str(text)) => text.clone(),
                     _ => return Err(self.err(start, "at 需要时区名")),
                 };
-                match crate::time::parse_offset_zone(&zone) {
-                    Some(offset) => crate::time::datetime_value(millis as i64, offset),
-                    None => {
-                        return Err(self.err(start, crate::time::zone_unsupported_message(&zone)))
-                    }
+                match crate::time::resolve_zone(&zone, millis as i64) {
+                    Ok(resolved) => match resolved.name {
+                        // 固定偏移构造的没有名字；IANA 名记住区域名，供 t.zone 回名
+                        Some(name) => crate::time::datetime_value_with_zone(
+                            millis as i64,
+                            resolved.offset_minutes,
+                            Some(name),
+                        ),
+                        None => crate::time::datetime_value(millis as i64, resolved.offset_minutes),
+                    },
+                    Err(message) => return Err(self.err(start, message)),
                 }
             }
             // t.part(.year)：闭合选项集，按当前偏移读日历字段（见 time.md 函数表）
@@ -3277,7 +3296,8 @@ impl<'a> Interp<'a> {
                 else {
                     return Err(self.err(start, "truncate 的结果超出范围"));
                 };
-                crate::time::datetime_value(truncated, offset as i64)
+                // 固定偏移不变；带区域名的按 tzdata 在结果瞬时重新求偏移
+                crate::time::datetime_shifted(receiver, truncated)
             }
             // t.unix：自 epoch 的整秒（属性，不带括号；属性读取见 member_property）
             "unix" => Value::Int(crate::time::unix_seconds(millis as i64) as i128),

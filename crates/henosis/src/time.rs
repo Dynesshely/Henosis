@@ -1,7 +1,8 @@
-//! 日期时间的底层换算（无第三方依赖）。
+//! 日期时间的底层换算与 IANA 时区解析。
 //!
 //! 表示：`unixMillis`（自 1970-01-01T00:00:00Z 起的毫秒）+ `offsetMinutes`（相对 UTC 的偏移）。
 //! 公历换算用 Howard Hinnant 的 days_from_civil / civil_from_days。
+//! IANA 名与夏令时由 `chrono-tz` 内置的 tzdata 解析（口径见 time.md「实现说明：时区数据源」）。
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Parts {
@@ -248,8 +249,8 @@ pub fn truncate_millis(unix_millis: i64, offset_minutes: i64, unit: i32) -> Opti
 
 /// `t.at(zone)` 的**固定偏移**形式：`UTC` / `Z` / `GMT` / `±HH:MM` / `±HHMM` / `±HH`。
 ///
-/// IANA 名（`Asia/Hong_Kong`）需要时区数据库，数据源未定（见 time.md「待定」），
-/// 因此这里返回 None 交给调用方报「不支持」，而不是静默当成 UTC。
+/// 只认固定偏移；IANA 名（`Asia/Hong_Kong`）交给 `resolve_zone`。这里返回 None 是
+/// 「不是固定偏移写法」的信号，调用方据此转去查 tzdata，而不是静默当成 UTC。
 pub fn parse_offset_zone(text: &str) -> Option<i64> {
     let text = text.trim();
     match text {
@@ -283,9 +284,152 @@ pub fn parse_offset_zone(text: &str) -> Option<i64> {
     Some(sign * (hours * 60 + minutes))
 }
 
-/// `t.at(zone)` 遇到非固定偏移时的统一报错文案（三路逐字节一致）。
-pub fn zone_unsupported_message(zone: &str) -> String {
-    format!("不支持时区 {zone}：IANA 时区需要时区数据库（见 time.md「待定」），目前只支持固定偏移（如 \"+08:00\" / \"UTC\"）")
+/// `t.at(zone)` 的解析结果：呈现偏移 + 区域名（固定偏移构造的**没有名字**）。
+pub struct ZoneResolved {
+    pub offset_minutes: i64,
+    pub name: Option<String>,
+}
+
+/// `t.at(zone)`：接受 IANA 名与固定偏移两种形态（见 time.md 函数表）。
+///
+/// - 固定偏移（`"UTC"` / `"+08:00"` / `"+0800"` / `"+09"`）直接用给定位移，**没有名字**；
+/// - IANA 名（`"Asia/Hong_Kong"`）按 tzdata 在 `unix_millis` **这个瞬时**求偏移（含夏令时），
+///   瞬时本身不变，只换呈现；
+/// - 认不出的名字返回带候选的报错（拼写错误是主要诱因）。
+pub fn resolve_zone(zone: &str, unix_millis: i64) -> Result<ZoneResolved, String> {
+    let text = zone.trim();
+    if text.is_empty() {
+        return Err(
+            "at 的时区名不能为空（例：\"Asia/Hong_Kong\" / \"+08:00\" / \"UTC\"）".to_string(),
+        );
+    }
+    if let Some(offset_minutes) = parse_offset_zone(text) {
+        return Ok(ZoneResolved {
+            offset_minutes,
+            name: None,
+        });
+    }
+    match chrono_tz::Tz::from_str(text) {
+        Ok(zone) => {
+            let Some(offset_minutes) = offset_minutes_at(zone, unix_millis) else {
+                return Err(format!("at: 瞬时 {unix_millis} 超出时区可表示范围"));
+            };
+            Ok(ZoneResolved {
+                offset_minutes,
+                name: Some(zone.name().to_string()),
+            })
+        }
+        Err(_) => Err(unknown_zone_message(text)),
+    }
+}
+
+/// tzdata 在**该 UTC 瞬时**的偏移（分钟）。
+///
+/// 夏令时切换点由 tzdata 决定：这里只问「此刻这个区域偏移多少」，不自己写规则。
+fn offset_minutes_at(zone: chrono_tz::Tz, unix_millis: i64) -> Option<i64> {
+    use chrono::{Offset as _, TimeZone as _};
+    let utc = chrono::DateTime::from_timestamp_millis(unix_millis)?.naive_utc();
+    let offset = zone.offset_from_utc_datetime(&utc).fix();
+    Some(offset.local_minus_utc() as i64 / 60)
+}
+
+/// `t.zone` 的偏移文本：**固定偏移构造的 DateTime 没有名字**。
+///
+/// 返回 `"UTC"`（偏移 0）或 `"±HH:MM"`，不编造一个假区域名。
+pub fn zone_text(offset_minutes: i64) -> String {
+    if offset_minutes == 0 {
+        return "UTC".to_string();
+    }
+    let sign = if offset_minutes < 0 { '-' } else { '+' };
+    let abs = offset_minutes.abs();
+    format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
+}
+
+/// 认不出的时区名：报错并给出最接近的候选（拼写错误是主要诱因）。
+pub fn unknown_zone_message(zone: &str) -> String {
+    let candidates = zone_candidates(zone);
+    if candidates.is_empty() {
+        return format!(
+            "未知时区 {zone}：tzdata 里没有这个名字（固定偏移写成 \"+08:00\" / \"UTC\"）"
+        );
+    }
+    let list = candidates
+        .iter()
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(" / ");
+    format!("未知时区 {zone}：最接近的候选是 {list}（固定偏移写成 \"+08:00\" / \"UTC\"）")
+}
+
+/// 原生后端（C / LLVM）只支持固定偏移：IANA 名在这里必须**明确报错**，
+/// 不能静默当成 UTC（口径见 time.md「原生后端边界」）。
+pub fn native_iana_unsupported_message(zone: &str) -> String {
+    format!(
+        "at({zone:?}) 需要 IANA 时区数据库：C / LLVM 后端只支持固定偏移（如 \"+08:00\" / \"UTC\"），\
+         请用解释器运行，或先把偏移算成固定写法（见 time.md「原生后端边界」）"
+    )
+}
+
+/// 原生后端遇到非固定偏移时的报错文案（C / LLVM 共用一份）：
+/// 认不出的名字与解释器**逐字节一致**，能认出的 IANA 名则明确说明后端边界。
+pub fn native_zone_error_message(zone: &str) -> String {
+    let text = zone.trim();
+    match chrono_tz::Tz::from_str(text) {
+        Ok(_) => native_iana_unsupported_message(text),
+        Err(_) => unknown_zone_message(text),
+    }
+}
+
+/// 候选区域名：先看「省略前缀的写法」是否命中（`"Hong_Kong"` → `"Asia/Hong_Kong"`），
+/// 再按编辑距离排序，最多给三个。
+fn zone_candidates(input: &str) -> Vec<&'static str> {
+    let needle = input.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let budget = (needle.len() / 3).max(2);
+    let mut scored: Vec<(usize, &'static str)> = chrono_tz::TZ_VARIANTS
+        .iter()
+        .filter_map(|zone| {
+            let name = zone.name();
+            let lower = name.to_ascii_lowercase();
+            let distance = if lower == needle {
+                0
+            } else if lower.ends_with(&needle) {
+                1
+            } else {
+                levenshtein(&needle, &lower)
+            };
+            (distance <= budget).then_some((distance, name))
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    // 只保留与最佳候选同一量级的名字：差一个字母的给两三个，差太远的干脆不给
+    let best = scored.first().map(|(distance, _)| *distance).unwrap_or(0);
+    let limit = (best + 1).max(2);
+    scored
+        .into_iter()
+        .filter(|(distance, _)| *distance <= limit)
+        .take(3)
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// 只用于候选提示的编辑距离（插入 / 删除 / 替换各计 1）。
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut current = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            current[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(current[j] + 1);
+        }
+        std::mem::swap(&mut prev, &mut current);
+    }
+    prev[b.len()]
 }
 
 /// `t.unix`：自 epoch 的**整秒**，向负无穷取整（与 `fromUnix` 往返一致）。
@@ -531,14 +675,83 @@ pub fn parse_iso(text: &str) -> Option<(i64, i64)> {
 }
 
 use crate::value::Value;
+use std::str::FromStr;
 
 pub fn datetime_value(unix_millis: i64, offset_minutes: i64) -> Value {
+    datetime_value_with_zone(unix_millis, offset_minutes, None)
+}
+
+/// 带区域名的 DateTime：多一个 `zoneName` 字段（`t.zone` 回名字的唯一来源）。
+///
+/// 固定偏移构造的 DateTime **不加**这个字段——它没有名字，`t.zone` 回偏移文本。
+pub fn datetime_value_with_zone(
+    unix_millis: i64,
+    offset_minutes: i64,
+    zone: Option<String>,
+) -> Value {
+    let mut fields = vec![
+        ("unixMillis".to_string(), Value::Int(unix_millis as i128)),
+        ("offsetMinutes".to_string(), Value::Int(offset_minutes as i128)),
+    ];
+    if let Some(name) = zone {
+        fields.push(("zoneName".to_string(), Value::Str(name)));
+    }
     Value::Record {
         name: "DateTime".to_string(),
-        fields: vec![
-            ("unixMillis".to_string(), Value::Int(unix_millis as i128)),
-            ("offsetMinutes".to_string(), Value::Int(offset_minutes as i128)),
-        ],
+        fields,
+    }
+}
+
+/// DateTime 身上记录的区域名；固定偏移构造的没有名字。
+pub fn zone_name_of(value: &Value) -> Option<&str> {
+    let Value::Record { name, .. } = value else {
+        return None;
+    };
+    if name != "DateTime" {
+        return None;
+    }
+    match record_field(value, "zoneName")? {
+        Value::Str(text) => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+fn record_int(value: &Value, field: &str) -> Option<i64> {
+    match record_field(value, field)? {
+        Value::Int(amount) => i64::try_from(*amount).ok(),
+        _ => None,
+    }
+}
+
+fn record_field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    match value {
+        Value::Record { fields, .. } => fields
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value),
+        _ => None,
+    }
+}
+
+/// 区域名在该瞬时的偏移；名字不在了（tzdata 改动 / 别名失效）时返回 None。
+pub fn offset_at_zone(zone: &str, unix_millis: i64) -> Option<i64> {
+    chrono_tz::Tz::from_str(zone)
+        .ok()
+        .and_then(|tz| offset_minutes_at(tz, unix_millis))
+}
+
+/// 把一个 DateTime 整体搬到 `new_unix_millis`。
+///
+/// 带区域名的按 tzdata 在**新瞬时**重新求偏移（跨夏令时不会留下过期偏移）；
+/// 固定偏移的保持不变（`add` / `truncate` 的既有语义）。
+pub fn datetime_shifted(value: &Value, new_unix_millis: i64) -> Value {
+    let offset = record_int(value, "offsetMinutes").unwrap_or(0);
+    match zone_name_of(value) {
+        Some(zone) => {
+            let resolved = offset_at_zone(zone, new_unix_millis).unwrap_or(offset);
+            datetime_value_with_zone(new_unix_millis, resolved, Some(zone.to_string()))
+        }
+        None => datetime_value(new_unix_millis, offset),
     }
 }
 
@@ -659,8 +872,78 @@ mod tests {
         assert_eq!(parse_offset_zone("+0800"), Some(480));
         assert_eq!(parse_offset_zone("-05:30"), Some(-330));
         assert_eq!(parse_offset_zone("+09"), Some(540));
-        // IANA 名需要时区数据库：明确不支持，而不是静默当成 UTC
+        // parse_offset_zone 只认固定偏移；IANA 名交给 resolve_zone（chrono-tz tzdata）
         assert_eq!(parse_offset_zone("Asia/Hong_Kong"), None);
+    }
+
+    #[test]
+    fn iana_zones_follow_tzdata() {
+        let instant = to_millis(2026, 11, 22, 17, 30, 5, 0, 0);
+        let hong_kong = resolve_zone("Asia/Hong_Kong", instant).unwrap();
+        assert_eq!(hong_kong.offset_minutes, 480);
+        assert_eq!(hong_kong.name.as_deref(), Some("Asia/Hong_Kong"));
+        let new_york = resolve_zone("America/New_York", instant).unwrap();
+        assert_eq!(new_york.offset_minutes, -300);
+        assert_eq!(new_york.name.as_deref(), Some("America/New_York"));
+        // 固定偏移随时区名解析仍是固定偏移：没有名字
+        let utc = resolve_zone("UTC", instant).unwrap();
+        assert_eq!((utc.offset_minutes, utc.name.as_deref()), (0, None));
+        let offset = resolve_zone("+08:00", instant).unwrap();
+        assert_eq!((offset.offset_minutes, offset.name.as_deref()), (480, None));
+    }
+
+    #[test]
+    fn new_york_dst_switches() {
+        // 2026-03-08 07:00Z 美东从 EST(-05:00) 切到 EDT(-04:00)
+        let before = to_millis(2026, 3, 8, 6, 59, 0, 0, 0);
+        let after = to_millis(2026, 3, 8, 7, 0, 0, 0, 0);
+        assert_eq!(offset_at_zone("America/New_York", before), Some(-300));
+        assert_eq!(offset_at_zone("America/New_York", after), Some(-240));
+        // 2026-11-01 06:00Z 回切：EDT(-04:00) → EST(-05:00)
+        let before = to_millis(2026, 11, 1, 5, 59, 0, 0, 0);
+        let after = to_millis(2026, 11, 1, 6, 0, 0, 0, 0);
+        assert_eq!(offset_at_zone("America/New_York", before), Some(-240));
+        assert_eq!(offset_at_zone("America/New_York", after), Some(-300));
+        // 呈现跟着偏移变化，瞬时不变
+        assert_eq!(iso_string(after as i128, -300), "2026-11-01T01:00:00.000-05:00");
+        assert_eq!(iso_string(after as i128, -240), "2026-11-01T02:00:00.000-04:00");
+    }
+
+    #[test]
+    fn zone_text_is_the_offset_not_a_fake_name() {
+        assert_eq!(zone_text(0), "UTC");
+        assert_eq!(zone_text(480), "+08:00");
+        assert_eq!(zone_text(-330), "-05:30");
+        assert_eq!(zone_text(540), "+09:00");
+    }
+
+    #[test]
+    fn unknown_zone_suggests_candidates() {
+        let typo = unknown_zone_message("Asia/Hong_Kongg");
+        assert!(typo.contains("Asia/Hong_Kong"), "{typo}");
+        // 省略前缀的写法也给得出候选
+        let omitted = unknown_zone_message("New_York");
+        assert!(omitted.contains("America/New_York"), "{omitted}");
+        assert!(resolve_zone("Nowhere/Atlantis", 0).is_err());
+    }
+
+    #[test]
+    fn shifted_named_datetime_refreshes_the_offset() {
+        let winter = to_millis(2026, 3, 7, 17, 0, 0, 0, 0); // 纽约 12:00 EST
+        let named = datetime_value_with_zone(winter, -300, Some("America/New_York".to_string()));
+        let next_day = datetime_shifted(&named, winter + 86_400_000);
+        assert_eq!(record_int(&next_day, "offsetMinutes"), Some(-240));
+        assert_eq!(zone_name_of(&next_day), Some("America/New_York"));
+        assert_eq!(
+            iso_string((winter + 86_400_000) as i128, -240),
+            "2026-03-08T13:00:00.000-04:00"
+        );
+        // 固定偏移构造的不重新求值
+        let fixed = datetime_value(winter, 480);
+        assert_eq!(
+            record_int(&datetime_shifted(&fixed, winter + 1), "offsetMinutes"),
+            Some(480)
+        );
     }
 
     #[test]

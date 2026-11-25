@@ -264,6 +264,7 @@ extern int rt_time_duration(int unit, long long amount, long long *out);
 extern long long rt_time_format_pattern(long long millis, long long offset, const unsigned char *pattern, size_t pattern_len, unsigned char *buf, size_t cap);
 extern int rt_time_truncate(long long millis, long long offset, int unit, long long *out);
 extern int rt_time_zone_offset(const unsigned char *s, size_t n, long long *out_minutes, char *err, size_t err_cap);
+extern long long rt_time_zone_text(long long offset_minutes, unsigned char *buf, size_t cap);
 extern int rt_time_duration_of(long long days, long long hours, long long minutes, long long seconds, long long *out);
 extern int rt_time_parse_duration(const unsigned char *s, size_t n, long long *out_millis, char *err, size_t err_cap);
 extern int rt_time_duration_to(long long millis, int unit, long long *out);
@@ -384,7 +385,9 @@ static hi_datetime hi_time_truncate(hi_datetime value, int unit) {
     return value;
 }
 
-/* t.at(zone)：换呈现偏移，瞬时不变。目前只支持固定偏移（"+08:00" / "UTC"） */
+/* t.at(zone)：换呈现偏移，瞬时不变。
+ * 原生后端只支持固定偏移（"+08:00" / "UTC"）：IANA 名在这里**明确失败**，
+ * 文案由 henosis::time 给（见 time.md「原生后端边界」），不会静默当成 UTC。 */
 static hi_datetime hi_time_at(hi_datetime value, const char *zone) {
     hi_int minutes = 0;
     char error[256];
@@ -394,6 +397,18 @@ static hi_datetime hi_time_at(hi_datetime value, const char *zone) {
     }
     value.offset_minutes = minutes;
     return value;
+}
+
+/* t.zone：固定偏移构造的 DateTime 没有名字，返回偏移文本（"UTC" / "+08:00"） */
+static const char *hi_time_zone_name(hi_datetime value) {
+    static char pool[8][16];
+    static int next = 0;
+    char *slot = pool[next % 8];
+    next++;
+    if (rt_time_zone_text(value.offset_minutes, (unsigned char *)slot, sizeof(pool[0])) < 0) {
+        hi_time_fail("DateTime.zone 失败");
+    }
+    return slot;
 }
 
 /* t.unix：整秒（属性，不带括号） */
@@ -3156,6 +3171,10 @@ impl<'a> Backend<'a> {
                     if base_ty == "const char*" && field == "message" {
                         return "const char*".to_string();
                     }
+                    // t.zone：固定偏移构造的没有名字，返回偏移文本（const char*）
+                    if base_ty == "hi_datetime" && field == "zone" {
+                        return "const char*".to_string();
+                    }
                     // MapEntry.value 的真实类型由 V 决定（记录里存的是 hi_val 值槽）
                     if base_ty == "MapEntry" && field == "value" {
                         if let Some(value_ty) = inner
@@ -4442,6 +4461,11 @@ impl<'a> Backend<'a> {
                 if field == "unix" && self.expr_ctype(inner) == "hi_datetime" {
                     self.used_time = true;
                     return Ok(format!("hi_time_unix_seconds({base})"));
+                }
+                // t.zone：同样不是存储字段（原生后端没有区域名，只有偏移）
+                if field == "zone" && self.expr_ctype(inner) == "hi_datetime" {
+                    self.used_time = true;
+                    return Ok(format!("hi_time_zone_name({base})"));
                 }
                 if field == "length" && self.expr_ctype(inner) == "hi_vlist" {
                     // 接收者可以是变量，也可以是 values() 这类表达式：先落地一次
