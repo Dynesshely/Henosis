@@ -1,7 +1,7 @@
 # 0032 — 包管理与构建系统：构建单位、清单、依赖与 `@std` 的形态
 
-- 状态：设计已定（P1 未实现；现状与差距见 §1）
-- 日期：2026-11-25
+- 状态：设计已定；**P1 已落地**（落地记录见 §8；设计时的现状与差距见 §1）
+- 日期：2026-11-25（P1 落地记录：2026-11-26）
 
 本文裁决四件互相咬合的事：**构建的最小单位**、**清单长什么样**、**依赖怎么表达**、**标准库以什么形态被 import**。
 
@@ -451,3 +451,90 @@ Ok(42)
 - 本文**不改 `crates/**`**；B1–B9 作为 P1/P2 的阻塞项记录，不在这里假装已解决；
 - `docs/stdlib/**` 的路径是 `@` 模块表的**唯一来源**（生成器 + `tests/stdlib_members.rs` 守护）；
 - 探针留在工作区 `.meta/dynesshely/henosis/probes/`（`g01`–`g22`），不进仓库。
+
+---
+
+## 8. P1 落地记录（2026-11-26）
+
+### 8.1 交付对照
+
+| P1 交付 | 落点 | 状态 |
+|---|---|---|
+| 清单读取 | `crates/henosis/src/manifest.rs`（新文件）；`[project]` / `[build]` / `[toolchain]` / `[dependencies]` | ✅ |
+| 统一的根 | `modules::GraphOptions` + `load_graph_with`：包根 / 源码根由清单决定 | ✅ |
+| `@` 内建模块表 | `stdlib_members::STD_MODULES`（与 `STD_MEMBERS` 同一个生成器产出） | ✅ |
+| 命令面 | `build` / `run` / `test` 接受文件 / 包目录 / 省略 | ✅ |
+| 解释器一致性 | `run_modules` 补 `run_entry_main` | ✅（0e034c4） |
+| 测试 | `test` 走依赖图 | ✅（0e034c4） |
+| 产物 | 全部落 `[build].out`（含 `.c` / `.ll` / `.ll.o`） | ✅ |
+| `henosis new` | — | ⏳ 未做（§8.5） |
+
+### 8.2 清单键的处理方式
+
+| 段 / 键 | 处理 | 缺省 |
+|---|---|---|
+| `[project].name` | 生效：产物名 + 包身份；字符集 `[a-z0-9][a-z0-9-]*[a-z0-9]`，不合法是 error | 入口文件 stem |
+| `[project].version` | 只校验 SemVer 2.0.0 形状，**不参与解析**（D3：单版本靠锁） | 无 |
+| `[project].entry` | 生效：目录 / 省略参数时的入口；必须是相对清单目录的路径 | 命令行给的路径 |
+| `[project].source` | 生效：点分 import 与命名空间校验的根 | 入口文件所在目录 |
+| `[build].out` | 生效：**所有**产物（exe / .c / .ll / .ll.o）的目录 | `<包根>/target` |
+| `[build].opt` | 生效：0..=3，CLI `--opt=` 覆盖 | 2 |
+| `[build].backend` | 生效：`c` / `llvm`；CLI `--emit-llvm` / `--emit-c` 覆盖 | `c` |
+| `[toolchain].executable` | **只解析、不消费、不校验路径存在**（D6-5） | — |
+| `[dependencies]` / `[dependencies.<name>]` | **只解析与校验**（名字、版本约束形状、source 三选一），不下载 | — |
+| 未知段 | 静默忽略（0029:77） | — |
+| 未知键 | **warning 后继续**，不中断构建（0029:76、P1 验收 7） | — |
+| 语法错误 | **error + 行号，不回退默认值**（0029:75） | — |
+
+两条形状约束是 D2 兼容性约束的直接推论，实现里都是硬报错：
+
+- **依赖名不能含 `/`**（带引号的键解析不了），owner 是独立字段；
+- **表头也不能带引号**（`[dependencies."acme/bar"]` 会被判为表头语法错误）；
+- `[dependencies]` 写 `"^1.2.3"` / `"~1.2"` 是 error（D3：不用 `^` / `~`）；
+- `[dependencies.<name>]` 必须恰好给出 `version` / `git` / `path` 之一；
+- `[project].entry / source` 与 `[build].out` 写绝对路径是 error（它们相对清单目录）。
+
+### 8.3 三种入口的实现
+
+`build` / `run` / `test` 共用 `main.rs` 的 `resolve_target`：
+
+| 命令行 | 入口 | 源码根 | 产物目录 |
+|---|---|---|---|
+| `<文件.henosis>` | 该文件（**CLI 覆盖** `[project].entry`） | 清单的 `source`，否则该文件目录 | 清单的 `out`，否则该文件目录（匿名包与今天逐字节等价） |
+| `<包目录>` | `[project].entry` | 同上 | 清单的 `out`，否则 `<包根>/target` |
+| 省略 | 从当前目录向上取**最近的** `henosis.toml`（0029:20），用它的 `entry` | 同上 | 同上 |
+
+目录 / 省略但清单里没写 `entry` 时的默认规则（**不四处搜索**）：
+
+1. `<目录>/src/main.henosis`；
+2. `<目录>/main.henosis`；
+3. 递归找到**恰好一个** `.henosis` 就用它；
+4. 0 个或多个 → 报错并列出候选，要求给出文件路径或补 `[project].entry`。
+
+优先级一律 **CLI > 清单 > 内建默认**（D6-3，解掉 0029:62 的阻塞项）。省略参数但当前目录链上没有清单时**报错并给建议**，不静默改用别的路径。
+
+`test` 的一个历史行为被保留：**不在包内**省略参数时仍默认跑 `examples/runnable`。
+
+### 8.4 `@std` 模块表的产出方式
+
+`STD_MODULES` 与 `STD_MEMBERS` 由**同一个生成器**产出：
+
+- 生成逻辑在 `crates/henosis/tests/stdlib_members.rs`（`module_docs()` 扫 `docs/stdlib/**/*.md`，模块名 = 相对路径去扩展名、前面补上 `@`，例如 `std/net` 变成 `@std/net`）；
+- 产物并入 `crates/henosis/src/stdlib_members.rs`，由 `scripts/gen-stdlib-members.ps1` 重跑生成，**不手改**；
+- 守护测试 `generated_module_table_matches_docs`：生成物里的模块列表必须逐条等于 docs 的路径集合，docs 增删文档却忘记重新生成立刻红。
+
+解析顺序（D5）：`@core/*` / `@std/*` 命中模块表 → **不碰磁盘**；`@extra/*` 与实验包走 `<lib 根>`（`HENOSIS_LIB` → `<exe>/../lib` → 包源码根）。层名合法但模块不存在 → `module-not-found`，**文案不含磁盘路径**；0008:25「记 warning」作废，改为 error。
+
+`@std` 的模块名与磁盘文件彻底解耦：`henosis modules` 会显示 `@std/net -> @std/net（内建模块，见 docs/stdlib）`，`lint` 不再把它当 `module-not-found`。
+
+### 8.5 仍未做
+
+| 项 | 原因 |
+|---|---|
+| `henosis new` | 不阻塞「按包构建」主链，脚手架命令单列 |
+| `[dependencies]` 的获取 / 锁 / 缓存 / 冲突三层检测 | P2 |
+| `import … as` 的成员访问、`using`、限定解析（B2/B3/B6） | P2 |
+| `completion.rs` 的 `STD_SEGMENTS` 改读 `STD_MODULES` | 见下 |
+| 环检测（`modules.rs` 只去重不报环） | P2 |
+
+`completion.rs` 目前仍是 `STD_SEGMENTS = ["core", "std"]`（与 docs 的两层结构一致，不再与文档冲突），但**没有**直接消费 `STD_MODULES`：补全的路径是「段 → 子段」的逐层枚举，换成扁平模块列表要改 `std_children` 的分层逻辑，属 P1 之外的重构。三份清单（`STD_SEGMENTS` / `STD_NAMES` / `STD_MODULES`）里只有 `STD_MODULES` 是 docs 的机械投影，**新增模块时以它为准**。

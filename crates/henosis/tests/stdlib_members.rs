@@ -364,8 +364,31 @@ fn render(table: &BTreeMap<String, Vec<Row>>) -> String {
     out.push_str("        .iter()\n");
     out.push_str("        .find(|(name, _)| *name == canonical)\n");
     out.push_str("        .map(|(_, rows)| *rows)\n");
+    out.push_str("}\n\n");
+    // 模块表与 STD_MEMBERS **同一个生成器**（0032 D5）：模块名 = 文档相对路径去扩展名。
+    // 不要在任何地方手抄 @std 清单——completion.rs 手抄过一次，立刻与 docs/stdlib 冲突。
+    out.push_str("/// 内建标准库模块表：@core/* / @std/* 的模块名，由 docs/stdlib/**/*.md 的\n");
+    out.push_str("/// 相对路径生成（core/text → @core/text），**不要手改**。\n");
+    out.push_str("///\n");
+    out.push_str("/// 这些模块由编译期模块表解析，**不对应任何磁盘文件**（0032 D5）。\n");
+    out.push_str("pub static STD_MODULES: &[&str] = &[\n");
+    for module in module_paths() {
+        let _ = writeln!(out, "    \"{}\",", escape(&module));
+    }
+    out.push_str("];\n\n");
+    out.push_str("/// 模块名是否在内建表里（参数形如 @std/net）。\n");
+    out.push_str("pub fn module_name(module: &str) -> Option<&'static str> {\n");
+    out.push_str("    STD_MODULES.iter().find(|name| **name == module).copied()\n");
     out.push_str("}\n");
     out
+}
+
+/// docs/stdlib 里的模块路径全集，形如 @core/text / @std/net。
+fn module_paths() -> Vec<String> {
+    module_docs()
+        .into_iter()
+        .map(|(rel, _)| format!("@{rel}"))
+        .collect()
 }
 
 fn generated_path() -> PathBuf {
@@ -394,6 +417,47 @@ fn generated_table_matches_docs() {
         rendered,
         "src/stdlib_members.rs 与 docs/stdlib 不一致：docs 改了之后要重新跑 \
          scripts/gen-stdlib-members.ps1"
+    );
+}
+
+/// 守护 `@core/*` / `@std/*` 的模块表：生成物里的模块名必须**逐条等于** docs/stdlib 的路径集合。
+///
+/// 这条是 0032 D5 的落地护栏——docs 里新增 / 删除一篇模块文档而忘了重新生成，这里立刻红。
+#[test]
+fn generated_module_table_matches_docs() {
+    // 生成模式下生成物正准备被重写，此刻读到的还是上一版——跳过（与上面那条同一个理由）。
+    if std::env::var_os("HENOSIS_REGENERATE_STDLIB").is_some() {
+        return;
+    }
+    let expected: Vec<String> = module_paths();
+    assert!(!expected.is_empty(), "docs/stdlib 下没有模块文档");
+    let generated: Vec<&str> = henosis::stdlib_members::STD_MODULES.to_vec();
+    assert_eq!(
+        generated,
+        expected.iter().map(String::as_str).collect::<Vec<_>>(),
+        "STD_MODULES 与 docs/stdlib 的路径不一致：改 docs 之后要重新跑 scripts/gen-stdlib-members.ps1"
+    );
+    // 形态：层名只能是 core / std，且每段都是标识符（0032 D4：层名即模块路径第一段）。
+    for module in &generated {
+        let rest = module
+            .strip_prefix('@')
+            .unwrap_or_else(|| panic!("模块名 {module} 缺 @ 前缀"));
+        let layer = rest.split('/').next().unwrap_or_default();
+        assert!(
+            matches!(layer, "core" | "std"),
+            "模块 {module} 的层名 {layer} 不是 core / std"
+        );
+    }
+    // 0032 D5 点名的两个模块必须在表里：文档写得出，就必须 import 得到。
+    for module in ["@std/net", "@std/fs", "@core/text"] {
+        assert!(
+            henosis::stdlib_members::module_name(module).is_some(),
+            "内建模块表缺 {module}"
+        );
+    }
+    assert!(
+        henosis::stdlib_members::module_name("@std/nosuch").is_none(),
+        "内建模块表不该认识 @std/nosuch"
     );
 }
 
