@@ -378,24 +378,32 @@ fn run_lint(args: &[String]) -> ExitCode {
 
 const BUILD_USAGE: &str = r#"用法: henosis build <文件.henosis> [选项]
 
-  --out <路径>          可执行文件输出路径（默认 <源码目录>/<名字>[.exe]）
-  --emit-c [<路径>]     额外保留生成的 C 源码（默认 <源码目录>/<名字>.c）
-  --emit-llvm [<路径>]  走 LLVM 后端（给了路径就写到那里，默认 <源码目录>/<名字>.ll）
-  --opt <0|1|2|3>       优化级别（默认 2）
+  --out=<路径>          可执行文件输出路径（默认 <源码目录>/<名字>[.exe]）
+  --emit-c[=<路径>]     额外保留生成的 C 源码（不带值时默认 <源码目录>/<名字>.c）
+  --emit-llvm[=<路径>]  走 LLVM 后端（不带值时默认 <源码目录>/<名字>.ll）
+  --opt=<0|1|2|3>       优化级别（默认 2）
   -h, --help            显示本帮助
+
+带值的选项一律写成 --name=value（等号形式），值里可以含空格与 = 以外的任何字符。
 
 示例:
   henosis build hello.henosis
-  henosis build hello.henosis --out target/hello.exe
+  henosis build hello.henosis --out=target/hello.exe
   henosis build hello.henosis --emit-llvm
-  henosis build hello.henosis --emit-llvm --out target/hello.exe
-  henosis build hello.henosis --emit-llvm target/hello.ll --out target/hello.exe
+  henosis build hello.henosis --emit-llvm --out=target/hello.exe
+  henosis build hello.henosis --emit-llvm=target/hello.ll --out=target/hello.exe
+  henosis build hello.henosis --emit-c --emit-llvm
 "#;
 fn run_build(args: &[String]) -> ExitCode {
-    // 参数顺序无关：源文件是唯一的非选项位置参数，选项写在文件前后都行。
-    // --emit-c / --emit-llvm 的路径是**可选**的：紧随其后的参数若以 -- 开头（或没有），
-    // 就用默认命名。否则 `--emit-llvm --out x.exe` 会把 --out 当成 IR 路径交给 clang，
-    // 报出「clang: error: unknown argument: --out」这种看着像 clang 问题的错。
+    // 参数解析规则（2026-11-25 统一）：
+    // - 源文件是唯一的非选项位置参数，选项写在文件前后都行；
+    // - 带值的选项一律 `--name=value`（等号形式）。值里可以含 `=` 之后的任何字符，
+    //   所以 `--emit-llvm=a.ll` 与 `--out=target/a.exe` 都不再有歧义；
+    // - `--emit-c` / `--emit-llvm` 是**开关**，值可选：不给值就用默认命名。
+    //
+    // 历史坑：早前 `--emit-llvm` 无条件吞下一个参数，`--emit-llvm --out x.exe` 会把 `--out`
+    // 当成 IR 路径，生成的 IR 文件名就叫 `--out`，clang 报「unknown argument: --out」，
+    // 错误信息指向编译器、看着像 clang 的 bug。等号形式从语法上消灭了这一类误解析。
     let mut file: Option<String> = None;
     let mut emit_c: Option<String> = None;
     let mut emit_c_requested = false;
@@ -403,55 +411,43 @@ fn run_build(args: &[String]) -> ExitCode {
     let mut emit_llvm_requested = false;
     let mut out_path: Option<String> = None;
     let mut opt_level = "2".to_string();
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--emit-c" => {
-                emit_c_requested = true;
-                // 路径**必须**以 .c 结尾才被当成输出路径：否则 `--emit-c 源.henosis`
-                // 会把源文件当成输出路径吃掉，后面的文件参数就消失了。
-                match args.get(index + 1) {
-                    Some(value) if value.ends_with(".c") => {
-                        emit_c = Some(value.clone());
-                        index += 2;
-                    }
-                    _ => index += 1,
-                }
-            }
-            "--emit-llvm" => {
-                emit_llvm_requested = true;
-                // 同上：只有以 .ll 结尾的值才算输出路径，避免把源文件或 --out 吃掉。
-                match args.get(index + 1) {
-                    Some(value) if value.ends_with(".ll") => {
-                        emit_llvm = Some(value.clone());
-                        index += 2;
-                    }
-                    _ => index += 1,
-                }
-            }
-            "--out" => match args.get(index + 1) {
-                Some(value) if !value.starts_with("--") => {
-                    out_path = Some(value.clone());
-                    index += 2;
-                }
-                _ => {
-                    eprintln!("--out 需要路径，例如 --out target/app.exe");
-                    return ExitCode::from(2);
-                }
-            },
-            "--opt" => {
-                match args.get(index + 1).map(|s| s.as_str()) {
-                    Some(level @ ("0" | "1" | "2" | "3")) => opt_level = level.to_string(),
-                    _ => {
-                        eprintln!("--opt 需要 0 / 1 / 2 / 3");
-                        return ExitCode::from(2);
-                    }
-                }
-                index += 2;
-            }
+    for arg in args {
+        match arg.as_str() {
             "-h" | "--help" => {
                 eprint!("{BUILD_USAGE}");
                 return ExitCode::SUCCESS;
+            }
+            "--emit-c" => emit_c_requested = true,
+            "--emit-llvm" => emit_llvm_requested = true,
+            other if other.starts_with("--emit-c=") => {
+                emit_c_requested = true;
+                emit_c = Some(other["--emit-c=".len()..].to_string());
+            }
+            other if other.starts_with("--emit-llvm=") => {
+                emit_llvm_requested = true;
+                emit_llvm = Some(other["--emit-llvm=".len()..].to_string());
+            }
+            other if other.starts_with("--out=") => {
+                let value = &other["--out=".len()..];
+                if value.is_empty() {
+                    eprintln!("--out= 需要路径，例如 --out=target/app.exe");
+                    return ExitCode::from(2);
+                }
+                out_path = Some(value.to_string());
+            }
+            other if other.starts_with("--opt=") => {
+                match &other["--opt=".len()..] {
+                    level @ ("0" | "1" | "2" | "3") => opt_level = level.to_string(),
+                    _ => {
+                        eprintln!("--opt= 需要 0 / 1 / 2 / 3");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--out" | "--opt" => {
+                eprintln!("{arg} 需要写成等号形式，例如 {arg}=<值>");
+                eprint!("{BUILD_USAGE}");
+                return ExitCode::from(2);
             }
             other if other.starts_with("--") => {
                 eprintln!("未知选项 {other}");
@@ -464,7 +460,6 @@ fn run_build(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
                 file = Some(other.to_string());
-                index += 1;
             }
         }
     }
