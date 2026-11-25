@@ -11,8 +11,8 @@
 //!
 //! | 缺口 | 测试 | 状态 |
 //! |---|---|---|
-//! | `t.at(zone)` | `time_at_iana_zone` | 仍缺（IANA 时区库，见 time.md「待定」） |
-//! | `t.zone` | `time_zone_name` | 仍缺（同上） |
+//! | `t.at(zone)` | `time_at_iana_zone` | **已补**（chrono-tz 内置 tzdata），测试转正 |
+//! | `t.zone` | `time_zone_name` | **已补**（同上），测试转正 |
 //! | `t.part(.year)` | `time_part_field` | **已补**，测试转正 |
 //! | `t.truncate(.day)` | `time_truncate_to_unit` | **已补**，测试转正 |
 //! | `t.unix` | `time_unix_seconds` | **已补**，测试转正 |
@@ -222,7 +222,6 @@ fn serve_once() -> u16 {
 // 事实源：docs/stdlib/core/time.md。
 
 #[test]
-#[ignore = "缺口：DateTime.at(zone) 未实现（解释器报「未实现的方法 .at」）"]
 fn time_at_iana_zone() {
     let src = r#"let stamp = DateTime.parse("2026-11-23T01:30:05+08:00")
 switch stamp {
@@ -241,7 +240,6 @@ switch stamp {
 }
 
 #[test]
-#[ignore = "缺口：DateTime 没有 zone 属性（解释器报「没有字段 zone」）"]
 fn time_zone_name() {
     let src = r#"let utc = DateTime.fromUnix(1795368605)
 print(utc.zone)

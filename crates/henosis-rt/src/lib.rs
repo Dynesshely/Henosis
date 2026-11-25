@@ -191,8 +191,9 @@ pub extern "C" fn rt_time_format_pattern(
 
 /// `DateTime.at(zone)` 的**固定偏移**形式：`+08:00` / `+0800` / `+08` / `UTC` / `Z`。
 ///
-/// 返回分钟偏移；IANA 名（`Asia/Hong_Kong`）需要时区数据库，未实现时返回 0
-/// 并写下明确错误（调用方据此报错，不会静默当成 UTC）。
+/// 原生后端只支持固定偏移（见 time.md「原生后端边界」）：IANA 名返回 0 并写下明确错误，
+/// 调用方据此报错——**不会**静默当成 UTC。错误文案由 `henosis::time` 给，
+/// 认不出的名字与解释器逐字节一致。
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_time_zone_offset(s: *const u8, n: usize, out_minutes: *mut i64, err: *mut c_char, err_cap: usize) -> i32 {
     if out_minutes.is_null() {
@@ -209,10 +210,38 @@ pub extern "C" fn rt_time_zone_offset(s: *const u8, n: usize, out_minutes: *mut 
             1
         }
         None => {
-            write_error(err, err_cap, &henosis::time::zone_unsupported_message(text));
+            write_error(err, err_cap, &henosis::time::native_zone_error_message(text));
             0
         }
     }
+}
+
+/// 同上，但**失败即终止**（LLVM 后端用）：打印与 C 侧 `hi_time_fail` 相同的
+/// "运行时错误: …" 后 exit(1)，绝不把失败退回成 0 分钟（那等于静默当成 UTC）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_time_zone_offset_or_fail(s: *const u8, n: usize) -> i64 {
+    let message = match unsafe { text_of(s, n) } {
+        Some(text) => match henosis::time::parse_offset_zone(text) {
+            Some(offset) => return offset,
+            None => henosis::time::native_zone_error_message(text),
+        },
+        None => "rt_time_zone_offset_or_fail: 输入不是合法的 UTF-8".to_string(),
+    };
+    eprintln!("运行时错误: {message}");
+    std::process::exit(1);
+}
+
+/// `t.zone` 的偏移文本：`"UTC"` / `"±HH:MM"`（固定偏移构造的 DateTime 没有名字）。
+///
+/// 与 `rt_time_format` 同一套"两次调用"协议：返回所需字节数，容量不足时不写入。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_time_zone_text(offset_minutes: i64, buf: *mut u8, cap: usize) -> i64 {
+    let text = henosis::time::zone_text(offset_minutes);
+    if buf.is_null() || cap == 0 || text.len() + 1 > cap {
+        return text.len() as i64;
+    }
+    write_text(buf, cap, &text);
+    text.len() as i64
 }
 
 /// `DateTime.truncate(.unit)`：unit 见 `henosis::time::TRUNCATE_*`，返回毫秒。

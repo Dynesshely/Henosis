@@ -879,6 +879,8 @@ impl<'a> Llvm<'a> {
         out.push_str("declare i64 @rt_time_format_pattern(i64, i64, i8*, i64, i8*, i64);\n");
         out.push_str("declare i32 @rt_time_truncate(i64, i64, i32, i64*);\n");
         out.push_str("declare i32 @rt_time_zone_offset(i8*, i64, i64*, i8*, i64);\n");
+        out.push_str("declare i64 @rt_time_zone_offset_or_fail(i8*, i64);\n");
+        out.push_str("declare i64 @rt_time_zone_text(i64, i8*, i64);\n");
         out.push_str("declare i32 @rt_time_duration_of(i64, i64, i64, i64, i64*);\n");
         out.push_str("declare i32 @rt_time_parse_duration(i8*, i64, i64*, i8*, i64);\n");
         out.push_str("declare i32 @rt_time_duration_to(i64, i32, i64*);\n");
@@ -2822,7 +2824,9 @@ impl<'a> Llvm<'a> {
                 self.line(format!("{loaded} = load i64, i64* {out}"));
                 Ok((self.build_duration(&loaded), "%hi_duration".to_string()))
             }
-            // t.at(zone)：固定偏移字符串（"+08:00" / "UTC"），瞬时不变
+            // t.at(zone)：瞬时不变，只换呈现偏移。
+            // 原生后端只支持固定偏移（"+08:00" / "UTC"）；IANA 名由运行时明确报错并终止，
+            // 失败**不会**退回成 0 分钟（那就等于静默当成 UTC）。
             "at" => {
                 let Some(arg) = param(0) else {
                     return Err("DateTime.at 需要时区名".into());
@@ -2833,22 +2837,12 @@ impl<'a> Llvm<'a> {
                 }
                 let len = self.fresh();
                 self.line(format!("{len} = call i64 @strlen(i8* {zone})"));
-                let minutes = self.entry_alloca("i64");
-                self.line(format!("store i64 0, i64* {minutes}"));
-                let err_buf = self.entry_alloca("[256 x i8]");
-                let err_ptr = self.fresh();
+                let minutes = self.fresh();
                 self.line(format!(
-                    "{err_ptr} = getelementptr inbounds [256 x i8], [256 x i8]* {err_buf}, i64 0, i64 0"
+                    "{minutes} = call i64 @rt_time_zone_offset_or_fail(i8* {zone}, i64 {len})"
                 ));
-                self.line(format!("store i8 0, i8* {err_ptr}"));
-                let flag = self.fresh();
-                self.line(format!(
-                    "{flag} = call i32 @rt_time_zone_offset(i8* {zone}, i64 {len}, i64* {minutes}, i8* {err_ptr}, i64 256)"
-                ));
-                let loaded = self.fresh();
-                self.line(format!("{loaded} = load i64, i64* {minutes}"));
                 Ok((
-                    self.build_datetime(&millis, &loaded),
+                    self.build_datetime(&millis, &minutes),
                     "%hi_datetime".to_string(),
                 ))
             }
@@ -3450,6 +3444,10 @@ impl<'a> Llvm<'a> {
                         _ => "i64",
                     }
                     .to_string();
+                }
+                // t.zone：固定偏移构造的没有名字，返回偏移文本（i8*）
+                if base_ty == "%hi_datetime" && field == "zone" {
+                    return "i8*".to_string();
                 }
                 // 记录字段：接收者可能是 %User（值）或 %User*（指针），两种都要认
                 let record_name = base_ty.trim_start_matches('%').trim_end_matches('*');
@@ -7649,6 +7647,20 @@ impl<'a> Llvm<'a> {
                 self.line(format!("{value} = load i64, i64* {pointer}"));
                 return Ok((value, "i64".to_string()));
             }
+        }
+        // t.zone：同样不是存储字段——原生后端没有区域名，只有偏移文本
+        if field == "zone" && self.expr_type_of(inner) == "%hi_datetime" {
+            let (value, _) = self.emit_expr(inner)?;
+            let (_millis, offset) = self.datetime_parts(&value);
+            let buffer = self.entry_alloca("[16 x i8]");
+            let pointer = self.fresh();
+            self.line(format!(
+                "{pointer} = getelementptr inbounds [16 x i8], [16 x i8]* {buffer}, i64 0, i64 0"
+            ));
+            self.line(format!(
+                "call i64 @rt_time_zone_text(i64 {offset}, i8* {pointer}, i64 16)"
+            ));
+            return Ok((pointer, "i8*".to_string()));
         }
         // t.unix：**派生属性**（%hi_datetime 里没有这个存储字段），自 epoch 的整秒
         if field == "unix" && self.expr_type_of(inner) == "%hi_datetime" {
