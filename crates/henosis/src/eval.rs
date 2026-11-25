@@ -2287,6 +2287,30 @@ fn node_span(node: &Node) -> usize {
             }
             _ => name,
         };
+        // 内建 net 记录（Url / Header / Request / Response / Tls / NetError）的构造：
+        // 按字段名装配，缺字段为 null（0030 D5.1）。用户声明同名 record 时让位。
+        if let Some(fields) = crate::net::constructor_fields(&name) {
+            if !self.records.contains_key(&name) && !self.classes.contains_key(&name) {
+                let mut values: Vec<(String, Value)> = Vec::new();
+                for arg in node.children.iter().skip(1) {
+                    if arg.kind != NodeKind::Param {
+                        continue;
+                    }
+                    let Some(field) = arg.text.clone() else {
+                        continue;
+                    };
+                    if !fields.contains(&field.as_str()) {
+                        return Err(self.err(arg.start, format!("{name} 没有字段 {field}")));
+                    }
+                    let value = match arg.children.first() {
+                        Some(expr) => self.eval(expr)?,
+                        None => Value::Null,
+                    };
+                    values.push((field, value));
+                }
+                return Ok(crate::net::construct(&name, &values));
+            }
+        }
         let mut args = Vec::new();
         for arg in node.children.iter().skip(1) {
             if arg.kind == NodeKind::Param {
@@ -2526,6 +2550,12 @@ impl<'a> Interp<'a> {
                 if let Some((_, value)) = fields.iter().find(|(f, _)| f == field_name) {
                     return Ok(value.clone());
                 }
+                // Header.length：条目数（0030 D4.2：遍历用 h.entries 或 .length）
+                if type_name == "Header" && field_name == "length" {
+                    if let Some(length) = crate::net::header_length(&receiver) {
+                        return Ok(Value::Int(length));
+                    }
+                }
                 // t.zone：IANA 名回名字；固定偏移构造的**没有名字**，回其偏移文本
                 // （"+08:00" / "UTC"），不编造一个假区域名（见 time.md 函数表）
                 if type_name == "DateTime" && field_name == "zone" {
@@ -2763,6 +2793,16 @@ impl<'a> Interp<'a> {
                 other => other.to_string(),
             }
         };
+        // net 的静态入口：Url.parse / Url.join / fetch 与过渡别名 Net.*（0030 D1/D3）。
+        // 用户自己声明了 fetch(...) 时让位（与自由函数 log 同一口径）。
+        if !(name == "fetch" && self.fns.contains_key("fetch")) {
+            if let Some(result) = crate::net::static_method(name, args) {
+                return match result {
+                    Ok(value) => Ok(Some(value)),
+                    Err(message) => Err(self.err(start, message)),
+                };
+            }
+        }
         let value = match name {
             "Integer.parse" => match text_arg(&first).parse::<i128>() {
                 Ok(v) => Value::Ok(Box::new(Value::Int(v))),
@@ -2943,25 +2983,6 @@ impl<'a> Interp<'a> {
                 self.iters.push(crate::iter::Iter::from_list(items));
                 Value::Iter(self.iters.len() - 1)
             }
-            "Net.get" => {
-                let second = args.get(1).cloned().unwrap_or(Value::Unit);
-                crate::net::get(&first, &second)
-            }
-            "Net.post" => {
-                let second = args.get(1).cloned().unwrap_or(Value::Unit);
-                let third = args.get(2).cloned().unwrap_or(Value::Unit);
-                crate::net::post(&first, &second, &third)
-            }
-            "Net.put" => {
-                let second = args.get(1).cloned().unwrap_or(Value::Unit);
-                let third = args.get(2).cloned().unwrap_or(Value::Unit);
-                crate::net::put(&first, &second, &third)
-            }
-            "Net.delete" => {
-                let second = args.get(1).cloned().unwrap_or(Value::Unit);
-                crate::net::delete(&first, &second)
-            }
-            "Net.urlEncode" => crate::net::url_encode(&first),
             "Fs.read" => crate::fs::read(&first),
             "Fs.write" => {
                 let second = args.get(1).cloned().unwrap_or(Value::Null);
@@ -3305,7 +3326,8 @@ impl<'a> Interp<'a> {
     }
 
     fn is_response(value: &Value) -> bool {
-        matches!(value, Value::Record { name, .. } if name == "HttpResponse")
+        // HttpResponse 是 P1 之前的旧形状（0030 D1：过渡别名也返回同一个 Response）
+        matches!(value, Value::Record { name, .. } if name == "HttpResponse" || name == "Response")
     }
 
     fn is_datetime(value: &Value) -> bool {
@@ -3930,6 +3952,13 @@ impl<'a> Interp<'a> {
                 };
                 return Ok(Some(Value::Bool(status >= 200 && status < 300)));
             }
+        }
+        // net 的实例方法：Url / Header / Response / NetError（0030 D3.4 / D4.2 / D5.2 / D2）
+        if let Some(result) = crate::net::method(receiver, name, args) {
+            return match result {
+                Ok(value) => Ok(Some(value)),
+                Err(message) => Err(self.err(start, message)),
+            };
         }
         if let Value::Iter(index) = receiver {
             if let Some(value) = self.call_iter(*index, name, args, start)? {

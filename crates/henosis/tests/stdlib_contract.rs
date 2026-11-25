@@ -26,8 +26,8 @@
 //! | `value.format(pattern)` | `string_format_time_patterns` | **已补**，测试转正 |
 //! | `Map<Text, Number>.values()` | `map_values_number` | **已补**，测试转正 |
 //! | `Map<Text, Boolean>.values()` | `map_values_boolean` | **已补**，测试转正 |
-//! | `Url.parse` / `join` / `query` | `net_url_parse_join_query` | 仍缺 |
-//! | `fetch` / `Request` / `Response.status` | `net_fetch_response_status` | 仍缺 |
+//! | `Url.parse` / `join` / `query` | `net_url_parse_join_query` | **已补**（P1 纯解释器），测试转正 |
+//! | `fetch` / `Request` / `Response.status` | `net_fetch_response_status` | **已补**（P1 纯解释器），测试转正 |
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -450,7 +450,6 @@ print(vs)
 // 模块系统还没有 @std 模块，所以按全局入口书写（与 Log / Time 等门面一致）。
 
 #[test]
-#[ignore = "缺口：Url.parse / Url.join / Url.query 都不存在（解释器报「未定义的变量 Url」）"]
 fn net_url_parse_join_query() {
     let src = r#"switch Url.parse("https://example.com/items?page=2&page=9&q=a") {
     Ok(u) => {
@@ -470,7 +469,6 @@ print("done")
 }
 
 #[test]
-#[ignore = "缺口：fetch / Request / Response.status 都不存在（解释器报「未定义的函数 Request」）"]
 fn net_fetch_response_status() {
     let port = serve_once();
     let src = r#"switch Url.parse("http://127.0.0.1:__PORT__/") {

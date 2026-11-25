@@ -51,7 +51,9 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
     ]),
     ("Header", &[
         ("get", "h.get(name: String) -> String?", false),
+        ("getAll", "h.getAll(name: String) -> List<String>", false),
         ("with", "h.with(name: String, value: String) -> Header", false),
+        ("set", "h.set(name: String, value: String) -> Header", false),
     ]),
     ("Integer", &[
         ("Constants.Max", "Integer.Constants.Max: Integer", true),
@@ -176,6 +178,9 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
         ("fetch", "net.fetch(req: Request) -> Result<Response, NetError>", true),
         ("resolve", "net.resolve(host: String) -> Result<List<IpAddr>, NetError>", true),
     ]),
+    ("NetError", &[
+        ("message", "e.message() -> String", false),
+    ]),
     ("Number", &[
         ("parse", "Number.parse(s: String) -> Result<Number, ParseError>", true),
         ("tryParse", "Number.tryParse(s: String) -> Number?", true),
@@ -208,6 +213,7 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
     ("Response", &[
         ("text", "r.text() -> Result<String, NetError>", false),
         ("bytes", "r.bytes() -> Result<List<Byte>, NetError>", false),
+        ("isOk", "r.isOk() -> Boolean", false),
         ("stream", "r.stream() -> Iter<List<Byte>>", false),
     ]),
     ("String", &[
@@ -240,6 +246,7 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
         ("parse", "Url.parse(s: String) -> Result<Url, NetError>", true),
         ("join", "Url.join(base: Url, ref: String) -> Result<Url, NetError>", true),
         ("query", "u.query(name: String) -> String?", false),
+        ("queryAll", "u.queryAll(name: String) -> List<String>", false),
     ]),
 ];
 
