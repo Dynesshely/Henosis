@@ -195,6 +195,11 @@ pub struct Interp<'a> {
     expected: Option<ExpectedType>,
     /// 记录名 → [(字段名, 声明类型文本)]，供 `Json.parse` 按目标记录逐字段转换。
     record_field_types: HashMap<String, Vec<(String, String)>>,
+    /// `Log.attach` 注册的写入器，按注册顺序调用（见 log.md）。
+    ///
+    /// 只属于当前解释器实例：级别是进程级全局量，写入器不是——测试并行跑时
+    /// 某个用例注册的 sink 不该出现在另一个用例的输出里。
+    log_sinks: Vec<Value>,
 }
 
 /// 注释里的类型，供 `Json.parse` 做目标类型转换（不做完整类型检查）。
@@ -788,6 +793,7 @@ impl<'a> Interp<'a> {
             steps: 0,
             expected: None,
             record_field_types: HashMap::new(),
+            log_sinks: Vec::new(),
         }
     }
 
@@ -2186,6 +2192,20 @@ fn node_span(node: &Node) -> usize {
                     if qualified == "Duration.of" {
                         return self.duration_of_call(node);
                     }
+                    // Logger（Log.bind 的产物）的 .log 有命名实参 level: / fields:，
+                    // 必须在实参列表被求值成"只有值"之前按参数名装配（见 log.md 函数表）。
+                    if member == "log" && !self.classes.contains_key("Logger") {
+                        if let Some(Value::Record { name, fields }) = self.lookup(&base) {
+                            if name == "Logger" {
+                                let bound = fields
+                                    .iter()
+                                    .find(|(field, _)| field == "fields")
+                                    .map(|(_, value)| value.clone())
+                                    .unwrap_or(Value::Map(Vec::new()));
+                                return self.logger_log(node, &bound);
+                            }
+                        }
+                    }
                     let mut args = Vec::new();
                     for arg in node.children.iter().skip(1) {
                         if arg.kind == NodeKind::Param {
@@ -2220,6 +2240,18 @@ fn node_span(node: &Node) -> usize {
             let name = crate::overload::canonical_fn_name(
                 label.trim_start_matches("?.").trim_start_matches('.'),
             );
+            // Logger（Log.bind 的产物）的 .log 有命名实参 level: / fields:，
+            // 必须在实参列表被求值成"只有值"之前按参数名装配（见 log.md 函数表）。
+            if let Value::Record { name: type_name, fields: state } = &receiver {
+                if type_name == "Logger" && name == "log" && !self.classes.contains_key("Logger") {
+                    let bound = state
+                        .iter()
+                        .find(|(field, _)| field == "fields")
+                        .map(|(_, value)| value.clone())
+                        .unwrap_or(Value::Map(Vec::new()));
+                    return self.logger_log(node, &bound);
+                }
+            }
             let mut args = Vec::new();
             for arg in node.children.iter().skip(1) {
                 if arg.kind == NodeKind::Param {
@@ -2637,6 +2669,79 @@ impl<'a> Interp<'a> {
 }
 impl<'a> Interp<'a> {
     /// 内建自由函数（含 Type.member 形式）。未命中返回 None。
+    /// `Logger.log(message, level: .info, fields: {})`：固定字段先写、调用字段可覆盖。
+    ///
+    /// 命名实参在语法树上是带文本的 Param，这里按名字取值而不是按位置——
+    /// `checkout.log("x", fields: {...})` 省略 level 时位置会错位。
+    fn logger_log(&mut self, node: &Node, bound: &Value) -> R<Value> {
+        let mut message = Value::Unit;
+        let mut level = "info".to_string();
+        let mut call_fields = Value::Map(Vec::new());
+        let mut has_message = false;
+        for param in node.children.iter().skip(1) {
+            if param.kind != NodeKind::Param {
+                continue;
+            }
+            let Some(expr) = param.children.first() else {
+                continue;
+            };
+            match param.text.as_deref() {
+                Some("level") => level = crate::log::level_text(&self.eval(expr)?),
+                Some("fields") => call_fields = self.eval(expr)?,
+                Some("message") | None => {
+                    message = self.eval(expr)?;
+                    has_message = true;
+                }
+                Some(other) => {
+                    return Err(self.err(
+                        param.start,
+                        format!("Logger.log 没有参数 {other}（只有 message / level / fields）"),
+                    ))
+                }
+            }
+        }
+        if !has_message {
+            return Err(self.err(node.start, "Logger.log 需要 message"));
+        }
+        let merged = crate::log::merge_fields(bound, &call_fields);
+        self.emit_log(&level, &message, &merged, node.start)
+    }
+
+    /// 一条日志的落地：先过阈值，再交给所有已注册的 sink，最后是控制台（stderr）。
+    ///
+    /// 阈值判断在构造 `LogEntry` **之前**：被过滤的记录不付字段构造的代价
+    /// （见 0015「低于阈值的记录在格式化之前就被丢弃」）。
+    fn emit_log(
+        &mut self,
+        level: &str,
+        message: &Value,
+        fields: &Value,
+        start: usize,
+    ) -> R<Value> {
+        if crate::log::level_index(level).is_none() {
+            return Err(self.err(
+                start,
+                format!("未知日志级别 {level}（可用: {}）", crate::log::level_list()),
+            ));
+        }
+        if !crate::log::enabled(level) {
+            return Ok(Value::Unit);
+        }
+        if !self.log_sinks.is_empty() {
+            let entry = crate::log::entry_value(level, message, fields);
+            let sinks = self.log_sinks.clone();
+            for sink in sinks {
+                if let Value::Record { name, fields: state } = &sink {
+                    if let Some(method) = self.find_method(name, "emit") {
+                        self.call_method(&method, state.clone(), vec![entry.clone()], start)?;
+                    }
+                }
+            }
+        }
+        crate::log::write_console(level, message, fields);
+        Ok(Value::Unit)
+    }
+
     fn call_global(&mut self, name: &str, args: &[Value], start: usize) -> R<Option<Value>> {
         let first = args.first().cloned().unwrap_or(Value::Null);
         let number = |v: &Value| -> Option<f64> {
@@ -2894,36 +2999,78 @@ impl<'a> Interp<'a> {
             }
             "Process.platform" => crate::process::platform(),
             "Process.architecture" => crate::process::architecture(),
+            // 未知级别是**调用错误**，不是可被语句位置静默丢弃的 Err：
+            // 签名是 -> None（见 log.md 函数表），返回 Err 只会让 setLevel(.trace)
+            // 这种拼错的名字悄悄无效（见 0015「未知级别」）。
             "Log.setLevel" => {
-                let name = match args.first() {
-                    Some(Value::Str(s)) => s.clone(),
-                    _ => String::new(),
-                };
-                match crate::log::set_level(&name) {
-                    Ok(()) => Value::Unit,
-                    Err(e) => Value::Err(Box::new(Value::Str(e))),
-                }
+                let level = args.first().map(crate::log::level_text).unwrap_or_default();
+                crate::log::set_level(&level).map_err(|e| self.err(start, e))?;
+                Value::Unit
             }
             "Log.level" => Value::Str(crate::log::current_level().to_string()),
+            // Log.bind(fields) -> Logger：固定字段先写、调用字段可覆盖（见 log.md）。
+            "Log.bind" => {
+                let fields = match &first {
+                    Value::Map(_) => first.clone(),
+                    Value::Unit | Value::Null => Value::Map(Vec::new()),
+                    _ => return Err(self.err(start, "Log.bind 需要字段表 Map<String, Json>")),
+                };
+                Value::Record {
+                    name: "Logger".to_string(),
+                    fields: vec![("fields".to_string(), fields)],
+                }
+            }
+            // Log.attach(w)：写入器是实现了 emit(e: LogEntry) 的对象，按注册顺序调用。
+            "Log.attach" => {
+                let ok = match &first {
+                    Value::Record { name, .. } => self.find_method(name, "emit").is_some(),
+                    _ => false,
+                };
+                if !ok {
+                    return Err(self.err(
+                        start,
+                        "Log.attach 需要一个实现了 emit(e: LogEntry) 的 LogSink",
+                    ));
+                }
+                self.log_sinks.push(first.clone());
+                Value::Unit
+            }
+            // 0015 的四条便捷入口：位置实参 (message, fields)，级别由名字决定。
             "Log.debug" => {
                 let fields = args.get(1).cloned().unwrap_or(Value::Unit);
-                crate::log::log_at("debug", &first, &fields)
+                return self.emit_log("debug", &first, &fields, start).map(Some);
             }
             "Log.info" => {
                 let fields = args.get(1).cloned().unwrap_or(Value::Unit);
-                crate::log::log_at("info", &first, &fields)
+                return self.emit_log("info", &first, &fields, start).map(Some);
             }
             "Log.warn" => {
                 let fields = args.get(1).cloned().unwrap_or(Value::Unit);
-                crate::log::log_at("warn", &first, &fields)
+                return self.emit_log("warn", &first, &fields, start).map(Some);
             }
             "Log.error" => {
                 let fields = args.get(1).cloned().unwrap_or(Value::Unit);
-                crate::log::log_at("error", &first, &fields)
+                return self.emit_log("error", &first, &fields, start).map(Some);
             }
             "Log.write" => {
                 eprintln!("{}", first);
                 Value::Unit
+            }
+            // 自由函数 log(message, level = .info, fields = {})：与 Log.* 同一条实现
+            // （见 log.md「入口」）。级别缺省 info，字段缺省空表。
+            // 用户自己声明了 log(...) 时让位：内建不能遮蔽同名用户函数。
+            "log" if self.fns.contains_key("log") => return Ok(None),
+            "log" => {
+                let level = args
+                    .get(1)
+                    .map(crate::log::level_text)
+                    .unwrap_or_else(|| "info".to_string());
+                let fields = args
+                    .get(2)
+                    .cloned()
+                    .filter(|value| !matches!(value, Value::Unit))
+                    .unwrap_or(Value::Map(Vec::new()));
+                return self.emit_log(&level, &first, &fields, start).map(Some);
             }
             // DateTime.* 是文档里的正式 API；Time.* 是同义的兼容别名（见 time.md「别名」）。
             "Time.now" | "DateTime.now" => {
@@ -3797,6 +3944,12 @@ impl<'a> Interp<'a> {
         if Self::is_duration(receiver) {
             if let Some(value) = self.call_duration(receiver, name, args, start)? {
                 return Ok(Some(value));
+            }
+        }
+        // LogEntry.format()：人读单行（见 log.md 函数表）
+        if name == "format" {
+            if matches!(receiver, Value::Record { name, .. } if name == "LogEntry") {
+                return Ok(Some(Value::Str(crate::log::format_entry(receiver))));
             }
         }
         match receiver {
@@ -5034,6 +5187,111 @@ print(back.get(key: "b") ?? 0.0)
         assert_eq!(out(src), "{a: 1.5, b: 2.5}\n2.5\n");
     }
 
+
+    #[test]
+    fn log_bind_derived_logger_merges_fields() {
+        let _guard = crate::log::TEST_LEVEL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 固定字段先写、调用字段同名覆盖；Logger 记录只有 fields 一个字段
+        let src = r#"let checkout = Log.bind({ "module": "checkout", "order": "A-1" })
+let bound: Map<Text, Text> = checkout.fields
+print(bound.get(key: "module") ?? "")
+"#;
+        assert_eq!(out(src), "checkout
+");
+        // 日志写 stderr，不进 stdout
+        let src = r#"Log.setLevel("info")
+let checkout = Log.bind({ "module": "checkout" })
+checkout.log("paid", fields: { "amount": "42" })
+print("ok")
+"#;
+        assert_eq!(out(src), "ok
+");
+        crate::log::set_level("info");
+    }
+
+    #[test]
+    fn log_attach_sink_receives_entry() {
+        let _guard = crate::log::TEST_LEVEL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let src = r#"interface LogSink {
+    fn emit(e: LogEntry) -> None
+}
+
+class Collector implements LogSink {
+    fn emit(e: LogEntry) => print("{e.level}:{e.message}")
+}
+
+Log.setLevel(.info)
+Log.attach(Collector())
+Log.warn("hello")
+"#;
+        assert_eq!(out(src), "warn:hello
+");
+        crate::log::set_level("info");
+    }
+
+    #[test]
+    fn log_attach_rejects_non_sink() {
+        let error = run("Log.attach(1)\n").unwrap_err();
+        assert!(error.message.contains("LogSink"), "{}", error.message);
+    }
+
+    #[test]
+    fn log_free_function_matches_level_calls() {
+        let _guard = crate::log::TEST_LEVEL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 自由函数与 Log.<level> 同一条实现：只差级别由实参给
+        crate::log::set_level("debug");
+        assert_eq!(out(r#"log("hello", .info, { "module": "checkout" })"#), "");
+        crate::log::set_level("info");
+    }
+
+    #[test]
+    fn log_set_level_trace_opens_debug_and_trace() {
+        let _guard = crate::log::TEST_LEVEL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let src = "Log.setLevel(.info)\nprint(Log.enabled(.debug))\nLog.setLevel(.trace)\nprint(Log.enabled(.trace))\nprint(Log.enabled(.debug))\nprint(Log.level())\n";
+        assert_eq!(out(src), "false\ntrue\ntrue\ntrace\n");
+        crate::log::set_level("info");
+    }
+
+    #[test]
+    fn log_set_level_unknown_level_is_a_runtime_error() {
+        let _guard = crate::log::TEST_LEVEL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 签名是 -> None：未知级别必须是硬错误，而不是被语句位置静默丢弃的 Err
+        let error = run("Log.setLevel(.nope)\nprint(\"after\")\n").unwrap_err();
+        assert_eq!(
+            error.message,
+            "未知日志级别 nope（可用: trace/debug/info/warn/error）"
+        );
+        crate::log::set_level("info");
+    }
+
+    #[test]
+    fn log_entry_format_is_readable() {
+        let src = r#"interface LogSink {
+    fn emit(e: LogEntry) -> None
+}
+
+class Printer implements LogSink {
+    fn emit(e: LogEntry) => print(e.format())
+}
+
+Log.setLevel(.info)
+Log.attach(Printer())
+Log.info("paid", { "amount": "42" })
+"#;
+        assert_eq!(out(src), "level=info msg=paid amount=42
+");
+        crate::log::set_level("info");
+    }
 
     #[test]
     fn log_enabled_follows_the_threshold() {

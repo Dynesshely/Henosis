@@ -738,6 +738,7 @@ impl<'a> Llvm<'a> {
         out.push_str("declare i8* @hi_record_box(i64, i8*)\n");
         out.push_str("declare i64 @hi_time_unix_millis(i64)\n");
         out.push_str("declare i32 @hi_log_enabled(i8*)\n");
+    out.push_str("declare void @hi_log_set_level_at(i8*, i64)\n");
         out.push_str("declare i8** @hi_map_keys_ptr(i64, i8**)\n");
         out.push_str("declare i64 @hi_map_try_get_ptr(i64, i8**, %hi_val*, i8*, %hi_val*)\n");
         out.push_str("declare void @hi_print_slist_fields(i64, i8**)\n");
@@ -2440,6 +2441,8 @@ impl<'a> Llvm<'a> {
                 self.line(format!("{out} = call i8* @hi_log_level()"));
                 Ok(Some((out, "i8*".to_string())))
             }
+            // 签名是 -> None：未知级别只能在语句位置抛运行时错误，
+            // 返回 Err 会被丢掉、让 setLevel(.nope) 悄悄无效（见 0015「未知级别」）。
             "Log.setLevel" => {
                 let Some(name) = first_expr else {
                     return Err("Log.setLevel 需要级别名".into());
@@ -2448,16 +2451,14 @@ impl<'a> Llvm<'a> {
                 if name_ty != "i8*" {
                     return Err("LLVM 后端 Log.setLevel 需要字符串实参".into());
                 }
-                let (flag, _value, error) = self.alloc_three();
+                let line = self.token_line(node.start);
                 self.line(format!(
-                    "call void @hi_log_set_level_ptr(i8* {name}, i32* {flag}, i8** {error})"
+                    "call void @hi_log_set_level_at(i8* {name}, i64 {line})"
                 ));
-                let complete = self.build_unit_result(&flag, &error);
-                Ok(Some((complete, "%hi_result".to_string())))
+                Ok(Some(("0".to_string(), "void".to_string())))
             }
             "Log.debug" | "Log.info" | "Log.warn" | "Log.error" => {
                 let level = qualified.trim_start_matches("Log.");
-                let (level_name, _) = self.string_constant(level);
                 let message = match first_expr {
                     Some(expr) => {
                         let (value, ty) = self.emit_expr(expr)?;
@@ -2469,61 +2470,129 @@ impl<'a> Llvm<'a> {
                     None => "null".to_string(),
                 };
                 let fields = params.get(1).and_then(|p| p.children.first());
-                let mut count = 0usize;
-                let mut keys_ptr = "null".to_string();
-                let mut values_ptr = "null".to_string();
-                if let Some(fields) = fields {
-                    if fields.kind == NodeKind::Map {
-                        let mut keys = Vec::new();
-                        let mut values = Vec::new();
-                        for entry in &fields.children {
-                            if entry.kind != NodeKind::Binary || entry.children.len() < 2 {
-                                continue;
-                            }
-                            let (key, key_ty) = self.emit_expr(&entry.children[0])?;
-                            if key_ty != "i8*" {
-                                return Err("LLVM 后端 Log 的字段名需要字符串".into());
-                            }
-                            let (value, ty) = self.emit_expr(&entry.children[1])?;
-                            let rendered = match ty.as_str() {
-                                "i8*" => value,
-                                "double" => {
-                                    let out = self.fresh();
-                                    self.line(format!(
-                                        "{out} = call i8* @hi_text_float(double {value})"
-                                    ));
-                                    out
-                                }
-                                _ => {
-                                    let widened = if ty != "i64" {
-                                        self.widen(&value, &ty, "i64")?
-                                    } else {
-                                        value
-                                    };
-                                    let out = self.fresh();
-                                    self.line(format!(
-                                        "{out} = call i8* @hi_text_int(i64 {widened})"
-                                    ));
-                                    out
-                                }
-                            };
-                            keys.push(key);
-                            values.push(rendered);
-                        }
-                        count = keys.len();
-                        if count > 0 {
-                            keys_ptr = self.stack_str_array(&keys);
-                            values_ptr = self.stack_str_array(&values);
-                        }
-                    }
-                }
-                let out = self.fresh();
-                self.line(format!(
-                    "{out} = call i64 @hi_log_write(i8* {level_name}, i8* {message}, i64 {count}, i8** {keys_ptr}, i8** {values_ptr})"
-                ));
-                Ok(Some((out, "i64".to_string())))
+                Ok(Some(self.emit_log_write_parts(level, message, fields)?))
             }
+            // Logger 是「固定字段 + log 方法」的派生值，LogSink 是动态派发对象：
+            // 两者都依赖解释器的记录/接口表示，原生后端没有对应物（见 log.md「原生后端边界」）。
+            "Log.bind" | "Log.attach" => Err(crate::cbackend::unsupported_log_api(
+                "LLVM 后端",
+                qualified.trim_start_matches("Log."),
+            )),
             _ => Ok(None),
+        }
+    }
+
+    /// 一条日志的 IR：级别名是**生成期常量**，消息与字段在运行期求值。
+    fn emit_log_write_parts(
+        &mut self,
+        level: &str,
+        message: String,
+        fields: Option<&Node>,
+    ) -> Result<(String, String), String> {
+        let (level_name, _) = self.string_constant(level);
+        let mut count = 0usize;
+        let mut keys_ptr = "null".to_string();
+        let mut values_ptr = "null".to_string();
+        if let Some(fields) = fields {
+            if fields.kind == NodeKind::Map {
+                let mut keys = Vec::new();
+                let mut values = Vec::new();
+                for entry in &fields.children {
+                    if entry.kind != NodeKind::Binary || entry.children.len() < 2 {
+                        continue;
+                    }
+                    let (key, key_ty) = self.emit_expr(&entry.children[0])?;
+                    if key_ty != "i8*" {
+                        return Err("LLVM 后端 Log 的字段名需要字符串".into());
+                    }
+                    let (value, ty) = self.emit_expr(&entry.children[1])?;
+                    let rendered = match ty.as_str() {
+                        "i8*" => value,
+                        "double" => {
+                            let out = self.fresh();
+                            self.line(format!(
+                                "{out} = call i8* @hi_text_float(double {value})"
+                            ));
+                            out
+                        }
+                        // Json 字段值按人读文本渲染（与解释器 Value::Json Display 一致）
+                        "%hi_json*" => {
+                            let out = self.fresh();
+                            self.line(format!(
+                                "{out} = call i8* @hi_json_display_text(%hi_json* {value})"
+                            ));
+                            out
+                        }
+                        _ => {
+                            let widened = if ty != "i64" {
+                                self.widen(&value, &ty, "i64")?
+                            } else {
+                                value
+                            };
+                            let out = self.fresh();
+                            self.line(format!(
+                                "{out} = call i8* @hi_text_int(i64 {widened})"
+                            ));
+                            out
+                        }
+                    };
+                    keys.push(key);
+                    values.push(rendered);
+                }
+                count = keys.len();
+                if count > 0 {
+                    keys_ptr = self.stack_str_array(&keys);
+                    values_ptr = self.stack_str_array(&values);
+                }
+            }
+        }
+        let out = self.fresh();
+        self.line(format!(
+            "{out} = call i64 @hi_log_write(i8* {level_name}, i8* {message}, i64 {count}, i8** {keys_ptr}, i8** {values_ptr})"
+        ));
+        Ok((out, "i64".to_string()))
+    }
+
+    /// 自由函数 `log(message, level = .info, fields = {})`：级别是第 2 个实参。
+    ///
+    /// 与 `Log.<level>` 共用同一条落地；级别必须是字面量（`.info` / `"info"`），
+    /// 原生后端在生成期就把级别名写进 IR。
+    fn emit_log_free(&mut self, node: &Node) -> Result<(String, String), String> {
+        let params: Vec<&Node> = node
+            .children
+            .iter()
+            .skip(1)
+            .filter(|c| c.kind == NodeKind::Param)
+            .collect();
+        let level = match params.get(1).and_then(|p| p.children.first()) {
+            Some(expr) => Self::log_level_literal(expr).ok_or_else(|| {
+                "LLVM 后端的自由函数 log 只接受字面量级别（.info 或 \"info\"）".to_string()
+            })?,
+            None => "info".to_string(),
+        };
+        let message = match params.first().and_then(|p| p.children.first()) {
+            Some(expr) => {
+                let (value, ty) = self.emit_expr(expr)?;
+                if ty != "i8*" {
+                    return Err("LLVM 后端 Log 的消息需要字符串".into());
+                }
+                value
+            }
+            None => "null".to_string(),
+        };
+        let fields = params.get(2).and_then(|p| p.children.first());
+        self.emit_log_write_parts(&level, message, fields)
+    }
+
+    /// 级别实参的字面形态：`.info`（DotName）或 `"info"`（字符串字面量）。
+    fn log_level_literal(expr: &Node) -> Option<String> {
+        match expr.kind {
+            NodeKind::DotName => expr.text.clone(),
+            NodeKind::Literal => expr
+                .text
+                .clone()
+                .map(|text| text.trim_matches('"').to_string()),
+            _ => None,
         }
     }
 
@@ -3206,7 +3275,7 @@ impl<'a> Llvm<'a> {
                             return "i8*".to_string()
                         }
                         "Process.get" => return "%hi_opt_str".to_string(),
-                        "Log.setLevel" => return "%hi_result".to_string(),
+                        "Log.setLevel" => return "void".to_string(),
                         "Log.level" => return "i8*".to_string(),
                         "Time.parse" | "DateTime.parse" => return "%hi_dt_result".to_string(),
                         "Map.from" => return "%hi_map".to_string(),
@@ -9866,6 +9935,14 @@ impl<'a> Llvm<'a> {
                 }
             }
             let qualified = format!("{base}.{method}");
+            // Logger / LogSink 只在解释器实现：在实参与接收者求值之前给出边界说明，
+            // 否则会落到「无法确定 Log 的类」那种含糊文案（见 log.md「原生后端边界」）。
+            if matches!(qualified.as_str(), "Log.bind" | "Log.attach") {
+                return Err(crate::cbackend::unsupported_log_api(
+                    "LLVM 后端",
+                    qualified.trim_start_matches("Log."),
+                ));
+            }
             if let Some(rendered) = self.emit_static_call(&qualified, node)? {
                 return Ok(rendered);
             }
@@ -10002,9 +10079,20 @@ impl<'a> Llvm<'a> {
         if callee.kind != NodeKind::Name {
             return Err("LLVM 后端只支持按名调用".to_string());
         }
-
-        if callee.kind != NodeKind::Name {
-            return Err("LLVM 后端只支持按名调用".to_string());
+        // 自由函数 `log(message, level = .info, fields = {})`：与 Log.<level> 同一条落地，
+        // 级别取自第 2 个实参（见 docs/stdlib/core/log.md）。
+        // 用户自己声明了 log(...) 时让位：内建不能遮蔽同名用户函数。
+        if name == "log" && !self.has_fn(&name) {
+            return self.emit_log_free(node);
+        }
+        // Logger / LogSink 只在解释器实现：在实参求值之前给出边界说明，
+        // 否则 Log.bind({"a": Text, "b": Json}) 会先撞上映射值类型的错误，
+        // 看起来像「Map 不支持」而不是「这个 API 没有原生实现」。
+        if matches!(name.as_str(), "Log.bind" | "Log.attach") {
+            return Err(crate::cbackend::unsupported_log_api(
+                "LLVM 后端",
+                name.trim_start_matches("Log."),
+            ));
         }
         if let Some(fields) = self.classes.get(&name).cloned() {
             let record = format!("hi_cls_{name}");
@@ -11207,6 +11295,32 @@ print(Time.Constants.Iso8601)
         assert!(ir.contains("@hi_time_unix_millis(i64"), "{ir}");
         assert!(ir.contains("@hi_log_enabled(i8*"), "{ir}");
         assert!(ir.contains("yyyy-MM-dd"), "{ir}");
+    }
+
+    #[test]
+    fn log_trace_level_and_free_function_are_lowered() {
+        let ir = compile(
+            &format!(
+                "Log.setLevel(.trace)
+print(Log.level())
+log(\"hello\", .info, {{ \"module\": \"checkout\" }})
+"
+            ),
+        )
+        .unwrap();
+        // 级别名按字面量写进 IR（LLVM 的字符串常量是 c"trace\00" 形态）
+        assert!(ir.contains("trace\\00"), "{ir}");
+        assert!(ir.contains("@hi_log_set_level_at(i8*"), "{ir}");
+        assert!(ir.contains("@hi_log_write(i8*"), "{ir}");
+    }
+
+    #[test]
+    fn log_bind_and_attach_are_explicit_backend_errors() {
+        let error = compile("let l = Log.bind({ \"module\": \"x\" })\n").unwrap_err();
+        assert!(error.contains("不支持 Log.bind"), "{error}");
+        let src = "interface S {\n    fn emit(e: LogEntry) -> None\n}\nLog.attach(1)\n";
+        let error = compile(src).unwrap_err();
+        assert!(error.contains("不支持 Log.attach"), "{error}");
     }
 
     #[test]

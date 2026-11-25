@@ -19,10 +19,10 @@
 //! | `Duration.of(...)` | `duration_of_named_args` | **已补**，测试转正 |
 //! | `Duration.parse("P1DT2H")` | `duration_parse_iso8601` | **已补**，测试转正 |
 //! | `d.to(.milliseconds)` | `duration_to_unit` | **已补**，测试转正 |
-//! | `Log.bind` + `Logger` | `log_bind_derived_logger` | 仍缺 |
-//! | `Log.attach(LogSink)` | `log_attach_sink` | 仍缺 |
-//! | 自由函数 `log(...)` | `log_free_function` | 仍缺 |
-//! | `Log.setLevel(.trace)` | `log_set_level_trace` | 仍缺 |
+//! | `Log.bind` + `Logger` | `log_bind_derived_logger` | **已补**，测试转正（原生后端无记录派生，明确报错） |
+//! | `Log.attach(LogSink)` | `log_attach_sink` | **已补**，测试转正（原生后端无动态派发，明确报错） |
+//! | 自由函数 `log(...)` | `log_free_function` | **已补**，测试转正（三路一致） |
+//! | `Log.setLevel(.trace)` | `log_set_level_trace` | **已补**，测试转正（trace 档 + 未知级别硬报错） |
 //! | `value.format(pattern)` | `string_format_time_patterns` | **已补**，测试转正 |
 //! | `Map<Text, Number>.values()` | `map_values_number` | **已补**，测试转正 |
 //! | `Map<Text, Boolean>.values()` | `map_values_boolean` | **已补**，测试转正 |
@@ -340,7 +340,6 @@ print(Time.duration("s", -5).to(.milliseconds))
 // 事实源：docs/stdlib/core/log.md。日志写 stderr，所以 stdout 只应剩程序自己的输出。
 
 #[test]
-#[ignore = "缺口：Log.bind / Logger 派生类型不存在（解释器报「未定义的变量 Log」）"]
 fn log_bind_derived_logger() {
     let _guard = log_guard();
     let src = r#"Log.setLevel("info")
@@ -354,7 +353,6 @@ print("ok")
 }
 
 #[test]
-#[ignore = "缺口：Log.attach(LogSink) 不存在（解释器报「未定义的变量 Log」）"]
 fn log_attach_sink() {
     let _guard = log_guard();
     let src = r#"interface LogSink {
@@ -374,7 +372,6 @@ Log.info("hello")
 }
 
 #[test]
-#[ignore = "缺口：自由函数 log(...) 不存在（解释器报「未定义的函数 log」）"]
 fn log_free_function() {
     let _guard = log_guard();
     let src = r#"Log.setLevel(.debug)
@@ -385,7 +382,6 @@ print("ok")
 }
 
 #[test]
-#[ignore = "缺口：Log.level 缺少 .trace 档（Log.setLevel(.trace) 静默无效，阈值仍是 info）"]
 fn log_set_level_trace() {
     let _guard = log_guard();
     let src = r#"Log.setLevel(.info)

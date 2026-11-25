@@ -2927,6 +2927,21 @@ mod tests {
             log.contains(&"enabled".to_string()),
             "Log. 缺 enabled: {log:?}"
         );
+        // 新增的三条入口同样来自生成表（docs/stdlib/core/log.md 的函数表）
+        for expected in ["bind", "attach", "setLevel"] {
+            assert!(
+                log.contains(&expected.to_string()),
+                "Log. 缺 {expected}: {log:?}"
+            );
+        }
+        // Logger 的成员（含 fields）
+        let logger = labels(&after("fn f(l: Logger) {\n    l.\n}\n", "l."));
+        for expected in ["log", "fields"] {
+            assert!(
+                logger.contains(&expected.to_string()),
+                "Logger. 缺 {expected}: {logger:?}"
+            );
+        }
         // 实例方法同样来自生成表
         let entries = labels(&after(
             "fn f(m: Map<Text, Integer>) {\n    m.\n}\n",
