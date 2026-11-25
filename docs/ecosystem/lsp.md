@@ -25,7 +25,7 @@ LSP 规定 `Position.character` 以 **UTF-16 code unit** 计。仓库内部所�
 | 诊断 | `textDocument/publishDiagnostics` | ✅ 已实现 | 数据来自 `check`：实参数目、成员访问、`?` 传播、符号重复定义 |
 | 语义高亮 | `textDocument/semanticTokens/full` | ✅ 已实现（17 类 token） | 映射见 [semantic-tokens.md](semantic-tokens.md) |
 | 补全 | `textDocument/completion` | ✅ 基础版（声明 + 关键字） | 场景见 [completion.md](completion.md) |
-| 悬停 | `textDocument/hover` | ✅ 已实现（种类 + 类型） | 显示声明类型与标准库文档摘要 |
+| 悬停 | `textDocument/hover` | ✅ 已实现（符号 + 内置词法 + 多词固定搭配） | 详见下节「悬停的返回约定」 |
 | 跳转定义 | `textDocument/definition` | ✅ 已实现（本地 + 单层导入模块） | 依赖 `symbols::resolve` 的结果 |
 | 文档符号 | `textDocument/documentSymbol` | ✅ 已实现 | 模块 → 类型 → 方法三层 |
 | 格式化 | `textDocument/formatting` | ✅ 已实现（整文件替换） | 复用 `fmt::format_source`，整文件替换 |
@@ -41,6 +41,26 @@ LSP 规定 `Position.character` 以 **UTF-16 code unit** 计。仓库内部所�
 - 严重级别：语法/检查错误 `Error`；已知欠账（如未解析的标准库名字）不出诊断。
 - **一次解析产出全部诊断**，不要按需分次计算。
 - 解析失败时：只报语法错误，且**清空**上一次的语义诊断（避免残留）。
+
+## 悬停的返回约定
+
+**内容**：Markdown。第一行是签名代码块（或 `**关键字** x` / `**固定搭配** a b` 这种标记），空行后是说明。
+客户端**原样透传**，不做二次加工（扩展侧不解析、不改写）。
+
+**覆盖范围**（三层，命中顺序：多词搭配 → 符号 → 单词词法）：
+
+| 层 | 例 | 说明来源 |
+|---|---|---|
+| 多词固定搭配 | `filled with` / `by ref` / `by value` / `on fail` / `expect error` / `is not` / `with N parts` | `lsp.rs` 的 `MULTIWORD_HOVER` 表 |
+| 用户符号 | 变量、函数、记录、类、字段、方法 | `symbols::collect` 的结果（含类型与签名） |
+| 内置词法 | 关键字、控制字、内建类型、内建函数、日志级别档位 | `describe_json()` / `stdlib_members` / `log::LEVELS`（**不得手抄**） |
+
+**多词搭配的硬性约定**：
+
+1. 光标落在搭配的**任一实词**上，返回的都是**同一条**整词说明；
+2. `range` 必须从首词起点覆盖到末词终点（编辑器下划线要盖住整条搭配）；
+3. 通配槽（`with N parts` 的 `N`）不触发搭配 hover —— 那个位置仍然按变量给提示；
+4. 搭配不成立时（`by reference`、裸 `filled`）**回落到单词说明**，不许硬套。
 
 ## 补全的返回约定
 

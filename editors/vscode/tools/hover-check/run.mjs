@@ -11,8 +11,13 @@
  *   4. 内建函数 `print` —— 带签名
  *   5. 选项集成员 `.warn` —— 日志级别，且顺序写清
  *
- * 断言一律**包含式**：内容里出现关键签名/关键词即通过，不逐字锁文案
- * （文案会随文档改，锁死会让这里天天红）。
+ * 另有一组**多词固定搭配**（`filled with` / `by ref` / `on fail` / …）：
+ * 搭配里的每个实词都必须拿到**同一条**说明，且 `range` 精确覆盖整条搭配
+ * （起点是第一个词的起点、终点是最后一个词的终点）—— 被拆成两条独立 hover 就是错的。
+ *
+ * 内容断言一律**包含式**：内容里出现关键签名/关键词即通过，不逐字锁文案
+ * （文案会随文档改，锁死会让这里天天红）。多词搭配另加**精确**的 range 断言，
+ * 因为「一条说明盖住整串」才是这次要保的行为。
  *
  * 用法：
  *   node editors/vscode/tools/hover-check/run.mjs [--exe <henosis 可执行文件>]
@@ -191,6 +196,18 @@ const DOC = [
   '    log("start", level: .warn)',
   '    return n',
   '}',
+  'fn g(n: Integer) -> List<Integer> {',
+  '    let xs = [ ... n ] filled with 0',
+  '    swap(a, b) by ref',
+  '    swap(a, b) by value',
+  '    transaction { print(1) } on fail (e) => { print(2) }',
+  '    expect error { g(-1) }',
+  '    assert counter is not null',
+  '    for i, x in xs with 3 parts {',
+  '        print(i then x)',
+  '    }',
+  '    return xs',
+  '}',
 ].join('\n') + '\n';
 
 /** 在 DOC 里找 needle 首次出现的 (line, character)。 */
@@ -239,6 +256,21 @@ const CASES = [
   },
 ];
 
+/**
+ * 多词固定搭配：`words` 里的每个实词各探一次，必须拿到同一条说明，
+ * 且 range 精确覆盖 `phrase`（起点 = 第一个词的起点，终点 = 最后一个词的终点）。
+ * `with 3 parts` 的计数是通配槽，不在探针词表里。
+ */
+const PHRASES = [
+  { label: '6. 固定搭配 filled with（定长列表初值）', phrase: 'filled with', words: ['filled', 'with'], expect: ['定长列表'] },
+  { label: '7. 固定搭配 by ref（按引用传参）', phrase: 'by ref', words: ['by', 'ref'], expect: ['引用传参'] },
+  { label: '8. 固定搭配 by value（按值传参）', phrase: 'by value', words: ['by', 'value'], expect: ['值传参'] },
+  { label: '9. 固定搭配 on fail（补偿子句）', phrase: 'on fail', words: ['on', 'fail'], expect: ['补偿'] },
+  { label: '10. 固定搭配 expect error（错误断言）', phrase: 'expect error', words: ['expect', 'error'], expect: ['错误断言'] },
+  { label: '11. 固定搭配 is not（可空判定）', phrase: 'is not', words: ['is', 'not'], expect: ['可空判定'] },
+  { label: '12. 固定搭配 with N parts（分区循环）', phrase: 'with 3 parts', words: ['with', 'parts'], expect: ['分区'] },
+];
+
 /** hover 响应的正文：contents 可能是 MarkupContent、字符串，或 MarkedString 数组。 */
 function hoverText(result) {
   const contents = result?.contents;
@@ -249,6 +281,14 @@ function hoverText(result) {
       .join('\n');
   }
   return contents?.value ?? '';
+}
+
+/** 便于 fail 信息里读的 "行:列–行:列"，range 缺失时明说。 */
+function formatRange(range) {
+  if (range === undefined || range === null) return '（缺 range）';
+  const start = range.start ?? {};
+  const end = range.end ?? {};
+  return start.line + ':' + start.character + '–' + end.line + ':' + end.character;
 }
 
 async function main() {
@@ -302,6 +342,52 @@ async function main() {
       record(testCase.label, missing.length === 0, summary);
       if (missing.length > 0) {
         console.log('      实际：' + JSON.stringify(text));
+      }
+    }
+
+    // 多词固定搭配：每个**实词**各断言一条 —— 内容包含式，range 精确。
+    // 一条搭配被拆成两条独立 hover、或 range 只盖住一个词，都会在这里红。
+    for (const phraseCase of PHRASES) {
+      const at = findPosition(phraseCase.phrase);
+      const expectedRange = {
+        start: { line: at.line, character: at.character },
+        end: { line: at.line, character: at.character + phraseCase.phrase.length },
+      };
+      for (const word of phraseCase.words) {
+        const label = phraseCase.label + ' · 光标在 ' + word + ' 上';
+        const position = { line: at.line, character: at.character + phraseCase.phrase.indexOf(word) };
+        const response = await probe.request('textDocument/hover', {
+          textDocument: { uri },
+          position,
+        });
+        if (response === undefined) {
+          record(label, false, '没有收到 hover 响应');
+          continue;
+        }
+        const text = hoverText(response.result);
+        if (text === '') {
+          record(label, false, 'hover 返回空（' + position.line + ':' + position.character + '）');
+          continue;
+        }
+        const missing = phraseCase.expect.filter((part) => !text.includes(part));
+        if (missing.length > 0) {
+          record(label, false, '缺 ' + missing.map((part) => JSON.stringify(part)).join(', '));
+          console.log('      实际：' + JSON.stringify(text));
+          continue;
+        }
+        const range = response.result?.range;
+        const rangeOk = range?.start?.line === expectedRange.start.line
+          && range?.start?.character === expectedRange.start.character
+          && range?.end?.line === expectedRange.end.line
+          && range?.end?.character === expectedRange.end.character;
+        record(
+          label,
+          rangeOk,
+          rangeOk
+            ? 'range ' + formatRange(range) + ' 覆盖整条 ' + JSON.stringify(phraseCase.phrase)
+            : 'range 不符：实际 ' + formatRange(range) + '，期望 ' + formatRange(expectedRange),
+        );
+        if (!rangeOk) console.log('      实际：' + JSON.stringify(text));
       }
     }
   } finally {
