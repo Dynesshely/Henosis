@@ -13,11 +13,22 @@ pub struct Symbol {
     pub kind: &'static str,
     pub scope: usize,
     pub start: usize,
-    /// 声明的类型名（变量/字段/形参的注解，或函数返回类型）
+    /// 声明的类型名（变量/字段/形参的注解，或函数返回类型）。
+    /// **只有外层名**（`List` 而不是 `List<Integer>`）——check / completion / overload
+    /// 依赖这个形态；hover 要完整渲染，请用 `type_display` 或 `type_display_of`。
     pub type_name: Option<String>,
     /// 函数声明的参数类型列表；其他符号为 None。
     /// 重载的重复判定要用它比较两条声明是否「签名完全相同」。
     pub signature: Option<Signature>,
+    /// hover 用的类型渲染：带泛型参数、`?` 与装饰。与 `type_name` 并存但**语义不同**，
+    /// 搬动任何既有调用方之前先确认它是想要外层名还是完整类型。
+    pub type_display: Option<String>,
+    /// 函数的形参 `(名字, 类型渲染)`；非函数为空。
+    pub params: Vec<(String, String)>,
+    /// 函数的返回类型渲染；没写返回类型时为 None。
+    pub ret: Option<String>,
+    /// `record` 的字段 `(名字, 类型渲染)`；其他符号为空。
+    pub fields: Vec<(String, String)>,
 }
 
 #[derive(Debug, Default)]
@@ -197,6 +208,10 @@ fn walk(
                 start: node.start,
                 type_name: crate::symbols::type_name_of(node),
                 signature,
+                type_display: crate::symbols::type_display_of(node),
+                params: if kind == "fn" { fn_params_of(node) } else { Vec::new() },
+                ret: if kind == "fn" { fn_return_type_of(node) } else { None },
+                fields: if kind == "record" { record_fields_of(node) } else { Vec::new() },
             };
             if UNIQUE_KINDS.contains(&kind)
                 && table.symbols.iter().any(|s| {
@@ -224,6 +239,10 @@ fn walk(
                             start: binding.start,
                             type_name: None,
                             signature: None,
+                            type_display: None,
+                            params: Vec::new(),
+                            ret: None,
+                            fields: Vec::new(),
                         });
                     }
                 }
@@ -247,6 +266,10 @@ fn walk(
                         start: member.start,
                         type_name: None,
                         signature: None,
+                        type_display: None,
+                        params: Vec::new(),
+                        ret: None,
+                        fields: Vec::new(),
                     });
                 }
             }
@@ -429,4 +452,128 @@ pub fn type_name_of(node: &Node) -> Option<String> {
         .iter()
         .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType))
         .and_then(base)
+}
+
+/// 把类型节点渲染成**人读的完整写法**：泛型参数、`?`、`with` 装饰都保留。
+///
+/// 与 `type_name_of` 的分工：后者只给外层名（`List`、`Text`），是 check / completion /
+/// overload 依赖的既有形态；本函数专门给 hover 用，两者**互不替代**。
+///
+/// 渲染规则（与 AST 形状一一对应）：
+/// - `Type` → `text` + 子节点 `<A, B>`（`List<Integer>`、`Map<Text, Integer>`）；
+/// - `TypeNullable` → 子节点 + `?`（`Text?`）；
+/// - `DecoratedType` → 基础类型 + ` with 装饰`；
+/// - 兜底（解析退化：换成原文区间的 Type）→ 原样 `text`。
+pub fn type_display_of(node: &Node) -> Option<String> {
+    fn render(node: &Node) -> Option<String> {
+        match node.kind {
+            NodeKind::Type => {
+                let base = node.text.clone().unwrap_or_default();
+                let args: Vec<String> = node
+                    .children
+                    .iter()
+                    .filter(|child| {
+                        matches!(
+                            child.kind,
+                            NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                        )
+                    })
+                    .filter_map(render)
+                    .collect();
+                if args.is_empty() {
+                    return Some(base);
+                }
+                Some(format!("{base}<{}>", args.join(", ")))
+            }
+            NodeKind::TypeNullable => Some(format!("{}?", render(node.children.first()?)?)),
+            NodeKind::DecoratedType => {
+                let base = render(node.children.first()?)?;
+                let decorators: Vec<String> = node
+                    .children
+                    .iter()
+                    .skip(1)
+                    .filter(|child| child.kind == NodeKind::Decorator)
+                    .filter_map(|child| child.text.clone())
+                    .collect();
+                if decorators.is_empty() {
+                    return Some(base);
+                }
+                Some(format!("{base} with {}", decorators.join(", ")))
+            }
+            _ => node.text.clone(),
+        }
+    }
+    // 传进来的既可能是「挂着类型注解的声明」（Field / Param / Decl / Fn），
+    // 也可能直接是类型节点本身（取返回类型时就是后者）——两种都要能渲染。
+    if matches!(
+        node.kind,
+        NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+    ) {
+        return render(node);
+    }
+    node.children
+        .iter()
+        .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType))
+        .and_then(render)
+}
+
+/// hover 显示用的类型：优先完整渲染 `type_display`，没有就退回外层名 `type_name`。
+pub fn type_display_or_name(symbol: &Symbol) -> Option<String> {
+    symbol
+        .type_display
+        .clone()
+        .or_else(|| symbol.type_name.clone())
+}
+
+/// 声明名去掉反引号引用写法（`\`type\`` → `type`），只用于显示。
+fn bare_name(name: &str) -> String {
+    name.trim_matches('`').to_string()
+}
+
+/// 函数声明的形参 `(名字, 类型渲染)`；没有类型注解的形参渲染成空串。
+fn fn_params_of(fn_node: &Node) -> Vec<(String, String)> {
+    fn_node
+        .children
+        .iter()
+        .filter(|child| child.kind == NodeKind::Param)
+        .map(|param| {
+            (
+                bare_name(param.text.as_deref().unwrap_or("")),
+                type_display_of(param).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+/// 函数的返回类型：`Param` 之后、函数体之前的那个 `Type` 节点（见 parser 的类型解析）。
+fn fn_return_type_of(fn_node: &Node) -> Option<String> {
+    fn_node
+        .children
+        .iter()
+        .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType))
+        .and_then(type_display_of)
+}
+
+/// `record` 的字段表：`Block(type-body)` 下的每个 `Field`。
+///
+/// 字段本身也在符号表里（`kind == "field"`），这里只是按声明顺序留下
+/// `(名字, 类型渲染)`，供 hover 拼字段表。
+fn record_fields_of(record_node: &Node) -> Vec<(String, String)> {
+    let Some(body) = record_node
+        .children
+        .iter()
+        .find(|c| c.kind == NodeKind::Block && c.text.as_deref() == Some("type-body"))
+    else {
+        return Vec::new();
+    };
+    body.children
+        .iter()
+        .filter(|c| c.kind == NodeKind::Field)
+        .map(|field| {
+            (
+                bare_name(field.text.as_deref().unwrap_or("")),
+                type_display_of(field).unwrap_or_default(),
+            )
+        })
+        .collect()
 }
