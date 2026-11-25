@@ -306,6 +306,16 @@ pub struct TestOutcome {
 
 /// 运行文件里的所有测试块（test / snapshot）。
 pub fn run_tests(src: &str) -> R<Vec<TestOutcome>> {
+    run_tests_units(&[(String::new(), src.to_string())])
+}
+
+/// 带依赖图的测试执行：依赖模块只准备声明，测试块全部来自入口模块（最后一项）。
+///
+/// 早前 `test` 逐文件独立解释，`import` 进来的函数一律「未定义」——含 import 的文件无法测试。
+pub fn run_tests_units(units: &[(String, String)]) -> R<Vec<TestOutcome>> {
+    let Some((_, src)) = units.last() else {
+        return Ok(Vec::new());
+    };
     let parsed = parse(src);
     if let Some(diag) = parsed.diags.first() {
         return Err(RuntimeError {
@@ -314,7 +324,16 @@ pub fn run_tests(src: &str) -> R<Vec<TestOutcome>> {
         });
     }
     let mut interp = Interp::new(src, &parsed);
-    interp.prepare(&parsed.root);
+    for (_, unit) in units {
+        let unit_parsed = parse(unit);
+        if let Some(diag) = unit_parsed.diags.first() {
+            return Err(RuntimeError {
+                line: line_of(unit, diag.start),
+                message: format!("语法错误: {}", diag.message),
+            });
+        }
+        interp.prepare(&unit_parsed.root);
+    }
 
     let mut outcomes = Vec::new();
     for item in &parsed.root.children {
@@ -434,6 +453,10 @@ pub fn run_modules(units: &[(String, String)]) -> R<String> {
             Flow::Break => return Err(interp.err(item.start, "break 出现在循环之外")),
         }
     }
+    // 入口约定与单文件路径**必须一致**：定义了 main 就调用它。
+    // 早前这里漏了这一步，多文件 + fn main() 会静默不执行、还返回 0——
+    // 那是比崩溃更坏的失败：看起来跑成功了。
+    interp.run_entry_main()?;
     Ok(interp.out)
 }
 

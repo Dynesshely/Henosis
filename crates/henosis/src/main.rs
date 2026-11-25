@@ -704,7 +704,17 @@ fn run_test(args: &[String]) -> ExitCode {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        match henosis::eval::run_tests(&src) {
+        // 带 import 的文件要走依赖图：依赖模块的声明先准备，测试块仍来自本文件。
+        // 早前这里逐文件独立解释，`import` 进来的函数一律「未定义」。
+        let units: Vec<(String, String)> = henosis::modules::load_graph(file)
+            .map(|units| {
+                units
+                    .into_iter()
+                    .map(|(path, text)| (path.to_string_lossy().to_string(), text))
+                    .collect()
+            })
+            .unwrap_or_else(|_| vec![(file.to_string_lossy().to_string(), src.clone())]);
+        match henosis::eval::run_tests_units(&units) {
             Ok(outcomes) => {
                 for outcome in outcomes {
                     if let Some(snapshot) = &outcome.snapshot {
