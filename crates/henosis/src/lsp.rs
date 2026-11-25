@@ -323,6 +323,11 @@ fn handle(
             let position = params.get("position").cloned().unwrap_or(Json::Null);
             let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Null)] };
             let byte = position_to_byte(text, &position);
+            // 多词固定搭配优先：「filled with」被拆成两个独立 hover 是错的语义，
+            // 必须在单词逻辑之前整体命中，range 也要盖住整条搭配。
+            if let Some((start, end, markdown)) = multiword_hover(text, byte) {
+                return vec![hover_response(id, text, start, end, &markdown)];
+            }
             match word_at(text, byte) {
                 Some((start, end, word)) => {
                     // 内建词法要知道前一个字符：`.trace` 这类选项集成员只在点号后成立。
@@ -913,6 +918,136 @@ fn keyword_doc(word: &str) -> Option<&'static str> {
     })
 }
 
+/// 多词固定搭配表：词序列 → 语义说明。
+///
+/// 与 `keyword_doc`（单词文案表）**分开登记**：固定搭配一旦被拆成两个独立单词，语义就不成立
+/// （`filled with` 不是「filled」+「with」，`by ref` 也不是「by」+「ref」），所以 hover
+/// 先按同一行的 token 序列整体匹配这张表，命中就返回**一条**说明、范围覆盖整条搭配。
+///
+/// 序列里的 `None` 是**通配槽**：吃掉 1–3 个 token（`for … with n + 1 parts` 的计数是表达式）。
+/// 通配槽里的词不参与触发 —— 光标落在那个标识符上仍按普通符号给 hover。
+const MULTIWORD_HOVER: &[(&[Option<&str>], &str)] = &[
+    (
+        &[Some("filled"), Some("with")],
+        "定长列表的初值填充（0028）：`[ ... n ] filled with v` 生成 n 个 v。v 是引用类型时所有槽共享同一个对象——需要各自独立的副本就写 `filled with <值>.clone()`。",
+    ),
+    (
+        &[Some("by"), Some("ref")],
+        "按引用传参（0004）：`swap(a, b) by ref` 把实参的地址传进去，函数内的写入直接落到原变量；要求实参可寻址（变量 / 下标 / 字段）且绑定可变。",
+    ),
+    (
+        &[Some("by"), Some("value")],
+        "按值传参（0004）：`swap(a, b) by value` 是纯函数形态，返回交换后的值对，原变量不变。",
+    ),
+    (
+        &[Some("on"), Some("fail")],
+        "补偿子句（0004）：`transaction { … } on fail (e) => { … }`，事务块里任一步失败时执行收尾块，`e` 是那次失败；与 `Result` 正交，可与 `Result` 叠加使用。",
+    ),
+    (
+        &[Some("expect"), Some("error")],
+        "错误断言（stdlib/test）：`expect error { … }` 要求块内必须抛出错误，没抛就算这次测试失败。",
+    ),
+    (
+        &[Some("is"), Some("not")],
+        "可空判定运算符（两个词）：`x is not null` 当且仅当 x 非空时为真。判空只能用 `is` / `is not`；对可空值用 `==` / `!=` 一律编译报错，取值走 `??` 或 `?.`。",
+    ),
+    (
+        &[Some("with"), None, Some("parts")],
+        "分区循环（0004 / demos/02）：`for i, x in E with N parts` 把 E 连续切成 N 段，`i` 是分区序号、`x` 仍是当前元素；除不尽时余数归前段。",
+    ),
+];
+
+/// 多词固定搭配的 hover：命中返回（起点字节, 终点字节, markdown）。
+///
+/// 只看**同一行**的 token 序列——`filled` 换行之后再写 `with` 不是初值填充。
+/// 光标必须落在搭配里的**实词**上；通配槽里的标识符不抢 hover（`with n parts` 的 `n` 照常按变量给）。
+fn multiword_hover(text: &str, byte: usize) -> Option<(usize, usize, String)> {
+    use crate::lexer::{lex, TokenKind};
+    let byte = byte.min(text.len());
+    let (word_start, word_end, _) = word_at(text, byte)?;
+    let line_start = text[..byte].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = text[byte..].find('\n').map(|i| byte + i).unwrap_or(text.len());
+    let tokens: Vec<(usize, usize, TokenKind)> = lex(text)
+        .ok()?
+        .into_iter()
+        .filter(|token| {
+            token.start >= line_start
+                && token.end <= line_end
+                && !matches!(
+                    token.kind,
+                    TokenKind::Whitespace | TokenKind::Newline | TokenKind::Comment | TokenKind::Eof
+                )
+        })
+        .map(|token| (token.start, token.end, token.kind))
+        .collect();
+    // 光标所在的词必须是行内一个**标识符** token：字符串 / 注释里的词不算搭配。
+    let focus = tokens.iter().position(|(start, end, kind)| {
+        *start == word_start && *end == word_end && *kind == TokenKind::Ident
+    })?;
+    for (pattern, doc) in MULTIWORD_HOVER {
+        for from in 0..tokens.len() {
+            let mut spans: Vec<(usize, usize)> = Vec::new();
+            if match_phrase(text, &tokens, from, pattern, &mut spans).is_none() {
+                continue;
+            }
+            let hit = spans.iter().enumerate().any(|(slot, (start, stop))| {
+                pattern[slot].is_some() && (*start..*stop).contains(&focus)
+            });
+            if !hit {
+                continue;
+            }
+            let (start, stop) = (tokens[from].0, tokens[spans.last()?.1 - 1].1);
+            let phrase = &text[start..stop];
+            return Some((start, stop, format!("**固定搭配** `{phrase}`\n\n{doc}")));
+        }
+    }
+    None
+}
+
+/// 从 token 下标 `from` 起按 `pattern` 逐槽匹配，成功返回结束下标（不含下一个）。
+///
+/// 每个槽吃掉的 token 区间按槽位顺序压进 `spans`，调用方据此判断光标落在实词槽还是通配槽。
+fn match_phrase(
+    text: &str,
+    tokens: &[(usize, usize, crate::lexer::TokenKind)],
+    from: usize,
+    pattern: &[Option<&str>],
+    spans: &mut Vec<(usize, usize)>,
+) -> Option<usize> {
+    use crate::lexer::TokenKind;
+    let Some((slot, rest)) = pattern.split_first() else {
+        return Some(from);
+    };
+    match slot {
+        Some(word) => {
+            let (start, end, kind) = *tokens.get(from)?;
+            if kind != TokenKind::Ident || &text[start..end] != *word {
+                return None;
+            }
+            spans.push((from, from + 1));
+            if let Some(found) = match_phrase(text, tokens, from + 1, rest, spans) {
+                return Some(found);
+            }
+            spans.pop();
+            None
+        }
+        // 通配槽：吃掉 1–3 个 token（分区数是个表达式，可能不止一个 token）。
+        None => {
+            for take in 1..=3usize {
+                if from + take > tokens.len() {
+                    break;
+                }
+                spans.push((from, from + take));
+                if let Some(found) = match_phrase(text, tokens, from + take, rest, spans) {
+                    return Some(found);
+                }
+                spans.pop();
+            }
+            None
+        }
+    }
+}
+
 /// 日志级别的选项集成员（`.trace` / `.debug` / `.info` / `.warn` / `.error`）。
 ///
 /// 只在点号之后成立（`.error`），裸名字 `error` 不是关键字；顺序取自 `log::LEVELS`。
@@ -1407,5 +1542,113 @@ mod nav_tests {
         assert_eq!(out.len(), 1, "{out:?}");
         assert!(out[0].contains("markdown"), "{}", out[0]);
         assert!(out[0].contains("可变"), "{}", out[0]);
+    }
+
+    /// 多词固定搭配必须**整体**命中：`filled` / `with` 都返回同一条说明，
+    /// 范围从 `filled` 的起点盖到 `with` 的终点。
+    #[test]
+    fn multiword_hover_merges_filled_with_into_one_entry() {
+        let text = "fn f(n: Integer) {\n    let xs = [ ... n ] filled with 0\n}\n";
+        let filled = text.find("filled").unwrap();
+        let with = text.find("with").unwrap();
+        let (start, end, doc) = multiword_hover(text, filled).expect("filled 应命中搭配");
+        assert_eq!(&text[start..end], "filled with");
+        assert!(doc.contains("定长列表"), "{doc}");
+        // 光标落在后一个词上，拿到的必须是同一条说明 + 同一个范围。
+        assert_eq!(multiword_hover(text, with).map(|(s, e, _)| (s, e)), Some((start, end)));
+        assert_eq!(multiword_hover(text, with).map(|(_, _, d)| d), Some(doc));
+    }
+
+    /// 后一个词对不上就不许硬套搭配：`by` 后面不是 `ref` / `value` 时退回单词逻辑。
+    #[test]
+    fn multiword_hover_keeps_the_single_word_when_the_phrase_breaks() {
+        let text = "fn f() {\n    swap(a, b) by reference\n}\n";
+        let by = text.find("by").unwrap();
+        assert!(multiword_hover(text, by).is_none(), "reference 不是 ref，不该命中 by ref");
+        // 单词兜底仍在：by 是关键字。
+        assert!(builtin_hover("by", None).is_some());
+    }
+
+    /// `by ref` / `on fail` 两个词都命中，range 覆盖整条搭配。
+    #[test]
+    fn multiword_hover_covers_by_ref_and_on_fail() {
+        let text = "swap(a, b) by ref\ntransaction { f() } on fail (e) => { g(e) }\n";
+        let (start, end, doc) = multiword_hover(text, text.find("by").unwrap()).expect("by ref 应命中");
+        assert_eq!(&text[start..end], "by ref");
+        assert!(doc.contains("引用"), "{doc}");
+        let ref_pos = text.find("ref").unwrap();
+        assert_eq!(multiword_hover(text, ref_pos).map(|(s, e, _)| (s, e)), Some((start, end)));
+        let on = text.find("on fail").unwrap();
+        let (start, end, doc) = multiword_hover(text, on).expect("on fail 应命中");
+        assert_eq!(&text[start..end], "on fail");
+        assert!(doc.contains("补偿"), "{doc}");
+        let fail_pos = text.find("fail").unwrap() + 1;
+        assert_eq!(multiword_hover(text, fail_pos).map(|(s, e, _)| (s, e)), Some((start, end)));
+    }
+
+    /// `is not` 是两个词，两处光标都要给整条。
+    #[test]
+    fn multiword_hover_covers_is_not() {
+        let text = "if a is not null {\n    print(a)\n}\n";
+        let (start, end, doc) = multiword_hover(text, text.find("is").unwrap()).expect("is not 应命中");
+        assert_eq!(&text[start..end], "is not");
+        assert!(doc.contains("可空"), "{doc}");
+        assert_eq!(
+            multiword_hover(text, text.find("not").unwrap()).map(|(s, e, _)| (s, e)),
+            Some((start, end))
+        );
+    }
+
+    /// `with N parts`：实词（with / parts）命中整条，通配槽里的计数仍归普通符号。
+    #[test]
+    fn multiword_hover_covers_with_parts_but_leaves_the_count_alone() {
+        let text = "for i, x in arr with 3 parts {\n    print(x)\n}\n";
+        let (start, end, doc) = multiword_hover(text, text.find("with").unwrap()).expect("with parts 应命中");
+        assert_eq!(&text[start..end], "with 3 parts");
+        assert!(doc.contains("分区"), "{doc}");
+        let parts = text.find("parts").unwrap();
+        assert_eq!(multiword_hover(text, parts).map(|(s, e, _)| (s, e)), Some((start, end)));
+        // 计数本身是普通数字/标识符，不该被搭配吞掉。
+        assert!(multiword_hover(text, text.find("3 parts").unwrap()).is_none());
+    }
+
+    /// 只匹配同一行：`filled` 换行后再写 `with` 不是初值填充。
+    #[test]
+    fn multiword_hover_requires_a_single_line() {
+        let text = "let a = [ ... 3 ] filled\n    with 0\n";
+        assert!(multiword_hover(text, text.find("filled").unwrap()).is_none());
+    }
+
+    /// 走完整条 LSP 路径：两个词各探一次，range 都必须盖住 `filled with`。
+    #[test]
+    fn hover_over_multiword_phrase_spans_both_words() {
+        let text = "fn f(n: Integer) {\n    let xs = [ ... n ] filled with 0\n}\n";
+        let line_text = text.lines().nth(1).unwrap();
+        let start = line_text.find("filled").unwrap();
+        let stop = line_text.find("with").unwrap() + "with".len();
+        let mut state = ServerState::default();
+        state.docs.insert("file:///a.henosis".to_string(), text.to_string());
+        for probe in [start, stop - 1] {
+            let params = json::parse(&format!(
+                r#"{{"textDocument":{{"uri":"file:///a.henosis"}},"position":{{"line":1,"character":{probe}}}}}"#
+            ))
+            .unwrap();
+            let out = handle("textDocument/hover", &params, &mut state, Some(&Json::Num(1.0)));
+            assert_eq!(out.len(), 1, "{out:?}");
+            let response = json::parse(&out[0]).expect("hover 响应要是合法 JSON");
+            let range = response.get("result").and_then(|r| r.get("range")).expect("缺 range");
+            assert_eq!(range.get("start").and_then(|s| s.get("line")).and_then(|v| v.as_usize()), Some(1));
+            assert_eq!(
+                range.get("start").and_then(|s| s.get("character")).and_then(|v| v.as_usize()),
+                Some(start),
+                "range 起点要是 filled 的起点"
+            );
+            assert_eq!(
+                range.get("end").and_then(|e| e.get("character")).and_then(|v| v.as_usize()),
+                Some(stop),
+                "range 终点要是 with 的终点"
+            );
+            assert!(out[0].contains("定长列表"), "{}", out[0]);
+        }
     }
 }
