@@ -51,7 +51,7 @@
 
 | # | 依赖 | 实测现象 | 对 Net 的影响 |
 |---|---|---|---|
-| L1 | 封闭选项集成员要登记为变体 | `type Kind = Dns \| Tls` 的 `switch` 正常；`switch .get { .get => … .post => … }` 走 **`.post`** 分支（`bb03`），`.dns` 走最后一条（`aa04`） | `NetError.kind` 必须走已登记的名字，否则错误分支静默错配 |
+| L1 | ~~封闭选项集成员要登记为变体~~ **已解决（2026-11-24）** | 原现象：`switch .get { .get => … .post => … }` 走 `.post` 分支（`bb03`）、`.dns` 走最后一条（`aa04`）。根因是**两个缺陷叠加**：`postfix()` 允许后缀链跨换行续接，把下一分支吃成 `"get".post` 使该分支模式退化成空 `Pattern`（万能匹配）；且三处都不认 `DotName` 模式。现已在解析器加 `no_newline_chain` 闸门、三路补 DotName 常量模式（按文本比较，不绑定、不需要登记），见 [0004](0004-syntax-baseline.md)「模式位置的选项集成员」 | `NetError.kind` 的 `switch` 现在可以直接用 `.timeout` / `.dns` / `.tls`，无需登记 |
 | L2 | 错误载荷上的 `message()` | `Err(NetError(kind: …, message: …))` 的 `e.message()` 报 `未实现的方法 .message`（u01/u02） | 需像 `is_response` / `JsonError` 一样加内建分派（eval.rs:3591、3988） |
 | L3 | record 内联方法 | `record Res { fn isOk() … }` 不生效（t08/dd02）；`extend Res { fn isOk() { status >= 200 } }` 的隐式字段写法可用（dd01） | `Response` 的取值方法走**内建分派**，不依赖 record 方法 |
 | L4 | 带载荷的 union | `type Body = TextBody(String) \| …` 构造 `TextBody("hi")` → `未定义的函数 TextBody`（ee01） | 请求体不能设计成 `Text \| List<Byte>` 联合，只能分阶段 |
@@ -59,9 +59,13 @@
 | L6 | `@std/net` 模块文件 | import 报找不到 `std/net.henosis`（v02） | P1 继续走内建分派，import 行是「将来形态」 |
 | L7 | 后端记录载荷 | 返回位置 `Result<记录>` 未覆盖；记录的可空 / 嵌套 / 容器字段未覆盖（`2a4dd24` 已知边界） | 决定 §3 的分级：P2 才能把纯计算部分带到原生后端 |
 
-L1 是**必须先补**的一条：不补，`NetError.kind` 的 `switch` 会静默落进最后一条分支，比报错更难发现。
-补法是既有先例的延伸——`Json` 的六个变体名在 `prepare` 里预先登记（eval.rs:798-807），Net 的三个选项集（`net.method` / `net.verify` / `net.error`）照做即可。
-若 P1 必须赶在 L1 之前，唯一可接受的临时形态是：`kind` 用 `Text`，比较写 `e.kind == "timeout"`（字符串比较实测可靠，bb04），**并且**在 net.md 标注这是过渡；不允许用未登记的点成员写 `switch`。
+**L1 已被 0004 的新规则取代（2026-11-24 修复）。** 现在的口径是：模式位置的 `.name` 一律当**常量模式**，
+与 `DotName` 表达式的值（去点文本）比较；**不绑定、不需要登记**，未登记的成员按常量处理。
+所以 Net 的三个选项集（`net.method` / `net.verify` / `net.error`）**不需要**预先登记为变体，
+`switch .get { .get => … .post => … }` 现在三路都正确（解释器 / C / LLVM 逐字节一致）。
+
+仍与「变体登记」有关、但用途不同的另一件事：`Json` 的六个变体名在 `prepare` 里登记（eval.rs:798-807）
+是为了 `JsonObject(fields)` 这类**构造器模式**按种类编号分派，与选项集常量模式是两条路，不要混用。
 
 ## 3. 决定
 
@@ -440,3 +444,4 @@ net.md 的承诺**不删**，在「当前实现」一节标注差距。对应关
 - P1 的 8 条验收全部可复现（本地回显服务即可，不需要外网）；
 - 三路分级的 A/B/C 与 0016 / 0019 的既有口径一致（不支持就报错，不静默降级）；
 - 本文不改 `crates/**`；语言侧前置依赖（L1–L7）作为 P1/P2 的阻塞项记录，不在这里假装已解决。
+  （2026-11-24 更新：L1 已解决——模式位置的 `.name` 现在是常量模式，见 [0004](0004-syntax-baseline.md)。）

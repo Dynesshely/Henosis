@@ -81,6 +81,9 @@
 
 仍存在的**非用例级**缺口（不影响 30/30，但值得排期）：
 
+> 2026-11-24 起，标准库缺口由 `crates/henosis/tests/stdlib_contract.rs` 的 17 条 `#[ignore]` 契约钉住；
+> 已完成 9 条（Time/Duration/Text/Map），剩 8 条（Log 4、Net 2、IANA 时区 2）。
+
 | 类别 | 缺什么 |
 |---|---|
 | 顶层 `return` | 函数外的 `return` 三路未对齐：解释器把返回值当输出、C 明确报错、LLVM 落成 `ret i32 0` |
