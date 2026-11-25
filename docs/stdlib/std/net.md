@@ -8,27 +8,34 @@ HTTP 客户端：DNS、URL、TLS、超时。一次 `fetch` 就是一次请求，
 ## 入口
 
 - `@std/net`（`import { fetch, Url } from @std/net`）。
-- `Request` —— `url` / `method` / `headers` / `body` / `timeout` / `tls` / `followRedirects`。
-- `Response` —— `status`（Integer，属性不带括号）/ `headers` / `url`。
+- `Request` —— `url` / `method` / `headers` / `body` / `bodyBytes` / `timeout` / `tls` / `followRedirects`；缺字段为 null，缺省语义在 `fetch` 入口。
+- `Response` —— `status`（Integer，属性不带括号）/ `headers` / `url` / `body` / `bodyBytes`。
+- `Url` —— `scheme` / `userinfo` / `host` / `port` / `path` / `query` / `fragment`，字段是解析后的分量。
+- `Header` —— `entries: List<HeaderEntry>`；`HeaderEntry` —— `name` / `value`。保序、保重复，名字存小写。
 - `Tls` —— `verify` / `roots` / `serverName`；`roots` 是 `Path` 列表，由 `fs` 读取。
-- `NetError implements Error` —— 带 `kind`（`.dns` / `.connect` / `.tls` / `.timeout` / `.protocol` / `.status`）与 `url`。
+- `NetError implements Error` —— 带 `kind`（`.dns` / `.connect` / `.tls` / `.timeout` / `.protocol` / `.status`）、`url`、`status: Integer?` 与 `detail`（`message()` 返回它）。
 - 闭合选项集：`net.method`（`.get` / `.head` / `.post` / `.put` / `.patch` / `.delete`）、`net.verify`（`.system` / `.pinned` / `.disabled`）。
-- `body` 只接受 `String`（UTF-8）与 `List<Byte>`。
+- `body` 只接受 `String`（UTF-8）；P1 的请求体只有文本，`bodyBytes` 在发送时明确报错（见「当前实现」）。
 
 ## 函数表
 
 | 名称 | 签名 | 说明 |
 |---|---|---|
 | `fetch` | `net.fetch(req: Request) -> Result<Response, NetError>` | 唯一请求入口；默认跟随重定向，读全量响应头 |
-| `resolve` | `net.resolve(host: String) -> Result<List<IpAddr>, NetError>` | DNS 解析；不缓存，不做负载均衡 |
-| `Url.parse` | `Url.parse(s: String) -> Result<Url, NetError>` | 只接受绝对 URL，相对引用用 `Url.join` |
-| `Url.join` | `Url.join(base: Url, ref: String) -> Result<Url, NetError>` | 按 RFC 3986 解析相对引用 |
+| `resolve` | `net.resolve(host: String) -> Result<List<IpAddr>, NetError>` | DNS 解析；P3 落地，P1 未实现 |
+| `Url.parse` | `Url.parse(s: String) -> Result<Url, NetError>` | 只接受绝对 URI；失败一律 Err，不抛 |
+| `Url.join` | `Url.join(base: Url, ref: String) -> Result<Url, NetError>` | 按 RFC 3986 §5.2 strict 解析相对引用 |
 | `Url.query` | `u.query(name: String) -> String?` | 查询参数；同名取第一个，缺席为 null |
-| `Header.get` | `h.get(name: String) -> String?` | 名字大小写不敏感 |
-| `Header.with` | `h.with(name: String, value: String) -> Header` | 不可变添加或覆盖，可链式 |
-| `Response.text` | `r.text() -> Result<String, NetError>` | 依 `Content-Type` 的 charset 解码，缺省 UTF-8 |
-| `Response.bytes` | `r.bytes() -> Result<List<Byte>, NetError>` | 原始响应体 |
-| `Response.stream` | `r.stream() -> Iter<List<Byte>>` | 分块读；响应体只能消费一次 |
+| `Url.queryAll` | `u.queryAll(name: String) -> List<String>` | 同名参数的全部值，按线上顺序；缺席是空列表 |
+| `Header.get` | `h.get(name: String) -> String?` | 名字大小写不敏感；重复头取第一条 |
+| `Header.getAll` | `h.getAll(name: String) -> List<String>` | 全部同名值，保序（重复头必须用它） |
+| `Header.with` | `h.with(name: String, value: String) -> Header` | 不可变**追加**一条（保留重复），可链式 |
+| `Header.set` | `h.set(name: String, value: String) -> Header` | 不可变**替换**全部同名条目，可链式 |
+| `Response.text` | `r.text() -> Result<String, NetError>` | 严格 UTF-8 解码；非 UTF-8 返回 Err |
+| `Response.bytes` | `r.bytes() -> Result<List<Byte>, NetError>` | 原始响应体字节（P1 恒为 Ok） |
+| `Response.isOk` | `r.isOk() -> Boolean` | 200..=299 的派生读法（属性写法 `r.status` 仍是唯一事实） |
+| `Response.stream` | `r.stream() -> Iter<List<Byte>>` | 分块读；P3 落地，P1 未实现 |
+| `NetError.message` | `e.message() -> String` | 返回 `detail`（面向人的说明） |
 
 ## 示例
 
@@ -60,57 +67,59 @@ fn main() {
 }
 ```
 
-## 当前实现（2026-11-24 实测）
+## 当前实现（2026-11-25）
 
-> 本页的承诺保留不动。这里是「实现到哪一步」与「哪些行为与承诺不符」，按 `henosis run` 探针实测（本地回显服务，无外网）。
+> P1 已落地**解释器**实现（[0030](../decisions/0030-net-api.md) D1–D7）。两个原生后端的边界见本节末尾。
 
-### 已可用（API 形态与上表不同）
+### P1 边界一览
+
+| 能力 | P1 状态 |
+|---|---|
+| `Url` / `Header`（含 `HeaderEntry`）/ `Request` / `Response` / `NetError` | ✅ 解释器已落地，record 形状与上方承诺一致 |
+| `Url.parse` / `Url.join` / `Url.query` / `Url.queryAll` | ✅ 自研 RFC 3986；`join` 按 §5.2 strict，§5.4 官方表 42 条全部通过 |
+| `Header.get` / `getAll` / `with` / `set` | ✅ 保序、保重复；名字小写、查值大小写不敏感 |
+| `fetch(Request)` | ✅ 唯一入口；4xx / 5xx 返回 `Ok(Response)` 并用 `status` 判断 |
+| `Response.text` / `bytes` / `isOk` | ✅ 严格 UTF-8；原字节在 `bodyBytes` / `bytes()` |
+| `NetError.message()` | ✅ 内建分派返回 `detail` |
+| `Tls` | ✅ 只支持 `.system`（默认；内置根 + 校验主机名） |
+| `Net.get` / `post` / `put` / `delete` / `urlEncode` | ✅ 过渡别名保留（**P2 删除**），内部转 `fetch` |
+| `Tls(.pinned)` / `Tls(.disabled)` | ❌ P1 未落地：显式写会得到 `Err(kind: .protocol)` 并说明原因（**绝不静默关闭校验**；0030 D6 / P3） |
+| `Response.stream()` / `resolve` / TLS 固定证书 | ❌ P2/P3，不在 P1 |
+| `@std/net` 模块文件 | ❌ 仍不存在；`import` 行是模块系统落地后的形态，今天全部走内建分派 |
+
+### 修掉的三个静默错误（0030 §1.2）
+
+| 旧行为（修前实测） | 现行为（修后） |
+|---|---|
+| `Net.post(url, {}, [65, 66, 67])` 以空体发出、且不带 `Content-Type` | `Err(kind: .protocol)`，`detail` 说明 P1 不支持 `List<Byte>` 请求体 |
+| POST / PUT 的 `Content-Type` 被强制覆盖成 `application/json`（显式头无效） | 调用方给的 `Content-Type` 原样发出；缺省才补 `text/plain; charset=utf-8` |
+| 非 UTF-8 响应体被有损解码成替换字符（`FF FE 00 41` → 4 个字符），原字节丢失 | `body` 为空串、`text()` 返回 `Err(.protocol)`、`bytes()` 与服务器字节完全一致 |
+
+### 旧 API 的过渡形态（P2 删除）
 
 | 当前 API | 返回 | 说明 |
 |---|---|---|
-| `Net.get(url, headers)` | `Result<HttpResponse, String>` | headers 是 `Map<String, String>`，键需小写 |
-| `Net.post` / `Net.put` / `Net.delete` | 同上 | 无 `PATCH` / `HEAD`；`Net.patch(...)` 报未定义 |
-| `Net.urlEncode(text)` | `String` | 严格值编码：空格 `%20`，只保留 `-._~` 与字母数字 |
-| `HttpResponse` 字段 | `status` / `headers` / `body` | 无 `url` 字段；`isOk()` 可用 |
+| `Net.get(url, headers)` | `Result<Response, NetError>` | headers 接受 `Header`，也兼容旧的 `Map<String, String>` |
+| `Net.post` / `Net.put` / `Net.delete` | 同上 | 内部转 `fetch(Request(...))`，与 `fetch` 同一个 `Response` |
+| `Net.urlEncode(text)` | `String` | 严格值编码：空格 `%20`、`+` 编成 `%2B`，只保留 unreserved |
 
-### 与承诺不符的行为（按严重度）
+### 重定向与超时（0030 D7）
 
-1. **入口不存在**：`fetch` / `Request` / `Response` / `Tls` / `Header` / `Url` / `resolve` 全部未定义；
-   `NetError` 不存在，错误是单条 `String`（`e.message()` 恒等返回文本，没有 `kind` / `url` / `status`）。
-2. **`import { ... } from @std/net` 不可用**：没有 `lib/std/net.henosis`，`@std/*` 一律报找不到模块；
-   文档里的 import 行是「模块系统落地后」的形态。今天所有 std 能力都是内建分派。
-3. **重复头丢值**：`headers` 是 `Map`。两条 `Set-Cookie` 变成两个同名键，`get("set-cookie")` 只拿到第一条，
-   第二条值不可达；`values()` 里两条都显示第一条的值。
-4. **头名大小写敏感**：存储时名字已小写，但 `get("Content-Type")` 得到 `null`（与承诺相反）。
-5. **POST 强制 JSON**：`Net.post` / `Net.put` 收到 `String` 体时**覆盖**用户给的 `Content-Type` 为
-   `application/json`；显式头不生效。
-6. **`List<Byte>` 请求体被静默丢弃**：`Net.post(url, {}, [65, 66])` 以空体发出、且不带 `Content-Type`（不报错）。
-7. **非 UTF-8 响应有损**：`body` 用有损 UTF-8 解码（`0xFF 0xFE 0x00 0x41` → 替换字符）；
-   没有 `bytes()` 可取原字节。
-8. **超时不可配**：写死连接 10s、读取 30s（`crates/henosis/src/net.rs`）；`Request.timeout` 无对应字段。
-9. **响应无 `url`**：跟随重定向后拿不到最终地址；`r.url` 报「没有字段 url」。
-10. **方法集缺 `PATCH` / `HEAD`**：上表承诺 7 种，实现只有 GET/POST/PUT/DELETE。
-11. **TLS 开关不存在**：`Tls` 类型未实现；传输层默认校验证书（自签 / 过期证书都失败），
-    但失败原因只能从字符串里读，没有 `kind = .tls`。
+- `timeout` 是**整次请求的总预算**（DNS + 连接 + TLS + 发送 + 读完响应体），默认 30s；超时返回 `Err(kind: .timeout)`，不返回半截响应。
+- 默认跟随重定向、上限 5 跳；301/302/303 把非 GET/HEAD 改成 GET 并丢 body；跨 origin 剥离 `Authorization` / `Cookie`。
+  307/308 带 body 的请求当前不跟随（ureq 的边界，P2 补齐）。
+- 不读 `HTTP_PROXY` 等系统代理环境变量（本机代理会劫持 `127.0.0.1`）。
 
 ### 已确认可用的底层行为
 
-- **默认跟随重定向**，上限 5 跳；超过返回错误（`Too Many Redirects`）。
-- **4xx / 5xx 不报错**：返回 `Ok`，`status` 是真实状态码、`isOk()` 为 `false`
-  （按 0013 的口径；与本页错误模型的冲突由 [0030](../decisions/0030-net-api.md) D1 裁决）。
-- **证书校验默认开启**：`https://self-signed.badssl.com/` → `UnknownIssuer`；
-  `https://expired.badssl.com/` → `certificate expired`。两者都只有字符串，没有 `kind`。
-- **不读系统代理环境变量**：设了 `HTTP_PROXY` / `HTTPS_PROXY` 仍直连（「待定」里此项仍未定）。
+- **4xx / 5xx 不报错**：返回 `Ok(Response)`，`status` 是真实状态码、`isOk()` 为 `false`（0030 D1）。
+- **证书校验默认开启**：自签 / 过期证书失败时映射成 `Err(kind: .tls)`，`detail` 保留底层原因（如 `UnknownIssuer`）。
+- **不读系统代理环境变量**：设了 `HTTP_PROXY` / `HTTPS_PROXY` 仍直连。
 
-### 语言侧前置依赖
+### 原生后端边界
 
-[0030](../decisions/0030-net-api.md) 的设计要求以下几项语言能力，今天还缺：
-
-- 封闭选项集成员未登记时，`switch .dns { .dns => … .tls => … }` 会走**最后一条**分支（`.dns` 被当成绑定名）；
-- 记录载荷上 `e.message()` 报「未实现的方法 .message」；
-- 记录体内联方法不生效（`extend` + 隐式字段可用）；
-- 带载荷的 union（`TextBody(String)`）不能构造；
-- `Map<String, List<String>>` 的 `>>` 解析失败。
+C / LLVM 没有 HTTP/TLS 运行时。`fetch` / `Url.*` / `Header.*` / `Request` / `Response` / `Tls` / `NetError`
+在**编译期**明确报错，文案指向 [0030](../decisions/0030-net-api.md)，不生成网络调用、不静默降级（0030 D8 的 C 级）。
 
 ### 实测工具
 

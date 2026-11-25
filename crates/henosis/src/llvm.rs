@@ -9935,6 +9935,12 @@ impl<'a> Llvm<'a> {
                 }
             }
             let qualified = format!("{base}.{method}");
+            // net 的 API 只在解释器实现（0030 D8 的 C 级）：显式报错并指向 0030
+            if crate::net::is_native_unsupported_api(&qualified)
+                && !self.class_vars.contains_key(&base)
+            {
+                return Err(crate::net::native_unsupported("LLVM 后端", &qualified));
+            }
             // Logger / LogSink 只在解释器实现：在实参与接收者求值之前给出边界说明，
             // 否则会落到「无法确定 Log 的类」那种含糊文案（见 log.md「原生后端边界」）。
             if matches!(qualified.as_str(), "Log.bind" | "Log.attach") {
@@ -10709,6 +10715,19 @@ impl<'a> Llvm<'a> {
             let out = self.fresh();
             self.line(format!("{out} = call i64 @{fn_name}({})", rendered.join(", ")));
             return Ok((out, "i64".to_string()));
+        }
+        // net 的 API 只在解释器实现（0030 D8 的 C 级）：显式报错并指向 0030
+        if name == "fetch" && !self.has_fn(&name) {
+            return Err(crate::net::native_unsupported("LLVM 后端", "fetch"));
+        }
+        if crate::net::constructor_fields(&name).is_some()
+            && !self.records.contains_key(&name)
+            && !self.has_fn(&name)
+        {
+            return Err(crate::net::native_unsupported(
+                "LLVM 后端",
+                &format!("{name}(...)"),
+            ));
         }
         if !self.has_fn(&name) {
             return Err(format!("LLVM 后端未知函数 {name}"));

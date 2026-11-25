@@ -5354,6 +5354,48 @@ impl<'a> Backend<'a> {
             .children
             .first()
             .ok_or_else(|| "调用缺少被调者".to_string())?;
+        // net 的 API 只在解释器实现（0030 D8 的 C 级）：在实参求值**之前**给出边界说明，
+        // 否则 fetch(Request(...)) 会先撞上实参里的别的缺口，看起来像另一回事。
+        let net_api = match callee.kind {
+            NodeKind::Member => {
+                let method = crate::overload::canonical_fn_name(
+                    callee
+                        .text
+                        .clone()
+                        .unwrap_or_default()
+                        .trim_start_matches("?.")
+                        .trim_start_matches('.'),
+                );
+                callee
+                    .children
+                    .first()
+                    .filter(|receiver| receiver.kind == NodeKind::Name)
+                    .map(|receiver| receiver.text.clone().unwrap_or_default())
+                    .map(|base| (base.clone(), format!("{base}.{method}")))
+                    .filter(|(base, qualified)| {
+                        crate::net::is_native_unsupported_api(qualified)
+                            && !self.class_vars.contains_key(base)
+                    })
+                    .map(|(_, qualified)| qualified)
+            }
+            NodeKind::Name => {
+                let name = callee.text.clone().unwrap_or_default();
+                if name == "fetch" && !self.has_fn("fetch") {
+                    Some(name)
+                } else if crate::net::constructor_fields(&name).is_some()
+                    && !self.records.contains_key(&name)
+                    && !self.has_fn(&name)
+                {
+                    Some(format!("{name}(...)"))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(api) = net_api {
+            return Err(crate::net::native_unsupported("C 后端", &api));
+        }
         // 方法调用：c.area() —— 静态分派到 hi_cls_Circle_area(c, ...)
         if callee.kind == NodeKind::Member {
             let label = callee.text.clone().unwrap_or_default();
@@ -5832,6 +5874,10 @@ impl<'a> Backend<'a> {
             let Some(class) = self.class_vars.get(&base).cloned() else {
                 // 不是类实例：按 Type.member 交给内建静态方法处理
                 let qualified = format!("{base}.{method}");
+                // net 的 API 只在解释器实现（0030 D8 的 C 级）：显式报错并指向 0030
+                if crate::net::is_native_unsupported_api(&qualified) {
+                    return Err(crate::net::native_unsupported("C 后端", &qualified));
+                }
                 if let Some(rendered) = self.emit_static_method(&qualified, node)? {
                     return Ok(rendered);
                 }
@@ -6021,6 +6067,19 @@ impl<'a> Backend<'a> {
                 }
             }
             return Ok(format!("{fn_name}({})", rendered.join(", ")));
+        }
+        // net 的 API 只在解释器实现（0030 D8 的 C 级）：显式报错并指向 0030
+        if name == "fetch" && !self.has_fn(&name) {
+            return Err(crate::net::native_unsupported("C 后端", "fetch"));
+        }
+        if crate::net::constructor_fields(&name).is_some()
+            && !self.records.contains_key(&name)
+            && !self.has_fn(&name)
+        {
+            return Err(crate::net::native_unsupported(
+                "C 后端",
+                &format!("{name}(...)"),
+            ));
         }
         if !self.has_fn(&name) {
             return Err(format!("C 后端未知函数 {name}"));
