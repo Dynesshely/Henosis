@@ -376,30 +376,69 @@ fn run_lint(args: &[String]) -> ExitCode {
     }
 }
 
+const BUILD_USAGE: &str = r#"用法: henosis build <文件.henosis> [选项]
+
+  --out <路径>          可执行文件输出路径（默认 <源码目录>/<名字>[.exe]）
+  --emit-c [<路径>]     额外保留生成的 C 源码（默认 <源码目录>/<名字>.c）
+  --emit-llvm [<路径>]  走 LLVM 后端（给了路径就写到那里，默认 <源码目录>/<名字>.ll）
+  --opt <0|1|2|3>       优化级别（默认 2）
+  -h, --help            显示本帮助
+
+示例:
+  henosis build hello.henosis
+  henosis build hello.henosis --out target/hello.exe
+  henosis build hello.henosis --emit-llvm
+  henosis build hello.henosis --emit-llvm --out target/hello.exe
+  henosis build hello.henosis --emit-llvm target/hello.ll --out target/hello.exe
+"#;
 fn run_build(args: &[String]) -> ExitCode {
-    let Some(path) = args.first() else {
-        eprintln!("用法: henosis build <文件> [--emit-c <输出.c>] [--out <可执行>]");
-        return ExitCode::from(2);
-    };
+    // 参数顺序无关：源文件是唯一的非选项位置参数，选项写在文件前后都行。
+    // --emit-c / --emit-llvm 的路径是**可选**的：紧随其后的参数若以 -- 开头（或没有），
+    // 就用默认命名。否则 `--emit-llvm --out x.exe` 会把 --out 当成 IR 路径交给 clang，
+    // 报出「clang: error: unknown argument: --out」这种看着像 clang 问题的错。
+    let mut file: Option<String> = None;
     let mut emit_c: Option<String> = None;
+    let mut emit_c_requested = false;
     let mut emit_llvm: Option<String> = None;
+    let mut emit_llvm_requested = false;
     let mut out_path: Option<String> = None;
     let mut opt_level = "2".to_string();
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--emit-c" => {
-                emit_c = args.get(index + 1).cloned();
-                index += 2;
+                emit_c_requested = true;
+                // 路径**必须**以 .c 结尾才被当成输出路径：否则 `--emit-c 源.henosis`
+                // 会把源文件当成输出路径吃掉，后面的文件参数就消失了。
+                match args.get(index + 1) {
+                    Some(value) if value.ends_with(".c") => {
+                        emit_c = Some(value.clone());
+                        index += 2;
+                    }
+                    _ => index += 1,
+                }
             }
             "--emit-llvm" => {
-                emit_llvm = args.get(index + 1).cloned();
-                index += 2;
+                emit_llvm_requested = true;
+                // 同上：只有以 .ll 结尾的值才算输出路径，避免把源文件或 --out 吃掉。
+                match args.get(index + 1) {
+                    Some(value) if value.ends_with(".ll") => {
+                        emit_llvm = Some(value.clone());
+                        index += 2;
+                    }
+                    _ => index += 1,
+                }
             }
-            "--out" => {
-                out_path = args.get(index + 1).cloned();
-                index += 2;
-            }
+            "--out" => match args.get(index + 1) {
+                Some(value) if !value.starts_with("--") => {
+                    out_path = Some(value.clone());
+                    index += 2;
+                }
+                _ => {
+                    eprintln!("--out 需要路径，例如 --out target/app.exe");
+                    return ExitCode::from(2);
+                }
+            },
             "--opt" => {
                 match args.get(index + 1).map(|s| s.as_str()) {
                     Some(level @ ("0" | "1" | "2" | "3")) => opt_level = level.to_string(),
@@ -410,11 +449,31 @@ fn run_build(args: &[String]) -> ExitCode {
                 }
                 index += 2;
             }
-            _ => index += 1,
+            "-h" | "--help" => {
+                eprint!("{BUILD_USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with("--") => {
+                eprintln!("未知选项 {other}");
+                eprint!("{BUILD_USAGE}");
+                return ExitCode::from(2);
+            }
+            other => {
+                if let Some(previous) = &file {
+                    eprintln!("只能指定一个源文件（已经给了 {previous}）");
+                    return ExitCode::from(2);
+                }
+                file = Some(other.to_string());
+                index += 1;
+            }
         }
     }
+    let Some(path) = file else {
+        eprint!("{BUILD_USAGE}");
+        return ExitCode::from(2);
+    };
 
-    let entry_src = match fs::read_to_string(path) {
+    let entry_src = match fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("读取失败 {path}: {e}");
@@ -422,7 +481,7 @@ fn run_build(args: &[String]) -> ExitCode {
         }
     };
     // 有 import 时按依赖图拼接源码（依赖在前，入口在后）
-    let src = match henosis::modules::load_graph(Path::new(path)) {
+    let src = match henosis::modules::load_graph(Path::new(&path)) {
         Ok(units) if units.len() > 1 => units
             .iter()
             .map(|(_, text)| text.clone())
@@ -434,8 +493,19 @@ fn run_build(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let input_path = Path::new(&path);
+    let stem = input_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "out".into());
+    // 产物默认落在**源码所在目录**，不是当前工作目录——否则在仓库根跑一次 build
+    // 就会在根目录留下 .c / .exe（曾积累 105 个 .c）。
+    let base_dir = input_path.parent().unwrap_or_else(|| Path::new("."));
     // LLVM 路线：生成 .ll，再用 clang 链接运行时
-    if let Some(llvm_path) = emit_llvm.clone() {
+    if let Some(llvm_path) = emit_llvm
+        .clone()
+        .or_else(|| emit_llvm_requested.then(|| base_dir.join(format!("{stem}.ll")).to_string_lossy().to_string()))
+    {
         let ir = match henosis::llvm::compile(&src) {
             Ok(ir) => ir,
             Err(e) => {
@@ -447,17 +517,13 @@ fn run_build(args: &[String]) -> ExitCode {
             eprintln!("写入 IR 失败 {llvm_path}: {e}");
             return ExitCode::from(2);
         }
-        let input = Path::new(path);
-        let stem = input
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "out".into());
         let exe_path = out_path.clone().unwrap_or_else(|| {
-            if cfg!(windows) {
+            let name = if cfg!(windows) {
                 format!("{stem}.exe")
             } else {
                 stem.clone()
-            }
+            };
+            base_dir.join(name).to_string_lossy().to_string()
         });
         let compiler = std::env::var("HENOSIS_CC").unwrap_or_else(|_| {
             if cfg!(windows) {
@@ -538,23 +604,21 @@ fn run_build(args: &[String]) -> ExitCode {
         }
     };
 
-    let input = Path::new(path);
-    let stem = input
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "out".into());
-    let c_path = emit_c.unwrap_or_else(|| format!("{stem}.c"));
+    let c_path = emit_c
+        .or_else(|| emit_c_requested.then(|| format!("{stem}.c")))
+        .unwrap_or_else(|| base_dir.join(format!("{stem}.c")).to_string_lossy().to_string());
     if let Err(e) = fs::write(&c_path, &c_code) {
         eprintln!("写入 C 源码失败 {c_path}: {e}");
         return ExitCode::from(2);
     }
 
     let exe_path = out_path.unwrap_or_else(|| {
-        if cfg!(windows) {
+        let name = if cfg!(windows) {
             format!("{stem}.exe")
         } else {
             stem.clone()
-        }
+        };
+        base_dir.join(name).to_string_lossy().to_string()
     });
 
     let compiler = std::env::var("HENOSIS_CC").unwrap_or_else(|_| {
