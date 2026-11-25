@@ -3,6 +3,7 @@
 /target-isolated/
 /target-lead/
 /build/
+/benchmark/target/
 /dist/
 /out/
 *.o
