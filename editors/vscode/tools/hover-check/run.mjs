@@ -11,7 +11,11 @@
  *   4. 内建函数 `print` —— 带签名
  *   5. 选项集成员 `.warn` —— 日志级别，且顺序写清
  *
- * 另有一组**多词固定搭配**（`filled with` / `by ref` / `on fail` / …）：
+ * 另有一组**声明符号**（函数签名 / 泛型类型 / record 字段表 / 重载 / 字段）：
+ * 这些是 `symbols.rs` 的符号表 + `lsp.rs` 的渲染契约，断了就退化成
+ * `fn add: Integer`、`xs: List`、`record P` 这种「只给外层名」的旧形态。
+ *
+ * 还有一组**多词固定搭配**（`filled with` / `by ref` / `on fail` / …）：
  * 搭配里的每个实词都必须拿到**同一条**说明，且 `range` 精确覆盖整条搭配
  * （起点是第一个词的起点、终点是最后一个词的终点）—— 被拆成两条独立 hover 就是错的。
  *
@@ -208,6 +212,32 @@ const DOC = [
   '    }',
   '    return xs',
   '}',
+  // ---- 声明符号：函数签名 / 泛型 / record 字段表 / 重载（见 SYMBOLS）----
+  'fn add(a: Integer, b: Integer) -> Integer {',
+  '    return a + b',
+  '}',
+  'fn pick(xs: List<Integer>) -> Map<Text, Integer> {',
+  '    return { "k": 1 }',
+  '}',
+  'record Point {',
+  '    px: Integer',
+  '    py: Text?',
+  '}',
+  'record Wide {',
+  '    w1: Integer',
+  '    w2: Integer',
+  '    w3: Integer',
+  '    w4: Integer',
+  '    w5: Integer',
+  '    w6: Integer',
+  '    w7: Integer',
+  '    w8: Integer',
+  '    w9: Integer',
+  '}',
+  'fn over(a: Integer) -> Integer => a',
+  'fn over(b: Text) -> Text => b',
+  'let ys: List<Integer> = [1, 2]',
+  'let mp: Map<Text, Integer> = { "a": 1 }',
 ].join('\n') + '\n';
 
 /** 在 DOC 里找 needle 首次出现的 (line, character)。 */
@@ -257,6 +287,59 @@ const CASES = [
 ];
 
 /**
+ * 声明符号：这些断言把 hover 从「只剩外层名」拉回完整形态。
+ *
+ * `forbid` 是**反向判据**（出现即失败）：旧形态的文案必须彻底消失，
+ * 否则「补了参数但还留着旧串」的半吊子实现也会绿。
+ * `offset` 从 needle 起点再右移几列（用于把光标放到 `fn over` 的 `over` 上）。
+ */
+const SYMBOLS = [
+  {
+    label: '13. 函数 hover 显示完整签名（参数名 + 类型 + 返回类型）',
+    needle: 'add',
+    expect: ['fn add(a: Integer, b: Integer) -> Integer'],
+    forbid: ['fn add: Integer'],
+  },
+  {
+    label: '14. 泛型类型保留参数（List<Integer>）',
+    needle: 'ys',
+    expect: ['binding ys: List<Integer>'],
+    forbid: ['binding ys: List\n'],
+  },
+  {
+    label: '15. 多参数泛型保留参数（Map<Text, Integer>）',
+    needle: 'mp',
+    expect: ['binding mp: Map<Text, Integer>'],
+  },
+  {
+    label: '16. record hover 显示字段表（名字 + 类型）',
+    needle: 'Point',
+    expect: ['record Point {', 'px: Integer', 'py: Text?'],
+    forbid: ['record Point\n'],
+  },
+  {
+    label: '17. record 字段多于 8 个时截断并注明剩余数',
+    needle: 'Wide',
+    expect: ['record Wide {', 'w1: Integer', 'w8: Integer', '… 另有 1 个'],
+    forbid: ['w9: Integer'],
+  },
+  {
+    label: '18. 重载只显示当前这条并注明另有几条',
+    needle: 'fn over',
+    occurrence: 2,
+    offset: 3,
+    expect: ['fn over(b: Text) -> Text', '另有 1 个重载'],
+    forbid: ['fn over(a: Integer)'],
+  },
+  {
+    label: '19. 普通变量保持 kind + 名字（不加类型时不编造类型）',
+    needle: 'counter',
+    expect: ['binding counter'],
+    forbid: ['binding counter:'],
+  },
+];
+
+/**
  * 多词固定搭配：`words` 里的每个实词各探一次，必须拿到同一条说明，
  * 且 range 精确覆盖 `phrase`（起点 = 第一个词的起点，终点 = 最后一个词的终点）。
  * `with 3 parts` 的计数是通配槽，不在探针词表里。
@@ -268,7 +351,13 @@ const PHRASES = [
   { label: '9. 固定搭配 on fail（补偿子句）', phrase: 'on fail', words: ['on', 'fail'], expect: ['补偿'] },
   { label: '10. 固定搭配 expect error（错误断言）', phrase: 'expect error', words: ['expect', 'error'], expect: ['错误断言'] },
   { label: '11. 固定搭配 is not（可空判定）', phrase: 'is not', words: ['is', 'not'], expect: ['可空判定'] },
-  { label: '12. 固定搭配 with N parts（分区循环）', phrase: 'with 3 parts', words: ['with', 'parts'], expect: ['分区'] },
+  {
+    label: '12. 固定搭配 with N parts（分区循环）',
+    phrase: 'with 3 parts',
+    words: ['with', 'parts'],
+    // 0031 §5.1 的四条事实：段号、P1 顺序执行、体内禁用项、跨段共享写。
+    expect: ['分区', '段号', 'P1 仍顺序执行', '编译期错误', 'Cell'],
+  },
 ];
 
 /** hover 响应的正文：contents 可能是 MarkupContent、字符串，或 MarkedString 数组。 */
@@ -343,6 +432,41 @@ async function main() {
       if (missing.length > 0) {
         console.log('      实际：' + JSON.stringify(text));
       }
+    }
+
+    // 声明符号：函数签名 / 泛型 / record 字段表 / 重载。
+    for (const symbolCase of SYMBOLS) {
+      const at = findPosition(symbolCase.needle, symbolCase.occurrence ?? 1);
+      const position = { line: at.line, character: at.character + (symbolCase.offset ?? 0) };
+      const response = await probe.request('textDocument/hover', {
+        textDocument: { uri },
+        position,
+      });
+      if (response === undefined) {
+        record(symbolCase.label, false, '没有收到 hover 响应');
+        continue;
+      }
+      const text = hoverText(response.result);
+      if (text === '') {
+        record(symbolCase.label, false, 'hover 返回空（' + position.line + ':' + position.character + '）');
+        continue;
+      }
+      const missing = symbolCase.expect.filter((part) => !text.includes(part));
+      const found = (symbolCase.forbid ?? []).filter((part) => text.includes(part));
+      if (missing.length > 0 || found.length > 0) {
+        const reasons = [];
+        if (missing.length > 0) reasons.push('缺 ' + missing.map((p) => JSON.stringify(p)).join(', '));
+        if (found.length > 0) reasons.push('不该出现 ' + found.map((p) => JSON.stringify(p)).join(', '));
+        record(symbolCase.label, false, reasons.join('；'));
+        console.log('      实际：' + JSON.stringify(text));
+        continue;
+      }
+      const size = response.result?.range === undefined || response.result?.range === null;
+      if (size) {
+        record(symbolCase.label, false, '缺 range');
+        continue;
+      }
+      record(symbolCase.label, true, JSON.stringify(text.split('\n').filter((line) => line.trim() !== '').slice(0, 3).join(' / ')));
     }
 
     // 多词固定搭配：每个**实词**各断言一条 —— 内容包含式，range 精确。

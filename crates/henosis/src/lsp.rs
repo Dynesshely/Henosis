@@ -8,8 +8,8 @@
 use crate::fmt::{format_source, normalize_spacing, reindent};
 use crate::json::{self, Json};
 use crate::lint;
-use crate::parser::{Node, NodeKind, parse};
-use crate::symbols::collect;
+use crate::parser::{Node, NodeKind, ParseResult, parse};
+use crate::symbols::{SymbolTable, collect};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 
@@ -332,20 +332,17 @@ fn handle(
                 Some((start, end, word)) => {
                     // 内建词法要知道前一个字符：`.trace` 这类选项集成员只在点号后成立。
                     let prev = text[..start].chars().next_back();
-                    match find_symbol(text, &word, start) {
-                        Some((kind, type_name, _decl)) => {
-                            let mut value = format!("{kind} {word}");
-                            if let Some(ty) = type_name {
-                                value.push_str(&format!(": {ty}"));
-                            }
-                            vec![hover_response(
-                                id,
-                                text,
-                                start,
-                                end,
-                                &format!("```henosis\n{value}\n```"),
-                            )]
-                        }
+                    // parse + collect 每次请求只做一遍：符号查询与 AST 回查共用这一份。
+                    let parsed = parse(text);
+                    let table = collect(&parsed.root);
+                    match find_symbol(&parsed, &table, text, &word, start) {
+                        Some(hit) => vec![hover_response(
+                            id,
+                            text,
+                            start,
+                            end,
+                            &symbol_hover_markdown(&hit, &word),
+                        )],
                         // 声明里找不到（关键字 / 内建类型 / 内建函数 / 日志级别）时回落到内建词法表。
                         None => match builtin_hover(&word, prev) {
                             Some(markdown) => vec![hover_response(id, text, start, end, &markdown)],
@@ -362,29 +359,34 @@ fn handle(
             let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Null)] };
             let byte = position_to_byte(text, &position);
             match word_at(text, byte) {
-                Some((start, _, word)) => match find_symbol(text, &word, start) {
-                    Some((_, _, decl)) => {
-                        let (line, character) = offset_position(text, decl);
-                        vec![respond(
-                            id,
-                            Json::Obj(vec![
-                                ("uri".into(), Json::Str(uri.clone())),
-                                ("range".into(), range_json(line, character, line, character + word.chars().count())),
-                            ]),
-                        )]
+                Some((start, _, word)) => {
+                    // definition 也要符号表：同样只 parse 一次，不回查第二份 AST。
+                    let parsed = parse(text);
+                    let table = collect(&parsed.root);
+                    match find_symbol(&parsed, &table, text, &word, start) {
+                        Some(hit) => {
+                            let (line, character) = offset_position(text, hit.decl);
+                            vec![respond(
+                                id,
+                                Json::Obj(vec![
+                                    ("uri".into(), Json::Str(uri.clone())),
+                                    ("range".into(), range_json(line, character, line, character + word.chars().count())),
+                                ]),
+                            )]
+                        }
+                        // 本地找不到就查导入的模块
+                        None => match find_imported_symbol(&uri, text, &word) {
+                            Some((target_uri, line, character)) => vec![respond(
+                                id,
+                                Json::Obj(vec![
+                                    ("uri".into(), Json::Str(target_uri)),
+                                    ("range".into(), range_json(line, character, line, character + word.chars().count())),
+                                ]),
+                            )],
+                            None => vec![respond(id, Json::Null)],
+                        },
                     }
-                    // 本地找不到就查导入的模块
-                    None => match find_imported_symbol(&uri, text, &word) {
-                        Some((target_uri, line, character)) => vec![respond(
-                            id,
-                            Json::Obj(vec![
-                                ("uri".into(), Json::Str(target_uri)),
-                                ("range".into(), range_json(line, character, line, character + word.chars().count())),
-                            ]),
-                        )],
-                        None => vec![respond(id, Json::Null)],
-                    },
-                },
+                }
                 None => vec![respond(id, Json::Null)],
             }
         }
@@ -712,14 +714,39 @@ fn word_at(text: &str, byte: usize) -> Option<(usize, usize, String)> {
     Some((start, end, text[start..end].to_string()))
 }
 
-fn find_symbol(text: &str, word: &str, at: usize) -> Option<(String, Option<String>, usize)> {
-    let parsed = parse(text);
-    let table = collect(&parsed.root);
-    let mut candidates: Vec<_> = table
+/// hover / definition 共用的一次查询结果。
+///
+/// 解析与符号收集由调用方各做**一次**，这里只带引用出去——
+/// 不允许在 hover 里为了回查 AST 再 parse 一遍（LSP 每次请求已经有一次 O(n)）。
+struct SymbolHit<'a> {
+    symbol: &'a crate::symbols::Symbol,
+    /// 声明处**名字**的字节偏移（跳过 `fn` / `let` 这类声明关键字）
+    decl: usize,
+    /// 与它同名的函数条数（含自己）；1 表示没有重载
+    overloads: usize,
+}
+
+fn find_symbol<'a>(
+    parsed: &ParseResult,
+    table: &'a SymbolTable,
+    text: &str,
+    word: &str,
+    at: usize,
+) -> Option<SymbolHit<'a>> {
+    // 先找同名的；一个都没有时再按 0004 的首字母折叠找函数（`getName()` → 声明 `GetName`）。
+    // 顺序不能反：同名变量必须压过折叠出来的同名函数，否则遮蔽关系会被 hover 颠倒。
+    let mut candidates: Vec<&crate::symbols::Symbol> = table
         .symbols
         .iter()
         .filter(|s| s.name == word)
         .collect();
+    if candidates.is_empty() {
+        candidates = table
+            .symbols
+            .iter()
+            .filter(|s| s.kind == "fn" && crate::overload::same_fn_name(&s.name, word))
+            .collect();
+    }
     if candidates.is_empty() {
         return None;
     }
@@ -731,6 +758,23 @@ fn find_symbol(text: &str, word: &str, at: usize) -> Option<(String, Option<Stri
         .next_back()
         .copied()
         .unwrap_or(candidates[0]);
+    // 重载：同**作用域**内的同名函数条数（同名不同签名是合法重载，符号表里每条都在）。
+    // 必须限同作用域：`interface I { fn run } ` 与 `class C { fn run }` 的同名方法
+    // 不是重载，跨作用域数会给出误导性的「另有 1 个重载」。
+    // 变量 / 字段没有重载概念，恒为 1。
+    let overloads = if chosen.kind == "fn" {
+        table
+            .symbols
+            .iter()
+            .filter(|s| {
+                s.kind == "fn"
+                    && s.scope == chosen.scope
+                    && crate::overload::same_fn_name(&s.name, &chosen.name)
+            })
+            .count()
+    } else {
+        1
+    };
     // 声明关键字本身不是标识符：跳到紧随其后的名字
     let mut decl = byte_of(chosen.start);
     if let Some(token) = parsed.tokens.get(chosen.start) {
@@ -744,11 +788,65 @@ fn find_symbol(text: &str, word: &str, at: usize) -> Option<(String, Option<Stri
             }
         }
     }
-    Some((
-        chosen.kind.to_string(),
-        chosen.type_name.clone(),
+    Some(SymbolHit {
+        symbol: chosen,
         decl,
-    ))
+        overloads,
+    })
+}
+
+/// `record` 字段表最多显示的条数；其余归入「… 另有 N 个」。
+const RECORD_FIELDS_SHOWN: usize = 8;
+
+/// 一条声明的 hover 正文。
+///
+/// 三类各自成形：函数给**完整签名**（参数名 + 类型 + 返回类型）、`record` 给字段表、
+/// 其余沿用 `kind 名字: 类型`。类型一律走 `type_display`（已渲染泛型参数与 `?`）；
+/// 只有没有 `type_display` 的符号才退回外层名 `type_name`。
+fn symbol_hover_markdown(hit: &SymbolHit, word: &str) -> String {
+    let symbol = hit.symbol;
+    let mut value = match symbol.kind {
+        "fn" => {
+            let params: Vec<String> = symbol
+                .params
+                .iter()
+                .map(|(name, ty)| {
+                    if ty.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name}: {ty}")
+                    }
+                })
+                .collect();
+            let mut signature = format!("fn {word}({})", params.join(", "));
+            if let Some(ret) = &symbol.ret {
+                signature.push_str(" -> ");
+                signature.push_str(ret);
+            }
+            signature
+        }
+        "record" if !symbol.fields.is_empty() => {
+            let mut body = format!("record {word} {{");
+            for (name, ty) in symbol.fields.iter().take(RECORD_FIELDS_SHOWN) {
+                body.push_str(&format!("\n  {name}: {ty}"));
+            }
+            let hidden = symbol.fields.len().saturating_sub(RECORD_FIELDS_SHOWN);
+            if hidden > 0 {
+                body.push_str(&format!("\n  … 另有 {hidden} 个"));
+            }
+            body.push_str("\n}");
+            body
+        }
+        kind => match crate::symbols::type_display_or_name(symbol) {
+            Some(ty) => format!("{kind} {word}: {ty}"),
+            None => format!("{kind} {word}"),
+        },
+    };
+    if hit.overloads > 1 {
+        let others = hit.overloads - 1;
+        value.push_str(&format!("\n// 另有 {others} 个重载"));
+    }
+    format!("```henosis\n{value}\n```")
 }
 
 /// hover 响应的统一外壳：Markdown 正文 + 覆盖光标所在词的范围。
@@ -953,7 +1051,7 @@ const MULTIWORD_HOVER: &[(&[Option<&str>], &str)] = &[
     ),
     (
         &[Some("with"), None, Some("parts")],
-        "分区循环（0004 / demos/02）：`for i, x in E with N parts` 把 E 连续切成 N 段，`i` 是分区序号、`x` 仍是当前元素；除不尽时余数归前段。",
+        "分区循环（0004 / demos/02、0031 D7）：`for i, x in E with N parts` 把 E 连续切成 N 段。`i` 是**段号**（`0..N-1`），`x` 是当前元素，每个元素恰被一个段处理一次；除不尽时余数归靠前的段，N 大于元素数时后面的段为空。**P1 仍顺序执行**——并行只是执行器策略（`--jobs`），要到 P2 才真并行。体内禁用 `break` / `return` / `?` 传播 / 嵌套分区（都是编译期错误），`continue` 合法。跨段共享写只能用 `Cell` 或**按段号索引**的容器（`sum[i] = …`）；改外层 `var` 或按别的下标写会被 lint 拒绝。",
     ),
 ];
 
@@ -1458,9 +1556,100 @@ mod nav_tests {
     #[test]
     fn find_symbol_points_at_the_name() {
         let text = "fn area() -> Integer => 1\nprint(area())\n";
-        let (kind, _, decl) = find_symbol(text, "area", text.len() - 3).unwrap();
-        assert_eq!(kind, "fn");
-        assert_eq!(&text[decl..decl + 4], "area");
+        let parsed = parse(text);
+        let table = collect(&parsed.root);
+        let hit = find_symbol(&parsed, &table, text, "area", text.len() - 3).unwrap();
+        assert_eq!(hit.symbol.kind, "fn");
+        assert_eq!(&text[hit.decl..hit.decl + 4], "area");
+    }
+
+    /// 函数 hover 给完整签名：参数名 + 类型 + 返回类型（不是 `fn area: Integer`）。
+    #[test]
+    fn fn_hover_shows_full_signature() {
+        let text = "fn add(a: Integer, b: Integer) -> Integer {\n    return a + b\n}\n";
+        let parsed = parse(text);
+        let table = collect(&parsed.root);
+        let hit = find_symbol(&parsed, &table, text, "add", text.len() - 5).unwrap();
+        let markdown = symbol_hover_markdown(&hit, "add");
+        assert!(markdown.contains("fn add(a: Integer, b: Integer) -> Integer"), "{markdown}");
+        assert!(!markdown.contains("重载"), "{markdown}");
+    }
+
+    /// 泛型类型不能丢参数：`xs: List<Integer>` 不是 `xs: List`。
+    #[test]
+    fn binding_hover_keeps_generic_arguments() {
+        let text = "let xs: List<Integer> = [1, 2]\n";
+        let parsed = parse(text);
+        let table = collect(&parsed.root);
+        let hit = find_symbol(&parsed, &table, text, "xs", 0).unwrap();
+        let markdown = symbol_hover_markdown(&hit, "xs");
+        assert!(markdown.contains("binding xs: List<Integer>"), "{markdown}");
+    }
+
+    /// 嵌套 / 多参数 / 可空都要渲染出来。
+    #[test]
+    fn type_display_renders_generics_and_nullable() {
+        let render = |src: &str| crate::symbols::type_display_of(&parse(src).root.children[0]).unwrap();
+        assert_eq!(render("let a: Map<Text, Integer> = {}\n"), "Map<Text, Integer>");
+        assert_eq!(render("let a: Text? = null\n"), "Text?");
+        assert_eq!(render("let a: List<List<Integer>> = []\n"), "List<List<Integer>>");
+        // 老接口保持「只有外层名」：既有调用方（check / completion / overload）不受影响。
+        assert_eq!(
+            crate::symbols::type_name_of(&parse("let a: List<Integer> = []\n").root.children[0]),
+            Some("List".to_string())
+        );
+    }
+
+    /// record 的 hover 列字段表：名字 + 类型，一个字段一行。
+    #[test]
+    fn record_hover_lists_fields() {
+        let text = "record P {\n    x: Integer\n    y: Text?\n}\n";
+        let parsed = parse(text);
+        let table = collect(&parsed.root);
+        let hit = find_symbol(&parsed, &table, text, "P", 0).unwrap();
+        let markdown = symbol_hover_markdown(&hit, "P");
+        assert!(markdown.contains("record P {"), "{markdown}");
+        assert!(markdown.contains("x: Integer"), "{markdown}");
+        assert!(markdown.contains("y: Text?"), "{markdown}");
+    }
+
+    /// 折叠调用点：`getName()` 的 hover 必须落到声明 `GetName`（0004 首字母折叠）。
+    #[test]
+    fn folded_call_hover_finds_the_declaration() {
+        let text = "fn GetName() -> Text => \"x\"\nprint(getName())\n";
+        let parsed = parse(text);
+        let table = collect(&parsed.root);
+        let hit = find_symbol(&parsed, &table, text, "getName", text.len() - 3).unwrap();
+        assert_eq!(hit.symbol.name, "GetName");
+        let markdown = symbol_hover_markdown(&hit, "getName");
+        assert!(markdown.contains("fn getName() -> Text"), "{markdown}");
+    }
+
+    /// 不同作用域的同名方法（interface I 与 class C 里的 `run`）不是重载，不许互相计数。
+    #[test]
+    fn same_name_in_other_scope_is_not_an_overload() {
+        let text = "interface I {\n    fn run() -> Integer\n}\nclass C implements I {\n    fn run() -> Integer { return 1 }\n}\n";
+        let parsed = parse(text);
+        let table = collect(&parsed.root);
+        let at = text.rfind("fn run").unwrap() + 3;
+        let hit = find_symbol(&parsed, &table, text, "run", at).unwrap();
+        let markdown = symbol_hover_markdown(&hit, "run");
+        assert!(markdown.contains("fn run() -> Integer"), "{markdown}");
+        assert!(!markdown.contains("重载"), "{markdown}");
+    }
+
+    /// 重载：只显示当前这条签名，末尾注明另有 N 个。
+    #[test]
+    fn overload_hover_notes_the_other_declarations() {
+        let text = "fn f(a: Integer) -> Integer => a\nfn f(b: Text) -> Text => b\n";
+        let parsed = parse(text);
+        let table = collect(&parsed.root);
+        // 光标在第二行定义的函数名上，应取第二条声明。
+        let at = text.rfind("fn f").unwrap() + 3;
+        let hit = find_symbol(&parsed, &table, text, "f", at).unwrap();
+        let markdown = symbol_hover_markdown(&hit, "f");
+        assert!(markdown.contains("fn f("), "{markdown}");
+        assert!(markdown.contains("另有 1 个重载"), "{markdown}");
     }
 
     /// 声明关键字要有说明，`var` 注明可变、`const` 注明只读。
