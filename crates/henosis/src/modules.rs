@@ -1,16 +1,47 @@
-//! 模块解析（见 docs/decisions/0008-module-resolution.md）。
+//! 模块解析（见 docs/decisions/0008-module-resolution.md、0032 D4/D5）。
 //!
-//! 规则：
+//! 规则（0032 D4 的四种形态，没有第五种）：
 //!   ./x  与 ../x  相对于导入者文件
-//!   @a/b/c       相对于 lib 根目录：<lib>/a/b/c.henosis
+//!   a.b.c         相对于**源码根**：<源码根>/a/b/c.henosis
+//!   @core/… @std/…  **内建模块表**优先（不碰磁盘），其次 <lib 根>/…
+//!   @<owner>/<pkg> P2 起由依赖图解析；P1 仍只查 <lib 根>
 //! lib 根默认取环境变量 HENOSIS_LIB，其次 <可执行文件>/../lib，再次项目根。
 
 use crate::parser::{Node, NodeKind};
 use std::path::{Path, PathBuf};
 
+/// 一个已解析成磁盘文件或内建模块的 import 目标。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolved {
+    /// 磁盘上的 .henosis 文件。
+    File(PathBuf),
+    /// 内建标准库模块（@core/… / @std/…）：由编译期模块表提供，不碰磁盘。
+    Builtin(String),
+}
+
+impl Resolved {
+    /// 诊断里给人看的路径；内建模块显示模块名，**不泄漏磁盘布局**（0032 D5）。
+    pub fn display(&self) -> String {
+        match self {
+            Resolved::File(path) => path.display().to_string(),
+            Resolved::Builtin(module) => format!("{module}（内建模块，见 docs/stdlib）"),
+        }
+    }
+
+    /// 磁盘路径；内建模块没有。
+    pub fn file(&self) -> Option<&Path> {
+        match self {
+            Resolved::File(path) => Some(path),
+            Resolved::Builtin(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Resolver {
+    /// 磁盘上找 @extra 与实验包的根（0008:13 的前两级不变）。
     pub lib_root: PathBuf,
+    /// 点分模块名的根 = 包的**源码根**（0032 D1；无清单时退化为入口文件目录）。
     pub project_root: PathBuf,
 }
 
@@ -32,18 +63,58 @@ impl Resolver {
         }
     }
 
+    /// 完整解析：内建模块表优先于磁盘（0032 D5）。
+    pub fn resolve_module(&self, importer: &Path, module: &str) -> Result<Resolved, String> {
+        if module.is_empty() {
+            return Err("模块路径为空".into());
+        }
+        if let Some(rest) = module.strip_prefix('@') {
+            // 先查内建模块表：@core/* 与 @std/* 由它解析，永远不碰磁盘。
+            if let Some(name) = crate::stdlib_members::module_name(module) {
+                return Ok(Resolved::Builtin(name.to_string()));
+            }
+            // 层名合法但模块不存在：只可能是写错，必须是 error 且**不含磁盘路径**。
+            if let Some(layer) = module.strip_prefix('@').and_then(layer_of)
+                && matches!(layer, "core" | "std")
+            {
+                return Err(format!(
+                    "找不到模块 {module}（内建标准库没有这个模块，见 docs/stdlib）"
+                ));
+            }
+            let candidate = self.lib_root.join(format!("{rest}.henosis"));
+            if candidate.exists() {
+                return Ok(Resolved::File(candidate));
+            }
+            return Err(format!(
+                "找不到模块 {module}（查找 {}）",
+                candidate.display()
+            ));
+        }
+        let candidate = self.resolve(importer, module)?;
+        Ok(Resolved::File(candidate))
+    }
+
+
     pub fn resolve(&self, importer: &Path, module: &str) -> Result<PathBuf, String> {
         if module.is_empty() {
             return Err("模块路径为空".into());
+        }
+        if module.starts_with('@') {
+            return match self.resolve_module(importer, module)? {
+                Resolved::File(path) => Ok(path),
+                // 内建模块没有磁盘路径，但它**确实存在**（在编译期模块表里）。
+                // 这里返回一个永远不会被创建出来的占位路径（尖括号在 Windows 上是非法文件名）：
+                // 「解析成功」必须与「有没有磁盘文件」分开，否则 lint 会对合法的 @std/net 报找不到。
+                // 需要区分两者的调用方用 resolve_module / resolves。
+                Resolved::Builtin(name) => Ok(PathBuf::from(format!("<builtin>/{name}"))),
+            };
         }
         let relative = module.starts_with("./") || module.starts_with("../");
         let candidate = if relative {
             let base = importer.parent().unwrap_or(Path::new("."));
             base.join(format!("{module}.henosis"))
-        } else if let Some(rest) = module.strip_prefix('@') {
-            self.lib_root.join(format!("{rest}.henosis"))
         } else if module.contains('.') && !module.contains('/') {
-            // 点分模块名：与文件结构一一对应
+            // 点分模块名：相对源码根，与文件结构一一对应
             let candidate = match path_from_namespace(module, &self.project_root) {
                 Some(path) => path,
                 None => return Err(format!("无效的模块名：{module}")),
@@ -52,7 +123,8 @@ impl Resolver {
                 return Ok(candidate);
             }
             return Err(format!(
-                "找不到模块 {module}（查找 {}）",
+                "找不到模块 {module}（按源码根 {} 查找 {}）",
+                self.project_root.display(),
                 candidate.display()
             ));
         } else {
@@ -64,6 +136,11 @@ impl Resolver {
             Err(format!("找不到模块 {module}（查找 {}）", candidate.display()))
         }
     }
+}
+
+/// @ 之后的第一个路径段（层名或 owner）。
+fn layer_of(rest: &str) -> Option<&str> {
+    rest.split('/').next().filter(|segment| !segment.is_empty())
 }
 
 /// 从 import 语句里取出模块路径。
@@ -238,9 +315,9 @@ mod tests {
         let dir = std::env::temp_dir().join("henosis-module-test");
         let lib = dir.join("lib");
         let project = dir.join("proj");
-        std::fs::create_dir_all(lib.join("std/core")).unwrap();
+        std::fs::create_dir_all(lib.join("extra/retry")).unwrap();
         std::fs::create_dir_all(&project).unwrap();
-        std::fs::write(lib.join("std/core/io.henosis"), "").unwrap();
+        std::fs::write(lib.join("extra/retry/index.henosis"), "").unwrap();
         std::fs::write(project.join("helper.henosis"), "").unwrap();
 
         let resolver = Resolver {
@@ -248,28 +325,80 @@ mod tests {
             project_root: project.clone(),
         };
         let importer = project.join("main.henosis");
-        assert!(resolver.resolve(&importer, "@std/core/io").is_ok());
+        // @extra/* 走磁盘（0008:13 的前两级不变）。
+        assert!(resolver.resolve(&importer, "@extra/retry/index").is_ok());
         assert!(resolver.resolve(&importer, "./helper").is_ok());
-        assert!(resolver.resolve(&importer, "@std/missing").is_err());
+        assert!(resolver.resolve(&importer, "@extra/missing").is_err());
         assert!(resolver.resolve(&importer, "bare/name").is_err());
     }
+
+    #[test]
+    fn builtin_std_modules_short_circuit_disk() {
+        // 0032 D5：@core/* 与 @std/* 由编译期模块表解析，**优先于磁盘**。
+        // 即使 lib 根下真的躺着同名文件，也必须命中内建表。
+        let dir = std::env::temp_dir().join("henosis-module-builtin");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("std")).unwrap();
+        std::fs::write(dir.join("std/net.henosis"), "fn fetch() -> Integer => 1\n").unwrap();
+
+        let resolver = Resolver {
+            lib_root: dir.clone(),
+            project_root: dir.clone(),
+        };
+        let importer = dir.join("main.henosis");
+        assert_eq!(
+            resolver.resolve_module(&importer, "@std/net").unwrap(),
+            Resolved::Builtin("@std/net".to_string())
+        );
+        // 层名合法但模块不存在：error，且文案不含磁盘路径。
+        let error = resolver.resolve_module(&importer, "@std/nosuch").unwrap_err();
+        assert!(error.contains("内建标准库没有这个模块"), "{error}");
+        assert!(!error.contains(".henosis"), "文案泄漏了磁盘路径：{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// 依赖图的加载选项（0032 D1：包根 / 源码根由清单决定）。
+#[derive(Debug, Clone, Default)]
+pub struct GraphOptions<'a> {
+    /// 点分模块名与命名空间校验的根。None = 入口文件所在目录（与今天逐字节等价）。
+    pub source_root: Option<&'a Path>,
+    /// @ 的磁盘根。None = 沿用 HENOSIS_LIB → <exe>/../lib → 源码根。
+    pub lib_root: Option<&'a Path>,
 }
 
 /// 按 import 递归加载，返回**依赖在前、入口在后**的 (路径, 源码) 列表。
 pub fn load_graph(entry: &Path) -> Result<Vec<(std::path::PathBuf, String)>, String> {
+    load_graph_with(entry, &GraphOptions::default())
+}
+
+/// 带源码根的依赖图加载（0032 P1 验收 5：点分 import 相对**源码根**而不是导入者目录）。
+pub fn load_graph_with(
+    entry: &Path,
+    options: &GraphOptions<'_>,
+) -> Result<Vec<(std::path::PathBuf, String)>, String> {
     let mut out: Vec<(std::path::PathBuf, String)> = Vec::new();
     let mut seen: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
-    let root = entry
+    let default_root = entry
         .parent()
         .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    visit(entry, &mut out, &mut seen)?;
+    // 一个包一个根：@ 的根、命名空间的根都是它，不再按导入者目录重算（B4/B5/B9）。
+    let source_root = options
+        .source_root
+        .map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()))
+        .unwrap_or_else(|| default_root.clone());
+    let mut resolver = Resolver::new(&source_root);
+    if let Some(lib_root) = options.lib_root {
+        resolver.lib_root = lib_root.to_path_buf();
+    }
+    visit(entry, &resolver, &mut out, &mut seen)?;
     // 命名空间必须与文件结构一致（0021 的强制约束）
     for (path, src) in &out {
         let parsed = crate::parser::parse(src);
         if let Some(declared) = namespace_of(&parsed.root) {
-            // 以入口目录为根，允许更上层的目录参与命名空间
-            let expected = namespace_from_path(path, &root);
+            // 以**源码根**为根（不是入口目录），允许更上层的目录参与命名空间
+            let expected = namespace_from_path(path, &source_root);
             if let Some(expected) = expected {
                 if declared != expected && !declared.ends_with(&format!(".{expected}")) {
                     return Err(format!(
@@ -285,6 +414,7 @@ pub fn load_graph(entry: &Path) -> Result<Vec<(std::path::PathBuf, String)>, Str
 
 fn visit(
     path: &Path,
+    resolver: &Resolver,
     out: &mut Vec<(std::path::PathBuf, String)>,
     seen: &mut std::collections::HashSet<std::path::PathBuf>,
 ) -> Result<(), String> {
@@ -295,10 +425,13 @@ fn visit(
     let src = std::fs::read_to_string(path)
         .map_err(|e| format!("读取失败 {}: {e}", path.display()))?;
     let parsed = crate::parser::parse(&src);
-    let resolver = Resolver::new(path.parent().unwrap_or(std::path::Path::new(".")));
     for module in imports_of(&parsed.root) {
+        // 内建标准库模块（@core/… / @std/…）由编译期模块表解析，没有源码可加载。
+        if let Resolved::Builtin(_) = resolver.resolve_module(path, &module)? {
+            continue;
+        }
         let found = resolver.resolve(path, &module)?;
-        visit(&found, out, seen)?;
+        visit(&found, resolver, out, seen)?;
     }
     out.push((normalized, src));
     Ok(())

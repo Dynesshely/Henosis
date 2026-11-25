@@ -262,3 +262,30 @@ pub fn members_of(type_name: &str) -> Option<&'static [(&'static str, &'static s
         .find(|(name, _)| *name == canonical)
         .map(|(_, rows)| *rows)
 }
+
+/// 内建标准库模块表：@core/* / @std/* 的模块名，由 docs/stdlib/**/*.md 的
+/// 相对路径生成（core/text → @core/text），**不要手改**。
+///
+/// 这些模块由编译期模块表解析，**不对应任何磁盘文件**（0032 D5）。
+pub static STD_MODULES: &[&str] = &[
+    "@core/integer",
+    "@core/iter",
+    "@core/json",
+    "@core/list",
+    "@core/log",
+    "@core/map",
+    "@core/math",
+    "@core/number",
+    "@core/regex",
+    "@core/text",
+    "@core/time",
+    "@std/fs",
+    "@std/net",
+    "@std/process",
+    "@std/test",
+];
+
+/// 模块名是否在内建表里（参数形如 @std/net）。
+pub fn module_name(module: &str) -> Option<&'static str> {
+    STD_MODULES.iter().find(|name| **name == module).copied()
+}

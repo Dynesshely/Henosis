@@ -240,11 +240,22 @@ fn run_modules(args: &[String]) -> ExitCode {
         }
     };
     let parsed = henosis::parser::parse(&src);
-    let resolver = henosis::modules::Resolver::new(path.parent().unwrap_or(Path::new(".")));
+    // 点分 import 的根与 build/run/test 同一个口径：包有清单时用 [project].source（0032 D1）。
+    let source_root = match load_manifest(&path) {
+        Ok(Some(manifest)) => manifest.source_root(&path),
+        Ok(None) => path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(2);
+        }
+    };
+    let resolver = henosis::modules::Resolver::new(&source_root);
     println!("lib 根: {}", resolver.lib_root.display());
+    println!("源码根: {}", resolver.project_root.display());
     let mut failed = 0usize;
     for module in henosis::modules::imports_of(&parsed.root) {
-        match resolver.resolve(&path, &module) {
+        // 用 resolve_module：@core/… / @std/… 命中内建模块表时不碰磁盘（0032 D5）。
+        match resolver.resolve_module(&path, &module) {
             Ok(found) => println!("  {module} -> {}", found.display()),
             Err(error) => {
                 println!("  {module} -> ERROR: {error}");
@@ -376,22 +387,216 @@ fn run_lint(args: &[String]) -> ExitCode {
     }
 }
 
-const BUILD_USAGE: &str = r#"用法: henosis build <文件.henosis> [选项]
+/// 命令的目标：一个**包**（有清单）或匿名包（无清单，行为与今天一致）。
+///
+/// 0032 D1：构建单位是包——一份 `henosis.toml` + 一棵源码树；单文件仍是合法的匿名包。
+/// 这里把「包根 / 源码根 / 入口 / 产物根 / 产物名」一次算清，三个命令共用同一个口径。
+#[derive(Debug)]
+struct Target {
+    /// 清单；匿名包为 None。
+    manifest: Option<henosis::manifest::Manifest>,
+    /// 点分 import 与命名空间校验的根（0032 D1）。
+    source_root: PathBuf,
+    /// 入口文件。
+    entry: PathBuf,
+    /// 产物目录：`[build].out` → 包根/target；匿名包 = 入口文件所在目录（与今天一致）。
+    out_dir: PathBuf,
+    /// 产物名：`[project].name` → 入口文件 stem。
+    name: String,
+}
 
-  --out=<路径>          可执行文件输出路径（默认 <源码目录>/<名字>[.exe]）
-  --emit-c[=<路径>]     额外保留生成的 C 源码（不带值时默认 <源码目录>/<名字>.c）
-  --emit-llvm[=<路径>]  走 LLVM 后端（不带值时默认 <源码目录>/<名字>.ll）
-  --opt=<0|1|2|3>       优化级别（默认 2）
+impl Target {
+    /// 依赖图选项：点分 import 相对**源码根**，@ 的磁盘根沿用 0008 的两级。
+    fn graph_options(&self) -> henosis::modules::GraphOptions<'_> {
+        henosis::modules::GraphOptions {
+            source_root: Some(&self.source_root),
+            lib_root: None,
+        }
+    }
+
+    /// 产物路径（可执行文件）。
+    fn exe_path(&self) -> PathBuf {
+        let name = if cfg!(windows) {
+            format!("{}.exe", self.name)
+        } else {
+            self.name.clone()
+        };
+        self.out_dir.join(name)
+    }
+
+    /// `--emit-*` 不带值时的默认落点：**永远在产物目录**，不在源码目录（0032 D6-4）。
+    fn emit_path(&self, extension: &str) -> PathBuf {
+        self.out_dir.join(format!("{}.{extension}", self.name))
+    }
+}
+
+/// 从 start 向上取最近的 henosis.toml，并解析它（语法错误 = Err，不回退默认值）。
+fn load_manifest(start: &Path) -> Result<Option<henosis::manifest::Manifest>, String> {
+    let Some(path) = henosis::manifest::find_manifest(start) else {
+        return Ok(None);
+    };
+    let Some(loaded) = henosis::manifest::load(&path)? else {
+        return Ok(None);
+    };
+    for warning in &loaded.warnings {
+        eprintln!("{warning}");
+    }
+    Ok(Some(loaded.manifest))
+}
+
+/// 目录参数没有清单时，按固定顺序猜默认入口（**不四处搜索**，找不到就明确报错）。
+fn default_entry(dir: &Path) -> Result<PathBuf, String> {
+    for candidate in ["src/main.henosis", "main.henosis"] {
+        let path = dir.join(candidate);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "henosis") {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    match found.len() {
+        0 => Err(format!(
+            "{} 下没有 .henosis 文件（默认入口是 src/main.henosis 或 main.henosis）",
+            dir.display()
+        )),
+        1 => Ok(found.remove(0)),
+        _ => {
+            let mut message = format!(
+                "{} 下没有 henosis.toml，且有 {} 个 .henosis 文件，无法确定入口：",
+                dir.display(),
+                found.len()
+            );
+            for path in found.iter().take(8) {
+                message.push_str(&format!("\n  {}", path.display()));
+            }
+            message.push_str("\n请给出具体文件，或在目录里放一份 henosis.toml 写明 [project].entry。");
+            Err(message)
+        }
+    }
+}
+
+/// 把命令行的路径（文件 / 包目录 / 省略）解析成构建目标。
+///
+/// 优先级（0032 D6-3）：CLI 显式值 > 清单 > 内建默认。
+/// - 省略参数：从当前目录向上找清单，用 `[project].entry`；找不到清单就报错。
+/// - 目录：找清单；有清单用它的 entry/source/out，没有清单按默认入口猜。
+/// - 文件：**CLI 覆盖清单的入口**（`[project].entry` 不生效），其余键仍来自清单。
+fn resolve_target(arg: Option<&str>) -> Result<Target, String> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (entry, manifest) = match arg {
+        None => {
+            let manifest = load_manifest(&cwd)?.ok_or_else(|| {
+                format!(
+                    "{} 里没有 henosis.toml：省略路径时需要一个包。\n\
+                     请给出包目录或 .henosis 文件，或在当前目录放一份清单写明 [project].entry。",
+                    cwd.display()
+                )
+            })?;
+            let entry = manifest.entry_path().ok_or_else(|| {
+                "清单里没有 [project].entry：省略路径时无从知道入口。\n".to_owned()
+                    + "请补上 [project].entry = \"src/main.henosis\"，或直接给出文件路径。"
+            })?;
+            (entry, Some(manifest))
+        }
+        Some(raw) => {
+            let path = PathBuf::from(raw);
+            if path.is_dir() {
+                let manifest = load_manifest(&path)?;
+                let entry = match &manifest {
+                    Some(manifest) => match manifest.entry_path() {
+                        Some(entry) => entry,
+                        None => default_entry(&path)?,
+                    },
+                    None => default_entry(&path)?,
+                };
+                (entry, manifest)
+            } else {
+                // 文件：CLI 的路径就是入口，清单只提供 source / out / name。
+                let manifest = load_manifest(&path)?;
+                (path, manifest)
+            }
+        }
+    };
+
+    if !entry.is_file() {
+        let hint = match &manifest {
+            Some(manifest) => format!("（清单 {}）", manifest.path.display()),
+            None => String::new(),
+        };
+        return Err(format!("找不到入口文件 {}{hint}", entry.display()));
+    }
+
+    let source_root = match &manifest {
+        Some(manifest) => manifest.source_root(&entry),
+        None => entry
+            .parent()
+            .map(|parent| parent.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(".")),
+    };
+    let out_dir = match &manifest {
+        Some(manifest) => manifest.out_dir(),
+        // 匿名包：与今天逐字节等价——产物落在源码旁边（0032 D1）。
+        None => entry
+            .parent()
+            .map(|parent| parent.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(".")),
+    };
+    let name = match &manifest {
+        Some(manifest) => manifest.artifact_name(&entry),
+        None => entry
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .unwrap_or_else(|| "out".to_string()),
+    };
+
+    Ok(Target {
+        manifest,
+        source_root,
+        entry,
+        out_dir,
+        name,
+    })
+}
+
+/// 命令行的 opt / backend 与清单合并：CLI > 清单 > 内建默认（0032 D6-3）。
+fn effective_opt(cli: Option<&str>, manifest: Option<&henosis::manifest::Manifest>) -> String {
+    cli.map(str::to_string)
+        .or_else(|| manifest.and_then(|m| m.build.opt).map(|level| level.to_string()))
+        .unwrap_or_else(|| "2".to_string())
+}
+
+const BUILD_USAGE: &str = r#"用法: henosis build [<文件.henosis> | <包目录>] [选项]
+
+  <路径>                可以是 .henosis 文件，也可以含 henosis.toml 的包目录；
+                        省略时用当前目录链上最近清单的 [project].entry
+  --out=<路径>          可执行文件输出路径（默认 <[build].out>/<[project].name>[.exe]；
+                        匿名包默认 <源码目录>/<入口名>[.exe]）
+  --emit-c[=<路径>]     额外保留生成的 C 源码（不带值时默认 <产物目录>/<名字>.c）
+  --emit-llvm[=<路径>]  走 LLVM 后端（不带值时默认 <产物目录>/<名字>.ll）
+  --opt=<0|1|2|3>       优化级别（默认取 [build].opt，再缺省为 2）
   -h, --help            显示本帮助
 
 带值的选项一律写成 --name=value（等号形式），值里可以含空格与 = 以外的任何字符。
+优先级一律是：命令行显式值 > 清单 > 内建默认（0032 D6-3）。
 
 示例:
   henosis build hello.henosis
-  henosis build hello.henosis --out=target/hello.exe
+  henosis build .                        # 包目录：用 [project].entry
+  henosis build                          # 当前目录的包
+  henosis build target/pkg-demo --out=target/pkg-demo/target/demo.exe
   henosis build hello.henosis --emit-llvm
-  henosis build hello.henosis --emit-llvm --out=target/hello.exe
-  henosis build hello.henosis --emit-llvm=target/hello.ll --out=target/hello.exe
   henosis build hello.henosis --emit-c --emit-llvm
 "#;
 fn run_build(args: &[String]) -> ExitCode {
@@ -410,7 +615,8 @@ fn run_build(args: &[String]) -> ExitCode {
     let mut emit_llvm: Option<String> = None;
     let mut emit_llvm_requested = false;
     let mut out_path: Option<String> = None;
-    let mut opt_level = "2".to_string();
+    // CLI 的 --opt= 与清单的 [build].opt 是**同一个选择**：CLI 优先，清单只提供默认（0032 D6-3）。
+    let mut opt_cli: Option<String> = None;
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -437,7 +643,7 @@ fn run_build(args: &[String]) -> ExitCode {
             }
             other if other.starts_with("--opt=") => {
                 match &other["--opt=".len()..] {
-                    level @ ("0" | "1" | "2" | "3") => opt_level = level.to_string(),
+                    level @ ("0" | "1" | "2" | "3") => opt_cli = Some(level.to_string()),
                     _ => {
                         eprintln!("--opt= 需要 0 / 1 / 2 / 3");
                         return ExitCode::from(2);
@@ -463,11 +669,19 @@ fn run_build(args: &[String]) -> ExitCode {
             }
         }
     }
-    let Some(path) = file else {
-        eprint!("{BUILD_USAGE}");
-        return ExitCode::from(2);
+    // 传目录 / 省略参数都合法（0032 D6-2）：入口、源码根、产物根全部由 Target 算。
+    let target = match resolve_target(file.as_deref()) {
+        Ok(target) => target,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(2);
+        }
     };
-
+    if let Err(error) = fs::create_dir_all(&target.out_dir) {
+        eprintln!("无法创建产物目录 {}: {error}", target.out_dir.display());
+        return ExitCode::from(2);
+    }
+    let path = target.entry.to_string_lossy().to_string();
     let entry_src = match fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) => {
@@ -476,7 +690,7 @@ fn run_build(args: &[String]) -> ExitCode {
         }
     };
     // 有 import 时按依赖图拼接源码（依赖在前，入口在后）
-    let src = match henosis::modules::load_graph(Path::new(&path)) {
+    let src = match henosis::modules::load_graph_with(&target.entry, &target.graph_options()) {
         Ok(units) if units.len() > 1 => units
             .iter()
             .map(|(_, text)| text.clone())
@@ -488,18 +702,35 @@ fn run_build(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let input_path = Path::new(&path);
-    let stem = input_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "out".into());
-    // 产物默认落在**源码所在目录**，不是当前工作目录——否则在仓库根跑一次 build
-    // 就会在根目录留下 .c / .exe（曾积累 105 个 .c）。
-    let base_dir = input_path.parent().unwrap_or_else(|| Path::new("."));
+    let opt_level = effective_opt(opt_cli.as_deref(), target.manifest.as_ref());
+    // 清单的 [build].backend = "llvm" 等同于 --emit-llvm（CLI 优先：--emit-c 可以把它压回去）。
+    let manifest_llvm = target
+        .manifest
+        .as_ref()
+        .and_then(|manifest| manifest.build.backend)
+        == Some(henosis::manifest::Backend::Llvm);
+    let emit_llvm_requested = if emit_c_requested {
+        false
+    } else {
+        emit_llvm_requested || manifest_llvm
+    };
+    // 产物默认落在**产物目录**（有清单时是 [build].out，匿名包是源码目录）——
+    // 否则在仓库根跑一次 build 就会在根目录留下 .c / .exe（曾积累 105 个 .c）。
+    // 显式给了 --out 时，中间产物跟着 exe 走：`--out=target/x.exe` 不该把 x.c 留在源码旁
+    // （0032 D6-4 / AGENTS.md §九）。
+    let emit_dir = match &out_path {
+        Some(out) => Path::new(out)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| parent.to_path_buf())
+            .unwrap_or_else(|| target.out_dir.clone()),
+        None => target.out_dir.clone(),
+    };
+    let emit_path = |extension: &str| emit_dir.join(format!("{}.{extension}", target.name));
     // LLVM 路线：生成 .ll，再用 clang 链接运行时
     if let Some(llvm_path) = emit_llvm
         .clone()
-        .or_else(|| emit_llvm_requested.then(|| base_dir.join(format!("{stem}.ll")).to_string_lossy().to_string()))
+        .or_else(|| emit_llvm_requested.then(|| emit_path("ll").to_string_lossy().to_string()))
     {
         let ir = match henosis::llvm::compile(&src) {
             Ok(ir) => ir,
@@ -512,14 +743,9 @@ fn run_build(args: &[String]) -> ExitCode {
             eprintln!("写入 IR 失败 {llvm_path}: {e}");
             return ExitCode::from(2);
         }
-        let exe_path = out_path.clone().unwrap_or_else(|| {
-            let name = if cfg!(windows) {
-                format!("{stem}.exe")
-            } else {
-                stem.clone()
-            };
-            base_dir.join(name).to_string_lossy().to_string()
-        });
+        let exe_path = out_path
+            .clone()
+            .unwrap_or_else(|| target.exe_path().to_string_lossy().to_string());
         let compiler = std::env::var("HENOSIS_CC").unwrap_or_else(|_| {
             if cfg!(windows) {
                 "clang".to_string()
@@ -599,22 +825,24 @@ fn run_build(args: &[String]) -> ExitCode {
         }
     };
 
+    // --out= 的父目录可能还不存在（产物一律落 --out，不让链接器去猜）。
+    let exe_path = out_path
+        .clone()
+        .unwrap_or_else(|| target.exe_path().to_string_lossy().to_string());
+    if let Some(parent) = Path::new(&exe_path).parent()
+        && let Err(error) = fs::create_dir_all(parent)
+    {
+        eprintln!("无法创建输出目录 {}: {error}", parent.display());
+        return ExitCode::from(2);
+    }
     let c_path = emit_c
-        .or_else(|| emit_c_requested.then(|| format!("{stem}.c")))
-        .unwrap_or_else(|| base_dir.join(format!("{stem}.c")).to_string_lossy().to_string());
+        .clone()
+        .or_else(|| emit_c_requested.then(|| emit_path("c").to_string_lossy().to_string()))
+        .unwrap_or_else(|| emit_path("c").to_string_lossy().to_string());
     if let Err(e) = fs::write(&c_path, &c_code) {
         eprintln!("写入 C 源码失败 {c_path}: {e}");
         return ExitCode::from(2);
     }
-
-    let exe_path = out_path.unwrap_or_else(|| {
-        let name = if cfg!(windows) {
-            format!("{stem}.exe")
-        } else {
-            stem.clone()
-        };
-        base_dir.join(name).to_string_lossy().to_string()
-    });
 
     let compiler = std::env::var("HENOSIS_CC").unwrap_or_else(|_| {
         if cfg!(windows) {
@@ -676,22 +904,65 @@ fn native_rt_for(
     henosis::rt::link_support(compiler).map(Some)
 }
 
+const TEST_USAGE: &str = "用法: henosis test [--update] [<路径>...]\n\n  路径可以是文件或包目录；在包目录里省略参数时用 [project].entry，\n  不在包内省略参数时仍默认 examples/runnable。\n";
 fn run_test(args: &[String]) -> ExitCode {
-    // 不给参数时默认跑可执行用例集
-    let default = ["examples/runnable".to_string()];
     let update = args.iter().any(|a| a == "--update");
-    let paths_owned: Vec<String> = args
-        .iter()
-        .filter(|a| !a.starts_with("--"))
-        .cloned()
-        .collect();
-    let paths: &[String] = if paths_owned.is_empty() { &default } else { &paths_owned };
+    let mut paths_owned: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                eprint!("{TEST_USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            "--update" => {}
+            other if other.starts_with("--") => {
+                eprintln!("未知选项 {other}");
+                eprint!("{TEST_USAGE}");
+                return ExitCode::from(2);
+            }
+            other => paths_owned.push(other.to_string()),
+        }
+    }
+    // 省略参数：在包内用 [project].entry（0032 D6-2），不在包内保持历史默认 examples/runnable。
+    if paths_owned.is_empty() {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        match load_manifest(&cwd) {
+            Err(message) => {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+            Ok(Some(manifest)) => match manifest.entry_path() {
+                Some(entry) => paths_owned.push(entry.to_string_lossy().to_string()),
+                None => {
+                    eprintln!("清单里没有 [project].entry：在包内省略路径时无从知道入口。");
+                    return ExitCode::from(2);
+                }
+            },
+            Ok(None) => paths_owned.push("examples/runnable".to_string()),
+        }
+    }
+    let paths = &paths_owned;
     let mut files = Vec::new();
     for p in paths {
-        collect(Path::new(p), &mut files);
+        let path = Path::new(p);
+        // 目录：有清单时只收集源码根下的文件，避免把 target/ 里的产物噪声算进来。
+        if path.is_dir() {
+            let root = match load_manifest(path) {
+                Err(message) => {
+                    eprintln!("{message}");
+                    return ExitCode::from(2);
+                }
+                Ok(Some(manifest)) => Some(manifest.source_root(path)),
+                Ok(None) => None,
+            };
+            let scan = root.as_deref().unwrap_or(path);
+            collect(scan, &mut files);
+            continue;
+        }
+        collect(path, &mut files);
     }
     if files.is_empty() {
-        eprintln!("用法: henosis test [--update] [路径...]（默认 examples/runnable）");
+        eprintln!("{TEST_USAGE}");
         return ExitCode::from(2);
     }
     files.sort();
@@ -706,14 +977,32 @@ fn run_test(args: &[String]) -> ExitCode {
             .unwrap_or_default();
         // 带 import 的文件要走依赖图：依赖模块的声明先准备，测试块仍来自本文件。
         // 早前这里逐文件独立解释，`import` 进来的函数一律「未定义」。
-        let units: Vec<(String, String)> = henosis::modules::load_graph(file)
-            .map(|units| {
-                units
-                    .into_iter()
-                    .map(|(path, text)| (path.to_string_lossy().to_string(), text))
-                    .collect()
-            })
-            .unwrap_or_else(|_| vec![(file.to_string_lossy().to_string(), src.clone())]);
+        // 源码根取最近的清单（0032 D1）：包内点分 import 相对**包的源码根**，不是文件目录。
+        let manifest = match load_manifest(file) {
+            Ok(manifest) => manifest,
+            Err(message) => {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        };
+        let source_root = manifest.as_ref().map(|manifest| manifest.source_root(file));
+        let options = henosis::modules::GraphOptions {
+            source_root: source_root.as_deref(),
+            lib_root: None,
+        };
+        let units: Vec<(String, String)> = match henosis::modules::load_graph_with(file, &options)
+        {
+            Ok(units) => units
+                .into_iter()
+                .map(|(path, text)| (path.to_string_lossy().to_string(), text))
+                .collect(),
+            Err(error) => {
+                // 兜底行为保留（单文件照样能测），但**绝不静默**：把原因打出来，
+                // 否则用户看到的只是「未定义的函数」，会去查函数而不是查 import。
+                eprintln!("{}: 模块加载失败，已退回单文件解释：{error}", name);
+                vec![(file.to_string_lossy().to_string(), src.clone())]
+            }
+        };
         match henosis::eval::run_tests_units(&units) {
             Ok(outcomes) => {
                 for outcome in outcomes {
@@ -766,19 +1055,47 @@ fn run_test(args: &[String]) -> ExitCode {
     }
 }
 
+const RUN_USAGE: &str = "用法: henosis run [<文件或包目录>]\n\n  省略路径时用当前目录链上最近 henosis.toml 的 [project].entry。\n";
 fn run_program(args: &[String]) -> ExitCode {
-    let Some(path) = args.first() else {
-        eprintln!("用法: henosis run <文件>");
-        return ExitCode::from(2);
-    };
-    let src = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("读取失败 {path}: {e}");
+    let mut path_arg: Option<&str> = None;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                eprint!("{RUN_USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with("--") => {
+                eprintln!("未知选项 {other}");
+                eprint!("{RUN_USAGE}");
+                return ExitCode::from(2);
+            }
+            other => {
+                if let Some(previous) = path_arg {
+                    eprintln!("只能指定一个路径（已经给了 {previous}）");
+                    return ExitCode::from(2);
+                }
+                path_arg = Some(other);
+            }
+        }
+    }
+    // 文件 / 包目录 / 省略参数（0032 D6-2）：入口与源码根都来自包。
+    let target = match resolve_target(path_arg) {
+        Ok(target) => target,
+        Err(message) => {
+            eprintln!("{message}");
             return ExitCode::from(2);
         }
     };
-    let units: Vec<(String, String)> = match henosis::modules::load_graph(Path::new(path)) {
+    let src = match fs::read_to_string(&target.entry) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("读取失败 {}: {e}", target.entry.display());
+            return ExitCode::from(2);
+        }
+    };
+    let units: Vec<(String, String)> = match
+        henosis::modules::load_graph_with(&target.entry, &target.graph_options())
+    {
         Ok(loaded) => loaded
             .into_iter()
             .map(|(p, s)| (p.to_string_lossy().to_string(), s))
@@ -788,6 +1105,8 @@ fn run_program(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // 多文件走 run_modules（依赖在前、入口最后，末尾调 main）；单文件仍走 run——
+    // 两条路的入口约定一致（0e034c4 修的 B1），单文件多做的那几项检查（拒绝静默跳过的语句）不应丢。
     let result = if units.len() > 1 {
         henosis::eval::run_modules(&units)
     } else {
@@ -998,5 +1317,165 @@ fn collect(path: &Path, out: &mut Vec<PathBuf>) {
         }
     } else if path.extension().is_some_and(|e| e == "henosis") {
         out.push(path.to_path_buf());
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 每个测试用独立目录，避免并发互相踩。
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("henosis-cli-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(path: &Path, text: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, text).unwrap();
+    }
+
+    fn demo_package(dir: &Path) {
+        write(
+            &dir.join("henosis.toml"),
+            concat!(
+                "[project]\n",
+                "name = \"demo\"\n",
+                "entry = \"src/main.henosis\"\n",
+                "source = \"src\"\n",
+                "[build]\n",
+                "out = \"dist\"\n",
+                "opt = 1\n",
+            ),
+        );
+        write(&dir.join("src/main.henosis"), "fn main() { print(1) }\n");
+    }
+
+    #[test]
+    fn directory_argument_uses_manifest_entry_and_out() {
+        let dir = scratch("pkg");
+        demo_package(&dir);
+        let target = resolve_target(Some(&dir.to_string_lossy())).unwrap();
+        assert_eq!(target.entry, dir.join("src/main.henosis"));
+        assert_eq!(target.source_root, dir.join("src"));
+        assert_eq!(target.out_dir, dir.join("dist"));
+        assert_eq!(target.name, "demo");
+        let expected_exe = if cfg!(windows) { "demo.exe" } else { "demo" };
+        assert_eq!(
+            target.exe_path().file_name().unwrap().to_string_lossy(),
+            expected_exe
+        );
+        assert_eq!(target.emit_path("c"), dir.join("dist/demo.c"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_argument_overrides_manifest_entry() {
+        let dir = scratch("file");
+        demo_package(&dir);
+        let other = dir.join("src/other.henosis");
+        write(&other, "print(2)\n");
+        let target = resolve_target(Some(&other.to_string_lossy())).unwrap();
+        // CLI > 清单：文件参数就是入口，[project].entry 不生效（0032 D6-3）。
+        assert_eq!(target.entry, other);
+        // 但清单的 source / out / name 仍然生效。
+        assert_eq!(target.source_root, dir.join("src"));
+        assert_eq!(target.out_dir, dir.join("dist"));
+        assert_eq!(target.name, "demo");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_without_manifest_uses_default_entry() {
+        let dir = scratch("noentry");
+        write(&dir.join("src/main.henosis"), "fn main() { print(3) }\n");
+        let target = resolve_target(Some(&dir.to_string_lossy())).unwrap();
+        assert_eq!(target.entry, dir.join("src/main.henosis"));
+        // 匿名包：产物落源码目录，与今天逐字节等价。
+        assert_eq!(target.out_dir, dir.join("src"));
+        assert_eq!(target.name, "main");
+        assert!(target.manifest.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anonymous_file_keeps_todays_layout() {
+        let dir = scratch("anon");
+        let file = dir.join("hello.henosis");
+        write(&file, "print(1)\n");
+        let target = resolve_target(Some(&file.to_string_lossy())).unwrap();
+        assert_eq!(target.out_dir, dir);
+        assert_eq!(target.name, "hello");
+        assert_eq!(target.emit_path("c"), dir.join("hello.c"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_syntax_error_is_not_swallowed() {
+        let dir = scratch("bad");
+        write(
+            &dir.join("henosis.toml"),
+            "[project]\nentry = \"src/main.henosis\"\n[toolchain\n",
+        );
+        write(&dir.join("src/main.henosis"), "print(1)\n");
+        let error = resolve_target(Some(&dir.to_string_lossy())).unwrap_err();
+        assert!(error.contains("henosis.toml:3:"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_without_entry_prefers_the_only_source() {
+        let dir = scratch("missing");
+        // 有清单但没写 entry：按固定顺序猜（src/main.henosis / main.henosis），
+        // 猜不到就唯一文件兜底；多个文件时明确报错而不是随便挑一个。
+        write(&dir.join("henosis.toml"), "[project]\nname = \"p\"\n");
+        write(&dir.join("src/whatever.henosis"), "print(1)\n");
+        let target = resolve_target(Some(&dir.to_string_lossy())).unwrap();
+        assert_eq!(target.entry, dir.join("src/whatever.henosis"));
+
+        let ambiguous = scratch("ambiguous");
+        write(&ambiguous.join("a.henosis"), "print(1)\n");
+        write(&ambiguous.join("b.henosis"), "print(2)\n");
+        let error = resolve_target(Some(&ambiguous.to_string_lossy())).unwrap_err();
+        assert!(error.contains("无法确定入口"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&ambiguous);
+    }
+
+    #[test]
+    fn cli_opt_beats_manifest_opt() {
+        let dir = scratch("opt");
+        demo_package(&dir);
+        let target = resolve_target(Some(&dir.to_string_lossy())).unwrap();
+        let manifest = target.manifest.as_ref().unwrap();
+        // CLI > 清单 > 内建默认（0032 D6-3）。
+        assert_eq!(effective_opt(Some("3"), Some(manifest)), "3");
+        assert_eq!(effective_opt(None, Some(manifest)), "1");
+        assert_eq!(effective_opt(None, None), "2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toolchain_executable_is_ignored_by_build() {
+        let dir = scratch("toolchain");
+        write(
+            &dir.join("henosis.toml"),
+            concat!(
+                "[project]\n",
+                "name = \"t\"\n",
+                "entry = \"src/main.henosis\"\n",
+                "[toolchain]\n",
+                "executable = \"C:/nowhere/henosis.exe\"\n",
+            ),
+        );
+        write(&dir.join("src/main.henosis"), "print(1)\n");
+        // 指向不存在的可执行文件时，构建目标照常算出来（0032 D6-5：两者解耦）。
+        let target = resolve_target(Some(&dir.to_string_lossy())).unwrap();
+        assert_eq!(target.entry, dir.join("src/main.henosis"));
+        assert_eq!(target.out_dir, dir.join("target"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
