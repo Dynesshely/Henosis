@@ -1,0 +1,134 @@
+// 欧拉筛横向基准（Henosis 版）—— 解释器 / C 后端 / LLVM 后端共用同一份源码
+//
+// 本文件由 run-bench.ps1 复制到 benchmark/target/src/ 后，改写下面前两个 let 得到被测规模：
+//   let prv_n        = <n>
+//   let prv_capacity = <n + 10>
+// 直接 `henosis run benchmark/primes/euler-sieve.henosis` 时按默认 n=1000 跑。
+//
+// 三段输出，供 run-bench.ps1 解析（三个后端逐字一致）：
+//   一致性：n= / capacity= / count= / checksum= / last5=
+//   计时：  repeats= / window_ms= / net_ns=
+//
+// 为什么刻意不用 `and` / `or` / `assert` / 字符串 `+` 拼接：
+//   LLVM 后端不支持 and/or，C 后端不支持 assert 与字符串拼接。
+//   为了「同一份源码横评三个后端」，这里只写三者交集内的语法。
+//
+// 为什么 prv_target_ms = 0 表示「只校验、不计时」：
+//   一致性阶段要先把所有变体的输出对齐，再进入计时；校验跑只需要一次筛法。
+let prv_n        = 1000
+let prv_capacity = 1010
+
+// 单次采样内部计时窗口的目标长度（毫秒）。
+// 三个后端都只有毫秒级墙钟（DateTime.unixMillis），窗口越长量化误差越小：
+// 重复 R 次的量化误差约 1e6/R 纳秒。bench 版由 run-bench.ps1 用 -TargetMs 注入（默认 300），
+// oneshot 版注入 0 表示「只跑一次筛法」，用于测进程墙钟与峰值内存。
+let prv_target_ms = 500
+
+var g_count    = 0
+var g_checksum = 0
+var g_l5a      = 0
+var g_l5b      = 0
+var g_l5c      = 0
+var g_l5d      = 0
+var g_l5e      = 0
+
+// 欧拉筛（linear sieve）：每个合数只被它的最小质因子筛掉一次。
+// 与 examples/scenarios/algorithms/02-primes.henosis 同语义，只是把 n / 容量参数化。
+fn sieve(n: Integer, capacity: Integer) -> None {
+    var primes    = [ ... capacity ]
+    var composite = [ ... capacity ] filled with false
+    var count     = 0
+    for i in 2...n {
+        primes[count] = i then count += 1 when not composite[i]
+        var j = 0 then while primes[j] * i <= n {
+            composite[primes[j] * i] = true
+            break when i mod primes[j] == 0
+            j += 1
+        }
+    }
+    var sum = 0
+    var k = 0
+    while k < count {
+        sum += primes[k]
+        k += 1
+    }
+    g_count    = count
+    g_checksum = sum
+    g_l5a      = primes[count - 5]
+    g_l5b      = primes[count - 4]
+    g_l5c      = primes[count - 3]
+    g_l5d      = primes[count - 2]
+    g_l5e      = primes[count - 1]
+}
+
+// 连续跑 r 次 sieve，返回墙钟毫秒（毫秒是 DateTime 的精度上限）
+fn measure(n: Integer, capacity: Integer, r: Integer) -> Integer {
+    let b0 = DateTime.now()
+    let t0 = b0.unixMillis()
+    var i = 0
+    while i < r {
+        sieve(n, capacity)
+        i += 1
+    }
+    let b1 = DateTime.now()
+    let t1 = b1.unixMillis()
+    t1 - t0
+}
+
+fn report(n: Integer, capacity: Integer) -> None {
+    print("n={n}")
+    print("capacity={capacity}")
+    print("count={g_count}")
+    print("checksum={g_checksum}")
+    print("last5={g_l5a},{g_l5b},{g_l5c},{g_l5d},{g_l5e}")
+}
+
+main() {
+    // 容量断言：composite 的下标最大到 n，所以容量必须严格大于 n；
+    // 拿不到足够容量就直接把 ASSERT_FAILED 打出来（不做任何估算）。
+    if prv_capacity <= prv_n {
+        print("ASSERT_FAILED capacity_le_n")
+    }
+    if prv_target_ms <= 0 {
+        sieve(prv_n, prv_capacity)
+        if g_count >= prv_capacity {
+            print("ASSERT_FAILED count_ge_capacity")
+        }
+        if g_count < 5 {
+            print("ASSERT_FAILED count_lt_5")
+        }
+        report(prv_n, prv_capacity)
+        print("repeats=0")
+        print("window_ms=0")
+        print("net_ns=0")
+    } else {
+        // 自校准：从 1 次起 ×4，直到单次窗口 >= prv_target_ms（最多 24 轮）
+        var r = 1
+        var window = 0
+        var guard = 0
+        var settled = 0
+        while settled == 0 {
+            window = measure(prv_n, prv_capacity, r)
+            if window < prv_target_ms {
+                guard += 1
+                if guard >= 24 {
+                    settled = 2
+                } else {
+                    r = r * 4
+                }
+            } else {
+                settled = 1
+            }
+        }
+        if g_count >= prv_capacity {
+            print("ASSERT_FAILED count_ge_capacity")
+        }
+        if g_count < 5 {
+            print("ASSERT_FAILED count_lt_5")
+        }
+        report(prv_n, prv_capacity)
+        print("repeats={r}")
+        print("window_ms={window}")
+        print("net_ns={window * 1000000 / r}")
+    }
+}
