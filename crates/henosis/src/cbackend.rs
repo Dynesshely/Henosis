@@ -169,6 +169,11 @@ pub fn compile(src: &str) -> Result<String, String> {
             text.trim()
         ));
     }
+    if let Some(error) = crate::check::partition_errors(&parsed.root).first() {
+        let byte = parsed.tokens.get(error.start).map(|t| t.start).unwrap_or(0);
+        let line = src[..byte.min(src.len())].matches('\n').count() + 1;
+        return Err(format!("第 {line} 行：{}", error.message));
+    }
     let mut backend = Backend {
         src,
         tokens: &parsed.tokens,
@@ -459,6 +464,12 @@ static const char *hi_time_iso_mode(hi_datetime value, int zulu) {
 static const char *hi_time_date(hi_datetime value) { return hi_time_format(value, 1); }
 static const char *hi_time_time(hi_datetime value) { return hi_time_format(value, 2); }
 "#;
+
+/// 分区循环的元素来源（C 后端 P1：整数列表与区间，见 0031 D7.1）。
+enum PartitionElement {
+    Range { from: String },
+    IntList { holder: String },
+}
 
 impl<'a> Backend<'a> {
     fn text(&self, index: usize) -> &'a str {
@@ -4082,6 +4093,77 @@ impl<'a> Backend<'a> {
             .find(|c| c.kind == NodeKind::Block || c.kind == NodeKind::ExprStmt)
             .ok_or_else(|| "for 缺少循环体".to_string())?;
 
+        // ---- 分区循环：for i, x in E with N parts（0004:38-42 / 0031 D7.1）----
+        //
+        // 连续切分、余数归靠前的段；段号是 i，x 仍是元素；N ≥ 1（运行期兜底），
+        // len(E) < N 时后面的段是空段（不执行循环体）。P1 只做顺序执行（0031 D2）：
+        // 段按段号升序跑，段内保持原顺序。
+        if let Some(partition) = clause.children.iter().find(|c| c.kind == NodeKind::Partition) {
+            let bindings: Vec<String> = pattern
+                .children
+                .iter()
+                .filter_map(|c| c.text.clone())
+                .collect();
+            if bindings.is_empty() {
+                return Err("for 绑定为空".into());
+            }
+            let count_node = partition
+                .children
+                .first()
+                .ok_or_else(|| "with 之后缺少分区数".to_string())?;
+            // 求值顺序（0028）：迭代表达式在 `with` 之前，所以先求 E、再求分区数。
+            // 区间：切成 N 段后逐段推进
+            if iterable.kind == NodeKind::Binary {
+                let op = iterable.text.clone().unwrap_or_default();
+                if op == ".." || op == "..." {
+                    let from_code = self.emit_expr(&iterable.children[0])?;
+                    let to_code = self.emit_expr(&iterable.children[1])?;
+                    let from = self.fresh();
+                    self.line(format!("hi_int {from} = {from_code};"));
+                    let to = self.fresh();
+                    self.line(format!("hi_int {to} = {to_code};"));
+                    let length = self.fresh();
+                    let close = if op == "..." { " + 1" } else { "" };
+                    self.line(format!("hi_int {length} = {to} - {from}{close};"));
+                    self.line(format!("if ({length} < 0) {length} = 0;"));
+                    let count_code = self.emit_expr(count_node)?;
+                    return self.emit_partition_loops(
+                        partition,
+                        &count_code,
+                        &length,
+                        &bindings,
+                        PartitionElement::Range { from: from.clone() },
+                        body,
+                    );
+                }
+            }
+            if iterable.kind == NodeKind::Name {
+                let list_name = iterable.text.clone().unwrap_or_default();
+                if self.lists.contains(&list_name) {
+                    let source = self.emit_expr(iterable)?;
+                    let holder = self.fresh();
+                    self.line(format!("hi_ilist {holder} = {source};"));
+                    let length = self.fresh();
+                    self.line(format!("hi_int {length} = {holder}.len;"));
+                    let count_code = self.emit_expr(count_node)?;
+                    return self.emit_partition_loops(
+                        partition,
+                        &count_code,
+                        &length,
+                        &bindings,
+                        PartitionElement::IntList { holder },
+                        body,
+                    );
+                }
+                return Err(format!(
+                    "C 后端暂不支持在分区循环里迭代 {list_name}（见 0031 P1：目前只支持整数列表与区间）"
+                ));
+            }
+            return Err(
+                "C 后端暂不支持在分区循环里迭代该表达式（见 0031 P1：目前只支持整数列表与区间）"
+                    .to_string(),
+            );
+        }
         // 区间：a..b 或 a...b
         if iterable.kind == NodeKind::Binary {
             let op = iterable.text.clone().unwrap_or_default();
@@ -4281,6 +4363,76 @@ impl<'a> Backend<'a> {
             return Ok(());
         }
         Err("C 后端只支持区间或列表 for".to_string())
+    }
+
+    /// 分区循环的切分与两重循环落地（0004:41-42 / 0031 D7.1）。
+    ///
+    /// 连续切分、余数归靠前的段：段 p 的长度 = len/N + (p < len%N ? 1 : 0)。
+    /// 外层跑段号（0..N-1），内层跑段内元素（保持原顺序）；空段的内层一次都不执行。
+    /// P1 没有并行（0031 D2）：段按段号升序顺序执行，段内也保持原顺序。
+    fn emit_partition_loops(
+        &mut self,
+        partition: &Node,
+        count_code: &str,
+        length_code: &str,
+        bindings: &[String],
+        element: PartitionElement,
+        body: &Node,
+    ) -> Result<(), String> {
+        let line = self.token_line(partition.start);
+        let parts = self.fresh();
+        self.declare_int(&parts);
+        self.line(format!("hi_int {parts} = {count_code};"));
+        // 文案与 LLVM 后端逐字节相同（两路 stderr 必须一致）
+        self.line(format!(
+            "if ({parts} < 1) hi_runtime_error({line}, \"分区数必须 ≥ 1（见 0031）\");"
+        ));
+        let len = self.fresh();
+        self.declare_int(&len);
+        self.line(format!("hi_int {len} = {length_code};"));
+        let base = self.fresh();
+        self.declare_int(&base);
+        self.line(format!("hi_int {base} = {len} / {parts};"));
+        let extra = self.fresh();
+        self.declare_int(&extra);
+        self.line(format!("hi_int {extra} = {len} % {parts};"));
+        let cursor = self.fresh();
+        self.declare_int(&cursor);
+        self.line(format!("hi_int {cursor} = 0;"));
+        let part = self.fresh();
+        self.declare_int(&part);
+        self.line(format!("for (hi_int {part} = 0; {part} < {parts}; {part}++) {{"));
+        self.indent += 1;
+        let size = self.fresh();
+        self.declare_int(&size);
+        self.line(format!(
+            "hi_int {size} = {base} + ({part} < {extra} ? 1 : 0);"
+        ));
+        let offset = self.fresh();
+        self.declare_int(&offset);
+        self.line(format!(
+            "for (hi_int {offset} = {cursor}; {offset} < {cursor} + {size}; {offset}++) {{"
+        ));
+        self.indent += 1;
+        // 循环头绑定：`for i, x` 的第一个是**段号**，第二个是元素；单绑定是元素
+        if bindings.len() >= 2 {
+            self.declare_int(&bindings[0]);
+            self.line(format!("hi_int {} = {part};", bindings[0]));
+        }
+        let element_name = bindings.last().cloned().unwrap_or_default();
+        let element_code = match &element {
+            PartitionElement::Range { from } => format!("({from} + {offset})"),
+            PartitionElement::IntList { holder } => format!("{holder}.items[{offset}]"),
+        };
+        self.declare_int(&element_name);
+        self.line(format!("hi_int {element_name} = {element_code};"));
+        self.emit_stmt(body)?;
+        self.indent -= 1;
+        self.line("}".to_string());
+        self.line(format!("{cursor} += {size};"));
+        self.indent -= 1;
+        self.line("}".to_string());
+        Ok(())
     }
 
     fn emit_expr(&mut self, node: &Node) -> Result<String, String> {
@@ -4559,6 +4711,9 @@ impl<'a> Backend<'a> {
                 return Ok(format!("({base_code}.items[{index}])"));
             }
             NodeKind::Lambda => Ok(self.emit_lambda(node)?),
+            // 空槽 = 元素类型的零值（0004:46 / SYN-19）；类型推不出来按 Integer 的零值，
+            // 与 `[ ... n ]` 同一条兜底规则，也与解释器一致。
+            NodeKind::Hole => Ok("0".to_string()),
             NodeKind::ListFill => {
                 let length = match node.children.first() {
                     Some(child) => self.emit_expr(child)?,

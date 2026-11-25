@@ -553,6 +553,114 @@ fn json_constructor_patterns_are_not_dot_name_patterns() {
     );
 }
 
+/// 分区循环（0004:38-42 / 0005:83 / 0031 D7.1）：`i` 是**段号**，`x` 是当前元素。
+///
+/// 7 个元素切 3 段：连续切分、余数归靠前的段 → 3 / 2 / 2。
+/// 三路（解释器 / C / LLVM）必须逐字节一致。
+const PARTITION_PARTS: &str = r#"main() {
+    let xs = [10, 20, 30, 40, 50, 60, 70]
+    for i, x in xs with 3 parts { print("{i}={x}") }
+}
+"#;
+
+#[test]
+fn partition_part_number_runs_three_way() {
+    run_three_way("partition", PARTITION_PARTS);
+}
+
+/// 0005:85 的官方示例（与 demos/02 同形）：空槽列表做预分配容器，
+/// 以分区序号索引带出结果 → [6, 15, 24]。
+const PARTITION_SUM: &str = r#"main() {
+    let arr = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let sum = [ , , ]
+    for i, x in arr with 3 parts {
+        sum[i] += x
+    }
+    print(sum)
+}
+"#;
+
+#[test]
+fn partition_official_sum_example_runs_three_way() {
+    run_three_way("partition-sum", PARTITION_SUM);
+}
+
+/// 边界矩阵：N=1 / N=len / N>len（空段）/ 空列表 / 单元素 / 区间迭代。
+const PARTITION_EDGES: &str = r#"main() {
+    let xs = [1, 2, 3, 4, 5]
+    for i, x in xs with 1 parts { print("one {i}={x}") }
+    for i, x in xs with 5 parts { print("len {i}={x}") }
+    for i, x in xs with 9 parts { print("gt  {i}={x}") }
+    let empty = [ ... 0 ]
+    for i, x in empty with 3 parts { print("never {i}") }
+    let one = [42]
+    for i, x in one with 4 parts { print("single {i}={x}") }
+    for i, x in 0..7 with 3 parts { print("range {i}={x}") }
+}
+"#;
+
+#[test]
+fn partition_boundary_matrix_runs_three_way() {
+    run_three_way("partition-edges", PARTITION_EDGES);
+}
+
+/// `continue` 在分区体内合法；`i` / `x` 的正确绑定是它唯一可依赖的东西。
+const PARTITION_CONTINUE: &str = r#"main() {
+    let xs = [1, 2, 3, 4, 5, 6]
+    for i, x in xs with 3 parts {
+        continue when x mod 2 == 0
+        print("{i}:{x}")
+    }
+}
+"#;
+
+#[test]
+fn partition_continue_runs_three_way() {
+    run_three_way("partition-continue", PARTITION_CONTINUE);
+}
+
+/// 分区数 < 1 是编译期诊断（0031 D7.1），两个原生后端都必须拒绝生成。
+#[test]
+fn partition_count_below_one_is_rejected_by_both_backends() {
+    let src = "main() {\n    let xs = [1, 2]\n    for i, x in xs with 0 parts { print(\"{i}\") }\n}\n";
+    let c = henosis::cbackend::compile(src).unwrap_err();
+    let ll = henosis::llvm::compile(src).unwrap_err();
+    for error in [c, ll] {
+        assert!(error.contains("分区数必须 ≥ 1"), "报错文案不对：{error}");
+    }
+    let error = henosis::eval::run(src).unwrap_err();
+    assert!(error.message.contains("分区数必须 ≥ 1"), "{}", error.message);
+}
+
+/// 控制流限制（0031 D7.2）：分区体内的 break / return 与嵌套分区是编译期错误。
+#[test]
+fn partition_body_control_flow_is_rejected_by_both_backends() {
+    let cases = [
+        (
+            "main() {\n    let xs = [1, 2]\n    for i, x in xs with 2 parts { break }\n}\n",
+            "不能使用 break",
+        ),
+        (
+            "fn f(xs: List<Integer>) -> Integer {\n    for i, x in xs with 2 parts { return x }\n    0\n}\nmain() { print(f([1, 2])) }\n",
+            "不能使用 return",
+        ),
+        (
+            "main() {\n    let xs = [1, 2]\n    for i, x in xs with 2 parts {\n        for j, y in xs with 2 parts { print(\"{j}\") }\n    }\n}\n",
+            "分区循环不能嵌套",
+        ),
+    ];
+    for (src, expected) in cases {
+        let c = henosis::cbackend::compile(src).unwrap_err();
+        let ll = henosis::llvm::compile(src).unwrap_err();
+        for error in [c, ll] {
+            assert!(
+                error.contains(expected),
+                "报错文案不含「{expected}」：{error}"
+            );
+        }
+    }
+}
+
 /// 产物形状：C 是 return 语句，LLVM 是 ret 指令；void 函数是裸 return。
 /// IR 的合法性（每个基本块以终结指令收尾）由 run_three_way 里的 clang 编译验证。
 #[test]

@@ -94,18 +94,14 @@ const NUMERIC_TYPES: &[&str] = &[
     "i8", "i16", "i32", "i64",
 ];
 
-/// @std 顶层段（completion.md §2 S5 的清单，字典序）。运行时不探测磁盘。
+/// @std 顶层段（字典序）。运行时不探测磁盘。
+///
+/// 取自 `docs/stdlib` 的实际两层结构 `core/*` 与 `std/*`（0032 D5：`@std` 是编译期模块表，
+/// 不是磁盘文件）。之前这里手抄过 cli/collections/data/db/random/term/text/web 八个段——
+/// 与 docs/stdlib 的 `std/net`、`std/fs` **完全对不上**，补全会建议用户 import 不存在的模块。
 const STD_SEGMENTS: &[&str] = &[
-    "cli",
-    "collections",
     "core",
-    "data",
-    "db",
-    "log",
-    "random",
-    "term",
-    "text",
-    "web",
+    "std",
 ];
 
 /// 标准库门面（第 6 层）：docs/stdlib 的入口名字。
@@ -3141,21 +3137,9 @@ mod tests {
     fn s5_std_top_level_segments() {
         let src = "import @std/\n";
         let items = after(src, "import @std/");
-        assert_eq!(
-            labels(&items),
-            vec![
-                "cli",
-                "collections",
-                "core",
-                "data",
-                "db",
-                "log",
-                "random",
-                "term",
-                "text",
-                "web"
-            ]
-        );
+        // 只有 docs/stdlib 里真实存在的两个段；旧清单（cli/collections/data/db/random/term/
+        // text/web）与文档完全对不上，补全会建议用户 import 不存在的模块。
+        assert_eq!(labels(&items), vec!["core", "std"]);
         assert!(items.iter().all(|item| item.kind == KIND_MODULE));
         assert!(items.iter().all(|item| item.sort_key.starts_with("20")));
     }
@@ -3171,7 +3155,9 @@ mod tests {
     fn s5_std_prefix_filters_segments() {
         let src = "import @std/co\n";
         let items = after(src, "import @std/co");
-        assert_eq!(labels(&items), vec!["collections", "core"]);
+        assert_eq!(labels(&items), vec!["core"]);
+        let std_items = after("import @std/st\n", "import @std/st");
+        assert_eq!(labels(&std_items), vec!["std"]);
     }
 
     #[test]
@@ -3319,7 +3305,7 @@ mod tests {
     #[test]
     fn complete_accepts_line_and_byte_column_on_import_line() {
         let items = complete("import @std/\n", 0, 13);
-        assert_eq!(items.len(), 10, "{:?}", labels(&items));
+        assert_eq!(items.len(), 2, "{:?}", labels(&items));
     }
 
     #[test]

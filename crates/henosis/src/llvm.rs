@@ -146,6 +146,8 @@ pub struct Llvm<'a> {
     global_regs: Vec<GlobalReg>,
     /// 被函数体引用到的顶层变量名：只有这些需要提升成全局。
     exported: HashSet<String>,
+    /// 顶层 `let` / `var` 声明的名字：提升成全局的候选集（循环绑定不在其中）。
+    declared_top_level: HashSet<String>,
     /// 循环的跳转目标：break / continue 各一层。
     break_labels: Vec<String>,
     continue_labels: Vec<String>,
@@ -178,6 +180,11 @@ pub fn compile(src: &str) -> Result<String, String> {
             "第 {line} 行是不支持的语法（{}），生成的产物会少一段，因此拒绝生成",
             text.trim()
         ));
+    }
+    if let Some(error) = crate::check::partition_errors(&parsed.root).first() {
+        let byte = parsed.tokens.get(error.start).map(|t| t.start).unwrap_or(0);
+        let line = src[..byte.min(src.len())].matches('\n').count() + 1;
+        return Err(format!("第 {line} 行：{}", error.message));
     }
     let mut backend = Llvm {
         src,
@@ -250,6 +257,7 @@ pub fn compile(src: &str) -> Result<String, String> {
         in_comptime: false,
         global_regs: Vec::new(),
         exported: HashSet::new(),
+        declared_top_level: HashSet::new(),
         break_labels: Vec::new(),
         continue_labels: Vec::new(),
         terminated: false,
@@ -257,6 +265,12 @@ pub fn compile(src: &str) -> Result<String, String> {
     };
     backend.emit_program(&parsed.root)?;
     Ok(backend.finish())
+}
+
+/// 分区循环的元素来源（LLVM 后端 P1：整数列表与区间，见 0031 D7.1）。
+enum PartitionElement {
+    Range { from: String },
+    IntList { items: String },
 }
 
 impl<'a> Llvm<'a> {
@@ -665,6 +679,12 @@ impl<'a> Llvm<'a> {
 
         // 顶层变量只有被函数体引用时才提升成模块级 internal global。
         self.exported = collect_exported_names(root);
+        self.declared_top_level = root
+            .children
+            .iter()
+            .filter(|item| item.kind == NodeKind::Decl)
+            .filter_map(|item| item.text.clone())
+            .collect();
         // 先生成入口函数：顶层声明在这里提升成全局，之后生成函数体时才查得到它们的类型。
         let saved = std::mem::take(&mut self.buf);
         self.emit_main(root)?;
@@ -1013,7 +1033,18 @@ impl<'a> Llvm<'a> {
     /// 顶层 var primes = ... 原本只是 @main 里的一个 alloca；函数体里也要能引用它，
     /// 所以改成模块级全局，并把入口函数里对它的 load/store 换成全局符号。
     fn hoist_globals(&mut self, body: String) -> String {
-        let mut names: Vec<String> = self.exported.iter().cloned().collect();
+        // 只提升**声明出来的**顶层名字（`let` / `var` 的 Decl）。
+        //
+        // 早前直接用 exported（= 函数体里引用过的所有名字），于是循环绑定 `for i, x in xs`
+        // 里的 `i` / `x` 也被当成"顶层变量"提升成模块级 global：同一个入口函数里
+        // 两个循环用同一个绑定名，就会生成两条 `@g_i.slot` 定义（clang: redefinition）。
+        // 循环绑定是段内 / 迭代内的局部量，本来就不该有跨调用生命周期。
+        let mut names: Vec<String> = self
+            .exported
+            .iter()
+            .filter(|name| self.declared_top_level.contains(*name))
+            .cloned()
+            .collect();
         names.sort();
         let mut out = String::new();
         let mut hoisted: Vec<(String, String, String)> = Vec::new();
@@ -6477,6 +6508,104 @@ impl<'a> Llvm<'a> {
             .find(|c| c.kind == NodeKind::Block || c.kind == NodeKind::ExprStmt)
             .ok_or_else(|| "for 缺少循环体".to_string())?;
 
+        // ---- 分区循环：for i, x in E with N parts（0004:38-42 / 0031 D7.1）----
+        //
+        // 连续切分、余数归靠前的段；段号是 i，x 仍是元素；N ≥ 1（运行期兜底），
+        // len(E) < N 时后面的段是空段（不执行循环体）。P1 只做顺序执行（0031 D2）。
+        if let Some(partition) = clause.children.iter().find(|c| c.kind == NodeKind::Partition) {
+            let bindings: Vec<String> = pattern
+                .children
+                .iter()
+                .filter_map(|c| c.text.clone())
+                .collect();
+            if bindings.is_empty() {
+                return Err("for 绑定为空".to_string());
+            }
+            let count_node = partition
+                .children
+                .first()
+                .ok_or_else(|| "with 之后缺少分区数".to_string())?;
+            // 求值顺序（0028）：迭代表达式在 with 之前，所以先求 E、再求分区数。
+            // 分区数在下面每个分支里、紧挨着 emit_partition_loops 之前求。
+            if iterable.kind == NodeKind::Binary {
+                let op = iterable.text.clone().unwrap_or_default();
+                if op == ".." || op == "..." {
+                    let (from, from_ty) = self.emit_expr(&iterable.children[0])?;
+                    let (to, to_ty) = self.emit_expr(&iterable.children[1])?;
+                    let from = if from_ty != "i64" {
+                        self.widen(&from, &from_ty, "i64")?
+                    } else {
+                        from
+                    };
+                    let to = if to_ty != "i64" {
+                        self.widen(&to, &to_ty, "i64")?
+                    } else {
+                        to
+                    };
+                    let span = self.fresh();
+                    let inclusive = if op == "..." {
+                        let bumped = self.fresh();
+                        self.line(format!("{bumped} = add i64 {to}, 1"));
+                        bumped
+                    } else {
+                        to.clone()
+                    };
+                    self.line(format!("{span} = sub i64 {inclusive}, {from}"));
+                    let clamped = self.fresh();
+                    self.line(format!("{clamped} = icmp slt i64 {span}, 0"));
+                    let len = self.fresh();
+                    self.line(format!("{len} = select i1 {clamped}, i64 0, i64 {span}"));
+                    let count_value = self.emit_partition_count(count_node)?;
+                    return self.emit_partition_loops(
+                        partition,
+                        &count_value,
+                        &len,
+                        &bindings,
+                        PartitionElement::Range { from },
+                        body,
+                    );
+                }
+            }
+            if iterable.kind == NodeKind::Name {
+                let list_name = iterable.text.clone().unwrap_or_default();
+                if self.lists.contains(&list_name) {
+                    let slot = self
+                        .slots
+                        .get(&list_name)
+                        .cloned()
+                        .ok_or_else(|| format!("LLVM 后端未知变量 {list_name}"))?;
+                    let len_ptr = self.fresh();
+                    self.line(format!(
+                        "{len_ptr} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 0"
+                    ));
+                    let len = self.fresh();
+                    self.line(format!("{len} = load i64, i64* {len_ptr}"));
+                    let items_ptr = self.fresh();
+                    self.line(format!(
+                        "{items_ptr} = getelementptr %hi_ilist, %hi_ilist* {slot}, i32 0, i32 1"
+                    ));
+                    let items = self.fresh();
+                    self.line(format!("{items} = load i64*, i64** {items_ptr}"));
+                    let count_value = self.emit_partition_count(count_node)?;
+                    return self.emit_partition_loops(
+                        partition,
+                        &count_value,
+                        &len,
+                        &bindings,
+                        PartitionElement::IntList { items },
+                        body,
+                    );
+                }
+                return Err(format!(
+                    "LLVM 后端暂不支持在分区循环里迭代 {list_name}（见 0031 P1：目前只支持整数列表与区间）"
+                ));
+            }
+            return Err(
+                "LLVM 后端暂不支持在分区循环里迭代该表达式（见 0031 P1：目前只支持整数列表与区间）"
+                    .to_string(),
+            );
+        }
+
         // chunk 迭代：for block in xs.iter().chunk(n)
         // 每块是源列表的连续切片，直接取指针即可，不必复制。
         if let Some((source, size_node)) = iter_as_chunk(iterable) {
@@ -6893,6 +7022,159 @@ impl<'a> Llvm<'a> {
     }
 
     /// 返回 (值文本, LLVM 类型)。
+    /// 求分区数并统一提升到 i64（运行期校验在 emit_partition_loops 里）。
+    fn emit_partition_count(&mut self, count_node: &Node) -> Result<String, String> {
+        let (value, ty) = self.emit_expr(count_node)?;
+        if ty != "i64" {
+            self.widen(&value, &ty, "i64")
+        } else {
+            Ok(value)
+        }
+    }
+
+    /// 分区循环的切分与两重循环落地（0004:41-42 / 0031 D7.1）。
+    ///
+    /// 连续切分、余数归靠前的段：段 p 的长度 = len/N + (p < len%N ? 1 : 0)。
+    /// 外层跑段号（0..N-1），内层跑段内元素（保持原顺序）；空段的内层一次都不执行。
+    /// P1 没有并行（0031 D2）：段按段号升序顺序执行。
+    fn emit_partition_loops(
+        &mut self,
+        partition: &Node,
+        count_value: &str,
+        len_value: &str,
+        bindings: &[String],
+        element: PartitionElement,
+        body: &Node,
+    ) -> Result<(), String> {
+        let line = self.token_line(partition.start);
+        // N ≥ 1 的运行期兜底（编译期的字面量由 check::partition_errors 报）
+        let bad = self.fresh();
+        self.line(format!("{bad} = icmp slt i64 {count_value}, 1"));
+        let fail_label = self.fresh_label("partition_fail");
+        let ok_label = self.fresh_label("partition_ok");
+        self.line(format!("br i1 {bad}, label %{fail_label}, label %{ok_label}"));
+        self.line(format!("{fail_label}:"));
+        let message = self.string_pointer("分区数必须 ≥ 1（见 0031）");
+        self.line(format!("call void @hi_runtime_error(i64 {line}, i8* {message})"));
+        self.line("unreachable".to_string());
+        self.terminated = false;
+        self.line(format!("{ok_label}:"));
+
+        let parts_slot = self.fresh();
+        self.line(format!("{parts_slot} = alloca i64"));
+        self.line(format!("store i64 {count_value}, i64* {parts_slot}"));
+        let base = self.fresh();
+        self.line(format!("{base} = sdiv i64 {len_value}, {count_value}"));
+        let extra = self.fresh();
+        self.line(format!("{extra} = srem i64 {len_value}, {count_value}"));
+        let cursor_slot = self.fresh();
+        self.line(format!("{cursor_slot} = alloca i64"));
+        self.line(format!("store i64 0, i64* {cursor_slot}"));
+        let part_slot = self.fresh();
+        self.line(format!("{part_slot} = alloca i64"));
+        self.line(format!("store i64 0, i64* {part_slot}"));
+
+        let head = self.fresh_label("parts_head");
+        let part_body = self.fresh_label("parts_body");
+        let parts_done = self.fresh_label("parts_done");
+        let part_cont = self.fresh_label("parts_cont");
+        self.line(format!("br label %{head}"));
+        self.line(format!("{head}:"));
+        let part = self.fresh();
+        self.line(format!("{part} = load i64, i64* {part_slot}"));
+        let more = self.fresh();
+        self.line(format!("{more} = icmp slt i64 {part}, {count_value}"));
+        self.line(format!("br i1 {more}, label %{part_body}, label %{parts_done}"));
+        self.line(format!("{part_body}:"));
+        let size = self.fresh();
+        let under = self.fresh();
+        self.line(format!("{under} = icmp slt i64 {part}, {extra}"));
+        let bump = self.fresh();
+        self.line(format!("{bump} = select i1 {under}, i64 1, i64 0"));
+        self.line(format!("{size} = add i64 {base}, {bump}"));
+
+        let offset_slot = self.fresh();
+        self.line(format!("{offset_slot} = alloca i64"));
+        let start = self.fresh();
+        self.line(format!("{start} = load i64, i64* {cursor_slot}"));
+        self.line(format!("store i64 {start}, i64* {offset_slot}"));
+
+        let inner_head = self.fresh_label("elems_head");
+        let inner_body = self.fresh_label("elems_body");
+        let inner_done = self.fresh_label("elems_done");
+        let inner_cont = self.fresh_label("elems_cont");
+        self.line(format!("br label %{inner_head}"));
+        self.line(format!("{inner_head}:"));
+        let offset = self.fresh();
+        self.line(format!("{offset} = load i64, i64* {offset_slot}"));
+        let cur_start = self.fresh();
+        self.line(format!("{cur_start} = load i64, i64* {cursor_slot}"));
+        let stop = self.fresh();
+        self.line(format!("{stop} = add i64 {cur_start}, {size}"));
+        let in_range = self.fresh();
+        self.line(format!("{in_range} = icmp slt i64 {offset}, {stop}"));
+        self.line(format!(
+            "br i1 {in_range}, label %{inner_body}, label %{inner_done}"
+        ));
+        self.line(format!("{inner_body}:"));
+        if bindings.len() >= 2 {
+            let i_slot = self.slot_name(&bindings[0]);
+            self.line(format!("{i_slot} = alloca i64"));
+            self.line(format!("store i64 {part}, i64* {i_slot}"));
+            self.slots.insert(bindings[0].clone(), i_slot);
+        }
+        let element_name = bindings.last().cloned().unwrap_or_default();
+        let (element_value, element_ty) = match &element {
+            PartitionElement::Range { from } => {
+                let value = self.fresh();
+                self.line(format!("{value} = add i64 {from}, {offset}"));
+                (value, "i64".to_string())
+            }
+            PartitionElement::IntList { items } => {
+                let ptr = self.fresh();
+                self.line(format!(
+                    "{ptr} = getelementptr i64, i64* {items}, i64 {offset}"
+                ));
+                let value = self.fresh();
+                self.line(format!("{value} = load i64, i64* {ptr}"));
+                (value, "i64".to_string())
+            }
+        };
+        let element_slot = self.slot_name(&element_name);
+        self.line(format!("{element_slot} = alloca {element_ty}"));
+        self.line(format!(
+            "store {element_ty} {element_value}, {element_ty}* {element_slot}"
+        ));
+        self.slots.insert(element_name, element_slot);
+        self.push_loop(&inner_done, &inner_cont);
+        self.emit_stmt(body)?;
+        self.pop_loop();
+        self.line(format!("br label %{inner_cont}"));
+        self.line(format!("{inner_cont}:"));
+        let reloaded = self.fresh();
+        self.line(format!("{reloaded} = load i64, i64* {offset_slot}"));
+        let advanced = self.fresh();
+        self.line(format!("{advanced} = add i64 {reloaded}, 1"));
+        self.line(format!("store i64 {advanced}, i64* {offset_slot}"));
+        self.line(format!("br label %{inner_head}"));
+        self.line(format!("{inner_done}:"));
+        let next_cursor = self.fresh();
+        self.line(format!("{next_cursor} = load i64, i64* {cursor_slot}"));
+        let moved = self.fresh();
+        self.line(format!("{moved} = add i64 {next_cursor}, {size}"));
+        self.line(format!("store i64 {moved}, i64* {cursor_slot}"));
+        self.line(format!("br label %{part_cont}"));
+        self.line(format!("{part_cont}:"));
+        let seen = self.fresh();
+        self.line(format!("{seen} = load i64, i64* {part_slot}"));
+        let next_part = self.fresh();
+        self.line(format!("{next_part} = add i64 {seen}, 1"));
+        self.line(format!("store i64 {next_part}, i64* {part_slot}"));
+        self.line(format!("br label %{head}"));
+        self.line(format!("{parts_done}:"));
+        Ok(())
+    }
+
     fn emit_expr(&mut self, node: &Node) -> Result<(String, String), String> {
         match node.kind {
             NodeKind::Literal => self.emit_literal(node),
@@ -7132,6 +7414,9 @@ impl<'a> Llvm<'a> {
                 Ok((value, element_ty.to_string()))
             }
             NodeKind::Lambda => Ok((self.emit_lambda(node)?, "fn".to_string())),
+            // 空槽 = 元素类型的零值（0004:46 / SYN-19）；类型推不出来按 Integer 的零值，
+            // 与 `[ ... n ]` 同一条兜底规则，也与解释器 / C 后端一致。
+            NodeKind::Hole => Ok(("0".to_string(), "i64".to_string())),
             NodeKind::ListFill => {
                 let length_node = node
                     .children
