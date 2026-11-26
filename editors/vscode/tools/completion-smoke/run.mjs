@@ -225,9 +225,35 @@ const SCENARIOS = [
     ],
   },
   {
-    name: 'import 顶层段（import @std/）',
+    // 层名即模块路径第一段（0032 D4）：@ 之后先给层名，再给该层下的模块名。
+    // 期望值对应 docs/stdlib/**/*.md 的机械投影（src/stdlib_members.rs 的 STD_MODULES）。
+    name: 'import 层名（import @）',
+    text: 'import @',
+    includes: ['core', 'std'],
+    excludes: ['web', 'data', 'db', 'random', 'term', 'text'],
+  },
+  {
+    name: 'import std 层模块名（import @std/）',
     text: 'import @std/',
-    includes: ['core', 'web', 'text'],
+    includes: ['fs', 'net', 'process', 'test'],
+    excludes: ['core', 'web', 'data', 'db', 'random', 'term', 'text'],
+  },
+  {
+    name: 'import core 层模块名（import @core/）',
+    text: 'import @core/',
+    includes: ['integer', 'iter', 'text', 'time'],
+  },
+  {
+    // 前缀过滤同样按表：@st 只剩层名 std（@std/ 之下没有以 st 开头的模块）。
+    name: 'import 层名前缀（import @st）',
+    text: 'import @st',
+    includes: ['std'],
+    excludes: ['core'],
+  },
+  {
+    name: 'import 项目命名空间无索引（import @app/）',
+    text: 'import @app/',
+    excludes: ['core', 'std', 'fs', 'net'],
   },
   {
     // 内建也是可调用项：必须带括号与参数占位（不能只有裸名字）。

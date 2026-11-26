@@ -16,7 +16,7 @@
 | 6 | 标准库 | `docs/stdlib` 门面表（尚未进符号表，见 §5） | `String`、`Integer`、`.to(.upper)` |
 
 - 作用域粒度：`symbols.rs` 只为 `Fn` 与类型体（`text = "type-body"`）新建作用域，普通 `{ }` 不建、`Lambda` 也不建。所以"外部层"实际是**外层函数的绑定**，不是任意嵌套块。
-- 标准库是一层"门面已知的名字"，不挂在任何模块绑定下：`import @std/data/json as json` 的 `json` 属于第 5 层，但 `json.parse` 目前没有候选（没有模块解析）。
+- 标准库是一层"门面已知的名字"，不挂在任何模块绑定下：`import @core/json as json` 的 `json` 属于第 5 层，但 `json.parse` 目前没有候选（没有模块解析）。
 
 ## 2. 触发场景
 
@@ -50,7 +50,23 @@ fn completeMe(todo: Todo) -> String {
 
 ### S5 import 路径 `import @std/▮`
 
-光标在 `import` 语句内、`@` 之后的路径段上；只做段前缀补全，不做存在性校验——模块路径形态（SYN-03）与 `docs/stdlib` 目录到 `@std/…` 的映射都还没定。片段 `import @std/▮` → `cli` `collections` `core` `data` `db` `log` `random` `term` `text` `web`（corpus 里出现过的 `@std` 顶层段，去重后字典序）；`import @std/core/▮` → `io`。`@app/` / `@mystd/` 走工程内模块索引，索引不存在时返回空，不猜。
+光标在 `import` 语句内、`@` 之后的路径段上，**只做段前缀补全**，不做存在性校验。
+
+段名不手抄：全部派生自内建模块表 `STD_MODULES`（`crates/henosis/src/stdlib_members.rs`，
+由 `scripts/gen-stdlib-members.ps1` 从 `docs/stdlib/**/*.md` 生成，守护测试
+`generated_module_table_matches_docs`）——把表里每条 `@a/b` 按段拆开，得到「前缀 → 下一段」的字典，
+再按前缀过滤、字典序输出。因此补全建议的**每一个** import 路径都真实存在（0032 D4：层名即第一段）。
+
+| 片段 | 候选 |
+|---|---|
+| `import @▮` | `core` `std`（层名） |
+| `import @std/▮` | `fs` `net` `process` `test` |
+| `import @core/▮` | `integer` `iter` `json` `list` `log` `map` `math` `number` `regex` `text` `time` |
+| `import @st▮` | `std`（前缀过滤） |
+| `import @std/core/▮` | 空：`@std/core/*` 不是模块（core 是**层名**，即 `@core/*`） |
+| `@app/` / `@mystd/` | 空：需要工程内模块索引，索引不存在时返回空，不猜 |
+
+改文档时不用改补全：`docs/stdlib/**` 增删一篇模块文档 → 重跑生成脚本 → 表变了，候选跟着变；`completion.rs` 里没有任何一处需要同步。
 
 ### S6 record 构造 `Todo(▮)`
 
@@ -105,7 +121,7 @@ fn completeMe(todo: Todo) -> String {
 - 字符串插值 `{expr}` 仍是 `Str` token 的一部分（architecture.md 已知限制）→ 插值内部不补全。
 - 位置换算：`Node.start/end` 是 **token 下标**，`Token.start/end` 才是字节偏移。补全位置两者都要用；到 UTF-16 的换算由 server 负责（[lsp.md](lsp.md)）。
 - 标准库尚未进符号表：候选来自 `docs/stdlib` 门面表（结构由 `tests/stdlib_docs.rs` 守着）。闭集声明语法未定（SYN-10），`String.cases` 与 `implements @decorations/numbers` 目前只有文档，没有代码侧声明。
-- 无模块解析：`import { App } from @std/web/server` 的 `App` 只作为一条 import 绑定，`App.▮` 没有候选。
+- 无模块解析：`import { fetch, Url } from @std/net` 的 `Url` 只作为一条 import 绑定，`Url.▮` 没有候选。
 - 无增量：每次请求全量 `lex + parse + collect + resolve`（corpus 21 个文件的规模下可接受）。
 
 ## 6. 验收清单
@@ -118,5 +134,5 @@ fn completeMe(todo: Todo) -> String {
 | S2 | `let name: String = "ada"` / `name.to(.▮)`（`docs/stdlib/core/text.md`） | `upper` `lower` `title`；不出现 `hex` / `list` / `milliseconds` |
 | S3 | `greet(▮)`（`examples/basic/06-functions.henosis`） | `name: ` `punct: `（`punct` 标默认值 `"!"`） |
 | S4 | `let b: int with ▮`（`examples/basic/13-numerics-and-decorators.henosis`） | `positive-only` `negative-only` `signed` `unsigned` `not-zero` `preferred-binary-format` `32b` `64b` |
-| S5 | `import @std/▮`（`examples/basic/15-modules.henosis`） | `cli` `collections` `core` `data` `db` `log` `random` `term` `text` `web` |
+| S5 | `import @std/▮`（`examples/basic/15-modules.henosis`） | `fs` `net` `process` `test`；`import @▮` → `core` `std`；`import @std/core/▮` 与 `@app/▮` 为空 |
 | S6 | `fn todoFrom(row: db.Row) -> Todo { Todo(▮) }`（同 S1） | `id` `title` `createdAt` `done` `completionTime`，后两者标可选 |

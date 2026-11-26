@@ -94,16 +94,6 @@ const NUMERIC_TYPES: &[&str] = &[
     "i8", "i16", "i32", "i64",
 ];
 
-/// @std 顶层段（字典序）。运行时不探测磁盘。
-///
-/// 取自 `docs/stdlib` 的实际两层结构 `core/*` 与 `std/*`（0032 D5：`@std` 是编译期模块表，
-/// 不是磁盘文件）。之前这里手抄过 cli/collections/data/db/random/term/text/web 八个段——
-/// 与 docs/stdlib 的 `std/net`、`std/fs` **完全对不上**，补全会建议用户 import 不存在的模块。
-const STD_SEGMENTS: &[&str] = &[
-    "core",
-    "std",
-];
-
 /// 标准库门面（第 6 层）：docs/stdlib 的入口名字。
 /// 生成器（crates/henosis/tests/stdlib_members.rs）按 doc 路径用它把模块名映射到门面名。
 pub const STD_NAMES: &[(&str, &str, u8)] = &[
@@ -252,8 +242,9 @@ const KEYWORD_SNIPPETS: &[KeywordSnippet] = &[
     KeywordSnippet {
         keyword: "import",
         label: "import from",
-        detail: "import { <names> } from @std/<segment>（0004 / 0015）",
-        insert: "import { ${1:names} } from @${2:std/core}",
+        // 占位用真实存在的内建模块（@<层>/<模块>，0032 D4/D5）：旧文案里的 @std/core 不存在。
+        detail: "import { <names> } from @<layer>/<module>（0004 / 0015）",
+        insert: "import { ${1:names} } from @${2:core/text}",
     },
     KeywordSnippet {
         keyword: "test",
@@ -1437,18 +1428,11 @@ impl<'a> Ctx<'a> {
         } else {
             current.as_str()
         };
-        let candidates: &[&str] = if segments.is_empty() {
-            STD_SEGMENTS
-        } else if segments[0] != "std" {
-            // @app/ 之类需要工程内模块索引，目前没有 → 返回空，不猜
-            &[]
-        } else if segments.len() == 1 {
-            STD_SEGMENTS
-        } else if segments.len() == 2 {
-            std_children(&segments[1])
-        } else {
-            &[]
-        };
+        // 候选**全部**派生自内建模块表 {@link STD_MODULES}（0032 D5：@std 是编译期模块表，
+        // 对应 docs/stdlib/**/*.md），这里不留任何手抄的段名清单。
+        let path = segments.join("/");
+        // 表里没有的路径（@app/ 之类需要工程内模块索引，目前没有）返回空，不猜。
+        let candidates = module_segments(&path);
         let mut raw = Vec::new();
         for (i, name) in candidates.iter().enumerate() {
             if !name.starts_with(prefix) {
@@ -1457,7 +1441,7 @@ impl<'a> Ctx<'a> {
             raw.push(RawItem {
                 label: (*name).to_string(),
                 kind: KIND_MODULE,
-                detail: format!("@{}", segments.join("/")),
+                detail: format!("@{path}"),
                 insert_text: (*name).to_string(),
                 insert_text_format: INSERT_TEXT_PLAIN,
                 filter_text: None,
@@ -2760,16 +2744,43 @@ fn is_std_type(name: &str) -> bool {
         || crate::stdlib_members::members_of(name).is_some()
 }
 
-fn std_children(segment: &str) -> &'static [&'static str] {
-    match segment {
-        "collections" => &["list"],
-        "core" => &["io"],
-        "data" => &["json"],
-        "db" => &["pool", "sqlite"],
-        "text" => &["regex"],
-        "web" => &["http", "server"],
-        _ => &[],
-    }
+/// {@link module_segments} 的缓存：模块表是编译期常量，段集合不会变。
+/// 表里的 &'static str 都指向 {@link STD_MODULES} 的切片，没有新增名字。
+static MODULE_SEGMENT_CACHE: std::sync::OnceLock<
+    std::collections::HashMap<&'static str, Vec<&'static str>>,
+> = std::sync::OnceLock::new();
+
+/// 内建模块表里 @<path>/ 之下的**下一段名字**（去重、字典序）。
+///
+/// 这是 S5 import 路径补全的唯一来源（0032 D5）：path 为空时给层名（core / std），
+/// path = "std" 时给 fs / net / process / test ……，全部由
+/// crate::stdlib_members::STD_MODULES 的机械投影派生——**不手抄任何段名**。
+///
+/// 前缀没命中任何模块（或已经是完整模块名、下面再没有段）时返回空。
+fn module_segments(path: &str) -> Vec<&'static str> {
+    let table = MODULE_SEGMENT_CACHE.get_or_init(|| {
+        let mut table: std::collections::HashMap<&'static str, Vec<&'static str>> =
+            std::collections::HashMap::new();
+        for module in crate::stdlib_members::STD_MODULES {
+            let Some(rest) = module.strip_prefix('@') else {
+                continue;
+            };
+            // 逐段登记：键是「当前段之前的前缀」（不含分隔斜杠），值是其下一段。
+            let mut start = 0;
+            let mut key_len = 0;
+            for segment in rest.split('/') {
+                table.entry(&rest[..key_len]).or_default().push(segment);
+                key_len = start + segment.len();
+                start = key_len + 1;
+            }
+        }
+        for children in table.values_mut() {
+            children.sort_unstable();
+            children.dedup();
+        }
+        table
+    });
+    table.get(path).cloned().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -3133,31 +3144,56 @@ mod tests {
 
     // ---- S5 import 路径 ----
 
+    /// 期望值**从模块表推导**：`@<path>/` 之下的下一段，去重 + 字典序。
+    fn table_segments(path: &str) -> Vec<String> {
+        module_segments(path).into_iter().map(str::to_string).collect()
+    }
+
     #[test]
-    fn s5_std_top_level_segments() {
-        let src = "import @std/\n";
-        let items = after(src, "import @std/");
-        // 只有 docs/stdlib 里真实存在的两个段；旧清单（cli/collections/data/db/random/term/
-        // text/web）与文档完全对不上，补全会建议用户 import 不存在的模块。
-        assert_eq!(labels(&items), vec!["core", "std"]);
+    fn s5_top_level_segments_come_from_the_module_table() {
+        // 层名即模块路径第一段（0032 D4）：`@core/…` 与 `@std/…`。
+        let items = after("import @\n", "import @");
+        let expected = table_segments("");
+        assert!(!expected.is_empty(), "模块表推不出任何层名");
+        assert!(expected.contains(&"core".to_string()), "{expected:?}");
+        assert!(expected.contains(&"std".to_string()), "{expected:?}");
+        assert_eq!(labels(&items), expected);
         assert!(items.iter().all(|item| item.kind == KIND_MODULE));
         assert!(items.iter().all(|item| item.sort_key.starts_with("20")));
     }
 
     #[test]
-    fn s5_std_second_level() {
-        let src = "import @std/core/\n";
-        let items = after(src, "import @std/core/");
-        assert_eq!(labels(&items), vec!["io"]);
+    fn s5_std_children_come_from_the_module_table() {
+        // `@std/` 之后是 docs/stdlib 里 std 层真实的模块名，不是手抄清单。
+        let items = after("import @std/\n", "import @std/");
+        let expected = table_segments("std");
+        assert!(!expected.is_empty(), "模块表推不出 @std/ 的子段");
+        assert!(expected.contains(&"fs".to_string()), "{expected:?}");
+        assert!(expected.contains(&"net".to_string()), "{expected:?}");
+        assert_eq!(labels(&items), expected);
     }
 
     #[test]
-    fn s5_std_prefix_filters_segments() {
-        let src = "import @std/co\n";
-        let items = after(src, "import @std/co");
+    fn s5_core_children_come_from_the_module_table() {
+        let items = after("import @core/\n", "import @core/");
+        let expected = table_segments("core");
+        assert!(!expected.is_empty(), "模块表推不出 @core/ 的子段");
+        assert_eq!(labels(&items), expected);
+    }
+
+    #[test]
+    fn s5_prefix_filters_segments_from_the_table() {
+        let items = after("import @co\n", "import @co");
         assert_eq!(labels(&items), vec!["core"]);
-        let std_items = after("import @std/st\n", "import @std/st");
-        assert_eq!(labels(&std_items), vec!["std"]);
+        let std_items = after("import @std/ne\n", "import @std/ne");
+        assert_eq!(labels(&std_items), vec!["net"]);
+    }
+
+    /// `@std/<layer>/` 是旧写法：层名即第一段，`@style` 不成立 → 不猜，返回空。
+    #[test]
+    fn s5_std_then_layer_is_not_a_module_path() {
+        let items = after("import @std/core/\n", "import @std/core/");
+        assert!(items.is_empty(), "{:?}", labels(&items));
     }
 
     #[test]
@@ -3305,7 +3341,8 @@ mod tests {
     #[test]
     fn complete_accepts_line_and_byte_column_on_import_line() {
         let items = complete("import @std/\n", 0, 13);
-        assert_eq!(items.len(), 2, "{:?}", labels(&items));
+        // 数量随 docs/stdlib 的 std 层模块走，别在这里写死。
+        assert_eq!(items.len(), module_segments("std").len(), "{:?}", labels(&items));
     }
 
     #[test]
@@ -3628,12 +3665,19 @@ mod tests {
         assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
     }
 
-    /// import { names } from @std/core。
+    /// import { names } from @<layer>/<module>：占位是表里真实存在的模块。
     #[test]
     fn ctx_import_from_std() {
         let item = find(&after("impo\n", "impo"), "import from");
-        assert_eq!(item.insert_text, "import { ${1:names} } from @${2:std/core}");
+        assert_eq!(item.insert_text, "import { ${1:names} } from @${2:core/text}");
         assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+        // 占位模块必须在生成表里：抄一个不存在的路径就是在教用户写错的 import。
+        let placeholder = "core/text";
+        assert!(item.insert_text.contains(placeholder), "{}", item.insert_text);
+        assert!(
+            crate::stdlib_members::module_name(&format!("@{placeholder}")).is_some(),
+            "{placeholder} 不在内建模块表里"
+        );
     }
 
     /// test "name" { … }。
