@@ -11,6 +11,7 @@ pub mod cst;
 pub mod eval;
 pub mod fs;
 pub mod ir;
+pub mod ir_to_c;
 pub mod iter;
 pub mod json;
 pub mod llvm;

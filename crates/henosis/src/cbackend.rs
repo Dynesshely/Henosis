@@ -254,6 +254,11 @@ pub fn compile(src: &str) -> Result<String, String> {
 
 const RUNTIME: &str = include_str!("cbackend_runtime.c");
 
+/// 生成的 C 文件共用的运行时前缀（`ir_to_c` 也要用它，保证两条路径产物同形）。
+pub fn runtime_prelude() -> &'static str {
+    RUNTIME
+}
+
 /// Regex / JSON 的 C 适配层：只在程序用到它们时内嵌（其中的 helper 引用了
 /// `rt_regex_*` / `rt_json_*`，常驻会让所有程序都被迫链接 henosis-rt）。
 const NATIVE_RUNTIME: &str = include_str!("cbackend_native.c");
