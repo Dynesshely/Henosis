@@ -10,7 +10,7 @@
 //! 2. **不出现后端具体类型**（没有 hi_val / hi_ilist / i64 / double / i8*）；
 //! 3. **AST 是容错的**：`children` 可能比预期少，缺就返回 `Err`，不 `panic`、不 `unwrap`。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
     BinOp, Block, Function, Literal, Mir, Origin, Place, Span, Stmt, SymbolId, Ty, UnOp, Value,
@@ -58,6 +58,12 @@ pub struct Lowerer<'a> {
     capture_depths: Vec<usize>,
     /// comptime 块的序号：每个块一个稳定 id，供后端生成静态缓存槽。
     comptime_seq: u32,
+    /// 当前是否在 `$script` 之外的函数体里下降。
+    in_function: usize,
+    /// 这些槽在函数体里被访问过 → 需要提升成 static 全局。
+    globals_used_in_functions: HashSet<SymbolId>,
+    /// 已知的全局槽（用来判断一次访问是不是全局访问）。
+    global_slots: HashSet<SymbolId>,
     /// 宏定义表（名字 → 宏声明节点）。
     ///
     /// 宏在**生成期**才展开（`meta.rs` 被两个后端各调一次），不是 AST 层；
@@ -77,6 +83,9 @@ impl<'a> Lowerer<'a> {
             capture_depths: Vec::new(),
             macro_defs: HashMap::new(),
             comptime_seq: 0,
+            in_function: 0,
+            globals_used_in_functions: HashSet::new(),
+            global_slots: HashSet::new(),
         }
     }
 
@@ -150,6 +159,11 @@ impl<'a> Lowerer<'a> {
                 | NodeKind::Transaction => {}
                 _ => return Err(self.unsupported(item)),
             }
+        }
+        // 回填「是否被函数引用过」：这个决策在下降时统计，不在生成时再扫一遍 AST。
+        let used = std::mem::take(&mut self.globals_used_in_functions);
+        for global in &mut mir.globals {
+            global.referenced_by_function = used.contains(&global.slot);
         }
         // 顶层语句构成隐式入口：合成一个名为 `$script` 的函数，标记为 entry。
         if !script.is_empty() {
@@ -271,11 +285,13 @@ impl<'a> Lowerer<'a> {
         let keyword = self.keyword_at(node.start);
         let ty = self.type_of_node(node);
         let slot = self.declare(&name);
+        self.global_slots.insert(slot);
         Ok(crate::ir::GlobalVar {
             slot,
             name,
             ty,
             mutable: keyword == "var",
+            referenced_by_function: false,
             origin: self.origin_of(node),
         })
     }
@@ -350,6 +366,10 @@ impl<'a> Lowerer<'a> {
                 captures.push(slot);
             }
         }
+        // 在函数体里访问了全局槽 → 它必须提升成 static 全局（与旧路径同形）。
+        if self.in_function > 0 && self.global_slots.contains(&slot) {
+            self.globals_used_in_functions.insert(slot);
+        }
         Some(slot)
     }
 
@@ -364,6 +384,13 @@ impl<'a> Lowerer<'a> {
     // ---- 函数 ----
 
     fn lower_fn(&mut self, node: &Node) -> R<Function> {
+        self.in_function += 1;
+        let result = self.lower_fn_inner(node);
+        self.in_function -= 1;
+        result
+    }
+
+    fn lower_fn_inner(&mut self, node: &Node) -> R<Function> {
         let name = node
             .text
             .clone()
