@@ -177,6 +177,18 @@ pub enum Value {
         parts: Vec<InterpPart>,
         origin: Origin,
     },
+    /// 「前置语句 + 最终值」：表达式位置需要插入语句时的载体。
+    ///
+    /// 主要用于 `then` 的展开（0033 D6）：`A then B` 的值来自左侧、副作用来自右侧，
+    /// 展开后是「把 A 存进临时槽 → 跑 B → 取那个槽」，前半截是语句、后半截是值。
+    ///
+    /// 有了它，后端不需要为「表达式里的副作用」另设一套机制——
+    /// 只要按顺序先发 `prelude` 里的语句、再求值 `value` 即可。
+    Sequence {
+        prelude: Vec<Stmt>,
+        value: Box<Value>,
+        origin: Origin,
+    },
 }
 
 /// 一个已求值的接收者：避免方法调用把接收者求值两次。

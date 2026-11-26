@@ -767,6 +767,9 @@ impl<'a> Lowerer<'a> {
             NodeKind::Member => Ok(Value::Field(self.lower_place(node)?)),
             NodeKind::List => self.lower_list(node),
             NodeKind::Call => self.lower_call(node),
+            NodeKind::Then => self.lower_then(node),
+            NodeKind::Map => self.lower_map(node),
+            NodeKind::Tuple => self.lower_tuple(node),
             // `swap(a, b) by ref`：Postfix 的 text 是 "by ref"，children[0] 是那个 Call。
             // 它把**整次调用的所有实参**标成 Ref（0004 的 by ref 是调用级修饰）。
             NodeKind::Postfix => self.lower_call_by_ref(node),
@@ -914,6 +917,84 @@ impl<'a> Lowerer<'a> {
     fn lower_lambda(&mut self, node: &Node, closures: &mut Vec<crate::ir::Closure>) -> R<Value> {
         let _ = (node, closures);
         Err(self.err(node, "闭包尚未下降到 MIR（需要 Mir::closures 传递，第三批）"))
+    }
+    /// `Then`：`A then B` ≡ `{ let __t = A; B; __t }`（0028 / 0033 D6）。
+    ///
+    /// 值来自**左侧**，副作用来自**右侧**。MIR 里的形状是：先把左侧的值落进一个临时槽，
+    /// 再执行右侧（它的值被丢弃），最后读回临时槽。
+    ///
+    /// 临时槽必须进作用域，否则后端无法为它分配存储；用一个不会与用户标识符冲突的名字。
+    fn lower_then(&mut self, node: &Node) -> R<Value> {
+        let left = node
+            .children
+            .first()
+            .ok_or_else(|| self.err(node, "then 缺少左侧"))?;
+        let right = node
+            .children
+            .get(1)
+            .ok_or_else(|| self.err(node, "then 缺少右侧"))?;
+        // 按 0033 D6 展开成「把左值存进临时槽 → 跑右（丢弃其值）→ 取临时槽」。
+        // 临时槽的名字用不会与用户标识符冲突的前缀（用户标识符不能以 `$` 开头）。
+        let left_value = self.lower_value(left)?;
+        let slot = self.declare("$then");
+        let mut prelude = vec![Stmt::Decl {
+            slot,
+            name: "$then".to_string(),
+            ty: Ty::Unknown,
+            mutable: false,
+            init: Some(left_value),
+            origin: self.origin_of(left),
+        }];
+        // 右侧若是语句形态（`a then while …`），它在这里已归语句层，不会走到这儿；
+        // 表达式位置保持「求值一次并丢弃」。
+        let right_value = self.lower_value(right)?;
+        prelude.push(Stmt::Expr(right_value));
+        Ok(Value::Sequence {
+            prelude,
+            value: Box::new(Value::Load(Place::Slot(slot))),
+            origin: self.origin_of(node),
+        })
+    }
+
+    /// `{k: v, ...}`：映射字面量。
+    ///
+    /// AST 里每个条目是一个 `Binary`，text 为 `:`，children 是键与值。
+    fn lower_map(&mut self, node: &Node) -> R<Value> {
+        let mut entries = Vec::new();
+        for entry in &node.children {
+            if entry.kind == NodeKind::Binary && entry.text.as_deref() == Some(":") {
+                let key = entry
+                    .children
+                    .first()
+                    .ok_or_else(|| self.err(entry, "映射条目缺少键"))?;
+                let value = entry
+                    .children
+                    .get(1)
+                    .ok_or_else(|| self.err(entry, "映射条目缺少值"))?;
+                entries.push((self.lower_value(key)?, self.lower_value(value)?));
+                continue;
+            }
+            return Err(self.err(
+                entry,
+                format!("映射条目形态不支持：{}", entry.kind.as_str()),
+            ));
+        }
+        Ok(Value::Map {
+            entries,
+            origin: self.origin_of(node),
+        })
+    }
+
+    /// `(a, b)`：元组构造。
+    fn lower_tuple(&mut self, node: &Node) -> R<Value> {
+        let mut items = Vec::new();
+        for child in &node.children {
+            items.push(self.lower_value(child)?);
+        }
+        Ok(Value::Tuple {
+            items,
+            origin: self.origin_of(node),
+        })
     }
     /// `[a, b]` / `[ ... n ]` / `[ ... n ] filled with v` / `[ , , ]`。
     ///
@@ -1257,12 +1338,10 @@ mod tests {
 
     #[test]
     fn unimplemented_construct_is_reported_by_name() {
-        // 闭包/插值/Map 等仍在第二批之外；报错要点名是哪个构造。
-        let error = lower_source("fn f() { let m = {1: 2} }").unwrap_err();
-        assert!(
-            error.message.contains("尚未下降到 MIR") || error.message.contains("Map"),
-            "{error}"
-        );
+        // 闭包仍在下一批；报错要点名是哪个构造，且带一句「尚未下降到 MIR」。
+        let error = lower_source("fn f() { let g = x => x + 1 }").unwrap_err();
+        assert!(error.message.contains("尚未下降到 MIR"), "{error}");
+        assert!(error.message.contains("Lambda"), "{error}");
     }
 
     #[test]
@@ -1333,6 +1412,53 @@ mod tests {
     fn by_ref_argument_is_marked() {
         let mir = lower("fn f() { var a = 1\n swap(a, a) by ref }");
         let _ = mir;
+    }
+
+    #[test]
+    fn then_desugars_into_sequence_with_temporary_slot() {
+        let mir = lower("fn f() -> Integer { let a = (1 then 2)\n a }");
+        let stmt = &only_fn(&mir).body.stmts[0];
+        match stmt {
+            Stmt::Decl { init: Some(Value::Sequence { prelude, value, .. }), .. } => {
+                // 第一条是临时槽声明，第二条执行右侧。
+                assert_eq!(prelude.len(), 2, "prelude 应当有两条语句");
+                assert!(
+                    matches!(&prelude[0], Stmt::Decl { name, .. } if name == "$then"),
+                    "第一条必须是临时槽：{:?}",
+                    prelude[0]
+                );
+                // 值来自左侧：读回那个临时槽。
+                assert!(
+                    matches!(**value, Value::Load(Place::Slot(_))),
+                    "Sequence 的值必须读回临时槽"
+                );
+            }
+            other => panic!("期望 Sequence，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn map_literal_becomes_entries() {
+        let mir = lower("fn f() { let m = {1: \"a\", 2: \"b\"} }");
+        match &only_fn(&mir).body.stmts[0] {
+            Stmt::Decl { init: Some(Value::Map { entries, .. }), .. } => {
+                assert_eq!(entries.len(), 2);
+                assert_eq!(entries[0].0, Value::Literal(Literal::Int(1)));
+                assert_eq!(entries[0].1, Value::Literal(Literal::Text("a".to_string())));
+            }
+            other => panic!("期望 Map，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tuple_literal_becomes_items() {
+        let mir = lower("fn f() { let t = (1, 2) }");
+        match &only_fn(&mir).body.stmts[0] {
+            Stmt::Decl { init: Some(Value::Tuple { items, .. }), .. } => {
+                assert_eq!(items.len(), 2);
+            }
+            other => panic!("期望 Tuple，得到 {other:?}"),
+        }
     }
     #[test]
     fn float_literal_keeps_its_source_text() {
