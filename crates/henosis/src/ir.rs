@@ -177,6 +177,23 @@ pub enum Value {
         parts: Vec<InterpPart>,
         origin: Origin,
     },
+    /// `comptime { ... }`：**同一次运行内只求值一次并缓存**（0026）。
+    ///
+    /// 与 [`Value::Sequence`] 的区别正是这一点：Sequence 每次都求值，
+    /// Comptime 只在首次求值，之后复用缓存值。缓存键是 `cache_id`——
+    /// 下降阶段为每个 comptime **节点**分配一个稳定 id，两个后端据此生成静态槽。
+    ///
+    /// 若把 comptime 当普通块下降（不加这个变体），有副作用的块会被重复执行，
+    /// 那是**静默的语义错误**——所以它的存在是必要的，不是「多一层封装」。
+    Comptime {
+        /// 稳定的缓存键：同一个 comptime 节点每次下降都得到同一个 id。
+        cache_id: u32,
+        /// 块内语句（每次只在首次执行）。
+        prelude: Vec<Stmt>,
+        /// 块的尾值（首次求值后缓存）。
+        value: Box<Value>,
+        origin: Origin,
+    },
     /// 「前置语句 + 最终值」：表达式位置需要插入语句时的载体。
     ///
     /// 主要用于 `then` 的展开（0033 D6）：`A then B` 的值来自左侧、副作用来自右侧，

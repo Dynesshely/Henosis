@@ -56,6 +56,8 @@ pub struct Lowerer<'a> {
     captures: Vec<Vec<SymbolId>>,
     /// 每个 lambda 开始下降时的作用域深度，用来判断某个槽是「自己的」还是「外层的」。
     capture_depths: Vec<usize>,
+    /// comptime 块的序号：每个块一个稳定 id，供后端生成静态缓存槽。
+    comptime_seq: u32,
     /// 宏定义表（名字 → 宏声明节点）。
     ///
     /// 宏在**生成期**才展开（`meta.rs` 被两个后端各调一次），不是 AST 层；
@@ -74,6 +76,7 @@ impl<'a> Lowerer<'a> {
             captures: Vec::new(),
             capture_depths: Vec::new(),
             macro_defs: HashMap::new(),
+            comptime_seq: 0,
         }
     }
 
@@ -1043,7 +1046,10 @@ impl<'a> Lowerer<'a> {
                 // 块的最后一条语句若是 `Stmt::Expr`，它的值就是块的值（与 eval 的 exec_block 同口径）。
                 // 解析器把 `{ expr + expr }` 归成 ExprStmt，所以 tail 通常为空——
                 // 宏体、`quote` 体都走这条。
-                if block.tail.is_none() {
+                //
+                // 先 `last()` 判断再 `pop()`：`if let ... = stmts.pop()` 会先执行 pop，
+                // 不匹配时语句已被弹出丢弃。
+                if block.tail.is_none() && matches!(block.stmts.last(), Some(Stmt::Expr(_))) {
                     if let Some(Stmt::Expr(value)) = block.stmts.pop() {
                         block.tail = Some(value);
                     }
@@ -1093,13 +1099,54 @@ impl<'a> Lowerer<'a> {
                     .map_err(|message| self.err(node, message))?;
                 self.lower_value(&expanded)
             }
-            // `comptime { }`：语义是「同一次运行内只求值一次并缓存」（0026）。
-            // MIR 目前没有「一次求值 + 缓存」的载体，当普通块下降会让它每次重新求值——
-            // 那会悄悄改变语义（块内有副作用时尤其明显）。所以明确报错，等缓存机制那一批。
-            NodeKind::Macro => Err(self.err(
-                node,
-                "comptime 尚未下降到 MIR：MIR 还没有「一次求值 + 缓存」的载体（见 0026）",
-            )),
+            // `comptime { expr }`：同一次运行内只求值一次并缓存（0026）。
+            //
+            // AST 是 Macro > Block，且这个 Macro 的 text 为空（具名宏的 text 是名字）。
+            // 下降成 Value::Comptime，带上稳定的 cache_id；后端据此生成静态槽，
+            // 而不是把块当普通表达式每次重算。
+            NodeKind::Macro => {
+                if node.text.as_deref().is_some_and(|text| !text.is_empty()) {
+                    return Err(self.err(
+                        node,
+                        "具名宏声明不该出现在值位置（宏定义只登记、不下降）",
+                    ));
+                }
+                let block = node
+                    .children
+                    .iter()
+                    .find(|child| child.kind == NodeKind::Block)
+                    .ok_or_else(|| self.err(node, "comptime 缺少块"))?;
+                if let Some(what) = crate::meta::comptime_io_call(block) {
+                    return Err(self.err(node, crate::meta::comptime_io_message(&what)));
+                }
+                let mut inner = self.lower_block(block)?;
+                // 与值位置的 Block 同口径：末位是 ExprStmt 时它的值就是块的值。
+                //
+                // **不要写成 `if let Some(Stmt::Expr(v)) = stmts.pop()`**：pop 会先执行，
+                // 不匹配时那条语句已被弹出并丢弃（Rust 的 if-let 是先求值再匹配）。
+                if inner.tail.is_none() && matches!(inner.stmts.last(), Some(Stmt::Expr(_))) {
+                    if let Some(Stmt::Expr(value)) = inner.stmts.pop() {
+                        inner.tail = Some(value);
+                    }
+                }
+                // `comptime { runs = runs + 1 }` 的末位是**赋值语句**：它的值是右值
+                // （与解释器的 eval_assign 返回 Flow::Value 同口径），所以取右值当块的值。
+                if inner.tail.is_none() {
+                    if let Some(Stmt::Assign { value, .. }) = inner.stmts.last() {
+                        inner.tail = Some(value.clone());
+                    }
+                }
+                let Some(value) = inner.tail else {
+                    return Err(self.err(node, "comptime 块没有值（末位不是表达式）"));
+                };
+                self.comptime_seq += 1;
+                Ok(Value::Comptime {
+                    cache_id: self.comptime_seq,
+                    prelude: inner.stmts,
+                    value: Box::new(value),
+                    origin: self.origin_of(node),
+                })
+            }
             NodeKind::IfExpr => self.lower_if_expr(node),
             NodeKind::SwitchExpr => self.lower_switch_expr(node),
             // `swap(a, b) by ref`：Postfix 的 text 是 "by ref"，children[0] 是那个 Call。
@@ -2096,6 +2143,26 @@ mod tests {
         let index = mir.entry.unwrap();
         assert_eq!(mir.functions[index].name, "$script");
         assert_eq!(mir.functions[index].body.stmts.len(), 1);
+    }
+
+
+    #[test]
+    fn comptime_block_value_is_not_lost_by_pop() {
+        // 回归：`if let Some(Stmt::Expr(v)) = stmts.pop()` 会先 pop 再匹配，
+        // 不匹配时那条语句就被丢弃——comptime 块的末位语句曾因此消失，尾值取不到。
+        let mir = lower("var runs = 0\nlet v = comptime { runs = runs + 1 }");
+        let stmts = &only_fn(&mir).body.stmts;
+        let last = stmts.last().expect("应当有顶层赋值");
+        let _ = last;
+        // 顶层是 $script：它的 body 里应当有 runs 的赋值与 v 的赋值。
+        let script = mir
+            .entry
+            .map(|index| &mir.functions[index])
+            .expect("顶层语句应当产生 $script");
+        let has_comptime = script.body.stmts.iter().any(|stmt| {
+            matches!(stmt, Stmt::Assign { value: Value::Comptime { .. }, .. })
+        });
+        assert!(has_comptime, "comptime 表达式应当作为赋值右值保留：{:?}", script.body.stmts);
     }
     #[test]
     fn float_literal_keeps_its_source_text() {

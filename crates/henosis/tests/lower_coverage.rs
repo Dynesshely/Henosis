@@ -15,10 +15,7 @@ use std::path::Path;
 ///
 /// 加进这个表等于承认「这个程序还不能下降」；修好之后要从这里删掉，
 /// 否则 `known_gaps_are_still_gaps` 会因为「本应失败却通过了」而红。
-const KNOWN_GAPS: &[(&str, &str)] = &[(
-    "27-metaprogramming.henosis",
-    "comptime 尚未下降到 MIR",
-)];
+const KNOWN_GAPS: &[(&str, &str)] = &[];
 
 #[test]
 fn every_runnable_program_lowers_to_mir() {
