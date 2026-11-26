@@ -103,8 +103,10 @@ fn walk_resolve(
     resolution: &mut Resolution,
     next_scope: &mut usize,
 ) {
-    // for 的绑定模式里的名字是声明，不是引用
-    if node.kind == NodeKind::Pattern && parent == Some(NodeKind::ForClause) {
+    // for / 解构声明里的模式名字是声明，不是引用
+    if node.kind == NodeKind::Pattern
+        && matches!(parent, Some(NodeKind::ForClause) | Some(NodeKind::Decl))
+    {
         return;
     }
     if node.kind == NodeKind::Name {
@@ -223,6 +225,29 @@ fn walk(
                 table.duplicates.push(symbol.clone());
             }
             table.symbols.push(symbol);
+        }
+    }
+
+    // 元组解构声明的每个名字都是**绑定**（见 0004「元组」）：
+    // Decl.text 是 None，名字在 Pattern → Tuple → Name 里，逐层收全。
+    if node.kind == NodeKind::Decl && node.text.is_none() {
+        if let Some(pattern) = node.children.iter().find(|c| c.kind == NodeKind::Pattern) {
+            let mut names = Vec::new();
+            crate::check::pattern_names(pattern, &mut names);
+            for (name, start) in names {
+                table.symbols.push(Symbol {
+                    name,
+                    kind: "binding",
+                    scope,
+                    start,
+                    type_name: None,
+                    signature: None,
+                    type_display: None,
+                    params: Vec::new(),
+                    ret: None,
+                    fields: Vec::new(),
+                });
+            }
         }
     }
 
@@ -385,6 +410,46 @@ mod tests {
         assert_ne!(record.scope, field.scope);
         assert_eq!(record.kind, "record");
         assert_eq!(field.kind, "field");
+    }
+
+    /// 解构声明的每个名字都是独立绑定，且都在当前作用域（见 0004「元组」）。
+    #[test]
+    fn destructured_names_are_bindings_in_the_current_scope() {
+        let table = collect(&parse("var (a, b) = (1, 2)\nprint(a)\n").root);
+        let bindings: Vec<&Symbol> = table
+            .symbols
+            .iter()
+            .filter(|s| s.kind == "binding")
+            .collect();
+        assert_eq!(bindings.len(), 2, "{:?}", table.symbols);
+        assert_eq!(bindings[0].name, "a");
+        assert_eq!(bindings[1].name, "b");
+        assert_eq!(bindings[0].scope, 0);
+        // 嵌套解构的每一层名字都收进来了
+        let table = collect(&parse("var (a, (b, c)) = (1, (2, 3))\n").root);
+        let names: Vec<&str> = table
+            .symbols
+            .iter()
+            .filter(|s| s.kind == "binding")
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["a", "b", "c"], "{:?}", table.symbols);
+    }
+
+    /// 引用要解析到解构声明处的绑定（不是 unresolved）。
+    #[test]
+    fn destructured_names_resolve_at_use_site() {
+        let root = parse("var (a, b) = (1, 2)\nprint(a + b)\n").root;
+        let table = collect(&root);
+        let resolution = resolve(&root, &table);
+        for name in ["a", "b"] {
+            assert!(
+                resolution.resolved.iter().any(|r| r.name == name),
+                "{name} 没有解析到: {:?}",
+                resolution.unresolved
+            );
+        }
+        assert!(!resolution.unresolved.iter().any(|u| u.name == "a" || u.name == "b"));
     }
 
     #[test]

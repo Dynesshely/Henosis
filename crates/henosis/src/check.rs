@@ -205,6 +205,8 @@ pub fn check(root: &Node, table: &SymbolTable) -> Vec<CheckError> {
     errors.extend(typing_check(root));
     // 分区循环的编译期规则（0031 D7.1 / D7.2）：与语义收口一起落地
     check_partitions(root, &mut errors);
+    // 元组解构的编译期规则（0004「元组」）：个数不匹配必须在编译期报，不是运行期
+    errors.extend(tuple_errors(root));
     errors
 }
 
@@ -641,6 +643,43 @@ mod tests {
         let root = parse(src).root;
         let table = collect(&root);
         check(&root, &table)
+    }
+
+    // ---- 元组解构（0004「元组」）----
+
+    /// 个数不匹配必须在**编译期**报，文案指出期望几个、给了几个。
+    #[test]
+    fn tuple_destructuring_count_mismatch_is_a_check_error() {
+        let errors = errors_of("var (a, b) = (1, 2, 3)\nprint(a)\nprint(b)\n");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0]
+                .message
+                .contains("元组解构的元素个数不匹配：模式期望 2 个，右值给出 3 个"),
+            "{errors:?}"
+        );
+        let errors = errors_of("let (a, b, c) = (1, 2)\n");
+        assert!(errors[0].message.contains("模式期望 3 个，右值给出 2 个"), "{errors:?}");
+    }
+
+    /// 嵌套解构逐层比对：内层个数不匹配同样报出来。
+    #[test]
+    fn nested_tuple_destructuring_is_checked_level_by_level() {
+        let errors = errors_of("var (a, (b, c)) = (1, (2, 3))\nprint(a)\nprint(b)\nprint(c)\n");
+        assert!(errors.is_empty(), "{errors:?}");
+        let errors = errors_of("var (a, (b, c)) = (1, (2, 3, 4))\n");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].message.contains("元素个数不匹配"), "{errors:?}");
+    }
+
+    /// 右值不是元组字面量时长度只有运行期知道：静态侧**不猜**，交给解释器兜底。
+    #[test]
+    fn destructuring_from_a_call_is_not_guessed_statically() {
+        let errors = errors_of("fn pair() {\n    (1, 2)\n}\nvar (a, b) = pair()\nprint(a)\n");
+        assert!(
+            !errors.iter().any(|e| e.message.contains("元素个数不匹配")),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -2129,6 +2168,113 @@ fn literal_int(node: &Node) -> Option<i128> {
 pub fn partition_errors(root: &Node) -> Vec<CheckError> {
     let mut errors = Vec::new();
     check_partitions(root, &mut errors);
+    errors
+}
+
+// ---------------------------------------------------------------------------
+// 元组解构的编译期规则 —— 0004「元组」
+//
+// 只报**静态能确定**的错：右值是元组字面量时逐元素比对个数（可递归进嵌套元组）。
+// 右值是函数调用 / 变量时长度只有运行期才知道，留给解释器的运行期兜底
+// （同一条文案），这里绝不猜。
+// ---------------------------------------------------------------------------
+
+/// 解构模式里绑定的名字（含嵌套元组内的名字）；供符号表 / 补全 / hover 复用。
+pub fn pattern_names(node: &Node, out: &mut Vec<(String, usize)>) {
+    match node.kind {
+        NodeKind::Name => {
+            if let Some(name) = &node.text {
+                out.push((name.clone(), node.start));
+            }
+        }
+        NodeKind::Tuple | NodeKind::Pattern => {
+            for child in &node.children {
+                pattern_names(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 元组解构的编译期检查（供 run / build / lint 复用）。
+///
+/// 覆盖三件事：
+/// 1. 右值是元组字面量时，个数必须与模式逐层一致（含嵌套）；
+/// 2. 模式里只能有名字 / `_` / 嵌套元组，其余（字面量、构造器）明确报错；
+/// 3. 元组解构的显式类型标注第一步不支持——解析器已经报了，这里不重复。
+pub fn tuple_errors(root: &Node) -> Vec<CheckError> {
+    let mut errors = Vec::new();
+
+    /// 按模式比对一个元组字面量节点；不匹配就报错（文案与解释器运行期一致）。
+    fn compare(pattern: &Node, value: &Node, errors: &mut Vec<CheckError>) {
+        let pattern = match pattern.kind {
+            NodeKind::Pattern => match pattern.children.first() {
+                Some(inner) => inner,
+                None => return,
+            },
+            _ => pattern,
+        };
+        if pattern.kind == NodeKind::Wildcard {
+            return;
+        }
+        if pattern.kind != NodeKind::Tuple {
+            if !matches!(pattern.kind, NodeKind::Name) {
+                errors.push(CheckError {
+                    start: pattern.start,
+                    message: format!(
+                        "元组解构模式只支持名字、_ 与嵌套元组，这里是 {}（见 0004「元组」）",
+                        pattern.kind.as_str()
+                    ),
+                });
+            }
+            return;
+        }
+        if value.kind != NodeKind::Tuple {
+            // 右值不是元组字面量：形状只有运行期知道，交给解释器兜底
+            return;
+        }
+        if pattern.children.len() != value.children.len() {
+            errors.push(CheckError {
+                start: pattern.start,
+                message: format!(
+                    "元组解构的元素个数不匹配：模式期望 {} 个，右值给出 {} 个（见 0004「元组」）",
+                    pattern.children.len(),
+                    value.children.len()
+                ),
+            });
+            return;
+        }
+        for (sub_pattern, sub_value) in pattern.children.iter().zip(&value.children) {
+            compare(sub_pattern, sub_value, errors);
+        }
+    }
+
+    fn walk(node: &Node, errors: &mut Vec<CheckError>) {
+        if node.kind == NodeKind::Decl && node.text.is_none() {
+            let pattern = node.children.iter().find(|c| c.kind == NodeKind::Pattern);
+            let value = node.children.iter().rev().find(|c| {
+                !matches!(
+                    c.kind,
+                    NodeKind::Pattern
+                        | NodeKind::Type
+                        | NodeKind::TypeNullable
+                        | NodeKind::DecoratedType
+                )
+            });
+            match (pattern, value) {
+                (Some(pattern), Some(value)) => compare(pattern, value, errors),
+                (Some(pattern), None) => errors.push(CheckError {
+                    start: pattern.start,
+                    message: "元组解构缺少初值：右边必须是元组（见 0004「元组」）".to_string(),
+                }),
+                _ => {}
+            }
+        }
+        for child in &node.children {
+            walk(child, errors);
+        }
+    }
+    walk(root, &mut errors);
     errors
 }
 

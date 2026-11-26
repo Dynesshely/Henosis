@@ -179,19 +179,26 @@ pub fn rewrite_macro_body(
 pub fn declared_names(node: &Node, out: &mut Vec<String>) {
     match node.kind {
         NodeKind::Decl => {
+            // 解构声明 `var (a, b) = …` 的名字在 Pattern 里（Decl.text 为 None）：
+            // 宏展开的卫生性改名必须把它们也算进来，否则宏体里的解构会与实参撞名。
+            if node.text.is_none() {
+                for child in &node.children {
+                    if child.kind == NodeKind::Pattern {
+                        let mut names = Vec::new();
+                        crate::check::pattern_names(child, &mut names);
+                        out.extend(names.into_iter().map(|(name, _)| name));
+                    }
+                }
+                return;
+            }
             if let Some(name) = &node.text {
                 out.push(name.clone());
             }
         }
         NodeKind::Pattern => {
-            for child in &node.children {
-                if let Some(name) = &child.text {
-                    out.push(name.clone());
-                }
-            }
-            if let Some(name) = &node.text {
-                out.push(name.clone());
-            }
+            let mut names = Vec::new();
+            crate::check::pattern_names(node, &mut names);
+            out.extend(names.into_iter().map(|(name, _)| name));
             return;
         }
         _ => {}

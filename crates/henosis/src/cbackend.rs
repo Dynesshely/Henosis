@@ -174,6 +174,13 @@ pub fn compile(src: &str) -> Result<String, String> {
         let line = src[..byte.min(src.len())].matches('\n').count() + 1;
         return Err(format!("第 {line} 行：{}", error.message));
     }
+    // 元组解构的编译期规则（0004「元组」）：元组本身在两后端都没有实现，
+    // 但「个数不匹配」是更靠前的错误，先报它，用户才能一次改到位。
+    if let Some(error) = crate::check::tuple_errors(&parsed.root).first() {
+        let byte = parsed.tokens.get(error.start).map(|t| t.start).unwrap_or(0);
+        let line = src[..byte.min(src.len())].matches('\n').count() + 1;
+        return Err(format!("第 {line} 行：{}", error.message));
+    }
     let mut backend = Backend {
         src,
         tokens: &parsed.tokens,
@@ -2440,6 +2447,14 @@ impl<'a> Backend<'a> {
     ///   - 文件作用域声明 "static T name;"（进 global_decls，排在函数定义之前）
     ///   - 入口函数里的赋值 "name = 值;"（留在 int main(void) 里，保持源序）
     fn emit_decl(&mut self, node: &Node) -> Result<(), String> {
+        // 解构声明 `var (a, b) = …`：元组只在解释器实现（第一阶段），明确报错。
+        if node.text.is_none() {
+            return Err({
+                "元组解构（var (a, b) = …）目前只在解释器实现，C 后端尚未支持（见 \
+                 docs/decisions/0004-syntax-baseline.md 「元组」）。请用 henosis run 运行"
+                    .to_string()
+            });
+        }
         let name = node.text.clone().unwrap_or_default();
         if !self.at_global_scope || !self.exported.contains(&name) {
             return self.emit_decl_inner(node);
@@ -4848,6 +4863,13 @@ impl<'a> Backend<'a> {
                 self.arrays.push((name.clone(), items.clone()));
                 Ok(format!("(hi_ilist){{ {}, {name} }}", items.len()))
             }
+            // 元组只在解释器实现（第一阶段）：给明确报错并指向文档，不静默降级成
+            // List（那会改变长度语义），也不让用户以为「编译过了但跑出来不对」。
+            NodeKind::Tuple => Err({
+                "元组目前只在解释器实现，C 后端尚未支持（见 docs/decisions/0004-syntax-baseline.md \
+                 「元组」）。请用 henosis run 运行，或把元组改写成同类型的 List"
+                    .to_string()
+            }),
             other => Err(format!("C 后端暂不支持表达式 {}", other.as_str())),
         }
     }
@@ -8075,6 +8097,24 @@ print(back)
         .unwrap();
         assert!(code.contains("hi_val *hi_t"), "{code}");
         assert!(code.contains("hi_map_from_entries_ptr("), "{code}");
+    }
+
+    /// 元组只在解释器实现：两个后端都必须**明确报错并指向文档**，
+    /// 不能静默降级成 List（长度语义会变），也不能报「暂不支持表达式 Tuple」了事。
+    #[test]
+    fn tuple_is_refused_with_a_pointer_to_the_interpreter() {
+        let error = compile("let t = (1, 2)\nprint(t)\n").unwrap_err();
+        assert!(
+            error.contains("元组目前只在解释器实现，C 后端尚未支持"),
+            "{error}"
+        );
+        assert!(error.contains("0004-syntax-baseline.md"), "{error}");
+        // 解构声明同样明确拒绝
+        let error = compile("var (a, b) = (1, 2)\nprint(a)\n").unwrap_err();
+        assert!(error.contains("元组解构（var (a, b) = …）"), "{error}");
+        // 个数不匹配更靠前：先报编译期错误，用户才能一次改到位
+        let error = compile("var (a, b) = (1, 2, 3)\n").unwrap_err();
+        assert!(error.contains("元素个数不匹配"), "{error}");
     }
 
     #[test]

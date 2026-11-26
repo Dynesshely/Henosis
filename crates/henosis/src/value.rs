@@ -34,6 +34,11 @@ pub enum Value {
     Json(Rc<crate::json::Json>),
     /// JSON 错误：ParseError / ShapeError 的统一载体（`e.message()` / `e.path` / `e.position`）
     JsonError(Rc<crate::json::JsonErrorInfo>),
+    /// 元组：固定长度、**不可变**、可异构。与 List 的区别：
+    /// 元组按位置有意义（`t[0]` 是第一个），长度在类型里；List 按元素同类型有意义。
+    /// 因此元组没有可写句柄（不像 List 是 `Rc<RefCell<Vec<_>>>`），
+    /// `t[0] = 9` 必须是明确错误（见 docs/decisions/0004-syntax-baseline.md「元组」）。
+    Tuple(Vec<Value>),
 }
 
 impl Value {
@@ -85,6 +90,7 @@ impl Value {
             },
             Value::Ok(inner) => Value::Ok(Box::new(inner.deep_clone())),
             Value::Err(inner) => Value::Err(Box::new(inner.deep_clone())),
+            Value::Tuple(items) => Value::Tuple(items.iter().map(|v| v.deep_clone()).collect()),
             other => other.clone(),
         }
     }
@@ -168,6 +174,17 @@ impl fmt::Display for Value {
             Value::Cell(inner) => write!(f, "<cell {}>", inner.borrow()),
             Value::Json(tree) => write!(f, "{}", crate::json::display(tree)),
             Value::JsonError(info) => write!(f, "{}", info.message),
+            // 元组打印成 `(1, 2)`：与 List 的 `[1, 2]` 区分开（见 0004「元组」）
+            Value::Tuple(items) => {
+                write!(f, "(")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                write!(f, ")")
+            }
         }
     }
 }
@@ -181,5 +198,27 @@ mod size_tests {
         println!("size_of::<Value>() = {}", std::mem::size_of::<Value>());
         println!("size_of::<BindingLike>() = {}", std::mem::size_of::<(String, Value)>());
         assert!(std::mem::size_of::<Value>() <= 64);
+    }
+
+    /// 元组变体是 `Vec<Value>`（三个机器字）。Value 现在是 48 字节槽
+    /// （`hi_val` 的 i64/f64/pointer 三元组的宿主侧镜像），加变体不能把它撑大——
+    /// 撑大就会连带改 `hi_val` 的布局与所有按值传递的点。
+    #[test]
+    fn value_size_unchanged_by_tuple() {
+        assert_eq!(std::mem::size_of::<Value>(), 48);
+        assert_eq!(std::mem::size_of::<Option<Value>>(), 48);
+    }
+
+    /// 元组手写的构造 + 打印：`(1, 2)` 而不是 `[1, 2]`，嵌套也逐层带括号。
+    #[test]
+    fn tuple_displays_with_parentheses() {
+        let tuple = Value::Tuple(vec![Value::Int(1), Value::Int(2)]);
+        assert_eq!(tuple.to_string(), "(1, 2)");
+        let nested = Value::Tuple(vec![
+            Value::Tuple(vec![Value::Int(1), Value::Int(2)]),
+            Value::Int(3),
+        ]);
+        assert_eq!(nested.to_string(), "((1, 2), 3)");
+        assert_eq!(Value::Tuple(Vec::new()).to_string(), "()");
     }
 }

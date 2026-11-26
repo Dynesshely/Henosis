@@ -1501,6 +1501,51 @@ mod tests {
         }));
     }
 
+    /// 元组解构声明的每个名字都要进补全候选（见 0004「元组」）。
+    #[test]
+    fn completion_lists_destructured_bindings() {
+        let text = "var (alpha, beta) = (1, 2)\nprint(al)\n";
+        let items = completion_items(text, 1, 8);
+        let labels: Vec<String> = items
+            .iter()
+            .filter_map(|i| i.get("label").and_then(|l| l.as_str()).map(|l| l.to_string()))
+            .collect();
+        assert_eq!(labels, vec!["alpha".to_string()], "{items:?}");
+
+        // 嵌套解构的每一层名字都能补全
+        let text = "var (a, (bb, cc)) = (1, (2, 3))\nprint(c)\n";
+        let items = completion_items(text, 1, 7);
+        let labels: Vec<String> = items
+            .iter()
+            .filter_map(|i| i.get("label").and_then(|l| l.as_str()).map(|l| l.to_string()))
+            .collect();
+        assert_eq!(labels, vec!["cc".to_string()], "{items:?}");
+    }
+
+    /// 解构声明的名字要能被 hover 找到，并且认得出可变性。
+    #[test]
+    fn hover_finds_destructured_bindings() {
+        let text = "var (alpha, beta) = (1, 2)\nprint(alpha)\n";
+        let mut state = ServerState::default();
+        state
+            .docs
+            .insert("file:///t.henosis".to_string(), text.to_string());
+        let at = text.rfind("alpha").unwrap() + 1;
+        let params = json::parse(&format!(
+            r#"{{"textDocument":{{"uri":"file:///t.henosis"}},"position":{{"line":1,"character":{}}}}}"#,
+            at - text.find('\n').unwrap() - 1
+        ))
+        .unwrap();
+        let out = handle("textDocument/hover", &params, &mut state, Some(&Json::Num(1.0)));
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].contains("binding alpha"), "{}", out[0]);
+        // go-to-definition 指到**声明处**的 alpha（第 0 行），不是 beta
+        let parsed = parse(text);
+        let table = collect(&parsed.root);
+        let hit = find_symbol(&parsed, &table, text, "alpha", at).unwrap();
+        assert_eq!(&text[hit.decl..hit.decl + 5], "alpha");
+    }
+
     #[test]
     fn diagnostics_are_reported_for_open_document() {
         let mut state = ServerState::default();

@@ -180,6 +180,26 @@ fn collect_decls(root: &Node, ast: &[crate::lexer::Token], src: &str) -> Decls {
                     );
                 }
             }
+            // 元组解构声明的每个名字都是**变量声明**（见 0004「元组」）：
+            // 高亮要给 declaration/definition，否则它们在编辑器里与普通引用同色，
+            // hover / go-to-definition 也认不出这是声明处。
+            NodeKind::Decl if node.text.is_none() => {
+                let keyword = ast
+                    .get(node.start)
+                    .map(|token| token.text(src))
+                    .unwrap_or_default();
+                let mut mods = vec!["declaration", "definition"];
+                if keyword != "var" {
+                    mods.push("readonly");
+                }
+                if let Some(pattern) = node.children.iter().find(|c| c.kind == NodeKind::Pattern) {
+                    let mut names = Vec::new();
+                    crate::check::pattern_names(pattern, &mut names);
+                    for (_, start) in names {
+                        decls.named.insert(byte(start), ("variable", mods.clone()));
+                    }
+                }
+            }
             NodeKind::Field => {
                 if node.text.is_some() {
                     decls.named.insert(
@@ -755,6 +775,30 @@ mod tests {
         let kinds: Vec<&str> = tokens.iter().map(|t| t.ty.as_str()).collect();
         assert!(kinds.contains(&"function"), "{kinds:?}");
         assert!(kinds.contains(&"struct"), "{kinds:?}");
+    }
+
+    /// 元组解构声明的每个名字都是 variable + declaration（见 0004「元组」）：
+    /// 少了它，编辑器里解构出来的名字与普通引用同色，也认不出这是声明处。
+    #[test]
+    fn destructured_names_are_variable_declarations() {
+        let src = "var (alpha, beta) = (1, 2)\nprint(alpha)\nprint(beta)\n";
+        let tokens = assert_well_formed(src);
+        let declared: Vec<&Tok> = tokens
+            .iter()
+            .filter(|t| t.ty == "variable" && t.has("declaration") && t.has("definition"))
+            .collect();
+        assert_eq!(declared.len(), 2, "{tokens:?}");
+        assert_eq!(declared[0].start, 5, "alpha 在 var ( 之后");
+        // var 是可变的：不带 readonly；let 解构则带
+        assert!(!declared[0].has("readonly"), "{:?}", declared[0]);
+        let let_src = "let (alpha, beta) = (1, 2)\nprint(alpha)\n";
+        let tokens = assert_well_formed(let_src);
+        let declared: Vec<&Tok> = tokens
+            .iter()
+            .filter(|t| t.ty == "variable" && t.has("declaration"))
+            .collect();
+        assert_eq!(declared.len(), 2, "{tokens:?}");
+        assert!(declared[0].has("readonly"), "{:?}", declared[0]);
     }
 
     #[test]
