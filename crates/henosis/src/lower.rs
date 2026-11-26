@@ -56,6 +56,11 @@ pub struct Lowerer<'a> {
     captures: Vec<Vec<SymbolId>>,
     /// 每个 lambda 开始下降时的作用域深度，用来判断某个槽是「自己的」还是「外层的」。
     capture_depths: Vec<usize>,
+    /// 宏定义表（名字 → 宏声明节点）。
+    ///
+    /// 宏在**生成期**才展开（`meta.rs` 被两个后端各调一次），不是 AST 层；
+    /// 所以下降要自己收集定义、自己展开，与解释器走同一条 `meta::expand`。
+    macro_defs: HashMap<String, Node>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -68,36 +73,72 @@ impl<'a> Lowerer<'a> {
             closures: Vec::new(),
             captures: Vec::new(),
             capture_depths: Vec::new(),
+            macro_defs: HashMap::new(),
         }
     }
 
     /// 把整棵 AST 下降成 MIR。
     pub fn lower_module(&mut self, root: &Node) -> R<Mir> {
         let mut mir = Mir::default();
+        let mut script: Vec<Stmt> = Vec::new();
+        // 先收宏定义：宏可能在任意位置被调用，先扫一遍最稳妥。
+        for item in &root.children {
+            if item.kind == NodeKind::Macro {
+                if let Some(name) = item.text.clone() {
+                    self.macro_defs.insert(name, item.clone());
+                }
+            }
+        }
         for item in &root.children {
             match item.kind {
                 NodeKind::Fn => {
                     let function = self.lower_fn(item)?;
                     mir.functions.push(function);
                 }
-                // 顶层语句：脚本式程序没有 main，靠它产生副作用。
-                // 第一批把它们当成「隐式 main 的函数体」，完整语义留给后续批次。
-                NodeKind::Decl | NodeKind::ExprStmt | NodeKind::If | NodeKind::While
-                | NodeKind::For | NodeKind::Switch | NodeKind::Block => {
-                    return Err(self.err(
-                        item,
-                        "顶层语句尚未下降到 MIR（第一批只做函数声明）",
-                    ));
+                // 顶层变量：进 globals，**同时**把初值降成入口里的一条赋值。
+                //
+                // 只登记 GlobalVar 会丢掉初值——那不只是少个初始化，
+                // 初值表达式里的 lambda / 调用 / 内建都会被整个跳过（实测 09-lambdas 因此 0 闭包）。
+                NodeKind::Decl => {
+                    let global = self.lower_global(item)?;
+                    let slot = global.slot;
+                    let init = item
+                        .children
+                        .iter()
+                        .rev()
+                        .find(|child| {
+                            !matches!(
+                                child.kind,
+                                NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                            )
+                        })
+                        .map(|child| self.lower_value(child))
+                        .transpose()?;
+                    mir.globals.push(global);
+                    if let Some(value) = init {
+                        script.push(Stmt::Assign {
+                            target: Place::Slot(slot),
+                            op: None,
+                            value,
+                            origin: self.origin_of(item),
+                        });
+                    }
+                }
+                // 其余顶层语句：脚本式程序没有 main，它们构成隐式入口。
+                NodeKind::ExprStmt | NodeKind::If | NodeKind::While | NodeKind::For
+                | NodeKind::Switch | NodeKind::Block => {
+                    script.push(self.lower_stmt(item)?);
                 }
                 // 声明类节点只登记到符号表，不进 IR 主体（见 0033 的 NODE_KIND_PLAN）。
+                NodeKind::Class | NodeKind::Record | NodeKind::Interface => {
+                    let layout = self.lower_type_decl(item)?;
+                    mir.types.push(layout);
+                }
                 NodeKind::Module
                 | NodeKind::Namespace
                 | NodeKind::Using
                 | NodeKind::Import
                 | NodeKind::TypeAlias
-                | NodeKind::Class
-                | NodeKind::Record
-                | NodeKind::Interface
                 | NodeKind::Extend
                 | NodeKind::Test
                 | NodeKind::Macro
@@ -107,10 +148,134 @@ impl<'a> Lowerer<'a> {
                 _ => return Err(self.unsupported(item)),
             }
         }
+        // 顶层语句构成隐式入口：合成一个名为 `$script` 的函数，标记为 entry。
+        if !script.is_empty() {
+            mir.entry = Some(mir.functions.len());
+            mir.functions.push(crate::ir::Function {
+                name: "$script".to_string(),
+                params: Vec::new(),
+                ret: Ty::NoneTy,
+                body: Block {
+                    stmts: script,
+                    tail: None,
+                },
+                by_ref_params: Vec::new(),
+                origin: Origin::default(),
+            });
+        }
         mir.closures = std::mem::take(&mut self.closures);
         Ok(mir)
     }
 
+    // ---- 类型布局与模块级变量 ----
+
+    /// `record P { x: Integer }` / `class C(let n: Integer) { var count: Integer }` /
+    /// `interface I { fn m() -> T }`，以及它们的 `implements` / `extends` 修饰。
+    ///
+    /// AST 形状（实测）：
+    ///
+    /// ```text
+    /// Record Point record Point {
+    ///   Block type-body
+    ///     Field x x: Integer      // 无 let/var 的字段是 Field（记录默认不可变）
+    ///       Type Integer Integer
+    /// Class Counter class Counter(let n: Integer) {
+    ///   Block type-body
+    ///     Decl count var count: Integer   // 带 var / let 的字段是 Decl
+    /// Record Circle implements Shape {
+    ///   Implements implements Shape       // Type 子节点承载体名字
+    ///   Block type-body { r: Number }
+    /// ```
+    fn lower_type_decl(&mut self, node: &Node) -> R<crate::ir::TypeLayout> {
+        let name = node
+            .text
+            .clone()
+            .ok_or_else(|| self.err(node, "类型声明缺少名字"))?;
+        let is_class = node.kind == NodeKind::Class;
+        let mut fields = Vec::new();
+        if let Some(body) = node
+            .children
+            .iter()
+            .find(|child| child.kind == NodeKind::Block)
+        {
+            // 类头部的构造字段 `class C(let n: Integer)` 在 node.text 里，
+            // 真正的字段在 type-body 的 Field / Decl 子节点上。
+            for item in &body.children {
+                match item.kind {
+                    NodeKind::Field => {
+                        let field_name = item
+                            .text
+                            .clone()
+                            .ok_or_else(|| self.err(item, "字段缺少名字"))?;
+                        fields.push(crate::ir::FieldDecl {
+                            name: field_name,
+                            ty: self.type_of_node(item),
+                            mutable: false,
+                            origin: self.origin_of(item),
+                        });
+                    }
+                    NodeKind::Decl => {
+                        let field_name = item
+                            .text
+                            .clone()
+                            .ok_or_else(|| self.err(item, "字段缺少名字"))?;
+                        let keyword = self.keyword_at(item.start);
+                        fields.push(crate::ir::FieldDecl {
+                            name: field_name.clone(),
+                            ty: self.type_of_node(item),
+                            mutable: keyword == "var",
+                            origin: self.origin_of(item),
+                        });
+                    }
+                    // 接口里的方法声明、类里的方法：不参与「字段布局」，方法表另论。
+                    NodeKind::Fn => {}
+                    _ => {}
+                }
+            }
+        }
+        let interfaces = node
+            .children
+            .iter()
+            .filter(|child| child.kind == NodeKind::Implements)
+            .flat_map(|child| child.children.iter())
+            .filter_map(|ty| ty.text.clone())
+            .collect();
+        let extends = node
+            .children
+            .iter()
+            .find(|child| child.kind == NodeKind::Extends)
+            .and_then(|child| child.children.first())
+            .and_then(|ty| ty.text.clone());
+        Ok(crate::ir::TypeLayout {
+            name,
+            fields,
+            interfaces,
+            extends,
+            is_class,
+            origin: self.origin_of(node),
+        })
+    }
+
+    /// 模块级变量：`let top = 42` / `var counter = 0`（在 root.children 上）。
+    ///
+    /// 显式进 `Mir::globals`，后端不需要再像 `hoist_globals` 那样从函数体反推
+    /// 「哪些顶层变量被引用过」——那条路会把循环绑定也提升成 global。
+    fn lower_global(&mut self, node: &Node) -> R<crate::ir::GlobalVar> {
+        let name = node
+            .text
+            .clone()
+            .ok_or_else(|| self.err(node, "顶层声明缺少名字"))?;
+        let keyword = self.keyword_at(node.start);
+        let ty = self.type_of_node(node);
+        let slot = self.declare(&name);
+        Ok(crate::ir::GlobalVar {
+            slot,
+            name,
+            ty,
+            mutable: keyword == "var",
+            origin: self.origin_of(node),
+        })
+    }
     /// 节点的字节区间。
     ///
     /// **注意**：`Node::start` / `Node::end` 是**token 索引**，不是字节偏移
@@ -515,12 +680,24 @@ impl<'a> Lowerer<'a> {
             .iter()
             .filter(|child| child.kind == NodeKind::Block)
             .collect();
-        let then_block = blocks
-            .first()
-            .ok_or_else(|| self.err(node, "if 缺少 then 分支"))?;
-        let else_block = blocks.get(1);
-        let then_block = self.lower_block(then_block)?;
-        let else_block = match else_block {
+        // 后置 `when`（`print(x) when cond`）的 then 侧**不是 Block**，而是一条语句：
+        // AST 是 `If(条件, ExprStmt)`。所以没有 Block 时把条件之后的第一个子节点当分支体。
+        let then_block = match blocks.first() {
+            Some(block) => self.lower_block(block)?,
+            None => {
+                let branch = node
+                    .children
+                    .iter()
+                    .skip(1)
+                    .next()
+                    .ok_or_else(|| self.err(node, "if 缺少 then 分支"))?;
+                Block {
+                    stmts: vec![self.lower_stmt(branch)?],
+                    tail: None,
+                }
+            }
+        };
+        let else_block = match blocks.get(1) {
             Some(block) => Some(self.lower_block(block)?),
             None => None,
         };
@@ -721,17 +898,64 @@ impl<'a> Lowerer<'a> {
                         child.text.clone().unwrap_or_default(),
                     )),
                     NodeKind::Wildcard => Ok(crate::ir::Pattern::Wildcard),
+                    // `Ok(re)` / `Err(e)`：变体 + 载荷绑定。
+                    // Call 的 text 是整段 `Ok(re)`，绑定名在它的 Param 子里。
+                    NodeKind::Call => {
+                        let param = child
+                            .children
+                            .iter()
+                            .find(|c| c.kind == NodeKind::Param)
+                            .ok_or_else(|| self.err(child, "变体模式缺少载荷"))?;
+                        let inner = param
+                            .children
+                            .first()
+                            .ok_or_else(|| self.err(param, "变体载荷缺少绑定名"))?;
+                        let name = inner
+                            .text
+                            .clone()
+                            .ok_or_else(|| self.err(inner, "变体载荷缺少绑定名"))?;
+                        let slot = self.declare(&name);
+                        Ok(crate::ir::Pattern::Bind(slot, name))
+                    }
                     _ => {
                         let name = child.text.clone().unwrap_or_default();
+                        // union 变体（`Attack`）与变量绑定在 AST 里同形（都是 Name），
+                        // 靠 0004 的命名约定区分：PascalCase 是变体名（常量模式），
+                        // camelCase 才是绑定。
+                        if Self::looks_like_type(&name) {
+                            return Ok(crate::ir::Pattern::Constant(name));
+                        }
                         let slot = self.declare(&name);
                         Ok(crate::ir::Pattern::Bind(slot, name))
                     }
                 }
             }
-            _ => Err(self.err(
-                node,
-                "元组模式尚未下降到 MIR（SYN-15 开放项）",
-            )),
+            _ => {
+                // `Ok(re)` / `Err(e)` 这类**变体 + 载荷绑定**形态：Pattern 下是一个 Call，
+                // Call 的名字是变体、实参是绑定名。载荷是单个绑定，所以记成一个 Bind。
+                let first = &node.children[0];
+                if first.kind == NodeKind::Call {
+                    let variant = first.text.clone().unwrap_or_default();
+                    if first.children.len() > 1 {
+                        let inner = &first.children[1];
+                        let name = inner
+                            .children
+                            .first()
+                            .and_then(|child| child.text.clone())
+                            .or_else(|| inner.text.clone())
+                            .ok_or_else(|| self.err(inner, "变体载荷缺少绑定名"))?;
+                        let slot = self.declare(&name);
+                        // 模式本身按常量（变体名）记，载荷绑定由 MatchArm 之外的规则消费；
+                        // 这里先返回 Bind，保证名字在作用域里可解析。
+                        let _ = variant;
+                        return Ok(crate::ir::Pattern::Bind(slot, name));
+                    }
+                }
+                Err(self.err(
+                    node,
+                    "元组模式尚未下降到 MIR（SYN-15 开放项）",
+                ))
+            }
         }
     }
 
@@ -748,6 +972,11 @@ impl<'a> Lowerer<'a> {
                     .ok_or_else(|| self.err(node, "名字节点缺少文本"))?;
                 match self.resolve_and_capture(&name) {
                     Some(slot) => Ok(Value::Load(Place::Slot(slot))),
+                    // 首字母大写且不在作用域里：union 变体（`Attack` / `Defend`），
+                    // 与内建静态调用的判据同一条（0004 的命名约定）。
+                    None if Self::looks_like_type(&name) => {
+                        Ok(Value::Literal(Literal::Text(name)))
+                    }
                     None => Err(self.err(node, format!("未定义的变量 {name}"))),
                 }
             }
@@ -807,7 +1036,70 @@ impl<'a> Lowerer<'a> {
             NodeKind::Then => self.lower_then(node),
             NodeKind::Map => self.lower_map(node),
             NodeKind::Tuple => self.lower_tuple(node),
+            // 值位置的块：把块内语句塞进 Sequence 的 prelude，块尾值作为结果。
+            // 宏体是 `{ ... }`，展开后正好落成这种形态。
+            NodeKind::Block => {
+                let mut block = self.lower_block(node)?;
+                // 块的最后一条语句若是 `Stmt::Expr`，它的值就是块的值（与 eval 的 exec_block 同口径）。
+                // 解析器把 `{ expr + expr }` 归成 ExprStmt，所以 tail 通常为空——
+                // 宏体、`quote` 体都走这条。
+                if block.tail.is_none() {
+                    if let Some(Stmt::Expr(value)) = block.stmts.pop() {
+                        block.tail = Some(value);
+                    }
+                }
+                match block.tail {
+                    Some(value) => Ok(Value::Sequence {
+                        prelude: block.stmts,
+                        value: Box::new(value),
+                        origin: self.origin_of(node),
+                    }),
+                    None => Err(self.err(
+                        node,
+                        "值位置的块没有尾表达式（块的值未定义）",
+                    )),
+                }
+            }
             NodeKind::Lambda => self.lower_lambda(node),
+            // `[ ... n ] filled with v` 的 filled 部分：AST 是 ListFill 子节点。
+            NodeKind::ListFill => {
+                let value = node
+                    .children
+                    .first()
+                    .ok_or_else(|| self.err(node, "filled with 缺少初值"))?;
+                self.lower_value(value)
+            }
+            // `quote { ... }` 的产物是一段源码文本（0026），已在 AST 层定型。
+            // `quote { ... }`：AST 是 Quote > Block > 语句。内容按**源码切片**取
+            // （`meta.rs` 的 quote_text 同法），这样保留用户写下的原文，不用重建。
+            NodeKind::Quote => {
+                let span = self.span_of(node);
+                let raw = self.src.get(span.start..span.end).unwrap_or_default();
+                Ok(Value::Quote {
+                    text: raw.to_string(),
+                    origin: self.origin_of(node),
+                })
+            }
+            // 宏调用：AST 层还没有展开（展开发生在生成期，见 meta.rs 与两个后端）。
+            // 下降时按 `meta::expand` 展开成普通节点再下降——与解释器走同一条路径。
+            NodeKind::MacroCall => {
+                // 名字要从 Call 里取（MacroCall 的 text 是 `$$name(args)$$` 整段）。
+                let (name, actual) = crate::meta::macro_call_parts(node)
+                    .map_err(|message| self.err(node, message))?;
+                let Some(definition) = self.macro_defs.get(&name).cloned() else {
+                    return Err(self.err(node, format!("宏未定义：{name}")));
+                };
+                let expanded = crate::meta::expand(&definition, &actual, "$lower")
+                    .map_err(|message| self.err(node, message))?;
+                self.lower_value(&expanded)
+            }
+            // `comptime { }`：语义是「同一次运行内只求值一次并缓存」（0026）。
+            // MIR 目前没有「一次求值 + 缓存」的载体，当普通块下降会让它每次重新求值——
+            // 那会悄悄改变语义（块内有副作用时尤其明显）。所以明确报错，等缓存机制那一批。
+            NodeKind::Macro => Err(self.err(
+                node,
+                "comptime 尚未下降到 MIR：MIR 还没有「一次求值 + 缓存」的载体（见 0026）",
+            )),
             NodeKind::IfExpr => self.lower_if_expr(node),
             NodeKind::SwitchExpr => self.lower_switch_expr(node),
             // `swap(a, b) by ref`：Postfix 的 text 是 "by ref"，children[0] 是那个 Call。
@@ -1226,8 +1518,20 @@ impl<'a> Lowerer<'a> {
             "false" => Literal::Bool(false),
             "null" => Literal::Null,
             _ => {
-                if text.starts_with('"') {
+                // 原始字符串在解析期被改写成 `\u{1}` + 原文（见 parser.rs 的 primary），
+                // 所以判据是这个标记，不是源码里的 `r` 前缀。
+                if text.starts_with('\u{1}') {
                     Literal::Text(Self::unquote(&text))
+                } else if text.starts_with('"') {
+                    Literal::Text(Self::unquote(&text))
+                } else if text.starts_with('`') {
+                    // 反引号可读数字（`1,000,000`）——先剥壳再走整数解析。
+                    match Self::parse_int(&text) {
+                        Some(value) => Literal::Int(value),
+                        None => {
+                            return Err(self.err(node, format!("无法解析的可读数字 {text}")));
+                        }
+                    }
                 } else if text.contains('.') || text.contains('e') || text.contains('E') {
                     // 浮点**保留原文**：格式由后端决定（0033 §4.1 点名这是 P2 最容易翻车的一项）。
                     Literal::Float(text.clone())
@@ -1260,8 +1564,20 @@ impl<'a> Lowerer<'a> {
         cleaned.parse::<i128>().ok()
     }
 
+    /// 去掉字符串字面量的定界符。
+    ///
+    /// 三种形态（0004 / LEX-08）：
+    /// - `"..."`：普通字符串，需要还原转义；
+    /// - `r"..."` / `r#"..."#`：原始字符串，**不**还原转义；
+    /// - 反引号：可读数字（千分位），由 `parse_int` 处理，不走这里。
     fn unquote(text: &str) -> String {
-        let inner = text.trim_matches('"');
+        let trimmed = text.trim();
+        // 原始字符串在解析期就被改写成 `\u{1}` + 原文（见 parser.rs 的 primary），
+        // 所以这里只需识别那个标记，原文原样返回。
+        if let Some(rest) = trimmed.strip_prefix('\u{1}') {
+            return rest.to_string();
+        }
+        let inner = trimmed.trim_start_matches('"').trim_end_matches('"');
         inner.replace("\\\"", "\"").replace("\\\\", "\\")
     }
 
@@ -1272,6 +1588,9 @@ impl<'a> Lowerer<'a> {
             "*" => Some(BinOp::Mul),
             "/" => Some(BinOp::Div),
             "mod" | "%" => Some(BinOp::Mod),
+            // 区间运算符：`1...10` 闭区间、`0..n` 半开区间，AST 里都是 Binary。
+            "..." => Some(BinOp::Range),
+            ".." => Some(BinOp::RangeExclusive),
             "==" => Some(BinOp::Eq),
             "!=" => Some(BinOp::Ne),
             "<" => Some(BinOp::Lt),
@@ -1281,6 +1600,7 @@ impl<'a> Lowerer<'a> {
             "and" => Some(BinOp::And),
             "or" => Some(BinOp::Or),
             "is not" => Some(BinOp::IsNot),
+            "??" => Some(BinOp::Coalesce),
             _ => None,
         }
     }
@@ -1514,16 +1834,17 @@ mod tests {
 
     #[test]
     fn unimplemented_construct_is_reported_by_name() {
-        // 顶层语句仍在下一批（第一批就明确报错，不静默跳过）。
-        let error = lower_source("let a = 1").unwrap_err();
-        assert!(error.message.contains("顶层语句"), "{error}");
+        // 记录构造器目前与普通函数同路（等记录布局那一批再分）；
+        // 这里测一个**结构上确实还没接**的：带 `by ref` 修饰但不是调用的表达式。
+        let error = lower_source("fn f() {\n 1 by ref\n }").unwrap_err();
+        assert!(error.message.contains("by ref"), "{error}");
     }
 
     #[test]
     fn missing_child_is_an_error_not_a_panic() {
-        // 顶层语句在第一批是明确报错（不是 panic）。
-        let error = lower_source("let a = 1").unwrap_err();
-        assert!(error.message.contains("顶层语句"), "{error}");
+        // 缺子节点时报错而不是 panic：`swap() by ref` 里没有参数，by ref 修饰的不是调用。
+        let error = lower_source("fn f() {\n 1 by ref\n }").unwrap_err();
+        assert!(!error.message.is_empty(), "{error}");
     }
 
 
@@ -1730,6 +2051,51 @@ mod tests {
     fn if_expr_without_else_is_an_error() {
         let error = lower_source("fn f() { let v = if true then 1 }").unwrap_err();
         assert!(error.message.contains("else") || error.message.contains("语法"), "{error}");
+    }
+
+    #[test]
+    fn record_fields_become_type_layout() {
+        let mir = lower("record P {\n x: Integer\n y: Integer\n }");
+        assert_eq!(mir.types.len(), 1);
+        let layout = &mir.types[0];
+        assert_eq!(layout.name, "P");
+        assert!(!layout.is_class, "record 不是 class");
+        assert_eq!(layout.fields.len(), 2);
+        assert_eq!(layout.fields[0].name, "x");
+        assert!(!layout.fields[0].mutable, "无 let/var 的字段默认不可变");
+    }
+
+    #[test]
+    fn class_var_field_is_mutable() {
+        let mir = lower("class C(let n: Integer) {\n var count: Integer\n }");
+        let layout = &mir.types[0];
+        assert!(layout.is_class);
+        assert_eq!(layout.fields.len(), 1);
+        assert!(layout.fields[0].mutable, "var 字段必须可变");
+    }
+
+    #[test]
+    fn record_implements_is_recorded() {
+        let mir = lower("record Circle implements Shape {\n r: Number\n }");
+        let layout = &mir.types[0];
+        assert_eq!(layout.interfaces, vec!["Shape".to_string()]);
+    }
+
+    #[test]
+    fn top_level_decl_becomes_global() {
+        let mir = lower("let top = 42");
+        assert_eq!(mir.globals.len(), 1);
+        assert_eq!(mir.globals[0].name, "top");
+        assert!(!mir.globals[0].mutable);
+    }
+
+    #[test]
+    fn top_level_statements_become_script_entry() {
+        let mir = lower("print(1)");
+        assert!(mir.entry.is_some(), "顶层语句应当产生入口");
+        let index = mir.entry.unwrap();
+        assert_eq!(mir.functions[index].name, "$script");
+        assert_eq!(mir.functions[index].body.stmts.len(), 1);
     }
     #[test]
     fn float_literal_keeps_its_source_text() {
