@@ -114,6 +114,16 @@ main() {
 }
 "#;
 
+/// 三路对拍：解释器 / C 后端 / LLVM 后端逐字节一致。
+///
+/// **走真实 CLI**（`CARGO_BIN_EXE_henosis`）而不是手搓 clang：后者只把
+/// `cbackend_runtime.c` 作为第二个翻译单元参与链接，**不链 henosis-rt 静态库**，
+/// 因此凡是调用 `rt_time_*` / `rt_regex_*` / `rt_net_*` 等符号的程序（标准库的时间、
+/// 正则、网络部分）在 LLVM 路线上会「undefined reference」链接失败。
+/// 那意味着三路对拍**覆盖不到标准库**——而这正是三个后端重复实现最多的区域。
+///
+/// 代价：失去对 `.ll` 文本本身的直接断言（那条由 `assert_allocas_only_in_entry`
+/// 等专门的产物测试承担），换来的是「凡能构建的程序都能对拍」。
 fn run_three_way(name: &str, src: &str) {
     if !have_compiler() {
         eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
@@ -123,23 +133,21 @@ fn run_three_way(name: &str, src: &str) {
         .unwrap_or_else(|e| panic!("{name}: 解释器失败 {}: {}", e.line, e.message));
     let out_dir = std::env::temp_dir().join("henosis-native-parity");
     let _ = fs::create_dir_all(&out_dir);
+    let src_path = out_dir.join(format!("{name}.henosis"));
+    fs::write(&src_path, src).unwrap();
 
-    // C 路线
-    let code = henosis::cbackend::compile(src).unwrap_or_else(|e| panic!("{name}: C 代码生成失败 {e}"));
-    let c_path = out_dir.join(format!("{name}.c"));
+    // C 路线：真实 build（链接 henosis-rt，与用户拿到的产物一致）
     let c_exe = out_dir.join(format!("{name}-c{}", std::env::consts::EXE_SUFFIX));
-    fs::write(&c_path, &code).unwrap();
-    let build = Command::new(compiler_name())
-        .arg("-O1")
-        .arg("-o")
-        .arg(&c_exe)
-        .arg(&c_path)
+    let c_build = Command::new(env!("CARGO_BIN_EXE_henosis"))
+        .arg("build")
+        .arg(&src_path)
+        .arg(format!("--out={}", c_exe.display()))
         .output()
         .unwrap();
     assert!(
-        build.status.success(),
-        "{name}: C 编译失败\n{}",
-        String::from_utf8_lossy(&build.stderr)
+        c_build.status.success(),
+        "{name}: C 后端构建失败\n{}",
+        String::from_utf8_lossy(&c_build.stderr)
     );
     let c_run = Command::new(&c_exe).output().unwrap();
     assert_eq!(
@@ -148,38 +156,20 @@ fn run_three_way(name: &str, src: &str) {
         "{name}: C 产物输出与解释器不一致"
     );
 
-    // LLVM 路线
-    let ir = henosis::llvm::compile(src).unwrap_or_else(|e| panic!("{name}: LLVM 代码生成失败 {e}"));
-    let ll_path = out_dir.join(format!("{name}.ll"));
-    let ll_obj = out_dir.join(format!("{name}.o"));
+    // LLVM 路线：同样走真实 build（带 --emit-llvm 让 .ll 也落盘，便于排查）
     let ll_exe = out_dir.join(format!("{name}-ll{}", std::env::consts::EXE_SUFFIX));
-    fs::write(&ll_path, &ir).unwrap();
-    let object = Command::new(compiler_name())
-        .arg("-O1")
-        .arg("-c")
-        .arg(&ll_path)
-        .arg("-o")
-        .arg(&ll_obj)
+    let ll_ir = out_dir.join(format!("{name}.ll"));
+    let ll_build = Command::new(env!("CARGO_BIN_EXE_henosis"))
+        .arg("build")
+        .arg(&src_path)
+        .arg(format!("--emit-llvm={}", ll_ir.display()))
+        .arg(format!("--out={}", ll_exe.display()))
         .output()
         .unwrap();
     assert!(
-        object.status.success(),
-        "{name}: clang 编译 IR 失败\n{}",
-        String::from_utf8_lossy(&object.stderr)
-    );
-    let link = Command::new(compiler_name())
-        .arg("-O1")
-        .arg("-o")
-        .arg(&ll_exe)
-        .arg(&ll_obj)
-        .arg(runtime_path())
-        .arg("-lm")
-        .output()
-        .unwrap();
-    assert!(
-        link.status.success(),
-        "{name}: 链接失败\n{}",
-        String::from_utf8_lossy(&link.stderr)
+        ll_build.status.success(),
+        "{name}: LLVM 后端构建失败\n{}",
+        String::from_utf8_lossy(&ll_build.stderr)
     );
     let ll_run = Command::new(&ll_exe).output().unwrap();
     assert_eq!(
@@ -271,6 +261,33 @@ fn many_time_error_texts_survive_three_way() {
             "errpool/{label}: 产物输出与解释器不一致（错误文本被覆盖）"
         );
     }
+}
+
+/// 标准库路线的三路对拍：时间 / 正则都要调 `rt_*` 符号，
+/// 走真实 CLI 才能链接 henosis-rt（手搓 clang 时代这条会 undefined reference）。
+///
+/// 只用三路**都支持**的 API：`Text.length` / `.count(.inGrapheme)` 这类字符串成员
+/// 在原生后端还没实现（见提交说明里的清单），不算进这条对拍。
+#[test]
+fn stdlib_time_regex_run_three_way() {
+    let src = r#"let t0 = DateTime.fromUnix(0)
+let t1 = DateTime.fromUnix(86400)
+
+fn digits(s: Text) -> Boolean {
+    switch Regex.compile("^[0-9]+$") {
+        Ok(re) => re.isMatch(s)
+        Err(e) => false
+    }
+}
+
+print(t0.toIso())
+print(t1.toIso())
+print(t0.part(.year))
+print(t1.part(.day))
+print(digits("12345"))
+print(digits("12a45"))
+"#;
+    run_three_way("stdlib", src);
 }
 /// 名字编码：同一份程序在 C 与 .ll 产物里必须落成同一批符号，且连字符与下划线不撞名。
 #[test]
