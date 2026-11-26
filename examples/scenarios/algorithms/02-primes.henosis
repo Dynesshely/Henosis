@@ -9,7 +9,7 @@ var is-composite = [ ... prv_capacity ] filled with false
 
 fn get-primes(n: Integer) -> List<int> {
     for i in 2...n {
-        primes[count] = i then count += 1 when not is-composite[i]
+        primes[count then count += 1] = i when not is-composite[i]
         var j = 0 then while primes[j] * i <= n {
             is-composite[primes[j] * i] = true
             break when i mod primes[j] == 0
