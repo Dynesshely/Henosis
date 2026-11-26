@@ -29,10 +29,19 @@ struct Generator {
     declared: std::collections::HashSet<u32>,
     /// 槽 → 名字（从 Mir::globals 来）。
     names: HashMap<u32, String>,
+    /// 已知的用户函数名（区分「用户函数」与「内建」）。
+    functions: std::collections::HashSet<String>,
+    /// 用户函数的返回 C 类型（打印调用结果时要用）。
+    function_returns: HashMap<String, String>,
 }
 
 impl Generator {
     fn emit_module(&mut self, mir: &Mir) -> Result<(), String> {
+        for function in &mir.functions {
+            self.functions.insert(function.name.clone());
+            self.function_returns
+                .insert(function.name.clone(), Self::ctype(function.ret.clone()));
+        }
         // 先登记全局类型与名字，再决定谁提升。
         for global in &mir.globals {
             self.names.insert(global.slot.0, global.name.clone());
@@ -41,17 +50,27 @@ impl Generator {
             }
             self.slot_types.insert(global.slot.0, Self::ctype(global.ty.clone()));
         }
-        // 函数：先只做入口 $script（其它函数留到下一刀）。
+        // 所有非入口函数：先发原型再发定义（旧路径也是这个顺序，递归调用需要原型）。
+        for (index, function) in mir.functions.iter().enumerate() {
+            if Some(index) == mir.entry {
+                continue;
+            }
+            let ret = Self::ctype(function.ret.clone());
+            let params = self.signature_params(function);
+            self.lines.push(format!("{ret} {}({params});", function.name));
+        }
+        for (index, function) in mir.functions.iter().enumerate() {
+            if Some(index) == mir.entry {
+                continue;
+            }
+            self.emit_function(function, mir)?;
+        }
+        // 入口：$script → int main(void)。
         let mut entry_body: Option<&Block> = None;
         for (index, function) in mir.functions.iter().enumerate() {
             if Some(index) == mir.entry {
                 entry_body = Some(&function.body);
-                continue;
             }
-            return Err(format!(
-                "ir_to_c 尚未支持函数 `{}`（先做最小子集）",
-                function.name
-            ));
         }
         let Some(body) = entry_body else {
             return Err("ir_to_c 需要一个入口（$script 或 main）".to_string());
@@ -72,6 +91,132 @@ impl Generator {
         self.indent -= 1;
         self.line("}");
         Ok(())
+    }
+
+    /// 形参列表：先只支持按值传递（by ref 留到下一刀）。
+    fn signature_params(&self, function: &crate::ir::Function) -> String {
+        function
+            .params
+            .iter()
+            .map(|(_, name, ty)| format!("{} {name}", Self::ctype(ty.clone())))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn emit_function(
+        &mut self,
+        function: &crate::ir::Function,
+        mir: &Mir,
+    ) -> Result<(), String> {
+        if !function.by_ref_params.is_empty() {
+            return Err(format!(
+                "ir_to_c 尚未支持 by ref 形参（函数 `{}`）",
+                function.name
+            ));
+        }
+        // 形参槽也要登记名字与类型（函数体内读它们）。
+        for (slot, name, ty) in &function.params {
+            self.names.insert(slot.0, name.clone());
+            self.slot_types.insert(slot.0, Self::ctype(ty.clone()));
+        }
+        // 局部槽的「已声明」状态按函数重置。
+        self.declared.clear();
+        let ret = Self::ctype(function.ret.clone());
+        let params = self.signature_params(function);
+        self.lines.push(format!("{ret} {}({params}) {{", function.name));
+        self.indent += 1;
+        let ret_ty = function.ret.clone();
+        self.emit_body_with_returns(&function.body, mir, &ret_ty)?;
+        // 旧路径总会补一条 `return <零值>;` 兜底。
+        self.line(format!("return {};", self.default_return(&ret)));
+        self.indent -= 1;
+        self.lines.push("}".to_string());
+        // 旧路径在每个函数定义后留一个空行（c-diff 会规范化连续空行，但单个空行保留）。
+        self.lines.push(String::new());
+        Ok(())
+    }
+
+    /// 函数体：块尾表达式与「末条 If/Block 里的表达式」都要落成 `return`——
+    /// 这正是旧路径对 `fn f() { if c { a } else { b } }` 的处理方式。
+    fn emit_body_with_returns(
+        &mut self,
+        block: &Block,
+        mir: &Mir,
+        ret: &Ty,
+    ) -> Result<(), String> {
+        // 末条是表达式语句时，它就是块的值 → 落成 `return`（旧路径对
+        // `fn f() { if c { a } else { b } }` 就是这样生成的）。
+        let last_is_expr = matches!(block.stmts.last(), Some(Stmt::Expr(_))) && block.tail.is_none();
+        for (index, stmt) in block.stmts.iter().enumerate() {
+            let is_last = index + 1 == block.stmts.len();
+            if is_last && last_is_expr {
+                if let Stmt::Expr(value) = stmt {
+                    let code = self.emit_value(value)?;
+                    self.line(format!("return {code};"));
+                    continue;
+                }
+            }
+            self.emit_stmt_with_return(stmt, mir, ret)?;
+        }
+        if let Some(value) = &block.tail {
+            let code = self.emit_value(value)?;
+            self.line(format!("return {code};"));
+        }
+        Ok(())
+    }
+
+    fn emit_stmt_with_return(
+        &mut self,
+        stmt: &Stmt,
+        mir: &Mir,
+        ret: &Ty,
+    ) -> Result<(), String> {
+        match stmt {
+            // 分支体里的末条表达式就是返回值（旧路径对 `if c { a } else { b }` 的处理）。
+            Stmt::If { cond, then_block, else_block, .. } => {
+                let cond = self.emit_value(cond)?;
+                self.line(format!("if ({cond}) {{"));
+                self.indent += 1;
+                self.line("{");
+                self.indent += 1;
+                self.emit_body_with_returns(then_block, mir, ret)?;
+                self.indent -= 1;
+                self.line("}");
+                self.indent -= 1;
+                if let Some(else_block) = else_block {
+                    self.line("} else {");
+                    self.indent += 1;
+                    self.line("{");
+                    self.indent += 1;
+                    self.emit_body_with_returns(else_block, mir, ret)?;
+                    self.indent -= 1;
+                    self.line("}");
+                    self.indent -= 1;
+                }
+                self.line("}");
+                Ok(())
+            }
+            Stmt::Return { value, .. } => {
+                match value {
+                    Some(value) => {
+                        let code = self.emit_value(value)?;
+                        self.line(format!("return {code};"));
+                    }
+                    None => self.line("return;"),
+                }
+                Ok(())
+            }
+            other => self.emit_stmt(other, mir),
+        }
+    }
+
+    /// 返回类型的零值（旧路径的 default_return 同口径）。
+    fn default_return(&self, ctype: &str) -> String {
+        match ctype {
+            "const char*" => "NULL".to_string(),
+            "hi_float" => "0.0".to_string(),
+            _ => "0".to_string(),
+        }
     }
 
     fn emit_block(&mut self, block: &Block, mir: &Mir) -> Result<(), String> {
@@ -195,7 +340,18 @@ impl Generator {
             return Err(format!("ir_to_c 尚未支持这类调用：{callee:?}"));
         };
         if name != "print" {
-            return Err(format!("ir_to_c 尚未支持函数调用 `{name}`"));
+            // 用户函数：按源码顺序传参（0028 的求值顺序从左到右）。
+            if !self.functions.contains(name) {
+                return Err(format!("ir_to_c 未知函数 `{name}`"));
+            }
+            let mut parts = Vec::new();
+            for arg in args {
+                if arg.mode == crate::ir::ArgMode::Ref {
+                    return Err(format!("ir_to_c 尚未支持 by ref 实参（调用 `{name}`）"));
+                }
+                parts.push(self.emit_value(&arg.value)?);
+            }
+            return Ok(format!("{name}({})", parts.join(", ")));
         }
         let Some(arg) = args.first() else {
             return Err("print 缺少实参".to_string());
@@ -213,6 +369,16 @@ impl Generator {
                 Some("const char*") => "hi_print_str",
                 Some("int") => "hi_print_int",
                 _ => return Err("ir_to_c 无法判断要打印的值的类型".to_string()),
+            },
+            // `print(fib(10))`：按被调函数的返回类型选打印器。
+            Value::Call {
+                callee: Callee::Function { name, .. },
+                ..
+            } => match self.function_returns.get(name).map(|t| t.as_str()) {
+                Some("hi_int") => "hi_print_int",
+                Some("hi_float") => "hi_print_float",
+                Some("const char*") => "hi_print_str",
+                _ => return Err(format!("ir_to_c 无法判断 `{name}` 的返回类型")),
             },
             _ => return Err("ir_to_c 尚未支持打印该表达式".to_string()),
         };
