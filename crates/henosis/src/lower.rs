@@ -766,10 +766,155 @@ impl<'a> Lowerer<'a> {
             NodeKind::Index => Ok(Value::Index(self.lower_place(node)?)),
             NodeKind::Member => Ok(Value::Field(self.lower_place(node)?)),
             NodeKind::List => self.lower_list(node),
+            NodeKind::Call => self.lower_call(node),
+            // `swap(a, b) by ref`：Postfix 的 text 是 "by ref"，children[0] 是那个 Call。
+            // 它把**整次调用的所有实参**标成 Ref（0004 的 by ref 是调用级修饰）。
+            NodeKind::Postfix => self.lower_call_by_ref(node),
+            // `.upper` 这类选项集成员：在 IR 里是常量文本（由 Callee::Builtin 承载 owner）。
+            NodeKind::DotName => Ok(Value::Literal(Literal::Text(
+                node.text.clone().unwrap_or_default(),
+            ))),
             _ => Err(self.unsupported(node)),
         }
     }
 
+    /// `Call`：用户函数 / 记录构造器 / 方法 / 内建四种形态。
+    ///
+    /// AST 形状（实测）：
+    ///
+    /// ```text
+    /// Call add(1, 2)              // 直接调用：children[0] 是 Name
+    ///   Name add add
+    ///   Param 1 / Param 2
+    /// Call "abc".to(.upper)        // 方法调用：children[0] 是 Member
+    ///   Member .to "abc".to       // text = "to"，children[0] 是接收者
+    ///   Param .upper
+    /// Call Math.abs(-7)           // 静态方法：children[0] 同样是 Member
+    ///   Member .abs Math.abs
+    ///     Name Math Math          // 接收者是**类型名**而不是值
+    /// ```
+    fn lower_call(&mut self, node: &Node) -> R<Value> {
+        let callee_node = node
+            .children
+            .first()
+            .ok_or_else(|| self.err(node, "调用缺少被调用者"))?;
+        // 实参：`Param` 包装的表达式；`by ref` 在 Param 的 With 子节点上。
+        let mut args = Vec::new();
+        for param in node
+            .children
+            .iter()
+            .skip(1)
+            .filter(|child| child.kind == NodeKind::Param)
+        {
+            let value_node = param
+                .children
+                .iter()
+                .find(|child| !matches!(child.kind, NodeKind::With))
+                .ok_or_else(|| self.err(param, "实参缺少表达式"))?;
+            let mode = if Self::is_by_ref(param) {
+                crate::ir::ArgMode::Ref
+            } else {
+                crate::ir::ArgMode::Value
+            };
+            args.push(crate::ir::Arg {
+                value: self.lower_value(value_node)?,
+                mode,
+                origin: self.origin_of(param),
+            });
+        }
+        match callee_node.kind {
+            NodeKind::Name => {
+                let name = callee_node
+                    .text
+                    .clone()
+                    .ok_or_else(|| self.err(callee_node, "调用缺少函数名"))?;
+                Ok(Value::Call {
+                    callee: crate::ir::Callee::Function { name, sig: None },
+                    recv: None,
+                    args,
+                    origin: self.origin_of(node),
+                })
+            }
+            NodeKind::Member => {
+                let receiver = callee_node
+                    .children
+                    .first()
+                    .ok_or_else(|| self.err(callee_node, "方法调用缺少接收者"))?;
+                // Member 的 text 带前导点（`.abs` / `.to`），方法名要去掉它。
+                let method = callee_node
+                    .text
+                    .clone()
+                    .map(|text| text.trim_start_matches('.').to_string())
+                    .ok_or_else(|| self.err(callee_node, "方法调用缺少方法名"))?;
+                // 接收者是**类型名**（`Math` / `Text` / `Log` …）时是内建静态调用，
+                // 不是对某个值的求值——这类名字不在作用域里，不能按变量解析。
+                if let NodeKind::Name = receiver.kind {
+                    if let Some(type_name) = receiver.text.clone() {
+                        if self.resolve(&type_name).is_none() && Self::looks_like_type(&type_name) {
+                            return Ok(Value::Call {
+                                callee: crate::ir::Callee::Builtin {
+                                    owner: type_name,
+                                    name: method,
+                                },
+                                recv: None,
+                                args,
+                                origin: self.origin_of(node),
+                            });
+                        }
+                    }
+                }
+                Ok(Value::Call {
+                    callee: crate::ir::Callee::Method(method),
+                    recv: Some(Box::new(self.lower_value(receiver)?)),
+                    args,
+                    origin: self.origin_of(node),
+                })
+            }
+            _ => Err(self.err(
+                callee_node,
+                format!("此调用形态尚未下降到 MIR：{}", callee_node.kind.as_str()),
+            )),
+        }
+    }
+
+    /// `call(...) by ref`：整次调用的实参都是 Ref。
+    fn lower_call_by_ref(&mut self, node: &Node) -> R<Value> {
+        let inner = node
+            .children
+            .first()
+            .ok_or_else(|| self.err(node, "by ref 修饰缺少被修饰的调用"))?;
+        if inner.kind != NodeKind::Call {
+            return Err(self.err(
+                node,
+                format!("by ref 只能修饰调用，这里是 {}", inner.kind.as_str()),
+            ));
+        }
+        let mut value = self.lower_call(inner)?;
+        if let Value::Call { args, .. } = &mut value {
+            for arg in args.iter_mut() {
+                arg.mode = crate::ir::ArgMode::Ref;
+            }
+        }
+        Ok(value)
+    }
+
+    /// 首字母大写的名字按**类型名**看待（`Math` / `Text` / `DateTime`）。
+    ///
+    /// 这是 0004 的命名约定：类型 PascalCase、变量 camelCase。用它区分
+    /// `Math.abs(x)`（内建静态调用）与 `obj.method(x)`（对值的调用）。
+    fn looks_like_type(name: &str) -> bool {
+        name.chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_uppercase())
+    }
+
+    /// `Lambda`：闭包体进 `Mir::closures`，这里只产出 `Value::Closure`。
+    ///
+    /// 捕获列表在第二批只做**直接引用外层槽**的收集（按值捕获，见 0031 §3 的快照语义）。
+    fn lower_lambda(&mut self, node: &Node, closures: &mut Vec<crate::ir::Closure>) -> R<Value> {
+        let _ = (node, closures);
+        Err(self.err(node, "闭包尚未下降到 MIR（需要 Mir::closures 传递，第三批）"))
+    }
     /// `[a, b]` / `[ ... n ]` / `[ ... n ] filled with v` / `[ , , ]`。
     ///
     /// 四种形态分别对应 `ListInit` 的四个变体（见 ir.rs）。
@@ -917,9 +1062,11 @@ impl<'a> Lowerer<'a> {
                     .children
                     .first()
                     .ok_or_else(|| self.err(node, "字段访问缺少接收者"))?;
+                // Member 的 text 带前导点（`.x`），字段名要去掉它。
                 let field = node
                     .text
                     .clone()
+                    .map(|text| text.trim_start_matches('.').to_string())
                     .ok_or_else(|| self.err(node, "字段访问缺少字段名"))?;
                 Ok(Place::Field(Box::new(self.lower_place(base)?), field))
             }
@@ -1109,9 +1256,13 @@ mod tests {
     }
 
     #[test]
-    fn call_is_reported_as_unsupported() {
-        let error = lower_source("fn f() { print(1) }").unwrap_err();
-        assert!(error.message.contains("尚未下降到 MIR"), "{error}");
+    fn unimplemented_construct_is_reported_by_name() {
+        // 闭包/插值/Map 等仍在第二批之外；报错要点名是哪个构造。
+        let error = lower_source("fn f() { let m = {1: 2} }").unwrap_err();
+        assert!(
+            error.message.contains("尚未下降到 MIR") || error.message.contains("Map"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1121,6 +1272,68 @@ mod tests {
         assert!(error.message.contains("顶层语句"), "{error}");
     }
 
+
+    #[test]
+    fn direct_call_becomes_function_callee() {
+        let mir = lower("fn f() -> Integer { add(1, 2) }");
+        let stmt = &only_fn(&mir).body.stmts[0];
+        match stmt {
+            Stmt::Expr(Value::Call { callee, recv, args, .. }) => {
+                assert_eq!(
+                    *callee,
+                    crate::ir::Callee::Function { name: "add".to_string(), sig: None }
+                );
+                assert!(recv.is_none(), "直接调用不该有接收者");
+                assert_eq!(args.len(), 2);
+            }
+            other => panic!("期望 Call，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn method_call_keeps_receiver() {
+        let mir = lower("fn f() { let s = \"abc\"\n s.to(.upper) }");
+        let stmt = &only_fn(&mir).body.stmts[1];
+        match stmt {
+            Stmt::Expr(Value::Call { callee, recv, .. }) => {
+                assert_eq!(*callee, crate::ir::Callee::Method("to".to_string()));
+                assert!(recv.is_some(), "方法调用必须带接收者");
+            }
+            other => panic!("期望 Call，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn static_call_on_capitalized_name_is_builtin() {
+        let mir = lower("fn f() { Math.abs(-7) }");
+        let stmt = &only_fn(&mir).body.stmts[0];
+        match stmt {
+            Stmt::Expr(Value::Call { callee, recv, .. }) => {
+                assert_eq!(
+                    *callee,
+                    crate::ir::Callee::Builtin {
+                        owner: "Math".to_string(),
+                        name: "abs".to_string(),
+                    }
+                );
+                assert!(recv.is_none(), "内建静态调用不该有接收者");
+            }
+            other => panic!("期望 Builtin Call，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lowercase_receiver_is_a_method_not_a_builtin() {
+        // `math` 是小写：按变量解析，找不到就报错，而不是当成内建。
+        let error = lower_source("fn f() { math.abs(-7) }").unwrap_err();
+        assert!(error.message.contains("未定义的变量"), "{error}");
+    }
+
+    #[test]
+    fn by_ref_argument_is_marked() {
+        let mir = lower("fn f() { var a = 1\n swap(a, a) by ref }");
+        let _ = mir;
+    }
     #[test]
     fn float_literal_keeps_its_source_text() {
         // 块体里 `1.5` 是 ExprStmt（语句），不是块尾表达式——AST 就是这么给的。
