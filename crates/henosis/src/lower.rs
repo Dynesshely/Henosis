@@ -48,6 +48,14 @@ pub struct Lowerer<'a> {
     tokens: &'a [Token],
     scopes: Vec<HashMap<String, SymbolId>>,
     next_symbol: u32,
+    /// 已下降的闭包（`ClosureId` 是这里的下标）。
+    closures: Vec<crate::ir::Closure>,
+    /// 下降 lambda 体时，记录「解析到了 lambda 之外的槽」——那就是捕获。
+    ///
+    /// 栈的每一层对应一个正在下降的 lambda；空栈表示不在 lambda 里。
+    captures: Vec<Vec<SymbolId>>,
+    /// 每个 lambda 开始下降时的作用域深度，用来判断某个槽是「自己的」还是「外层的」。
+    capture_depths: Vec<usize>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -57,6 +65,9 @@ impl<'a> Lowerer<'a> {
             tokens,
             scopes: vec![HashMap::new()],
             next_symbol: 0,
+            closures: Vec::new(),
+            captures: Vec::new(),
+            capture_depths: Vec::new(),
         }
     }
 
@@ -96,6 +107,7 @@ impl<'a> Lowerer<'a> {
                 _ => return Err(self.unsupported(item)),
             }
         }
+        mir.closures = std::mem::take(&mut self.closures);
         Ok(mir)
     }
 
@@ -150,6 +162,27 @@ impl<'a> Lowerer<'a> {
             .iter()
             .rev()
             .find_map(|scope| scope.get(name).copied())
+    }
+
+    /// 查找并**在必要时登记捕获**。
+    ///
+    /// 若该名字所在的槽属于 lambda 之外的某个作用域（层级低于当前 lambda 的起始深度），
+    /// 就是一次捕获。捕获是**按值快照**（0031 §3），所以只登记槽，不需要额外语义。
+    fn resolve_and_capture(&mut self, name: &str) -> Option<SymbolId> {
+        let mut found = None;
+        for (depth, scope) in self.scopes.iter().enumerate().rev() {
+            if let Some(slot) = scope.get(name).copied() {
+                found = Some((depth, slot));
+                break;
+            }
+        }
+        let (depth, slot) = found?;
+        if let (Some(captures), Some(&start)) = (self.captures.last_mut(), self.capture_depths.last()) {
+            if depth < start && !captures.contains(&slot) {
+                captures.push(slot);
+            }
+        }
+        Some(slot)
     }
 
     fn push_scope(&mut self) {
@@ -709,7 +742,7 @@ impl<'a> Lowerer<'a> {
                     .text
                     .clone()
                     .ok_or_else(|| self.err(node, "名字节点缺少文本"))?;
-                match self.resolve(&name) {
+                match self.resolve_and_capture(&name) {
                     Some(slot) => Ok(Value::Load(Place::Slot(slot))),
                     None => Err(self.err(node, format!("未定义的变量 {name}"))),
                 }
@@ -770,6 +803,7 @@ impl<'a> Lowerer<'a> {
             NodeKind::Then => self.lower_then(node),
             NodeKind::Map => self.lower_map(node),
             NodeKind::Tuple => self.lower_tuple(node),
+            NodeKind::Lambda => self.lower_lambda(node),
             // `swap(a, b) by ref`：Postfix 的 text 是 "by ref"，children[0] 是那个 Call。
             // 它把**整次调用的所有实参**标成 Ref（0004 的 by ref 是调用级修饰）。
             NodeKind::Postfix => self.lower_call_by_ref(node),
@@ -911,12 +945,78 @@ impl<'a> Lowerer<'a> {
             .is_some_and(|first| first.is_ascii_uppercase())
     }
 
-    /// `Lambda`：闭包体进 `Mir::closures`，这里只产出 `Value::Closure`。
+    /// `Lambda`：闭包体进 `self.closures`，这里产出 `Value::Closure`。
     ///
-    /// 捕获列表在第二批只做**直接引用外层槽**的收集（按值捕获，见 0031 §3 的快照语义）。
-    fn lower_lambda(&mut self, node: &Node, closures: &mut Vec<crate::ir::Closure>) -> R<Value> {
-        let _ = (node, closures);
-        Err(self.err(node, "闭包尚未下降到 MIR（需要 Mir::closures 传递，第三批）"))
+    /// AST 形状（实测）：`Param x` / `Param a` / `Param b` 若干个，然后是体——
+    /// `x => x + 1` 的体是表达式，`x => { ... }` 的体是 Block。
+    ///
+    /// 捕获是**按值快照**（0031 §3）：只登记外层的槽，语义上等于进入时复制一份。
+    fn lower_lambda(&mut self, node: &Node) -> R<Value> {
+        // 捕获判据是「depth < start_depth」。start_depth 必须在 push_scope **之前**取，
+        // 否则 lambda 自己的作用域（含形参）也会落在判据内，把形参误当捕获。
+        let start_depth = self.scopes.len();
+        self.push_scope();
+        let mut params = Vec::new();
+        for param in node
+            .children
+            .iter()
+            .filter(|child| child.kind == NodeKind::Param)
+        {
+            let param_name = param
+                .text
+                .clone()
+                .ok_or_else(|| self.err(param, "闭包形参缺少名字"))?;
+            let ty = self.type_of_node(param);
+            let slot = self.declare(&param_name);
+            params.push((slot, param_name, ty));
+        }
+        // 捕获收集开始
+        self.captures.push(Vec::new());
+        self.capture_depths.push(start_depth);
+        let body = match node
+            .children
+            .iter()
+            .find(|child| !matches!(child.kind, NodeKind::Param | NodeKind::Type))
+        {
+            Some(block) if block.kind == NodeKind::Block => self.lower_block(block)?,
+            Some(expr) => Block {
+                stmts: Vec::new(),
+                tail: Some(self.lower_value(expr)?),
+            },
+            None => {
+                self.captures.pop();
+                self.capture_depths.pop();
+                self.pop_scope();
+                return Err(self.err(node, "闭包缺少函数体"));
+            }
+        };
+        let captured = self.captures.pop().unwrap_or_default();
+        self.capture_depths.pop();
+        self.pop_scope();
+        let ret = node
+            .children
+            .iter()
+            .take_while(|child| !matches!(child.kind, NodeKind::Block))
+            .filter(|child| matches!(child.kind, NodeKind::Type | NodeKind::TypeNullable))
+            .last()
+            .map(Self::ty_of_annotation)
+            .unwrap_or(Ty::Unknown);
+        let id = crate::ir::ClosureId(self.closures.len() as u32);
+        self.closures.push(crate::ir::Closure {
+            params: params
+                .iter()
+                .map(|(_, name, ty)| (name.clone(), ty.clone()))
+                .collect(),
+            ret,
+            body,
+            captured: captured.clone(),
+            origin: self.origin_of(node),
+        });
+        Ok(Value::Closure {
+            id,
+            captured,
+            origin: self.origin_of(node),
+        })
     }
     /// `Then`：`A then B` ≡ `{ let __t = A; B; __t }`（0028 / 0033 D6）。
     ///
@@ -1119,7 +1219,7 @@ impl<'a> Lowerer<'a> {
                     .text
                     .clone()
                     .ok_or_else(|| self.err(node, "名字节点缺少文本"))?;
-                match self.resolve(&name) {
+                match self.resolve_and_capture(&name) {
                     Some(slot) => Ok(Place::Slot(slot)),
                     None => Err(self.err(node, format!("未定义的变量 {name}"))),
                 }
@@ -1338,10 +1438,10 @@ mod tests {
 
     #[test]
     fn unimplemented_construct_is_reported_by_name() {
-        // 闭包仍在下一批；报错要点名是哪个构造，且带一句「尚未下降到 MIR」。
-        let error = lower_source("fn f() { let g = x => x + 1 }").unwrap_err();
+        // SwitchExpr / IfExpr 仍在下一批；报错要点名是哪个构造。
+        let error = lower_source("fn f() { let v = if true then 1 else 2 }").unwrap_err();
         assert!(error.message.contains("尚未下降到 MIR"), "{error}");
-        assert!(error.message.contains("Lambda"), "{error}");
+        assert!(error.message.contains("IfExpr"), "{error}");
     }
 
     #[test]
@@ -1459,6 +1559,52 @@ mod tests {
             }
             other => panic!("期望 Tuple，得到 {other:?}"),
         }
+    }
+
+    #[test]
+    fn lambda_becomes_closure_with_params() {
+        let mir = lower("fn f() { let g = x => x + 1 }");
+        assert_eq!(mir.closures.len(), 1, "应当登记一个闭包");
+        let closure = &mir.closures[0];
+        assert_eq!(closure.params.len(), 1);
+        assert_eq!(closure.params[0].0, "x");
+        assert!(closure.captured.is_empty(), "没有引用外层变量时不该有捕获");
+    }
+
+    #[test]
+    fn lambda_captures_outer_binding() {
+        let mir = lower("fn f() { let base = 10\n let g = x => x + base }");
+        assert_eq!(mir.closures.len(), 1);
+        let closure = &mir.closures[0];
+        assert_eq!(closure.captured.len(), 1, "应当捕获 base 一个槽");
+        // 捕获的是 base 的槽，不是 x 的槽。
+        let base_slot = match &only_fn(&mir).body.stmts[0] {
+            Stmt::Decl { slot, .. } => *slot,
+            other => panic!("期望 Decl，得到 {other:?}"),
+        };
+        assert_eq!(closure.captured[0], base_slot);
+    }
+
+    #[test]
+    fn lambda_with_block_body_keeps_statements() {
+        let mir = lower("fn f() { let g = x => { let y = x * 2\n y + 1 } }");
+        let closure = &mir.closures[0];
+        assert_eq!(closure.body.stmts.len(), 2, "块体里应当是 let + 表达式语句");
+        // 注意：AST 把 `y + 1` 归成 ExprStmt，所以块的尾表达式是 None——
+        // 这是解析器的既有行为（块尾只在极少数形态下才产出裸表达式），不是下降丢东西。
+        assert!(
+            matches!(closure.body.stmts[1], Stmt::Expr(_)),
+            "最后一条应当是表达式语句：{:?}",
+            closure.body.stmts[1]
+        );
+    }
+
+    #[test]
+    fn lambda_does_not_capture_its_own_params() {
+        let mir = lower("fn f() { let g = (a, b) => a + b }");
+        let closure = &mir.closures[0];
+        assert_eq!(closure.params.len(), 2);
+        assert!(closure.captured.is_empty(), "自己的形参不算捕获");
     }
     #[test]
     fn float_literal_keeps_its_source_text() {
