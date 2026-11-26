@@ -150,6 +150,9 @@ pub fn format_source(src: &str) -> String {
     // 先把两种列表字面量定点规范成 0004 的带空格写法：越早做，后面的对齐列
     // 才能按最终宽度计算（否则注释列会短一截）。
     let src = normalize_list_literals(&src);
+    // 元组字面量 / 解构模式 `(a, b)`：逗号后一个空格、括号内不留空白、不换行
+    // （见 0004「元组」）。调用括号 `f(a, b)` 不动——紧贴前一个值就是调用。
+    let src = normalize_tuple_literals(&src);
     let raw: Vec<&str> = src.split('\n').collect();
     let mask = string_mask_raw(&raw);
     let mut lines: Vec<String> = raw
@@ -236,6 +239,167 @@ fn normalize_list_literals(src: &str) -> String {
     }
     out.push_str(&src[copied..]);
     out
+}
+
+/// 元组字面量与解构模式的定点规范化：`(a,b)` / `( a , b )` → `(a, b)`。
+///
+/// 规则（见 0004「元组」）：
+/// - 逗号后恰好一个空格，括号内侧不留空白；
+/// - 跨行片段整体不动（元组是单行语法，换行由用户自己负责）；
+/// - 没有顶层逗号的 `(expr)` 是**分组**，不是元组，整体不动；
+/// - 紧贴前一个值、且前一个值不是关键字的 `(` 是**调用括号**（`f(a, b)`），不动。
+///
+/// 元素内的空格复用 `render_inline`（与 `normalize_spacing` 同一套 `needs_space`），
+/// 元素本身是括号组时递归处理，避免 `((1,2), 3)` 只规范外层。
+fn normalize_tuple_literals(src: &str) -> String {
+    use crate::lexer::{lex, TokenKind};
+
+    let Ok(tokens) = lex(src) else {
+        return src.to_string();
+    };
+    let sig: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            !matches!(
+                t.kind,
+                TokenKind::Whitespace | TokenKind::Newline | TokenKind::Comment | TokenKind::Eof
+            )
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    let mut out = String::with_capacity(src.len());
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < sig.len() {
+        if tokens[sig[i]].text(src) != "(" {
+            i += 1;
+            continue;
+        }
+        let open = tokens[sig[i]];
+        let Some(close) = matching_paren(src, &tokens, &sig, i) else {
+            i += 1;
+            continue;
+        };
+        let shut = tokens[sig[close]];
+        if src[open.end..shut.start].contains('\n') || is_call_paren(src, &tokens, &sig, i) {
+            i = close + 1;
+            continue;
+        }
+        match render_tuple_group(src, &tokens, &sig[i + 1..close]) {
+            Some(rewritten) => {
+                out.push_str(&src[copied..open.start]);
+                out.push_str(&rewritten);
+                copied = shut.end;
+            }
+            None => {}
+        }
+        i = close + 1;
+    }
+    out.push_str(&src[copied..]);
+    out
+}
+
+/// `sig[at]` 处的 `(` 配对的 `)` 在 `sig` 里的下标。
+fn matching_paren(src: &str, tokens: &[Token], sig: &[usize], at: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (j, &k) in sig.iter().enumerate().skip(at) {
+        match tokens[k].text(src) {
+            "(" => depth += 1,
+            ")" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `(` 紧贴前一个值、且前一个值不是关键字 ⇒ 调用括号（`f(a, b)`），不按元组排版。
+///
+/// 关键字的判定是必要的：`var (a, b)` / `switch (a, b)` 的 `(` 虽然可能紧贴
+/// 关键字（`if(a, b)` 这类写法），但那里的括号组是模式 / 元组，不是调用。
+fn is_call_paren(src: &str, tokens: &[Token], sig: &[usize], at: usize) -> bool {
+    use crate::lexer::TokenKind;
+
+    if at == 0 {
+        return false;
+    }
+    let prev = tokens[sig[at - 1]];
+    let text = prev.text(src);
+    // 关键字后面一定是元组 / 模式，不是调用（`var (a, b)` / `if (a, b)`）
+    if matches!(
+        text,
+        "let" | "var" | "const" | "return" | "if" | "while" | "for" | "switch" | "when"
+            | "then" | "else" | "in" | "assert" | "and" | "or" | "not" | "is" | "by"
+    ) {
+        return false;
+    }
+    matches!(
+        prev.kind,
+        TokenKind::Ident
+            | TokenKind::Number
+            | TokenKind::Str
+            | TokenKind::RawStr
+            | TokenKind::Backtick
+    ) || matches!(text, ")" | "]" | "}")
+}
+
+/// 渲染一个完整括号组（含两侧括号）；`inner` 是括号内的有效 token 下标。
+/// 返回 `None` 表示不是元组（没有顶层逗号 ⇒ 分组）或形状不认识（保持原样）。
+fn render_tuple_group(src: &str, tokens: &[Token], inner: &[usize]) -> Option<String> {
+    if inner.is_empty() {
+        return None;
+    }
+    // 按顶层逗号切元素
+    let mut elements: Vec<&[usize]> = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (pos, &k) in inner.iter().enumerate() {
+        match tokens[k].text(src) {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            "," if depth == 0 => {
+                if pos == start {
+                    return None;
+                }
+                elements.push(&inner[start..pos]);
+                start = pos + 1;
+            }
+            _ => {}
+        }
+    }
+    // 尾随逗号 `(1, 2,)` 还没定义语义，整体保持原样
+    if start == inner.len() {
+        return None;
+    }
+    elements.push(&inner[start..]);
+    // 没有顶层逗号 ⇒ 普通分组 `(expr)`
+    if elements.len() < 2 {
+        return None;
+    }
+    let mut rendered = Vec::with_capacity(elements.len());
+    for element in &elements {
+        rendered.push(render_tuple_element(src, tokens, element)?);
+    }
+    Some(format!("({})", rendered.join(", ")))
+}
+
+/// 渲染一个元组元素：本身是括号组就递归，否则按 `needs_space` 归一。
+fn render_tuple_element(src: &str, tokens: &[Token], element: &[usize]) -> Option<String> {
+    if tokens[element[0]].text(src) == "(" {
+        let close = matching_paren(src, tokens, element, 0)?;
+        if close + 1 == element.len() {
+            if let Some(inner) = render_tuple_group(src, tokens, &element[1..close]) {
+                return Some(inner);
+            }
+        }
+    }
+    Some(render_inline(src, tokens, element))
 }
 
 /// 找到 `sig[at]` 处的 `[` 所配对的 `]` 在 `sig` 里的下标。
@@ -1143,6 +1307,63 @@ mod spacing_tests {
             "let xs = [a<=b, c]\n",
         ];
         for src in samples {
+            let once = format_source(src);
+            assert_eq!(format_source(&once), once, "not idempotent for {src:?}");
+        }
+    }
+
+    // ---- 元组（0004「元组」）：逗号后一个空格、括号内不留空白、不换行 ----
+
+    #[test]
+    fn tuple_literals_get_one_space_after_each_comma() {
+        assert_eq!(format_source("let t = (1,2)\n"), "let t = (1, 2)\n");
+        assert_eq!(format_source("let t = ( 1 , 2 )\n"), "let t = (1, 2)\n");
+        assert_eq!(
+            format_source("let t = (\"a\",true)\n"),
+            "let t = (\"a\", true)\n"
+        );
+        // 嵌套元组逐层规范
+        assert_eq!(
+            format_source("let t = ((1,2),3)\n"),
+            "let t = ((1, 2), 3)\n"
+        );
+    }
+
+    /// 解构模式与元组字面量同一条规则：`var (a,b)` → `var (a, b)`。
+    #[test]
+    fn destructuring_patterns_are_formatted_like_tuples() {
+        assert_eq!(
+            format_source("var (a,b) = (1,2)\n"),
+            "var (a, b) = (1, 2)\n"
+        );
+        assert_eq!(
+            format_source("let ( x ,y ) = (1,2)\n"),
+            "let (x, y) = (1, 2)\n"
+        );
+        // 嵌套解构
+        assert_eq!(
+            format_source("var (a,(b,c)) = (1,(2,3))\n"),
+            "var (a, (b, c)) = (1, (2, 3))\n"
+        );
+    }
+
+    /// 不归一的形状：调用括号、普通分组、跨行元组。
+    #[test]
+    fn tuple_formatting_leaves_calls_groups_and_multiline_alone() {
+        // 调用括号不动（`f(a, b)` 本来就有空格，`f(a,b)` 不归这里是另一条规则）
+        assert_eq!(format_source("let t = f(1,2)\n"), "let t = f(1,2)\n");
+        // 没有顶层逗号 ⇒ 分组
+        assert_eq!(format_source("let t = ( 1 + 2 )\n"), "let t = ( 1 + 2 )\n");
+        // 跨行元组整体不动
+        assert_eq!(
+            format_source("let t = (1,\n2)\n"),
+            "let t = (1,\n2)\n"
+        );
+    }
+
+    #[test]
+    fn tuple_formatting_is_idempotent() {
+        for src in ["var (a,b) = (1,2)\n", "let t = ((1,2),3)\n", "let t = ( 1 , 2 )\n"] {
             let once = format_source(src);
             assert_eq!(format_source(&once), once, "not idempotent for {src:?}");
         }

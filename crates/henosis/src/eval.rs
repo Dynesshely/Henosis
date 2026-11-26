@@ -478,6 +478,17 @@ pub fn run_modules(units: &[(String, String)]) -> R<String> {
             message: error.message.clone(),
         });
     }
+    if let Some(error) = crate::check::tuple_errors(&parsed_entry.root).first() {
+        let byte = parsed_entry
+            .tokens
+            .get(error.start)
+            .map(|t| t.start)
+            .unwrap_or(0);
+        return Err(RuntimeError {
+            line: line_of(entry, byte),
+            message: error.message.clone(),
+        });
+    }
     let mut interp = Interp::new(entry, &parsed_entry);
     for (_, src) in units {
         let parsed = parse(src);
@@ -537,6 +548,19 @@ pub fn run(src: &str) -> R<String> {
     // 分区循环的编译期规则（0031 D7.2）在 run 路径上也要生效：
     // lint 不是必跑步骤，不能指望用户先跑一遍。
     if let Some(error) = crate::check::partition_errors(&parsed.root).first() {
+        let byte = parsed
+            .tokens
+            .get(error.start)
+            .map(|t| t.start)
+            .unwrap_or(0);
+        return Err(RuntimeError {
+            line: line_of(src, byte),
+            message: error.message.clone(),
+        });
+    }
+    // 元组解构的编译期规则（0004「元组」）：个数不匹配要在**运行前**报出来，
+    // 不能等右值求完了才在绑定阶段发现（那时副作用已经发生了）。
+    if let Some(error) = crate::check::tuple_errors(&parsed.root).first() {
         let byte = parsed
             .tokens
             .get(error.start)
@@ -759,6 +783,9 @@ fn sig_type_of_value(value: &Value) -> crate::overload::SigType {
         | Value::Fn(_)
         | Value::Ast(_)
         | Value::Cell(_) => SigType::Unknown,
+        // 重载签名里没有元组类型（`(Integer, Integer)` 还没进 SigType），
+        // 所以元组实参和闭包同一档：类型无法确定，按 Unknown 放行（不误报）。
+        Value::Tuple(_) => SigType::Unknown,
     }
 }
 
@@ -1124,6 +1151,66 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// 解构绑定：把一个值按模式拆开，逐个写进当前作用域（见 0004「元组」）。
+    ///
+    /// 最简单的层级结构：Pattern 包装 → Tuple → 元素（Name / 嵌套 Tuple / `_`）。
+    /// 元素个数不匹配在**编译期**就该被 check 报掉；这里是运行期兜底（右值来自
+    /// 函数调用时长度只有运行期才知道），必须是明确错误而不是静默截断。
+    fn bind_pattern(
+        &mut self,
+        pattern: &Node,
+        value: Value,
+        mutable: bool,
+        start: usize,
+    ) -> R<()> {
+        match pattern.kind {
+            // Pattern 只是包装一层，真正形态在子节点
+            NodeKind::Pattern => match pattern.children.first() {
+                Some(inner) => {
+                    let inner = inner.clone();
+                    self.bind_pattern(&inner, value, mutable, start)
+                }
+                None => Err(self.err(start, "解构模式为空")),
+            },
+            NodeKind::Wildcard => Ok(()),
+            NodeKind::Name => {
+                let name = pattern.text.clone().unwrap_or_default();
+                self.bind(&name, value, mutable);
+                Ok(())
+            }
+            NodeKind::Tuple => {
+                let Value::Tuple(items) = value else {
+                    return Err(self.err(
+                        start,
+                        format!(
+                            "元组解构的右值必须是元组，得到 {value}（写成 (a, b) = … 时右侧必须是元组）"
+                        ),
+                    ));
+                };
+                let expected = pattern.children.len();
+                if items.len() != expected {
+                    return Err(self.err(
+                        start,
+                        format!(
+                            "元组解构的元素个数不匹配：模式期望 {expected} 个，右值给出 {} 个",
+                            items.len()
+                        ),
+                    ));
+                }
+                let elements = pattern.children.clone();
+                for (element, item) in elements.iter().zip(items) {
+                    self.bind_pattern(element, item, mutable, start)?;
+                }
+                Ok(())
+            }
+            // 字面量模式 / 调用模式在第一阶段没有定义：明确拒绝，不静默跳过
+            other => Err(self.err(
+                start,
+                format!("解构模式只支持名字与嵌套元组，这里是 {}", other.as_str()),
+            )),
+        }
+    }
+
     /// `$name(args)$` 的展开：形参换成实参语法，宏体局部改名（见 0027）。
     fn expand_macro(&mut self, node: &Node) -> R<Value> {
         if self.expand_depth >= crate::meta::MACRO_MAX_DEPTH {
@@ -1185,6 +1272,38 @@ impl<'a> Interp<'a> {
     fn exec_stmt(&mut self, node: &Node) -> R<Flow> {
         self.tick()?;
         match node.kind {
+            // 解构声明 `var (a, b) = (1, 2)`：先求一次右值，再逐个绑定
+            NodeKind::Decl if node.text.is_none() => {
+                let pattern = node
+                    .children
+                    .iter()
+                    .find(|c| c.kind == NodeKind::Pattern)
+                    .ok_or_else(|| self.err(node.start, "解构声明缺少模式"))?;
+                let keyword = self
+                    .tokens
+                    .get(node.start)
+                    .map(|t| t.text(self.src).to_string())
+                    .unwrap_or_default();
+                let mutable = keyword == "var";
+                let value_node = node.children.iter().rev().find(|c| {
+                    !matches!(
+                        c.kind,
+                        NodeKind::Pattern
+                            | NodeKind::Type
+                            | NodeKind::TypeNullable
+                            | NodeKind::DecoratedType
+                    )
+                });
+                let value = match value_node {
+                    Some(expr) => self.eval(expr)?,
+                    // 没有初值的解构声明没有意义（解构就是把右值拆开）
+                    None => {
+                        return Err(self.err(node.start, "解构声明缺少初值（右边必须是元组）"))
+                    }
+                };
+                self.bind_pattern(pattern, value, mutable, node.start)?;
+                Ok(Flow::Value(Value::Unit))
+            }
             NodeKind::Decl => {
                 let name = node.text.clone().unwrap_or_default();
                 let keyword = self
@@ -2017,8 +2136,37 @@ fn node_span(node: &Node) -> usize {
                         .get(i as usize)
                         .cloned()
                         .ok_or_else(|| self.err(node.start, format!("下标越界: {i}"))),
+                    // 元组下标：负下标与越界都是**运行时错误**，绝不返回 null
+                    // （元组长度的意义在类型里，越界就是写错了）
+                    (Value::Tuple(items), Value::Int(i)) => {
+                        if i < 0 {
+                            return Err(self.err(
+                                node.start,
+                                format!("元组下标越界: {i}（元组长度 {}）", items.len()),
+                            ));
+                        }
+                        items.get(i as usize).cloned().ok_or_else(|| {
+                            self.err(
+                                node.start,
+                                format!("元组下标越界: {i}（元组长度 {}）", items.len()),
+                            )
+                        })
+                    }
+                    // 元组不可变：读可以，写必须是明确错误（见 0004「元组」）
+                    (Value::Tuple(_), other) => Err(self.err(
+                        node.start,
+                        format!("元组下标必须是整数，得到 {other}"),
+                    )),
                     _ => Err(self.err(node.start, "只支持列表下标")),
                 }
+            }
+            // `(a, b)` 构造元组：逐元素求值，左到右（与 List 同一求值顺序，见 0028）
+            NodeKind::Tuple => {
+                let mut items = Vec::with_capacity(node.children.len());
+                for child in &node.children {
+                    items.push(self.eval(child)?);
+                }
+                Ok(Value::Tuple(items))
             }
             NodeKind::Call => self.eval_call(node),
             NodeKind::DotName => Ok(Value::Str(node.text.clone().unwrap_or_default())),
@@ -2386,6 +2534,14 @@ fn node_span(node: &Node) -> usize {
         let Some(target) = self.lookup(&name) else {
             return Err(self.err(node.start, format!("未定义的变量 {name}")));
         };
+        // 元组不可变：`t[0] = 9` 必须是明确错误，而不是「不是列表」这种含糊说法。
+        // 判定必须早于下面的 as_list 探测，否则会落到「不是列表或下标越界」。
+        if matches!(target, Value::Tuple(_)) {
+            return Err(self.err(
+                node.start,
+                format!("元组不可变，不能写 {name}[{index}]（见 0004「元组」）"),
+            ));
+        }
         let Some(current) = self
             .lookup(&name)
             .and_then(|value| value.as_list().and_then(|items| items.get(index.max(0) as usize).cloned()))
@@ -2829,6 +2985,8 @@ impl<'a> Interp<'a> {
                 Err(self.err(node.start, format!("没有字段 {field_name}")))
             }
             (Value::List(shared), "length") => Ok(Value::Int(shared.borrow().len() as i128)),
+            // 元组长度与 List / Map 同口径：元素个数
+            (Value::Tuple(items), "length") => Ok(Value::Int(items.len() as i128)),
             (Value::Cell(inner), "value") => Ok(inner.borrow().clone()),
             (Value::Map(entries), "length") => Ok(Value::Int(entries.len() as i128)),
             (Value::Map(entries), key) => entries
@@ -6128,6 +6286,165 @@ print(classify(.dns))
         let src = "fn sums(xs: List<Integer>, n: Integer) -> List<Integer> {\n    var out = [ ... n ]\n    for i, x in xs with n parts {\n        out[i] += x\n    }\n    out\n}\nprint(sums([1, 2, 3, 4, 5, 6, 7], 3))\n";
         assert_eq!(out(src), "[6, 9, 13]\n");
     }
+
+    // ---- 元组（0004「元组」）：第一阶段只有解释器实现 ----
+
+    /// 构造 + 打印：`(1, 2)` 与 List 的 `[1, 2]` 必须看起来不一样。
+    #[test]
+    fn tuple_construction_and_display() {
+        assert_eq!(out("let t = (1, 2)\nprint(t)\n"), "(1, 2)\n");
+        assert_eq!(out("print((\"a\", true, 1.5))\n"), "(a, true, 1.5)\n");
+        assert_eq!(out("print([1, 2])\n"), "[1, 2]\n");
+    }
+
+    /// 整数下标读第 N 个元素；异构元组的每个位置保留自己的类型。
+    #[test]
+    fn tuple_index_reads_by_position() {
+        assert_eq!(out("let t = (1, 2)\nprint(t[0])\nprint(t[1])\n"), "1\n2\n");
+        let src = "let t = (\"x\", 2, true)\nprint(t[0])\nprint(t[1] + 1)\nprint(t[2])\n";
+        assert_eq!(out(src), "x\n3\ntrue\n");
+    }
+
+    /// 越界（含负下标）是**运行时错误**，绝不返回 null。
+    #[test]
+    fn tuple_index_out_of_range_is_an_error() {
+        let error = run("let t = (1, 2)\nprint(t[5])\n").unwrap_err();
+        assert_eq!(error.line, 2);
+        assert!(error.message.contains("元组下标越界: 5"), "{}", error.message);
+        assert!(error.message.contains("元组长度 2"), "{}", error.message);
+        let error = run("let t = (1, 2)\nprint(t[-1])\n").unwrap_err();
+        assert!(error.message.contains("元组下标越界: -1"), "{}", error.message);
+        // 非整数下标同样是明确错误
+        let error = run("let t = (1, 2)\nprint(t[\"a\"])\n").unwrap_err();
+        assert!(error.message.contains("元组下标必须是整数"), "{}", error.message);
+    }
+
+    /// `t.length` 与 List / Map 同口径：元素个数。
+    #[test]
+    fn tuple_length_matches_list_semantics() {
+        assert_eq!(out("let t = (1, 2, 3)\nprint(t.length)\n"), "3\n");
+        // 注意：`()` 与 `(1,)` 都不是元组（前者是空分组、后者按尾随逗号读到 `1`），
+        // 因此长度的下限在这里没有用例——单元素元组的写法第一阶段还没定义。
+    }
+
+    /// 相等逐元素比较（与 List 同口径）；跨类型不等而不是报错。
+    #[test]
+    fn tuple_equality_is_elementwise() {
+        assert_eq!(out("print((1, 2) == (1, 2))\n"), "true\n");
+        assert_eq!(out("print((1, 2) == (1, 3))\n"), "false\n");
+        assert_eq!(out("print((1, 2) != (1, 2))\n"), "false\n");
+        assert_eq!(out("print((1, 2) == [1, 2])\n"), "false\n");
+        // 嵌套元组也逐层比较
+        assert_eq!(out("print((1, (2, 3)) == (1, (2, 3)))\n"), "true\n");
+    }
+
+    /// `var (a, b) = …`：两个名字都进当前作用域，且都可重新赋值。
+    #[test]
+    fn destructuring_var_binds_both_names() {
+        assert_eq!(out("var (a, b) = (1, 2)\nprint(a)\nprint(b)\n"), "1\n2\n");
+        assert_eq!(out("var (a, b) = (1, 2)\nb = 7\nprint(a + b)\n"), "8\n");
+        // 右值来自函数调用时长度只有运行期才知道：同样成立
+        assert_eq!(
+            out("fn pair() {\n    (3, 4)\n}\nvar (a, b) = pair()\nprint(a * b)\n"),
+            "12\n"
+        );
+    }
+
+    /// `let (x, y) = …`：解构出来的名字与普通 let 一样不可变。
+    #[test]
+    fn destructuring_let_bindings_are_immutable() {
+        assert_eq!(out("let (x, y) = (1, 2)\nprint(x + y)\n"), "3\n");
+        let error = run("let (x, y) = (1, 2)\nx = 3\n").unwrap_err();
+        assert_eq!(error.message, "x 是不可变绑定");
+    }
+
+    /// 元素个数不匹配是**编译期**错误（run 在求值前就拦下来），文案指出期望与实给。
+    #[test]
+    fn destructuring_count_mismatch_is_a_compile_time_error() {
+        let error = run("var (a, b) = (1, 2, 3)\n").unwrap_err();
+        assert_eq!(error.line, 1);
+        assert!(
+            error.message.contains("元组解构的元素个数不匹配：模式期望 2 个，右值给出 3 个"),
+            "{}",
+            error.message
+        );
+        // 少给也一样
+        let error = run("var (a, b, c) = (1, 2)\n").unwrap_err();
+        assert!(error.message.contains("模式期望 3 个，右值给出 2 个"), "{}", error.message);
+        // 右值根本不是元组：运行期明确错误（静态看不出来，不猜）
+        let error = run("var (a, b) = 5\n").unwrap_err();
+        assert!(error.message.contains("右值必须是元组"), "{}", error.message);
+    }
+
+    /// 元组不可变：`t[0] = 9` 是明确错误，文案说清是「元组不可变」而不是「不是列表」。
+    #[test]
+    fn tuple_elements_are_immutable() {
+        let error = run("let t = (1, 2)\nt[0] = 9\n").unwrap_err();
+        assert_eq!(error.line, 2);
+        assert!(error.message.contains("元组不可变"), "{}", error.message);
+        assert!(error.message.contains("t[0]"), "{}", error.message);
+        // 复合赋值同样拒绝
+        let error = run("var t = (1, 2)\nt[0] += 9\n").unwrap_err();
+        assert!(error.message.contains("元组不可变"), "{}", error.message);
+    }
+
+    /// 嵌套解构：第一阶段**做了**，逐层拆开（见 0004「元组」）。
+    #[test]
+    fn nested_destructuring_unpacks_each_level() {
+        let src = "var (a, (b, c)) = (1, (2, 3))\nprint(a)\nprint(b)\nprint(c)\n";
+        assert_eq!(out(src), "1\n2\n3\n");
+        // 内层个数不匹配同样在编译期拦下
+        let error = run("var (a, (b, c)) = (1, (2, 3, 4))\n").unwrap_err();
+        assert!(error.message.contains("元素个数不匹配"), "{}", error.message);
+    }
+
+    /// 类型标注：第一阶段**不做**，但必须明确报错（不是静默丢掉标注）。
+    #[test]
+    fn destructuring_type_annotation_is_rejected_explicitly() {
+        let parsed = parse("let (a, b): (Integer, Integer) = (1, 2)\n");
+        let message = parsed
+            .diags
+            .iter()
+            .map(|d| d.message.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(message.contains("元组解构的显式类型标注尚未支持"), "{message}");
+        // run 会把解析诊断报成语法错误，而不是跑出一个「看起来成功」的结果
+        let error = run("let (a, b): (Integer, Integer) = (1, 2)\n").unwrap_err();
+        assert!(error.message.contains("语法错误"), "{}", error.message);
+        assert!(error.message.contains("尚未支持"), "{}", error.message);
+    }
+
+    /// 元组作为参数 / 返回值没有类型可写：`fn pair() -> (Integer, Integer)` 明确报错。
+    #[test]
+    fn tuple_return_annotation_is_rejected_explicitly() {
+        let parsed = parse("fn pair() -> (Integer, Integer) {\n    (1, 2)\n}\n");
+        let message = parsed
+            .diags
+            .iter()
+            .map(|d| d.message.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(message.contains("元组类型 (A, B) 尚未支持"), "{message}");
+        let error = run("fn pair() -> (Integer, Integer) {\n    (1, 2)\n}\n").unwrap_err();
+        assert!(error.message.contains("语法错误"), "{}", error.message);
+    }
+
+    /// 元组可以装进 List、可以作为函数体尾值（无标注时两侧都不需要类型名）。
+    #[test]
+    fn tuple_is_a_first_class_value_where_no_annotation_is_needed() {
+        assert_eq!(out("let ps = [(1, 2), (3, 4)]\nprint(ps[1][0])\n"), "3\n");
+        assert_eq!(
+            out("fn pair() {\n    (7, 8)\n}\nlet t = pair()\nprint(t[0] + t[1])\n"),
+            "15\n"
+        );
+        // 解构函数的返回值
+        assert_eq!(
+            out("fn pair() {\n    (7, 8)\n}\nvar (a, b) = pair()\nprint(a)\nprint(b)\n"),
+            "7\n8\n"
+        );
+    }
+
     /// continue 合法：只放弃当前元素，其它元素照常处理。
     #[test]
     fn partition_body_allows_continue() {

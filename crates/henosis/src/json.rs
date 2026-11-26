@@ -775,6 +775,15 @@ fn from_value_at(value: &Value, path: String, depth: usize) -> Result<Json, Json
         Value::Iter(_) => {
             return Err(JsonErrorInfo::shape(path, "迭代器不能序列化为 JSON"));
         }
+        // 元组按**数组**序列化：位置信息在 JSON 里没有别的载体，
+        // 元素顺序就是元组的位置顺序（与 Python 的 tuple → JSON array 同口径）。
+        Value::Tuple(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                out.push(from_value_at(item, push_pointer(&path, &index.to_string()), depth + 1)?);
+            }
+            Json::Arr(out)
+        }
     })
 }
 
@@ -1022,6 +1031,13 @@ fn to_json(value: &Value, depth: usize) -> Result<Json, String> {
         Value::Iter(_) => return Err("迭代器不能序列化为 JSON".into()),
         Value::Json(tree) => (**tree).clone(),
         Value::JsonError(info) => Json::Str(info.message.clone()),
+        // 元组 → JSON 数组（与 from_value 那个方向同一条规则）
+        Value::Tuple(items) => Json::Arr(
+            items
+                .iter()
+                .map(|v| to_json(v, depth + 1))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
     })
 }
 

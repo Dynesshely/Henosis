@@ -171,6 +171,31 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
     collect_decls(&parsed.root, &mut decls);
     for node in decls {
         if node.kind == NodeKind::Decl {
+            // 解构声明 `var (a, b) = …` 的每个名字都是独立绑定（见 0004「元组」）：
+            // 与普通 `let a` 一样，没被用到就报 unused-variable。
+            if node.text.is_none() {
+                let mut names = Vec::new();
+                for child in &node.children {
+                    if child.kind == NodeKind::Pattern {
+                        crate::check::pattern_names(child, &mut names);
+                    }
+                }
+                for (name, start) in names {
+                    if used.contains(name.as_str()) || name.starts_with('_') {
+                        continue;
+                    }
+                    let byte = parsed.tokens.get(start).map(|t| t.start).unwrap_or(0);
+                    out.push(Diagnostic {
+                        line: line_of(src, byte),
+                        column: column_of(src, byte),
+                        length: name.chars().count(),
+                        severity: Severity::Warning,
+                        code: "unused-variable",
+                        message: format!("{name} 定义后未使用"),
+                    });
+                }
+                continue;
+            }
             if let Some(name) = &node.text {
                 if !used.contains(name.as_str()) && !name.starts_with('_') {
                     let byte = parsed.tokens.get(node.start).map(|t| t.start).unwrap_or(0);
@@ -612,6 +637,34 @@ mod tests {
     #[test]
     fn reports_unused_binding() {
         assert_eq!(codes("let unused = 1\n"), vec!["unused-variable"]);
+    }
+
+    /// 元组解构（0004「元组」）：
+    /// 1. 每个名字都是绑定，未使用要照常报 unused-variable；
+    /// 2. 个数不匹配由 check 层报出（lint 汇总 check 诊断，不重复实现一套规则）。
+    #[test]
+    fn destructuring_uses_the_check_layer_and_normal_binding_rules() {
+        // 两个名字都用上了：干净
+        assert!(
+            lint("var (a, b) = (1, 2)\nprint(a)\nprint(b)\n").is_empty(),
+            "{:?}",
+            lint("var (a, b) = (1, 2)\nprint(a)\nprint(b)\n")
+        );
+        // 只用了一个：另一个按普通绑定报未使用
+        let found = lint("var (a, b) = (1, 2)\nprint(a)\n");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].code, "unused-variable");
+        assert!(found[0].message.contains('b'), "{found:?}");
+
+        // 个数不匹配：走 check 层（0004 要求编译期报）
+        let found = lint("var (a, b) = (1, 2, 3)\nprint(a)\nprint(b)\n");
+        let mismatch = found
+            .iter()
+            .find(|d| d.message.contains("元组解构的元素个数不匹配"))
+            .unwrap_or_else(|| panic!("{found:?}"));
+        assert_eq!(mismatch.code, "check");
+        assert_eq!(mismatch.severity, Severity::Error);
+        assert!(mismatch.message.contains("模式期望 2 个，右值给出 3 个"), "{mismatch:?}");
     }
 
     #[test]

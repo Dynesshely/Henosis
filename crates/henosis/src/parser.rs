@@ -342,6 +342,10 @@ impl<'a> Parser<'a> {
         if first == "(" {
             let save = self.pos;
             let save_diags = self.diags.len();
+            // 分组失败会走「整行吞掉」的兜底（stats.exprstmt_fallback +1），
+            // 那种情况绝不能当成 `(stmt)`：`(1, 2)` 是元组表达式语句，
+            // 吞掉后 tree 里只剩一个空 ExprStmt，run 直接拒执行。
+            let save_fallbacks = self.stats.exprstmt_fallback;
             self.pos += 1;
             // 这里对 `(` 逐层递归，**必须**走 enter_depth：否则 `((((...))))` 会按括号层数
             // 真递归下去，MAX_DEPTH 闸门永不触发（实测 20000 层括号直接爆栈，主线程也崩）。
@@ -355,11 +359,16 @@ impl<'a> Parser<'a> {
                 self.defer_when = saved_defer;
                 self.leave_depth();
                 self.skip_newlines();
-                if let Some(node) = inner {
-                    if self.at_punct(")") {
-                        self.pos += 1;
-                        return Some(node);
+                if self.stats.exprstmt_fallback == save_fallbacks {
+                    if let Some(node) = inner {
+                        if self.at_punct(")") {
+                            self.pos += 1;
+                            return Some(node);
+                        }
                     }
+                } else {
+                    // 内层是兜底产物：这不是 `(stmt)`，回退后按表达式重新解析。
+                    self.stats.exprstmt_fallback = save_fallbacks;
                 }
                 self.pos = save;
                 self.diags.truncate(save_diags);
@@ -445,15 +454,59 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         let mut children = Vec::new();
         let mut name: Option<String> = None;
-        if matches!(self.kind(), TokenKind::Ident | TokenKind::Backtick) {
+        // 解构声明 `var (a, b) = (1, 2)`（见 0004「元组」）：声明位置接受元组模式。
+        // 名字留在 Pattern 子节点里（Decl.text 保持 None），避免把「一个名字」的
+        // 既有契约（symbols / eval / 后端都按单个 text 用）改成字符串拼接。
+        let mut destructuring = false;
+        if self.at_punct("(") {
+            let mut pattern = self.node(NodeKind::Pattern, self.pos);
+            match self.parse_pattern() {
+                Some(tuple) => {
+                    pattern.end = self.pos;
+                    pattern.children = vec![tuple];
+                    children.push(pattern);
+                    destructuring = true;
+                }
+                None => self.diag("解构声明缺少模式"),
+            }
+        } else if matches!(self.kind(), TokenKind::Ident | TokenKind::Backtick) {
             name = Some(self.text().to_string());
             self.pos += 1;
         }
         if self.at_punct(":") {
-            self.pos += 1;
-            match self.parse_type() {
-                Some(t) => children.push(t),
-                None => self.stats.type_fallback += 1,
+            if destructuring {
+                // 第一阶段不做元组解构的类型标注（`let (a, b): (Integer, Integer)`）：
+                // 明确报错，而不是把 `: (Integer, Integer)` 静默丢成不透明区间。
+                let at = self.tokens.get(self.pos).map(|t| t.start).unwrap_or(0);
+                self.diags.push(Diag {
+                    start: at,
+                    end: at,
+                    message: "元组解构的显式类型标注尚未支持（见 0004「元组」）：\
+写 let (a, b) = …，类型由右侧元组逐元素决定"
+                        .into(),
+                });
+                self.stats.type_fallback += 1;
+                // 跳到 `=`（跳过整段标注），声明结构仍然是「模式 + 初值」
+                self.pos += 1;
+                let mut depth = 0i32;
+                while !self.at_eof() {
+                    if self.kind() == TokenKind::Newline && depth == 0 {
+                        break;
+                    }
+                    match self.text() {
+                        "(" | "[" | "<" => depth += 1,
+                        ")" | "]" | ">" => depth -= 1,
+                        "=" if depth <= 0 => break,
+                        _ => {}
+                    }
+                    self.pos += 1;
+                }
+            } else {
+                self.pos += 1;
+                match self.parse_type() {
+                    Some(t) => children.push(t),
+                    None => self.stats.type_fallback += 1,
+                }
             }
         }
         if self.at_punct("=") {
@@ -1180,6 +1233,37 @@ impl<'a> Parser<'a> {
     fn parse_type_inner(&mut self) -> Option<Node> {
         self.skip_newlines();
         let start = self.pos;
+        // 元组类型 `(A, B)` 第一阶段没做（见 0004「元组」）：这里**明确报错**，
+        // 而不是让 parse_type_primary 直接失败、把整段标注丢成不透明区间。
+        if self.at_punct("(") {
+            let at = self.tokens.get(self.pos).map(|t| t.start).unwrap_or(0);
+            self.diags.push(Diag {
+                start: at,
+                end: at,
+                message: "元组类型 (A, B) 尚未支持（第一阶段只有解释器实现了元组值）：\
+请先把元组绑定到变量再用 t[0] / t[1] 取值（见 0004「元组」）"
+                    .into(),
+            });
+            self.stats.type_fallback += 1;
+            // 跳过整段 `( ... )`，让外层结构仍然是完整的（声明 / 函数头不碎）
+            let mut depth = 0i32;
+            while !self.at_eof() && self.kind() != TokenKind::Newline {
+                match self.text() {
+                    "(" => depth += 1,
+                    ")" => {
+                        depth -= 1;
+                        self.pos += 1;
+                        if depth <= 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                self.pos += 1;
+            }
+            return None;
+        }
         let mut node = self.parse_type_primary()?;
         while self.at_punct("?") {
             self.pos += 1;
@@ -2415,6 +2499,71 @@ mod tests {
         let node = expr_of("(a, b) => a + b");
         assert_eq!(node.kind, NodeKind::Lambda);
         assert_eq!(node.children.len(), 3);
+    }
+
+    // ---- 元组（0004「元组」）----
+
+    #[test]
+    fn tuple_expression_becomes_a_tuple_node() {
+        let node = expr_of("(1, 2)");
+        assert_eq!(node.kind, NodeKind::Tuple);
+        assert_eq!(node.children.len(), 2);
+        assert_eq!(render(&node), "Tuple(1 2)");
+        // 嵌套元组逐层都是 Tuple
+        let node = expr_of("(1, (2, 3))");
+        assert_eq!(node.kind, NodeKind::Tuple);
+        assert_eq!(node.children[1].kind, NodeKind::Tuple);
+    }
+
+    /// 语句级的 `(1, 2)` 是元组表达式语句，不能落进「整行吞掉」的兜底：
+    /// 兜底产物会被 run 拒执行（tree 里也只剩一个空 ExprStmt）。
+    #[test]
+    fn statement_level_tuple_is_not_fallback() {
+        let r = parse("(1, 2)
+");
+        assert_eq!(r.stats.exprstmt_fallback, 0);
+        let stmt = &r.root.children[0];
+        assert_eq!(stmt.kind, NodeKind::ExprStmt);
+        assert_eq!(stmt.children[0].kind, NodeKind::Tuple);
+    }
+
+    /// 解构声明：名字收在 Pattern → Tuple 里，Decl.text 保持 None。
+    #[test]
+    fn destructuring_declaration_keeps_names_in_a_pattern() {
+        let r = parse("var (a, b) = (1, 2)
+");
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        let decl = &r.root.children[0];
+        assert_eq!(decl.kind, NodeKind::Decl);
+        assert!(decl.text.is_none(), "{:?}", decl.text);
+        let pattern = &decl.children[0];
+        assert_eq!(pattern.kind, NodeKind::Pattern);
+        assert_eq!(pattern.children[0].kind, NodeKind::Tuple);
+        assert_eq!(pattern.children[0].children.len(), 2);
+        assert_eq!(decl.children[1].kind, NodeKind::Tuple);
+    }
+
+    /// 元组类型第一阶段没做：必须报明确诊断，而不是静默把标注丢成不透明区间。
+    #[test]
+    fn tuple_type_annotations_are_rejected_with_a_diag() {
+        let r = parse("fn pair() -> (Integer, Integer) {
+    (1, 2)
+}
+");
+        assert!(
+            r.diags.iter().any(|d| d.message.contains("元组类型 (A, B) 尚未支持")),
+            "{:?}",
+            r.diags
+        );
+        let r = parse("let (a, b): (Integer, Integer) = (1, 2)
+");
+        assert!(
+            r.diags
+                .iter()
+                .any(|d| d.message.contains("元组解构的显式类型标注尚未支持")),
+            "{:?}",
+            r.diags
+        );
     }
 
     fn first_decl_type(src: &str) -> Node {
