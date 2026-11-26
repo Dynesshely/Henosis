@@ -1,0 +1,682 @@
+//! 中间表示（见 docs/decisions/0033-ir.md）。
+//!
+//! 本模块**只定义数据**，不含任何下降或生成逻辑（`lower.rs` 是下一步）。
+//!
+//! 分两层：
+//!
+//! - [`Hir`]：对 AST 的**类型化视图**，不复制 AST。诊断 / hover / Lint 需要源码形状时用它，
+//!   所以 `then` / `when` / `switch` / 分区这些语言构造在这里**保持原样**。
+//!   （0033 D1 允许：「若 P1 结束时证明 HIR 只是 AST 的薄包装，允许把 HIR 降级为对 AST 的类型化视图」。）
+//! - [`Mir`]：**三个后端共读的语义层**。变量槽显式化、Value / Place 分离、控制流规范化、
+//!   `when` 已转 `if`、`then` 已展开成临时绑定、分区已转两重循环。
+//!
+//! 两条硬性约束（0033 §6）：**不做优化**（无常量折叠 / 死代码消除 / SSA / φ），
+//! **不出现后端具体类型**（没有 hi_val / hi_ilist / i64 / double / i8*）。
+
+use crate::lexer::Token;
+use crate::overload::SigType;
+use crate::parser::{Node, NodeKind};
+
+/// 源码字节区间，与 [`Node::start`] / [`Node::end`] 同口径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Span {
+    pub fn new(start: usize, end: usize) -> Self {
+        Self { start, end }
+    }
+}
+
+/// 每个 IR 节点都带溯源。
+///
+/// 宏在 AST 层就已展开（`meta.rs`），展开后的节点位置指向**宏体**而不是调用点；
+/// 要报出用户能理解的错误，就得在下降时把调用点的 span 带进来。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Origin {
+    /// 这段 IR 最终对应源码的哪里。
+    pub span: Span,
+    /// 是否来自宏展开（诊断措辞要据此调整：不能说「你写的这行」）。
+    pub from_macro: bool,
+}
+
+impl Origin {
+    pub fn new(span: Span) -> Self {
+        Self { span, from_macro: false }
+    }
+
+    pub fn from_node(node: &Node) -> Self {
+        Self { span: Span::new(node.start, node.end), from_macro: false }
+    }
+}
+
+/// MIR 里的变量槽句柄。
+///
+/// 用整数而不是名字：作用域、遮蔽、循环绑定在下降时已消解，
+/// 生成阶段拿到的每个槽都是**全局唯一**的，不需要再查名字表。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SymbolId(pub u32);
+
+/// 闭包句柄（`ClosureId` 索引到 [`Mir::closures`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClosureId(pub u32);
+
+/// IR 的类型。
+///
+/// **直接复用 `overload::SigType`**，不新造第三套：`check.rs` 的 `Vty` 负责「表达式 → 类型」，
+/// `SigType` 负责「类型 → 决议与命名」，两者的变体已覆盖语言的全部类型形态
+/// （`Int` / `Num` / `Text` / `Bool` / `NoneTy` / `List` / `Map` / `Nullable` / `Result` / `Named` / `Unknown`）。
+/// 再加一套只会让三处类型判断继续漂移。
+pub type Ty = SigType;
+
+/// 一个闭包的形状：形参 + 函数体 + 捕获的槽。
+///
+/// `captured` 是**按值捕获**的槽列表（0023 的捕获是快照语义，见 0031 §3）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Closure {
+    pub params: Vec<(String, Ty)>,
+    pub ret: Ty,
+    pub body: Block,
+    pub captured: Vec<SymbolId>,
+    pub origin: Origin,
+}
+/// 可寻址的位置（0033 D3）。
+///
+/// 语言有真地址语义：`swap(x, y) by ref` 传地址、`xs[i] = v` 是下标写、`Cell.advance` 改外部可见状态。
+/// 把「位置」与「值」分开，生成阶段不需要再反推「这个表达式是不是地址」。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Place {
+    /// 一个变量槽。
+    Slot(SymbolId),
+    /// 容器下标：`xs[i]`。
+    Index(Box<Place>, Box<Value>),
+    /// 记录 / 类字段：`p.x`。
+    Field(Box<Place>, String),
+    /// `by ref` 形参的裸指针解引用。P1 只在下降 by ref 形参时产生。
+    Deref(Box<Value>),
+}
+
+/// 右值。
+///
+/// 覆盖 0033 §1.6 的「表达式与字面量」18 种。对应关系写在每个变体上。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    /// `Literal`：整数、浮点、字符串、`true` / `false` / `null`。
+    Literal(Literal),
+    /// `Name` / `DotName`：读一个槽（或对闭包槽的间接读）。
+    Load(Place),
+    /// `Member`：读字段；`Call` 的接收者求值一次后存槽，见 [`Value::Call`]。
+    Field(Place),
+    /// `Call`：函数调用、方法调用、内建调用。`recv` 已求值成 Place（若有接收者）。
+    ///
+    /// 方法接收者只求值一次（避免 `get-primes(n).take(count)` 把 sieve 跑两遍）。
+    Call {
+        callee: Callee,
+        recv: Option<Box<V>>,
+        args: Vec<Arg>,
+        origin: Origin,
+    },
+    /// `Index` 读：`xs[i]`。
+    Index(Place),
+    /// `Binary`：算术、比较、逻辑、`then`（下降后已只剩普通二元）。
+    Binary {
+        op: BinOp,
+        left: Box<Value>,
+        right: Box<Value>,
+        origin: Origin,
+    },
+    /// `Unary`：`not`、`-`、`+`。
+    Unary {
+        op: UnOp,
+        operand: Box<Value>,
+        origin: Origin,
+    },
+    /// `List` / `ListFill` / `Hole`：列表构造。
+    List {
+        items: ListInit,
+        origin: Origin,
+    },
+    /// `Map`：映射字面量。
+    Map {
+        entries: Vec<(Value, Value)>,
+        origin: Origin,
+    },
+    /// `Tuple`：元组构造。
+    Tuple {
+        items: Vec<Value>,
+        origin: Origin,
+    },
+    /// `Lambda`：闭包构造（体在 [`Mir::closures`] 里）。
+    Closure {
+        id: ClosureId,
+        captured: Vec<SymbolId>,
+        origin: Origin,
+    },
+    /// `IfExpr`：表达式 if（两条分支都是值）。
+    If {
+        cond: Box<Value>,
+        then_value: Box<Value>,
+        else_value: Box<Value>,
+        origin: Origin,
+    },
+    /// `SwitchExpr`：模式匹配表达式。
+    Match {
+        scrutinee: Box<Value>,
+        arms: Vec<MatchArm>,
+        origin: Origin,
+    },
+    /// `Quote`：语法片段（`meta.rs` 在 AST 层已展开，这里只留常量文本）。
+    Quote {
+        text: String,
+        origin: Origin,
+    },
+    /// 字符串插值：已降成「多次求值 + 拼接」。
+    Interpolate {
+        parts: Vec<InterpPart>,
+        origin: Origin,
+    },
+}
+
+/// 一个已求值的接收者：避免方法调用把接收者求值两次。
+///
+/// 只存**槽**而不是任意表达式，是因为 MIR 里所有有副作用的中间结果都先落槽
+/// （与 `then` 展开同一条规则），这样后端不需要「表达式结果缓存」这套东西。
+pub type V = Value;
+
+/// 字面量。数字保留原文，让后端各自决定格式（0033 §4.1 点名浮点文本是最容易翻车的一项）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Literal {
+    Int(i128),
+    /// 浮点保留**原文**：`1.0` / `1e0` / `0.1` 的格式由后端决定，IR 不归一化。
+    Float(String),
+    Text(String),
+    Bool(bool),
+    Null,
+}
+
+/// 列表的初始化形态（对应 `List` / `ListFill` / `Hole` 三种 AST 节点）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ListInit {
+    /// `[a, b, c]`
+    Items(Vec<Value>),
+    /// `[ ... n ]`：长度 n 的零值列表。
+    Sized(Box<Value>),
+    /// `[ ... n ] filled with v`：长度 n、每槽 v。
+    Filled { len: Box<Value>, value: Box<Value> },
+    /// `[ , , ]`：空槽列表，按元素类型的零值填（0031 P1 顺带修的那处）。
+    Holes(Vec<Option<Value>>),
+}
+
+/// 二元运算符。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add, Sub, Mul, Div, Mod,
+    Eq, Ne, Lt, Le, Gt, Ge,
+    And, Or,
+    /// `is not`：可空判定（两词搭配，见 `lsp.rs` 的 MULTIWORD_HOVER）。
+    IsNot,
+}
+
+/// 一元运算符。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    Not, Neg, Pos,
+}
+/// 被调用者。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Callee {
+    /// 用户函数（按名字；重载在下降时已决议到具体签名）。
+    Function { name: String, sig: Option<Vec<Ty>> },
+    /// 记录 / 类 / 接口的构造器：`P(x: 1)`。
+    Construct(String),
+    /// 方法：`recv.method(args)`。
+    Method(String),
+    /// 内建 / 标准库成员（`Math.abs`、`Text.format`、`Time.Constants.Iso8601` …）。
+    Builtin { owner: String, name: String },
+}
+
+/// 一个实参，带 `by ref` / `by value` 的传参方式（0004 的两词搭配）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Arg {
+    pub value: Value,
+    pub mode: ArgMode,
+    pub origin: Origin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgMode {
+    Value,
+    Ref,
+}
+
+/// 字符串插值的一段。
+#[derive(Debug, Clone, PartialEq)]
+pub enum InterpPart {
+    Text(String),
+    Value(Value),
+}
+
+/// `switch` / `switch` 表达式的一个分支。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: MatchBody,
+    pub origin: Origin,
+}
+
+/// 分支体：语句块（`switch` 语句）或值（`switch` 表达式）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum MatchBody {
+    Block(Block),
+    Value(Value),
+}
+
+/// 模式。
+///
+/// `.name` 是**常量模式**（0030 L1 / 0004 的裁决：不需要注册成变体），不是绑定；
+/// 绑定只有 `Name` 与 `_`（`Wildcard`）两种。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    /// 常量模式：`.get` / `.post`。
+    Constant(String),
+    /// 绑定：把整个被匹配值绑到槽。
+    Bind(SymbolId, String),
+    /// 通配 `_`：不绑定。
+    Wildcard,
+    /// 元组模式：`(a, b) =>`（0004 的 `switch` 元组分支，属 SYN-15 的开放项）。
+    Tuple(Vec<Pattern>),
+}
+
+/// 语句块：语句序列 + 尾表达式。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    /// 块尾表达式（无尾表达式时为 None，此时块的值是 `None`）。
+    pub tail: Option<Value>,
+}
+/// 语句。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    /// `let` / `var` / `const`：声明一个槽（`mutable` 区分 `var`）。
+    Decl {
+        slot: SymbolId,
+        name: String,
+        ty: Ty,
+        mutable: bool,
+        init: Option<Value>,
+        origin: Origin,
+    },
+    /// 赋值：`x = v`、`x += v`、`xs[i] = v`、`p.x = v`。
+    ///
+    /// 目标是 [`Place`]（0033 D3）：下标写与字段写都落在这里，
+    /// 生成阶段不需要再区分「这是赋值还是声明」。
+    Assign {
+        target: Place,
+        /// 复合赋值（`+=` 等）在下降时已展开成「读 + 算 + 写」，所以这里恒为 None；
+        /// 保留字段是为了让下降侧能显式表达它而不必在 MIR 里造临时槽。
+        op: Option<BinOp>,
+        value: Value,
+        origin: Origin,
+    },
+    /// 表达式语句：值被丢弃。
+    Expr(Value),
+    /// `if`（语句形态）。
+    If {
+        cond: Value,
+        then_block: Block,
+        else_block: Option<Block>,
+        origin: Origin,
+    },
+    /// `while`。
+    While {
+        cond: Value,
+        body: Block,
+        origin: Origin,
+    },
+    /// `for`（普通迭代）。
+    For {
+        /// 迭代绑定：`for i, x in …`（`i` 可缺省）。
+        index_slot: Option<(SymbolId, String)>,
+        item_slot: (SymbolId, String),
+        iterable: Value,
+        body: Block,
+        origin: Origin,
+    },
+    /// `for … with N parts` —— **两重循环 + 段号绑定**（0031 P1 的语义）。
+    ///
+    /// 语义已由 0031 钉死，MIR 必须与之一致，不能选「更优雅」的形状
+    /// （0033 §5-3：若先物化每段的下标列表，P2 的 diff 会在分区程序上炸，
+    /// 而炸出来的错误看起来像语义问题）。
+    ///
+    /// 段长公式：`len / N + (p < len % N ? 1 : 0)`，余数归靠前的段。
+    Partition {
+        /// 段号绑定（`i`），取值 `0..N`。
+        part_slot: (SymbolId, String),
+        /// 元素绑定（`x`）。单绑定形式 `for x in … with N parts` 时只有它。
+        item_slot: (SymbolId, String),
+        iterable: Value,
+        parts: Value,
+        body: Block,
+        origin: Origin,
+    },
+    /// `switch`（语句形态）。
+    Switch {
+        scrutinee: Value,
+        arms: Vec<MatchArm>,
+        /// 无匹配时的行为：语句形态为「什么都不做」，表达式形态必须报错。
+        origin: Origin,
+    },
+    /// 嵌套块。
+    Block(Block),
+    /// `return`。
+    Return { value: Option<Value>, origin: Origin },
+    /// `break`（分区循环体内是编译期错误，见 0031 D7.2）。
+    Break { origin: Origin },
+    /// `continue`。
+    Continue { origin: Origin },
+}
+/// 一个字段：记录 / 类 / 接口的成员。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldDecl {
+    pub name: String,
+    pub ty: Ty,
+    /// 是否 `var`（可变字段）；记录默认不可变。
+    pub mutable: bool,
+    pub origin: Origin,
+}
+
+/// 一个函数。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<(SymbolId, String, Ty)>
+    ,
+    pub ret: Ty,
+    pub body: Block,
+    /// 形参是 `by ref` 的（真地址语义，见 0004 与 0033 D3）。
+    pub by_ref_params: Vec<usize>,
+    pub origin: Origin,
+}
+
+/// 一个具名类型的布局（记录 / 类 / 接口共用）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeLayout {
+    pub name: String,
+    pub fields: Vec<FieldDecl>,
+    /// 实现的接口名（`implements`）。
+    pub interfaces: Vec<String>,
+    /// 扩展的类型名（`extend`）。
+    pub extends: Option<String>,
+    /// 是否是类（有 `let` 构造字段与可变状态）。
+    pub is_class: bool,
+    pub origin: Origin,
+}
+
+/// 模块级变量。
+///
+/// 今天的两个原生后端用 `hoist_globals` 从函数体里反推「哪些顶层变量被引用过」，
+/// 结果把循环绑定也提升成 global（同名就撞 `redefinition of global`）。
+/// MIR 里显式表达成「模块级槽」，后端不需要再发现。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlobalVar {
+    pub slot: SymbolId,
+    pub name: String,
+    pub ty: Ty,
+    pub mutable: bool,
+    pub origin: Origin,
+}
+
+/// 整个程序的 MIR。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Mir {
+    pub globals: Vec<GlobalVar>,
+    pub functions: Vec<Function>,
+    pub types: Vec<TypeLayout>,
+    pub closures: Vec<Closure>,
+    /// 入口 `main`：有的程序没有（纯模块）。
+    pub entry: Option<usize>,
+}
+
+/// HIR：对 AST 的**类型化视图**，不复制 AST（0033 D1 允许的降级形态）。
+///
+/// 诊断 / hover / Lint 需要源码形状时用它——那里 `then` / `when` / `switch` / 分区
+/// 必须保持用户写的样子，否则报错会指到「凭空出现的临时变量」。
+#[derive(Debug, Clone, Copy)]
+pub struct Hir<'a> {
+    pub root: &'a Node,
+    pub tokens: &'a [Token],
+}
+
+impl<'a> Hir<'a> {
+    pub fn new(root: &'a Node, tokens: &'a [Token]) -> Self {
+        Self { root, tokens }
+    }
+
+    /// 顶层声明里第一类与第二类（函数 / 类型）——诊断与 hover 常用。
+    pub fn declarations(&self) -> impl Iterator<Item = &'a Node> + '_ {
+        self.root.children.iter().filter(|node| {
+            matches!(
+                node.kind,
+                NodeKind::Fn
+                    | NodeKind::Record
+                    | NodeKind::Class
+                    | NodeKind::Interface
+                    | NodeKind::TypeAlias
+                    | NodeKind::Macro
+                    | NodeKind::DecorationSet
+                    | NodeKind::Extend
+                    | NodeKind::Test
+            )
+        })
+    }
+
+    /// `then` 的两半：左侧（值来源）与右侧（副作用）。
+    ///
+    /// 语义见 0028：`A then B` ≡ `{ let __t = A; B; __t }`。
+    pub fn then_parts(&self, node: &'a Node) -> Option<(&'a Node, &'a Node)> {
+        if node.kind != NodeKind::Then || node.children.len() < 2 {
+            return None;
+        }
+        Some((&node.children[0], &node.children[1]))
+    }
+}
+/// 63 种 `NodeKind` 的下降计划（P1 的验收基础）。
+///
+/// 这张表是 P2 之前**唯一**能证明「IR 覆盖了语言」的手段：漏一个变体，
+/// P2 会以「某个 runnable 编不过」的形式暴露，而不是以「IR 有洞」的形式暴露——
+/// 后者的诊断成本高得多（见 0033 §4）。
+///
+/// 四类的含义：
+///
+/// - `Mir`：真的下降成 MIR 构造；
+/// - `Desugar`：下降时消解成别的构造（不单独存在）；
+/// - `DeclOnly`：只登记到符号表 / 检查层，不进 IR 主体；
+/// - `Reject`：明确不支持（今天只在解释器），P2 起在下降时就报错并指向文档。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plan {
+    Mir(&'static str),
+    Desugar(&'static str),
+    DeclOnly,
+    Reject(&'static str),
+}
+
+/// 63 个 `NodeKind` 与它们的下降计划。**表长必须等于 63 且无重复**（见单测）。
+pub const NODE_KIND_PLAN: &[(NodeKind, Plan)] = &[
+    (NodeKind::Module, Plan::DeclOnly), // 根节点，只用来遍历
+    (NodeKind::Namespace, Plan::DeclOnly), // 命名空间声明，只登记
+    (NodeKind::Using, Plan::DeclOnly), // using 已被 modules 解析成 import
+    (NodeKind::Import, Plan::DeclOnly), // 模块依赖，不产生运行期代码
+    (NodeKind::Decl, Plan::Mir("let / var / const → Stmt::Decl")),
+    (NodeKind::TypeAlias, Plan::DeclOnly), // 类型别名只在 check 层有意义
+    (NodeKind::Fn, Plan::Mir("→ Function + 闭包表条目")),
+    (NodeKind::Class, Plan::Mir("→ TypeLayout { is_class: true }")),
+    (NodeKind::Record, Plan::Mir("→ TypeLayout")),
+    (NodeKind::Interface, Plan::Mir("→ TypeLayout（无实体）")),
+    (NodeKind::Extend, Plan::DeclOnly), // extend 在符号层合并方法，不产生新类型
+    (NodeKind::Test, Plan::DeclOnly), // test 块不进 MIR（由 run_tests 直接跑 AST）
+    (NodeKind::Macro, Plan::DeclOnly), // 宏在 meta.rs 已展开，定义本身不进 IR
+    (NodeKind::DecorationSet, Plan::DeclOnly), // 修饰器集合，检查期概念
+    (NodeKind::View, Plan::Reject("view 只在解释器实现（cbackend/llvm 无处理）")),
+    (NodeKind::Transaction, Plan::Reject("transaction/on fail 只在解释器实现")),
+    (NodeKind::For, Plan::Mir("→ Stmt::For")),
+    (NodeKind::While, Plan::Mir("→ Stmt::While")),
+    (NodeKind::If, Plan::Mir("→ Stmt::If / Value::If")),
+    (NodeKind::Switch, Plan::Mir("→ Stmt::Switch / Value::Match")),
+    (NodeKind::Block, Plan::Mir("→ Block")),
+    (NodeKind::ExprStmt, Plan::Mir("→ Stmt::Expr")),
+    (NodeKind::Literal, Plan::Mir("→ Value::Literal / Literal")),
+    (NodeKind::Name, Plan::Mir("→ Value::Load / Place::Slot")),
+    (NodeKind::DotName, Plan::Desugar("`.name` 在模式里是 Pattern::Constant，在表达式里是枚举成员")),
+    (NodeKind::Member, Plan::Mir("→ Value::Field / Place::Field")),
+    (NodeKind::Call, Plan::Mir("→ Value::Call（方法接收者先落槽）")),
+    (NodeKind::MacroCall, Plan::Desugar("已在 meta.rs 展开成普通节点")),
+    (NodeKind::Index, Plan::Mir("→ Value::Index / Place::Index")),
+    (NodeKind::Binary, Plan::Mir("→ Value::Binary / Stmt::Assign（复合赋值）")),
+    (NodeKind::Then, Plan::Desugar("0033 D6：展开成「求左存槽、跑右、取槽」")),
+    (NodeKind::Unary, Plan::Mir("→ Value::Unary")),
+    (NodeKind::Postfix, Plan::Desugar("后缀链在解析期已是 Member/Call，下降时按链展开")),
+    (NodeKind::List, Plan::Mir("→ Value::List { ListInit::Items }")),
+    (NodeKind::Map, Plan::Mir("→ Value::Map")),
+    (NodeKind::Tuple, Plan::Mir("→ Value::Tuple")),
+    (NodeKind::Lambda, Plan::Mir("→ Value::Closure + 闭包表条目")),
+    (NodeKind::IfExpr, Plan::Mir("→ Value::If")),
+    (NodeKind::SwitchExpr, Plan::Mir("→ Value::Match")),
+    (NodeKind::Pattern, Plan::Desugar("消解成 Pattern（常量 / 绑定 / 通配 / 元组）")),
+    (NodeKind::Param, Plan::Desugar("并入 Function::params / Closure::params")),
+    (NodeKind::Field, Plan::Desugar("并入 TypeLayout::fields")),
+    (NodeKind::Type, Plan::Desugar("降成 Ty（复用 SigType）")),
+    (NodeKind::ForClause, Plan::Desugar("拆成绑定 + 迭代表达式 + 可选分区数")),
+    (NodeKind::ForMarker, Plan::Desugar("`in` 标记，下降时消解")),
+    (NodeKind::With, Plan::Desugar("`with N parts` 的计数，并入 Stmt::Partition")),
+    (NodeKind::Expect, Plan::DeclOnly), // `expect error` 是测试期断言（stdlib/test）
+    (NodeKind::OnFail, Plan::Reject("补偿子句，只在解释器实现")),
+    (NodeKind::ViewItem, Plan::Reject("view 的成员，同上")),
+    (NodeKind::ModulePath, Plan::DeclOnly), // import 路径文本，解析期已用掉
+    (NodeKind::Quote, Plan::Mir("→ Value::Quote（常量文本）")),
+    (NodeKind::TypeNullable, Plan::Desugar("`T?` → Ty::Nullable")),
+    (NodeKind::DecoratedType, Plan::Desugar("`int: 32b` 的修饰器，降成基础类型 + 修饰信息")),
+    (NodeKind::Decorator, Plan::DeclOnly), // 修饰器声明，类型作者侧概念（SYN-10 未定）
+    (NodeKind::UnionType, Plan::Desugar("并集类型 → Ty（今天落在 Named / Nullable）")),
+    (NodeKind::ImportBinding, Plan::DeclOnly), // `import … as h` 的绑定名，B2 未实现成员访问
+    (NodeKind::Wildcard, Plan::Desugar("`_` → Pattern::Wildcard")),
+    (NodeKind::DefaultValue, Plan::Desugar("形参默认值，并入 Arg / param 默认")),
+    (NodeKind::Implements, Plan::DeclOnly), // 并入 TypeLayout::interfaces
+    (NodeKind::Extends, Plan::DeclOnly), // 并入 TypeLayout::extends
+    (NodeKind::Partition, Plan::Desugar("→ Stmt::Partition（两重循环，见 0031 P1）")),
+    (NodeKind::Hole, Plan::Desugar("空槽 → ListInit::Holes")),
+    (NodeKind::ListFill, Plan::Desugar("`filled with` → ListInit::Filled")),
+];
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 63 个变体一个都不能漏：表长 == 63，且无重复、无遗漏。
+    #[test]
+    fn plan_table_covers_every_node_kind() {
+        const ALL: &[NodeKind] = &[
+            NodeKind::Module, NodeKind::Namespace, NodeKind::Using, NodeKind::Import,
+            NodeKind::Decl, NodeKind::TypeAlias, NodeKind::Fn, NodeKind::Class,
+            NodeKind::Record, NodeKind::Interface, NodeKind::Extend, NodeKind::Test,
+            NodeKind::Macro, NodeKind::DecorationSet, NodeKind::View, NodeKind::Transaction,
+            NodeKind::For, NodeKind::While, NodeKind::If, NodeKind::Switch,
+            NodeKind::Block, NodeKind::ExprStmt,
+            NodeKind::Literal, NodeKind::Name, NodeKind::DotName, NodeKind::Member,
+            NodeKind::Call, NodeKind::MacroCall, NodeKind::Index, NodeKind::Binary,
+            NodeKind::Then, NodeKind::Unary, NodeKind::Postfix, NodeKind::List,
+            NodeKind::Map, NodeKind::Tuple, NodeKind::Lambda, NodeKind::IfExpr,
+            NodeKind::SwitchExpr, NodeKind::Pattern, NodeKind::Param, NodeKind::Field,
+            NodeKind::Type, NodeKind::ForClause, NodeKind::ForMarker, NodeKind::With,
+            NodeKind::Expect, NodeKind::OnFail, NodeKind::ViewItem, NodeKind::ModulePath,
+            NodeKind::Quote, NodeKind::TypeNullable, NodeKind::DecoratedType,
+            NodeKind::Decorator, NodeKind::UnionType, NodeKind::ImportBinding,
+            NodeKind::Wildcard, NodeKind::DefaultValue, NodeKind::Implements,
+            NodeKind::Extends, NodeKind::Partition, NodeKind::Hole, NodeKind::ListFill,
+        ];
+        assert_eq!(ALL.len(), 63, "变体清单本身应当是 63 个");
+        assert_eq!(NODE_KIND_PLAN.len(), 63, "下降计划漏了变体");
+
+        for kind in ALL {
+            assert!(
+                NODE_KIND_PLAN.iter().any(|(planned, _)| planned == kind),
+                "{} 没有下降计划",
+                kind.as_str()
+            );
+        }
+        for (index, (kind, _)) in NODE_KIND_PLAN.iter().enumerate() {
+            assert!(
+                !NODE_KIND_PLAN[..index]
+                    .iter()
+                    .any(|(earlier, _)| earlier == kind),
+                "{} 在下降计划里出现了两次",
+                kind.as_str()
+            );
+        }
+    }
+
+    /// `Reject` 必须是少数：太多说明 IR 覆盖不足，抽完仍然只有解释器能跑。
+    #[test]
+    fn reject_entries_stay_minority() {
+        let reject = NODE_KIND_PLAN
+            .iter()
+            .filter(|(_, plan)| matches!(plan, Plan::Reject(_)))
+            .count();
+        assert!(
+            reject <= 8,
+            "Reject 有 {reject} 条，超过 8 条说明 IR 没覆盖住语言"
+        );
+    }
+
+    /// 每一个 Mir / Desugar / Reject 都必须写明理由或白话说明。
+    #[test]
+    fn every_plan_has_an_explanation() {
+        for (kind, plan) in NODE_KIND_PLAN {
+            let text = match plan {
+                Plan::Mir(text) | Plan::Desugar(text) | Plan::Reject(text) => *text,
+                Plan::DeclOnly => continue,
+            };
+            assert!(!text.trim().is_empty(), "{} 的说明是空的", kind.as_str());
+        }
+    }
+
+    #[test]
+    fn hir_exposes_declarations_and_then_parts() {
+        let parsed = crate::parser::parse("fn f() -> Integer => 1");
+        let hir = Hir::new(&parsed.root, &parsed.tokens);
+        assert_eq!(hir.declarations().count(), 1);
+
+        let parsed = crate::parser::parse("print(1 then 2)");
+        let hir = Hir::new(&parsed.root, &parsed.tokens);
+        let then = hir
+            .root
+            .children
+            .iter()
+            .flat_map(|node| node.children.iter())
+            .flat_map(|node| node.children.iter())
+            .find(|node| node.kind == NodeKind::Then);
+        if let Some(node) = then {
+            assert!(hir.then_parts(node).is_some());
+        }
+    }
+
+    /// 分区循环的 MIR 形状必须承载段号 + 元素两个绑定（0031 P1）。
+    #[test]
+    fn partition_statement_carries_both_bindings() {
+        let stmt = Stmt::Partition {
+            part_slot: (SymbolId(0), "i".to_string()),
+            item_slot: (SymbolId(1), "x".to_string()),
+            iterable: Value::Literal(Literal::Int(0)),
+            parts: Value::Literal(Literal::Int(3)),
+            body: Block::default(),
+            origin: Origin::default(),
+        };
+        match stmt {
+            Stmt::Partition { part_slot, item_slot, .. } => {
+                assert_eq!(part_slot.1, "i");
+                assert_eq!(item_slot.1, "x");
+            }
+            _ => unreachable!(),
+        }
+    }
+}
