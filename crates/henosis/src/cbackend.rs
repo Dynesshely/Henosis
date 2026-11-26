@@ -279,11 +279,19 @@ static void hi_time_fail(const char *message) {
     exit(1);
 }
 
-static char hi_time_err_pool[4][256];
+/* 错误文本池：Err 载荷的生命周期跨语句（switch 分支里取出来的文本可能被存进变量、
+ * 与后一次 parse 的错误文本并存），所以每个 parse 必须拿一块独立缓冲。
+ *
+ * 早前只有 4 槽且按 % 4 轮转：一个函数里出现第 5、6 次 parse 时，后来的错误文本会
+ * 覆盖前面的——用户拿到的是**别人那条错误信息**，而且不报错、看起来正常。
+ * 现在改成 128 槽（与 hi_fmt_pool 同量级）；仍然有限，因此**耗尽时必须显式报错**，
+ * 绝不静默返回别人的文本。 */
+#define HI_TIME_ERR_SLOTS 128
+static char hi_time_err_pool[HI_TIME_ERR_SLOTS][256];
 static int hi_time_err_next = 0;
 static char *hi_time_err_slot(void) {
-    char *slot = hi_time_err_pool[hi_time_err_next % 4];
-    hi_time_err_next++;
+    char *slot = hi_time_err_pool[hi_time_err_next % HI_TIME_ERR_SLOTS];
+    hi_time_err_next = (hi_time_err_next + 1) % HI_TIME_ERR_SLOTS;
     slot[0] = '\0';
     return slot;
 }
