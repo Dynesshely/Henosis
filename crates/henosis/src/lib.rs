@@ -18,6 +18,7 @@ pub mod log;
 pub mod meta;
 pub mod lsp;
 pub mod lint;
+pub mod lower;
 pub mod manifest;
 pub mod modules;
 pub mod names;

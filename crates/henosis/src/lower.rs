@@ -1,0 +1,1134 @@
+//! AST → MIR 的下降（见 docs/decisions/0033-ir.md 的 D3 / D6 / D7）。
+//!
+//! **第一批：骨架**。只做作用域、声明、赋值、控制流、Place 三态，以及最小的值集。
+//! 未实现的构造返回 `Err` 并附节点名——`lower.rs` 现在**还没有调用方**，
+//! 所以 `Err` 就是进度清单，不会影响任何现有路径。
+//!
+//! 三条硬性约定：
+//!
+//! 1. **不做优化**（无常量折叠、无死代码消除）；
+//! 2. **不出现后端具体类型**（没有 hi_val / hi_ilist / i64 / double / i8*）；
+//! 3. **AST 是容错的**：`children` 可能比预期少，缺就返回 `Err`，不 `panic`、不 `unwrap`。
+
+use std::collections::HashMap;
+
+use crate::ir::{
+    BinOp, Block, Function, Literal, Mir, Origin, Place, Span, Stmt, SymbolId, Ty, UnOp, Value,
+};
+use crate::lexer::Token;
+use crate::parser::{Node, NodeKind};
+
+/// 下降失败。`node` 是出问题的节点名，便于把 `Err` 当进度清单读。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LowerError {
+    pub message: String,
+    pub span: Span,
+}
+
+impl LowerError {
+    fn at(span: Span, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            span,
+        }
+    }
+}
+
+impl std::fmt::Display for LowerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}..{}: {}", self.span.start, self.span.end, self.message)
+    }
+}
+
+pub type R<T> = Result<T, LowerError>;
+
+/// 下降器：持有作用域栈与符号分配器。
+pub struct Lowerer<'a> {
+    src: &'a str,
+    tokens: &'a [Token],
+    scopes: Vec<HashMap<String, SymbolId>>,
+    next_symbol: u32,
+}
+
+impl<'a> Lowerer<'a> {
+    pub fn new(src: &'a str, tokens: &'a [Token]) -> Self {
+        Self {
+            src,
+            tokens,
+            scopes: vec![HashMap::new()],
+            next_symbol: 0,
+        }
+    }
+
+    /// 把整棵 AST 下降成 MIR。
+    pub fn lower_module(&mut self, root: &Node) -> R<Mir> {
+        let mut mir = Mir::default();
+        for item in &root.children {
+            match item.kind {
+                NodeKind::Fn => {
+                    let function = self.lower_fn(item)?;
+                    mir.functions.push(function);
+                }
+                // 顶层语句：脚本式程序没有 main，靠它产生副作用。
+                // 第一批把它们当成「隐式 main 的函数体」，完整语义留给后续批次。
+                NodeKind::Decl | NodeKind::ExprStmt | NodeKind::If | NodeKind::While
+                | NodeKind::For | NodeKind::Switch | NodeKind::Block => {
+                    return Err(self.err(
+                        item,
+                        "顶层语句尚未下降到 MIR（第一批只做函数声明）",
+                    ));
+                }
+                // 声明类节点只登记到符号表，不进 IR 主体（见 0033 的 NODE_KIND_PLAN）。
+                NodeKind::Module
+                | NodeKind::Namespace
+                | NodeKind::Using
+                | NodeKind::Import
+                | NodeKind::TypeAlias
+                | NodeKind::Class
+                | NodeKind::Record
+                | NodeKind::Interface
+                | NodeKind::Extend
+                | NodeKind::Test
+                | NodeKind::Macro
+                | NodeKind::DecorationSet
+                | NodeKind::View
+                | NodeKind::Transaction => {}
+                _ => return Err(self.unsupported(item)),
+            }
+        }
+        Ok(mir)
+    }
+
+    /// 节点的字节区间。
+    ///
+    /// **注意**：`Node::start` / `Node::end` 是**token 索引**，不是字节偏移
+    /// （见 `parser.rs` 与 `lsp.rs` 里 `tokens.get(node.start)` 的用法）。
+    /// 报错要给人看，所以这里换算成字节。
+    fn span_of(&self, node: &Node) -> Span {
+        let start = self
+            .tokens
+            .get(node.start)
+            .map(|token| token.start)
+            .unwrap_or(0);
+        let end = node
+            .end
+            .checked_sub(1)
+            .and_then(|index| self.tokens.get(index))
+            .map(|token| token.end)
+            .unwrap_or(start);
+        Span::new(start, end)
+    }
+
+    fn err(&self, node: &Node, message: impl Into<String>) -> LowerError {
+        LowerError::at(self.span_of(node), message)
+    }
+
+    fn unsupported(&self, node: &Node) -> LowerError {
+        self.err(
+            node,
+            format!("此构造尚未下降到 MIR：{}", node.kind.as_str()),
+        )
+    }
+
+    fn origin_of(&self, node: &Node) -> Origin {
+        Origin::new(self.span_of(node))
+    }
+
+    // ---- 作用域 ----
+
+    fn declare(&mut self, name: &str) -> SymbolId {
+        let id = SymbolId(self.next_symbol);
+        self.next_symbol += 1;
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), id);
+        }
+        id
+    }
+
+    fn resolve(&self, name: &str) -> Option<SymbolId> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    // ---- 函数 ----
+
+    fn lower_fn(&mut self, node: &Node) -> R<Function> {
+        let name = node
+            .text
+            .clone()
+            .ok_or_else(|| self.err(node, "函数节点缺少名字"))?;
+        self.push_scope();
+        let mut params = Vec::new();
+        let mut by_ref_params = Vec::new();
+        for (index, param) in node
+            .children
+            .iter()
+            .filter(|child| child.kind == NodeKind::Param)
+            .enumerate()
+        {
+            let param_name = param
+                .text
+                .clone()
+                .ok_or_else(|| self.err(param, "形参缺少名字"))?;
+            let ty = self.type_of_node(param);
+            let slot = self.declare(&param_name);
+            // `by ref` 形参的真地址语义（0004 / 0033 D3）在第一批只登记位置，
+            // 生成侧尚未消费它。
+            if Self::is_by_ref(param) {
+                by_ref_params.push(index);
+            }
+            params.push((slot, param_name, ty));
+        }
+        let ret = self.return_type_of(node);
+        let body = self.lower_fn_body(node)?;
+        self.pop_scope();
+        Ok(Function {
+            name,
+            params,
+            ret,
+            body,
+            by_ref_params,
+            origin: self.origin_of(node),
+        })
+    }
+
+    /// 函数体的两种写法：`{ ... }` 是 Block，`=> expr` 直接是表达式。
+    fn lower_fn_body(&mut self, node: &Node) -> R<Block> {
+        if let Some(block) = node
+            .children
+            .iter()
+            .find(|child| child.kind == NodeKind::Block)
+        {
+            return self.lower_block(block);
+        }
+        // `=> expr`：整个函数体就是一个值。
+        let expr = node
+            .children
+            .iter()
+            .rev()
+            .find(|child| {
+                !matches!(
+                    child.kind,
+                    NodeKind::Param | NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                )
+            })
+            .ok_or_else(|| self.err(node, "函数体为空"))?;
+        let value = self.lower_value(expr)?;
+        Ok(Block {
+            stmts: Vec::new(),
+            tail: Some(value),
+        })
+    }
+
+    /// 返回类型：函数 children 里、Block 之前、最后一个 Type 节点。
+    fn return_type_of(&self, node: &Node) -> Ty {
+        node.children
+            .iter()
+            .take_while(|child| child.kind != NodeKind::Block)
+            .filter(|child| {
+                matches!(
+                    child.kind,
+                    NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                )
+            })
+            .last()
+            .map(|child| Self::ty_of_annotation(child))
+            .unwrap_or(Ty::Unknown)
+    }
+
+    /// 形参的类型注解（`children` 里的 Type 节点）。
+    fn type_of_node(&self, node: &Node) -> Ty {
+        node.children
+            .iter()
+            .find(|child| {
+                matches!(
+                    child.kind,
+                    NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                )
+            })
+            .map(|child| Self::ty_of_annotation(child))
+            .unwrap_or(Ty::Unknown)
+    }
+
+    /// 把类型注解节点降成 `Ty`（复用 `overload::SigType`，见 ir.rs 的说明）。
+    fn ty_of_annotation(node: &Node) -> Ty {
+        match node.kind {
+            NodeKind::Type => {
+                let base = node.text.clone().unwrap_or_default();
+                match base.as_str() {
+                    "Integer" | "int" | "i64" | "i32" | "u64" | "u32" => Ty::Int,
+                    "Number" | "float" | "Float" => Ty::Num,
+                    "Text" | "String" => Ty::Text,
+                    "Boolean" | "bool" => Ty::Bool,
+                    "None" => Ty::NoneTy,
+                    "List" => node
+                        .children
+                        .first()
+                        .map(|inner| Ty::List(Box::new(Self::ty_of_annotation(inner))))
+                        .unwrap_or(Ty::Unknown),
+                    "Map" => {
+                        let mut children = node.children.iter();
+                        match (children.next(), children.next()) {
+                            (Some(k), Some(v)) => Ty::Map(
+                                Box::new(Self::ty_of_annotation(k)),
+                                Box::new(Self::ty_of_annotation(v)),
+                            ),
+                            _ => Ty::Unknown,
+                        }
+                    }
+                    "Result" => {
+                        let mut children = node.children.iter();
+                        match (children.next(), children.next()) {
+                            (Some(ok), Some(err)) => Ty::Result(
+                                Box::new(Self::ty_of_annotation(ok)),
+                                Box::new(Self::ty_of_annotation(err)),
+                            ),
+                            _ => Ty::Unknown,
+                        }
+                    }
+                    other => Ty::Named(other.to_string()),
+                }
+            }
+            NodeKind::TypeNullable => node
+                .children
+                .first()
+                .map(|inner| Ty::Nullable(Box::new(Self::ty_of_annotation(inner))))
+                .unwrap_or(Ty::Unknown),
+            NodeKind::DecoratedType => node
+                .children
+                .first()
+                .map(Self::ty_of_annotation)
+                .unwrap_or(Ty::Unknown),
+            _ => Ty::Unknown,
+        }
+    }
+
+    fn is_by_ref(param: &Node) -> bool {
+        param
+            .children
+            .iter()
+            .any(|child| child.kind == NodeKind::With && child.text.as_deref() == Some("by ref"))
+    }    // ---- 语句 ----
+
+    fn lower_block(&mut self, node: &Node) -> R<Block> {
+        self.push_scope();
+        let mut stmts = Vec::new();
+        let mut tail = None;
+        for (index, child) in node.children.iter().enumerate() {
+            // 块尾表达式：最后一个子节点且是表达式形态。
+            let is_last = index + 1 == node.children.len();
+            if is_last && Self::is_expression_kind(child) {
+                tail = Some(self.lower_value(child)?);
+                break;
+            }
+            stmts.push(self.lower_stmt(child)?);
+        }
+        self.pop_scope();
+        Ok(Block { stmts, tail })
+    }
+
+    fn is_expression_kind(node: &Node) -> bool {
+        matches!(
+            node.kind,
+            NodeKind::Literal
+                | NodeKind::Name
+                | NodeKind::DotName
+                | NodeKind::Member
+                | NodeKind::Call
+                | NodeKind::Index
+                | NodeKind::Binary
+                | NodeKind::Then
+                | NodeKind::Unary
+                | NodeKind::Postfix
+                | NodeKind::List
+                | NodeKind::Map
+                | NodeKind::Tuple
+                | NodeKind::Lambda
+                | NodeKind::IfExpr
+                | NodeKind::SwitchExpr
+                | NodeKind::Quote
+                | NodeKind::MacroCall
+        )
+    }
+
+    fn lower_stmt(&mut self, node: &Node) -> R<Stmt> {
+        match node.kind {
+            NodeKind::Decl => self.lower_decl(node),
+            NodeKind::Block => Ok(Stmt::Block(self.lower_block(node)?)),
+            NodeKind::If => self.lower_if(node),
+            NodeKind::While => self.lower_while(node),
+            NodeKind::For => self.lower_for(node),
+            NodeKind::Switch => self.lower_switch(node),
+            NodeKind::ExprStmt => self.lower_expr_stmt(node),
+            _ if Self::is_expression_kind(node) => Ok(Stmt::Expr(self.lower_value(node)?)),
+            _ => Err(self.unsupported(node)),
+        }
+    }
+
+    /// `let a = 1` / `var b = 2` / `const c = 3`。
+    ///
+    /// 关键字在 `Decl` 节点的**第一个 token** 上（不是 `text`，`text` 是名字）；
+    /// 初值是 `children` 里非类型注解的那一个。
+    fn lower_decl(&mut self, node: &Node) -> R<Stmt> {
+        let name = node
+            .text
+            .clone()
+            .ok_or_else(|| self.err(node, "声明缺少名字"))?;
+        if name.contains('(') || name.contains(',') {
+            return Err(self.err(
+                node,
+                "解构声明尚未下降到 MIR（等 tuple 那一轮）",
+            ));
+        }
+        let keyword = self.keyword_at(node.start);
+        if !matches!(keyword.as_str(), "let" | "var" | "const") {
+            return Err(self.err(
+                node,
+                format!("声明关键字无法识别：{keyword}"),
+            ));
+        }
+        let ty = self.type_of_node(node);
+        let init = node
+            .children
+            .iter()
+            .rev()
+            .find(|child| {
+                !matches!(
+                    child.kind,
+                    NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                )
+            })
+            .map(|child| self.lower_value(child))
+            .transpose()?;
+        let slot = self.declare(&name);
+        Ok(Stmt::Decl {
+            slot,
+            name,
+            ty,
+            mutable: keyword == "var",
+            init,
+            origin: self.origin_of(node),
+        })
+    }
+
+    /// `ExprStmt` 的三种形态：普通表达式、`return`、以及 `x += v` 这类复合赋值。
+    fn lower_expr_stmt(&mut self, node: &Node) -> R<Stmt> {
+        let Some(expr) = node.children.first() else {
+            return Ok(Stmt::Expr(Value::Literal(Literal::Null)));
+        };
+        // return 是一个 Unary，text 为 "return"（与 eval.rs 同口径）。
+        if expr.kind == NodeKind::Unary && expr.text.as_deref() == Some("return") {
+            let value = match expr.children.first() {
+                Some(inner) => Some(self.lower_value(inner)?),
+                None => None,
+            };
+            return Ok(Stmt::Return {
+                value,
+                origin: self.origin_of(node),
+            });
+        }
+        // 赋值与复合赋值都落成 Binary，text 是操作符（"=" / "+=" …）。
+        if expr.kind == NodeKind::Binary {
+            if let Some(op) = expr.text.as_deref().and_then(Self::assign_op_of) {
+                let target = expr
+                    .children
+                    .first()
+                    .ok_or_else(|| self.err(expr, "赋值缺少目标"))?;
+                let value = expr
+                    .children
+                    .get(1)
+                    .ok_or_else(|| self.err(expr, "赋值缺少右值"))?;
+                return Ok(Stmt::Assign {
+                    target: self.lower_place(target)?,
+                    op,
+                    value: self.lower_value(value)?,
+                    origin: self.origin_of(node),
+                });
+            }
+        }
+        Ok(Stmt::Expr(self.lower_value(expr)?))
+    }
+
+    fn assign_op_of(text: &str) -> Option<Option<BinOp>> {
+        match text {
+            "=" => Some(None),
+            "+=" => Some(Some(BinOp::Add)),
+            "-=" => Some(Some(BinOp::Sub)),
+            "*=" => Some(Some(BinOp::Mul)),
+            "/=" => Some(Some(BinOp::Div)),
+            "mod=" => Some(Some(BinOp::Mod)),
+            _ => None,
+        }
+    }    // ---- 控制流 ----
+
+    fn lower_if(&mut self, node: &Node) -> R<Stmt> {
+        let cond = node
+            .children
+            .first()
+            .ok_or_else(|| self.err(node, "if 缺少条件"))?;
+        // 条件与两个分支的排布：cond, Block, [Block]（eval.rs 同口径）。
+        let blocks: Vec<&Node> = node
+            .children
+            .iter()
+            .filter(|child| child.kind == NodeKind::Block)
+            .collect();
+        let then_block = blocks
+            .first()
+            .ok_or_else(|| self.err(node, "if 缺少 then 分支"))?;
+        let else_block = blocks.get(1);
+        let then_block = self.lower_block(then_block)?;
+        let else_block = match else_block {
+            Some(block) => Some(self.lower_block(block)?),
+            None => None,
+        };
+        Ok(Stmt::If {
+            cond: self.lower_value(cond)?,
+            then_block,
+            else_block,
+            origin: self.origin_of(node),
+        })
+    }
+
+    fn lower_while(&mut self, node: &Node) -> R<Stmt> {
+        let cond = node
+            .children
+            .first()
+            .ok_or_else(|| self.err(node, "while 缺少条件"))?;
+        let body = node
+            .children
+            .iter()
+            .find(|child| child.kind == NodeKind::Block)
+            .ok_or_else(|| self.err(node, "while 缺少循环体"))?;
+        Ok(Stmt::While {
+            cond: self.lower_value(cond)?,
+            body: self.lower_block(body)?,
+            origin: self.origin_of(node),
+        })
+    }
+
+    /// `for i, x in E` / `for x in E`，以及带 `with N parts` 的分区形式。
+    ///
+    /// AST 形状（实测）：
+    ///
+    /// ```text
+    /// For
+    ///   ForClause
+    ///     Pattern i, x        // 绑定名（children 是 Name）
+    ///     List [1, 2]         // 迭代表达式
+    ///     Partition with 2 parts  // 有它才是分区循环
+    ///   Block { ... }
+    /// ```
+    fn lower_for(&mut self, node: &Node) -> R<Stmt> {
+        let clause = node
+            .children
+            .iter()
+            .find(|child| child.kind == NodeKind::ForClause)
+            .ok_or_else(|| self.err(node, "for 缺少循环头"))?;
+        let body = node
+            .children
+            .iter()
+            .find(|child| child.kind == NodeKind::Block)
+            .ok_or_else(|| self.err(node, "for 缺少循环体"))?;
+        let pattern = clause
+            .children
+            .iter()
+            .find(|child| child.kind == NodeKind::Pattern)
+            .ok_or_else(|| self.err(clause, "for 缺少绑定模式"))?;
+        let partition = clause
+            .children
+            .iter()
+            .find(|child| child.kind == NodeKind::Partition);
+        // 迭代表达式 = ForClause 里既不是 Pattern 也不是 Partition 的那个子节点。
+        let iterable = clause
+            .children
+            .iter()
+            .find(|child| {
+                !matches!(child.kind, NodeKind::Pattern | NodeKind::Partition)
+            })
+            .ok_or_else(|| self.err(clause, "for 缺少迭代表达式"))?;
+
+        let names: Vec<String> = pattern
+            .children
+            .iter()
+            .filter_map(|child| child.text.clone())
+            .collect();
+        if names.is_empty() || names.len() > 2 {
+            return Err(self.err(
+                pattern,
+                format!("for 的绑定个数不支持：{}", names.len()),
+            ));
+        }
+        let iterable = self.lower_value(iterable)?;
+        match partition {
+            Some(partition) => {
+                // 分区循环：两个绑定（段号 i、元素 x）。单绑定形式只有元素。
+                let (part_name, item_name) = if names.len() == 2 {
+                    (names[0].clone(), names[1].clone())
+                } else {
+                    (String::new(), names[0].clone())
+                };
+                let count = partition
+                    .children
+                    .first()
+                    .ok_or_else(|| self.err(partition, "with N parts 缺少计数"))?;
+                let parts = self.lower_value(count)?;
+                self.push_scope();
+                let part_slot = if part_name.is_empty() {
+                    // 单绑定形式：段号没有名字，但仍然要有一个槽承载它。
+                    SymbolId(u32::MAX)
+                } else {
+                    self.declare(&part_name)
+                };
+                let item_slot = self.declare(&item_name);
+                let body = self.lower_block(body)?;
+                self.pop_scope();
+                Ok(Stmt::Partition {
+                    part_slot: (part_slot, part_name),
+                    item_slot: (item_slot, item_name),
+                    iterable,
+                    parts,
+                    body,
+                    origin: self.origin_of(node),
+                })
+            }
+            None => {
+                let (index_name, item_name) = if names.len() == 2 {
+                    (Some(names[0].clone()), names[1].clone())
+                } else {
+                    (None, names[0].clone())
+                };
+                self.push_scope();
+                let index_slot = index_name
+                    .as_ref()
+                    .map(|name| (self.declare(name), name.clone()));
+                let item_slot = (self.declare(&item_name), item_name);
+                let body = self.lower_block(body)?;
+                self.pop_scope();
+                Ok(Stmt::For {
+                    index_slot,
+                    item_slot,
+                    iterable,
+                    body,
+                    origin: self.origin_of(node),
+                })
+            }
+        }
+    }
+
+    /// `switch` 语句：先只支持「常量模式 + 块体」这一种形态，其余明确报错。
+    fn lower_switch(&mut self, node: &Node) -> R<Stmt> {
+        let scrutinee = node
+            .children
+            .first()
+            .ok_or_else(|| self.err(node, "switch 缺少被匹配值"))?;
+        let arms_node = node
+            .children
+            .iter()
+            .find(|child| child.kind == NodeKind::Block)
+            .ok_or_else(|| self.err(node, "switch 缺少分支列表"))?;
+        let scrutinee = self.lower_value(scrutinee)?;
+        let mut arms = Vec::new();
+        for arm in &arms_node.children {
+            let pattern = arm
+                .children
+                .iter()
+                .find(|child| child.kind == NodeKind::Pattern)
+                .ok_or_else(|| self.err(arm, "switch 分支缺少模式"))?;
+            let pattern = self.lower_pattern(pattern)?;
+            let body_node = arm
+                .children
+                .iter()
+                .find(|child| !matches!(child.kind, NodeKind::Pattern))
+                .ok_or_else(|| self.err(arm, "switch 分支缺少分支体"))?;
+            let body = if body_node.kind == NodeKind::Block {
+                crate::ir::MatchBody::Block(self.lower_block(body_node)?)
+            } else {
+                crate::ir::MatchBody::Value(self.lower_value(body_node)?)
+            };
+            arms.push(crate::ir::MatchArm {
+                pattern,
+                body,
+                origin: self.origin_of(arm),
+            });
+        }
+        Ok(Stmt::Switch {
+            scrutinee,
+            arms,
+            origin: self.origin_of(node),
+        })
+    }
+
+    fn lower_pattern(&mut self, node: &Node) -> R<crate::ir::Pattern> {
+        if node.children.is_empty() {
+            // `.name` 是**常量模式**（0030 L1 / 0004），不是绑定。
+            if let Some(text) = node.text.clone() {
+                return Ok(crate::ir::Pattern::Constant(text));
+            }
+            return Ok(crate::ir::Pattern::Wildcard);
+        }
+        match node.children.len() {
+            1 => {
+                let child = &node.children[0];
+                match child.kind {
+                    NodeKind::DotName => Ok(crate::ir::Pattern::Constant(
+                        child.text.clone().unwrap_or_default(),
+                    )),
+                    NodeKind::Wildcard => Ok(crate::ir::Pattern::Wildcard),
+                    _ => {
+                        let name = child.text.clone().unwrap_or_default();
+                        let slot = self.declare(&name);
+                        Ok(crate::ir::Pattern::Bind(slot, name))
+                    }
+                }
+            }
+            _ => Err(self.err(
+                node,
+                "元组模式尚未下降到 MIR（SYN-15 开放项）",
+            )),
+        }
+    }
+
+    // ---- 值 ----
+
+    /// 下降一个右值。第一批只覆盖最小集，其余明确报错。
+    fn lower_value(&mut self, node: &Node) -> R<Value> {
+        match node.kind {
+            NodeKind::Literal => self.lower_literal(node),
+            NodeKind::Name => {
+                let name = node
+                    .text
+                    .clone()
+                    .ok_or_else(|| self.err(node, "名字节点缺少文本"))?;
+                match self.resolve(&name) {
+                    Some(slot) => Ok(Value::Load(Place::Slot(slot))),
+                    None => Err(self.err(node, format!("未定义的变量 {name}"))),
+                }
+            }
+            NodeKind::Binary => {
+                let op_text = node.text.clone().unwrap_or_default();
+                // 赋值在这里出现说明它没被 lower_expr_stmt 接住（例如出现在表达式位置）。
+                if Self::assign_op_of(&op_text).is_some() {
+                    return Err(self.err(
+                        node,
+                        "赋值只允许出现在语句位置（表达式层赋值尚未下降到 MIR）",
+                    ));
+                }
+                let op = Self::binop_of(&op_text)
+                    .ok_or_else(|| self.err(node, format!("未知二元运算符 {op_text}")))?;
+                let left = node
+                    .children
+                    .first()
+                    .ok_or_else(|| self.err(node, "二元运算缺少左操作数"))?;
+                let right = node
+                    .children
+                    .get(1)
+                    .ok_or_else(|| self.err(node, "二元运算缺少右操作数"))?;
+                Ok(Value::Binary {
+                    op,
+                    left: Box::new(self.lower_value(left)?),
+                    right: Box::new(self.lower_value(right)?),
+                    origin: self.origin_of(node),
+                })
+            }
+            NodeKind::Unary => {
+                let text = node.text.clone().unwrap_or_default();
+                if text == "return" {
+                    return Err(self.err(node, "return 只允许出现在语句位置"));
+                }
+                let op = match text.as_str() {
+                    "not" => UnOp::Not,
+                    "-" => UnOp::Neg,
+                    "+" => UnOp::Pos,
+                    other => {
+                        return Err(self.err(node, format!("未知一元运算符 {other}")));
+                    }
+                };
+                let operand = node
+                    .children
+                    .first()
+                    .ok_or_else(|| self.err(node, "一元运算缺少操作数"))?;
+                Ok(Value::Unary {
+                    op,
+                    operand: Box::new(self.lower_value(operand)?),
+                    origin: self.origin_of(node),
+                })
+            }
+            NodeKind::Index => Ok(Value::Index(self.lower_place(node)?)),
+            NodeKind::Member => Ok(Value::Field(self.lower_place(node)?)),
+            NodeKind::List => self.lower_list(node),
+            _ => Err(self.unsupported(node)),
+        }
+    }
+
+    /// `[a, b]` / `[ ... n ]` / `[ ... n ] filled with v` / `[ , , ]`。
+    ///
+    /// 四种形态分别对应 `ListInit` 的四个变体（见 ir.rs）。
+    fn lower_list(&mut self, node: &Node) -> R<Value> {
+        // `[ ... n ]`：节点的 text 里带省略号，children 是长度表达式。
+        if node.text.as_deref().is_some_and(|text| text.contains("...")) {
+            let len = node
+                .children
+                .first()
+                .ok_or_else(|| self.err(node, "[ ... n ] 缺少长度"))?;
+            let len = self.lower_value(len)?;
+            // `filled with v`：第二个子节点是初值。
+            return match node.children.get(1) {
+                Some(value) => {
+                    let value = self.lower_value(value)?;
+                    Ok(Value::List {
+                        items: crate::ir::ListInit::Filled {
+                            len: Box::new(len),
+                            value: Box::new(value),
+                        },
+                        origin: self.origin_of(node),
+                    })
+                }
+                None => Ok(Value::List {
+                    items: crate::ir::ListInit::Sized(Box::new(len)),
+                    origin: self.origin_of(node),
+                }),
+            };
+        }
+        // `[ , , ]`：空槽列表（children 全为空）。
+        if node.children.is_empty() && node.text.as_deref().is_some_and(|text| text.contains(',')) {
+            let holes = node.text.as_deref().unwrap_or_default().matches(',').count();
+            return Ok(Value::List {
+                items: crate::ir::ListInit::Holes(vec![None; holes + 1]),
+                origin: self.origin_of(node),
+            });
+        }
+        let mut items = Vec::new();
+        for child in &node.children {
+            items.push(self.lower_value(child)?);
+        }
+        Ok(Value::List {
+            items: crate::ir::ListInit::Items(items),
+            origin: self.origin_of(node),
+        })
+    }
+
+    fn lower_literal(&mut self, node: &Node) -> R<Value> {
+        let text = node.text.clone().unwrap_or_default();
+        let literal = match text.as_str() {
+            "true" => Literal::Bool(true),
+            "false" => Literal::Bool(false),
+            "null" => Literal::Null,
+            _ => {
+                if text.starts_with('"') {
+                    Literal::Text(Self::unquote(&text))
+                } else if text.contains('.') || text.contains('e') || text.contains('E') {
+                    // 浮点**保留原文**：格式由后端决定（0033 §4.1 点名这是 P2 最容易翻车的一项）。
+                    Literal::Float(text.clone())
+                } else {
+                    match Self::parse_int(&text) {
+                        Some(value) => Literal::Int(value),
+                        None => {
+                            return Err(self.err(
+                                node,
+                                format!("无法解析的字面量 {text}"),
+                            ));
+                        }
+                    }
+                }
+            }
+        };
+        Ok(Value::Literal(literal))
+    }
+
+    /// 整数原文：允许 `1_000_000` 与反引号千分位 `` `1,000,000` ``（0004 的规则）。
+    fn parse_int(text: &str) -> Option<i128> {
+        let cleaned: String = text
+            .trim_matches('`')
+            .chars()
+            .filter(|ch| *ch != '_' && *ch != ',')
+            .collect();
+        if cleaned.is_empty() {
+            return None;
+        }
+        cleaned.parse::<i128>().ok()
+    }
+
+    fn unquote(text: &str) -> String {
+        let inner = text.trim_matches('"');
+        inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    }
+
+    fn binop_of(text: &str) -> Option<BinOp> {
+        match text {
+            "+" => Some(BinOp::Add),
+            "-" => Some(BinOp::Sub),
+            "*" => Some(BinOp::Mul),
+            "/" => Some(BinOp::Div),
+            "mod" | "%" => Some(BinOp::Mod),
+            "==" => Some(BinOp::Eq),
+            "!=" => Some(BinOp::Ne),
+            "<" => Some(BinOp::Lt),
+            "<=" => Some(BinOp::Le),
+            ">" => Some(BinOp::Gt),
+            ">=" => Some(BinOp::Ge),
+            "and" => Some(BinOp::And),
+            "or" => Some(BinOp::Or),
+            "is not" => Some(BinOp::IsNot),
+            _ => None,
+        }
+    }
+
+    // ---- Place ----
+
+    /// 可寻址位置：`Name` / `Index` / `Member` 三种。
+    fn lower_place(&mut self, node: &Node) -> R<Place> {
+        match node.kind {
+            NodeKind::Name => {
+                let name = node
+                    .text
+                    .clone()
+                    .ok_or_else(|| self.err(node, "名字节点缺少文本"))?;
+                match self.resolve(&name) {
+                    Some(slot) => Ok(Place::Slot(slot)),
+                    None => Err(self.err(node, format!("未定义的变量 {name}"))),
+                }
+            }
+            NodeKind::Index => {
+                let base = node
+                    .children
+                    .first()
+                    .ok_or_else(|| self.err(node, "下标缺少接收者"))?;
+                let index = node
+                    .children
+                    .get(1)
+                    .ok_or_else(|| self.err(node, "下标缺少索引"))?;
+                Ok(Place::Index(
+                    Box::new(self.lower_place(base)?),
+                    Box::new(self.lower_value(index)?),
+                ))
+            }
+            NodeKind::Member => {
+                let base = node
+                    .children
+                    .first()
+                    .ok_or_else(|| self.err(node, "字段访问缺少接收者"))?;
+                let field = node
+                    .text
+                    .clone()
+                    .ok_or_else(|| self.err(node, "字段访问缺少字段名"))?;
+                Ok(Place::Field(Box::new(self.lower_place(base)?), field))
+            }
+            _ => Err(self.err(
+                node,
+                format!("此构造不能作为赋值目标：{}", node.kind.as_str()),
+            )),
+        }
+    }
+
+    /// 节点起点 token 的原文（`Decl` 的 let / var / const 靠它判断）。
+    ///
+    /// `node.start` 是 **token 索引**，直接下标取即可（见 `span_of` 的说明）。
+    fn keyword_at(&self, index: usize) -> String {
+        self.tokens
+            .get(index)
+            .map(|token| {
+                let from = token.start.min(self.src.len());
+                let to = token.end.min(self.src.len());
+                self.src[from..to].to_string()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// 把 src 下降成 MIR 的便捷入口（单测与将来的调用方共用）。
+pub fn lower_source(src: &str) -> R<Mir> {
+    let parsed = crate::parser::parse(src);
+    let mut lowerer = Lowerer::new(src, &parsed.tokens);
+    lowerer.lower_module(&parsed.root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lower(src: &str) -> Mir {
+        lower_source(src).unwrap_or_else(|error| panic!("下降失败: {error}"))
+    }
+
+    fn only_fn(mir: &Mir) -> &Function {
+        assert_eq!(mir.functions.len(), 1, "应当只有一个函数");
+        &mir.functions[0]
+    }
+
+    #[test]
+    fn let_declaration_is_immutable() {
+        let mir = lower("fn f() { let a = 1 }");
+        let body = &only_fn(&mir).body;
+        match &body.stmts[0] {
+            Stmt::Decl { mutable, name, .. } => {
+                assert_eq!(name, "a");
+                assert!(!mutable, "let 必须不可变");
+            }
+            other => panic!("期望 Decl，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn var_declaration_is_mutable() {
+        let mir = lower("fn f() { var a = 1 }");
+        match &only_fn(&mir).body.stmts[0] {
+            Stmt::Decl { mutable, .. } => assert!(mutable, "var 必须可变"),
+            other => panic!("期望 Decl，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn const_declaration_is_immutable() {
+        let mir = lower("fn f() { const a = 1 }");
+        match &only_fn(&mir).body.stmts[0] {
+            Stmt::Decl { mutable, .. } => assert!(!mutable, "const 必须不可变"),
+            other => panic!("期望 Decl，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compound_assignment_keeps_the_operator() {
+        let mir = lower("fn f() { var n = 0\n n += 3 }");
+        let body = &only_fn(&mir).body;
+        match &body.stmts[1] {
+            Stmt::Assign { op, .. } => assert_eq!(*op, Some(BinOp::Add)),
+            other => panic!("期望 Assign，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn if_with_else_keeps_both_branches() {
+        let mir = lower("fn f(a: Integer) -> Integer {\n if a > 0 { 1 } else { 2 }\n }");
+        match &only_fn(&mir).body.tail {
+            Some(_) => {}
+            None => {
+                let stmt = &only_fn(&mir).body.stmts[0];
+                match stmt {
+                    Stmt::If { else_block, .. } => assert!(else_block.is_some(), "else 分支丢了"),
+                    other => panic!("期望 If，得到 {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn while_loop_has_condition_and_body() {
+        let mir = lower("fn f() {\n var n = 0\n while n < 3 { n += 1 }\n }");
+        let stmt = &only_fn(&mir).body.stmts[1];
+        match stmt {
+            Stmt::While { body, .. } => assert_eq!(body.stmts.len(), 1),
+            other => panic!("期望 While，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn for_single_binding_has_no_index_slot() {
+        let mir = lower("fn f() { for x in [1, 2] { x } }");
+        let stmt = &only_fn(&mir).body.stmts[0];
+        match stmt {
+            Stmt::For { index_slot, .. } => assert!(index_slot.is_none()),
+            other => panic!("期望 For，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn for_double_binding_has_index_slot() {
+        let mir = lower("fn f() { for i, x in [1, 2] { i } }");
+        let stmt = &only_fn(&mir).body.stmts[0];
+        match stmt {
+            Stmt::For { index_slot, item_slot, .. } => {
+                assert_eq!(index_slot.as_ref().map(|(_, name)| name.as_str()), Some("i"));
+                assert_eq!(item_slot.1, "x");
+            }
+            other => panic!("期望 For，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn partition_loop_keeps_part_number_and_item() {
+        let mir = lower("fn f() { for i, x in [1, 2] with 2 parts { i } }");
+        let stmt = &only_fn(&mir).body.stmts[0];
+        match stmt {
+            Stmt::Partition { part_slot, item_slot, .. } => {
+                assert_eq!(part_slot.1, "i");
+                assert_eq!(item_slot.1, "x");
+                assert_ne!(part_slot.0, item_slot.0, "段号与元素必须是不同的槽");
+            }
+            other => panic!("期望 Partition，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn switch_constant_pattern_is_not_a_binding() {
+        let mir = lower("fn f(a: Integer) {\n switch a {\n     .get => 1\n     .post => 2\n }\n }");
+        let stmt = &only_fn(&mir).body.stmts[0];
+        match stmt {
+            Stmt::Switch { arms, .. } => {
+                assert_eq!(arms.len(), 2);
+                // Pattern 下的 DotName 的 text 是名字本身（不带点）。
+                assert_eq!(arms[0].pattern, crate::ir::Pattern::Constant("get".to_string()));
+                assert_eq!(arms[1].pattern, crate::ir::Pattern::Constant("post".to_string()));
+            }
+            other => panic!("期望 Switch，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nested_block_shadows_outer_binding() {
+        let mir = lower("fn f() {\n var a = 1\n if a > 0 { let a = 2 }\n }");
+        let outer = &only_fn(&mir).body.stmts[0];
+        let inner = &only_fn(&mir).body.stmts[1];
+        let outer_slot = match outer {
+            Stmt::Decl { slot, .. } => *slot,
+            other => panic!("期望 Decl，得到 {other:?}"),
+        };
+        let inner_slot = match inner {
+            Stmt::If { then_block, .. } => match &then_block.stmts[0] {
+                Stmt::Decl { slot, .. } => *slot,
+                other => panic!("期望内层 Decl，得到 {other:?}"),
+            },
+            other => panic!("期望 If，得到 {other:?}"),
+        };
+        assert_ne!(outer_slot, inner_slot, "内层遮蔽必须是新槽");
+    }
+
+    #[test]
+    fn undefined_variable_is_an_error() {
+        let error = lower_source("fn f() -> Integer { missing }").unwrap_err();
+        assert!(error.message.contains("未定义的变量"), "{error}");
+    }
+
+    #[test]
+    fn call_is_reported_as_unsupported() {
+        let error = lower_source("fn f() { print(1) }").unwrap_err();
+        assert!(error.message.contains("尚未下降到 MIR"), "{error}");
+    }
+
+    #[test]
+    fn missing_child_is_an_error_not_a_panic() {
+        // 顶层语句在第一批是明确报错（不是 panic）。
+        let error = lower_source("let a = 1").unwrap_err();
+        assert!(error.message.contains("顶层语句"), "{error}");
+    }
+
+    #[test]
+    fn float_literal_keeps_its_source_text() {
+        // 块体里 `1.5` 是 ExprStmt（语句），不是块尾表达式——AST 就是这么给的。
+        let mir = lower("fn f() -> Number { 1.5 }");
+        let stmt = &only_fn(&mir).body.stmts[0];
+        match stmt {
+            Stmt::Expr(Value::Literal(Literal::Float(text))) => assert_eq!(text, "1.5"),
+            other => panic!("期望浮点字面量，得到 {other:?}"),
+        }
+    }
+}
