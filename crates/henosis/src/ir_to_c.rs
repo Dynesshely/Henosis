@@ -33,6 +33,10 @@ struct Generator {
     functions: std::collections::HashSet<String>,
     /// 用户函数的返回 C 类型（打印调用结果时要用）。
     function_returns: HashMap<String, String>,
+    /// 静态数组（`[10, 20, 30]` 这类整数字面量列表）→ (数组名, 元素文本)。
+    arrays: Vec<(String, Vec<String>)>,
+    /// 每个列表值的临时槽序号（`hi_ilist xs = ...` 之后还是表达式上下文）。
+    list_seq: usize,
 }
 
 impl Generator {
@@ -250,6 +254,11 @@ impl Generator {
             } => {
                 let name = self.slot_name(*slot, mir)?;
                 let code = self.emit_value(value)?;
+                // 初值是列表时，这个槽的 C 类型就是 hi_ilist——MIR 的 Ty 是 Unknown
+                // （下降阶段不做静态类型推断），所以从初值形态反推。
+                if matches!(value, Value::List { .. }) {
+                    self.slot_types.insert(slot.0, "hi_ilist".to_string());
+                }
                 let hoisted = self.hoisted.iter().any(|(_, n)| *n == name);
                 if !hoisted && self.declared.insert(slot.0) {
                     let ctype = self
@@ -275,6 +284,49 @@ impl Generator {
                 let symbol = Self::compound_symbol(*op)?;
                 let code = self.emit_value(value)?;
                 self.line(format!("({name} {symbol} {code});"));
+                Ok(())
+            }
+            // `for i, x in xs`：旧路径生成 `for (hi_int hi_tN = 0; hi_tN < xs.len; hi_tN++)`，
+            // 循环体内先声明绑定，再把 Block 整体包一层（与 while 同口径）。
+            Stmt::For {
+                index_slot,
+                item_slot,
+                iterable,
+                body,
+                ..
+            } => {
+                let list = self.emit_value(iterable)?;
+                // 接收者要先落到一个临时量上，因为后面要用 `<recv>.len` 与 `<recv>.items[i]`。
+                let receiver = if let Value::Load(Place::Slot(slot)) = iterable {
+                    self.slot_name(*slot, mir)?
+                } else {
+                    return Err("ir_to_c 目前只支持 `for x in <变量>` 形态".to_string());
+                };
+                let _ = list;
+                self.list_seq += 1;
+                let counter = format!("hi_t{}", self.list_seq);
+                self.line(format!(
+                    "for (hi_int {counter} = 0; {counter} < {receiver}.len; {counter}++) {{"
+                ));
+                self.indent += 1;
+                if let Some((slot, name)) = index_slot {
+                    self.names.insert(slot.0, name.clone());
+                    self.slot_types.insert(slot.0, "hi_int".to_string());
+                    self.line(format!("hi_int {name} = {counter};"));
+                }
+                let (item_slot_id, item_name) = item_slot;
+                self.names.insert(item_slot_id.0, item_name.clone());
+                self.slot_types.insert(item_slot_id.0, "hi_int".to_string());
+                self.line(format!(
+                    "hi_int {item_name} = {receiver}.items[{counter}];"
+                ));
+                self.line("{");
+                self.indent += 1;
+                self.emit_block(body, mir)?;
+                self.indent -= 1;
+                self.line("}");
+                self.indent -= 1;
+                self.line("}");
                 Ok(())
             }
             Stmt::While { cond, body, .. } => {
@@ -331,6 +383,7 @@ impl Generator {
             }
             Value::Call { callee, args, .. } => self.emit_call(callee, args),
             Value::Load(place) => self.emit_place(place),
+            Value::List { items, .. } => self.emit_list(items),
             other => Err(format!("ir_to_c 尚未支持值：{other:?}")),
         }
     }
@@ -385,7 +438,34 @@ impl Generator {
         Ok(format!("{printed}({arg_code}); hi_nl();"))
     }
 
-    /// 读一个位置。目前只支持变量槽。
+    /// 列表字面量：整数字面量 → 静态数组 + `(hi_ilist){ n, arr }`（旧路径同形）。
+    ///
+    /// 只有「全部元素都是整数字面量」这一种形态走这条路；其它形态（变量、字符串、
+    /// `[ ... n ]` 等）明确报错——它们是下一刀的活。
+    fn emit_list(&mut self, init: &crate::ir::ListInit) -> Result<String, String> {
+        let crate::ir::ListInit::Items(items) = init else {
+            return Err(format!("ir_to_c 尚未支持这种列表初始化：{init:?}"));
+        };
+        let mut elements = Vec::new();
+        for item in items {
+            match item {
+                Value::Literal(Literal::Int(value)) => elements.push(value.to_string()),
+                other => return Err(format!("ir_to_c 尚未支持该列表元素：{other:?}")),
+            }
+        }
+        // 同一份元素列表复用同一个静态数组（旧路径也是按内容去重的，按顺序编号）。
+        let name = match self.arrays.iter().find(|(_, items)| *items == elements) {
+            Some((name, _)) => name.clone(),
+            None => {
+                let name = format!("hi_arr_{}", self.arrays.len());
+                self.arrays.push((name.clone(), elements.clone()));
+                name
+            }
+        };
+        Ok(format!("(hi_ilist){{ {}, {name} }}", elements.len()))
+    }
+
+    /// 读一个位置：变量槽、下标（`xs.items[i]`）、字段（`p.x`）。
     fn emit_place(&mut self, place: &Place) -> Result<String, String> {
         match place {
             Place::Slot(slot) => self
@@ -393,7 +473,20 @@ impl Generator {
                 .get(&slot.0)
                 .cloned()
                 .ok_or_else(|| format!("ir_to_c 找不到槽 {:?} 的名字", slot)),
-            other => Err(format!("ir_to_c 尚未支持这类位置：{other:?}")),
+            // `xs[i]` → `xs.items[i]`（旧路径同形）。
+            Place::Index(base, index) => {
+                let base = self.emit_place(base)?;
+                let index = self.emit_value(index)?;
+                Ok(format!("{base}.items[{index}]"))
+            }
+            Place::Field(base, name) => {
+                let base = self.emit_place(base)?;
+                Ok(format!("{base}.{name}"))
+            }
+            Place::Deref(value) => {
+                let value = self.emit_value(value)?;
+                Ok(format!("(*{value})"))
+            }
         }
     }
 
@@ -471,6 +564,13 @@ impl Generator {
         let mut out = String::new();
         out.push_str(crate::cbackend::runtime_prelude());
         out.push('\n');
+        // 静态数组要在函数之前（与旧路径同位置）。
+        for (name, items) in &self.arrays {
+            out.push_str(&format!("static hi_int {name}[] = {{ {} }};\n", items.join(", ")));
+        }
+        if !self.arrays.is_empty() {
+            out.push('\n');
+        }
         for line in &self.lines {
             out.push_str(line);
             out.push('\n');
