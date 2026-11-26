@@ -716,6 +716,10 @@ impl<'a> Lowerer<'a> {
                     NodeKind::DotName => Ok(crate::ir::Pattern::Constant(
                         child.text.clone().unwrap_or_default(),
                     )),
+                    // 字面量模式（`0 =>` / `"x" =>`）：按常量模式处理，值记在 text 里。
+                    NodeKind::Literal => Ok(crate::ir::Pattern::Constant(
+                        child.text.clone().unwrap_or_default(),
+                    )),
                     NodeKind::Wildcard => Ok(crate::ir::Pattern::Wildcard),
                     _ => {
                         let name = child.text.clone().unwrap_or_default();
@@ -804,6 +808,8 @@ impl<'a> Lowerer<'a> {
             NodeKind::Map => self.lower_map(node),
             NodeKind::Tuple => self.lower_tuple(node),
             NodeKind::Lambda => self.lower_lambda(node),
+            NodeKind::IfExpr => self.lower_if_expr(node),
+            NodeKind::SwitchExpr => self.lower_switch_expr(node),
             // `swap(a, b) by ref`：Postfix 的 text 是 "by ref"，children[0] 是那个 Call。
             // 它把**整次调用的所有实参**标成 Ref（0004 的 by ref 是调用级修饰）。
             NodeKind::Postfix => self.lower_call_by_ref(node),
@@ -1015,6 +1021,76 @@ impl<'a> Lowerer<'a> {
         Ok(Value::Closure {
             id,
             captured,
+            origin: self.origin_of(node),
+        })
+    }
+    /// `if cond then a else b`：表达式 if。
+    ///
+    /// AST 是平的三个子节点（条件、then 值、else 值），不是 Block 形态——
+    /// 语句 if 才是 `children[0] = cond` + 若干 Block。两者靠 NodeKind 区分（If vs IfExpr）。
+    fn lower_if_expr(&mut self, node: &Node) -> R<Value> {
+        let cond = node
+            .children
+            .first()
+            .ok_or_else(|| self.err(node, "表达式 if 缺少条件"))?;
+        let then_value = node
+            .children
+            .get(1)
+            .ok_or_else(|| self.err(node, "表达式 if 缺少 then 分支"))?;
+        let else_value = node
+            .children
+            .get(2)
+            .ok_or_else(|| self.err(node, "表达式 if 缺少 else 分支"))?;
+        Ok(Value::If {
+            cond: Box::new(self.lower_value(cond)?),
+            then_value: Box::new(self.lower_value(then_value)?),
+            else_value: Box::new(self.lower_value(else_value)?),
+            origin: self.origin_of(node),
+        })
+    }
+
+    /// `switch expr { pat => value }`：表达式位置的模式匹配。
+    ///
+    /// 与语句 switch 的区别只在分支体是**值**而不是 Block；AST 都是
+    /// SwitchExpr/Switch + Block(分支列表)，每个分支是 Binary(text="=>")。
+    fn lower_switch_expr(&mut self, node: &Node) -> R<Value> {
+        let scrutinee = node
+            .children
+            .first()
+            .ok_or_else(|| self.err(node, "表达式 switch 缺少被匹配值"))?;
+        let arms_node = node
+            .children
+            .iter()
+            .find(|child| child.kind == NodeKind::Block)
+            .ok_or_else(|| self.err(node, "表达式 switch 缺少分支列表"))?;
+        let scrutinee = self.lower_value(scrutinee)?;
+        let mut arms = Vec::new();
+        for arm in &arms_node.children {
+            let pattern_node = arm
+                .children
+                .iter()
+                .find(|child| child.kind == NodeKind::Pattern)
+                .ok_or_else(|| self.err(arm, "switch 分支缺少模式"))?;
+            let pattern = self.lower_pattern(pattern_node)?;
+            let body_node = arm
+                .children
+                .iter()
+                .find(|child| child.kind != NodeKind::Pattern)
+                .ok_or_else(|| self.err(arm, "switch 分支缺少分支体"))?;
+            let body = if body_node.kind == NodeKind::Block {
+                crate::ir::MatchBody::Block(self.lower_block(body_node)?)
+            } else {
+                crate::ir::MatchBody::Value(self.lower_value(body_node)?)
+            };
+            arms.push(crate::ir::MatchArm {
+                pattern,
+                body,
+                origin: self.origin_of(arm),
+            });
+        }
+        Ok(Value::Match {
+            scrutinee: Box::new(scrutinee),
+            arms,
             origin: self.origin_of(node),
         })
     }
@@ -1438,10 +1514,9 @@ mod tests {
 
     #[test]
     fn unimplemented_construct_is_reported_by_name() {
-        // SwitchExpr / IfExpr 仍在下一批；报错要点名是哪个构造。
-        let error = lower_source("fn f() { let v = if true then 1 else 2 }").unwrap_err();
-        assert!(error.message.contains("尚未下降到 MIR"), "{error}");
-        assert!(error.message.contains("IfExpr"), "{error}");
+        // 顶层语句仍在下一批（第一批就明确报错，不静默跳过）。
+        let error = lower_source("let a = 1").unwrap_err();
+        assert!(error.message.contains("顶层语句"), "{error}");
     }
 
     #[test]
@@ -1605,6 +1680,56 @@ mod tests {
         let closure = &mir.closures[0];
         assert_eq!(closure.params.len(), 2);
         assert!(closure.captured.is_empty(), "自己的形参不算捕获");
+    }
+
+    #[test]
+    fn if_expr_becomes_value_if() {
+        let mir = lower("fn f() { let v = if true then 1 else 2 }");
+        match &only_fn(&mir).body.stmts[0] {
+            Stmt::Decl { init: Some(Value::If { then_value, else_value, .. }), .. } => {
+                assert_eq!(**then_value, Value::Literal(Literal::Int(1)));
+                assert_eq!(**else_value, Value::Literal(Literal::Int(2)));
+            }
+            other => panic!("期望 Value::If，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn switch_expr_becomes_value_match() {
+        let mir = lower(
+            "fn f(n: Integer) -> Text {\n switch n {\n     0 => \"zero\"\n     _ => \"other\"\n }\n }",
+        );
+        // `switch` 出现在**语句位**时落成 Stmt::Switch（分支体仍是值，见下面的 MatchBody 断言）；
+        // Value::Match 只在表达式位（`let v = switch …`）出现。两者共用同一套分支结构。
+        match &only_fn(&mir).body.stmts[0] {
+            Stmt::Switch { arms, .. } => {
+                assert_eq!(arms.len(), 2);
+                // 字面量模式按常量处理（值记在 text 里），通配是 Wildcard。
+                assert_eq!(arms[0].pattern, crate::ir::Pattern::Constant("0".to_string()));
+                assert_eq!(arms[1].pattern, crate::ir::Pattern::Wildcard);
+                assert!(matches!(arms[0].body, crate::ir::MatchBody::Value(_)));
+            }
+            other => panic!("期望 Stmt::Switch，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn switch_in_expression_position_becomes_value_match() {
+        let mir = lower(
+            "fn f(n: Integer) -> Text {\n let v = switch n {\n     0 => \"zero\"\n     _ => \"other\"\n }\n v\n }",
+        );
+        match &only_fn(&mir).body.stmts[0] {
+            Stmt::Decl { init: Some(Value::Match { arms, .. }), .. } => {
+                assert_eq!(arms.len(), 2);
+            }
+            other => panic!("期望 Value::Match，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn if_expr_without_else_is_an_error() {
+        let error = lower_source("fn f() { let v = if true then 1 }").unwrap_err();
+        assert!(error.message.contains("else") || error.message.contains("语法"), "{error}");
     }
     #[test]
     fn float_literal_keeps_its_source_text() {
