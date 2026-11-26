@@ -229,6 +229,12 @@ pub enum BinOp {
     And, Or,
     /// `is not`：可空判定（两词搭配，见 `lsp.rs` 的 MULTIWORD_HOVER）。
     IsNot,
+    /// `a...b`：闭区间（`0028` 的区间运算符）。
+    Range,
+    /// `a..b`：半开区间。
+    RangeExclusive,
+    /// `a ?? b`：空值合并，保持短路（`0028` 求值顺序表最后一行）。
+    Coalesce,
 }
 
 /// 一元运算符。
