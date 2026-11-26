@@ -208,6 +208,70 @@ fn expression_if_and_continue_run_three_way() {
     run_three_way("ifexpr", IF_EXPR);
 }
 
+
+/// 错误文本池：一个函数里同时存活 16 条 Time.parse 的错误文本。
+///
+/// C 后端早前只有 4 个槽并按 % 4 轮转，第 5 条起会覆盖前面的——用户拿到的是**别人的**
+/// 错误信息，而且不报错。槽数提到 128 后三路必须逐字节一致。
+///
+/// 这条走**真实 CLI**（CARGO_BIN_EXE_henosis）而不是 `run_three_way` 的手搓 clang 命令：
+/// 后者只链 cbackend_runtime.c，不链 henosis-rt 静态库，凡是调 `rt_*` 的程序（Time / Regex /
+/// Net …）在 LLVM 路线上都会链接失败。那是测试基建的既有缺口，与语言行为无关。
+#[test]
+fn many_time_error_texts_survive_three_way() {
+    let mut lines = vec!["fn f(s: Text) -> Text {".to_string()];
+    lines.push("    switch Time.parse(s) {".to_string());
+    lines.push("        Ok(v) => \"ok\"".to_string());
+    lines.push("        Err(e) => e.message()".to_string());
+    lines.push("    }".to_string());
+    lines.push("}".to_string());
+    for i in 0..16 {
+        lines.push(format!("let t{i} = f(\"e{i}\")"));
+    }
+    for i in 0..16 {
+        lines.push(format!("print(t{i})"));
+    }
+    let src = lines.join("\n") + "\n";
+    let expected = henosis::eval::run(&src).expect("解释器失败");
+
+    let out_dir = std::env::temp_dir().join("henosis-errpool");
+    let _ = fs::create_dir_all(&out_dir);
+    let src_path = out_dir.join("errpool.henosis");
+    fs::write(&src_path, &src).unwrap();
+
+    let c_exe = out_dir.join("errpool-c.exe");
+    let ll_exe = out_dir.join("errpool-ll.exe");
+    let ll_ir = out_dir.join("errpool.ll");
+    for (label, exe, extra) in [
+        ("c", &c_exe, vec![format!("--out={}", c_exe.display())]),
+        (
+            "llvm",
+            &ll_exe,
+            vec![
+                format!("--emit-llvm={}", ll_ir.display()),
+                format!("--out={}", ll_exe.display()),
+            ],
+        ),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_henosis"));
+        command.arg("build").arg(&src_path);
+        for arg in &extra {
+            command.arg(arg);
+        }
+        let build = command.output().unwrap();
+        assert!(
+            build.status.success(),
+            "errpool/{label}: 构建失败\n{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(exe).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            expected,
+            "errpool/{label}: 产物输出与解释器不一致（错误文本被覆盖）"
+        );
+    }
+}
 /// 名字编码：同一份程序在 C 与 .ll 产物里必须落成同一批符号，且连字符与下划线不撞名。
 #[test]
 fn both_backends_encode_identifiers_identically() {
