@@ -280,7 +280,7 @@ Ok(42)
 - `import @std/nosuch` → `module-not-found`，文案**不含磁盘路径**（B 级证据 g22a 今天会打印 `…\std/nosuch.henosis`）。
 - 0008:25「`@std/`/`@extra/` 缺失记 warning」这条口径**作废**：既然缺失只可能是拼错，就必须是 error。warning 会让 `@std/nett` 安静地什么都不加载。
 
-**`@std` 下的命名以本文为准**：`completion.rs:97-109` 的 `STD_SEGMENTS`（`cli` / `collections` / `data` / `db` / `random` / `term` / `web`）是早期占位，与 `docs/stdlib` 的 `core/text`、`std/net`、`std/fs` 冲突；P1 把那份清单换成模块表生成的结果（`completion.rs:113-135` 的 `STD_NAMES` 已经是 `core/time` / `std/net` 这种写法，方向是对的）。
+**`@std` 下的命名以本文为准**：`completion.rs` 曾有一份手抄的 `STD_SEGMENTS`（`cli` / `collections` / `data` / `db` / `random` / `term` / `web`），与 `docs/stdlib` 的 `core/text`、`std/net`、`std/fs` 冲突。**该常量已删除**：P1 之后补全的段与子段候选全部由 `stdlib_members.rs::STD_MODULES` 推导（`completion.rs::module_segments`），不再有手抄清单。
 
 ### D6 — 与 `henosis build` 的关系：目录/无参成为一等形态，清单给默认、CLI 覆盖
 
@@ -351,7 +351,7 @@ Ok(42)
 5. 从 `src/app/models/user.henosis` 出发的 `import app.util` 能解析（相对**源码根**，不是导入者目录）。（今天 g12b 失败）
 6. 清单写坏（未闭合的 `[toolchain` 表头）时 `henosis build` 报错并给行号，**不回退默认值**。
 7. `[build]` 里拼错的键（`optimise`）给 warning 并继续构建；未知段静默忽略。
-8. `@core/*` / `@std/*` 的模块名与 `docs/stdlib/**` 路径一一对应，`completion.rs` 的 `STD_SEGMENTS` 与生成表不再冲突（一条一致性测试守住）。
+8. `@core/*` / `@std/*` 的模块名与 `docs/stdlib/**` 路径一一对应；`completion.rs` 的段/子段候选**全部读 `STD_MODULES`**（`module_segments`），与生成表结构性同步，由 `generated_module_table_matches_docs` 与补全的单测共同守住。
 
 ### P2 — 依赖声明与获取
 
@@ -534,7 +534,6 @@ Ok(42)
 | `henosis new` | 不阻塞「按包构建」主链，脚手架命令单列 |
 | `[dependencies]` 的获取 / 锁 / 缓存 / 冲突三层检测 | P2 |
 | `import … as` 的成员访问、`using`、限定解析（B2/B3/B6） | P2 |
-| `completion.rs` 的 `STD_SEGMENTS` 改读 `STD_MODULES` | 见下 |
 | 环检测（`modules.rs` 只去重不报环） | P2 |
 
-`completion.rs` 目前仍是 `STD_SEGMENTS = ["core", "std"]`（与 docs 的两层结构一致，不再与文档冲突），但**没有**直接消费 `STD_MODULES`：补全的路径是「段 → 子段」的逐层枚举，换成扁平模块列表要改 `std_children` 的分层逻辑，属 P1 之外的重构。三份清单（`STD_SEGMENTS` / `STD_NAMES` / `STD_MODULES`）里只有 `STD_MODULES` 是 docs 的机械投影，**新增模块时以它为准**。
+`completion.rs` 的段与子段候选已改为读 `STD_MODULES`（`module_segments` 建「前缀 → 下一段」字典并缓存）：`import @` 出 `core`/`std`、`import @std/` 出 `fs`/`net`/`process`/`test`、`import @core/` 出十一个模块、`import @app/` 为空（表里没有就不猜）。**`@std/core/` 明确为空**——`core` 是层名不是模块，补出 `@std/core/io` 那种路径会被解析器直接拒绝（这正是 D5 要消灭的漂移）。新增模块时以 `STD_MODULES` 为准。
