@@ -7,7 +7,7 @@
 use std::path::Path;
 
 /// 当前 `ir_to_c` 支持的程序。加进这个列表 = 承诺两条路径产物一致。
-const COVERED: &[&str] = &["01-hello.henosis"];
+const COVERED: &[&str] = &["01-hello.henosis", "04-countdown.henosis"];
 
 fn runnable(name: &str) -> Option<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/runnable").join(name);

@@ -460,6 +460,15 @@ pub struct GlobalVar {
     pub name: String,
     pub ty: Ty,
     pub mutable: bool,
+    /// 是否被 `$script` 之外的函数引用过。
+    ///
+    /// 这决定了生成形态，两种都合法但产物不同：
+    /// - `true`：提升成文件作用域的 `static`，函数体直接读写它；
+    /// - `false`：留在入口函数的局部变量里（C 后端的既有行为）。
+    ///
+    /// 由下降阶段统计（谁访问过这个槽），而不是生成阶段再扫一遍 AST——
+    /// 后者正是 `hoist_globals` 出错的原因。
+    pub referenced_by_function: bool,
     pub origin: Origin,
 }
 
