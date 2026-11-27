@@ -13,6 +13,7 @@ const COVERED: &[&str] = &[
     "07-records.henosis",
     "08-switch.henosis",
     "11-result.henosis",
+    "25-slist.henosis",
 ];
 
 fn runnable(name: &str) -> Option<String> {
