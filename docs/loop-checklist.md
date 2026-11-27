@@ -1,0 +1,69 @@
+# 每轮循环的检查清单（lead 用）
+
+> 这是 `docs/long-term-plan.md` 的执行手册。每派一轮任务、每收一轮结果，照着走。
+> 依据是 2026-11-27~28 那轮的实际教训。
+
+## 派发前
+
+| 检查 | 为什么 |
+|---|---|
+| **写作用域是否重叠** | 两个 agent 改同一个文件必然互相覆盖。本轮 `tyunit` 失败后我接手时踩到过 |
+| **前置是否就绪** | 闭包没 ADR 就实现 = 照着猜的语义写。ADR 0035/0036 就是这个前置 |
+| **是否有可验证判据** | 「覆盖率 N/32」比「实现了 X」可靠 |
+| 是否要先修基准 | 解释器是语义基准；它错了，照它对齐的新实现也错（F-1 实例） |
+
+## 任务描述里必须写的
+
+| 项 | 反例 |
+|---|---|
+| 目标文件范围 | 「不要碰 `ir_to_llvm.rs`」 |
+| 参考实现的位置 | 「`llvm.rs:8005-8036` 可直接平移」 |
+| 已知的坑 | 「形参 Ty 只在 function.params」 |
+| 验收命令 | 「`--test ir_to_llvm_coverage` + `three-way.ps1`」 |
+| **谁是对的** | ✗ 我写过「C 的 1 是正确」，实际解释器才是基准 |
+
+## 收结果时
+
+| 检查 | 说明 |
+|---|---|
+| 独立复现它的声称 | 不看报告，自己跑一遍。本轮每次都这么做 |
+| `git diff --cached --stat` 对规模 | 中途接手时尤其重要 |
+| 它报的「遗留」要复核 | `closure-adr` 报的 6 条里，F-1 最要紧——已验证 |
+| 它纠正我的话要当真 | `comptime-adr` 指出我方案里的能力矩阵写错了，实测确认它对 |
+
+## 三个反复出现的缺陷类型
+
+### 1. 同一逻辑抄多份，每份各自漏一点
+
+实例：名字统计在 `cbackend.rs` 与 `llvm.rs` 各一份，都漏了「调用实参包在 `Param` 里」。
+**对策**：发现第二份实现就合并（`lower::names_used_in_functions`）。
+
+### 2. 兜底成默认值
+
+实例：`promote()` 返回原值、`slot_ir_type()` 兜底 `i64`、extend 被丢后接口默认方法顶包。
+**对策**：说不清就 `Err` / `None`，不猜。
+
+### 3. 只在默认优化级别下验证
+
+实例：布尔槽写 4 读 8，`-O2` 靠常量折叠碰巧对。
+**对策**：`-O0` 测试已是常设（`ir_to_llvm_runs_match_c_backend_without_optimization`）。
+
+## 判据必须用「解释器」而不是「另一个后端」
+
+这是本轮最重要的一条。两个原生后端可以一起错——
+`print(1 < 2)` 三路都是 `true`，`let a = 1 < 2; print(a)` 只有解释器对。
+
+`scripts/three-way.ps1` 就是为此写的：**以解释器为基准报差异**。
+
+## 提交前四件
+
+```powershell
+git diff --cached --name-status      # 只有自己的文件
+pwsh -NoProfile -File .\scripts\cargo.ps1 test
+.\target\debug\henosis.exe format --check examples
+.\target\debug\henosis.exe lint examples\runnable
+```
+
+再加两条本仓库特有的：
+- `three-way.ps1` 必须三路一致；
+- `llvm-diff.ps1` 必须「不同 0」。
