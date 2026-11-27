@@ -23,6 +23,22 @@ pub fn compile(mir: &Mir) -> Result<String, String> {
     generator.finish()
 }
 
+/// 一个类方法的发射信息（来自 `TypeLayout.methods`）。
+#[derive(Clone)]
+struct ClassMethod {
+    owner: String,
+    /// 类方法用 `hi_cls_<Name>`，记录的 extend 方法用 `hi_ext_<Name>`。
+    is_class: bool,
+    name: String,
+    params: Vec<(String, String)>,
+    ret: String,
+    field_refs: Vec<(crate::ir::SymbolId, String)>,
+    /// 形参的槽 id（方法体里读形参用 Slot）。
+    param_slots: Vec<(crate::ir::SymbolId, String, crate::ir::Ty)>,
+    body: crate::ir::Block,
+    origin: crate::ir::Origin,
+}
+
 #[derive(Default)]
 struct Generator {
     lines: Vec<String>,
@@ -43,6 +59,10 @@ struct Generator {
     arrays: Vec<(String, Vec<String>)>,
     /// 记录的 C 布局：名字 → [(字段名, C 类型)]。
     record_layouts: Vec<(String, Vec<(String, String)>)>,
+    /// 类的 C 布局：`hi_cls_<Name>` → [(字段名, C 类型)]。
+    class_layouts: Vec<(String, Vec<(String, String)>)>,
+    /// 类方法：按声明顺序发射。
+    class_methods: Vec<ClassMethod>,
     /// union 变体：按出现顺序编号（旧路径的 `enum { Attack = 0, ... }`）。
     variants: Vec<String>,
     /// Map 字面量的静态键数组：按内容去重、按顺序编号（`hi_mk_N`）。
@@ -82,18 +102,99 @@ impl Generator {
             self.function_returns
                 .insert(function.name.clone(), Self::ctype(function.ret.clone()));
         }
-        // 记录布局：只处理 record（class 需要方法分派，留到下一批）。
+        // 记录与类的布局：class 用 `hi_cls_<Name>` 作 C 类型名（旧路径同口径）。
         for layout in &mir.types {
-            if layout.is_class {
-                return Err(format!("ir_to_c 尚未支持 class `{}`", layout.name));
-            }
-            let fields = layout
+            let is_class = layout.is_class;
+            let fields: Vec<(String, String)> = layout
                 .fields
                 .iter()
                 .map(|field| (field.name.clone(), Self::ctype(field.ty.clone())))
                 .collect();
-            self.record_layouts.push((layout.name.clone(), fields));
+            // 接口不生成 C 类型：它只是方法集合，旧路径没有为它发 typedef / 打印器。
+            if layout.is_interface {
+                // 跳过 typedef / 打印器，只保留方法表（默认方法要分发给实现类）。
+            } else if layout.is_class {
+                self.class_layouts.push((format!("hi_cls_{}", layout.name), fields));
+            } else {
+                self.record_layouts.push((layout.name.clone(), fields));
+            }
+
+            // 方法表：类方法落成 `hi_cls_<Name>_<method>(hi_cls_<Name> self, ...)`。
+            //
+            // **接口自己不发方法**：它的默认方法会分发给每个实现类（见第二遍），
+            // 自己再发一份就成了 `hi_ext_Shape_describe(Shape self)` 这种野生函数。
+            if layout.is_interface {
+                continue;
+            }
+            for method in &layout.methods {
+                self.class_methods.push(crate::ir_to_c::ClassMethod {
+                    owner: layout.name.clone(),
+                    is_class,
+                    name: method.name.clone(),
+                    params: method
+                        .params
+                        .iter()
+                        .map(|(_, name, ty)| (name.clone(), Self::ctype(ty.clone())))
+                        .collect(),
+                    ret: Self::ctype(method.ret.clone()),
+                    field_refs: method.field_refs.clone(),
+                    param_slots: method.params.clone(),
+                    body: method.body.clone(),
+                    origin: method.origin.clone(),
+                });
+            }
         }
+        // 接口默认方法：第二遍——为每个实现类生成一份 `hi_cls_<Class>_<method>`。
+        // 旧路径的做法是「按实现关系逐类复制」，不是运行时分派。
+        let interfaces: Vec<(String, Vec<crate::ir::MethodDef>)> = mir
+            .types
+            .iter()
+            .filter(|layout| !layout.is_class && !layout.interfaces.is_empty() || !layout.is_class)
+            .filter(|layout| layout.methods.iter().any(|m| !m.body.stmts.is_empty() || m.body.tail.is_some()))
+            .map(|layout| (layout.name.clone(), layout.methods.clone()))
+            .collect();
+        let mut defaults: Vec<ClassMethod> = Vec::new();
+        for layout in &mir.types {
+            if !layout.is_class {
+                continue;
+            }
+            for interface_name in &layout.interfaces {
+                if let Some((_, methods)) = interfaces.iter().find(|(n, _)| n == interface_name) {
+                    for method in methods {
+                        // 类自己实现了同名方法就不用默认方法。
+                        if layout.methods.iter().any(|own| own.name == method.name) {
+                            continue;
+                        }
+                        // 默认方法的字段引用要按**实现类**的字段重建：
+                        // 接口自己没有字段，`field_refs` 为空。
+                        let impl_fields: Vec<(crate::ir::SymbolId, String)> = layout
+                            .fields
+                            .iter()
+                            .map(|field| (crate::ir::SymbolId(u32::MAX), field.name.clone()))
+                            .collect();
+                        defaults.push(ClassMethod {
+                            owner: layout.name.clone(),
+                            is_class: true,
+                            name: method.name.clone(),
+                            params: method
+                                .params
+                                .iter()
+                                .map(|(_, name, ty)| (name.clone(), Self::ctype(ty.clone())))
+                                .collect(),
+                            ret: Self::ctype(method.ret.clone()),
+                            field_refs: impl_fields,
+                            param_slots: method.params.clone(),
+                            body: method.body.clone(),
+                            origin: method.origin.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        // 接口默认方法排在类自己的方法**之前**（旧路径的顺序）。
+        let own = std::mem::take(&mut self.class_methods);
+        self.class_methods.extend(defaults);
+        self.class_methods.extend(own);
         // 先登记全局类型与名字，再决定谁提升。
         for global in &mir.globals {
             self.names.insert(global.slot.0, global.name.clone());
@@ -101,6 +202,15 @@ impl Generator {
                 self.hoisted.push((Self::ctype(global.ty.clone()), global.name.clone()));
             }
             self.slot_types.insert(global.slot.0, Self::ctype(global.ty.clone()));
+        }
+        // 方法发射顺序：先所有 extend（`hi_ext_*`），再所有类方法（`hi_cls_*`）
+        // ——旧路径就是这样分两批发，不是按类型声明顺序交错。
+        let methods = self.class_methods.clone();
+        for method in methods.iter().filter(|method| !method.is_class) {
+            self.emit_class_method(method, mir)?;
+        }
+        for method in methods.iter().filter(|method| method.is_class) {
+            self.emit_class_method(method, mir)?;
         }
         // 闭包函数体：在用户函数之前发射（旧路径同顺序）。
         for (index, closure) in mir.closures.iter().enumerate() {
@@ -141,6 +251,85 @@ impl Generator {
         self.line("return 0;");
         self.indent -= 1;
         self.line("}");
+        Ok(())
+    }
+
+    /// 发射一个类方法。
+    ///
+    /// 旧路径的形状：
+    ///
+    /// ```c
+    /// hi_float hi_cls_Circle_area(hi_cls_Circle self) {
+    ///     hi_float radius = self.radius;   // 字段本地化
+    ///         return ((3.14159 * radius) * radius);   // 注意缩进多一层
+    /// }
+    /// ```
+    ///
+    /// 那个「多一层缩进」是旧路径既有的（方法体没有从 0 起算），照搬。
+    fn emit_class_method(
+        &mut self,
+        method: &ClassMethod,
+        mir: &Mir,
+    ) -> Result<(), String> {
+        // 类方法 → `hi_cls_<Name>_<method>(hi_cls_<Name> self, ...)`
+        // 记录的 extend → `hi_ext_<Name>_<method>(<Name> self, ...)`
+        let (self_ty, prefix) = if method.is_class {
+            (format!("hi_cls_{}", method.owner), "hi_cls")
+        } else {
+            (method.owner.clone(), "hi_ext")
+        };
+        let mut params = vec![format!("{self_ty} self")];
+        for (name, ctype) in &method.params {
+            params.push(format!("{ctype} {name}"));
+        }
+        let fn_name = format!("{prefix}_{}_{}", method.owner, method.name);
+        self.lines.push(format!(
+            "{} {fn_name}({}) {{",
+            method.ret,
+            params.join(", ")
+        ));
+        self.indent = 1;
+        self.declared.clear();
+        // 字段本地化：`hi_float radius = self.radius;`
+        //
+        // 方法体里读字段用的是这些槽，所以 (槽 → 名字/类型) 必须登记进来，
+        // 否则 `emit_place` 查不到名字。
+        // 字段类型从对应布局里查：类查 class_layouts（键 `hi_cls_<Name>`），
+        // 记录的 extend 查 record_layouts（键就是记录名）。
+        let layouts: Vec<(String, Vec<(String, String)>)> = if method.is_class {
+            self.class_layouts.clone()
+        } else {
+            self.record_layouts.clone()
+        };
+        let lookup_name = if method.is_class {
+            self_ty.as_str()
+        } else {
+            method.owner.as_str()
+        };
+        for (slot, field) in &method.field_refs {
+            let ctype = layouts
+                .iter()
+                .find(|(name, _)| name == lookup_name)
+                .and_then(|(_, fields)| fields.iter().find(|(n, _)| n == field))
+                .map(|(_, ctype)| ctype.clone())
+                .unwrap_or_else(|| "hi_int".to_string());
+            self.names.insert(slot.0, field.clone());
+            self.slot_types.insert(slot.0, ctype.clone());
+            self.line(format!("{ctype} {field} = self.{field};"));
+        }
+        // 形参槽登记：方法体里读形参用的是 Slot，必须能查到名字。
+        for (slot, name, ty) in &method.param_slots {
+            self.names.insert(slot.0, name.clone());
+            self.slot_types.insert(slot.0, Self::ctype(ty.clone()));
+        }
+        self.current_return = Some(method.ret.clone());
+        // 方法体多一层缩进（旧路径既有行为）。
+        self.indent = 2;
+        self.emit_body_with_returns(&method.body, mir, &crate::ir::Ty::Unknown)?;
+        self.current_return = None;
+        self.indent = 0;
+        self.lines.push("}".to_string());
+        self.lines.push(String::new());
         Ok(())
     }
 
@@ -453,12 +642,22 @@ impl Generator {
                             self.slot_types.insert(slot.0, ty.to_string());
                         }
                     }
-                    // 初值是构造调用 → 槽的 C 类型就是那个记录名。
+                    // 初值是构造调用 → 槽的 C 类型就是那个记录名（类是 hi_cls_<Name>）。
                     Value::Call {
                         callee: Callee::Construct(name),
                         ..
                     } => {
-                        self.slot_types.insert(slot.0, name.clone());
+                        let class_name = format!("hi_cls_{name}");
+                        let ty = if self
+                            .class_layouts
+                            .iter()
+                            .any(|(layout, _)| *layout == class_name)
+                        {
+                            class_name
+                        } else {
+                            name.clone()
+                        };
+                        self.slot_types.insert(slot.0, ty);
                     }
                     _ => {}
                 }
@@ -842,6 +1041,21 @@ impl Generator {
             }
             let arg0 = rendered.first().cloned().unwrap_or_default();
             let arg1 = rendered.get(1).cloned().unwrap_or_default();
+            // 类方法：`c.area()` → `hi_cls_Circle_area(c)`。
+            if let Some((_, method)) = self.class_methods.iter().enumerate().find(|(_, method)| {
+                let expected_ty = if method.is_class {
+                    format!("hi_cls_{}", method.owner)
+                } else {
+                    method.owner.clone()
+                };
+                method.name == *name && expected_ty == receiver_ty
+            }) {
+                let prefix = if method.is_class { "hi_cls" } else { "hi_ext" };
+                let fn_name = format!("{prefix}_{}_{}", method.owner, method.name);
+                let mut parts = vec![value];
+                parts.extend(rendered.iter().cloned());
+                return Ok(format!("{fn_name}({})", parts.join(", ")));
+            }
             let produced = match (receiver_ty.as_str(), name.as_str()) {
                 // 字符串 → 字符串列表
                 ("const char*", "split") => format!("hi_str_split_fields({value}, {arg0})"),
@@ -1040,13 +1254,27 @@ impl Generator {
             }
         }
         // 构造器：`Point(x: 3, y: 4)` → `(Point){ .x = 3, .y = 4 }`（旧路径同形）。
+        // 类的构造用 `hi_cls_<Name>` 作 C 类型名。
         if let Callee::Construct(name) = callee {
-            let layout = self
-                .record_layouts
+            // 类优先：`hi_cls_<Name>` 的布局在 class_layouts 里。
+            let class_name = format!("hi_cls_{name}");
+            let (target, layout) = if let Some((_, fields)) = self
+                .class_layouts
                 .iter()
-                .find(|(layout, _)| layout == name)
-                .map(|(_, fields)| fields.clone())
-                .ok_or_else(|| format!("ir_to_c 找不到记录布局 `{name}`"))?;
+                .find(|(layout, _)| *layout == class_name)
+            {
+                (class_name.clone(), fields.clone())
+            } else {
+                let layout = self
+                    .record_layouts
+                    .iter()
+                    .find(|(layout, _)| layout == name)
+                    .map(|(_, fields)| fields.clone())
+                    .ok_or_else(|| format!("ir_to_c 找不到记录布局 `{name}`"))?;
+                (name.clone(), layout)
+            };
+            let _ = &target;
+            let name = &target;
             let mut parts = Vec::new();
             for (index, arg) in args.iter().enumerate() {
                 let field = layout
@@ -1125,6 +1353,25 @@ impl Generator {
                 ..
             } => {
                 let inner_ty = self.value_ctype(inner);
+                // 类方法优先：按 class_methods 查返回类型。
+                if let Some((_, method)) = self.class_methods.iter().enumerate().find(|(_, m)| {
+                    let expected = if m.is_class {
+                        format!("hi_cls_{}", m.owner)
+                    } else {
+                        m.owner.clone()
+                    };
+                    m.name == *name && expected == inner_ty
+                }) {
+                    return Ok(match method.ret.as_str() {
+                        "hi_int" => format!("hi_print_int({arg_code}); hi_nl();"),
+                        "hi_float" => format!("hi_print_float({arg_code}); hi_nl();"),
+                        "const char*" => format!("hi_print_str({arg_code}); hi_nl();"),
+                        "int" => format!("hi_print_bool({arg_code}); hi_nl();"),
+                        other => {
+                            return Err(format!("类方法 `{name}` 返回 {other}，还没有对应打印器"))
+                        }
+                    });
+                }
                 match Self::method_return(&inner_ty, name) {
                     Some("hi_slist") => "hi_print_slist",
                     Some("hi_ilist") => "hi_print_ilist",
@@ -1751,8 +1998,8 @@ impl Generator {
     ///
     /// 注意 `hi_fmt_str(...)` 后面**紧接** `hi_t1;`，没有空格——旧路径就是这样拼的。
     ///
-    /// 目前只支持「全部是文本段」的插值（`\{` 转义出来的那种）：含值段的
-    /// 格式化表达式需要按类型选 `hi_fmt_int` / `hi_fmt_str` 等，留到下一批。
+    /// 文本段用 `hi_fmt_str`，值段按值的 C 类型选 `hi_fmt_str` / `hi_fmt_int` /
+    /// `hi_fmt_float` / `hi_fmt_bool`。
     fn emit_interpolation_value(
         &mut self,
         parts: &[crate::ir::InterpPart],
@@ -1763,11 +2010,17 @@ impl Generator {
                 crate::ir::InterpPart::Text(text) => {
                     body.push_str(&format!("hi_fmt_str({{t}}, \"{}\");", Self::escape_c(text)));
                 }
-                crate::ir::InterpPart::Value(_) => {
-                    return Err(
-                        "ir_to_c 的值位置插值目前只支持纯文本段（含表达式段的留到下一批）"
-                            .to_string(),
-                    )
+                crate::ir::InterpPart::Value(value) => {
+                    let code = self.emit_value(value)?;
+                    // 追加用的函数按值的 C 类型选（旧路径同口径）。
+                    let ty = self.value_ctype(value);
+                    let append = match ty.as_str() {
+                        "const char*" => "hi_fmt_str",
+                        "hi_float" => "hi_fmt_float",
+                        "int" => "hi_fmt_bool",
+                        _ => "hi_fmt_int",
+                    };
+                    body.push_str(&format!("{append}({{t}}, {code});"));
                 }
             }
         }
@@ -1927,11 +2180,13 @@ impl Generator {
     /// 读一个位置：变量槽、下标（`xs.items[i]`）、字段（`p.x`）。
     fn emit_place(&mut self, place: &Place) -> Result<String, String> {
         match place {
-            Place::Slot(slot) => self
-                .names
-                .get(&slot.0)
-                .cloned()
-                .ok_or_else(|| format!("ir_to_c 找不到槽 {:?} 的名字", slot)),
+            Place::Slot(slot) => self.names.get(&slot.0).cloned().ok_or_else(|| {
+                format!(
+                    "ir_to_c 找不到槽 {:?} 的名字（已登记 {} 个；当前方法上下文见 field_refs）",
+                    slot,
+                    self.names.len()
+                )
+            }),
             // `xs[i]` → `(xs.items[i])`：旧路径给下标读包一层括号，产物形状要对齐。
             Place::Index(base, index) => {
                 let base = self.emit_place(base)?;
@@ -2069,7 +2324,15 @@ impl Generator {
             }
             out.push_str(&format!("}} {name};\n"));
         }
-        if !self.record_layouts.is_empty() {
+        // 类的 typedef（`hi_cls_<Name>`）：紧接记录 typedef，中间不留空行。
+        for (name, fields) in &self.class_layouts {
+            out.push_str("typedef struct {\n");
+            for (field, ctype) in fields {
+                out.push_str(&format!("    {ctype} {field};\n"));
+            }
+            out.push_str(&format!("}} {name};\n"));
+        }
+        if !self.record_layouts.is_empty() || !self.class_layouts.is_empty() {
             out.push('\n');
         }
         // 记录打印器（旧路径在 typedef 之后、main 之前生成）。

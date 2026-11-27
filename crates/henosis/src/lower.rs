@@ -64,6 +64,17 @@ pub struct Lowerer<'a> {
     in_function: usize,
     /// 这些槽在函数体里被访问过 → 需要提升成 static 全局。
     globals_used_in_functions: HashSet<SymbolId>,
+    /// 方法体里解析不到的裸名字（它们是类的字段）：(槽, 名字)。
+    method_field_refs: Vec<(SymbolId, String)>,
+    /// 待合并的 extend：(目标类型名, 方法列表)。
+    ///
+    /// extend 可能出现在类型声明之后，所以先攒着，等所有类型降完再合并进去。
+    pending_extends: Vec<(String, Vec<crate::ir::MethodDef>)>,
+    /// 已知类型的字段名：类型名 → 字段名列表。
+    ///
+    /// extend 的方法体里裸字段名要按**目标类型**的字段登记，而 extend 可能在类型
+    /// 声明之前出现——所以要有一份预先扫好的字段表（`scan_type_fields`）。
+    type_fields: HashMap<String, Vec<String>>,
     /// 已知的全局槽（用来判断一次访问是不是全局访问）。
     global_slots: HashSet<SymbolId>,
     /// 已知的类型名（record / class / interface）：调用这些名字是构造，不是函数调用。
@@ -92,6 +103,9 @@ impl<'a> Lowerer<'a> {
             temp_seq: 0,
             in_function: 0,
             globals_used_in_functions: HashSet::new(),
+            method_field_refs: Vec::new(),
+            pending_extends: Vec::new(),
+            type_fields: HashMap::new(),
             global_slots: HashSet::new(),
             type_names: HashSet::new(),
             closure_slots: HashMap::new(),
@@ -102,6 +116,31 @@ impl<'a> Lowerer<'a> {
     pub fn lower_module(&mut self, root: &Node) -> R<Mir> {
         let mut mir = Mir::default();
         let mut script: Vec<Stmt> = Vec::new();
+        // 先扫一遍类型的字段名：extend 可能在类型声明之前出现，它需要这份表。
+        for item in &root.children {
+            if matches!(
+                item.kind,
+                NodeKind::Record | NodeKind::Class | NodeKind::Interface
+            ) {
+                if let Some(name) = item.text.clone() {
+                    let mut fields = Vec::new();
+                    if let Some(body) = item
+                        .children
+                        .iter()
+                        .find(|child| child.kind == NodeKind::Block)
+                    {
+                        for entry in &body.children {
+                            if matches!(entry.kind, NodeKind::Field | NodeKind::Decl) {
+                                if let Some(field) = entry.text.clone() {
+                                    fields.push(field);
+                                }
+                            }
+                        }
+                    }
+                    self.type_fields.insert(name, fields);
+                }
+            }
+        }
         // 先扫类型名：调用一个类型名是**构造**，不是函数调用。
         for item in &root.children {
             if matches!(
@@ -168,12 +207,19 @@ impl<'a> Lowerer<'a> {
                     let layout = self.lower_type_decl(item)?;
                     mir.types.push(layout);
                 }
+                // `extend User { fn greet() ... }`：给已有类型追加方法。
+                //
+                // 之前 Extend 落在 DeclOnly 里被整个跳过——extend 方法因此根本不在 MIR 中，
+                // 生成侧只会报「不支持该类型上的方法」。
+                NodeKind::Extend => {
+                    let (target, methods) = self.lower_extend(item)?;
+                    self.pending_extends.push((target, methods));
+                }
                 NodeKind::Module
                 | NodeKind::Namespace
                 | NodeKind::Using
                 | NodeKind::Import
                 | NodeKind::TypeAlias
-                | NodeKind::Extend
                 | NodeKind::Test
                 | NodeKind::Macro
                 | NodeKind::DecorationSet
@@ -203,6 +249,16 @@ impl<'a> Lowerer<'a> {
             });
         }
         mir.closures = std::mem::take(&mut self.closures);
+        // 合并 extend：把追加的方法并到目标类型的方法表里。
+        for (target, methods) in std::mem::take(&mut self.pending_extends) {
+            if let Some(layout) = mir.types.iter_mut().find(|layout| layout.name == target) {
+                for method in methods {
+                    // 同名方法以 extend 为准（后写的覆盖先写的）。
+                    layout.methods.retain(|existing| existing.name != method.name);
+                    layout.methods.push(method);
+                }
+            }
+        }
         // 把临时序号的水位交给生成阶段，避免两套计数器撞名。
         mir.temp_watermark = self.temp_seq;
         // 行号表：换行符的字节偏移（升序），供生成侧算真实行号。
@@ -241,7 +297,10 @@ impl<'a> Lowerer<'a> {
             .clone()
             .ok_or_else(|| self.err(node, "类型声明缺少名字"))?;
         let is_class = node.kind == NodeKind::Class;
+        let is_interface = node.kind == NodeKind::Interface;
         let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        let mut pending_methods: Vec<Node> = Vec::new();
         // 类头部的构造字段：`class Circle(let radius: Number, let name: String)`。
         //
         // 这些字段在 AST 里**没有子节点**（`parse` 的输出里 Class 只有 type-body），
@@ -314,11 +373,27 @@ impl<'a> Lowerer<'a> {
                             origin: self.origin_of(item),
                         });
                     }
-                    // 接口里的方法声明、类里的方法：不参与「字段布局」，方法表另论。
-                    NodeKind::Fn => {}
+                    // 类 / 记录 extend / 接口里的方法：进方法表，不参与「字段布局」。
+                    //
+                    // 必须在**字段收集完之后**才降方法——方法体里的裸字段名要靠
+                    // 字段清单登记进作用域。所以先占位、循环结束后再降。
+                    NodeKind::Fn => {
+                        pending_methods.push(item.clone());
+                    }
                     _ => {}
                 }
             }
+        }
+        // 字段清单齐了，现在才降方法体（裸字段名要查它）。
+        // 每个方法单独分配字段槽——同一字段在不同方法里是不同的槽，
+        // 生成阶段都落成 `self.<字段>`，语义等价。
+        let field_names: Vec<String> = fields.iter().map(|field| field.name.clone()).collect();
+        for method in &pending_methods {
+            let placeholders: Vec<(SymbolId, String)> = field_names
+                .iter()
+                .map(|name| (SymbolId(u32::MAX), name.clone()))
+                .collect();
+            methods.push(self.lower_method_with_fields(method, &placeholders)?);
         }
         let interfaces = node
             .children
@@ -339,6 +414,130 @@ impl<'a> Lowerer<'a> {
             interfaces,
             extends,
             is_class,
+            is_interface,
+            methods,
+            origin: self.origin_of(node),
+        })
+    }
+
+    /// `extend User { fn greet() -> String => "hi {name}" }`。
+    ///
+    /// 返回 (目标类型名, 方法列表)。方法体里的裸字段名同样要按目标类型的字段登记，
+    /// 但 extend 可能出现在类型声明**之后**，所以走 `pending_extends` 延后合并。
+    fn lower_extend(&mut self, node: &Node) -> R<(String, Vec<crate::ir::MethodDef>)> {
+        let target = node
+            .text
+            .clone()
+            .or_else(|| {
+                node.children
+                    .iter()
+                    .find(|child| child.kind == NodeKind::Name)
+                    .and_then(|child| child.text.clone())
+            })
+            .ok_or_else(|| self.err(node, "extend 缺少目标类型"))?;
+        // extend 的方法体里裸字段名按**目标类型**的字段登记（预扫表见 scan_type_fields）。
+        let fields: Vec<(SymbolId, String)> = self
+            .type_fields
+            .get(&target)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|name| (SymbolId(u32::MAX), name))
+            .collect();
+        let mut methods = Vec::new();
+        if let Some(body) = node.children.iter().find(|child| child.kind == NodeKind::Block) {
+            for item in &body.children {
+                if item.kind == NodeKind::Fn {
+                    methods.push(self.lower_method_with_fields(item, &fields)?);
+                }
+            }
+        }
+        Ok((target, methods))
+    }
+
+    /// 一个类型上的方法（`fn area() -> Number => 3.14 * radius * radius`）。
+    ///
+    /// 方法体里的**裸字段名**（`radius`）在下降时会被解析成「不在作用域里」的名字。
+    /// 这里把它们记进 `field_refs`——生成阶段据此知道 `radius` 要落成 `self.radius`，
+    /// 而不必再猜哪个裸名字是字段。
+    fn lower_method_with_fields(
+        &mut self,
+        node: &Node,
+        class_fields: &[(SymbolId, String)],
+    ) -> R<crate::ir::MethodDef> {
+        // 方法体里的裸字段名（`radius`）在作用域里查不到——它们是类的字段。
+        // 下降阶段先把它们登记成「字段槽」，生成阶段据此落成 `self.radius`。
+        self.method_field_refs = class_fields.to_vec();
+        self.lower_method(node)
+    }
+
+    fn lower_method(&mut self, node: &Node) -> R<crate::ir::MethodDef> {
+        // `Fn` 节点没有 `Name` 子节点，但 `node.text` 就是方法名（"area"）。
+        //
+        // 注意别被 `henosis parse` 的输出误导：那里的长串是
+        // 「kind + text + 源码切片」的**显示格式**，不是 text 本身。
+        let name = node
+            .text
+            .clone()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| self.err(node, "方法缺少名字"))?;
+        self.push_scope();
+        // 字段名按原名登记成槽：方法体里的 `radius` 就解析到它。
+        // 生成阶段靠 `MethodDef.field_refs` 的 (槽, 名字) 知道哪些槽要落成 `self.radius`。
+        let mut declared_fields = Vec::new();
+        for (_, field) in self.method_field_refs.clone() {
+            let slot = self.declare(&field);
+            declared_fields.push((slot, field));
+        }
+        self.method_field_refs = declared_fields.clone();
+        let mut params = Vec::new();
+        for param in node
+            .children
+            .iter()
+            .filter(|child| child.kind == NodeKind::Param)
+        {
+            let param_name = param
+                .text
+                .clone()
+                .ok_or_else(|| self.err(param, "方法形参缺少名字"))?;
+            let ty = self.type_of_node(param);
+            let slot = self.declare(&param_name);
+            params.push((slot, param_name, ty));
+        }
+        // 方法体：`=> expr` 或 `{ ... }`。
+        let body = match node
+            .children
+            .iter()
+            .find(|child| !matches!(child.kind, NodeKind::Param | NodeKind::Type | NodeKind::Name))
+        {
+            Some(block) if block.kind == NodeKind::Block => self.lower_block(block)?,
+            Some(expr) => Block {
+                stmts: Vec::new(),
+                tail: Some(self.lower_value(expr)?),
+            },
+            // 接口里的**方法声明**（`fn area() -> Number`）没有函数体。
+            // 那是合法的声明，不是缺口：用空块表示「只声明」。
+            None => Block {
+                stmts: Vec::new(),
+                tail: None,
+            },
+        };
+        let ret = node
+            .children
+            .iter()
+            .take_while(|child| !matches!(child.kind, NodeKind::Block))
+            .filter(|child| matches!(child.kind, NodeKind::Type | NodeKind::TypeNullable))
+            .last()
+            .map(Self::ty_of_annotation)
+            .unwrap_or(Ty::Unknown);
+        self.pop_scope();
+        let field_refs = std::mem::take(&mut self.method_field_refs);
+        Ok(crate::ir::MethodDef {
+            name,
+            params,
+            ret,
+            body,
+            field_refs,
             origin: self.origin_of(node),
         })
     }
