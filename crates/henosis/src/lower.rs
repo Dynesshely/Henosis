@@ -338,6 +338,15 @@ impl<'a> Lowerer<'a> {
         // 各自都有一份等价实现。搬进 MIR 之后，后端只需查表——搬不动的部分留空，
         // 由后端按自己的表示补齐。
         Self::fill_slot_types(&mut mir);
+        // 名字编码：**恰好一次**，在 IR 之后、后端之前（0033 D5）。
+        //
+        // 两个原生后端原来各调一次 `names::encode_tree(&mut parsed.root)`——在 AST 上编码。
+        // MIR 路径没有 AST 可编码，于是 `ir_to_c` 生成出了 `int is-even(...)`
+        // （C 里的非法标识符）。
+        //
+        // 放在这里而不是生成器内部的原因：`encode_ident` **不是幂等**的
+        // （`is-even` → `is_even` → `is__even`），套两次就错。放一处才安全。
+        Self::encode_mir_names(&mut mir);
         // 行号表：换行符的字节偏移（升序），供生成侧算真实行号。
         mir.source_lines = self
             .src
@@ -1966,6 +1975,212 @@ impl<'a> Lowerer<'a> {
             origin: self.origin_of(node),
         })
     }
+    /// 编码一个名字，但跳过**生成器自造的临时符号**。
+    ///
+    /// `hi_t1` / `hi_ctval_3` 是下降阶段自己命名、给生成器直接用的产物符号，
+    /// 不是用户标识符。对它们套 `encode_ident` 会把 `_` 变成 `__`（`hi__t1`），
+    /// c-diff 的临时符号规范化就认不出、误报产物差异（`11-result` 被撞出来过）。
+    fn encode_user_name(name: &str) -> String {
+        // 生成器自造的产物符号（下降阶段命名、生成器直接用），不参与编码：
+        if name.starts_with("hi_") {
+            return name.to_string();
+        }
+        // 宏展开的卫生后缀（`tmp___macro2`）：`names.rs` 与两个原生后端约定好的
+        // 形式，再加一层编码会变成 `tmp______macro2`，c-diff 也认不出。
+        if name.contains("___macro") {
+            return name.to_string();
+        }
+        // 重载 mangling 名（`show__1_Integer`）：`overload::mangled_name` 已经产出
+        // 编码后的形态（arity 与类型段之间是 `__`），再套一次会变成 `show____1__Integer`。
+        // 判据是「`__` 后面紧跟数字」——用户标识符里的 `__` 不会是这个形状
+        // （`names::is_ambiguous` 已经拦掉了会被抹平的相邻混排）。
+        if let Some((_, rest)) = name.split_once("__") {
+            if rest.starts_with(|c: char| c.is_ascii_digit()) {
+                return name.to_string();
+            }
+        }
+        crate::names::encode_ident(name)
+    }
+
+    /// 把 MIR 里所有「会变成产物符号」的名字编码一次。
+    ///
+    /// 覆盖 `names.rs` 声明的那几类：函数名、变量名、形参名、记录字段名、成员名、
+    /// 类 / extend 方法名、类型名。`Callee::Builtin` 的 `owner` / `name` **不编码**
+    /// （它们是标准库成员名，后端按原样查表）；`SymbolId` 也不动（只改字符串）。
+    fn encode_mir_names(mir: &mut Mir) {
+        for function in &mut mir.functions {
+            function.name = Self::encode_user_name(&function.name);
+            for (_, name, _) in &mut function.params {
+                *name = Self::encode_user_name(name);
+            }
+            Self::encode_block_names(&mut function.body);
+        }
+        for global in &mut mir.globals {
+            global.name = Self::encode_user_name(&global.name);
+        }
+        for layout in &mut mir.types {
+            layout.name = Self::encode_user_name(&layout.name);
+            for field in &mut layout.fields {
+                field.name = Self::encode_user_name(&field.name);
+            }
+            for method in &mut layout.methods {
+                method.name = Self::encode_user_name(&method.name);
+                for (_, name, _) in &mut method.params {
+                    *name = Self::encode_user_name(name);
+                }
+                for (_, name) in &mut method.field_refs {
+                    *name = Self::encode_user_name(name);
+                }
+                Self::encode_block_names(&mut method.body);
+            }
+        }
+        for closure in &mut mir.closures {
+            for (_, name, _) in &mut closure.params {
+                *name = Self::encode_user_name(name);
+            }
+            Self::encode_block_names(&mut closure.body);
+        }
+    }
+
+    fn encode_block_names(block: &mut Block) {
+        for statement in &mut block.stmts {
+            Self::encode_stmt_names(statement);
+        }
+        if let Some(tail) = &mut block.tail {
+            Self::encode_value_names(tail);
+        }
+    }
+
+    fn encode_stmt_names(statement: &mut Stmt) {
+        match statement {
+            Stmt::Decl { name, init, .. } => {
+                *name = Self::encode_user_name(name);
+                if let Some(init) = init {
+                    Self::encode_value_names(init);
+                }
+            }
+            Stmt::Assign { value, .. } | Stmt::Expr(value) => {
+                Self::encode_value_names(value);
+            }
+            Stmt::If { cond, then_block, else_block, .. } => {
+                Self::encode_value_names(cond);
+                Self::encode_block_names(then_block);
+                if let Some(else_block) = else_block {
+                    Self::encode_block_names(else_block);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                Self::encode_value_names(cond);
+                Self::encode_block_names(body);
+            }
+            Stmt::For { index_slot, item_slot, iterable, body, .. } => {
+                if let Some((_, name)) = index_slot {
+                    *name = Self::encode_user_name(name);
+                }
+                item_slot.1 = Self::encode_user_name(&item_slot.1);
+                Self::encode_value_names(iterable);
+                Self::encode_block_names(body);
+            }
+            Stmt::Partition { part_slot, item_slot, iterable, parts, body, .. } => {
+                part_slot.1 = Self::encode_user_name(&part_slot.1);
+                item_slot.1 = Self::encode_user_name(&item_slot.1);
+                Self::encode_value_names(iterable);
+                Self::encode_value_names(parts);
+                Self::encode_block_names(body);
+            }
+            Stmt::Switch { arms, .. } => {
+                for arm in arms {
+                    if let crate::ir::Pattern::Variant { name, payload } = &mut arm.pattern {
+                        *name = Self::encode_user_name(name);
+                        if let Some((_, binding)) = payload {
+                            *binding = Self::encode_user_name(binding);
+                        }
+                    }
+                    match &mut arm.body {
+                        crate::ir::MatchBody::Block(block) => Self::encode_block_names(block),
+                        crate::ir::MatchBody::Value(value) => Self::encode_value_names(value),
+                    }
+                }
+            }
+            Stmt::Block(block) => Self::encode_block_names(block),
+            _ => {}
+        }
+    }
+
+    fn encode_value_names(value: &mut Value) {
+        match value {
+            Value::Call { callee, recv, args, .. } => {
+                if let crate::ir::Callee::Function { name, .. } = callee {
+                    *name = Self::encode_user_name(name);
+                }
+                // 方法调用的接收者也是表达式，里面可能有带连字符的变量名。
+                if let Some(recv) = recv {
+                    Self::encode_value_names(recv);
+                }
+                for argument in args {
+                    Self::encode_value_names(&mut argument.value);
+                }
+            }
+            Value::Tuple { items, .. } => {
+                for item in items {
+                    Self::encode_value_names(item);
+                }
+            }
+            Value::If { cond, then_value, else_value, .. } => {
+                Self::encode_value_names(cond);
+                Self::encode_value_names(then_value);
+                Self::encode_value_names(else_value);
+            }
+            Value::Match { scrutinee, arms, .. } => {
+                Self::encode_value_names(scrutinee);
+                for arm in arms {
+                    match &mut arm.body {
+                        crate::ir::MatchBody::Block(block) => Self::encode_block_names(block),
+                        crate::ir::MatchBody::Value(value) => Self::encode_value_names(value),
+                    }
+                }
+            }
+            Value::Comptime { prelude, value, .. } => {
+                for statement in prelude {
+                    Self::encode_stmt_names(statement);
+                }
+                Self::encode_value_names(value);
+            }
+            Value::Binary { left, right, .. } => {
+                Self::encode_value_names(left);
+                Self::encode_value_names(right);
+            }
+            Value::Unary { operand, .. } => Self::encode_value_names(operand),
+            Value::List { items, .. } => {
+                if let crate::ir::ListInit::Items(values) = items {
+                    for value in values {
+                        Self::encode_value_names(value);
+                    }
+                }
+            }
+            Value::Map { entries, .. } => {
+                for (key, entry_value) in entries {
+                    Self::encode_value_names(key);
+                    Self::encode_value_names(entry_value);
+                }
+            }
+            Value::Sequence { prelude, value, .. } => {
+                for statement in prelude {
+                    Self::encode_stmt_names(statement);
+                }
+                Self::encode_value_names(value);
+            }
+            Value::Interpolate { parts, .. } => {
+                for part in parts {
+                    if let crate::ir::InterpPart::Value(expr) = part {
+                        Self::encode_value_names(expr);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// 从「声明 / 赋值的初值形态」补全槽类型。
     ///
     /// 只填**确定能确定**的：字面量、列表 / Map 字面量、构造调用、别名继承。

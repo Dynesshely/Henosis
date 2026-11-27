@@ -37,6 +37,7 @@ const COVERED: &[&str] = &[
     "29-cells.henosis",
     "30-overloads.henosis",
     "31-globals-shared.henosis",
+    "32-hyphen-and-none.henosis",
 ];
 
 fn runnable(name: &str) -> Option<String> {
