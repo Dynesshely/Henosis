@@ -46,6 +46,14 @@ const COVERED: &[&str] = &[
     "30-overloads.henosis",
     "31-globals-shared.henosis",
     "32-hyphen-and-none.henosis",
+    // Result 族（0034 §1）：Ok/Err 构造、带载荷的 switch、? 传播，
+    // 以及返回 Result 的内建（Regex / Json / Time / Fs / Integer.parse）。
+    "11-result.henosis",
+    "15-stdlib.henosis",
+    "16-regex-json.henosis",
+    "17-time.henosis",
+    "18-fs.henosis",
+    "19-raw-strings.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。
@@ -175,66 +183,161 @@ fn uncovered_programs_are_rejected_loudly() {
 /// 只有真的跑起来比对才能发现。
 ///
 /// clang 不可用时跳过。
+/// 一份产物是否引用**内嵌的原生运行时**（`henosis-rt` 的 `rt_*` 符号）。
+///
+/// 判据与 `main.rs::c_code_needs_native` 同一份：只有真用到才去解静态库，
+/// 否则每条用例都要多链一次几 MB 的库。
+fn needs_native_lib(code: &str) -> bool {
+    code.contains("rt_time_") || code.contains("rt_regex_") || code.contains("rt_json_")
+}
+
+/// 一份 IR 是否调用 `cbackend_native.c` 的适配层（正则 / JSON）。
+///
+/// 判据与 `main.rs::ir_needs_native_module` 同一份。
+fn needs_native_module(ir: &str) -> bool {
+    ir.contains("@hi_regex_") || ir.contains("@hi_json_") || ir.contains("@hi_native_")
+}
+
+/// 用 clang 把若干输入文件链接成可执行文件；失败时把 stderr 原文带回来。
+fn clang_link(
+    clang: &Path,
+    optimization: Option<&str>,
+    exe: &Path,
+    inputs: &[PathBuf],
+    extra_args: &[String],
+) -> Result<(), String> {
+    let mut command = Command::new(clang);
+    if let Some(opt) = optimization {
+        command.arg(opt);
+    }
+    for input in inputs {
+        command.arg(input);
+    }
+    command.arg("-o").arg(exe);
+    command.args(extra_args);
+    let output = command.output().map_err(|e| format!("跑不了 clang：{e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).to_string())
+    }
+}
+
+/// 跑一条用例：IR 产物与 C 产物的输出必须**逐字节一致**。
+///
+/// 两条守卫测试（默认优化级别 / `-O0`）共用这一个比较器——判据只此一份，
+/// 两边不会各自漂。`optimization` 为 `None` 表示用 clang 的默认级别。
+///
+/// **链接口径必须与 `henosis build` 一致**：用到正则 / JSON 就补
+/// `cbackend_native.c`，引用 `rt_*` 就补内嵌静态库。少了这两样，那几个用例会
+/// 在「链接失败」处被静默跳过——守卫看着是绿的，其实一条都没验证。
+fn compare_with_c_backend(
+    name: &str,
+    optimization: Option<&str>,
+    directory: &Path,
+) -> Result<(), String> {
+    let clang = clang().expect("clang 已确认可用");
+    let path = runnable_dir().join(name);
+    let src = std::fs::read_to_string(&path).map_err(|e| format!("读不到 {name}：{e}"))?;
+    // 下降 / 生成失败不在这里报错：那是 `covered_programs_generate_llvm_clang_accepts`
+    // 的职责，这条只判「算得对不对」。
+    let Ok(mir) = henosis::lower::lower_source(&src) else {
+        return Ok(());
+    };
+    let Ok(ir) = henosis::ir_to_llvm::compile(&mir) else {
+        return Ok(());
+    };
+    let label = optimization.unwrap_or("default");
+    let ll = directory.join(format!("{name}-{label}.ll"));
+    let exe = directory.join(format!("{name}-{label}{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&ll, &ir).map_err(|e| format!("写不了 .ll：{e}"))?;
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut inputs = vec![ll.clone(), manifest.join("src/cbackend_runtime.c")];
+    if needs_native_module(&ir) {
+        inputs.push(manifest.join("src/cbackend_native.c"));
+    }
+    let native = match native_lib(&ir, name)? {
+        Some(lib) => Some(lib),
+        None => None,
+    };
+    let extra = native.as_ref().map(|lib| lib.args.clone()).unwrap_or_default();
+    clang_link(&clang, optimization, &exe, &inputs, &extra)
+        .map_err(|stderr| format!("{name}: clang 链接失败\n{stderr}"))?;
+    let output = Command::new(&exe)
+        .output()
+        .map_err(|e| format!("跑不了产物：{e}"))?;
+    let produced = String::from_utf8_lossy(&output.stdout).to_string();
+    // C 路径做参照：走 `cbackend` 生成 C，再用同一个 clang 编译。
+    let Ok(c_source) = henosis::cbackend::compile(&src) else {
+        return Ok(());
+    };
+    let c_path = directory.join(format!("{name}-{label}.c"));
+    let c_exe = directory.join(format!(
+        "{name}-{label}-c{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    std::fs::write(&c_path, &c_source).map_err(|e| format!("写不了 .c：{e}"))?;
+    let native_c = native_lib(&c_source, name)?;
+    let extra_c = native_c
+        .as_ref()
+        .map(|lib| lib.args.clone())
+        .unwrap_or_default();
+    clang_link(&clang, optimization, &c_exe, &[c_path], &extra_c)
+        .map_err(|stderr| format!("{name}: C 参照链接失败\n{stderr}"))?;
+    let reference = Command::new(&c_exe)
+        .output()
+        .map_err(|e| format!("跑不了 C 产物：{e}"))?;
+    let expected = String::from_utf8_lossy(&reference.stdout).to_string();
+    if produced != expected {
+        return Err(format!(
+            "{name}: 输出不一致（优化级别 {label}）\n  IR 路径: {produced:?}\n  C  路径: {expected:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// 需要内嵌原生运行时时准备好它；环境不具备时返回 `None`（跳过而不是红）。
+///
+/// 「跳过」与「失败」要分清：没有 gnu 目标的 Rust 标准库是**环境事实**，
+/// 与后端算错不是一回事。CLI 在同样情况下会明确报错并建议走解释器。
+fn native_lib(code: &str, name: &str) -> Result<Option<henosis::rt::NativeLib>, String> {
+    // **两个判据都要看**：IR 本身只引用 `@hi_regex_*` 这类适配层符号，`rt_*` 是
+    // 由 `cbackend_native.c` 引出来的；只按 `rt_*` 判会漏掉「适配层参与链接」
+    // 这条，链接时就是一堆 `undefined reference to rt_json_*`。
+    // 与 `main.rs` 的 `ir.contains("@rt_time_") || uses_native_module` 同口径。
+    if !needs_native_lib(code) && !needs_native_module(code) {
+        return Ok(None);
+    }
+    match henosis::rt::link_support("clang") {
+        Ok(lib) => Ok(Some(lib)),
+        Err(message) => {
+            eprintln!("跳过 {name}：内嵌原生运行时不可用（{message}）");
+            Ok(None)
+        }
+    }
+}
+
+/// **运行输出必须与 C 后端一致。**
+///
+/// `covered_programs_generate_llvm_clang_accepts` 只证明「IR 能被编译」，
+/// 不证明「程序算得对」。这条补上：生成 → clang 链接 → 跑 → 与 C 路径比输出。
+///
+/// 为什么必须有一条这样的测试：`ir_to_llvm` 第一版把块尾表达式漏成「求值后丢弃」，
+/// `fib` 输出 `0` 而不是 `55`——**IR 完全合法、clang 一声不响**。
+/// 只有真的跑起来比对才能发现。
+///
+/// clang 不可用时跳过。
 #[test]
 fn ir_to_llvm_runs_match_c_backend() {
-    let Some(clang) = clang() else {
+    if clang().is_none() {
         return;
-    };
+    }
     let directory = scratch_dir("henosis-ir-to-llvm-run");
     std::fs::create_dir_all(&directory).expect("建不了临时目录");
     let mut failures = Vec::new();
     for name in COVERED {
-        let path = runnable_dir().join(name);
-        let src = std::fs::read_to_string(&path).expect("读不到用例");
-        let Ok(mir) = henosis::lower::lower_source(&src) else {
-            continue;
-        };
-        let Ok(ir) = henosis::ir_to_llvm::compile(&mir) else {
-            continue;
-        };
-        let ll = directory.join("probe.ll");
-        let exe = directory.join("probe.exe");
-        std::fs::write(&ll, &ir).expect("写不了 .ll");
-        // 链接运行时：与 CLI 走同一份 `cbackend_runtime.c`。
-        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cbackend_runtime.c");
-        let built = Command::new(&clang)
-            .arg(&ll)
-            .arg(&runtime)
-            .arg("-o")
-            .arg(&exe)
-            .output()
-            .expect("跑不了 clang");
-        if !built.status.success() {
-            failures.push(format!(
-                "{name}: clang 链接失败\n{}",
-                String::from_utf8_lossy(&built.stderr)
-            ));
-            continue;
-        }
-        let output = Command::new(&exe).output().expect("跑不了产物");
-        let produced = String::from_utf8_lossy(&output.stdout).to_string();
-        // C 路径拿来做参照：走 `cbackend` 生成 C，再用同一个 clang 编译。
-        let Ok(c_source) = henosis::cbackend::compile(&src) else {
-            continue;
-        };
-        let c_path = directory.join("probe.c");
-        let c_exe = directory.join("probe-c.exe");
-        std::fs::write(&c_path, &c_source).expect("写不了 .c");
-        let c_built = Command::new(&clang)
-            .arg(&c_path)
-            .arg("-o")
-            .arg(&c_exe)
-            .output()
-            .expect("跑不了 clang");
-        if !c_built.status.success() {
-            continue;
-        }
-        let reference = Command::new(&c_exe).output().expect("跑不了 C 产物");
-        let expected = String::from_utf8_lossy(&reference.stdout).to_string();
-        if produced != expected {
-            failures.push(format!(
-                "{name}: 输出不一致\n  IR 路径: {produced:?}\n  C  路径: {expected:?}"
-            ));
+        if let Err(error) = compare_with_c_backend(name, None, &directory) {
+            failures.push(error);
         }
     }
     assert!(
@@ -244,6 +347,7 @@ fn ir_to_llvm_runs_match_c_backend() {
         failures.join("\n\n")
     );
 }
+
 /// **`-O0` 下的运行结果也必须与 C 后端一致。**
 ///
 /// 这条不是重复上面那条，而是补它的盲区。`ir_to_llvm_runs_match_c_backend` 用 clang
@@ -256,66 +360,15 @@ fn ir_to_llvm_runs_match_c_backend() {
 /// clang 不可用时跳过。
 #[test]
 fn ir_to_llvm_runs_match_c_backend_without_optimization() {
-    let Some(clang) = clang() else {
+    if clang().is_none() {
         return;
-    };
+    }
     let directory = scratch_dir("henosis-ir-to-llvm-run-o0");
     std::fs::create_dir_all(&directory).expect("建不了临时目录");
     let mut failures = Vec::new();
     for name in COVERED {
-        let path = runnable_dir().join(name);
-        let src = std::fs::read_to_string(&path).expect("读不到用例");
-        let Ok(mir) = henosis::lower::lower_source(&src) else {
-            continue;
-        };
-        let Ok(ir) = henosis::ir_to_llvm::compile(&mir) else {
-            continue;
-        };
-        let ll = directory.join("probe.ll");
-        let exe = directory.join("probe.exe");
-        std::fs::write(&ll, &ir).expect("写不了 .ll");
-        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cbackend_runtime.c");
-        // 唯一的区别：加 `-O0`。
-        let built = Command::new(&clang)
-            .arg("-O0")
-            .arg(&ll)
-            .arg(&runtime)
-            .arg("-o")
-            .arg(&exe)
-            .output()
-            .expect("跑不了 clang");
-        if !built.status.success() {
-            failures.push(format!(
-                "{name}: -O0 链接失败\n{}",
-                String::from_utf8_lossy(&built.stderr)
-            ));
-            continue;
-        }
-        let output = Command::new(&exe).output().expect("跑不了产物");
-        let produced = String::from_utf8_lossy(&output.stdout).to_string();
-        // 参照也用 `-O0` 编译，两边优化级别一致才可比。
-        let Ok(c_source) = henosis::cbackend::compile(&src) else {
-            continue;
-        };
-        let c_path = directory.join("probe.c");
-        let c_exe = directory.join("probe-c.exe");
-        std::fs::write(&c_path, &c_source).expect("写不了 .c");
-        let c_built = Command::new(&clang)
-            .arg("-O0")
-            .arg(&c_path)
-            .arg("-o")
-            .arg(&c_exe)
-            .output()
-            .expect("跑不了 clang");
-        if !c_built.status.success() {
-            continue;
-        }
-        let reference = Command::new(&c_exe).output().expect("跑不了 C 产物");
-        let expected = String::from_utf8_lossy(&reference.stdout).to_string();
-        if produced != expected {
-            failures.push(format!(
-                "{name}: -O0 下输出不一致\n  IR 路径: {produced:?}\n  C  路径: {expected:?}"
-            ));
+        if let Err(error) = compare_with_c_backend(name, Some("-O0"), &directory) {
+            failures.push(error);
         }
     }
     assert!(
