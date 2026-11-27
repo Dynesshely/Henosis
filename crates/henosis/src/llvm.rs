@@ -42,6 +42,18 @@ pub struct Llvm<'a> {
     /// 「写 4 字节、读 8 字节」。opaque pointer 下 clang 不校验 pointee，于是
     /// 能编译，而 -O2 的常量折叠会把错误藏起来（见 0034 §6.1 第四例）。
     bool_vars: HashSet<String>,
+    /// 变量名 → 它**当前装的**是不是布尔语义（true = 布尔，false = 整数）。
+    ///
+    /// 与 `bool_vars` 是两件事：`bool_vars` 管**槽的宽度**（声明时定死，3754d41），
+    /// 这里管**值怎么说**（随赋值变）。解释器的变量是动态类型——
+    /// `var c = false` 之后 `c = 5`，`print(c)` 就该是 `5`——而槽的宽度不能跟着换
+    /// （换槽等于换变量：分支没走到的那一侧、循环上一轮写过的路径都会读到旧槽）。
+    /// 所以宽度按声明、语义按赋值，打印器在两者都查得到的地方选：
+    /// 槽是 i64 但语义是布尔时，先 trunc 成 i32 再走 `hi_print_bool`。
+    ///
+    /// C 后端（`15b870e`）用的是同一套办法：Boolean 与 Integer 在 C 里都是整数表示，
+    /// 只有打印分派要按「此刻装的是什么」选 `hi_print_bool` / `hi_print_int`。
+    value_kinds: HashMap<String, bool>,
     counter: usize,
     indent: usize,
     fns: HashSet<String>,
@@ -212,6 +224,7 @@ pub fn compile(src: &str) -> Result<String, String> {
         str_vars: HashSet::new(),
         float_vars: HashSet::new(),
         bool_vars: HashSet::new(),
+        value_kinds: HashMap::new(),
         counter: 0,
         indent: 0,
         fns: HashSet::new(),
@@ -1021,6 +1034,9 @@ impl<'a> Llvm<'a> {
         out.push_str("declare void @hi_fmt_str(i8*, i8*);\n");
         out.push_str("declare void @hi_fmt_opt_int(i8*, i32, i64);\n");
         out.push_str("declare void @hi_fmt_int(i8*, i64);\n");
+        // 布尔的值位置插值：与 hi_print_bool 同一套文本（true / false）。缺了它，
+        // `let s = "{a}"`（a 是 Boolean）会按整数插值成 1 / 0——与 `print(a)` 分裂。
+        out.push_str("declare void @hi_fmt_bool(i8*, i32);\n");
         out.push_str("declare void @hi_fmt_float(i8*, double);\n");
         out.push_str("declare void @hi_fmt_ilist(i8*, i64, i64*);\n");
         out.push('\n');
@@ -4852,6 +4868,7 @@ impl<'a> Llvm<'a> {
         self.str_vars.clear();
         self.float_vars.clear();
         self.bool_vars.clear();
+        self.value_kinds.clear();
         self.lists.clear();
         self.str_lists.clear();
         self.maps.clear();
@@ -5044,6 +5061,7 @@ impl<'a> Llvm<'a> {
         self.str_vars.remove(name);
         self.float_vars.remove(name);
         self.bool_vars.remove(name);
+        self.value_kinds.remove(name);
         self.datetime_vars.remove(name);
         self.duration_vars.remove(name);
         self.dt_result_vars.remove(name);
@@ -5975,7 +5993,8 @@ impl<'a> Llvm<'a> {
             self.float_vars.insert(name);
         } else if ty == "i32" {
             // 布尔：槽按表达式类型建成 i32，读侧靠这份登记认出同一个宽度
-            self.bool_vars.insert(name);
+            self.bool_vars.insert(name.clone());
+            self.value_kinds.insert(name, true);
         } else if ty == "%hi_result" {
             self.plain_result_vars.insert(name);
         }
@@ -7306,7 +7325,28 @@ impl<'a> Llvm<'a> {
                 };
                 let value = self.fresh();
                 self.line(format!("{value} = load {ty}, {ty}* {slot}"));
-                Ok((value, ty.to_string()))
+                // 槽的宽度按**声明**，值的语义按**此刻装的是什么**（解释器的变量是动态类型）：
+                // `var c = false` 之后 `c = 5`，槽仍是 i32（3754d41），但值要说成整数。
+                // 这里把槽里的位宽搬到值语义的位宽上，打印器才有得选。
+                let value_ty = if matches!(ty, "i32" | "i64") {
+                    match self.value_kinds.get(&name) {
+                        Some(true) => "i32",
+                        Some(false) => "i64",
+                        None => ty,
+                    }
+                } else {
+                    ty
+                };
+                if value_ty == ty {
+                    return Ok((value, ty.to_string()));
+                }
+                let casted = self.fresh();
+                if value_ty == "i64" {
+                    self.line(format!("{casted} = sext i32 {value} to i64"));
+                } else {
+                    self.line(format!("{casted} = trunc i64 {value} to i32"));
+                }
+                Ok((casted, value_ty.to_string()))
             }
             NodeKind::Unary => self.emit_unary(node),
             NodeKind::Binary => self.emit_binary(node),
@@ -8368,6 +8408,12 @@ impl<'a> Llvm<'a> {
                             let inner_node = parse_expression(&expr)?;
                             let (value, ty) = self.emit_expr(&inner_node)?;
                             match ty.as_str() {
+                                // 布尔在 IR 里是 i32：值位置插值必须走 hi_fmt_bool，
+                                // 落到下面的兜底会 sext 成 i64 再 hi_fmt_int，印出 1 / 0
+                                // （`let s = "{a}"` 与 `print(a)` 就此分裂，0034 §6.1 第五例）。
+                                "i32" => self.line(format!(
+                                    "call void @hi_fmt_bool(i8* {slot}, i32 {value})"
+                                )),
                                 "double" => self.line(format!(
                                     "call void @hi_fmt_float(i8* {slot}, double {value})"
                                 )),
@@ -8940,14 +8986,27 @@ impl<'a> Llvm<'a> {
         // 槽的宽度由**声明时的右值类型**决定，右值后来换了类型也不能改槽的大小：
         // `var c = 0` 之后 `c = 1 < 2` 必须先把 i32 收窄成 i64 再存，否则
         // 同一个槽写 4 字节、读 8 字节（-O0 下 print 会读成 4294967297）。
-        let (value, ty) = match slot_ty {
+        let (value, slot_width) = match slot_ty {
             Some(slot_ty) if slot_ty != raw_ty => {
                 let coerced = self.coerce_scalar(&raw_value, &raw_ty, slot_ty)?;
                 (coerced, slot_ty.to_string())
             }
-            _ => (raw_value, raw_ty),
+            _ => (raw_value, raw_ty.clone()),
         };
+        let ty = slot_width;
         if op == "=" {
+            // 赋值换了「布尔 / 整数」哪一边时，**值语义**要跟着换（槽的宽度不变）。
+            // 宽度不能跟着换：槽是同一个变量，换槽等于换变量——分支没走到的路径、
+            // 循环上一轮写过的路径都会读到旧槽，那是比原缺陷更糟的一种错误。
+            // 所以宽度仍由声明决定（3754d41），这里只记「此刻装的是布尔还是整数」。
+            // 打印 / 插值按这一层选 hi_print_bool / hi_print_int，否则
+            // `var c = false; c = 5` 会印成 true（0034 §6.1 第五例的 LLVM 侧残留）。
+            //
+            // 复合赋值（`c += 1`）不改这层登记：与 C 后端的口径一致（那边也只在
+            // 纯赋值的分支里重登记），而且 `Boolean += 1` 在解释器里本来就是编译期错误。
+            if matches!(raw_ty.as_str(), "i32" | "i64") {
+                self.value_kinds.insert(name.clone(), raw_ty == "i32");
+            }
             self.line(format!("store {ty} {value}, {ty}* {slot}"));
             return Ok((value, ty));
         }
