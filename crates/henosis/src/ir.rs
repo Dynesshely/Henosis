@@ -263,6 +263,11 @@ pub enum BinOp {
     RangeExclusive,
     /// `a ?? b`：空值合并，保持短路（`0028` 求值顺序表最后一行）。
     Coalesce,
+    /// `a ** b`：幂运算。
+    ///
+    /// C 里落成 `((hi_int)pow((double)a, (double)b))`——走 libm 而不是循环。
+    /// 结果恒为整数（与旧路径同口径）。
+    Pow,
 }
 
 /// 一元运算符。

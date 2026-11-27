@@ -254,7 +254,7 @@ impl Generator {
             if Some(index) == mir.entry {
                 continue;
             }
-            let ret = Self::ctype(function.ret.clone());
+            let ret = self.param_ctype(function.ret.clone());
             let params = self.signature_params(function);
             self.lines.push(format!("{ret} {}({params});", function.name));
             self.emit_function(function, mir)?;
@@ -424,7 +424,7 @@ impl Generator {
         function
             .params
             .iter()
-            .map(|(_, name, ty)| format!("{} {name}", Self::ctype(ty.clone())))
+            .map(|(_, name, ty)| format!("{} {name}", self.param_ctype(ty.clone())))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -443,11 +443,12 @@ impl Generator {
         // 形参槽也要登记名字与类型（函数体内读它们）。
         for (slot, name, ty) in &function.params {
             self.names.insert(slot.0, name.clone());
-            self.slot_types.insert(slot.0, Self::ctype(ty.clone()));
+            self.slot_types
+                .insert(slot.0, self.param_ctype(ty.clone()));
         }
         // 局部槽的「已声明」状态按函数重置。
         self.declared.clear();
-        let ret = Self::ctype(function.ret.clone());
+        let ret = self.param_ctype(function.ret.clone());
         let params = self.signature_params(function);
         self.lines.push(format!("{ret} {}({params}) {{", function.name));
         self.indent += 1;
@@ -579,64 +580,10 @@ impl Generator {
                     Some(init) => self.emit_value(init)?,
                     None => "0".to_string(),
                 };
-                // 初值类型推断：与 Assign 分支同口径（两处必须同步，否则函数体内的
-                // `let later = t.add(...)` 会退化成 hi_int，后续 `later.toIso()` 认不出）。
+                // 初值类型推断走统一入口（历史上 Decl / Assign 分头维护，漏过三次）。
                 if let Some(init) = init {
-                    match init {
-                        // 内建调用 → builtin_return
-                        Value::Call {
-                            callee: Callee::Builtin { owner, name: method },
-                            ..
-                        } => {
-                            if let Some(ty) = Self::builtin_return(owner, method) {
-                                if ty != "void" {
-                                    self.slot_types.insert(slot.0, ty.to_string());
-                                }
-                            }
-                        }
-                        // 方法调用 → method_return（按接收者类型查）
-                        Value::Call {
-                            callee: Callee::Method(method),
-                            recv: Some(inner),
-                            ..
-                        } => {
-                            let inner_ty = self.value_ctype(inner);
-                            if let Some(ty) = Self::method_return(&inner_ty, method) {
-                                self.slot_types.insert(slot.0, ty.to_string());
-                            }
-                        }
-                        // 列表 / Map / comptime / quote / 别名——与 Assign 分支同一套推断。
-                        Value::List { .. } => {
-                            self.slot_types.insert(slot.0, "hi_ilist".to_string());
-                        }
-                        Value::Map { .. } => {
-                            self.slot_types.insert(slot.0, "hi_map".to_string());
-                        }
-                        Value::Comptime { value: inner, .. } => {
-                            let ty = self.value_ctype(inner);
-                            self.slot_types.insert(slot.0, ty);
-                        }
-                        Value::Quote { .. } => {
-                            self.slot_types.insert(slot.0, "const char*".to_string());
-                        }
-                        Value::Literal(Literal::Text(_)) | Value::Interpolate { .. } => {
-                            self.slot_types.insert(slot.0, "const char*".to_string());
-                        }
-                        Value::Literal(Literal::Int(_)) => {
-                            self.slot_types.insert(slot.0, "hi_int".to_string());
-                        }
-                        Value::Literal(Literal::Float(_)) => {
-                            self.slot_types.insert(slot.0, "hi_float".to_string());
-                        }
-                        Value::Literal(Literal::Bool(_)) => {
-                            self.slot_types.insert(slot.0, "int".to_string());
-                        }
-                        Value::Load(Place::Slot(source)) => {
-                            if let Some(ty) = self.slot_types.get(&source.0).cloned() {
-                                self.slot_types.insert(slot.0, ty);
-                            }
-                        }
-                        _ => {}
+                    if let Some(ty) = self.infer_value_ctype(init) {
+                        self.slot_types.insert(slot.0, ty);
                     }
                 }
                 self.names.insert(slot.0, name.clone());
@@ -662,77 +609,9 @@ impl Generator {
             } => {
                 let name = self.slot_name(*slot, mir)?;
                 let code = self.emit_value(value)?;
-                // 初值是列表时，这个槽的 C 类型就是 hi_ilist——MIR 的 Ty 是 Unknown
-                // （下降阶段不做静态类型推断），所以从初值形态反推。
-                // 从初值形态反推 C 类型（MIR 的 Ty 在下降阶段不做静态推断）。
-                match value {
-                    Value::List { .. } => {
-                        self.slot_types.insert(slot.0, "hi_ilist".to_string());
-                    }
-                    Value::Map { .. } => {
-                        self.slot_types.insert(slot.0, "hi_map".to_string());
-                    }
-                    // comptime 的槽：按内部值的类型定（旧路径 hi_ctval_N 的声明类型）。
-                    Value::Comptime { value: inner, .. } => {
-                        let ty = self.value_ctype(inner);
-                        self.slot_types.insert(slot.0, ty);
-                    }
-                    // quote 的产物是源码文本。
-                    Value::Quote { .. } => {
-                        self.slot_types.insert(slot.0, "const char*".to_string());
-                    }
-                    // 初值是内建调用 → 按 builtin_return 定槽的 C 类型。
-                    Value::Call {
-                        callee: Callee::Builtin { owner, name: method },
-                        ..
-                    } => {
-                        if let Some(ty) = Self::builtin_return(owner, method) {
-                            if ty != "void" {
-                                self.slot_types.insert(slot.0, ty.to_string());
-                            }
-                        }
-                    }
-                    Value::Literal(Literal::Text(_)) | Value::Interpolate { .. } => {
-                        self.slot_types.insert(slot.0, "const char*".to_string());
-                    }
-                    Value::Literal(Literal::Float(_)) => {
-                        self.slot_types.insert(slot.0, "hi_float".to_string());
-                    }
-                    // 初值是读另一个槽（别名）→ 继承那个槽的类型。
-                    Value::Load(Place::Slot(source)) => {
-                        if let Some(ty) = self.slot_types.get(&source.0).cloned() {
-                            self.slot_types.insert(slot.0, ty);
-                        }
-                    }
-                    // 初值是方法调用 → 按方法返回类型定槽的类型。
-                    Value::Call {
-                        callee: Callee::Method(name),
-                        recv: Some(inner),
-                        ..
-                    } => {
-                        let inner_ty = self.value_ctype(inner);
-                        if let Some(ty) = Self::method_return(&inner_ty, name) {
-                            self.slot_types.insert(slot.0, ty.to_string());
-                        }
-                    }
-                    // 初值是构造调用 → 槽的 C 类型就是那个记录名（类是 hi_cls_<Name>）。
-                    Value::Call {
-                        callee: Callee::Construct(name),
-                        ..
-                    } => {
-                        let class_name = format!("hi_cls_{name}");
-                        let ty = if self
-                            .class_layouts
-                            .iter()
-                            .any(|(layout, _)| *layout == class_name)
-                        {
-                            class_name
-                        } else {
-                            name.clone()
-                        };
-                        self.slot_types.insert(slot.0, ty);
-                    }
-                    _ => {}
+                // 初值类型推断走统一入口（Decl 与 Assign 共用 infer_value_ctype）。
+                if let Some(ty) = self.infer_value_ctype(value) {
+                    self.slot_types.insert(slot.0, ty);
                 }
                 // 初值是闭包的变量不生成 C 变量：旧路径把 lambda 变量直接当函数名用
                 // （`let add = (a, b) => ...` 之后 `add(2, 3)` 生成 `hi_lam_3(2, 3)`，
@@ -879,6 +758,96 @@ impl Generator {
                 ));
                 Ok(())
             }
+            // `for i, x in E with N parts`：把列表切成 N 段、每段跑一遍循环体。
+            //
+            // 语义见 0031 P1：**仍是顺序执行**，分段之间不并行；`i` 是段号不是元素下标。
+            // 旧路径的形状是先算每段长度再双重循环，这里逐行对齐。
+            Stmt::Partition {
+                part_slot,
+                item_slot,
+                iterable,
+                parts,
+                body,
+                ..
+            } => {
+                let source_code = self.emit_value(iterable)?;
+                self.temp_seq += 1;
+                let source = format!("hi_t{}", self.temp_seq);
+                self.line(format!("hi_ilist {source} = {source_code};"));
+                self.temp_seq += 1;
+                let total = format!("hi_t{}", self.temp_seq);
+                self.line(format!("hi_int {total} = {source}.len;"));
+                let parts_code = self.emit_value(parts)?;
+                self.temp_seq += 1;
+                let count = format!("hi_t{}", self.temp_seq);
+                self.line(format!("hi_int {count} = {parts_code};"));
+                self.line(format!("if ({count} < 1) hi_runtime_error(10, \"分区数必须 ≥ 1（见 0031）\");"));
+                self.temp_seq += 1;
+                let base = format!("hi_t{}", self.temp_seq);
+                self.line(format!("hi_int {base} = {total};"));
+                self.temp_seq += 1;
+                let quotient = format!("hi_t{}", self.temp_seq);
+                self.line(format!("hi_int {quotient} = {base} / {count};"));
+                self.temp_seq += 1;
+                let remainder = format!("hi_t{}", self.temp_seq);
+                self.line(format!("hi_int {remainder} = {base} % {count};"));
+                self.temp_seq += 1;
+                let cursor = format!("hi_t{}", self.temp_seq);
+                self.line(format!("hi_int {cursor} = 0;"));
+                self.temp_seq += 1;
+                let part_index = format!("hi_t{}", self.temp_seq);
+                self.line(format!("for (hi_int {part_index} = 0; {part_index} < {count}; {part_index}++) {{"));
+                self.indent += 1;
+                self.temp_seq += 1;
+                let width = format!("hi_t{}", self.temp_seq);
+                self.line(format!(
+                    "hi_int {width} = {quotient} + ({part_index} < {remainder} ? 1 : 0);"
+                ));
+                self.temp_seq += 1;
+                let item_index = format!("hi_t{}", self.temp_seq);
+                self.line(format!(
+                    "for (hi_int {item_index} = {cursor}; {item_index} < {cursor} + {width}; {item_index}++) {{"
+                ));
+                self.indent += 1;
+                let (part_slot_id, part_name) = part_slot;
+                self.names.insert(part_slot_id.0, part_name.clone());
+                self.slot_types.insert(part_slot_id.0, "hi_int".to_string());
+                self.line(format!("hi_int {part_name} = {part_index};"));
+                let (item_slot_id, item_name) = item_slot;
+                self.names.insert(item_slot_id.0, item_name.clone());
+                self.slot_types.insert(item_slot_id.0, "hi_int".to_string());
+                self.line(format!("hi_int {item_name} = {source}.items[{item_index}];"));
+                self.line("{");
+                self.indent += 1;
+                self.emit_block(body, mir)?;
+                self.indent -= 1;
+                self.line("}");
+                self.indent -= 1;
+                self.line("}");
+                self.line(format!("{cursor} += {width};"));
+                self.indent -= 1;
+                self.line("}");
+                Ok(())
+            }
+            // 下标复合赋值：`sum[i] += x` → `({ hi_int t = i; sum.items[t] += x; })`
+            // （旧路径同形，与下标普通赋值同一套语句表达式）。
+            Stmt::Assign {
+                target: Place::Index(base, index),
+                op: Some(op),
+                value,
+                ..
+            } => {
+                let base = self.emit_place(base)?;
+                let index_code = self.emit_value(index)?;
+                let symbol = Self::compound_symbol(*op)?;
+                let value_code = self.emit_value(value)?;
+                self.temp_seq += 1;
+                let temp = format!("hi_t{}", self.temp_seq);
+                self.line(format!(
+                    "({{ hi_int {temp} = {index_code}; {base}.items[{temp}] {symbol} {value_code}; }});"
+                ));
+                Ok(())
+            }
             // `expr?` 的传播：旧路径生成 `if (t.is_err) return t;`。
             Stmt::PropagateIfErr { result, .. } => {
                 let name = self.emit_place(result)?;
@@ -934,6 +903,15 @@ impl Generator {
                 }
                 Ok(())
             }
+            // 独立语句块（`then` 展开出的 `{ let t = ...; ... }`、分区循环体等）。
+            Stmt::Block(block) => {
+                self.line("{");
+                self.indent += 1;
+                self.emit_block(block, mir)?;
+                self.indent -= 1;
+                self.line("}");
+                Ok(())
+            }
             Stmt::While { cond, body, .. } => {
                 let cond = self.emit_value(cond)?;
                 self.line(format!("while ({cond}) {{"));
@@ -973,7 +951,10 @@ impl Generator {
             Value::Literal(literal) => Ok(Self::literal_code(literal)),
             Value::Binary { op, left, right, .. } => {
                 // `??` 与取模不走通用符号表，提前分流（它们的生成形态不是 `a op b`）。
-                let symbol = if matches!(op, BinOp::Coalesce | BinOp::Mod | BinOp::Range | BinOp::RangeExclusive) {
+                let symbol = if matches!(
+                    op,
+                    BinOp::Coalesce | BinOp::Mod | BinOp::Range | BinOp::RangeExclusive | BinOp::Pow
+                ) {
                     ""
                 } else {
                     Self::binop_symbol(*op)?
@@ -1032,9 +1013,15 @@ impl Generator {
                         if opt_ty == "hi_opt_str" { "const char*" } else { "hi_int" }
                     ));
                 }
-                // 取模要插除零检查：`x % 2` → `(hi_check_div(2), x % 2)`（旧路径同形）。
-                if *op == BinOp::Mod {
-                    return Ok(format!("(hi_check_div({right}), {left} % {right})"));
+                // 幂运算走 libm：`2 ** 10` → `((hi_int)pow((double)2, (double)10))`（旧路径同形）。
+                if *op == BinOp::Pow {
+                    return Ok(format!("((hi_int)pow((double){left}, (double){right}))"));
+                }
+                // 取模与整除都要插除零检查：`x % 2` / `7 / 2` → `(hi_check_div(2), ...)`。
+                // 旧路径对两种都插，不只是取模。
+                if matches!(op, BinOp::Mod | BinOp::Div) {
+                    let symbol = if *op == BinOp::Mod { "%" } else { "/" };
+                    return Ok(format!("(hi_check_div({right}), {left} {symbol} {right})"));
                 }
                 Ok(format!("({left} {symbol} {right})"))
             }
@@ -2318,6 +2305,90 @@ impl Generator {
         }
     }
 
+    /// 从值的形态反推它的 C 类型。
+    ///
+    /// **`Stmt::Decl` 与 `Stmt::Assign` 必须共用这一个函数**：这两条路径分别是
+    /// 「函数体内的 `let`」和「顶层的 `let`」，历史上已经三次因为给一边加分支、
+    /// 忘了另一边而退化类型（List / comptime / 二元算术各一次）。
+    ///
+    /// 返回 `None` 表示形态里没有可推断的信息，调用方保留原类型。
+    fn infer_value_ctype(&self, value: &Value) -> Option<String> {
+        match value {
+            Value::List { .. } => Some("hi_ilist".to_string()),
+            Value::Map { .. } => Some("hi_map".to_string()),
+            Value::Literal(Literal::Text(_)) | Value::Interpolate { .. } => {
+                Some("const char*".to_string())
+            }
+            Value::Literal(Literal::Int(_)) => Some("hi_int".to_string()),
+            Value::Literal(Literal::Float(_)) => Some("hi_float".to_string()),
+            Value::Literal(Literal::Bool(_)) => Some("int".to_string()),
+            Value::Quote { .. } => Some("const char*".to_string()),
+            // comptime：按内部值的类型定。
+            Value::Comptime { value: inner, .. } => self.infer_value_ctype(inner),
+            // 二元运算：比较 / 逻辑 → int；算术 → 任一边浮点则 hi_float。
+            Value::Binary { op, left, right, .. } => {
+                if matches!(
+                    op,
+                    BinOp::Eq
+                        | BinOp::Ne
+                        | BinOp::Lt
+                        | BinOp::Le
+                        | BinOp::Gt
+                        | BinOp::Ge
+                        | BinOp::And
+                        | BinOp::Or
+                        | BinOp::IsNot
+                ) {
+                    return Some("int".to_string());
+                }
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+                    let float = self.value_is_float(left) || self.value_is_float(right);
+                    return Some(
+                        if float { "hi_float" } else { "hi_int" }.to_string(),
+                    );
+                }
+                None
+            }
+            // 一元运算沿用操作数类型。
+            Value::Unary { operand, .. } => self.infer_value_ctype(operand),
+            // 内建调用。
+            Value::Call {
+                callee: Callee::Builtin { owner, name },
+                ..
+            } => Self::builtin_return(owner, name)
+                .filter(|ty| *ty != "void")
+                .map(|ty| ty.to_string()),
+            // 方法调用。
+            Value::Call {
+                callee: Callee::Method(name),
+                recv: Some(inner),
+                ..
+            } => {
+                let inner_ty = self.value_ctype(inner);
+                Self::method_return(&inner_ty, name).map(|ty| ty.to_string())
+            }
+            // 构造调用：类是 `hi_cls_<Name>`，记录是记录名。
+            Value::Call {
+                callee: Callee::Construct(name),
+                ..
+            } => {
+                let class_name = format!("hi_cls_{name}");
+                if self
+                    .class_layouts
+                    .iter()
+                    .any(|(layout, _)| *layout == class_name)
+                {
+                    Some(class_name)
+                } else {
+                    Some(name.clone())
+                }
+            }
+            // 别名：继承被读槽的类型。
+            Value::Load(Place::Slot(source)) => self.slot_types.get(&source.0).cloned(),
+            _ => None,
+        }
+    }
+
     /// 一个值是否是文本（决定 `==` 要不要落成 strcmp）。
     fn value_is_text(&self, value: &Value) -> bool {
         match value {
@@ -2418,9 +2489,16 @@ impl Generator {
                             Some("hi_int") => "hi_print_int",
                             Some("const char*") => "hi_print_str",
                             Some("hi_float") => "hi_print_float",
+                            // 插值按 **C 类型**选打印器：`int` 就是 hi_print_int。
+                            // 语言层的 Boolean 在 C 里也是 int，旧路径同样不区分。
+                            Some("int") => "hi_print_int",
                             // `hi_json_error` 是不可直接打印的聚合：取 message 字段。
                             Some("hi_json_error") => "hi_print_str",
-                            _ => return Err("插值里无法判断值的类型".to_string()),
+                            other => {
+                                return Err(format!(
+                                    "插值里无法判断值的类型（槽类型 {other:?}）"
+                                ));
+                            }
                         },
                         _ => return Err("插值里尚未支持该表达式".to_string()),
                     };
@@ -2511,6 +2589,19 @@ impl Generator {
             let item = self.emit_value(value)?;
             return Ok(format!("(hi_ilist){{ {count}, hi_list_filled({count}, {item}) }}"));
         }
+        // `[ , , ]`：空槽列表，按元素类型的零值填（旧路径同形：`static hi_int hi_arr_N[] = { 0, 0, 0 };`）。
+        if let crate::ir::ListInit::Holes(holes) = init {
+            let elements: Vec<String> = holes.iter().map(|_| "0".to_string()).collect();
+            let name = match self.arrays.iter().find(|(_, items)| *items == elements) {
+                Some((name, _)) => name.clone(),
+                None => {
+                    let name = format!("hi_arr_{}", self.arrays.len());
+                    self.arrays.push((name.clone(), elements.clone()));
+                    name
+                }
+            };
+            return Ok(format!("(hi_ilist){{ {}, {name} }}", elements.len()));
+        }
         let crate::ir::ListInit::Items(items) = init else {
             return Err(format!("ir_to_c 尚未支持这种列表初始化：{init:?}"));
         };
@@ -2599,8 +2690,37 @@ impl Generator {
             Ty::Bool => "int".to_string(),
             // Result 落成运行时已有的 hi_result 聚合类型（cbackend_runtime.c 里定义）。
             Ty::Result(..) => "hi_result".to_string(),
+            // List / Map / 具名类型：与 `cbackend::ctype_of_type_node` 同一套映射，
+            // 只是拿不到元素类型（IR 的 Ty 只到 List 这一层），统一落成整数列表。
+            Ty::List(..) => "hi_ilist".to_string(),
+            Ty::Map(..) => "hi_map".to_string(),
+            // 具名类型要分三种，不能一律用名字：
+            // - 类 → `hi_cls_<Name>`；
+            // - 记录 → 记录名本身（typedef 已发）；
+            // - union 别名（`type Action = Attack | Defend`）→ **`hi_int`**，
+            //   因为它在 C 里是枚举常量，没有自己的类型。
+            // 这里只能按「有没有对应布局」判，布局表由调用方填入；
+            // `Named` 走到这里说明布局表里没有它，按 union 别名处理。
+            Ty::Named(_) => "hi_int".to_string(),
             _ => "hi_int".to_string(),
         }
+    }
+
+    /// 形参 / 返回值用的 C 类型：在 `ctype` 之上补「记录名与类名」两种具名类型。
+    ///
+    /// `ctype` 拿不到布局表，所以具名类型一律落成 `hi_int`（union 别名的正确形态）。
+    /// 类与记录在这里按表修正——它们是 typedef 出来的真实类型。
+    fn param_ctype(&self, ty: crate::ir::Ty) -> String {
+        if let crate::ir::Ty::Named(name) = &ty {
+            let class_name = format!("hi_cls_{name}");
+            if self.class_layouts.iter().any(|(layout, _)| *layout == class_name) {
+                return class_name;
+            }
+            if self.record_layouts.iter().any(|(layout, _)| layout == name) {
+                return name.clone();
+            }
+        }
+        Self::ctype(ty)
     }
 
     /// 复合赋值运算符（`(n -= 1)` 这种形式）。
