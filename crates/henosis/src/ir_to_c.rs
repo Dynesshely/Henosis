@@ -233,9 +233,10 @@ impl Generator {
                 entry_body = Some(&function.body);
             }
         }
-        let Some(body) = entry_body else {
-            return Err("ir_to_c 需要一个入口（$script 或 main）".to_string());
-        };
+        // 没有入口（纯 `test` 块 / 纯声明文件）：仍生成一个空的 `int main`，
+        // 与旧路径一致——test 块在正常运行时跳过，产物只有 `hi_init()` + `return 0`。
+        let empty_entry = Block::default();
+        let body = entry_body.unwrap_or(&empty_entry);
         // static 全局要在函数之前声明（与旧路径同形）。
         for (ctype, name) in &self.hoisted {
             let line = format!("static {ctype} {name};");
@@ -426,8 +427,12 @@ impl Generator {
         self.current_return = Some(ret.clone());
         self.emit_body_with_returns(&function.body, mir, &ret_ty)?;
         self.current_return = None;
-        // 旧路径总会补一条 `return <零值>;` 兜底。
-        self.line(format!("return {};", self.default_return(&ret)));
+        // 兜底 `return <零值>;` 的判据与 lambda 不同：
+        // **函数**只要 body.tail 有值就不补（`=> expr` 形态），语句块形态才补。
+        // 这是旧路径两条发射路径的差异，不是笔误——lambda 那边反过来。
+        if function.body.tail.is_none() {
+            self.line(format!("return {};", self.default_return(&ret)));
+        }
         self.indent -= 1;
         self.lines.push("}".to_string());
         // 旧路径在每个函数定义后留一个空行（c-diff 会规范化连续空行，但单个空行保留）。
