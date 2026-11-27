@@ -187,6 +187,15 @@ struct GlobalReg {
     value: Option<String>,
 }
 
+/// 待生成「接收者方法」时的目标：目标类型决定产物符号的形状。
+///
+/// - `Extend`：extend 加在**记录**上的方法 → `hi_ext_Record_m`
+/// - `Class`：类自己的方法 / extend 加在类上的方法 / 接口默认方法 → `hi_cls_Class_m`
+enum MethodOwner {
+    Extend(String),
+    Class(String),
+}
+
 pub fn compile(src: &str) -> Result<String, String> {
     let mut parsed = crate::parser::parse(src);
     if let Some(diag) = parsed.diags.first() {
@@ -507,6 +516,37 @@ impl<'a> Llvm<'a> {
         pointer
     }
 
+    /// 把 extend 方法按目标类型分派：加在**类**上的并进 `class_methods`，
+    /// 加在**记录**上的留在 `extend_methods`（`hi_ext_Record_m`）。
+    ///
+    /// 旧实现在收集阶段把两种目标都塞进 `extend_methods`，于是类上的 extend 会按
+    /// 记录扩展生成 `define i64 @hi_ext_C_show(%C* %self)`——类在 IR 里是
+    /// `%hi_cls_C`，`%C` 根本不存在（clang 直接「use of undefined type」）。
+    ///
+    /// 目标既不是类也不是记录（写错名字）时按 C 后端的同一口径丢弃，不产出坏 IR。
+    fn resolve_extends(&mut self) {
+        let targets: Vec<String> = self.extend_methods.keys().cloned().collect();
+        for target in targets {
+            let Some(methods) = self.extend_methods.remove(&target) else {
+                continue;
+            };
+            if self.classes.contains_key(&target) {
+                let table = self.class_methods.entry(target).or_default();
+                for (method, node) in methods {
+                    if !table
+                        .iter()
+                        .any(|(declared, _)| crate::overload::same_fn_name(declared, &method))
+                    {
+                        table.push((method, node));
+                    }
+                }
+            } else if self.records.contains_key(&target) {
+                let table = self.extend_methods.entry(target).or_default();
+                table.extend(methods);
+            }
+        }
+    }
+
     fn emit_program(&mut self, root: &Node) -> Result<(), String> {
         // MapEntry 是内建记录（见 map.md）：只有程序真的用到 entries / Map.from /
         // MapEntry 时才登记，避免给每个程序都塞一个用不到的 %MapEntry 类型。
@@ -629,6 +669,8 @@ impl<'a> Llvm<'a> {
                 }
             }
         }
+        // 所有类型已登记：把 extend 方法分派到目标类型的方法表。
+        self.resolve_extends();
         // 先登记所有函数签名（union 类型集合也在此前已确定）。
         // 重载时按 mangling 后的名字登记，调用点决议后按同一名字查表。
         for item in &root.children {
@@ -695,14 +737,21 @@ impl<'a> Llvm<'a> {
                 self.method_params.insert((record.clone(), key), params);
             }
         }
+        // 方法体一律**延后到 emit_main 之后**生成（见下方的 method_jobs 执行点）：
+        // 方法体里读顶层变量时，槽是在 emit_main（入口语句）里提升成
+        // internal global 并登记进 self.globals 的。旧实现先于 emit_main 生成
+        // 方法体，于是 `return g;` 里的 g 查不到，直接报「未知变量 g」
+        // ——C 侧是同一根因的另一种表现（static 声明排在方法定义之后）。
         let mut methods_text = String::new();
+        let mut method_jobs: Vec<(MethodOwner, String, Node)> = Vec::new();
         for record in &extend_names {
             let methods = self.extend_methods[record].clone();
             for (method, node) in &methods {
-                let saved = std::mem::take(&mut self.buf);
-                self.emit_receiver_method(record, true, method, node)?;
-                methods_text.push_str(&self.buf);
-                self.buf = saved;
+                method_jobs.push((
+                    MethodOwner::Extend(record.clone()),
+                    method.clone(),
+                    node.clone(),
+                ));
             }
         }
         // 接口默认方法：为每个实现类各生成一份（类自己实现的优先）
@@ -740,20 +789,22 @@ impl<'a> Llvm<'a> {
                         .map(|p| self.param_ty(p))
                         .collect();
                     self.method_params.insert((class.clone(), key), params);
-                    let saved = std::mem::take(&mut self.buf);
-                    self.emit_receiver_method(class, false, method, node)?;
-                    methods_text.push_str(&self.buf);
-                    self.buf = saved;
+                    method_jobs.push((
+                        MethodOwner::Class(class.clone()),
+                        method.clone(),
+                        node.clone(),
+                    ));
                 }
             }
         }
         for name in &class_names {
             let methods = self.class_methods.get(name).cloned().unwrap_or_default();
             for (method, node) in &methods {
-                let saved = std::mem::take(&mut self.buf);
-                self.emit_class_method(name, method, node)?;
-                methods_text.push_str(&self.buf);
-                self.buf = saved;
+                method_jobs.push((
+                    MethodOwner::Class(name.clone()),
+                    method.clone(),
+                    node.clone(),
+                ));
             }
         }
 
@@ -770,6 +821,18 @@ impl<'a> Llvm<'a> {
         self.emit_main(root)?;
         let main_body = self.buf.clone();
         self.buf = saved;
+        // 全局槽已登记（self.globals 在 emit_main 里填充）：现在才能生成方法体。
+        for (owner, method, node) in &method_jobs {
+            let saved = std::mem::take(&mut self.buf);
+            match owner {
+                MethodOwner::Extend(record) => {
+                    self.emit_receiver_method(record, true, method, node)?
+                }
+                MethodOwner::Class(class) => self.emit_class_method(class, method, node)?,
+            }
+            methods_text.push_str(&self.buf);
+            self.buf = saved;
+        }
         // 再生成函数体（用户 main 已经内联进入口，不再单独生成）。
         let user_main = Self::user_main(root);
         let user_main_start = user_main.as_ref().map(|node| node.start);

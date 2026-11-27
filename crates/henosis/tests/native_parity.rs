@@ -526,6 +526,69 @@ fn top_level_values_referenced_only_as_call_arguments_become_globals() {
     );
 }
 
+/// 类 / 接口 / extend 的方法体读顶层变量：**静默错误**那一条。
+///
+/// 回归背景（0034 第六例，由修另一条缺陷时发现）：`extend C { fn show() -> Integer => g }`
+/// 在 C 后端输出 `0`——编译通过、正常退出、结果看起来合理。两处叠加：
+///
+/// 1. 收集阶段按 `self.records` 查 extend 的目标，**类被整块丢掉**，方法根本不存在，
+///    于是接口的默认实现（返回零值）顶了上去；
+/// 2. 方法定义排在顶层变量的 `static` 声明之前（LLVM 侧是在 `emit_main` 填
+///    `self.globals` 之前生成方法体），于是另一种写法直接编译失败。
+///
+/// 两条现在都必须与解释器逐字节一致 —— 判据是解释器，不是「两个后端互相一致」。
+const METHODS_SEE_GLOBALS: &str = r#"var g = 7
+var bumps = 0
+
+interface Showable {
+    fn show() -> Integer
+}
+
+class C(let value: Integer) implements Showable {
+}
+
+extend C {
+    fn show() -> Integer => g + value
+    fn bump() -> None {
+        bumps = bumps + 1
+        print("bump {value}")
+    }
+}
+
+class D(let n: Integer) {
+    fn show() -> Integer => n + g
+}
+
+record Tag {
+    name: Text
+}
+
+extend Tag {
+    fn label() -> Text => "{name}/{g}"
+}
+
+let s: Showable = C(value: 3)
+print(s.show())
+let c = C(value: 5)
+c.bump()
+print(bumps)
+let d = D(n: 1)
+print(d.show())
+let t = Tag(name: "t")
+print(t.label())
+"#;
+
+#[test]
+fn methods_referencing_top_level_variables_run_three_way() {
+    let expected = henosis::eval::run(METHODS_SEE_GLOBALS).expect("解释器执行失败");
+    // 静默错误的表现就是这里的 0 / 空：先把基准钉死
+    assert_eq!(
+        expected, "10\nbump 5\n1\n8\nt/7\n",
+        "解释器口径变了（本用例以它为基准）：\n{expected}"
+    );
+    run_three_way("methods-globals", METHODS_SEE_GLOBALS);
+}
+
 /// 两个 for 绑定同名变量时，LLVM 的 alloca 名必须各不相同。
 #[test]
 fn llvm_alloca_names_are_unique_per_binding() {

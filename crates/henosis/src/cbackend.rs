@@ -50,6 +50,12 @@ pub struct Backend<'a> {
     method_returns: std::collections::HashMap<(String, String), String>,
     /// 记录名 → extend 加上的方法
     extend_methods: std::collections::HashMap<String, Vec<(String, Node)>>,
+    /// 还没分派到具体类型的 extend：(目标类型名, [(方法名, 节点)])，按源码顺序。
+    ///
+    /// extend 与类型声明的先后次序不固定（可以写在类型之后），所以收集阶段只攒着，
+    /// 等所有类型都登记完再分派：目标是类就并进 `class_methods`（实例方法），
+    /// 目标是记录才进 `extend_methods`（`hi_ext_` 系列）。
+    pending_extends: Vec<(String, Vec<(String, Node)>)>,
     /// 接口名 → [(方法名, 节点)]
     interfaces: std::collections::HashMap<String, Vec<(String, Node)>>,
     /// 类名 → 实现的接口名
@@ -207,6 +213,7 @@ pub fn compile(src: &str) -> Result<String, String> {
         record_vars: std::collections::HashMap::new(),
         method_returns: std::collections::HashMap::new(),
         extend_methods: std::collections::HashMap::new(),
+        pending_extends: Vec::new(),
         interfaces: std::collections::HashMap::new(),
         class_implements: std::collections::HashMap::new(),
         classes: std::collections::HashMap::new(),
@@ -1422,23 +1429,25 @@ impl<'a> Backend<'a> {
             }
         }
         if node.kind == NodeKind::Extend {
+            // extend 的目标可以是**记录**也可以是**类**，而且类型声明可能写在 extend
+            // 之后：这里只按源码顺序攒着，分派留给 resolve_extends（收集阶段末尾）。
+            // 旧实现在这里就查 `self.records`，两个后果都是错的：
+            // 目标是类时整块 extend 静默丢失（方法根本不存在，接口默认方法顶上，
+            // 于是印出一个看起来合理的 0）；目标是记录但声明在 extend 之后时同样丢。
             if let Some(name) = &node.text {
-                if let Some(fields) = self.records.get(name).cloned() {
-                    let mut methods: Vec<(String, Node)> = Vec::new();
-                    for child in &node.children {
-                        if child.kind == NodeKind::Block {
-                            for member in &child.children {
-                                if member.kind == NodeKind::Fn {
-                                    if let Some(method) = &member.text {
-                                        methods.push((method.clone(), member.clone()));
-                                    }
+                let mut methods: Vec<(String, Node)> = Vec::new();
+                for child in &node.children {
+                    if child.kind == NodeKind::Block {
+                        for member in &child.children {
+                            if member.kind == NodeKind::Fn {
+                                if let Some(method) = &member.text {
+                                    methods.push((method.clone(), member.clone()));
                                 }
                             }
                         }
                     }
-                    self.extend_methods.insert(name.clone(), methods);
-                    let _ = fields;
                 }
+                self.pending_extends.push((name.clone(), methods));
             }
         }
         if node.kind == NodeKind::Interface {
@@ -1565,7 +1574,43 @@ impl<'a> Backend<'a> {
         }
     }
 
+    /// 把攒下来的 extend 方法分派到目标类型的方法表。
+    ///
+    /// - 目标是**类** → 并进 `class_methods`：extend 方法就是实例方法，产物是
+    ///   `hi_cls_C_m(self, …)`，接口分派也据此判断「类自己已实现」，不会再拿
+    ///   接口的默认实现（返回零值）顶包；
+    /// - 目标是**记录** → 并进 `extend_methods`（`hi_ext_Record_m`）。
+    ///
+    /// 同名方法以类型自己声明的那份为准（与解释器的「类内定义优先于 extend」一致）。
+    fn resolve_extends(&mut self) {
+        for (target, methods) in std::mem::take(&mut self.pending_extends) {
+            if self.classes.contains_key(&target) {
+                let table = self.class_methods.entry(target).or_default();
+                for (method, node) in methods {
+                    let exists = table.iter().any(|(declared, _)| {
+                        crate::overload::same_fn_name(declared, &method)
+                    });
+                    if !exists {
+                        table.push((method, node));
+                    }
+                }
+            } else if self.records.contains_key(&target) {
+                let table = self.extend_methods.entry(target).or_default();
+                for (method, node) in methods {
+                    let exists = table.iter().any(|(declared, _)| {
+                        crate::overload::same_fn_name(declared, &method)
+                    });
+                    if !exists {
+                        table.push((method, node));
+                    }
+                }
+            }
+        }
+    }
+
     fn emit_program(&mut self, root: &Node) -> Result<(), String> {
+        // 所有类型已登记：先决定每条 extend 落到类方法表还是记录扩展表。
+        self.resolve_extends();
         if !self.variants.is_empty() {
             let entries: Vec<String> = self
                 .variants
@@ -1617,6 +1662,12 @@ impl<'a> Backend<'a> {
         for (name, fields) in &records {
             self.emit_record_printer(name, fields);
         }
+        // 方法体（extend / 接口默认 / 类方法）可能引用顶层变量，而顶层变量的
+        // `static` 声明要等入口语句生成完才知道类型与种类。所以方法定义先攒在
+        // 一段连续区间里，等全局声明落地后再拼回同一位置——否则方法体里的
+        // `return g;` 排在 `static hi_int g;` 之前，C 侧直接 `use of undeclared
+        // identifier`（LLVM 侧见 llvm.rs 的同一处调整）。
+        let methods_start = self.lines.len();
         // extend 方法：hi_ext_Record_method(Record self, ...)
         let mut extend_names: Vec<String> = self.extend_methods.keys().cloned().collect();
         extend_names.sort();
@@ -1663,6 +1714,9 @@ impl<'a> Backend<'a> {
                 self.emit_class_method(name, &fields, method, node)?;
             }
         }
+
+        // 方法定义整段挪出来，等全局声明排好序再插回去（见上面的注释）。
+        let method_defs: Vec<String> = self.lines.split_off(methods_start);
 
         // 顶层变量只有被函数体引用时才提升成全局：其余保持入口函数里的局部变量。
         self.exported = crate::lower::names_used_in_functions(root);
@@ -1716,6 +1770,8 @@ impl<'a> Backend<'a> {
         if !global_decls.is_empty() {
             self.lines.push(String::new());
         }
+        // 方法定义（在全局声明之后：方法体可以读这些全局）
+        self.lines.extend(method_defs);
         // 函数体（用户 main 已内联，不再单独生成）
         let user_main_start = self.user_main(root).map(|node| node.start);
         for item in &root.children {
