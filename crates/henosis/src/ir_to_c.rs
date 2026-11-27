@@ -305,6 +305,17 @@ impl Generator {
                     Value::Literal(Literal::Float(_)) => {
                         self.slot_types.insert(slot.0, "hi_float".to_string());
                     }
+                    // 初值是方法调用 → 按方法返回类型定槽的类型。
+                    Value::Call {
+                        callee: Callee::Method(name),
+                        recv: Some(inner),
+                        ..
+                    } => {
+                        let inner_ty = self.value_ctype(inner);
+                        if let Some(ty) = Self::method_return(&inner_ty, name) {
+                            self.slot_types.insert(slot.0, ty.to_string());
+                        }
+                    }
                     // 初值是构造调用 → 槽的 C 类型就是那个记录名。
                     Value::Call {
                         callee: Callee::Construct(name),
@@ -486,7 +497,9 @@ impl Generator {
                 };
                 Ok(code)
             }
-            Value::Call { callee, args, .. } => self.emit_call(callee, args),
+            Value::Call { callee, recv, args, .. } => {
+                self.emit_call(callee, recv.as_deref(), args)
+            }
             Value::Load(place) => self.emit_place(place),
             // 读字段 `p.x`：与 Load(Place::Field) 等价，语法上 Value::Field 直接承载位置。
             Value::Field(place) => self.emit_place(place),
@@ -532,7 +545,58 @@ impl Generator {
         }
     }
 
-    fn emit_call(&mut self, callee: &Callee, args: &[crate::ir::Arg]) -> Result<String, String> {
+    fn emit_call(
+        &mut self,
+        callee: &Callee,
+        recv: Option<&Value>,
+        args: &[crate::ir::Arg],
+    ) -> Result<String, String> {
+        // 方法调用：按**接收者的 C 类型**分派（旧路径同口径，见 cbackend.rs 的
+        // `let receiver_ty = self.expr_ctype(receiver);`）。
+        if let Callee::Method(name) = callee {
+            let receiver = recv
+                .as_ref()
+                .ok_or_else(|| format!("方法 `{name}` 缺少接收者"))?;
+            let receiver_ty = self.value_ctype(receiver);
+            // 只有**要用接收者字段**（`.len` / `.items`）的方法才需要先落临时量：
+            // 否则 `f(...).len` 会在这条表达式里重复求值，产物也与旧路径不同形。
+            // `split` 之类直接用接收者本身的，不需要。
+            let needs_fields = receiver_ty == "hi_slist" || receiver_ty == "hi_ilist";
+            let value = if !needs_fields || matches!(receiver, Value::Load(Place::Slot(_))) {
+                self.emit_value(receiver)?
+            } else {
+                let inner = self.emit_value(receiver)?;
+                self.temp_seq += 1;
+                let temp = format!("hi_t{}", self.temp_seq);
+                self.line(format!("{receiver_ty} {temp} = {inner};"));
+                temp
+            };
+            let mut rendered = Vec::new();
+            for arg in args {
+                rendered.push(self.emit_value(&arg.value)?);
+            }
+            let arg0 = rendered.first().cloned().unwrap_or_default();
+            let produced = match (receiver_ty.as_str(), name.as_str()) {
+                // 字符串 → 字符串列表
+                ("const char*", "split") => format!("hi_str_split_fields({value}, {arg0})"),
+                // 字符串列表的方法
+                ("hi_slist", "sorted") => {
+                    format!("hi_slist_sorted_fields({value}.len, {value}.items)")
+                }
+                ("hi_slist", "clone") => {
+                    format!("hi_slist_clone_fields({value}.len, {value}.items)")
+                }
+                ("hi_slist", "join") => {
+                    format!("hi_slist_join_fields({value}.len, {value}.items, {arg0})")
+                }
+                (ty, method) => {
+                    return Err(format!(
+                        "ir_to_c 尚未支持 `{ty}` 上的方法 `{method}`"
+                    ))
+                }
+            };
+            return Ok(produced);
+        }
         // `Ok(v)` / `Err(e)`：落成 hi_result 聚合（旧路径同形）。
         if let Callee::Function { name, .. } = callee {
             if name == "Ok" || name == "Err" {
@@ -607,7 +671,26 @@ impl Generator {
                     Some(record) if self.record_layouts.iter().any(|(name, _)| name == record) => {
                         return Ok(format!("hi_print_{record}({arg_code}); hi_nl();"));
                     }
+                    // 列表类：runtime 里有对应的整体打印器。
+                    Some("hi_ilist") => "hi_print_ilist",
+                    Some("hi_slist") => "hi_print_slist",
                     _ => return Err("ir_to_c 无法判断要打印的值的类型".to_string()),
+                }
+            }
+            // 方法调用的结果直接打印（`print(x.sorted())`）。
+            Value::Call {
+                callee: Callee::Method(name),
+                recv: Some(inner),
+                ..
+            } => {
+                let inner_ty = self.value_ctype(inner);
+                match Self::method_return(&inner_ty, name) {
+                    Some("hi_slist") => "hi_print_slist",
+                    Some("hi_ilist") => "hi_print_ilist",
+                    Some("const char*") => "hi_print_str",
+                    Some("hi_int") => "hi_print_int",
+                    Some("hi_result") => "hi_print_result",
+                    _ => return Err(format!("无法判断 `{name}` 的返回类型")),
                 }
             }
             // `print(fib(10))`：按被调函数的返回类型选打印器。
@@ -655,6 +738,17 @@ impl Generator {
                 .get(name)
                 .cloned()
                 .unwrap_or_else(|| "hi_int".to_string()),
+            // 链式方法调用（`parts.sorted().join(" | ")`）的接收者类型要递归看。
+            Value::Call {
+                callee: Callee::Method(name),
+                recv: Some(inner),
+                ..
+            } => {
+                let inner_ty = self.value_ctype(inner);
+                Self::method_return(&inner_ty, name)
+                    .map(|ty| ty.to_string())
+                    .unwrap_or_else(|| "hi_int".to_string())
+            }
             _ => "hi_int".to_string(),
         }
     }
@@ -721,6 +815,19 @@ impl Generator {
             }
         }
     }
+    /// 方法的返回 C 类型（接收者类型 + 方法名）。
+    ///
+    /// 这是 `cbackend.rs::expr_ctype` 里那一套的子集；补新方法时**两边都要加**——
+    /// 否则 ir_to_c 会因「不知道返回类型」而在声明处退化成 hi_int。
+    fn method_return(receiver_ty: &str, method: &str) -> Option<&'static str> {
+        match (receiver_ty, method) {
+            ("const char*", "split") => Some("hi_slist"),
+            ("hi_slist", "sorted") | ("hi_slist", "clone") => Some("hi_slist"),
+            ("hi_slist", "join") => Some("const char*"),
+            _ => None,
+        }
+    }
+
     /// 一个值是否是文本（决定 `==` 要不要落成 strcmp）。
     fn value_is_text(&self, value: &Value) -> bool {
         match value {
@@ -843,7 +950,21 @@ impl Generator {
                 Ok(format!("{base}.items[{index}]"))
             }
             Place::Field(base, name) => {
+                // `xs.length` 在 C 里是 `xs.len`（列表/字符串列表的共同字段名），
+                // 而记录字段就是字段名本身。按基座的 C 类型区分。
+                let base_ty = match &**base {
+                    Place::Slot(slot) => self.slot_types.get(&slot.0).cloned(),
+                    _ => None,
+                };
                 let base = self.emit_place(base)?;
+                if name == "length"
+                    && base_ty
+                        .as_deref()
+                        .map(|ty| matches!(ty, "hi_ilist" | "hi_slist" | "hi_vlist" | "hi_rlist" | "hi_map"))
+                        .unwrap_or(false)
+                {
+                    return Ok(format!("{base}.len"));
+                }
                 Ok(format!("{base}.{name}"))
             }
             Place::Deref(value) => {
