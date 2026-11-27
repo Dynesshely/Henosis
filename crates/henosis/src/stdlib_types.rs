@@ -73,6 +73,46 @@ pub fn member_return_ty(owner: &str, name: &str) -> Option<Ty> {
     Some(ty_of_return_text(return_type_text(signature)?))
 }
 
+/// 返回类型的**原文**（不经 `Ty` 翻译）。
+///
+/// 后端接共享表时用这个而不是 [`member_return_ty`]：`Ty` 只有 10 个变体，
+/// 而两个后端各自需要 15–20 种表示（`hi_result` / `hi_dt_result` / `hi_regex_result`
+/// / `%hi_json_str_result` …）。让 `Ty` 去表达这些，等于把后端的表示搬进 IR——
+/// 那正是 D4（`Ty` 是抽象类型）要避免的。
+///
+/// 所以分工是：**「文档说了什么」由这里提供**（一份事实源），
+/// **「这个返回类型在我的后端里长什么样」由后端翻译**（各家一份，可验证）。
+pub fn member_return_text(owner: &str, name: &str) -> Option<&'static str> {
+    let rows = crate::stdlib_members::members_of(owner)?;
+    let signature = rows
+        .iter()
+        .find(|(member, _, _)| *member == name)
+        .map(|(_, signature, _)| *signature)?;
+    return_type_text(signature)
+}
+
+/// 返回类型如果是 `Result<Ok, Err>`，取出 (Ok, Err) 两段原文。
+///
+/// 后端需要靠**载荷**区分聚合表示：文档里 `Result<String, FsError>` 与
+/// `Result<String, JsonError>` 都合法，但后端分别是 `hi_str_result` 与
+/// `hi_json_str_result`——只看「是 Result」不够。
+pub fn result_payloads(text: &str) -> Option<(&str, &str)> {
+    let inner = text.trim().strip_prefix("Result<")?.strip_suffix('>')?;
+    // 按顶层逗号切（`List<Entry>` 里的逗号不算）。
+    let mut depth = 0usize;
+    for (index, ch) in inner.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                return Some((inner[..index].trim(), inner[index + 1..].trim()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// 某个 `owner.name` 是否是文档记录的成员。
 ///
 /// 与 [`member_return_ty`] 分开：这个只回答「文档里有没有」，
@@ -170,6 +210,22 @@ mod tests {
             fixed.len(),
             fixed
         );
+    }
+
+    #[test]
+    fn result_payloads_splits_at_top_level_comma() {
+        assert_eq!(result_payloads("Result<String, FsError>"), Some(("String", "FsError")));
+        // `List<Entry>` 里的逗号不是顶层分隔符。
+        assert_eq!(
+            result_payloads("Result<List<Entry>, FsError>"),
+            Some(("List<Entry>", "FsError"))
+        );
+        // 嵌套括号对齐。
+        assert_eq!(
+            result_payloads("Result<Map<String, Integer>, FsError>"),
+            Some(("Map<String, Integer>", "FsError"))
+        );
+        assert_eq!(result_payloads("Boolean"), None);
     }
 
     /// `Result` 一律落 `Unknown`：`Ty` 表达不了「哪一种 Result」。

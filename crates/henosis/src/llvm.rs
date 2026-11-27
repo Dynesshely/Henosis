@@ -3339,6 +3339,14 @@ impl<'a> Llvm<'a> {
             }
             NodeKind::Call => {
                 if let Some(qualified) = call_qualified(node) {
+                    // **优先查共享事实源**（`docs/stdlib` 的签名），再翻译成 LLVM 表示。
+                    //
+                    // 这个分支与下面的手写表并存一段时间：新分支覆盖的项会先返回，
+                    // 手写表里对应的行随之失效。等 `shared_source_covers_handwritten_table`
+                    // 证明两者对全部条目一致后，再删手写表。
+                    if let Some(llvm_ty) = shared_builtin_llvm_type(&qualified) {
+                        return llvm_ty;
+                    }
                     match qualified.as_str() {
                         "Integer.parse" => return "%hi_result".to_string(),
                         "Integer.tryParse" => return "%hi_opt_int".to_string(),
@@ -11327,6 +11335,87 @@ fn collect_referenced_names(node: &Node, out: &mut Vec<String>) {
 }
 
 /// 若 node 是 `Type.member(...)` 调用，返回 "Type.member"。
+/// 内建调用 → LLVM 类型，来源是 `docs/stdlib` 的签名（**共享事实源**）。
+///
+/// 这是「把两份手写表收成一份」的翻译层：文档说返回什么，这里只负责
+/// 「文档写的那个类型，在 LLVM 里长什么样」。
+///
+/// 返回 `None` 表示**共享表说不清**，调用方退回手写表。三种情况：
+///
+/// 1. 文档里没有这一项（文档缺口或命名不同，见 `BACKEND_ONLY`）；
+/// 2. 返回的是泛型占位（`T` / `U`）——具体类型由实参决定，这里无从判断；
+/// 3. 返回的类型在 LLVM 里没有唯一表示（`Json` / `Path` / `Entry` / `Iter<…>`）。
+///
+/// **这三条都必须返回 `None` 而不是某个默认类型**：`Expression.ty()` 的语义是
+/// 「这个表达式的类型是什么」，返回 `i64` 等于宣称「它是整数」——
+/// 调用方会据此分派方法，分派失败就报「无法确定 `<recv>` 的类」。
+/// 第一版就是这么写的，`21-iter` 立刻挂掉。
+fn shared_builtin_llvm_type(qualified: &str) -> Option<String> {
+    let (owner, name) = qualified.split_once('.')?;
+    let text = crate::stdlib_types::member_return_text(owner, name)?;
+    return_text_to_llvm_ty(text)
+}
+
+/// 文档返回类型文本 → LLVM 类型名。
+///
+/// `Result<Ok, Err>` 要按**载荷**区分聚合：文档里 `Result<String, FsError>` 与
+/// `Result<String, JsonError>` 都合法，但后端分别是 `%hi_str_result` 与
+/// `%hi_json_str_result`——只看「是 Result」不够。
+///
+/// 返回 `None` 表示「LLVM 里没有唯一表示」，与调用方的 `None` 含义一致。
+fn return_text_to_llvm_ty(text: &str) -> Option<String> {
+    if let Some((ok, err)) = crate::stdlib_types::result_payloads(text) {
+        return Some(result_llvm_ty(ok, err));
+    }
+    let trimmed = text.trim();
+    // 可空类型先判：`String?` 结尾是 `?`，不能先被下面的精确匹配吃掉。
+    if let Some(inner) = trimmed.strip_suffix('?') {
+        return match inner.trim() {
+            "String" => Some("%hi_opt_str".to_string()),
+            "Integer" | "int" => Some("%hi_opt_int".to_string()),
+            _ => None,
+        };
+    }
+    // 容器与聚合：文档写了泛型参数，LLVM 里的指针类型与参数无关。
+    if trimmed.starts_with("Map<") {
+        return Some("%hi_map".to_string());
+    }
+    let llvm = match trimmed {
+        "Integer" | "int" => "i64",
+        "Number" => "double",
+        "String" => "i8*",
+        "Boolean" => "i32",
+        "None" => "void",
+        "DateTime" => "%hi_datetime",
+        "Duration" => "%hi_duration",
+        "Json" => "%hi_json*",
+        // 泛型占位与「后端表示不唯一」的类型都不猜，交给手写表。
+        _ => return None,
+    };
+    Some(llvm.to_string())
+}
+
+/// `Result<Ok, Err>` 的 LLVM 聚合：按**载荷类型**选。
+///
+/// 错误类型是判别依据里最稳的那一维：文档把错误分得很清楚
+/// （`JsonError` / `TimeError` / `RegexError` / `FsError` …）。
+fn result_llvm_ty(ok: &str, err: &str) -> String {
+    match err.trim() {
+        "JsonError" => return "%hi_json_result".to_string(),
+        "TimeError" => return "%hi_dt_result".to_string(),
+        "RegexError" => return "%hi_regex_result".to_string(),
+        _ => {}
+    }
+    let ok = ok.trim();
+    if ok.starts_with("List<") {
+        return "%hi_slist_result".to_string();
+    }
+    if ok == "String" {
+        return "%hi_str_result".to_string();
+    }
+    "%hi_result".to_string()
+}
+
 fn call_qualified(node: &Node) -> Option<String> {
     let callee = node.children.first()?;
     if callee.kind != NodeKind::Member {
@@ -11467,6 +11556,113 @@ fn c_escape(text: &str) -> String {
     out
 }
 
+
+#[cfg(test)]
+mod shared_source_tests {
+    use super::*;
+
+    /// 共享事实源（`docs/stdlib` 的签名）现在接管的 LLVM 手写表条目。
+    ///
+    /// 这张清单的作用是**防止回溯**：共享表接管多少，手写表就该少多少。
+    /// 如果哪天某项的文档被删了、或解析逻辑退化，这里的比例会掉下来。
+    const SHARED_ENTRIES: &[&str] = &[
+        "Integer.parse",
+        "Integer.tryParse",
+        "Fs.read",
+        "Fs.list",
+        "Fs.exists",
+        "Fs.mkdir",
+        "Fs.write",
+        "Fs.append",
+        "Fs.remove",
+        "Log.setLevel",
+        "Log.enabled",
+        "Time.parse",
+        "Time.now",
+        "Duration.seconds",
+        "Duration.of",
+        "Duration.parse",
+        "Map.from",
+        "Regex.compile",
+        "Json.parse",
+        "Json.of",
+        "Json.serialize",
+        "Json.equal",
+        "Math.round",
+        "Math.sign",
+        "Math.floor",
+        "Math.ceil",
+        "Math.trunc",
+        "Math.gcd",
+        "Math.lcm",
+    ];
+
+    /// 每一项都必须能从共享表翻译出 LLVM 类型。
+    ///
+    /// 翻译失败说明「文档签名」与「LLVM 表示」之间缺了一层——
+    /// 那正是要显式登记、而不是让手写表悄悄兜着的东西。
+    #[test]
+    fn shared_source_answers_every_shared_entry() {
+        let mut missing = Vec::new();
+        for qualified in SHARED_ENTRIES {
+            if shared_builtin_llvm_type(qualified).is_none() {
+                missing.push(*qualified);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "{} 项在共享表里说得出返回类型，但翻译不成 LLVM 表示: {:?}",
+            missing.len(),
+            missing
+        );
+    }
+
+    /// 返回 `Result<…>` 的项要按载荷区分聚合，不能一律 `%hi_result`。
+    #[test]
+    fn result_aggregates_are_chosen_by_payload() {
+        assert_eq!(
+            shared_builtin_llvm_type("Time.parse").as_deref(),
+            Some("%hi_dt_result")
+        );
+        assert_eq!(
+            shared_builtin_llvm_type("Regex.compile").as_deref(),
+            Some("%hi_regex_result")
+        );
+        assert_eq!(
+            shared_builtin_llvm_type("Json.parse").as_deref(),
+            Some("%hi_json_result")
+        );
+        assert_eq!(
+            shared_builtin_llvm_type("Fs.read").as_deref(),
+            Some("%hi_str_result")
+        );
+        assert_eq!(
+            shared_builtin_llvm_type("Fs.list").as_deref(),
+            Some("%hi_slist_result")
+        );
+        assert_eq!(
+            shared_builtin_llvm_type("Integer.parse").as_deref(),
+            Some("%hi_result")
+        );
+    }
+
+    /// **说不清就返回 `None`，不许猜。**
+    ///
+    /// 第一版这里兜底返回 `"i64"`，`21-iter` 立刻挂掉并报「无法确定 的类」——
+    /// 因为 `i64` 是个**看起来确定**的值，调用方无法区分「已知是整数」与「不知道」。
+    #[test]
+    fn unknown_returns_none_instead_of_a_guess() {
+        // 泛型占位：具体类型由实参决定。
+        assert_eq!(return_text_to_llvm_ty("T"), None);
+        assert_eq!(return_text_to_llvm_ty("U"), None);
+        // 后端表示不唯一的类型：`Iter<Entry>` 是惰性序列，没有单一聚合。
+        assert_eq!(return_text_to_llvm_ty("Iter<Entry>"), None);
+        // `Json` 有唯一表示（`%hi_json*`），不该落 None。
+        assert_eq!(return_text_to_llvm_ty("Json").as_deref(), Some("%hi_json*"));
+        // 文档缺口：查不到就连 `None`。
+        assert_eq!(shared_builtin_llvm_type("Log.debug"), None);
+    }
+}
 
 #[cfg(test)]
 mod overload_tests {
