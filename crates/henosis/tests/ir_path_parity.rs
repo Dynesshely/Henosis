@@ -32,6 +32,7 @@ const COVERED: &[&str] = &[
     "24-alias.henosis",
     "25-slist.henosis",
     "26-maps-null.henosis",
+    "27-metaprogramming.henosis",
     "29-cells.henosis",
     // 30-overloads 尚未覆盖：旧路径把重载决议后的函数名编码成 `show__1_Integer`，
     // 而 MIR 里的 `Callee::Function { sig: None }` 还没带上决议信息。

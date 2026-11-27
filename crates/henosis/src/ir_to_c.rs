@@ -597,6 +597,28 @@ impl Generator {
                                 self.slot_types.insert(slot.0, ty.to_string());
                             }
                         }
+                        // 列表 / Map / comptime / quote / 别名——与 Assign 分支同一套推断。
+                        Value::List { .. } => {
+                            self.slot_types.insert(slot.0, "hi_ilist".to_string());
+                        }
+                        Value::Map { .. } => {
+                            self.slot_types.insert(slot.0, "hi_map".to_string());
+                        }
+                        Value::Comptime { value: inner, .. } => {
+                            let ty = self.value_ctype(inner);
+                            self.slot_types.insert(slot.0, ty);
+                        }
+                        Value::Quote { .. } => {
+                            self.slot_types.insert(slot.0, "const char*".to_string());
+                        }
+                        Value::Literal(Literal::Text(_)) | Value::Interpolate { .. } => {
+                            self.slot_types.insert(slot.0, "const char*".to_string());
+                        }
+                        Value::Load(Place::Slot(source)) => {
+                            if let Some(ty) = self.slot_types.get(&source.0).cloned() {
+                                self.slot_types.insert(slot.0, ty);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -632,6 +654,15 @@ impl Generator {
                     }
                     Value::Map { .. } => {
                         self.slot_types.insert(slot.0, "hi_map".to_string());
+                    }
+                    // comptime 的槽：按内部值的类型定（旧路径 hi_ctval_N 的声明类型）。
+                    Value::Comptime { value: inner, .. } => {
+                        let ty = self.value_ctype(inner);
+                        self.slot_types.insert(slot.0, ty);
+                    }
+                    // quote 的产物是源码文本。
+                    Value::Quote { .. } => {
+                        self.slot_types.insert(slot.0, "const char*".to_string());
                     }
                     // 初值是内建调用 → 按 builtin_return 定槽的 C 类型。
                     Value::Call {
@@ -1002,6 +1033,74 @@ impl Generator {
             Value::Field(place) => self.emit_place(place),
             // 值位置的下标读（`xs[0]`）：与 Load(Place::Index) 等价。
             Value::Index(place) => self.emit_place(place),
+            // `comptime { ... }`：静态缓存槽 + 首次求值（0026）。
+            //
+            // 旧路径的形状：
+            //
+            // ```c
+            // ({ static int hi_ctdone_1 = 0; static hi_int hi_ctval_1;
+            //    if (!hi_ctdone_1) {  hi_ctval_1 = <value>; hi_ctdone_1 = 1; }
+            //    hi_ctval_1; })
+            // ```
+            //
+            // 注意 `if` 花括号后面有**两个空格**（旧路径拼串留下的），照搬。
+            Value::Comptime {
+                cache_id,
+                prelude,
+                value,
+                ..
+            } => {
+                let mut body = String::new();
+                // 最后一条赋值会成为**值表达式**本身：
+                // `hi_ctval_N = ((runs = (runs + 1)))`——旧路径不把它写进前导语句。
+                let mut tail_assign: Option<String> = None;
+                for stmt in prelude {
+                    match stmt {
+                        // 表达式语句：求值即可。
+                        Stmt::Expr(expr) => {
+                            let code = self.emit_value(expr)?;
+                            body.push_str(&format!("{code};"));
+                        }
+                        // 普通赋值：`runs = runs + 1` 这种前导副作用（0026 明确允许）。
+                        Stmt::Assign {
+                            target: Place::Slot(assign_slot),
+                            op: None,
+                            value: assign_value,
+                            ..
+                        } => {
+                            let name = self.slot_name(*assign_slot, &Mir::default())?;
+                            let code = self.emit_value(assign_value)?;
+                            tail_assign = Some(format!("({name} = {code})"));
+                        }
+                        other => {
+                            return Err(format!(
+                                "comptime 的前导语句里出现了意外形态：{other:?}"
+                            ))
+                        }
+                    }
+                }
+                let done = format!("hi_ctdone_{cache_id}");
+                let slot = format!("hi_ctval_{cache_id}");
+                // 值表达式外层再包一层括号——旧路径 `hi_ctval_N = ((3 * 4))` 是双括号。
+                let inner = match tail_assign {
+                    Some(assign) => assign,
+                    None => self.emit_value(value)?,
+                };
+                let value_code = format!("({inner})");
+                Ok(format!("({{ static int {done} = 0; static hi_int {slot}; if (!{done}) {{  {body}{slot} = {value_code}; {done} = 1; }} {slot}; }})"))
+            }
+            // `quote { ... }` 的产物是**块内**的源码文本（0026），C 里就是字符串字面量。
+            // `text` 是含 `quote { … }` 外壳的源码切片，要剥掉外壳与两侧空白。
+            Value::Quote { text, .. } => {
+                let inner = text
+                    .trim()
+                    .trim_start_matches("quote")
+                    .trim()
+                    .trim_start_matches('{')
+                    .trim_end_matches('}')
+                    .trim();
+                Ok(format!("\"{}\"", Self::escape_c(inner)))
+            }
             // 闭包在 C 里就是一个函数名（0023：lambda 落成 C 函数指针）。
             // 名字按源码顺序算，不用 id（见 closure_names 的说明）。
             Value::Closure { id, .. } => Ok(format!(
