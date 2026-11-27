@@ -152,6 +152,17 @@ fn inline_cases_match_direct_path() {
             "插值：两个变量",
             "let i = 3\nlet x = \"abc\"\nprint(\"{i}: {x}\")\n",
         ),
+        // 布尔变量：两条 C 路径都必须走 hi_print_bool / hi_fmt_bool，而不是
+        // hi_print_int / hi_fmt_int。旧路径曾在登记层把 Boolean 并进 ints 集合，
+        // 于是「表达式位置 true、变量位置 1」（0034 §6.1 第五例）。
+        (
+            "布尔变量：直接打印与插值",
+            "let a = 1 < 2\nlet b = 1 > 2\nprint(a)\nprint(b)\nprint(\"{a} and {b}\")\n",
+        ),
+        (
+            "布尔变量：赋值收窄",
+            "var c = false\nlet a = 2 > 1\nc = a\nprint(c)\n",
+        ),
     ];
     for (name, src) in cases {
         let old = henosis::cbackend::compile(src).unwrap_or_else(|e| panic!("{name}: 旧路径失败 {e}"));

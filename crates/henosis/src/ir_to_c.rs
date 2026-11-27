@@ -1574,7 +1574,10 @@ impl Generator {
             // 读槽：基础类型选对应打印器，记录类型用生成的 hi_print_<Record>。
             Value::Load(Place::Slot(slot)) => {
                 match self.slot_types.get(&slot.0).map(|t| t.as_str()) {
-                    Some("hi_int") | Some("int") => "hi_print_int",
+                    Some("hi_int") => "hi_print_int",
+                    // 槽类型 `int` 就是语言层的 Boolean（`ctype` 把 Ty::Bool 落成 int）。
+                    // 与 hi_int 合并会印成 1/0，与解释器的 true/false 分裂（0034 §6.1 第五例）。
+                    Some("int") => "hi_print_bool",
                     Some("hi_float") => "hi_print_float",
                     Some("const char*") => "hi_print_str",
                     Some(record) if self.record_layouts.iter().any(|(name, _)| name == record) => {
@@ -1639,6 +1642,8 @@ impl Generator {
                 ..
             } => match self.function_returns.get(name).map(|t| t.as_str()) {
                 Some("hi_int") => "hi_print_int",
+                // `-> Boolean` 的 C 返回类型是 int
+                Some("int") => "hi_print_bool",
                 Some("hi_float") => "hi_print_float",
                 Some("const char*") => "hi_print_str",
                 Some("hi_result") => "hi_print_result",
@@ -1650,7 +1655,10 @@ impl Generator {
                     Value::Literal(Literal::Int(_)) => "hi_print_int",
                     Value::Literal(Literal::Text(_)) => "hi_print_str",
                     Value::Literal(Literal::Float(_)) => "hi_print_float",
-                    Value::Literal(Literal::Bool(_)) | Value::Binary { .. } => "hi_print_int",
+                    // 布尔字面量与比较结果都是语言层 Boolean：C 类型 int → hi_print_bool
+                    Value::Literal(Literal::Bool(_)) => "hi_print_bool",
+                    Value::Binary { op, .. } if Self::op_yields_bool(*op) => "hi_print_bool",
+                    Value::Binary { .. } => "hi_print_int",
                     other => {
                         let ty = self.value_ctype(other);
                         match ty.as_str() {
@@ -1703,18 +1711,63 @@ impl Generator {
                     "hi_print_int"
                 }
             }
-            // 二元/一元运算：按操作数类型推断——只要有一边是 hi_float 就用浮点打印。
-            Value::Binary { left, right, .. } => {
+            // 二元/一元运算：比较与逻辑的结果是 Boolean（C 类型 int），
+            // 其余按操作数类型推断——只要有一边是 hi_float 就用浮点打印。
+            Value::Binary { op, left, right, .. } => {
+                if Self::op_yields_bool(*op) {
+                    return Ok(format!("hi_print_bool({arg_code}); hi_nl();"));
+                }
                 let float = self.value_is_float(left) || self.value_is_float(right);
                 if float { "hi_print_float" } else { "hi_print_int" }
             }
-            Value::Field(_) => {
-                // 字段类型：从基座的记录布局里查。
-                "hi_print_int"
+            Value::Field(place) => {
+                // 字段类型：从基座的记录 / 类布局里查（Boolean 字段是 int）。
+                match self.field_ctype(place).as_deref() {
+                    Some("int") => "hi_print_bool",
+                    Some("const char*") => "hi_print_str",
+                    Some("hi_float") => "hi_print_float",
+                    _ => "hi_print_int",
+                }
             }
             _ => return Err("ir_to_c 尚未支持打印该表达式".to_string()),
         };
         Ok(format!("{printed}({arg_code}); hi_nl();"))
+    }
+
+    /// 二元运算符的结果是不是**语言层 Boolean**（C 类型 `int`）。
+    ///
+    /// 比较与逻辑的结果类型与操作数无关，一律是 Boolean——打印时必须走
+    /// `hi_print_bool`，落到 `hi_print_int` 就会与解释器的 true/false 分裂。
+    fn op_yields_bool(op: BinOp) -> bool {
+        matches!(
+            op,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                | BinOp::And | BinOp::Or | BinOp::IsNot
+        )
+    }
+
+    /// 记录 / 类字段在 C 里的类型（按基座的布局查）。
+    ///
+    /// 字段读取（`r.flag`）的类型不能靠猜：Boolean 字段是 `int`，整数是 `hi_int`，
+    /// 猜错的表现就是打印时选错打印器。
+    fn field_ctype(&self, place: &Place) -> Option<String> {
+        let Place::Field(base, name) = place else {
+            return None;
+        };
+        let base_ty = match &**base {
+            Place::Slot(slot) => self.slot_types.get(&slot.0).cloned(),
+            other => self.field_ctype(other),
+        }?;
+        let layouts = if base_ty.starts_with("hi_cls_") {
+            &self.class_layouts
+        } else {
+            &self.record_layouts
+        };
+        layouts
+            .iter()
+            .find(|(layout, _)| *layout == base_ty)
+            .and_then(|(_, fields)| fields.iter().find(|(n, _)| n == name))
+            .map(|(_, ctype)| ctype.clone())
     }
 
     /// 一个值的 C 类型（用于 switch 的临时量与字段选择）。
@@ -1728,6 +1781,10 @@ impl Generator {
                 .slot_types
                 .get(&slot.0)
                 .cloned()
+                .unwrap_or_else(|| "hi_int".to_string()),
+            // 字段读取的类型按布局查（Boolean 字段是 int）。
+            Value::Field(place) => self
+                .field_ctype(place)
                 .unwrap_or_else(|| "hi_int".to_string()),
             Value::Call {
                 callee: Callee::Function { name, .. },
@@ -2438,6 +2495,7 @@ impl Generator {
                     let append = match ty.as_str() {
                         "const char*" => "hi_fmt_str",
                         "hi_float" => "hi_fmt_float",
+                        // Boolean 在 C 侧是 int：走 hi_fmt_bool，与 hi_fmt_int 分开
                         "int" => "hi_fmt_bool",
                         _ => "hi_fmt_int",
                     };
@@ -2483,9 +2541,10 @@ impl Generator {
                             Some("hi_int") => "hi_print_int",
                             Some("const char*") => "hi_print_str",
                             Some("hi_float") => "hi_print_float",
-                            // 插值按 **C 类型**选打印器：`int` 就是 hi_print_int。
-                            // 语言层的 Boolean 在 C 里也是 int，旧路径同样不区分。
-                            Some("int") => "hi_print_int",
+                            // 插值按 **C 类型**选打印器；`int` 是 Boolean，与 hi_int 必须分开。
+                            // 旧路径不区分（那时 C 后端整体就把布尔印成 1/0），修复后两条
+                            // 路径要一起对齐，否则 ir_path_parity 会红。
+                            Some("int") => "hi_print_bool",
                             // `hi_json_error` 是不可直接打印的聚合：取 message 字段。
                             Some("hi_json_error") => "hi_print_str",
                             other => {
@@ -2825,6 +2884,8 @@ impl Generator {
                 out.push_str(&format!("    hi_print_str(\"{separator}{field}: \");\n"));
                 let printer = match ctype.as_str() {
                     "hi_int" => "hi_print_int",
+                    // Boolean 字段的 C 类型是 int（旧路径同样走 hi_print_bool）
+                    "int" => "hi_print_bool",
                     "const char*" => "hi_print_str",
                     "hi_float" => "hi_print_float",
                     other => return Err(format!("记录字段 `{field}` 的类型 {other} 还不能打印")),

@@ -27,6 +27,13 @@ pub struct Backend<'a> {
     indent: usize,
     temp: usize,
     ints: HashSet<String>,
+    /// 布尔变量名集合。
+    ///
+    /// Boolean 的 C 类型是 `int`，整数是 `hi_int`——两者在产物里**不能共用一个集合**：
+    /// 共用的后果是「表达式位置输出 true、变量位置输出 1」（见 0034 §6.1 第五例）。
+    /// 这里与 `llvm.rs` 的 `bool_vars` 同构：写侧（声明 / 形参 / 字段 / switch 绑定）
+    /// 与读侧（expr_ctype 的 Name 分支 → printer_for）查同一份登记。
+    bools: HashSet<String>,
     floats: HashSet<String>,
     strings: HashSet<String>,
     fns: HashSet<String>,
@@ -189,6 +196,7 @@ pub fn compile(src: &str) -> Result<String, String> {
         indent: 1,
         temp: 0,
         ints: HashSet::new(),
+        bools: HashSet::new(),
         floats: HashSet::new(),
         strings: HashSet::new(),
         fns: HashSet::new(),
@@ -540,6 +548,16 @@ impl<'a> Backend<'a> {
         self.floats.insert(name.to_string());
     }
 
+    /// 登记一个布尔变量（C 类型是 `int`，与整数的 `hi_int` 分开记账）。
+    ///
+    /// 不单独记账的话，`let a = 1 > 2; print(a)` 会走 `hi_print_int` 输出 `0`，
+    /// 而同一表达式直接打印（`print(1 > 2)`）走 `hi_print_bool` 输出 `false`——
+    /// 同一份语义在一个程序里给出两种结果。
+    fn declare_bool(&mut self, name: &str) {
+        self.forget_name(name);
+        self.bools.insert(name.to_string());
+    }
+
     /// 同名绑定换了类型时，先把旧类型的登记清干净。
     ///
     /// 变量类型是按名字全局记账的（没有作用域栈）：同一个 `e` 可能先在
@@ -548,6 +566,7 @@ impl<'a> Backend<'a> {
     /// `e.message` 字段访问（见 result_record 的普通 Result 回归）。
     fn forget_name(&mut self, name: &str) {
         self.ints.remove(name);
+        self.bools.remove(name);
         self.floats.remove(name);
         self.strings.remove(name);
         self.record_vars.remove(name);
@@ -732,6 +751,7 @@ impl<'a> Backend<'a> {
     /// 形参类型已知时推断 lambda 的返回类型（mapValues 用）。
     fn lambda_return_ctype_typed(&mut self, node: &Node, param_types: &[String]) -> String {
         let saved_ints = std::mem::take(&mut self.ints);
+        let saved_bools = std::mem::take(&mut self.bools);
         let saved_floats = std::mem::take(&mut self.floats);
         let saved_strings = std::mem::take(&mut self.strings);
         let saved_records = std::mem::take(&mut self.record_vars);
@@ -751,6 +771,9 @@ impl<'a> Backend<'a> {
                 }
                 Some("hi_float") => {
                     self.floats.insert(name.clone());
+                }
+                Some("int") => {
+                    self.bools.insert(name.clone());
                 }
                 _ => {
                     self.ints.insert(name.clone());
@@ -779,6 +802,7 @@ impl<'a> Backend<'a> {
             })
             .unwrap_or_else(|| self.lambda_return_ctype(node));
         self.ints = saved_ints;
+        self.bools = saved_bools;
         self.floats = saved_floats;
         self.strings = saved_strings;
         self.record_vars = saved_records;
@@ -1111,7 +1135,10 @@ impl<'a> Backend<'a> {
             return;
         }
         match ty {
-            "hi_int" | "int" => self.declare_int(name),
+            "hi_int" => self.declare_int(name),
+            // Boolean 的 C 类型是 `int`，整数的 C 类型是 `hi_int`：二者必须分开登记。
+            // 并进 `ints` 的话，`let a = 1 > 2; print(a)` 就会按整数打印成 0。
+            "int" => self.declare_bool(name),
             "hi_float" => self.declare_float(name),
             "hi_ilist" => {
                 self.lists.insert(name.to_string());
@@ -1170,6 +1197,7 @@ impl<'a> Backend<'a> {
     /// global_regs 装回去（见 GlobalReg）。
     fn reset_var_types(&mut self) {
         self.ints.clear();
+        self.bools.clear();
         self.floats.clear();
         self.strings.clear();
         self.record_vars.clear();
@@ -1200,6 +1228,9 @@ impl<'a> Backend<'a> {
             match reg.tag {
                 "int" => {
                     self.ints.insert(name);
+                }
+                "bool" => {
+                    self.bools.insert(name);
                 }
                 "float" => {
                     self.floats.insert(name);
@@ -1333,6 +1364,8 @@ impl<'a> Backend<'a> {
         } else if let Some(shape) = self.result_vars.get(name).cloned() {
             reg.tag = "result";
             reg.shape = Some(shape);
+        } else if self.bools.contains(name) {
+            reg.tag = "bool";
         } else if self.ints.contains(name) {
             reg.tag = "int";
         } else if self.floats.contains(name) {
@@ -2778,7 +2811,7 @@ impl<'a> Backend<'a> {
         match ty.as_str() {
             "hi_int" => self.declare_int(&name),
             "hi_float" => self.declare_float(&name),
-            "int" => self.declare_int(&name),
+            "int" => self.declare_bool(&name),
             _ => self.declare_string(&name),
         }
         self.line(format!("{ty} {name} = {value};"));
@@ -3007,6 +3040,10 @@ impl<'a> Backend<'a> {
                     "hi_float".to_string()
                 } else if self.strings.contains(&name) {
                     "const char*".to_string()
+                } else if self.bools.contains(&name) {
+                    // Boolean 的 C 类型是 `int`：不认这一格就会退化成 `hi_int`，
+                    // 打印时选到 hi_print_int（见 0034 §6.1 第五例）。
+                    "int".to_string()
                 } else {
                     "hi_int".to_string()
                 }
@@ -3936,7 +3973,7 @@ impl<'a> Backend<'a> {
                             Some(format!("hi_json *{binding} = {holder};"))
                         }
                         "JsonBool" => {
-                            self.declare_int(&binding);
+                            self.declare_bool(&binding);
                             Some(format!("int {binding} = hi_json_bool_value({holder});"))
                         }
                         // JSON 数字在无类型树里按 Decimal 绑定
@@ -4367,6 +4404,8 @@ impl<'a> Backend<'a> {
                 let value = self.unbox_value(&element, &format!("{list_name}.items[{index_name}]"))?;
                 match element.as_str() {
                     "hi_float" => self.declare_float(&element_name),
+                    // List<Boolean> 的元素是 int：与整数元素分开登记，打印才会是 true/false
+                    "int" => self.declare_bool(&element_name),
                     _ => self.declare_int(&element_name),
                 }
                 self.line(format!("{element} {element_name} = {value};"));
@@ -5120,6 +5159,7 @@ impl<'a> Backend<'a> {
         let saved_indent = self.indent;
         let saved_vars = std::mem::take(&mut self.fn_returns);
         let saved_ints = std::mem::take(&mut self.ints);
+        let saved_bools = std::mem::take(&mut self.bools);
         let saved_floats = std::mem::take(&mut self.floats);
         let saved_strings = std::mem::take(&mut self.strings);
         let saved_records = std::mem::take(&mut self.record_vars);
@@ -5136,6 +5176,9 @@ impl<'a> Backend<'a> {
                 }
                 "const char*" => {
                     self.strings.insert(param);
+                }
+                "int" => {
+                    self.bools.insert(param);
                 }
                 _ => {
                     self.ints.insert(param);
@@ -5160,6 +5203,7 @@ impl<'a> Backend<'a> {
         self.indent = saved_indent;
         self.fn_returns = saved_vars;
         self.ints = saved_ints;
+        self.bools = saved_bools;
         self.floats = saved_floats;
         self.strings = saved_strings;
         self.record_vars = saved_records;
@@ -5266,7 +5310,8 @@ impl<'a> Backend<'a> {
                             let appender = match inner_ty.as_str() {
                                 "hi_float" => "hi_fmt_float",
                                 "const char*" => "hi_fmt_str",
-                                "int" => "hi_fmt_int",
+                                // Boolean 在 C 侧是 int：走 hi_fmt_bool，否则插值里印成 1/0
+                                "int" => "hi_fmt_bool",
                                 _ => "hi_fmt_int",
                             };
                             code.push_str(&format!("{appender}({slot}, {rendered});"));
@@ -5483,7 +5528,26 @@ impl<'a> Backend<'a> {
             return Err("C 后端只支持给变量或列表元素赋值".into());
         }
         let name = target.text.clone().unwrap_or_default();
-        let value = self.emit_expr(&node.children[1])?;
+        let right = &node.children[1];
+        let value = self.emit_expr(right)?;
+        // 变量类型是按名字全局记账的，赋值换了「整数族」里的另一侧（Boolean int ↔
+        // Integer hi_int）时必须同步改登记，否则会拿赋值前的类型去打印：
+        //   var c = false        → 登记 bool
+        //   c = 5                → 之后 print(c) 仍旧走 hi_print_bool，印出 true
+        //   var n = 0            → 登记 hi_int
+        //   n = 1 < 2            → 之后 print(n) 仍旧走 hi_print_int，印出 1
+        // 两种都是真实的语义漂移。只在 hi_int / int 之间重登记：这两者在 C 侧都是
+        // 整数表示，互换不会产生类型不匹配的 C；其它跨大类赋值本来就不安全，不在这里猜。
+        if op == "=" {
+            let right_ty = self.expr_ctype(right);
+            if right_ty == "int" && self.ints.contains(&name) {
+                self.ints.remove(&name);
+                self.bools.insert(name.clone());
+            } else if right_ty == "hi_int" && self.bools.contains(&name) {
+                self.bools.remove(&name);
+                self.ints.insert(name.clone());
+            }
+        }
         Ok(format!("({name} {op} {value})"))
     }
 
