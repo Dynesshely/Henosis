@@ -16,8 +16,10 @@ const COVERED: &[&str] = &[
     "08-switch.henosis",
     "09-lambdas.henosis",
     "11-result.henosis",
+    "14-maps.henosis",
     "15-stdlib.henosis",
     "23-fill.henosis",
+    "26-maps-null.henosis",
     "24-alias.henosis",
     "25-slist.henosis",
     // 30-overloads 尚未覆盖：旧路径把重载决议后的函数名编码成 `show__1_Integer`，
