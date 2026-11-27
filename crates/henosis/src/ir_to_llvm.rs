@@ -1,6 +1,6 @@
 //! `MIR → LLVM IR`（0033 P3）。
 //!
-//! **当前覆盖 17/30** 个 runnable 用例（`tests/ir_to_llvm_coverage.rs` 的 `COVERED`）。
+//! **当前覆盖 21/30** 个 runnable 用例（`tests/ir_to_llvm_coverage.rs` 的 `COVERED`）。
 //! 逐步扩到全部 30 个，与 `ir_to_c` 同一节奏。
 //!
 //! ## 列表与方法的表示
@@ -12,6 +12,25 @@
 //!
 //! 结构体按值传参会踩 Windows x64 的 ABI（超过 8 字节改成传指针，见 0019），
 //! 所以与运行时的交互一律拆成「长度 + 元素指针」两个标量参数，与旧路径同口径。
+//!
+//! ## 映射 / 可选值 / 共享单元的表示（0034 D8：共享输入，不共享表示）
+//!
+//! | 语言层 | 本后端的表示 | 运行时对应 |
+//! |---|---|---|
+//! | `Map<K, V>` | `%hi_map = { i64, i8**, %hi_val* }` | `hi_map` |
+//! | 值槽 | `%hi_val = { i64, i64, double, i8* }`（标签 1/2/3/4 = 整数/浮点/布尔/文本） | `hi_val` |
+//! | `V?`（`m.get` / `Integer.tryParse`） | `%hi_opt_int = { i32, i64 }` | `hi_opt_int` |
+//! | `Cell` | `%hi_cell* = { i64 }*` | `hi_cell` |
+//!
+//! 三条都在 `cbackend_runtime.c` 里有逐字段对应的 typedef，理由与列表相同：
+//! **运行时是同一份 C 文件**，表示就必须是同一份。
+//!
+//! 两个容易写错的点：
+//!
+//! - **Map 的键在模块级全局、值槽在堆**：键是只读的静态数组（`@.mkey.N`），
+//!   值槽走 `hi_vals(n)`——字面量可能出现在循环里，静态值槽会被上一轮覆盖。
+//! - **可选值不是「值本身」**：`m.get(k)` 命中一个 `0` 与「没命中」的区别只存在
+//!   那个 `i32` 标志位里，`??` 必须按它 `select`（26-maps-null 守的就是这条）。
 //!
 //! ## 为什么从最小集开始，而不是照着 `ir_to_c` 平移
 //!
@@ -111,6 +130,12 @@ struct Generator<'a> {
     /// 所以只能边走边编号。只要同一个模块内共用这一份表，赋值与比较就会一致。
     variants: Vec<String>,
 
+    /// Map 字面量的键数组全局：键文本序列 → 常量名（`@.mkey.N`）。
+    ///
+    /// 与字符串常量一样按内容去重：同一个字面量在循环里反复求值时，
+    /// 键数组是**只读**的静态存储，不必每轮分配一份。
+    /// 值槽则相反（见 `emit_map` 的注释）。
+    map_keys: Vec<(Vec<String>, String)>,
 
     /// 入口块里分配过的栈槽（`alloca`）的序号。
     scratch_seq: u32,
@@ -151,6 +176,7 @@ impl<'a> Generator<'a> {
             named_types: std::collections::HashMap::new(),
             methods: Vec::new(),
             variants: Vec::new(),
+            map_keys: Vec::new(),
             scratch_seq: 0,
             entry_allocas: Vec::new(),
             current_return: None,
@@ -557,9 +583,15 @@ impl<'a> Generator<'a> {
 
     /// 类型的零值（兜底返回用）。
     fn zero_of(&self, ty: &str) -> String {
+        // 指针写 `null`、浮点写 `0.0`、聚合写 `zeroinitializer`：
+        // 三类零值的**拼写**不同，写错就是「类型一致的伪零值」——clang 会收，
+        // 语义却不对（例如 `ret %hi_map 0` 根本不是零值）。
+        if ty.ends_with('*') {
+            return "null".to_string();
+        }
         match ty {
-            "i8*" => "null".to_string(),
             "double" => "0.0".to_string(),
+            other if other.starts_with('%') => "zeroinitializer".to_string(),
             _ => "0".to_string(),
         }
     }
@@ -1118,6 +1150,8 @@ impl<'a> Generator<'a> {
             }
             // 列表字面量（`[a, b]` / `[ ... n ]`）：落成 `%hi_ilist` 聚合。
             Value::List { items, .. } => self.emit_list(items),
+            // 映射字面量（`{ "k": v }`）：落成 `%hi_map` 聚合。
+            Value::Map { entries, .. } => self.emit_map(entries),
             // 下标读写走「取元素指针再 load / store」，不重新实现一遍边界逻辑。
             Value::Index(place) => self.emit_place_read(place),
             Value::Field(place) => self.emit_place_read(place),
@@ -1178,6 +1212,12 @@ impl<'a> Generator<'a> {
         right_ty: &str,
     ) -> Result<(String, String), String> {
         use crate::ir::BinOp;
+        // `??` 不是「两个操作数做一次运算」，而是「按有没有命中选一个」：
+        // 左值必须是一个**可选值**（`%hi_opt_int` 一类），它的两个字段在这里拆开。
+        // 提前分流，免得下面那条 `is_float` 判定把它当成算术。
+        if matches!(op, BinOp::Coalesce) {
+            return self.emit_coalesce(left_code, left_ty, right_code, right_ty);
+        }
         let temp = self.temp();
         // 任一边是浮点就按浮点算（与 C 的隐式提升一致）。
         let is_float = left_ty == "double" || right_ty == "double";
@@ -1251,6 +1291,58 @@ impl<'a> Generator<'a> {
         }
     }
 
+    /// `a ?? b`：左值是可选的聚合，按「有没有命中」选左载荷还是右值。
+    ///
+    /// 可选值的表示是 `{ 标志, 载荷 }`（`%hi_opt_int` / `%hi_opt_str`），
+    /// 与 `cbackend_runtime.c` 的 `hi_opt_int` / `hi_opt_str` 逐字段一致。
+    ///
+    /// **为什么不能把左值当整数用**：`m.get("a")` 命中一个 `0` 与「没命中」
+    /// 在旧路径里都是 `0`，两者的区别只存在于那个标志位里（26-maps-null 守的就是这条）。
+    fn emit_coalesce(
+        &mut self,
+        left: String,
+        left_ty: &str,
+        right: String,
+        right_ty: &str,
+    ) -> Result<(String, String), String> {
+        let (flag_ty, payload_ty) = match left_ty {
+            "%hi_opt_int" => ("i32", "i64"),
+            "%hi_opt_str" => ("i32", "i8*"),
+            other => {
+                return Err(format!(
+                    "ir_to_llvm 的 ?? 只支持可选值（左值的类型是 {other}）"
+                ))
+            }
+        };
+        let slot = self.scratch(left_ty);
+        self.line(format!("store {left_ty} {left}, {left_ty}* {slot}"));
+        let has_pointer = self.temp();
+        self.line(format!(
+            "{has_pointer} = getelementptr {left_ty}, {left_ty}* {slot}, i32 0, i32 0"
+        ));
+        let has = self.temp();
+        self.line(format!(
+            "{has} = load {flag_ty}, {flag_ty}* {has_pointer}"
+        ));
+        let flag = self.temp();
+        self.line(format!("{flag} = icmp ne {flag_ty} {has}, 0"));
+        let payload_pointer = self.temp();
+        self.line(format!(
+            "{payload_pointer} = getelementptr {left_ty}, {left_ty}* {slot}, i32 0, i32 1"
+        ));
+        let payload = self.temp();
+        self.line(format!(
+            "{payload} = load {payload_ty}, {payload_ty}* {payload_pointer}"
+        ));
+        // 右值按载荷类型提升——两侧类型必须同为载荷类型，否则 `select` 不合法。
+        let right = self.promote(right, right_ty, payload_ty)?;
+        let out = self.temp();
+        self.line(format!(
+            "{out} = select i1 {flag}, {payload_ty} {payload}, {payload_ty} {right}"
+        ));
+        Ok((out, payload_ty.to_string()))
+    }
+
     /// 把值从 `from` 类型转换到 `to` 类型（只处理 int ↔ double）。
     ///
     /// LLVM 不做隐式类型提升——C 里 `1 + 1.5` 自动变 `2.5`，LLVM 里必须显式
@@ -1295,6 +1387,10 @@ impl<'a> Generator<'a> {
         // 构造器：记录 / 类的实例化。
         if let Callee::Construct(name) = callee {
             return self.emit_construct(name, args);
+        }
+        // 内建 / 标准库静态成员（`Math.abs` / `Log.warn` / `Cell(0)` 等）。
+        if let Callee::Builtin { owner, name } = callee {
+            return self.emit_builtin(owner, name, args);
         }
         let Callee::Function { name, .. } = callee else {
             return Err(format!("ir_to_llvm 尚未支持被调用者：{callee:?}"));
@@ -1345,6 +1441,31 @@ impl<'a> Generator<'a> {
                         self.declare("declare void @hi_print_int(i64)");
                         self.line(format!("call void @hi_print_int(i64 {widened})"));
                     }
+                    // 可选值（`m.get(k)` / `Integer.tryParse`）：缺失打印 `null`、
+                    // 命中打印载荷——与 C 后端的 `hi_print_opt_int` 同一套规则。
+                    // 走 `_fields` 变体：结构体按值传参会踩 Windows x64 的 ABI（0019）。
+                    "%hi_opt_int" => {
+                        let slot = self.scratch("%hi_opt_int");
+                        self.line(format!(
+                            "store %hi_opt_int {code}, %hi_opt_int* {slot}"
+                        ));
+                        let has_pointer = self.temp();
+                        self.line(format!(
+                            "{has_pointer} = getelementptr %hi_opt_int, %hi_opt_int* {slot}, i32 0, i32 0"
+                        ));
+                        let has = self.temp();
+                        self.line(format!("{has} = load i32, i32* {has_pointer}"));
+                        let payload_pointer = self.temp();
+                        self.line(format!(
+                            "{payload_pointer} = getelementptr %hi_opt_int, %hi_opt_int* {slot}, i32 0, i32 1"
+                        ));
+                        let payload = self.temp();
+                        self.line(format!("{payload} = load i64, i64* {payload_pointer}"));
+                        self.declare("declare void @hi_print_opt_int_fields(i32, i64)");
+                        self.line(format!(
+                            "call void @hi_print_opt_int_fields(i32 {has}, i64 {payload})"
+                        ));
+                    }
                     // 记录：C 后端为每个记录生成 hi_print_<Name>（形如
                     // `Point { x: 3, y: 4 }`）。LLVM 侧没有「结构体按值传参」这条
                     // ABI 便利（0019），所以把同样的字节序列就地展开。
@@ -1382,6 +1503,376 @@ impl<'a> Generator<'a> {
                     Ok((temp, returns))
                 }
             }
+        }
+    }
+
+    /// 内建 / 标准库静态成员 → 运行时调用。
+    ///
+    /// 分派键是 `(owner, name)`——与 C 后端 `emit_static_method` 的 65 项白名单
+    /// 是**同一张表的子集**，不是另起一套。不认识的名字一律报错（带上文档里的
+    /// 返回类型，方便照着补），**不兜底成某个默认类型**。
+    ///
+    /// 返回类型与 `builtin_declared_type` 交叉校验：先查共享事实源
+    /// （`stdlib_types::member_return_text`，即 `docs/stdlib` 的签名），
+    /// 查不到再退回本文件的手写表；两边都说不清就跳过校验。这样「文档说返回什么」
+    /// 与「本后端用哪种表示」有一处**可验证的交点**，而不是两份互不相干的表。
+    fn emit_builtin(
+        &mut self,
+        owner: &str,
+        name: &str,
+        args: &[crate::ir::Arg],
+    ) -> Result<(String, String), String> {
+        // `Log.<level>(msg, {字段: 值})` 的第二个实参是**结构化字段字面量**，
+        // 必须在通用实参求值之前拆开——先当 Map 值求值只会得到一份丢掉了键的映射。
+        if owner == "Log" && matches!(name, "debug" | "info" | "warn" | "error") {
+            return self.emit_log_write(name, args);
+        }
+        let mut rendered: Vec<(String, String)> = Vec::new();
+        for argument in args {
+            let (code, ty) = self.emit_value(&argument.value)?;
+            rendered.push((code, ty));
+        }
+        let produced = match (owner, name) {
+            // ---- Log ----
+            ("Log", "setLevel") => {
+                let (code, ty) = rendered
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "Log.setLevel 需要一个级别实参".to_string())?;
+                let code = self.promote(code, &ty, "i8*")?;
+                // 行号实参供「未知级别」的运行时错误使用。MIR 的 Origin 只有字节
+                // 偏移、生成器手里没有源码，所以传 0——错误文案因此少一个行号，
+                // 但不会让合法调用产出不同的输出。
+                self.declare("declare void @hi_log_set_level_at(i8*, i64)");
+                self.line(format!("call void @hi_log_set_level_at(i8* {code}, i64 0)"));
+                // 返回 None：与 print 同一种「语句位置调用」的占位值。
+                ("0".to_string(), "i32".to_string())
+            }
+            ("Log", "level") => {
+                self.declare("declare i8* @hi_log_level()");
+                let out = self.temp();
+                self.line(format!("{out} = call i8* @hi_log_level()"));
+                (out, "i8*".to_string())
+            }
+            ("Log", "enabled") => {
+                let (code, ty) = rendered
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "Log.enabled 需要一个级别实参".to_string())?;
+                let code = self.promote(code, &ty, "i8*")?;
+                self.declare("declare i32 @hi_log_enabled(i8*)");
+                let out = self.temp();
+                self.line(format!("{out} = call i32 @hi_log_enabled(i8* {code})"));
+                (out, "i32".to_string())
+            }
+            // ---- 共享单元 ----
+            ("Cell", "new") => {
+                let (code, ty) = rendered
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "Cell 构造需要一个初值".to_string())?;
+                let code = self.promote(code, &ty, "i64")?;
+                self.declare("declare %hi_cell* @hi_cell_new(i64)");
+                let out = self.temp();
+                self.line(format!("{out} = call %hi_cell* @hi_cell_new(i64 {code})"));
+                (out, "%hi_cell*".to_string())
+            }
+            // ---- Math（只做标量形态；返回 Result 的几项要等 Result 布局落地）----
+            ("Math", "abs") => {
+                let (code, ty) = rendered
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "Math.abs 需要一个实参".to_string())?;
+                if ty == "double" {
+                    self.declare("declare double @hi_math_abs_float(double)");
+                    let out = self.temp();
+                    self.line(format!("{out} = call double @hi_math_abs_float(double {code})"));
+                    (out, "double".to_string())
+                } else {
+                    let code = self.promote(code, &ty, "i64")?;
+                    self.declare("declare i64 @hi_math_abs_int(i64)");
+                    let out = self.temp();
+                    self.line(format!("{out} = call i64 @hi_math_abs_int(i64 {code})"));
+                    (out, "i64".to_string())
+                }
+            }
+            ("Math", "sign") => {
+                let (code, ty) = rendered
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "Math.sign 需要一个实参".to_string())?;
+                if ty == "double" {
+                    self.declare("declare i64 @hi_math_sign_float(double)");
+                    let out = self.temp();
+                    self.line(format!("{out} = call i64 @hi_math_sign_float(double {code})"));
+                    (out, "i64".to_string())
+                } else {
+                    let code = self.promote(code, &ty, "i64")?;
+                    self.declare("declare i64 @hi_math_sign_int(i64)");
+                    let out = self.temp();
+                    self.line(format!("{out} = call i64 @hi_math_sign_int(i64 {code})"));
+                    (out, "i64".to_string())
+                }
+            }
+            // round / floor / ceil / trunc：整数实参**不调运行时**（C 侧同样落成
+            // 恒等强转），浮点才走 hi_math_*_float。
+            ("Math", method @ ("round" | "floor" | "ceil" | "trunc")) => {
+                let (code, ty) = rendered
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| format!("Math.{method} 需要一个实参"))?;
+                if ty == "i64" {
+                    (code, "i64".to_string())
+                } else {
+                    let code = self.promote(code, &ty, "double")?;
+                    let function = format!("hi_math_{method}_float");
+                    self.declare(&format!("declare i64 @{function}(double)"));
+                    let out = self.temp();
+                    self.line(format!("{out} = call i64 @{function}(double {code})"));
+                    (out, "i64".to_string())
+                }
+            }
+            // max / min 落成 select。两侧都只求值一次——比 C 后端的三元表达式
+            // （两个实参各出现两次）更严格，输出相同。
+            ("Math", method @ ("max" | "min")) => {
+                if rendered.len() != 2 {
+                    return Err(format!("Math.{method} 需要恰好两个实参"));
+                }
+                let (left, left_ty) = rendered[0].clone();
+                let (right, right_ty) = rendered[1].clone();
+                let ty = if left_ty == "double" || right_ty == "double" {
+                    "double"
+                } else {
+                    "i64"
+                };
+                let left = self.promote(left, &left_ty, ty)?;
+                let right = self.promote(right, &right_ty, ty)?;
+                let flag = self.temp();
+                if ty == "double" {
+                    let predicate = if method == "max" { "ogt" } else { "olt" };
+                    self.line(format!("{flag} = fcmp {predicate} double {left}, {right}"));
+                } else {
+                    let predicate = if method == "max" { "sgt" } else { "slt" };
+                    self.line(format!("{flag} = icmp {predicate} i64 {left}, {right}"));
+                }
+                let out = self.temp();
+                self.line(format!("{out} = select i1 {flag}, {ty} {left}, {ty} {right}"));
+                (out, ty.to_string())
+            }
+            ("Math", "gcd") => {
+                let (a, a_ty) = rendered
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "Math.gcd 需要两个实参".to_string())?;
+                let (b, b_ty) = rendered
+                    .get(1)
+                    .cloned()
+                    .ok_or_else(|| "Math.gcd 需要两个实参".to_string())?;
+                let a = self.promote(a, &a_ty, "i64")?;
+                let b = self.promote(b, &b_ty, "i64")?;
+                self.declare("declare i64 @hi_math_gcd(i64, i64)");
+                let out = self.temp();
+                self.line(format!("{out} = call i64 @hi_math_gcd(i64 {a}, i64 {b})"));
+                (out, "i64".to_string())
+            }
+            // ---- Integer ----
+            ("Integer", "tryParse") => {
+                let (code, ty) = rendered
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "Integer.tryParse 需要一个实参".to_string())?;
+                let code = self.promote(code, &ty, "i8*")?;
+                self.declare("declare %hi_opt_int @hi_parse_int_opt(i8*)");
+                let out = self.temp();
+                self.line(format!("{out} = call %hi_opt_int @hi_parse_int_opt(i8* {code})"));
+                (out, "%hi_opt_int".to_string())
+            }
+            // ---- Process ----
+            ("Process", "platform") => {
+                self.declare("declare i8* @hi_platform()");
+                let out = self.temp();
+                self.line(format!("{out} = call i8* @hi_platform()"));
+                (out, "i8*".to_string())
+            }
+            ("Process", "architecture") => {
+                // 编译期常量：C 后端直接把 std::env::consts::ARCH 写进产物。
+                let code = self.text_constant(std::env::consts::ARCH);
+                (code, "i8*".to_string())
+            }
+            // ---- Fs（标量形态；返回 Result 的几项要等 Result 布局落地）----
+            ("Fs", method @ ("exists" | "isFile" | "isDirectory")) => {
+                let (code, ty) = rendered
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| format!("Fs.{method} 需要一个路径实参"))?;
+                let code = self.promote(code, &ty, "i8*")?;
+                let function = match method {
+                    "exists" => "hi_fs_exists",
+                    "isFile" => "hi_fs_is_file",
+                    _ => "hi_fs_is_directory",
+                };
+                self.declare(&format!("declare i32 @{function}(i8*)"));
+                let out = self.temp();
+                self.line(format!("{out} = call i32 @{function}(i8* {code})"));
+                (out, "i32".to_string())
+            }
+            ("Fs", method @ ("basename" | "dirname" | "extension")) => {
+                let (code, ty) = rendered
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| format!("Fs.{method} 需要一个路径实参"))?;
+                let code = self.promote(code, &ty, "i8*")?;
+                let function = format!("hi_fs_{method}");
+                self.declare(&format!("declare i8* @{function}(i8*)"));
+                let out = self.temp();
+                self.line(format!("{out} = call i8* @{function}(i8* {code})"));
+                (out, "i8*".to_string())
+            }
+            ("Fs", "join") => {
+                let (base, base_ty) = rendered
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "Fs.join 需要两个路径实参".to_string())?;
+                let (name, name_ty) = rendered
+                    .get(1)
+                    .cloned()
+                    .ok_or_else(|| "Fs.join 需要两个路径实参".to_string())?;
+                let base = self.promote(base, &base_ty, "i8*")?;
+                let name = self.promote(name, &name_ty, "i8*")?;
+                self.declare("declare i8* @hi_fs_join(i8*, i8*)");
+                let out = self.temp();
+                self.line(format!("{out} = call i8* @hi_fs_join(i8* {base}, i8* {name})"));
+                (out, "i8*".to_string())
+            }
+            ("Fs", "currentDirectory") => {
+                self.declare("declare i8* @hi_fs_current_directory()");
+                let out = self.temp();
+                self.line(format!("{out} = call i8* @hi_fs_current_directory()"));
+                (out, "i8*".to_string())
+            }
+            (other_owner, other_name) => {
+                // 说得出文档里的返回类型就一并报出来——补的时候不用再翻文档。
+                let documented = crate::stdlib_types::member_return_text(other_owner, other_name)
+                    .map(|text| format!("（共享事实源说它返回 {text}）"))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "ir_to_llvm 尚未支持内建 {other_owner}.{other_name}{documented}"
+                ));
+            }
+        };
+        // 「文档说返回什么」与「本后端用哪种表示」的交叉校验：
+        // 两者都能给出、又不一致时**报错**，不让两份表悄悄漂开。
+        if let Some(declared) = self.builtin_declared_type(owner, name) {
+            if declared != "void" && declared != produced.1 {
+                return Err(format!(
+                    "ir_to_llvm 的内建 {owner}.{name} 表示与共享事实源不一致：声明是 {declared}，实际生成 {}",
+                    produced.1
+                ));
+            }
+        }
+        Ok(produced)
+    }
+
+    /// `Log.<level>(msg, {字段: 值})` → `hi_log_write`。
+    ///
+    /// 字段是**生成期的键值对**（键必须是字符串字面量），所以这里不能用 Map 的
+    /// 值槽表示：`hi_log_write` 要的是两个平行的 `i8*` 数组。数组落入口块
+    /// （`scratch`），不在循环体里每轮分配。
+    fn emit_log_write(
+        &mut self,
+        level: &str,
+        args: &[crate::ir::Arg],
+    ) -> Result<(String, String), String> {
+        let message = match args.first() {
+            Some(argument) => {
+                let (code, ty) = self.emit_value(&argument.value)?;
+                self.promote(code, &ty, "i8*")?
+            }
+            None => self.text_constant(""),
+        };
+        let entries = match args.get(1) {
+            None => Vec::new(),
+            Some(argument) => match &argument.value {
+                Value::Map { entries, .. } => entries.clone(),
+                other => {
+                    return Err(format!(
+                        "Log.{level} 的第二个实参必须是映射字面量，实际是 {other:?}"
+                    ))
+                }
+            },
+        };
+        let level_name = self.text_constant(level);
+        self.declare("declare i32 @hi_log_write(i8*, i8*, i64, i8**, i8**)");
+        let (count, keys, values) = if entries.is_empty() {
+            ("0".to_string(), "null".to_string(), "null".to_string())
+        } else {
+            let length = entries.len();
+            let array_ty = format!("[{length} x i8*]");
+            let key_array = self.scratch(&array_ty);
+            let value_array = self.scratch(&array_ty);
+            for (index, (key, value)) in entries.iter().enumerate() {
+                let text = match key {
+                    Value::Literal(Literal::Text(text)) => text.clone(),
+                    other => {
+                        return Err(format!(
+                            "Log 字段的键必须是字符串字面量，实际是 {other:?}"
+                        ))
+                    }
+                };
+                let key_code = self.text_constant(&text);
+                let (value_code, value_ty) = self.emit_value(value)?;
+                let value_code = self.promote(value_code, &value_ty, "i8*")?;
+                let key_slot = self.temp();
+                self.line(format!(
+                    "{key_slot} = getelementptr {array_ty}, {array_ty}* {key_array}, i64 0, i64 {index}"
+                ));
+                self.line(format!("store i8* {key_code}, i8** {key_slot}"));
+                let value_slot = self.temp();
+                self.line(format!(
+                    "{value_slot} = getelementptr {array_ty}, {array_ty}* {value_array}, i64 0, i64 {index}"
+                ));
+                self.line(format!("store i8* {value_code}, i8** {value_slot}"));
+            }
+            let key_pointer = self.temp();
+            self.line(format!(
+                "{key_pointer} = getelementptr inbounds {array_ty}, {array_ty}* {key_array}, i64 0, i64 0"
+            ));
+            let value_pointer = self.temp();
+            self.line(format!(
+                "{value_pointer} = getelementptr inbounds {array_ty}, {array_ty}* {value_array}, i64 0, i64 0"
+            ));
+            (length.to_string(), key_pointer, value_pointer)
+        };
+        let out = self.temp();
+        self.line(format!(
+            "{out} = call i32 @hi_log_write(i8* {level_name}, i8* {message}, i64 {count}, i8** {keys}, i8** {values})"
+        ));
+        // 文档写 `Log.debug(...) -> Integer`，运行时返回的是 C 的 int（4 字节）。
+        // 不能把它直接当 i64 用：高 32 位是垃圾。显式 widen 一次。
+        let widened = self.promote(out, "i32", "i64")?;
+        Ok((widened, "i64".to_string()))
+    }
+
+    /// 内建成员的返回类型（LLVM 表示），**共享事实源优先**。
+    ///
+    /// 顺序（0034 D8「共享输入，不共享表示」）：
+    /// 1. `stdlib_types::member_return_text`——`docs/stdlib` 的签名原文；
+    /// 2. 本文件的手写表（只列共享事实源表达不了的：`Log.level` 是自引用类型名、
+    ///    `Cell` 根本不在文档里）；
+    /// 3. None：说不清（`Math.abs` 的 `T` 由实参决定）——调用方跳过校验。
+    fn builtin_declared_type(&self, owner: &str, name: &str) -> Option<String> {
+        if let Some(text) = crate::stdlib_types::member_return_text(owner, name) {
+            if let Some(mapped) = builtin_return_text_to_llvm(text) {
+                return Some(mapped);
+            }
+        }
+        match (owner, name) {
+            // 文档用的是自引用的级别类型名，后端表示就是它的名字
+            // （运行时 `hi_log_level()` 返回 `const char*`）。
+            ("Log", "level") => Some("i8*".to_string()),
+            // Cell 没有静态成员表（`Cell(v)` 是自由函数构造），手写这一条。
+            ("Cell", "new") => Some("%hi_cell*".to_string()),
+            _ => None,
         }
     }
 
@@ -1470,6 +1961,153 @@ impl<'a> Generator<'a> {
                     aggregate.to_string(),
                 ))
             }
+        }
+    }
+
+    /// 映射字面量 → `%hi_map`（`{ 长度, 键数组, 值槽数组 }`）。
+    ///
+    /// 与 C 后端同一份布局（`cbackend_runtime.c` 的 `hi_map`）：键是 `i8*` 数组、
+    /// 值是 `%hi_val` 数组（四个字段：标签 / 整数 / 浮点 / 指针）。
+    ///
+    /// **键放模块级全局、值槽放堆**——这不是随意分工：
+    /// 键数组是只读的静态存储，而值槽可能被写入（`m.set`）也可能出现在循环里，
+    /// 静态值槽会被上一轮的值覆盖（旧 LLVM 后端的列表字面量就栽在这上面）。
+    fn emit_map(&mut self, entries: &[(Value, Value)]) -> Result<(String, String), String> {
+        let mut texts: Vec<String> = Vec::new();
+        let mut elements: Vec<String> = Vec::new();
+        for (key, _) in entries {
+            let text = match key {
+                Value::Literal(Literal::Text(text)) => text.clone(),
+                other => return Err(format!("ir_to_llvm 尚未支持该 Map 键形态：{other:?}")),
+            };
+            let constant = self.string_constant(&text);
+            let length = text.len() + 1;
+            // 字符串常量是 `[len x i8]`，而键数组要的是 `i8*`：
+            // 用常量表达式 `getelementptr` 到首字节，类型才是对的。
+            elements.push(format!(
+                "i8* getelementptr inbounds ([{length} x i8], [{length} x i8]* {constant}, i64 0, i64 0)"
+            ));
+            texts.push(text);
+        }
+        let count = entries.len();
+        let keys_global = match self.map_keys.iter().find(|(existing, _)| *existing == texts) {
+            Some((_, name)) => name.clone(),
+            None => {
+                let name = format!("@.mkey.{}", self.map_keys.len());
+                self.globals.push(format!(
+                    "{name} = private global [{count} x i8*] [{}]",
+                    elements.join(", ")
+                ));
+                self.map_keys.push((texts, name.clone()));
+                name
+            }
+        };
+        let keys = self.temp();
+        self.line(format!(
+            "{keys} = getelementptr inbounds [{count} x i8*], [{count} x i8*]* {keys_global}, i64 0, i64 0"
+        ));
+
+        self.declare("declare %hi_val* @hi_vals(i64)");
+        let pool = self.temp();
+        self.line(format!("{pool} = call %hi_val* @hi_vals(i64 {count})"));
+        for (index, (_, value)) in entries.iter().enumerate() {
+            let (code, ty) = self.emit_value(value)?;
+            let boxed = self.box_value(code, &ty)?;
+            let slot = self.temp();
+            self.line(format!(
+                "{slot} = getelementptr %hi_val, %hi_val* {pool}, i64 {index}"
+            ));
+            self.line(format!("store %hi_val {boxed}, %hi_val* {slot}"));
+        }
+
+        let count_text = count.to_string();
+        let aggregate = self.build_sequence(
+            "%hi_map",
+            &[
+                ("i64", &count_text),
+                ("i8**", &keys),
+                ("%hi_val*", &pool),
+            ],
+        );
+        Ok((aggregate, "%hi_map".to_string()))
+    }
+
+    /// 把一个值装进 `%hi_val`（标签 + 三个槽），与 `llvm.rs` 的 `box_value` 同一口径。
+    ///
+    /// 标签值来自 `cbackend_runtime.c` 的 `HI_VAL_*`：1=Integer、2=Number、
+    /// 3=Boolean、4=Text。**这个编号是运行时的契约**，改了值槽就解不动。
+    fn box_value(&mut self, code: String, ty: &str) -> Result<String, String> {
+        let (kind, int_slot, float_slot, pointer_slot) = match ty {
+            "i64" => ("1", code, "0.0".to_string(), "null".to_string()),
+            "double" => ("2", "0".to_string(), code, "null".to_string()),
+            // Boolean 在语言层是 i32，值槽里按整数存（C 侧同样 sext 到 hi_int）。
+            "i32" => {
+                let widened = self.promote(code, "i32", "i64")?;
+                ("3", widened, "0.0".to_string(), "null".to_string())
+            }
+            "i8*" => ("4", "0".to_string(), "0.0".to_string(), code),
+            other => {
+                return Err(format!("ir_to_llvm 尚未支持该 Map 值类型：{other}"));
+            }
+        };
+        Ok(self.build_sequence(
+            "%hi_val",
+            &[
+                ("i64", kind),
+                ("i64", &int_slot),
+                ("double", &float_slot),
+                ("i8*", &pointer_slot),
+            ],
+        ))
+    }
+
+    /// `%hi_map` 拆字段：返回 (长度, 键数组, 值槽数组)。
+    fn map_parts(&mut self, value: &str) -> Result<(String, String, String), String> {
+        let slot = self.scratch("%hi_map");
+        self.line(format!("store %hi_map {value}, %hi_map* {slot}"));
+        let length_pointer = self.temp();
+        self.line(format!(
+            "{length_pointer} = getelementptr %hi_map, %hi_map* {slot}, i32 0, i32 0"
+        ));
+        let length = self.temp();
+        self.line(format!("{length} = load i64, i64* {length_pointer}"));
+        let keys_pointer = self.temp();
+        self.line(format!(
+            "{keys_pointer} = getelementptr %hi_map, %hi_map* {slot}, i32 0, i32 1"
+        ));
+        let keys = self.temp();
+        self.line(format!("{keys} = load i8**, i8*** {keys_pointer}"));
+        let values_pointer = self.temp();
+        self.line(format!(
+            "{values_pointer} = getelementptr %hi_map, %hi_map* {slot}, i32 0, i32 2"
+        ));
+        let values = self.temp();
+        self.line(format!(
+            "{values} = load %hi_val*, %hi_val** {values_pointer}"
+        ));
+        Ok((length, keys, values))
+    }
+
+    /// 接收者若是一个槽，取它登记的 `Ty::Map`（K / V 只在这里有）。
+    ///
+    /// Map 的 LLVM 表示里没有 K / V（`%hi_map` 是定型的聚合），所以「这个 Map 的
+    /// 值是什么类型」只能回到 MIR 的 `slot_types` 去查。查不到就报错——
+    /// 猜一个 `Integer` 出来会让 `m.get(k) ?? d` 在值为文本时静默算错。
+    fn map_slot_type(&self, receiver: &Value) -> Result<(Ty, Ty), String> {
+        let slot = match receiver {
+            Value::Load(Place::Slot(slot)) => *slot,
+            other => {
+                return Err(format!(
+                    "ir_to_llvm 无法确定该 Map 的键 / 值类型（接收者不是槽读取：{other:?}）"
+                ))
+            }
+        };
+        match self.mir.slot_type(slot) {
+            Some(Ty::Map(key, value)) => Ok(((**key).clone(), (**value).clone())),
+            other => Err(format!(
+                "ir_to_llvm 查不到槽 {} 的 Map 元素类型（slot_types 是 {other:?}）",
+                slot.0
+            )),
         }
     }
 
@@ -1839,9 +2477,29 @@ impl<'a> Generator<'a> {
             }
             Place::Field(base, name) => {
                 let (base_pointer, base_ty) = self.emit_place_address(base)?;
-                // 容器的 .length：两种列表的布局都是 `{ i64 长度, 元素指针 }`，
+                // 共享单元（`%hi_cell*`）：C 里 `i.value` 落成 `(*i).value`，
+                // 这里先把槽里的指针 load 出来，再 GEP 到它唯一的那一槽。
+                if base_ty == "%hi_cell*" {
+                    if name != "value" {
+                        return Err(format!(
+                            "ir_to_llvm 的共享单元没有字段 {name}（只有 value）"
+                        ));
+                    }
+                    let cell = self.temp();
+                    self.line(format!(
+                        "{cell} = load %hi_cell*, %hi_cell** {base_pointer}"
+                    ));
+                    let pointer = self.temp();
+                    self.line(format!(
+                        "{pointer} = getelementptr %hi_cell, %hi_cell* {cell}, i32 0, i32 0"
+                    ));
+                    return Ok((pointer, "i64".to_string()));
+                }
+                // 容器的 .length：列表与映射的布局都是 `{ i64 长度, ... }`，
                 // 长度恒在第 0 槽。
-                if name == "length" && matches!(base_ty.as_str(), "%hi_ilist" | "%hi_slist") {
+                if name == "length"
+                    && matches!(base_ty.as_str(), "%hi_ilist" | "%hi_slist" | "%hi_map")
+                {
                     let pointer = self.temp();
                     self.line(format!(
                         "{pointer} = getelementptr {base_ty}, {base_ty}* {base_pointer}, i32 0, i32 0"
@@ -2048,6 +2706,118 @@ impl<'a> Generator<'a> {
                 ));
                 Ok((out, "i8*".to_string()))
             }
+            // ---- 映射 ----
+            //
+            // `keys()` 只对 `Map<String, V>` 有现成表示（结果复用 `%hi_slist`，
+            // 与 C 侧的 `hi_map_keys` 返回 `const char**` 同一条路）。
+            // 键不是文本时明确报错——换一种键类型要另一份列表表示，不能拿 `%hi_slist` 顶。
+            ("%hi_map", "keys") => {
+                let (key_ty, _) = self.map_slot_type(receiver)?;
+                if !matches!(key_ty, Ty::Text) {
+                    return Err(format!(
+                        "ir_to_llvm 的 keys() 只支持 Map<Text, V>（键类型是 {key_ty:?}）"
+                    ));
+                }
+                let (length, keys, _) = self.map_parts(&receiver_code)?;
+                self.declare("declare i8** @hi_map_keys_ptr(i64, i8**)");
+                let copied = self.temp();
+                self.line(format!(
+                    "{copied} = call i8** @hi_map_keys_ptr(i64 {length}, i8** {keys})"
+                ));
+                Ok((
+                    self.build_sequence(
+                        "%hi_slist",
+                        &[("i64", &length), ("i8**", &copied)],
+                    ),
+                    "%hi_slist".to_string(),
+                ))
+            }
+            // `get(k)` 的语义是「命中与否」而不是「值」：返回 `%hi_opt_int`
+            // （`{ 命中标志, 值 }`）。只解整数载荷——`Map<Text, Text>` 需要
+            // `%hi_opt_str` 的另一条解箱路径，用到时再补，**不猜**。
+            ("%hi_map", "get") => {
+                let (_, value_ty) = self.map_slot_type(receiver)?;
+                if !matches!(value_ty, Ty::Int) {
+                    return Err(format!(
+                        "ir_to_llvm 的 get() 只支持值类型 Map<?, Integer>（值类型是 {value_ty:?}）"
+                    ));
+                }
+                let key = self.method_arg(args, 0, "Map.get 缺少键")?;
+                let (length, keys, values) = self.map_parts(&receiver_code)?;
+                // 出参槽要先清零：运行时在「没命中」时写的是 `hi_val_none()`，
+                // 但清零能让「运行时某个分支没写满」也留下确定值。
+                let slot = self.scratch("%hi_val");
+                self.line(format!(
+                    "store %hi_val zeroinitializer, %hi_val* {slot}"
+                ));
+                self.declare("declare i64 @hi_map_try_get_ptr(i64, i8**, %hi_val*, i8*, %hi_val*)");
+                let found = self.temp();
+                self.line(format!(
+                    "{found} = call i64 @hi_map_try_get_ptr(i64 {length}, i8** {keys}, %hi_val* {values}, i8* {key}, %hi_val* {slot})"
+                ));
+                let has = self.temp();
+                self.line(format!("{has} = trunc i64 {found} to i32"));
+                // 载荷在 `%hi_val` 的第 1 槽（整数槽），与 box_value 的标签 1 对应。
+                let payload_pointer = self.temp();
+                self.line(format!(
+                    "{payload_pointer} = getelementptr %hi_val, %hi_val* {slot}, i32 0, i32 1"
+                ));
+                let payload = self.temp();
+                self.line(format!(
+                    "{payload} = load i64, i64* {payload_pointer}"
+                ));
+                Ok((
+                    self.build_sequence(
+                        "%hi_opt_int",
+                        &[("i32", &has), ("i64", &payload)],
+                    ),
+                    "%hi_opt_int".to_string(),
+                ))
+            }
+            // ---- 共享单元（0030）----
+            //
+            // `advance(.after)` / `advance(.before)`：模式名是**选项名**（不求值），
+            // 步长缺省 1。`jump(v)` 直接设定并返回 v。
+            ("%hi_cell*", "advance") => {
+                let mode = self.method_option(args, 0, "Cell.advance")?;
+                let step = match args.get(1) {
+                    Some(argument) => {
+                        let (code, ty) = self.emit_value(&argument.value)?;
+                        self.promote(code, &ty, "i64")?
+                    }
+                    None => "1".to_string(),
+                };
+                let function = match mode.as_str() {
+                    "after" => "hi_cell_after",
+                    "before" => "hi_cell_before",
+                    other => {
+                        return Err(format!(
+                            "ir_to_llvm 的 Cell.advance 只认 .after / .before（实际是 .{other}）"
+                        ))
+                    }
+                };
+                self.declare(&format!("declare i64 @{function}(%hi_cell*, i64)"));
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i64 @{function}(%hi_cell* {receiver_code}, i64 {step})"
+                ));
+                Ok((out, "i64".to_string()))
+            }
+            ("%hi_cell*", "jump") => {
+                let value = match args.first() {
+                    Some(argument) => {
+                        let (code, ty) = self.emit_value(&argument.value)?;
+                        self.promote(code, &ty, "i64")?
+                    }
+                    None => "0".to_string(),
+                };
+                self.declare("declare i64 @hi_cell_jump(%hi_cell*, i64)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i64 @hi_cell_jump(%hi_cell* {receiver_code}, i64 {value})"
+                ));
+                Ok((out, "i64".to_string()))
+            }
             // 用户类型上的方法：类方法 / 记录 extend / 接口默认方法。
             //
             // 分派键是 (self 的 LLVM 类型, 方法名)——与 plan_methods 算出的表
@@ -2241,6 +3011,14 @@ impl<'a> Generator<'a> {
         // 按需登记会在某个分支漏掉一处，报出来的是 `unknown type name`。
         out.push_str("%hi_ilist = type { i64, i64* }\n");
         out.push_str("%hi_slist = type { i64, i8** }\n");
+        // Map / 值槽 / 可选值 / 共享单元：逐字段对齐 `cbackend_runtime.c`
+        // （`hi_map` / `hi_val` / `hi_opt_int` / `hi_cell`）。
+        // 运行时是同一份 C 文件，表示必须也是同一份——按值传结构体会踩 Windows x64
+        // 的 ABI（0019），所以与运行时的交互一律走指针 + 显式字段。
+        out.push_str("%hi_val = type { i64, i64, double, i8* }\n");
+        out.push_str("%hi_map = type { i64, i8**, %hi_val* }\n");
+        out.push_str("%hi_opt_int = type { i32, i64 }\n");
+        out.push_str("%hi_cell = type { i64 }\n");
         // 记录 / 类的结构体：字段顺序就是构造实参与字段访问的序号依据，
         // 必须与 C 后端的 typedef 逐字段一致（否则同一个 .henosis 两个后端
         // 会读出不同的值）。接口不发结构体——它没有实例。
@@ -2277,6 +3055,52 @@ impl<'a> Generator<'a> {
     }
 }
 
+/// `docs/stdlib` 的返回类型原文 → 本后端的 LLVM 表示。
+///
+/// 只做「文档这么写的类型，在 LLVM 里长什么样」这一层翻译——与 `llvm.rs` 的
+/// `return_text_to_llvm_ty` 同一条判据（0034 D8：共享输入，不共享表示）。
+///
+/// 返回 `None` 表示**本后端还没有唯一表示**，三种情况都走这一条：
+///
+/// 1. 泛型占位（`T` / `U`）——具体类型由实参决定，签名里看不出来；
+/// 2. `Result<…>`——本生成器还没有 `%hi_result` 一族聚合，用到了才建；
+/// 3. 后端表示尚不存在（`Json` / `DateTime` / `Duration` / `Path`）。
+///
+/// **这三条都必须返回 `None` 而不是某个默认类型**：返回 `i64` 等于宣称「它是整数」，
+/// 于是交叉校验会拿一个凭空的断言去核对真实产物。
+fn builtin_return_text_to_llvm(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if crate::stdlib_types::result_payloads(trimmed).is_some() {
+        return None;
+    }
+    if let Some(inner) = trimmed.strip_suffix('?') {
+        return match inner.trim() {
+            "Integer" | "int" => Some("%hi_opt_int".to_string()),
+            "String" => Some("%hi_opt_str".to_string()),
+            _ => None,
+        };
+    }
+    if trimmed.starts_with("Map<") {
+        return Some("%hi_map".to_string());
+    }
+    if let Some(inner) = trimmed.strip_prefix("List<").and_then(|rest| rest.strip_suffix('>')) {
+        return Some(if inner.trim() == "String" {
+            "%hi_slist".to_string()
+        } else {
+            "%hi_ilist".to_string()
+        });
+    }
+    let mapped = match trimmed {
+        "Integer" | "int" => "i64",
+        "Number" => "double",
+        "String" => "i8*",
+        "Boolean" => "i32",
+        "None" => "void",
+        _ => return None,
+    };
+    Some(mapped.to_string())
+}
+
 /// 抽象类型 → LLVM 类型。
 ///
 /// 这是 D4 的落地点：`Ty` 里没有具体表示，**这里**做一次映射。
@@ -2294,6 +3118,10 @@ fn ir_type_of(ty: &Ty) -> String {
             Ty::Text => "%hi_slist".to_string(),
             _ => "%hi_ilist".to_string(),
         },
+        // 映射与列表同层：`Map` 在 LLVM 里是 `%hi_map`（`{ 长度, 键数组, 值槽 }`）。
+        // 元素类型不进表示（与 C 侧 `hi_map` 一致：键恒为 `const char*`，值恒为 `hi_val`），
+        // 所以这里不需要看 K / V。
+        Ty::Map(..) => "%hi_map".to_string(),
         _ => "i64".to_string(),
     }
 }
@@ -2430,11 +3258,53 @@ mod tests {
     /// 说不清就报错，不许静默降级。
     #[test]
     fn unsupported_construct_is_rejected_loudly() {
-        // 用真正还没支持的构造：映射字面量（列表字面量这一刀已经支持了，
-        // 原来用它当反例，于是这条测试在列表落地那天失败——换个还没做的，
-        // **不要**把断言改松，它的价值全在「真的报错」）。
-        let mir = crate::lower::lower_source("let m = { \"a\": 1 }").expect("下降失败");
+        // 用真正还没支持的构造：`comptime`（需要静态缓存槽 + 首次求值）。
+        // 这条测试换过两次反例——先是列表字面量、再是映射字面量，两次都是
+        // 「那个构造落地那天测试变红」。规则不变：换一个**还没做**的，
+        // **不要**把断言改松，它的价值全在「真的报错」。
+        let mir = crate::lower::lower_source("let n = comptime { 3 * 4 }").expect("下降失败");
         let error = compile(&mir).expect_err("应当报错");
         assert!(error.contains("ir_to_llvm"), "{error}");
+    }
+
+    /// 映射字面量要用**运行时那份布局**：键是模块级 `i8*` 数组、值槽走 `hi_vals`。
+    #[test]
+    fn map_literal_uses_the_shared_runtime_layout() {
+        let ir = compile_src("let m = { \"a\": 1, \"b\": 2 }\nprint(m.length)");
+        assert!(ir.contains("%hi_map = type { i64, i8**, %hi_val* }"), "{ir}");
+        assert!(ir.contains("@.mkey.0 = private global [2 x i8*]"), "{ir}");
+        assert!(ir.contains("@hi_vals"), "{ir}");
+    }
+
+    /// `m.get(k)` 的返回值是**可选值**，不是载荷本身——`??` 靠那个标志位选择。
+    #[test]
+    fn map_get_returns_an_optional_value() {
+        let ir = compile_src("let m = { \"a\": 0 }\nprint(m.get(\"a\") ?? 99)");
+        assert!(ir.contains("@hi_map_try_get_ptr"), "{ir}");
+        assert!(ir.contains("%hi_opt_int"), "{ir}");
+        assert!(ir.contains("select i1"), "{ir}");
+    }
+
+    /// 内建成员走运行时符号，且返回类型与共享事实源交叉校验。
+    #[test]
+    fn builtins_map_onto_runtime_symbols() {
+        let ir = compile_src("Log.setLevel(\"warn\")\nLog.warn(\"x\", { \"k\": \"v\" })\nprint(Log.level())");
+        assert!(ir.contains("@hi_log_set_level_at"), "{ir}");
+        assert!(ir.contains("@hi_log_write"), "{ir}");
+        assert!(ir.contains("@hi_log_level"), "{ir}");
+        // `Cell(0)` 是自由函数构造，不是类型构造。
+        let cell = compile_src("let c = Cell(0)\nprint(c.value)");
+        assert!(cell.contains("@hi_cell_new"), "{cell}");
+    }
+
+    /// 不认识的内建必须报错，并且要把文档里的返回类型一并报出来。
+    #[test]
+    fn unknown_builtin_is_rejected_loudly() {
+        // `Math.pow` 返回 Number（标量），但这一刀还没接——用它当反例是因为
+        // 它**在文档里**，报错文案能带上「共享事实源说它返回 Number」。
+        let mir = crate::lower::lower_source("print(Math.pow(2, 3))").expect("下降失败");
+        let error = compile(&mir).expect_err("应当报错");
+        assert!(error.contains("ir_to_llvm"), "{error}");
+        assert!(error.contains("Math.pow"), "{error}");
     }
 }

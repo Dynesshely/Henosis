@@ -34,11 +34,15 @@ const COVERED: &[&str] = &[
     "10-classes.henosis",
     "12-interfaces.henosis",
     "13-tests.henosis",
+    "14-maps.henosis",
+    "20-log.henosis",
     "22-property.henosis",
     "23-fill.henosis",
     "24-alias.henosis",
     "25-slist.henosis",
+    "26-maps-null.henosis",
     "28-macros.henosis",
+    "29-cells.henosis",
     "30-overloads.henosis",
 ];
 
