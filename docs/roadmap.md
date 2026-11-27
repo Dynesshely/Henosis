@@ -85,7 +85,7 @@
 |---|---|---|
 | P1 | `AST → MIR`（`src/lower.rs`） | ✅ `examples/runnable` **30 / 30** 可下降；`tests/lower_coverage.rs` 守护 |
 | P2 | `MIR → C`（`src/ir_to_c.rs`），与旧直译**并存** | ✅ 旧路径能编译的示例**全部**能生成，产物规范化后逐字节相同；`tests/ir_path_parity.rs` 守护 |
-| P3 | `MIR → LLVM`（`src/ir_to_llvm.rs`） | 🟡 **8 / 30** 用例的产物与 C 后端运行输出逐字节相同 |
+| P3 | `MIR → LLVM`（`src/ir_to_llvm.rs`） | 🟡 **12 / 30** 用例的产物与 C 后端运行输出逐字节相同 |
 | P4 | 旧直译路径退役 | 未开始 |
 
 P2 的判据是「两条路径的 `.c` 规范化后逐字节相同」，规范化只允许抹平三类与语义无关的差异
@@ -177,7 +177,22 @@ P2 期间在下降阶段补上的真实缺口（都不是「生成器写法问�
 
 已支持的构造：入口（含纯模块的空 `main`）、四种字面量、`print` 多类型、
 `Decl` / `Assign` / 复合赋值、用户函数定义与调用、`if` / `else`、`while`、
-`for`（区间）、二元运算与比较、类型提升、`Value::Sequence`、模块级槽。
+`for`（区间）、二元运算与比较、类型提升、`Value::Sequence`、模块级槽、
+`Callee::Method`（11 个方法）、列表字面量与下标读写、`.length`。
+
+### 旧 LLVM 后端的两条真实缺陷（P3 期间发现）
+
+这两条与 `ir_to_llvm` 无关，是 `llvm.rs` 自己的问题，记下来因为它们是
+「22 条 `native_parity` 全绿却不代表正确」的直接证据：
+
+| 缺陷 | 表现 |
+|---|---|
+| 布尔槽「写 4 字节、读 8 字节」 | `let a = 1 < 2; print(a)` 在 `-O0` 下输出 `4294967297`；`-O2` 靠常量折叠**碰巧对**，把问题掩盖了 |
+| `**` 在函数体中间插 `declare` | clang 报 `expected instruction opcode`，任何用 `**` 的程序在 LLVM 后端都编不出来 |
+
+第一条的根因值得记：`emit_decl` 按表达式类型建槽（比较结果 = `i32`），而
+`emit_expr` 的 `Name` 分支没有 boolean 变量集合、落到兜底 `i64`。
+opaque pointer 下 clang 不校验 pointee，所以**能编译**。
 
 **两条判据分开**（这是 P3 与 P2 最大的不同）：
 
