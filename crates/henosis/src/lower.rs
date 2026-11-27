@@ -1072,6 +1072,20 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// 循环体：`{ ... }` 或单条语句（不带花括号的形式）。
+    ///
+    /// **必须在 `push_scope` 之后调用**——绑定名那时才进作用域。
+    fn lower_for_body(&mut self, node: &Node) -> R<Block> {
+        if node.kind == NodeKind::Block {
+            self.lower_block(node)
+        } else {
+            Ok(Block {
+                stmts: vec![self.lower_stmt(node)?],
+                tail: None,
+            })
+        }
+    }
+
     /// `for i, x in E` / `for x in E`，以及带 `with N parts` 的分区形式。
     ///
     /// AST 形状（实测）：
@@ -1090,11 +1104,18 @@ impl<'a> Lowerer<'a> {
             .iter()
             .find(|child| child.kind == NodeKind::ForClause)
             .ok_or_else(|| self.err(node, "for 缺少循环头"))?;
-        let body = node
+        // 循环体可以是 `{ ... }`，也可以是不带花括号的单条语句（`for i in 1...n`
+        // 换行缩进一条 `parent[i] = i`）——后者在 AST 里是普通语句节点，
+        // 要包成单语句 Block，否则会被误判成「缺少循环体」。
+        let body_node = node
             .children
             .iter()
-            .find(|child| child.kind == NodeKind::Block)
-            .ok_or_else(|| self.err(node, "for 缺少循环体"))?;
+            .find(|child| !matches!(child.kind, NodeKind::ForClause));
+        let Some(body_node) = body_node else {
+            return Err(self.err(node, "for 缺少循环体"));
+        };
+        // 只取节点引用；**降低必须发生在 `push_scope` 之后**（绑定名那时才在作用域里）。
+        let body_node = body_node.clone();
         let pattern = clause
             .children
             .iter()
@@ -1146,7 +1167,7 @@ impl<'a> Lowerer<'a> {
                     self.declare(&part_name)
                 };
                 let item_slot = self.declare(&item_name);
-                let body = self.lower_block(body)?;
+                let body = self.lower_for_body(&body_node)?;
                 self.pop_scope();
                 Ok(Stmt::Partition {
                     part_slot: (part_slot, part_name),
@@ -1168,7 +1189,7 @@ impl<'a> Lowerer<'a> {
                     .as_ref()
                     .map(|name| (self.declare(name), name.clone()));
                 let item_slot = (self.declare(&item_name), item_name);
-                let body = self.lower_block(body)?;
+                let body = self.lower_for_body(&body_node)?;
                 self.pop_scope();
                 Ok(Stmt::For {
                     index_slot,
@@ -1885,6 +1906,37 @@ impl<'a> Lowerer<'a> {
             origin: self.origin_of(node),
         })
     }
+    /// 尝试把一个节点降成**赋值语句**；不是赋值就返回 `None`。
+    ///
+    /// `then` 的右侧、以及将来其它「副作用位置」需要这个能力：
+    /// 赋值在表达式层是被拒绝的（`lower_value` 明确报错），但 `then` 的右侧
+    /// 语义上就是语句。
+    fn try_lower_assign_stmt(&mut self, node: &Node) -> R<Option<Stmt>> {
+        if node.kind != NodeKind::Binary {
+            return Ok(None);
+        }
+        let op_text = node.text.clone().unwrap_or_default();
+        let Some(assign) = Self::assign_op_of(&op_text) else {
+            return Ok(None);
+        };
+        let target = node
+            .children
+            .first()
+            .ok_or_else(|| self.err(node, "赋值缺少目标"))?;
+        let value = node
+            .children
+            .get(1)
+            .ok_or_else(|| self.err(node, "赋值缺少右值"))?;
+        let place = self.lower_place(target)?;
+        let value = self.lower_value(value)?;
+        Ok(Some(Stmt::Assign {
+            target: place,
+            op: assign,
+            value,
+            origin: self.origin_of(node),
+        }))
+    }
+
     /// `Then`：`A then B` ≡ `{ let __t = A; B; __t }`（0028 / 0033 D6）。
     ///
     /// 值来自**左侧**，副作用来自**右侧**。MIR 里的形状是：先把左侧的值落进一个临时槽，
@@ -1912,10 +1964,15 @@ impl<'a> Lowerer<'a> {
             init: Some(left_value),
             origin: self.origin_of(left),
         }];
-        // 右侧若是语句形态（`a then while …`），它在这里已归语句层，不会走到这儿；
-        // 表达式位置保持「求值一次并丢弃」。
-        let right_value = self.lower_value(right)?;
-        prelude.push(Stmt::Expr(right_value));
+        // 右侧是**副作用**：可以是普通表达式，也可以是赋值 / 复合赋值
+        // （`xs[count then count += 1]` 里的 `count += 1`）。
+        // 赋值在表达式位置会被 lower_value 拒绝，所以这里走语句路径。
+        if let Some(assign) = self.try_lower_assign_stmt(right)? {
+            prelude.push(assign);
+        } else {
+            let right_value = self.lower_value(right)?;
+            prelude.push(Stmt::Expr(right_value));
+        }
         Ok(Value::Sequence {
             prelude,
             value: Box::new(Value::Load(Place::Slot(slot))),
@@ -2018,11 +2075,17 @@ impl<'a> Lowerer<'a> {
                 }),
             };
         }
-        // `[ , , ]`：空槽列表（children 全为空）。
-        if node.children.is_empty() && node.text.as_deref().is_some_and(|text| text.contains(',')) {
-            let holes = node.text.as_deref().unwrap_or_default().matches(',').count();
+        // `[ , , ]`：空槽列表。判据是**子节点全是 Hole**，不是「没有子节点」——
+        // `[ , , ]` 的 children 是三个 `NodeKind::Hole`，原先那个 `children.is_empty()`
+        // 分支从来没被走到过（与 `[ ... n ]` 那次同一个形态的错）。
+        if !node.children.is_empty()
+            && node
+                .children
+                .iter()
+                .all(|child| child.kind == NodeKind::Hole)
+        {
             return Ok(Value::List {
-                items: crate::ir::ListInit::Holes(vec![None; holes + 1]),
+                items: crate::ir::ListInit::Holes(vec![None; node.children.len()]),
                 origin: self.origin_of(node),
             });
         }
@@ -2180,6 +2243,7 @@ impl<'a> Lowerer<'a> {
             "+" => Some(BinOp::Add),
             "-" => Some(BinOp::Sub),
             "*" => Some(BinOp::Mul),
+            "**" => Some(BinOp::Pow),
             "/" => Some(BinOp::Div),
             "mod" | "%" => Some(BinOp::Mod),
             // 区间运算符：`1...10` 闭区间、`0..n` 半开区间，AST 里都是 Binary。
