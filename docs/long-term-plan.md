@@ -63,8 +63,15 @@
 | 能力 | 解释器 | C 直译 | LLVM 直译 | 新 IR 路径 |
 |---|---|---|---|---|
 | `Net.*`（HTTP/TLS） | 有 | 无 | 无 | 无 |
-| `comptime` | 有 | 无 | 无 | 无 |
+| `comptime` | 有 | **有** | **有** | 无 |
 | 闭包捕获 | 有 | 无 | 无 | 无 |
+
+> **勘误（2026-11-28）**：这份矩阵初稿把 `comptime` 写成「只有解释器」，
+> 是实测方法有误——我第一次测的是裸表达式 `comptime { 3*4 }`（在那里两个原生后端
+> 确实失败），而 `let t = comptime { 3*4 }` 三路都能跑出 `12`。
+> 由 `comptime-adr` 校正，见 [0036](decisions/0036-comptime-caching.md)。
+> 真正的缺口在 **MIR 路径**：`ir_to_llvm` 无 `Value::Comptime` 分支；
+> `ir_to_c` 有实现但值槽类型写死 `hi_int`（非整数 comptime 会生成非法 C）。
 
 这三条是**用例层面看不见的债**——`native_parity` 31 条全绿，因为它们都不碰这三样。
 
