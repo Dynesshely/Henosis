@@ -1,7 +1,7 @@
 //! `MIR → LLVM IR`（0033 P3）。
 //!
-//! **当前覆盖 21/30** 个 runnable 用例（`tests/ir_to_llvm_coverage.rs` 的 `COVERED`）。
-//! 逐步扩到全部 30 个，与 `ir_to_c` 同一节奏。
+//! **当前覆盖 29/32** 个 runnable 用例（`tests/ir_to_llvm_coverage.rs` 的 `COVERED`）。
+//! 剩下的三个是闭包 / comptime / 分区一类还没补的构造，与 `ir_to_c` 同一节奏。
 //!
 //! ## 列表与方法的表示
 //!
@@ -32,7 +32,34 @@
 //! - **可选值不是「值本身」**：`m.get(k)` 命中一个 `0` 与「没命中」的区别只存在
 //!   那个 `i32` 标志位里，`??` 必须按它 `select`（26-maps-null 守的就是这条）。
 //!
-//! ## 为什么从最小集开始，而不是照着 `ir_to_c` 平移
+//! ## Result 一族（0034 §1）
+//!
+//! 八种聚合，布局逐字段对齐 `cbackend_runtime.c` / `cbackend_native.c`：
+//!
+//! | 语言层 | 本后端的表示 | 载荷 / 错误 |
+//! |---|---|---|
+//! | `Result<Integer, E>` | `%hi_result` | `i64` / `i8*`（另有 `obj` 槽，恒零） |
+//! | `Result<Number, E>` | `%hi_fresult` | `double` / `i8*` |
+//! | `Result<String, E>` | `%hi_str_result` | `i8*` / `i8*` |
+//! | `Result<List<String>, E>` | `%hi_slist_result` | `%hi_slist` / `i8*` |
+//! | `Result<Regex, E>` | `%hi_regex_result` | `%hi_regex*` / `i8*` |
+//! | `Result<Json, JsonError>` | `%hi_json_result` | `%hi_json*` / `i8*` + path / position |
+//! | `Result<String, JsonError>` | `%hi_json_str_result` | `i8*` / `i8*` + path / position |
+//! | `Result<DateTime, TimeError>` | `%hi_dt_result` | `%hi_datetime` / `i8*` |
+//!
+//! **聚合的选择只此一条判据：按载荷选**（`result_aggregate_of_tys` / `_of_text` /
+//! `ok_result_aggregate` 是同一条规则的三种输入）。文档里 `Result<String, FsError>`
+//! 与 `Result<String, JsonError>` 都合法，但后端是两种聚合——只看「是 Result」不够。
+//!
+//! 三个必须记住的点：
+//!
+//! - **`hi_json_str_result` 的载荷字段叫 `text`，其余叫 `value`**（实测差异，不是笔误）。
+//!   本文件按字段序号取，所以不受影响；改字段顺序才会。
+//! - **跨语言的聚合返回值一律不用**：`hi_parse_int_opt` 那种「返回结构体」的入口
+//!   在 C ↔ LLVM 之间不可靠（实测链接通过、运行访问违例），一律改走 `_ptr` 出参。
+//! - **`?` 传播与 `switch Ok(v)` 读的是同一批字段序号**（`is_err` = 0、载荷 = 1、
+//!   `error` = 2），由 `emit_place_address` 的 Result 分支统一给出。
+//!//! ## 为什么从最小集开始，而不是照着 `ir_to_c` 平移
 //!
 //! `ir_to_c` 是在**已知目标**（旧 C 直译的产物形状）下逐字节对齐出来的，
 //! 每一步都有 `c-diff` 兜着。LLVM 没有这样的参照物——只有 `llvm.rs` 那份
@@ -359,6 +386,16 @@ impl<'a> Generator<'a> {
             if let Some(mapped) = self.named_types.get(name) {
                 return mapped.clone();
             }
+            // 标准库的具名类型（DateTime / Duration / Regex / Json）。
+            // 用户没有同名记录 / 类时才落这里——具名类型优先，与 C 后端的查表顺序一致。
+            if let Some(mapped) = stdlib_named_llvm(name) {
+                return mapped.to_string();
+            }
+            // Named("Result") 是 ? 传播的占位（lower_try），不带载荷信息，
+            // 它的真实类型由初值决定——见 slot_declared_ir_type 里的同名特判。
+        }
+        if let Ty::Result(ok, err) = ty {
+            return result_aggregate_of_tys(ok, err).to_string();
         }
         ir_type_of(ty)
     }
@@ -596,6 +633,110 @@ impl<'a> Generator<'a> {
         }
     }
 
+    /// 把一个聚合值落到入口块的临时槽，返回槽指针。
+    ///
+    /// 为什么必须落栈：字段访问与结果聚合的 `switch` 都要**跨基本块**读同一个值，
+    /// 而 SSA 临时量不支配后续块。临时槽与 `%hi_map` / 列表的拆字段同一种做法。
+    fn spill(&mut self, ty: &str, value: &str) -> String {
+        let slot = self.scratch(ty);
+        self.line(format!("store {ty} {value}, {ty}* {slot}"));
+        slot
+    }
+
+    /// 从槽里 load 一个值。
+    fn load_slot(&mut self, ty: &str, slot: &str) -> String {
+        let out = self.temp();
+        self.line(format!("{out} = load {ty}, {ty}* {slot}"));
+        out
+    }
+
+    /// 入口块里一个清零的出参槽（运行时 `_ptr` 入口往里写）。
+    fn out_param(&mut self, ty: &str) -> String {
+        let slot = self.scratch(ty);
+        let zero = self.zero_of(ty);
+        self.line(format!("store {ty} {zero}, {ty}* {slot}"));
+        slot
+    }
+
+    /// 聚合值的第 `index` 个字段地址。
+    fn field_pointer(&mut self, aggregate: &str, slot: &str, index: u32) -> String {
+        let pointer = self.temp();
+        self.line(format!(
+            "{pointer} = getelementptr {aggregate}, {aggregate}* {slot}, i32 0, i32 {index}"
+        ));
+        pointer
+    }
+
+    /// 聚合值的第 `index` 个字段。
+    fn field_value(&mut self, aggregate: &str, slot: &str, index: u32, field_ty: &str) -> String {
+        let pointer = self.field_pointer(aggregate, slot, index);
+        self.load_slot(field_ty, &pointer)
+    }
+
+    /// 从 `zeroinitializer` 起逐字段 `insertvalue`。
+    ///
+    /// 与 `build_sequence`（从 `undef` 起步）分开：结果聚合里有**没被赋值**的字段
+    /// （`hi_json_result` 的 path / position），`undef` 会把它们留成真垃圾值。
+    fn build_aggregate(&mut self, aggregate: &str, fields: &[(u32, String, String)]) -> String {
+        // 第一步的操作数是常量 `zeroinitializer`，之后才是上一步的临时量——
+        // 写成「类型 + 常量」会把类型拼两遍（clang 报 `expected comma`）。
+        let mut current = "zeroinitializer".to_string();
+        for (index, field_ty, value) in fields {
+            let step = self.temp();
+            self.line(format!(
+                "{step} = insertvalue {aggregate} {current}, {field_ty} {value}, {index}"
+            ));
+            current = step;
+        }
+        current
+    }
+
+    /// 结果聚合的收尾：标志位 + Ok 载荷 + 错误文本（三字段族的共同形状）。
+    fn finish_result(
+        &mut self,
+        aggregate: &str,
+        flag_slot: &str,
+        payload_ty: &str,
+        payload: String,
+        error_slot: &str,
+    ) -> String {
+        let flag = self.load_slot("i32", flag_slot);
+        let error = self.load_slot("i8*", error_slot);
+        self.build_aggregate(
+            aggregate,
+            &[
+                (0, "i32".to_string(), flag),
+                (1, payload_ty.to_string(), payload),
+                (2, "i8*".to_string(), error),
+            ],
+        )
+    }
+
+    /// `%hi_datetime` 拆成 (毫秒, 偏移分钟)。
+    fn datetime_parts(&mut self, value: &str) -> (String, String) {
+        let slot = self.spill("%hi_datetime", value);
+        let millis = self.field_value("%hi_datetime", &slot, 0, "i64");
+        let offset = self.field_value("%hi_datetime", &slot, 1, "i64");
+        (millis, offset)
+    }
+
+    /// (毫秒, 偏移分钟) → `%hi_datetime`。
+    fn build_datetime(&mut self, millis: &str, offset: &str) -> String {
+        self.build_aggregate(
+            "%hi_datetime",
+            &[
+                (0, "i64".to_string(), millis.to_string()),
+                (1, "i64".to_string(), offset.to_string()),
+            ],
+        )
+    }
+
+    /// `%hi_duration` → 毫秒（跨运行时边界一律用标量，见类型声明处的注释）。
+    fn duration_millis(&mut self, value: &str) -> String {
+        let slot = self.spill("%hi_duration", value);
+        self.field_value("%hi_duration", &slot, 0, "i64")
+    }
+
     fn emit_block(&mut self, block: &Block) -> Result<(), String> {
         // 块尾表达式是**块的值**。在函数体里它要落成 `return`，在 if 分支里同样
         // （`fn f() { if c { a } else { b } }` 的两支各自返回）。
@@ -803,6 +944,42 @@ impl<'a> Generator<'a> {
                 self.line(format!("{end_label}:"));
                 Ok(())
             }
+            // `expr?` 的传播：`if (t.is_err) return t;`（与 `ir_to_c` 同一条形状）。
+            //
+            // MIR 为它留了专门的语句变体（`PropagateIfErr`）——不是无条件 `Return`，
+            // 也不是普通 `If`（判的是聚合里的 `is_err` 字段，不是布尔值）。
+            Stmt::PropagateIfErr { result, .. } => {
+                let (pointer, ty) = self.emit_place_address(result)?;
+                if !is_result_aggregate(&ty) {
+                    return Err(format!(
+                        "ir_to_llvm 的 ? 只支持结果聚合（槽的类型是 {ty}）"
+                    ));
+                }
+                let Some(target) = self.current_return.clone() else {
+                    return Err("ir_to_llvm 的 ? 只能出现在值返回函数里".to_string());
+                };
+                // 返回的就是**同一个聚合**：类型必须一致，否则 `ret` 不合法。
+                // 这里不尝试做跨聚合转换——`?` 的语义是原样往上抛，转换会改字节。
+                if target != ty {
+                    return Err(format!(
+                        "ir_to_llvm 的 ? 传播类型与函数返回类型不一致：槽是 {ty}，函数返回 {target}"
+                    ));
+                }
+                let value = self.temp();
+                self.line(format!("{value} = load {ty}, {ty}* {pointer}"));
+                let slot = self.spill(&ty, &value);
+                let flag = self.field_value(&ty, &slot, 0, "i32");
+                let failed = self.temp();
+                self.line(format!("{failed} = icmp ne i32 {flag}, 0"));
+                self.block_seq += 1;
+                let propagate = format!("propagate{}", self.block_seq);
+                let cont = format!("propagateok{}", self.block_seq);
+                self.line(format!("br i1 {failed}, label %{propagate}, label %{cont}"));
+                self.line(format!("{propagate}:"));
+                self.line(format!("ret {target} {value}"));
+                self.line(format!("{cont}:"));
+                Ok(())
+            }
             Stmt::For {
                 index_slot,
                 item_slot,
@@ -884,14 +1061,17 @@ impl<'a> Generator<'a> {
         slot: crate::ir::SymbolId,
         declared: &Ty,
     ) -> Result<Option<String>, String> {
-        if !matches!(declared, Ty::Unknown) {
+        // Named("Result") 与 Unknown 一样是「说不清」：? 传播的临时槽只有这一个
+        // 占位名，载荷聚合（hi_result / hi_str_result / hi_dt_result …）由初值的
+        // 实际类型决定（见 emit_decl 的第三档）。写死成 i64 会让 store 宽度不对。
+        if !undecided_type(declared) {
             return Ok(Some(self.llvm_type(declared)));
         }
         if let Some(ty) = self.slot_llvm_types.get(&slot.0) {
             return Ok(Some(ty.clone()));
         }
         match self.mir.slot_type(slot) {
-            Some(ty) if !matches!(ty, Ty::Unknown) => Ok(Some(self.llvm_type(ty))),
+            Some(ty) if !undecided_type(ty) => Ok(Some(self.llvm_type(ty))),
             _ => Ok(None),
         }
     }
@@ -1182,6 +1362,38 @@ impl<'a> Generator<'a> {
                 let value = self.variant_index(name);
                 Ok((value.to_string(), "i64".to_string()))
             }
+            // 一元运算（`-x` / `+x` / `not x`）。
+            //
+            // 负数不会被解析器折进字面量：`-7` 是「取负 + 字面量 7」，所以
+            // `Math.abs(-7)` 这类写法必须先在这里落地，不能等到内建分派。
+            Value::Unary { op, operand, .. } => {
+                let (code, ty) = self.emit_value(operand)?;
+                match op {
+                    crate::ir::UnOp::Neg => {
+                        let out = self.temp();
+                        match ty.as_str() {
+                            "i64" => self.line(format!("{out} = sub i64 0, {code}")),
+                            "double" => self.line(format!("{out} = fneg double {code}")),
+                            // 布尔取负在语言层没有定义，但 i32 是它的表示——
+                            // 与 C 的 `-x` 同形发出来，类型不猜。
+                            "i32" => self.line(format!("{out} = sub i32 0, {code}")),
+                            other => {
+                                return Err(format!("ir_to_llvm 不支持对 {other} 取负"));
+                            }
+                        }
+                        Ok((out, ty))
+                    }
+                    crate::ir::UnOp::Pos => Ok((code, ty)),
+                    crate::ir::UnOp::Not => {
+                        let flag = self.branch_flag(code, &ty)?;
+                        let negated = self.temp();
+                        self.line(format!("{negated} = xor i1 {flag}, true"));
+                        let widened = self.temp();
+                        self.line(format!("{widened} = zext i1 {negated} to i32"));
+                        Ok((widened, "i32".to_string()))
+                    }
+                }
+            }
             // 插值：拼成字符串再交给调用方（print 位置与值位置都走这一条，
             // 输出字节与 C 后端的「逐段 print」完全一致，只是先落进缓冲）。
             Value::Interpolate { parts, .. } => self.emit_interpolation(parts),
@@ -1258,6 +1470,28 @@ impl<'a> Generator<'a> {
                 Ok((temp, ty.to_string()))
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                // 文本比较：C 里直接比指针是错的，两边都走 `strcmp`（与 `ir_to_c`
+                // 的 `text_compare` 同一条判据）。大小比较在语言层没有定义，报错。
+                if left_ty == "i8*" || right_ty == "i8*" {
+                    if !matches!(op, BinOp::Eq | BinOp::Ne) {
+                        return Err(format!(
+                            "ir_to_llvm 不支持文本的大小比较（{op:?}），只有 == / !="
+                        ));
+                    }
+                    let left_code = self.promote(left_code, left_ty, "i8*")?;
+                    let right_code = self.promote(right_code, right_ty, "i8*")?;
+                    self.declare("declare i32 @strcmp(i8*, i8*)");
+                    let compared = self.temp();
+                    self.line(format!(
+                        "{compared} = call i32 @strcmp(i8* {left_code}, i8* {right_code})"
+                    ));
+                    let zero = self.temp();
+                    let predicate = if matches!(op, BinOp::Eq) { "eq" } else { "ne" };
+                    self.line(format!("{zero} = icmp {predicate} i32 {compared}, 0"));
+                    let widened = self.temp();
+                    self.line(format!("{widened} = zext i1 {zero} to i32"));
+                    return Ok((widened, "i32".to_string()));
+                }
                 let predicate = match op {
                     BinOp::Eq => "eq",
                     BinOp::Ne => "ne",
@@ -1381,6 +1615,19 @@ impl<'a> Generator<'a> {
         Ok(temp)
     }
 
+    /// `Err(e)` 落到哪个结果聚合：**当前函数的返回类型**若是结果聚合就用它。
+    ///
+    /// Err 的载荷恒为文本，载荷类型区分不了 `%hi_result` 与 `%hi_str_result`
+    /// （两者的 `error` 字段都是 `i8*`），所以判据只能是「这个函数返回哪一种」。
+    /// 说不清时退回 `%hi_result`——若目标其实是别的聚合，`promote` 会**明确报错**，
+    /// 不会静默写错。
+    fn err_result_aggregate(&self) -> String {
+        match self.current_return.as_deref() {
+            Some(target) if is_result_aggregate(target) => target.to_string(),
+            _ => "%hi_result".to_string(),
+        }
+    }
+
     fn emit_call(
         &mut self,
         callee: &Callee,
@@ -1403,6 +1650,43 @@ impl<'a> Generator<'a> {
             return Err(format!("ir_to_llvm 尚未支持被调用者：{callee:?}"));
         };
         match name.as_str() {
+            // `Ok(v)` / `Err(e)`：与 `ir_to_c` 同一处特判（它们在 MIR 里就是普通函数调用）。
+            //
+            // 聚合的选择不是猜：Ok 的**载荷类型**唯一决定它（i64 → %hi_result、
+            // i8* → %hi_str_result、%hi_slist → %hi_slist_result …），这与 C 后端
+            // 「按载荷选聚合」是同一条判据；Err 的载荷恒为文本，只能看当前函数的
+            // 返回类型（能走到这里的 Err 必然出现在结果返回函数的体里）。
+            "Ok" | "Err" => {
+                let Some(argument) = args.first() else {
+                    return Err(format!("`{name}` 缺少载荷"));
+                };
+                let (payload, payload_ty) = self.emit_value(&argument.value)?;
+                let aggregate = if name == "Err" {
+                    self.err_result_aggregate()
+                } else {
+                    ok_result_aggregate(&payload_ty).to_string()
+                };
+                let target_payload = result_payload_llvm(&aggregate)
+                    .ok_or_else(|| format!("`{name}` 的目标聚合 {aggregate} 不是结果聚合"))?
+                    .to_string();
+                let fields = if name == "Err" {
+                    let empty = self.zero_of(&target_payload);
+                    vec![
+                        (0u32, "i32".to_string(), "1".to_string()),
+                        (1u32, target_payload.clone(), empty),
+                        (2u32, "i8*".to_string(), payload),
+                    ]
+                } else {
+                    let converted = self.promote(payload, &payload_ty, &target_payload)?;
+                    vec![
+                        (0u32, "i32".to_string(), "0".to_string()),
+                        (1u32, target_payload, converted),
+                        (2u32, "i8*".to_string(), "null".to_string()),
+                    ]
+                };
+                let value = self.build_aggregate(&aggregate, &fields);
+                Ok((value, aggregate))
+            }
             "print" => {
                 // 本批 30 个用例的 print 全是单实参（114 次），但实参的静态类型有 5 种：
                 // 文本 / 整数 / 浮点 / 布尔 / 列表。分发维度是类型，不是实参个数。
@@ -1476,6 +1760,11 @@ impl<'a> Generator<'a> {
                         self.line(format!(
                             "call void @hi_print_opt_int_fields(i32 {has}, i64 {payload})"
                         ));
+                    }
+                    // 结果聚合：走运行时的 `hi_print_*_result_fields`（拆开传参，
+                    // 理由同列表 / 可选值——结构体按值传参会踩 Windows x64 的 ABI）。
+                    other if is_result_aggregate(other) => {
+                        self.emit_print_result(&code, other)?;
                     }
                     // 记录：C 后端为每个记录生成 hi_print_<Name>（形如
                     // `Point { x: 3, y: 4 }`）。LLVM 侧没有「结构体按值传参」这条
@@ -1688,15 +1977,31 @@ impl<'a> Generator<'a> {
             }
             // ---- Integer ----
             ("Integer", "tryParse") => {
-                let (code, ty) = rendered
-                    .first()
-                    .cloned()
-                    .ok_or_else(|| "Integer.tryParse 需要一个实参".to_string())?;
-                let code = self.promote(code, &ty, "i8*")?;
-                self.declare("declare %hi_opt_int @hi_parse_int_opt(i8*)");
-                let out = self.temp();
-                self.line(format!("{out} = call %hi_opt_int @hi_parse_int_opt(i8* {code})"));
-                (out, "%hi_opt_int".to_string())
+                let text = self.builtin_arg(&rendered, 0, "i8*", "Integer.tryParse 需要一个实参")?;
+                // 走 `_ptr` 出参形态，**不用**返回值版本 `hi_parse_int_opt`。
+                //
+                // 跨语言（C ↔ LLVM）的**聚合返回值**在这里靠不住：实测同一个
+                // 16 字节结构体，C 侧与 LLVM 侧对「寄存器还是隐藏指针」的约定
+                // 不一致，产物链接得通、运行直接访问违例。0019 记的就是这件事，
+                // 本文件与运行时的交互因此一律拆成标量出参。
+                let has = self.out_param("i32");
+                let value = self.out_param("i64");
+                self.declare("declare void @hi_parse_int_opt_ptr(i8*, i32*, i64*)");
+                self.line(format!(
+                    "call void @hi_parse_int_opt_ptr(i8* {text}, i32* {has}, i64* {value})"
+                ));
+                let found = self.load_slot("i32", &has);
+                let payload = self.load_slot("i64", &value);
+                (
+                    self.build_aggregate(
+                        "%hi_opt_int",
+                        &[
+                            (0, "i32".to_string(), found),
+                            (1, "i64".to_string(), payload),
+                        ],
+                    ),
+                    "%hi_opt_int".to_string(),
+                )
             }
             // ---- Process ----
             ("Process", "platform") => {
@@ -1760,6 +2065,259 @@ impl<'a> Generator<'a> {
                 let out = self.temp();
                 self.line(format!("{out} = call i8* @hi_fs_current_directory()"));
                 (out, "i8*".to_string())
+            }
+            // ---- Integer.parse：Result<Integer, ParseError> ----
+            ("Integer", "parse") => {
+                let text = self.builtin_arg(&rendered, 0, "i8*", "Integer.parse 需要一个文本实参")?;
+                let flag = self.out_param("i32");
+                let value = self.out_param("i64");
+                let error = self.out_param("i8*");
+                self.declare("declare void @hi_parse_int_result_ptr(i8*, i32*, i64*, i8**)");
+                self.line(format!(
+                    "call void @hi_parse_int_result_ptr(i8* {text}, i32* {flag}, i64* {value}, i8** {error})"
+                ));
+                let payload = self.load_slot("i64", &value);
+                (
+                    self.finish_result("%hi_result", &flag, "i64", payload, &error),
+                    "%hi_result".to_string(),
+                )
+            }
+            // ---- Process.get：String? ----
+            ("Process", "get") => {
+                let name = self.builtin_arg(&rendered, 0, "i8*", "Process.get 需要一个文本实参")?;
+                let has = self.out_param("i32");
+                let value = self.out_param("i8*");
+                self.declare("declare void @hi_env_get_ptr(i8*, i32*, i8**)");
+                self.line(format!(
+                    "call void @hi_env_get_ptr(i8* {name}, i32* {has}, i8** {value})"
+                ));
+                let found = self.load_slot("i32", &has);
+                let text = self.load_slot("i8*", &value);
+                (
+                    self.build_aggregate(
+                        "%hi_opt_str",
+                        &[
+                            (0, "i32".to_string(), found),
+                            (1, "i8*".to_string(), text),
+                        ],
+                    ),
+                    "%hi_opt_str".to_string(),
+                )
+            }
+            // ---- Fs：四个返回 Result<…> 的入口（失败语义全部在运行时里） ----
+            ("Fs", "read") => {
+                let path = self.builtin_arg(&rendered, 0, "i8*", "Fs.read 需要一个路径实参")?;
+                let flag = self.out_param("i32");
+                let value = self.out_param("i8*");
+                let error = self.out_param("i8*");
+                self.declare("declare void @hi_fs_read_ptr(i8*, i32*, i8**, i8**)");
+                self.line(format!(
+                    "call void @hi_fs_read_ptr(i8* {path}, i32* {flag}, i8** {value}, i8** {error})"
+                ));
+                let payload = self.load_slot("i8*", &value);
+                (
+                    self.finish_result("%hi_str_result", &flag, "i8*", payload, &error),
+                    "%hi_str_result".to_string(),
+                )
+            }
+            ("Fs", method @ ("write" | "append")) => {
+                let path = self.builtin_arg(&rendered, 0, "i8*", "Fs.write 需要一个路径实参")?;
+                let text = self.builtin_arg(&rendered, 1, "i8*", "Fs.write 需要一个文本实参")?;
+                let flag = self.out_param("i32");
+                let error = self.out_param("i8*");
+                let function = if method == "write" {
+                    "hi_fs_write_ptr"
+                } else {
+                    "hi_fs_append_ptr"
+                };
+                self.declare(&format!("declare void @{function}(i8*, i8*, i32*, i8**)"));
+                self.line(format!(
+                    "call void @{function}(i8* {path}, i8* {text}, i32* {flag}, i8** {error})"
+                ));
+                // Ok 侧没有载荷（C 的 hi_result 余项零初始化），标志位之外不再写值。
+                (
+                    self.finish_result("%hi_result", &flag, "i64", "0".to_string(), &error),
+                    "%hi_result".to_string(),
+                )
+            }
+            ("Fs", method @ ("mkdir" | "remove")) => {
+                let path = self.builtin_arg(&rendered, 0, "i8*", "Fs 需要一个路径实参")?;
+                let flag = self.out_param("i32");
+                let error = self.out_param("i8*");
+                let function = if method == "mkdir" {
+                    "hi_fs_mkdir_ptr"
+                } else {
+                    "hi_fs_remove_ptr"
+                };
+                self.declare(&format!("declare void @{function}(i8*, i32*, i8**)"));
+                self.line(format!(
+                    "call void @{function}(i8* {path}, i32* {flag}, i8** {error})"
+                ));
+                (
+                    self.finish_result("%hi_result", &flag, "i64", "0".to_string(), &error),
+                    "%hi_result".to_string(),
+                )
+            }
+            ("Fs", "list") => {
+                let path = self.builtin_arg(&rendered, 0, "i8*", "Fs.list 需要一个路径实参")?;
+                let flag = self.out_param("i32");
+                let length = self.out_param("i64");
+                let items = self.out_param("i8**");
+                let error = self.out_param("i8*");
+                self.declare("declare void @hi_fs_list_ptr(i8*, i32*, i64*, i8***, i8**)");
+                self.line(format!(
+                    "call void @hi_fs_list_ptr(i8* {path}, i32* {flag}, i64* {length}, i8*** {items}, i8** {error})"
+                ));
+                let count = self.load_slot("i64", &length);
+                let pointer = self.load_slot("i8**", &items);
+                let list =
+                    self.build_sequence("%hi_slist", &[("i64", &count), ("i8**", &pointer)]);
+                (
+                    self.finish_result("%hi_slist_result", &flag, "%hi_slist", list, &error),
+                    "%hi_slist_result".to_string(),
+                )
+            }
+            // ---- Regex / Json / Time：原生模块（hi_*_ptr 是共享的适配层） ----
+            ("Regex", "compile") => {
+                // 与 C 后端同一口径：flags 实参不参与生成（那边也不读）。
+                let pattern =
+                    self.builtin_arg(&rendered, 0, "i8*", "Regex.compile 需要一个模式实参")?;
+                let flag = self.out_param("i32");
+                let value = self.out_param("%hi_regex*");
+                let error = self.out_param("i8*");
+                self.declare("declare void @hi_regex_compile_ptr(i8*, i32*, %hi_regex**, i8**)");
+                self.line(format!(
+                    "call void @hi_regex_compile_ptr(i8* {pattern}, i32* {flag}, %hi_regex** {value}, i8** {error})"
+                ));
+                let payload = self.load_slot("%hi_regex*", &value);
+                (
+                    self.finish_result("%hi_regex_result", &flag, "%hi_regex*", payload, &error),
+                    "%hi_regex_result".to_string(),
+                )
+            }
+            ("Json", "parse") => {
+                let text = self.builtin_arg(&rendered, 0, "i8*", "Json.parse 需要一个文本实参")?;
+                let flag = self.out_param("i32");
+                let value = self.out_param("%hi_json*");
+                let error = self.out_param("i8*");
+                // 错误对象还有 path / position / has_position 三个字段（见类型声明）。
+                let path = self.out_param("i8*");
+                let position = self.out_param("i64");
+                let has_position = self.out_param("i32");
+                self.declare(
+                    "declare void @hi_json_parse_ptr(i8*, i32*, %hi_json**, i8**, i8**, i64*, i32*)",
+                );
+                self.line(format!(
+                    "call void @hi_json_parse_ptr(i8* {text}, i32* {flag}, %hi_json** {value}, i8** {error}, i8** {path}, i64* {position}, i32* {has_position})"
+                ));
+                let flag_value = self.load_slot("i32", &flag);
+                let tree = self.load_slot("%hi_json*", &value);
+                let error_value = self.load_slot("i8*", &error);
+                let path_value = self.load_slot("i8*", &path);
+                let position_value = self.load_slot("i64", &position);
+                let has_value = self.load_slot("i32", &has_position);
+                (
+                    self.build_aggregate(
+                        "%hi_json_result",
+                        &[
+                            (0, "i32".to_string(), flag_value),
+                            (1, "%hi_json*".to_string(), tree),
+                            (2, "i8*".to_string(), error_value),
+                            (3, "i8*".to_string(), path_value),
+                            (4, "i64".to_string(), position_value),
+                            (5, "i32".to_string(), has_value),
+                        ],
+                    ),
+                    "%hi_json_result".to_string(),
+                )
+            }
+            ("Json", "stringify") => {
+                let tree = self.builtin_arg(&rendered, 0, "%hi_json*", "Json.stringify 需要一个 Json 实参")?;
+                let flag = self.out_param("i32");
+                let text = self.out_param("i8*");
+                let error = self.out_param("i8*");
+                self.declare("declare void @hi_json_stringify_ptr(%hi_json*, i32*, i8**, i8**)");
+                self.line(format!(
+                    "call void @hi_json_stringify_ptr(%hi_json* {tree}, i32* {flag}, i8** {text}, i8** {error})"
+                ));
+                let payload = self.load_slot("i8*", &text);
+                (
+                    // 文档说它返回 Result<String, String>：载荷是文本，落 %hi_str_result。
+                    self.finish_result("%hi_str_result", &flag, "i8*", payload, &error),
+                    "%hi_str_result".to_string(),
+                )
+            }
+            ("Time", "parse") | ("DateTime", "parse") => {
+                let text = self.builtin_arg(&rendered, 0, "i8*", "Time.parse 需要一个文本实参")?;
+                self.declare("declare i64 @strlen(i8*)");
+                let length = self.temp();
+                self.line(format!("{length} = call i64 @strlen(i8* {text})"));
+                let millis = self.out_param("i64");
+                let offset = self.out_param("i64");
+                // 错误文本写进一块 256 字节的栈缓冲，再拷进插值池——
+                // 缓冲是整个函数共用的一块，同一函数里第二次 parse 会覆盖它，
+                // 而 Err 载荷的生命周期要跨语句（旧路径踩过）。
+                let buffer = self.scratch("[256 x i8]");
+                let error_pointer = self.temp();
+                self.line(format!(
+                    "{error_pointer} = getelementptr inbounds [256 x i8], [256 x i8]* {buffer}, i64 0, i64 0"
+                ));
+                self.line(format!("store i8 0, i8* {error_pointer}"));
+                self.declare("declare i32 @rt_time_parse(i8*, i64, i64*, i64*, i8*, i64)");
+                let parsed = self.temp();
+                self.line(format!(
+                    "{parsed} = call i32 @rt_time_parse(i8* {text}, i64 {length}, i64* {millis}, i64* {offset}, i8* {error_pointer}, i64 256)"
+                ));
+                self.declare("declare i8* @hi_fmt_begin()");
+                self.declare("declare void @hi_fmt_str(i8*, i8*)");
+                let error_text = self.temp();
+                self.line(format!("{error_text} = call i8* @hi_fmt_begin()"));
+                self.line(format!(
+                    "call void @hi_fmt_str(i8* {error_text}, i8* {error_pointer})"
+                ));
+                // `rt_time_parse` 返回 1 表示成功；我们的标志位反过来（1 = Err）。
+                let failed = self.temp();
+                self.line(format!("{failed} = icmp eq i32 {parsed}, 0"));
+                let flag = self.temp();
+                self.line(format!("{flag} = zext i1 {failed} to i32"));
+                let millis_value = self.load_slot("i64", &millis);
+                let offset_value = self.load_slot("i64", &offset);
+                let datetime = self.build_datetime(&millis_value, &offset_value);
+                (
+                    self.build_aggregate(
+                        "%hi_dt_result",
+                        &[
+                            (0, "i32".to_string(), flag),
+                            (1, "%hi_datetime".to_string(), datetime),
+                            (2, "i8*".to_string(), error_text),
+                        ],
+                    ),
+                    "%hi_dt_result".to_string(),
+                )
+            }
+            ("Time", "duration") => {
+                // 单位只能是字符串字面量（"ms" / "s" / "m" / "h" / "d"），与 C 后端同一条约束。
+                let unit = match args.first().map(|argument| &argument.value) {
+                    Some(Value::Literal(Literal::Text(text))) => text.clone(),
+                    _ => return Err("Time.duration 的单位必须是字符串字面量".to_string()),
+                };
+                let code = crate::time::duration_unit_code(&unit)
+                    .ok_or_else(|| format!("Time.duration 不认识的单位 {unit}"))?;
+                let amount =
+                    self.builtin_arg(&rendered, 1, "i64", "Time.duration 需要数量实参")?;
+                let out = self.out_param("i64");
+                self.declare("declare i32 @rt_time_duration(i32, i64, i64*)");
+                self.line(format!(
+                    "call i32 @rt_time_duration(i32 {code}, i64 {amount}, i64* {out})"
+                ));
+                let millis = self.load_slot("i64", &out);
+                (
+                    self.build_aggregate(
+                        "%hi_duration",
+                        &[(0, "i64".to_string(), millis)],
+                    ),
+                    "%hi_duration".to_string(),
+                )
             }
             (other_owner, other_name) => {
                 // 说得出文档里的返回类型就一并报出来——补的时候不用再翻文档。
@@ -2230,6 +2788,80 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
+    /// 打印一个结果聚合：与 C 后端的 `hi_print_*_result_fields` 走同一批入口。
+    ///
+    /// 一律**按字段拆开传参**（0019：结构体按值过 Windows x64 会换 ABI），
+    /// 输出字节由运行时那侧的打印器保证与解释器一致——本后端不自己拼字符串。
+    fn emit_print_result(&mut self, code: &str, ty: &str) -> Result<(), String> {
+        let ty = ty.to_string();
+        let slot = self.spill(&ty, code);
+        let flag = self.field_value(&ty, &slot, 0, "i32");
+        let error = self.field_value(&ty, &slot, 2, "i8*");
+        match ty.as_str() {
+            "%hi_result" => {
+                let payload = self.field_value(&ty, &slot, 1, "i64");
+                self.declare("declare void @hi_print_result_fields(i32, i64, i8*)");
+                self.line(format!(
+                    "call void @hi_print_result_fields(i32 {flag}, i64 {payload}, i8* {error})"
+                ));
+            }
+            "%hi_fresult" => {
+                let payload = self.field_value(&ty, &slot, 1, "double");
+                self.declare("declare void @hi_print_fresult_fields(i32, double, i8*)");
+                self.line(format!(
+                    "call void @hi_print_fresult_fields(i32 {flag}, double {payload}, i8* {error})"
+                ));
+            }
+            // 两者布局相同（{ i32, i8*, i8* }），只是载荷字段在 C 侧叫 value / text。
+            "%hi_str_result" | "%hi_json_str_result" => {
+                let payload = self.field_value(&ty, &slot, 1, "i8*");
+                let (declaration, function) = if ty == "%hi_str_result" {
+                    (
+                        "declare void @hi_print_str_result_fields(i32, i8*, i8*)",
+                        "hi_print_str_result_fields",
+                    )
+                } else {
+                    (
+                        "declare void @hi_print_json_str_result_fields(i32, i8*, i8*)",
+                        "hi_print_json_str_result_fields",
+                    )
+                };
+                self.declare(declaration);
+                self.line(format!(
+                    "call void @{function}(i32 {flag}, i8* {payload}, i8* {error})"
+                ));
+            }
+            "%hi_json_result" => {
+                let payload = self.field_value(&ty, &slot, 1, "%hi_json*");
+                self.declare("declare void @hi_print_json_result_fields(i32, %hi_json*, i8*)");
+                self.line(format!(
+                    "call void @hi_print_json_result_fields(i32 {flag}, %hi_json* {payload}, i8* {error})"
+                ));
+            }
+            "%hi_slist_result" => {
+                let list = self.field_value(&ty, &slot, 1, "%hi_slist");
+                let (len, items, _) = self.list_parts("%hi_slist", &list)?;
+                self.declare(
+                    "declare void @hi_print_slist_result_fields(i32, i64, i8**, i8*)",
+                );
+                self.line(format!(
+                    "call void @hi_print_slist_result_fields(i32 {flag}, i64 {len}, i8** {items}, i8* {error})"
+                ));
+            }
+            "%hi_dt_result" => {
+                let datetime = self.field_value(&ty, &slot, 1, "%hi_datetime");
+                let (millis, offset) = self.datetime_parts(&datetime);
+                self.declare("declare void @hi_print_dt_result_fields(i32, i64, i64, i8*)");
+                self.line(format!(
+                    "call void @hi_print_dt_result_fields(i32 {flag}, i64 {millis}, i64 {offset}, i8* {error})"
+                ));
+            }
+            other => {
+                return Err(format!("ir_to_llvm 的 print 还不支持结果类型 {other}"));
+            }
+        }
+        Ok(())
+    }
     /// 插值 → 一个 `i8*` 字符串（`hi_fmt_*` 系列边算边拼，与 C 后端同一套运行时）。
     fn emit_interpolation(
         &mut self,
@@ -2306,6 +2938,12 @@ impl<'a> Generator<'a> {
         arms: &[crate::ir::MatchArm],
     ) -> Result<(), String> {
         let (code, ty) = self.emit_value(scrutinee)?;
+        // 结果聚合：判的是 is_err 字段，不是标量相等。它的「匹配值」根本不是
+        // 一个整数——硬塞进下面的 i64 比较会读错字节（而且 Ok/Err 的编号在
+        // union 变体表里也不存在）。所以先分流。
+        if is_result_aggregate(&ty) {
+            return self.emit_result_switch(&ty, code, arms);
+        }
         // 变体比较统一在 i64 上做（Boolean 的 i32 在这里没有意义，但别的类型也不许）。
         let value_ty = match ty.as_str() {
             "i64" => "i64",
@@ -2372,6 +3010,101 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
+
+    /// 结果聚合上的 `switch`：按 `is_err` 分流，并把载荷绑进分支槽。
+    ///
+    /// 分支模式只有三种合法形态：`Ok(载荷)` / `Err(载荷)` / `_`。别的（例如
+    /// union 常量模式）在结果类型上没有意义——明确报错，而不是去比字段 0 的字节。
+    fn emit_result_switch(
+        &mut self,
+        ty: &str,
+        value: String,
+        arms: &[crate::ir::MatchArm],
+    ) -> Result<(), String> {
+        if arms.is_empty() {
+            return Ok(());
+        }
+        let ty = ty.to_string();
+        let slot = self.spill(&ty, &value);
+        let payload_ty = result_payload_llvm(&ty).unwrap_or("i64").to_string();
+        self.block_seq += 1;
+        let group = self.block_seq;
+        let end = format!("swend{group}");
+        self.line(format!("br label %swtest{group}_0"));
+        for (index, arm) in arms.iter().enumerate() {
+            let test = format!("swtest{group}_{index}");
+            let arm_label = format!("swarm{group}_{index}");
+            let next = if index + 1 < arms.len() {
+                format!("swtest{group}_{}", index + 1)
+            } else {
+                end.clone()
+            };
+            self.line(format!("{test}:"));
+            // `_` 无条件命中；`Ok` / `Err` 都比较 is_err 字段，只是期望值不同。
+            match &arm.pattern {
+                crate::ir::Pattern::Wildcard => {
+                    self.line(format!("br label %{arm_label}"));
+                }
+                crate::ir::Pattern::Variant { name, .. } => {
+                    let want = match name.as_str() {
+                        "Ok" => "0",
+                        "Err" => "1",
+                        other => {
+                            return Err(format!(
+                                "结果类型 {ty} 上没有变体 {other}（只有 Ok / Err）"
+                            ));
+                        }
+                    };
+                    let flag = self.field_value(&ty, &slot, 0, "i32");
+                    let compare = self.temp();
+                    self.line(format!("{compare} = icmp eq i32 {flag}, {want}"));
+                    self.line(format!("br i1 {compare}, label %{arm_label}, label %{next}"));
+                }
+                other => {
+                    return Err(format!(
+                        "ir_to_llvm 的结果聚合 switch 只支持 Ok(..) / Err(..) / _（实际是 {other:?}）"
+                    ));
+                }
+            }
+            self.line(format!("{arm_label}:"));
+            // 载荷绑定：取出字段存进分支槽。槽在分支入口 `alloca`——每个分支
+            // 只执行一次，不会像循环体那样让栈增长。
+            if let crate::ir::Pattern::Variant {
+                name,
+                payload: Some((payload_slot, _)),
+            } = &arm.pattern
+            {
+                let (field, field_ty) = if name == "Err" {
+                    (2u32, "i8*".to_string())
+                } else {
+                    (1u32, payload_ty.clone())
+                };
+                let extracted = self.field_value(&ty, &slot, field, &field_ty);
+                self.slot_llvm_types.insert(payload_slot.0, field_ty.clone());
+                self.declared.insert(payload_slot.0);
+                let pointer = self.slot_name(*payload_slot);
+                self.line(format!("{pointer} = alloca {field_ty}"));
+                self.line(format!("store {field_ty} {extracted}, {field_ty}* {pointer}"));
+            }
+            match &arm.body {
+                crate::ir::MatchBody::Block(block) => self.emit_block(block)?,
+                crate::ir::MatchBody::Value(value) => {
+                    let (body_code, body_ty) = self.emit_value(value)?;
+                    if let Some(target) = self.current_return.clone() {
+                        let body_code = self.promote(body_code, &body_ty, &target)?;
+                        if target == "void" {
+                            self.line("ret void".to_string());
+                        } else {
+                            self.line(format!("ret {target} {body_code}"));
+                        }
+                    }
+                }
+            }
+            self.line(format!("br label %{end}"));
+        }
+        self.line(format!("{end}:"));
+        Ok(())
+    }
     /// 一个 `switch` 模式的常量值。
     ///
     /// 目前只支持常量模式（`.name`）；带载荷的变体模式（`Ok(v)`）要等
@@ -2505,6 +3238,27 @@ impl<'a> Generator<'a> {
                         "{pointer} = getelementptr %hi_cell, %hi_cell* {cell}, i32 0, i32 0"
                     ));
                     return Ok((pointer, "i64".to_string()));
+                }
+                // 结果聚合的字段：`t.value`（Ok 载荷）、`t.error`（Err 文本）、
+                // `t.is_err`（标志位）。`?` 传播取的就是 `t.value`，switch 的载荷
+                // 绑定走的是同一批序号——两处只此一份，读的类型才不会分叉。
+                if is_result_aggregate(&base_ty) {
+                    let payload = result_payload_llvm(&base_ty).unwrap_or("i64");
+                    let (index, field_ty) = match name.as_str() {
+                        "value" => (1u32, payload),
+                        "error" => (2u32, "i8*"),
+                        "is_err" => (0u32, "i32"),
+                        other => {
+                            return Err(format!(
+                                "ir_to_llvm 的结果类型 {base_ty} 没有字段 {other}"
+                            ));
+                        }
+                    };
+                    let pointer = self.temp();
+                    self.line(format!(
+                        "{pointer} = getelementptr {base_ty}, {base_ty}* {base_pointer}, i32 0, i32 {index}"
+                    ));
+                    return Ok((pointer, field_ty.to_string()));
                 }
                 // 容器的 .length：列表与映射的布局都是 `{ i64 长度, ... }`，
                 // 长度恒在第 0 槽。
@@ -2829,6 +3583,142 @@ impl<'a> Generator<'a> {
                 ));
                 Ok((out, "i64".to_string()))
             }
+            // ---- 正则（原生模块的适配层，与 C 后端同一批入口） ----
+            ("%hi_regex*", "isMatch") => {
+                let text = self.method_arg(args, 0, "Regex.isMatch 需要一个文本实参")?;
+                self.declare("declare i32 @hi_regex_is_match_text(%hi_regex*, i8*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i32 @hi_regex_is_match_text(%hi_regex* {receiver_code}, i8* {text})"
+                ));
+                Ok((out, "i32".to_string()))
+            }
+            ("%hi_regex*", "findAll") => {
+                let text = self.method_arg(args, 0, "Regex.findAll 需要一个文本实参")?;
+                let length = self.out_param("i64");
+                let items = self.out_param("i8**");
+                self.declare("declare void @hi_regex_find_all_ptr(%hi_regex*, i8*, i64*, i8***)");
+                self.line(format!(
+                    "call void @hi_regex_find_all_ptr(%hi_regex* {receiver_code}, i8* {text}, i64* {length}, i8*** {items})"
+                ));
+                let count = self.load_slot("i64", &length);
+                let pointer = self.load_slot("i8**", &items);
+                Ok((
+                    self.build_sequence(
+                        "%hi_slist",
+                        &[("i64", &count), ("i8**", &pointer)],
+                    ),
+                    "%hi_slist".to_string(),
+                ))
+            }
+            ("%hi_regex*", "replace") => {
+                let text = self.method_arg(args, 0, "Regex.replace 需要一个文本实参")?;
+                let with = self.method_arg(args, 1, "Regex.replace 需要一个替换文本")?;
+                self.declare("declare i8* @hi_regex_replace_text(%hi_regex*, i8*, i8*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i8* @hi_regex_replace_text(%hi_regex* {receiver_code}, i8* {text}, i8* {with})"
+                ));
+                Ok((out, "i8*".to_string()))
+            }
+            // ---- 时间：%hi_datetime 只有一个来源（拆成毫秒 + 偏移） ----
+            ("%hi_datetime", name @ ("toIso" | "toDate" | "toTime")) => {
+                let (millis, offset) = self.datetime_parts(&receiver_code);
+                // `toIso(zulu: Boolean = false)`：真值时走 FORMAT_ISO_Z（UTC 写 Z）。
+                let kind = match name {
+                    "toIso" => match args.first() {
+                        Some(argument) => {
+                            let (code, ty) = self.emit_value(&argument.value)?;
+                            let flag = self.branch_flag(code, &ty)?;
+                            let selected = self.temp();
+                            self.line(format!(
+                                "{selected} = select i1 {flag}, i32 {}, i32 {}",
+                                crate::time::FORMAT_ISO_Z,
+                                crate::time::FORMAT_ISO
+                            ));
+                            selected
+                        }
+                        None => crate::time::FORMAT_ISO.to_string(),
+                    },
+                    "toDate" => crate::time::FORMAT_DATE.to_string(),
+                    _ => crate::time::FORMAT_TIME.to_string(),
+                };
+                let text = self.datetime_format(&millis, &offset, &kind)?;
+                Ok((text, "i8*".to_string()))
+            }
+            (
+                "%hi_datetime",
+                part @ ("year" | "month" | "day" | "hour" | "minute" | "second" | "weekday"),
+            ) => {
+                let (millis, offset) = self.datetime_parts(&receiver_code);
+                let code = match part {
+                    "year" => crate::time::PART_YEAR,
+                    "month" => crate::time::PART_MONTH,
+                    "day" => crate::time::PART_DAY,
+                    "hour" => crate::time::PART_HOUR,
+                    "minute" => crate::time::PART_MINUTE,
+                    "second" => crate::time::PART_SECOND,
+                    _ => crate::time::PART_WEEKDAY,
+                };
+                self.declare("declare i64 @rt_time_part(i64, i64, i32)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i64 @rt_time_part(i64 {millis}, i64 {offset}, i32 {code})"
+                ));
+                Ok((out, "i64".to_string()))
+            }
+            ("%hi_datetime", "add") => {
+                let delta =
+                    self.method_arg_as(args, 0, "%hi_duration", "DateTime.add 需要一个 Duration 实参")?;
+                let (millis, offset) = self.datetime_parts(&receiver_code);
+                let delta_millis = self.duration_millis(&delta);
+                let out = self.out_param("i64");
+                self.declare("declare i32 @rt_time_add(i64, i64, i64*)");
+                self.line(format!(
+                    "call i32 @rt_time_add(i64 {millis}, i64 {delta_millis}, i64* {out})"
+                ));
+                // 偏移不变：`add` 只在时间轴上平移（与 C 的 hi_time_add 同形）。
+                let value = self.load_slot("i64", &out);
+                Ok((
+                    self.build_datetime(&value, &offset),
+                    "%hi_datetime".to_string(),
+                ))
+            }
+            ("%hi_datetime", "until") => {
+                let other =
+                    self.method_arg_as(args, 0, "%hi_datetime", "DateTime.until 需要另一个 DateTime")?;
+                let (millis, _) = self.datetime_parts(&receiver_code);
+                let (other_millis, _) = self.datetime_parts(&other);
+                let out = self.out_param("i64");
+                self.declare("declare i32 @rt_time_until(i64, i64, i64*)");
+                self.line(format!(
+                    "call i32 @rt_time_until(i64 {millis}, i64 {other_millis}, i64* {out})"
+                ));
+                let value = self.load_slot("i64", &out);
+                Ok((
+                    self.build_aggregate("%hi_duration", &[(0, "i64".to_string(), value)]),
+                    "%hi_duration".to_string(),
+                ))
+            }
+            ("%hi_duration", "toMillis") => {
+                let millis = self.duration_millis(&receiver_code);
+                Ok((millis, "i64".to_string()))
+            }
+            ("%hi_duration", method @ ("toSeconds" | "toMinutes" | "toHours" | "toDays")) => {
+                let millis = self.duration_millis(&receiver_code);
+                // 与 C 后端同形：先转 double 再除，**不是**整数除法
+                // （`toMinutes` 要保留小数：120000ms → 2.0 / 这里输出 `120.0` 那种）。
+                let divisor = match method {
+                    "toSeconds" => "1000.0",
+                    "toMinutes" => "60000.0",
+                    "toHours" => "3600000.0",
+                    _ => "86400000.0",
+                };
+                let width = self.promote(millis, "i64", "double")?;
+                let out = self.temp();
+                self.line(format!("{out} = fdiv double {width}, {divisor}"));
+                Ok((out, "double".to_string()))
+            }
             // 用户类型上的方法：类方法 / 记录 extend / 接口默认方法。
             //
             // 分派键是 (self 的 LLVM 类型, 方法名)——与 plan_methods 算出的表
@@ -2880,6 +3770,58 @@ impl<'a> Generator<'a> {
         }
     }
 
+    /// 一个内建的**值**实参：已求值，按目标类型转换一次；缺参就报错（不给默认值）。
+    fn builtin_arg(
+        &mut self,
+        rendered: &[(String, String)],
+        index: usize,
+        target: &str,
+        message: &str,
+    ) -> Result<String, String> {
+        let (code, ty) = rendered
+            .get(index)
+            .cloned()
+            .ok_or_else(|| message.to_string())?;
+        self.promote(code, &ty, target)
+    }
+
+    /// `rt_time_format` + 拷进插值池：时间格式化文本的共同出口。
+    ///
+    /// 缓冲区是函数级共用的一块栈缓冲（`scratch`），所以结果必须立刻拷一份到
+    /// 轮转池——同一函数里第二次格式化会覆盖它，而上一个结果的寿命要跨语句。
+    fn datetime_format(&mut self, millis: &str, offset: &str, kind: &str) -> Result<String, String> {
+        let buffer = self.scratch("[64 x i8]");
+        let pointer = self.temp();
+        self.line(format!(
+            "{pointer} = getelementptr inbounds [64 x i8], [64 x i8]* {buffer}, i64 0, i64 0"
+        ));
+        self.declare("declare i64 @rt_time_format(i64, i64, i32, i8*, i64)");
+        let written = self.temp();
+        self.line(format!(
+            "{written} = call i64 @rt_time_format(i64 {millis}, i64 {offset}, i32 {kind}, i8* {pointer}, i64 64)"
+        ));
+        self.declare("declare i8* @hi_fmt_begin()");
+        self.declare("declare void @hi_fmt_str(i8*, i8*)");
+        let text = self.temp();
+        self.line(format!("{text} = call i8* @hi_fmt_begin()"));
+        self.line(format!("call void @hi_fmt_str(i8* {text}, i8* {pointer})"));
+        Ok(text)
+    }
+
+    /// 方法的一个值实参，按**指定类型**转换（例如 `add(Duration)` 的聚合）。
+    fn method_arg_as(
+        &mut self,
+        args: &[crate::ir::Arg],
+        index: usize,
+        target: &str,
+        message: &str,
+    ) -> Result<String, String> {
+        let Some(argument) = args.get(index) else {
+            return Err(message.to_string());
+        };
+        let (code, ty) = self.emit_value(&argument.value)?;
+        self.promote(code, &ty, target)
+    }
     /// 方法的一个**值**实参：求值并按目标类型转一次。缺参就报错（不给默认值）。
     fn method_arg(
         &mut self,
@@ -3029,6 +3971,38 @@ impl<'a> Generator<'a> {
         out.push_str("%hi_val = type { i64, i64, double, i8* }\n");
         out.push_str("%hi_map = type { i64, i8**, %hi_val* }\n");
         out.push_str("%hi_opt_int = type { i32, i64 }\n");
+        out.push_str("%hi_opt_str = type { i32, i8* }\n");
+        // 时间族：`hi_datetime` / `hi_duration` 在 C 侧分别是结构体与标量 typedef
+        // （见 cbackend.rs 的嵌入前导）。这里按「两个 i64 字段」与「一个 i64 字段」发，
+        // 它们只在**本模块内部**流动——跨运行时边界时一律拆成毫秒标量
+        // （`rt_time_*` 的形参就是 i64），所以不必与 C 的 typedef 同形。
+        out.push_str("%hi_datetime = type { i64, i64 }\n");
+        out.push_str("%hi_duration = type { i64 }\n");
+        // 不透明句柄：内存布局由 Rust 侧决定（C 侧同样只有 `hi_regex*` / `hi_json*`）。
+        out.push_str("%hi_regex = type opaque\n");
+        out.push_str("%hi_json = type opaque\n");
+        // Result 一族（0034 §1 的七种 + 时间）。字段顺序逐一对齐
+        // cbackend_runtime.c / cbackend_native.c 的 typedef：
+        //   hi_result          { int is_err; hi_int value; const char *error; void *obj }
+        //   hi_fresult         { int is_err; double value; const char *error }
+        //   hi_str_result      { int is_err; const char *value; const char *error }
+        //   hi_slist_result    { int is_err; hi_slist value; const char *error }
+        //   hi_regex_result    { int is_err; hi_regex *value; const char *error }
+        //   hi_json_result     { int is_err; hi_json *value; const char *error;
+        //                        const char *path; hi_int position; int has_position }
+        //   hi_json_str_result { int is_err; const char *text; ...同上四项 }
+        //   hi_dt_result       { int is_err; hi_datetime value; const char *error }
+        //
+        // **`hi_json_str_result` 的载荷字段叫 `text`，其余叫 `value`** —— 这是实测差异
+        // （0034 §1），不是笔误；本文件按字段序号取，名字只影响注释。
+        out.push_str("%hi_result = type { i32, i64, i8*, i8* }\n");
+        out.push_str("%hi_fresult = type { i32, double, i8* }\n");
+        out.push_str("%hi_str_result = type { i32, i8*, i8* }\n");
+        out.push_str("%hi_slist_result = type { i32, %hi_slist, i8* }\n");
+        out.push_str("%hi_regex_result = type { i32, %hi_regex*, i8* }\n");
+        out.push_str("%hi_json_result = type { i32, %hi_json*, i8*, i8*, i64, i32 }\n");
+        out.push_str("%hi_json_str_result = type { i32, i8*, i8*, i8*, i64, i32 }\n");
+        out.push_str("%hi_dt_result = type { i32, %hi_datetime, i8* }\n");
         out.push_str("%hi_cell = type { i64 }\n");
         // 记录 / 类的结构体：字段顺序就是构造实参与字段访问的序号依据，
         // 必须与 C 后端的 typedef 逐字段一致（否则同一个 .henosis 两个后端
@@ -3071,18 +4045,20 @@ impl<'a> Generator<'a> {
 /// 只做「文档这么写的类型，在 LLVM 里长什么样」这一层翻译——与 `llvm.rs` 的
 /// `return_text_to_llvm_ty` 同一条判据（0034 D8：共享输入，不共享表示）。
 ///
-/// 返回 `None` 表示**本后端还没有唯一表示**，三种情况都走这一条：
+/// 返回 `None` 表示**本后端还没有唯一表示**，两种情况走这一条：
 ///
 /// 1. 泛型占位（`T` / `U`）——具体类型由实参决定，签名里看不出来；
-/// 2. `Result<…>`——本生成器还没有 `%hi_result` 一族聚合，用到了才建；
-/// 3. 后端表示尚不存在（`Json` / `DateTime` / `Duration` / `Path`）。
+/// 2. 后端表示尚不存在（`Path` / `Url` / `Iter<…>` 一类）。
 ///
-/// **这三条都必须返回 `None` 而不是某个默认类型**：返回 `i64` 等于宣称「它是整数」，
+/// **这两种都必须返回 `None` 而不是某个默认类型**：返回 `i64` 等于宣称「它是整数」，
 /// 于是交叉校验会拿一个凭空的断言去核对真实产物。
+///
+/// `Result<…>` 按**载荷**映射到八种聚合之一（`result_aggregate_of_text`）——
+/// 这是 0034 §1 那张表在 LLVM 侧的落点。
 fn builtin_return_text_to_llvm(text: &str) -> Option<String> {
     let trimmed = text.trim();
-    if crate::stdlib_types::result_payloads(trimmed).is_some() {
-        return None;
+    if let Some((ok, err)) = crate::stdlib_types::result_payloads(trimmed) {
+        return Some(result_aggregate_of_text(ok, err).to_string());
     }
     if let Some(inner) = trimmed.strip_suffix('?') {
         return match inner.trim() {
@@ -3107,6 +4083,11 @@ fn builtin_return_text_to_llvm(text: &str) -> Option<String> {
         "String" => "i8*",
         "Boolean" => "i32",
         "None" => "void",
+        // 时间 / 正则 / JSON 的具名返回（非 Result 形态，例如 `DateTime.now`）。
+        "DateTime" => "%hi_datetime",
+        "Duration" => "%hi_duration",
+        "Regex" => "%hi_regex*",
+        "Json" => "%hi_json*",
         _ => return None,
     };
     Some(mapped.to_string())
@@ -3134,6 +4115,126 @@ fn ir_type_of(ty: &Ty) -> String {
         // 所以这里不需要看 K / V。
         Ty::Map(..) => "%hi_map".to_string(),
         _ => "i64".to_string(),
+    }
+}
+
+/// 「这个 `Ty` 说不清本后端的表示」。
+///
+/// 两种情形：`Unknown`（下降阶段没推出来），以及 `Named("Result")`——
+/// 那是 `?` 传播给临时槽的**占位名**（`lower_try`），不带载荷信息。
+/// 两者的处理一致：交给初值的实际类型，绝不兜底成 `i64`。
+fn undecided_type(ty: &Ty) -> bool {
+    matches!(ty, Ty::Unknown) || matches!(ty, Ty::Named(name) if name == "Result")
+}
+
+/// 标准库的具名类型 → LLVM 表示。
+///
+/// 只在用户没有同名记录 / 类时生效（`llvm_type` 先查 `named_types`）——
+/// 与 C 后端「先查用户布局、再查标准库类型名」的顺序一致。
+fn stdlib_named_llvm(name: &str) -> Option<&'static str> {
+    match name {
+        "DateTime" => Some("%hi_datetime"),
+        "Duration" => Some("%hi_duration"),
+        "Regex" => Some("%hi_regex*"),
+        "Json" => Some("%hi_json*"),
+        _ => None,
+    }
+}
+
+/// 结果聚合的 Ok 载荷在 LLVM 里的类型（字段 1）。
+///
+/// `None` 表示**不是**结果聚合——调用方据此分流，而不是猜。
+/// 载荷类型是「解箱 / 绑定 `Ok(v)` / 打印」三处的唯一依据。
+fn result_payload_llvm(aggregate: &str) -> Option<&'static str> {
+    match aggregate {
+        "%hi_result" => Some("i64"),
+        "%hi_fresult" => Some("double"),
+        // hi_str_result 的字段叫 value、hi_json_str_result 的叫 text，两者都是文本。
+        "%hi_str_result" | "%hi_json_str_result" => Some("i8*"),
+        "%hi_slist_result" => Some("%hi_slist"),
+        "%hi_regex_result" => Some("%hi_regex*"),
+        "%hi_json_result" => Some("%hi_json*"),
+        "%hi_dt_result" => Some("%hi_datetime"),
+        _ => None,
+    }
+}
+
+/// 是不是结果聚合（带 `is_err` 标志位的那一族）。
+fn is_result_aggregate(ty: &str) -> bool {
+    result_payload_llvm(ty).is_some()
+}
+
+
+/// `Ty::Result(ok, err)` → 聚合表示（按载荷选，与 C 后端同一判据）。
+///
+/// 错误类型是判别依据里最稳的一维（`JsonError` / `TimeError` / `RegexError`），
+/// 先看它再看 Ok 载荷——只看「是 Result」不够：`Result<String, FsError>` 与
+/// `Result<String, JsonError>` 是两种不同的聚合。
+fn result_aggregate_of_tys(ok: &Ty, err: &Ty) -> &'static str {
+    if let Ty::Named(name) = err {
+        match name.as_str() {
+            "JsonError" => return "%hi_json_result",
+            "TimeError" => return "%hi_dt_result",
+            "RegexError" => return "%hi_regex_result",
+            _ => {}
+        }
+    }
+    match ok {
+        Ty::Text => "%hi_str_result",
+        Ty::Num => "%hi_fresult",
+        Ty::Named(name) => match name.as_str() {
+            "DateTime" => "%hi_dt_result",
+            "Regex" => "%hi_regex_result",
+            "Json" => "%hi_json_result",
+            _ => "%hi_result",
+        },
+        Ty::List(inner) if matches!(inner.as_ref(), Ty::Text) => "%hi_slist_result",
+        _ => "%hi_result",
+    }
+}
+
+/// `docs/stdlib` 的 `Result<Ok, Err>` 原文 → 聚合表示。
+///
+/// 与 [`result_aggregate_of_tys`] 是**同一条判据的两种输入**：那边读 `Ty`，
+/// 这边读文档签名原文。两处都在，是因为用户函数的 `Ty` 已经降好了，
+/// 而内建只有文档文本——让谁去反推另一边都会多一条会漂的路径。
+fn result_aggregate_of_text(ok: &str, err: &str) -> &'static str {
+    let err = err.trim();
+    match err {
+        "JsonError" => return "%hi_json_result",
+        "TimeError" => return "%hi_dt_result",
+        "RegexError" => return "%hi_regex_result",
+        _ => {}
+    }
+    let ok = ok.trim();
+    if ok.starts_with("List<") {
+        return "%hi_slist_result";
+    }
+    match ok {
+        "String" => "%hi_str_result",
+        "Number" => "%hi_fresult",
+        "DateTime" => "%hi_dt_result",
+        "Regex" => "%hi_regex_result",
+        "Json" => "%hi_json_result",
+        _ => "%hi_result",
+    }
+}
+
+/// `Ok(v)` 的载荷 LLVM 类型 → 聚合表示。
+///
+/// 与 [`result_aggregate_of_tys`] / [`result_aggregate_of_text`] 是同一条判据的
+/// 第三种输入：那两处按**静态类型**选，这里按**已经生成出来的值类型**选。
+/// 三处必须一致——`Ok(7)` 与 `7` 落到同一个聚合，才不会出现「声明是 A、构造是 B」。
+fn ok_result_aggregate(payload_ty: &str) -> &'static str {
+    match payload_ty {
+        "i64" => "%hi_result",
+        "double" => "%hi_fresult",
+        "i8*" => "%hi_str_result",
+        "%hi_slist" => "%hi_slist_result",
+        "%hi_regex*" => "%hi_regex_result",
+        "%hi_json*" => "%hi_json_result",
+        "%hi_datetime" => "%hi_dt_result",
+        _ => "%hi_result",
     }
 }
 
