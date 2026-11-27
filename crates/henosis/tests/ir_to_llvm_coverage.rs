@@ -233,3 +233,84 @@ fn ir_to_llvm_runs_match_c_backend() {
         failures.join("\n\n")
     );
 }
+/// **`-O0` 下的运行结果也必须与 C 后端一致。**
+///
+/// 这条不是重复上面那条，而是补它的盲区。`ir_to_llvm_runs_match_c_backend` 用 clang
+/// 的默认优化级别；而默认优化级别会**掩盖**某些缺陷：
+///
+/// 旧 LLVM 后端有个真实例子——布尔槽写 4 字节、读 8 字节。`-O2` 的常量折叠从 4 字节
+/// 的 alloca 直接推出正确值，输出完全正确；`-O0` 才暴露（输出 `4294967297`）。
+/// **只在默认优化级别下测，等于让编译器替你把 bug 藏起来。**
+///
+/// clang 不可用时跳过。
+#[test]
+fn ir_to_llvm_runs_match_c_backend_without_optimization() {
+    let Some(clang) = clang() else {
+        return;
+    };
+    let directory = scratch_dir("henosis-ir-to-llvm-run-o0");
+    std::fs::create_dir_all(&directory).expect("建不了临时目录");
+    let mut failures = Vec::new();
+    for name in COVERED {
+        let path = runnable_dir().join(name);
+        let src = std::fs::read_to_string(&path).expect("读不到用例");
+        let Ok(mir) = henosis::lower::lower_source(&src) else {
+            continue;
+        };
+        let Ok(ir) = henosis::ir_to_llvm::compile(&mir) else {
+            continue;
+        };
+        let ll = directory.join("probe.ll");
+        let exe = directory.join("probe.exe");
+        std::fs::write(&ll, &ir).expect("写不了 .ll");
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cbackend_runtime.c");
+        // 唯一的区别：加 `-O0`。
+        let built = Command::new(&clang)
+            .arg("-O0")
+            .arg(&ll)
+            .arg(&runtime)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("跑不了 clang");
+        if !built.status.success() {
+            failures.push(format!(
+                "{name}: -O0 链接失败\n{}",
+                String::from_utf8_lossy(&built.stderr)
+            ));
+            continue;
+        }
+        let output = Command::new(&exe).output().expect("跑不了产物");
+        let produced = String::from_utf8_lossy(&output.stdout).to_string();
+        // 参照也用 `-O0` 编译，两边优化级别一致才可比。
+        let Ok(c_source) = henosis::cbackend::compile(&src) else {
+            continue;
+        };
+        let c_path = directory.join("probe.c");
+        let c_exe = directory.join("probe-c.exe");
+        std::fs::write(&c_path, &c_source).expect("写不了 .c");
+        let c_built = Command::new(&clang)
+            .arg("-O0")
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&c_exe)
+            .output()
+            .expect("跑不了 clang");
+        if !c_built.status.success() {
+            continue;
+        }
+        let reference = Command::new(&c_exe).output().expect("跑不了 C 产物");
+        let expected = String::from_utf8_lossy(&reference.stdout).to_string();
+        if produced != expected {
+            failures.push(format!(
+                "{name}: -O0 下输出不一致\n  IR 路径: {produced:?}\n  C  路径: {expected:?}"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} 个用例在 -O0 下运行结果不一致:\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
