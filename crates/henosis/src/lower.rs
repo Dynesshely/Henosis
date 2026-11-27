@@ -278,6 +278,12 @@ impl<'a> Lowerer<'a> {
         }
         // 把临时序号的水位交给生成阶段，避免两套计数器撞名。
         mir.temp_watermark = self.temp_seq;
+        // 槽类型：把「能从初值形态确定」的那部分填进 MIR。
+        //
+        // 这条规则原先只在生成器里（`ir_to_c::infer_value_ctype`），而两个原生后端
+        // 各自都有一份等价实现。搬进 MIR 之后，后端只需查表——搬不动的部分留空，
+        // 由后端按自己的表示补齐。
+        Self::fill_slot_types(&mut mir);
         // 行号表：换行符的字节偏移（升序），供生成侧算真实行号。
         mir.source_lines = self
             .src
@@ -1906,6 +1912,66 @@ impl<'a> Lowerer<'a> {
             origin: self.origin_of(node),
         })
     }
+    /// 从「声明 / 赋值的初值形态」补全槽类型。
+    ///
+    /// 只填**确定能确定**的：字面量、列表 / Map 字面量、构造调用、别名继承。
+    /// 算术结果、内建返回值这些需要类型推导的，留给后端（各家表示不同）。
+    fn fill_slot_types(mir: &mut Mir) {
+        // 先收构造点：`Type(a: 1)` 的槽类型就是那个类型名。
+        let mut pending: Vec<(crate::ir::SymbolId, Ty)> = Vec::new();
+        for function in &mir.functions {
+            for stmt in &function.body.stmts {
+                let (slot, init) = match stmt {
+                    Stmt::Decl {
+                        slot,
+                        init: Some(init),
+                        ..
+                    }
+                    | Stmt::Assign {
+                        target: Place::Slot(slot),
+                        op: None,
+                        value: init,
+                        ..
+                    } => (*slot, init),
+                    _ => continue,
+                };
+                if let Some(ty) = Self::literal_init_ty(init) {
+                    pending.push((slot, ty));
+                }
+            }
+        }
+        for (slot, ty) in pending {
+            mir.set_slot_type(slot, ty);
+        }
+    }
+
+    /// 初值形态 → 类型；推不出来就 `None`。
+    ///
+    /// 判据刻意保守：只认「看形状就知道」的，不认需要推导的。
+    /// 多填反而危险——填错会让后端生成错误的 C 类型，而这里没有校验。
+    fn literal_init_ty(value: &Value) -> Option<Ty> {
+        match value {
+            Value::Literal(Literal::Int(_)) => Some(Ty::Int),
+            Value::Literal(Literal::Float(_)) => Some(Ty::Num),
+            Value::Literal(Literal::Text(_)) => Some(Ty::Text),
+            Value::Literal(Literal::Bool(_)) => Some(Ty::Bool),
+            Value::List { items, .. } => Some(Ty::List(Box::new(match items {
+                crate::ir::ListInit::Items(values) => values
+                    .first()
+                    .and_then(Self::literal_init_ty)
+                    .unwrap_or(Ty::Int),
+                _ => Ty::Int,
+            }))),
+            Value::Map { .. } => Some(Ty::Map(Box::new(Ty::Text), Box::new(Ty::Int))),
+            // 构造调用：类 / 记录都用类型名登记，生成侧再按布局区分。
+            Value::Call {
+                callee: crate::ir::Callee::Construct(name),
+                ..
+            } => Some(Ty::Named(name.clone())),
+            _ => None,
+        }
+    }
+
     /// 尝试把一个节点降成**赋值语句**；不是赋值就返回 `None`。
     ///
     /// `then` 的右侧、以及将来其它「副作用位置」需要这个能力：

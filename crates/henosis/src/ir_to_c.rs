@@ -580,8 +580,12 @@ impl Generator {
                     Some(init) => self.emit_value(init)?,
                     None => "0".to_string(),
                 };
-                // 初值类型推断走统一入口（历史上 Decl / Assign 分头维护，漏过三次）。
-                if let Some(init) = init {
+                // 类型：**优先查 MIR**（下降阶段已登记的），查不到才退回生成器推断。
+                // 每把一条规则搬进 `lower::fill_slot_types`，这里就少一条要维护的副本。
+                if let Some(ty) = mir.slot_type(*slot) {
+                    self.slot_types
+                        .insert(slot.0, self.param_ctype(ty.clone()));
+                } else if let Some(init) = init {
                     if let Some(ty) = self.infer_value_ctype(init) {
                         self.slot_types.insert(slot.0, ty);
                     }
@@ -609,8 +613,11 @@ impl Generator {
             } => {
                 let name = self.slot_name(*slot, mir)?;
                 let code = self.emit_value(value)?;
-                // 初值类型推断走统一入口（Decl 与 Assign 共用 infer_value_ctype）。
-                if let Some(ty) = self.infer_value_ctype(value) {
+                // 类型：优先查 MIR，查不到才退回生成器推断（与 Decl 同一套优先级）。
+                if let Some(ty) = mir.slot_type(*slot) {
+                    self.slot_types
+                        .insert(slot.0, self.param_ctype(ty.clone()));
+                } else if let Some(ty) = self.infer_value_ctype(value) {
                     self.slot_types.insert(slot.0, ty);
                 }
                 // 初值是闭包的变量不生成 C 变量：旧路径把 lambda 变量直接当函数名用
