@@ -60,6 +60,20 @@
 | `Duration.seconds` | `Duration.seconds(n: Integer) -> Duration` | 秒数构造；等价于 `Duration.of(seconds: n)` 与 `Time.duration("s", n)` |
 | `Duration.parse` | `Duration.parse(s: String) -> Result<Duration, TimeError>` | ISO-8601 duration，如 `"P1DT2H"` |
 | `Duration.to` | `d.to(.milliseconds) -> Integer` | 换算为整数单位，向零截断 |
+| `DateTime.toDate` | `t.toDate() -> String` | 只取日期部分（`YYYY-MM-DD`），便捷形态 |
+| `DateTime.toTime` | `t.toTime() -> String` | 只取时间部分（`HH:MM:SS`），便捷形态 |
+| `DateTime.year` | `t.year() -> Integer` | 等价于 `t.part(.year)`，便捷形态 |
+| `DateTime.month` | `t.month() -> Integer` | 等价于 `t.part(.month)`，便捷形态 |
+| `DateTime.day` | `t.day() -> Integer` | 等价于 `t.part(.day)`，便捷形态 |
+| `DateTime.hour` | `t.hour() -> Integer` | 等价于 `t.part(.hour)`，便捷形态 |
+| `DateTime.minute` | `t.minute() -> Integer` | 等价于 `t.part(.minute)`，便捷形态 |
+| `DateTime.second` | `t.second() -> Integer` | 等价于 `t.part(.second)`，便捷形态 |
+| `DateTime.weekday` | `t.weekday() -> Integer` | 等价于 `t.part(.weekday)`，便捷形态 |
+| `Duration.toMillis` | `d.toMillis() -> Integer` | 等价于 `d.to(.milliseconds)`，便捷形态 |
+| `Duration.toSeconds` | `d.toSeconds() -> Number` | 等价于 `d.to(.seconds)`，便捷形态 |
+| `Duration.toMinutes` | `d.toMinutes() -> Number` | 等价于 `d.to(.minutes)`，便捷形态 |
+| `Duration.toHours` | `d.toHours() -> Number` | 等价于 `d.to(.hours)`，便捷形态 |
+| `Duration.toDays` | `d.toDays() -> Number` | 等价于 `d.to(.days)`，便捷形态 |
 | `unix` | `t.unix -> Integer` | 自 epoch 的秒数（属性，不带括号） |
 | `fromUnix` | `DateTime.fromUnix(seconds: Integer) -> DateTime` | 从秒数构造，偏移为 UTC |
 | `now`（别名） | `Time.now(offsetMinutes: Integer = 0) -> DateTime` | `DateTime.now()` 的等价别名；给非 0 偏移是低层形式，等价于再 `at(...)` |

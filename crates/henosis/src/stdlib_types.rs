@@ -61,6 +61,9 @@ pub const BACKEND_ONLY: &[&str] = &[
     "Log.warn",
     "Log.error",
     "Json.stringify",
+    "DateTime.format",
+    "DateTime.unixMillis",
+    "DateTime.inZone",
 ];
 
 /// 内建成员的返回类型（查生成的签名表）。

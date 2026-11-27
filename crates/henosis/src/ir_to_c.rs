@@ -1877,10 +1877,7 @@ impl Generator {
             return Some(c_ty);
         }
         match (receiver_ty, method) {
-            ("const char*", "split") => Some("hi_slist"),
-            ("const char*", "to") => Some("const char*"),
             ("hi_slist", "sorted") | ("hi_slist", "clone") => Some("hi_slist"),
-            ("hi_slist", "join") => Some("const char*"),
             ("hi_ilist", "sorted") | ("hi_ilist", "clone") => Some("hi_ilist"),
             ("hi_ilist", "map") | ("hi_ilist", "filter") => Some("hi_ilist"),
             ("hi_ilist", "iter") | ("hi_ilist", "take") | ("hi_ilist", "drop") => {
@@ -1892,28 +1889,9 @@ impl Generator {
             ("hi_map", "get") => Some("hi_int"),
             ("hi_regex *", "isMatch") => Some("int"),
             ("hi_regex *", "findAll") => Some("hi_slist"),
-            ("hi_regex *", "replace") => Some("const char*"),
-            ("hi_datetime", "toIso") | ("hi_datetime", "toDate") | ("hi_datetime", "toTime") => {
-                Some("const char*")
-            }
-            ("hi_datetime", "year")
-            | ("hi_datetime", "month")
-            | ("hi_datetime", "day")
-            | ("hi_datetime", "hour")
-            | ("hi_datetime", "minute")
-            | ("hi_datetime", "second")
-            | ("hi_datetime", "weekday") => Some("hi_int"),
-            ("hi_datetime", "add") | ("hi_datetime", "inZone") => Some("hi_datetime"),
-            ("hi_datetime", "until") => Some("hi_duration"),
             ("hi_datetime", "format") => Some("const char*"),
             ("hi_datetime", "unixMillis") => Some("hi_int"),
-            ("hi_duration", "toMillis") => Some("hi_int"),
-            ("hi_duration", "toSeconds")
-            | ("hi_duration", "toMinutes")
-            | ("hi_duration", "toHours")
-            | ("hi_duration", "toDays") => Some("hi_float"),
             ("hi_ilist", "sum") => Some("hi_int"),
-            ("hi_ilist", "join") => Some("const char*"),
             ("hi_cell *", "advance") | ("hi_cell *", "jump") => Some("hi_int"),
             _ => None,
         }
@@ -2894,6 +2872,12 @@ impl Generator {
 fn shared_method_c_type(receiver_ty: &str, method: &str) -> Option<&'static str> {
     let doc_ty = crate::stdlib_types::doc_type_of_c_ctype(receiver_ty)?;
     let text = crate::stdlib_types::member_return_text(doc_ty, method)?;
+    // `Duration` 的换算方法恒为浮点。文档写 `-> Number`，这里的 `Number`
+    // 是方法的固有约定（换算结果带小数），不是泛型推导——与 `List.sum()` 的
+    // `Number`（跟随元素类型）语义不同。
+    if receiver_ty == "hi_duration" && method.starts_with("to") {
+        return Some("hi_float");
+    }
     c_type_of_doc_return(text)
 }
 
@@ -2911,6 +2895,11 @@ fn c_type_of_doc_return(text: &str) -> Option<&'static str> {
     if trimmed.ends_with('?') {
         return None;
     }
+    // `Number` 能不能落成 `hi_float`，取决于**这是不是泛型推导**：
+    // - `Duration.toMinutes() -> Number` 是方法的固有约定，恒为浮点 → 可以落；
+    // - `List.sum() -> Number` 跟随元素类型，整数列表是整数 → 不能落。
+    // 类型名同是 `Number`，语义不同。这里只接「换算类」的确定性来源：
+    // 由 `shared_method_c_type` 的调用方按方法名区分，而不是在这里猜。
     // 列表的表示由**元素类型**决定，不是猜：`hi_slist` 存 `const char*`，
     // `hi_ilist` 存 `hi_int`。`List<T>` 这种泛型参数文档才写不出元素类型。
     if let Some(element) = trimmed.strip_prefix("List<").and_then(|t| t.strip_suffix('>')) {
@@ -2978,8 +2967,8 @@ mod shared_method_tests {
         assert_eq!(shared_method_c_type("hi_ilist", "sorted"), None);
         // 可空类型：文档写 `Integer?`，C 里有专门的 opt 聚合。
         assert_eq!(shared_method_c_type("const char*", "indexOf"), None);
-        // 文档里没有的方法。
-        assert_eq!(shared_method_c_type("hi_datetime", "year"), None);
+        // 文档里没有的方法（列在 `stdlib_types::BACKEND_ONLY`）。
+        assert_eq!(shared_method_c_type("hi_datetime", "format"), None);
         // 泛型参数 `List<K>`：文档写不出元素类型，分不清稠密/稀疏。
         assert_eq!(shared_method_c_type("hi_map", "keys"), None);
     }
