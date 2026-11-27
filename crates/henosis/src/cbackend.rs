@@ -259,6 +259,16 @@ pub fn runtime_prelude() -> &'static str {
     RUNTIME
 }
 
+/// 时间库前缀：只有用到 `Time` / `DateTime` / `Duration` 时才内嵌（旧路径同口径）。
+pub fn time_prelude() -> &'static str {
+    TIME_PRELUDE
+}
+
+/// 原生后端运行时（Regex / Json / Fs 等），按需内嵌。
+pub fn native_runtime() -> &'static str {
+    NATIVE_RUNTIME
+}
+
 /// Regex / JSON 的 C 适配层：只在程序用到它们时内嵌（其中的 helper 引用了
 /// `rt_regex_*` / `rt_json_*`，常驻会让所有程序都被迫链接 henosis-rt）。
 const NATIVE_RUNTIME: &str = include_str!("cbackend_native.c");
