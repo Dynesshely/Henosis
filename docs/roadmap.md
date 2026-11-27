@@ -85,7 +85,7 @@
 |---|---|---|
 | P1 | `AST → MIR`（`src/lower.rs`） | ✅ `examples/runnable` **30 / 30** 可下降；`tests/lower_coverage.rs` 守护 |
 | P2 | `MIR → C`（`src/ir_to_c.rs`），与旧直译**并存** | ✅ 旧路径能编译的示例**全部**能生成，产物规范化后逐字节相同；`tests/ir_path_parity.rs` 守护 |
-| P3 | `MIR → LLVM`（`src/ir_to_llvm.rs`） | 🟡 **12 / 30** 用例的产物与 C 后端运行输出逐字节相同 |
+| P3 | `MIR → LLVM`（`src/ir_to_llvm.rs`） | 🟡 **17 / 30** 用例的产物与 C 后端运行输出逐字节相同 |
 | P4 | 旧直译路径退役 | 未开始 |
 
 P2 的判据是「两条路径的 `.c` 规范化后逐字节相同」，规范化只允许抹平三类与语义无关的差异
@@ -178,7 +178,13 @@ P2 期间在下降阶段补上的真实缺口（都不是「生成器写法问�
 已支持的构造：入口（含纯模块的空 `main`）、四种字面量、`print` 多类型、
 `Decl` / `Assign` / 复合赋值、用户函数定义与调用、`if` / `else`、`while`、
 `for`（区间）、二元运算与比较、类型提升、`Value::Sequence`、模块级槽、
-`Callee::Method`（11 个方法）、列表字面量与下标读写、`.length`。
+`Callee::Method`、列表字面量与下标读写、`.length`、`TypeLayout`（记录 / 类）、
+`Place::Field`、`Callee::Construct`、`TypeLayout::methods`（类方法 / extend / 接口默认）、
+`Stmt::Switch` + `Value::VariantValue`、`Value::Interpolate`、`for x in xs`（整数列表）。
+
+**类型映射收口成 `Generator::llvm_type` 一个入口**（基元 → `ir_type_of`，具名 → 布局表），
+槽 / 签名 / 字段 / 方法 self 全走它。这是为了让「读写同一宽度」成为结构上的保证，
+而不是靠人记得——旧 LLVM 后端正是在这里分了两条路，才有布尔槽那个缺陷。
 
 ### 旧 LLVM 后端的两条真实缺陷（P3 期间发现）
 
