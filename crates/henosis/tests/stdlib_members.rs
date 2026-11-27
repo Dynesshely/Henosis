@@ -187,22 +187,65 @@ fn constants(src: &str) -> Vec<(String, String)> {
     out
 }
 
-/// 小写接收者 → 所属入口类型：首字母匹配入口类型名；没有匹配就退回主入口类型。
+/// 小写接收者 → 所属入口类型。
+///
+/// 两级判据：
+/// 1. **首字母匹配**：`t` → `Time`/`DateTime` 里首字母是 `t` 的那个；
+/// 2. **退到主入口**：`xs` / `s` / `m` 这类习惯写法对不上任何类型名的首字母，
+///    归给该文档的第一个入口类型。
+///
+/// 返回 `None` 表示「接收者既对不上、也不像习惯缩写」——那种情况不该猜。
+///
+/// 这条 `None` 分支是补上的：原先它无条件退到 `entries.first()`，于是
+/// 把接收者写成 `zzz` 这种明显笔误也会**归到第一个类型名下**，
+/// 不报错、测试全绿、生成表多一条挂错地方的成员——比静默丢弃更隐蔽。
 fn resolve_receiver(recv: &str, entries: &[String], facades: &[&str]) -> Option<String> {
     let first = recv.chars().next()?.to_ascii_lowercase();
-    entries
+    if let Some(found) = entries
         .iter()
         .find(|name| name.chars().next().map(|c| c.to_ascii_lowercase()) == Some(first))
-        .cloned()
-        .or_else(|| entries.first().cloned())
-        .or_else(|| facades.first().map(|name| (*name).to_string()))
+    {
+        return Some(found.clone());
+    }
+    // 习惯称谓：文档里广泛使用的一批接收者写法。**白名单**，不是猜。
+    //
+    // 为什么不用「短」当判据：`value`（5 字母）是 text.md 里 `format` 的接收者，
+    // 短判据把它拒了；而 `zzz` 这种明显笔误也是 3 字母，短判据又把它放过了。
+    // 长度不是「像不像习惯写法」的代理指标——列出来才是。
+    const HABITUAL: &[&str] = &[
+        "xs", "it", "s", "t", "d", "m", "e", "j", "a",
+        "c", "x", "n", "w", "l", "r", "u", "h", "value",
+    ];
+    if HABITUAL.contains(&recv) {
+        return entries
+            .first()
+            .cloned()
+            .or_else(|| facades.first().map(|name| (*name).to_string()));
+    }
+    None
+}
+
+/// 一篇文档的解析结果。
+struct DocParse {
+    types: BTreeMap<String, Vec<Row>>,
+    /// 函数表里**有名字、有签名，却没归到任何 owner** 的行。
+    ///
+    /// 这些是「静默丢弃」：文档写了、签名也合法，但解析规则没接住。
+    /// `Fs.` 的 14 个成员就是这样丢了很久——不报错，只表现为「补全缺一项」。
+    skipped: Vec<String>,
 }
 
 /// 解析一篇模块文档，返回 (类型, 成员表)。
 fn parse_doc(rel: &str, src: &str, facades: &[&str]) -> BTreeMap<String, Vec<Row>> {
+    parse_doc_reported(rel, src, facades).types
+}
+
+/// 同 [`parse_doc`]，但把丢掉的行一并带出来（供 `no_member_row_is_silently_dropped` 用）。
+fn parse_doc_reported(rel: &str, src: &str, facades: &[&str]) -> DocParse {
     let entries = entry_types(src);
     let stem = rel.rsplit('/').next().unwrap_or(rel);
     let mut types: BTreeMap<String, Vec<Row>> = BTreeMap::new();
+    let mut skipped: Vec<String> = Vec::new();
     let mut add = |owner: String, name: String, detail: String, is_static: bool| {
         let rows = types.entry(owner).or_default();
         if rows.iter().any(|(existing, _, _)| existing == &name) {
@@ -317,11 +360,14 @@ fn parse_doc(rel: &str, src: &str, facades: &[&str]) -> BTreeMap<String, Vec<Row
         } else if let Some(owner) = resolve_receiver(recv, &entries, facades) {
             (owner, false, label)
         } else {
+            // 有名字、有签名、接收者像标识符，却归不到任何 owner ——
+            // 这是**静默丢弃**，记下来让下面那条测试报出来。
+            skipped.push(format!("{rel}: {sig}"));
             continue;
         };
         add(owner, label, sig.to_string(), is_static);
     }
-    types
+    DocParse { types, skipped }
 }
 
 /// 文档路径 → 该文档对应的门面类型名（来自 completion 的 STD_NAMES）。
@@ -527,4 +573,81 @@ fn required_facades_have_members() {
     ] {
         assert!(math.contains(&name.to_string()), "Math. 缺 {name}: {math:?}");
     }
+}
+/// **任何文档都不许静默丢弃成员行。**
+///
+/// 这个解析器对「看不懂的行」一律 `continue`——文档写错了没有任何反馈，
+/// 只有「补全缺一项」这种谁都发现不了的症状。`Fs.` 的 14 个成员就是这样丢的：
+/// `std/fs` 的门面列表是 `[File, Fs]`，模块级函数被归给了 `File`，
+/// 于是整个 `fs.md` 的函数表**一行都没进生成表**，而当时所有测试全绿。
+///
+/// 这条测试的判据比 `required_facades_have_members` 强：那条只守 16 个已知门面，
+/// 新加一行（比如 `DateTime.toDate`）漏了它看不见；这条扫**所有文档的所有行**。
+#[test]
+fn no_member_row_is_silently_dropped() {
+    let mut all_skipped: Vec<String> = Vec::new();
+    for (rel, path) in module_docs() {
+        let src = fs::read_to_string(&path).unwrap_or_else(|e| panic!("读不了 {}: {e}", path.display()));
+        let facades = facades_for(&rel);
+        all_skipped.extend(parse_doc_reported(&rel, &src, &facades).skipped);
+    }
+    assert!(
+        all_skipped.is_empty(),
+        "{} 行有签名却归不到任何 owner（文档写了、生成表里没有）:\n{}",
+        all_skipped.len(),
+        all_skipped.join("\n")
+    );
+}
+/// 白名单不许留死条目。
+///
+/// `resolve_receiver` 里的 `HABITUAL` 是「允许兜底到主入口」的接收者写法。
+/// 列进去的每一项都必须真的被某份文档用过——否则它会随着文档演进烂成
+/// 一堆没人知道该不该删的词，而删除的判断依据（「还有人在用吗」）已经丢了。
+#[test]
+fn habitual_receivers_are_all_actually_used() {
+    const HABITUAL: &[&str] = &[
+        "xs", "it", "s", "t", "d", "m", "e", "j", "a",
+        "c", "x", "n", "w", "l", "r", "u", "h", "value",
+    ];
+    // 扫遍所有文档的函数表，收集出现过的接收者。
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (_, path) in module_docs() {
+        let src = fs::read_to_string(&path).unwrap_or_default();
+        let mut in_table = false;
+        for line in src.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("## ") {
+                in_table = trimmed.contains("函数表");
+                continue;
+            }
+            if !in_table || !trimmed.starts_with('|') {
+                continue;
+            }
+            let cells: Vec<&str> = trimmed
+                .trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect();
+            if cells.len() < 2 {
+                continue;
+            }
+            let sig = first_code_span(cells[1]);
+            if sig.is_empty() {
+                continue;
+            }
+            let head = signature_head(sig);
+            if let Some((recv, _)) = head.split_once('.') {
+                let recv = recv.trim();
+                let recv = recv.split('<').next().unwrap_or(recv);
+                used.insert(recv.to_string());
+            }
+        }
+    }
+    let unused: Vec<&&str> = HABITUAL.iter().filter(|r| !used.contains(**r)).collect();
+    assert!(
+        unused.is_empty(),
+        "白名单里 {} 项从来没在任何文档里出现过，删掉: {:?}",
+        unused.len(),
+        unused
+    );
 }
