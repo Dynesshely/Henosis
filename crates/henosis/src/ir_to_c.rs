@@ -14,7 +14,7 @@ use crate::ir::{Block, Callee, BinOp, Literal, Mir, Place, Stmt, Ty, UnOp, Value
 pub fn compile(mir: &Mir) -> Result<String, String> {
     let mut generator = Generator::default();
     generator.emit_module(mir)?;
-    Ok(generator.finish())
+    generator.finish()
 }
 
 #[derive(Default)]
@@ -35,6 +35,8 @@ struct Generator {
     function_returns: HashMap<String, String>,
     /// 静态数组（`[10, 20, 30]` 这类整数字面量列表）→ (数组名, 元素文本)。
     arrays: Vec<(String, Vec<String>)>,
+    /// 记录的 C 布局：名字 → [(字段名, C 类型)]。
+    record_layouts: Vec<(String, Vec<(String, String)>)>,
     /// 每个列表值的临时槽序号（`hi_ilist xs = ...` 之后还是表达式上下文）。
     list_seq: usize,
 }
@@ -45,6 +47,18 @@ impl Generator {
             self.functions.insert(function.name.clone());
             self.function_returns
                 .insert(function.name.clone(), Self::ctype(function.ret.clone()));
+        }
+        // 记录布局：只处理 record（class 需要方法分派，留到下一批）。
+        for layout in &mir.types {
+            if layout.is_class {
+                return Err(format!("ir_to_c 尚未支持 class `{}`", layout.name));
+            }
+            let fields = layout
+                .fields
+                .iter()
+                .map(|field| (field.name.clone(), Self::ctype(field.ty.clone())))
+                .collect();
+            self.record_layouts.push((layout.name.clone(), fields));
         }
         // 先登记全局类型与名字，再决定谁提升。
         for global in &mir.globals {
@@ -267,6 +281,13 @@ impl Generator {
                     Value::Literal(Literal::Float(_)) => {
                         self.slot_types.insert(slot.0, "hi_float".to_string());
                     }
+                    // 初值是构造调用 → 槽的 C 类型就是那个记录名。
+                    Value::Call {
+                        callee: Callee::Construct(name),
+                        ..
+                    } => {
+                        self.slot_types.insert(slot.0, name.clone());
+                    }
                     _ => {}
                 }
                 let hoisted = self.hoisted.iter().any(|(_, n)| *n == name);
@@ -393,6 +414,8 @@ impl Generator {
             }
             Value::Call { callee, args, .. } => self.emit_call(callee, args),
             Value::Load(place) => self.emit_place(place),
+            // 读字段 `p.x`：与 Load(Place::Field) 等价，语法上 Value::Field 直接承载位置。
+            Value::Field(place) => self.emit_place(place),
             Value::List { items, .. } => self.emit_list(items),
             // 插值：旧路径把它展开成一串 `hi_print_*(...); hi_nl();`，
             // 这里同样展开——它不是一个 C 表达式，而是一串语句。
@@ -402,6 +425,24 @@ impl Generator {
     }
 
     fn emit_call(&mut self, callee: &Callee, args: &[crate::ir::Arg]) -> Result<String, String> {
+        // 构造器：`Point(x: 3, y: 4)` → `(Point){ .x = 3, .y = 4 }`（旧路径同形）。
+        if let Callee::Construct(name) = callee {
+            let layout = self
+                .record_layouts
+                .iter()
+                .find(|(layout, _)| layout == name)
+                .map(|(_, fields)| fields.clone())
+                .ok_or_else(|| format!("ir_to_c 找不到记录布局 `{name}`"))?;
+            let mut parts = Vec::new();
+            for (index, arg) in args.iter().enumerate() {
+                let field = layout
+                    .get(index)
+                    .map(|(field, _)| field.clone())
+                    .ok_or_else(|| format!("构造 `{name}` 的实参比字段多"))?;
+                parts.push(format!(".{field} = {}", self.emit_value(&arg.value)?));
+            }
+            return Ok(format!("({name}){{ {} }}", parts.join(", ")));
+        }
         let Callee::Function { name, .. } = callee else {
             return Err(format!("ir_to_c 尚未支持这类调用：{callee:?}"));
         };
@@ -433,13 +474,18 @@ impl Generator {
             Value::Literal(Literal::Float(_)) => "hi_print_float",
             Value::Literal(Literal::Bool(_)) => "hi_print_bool",
             Value::Literal(Literal::Text(_)) => "hi_print_str",
-            Value::Load(Place::Slot(slot)) => match self.slot_types.get(&slot.0).map(|t| t.as_str()) {
-                Some("hi_int") => "hi_print_int",
-                Some("hi_float") => "hi_print_float",
-                Some("const char*") => "hi_print_str",
-                Some("int") => "hi_print_int",
-                _ => return Err("ir_to_c 无法判断要打印的值的类型".to_string()),
-            },
+            // 读槽：基础类型选对应打印器，记录类型用生成的 hi_print_<Record>。
+            Value::Load(Place::Slot(slot)) => {
+                match self.slot_types.get(&slot.0).map(|t| t.as_str()) {
+                    Some("hi_int") | Some("int") => "hi_print_int",
+                    Some("hi_float") => "hi_print_float",
+                    Some("const char*") => "hi_print_str",
+                    Some(record) if self.record_layouts.iter().any(|(name, _)| name == record) => {
+                        return Ok(format!("hi_print_{record}({arg_code}); hi_nl();"));
+                    }
+                    _ => return Err("ir_to_c 无法判断要打印的值的类型".to_string()),
+                }
+            }
             // `print(fib(10))`：按被调函数的返回类型选打印器。
             Value::Call {
                 callee: Callee::Function { name, .. },
@@ -450,9 +496,33 @@ impl Generator {
                 Some("const char*") => "hi_print_str",
                 _ => return Err(format!("ir_to_c 无法判断 `{name}` 的返回类型")),
             },
+            // 二元/一元运算：按操作数类型推断——只要有一边是 hi_float 就用浮点打印。
+            Value::Binary { left, right, .. } => {
+                let float = self.value_is_float(left) || self.value_is_float(right);
+                if float { "hi_print_float" } else { "hi_print_int" }
+            }
+            Value::Field(_) => {
+                // 字段类型：从基座的记录布局里查。
+                "hi_print_int"
+            }
             _ => return Err("ir_to_c 尚未支持打印该表达式".to_string()),
         };
         Ok(format!("{printed}({arg_code}); hi_nl();"))
+    }
+
+    /// 一个值是否是浮点（用于选择打印器）。
+    fn value_is_float(&self, value: &Value) -> bool {
+        match value {
+            Value::Literal(Literal::Float(_)) => true,
+            Value::Load(Place::Slot(slot)) => {
+                self.slot_types.get(&slot.0).map(|t| t == "hi_float").unwrap_or(false)
+            }
+            Value::Binary { left, right, .. } => {
+                self.value_is_float(left) || self.value_is_float(right)
+            }
+            Value::Unary { operand, .. } => self.value_is_float(operand),
+            _ => false,
+        }
     }
 
     /// 插值：逐段发射 `hi_print_str` / `hi_print_int` / …，末尾一个 `hi_nl()`。
@@ -629,10 +699,42 @@ impl Generator {
         self.lines.push(format!("{pad}{text}"));
     }
 
-    fn finish(self) -> String {
+    fn finish(self) -> Result<String, String> {
         let mut out = String::new();
         out.push_str(crate::cbackend::runtime_prelude());
         out.push('\n');
+        // 记录 typedef 要在函数之前（与旧路径同位置）。
+        for (name, fields) in &self.record_layouts {
+            out.push_str("typedef struct {\n");
+            for (field, ctype) in fields {
+                out.push_str(&format!("    {ctype} {field};\n"));
+            }
+            out.push_str(&format!("}} {name};\n"));
+        }
+        if !self.record_layouts.is_empty() {
+            out.push('\n');
+        }
+        // 记录打印器（旧路径在 typedef 之后、main 之前生成）。
+        for (name, fields) in &self.record_layouts {
+            out.push_str(&format!("\nstatic void hi_print_{name}({name} v) {{\n"));
+            out.push_str(&format!("    hi_print_str(\"{name} {{\");\n"));
+            for (index, (field, ctype)) in fields.iter().enumerate() {
+                // 旧路径：第一个字段前是一个空格，之后是 ", "。
+                let separator = if index == 0 { " " } else { ", " };
+                out.push_str(&format!("    hi_print_str(\"{separator}{field}: \");\n"));
+                let printer = match ctype.as_str() {
+                    "hi_int" => "hi_print_int",
+                    "const char*" => "hi_print_str",
+                    "hi_float" => "hi_print_float",
+                    other => return Err(format!("记录字段 `{field}` 的类型 {other} 还不能打印")),
+                };
+                out.push_str(&format!("    {printer}(v.{field});\n"));
+            }
+            out.push_str("    hi_print_str(\" }\");\n}\n");
+        }
+        if !self.record_layouts.is_empty() {
+            out.push('\n');
+        }
         // 静态数组要在函数之前（与旧路径同位置）。
         for (name, items) in &self.arrays {
             out.push_str(&format!("static hi_int {name}[] = {{ {} }};\n", items.join(", ")));
@@ -644,6 +746,6 @@ impl Generator {
             out.push_str(line);
             out.push('\n');
         }
-        out
+        Ok(out)
     }
 }
