@@ -39,6 +39,8 @@ struct Generator {
     record_layouts: Vec<(String, Vec<(String, String)>)>,
     /// union 变体：按出现顺序编号（旧路径的 `enum { Attack = 0, ... }`）。
     variants: Vec<String>,
+    /// Map 字面量的静态键数组：按内容去重、按顺序编号（`hi_mk_N`）。
+    map_keys: Vec<(String, Vec<String>)>,
     /// 当前正在生成的函数的返回 C 类型（决定块尾值要不要落成 return）。
     current_return: Option<String>,
     /// 闭包表：id → (C 函数名, 参数名列表)。生成 lambda 函数体时用。
@@ -371,6 +373,9 @@ impl Generator {
                     Value::List { .. } => {
                         self.slot_types.insert(slot.0, "hi_ilist".to_string());
                     }
+                    Value::Map { .. } => {
+                        self.slot_types.insert(slot.0, "hi_map".to_string());
+                    }
                     Value::Literal(Literal::Text(_)) | Value::Interpolate { .. } => {
                         self.slot_types.insert(slot.0, "const char*".to_string());
                     }
@@ -623,11 +628,39 @@ impl Generator {
                 } else {
                     None
                 };
+                // `??` 分支还要看左值的 IR 结构，所以在 shadow 之前留一份引用。
+                let left_ir: &Value = left;
                 let left = self.emit_value(left)?;
                 let right = self.emit_value(right)?;
                 if text_compare {
                     let compare = if *op == BinOp::Eq { "== 0" } else { "!= 0" };
                     return Ok(format!("(strcmp({left}, {right}) {compare})"));
+                }
+                // `m.get(k) ?? d`：旧路径把 get 的查找与 `??` 合成一条语句表达式，
+                // 不包 hi_opt_int。这是 Map.get 的特例（其余 Option 走下面的通用形态）。
+                if let Value::Call {
+                    callee: Callee::Method(method),
+                    recv: Some(receiver),
+                    args,
+                    ..
+                } = left_ir
+                {
+                    if method == "get" && self.value_ctype(receiver) == "hi_map" {
+                        let receiver_code = self.emit_value(receiver)?;
+                        let key = match args.first() {
+                            Some(arg) => self.emit_value(&arg.value)?,
+                            None => return Err("Map.get 缺少键".to_string()),
+                        };
+                        self.temp_seq += 1;
+                        let h = format!("hi_t{}", self.temp_seq);
+                        self.temp_seq += 1;
+                        let slot = format!("hi_t{}", self.temp_seq);
+                        self.temp_seq += 1;
+                        let found = format!("hi_t{}", self.temp_seq);
+                        return Ok(format!(
+                            "({{ hi_map {h} = {receiver_code}; hi_val {slot} = {{ 0, 0, 0.0, 0 }}; hi_int {found} = hi_map_try_get_ptr({h}.len, {h}.keys, {h}.values, {key}, &{slot}); {found} ? (hi_val_int_of(&({slot}))) : ({right}); }})"
+                        ));
+                    }
                 }
                 // `a ?? b`：Option 的合并，旧路径用具名临时量的语句表达式。
                 if let Some(opt_ty) = coalesce_opt_ty {
@@ -662,6 +695,8 @@ impl Generator {
             Value::Index(place) => self.emit_place(place),
             // 闭包在 C 里就是一个函数名（0023：lambda 落成 C 函数指针）。
             Value::Closure { id, .. } => Ok(format!("hi_lam_{}", id.0)),
+            // Map 字面量：静态键数组 + hi_vals + 逐项赋值 + hi_map 聚合（旧路径同形）。
+            Value::Map { entries, .. } => self.emit_map(entries),
             // union 变体：C 里就是枚举常量名。登记后由 finish 统一发 enum。
             Value::VariantValue(name) => {
                 if !self.variants.contains(name) {
@@ -751,6 +786,20 @@ impl Generator {
                             return Err(format!("ir_to_c 尚未支持 `.to(.{other})`"))
                         }
                     }
+                }
+                // Map 的方法：都要先把接收者落到临时量（旧路径的语句表达式）。
+                ("hi_map", "keys") => format!(
+                    "({{ hi_map {h} = {value}; hi_slist_from({h}.len, hi_map_keys({h}.len, {h}.keys)); }})",
+                    h = { let self_ref = &mut *self; self_ref.temp_seq += 1; format!("hi_t{}", self_ref.temp_seq) }
+                ),
+                ("hi_map", "get") => {
+                    self.temp_seq += 1;
+                    let h = format!("hi_t{}", self.temp_seq);
+                    self.temp_seq += 1;
+                    let slot = format!("hi_t{}", self.temp_seq);
+                    format!(
+                        "({{ hi_map {h} = {value}; ({{ hi_val {slot} = {{ 0, 0, 0.0, 0 }}; hi_map_try_get_ptr({h}.len, {h}.keys, {h}.values, {arg0}, &{slot}); hi_val_int_of(&({slot})); }}); }})"
+                    )
                 }
                 // 高阶方法：lambda 在 C 里就是函数名，直接传。
                 ("hi_ilist", "map") => {
@@ -1077,6 +1126,8 @@ impl Generator {
             ("hi_ilist", "sorted") | ("hi_ilist", "clone") => Some("hi_ilist"),
             ("hi_ilist", "map") | ("hi_ilist", "filter") => Some("hi_ilist"),
             ("hi_ilist", "fold") => Some("hi_int"),
+            ("hi_map", "keys") => Some("hi_slist"),
+            ("hi_map", "get") => Some("hi_int"),
             ("hi_ilist", "sum") => Some("hi_int"),
             ("hi_ilist", "join") => Some("const char*"),
             _ => None,
@@ -1242,6 +1293,54 @@ impl Generator {
             }
         }
         out
+    }
+
+    /// Map 字面量。
+    ///
+    /// 旧路径的形状：
+    ///
+    /// ```c
+    /// static const char* hi_mk_0[] = { "ada", "alan" };
+    /// ({ hi_val *hi_t1 = hi_vals(2);
+    ///    hi_t1[0] = (hi_val){ 1, (hi_int)(1), 0.0, 0 };
+    ///    hi_t1[1] = (hi_val){ 1, (hi_int)(2), 0.0, 0 };
+    ///    (hi_map){ 2, hi_mk_0, hi_t1 }; })
+    /// ```
+    ///
+    /// 目前只支持「键是字符串字面量、值是整数字面量」这一种形态——14/26 两个程序都是它，
+    /// 其它形态明确报错。
+    fn emit_map(&mut self, entries: &[(Value, Value)]) -> Result<String, String> {
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+        for (key, value) in entries {
+            match key {
+                Value::Literal(Literal::Text(text)) => keys.push(Self::escape_c(text)),
+                other => return Err(format!("ir_to_c 尚未支持该 Map 键形态：{other:?}")),
+            }
+            match value {
+                Value::Literal(Literal::Int(number)) => {
+                    values.push(format!("(hi_val){{ 1, (hi_int)({number}), 0.0, 0 }}"));
+                }
+                other => return Err(format!("ir_to_c 尚未支持该 Map 值形态：{other:?}")),
+            }
+        }
+        // 键数组按内容去重（旧路径也这样）。
+        let array = match self.map_keys.iter().find(|(_, items)| *items == keys) {
+            Some((name, _)) => name.clone(),
+            None => {
+                let name = format!("hi_mk_{}", self.map_keys.len());
+                self.map_keys.push((name.clone(), keys.clone()));
+                name
+            }
+        };
+        let count = keys.len();
+        self.temp_seq += 1;
+        let pool = format!("hi_t{}", self.temp_seq);
+        let mut body = format!("hi_val *{pool} = hi_vals({count});");
+        for (index, value) in values.iter().enumerate() {
+            body.push_str(&format!(" {pool}[{index}] = {value};"));
+        }
+        Ok(format!("({{ {body} (hi_map){{ {count}, {array}, {pool} }}; }})"))
     }
 
     /// 列表字面量：整数字面量 → 静态数组 + `(hi_ilist){ n, arr }`（旧路径同形）。
@@ -1439,6 +1538,20 @@ impl Generator {
             out.push_str("    hi_print_str(\" }\");\n}\n");
         }
         if !self.record_layouts.is_empty() {
+            out.push('\n');
+        }
+        // Map 的静态键数组（旧路径在函数之前）。
+        for (name, items) in &self.map_keys {
+            out.push_str(&format!(
+                "static const char* {name}[] = {{ {} }};\n",
+                items
+                    .iter()
+                    .map(|item| format!("\"{item}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.map_keys.is_empty() {
             out.push('\n');
         }
         // 静态数组要在函数之前（与旧路径同位置）。
