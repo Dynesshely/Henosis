@@ -84,20 +84,31 @@
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | P1 | `AST → MIR`（`src/lower.rs`） | ✅ `examples/runnable` **30 / 30** 可下降；`tests/lower_coverage.rs` 守护 |
-| P2 | `MIR → C`（`src/ir_to_c.rs`），与旧直译**并存** | ✅ **30 / 30** 产物规范化后逐字节相同；`tests/ir_path_parity.rs` 守护 |
+| P2 | `MIR → C`（`src/ir_to_c.rs`），与旧直译**并存** | ✅ 旧路径能编译的示例**全部**能生成，产物规范化后逐字节相同；`tests/ir_path_parity.rs` 守护 |
 | P3 | `MIR → LLVM` | 未开始 |
 | P4 | 旧直译路径退役 | 未开始 |
 
 P2 的判据是「两条路径的 `.c` 规范化后逐字节相同」，规范化只允许抹平三类与语义无关的差异
 （浮点字面量文本、临时符号编号、空行与行尾空白），工具是 `scripts/c-diff.ps1`。
 
-`examples/runnable` 的 30 个用例全部由两条路径生成、产物逐字节相同。
+判据是**相对旧路径**的：旧路径能编译的示例，新路径必须也能下降 + 生成。
+整个 `examples/` 有 65 个 `.henosis`，其中 46 个旧路径能编译——这 46 个全部通过
+（1 个例外是故意报错的示例，见 `tests/ir_path_parity.rs` 的 `KNOWN_LOWER_ERRORS`），
+其余 18 个旧路径自己就编不过（缺 stdlib 模块 / 缺语言特性），不计入。
+
+**注意**：早期提交里写的「30 / 30」指的是 `examples/runnable` 那 30 个，
+是个有边界条件的说法；现在改用相对判据，覆盖面才完整。
 P2 期间在下降阶段补上的真实缺口（都不是「生成器写法问题」）：
 
 - **class 头部构造字段**在 AST 里没有子节点，TypeLayout.fields 恒为空；
 - **class 方法体**从未被下降（`TypeLayout` 只有字段没有方法表）；
 - **`extend` 落在 DeclOnly 里被整个跳过**，extend 方法根本不在 MIR 中；
 - **`[ ... n ]` 被误当成「`filled with` 的初值」**，整条语义错位；
+- **`[ , , ]` 空槽列表**的判据写成 `children.is_empty()`，而实际 children 是 `Hole` 节点
+  ——那段分支从未被走到（与上一条同一形态的错，第二次）；
+- **`**` 幂运算**没进 `BinOp`；**无花括号循环体**被判成「缺少循环体」；
+- **`then` 右侧的赋值**被表达式层的规则拒绝；
+- **`ctype` 不认 `List` / `Map` / `Named`**，函数返回 `List<int>` 退化成 `hi_int`；
 - **重载名编码**要在下降阶段做（三边共用 `overload::mangled_name`），
   否则每个后端各拼一遍后缀、迟早漂移。
 
