@@ -38,6 +38,9 @@ const COVERED: &[&str] = &[
     "30-overloads.henosis",
     "31-globals-shared.henosis",
     "32-hyphen-and-none.henosis",
+    // 顶层闭包被普通函数调用：闭包定义统一排在用户函数之后，调用点在函数体里
+    // —— 闭包（`hi_lam_N`）没有前置声明时就是「call to undeclared function」。
+    "33-closure-from-function.henosis",
 ];
 
 fn runnable(name: &str) -> Option<String> {

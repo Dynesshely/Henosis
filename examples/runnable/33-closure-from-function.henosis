@@ -1,0 +1,9 @@
+// intent: 顶层定义的闭包被普通函数调用
+// shows: 闭包函数（hi_lam_N）的发射顺序不能依赖调用点，否则 C 侧「undeclared」
+let f = (x) => x + 1
+
+fn g() -> Integer {
+    f(1)
+}
+
+print(g())
