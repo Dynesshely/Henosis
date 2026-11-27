@@ -271,6 +271,114 @@ fn boolean_prints_run_three_way() {
     run_three_way("boolean-prints", BOOLEAN_PRINTS);
 }
 
+/// 赋值在 Boolean ↔ Integer 之间切换时，**值语义登记要跟着换**（0034 §6.1 第五例的另一半）。
+///
+/// C 后端由 `15b870e` 修过：Boolean 在 C 侧就是 `int`，赋值时只改类型登记就够了。
+/// LLVM 侧要同时满足两件事：**槽的宽度**由声明定死（`3754d41`，换宽度会让同一个槽
+/// 读写不同步），**值的语义**随赋值变（解释器的变量是动态类型）。所以这里只换
+/// 打印分派，不换槽——`var c = false` 之后的 `c = 5` 曾经印成 `true`。
+///
+/// 两个方向都要钉住：布尔槽收整数、整数槽收布尔。判据是解释器的输出。
+const BOOLEAN_ASSIGNMENT_SWITCHES: &str = r#"// 布尔槽 → 整数：修复前 LLVM 印成 true（槽还是 i32 + bool 登记）
+var c = false
+c = 5
+print(c)
+print("c={c}")
+
+// 整数槽 → 布尔：修复前 LLVM 印成 1（槽还是 i64 + 整数登记）
+var n = 0
+n = 1 < 2
+print(n)
+print("n={n}")
+
+// 来回翻：换过的槽还要能再换回去
+var flip = false
+flip = 7
+print(flip)
+flip = true
+print(flip)
+flip = 9
+print(flip)
+print("flip={flip}")
+
+// 带类型标注时同样是「按值的实际类型打印」，不是按标注
+var annotated: Integer = 0
+annotated = 1 < 2
+print(annotated)
+var flagged: Boolean = false
+flagged = 42
+print(flagged)
+
+// 函数内的同名局部量（与顶层走的是同一段 emit_assign）
+fn local-demo() -> None {
+    var inner = false
+    inner = 3
+    print(inner)
+    print("inner={inner}")
+}
+local-demo()
+"#;
+
+#[test]
+fn boolean_assignment_switches_between_bool_and_int_run_three_way() {
+    let expected = henosis::eval::run(BOOLEAN_ASSIGNMENT_SWITCHES).expect("解释器执行失败");
+    assert!(
+        expected.contains("5\nc=5\ntrue\nn=true\n"),
+        "解释器的赋值语义变了（布尔槽收整数要变成整数、整数槽收布尔要变成布尔）：\n{expected}"
+    );
+    run_three_way("boolean-switch", BOOLEAN_ASSIGNMENT_SWITCHES);
+}
+
+/// **值位置**插值：`let s = "{a}"` 走 `hi_fmt_*` 池，与 `print("{a}")` 是两条路径。
+///
+/// 缺陷（0034 §6.1 第五例的又一处）：`print` 位置的插值按值的实际类型分派
+/// （`i32` → `hi_print_bool`），值位置却一路落到 `hi_fmt_int`，于是
+/// `let a = 1 < 2; let s = "{a}"` 在 LLVM 上输出 `1`，而解释器输出 `true`——
+/// 又是「同一份语义在一个程序里两种结果」。
+const BOOLEAN_VALUE_INTERPOLATION: &str = r#"let a = 1 < 2
+let b = 1 > 2
+let n = 7
+
+// 值位置插值：本条用例的主目标
+let s = "{a}"
+print(s)
+let t = "{a} and {b}"
+print(t)
+let mixed = "{a}/{n}"
+print(mixed)
+
+// print 位置：修复前就对，用来钉住「不能为了改值位置把这里改坏」
+print("{a}")
+print("{a} and {b}")
+
+// 变量位置：与值位置必须一致
+print(a)
+print(b)
+
+// 赋值换类型之后再用值位置插值
+var c = false
+c = 5
+let after-int = "c={c}"
+print(after-int)
+c = a
+let after-bool = "c={c}"
+print(after-bool)
+"#;
+
+#[test]
+fn boolean_value_interpolation_runs_three_way() {
+    let expected = henosis::eval::run(BOOLEAN_VALUE_INTERPOLATION).expect("解释器执行失败");
+    assert!(
+        expected.starts_with("true\ntrue and false\ntrue/7\n"),
+        "解释器的布尔插值语义变了（值位置必须是 true / false）：\n{expected}"
+    );
+    assert!(
+        !expected.contains("true/7\ntrue and false\n1"),
+        "解释器的值位置插值不该出现整数的 1：\n{expected}"
+    );
+    run_three_way("boolean-value-interpolation", BOOLEAN_VALUE_INTERPOLATION);
+}
+
 /// 错误文本池：一个函数里同时存活 16 条 Time.parse 的错误文本。
 ///
 /// C 后端早前只有 4 个槽并按 % 4 轮转，第 5 条起会覆盖前面的——用户拿到的是**别人的**
