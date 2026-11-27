@@ -38,6 +38,7 @@
 | M10 | LLVM 后端 | ✅ 30 / 30，输出逐字节一致 | [0019](decisions/0019-llvm-backend.md) |
 | M11 | LSP | ✅ 八类能力 | [ecosystem/](ecosystem/README.md) |
 | M12 | 元编程（`comptime` / `macro`） | 🟡 `quote` / `comptime` / 语法宏（`$...$`）三路可用；语法树 API 未做 | [0026](decisions/0026-metaprogramming-stage-one.md) · [0027](decisions/0027-macro-expansion.md) |
+| M13 | 抽 IR（HIR + MIR） | 🟡 P1 完成（30 / 30 下降到 MIR）；P2 进行中（`AST → IR → C` 覆盖 **17 / 30**，与旧直译产物逐字节一致） | [0033](decisions/0033-ir.md) |
 
 ## 规模
 
@@ -73,6 +74,30 @@
 两个原生后端覆盖**完全相同**的 30 个用例（即 `examples/runnable` 全部）：
 `hello` `fib` `sum` `countdown` `enumerate` `collections` `records` `switch` `lambdas` `classes`
 `result` `interfaces` `tests` `maps` `iter` `property` `fill` `alias` `slist` `maps-null` `cells` `stdlib` `fs` `log` `time` `regex-json` `raw-strings` `overloads` `metaprogramming` `macros`
+
+## 抽 IR 的进度（[0033](decisions/0033-ir.md)）
+
+抽 IR 分两层：**HIR**（AST 之上的视图，不复制树）+ **MIR**（三地址式，供后端共用）。
+目标不是「换个架构」，而是**让两个原生后端不再各自解释一遍 AST**——
+今天它们分头从 AST 推类型、推提升、推临时量，一致性靠测试兜着。
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| P1 | `AST → MIR`（`src/lower.rs`） | ✅ `examples/runnable` **30 / 30** 可下降；`tests/lower_coverage.rs` 守护 |
+| P2 | `MIR → C`（`src/ir_to_c.rs`），与旧直译**并存** | 🟡 **17 / 30** 产物规范化后相同；`tests/ir_path_parity.rs` 守护 |
+| P3 | `MIR → LLVM` | 未开始 |
+| P4 | 旧直译路径退役 | 未开始 |
+
+P2 的判据是「两条路径的 `.c` 规范化后逐字节相同」，规范化只允许抹平三类与语义无关的差异
+（浮点字面量文本、临时符号编号、空行与行尾空白），工具是 `scripts/c-diff.ps1`。
+
+仍未覆盖的 13 个用例：class 方法发射（`10` / `12`）、静态门面的其余方法
+（`16` / `17` / `18` / `19` / `20`）、迭代管道（`21`）、无 `$script` 入口的测试文件
+（`13` / `22`）、`Cell`（`29`）、`quote`（`27`）、宏展开残留（`28`）。
+
+**P2 的副产物是一份「旧路径隐式约定」清单**——缩进宽度、循环体双括号、函数后空行、
+打印器首个字段前的空格、`hi_result` 的 Err 三字段、闭包兜底 return 的判据……
+这些从未被写下过，只存在于 `cbackend.rs` 的代码里。
 
 ## 剩余缺口（0 / 29）
 
