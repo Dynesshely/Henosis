@@ -732,11 +732,35 @@ fn run_build(args: &[String]) -> ExitCode {
         .clone()
         .or_else(|| emit_llvm_requested.then(|| emit_path("ll").to_string_lossy().to_string()))
     {
-        let ir = match henosis::llvm::compile(&src) {
-            Ok(ir) => ir,
-            Err(e) => {
-                eprintln!("LLVM 代码生成失败: {e}");
-                return ExitCode::from(1);
+        // 0033 P3 的两条路径并存：默认仍走旧直译（`llvm::compile`），
+        // 设了 `HENOSIS_LLVM_VIA_IR=1` 才走新的 `MIR → LLVM`。
+        //
+        // 为什么用环境变量而不是命令行选项：新路径还在逐个补构造，
+        // 语法上不该成为「正规用法」。等覆盖率到 30/30 再换成显式选项。
+        // 环境变量恰好够用——它的用途是**对比两条路径**，不是日常构建。
+        let via_ir = std::env::var_os("HENOSIS_LLVM_VIA_IR").is_some();
+        let ir = if via_ir {
+            let mir = match henosis::lower::lower_source(&src) {
+                Ok(mir) => mir,
+                Err(e) => {
+                    eprintln!("下降到 MIR 失败: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match henosis::ir_to_llvm::compile(&mir) {
+                Ok(ir) => ir,
+                Err(e) => {
+                    eprintln!("LLVM 代码生成失败（MIR 路径）: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            match henosis::llvm::compile(&src) {
+                Ok(ir) => ir,
+                Err(e) => {
+                    eprintln!("LLVM 代码生成失败: {e}");
+                    return ExitCode::from(1);
+                }
             }
         };
         if let Err(e) = fs::write(&llvm_path, &ir) {
