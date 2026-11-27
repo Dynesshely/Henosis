@@ -510,6 +510,12 @@ pub struct Mir {
     pub functions: Vec<Function>,
     pub types: Vec<TypeLayout>,
     pub closures: Vec<Closure>,
+    /// 换行符在源码里的字节偏移（升序）。
+    ///
+    /// 生成阶段不持有源码，而部分运行时函数（`Math.clamp` / `Math.lcm` /
+    /// `Log.setLevel`）要用**真实行号**做错误信息。行号表在下降时建一次，
+    /// 生成侧用二分查即可——比把整份源码带进生成器轻得多。
+    pub source_lines: Vec<usize>,
     /// 下降阶段已用到的临时序号（`hi_tN`）。
     ///
     /// 生成阶段继续用 `hi_tN` 命名临时量时要从这里往后数——两个独立的计数器

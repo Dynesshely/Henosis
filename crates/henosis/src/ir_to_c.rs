@@ -13,6 +13,12 @@ use crate::ir::{Block, Callee, BinOp, Literal, Mir, Place, Stmt, Ty, UnOp, Value
 /// 把一个 MIR 模块生成 C 源码。
 pub fn compile(mir: &Mir) -> Result<String, String> {
     let mut generator = Generator::default();
+    // 行号表：换行符的字节偏移（运行时错误信息要用真实行号）。
+    generator.line_of_byte = mir
+        .source_lines
+        .iter()
+        .map(|&offset| offset)
+        .collect();
     generator.emit_module(mir)?;
     generator.finish()
 }
@@ -47,6 +53,8 @@ struct Generator {
     used_time: bool,
     /// 当前正在处理的值所在行号（运行时错误信息用）。
     current_line: usize,
+    /// 字节偏移 → 行号（1 基）。生成阶段没有源码，行号表在 `compile` 时一次性建好。
+    line_of_byte: Vec<usize>,
     /// 当前正在生成的函数的返回 C 类型（决定块尾值要不要落成 return）。
     current_return: Option<String>,
     /// 闭包表：id → (C 函数名, 参数名列表)。生成 lambda 函数体时用。
@@ -349,16 +357,33 @@ impl Generator {
                     Some(init) => self.emit_value(init)?,
                     None => "0".to_string(),
                 };
-                // 初值是内建调用时，按 builtin_return 定槽的 C 类型。
-                if let Some(Value::Call {
-                    callee: Callee::Builtin { owner, name: method },
-                    ..
-                }) = init
-                {
-                    if let Some(ty) = Self::builtin_return(owner, method) {
-                        if ty != "void" {
-                            self.slot_types.insert(slot.0, ty.to_string());
+                // 初值类型推断：与 Assign 分支同口径（两处必须同步，否则函数体内的
+                // `let later = t.add(...)` 会退化成 hi_int，后续 `later.toIso()` 认不出）。
+                if let Some(init) = init {
+                    match init {
+                        // 内建调用 → builtin_return
+                        Value::Call {
+                            callee: Callee::Builtin { owner, name: method },
+                            ..
+                        } => {
+                            if let Some(ty) = Self::builtin_return(owner, method) {
+                                if ty != "void" {
+                                    self.slot_types.insert(slot.0, ty.to_string());
+                                }
+                            }
                         }
+                        // 方法调用 → method_return（按接收者类型查）
+                        Value::Call {
+                            callee: Callee::Method(method),
+                            recv: Some(inner),
+                            ..
+                        } => {
+                            let inner_ty = self.value_ctype(inner);
+                            if let Some(ty) = Self::method_return(&inner_ty, method) {
+                                self.slot_types.insert(slot.0, ty.to_string());
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 self.names.insert(slot.0, name.clone());
@@ -848,6 +873,29 @@ impl Generator {
                     format!("hi_regex_replace_text({value}, {arg0}, {arg1})")
                 }
                 // Time 实例方法（置 used_time）。
+                ("hi_datetime", "add") => {
+                    self.used_time = true;
+                    format!("hi_time_add({value}, {arg0})")
+                }
+                ("hi_datetime", "until") => {
+                    self.used_time = true;
+                    format!("hi_time_until({value}, {arg0})")
+                }
+                ("hi_datetime", "inZone") => {
+                    self.used_time = true;
+                    format!("hi_time_in_zone({value}, {arg0})")
+                }
+                ("hi_datetime", "format") => {
+                    self.used_time = true;
+                    format!("hi_time_format_pattern({value}, {arg0})")
+                }
+                ("hi_datetime", "unixMillis") => format!("{value}.unix_millis"),
+                // Duration 实例方法（纯算术，不置 used_time——旧路径同样不置）。
+                ("hi_duration", "toMillis") => value.clone(),
+                ("hi_duration", "toSeconds") => format!("((hi_float)({value}) / 1000.0)"),
+                ("hi_duration", "toMinutes") => format!("((hi_float)({value}) / 60000.0)"),
+                ("hi_duration", "toHours") => format!("((hi_float)({value}) / 3600000.0)"),
+                ("hi_duration", "toDays") => format!("((hi_float)({value}) / 86400000.0)"),
                 // 时间部件：`{code}` 是 crate::time 的 PART_* 常量。
                 ("hi_datetime", "year") => {
                     self.used_time = true;
@@ -946,11 +994,25 @@ impl Generator {
             return Ok(produced);
         }
         // 内建 / 标准库静态方法（`Math.abs` / `Integer.parse` …）。
+        //
+        // `Log.<level>` 要在**通用实参求值之前**拦截：它的第二实参是结构化字段
+        // 字面量（`{"free": "2GiB"}`），必须先按 entries 拆开再逐值求值。
+        // 先进通用求值就会在 Map 字面量处报「尚未支持该 Map 值形态」。
         if let Callee::Builtin { owner, name } = callee {
+            if owner == "Log" && matches!(name.as_str(), "debug" | "info" | "warn" | "error") {
+                return self.emit_log_write(name, args);
+            }
             let mut rendered = Vec::new();
             for arg in args {
                 rendered.push(self.emit_value(&arg.value)?);
             }
+            // 行号：部分运行时函数用它报错（`Math.clamp` / `Math.lcm` / `Log.setLevel`）。
+            // span 是字节偏移，Generator 不持有源码，所以调用方要在建 Builder 时把
+            // 行号表传进来——见 `set_source_lines`。
+            self.current_line = args
+                .first()
+                .and_then(|arg| self.line_of_origin(&arg.origin))
+                .unwrap_or(0);
             return self.emit_builtin(owner, name, &rendered, args);
         }
         // 闭包调用：`add(2, 3)` → `hi_lam_0(2, 3)`（0023：lambda 就是 C 函数）。
@@ -1319,10 +1381,91 @@ impl Generator {
             | ("hi_datetime", "minute")
             | ("hi_datetime", "second")
             | ("hi_datetime", "weekday") => Some("hi_int"),
+            ("hi_datetime", "add") | ("hi_datetime", "inZone") => Some("hi_datetime"),
+            ("hi_datetime", "until") => Some("hi_duration"),
+            ("hi_datetime", "format") => Some("const char*"),
+            ("hi_datetime", "unixMillis") => Some("hi_int"),
+            ("hi_duration", "toMillis") => Some("hi_int"),
+            ("hi_duration", "toSeconds")
+            | ("hi_duration", "toMinutes")
+            | ("hi_duration", "toHours")
+            | ("hi_duration", "toDays") => Some("hi_float"),
             ("hi_ilist", "sum") => Some("hi_int"),
             ("hi_ilist", "join") => Some("const char*"),
             _ => None,
         }
+    }
+
+    /// 一个 origin 的起始字节 → 行号（1 基）。
+    ///
+    /// 行号表是「每个换行符的字节偏移」，用二分找插入位置即可（旧路径的
+    /// `token_line` 用同一套口径：行号供运行时错误信息使用，不是诊断定位）。
+    fn line_of_origin(&self, origin: &crate::ir::Origin) -> Option<usize> {
+        let byte = origin.span.start;
+        if self.line_of_byte.is_empty() {
+            return None;
+        }
+        // 找第一个 > byte 的换行偏移，它的下标就是行号。
+        let index = self.line_of_byte.partition_point(|&offset| offset < byte);
+        Some(index + 1)
+    }
+
+    /// `Log.<level>(message, {字段: 值})`。
+    ///
+    /// 第二实参是结构化字段字面量。旧路径用**局部**数组 + 语句表达式，不用文件作用域
+    /// static——因为字段值是任意表达式（`Json.of(...)` 本身就是语句表达式），
+    /// 不能提到文件作用域去。
+    fn emit_log_write(
+        &mut self,
+        level: &str,
+        args: &[crate::ir::Arg],
+    ) -> Result<String, String> {
+        let message = match args.first() {
+            Some(arg) => self.emit_value(&arg.value)?,
+            None => "\"\"".to_string(),
+        };
+        let entries = match args.get(1).map(|arg| &arg.value) {
+            Some(Value::Map { entries, .. }) => entries.clone(),
+            None => Vec::new(),
+            Some(other) => {
+                return Err(format!("Log 的字段实参必须是一个映射字面量，实际是 {other:?}"))
+            }
+        };
+        if entries.is_empty() {
+            return Ok(format!("hi_log_write(\"{level}\", {message}, 0, 0, 0)"));
+        }
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+        for (key, value) in &entries {
+            match key {
+                Value::Literal(Literal::Text(text)) => keys.push(text.clone()),
+                other => {
+                    return Err(format!("Log 字段的键必须是字符串字面量，实际是 {other:?}"))
+                }
+            }
+            values.push(self.emit_value(value)?);
+        }
+        self.temp_seq += 1;
+        let key_temp = format!("hi_t{}", self.temp_seq);
+        self.temp_seq += 1;
+        let value_temp = format!("hi_t{}", self.temp_seq);
+        let key_list = keys
+            .iter()
+            .map(|key| format!("\"{}\"", Self::escape_c(key)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let value_list = values.join(", ");
+        let count = keys.len();
+        // 旧路径**同时**把键数组登记到了文件作用域（`hi_mk_N`），但实际用的是这里的
+        // 局部数组——登记出来的那份是死代码。为了产物逐字节相同，这份死代码也要复现。
+        // 这不是我们引入的冗余，是既有产物的形状（c-diff 报出来才发现的）。
+        if !self.map_keys.iter().any(|(_, items)| *items == keys) {
+            let name = format!("hi_mk_{}", self.map_keys.len());
+            self.map_keys.push((name, keys.clone()));
+        }
+        Ok(format!(
+            "({{ const char *{key_temp}[] = {{ {key_list} }}; const char *{value_temp}[] = {{ {value_list} }}; hi_log_write(\"{level}\", {message}, {count}, {key_temp}, {value_temp}); }})"
+        ))
     }
 
     /// 内建 / 标准库静态方法 → C 调用。
@@ -1455,7 +1598,49 @@ impl Generator {
                 } else {
                     arg0.clone()
                 };
-                format!("hi_log_write(\"{name}\", {message}, 0, 0, 0)")
+                // 第二实参是结构化字段：`{"free": "2GiB"}`。
+                //
+                // 旧路径用**局部**数组 + 语句表达式，不用文件作用域 static——
+                // 因为字段值是任意表达式（`Json.of(...)` 本身就是语句表达式），
+                // 不能提到文件作用域去。
+                let fields = args.get(1).and_then(|arg| match &arg.value {
+                    Value::Map { entries, .. } => Some(entries.clone()),
+                    _ => None,
+                });
+                match fields {
+                    Some(entries) if !entries.is_empty() => {
+                        let mut keys = Vec::new();
+                        let mut values = Vec::new();
+                        for (key, value) in &entries {
+                            match key {
+                                Value::Literal(Literal::Text(text)) => {
+                                    keys.push(text.clone());
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "Log 字段的键必须是字符串字面量，实际是 {other:?}"
+                                    ))
+                                }
+                            }
+                            values.push(self.emit_value(value)?);
+                        }
+                        self.temp_seq += 1;
+                        let key_temp = format!("hi_t{}", self.temp_seq);
+                        self.temp_seq += 1;
+                        let value_temp = format!("hi_t{}", self.temp_seq);
+                        let key_list = keys
+                            .iter()
+                            .map(|key| format!("\"{}\"", Self::escape_c(key)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let value_list = values.join(", ");
+                        let count = keys.len();
+                        format!(
+                            "({{ const char *{key_temp}[] = {{ {key_list} }}; const char *{value_temp}[] = {{ {value_list} }}; hi_log_write(\"{name}\", {message}, {count}, {key_temp}, {value_temp}); }})"
+                        )
+                    }
+                    _ => format!("hi_log_write(\"{name}\", {message}, 0, 0, 0)"),
+                }
             }
             ("Log", "level") => "hi_log_level()".to_string(),
             _ => {
