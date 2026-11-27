@@ -288,9 +288,32 @@ fn parse_doc(rel: &str, src: &str, facades: &[&str]) -> BTreeMap<String, Vec<Row
         } else if uppercase {
             (recv.to_string(), !generic, label)
         } else if recv == stem && !facades.is_empty() {
-            // 模块级函数：fs.read / net.fetch / process.run
+            // 模块级函数：`fs.read` / `net.fetch` / `process.run`。
+            //
+            // owner 必须取**与模块同名**的那个门面，不能取 `facades[0]`：
+            // `std/fs` 的门面列表是 [File, Fs]（按 STD_NAMES 顺序），取第一个会把
+            // `fs.read` / `fs.write` / `fs.list` 全归到 `File` 名下——
+            // 而 `File` 是文档里声明的**文件句柄类型**，不是模块门面。
+            // 后果是 `Fs.` 补全什么都补不到，且 `stdlib_types` 查 `Fs.read` 返回 None。
             let rest = head.split_once('.').map(|(_, rest)| rest).unwrap_or(&label);
-            (facades[0].to_string(), true, rest.to_string())
+            // 模块名 → 大小写归一（`fs` → `Fs`）后优先匹配；匹配不上再退回第一个。
+            let facade = stem
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect::<String>();
+            let owner = facades
+                .iter()
+                .find(|name| **name == facade)
+                .map(|name| (*name).to_string())
+                .unwrap_or_else(|| facades[0].to_string());
+            (owner, true, rest.to_string())
         } else if let Some(owner) = resolve_receiver(recv, &entries, facades) {
             (owner, false, label)
         } else {
@@ -470,9 +493,15 @@ fn required_facades_have_members() {
             .map(|rows| rows.iter().map(|(n, _, _)| n.clone()).collect())
             .unwrap_or_default()
     };
+    // `Fs` 是 `std/fs` 的**模块门面**（`fs.read` / `fs.write` / `fs.list` …）。
+    //
+    // 这里原来写的是 `File`——那条断言**能过**，但是因为模块级函数被错误地
+    // 归到了 `File` 名下（owner 取了 `facades[0]`，而 `std/fs` 的门面列表是
+    // `[File, Fs]`）。`File` 是文档里声明的文件句柄类型，它的成员（`close()` 之类）
+    // **没有**出现在 fs.md 的函数表里——那是文档缺口，不该靠这条断言掩盖。
     for ty in [
         "Regex", "Integer", "Number", "String", "List", "Map", "Math", "Json", "Log", "Time",
-        "DateTime", "Duration", "Iter", "File", "Net", "Process",
+        "DateTime", "Duration", "Iter", "Fs", "Net", "Process",
     ] {
         assert!(!labels(ty).is_empty(), "{ty}. 没有从 docs/stdlib 生成出成员");
     }

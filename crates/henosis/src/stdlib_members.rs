@@ -33,7 +33,7 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
     ("Exit", &[
         ("ok", "e.ok() -> Boolean", false),
     ]),
-    ("File", &[
+    ("Fs", &[
         ("read", "fs.read(path: Path) -> Result<String, FsError>", true),
         ("readBytes", "fs.readBytes(path: Path) -> Result<List<Byte>, FsError>", true),
         ("write", "fs.write(path: Path, content: String) -> Result<None, FsError>", true),

@@ -32,6 +32,37 @@ pub fn return_type_text(signature: &str) -> Option<&str> {
     Some(ret.trim())
 }
 
+/// **后端支持、但 `docs/stdlib` 没有记录**的成员（qualified 名）。
+///
+/// 这不是随便列的清单，而是一次比对的结果：拿两个原生后端手写表里的条目去查
+/// 生成的文档表，查不到的就是它们。成因有两类：
+///
+/// 1. **文档缺口**：`fs.join` / `fs.basename` / `fs.dirname` / `fs.extension` /
+///    `fs.currentDirectory` 两个后端都实现了，fs.md 的函数表里没有；
+///    `Log.debug` / `info` / `warn` / `error` 同理（log.md 只列了 bind / setLevel /
+///    level / enabled / attach）；
+/// 2. **命名不同**：文档写 `process.env.get`，后端实现叫 `Process.get`；
+///    文档写 `process.cwd`，后端叫 `Process.currentDirectory` 一类的别名；
+///    文档写 `Json.serialize`，后端另有一个 `Json.stringify`。
+///
+/// 这张表的作用是让「偏差」**可见且可清空**：`backend_only_entries_are_still_absent`
+/// 会在某项被补进文档之后变红，提醒把它从这里删掉。
+pub const BACKEND_ONLY: &[&str] = &[
+    "Fs.join",
+    "Fs.basename",
+    "Fs.dirname",
+    "Fs.extension",
+    "Fs.currentDirectory",
+    "Process.get",
+    "Process.platform",
+    "Process.architecture",
+    "Log.debug",
+    "Log.info",
+    "Log.warn",
+    "Log.error",
+    "Json.stringify",
+];
+
 /// 内建成员的返回类型（查生成的签名表）。
 pub fn member_return_ty(owner: &str, name: &str) -> Option<Ty> {
     let rows = crate::stdlib_members::members_of(owner)?;
@@ -40,6 +71,16 @@ pub fn member_return_ty(owner: &str, name: &str) -> Option<Ty> {
         .find(|(member, _, _)| *member == name)
         .map(|(_, signature, _)| *signature)?;
     Some(ty_of_return_text(return_type_text(signature)?))
+}
+
+/// 某个 `owner.name` 是否是文档记录的成员。
+///
+/// 与 [`member_return_ty`] 分开：这个只回答「文档里有没有」，
+/// 用来区分「文档缺口」与「真的不存在」。
+pub fn is_documented(owner: &str, name: &str) -> bool {
+    crate::stdlib_members::members_of(owner).is_some_and(|rows| {
+        rows.iter().any(|(member, _, _)| *member == name)
+    })
 }
 
 /// 返回类型文本 → `Ty`。
@@ -107,6 +148,27 @@ mod tests {
             "{} 个成员签名缺返回类型:\n{}",
             missing.len(),
             missing.join("\n")
+        );
+    }
+
+    /// `BACKEND_ONLY` 是「文档缺口」清单，**清空它**才是目标。
+    ///
+    /// 某项一旦被补进 `docs/stdlib`，这条就会变红，提醒把它从清单里删掉。
+    /// 这样清单只会变短、不会悄悄变成永久豁免。
+    #[test]
+    fn backend_only_entries_are_still_absent_from_docs() {
+        let mut fixed = Vec::new();
+        for qualified in BACKEND_ONLY {
+            let (owner, name) = qualified.split_once('.').expect("清单项必须是 owner.name");
+            if is_documented(owner, name) {
+                fixed.push(*qualified);
+            }
+        }
+        assert!(
+            fixed.is_empty(),
+            "{} 项已补进 docs/stdlib，请从 BACKEND_ONLY 删掉: {:?}",
+            fixed.len(),
+            fixed
         );
     }
 
