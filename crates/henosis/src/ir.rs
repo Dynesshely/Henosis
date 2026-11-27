@@ -477,6 +477,35 @@ pub struct TypeLayout {
     pub extends: Option<String>,
     /// 是否是类（有 `let` 构造字段与可变状态）。
     pub is_class: bool,
+    /// 是否是接口声明。
+    ///
+    /// 单独一个标志，不靠「interfaces 为空 + 有方法」之类组合去猜：
+    /// `interface Shape { fn describe() -> String }` 与
+    /// `record User { ... }` + extend 在字段上完全同形，
+    /// 生成阶段（为接口发 typedef 还是跳过）必须能区分。
+    pub is_interface: bool,
+    /// 方法表：类 / 记录 extend / 接口默认方法都落在这里。
+    ///
+    /// 之前 `TypeLayout` 只有字段没有方法——`class Circle { fn area() ... }` 的方法体
+    /// 在下降时被整个跳过，生成阶段无从发射。
+    pub methods: Vec<MethodDef>,
+    pub origin: Origin,
+}
+
+/// 一个类型上的方法定义。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MethodDef {
+    pub name: String,
+    /// 形参（不含 `self`）。
+    pub params: Vec<(SymbolId, String, Ty)>,
+    pub ret: Ty,
+    /// 方法体。`self` 不占槽：生成时按字段名从 self 上取。
+    pub body: Block,
+    /// 方法体里引用到的父级字段：(槽, 字段名)。
+    ///
+    /// 带槽 id 是必须的——方法体里读字段用的是 `Load(Place::Slot(id))`，
+    /// 生成阶段要把这些槽落成 `self.<字段>`，只给名字找不到对应槽。
+    pub field_refs: Vec<(SymbolId, String)>,
     pub origin: Origin,
 }
 
