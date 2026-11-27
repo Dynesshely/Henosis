@@ -64,6 +64,8 @@ pub struct Lowerer<'a> {
     globals_used_in_functions: HashSet<SymbolId>,
     /// 已知的全局槽（用来判断一次访问是不是全局访问）。
     global_slots: HashSet<SymbolId>,
+    /// 已知的类型名（record / class / interface）：调用这些名字是构造，不是函数调用。
+    type_names: HashSet<String>,
     /// 宏定义表（名字 → 宏声明节点）。
     ///
     /// 宏在**生成期**才展开（`meta.rs` 被两个后端各调一次），不是 AST 层；
@@ -86,6 +88,7 @@ impl<'a> Lowerer<'a> {
             in_function: 0,
             globals_used_in_functions: HashSet::new(),
             global_slots: HashSet::new(),
+            type_names: HashSet::new(),
         }
     }
 
@@ -93,6 +96,17 @@ impl<'a> Lowerer<'a> {
     pub fn lower_module(&mut self, root: &Node) -> R<Mir> {
         let mut mir = Mir::default();
         let mut script: Vec<Stmt> = Vec::new();
+        // 先扫类型名：调用一个类型名是**构造**，不是函数调用。
+        for item in &root.children {
+            if matches!(
+                item.kind,
+                NodeKind::Record | NodeKind::Class | NodeKind::Interface
+            ) {
+                if let Some(name) = item.text.clone() {
+                    self.type_names.insert(name);
+                }
+            }
+        }
         // 先收宏定义：宏可能在任意位置被调用，先扫一遍最稳妥。
         for item in &root.children {
             if item.kind == NodeKind::Macro {
@@ -1237,8 +1251,14 @@ impl<'a> Lowerer<'a> {
                     .text
                     .clone()
                     .ok_or_else(|| self.err(callee_node, "调用缺少函数名"))?;
+                // 构造器：被调名字是已知类型（record / class / interface）。
+                let callee = if self.type_names.contains(&name) {
+                    crate::ir::Callee::Construct(name)
+                } else {
+                    crate::ir::Callee::Function { name, sig: None }
+                };
                 Ok(Value::Call {
-                    callee: crate::ir::Callee::Function { name, sig: None },
+                    callee,
                     recv: None,
                     args,
                     origin: self.origin_of(node),
