@@ -66,6 +66,8 @@ pub struct Lowerer<'a> {
     globals_used_in_functions: HashSet<SymbolId>,
     /// 方法体里解析不到的裸名字（它们是类的字段）：(槽, 名字)。
     method_field_refs: Vec<(SymbolId, String)>,
+    /// 宏展开的序号（`___macroN`，与两个原生后端同一套卫生性约定）。
+    macro_seq: u32,
     /// 待合并的 extend：(目标类型名, 方法列表)。
     ///
     /// extend 可能出现在类型声明之后，所以先攒着，等所有类型降完再合并进去。
@@ -104,6 +106,7 @@ impl<'a> Lowerer<'a> {
             in_function: 0,
             globals_used_in_functions: HashSet::new(),
             method_field_refs: Vec::new(),
+            macro_seq: 0,
             pending_extends: Vec::new(),
             type_fields: HashMap::new(),
             global_slots: HashSet::new(),
@@ -1420,7 +1423,13 @@ impl<'a> Lowerer<'a> {
                 let Some(definition) = self.macro_defs.get(&name).cloned() else {
                     return Err(self.err(node, format!("宏未定义：{name}")));
                 };
-                let expanded = crate::meta::expand(&definition, &actual, "$lower")
+                // 宏体局部名的后缀按**原生后端**的形状选（`___macroN`）：
+                // MIR 的产物是给 C / LLVM 用的，而它们的卫生性约定是三连下划线 + 序号
+                // （三连下划线不会出现在任何用户标识符里，见 meta.rs 的说明）。
+                // 解释器那边用 `$lower`，那是它自己的中间名，不进 IR。
+                // 序号从 1 开始（旧路径的第一个宏是 `___macro1`）。
+                self.macro_seq += 1;
+                let expanded = crate::meta::expand(&definition, &actual, &format!("___macro{}", self.macro_seq))
                     .map_err(|message| self.err(node, message))?;
                 self.lower_value(&expanded)
             }

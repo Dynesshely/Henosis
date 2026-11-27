@@ -73,6 +73,11 @@ struct Generator {
     used_time: bool,
     /// 当前正在处理的值所在行号（运行时错误信息用）。
     current_line: usize,
+    /// 是否正在生成入口（`int main`）。
+    ///
+    /// 顶层函数体与 `main` 的赋值写法不同：提升成 static 的全局**在 main 里的首次赋值**
+    /// 是裸语句（`calls = 0;`），而函数体里的同类赋值带括号（`(calls = (calls + 1));`）。
+    in_entry: bool,
     /// 字节偏移 → 行号（1 基）。生成阶段没有源码，行号表在 `compile` 时一次性建好。
     line_of_byte: Vec<usize>,
     /// 当前正在生成的函数的返回 C 类型（决定块尾值要不要落成 return）。
@@ -226,6 +231,14 @@ impl Generator {
         for method in methods.iter().filter(|method| method.is_class) {
             self.emit_class_method(method, mir)?;
         }
+        // static 全局要排在**所有函数之前**（旧路径顺序：static → 函数 → main）。
+        for (ctype, name) in &self.hoisted {
+            let line = format!("static {ctype} {name};");
+            self.lines.push(line);
+        }
+        if !self.hoisted.is_empty() {
+            self.lines.push(String::new());
+        }
         // 闭包函数体：在用户函数之前发射，**按源码顺序**（与命名一致）。
         let mut closure_order: Vec<(usize, usize)> = self
             .closure_names
@@ -257,18 +270,13 @@ impl Generator {
         // 与旧路径一致——test 块在正常运行时跳过，产物只有 `hi_init()` + `return 0`。
         let empty_entry = Block::default();
         let body = entry_body.unwrap_or(&empty_entry);
-        // static 全局要在函数之前声明（与旧路径同形）。
-        for (ctype, name) in &self.hoisted {
-            let line = format!("static {ctype} {name};");
-            self.lines.push(line);
-        }
-        if !self.hoisted.is_empty() {
-            self.lines.push(String::new());
-        }
         self.line("int main(void) {");
         self.indent += 1;
         self.line("hi_init();");
+        self.in_entry = true;
+        self.declared.clear();
         self.emit_block(body, mir)?;
+        self.in_entry = false;
         self.line("return 0;");
         self.indent -= 1;
         self.line("}");
@@ -614,6 +622,15 @@ impl Generator {
                         Value::Literal(Literal::Text(_)) | Value::Interpolate { .. } => {
                             self.slot_types.insert(slot.0, "const char*".to_string());
                         }
+                        Value::Literal(Literal::Int(_)) => {
+                            self.slot_types.insert(slot.0, "hi_int".to_string());
+                        }
+                        Value::Literal(Literal::Float(_)) => {
+                            self.slot_types.insert(slot.0, "hi_float".to_string());
+                        }
+                        Value::Literal(Literal::Bool(_)) => {
+                            self.slot_types.insert(slot.0, "int".to_string());
+                        }
                         Value::Load(Place::Slot(source)) => {
                             if let Some(ty) = self.slot_types.get(&source.0).cloned() {
                                 self.slot_types.insert(slot.0, ty);
@@ -738,8 +755,13 @@ impl Generator {
                     } else {
                         self.line(format!("{ctype} {name} = {code};"));
                     }
+                } else if hoisted && self.in_entry && self.declared.insert(slot.0) {
+                    // 提升为 static 的全局，**在 main 里的首次赋值**是裸语句
+                    // `calls = 0;`（不加括号）；函数体里的同类赋值带括号。
+                    self.line(format!("{name} = {code};"));
                 } else {
-                    self.line(format!("({name} = ({code}));"));
+                    // 普通赋值：`(calls = (calls + 1))` —— `code` 已自带括号，不要再包一层。
+                    self.line(format!("({name} = {code});"));
                 }
                 Ok(())
             }
@@ -1129,16 +1151,29 @@ impl Generator {
                                 None => "0".to_string(),
                             };
                             self.names.insert(slot.0, name.clone());
-                            self.slot_types.insert(slot.0, "hi_result".to_string());
-                            self.line(format!("hi_result {name} = {code};"));
+                            // 类型不能写死 `hi_result`：prelude 里既有 `?` 传播的临时槽，
+                            // 也有宏展开带进来的普通 `let tmp = 1;`。按初值形态推断。
+                            let ty = match init {
+                                Some(Value::Literal(Literal::Int(_))) => "hi_int",
+                                Some(Value::Literal(Literal::Float(_))) => "hi_float",
+                                Some(Value::Literal(Literal::Text(_)))
+                                | Some(Value::Interpolate { .. }) => "const char*",
+                                Some(Value::Literal(Literal::Bool(_))) => "int",
+                                Some(Value::List { .. }) => "hi_ilist",
+                                Some(Value::Map { .. }) => "hi_map",
+                                _ => "hi_result",
+                            };
+                            self.slot_types.insert(slot.0, ty.to_string());
+                            self.line(format!("{ty} {name} = {code};"));
                         }
                         Stmt::PropagateIfErr { result, .. } => {
                             let name = self.emit_place(result)?;
                             self.line(format!("if ({name}.is_err) return {name};"));
                         }
-                        other => {
-                            return Err(format!("Sequence 的 prelude 里出现了意外语句：{other:?}"));
-                        }
+                        // 宏展开后的前导块就是**普通语句序列**（`let tmp$lower = 1;`），
+                        // 必须能逐条发射——它不是一个受限的小集合。
+                        other => self.emit_stmt(other, &Mir::default())?,
+                      
                     }
                 }
                 self.emit_value(value)
@@ -1615,6 +1650,24 @@ impl Generator {
                 Some("hi_result") => "hi_print_result",
                 _ => return Err(format!("ir_to_c 无法判断 `{name}` 的返回类型")),
             },
+            // 宏展开后的打印：按 Sequence 内部值的类型选打印器。
+            Value::Sequence { value: inner, .. } => {
+                match &**inner {
+                    Value::Literal(Literal::Int(_)) => "hi_print_int",
+                    Value::Literal(Literal::Text(_)) => "hi_print_str",
+                    Value::Literal(Literal::Float(_)) => "hi_print_float",
+                    Value::Literal(Literal::Bool(_)) | Value::Binary { .. } => "hi_print_int",
+                    other => {
+                        let ty = self.value_ctype(other);
+                        match ty.as_str() {
+                            "const char*" => "hi_print_str",
+                            "hi_float" => "hi_print_float",
+                            "int" => "hi_print_bool",
+                            _ => "hi_print_int",
+                        }
+                    }
+                }
+            }
             // 闭包调用结果：闭包一律返回 hi_int（IR 里 ret 是 Unknown，旧路径同口径）。
             Value::Call {
                 callee: Callee::Closure(_),
