@@ -106,6 +106,10 @@ pwsh -NoProfile -File .\scripts\cargo.ps1 test
   `target-isolated/` 之类的隔离目录**不再需要**（仍留在 `.gitignore` 里，出现也不影响）。
 - 如果再次遇到 `failed to remove file ...henosis.exe` / `os error 5`：先确认占用者的 PID 与可执行文件路径，
   **是本仓库的测试进程**才可终止；不确定就换个 `CARGO_TARGET_DIR`，不要去杀别人的进程。
+- **改用 `CARGO_TARGET_DIR` 时要注意**：`tests/ir_to_llvm_coverage.rs` 里有几条测试会链接内嵌的
+  `henosis-rt` 静态库，而那个库是按构建目录生成的。换了隔离目录后，用到原生运行时的用例
+  （`16-regex-json` / `17-time` / `19-raw-strings`）会因「内嵌原生运行时不可用」而失败。
+  **这不是代码问题**——用默认 `target/` 跑就全绿。真要隔离，先跑一次默认目录让 RT 生成出来。
 ## 六、提交本身
 
 | 项 | 约定 |
