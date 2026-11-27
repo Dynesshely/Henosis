@@ -1032,11 +1032,9 @@ impl<'a> Lowerer<'a> {
                     .ok_or_else(|| self.err(node, "名字节点缺少文本"))?;
                 match self.resolve_and_capture(&name) {
                     Some(slot) => Ok(Value::Load(Place::Slot(slot))),
-                    // 首字母大写且不在作用域里：union 变体（`Attack` / `Defend`），
-                    // 与内建静态调用的判据同一条（0004 的命名约定）。
-                    None if Self::looks_like_type(&name) => {
-                        Ok(Value::Literal(Literal::Text(name)))
-                    }
+                    // 首字母大写且不在作用域里：union 变体（`Attack` / `Defend`）。
+                    // 降成 VariantValue 而不是 Text——前者在 C 里是枚举常量，后者是字符串。
+                    None if Self::looks_like_type(&name) => Ok(Value::VariantValue(name)),
                     None => Err(self.err(node, format!("未定义的变量 {name}"))),
                 }
             }

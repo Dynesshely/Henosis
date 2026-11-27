@@ -37,6 +37,10 @@ struct Generator {
     arrays: Vec<(String, Vec<String>)>,
     /// 记录的 C 布局：名字 → [(字段名, C 类型)]。
     record_layouts: Vec<(String, Vec<(String, String)>)>,
+    /// union 变体：按出现顺序编号（旧路径的 `enum { Attack = 0, ... }`）。
+    variants: Vec<String>,
+    /// 当前正在生成的函数的返回 C 类型（决定块尾值要不要落成 return）。
+    current_return: Option<String>,
     /// 生成阶段的临时序号（`hi_tN`），从 `Mir::temp_watermark` 往后数——
     /// 与下降阶段共用同一个编号空间，否则两边各自从 1 开始会撞名。
     temp_seq: u32,
@@ -142,7 +146,9 @@ impl Generator {
         self.lines.push(format!("{ret} {}({params}) {{", function.name));
         self.indent += 1;
         let ret_ty = function.ret.clone();
+        self.current_return = Some(ret.clone());
         self.emit_body_with_returns(&function.body, mir, &ret_ty)?;
+        self.current_return = None;
         // 旧路径总会补一条 `return <零值>;` 兜底。
         self.line(format!("return {};", self.default_return(&ret)));
         self.indent -= 1;
@@ -229,7 +235,7 @@ impl Generator {
     /// 返回类型的零值（旧路径的 default_return 同口径）。
     fn default_return(&self, ctype: &str) -> String {
         match ctype {
-            "const char*" => "NULL".to_string(),
+            "const char*" => "\"\"".to_string(),
             "hi_float" => "0.0".to_string(),
             // 旧路径对 hi_result 用 4 个零初始化（`return (hi_result){ 0, 0, 0, 0 };`）。
             "hi_result" => "(hi_result){ 0, 0, 0, 0 }".to_string(),
@@ -484,6 +490,13 @@ impl Generator {
             Value::Load(place) => self.emit_place(place),
             // 读字段 `p.x`：与 Load(Place::Field) 等价，语法上 Value::Field 直接承载位置。
             Value::Field(place) => self.emit_place(place),
+            // union 变体：C 里就是枚举常量名。登记后由 finish 统一发 enum。
+            Value::VariantValue(name) => {
+                if !self.variants.contains(name) {
+                    self.variants.push(name.clone());
+                }
+                Ok(name.clone())
+            }
             // Sequence：prelude 里的语句先发射，再求 value。
             //
             // prelude 里只可能出现 `?` 传播展开出来的两种语句（临时槽声明 + 提前返回检查），
@@ -697,7 +710,13 @@ impl Generator {
             crate::ir::MatchBody::Block(block) => self.emit_block(block, mir),
             crate::ir::MatchBody::Value(value) => {
                 let code = self.emit_value(value)?;
-                self.line(format!("{code};"));
+                // 函数体内、且当前有返回类型时，分支值就是返回值（旧路径同形）。
+                if let Some(ty) = &self.current_return {
+                    let _ = ty;
+                    self.line(format!("return {code};"));
+                } else {
+                    self.line(format!("{code};"));
+                }
                 Ok(())
             }
         }
@@ -910,6 +929,18 @@ impl Generator {
         let mut out = String::new();
         out.push_str(crate::cbackend::runtime_prelude());
         out.push('\n');
+        // union 枚举：变体是按出现顺序编号的（与旧路径的 enum 定义同形）。
+        if !self.variants.is_empty() {
+            let entries: Vec<String> = self
+                .variants
+                .iter()
+                .enumerate()
+                .map(|(index, name)| format!("{name} = {index}"))
+                .collect();
+            out.push_str(&format!("enum {{ {} }};\n\n", entries.join(", ")));
+        }
+        // union 枚举要在函数之前。变体是边生成边收集的，所以函数都发完后再插到最前面——
+        // 见 finish 里的处理。
         // 记录 typedef 要在函数之前（与旧路径同位置）。
         for (name, fields) in &self.record_layouts {
             out.push_str("typedef struct {\n");

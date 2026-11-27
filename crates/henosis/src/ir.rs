@@ -143,6 +143,12 @@ pub enum Value {
         entries: Vec<(Value, Value)>,
         origin: Origin,
     },
+    /// union 变体值（`Attack` / `Defend`）：C 里是一个枚举常量。
+    ///
+    /// 与 `Literal::Text` 区分开：后者在 C 里是字符串字面量，而变体是
+    /// `enum { Attack = 0, ... }` 的成员——两者生成形态完全不同，用同一个变体承载
+    /// 会让生成侧必须反查「这个名字是不是变体」。
+    VariantValue(String),
     /// `Tuple`：元组构造。
     Tuple {
         items: Vec<Value>,
