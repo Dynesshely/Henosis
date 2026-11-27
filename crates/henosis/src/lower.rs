@@ -723,8 +723,18 @@ impl<'a> Lowerer<'a> {
 
     /// 查找并**在必要时登记捕获**。
     ///
-    /// 若该名字所在的槽属于 lambda 之外的某个作用域（层级低于当前 lambda 的起始深度），
+    /// 若该名字所在的槽属于 lambda 之外的某个作用域（层级低于该 lambda 的起始深度），
     /// 就是一次捕获。捕获是**按值快照**（0031 §3），所以只登记槽，不需要额外语义。
+    ///
+    /// **捕获必须沿 lambda 链向上传播**（0035 D5）：一个槽若属于某一层 lambda 的外面，
+    /// 就要出现在**从该槽所在作用域到使用点之间每一层** lambda 的 `captured` 里。
+    /// 只在最内层登记会得到非传递闭包——内层捕获了 `base`，外层的 `captured` 却是空，
+    /// 于是外层闭包构造时根本拿不到 `base`，内层在构造点无从复制它的环境
+    /// （0035 §1.9 的 F-3 实测：`Closure { id: ClosureId(1), captured: [], … }`）。
+    ///
+    /// 每一层**独立判定**：槽深度低于该层 lambda 的起始深度才记进该层。所以外层 lambda
+    /// 自己的形参 / 局部量不会被记成外层的捕获——它们对内层仍是外层帧里的 `alloca`，
+    /// 构造内层环境时直接读即可，不必（也不该）进外层环境。
     fn resolve_and_capture(&mut self, name: &str) -> Option<SymbolId> {
         let mut found = None;
         for (depth, scope) in self.scopes.iter().enumerate().rev() {
@@ -734,7 +744,8 @@ impl<'a> Lowerer<'a> {
             }
         }
         let (depth, slot) = found?;
-        if let (Some(captures), Some(&start)) = (self.captures.last_mut(), self.capture_depths.last()) {
+        // 逐层登记：栈里每一层都是一个正在下降的 lambda，由外到内。
+        for (captures, &start) in self.captures.iter_mut().zip(self.capture_depths.iter()) {
             if depth < start && !captures.contains(&slot) {
                 captures.push(slot);
             }
@@ -1683,6 +1694,17 @@ impl<'a> Lowerer<'a> {
                 let closure_slot = self
                     .resolve(&name)
                     .and_then(|slot| self.closure_slots.get(&slot).copied());
+                // 闭包在**调用位置**被引用，也是「内层用到了外层的值」，同样要登记捕获。
+                //
+                // 只按 `Callee::Closure(id)` 生成调用是不够的：id 指不到任何槽，
+                // 生成期要靠 `captured` 才知道「要调的那个闭包值在环境的哪一格」。
+                // 调用位置不登记，内层环境里就没有它（0035 §3.5 第 4、5 条）。
+                //
+                // 判据先看 `closure_slots`：普通函数名根本不在作用域里（`resolve` 返回 `None`），
+                // 所以不会因为一个函数调用就凭空多出捕获。
+                if closure_slot.is_some() {
+                    self.resolve_and_capture(&name);
+                }
                 let callee = match closure_slot {
                     Some(id) => crate::ir::Callee::Closure(id),
                     None if self.type_names.contains(&name) => {
@@ -3020,6 +3042,169 @@ mod tests {
         let closure = &mir.closures[0];
         assert_eq!(closure.params.len(), 2);
         assert!(closure.captured.is_empty(), "自己的形参不算捕获");
+    }
+
+    /// 按**形参名**取一个闭包。
+    ///
+    /// 不能用下标：`mir.closures` 是按「完成下降」的先后 push 的，内层先于外层，
+    /// 下标顺序看起来像源码顺序、实际上反了（嵌套一深就更绕）。
+    fn closure_by_param<'a>(mir: &'a Mir, param: &str) -> &'a crate::ir::Closure {
+        let mut found = mir
+            .closures
+            .iter()
+            .filter(|closure| closure.params.iter().any(|(_, name, _)| name == param));
+        let closure = found
+            .next()
+            .unwrap_or_else(|| panic!("找不到形参为 {param} 的闭包"));
+        assert!(found.next().is_none(), "形参 {param} 出现在多个闭包里，用例不唯一");
+        closure
+    }
+
+    /// 取函数体里名为 `name` 的那条 `let` 的槽（断言要拿「被捕获的那个槽」）。
+    fn decl_slot(mir: &Mir, name: &str) -> SymbolId {
+        only_fn(mir)
+            .body
+            .stmts
+            .iter()
+            .find_map(|stmt| match stmt {
+                Stmt::Decl { slot, name: decl, .. } if decl == name => Some(*slot),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("找不到名为 {name} 的声明"))
+    }
+
+    #[test]
+    fn nested_capture_propagates_to_the_enclosing_lambda() {
+        // 0035 D5 / §1.9 F-3：内层捕获的自由变量必须沿 lambda 链**逐层**登记。
+        // 只记最内层的话，外层闭包构造时拿不到 base，内层就无从复制它的环境——
+        // 0035 的实测报错正是 `Closure { id: ClosureId(1), captured: [], … }`。
+        let mir = lower(
+            "fn f() {\n let base = 10\n let make = (a) => {\n let inner = (b) => base + a + b\n inner(3) }\n make(1) }",
+        );
+        let base_slot = decl_slot(&mir, "base");
+        let make = closure_by_param(&mir, "a");
+        let inner = closure_by_param(&mir, "b");
+        let a_slot = make.params[0].0;
+        assert_eq!(
+            make.captured,
+            vec![base_slot],
+            "make 必须也记一份 base，否则构造 inner 的环境时取不到它"
+        );
+        assert!(
+            inner.captured.contains(&base_slot) && inner.captured.contains(&a_slot),
+            "inner 要捕获 base（f 的局部）与 a（make 的形参），实得 {:?}",
+            inner.captured
+        );
+    }
+
+    #[test]
+    fn outer_lambda_does_not_record_its_own_param() {
+        // 逐层独立判定：内层捕获的外层形参，对外层自己来说就是「自己的」，
+        // 不该进外层的 captured——它生成时就地在自己的帧里。
+        let mir = lower(
+            "fn f() {\n let make = (a) => {\n let inner = (b) => a + b\n inner(2) }\n make(1) }",
+        );
+        let make = closure_by_param(&mir, "a");
+        let inner = closure_by_param(&mir, "b");
+        let a_slot = make.params[0].0;
+        assert!(
+            make.captured.is_empty(),
+            "make 自己的形参不算它的捕获：{:?}",
+            make.captured
+        );
+        assert_eq!(inner.captured, vec![a_slot], "inner 必须捕获 make 的形参 a");
+    }
+
+    #[test]
+    fn three_level_nesting_records_every_intermediate_lambda() {
+        // 判据（0035 D5）的原文形式：一个槽若属于某个外层作用域，它必须出现在
+        // 「从该槽所在作用域到使用点之间每一层 lambda」的 captured 里。
+        let mir = lower(
+            "fn f() {\n let outer = (a) => {\n let mid = (b) => {\n let inner = (c) => a + b + c\n inner(0) }\n mid(1) }\n outer(2) }",
+        );
+        let outer = closure_by_param(&mir, "a");
+        let mid = closure_by_param(&mir, "b");
+        let inner = closure_by_param(&mir, "c");
+        let a_slot = outer.params[0].0;
+        let b_slot = mid.params[0].0;
+        assert!(outer.captured.is_empty(), "a 是 outer 的形参：{:?}", outer.captured);
+        assert_eq!(mid.captured, vec![a_slot], "mid 必须捕获 a");
+        assert!(
+            inner.captured.contains(&a_slot) && inner.captured.contains(&b_slot),
+            "inner 要同时捕获 a 与 b，实得 {:?}",
+            inner.captured
+        );
+    }
+
+    #[test]
+    fn closure_value_and_closure_entry_agree_on_captures() {
+        // ir_to_llvm 按 Value::Closure { captured } malloc 环境、逐字段 store，
+        // 而 Callee::Closure 走 `Mir::closures[id]`。两份必须是同一份数据。
+        let mir = lower(
+            "fn f() {\n let base = 10\n let make = (a) => {\n let inner = (x) => x + base\n inner }\n make(1) }",
+        );
+        let base_slot = decl_slot(&mir, "base");
+        let make = closure_by_param(&mir, "a");
+        assert_eq!(make.captured, vec![base_slot], "make 要捕获 base");
+        let (inner_id, inner_captured) = make
+            .body
+            .stmts
+            .iter()
+            .find_map(|stmt| match stmt {
+                Stmt::Decl { init: Some(Value::Closure { id, captured, .. }), .. } => {
+                    Some((*id, captured.clone()))
+                }
+                _ => None,
+            })
+            .expect("make 体里应当有一条构造内层的 Decl");
+        let inner = &mir.closures[inner_id.0 as usize];
+        assert_eq!(
+            inner_captured, inner.captured,
+            "同一条闭包在值与闭包表里的 captured 不能有两份"
+        );
+        assert!(
+            inner_captured.contains(&base_slot),
+            "内层要捕获 base，实得 {inner_captured:?}"
+        );
+    }
+
+    #[test]
+    fn closure_called_by_name_is_captured_too() {
+        // 调用位置也要登记：`Callee::Closure(id)` 只给出「调哪个闭包」，
+        // 生成期还得知道「那个闭包值存在环境的哪一格」——否则内层环境里没有它。
+        let mir = lower(
+            "fn f() {\n let inc = (x) => x + 1\n let make = (a) => {\n let g = (y) => inc(y) + a\n g }\n make(1) }",
+        );
+        let inc_slot = decl_slot(&mir, "inc");
+        let g = closure_by_param(&mir, "y");
+        assert!(
+            g.captured.contains(&inc_slot),
+            "g 按名调用 inc，必须把 inc 的槽登记成捕获，实得 {:?}",
+            g.captured
+        );
+    }
+
+    #[test]
+    fn calling_a_plain_function_does_not_create_a_capture() {
+        // 普通函数名根本不在作用域里，不该因为一次函数调用就凭空多出捕获。
+        let mir = lower(
+            "fn add(a: Integer, b: Integer) -> Integer => a + b\nfn f() {\n let make = (a) => {\n let g = (y) => add(y, a)\n g }\n make(1) }",
+        );
+        let g = closure_by_param(&mir, "y");
+        let a_slot = closure_by_param(&mir, "a").params[0].0;
+        assert_eq!(
+            g.captured,
+            vec![a_slot],
+            "只该捕获 a（外层 lambda 的形参），不该捕获函数名 add"
+        );
+    }
+
+    #[test]
+    fn repeated_capture_is_recorded_once_per_layer() {
+        // 同一个槽在一次 lambda 里用几次都只登记一次（captured 是集合语义）。
+        let mir = lower("fn f() {\n let base = 10\n let g = (x) => base + base + x + base\n g(1) }");
+        let base_slot = decl_slot(&mir, "base");
+        assert_eq!(mir.closures[0].captured, vec![base_slot]);
     }
 
     #[test]
