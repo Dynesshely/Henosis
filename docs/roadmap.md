@@ -85,7 +85,7 @@
 |---|---|---|
 | P1 | `AST → MIR`（`src/lower.rs`） | ✅ `examples/runnable` **31 / 31** 可下降；`tests/lower_coverage.rs` 守护 |
 | P2 | `MIR → C`（`src/ir_to_c.rs`），与旧直译**并存** | ✅ 旧路径能编译的示例**全部**能生成，产物规范化后逐字节相同；`tests/ir_path_parity.rs` 守护 |
-| P3 | `MIR → LLVM`（`src/ir_to_llvm.rs`） | 🟡 **29 / 32** 用例的产物与 C 后端运行输出逐字节相同 |
+| P3 | `MIR → LLVM`（`src/ir_to_llvm.rs`） | 🟡 **30 / 32** 用例的产物与 C 后端运行输出逐字节相同（剩 09-lambdas / 21-iter，都要闭包） |
 | P4 | 旧直译路径退役 | 未开始 |
 
 P2 的判据是「两条路径的 `.c` 规范化后逐字节相同」，规范化只允许抹平三类与语义无关的差异
