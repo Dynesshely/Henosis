@@ -3,10 +3,15 @@
 | 文件 | 内容 |
 |---|---|
 | [roadmap.md](roadmap.md) | **单一事实源**：做到哪、还剩什么、下一步先做什么 |
+| [long-term-plan.md](long-term-plan.md) | **分层目标**：L1–L4 的进入条件与可验证判据 |
 | [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
 | [handoff-cell-backends.md](handoff-cell-backends.md) | **交接**：`Cell` 的原生后端支持（未完成） |
 | [type-system-report.md](type-system-report.md) | **专题报告**：类型系统是否图灵完备、能否做类型体操 |
+| [0036-comptime-caching.md](decisions/0036-comptime-caching.md) | `comptime` 缓存语义：键、生命周期、惰性与三路差异 |
+| [0035-closure-capture.md](decisions/0035-closure-capture.md) | 闭包捕获：按值、定义时冻结、循环变量各拿当轮快照 |
+| [0034-result-representation.md](decisions/0034-result-representation.md) | `Result` 的 7 种后端聚合，与「共享事实源」的适用界限 |
+| [0033-ir.md](decisions/0033-ir.md) | 抽 IR：HIR + MIR，三个执行体收敛到一份共享语义 |
 | [0029-toolchain-config.md](decisions/0029-toolchain-config.md) | `henosis.toml`：工具链与项目配置 |
 | [0028-syntax-revision.md](decisions/0028-syntax-revision.md) | 语法批改：when / then / 算符族 / 拒绝静默跳过 |
 | [0027-macro-expansion.md](decisions/0027-macro-expansion.md) | 宏展开设计（提案，未实现） |
