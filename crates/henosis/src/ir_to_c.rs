@@ -41,6 +41,8 @@ struct Generator {
     variants: Vec<String>,
     /// 当前正在生成的函数的返回 C 类型（决定块尾值要不要落成 return）。
     current_return: Option<String>,
+    /// 闭包表：id → (C 函数名, 参数名列表)。生成 lambda 函数体时用。
+    closures: HashMap<u32, Vec<String>>,
     /// 生成阶段的临时序号（`hi_tN`），从 `Mir::temp_watermark` 往后数——
     /// 与下降阶段共用同一个编号空间，否则两边各自从 1 开始会撞名。
     temp_seq: u32,
@@ -50,6 +52,15 @@ impl Generator {
     fn emit_module(&mut self, mir: &Mir) -> Result<(), String> {
         // 临时序号从下降阶段的水位往后数。
         self.temp_seq = mir.temp_watermark;
+        // 闭包先分配名字（`hi_lam_N`，按出现顺序），函数体稍后发射。
+        for (index, closure) in mir.closures.iter().enumerate() {
+            let params: Vec<String> = closure
+                .params
+                .iter()
+                .map(|(_, name, _)| name.clone())
+                .collect();
+            self.closures.insert(index as u32, params);
+        }
         for function in &mir.functions {
             self.functions.insert(function.name.clone());
             self.function_returns
@@ -74,6 +85,10 @@ impl Generator {
                 self.hoisted.push((Self::ctype(global.ty.clone()), global.name.clone()));
             }
             self.slot_types.insert(global.slot.0, Self::ctype(global.ty.clone()));
+        }
+        // 闭包函数体：在用户函数之前发射（旧路径同顺序）。
+        for (index, closure) in mir.closures.iter().enumerate() {
+            self.emit_closure(index, closure, mir)?;
         }
         // 每个非入口函数：原型紧跟定义（旧路径就是这个顺序，不是「先全部原型再全部定义」）。
         for (index, function) in mir.functions.iter().enumerate() {
@@ -110,6 +125,63 @@ impl Generator {
         self.line("return 0;");
         self.indent -= 1;
         self.line("}");
+        Ok(())
+    }
+
+    /// 发射一个闭包的 C 函数体。
+    ///
+    /// 旧路径的形状（注意**缩进是平的**，lambda 定义处有 4 空格前缀但函数体不嵌套）：
+    ///
+    /// ```c
+    ///     static hi_int hi_lam_0(hi_int x) {
+    ///     return (x * 2);
+    /// }
+    /// ```
+    ///
+    /// 形参一律 `hi_int`：IR 的闭包参数类型是 `Unknown`（下降阶段不推断），
+    /// 而旧路径对 `x => x * 2` 这类也是按 hi_int 落的。
+    fn emit_closure(
+        &mut self,
+        index: usize,
+        closure: &crate::ir::Closure,
+        mir: &Mir,
+    ) -> Result<(), String> {
+        if !closure.captured.is_empty() {
+            return Err(format!(
+                "ir_to_c 尚未支持捕获变量的闭包（hi_lam_{index} 捕获 {} 个）",
+                closure.captured.len()
+            ));
+        }
+        let params: Vec<String> = closure
+            .params
+            .iter()
+            .map(|(_, name, _)| format!("hi_int {name}"))
+            .collect();
+        let ret = Self::ctype(closure.ret.clone());
+        // 旧路径在 lambda 前留 4 空格（它复用了函数发射的同一段缩进状态），
+        // 而**函数体也缩进一级**（同样是那段状态）。
+        self.lines.push(format!("    static {ret} hi_lam_{index}({}) {{", params.join(", ")));
+        self.indent = 1;
+        // 函数体：与普通函数同口径（末条表达式落成 return）。
+        self.declared.clear();
+        // 闭包形参的槽 → 名字/类型（函数体里读它们用的是 Slot）。
+        for (slot, name, _) in &closure.params {
+            self.names.insert(slot.0, name.clone());
+            self.slot_types.insert(slot.0, "hi_int".to_string());
+        }
+        self.current_return = Some(ret.clone());
+        self.emit_body_with_returns(&closure.body, mir, &closure.ret)?;
+        self.current_return = None;
+        self.indent = 0;
+        // 兜底 return 的判据是 **body.tail 是否为 Some**：
+        //   `x => x * 2`      → tail=Some → 不补（旧路径也没补）
+        //   `(a, b) -> { a + b }` → tail=None → 补
+        // 这是旧路径两条不同的发射路径留下的差异（尾表达式 vs 语句块），不是笔误。
+        if closure.body.tail.is_none() {
+            self.lines.push(format!("    return {};", self.default_return(&ret)));
+        }
+        self.lines.push("}".to_string());
+        self.lines.push(String::new());
         Ok(())
     }
 
@@ -331,6 +403,12 @@ impl Generator {
                     }
                     _ => {}
                 }
+                // 初值是闭包的变量不生成 C 变量：旧路径把 lambda 变量直接当函数名用
+                // （`let add = (a, b) => ...` 之后 `add(2, 3)` 生成 `hi_lam_3(2, 3)`，
+                // 中间没有 `add` 这个 C 变量）。生成它反而会让产物多一行、且与旧路径不同形。
+                if matches!(value, Value::Closure { .. }) {
+                    return Ok(());
+                }
                 let hoisted = self.hoisted.iter().any(|(_, n)| *n == name);
                 if !hoisted && self.declared.insert(slot.0) {
                     let ctype = self
@@ -540,6 +618,10 @@ impl Generator {
                     let compare = if *op == BinOp::Eq { "== 0" } else { "!= 0" };
                     return Ok(format!("(strcmp({left}, {right}) {compare})"));
                 }
+                // 取模要插除零检查：`x % 2` → `(hi_check_div(2), x % 2)`（旧路径同形）。
+                if *op == BinOp::Mod {
+                    return Ok(format!("(hi_check_div({right}), {left} % {right})"));
+                }
                 Ok(format!("({left} {symbol} {right})"))
             }
             Value::Unary { op, operand, .. } => {
@@ -559,6 +641,8 @@ impl Generator {
             Value::Field(place) => self.emit_place(place),
             // 值位置的下标读（`xs[0]`）：与 Load(Place::Index) 等价。
             Value::Index(place) => self.emit_place(place),
+            // 闭包在 C 里就是一个函数名（0023：lambda 落成 C 函数指针）。
+            Value::Closure { id, .. } => Ok(format!("hi_lam_{}", id.0)),
             // union 变体：C 里就是枚举常量名。登记后由 finish 统一发 enum。
             Value::VariantValue(name) => {
                 if !self.variants.contains(name) {
@@ -649,6 +733,17 @@ impl Generator {
                         }
                     }
                 }
+                // 高阶方法：lambda 在 C 里就是函数名，直接传。
+                ("hi_ilist", "map") => {
+                    format!("hi_list_map_fields({value}.len, {value}.items, {arg0})")
+                }
+                ("hi_ilist", "filter") => {
+                    format!("hi_list_filter_fields({value}.len, {value}.items, {arg0})")
+                }
+                ("hi_ilist", "fold") => {
+                    let arg1 = rendered.get(1).cloned().unwrap_or_default();
+                    format!("hi_list_fold_fields({value}.len, {value}.items, {arg0}, {arg1})")
+                }
                 // 整数列表的方法
                 ("hi_ilist", "sorted") => {
                     format!("hi_list_sorted_fields({value}.len, {value}.items)")
@@ -679,6 +774,14 @@ impl Generator {
                 }
             };
             return Ok(produced);
+        }
+        // 闭包调用：`add(2, 3)` → `hi_lam_0(2, 3)`（0023：lambda 就是 C 函数）。
+        if let Callee::Closure(id) = callee {
+            let mut parts = Vec::new();
+            for arg in args {
+                parts.push(self.emit_value(&arg.value)?);
+            }
+            return Ok(format!("hi_lam_{}({})", id.0, parts.join(", ")));
         }
         // `Ok(v)` / `Err(e)`：落成 hi_result 聚合（旧路径同形）。
         if let Callee::Function { name, .. } = callee {
@@ -787,6 +890,11 @@ impl Generator {
                 Some("hi_result") => "hi_print_result",
                 _ => return Err(format!("ir_to_c 无法判断 `{name}` 的返回类型")),
             },
+            // 闭包调用结果：闭包一律返回 hi_int（IR 里 ret 是 Unknown，旧路径同口径）。
+            Value::Call {
+                callee: Callee::Closure(_),
+                ..
+            } => "hi_print_int",
             // 二元/一元运算：按操作数类型推断——只要有一边是 hi_float 就用浮点打印。
             Value::Binary { left, right, .. } => {
                 let float = self.value_is_float(left) || self.value_is_float(right);
@@ -909,6 +1017,8 @@ impl Generator {
             ("hi_slist", "sorted") | ("hi_slist", "clone") => Some("hi_slist"),
             ("hi_slist", "join") => Some("const char*"),
             ("hi_ilist", "sorted") | ("hi_ilist", "clone") => Some("hi_ilist"),
+            ("hi_ilist", "map") | ("hi_ilist", "filter") => Some("hi_ilist"),
+            ("hi_ilist", "fold") => Some("hi_int"),
             ("hi_ilist", "sum") => Some("hi_int"),
             ("hi_ilist", "join") => Some("const char*"),
             _ => None,

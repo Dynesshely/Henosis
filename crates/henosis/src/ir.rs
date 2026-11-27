@@ -76,7 +76,12 @@ pub type Ty = SigType;
 /// `captured` 是**按值捕获**的槽列表（0023 的捕获是快照语义，见 0031 §3）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Closure {
-    pub params: Vec<(String, Ty)>,
+    /// 形参：(槽, 名字, 类型)。
+    ///
+    /// 必须带槽 id——闭包体里读形参用的是 `Load(Place::Slot(id))`。
+    /// 原来只有 (名字, 类型)，生成阶段就只能按顺序猜哪个 Slot 对应哪个形参。
+    /// 形状与 [`Function::params`] 对齐。
+    pub params: Vec<(SymbolId, String, Ty)>,
     pub ret: Ty,
     pub body: Block,
     pub captured: Vec<SymbolId>,
@@ -276,6 +281,11 @@ pub enum Callee {
     Method(String),
     /// 内建 / 标准库成员（`Math.abs`、`Text.format`、`Time.Constants.Iso8601` …）。
     Builtin { owner: String, name: String },
+    /// 调用一个绑定了闭包的变量（`let add = (a, b) => ...` 之后 `add(2, 3)`）。
+    ///
+    /// 不能复用 `Function { name }`：那个名字在函数表里查不到，
+    /// 而这里要的是「取某个槽里存的闭包 id」。两者在生成阶段的行为完全不同。
+    Closure(crate::ir::ClosureId),
 }
 
 /// 一个实参，带 `by ref` / `by value` 的传参方式（0004 的两词搭配）。

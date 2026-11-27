@@ -68,6 +68,8 @@ pub struct Lowerer<'a> {
     global_slots: HashSet<SymbolId>,
     /// 已知的类型名（record / class / interface）：调用这些名字是构造，不是函数调用。
     type_names: HashSet<String>,
+    /// 这些槽里存的是闭包 → 调用它们时要生成 `Callee::Closure`。
+    closure_slots: HashMap<SymbolId, crate::ir::ClosureId>,
     /// 宏定义表（名字 → 宏声明节点）。
     ///
     /// 宏在**生成期**才展开（`meta.rs` 被两个后端各调一次），不是 AST 层；
@@ -92,6 +94,7 @@ impl<'a> Lowerer<'a> {
             globals_used_in_functions: HashSet::new(),
             global_slots: HashSet::new(),
             type_names: HashSet::new(),
+            closure_slots: HashMap::new(),
         }
     }
 
@@ -145,6 +148,8 @@ impl<'a> Lowerer<'a> {
                         .transpose()?;
                     mir.globals.push(global);
                     if let Some(value) = init {
+                        // 初值是闭包时登记槽 → id：后续 `add(2, 3)` 要认成闭包调用。
+                        self.note_closure_binding(slot, &value);
                         script.push(Stmt::Assign {
                             target: Place::Slot(slot),
                             op: None,
@@ -350,6 +355,13 @@ impl<'a> Lowerer<'a> {
     }
 
     // ---- 作用域 ----
+
+    /// 记下「这个槽里存的是哪个闭包」，供后续 `add(2, 3)` 认出是闭包调用。
+    fn note_closure_binding(&mut self, slot: SymbolId, value: &Value) {
+        if let Value::Closure { id, .. } = value {
+            self.closure_slots.insert(slot, *id);
+        }
+    }
 
     fn declare(&mut self, name: &str) -> SymbolId {
         let id = SymbolId(self.next_symbol);
@@ -658,6 +670,11 @@ impl<'a> Lowerer<'a> {
             .map(|child| self.lower_value(child))
             .transpose()?;
         let slot = self.declare(&name);
+        // 初值是闭包时记下槽 → id：后续 `add(2, 3)` 才能认出是闭包调用。
+        if let Some(init) = &init {
+            let init_clone = init.clone();
+            self.note_closure_binding(slot, &init_clone);
+        }
         Ok(Stmt::Decl {
             slot,
             name,
@@ -1271,11 +1288,18 @@ impl<'a> Lowerer<'a> {
                     .text
                     .clone()
                     .ok_or_else(|| self.err(callee_node, "调用缺少函数名"))?;
-                // 构造器：被调名字是已知类型（record / class / interface）。
-                let callee = if self.type_names.contains(&name) {
-                    crate::ir::Callee::Construct(name)
-                } else {
-                    crate::ir::Callee::Function { name, sig: None }
+                // 调用顺序：先看是不是「绑定了闭包的变量」，再看是不是构造器，最后才是函数。
+                // 闭包变量优先：`let add = (a, b) => ...` 之后 `add(2, 3)` 是闭包调用，
+                // 而函数表里根本没有 `add`。
+                let closure_slot = self
+                    .resolve(&name)
+                    .and_then(|slot| self.closure_slots.get(&slot).copied());
+                let callee = match closure_slot {
+                    Some(id) => crate::ir::Callee::Closure(id),
+                    None if self.type_names.contains(&name) => {
+                        crate::ir::Callee::Construct(name)
+                    }
+                    None => crate::ir::Callee::Function { name, sig: None },
                 };
                 Ok(Value::Call {
                     callee,
@@ -1465,10 +1489,7 @@ impl<'a> Lowerer<'a> {
             .unwrap_or(Ty::Unknown);
         let id = crate::ir::ClosureId(self.closures.len() as u32);
         self.closures.push(crate::ir::Closure {
-            params: params
-                .iter()
-                .map(|(_, name, ty)| (name.clone(), ty.clone()))
-                .collect(),
+            params,
             ret,
             body,
             captured: captured.clone(),
@@ -2222,7 +2243,8 @@ mod tests {
         assert_eq!(mir.closures.len(), 1, "应当登记一个闭包");
         let closure = &mir.closures[0];
         assert_eq!(closure.params.len(), 1);
-        assert_eq!(closure.params[0].0, "x");
+        // params 现在带槽 id：名字在第二个位置。
+        assert_eq!(closure.params[0].1, "x");
         assert!(closure.captured.is_empty(), "没有引用外层变量时不该有捕获");
     }
 
