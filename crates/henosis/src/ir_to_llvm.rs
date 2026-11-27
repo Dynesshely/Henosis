@@ -1,7 +1,13 @@
 //! `MIR → LLVM IR`（0033 P3）。
 //!
-//! **当前覆盖 29/32** 个 runnable 用例（`tests/ir_to_llvm_coverage.rs` 的 `COVERED`）。
-//! 剩下的三个是闭包 / comptime / 分区一类还没补的构造，与 `ir_to_c` 同一节奏。
+//! **当前覆盖 30/32** 个 runnable 用例（`tests/ir_to_llvm_coverage.rs` 的 `COVERED`）。
+//! 剩下的两个是闭包（`09-lambdas`）与迭代器（`21-iter`），与 `ir_to_c` 同一节奏。
+//!
+//! ## 元编程（0026）
+//!
+//! `quote` 只产出一段**源码文本**，落成普通的字符串常量（与 `Literal::Text` 同一条路径）；
+//! `comptime` 是「模块级 done / value 双 global + 首次求值」，不是普通块——
+//! 写成普通块会让循环体里的副作用每轮重跑，那是**静默的语义错误**（见 `emit_comptime`）。
 //!
 //! ## 列表与方法的表示
 //!
@@ -1312,15 +1318,24 @@ impl<'a> Generator<'a> {
             Value::Literal(Literal::Bool(flag)) => {
                 Ok((if *flag { "1" } else { "0" }.to_string(), "i32".to_string()))
             }
-            Value::Literal(Literal::Text(text)) => {
-                let name = self.string_constant(text);
-                let length = text.len() + 1;
-                let temp = self.temp();
-                self.line(format!(
-                    "{temp} = getelementptr inbounds [{length} x i8], [{length} x i8]* {name}, i64 0, i64 0"
-                ));
-                Ok((temp, "i8*".to_string()))
-            }
+            Value::Literal(Literal::Text(text)) => Ok(self.emit_text_value(text)),
+            // `quote { ... }`：产物是**块内的源码文本**（0026），不是被求值的值。
+            //
+            // `text` 是 `lower` 存的源码切片，含 `quote { … }` 外壳；语言层的产物只有
+            // 块内那段原文（与 `meta::quote_text` / `eval.rs` 同一口径），所以先剥壳，
+            // 再走与 `Literal::Text` **完全相同**的字符串常量路径——两条路只此一份，
+            // 文本的转义与去重不会各写一遍。
+            Value::Quote { text, .. } => Ok(self.emit_text_value(quote_inner_text(text))),
+            // `comptime { ... }`：模块级 done / value 双 global + 首次求值（0026）。
+            //
+            // 惰性是形状本身带来的：分支发在**表达式所在的位置**，调用前不会执行；
+            // 循环里写一次也只跑一次（done 置位后第二轮直接读缓存）。
+            Value::Comptime {
+                cache_id,
+                prelude,
+                value,
+                ..
+            } => self.emit_comptime(*cache_id, prelude, value),
             Value::Call {
                 callee,
                 recv,
@@ -1399,6 +1414,135 @@ impl<'a> Generator<'a> {
             Value::Interpolate { parts, .. } => self.emit_interpolation(parts),
             other => Err(format!("ir_to_llvm 尚未支持的值：{other:?}")),
         }
+    }
+
+    /// 一段现成的文本 → `i8*`（模块级字符串常量 + `getelementptr` 到首字节）。
+    ///
+    /// `Literal::Text` 与 `Quote` 共用这一份：两条路都是「把一段确定的字节交给
+    /// 运行期」，转义规则在 `string_constant` 里只有一处。
+    fn emit_text_value(&mut self, text: &str) -> (String, String) {
+        let name = self.string_constant(text);
+        let length = text.len() + 1;
+        let temp = self.temp();
+        self.line(format!(
+            "{temp} = getelementptr inbounds [{length} x i8], [{length} x i8]* {name}, i64 0, i64 0"
+        ));
+        (temp, "i8*".to_string())
+    }
+
+    /// `comptime { ... }`：一次运行内只求值一次，但块内副作用保留（0026）。
+    ///
+    /// IR 形状（每个 comptime 节点一对**模块级 internal global**）：
+    ///
+    /// ```llvm
+    /// %done = load i1, i1* @hi_ct_done.1
+    /// br i1 %done, label %cthit1, label %ctmiss1
+    /// ctmiss1:
+    ///   ...prelude...
+    ///   store T %值, T* @hi_ct_val.1
+    ///   store i1 true, i1* @hi_ct_done.1
+    ///   br label %cthit1
+    /// cthit1:
+    ///   %r = load T, T* @hi_ct_val.1
+    /// ```
+    ///
+    /// 缓存槽必须是**模块级**而不是局部 alloca：`comptime` 的语义是「整个运行只算
+    /// 一次」，哪怕它写在会重复执行的循环体里；局部槽每轮都是新的一份，缓存等于失效。
+    ///
+    /// 与 `llvm.rs` 的 `emit_comptime` 同形（同一份 0026 语义），差异只有两处：
+    ///
+    /// 1. 槽名用 MIR 已经算好的稳定键 `cache_id`，不再由后端自己编号——
+    ///    两个后端对同一个 comptime 节点给出同一个键；
+    /// 2. 槽的类型来自**实际生成出来的值**（先发 miss 块拿到类型，再登记那两个
+    ///    global）。`finish` 之前追加的 global 都会生效，所以顺序不受影响。
+    fn emit_comptime(
+        &mut self,
+        cache_id: u32,
+        prelude: &[Stmt],
+        value: &Value,
+    ) -> Result<(String, String), String> {
+        let done = format!("@hi_ct_done.{cache_id}");
+        let slot = format!("@hi_ct_val.{cache_id}");
+        let finished = self.temp();
+        self.line(format!("{finished} = load i1, i1* {done}"));
+        self.block_seq += 1;
+        let miss = format!("ctmiss{}", self.block_seq);
+        self.block_seq += 1;
+        let hit = format!("cthit{}", self.block_seq);
+        self.line(format!(
+            "br i1 {finished}, label %{hit}, label %{miss}"
+        ));
+        self.line(format!("{miss}:"));
+        // 块的尾值：`lower` 对「末位是赋值」的块把**右值**再存一份当尾值
+        // （见 `lower.rs` 的 Comptime 分支），于是 prelude 末位那条 Assign 与
+        // `value` 是同一个表达式。**既发语句又求值就会加两次**——这是静默的语义
+        // 错误，不是 IR 错误：`27-metaprogramming` 的 `runs` 会变成 2。
+        //
+        // 所以末位是槽赋值时：语句照发，块的值 = **存进去之后**的那个值（重读一次
+        // 槽）。这与 C 后端 `hi_ctval_N = (runs = (runs + 1))` 的取值口径一致
+        // （赋值表达式的值是存储后的值），而且不需要比较两个 `Value` 是否相等。
+        let tail_is_slot_assign = matches!(
+            prelude.last(),
+            Some(Stmt::Assign {
+                target: crate::ir::Place::Slot(_),
+                ..
+            })
+        );
+        let statements = if tail_is_slot_assign {
+            &prelude[..prelude.len() - 1]
+        } else {
+            prelude
+        };
+        for statement in statements {
+            self.emit_stmt(statement)?;
+        }
+        let (code, ty) = if tail_is_slot_assign {
+            let last = prelude
+                .last()
+                .expect("tail_is_slot_assign 已证明 prelude 非空");
+            let Stmt::Assign {
+                target: crate::ir::Place::Slot(target_slot),
+                ..
+            } = last
+            else {
+                unreachable!("tail_is_slot_assign 已证明末位是槽赋值")
+            };
+            self.emit_stmt(last)?;
+            let ty = self.slot_ir_type(*target_slot)?;
+            let name = self.slot_name(*target_slot);
+            let reloaded = self.temp();
+            self.line(format!("{reloaded} = load {ty}, {ty}* {name}"));
+            (reloaded, ty)
+        } else {
+            self.emit_value(value)?
+        };
+        self.line(format!("store {ty} {code}, {ty}* {slot}"));
+        self.line(format!("store i1 true, i1* {done}"));
+        self.line(format!("br label %{hit}"));
+        self.line(format!("{hit}:"));
+        let cached = self.temp();
+        self.line(format!("{cached} = load {ty}, {ty}* {slot}"));
+        // 登记两个模块级槽。去重是**必需的**：同一个 cache_id 若被发射两次
+        // （例如某个块被两块共享），重复定义 global 会被 clang 直接拒绝。
+        if !self
+            .globals
+            .iter()
+            .any(|global| global.starts_with(&format!("{done} = ")))
+        {
+            self.globals
+                .push(format!("{done} = internal global i1 false"));
+        }
+        if !self
+            .globals
+            .iter()
+            .any(|global| global.starts_with(&format!("{slot} = ")))
+        {
+            self.globals.push(format!(
+                "{slot} = internal global {ty} {}",
+                self.zero_of(&ty)
+            ));
+        }
+        Ok((cached, ty))
     }
 
     /// 二元运算。
@@ -4093,6 +4237,29 @@ fn builtin_return_text_to_llvm(text: &str) -> Option<String> {
     Some(mapped.to_string())
 }
 
+/// `Value::Quote.text` 的源码切片 → `quote` 的产物（块内原文）。
+///
+/// `lower` 存的区间是**整段 `quote { … }`**（从 `quote` 关键字到块尾花括号），
+/// 而语言层 `quote` 的产物只有块内那段文本。剥壳规则与 `meta::quote_text`
+/// 一致：先去 `quote` 关键字，再 `trim`，若首尾成对地是 `{` / `}` 就去掉一层，
+/// 最后再 `trim` 一次。
+///
+/// **只剥一层、且必须成对**：内容本身以 `}` 结尾时（例如 `quote { m.get("k") }`
+/// 之类）逐字符 `trim_end_matches('}')` 会多吃掉用户写的括号——那会让两个后端
+/// 产出不同的字节。
+fn quote_inner_text(text: &str) -> &str {
+    let trimmed = text.trim();
+    let body = match trimmed.strip_prefix("quote") {
+        // `quotation` 这类标识符不是关键字：只有紧跟空白或 `{` 才是外壳。
+        Some(rest) if rest.starts_with(char::is_whitespace) || rest.starts_with('{') => rest.trim(),
+        _ => trimmed,
+    };
+    match body.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
+        Some(inner) => inner.trim(),
+        None => body,
+    }
+}
+
 /// 抽象类型 → LLVM 类型。
 ///
 /// 这是 D4 的落地点：`Ty` 里没有具体表示，**这里**做一次映射。
@@ -4370,11 +4537,14 @@ mod tests {
     /// 说不清就报错，不许静默降级。
     #[test]
     fn unsupported_construct_is_rejected_loudly() {
-        // 用真正还没支持的构造：`comptime`（需要静态缓存槽 + 首次求值）。
-        // 这条测试换过两次反例——先是列表字面量、再是映射字面量，两次都是
-        // 「那个构造落地那天测试变红」。规则不变：换一个**还没做**的，
+        // 用真正还没支持的构造：闭包（`09-lambdas`，需要函数指针 + 捕获环境）。
+        // 这条测试换过三次反例——先是列表字面量、再是映射字面量、再是 comptime，
+        // 每次都是「那个构造落地那天测试变红」。规则不变：换一个**还没做**的，
         // **不要**把断言改松，它的价值全在「真的报错」。
-        let mir = crate::lower::lower_source("let n = comptime { 3 * 4 }").expect("下降失败");
+        let mir = crate::lower::lower_source(
+            "let add = (a: Integer, b: Integer) -> Integer { a + b }\nprint(add(2, 3))",
+        )
+        .expect("下降失败");
         let error = compile(&mir).expect_err("应当报错");
         assert!(error.contains("ir_to_llvm"), "{error}");
     }
@@ -4407,6 +4577,58 @@ mod tests {
         // `Cell(0)` 是自由函数构造，不是类型构造。
         let cell = compile_src("let c = Cell(0)\nprint(c.value)");
         assert!(cell.contains("@hi_cell_new"), "{cell}");
+    }
+
+    /// `quote { ... }` 的产物是**块内源码文本**，不是被求值的值（0026）。
+    ///
+    /// 两个判据：字符串常量里是 `a + b`（外壳 `quote { … }` 已剥掉），
+    /// 且生成结果里不出现 `a` / `b` 这些名字的任何求值痕迹——`quote` 里的
+    /// 名字不求值、不检查（`a`、`b` 在这里根本没定义）。
+    #[test]
+    fn quote_yields_inner_source_text() {
+        let ir = compile_src("let snippet = quote { a + b }\nprint(snippet)");
+        assert!(ir.contains(r#"c"a + b\00""#), "{ir}");
+        assert!(!ir.contains("quote"), "{ir}");
+    }
+
+    /// 剥壳只剥**一层、且必须成对**。
+    ///
+    /// 逐字符 `trim_end_matches('}')` 会把用户写的括号一起吃掉——两个后端就会
+    /// 产出不同的字节。这里把三种形态都钉住：带外壳、以 `}` 结尾、已剥好的纯文本。
+    #[test]
+    fn quote_inner_text_only_strips_one_balanced_pair() {
+        assert_eq!(quote_inner_text("quote { a + b }"), "a + b");
+        assert_eq!(quote_inner_text("quote {\n  m.get(\"k\")\n}"), "m.get(\"k\")");
+        assert_eq!(quote_inner_text("a + b"), "a + b");
+        // 内容自己就是一对花括号：外壳剥掉后里面那对必须留着。
+        assert_eq!(quote_inner_text("quote { {1} }"), "{1}");
+    }
+
+    /// `comptime { ... }` 的缓存槽形状：**模块级** done / value 双 global。
+    ///
+    /// 必须是模块级：局部 `alloca` 每轮都是新的一份，写在循环体里就等于没缓存
+    /// （0026：循环 3 次、递归 5 层，实测都只执行 1 次）。
+    #[test]
+    fn comptime_caches_in_module_level_globals() {
+        let ir = compile_src("let table = comptime { 3 * 4 }\nprint(table)");
+        assert!(ir.contains("@hi_ct_done.1 = internal global i1"), "{ir}");
+        assert!(ir.contains("@hi_ct_val.1 = internal global i64"), "{ir}");
+        // 惰性求值的形状：先看 done 标志，miss 块求值并置位，hit 块读缓存。
+        assert!(ir.contains("br i1 %t"), "{ir}");
+        assert!(ir.contains("store i1 true, i1* @hi_ct_done.1"), "{ir}");
+        assert!(ir.contains("load i64, i64* @hi_ct_val.1"), "{ir}");
+    }
+
+    /// `comptime { runs = runs + 1 }`：末位赋值**只能执行一次**。
+    ///
+    /// 这是 0026 在 MIR 里的一个坑：`lower` 既把那条 `Assign` 放进 prelude，
+    /// 又把它的右值再存一份当块的值。若「发语句 + 求值」都做，`runs` 会变成 2
+    /// （IR 依然合法、clang 一声不响，只有真跑起来才看得见）。
+    #[test]
+    fn comptime_ending_in_assignment_stores_the_value_once() {
+        let ir = compile_src("var runs = 0\nlet v = comptime { runs = runs + 1 }\nprint(v)");
+        assert_eq!(ir.matches("add i64").count(), 1, "{ir}");
+        assert_eq!(ir.matches("load i64, i64* @hi_ct_val.1").count(), 1, "{ir}");
     }
 
     /// 不认识的内建必须报错，并且要把文档里的返回类型一并报出来。
