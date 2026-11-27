@@ -234,6 +234,44 @@ impl<'a> Lowerer<'a> {
             .ok_or_else(|| self.err(node, "类型声明缺少名字"))?;
         let is_class = node.kind == NodeKind::Class;
         let mut fields = Vec::new();
+        // 类头部的构造字段：`class Circle(let radius: Number, let name: String)`。
+        //
+        // 这些字段在 AST 里**没有子节点**（`parse` 的输出里 Class 只有 type-body），
+        // 它们只存在于 `node.text`。不解析出来，TypeLayout.fields 就是空的——
+        // 布局、构造、方法体里的 `self.field` 全都无从生成。
+        // text 是权威来源（parser 完整记下了签名），所以从这里取，而不是猜。
+        if is_class {
+            // 注意：`node.text` 只有类名（"Circle"），完整签名要从**源码切片**取。
+            let span = self.span_of(node);
+            let header = self.src.get(span.start..span.end).unwrap_or_default();
+            {
+                if let Some(open) = header.find('(') {
+                    if let Some(close) = header[open..].find(')') {
+                        let inner = &header[open + 1..open + close];
+                        for piece in inner.split(',') {
+                            let piece = piece.trim();
+                            let piece = piece
+                                .strip_prefix("let ")
+                                .or_else(|| piece.strip_prefix("var "))
+                                .unwrap_or(piece);
+                            let Some((field_name, ty_text)) = piece.split_once(':') else {
+                                continue;
+                            };
+                            let field_name = field_name.trim();
+                            if field_name.is_empty() {
+                                continue;
+                            }
+                            fields.push(crate::ir::FieldDecl {
+                                name: field_name.to_string(),
+                                ty: Self::ty_of_name(ty_text.trim()),
+                                mutable: piece.starts_with("var "),
+                                origin: self.origin_of(node),
+                            });
+                        }
+                    }
+                }
+            }
+        }
         if let Some(body) = node
             .children
             .iter()
@@ -355,6 +393,17 @@ impl<'a> Lowerer<'a> {
     }
 
     // ---- 作用域 ----
+
+    /// 类型名文本 → `Ty`（只认内建类型名；其它当作具名类型）。
+    fn ty_of_name(text: &str) -> Ty {
+        match text.trim() {
+            "Integer" => Ty::Int,
+            "Number" => Ty::Num,
+            "String" => Ty::Text,
+            "Boolean" => Ty::Bool,
+            other => Ty::Named(other.to_string()),
+        }
+    }
 
     /// 记下「这个槽里存的是哪个闭包」，供后续 `add(2, 3)` 认出是闭包调用。
     fn note_closure_binding(&mut self, slot: SymbolId, value: &Value) {
@@ -2351,8 +2400,14 @@ mod tests {
         let mir = lower("class C(let n: Integer) {\n var count: Integer\n }");
         let layout = &mir.types[0];
         assert!(layout.is_class);
-        assert_eq!(layout.fields.len(), 1);
-        assert!(layout.fields[0].mutable, "var 字段必须可变");
+        // 两个字段：头部构造字段 `n` + body 里的 `var count`。
+        // 头部字段原先完全没进 fields（AST 里没有对应子节点、text 又只有类名），
+        // 这条断言现在同时钉住「头部字段确实被解析出来了」。
+        assert_eq!(layout.fields.len(), 2);
+        assert_eq!(layout.fields[0].name, "n");
+        assert!(!layout.fields[0].mutable, "let 构造字段不可变");
+        assert_eq!(layout.fields[1].name, "count");
+        assert!(layout.fields[1].mutable, "var 字段必须可变");
     }
 
     #[test]
