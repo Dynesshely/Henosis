@@ -85,7 +85,7 @@
 |---|---|---|
 | P1 | `AST → MIR`（`src/lower.rs`） | ✅ `examples/runnable` **30 / 30** 可下降；`tests/lower_coverage.rs` 守护 |
 | P2 | `MIR → C`（`src/ir_to_c.rs`），与旧直译**并存** | ✅ 旧路径能编译的示例**全部**能生成，产物规范化后逐字节相同；`tests/ir_path_parity.rs` 守护 |
-| P3 | `MIR → LLVM` | 🟡 **前置**：类型事实源收并中（槽类型搬进 MIR、内建返回类型收成共享表） |
+| P3 | `MIR → LLVM`（`src/ir_to_llvm.rs`） | 🟡 **8 / 30** 用例的产物与 C 后端运行输出逐字节相同 |
 | P4 | 旧直译路径退役 | 未开始 |
 
 P2 的判据是「两条路径的 `.c` 规范化后逐字节相同」，规范化只允许抹平三类与语义无关的差异
@@ -169,6 +169,26 @@ P2 期间在下降阶段补上的真实缺口（都不是「生成器写法问�
 抽象类型不足以区分。结论是「共享输入，不共享表示」——文档签名共享，
 各家聚合自己映射并在测试里钉住。同一份记录还定了 `DateTime` / `Duration` 的命名分歧走
 「文档补一行便捷形态」，而不是改语言。
+
+### P3 已覆盖的 8 个用例
+
+`01-hello` / `02-fib` / `03-sum` / `04-countdown` / `13-tests` / `22-property` /
+`28-macros` / `30-overloads`——产物与 C 后端**运行输出逐字节一致**（不只是能编译）。
+
+已支持的构造：入口（含纯模块的空 `main`）、四种字面量、`print` 多类型、
+`Decl` / `Assign` / 复合赋值、用户函数定义与调用、`if` / `else`、`while`、
+`for`（区间）、二元运算与比较、类型提升、`Value::Sequence`、模块级槽。
+
+**两条判据分开**（这是 P3 与 P2 最大的不同）：
+
+| 判据 | 工具 |
+|---|---|
+| 生成的 IR 被 clang 接受 | `covered_programs_generate_llvm_clang_accepts` |
+| **运行输出与 C 后端一致** | `ir_to_llvm_runs_match_c_backend` / `scripts/llvm-diff.ps1` |
+
+第二条不可省。`ir_to_llvm` 的第一版把块尾表达式漏成「求值后丢弃」，`fib` 输出 `0`
+而不是 `55`——**IR 完全合法，clang 一声不响**。同类问题还有「漏调 `hi_init()` 导致
+换行多一个 `\r`」：IR 合法、算得对，只有逐字节比对才看得见。
 
 ## 剩余缺口（0 / 29）
 
