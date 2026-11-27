@@ -54,6 +54,9 @@ const COVERED: &[&str] = &[
     "17-time.henosis",
     "18-fs.henosis",
     "19-raw-strings.henosis",
+    // 元编程（0026）：quote 产出块内源码文本、comptime 的「一次运行只求值一次」
+    // 靠模块级 done / value 双 global 承载（循环里写一次也只跑一次）。
+    "27-metaprogramming.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。
