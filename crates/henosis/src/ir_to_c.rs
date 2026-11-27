@@ -222,6 +222,28 @@ impl Generator {
             }
             self.slot_types.insert(global.slot.0, Self::ctype(global.ty.clone()));
         }
+        // 用户函数的原型要**统一发在所有函数定义之前**（也在方法定义之前：
+        // 方法体同样可以调用定义在后面的顶层函数）。
+        //
+        // 定义按源码顺序生成，而调用可以写在被调用函数之前：
+        //   fn relay() { show() }
+        //   fn show()  { print(1) }
+        // 原型若紧贴各自定义发，relay 里的 show() 就是
+        // `call to undeclared function`；A 调 B、B 调 A 必踩。
+        // 旧路径（cbackend）在同一位置、用同一形状发这一轮，产物才能逐字节相同。
+        let mut prototypes: Vec<String> = Vec::new();
+        for (index, function) in mir.functions.iter().enumerate() {
+            if Some(index) == mir.entry {
+                continue;
+            }
+            let ret = self.param_ctype(function.ret.clone());
+            let params = self.signature_params(function);
+            prototypes.push(format!("{ret} {}({params});", function.name));
+        }
+        if !prototypes.is_empty() {
+            self.lines.extend(prototypes);
+            self.lines.push(String::new());
+        }
         // 方法发射顺序：先所有 extend（`hi_ext_*`），再所有类方法（`hi_cls_*`）
         // ——旧路径就是这样分两批发，不是按类型声明顺序交错。
         let methods = self.class_methods.clone();
@@ -249,14 +271,11 @@ impl Generator {
         for (rank, index) in closure_order {
             self.emit_closure(rank, &mir.closures[index], mir)?;
         }
-        // 每个非入口函数：原型紧跟定义（旧路径就是这个顺序，不是「先全部原型再全部定义」）。
+        // 每个非入口函数：只发定义（原型已经在最前面统一发过一轮，见上面）。
         for (index, function) in mir.functions.iter().enumerate() {
             if Some(index) == mir.entry {
                 continue;
             }
-            let ret = self.param_ctype(function.ret.clone());
-            let params = self.signature_params(function);
-            self.lines.push(format!("{ret} {}({params});", function.name));
             self.emit_function(function, mir)?;
         }
         // 入口：$script → int main(void)。

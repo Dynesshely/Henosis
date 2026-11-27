@@ -1762,6 +1762,34 @@ impl<'a> Backend<'a> {
         self.line("return 0;".to_string());
         let main_body: Vec<String> = self.lines.split_off(body_start);
 
+        // 用户函数的原型要**统一发在所有函数定义之前**。
+        //
+        // 定义按源码顺序生成，而调用可以写在被调用函数之前：
+        //   fn relay() { show() }
+        //   fn show()  { print(1) }
+        // 只把原型紧贴各自的定义发（旧做法）时，relay 里的 show() 仍然
+        // 「call to undeclared function」（0034 同类缺陷）。函数互相调用必踩。
+        //
+        // 位置与 ir_to_c 同口径：全局声明之前、方法定义之前——方法体也可能
+        // 调用定义在后面的顶层函数。
+        let user_main_start = self.user_main(root).map(|node| node.start);
+        let mut prototypes: Vec<String> = Vec::new();
+        for item in &root.children {
+            if item.kind != NodeKind::Fn || Some(item.start) == user_main_start {
+                continue;
+            }
+            // 返回类型必须**按定义顺序结算并把结果写回 `fn_returns`**：
+            // 无标注函数的 void 判定会互相参照（`fn a() { b() }` 的签名取决于
+            // b 是不是 None），不结算就会「原型算一次、定义再算一次算出不同的
+            // 返回类型」，C 侧报 `conflicting types for 'a'`。
+            let ret = self.return_ctype(item);
+            self.fn_returns.insert(self.definition_name(item), ret.clone());
+            prototypes.push(self.fn_prototype(item, &ret));
+        }
+        if !prototypes.is_empty() {
+            self.lines.extend(prototypes);
+            self.lines.push(String::new());
+        }
         // 全局变量声明必须排在所有函数定义之前（函数体里要引用它们）
         let global_decls = std::mem::take(&mut self.global_decls);
         for decl in &global_decls {
@@ -1773,7 +1801,6 @@ impl<'a> Backend<'a> {
         // 方法定义（在全局声明之后：方法体可以读这些全局）
         self.lines.extend(method_defs);
         // 函数体（用户 main 已内联，不再单独生成）
-        let user_main_start = self.user_main(root).map(|node| node.start);
         for item in &root.children {
             if item.kind == NodeKind::Fn && Some(item.start) != user_main_start {
                 self.emit_fn(item)?;
@@ -2177,9 +2204,8 @@ impl<'a> Backend<'a> {
             .map(|(n, t)| format!("{t} {n}"))
             .collect();
 
-        // 先声明（允许前向与递归调用）
-        self.lines
-            .push(format!("{ret} {name}({});", signature.join(", ")));
+        // 原型已经在**所有函数定义之前**统一发过一轮（见 emit_program 里的 prototypes 段）：
+        // 原地再发一份只是重复，真正的声明要靠那一轮。
         // 定义
         self.lines
             .push(format!("{ret} {name}({}) {{", signature.join(", ")));
@@ -2192,6 +2218,28 @@ impl<'a> Backend<'a> {
         self.lines.push("}".to_string());
         self.lines.push(String::new());
         Ok(())
+    }
+
+    /// 用户函数的 C 原型（`返回 名字(形参类型 形参名, ...);`）。
+    ///
+    /// `ret` 由调用方结算好后传入（见 `emit_program` 的原型段），形参类型与
+    /// `emit_fn` 用**同一套推导**（`ctype_of` + 同一个 `definition_name`），
+    /// 否则原型与定义不一致时 C 侧报 `conflicting types for 'f'`。
+    fn fn_prototype(&self, node: &Node, ret: &str) -> String {
+        let name = self.definition_name(node);
+        let params: Vec<String> = node
+            .children
+            .iter()
+            .filter(|child| child.kind == NodeKind::Param)
+            .map(|param| {
+                format!(
+                    "{} {}",
+                    self.ctype_of(param),
+                    param.text.clone().unwrap_or_default()
+                )
+            })
+            .collect();
+        format!("{ret} {name}({});", params.join(", "))
     }
 
     fn emit_body(&mut self, body: &Node, ret: &str) -> Result<(), String> {
