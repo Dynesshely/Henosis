@@ -1935,6 +1935,25 @@ impl<'a> Lowerer<'a> {
                     } => (*slot, init),
                     _ => continue,
                 };
+                // 内建调用：查共享签名表。
+                //
+                // **只登记非 Result 的**：`Ty` 表达不了「哪一种 Result」
+                // （`hi_result` / `hi_dt_result` / `hi_regex_result` 各不同），
+                // 而 `switch Ok(t)` 的载荷类型要靠它区分。强行填 `Named("Result")`
+                // 会让 `17-time` 的 `switch` 报「不支持该分支模式」——宁可留空，
+                // 让后端按自己的表决定（它本来就知道该用哪个）。
+                if let Value::Call {
+                    callee: crate::ir::Callee::Builtin { owner, name },
+                    ..
+                } = init
+                {
+                    if let Some(ty) = Self::builtin_member_ty(owner, name) {
+                        if !matches!(ty, Ty::Named(ref name) if name == "Result") {
+                            pending.push((slot, ty));
+                        }
+                    }
+                    continue;
+                }
                 if let Some(ty) = Self::literal_init_ty(init) {
                     pending.push((slot, ty));
                 }
@@ -1947,8 +1966,12 @@ impl<'a> Lowerer<'a> {
 
     /// 初值形态 → 类型；推不出来就 `None`。
     ///
-    /// 判据刻意保守：只认「看形状就知道」的，不认需要推导的。
-    /// 多填反而危险——填错会让后端生成错误的 C 类型，而这里没有校验。
+    /// 内建成员调用的返回类型：查 `stdlib_types`（从生成的签名表解析，与后端无关）。
+    fn builtin_member_ty(owner: &str, name: &str) -> Option<Ty> {
+        crate::stdlib_types::member_return_ty(owner, name)
+    }
+
+
     fn literal_init_ty(value: &Value) -> Option<Ty> {
         match value {
             Value::Literal(Literal::Int(_)) => Some(Ty::Int),
