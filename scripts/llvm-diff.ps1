@@ -56,8 +56,22 @@ try {
             $rows += [pscustomobject]@{ Name = $name; IR = 'OK'; C = '生成失败'; Same = '-' }
             continue
         }
-        $newOut = (& "$temp/new.exe" 2>&1 | Out-String)
-        $oldOut = (& "$temp/old.exe" 2>&1 | Out-String)
+        # **stdout 与 stderr 分开读。**
+        #
+        # 合并（`2>&1`）后两者共用一个管道，交错顺序取决于各自的缓冲与 flush 时机。
+        # 实测：`20-log.henosis` 同时写两条流，同一个可执行文件**自己和自己比**，
+        # 10 轮里有 4 轮判「不同」——那是竞态，不是缺陷。
+        # 分开重定向到文件后，两条路径逐字节相同（3/3）。
+        $newErrFile = Join-Path $temp 'new.err'
+        $newOutFile = Join-Path $temp 'new.out'
+        & "$temp/new.exe" 1> $newOutFile 2> $newErrFile
+        $newOut = [System.IO.File]::ReadAllText($newOutFile) + "`n---stderr---`n" +
+            [System.IO.File]::ReadAllText($newErrFile)
+        $oldErrFile = Join-Path $temp 'old.err'
+        $oldOutFile = Join-Path $temp 'old.out'
+        & "$temp/old.exe" 1> $oldOutFile 2> $oldErrFile
+        $oldOut = [System.IO.File]::ReadAllText($oldOutFile) + "`n---stderr---`n" +
+            [System.IO.File]::ReadAllText($oldErrFile)
         $rows += [pscustomobject]@{
             Name = $name
             IR   = 'OK'

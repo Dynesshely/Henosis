@@ -125,11 +125,25 @@ pub fn link_support(compiler: &str) -> Result<NativeLib, String> {
             }
         }
     }
+    // 临时目录名要**在同一进程内唯一**。
+    //
+    // 原来用「PID + `SystemTime` 纳秒」。同一进程里多个测试函数并发调用时，
+    // 纳秒分辨率不足以保证互不相同——实测 `tests/llvm.rs` 并行跑会出现
+    // `ld: cannot find ...henosis_rt_<pid>_3.a`：先结束的那个 `NativeLib::drop`
+    // 把另一个还在链接的目录删了。
+    //
+    // 改成「PID + 进程内原子计数器 + 纳秒」：计数器保证同进程唯一，
+    // 纳秒保留跨进程的额外区分（进程间本来就有 PID 区分，这里只是冗余保险）。
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("henosis-rt-{}-{unique}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "henosis-rt-{}-{sequence}-{unique}",
+        std::process::id()
+    ));
     let archive = match materialize_archive(&dir) {
         Ok(path) => path,
         Err(message) => {
