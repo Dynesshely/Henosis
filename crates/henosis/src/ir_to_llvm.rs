@@ -1,6 +1,6 @@
 //! `MIR → LLVM IR`（0033 P3）。
 //!
-//! **当前覆盖 12/30** 个 runnable 用例（`tests/ir_to_llvm_coverage.rs` 的 `COVERED`）。
+//! **当前覆盖 17/30** 个 runnable 用例（`tests/ir_to_llvm_coverage.rs` 的 `COVERED`）。
 //! 逐步扩到全部 30 个，与 `ir_to_c` 同一节奏。
 //!
 //! ## 列表与方法的表示
@@ -29,6 +29,28 @@
 //! 类型全部经 `slot_type` / `ctype_of` 查询，没有第二套推断。
 
 use crate::ir::{Block, Callee, ListInit, Literal, Mir, Place, Stmt, Ty, Value};
+
+/// 一个类 / 记录方法的发射计划。
+///
+/// 为什么不让 `emit_method` 直接读 `Mir::types`：接口的**默认方法**要按
+/// 「复制到每个实现类」的方式发射（与 `ir_to_c` 的 `ClassMethod` 同一条判据），
+/// 而它的 `owner` 与 `field_refs` 在 MIR 里只存在于接口那一侧。
+/// 先把「要发哪些方法、各自的 self 类型叫什么」算清，发射阶段就只剩纯粹的生成。
+#[derive(Clone)]
+struct MethodPlan {
+    /// LLVM 函数名（`hi_cls_Circle_area` / `hi_ext_User_greet`）。
+    symbol: String,
+    /// self 形参的 LLVM 类型（`%hi_cls_Circle` / `%User`）。
+    self_ty: String,
+    /// 方法所在的类型名（查字段布局用）。
+    owner: String,
+    name: String,
+    params: Vec<(crate::ir::SymbolId, String, Ty)>,
+    ret: Ty,
+    body: Block,
+    /// 方法体里引用到的字段：(槽, 字段名)。
+    field_refs: Vec<(crate::ir::SymbolId, String)>,
+}
 
 /// 生成 LLVM IR 文本。
 ///
@@ -75,6 +97,20 @@ struct Generator<'a> {
     /// 循环内部临时量（计数槽 / 上界槽）的序号。
     loop_seq: u32,
 
+    /// 具名类型（记录 / 类）→ LLVM 结构体类型名。
+    ///
+    /// 记录用名字本身（Point → %Point），类用 hi_cls_ 前缀（Circle → %hi_cls_Circle）——
+    /// 与 C 后端的 Point / hi_cls_Circle 一一对应。
+    /// **接口不发结构体**：它只是方法集合，没有实例。
+    named_types: std::collections::HashMap<String, String>,
+    /// 要发射的方法（类方法 / 记录 extend / 接口默认方法副本）。
+    methods: Vec<MethodPlan>,
+    /// union 变体 → 枚举值。按**出现顺序**编号，与 C 后端 variants 同一口径。
+    ///
+    /// MIR 里没有 union 的定义表（Action = Attack | Defend ... 在下降时不成节点），
+    /// 所以只能边走边编号。只要同一个模块内共用这一份表，赋值与比较就会一致。
+    variants: Vec<String>,
+
 
     /// 入口块里分配过的栈槽（`alloca`）的序号。
     scratch_seq: u32,
@@ -112,6 +148,9 @@ impl<'a> Generator<'a> {
             slot_llvm_types: std::collections::HashMap::new(),
             global_names: std::collections::HashMap::new(),
             loop_seq: 0,
+            named_types: std::collections::HashMap::new(),
+            methods: Vec::new(),
+            variants: Vec::new(),
             scratch_seq: 0,
             entry_allocas: Vec::new(),
             current_return: None,
@@ -137,6 +176,9 @@ impl<'a> Generator<'a> {
         // 以前这里直接报「暂无入口函数」，于是 `13-tests` / `22-property`
         // 这类「测试块在下降时就跳过、只剩函数」的用例永远进不了覆盖率。
         let entry = self.mir.entry;
+        // 具名类型要先登记：模块级槽、方法字段、函数签名都可能用它。
+        self.prepare_types();
+        self.plan_methods()?;
         // 模块级槽要先发：函数体里会直接读写 `@gsN`。
         self.emit_module_globals()?;
         // 先发全部非入口函数，再发入口（与 llvm.rs 的 `main` 在最后一致）。
@@ -145,6 +187,13 @@ impl<'a> Generator<'a> {
                 continue;
             }
             self.emit_function(function)?;
+        }
+        // 类方法 / 记录 extend / 接口默认方法：在用户函数之后、入口之前。
+        // 顺序不影响语义（彼此只通过 `call @name` 相连），但和 C 后端的
+        // 「方法整体排在 main 之前」一致，读起来顺。
+        for index in 0..self.methods.len() {
+            let plan = self.methods[index].clone();
+            self.emit_method(&plan)?;
         }
         // 入口函数：`$script` → `i32 @main()`（与 llvm.rs 同一约定）。
         let (entry_params, entry_body) = match entry {
@@ -215,15 +264,227 @@ impl<'a> Generator<'a> {
         declared: &Ty,
     ) -> Result<String, String> {
         if !matches!(declared, Ty::Unknown) {
-            return Ok(ir_type_of(declared));
+            return Ok(self.llvm_type(declared));
         }
         match self.mir.slot_type(slot) {
-            Some(ty) if !matches!(ty, Ty::Unknown) => Ok(ir_type_of(ty)),
+            Some(ty) if !matches!(ty, Ty::Unknown) => Ok(self.llvm_type(ty)),
             _ => Err(format!(
                 "ir_to_llvm 查不到模块级槽 {} 的类型（GlobalVar.ty 与 slot_types 都是 Unknown）",
                 slot.0
             )),
         }
+    }
+
+    /// 登记具名类型的 LLVM 结构体名。
+    ///
+    /// 接口跳过：它只是方法集合，没有实例，也就没有布局。记录与类按 C 后端的命名
+    /// （记录用类型名，类加 hi_cls_ 前缀），两边读同一份布局。
+    fn prepare_types(&mut self) {
+        for layout in &self.mir.types {
+            if layout.is_interface {
+                continue;
+            }
+            let llvm = if layout.is_class {
+                format!("%hi_cls_{}", layout.name)
+            } else {
+                format!("%{}", layout.name)
+            };
+            self.named_types.insert(layout.name.clone(), llvm);
+        }
+    }
+
+    /// 按名字查类型布局。
+    fn layout(&self, name: &str) -> Option<&'a crate::ir::TypeLayout> {
+        let mir: &'a Mir = self.mir;
+        mir.types.iter().find(|layout| layout.name == name)
+    }
+
+    /// 按 LLVM 结构体类型名反查布局（字段访问与记录打印要用）。
+    fn layout_of_llvm_type(&self, llvm: &str) -> Option<&'a crate::ir::TypeLayout> {
+        let mir: &'a Mir = self.mir;
+        mir.types.iter().find(|layout| {
+            self.named_types
+                .get(&layout.name)
+                .is_some_and(|mapped| mapped == llvm)
+        })
+    }
+
+    /// 字段在结构体里的序号与 LLVM 类型。
+    fn field_of(&self, layout_name: &str, field: &str) -> Result<(usize, String), String> {
+        let layout = self
+            .layout(layout_name)
+            .ok_or_else(|| format!("ir_to_llvm 找不到类型布局 {layout_name}"))?;
+        let (index, declaration) = layout
+            .fields
+            .iter()
+            .enumerate()
+            .find(|(_, declaration)| declaration.name == field)
+            .ok_or_else(|| format!("ir_to_llvm 类型 {layout_name} 没有字段 {field}"))?;
+        Ok((index, self.llvm_type(&declaration.ty)))
+    }
+
+    /// `Ty` → LLVM 类型（含具名类型的布局查表）。
+    ///
+    /// **这是唯一入口**：基元类型走 `ir_type_of`，具名类型查 `named_types`。
+    /// 槽声明、函数签名、字段、方法 self 全用它——类型映射只此一份，
+    /// 读写两侧才不会各推一次（旧 LLVM 后端就栽在「写 4 字节读 8 字节」上）。
+    fn llvm_type(&self, ty: &Ty) -> String {
+        if let Ty::Named(name) = ty {
+            if let Some(mapped) = self.named_types.get(name) {
+                return mapped.clone();
+            }
+        }
+        ir_type_of(ty)
+    }
+
+    /// 算出发射哪些方法。
+    ///
+    /// 三条来源，与 `ir_to_c` 的 `ClassMethod` 同口径：
+    /// 1. 类 / 记录自己的方法（接口自己的方法不直接发）；
+    /// 2. 接口默认方法 → 复制给每个实现类（类自己实现了同名方法就不复制）；
+    /// 3. 只有声明的（`interface Shape { fn area() -> Number }`）跳过。
+    fn plan_methods(&mut self) -> Result<(), String> {
+        let count = self.mir.types.len();
+        for index in 0..count {
+            let layout = self.mir.types[index].clone();
+            if layout.is_interface {
+                continue;
+            }
+            let Some(self_ty) = self.named_types.get(&layout.name).cloned() else {
+                continue;
+            };
+            let prefix = if layout.is_class { "hi_cls" } else { "hi_ext" };
+            for method in &layout.methods {
+                if method.body.stmts.is_empty() && method.body.tail.is_none() {
+                    continue;
+                }
+                self.methods.push(MethodPlan {
+                    symbol: format!("{prefix}_{}_{}", layout.name, method.name),
+                    self_ty: self_ty.clone(),
+                    owner: layout.name.clone(),
+                    name: method.name.clone(),
+                    params: method.params.clone(),
+                    ret: method.ret.clone(),
+                    body: method.body.clone(),
+                    field_refs: method.field_refs.clone(),
+                });
+            }
+        }
+        // 第二遍：接口默认方法复制到实现类。
+        for index in 0..count {
+            let layout = self.mir.types[index].clone();
+            if !layout.is_class {
+                continue;
+            }
+            let Some(self_ty) = self.named_types.get(&layout.name).cloned() else {
+                continue;
+            };
+            for interface_name in &layout.interfaces {
+                let Some(interface) = self.layout(interface_name) else {
+                    return Err(format!(
+                        "ir_to_llvm 找不到类 {} 实现的接口 {interface_name} 的布局",
+                        layout.name
+                    ));
+                };
+                for method in &interface.methods {
+                    if method.body.stmts.is_empty() && method.body.tail.is_none() {
+                        continue;
+                    }
+                    if layout.methods.iter().any(|own| own.name == method.name) {
+                        continue;
+                    }
+                    if self
+                        .methods
+                        .iter()
+                        .any(|plan| plan.self_ty == self_ty && plan.name == method.name)
+                    {
+                        continue;
+                    }
+                    self.methods.push(MethodPlan {
+                        symbol: format!("hi_cls_{}_{}", layout.name, method.name),
+                        self_ty: self_ty.clone(),
+                        owner: layout.name.clone(),
+                        name: method.name.clone(),
+                        params: method.params.clone(),
+                        ret: method.ret.clone(),
+                        body: method.body.clone(),
+                        // 接口自己没有字段，默认方法的 field_refs 为空；若它引用了字段，
+                        // 发射阶段会因查不到槽而**明确报错**，不猜。
+                        field_refs: Vec::new(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 发一个方法：self 落槽、形参落槽、字段本地化，再发方法体。
+    ///
+    /// 与 `emit_function` 的区别只有 self 与字段：MIR 的方法体读字段用的是
+    /// `Load(Place::Slot)`，所以字段要先从 self 里取出来写进那个槽。
+    fn emit_method(&mut self, plan: &MethodPlan) -> Result<(), String> {
+        let returns = self.llvm_type(&plan.ret);
+        let mut parameters = vec![format!("{} %self", plan.self_ty)];
+        for (_, name, ty) in &plan.params {
+            parameters.push(format!("{} %{name}", self.llvm_type(ty)));
+        }
+        self.definitions.push(format!(
+            "define {returns} @{}({}) {{",
+            plan.symbol,
+            parameters.join(", ")
+        ));
+        self.definitions.push("entry:".to_string());
+        self.entry_allocas.clear();
+        self.declared.clear();
+        self.declared.extend(self.global_names.keys().copied());
+        self.params = plan.params.clone();
+        self.current_return = Some(returns.clone());
+        let self_slot = self.temp();
+        self.line(format!("{self_slot} = alloca {}", plan.self_ty));
+        self.line(format!(
+            "store {} %self, {}* {self_slot}",
+            plan.self_ty, plan.self_ty
+        ));
+        for (slot, name, ty) in &plan.params {
+            let llvm_ty = self.llvm_type(ty);
+            let slot_name = self.slot_name(*slot);
+            self.line(format!("{slot_name} = alloca {llvm_ty}"));
+            self.line(format!("store {llvm_ty} %{name}, {llvm_ty}* {slot_name}"));
+            self.slot_llvm_types.insert(slot.0, llvm_ty);
+            self.declared.insert(slot.0);
+        }
+        for (slot, field) in &plan.field_refs {
+            let (index, field_ty) = self.field_of(&plan.owner, field)?;
+            let slot_name = self.slot_name(*slot);
+            self.line(format!("{slot_name} = alloca {field_ty}"));
+            let pointer = self.temp();
+            self.line(format!(
+                "{pointer} = getelementptr {}, {}* {self_slot}, i32 0, i32 {index}",
+                plan.self_ty, plan.self_ty
+            ));
+            let value = self.temp();
+            self.line(format!("{value} = load {field_ty}, {field_ty}* {pointer}"));
+            self.line(format!(
+                "store {field_ty} {value}, {field_ty}* {slot_name}"
+            ));
+            self.slot_llvm_types.insert(slot.0, field_ty);
+            self.declared.insert(slot.0);
+        }
+        self.emit_block(&plan.body)?;
+        if plan.body.tail.is_none() {
+            let zero = self.zero_of(&returns);
+            if returns == "void" {
+                self.body.push("  ret void".to_string());
+            } else {
+                self.body.push(format!("  ret {returns} {zero}"));
+            }
+        }
+        let body = std::mem::take(&mut self.body);
+        let allocas = std::mem::take(&mut self.entry_allocas);
+        self.definitions.extend(allocas);
+        self.definitions.extend(body);
+        self.definitions.push("}".to_string());
+        Ok(())
     }
 
     /// 发一个用户函数：签名 + 函数体。
@@ -238,11 +499,11 @@ impl<'a> Generator<'a> {
                 function.by_ref_params.len()
             ));
         }
-        let returns = ir_type_of(&function.ret);
+        let returns = self.llvm_type(&function.ret);
         let parameters: Vec<String> = function
             .params
             .iter()
-            .map(|(_, name, ty)| format!("{} %{name}", ir_type_of(ty)))
+            .map(|(_, name, ty)| format!("{} %{name}", self.llvm_type(ty)))
             .collect();
         let signature = parameters.join(", ");
         self.definitions.push(format!(
@@ -258,10 +519,12 @@ impl<'a> Generator<'a> {
         self.current_return = Some(returns.clone());
         // 形参先落进槽：MIR 里形参是槽，LLVM 里形参是 SSA 值，要 alloca 一次。
         for (slot, name, ty) in &function.params {
-            let llvm_ty = ir_type_of(ty);
+            let llvm_ty = self.llvm_type(ty);
             let slot_name = self.slot_name(*slot);
             self.line(format!("{slot_name} = alloca {llvm_ty}"));
             self.line(format!("store {llvm_ty} %{name}, {llvm_ty}* {slot_name}"));
+            self.slot_llvm_types.insert(slot.0, llvm_ty.clone());
+            self.declared.insert(slot.0);
         }
         self.emit_block(&function.body)?;
         // 兜底返回：函数体没有明确 return 时补一个零值（与 C 后端同一判据）。
@@ -508,6 +771,9 @@ impl<'a> Generator<'a> {
                 body,
                 ..
             } => self.emit_for(index_slot, item_slot, iterable, body),
+            Stmt::Switch {
+                scrutinee, arms, ..
+            } => self.emit_switch(scrutinee, arms),
             other => Err(format!("ir_to_llvm 尚未支持语句：{other:?}")),
         }
     }
@@ -580,13 +846,13 @@ impl<'a> Generator<'a> {
         declared: &Ty,
     ) -> Result<Option<String>, String> {
         if !matches!(declared, Ty::Unknown) {
-            return Ok(Some(ir_type_of(declared)));
+            return Ok(Some(self.llvm_type(declared)));
         }
         if let Some(ty) = self.slot_llvm_types.get(&slot.0) {
             return Ok(Some(ty.clone()));
         }
         match self.mir.slot_type(slot) {
-            Some(ty) if !matches!(ty, Ty::Unknown) => Ok(Some(ir_type_of(ty))),
+            Some(ty) if !matches!(ty, Ty::Unknown) => Ok(Some(self.llvm_type(ty))),
             _ => Ok(None),
         }
     }
@@ -613,11 +879,8 @@ impl<'a> Generator<'a> {
                 right,
                 ..
             } if matches!(op, BinOp::Range | BinOp::RangeExclusive) => (*op, left, right),
-            other => {
-                return Err(format!(
-                    "ir_to_llvm 尚未支持该迭代源（目前只支持区间 `a...b` / `a..b`）：{other:?}"
-                ))
-            }
+            // 非区间：按元素迭代列表。
+            other => return self.emit_for_list(other, index_slot, item_slot, body),
         };
         let (low_code, low_ty) = self.emit_value(low)?;
         let (high_code, high_ty) = self.emit_value(high)?;
@@ -727,6 +990,93 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
+    /// `for x in xs` / `for i, x in xs`：按元素下标循环。
+    ///
+    /// 与 C 后端同一口径：C 那边只支持整数列表（`hi_ilist`），字符串列表的迭代
+    /// 在那边也没有生成器——这里明确报错，不猜一个元素宽度出来。
+    fn emit_for_list(
+        &mut self,
+        iterable: &Value,
+        index_slot: &Option<(crate::ir::SymbolId, String)>,
+        item_slot: &(crate::ir::SymbolId, String),
+        body: &Block,
+    ) -> Result<(), String> {
+        let (code, ty) = self.emit_value(iterable)?;
+        if ty != "%hi_ilist" {
+            return Err(format!(
+                "ir_to_llvm 的 for 只支持整数列表迭代（实际类型 {ty}）"
+            ));
+        }
+        // 长度与元素指针都是当前块里的临时量，它们支配后续的循环块，所以直接当值用；
+        // 只有计数器与两个绑定槽要落 `alloca`（循环体内分配会让栈每轮增长）。
+        let (length, items, element_ty) = self.list_parts("%hi_ilist", &code)?;
+        self.loop_seq += 1;
+        let counter = format!("%forc{}", self.loop_seq);
+        self.line(format!("{counter} = alloca i64"));
+        self.line(format!("store i64 0, i64* {counter}"));
+
+        let item_id = item_slot.0;
+        self.slot_llvm_types.insert(item_id.0, element_ty.clone());
+        self.declared.insert(item_id.0);
+        let item_pointer = self.slot_name(item_id);
+        self.line(format!("{item_pointer} = alloca {element_ty}"));
+        let index_pointer = match index_slot {
+            Some((index_id, _)) => {
+                // 索引恒为整数（与 C 后端的 `hi_int {name} = counter` 一致）。
+                self.slot_llvm_types.insert(index_id.0, "i64".to_string());
+                self.declared.insert(index_id.0);
+                let pointer = self.slot_name(*index_id);
+                self.line(format!("{pointer} = alloca i64"));
+                Some(pointer)
+            }
+            None => None,
+        };
+
+        self.block_seq += 1;
+        let condition_label = format!("forcond{}", self.block_seq);
+        self.block_seq += 1;
+        let body_label = format!("forbody{}", self.block_seq);
+        self.block_seq += 1;
+        let end_label = format!("forend{}", self.block_seq);
+
+        self.line(format!("br label %{condition_label}"));
+        self.line(format!("{condition_label}:"));
+        let current = self.temp();
+        self.line(format!("{current} = load i64, i64* {counter}"));
+        let compare = self.temp();
+        self.line(format!("{compare} = icmp slt i64 {current}, {length}"));
+        self.line(format!(
+            "br i1 {compare}, label %{body_label}, label %{end_label}"
+        ));
+
+        self.line(format!("{body_label}:"));
+        let position = self.temp();
+        self.line(format!("{position} = load i64, i64* {counter}"));
+        if let Some(pointer) = &index_pointer {
+            self.line(format!("store i64 {position}, i64* {pointer}"));
+        }
+        let element_pointer = self.temp();
+        self.line(format!(
+            "{element_pointer} = getelementptr {element_ty}, {element_ty}* {items}, i64 {position}"
+        ));
+        let element = self.temp();
+        self.line(format!(
+            "{element} = load {element_ty}, {element_ty}* {element_pointer}"
+        ));
+        self.line(format!(
+            "store {element_ty} {element}, {element_ty}* {item_pointer}"
+        ));
+        self.emit_block(body)?;
+        let step = self.temp();
+        self.line(format!("{step} = load i64, i64* {counter}"));
+        let next = self.temp();
+        self.line(format!("{next} = add i64 {step}, 1"));
+        self.line(format!("store i64 {next}, i64* {counter}"));
+        self.line(format!("br label %{condition_label}"));
+        self.line(format!("{end_label}:"));
+        Ok(())
+    }
+
     /// 生成一个右值，返回 (LLVM 代码, 它的类型)。
     fn emit_value(&mut self, value: &Value) -> Result<(String, String), String> {
         match value {
@@ -784,6 +1134,16 @@ impl<'a> Generator<'a> {
                 }
                 self.emit_value(value)
             }
+            // union 变体值：C 后端落成枚举常量（按出现顺序编号），LLVM 里就是一个
+            // i64 常量。编号表在生成器里只有一份（见 variants 字段），
+            // 所以「赋值」与「switch 里比较」看到的是同一个值。
+            Value::VariantValue(name) => {
+                let value = self.variant_index(name);
+                Ok((value.to_string(), "i64".to_string()))
+            }
+            // 插值：拼成字符串再交给调用方（print 位置与值位置都走这一条，
+            // 输出字节与 C 后端的「逐段 print」完全一致，只是先落进缓冲）。
+            Value::Interpolate { parts, .. } => self.emit_interpolation(parts),
             other => Err(format!("ir_to_llvm 尚未支持的值：{other:?}")),
         }
     }
@@ -932,6 +1292,10 @@ impl<'a> Generator<'a> {
         if let Callee::Method(name) = callee {
             return self.emit_method_call(name, recv, args);
         }
+        // 构造器：记录 / 类的实例化。
+        if let Callee::Construct(name) = callee {
+            return self.emit_construct(name, args);
+        }
         let Callee::Function { name, .. } = callee else {
             return Err(format!("ir_to_llvm 尚未支持被调用者：{callee:?}"));
         };
@@ -981,9 +1345,10 @@ impl<'a> Generator<'a> {
                         self.declare("declare void @hi_print_int(i64)");
                         self.line(format!("call void @hi_print_int(i64 {widened})"));
                     }
-                    other => {
-                        return Err(format!("print 不支持该实参类型：{other}"));
-                    }
+                    // 记录：C 后端为每个记录生成 hi_print_<Name>（形如
+                    // `Point { x: 3, y: 4 }`）。LLVM 侧没有「结构体按值传参」这条
+                    // ABI 便利（0019），所以把同样的字节序列就地展开。
+                    other => self.emit_print_record(&code, other)?,
                 }
                 self.declare("declare void @hi_nl()");
                 self.line("call void @hi_nl()".to_string());
@@ -993,7 +1358,7 @@ impl<'a> Generator<'a> {
                 let Some(function) = self.mir.functions.iter().find(|f| f.name == other) else {
                     return Err(format!("ir_to_llvm 未知函数 `{other}`"));
                 };
-                let returns = ir_type_of(&function.ret);
+                let returns = self.llvm_type(&function.ret);
                 let mut rendered = Vec::new();
                 for (index, argument) in args.iter().enumerate() {
                     let (code, ty) = self.emit_value(&argument.value)?;
@@ -1001,7 +1366,7 @@ impl<'a> Generator<'a> {
                     let target = function
                         .params
                         .get(index)
-                        .map(|(_, _, declared)| ir_type_of(declared))
+                        .map(|(_, _, declared)| self.llvm_type(declared))
                         .unwrap_or_else(|| ty.clone());
                     let code = self.promote(code, &ty, &target)?;
                     rendered.push(format!("{target} {code}"));
@@ -1108,6 +1473,278 @@ impl<'a> Generator<'a> {
         }
     }
 
+    /// 构造器：分配结构体、逐字段 store、再 `load` 出聚合值。
+    ///
+    /// 实参按**位置**对应字段顺序（与 `ir_to_c` 的 `layout.get(index)` 同口径：
+    /// 命名实参在下降阶段已按字段序重排）。没传到的字段保持零值——
+    /// C 的 `(Point){ .x = 3 }` 也是余项零初始化。
+    fn emit_construct(
+        &mut self,
+        name: &str,
+        args: &[crate::ir::Arg],
+    ) -> Result<(String, String), String> {
+        let layout = self
+            .layout(name)
+            .ok_or_else(|| format!("ir_to_llvm 找不到具名类型 `{name}` 的布局"))?
+            .clone();
+        if layout.is_interface {
+            return Err(format!("ir_to_llvm 不能构造接口 `{name}`（接口没有实例）"));
+        }
+        let llvm_ty = self
+            .named_types
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("ir_to_llvm 找不到具名类型 `{name}` 的 LLVM 类型"))?;
+        if args.len() > layout.fields.len() {
+            return Err(format!(
+                "构造 `{name}` 的实参有 {} 个，字段只有 {} 个",
+                args.len(),
+                layout.fields.len()
+            ));
+        }
+        let slot = self.scratch(&llvm_ty);
+        self.line(format!(
+            "store {llvm_ty} zeroinitializer, {llvm_ty}* {slot}"
+        ));
+        for (index, argument) in args.iter().enumerate() {
+            let field_ty = self.llvm_type(&layout.fields[index].ty);
+            let pointer = self.temp();
+            self.line(format!(
+                "{pointer} = getelementptr {llvm_ty}, {llvm_ty}* {slot}, i32 0, i32 {index}"
+            ));
+            let (code, ty) = self.emit_value(&argument.value)?;
+            let code = self.promote(code, &ty, &field_ty)?;
+            self.line(format!(
+                "store {field_ty} {code}, {field_ty}* {pointer}"
+            ));
+        }
+        let value = self.temp();
+        self.line(format!("{value} = load {llvm_ty}, {llvm_ty}* {slot}"));
+        Ok((value, llvm_ty))
+    }
+
+    /// 打印一个记录值：与 C 后端生成的 `hi_print_<Name>` 逐字节一致。
+    ///
+    /// C 的打印器接收结构体**按值**（Windows x64 上 16 字节的结构体要拆成两个
+    /// 寄存器，ABI 不稳定），LLVM 侧改成就地取出字段再调标量打印器——
+    /// 输出字节完全一样，但不必依赖「两个后端都同意同一条规则」。
+    fn emit_print_record(&mut self, code: &str, ty: &str) -> Result<(), String> {
+        let layout = self
+            .layout_of_llvm_type(ty)
+            .ok_or_else(|| format!("print 不支持该实参类型：{ty}"))?
+            .clone();
+        if layout.is_class || layout.is_interface {
+            return Err(format!(
+                "print 不支持类型 `{}`（只有记录有打印器）",
+                layout.name
+            ));
+        }
+        let slot = self.scratch(ty);
+        self.line(format!("store {ty} {code}, {ty}* {slot}"));
+        self.declare("declare void @hi_print_str(i8*)");
+        let header = self.text_constant(&format!("{} {{", layout.name));
+        self.line(format!("call void @hi_print_str(i8* {header})"));
+        for (index, field) in layout.fields.iter().enumerate() {
+            // 与 C 后端同形：第一个字段前是一个空格，之后是 ", "。
+            let separator = if index == 0 { " " } else { ", " };
+            let label = self.text_constant(&format!("{separator}{}: ", field.name));
+            self.line(format!("call void @hi_print_str(i8* {label})"));
+            let field_ty = self.llvm_type(&field.ty);
+            let pointer = self.temp();
+            self.line(format!(
+                "{pointer} = getelementptr {ty}, {ty}* {slot}, i32 0, i32 {index}"
+            ));
+            let value = self.temp();
+            self.line(format!("{value} = load {field_ty}, {field_ty}* {pointer}"));
+            match field_ty.as_str() {
+                "i64" => {
+                    self.declare("declare void @hi_print_int(i64)");
+                    self.line(format!("call void @hi_print_int(i64 {value})"));
+                }
+                "i8*" => {
+                    self.line(format!("call void @hi_print_str(i8* {value})"));
+                }
+                "double" => {
+                    self.declare("declare void @hi_print_float(double)");
+                    self.line(format!("call void @hi_print_float(double {value})"));
+                }
+                other => {
+                    return Err(format!(
+                        "记录 {} 的字段 {} 类型 {other} 还不能打印",
+                        layout.name, field.name
+                    ))
+                }
+            }
+        }
+        let footer = self.text_constant(" }");
+        self.line(format!("call void @hi_print_str(i8* {footer})"));
+        Ok(())
+    }
+
+    /// 插值 → 一个 `i8*` 字符串（`hi_fmt_*` 系列边算边拼，与 C 后端同一套运行时）。
+    fn emit_interpolation(
+        &mut self,
+        parts: &[crate::ir::InterpPart],
+    ) -> Result<(String, String), String> {
+        self.declare("declare i8* @hi_fmt_begin()");
+        let buffer = self.temp();
+        self.line(format!("{buffer} = call i8* @hi_fmt_begin()"));
+        for part in parts {
+            match part {
+                crate::ir::InterpPart::Text(text) => {
+                    let text = self.text_constant(text);
+                    self.declare("declare void @hi_fmt_str(i8*, i8*)");
+                    self.line(format!(
+                        "call void @hi_fmt_str(i8* {buffer}, i8* {text})"
+                    ));
+                }
+                crate::ir::InterpPart::Value(value) => {
+                    let (code, ty) = self.emit_value(value)?;
+                    match ty.as_str() {
+                        "i8*" => {
+                            self.declare("declare void @hi_fmt_str(i8*, i8*)");
+                            self.line(format!(
+                                "call void @hi_fmt_str(i8* {buffer}, i8* {code})"
+                            ));
+                        }
+                        "i64" => {
+                            self.declare("declare void @hi_fmt_int(i8*, i64)");
+                            self.line(format!(
+                                "call void @hi_fmt_int(i8* {buffer}, i64 {code})"
+                            ));
+                        }
+                        "i32" => {
+                            // 布尔：语言层是 Boolean，C 后端也按整数格式化。
+                            let widened = self.promote(code, "i32", "i64")?;
+                            self.declare("declare void @hi_fmt_int(i8*, i64)");
+                            self.line(format!(
+                                "call void @hi_fmt_int(i8* {buffer}, i64 {widened})"
+                            ));
+                        }
+                        "double" => {
+                            self.declare("declare void @hi_fmt_float(i8*, double)");
+                            self.line(format!(
+                                "call void @hi_fmt_float(i8* {buffer}, double {code})"
+                            ));
+                        }
+                        other => {
+                            return Err(format!(
+                                "ir_to_llvm 的插值不支持该值类型：{other}"
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+        Ok((buffer, "i8*".to_string()))
+    }
+
+    /// union 变体 → 枚举值（按出现顺序从 0 编号，与 C 后端的 `variants` 同一口径）。
+    fn variant_index(&mut self, name: &str) -> i64 {
+        if let Some(index) = self.variants.iter().position(|existing| existing == name) {
+            return index as i64;
+        }
+        self.variants.push(name.to_string());
+        (self.variants.len() - 1) as i64
+    }
+
+    /// `switch`：逐个模式比较，命中就跳进对应分支块。
+    ///
+    /// 被匹配值先落槽——它在多个基本块里都要读，SSA 形式下临时量不支配后续块。
+    fn emit_switch(
+        &mut self,
+        scrutinee: &Value,
+        arms: &[crate::ir::MatchArm],
+    ) -> Result<(), String> {
+        let (code, ty) = self.emit_value(scrutinee)?;
+        // 变体比较统一在 i64 上做（Boolean 的 i32 在这里没有意义，但别的类型也不许）。
+        let value_ty = match ty.as_str() {
+            "i64" => "i64",
+            "i32" => "i64",
+            other => {
+                return Err(format!(
+                    "ir_to_llvm 的 switch 只支持整数型被匹配值（实际是 {other}）"
+                ))
+            }
+        };
+        let code = self.promote(code, &ty, value_ty)?;
+        let slot = self.scratch(value_ty);
+        self.line(format!(
+            "store {value_ty} {code}, {value_ty}* {slot}"
+        ));
+        if arms.is_empty() {
+            return Ok(());
+        }
+        self.block_seq += 1;
+        let group = self.block_seq;
+        let end = format!("swend{group}");
+        self.line(format!("br label %swtest{group}_0"));
+        for (index, arm) in arms.iter().enumerate() {
+            let test = format!("swtest{group}_{index}");
+            let arm_label = format!("swarm{group}_{index}");
+            let next = if index + 1 < arms.len() {
+                format!("swtest{group}_{}", index + 1)
+            } else {
+                end.clone()
+            };
+            self.line(format!("{test}:"));
+            let constant = self.pattern_constant(&arm.pattern, value_ty)?;
+            let loaded = self.temp();
+            self.line(format!(
+                "{loaded} = load {value_ty}, {value_ty}* {slot}"
+            ));
+            let compare = self.temp();
+            self.line(format!(
+                "{compare} = icmp eq {value_ty} {loaded}, {constant}"
+            ));
+            self.line(format!(
+                "br i1 {compare}, label %{arm_label}, label %{next}"
+            ));
+            self.line(format!("{arm_label}:"));
+            match &arm.body {
+                crate::ir::MatchBody::Block(block) => self.emit_block(block)?,
+                crate::ir::MatchBody::Value(value) => {
+                    let (body_code, body_ty) = self.emit_value(value)?;
+                    if let Some(target) = self.current_return.clone() {
+                        let body_code = self.promote(body_code, &body_ty, &target)?;
+                        if target == "void" {
+                            self.line("ret void".to_string());
+                        } else {
+                            self.line(format!("ret {target} {body_code}"));
+                        }
+                    }
+                }
+            }
+            // 分支体已经 `ret` 时这一行是死代码；LLVM 允许它跟在 terminator 后面
+            // （现有 `if` 分支就是这么发的），保持同一种形状便于读。
+            self.line(format!("br label %{end}"));
+        }
+        self.line(format!("{end}:"));
+        Ok(())
+    }
+
+    /// 一个 `switch` 模式的常量值。
+    ///
+    /// 目前只支持常量模式（`.name`）；带载荷的变体模式（`Ok(v)`）要等
+    /// Result 的内存布局落地，这里明确报错而不是猜。
+    fn pattern_constant(
+        &mut self,
+        pattern: &crate::ir::Pattern,
+        value_ty: &str,
+    ) -> Result<String, String> {
+        match pattern {
+            crate::ir::Pattern::Constant(name) => {
+                let value = self.variant_index(name);
+                if value_ty == "i64" {
+                    Ok(value.to_string())
+                } else {
+                    Err(format!("ir_to_llvm 的 switch 常量模式不支持类型 {value_ty}"))
+                }
+            }
+            other => Err(format!("ir_to_llvm 尚未支持该 switch 模式：{other:?}")),
+        }
+    }
+
     /// 把若干字段 `insertvalue` 成一个聚合值（`undef` 起步，逐字段插入）。
     ///
     /// 字段序号就是 `insertvalue` 的第三个参数——必须与结构体定义里的顺序一致，
@@ -1202,24 +1839,27 @@ impl<'a> Generator<'a> {
             }
             Place::Field(base, name) => {
                 let (base_pointer, base_ty) = self.emit_place_address(base)?;
-                if name != "length" {
-                    return Err(format!(
-                        "ir_to_llvm 尚未支持字段访问 {name}（基座类型 {base_ty}；目前只认容器的 length）"
+                // 容器的 .length：两种列表的布局都是 `{ i64 长度, 元素指针 }`，
+                // 长度恒在第 0 槽。
+                if name == "length" && matches!(base_ty.as_str(), "%hi_ilist" | "%hi_slist") {
+                    let pointer = self.temp();
+                    self.line(format!(
+                        "{pointer} = getelementptr {base_ty}, {base_ty}* {base_pointer}, i32 0, i32 0"
                     ));
+                    return Ok((pointer, "i64".to_string()));
                 }
-                match base_ty.as_str() {
-                    "%hi_ilist" | "%hi_slist" => {
-                        // 两种列表的布局都是 `{ i64 长度, 元素指针 }`，长度恒在第 0 槽。
-                        let pointer = self.temp();
-                        self.line(format!(
-                            "{pointer} = getelementptr {base_ty}, {base_ty}* {base_pointer}, i32 0, i32 0"
-                        ));
-                        Ok((pointer, "i64".to_string()))
-                    }
-                    other => Err(format!(
-                        "ir_to_llvm 的 .length 只支持容器（基座的类型是 {other}）"
-                    )),
-                }
+                // 记录 / 类的字段：序号取自类型布局，与构造时的 store 是同一份顺序。
+                let Some(layout) = self.layout_of_llvm_type(&base_ty) else {
+                    return Err(format!(
+                        "ir_to_llvm 尚未支持字段访问 {name}（基座类型 {base_ty} 不是记录 / 类）"
+                    ));
+                };
+                let (index, field_ty) = self.field_of(&layout.name, name)?;
+                let pointer = self.temp();
+                self.line(format!(
+                    "{pointer} = getelementptr {base_ty}, {base_ty}* {base_pointer}, i32 0, i32 {index}"
+                ));
+                Ok((pointer, field_ty))
             }
             Place::Deref(_) => Err("ir_to_llvm 尚未支持地址解引用（by ref）".to_string()),
         }
@@ -1408,9 +2048,54 @@ impl<'a> Generator<'a> {
                 ));
                 Ok((out, "i8*".to_string()))
             }
-            _ => Err(format!(
-                "ir_to_llvm 尚未支持 {receiver_ty} 上的方法 {name}"
-            )),
+            // 用户类型上的方法：类方法 / 记录 extend / 接口默认方法。
+            //
+            // 分派键是 (self 的 LLVM 类型, 方法名)——与 plan_methods 算出的表
+            // 一一对应，所以「发哪个 self 类型」和「按哪个 self 类型查」不会分叉。
+            _ => {
+                let Some(plan) = self
+                    .methods
+                    .iter()
+                    .find(|plan| plan.self_ty == receiver_ty && plan.name == name)
+                    .cloned()
+                else {
+                    return Err(format!(
+                        "ir_to_llvm 尚未支持 {receiver_ty} 上的方法 {name}"
+                    ));
+                };
+                if args.len() > plan.params.len() {
+                    return Err(format!(
+                        "方法 {name} 的实参有 {} 个，形参只有 {} 个",
+                        args.len(),
+                        plan.params.len()
+                    ));
+                }
+                let returns = self.llvm_type(&plan.ret);
+                let mut rendered = vec![format!("{receiver_ty} {receiver_code}")];
+                for (index, argument) in args.iter().enumerate() {
+                    let (code, ty) = self.emit_value(&argument.value)?;
+                    let target = plan
+                        .params
+                        .get(index)
+                        .map(|(_, _, declared)| self.llvm_type(declared))
+                        .unwrap_or_else(|| ty.clone());
+                    let code = self.promote(code, &ty, &target)?;
+                    rendered.push(format!("{target} {code}"));
+                }
+                let call = format!(
+                    "call {returns} @{}({})",
+                    plan.symbol,
+                    rendered.join(", ")
+                );
+                if returns == "void" {
+                    self.line(call);
+                    Ok(("0".to_string(), "i32".to_string()))
+                } else {
+                    let temp = self.temp();
+                    self.line(format!("{temp} = {call}"));
+                    Ok((temp, returns))
+                }
+            }
         }
     }
 
@@ -1524,7 +2209,7 @@ impl<'a> Generator<'a> {
             return Ok(ty.clone());
         }
         if let Some(ty) = self.mir.slot_type(slot) {
-            return Ok(ir_type_of(ty));
+            return Ok(self.llvm_type(ty));
         }
         if let Some((_, name, ty)) = self
             .params
@@ -1532,7 +2217,7 @@ impl<'a> Generator<'a> {
             .find(|(param, _, _)| *param == slot)
         {
             let _ = name;
-            return Ok(ir_type_of(ty));
+            return Ok(self.llvm_type(ty));
         }
         Err(format!(
             "ir_to_llvm 查不到槽 {} 的类型（既不在 slot_types，也不是当前函数的形参）",
@@ -1556,6 +2241,23 @@ impl<'a> Generator<'a> {
         // 按需登记会在某个分支漏掉一处，报出来的是 `unknown type name`。
         out.push_str("%hi_ilist = type { i64, i64* }\n");
         out.push_str("%hi_slist = type { i64, i8** }\n");
+        // 记录 / 类的结构体：字段顺序就是构造实参与字段访问的序号依据，
+        // 必须与 C 后端的 typedef 逐字段一致（否则同一个 .henosis 两个后端
+        // 会读出不同的值）。接口不发结构体——它没有实例。
+        for layout in &self.mir.types {
+            if layout.is_interface {
+                continue;
+            }
+            let Some(name) = self.named_types.get(&layout.name) else {
+                continue;
+            };
+            let fields: Vec<String> = layout
+                .fields
+                .iter()
+                .map(|field| self.llvm_type(&field.ty))
+                .collect();
+            out.push_str(&format!("{name} = type {{ {} }}\n", fields.join(", ")));
+        }
         out.push('\n');
         for global in &self.globals {
             out.push_str(global);
