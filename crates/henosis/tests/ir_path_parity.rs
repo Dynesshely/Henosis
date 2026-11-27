@@ -26,6 +26,7 @@ const COVERED: &[&str] = &[
     "18-fs.henosis",
     "19-raw-strings.henosis",
     "20-log.henosis",
+    "21-iter.henosis",
     "22-property.henosis",
     "23-fill.henosis",
     "26-maps-null.henosis",

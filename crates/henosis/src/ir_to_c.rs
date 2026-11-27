@@ -79,6 +79,12 @@ struct Generator {
     current_return: Option<String>,
     /// 闭包表：id → (C 函数名, 参数名列表)。生成 lambda 函数体时用。
     closures: HashMap<u32, Vec<String>>,
+    /// 闭包 id → `hi_lam_N` 的 N。
+    ///
+    /// **必须按源码顺序编号**：`mir.closures` 的顺序由下降时的求值顺序决定
+    /// （`xs.iter().map(f).filter(g)` 里 filter 的 lambda 可能排在 map 前面），
+    /// 而旧路径按「谁先出现在源码里」编号。直接用 vec 下标会和旧产物错位。
+    closure_names: HashMap<u32, usize>,
     /// 生成阶段的临时序号（`hi_tN`），从 `Mir::temp_watermark` 往后数——
     /// 与下降阶段共用同一个编号空间，否则两边各自从 1 开始会撞名。
     temp_seq: u32,
@@ -88,14 +94,22 @@ impl Generator {
     fn emit_module(&mut self, mir: &Mir) -> Result<(), String> {
         // 临时序号从下降阶段的水位往后数。
         self.temp_seq = mir.temp_watermark;
-        // 闭包先分配名字（`hi_lam_N`，按出现顺序），函数体稍后发射。
-        for (index, closure) in mir.closures.iter().enumerate() {
-            let params: Vec<String> = closure
+        // 闭包先分配名字（`hi_lam_N`，**按源码出现顺序**），函数体稍后发射。
+        let mut by_span: Vec<(usize, u32)> = mir
+            .closures
+            .iter()
+            .enumerate()
+            .map(|(index, closure)| (closure.origin.span.start, index as u32))
+            .collect();
+        by_span.sort_by_key(|(start, _)| *start);
+        for (rank, (_, id)) in by_span.iter().enumerate() {
+            self.closure_names.insert(*id, rank);
+            let params: Vec<String> = mir.closures[*id as usize]
                 .params
                 .iter()
                 .map(|(_, name, _)| name.clone())
                 .collect();
-            self.closures.insert(index as u32, params);
+            self.closures.insert(*id, params);
         }
         for function in &mir.functions {
             self.functions.insert(function.name.clone());
@@ -212,9 +226,15 @@ impl Generator {
         for method in methods.iter().filter(|method| method.is_class) {
             self.emit_class_method(method, mir)?;
         }
-        // 闭包函数体：在用户函数之前发射（旧路径同顺序）。
-        for (index, closure) in mir.closures.iter().enumerate() {
-            self.emit_closure(index, closure, mir)?;
+        // 闭包函数体：在用户函数之前发射，**按源码顺序**（与命名一致）。
+        let mut closure_order: Vec<(usize, usize)> = self
+            .closure_names
+            .iter()
+            .map(|(id, rank)| (*rank, *id as usize))
+            .collect();
+        closure_order.sort_by_key(|(rank, _)| *rank);
+        for (rank, index) in closure_order {
+            self.emit_closure(rank, &mir.closures[index], mir)?;
         }
         // 每个非入口函数：原型紧跟定义（旧路径就是这个顺序，不是「先全部原型再全部定义」）。
         for (index, function) in mir.functions.iter().enumerate() {
@@ -740,11 +760,20 @@ impl Generator {
                         return Ok(());
                     }
                 }
-                // 接收者要先落到一个临时量上，因为后面要用 `<recv>.len` 与 `<recv>.items[i]`。
+                // 接收者先落到临时量上：后面要用 `<recv>.len` 与 `<recv>.items[i]`，
+                // 而且旧路径对表达式 iterable 也是先落临时量（`hi_ilist hi_t8 = xs;`）。
                 let receiver = if let Value::Load(Place::Slot(slot)) = iterable {
                     self.slot_name(*slot, mir)?
+                } else if let Some(chunk) = self.chunk_source(iterable) {
+                    // `for block in xs.iter().chunk(n)` 是**独立形态**：步长循环 + 切片。
+                    // 它不能表达成普通的「按元素循环」，所以在落临时量之前分流。
+                    return self.emit_chunk_loop(&chunk, item_slot, body, mir);
                 } else {
-                    return Err("ir_to_c 目前只支持 `for x in <变量>` 形态".to_string());
+                    let code = self.emit_value(iterable)?;
+                    self.temp_seq += 1;
+                    let temp = format!("hi_t{}", self.temp_seq);
+                    self.line(format!("hi_ilist {temp} = {code};"));
+                    temp
                 };
                 self.temp_seq += 1;
                 let counter = format!("hi_t{}", self.temp_seq);
@@ -967,7 +996,11 @@ impl Generator {
             // 值位置的下标读（`xs[0]`）：与 Load(Place::Index) 等价。
             Value::Index(place) => self.emit_place(place),
             // 闭包在 C 里就是一个函数名（0023：lambda 落成 C 函数指针）。
-            Value::Closure { id, .. } => Ok(format!("hi_lam_{}", id.0)),
+            // 名字按源码顺序算，不用 id（见 closure_names 的说明）。
+            Value::Closure { id, .. } => Ok(format!(
+                "hi_lam_{}",
+                self.closure_names.get(&id.0).copied().unwrap_or(id.0 as usize)
+            )),
             // Map 字面量：静态键数组 + hi_vals + 逐项赋值 + hi_map 聚合（旧路径同形）。
             Value::Map { entries, .. } => self.emit_map(entries),
             // union 变体：C 里就是枚举常量名。登记后由 finish 统一发 enum。
@@ -1026,6 +1059,29 @@ impl Generator {
             let receiver = recv
                 .as_ref()
                 .ok_or_else(|| format!("方法 `{name}` 缺少接收者"))?;
+            // `Iter.repeat(v).take(n)` 必须在**求值接收者之前**拦截：
+            // `Iter.repeat` 是无限源，单独求值会产出一条无意义的临时量
+            // （旧路径根本没有那条）。整条改写成 `hi_list_repeat(v, n)`。
+            if name == "take" {
+                if let Value::Call {
+                    callee: Callee::Builtin { owner, name: builtin },
+                    args: repeat_args,
+                    ..
+                } = receiver
+                {
+                    if owner == "Iter" && builtin == "repeat" {
+                        let seed = match repeat_args.first() {
+                            Some(arg) => self.emit_value(&arg.value)?,
+                            None => return Err("Iter.repeat 缺少种子值".to_string()),
+                        };
+                        let count = match args.first() {
+                            Some(arg) => self.emit_value(&arg.value)?,
+                            None => "0".to_string(),
+                        };
+                        return Ok(format!("hi_list_repeat({seed}, {count})"));
+                    }
+                }
+            }
             let receiver_ty = self.value_ctype(receiver);
             // 只有**要用接收者字段**（`.len` / `.items`）的方法才需要先落临时量：
             // 否则 `f(...).len` 会在这条表达式里重复求值，产物也与旧路径不同形。
@@ -1064,6 +1120,8 @@ impl Generator {
             let produced = match (receiver_ty.as_str(), name.as_str()) {
                 // 字符串 → 字符串列表
                 ("const char*", "split") => format!("hi_str_split_fields({value}, {arg0})"),
+                // `hi_ilist` 的 `.to(.list)`：迭代管道的结果本来就是列表，恒等。
+                ("hi_ilist", "to") => value.clone(),
                 // `.to(.upper)` / `.to(.lower)`：实参是 DotName，在 IR 里是
                 // `Literal::Text("upper")`（lower 的 DotName 分支），这里剥掉点号比对。
                 ("const char*", "to") => {
@@ -1180,6 +1238,23 @@ impl Generator {
                 ("hi_ilist", "fold") => {
                     let arg1 = rendered.get(1).cloned().unwrap_or_default();
                     format!("hi_list_fold_fields({value}.len, {value}.items, {arg0}, {arg1})")
+                }
+                // 迭代管道：`iter()` 恒等、`map` / `filter` / `take` / `drop` 各落一步。
+                //
+                // 旧路径把管道**每一步都落成一个临时量**（`hi_ilist hi_tN = ...`），
+                // 所以这里也照做——产物形状必须一致。
+                ("hi_ilist", "iter") => value.clone(),
+                ("hi_ilist", "map") => {
+                    format!("hi_list_map_fields({value}.len, {value}.items, {arg0})")
+                }
+                ("hi_ilist", "filter") => {
+                    format!("hi_list_filter_fields({value}.len, {value}.items, {arg0})")
+                }
+                ("hi_ilist", "take") => {
+                    format!("hi_list_take_fields({value}.len, {value}.items, {arg0})")
+                }
+                ("hi_ilist", "drop") => {
+                    format!("hi_list_drop_fields({value}.len, {value}.items, {arg0})")
                 }
                 // 整数列表的方法
                 ("hi_ilist", "sorted") => {
@@ -1617,6 +1692,10 @@ impl Generator {
             ("hi_slist", "join") => Some("const char*"),
             ("hi_ilist", "sorted") | ("hi_ilist", "clone") => Some("hi_ilist"),
             ("hi_ilist", "map") | ("hi_ilist", "filter") => Some("hi_ilist"),
+            ("hi_ilist", "iter") | ("hi_ilist", "take") | ("hi_ilist", "drop") => {
+                Some("hi_ilist")
+            }
+            ("hi_ilist", "to") => Some("hi_ilist"),
             ("hi_ilist", "fold") => Some("hi_int"),
             ("hi_map", "keys") => Some("hi_slist"),
             ("hi_map", "get") => Some("hi_int"),
@@ -1843,6 +1922,12 @@ impl Generator {
                 format!("((hi_duration)hi_time_unix_millis({arg0}))")
             }
             // ---- Log ----
+            // ---- Iter ----
+            // `Iter.repeat(v)` 不是真正的值表达式（无限源），只能被 `take` 消费——
+            // 那个特例在方法分派里处理，这里给出独立求值时的形态（旧路径同形）。
+            // `Iter.repeat(v)` 只有一个实参；无限源单独求值没有意义，
+            // 数量取 0 只是占位（正常都会被 `take` 特例消费掉）。
+            ("Iter", "repeat") => format!("hi_list_repeat({arg0}, 0)"),
             ("Log", "setLevel") => format!("hi_log_set_level_at({arg0}, {line})"),
             ("Log", "debug") | ("Log", "info") | ("Log", "warn") | ("Log", "error") => {
                 let message = if arg0.is_empty() {
@@ -1903,6 +1988,79 @@ impl Generator {
         };
         Ok(produced)
     }
+    /// 识别 `xs.iter().chunk(n)` 形态：返回 (源表达式, 块大小表达式)。
+    fn chunk_source<'a>(
+        &self,
+        value: &'a Value,
+    ) -> Option<(&'a Value, &'a Value)> {
+        let Value::Call {
+            callee: Callee::Method(method),
+            recv: Some(inner),
+            args,
+            ..
+        } = value
+        else {
+            return None;
+        };
+        if method != "chunk" {
+            return None;
+        }
+        let size = &args.first()?.value;
+        // 内层必须是 `.iter()`（或直接是列表）——两种都接受。
+        let source = match &**inner {
+            Value::Call {
+                callee: Callee::Method(inner_method),
+                recv: Some(source),
+                ..
+            } if inner_method == "iter" => &**source,
+            other => other,
+        };
+        Some((source, size))
+    }
+
+    /// `for block in xs.iter().chunk(n)` —— 步长循环 + 切片（旧路径同形）。
+    fn emit_chunk_loop(
+        &mut self,
+        chunk: &(&Value, &Value),
+        item_slot: &(crate::ir::SymbolId, String),
+        body: &Block,
+        mir: &Mir,
+    ) -> Result<(), String> {
+        let source_code = self.emit_value(chunk.0)?;
+        let size_code = self.emit_value(chunk.1)?;
+        self.temp_seq += 1;
+        let source = format!("hi_t{}", self.temp_seq);
+        self.line(format!("hi_ilist {source} = {source_code};"));
+        self.temp_seq += 1;
+        let index = format!("hi_t{}", self.temp_seq);
+        self.line(format!(
+            "for (hi_int {index} = 0; {index} < {source}.len; {index} += {size_code}) {{"
+        ));
+        self.indent += 1;
+        self.temp_seq += 1;
+        let count = format!("hi_t{}", self.temp_seq);
+        self.line(format!(
+            "hi_int {count} = ({source}.len - {index} < {size_code}) ? ({source}.len - {index}) : {size_code};"
+        ));
+        self.temp_seq += 1;
+        let items = format!("hi_t{}", self.temp_seq);
+        self.line(format!(
+            "hi_int *{items} = malloc(sizeof(hi_int) * (size_t){count});"
+        ));
+        self.line(format!("for (hi_int j = 0; j < {count}; j++) {items}[j] = {source}.items[{index} + j];"));
+        let (slot, name) = item_slot;
+        self.names.insert(slot.0, name.clone());
+        self.slot_types.insert(slot.0, "hi_ilist".to_string());
+        self.line(format!("hi_ilist {name} = {{ {count}, {items} }};"));
+        self.line("{");
+        self.indent += 1;
+        self.emit_block(body, mir)?;
+        self.indent -= 1;
+        self.line("}");
+        self.indent -= 1;
+        self.line("}");
+        Ok(())
+    }
     /// 内建调用的返回 C 类型（`emit_builtin` 的配套表，补新内建时两处都要加）。
     fn builtin_return(owner: &str, name: &str) -> Option<&'static str> {
         match (owner, name) {
@@ -1943,6 +2101,7 @@ impl Generator {
             ("Json", "stringify") => Some("hi_str_result"),
             ("Json", "stringify") => Some("hi_str_result"),
             // ---- Log ----
+            ("Iter", "repeat") => Some("hi_ilist"),
             ("Log", "setLevel") => Some("void"),
             ("Log", "level") => Some("const char*"),
             // ---- Time ----
