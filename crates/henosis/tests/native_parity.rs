@@ -526,6 +526,51 @@ fn top_level_values_referenced_only_as_call_arguments_become_globals() {
     );
 }
 
+/// 「无返回标注 + 块尾是 void 调用」：函数体只做副作用，按 None 处理。
+///
+/// 回归背景（0034 第六例）：两个直译后端在**没有返回标注**时分别默认 `const char*` /
+/// `i8*`，而同一条 `emit_body` 会把块尾表达式当返回值，于是 `fn show() { print(1) }`
+/// 生成 `return hi_print_int(1); hi_nl();;`——C 侧报
+/// 「returning 'void' from a function with incompatible result type 'const char *'」，
+/// LLVM 侧报「无法把 void 提升到 i8*」。解释器一直是 1。
+///
+/// 判据同样是解释器：两路都必须是 1。同时钉住「有返回值但没标注」的既有行为
+/// （`fn text() { "hi" }` 仍按 Text），那是 (c) 方案刻意不改的部分。
+const VOID_TAIL: &str = r#"fn show() {
+    print(1)
+}
+
+fn twice() {
+    print("a")
+    print("b")
+}
+
+// 尾表达式是返回 None 的用户函数：同样按 None
+fn relay() {
+    show()
+}
+
+// 有返回值但没标注：仍按尾表达式的类型（既有行为，不能被 (c) 顺手改掉）
+fn text() {
+    "hi"
+}
+
+show()
+twice()
+relay()
+print(text())
+"#;
+
+#[test]
+fn void_tail_expression_runs_three_way() {
+    let expected = henosis::eval::run(VOID_TAIL).expect("解释器执行失败");
+    assert_eq!(
+        expected, "1\na\nb\n1\nhi\n",
+        "解释器口径变了（本用例以它为基准）：\n{expected}"
+    );
+    run_three_way("void-tail", VOID_TAIL);
+}
+
 /// 类 / 接口 / extend 的方法体读顶层变量：**静默错误**那一条。
 ///
 /// 回归背景（0034 第六例，由修另一条缺陷时发现）：`extend C { fn show() -> Integer => g }`
