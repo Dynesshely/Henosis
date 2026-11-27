@@ -54,9 +54,9 @@
 ## 三个后端的分工
 
 ```
-             ┌── 解释器（语义权威）  29 / 29
-源码 ────────┼── C 后端             29 / 29 ┐
-             └── LLVM 后端          29 / 29 ┴ 输出与解释器逐字节一致
+             ┌── 解释器（语义权威）  31 / 31
+源码 ────────┼── C 后端             31 / 31 ┐
+             └── LLVM 后端          31 / 31 ┴ 输出与解释器逐字节一致
 ```
 
 **逐字节一致由测试强制**，不是文档承诺：
@@ -71,7 +71,7 @@
 `examples/scenarios/algorithms/02-primes.henosis`（容量 10,000,010 的两个整数列表）现在
 **三路都跑通且输出逐字节一致**；它不在 `examples/runnable` 的计数里，属于场景示例。
 
-两个原生后端覆盖**完全相同**的 30 个用例（即 `examples/runnable` 全部）：
+两个原生后端覆盖**完全相同**的 31 个用例（即 `examples/runnable` 全部）：
 `hello` `fib` `sum` `countdown` `enumerate` `collections` `records` `switch` `lambdas` `classes`
 `result` `interfaces` `tests` `maps` `iter` `property` `fill` `alias` `slist` `maps-null` `cells` `stdlib` `fs` `log` `time` `regex-json` `raw-strings` `overloads` `metaprogramming` `macros`
 
@@ -83,9 +83,9 @@
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| P1 | `AST → MIR`（`src/lower.rs`） | ✅ `examples/runnable` **30 / 30** 可下降；`tests/lower_coverage.rs` 守护 |
+| P1 | `AST → MIR`（`src/lower.rs`） | ✅ `examples/runnable` **31 / 31** 可下降；`tests/lower_coverage.rs` 守护 |
 | P2 | `MIR → C`（`src/ir_to_c.rs`），与旧直译**并存** | ✅ 旧路径能编译的示例**全部**能生成，产物规范化后逐字节相同；`tests/ir_path_parity.rs` 守护 |
-| P3 | `MIR → LLVM`（`src/ir_to_llvm.rs`） | 🟡 **21 / 30** 用例的产物与 C 后端运行输出逐字节相同 |
+| P3 | `MIR → LLVM`（`src/ir_to_llvm.rs`） | 🟡 **22 / 31** 用例的产物与 C 后端运行输出逐字节相同 |
 | P4 | 旧直译路径退役 | 未开始 |
 
 P2 的判据是「两条路径的 `.c` 规范化后逐字节相同」，规范化只允许抹平三类与语义无关的差异
@@ -223,10 +223,10 @@ opaque pointer 下 clang 不校验 pointee，所以**能编译**。
 
 ## 剩余缺口（0 / 29）
 
-`examples/runnable` 的 30 个用例现在**三路全通**，两个原生后端不再有「语法上不支持」的用例。
-元编程这块（`quote` / `comptime` / 语法宏）在 30/30 里已经可用，细节见 [0026](decisions/0026-metaprogramming-stage-one.md)。
+`examples/runnable` 的 31 个用例现在**三路全通**，两个原生后端不再有「语法上不支持」的用例。
+元编程这块（`quote` / `comptime` / 语法宏）在 31/31 里已经可用，细节见 [0026](decisions/0026-metaprogramming-stage-one.md)。
 
-仍存在的**非用例级**缺口（不影响 30/30，但值得排期）：
+仍存在的**非用例级**缺口（不影响 31/31，但值得排期）：
 
 > 2026-11-24 起，标准库缺口由 `crates/henosis/tests/stdlib_contract.rs` 的 17 条 `#[ignore]` 契约钉住；
 > 已完成 9 条（Time/Duration/Text/Map），剩 8 条（Log 4、Net 2、IANA 时区 2）。

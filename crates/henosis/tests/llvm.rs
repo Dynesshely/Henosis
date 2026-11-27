@@ -397,7 +397,7 @@ fn boolean_slots_are_written_and_read_at_the_same_width() {
 /// 覆盖率基线：LLVM 后端能编译的用例数不得下降。
 #[test]
 fn llvm_coverage_baseline() {
-    const BASELINE: usize = 30;
+    const BASELINE: usize = 31;
     let dir = runnable_dir();
     let mut supported = 0;
     for entry in fs::read_dir(&dir).expect("缺少 examples/runnable").flatten() {

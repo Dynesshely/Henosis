@@ -758,7 +758,7 @@ impl<'a> Llvm<'a> {
         }
 
         // 顶层变量只有被函数体引用时才提升成模块级 internal global。
-        self.exported = collect_exported_names(root);
+        self.exported = crate::lower::names_used_in_functions(root);
         self.declared_top_level = root
             .children
             .iter()
@@ -3730,7 +3730,7 @@ impl<'a> Llvm<'a> {
 
         // 捕获检查
         let mut referenced: Vec<String> = Vec::new();
-        collect_referenced_names(&body, &mut referenced);
+        crate::lower::collect_referenced_names(&body, &mut referenced);
         let allowed: Vec<String> = params.iter().filter_map(|p| p.text.clone()).collect();
         for name in referenced {
             if allowed.contains(&name) {
@@ -11435,23 +11435,6 @@ fn receiver_as_iter_repeat(node: Option<&Node>) -> Option<Node> {
         .cloned()
 }
 
-/// 收集表达式里引用到的名字（lambda 捕获检查用）。
-/// 函数体 / 类方法 / extend 方法里引用到的名字。
-///
-/// 顶层 let/var 只在这些名字被引用时才需要提升成模块级全局。
-fn collect_exported_names(root: &Node) -> HashSet<String> {
-    let mut names: Vec<String> = Vec::new();
-    for item in &root.children {
-        if matches!(
-            item.kind,
-            NodeKind::Fn | NodeKind::Class | NodeKind::Interface | NodeKind::Extend
-        ) {
-            collect_referenced_names(item, &mut names);
-        }
-    }
-    names.into_iter().collect()
-}
-
 /// 把 text 里的符号 from 换成 to，要求 from 后面不是标识符延续字符
 /// （避免 %x.slot 把 %x.slot.1 也换掉）。
 fn replace_symbol(text: &str, from: &str, to: &str) -> String {
@@ -11474,21 +11457,6 @@ fn replace_symbol(text: &str, from: &str, to: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-fn collect_referenced_names(node: &Node, out: &mut Vec<String>) {
-    if node.kind == NodeKind::Name {
-        if let Some(name) = &node.text {
-            out.push(name.clone());
-        }
-        return;
-    }
-    if node.kind == NodeKind::Param {
-        return;
-    }
-    for child in &node.children {
-        collect_referenced_names(child, out);
-    }
 }
 
 /// 若 node 是 `Type.member(...)` 调用，返回 "Type.member"。

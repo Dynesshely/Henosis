@@ -1665,7 +1665,7 @@ impl<'a> Backend<'a> {
         }
 
         // 顶层变量只有被函数体引用时才提升成全局：其余保持入口函数里的局部变量。
-        self.exported = collect_exported_names(root);
+        self.exported = crate::lower::names_used_in_functions(root);
         // 先登记所有函数的返回类型：顶层初始化表达式可能调用用户函数，
         // 而 fn_returns 原本是在 emit_fn 里才填的（函数体要晚于入口语句生成）。
         for item in &root.children {
@@ -5077,7 +5077,7 @@ impl<'a> Backend<'a> {
         let mut allowed: std::collections::HashSet<String> =
             params.iter().filter_map(|p| p.text.clone()).collect();
         let mut referenced: Vec<String> = Vec::new();
-        collect_names(&body, &mut referenced);
+        crate::lower::collect_referenced_names(&body, &mut referenced);
         for name in referenced {
             if allowed.contains(&name) {
                 continue;
@@ -7840,38 +7840,6 @@ fn receiver_as_iter_repeat(node: &Node) -> Option<Node> {
         .filter_map(|p| p.children.first())
         .next()
         .cloned()
-}
-
-/// 收集表达式里引用到的名字（用于 lambda 捕获检查）。
-/// 函数体 / 类方法 / extend 方法里引用到的名字。
-///
-/// 顶层 let/var 只在这些名字被引用时才需要提升成全局变量（见 Backend::exported）。
-fn collect_exported_names(root: &Node) -> HashSet<String> {
-    let mut names: Vec<String> = Vec::new();
-    for item in &root.children {
-        if matches!(
-            item.kind,
-            NodeKind::Fn | NodeKind::Class | NodeKind::Interface | NodeKind::Extend
-        ) {
-            collect_names(item, &mut names);
-        }
-    }
-    names.into_iter().collect()
-}
-
-fn collect_names(node: &Node, out: &mut Vec<String>) {
-    if node.kind == NodeKind::Name {
-        if let Some(name) = &node.text {
-            out.push(name.clone());
-        }
-        return;
-    }
-    if node.kind == NodeKind::Param {
-        return; // 形参名不算引用
-    }
-    for child in &node.children {
-        collect_names(child, out);
-    }
 }
 
 fn c_type_of(ty: &str) -> &'static str {

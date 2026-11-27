@@ -42,6 +42,60 @@ impl std::fmt::Display for LowerError {
 
 pub type R<T> = Result<T, LowerError>;
 
+/// 函数 / 方法体里**引用到的名字**（含实参位置的名字）。
+///
+/// 顶层 `let` / `var` 只在这些名字被引用时才需要提升成模块级变量（C 的 `static`、
+/// LLVM 的 `internal global`）：其余顶层变量仍旧只是入口函数里的局部量。
+/// 这个判断在 MIR 里是 `GlobalVar.referenced_by_function`；两个直译后端
+/// （`cbackend` / `llvm`）直接译 AST、拿不到 MIR，所以共用这一份统计。
+///
+/// **这里是名字统计的唯一实现。** 两个后端此前各抄了一份，抄的时候都把
+/// `NodeKind::Param` 整个跳过——可实参也包在 `Param` 里（`print(g)` 的 `g`），
+/// 于是「函数体只在调用实参里引用顶层变量」这种写法永远统计不到，两边都生成出
+/// 未声明的标识符（见 examples/runnable/31-globals-shared.henosis）。
+///
+/// **与下降阶段的区别**：`Lowerer::resolve_and_capture` 按槽（`SymbolId`）精确记，
+/// 这里只有名字，属于**保守**判断——函数内同名局部量会让顶层变量一并被提升，
+/// 代价只是多做一条全局声明，语义不变。别把它当成精确的作用域分析。
+pub fn names_used_in_functions(root: &Node) -> HashSet<String> {
+    let mut names: Vec<String> = Vec::new();
+    for item in &root.children {
+        if matches!(
+            item.kind,
+            NodeKind::Fn | NodeKind::Class | NodeKind::Interface | NodeKind::Extend
+        ) {
+            collect_referenced_names(item, &mut names);
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// 按源码顺序收集一棵子树里引用到的名字（不去重——调用方各取所需）。
+///
+/// lambda 的捕获检查也用它：那里同样需要「形参之外的名字」。
+///
+/// 只跳过两类节点：**类型**（类型名不是变量引用）与**形参默认值**
+/// （调用方求值，不属于函数体）。`Param` 本身不跳过——形参的名字在 `text` 里，
+/// 它的子节点是类型（被上面那条挡掉）；调用实参的子节点是表达式，必须走下去。
+pub fn collect_referenced_names(node: &Node, out: &mut Vec<String>) {
+    match node.kind {
+        NodeKind::Name => {
+            if let Some(name) = &node.text {
+                out.push(name.clone());
+            }
+            return;
+        }
+        NodeKind::Type
+        | NodeKind::TypeNullable
+        | NodeKind::DecoratedType
+        | NodeKind::DefaultValue => return,
+        _ => {}
+    }
+    for child in &node.children {
+        collect_referenced_names(child, out);
+    }
+}
+
 /// 下降器：持有作用域栈与符号分配器。
 pub struct Lowerer<'a> {
     src: &'a str,
@@ -2873,6 +2927,24 @@ mod tests {
         });
         assert!(has_comptime, "comptime 表达式应当作为赋值右值保留：{:?}", script.body.stmts);
     }
+    #[test]
+    fn names_used_in_functions_sees_call_arguments() {
+        // 回归：调用实参也包在 `NodeKind::Param` 里（parser.rs 的 `f(x)` 实参包装）。
+        // 统计若整棵 Param 子树跳过，`print(g)` 的 g 就漏掉 —— 两个直译后端因此
+        // 不知道要把它提升成模块级变量（C: use of undeclared identifier / LLVM: 未知变量）。
+        let root = crate::parser::parse("var g = 7\nfn show() -> Integer { print(g) }\nshow()\n").root;
+        let names = names_used_in_functions(&root);
+        assert!(names.contains("g"), "实参里的 g 应当算「函数体引用到的名字」：{names:?}");
+        // 类型名不是引用：类型名在 Type 节点里，整棵跳过。
+        //
+        // 形参名**会**出现在结果里（函数体里的 `seed` 仍是一个 Name 节点）——
+        // 这正是上面文档说的保守面：有没有和顶层变量同名要靠作用域分析才知道，
+        // 代价只是多提升一个变量。别在这里断言「形参名不算引用」。
+        let root = crate::parser::parse("fn f(seed: Integer) -> Integer { seed + 1 }\nprint(f(1))\n").root;
+        let names = names_used_in_functions(&root);
+        assert!(!names.contains("Integer"), "类型名不算引用：{names:?}");
+    }
+
     #[test]
     fn float_literal_keeps_its_source_text() {
         // 块体里 `1.5` 是 ExprStmt（语句），不是块尾表达式——AST 就是这么给的。
