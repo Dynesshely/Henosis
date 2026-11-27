@@ -2312,9 +2312,95 @@ impl<'a> Backend<'a> {
         self.ctype_of_type_node(annotation)
     }
 
+    /// 无返回标注时，函数体的**块尾**是不是「只做副作用」的调用。
+    ///
+    /// 解释器对 `fn show() { print(1) }` 返回 None；两个直译后端此前一律默认
+    /// `const char*`，于是块尾调用被生成成 `return hi_print_int(1); hi_nl();;`
+    /// ——C 侧报「returning 'void'」，LLVM 侧报「无法把 void 提升到 i8*」。
+    /// 这里只在「无标注 + 块尾是 unit 调用」这一种组合上把返回值定为 None，
+    /// 其余无标注函数（`fn f() { "hi" }`）仍按 Text，既有行为不变。
+    ///
+    /// 判断是**纯语法**的保守近似：只认 print / write / Log.setLevel 与已登记为
+    /// void 的用户函数 / 方法。块尾是 if / switch 时不展开——那需要逐分支判断，
+    /// 而解释器对它的返回值本来就不可依赖。
+    fn tail_is_unit_expr(&self, node: &Node) -> bool {
+        let Some(body) = crate::eval::body_for(node) else {
+            return false;
+        };
+        let mut tail = body;
+        loop {
+            match tail.kind {
+                NodeKind::Block => match tail.children.last() {
+                    Some(last) => tail = last,
+                    None => return false,
+                },
+                NodeKind::ExprStmt => match tail.children.first() {
+                    Some(inner) => tail = inner,
+                    None => return false,
+                },
+                _ => break,
+            }
+        }
+        self.expr_is_unit_call(tail)
+    }
+
+    /// 这个表达式求值后是不是 Unit（没有值可返回）。
+    fn expr_is_unit_call(&self, expr: &Node) -> bool {
+        if expr.kind != NodeKind::Call {
+            return false;
+        }
+        let Some(callee) = expr.children.first() else {
+            return false;
+        };
+        if callee.kind == NodeKind::Name {
+            let name = callee.text.clone().unwrap_or_default();
+            if name == "print" || name == "write" {
+                return true;
+            }
+            // 用户函数：`-> None`，或者同样无标注、块尾也是副作用的（已登记为 void）
+            return self.fn_returns.get(&name).is_some_and(|ty| ty == "void");
+        }
+        if callee.kind == NodeKind::Member {
+            let base = callee
+                .children
+                .first()
+                .and_then(|receiver| receiver.text.clone())
+                .unwrap_or_default();
+            let method = crate::overload::canonical_fn_name(
+                callee
+                    .text
+                    .clone()
+                    .unwrap_or_default()
+                    .trim_start_matches("?.")
+                    .trim_start_matches('.'),
+            );
+            if base == "Log" && method == "setLevel" {
+                return true;
+            }
+            // 类 / 记录上的方法：返回类型已在 emit_*_method 里登记
+            for owner in [self.class_vars.get(&base), self.record_vars.get(&base)]
+                .into_iter()
+                .flatten()
+            {
+                if self
+                    .method_returns
+                    .get(&(owner.clone(), method.clone()))
+                    .is_some_and(|ty| ty == "void")
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn return_ctype(&self, node: &Node) -> String {
         let annotation = Self::return_annotation_of(node);
         let Some(annotation) = annotation else {
+            // 无返回标注：块尾只做副作用时按 None（见 tail_is_unit_expr）
+            if self.tail_is_unit_expr(node) {
+                return "void".to_string();
+            }
             return "const char*".to_string();
         };
         let name = annotation.text.clone().unwrap_or_default();
