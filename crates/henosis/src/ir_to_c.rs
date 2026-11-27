@@ -41,6 +41,12 @@ struct Generator {
     variants: Vec<String>,
     /// Map 字面量的静态键数组：按内容去重、按顺序编号（`hi_mk_N`）。
     map_keys: Vec<(String, Vec<String>)>,
+    /// 是否用到原生运行时（Regex / Json / Fs）：决定末尾是否内嵌 NATIVE_RUNTIME。
+    used_native: bool,
+    /// 是否用到时间库：决定是否内嵌 TIME_PRELUDE。
+    used_time: bool,
+    /// 当前正在处理的值所在行号（运行时错误信息用）。
+    current_line: usize,
     /// 当前正在生成的函数的返回 C 类型（决定块尾值要不要落成 return）。
     current_return: Option<String>,
     /// 闭包表：id → (C 函数名, 参数名列表)。生成 lambda 函数体时用。
@@ -343,6 +349,18 @@ impl Generator {
                     Some(init) => self.emit_value(init)?,
                     None => "0".to_string(),
                 };
+                // 初值是内建调用时，按 builtin_return 定槽的 C 类型。
+                if let Some(Value::Call {
+                    callee: Callee::Builtin { owner, name: method },
+                    ..
+                }) = init
+                {
+                    if let Some(ty) = Self::builtin_return(owner, method) {
+                        if ty != "void" {
+                            self.slot_types.insert(slot.0, ty.to_string());
+                        }
+                    }
+                }
                 self.names.insert(slot.0, name.clone());
                 // 类型：`?` 的载荷是 hi_result.value 字段，类型要根据外层函数返回类型推断；
                 // 目前先按 hi_int 落地（整型 Result 覆盖 11-result；其它类型下一批）。
@@ -375,6 +393,17 @@ impl Generator {
                     }
                     Value::Map { .. } => {
                         self.slot_types.insert(slot.0, "hi_map".to_string());
+                    }
+                    // 初值是内建调用 → 按 builtin_return 定槽的 C 类型。
+                    Value::Call {
+                        callee: Callee::Builtin { owner, name: method },
+                        ..
+                    } => {
+                        if let Some(ty) = Self::builtin_return(owner, method) {
+                            if ty != "void" {
+                                self.slot_types.insert(slot.0, ty.to_string());
+                            }
+                        }
                     }
                     Value::Literal(Literal::Text(_)) | Value::Interpolate { .. } => {
                         self.slot_types.insert(slot.0, "const char*".to_string());
@@ -555,6 +584,8 @@ impl Generator {
                     }
                     self.indent += 1;
                     if let Some((slot, name)) = Self::payload_of(&arm.pattern) {
+                        // `_` 在 C 里是保留标识符，旧路径把它写成 `__`（C 侧同理）。
+                        let name = if name == "_" { "__".to_string() } else { name };
                         self.names.insert(slot.0, name.clone());
                         let field = self.payload_field(&subject_type, &arm.pattern);
                         self.slot_types.insert(slot.0, field.clone());
@@ -563,7 +594,19 @@ impl Generator {
                             crate::ir::Pattern::Variant { name, .. } if name == "Err" => "error",
                             _ => "value",
                         };
-                        self.line(format!("{field} {name} = {binder}.{field_name};"));
+                        // `hi_json_result` 的 Err 载荷要重组成聚合字面量（旧路径同形）。
+                        if field == "hi_json_error" {
+                            self.line(format!(
+                                "{field} {name} = {{ {binder}.error, {binder}.path, {binder}.position, {binder}.has_position }};"
+                            ));
+                        } else if field.ends_with(" *") {
+                            // 指针声明有两种既存写法，必须分别复现：
+                            //   `hi_regex *re`  —— 类型文本以 " *" 结尾时直接拼名字；
+                            //   `const char* e` —— 其余情况类型与名字之间留一个空格。
+                            self.line(format!("{field}{name} = {binder}.{field_name};"));
+                        } else {
+                            self.line(format!("{field} {name} = {binder}.{field_name};"));
+                        }
                     }
                     self.emit_match_body(&arm.body, mir)?;
                     self.indent -= 1;
@@ -667,7 +710,8 @@ impl Generator {
                     self.temp_seq += 1;
                     let temp = format!("hi_t{}", self.temp_seq);
                     return Ok(format!(
-                        "({{ {opt_ty} {temp} = {left}; {temp}.has ? {temp}.value : (hi_int)({right}); }})"
+                        "({{ {opt_ty} {temp} = {left}; {temp}.has ? {temp}.value : ({})({right}); }})",
+                        if opt_ty == "hi_opt_str" { "const char*" } else { "hi_int" }
                     ));
                 }
                 // 取模要插除零检查：`x % 2` → `(hi_check_div(2), x % 2)`（旧路径同形）。
@@ -732,9 +776,11 @@ impl Generator {
                 self.emit_value(value)
             }
             Value::List { items, .. } => self.emit_list(items),
-            // 插值：旧路径把它展开成一串 `hi_print_*(...); hi_nl();`，
-            // 这里同样展开——它不是一个 C 表达式，而是一串语句。
-            Value::Interpolate { parts, .. } => self.emit_interpolation(parts),
+            // 插值有两种生成形态，取决于**位置**：
+            // - 值位置（`let s = "...{x}..."`）：format 池表达式，见 emit_interpolation_value；
+            // - print 位置：展开成一串 `hi_print_*(...); hi_nl();`，见 emit_interpolation。
+            // 旧路径就是这两条不同的发射路径。
+            Value::Interpolate { parts, .. } => self.emit_interpolation_value(parts),
             other => Err(format!("ir_to_c 尚未支持值：{other:?}")),
         }
     }
@@ -770,6 +816,7 @@ impl Generator {
                 rendered.push(self.emit_value(&arg.value)?);
             }
             let arg0 = rendered.first().cloned().unwrap_or_default();
+            let arg1 = rendered.get(1).cloned().unwrap_or_default();
             let produced = match (receiver_ty.as_str(), name.as_str()) {
                 // 字符串 → 字符串列表
                 ("const char*", "split") => format!("hi_str_split_fields({value}, {arg0})"),
@@ -786,6 +833,61 @@ impl Generator {
                             return Err(format!("ir_to_c 尚未支持 `.to(.{other})`"))
                         }
                     }
+                }
+                // Regex 实例方法（置 used_native）。
+                ("hi_regex *", "isMatch") => {
+                    self.used_native = true;
+                    format!("hi_regex_is_match_text({value}, {arg0})")
+                }
+                ("hi_regex *", "findAll") => {
+                    self.used_native = true;
+                    format!("hi_regex_find_all_text({value}, {arg0})")
+                }
+                ("hi_regex *", "replace") => {
+                    self.used_native = true;
+                    format!("hi_regex_replace_text({value}, {arg0}, {arg1})")
+                }
+                // Time 实例方法（置 used_time）。
+                // 时间部件：`{code}` 是 crate::time 的 PART_* 常量。
+                ("hi_datetime", "year") => {
+                    self.used_time = true;
+                    format!("hi_time_part({value}, {})", crate::time::PART_YEAR)
+                }
+                ("hi_datetime", "month") => {
+                    self.used_time = true;
+                    format!("hi_time_part({value}, {})", crate::time::PART_MONTH)
+                }
+                ("hi_datetime", "day") => {
+                    self.used_time = true;
+                    format!("hi_time_part({value}, {})", crate::time::PART_DAY)
+                }
+                ("hi_datetime", "hour") => {
+                    self.used_time = true;
+                    format!("hi_time_part({value}, {})", crate::time::PART_HOUR)
+                }
+                ("hi_datetime", "minute") => {
+                    self.used_time = true;
+                    format!("hi_time_part({value}, {})", crate::time::PART_MINUTE)
+                }
+                ("hi_datetime", "second") => {
+                    self.used_time = true;
+                    format!("hi_time_part({value}, {})", crate::time::PART_SECOND)
+                }
+                ("hi_datetime", "weekday") => {
+                    self.used_time = true;
+                    format!("hi_time_part({value}, {})", crate::time::PART_WEEKDAY)
+                }
+                ("hi_datetime", "toIso") => {
+                    self.used_time = true;
+                    format!("hi_time_iso({value})")
+                }
+                ("hi_datetime", "toDate") => {
+                    self.used_time = true;
+                    format!("hi_time_date({value})")
+                }
+                ("hi_datetime", "toTime") => {
+                    self.used_time = true;
+                    format!("hi_time_time({value})")
                 }
                 // Map 的方法：都要先把接收者落到临时量（旧路径的语句表达式）。
                 ("hi_map", "keys") => format!(
@@ -917,6 +1019,21 @@ impl Generator {
         if let Value::Interpolate { parts, .. } = &arg.value {
             return self.emit_interpolation(parts);
         }
+        // `print(Json.parse(s))`：旧路径展开成 `hi_print_json_result_fields(...)`，
+        // 并且把实参表达式**求值三次**（is_err / value / error 各一次）。
+        // 这是既有产物形状，照搬——不是我们新引入的重复求值。
+        if let Value::Call {
+            callee: Callee::Builtin { owner, name },
+            ..
+        } = &arg.value
+        {
+            if owner == "Json" && name == "parse" {
+                let code = self.emit_value(&arg.value)?;
+                return Ok(format!(
+                    "hi_print_json_result_fields({code}.is_err, {code}.value, {code}.error); hi_nl();"
+                ));
+            }
+        }
         let arg_code = self.emit_value(&arg.value)?;
         // 打印函数按**实参类型**选：字面量直接看，读槽看槽的 C 类型。
         let printed = match &arg.value {
@@ -951,7 +1068,15 @@ impl Generator {
                     Some("hi_ilist") => "hi_print_ilist",
                     Some("const char*") => "hi_print_str",
                     Some("hi_int") => "hi_print_int",
+                    Some("hi_float") => "hi_print_float",
+                    Some("int") => "hi_print_bool",
                     Some("hi_result") => "hi_print_result",
+                    Some("hi_str_result") => "hi_print_str_result",
+                    Some("hi_json_result") => "hi_print_json_result",
+                    Some("hi_slist_result") => "hi_print_slist_result",
+                    Some(ty) if Self::is_result_type(ty) => {
+                        return Err(format!("`{name}` 返回 {ty}，ir_to_c 还没有对应打印器"))
+                    }
                     _ => return Err(format!("无法判断 `{name}` 的返回类型")),
                 }
             }
@@ -977,16 +1102,28 @@ impl Generator {
                 ..
             } => match Self::builtin_return(owner, name) {
                 Some("hi_result") => "hi_print_result",
+                Some("hi_str_result") => "hi_print_str_result",
+                Some("hi_slist_result") => "hi_print_slist_result",
+                Some("hi_json_result") => "hi_print_json_result",
                 Some("hi_float") => "hi_print_float",
                 Some("const char*") => "hi_print_str",
+                Some("int") => "hi_print_bool",
+                Some("void") => return Err(format!("`{owner}.{name}` 没有返回值，不能打印")),
                 // Option / 其它：`??` 会把它变成标量，直接打印的情况按 hi_int 处理。
                 _ => "hi_print_int",
             },
-            // `??` 的结果是右侧类型（hi_int 为主）。
+            // `??` 的结果是右侧类型：右侧是文本就打印字符串。
             Value::Binary {
                 op: BinOp::Coalesce,
+                right,
                 ..
-            } => "hi_print_int",
+            } => {
+                if self.value_is_text(right) {
+                    "hi_print_str"
+                } else {
+                    "hi_print_int"
+                }
+            }
             // 一元运算按操作数类型推断。
             Value::Unary { operand, .. } => {
                 if self.value_is_float(operand) { 
@@ -1063,11 +1200,14 @@ impl Generator {
         pattern: &crate::ir::Pattern,
     ) -> Result<String, String> {
         match pattern {
-            crate::ir::Pattern::Variant { name, .. } if subject_type == "hi_result" => {
+            // 结果类型不止 `hi_result` 一种：`hi_regex_result` / `hi_dt_result` /
+            // `hi_str_result` / `hi_slist_result` …… 它们都有 `is_err` 字段，判据相同。
+            // 硬认 `hi_result` 会让 Regex / Time / Fs 的 switch 全部报「不支持该分支模式」。
+            crate::ir::Pattern::Variant { name, .. } if Self::is_result_type(subject_type) => {
                 match name.as_str() {
                     "Ok" => Ok(format!("!{binder}.is_err")),
                     "Err" => Ok(format!("{binder}.is_err")),
-                    other => Err(format!("Result 上没有变体 `{other}`")),
+                    other => Err(format!("结果类型上没有变体 `{other}`")),
                 }
             }
             crate::ir::Pattern::Constant(text) => {
@@ -1075,6 +1215,25 @@ impl Generator {
             }
             crate::ir::Pattern::Wildcard => Ok("1".to_string()),
             other => Err(format!("ir_to_c 尚未支持该分支模式：{other:?}")),
+        }
+    }
+
+    /// 一个 C 类型是不是「结果类型」（有 `is_err` 字段的聚合）。
+    fn is_result_type(ctype: &str) -> bool {
+        ctype == "hi_result" || (ctype.starts_with("hi_") && ctype.ends_with("_result"))
+    }
+
+    /// 结果类型的 Ok 载荷字段类型（按容器类型查）。
+    fn result_payload_ctype(subject_type: &str) -> &'static str {
+        match subject_type {
+            "hi_regex_result" => "hi_regex *",
+            "hi_json_result" => "hi_json *",
+            "hi_dt_result" => "hi_datetime",
+            "hi_duration_result" => "hi_duration",
+            "hi_str_result" => "const char*",
+            "hi_slist_result" => "hi_slist",
+            "hi_fresult" => "hi_float",
+            _ => "hi_int",
         }
     }
 
@@ -1089,8 +1248,18 @@ impl Generator {
     /// 载荷在 C 里的字段类型。
     fn payload_field(&self, subject_type: &str, pattern: &crate::ir::Pattern) -> String {
         match pattern {
-            crate::ir::Pattern::Variant { name, .. } if subject_type == "hi_result" => {
-                if name == "Err" { "const char*".to_string() } else { "hi_int".to_string() }
+            crate::ir::Pattern::Variant { name, .. } if Self::is_result_type(subject_type) => {
+                if name == "Err" {
+                    // `hi_json_result` 的错误载荷是聚合（message + path + position），
+                    // 其它结果类型是 `const char*`。旧路径同样区分。
+                    if subject_type == "hi_json_result" {
+                        "hi_json_error".to_string()
+                    } else {
+                        "const char*".to_string()
+                    }
+                } else {
+                    Self::result_payload_ctype(subject_type).to_string()
+                }
             }
             _ => "hi_int".to_string(),
         }
@@ -1099,7 +1268,16 @@ impl Generator {
     /// 分支体：块或单个值（值形态在语句位被丢弃）。
     fn emit_match_body(&mut self, body: &crate::ir::MatchBody, mir: &Mir) -> Result<(), String> {
         match body {
-            crate::ir::MatchBody::Block(block) => self.emit_block(block, mir),
+            // 块形态的分支体外面多包一层 `{ }`——旧路径把 Block 当语句整体发射，
+            // 与 if / while 的循环体同一口径。
+            crate::ir::MatchBody::Block(block) => {
+                self.line("{");
+                self.indent += 1;
+                let result = self.emit_block(block, mir);
+                self.indent -= 1;
+                self.line("}");
+                result
+            }
             crate::ir::MatchBody::Value(value) => {
                 let code = self.emit_value(value)?;
                 // 函数体内、且当前有返回类型时，分支值就是返回值（旧路径同形）。
@@ -1128,6 +1306,19 @@ impl Generator {
             ("hi_ilist", "fold") => Some("hi_int"),
             ("hi_map", "keys") => Some("hi_slist"),
             ("hi_map", "get") => Some("hi_int"),
+            ("hi_regex *", "isMatch") => Some("int"),
+            ("hi_regex *", "findAll") => Some("hi_slist"),
+            ("hi_regex *", "replace") => Some("const char*"),
+            ("hi_datetime", "toIso") | ("hi_datetime", "toDate") | ("hi_datetime", "toTime") => {
+                Some("const char*")
+            }
+            ("hi_datetime", "year")
+            | ("hi_datetime", "month")
+            | ("hi_datetime", "day")
+            | ("hi_datetime", "hour")
+            | ("hi_datetime", "minute")
+            | ("hi_datetime", "second")
+            | ("hi_datetime", "weekday") => Some("hi_int"),
             ("hi_ilist", "sum") => Some("hi_int"),
             ("hi_ilist", "join") => Some("const char*"),
             _ => None,
@@ -1147,6 +1338,9 @@ impl Generator {
     ) -> Result<String, String> {
         let arg0 = rendered.first().cloned().unwrap_or_default();
         let arg1 = rendered.get(1).cloned().unwrap_or_default();
+        let arg2 = rendered.get(2).cloned().unwrap_or_default();
+        // 行号：部分运行时函数用它做错误信息（旧路径的 token_line 同口径）。
+        let line = self.current_line;
         let produced = match (owner, name) {
             // ---- Integer ----
             ("Integer", "parse") => format!("hi_parse_int_result({arg0})"),
@@ -1180,6 +1374,90 @@ impl Generator {
                 )
             }
             ("Math", "gcd") => format!("hi_math_gcd({arg0}, {arg1})"),
+            ("Math", "clamp") => format!("hi_math_clamp_int({arg0}, {arg1}, {line})"),
+            ("Math", "lcm") => format!("hi_math_lcm({arg0}, {arg1}, {line})"),
+            ("Math", "isqrt") => format!("hi_math_isqrt({arg0})"),
+            ("Math", "factorial") => format!("hi_math_factorial({arg0})"),
+            ("Math", "binomial") => format!("hi_math_binomial({arg0}, {arg1})"),
+            ("Math", "powMod") => format!("hi_math_pow_mod({arg0}, {arg1}, {arg2})"),
+            ("Math", "isPrime") => format!("hi_math_is_prime({arg0})"),
+            ("Math", "primes") => format!("hi_math_primes({arg0})"),
+            ("Math", "pow") => format!("pow((double)({arg0}), (double)({arg1}))"),
+            // ---- Fs ----
+            ("Fs", "read") => format!("hi_fs_read({arg0})"),
+            ("Fs", "write") => format!("hi_fs_write({arg0}, {arg1})"),
+            ("Fs", "append") => format!("hi_fs_append({arg0}, {arg1})"),
+            ("Fs", "exists") => format!("hi_fs_exists({arg0})"),
+            ("Fs", "isFile") => format!("hi_fs_is_file({arg0})"),
+            ("Fs", "isDirectory") => format!("hi_fs_is_directory({arg0})"),
+            ("Fs", "remove") => format!("hi_fs_remove({arg0})"),
+            ("Fs", "mkdir") => format!("hi_fs_mkdir({arg0})"),
+            ("Fs", "list") => format!("hi_fs_list({arg0})"),
+            ("Fs", "join") => format!("hi_fs_join({arg0}, {arg1})"),
+            ("Fs", "basename") => format!("hi_fs_basename({arg0})"),
+            ("Fs", "dirname") => format!("hi_fs_dirname({arg0})"),
+            ("Fs", "extension") => format!("hi_fs_extension({arg0})"),
+            ("Fs", "currentDirectory") => "hi_fs_current_directory()".to_string(),
+            // ---- Process ----
+            ("Process", "get") => format!("hi_env_get({arg0})"),
+            ("Process", "platform") => "hi_platform()".to_string(),
+            ("Process", "architecture") => format!("\"{}\"", std::env::consts::ARCH),
+            // ---- Regex ----
+            // 注意：C 后端**根本不读** flags 参数（旧路径的既有行为，见 static-method-map.md）。
+            ("Regex", "compile") => {
+                self.used_native = true;
+                format!("hi_regex_compile_text({arg0})")
+            }
+            // ---- Json ----
+            ("Json", "parse") => {
+                self.used_native = true;
+                format!("hi_json_parse_text({arg0})")
+            }
+            ("Json", "stringify") => {
+                self.used_native = true;
+                format!("hi_json_stringify_text({arg0})")
+            }
+            // ---- Time / Duration：要内嵌时间库 ----
+            ("Time", "parse") | ("DateTime", "parse") => {
+                self.used_time = true;
+                format!("hi_time_parse({arg0})")
+            }
+            ("Time", "now") | ("DateTime", "now") => {
+                self.used_time = true;
+                let offset = if arg0.is_empty() { "0".to_string() } else { arg0.clone() };
+                format!("hi_time_now({offset})")
+            }
+            ("Time", "duration") => {
+                self.used_time = true;
+                // 单位只能是字符串字面量（`"ms"` / `"s"` / `"m"` / `"h"` / `"d"`）。
+                let unit = args
+                    .first()
+                    .and_then(|arg| match &arg.value {
+                        Value::Literal(Literal::Text(text)) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .ok_or_else(|| "Time.duration 的单位必须是字符串字面量".to_string())?;
+                // 单位 → 常量：`time::duration_unit_code` 已是权威映射，直接复用。
+                let code = crate::time::duration_unit_code(&unit)
+                    .ok_or_else(|| format!("Time.duration 不认识的单位 `{unit}`"))?;
+                let amount = if arg1.is_empty() { "0".to_string() } else { arg1.clone() };
+                format!("hi_time_duration({code}, {amount})")
+            }
+            ("Duration", "seconds") => {
+                self.used_time = true;
+                format!("((hi_duration)hi_time_unix_millis({arg0}))")
+            }
+            // ---- Log ----
+            ("Log", "setLevel") => format!("hi_log_set_level_at({arg0}, {line})"),
+            ("Log", "debug") | ("Log", "info") | ("Log", "warn") | ("Log", "error") => {
+                let message = if arg0.is_empty() {
+                    "\"\"".to_string()
+                } else {
+                    arg0.clone()
+                };
+                format!("hi_log_write(\"{name}\", {message}, 0, 0, 0)")
+            }
+            ("Log", "level") => "hi_log_level()".to_string(),
             _ => {
                 return Err(format!(
                     "ir_to_c 尚未支持内建调用 `{owner}.{name}`"
@@ -1200,6 +1478,40 @@ impl Generator {
             }
             ("Math", "sqrt") => Some("hi_fresult"),
             ("Math", "max") | ("Math", "min") => Some("hi_int"),
+            ("Math", "clamp") | ("Math", "lcm") => Some("hi_int"),
+            ("Math", "isqrt") => Some("hi_result"),
+            ("Math", "factorial") => Some("hi_result"),
+            ("Math", "binomial") => Some("hi_result"),
+            ("Math", "powMod") => Some("hi_result"),
+            ("Math", "isPrime") => Some("int"),
+            ("Math", "primes") => Some("hi_ilist"),
+            ("Math", "pow") => Some("hi_float"),
+            // ---- Fs ----
+            ("Fs", "read") => Some("hi_str_result"),
+            ("Fs", "write") | ("Fs", "append") | ("Fs", "remove") | ("Fs", "mkdir") => {
+                Some("hi_result")
+            }
+            ("Fs", "exists") | ("Fs", "isFile") | ("Fs", "isDirectory") => Some("int"),
+            ("Fs", "list") => Some("hi_slist_result"),
+            ("Fs", "join") | ("Fs", "basename") | ("Fs", "dirname") | ("Fs", "extension") => {
+                Some("const char*")
+            }
+            ("Fs", "currentDirectory") => Some("const char*"),
+            // ---- Process ----
+            ("Process", "get") => Some("hi_opt_str"),
+            ("Process", "platform") | ("Process", "architecture") => Some("const char*"),
+            // ---- Regex / Json ----
+            ("Regex", "compile") => Some("hi_regex_result"),
+            ("Json", "parse") => Some("hi_json_result"),
+            ("Json", "stringify") => Some("hi_str_result"),
+            ("Json", "stringify") => Some("hi_str_result"),
+            // ---- Log ----
+            ("Log", "setLevel") => Some("void"),
+            ("Log", "level") => Some("const char*"),
+            // ---- Time ----
+            ("Time", "parse") | ("DateTime", "parse") => Some("hi_dt_result"),
+            ("Time", "now") | ("DateTime", "now") => Some("hi_datetime"),
+            ("Duration", "seconds") | ("Time", "duration") => Some("hi_duration"),
             _ => None,
         }
     }
@@ -1210,7 +1522,10 @@ impl Generator {
             Value::Call {
                 callee: Callee::Builtin { owner, name },
                 ..
-            } if owner == "Integer" && name == "tryParse" => "hi_opt_int".to_string(),
+            } => Self::builtin_return(owner, name)
+                .filter(|ty| ty.starts_with("hi_opt"))
+                .unwrap_or("hi_opt_int")
+                .to_string(),
             _ => "hi_opt_int".to_string(),
         }
     }
@@ -1243,7 +1558,41 @@ impl Generator {
         }
     }
 
-    /// 插值：逐段发射 `hi_print_str` / `hi_print_int` / …，末尾一个 `hi_nl()`。
+    /// 值位置的插值：format 池表达式（旧路径同形）。
+    ///
+    /// ```c
+    /// ({ char *hi_t1 = hi_fmt_begin();hi_fmt_str(hi_t1, "...");hi_t1; })
+    /// ```
+    ///
+    /// 注意 `hi_fmt_str(...)` 后面**紧接** `hi_t1;`，没有空格——旧路径就是这样拼的。
+    ///
+    /// 目前只支持「全部是文本段」的插值（`\{` 转义出来的那种）：含值段的
+    /// 格式化表达式需要按类型选 `hi_fmt_int` / `hi_fmt_str` 等，留到下一批。
+    fn emit_interpolation_value(
+        &mut self,
+        parts: &[crate::ir::InterpPart],
+    ) -> Result<String, String> {
+        let mut body = String::new();
+        for part in parts {
+            match part {
+                crate::ir::InterpPart::Text(text) => {
+                    body.push_str(&format!("hi_fmt_str({{t}}, \"{}\");", Self::escape_c(text)));
+                }
+                crate::ir::InterpPart::Value(_) => {
+                    return Err(
+                        "ir_to_c 的值位置插值目前只支持纯文本段（含表达式段的留到下一批）"
+                            .to_string(),
+                    )
+                }
+            }
+        }
+        self.temp_seq += 1;
+        let slot = format!("hi_t{}", self.temp_seq);
+        let body = body.replace("{t}", &slot);
+        Ok(format!("({{ char *{slot} = hi_fmt_begin();{body}{slot}; }})"))
+    }
+
+    /// print 位置的插值：逐段发射 `hi_print_str` / `hi_print_int` / …，末尾一个 `hi_nl()`。
     ///
     /// 与旧路径同形（旧路径把插值直接展开成这串语句，而不是先拼成字符串）。
     fn emit_interpolation(&mut self, parts: &[crate::ir::InterpPart]) -> Result<String, String> {
@@ -1254,7 +1603,14 @@ impl Generator {
                     statements.push(format!("hi_print_str(\"{}\");", Self::escape_c(text)));
                 }
                 crate::ir::InterpPart::Value(value) => {
-                    let code = self.emit_value(value)?;
+                    let mut code = self.emit_value(value)?;
+                    // `hi_json_error` 的打印要取 `.message`（旧路径同形）。
+                    if let Value::Load(Place::Slot(slot)) = value {
+                        if self.slot_types.get(&slot.0).map(|t| t.as_str()) == Some("hi_json_error")
+                        {
+                            code = format!("{code}.message");
+                        }
+                    }
                     let printed = match value {
                         Value::Literal(Literal::Int(_)) => "hi_print_int",
                         Value::Literal(Literal::Text(_)) => "hi_print_str",
@@ -1268,6 +1624,8 @@ impl Generator {
                             Some("hi_int") => "hi_print_int",
                             Some("const char*") => "hi_print_str",
                             Some("hi_float") => "hi_print_float",
+                            // `hi_json_error` 是不可直接打印的聚合：取 message 字段。
+                            Some("hi_json_error") => "hi_print_str",
                             _ => return Err("插值里无法判断值的类型".to_string()),
                         },
                         _ => return Err("插值里尚未支持该表达式".to_string()),
@@ -1479,7 +1837,8 @@ impl Generator {
             Literal::Bool(value) => {
                 if *value { "1".to_string() } else { "0".to_string() }
             }
-            Literal::Text(text) => format!("\"{text}\""),
+            // 文本字面量要按 C 规则转义：原始字符串（`r"..."`）里的引号不转义会破坏字面量。
+            Literal::Text(text) => format!("\"{}\"", Self::escape_c(text)),
             Literal::Null => "0".to_string(),
         }
     }
@@ -1496,6 +1855,15 @@ impl Generator {
         let mut out = String::new();
         out.push_str(crate::cbackend::runtime_prelude());
         out.push('\n');
+        // 时间库与原生运行时按需内嵌（旧路径同口径：不用就不带，控制产物大小）。
+        if self.used_time {
+            out.push_str(crate::cbackend::time_prelude());
+            out.push('\n');
+        }
+        if self.used_native {
+            out.push_str(crate::cbackend::native_runtime());
+            out.push('\n');
+        }
         // union 枚举：变体是按出现顺序编号的（与旧路径的 enum 定义同形）。
         if !self.variants.is_empty() {
             let entries: Vec<String> = self
