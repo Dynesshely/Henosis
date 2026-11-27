@@ -1,7 +1,31 @@
 //! `MIR → LLVM IR`（0033 P3）。
 //!
-//! **当前覆盖 30/32** 个 runnable 用例（`tests/ir_to_llvm_coverage.rs` 的 `COVERED`）。
-//! 剩下的两个是闭包（`09-lambdas`）与迭代器（`21-iter`），与 `ir_to_c` 同一节奏。
+//! **当前覆盖全部 runnable 用例**（`tests/ir_to_llvm_coverage.rs` 的 `COVERED`）。
+//! 收官的两刀是闭包（`09-lambdas` / `33-closure-from-function`）与迭代管道
+//! （`21-iter`）——两者都要求 `Callee::Closure` / `Value::Closure` 有表示。
+//!
+//! ## 闭包（0035 §3.5）
+//!
+//! 三层表示，每层对应 ADR 的一条裁决：
+//!
+//! | 层 | 形状 | 裁决 |
+//! |---|---|---|
+//! | 环境 | `%env_N = type { <captured 各槽的类型> }`，字段顺序即 `captured` 顺序 | §3.5-1 |
+//! | 构造 | **构造点** `malloc` 一份，逐字段 `load` 外层槽再 `store` 进环境 | D1 / D4 |
+//! | 闭包值 | `%hi_closure = { i8* 函数, i8* 环境 }`（不捕获时环境为 `null`） | D5 / D6 |
+//!
+//! **最容易写错的一处**：环境必须存「构造点复制的值」。存成「指向外层 slot 的指针」
+//! 会让循环里所有闭包读到终值，而非循环用例（p1 / p5 / p11 / p15）**照常通过**——
+//! 那种实现对测试几乎隐形，所以回归用例单列在
+//! `tests/ir_to_llvm_coverage.rs::closures_created_in_a_loop_snapshot_each_iteration`。
+//!
+//! 两处与旧路径不同、**不要照抄** `llvm.rs` 的地方：
+//!
+//! 1. 捕获集合只认 `Closure.captured`（`lower` 已算成传递闭包），不做文本级
+//!    「引用了哪些名字」的扫描——那正是旧后端的 F-2：把 lambda 自己的局部量
+//!    也当成捕获拒绝掉；
+//! 2. `hi_lam_N` 的 N 只有 `ClosureId` 一个来源（F-4：旧 `ir_to_c` 里
+//!    「按 id 调用、按源码顺序定义」两套口径曾经并存）。
 //!
 //! ## 元编程（0026）
 //!
@@ -123,6 +147,13 @@ struct Generator<'a> {
     declarations: Vec<String>,
     /// 函数定义（`define ...`）。
     definitions: Vec<String>,
+    /// 回调包装函数（`hi_lamw_N`）的定义。
+    ///
+    /// 单独缓冲，不直接进 `definitions`：包装函数是在**某个函数体发射到一半时**
+    /// 按需生成的，此时 `definitions` 的末尾正好是那个函数的 `entry:`——
+    /// 塞进去就会把一支 `define` 插进另一支的函数体里（clang 报
+    /// `expected instruction opcode`）。
+    wrapper_definitions: Vec<String>,
     /// 字符串字面量池：内容 → 常量名。
     strings: Vec<(String, String)>,
     /// 临时序号（`%tN`）。
@@ -170,6 +201,33 @@ struct Generator<'a> {
     /// 值槽则相反（见 `emit_map` 的注释）。
     map_keys: Vec<(Vec<String>, String)>,
 
+    /// 闭包 id → 「存着这个闭包值的槽」。
+    ///
+    /// `Callee::Closure(id)` 只给出「调哪个闭包字面量」，**指不到任何槽**
+    /// （`lower.rs:1699` 的注释也是这么说的）。而环境指针是**构造点那一份**
+    /// 实例的，只有从槽里读出来才知道是哪份 —— 所以先把 id → 槽的对应关系
+    /// 扫出来，调用点按槽取值再间接调用。
+    closure_slot_of: std::collections::HashMap<u32, crate::ir::SymbolId>,
+    /// 存过闭包值的槽（类型恒为 `%hi_closure`）。
+    closure_value_slots: std::collections::HashSet<u32>,
+    /// 槽 → 源码里的名字。只给 D3 的报错文案用（`闭包不能修改外层绑定 n`）。
+    slot_names_hint: std::collections::HashMap<u32, String>,
+    /// 已经发过的闭包环境结构体（`%env_N`）。
+    env_types: std::collections::HashSet<u32>,
+    /// 已经发过的回调包装函数（`hi_lamw_N`）。
+    callback_wrappers: std::collections::HashSet<u32>,
+    /// 当前正在发射的闭包帧里**被捕获的槽 → 名字**。
+    ///
+    /// 非空就表示「现在在一个闭包体里」：对其中槽的赋值必须报 D3 的文案。
+    /// 每个闭包帧独立（进入时建立、退出时清空），因为同一个槽在别的帧里
+    /// 可能只是普通局部量。
+    captured_now: std::collections::HashMap<u32, String>,
+    /// 当前帧里必须当本地量处理的槽。
+    ///
+    /// 捕获到的**模块级**槽要落成本帧的 alloca（快照），不能顺着 `@gsN` 读写——
+    /// 否则闭包看到的是活的外层绑定，D4 的循环快照立刻失效。
+    local_slots: std::collections::HashSet<u32>,
+
     /// 入口块里分配过的栈槽（`alloca`）的序号。
     scratch_seq: u32,
     /// 待插到当前函数 `entry:` 之后的 `alloca` 行。
@@ -197,6 +255,7 @@ impl<'a> Generator<'a> {
             globals: Vec::new(),
             declarations: Vec::new(),
             definitions: Vec::new(),
+            wrapper_definitions: Vec::new(),
             strings: Vec::new(),
             temp_seq: 0,
             slot_names: std::collections::HashMap::new(),
@@ -210,6 +269,13 @@ impl<'a> Generator<'a> {
             methods: Vec::new(),
             variants: Vec::new(),
             map_keys: Vec::new(),
+            closure_slot_of: std::collections::HashMap::new(),
+            closure_value_slots: std::collections::HashSet::new(),
+            slot_names_hint: std::collections::HashMap::new(),
+            env_types: std::collections::HashSet::new(),
+            callback_wrappers: std::collections::HashSet::new(),
+            captured_now: std::collections::HashMap::new(),
+            local_slots: std::collections::HashSet::new(),
             scratch_seq: 0,
             entry_allocas: Vec::new(),
             current_return: None,
@@ -237,6 +303,9 @@ impl<'a> Generator<'a> {
         let entry = self.mir.entry;
         // 具名类型要先登记：模块级槽、方法字段、函数签名都可能用它。
         self.prepare_types();
+        // 闭包的表要在任何发射之前建好：模块级槽的类型判断（`%hi_closure`）
+        // 与 `Callee::Closure` 的槽查找都依赖它。
+        self.prepare_closures();
         self.plan_methods()?;
         // 模块级槽要先发：函数体里会直接读写 `@gsN`。
         self.emit_module_globals()?;
@@ -288,6 +357,19 @@ impl<'a> Generator<'a> {
         let body = std::mem::take(&mut self.body);
         self.definitions.extend(body);
         self.definitions.push("}".to_string());
+        // 闭包定义**最后**发，而且按 id 倒序。
+        //
+        // 两个理由，都是关于「环境字段的类型从哪来」：
+        // 1. 字段类型要靠 `slot_llvm_types`，而它由**声明槽的那一帧**登记——
+        //    捕获槽常常是 `main` 里的局部量，所以闭包必须排在 `main` 之后；
+        // 2. 内层闭包捕获的槽往往声明在外层闭包体里，而 `lower` 按**后序**编号
+        //    （内层先入 `mir.closures`），所以按 id 倒序才是「外 → 内」。
+        let mut order: Vec<u32> = (0..self.mir.closures.len() as u32).collect();
+        order.sort_by(|left, right| right.cmp(left));
+        for id in order {
+            let closure = self.mir.closures[id as usize].clone();
+            self.emit_closure(id, &closure)?;
+        }
         Ok(())
     }
 
@@ -322,6 +404,9 @@ impl<'a> Generator<'a> {
         slot: crate::ir::SymbolId,
         declared: &Ty,
     ) -> Result<String, String> {
+        if self.closure_value_slots.contains(&slot.0) {
+            return Ok("%hi_closure".to_string());
+        }
         if !matches!(declared, Ty::Unknown) {
             return Ok(self.llvm_type(declared));
         }
@@ -350,6 +435,47 @@ impl<'a> Generator<'a> {
             };
             self.named_types.insert(layout.name.clone(), llvm);
         }
+    }
+
+    /// 扫一遍全模块，建三张关于闭包的表（id → 槽、闭包槽集合、槽 → 名字）。
+    ///
+    /// 为什么必须扫而不是「生成到那儿再说」：`Callee::Closure(id)` 的调用点只知道
+    /// 闭包字面量，**拿不到那个变量槽**；而环境指针是构造点那一份实例的，
+    /// 只能从槽里读。所以要在发射之前把 id ↦ 槽 建好。
+    ///
+    /// `slot_names_hint` 是给 D3 的报错文案用的（`闭包不能修改外层绑定 n`）：
+    /// MIR 里 `Assign` 只带槽 id、不带名字。
+    fn prepare_closures(&mut self) {
+        let mir = self.mir;
+        let mut slot_of: std::collections::HashMap<u32, crate::ir::SymbolId> =
+            std::collections::HashMap::new();
+        let mut value_slots: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        for global in &mir.globals {
+            names.insert(global.slot.0, global.name.clone());
+        }
+        let mut bodies: Vec<(&Block, &[(crate::ir::SymbolId, String, Ty)])> = Vec::new();
+        for (index, function) in mir.functions.iter().enumerate() {
+            let _ = index;
+            bodies.push((&function.body, &function.params));
+        }
+        for layout in &mir.types {
+            for method in &layout.methods {
+                bodies.push((&method.body, &method.params));
+            }
+        }
+        for closure in &mir.closures {
+            bodies.push((&closure.body, &closure.params));
+        }
+        for (block, params) in bodies {
+            for (slot, name, _) in params {
+                names.insert(slot.0, name.clone());
+            }
+            scan_block_for_closures(block, &mut slot_of, &mut value_slots, &mut names);
+        }
+        self.closure_slot_of = slot_of;
+        self.closure_value_slots = value_slots;
+        self.slot_names_hint = names;
     }
 
     /// 按名字查类型布局。
@@ -613,6 +739,379 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
+    // ---- 闭包（0035 §3.5 的落地形状）----
+    //
+    // 表示分三层，每层都对应 ADR 0035 的一条裁决：
+    //
+    // | 层 | 形状 | 裁决 |
+    // |---|---|---|
+    // | 环境 | `%env_N = type { <captured 各槽的 llvm 类型> }`，字段顺序 = `captured` 顺序 | §3.5-1 |
+    // | 构造 | 构造点 `malloc` 一份，**逐字段 load 外层槽的值再 store**（复制值，不存指针） | D1 / D4 / §3.5-3 |
+    // | 闭包值 | `%hi_closure = { i8* 函数, i8* 环境 }`（不捕获时环境为 `null`） | D5 / D6 |
+    //
+    // **构造点复制**是这份实现唯一会静默出错的地方：若把环境做成「指向外层 slot 的
+    // 指针」，`for i in 0..3 { fs[i] = () => i }` 会全部读到终值，而非循环用例
+    // （p1/p5/p11/p15）**照常通过**。所以构造时先 `load` 再 `store`，绝不
+    // 记录外层 `alloca` 的地址。回归用例见 `tests/ir_to_llvm_coverage.rs`
+    // 的 `closure_in_loop_* `。
+
+    /// 闭包函数名。
+    ///
+    /// **定义与调用共用这一个来源**（0035 §1.9 的 F-4）：`ir_to_c` 里
+    /// 「按 `id.0` 调用、按源码顺序 rank 定义」两套口径曾经并存，两个函数
+    /// 指错时产物仍然合法。这里只有 `id`。
+    fn closure_symbol(&self, id: u32) -> String {
+        format!("hi_lam_{id}")
+    }
+
+    /// 闭包函数的 LLVM 函数类型（环境形参在前）。
+    fn closure_pointer_type(&self, id: u32) -> Result<String, String> {
+        let closure = self
+            .mir
+            .closures
+            .get(id as usize)
+            .ok_or_else(|| format!("ir_to_llvm 找不到闭包 {id}"))?;
+        let returns = self.llvm_type(&closure.ret);
+        let mut params = vec!["i8*".to_string()];
+        for (_, _, ty) in &closure.params {
+            params.push(self.llvm_type(ty));
+        }
+        Ok(format!("{returns} ({})*", params.join(", ")))
+    }
+
+    /// 发一个闭包的环境结构体类型（按需、只发一次）。
+    ///
+    /// 字段类型走 `slot_ir_type`（与槽声明同一个入口），所以「环境里放什么宽度」
+    /// 与「外层槽本身多宽」不可能分叉。捕获顺序即字段顺序。
+    fn ensure_env_type(
+        &mut self,
+        id: u32,
+        captured: &[crate::ir::SymbolId],
+    ) -> Result<String, String> {
+        let name = format!("%env_{id}");
+        if self.env_types.contains(&id) {
+            return Ok(name);
+        }
+        let mut fields = Vec::new();
+        for slot in captured {
+            let ty = self.slot_ir_type(*slot).map_err(|error| {
+                format!("ir_to_llvm 确定不了闭包 hi_lam_{id} 捕获槽 {} 的类型：{error}", slot.0)
+            })?;
+            fields.push(ty);
+        }
+        // 空目录的 `type { }` 不合法，所以「不捕获」根本不发结构体（环境形参是 i8*）。
+        self.globals
+            .push(format!("{name} = type {{ {} }}", fields.join(", ")));
+        self.env_types.insert(id);
+        Ok(name)
+    }
+
+    /// `Value::Closure` 的求值：**在构造点**复制环境，得到 `{ 函数, 环境 }`。
+    ///
+    /// 环境一律堆分配（D6）：闭包可以逃出定义它的函数（p11 / p15），栈指针会悬空。
+    fn emit_closure_value(
+        &mut self,
+        id: u32,
+        captured: &[crate::ir::SymbolId],
+    ) -> Result<(String, String), String> {
+        let environment = if captured.is_empty() {
+            "null".to_string()
+        } else {
+            let env_ty = self.ensure_env_type(id, captured)?;
+            // sizeof(%env_N)：GEP 到 null 之后一个元素再 ptrtoint。不写死字段宽度，
+            // 也不按 `captured.len() * 8` 猜——字段里有 16 字节的聚合（列表 / Record）。
+            let end = self.temp();
+            self.line(format!("{end} = getelementptr {env_ty}, {env_ty}* null, i32 1"));
+            let bytes = self.temp();
+            self.line(format!("{bytes} = ptrtoint {env_ty}* {end} to i64"));
+            self.declare("declare i8* @malloc(i64)");
+            let raw = self.temp();
+            self.line(format!("{raw} = call i8* @malloc(i64 {bytes})"));
+            let pointer = self.temp();
+            self.line(format!("{pointer} = bitcast i8* {raw} to {env_ty}*"));
+            for (index, slot) in captured.iter().enumerate() {
+                let ty = self.slot_ir_type(*slot)?;
+                let source = self.slot_name(*slot);
+                // **这一对 load/store 就是 D4 的全部实现**：复制值，不复制地址。
+                let value = self.load_slot(&ty, &source);
+                let field = self.temp();
+                self.line(format!(
+                    "{field} = getelementptr {env_ty}, {env_ty}* {pointer}, i32 0, i32 {index}"
+                ));
+                self.line(format!("store {ty} {value}, {ty}* {field}"));
+            }
+            raw
+        };
+        let signature = self.closure_pointer_type(id)?;
+        let function = self.closure_symbol(id);
+        let value = self.build_aggregate(
+            "%hi_closure",
+            &[
+                (
+                    0,
+                    "i8*".to_string(),
+                    format!("bitcast ({signature} @{function} to i8*)"),
+                ),
+                (1, "i8*".to_string(), environment),
+            ],
+        );
+        Ok((value, "%hi_closure".to_string()))
+    }
+
+    /// 闭包体 → `define <ret> @hi_lam_N(i8* %env, <形参…>)`。
+    ///
+    /// 环境形参恒为 `i8*`（体内再 `bitcast` 成 `%env_N*`）：闭包值对所有闭包
+    /// 是同一种形状，而同一个槽可能先后装上「捕获 1 个」与「不捕获」的两个闭包
+    /// （p3b 就是这样）。让签名只依赖「有无环境」以外的信息——也就是不依赖任何
+    /// 闭包个体信息——调用点才能对任何闭包值都推出同一个函数类型。
+    fn emit_closure(&mut self, id: u32, closure: &crate::ir::Closure) -> Result<(), String> {
+        let returns = self.llvm_type(&closure.ret);
+        let env_ty = if closure.captured.is_empty() {
+            None
+        } else {
+            Some(self.ensure_env_type(id, &closure.captured)?)
+        };
+        let mut parameters = vec!["i8* %env".to_string()];
+        for (_, name, ty) in &closure.params {
+            parameters.push(format!("{} %{name}", self.llvm_type(ty)));
+        }
+        self.definitions.push(format!(
+            "define {returns} @{}({}) {{",
+            self.closure_symbol(id),
+            parameters.join(", ")
+        ));
+        self.definitions.push("entry:".to_string());
+        self.entry_allocas.clear();
+        self.declared.clear();
+        self.declared.extend(self.global_names.keys().copied());
+        self.local_slots.clear();
+        self.captured_now.clear();
+        self.params = closure.params.clone();
+        self.current_return = Some(returns.clone());
+        if let Some(env_ty) = &env_ty {
+            let pointer = self.temp();
+            self.line(format!("{pointer} = bitcast i8* %env to {env_ty}*"));
+            for (index, slot) in closure.captured.iter().enumerate() {
+                let ty = self.slot_ir_type(*slot)?;
+                // 捕获到的模块级槽也落成本帧的 alloca：闭包读到的是**快照**，
+                // 不是活的 `@gsN`（D1 / D4）。
+                self.local_slots.insert(slot.0);
+                self.slot_llvm_types.insert(slot.0, ty.clone());
+                self.declared.insert(slot.0);
+                let name = self.slot_name(*slot);
+                self.line(format!("{name} = alloca {ty}"));
+                let field = self.temp();
+                self.line(format!(
+                    "{field} = getelementptr {env_ty}, {env_ty}* {pointer}, i32 0, i32 {index}"
+                ));
+                let value = self.load_slot(&ty, &field);
+                self.line(format!("store {ty} {value}, {ty}* {name}"));
+                let label = self
+                    .slot_names_hint
+                    .get(&slot.0)
+                    .cloned()
+                    .unwrap_or_else(|| format!("槽 {}", slot.0));
+                self.captured_now.insert(slot.0, label);
+            }
+        }
+        for (slot, name, ty) in &closure.params {
+            let llvm_ty = self.llvm_type(ty);
+            let slot_name = self.slot_name(*slot);
+            self.line(format!("{slot_name} = alloca {llvm_ty}"));
+            self.line(format!("store {llvm_ty} %{name}, {llvm_ty}* {slot_name}"));
+            self.slot_llvm_types.insert(slot.0, llvm_ty);
+            self.declared.insert(slot.0);
+        }
+        self.emit_block(&closure.body)?;
+        if closure.body.tail.is_none() {
+            let zero = self.zero_of(&returns);
+            if returns == "void" {
+                self.body.push("  ret void".to_string());
+            } else {
+                self.body.push(format!("  ret {returns} {zero}"));
+            }
+        }
+        let body = std::mem::take(&mut self.body);
+        let allocas = std::mem::take(&mut self.entry_allocas);
+        self.definitions.extend(allocas);
+        self.definitions.extend(body);
+        self.definitions.push("}".to_string());
+        self.captured_now.clear();
+        self.local_slots.clear();
+        self.params = Vec::new();
+        self.current_return = None;
+        Ok(())
+    }
+
+    /// `Callee::Closure(id)`：从槽里取出闭包值，**间接调用**。
+    ///
+    /// 为什么不能直接 `call @hi_lam_id(`：同一段源码里那个变量的值可以是**另一个**
+    /// 闭包字面量（`f0 = () => i` 覆盖了 `f0 = () => -1`），环境也是另一份。
+    /// 直接调用会拿到错误的函数与错误的环境——而且 IR 仍然合法。
+    fn emit_closure_call(
+        &mut self,
+        id: u32,
+        args: &[crate::ir::Arg],
+    ) -> Result<(String, String), String> {
+        let closure = self
+            .mir
+            .closures
+            .get(id as usize)
+            .cloned()
+            .ok_or_else(|| format!("ir_to_llvm 找不到闭包 hi_lam_{id}"))?;
+        let slot = *self.closure_slot_of.get(&id).ok_or_else(|| {
+            format!(
+                "ir_to_llvm 找不到闭包 hi_lam_{id} 所在的槽（只能调用「初值 / 赋值是 lambda 字面量」的变量）"
+            )
+        })?;
+        if closure.params.len() != args.len() {
+            return Err(format!(
+                "ir_to_llvm 的闭包 hi_lam_{id} 需要 {} 个实参，实际 {}",
+                closure.params.len(),
+                args.len()
+            ));
+        }
+        let returns = self.llvm_type(&closure.ret);
+        let pointer = self.slot_name(slot);
+        let value = self.load_slot("%hi_closure", &pointer);
+        let function = self.temp();
+        self.line(format!("{function} = extractvalue %hi_closure {value}, 0"));
+        let environment = self.temp();
+        self.line(format!("{environment} = extractvalue %hi_closure {value}, 1"));
+        let signature = self.closure_pointer_type(id)?;
+        let target = self.temp();
+        self.line(format!("{target} = bitcast i8* {function} to {signature}"));
+        let mut rendered = vec![format!("i8* {environment}")];
+        for (index, argument) in args.iter().enumerate() {
+            let (code, ty) = self.emit_value(&argument.value)?;
+            let want = self
+                .llvm_type(&closure.params[index].2);
+            let code = self.promote(code, &ty, &want)?;
+            rendered.push(format!("{want} {code}"));
+        }
+        let call = format!("call {returns} {target}({})", rendered.join(", "));
+        if returns == "void" {
+            self.line(call);
+            Ok(("0".to_string(), "i32".to_string()))
+        } else {
+            let out = self.temp();
+            self.line(format!("{out} = {call}"));
+            Ok((out, returns))
+        }
+    }
+
+    /// 迭代回调（`map` / `filter` / `fold` 的 lambda 实参）→ 运行时认的函数指针。
+    ///
+    /// 闭包函数的首参是环境指针，而运行时的回调类型（`hi_int (*)(hi_int)`）没有它，
+    /// 所以**不能 bitcast** 一个「多一个形参」的函数指针去调（x86-64 上第一个实参
+    /// 会被当成环境指针，第二个读到垃圾）。落一个只转发的包装函数。
+    fn emit_callback(
+        &mut self,
+        value: &Value,
+        wanted: &[&str],
+        returns: &str,
+        what: &str,
+    ) -> Result<String, String> {
+        let Value::Closure { id, captured, .. } = value else {
+            return Err(format!(
+                "ir_to_llvm 的 {what} 只接受 lambda 字面量实参（实际是 {value:?}）"
+            ));
+        };
+        if !captured.is_empty() {
+            return Err(format!(
+                "ir_to_llvm 尚不支持把捕获环境的闭包作为 {what} 的回调（hi_lam_{} 捕获了 {} 个槽）",
+                id.0,
+                captured.len()
+            ));
+        }
+        self.emit_callback_wrapper(id.0, wanted, returns)
+    }
+
+    /// 发（或复用）`hi_lamw_N`：把「带环境形参的闭包」包成运行时认的回调。
+    fn emit_callback_wrapper(
+        &mut self,
+        id: u32,
+        wanted: &[&str],
+        returns: &str,
+    ) -> Result<String, String> {
+        let symbol = format!("hi_lamw_{id}");
+        if self.callback_wrappers.contains(&id) {
+            return Ok(format!("@{symbol}"));
+        }
+        let closure = self
+            .mir
+            .closures
+            .get(id as usize)
+            .cloned()
+            .ok_or_else(|| format!("ir_to_llvm 找不到闭包 hi_lam_{id}"))?;
+        if closure.params.len() != wanted.len() {
+            return Err(format!(
+                "ir_to_llvm 的回调 hi_lam_{id} 有 {} 个形参，运行时要求 {} 个",
+                closure.params.len(),
+                wanted.len()
+            ));
+        }
+        let mut parameters = Vec::new();
+        for (index, ty) in wanted.iter().enumerate() {
+            parameters.push(format!("{ty} %a{index}"));
+        }
+        // 包装体的行先写进 body 的**临时缓冲区**：`line` / `promote` 只认识
+        // `self.body`，而现在我们正在另一个函数的帧里。
+        let saved_body = std::mem::take(&mut self.body);
+        let saved_allocas = std::mem::take(&mut self.entry_allocas);
+        let outcome = self.emit_wrapper_body(id, &closure, wanted, returns);
+        let mut wrapper_body = std::mem::take(&mut self.body);
+        let wrapper_allocas = std::mem::take(&mut self.entry_allocas);
+        self.body = saved_body;
+        self.entry_allocas = saved_allocas;
+        outcome?;
+        self.wrapper_definitions.push(format!(
+            "define internal {returns} @{symbol}({}) {{",
+            parameters.join(", ")
+        ));
+        self.wrapper_definitions.push("entry:".to_string());
+        self.wrapper_definitions.extend(wrapper_allocas);
+        self.wrapper_definitions.extend(wrapper_body);
+        self.wrapper_definitions.push("}".to_string());
+        self.callback_wrappers.insert(id);
+        Ok(format!("@{symbol}"))
+    }
+
+    /// 包装函数的函数体：实参按闭包形参类型转换 → 调闭包（环境传 `null`）→ 再转回来。
+    fn emit_wrapper_body(
+        &mut self,
+        id: u32,
+        closure: &crate::ir::Closure,
+        wanted: &[&str],
+        returns: &str,
+    ) -> Result<(), String> {
+        let inner_returns = self.llvm_type(&closure.ret);
+        let mut inner_params = vec!["i8*".to_string()];
+        for (_, _, ty) in &closure.params {
+            inner_params.push(self.llvm_type(ty));
+        }
+        let mut rendered = vec!["i8* null".to_string()];
+        for (index, target) in inner_params.iter().enumerate().skip(1) {
+            let code = format!("%a{}", index - 1);
+            let code = self.promote(code, wanted[index - 1], target)?;
+            rendered.push(format!("{target} {code}"));
+        }
+        let callee = format!("@{}", self.closure_symbol(id));
+        if inner_returns == "void" {
+            self.line(format!("call void {callee}({})", rendered.join(", ")));
+            self.line(format!("ret {returns} {}", self.zero_of(returns)));
+        } else {
+            let out = self.temp();
+            self.line(format!(
+                "{out} = call {inner_returns} {callee}({})",
+                rendered.join(", ")
+            ));
+            let converted = self.promote(out, &inner_returns, returns)?;
+            self.line(format!("ret {returns} {converted}"));
+        }
+        Ok(())
+    }
+
     /// 入口块里的一个临时槽（`alloca`），返回指针名。
     ///
     /// 用于「运行时函数要写出参」与「中间聚合要落一次」两类临时量：它们都必须
@@ -865,6 +1364,7 @@ impl<'a> Generator<'a> {
                 value,
                 ..
             } => {
+                self.check_captured_write(*slot)?;
                 let name = self.slot_name(*slot);
                 let ty = self.slot_ir_type(*slot)?;
                 let (code, value_ty) = self.emit_value(value)?;
@@ -903,6 +1403,7 @@ impl<'a> Generator<'a> {
                 value,
                 ..
             } => {
+                self.check_captured_write(*slot)?;
                 if !self.declared.contains(&slot.0) {
                     return Err(format!(
                         "ir_to_llvm 的复合赋值目标槽 {} 还没有声明",
@@ -997,6 +1498,19 @@ impl<'a> Generator<'a> {
                 scrutinee, arms, ..
             } => self.emit_switch(scrutinee, arms),
             other => Err(format!("ir_to_llvm 尚未支持语句：{other:?}")),
+        }
+    }
+
+    /// D3：写回**捕获槽**必须在生成期拒绝。
+    ///
+    /// 捕获槽在本帧里是一份 alloca 副本，写它"看起来成功了"——下一轮构造闭包时
+    /// 外层槽又是原值，于是写操作**静默无效**。ADR 0035 D3 要求这种写入必须报错，
+    /// 文案与解释器逐字一致（D8.3 第 3 条：原生侧不得换成另一句话）。
+    /// 写**容器内容**（`xs[0] = 5`）不经过这里：那条走的是容器句柄，是允许的。
+    fn check_captured_write(&self, slot: crate::ir::SymbolId) -> Result<(), String> {
+        match self.captured_now.get(&slot.0) {
+            Some(name) => Err(format!("闭包不能修改外层绑定 {name}；要共享状态请用 Cell")),
+            None => Ok(()),
         }
     }
 
@@ -1097,6 +1611,12 @@ impl<'a> Generator<'a> {
         body: &Block,
     ) -> Result<(), String> {
         use crate::ir::BinOp;
+        // `for block in xs.iter().chunk(n)` 是**独立形态**：块是「列表的列表」，
+        // 而列表表示承载不了嵌套，所以它只能落成「步长循环 + 切片」，
+        // 不能按元素迭代（与 `ir_to_c::chunk_source` 同一条判据）。
+        if let Some((source, size)) = chunk_source(iterable) {
+            return self.emit_chunk_loop(source, size, item_slot, body);
+        }
         let (range_op, low, high) = match iterable {
             Value::Binary {
                 op,
@@ -1302,6 +1822,104 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
+    /// `for block in xs.iter().chunk(n)`：按 n 一块地走，每块是**新分配**的 `%hi_ilist`。
+    ///
+    /// 每块**复制**而不是「指向源数组的切片」：C 后端的 `emit_chunk_loop` 也是每块
+    /// 单独 malloc。切片会让块与源共享元素数组，源被改写时块跟着变——那是另一种语义。
+    fn emit_chunk_loop(
+        &mut self,
+        source: &Value,
+        size: &Value,
+        item_slot: &(crate::ir::SymbolId, String),
+        body: &Block,
+    ) -> Result<(), String> {
+        let (source_code, source_ty) = self.emit_value(source)?;
+        if source_ty != "%hi_ilist" {
+            return Err(format!(
+                "ir_to_llvm 的 chunk 只支持整数列表（源类型是 {source_ty}）"
+            ));
+        }
+        let (length, items, element_ty) = self.list_parts("%hi_ilist", &source_code)?;
+        let (size_code, size_ty) = self.emit_value(size)?;
+        let size_code = self.promote(size_code, &size_ty, "i64")?;
+        // `chunk(0)` / 负数会让步长循环原地打转：夹到 1。
+        let positive = self.temp();
+        self.line(format!("{positive} = icmp sgt i64 {size_code}, 0"));
+        let step_size = self.temp();
+        self.line(format!(
+            "{step_size} = select i1 {positive}, i64 {size_code}, i64 1"
+        ));
+
+        self.loop_seq += 1;
+        let counter = format!("%forc{}", self.loop_seq);
+        self.line(format!("{counter} = alloca i64"));
+        self.line(format!("store i64 0, i64* {counter}"));
+        // 块绑定是列表值（`%hi_ilist`），不是整数——与元素迭代的形状不同。
+        self.slot_llvm_types
+            .insert(item_slot.0.0, "%hi_ilist".to_string());
+        self.declared.insert(item_slot.0.0);
+        let block_slot = self.slot_name(item_slot.0);
+        self.line(format!("{block_slot} = alloca %hi_ilist"));
+
+        self.block_seq += 1;
+        let condition_label = format!("forcond{}", self.block_seq);
+        self.block_seq += 1;
+        let body_label = format!("forbody{}", self.block_seq);
+        self.block_seq += 1;
+        let end_label = format!("forend{}", self.block_seq);
+
+        self.line(format!("br label %{condition_label}"));
+        self.line(format!("{condition_label}:"));
+        let current = self.temp();
+        self.line(format!("{current} = load i64, i64* {counter}"));
+        let compare = self.temp();
+        self.line(format!("{compare} = icmp slt i64 {current}, {length}"));
+        self.line(format!(
+            "br i1 {compare}, label %{body_label}, label %{end_label}"
+        ));
+
+        self.line(format!("{body_label}:"));
+        let position = self.temp();
+        self.line(format!("{position} = load i64, i64* {counter}"));
+        let remaining = self.temp();
+        self.line(format!("{remaining} = sub i64 {length}, {position}"));
+        let smaller = self.temp();
+        self.line(format!(
+            "{smaller} = icmp slt i64 {remaining}, {step_size}"
+        ));
+        let count = self.temp();
+        self.line(format!(
+            "{count} = select i1 {smaller}, i64 {remaining}, i64 {step_size}"
+        ));
+        // 这一块 = 从 `position` 起的 `count` 个元素，交给 `hi_list_take_ptr` 拷贝：
+        // 它已经做了「count 夹到 [0, len]」与分配，与 take 共用同一份边界逻辑。
+        let shifted = self.temp();
+        self.line(format!(
+            "{shifted} = getelementptr {element_ty}, {element_ty}* {items}, i64 {position}"
+        ));
+        let out_len = self.out_param("i64");
+        self.declare("declare i64* @hi_list_take_ptr(i64, i64*, i64, i64*)");
+        let copied = self.temp();
+        self.line(format!(
+            "{copied} = call i64* @hi_list_take_ptr(i64 {remaining}, i64* {shifted}, i64 {count}, i64* {out_len})"
+        ));
+        let real_len = self.load_slot("i64", &out_len);
+        let block = self.build_sequence(
+            "%hi_ilist",
+            &[("i64", &real_len), ("i64*", &copied)],
+        );
+        self.line(format!("store %hi_ilist {block}, %hi_ilist* {block_slot}"));
+        self.emit_block(body)?;
+        let step = self.temp();
+        self.line(format!("{step} = load i64, i64* {counter}"));
+        let next = self.temp();
+        self.line(format!("{next} = add i64 {step}, {step_size}"));
+        self.line(format!("store i64 {next}, i64* {counter}"));
+        self.line(format!("br label %{condition_label}"));
+        self.line(format!("{end_label}:"));
+        Ok(())
+    }
+
     /// 生成一个右值，返回 (LLVM 代码, 它的类型)。
     fn emit_value(&mut self, value: &Value) -> Result<(String, String), String> {
         match value {
@@ -1409,6 +2027,12 @@ impl<'a> Generator<'a> {
                     }
                 }
             }
+            // 闭包构造：**在构造点**复制环境，得到 `{ 函数, 环境 }`（见 emit_closure_value）。
+            //
+            // 判据是 `captured` 而不是「闭包里有没有 Load」：`lower` 已经按
+            // 「槽所在作用域 vs lambda 起始深度」算好了该捕获哪些槽（0035 D5 的
+            // 传递闭包），生成侧不再推一遍——两份判据迟早漂开。
+            Value::Closure { id, captured, .. } => self.emit_closure_value(id.0, captured),
             // 插值：拼成字符串再交给调用方（print 位置与值位置都走这一条，
             // 输出字节与 C 后端的「逐段 print」完全一致，只是先落进缓冲）。
             Value::Interpolate { parts, .. } => self.emit_interpolation(parts),
@@ -1790,6 +2414,10 @@ impl<'a> Generator<'a> {
         if let Callee::Builtin { owner, name } = callee {
             return self.emit_builtin(owner, name, args);
         }
+        // 按名调用闭包（`add(2, 3)`）：走槽里的闭包值，见 `emit_closure_call`。
+        if let Callee::Closure(id) = callee {
+            return self.emit_closure_call(id.0, args);
+        }
         let Callee::Function { name, .. } = callee else {
             return Err(format!("ir_to_llvm 尚未支持被调用者：{callee:?}"));
         };
@@ -1904,6 +2532,15 @@ impl<'a> Generator<'a> {
                         self.line(format!(
                             "call void @hi_print_opt_int_fields(i32 {has}, i64 {payload})"
                         ));
+                    }
+                    // 闭包值：打印成 `<lambda>`（与解释器同一句，0035 §1.10 的 p21）。
+                    //
+                    // 不能落到 `emit_print_record` 去：`%hi_closure` 不是记录，
+                    // 那边会按类型名查布局并报「找不到类型布局」。
+                    "%hi_closure" => {
+                        let text = self.text_constant("<lambda>");
+                        self.declare("declare void @hi_print_str(i8*)");
+                        self.line(format!("call void @hi_print_str(i8* {text})"));
                     }
                     // 结果聚合：走运行时的 `hi_print_*_result_fields`（拆开传参，
                     // 理由同列表 / 可选值——结构体按值传参会踩 Windows x64 的 ABI）。
@@ -2020,6 +2657,30 @@ impl<'a> Generator<'a> {
                 let out = self.temp();
                 self.line(format!("{out} = call %hi_cell* @hi_cell_new(i64 {code})"));
                 (out, "%hi_cell*".to_string())
+            }
+            // ---- 迭代源 ----
+            //
+            // `Iter.repeat(v)` 是**无限源**，只能被 `take` 消费（那条在
+            // `emit_method_call` 里被改写成一次分配）。走到这里说明它被当成了
+            // 普通值——按 C 后端的口径落成「0 个元素」，让这种写法与 C 侧给出
+            // 同一份字节，而不是另发明一种行为。
+            ("Iter", "repeat") => {
+                let (code, ty) = rendered
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "Iter.repeat 缺少种子值".to_string())?;
+                let code = self.promote(code, &ty, "i64")?;
+                self.declare("declare i64* @hi_list_repeat_ptr(i64, i64, i64*)");
+                let out_len = self.out_param("i64");
+                let items = self.temp();
+                self.line(format!(
+                    "{items} = call i64* @hi_list_repeat_ptr(i64 {code}, i64 0, i64* {out_len})"
+                ));
+                let real_len = self.load_slot("i64", &out_len);
+                (
+                    self.build_sequence("%hi_ilist", &[("i64", &real_len), ("i64*", &items)]),
+                    "%hi_ilist".to_string(),
+                )
             }
             // ---- Math（只做标量形态；返回 Result 的几项要等 Result 布局落地）----
             ("Math", "abs") => {
@@ -3452,6 +4113,44 @@ impl<'a> Generator<'a> {
         args: &[crate::ir::Arg],
     ) -> Result<(String, String), String> {
         let receiver = recv.ok_or_else(|| format!("方法 {name} 缺少接收者"))?;
+        // `Iter.repeat(v).take(n)` 必须在**求值接收者之前**拦截：`Iter.repeat` 是
+        // 无限源，单独求值毫无意义（C 后端同样把整条改写成一次分配，见
+        // `ir_to_c::emit_call` 的同名分支）。判据只认「take 的接收者是
+        // Iter.repeat 调用」这一种形态，其余照常往下走。
+        if name == "take" {
+            if let Value::Call {
+                callee: Callee::Builtin { owner, name: builtin },
+                args: repeat_args,
+                ..
+            } = receiver
+            {
+                if owner == "Iter" && builtin == "repeat" {
+                    let seed = match repeat_args.first() {
+                        Some(argument) => {
+                            let (code, ty) = self.emit_value(&argument.value)?;
+                            self.promote(code, &ty, "i64")?
+                        }
+                        None => return Err("Iter.repeat 缺少种子值".to_string()),
+                    };
+                    let count =
+                        self.method_arg_as(args, 0, "i64", "take 需要一个数量实参")?;
+                    self.declare("declare i64* @hi_list_repeat_ptr(i64, i64, i64*)");
+                    let out_len = self.out_param("i64");
+                    let items = self.temp();
+                    self.line(format!(
+                        "{items} = call i64* @hi_list_repeat_ptr(i64 {seed}, i64 {count}, i64* {out_len})"
+                    ));
+                    let real_len = self.load_slot("i64", &out_len);
+                    return Ok((
+                        self.build_sequence(
+                            "%hi_ilist",
+                            &[("i64", &real_len), ("i64*", &items)],
+                        ),
+                        "%hi_ilist".to_string(),
+                    ));
+                }
+            }
+        }
         let (receiver_code, receiver_ty) = self.emit_value(receiver)?;
         match (receiver_ty.as_str(), name) {
             // ---- 文本 ----
@@ -3547,6 +4246,59 @@ impl<'a> Generator<'a> {
                     "{out} = call i8* @hi_list_join(i64 {len}, i64* {items}, i8* {separator})"
                 ));
                 Ok((out, "i8*".to_string()))
+            }
+            // ---- 高阶方法（0023：lambda 落成运行时的函数指针）----
+            //
+            // 三个算子都只接受**不捕获**的 lambda：运行时的回调类型
+            // （`hi_int (*)(hi_int)`）没有环境参数，捕获环境的闭包要另造入口
+            // （新 ADR 的事）。这里明确报错，不做「传 null 环境」那种静默降级。
+            ("%hi_ilist", "map" | "filter") => {
+                let Some(argument) = args.first() else {
+                    return Err(format!("{name} 需要一个 lambda 实参"));
+                };
+                let callback = self.emit_callback(&argument.value, &["i64"], "i64", name)?;
+                let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
+                let out_len = self.out_param("i64");
+                let function = if name == "map" {
+                    "hi_list_map"
+                } else {
+                    "hi_list_filter"
+                };
+                self.declare(&format!(
+                    "declare i64* @{function}(i64, i64*, i64 (i64)*, i64*)"
+                ));
+                let copied = self.temp();
+                self.line(format!(
+                    "{copied} = call i64* @{function}(i64 {len}, i64* {items}, i64 (i64)* {callback}, i64* {out_len})"
+                ));
+                let real_len = self.load_slot("i64", &out_len);
+                Ok((
+                    self.build_sequence(
+                        "%hi_ilist",
+                        &[("i64", &real_len), ("i64*", &copied)],
+                    ),
+                    "%hi_ilist".to_string(),
+                ))
+            }
+            // `xs.fold(init, (acc, x) => …)`：实参顺序是「初值、回调」（与 C 后端同口径）。
+            ("%hi_ilist", "fold") => {
+                let Some(seed) = args.first() else {
+                    return Err("fold 需要一个初值实参".to_string());
+                };
+                let (seed_code, seed_ty) = self.emit_value(&seed.value)?;
+                let seed_code = self.promote(seed_code, &seed_ty, "i64")?;
+                let Some(argument) = args.get(1) else {
+                    return Err("fold 需要一个 lambda 实参".to_string());
+                };
+                let callback =
+                    self.emit_callback(&argument.value, &["i64", "i64"], "i64", "fold")?;
+                let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
+                self.declare("declare i64 @hi_list_fold(i64, i64*, i64, i64 (i64, i64)*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i64 @hi_list_fold(i64 {len}, i64* {items}, i64 {seed_code}, i64 (i64, i64)* {callback})"
+                ));
+                Ok((out, "i64".to_string()))
             }
             ("%hi_ilist", "take" | "drop") => {
                 let count = match args.first() {
@@ -4050,8 +4802,12 @@ impl<'a> Generator<'a> {
     ///
     /// 模块级槽是全局符号（`@gsN`），其余是函数内的 `alloca` 结果（`%sN`）。
     fn slot_name(&mut self, slot: crate::ir::SymbolId) -> String {
-        if let Some(name) = self.global_names.get(&slot.0) {
-            return name.clone();
+        // 闭包帧里，被捕获的模块级槽**故意**不顺着 `@gsN` 走：它要落成本帧的
+        // alloca 当快照（D1 / D4），否则闭包读到的是活的外层绑定。
+        if !self.local_slots.contains(&slot.0) {
+            if let Some(name) = self.global_names.get(&slot.0) {
+                return name.clone();
+            }
         }
         self.slot_names
             .entry(slot.0)
@@ -4071,7 +4827,15 @@ impl<'a> Generator<'a> {
     /// 的形参被当成整数，`30-overloads` 报 `不支持的类型转换：i64 -> i8*`。
     /// 那正是我一直反对的静默降级——落在最不该落的地方。
     fn slot_ir_type(&self, slot: crate::ir::SymbolId) -> Result<String, String> {
-        // 0. 已经分配过的槽：类型就是当初 `alloca` 的那个（循环绑定、prelude 临时槽）。
+        // 0. 存过闭包值的槽：类型是闭包值的统一表示 `%hi_closure`。
+        //
+        // 必须放在 `slot_types` 之前：MIR 里 `let add = (a, b) => …` 的槽类型是
+        // `Unknown`（lambda 的返回值不推断），按 `Unknown → i64` 落会把 16 字节的
+        // 闭包值写进 8 字节的槽——IR 仍合法，运行起来读到的是垃圾。
+        if self.closure_value_slots.contains(&slot.0) {
+            return Ok("%hi_closure".to_string());
+        }
+        // 0'. 已经分配过的槽：类型就是当初 `alloca` 的那个（循环绑定、prelude 临时槽）。
         if let Some(ty) = self.slot_llvm_types.get(&slot.0) {
             return Ok(ty.clone());
         }
@@ -4148,6 +4912,10 @@ impl<'a> Generator<'a> {
         out.push_str("%hi_json_str_result = type { i32, i8*, i8*, i8*, i64, i32 }\n");
         out.push_str("%hi_dt_result = type { i32, %hi_datetime, i8* }\n");
         out.push_str("%hi_cell = type { i64 }\n");
+        // 闭包值：`{ 函数指针, 环境指针 }`（0035 §3.5-2）。环境为 `null` 表示不捕获。
+        // 把它做成**具名**类型而不是内联的 `{ i8*, i8* }`：`zero_of` 只有对
+        // 具名聚合才给得出 `zeroinitializer`，内联结构体会被当成整数发 `0`。
+        out.push_str("%hi_closure = type { i8*, i8* }\n");
         // 记录 / 类的结构体：字段顺序就是构造实参与字段访问的序号依据，
         // 必须与 C 后端的 typedef 逐字段一致（否则同一个 .henosis 两个后端
         // 会读出不同的值）。接口不发结构体——它没有实例。
@@ -4176,6 +4944,10 @@ impl<'a> Generator<'a> {
             out.push('\n');
         }
         out.push('\n');
+        for line in &self.wrapper_definitions {
+            out.push_str(line);
+            out.push('\n');
+        }
         for line in &self.definitions {
             out.push_str(line);
             out.push('\n');
@@ -4258,6 +5030,121 @@ fn quote_inner_text(text: &str) -> &str {
         Some(inner) => inner.trim(),
         None => body,
     }
+}
+
+/// 递归扫一个块，收集「闭包 id → 槽」「闭包槽」「槽 → 名字」。
+///
+/// 只认 `Value::Closure` 直接作初值 / 赋值右值的情形：那正是 `lower.rs` 登记
+/// `closure_slots` 的同一批复（`note_closure_binding`），所以「按名调用」能找到槽。
+/// 更深的位置（`comptime { () => x }`）不在这里登记——调用点会**明确报错**，
+/// 不会静默按错的实例调用。
+fn scan_block_for_closures(
+    block: &Block,
+    slot_of: &mut std::collections::HashMap<u32, crate::ir::SymbolId>,
+    value_slots: &mut std::collections::HashSet<u32>,
+    names: &mut std::collections::HashMap<u32, String>,
+) {
+    for statement in &block.stmts {
+        match statement {
+            Stmt::Decl {
+                slot,
+                name,
+                init: Some(Value::Closure { id, .. }),
+                ..
+            } => {
+                names.insert(slot.0, name.clone());
+                value_slots.insert(slot.0);
+                slot_of.entry(id.0).or_insert(*slot);
+            }
+            Stmt::Decl { slot, name, .. } => {
+                names.insert(slot.0, name.clone());
+            }
+            Stmt::Assign {
+                target: Place::Slot(slot),
+                value: Value::Closure { id, .. },
+                ..
+            } => {
+                value_slots.insert(slot.0);
+                slot_of.entry(id.0).or_insert(*slot);
+            }
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                scan_block_for_closures(then_block, slot_of, value_slots, names);
+                if let Some(else_block) = else_block {
+                    scan_block_for_closures(else_block, slot_of, value_slots, names);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::Block(body) => {
+                scan_block_for_closures(body, slot_of, value_slots, names);
+            }
+            Stmt::For {
+                index_slot,
+                item_slot,
+                body,
+                ..
+            } => {
+                if let Some((slot, name)) = index_slot {
+                    names.insert(slot.0, name.clone());
+                }
+                names.insert(item_slot.0.0, item_slot.1.clone());
+                scan_block_for_closures(body, slot_of, value_slots, names);
+            }
+            Stmt::Partition {
+                part_slot,
+                item_slot,
+                body,
+                ..
+            } => {
+                names.insert(part_slot.0.0, part_slot.1.clone());
+                names.insert(item_slot.0.0, item_slot.1.clone());
+                scan_block_for_closures(body, slot_of, value_slots, names);
+            }
+            Stmt::Switch { arms, .. } => {
+                for arm in arms {
+                    if let crate::ir::Pattern::Bind(slot, name) = &arm.pattern {
+                        names.insert(slot.0, name.clone());
+                    }
+                    if let crate::ir::MatchBody::Block(body) = &arm.body {
+                        scan_block_for_closures(body, slot_of, value_slots, names);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 识别 `xs.iter().chunk(n)` / `xs.chunk(n)` 形态：返回 (源表达式, 块大小表达式)。
+///
+/// 与 `ir_to_c::chunk_source` 同一条判据：chunk 的产物是「列表的列表」，
+/// 而列表表示只有元素宽度不同的两种，承载不了嵌套列表——所以它只能作为
+/// `for` 的迭代源出现，落成「步长循环 + 切片」。
+fn chunk_source(value: &Value) -> Option<(&Value, &Value)> {
+    let Value::Call {
+        callee: Callee::Method(method),
+        recv: Some(inner),
+        args,
+        ..
+    } = value
+    else {
+        return None;
+    };
+    if method != "chunk" {
+        return None;
+    }
+    let size = &args.first()?.value;
+    let source = match &**inner {
+        Value::Call {
+            callee: Callee::Method(inner_method),
+            recv: Some(source),
+            ..
+        } if inner_method == "iter" => &**source,
+        other => other,
+    };
+    Some((source, size))
 }
 
 /// 抽象类型 → LLVM 类型。
@@ -4537,12 +5424,16 @@ mod tests {
     /// 说不清就报错，不许静默降级。
     #[test]
     fn unsupported_construct_is_rejected_loudly() {
-        // 用真正还没支持的构造：闭包（`09-lambdas`，需要函数指针 + 捕获环境）。
-        // 这条测试换过三次反例——先是列表字面量、再是映射字面量、再是 comptime，
-        // 每次都是「那个构造落地那天测试变红」。规则不变：换一个**还没做**的，
-        // **不要**把断言改松，它的价值全在「真的报错」。
+        // 用真正还没支持的构造：**文本列表的 `for` 迭代**。
+        //
+        // 这条测试换过四次反例——先是列表字面量、再是映射字面量、再是 comptime、
+        // 再是闭包（`09-lambdas`），每次都是「那个构造落地那天测试变红」。
+        // 规则不变：换一个**还没做**的，**不要**把断言改松，它的价值全在「真的报错」。
+        //
+        // 文本列表迭代在 C 后端同样没有生成器（`ir_to_c` 的 for 只认 `hi_ilist`），
+        // 所以它是两个原生后端**共同**的缺口，不会因为某一侧落地就悄悄失效。
         let mir = crate::lower::lower_source(
-            "let add = (a: Integer, b: Integer) -> Integer { a + b }\nprint(add(2, 3))",
+            "let xs = [\"a\", \"b\"]\nfor s in xs {\n    print(s)\n}",
         )
         .expect("下降失败");
         let error = compile(&mir).expect_err("应当报错");

@@ -31,11 +31,13 @@ const COVERED: &[&str] = &[
     "06-collections.henosis",
     "07-records.henosis",
     "08-switch.henosis",
+    "09-lambdas.henosis",
     "10-classes.henosis",
     "12-interfaces.henosis",
     "13-tests.henosis",
     "14-maps.henosis",
     "20-log.henosis",
+    "21-iter.henosis",
     "22-property.henosis",
     "23-fill.henosis",
     "24-alias.henosis",
@@ -46,6 +48,9 @@ const COVERED: &[&str] = &[
     "30-overloads.henosis",
     "31-globals-shared.henosis",
     "32-hyphen-and-none.henosis",
+    // 闭包（0035）：09 / 21 里的 lambda 都不捕获环境；33 是「顶层闭包被普通函数
+    // 按名调用」（86aeb43 新增，C 侧靠前置声明解决，这里靠间接调用 + 全局槽）。
+    "33-closure-from-function.henosis",
     // Result 族（0034 §1）：Ok/Err 构造、带载荷的 switch、? 传播，
     // 以及返回 Result 的内建（Regex / Json / Time / Fs / Integer.parse）。
     "11-result.henosis",
@@ -381,3 +386,109 @@ fn ir_to_llvm_runs_match_c_backend_without_optimization() {
         failures.join("\n\n")
     );
 }
+
+// ---- 闭包捕获（0035 D4）的回归守卫 ----
+
+/// 把一段源码走完「下降 → 生成 → clang 链接 → 运行」，返回 stdout。
+///
+/// 与 `compare_with_c_backend` 的区别只有参照物：C 后端对**捕获环境的**闭包直接报错
+/// （`ir_to_c` / `cbackend` 都还没有环境结构），所以这里不能拿 C 产物当参照，
+/// 只能拿解释器（`eval::run`，0035 指定的语义基准）与 ADR 里实测的期望值。
+fn run_ir_source(src: &str, label: &str, directory: &Path) -> Result<String, String> {
+    let clang = clang().expect("clang 已确认可用");
+    let mir = henosis::lower::lower_source(src)
+        .map_err(|error| format!("{label}: 下降到 MIR 失败 {error}"))?;
+    let ir =
+        henosis::ir_to_llvm::compile(&mir).map_err(|error| format!("{label}: 生成失败 {error}"))?;
+    let ll = directory.join(format!("{label}.ll"));
+    let exe = directory.join(format!("{label}{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&ll, &ir).map_err(|error| format!("写不了 .ll：{error}"))?;
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut inputs = vec![ll, manifest.join("src/cbackend_runtime.c")];
+    if needs_native_module(&ir) {
+        inputs.push(manifest.join("src/cbackend_native.c"));
+    }
+    let native = native_lib(&ir, label)?;
+    let extra = native
+        .as_ref()
+        .map(|lib| lib.args.clone())
+        .unwrap_or_default();
+    clang_link(&clang, None, &exe, &inputs, &extra)
+        .map_err(|stderr| format!("{label}: clang 链接失败\n{stderr}"))?;
+    let output = Command::new(&exe)
+        .output()
+        .map_err(|error| format!("跑不了产物：{error}"))?;
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// **循环里构造的闭包，各自读到当轮的值**（0035 D4）。
+///
+/// 这是这一刀里唯一会「测试全绿但实现是错的」的地方：把闭包环境做成
+/// 「指向外层 slot 的指针」而不是「构造点复制的值」，`for i in 0..3 { f = () => i }`
+/// 会让所有闭包读到终值（`2` / `2` 而不是 `0` / `2`），而 p1 / p5 / p11 / p15
+/// 这类**非循环用例全部照常通过**。`09-lambdas` 与 `21-iter` 里的 lambda 都不捕获
+/// 任何东西，也覆盖不到这个组合——所以必须单独钉住。
+///
+/// 两个程序就是 0035 §1.3 的 p3b / p3d，期望值来自那里的解释器实测。
+/// 同时也与解释器现跑一遍比对：硬编码那份防「解释器漂了」，现跑那份防「两边一起漂」。
+#[test]
+fn closures_created_in_a_loop_snapshot_each_iteration() {
+    if clang().is_none() {
+        return;
+    }
+    let directory = scratch_dir("henosis-ir-to-llvm-closure-loop");
+    std::fs::create_dir_all(&directory).expect("建不了临时目录");
+    // p3b：两个闭包在不同迭代里被赋值，循环结束后才调用。
+    let p3b = "var f0 = () => -1\n\
+var f2 = () => -1\n\
+for i in 0..3 {\n\
+    if i == 0 {\n\
+        f0 = () => i\n\
+    }\n\
+    if i == 2 {\n\
+        f2 = () => i\n\
+    }\n\
+}\n\
+print(f0())\n\
+print(f2())\n";
+    // p3d：每轮就地构造 + 调用。
+    let p3d = "for i in 0..3 {\n\
+    let f = () => i\n\
+    print(f())\n\
+}\n";
+    let cases: &[(&str, &str, &str)] = &[
+        ("closure-loop-p3b", p3b, "0\n2\n"),
+        ("closure-loop-p3d", p3d, "0\n1\n2\n"),
+    ];
+    let mut failures = Vec::new();
+    for (label, src, expected) in cases {
+        let reference = match henosis::eval::run(src) {
+            Ok(text) => text,
+            Err(error) => {
+                failures.push(format!("{label}: 解释器跑不动（{}）", error.message));
+                continue;
+            }
+        };
+        if &reference != expected {
+            failures.push(format!(
+                "{label}: 解释器输出与 0035 §1.3 的实测不符（期望 {expected:?}，实际 {reference:?}）"
+            ));
+        }
+        match run_ir_source(src, label, &directory) {
+            Ok(produced) => {
+                if &produced != expected || produced != reference {
+                    failures.push(format!(
+                        "{label}: 循环里的闭包没有按「每轮快照」实现\n  IR 路径: {produced:?}\n  解释器: {reference:?}\n  期望: {expected:?}"
+                    ));
+                }
+            }
+            Err(error) => failures.push(error),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "闭包捕获的循环快照回归失败:\n{}",
+        failures.join("\n\n")
+    );
+}
+
