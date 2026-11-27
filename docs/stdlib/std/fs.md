@@ -29,6 +29,11 @@
 | `remove` | `fs.remove(path: Path) -> Result<None, FsError>` | 只删单文件或空目录 |
 | `removeAll` | `fs.removeAll(path: Path) -> Result<None, FsError>` | 递归删除；不存在视为成功 |
 | `move` | `fs.move(from: Path, to: Path) -> Result<None, FsError>` | 同卷 rename；跨卷复制后删源 |
+| `join` | `fs.join(base: Path, name: Path) -> String` | 拼接路径文本；`name` 是绝对路径时直接取它（同 `Path.join`） |
+| `basename` | `fs.basename(path: Path) -> String` | 最后一段文件名；没有时为空串（同 `Path.name`） |
+| `dirname` | `fs.dirname(path: Path) -> String` | 去掉最后一段的父路径；没有时为空串（同 `Path.parent`） |
+| `extension` | `fs.extension(path: Path) -> String` | 扩展名，不含前导点；没有时为空串（同 `Path.ext`） |
+| `currentDirectory` | `fs.currentDirectory() -> String` | 当前工作目录的绝对路径文本（同 `Process` 的 `cwd`） |
 
 ## 示例
 

@@ -11636,7 +11636,20 @@ mod shared_source_tests {
         // `Json` 有唯一表示（`%hi_json*`），不该落 None。
         assert_eq!(return_text_to_llvm_ty("Json").as_deref(), Some("%hi_json*"));
         // 文档缺口：查不到就连 `None`。
-        assert_eq!(shared_builtin_llvm_type("Log.debug"), None);
+        //
+        // 样本原来用 `Log.debug`——那时它在 `stdlib_types::BACKEND_ONLY` 里。
+        // 补齐 log.md 之后它已经答得出 `i64`（见下一条），于是换成一个
+        // **文档里确实没有**的名字，保住「查不到 → None」这一条。
+        assert_eq!(shared_builtin_llvm_type("Log.noSuchDocumentedMember"), None);
+        // 补齐后必须答得出来，且与实际发射的寄存器类型一致（`emit_log_write_parts` 返 i64）。
+        assert_eq!(shared_builtin_llvm_type("Log.debug").as_deref(), Some("i64"));
+        // 同批补齐的其它项：共享表接管的类型必须与手写表 / 发射器一致。
+        assert_eq!(shared_builtin_llvm_type("DateTime.format").as_deref(), Some("i8*"));
+        assert_eq!(shared_builtin_llvm_type("DateTime.unixMillis").as_deref(), Some("i64"));
+        assert_eq!(shared_builtin_llvm_type("DateTime.inZone").as_deref(), Some("%hi_datetime"));
+        assert_eq!(shared_builtin_llvm_type("Fs.join").as_deref(), Some("i8*"));
+        assert_eq!(shared_builtin_llvm_type("Process.get").as_deref(), Some("%hi_opt_str"));
+        assert_eq!(shared_builtin_llvm_type("Json.stringify").as_deref(), Some("%hi_str_result"));
     }
 }
 

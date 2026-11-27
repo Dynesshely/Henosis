@@ -2942,6 +2942,11 @@ mod shared_method_tests {
             ("hi_datetime", "toIso", "const char*"),
             ("hi_datetime", "add", "hi_datetime"),
             ("hi_datetime", "until", "hi_duration"),
+            // 补齐 time.md 之后新进共享表的三项（原先只有在手写表里）：
+            // 它们必须与手写表给出同一个 C 类型，否则共享表接管反而会改变产物。
+            ("hi_datetime", "format", "const char*"),
+            ("hi_datetime", "unixMillis", "hi_int"),
+            ("hi_datetime", "inZone", "hi_datetime"),
         ];
         for (receiver, method, expected) in cases {
             assert_eq!(
@@ -2967,8 +2972,13 @@ mod shared_method_tests {
         assert_eq!(shared_method_c_type("hi_ilist", "sorted"), None);
         // 可空类型：文档写 `Integer?`，C 里有专门的 opt 聚合。
         assert_eq!(shared_method_c_type("const char*", "indexOf"), None);
-        // 文档里没有的方法（列在 `stdlib_types::BACKEND_ONLY`）。
-        assert_eq!(shared_method_c_type("hi_datetime", "format"), None);
+        // 文档里没有的方法：查不到就答 None，不猜。
+        //
+        // 这条原来用 `hi_datetime` 的 `format` 当样本——那时它是「后端有、文档没有」。
+        // 该成员已补进 time.md（`stdlib_types::BACKEND_ONLY` 因此清空），
+        // 于是样本改成**真的不存在**的名字；`format` 的正向映射在
+        // `documented_methods_map_to_c_types` 里锁着。
+        assert_eq!(shared_method_c_type("hi_datetime", "noSuchDocumentedMethod"), None);
         // 泛型参数 `List<K>`：文档写不出元素类型，分不清稠密/稀疏。
         assert_eq!(shared_method_c_type("hi_map", "keys"), None);
     }
