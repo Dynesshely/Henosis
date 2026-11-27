@@ -699,7 +699,14 @@ impl Generator {
                         .get(&slot.0)
                         .cloned()
                         .unwrap_or_else(|| "hi_int".to_string());
-                    self.line(format!("{ctype} {name} = {code};"));
+                    // 指针声明有两种既存写法（见 emit_closure 里同样的注释）：
+                    //   `hi_cell *i` / `hi_regex *re` —— 类型以 " *" 结尾时贴名字；
+                    //   `const char* s` —— 其余情况留一个空格。
+                    if ctype.ends_with(" *") {
+                        self.line(format!("{ctype}{name} = {code};"));
+                    } else {
+                        self.line(format!("{ctype} {name} = {code};"));
+                    }
                 } else {
                     self.line(format!("({name} = ({code}));"));
                 }
@@ -1239,6 +1246,31 @@ impl Generator {
                     let arg1 = rendered.get(1).cloned().unwrap_or_default();
                     format!("hi_list_fold_fields({value}.len, {value}.items, {arg0}, {arg1})")
                 }
+                // Cell 的方法（0030）。
+                //
+                // `advance(.after)` 的实参是 DotName，在 IR 里是 `Literal::Text("after")`；
+                // 缺省步长 1。旧路径按这两种模式分派，不认识就报错。
+                ("hi_cell *", "advance") => {
+                    let mode = args
+                        .first()
+                        .and_then(|arg| match &arg.value {
+                            Value::Literal(Literal::Text(text)) => Some(text.clone()),
+                            _ => None,
+                        })
+                        .ok_or_else(|| "Cell.advance 需要 .after / .before".to_string())?;
+                    let step = if arg1.is_empty() { "1".to_string() } else { arg1.clone() };
+                    match mode.as_str() {
+                        "after" => format!("hi_cell_after({value}, {step})"),
+                        "before" => format!("hi_cell_before({value}, {step})"),
+                        other => {
+                            return Err(format!("Cell.advance 不认识 .{other}"));
+                        }
+                    }
+                }
+                ("hi_cell *", "jump") => {
+                    let target = if arg0.is_empty() { "0".to_string() } else { arg0.clone() };
+                    format!("hi_cell_jump({value}, {target})")
+                }
                 // 迭代管道：`iter()` 恒等、`map` / `filter` / `take` / `drop` 各落一步。
                 //
                 // 旧路径把管道**每一步都落成一个临时量**（`hi_ilist hi_tN = ...`），
@@ -1466,7 +1498,11 @@ impl Generator {
                     Some(ty) if Self::is_result_type(ty) => {
                         return Err(format!("`{name}` 返回 {ty}，ir_to_c 还没有对应打印器"))
                     }
-                    _ => return Err(format!("无法判断 `{name}` 的返回类型")),
+                    _ => {
+                        return Err(format!(
+                            "无法判断 `{name}` 的返回类型（接收者 C 类型 {inner_ty}）"
+                        ))
+                    }
                 }
             }
             // `print(fib(10))`：按被调函数的返回类型选打印器。
@@ -1723,6 +1759,7 @@ impl Generator {
             | ("hi_duration", "toDays") => Some("hi_float"),
             ("hi_ilist", "sum") => Some("hi_int"),
             ("hi_ilist", "join") => Some("const char*"),
+            ("hi_cell *", "advance") | ("hi_cell *", "jump") => Some("hi_int"),
             _ => None,
         }
     }
@@ -1922,6 +1959,8 @@ impl Generator {
                 format!("((hi_duration)hi_time_unix_millis({arg0}))")
             }
             // ---- Log ----
+            // ---- Cell（0030 的共享单元）----
+            ("Cell", "new") => format!("hi_cell_new({arg0})"),
             // ---- Iter ----
             // `Iter.repeat(v)` 不是真正的值表达式（无限源），只能被 `take` 消费——
             // 那个特例在方法分派里处理，这里给出独立求值时的形态（旧路径同形）。
@@ -2101,6 +2140,7 @@ impl Generator {
             ("Json", "stringify") => Some("hi_str_result"),
             ("Json", "stringify") => Some("hi_str_result"),
             // ---- Log ----
+            ("Cell", "new") => Some("hi_cell *"),
             ("Iter", "repeat") => Some("hi_ilist"),
             ("Log", "setLevel") => Some("void"),
             ("Log", "level") => Some("const char*"),
@@ -2364,7 +2404,17 @@ impl Generator {
                     Place::Slot(slot) => self.slot_types.get(&slot.0).cloned(),
                     _ => None,
                 };
+                // 指针类型的基座要先解引用：`i.value` → `(*i).value`（旧路径同形）。
                 let base = self.emit_place(base)?;
+                let base = if base_ty
+                    .as_deref()
+                    .map(|ty| ty.ends_with('*'))
+                    .unwrap_or(false)
+                {
+                    format!("(*{base})")
+                } else {
+                    base
+                };
                 if name == "length"
                     && base_ty
                         .as_deref()

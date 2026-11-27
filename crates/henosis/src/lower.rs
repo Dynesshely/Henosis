@@ -1544,6 +1544,19 @@ impl<'a> Lowerer<'a> {
                     .text
                     .clone()
                     .ok_or_else(|| self.err(callee_node, "调用缺少函数名"))?;
+                // `Cell(v)` 是**自由函数构造**（0030 的共享单元），不是用户函数、
+                // 也不是类型构造——它没有 `Cell` 这个类型名登记。降成内建。
+                if name == "Cell" {
+                    return Ok(Value::Call {
+                        callee: crate::ir::Callee::Builtin {
+                            owner: "Cell".to_string(),
+                            name: "new".to_string(),
+                        },
+                        recv: None,
+                        args,
+                        origin: self.origin_of(node),
+                    });
+                }
                 // 调用顺序：先看是不是「绑定了闭包的变量」，再看是不是构造器，最后才是函数。
                 // 闭包变量优先：`let add = (a, b) => ...` 之后 `add(2, 3)` 是闭包调用，
                 // 而函数表里根本没有 `add`。
