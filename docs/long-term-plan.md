@@ -204,7 +204,7 @@ MIR 现在是**结构化**的（0033 D2），这条一直为 WASM 留着。
 
 | 层 | 完成判据 | 当前 |
 |---|---|---|
-| L1 | `ir_to_llvm` 32/32；直译函数删除；`three-way.ps1` 32/32 | **30/32** |
+| L1 | `ir_to_llvm` 33/33；直译函数删除；`three-way.ps1` 33/33 | 🟡 **前两条已达成**（33/33），剩「退役旧直译」 |
 | L2 | 闭包捕获 + `comptime` 三路一致；`examples/runnable` 加对应用例 | 两项只有解释器 |
 | L3 | `references` / `rename` / `signatureHelp` 可用 | 缺三项 |
 | L4 | WASM 能让 `01-hello` 跑在浏览器里 | 未开始 |
