@@ -322,6 +322,15 @@ pub enum Pattern {
     Wildcard,
     /// 元组模式：`(a, b) =>`（0004 的 `switch` 元组分支，属 SYN-15 的开放项）。
     Tuple(Vec<Pattern>),
+    /// 带载荷的变体模式：`Ok(v)` / `Err(e)`。
+    ///
+    /// `name` 是变体名（`Ok` / `Err` / union 变体），`payload` 是载荷绑定。
+    /// 单独一个变体而不是复用 `Bind`：前者能区分「匹配 Ok」与「匹配 Err」，
+    /// 后者只表达「绑到一个名字」，生成侧无从判断该比较什么。
+    Variant {
+        name: String,
+        payload: Option<(SymbolId, String)>,
+    },
 }
 
 /// 语句块：语句序列 + 尾表达式。
@@ -407,6 +416,12 @@ pub enum Stmt {
     Block(Block),
     /// `return`。
     Return { value: Option<Value>, origin: Origin },
+    /// `expr?` 的传播：**若这个 Result 是 Err 就返回它**，否则什么也不做。
+    ///
+    /// 不能拆成 `Return`（那是无条件返回），也不能只靠 `If`（IR 的 If 需要布尔条件，
+    /// 而这里判的是 `is_err` 字段）。这个语句是 `?` 的唯一载体，
+    /// 生成侧展开成 `if (t.is_err) return t;`——与旧路径逐字一致。
+    PropagateIfErr { result: Place, origin: Origin },
     /// `break`（分区循环体内是编译期错误，见 0031 D7.2）。
     Break { origin: Origin },
     /// `continue`。
@@ -479,6 +494,11 @@ pub struct Mir {
     pub functions: Vec<Function>,
     pub types: Vec<TypeLayout>,
     pub closures: Vec<Closure>,
+    /// 下降阶段已用到的临时序号（`hi_tN`）。
+    ///
+    /// 生成阶段继续用 `hi_tN` 命名临时量时要从这里往后数——两个独立的计数器
+    /// 都从 1 开始会撞名，而撞名的两个临时量在 C 里会变成同一个变量。
+    pub temp_watermark: u32,
     /// 入口 `main`：有的程序没有（纯模块）。
     pub entry: Option<usize>,
 }

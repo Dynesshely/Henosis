@@ -37,12 +37,15 @@ struct Generator {
     arrays: Vec<(String, Vec<String>)>,
     /// 记录的 C 布局：名字 → [(字段名, C 类型)]。
     record_layouts: Vec<(String, Vec<(String, String)>)>,
-    /// 每个列表值的临时槽序号（`hi_ilist xs = ...` 之后还是表达式上下文）。
-    list_seq: usize,
+    /// 生成阶段的临时序号（`hi_tN`），从 `Mir::temp_watermark` 往后数——
+    /// 与下降阶段共用同一个编号空间，否则两边各自从 1 开始会撞名。
+    temp_seq: u32,
 }
 
 impl Generator {
     fn emit_module(&mut self, mir: &Mir) -> Result<(), String> {
+        // 临时序号从下降阶段的水位往后数。
+        self.temp_seq = mir.temp_watermark;
         for function in &mir.functions {
             self.functions.insert(function.name.clone());
             self.function_returns
@@ -68,7 +71,7 @@ impl Generator {
             }
             self.slot_types.insert(global.slot.0, Self::ctype(global.ty.clone()));
         }
-        // 所有非入口函数：先发原型再发定义（旧路径也是这个顺序，递归调用需要原型）。
+        // 每个非入口函数：原型紧跟定义（旧路径就是这个顺序，不是「先全部原型再全部定义」）。
         for (index, function) in mir.functions.iter().enumerate() {
             if Some(index) == mir.entry {
                 continue;
@@ -76,11 +79,6 @@ impl Generator {
             let ret = Self::ctype(function.ret.clone());
             let params = self.signature_params(function);
             self.lines.push(format!("{ret} {}({params});", function.name));
-        }
-        for (index, function) in mir.functions.iter().enumerate() {
-            if Some(index) == mir.entry {
-                continue;
-            }
             self.emit_function(function, mir)?;
         }
         // 入口：$script → int main(void)。
@@ -233,6 +231,8 @@ impl Generator {
         match ctype {
             "const char*" => "NULL".to_string(),
             "hi_float" => "0.0".to_string(),
+            // 旧路径对 hi_result 用 4 个零初始化（`return (hi_result){ 0, 0, 0, 0 };`）。
+            "hi_result" => "(hi_result){ 0, 0, 0, 0 }".to_string(),
             _ => "0".to_string(),
         }
     }
@@ -257,6 +257,24 @@ impl Generator {
             }
             // 入口里的顶层变量：被函数引用的已经提升成 static，这里只赋值；
             // 没被引用的留在局部（与旧路径同形）。
+            // 显式声明（MIR 的 Decl）：`let v = ...?` 之类。
+            Stmt::Decl { slot, name, init, .. } => {
+                let code = match init {
+                    Some(init) => self.emit_value(init)?,
+                    None => "0".to_string(),
+                };
+                self.names.insert(slot.0, name.clone());
+                // 类型：`?` 的载荷是 hi_result.value 字段，类型要根据外层函数返回类型推断；
+                // 目前先按 hi_int 落地（整型 Result 覆盖 11-result；其它类型下一批）。
+                let ctype = self
+                    .slot_types
+                    .get(&slot.0)
+                    .cloned()
+                    .unwrap_or_else(|| "hi_int".to_string());
+                self.declared.insert(slot.0);
+                self.line(format!("{ctype} {name} = {code};"));
+                Ok(())
+            }
             // MIR 里「首次声明」与「后续赋值」都是 Assign(op: None)，区别只在于
             // 这个槽在本函数里是否已经出现过：首现生成 `T name = v;`，之后是 `(name = v)`。
             // 这与旧路径的产物形状一致（旧路径直接看 AST 的 Decl/ExprStmt 区分）。
@@ -334,8 +352,8 @@ impl Generator {
                     return Err("ir_to_c 目前只支持 `for x in <变量>` 形态".to_string());
                 };
                 let _ = list;
-                self.list_seq += 1;
-                let counter = format!("hi_t{}", self.list_seq);
+                self.temp_seq += 1;
+                let counter = format!("hi_t{}", self.temp_seq);
                 self.line(format!(
                     "for (hi_int {counter} = 0; {counter} < {receiver}.len; {counter}++) {{"
                 ));
@@ -358,6 +376,47 @@ impl Generator {
                 self.line("}");
                 self.indent -= 1;
                 self.line("}");
+                Ok(())
+            }
+            // `expr?` 的传播：旧路径生成 `if (t.is_err) return t;`。
+            Stmt::PropagateIfErr { result, .. } => {
+                let name = self.emit_place(result)?;
+                self.line(format!("if ({name}.is_err) return {name};"));
+                Ok(())
+            }
+            // `switch` 语句：旧路径展开成 if / else if 链（每个分支一个 if）。
+            Stmt::Switch { scrutinee, arms, .. } => {
+                let subject = self.emit_value(scrutinee)?;
+                // 被匹配值先落到一个临时量（多个分支要复用它）。
+                self.temp_seq += 1;
+                let binder = format!("hi_t{}", self.temp_seq);
+                let subject_type = self.value_ctype(scrutinee);
+                self.line(format!("{subject_type} {binder} = {subject};"));
+                for (index, arm) in arms.iter().enumerate() {
+                    let cond = self.match_condition(&binder, &subject_type, &arm.pattern)?;
+                    if index == 0 {
+                        self.line(format!("if ({cond}) {{"));
+                    } else {
+                        self.line(format!("}} else if ({cond}) {{"));
+                    }
+                    self.indent += 1;
+                    if let Some((slot, name)) = Self::payload_of(&arm.pattern) {
+                        self.names.insert(slot.0, name.clone());
+                        let field = self.payload_field(&subject_type, &arm.pattern);
+                        self.slot_types.insert(slot.0, field.clone());
+                        // Ok 的载荷是 `.value`、Err 的是 `.error`。
+                        let field_name = match &arm.pattern {
+                            crate::ir::Pattern::Variant { name, .. } if name == "Err" => "error",
+                            _ => "value",
+                        };
+                        self.line(format!("{field} {name} = {binder}.{field_name};"));
+                    }
+                    self.emit_match_body(&arm.body, mir)?;
+                    self.indent -= 1;
+                }
+                if !arms.is_empty() {
+                    self.line("}");
+                }
                 Ok(())
             }
             Stmt::While { cond, body, .. } => {
@@ -399,8 +458,17 @@ impl Generator {
             Value::Literal(literal) => Ok(Self::literal_code(literal)),
             Value::Binary { op, left, right, .. } => {
                 let symbol = Self::binop_symbol(*op)?;
+                // 字符串的 == / != 要落成 strcmp（C 里指针比较是错的）。旧路径同形。
+                // 注意：要在 shadow 成 C 代码串之前判断类型。
+                let text_compare = matches!(op, BinOp::Eq | BinOp::Ne)
+                    && self.value_is_text(left)
+                    && self.value_is_text(right);
                 let left = self.emit_value(left)?;
                 let right = self.emit_value(right)?;
+                if text_compare {
+                    let compare = if *op == BinOp::Eq { "== 0" } else { "!= 0" };
+                    return Ok(format!("(strcmp({left}, {right}) {compare})"));
+                }
                 Ok(format!("({left} {symbol} {right})"))
             }
             Value::Unary { op, operand, .. } => {
@@ -416,6 +484,33 @@ impl Generator {
             Value::Load(place) => self.emit_place(place),
             // 读字段 `p.x`：与 Load(Place::Field) 等价，语法上 Value::Field 直接承载位置。
             Value::Field(place) => self.emit_place(place),
+            // Sequence：prelude 里的语句先发射，再求 value。
+            //
+            // prelude 里只可能出现 `?` 传播展开出来的两种语句（临时槽声明 + 提前返回检查），
+            // 它们的槽名都在 self.names 里，所以不需要把 mir 传进来。
+            Value::Sequence { prelude, value, .. } => {
+                for stmt in prelude {
+                    match stmt {
+                        Stmt::Decl { slot, name, init, .. } => {
+                            let code = match init {
+                                Some(init) => self.emit_value(init)?,
+                                None => "0".to_string(),
+                            };
+                            self.names.insert(slot.0, name.clone());
+                            self.slot_types.insert(slot.0, "hi_result".to_string());
+                            self.line(format!("hi_result {name} = {code};"));
+                        }
+                        Stmt::PropagateIfErr { result, .. } => {
+                            let name = self.emit_place(result)?;
+                            self.line(format!("if ({name}.is_err) return {name};"));
+                        }
+                        other => {
+                            return Err(format!("Sequence 的 prelude 里出现了意外语句：{other:?}"));
+                        }
+                    }
+                }
+                self.emit_value(value)
+            }
             Value::List { items, .. } => self.emit_list(items),
             // 插值：旧路径把它展开成一串 `hi_print_*(...); hi_nl();`，
             // 这里同样展开——它不是一个 C 表达式，而是一串语句。
@@ -425,6 +520,22 @@ impl Generator {
     }
 
     fn emit_call(&mut self, callee: &Callee, args: &[crate::ir::Arg]) -> Result<String, String> {
+        // `Ok(v)` / `Err(e)`：落成 hi_result 聚合（旧路径同形）。
+        if let Callee::Function { name, .. } = callee {
+            if name == "Ok" || name == "Err" {
+                let payload = match args.first() {
+                    Some(arg) => self.emit_value(&arg.value)?,
+                    None => return Err(format!("`{name}` 缺少载荷")),
+                };
+                let is_err = if name == "Err" { 1 } else { 0 };
+                // 旧路径只给 3 个字段（第 4 个 obj 靠 C 余项零初始化）。
+                return Ok(if is_err == 1 {
+                    format!("(hi_result){{ 1, 0, {payload} }}")
+                } else {
+                    format!("(hi_result){{ 0, {payload}, 0 }}")
+                });
+            }
+        }
         // 构造器：`Point(x: 3, y: 4)` → `(Point){ .x = 3, .y = 4 }`（旧路径同形）。
         if let Callee::Construct(name) = callee {
             let layout = self
@@ -494,6 +605,7 @@ impl Generator {
                 Some("hi_int") => "hi_print_int",
                 Some("hi_float") => "hi_print_float",
                 Some("const char*") => "hi_print_str",
+                Some("hi_result") => "hi_print_result",
                 _ => return Err(format!("ir_to_c 无法判断 `{name}` 的返回类型")),
             },
             // 二元/一元运算：按操作数类型推断——只要有一边是 hi_float 就用浮点打印。
@@ -508,6 +620,99 @@ impl Generator {
             _ => return Err("ir_to_c 尚未支持打印该表达式".to_string()),
         };
         Ok(format!("{printed}({arg_code}); hi_nl();"))
+    }
+
+    /// 一个值的 C 类型（用于 switch 的临时量与字段选择）。
+    fn value_ctype(&self, value: &Value) -> String {
+        match value {
+            Value::Literal(Literal::Int(_)) => "hi_int".to_string(),
+            Value::Literal(Literal::Text(_)) => "const char*".to_string(),
+            Value::Literal(Literal::Float(_)) => "hi_float".to_string(),
+            Value::Literal(Literal::Bool(_)) => "int".to_string(),
+            Value::Load(Place::Slot(slot)) => self
+                .slot_types
+                .get(&slot.0)
+                .cloned()
+                .unwrap_or_else(|| "hi_int".to_string()),
+            Value::Call {
+                callee: Callee::Function { name, .. },
+                ..
+            } => self
+                .function_returns
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| "hi_int".to_string()),
+            _ => "hi_int".to_string(),
+        }
+    }
+
+    /// 分支条件。目前支持三种模式：
+    ///
+    /// - `Variant { name }` 在 hi_result 上 → `!t.is_err` / `t.is_err`；
+    /// - `Constant` 在 hi_int 上 → `t == 常量`；
+    /// - `Wildcard` → `1`。
+    fn match_condition(
+        &mut self,
+        binder: &str,
+        subject_type: &str,
+        pattern: &crate::ir::Pattern,
+    ) -> Result<String, String> {
+        match pattern {
+            crate::ir::Pattern::Variant { name, .. } if subject_type == "hi_result" => {
+                match name.as_str() {
+                    "Ok" => Ok(format!("!{binder}.is_err")),
+                    "Err" => Ok(format!("{binder}.is_err")),
+                    other => Err(format!("Result 上没有变体 `{other}`")),
+                }
+            }
+            crate::ir::Pattern::Constant(text) => {
+                Ok(format!("{binder} == {text}"))
+            }
+            crate::ir::Pattern::Wildcard => Ok("1".to_string()),
+            other => Err(format!("ir_to_c 尚未支持该分支模式：{other:?}")),
+        }
+    }
+
+    /// 分支的载荷绑定（`Ok(v)` / `Err(e)`）。
+    fn payload_of(pattern: &crate::ir::Pattern) -> Option<(crate::ir::SymbolId, String)> {
+        match pattern {
+            crate::ir::Pattern::Variant { payload, .. } => payload.clone(),
+            _ => None,
+        }
+    }
+
+    /// 载荷在 C 里的字段类型。
+    fn payload_field(&self, subject_type: &str, pattern: &crate::ir::Pattern) -> String {
+        match pattern {
+            crate::ir::Pattern::Variant { name, .. } if subject_type == "hi_result" => {
+                if name == "Err" { "const char*".to_string() } else { "hi_int".to_string() }
+            }
+            _ => "hi_int".to_string(),
+        }
+    }
+
+    /// 分支体：块或单个值（值形态在语句位被丢弃）。
+    fn emit_match_body(&mut self, body: &crate::ir::MatchBody, mir: &Mir) -> Result<(), String> {
+        match body {
+            crate::ir::MatchBody::Block(block) => self.emit_block(block, mir),
+            crate::ir::MatchBody::Value(value) => {
+                let code = self.emit_value(value)?;
+                self.line(format!("{code};"));
+                Ok(())
+            }
+        }
+    }
+    /// 一个值是否是文本（决定 `==` 要不要落成 strcmp）。
+    fn value_is_text(&self, value: &Value) -> bool {
+        match value {
+            Value::Literal(Literal::Text(_)) | Value::Interpolate { .. } => true,
+            Value::Load(Place::Slot(slot)) => self
+                .slot_types
+                .get(&slot.0)
+                .map(|t| t == "const char*")
+                .unwrap_or(false),
+            _ => false,
+        }
     }
 
     /// 一个值是否是浮点（用于选择打印器）。
@@ -642,6 +847,8 @@ impl Generator {
             Ty::Num => "hi_float".to_string(),
             Ty::Text => "const char*".to_string(),
             Ty::Bool => "int".to_string(),
+            // Result 落成运行时已有的 hi_result 聚合类型（cbackend_runtime.c 里定义）。
+            Ty::Result(..) => "hi_result".to_string(),
             _ => "hi_int".to_string(),
         }
     }

@@ -58,6 +58,8 @@ pub struct Lowerer<'a> {
     capture_depths: Vec<usize>,
     /// comptime 块的序号：每个块一个稳定 id，供后端生成静态缓存槽。
     comptime_seq: u32,
+    /// 临时量序号（`hi_tN`）：与旧路径的 temp 空间同名同形。
+    temp_seq: u32,
     /// 当前是否在 `$script` 之外的函数体里下降。
     in_function: usize,
     /// 这些槽在函数体里被访问过 → 需要提升成 static 全局。
@@ -85,6 +87,7 @@ impl<'a> Lowerer<'a> {
             capture_depths: Vec::new(),
             macro_defs: HashMap::new(),
             comptime_seq: 0,
+            temp_seq: 0,
             in_function: 0,
             globals_used_in_functions: HashSet::new(),
             global_slots: HashSet::new(),
@@ -195,6 +198,8 @@ impl<'a> Lowerer<'a> {
             });
         }
         mir.closures = std::mem::take(&mut self.closures);
+        // 把临时序号的水位交给生成阶段，避免两套计数器撞名。
+        mir.temp_watermark = self.temp_seq;
         Ok(mir)
     }
 
@@ -942,24 +947,35 @@ impl<'a> Lowerer<'a> {
                         child.text.clone().unwrap_or_default(),
                     )),
                     NodeKind::Wildcard => Ok(crate::ir::Pattern::Wildcard),
-                    // `Ok(re)` / `Err(e)`：变体 + 载荷绑定。
-                    // Call 的 text 是整段 `Ok(re)`，绑定名在它的 Param 子里。
+                    // `Ok(v)` / `Err(e)`：变体 + 载荷绑定。
+                    // Call 的 text 是整段 `Ok(v)`，变体名在它的 callee（Name）上。
                     NodeKind::Call => {
+                        let variant = child
+                            .children
+                            .first()
+                            .and_then(|callee| callee.text.clone())
+                            .ok_or_else(|| self.err(child, "变体模式缺少变体名"))?;
                         let param = child
                             .children
                             .iter()
-                            .find(|c| c.kind == NodeKind::Param)
-                            .ok_or_else(|| self.err(child, "变体模式缺少载荷"))?;
-                        let inner = param
-                            .children
-                            .first()
-                            .ok_or_else(|| self.err(param, "变体载荷缺少绑定名"))?;
-                        let name = inner
-                            .text
-                            .clone()
-                            .ok_or_else(|| self.err(inner, "变体载荷缺少绑定名"))?;
-                        let slot = self.declare(&name);
-                        Ok(crate::ir::Pattern::Bind(slot, name))
+                            .find(|c| c.kind == NodeKind::Param);
+                        let payload = match param {
+                            Some(param) => {
+                                let inner = param.children.first().ok_or_else(|| {
+                                    self.err(param, "变体载荷缺少绑定名")
+                                })?;
+                                let name = inner.text.clone().ok_or_else(|| {
+                                    self.err(inner, "变体载荷缺少绑定名")
+                                })?;
+                                let slot = self.declare(&name);
+                                Some((slot, name))
+                            }
+                            None => None,
+                        };
+                        Ok(crate::ir::Pattern::Variant {
+                            name: variant,
+                            payload,
+                        })
                     }
                     _ => {
                         let name = child.text.clone().unwrap_or_default();
@@ -1192,7 +1208,16 @@ impl<'a> Lowerer<'a> {
             NodeKind::SwitchExpr => self.lower_switch_expr(node),
             // `swap(a, b) by ref`：Postfix 的 text 是 "by ref"，children[0] 是那个 Call。
             // 它把**整次调用的所有实参**标成 Ref（0004 的 by ref 是调用级修饰）。
-            NodeKind::Postfix => self.lower_call_by_ref(node),
+            NodeKind::Postfix => {
+                match node.text.as_deref() {
+                    Some("?") => self.lower_try(node),
+                    Some("by ref") => self.lower_call_by_ref(node),
+                    other => Err(self.err(
+                        node,
+                        format!("未知的后缀修饰：{}", other.unwrap_or("")),
+                    )),
+                }
+            }
             // `.upper` 这类选项集成员：在 IR 里是常量文本（由 Callee::Builtin 承载 owner）。
             NodeKind::DotName => Ok(Value::Literal(Literal::Text(
                 node.text.clone().unwrap_or_default(),
@@ -1304,6 +1329,56 @@ impl<'a> Lowerer<'a> {
                 format!("此调用形态尚未下降到 MIR：{}", callee_node.kind.as_str()),
             )),
         }
+    }
+
+    /// `expr?`：Result 传播。
+    ///
+    /// 展开成「求值 → 是 Err 就提前 return 它 → 否则取出 Ok 载荷」，形状与旧路径一致：
+    ///
+    /// ```c
+    /// hi_result hi_tN = g();
+    /// if (hi_tN.is_err) return hi_tN;
+    /// hi_int v = hi_tN.value;
+    /// ```
+    ///
+    /// MIR 里用 Sequence 承载：prelude 是前两条，value 是「取载荷」。
+    fn lower_try(&mut self, node: &Node) -> R<Value> {
+        let inner = node
+            .children
+            .first()
+            .ok_or_else(|| self.err(node, "? 缺少被传播的表达式"))?;
+        let result_value = self.lower_value(inner)?;
+        // 临时槽承载中间结果：既要检查 is_err，又要取值。
+        //
+        // 名字用 `hi_t` 前缀：与旧路径的 temp 空间一致，c-diff 的临时符号规范化也认得它
+        // （用 `$try` 这种名字 C 里非法，而且规范化认不出会导致误报差异）。
+        self.temp_seq += 1;
+        let temp_name = format!("hi_t{}", self.temp_seq);
+        let slot = self.declare(&temp_name);
+        let prelude = vec![
+            Stmt::Decl {
+                slot,
+                name: temp_name,
+                ty: Ty::Named("Result".to_string()),
+                mutable: false,
+                init: Some(result_value),
+                origin: self.origin_of(inner),
+            },
+            // `if (t.is_err) return t;` —— 专门的语句，不是无条件 Return。
+            Stmt::PropagateIfErr {
+                result: Place::Slot(slot),
+                origin: self.origin_of(node),
+            },
+        ];
+        Ok(Value::Sequence {
+            prelude,
+            // `t.value`：取 Ok 的载荷（旧路径同形）。
+            value: Box::new(Value::Field(Place::Field(
+                Box::new(Place::Slot(slot)),
+                "value".to_string(),
+            ))),
+            origin: self.origin_of(node),
+        })
     }
 
     /// `call(...) by ref`：整次调用的实参都是 Ref。
