@@ -17,9 +17,12 @@ use std::process::Command;
 
 /// 已覆盖的 `examples/runnable` 用例。
 ///
+/// **`COVERED` 只证明「生成且被 clang 接受」**，不证明「运行结果正确」。
+/// 后者由 `ir_to_llvm_runs_match_c_backend` 守（需要真的跑二进制）。
+///
 /// 每补一个构造就往这里加名字；配合下面那条「未覆盖的必须报错」，
 /// 这份清单既是进度表，也是「不许偷偷降级」的约束。
-const COVERED: &[&str] = &["01-hello.henosis"];
+const COVERED: &[&str] = &["01-hello.henosis", "02-fib.henosis", "30-overloads.henosis"];
 
 fn runnable_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/runnable")
@@ -127,5 +130,84 @@ fn uncovered_programs_are_rejected_loudly() {
         "{} 个用例生成了 IR 却没登记（补进 COVERED，或让它报错）:\n{}",
         silent.len(),
         silent.join("\n")
+    );
+}
+/// **运行输出必须与 C 后端一致。**
+///
+/// `covered_programs_generate_llvm_clang_accepts` 只证明「IR 能被编译」，
+/// 不证明「程序算得对」。这条补上：生成 → clang 链接 → 跑 → 与 C 路径比输出。
+///
+/// 为什么必须有一条这样的测试：`ir_to_llvm` 第一版把块尾表达式漏成「求值后丢弃」，
+/// `fib` 输出 `0` 而不是 `55`——**IR 完全合法、clang 一声不响**。
+/// 只有真的跑起来比对才能发现。
+///
+/// clang 不可用时跳过。
+#[test]
+fn ir_to_llvm_runs_match_c_backend() {
+    let Some(clang) = clang() else {
+        return;
+    };
+    let directory = std::env::temp_dir().join("henosis-ir-to-llvm-run");
+    std::fs::create_dir_all(&directory).expect("建不了临时目录");
+    let mut failures = Vec::new();
+    for name in COVERED {
+        let path = runnable_dir().join(name);
+        let src = std::fs::read_to_string(&path).expect("读不到用例");
+        let Ok(mir) = henosis::lower::lower_source(&src) else {
+            continue;
+        };
+        let Ok(ir) = henosis::ir_to_llvm::compile(&mir) else {
+            continue;
+        };
+        let ll = directory.join("probe.ll");
+        let exe = directory.join("probe.exe");
+        std::fs::write(&ll, &ir).expect("写不了 .ll");
+        // 链接运行时：与 CLI 走同一份 `cbackend_runtime.c`。
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cbackend_runtime.c");
+        let built = Command::new(&clang)
+            .arg(&ll)
+            .arg(&runtime)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("跑不了 clang");
+        if !built.status.success() {
+            failures.push(format!(
+                "{name}: clang 链接失败\n{}",
+                String::from_utf8_lossy(&built.stderr)
+            ));
+            continue;
+        }
+        let output = Command::new(&exe).output().expect("跑不了产物");
+        let produced = String::from_utf8_lossy(&output.stdout).to_string();
+        // C 路径拿来做参照：走 `cbackend` 生成 C，再用同一个 clang 编译。
+        let Ok(c_source) = henosis::cbackend::compile(&src) else {
+            continue;
+        };
+        let c_path = directory.join("probe.c");
+        let c_exe = directory.join("probe-c.exe");
+        std::fs::write(&c_path, &c_source).expect("写不了 .c");
+        let c_built = Command::new(&clang)
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&c_exe)
+            .output()
+            .expect("跑不了 clang");
+        if !c_built.status.success() {
+            continue;
+        }
+        let reference = Command::new(&c_exe).output().expect("跑不了 C 产物");
+        let expected = String::from_utf8_lossy(&reference.stdout).to_string();
+        if produced != expected {
+            failures.push(format!(
+                "{name}: 输出不一致\n  IR 路径: {produced:?}\n  C  路径: {expected:?}"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} 个用例运行结果不一致:\n{}",
+        failures.len(),
+        failures.join("\n\n")
     );
 }

@@ -45,6 +45,20 @@ struct Generator<'a> {
     temp_seq: u32,
     /// 槽 → LLVM 局部名（`%sN`）。
     slot_names: std::collections::HashMap<u32, String>,
+    /// 已经 `alloca` 过的槽。
+    declared: std::collections::HashSet<u32>,
+    /// 基本块标签的序号（`then1` / `endif1` …）。
+    block_seq: u32,
+    /// 当前函数的形参表（形参的 `Ty` 只有这里有）。
+    params: Vec<(crate::ir::SymbolId, String, Ty)>,
+
+    /// 当前函数的返回类型（块尾表达式要按它 `ret`）。
+    ///
+    /// `None` 表示**这不是一个值返回函数**——入口 `$script` 就是这种：
+    /// 它的块尾表达式求值后丢弃，函数恒定 `ret i32 0`。
+    /// 第一版把入口也设成 `Some("i32")`，于是块尾的 `i64` 表达式被 `ret i32`，
+    /// clang 报 `value doesn't match function result type 'i32'`。
+    current_return: Option<String>,
     indent: usize,
 }
 
@@ -59,6 +73,10 @@ impl<'a> Generator<'a> {
             strings: Vec::new(),
             temp_seq: 0,
             slot_names: std::collections::HashMap::new(),
+            declared: std::collections::HashSet::new(),
+            block_seq: 0,
+            params: Vec::new(),
+            current_return: None,
             indent: 1,
         }
     }
@@ -78,10 +96,28 @@ impl<'a> Generator<'a> {
             .mir
             .entry
             .ok_or_else(|| "ir_to_llvm 暂无入口函数（纯模块）".to_string())?;
-        let function = &self.mir.functions[entry];
+        // 先发全部非入口函数，再发入口（与 llvm.rs 的 `main` 在最后一致）。
+        for (index, function) in self.mir.functions.iter().enumerate() {
+            if index == entry {
+                continue;
+            }
+            self.emit_function(function)?;
+        }
         // 入口函数：`$script` → `i32 @main()`（与 llvm.rs 同一约定）。
+        let function = &self.mir.functions[entry];
         self.definitions.push("define i32 @main() {".to_string());
         self.definitions.push("entry:".to_string());
+        self.declared.clear();
+        // `$script` 不是值返回函数：块尾表达式求值后丢弃，恒定 `ret i32 0`。
+        self.params = function.params.clone();
+        self.current_return = None;
+        // `hi_init()`：Windows 上把 stdout / stderr 切到二进制模式。
+        //
+        // 不调的话 `\n` 会被写成 `\r\n`，与解释器和 C 后端的输出不一致。
+        // 旧路径（`llvm.rs`）一直调它，我第一版漏了——**IR 合法、程序算得对、
+        // 只是换行多一个字节**，那种差异只有逐字节比对才看得见。
+        self.declare("declare void @hi_init()");
+        self.line("call void @hi_init()".to_string());
         self.emit_block(&function.body)?;
         self.body.push("  ret i32 0".to_string());
         // 函数体在 `body` 里，收尾时插到 `entry:` 之后。
@@ -91,12 +127,106 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
+    /// 发一个用户函数：签名 + 函数体。
+    ///
+    /// 形参与返回值的类型经 `ir_type_of` 从 MIR 的 `Ty` 映射——**函数签名与槽类型
+    /// 走同一条映射**，不另写一份。
+    fn emit_function(&mut self, function: &crate::ir::Function) -> Result<(), String> {
+        if !function.by_ref_params.is_empty() {
+            return Err(format!(
+                "ir_to_llvm 尚未支持引用形参（{} 的 {} 个）",
+                function.name,
+                function.by_ref_params.len()
+            ));
+        }
+        let returns = ir_type_of(&function.ret);
+        let parameters: Vec<String> = function
+            .params
+            .iter()
+            .map(|(_, name, ty)| format!("{} %{name}", ir_type_of(ty)))
+            .collect();
+        let signature = parameters.join(", ");
+        self.definitions.push(format!(
+            "define {returns} @{}({signature}) {{",
+            function.name
+        ));
+        self.definitions.push("entry:".to_string());
+        self.declared.clear();
+        self.params = function.params.clone();
+        self.current_return = Some(returns.clone());
+        // 形参先落进槽：MIR 里形参是槽，LLVM 里形参是 SSA 值，要 alloca 一次。
+        for (slot, name, ty) in &function.params {
+            let llvm_ty = ir_type_of(ty);
+            let slot_name = self.slot_name(*slot);
+            self.line(format!("{slot_name} = alloca {llvm_ty}"));
+            self.line(format!("store {llvm_ty} %{name}, {llvm_ty}* {slot_name}"));
+        }
+        self.emit_block(&function.body)?;
+        // 兜底返回：函数体没有明确 return 时补一个零值（与 C 后端同一判据）。
+        if function.body.tail.is_none() {
+            let zero = self.zero_of(&returns);
+            if returns == "void" {
+                self.body.push("  ret void".to_string());
+            } else {
+                self.body.push(format!("  ret {returns} {zero}"));
+            }
+        }
+        let body = std::mem::take(&mut self.body);
+        self.definitions.extend(body);
+        self.definitions.push("}".to_string());
+        Ok(())
+    }
+
+    /// 类型的零值（兜底返回用）。
+    fn zero_of(&self, ty: &str) -> String {
+        match ty {
+            "i8*" => "null".to_string(),
+            "double" => "0.0".to_string(),
+            _ => "0".to_string(),
+        }
+    }
+
     fn emit_block(&mut self, block: &Block) -> Result<(), String> {
-        for statement in &block.stmts {
+        // 块尾表达式是**块的值**。在函数体里它要落成 `return`，在 if 分支里同样
+        // （`fn f() { if c { a } else { b } }` 的两支各自返回）。
+        //
+        // 这与 `ir_to_c::emit_body_with_returns` 是同一条判据：末条是 `Expr` 且
+        // 没有显式 tail，那它就是返回值。第一版漏了这条，`fib` 输出 0（分支算了
+        // 却不返回，落到兜底零值上）。
+        // 只有在**值返回函数**里，块尾表达式才是返回值；入口 `$script` 的求值后丢弃。
+        let last_is_value = self.current_return.is_some()
+            && matches!(block.stmts.last(), Some(Stmt::Expr(_)))
+            && block.tail.is_none();
+        for (index, statement) in block.stmts.iter().enumerate() {
+            let is_last = index + 1 == block.stmts.len();
+            if is_last && last_is_value {
+                if let Stmt::Expr(value) = statement {
+                    let (code, ty) = self.emit_value(value)?;
+                    let target = self
+                        .current_return
+                        .clone()
+                        .unwrap_or_else(|| ty.clone());
+                    let code = self.promote(code, &ty, &target)?;
+                    if target == "void" {
+                        self.line("ret void".to_string());
+                    } else {
+                        self.line(format!("ret {target} {code}"));
+                    }
+                    continue;
+                }
+            }
             self.emit_stmt(statement)?;
         }
         if let Some(tail) = &block.tail {
-            self.emit_value(tail)?;
+            let (code, ty) = self.emit_value(tail)?;
+            if let Some(target) = self.current_return.clone() {
+                let code = self.promote(code, &ty, &target)?;
+                if target == "void" {
+                    self.line("ret void".to_string());
+                } else {
+                    self.line(format!("ret {target} {code}"));
+                }
+            }
         }
         Ok(())
     }
@@ -108,9 +238,90 @@ impl<'a> Generator<'a> {
                 self.emit_value(value)?;
                 Ok(())
             }
+            // 顶层 `let` 降成 `Assign(op: None)`（不是 `Decl`）——首现即声明。
+            // 判据是 `declared` 集合，与 `ir_to_c` 同一套。
+            Stmt::Assign {
+                target: Place::Slot(slot),
+                op: None,
+                value,
+                ..
+            } if !self.declared.contains(&slot.0) => {
+                self.declared.insert(slot.0);
+                let name = self.slot_name(*slot);
+                let ty = self.slot_ir_type(*slot)?;
+                let (code, value_ty) = self.emit_value(value)?;
+                // 值的类型可能与槽的声明类型不同（`let x: Number = 1`）：
+                // 显式转换一次，LLVM 不做隐式提升。
+                let code = self.promote(code, &value_ty, &ty)?;
+                self.line(format!("{name} = alloca {ty}"));
+                self.line(format!("store {ty} {code}, {ty}* {name}"));
+                Ok(())
+            }
+            // `if` / `else`：转成基本块 + `br`。
+            //
+            // MIR 的分支是**块**（可以有语句），不是表达式——所以这里要开新块、
+            // 把两支各自发进去，最后汇合。
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                let (condition, condition_ty) = self.emit_value(cond)?;
+                // 条件统一成 `i1`（LLVM 的 `br` 只要 i1）。
+                let flag = if condition_ty == "i32" {
+                    let temp = self.temp();
+                    self.line(format!("{temp} = icmp ne i32 {condition}, 0"));
+                    temp
+                } else {
+                    return Err(format!("if 的条件类型不支持：{condition_ty}"));
+                };
+                self.block_seq += 1;
+                let then_label = format!("then{}", self.block_seq);
+                self.block_seq += 1;
+                let else_label = format!("else{}", self.block_seq);
+                self.block_seq += 1;
+                let end_label = format!("endif{}", self.block_seq);
+                match else_block {
+                    Some(_) => {
+                        self.line(format!(
+                            "br i1 {flag}, label %{then_label}, label %{else_label}"
+                        ));
+                    }
+                    None => {
+                        self.line(format!(
+                            "br i1 {flag}, label %{then_label}, label %{end_label}"
+                        ));
+                    }
+                }
+                self.line(format!("{then_label}:"));
+                self.emit_block(then_block)?;
+                self.line(format!("br label %{end_label}"));
+                if let Some(else_block) = else_block {
+                    self.line(format!("{else_label}:"));
+                    self.emit_block(else_block)?;
+                    self.line(format!("br label %{end_label}"));
+                }
+                self.line(format!("{end_label}:"));
+                Ok(())
+            }
+            // 后续赋值。
+            Stmt::Assign {
+                target: Place::Slot(slot),
+                op: None,
+                value,
+                ..
+            } => {
+                let name = self.slot_name(*slot);
+                let ty = self.slot_ir_type(*slot)?;
+                let (code, value_ty) = self.emit_value(value)?;
+                let code = self.promote(code, &value_ty, &ty)?;
+                self.line(format!("store {ty} {code}, {ty}* {name}"));
+                Ok(())
+            }
             Stmt::Decl { slot, init, .. } => {
                 let name = self.slot_name(*slot);
-                let ty = self.slot_ir_type(*slot);
+                let ty = self.slot_ir_type(*slot)?;
                 match init {
                     Some(value) => {
                         let (code, _) = self.emit_value(value)?;
@@ -153,8 +364,137 @@ impl<'a> Generator<'a> {
                 Ok((temp, "i8*".to_string()))
             }
             Value::Call { callee, args, .. } => self.emit_call(callee, args),
+            // 槽读取：`Ty` 来自 MIR（下降阶段已登记），这里只做类型映射。
+            Value::Load(Place::Slot(slot)) => {
+                let ty = self.slot_ir_type(*slot)?;
+                let name = self.slot_name(*slot);
+                let temp = self.temp();
+                self.line(format!("{temp} = load {ty}, {ty}* {name}"));
+                Ok((temp, ty))
+            }
+            Value::Binary {
+                op, left, right, ..
+            } => self.emit_binary(*op, left, right),
             other => Err(format!("ir_to_llvm 尚未支持的值：{other:?}")),
         }
+    }
+
+    /// 二元运算。
+    ///
+    /// 整数与浮点用**不同的指令**（`add` vs `fadd`、`icmp` vs `fcmp`），
+    /// 类型从操作数推——这是 LLVM 与 C 最大的差别之一：C 靠隐式转换，
+    /// LLVM 必须显式指定。
+    fn emit_binary(
+        &mut self,
+        op: crate::ir::BinOp,
+        left: &Value,
+        right: &Value,
+    ) -> Result<(String, String), String> {
+        use crate::ir::BinOp;
+        let (left_code, left_ty) = self.emit_value(left)?;
+        let (right_code, right_ty) = self.emit_value(right)?;
+        let temp = self.temp();
+        // 任一边是浮点就按浮点算（与 C 的隐式提升一致）。
+        let is_float = left_ty == "double" || right_ty == "double";
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                let symbol = match op {
+                    BinOp::Add => "add",
+                    BinOp::Sub => "sub",
+                    BinOp::Mul => "mul",
+                    BinOp::Div => "div",
+                    // LLVM 没有 `mod` 指令：整数用 `srem`，浮点用 `frem`。
+                    BinOp::Mod => "srem",
+                    _ => unreachable!(),
+                };
+                let instruction = if is_float {
+                    // 浮点指令名是 `f` + 符号（`fadd` / `fdiv`），但取余是 `frem`。
+                    match op {
+                        BinOp::Mod => "frem".to_string(),
+                        _ => format!("f{symbol}"),
+                    }
+                } else {
+                    symbol.to_string()
+                };
+                let ty = if is_float { "double" } else { "i64" };
+                // 一边是整数一边是浮点时，整数侧要先转换（LLVM 不做隐式提升）。
+                let left_code = self.promote(left_code, &left_ty, ty)?;
+                let right_code = self.promote(right_code, &right_ty, ty)?;
+                self.line(format!(
+                    "{temp} = {instruction} {ty} {left_code}, {right_code}"
+                ));
+                Ok((temp, ty.to_string()))
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let predicate = match op {
+                    BinOp::Eq => "eq",
+                    BinOp::Ne => "ne",
+                    BinOp::Lt => "slt",
+                    BinOp::Le => "sle",
+                    BinOp::Gt => "sgt",
+                    BinOp::Ge => "sge",
+                    _ => unreachable!(),
+                };
+                if is_float {
+                    // 浮点比较用无序谓词（`ult` 等）还是有序（`olt`）？
+                    // 与 C 一致：NaN 参与比较一律为假，所以用**有序**谓词。
+                    let float_predicate = match op {
+                        BinOp::Eq => "oeq",
+                        BinOp::Ne => "une",
+                        BinOp::Lt => "olt",
+                        BinOp::Le => "ole",
+                        BinOp::Gt => "ogt",
+                        BinOp::Ge => "oge",
+                        _ => unreachable!(),
+                    };
+                    let left_code = self.promote(left_code, &left_ty, "double")?;
+                    let right_code = self.promote(right_code, &right_ty, "double")?;
+                    self.line(format!(
+                        "{temp} = fcmp {float_predicate} double {left_code}, {right_code}"
+                    ));
+                } else {
+                    self.line(format!(
+                        "{temp} = icmp {predicate} i64 {left_code}, {right_code}"
+                    ));
+                }
+                // LLVM 的比较结果是 `i1`；语言层是 Boolean，用 zext 提升到 i32。
+                let widened = self.temp();
+                self.line(format!("{widened} = zext i1 {temp} to i32"));
+                Ok((widened, "i32".to_string()))
+            }
+            other => Err(format!("ir_to_llvm 尚未支持该二元运算：{other:?}")),
+        }
+    }
+
+    /// 把值从 `from` 类型转换到 `to` 类型（只处理 int ↔ double）。
+    ///
+    /// LLVM 不做隐式类型提升——C 里 `1 + 1.5` 自动变 `2.5`，LLVM 里必须显式
+    /// `sitofp`。**这是两个后端最容易出分歧的地方**，所以单独一个函数收口。
+    fn promote(&mut self, code: String, from: &str, to: &str) -> Result<String, String> {
+        if from == to {
+            return Ok(code);
+        }
+        let temp = self.temp();
+        match (from, to) {
+            ("i64", "double") => self.line(format!("{temp} = sitofp i64 {code} to double")),
+            ("double", "i64") => self.line(format!("{temp} = fptosi double {code} to i64")),
+            ("i32", "i64") => self.line(format!("{temp} = zext i32 {code} to i64")),
+            ("i32", "double") => {
+                let widened = self.temp();
+                self.line(format!("{widened} = zext i32 {code} to i64"));
+                self.line(format!("{temp} = sitofp i64 {widened} to double"));
+            }
+            _ => {
+                // **不静默降级。**
+                //
+                // 第一版这里返回原值并在 IR 里留一行注释，结果 `30-overloads` 生成了
+                // `ret i8* %t3`（%t3 实际是 i64）——clang 报 `value doesn't match
+                // function result type`。若不是守卫那条 clang 校验，这颗雷会一直埋着：
+                // 类型对不上的 IR 有时仍能编译，运行结果错才是最难查的。
+                return Err(format!("ir_to_llvm 不支持的类型转换：{from} -> {to}"));
+            }
+        }
+        Ok(temp)
     }
 
     fn emit_call(
@@ -172,17 +512,63 @@ impl<'a> Generator<'a> {
                     return Err("print 需要至少一个实参".to_string());
                 };
                 let (code, ty) = self.emit_value(&argument.value)?;
-                // 字符串实参要先落成 `i8*`，已经是了就直接用。
-                if ty != "i8*" {
-                    return Err(format!("print 只支持文本实参（当前 {ty}）"));
+                // 按实参类型选打印函数（`hi_print_str` / `hi_print_int` /
+                // `hi_print_float`），与 C 后端的打印器家族对应。
+                match ty.as_str() {
+                    "i8*" => {
+                        self.declare("declare void @hi_print_str(i8*)");
+                        self.line(format!("call void @hi_print_str(i8* {code})"));
+                    }
+                    "i64" => {
+                        self.declare("declare void @hi_print_int(i64)");
+                        self.line(format!("call void @hi_print_int(i64 {code})"));
+                    }
+                    "double" => {
+                        self.declare("declare void @hi_print_float(double)");
+                        self.line(format!("call void @hi_print_float(double {code})"));
+                    }
+                    "i32" => {
+                        // 布尔：语言层是 `Boolean`，C 后端也走 `hi_print_int`。
+                        let widened = self.promote(code, "i32", "i64")?;
+                        self.declare("declare void @hi_print_int(i64)");
+                        self.line(format!("call void @hi_print_int(i64 {widened})"));
+                    }
+                    other => {
+                        return Err(format!("print 不支持该实参类型：{other}"));
+                    }
                 }
-                self.declare("declare void @hi_print_str(i8*)");
-                self.line(format!("call void @hi_print_str(i8* {code})"));
                 self.declare("declare void @hi_nl()");
                 self.line("call void @hi_nl()".to_string());
                 Ok(("0".to_string(), "i32".to_string()))
             }
-            other => Err(format!("ir_to_llvm 未知函数 `{other}`")),
+            other => {
+                let Some(function) = self.mir.functions.iter().find(|f| f.name == other) else {
+                    return Err(format!("ir_to_llvm 未知函数 `{other}`"));
+                };
+                let returns = ir_type_of(&function.ret);
+                let mut rendered = Vec::new();
+                for (index, argument) in args.iter().enumerate() {
+                    let (code, ty) = self.emit_value(&argument.value)?;
+                    // 按目标形参类型转换（LLVM 不做隐式提升）。
+                    let target = function
+                        .params
+                        .get(index)
+                        .map(|(_, _, declared)| ir_type_of(declared))
+                        .unwrap_or_else(|| ty.clone());
+                    let code = self.promote(code, &ty, &target)?;
+                    rendered.push(format!("{target} {code}"));
+                }
+                let signature = rendered.join(", ");
+                let call = format!("call {returns} @{other}({signature})");
+                if returns == "void" {
+                    self.line(call);
+                    Ok(("0".to_string(), "i32".to_string()))
+                } else {
+                    let temp = self.temp();
+                    self.line(format!("{temp} = {call}"));
+                    Ok((temp, returns))
+                }
+            }
         }
     }
 
@@ -226,15 +612,32 @@ impl<'a> Generator<'a> {
             .clone()
     }
 
-    /// 槽的 LLVM 类型：**只查 MIR**，查不到就报错，不猜。
+    /// 槽的 LLVM 类型。
     ///
-    /// 与 `ir_to_c` 的 `param_ctype` 同一职责。查不到说明下降阶段没填，
-    /// 那是 `fill_slot_types` 的缺口，报出来比默默落成默认类型好。
-    fn slot_ir_type(&self, slot: crate::ir::SymbolId) -> String {
-        match self.mir.slot_type(slot) {
-            Some(ty) => ir_type_of(ty),
-            None => "i64".to_string(),
+    /// 两级查询：
+    /// 1. `Mir::slot_types`（下降阶段登记的局部 / 全局槽）；
+    /// 2. 当前函数的形参表——**形参的 Ty 只在 `function.params` 里**，
+    ///    `slot_types` 不含它。
+    ///
+    /// 都查不到才报错。第一版在这儿兜底返回 `i64`，于是 `fn show(v: Text) -> Text`
+    /// 的形参被当成整数，`30-overloads` 报 `不支持的类型转换：i64 -> i8*`。
+    /// 那正是我一直反对的静默降级——落在最不该落的地方。
+    fn slot_ir_type(&self, slot: crate::ir::SymbolId) -> Result<String, String> {
+        if let Some(ty) = self.mir.slot_type(slot) {
+            return Ok(ir_type_of(ty));
         }
+        if let Some((_, name, ty)) = self
+            .params
+            .iter()
+            .find(|(param, _, _)| *param == slot)
+        {
+            let _ = name;
+            return Ok(ir_type_of(ty));
+        }
+        Err(format!(
+            "ir_to_llvm 查不到槽 {} 的类型（既不在 slot_types，也不是当前函数的形参）",
+            slot.0
+        ))
     }
 
     /// 拼出完整模块。
@@ -393,7 +796,8 @@ mod tests {
     /// 说不清就报错，不许静默降级。
     #[test]
     fn unsupported_construct_is_rejected_loudly() {
-        let mir = crate::lower::lower_source("let a = 1 + 2").expect("下降失败");
+        // 用真正还没支持的构造：列表字面量。
+        let mir = crate::lower::lower_source("let a = [1, 2, 3]").expect("下降失败");
         let error = compile(&mir).expect_err("应当报错");
         assert!(error.contains("ir_to_llvm"), "{error}");
     }
