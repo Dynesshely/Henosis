@@ -1,0 +1,13 @@
+// intent: 连字符函数名 + 无返回标注的 -> None 函数
+// shows: 名字编码（is-even → is_even）、void 返回、三路一致
+fn is-even(n: Integer) -> Boolean {
+    n mod 2 == 0
+}
+
+fn greet-all() -> None {
+    print("hello")
+}
+
+print(is-even(4))
+greet-all()
+print(is-even(3))

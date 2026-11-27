@@ -430,7 +430,9 @@ impl Generator {
         //   `x => x * 2`      → tail=Some → 不补（旧路径也没补）
         //   `(a, b) -> { a + b }` → tail=None → 补
         // 这是旧路径两条不同的发射路径留下的差异（尾表达式 vs 语句块），不是笔误。
-        if closure.body.tail.is_none() {
+        // `void` 函数不补 return —— 补了 clang 会报
+        // `returning 'int' from a function with incompatible result type 'void'`。
+        if closure.body.tail.is_none() && ret != "void" {
             self.lines.push(format!("    return {};", self.default_return(&ret)));
         }
         self.lines.push("}".to_string());
@@ -478,7 +480,8 @@ impl Generator {
         // 兜底 `return <零值>;` 的判据与 lambda 不同：
         // **函数**只要 body.tail 有值就不补（`=> expr` 形态），语句块形态才补。
         // 这是旧路径两条发射路径的差异，不是笔误——lambda 那边反过来。
-        if function.body.tail.is_none() {
+        // `void` 函数同样不补（同 closure 那处的理由）。
+        if function.body.tail.is_none() && ret != "void" {
             self.line(format!("return {};", self.default_return(&ret)));
         }
         self.indent -= 1;
@@ -498,7 +501,15 @@ impl Generator {
     ) -> Result<(), String> {
         // 末条是表达式语句时，它就是块的值 → 落成 `return`（旧路径对
         // `fn f() { if c { a } else { b } }` 就是这样生成的）。
-        let last_is_expr = matches!(block.stmts.last(), Some(Stmt::Expr(_))) && block.tail.is_none();
+        // `void` 函数的块尾表达式**不是返回值**：它照普通语句发，末尾单独补 `return;`。
+        //
+        // 这与 `cbackend` 的发射形态一致（它先发语句、再发 `return;`）。不区分的话
+        // `fn greet() -> None { print("hi") }` 会生成 `return hi_print_str(...)`——
+        // 既是类型错误，也让 `ir_path_parity` 的逐字节比对漂。
+        let void = matches!(ret, Ty::NoneTy) || self.current_return.as_deref() == Some("void");
+        let last_is_expr = !void
+            && matches!(block.stmts.last(), Some(Stmt::Expr(_)))
+            && block.tail.is_none();
         for (index, stmt) in block.stmts.iter().enumerate() {
             let is_last = index + 1 == block.stmts.len();
             if is_last && last_is_expr {
@@ -512,7 +523,15 @@ impl Generator {
         }
         if let Some(value) = &block.tail {
             let code = self.emit_value(value)?;
-            self.line(format!("return {code};"));
+            if void {
+                // void 函数的尾表达式求值后丢弃（`hi_print_str(...)` 这种副作用语句）。
+                self.line(format!("{code};"));
+            } else {
+                self.line(format!("return {code};"));
+            }
+        }
+        if void {
+            self.line("return;".to_string());
         }
         Ok(())
     }
@@ -2760,6 +2779,12 @@ impl Generator {
             Ty::Num => "hi_float".to_string(),
             Ty::Text => "const char*".to_string(),
             Ty::Bool => "int".to_string(),
+            // `-> None` / 无返回标注的单元类型落成 `void`。
+            //
+            // 原来缺这一条，落进 `_ => "hi_int"`，于是 `fn noop() -> None {}` 生成
+            // `hi_int noop()`——与 `cbackend` 的 `void noop()` 不一致，也让
+            // `ir_path_parity` 的逐字节比对在小例上就开始漂。
+            Ty::NoneTy => "void".to_string(),
             // Result 落成运行时已有的 hi_result 聚合类型（cbackend_runtime.c 里定义）。
             Ty::Result(..) => "hi_result".to_string(),
             // List / Map / 具名类型：与 `cbackend::ctype_of_type_node` 同一套映射，

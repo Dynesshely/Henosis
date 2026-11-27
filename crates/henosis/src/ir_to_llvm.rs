@@ -604,7 +604,14 @@ impl<'a> Generator<'a> {
         // 没有显式 tail，那它就是返回值。第一版漏了这条，`fib` 输出 0（分支算了
         // 却不返回，落到兜底零值上）。
         // 只有在**值返回函数**里，块尾表达式才是返回值；入口 `$script` 的求值后丢弃。
-        let last_is_value = self.current_return.is_some()
+        // `void` 函数里块尾表达式**不是返回值**（`fn greet() -> None { print("hi") }`）。
+        // 不加这一条会走 `promote(i32 -> void)` 并报「不支持的类型转换」——
+    // 与 `ir_to_c` 那边是同一处判据，两边必须一起对。
+        let returns_value = self
+            .current_return
+            .as_deref()
+            .is_some_and(|target| target != "void");
+        let last_is_value = returns_value
             && matches!(block.stmts.last(), Some(Stmt::Expr(_)))
             && block.tail.is_none();
         for (index, statement) in block.stmts.iter().enumerate() {
@@ -1436,10 +1443,14 @@ impl<'a> Generator<'a> {
                         self.line(format!("call void @hi_print_float(double {code})"));
                     }
                     "i32" => {
-                        // 布尔：语言层是 `Boolean`，C 后端也走 `hi_print_int`。
-                        let widened = self.promote(code, "i32", "i64")?;
-                        self.declare("declare void @hi_print_int(i64)");
-                        self.line(format!("call void @hi_print_int(i64 {widened})"));
+                        // 布尔打印走 `hi_print_bool`（输出 `true` / `false`）。
+                        //
+                        // 原来走 `hi_print_int`，于是 `print(f())`（f 返回 Boolean）印成 `1`，
+                        // 与解释器和 C 后端（`15b870e` 之后同样走 `hi_print_bool`）不一致。
+                        // **语言层是 `Boolean` 时，即使 LLVM 表示也是 `i32`，打印语义不同**——
+                        // 这是「表示相同、语义不同」必须显式区分的一处。
+                        self.declare("declare void @hi_print_bool(i32)");
+                        self.line(format!("call void @hi_print_bool(i32 {code})"));
                     }
                     // 可选值（`m.get(k)` / `Integer.tryParse`）：缺失打印 `null`、
                     // 命中打印载荷——与 C 后端的 `hi_print_opt_int` 同一套规则。
