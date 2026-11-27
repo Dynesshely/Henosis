@@ -154,7 +154,14 @@ P2 期间在下降阶段补上的真实缺口（都不是「生成器写法问�
 **而 `required_facades_have_members` 断言 `File` 有成员——它过了。**
 断言是对的，成员是错的：生成表与被验证的解析逻辑来自同一处，所以它们一致地错。
 
-**`BACKEND_ONLY` 清单**：后端支持、但 `docs/stdlib` 没记录的 13 项（文档缺口 + 命名不同），
+**「静默丢弃」现在会报错。** 生成表的解析器对看不懂的行原先一律 `continue`——
+文档写错了没有反馈，只有「补全缺一项」这种谁都发现不了的症状（`Fs.` 的 14 个成员
+就这样丢了很久）。现在 `no_member_row_is_silently_dropped` 扫所有文档的所有函数表行，
+任何「有签名却归不到 owner」的都报出来；`resolve_receiver` 也不再无条件兜底。
+配一条 `habitual_receivers_are_all_actually_used` 防止白名单烂成死条目——
+**它第一次跑就抓出 19 个我凭想象列的、从没被用过的接收者**。
+
+**`BACKEND_ONLY` 清单**：后端支持、但 `docs/stdlib` 没记录的 16 项（文档缺口 + 命名不同），
 配一条测试——某项一旦补进文档就变红要求删掉。清单只会变短，不会变成永久豁免。
 
 **边界写进了 [0034](decisions/0034-result-representation.md)**：语言层的 `Result<T, E>`
