@@ -34,6 +34,14 @@ pub struct Llvm<'a> {
     str_vars: HashSet<String>,
     /// 浮点变量名集合
     float_vars: HashSet<String>,
+    /// 布尔变量名集合。
+    ///
+    /// 布尔在 IR 里的宽度固定是 **i32**（运行时 `hi_print_bool(i32)`），而
+    /// 「写」侧（emit_decl 按表达式类型建槽）与「读」侧（emit_expr 的 Name
+    /// 分支按集合选宽度）必须查**同一份登记**：只在一侧兜底的后果是同一个槽
+    /// 「写 4 字节、读 8 字节」。opaque pointer 下 clang 不校验 pointee，于是
+    /// 能编译，而 -O2 的常量折叠会把错误藏起来（见 0034 §6.1 第四例）。
+    bool_vars: HashSet<String>,
     counter: usize,
     indent: usize,
     fns: HashSet<String>,
@@ -203,6 +211,7 @@ pub fn compile(src: &str) -> Result<String, String> {
         strings: Vec::new(),
         str_vars: HashSet::new(),
         float_vars: HashSet::new(),
+        bool_vars: HashSet::new(),
         counter: 0,
         indent: 0,
         fns: HashSet::new(),
@@ -1267,6 +1276,9 @@ impl<'a> Llvm<'a> {
                 self.str_vars.insert(field.clone());
             } else if ty == "double" {
                 self.float_vars.insert(field.clone());
+            } else if ty == "i32" {
+                // Boolean 字段的槽是 i32：不登记的话方法体里读它就会按 i64 读
+                self.bool_vars.insert(field.clone());
             }
         }
         for (name, llvm_ty) in &param_tys {
@@ -1341,6 +1353,9 @@ impl<'a> Llvm<'a> {
                 self.str_vars.insert(field.clone());
             } else if ty == "double" {
                 self.float_vars.insert(field.clone());
+            } else if ty == "i32" {
+                // Boolean 字段的槽是 i32：不登记的话方法体里读它就会按 i64 读
+                self.bool_vars.insert(field.clone());
             }
         }
         for (name, llvm_ty) in &param_tys {
@@ -3270,6 +3285,8 @@ impl<'a> Llvm<'a> {
                     "i8*".to_string()
                 } else if self.float_vars.contains(&name) {
                     "double".to_string()
+                } else if self.bool_vars.contains(&name) {
+                    "i32".to_string()
                 } else if self.lists.contains(&name) {
                     "%hi_ilist".to_string()
                 } else if self.str_lists.contains(&name) {
@@ -3759,6 +3776,7 @@ impl<'a> Llvm<'a> {
         let saved_slots = std::mem::take(&mut self.slots);
         let saved_strs = std::mem::take(&mut self.str_vars);
         let saved_floats = std::mem::take(&mut self.float_vars);
+        let saved_bools = std::mem::take(&mut self.bool_vars);
         let saved_records = std::mem::take(&mut self.record_vars);
         let saved_ret = std::mem::replace(&mut self.ret_ty, ret.clone());
         let saved_indent = self.indent;
@@ -3791,6 +3809,8 @@ impl<'a> Llvm<'a> {
                 self.str_vars.insert(param);
             } else if ty == "double" {
                 self.float_vars.insert(param);
+            } else if ty == "i32" {
+                self.bool_vars.insert(param);
             }
         }
 
@@ -3803,6 +3823,7 @@ impl<'a> Llvm<'a> {
         self.slots = saved_slots;
         self.str_vars = saved_strs;
         self.float_vars = saved_floats;
+        self.bool_vars = saved_bools;
         self.record_vars = saved_records;
         self.ret_ty = saved_ret;
         self.indent = saved_indent;
@@ -4256,6 +4277,7 @@ impl<'a> Llvm<'a> {
         }
         let saved_strs = std::mem::take(&mut self.str_vars);
         let saved_floats = std::mem::take(&mut self.float_vars);
+        let saved_bools = std::mem::take(&mut self.bool_vars);
         let saved_records = std::mem::take(&mut self.record_vars);
         let params: Vec<String> = node
             .children
@@ -4271,6 +4293,9 @@ impl<'a> Llvm<'a> {
                 }
                 "double" => {
                     self.float_vars.insert(name.clone());
+                }
+                "i32" => {
+                    self.bool_vars.insert(name.clone());
                 }
                 other if other.starts_with('%') => {
                     self.record_vars
@@ -4306,6 +4331,7 @@ impl<'a> Llvm<'a> {
         };
         self.str_vars = saved_strs;
         self.float_vars = saved_floats;
+        self.bool_vars = saved_bools;
         self.record_vars = saved_records;
         ret
     }
@@ -4825,6 +4851,7 @@ impl<'a> Llvm<'a> {
         self.slots.clear();
         self.str_vars.clear();
         self.float_vars.clear();
+        self.bool_vars.clear();
         self.lists.clear();
         self.str_lists.clear();
         self.maps.clear();
@@ -4868,6 +4895,9 @@ impl<'a> Llvm<'a> {
                 }
                 "float" => {
                     self.float_vars.insert(name);
+                }
+                "bool" => {
+                    self.bool_vars.insert(name);
                 }
                 "list" => {
                     self.lists.insert(name);
@@ -4995,6 +5025,8 @@ impl<'a> Llvm<'a> {
             reg.tag = "str";
         } else if self.float_vars.contains(name) {
             reg.tag = "float";
+        } else if self.bool_vars.contains(name) {
+            reg.tag = "bool";
         } else {
             return;
         }
@@ -5011,6 +5043,7 @@ impl<'a> Llvm<'a> {
     fn forget_name(&mut self, name: &str) {
         self.str_vars.remove(name);
         self.float_vars.remove(name);
+        self.bool_vars.remove(name);
         self.datetime_vars.remove(name);
         self.duration_vars.remove(name);
         self.dt_result_vars.remove(name);
@@ -5062,6 +5095,9 @@ impl<'a> Llvm<'a> {
             }
             "double" => {
                 self.float_vars.insert(name.to_string());
+            }
+            "i32" => {
+                self.bool_vars.insert(name.to_string());
             }
             "%hi_ilist" => {
                 self.lists.insert(name.to_string());
@@ -5937,6 +5973,9 @@ impl<'a> Llvm<'a> {
             self.str_vars.insert(name);
         } else if ty == "double" {
             self.float_vars.insert(name);
+        } else if ty == "i32" {
+            // 布尔：槽按表达式类型建成 i32，读侧靠这份登记认出同一个宽度
+            self.bool_vars.insert(name);
         } else if ty == "%hi_result" {
             self.plain_result_vars.insert(name);
         }
@@ -6229,6 +6268,7 @@ impl<'a> Llvm<'a> {
                     ));
                     self.line(format!("store i32 {inner}, i32* {slot}"));
                     self.slots.insert(variable.clone(), slot);
+                    self.bool_vars.insert(variable);
                 } else if kind == "JsonNumber" {
                     let slot = format!("%{variable}.value.{}", self.counter);
                     self.counter += 1;
@@ -6884,6 +6924,8 @@ impl<'a> Llvm<'a> {
                 self.slots.insert(bindings[1].clone(), value_slot);
                 if loaded_ty == "double" {
                     self.float_vars.insert(bindings[1].clone());
+                } else if loaded_ty == "i32" {
+                    self.bool_vars.insert(bindings[1].clone());
                 }
             } else {
                 let value_slot = self.entry_slot(&bindings[0], &loaded_ty);
@@ -6891,6 +6933,8 @@ impl<'a> Llvm<'a> {
                 self.slots.insert(bindings[0].clone(), value_slot);
                 if loaded_ty == "double" {
                     self.float_vars.insert(bindings[0].clone());
+                } else if loaded_ty == "i32" {
+                    self.bool_vars.insert(bindings[0].clone());
                 }
             }
             self.push_loop(&end, &cont_label);
@@ -7225,6 +7269,10 @@ impl<'a> Llvm<'a> {
                     "i8*"
                 } else if self.float_vars.contains(&name) {
                     "double"
+                } else if self.bool_vars.contains(&name) {
+                    // 布尔槽的宽度是 i32：**读**必须与 emit_decl 的**写**同宽，
+                    // 否则同一个槽写 4 字节、读 8 字节（-O0 输出 4294967297）
+                    "i32"
                 } else if self.lists.contains(&name) {
                     "%hi_ilist"
                 } else if self.str_lists.contains(&name) {
@@ -8754,6 +8802,66 @@ impl<'a> Llvm<'a> {
         Ok(out)
     }
 
+    /// 变量槽的**声明宽度**（指派与读回都以它为准）。
+    ///
+    /// 这是「槽 → 宽度」的唯一反查入口：`emit_decl` 按右值表达式类型建槽并登记
+    /// 到对应集合，这里按同一批集合读回来。返回 `None` 表示这个槽不是标量
+    /// （列表 / 记录 / 类实例 / 各种 Result 有各自的专门分支），调用方沿用原逻辑。
+    fn scalar_slot_type(&self, name: &str) -> Option<&'static str> {
+        if self.bool_vars.contains(name) {
+            return Some("i32");
+        }
+        if self.float_vars.contains(name) {
+            return Some("double");
+        }
+        if self.str_vars.contains(name) {
+            return Some("i8*");
+        }
+        let structured = self.lists.contains(name)
+            || self.str_lists.contains(name)
+            || self.maps.contains(name)
+            || self.entry_lists.contains(name)
+            || self.vlists.contains_key(name)
+            || self.record_lists.contains_key(name)
+            || self.record_vars.contains_key(name)
+            || self.class_vars.contains_key(name)
+            || self.cells.contains(name)
+            || self.datetime_vars.contains(name)
+            || self.duration_vars.contains(name)
+            || self.dt_result_vars.contains(name)
+            || self.regex_vars.contains(name)
+            || self.json_vars.contains(name)
+            || self.regex_result_vars.contains(name)
+            || self.json_result_vars.contains(name)
+            || self.json_str_result_vars.contains(name)
+            || self.json_error_vars.contains(name)
+            || self.record_result_vars.contains_key(name)
+            || self.plain_result_vars.contains(name);
+        if structured {
+            return None;
+        }
+        Some("i64")
+    }
+
+    /// 把值从 `from` 收窄 / 放宽到 `to`：指派时以**槽的声明宽度**为准，
+    /// 而不是右值的类型（右值类型可能与槽不同，例如 `var c = 0` 之后 `c = 1 < 2`）。
+    fn coerce_scalar(&mut self, value: &str, from: &str, to: &str) -> Result<String, String> {
+        if from == to {
+            return Ok(value.to_string());
+        }
+        let out = self.fresh();
+        match (from, to) {
+            ("i32", "i64") => self.line(format!("{out} = sext i32 {value} to i64")),
+            ("i64", "i32") => self.line(format!("{out} = trunc i64 {value} to i32")),
+            ("i32", "double") => self.line(format!("{out} = sitofp i32 {value} to double")),
+            ("i64", "double") => self.line(format!("{out} = sitofp i64 {value} to double")),
+            ("double", "i64") => self.line(format!("{out} = fptosi double {value} to i64")),
+            ("double", "i32") => self.line(format!("{out} = fptosi double {value} to i32")),
+            _ => return Err(format!("LLVM 后端无法把 {from} 存进 {to} 槽")),
+        }
+        Ok(out)
+    }
+
     fn emit_assign(&mut self, node: &Node, op: &str) -> Result<(String, String), String> {
         let target = &node.children[0];
         // 索引赋值：xs[i] = v
@@ -8827,7 +8935,18 @@ impl<'a> Llvm<'a> {
         let Some(slot) = self.slots.get(&name).cloned() else {
             return Err(format!("LLVM 后端未知变量 {name}"));
         };
-        let (value, ty) = self.emit_expr(&node.children[1])?;
+        let slot_ty = self.scalar_slot_type(&name);
+        let (raw_value, raw_ty) = self.emit_expr(&node.children[1])?;
+        // 槽的宽度由**声明时的右值类型**决定，右值后来换了类型也不能改槽的大小：
+        // `var c = 0` 之后 `c = 1 < 2` 必须先把 i32 收窄成 i64 再存，否则
+        // 同一个槽写 4 字节、读 8 字节（-O0 下 print 会读成 4294967297）。
+        let (value, ty) = match slot_ty {
+            Some(slot_ty) if slot_ty != raw_ty => {
+                let coerced = self.coerce_scalar(&raw_value, &raw_ty, slot_ty)?;
+                (coerced, slot_ty.to_string())
+            }
+            _ => (raw_value, raw_ty),
+        };
         if op == "=" {
             self.line(format!("store {ty} {value}, {ty}* {slot}"));
             return Ok((value, ty));
@@ -8982,6 +9101,9 @@ impl<'a> Llvm<'a> {
             }
             "double" => {
                 self.float_vars.insert(own);
+            }
+            "i32" => {
+                self.bool_vars.insert(own);
             }
             "%hi_datetime" => {
                 self.datetime_vars.insert(own);

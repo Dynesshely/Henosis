@@ -260,6 +260,140 @@ fn formatted_time_texts_do_not_clobber_each_other() {
     );
 }
 
+/// 按指定优化级别编译一份 IR 并链接成可执行文件，返回产物路径。
+///
+/// 与其它用例不同，这里**必须**能指定 `-O`：布尔槽的缺陷只在非默认级别暴露。
+fn build_at_opt(ir: &str, stem: &str, opt: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join("henosis-llvm-bool-slot");
+    let _ = fs::create_dir_all(&dir);
+    let ll_path = dir.join(format!("{stem}-O{opt}.ll"));
+    let obj_path = dir.join(format!("{stem}-O{opt}.o"));
+    let exe_path = dir.join(format!("{stem}-O{opt}{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&ll_path, ir).unwrap();
+    let object = Command::new(compiler_name())
+        .arg(format!("-O{opt}"))
+        .arg("-c")
+        .arg(&ll_path)
+        .arg("-o")
+        .arg(&obj_path)
+        .output()
+        .unwrap();
+    assert!(
+        object.status.success(),
+        "clang -O{opt} 编译 IR 失败：\n{}\n{ir}",
+        String::from_utf8_lossy(&object.stderr)
+    );
+    let native = henosis::rt::link_support(&compiler_name()).ok();
+    let mut link = Command::new(compiler_name());
+    link.arg(format!("-O{opt}"))
+        .arg("-o")
+        .arg(&exe_path)
+        .arg(&obj_path)
+        .arg(runtime_path())
+        .arg("-lm");
+    let uses_native_module = ir.contains("@hi_regex_") || ir.contains("@hi_json_");
+    if uses_native_module {
+        link.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cbackend_native.c"));
+    }
+    if let Some(native) = &native {
+        link.args(&native.args);
+    }
+    let built = link.output().unwrap();
+    assert!(
+        built.status.success(),
+        "clang -O{opt} 链接失败：\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    exe_path
+}
+
+/// 最小复现：`let a = 1 < 2; print(a)`。
+///
+/// 回归（0034 §6.1 第四例）：`emit_decl` 按表达式类型（比较 = `i32`）建槽，
+/// 而 `emit_expr` 的 Name 分支没有 boolean 集合、落到兜底 `i64`，于是同一个槽
+/// **写 4 字节、读 8 字节**。opaque pointer 下 clang 不校验 pointee，所以能编译；
+/// `-O2` 的常量折叠又把它掩盖成「碰巧对」，只有 `-O0` 才暴露成 `4294967297`。
+///
+/// 所以判据是**每个优化级别下都与解释器逐字节一致**，而不是只看默认级别。
+#[test]
+fn boolean_variable_matches_the_interpreter_at_every_opt_level() {
+    if !have_clang() {
+        eprintln!("跳过：找不到 clang");
+        return;
+    }
+    let src = "let a = 1 < 2\nprint(a)\n";
+    let expected = henosis::eval::run(src).expect("解释器执行失败");
+    assert_eq!(expected, "true\n", "解释器对布尔变量的输出变了");
+    let ir = henosis::llvm::compile(src).expect("LLVM 代码生成失败");
+    // 写侧建的槽就是 i32：读侧的 load 必须也按 i32 来，否则宽度不一致。
+    assert!(ir.contains("alloca i32"), "布尔变量没有建成 i32 槽：\n{ir}");
+    assert!(
+        ir.contains("load i32, i32*"),
+        "布尔变量没有按 i32 读回（写 4 字节、读 8 字节）：\n{ir}"
+    );
+    for opt in ["0", "1", "2", "3"] {
+        let exe = build_at_opt(&ir, "bool-slot-min", opt);
+        let run = Command::new(&exe).output().unwrap();
+        let actual = String::from_utf8_lossy(&run.stdout).to_string();
+        assert_eq!(
+            actual, expected,
+            "-O{opt} 产物与解释器不一致（布尔槽读写宽度不同）：\n{ir}"
+        );
+    }
+}
+
+/// 同一缺陷在其它形态下的表现：Boolean 形参、Boolean 返回、赋值收窄。
+#[test]
+fn boolean_slots_are_written_and_read_at_the_same_width() {
+    if !have_clang() {
+        eprintln!("跳过：找不到 clang");
+        return;
+    }
+    let src = concat!(
+        "let a = 1 < 2\n",
+        "print(a)\n",
+        "let b = 1 > 2\n",
+        "print(b)\n",
+        "print(1 < 2)\n",
+        "if a {\n",
+        "    print(\"yes\")\n",
+        "} else {\n",
+        "    print(\"no\")\n",
+        "}\n",
+        "fn is-big(n: Integer) -> Boolean {\n",
+        "    return n > 10\n",
+        "}\n",
+        "var n = 0\n",
+        "while n < 12 {\n",
+        "    n += 1\n",
+        "}\n",
+        "let big = is-big(n)\n",
+        "print(big)\n",
+        "print(not big)\n",
+        "var flag = false\n",
+        "flag = a\n",
+        "print(flag)\n",
+        "fn shout(flag: Boolean) -> None {\n",
+        "    print(flag)\n",
+        "}\n",
+        "shout(big)\n",
+        "shout(flag)\n",
+    );
+    let expected = henosis::eval::run(src).expect("解释器执行失败");
+    let ir = henosis::llvm::compile(src).expect("LLVM 代码生成失败");
+    // 布尔槽在 IR 里就是 i32；读侧的 load 也必须同样是 i32。
+    assert!(ir.contains("alloca i32"), "布尔变量没有建成 i32 槽：\n{ir}");
+    for opt in ["0", "1", "2", "3"] {
+        let exe = build_at_opt(&ir, "bool-slot", opt);
+        let run = Command::new(&exe).output().unwrap();
+        let actual = String::from_utf8_lossy(&run.stdout).to_string();
+        assert_eq!(
+            actual, expected,
+            "-O{opt} 产物与解释器不一致（布尔槽读写宽度不同）：\n{ir}"
+        );
+    }
+}
+
 /// 覆盖率基线：LLVM 后端能编译的用例数不得下降。
 #[test]
 fn llvm_coverage_baseline() {
