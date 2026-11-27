@@ -3072,6 +3072,21 @@ impl<'a> Interp<'a> {
         result
     }
 
+    /// 调用闭包：上下文换成捕获环境，调用结束**无论成败**都要还原。
+    ///
+    /// 这里有两条必须成对的状态：
+    ///
+    /// - `scopes`：换成闭包定义点的环境快照；
+    /// - `closure_env_depth`：本次调用里「捕获环境占了几层」的边界，赋值时按
+    ///   `index < depth` 拒绝改写外层绑定（0035 D3）。
+    ///
+    /// 两者都只在这一次调用期间有效，因此**必须在返回之前还原**。早前只还原了
+    /// `scopes`，`closure_env_depth` 取出后就不管了——于是首次调用闭包之后，
+    /// **闭包外面**的普通赋值也被当成「闭包改外层绑定」（0035 §1.9 F-1）。
+    ///
+    /// 还原写在这一层线性代码里，闭包体的执行被推到 `exec_closure_body`：后者
+    /// 可以带着错误提前返回（`?` / `return Err`），但只要它返回，这一层就一定会
+    /// 走到还原——不会出现「错误分支漏还原」的路径。
     fn call_closure(&mut self, index: usize, args: Vec<Value>, start: usize) -> R<Value> {
         let Some(def) = self.closures.get(index) else {
             return Err(self.err(start, "无效的闭包"));
@@ -3089,17 +3104,27 @@ impl<'a> Interp<'a> {
         let saved = std::mem::replace(&mut self.scopes, env);
         let env_depth = self.scopes.len();
         let previous_depth = self.closure_env_depth.replace(env_depth);
+        let result = self.exec_closure_body(&params, &body, args);
+        // 先还原作用域栈、再还原深度：两者合起来才构成本次调用的完整上下文
+        self.scopes = saved;
+        self.closure_env_depth = previous_depth;
+        result
+    }
+
+    /// 闭包体的执行（形参绑定 + 解释体）。
+    ///
+    /// 只负责执行，**不负责保存/还原上下文**——那是 `call_closure` 的事，
+    /// 所以这里可以放心地用早返回（`?`）表达失败。
+    fn exec_closure_body(&mut self, params: &[String], body: &Node, args: Vec<Value>) -> R<Value> {
         self.push_scope();
         for (param, value) in params.iter().zip(args) {
             self.bind(param, value, true);
         }
-        let result = match self.exec_stmt(&body) {
+        match self.exec_stmt(body) {
             Ok(Flow::Return(v)) | Ok(Flow::Value(v)) => Ok(v),
             Ok(_) => Ok(Value::Unit),
             Err(e) => Err(e),
-        };
-        self.scopes = saved;
-        result
+        }
     }
 
 }
@@ -6185,6 +6210,55 @@ print(classify(.dns))
         let src = "var c = 0\nlet f = () => {\n    c = c + 1\n    c\n}\nprint(f())\n";
         let err = run(src).unwrap_err();
         assert!(err.message.contains("请用 Cell"), "{}", err.message);
+        // 文案是 0035 D3 的裁决（以及 0031 SEM-03 的正解提示），后端要逐字对齐
+        assert_eq!(
+            err.message, "闭包不能修改外层绑定 c；要共享状态请用 Cell",
+            "D3 的错误文案变了"
+        );
+    }
+
+    /// 0035 §1.9 F-1 / p3c：**闭包外面**的赋值不能被闭包规则挡住。
+    ///
+    /// 判据是「调用一次闭包之后，外层的 var 仍然可写」。F-1 时 `closure_env_depth`
+    /// 首调用后永久生效，第二条赋值就被误判成「闭包改外层绑定」。
+    #[test]
+    fn closure_call_does_not_leak_the_write_barrier() {
+        let src = "var n = 0\nlet f = () => 1\nprint(f())\nn = n + 1\nprint(n)\n";
+        assert_eq!(out(src), "1\n1\n");
+        // 闭包自己的形参照常可写：屏障只覆盖「捕获环境里的槽」
+        let src = "let f = (a: Integer) => {\n    var b = a\n    b = b + 1\n    b\n}\nprint(f(1))\nprint(f(2))\n";
+        assert_eq!(out(src), "2\n3\n");
+    }
+
+    /// 0035 §1.9 F-1 / p3g：函数内定义闭包后，改**本函数的局部变量**也不能被挡住。
+    #[test]
+    fn closure_call_does_not_block_the_enclosing_function_locals() {
+        let src = "fn add() -> Integer {\n    var n = 0\n    let f = () => 1\n    print(f())\n    n = n + 1\n    n\n}\nprint(add())\n";
+        assert_eq!(out(src), "1\n1\n");
+    }
+
+    /// 恢复必须发生在**错误路径**上：闭包体内报错之后，外层的赋值仍应正常。
+    ///
+    /// 这正是 F-1 的修法不能写成「正常路径末尾才还原」的原因——解释器有 `?`
+    /// 早返回，漏掉错误分支就等于没修。
+    #[test]
+    fn closure_error_path_also_restores_the_write_barrier() {
+        let src = "test \"closure write is rejected\" {\n    var c = 0\n    let f = () => { c = c + 1 }\n    f()\n}\ntest \"outer write after that failure\" {\n    var n = 0\n    n = n + 1\n    print(n)\n}\n";
+        let outcomes = run_tests(src).unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert!(
+            outcomes[0]
+                .error
+                .as_ref()
+                .is_some_and(|e| e.message.contains("闭包不能修改外层绑定 c")),
+            "D3 规则没守住：{:?}",
+            outcomes[0].error
+        );
+        assert!(
+            outcomes[1].error.is_none(),
+            "上一条的闭包调用污染了闭包外的赋值：{:?}",
+            outcomes[1].error
+        );
     }
 
 
