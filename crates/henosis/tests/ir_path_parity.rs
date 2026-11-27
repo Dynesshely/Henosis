@@ -166,3 +166,79 @@ fn inline_cases_match_direct_path() {
         );
     }
 }
+/// 「旧路径能编译的示例，新路径也必须能生成」的守护。
+///
+/// 之前的 `COVERED` 只覆盖 `examples/runnable` 的 30 个，那时说的是「30/30」；
+/// 而整个 `examples/` 有 65 个文件。这条测试把判据换成**相对旧路径**：
+/// 旧路径编不过的不追究（缺 stdlib / 缺语言特性，不是抽 IR 的账），
+/// 旧路径能编过的，新路径必须也能生成。
+///
+/// `KNOWN_LOWER_ERRORS` 是**故意报错的示例**（源码注释里写明「未声明则报错」），
+/// 新路径在下降阶段就报错比旧路径在 C 编译期报错更早，不算缺口。
+const KNOWN_LOWER_ERRORS: &[&str] = &["basic/14-naming.henosis"];
+
+#[test]
+fn every_compilable_example_lowers_and_generates() {
+    use std::path::PathBuf;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let mut checked = 0usize;
+    let mut skipped_old = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    let mut stack = vec![root.clone()];
+    let mut files = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "henosis") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    for path in files {
+        let Ok(src) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let relative = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        // 旧路径编不过：不追究（缺 stdlib / 缺语言特性）。
+        if henosis::cbackend::compile(&src).is_err() {
+            skipped_old += 1;
+            continue;
+        }
+        if KNOWN_LOWER_ERRORS.contains(&relative.as_str()) {
+            continue;
+        }
+        match henosis::lower::lower_source(&src) {
+            Err(error) => failures.push(format!("{relative}: 下降到 MIR 失败 {error}")),
+            Ok(mir) => {
+                if let Err(error) = henosis::ir_to_c::compile(&mir) {
+                    failures.push(format!("{relative}: 生成 C 失败 {error}"));
+                }
+            }
+        }
+        checked += 1;
+    }
+    assert!(
+        failures.is_empty(),
+        "{} 个可编译示例里 {} 个新路径失败:\n{}",
+        checked,
+        failures.len(),
+        failures.join("\n")
+    );
+    // 别退化成「什么都不检查」：旧路径能过、且不在例外清单里的至少要有
+    // `examples/runnable` 那 30 个。
+    assert!(
+        checked >= 30,
+        "只检查了 {checked} 个示例（跳过了 {skipped_old} 个旧路径编不过的）——\
+         COVERED 判据可能失效了"
+    );
+}
