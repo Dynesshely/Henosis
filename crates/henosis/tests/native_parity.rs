@@ -198,6 +198,97 @@ fn expression_if_and_continue_run_three_way() {
     run_three_way("ifexpr", IF_EXPR);
 }
 
+/// 前向调用：调用写在被调用函数**之前**。
+///
+/// 缺陷原貌（C 后端）：函数定义按源码顺序生成，而原型是紧贴各自定义发的，
+/// 于是 `relay` 里的 `show()` 落在 `show` 的声明之前，clang 直接拒绝：
+///
+/// ```text
+/// error: call to undeclared function 'show'; ISO C99 and later do not support
+///        implicit function declarations [-Wimplicit-function-declaration]
+/// ```
+///
+/// 解释器与 LLVM 后端都输出 `1`，只有 C 编译失败。修法是**所有函数的原型
+/// 统一发在所有定义之前**（原型与定义用同一套签名推导）。
+const FORWARD_CALL: &str = r#"fn relay() -> None {
+    show()
+}
+
+fn show() -> None {
+    print(1)
+}
+
+relay()
+"#;
+
+#[test]
+fn forward_call_runs_three_way() {
+    let expected = henosis::eval::run(FORWARD_CALL).expect("解释器执行失败");
+    assert_eq!(expected, "1\n", "前向调用的语义基准变了：{expected:?}");
+    run_three_way("forward-call", FORWARD_CALL);
+}
+
+/// 互相调用 A↔B：两个方向各有一处「调用在前、定义在后」。
+///
+/// 前向调用修好之前，这一条在 C 后端是**两次**编译失败（`is-even` 看不到
+/// `is-odd`，`is-odd` 也看不到 `is-even`）。也顺带钉住递归返回值：
+/// 两个函数都是非 void，原型与定义的返回类型必须一致（否则是
+/// `conflicting types for 'is-odd'` 而不是 undeclared）。
+const MUTUAL_CALL: &str = r#"fn is-even(n: Integer) -> Boolean {
+    if n == 0 {
+        return true
+    }
+    return is-odd(n - 1)
+}
+
+fn is-odd(n: Integer) -> Boolean {
+    if n == 0 {
+        return false
+    }
+    return is-even(n - 1)
+}
+
+print(is-even(6))
+print(is-odd(7))
+print(is-even(3))
+"#;
+
+/// 无返回标注 + 前向调用链：`a` 调 `b`、`c` 调 `a`，三条都定义在源码里。
+///
+/// 这一条钉的是**原型与定义的返回类型必须按同一顺序结算**：`fn a() { b() }`
+/// 的签名取决于 `b` 是不是 None，若原型按「预登记表」算、定义按「已结算表」算，
+/// 就会算出两种返回类型，C 侧报的是 `conflicting types`（比 undeclared 更难查）。
+const UNANNOTATED_CHAIN: &str = r#"fn a() {
+    b()
+}
+
+fn b() {
+    print(1)
+}
+
+fn c() {
+    a()
+}
+
+c()
+"#;
+
+#[test]
+fn unannotated_forward_chain_runs_three_way() {
+    let expected = henosis::eval::run(UNANNOTATED_CHAIN).expect("解释器执行失败");
+    assert_eq!(expected, "1\n", "无标注函数链的语义基准变了：{expected:?}");
+    run_three_way("unannotated-chain", UNANNOTATED_CHAIN);
+}
+
+#[test]
+fn mutual_recursion_runs_three_way() {
+    let expected = henosis::eval::run(MUTUAL_CALL).expect("解释器执行失败");
+    assert_eq!(
+        expected, "true\ntrue\nfalse\n",
+        "互相调用的语义基准变了：{expected:?}"
+    );
+    run_three_way("mutual-call", MUTUAL_CALL);
+}
 
 /// 布尔语义：**以解释器为准**，三个后端都必须输出 true / false。
 ///
