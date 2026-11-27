@@ -606,17 +606,36 @@ impl Generator {
         match value {
             Value::Literal(literal) => Ok(Self::literal_code(literal)),
             Value::Binary { op, left, right, .. } => {
-                let symbol = Self::binop_symbol(*op)?;
+                // `??` 与取模不走通用符号表，提前分流（它们的生成形态不是 `a op b`）。
+                let symbol = if matches!(op, BinOp::Coalesce | BinOp::Mod | BinOp::Range | BinOp::RangeExclusive) {
+                    ""
+                } else {
+                    Self::binop_symbol(*op)?
+                };
                 // 字符串的 == / != 要落成 strcmp（C 里指针比较是错的）。旧路径同形。
                 // 注意：要在 shadow 成 C 代码串之前判断类型。
                 let text_compare = matches!(op, BinOp::Eq | BinOp::Ne)
                     && self.value_is_text(left)
                     && self.value_is_text(right);
+                // `??` 的临时量类型要在 left 被 shadow 成 C 代码串之前取。
+                let coalesce_opt_ty = if *op == BinOp::Coalesce {
+                    Some(self.option_ctype(left))
+                } else {
+                    None
+                };
                 let left = self.emit_value(left)?;
                 let right = self.emit_value(right)?;
                 if text_compare {
                     let compare = if *op == BinOp::Eq { "== 0" } else { "!= 0" };
                     return Ok(format!("(strcmp({left}, {right}) {compare})"));
+                }
+                // `a ?? b`：Option 的合并，旧路径用具名临时量的语句表达式。
+                if let Some(opt_ty) = coalesce_opt_ty {
+                    self.temp_seq += 1;
+                    let temp = format!("hi_t{}", self.temp_seq);
+                    return Ok(format!(
+                        "({{ {opt_ty} {temp} = {left}; {temp}.has ? {temp}.value : (hi_int)({right}); }})"
+                    ));
                 }
                 // 取模要插除零检查：`x % 2` → `(hi_check_div(2), x % 2)`（旧路径同形）。
                 if *op == BinOp::Mod {
@@ -775,6 +794,14 @@ impl Generator {
             };
             return Ok(produced);
         }
+        // 内建 / 标准库静态方法（`Math.abs` / `Integer.parse` …）。
+        if let Callee::Builtin { owner, name } = callee {
+            let mut rendered = Vec::new();
+            for arg in args {
+                rendered.push(self.emit_value(&arg.value)?);
+            }
+            return self.emit_builtin(owner, name, &rendered, args);
+        }
         // 闭包调用：`add(2, 3)` → `hi_lam_0(2, 3)`（0023：lambda 就是 C 函数）。
         if let Callee::Closure(id) = callee {
             let mut parts = Vec::new();
@@ -895,6 +922,30 @@ impl Generator {
                 callee: Callee::Closure(_),
                 ..
             } => "hi_print_int",
+            // 内建调用结果：按 builtin_return 选打印器。
+            Value::Call {
+                callee: Callee::Builtin { owner, name },
+                ..
+            } => match Self::builtin_return(owner, name) {
+                Some("hi_result") => "hi_print_result",
+                Some("hi_float") => "hi_print_float",
+                Some("const char*") => "hi_print_str",
+                // Option / 其它：`??` 会把它变成标量，直接打印的情况按 hi_int 处理。
+                _ => "hi_print_int",
+            },
+            // `??` 的结果是右侧类型（hi_int 为主）。
+            Value::Binary {
+                op: BinOp::Coalesce,
+                ..
+            } => "hi_print_int",
+            // 一元运算按操作数类型推断。
+            Value::Unary { operand, .. } => {
+                if self.value_is_float(operand) { 
+                    "hi_print_float"
+                } else {
+                    "hi_print_int"
+                }
+            }
             // 二元/一元运算：按操作数类型推断——只要有一边是 hi_float 就用浮点打印。
             Value::Binary { left, right, .. } => {
                 let float = self.value_is_float(left) || self.value_is_float(right);
@@ -928,6 +979,13 @@ impl Generator {
                 .function_returns
                 .get(name)
                 .cloned()
+                .unwrap_or_else(|| "hi_int".to_string()),
+            // 内建调用：按 owner.name 查返回类型（子集，补新内建时同步）。
+            Value::Call {
+                callee: Callee::Builtin { owner, name },
+                ..
+            } => Self::builtin_return(owner, name)
+                .map(|ty| ty.to_string())
                 .unwrap_or_else(|| "hi_int".to_string()),
             // 链式方法调用（`parts.sorted().join(" | ")`）的接收者类型要递归看。
             Value::Call {
@@ -1022,6 +1080,87 @@ impl Generator {
             ("hi_ilist", "sum") => Some("hi_int"),
             ("hi_ilist", "join") => Some("const char*"),
             _ => None,
+        }
+    }
+
+    /// 内建 / 标准库静态方法 → C 调用。
+    ///
+    /// 这段是 `cbackend.rs::emit_static_method` 的**子集**，按 `owner.name` 查表。
+    /// 覆盖率随需要增长；遇到不支持的名字报错并带上全名，方便照着补。
+    fn emit_builtin(
+        &mut self,
+        owner: &str,
+        name: &str,
+        rendered: &[String],
+        args: &[crate::ir::Arg],
+    ) -> Result<String, String> {
+        let arg0 = rendered.first().cloned().unwrap_or_default();
+        let arg1 = rendered.get(1).cloned().unwrap_or_default();
+        let produced = match (owner, name) {
+            // ---- Integer ----
+            ("Integer", "parse") => format!("hi_parse_int_result({arg0})"),
+            ("Integer", "tryParse") => format!("hi_parse_int_opt({arg0})"),
+            // ---- Math ----
+            ("Math", "abs") => {
+                // 整数与浮点走不同运行时入口（与旧路径同口径：按实参类型选）。
+                let float = args
+                    .first()
+                    .map(|arg| self.value_is_float(&arg.value))
+                    .unwrap_or(false);
+                if float {
+                    format!("hi_math_abs_float({arg0})")
+                } else {
+                    format!("hi_math_abs_int({arg0})")
+                }
+            }
+            ("Math", "sign") => format!("hi_math_sign_int({arg0})"),
+            ("Math", "round") => format!("hi_math_round_float({arg0})"),
+            ("Math", "floor") => format!("hi_math_floor_float({arg0})"),
+            ("Math", "ceil") => format!("hi_math_ceil_float({arg0})"),
+            ("Math", "trunc") => format!("hi_math_trunc_float({arg0})"),
+            ("Math", "sqrt") => format!("hi_math_sqrt({arg0})"),
+            // max / min 落成三元表达式（旧路径同形，含两边的类型强转）。
+            ("Math", "max") | ("Math", "min") => {
+                let float = args.iter().any(|arg| self.value_is_float(&arg.value));
+                let common = if float { "hi_float" } else { "hi_int" };
+                let compare = if name == "max" { ">=" } else { "<=" };
+                format!(
+                    "((({common})({arg0}) {compare} ({common})({arg1})) ? ({common})({arg0}) : ({common})({arg1}))"
+                )
+            }
+            ("Math", "gcd") => format!("hi_math_gcd({arg0}, {arg1})"),
+            _ => {
+                return Err(format!(
+                    "ir_to_c 尚未支持内建调用 `{owner}.{name}`"
+                ))
+            }
+        };
+        Ok(produced)
+    }
+    /// 内建调用的返回 C 类型（`emit_builtin` 的配套表，补新内建时两处都要加）。
+    fn builtin_return(owner: &str, name: &str) -> Option<&'static str> {
+        match (owner, name) {
+            ("Integer", "parse") => Some("hi_result"),
+            ("Integer", "tryParse") => Some("hi_opt_int"),
+            ("Math", "abs") => Some("hi_int"),
+            ("Math", "sign") | ("Math", "gcd") => Some("hi_int"),
+            ("Math", "round") | ("Math", "floor") | ("Math", "ceil") | ("Math", "trunc") => {
+                Some("hi_int")
+            }
+            ("Math", "sqrt") => Some("hi_fresult"),
+            ("Math", "max") | ("Math", "min") => Some("hi_int"),
+            _ => None,
+        }
+    }
+
+    /// `??` 左侧的 Option 类型（决定语句表达式里临时量的 C 类型）。
+    fn option_ctype(&self, value: &Value) -> String {
+        match value {
+            Value::Call {
+                callee: Callee::Builtin { owner, name },
+                ..
+            } if owner == "Integer" && name == "tryParse" => "hi_opt_int".to_string(),
+            _ => "hi_opt_int".to_string(),
         }
     }
 

@@ -16,6 +16,7 @@ const COVERED: &[&str] = &[
     "08-switch.henosis",
     "09-lambdas.henosis",
     "11-result.henosis",
+    "15-stdlib.henosis",
     "23-fill.henosis",
     "24-alias.henosis",
     "25-slist.henosis",
