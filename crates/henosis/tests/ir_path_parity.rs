@@ -9,6 +9,7 @@ const COVERED: &[&str] = &[
     "01-hello.henosis",
     "02-fib.henosis",
     "04-countdown.henosis",
+    "05-enumerate.henosis",
 ];
 
 fn runnable(name: &str) -> Option<String> {
@@ -120,6 +121,10 @@ fn inline_cases_match_direct_path() {
         (
             "for 双绑定",
             "let xs = [1, 2, 3]\nfor i, x in xs {\n    print(i)\n    print(x)\n}\n",
+        ),
+        (
+            "插值：两个变量",
+            "let i = 3\nlet x = \"abc\"\nprint(\"{i}: {x}\")\n",
         ),
     ];
     for (name, src) in cases {

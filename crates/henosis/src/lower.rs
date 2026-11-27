@@ -1585,6 +1585,68 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// 把插值字符串拆成 `Value::Interpolate`。
+    ///
+    /// 规则与 `eval.rs::interpolate` 一致：`\\{` 是字面花括号，`{expr}` 里的表达式
+    /// **重新解析**成一个独立的 AST 再下降——这是 0028 的既有口径。
+    fn lower_interpolation(&mut self, text: &str, node: &Node) -> R<Value> {
+        let mut parts = Vec::new();
+        let mut buffer = String::new();
+        let mut chars = text.char_indices().peekable();
+        while let Some((_, ch)) = chars.next() {
+            match ch {
+                '\\' => {
+                    // 转义：`\{` / `\}` / `\n` / `\t` / `\\`
+                    match chars.next() {
+                        Some((_, '{')) => buffer.push('{'),
+                        Some((_, '}')) => buffer.push('}'),
+                        Some((_, 'n')) => buffer.push('\n'),
+                        Some((_, 't')) => buffer.push('\t'),
+                        Some((_, '\\')) => buffer.push('\\'),
+                        Some((_, other)) => buffer.push(other),
+                        None => buffer.push('\\'),
+                    }
+                }
+                '{' => {
+                    if !buffer.is_empty() {
+                        parts.push(crate::ir::InterpPart::Text(std::mem::take(&mut buffer)));
+                    }
+                    let mut inner = String::new();
+                    let mut closed = false;
+                    for (_, inner_ch) in chars.by_ref() {
+                        if inner_ch == '}' {
+                            closed = true;
+                            break;
+                        }
+                        inner.push(inner_ch);
+                    }
+                    if !closed {
+                        return Err(self.err(node, "插值缺少右花括号"));
+                    }
+                    let parsed = crate::parser::parse(&inner);
+                    let Some(top) = parsed.root.children.first() else {
+                        return Err(self.err(node, format!("插值 `{inner}` 是空的")));
+                    };
+                    // 解析一个表达式得到的是 Module > ExprStmt > <expr>，要剥掉那层包装。
+                    let expression = match top.kind {
+                        NodeKind::ExprStmt => top.children.first().unwrap_or(top),
+                        _ => top,
+                    };
+                    let value = self.lower_value(expression)?;
+                    parts.push(crate::ir::InterpPart::Value(value));
+                }
+                other => buffer.push(other),
+            }
+        }
+        if !buffer.is_empty() {
+            parts.push(crate::ir::InterpPart::Text(buffer));
+        }
+        Ok(Value::Interpolate {
+            parts,
+            origin: self.origin_of(node),
+        })
+    }
+
     fn lower_literal(&mut self, node: &Node) -> R<Value> {
         let text = node.text.clone().unwrap_or_default();
         let literal = match text.as_str() {
@@ -1595,9 +1657,16 @@ impl<'a> Lowerer<'a> {
                 // 原始字符串在解析期被改写成 `\u{1}` + 原文（见 parser.rs 的 primary），
                 // 所以判据是这个标记，不是源码里的 `r` 前缀。
                 if text.starts_with('\u{1}') {
+                    // 原始字符串：不插值、不转义（0028 / LEX-08）。
                     Literal::Text(Self::unquote(&text))
                 } else if text.starts_with('"') {
-                    Literal::Text(Self::unquote(&text))
+                    // 含 `{` 的普通字符串是**插值**：拆成 [文本段, 表达式段, …]。
+                    // 转义写法 `\{` 是字面花括号，不算插值起点。
+                    let inner = Self::unquote(&text);
+                    if inner.contains('{') {
+                        return self.lower_interpolation(&inner, node);
+                    }
+                    Literal::Text(inner)
                 } else if text.starts_with('`') {
                     // 反引号可读数字（`1,000,000`）——先剥壳再走整数解析。
                     match Self::parse_int(&text) {
