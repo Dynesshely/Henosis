@@ -122,6 +122,20 @@ pub struct Backend<'a> {
     lambdas: std::collections::HashMap<String, (String, usize)>,
     /// 已生成的 lambda 函数定义
     lambda_defs: Vec<String>,
+    /// 闭包函数的 C 原型（`static 返回 hi_lam_N(形参...);`）。
+    ///
+    /// 闭包定义统一排在**用户函数体之后**（见 `emit_program` 末尾），而调用点可以
+    /// 出现在函数体 / 方法体里：
+    ///
+    /// ```henosis
+    /// let f = (x) => x + 1
+    /// fn g() -> Integer { f(1) }      // g 先发射，hi_lam_0 后发射
+    /// ```
+    ///
+    /// 只发定义就会 `call to undeclared function 'hi_lam_0'`——与 0034 修的用户函数
+    /// 原型同一条缺陷，只是漏了闭包。签名必须与定义用**同一份推导**（见
+    /// `emit_lambda_with`），否则原型与定义不一致时 C 侧报 `conflicting types`。
+    lambda_prototypes: Vec<String>,
     /// 静态数组：名字 → 元素
     arrays: Vec<(String, Vec<String>)>,
     /// comptime 块的序号：每个块拿到一组唯一的静态缓存变量名
@@ -248,6 +262,7 @@ pub fn compile(src: &str) -> Result<String, String> {
         record_field_types: std::collections::HashMap::new(),
         lambdas: std::collections::HashMap::new(),
         lambda_defs: Vec::new(),
+        lambda_prototypes: Vec::new(),
         arrays: Vec::new(),
         comptime_seq: 0,
         macro_defs: std::collections::HashMap::new(),
@@ -1786,8 +1801,14 @@ impl<'a> Backend<'a> {
             self.fn_returns.insert(self.definition_name(item), ret.clone());
             prototypes.push(self.fn_prototype(item, &ret));
         }
-        if !prototypes.is_empty() {
-            self.lines.extend(prototypes);
+        // 闭包原型（`hi_lam_N` / `hi_lamv_N`）和用户函数原型是**同一轮**、同一个位置：
+        // 闭包体要等函数体全部生成完才齐（顶层 `let f = (x) => x + 1`，而
+        // `fn g` 的函数体里调用 `f(1)`），所以这里只记下插入点，稍后回填。
+        // 位置：紧贴函数原型之后、空行之前——两条 C 路径的产物才对得上。
+        let function_prototypes = !prototypes.is_empty();
+        self.lines.extend(prototypes);
+        let proto_insert_at = self.lines.len();
+        if function_prototypes {
             self.lines.push(String::new());
         }
         // 全局变量声明必须排在所有函数定义之前（函数体里要引用它们）
@@ -1805,6 +1826,18 @@ impl<'a> Backend<'a> {
             if item.kind == NodeKind::Fn && Some(item.start) != user_main_start {
                 self.emit_fn(item)?;
             }
+        }
+        // 闭包原型的回填：此时所有函数体 / 方法体都已生成，闭包表齐了。
+        // 只发定义（下面那段）而不发原型时，定义之前的调用点就是
+        // `call to undeclared function 'hi_lam_0'`——0034 修用户函数原型时漏掉的闭包版。
+        let mut closure_prototypes = std::mem::take(&mut self.lambda_prototypes);
+        if !closure_prototypes.is_empty() {
+            // 没有用户函数原型时，空行得由这一段自己补，否则和 ir_to_c 的产物差一行。
+            if !function_prototypes {
+                closure_prototypes.push(String::new());
+            }
+            self.lines
+                .splice(proto_insert_at..proto_insert_at, closure_prototypes);
         }
         // lambda 的静态函数定义（必须在 main 之前）
         for def in std::mem::take(&mut self.lambda_defs) {
@@ -5379,6 +5412,11 @@ impl<'a> Backend<'a> {
         if expected_params.is_some() && !annotated_ret {
             ret = self.lambda_return_ctype(node);
         }
+        // 原型用**与定义同一份**签名推导（`ret` 在上面的两段推断里已结算完毕，
+        // 形参类型就是 `signature`）：先算一次、定义再算一次会算出不同的类型，
+        // C 侧报 `conflicting types for 'hi_lam_0'`。
+        self.lambda_prototypes
+            .push(format!("static {ret} {name}({});", signature.join(", ")));
         self.indent = 1;
         self.line(format!("static {ret} {name}({}) {{", signature.join(", ")));
         self.indent = 1;
@@ -5433,6 +5471,11 @@ impl<'a> Backend<'a> {
         value_ty: &str,
     ) -> Result<(String, String), String> {
         let name = format!("hi_lamv_{}", self.lambda_defs.len());
+        // 桥接函数与 `hi_lam_N` 同一处回填原型：它常作为函数指针出现在
+        // 定义之前的调用点（`hi_map_mapValues(m, hi_lamv_0)`），不声明就是
+        // `use of undeclared identifier`。
+        self.lambda_prototypes
+            .push(format!("static void {name}(hi_val *out, const hi_val *in);"));
         // 恒等（v => v）：直接搬运值槽，省一次拆箱/装箱，也避免 Boolean 的
         // 「C 侧 int / 解释器 Boolean」在往返中丢类型
         if Self::lambda_is_identity(node) {

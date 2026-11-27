@@ -63,5 +63,6 @@
 30-overloads.henosis 14 6
 31-globals-shared.henosis 7 2
 32-hyphen-and-none.henosis 4 3
+33-closure-from-function.henosis 2 2
 main.henosis 0 4
 math.henosis 4 0

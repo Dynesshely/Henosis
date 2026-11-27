@@ -215,9 +215,15 @@ impl Generator {
         self.class_methods.extend(defaults);
         self.class_methods.extend(own);
         // 先登记全局类型与名字，再决定谁提升。
+        //
+        // 闭包绑定的顶层槽（`let add = (a, b) => ...`）**不提升**：它们在产物里根本
+        // 没有 C 变量（旧路径把 lambda 绑定直接当函数名用，见 `Stmt::Assign` 里
+        // `Value::Closure` 的提前返回）。只提升不赋值会多出一行 `static hi_int add;`，
+        // 两条路径的产物就对不上。
+        let closure_bound = Self::closure_bound_slots(mir);
         for global in &mir.globals {
             self.names.insert(global.slot.0, global.name.clone());
-            if global.referenced_by_function {
+            if global.referenced_by_function && !closure_bound.contains(&global.slot.0) {
                 self.hoisted.push((Self::ctype(global.ty.clone()), global.name.clone()));
             }
             self.slot_types.insert(global.slot.0, Self::ctype(global.ty.clone()));
@@ -240,6 +246,39 @@ impl Generator {
             let params = self.signature_params(function);
             prototypes.push(format!("{ret} {}({params});", function.name));
         }
+        // 闭包（`hi_lam_N`）同样要原型：闭包定义统一排在用户函数之后，而调用点
+        // 可以出现在函数体 / 方法体里：
+        //
+        // ```henosis
+        // let f = (x) => x + 1
+        // fn g() -> Integer { f(1) }      // g 先发射，hi_lam_0 后发射
+        // ```
+        //
+        // 只发定义就是 `call to undeclared function 'hi_lam_0'`——与 0034 修的
+        // 用户函数原型同一条缺陷，只是漏了闭包。签名与 `emit_closure` **同一份推导**
+        // （形参一律 `hi_int`、返回走 `Self::ctype`），否则原型与定义不一致时
+        // C 侧报 `conflicting types`。
+        //
+        // 顺序与闭包定义的发射顺序一致（`closure_order`），两条路径的产物才对得上。
+        let mut closure_order: Vec<(usize, usize)> = self
+            .closure_names
+            .iter()
+            .map(|(id, rank)| (*rank, *id as usize))
+            .collect();
+        closure_order.sort_by_key(|(rank, _)| *rank);
+        for (rank, index) in &closure_order {
+            let closure = &mir.closures[*index];
+            let params: Vec<String> = closure
+                .params
+                .iter()
+                .map(|(_, name, _)| format!("hi_int {name}"))
+                .collect();
+            let ret = Self::ctype(closure.ret.clone());
+            prototypes.push(format!(
+                "static {ret} hi_lam_{rank}({});",
+                params.join(", ")
+            ));
+        }
         if !prototypes.is_empty() {
             self.lines.extend(prototypes);
             self.lines.push(String::new());
@@ -261,22 +300,21 @@ impl Generator {
         if !self.hoisted.is_empty() {
             self.lines.push(String::new());
         }
-        // 闭包函数体：在用户函数之前发射，**按源码顺序**（与命名一致）。
-        let mut closure_order: Vec<(usize, usize)> = self
-            .closure_names
-            .iter()
-            .map(|(id, rank)| (*rank, *id as usize))
-            .collect();
-        closure_order.sort_by_key(|(rank, _)| *rank);
-        for (rank, index) in closure_order {
-            self.emit_closure(rank, &mir.closures[index], mir)?;
-        }
         // 每个非入口函数：只发定义（原型已经在最前面统一发过一轮，见上面）。
         for (index, function) in mir.functions.iter().enumerate() {
             if Some(index) == mir.entry {
                 continue;
             }
             self.emit_function(function, mir)?;
+        }
+        // 闭包函数体：排在**用户函数之后**、`main` 之前，**按源码顺序**（与命名一致）。
+        //
+        // 早先这里排在用户函数之前——那时闭包没有原型，只能靠「先发定义」让函数里的
+        // 调用点看得见它们。原型补齐之后（见上面的 prototypes 段），顺序按旧路径
+        // （`cbackend`：函数体 → lambda 定义）走，产物才能逐字节相同。
+        // 顺序在发原型时已经算好（`closure_order`），这里直接复用。
+        for (rank, index) in closure_order {
+            self.emit_closure(rank, &mir.closures[index], mir)?;
         }
         // 入口：$script → int main(void)。
         let mut entry_body: Option<&Block> = None;
@@ -300,6 +338,42 @@ impl Generator {
         self.indent -= 1;
         self.line("}");
         Ok(())
+    }
+
+    /// 顶层被**闭包**赋过值的槽（`let add = (a, b) => ...`）。
+    ///
+    /// 这类槽在 C 产物里没有变量：旧路径把 lambda 绑定直接当函数名用
+    /// （`add(2, 3)` 生成 `hi_lam_3(2, 3)`），中间没有 `add` 这一行。
+    /// 生成侧同样跳过（见 `Stmt::Assign` 里 `Value::Closure` 的提前返回），
+    /// 所以它们也不能被提升成 `static` 全局。
+    ///
+    /// 只扫各函数体的**顶层语句**，与 `lower::fill_slot_types` 的口径一致
+    /// （闭包绑定就出现在这一层）。
+    fn closure_bound_slots(mir: &Mir) -> std::collections::HashSet<u32> {
+        let mut slots = std::collections::HashSet::new();
+        for function in &mir.functions {
+            for stmt in &function.body.stmts {
+                match stmt {
+                    Stmt::Decl {
+                        slot,
+                        init: Some(Value::Closure { .. }),
+                        ..
+                    } => {
+                        slots.insert(slot.0);
+                    }
+                    Stmt::Assign {
+                        target: Place::Slot(slot),
+                        op: None,
+                        value: Value::Closure { .. },
+                        ..
+                    } => {
+                        slots.insert(slot.0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        slots
     }
 
     /// 发射一个类方法。
