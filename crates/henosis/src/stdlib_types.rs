@@ -113,6 +113,28 @@ pub fn result_payloads(text: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// C 后端的类型名 → `docs/stdlib` 里的类型名。
+///
+/// 两个后端的类型推断都以**自己的表示**为索引（`const char*` / `hi_ilist`），
+/// 而文档用语言层的类型名（`String` / `List`）。翻译成文档名之后，
+/// 返回值就可以查共享事实源了。
+///
+/// 只列「文档里有对应类型」的那些；`hi_slist` 归到 `List` 是刻意的——
+/// 文档不区分稠密/稀疏列表，两者的实例方法集合相同。
+pub fn doc_type_of_c_ctype(ctype: &str) -> Option<&'static str> {
+    match ctype {
+        "const char*" => Some("String"),
+        "hi_ilist" | "hi_slist" => Some("List"),
+        "hi_map" => Some("Map"),
+        "hi_regex *" => Some("Regex"),
+        "hi_datetime" => Some("DateTime"),
+        "hi_duration" => Some("Duration"),
+        "hi_int" => Some("Integer"),
+        "hi_float" => Some("Number"),
+        _ => None,
+    }
+}
+
 /// 某个 `owner.name` 是否是文档记录的成员。
 ///
 /// 与 [`member_return_ty`] 分开：这个只回答「文档里有没有」，

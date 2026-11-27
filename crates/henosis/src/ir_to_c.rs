@@ -1867,6 +1867,15 @@ impl Generator {
     /// 这是 `cbackend.rs::expr_ctype` 里那一套的子集；补新方法时**两边都要加**——
     /// 否则 ir_to_c 会因「不知道返回类型」而在声明处退化成 hi_int。
     fn method_return(receiver_ty: &str, method: &str) -> Option<&'static str> {
+        // **优先查共享事实源**（`docs/stdlib` 的签名），再退回下面的手写表。
+        //
+        // 与 LLVM 侧同一个做法：文档说返回什么 → 翻译成 C 类型。
+        // 手写表里被覆盖的条目会在下一刀删掉。
+        if let Some(c_ty) = shared_method_c_type(receiver_ty, method) {
+            // `&'static str` 是这个函数的签名约束；共享表的返回值是运行时拼的，
+            // 所以只在能静态给出时才用——见 `shared_method_c_type` 的说明。
+            return Some(c_ty);
+        }
         match (receiver_ty, method) {
             ("const char*", "split") => Some("hi_slist"),
             ("const char*", "to") => Some("const char*"),
@@ -2877,3 +2886,102 @@ impl Generator {
         Ok(out)
     }
 }
+
+/// 实例方法 → C 返回类型，来源是 `docs/stdlib` 的签名（**共享事实源**）。
+///
+/// 与两个后端各自的手写表同一职责，但数据来自文档：文档说
+/// `s.split(sep) -> List<String>`，这里只负责「`List<String>` 在 C 里是 `hi_slist`」。
+fn shared_method_c_type(receiver_ty: &str, method: &str) -> Option<&'static str> {
+    let doc_ty = crate::stdlib_types::doc_type_of_c_ctype(receiver_ty)?;
+    let text = crate::stdlib_types::member_return_text(doc_ty, method)?;
+    c_type_of_doc_return(text)
+}
+
+/// 文档返回类型文本 → C 类型名（仅限能静态确定的）。
+///
+/// `None` 表示「文档说了，但 C 里没有唯一表示」——比如泛型 `T`、
+/// 或列表分稠密（`hi_ilist`）/ 稀疏（`hi_slist`）而文档不区分。
+/// **不猜**：猜错会让后续方法分派落到错误的表上。
+fn c_type_of_doc_return(text: &str) -> Option<&'static str> {
+    // Result 的各种聚合由后端按载荷决定，这里不接管。
+    if crate::stdlib_types::result_payloads(text).is_some() {
+        return None;
+    }
+    let trimmed = text.trim();
+    if trimmed.ends_with('?') {
+        return None;
+    }
+    // 列表的表示由**元素类型**决定，不是猜：`hi_slist` 存 `const char*`，
+    // `hi_ilist` 存 `hi_int`。`List<T>` 这种泛型参数文档才写不出元素类型。
+    if let Some(element) = trimmed.strip_prefix("List<").and_then(|t| t.strip_suffix('>')) {
+        return match element.trim() {
+            "String" => Some("hi_slist"),
+            "Integer" | "int" | "Number" => Some("hi_ilist"),
+            "Entry" => Some("hi_slist"),
+            _ => None,
+        };
+    }
+    match trimmed {
+        "Integer" | "int" => Some("hi_int"),
+        "String" => Some("const char*"),
+        "Boolean" => Some("int"),
+        "DateTime" => Some("hi_datetime"),
+        "Duration" => Some("hi_duration"),
+        // `Number` **不接管**：文档用它表示「可能是整数也可能是浮点」，
+        // 后端按实参/元素类型决定。`List.sum` 就是例子——文档写 `-> Number`，
+        // 而 C 后端对整数列表返回 `hi_int`，翻成 `hi_float` 会让打印器选错
+        // （`hi_print_float` vs `hi_print_int`，产物立刻不同）。
+        // 列表分稠密/稀疏、Map 的键值类型文档写不全——同样交给手写表。
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod shared_method_tests {
+    use super::*;
+
+    /// 文档能确定的方法返回类型，共享表必须答得出来。
+    ///
+    /// 每一条都是「文档写了、C 里也有唯一表示」的组合。
+    #[test]
+    fn documented_methods_map_to_c_types() {
+        let cases = [
+            ("const char*", "split", "hi_slist"),
+            ("const char*", "to", "const char*"),
+            ("hi_ilist", "join", "const char*"),
+            ("hi_regex *", "replace", "const char*"),
+            ("hi_datetime", "toIso", "const char*"),
+            ("hi_datetime", "add", "hi_datetime"),
+            ("hi_datetime", "until", "hi_duration"),
+        ];
+        for (receiver, method, expected) in cases {
+            assert_eq!(
+                shared_method_c_type(receiver, method),
+                Some(expected),
+                "{receiver} 上的 {method} 应当映射到 {expected}"
+            );
+        }
+    }
+
+    /// **文档说不清就必须返回 `None`**，不许猜。
+    ///
+    /// `List.sum` 是最典型的例子：文档写 `-> Number`（表示「可能是整数也可能是浮点」），
+    /// 而后端按元素类型返回。翻成 `hi_float` 会让整数列表的 `sum` 用浮点打印器，
+    /// 产物立刻不同（`06-collections` 实测）。
+    #[test]
+    fn ambiguous_documents_answer_none() {
+        // `Number`：二进制上是整数还是浮点由实参决定。
+        assert_eq!(shared_method_c_type("hi_ilist", "sum"), None);
+        // 泛型 `T`：`Iter.sum()` 的返回类型跟随元素。
+        assert_eq!(shared_method_c_type("hi_ilist", "fold"), None);
+        // 泛型 `List<T>`：分不清稠密/稀疏。
+        assert_eq!(shared_method_c_type("hi_ilist", "sorted"), None);
+        // 可空类型：文档写 `Integer?`，C 里有专门的 opt 聚合。
+        assert_eq!(shared_method_c_type("const char*", "indexOf"), None);
+        // 文档里没有的方法。
+        assert_eq!(shared_method_c_type("hi_datetime", "year"), None);
+        // 泛型参数 `List<K>`：文档写不出元素类型，分不清稠密/稀疏。
+        assert_eq!(shared_method_c_type("hi_map", "keys"), None);
+    }
+}
+
