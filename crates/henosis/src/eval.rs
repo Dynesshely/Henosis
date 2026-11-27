@@ -5711,6 +5711,12 @@ Log.warn("hello")
 
     #[test]
     fn log_entry_format_is_readable() {
+        // 日志级别是**进程级全局量**：其它 log 测试会改它。本测试断言的是
+        // 「info 级别的条目能被 emit」，必须与改级别的测试串行——
+        // 原先漏了这把锁，是既有的 flaky（并行跑全量时偶发失败）。
+        let _guard = crate::log::TEST_LEVEL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let src = r#"interface LogSink {
     fn emit(e: LogEntry) -> None
 }
