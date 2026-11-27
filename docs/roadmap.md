@@ -85,7 +85,7 @@
 |---|---|---|
 | P1 | `AST → MIR`（`src/lower.rs`） | ✅ `examples/runnable` **30 / 30** 可下降；`tests/lower_coverage.rs` 守护 |
 | P2 | `MIR → C`（`src/ir_to_c.rs`），与旧直译**并存** | ✅ 旧路径能编译的示例**全部**能生成，产物规范化后逐字节相同；`tests/ir_path_parity.rs` 守护 |
-| P3 | `MIR → LLVM`（`src/ir_to_llvm.rs`） | 🟡 **17 / 30** 用例的产物与 C 后端运行输出逐字节相同 |
+| P3 | `MIR → LLVM`（`src/ir_to_llvm.rs`） | 🟡 **21 / 30** 用例的产物与 C 后端运行输出逐字节相同 |
 | P4 | 旧直译路径退役 | 未开始 |
 
 P2 的判据是「两条路径的 `.c` 规范化后逐字节相同」，规范化只允许抹平三类与语义无关的差异
@@ -180,7 +180,17 @@ P2 期间在下降阶段补上的真实缺口（都不是「生成器写法问�
 `for`（区间）、二元运算与比较、类型提升、`Value::Sequence`、模块级槽、
 `Callee::Method`、列表字面量与下标读写、`.length`、`TypeLayout`（记录 / 类）、
 `Place::Field`、`Callee::Construct`、`TypeLayout::methods`（类方法 / extend / 接口默认）、
-`Stmt::Switch` + `Value::VariantValue`、`Value::Interpolate`、`for x in xs`（整数列表）。
+`Stmt::Switch` + `Value::VariantValue`、`Value::Interpolate`、`for x in xs`（整数列表）、
+`Value::Map`（`%hi_map` + `%hi_val` 值槽）、`%hi_opt_int`（可空）、`%hi_cell*`、
+16 个内建成员（Log / Cell / Math / Integer / Process / Fs）。
+
+**剩 9 个用例卡在哪**（都不是分派缺口，是表示缺口）：
+
+- `Result<…>` 一族聚合（8 项内建）：唯一消费者是**带载荷的 `switch`**
+  （`Pattern::Variant` 绑定），那一刀没落地前建了也是死代码；
+- `Time.parse` / `Time.duration`：需要 `%hi_dt_result` / `%hi_duration` + 时间库，同上；
+- `Callee::Closure`（09-lambdas、21-iter）：闭包表 + 捕获快照；
+- `Value::Comptime`（27-metaprogramming）：静态缓存槽 + 首次求值标志。
 
 **类型映射收口成 `Generator::llvm_type` 一个入口**（基元 → `ir_type_of`，具名 → 布局表），
 槽 / 签名 / 字段 / 方法 self 全走它。这是为了让「读写同一宽度」成为结构上的保证，
