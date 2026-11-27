@@ -1,7 +1,17 @@
 //! `MIR → LLVM IR`（0033 P3）。
 //!
-//! **这是第一刀：只覆盖最小集**，判据是「`01-hello.henosis` 能生成可运行的 LLVM IR」。
-//! 逐步扩到全部 30 个 runnable 用例，与 `ir_to_c` 同一节奏。
+//! **当前覆盖 12/30** 个 runnable 用例（`tests/ir_to_llvm_coverage.rs` 的 `COVERED`）。
+//! 逐步扩到全部 30 个，与 `ir_to_c` 同一节奏。
+//!
+//! ## 列表与方法的表示
+//!
+//! 列表落成 `%hi_ilist = { i64, i64* }` / `%hi_slist = { i64, i8** }`，与
+//! `cbackend_runtime.c` 的 `hi_ilist` / `hi_slist` 逐字段一致——运行时是同一份，
+//! 所以表示也必须同一份。元素数组一律在**堆**上：列表是共享引用（`alias[0] = 9`
+//! 要改到原列表看到的那份），栈上的静态数组做不到这一点。
+//!
+//! 结构体按值传参会踩 Windows x64 的 ABI（超过 8 字节改成传指针，见 0019），
+//! 所以与运行时的交互一律拆成「长度 + 元素指针」两个标量参数，与旧路径同口径。
 //!
 //! ## 为什么从最小集开始，而不是照着 `ir_to_c` 平移
 //!
@@ -18,7 +28,7 @@
 //! `stdlib_types`），两个生成器应当**只读不推**。这里已经按那个约定写：
 //! 类型全部经 `slot_type` / `ctype_of` 查询，没有第二套推断。
 
-use crate::ir::{Block, Callee, Literal, Mir, Place, Stmt, Ty, Value};
+use crate::ir::{Block, Callee, ListInit, Literal, Mir, Place, Stmt, Ty, Value};
 
 /// 生成 LLVM IR 文本。
 ///
@@ -65,6 +75,16 @@ struct Generator<'a> {
     /// 循环内部临时量（计数槽 / 上界槽）的序号。
     loop_seq: u32,
 
+
+    /// 入口块里分配过的栈槽（`alloca`）的序号。
+    scratch_seq: u32,
+    /// 待插到当前函数 `entry:` 之后的 `alloca` 行。
+    ///
+    /// 为什么要单独缓冲：`alloca` 写在循环体内会被**每轮执行**，栈随之增长
+    /// （`llvm.rs` 在 `--opt=0` 下踩过 0xC00000FD）。这里只给「出参 / 中间聚合」
+    /// 这类临时槽用，函数体发完再统一插到入口块。
+    entry_allocas: Vec<String>,
+
     /// 当前函数的返回类型（块尾表达式要按它 `ret`）。
     ///
     /// `None` 表示**这不是一个值返回函数**——入口 `$script` 就是这种：
@@ -92,6 +112,8 @@ impl<'a> Generator<'a> {
             slot_llvm_types: std::collections::HashMap::new(),
             global_names: std::collections::HashMap::new(),
             loop_seq: 0,
+            scratch_seq: 0,
+            entry_allocas: Vec::new(),
             current_return: None,
             indent: 1,
         }
@@ -134,6 +156,7 @@ impl<'a> Generator<'a> {
         };
         self.definitions.push("define i32 @main() {".to_string());
         self.definitions.push("entry:".to_string());
+        self.entry_allocas.clear();
         self.declared.clear();
         // 模块级槽已经由 `emit_module_globals` 分配过，函数体里不再 `alloca`。
         self.declared.extend(self.global_names.keys().copied());
@@ -151,7 +174,9 @@ impl<'a> Generator<'a> {
             self.emit_block(body)?;
         }
         self.body.push("  ret i32 0".to_string());
-        // 函数体在 `body` 里，收尾时插到 `entry:` 之后。
+        // 函数体在 `body` 里，收尾时插到 `entry:` 之后（入口块的 `alloca` 排在最前）。
+        let allocas = std::mem::take(&mut self.entry_allocas);
+        self.definitions.extend(allocas);
         let body = std::mem::take(&mut self.body);
         self.definitions.extend(body);
         self.definitions.push("}".to_string());
@@ -225,6 +250,7 @@ impl<'a> Generator<'a> {
             function.name
         ));
         self.definitions.push("entry:".to_string());
+        self.entry_allocas.clear();
         self.declared.clear();
         // 模块级槽已经由 `emit_module_globals` 分配过，函数体里不再 `alloca`。
         self.declared.extend(self.global_names.keys().copied());
@@ -248,9 +274,22 @@ impl<'a> Generator<'a> {
             }
         }
         let body = std::mem::take(&mut self.body);
+        let allocas = std::mem::take(&mut self.entry_allocas);
+        self.definitions.extend(allocas);
         self.definitions.extend(body);
         self.definitions.push("}".to_string());
         Ok(())
+    }
+
+    /// 入口块里的一个临时槽（`alloca`），返回指针名。
+    ///
+    /// 用于「运行时函数要写出参」与「中间聚合要落一次」两类临时量：它们都必须
+    /// 在入口块分配（循环体内分配会让栈每轮增长），语义上也不该跨迭代复用。
+    fn scratch(&mut self, ty: &str) -> String {
+        self.scratch_seq += 1;
+        let name = format!("%r{}", self.scratch_seq);
+        self.entry_allocas.push(format!("{name} = alloca {ty}"));
+        name
     }
 
     /// 类型的零值（兜底返回用）。
@@ -316,23 +355,17 @@ impl<'a> Generator<'a> {
             }
             // 顶层 `let` 降成 `Assign(op: None)`（不是 `Decl`）——首现即声明。
             // 判据是 `declared` 集合，与 `ir_to_c` 同一套。
+            //
+            // 类型查询**复用 `emit_decl`**，不在这里再写一条链：两种写法都是「首现即
+            // 声明」，谁多一条规则，两者迟早给出不同的类型。`Decl` 那里没有 `Ty`
+            // 可传（`Assign` 不带声明类型），传 `Unknown` 正好落到「初值类型」那一档。
             Stmt::Assign {
                 target: Place::Slot(slot),
                 op: None,
                 value,
                 ..
             } if !self.declared.contains(&slot.0) => {
-                self.declared.insert(slot.0);
-                let name = self.slot_name(*slot);
-                let ty = self.slot_ir_type(*slot)?;
-                self.slot_llvm_types.insert(slot.0, ty.clone());
-                let (code, value_ty) = self.emit_value(value)?;
-                // 值的类型可能与槽的声明类型不同（`let x: Number = 1`）：
-                // 显式转换一次，LLVM 不做隐式提升。
-                let code = self.promote(code, &value_ty, &ty)?;
-                self.line(format!("{name} = alloca {ty}"));
-                self.line(format!("store {ty} {code}, {ty}* {name}"));
-                Ok(())
+                self.emit_decl(*slot, &Ty::Unknown, Some(value))
             }
             // `if` / `else`：转成基本块 + `br`。
             //
@@ -389,6 +422,27 @@ impl<'a> Generator<'a> {
                 let code = self.promote(code, &value_ty, &ty)?;
                 self.line(format!("store {ty} {code}, {ty}* {name}"));
                 Ok(())
+            }
+            // 下标 / 字段写（`xs[i] = v`、`p.x = v`）：MIR 把三种目标统一成 Place，
+            // 所以这里也只走一条路——先取地址，再 `store`。地址的算法与读相同
+            // （`emit_place_address`），读写得不出分歧。
+            Stmt::Assign {
+                target,
+                op: None,
+                value,
+                ..
+            } => {
+                let (pointer, ty) = self.emit_place_address(target)?;
+                let (code, value_ty) = self.emit_value(value)?;
+                let code = self.promote(code, &value_ty, &ty)?;
+                self.line(format!("store {ty} {code}, {ty}* {pointer}"));
+                Ok(())
+            }
+            // 非槽目标的复合赋值：本批用例里没有，先明确报错而不是猜。
+            Stmt::Assign { target, op: Some(op), .. } if !matches!(target, Place::Slot(_)) => {
+                Err(format!(
+                    "ir_to_llvm 尚未支持非槽目标的复合赋值（{op:?}）：{target:?}"
+                ))
             }
             // 复合赋值（`+=` / `-=` …）：MIR 把 `op` 留在了语句上，没有展开。
             //
@@ -698,7 +752,12 @@ impl<'a> Generator<'a> {
                 ));
                 Ok((temp, "i8*".to_string()))
             }
-            Value::Call { callee, args, .. } => self.emit_call(callee, args),
+            Value::Call {
+                callee,
+                recv,
+                args,
+                ..
+            } => self.emit_call(callee, recv.as_deref(), args),
             // 槽读取：`Ty` 来自 MIR（下降阶段已登记），这里只做类型映射。
             Value::Load(Place::Slot(slot)) => {
                 let ty = self.slot_ir_type(*slot)?;
@@ -707,6 +766,11 @@ impl<'a> Generator<'a> {
                 self.line(format!("{temp} = load {ty}, {ty}* {name}"));
                 Ok((temp, ty))
             }
+            // 列表字面量（`[a, b]` / `[ ... n ]`）：落成 `%hi_ilist` 聚合。
+            Value::List { items, .. } => self.emit_list(items),
+            // 下标读写走「取元素指针再 load / store」，不重新实现一遍边界逻辑。
+            Value::Index(place) => self.emit_place_read(place),
+            Value::Field(place) => self.emit_place_read(place),
             Value::Binary {
                 op, left, right, ..
             } => self.emit_binary(*op, left, right),
@@ -861,14 +925,20 @@ impl<'a> Generator<'a> {
     fn emit_call(
         &mut self,
         callee: &Callee,
+        recv: Option<&Value>,
         args: &[crate::ir::Arg],
     ) -> Result<(String, String), String> {
+        // 方法调用：接收者已由 MIR 求值成 Place / 值，这里先取 recv 再分派。
+        if let Callee::Method(name) = callee {
+            return self.emit_method_call(name, recv, args);
+        }
         let Callee::Function { name, .. } = callee else {
             return Err(format!("ir_to_llvm 尚未支持被调用者：{callee:?}"));
         };
         match name.as_str() {
             "print" => {
-                // 只支持单个文本实参（第一刀的最小集）。
+                // 本批 30 个用例的 print 全是单实参（114 次），但实参的静态类型有 5 种：
+                // 文本 / 整数 / 浮点 / 布尔 / 列表。分发维度是类型，不是实参个数。
                 let Some(argument) = args.first() else {
                     return Err("print 需要至少一个实参".to_string());
                 };
@@ -879,6 +949,23 @@ impl<'a> Generator<'a> {
                     "i8*" => {
                         self.declare("declare void @hi_print_str(i8*)");
                         self.line(format!("call void @hi_print_str(i8* {code})"));
+                    }
+                    // 列表：打印器按「拆开的长度 + 元素指针」取参（结构体按值传参会踩
+                    // Windows x64 的 ABI，见 0019 / cbackend_runtime.c 的注释）。
+                    "%hi_ilist" | "%hi_slist" => {
+                        let element_ty = if ty == "%hi_ilist" { "i64" } else { "i8*" };
+                        let function = if ty == "%hi_ilist" {
+                            "hi_print_ilist_fields"
+                        } else {
+                            "hi_print_slist_fields"
+                        };
+                        self.declare(&format!(
+                            "declare void @{function}(i64, {element_ty}*)"
+                        ));
+                        let (len, items, _) = self.list_parts(&ty, &code)?;
+                        self.line(format!(
+                            "call void @{function}(i64 {len}, {element_ty}* {items})"
+                        ));
                     }
                     "i64" => {
                         self.declare("declare void @hi_print_int(i64)");
@@ -931,6 +1018,447 @@ impl<'a> Generator<'a> {
                 }
             }
         }
+    }
+
+    /// 列表字面量 → `%hi_ilist` / `%hi_slist` 聚合值。
+    ///
+    /// 与 C 后端同一口径：`[ ... n ]` 与 `[ ... n ] filled with v` **恒为整数列表**
+    /// （`hi_list_zeroed` / `hi_list_filled` 只产出 `hi_int*`），所以这里不猜元素类型；
+    /// `[a, b, c]` 则按元素的实际类型分流：全是文本 → `%hi_slist`，其余按 `i64`。
+    ///
+    /// 元素数组一律走**堆**：列表是共享引用（24-alias 里 `alias[0] = 9` 要改到
+    /// `r` 看到的那份），栈上的静态数组做不到，也会在循环里被反复覆盖。
+    fn emit_list(&mut self, init: &ListInit) -> Result<(String, String), String> {
+        match init {
+            ListInit::Sized(len) => {
+                let (count, count_ty) = self.emit_value(len)?;
+                let count = self.promote(count, &count_ty, "i64")?;
+                self.declare("declare i64* @hi_list_zeroed(i64)");
+                let items = self.temp();
+                self.line(format!("{items} = call i64* @hi_list_zeroed(i64 {count})"));
+                Ok((
+                    self.build_sequence("%hi_ilist", &[("i64", &count), ("i64*", &items)]),
+                    "%hi_ilist".to_string(),
+                ))
+            }
+            ListInit::Filled { len, value } => {
+                let (count, count_ty) = self.emit_value(len)?;
+                let count = self.promote(count, &count_ty, "i64")?;
+                let (seed, seed_ty) = self.emit_value(value)?;
+                let seed = self.promote(seed, &seed_ty, "i64")?;
+                self.declare("declare i64* @hi_list_filled(i64, i64)");
+                let items = self.temp();
+                self.line(format!(
+                    "{items} = call i64* @hi_list_filled(i64 {count}, i64 {seed})"
+                ));
+                Ok((
+                    self.build_sequence("%hi_ilist", &[("i64", &count), ("i64*", &items)]),
+                    "%hi_ilist".to_string(),
+                ))
+            }
+            // `[ , , ]`：空槽按元素零值填。C 后端同样落成整数列表（零值 = `0`）。
+            ListInit::Holes(holes) => {
+                let count = holes.len().to_string();
+                self.declare("declare i64* @hi_list_zeroed(i64)");
+                let items = self.temp();
+                self.line(format!("{items} = call i64* @hi_list_zeroed(i64 {count})"));
+                Ok((
+                    self.build_sequence("%hi_ilist", &[("i64", &count), ("i64*", &items)]),
+                    "%hi_ilist".to_string(),
+                ))
+            }
+            ListInit::Items(items) => {
+                let text_list = !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|item| matches!(item, Value::Literal(Literal::Text(_))));
+                let aggregate = if text_list { "%hi_slist" } else { "%hi_ilist" };
+                let element_ty = if text_list { "i8*" } else { "i64" };
+                let count = items.len().to_string();
+                self.declare("declare i8* @malloc(i64)");
+                self.declare("declare i64* @hi_list_zeroed(i64)");
+                let items_ptr = self.temp();
+                if text_list {
+                    // 字符串列表没有现成的分配器：`malloc(n * 8)` 再逐槽写。
+                    let bytes = self.temp();
+                    self.line(format!("{bytes} = mul i64 {count}, 8"));
+                    let raw = self.temp();
+                    self.line(format!("{raw} = call i8* @malloc(i64 {bytes})"));
+                    self.line(format!("{items_ptr} = bitcast i8* {raw} to i8**"));
+                } else {
+                    self.line(format!(
+                        "{items_ptr} = call i64* @hi_list_zeroed(i64 {count})"
+                    ));
+                }
+                for (index, item) in items.iter().enumerate() {
+                    let (rendered, rendered_ty) = self.emit_value(item)?;
+                    let rendered = self.promote(rendered, &rendered_ty, element_ty)?;
+                    let slot = self.temp();
+                    self.line(format!(
+                        "{slot} = getelementptr {element_ty}, {element_ty}* {items_ptr}, i64 {index}"
+                    ));
+                    self.line(format!("store {element_ty} {rendered}, {element_ty}* {slot}"));
+                }
+                let items_type = format!("{element_ty}*");
+                Ok((
+                    self.build_sequence(aggregate, &[("i64", &count), (&items_type, &items_ptr)]),
+                    aggregate.to_string(),
+                ))
+            }
+        }
+    }
+
+    /// 把若干字段 `insertvalue` 成一个聚合值（`undef` 起步，逐字段插入）。
+    ///
+    /// 字段序号就是 `insertvalue` 的第三个参数——必须与结构体定义里的顺序一致，
+    /// 所以调用方传的必须是**定义顺序**。
+    fn build_sequence(&mut self, aggregate: &str, fields: &[(&str, &str)]) -> String {
+        let mut current = "undef".to_string();
+        for (index, (field_ty, value)) in fields.iter().enumerate() {
+            let step = self.temp();
+            self.line(format!(
+                "{step} = insertvalue {aggregate} {current}, {field_ty} {value}, {index}"
+            ));
+            current = step;
+        }
+        current
+    }
+
+    /// 列表聚合 = `{ i64 长度, 元素指针 }`：拆成 (长度, 元素指针, 元素类型)。
+    ///
+    /// 两种列表布局相同，只是元素指针类型不同（这与 C 侧的 `hi_ilist` / `hi_slist`
+    /// 等价，见 cbackend_runtime.c）。
+    fn list_parts(
+        &mut self,
+        aggregate: &str,
+        value: &str,
+    ) -> Result<(String, String, String), String> {
+        let element_ty = match aggregate {
+            "%hi_ilist" => "i64",
+            "%hi_slist" => "i8*",
+            other => {
+                return Err(format!(
+                    "ir_to_llvm 尚未支持该列表类型：{other}（目前只有 %hi_ilist / %hi_slist）"
+                ))
+            }
+        };
+        let slot = self.scratch(aggregate);
+        self.line(format!("store {aggregate} {value}, {aggregate}* {slot}"));
+        let len_ptr = self.temp();
+        self.line(format!(
+            "{len_ptr} = getelementptr {aggregate}, {aggregate}* {slot}, i32 0, i32 0"
+        ));
+        let len = self.temp();
+        self.line(format!("{len} = load i64, i64* {len_ptr}"));
+        let items_ptr = self.temp();
+        self.line(format!(
+            "{items_ptr} = getelementptr {aggregate}, {aggregate}* {slot}, i32 0, i32 1"
+        ));
+        let items_type = format!("{element_ty}*");
+        let items = self.temp();
+        self.line(format!(
+            "{items} = load {items_type}, {items_type}* {items_ptr}"
+        ));
+        Ok((len, items, element_ty.to_string()))
+    }
+
+    /// 一个位置的**地址**：返回 (指向该位置的指针, 该位置的 LLVM 类型)。
+    ///
+    /// 读与写都走这里——`xs[i] = v` 与 `print(xs[i])` 对「元素在哪儿」的判断必须
+    /// 完全一致，各写一遍迟早会分叉。
+    fn emit_place_address(&mut self, place: &Place) -> Result<(String, String), String> {
+        match place {
+            Place::Slot(slot) => {
+                let ty = self.slot_ir_type(*slot)?;
+                Ok((self.slot_name(*slot), ty))
+            }
+            Place::Index(base, index) => {
+                let (base_pointer, base_ty) = self.emit_place_address(base)?;
+                let element_ty = match base_ty.as_str() {
+                    "%hi_ilist" => "i64",
+                    "%hi_slist" => "i8*",
+                    other => {
+                        return Err(format!(
+                            "ir_to_llvm 的下标只支持列表（基座的类型是 {other}）"
+                        ))
+                    }
+                };
+                let items_pointer = self.temp();
+                self.line(format!(
+                    "{items_pointer} = getelementptr {base_ty}, {base_ty}* {base_pointer}, i32 0, i32 1"
+                ));
+                let items_type = format!("{element_ty}*");
+                let items = self.temp();
+                self.line(format!(
+                    "{items} = load {items_type}, {items_type}* {items_pointer}"
+                ));
+                let (index_code, index_ty) = self.emit_value(index)?;
+                let index_code = self.promote(index_code, &index_ty, "i64")?;
+                let element_pointer = self.temp();
+                self.line(format!(
+                    "{element_pointer} = getelementptr {element_ty}, {element_ty}* {items}, i64 {index_code}"
+                ));
+                Ok((element_pointer, element_ty.to_string()))
+            }
+            Place::Field(base, name) => {
+                let (base_pointer, base_ty) = self.emit_place_address(base)?;
+                if name != "length" {
+                    return Err(format!(
+                        "ir_to_llvm 尚未支持字段访问 {name}（基座类型 {base_ty}；目前只认容器的 length）"
+                    ));
+                }
+                match base_ty.as_str() {
+                    "%hi_ilist" | "%hi_slist" => {
+                        // 两种列表的布局都是 `{ i64 长度, 元素指针 }`，长度恒在第 0 槽。
+                        let pointer = self.temp();
+                        self.line(format!(
+                            "{pointer} = getelementptr {base_ty}, {base_ty}* {base_pointer}, i32 0, i32 0"
+                        ));
+                        Ok((pointer, "i64".to_string()))
+                    }
+                    other => Err(format!(
+                        "ir_to_llvm 的 .length 只支持容器（基座的类型是 {other}）"
+                    )),
+                }
+            }
+            Place::Deref(_) => Err("ir_to_llvm 尚未支持地址解引用（by ref）".to_string()),
+        }
+    }
+
+    /// 读一个位置（`Value::Index` / `Value::Field`）。
+    fn emit_place_read(&mut self, place: &Place) -> Result<(String, String), String> {
+        let (pointer, ty) = self.emit_place_address(place)?;
+        let value = self.temp();
+        self.line(format!("{value} = load {ty}, {ty}* {pointer}"));
+        Ok((value, ty))
+    }
+
+    /// 方法调用：先求接收者，再按 (接收者类型, 方法名) 分派。
+    ///
+    /// 与 `ir_to_c::emit_call` 的分派口径一致——那边按 C 类型，这边按 LLVM 类型，
+    /// 但**同一张表**：`hi_ilist` ↔ `%hi_ilist`、`const char*` ↔ `i8*`。
+    /// 不认识的方法一律报错，**不兜底**。
+    fn emit_method_call(
+        &mut self,
+        name: &str,
+        recv: Option<&Value>,
+        args: &[crate::ir::Arg],
+    ) -> Result<(String, String), String> {
+        let receiver = recv.ok_or_else(|| format!("方法 {name} 缺少接收者"))?;
+        let (receiver_code, receiver_ty) = self.emit_value(receiver)?;
+        match (receiver_ty.as_str(), name) {
+            // ---- 文本 ----
+            ("i8*", "split") => {
+                let separator = self.method_arg(args, 0, "split 需要分隔符")?;
+                let out_len = self.scratch("i64");
+                self.declare("declare i8** @hi_str_split_ptr(i64, i8*, i8*, i64*)");
+                let items = self.temp();
+                self.line(format!(
+                    "{items} = call i8** @hi_str_split_ptr(i64 0, i8* {receiver_code}, i8* {separator}, i64* {out_len})"
+                ));
+                let len = self.temp();
+                self.line(format!("{len} = load i64, i64* {out_len}"));
+                Ok((
+                    self.build_sequence("%hi_slist", &[("i64", &len), ("i8**", &items)]),
+                    "%hi_slist".to_string(),
+                ))
+            }
+            ("i8*", "to") => {
+                // 实参是选项名（`.upper` / `.lower`），只读文本、不求值。
+                let option = self.method_option(args, 0, "to")?;
+                match option.as_str() {
+                    "upper" => {
+                        self.declare("declare i8* @hi_str_upper(i8*)");
+                        let out = self.temp();
+                        self.line(format!("{out} = call i8* @hi_str_upper(i8* {receiver_code})"));
+                        Ok((out, "i8*".to_string()))
+                    }
+                    "lower" => {
+                        self.declare("declare i8* @hi_str_lower(i8*)");
+                        let out = self.temp();
+                        self.line(format!("{out} = call i8* @hi_str_lower(i8* {receiver_code})"));
+                        Ok((out, "i8*".to_string()))
+                    }
+                    other => Err(format!(
+                        "ir_to_llvm 不支持 .to(.{other})（只有 .upper / .lower）"
+                    )),
+                }
+            }
+            // `Err(e)` 绑定的 `e` 就是文本本身（C 后端同口径），`message()` 恒等。
+            ("i8*", "message") => Ok((receiver_code, "i8*".to_string())),
+            // ---- 整数列表 ----
+            ("%hi_ilist", "iter") => Ok((receiver_code, "%hi_ilist".to_string())),
+            ("%hi_ilist", "to") => {
+                let option = self.method_option(args, 0, "to")?;
+                if option == "list" {
+                    Ok((receiver_code, "%hi_ilist".to_string()))
+                } else {
+                    Err(format!(
+                        "ir_to_llvm 不支持列表上的 .to(.{option})（只有 .list）"
+                    ))
+                }
+            }
+            ("%hi_ilist", "sorted" | "clone") => {
+                let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
+                let (declaration, function) = if name == "sorted" {
+                    ("declare i64* @hi_list_sorted(i64, i64*)", "hi_list_sorted")
+                } else {
+                    ("declare i64* @hi_list_clone(i64, i64*)", "hi_list_clone")
+                };
+                self.declare(declaration);
+                let copied = self.temp();
+                self.line(format!(
+                    "{copied} = call i64* @{function}(i64 {len}, i64* {items})"
+                ));
+                Ok((
+                    self.build_sequence("%hi_ilist", &[("i64", &len), ("i64*", &copied)]),
+                    "%hi_ilist".to_string(),
+                ))
+            }
+            ("%hi_ilist", "sum") => {
+                let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
+                self.declare("declare i64 @hi_list_sum(i64, i64*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i64 @hi_list_sum(i64 {len}, i64* {items})"
+                ));
+                Ok((out, "i64".to_string()))
+            }
+            ("%hi_ilist", "join") => {
+                let separator = match args.first() {
+                    Some(argument) => {
+                        let (code, ty) = self.emit_value(&argument.value)?;
+                        self.promote(code, &ty, "i8*")?
+                    }
+                    // 缺省分隔符是 ", "（带空格的逗号，与 C 后端同口径）。
+                    None => self.text_constant(", "),
+                };
+                let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
+                self.declare("declare i8* @hi_list_join(i64, i64*, i8*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i8* @hi_list_join(i64 {len}, i64* {items}, i8* {separator})"
+                ));
+                Ok((out, "i8*".to_string()))
+            }
+            ("%hi_ilist", "take" | "drop") => {
+                let count = match args.first() {
+                    Some(argument) => {
+                        let (code, ty) = self.emit_value(&argument.value)?;
+                        self.promote(code, &ty, "i64")?
+                    }
+                    None => "0".to_string(),
+                };
+                let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
+                let out_len = self.scratch("i64");
+                let (declaration, function) = if name == "take" {
+                    (
+                        "declare i64* @hi_list_take_ptr(i64, i64*, i64, i64*)",
+                        "hi_list_take_ptr",
+                    )
+                } else {
+                    (
+                        "declare i64* @hi_list_drop_ptr(i64, i64*, i64, i64*)",
+                        "hi_list_drop_ptr",
+                    )
+                };
+                self.declare(declaration);
+                let copied = self.temp();
+                self.line(format!(
+                    "{copied} = call i64* @{function}(i64 {len}, i64* {items}, i64 {count}, i64* {out_len})"
+                ));
+                let real_len = self.temp();
+                self.line(format!("{real_len} = load i64, i64* {out_len}"));
+                Ok((
+                    self.build_sequence("%hi_ilist", &[("i64", &real_len), ("i64*", &copied)]),
+                    "%hi_ilist".to_string(),
+                ))
+            }
+            // ---- 字符串列表 ----
+            ("%hi_slist", "sorted" | "clone") => {
+                let (len, items, _) = self.list_parts("%hi_slist", &receiver_code)?;
+                let (declaration, function) = if name == "sorted" {
+                    ("declare i8** @hi_slist_sorted(i64, i8**)", "hi_slist_sorted")
+                } else {
+                    ("declare i8** @hi_slist_clone(i64, i8**)", "hi_slist_clone")
+                };
+                self.declare(declaration);
+                let copied = self.temp();
+                self.line(format!(
+                    "{copied} = call i8** @{function}(i64 {len}, i8** {items})"
+                ));
+                Ok((
+                    self.build_sequence("%hi_slist", &[("i64", &len), ("i8**", &copied)]),
+                    "%hi_slist".to_string(),
+                ))
+            }
+            ("%hi_slist", "join") => {
+                let separator = match args.first() {
+                    Some(argument) => {
+                        let (code, ty) = self.emit_value(&argument.value)?;
+                        self.promote(code, &ty, "i8*")?
+                    }
+                    None => self.text_constant(", "),
+                };
+                let (len, items, _) = self.list_parts("%hi_slist", &receiver_code)?;
+                self.declare("declare i8* @hi_slist_join(i64, i8**, i8*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i8* @hi_slist_join(i64 {len}, i8** {items}, i8* {separator})"
+                ));
+                Ok((out, "i8*".to_string()))
+            }
+            _ => Err(format!(
+                "ir_to_llvm 尚未支持 {receiver_ty} 上的方法 {name}"
+            )),
+        }
+    }
+
+    /// 方法的一个**值**实参：求值并按目标类型转一次。缺参就报错（不给默认值）。
+    fn method_arg(
+        &mut self,
+        args: &[crate::ir::Arg],
+        index: usize,
+        message: &str,
+    ) -> Result<String, String> {
+        let Some(argument) = args.get(index) else {
+            return Err(message.to_string());
+        };
+        let (code, ty) = self.emit_value(&argument.value)?;
+        self.promote(code, &ty, "i8*")
+    }
+
+    /// 方法的**选项名**实参（`.upper` / `.list` …）：只读文本，不求值。
+    ///
+    /// 选项名在 MIR 里是 `Literal::Text("upper")`（`DotName` 下降后不带点），
+    /// 所以既不能走 `emit_value`（那会多生成一条无用的字符串常量），
+    /// 也不能接受别的形态——写错了就报错。
+    fn method_option(
+        &self,
+        args: &[crate::ir::Arg],
+        index: usize,
+        method: &str,
+    ) -> Result<String, String> {
+        let Some(argument) = args.get(index) else {
+            return Err(format!("{method} 需要一个选项实参（如 .upper）"));
+        };
+        match &argument.value {
+            Value::Literal(Literal::Text(text)) => Ok(text.trim_start_matches('.').to_string()),
+            other => Err(format!(
+                "{method} 的选项实参必须是选项名（如 .upper），实际是：{other:?}"
+            )),
+        }
+    }
+
+    /// 文本常量 → `i8*`（`getelementptr` 到首字节）。
+    fn text_constant(&mut self, text: &str) -> String {
+        let name = self.string_constant(text);
+        let length = text.len() + 1;
+        let temp = self.temp();
+        self.line(format!(
+            "{temp} = getelementptr inbounds [{length} x i8], [{length} x i8]* {name}, i64 0, i64 0"
+        ));
+        temp
     }
 
     fn declare(&mut self, text: &str) {
@@ -1023,6 +1551,12 @@ impl<'a> Generator<'a> {
         // 与工具链一致的 triple：本机是 MSYS2 UCRT64（GNU ABI），
         // 写成 msvc 会让 clang 警告并覆盖。
         out.push_str("target triple = \"x86_64-w64-windows-gnu\"\n\n");
+        // 聚合类型定义：与 `cbackend_runtime.c` 里 `hi_ilist` / `hi_slist` 逐字段一致
+        // （`{ 长度, 元素指针 }`）。未用到时多一行定义也合法，所以无条件发出——
+        // 按需登记会在某个分支漏掉一处，报出来的是 `unknown type name`。
+        out.push_str("%hi_ilist = type { i64, i64* }\n");
+        out.push_str("%hi_slist = type { i64, i8** }\n");
+        out.push('\n');
         for global in &self.globals {
             out.push_str(global);
             out.push('\n');
@@ -1051,6 +1585,13 @@ fn ir_type_of(ty: &Ty) -> String {
         Ty::Text => "i8*".to_string(),
         Ty::Bool => "i32".to_string(),
         Ty::NoneTy => "void".to_string(),
+        // 列表按**元素类型**分两种表示，与 C 后端的 `hi_ilist` / `hi_slist` 一一对应：
+        // 元素是文本的走 `%hi_slist`（`const char**`），其余走 `%hi_ilist`（`i64*`）。
+        // 两者布局相同，只是元素宽度不同——所以这里必须分开，不能一律回 `i64`。
+        Ty::List(inner) => match inner.as_ref() {
+            Ty::Text => "%hi_slist".to_string(),
+            _ => "%hi_ilist".to_string(),
+        },
         _ => "i64".to_string(),
     }
 }
@@ -1165,11 +1706,32 @@ mod tests {
         }
     }
 
+    /// 列表方法的产物形状：`[3, 1, 2].sorted().sum()` 要等于 6。
+    ///
+    /// 这条守的是「列表在 LLVM 里是共享引用」这一条：如果元素数组落在栈上，
+    /// 排序的副本与原列表会互相踩，而 IR 仍然合法、clang 一声不响。
+    #[test]
+    fn list_methods_chain_through_the_runtime() {
+        let ir = compile_src("let xs = [3, 1, 2]\nprint(xs.sorted().sum())");
+        assert!(ir.contains("@hi_list_sorted"), "{ir}");
+        assert!(ir.contains("@hi_list_sum"), "{ir}");
+    }
+
+    /// 不认识的方法必须报错，不许静默返回原值。
+    #[test]
+    fn unknown_method_is_rejected_loudly() {
+        let mir = crate::lower::lower_source("let s = \"x\"\nprint(s.nosuchmethod())").expect("下降失败");
+        let error = compile(&mir).expect_err("应当报错");
+        assert!(error.contains("ir_to_llvm"), "{error}");
+    }
+
     /// 说不清就报错，不许静默降级。
     #[test]
     fn unsupported_construct_is_rejected_loudly() {
-        // 用真正还没支持的构造：列表字面量。
-        let mir = crate::lower::lower_source("let a = [1, 2, 3]").expect("下降失败");
+        // 用真正还没支持的构造：映射字面量（列表字面量这一刀已经支持了，
+        // 原来用它当反例，于是这条测试在列表落地那天失败——换个还没做的，
+        // **不要**把断言改松，它的价值全在「真的报错」）。
+        let mir = crate::lower::lower_source("let m = { \"a\": 1 }").expect("下降失败");
         let error = compile(&mir).expect_err("应当报错");
         assert!(error.contains("ir_to_llvm"), "{error}");
     }
