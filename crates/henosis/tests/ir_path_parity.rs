@@ -8,12 +8,19 @@ use std::path::Path;
 const COVERED: &[&str] = &[
     "01-hello.henosis",
     "02-fib.henosis",
+    "03-sum.henosis",
     "04-countdown.henosis",
     "05-enumerate.henosis",
+    "06-collections.henosis",
     "07-records.henosis",
     "08-switch.henosis",
     "11-result.henosis",
+    "23-fill.henosis",
+    "24-alias.henosis",
     "25-slist.henosis",
+    // 30-overloads 尚未覆盖：旧路径把重载决议后的函数名编码成 `show__1_Integer`，
+    // 而 MIR 里的 `Callee::Function { sig: None }` 还没带上决议信息。
+    // 补重载编码后再加回来。
 ];
 
 fn runnable(name: &str) -> Option<String> {

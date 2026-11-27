@@ -1122,14 +1122,11 @@ impl<'a> Lowerer<'a> {
                 }
             }
             NodeKind::Lambda => self.lower_lambda(node),
-            // `[ ... n ] filled with v` 的 filled 部分：AST 是 ListFill 子节点。
-            NodeKind::ListFill => {
-                let value = node
-                    .children
-                    .first()
-                    .ok_or_else(|| self.err(node, "filled with 缺少初值"))?;
-                self.lower_value(value)
-            }
+            // `[ ... n ]` 与 `[ ... n ] filled with v`：AST 都是 ListFill。
+            //
+            // 这个节点此前被误当成「filled 的初值」——那只在 `with N parts` 一类
+            // 语法里才成立。`[ ... n ]` 在值位置就是**定长列表构造**。
+            NodeKind::ListFill => self.lower_list_fill(node),
             // `quote { ... }` 的产物是一段源码文本（0026），已在 AST 层定型。
             // `quote { ... }`：AST 是 Quote > Block > 语句。内容按**源码切片**取
             // （`meta.rs` 的 quote_text 同法），这样保留用户写下的原文，不用重建。
@@ -1631,6 +1628,32 @@ impl<'a> Lowerer<'a> {
             origin: self.origin_of(node),
         })
     }
+    /// `[ ... n ]` / `[ ... n ] filled with v`：AST 是 `ListFill`。
+    ///
+    /// `[ ... n ]` 的 children 是长度表达式；`filled with v` 时多一个初值。
+    /// 注意判据是**子节点个数**，不是 text——text 里两种形态都含 `...`。
+    fn lower_list_fill(&mut self, node: &Node) -> R<Value> {
+        let len = node
+            .children
+            .first()
+            .ok_or_else(|| self.err(node, "[ ... n ] 缺少长度"))?;
+        let len = self.lower_value(len)?;
+        let items = match node.children.get(1) {
+            Some(value) => {
+                let value = self.lower_value(value)?;
+                crate::ir::ListInit::Filled {
+                    len: Box::new(len),
+                    value: Box::new(value),
+                }
+            }
+            None => crate::ir::ListInit::Sized(Box::new(len)),
+        };
+        Ok(Value::List {
+            items,
+            origin: self.origin_of(node),
+        })
+    }
+
     /// `[a, b]` / `[ ... n ]` / `[ ... n ] filled with v` / `[ , , ]`。
     ///
     /// 四种形态分别对应 `ListInit` 的四个变体（见 ir.rs）。

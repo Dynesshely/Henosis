@@ -305,6 +305,12 @@ impl Generator {
                     Value::Literal(Literal::Float(_)) => {
                         self.slot_types.insert(slot.0, "hi_float".to_string());
                     }
+                    // 初值是读另一个槽（别名）→ 继承那个槽的类型。
+                    Value::Load(Place::Slot(source)) => {
+                        if let Some(ty) = self.slot_types.get(&source.0).cloned() {
+                            self.slot_types.insert(slot.0, ty);
+                        }
+                    }
                     // 初值是方法调用 → 按方法返回类型定槽的类型。
                     Value::Call {
                         callee: Callee::Method(name),
@@ -361,14 +367,44 @@ impl Generator {
                 body,
                 ..
             } => {
-                let list = self.emit_value(iterable)?;
+                // 区间循环：`for n in 1...10` → `for (hi_t1 = 1; hi_t1 <= 10; hi_t1++)`。
+                // 两端都要先求值成 C 表达式（旧路径同形，边界不入临时量）。
+                if let Value::Binary { op, left, right, .. } = iterable {
+                    if matches!(op, BinOp::Range | BinOp::RangeExclusive) {
+                        let lo = self.emit_value(left)?;
+                        let hi = self.emit_value(right)?;
+                        self.temp_seq += 1;
+                        let counter = format!("hi_t{}", self.temp_seq);
+                        let compare = if *op == BinOp::Range { "<=" } else { "<" };
+                        self.line(format!(
+                            "for (hi_int {counter} = {lo}; {counter} {compare} {hi}; {counter}++) {{"
+                        ));
+                        self.indent += 1;
+                        if let Some((slot, name)) = index_slot {
+                            self.names.insert(slot.0, name.clone());
+                            self.slot_types.insert(slot.0, "hi_int".to_string());
+                            self.line(format!("hi_int {name} = {counter};"));
+                        }
+                        let (item_slot_id, item_name) = item_slot;
+                        self.names.insert(item_slot_id.0, item_name.clone());
+                        self.slot_types.insert(item_slot_id.0, "hi_int".to_string());
+                        self.line(format!("hi_int {item_name} = {counter};"));
+                        self.line("{");
+                        self.indent += 1;
+                        self.emit_block(body, mir)?;
+                        self.indent -= 1;
+                        self.line("}");
+                        self.indent -= 1;
+                        self.line("}");
+                        return Ok(());
+                    }
+                }
                 // 接收者要先落到一个临时量上，因为后面要用 `<recv>.len` 与 `<recv>.items[i]`。
                 let receiver = if let Value::Load(Place::Slot(slot)) = iterable {
                     self.slot_name(*slot, mir)?
                 } else {
                     return Err("ir_to_c 目前只支持 `for x in <变量>` 形态".to_string());
                 };
-                let _ = list;
                 self.temp_seq += 1;
                 let counter = format!("hi_t{}", self.temp_seq);
                 self.line(format!(
@@ -393,6 +429,24 @@ impl Generator {
                 self.line("}");
                 self.indent -= 1;
                 self.line("}");
+                Ok(())
+            }
+            // 下标 / 字段赋值：旧路径用 GNU 语句表达式承载下标求值——
+            // `({ hi_int hi_t1 = 0; alias.items[hi_t1] = 9; })`。
+            Stmt::Assign {
+                target: Place::Index(base, index),
+                op: None,
+                value,
+                ..
+            } => {
+                let base = self.emit_place(base)?;
+                let index_code = self.emit_value(index)?;
+                let value_code = self.emit_value(value)?;
+                self.temp_seq += 1;
+                let temp = format!("hi_t{}", self.temp_seq);
+                self.line(format!(
+                    "({{ hi_int {temp} = {index_code}; {base}.items[{temp}] = {value_code}; }});"
+                ));
                 Ok(())
             }
             // `expr?` 的传播：旧路径生成 `if (t.is_err) return t;`。
@@ -503,6 +557,8 @@ impl Generator {
             Value::Load(place) => self.emit_place(place),
             // 读字段 `p.x`：与 Load(Place::Field) 等价，语法上 Value::Field 直接承载位置。
             Value::Field(place) => self.emit_place(place),
+            // 值位置的下标读（`xs[0]`）：与 Load(Place::Index) 等价。
+            Value::Index(place) => self.emit_place(place),
             // union 变体：C 里就是枚举常量名。登记后由 finish 统一发 enum。
             Value::VariantValue(name) => {
                 if !self.variants.contains(name) {
@@ -579,6 +635,33 @@ impl Generator {
             let produced = match (receiver_ty.as_str(), name.as_str()) {
                 // 字符串 → 字符串列表
                 ("const char*", "split") => format!("hi_str_split_fields({value}, {arg0})"),
+                // `.to(.upper)` / `.to(.lower)`：实参是 DotName，在 IR 里是
+                // `Literal::Text("upper")`（lower 的 DotName 分支），这里剥掉点号比对。
+                ("const char*", "to") => {
+                    let option = arg0.trim_matches('"').trim_start_matches('.');
+                    match option {
+                        "upper" => format!("hi_str_upper({value})"),
+                        "lower" => format!("hi_str_lower({value})"),
+                        // `.to(.list)`：迭代管道的结果本来就是列表，恒等。
+                        "list" => value.clone(),
+                        other => {
+                            return Err(format!("ir_to_c 尚未支持 `.to(.{other})`"))
+                        }
+                    }
+                }
+                // 整数列表的方法
+                ("hi_ilist", "sorted") => {
+                    format!("hi_list_sorted_fields({value}.len, {value}.items)")
+                }
+                ("hi_ilist", "clone") => {
+                    format!("hi_list_clone_fields({value}.len, {value}.items)")
+                }
+                ("hi_ilist", "sum") => {
+                    format!("hi_list_sum_fields({value}.len, {value}.items)")
+                }
+                ("hi_ilist", "join") => {
+                    format!("hi_list_join_fields({value}.len, {value}.items, {arg0})")
+                }
                 // 字符串列表的方法
                 ("hi_slist", "sorted") => {
                     format!("hi_slist_sorted_fields({value}.len, {value}.items)")
@@ -822,8 +905,12 @@ impl Generator {
     fn method_return(receiver_ty: &str, method: &str) -> Option<&'static str> {
         match (receiver_ty, method) {
             ("const char*", "split") => Some("hi_slist"),
+            ("const char*", "to") => Some("const char*"),
             ("hi_slist", "sorted") | ("hi_slist", "clone") => Some("hi_slist"),
             ("hi_slist", "join") => Some("const char*"),
+            ("hi_ilist", "sorted") | ("hi_ilist", "clone") => Some("hi_ilist"),
+            ("hi_ilist", "sum") => Some("hi_int"),
+            ("hi_ilist", "join") => Some("const char*"),
             _ => None,
         }
     }
@@ -913,6 +1000,17 @@ impl Generator {
     /// 只有「全部元素都是整数字面量」这一种形态走这条路；其它形态（变量、字符串、
     /// `[ ... n ]` 等）明确报错——它们是下一刀的活。
     fn emit_list(&mut self, init: &crate::ir::ListInit) -> Result<String, String> {
+        // `[ ... n ]`：定长零值列表 → `(hi_ilist){ n, hi_list_zeroed(n) }`（旧路径同形）。
+        if let crate::ir::ListInit::Sized(len) = init {
+            let count = self.emit_value(len)?;
+            return Ok(format!("(hi_ilist){{ {count}, hi_list_zeroed({count}) }}"));
+        }
+        // `[ ... n ] filled with v`：长度 n、每槽 v。
+        if let crate::ir::ListInit::Filled { len, value } = init {
+            let count = self.emit_value(len)?;
+            let item = self.emit_value(value)?;
+            return Ok(format!("(hi_ilist){{ {count}, hi_list_filled({count}, {item}) }}"));
+        }
         let crate::ir::ListInit::Items(items) = init else {
             return Err(format!("ir_to_c 尚未支持这种列表初始化：{init:?}"));
         };
@@ -943,11 +1041,11 @@ impl Generator {
                 .get(&slot.0)
                 .cloned()
                 .ok_or_else(|| format!("ir_to_c 找不到槽 {:?} 的名字", slot)),
-            // `xs[i]` → `xs.items[i]`（旧路径同形）。
+            // `xs[i]` → `(xs.items[i])`：旧路径给下标读包一层括号，产物形状要对齐。
             Place::Index(base, index) => {
                 let base = self.emit_place(base)?;
                 let index = self.emit_value(index)?;
-                Ok(format!("{base}.items[{index}]"))
+                Ok(format!("({base}.items[{index}])"))
             }
             Place::Field(base, name) => {
                 // `xs.length` 在 C 里是 `xs.len`（列表/字符串列表的共同字段名），
