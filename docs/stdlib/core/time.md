@@ -75,6 +75,9 @@
 | `Duration.toHours` | `d.toHours() -> Number` | 等价于 `d.to(.hours)`，便捷形态 |
 | `Duration.toDays` | `d.toDays() -> Number` | 等价于 `d.to(.days)`，便捷形态 |
 | `unix` | `t.unix -> Integer` | 自 epoch 的秒数（属性，不带括号） |
+| `unixMillis` | `t.unixMillis() -> Integer` | 自 epoch 的毫秒数；**方法形态三路都成立**，`t.unixMillis` 属性只有解释器能读（原生后端的字段名是 `unix_millis`） |
+| `format` | `t.format(pattern: String) -> String` | 按 CLDR / .NET 记号格式化（`crates/henosis/src/strfmt.rs` 是唯一实现）；与 `text` 的 `value.format` 同一套记号 |
+| `inZone` | `t.inZone(offsetMinutes: Integer) -> DateTime` | 低层形式：只换呈现偏移，瞬时不变；与 `at("+08:00")` 等价 |
 | `fromUnix` | `DateTime.fromUnix(seconds: Integer) -> DateTime` | 从秒数构造，偏移为 UTC |
 | `now`（别名） | `Time.now(offsetMinutes: Integer = 0) -> DateTime` | `DateTime.now()` 的等价别名；给非 0 偏移是低层形式，等价于再 `at(...)` |
 | `parse`（别名） | `Time.parse(s: String) -> Result<DateTime, TimeError>` | `DateTime.parse` 的等价别名 |

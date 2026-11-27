@@ -22,7 +22,9 @@
 | `kill` | `c.kill(sig: process.signal = .term) -> Result<None, ProcessError>` | 只向直接子进程发信号，不波及进程组 |
 | `write` | `c.write(text: String) -> Result<None, ProcessError>` | 写子进程 stdin；要求该路为 `.pipe` |
 | `endInput` | `c.endInput() -> Result<None, ProcessError>` | 关闭 stdin，让子进程读到 EOF |
-| `env.get` | `process.env.get(name: String) -> String?` | 缺席为 null；名字大小写按平台 |
+| `Process.get` | `Process.get(name: String) -> String?` | 读环境变量；缺席为 null，名字大小写按平台 |
+| `Process.platform` | `Process.platform() -> String` | 运行时平台名：`windows` / `macos` / `linux` |
+| `Process.architecture` | `Process.architecture() -> String` | 编译期常量：`x86_64` / `aarch64` 这类目标架构名 |
 | `env.set` | `process.env.set(name: String, value: String?) -> None` | 传 null 即删除；只影响之后启动的子进程 |
 | `env.all` | `process.env.all() -> Map<String, String>` | 当前环境快照，可遍历 |
 | `cwd` | `process.cwd() -> Path` | 当前工作目录 |
@@ -90,3 +92,15 @@ fn main() {
 - 子进程默认继承哪些句柄；`.inherit` 在无控制台宿主下的行为。
 - 超时：`run` 是否需要内建 `timeout` 字段，还是由调用方 `kill` 组合。
 - `env.set` 对已运行子进程的影响（当前：不影响，仅后续 `spawn` 生效）。
+- **`process.env.*` 与 `process.*` 两套入口并存**：`env.get` / `env.set` / `env.all` 是
+  环境变量的命名空间写法，`get` / `set` / `args` / `architecture` 是进程门面的平铺写法。
+  解释器与两个原生后端真正实现的是平铺的那套（`Process.get/set/environment/args/platform/architecture`），
+  `env.*` 只有设计与文档。两者该留哪一套、还是让 `env` 成为 `process` 下的只读视图，
+  是 0012 之后未定的事；当前两行都写在表里，**不要**在两个名字之外再造第三个。
+- **`cwd` / `chdir` 与后端的对应关系**：文档写 `process.cwd()`，两个原生后端与解释器
+  实现的名字是 `Fs.currentDirectory`（见 [fs.md](fs.md) 的 `currentDirectory` 行）；
+  `chdir` 三路都还没有实现。统一命名（`process.cwd` 还是 `fs.currentDirectory`）随 0012 复审。
+- 模块门面名的写法：本文与 [fs.md](fs.md) 一致用**小写**门面（`process.run` / `fs.read`），
+  而可执行代码里内建分派用的是 PascalCase（`Process.run` / `Fs.read`）。
+  这是全库既有约定（0004 的命名规则只约束类型 PascalCase、方法 camelCase，没约束模块门面），
+  在统一之前照着本文件的小写写法读，照着可执行名字写代码。

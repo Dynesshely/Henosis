@@ -37,34 +37,20 @@ pub fn return_type_text(signature: &str) -> Option<&str> {
 /// 这不是随便列的清单，而是一次比对的结果：拿两个原生后端手写表里的条目去查
 /// 生成的文档表，查不到的就是它们。成因有两类：
 ///
-/// 1. **文档缺口**：`fs.join` / `fs.basename` / `fs.dirname` / `fs.extension` /
-///    `fs.currentDirectory` 两个后端都实现了，fs.md 的函数表里没有；
-///    `Log.debug` / `info` / `warn` / `error` 同理（log.md 只列了 bind / setLevel /
-///    level / enabled / attach）；
-/// 2. **命名不同**：文档写 `process.env.get`，后端实现叫 `Process.get`；
-///    文档写 `process.cwd`，后端叫 `Process.currentDirectory` 一类的别名；
-///    文档写 `Json.serialize`，后端另有一个 `Json.stringify`。
+/// 1. **文档缺口**：后端实现了、文档函数表里没有（`fs.join` 一类纯计算函数最容易漏）；
+/// 2. **命名不同**：文档与后端各叫一个名字（`process.env.get` vs `Process.get`、
+///    `Json.serialize` vs `Json.stringify`、`process.cwd` vs `Process.currentDirectory`）。
 ///
 /// 这张表的作用是让「偏差」**可见且可清空**：`backend_only_entries_are_still_absent`
 /// 会在某项被补进文档之后变红，提醒把它从这里删掉。
-pub const BACKEND_ONLY: &[&str] = &[
-    "Fs.join",
-    "Fs.basename",
-    "Fs.dirname",
-    "Fs.extension",
-    "Fs.currentDirectory",
-    "Process.get",
-    "Process.platform",
-    "Process.architecture",
-    "Log.debug",
-    "Log.info",
-    "Log.warn",
-    "Log.error",
-    "Json.stringify",
-    "DateTime.format",
-    "DateTime.unixMillis",
-    "DateTime.inZone",
-];
+///
+/// **当前为空**：16 项偏差已全部收口——第 1 类的 5 个 `fs.*` 与 4 个 `Log.<level>`
+/// 补进了文档；第 2 类按「文档服从后端真实名字」处理：`Process.get` / `Process.platform` /
+/// `Process.architecture` 改成文档侧的名字，`Json.stringify` / `DateTime.format` /
+/// `DateTime.unixMillis` / `DateTime.inZone` 则以真实存在的成员补进函数表。
+///
+/// 新增条目要同上：先用两个后端的手写表比对出偏差，再把成因写在这段注释里。
+pub const BACKEND_ONLY: &[&str] = &[];
 
 /// 内建成员的返回类型（查生成的签名表）。
 pub fn member_return_ty(owner: &str, name: &str) -> Option<Ty> {

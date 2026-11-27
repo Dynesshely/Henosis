@@ -26,6 +26,10 @@
 | `log` | `log(message: String, level: Log.level = .info, fields: Map<String, Json> = {}) -> None` | 自由函数入口，无绑定上下文时用 |
 | `bind` | `Log.bind(fields: Map<String, Json>) -> Logger` | 派生带固定字段的 logger |
 | `log`（Logger） | `l.log(message: String, level: Log.level = .info, fields: Map<String, Json> = {}) -> None` | 同签名；固定字段先写，调用字段可覆盖 |
+| `debug` | `Log.debug(msg: String, fields: Map<String, Json> = {}) -> Integer` | 便捷入口：级别由函数名给。返回值是原生后端 `hi_log_write` 的写入结果码（当前恒为 0，不要依赖；解释器侧是 `None`，见「待定」） |
+| `info` | `Log.info(msg: String, fields: Map<String, Json> = {}) -> Integer` | 同上，级别 `info` |
+| `warn` | `Log.warn(msg: String, fields: Map<String, Json> = {}) -> Integer` | 同上，级别 `warn` |
+| `error` | `Log.error(msg: String, fields: Map<String, Json> = {}) -> Integer` | 同上，级别 `error` |
 | `setLevel` | `Log.setLevel(min: Log.level) -> None` | 设置全局最小输出级别；**未知级别是运行时错误**（见「边界」） |
 | `level` | `Log.level -> Log.level` | 读取当前阈值 |
 | `enabled` | `Log.enabled(l: Log.level) -> Boolean` | 该级别是否输出；用来跳过昂贵的字段构造 |
@@ -123,6 +127,10 @@ if Log.enabled(.debug) {
 - 编译期裁剪：`--release` 是否删掉 `.debug` / `.trace`；当前只做运行期阈值判断。
 - `fields` 只收 `Json`：是否允许 `Map<String, String>` 之类的窄化重载（当前不提供，保持一条写法）。
 - 默认机读格式是否就是 JSON Lines（一行一条 `Json.serialize(entry)`）。
+- **`Log.<level>` 的返回类型三路不齐**：两个原生后端把它当表达式（`hi_log_write` 返 `hi_int` /
+  `i64`），解释器把它当语句（返回 `None`）。函数表按后端写 `-> Integer`（共享表是给后端选类型用的），
+  因此 `let n: Integer = Log.debug("x")` 在解释器里会拿到 `None`。要么让解释器也返回 0，
+  要么把原生侧改成 `None`，定下来之前**不要依赖这个返回值**。
 - 采样与限流归 core 还是归 sink。
 - `source`（文件与行号）由编译器注入还是运行期取栈；取栈是平台相关的，倾向编译期。
 - 是否提供 `log scope "..." { }` 块语法：需要新语法，标 `open:`。

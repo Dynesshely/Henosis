@@ -39,6 +39,7 @@ JSON 的读写。`record` 是唯一对象模型，JSON 只是它的文本形态�
 | `at` | `j.at(path: String) -> Json?` | JSON Pointer（`/items/0/id`）；不存在为 null，不是错误 |
 | `length` | `j.length -> Integer` | 元素数；与 `isEmpty()` 同属 `Countable`，非容器为 `0` |
 | `equal` | `Json.equal(a: Json, b: Json) -> Boolean` | 深比较；对象键顺序不参与 |
+| `stringify` | `Json.stringify(v: Json) -> Result<String, String>` | 紧凑文本（无 `indent`）；`serialize` 的旧名，失败时是纯文本消息而非 `JsonError` |
 | `path` | `e.path -> String` | `ShapeError` 中出错字段的 JSON Pointer，`""` 表示根 |
 | `position` | `e.position -> Integer?` | `ParseError` 的字符偏移；形状错误为 null |
 
@@ -127,6 +128,7 @@ print(title)
 | `serialize` / `of`：嵌套 `record` | ✅ | ❌ 编译错误（后端记录字段只支持基础类型） |
 | `serialize` / `of`：`List` / `Map` | ✅ | C ✅；LLVM ❌（缺循环构树） |
 | `print(Json 值)` 与字符串插值 | ✅ | ✅（同一 `rt_json_display`） |
+| `stringify`（`serialize` 的紧凑旧名） | ✅ 任意值 | ✅ 但**只接 `Json.parse` / `Json.of` 的产物**（动态值没有静态类型） |
 | `e.path` / `e.position` | ✅ | ✅（`position` 缺失时为 `null`） |
 
 原生后端对 `Regex`（C 还含共享单元）返回**运行时** `Err`，文案与解释器一致；
