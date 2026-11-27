@@ -3348,16 +3348,6 @@ impl<'a> Llvm<'a> {
                         return llvm_ty;
                     }
                     match qualified.as_str() {
-                        "Integer.parse" => return "%hi_result".to_string(),
-                        "Integer.tryParse" => return "%hi_opt_int".to_string(),
-                        "Fs.read" => return "%hi_str_result".to_string(),
-                        "Fs.list" => return "%hi_slist_result".to_string(),
-                        "Fs.exists" | "Fs.isFile" | "Fs.isDirectory" => {
-                            return "i32".to_string()
-                        }
-                        "Fs.mkdir" | "Fs.write" | "Fs.append" | "Fs.remove" => {
-                            return "%hi_result".to_string()
-                        }
                         "Fs.join" | "Fs.basename" | "Fs.dirname" | "Fs.extension"
                         | "Fs.currentDirectory" => return "i8*".to_string(),
                         "Process.platform" | "Process.architecture" => {
@@ -3366,22 +3356,11 @@ impl<'a> Llvm<'a> {
                         "Process.get" => return "%hi_opt_str".to_string(),
                         "Log.setLevel" => return "void".to_string(),
                         "Log.level" => return "i8*".to_string(),
-                        "Time.parse" | "DateTime.parse" => return "%hi_dt_result".to_string(),
-                        "Map.from" => return "%hi_map".to_string(),
-                        "Duration.seconds" => return "%hi_duration".to_string(),
-                        "Duration.of" => return "%hi_duration".to_string(),
-                        "Duration.parse" => return "%hi_result".to_string(),
                         "Time.fromUnix" | "DateTime.fromUnix" => {
                             return "%hi_datetime".to_string()
                         }
                         "Log.enabled" => return "i32".to_string(),
-                        "Regex.compile" => return "%hi_regex_result".to_string(),
-                        "Json.parse" => return "%hi_json_result".to_string(),
-                        "Json.of" => return "%hi_json*".to_string(),
-                        "Json.serialize" => return "%hi_json_str_result".to_string(),
-                        "Json.equal" => return "i32".to_string(),
                         "Json.stringify" => return "%hi_str_result".to_string(),
-                        "Time.now" | "DateTime.now" => return "%hi_datetime".to_string(),
                         "Time.duration" => return "%hi_duration".to_string(),
                         "Log.debug" | "Log.info" | "Log.warn" | "Log.error" => {
                             return "i64".to_string()
@@ -3398,9 +3377,6 @@ impl<'a> Llvm<'a> {
                                 return self.expr_type_of(arg);
                             }
                         }
-                        "Math.round" => return "i64".to_string(),
-                        "Math.sign" | "Math.floor" | "Math.ceil" | "Math.trunc" | "Math.gcd"
-                        | "Math.lcm" => return "i64".to_string(),
                         "Math.max" | "Math.min" | "Math.clamp" => {
                             let float = node
                                 .children
