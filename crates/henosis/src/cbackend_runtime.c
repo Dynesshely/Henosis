@@ -90,6 +90,14 @@ void hi_fmt_float(char *slot, hi_float value) {
 
 void hi_fmt_int(char *slot, hi_int value);
 
+/* 布尔：与 hi_print_bool 同一套文本（true / false）。
+ * Boolean 的 C 类型是 int，而整数的 C 类型是 hi_int——两者在插值里走的是不同的
+ * 追加函数（hi_fmt_bool / hi_fmt_int），否则同一个布尔在一个程序里会时而 true
+ * 时而 1（见 docs/decisions/0034-result-representation.md §6.1 第五例）。 */
+void hi_fmt_bool(char *slot, int value) {
+    hi_fmt_str(slot, value ? "true" : "false");
+}
+
 /* 可选整数：与 hi_print_opt_int 一致——缺失写 "null"（见 JsonError.position）。 */
 void hi_fmt_opt_int(char *slot, int has, hi_int value) {
     if (has) {

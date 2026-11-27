@@ -199,6 +199,78 @@ fn expression_if_and_continue_run_three_way() {
 }
 
 
+/// 布尔语义：**以解释器为准**，三个后端都必须输出 true / false。
+///
+/// 缺陷（0034 §6.1 第五例）：C 后端在**表达式位置**对（`print(1 < 2)` → true），
+/// 在**变量位置**错（`print(a)` → 1）。根因是 Boolean 的 C 类型就是 `int`，
+/// 而整数是 `hi_int`——旧代码把两者并进同一个类型登记，于是按变量名查类型时
+/// 认不出布尔，一路落到 `hi_print_int`。LLVM 后端是同一个分裂的另一份实现。
+///
+/// 判据不能是「两个原生后端互相一致」：它们会一起错。这里用解释器的输出做基准。
+const BOOLEAN_PRINTS: &str = r#"let a = 1 < 2
+let b = 1 > 2
+
+// 表达式位置：修复前就对，用来钉住「不能为了修变量位置把这里改坏」
+print(1 < 2)
+print(3 > 4)
+
+// 变量位置：本条用例的主目标
+print(a)
+print(b)
+
+// 插值：值位置走 hi_fmt_* 池，与逐段 print 是另一条路径
+print("{a} and {b}")
+
+// 赋值收窄：var c = false 之后 c = a
+var c = false
+c = a
+print(c)
+print("c={c}")
+
+
+// 函数返回 / 实参 / 取反
+fn is-big(n: Integer) -> Boolean {
+    return n > 10
+}
+let big = is-big(11)
+print(big)
+print(is-big(3))
+print(not big)
+print(not is-big(3))
+
+fn shout(flag: Boolean) -> None {
+    print(flag)
+}
+shout(big)
+shout(c)
+
+// 记录的 Boolean 字段
+record Flag {
+    on: Boolean
+}
+let f = Flag(on: a)
+print(f.on)
+
+if a {
+    print("if-true")
+}
+"#;
+
+#[test]
+fn boolean_prints_run_three_way() {
+    // 先把语义基准钉死：解释器说什么，另外两路就得说什么。
+    let expected = henosis::eval::run(BOOLEAN_PRINTS).expect("解释器执行失败");
+    assert!(
+        expected.contains("true and false\n"),
+        "解释器的布尔打印语义变了（true/false 是基准）：\n{expected}"
+    );
+    assert!(
+        !expected.contains('1') && !expected.contains('0'),
+        "解释器对布尔应该只输出 true / false：\n{expected}"
+    );
+    run_three_way("boolean-prints", BOOLEAN_PRINTS);
+}
+
 /// 错误文本池：一个函数里同时存活 16 条 Time.parse 的错误文本。
 ///
 /// C 后端早前只有 4 个槽并按 % 4 轮转，第 5 条起会覆盖前面的——用户拿到的是**别人的**
