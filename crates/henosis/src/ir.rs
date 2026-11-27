@@ -557,6 +557,33 @@ pub struct Mir {
     pub temp_watermark: u32,
     /// 入口 `main`：有的程序没有（纯模块）。
     pub entry: Option<usize>,
+    /// 槽 → 静态类型。
+    ///
+    /// **这是给后端用的**，不是给诊断用的：两个原生后端各自维护着一套
+    /// 「按 AST 形状反推类型」的实现（`cbackend::expr_ctype` 648 行、
+    /// `llvm::expr_type_of` 464 行），逻辑重叠但输出形态不同（`hi_int` vs `i64`）。
+    /// 抽 IR 的目的之一就是消掉这份重复——而它必须先有地方放。
+    ///
+    /// 下降阶段能确定的就填（字面量、构造、方法返回值、别名继承）；
+    /// 确定不了的留空，由后端按自己的 C 类型补齐。**不是**「一次填满」。
+    pub slot_types: std::collections::HashMap<SymbolId, Ty>,
+}
+
+impl Mir {
+    /// 查一个槽的静态类型。
+    pub fn slot_type(&self, slot: SymbolId) -> Option<&Ty> {
+        self.slot_types.get(&slot)
+    }
+
+    /// 登记一个槽的类型（下降阶段用）。
+    ///
+    /// 只在还能改进时覆盖：`Unknown` 不该盖掉已知类型。
+    pub fn set_slot_type(&mut self, slot: SymbolId, ty: Ty) {
+        if matches!(ty, Ty::Unknown) {
+            return;
+        }
+        self.slot_types.insert(slot, ty);
+    }
 }
 
 /// HIR：对 AST 的**类型化视图**，不复制 AST（0033 D1 允许的降级形态）。
