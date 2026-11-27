@@ -44,6 +44,7 @@ const COVERED: &[&str] = &[
     "28-macros.henosis",
     "29-cells.henosis",
     "30-overloads.henosis",
+    "31-globals-shared.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。

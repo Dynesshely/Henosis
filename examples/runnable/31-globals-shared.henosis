@@ -1,0 +1,14 @@
+// intent: 顶层变量被函数引用（含只出现在调用实参里的情况）
+// shows: var 提升成模块级变量，函数里读写脚本级变量
+var answer = 42
+var calls  = 0
+
+fn ask() -> Integer {
+    calls = calls + 1
+    print(answer)
+    calls
+}
+
+ask()
+ask()
+print(calls)

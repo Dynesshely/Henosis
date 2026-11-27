@@ -509,6 +509,23 @@ fn top_level_values_referenced_by_functions_become_globals() {
     );
 }
 
+/// 只在**调用实参**里被函数引用的顶层变量也必须提升。
+///
+/// 回归背景：两个直译后端各自统计「函数体引用到的名字」时都整棵跳过 `NodeKind::Param`，
+/// 而实参也包在 Param 里，于是 `print(g)` 里的 g 统计不到——C 报
+/// `use of undeclared identifier`、LLVM 报 `后端未知变量 g`。
+#[test]
+fn top_level_values_referenced_only_as_call_arguments_become_globals() {
+    let src = "var g = 7\nfn show() -> Integer {\n    print(g)\n    1\n}\nshow()\n";
+    let c = henosis::cbackend::compile(src).expect("C 代码生成失败");
+    assert!(c.contains("static hi_int g;"), "C 没有把 g 提升成全局：\n{c}");
+    let ll = henosis::llvm::compile(src).expect("LLVM 代码生成失败");
+    assert!(
+        ll.contains("@g_g.slot = internal global i64"),
+        "LLVM 没有把 g 提升成模块级 global：\n{ll}"
+    );
+}
+
 /// 两个 for 绑定同名变量时，LLVM 的 alloca 名必须各不相同。
 #[test]
 fn llvm_alloca_names_are_unique_per_binding() {

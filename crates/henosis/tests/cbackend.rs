@@ -145,7 +145,7 @@ fn assignment_switches_between_bool_and_integer_registration() {
 /// 覆盖率基线：后端能编译的用例数不得下降。
 #[test]
 fn cbackend_coverage_baseline() {
-    const BASELINE: usize = 30;
+    const BASELINE: usize = 31;
     let dir = runnable_dir();
     let mut supported = 0;
     for entry in fs::read_dir(&dir).expect("缺少 examples/runnable").flatten() {
