@@ -256,8 +256,18 @@ impl Generator {
                 let code = self.emit_value(value)?;
                 // 初值是列表时，这个槽的 C 类型就是 hi_ilist——MIR 的 Ty 是 Unknown
                 // （下降阶段不做静态类型推断），所以从初值形态反推。
-                if matches!(value, Value::List { .. }) {
-                    self.slot_types.insert(slot.0, "hi_ilist".to_string());
+                // 从初值形态反推 C 类型（MIR 的 Ty 在下降阶段不做静态推断）。
+                match value {
+                    Value::List { .. } => {
+                        self.slot_types.insert(slot.0, "hi_ilist".to_string());
+                    }
+                    Value::Literal(Literal::Text(_)) | Value::Interpolate { .. } => {
+                        self.slot_types.insert(slot.0, "const char*".to_string());
+                    }
+                    Value::Literal(Literal::Float(_)) => {
+                        self.slot_types.insert(slot.0, "hi_float".to_string());
+                    }
+                    _ => {}
                 }
                 let hoisted = self.hoisted.iter().any(|(_, n)| *n == name);
                 if !hoisted && self.declared.insert(slot.0) {
@@ -384,6 +394,9 @@ impl Generator {
             Value::Call { callee, args, .. } => self.emit_call(callee, args),
             Value::Load(place) => self.emit_place(place),
             Value::List { items, .. } => self.emit_list(items),
+            // 插值：旧路径把它展开成一串 `hi_print_*(...); hi_nl();`，
+            // 这里同样展开——它不是一个 C 表达式，而是一串语句。
+            Value::Interpolate { parts, .. } => self.emit_interpolation(parts),
             other => Err(format!("ir_to_c 尚未支持值：{other:?}")),
         }
     }
@@ -409,6 +422,10 @@ impl Generator {
         let Some(arg) = args.first() else {
             return Err("print 缺少实参".to_string());
         };
+        // 插值特殊：它本身就是一串 `hi_print_*(...); hi_nl();`，不再外包 print。
+        if let Value::Interpolate { parts, .. } = &arg.value {
+            return self.emit_interpolation(parts);
+        }
         let arg_code = self.emit_value(&arg.value)?;
         // 打印函数按**实参类型**选：字面量直接看，读槽看槽的 C 类型。
         let printed = match &arg.value {
@@ -436,6 +453,58 @@ impl Generator {
             _ => return Err("ir_to_c 尚未支持打印该表达式".to_string()),
         };
         Ok(format!("{printed}({arg_code}); hi_nl();"))
+    }
+
+    /// 插值：逐段发射 `hi_print_str` / `hi_print_int` / …，末尾一个 `hi_nl()`。
+    ///
+    /// 与旧路径同形（旧路径把插值直接展开成这串语句，而不是先拼成字符串）。
+    fn emit_interpolation(&mut self, parts: &[crate::ir::InterpPart]) -> Result<String, String> {
+        let mut statements = Vec::new();
+        for part in parts {
+            match part {
+                crate::ir::InterpPart::Text(text) => {
+                    statements.push(format!("hi_print_str(\"{}\");", Self::escape_c(text)));
+                }
+                crate::ir::InterpPart::Value(value) => {
+                    let code = self.emit_value(value)?;
+                    let printed = match value {
+                        Value::Literal(Literal::Int(_)) => "hi_print_int",
+                        Value::Literal(Literal::Text(_)) => "hi_print_str",
+                        Value::Literal(Literal::Float(_)) => "hi_print_float",
+                        Value::Literal(Literal::Bool(_)) => "hi_print_bool",
+                        Value::Load(Place::Slot(slot)) => match self
+                            .slot_types
+                            .get(&slot.0)
+                            .map(|t| t.as_str())
+                        {
+                            Some("hi_int") => "hi_print_int",
+                            Some("const char*") => "hi_print_str",
+                            Some("hi_float") => "hi_print_float",
+                            _ => return Err("插值里无法判断值的类型".to_string()),
+                        },
+                        _ => return Err("插值里尚未支持该表达式".to_string()),
+                    };
+                    statements.push(format!("{printed}({code});"));
+                }
+            }
+        }
+        statements.push("hi_nl();".to_string());
+        Ok(statements.join(" "))
+    }
+
+    /// C 字符串字面量的转义：只处理反斜杠、引号与换行这三类。
+    fn escape_c(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for ch in text.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\t' => out.push_str("\\t"),
+                other => out.push(other),
+            }
+        }
+        out
     }
 
     /// 列表字面量：整数字面量 → 静态数组 + `(hi_ilist){ n, arr }`（旧路径同形）。
