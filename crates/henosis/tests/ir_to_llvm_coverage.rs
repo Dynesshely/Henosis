@@ -22,7 +22,16 @@ use std::process::Command;
 ///
 /// 每补一个构造就往这里加名字；配合下面那条「未覆盖的必须报错」，
 /// 这份清单既是进度表，也是「不许偷偷降级」的约束。
-const COVERED: &[&str] = &["01-hello.henosis", "02-fib.henosis", "30-overloads.henosis"];
+const COVERED: &[&str] = &[
+    "01-hello.henosis",
+    "02-fib.henosis",
+    "03-sum.henosis",
+    "04-countdown.henosis",
+    "13-tests.henosis",
+    "22-property.henosis",
+    "28-macros.henosis",
+    "30-overloads.henosis",
+];
 
 fn runnable_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/runnable")
