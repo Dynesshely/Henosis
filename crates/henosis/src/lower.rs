@@ -68,6 +68,10 @@ pub struct Lowerer<'a> {
     method_field_refs: Vec<(SymbolId, String)>,
     /// 宏展开的序号（`___macroN`，与两个原生后端同一套卫生性约定）。
     macro_seq: u32,
+    /// 重载表：把「声明」与「调用点」都映射到产物里的唯一名字。
+    overloads: crate::overload::Overloads,
+    /// 调用点的实参类型（重载决议要用）。`Lowerer::new` 直接构造时为空。
+    typer: Option<crate::check::CallTyper>,
     /// 待合并的 extend：(目标类型名, 方法列表)。
     ///
     /// extend 可能出现在类型声明之后，所以先攒着，等所有类型降完再合并进去。
@@ -92,6 +96,11 @@ pub struct Lowerer<'a> {
 
 impl<'a> Lowerer<'a> {
     pub fn new(src: &'a str, tokens: &'a [Token]) -> Self {
+        Self::new_with_root(src, tokens, None)
+    }
+
+    /// 带 AST 根节点的构造：重载名编码要用它建 `Overloads` / `CallTyper`。
+    pub fn new_with_root(src: &'a str, tokens: &'a [Token], root: Option<&crate::parser::Node>) -> Self {
         Self {
             src,
             tokens,
@@ -107,6 +116,11 @@ impl<'a> Lowerer<'a> {
             globals_used_in_functions: HashSet::new(),
             method_field_refs: Vec::new(),
             macro_seq: 0,
+            // 没有 root 时用空表（单测里 `Lowerer::new` 直接构造的场景）。
+            overloads: root
+                .map(crate::overload::Overloads::from_root)
+                .unwrap_or_default(),
+            typer: root.map(crate::check::CallTyper::new),
             pending_extends: Vec::new(),
             type_fields: HashMap::new(),
             global_slots: HashSet::new(),
@@ -710,6 +724,13 @@ impl<'a> Lowerer<'a> {
         let ret = self.return_type_of(node);
         let body = self.lower_fn_body(node)?;
         self.pop_scope();
+        // 重载函数在产物里的名字是 mangling 后的唯一名（`show__1_Integer`）；
+        // 单条声明保持原名。这张表与两个原生后端用的是同一份 `Overloads`。
+        let name = self
+            .overloads
+            .declaration_name(node.start)
+            .map(|encoded| encoded.to_string())
+            .unwrap_or(name);
         Ok(Function {
             name,
             params,
@@ -1577,7 +1598,22 @@ impl<'a> Lowerer<'a> {
                     None if self.type_names.contains(&name) => {
                         crate::ir::Callee::Construct(name)
                     }
-                    None => crate::ir::Callee::Function { name, sig: None },
+                    None => {
+                        // 重载调用点：按实参类型决议出产物名（与旧路径同一份 resolve_call）。
+                        let resolved = self
+                            .typer
+                            .as_ref()
+                            .and_then(|typer| {
+                                self.overloads
+                                    .resolve_call(&name, &typer.arg_types(node))
+                                    .ok()
+                            })
+                            .unwrap_or(name);
+                        crate::ir::Callee::Function {
+                            name: resolved,
+                            sig: None,
+                        }
+                    }
                 };
                 Ok(Value::Call {
                     callee,
@@ -2230,7 +2266,9 @@ impl<'a> Lowerer<'a> {
 /// 把 src 下降成 MIR 的便捷入口（单测与将来的调用方共用）。
 pub fn lower_source(src: &str) -> R<Mir> {
     let parsed = crate::parser::parse(src);
-    let mut lowerer = Lowerer::new(src, &parsed.tokens);
+    // 重载名编码要用 AST 上的签名信息（`Overloads` 按节点起始 token 索引），
+    // 所以在构造时挂上——与两个原生后端同一份实现，不另造规则。
+    let mut lowerer = Lowerer::new_with_root(src, &parsed.tokens, Some(&parsed.root));
     lowerer.lower_module(&parsed.root)
 }
 
