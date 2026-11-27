@@ -103,6 +103,11 @@ pub const STD_NAMES: &[(&str, &str, u8)] = &[
     ("Duration", "core/time", KIND_CLASS),
     ("Error", "core", KIND_INTERFACE),
     ("File", "std/fs", KIND_CLASS),
+    // `Fs` 是 fs.md 的门面（模块级函数 `read` / `write` / `list` …）。
+    // 少了这一行，`facades_for("std/fs")` 返回空 → `fs.read` 这类模块级函数
+    // 的 owner 解析不出来 → **整个 fs.md 的 14 个成员都没进生成表**。
+    // 文档有、表里没有，是静默丢失：补全敲 `Fs.` 什么都补不到。
+    ("Fs", "std/fs", KIND_CLASS),
     ("Integer", "core/integer", KIND_CLASS),
     ("Iter", "core/iter", KIND_CLASS),
     ("Json", "core/json", KIND_CLASS),
