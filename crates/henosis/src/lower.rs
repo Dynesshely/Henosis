@@ -205,6 +205,14 @@ impl<'a> Lowerer<'a> {
         mir.closures = std::mem::take(&mut self.closures);
         // 把临时序号的水位交给生成阶段，避免两套计数器撞名。
         mir.temp_watermark = self.temp_seq;
+        // 行号表：换行符的字节偏移（升序），供生成侧算真实行号。
+        mir.source_lines = self
+            .src
+            .bytes()
+            .enumerate()
+            .filter(|(_, byte)| *byte == b'\n')
+            .map(|(offset, _)| offset)
+            .collect();
         Ok(mir)
     }
 
