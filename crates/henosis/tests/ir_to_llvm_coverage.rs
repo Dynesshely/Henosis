@@ -27,11 +27,24 @@ const COVERED: &[&str] = &[
     "02-fib.henosis",
     "03-sum.henosis",
     "04-countdown.henosis",
+    "06-collections.henosis",
     "13-tests.henosis",
+    "23-fill.henosis",
+    "24-alias.henosis",
+    "25-slist.henosis",
     "22-property.henosis",
     "28-macros.henosis",
     "30-overloads.henosis",
 ];
+
+/// 本次测试进程专属的临时目录。
+///
+/// 只用固定名字会让**两个测试进程互相踩**：`cargo test` 与 `cargo test --test <某一条>`
+/// 同时跑时两边都写同一个 `probe.ll` / `probe.exe`，报出来的「输出不一致」其实是
+/// 对方刚覆盖掉的文件——那是一次假失败，而它看起来像后端算错了。
+fn scratch_dir(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("{name}-{}", std::process::id()))
+}
 
 fn runnable_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/runnable")
@@ -48,7 +61,7 @@ fn clang_accepts(ir: &str, label: &str) -> Result<(), String> {
     let Some(clang) = clang() else {
         return Ok(());
     };
-    let directory = std::env::temp_dir().join("henosis-ir-to-llvm-guard");
+    let directory = scratch_dir("henosis-ir-to-llvm-guard");
     std::fs::create_dir_all(&directory).map_err(|e| format!("建不了临时目录：{e}"))?;
     let path = directory.join("probe.ll");
     std::fs::write(&path, ir).map_err(|e| format!("写不了 .ll：{e}"))?;
@@ -156,7 +169,7 @@ fn ir_to_llvm_runs_match_c_backend() {
     let Some(clang) = clang() else {
         return;
     };
-    let directory = std::env::temp_dir().join("henosis-ir-to-llvm-run");
+    let directory = scratch_dir("henosis-ir-to-llvm-run");
     std::fs::create_dir_all(&directory).expect("建不了临时目录");
     let mut failures = Vec::new();
     for name in COVERED {
