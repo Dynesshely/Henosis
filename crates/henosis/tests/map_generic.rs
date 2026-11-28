@@ -35,6 +35,15 @@ fn out_dir() -> PathBuf {
     dir
 }
 
+/// Json 作 Map 值（等 task-56，见 `programs()` 里的说明）。
+#[allow(dead_code)]
+const JSON_MAP_PROGRAM: &str = r#"let payload: Json = Json.of(1)
+let m: Map<Text, Json> = { "a": payload }
+print(m)
+print(m.get(key: "a") ?? Json.Constants.Null)
+print(m.set(key: "b", value: Json.of("x")))
+"#;
+
 /// 每个用例覆盖一种值类型 + 文档承诺的方法组合。
 fn programs() -> Vec<(&'static str, &'static str)> {
     vec![
@@ -112,15 +121,12 @@ print(more)
 print(m)
 "#,
         ),
-        (
-            "json",
-            r#"let payload: Json = Json.of(1)
-let m: Map<Text, Json> = { "a": payload }
-print(m)
-print(m.get(key: "a") ?? Json.Constants.Null)
-print(m.set(key: "b", value: Json.of("x")))
-"#,
-        ),
+        // "json" 用例暂时留在这里、不进 `programs()`：阻塞点**不在 Map**，
+        // 而在 MIR 路线的 Json 支持（task-56）——
+        //   * `Json.of(…)`：两个新后端都还没有这条内建分派；
+        //   * `Json.Constants.Null`：`lower` 明确报「MIR 路径尚不支持」。
+        // Map 这一侧已经就绪（`hi_val` 标签 6 的装箱 / 拆箱 / 值打印器），
+        // 那条落地后把 `JSON_MAP_PROGRAM` 放回 `programs()` 即可。
         (
             "roundtrip",
             r#"let es = [MapEntry(key: "x", value: 1), MapEntry(key: "y", value: 9), MapEntry(key: "x", value: 2)]
@@ -243,7 +249,6 @@ fn check_accepts_documented_map_methods() {
 }
 
 #[test]
-#[ignore = "ir_to_c 缺 Map 的 has / to 方法，以及 Float·Bool·记录·MapEntry 作 Map 值或列表元素（L1 退役第二步实测）"]
 fn c_backend_matches_interpreter() {
     if !have_compiler() {
         eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
