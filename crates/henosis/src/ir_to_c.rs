@@ -2821,6 +2821,14 @@ impl Generator {
                     "hi_print_json_result_fields({code}.is_err, {code}.value, {code}.error); hi_nl();"
                 ));
             }
+            // `print(Math.sqrt(x))`：`hi_fresult` 同样按字段展开（旧路径同形）。
+            // 走到下面 `builtin_return` 的兜底会落成 `hi_print_int(结构体)`。
+            if owner == "Math" && name == "sqrt" {
+                let code = self.emit_value(&arg.value)?;
+                return Ok(format!(
+                    "hi_print_fresult_fields({code}.is_err, {code}.value, {code}.error); hi_nl();"
+                ));
+            }
         }
         let arg_code = self.emit_value(&arg.value)?;
         // 容器类：条目流 / 值槽列表的元素 V 是静态的，打印要把它作为回调交给运行时
@@ -2988,6 +2996,13 @@ impl Generator {
                     Some("hi_str_result") => "hi_print_str_result",
                     Some("hi_json_result") => "hi_print_json_result",
                     Some("hi_slist_result") => "hi_print_slist_result",
+                    // `hi_fresult` 在运行时没有「整结构体」打印器，只有按字段展开的
+                    // `hi_print_fresult_fields`（旧路径同形）：`print(x.sqrt())`。
+                    Some("hi_fresult") => {
+                        return Ok(format!(
+                            "hi_print_fresult_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
+                        ))
+                    }
                     Some(ty) if Self::is_result_type(ty) => {
                         return Err(format!("`{name}` 返回 {ty}，ir_to_c 还没有对应打印器"))
                     }
@@ -3038,10 +3053,15 @@ impl Generator {
                 ..
             } => "hi_print_int",
             // 内建调用结果：按 builtin_return 选打印器。
+            //
+            // `args` 必须从**内层**调用解构出来：写 `..` 就会命中外层 `emit_call` 的
+            // `args`（print 自己的实参，只有一个、而且是个 `Value::Call`），
+            // `value_is_float(Call)` 恒为 false —— `Math.abs(-7.5)` 于是按整数打印。
             Value::Call {
                 callee: Callee::Builtin { owner, name },
+                args,
                 ..
-            } => match Self::builtin_return(owner, name) {
+            } => match self.builtin_return_for(owner, name, args).as_deref() {
                 Some("hi_result") => "hi_print_result",
                 Some("hi_str_result") => "hi_print_str_result",
                 Some("hi_slist_result") => "hi_print_slist_result",
@@ -4049,8 +4069,15 @@ impl Generator {
     }
 
     /// 一个 C 类型是不是「结果类型」（有 `is_err` 字段的聚合）。
+    ///
+    /// `hi_fresult`（`Result<Number, MathError>`，见运行时 `hi_math_sqrt`）**不叫
+    /// `*_result`**，所以按后缀认的那一套漏掉了它：`switch Math.sqrt(-1.0) { Ok(v) … }`
+    /// 走到 `match_condition` 的兜底分支，报「尚未支持该分支模式：Variant { Ok … }」——
+    /// 文案指向分支模式，根因却是「结果类型判定漏了一种聚合」。
     fn is_result_type(ctype: &str) -> bool {
-        ctype == "hi_result" || (ctype.starts_with("hi_") && ctype.ends_with("_result"))
+        ctype == "hi_result"
+            || ctype == "hi_fresult"
+            || (ctype.starts_with("hi_") && ctype.ends_with("_result"))
     }
 
     /// 结果类型的 Ok 载荷字段类型（按容器类型查）。
@@ -4635,7 +4662,19 @@ impl Generator {
                     format!("hi_math_abs_int({arg0})")
                 }
             }
-            ("Math", "sign") => format!("hi_math_sign_int({arg0})"),
+            // `Math.sign(T) -> Integer`：实参是浮点时走 `hi_math_sign_float`。
+            // 一律 `_int` 会先截断再判号——`Math.sign(0.5)` 静默得 0（应为 1）。
+            ("Math", "sign") => {
+                let float = args
+                    .first()
+                    .map(|arg| self.value_is_float(&arg.value))
+                    .unwrap_or(false);
+                if float {
+                    format!("hi_math_sign_float({arg0})")
+                } else {
+                    format!("hi_math_sign_int({arg0})")
+                }
+            }
             ("Math", "round") => format!("hi_math_round_float({arg0})"),
             ("Math", "floor") => format!("hi_math_floor_float({arg0})"),
             ("Math", "ceil") => format!("hi_math_ceil_float({arg0})"),
@@ -4651,7 +4690,18 @@ impl Generator {
                 )
             }
             ("Math", "gcd") => format!("hi_math_gcd({arg0}, {arg1})"),
-            ("Math", "clamp") => format!("hi_math_clamp_int({arg0}, {arg1}, {line})"),
+            // `Math.clamp(x: T, lo: T, hi: T) -> T`：运行时函数要**四**个实参
+            // （value, lo, hi, line）——这里曾经只传三个（漏了 `hi`），clang 报
+            // `too few arguments to function call, expected 4, have 3`。
+            // 同表里的 `Math.lcm` 只要三个（a, b, line），不要照着 clamp 改。
+            ("Math", "clamp") => {
+                let float = args.iter().any(|arg| self.value_is_float(&arg.value));
+                if float {
+                    format!("hi_math_clamp_float((double)({arg0}), (double)({arg1}), (double)({arg2}), {line})")
+                } else {
+                    format!("hi_math_clamp_int((hi_int)({arg0}), (hi_int)({arg1}), (hi_int)({arg2}), {line})")
+                }
+            }
             ("Math", "lcm") => format!("hi_math_lcm({arg0}, {arg1}, {line})"),
             ("Math", "isqrt") => format!("hi_math_isqrt({arg0})"),
             ("Math", "factorial") => format!("hi_math_factorial({arg0})"),
@@ -4879,6 +4929,10 @@ impl Generator {
         Ok(())
     }
     /// 内建调用的返回 C 类型（`emit_builtin` 的配套表，补新内建时两处都要加）。
+    ///
+    /// **这张表与 `cbackend.rs::emit_static_method` 是两份**（那份是旧直译路径），
+    /// 加 / 改内建时必须两边同时看：漏一边的表现是「新路径某个成员调用报未支持」，
+    /// 或者更糟——签名对得上但返回类别写错（见 `builtin_return_for`）。
     fn builtin_return(owner: &str, name: &str) -> Option<&'static str> {
         // 与 `emit_call` 的内建分派同一口径：成员名先折叠成规范键。
         let folded = crate::overload::canonical_fn_name(name);
@@ -4935,6 +4989,30 @@ impl Generator {
         }
     }
 
+    /// 内建调用的返回 C 类型，**把「返回类别跟实参走」的那几项算进去**。
+    ///
+    /// `docs/stdlib/core/math.md` 里 `abs` / `min` / `max` / `clamp` 的签名是
+    /// `T -> T`（入参 Integer 就返 Integer，Number 就返 Number）。静态表只能写一个，
+    /// 而 `hi_int` 是**错的那一个**：`Math.max(9, 3.5)` 若声明成 `hi_int`，
+    /// 三元表达式里的 3.5 被截成 3，打印出 `9` 而不是 `9.0` ——
+    /// 能编译、不报错、值错（比「明确报不支持」严重一档）。
+    fn builtin_return_for(
+        &self,
+        owner: &str,
+        name: &str,
+        args: &[crate::ir::Arg],
+    ) -> Option<String> {
+        let base = Self::builtin_return(owner, name)?;
+        let folded = crate::overload::canonical_fn_name(name);
+        if owner == "Math"
+            && matches!(folded.as_str(), "abs" | "max" | "min" | "clamp")
+            && args.iter().any(|arg| self.value_is_float(&arg.value))
+        {
+            return Some("hi_float".to_string());
+        }
+        Some(base.to_string())
+    }
+
     /// `??` 左侧**可选值**的 C 聚合类型（`hi_opt_int` / `hi_opt_str`）。
     ///
     /// 返回 `None` = 左值不是可选值，`??` 退化成「非空值直接取左」
@@ -4974,7 +5052,7 @@ impl Generator {
             Value::Load(place) | Value::Index(place) => self.place_ctype(place),
             // 字段读取：按基座的记录 / 类布局查（Boolean 字段是 int）。
             Value::Field(place) => self.field_ctype(place),
-            Value::Call { callee, recv, .. } => match callee {
+            Value::Call { callee, recv, args, .. } => match callee {
                 // 用户函数调用：查登记表的返回类型。
                 //
                 // 缺这一支的后果是类型退化成 `hi_int`：`fn mk(...) -> Pair` 之后
@@ -4982,9 +5060,9 @@ impl Generator {
                 // 返回值则印成 1 / 0（0034 §6.1 第五例）。
                 Callee::Function { name, .. } => self.function_return(name),
                 // 内建调用（`void` 没有值，按「不知道」处理）。
-                Callee::Builtin { owner, name } => Self::builtin_return(owner, name)
-                    .filter(|ty| *ty != "void")
-                    .map(|ty| ty.to_string()),
+                Callee::Builtin { owner, name } => self
+                    .builtin_return_for(owner, name, args)
+                    .filter(|ty| ty != "void"),
                 // 方法调用：接收者类型先查出来，再查方法的返回类型。
                 //
                 // 类 / 记录 extend 上的方法**查已规划的方法表**（`class_methods`），
