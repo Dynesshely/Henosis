@@ -72,6 +72,70 @@ struct ClassMethod {
     origin: crate::ir::Origin,
 }
 
+/// Map 值类型 `V` 的**后端无关类别**——两个后端唯一共用的那张表。
+///
+/// 为什么要有它（这一批的核心教训）：`ir_to_c` 与 `ir_to_llvm` 各自维护一份
+/// 「V → 类型 / 装箱 / 打印」的映射，历史上两边各自漏项，表现是同一段程序
+/// 在两个后端报**不同**的「尚未支持」。这里把**分类**抽成单一事实源：
+/// 哪些 V 支持、各属哪一类只判一次，两个后端都查它——于是「给 C 侧加了、
+/// 忘了 LLVM 侧」不再可能（两边连 match 的臂都同源）。
+///
+/// 仍然按后端分开的只有**表示细节**（C 的 `hi_val` 标签 + `hi_*` 类型名，
+/// LLVM 的 `%hi_val` 槽 + LLVM 类型名）：它们本就是各自的 ABI，强并会错。
+/// 差异记在这里，而不是散在两处注释里：
+///
+/// | 类别 | C 侧 V | LLVM 侧 V | C 装箱标签 | LLVM 装箱标签 |
+/// |---|---|---|---|---|
+/// | Int | `hi_int` | `i64` | 1 | 1 |
+/// | Num | `hi_float` | `double` | 2 | 2 |
+/// | Bool | `int` | `i1`（槽里按 i64） | 3 | 3 |
+/// | Text | `const char*` | `i8*` | 4 | 4 |
+/// | Record | 记录名（typedef） | `%<Record>*` | 5 | 5 |
+/// | Json | `hi_json*` | `%hi_json*` | 6 | 6 |
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MapValueKind {
+    Int,
+    Num,
+    Bool,
+    Text,
+    Json,
+    Record,
+}
+
+impl MapValueKind {
+    /// 报错与注释里给人看的写法（两处共用，避免各写一份中文）。
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            MapValueKind::Int => "Integer",
+            MapValueKind::Num => "Number",
+            MapValueKind::Bool => "Boolean",
+            MapValueKind::Text => "Text",
+            MapValueKind::Json => "Json",
+            MapValueKind::Record => "记录",
+        }
+    }
+}
+
+/// `Ty` → Map 值类别。`None` = 这个 V 两个后端都还不支持。
+///
+/// **这是「Map 的 V 支持哪些类型」的唯一判决点**（`ir_to_c` 与 `ir_to_llvm`
+/// 都调它）。新增一种 V 时只改这里 + 两个后端各自的「类别 → 表示」match。
+pub(crate) fn map_value_kind(ty: &Ty) -> Option<MapValueKind> {
+    match ty {
+        Ty::Int => Some(MapValueKind::Int),
+        Ty::Num => Some(MapValueKind::Num),
+        Ty::Bool => Some(MapValueKind::Bool),
+        Ty::Text => Some(MapValueKind::Text),
+        // `Json` 在 MIR 里是具名类型（`Ty::Named("Json")`），与用户记录同名空间，
+        // 但它在 C / LLVM 两侧都是运行时句柄而不是 typedef 出来的聚合。
+        Ty::Named(name) if name == "Json" => Some(MapValueKind::Json),
+        Ty::Named(_) => Some(MapValueKind::Record),
+        // `T?` 按内层类型表示（与 `ctype` 的 `Ty::Nullable` 分支同口径）。
+        Ty::Nullable(inner) => map_value_kind(inner),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct Generator {
     lines: Vec<String>,
@@ -113,6 +177,28 @@ struct Generator {
     /// 方法体里（`fn show() { let m = {"a": 1}; print(m) }`）。原型在
     /// `emit_module` 里占好插入点、等 `main` 也生成完再回填。
     val_printer_prototypes: Vec<String>,
+    /// MapEntry 列表项的**值类型**（C 表示）。`entry.value` 是 hi_val 值槽，
+    /// 取值要按 V 拆箱，而 V 只在 `entries()` / `Map.from(...)` 的来源上确定。
+    entry_values: HashMap<u32, String>,
+    /// `mapValues` 的桥接函数（`hi_lamv_N`）：定义与原型，回填位置与
+    /// `hi_valprint_N` 完全相同（调用点可能在任意函数体里，定义排在最后）。
+    lambda_defs: Vec<String>,
+    lambda_prototypes: Vec<String>,
+    /// 桥接函数去重：(V 的 C 类型, 内部 lambda 的 rank) → 桥接函数名。
+    value_bridges: Vec<((String, usize), String)>,
+    /// `mapValues` 的 lambda：形参 C 类型（MIR 里是 `Unknown`，由 Map 的 V 决定）。
+    closure_param_types: HashMap<u32, Vec<String>>,
+    /// `mapValues` 的 lambda：返回 C 类型（同上，按闭包体尾值推断）。
+    closure_ret_types: HashMap<u32, String>,
+    /// 是否已经发过 `MapEntry` 的 typedef（用到 entries / Map.from 才发）。
+    map_entry_typedef: bool,
+    /// `MapEntry` 字面量列表的静态键数组（`hi_ek_N`）：`hi_entries.keys` 是
+    /// `const char**`，指向的数组必须活过这个表达式，所以不能是局部数组。
+    entry_keys: Vec<(String, Vec<String>)>,
+    /// 槽 → `hi_vlist` / `hi_rlist` 的元素 V（C 表示）：打印与取值要用。
+    vlist_values: HashMap<u32, String>,
+    /// 槽 → 该槽是不是 `MapEntry`（`entry.key` / `entry.value` 的分派依据）。
+    map_entry_slots: std::collections::HashSet<u32>,
     /// 静态数组（`[10, 20, 30]` 这类整数字面量列表）→ (数组名, 元素文本)。
     arrays: Vec<(String, Vec<String>)>,
     /// 记录的 C 布局：名字 → [(字段名, C 类型)]。
@@ -338,6 +424,15 @@ impl Generator {
                 self.param_ctype(function.ret.clone()),
             );
         }
+        // `mapValues` 的 lambda：形参 / 返回类型由 Map 的 V 决定。
+        //
+        // MIR 里闭包的形参与返回都是 `Unknown`（`lower` 不推断 lambda 签名），
+        // 而 `m.mapValues(v => v.to(.upper))` 的 `v` 必须是 `const char*`——
+        // 落成默认的 `hi_int` 就会在方法分派处报「`hi_int` 上没有方法 `to`」，
+        // 与真正缺的那个方法毫无关系。所以在这里按「实参是 mapValues 的 lambda」
+        // 把类型补进 `slot_types`：`emit_closure` 与闭包原型**同一来源**，
+        // 不另开第二个推导。
+        self.prepare_map_value_lambdas(mir);
         // 接口默认方法：第二遍——为每个实现类生成一份 `hi_cls_<Class>_<method>`。
         // 旧路径的做法是「按实现关系逐类复制」，不是运行时分派。
         let interfaces: Vec<(String, Vec<crate::ir::MethodDef>)> = mir
@@ -464,14 +559,15 @@ impl Generator {
             let mut params: Vec<String> = closure
                 .params
                 .iter()
-                .map(|(_, name, _)| format!("hi_int {name}"))
+                .zip(self.closure_param_ctypes(*index as u32, closure))
+                .map(|((_, name, _), ctype)| format!("{ctype} {name}"))
                 .collect();
             // 捕获模块里**所有**闭包的首参都是环境指针（0035 §3.5-2）：
             // 同一个槽可能先后装捕获 / 不捕获的字面量，签名不能随个体变。
             if self.capturing_closures {
                 params.insert(0, "void *hi_envp".to_string());
             }
-            let ret = Self::ctype(closure.ret.clone());
+            let ret = self.closure_ret_ctype(*index as u32, closure);
             prototypes.push(format!(
                 "static {ret} hi_lam_{rank}({});",
                 params.join(", ")
@@ -547,7 +643,7 @@ impl Generator {
         // 类型都没有）。原型已经在最前面发过，定义排在后面不影响任何调用点。
         if !self.capturing_closures {
             for (rank, index) in &closure_order {
-                self.emit_closure(*rank, &mir.closures[*index], mir)?;
+                self.emit_closure(*rank, *index as u32, &mir.closures[*index], mir)?;
             }
         }
         // 入口：$script → int main(void)。
@@ -597,6 +693,12 @@ impl Generator {
                 defs.push(line.to_string());
             }
         }
+        // `mapValues` 的桥接函数（`hi_lamv_N`）与值打印器同一位置、同一回填方式。
+        for def in std::mem::take(&mut self.lambda_defs) {
+            for line in def.lines() {
+                defs.push(line.to_string());
+            }
+        }
         if !defs.is_empty() {
             self.lines.splice(val_printer_at..val_printer_at, defs);
         }
@@ -605,6 +707,8 @@ impl Generator {
         // 与旧路径的形状必须一致：前面一个原型都没有时，空行由这一段自己补
         // （旧路径的 `function_prototypes` 分支同一处理），否则产物差一行。
         let mut prototype_backfill = std::mem::take(&mut self.val_printer_prototypes);
+        // `mapValues` 桥接函数的原型与值打印器同一轮（调用点可以在任意函数体里）。
+        prototype_backfill.extend(std::mem::take(&mut self.lambda_prototypes));
         if !prototype_backfill.is_empty() {
             if !has_prototypes {
                 prototype_backfill.push(String::new());
@@ -629,7 +733,7 @@ impl Generator {
         // 所以定义在后不影响调用。
         if self.capturing_closures {
             for (rank, index) in &closure_order {
-                self.emit_closure(*rank, &mir.closures[*index], mir)?;
+                self.emit_closure(*rank, *index as u32, &mir.closures[*index], mir)?;
             }
         }
         Ok(())
@@ -829,18 +933,20 @@ impl Generator {
     fn emit_closure(
         &mut self,
         rank: usize,
+        id: u32,
         closure: &crate::ir::Closure,
         mir: &Mir,
     ) -> Result<(), String> {
         let mut params: Vec<String> = closure
             .params
             .iter()
-            .map(|(_, name, _)| format!("hi_int {name}"))
+            .zip(self.closure_param_ctypes(id, closure))
+            .map(|((_, name, _), ctype)| format!("{ctype} {name}"))
             .collect();
         if self.capturing_closures {
             params.insert(0, "void *hi_envp".to_string());
         }
-        let ret = Self::ctype(closure.ret.clone());
+        let ret = self.closure_ret_ctype(id, closure);
         // 旧路径在 lambda 前留 4 空格（它复用了函数发射的同一段缩进状态），
         // 而**函数体也缩进一级**（同样是那段状态）。
         self.lines.push(format!("    static {ret} hi_lam_{rank}({}) {{", params.join(", ")));
@@ -890,9 +996,16 @@ impl Generator {
             shadowed = true;
         }
         // 闭包形参的槽 → 名字/类型（函数体里读它们用的是 Slot）。
-        for (slot, name, _) in &closure.params {
+        for (index, (slot, name, _)) in closure.params.iter().enumerate() {
             self.names.insert(slot.0, name.clone());
-            self.slot_types.insert(slot.0, "hi_int".to_string());
+            // 形参类型与上面的声明同一份来源（mapValues 的 lambda 是 V，其余 hi_int）。
+            let ctype = self
+                .closure_param_types
+                .get(&id)
+                .and_then(|types| types.get(index))
+                .cloned()
+                .unwrap_or_else(|| "hi_int".to_string());
+            self.slot_types.insert(slot.0, ctype);
         }
         self.current_return = Some(ret.clone());
         self.emit_body_with_returns(&closure.body, mir, &closure.ret)?;
@@ -923,6 +1036,29 @@ impl Generator {
     /// 定义、原型、调用点、环境结构体、回调包装函数都经这里取名。旧代码在调用点
     /// 用 `id.0` 直接拼名字，而定义用 rank：两套口径并存时产物仍然合法，
     /// 只是可能调到另一个函数（静默）。所以这里**不给兜底**——查不到就报错。
+    /// 闭包的形参 C 类型表：**原型与定义共用**。
+    ///
+    /// 默认全是 `hi_int`（MIR 的闭包形参是 `Unknown`，旧路径也按整数落）；
+    /// 只有 `mapValues` 的 lambda 例外——它的首参就是 Map 的 V，
+    /// 由 `prepare_map_value_lambdas` 预扫描登记。
+    fn closure_param_ctypes(&self, id: u32, closure: &crate::ir::Closure) -> Vec<String> {
+        self.closure_param_types.get(&id).cloned().unwrap_or_else(|| {
+            closure
+                .params
+                .iter()
+                .map(|_| "hi_int".to_string())
+                .collect()
+        })
+    }
+
+    /// 闭包的返回 C 类型表：与 `closure_param_ctypes` 同一份来源。
+    fn closure_ret_ctype(&self, id: u32, closure: &crate::ir::Closure) -> String {
+        self.closure_ret_types
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| Self::ctype(closure.ret.clone()))
+    }
+
     fn closure_rank(&self, id: u32) -> Result<usize, String> {
         self.closure_names
             .get(&id)
@@ -1285,6 +1421,8 @@ impl Generator {
                 self.record_map_value(*slot, mir);
                 if let Some(init) = init {
                     self.note_value_kind(*slot, init);
+                    self.note_map_value_from_init(*slot, init);
+                    self.note_container_value(*slot, init);
                 }
                 // 初值是闭包的声明**不生成 C 变量**：闭包在 C 里就是一个函数名
                 // （`hi_lam_N`），槽本身没有对应变量。`Stmt::Assign` 早就这样提前返回，
@@ -1367,6 +1505,8 @@ impl Generator {
                 }
                 self.record_map_value(*slot, mir);
                 self.note_value_kind(*slot, value);
+                self.note_map_value_from_init(*slot, value);
+                self.note_container_value(*slot, value);
                 // 初值是闭包的变量不生成 C 变量：旧路径把 lambda 变量直接当函数名用
                 // （`let add = (a, b) => ...` 之后 `add(2, 3)` 生成 `hi_lam_3(2, 3)`，
                 // 中间没有 `add` 这个 C 变量）。生成它反而会让产物多一行、且与旧路径不同形。
@@ -1461,6 +1601,44 @@ impl Generator {
                         self.line("}");
                         return Ok(());
                     }
+                }
+                // `for entry in m.entries()`：条目流不是列表（并行键值数组），
+                // 循环变量是一个 `MapEntry`（key 是文本、value 是 hi_val 值槽）。
+                if self.value_ctype_opt(iterable).as_deref() == Some("hi_entries") {
+                    let value_ty = self.entries_value_ctype(iterable);
+                    let source = self.emit_value(iterable)?;
+                    let holder = self.fresh_temp();
+                    self.line(format!("hi_entries {holder} = {source};"));
+                    self.map_entry_typedef = true;
+                    let counter = self.fresh_temp();
+                    self.line(format!(
+                        "for (hi_int {counter} = 0; {counter} < {holder}.len; {counter}++) {{"
+                    ));
+                    self.indent += 1;
+                    if let Some((slot, name)) = index_slot {
+                        self.names.insert(slot.0, name.clone());
+                        self.slot_types.insert(slot.0, "hi_int".to_string());
+                        self.line(format!("hi_int {name} = {counter};"));
+                    }
+                    let (item_slot_id, item_name) = item_slot;
+                    self.names.insert(item_slot_id.0, item_name.clone());
+                    self.slot_types
+                        .insert(item_slot_id.0, "MapEntry".to_string());
+                    self.map_entry_slots.insert(item_slot_id.0);
+                    if let Some(value_ty) = value_ty {
+                        self.entry_values.insert(item_slot_id.0, value_ty);
+                    }
+                    self.line(format!(
+                        "MapEntry {item_name} = (MapEntry){{ {holder}.keys[{counter}], {holder}.values[{counter}] }};"
+                    ));
+                    self.line("{");
+                    self.indent += 1;
+                    self.emit_block(body, mir)?;
+                    self.indent -= 1;
+                    self.line("}");
+                    self.indent -= 1;
+                    self.line("}");
+                    return Ok(());
                 }
                 // 接收者先落到临时量上：后面要用 `<recv>.len` 与 `<recv>.items[i]`，
                 // 而且旧路径对表达式 iterable 也是先落临时量（`hi_ilist hi_t8 = xs;`）。
@@ -1857,14 +2035,15 @@ impl Generator {
                             Some(arg) => self.emit_value(&arg.value)?,
                             None => return Err("Map.get 缺少键".to_string()),
                         };
-                        self.temp_seq += 1;
-                        let h = format!("hi_t{}", self.temp_seq);
-                        self.temp_seq += 1;
-                        let slot = format!("hi_t{}", self.temp_seq);
-                        self.temp_seq += 1;
-                        let found = format!("hi_t{}", self.temp_seq);
+                        let value_ty = self.require_map_value(receiver, "get")?;
+                        let h = self.fresh_temp();
+                        let slot = self.fresh_temp();
+                        let found = self.fresh_temp();
+                        // 拆箱按 V 走：以前这里写死 `hi_val_int_of`，于是
+                        // `Map<Text, Text>.get(k) ?? "-"` 解出来是整数 0。
+                        let unboxed = self.unbox_value(&value_ty, &slot)?;
                         return Ok(format!(
-                            "({{ hi_map {h} = {receiver_code}; hi_val {slot} = {{ 0, 0, 0.0, 0 }}; hi_int {found} = hi_map_try_get_ptr({h}.len, {h}.keys, {h}.values, {key}, &{slot}); {found} ? (hi_val_int_of(&({slot}))) : ({right}); }})"
+                            "({{ hi_map {h} = {receiver_code}; hi_val {slot} = {{ 0, 0, 0.0, 0 }}; hi_int {found} = hi_map_try_get_ptr({h}.len, {h}.keys, {h}.values, {key}, &{slot}); {found} ? ({unboxed}) : ({right}); }})"
                         ));
                     }
                 }
@@ -2338,19 +2517,26 @@ impl Generator {
                     self.used_time = true;
                     format!("hi_time_time({value})")
                 }
-                // Map 的方法：都要先把接收者落到临时量（旧路径的语句表达式）。
-                ("hi_map", "keys") => format!(
-                    "({{ hi_map {h} = {value}; hi_slist_from({h}.len, hi_map_keys({h}.len, {h}.keys)); }})",
-                    h = { let self_ref = &mut *self; self_ref.temp_seq += 1; format!("hi_t{}", self_ref.temp_seq) }
-                ),
-                ("hi_map", "get") => {
-                    self.temp_seq += 1;
-                    let h = format!("hi_t{}", self.temp_seq);
-                    self.temp_seq += 1;
-                    let slot = format!("hi_t{}", self.temp_seq);
-                    format!(
-                        "({{ hi_map {h} = {value}; ({{ hi_val {slot} = {{ 0, 0, 0.0, 0 }}; hi_map_try_get_ptr({h}.len, {h}.keys, {h}.values, {arg0}, &{slot}); hi_val_int_of(&({slot})); }}); }})"
-                    )
+                // Map 的方法：与旧路径同形——接收者先落临时量，整个调用是一个语句表达式。
+                // 值类型 V 决定装箱 / 拆箱 / `values()` 的列表形态（见 `map_method_code`）。
+                (
+                    "hi_map",
+                    method
+                    @ ("keys"
+                        | "get"
+                        | "has"
+                        | "contains"
+                        | "isEmpty"
+                        | "values"
+                        | "entries"
+                        | "set"
+                        | "remove"
+                        | "mapValues"),
+                ) => {
+                    let holder = self.fresh_temp();
+                    let body =
+                        self.map_method_code(method, &holder, receiver, args, &arg0, &arg1)?;
+                    format!("({{ hi_map {holder} = {value}; {body}; }})")
                 }
                 // 高阶方法：lambda 在 C 里就是函数名，直接传。
                 ("hi_ilist", "map") => {
@@ -2637,6 +2823,39 @@ impl Generator {
             }
         }
         let arg_code = self.emit_value(&arg.value)?;
+        // 容器类：条目流 / 值槽列表的元素 V 是静态的，打印要把它作为回调交给运行时
+        // （不能只选一个 `hi_print_*` 函数名）。
+        match self.value_ctype_opt(&arg.value).as_deref() {
+            Some("hi_entries") => {
+                let value_ty = self.entries_value_ctype(&arg.value).ok_or_else(|| {
+                    "ir_to_c 无法判断这个 MapEntry 列表的值类型 V".to_string()
+                })?;
+                let printer = self.val_printer(&value_ty)?;
+                let holder = self.fresh_temp();
+                return Ok(format!(
+                    "({{ hi_entries {holder} = {arg_code}; hi_print_entries_fields({holder}.len, {holder}.keys, {holder}.values, {printer}); 0; }}); hi_nl();"
+                ));
+            }
+            Some("hi_vlist") => {
+                let value_ty = self.vlist_value_ctype(&arg.value).ok_or_else(|| {
+                    "ir_to_c 无法判断这个值槽列表的元素类型 V".to_string()
+                })?;
+                let printer = self.val_printer(&value_ty)?;
+                let holder = self.fresh_temp();
+                return Ok(format!(
+                    "({{ hi_vlist {holder} = {arg_code}; hi_print_vlist_fields({holder}.len, {holder}.items, {printer}); 0; }}); hi_nl();"
+                ));
+            }
+            // 记录列表（`Map<Text, 记录>.values()`）在运行时没有字段版打印器：
+            // 明确报错，不静默印成整数。
+            Some("hi_rlist") => {
+                return Err(
+                    "ir_to_c 还不能打印记录列表（hi_rlist）——打印 Map 的 values() 请先逐个取值"
+                        .to_string(),
+                )
+            }
+            _ => {}
+        }
         // Map：值槽打印器由 MIR 里的值类型决定（与旧路径同形）。
         //
         // 旧路径的产物形状是「语句表达式 + 值打印器回调」：
@@ -2707,6 +2926,56 @@ impl Generator {
                             return Err(format!("类方法 `{name}` 返回 {other}，还没有对应打印器"))
                         }
                     });
+                }
+                // Map 的方法返回类型依赖 V（静态表给不出），先按 `map_method_return` 分派。
+                if inner_ty == "hi_map" {
+                    if let Some(ret) = self.map_method_return(name, inner) {
+                        // 记录：交给生成的 `hi_print_<Record>`。
+                        if self.record_layouts.iter().any(|(layout, _)| *layout == ret) {
+                            return Ok(format!("hi_print_{ret}({arg_code}); hi_nl();"));
+                        }
+                        match ret.as_str() {
+                            "hi_ilist" => {
+                                return Ok(format!("hi_print_ilist({arg_code}); hi_nl();"))
+                            }
+                            "hi_slist" => {
+                                return Ok(format!("hi_print_slist({arg_code}); hi_nl();"))
+                            }
+                            "hi_int" => {
+                                return Ok(format!("hi_print_int({arg_code}); hi_nl();"))
+                            }
+                            "hi_float" => {
+                                return Ok(format!("hi_print_float({arg_code}); hi_nl();"))
+                            }
+                            "int" => {
+                                return Ok(format!("hi_print_bool({arg_code}); hi_nl();"))
+                            }
+                            "const char*" => {
+                                return Ok(format!("hi_print_str({arg_code}); hi_nl();"))
+                            }
+                            "hi_entries" | "hi_vlist" | "hi_rlist" => {
+                                return Err(format!(
+                                    "ir_to_c 打印 `{name}` 的容器分支没有接上（应该在前面就分流了）"
+                                ))
+                            }
+                            // `set` / `remove` / `mapValues` 返回 Map：与 print(Map) 同一条。
+                            "hi_map" => {
+                                let value_ty = self.map_value_of(&arg.value).ok_or_else(|| {
+                                    format!("ir_to_c 无法判断 `{name}` 返回的 Map 的值类型")
+                                })?;
+                                let printer = self.val_printer(&value_ty)?;
+                                let holder = self.fresh_temp();
+                                return Ok(format!(
+                                    "({{ hi_map {holder} = {arg_code}; hi_print_map_fields({holder}.len, {holder}.keys, {holder}.values, {printer}); 0; }}); hi_nl();"
+                                ));
+                            }
+                            other => {
+                                return Err(format!(
+                                    "`{name}` 返回 {other}，ir_to_c 还没有对应打印器"
+                                ))
+                            }
+                        }
+                    }
                 }
                 match Self::method_return(&inner_ty, name) {
                     Some("hi_slist") => "hi_print_slist",
@@ -2790,12 +3059,19 @@ impl Generator {
             Value::Binary {
                 op: BinOp::Coalesce,
                 ..
-            } => match self.value_ctype(&arg.value)?.as_str() {
-                "const char*" => "hi_print_str",
-                "hi_float" => "hi_print_float",
-                "int" => "hi_print_bool",
-                _ => "hi_print_int",
-            },
+            } => {
+                let ty = self.value_ctype(&arg.value)?;
+                // 记录：`m.get(k) ?? User(...)` 的载荷是记录，交给生成的打印器。
+                if self.record_layouts.iter().any(|(name, _)| *name == ty) {
+                    return Ok(format!("hi_print_{ty}({arg_code}); hi_nl();"));
+                }
+                match ty.as_str() {
+                    "const char*" => "hi_print_str",
+                    "hi_float" => "hi_print_float",
+                    "int" => "hi_print_bool",
+                    _ => "hi_print_int",
+                }
+            }
             // 一元运算：`not` 的结果恒为语言层 Boolean（C 类型 int），
             // 其余（负号 / 正号）沿用操作数类型。
             Value::Unary { op, operand, .. } => {
@@ -2911,6 +3187,18 @@ impl Generator {
             return match name.as_str() {
                 "message" | "path" => Some("const char*".to_string()),
                 "position" => Some("hi_opt_int".to_string()),
+                _ => None,
+            };
+        }
+        // `MapEntry`：结构体字段是 `key` + `hi_val value`，但对外 `entry.value`
+        // 的类型是 V（要按 V 拆箱，见 `emit_place` 的同一分支）。
+        if base_ty == "MapEntry" {
+            return match name.as_str() {
+                "key" => Some("const char*".to_string()),
+                "value" => match &**base {
+                    Place::Slot(slot) => self.entry_values.get(&slot.0).cloned(),
+                    _ => None,
+                },
                 _ => None,
             };
         }
@@ -3099,6 +3387,17 @@ impl Generator {
     /// 就变成用两套各自不完整的推断互相覆盖了。
     fn slot_ctype(&self, mir_ty: Option<String>, init: Option<&Value>) -> Option<String> {
         let inferred = init.and_then(|init| self.infer_value_ctype(init));
+        // C 侧的**容器形态**比 MIR 的 `Ty::List` 更细：`List<MapEntry>` 是
+        // `hi_entries`、`List<Number>` / `List<Boolean>` 是 `hi_vlist`，
+        // 而 MIR 只到「列表」这一层（`hi_ilist` / `hi_slist`）。这两种形态由元素
+        // 形态唯一决定，所以推断可以反超 MIR——与「hi_int 兜底被反超」同一条理由。
+        if let (Some(inferred), Some(mir)) = (inferred.as_deref(), mir_ty.as_deref()) {
+            if matches!(inferred, "hi_entries" | "hi_vlist")
+                && matches!(mir, "hi_ilist" | "hi_slist")
+            {
+                return Some(inferred.to_string());
+            }
+        }
         match (mir_ty, inferred) {
             (Some(mir), Some(inferred)) if mir == "hi_int" && inferred != "hi_int" => {
                 Some(inferred)
@@ -3177,7 +3476,482 @@ impl Generator {
                 }
                 Some(ty)
             }
+            // `set` / `remove` / `mapValues` 都**保持 V**（map.md：更新一律返回新 Map，
+            // 只有 mapValues 换值类型，它的 V 由实参 lambda 决定，这里给不出）。
+            Value::Call {
+                callee: Callee::Method(method),
+                recv: Some(receiver),
+                ..
+            } if matches!(method.as_str(), "set" | "remove") => self.map_value_of(receiver),
+            // `mapValues` **换**值类型：V2 是实参 lambda 的返回类型，在
+            // `prepare_map_value_lambdas` 里登记（`closure_ret_types`）。
+            Value::Call {
+                callee: Callee::Method(method),
+                args,
+                ..
+            } if crate::overload::same_fn_name(method, "mapValues") => {
+                let argument = args.first()?;
+                let Value::Closure { id, .. } = &argument.value else {
+                    return None;
+                };
+                self.closure_ret_types.get(&id.0).cloned()
+            }
+            // `Map.from(list)`：V 来自实参 `List<MapEntry<K, V>>` 的 V。
+            Value::Call {
+                callee: Callee::Builtin { owner, name },
+                args,
+                ..
+            } if owner == "Map" && crate::overload::same_fn_name(name, "from") => {
+                self.entries_value_ctype(&args.first()?.value)
+            }
             _ => None,
+        }
+    }
+
+    /// 槽是 Map、而 MIR 的槽类型是 `Unknown`（`let more = m.set(…)`）时，
+    /// V 只能从右值形态继承（`set` / `remove` 都保持 V）。
+    fn note_map_value_from_init(&mut self, slot: crate::ir::SymbolId, value: &Value) {
+        if self.map_values.contains_key(&slot.0) {
+            return;
+        }
+        if self.value_ctype_opt(value).as_deref() == Some("hi_map") {
+            if let Some(value_ty) = self.map_value_of(value) {
+                self.map_values.insert(slot.0, value_ty);
+            }
+        }
+    }
+
+    /// `hi_entries` 值的 V（C 表示）。
+    ///
+    /// 条目流的来源只有三种：`m.entries()`（V 就是那个 Map 的 V）、
+    /// `[MapEntry(…)]` 字面量、以及承载它们的变量。
+    fn entries_value_ctype(&self, value: &Value) -> Option<String> {
+        match value {
+            Value::Call {
+                callee: Callee::Method(method),
+                recv: Some(receiver),
+                ..
+            } if crate::overload::same_fn_name(method, "entries") => self.map_value_of(receiver),
+            Value::Load(Place::Slot(slot)) => self.entry_values.get(&slot.0).cloned(),
+            Value::List { items, .. } => match items {
+                crate::ir::ListInit::Items(items) => items.first().and_then(|item| {
+                    // `MapEntry(key:, value:)`：实参按源码顺序，第 2 个是值。
+                    match item {
+                        Value::Call { args, .. } => {
+                            args.get(1).and_then(|arg| self.value_ctype_opt(&arg.value))
+                        }
+                        _ => None,
+                    }
+                }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `hi_vlist` / `hi_rlist` 值的元素 V（C 表示）。
+    fn vlist_value_ctype(&self, value: &Value) -> Option<String> {
+        match value {
+            Value::Call {
+                callee: Callee::Method(method),
+                recv: Some(receiver),
+                ..
+            } if crate::overload::same_fn_name(method, "values") => self.map_value_of(receiver),
+            Value::Load(Place::Slot(slot)) => self.vlist_values.get(&slot.0).cloned(),
+            _ => None,
+        }
+    }
+
+    /// 记下这个槽承载的容器 V（`hi_vlist` / `hi_rlist` / `hi_entries`）：
+    ///
+    /// MIR 的槽类型只到容器这一层（`List` / `Map`），而打印与 `entry.value`
+    /// 拆箱需要元素 V。声明处是唯一能确定它的地方——与方法里 `map_value_of`
+    /// 同一条思路，不额外造一张「按名字」的表。
+    fn note_container_value(&mut self, slot: crate::ir::SymbolId, value: &Value) {
+        match self.value_ctype_opt(value).as_deref() {
+            Some("hi_vlist") | Some("hi_rlist") => {
+                if let Some(element) = self.vlist_value_ctype(value) {
+                    self.vlist_values.insert(slot.0, element);
+                }
+            }
+            Some("hi_entries") => {
+                if let Some(element) = self.entries_value_ctype(value) {
+                    self.entry_values.insert(slot.0, element);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 一个 Map 表达式的值类型（C 表示），**优先查 MIR 的声明类型**。
+    ///
+    /// `map_values` 是**发射期**登记的表，在预扫描阶段还不完整；而声明类型
+    /// （`Mir::slot_types` 里 `Map(Text, V)` 的 V、字面量的首个值、函数返回类型）
+    /// 那时已经可用。两条来源合成一个入口，避免预扫描与发射各推一套。
+    fn map_value_ctype_mir(&self, value: &Value, mir: &Mir) -> Option<String> {
+        match value {
+            Value::Load(Place::Slot(slot)) => match mir.slot_type(*slot) {
+                Some(Ty::Map(_, inner)) => Some(self.param_ctype((**inner).clone())),
+                _ => self.map_values.get(&slot.0).cloned(),
+            },
+            other => self.map_value_of(other),
+        }
+    }
+
+    /// 扫全模块，登记 `mapValues` 的 lambda 的形参 / 返回 C 类型（见调用点注释）。
+    fn prepare_map_value_lambdas(&mut self, mir: &Mir) {
+        let mut found: Vec<(u32, String)> = Vec::new();
+        for function in &mir.functions {
+            self.collect_map_value_lambdas(&function.body, mir, &mut found);
+        }
+        for layout in &mir.types {
+            for method in &layout.methods {
+                self.collect_map_value_lambdas(&method.body, mir, &mut found);
+            }
+        }
+        for closure in &mir.closures {
+            self.collect_map_value_lambdas(&closure.body, mir, &mut found);
+        }
+        for (id, value_ty) in found {
+            let Some(closure) = mir.closures.get(id as usize) else {
+                continue;
+            };
+            // 形参：mapValues 的 lambda 只有一个形参，其类型就是 V。
+            let params: Vec<String> = closure
+                .params
+                .iter()
+                .enumerate()
+                .map(|(index, (slot, _, _))| {
+                    let ty = if index == 0 {
+                        value_ty.clone()
+                    } else {
+                        "hi_int".to_string()
+                    };
+                    // 同时写进 `slot_types`：闭包体里读形参走的是槽表，
+                    // 而 `emit_closure` 的声明也从这里取，两处不会分叉。
+                    self.slot_types.insert(slot.0, ty.clone());
+                    ty
+                })
+                .collect();
+            // 返回类型：闭包体尾值的 C 类型（`v => v * 2.0` → hi_float）。
+            // 推断不出来时退回 `Unknown` 的既有表示（hi_int），与旧路径同口径。
+            let ret = closure
+                .body
+                .tail
+                .as_ref()
+                .and_then(|value| self.value_ctype_opt(value))
+                .unwrap_or_else(|| "hi_int".to_string());
+            self.closure_param_types.insert(id, params);
+            self.closure_ret_types.insert(id, ret);
+        }
+    }
+
+    /// `prepare_map_value_lambdas` 的扫描腿：找 `m.mapValues(lambda)`。
+    ///
+    /// 只关心一种形状（接收者是 Map、实参是闭包字面量），其余一律跳过；但
+    /// **必须递归**：mapValues 可以出现在任意嵌套值里（`print(m.mapValues(…))`）。
+    fn collect_map_value_lambdas(
+        &self,
+        block: &crate::ir::Block,
+        mir: &Mir,
+        found: &mut Vec<(u32, String)>,
+    ) {
+        for stmt in &block.stmts {
+            self.collect_stmt_map_value_lambdas(stmt, mir, found);
+        }
+        if let Some(tail) = &block.tail {
+            self.collect_value_map_value_lambdas(tail, mir, found);
+        }
+    }
+
+    fn collect_stmt_map_value_lambdas(
+        &self,
+        stmt: &crate::ir::Stmt,
+        mir: &Mir,
+        found: &mut Vec<(u32, String)>,
+    ) {
+        use crate::ir::Stmt;
+        match stmt {
+            Stmt::Decl { init, .. } => {
+                if let Some(init) = init {
+                    self.collect_value_map_value_lambdas(init, mir, found);
+                }
+            }
+            Stmt::Assign { target, value, .. } => {
+                self.collect_place_map_value_lambdas(target, mir, found);
+                self.collect_value_map_value_lambdas(value, mir, found);
+            }
+            Stmt::Expr(value) => self.collect_value_map_value_lambdas(value, mir, found),
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                self.collect_value_map_value_lambdas(cond, mir, found);
+                self.collect_map_value_lambdas(then_block, mir, found);
+                if let Some(otherwise) = else_block {
+                    self.collect_map_value_lambdas(otherwise, mir, found);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                self.collect_value_map_value_lambdas(cond, mir, found);
+                self.collect_map_value_lambdas(body, mir, found);
+            }
+            Stmt::For {
+                iterable, body, ..
+            } => {
+                self.collect_value_map_value_lambdas(iterable, mir, found);
+                self.collect_map_value_lambdas(body, mir, found);
+            }
+            Stmt::Partition {
+                iterable,
+                parts,
+                body,
+                ..
+            } => {
+                self.collect_value_map_value_lambdas(iterable, mir, found);
+                self.collect_value_map_value_lambdas(parts, mir, found);
+                self.collect_map_value_lambdas(body, mir, found);
+            }
+            Stmt::Switch {
+                scrutinee, arms, ..
+            } => {
+                self.collect_value_map_value_lambdas(scrutinee, mir, found);
+                for arm in arms {
+                    match &arm.body {
+                        crate::ir::MatchBody::Block(block) => {
+                            self.collect_map_value_lambdas(block, mir, found)
+                        }
+                        crate::ir::MatchBody::Value(value) => {
+                            self.collect_value_map_value_lambdas(value, mir, found)
+                        }
+                    }
+                }
+            }
+            Stmt::Block(inner) => self.collect_map_value_lambdas(inner, mir, found),
+            Stmt::Return { value, .. } => {
+                if let Some(value) = value {
+                    self.collect_value_map_value_lambdas(value, mir, found);
+                }
+            }
+            Stmt::PropagateIfErr { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+
+    fn collect_place_map_value_lambdas(
+        &self,
+        place: &Place,
+        mir: &Mir,
+        found: &mut Vec<(u32, String)>,
+    ) {
+        match place {
+            Place::Slot(_) => {}
+            Place::Index(base, index) => {
+                self.collect_place_map_value_lambdas(base, mir, found);
+                self.collect_value_map_value_lambdas(index, mir, found);
+            }
+            Place::Field(base, _) => self.collect_place_map_value_lambdas(base, mir, found),
+            Place::Deref(value) => self.collect_value_map_value_lambdas(value, mir, found),
+        }
+    }
+
+    fn collect_value_map_value_lambdas(
+        &self,
+        value: &Value,
+        mir: &Mir,
+        found: &mut Vec<(u32, String)>,
+    ) {
+        match value {
+            Value::Literal(_) | Value::VariantValue(_) | Value::Quote { .. } => {}
+            Value::Load(place) | Value::Index(place) | Value::Field(place) => {
+                self.collect_place_map_value_lambdas(place, mir, found)
+            }
+            Value::Call {
+                callee,
+                recv,
+                args,
+                ..
+            } => {
+                if let (Callee::Method(name), Some(receiver)) = (callee, recv.as_deref()) {
+                    if crate::overload::same_fn_name(name, "mapValues") {
+                        if let Some(value_ty) = self.map_value_ctype_mir(receiver, mir) {
+                            if let Some(argument) = args.first() {
+                                if let Value::Closure { id, .. } = &argument.value {
+                                    found.push((id.0, value_ty));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(receiver) = recv.as_deref() {
+                    self.collect_value_map_value_lambdas(receiver, mir, found);
+                }
+                for arg in args {
+                    self.collect_value_map_value_lambdas(&arg.value, mir, found);
+                }
+            }
+            Value::Binary { left, right, .. } => {
+                self.collect_value_map_value_lambdas(left, mir, found);
+                self.collect_value_map_value_lambdas(right, mir, found);
+            }
+            Value::Unary { operand, .. } => {
+                self.collect_value_map_value_lambdas(operand, mir, found)
+            }
+            Value::List { items, .. } => match items {
+                crate::ir::ListInit::Items(items) => {
+                    for item in items {
+                        self.collect_value_map_value_lambdas(item, mir, found);
+                    }
+                }
+                crate::ir::ListInit::Sized(len) => {
+                    self.collect_value_map_value_lambdas(len, mir, found)
+                }
+                crate::ir::ListInit::Filled { len, value } => {
+                    self.collect_value_map_value_lambdas(len, mir, found);
+                    self.collect_value_map_value_lambdas(value, mir, found);
+                }
+                crate::ir::ListInit::Holes(holes) => {
+                    for hole in holes.iter().flatten() {
+                        self.collect_value_map_value_lambdas(hole, mir, found);
+                    }
+                }
+            },
+            Value::Map { entries, .. } => {
+                for (key, value) in entries {
+                    self.collect_value_map_value_lambdas(key, mir, found);
+                    self.collect_value_map_value_lambdas(value, mir, found);
+                }
+            }
+            Value::Tuple { items, .. } => {
+                for item in items {
+                    self.collect_value_map_value_lambdas(item, mir, found);
+                }
+            }
+            Value::Closure { .. } => {}
+            Value::If {
+                cond,
+                then_value,
+                else_value,
+                ..
+            } => {
+                self.collect_value_map_value_lambdas(cond, mir, found);
+                self.collect_value_map_value_lambdas(then_value, mir, found);
+                self.collect_value_map_value_lambdas(else_value, mir, found);
+            }
+            Value::Match {
+                scrutinee, arms, ..
+            } => {
+                self.collect_value_map_value_lambdas(scrutinee, mir, found);
+                for arm in arms {
+                    match &arm.body {
+                        crate::ir::MatchBody::Block(block) => {
+                            self.collect_map_value_lambdas(block, mir, found)
+                        }
+                        crate::ir::MatchBody::Value(value) => {
+                            self.collect_value_map_value_lambdas(value, mir, found)
+                        }
+                    }
+                }
+            }
+            Value::Interpolate { parts, .. } => {
+                for part in parts {
+                    if let crate::ir::InterpPart::Value(inner) = part {
+                        self.collect_value_map_value_lambdas(inner, mir, found);
+                    }
+                }
+            }
+            Value::Comptime { prelude, value, .. }
+            | Value::Sequence { prelude, value, .. } => {
+                for stmt in prelude {
+                    self.collect_stmt_map_value_lambdas(stmt, mir, found);
+                }
+                self.collect_value_map_value_lambdas(value, mir, found);
+            }
+        }
+    }
+
+    /// 一个 C 类型名 → Map 值类别。`box_value` / `unbox_value` / 值打印器 /
+    /// `values()` 的列表形态都从这里分派，不各写一张 if 链。
+    fn map_value_kind_of_ctype(&self, ctype: &str) -> Result<MapValueKind, String> {
+        // 指针声明有两种既存写法（`hi_json*` / `hi_json *`），比对前抹掉空白。
+        let bare: String = ctype.chars().filter(|c| !c.is_whitespace()).collect();
+        match bare.as_str() {
+            "hi_int" => Ok(MapValueKind::Int),
+            "hi_float" => Ok(MapValueKind::Num),
+            "int" => Ok(MapValueKind::Bool),
+            "constchar*" => Ok(MapValueKind::Text),
+            "hi_json*" => Ok(MapValueKind::Json),
+            other
+                if self.record_layouts.iter().any(|(name, _)| name == other)
+                    || self.class_layouts.iter().any(|(name, _)| name == other) =>
+            {
+                Ok(MapValueKind::Record)
+            }
+            other => Err(format!(
+                "ir_to_c 暂不支持作为 Map 值的类型 {other}（只支持 Integer / Number / Boolean / Text / 记录 / Json）"
+            )),
+        }
+    }
+
+    /// `Ty` → 本后端的 V 类型名（走共享的 `map_value_kind` 判决）。
+    fn map_value_ctype_of_ty(&self, ty: &Ty) -> Option<String> {
+        match map_value_kind(ty)? {
+            MapValueKind::Int => Some("hi_int".to_string()),
+            MapValueKind::Num => Some("hi_float".to_string()),
+            MapValueKind::Bool => Some("int".to_string()),
+            MapValueKind::Text => Some("const char*".to_string()),
+            MapValueKind::Json => Some("hi_json *".to_string()),
+            // 记录 / 类：C 侧是 typedef 出来的真实类型名（`hi_cls_<Name>` / `<Name>`）。
+            MapValueKind::Record => match self.param_ctype(ty.clone()).as_str() {
+                "hi_int" => None,
+                other => Some(other.to_string()),
+            },
+        }
+    }
+
+    /// 把 V 装进 hi_val 值槽。标签常量见 runtime 的 `HI_VAL_*`（生成代码写死）。
+    ///
+    /// 与旧路径 `cbackend::box_value` 逐项同形：两边必须发同一个标签，
+    /// 否则同一个 Map 在解释器 / C / LLVM 三处打印出不同的东西。
+    fn box_value(&mut self, ctype: &str, expr: &str) -> Result<String, String> {
+        match self.map_value_kind_of_ctype(ctype)? {
+            MapValueKind::Int => Ok(format!("(hi_val){{ 1, (hi_int)({expr}), 0.0, 0 }}")),
+            MapValueKind::Num => Ok(format!("(hi_val){{ 2, 0, (double)({expr}), 0 }}")),
+            MapValueKind::Bool => Ok(format!("(hi_val){{ 3, (hi_int)({expr}), 0.0, 0 }}")),
+            MapValueKind::Text => Ok(format!("(hi_val){{ 4, 0, 0.0, (void *)({expr}) }}")),
+            MapValueKind::Json => {
+                self.used_native = true;
+                Ok(format!("(hi_val){{ 6, 0, 0.0, (void *)({expr}) }}"))
+            }
+            MapValueKind::Record => {
+                let holder = self.fresh_temp();
+                Ok(format!(
+                    "({{ {ctype} {holder} = {expr}; (hi_val){{ 5, 0, 0.0, hi_record_box(sizeof({ctype}), &{holder}) }}; }})"
+                ))
+            }
+        }
+    }
+
+    /// 把 hi_val 值槽按 V 拆箱。`holder` 必须能取地址（左值表达式）。
+    fn unbox_value(&mut self, ctype: &str, holder: &str) -> Result<String, String> {
+        match self.map_value_kind_of_ctype(ctype)? {
+            MapValueKind::Int => Ok(format!("hi_val_int_of(&({holder}))")),
+            MapValueKind::Num => Ok(format!("hi_val_float_of(&({holder}))")),
+            MapValueKind::Bool => Ok(format!("((int)hi_val_bool_of(&({holder})))")),
+            MapValueKind::Text => Ok(format!("hi_val_text_of(&({holder}))")),
+            MapValueKind::Json => {
+                self.used_native = true;
+                Ok(format!("((hi_json *)hi_val_obj_of(&({holder})))"))
+            }
+            MapValueKind::Record => {
+                // 缺失的槽不能解引用：给出该记录的零值（与旧路径同形）。
+                let object = self.fresh_temp();
+                let slot = self.fresh_temp();
+                Ok(format!(
+                    "({{ void *{object} = hi_val_obj_of(&({holder})); {ctype} {slot} = {object} ? *(const {ctype} *){object} : ({ctype}){{0}}; {slot}; }})"
+                ))
+            }
         }
     }
 
@@ -3196,6 +3970,11 @@ impl Generator {
             "hi_float" => "    hi_print_float(v->f);".to_string(),
             "int" => "    hi_print_bool((int)v->i);".to_string(),
             "const char*" => "    hi_print_str(hi_val_text_of(v));".to_string(),
+            // Json 是运行时句柄：打印函数来自原生模块（与旧路径同一入口）。
+            "hi_json*" | "hi_json *" => {
+                self.used_native = true;
+                "    hi_print_json_value((hi_json *)v->p);".to_string()
+            }
             other if self.record_layouts.iter().any(|(name, _)| name == other) => {
                 format!("    hi_print_{other}(*(const {other} *)v->p);")
             }
@@ -3499,6 +4278,144 @@ impl Generator {
         }
     }
 
+    /// 取 Map 的 V（C 表示），拿不到就报出「需要哪个方法」的错误。
+    fn require_map_value(&self, receiver: &Value, method: &str) -> Result<String, String> {
+        self.map_value_of(receiver).ok_or_else(|| {
+            format!(
+                "ir_to_c 无法确定 Map 的值类型（.{method} 需要 Map<Text, V> 的 V）：\
+                 请给变量写上 Map<Text, V> 标注"
+            )
+        })
+    }
+
+    /// `hi_map` 上某个方法的方法体（接收者已经落在 `holder` 里）。
+    ///
+    /// 这些方法的**共同点**：都要按 V 装箱 / 拆箱，或按 V 选列表形态。
+    /// 所以它们集中在这里、共用 `map_value_kind_of_ctype` 一张类别表——
+    /// 旧路径是同一处集中实现（`cbackend::emit_expr` 的 `receiver_ty == "hi_map"` 段），
+    /// 两边不必各写一份「哪些 V 支持什么」。
+    fn map_method_code(
+        &mut self,
+        method: &str,
+        holder: &str,
+        receiver: &Value,
+        args: &[crate::ir::Arg],
+        arg0: &str,
+        arg1: &str,
+    ) -> Result<String, String> {
+        match method {
+            "keys" => Ok(format!(
+                "hi_slist_from({holder}.len, hi_map_keys({holder}.len, {holder}.keys))"
+            )),
+            "isEmpty" => Ok(format!("({holder}.len == 0)")),
+            "has" | "contains" => Ok(format!(
+                "(hi_map_has({holder}.len, {holder}.keys, {arg0}) != 0)"
+            )),
+            "get" => {
+                let value_ty = self.require_map_value(receiver, method)?;
+                let slot = self.fresh_temp();
+                let unboxed = self.unbox_value(&value_ty, &slot)?;
+                Ok(format!(
+                    "({{ hi_val {slot} = {{ 0, 0, 0.0, 0 }}; hi_map_try_get_ptr({holder}.len, {holder}.keys, {holder}.values, {arg0}, &{slot}); {unboxed}; }})"
+                ))
+            }
+            "values" => {
+                let value_ty = self.require_map_value(receiver, method)?;
+                let items = self.fresh_temp();
+                match self.map_value_kind_of_ctype(&value_ty)? {
+                    MapValueKind::Int => Ok(format!(
+                        "({{ hi_int *{items} = 0; hi_map_values_ints({holder}.len, {holder}.values, &{items}); (hi_ilist){{ {holder}.len, {items} }}; }})"
+                    )),
+                    MapValueKind::Text => Ok(format!(
+                        "({{ const char **{items} = 0; hi_map_values_texts({holder}.len, {holder}.values, &{items}); (hi_slist){{ {holder}.len, {items} }}; }})"
+                    )),
+                    MapValueKind::Record => Ok(format!(
+                        "({{ void **{items} = 0; hi_map_values_objs({holder}.len, {holder}.values, &{items}); (hi_rlist){{ {holder}.len, {items} }}; }})"
+                    )),
+                    MapValueKind::Num | MapValueKind::Bool => Ok(format!(
+                        "({{ hi_val *{items} = 0; hi_map_values_slots({holder}.len, {holder}.values, &{items}); (hi_vlist){{ {holder}.len, {items} }}; }})"
+                    )),
+                    // Json 没有强类型列表（见 map.md「原生后端边界」）：明确报错，不猜。
+                    MapValueKind::Json => Err(
+                        "ir_to_c 的 Map<Text, Json>.values() 没有对应的列表类型（见 map.md「原生后端边界」）"
+                            .to_string(),
+                    ),
+                }
+            }
+            "entries" => Ok(format!(
+                "(hi_entries){{ {holder}.len, {holder}.keys, {holder}.values }}"
+            )),
+            "set" => {
+                let value_ty = self.require_map_value(receiver, method)?;
+                let boxed = self.box_value(&value_ty, arg1)?;
+                let out_len = self.fresh_temp();
+                let out_keys = self.fresh_temp();
+                let out_values = self.fresh_temp();
+                let boxed_holder = self.fresh_temp();
+                Ok(format!(
+                    "({{ hi_int {out_len} = 0; const char **{out_keys} = 0; hi_val *{out_values} = 0; hi_val {boxed_holder} = {boxed}; hi_map_set_ptr({holder}.len, {holder}.keys, {holder}.values, {arg0}, &{boxed_holder}, &{out_len}, &{out_keys}, &{out_values}); (hi_map){{ {out_len}, {out_keys}, {out_values} }}; }})"
+                ))
+            }
+            "remove" => {
+                let out_len = self.fresh_temp();
+                let out_keys = self.fresh_temp();
+                let out_values = self.fresh_temp();
+                Ok(format!(
+                    "({{ hi_int {out_len} = 0; const char **{out_keys} = 0; hi_val *{out_values} = 0; hi_map_remove_ptr({holder}.len, {holder}.keys, {holder}.values, {arg0}, &{out_len}, &{out_keys}, &{out_values}); (hi_map){{ {out_len}, {out_keys}, {out_values} }}; }})"
+                ))
+            }
+            "mapValues" => {
+                let value_ty = self.require_map_value(receiver, method)?;
+                let Some(argument) = args.first() else {
+                    return Err("mapValues 需要一个 lambda 实参".to_string());
+                };
+                let Value::Closure { id, .. } = &argument.value else {
+                    return Err("ir_to_c 的 mapValues 只支持 lambda 字面量实参".to_string());
+                };
+                let bridge = self.value_bridge(id.0, &value_ty)?;
+                let out_values = self.fresh_temp();
+                Ok(format!(
+                    "({{ hi_val *{out_values} = hi_map_map_values({holder}.len, {holder}.values, {bridge}); (hi_map){{ {holder}.len, {holder}.keys, {out_values} }}; }})"
+                ))
+            }
+            other => Err(format!("ir_to_c 尚未支持 Map 上的方法 `{other}`")),
+        }
+    }
+
+    /// `mapValues` 的桥接函数：运行时只搬 `hi_val`，桥接函数负责「拆成 V →
+    /// 调用用户的 lambda → 按 V2 装箱」。签名由运行时固定：
+    /// `void (hi_val *out, const hi_val *in)`。
+    fn value_bridge(&mut self, id: u32, value_ty: &str) -> Result<String, String> {
+        let rank = self.closure_rank(id)?;
+        // 桥接函数的 ABI 里没有环境参数：捕获模块的 lambda 无法经它调用。
+        // 明确报错，而不是生成一个把环境指针当第一个实参的调用。
+        if self.capturing_closures {
+            return Err(
+                "ir_to_c 的 mapValues 还不支持捕获外部变量的 lambda（桥接函数的 ABI 没有环境参数）"
+                    .to_string(),
+            );
+        }
+        let key = (value_ty.to_string(), rank);
+        if let Some((_, name)) = self.value_bridges.iter().find(|(entry, _)| *entry == key) {
+            return Ok(name.clone());
+        }
+        let name = format!("hi_lamv_{}", self.value_bridges.len());
+        self.value_bridges.push((key, name.clone()));
+        self.lambda_prototypes
+            .push(format!("static void {name}(hi_val *out, const hi_val *in);"));
+        let ret_ty = self
+            .closure_ret_types
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| "hi_int".to_string());
+        let unboxed = self.unbox_value(value_ty, "(*in)")?;
+        let boxed = self.box_value(&ret_ty, &format!("hi_lam_{rank}({unboxed})"))?;
+        self.lambda_defs.push(format!(
+            "static void {name}(hi_val *out, const hi_val *in) {{\n    *out = {boxed};\n}}\n"
+        ));
+        Ok(name)
+    }
+
     /// 类 / 记录 extend 上的用户方法返回什么 C 类型（查已规划的方法表）。
     ///
     /// 接收者类型在 C 侧就是 `hi_cls_<Name>`（类）或 `<Name>`（记录的 extend）。
@@ -3516,6 +4433,32 @@ impl Generator {
                 crate::overload::same_fn_name(&candidate.name, method) && expected == receiver_ty
             })
             .map(|candidate| candidate.ret.clone())
+    }
+
+    /// `hi_map` 上方法的返回 C 类型。**依赖 V**，所以进不了静态表
+    /// （`method_return` 只能返回 `&'static str`）。
+    fn map_method_return(&self, method: &str, receiver: &Value) -> Option<String> {
+        let folded = crate::overload::canonical_fn_name(method);
+        match folded.as_str() {
+            "keys" => Some("hi_slist".to_string()),
+            "entries" => Some("hi_entries".to_string()),
+            "has" | "contains" | "isEmpty" => Some("int".to_string()),
+            // `get` 在 C 侧**直接给出 V**（缺失即 V 的零值），`??` 由
+            // `emit_value` 的语句表达式承载「是否命中」（见那里的 Map.get 分支）。
+            "get" => self.map_value_of(receiver),
+            "values" => {
+                let value_ty = self.map_value_of(receiver)?;
+                match self.map_value_kind_of_ctype(&value_ty).ok()? {
+                    MapValueKind::Int => Some("hi_ilist".to_string()),
+                    MapValueKind::Text => Some("hi_slist".to_string()),
+                    MapValueKind::Record => Some("hi_rlist".to_string()),
+                    MapValueKind::Num | MapValueKind::Bool => Some("hi_vlist".to_string()),
+                    MapValueKind::Json => None,
+                }
+            }
+            "set" | "remove" | "mapValues" => Some("hi_map".to_string()),
+            _ => None,
+        }
     }
 
     /// 方法的返回 C 类型（接收者类型 + 方法名）。
@@ -3548,7 +4491,6 @@ impl Generator {
             ("hi_ilist", "to") => Some("hi_ilist"),
             ("hi_ilist", "fold") => Some("hi_int"),
             ("hi_map", "keys") => Some("hi_slist"),
-            ("hi_map", "get") => Some("hi_int"),
             ("hi_regex *", "isMatch") => Some("int"),
             ("hi_regex *", "findAll") => Some("hi_slist"),
             ("hi_datetime", "format") => Some("const char*"),
@@ -3558,6 +4500,9 @@ impl Generator {
             // 错误载荷取值：`Err(e)` 绑定的 e 在 C 里就是 const char*，
             // `message()` 是恒等取值（旧路径与 LLVM 侧同一条）。
             ("const char*", "message") => Some("const char*"),
+            // `.to(.upper)` / `.to(.lower)` / `.to(.list)`：都是文本操作
+            // （与 cbackend 的 `expr_ctype` 同一结论）。
+            ("const char*", "to") => Some("const char*"),
             // JsonError 的 `message()` 就是它的 `message` 字段（见 emit_call 的分派）。
             ("hi_json_error", "message") => Some("const char*"),
             ("hi_json_error", "path") => Some("const char*"),
@@ -3663,6 +4608,17 @@ impl Generator {
         // 行号：部分运行时函数用它做错误信息（旧路径的 token_line 同口径）。
         let line = self.current_line;
         let produced = match (owner, name) {
+            // ---- Map ----
+            // `Map.from(entries)`：重复键后者胜（运行时 `hi_map_from_entries_ptr`）。
+            ("Map", "from") => {
+                let entries = self.fresh_temp();
+                let out_len = self.fresh_temp();
+                let out_keys = self.fresh_temp();
+                let out_values = self.fresh_temp();
+                format!(
+                    "({{ hi_entries {entries} = {arg0}; hi_int {out_len} = 0; const char **{out_keys} = 0; hi_val *{out_values} = 0; hi_map_from_entries_ptr({entries}.len, {entries}.keys, {entries}.values, &{out_len}, &{out_keys}, &{out_values}); (hi_map){{ {out_len}, {out_keys}, {out_values} }}; }})"
+                )
+            }
             // ---- Integer ----
             ("Integer", "parse") => format!("hi_parse_int_result({arg0})"),
             ("Integer", "tryParse") => format!("hi_parse_int_opt({arg0})"),
@@ -3928,6 +4884,7 @@ impl Generator {
         let folded = crate::overload::canonical_fn_name(name);
         let name = folded.as_str();
         match (owner, name) {
+            ("Map", "from") => Some("hi_map"),
             ("Integer", "parse") => Some("hi_result"),
             ("Integer", "tryParse") => Some("hi_opt_int"),
             ("Math", "abs") => Some("hi_int"),
@@ -4037,6 +4994,13 @@ impl Generator {
                 // `emit_value` 与打印两条路径上支持了，只在这里漏了一种查法。
                 Callee::Method(name) => {
                     let inner_ty = self.value_ctype_opt(recv.as_deref()?)?;
+                    // Map 的方法返回什么**依赖 V**（get / values / entries），
+                    // 静态表 `method_return` 给不出，先走 `map_method_return`。
+                    if inner_ty == "hi_map" {
+                        if let Some(ret) = self.map_method_return(name, recv.as_deref()?) {
+                            return Some(ret);
+                        }
+                    }
                     match self.class_method_ret(&inner_ty, name) {
                         Some(ret) => Some(ret),
                         None => Self::method_return(&inner_ty, name).map(|ty| ty.to_string()),
@@ -4106,7 +5070,7 @@ impl Generator {
             // 一元运算：`not` 恒为语言层 Boolean（C 类型 int），其余沿用操作数类型。
             Value::Unary { op: UnOp::Not, .. } => Some("int".to_string()),
             Value::Unary { operand, .. } => self.value_ctype_opt(operand),
-            Value::List { .. } => Some("hi_ilist".to_string()),
+            Value::List { items, .. } => self.list_ctype(items),
             Value::Map { .. } => Some("hi_map".to_string()),
             // union 变体在 C 里是枚举常量（`enum { Attack = 0, … }` 的成员）。
             Value::VariantValue(_) => Some("hi_int".to_string()),
@@ -4151,6 +5115,39 @@ impl Generator {
     /// 槽查登记表；字段查布局；下标按**容器元素宽度**映射
     /// （`hi_ilist` 存 `hi_int`、`hi_slist` 存 `const char*`）。
     /// 值槽列表 / 记录列表的元素宽度取决于元素类型，这里不猜。
+    /// 列表字面量的 C 类型：默认 `hi_ilist`，两种形态例外——
+    /// `[MapEntry(…), …]` 是 `hi_entries`（并行键值数组），元素是
+    /// Number / Boolean 的是 `hi_vlist`（带标签的值槽列表，见 runtime）。
+    ///
+    /// 其余（含 Text）保持原来的 `hi_ilist`：声明类型 `List<Text>` 由 MIR 给出
+    /// `hi_slist`，这里的推断只用来接住「MIR 说是 hi_int」的兜底情形，
+    /// 动它会改变既有产物的形状。
+    fn list_ctype(&self, items: &crate::ir::ListInit) -> Option<String> {
+        let crate::ir::ListInit::Items(items) = items else {
+            return Some("hi_ilist".to_string());
+        };
+        let Some(first) = items.first() else {
+            return Some("hi_ilist".to_string());
+        };
+        // `[MapEntry(…)]`：按构造器名判，与 `emit_list` 同一判据。
+        if matches!(
+            first,
+            Value::Call { callee: Callee::Function { name, .. }, .. }
+                if crate::overload::same_fn_name(name, "MapEntry")
+        ) {
+            return Some("hi_entries".to_string());
+        }
+        match self
+            .value_ctype_opt(first)
+            .and_then(|ty| self.map_value_kind_of_ctype(&ty).ok())
+        {
+            Some(MapValueKind::Num) | Some(MapValueKind::Bool) => {
+                Some("hi_vlist".to_string())
+            }
+            _ => Some("hi_ilist".to_string()),
+        }
+    }
+
     fn place_ctype(&self, place: &Place) -> Option<String> {
         match place {
             Place::Slot(slot) => self.slot_types.get(&slot.0).cloned(),
@@ -4359,6 +5356,13 @@ impl Generator {
     /// 目前只支持「键是字符串字面量、值是整数字面量」这一种形态——14/26 两个程序都是它，
     /// 其它形态明确报错。
     fn emit_map(&mut self, entries: &[(Value, Value)]) -> Result<String, String> {
+        // V 由**值的静态类型**决定（键限 Text，见 map.md「当前实现的键限 Text」）。
+        // 以前这里只认 `Literal::Int`，于是 Number / Boolean / 记录 / Json 作值
+        // 一律报「尚未支持该 Map 值形态」——那是这一批的两个根因之一。
+        let Some((_, first_value)) = entries.first() else {
+            return Err("ir_to_c 尚未支持空的 Map 字面量（值类型 V 无从确定）".to_string());
+        };
+        let value_ty = self.value_ctype(first_value)?;
         let mut keys = Vec::new();
         let mut values = Vec::new();
         for (key, value) in entries {
@@ -4366,12 +5370,9 @@ impl Generator {
                 Value::Literal(Literal::Text(text)) => keys.push(Self::escape_c(text)),
                 other => return Err(format!("ir_to_c 尚未支持该 Map 键形态：{other:?}")),
             }
-            match value {
-                Value::Literal(Literal::Int(number)) => {
-                    values.push(format!("(hi_val){{ 1, (hi_int)({number}), 0.0, 0 }}"));
-                }
-                other => return Err(format!("ir_to_c 尚未支持该 Map 值形态：{other:?}")),
-            }
+            // 每一项都按**同一个 V** 装箱：V 的标签由静态类型写死（见 map.md）。
+            let rendered = self.emit_value(value)?;
+            values.push(self.box_value(&value_ty, &rendered)?);
         }
         // 键数组按内容去重（旧路径也这样）。
         let array = match self.map_keys.iter().find(|(_, items)| *items == keys) {
@@ -4383,8 +5384,7 @@ impl Generator {
             }
         };
         let count = keys.len();
-        self.temp_seq += 1;
-        let pool = format!("hi_t{}", self.temp_seq);
+        let pool = self.fresh_temp();
         let mut body = format!("hi_val *{pool} = hi_vals({count});");
         for (index, value) in values.iter().enumerate() {
             body.push_str(&format!(" {pool}[{index}] = {value};"));
@@ -4424,6 +5424,32 @@ impl Generator {
         let crate::ir::ListInit::Items(items) = init else {
             return Err(format!("ir_to_c 尚未支持这种列表初始化：{init:?}"));
         };
+        // `[MapEntry(key: …, value: …), …]` → `hi_entries`（并行键值数组，见 map.md）。
+        if let Some(entries) = self.emit_entry_list(items)? {
+            return Ok(entries);
+        }
+        // 元素是 Number / Boolean 的字面量列表 → `hi_vlist`（带标签的值槽列表）。
+        // `hi_ilist` 只能存整数、`hi_slist` 只能存指针，这两种类型硬塞进去会
+        // 静默改变语义（Number 截断、Boolean 印成 1/0）。
+        let element_kind = items
+            .first()
+            .and_then(|item| self.value_ctype_opt(item))
+            .and_then(|ty| self.map_value_kind_of_ctype(&ty).ok());
+        if matches!(
+            element_kind,
+            Some(MapValueKind::Num) | Some(MapValueKind::Bool)
+        ) {
+            let value_ty = self.value_ctype(&items[0])?;
+            let count = items.len();
+            let pool = self.fresh_temp();
+            let mut body = format!("hi_val *{pool} = hi_vals({count});");
+            for (index, item) in items.iter().enumerate() {
+                let rendered = self.emit_value(item)?;
+                let boxed = self.box_value(&value_ty, &rendered)?;
+                body.push_str(&format!(" {pool}[{index}] = {boxed};"));
+            }
+            return Ok(format!("({{ {body} (hi_vlist){{ {count}, {pool} }}; }})"));
+        }
         // 文本列表（`List<Text>`）是 **hi_slist**，不是 hi_ilist：元素是指针数组，
         // 值由 `hi_slist_from(n, arr)` 拼出来（旧路径同一形状与同一套数组命名）。
         let all_text = !items.is_empty()
@@ -4458,6 +5484,74 @@ impl Generator {
         Ok(format!("(hi_ilist){{ {}, {name} }}", elements.len()))
     }
 
+    /// `[MapEntry(key: …, value: …), …]` → `hi_entries`。`None` = 不是条目列表。
+    ///
+    /// 键必须是**字符串字面量**：`hi_entries.keys` 是 `const char**`，指向的数组
+    /// 要活过这个表达式，所以只能落成文件作用域的 static 表（旧路径同一条约束，
+    /// 那里也是「非字符串字面量必须明确拒绝」）。
+    fn emit_entry_list(&mut self, items: &[Value]) -> Result<Option<String>, String> {
+        let is_entries = !items.is_empty()
+            && items.iter().all(|item| {
+                matches!(
+                    item,
+                    Value::Call { callee: Callee::Function { name, .. }, .. }
+                        if crate::overload::same_fn_name(name, "MapEntry")
+                )
+            });
+        if !is_entries {
+            return Ok(None);
+        }
+        let mut keys: Vec<String> = Vec::new();
+        let mut values: Vec<String> = Vec::new();
+        let mut value_ty: Option<String> = None;
+        for item in items {
+            let Value::Call { args, .. } = item else {
+                return Ok(None);
+            };
+            // `MapEntry(key:, value:)` 的实参按**源码顺序**落成位置实参，
+            // 第 1 个是键、第 2 个是值（MIR 里没有形参名，与 map.md 的写法一致）。
+            let (Some(key_arg), Some(value_arg)) = (args.first(), args.get(1)) else {
+                return Err("MapEntry 需要 key 与 value 两个实参".to_string());
+            };
+            let Value::Literal(Literal::Text(text)) = &key_arg.value else {
+                return Err(
+                    "ir_to_c 的 MapEntry 键必须是字符串字面量（键数组是文件作用域的 static）"
+                        .to_string(),
+                );
+            };
+            keys.push(Self::escape_c(text));
+            let value_ty = match &value_ty {
+                Some(ty) => ty.clone(),
+                None => {
+                    let ty = self.value_ctype(&value_arg.value)?;
+                    value_ty = Some(ty.clone());
+                    ty
+                }
+            };
+            let rendered = self.emit_value(&value_arg.value)?;
+            values.push(self.box_value(&value_ty, &rendered)?);
+        }
+        let count = keys.len();
+        let key_array = match self.entry_keys.iter().find(|(_, items)| *items == keys) {
+            Some((name, _)) => name.clone(),
+            None => {
+                let name = format!("hi_ek_{}", self.entry_keys.len());
+                self.entry_keys.push((name.clone(), keys.clone()));
+                name
+            }
+        };
+        let pool = self.fresh_temp();
+        let mut body = format!("hi_val *{pool} = hi_vals({count});");
+        for (index, value) in values.iter().enumerate() {
+            body.push_str(&format!(" {pool}[{index}] = {value};"));
+        }
+        // `MapEntry` 自身只在这条路径上出现：用到才发 typedef（旧路径同一条判据）。
+        self.map_entry_typedef = true;
+        Ok(Some(format!(
+            "({{ {body} (hi_entries){{ {count}, {key_array}, {pool} }}; }})"
+        )))
+    }
+
     /// 读一个位置：变量槽、下标（`xs.items[i]`）、字段（`p.x`）。
     fn emit_place(&mut self, place: &Place) -> Result<String, String> {
         match place {
@@ -4481,6 +5575,24 @@ impl Generator {
                     Place::Slot(slot) => self.slot_types.get(&slot.0).cloned(),
                     _ => None,
                 };
+                // `MapEntry`：`entry.key` 是普通字段；`entry.value` 是 hi_val 值槽，
+                // 要按 V 拆箱（外层再取字段 `entry.value.name` 也走这里）。
+                if base_ty.as_deref() == Some("MapEntry") {
+                    let entry = self.emit_place(base)?;
+                    if name == "key" {
+                        return Ok(format!("{entry}.key"));
+                    }
+                    if name == "value" {
+                        let value_ty = match &**base {
+                            Place::Slot(slot) => self.entry_values.get(&slot.0).cloned(),
+                            _ => None,
+                        }
+                        .ok_or_else(|| "ir_to_c 不知道这个 MapEntry 的值类型".to_string())?;
+                        let unboxed =
+                            self.unbox_value(&value_ty, &format!("{entry}.value"))?;
+                        return Ok(format!("({unboxed})"));
+                    }
+                }
                 // 指针类型的基座要先解引用：`i.value` → `(*i).value`（旧路径同形）。
                 let base = self.emit_place(base)?;
                 let base = if base_ty
@@ -4681,6 +5793,11 @@ impl Generator {
             }
             out.push_str(&format!("}} {name};\n"));
         }
+        // `MapEntry`：entries() / Map.from 的元素类型，只在真的用到时才发
+        // （旧路径同一条判据：避免给每个程序都塞一个用不到的 typedef）。
+        if self.map_entry_typedef {
+            out.push_str("typedef struct {\n    const char *key;\n    hi_val value;\n} MapEntry;\n");
+        }
         // 类的 typedef（`hi_cls_<Name>`）：紧接记录 typedef，中间不留空行。
         for (name, fields) in &self.class_layouts {
             out.push_str("typedef struct {\n");
@@ -4740,6 +5857,20 @@ impl Generator {
             out.push_str("    hi_print_str(\" }\");\n}\n");
         }
         if !self.record_layouts.is_empty() {
+            out.push('\n');
+        }
+        // `MapEntry` 字面量列表的静态键数组（`hi_ek_N`）。
+        for (name, items) in &self.entry_keys {
+            out.push_str(&format!(
+                "static const char* {name}[] = {{ {} }};\n",
+                items
+                    .iter()
+                    .map(|item| format!("\"{item}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.entry_keys.is_empty() {
             out.push('\n');
         }
         // Map 的静态键数组（旧路径在函数之前）。
