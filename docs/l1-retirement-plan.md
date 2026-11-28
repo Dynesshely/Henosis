@@ -1,0 +1,106 @@
+# L1 第三步施工计划：退役旧直译路径
+
+> 2026-11-28 实地调研写成。前置条件已满足：默认路径已切到 MIR（`518b83b`），
+> `native_parity` 双腿 33/33。
+
+## 一、要删什么
+
+| 文件 | 行数 | 处置 |
+|---|---|---|
+| `crates/henosis/src/llvm.rs` | **12010** | **整删**（只有 1 个 pub 接口 `compile`） |
+| `crates/henosis/src/cbackend.rs` | **8189** | **几乎整删**，保留 3 个 prelude 转发（见下） |
+| `crates/henosis/tests/llvm.rs` | 396 | 整删 |
+| `crates/henosis/tests/cbackend.rs` | 146 | 整删 |
+| **合计** | **约 20741** | 占源码 61855 行的 **33%** |
+
+## 二、`cbackend.rs` 不能整删的部分
+
+它有三个 `include_str!` 包装，新路径也要用：
+
+```rust
+pub fn runtime_prelude() -> &'static str   // RUNTIME
+pub fn time_prelude() -> &'static str      // TIME_PRELUDE
+pub fn native_runtime() -> &'static str    // NATIVE_RUNTIME
+```
+
+**好消息：这些已经搬好了。** `448d6f1` 新建了 `crates/henosis/src/runtime.rs` 承接三个常量，
+`cbackend.rs` 现在只是同名转发。
+
+所以退役动作是：
+
+```
+1. ir_to_c.rs:3684/3688/3692 从 crate::cbackend::* 改指 crate::runtime::*
+2. 删掉 cbackend.rs 整个文件（8189 行）
+3. 删掉 llvm.rs 整个文件（12010 行）
+```
+
+## 三、`src/` 的全部真依赖（实地核对，共 5 处）
+
+| 位置 | 依赖 | 处置 |
+|---|---|---|
+| `ir_to_c.rs:3684` | `crate::cbackend::runtime_prelude` | 改指 `crate::runtime::runtime_prelude` |
+| `ir_to_c.rs:3688` | `crate::cbackend::time_prelude` | 同上 |
+| `ir_to_c.rs:3692` | `crate::cbackend::native_runtime` | 同上 |
+| `main.rs:749` | `henosis::llvm::compile` | 删（`HENOSIS_LLVM_DIRECT` 分支） |
+| `main.rs:857` | `henosis::cbackend::compile` | 删（`HENOSIS_C_DIRECT` 分支） |
+
+**注意**：`ir.rs` / `lower.rs` / `stdlib_types.rs` 里的 `cbackend::` 引用**全是注释**，只改文案。
+
+## 四、`tests/` 的影响面（11 个文件、约 47 处）
+
+| 文件 | 处数 | 处置 |
+|---|---:|---|
+| `tests/cbackend.rs` | 8 | **整删**（146 行） |
+| `tests/llvm.rs` | 7 | **整删**（396 行） |
+| `tests/native_parity.rs` | 19 | **改造成只走 CLI**（它已有 5 处用 `CARGO_BIN_EXE_henosis`） |
+| `tests/ir_path_parity.rs` | 3 | **判据要重设计**（见下） |
+| `tests/ir_to_llvm_coverage.rs` | 1 | 改指新 API 或删 |
+| `tests/case_folding.rs` | 2 | 改指新 API |
+| `tests/map_generic.rs` | 2 | 同上 |
+| `tests/math_api.rs` | 2 | 同上 |
+| `tests/record_params.rs` | 2 | 同上 |
+| `tests/result_record.rs` | 2 | 同上 |
+| `tests/stdlib_contract.rs` | 2 | 同上 |
+
+## 五、`ir_path_parity` 是最大的设计问题
+
+它的判据是：**两条 C 路径产物逐字节相同**（`cbackend` vs `ir_to_c`）。
+旧路径删了，这个判据就失去意义——**没有第二份实现可以比了**。
+
+三条可选路径：
+
+| 方案 | 内容 | 代价 |
+|---|---|---|
+| A | **整删** `ir_path_parity.rs` | 损失「C 产物形状被双重验证」这个强判据 |
+| B | 改造成「C 产物与解释器输出逐字节一致」 | 与 `native_parity` 重叠，但保留了那 48 个程序的清单 |
+| C | 保留为**黄金快照**测试：把当前产物存成基线，以后逐字节比对 | 产物一变就要更新基线，维护成本高 |
+
+**倾向 B**：`ir_path_parity` 的 `COVERED` 已经覆盖 48 个可编译程序（比 `native_parity` 的 33 多），
+改造成「与解释器输出一致」能保住这个更宽的覆盖面，而 `native_parity` 管三路对拍。
+
+## 六、顺序
+
+**必须分四步，每步可独立回退**：
+
+| 步 | 动作 | 判据 |
+|---|---|---|
+| 1 | `ir_to_c` 改指 `runtime.rs`；`cbackend.rs` 保留但已无人用 | 全量 test 绿 |
+| 2 | 删 `tests/cbackend.rs` / `tests/llvm.rs`；其余 9 个测试文件改指新 API | 全量 test 绿 |
+| 3 | `ir_path_parity` 改造成「与解释器一致」（方案 B） | 全量 test 绿 + `three-way.ps1` 37/37 |
+| 4 | `main.rs` 删两个 `*_DIRECT` 分支；删 `cbackend.rs` + `llvm.rs` | 全量 test 绿，源码减 20000 行 |
+
+**第 4 步是不可逆的**（代码没了）。所以前三步必须都绿才走它。
+
+## 七、风险
+
+| 风险 | 缓解 |
+|---|---|
+| 某个测试其实依赖旧路径的**特殊行为**（而非 API） | 第 2 步逐个改时，若某测试改完报错，**先查清是「测试该删」还是「新路径有缺口」** |
+| `ir_path_parity` 的 48 个程序里有只有旧路径能过的 | 第 3 步改造时逐个跑，**过不了的单独列出** |
+| 删了之后想对比「产物形状变化」 | 第 4 步前先存一份旧产物基线到 `target/`（不进仓库），必要时人工比对 |
+
+## 八、这份计划的一个前提
+
+**`native_parity` 只覆盖 33 个程序**。删掉 20000 行之前，
+`ir_path_parity` 那 48 个程序的覆盖面是唯一的额外保险。
+所以**第 3 步（改造 `ir_path_parity`）不能省**——它是删代码后的最后一道防线。
