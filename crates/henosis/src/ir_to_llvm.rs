@@ -3684,10 +3684,23 @@ impl<'a> Generator<'a> {
             let out = self.scratch(right_ty);
             self.line(format!("br i1 {flag}, label %{hit}, label %{miss}"));
             self.line(format!("{hit}:"));
-            let cast = self.temp();
-            self.line(format!("{cast} = bitcast i8* {pointer} to {right_ty}*"));
-            let loaded = self.load_slot(right_ty, &cast);
-            self.line(format!("store {right_ty} {loaded}, {right_ty}* {out}"));
+            if right_ty == "%hi_json*" {
+                // Json 句柄：`hi_val` 的指针槽里**就是**那个 Json 指针（标签 6，C 侧
+                // `(void *)(expr)` 直接存指针），所以只做一次 bitcast，**不再 load**。
+                //
+                // 记录不同：`hi_record_box` 存的是指向记录副本的指针，所以要
+                // `bitcast 到 %Record*` 后再 `load %Record`。把 Json 也按记录解
+                // 就是多跳一次指针——取到的是 Json 节点的首字段当指针，展开即访问违例
+                // （实测 0xC0000005，`m.get(key: "a") ?? Json.Constants.Null` 必崩）。
+                let handle = self.temp();
+                self.line(format!("{handle} = bitcast i8* {pointer} to %hi_json*"));
+                self.line(format!("store %hi_json* {handle}, %hi_json** {out}"));
+            } else {
+                let cast = self.temp();
+                self.line(format!("{cast} = bitcast i8* {pointer} to {right_ty}*"));
+                let loaded = self.load_slot(right_ty, &cast);
+                self.line(format!("store {right_ty} {loaded}, {right_ty}* {out}"));
+            }
             self.line(format!("br label %{end}"));
             self.line(format!("{miss}:"));
             self.line(format!("store {right_ty} {right}, {right_ty}* {out}"));
@@ -4057,6 +4070,15 @@ impl<'a> Generator<'a> {
                         self.line(format!(
                             "call void @hi_print_opt_int_fields(i32 {has}, i64 {payload})"
                         ));
+                    }
+                    // Json 句柄：走运行时的 `hi_print_json_value`（与 C 侧的
+                    // `hi_print_json_value` 是同一个入口）。不补这一支的话，
+                    // `print(Json.Constants.Null)` 会落到 `emit_print_record`，
+                    // 按「记录 / 类」去查布局表并报错——而指针若被当整数打印，
+                    // 那是能编过、输出错值的静默错。
+                    "%hi_json*" => {
+                        self.declare("declare void @hi_print_json_value(%hi_json*)");
+                        self.line(format!("call void @hi_print_json_value(%hi_json* {code})"));
                     }
                     // 闭包值：打印成 `<lambda>`（与解释器同一句，0035 §1.10 的 p21）。
                     //
@@ -4783,6 +4805,25 @@ impl<'a> Generator<'a> {
                     "%hi_str_result".to_string(),
                 )
             }
+            // `Json.Constants.Null`：JSON 的 null 是运行时分配的值节点，**不是**语言层
+            // null（折成 null 就是静默错值）。MIR 里它是零参内建调用（见
+            // `lower::lower_member_value`），这里发一次运行时调用即可。
+            // C 原型：hi_json *hi_json_null_value(void);
+            ("Json", "constants.Null") => {
+                self.declare("declare %hi_json* @hi_json_null_value()");
+                let out = self.temp();
+                self.line(format!("{out} = call %hi_json* @hi_json_null_value()"));
+                (out, "%hi_json*".to_string())
+            }
+            // `Json.of(v)`：把语言值构造成 JSON 树（边界见 docs/stdlib/core/json.md）。
+            ("Json", "of") => {
+                let (code, ty) = rendered
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "Json.of 需要一个实参".to_string())?;
+                let tree = self.build_json_tree(&code, &ty)?;
+                (tree, "%hi_json*".to_string())
+            }
             ("Time", "parse") | ("DateTime", "parse") => {
                 let text = self.builtin_arg(&rendered, 0, "i8*", "Time.parse 需要一个文本实参")?;
                 self.declare("declare i64 @strlen(i8*)");
@@ -4896,6 +4937,104 @@ impl<'a> Generator<'a> {
             }
         }
         Ok(produced)
+    }
+
+    /// 把一个值编译成 JSON 树（`Json.of` 的发射体）。
+    ///
+    /// 逐项照旧路径 `llvm.rs::build_json_tree`：支持基础类型、Json 本身与记录。
+    /// List / Map 的构建需要循环与元素类型分派，**原生后端暂不提供**（见
+    /// docs/stdlib/core/json.md 的「原生后端边界」）；C 侧的覆盖面比这里宽
+    /// （`ir_to_c::json_build` 支持列表与 Map）——那是既有差异，不在这里悄悄补，
+    /// 但报错要说清「边界在哪」。
+    ///
+    /// 每个 `declare` 上面的注释是 `cbackend_native.c` 里的**原型原文**：
+    /// 照抄原型、不照调用点拼（拼错参数个数的后果是运行期崩溃，不是编译错误）。
+    fn build_json_tree(&mut self, value: &str, ty: &str) -> Result<String, String> {
+        match ty {
+            // hi_json *hi_json_clone_value(hi_json *value);
+            "%hi_json*" => {
+                self.declare("declare %hi_json* @hi_json_clone_value(%hi_json*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call %hi_json* @hi_json_clone_value(%hi_json* {value})"
+                ));
+                Ok(out)
+            }
+            // hi_json *hi_json_new_str(const char *text);
+            "i8*" => {
+                self.declare("declare %hi_json* @hi_json_new_str(i8*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call %hi_json* @hi_json_new_str(i8* {value})"
+                ));
+                Ok(out)
+            }
+            // hi_json *hi_json_new_int(hi_int value);
+            "i64" => {
+                self.declare("declare %hi_json* @hi_json_new_int(i64)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call %hi_json* @hi_json_new_int(i64 {value})"
+                ));
+                Ok(out)
+            }
+            // hi_json *hi_json_new_float(double value);
+            "double" => {
+                self.declare("declare %hi_json* @hi_json_new_float(double)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call %hi_json* @hi_json_new_float(double {value})"
+                ));
+                Ok(out)
+            }
+            // hi_json *hi_json_new_bool(int value);
+            "i32" => {
+                self.declare("declare %hi_json* @hi_json_new_bool(i32)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call %hi_json* @hi_json_new_bool(i32 {value})"
+                ));
+                Ok(out)
+            }
+            // 记录：逐字段取出来递归建子节点。
+            other if self.layout_of_llvm_type(other).is_some() => {
+                let layout = self
+                    .layout_of_llvm_type(other)
+                    .expect("上面刚判过")
+                    .clone();
+                // hi_json *hi_json_new_object(hi_int len);
+                self.declare("declare %hi_json* @hi_json_new_object(i64)");
+                // void hi_json_object_set(hi_json *target, hi_int index, const char *key, hi_json *child);
+                self.declare(
+                    "declare void @hi_json_object_set(%hi_json*, i64, i8*, %hi_json*)"
+                );
+                let object = self.temp();
+                self.line(format!(
+                    "{object} = call %hi_json* @hi_json_new_object(i64 {})",
+                    layout.fields.len()
+                ));
+                let slot = self.scratch(other);
+                self.line(format!("store {ty} {value}, {ty}* {slot}"));
+                for (index, field) in layout.fields.iter().enumerate() {
+                    let field_ty = self.llvm_type(&field.ty);
+                    let pointer = self.temp();
+                    self.line(format!(
+                        "{pointer} = getelementptr {ty}, {ty}* {slot}, i32 0, i32 {index}"
+                    ));
+                    let loaded = self.temp();
+                    self.line(format!("{loaded} = load {field_ty}, {field_ty}* {pointer}"));
+                    let child = self.build_json_tree(&loaded, &field_ty)?;
+                    let key = self.text_constant(&field.name);
+                    self.line(format!(
+                        "call void @hi_json_object_set(%hi_json* {object}, i64 {index}, i8* {key}, %hi_json* {child})"
+                    ));
+                }
+                Ok(object)
+            }
+            other => Err(format!(
+                "ir_to_llvm 暂不支持把 {other} 转成 Json（见 docs/stdlib/core/json.md「边界」）"
+            )),
+        }
     }
 
     /// `Log.<level>(msg, {字段: 值})` → `hi_log_write`。
@@ -6474,6 +6613,40 @@ impl<'a> Generator<'a> {
             self.line(format!("br label %{arm_label}"));
             return Ok(());
         }
+        // JSON 无类型树：六种构造器模式按**运行时种类编号**比较
+        // （`hi_json_kind_value` 返回 `json::KIND_*`）。判据与 C 侧
+        // `ir_to_c::match_condition` 同源：都查同一张 `json_kind_of`，两边不各写白名单。
+        //
+        // 两种模式形状（带载荷的 Variant / 不带载荷的 Constant）在这里汇合——
+        // 形状只由源码怎么写决定、与语义无关；表外名字明确报错并列出六个，
+        // 不落到 `variant_index` 去比一个 union 编号（那永远不相等，静默走 `_`）。
+        if subject_ty == "%hi_json*" {
+            let name = match pattern {
+                crate::ir::Pattern::Variant { name, .. }
+                | crate::ir::Pattern::Constant(name) => name,
+                other => {
+                    return Err(format!(
+                        "ir_to_llvm 的 Json switch 只支持构造器模式与 `_`（实际是 {other:?}）"
+                    ))
+                }
+            };
+            let kind = crate::ir_to_c::json_kind_of(name).ok_or_else(|| {
+                format!(
+                    "Json 上没有变体 {name}（只有 {}）",
+                    crate::ir_to_c::JsonKind::NAMES.join(" / ")
+                )
+            })?;
+            self.declare("declare i64 @hi_json_kind_value(%hi_json*)");
+            let subject = self.load_slot("%hi_json*", subject_slot);
+            let actual = self.temp();
+            self.line(format!(
+                "{actual} = call i64 @hi_json_kind_value(%hi_json* {subject})"
+            ));
+            let hit = self.temp();
+            self.line(format!("{hit} = icmp eq i64 {actual}, {}", kind.code()));
+            self.line(format!("br i1 {hit}, label %{arm_label}, label %{next}"));
+            return Ok(());
+        }
         if is_result_aggregate(subject_ty) {
             let crate::ir::Pattern::Variant { name, .. } = pattern else {
                 return Err(format!(
@@ -6606,6 +6779,71 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
+    /// Json 无类型树分支的载荷绑定：`JsonObject(fields)` / `JsonString(text)` …
+    ///
+    /// 容器模式绑**句柄本身**（后面还要 `.length` / 打印 / 索引），标量模式按种类
+    /// 调对应的运行时转换——与 C 侧 `ir_to_c::bind_payload` 的 Json 分支同一条判据
+    /// （都查 `json_kind_of`），所以「能匹配上」与「能绑出来」不会各说各话。
+    fn bind_json_payload(
+        &mut self,
+        subject_slot: &str,
+        pattern: &crate::ir::Pattern,
+    ) -> Result<(), String> {
+        let crate::ir::Pattern::Variant {
+            name,
+            payload: Some((slot, _)),
+        } = pattern
+        else {
+            // 无载荷（`JsonNull` 在这条形态下是 Constant，本来就不到这里）。
+            return Ok(());
+        };
+        let kind = crate::ir_to_c::json_kind_of(name)
+            .ok_or_else(|| format!("Json 上没有能承载载荷的变体：{pattern:?}"))?;
+        let subject = self.load_slot("%hi_json*", subject_slot);
+        let (value, value_ty) = match kind {
+            crate::ir_to_c::JsonKind::Array | crate::ir_to_c::JsonKind::Object => {
+                (subject, "%hi_json*".to_string())
+            }
+            crate::ir_to_c::JsonKind::Bool => {
+                self.declare("declare i32 @hi_json_bool_value(%hi_json*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i32 @hi_json_bool_value(%hi_json* {subject})"
+                ));
+                (out, "i32".to_string())
+            }
+            // 无类型树里的 JSON 数字按 Decimal 取（与 C 侧的 hi_float 同口径）。
+            crate::ir_to_c::JsonKind::Number => {
+                self.declare("declare double @hi_json_float_value(%hi_json*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call double @hi_json_float_value(%hi_json* {subject})"
+                ));
+                (out, "double".to_string())
+            }
+            crate::ir_to_c::JsonKind::String => {
+                self.declare("declare i8* @hi_json_str_text(%hi_json*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i8* @hi_json_str_text(%hi_json* {subject})"
+                ));
+                (out, "i8*".to_string())
+            }
+            crate::ir_to_c::JsonKind::Null => {
+                return Err(
+                    "JsonNull 不携带载荷（写成 JsonNull(x) 绑不出值）；去掉括号，或改用 Json 的其它变体"
+                        .to_string(),
+                )
+            }
+        };
+        self.slot_llvm_types.insert(slot.0, value_ty.clone());
+        self.declared.insert(slot.0);
+        let pointer = self.slot_name(*slot);
+        self.line(format!("{pointer} = alloca {value_ty}"));
+        self.line(format!("store {value_ty} {value}, {value_ty}* {pointer}"));
+        Ok(())
+    }
+
     /// 被匹配值若是「Ok 载荷是记录」的结果槽，返回那个记录名。
     ///
     /// 只认 `Load(Slot)`：目标记录来自声明注解（`prepare_record_results`），
@@ -6647,6 +6885,9 @@ impl<'a> Generator<'a> {
             (self.spill(&ty, &code), ty.clone())
         } else if ty == "i8*" {
             (self.spill("i8*", &code), "i8*".to_string())
+        } else if ty == "%hi_json*" {
+            // Json 句柄也是「不透明指针」：落槽后每个 test / arm 块各 load 一次。
+            (self.spill("%hi_json*", &code), "%hi_json*".to_string())
         } else {
             let value_ty = match ty.as_str() {
                 "i64" => "i64",
@@ -6682,6 +6923,9 @@ impl<'a> Generator<'a> {
             self.line(format!("{arm_label}:"));
             if is_result_aggregate(&subject_ty) {
                 self.bind_result_payload(&subject_ty, &subject_slot, &arm.pattern, record_ok.as_deref())?;
+            } else if subject_ty == "%hi_json*" {
+                // Json 分支的载荷：容器绑句柄、标量按种类取值（见 bind_json_payload）。
+                self.bind_json_payload(&subject_slot, &arm.pattern)?;
             }
             // 分支体：Value 直接求值；Block 先发语句再取块尾值。
             let body_value: Option<&Value> = match &arm.body {
@@ -6747,6 +6991,11 @@ impl<'a> Generator<'a> {
         // 会静默失配——与 `ir_to_c::match_condition` 的 strcmp 判据同一条。
         if ty == "i8*" {
             return self.emit_text_switch(code, arms);
+        }
+        // Json 无类型树：按运行时种类编号分派（与值位置 switch 共用 emit_switch_test
+        // 的 Json 分支），载荷按种类绑定（bind_json_payload）。
+        if ty == "%hi_json*" {
+            return self.emit_json_switch(code, arms);
         }
         // 变体比较统一在 i64 上做（Boolean 的 i32 在这里没有意义，但别的类型也不许）。
         let value_ty = match ty.as_str() {
@@ -6890,6 +7139,42 @@ impl<'a> Generator<'a> {
             self.line(format!("{test}:"));
             self.emit_switch_test(&arm.pattern, "i8*", &slot, &arm_label, &next)?;
             self.line(format!("{arm_label}:"));
+            self.emit_switch_arm(arm, &end)?;
+        }
+        self.line(format!("{end}:"));
+        Ok(())
+    }
+
+    /// Json 无类型树上的 `switch`：逐个数种类编号，命中跳进分支块。
+    ///
+    /// 与 `emit_text_switch` / `emit_result_switch` 同形（被匹配值先落槽、每支一个
+    /// test 块）；差别只有两处：判定走 `emit_switch_test` 的 Json 分支，
+    /// 载荷走 `bind_json_payload`。
+    fn emit_json_switch(
+        &mut self,
+        value: String,
+        arms: &[crate::ir::MatchArm],
+    ) -> Result<(), String> {
+        let slot = self.spill("%hi_json*", &value);
+        if arms.is_empty() {
+            return Ok(());
+        }
+        self.block_seq += 1;
+        let group = self.block_seq;
+        let end = format!("swend{group}");
+        self.line(format!("br label %swtest{group}_0"));
+        for (index, arm) in arms.iter().enumerate() {
+            let test = format!("swtest{group}_{index}");
+            let arm_label = format!("swarm{group}_{index}");
+            let next = if index + 1 < arms.len() {
+                format!("swtest{group}_{}", index + 1)
+            } else {
+                end.clone()
+            };
+            self.line(format!("{test}:"));
+            self.emit_switch_test(&arm.pattern, "%hi_json*", &slot, &arm_label, &next)?;
+            self.line(format!("{arm_label}:"));
+            self.bind_json_payload(&slot, &arm.pattern)?;
             self.emit_switch_arm(arm, &end)?;
         }
         self.line(format!("{end}:"));
@@ -7207,6 +7492,24 @@ impl<'a> Generator<'a> {
                 let (pointer, ty) = self.field_address(&base_pointer, &base_ty, name)?;
                 let value = self.load_slot(&ty, &pointer);
                 return Ok((value, ty));
+            }
+        }
+        // `fields.length`：Json 句柄是不透明指针，长度要问运行时
+        // （`hi_json_length_value`），没有可读的字段地址——必须在走
+        // `emit_place_address` 之前分流，否则会去找布局表并报「不是记录 / 类」。
+        // 形状与上面 `e.position` 的分流同一套（先算基座地址，再看基座类型）。
+        if let Place::Field(base, name) = place {
+            if name == "length" {
+                let (base_pointer, base_ty) = self.emit_place_address(base)?;
+                if base_ty == "%hi_json*" {
+                    self.declare("declare i64 @hi_json_length_value(%hi_json*)");
+                    let handle = self.load_slot("%hi_json*", &base_pointer);
+                    let out = self.temp();
+                    self.line(format!(
+                        "{out} = call i64 @hi_json_length_value(%hi_json* {handle})"
+                    ));
+                    return Ok((out, "i64".to_string()));
+                }
             }
         }
         let (pointer, ty) = self.emit_place_address(place)?;
