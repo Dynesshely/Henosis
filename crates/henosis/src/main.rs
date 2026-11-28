@@ -387,6 +387,13 @@ fn run_lint(args: &[String]) -> ExitCode {
     }
 }
 
+/// 目标平台（`--target=`）。WASM 与原生是两个产物形态：运行时不同、clang 参数不同。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetKind {
+    Native,
+    Wasm,
+}
+
 /// 命令的目标：一个**包**（有清单）或匿名包（无清单，行为与今天一致）。
 ///
 /// 0032 D1：构建单位是包——一份 `henosis.toml` + 一棵源码树；单文件仍是合法的匿名包。
@@ -586,6 +593,11 @@ const BUILD_USAGE: &str = r#"用法: henosis build [<文件.henosis> | <包目�
   --emit-c[=<路径>]     额外保留生成的 C 源码（不带值时默认 <产物目录>/<名字>.c）
   --emit-llvm[=<路径>]  走 LLVM 后端（不带值时默认 <产物目录>/<名字>.ll）
   --opt=<0|1|2|3>       优化级别（默认取 [build].opt，再缺省为 2）
+  --target=<native|wasm>
+                        目标平台（默认 native）。wasm 走 freestanding 最小运行时
+                        （src/wasm_runtime.c），只支持 print / 算术 / 字符串；
+                        产物是 .wasm 加一个同名的 .mjs 加载器（Node 里直接能跑）。
+                        用到 Fs / Process / 时间 / Regex / Json 的程序会明确报错
   -h, --help            显示本帮助
 
 带值的选项一律写成 --name=value（等号形式），值里可以含空格与 = 以外的任何字符。
@@ -617,6 +629,7 @@ fn run_build(args: &[String]) -> ExitCode {
     let mut out_path: Option<String> = None;
     // CLI 的 --opt= 与清单的 [build].opt 是**同一个选择**：CLI 优先，清单只提供默认（0032 D6-3）。
     let mut opt_cli: Option<String> = None;
+    let mut target_kind = TargetKind::Native;
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -649,6 +662,21 @@ fn run_build(args: &[String]) -> ExitCode {
                         return ExitCode::from(2);
                     }
                 }
+            }
+            other if other.starts_with("--target=") => {
+                match &other["--target=".len()..] {
+                    "native" => target_kind = TargetKind::Native,
+                    "wasm" => target_kind = TargetKind::Wasm,
+                    value => {
+                        eprintln!("--target= 只接受 native / wasm（给了 {value}）");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--target" => {
+                eprintln!("--target 需要写成等号形式，例如 --target=wasm");
+                eprint!("{BUILD_USAGE}");
+                return ExitCode::from(2);
             }
             "--out" | "--opt" => {
                 eprintln!("{arg} 需要写成等号形式，例如 {arg}=<值>");
@@ -714,6 +742,11 @@ fn run_build(args: &[String]) -> ExitCode {
     } else {
         emit_llvm_requested || manifest_llvm
     };
+    // WASM 第一期只走 C 后端 + freestanding 运行时：两条后端同时要求时明确拒绝。
+    if target_kind == TargetKind::Wasm && emit_llvm_requested {
+        eprintln!("--target=wasm 不能与 LLVM 后端同用：WASM 走 C 后端 + src/wasm_runtime.c");
+        return ExitCode::from(2);
+    }
     // 产物默认落在**产物目录**（有清单时是 [build].out，匿名包是源码目录）——
     // 否则在仓库根跑一次 build 就会在根目录留下 .c / .exe（曾积累 105 个 .c）。
     // 显式给了 --out 时，中间产物跟着 exe 走：`--out=target/x.exe` 不该把 x.c 留在源码旁
@@ -852,6 +885,23 @@ fn run_build(args: &[String]) -> ExitCode {
         }
     };
 
+    // ---- WASM 目标（L4 第一期）----
+    //
+    // 与原生 C 目标共用「lower → ir_to_c」这条腿，差别只有三处：
+    // 1. 生成物头部的运行时前缀换成 src/wasm_runtime.c（原生那份 include 了 12 个
+    //    freestanding 下不存在的头，见 docs/l4-wasm-plan.md 第四节）；
+    // 2. clang 参数换成 wasm32-unknown-unknown + freestanding；
+    // 3. 产物是 .wasm 加一个配套 .mjs 加载器。
+    if target_kind == TargetKind::Wasm {
+        return build_wasm(
+            &c_code,
+            &opt_level,
+            out_path.as_deref(),
+            emit_c.as_deref(),
+            target.emit_path("wasm"),
+        );
+    }
+
     // --out= 的父目录可能还不存在（产物一律落 --out，不让链接器去猜）。
     let exe_path = out_path
         .clone()
@@ -907,6 +957,253 @@ fn run_build(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
     println!("已生成 {exe_path}（C 源码 {c_path}）");
+    ExitCode::SUCCESS
+}
+
+/// WASM 目标第一期的运行时（freestanding 最小集，独立于 cbackend_runtime.c）。
+const WASM_RUNTIME: &str = include_str!("wasm_runtime.c");
+
+/// 配套加载器模板。`__WASM_FILE__` 换成产物文件名。
+///
+/// 为什么要生成它：WASM 产物的 import 表（env.print_str / print_nl / print_err）
+/// 是运行时与宿主之间的 ABI，让用户自己手写等于把 ABI 的细节漏到用户代码里，
+/// 而且「从线性内存读 NUL 结尾串」这一步极易写错（少减一、忘了 memory 要先 export）。
+/// 生成一份 .mjs 让 `node x.mjs` 直接跑，ABI 只有一处事实源。
+const WASM_LOADER: &str = r#"// 由 `henosis build --target=wasm` 生成：加载同目录下的 __WASM_FILE__ 并挂上 env 的 import。
+// ABI 见 crates/henosis/src/wasm_runtime.c 的文件头注释。
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const wasmPath = process.argv[2] ?? resolve(here, "__WASM_FILE__");
+const decoder = new TextDecoder();
+let instance;
+
+// 每次现取 buffer：memory.grow 之后旧的 TypedArray 会 detach。
+const read_str = (ptr) => {
+  const bytes = new Uint8Array(instance.exports.memory.buffer);
+  let end = ptr;
+  while (bytes[end] !== 0) end++;
+  return decoder.decode(bytes.subarray(ptr, end));
+};
+const emit = (fd, text) => (fd === 2 ? process.stderr : process.stdout).write(text);
+
+const imports = {
+  env: {
+    print_str: (ptr) => emit(1, read_str(ptr)),
+    print_nl: () => emit(1, "\n"),
+    print_err: (ptr) => emit(2, read_str(ptr)),
+  },
+};
+
+const exports = (await WebAssembly.instantiate(readFileSync(wasmPath), imports)).instance.exports;
+instance = { exports };
+if (typeof exports.main !== "function") {
+  process.stderr.write("wasm 产物没有导出 main（构建参数缺 -Wl,--export=main？）\n");
+  process.exit(1);
+}
+const code = exports.main();
+// 与原生一致：main 的返回值就是进程退出码。
+if (typeof code === "number" && code !== 0) process.exitCode = code;
+"#;
+
+/// WASM 目标第一期的运行时只覆盖 print / 算术 / 字符串。
+///
+/// fs / process / 时间 / Regex / Json 在 freestanding 下**没有实现**，必须在这里
+/// 明确报错——否则用户拿到的是一个链接失败（信息晦涩）或者更糟：静默生成跑不动的产物。
+/// 判据只看**用户代码段**（运行时前缀已被剥离），所以不会误报那些本该存在的定义。
+fn wasm_unsupported(user_code: &str) -> Option<String> {
+    // 每组：(用户看到的说法, 生成的 C 里出现的符号特征)
+    //
+    // 前四组是能力**根本不存在**（freestanding 下没有文件系统、没有时钟）；
+    // 后三组是**第一期还没实现**（第二期照这份运行时继续长）。两组都要明确报错：
+    // 只让 clang 喷一堆 "use of undeclared identifier 'hi_ilist'" 属于「报了但没报清楚」。
+    const GROUPS: [(&str, &[&str]); 7] = [
+        (
+            "文件系统 / 进程 / 环境变量（Fs / Process）",
+            &[
+                "hi_fs_",
+                "hi_env_get",
+                "hi_platform",
+                "hi_to_wide",
+                "hi_from_wide",
+                "hi_path_is_absolute",
+                "hi_os_error_",
+                "hi_mkdir_all_win",
+            ],
+        ),
+        (
+            "时间（Time / DateTime / Duration）",
+            &["hi_time_", "hi_datetime", "hi_duration", "rt_time_"],
+        ),
+        ("正则（Regex）", &["hi_regex_", "rt_regex_"]),
+        ("Json", &["hi_json", "rt_json_"]),
+        (
+            "列表 / Map / 记录 / Option / Result / 闭包（第二期）",
+            &[
+                "hi_ilist",
+                "hi_slist",
+                "hi_vlist",
+                "hi_rlist",
+                "hi_list_",
+                "hi_map_",
+                "hi_val_",
+                "hi_vals",
+                "hi_record_",
+                "hi_cell_",
+                "hi_result",
+                "hi_str_result",
+                "hi_slist_result",
+                "hi_opt_str",
+                "hi_opt_int",
+                "hi_print_opt",
+                "hi_print_result",
+                "hi_print_entry",
+                "hi_print_map",
+                "hi_print_val",
+                "hi_print_slist",
+                "hi_print_ilist",
+                "hi_print_vlist",
+                "hi_print_str_result",
+                "hi_print_slist_result",
+                "hi_print_fresult",
+            ],
+        ),
+        (
+            "字符串工具 / 数学库 / 解析（第二期）",
+            &["hi_fmt_", "hi_str_", "hi_text_", "hi_math_", "hi_parse_", "hi_cmp_"],
+        ),
+        ("日志（Log）", &["hi_log_"]),
+    ];
+    for (feature, markers) in GROUPS {
+        if let Some(marker) = markers.iter().find(|marker| user_code.contains(*marker)) {
+            return Some(format!(
+                "--target=wasm 不支持{feature}：生成的程序用到 {marker} 对应的运行时。\n\
+                 WASM 第一期只有 print / 算术 / 字符串（见 docs/l4-wasm-plan.md）；\
+                 需要这类能力时去掉 --target=wasm 编原生目标。"
+            ));
+        }
+    }
+    None
+}
+
+/// 把 wasm-ld 的 `undefined symbol: X` 翻成「WASM 第一期没这个运行时」。
+fn wasm_missing_symbols(stderr: &str) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    for line in stderr.lines() {
+        let Some(index) = line.find("undefined symbol: ") else {
+            continue;
+        };
+        let name: String = line[index + "undefined symbol: ".len()..]
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if !name.is_empty() && !missing.contains(&name) {
+            missing.push(name);
+        }
+    }
+    missing
+}
+
+/// WASM 产物：换运行时前缀 → 拒绝不支持的特性 → clang wasm32 → 写 .wasm 与 .mjs。
+fn build_wasm(
+    c_code: &str,
+    opt_level: &str,
+    out_path: Option<&str>,
+    emit_c: Option<&str>,
+    fallback_out: PathBuf,
+) -> ExitCode {
+    let wasm_path = match out_path {
+        Some(path) => PathBuf::from(path),
+        None => fallback_out,
+    };
+    let Some(user_code) = c_code.strip_prefix(henosis::runtime::runtime_prelude()) else {
+        eprintln!(
+            "内部错误：生成的 C 没有以运行时前缀开头，无法替换成 WASM 运行时（ir_to_c::finish 改成过？）"
+        );
+        return ExitCode::from(1);
+    };
+    if let Some(message) = wasm_unsupported(user_code) {
+        eprintln!("{message}");
+        return ExitCode::from(1);
+    }
+    if let Some(parent) = wasm_path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(error) = fs::create_dir_all(parent)
+    {
+        eprintln!("无法创建输出目录 {}: {error}", parent.display());
+        return ExitCode::from(2);
+    }
+    // 中间产物：默认落在 .wasm 旁边（AGENTS.md §九：不落仓库根、不落源码旁）。
+    let c_path = emit_c
+        .map(PathBuf::from)
+        .unwrap_or_else(|| wasm_path.with_extension("c"));
+    let wasm_c = format!("{WASM_RUNTIME}\n{user_code}");
+    if let Err(error) = fs::write(&c_path, &wasm_c) {
+        eprintln!("写入 C 源码失败 {}: {error}", c_path.display());
+        return ExitCode::from(2);
+    }
+
+    let compiler = std::env::var("HENOSIS_CC").unwrap_or_else(|_| {
+        if cfg!(windows) {
+            "clang".to_string()
+        } else {
+            "cc".to_string()
+        }
+    });
+    // 三个坑都在 docs/l4-wasm-plan.md §3.2 记过：
+    // 不用 --export-all（会和函数名 main 撞）、不加 export_name("main")、必须 --export-memory。
+    let mut command = std::process::Command::new(&compiler);
+    command
+        .arg("--target=wasm32-unknown-unknown")
+        .arg(format!("-O{opt_level}"))
+        .arg("-nostdlib")
+        .arg("-Wl,--no-entry")
+        .arg("-Wl,--export=main")
+        .arg("-Wl,--export-memory")
+        .arg("-o")
+        .arg(&wasm_path)
+        .arg(&c_path);
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(error) => {
+            eprintln!("无法调用 C 编译器 {compiler}: {error}");
+            eprintln!("请设置 HENOSIS_CC 或安装带 wasm32 目标的 clang");
+            return ExitCode::from(2);
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        eprintln!("WASM 编译失败（{compiler} --target=wasm32-unknown-unknown）:\n{stderr}");
+        let missing = wasm_missing_symbols(&stderr);
+        if !missing.is_empty() {
+            eprintln!("WASM 第一期运行时缺这些符号: {}", missing.join(", "));
+            eprintln!(
+                "  第一期只有 print / 算术 / 字符串；列表 / Map / Json / Regex / 时间 / 闭包属于第二期\
+                 （见 docs/l4-wasm-plan.md §六）。"
+            );
+        }
+        return ExitCode::from(1);
+    }
+
+    // 配套加载器：与 .wasm 同目录、同名词、.mjs 后缀。
+    let loader_path = wasm_path.with_extension("mjs");
+    let wasm_file = wasm_path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if let Err(error) = fs::write(&loader_path, WASM_LOADER.replace("__WASM_FILE__", &wasm_file)) {
+        eprintln!("写入加载器失败 {}: {error}", loader_path.display());
+        return ExitCode::from(2);
+    }
+    println!(
+        "已生成 {}（WASM 目标；C 源码 {}）",
+        wasm_path.display(),
+        c_path.display()
+    );
+    println!("运行: node {}", loader_path.display());
     ExitCode::SUCCESS
 }
 
