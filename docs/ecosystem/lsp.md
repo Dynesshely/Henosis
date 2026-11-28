@@ -32,8 +32,39 @@ LSP 规定 `Position.character` 以 **UTF-16 code unit** 计。仓库内部所�
 | 折叠 | `textDocument/foldingRange` | ✅ 已实现 |
 | 代码操作 | `textDocument/codeAction` | ✅ 已实现 |
 | 代码操作细节 | — | 已实现 | 未使用变量加下划线前缀、类型名改 PascalCase |
+| 签名提示 | `textDocument/signatureHelp` | ✅ 已实现 | 见下节「签名提示的 activeParameter 约定」 |
 
 未列出的能力一律不声明（`capabilities` 里不出现），避免客户端期待落空。
+
+**扩展侧不维护第二份清单**：`editors/vscode/src/capabilities.ts` 的 `CAPABILITY_PROVIDERS`
+是唯一名单，`run-capabilities.mjs` 与 `lsp-smoke/run.mjs` 都从它派生。
+`lsp-smoke` 另有「源码键集合 ↔ `initialize` 返回键集合」的双向对账，
+所以「声明了但没返回」与「返回了但源码没有」都会红。
+
+## 签名提示的 `activeParameter` 约定
+
+**命名实参按「声明里那个形参的序号」对齐，不是实参在调用里排第几。**
+
+依据是 LSP 3.16 对 `SignatureInformation.activeParameter` 的规范原文：
+
+> *If `null`, no parameter of the signature is active (for example a named argument
+> that does not match any declared parameters).*
+
+这句话成立的唯一前提，就是匹配上的命名实参取的是**声明里的序号**；
+否则「对不上就不激活」无从区分。`check::check_call` 校验具名实参时也是拿 `signature.names` 对名字，同一条语义。
+
+| 光标位置 | `activeParameter` |
+|---|---|
+| 第 N 个位置实参 | N（截断到 `total - 1`） |
+| 命名实参 `f(s: 3)` 且声明里有 `s` | 声明里 `s` 的序号 |
+| 命名实参的名字声明里没有 | **不返回**（不伪造位置，也不退回位置序号） |
+| 在被调名上（`fo|o(...)`） | 不返回（整条结果 `null`） |
+
+重载选择会利用标签：优先保留「有这个形参名」的声明。
+
+**未闭合括号的调用返回 `null`**——`parser` 遇未闭合括号会把整个 postfix 回退、
+连 `Name` 节点都不留，因此复用不了 `symbols::resolve`。
+这里选择返回 `null` 而不是自造第二套名字解析（那正是 0035/0037 反复警告的「同一语义四份实现」）。
 
 ## 诊断
 
