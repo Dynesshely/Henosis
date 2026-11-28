@@ -35,7 +35,7 @@ fn out_dir() -> PathBuf {
     dir
 }
 
-/// Json 作 Map 值（由 `json_as_map_value_matches_three_way` 使用，那条暂时 `#[ignore]`）。
+/// Json 作 Map 值（由 `json_as_map_value_matches_three_way` 使用；task-56 之后已转绿）。
 const JSON_MAP_PROGRAM: &str = r#"let payload: Json = Json.of(1)
 let m: Map<Text, Json> = { "a": payload }
 print(m)
@@ -120,9 +120,10 @@ print(more)
 print(m)
 "#,
         ),
-        // "json" 不进这个共享列表，而是单列成 `json_as_map_value_matches_three_way`
-        // 并标 `#[ignore]`：阻塞点**不在 Map**，而在 task-56（Json 构造器模式 +
-        // Json null 的 MIR 表示）。用例本身仍然会被 `--ignored` 跑到，账本上也有它。
+        // "json" 不进这个共享列表：它的 `print(m)` 形态由 `json_as_map_value_matches_three_way`
+        // 单独覆盖（那条曾经因 task-56 的两条 Json 缺口标 `#[ignore]`，现已转绿）。
+        // 单独列的原因不是 Map，而是 Json 这一侧：`Json.of(…)` 的内建分派与
+        // `Json.Constants.Null` 的 MIR 表示。
         (
             "roundtrip",
             r#"let es = [MapEntry(key: "x", value: 1), MapEntry(key: "y", value: 9), MapEntry(key: "x", value: 2)]
@@ -265,15 +266,14 @@ fn c_backend_matches_interpreter() {
     assert!(mismatched.is_empty(), "{}", mismatched.join("\n\n"));
 }
 
-/// Json 作 Map 值：阻塞点**不在 Map**，而在 task-56——
+/// Json 作 Map 值：阻塞点从来**不在 Map**，而在 task-56 的两条 Json 缺口——
+/// `Json.of(…)` 的内建分派与 `Json.Constants.Null` 的 MIR 表示（后端侧还要会按
+/// `hi_val` 标签 6 拆出 Json 句柄）。两条都补齐后这条同时跑通解释器 / C / LLVM 三路。
 ///
-/// - `Json.of(…)`：两个新后端都还没有这条内建分派；
-/// - `Json.Constants.Null`：`lower` 明确报「MIR 路径尚不支持」。
-///
-/// Map 这一侧已经就绪（`hi_val` 标签 6 的装箱 / 拆箱 / 值打印器，两个后端都有），
-/// 所以 task-56 落地后**删掉这个 `#[ignore]`**，这条就会同时跑通解释器 / C / LLVM 三路。
+/// 顺带守住了 `Map<Text, Json>` 的 **V 判决**：`param_ctype` 对「不是记录 / 类的具名
+/// 类型」一律落 `hi_int`，Json 若走那条就会按整数装箱（打印出 1、取值取到指针低位）。
+/// 两个后端的 V 都必须走共享的 `MapValueKind` 判决。
 #[test]
-#[ignore = "等 task-56：Json.of() 两后端无内建分派、Json.Constants.Null 在 lower 就报错（Map 侧已就绪）"]
 fn json_as_map_value_matches_three_way() {
     let src = JSON_MAP_PROGRAM;
     let expected = henosis::eval::run(src)

@@ -1040,24 +1040,22 @@ fn dot_name_arm_does_not_swallow_next_line() {
 /// Json 的六个构造器模式（`JsonObject(fields)` 之类）不受 `.name` 常量模式影响：
 /// 它们仍按运行时种类编号分派，不走文本比较。
 ///
-/// **#[ignore] 的原因（task-54 实测；原记录只写到第 1 条，实际是三处缺口，缺一处都过不了）**：
+/// **曾经缺的三处（task-54 / task-56 已全部补齐，留档防回归）**：
 ///
-/// | # | 位置 | 实测报错 |
+/// | # | 位置 | 当时的实测报错 |
 /// |---|---|---|
 /// | 1 | `lower.rs` 的值位置成员访问 | `Json.Constants.Null` 按字段链下降，报「未定义的变量 Json」 |
 /// | 2 | `ir_to_c` 的 switch 分支模式 | `ir_to_c 尚未支持该分支模式：Variant { name: "JsonObject", payload: … }` |
 /// | 3 | `ir_to_llvm` 的值位置 switch | `只支持整数 / 文本 / 结果聚合型被匹配值（实际是 %hi_json*）` |
 ///
-/// 第 1 条在 task-54 修成了**明确诊断**（`MIR 路径尚不支持 Json.Constants.Null`）：
-/// 根因确实是「值位置成员访问没有认类型名开头的点名字」，而不是缺一个值变体；
-/// 同族的 `Math.` / `Integer.` / `Time.Constants.*` 已按旧路径同一张常量表折叠成字面量。
-/// 但 JSON 的 null 是**值**（`hi_json_null_value()`），与语言层表示缺席的 `null` 不同
-/// （json.md 明说不互相隐式转换），折成 `Literal::Null` 就是静默错值——真要支持得给 MIR
-/// 加常量表示并在两个后端各发一次运行时调用。
-/// 第 2、3 条是后端缺口：`hi_json_kind_value` 的构造器种类分派两个旧直译后端都有，
-/// 两个 MIR 后端都没有；不在 task-54 的写范围内（`ir_to_llvm` 当时由 `llvmmatch` 修改）。
-/// 三处全齐后才能去掉 ignore——断言把 Json 种类分派钉在两条新路径的产物上，不能删。
-#[ignore = "Json 构造器模式在 MIR 路线缺三处：Json.Constants.Null 的常量表示 / ir_to_c 的 Json 种类分支模式 / ir_to_llvm 的 %hi_json* 值位置 switch"]
+/// 第 1 条落成**零参内建调用** `Callee::Builtin { owner: "Json", name: "Constants.Null" }`：
+/// JSON 的 null 是运行时分配的值节点（`hi_json_null_value()`），与语言层表示缺席的
+/// `null` 不是一回事（json.md 明说不互相隐式转换）。**不能折成 `Literal::Null`**——
+/// 那会让 C 落成 `0`、LLVM 根本不支持该字面量，是静默错值。
+/// 第 2、3 条两个后端走同一个判决点 `ir_to_c::json_kind_of`（编号直接取 `json::KIND_*`），
+/// 判据是「被匹配值是不是 Json」而不是「模式名白名单」：六个构造器模式在 MIR 里有两种
+/// 形状（带载荷的 `Variant` / 不带载荷的 `Constant`），两种都汇进同一处。
+/// 断言把 Json 种类分派钉在两条新路径的产物上，不能删。
 #[test]
 fn json_constructor_patterns_are_not_dot_name_patterns() {
     let src = r#"main() {
