@@ -1045,8 +1045,29 @@ impl<'a> Lowerer<'a> {
         })
     }
 
-    /// `ExprStmt` 的三种形态：普通表达式、`return`、以及 `x += v` 这类复合赋值。
+    /// `ExprStmt` 的四种形态：普通表达式、`return`、复合赋值，以及
+    /// `break` / `continue`（关键字本身是个**无子节点**的 ExprStmt，见 parser.rs）。
     fn lower_expr_stmt(&mut self, node: &Node) -> R<Stmt> {
+        // `break` / `continue` 在 AST 里是「text = 关键字、没有子节点」的 ExprStmt。
+        // 以前这里落到兜底的 `Stmt::Expr(Literal::Null)`——关键字被**静默**降成空语句，
+        // 于是 MIR 路径下 `for i in 0...10 { if i == 3 { break } … }` 输出 55 而非 3，
+        // 而且 IR / C 全都合法、编译器一声不响（2026-11-28 实测）。
+        // 0031 D7.2 的循环控制语义要求它们在 MIR 里有真实表示。
+        if node.children.is_empty() {
+            match node.text.as_deref() {
+                Some("break") => {
+                    return Ok(Stmt::Break {
+                        origin: self.origin_of(node),
+                    });
+                }
+                Some("continue") => {
+                    return Ok(Stmt::Continue {
+                        origin: self.origin_of(node),
+                    });
+                }
+                _ => {}
+            }
+        }
         let Some(expr) = node.children.first() else {
             return Ok(Stmt::Expr(Value::Literal(Literal::Null)));
         };
