@@ -3051,6 +3051,25 @@ impl Generator {
             }
         }
     }
+
+    /// 类 / 记录 extend 上的用户方法返回什么 C 类型（查已规划的方法表）。
+    ///
+    /// 接收者类型在 C 侧就是 `hi_cls_<Name>`（类）或 `<Name>`（记录的 extend）。
+    /// 查不到（不是用户方法）返回 `None`，由调用方再退到标准库的 `method_return`。
+    fn class_method_ret(&self, receiver_ty: &str, method: &str) -> Option<String> {
+        self.class_methods
+            .iter()
+            .find(|candidate| {
+                let expected = if candidate.is_class {
+                    format!("hi_cls_{}", candidate.owner)
+                } else {
+                    candidate.owner.clone()
+                };
+                candidate.name == method && expected == receiver_ty
+            })
+            .map(|candidate| candidate.ret.clone())
+    }
+
     /// 方法的返回 C 类型（接收者类型 + 方法名）。
     ///
     /// 这是 `cbackend.rs::expr_ctype` 里那一套的子集；补新方法时**两边都要加**——
@@ -3543,9 +3562,18 @@ impl Generator {
                     .filter(|ty| *ty != "void")
                     .map(|ty| ty.to_string()),
                 // 方法调用：接收者类型先查出来，再查方法的返回类型。
+                //
+                // 类 / 记录 extend 上的方法**查已规划的方法表**（`class_methods`），
+                // 只有标准库 / 内建方法才落 `method_return` 的手写表。
+                // 以前这里只查 `method_return`，于是 `b.get()`（用户类方法）返回 `None`，
+                // 落在二元运算里就报「无法判断该值的 C 类型」——类方法明明已经在
+                // `emit_value` 与打印两条路径上支持了，只在这里漏了一种查法。
                 Callee::Method(name) => {
                     let inner_ty = self.value_ctype_opt(recv.as_deref()?)?;
-                    Self::method_return(&inner_ty, name).map(|ty| ty.to_string())
+                    match self.class_method_ret(&inner_ty, name) {
+                        Some(ret) => Some(ret),
+                        None => Self::method_return(&inner_ty, name).map(|ty| ty.to_string()),
+                    }
                 }
                 // 构造调用：类是 `hi_cls_<Name>`，记录是记录名。
                 Callee::Construct(name) => {
@@ -4034,6 +4062,15 @@ impl Generator {
     /// `ctype` 拿不到布局表，所以具名类型一律落成 `hi_int`（union 别名的正确形态）。
     /// 类与记录在这里按表修正——它们是 typedef 出来的真实类型。
     fn param_ctype(&self, ty: crate::ir::Ty) -> String {
+        // **先剥掉可空**，再查布局表：`T?` 在 C 侧按内层类型表示（见 `ctype` 的
+        // `Ty::Nullable` 分支的注释），但布局修正这一步只认裸的 `Ty::Named`。
+        // 不剥的话 `fn hi(u: User?)` 会落进 `ctype` 的 `Ty::Named => hi_int` 兜底，
+        // 形参声明成整数，函数体里 `u.name` 就是 clang 的
+        // `member reference base type 'hi_int' is not a structure or union`——
+        // 也就是「生成的代码编译不过」，不是一句明确的不支持报错。
+        if let crate::ir::Ty::Nullable(inner) = ty {
+            return self.param_ctype(*inner);
+        }
         if let crate::ir::Ty::Named(name) = &ty {
             let class_name = format!("hi_cls_{name}");
             if self.class_layouts.iter().any(|(layout, _)| *layout == class_name) {

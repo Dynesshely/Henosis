@@ -650,6 +650,15 @@ impl<'a> Generator<'a> {
     /// 槽声明、函数签名、字段、方法 self 全用它——类型映射只此一份，
     /// 读写两侧才不会各推一次（旧 LLVM 后端就栽在「写 4 字节读 8 字节」上）。
     fn llvm_type(&self, ty: &Ty) -> String {
+        // **先剥掉可空**：`T?` 在 LLVM 侧与 C 侧同一口径——按内层类型表示
+        // （`ir_to_c::ctype` 的 `Ty::Nullable` 分支同样返回内层）。
+        // 不剥的话 `Ty::Nullable(Ty::Named("User"))` 落到 `ir_type_of` 的 `_ => i64`，
+        // 形参声明成 i64，方法体里 `u.name` 直接报
+        // 「字段访问 name（基座类型 i64 不是记录 / 类）」；
+        // `fn f() -> Text?` 也会被声明成 i64 返回（`return "x"` 无法转 i64）。
+        if let Ty::Nullable(inner) = ty {
+            return self.llvm_type(inner);
+        }
         if let Ty::Named(name) = ty {
             if let Some(mapped) = self.named_types.get(name) {
                 return mapped.clone();
