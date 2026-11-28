@@ -2288,6 +2288,13 @@ impl<'a> Generator<'a> {
             Some(value) => {
                 let (code, value_ty) = self.emit_value(value)?;
                 let ty = match hint {
+                    // `i64` 是「MIR 只到 Integer 这一层」的兜底：`let ps = Math.primes(20)`
+                    // 的 MIR 槽类型是 Integer（i64），而值是 `%hi_ilist`。
+                    // 与 `ir_to_c::slot_ctype` 同一条规则——**推断可以反超 hi_int 兜底**；
+                    // 不反超会直接报 `不支持的类型转换：%hi_ilist -> i64`。
+                    Some(hint_ty) if hint_ty == "i64" && value_ty.starts_with('%') => {
+                        value_ty.clone()
+                    }
                     Some(ty) => ty,
                     None => value_ty.clone(),
                 };
@@ -3287,8 +3294,8 @@ impl<'a> Generator<'a> {
                 callee,
                 recv,
                 args,
-                ..
-            } => self.emit_call(callee, recv.as_deref(), args),
+                origin,
+            } => self.emit_call(callee, recv.as_deref(), args, origin),
             // 槽读取：`Ty` 来自 MIR（下降阶段已登记），这里只做类型映射。
             //
             // load 出来的临时量再按**值语义**（`value_kinds`）换一次宽度：
@@ -3820,10 +3827,11 @@ impl<'a> Generator<'a> {
         callee: &Callee,
         recv: Option<&Value>,
         args: &[crate::ir::Arg],
+        origin: &crate::ir::Origin,
     ) -> Result<(String, String), String> {
         // 方法调用：接收者已由 MIR 求值成 Place / 值，这里先取 recv 再分派。
         if let Callee::Method(name) = callee {
-            return self.emit_method_call(name, recv, args);
+            return self.emit_method_call(name, recv, args, origin);
         }
         // 构造器：记录 / 类的实例化。
         if let Callee::Construct(name) = callee {
@@ -3831,7 +3839,7 @@ impl<'a> Generator<'a> {
         }
         // 内建 / 标准库静态成员（`Math.abs` / `Log.warn` / `Cell(0)` 等）。
         if let Callee::Builtin { owner, name } = callee {
-            return self.emit_builtin(owner, name, args);
+            return self.emit_builtin(owner, name, args, origin);
         }
         // 按名调用闭包（`add(2, 3)`）：走槽里的闭包值，见 `emit_closure_call`。
         if let Callee::Closure(id) = callee {
@@ -4119,6 +4127,7 @@ impl<'a> Generator<'a> {
         owner: &str,
         name: &str,
         args: &[crate::ir::Arg],
+        origin: &crate::ir::Origin,
     ) -> Result<(String, String), String> {
         // 内建成员名参与首字母折叠（0004）：`Math.Abs` ≡ `Math.abs`。
         // 与 `ir_to_c::emit_call` 用**同一个** `overload::canonical_fn_name`——
@@ -4353,6 +4362,154 @@ impl<'a> Generator<'a> {
                 let out = self.temp();
                 self.line(format!("{out} = call i64 @hi_math_gcd(i64 {a}, i64 {b})"));
                 (out, "i64".to_string())
+            }
+            // ---- Math：其余标量数与数论（顺序照 docs/stdlib/core/math.md）----
+            //
+            // **每个 declare 都照 cbackend_runtime.c 的原型逐字抄**，不是照调用点
+            // 需要拼出来的。C 侧有编译器兜着这些签名，LLVM 侧没有——hi_map_set_ptr
+            // 8 参 / hi_map_remove_ptr 7 参各拼错一次，产物链接通过、运行时
+            // 0xC0000005。抄写时把原型注释放在 declare 上一行，方便下次核对。
+            ("Math", "clamp") => {
+                if rendered.len() != 3 {
+                    return Err("Math.clamp 需要三个数值实参".to_string());
+                }
+                let line = self.source_line(origin);
+                let float = rendered.iter().any(|(_, ty)| ty == "double");
+                if float {
+                    // double hi_math_clamp_float(double x, double lo, double hi, hi_int line)
+                    let x = self.builtin_arg(&rendered, 0, "double", "Math.clamp 需要三个数值实参")?;
+                    let lo = self.builtin_arg(&rendered, 1, "double", "Math.clamp 需要三个数值实参")?;
+                    let hi = self.builtin_arg(&rendered, 2, "double", "Math.clamp 需要三个数值实参")?;
+                    self.declare("declare double @hi_math_clamp_float(double, double, double, i64)");
+                    let out = self.temp();
+                    self.line(format!(
+                        "{out} = call double @hi_math_clamp_float(double {x}, double {lo}, double {hi}, i64 {line})"
+                    ));
+                    (out, "double".to_string())
+                } else {
+                    // hi_int hi_math_clamp_int(hi_int x, hi_int lo, hi_int hi, hi_int line)
+                    let x = self.builtin_arg(&rendered, 0, "i64", "Math.clamp 需要三个数值实参")?;
+                    let lo = self.builtin_arg(&rendered, 1, "i64", "Math.clamp 需要三个数值实参")?;
+                    let hi = self.builtin_arg(&rendered, 2, "i64", "Math.clamp 需要三个数值实参")?;
+                    self.declare("declare i64 @hi_math_clamp_int(i64, i64, i64, i64)");
+                    let out = self.temp();
+                    self.line(format!(
+                        "{out} = call i64 @hi_math_clamp_int(i64 {x}, i64 {lo}, i64 {hi}, i64 {line})"
+                    ));
+                    (out, "i64".to_string())
+                }
+            }
+            ("Math", "lcm") => {
+                // hi_int hi_math_lcm(hi_int a, hi_int b, hi_int line)
+                let a = self.builtin_arg(&rendered, 0, "i64", "Math.lcm 需要两个整数实参")?;
+                let b = self.builtin_arg(&rendered, 1, "i64", "Math.lcm 需要两个整数实参")?;
+                let line = self.source_line(origin);
+                self.declare("declare i64 @hi_math_lcm(i64, i64, i64)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i64 @hi_math_lcm(i64 {a}, i64 {b}, i64 {line})"
+                ));
+                (out, "i64".to_string())
+            }
+            // Math.pow 走 libm 的 double pow(double, double)：与 C 侧的
+            // pow((double)a, (double)b) 是同一个符号，链接带 -lm。
+            ("Math", "pow") => {
+                let base = self.builtin_arg(&rendered, 0, "double", "Math.pow 需要两个数值实参")?;
+                let exponent =
+                    self.builtin_arg(&rendered, 1, "double", "Math.pow 需要两个数值实参")?;
+                self.declare("declare double @pow(double, double)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call double @pow(double {base}, double {exponent})"
+                ));
+                (out, "double".to_string())
+            }
+            // Math.sqrt(x: Number) -> Result<Number, MathError>：%hi_fresult。
+            ("Math", "sqrt") => {
+                // void hi_math_sqrt_ptr(double value, int *is_err, double *out, const char **error)
+                let value =
+                    self.builtin_arg(&rendered, 0, "double", "Math.sqrt 需要一个数值实参")?;
+                let flag = self.out_param("i32");
+                let out = self.out_param("double");
+                let error = self.out_param("i8*");
+                self.declare("declare void @hi_math_sqrt_ptr(double, i32*, double*, i8**)");
+                self.line(format!(
+                    "call void @hi_math_sqrt_ptr(double {value}, i32* {flag}, double* {out}, i8** {error})"
+                ));
+                let payload = self.load_slot("double", &out);
+                (
+                    self.finish_result("%hi_fresult", &flag, "double", payload, &error),
+                    "%hi_fresult".to_string(),
+                )
+            }
+            // Math.powMod(...) -> Result<Integer, MathError>：三个入参 + 三个出参。
+            ("Math", "powMod") => {
+                // void hi_math_pow_mod_ptr(hi_int base, hi_int exp, hi_int modulus,
+                //                          int *is_err, hi_int *out, const char **error)
+                let base = self.builtin_arg(&rendered, 0, "i64", "Math.powMod 需要三个整数实参")?;
+                let exponent =
+                    self.builtin_arg(&rendered, 1, "i64", "Math.powMod 需要三个整数实参")?;
+                let modulus =
+                    self.builtin_arg(&rendered, 2, "i64", "Math.powMod 需要三个整数实参")?;
+                let flag = self.out_param("i32");
+                let out = self.out_param("i64");
+                let error = self.out_param("i8*");
+                self.declare("declare void @hi_math_pow_mod_ptr(i64, i64, i64, i32*, i64*, i8**)");
+                self.line(format!(
+                    "call void @hi_math_pow_mod_ptr(i64 {base}, i64 {exponent}, i64 {modulus}, i32* {flag}, i64* {out}, i8** {error})"
+                ));
+                let payload = self.load_slot("i64", &out);
+                (
+                    self.finish_result("%hi_result", &flag, "i64", payload, &error),
+                    "%hi_result".to_string(),
+                )
+            }
+            ("Math", "binomial") => {
+                // void hi_math_binomial_ptr(hi_int n, hi_int k, int *is_err,
+                //                           hi_int *out, const char **error)
+                let n = self.builtin_arg(&rendered, 0, "i64", "Math.binomial 需要两个整数实参")?;
+                let k = self.builtin_arg(&rendered, 1, "i64", "Math.binomial 需要两个整数实参")?;
+                let flag = self.out_param("i32");
+                let out = self.out_param("i64");
+                let error = self.out_param("i8*");
+                self.declare("declare void @hi_math_binomial_ptr(i64, i64, i32*, i64*, i8**)");
+                self.line(format!(
+                    "call void @hi_math_binomial_ptr(i64 {n}, i64 {k}, i32* {flag}, i64* {out}, i8** {error})"
+                ));
+                let payload = self.load_slot("i64", &out);
+                (
+                    self.finish_result("%hi_result", &flag, "i64", payload, &error),
+                    "%hi_result".to_string(),
+                )
+            }
+            // Math.isPrime(n) -> Boolean：运行时返回 hi_int，语言层是 i32 布尔宽度，
+            // 显式 trunc 一次（不能把 i64 直接当 i32 用：高 32 位是垃圾）。
+            ("Math", "isPrime") => {
+                // hi_int hi_math_is_prime(hi_int n)
+                let n = self.builtin_arg(&rendered, 0, "i64", "Math.isPrime 需要一个整数实参")?;
+                self.declare("declare i64 @hi_math_is_prime(i64)");
+                let raw = self.temp();
+                self.line(format!("{raw} = call i64 @hi_math_is_prime(i64 {n})"));
+                let out = self.temp();
+                self.line(format!("{out} = trunc i64 {raw} to i32"));
+                (out, "i32".to_string())
+            }
+            // Math.primes(limit) -> Iter<Integer>：后端用 %hi_ilist 承载。
+            ("Math", "primes") => {
+                // hi_int *hi_math_primes_ptr(hi_int limit, hi_int *out_len)
+                let limit =
+                    self.builtin_arg(&rendered, 0, "i64", "Math.primes 需要一个整数实参")?;
+                let out_len = self.out_param("i64");
+                self.declare("declare i64* @hi_math_primes_ptr(i64, i64*)");
+                let items = self.temp();
+                self.line(format!(
+                    "{items} = call i64* @hi_math_primes_ptr(i64 {limit}, i64* {out_len})"
+                ));
+                let length = self.load_slot("i64", &out_len);
+                (
+                    self.build_sequence("%hi_ilist", &[("i64", &length), ("i64*", &items)]),
+                    "%hi_ilist".to_string(),
+                )
             }
             // ---- Integer ----
             ("Integer", "tryParse") => {
@@ -7068,6 +7225,7 @@ impl<'a> Generator<'a> {
         name: &str,
         recv: Option<&Value>,
         args: &[crate::ir::Arg],
+        origin: &crate::ir::Origin,
     ) -> Result<(String, String), String> {
         let receiver = recv.ok_or_else(|| format!("方法 {name} 缺少接收者"))?;
         // 调用点写的成员名参与首字母折叠（0004）：`(-7).abs()` 与 `(-7).Abs()`
@@ -7616,6 +7774,91 @@ impl<'a> Generator<'a> {
                     "{out} = call double @hi_math_abs_float(double {receiver_code})"
                 ));
                 Ok((out, "double".to_string()))
+            }
+            // 标量实例方法：与 Math.* 静态形式共用同一批运行时符号（语义不分叉）。
+            //
+            // 分派键是 (接收者的 LLVM 类型, 方法名)，与上面的静态分支一一对应；
+            // 加静态分支时**必须同时加这里**，否则 n.clamp() 与 Math.clamp(n, …)
+            // 会一个能用一个报「尚未支持」。
+            //
+            // 每个 declare 照 cbackend_runtime.c 抄：
+            //   hi_int  hi_math_lcm(hi_int a, hi_int b, hi_int line)
+            //   hi_int  hi_math_pow_int(hi_int base, hi_int exp, hi_int line)
+            //   hi_int  hi_math_clamp_int(hi_int x, hi_int lo, hi_int hi, hi_int line)
+            //   hi_int  hi_math_floor_float(double value)  (ceil / round / trunc 同形)
+            ("i64", method @ ("lcm" | "pow" | "clamp")) => {
+                let line = self.source_line(origin);
+                let rendered = match method {
+                    "lcm" => {
+                        let other =
+                            self.method_arg_as(args, 0, "i64", "lcm 需要一个整数实参")?;
+                        self.declare("declare i64 @hi_math_lcm(i64, i64, i64)");
+                        let out = self.temp();
+                        self.line(format!(
+                            "{out} = call i64 @hi_math_lcm(i64 {receiver_code}, i64 {other}, i64 {line})"
+                        ));
+                        out
+                    }
+                    "pow" => {
+                        let exponent =
+                            self.method_arg_as(args, 0, "i64", "pow 需要一个整数实参")?;
+                        self.declare("declare i64 @hi_math_pow_int(i64, i64, i64)");
+                        let out = self.temp();
+                        self.line(format!(
+                            "{out} = call i64 @hi_math_pow_int(i64 {receiver_code}, i64 {exponent}, i64 {line})"
+                        ));
+                        out
+                    }
+                    _ => {
+                        // n.clamp(lo, hi)：接收者是 value，实参 0 / 1 是上下界。
+                        let lower = self.method_arg_as(args, 0, "i64", "clamp 需要两个整数实参")?;
+                        let upper = self.method_arg_as(args, 1, "i64", "clamp 需要两个整数实参")?;
+                        self.declare("declare i64 @hi_math_clamp_int(i64, i64, i64, i64)");
+                        let out = self.temp();
+                        self.line(format!(
+                            "{out} = call i64 @hi_math_clamp_int(i64 {receiver_code}, i64 {lower}, i64 {upper}, i64 {line})"
+                        ));
+                        out
+                    }
+                };
+                Ok((rendered, "i64".to_string()))
+            }
+            // isEven / isOdd：C 侧落成 ((v % 2) == 0)，这里同一个判据（srem + icmp）。
+            ("i64", method @ ("isEven" | "isOdd")) => {
+                let remainder = self.temp();
+                self.line(format!("{remainder} = srem i64 {receiver_code}, 2"));
+                let compare = if method == "isEven" { "eq" } else { "ne" };
+                let flag = self.temp();
+                self.line(format!("{flag} = icmp {compare} i64 {remainder}, 0"));
+                let out = self.temp();
+                self.line(format!("{out} = zext i1 {flag} to i32"));
+                Ok((out, "i32".to_string()))
+            }
+            // Number 的取整族：返回 Integer（i64），与 Math.round 等静态形式同一符号。
+            ("double", method @ ("floor" | "ceil" | "round" | "trunc")) => {
+                let function = format!("hi_math_{method}_float");
+                self.declare(&format!("declare i64 @{function}(double)"));
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i64 @{function}(double {receiver_code})"
+                ));
+                Ok((out, "i64".to_string()))
+            }
+            // Number.sqrt() -> Result<Number, MathError>：%hi_fresult。
+            ("double", "sqrt") => {
+                // void hi_math_sqrt_ptr(double value, int *is_err, double *out, const char **error)
+                let flag = self.out_param("i32");
+                let out = self.out_param("double");
+                let error = self.out_param("i8*");
+                self.declare("declare void @hi_math_sqrt_ptr(double, i32*, double*, i8**)");
+                self.line(format!(
+                    "call void @hi_math_sqrt_ptr(double {receiver_code}, i32* {flag}, double* {out}, i8** {error})"
+                ));
+                let payload = self.load_slot("double", &out);
+                Ok((
+                    self.finish_result("%hi_fresult", &flag, "double", payload, &error),
+                    "%hi_fresult".to_string(),
+                ))
             }
             // 用户类型上的方法：类方法 / 记录 extend / 接口默认方法。
             //
@@ -8924,13 +9167,22 @@ mod tests {
     }
 
     /// 不认识的内建必须报错，并且要把文档里的返回类型一并报出来。
+    ///
+    /// 反例用 `Duration.of`：它**在文档里**（`Duration.of(...) -> Duration`），
+    /// 但这一条内建还没接，报错文案因此能带上「共享事实源说它返回 Duration」。
+    ///
+    /// 原来这里用的是 `Math.pow`——它 2026-11-28 接上了（连同 Math 的其余七项），
+    /// 这个测试随即变红。守的规则是「报错要带上文档类型」，不是某个具体成员名：
+    /// 将来 `Duration.of` 也接上时，换一个同样「有文档、没实现」的成员即可。
     #[test]
     fn unknown_builtin_is_rejected_loudly() {
-        // `Math.pow` 返回 Number（标量），但这一刀还没接——用它当反例是因为
-        // 它**在文档里**，报错文案能带上「共享事实源说它返回 Number」。
-        let mir = crate::lower::lower_source("print(Math.pow(2, 3))").expect("下降失败");
+        let mir = crate::lower::lower_source("print(Duration.of(days: 1))").expect("下降失败");
         let error = compile(&mir).expect_err("应当报错");
         assert!(error.contains("ir_to_llvm"), "{error}");
-        assert!(error.contains("Math.pow"), "{error}");
+        assert!(error.contains("Duration.of"), "{error}");
+        assert!(
+            error.contains("共享事实源说它返回 Duration"),
+            "报错要带上文档里的返回类型：{error}"
+        );
     }
 }
