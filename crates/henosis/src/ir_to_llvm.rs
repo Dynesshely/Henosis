@@ -324,13 +324,9 @@ struct Generator<'a> {
     /// `MapEntry` 字面量列表的键数组全局：键文本序列 → 常量名（`@.ekey.N`）。
     entry_keys: Vec<(Vec<String>, String)>,
 
-    /// 闭包 id → 「存着这个闭包值的槽」。
-    ///
-    /// `Callee::Closure(id)` 只给出「调哪个闭包字面量」，**指不到任何槽**
-    /// （`lower.rs:1699` 的注释也是这么说的）。而环境指针是**构造点那一份**
-    /// 实例的，只有从槽里读出来才知道是哪份 —— 所以先把 id → 槽的对应关系
-    /// 扫出来，调用点按槽取值再间接调用。
-    closure_slot_of: std::collections::HashMap<u32, crate::ir::SymbolId>,
+    // 闭包 id → 槽的映射**不存在**（F-3 别名）：`let g = f` 是值拷贝，`g` 有自己的
+    // 槽，同一个 id 于是对应多个槽，按 id 反查必然挑错一个。调用点要用的那一个槽
+    // 由 MIR 直接带过来（`Callee::Closure { slot }`）。
     /// 存过闭包值的槽（类型恒为 `%hi_closure`）。
     closure_value_slots: std::collections::HashSet<u32>,
     /// 槽 → 源码里的名字。只给 D3 的报错文案用（`闭包不能修改外层绑定 n`）。
@@ -413,7 +409,6 @@ impl<'a> Generator<'a> {
             bridge_definitions: Vec::new(),
             value_bridges: Vec::new(),
             entry_keys: Vec::new(),
-            closure_slot_of: std::collections::HashMap::new(),
             closure_value_slots: std::collections::HashSet::new(),
             slot_names_hint: std::collections::HashMap::new(),
             env_types: std::collections::HashSet::new(),
@@ -644,18 +639,19 @@ impl<'a> Generator<'a> {
         }
     }
 
-    /// 扫一遍全模块，建三张关于闭包的表（id → 槽、闭包槽集合、槽 → 名字）。
+    /// 扫一遍全模块，建两张关于闭包的表（闭包槽集合、槽 → 名字）。
     ///
-    /// 为什么必须扫而不是「生成到那儿再说」：`Callee::Closure(id)` 的调用点只知道
-    /// 闭包字面量，**拿不到那个变量槽**；而环境指针是构造点那一份实例的，
-    /// 只能从槽里读。所以要在发射之前把 id ↦ 槽 建好。
+    /// 调用点不需要「id → 槽」：那个槽由 MIR 的 `Callee::Closure { slot }` 直接带来
+    /// （别名 `let g = f` 让同一个 id 对应多个槽，反查只能挑错一个）。
+    ///
+    /// 闭包槽集合必须扫：`%hi_closure` 是 16 字节聚合，槽按 `Unknown → i64` 落会
+    /// 被写成 8 字节（IR 仍合法、运行读到垃圾）。别名（右值是读另一个闭包槽）
+    /// 也要登记，否则 `let g = f` 的 `g` 会被当成 `i64`。
     ///
     /// `slot_names_hint` 是给 D3 的报错文案用的（`闭包不能修改外层绑定 n`）：
     /// MIR 里 `Assign` 只带槽 id、不带名字。
     fn prepare_closures(&mut self) {
         let mir = self.mir;
-        let mut slot_of: std::collections::HashMap<u32, crate::ir::SymbolId> =
-            std::collections::HashMap::new();
         let mut value_slots: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
         for global in &mir.globals {
@@ -678,9 +674,8 @@ impl<'a> Generator<'a> {
             for (slot, name, _) in params {
                 names.insert(slot.0, name.clone());
             }
-            scan_block_for_closures(block, &mut slot_of, &mut value_slots, &mut names);
+            scan_block_for_closures(block, &mut value_slots, &mut names);
         }
-        self.closure_slot_of = slot_of;
         self.closure_value_slots = value_slots;
         self.slot_names_hint = names;
     }
@@ -1573,14 +1568,18 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
-    /// `Callee::Closure(id)`：从槽里取出闭包值，**间接调用**。
+    /// `Callee::Closure { id, slot }`：从**调用点自己的槽**取出闭包值，间接调用。
     ///
     /// 为什么不能直接 `call @hi_lam_id(`：同一段源码里那个变量的值可以是**另一个**
     /// 闭包字面量（`f0 = () => i` 覆盖了 `f0 = () => -1`），环境也是另一份。
     /// 直接调用会拿到错误的函数与错误的环境——而且 IR 仍然合法。
+    ///
+    /// 为什么槽必须由调用点给：闭包别名（`let g = f`）是值拷贝，`g` 有自己的槽；
+    /// 按 id 反查某个「规范槽」会读到 `f` 的槽，`f` 重新赋值后就调错了实例。
     fn emit_closure_call(
         &mut self,
         id: u32,
+        slot: crate::ir::SymbolId,
         args: &[crate::ir::Arg],
     ) -> Result<(String, String), String> {
         let closure = self
@@ -1589,11 +1588,6 @@ impl<'a> Generator<'a> {
             .get(id as usize)
             .cloned()
             .ok_or_else(|| format!("ir_to_llvm 找不到闭包 hi_lam_{id}"))?;
-        let slot = *self.closure_slot_of.get(&id).ok_or_else(|| {
-            format!(
-                "ir_to_llvm 找不到闭包 hi_lam_{id} 所在的槽（只能调用「初值 / 赋值是 lambda 字面量」的变量）"
-            )
-        })?;
         if closure.params.len() != args.len() {
             return Err(format!(
                 "ir_to_llvm 的闭包 hi_lam_{id} 需要 {} 个实参，实际 {}",
@@ -3905,8 +3899,8 @@ impl<'a> Generator<'a> {
             return self.emit_builtin(owner, name, args, origin);
         }
         // 按名调用闭包（`add(2, 3)`）：走槽里的闭包值，见 `emit_closure_call`。
-        if let Callee::Closure(id) = callee {
-            return self.emit_closure_call(id.0, args);
+        if let Callee::Closure { id, slot } = callee {
+            return self.emit_closure_call(id.0, *slot, args);
         }
         let Callee::Function { name, .. } = callee else {
             return Err(format!("ir_to_llvm 尚未支持被调用者：{callee:?}"));
@@ -8870,15 +8864,25 @@ fn pattern_text(text: &str) -> String {
     inner.replace("\\\"", "\"").replace("\\\\", "\\")
 }
 
-/// 递归扫一个块，收集「闭包 id → 槽」「闭包槽」「槽 → 名字」。
+/// 递归扫一个块，收集「闭包槽」与「槽 → 名字」。
 ///
-/// 只认 `Value::Closure` 直接作初值 / 赋值右值的情形：那正是 `lower.rs` 登记
-/// `closure_slots` 的同一批复（`note_closure_binding`），所以「按名调用」能找到槽。
-/// 更深的位置（`comptime { () => x }`）不在这里登记——调用点会**明确报错**，
-/// 不会静默按错的实例调用。
+/// 两种登记（与 `ir_to_c::scan_block_for_closures` 同一份判据）：
+///
+/// | 形态 | 含义 |
+/// |---|---|
+/// | 初值 / 赋值右值直接是 lambda 字面量 | 这个槽存着闭包值 |
+/// | 初值 / 赋值右值是**读另一个闭包槽** | 别名（`let g = f`）：目标槽也是闭包槽 |
+///
+/// 别名必须登记，否则 `g` 的槽按 `Unknown → i64` 落成 8 字节，而闭包值是 16 字节
+/// 的 `%hi_closure`——IR 仍合法，运行读到垃圾。
+///
+/// 顺序敏感：别名只认「源槽**此前**已被扫成闭包槽」的情形（先别名、后给源赋 lambda
+/// 的写法里 `g` 拿的不是闭包，那时不该按闭包槽处理）。
+///
+/// 调用点要用的槽**不在这里收集**：它由 MIR 的 `Callee::Closure { slot }` 带来
+/// （别名让同一个闭包 id 对应多个槽，按 id 反查必然挑错一个）。
 fn scan_block_for_closures(
     block: &Block,
-    slot_of: &mut std::collections::HashMap<u32, crate::ir::SymbolId>,
     value_slots: &mut std::collections::HashSet<u32>,
     names: &mut std::collections::HashMap<u32, String>,
 ) {
@@ -8887,36 +8891,51 @@ fn scan_block_for_closures(
             Stmt::Decl {
                 slot,
                 name,
-                init: Some(Value::Closure { id, .. }),
+                init: Some(Value::Closure { .. }),
                 ..
             } => {
                 names.insert(slot.0, name.clone());
                 value_slots.insert(slot.0);
-                slot_of.entry(id.0).or_insert(*slot);
+            }
+            // 别名：右值只是读一个**已经装着闭包值**的槽。
+            //
+            // **必须排在下面那条 `Stmt::Decl { .. }` 之前**：那条是兜底（只为登记
+            // 名字），排在前面会让这条永远匹配不到（`unreachable pattern`）。
+            Stmt::Decl {
+                slot,
+                init: Some(Value::Load(Place::Slot(source))),
+                ..
+            }
+            | Stmt::Assign {
+                target: Place::Slot(slot),
+                op: None,
+                value: Value::Load(Place::Slot(source)),
+                ..
+            } if value_slots.contains(&source.0) => {
+                value_slots.insert(slot.0);
             }
             Stmt::Decl { slot, name, .. } => {
                 names.insert(slot.0, name.clone());
             }
             Stmt::Assign {
                 target: Place::Slot(slot),
-                value: Value::Closure { id, .. },
+                value: Value::Closure { .. },
                 ..
             } => {
                 value_slots.insert(slot.0);
-                slot_of.entry(id.0).or_insert(*slot);
             }
             Stmt::If {
                 then_block,
                 else_block,
                 ..
             } => {
-                scan_block_for_closures(then_block, slot_of, value_slots, names);
+                scan_block_for_closures(then_block, value_slots, names);
                 if let Some(else_block) = else_block {
-                    scan_block_for_closures(else_block, slot_of, value_slots, names);
+                    scan_block_for_closures(else_block, value_slots, names);
                 }
             }
             Stmt::While { body, .. } | Stmt::Block(body) => {
-                scan_block_for_closures(body, slot_of, value_slots, names);
+                scan_block_for_closures(body, value_slots, names);
             }
             Stmt::For {
                 index_slot,
@@ -8928,7 +8947,7 @@ fn scan_block_for_closures(
                     names.insert(slot.0, name.clone());
                 }
                 names.insert(item_slot.0.0, item_slot.1.clone());
-                scan_block_for_closures(body, slot_of, value_slots, names);
+                scan_block_for_closures(body, value_slots, names);
             }
             Stmt::Partition {
                 part_slot,
@@ -8938,7 +8957,7 @@ fn scan_block_for_closures(
             } => {
                 names.insert(part_slot.0.0, part_slot.1.clone());
                 names.insert(item_slot.0.0, item_slot.1.clone());
-                scan_block_for_closures(body, slot_of, value_slots, names);
+                scan_block_for_closures(body, value_slots, names);
             }
             Stmt::Switch { arms, .. } => {
                 for arm in arms {
@@ -8946,7 +8965,7 @@ fn scan_block_for_closures(
                         names.insert(slot.0, name.clone());
                     }
                     if let crate::ir::MatchBody::Block(body) = &arm.body {
-                        scan_block_for_closures(body, slot_of, value_slots, names);
+                        scan_block_for_closures(body, value_slots, names);
                     }
                 }
             }
