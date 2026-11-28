@@ -2220,6 +2220,10 @@ impl<'a> Lowerer<'a> {
     /// 在 `slot_types` 里变成 `Map(Text, Int)`，下游（比如 Map 打印要按 V 选
     /// 值槽打印器）只能各自回到 AST 的 `Decl.ty` 重建 V。
     ///
+    /// 扫描范围是**所有**声明点，不只函数体顶层语句：`mir.functions` 之外还有
+    /// 顶层变量（提升成 `GlobalVar`，注解只在 `ty` 里）、方法体、闭包体。
+    /// 少扫一处，那一处的 `Decl.ty` 就仍然只剩后端自己去补。
+    ///
     /// 注意这与 `Mir::set_slot_type` 的「拒绝 Unknown 覆盖已知」**不是同一条**：
     /// 那条防的是反向（推断结果反过来盖注解），这里修的是正向（注解被推断结果
     /// 覆盖）。两条都保留，不互相放松。
@@ -2230,8 +2234,15 @@ impl<'a> Lowerer<'a> {
         // 注解形态（尤其 `Result`）不在这里登记——`Ty` 表达不了「哪一种 Result」，
         // 见下面内建调用那段注释；`Number` 与整数字面量的取舍也留给现有规则。
         let mut declared: Vec<(crate::ir::SymbolId, Ty)> = Vec::new();
-        for function in &mir.functions {
-            for stmt in &function.body.stmts {
+        // 顶层 `let` 被提升成 `GlobalVar`，它的 `Decl` 不在任何函数体里
+        // （`lower_module` 只往入口塞一条赋值）。所以注解要从 `GlobalVar.ty` 取。
+        for global in &mir.globals {
+            if let Some(container) = Self::declared_container_ty(&global.ty) {
+                declared.push((global.slot, container));
+            }
+        }
+        for body in Self::all_bodies(mir) {
+            for stmt in &body.stmts {
                 if let Stmt::Decl { slot, ty, .. } = stmt {
                     if let Some(container) = Self::declared_container_ty(ty) {
                         declared.push((*slot, container));
@@ -2244,8 +2255,8 @@ impl<'a> Lowerer<'a> {
         }
         // 第二遍：初值形态补齐（先收构造点：`Type(a: 1)` 的槽类型就是那个类型名）。
         let mut pending: Vec<(crate::ir::SymbolId, Ty)> = Vec::new();
-        for function in &mir.functions {
-            for stmt in &function.body.stmts {
+        for body in Self::all_bodies(mir) {
+            for stmt in &body.stmts {
                 let (slot, init) = match stmt {
                     Stmt::Decl {
                         slot,
@@ -2317,6 +2328,35 @@ impl<'a> Lowerer<'a> {
             }
             _ => true,
         }
+    }
+
+    /// 所有带语句体的位置：函数、类型方法、闭包。
+    ///
+    /// 槽类型的登记不能只看 `mir.functions`：方法体与闭包体里的 `Decl` 也不在
+    /// 任何函数体里，漏掉它们会得到与「顶层 `let` 被提升成 `GlobalVar`」同类的
+    /// 空档（方法里的 `let xs: List<Text> = []` 查不到类型）。这里收全，两个
+    /// 扫描遍都走同一份清单。
+    fn all_bodies(mir: &Mir) -> Vec<&Block> {
+        let mut bodies: Vec<&Block> = Vec::with_capacity(
+            mir.functions.len()
+                + mir.closures.len()
+                + mir.types
+                    .iter()
+                    .map(|layout| layout.methods.len())
+                    .sum::<usize>(),
+        );
+        for function in &mir.functions {
+            bodies.push(&function.body);
+        }
+        for layout in &mir.types {
+            for method in &layout.methods {
+                bodies.push(&method.body);
+            }
+        }
+        for closure in &mir.closures {
+            bodies.push(&closure.body);
+        }
+        bodies
     }
 
     /// 初值形态 → 类型；推不出来就 `None`。
@@ -3498,6 +3538,67 @@ mod tests {
             mir.slot_type(slot),
             Some(&Ty::Map(Box::new(Ty::Text), Box::new(Ty::Bool))),
             "后续赋值不该把注解定的 V 改回 Int"
+        );
+    }
+
+    #[test]
+    fn top_level_map_keeps_declared_value_type() {
+        // 顶层 `let` 被提升成 GlobalVar：Decl 不在任何函数体里（入口里只有一条
+        // 赋值），注解只在 GlobalVar.ty 里。只扫函数体的版本会在这里退化成
+        // Map(Text, Int)。
+        let mir = lower("let a: Map<Text, Boolean> = { \"y\": true }");
+        assert_eq!(mir.globals.len(), 1, "顶层 let 应当进 globals");
+        let slot = mir.globals[0].slot;
+        assert_eq!(
+            mir.slot_type(slot),
+            Some(&Ty::Map(Box::new(Ty::Text), Box::new(Ty::Bool))),
+            "顶层 Map 的 V 必须来自 GlobalVar.ty"
+        );
+    }
+
+    #[test]
+    fn top_level_list_keeps_declared_element_type() {
+        let mir = lower("let xs: List<Text> = []");
+        assert_eq!(mir.globals.len(), 1);
+        let slot = mir.globals[0].slot;
+        assert_eq!(
+            mir.slot_type(slot),
+            Some(&Ty::List(Box::new(Ty::Text))),
+            "顶层空列表的元素类型必须来自 GlobalVar.ty"
+        );
+    }
+
+    #[test]
+    fn method_body_map_keeps_declared_value_type() {
+        // 方法体不在 mir.functions 里，原先整个漏扫。
+        let mir = lower(
+            "class C {\n fn m() -> None { let a: Map<Text, Boolean> = { \"y\": true } }\n }",
+        );
+        let method = &mir.types[0].methods[0];
+        let slot = match &method.body.stmts[0] {
+            Stmt::Decl { slot, .. } => *slot,
+            other => panic!("期望 Decl，得到 {other:?}"),
+        };
+        assert_eq!(
+            mir.slot_type(slot),
+            Some(&Ty::Map(Box::new(Ty::Text), Box::new(Ty::Bool))),
+            "方法体里的 Map V 也必须保留注解"
+        );
+    }
+
+    #[test]
+    fn closure_body_list_keeps_declared_element_type() {
+        // 闭包体同样不在 mir.functions 里。
+        let mir = lower("fn f() {\n let g = (x) => {\n let a: List<Text> = []\n x }\n }");
+        let closure = &mir.closures[0];
+        let slot = match &closure.body.stmts[0] {
+            Stmt::Decl { slot, .. } => *slot,
+            other => panic!("期望 Decl，得到 {other:?}"),
+        };
+        assert_eq!(
+            mir.slot_type(slot),
+            Some(&Ty::List(Box::new(Ty::Text))),
+            "闭包体里的 List 元素类型也必须保留注解"
         );
     }
 }
