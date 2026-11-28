@@ -11,7 +11,7 @@
 //!
 //! | 测试 | 运行对拍的程序 |
 //! |---|---|
-//! | 本文件 | `examples/runnable` 全部 38 个 + 14 个内联用例 + 跨语料程序若干 |
+//! | 本文件 | `examples/runnable` 全部 38 个 + 16 个内联用例 + 跨语料程序若干 |
 //! | `native_parity` | 21 个内联程序（三路：解释器 / C / LLVM） |
 //!
 //! 两边都保留：`native_parity` 管 LLVM 与三路一致，本文件管 C 产物在**样例语料**上的语义。
@@ -314,6 +314,21 @@ fn inline_cases_match_the_interpreter() {
             "索引里带 then 的副作用",
             "var xs = [ ... 8 ]\nvar count = 0\nfn fill(n: Integer) -> Integer {\n    for i in 1...n {\n        xs[count then count += 1] = i * 10\n    }\n    count\n}\nprint(fill(3))\nprint(xs)\n",
         ),
+        // 赋值**当值**（`if c then x else x = …`）：赋值是表达式，值是赋进去的值。
+        // MIR 的 `Value` 以前没有赋值变体，分支里的赋值只能当语句、值当场丢掉：
+        // `find` 在非根结点返回默认 0 → 并查集树写坏 → 最后那句 `when` 永不成立，
+        // 而 C 产物照样构建成功、退出码 0（`scenarios/algorithms/01-unite.henosis`，
+        // 2026-11-28 实测）。
+        (
+            "赋值当值：分支尾返回赋进去的值",
+            "let parent = [ ... 5 ]\n\nfn find(x: Integer) -> Integer {\n    if parent[x] == x then x else parent[x] = find(parent[x])\n}\n\nmain() {\n    for i in 0..5 { parent[i] = i }\n    parent[1] = 0\n    print(find(1))\n    print(parent)\n}\n",
+        ),
+        // 链式赋值：右结合，值从内层往外传（`print(p = q = 3)` 印 3）。
+        // 这一条钉住「赋值表达式可以嵌套」——折成「语句 + 读回」的实现会在这里露馅。
+        (
+            "链式赋值当值",
+            "var p = 0\nvar q = 0\nprint(p = q = 3)\nprint(p)\nprint(q)\n",
+        ),
     ];
     for (index, (name, src)) in cases.iter().enumerate() {
         assert_matches_the_interpreter(name, &format!("inline-{index:02}"), src);
@@ -368,18 +383,13 @@ const KNOWN_GENERATION_GAPS: &[&str] = &[
     "network/19-net.henosis",
 ];
 
-const KNOWN_RUNTIME_GAPS: &[&str] = &[
-    // main 里一长串 `x when cond` + 数组赋值：产物能构建、退出码 0，但**什么都不印**
-    // （解释器印「1 和 4 连通」）。跑不对比编不过更危险，所以单列。
-    //
-    // 根因不在两个后端，也不在「数组赋值」本身：`find` 的 else 分支是
-    // `parent[x] = find(parent[x])` —— **赋值当值用**（解释器的赋值是有值的）。
-    // MIR 的 `Value` 没有赋值变体，下降只能把它当语句，赋值的结果于是丢掉：`find`
-    // 在非根结点上返回默认 0，并查集树当场被写坏，最后那句 `when` 永不成立。
-    // 把同一个函数改写成「先 `let r = …`、再赋值、最后 `r`」两路都正确（2026-11-28 实测）。
-    // 要修得给 `Value` 加赋值变体（连带两个后端），是另一笔账。
-    "scenarios/algorithms/01-unite.henosis",
-];
+/// 下降 + 生成都成功、但产物构建失败或输出与解释器不一致的语料。
+///
+/// **当前为空**：最后一条 `scenarios/algorithms/01-unite.henosis`（「赋值当值」在 MIR
+/// 里没有表示，`find` 在非根结点静默返回 0）已随 `Value::Assign` 落地销账
+/// （2026-11-28）。账本本体保留——「跑不对比编不过更危险」这条判据仍然成立，
+/// 下一个静默错值应当记在这里，而不是放宽测试。
+const KNOWN_RUNTIME_GAPS: &[&str] = &[];
 
 fn walk_examples() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
@@ -550,8 +560,9 @@ fn every_lowerable_example_generates_and_the_deterministic_ones_run() {
         "只有 {generated} 个语料生成成功（此前是 54）——账本可能掩盖了回归"
     );
     assert!(
-        ran_here >= 10,
-        "只在 {ran_here} 个跨语料程序上做了运行验证（此前是 10）；         跳过的不可对拍程序：{skipped_nondeterministic:?}"
+        ran_here >= 12,
+        "只在 {ran_here} 个跨语料程序上做了运行验证（此前是 12；2026-11-28 把
+         primes / unite 从那一轮运行时账本里销账后按实测上调）；         跳过的不可对拍程序：{skipped_nondeterministic:?}"
     );
 }
 

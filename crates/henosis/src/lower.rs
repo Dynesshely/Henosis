@@ -1485,13 +1485,15 @@ impl<'a> Lowerer<'a> {
 
     /// 一个分支体落成 `Block`。
     ///
-    /// 三种形态，缺一不可：
+    /// 两种形态：
     ///
     /// - `{ … }`：保持块形态（多条语句、自己的尾值都留着）；
-    /// - 语句形态（`v = 1` 赋值、`return x`、`break` / `continue`、后置
-    ///   `when` 的 `ExprStmt`）：落成「语句 + 无尾值」；
+    /// - 语句形态（`return x`、`break` / `continue`、后置 `when` 的 `ExprStmt`）：
+    ///   落成「语句 + 无尾值」；
     /// - 其余表达式：落成**块尾值**。`if c then a else b` 的两个分支就是这一类——
     ///   它必须是尾值，否则 `Stmt::If` 没有任何值可返回（见上一条注释的静默错值）。
+    ///   **赋值也在这一类**（`else parent[x] = find(parent[x])`）：赋值是表达式，
+    ///   MIR 里有 `Value::Assign` 承载它的值，不能再降成语句把值丢掉。
     fn lower_branch(&mut self, node: &Node) -> R<Block> {
         if node.kind == NodeKind::Block {
             return self.lower_block(node);
@@ -1510,27 +1512,23 @@ impl<'a> Lowerer<'a> {
 
     /// 分支体是「一条语句」时把它落成 Stmt；是「一个值」时返回 None。
     ///
-    /// 三种语句形态必须在这里认出来，**不能**交给 lower_value（那里没有语句的位置）：
+    /// 两种语句形态必须在这里认出来，**不能**交给 lower_value（那里没有语句的位置）：
     ///
     /// - break / continue 与后置 when 的 then 侧是 ExprStmt；
-    /// - return 是 Unary；
-    /// - 赋值 / 复合赋值是 Binary（if parent[x] == x then x else parent[x] = find(…)
-    ///   的 else 分支就是这种，examples/scenarios/algorithms/01-unite.henosis）。
+    /// - return 是 Unary。
     ///
-    /// **已知语义缺口（不在这条缺陷的账上）**：解释器把赋值当值（eval.rs 的
-    /// assignment_as_tail_expression_returns_value），而 MIR 的 Value 没有赋值变体，
-    /// 所以赋值落在块里只能当语句——它的值在这里是丢的。要修得给 Value 加变体
-    /// （连带两个后端），属于「表达式层赋值」的另一笔账。
+    /// 赋值（Binary 的 `=`）**不在**这张表里：它是表达式，MIR 的 `Value::Assign`
+    /// 承载它的值，所以它必须落到「块尾值」那一支——`if parent[x] == x then x else
+    /// parent[x] = find(parent[x])`（examples/scenarios/algorithms/01-unite.henosis）
+    /// 的 else 分支就是它。以前在这里把它当语句，值当场丢掉，`find` 在非根结点返回 0。
+    ///
+    /// 复合赋值仍在语句位置之外报错（见 lower_value）：值语义是「算完的新值」，
+    /// 两个后端都只实现了语句形态。
     fn lower_statement_branch(&mut self, node: &Node) -> R<Option<Stmt>> {
         match node.kind {
             NodeKind::ExprStmt => Ok(Some(self.lower_stmt(node)?)),
             NodeKind::Unary if node.text.as_deref() == Some("return") => {
                 Ok(Some(self.lower_return(node, node)?))
-            }
-            NodeKind::Binary
-                if node.text.as_deref().and_then(Self::assign_op_of).is_some() =>
-            {
-                Ok(Some(self.lower_assign(node, node)?))
             }
             // 分支体是嵌套语句（if / while / for / switch）时按语句落，保持既有行为。
             NodeKind::If | NodeKind::While | NodeKind::For | NodeKind::Switch => {
@@ -1865,12 +1863,32 @@ impl<'a> Lowerer<'a> {
             }
             NodeKind::Binary => {
                 let op_text = node.text.clone().unwrap_or_default();
-                // 赋值在这里出现说明它没被 lower_expr_stmt 接住（例如出现在表达式位置）。
-                if Self::assign_op_of(&op_text).is_some() {
-                    return Err(self.err(
-                        node,
-                        "赋值只允许出现在语句位置（表达式层赋值尚未下降到 MIR）",
-                    ));
+                // 赋值落在**值位置**：MIR 用 Value::Assign 承载，值是赋进去的值
+                // （解释器的 assignment_as_tail_expression_returns_value 是语义凭证）。
+                //
+                // 复合赋值（+= 等）仍只允许在语句位置：它的值语义是「算完的新值」，
+                // 生成侧要「读 - 算 - 写」，而两个后端目前只实现了语句形态。这里明确报错，
+                // 不是静默降级——猜一个错值比拒绝编译危险得多。
+                if let Some(assign) = Self::assign_op_of(&op_text) {
+                    if assign.is_some() {
+                        return Err(self.err(
+                            node,
+                            "复合赋值只允许出现在语句位置（赋值表达式目前只支持 =）",
+                        ));
+                    }
+                    let target = node
+                        .children
+                        .first()
+                        .ok_or_else(|| self.err(node, "赋值缺少目标"))?;
+                    let value = node
+                        .children
+                        .get(1)
+                        .ok_or_else(|| self.err(node, "赋值缺少右值"))?;
+                    return Ok(Value::Assign {
+                        target: self.lower_place(target)?,
+                        value: Box::new(self.lower_value(value)?),
+                        origin: self.origin_of(node),
+                    });
                 }
                 let op = Self::binop_of(&op_text)
                     .ok_or_else(|| self.err(node, format!("未知二元运算符 {op_text}")))?;
@@ -3829,6 +3847,62 @@ mod tests {
     }
 
     #[test]
+    fn assignment_branch_is_lowered_as_a_value() {
+        // `if c then x else x = …`：赋值是**表达式**，必须落在块尾值上（Value::Assign）。
+        // 降成 Stmt::Assign 时值当场丢掉——`01-unite` 的 `find` 因此在非根结点返回 0。
+        let mir = lower("fn f() -> Integer { var x = 1\n if x == 1 then 100 else x = 200 }");
+        let body = &only_fn(&mir).body;
+        let Some(Stmt::If { then_block, else_block: Some(else_block), .. }) = body.stmts.last()
+        else {
+            panic!("函数体最后一条应当是带 else 的 if：{:?}", body.stmts.last());
+        };
+        assert!(
+            matches!(&then_block.tail, Some(Value::Literal(Literal::Int(100)))),
+            "then 分支的尾值应当是 100：{:?}",
+            then_block.tail
+        );
+        match &else_block.tail {
+            Some(Value::Assign { target, value, .. }) => {
+                assert!(matches!(target, Place::Slot(_)), "目标应当是槽：{target:?}");
+                assert!(
+                    matches!(**value, Value::Literal(Literal::Int(200))),
+                    "右值应当是 200：{value:?}"
+                );
+            }
+            other => panic!("else 分支的尾值应当是 Value::Assign：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn assignment_in_value_position_keeps_its_value() {
+        // 语句位置的赋值，其**右值**也是值位置：`p = q = 3` 的右值是嵌套的 Value::Assign。
+        let mir = lower("fn f() { var p = 0\n var q = 0\n p = q = 3 }");
+        let body = &only_fn(&mir).body;
+        let Some(Stmt::Assign { value, .. }) = body.stmts.last() else {
+            panic!("最后一条应当是赋值语句：{:?}", body.stmts.last());
+        };
+        assert!(
+            matches!(*value, Value::Assign { .. }),
+            "右值应当是嵌套的 Value::Assign（`p = q = 3`）：{value:?}"
+        );
+    }
+
+    #[test]
+    fn compound_assignment_in_value_position_is_rejected_loudly() {
+        // 复合赋值的值语义是「算完的新值」，两个后端只实现了语句形态：
+        // 必须明确报错，不能静默降级成语句（那会把值丢掉——正是本缺陷的成因）。
+        let error = match lower_source("fn f() { var x = 1\n print(x += 1) }") {
+            Ok(_) => panic!("复合赋值在值位置应当报错"),
+            Err(error) => error,
+        };
+        assert!(
+            error.message.contains("复合赋值只允许出现在语句位置"),
+            "报错没有说清原因：{}",
+            error.message
+        );
+    }
+
+    #[test]
     fn map_literal_becomes_entries() {
         let mir = lower("fn f() { let m = {1: \"a\", 2: \"b\"} }");
         match &only_fn(&mir).body.stmts[0] {
@@ -4145,10 +4219,13 @@ mod tests {
         );
     }
 
-    /// 分支是**语句**（赋值）时仍按语句落——这条钉住 `lower_branch` 的另一半判定，
-    /// 别为了修尾值把 `v = 1` 送进 `lower_value`。
+    /// 分支是**赋值**时也是值（`Value::Assign`）：赋值是表达式，值是赋进去的值。
+    ///
+    /// 这条以前钉的是**反面**（赋值当语句、块尾为空）——那正是 `01-unite` 的 `find`
+    /// 在非根结点静默返回 0 的成因。`Value::Assign` 落地后判据翻正：赋值既执行、
+    /// 也留下值，函数体末尾的 `v` 才能读到写回的结果。
     #[test]
-    fn expression_if_with_assignment_branches_keeps_else_as_statement() {
+    fn expression_if_with_assignment_branches_keeps_them_as_values() {
         let mir = lower(
             "fn f(c: Boolean) {\n    var v = 0\n    if c then v = 1 else v = 2\n    v\n}",
         );
@@ -4157,12 +4234,13 @@ mod tests {
             panic!("期望 Stmt::If，得到 {:?}", body.stmts[1]);
         };
         for (label, block) in [("then", then_block), ("else", else_block.as_ref().expect("else 丢了"))] {
-            assert!(block.tail.is_none(), "{label} 分支是赋值，不该有块尾值");
-            assert_eq!(block.stmts.len(), 1, "{label} 分支应当落成一条语句");
             assert!(
-                matches!(block.stmts[0], Stmt::Assign { .. }),
-                "{label} 分支期望 Assign，得到 {:?}",
-                block.stmts[0]
+                block.stmts.is_empty(),
+                "{label} 分支是值，不该落成语句：{block:?}"
+            );
+            assert!(
+                matches!(block.tail, Some(Value::Assign { .. })),
+                "{label} 分支的赋值必须留在块尾（Value::Assign）：{block:?}"
             );
         }
     }
