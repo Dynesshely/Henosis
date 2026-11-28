@@ -60,6 +60,22 @@
 
 `scripts/three-way.ps1` 就是为此写的：**以解释器为基准报差异**。
 
+## 并行 agent 的提交纪律（**本轮出过一次事故**）
+
+2026-11-28：`rt-extract` 用宽范围 `git add` 提交时，把 `resolvefix` 正在改的三个文件
+（`check.rs` / `lsp.rs` / `symbols.rs`）一并提交进了它自己那条 `cbackend` 重构提交里。
+
+**没有丢工作**（内容是对的），但提交归属错了、历史难读。
+
+这是 `AGENTS.md` §一 明令禁止的情况。派发时必须把这条写进任务描述：
+
+> **禁止 `git add -A` / `git add .` / `git add crates/` / `git commit -a`。**
+> 只能 `git add <你自己的确切文件路径>`，提交前用 `git diff --cached --name-status` 核对。
+
+而且要注意：即使 `git add <单个路径>` 也不安全——如果那个文件上有别人的未提交 hunk，
+一样会被带走。**多个 agent 并行时，写作用域不重叠是最根本的防护**；
+一旦重叠，就必须用 `git add -p` 逐 hunk 挑。
+
 ## 提交前四件
 
 ```powershell
