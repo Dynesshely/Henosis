@@ -76,6 +76,23 @@
 一样会被带走。**多个 agent 并行时，写作用域不重叠是最根本的防护**；
 一旦重叠，就必须用 `git add -p` 逐 hunk 挑。
 
+### 更隐蔽的一条：`git commit -m` 提交的是**整个暂存区**
+
+同一天我自己又犯了一次：只 `git add docs/loop-checklist.md`，然后 `git commit -m`，
+结果把另一个 agent 早已 `git add` 进暂存区的三个源文件一起提交了。
+
+**`git add` 只是往暂存区加，`git commit` 提交的是暂存区里的全部内容。**
+别人的 `git add` 你看不见（除非主动查），所以「我只 add 了自己的文件」这个推理不成立。
+
+**并行工作时的安全写法**：
+
+```powershell
+git commit <确切路径> -m "..."   # 带路径的 commit，只提交指定路径
+```
+
+或者提交前先看 `git diff --cached --name-status`，确认暂存区里只有自己的文件。
+**养成习惯：每次 commit 前查一次暂存区，不只查 `--stat`。**
+
 ## 提交前四件
 
 ```powershell
