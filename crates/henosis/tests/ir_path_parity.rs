@@ -1,10 +1,32 @@
-//! P2 的通路验证：`AST → IR → C` 与旧直译产出**规范化后相同**的 C。
+//! C 后端的**语义**验收：产物跑起来的输出必须与**解释器**逐字节一致。
 //!
-//! 0033 §4 的 P2 验收就是这条。覆盖面随 `ir_to_c` 的能力增长而扩大。
+//! 这条测试的历史值得记住：它原本比的是「两条 C 路径（旧直译 `cbackend` 与
+//! `ir_to_c`）的产物逐字节相同」。那个判据**只证明两条路径一致，不证明任意一条是对的**
+//! ——「捕获闭包在两条 C 路径上都报错」的时期，测试一直是绿的，而真相是两条都不支持，
+//! 只有解释器与 `ir_to_llvm` 支持。旧直译退役后连第二份 C 实现都没有了，所以基准换成
+//! 唯一可信的东西：**解释器**（ADR 0033 §4 的 P2 验收）。
+//!
+//! 判据现在与 `native_parity` 同源（都是「产物输出 == 解释器」），但**覆盖集不同**，
+//! 重复是有意的：
+//!
+//! | 测试 | 运行对拍的程序 |
+//! |---|---|
+//! | 本文件 | `examples/runnable` 全部 38 个 + 13 个内联用例 + 9 个跨语料程序 |
+//! | `native_parity` | 21 个内联程序（三路：解释器 / C / LLVM） |
+//!
+//! 两边都保留：`native_parity` 管 LLVM 与三路一致，本文件管 C 产物在**样例语料**上的语义。
+//! 合并会丢掉其中一边的覆盖面（见 `docs/l1-retirement-plan.md` §5）。
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-/// 当前 `ir_to_c` 支持的程序。加进这个列表 = 承诺两条路径产物一致。
+/// `examples/runnable` 下的全部程序：C 产物跑出来的 stdout 必须与解释器相同。
+///
+/// 退役前这份清单的定义是「两条 C 路径产物逐字节相同」，因此只能收旧路径也编得过的
+/// 程序——捕获闭包（`38-closure-capture`）被挤到单独的 `COVERED_MIR_ONLY`，用
+/// 「旧路径必须仍报错」当判据。旧直译退役后那个判据失去意义，两份清单已合并：
+/// 现在全部 38 个程序走同一个判据（产物运行结果 == 解释器）。
 const COVERED: &[&str] = &[
     "01-hello.henosis",
     "02-fib.henosis",
@@ -53,109 +75,155 @@ const COVERED: &[&str] = &[
     // break / continue / 分区循环：`runnable` 集长期缺这三类构造，
     // 于是「35/35」掩盖了它们在原生后端上的缺口。
     "37-loop-control.henosis",
+    // 捕获闭包：旧直译**明确拒绝**（`C 后端暂不支持捕获环境的 lambda`），
+    // 所以旧判据下它只能待在 `COVERED_MIR_ONLY` 里「断言旧路径报错 + 新路径生成」。
+    // 现在基准是解释器：C 产物必须把 `0 / 2` 这两个快照值印出来。
+    "38-closure-capture.henosis",
 ];
 
 fn runnable(name: &str) -> Option<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/runnable")
         .join(name);
-    std::fs::read_to_string(path).ok()
+    fs::read_to_string(path).ok()
 }
 
-/// 把浮点 / 临时符号 / 空白按 c-diff 的规则规范化（Rust 版，供单测用）。
-///
-/// 与 scripts/c-diff.ps1 保持同一套规则；两边都改动时要同步。
-fn normalize(text: &str) -> String {
-    // 1) 临时符号按出现顺序重编号
-    let mut mapped: Vec<(String, u32)> = Vec::new();
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < text.len() {
-        let rest = &text[index..];
-        let prefixes = ["hi_ctdone_", "hi_ctval_", "hi_t"];
-        let mut matched = None;
-        for prefix in prefixes {
-            if let Some(after) = rest.strip_prefix(prefix) {
-                let digits: String = after.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-                if !digits.is_empty() {
-                    matched = Some((prefix, digits));
-                    break;
-                }
-            }
-        }
-        if let Some((prefix, digits)) = matched {
-            let key = format!("{prefix}{digits}");
-            let next = if let Some((_, id)) = mapped.iter().find(|(k, _)| *k == key) {
-                *id
-            } else {
-                let id = mapped.len() as u32;
-                mapped.push((key.clone(), id));
-                id
-            };
-            out.push_str(&format!("{prefix}T{next}"));
-            index += key.len();
-            continue;
-        }
-        let ch = text[index..].chars().next().unwrap();
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-    // 2) 空白：去掉行尾、连续空行压成一行
-    let mut lines: Vec<String> = Vec::new();
-    let mut blank = 0;
-    for line in out.split('\n') {
-        let trimmed = line.trim_end();
-        if trimmed.is_empty() {
-            blank += 1;
-            if blank > 1 {
-                continue;
-            }
+fn compiler_name() -> String {
+    std::env::var("HENOSIS_CC").unwrap_or_else(|_| {
+        if cfg!(windows) {
+            "clang".to_string()
         } else {
-            blank = 0;
+            "cc".to_string()
         }
-        lines.push(trimmed.to_string());
-    }
-    lines.join("\n")
+    })
 }
 
+fn have_compiler() -> bool {
+    Command::new(compiler_name())
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn work_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join("henosis-ir-path-parity");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+/// 走真实 CLI 生成 C 产物并运行，返回 stdout。
+///
+/// 与 `native_parity` 同一个理由走 `CARGO_BIN_EXE_henosis` 而不是手搓 clang：手搓时只把
+/// `cbackend_runtime.c` 当第二个翻译单元参与链接，**不链 henosis-rt 静态库**，于是
+/// `18-fs` / `16-regex-json` / `17-time` 这些调 `rt_*` 的程序会「undefined reference」。
+/// 那样这条测试就覆盖不到标准库——而标准库正是三个后端重复实现最多的区域。
+///
+/// `HENOSIS_C_DIRECT` 显式清掉：旧直译已经退役，这个开关只可能从外部环境漏进来，
+/// 不能让它把测试悄悄指回一条「已经不存在的路径」还看起来是绿的。
+fn c_stdout(name: &str, src: &str) -> String {
+    let dir = work_dir();
+    let src_path = dir.join(format!("{name}.henosis"));
+    fs::write(&src_path, src).unwrap();
+    let exe = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let build = Command::new(env!("CARGO_BIN_EXE_henosis"))
+        .env_remove("HENOSIS_C_DIRECT")
+        .arg("build")
+        .arg(&src_path)
+        .arg(format!("--out={}", exe.display()))
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{name}: C 后端构建失败\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&exe).output().unwrap();
+    assert!(
+        run.status.success(),
+        "{name}: C 产物运行失败（退出码 {:?}）\n{}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    String::from_utf8_lossy(&run.stdout).into_owned()
+}
+
+/// 判据本体：解释器是基准，C 产物必须逐字节复述它。
+///
+/// `slug` 只用于临时文件名：用例名里有中文与空格，而 msys 的 clang 在非 ASCII
+/// 中间产物名上会「cannot find ...o」（实测对内联用例名直接失败），所以文件名一律 ASCII。
+fn assert_matches_the_interpreter(name: &str, slug: &str, src: &str) -> String {
+    let expected = henosis::eval::run(src).unwrap_or_else(|e| {
+        panic!(
+            "{name}: 解释器失败（基准本身跑不起来）{}: {}",
+            e.line, e.message
+        )
+    });
+    let actual = c_stdout(slug, src);
+    assert_eq!(
+        actual, expected,
+        "{name}: C 产物输出与解释器不一致（解释器是唯一基准）"
+    );
+    expected
+}
+
+/// `examples/runnable` 的全部程序：C 路径跑出来的输出必须与解释器一致。
 #[test]
-fn ir_path_matches_direct_path_on_covered_programs() {
+fn ir_path_matches_the_interpreter_on_covered_programs() {
+    if !have_compiler() {
+        eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
+        return;
+    }
     let mut compared = 0;
     for name in COVERED {
         let Some(src) = runnable(name) else {
             panic!("{name} 不存在");
         };
-        let old = henosis::cbackend::compile(&src).unwrap_or_else(|e| panic!("{name}: 旧路径失败 {e}"));
-        let mir = henosis::lower::lower_source(&src)
-            .unwrap_or_else(|e| panic!("{name}: 下降到 MIR 失败 {e}"));
-        let new = henosis::ir_to_c::compile(&mir)
-            .unwrap_or_else(|e| panic!("{name}: ir_to_c 失败 {e}"));
-        assert_eq!(
-            normalize(&new),
-            normalize(&old),
-            "{name}: 两条路径的 C 产物（规范化后）应当相同"
-        );
+        let stem = name.trim_end_matches(".henosis");
+        assert_matches_the_interpreter(stem, stem, &src);
         compared += 1;
     }
-    assert!(compared >= 1, "至少要比较一个程序");
+    assert!(
+        compared >= 38,
+        "只对拍了 {compared} 个程序 —— COVERED 覆盖面退化"
+    );
 }
 
-/// `ir_to_c` 目前只吃最小子集；对不支持的构造必须**明确报错**，不能静默产出残缺代码。
+/// 不支持的构造必须**明确报错**，不能静默产出编译不过或语义错误的 C。
+///
+/// 旧版这条测试形同虚设：`Ok(_) => {}` 与 `Err => 文案非空` 两条分支都放行，等于
+/// 「既不要求成功，也不要求报错」。判据改成单向的：**必须**返回 Err，且文案说清是
+/// 「不支持」。
+///
+/// 用例选「嵌套列表」而不是随便挑一个：解释器**能**运行它（`[[1], [2]]` 印得出来），
+/// 所以这是 C 后端的能力缺口，不是输入非法——正是「明确报错而不是硬编」该管的情形。
+/// 哪天 `ir_to_c` 支持了 `List<List<T>>`，这条测试会红，那时应当把它改成
+/// 「生成 + 与解释器对拍」而不是删掉。
 #[test]
 fn unsupported_construct_is_rejected_loudly() {
-    let src = "let xs = [1, 2]\nprint(xs)";
+    let src = "let xs = [[1], [2]]\nprint(xs)\n";
+    let expected = henosis::eval::run(src).expect("解释器应当能跑嵌套列表（缺口在 C 侧）");
+    assert_eq!(expected, "[[1], [2]]\n", "解释器对嵌套列表的输出变了");
     let mir = henosis::lower::lower_source(src).expect("下降应当成功");
     match henosis::ir_to_c::compile(&mir) {
-        Ok(_) => {}
-        Err(error) => assert!(!error.is_empty(), "报错文案不能为空"),
+        Ok(c) => panic!("嵌套列表在 C 路径上还没有表示，却生成了产物：\n{c}"),
+        Err(error) => assert!(
+            error.contains("尚未支持") || error.contains("不支持"),
+            "报错没有说清是「不支持」：{error}"
+        ),
     }
 }
 
-/// 内联源码的并行对比：不必往 examples 里加文件，也能钉住新支持的构造。
+/// 内联源码的并行对拍：不必往 examples 里加文件，也能钉住新支持的构造。
 ///
 /// COVERED 只能验证「已经在 examples 里的程序」；新支持的构造可能暂时没有对应程序。
+/// 每个用例都是「C 产物输出 == 解释器」，注释里记的是它当年钉住的缺陷，不要删。
 #[test]
-fn inline_cases_match_direct_path() {
+fn inline_cases_match_the_interpreter() {
+    if !have_compiler() {
+        eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
+        return;
+    }
     let cases: Vec<(&str, &str)> = vec![
         (
             "for 单绑定 + 列表字面量",
@@ -226,42 +294,83 @@ fn inline_cases_match_direct_path() {
             "函数体内闭包绑定",
             "fn g() -> Integer {\n    let f = (x: Integer) => x + 1\n    f(1)\n}\n\nprint(g())\n",
         ),
+        // 递归 + 表达式位置 if 作为函数体的尾表达式：`ir_to_c` 曾把 else 分支整段丢掉，
+        // 生成 `if (n < 2) { return n; } return 0;`，于是 `fib(22)` 静默印 0。
+        // 注意：`bench/light/01-fib`（递归 + if-else 尾表达式）与
+        // `scenarios/algorithms/02-primes`（索引 `then` 副作用）**不能**放进这里——
+        // 它们在 C 路径上仍是缺口，由 `KNOWN_RUNTIME_GAPS` 与全语料测试守着。
     ];
-    for (name, src) in cases {
-        let old = henosis::cbackend::compile(src).unwrap_or_else(|e| panic!("{name}: 旧路径失败 {e}"));
-        let mir = henosis::lower::lower_source(src)
-            .unwrap_or_else(|e| panic!("{name}: 下降到 MIR 失败 {e}"));
-        let new = henosis::ir_to_c::compile(&mir)
-            .unwrap_or_else(|e| panic!("{name}: ir_to_c 失败 {e}"));
-        assert_eq!(
-            normalize(&new),
-            normalize(&old),
-            "{name}: 两条路径的 C 产物（规范化后）应当相同"
-        );
+    for (index, (name, src)) in cases.iter().enumerate() {
+        assert_matches_the_interpreter(name, &format!("inline-{index:02}"), src);
     }
 }
-/// 「旧路径能编译的示例，新路径也必须能生成」的守护。
-///
-/// 之前的 `COVERED` 只覆盖 `examples/runnable` 的 30 个，那时说的是「30/30」；
-/// 而整个 `examples/` 有 65 个文件。这条测试把判据换成**相对旧路径**：
-/// 旧路径编不过的不追究（缺 stdlib / 缺语言特性，不是抽 IR 的账），
-/// 旧路径能编过的，新路径必须也能生成。
-///
-/// `KNOWN_LOWER_ERRORS` 是**故意报错的示例**（源码注释里写明「未声明则报错」），
-/// 新路径在下降阶段就报错比旧路径在 C 编译期报错更早，不算缺口。
-const KNOWN_LOWER_ERRORS: &[&str] = &["basic/14-naming.henosis"];
 
-#[test]
-fn every_compilable_example_lowers_and_generates() {
-    use std::path::PathBuf;
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    let mut checked = 0usize;
-    let mut skipped_old = 0usize;
-    let mut failures: Vec<String> = Vec::new();
-    let mut stack = vec![root.clone()];
+/// 全语料（`examples/` 下全部 `.henosis`）的**生成守卫 + 跨语料运行验证**。
+///
+/// 旧版这条测试的判据是「旧直译能编过、新路径也必须能生成」——用旧路径当筛子。
+/// 旧路径退役后筛子没了，于是判据换成三份**显式的缺口账本**：
+///
+/// | 账本 | 含义 |
+/// |---|---|
+/// | `KNOWN_LOWER_GAPS` | 下降阶段就不行（不是 C 后端的账；旧直译同样编不过） |
+/// | `KNOWN_GENERATION_GAPS` | 下降成功、C 生成失败的已知缺口 |
+/// | `KNOWN_RUNTIME_GAPS` | 下降 + 生成都成功，但产物构建失败或输出与解释器不一致 |
+///
+/// 三份账本都是**严格集合**：账本外的失败算回归，账本里已经不再失败的算「该销账了」。
+/// 这样缺口不会烂在测试里变成噪音，也不会被悄悄当成常态。
+///
+/// 运行验证只对「解释器能跑出确定输出」的程序做（同一个程序跑两遍、必须逐字节相同），
+/// 这正是旧版缺的那一环：`basic/16-testing` 之类的程序以前只验过「生成得出来」，
+/// 从没验过「跑得对」。
+const KNOWN_LOWER_GAPS: &[&str] = &[
+    "basic/06-functions.henosis",
+    "basic/08-chain-and-pipeline.henosis",
+    "basic/09-error-handling.henosis",
+    "basic/10-inheritance.henosis",
+    "basic/11-composition-and-extension.henosis",
+    "basic/12-data-and-processing.henosis",
+    "basic/13-numerics-and-decorators.henosis",
+    "basic/14-naming.henosis",
+    "basic/15-modules.henosis",
+    "demos/01-prettier-loop.henosis",
+    "scenarios/01-web-api.henosis",
+    "scenarios/02-cli-tool.henosis",
+    "scenarios/03-little-game.henosis",
+];
+
+const KNOWN_GENERATION_GAPS: &[&str] = &[
+    // `.get()` 的返回类型判不出来（决定比较 / 拼接是否按文本处理）
+    "basic/03-bindings.henosis",
+    // `const char*` 上还没有 `count`
+    "basic/04-strings.henosis",
+    // 插值里判不出值的类型（槽类型 hi_ilist）
+    "basic/05-collections.henosis",
+    // `hi_cell *` 上还没有 `get`
+    "basic/07-closures.henosis",
+    // 跨模块调用：未知函数 add（模块解析不在 C 生成侧）
+    "modules/main.henosis",
+    // 空 Map 字面量的值类型无从确定
+    "network/19-net.henosis",
+];
+
+const KNOWN_RUNTIME_GAPS: &[&str] = &[
+    // 递归 + 表达式位置 if 的尾表达式：else 分支被整段丢掉，产物印 0（解释器 17711）。
+    // 同一个缺陷已在内联用例「递归 + if-else 尾表达式」上钉住形状。
+    "bench/light/01-fib.henosis",
+    // main 里一长串 `x when cond` + 数组赋值：产物能构建、退出码 0，但**什么都不印**
+    // （解释器印「1 和 4 连通」）。跑不对比编不过更危险，所以单列。
+    "scenarios/algorithms/01-unite.henosis",
+    // `primes[count then count += 1] = i`：then 的结果槽生成成 `hi_result` 又当 `hi_int`，
+    // clang 报 incompatible type。内联用例「索引里带 then 的副作用」覆盖了最小形状。
+    "scenarios/algorithms/02-primes.henosis",
+];
+
+fn walk_examples() -> Vec<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let mut stack = vec![root];
     let mut files = Vec::new();
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -274,8 +383,26 @@ fn every_compilable_example_lowers_and_generates() {
         }
     }
     files.sort();
-    for path in files {
-        let Ok(src) = std::fs::read_to_string(&path) else {
+    files
+}
+
+#[test]
+fn every_lowerable_example_generates_and_the_deterministic_ones_run() {
+    if !have_compiler() {
+        eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let mut generated = 0usize;
+    let mut ran_here = 0usize;
+    let mut skipped_nondeterministic: Vec<String> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    let mut observed_lower: Vec<String> = Vec::new();
+    let mut observed_generation: Vec<String> = Vec::new();
+    let mut observed_runtime: Vec<String> = Vec::new();
+
+    for path in walk_examples() {
+        let Ok(src) = fs::read_to_string(&path) else {
             continue;
         };
         let relative = path
@@ -283,45 +410,139 @@ fn every_compilable_example_lowers_and_generates() {
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
-        // 旧路径编不过：不追究（缺 stdlib / 缺语言特性）。
-        if henosis::cbackend::compile(&src).is_err() {
-            skipped_old += 1;
+        let mir = match henosis::lower::lower_source(&src) {
+            Err(error) => {
+                observed_lower.push(relative.clone());
+                if !KNOWN_LOWER_GAPS.contains(&relative.as_str()) {
+                    failures.push(format!("{relative}: 下降到 MIR 失败 {error}"));
+                }
+                continue;
+            }
+            Ok(mir) => mir,
+        };
+        if let Err(error) = henosis::ir_to_c::compile(&mir) {
+            observed_generation.push(relative.clone());
+            if !KNOWN_GENERATION_GAPS.contains(&relative.as_str()) {
+                failures.push(format!("{relative}: 生成 C 失败 {error}"));
+            }
             continue;
         }
-        if KNOWN_LOWER_ERRORS.contains(&relative.as_str()) {
+        generated += 1;
+
+        // `examples/runnable` 的 38 个由上面那条测试逐个对拍，这里不重复跑（省一轮 clang）。
+        if relative.starts_with("runnable/") {
             continue;
         }
-        match henosis::lower::lower_source(&src) {
-            Err(error) => failures.push(format!("{relative}: 下降到 MIR 失败 {error}")),
-            Ok(mir) => {
-                if let Err(error) = henosis::ir_to_c::compile(&mir) {
-                    failures.push(format!("{relative}: 生成 C 失败 {error}"));
+        // 解释器跑不出「确定」输出（阶跃上限 / 不确定）就无法逐字节对拍，跳过。
+        let (Ok(first), Ok(second)) = (henosis::eval::run(&src), henosis::eval::run(&src)) else {
+            skipped_nondeterministic.push(relative.clone());
+            continue;
+        };
+        if first != second {
+            skipped_nondeterministic.push(relative.clone());
+            continue;
+        }
+        let stem = relative.replace(['/', '.'], "_");
+        let verdict = Command::new(env!("CARGO_BIN_EXE_henosis"))
+            .env_remove("HENOSIS_C_DIRECT")
+            .arg("build")
+            .arg(&path)
+            .arg(format!(
+                "--out={}",
+                work_dir()
+                    .join(format!("{stem}{}", std::env::consts::EXE_SUFFIX))
+                    .display()
+            ))
+            .output()
+            .map_err(|e| format!("无法启动构建：{e}"))
+            .and_then(|build| {
+                if !build.status.success() {
+                    return Err(format!("构建失败（退出码 {:?}）", build.status.code()));
+                }
+                let exe = work_dir().join(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
+                let run = Command::new(&exe)
+                    .output()
+                    .map_err(|e| format!("无法运行产物：{e}"))?;
+                let actual = String::from_utf8_lossy(&run.stdout).into_owned();
+                if actual == first {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "输出不一致\n--- 解释器 ---\n{first}--- C 产物 ---\n{actual}"
+                    ))
+                }
+            });
+        match verdict {
+            Ok(()) => {
+                ran_here += 1;
+                if KNOWN_RUNTIME_GAPS.contains(&relative.as_str()) {
+                    failures.push(format!(
+                        "{relative}: 与解释器已经一致，请把它从 KNOWN_RUNTIME_GAPS 移除"
+                    ));
+                }
+            }
+            Err(reason) => {
+                observed_runtime.push(relative.clone());
+                if !KNOWN_RUNTIME_GAPS.contains(&relative.as_str()) {
+                    failures.push(format!("{relative}: {reason}"));
                 }
             }
         }
-        checked += 1;
     }
+
+    // 缺口账本必须与实测严格相等：没有「僵尸条目」，也没有账本外的新缺口。
+    let check_ledger =
+        |name: &str, known: &[&str], observed: &[String], failures: &mut Vec<String>| {
+            let mut wanted: Vec<String> = known.iter().map(|s| s.to_string()).collect();
+            let mut seen = observed.to_vec();
+            wanted.sort();
+            seen.sort();
+            if wanted != seen {
+                failures.push(format!(
+                    "{name} 与实测不符：\n  账本里多出（已修复？）: {wanted:?}\n  实测: {seen:?}"
+                ));
+            }
+        };
+    check_ledger(
+        "KNOWN_LOWER_GAPS",
+        KNOWN_LOWER_GAPS,
+        &observed_lower,
+        &mut failures,
+    );
+    check_ledger(
+        "KNOWN_GENERATION_GAPS",
+        KNOWN_GENERATION_GAPS,
+        &observed_generation,
+        &mut failures,
+    );
+    check_ledger(
+        "KNOWN_RUNTIME_GAPS",
+        KNOWN_RUNTIME_GAPS,
+        &observed_runtime,
+        &mut failures,
+    );
+
     assert!(
         failures.is_empty(),
-        "{} 个可编译示例里 {} 个新路径失败:\n{}",
-        checked,
+        "{} 条问题：\n{}",
         failures.len(),
         failures.join("\n")
     );
-    // 别退化成「什么都不检查」：旧路径能过、且不在例外清单里的至少要有
-    // `examples/runnable` 那 30 个。
+    // 覆盖面地板：生成成功的程序数量不能掉，跨语料运行验证的数量也不能掉。
     assert!(
-        checked >= 30,
-        "只检查了 {checked} 个示例（跳过了 {skipped_old} 个旧路径编不过的）——\
-         COVERED 判据可能失效了"
+        generated >= 54,
+        "只有 {generated} 个语料生成成功（此前是 54）——账本可能掩盖了回归"
+    );
+    assert!(
+        ran_here >= 9,
+        "只在 {ran_here} 个跨语料程序上做了运行验证（此前是 9）；         跳过的不可对拍程序：{skipped_nondeterministic:?}"
     );
 }
 
 /// 文本 `+` 的生成形态：**字符串拼接**，不是指针加法。
 ///
-/// 这一条**不能**做两路径的逐字节比对：旧直译（`cbackend`）对文本 `+` 直接报
-/// 「C 后端暂不支持字符串拼接」，没有可比的产物。但它必须被钉住——曾经新路径
-/// 生成 `return (a + b);`，C 编译器报 `invalid operands to binary expression`
+/// 这一条不看运行结果（运行结果由内联用例覆盖），而是钉住**产物形状**：
+/// 曾经新路径生成 `return (a + b);`，C 编译器报 `invalid operands to binary expression`
 /// （两个 `const char *` 相加），而解释器算出来是拼接。
 #[test]
 fn text_concat_is_generated_as_format_pool_concat() {
@@ -365,7 +586,7 @@ fn printing_text_concat_selects_the_string_printer() {
     );
 }
 
-/// 文本与非文本相加必须**明确报错**，不能猜（旧路径同样拒绝；LLVM 路径报类型转换）。
+/// 文本与非文本相加必须**明确报错**，不能猜（LLVM 路径报类型转换）。
 #[test]
 fn mixed_text_and_number_addition_is_rejected_loudly() {
     let src = "fn f(a: String) -> String => a + 1\n\nprint(f(\"x\"))\n";
@@ -379,12 +600,7 @@ fn mixed_text_and_number_addition_is_rejected_loudly() {
 
 /// 嵌套块里的闭包绑定**不能被发成普通变量**（审计 §4 P0-3 的原程序）。
 ///
-/// 这一条不能做两路径的逐字节比对：入口 / void 语义里的 `if`，旧路径会把分支体
-/// 的 Block 整体再包一层 `{ }`，而 MIR 的 `then_block` 不区分「显式花括号」与
-/// 「后置 `when` 的单条语句」（见 `ir_to_c` 的 `Stmt::If` 分支注释），
-/// 这层漂移属于已知缺口、不在本次三条 P0 范围内。
-///
-/// 但缺陷本身必须钉住：`Stmt::Decl` 曾经漏了「初值是闭包就不发 C 变量」，
+/// 这一条不看运行结果而看产物形状：`Stmt::Decl` 曾经漏了「初值是闭包就不发 C 变量」，
 /// 生成 `hi_int f = hi_lam_0;`，C 侧报
 /// 「incompatible pointer to integer conversion initializing 'hi_int' with an
 /// expression of type 'hi_int (hi_int)'」。
@@ -402,65 +618,26 @@ fn closure_bound_in_nested_block_is_not_emitted_as_a_variable() {
         "闭包调用应当直接落成 hi_lam_N(...)，实际产物：\n{generated}"
     );
 }
-/// 旧直译（\`cbackend\`）**编不过**、但新路径已经支持的用例。
-///
-/// \`COVERED\` 的判据是「两条路径的 C 产物逐字节相同」，所以它只能收旧路径也编得过的
-/// 程序。捕获闭包恰好是旧路径**明确拒绝**的构造
-/// （\`C 后端暂不支持捕获环境的 lambda（引用了 x；…）\`），因此单列一份：
-///
-/// | 列表 | 判据 |
-/// |---|---|
-/// | \`COVERED\` | 旧路径能编 → 产物逐字节相同 |
-/// | \`COVERED_MIR_ONLY\` | 旧路径必须**明确报错**（缺口有记录）→ 新路径必须生成 |
-///
-/// 运行期一致性不在这里判，由 \`examples/runnable/38-closure-capture.out\` 与
-/// \`scripts/three-way.ps1\`（解释器 / 新 C / 新 LLVM 三路逐字节）守。
-const COVERED_MIR_ONLY: &[&str] = &["38-closure-capture.henosis"];
-
-#[test]
-fn mir_only_programs_are_rejected_by_the_direct_path_but_generate_here() {
-    let mut checked = 0;
-    for name in COVERED_MIR_ONLY {
-        let Some(src) = runnable(name) else {
-            panic!("{name} 不存在");
-        };
-        // 旧路径必须仍然明确报错；哪天它能编了，这个用例就该搬回 COVERED
-        // 去做逐字节比对（而不是留在这里被当成常态）。
-        let old = henosis::cbackend::compile(&src);
-        assert!(
-            old.is_err(),
-            "{name}: 旧直译已经能编过，应当搬进 COVERED 做逐字节比对"
-        );
-        let mir = henosis::lower::lower_source(&src)
-            .unwrap_or_else(|e| panic!("{name}: 下降到 MIR 失败 {e}"));
-        let new = henosis::ir_to_c::compile(&mir)
-            .unwrap_or_else(|e| panic!("{name}: ir_to_c 失败 {e}"));
-        // 形状守卫：闭包值不再是「一个函数名」，而是 { fn, env } 二元值。
-        assert!(
-            new.contains("    void *fn;\n    void *env;\n} hi_closure;"),
-            "{name}: 产物里没有 hi_closure 表示"
-        );
-        assert!(
-            new.contains("malloc(sizeof(hi_env_"),
-            "{name}: 环境没有在构造点堆分配"
-        );
-        checked += 1;
-    }
-    assert!(checked >= 1, "至少要检查一个 MIR-only 程序");
-}
 
 /// 循环里创建闭包：**每个闭包一份当轮快照**（0035 D4）。
 ///
 /// 这一条不能只靠「输出对」来守：把环境实现成「指向外层 slot 的指针」时，
-/// 循环里所有闭包都读到终值（\`0 / 2\` 会变成 \`2 / 2\`），而 p1 / p5 / p11 / p15
+/// 循环里所有闭包都读到终值（`0 / 2` 会变成 `2 / 2`），而 p1 / p5 / p11 / p15
 /// 这类**非循环**用例全部照常通过——不对称覆盖能让这种实现活很久。
 ///
 /// 所以这里直接查产物形状：构造点必须是**逐字段复制值**，不能出现取地址。
+/// 闭包值必须落成 `{ fn, env }` 二元值、环境在构造点堆分配——这两条断言是从
+/// 已删除的 `mir_only_programs_are_rejected_by_the_direct_path_but_generate_here`
+/// 迁移过来的（那条测试的「旧路径必须报错」判据随旧直译一起退役）。
 #[test]
 fn closures_created_in_a_loop_snapshot_each_iteration() {
     let src = "var f0 = () => -1\nvar f2 = () => -1\nfor i in 0..3 {\n    if i == 0 {\n        f0 = () => i\n    }\n    if i == 2 {\n        f2 = () => i\n    }\n}\nprint(f0())\nprint(f2())\n";
     let mir = henosis::lower::lower_source(src).expect("下降应当成功");
     let generated = henosis::ir_to_c::compile(&mir).expect("循环里创建闭包必须能生成");
+    assert!(
+        generated.contains("    void *fn;\n    void *env;\n} hi_closure;"),
+        "产物里没有 hi_closure 表示：\n{generated}"
+    );
     assert!(
         generated.contains("malloc(sizeof(hi_env_"),
         "环境必须在构造点堆分配：\n{generated}"
@@ -479,7 +656,7 @@ fn closures_created_in_a_loop_snapshot_each_iteration() {
 
 /// 闭包写回外层绑定必须**报错**（0035 D3），不能静默写一份局部副本。
 ///
-/// 解释器的文案是 \`闭包不能修改外层绑定 n；要共享状态请用 Cell\`。
+/// 解释器的文案是 `闭包不能修改外层绑定 n；要共享状态请用 Cell`。
 /// 生成期这里是**合法**的 C（错误在运行到那条语句时才发生），所以判据是
 /// 「产物里带着这句运行时错误」，而不是「生成失败」。
 #[test]
