@@ -457,12 +457,18 @@ impl Generator {
     /// 生成侧同样跳过（见 `Stmt::Assign` 里 `Value::Closure` 的提前返回），
     /// 所以它们也不能被提升成 `static` 全局。
     ///
-    /// 只扫各函数体的**顶层语句**，与 `lower::fill_slot_types` 的口径一致
-    /// （闭包绑定就出现在这一层）。
+    /// **必须递归**（与 `ir_to_llvm::scan_block_for_closures` 同形）：闭包绑定可以
+    /// 出现在 `if` / `while` / `for` / `switch` 分支 / `partition` / 嵌套块里。
+    ///
+    /// 以前这里只遍历 `function.body.stmts` 并写 `_ => {}`，等于「除函数体顶层之外
+    /// 一律不看」——嵌套块里的闭包绑定不会被登记，于是那个槽被当作普通全局提升成
+    /// `static hi_int f;`，而它的初值其实是函数名。
+    ///
+    /// 剩下的变体这里**逐个列出**而不是 `_ => {}`：将来新增 `Stmt` 变体时，
+    /// 编译器会逼着人回答「它的子块要不要扫」。
     fn closure_bound_slots(mir: &Mir) -> std::collections::HashSet<u32> {
-        let mut slots = std::collections::HashSet::new();
-        for function in &mir.functions {
-            for stmt in &function.body.stmts {
+        fn scan_block(block: &Block, slots: &mut std::collections::HashSet<u32>) {
+            for stmt in &block.stmts {
                 match stmt {
                     Stmt::Decl {
                         slot,
@@ -479,9 +485,43 @@ impl Generator {
                     } => {
                         slots.insert(slot.0);
                     }
-                    _ => {}
+                    Stmt::If {
+                        then_block,
+                        else_block,
+                        ..
+                    } => {
+                        scan_block(then_block, slots);
+                        if let Some(else_block) = else_block {
+                            scan_block(else_block, slots);
+                        }
+                    }
+                    Stmt::While { body, .. } | Stmt::Block(body) => scan_block(body, slots),
+                    Stmt::For { body, .. } | Stmt::Partition { body, .. } => {
+                        scan_block(body, slots)
+                    }
+                    Stmt::Switch { arms, .. } => {
+                        for arm in arms {
+                            if let crate::ir::MatchBody::Block(body) = &arm.body {
+                                scan_block(body, slots);
+                            }
+                        }
+                    }
+                    // 这几个变体不带子块，也不可能含「声明一个槽」：
+                    // Decl（其余初值）/ Assign（其余形态）/ Expr / Return /
+                    // PropagateIfErr / Break / Continue。
+                    Stmt::Decl { .. }
+                    | Stmt::Assign { .. }
+                    | Stmt::Expr(_)
+                    | Stmt::Return { .. }
+                    | Stmt::PropagateIfErr { .. }
+                    | Stmt::Break { .. }
+                    | Stmt::Continue { .. } => {}
                 }
             }
+        }
+        let mut slots = std::collections::HashSet::new();
+        for function in &mir.functions {
+            scan_block(&function.body, &mut slots);
         }
         slots
     }
@@ -874,6 +914,15 @@ impl Generator {
                 if let Some(init) = init {
                     self.note_value_kind(*slot, init);
                 }
+                // 初值是闭包的声明**不生成 C 变量**：闭包在 C 里就是一个函数名
+                // （`hi_lam_N`），槽本身没有对应变量。`Stmt::Assign` 早就这样提前返回，
+                // 但 `Stmt::Decl` 漏了——于是函数体 / 嵌套块里的
+                // `let f = (x) => x + 1` 生成 `hi_int f = hi_lam_0;`，
+                // C 侧报「initializing 'hi_int' with an expression of type 'hi_int (hi_int)'」。
+                // 两条路径必须同一口径，否则顶层 `let f = ...` 能过、块里就炸。
+                if matches!(init, Some(Value::Closure { .. })) {
+                    return Ok(());
+                }
                 // 类型：`?` 的载荷是 hi_result.value 字段，类型要根据外层函数返回类型推断；
                 // 目前先按 hi_int 落地（整型 Result 覆盖 11-result；其它类型下一批）。
                 let ctype = self
@@ -1198,7 +1247,7 @@ impl Generator {
                 // 被匹配值先落到一个临时量（多个分支要复用它）。
                 self.temp_seq += 1;
                 let binder = format!("hi_t{}", self.temp_seq);
-                let subject_type = self.value_ctype(scrutinee);
+                let subject_type = self.value_ctype(scrutinee)?;
                 self.line(format!("{subject_type} {binder} = {subject};"));
                 for (index, arm) in arms.iter().enumerate() {
                     let cond = self.match_condition(&binder, &subject_type, &arm.pattern)?;
@@ -1269,6 +1318,13 @@ impl Generator {
                 let cond = self.emit_value(cond)?;
                 self.line(format!("if ({cond}) {{"));
                 self.indent += 1;
+                // **不额外包一层 `{ }`**：MIR 的 `then_block` 不区分「显式花括号」与
+                // 「后置 `when` 的单条语句」（两者都是 Block），而旧路径只在分支体是
+                // Block 节点时才包一层。统一包会与 `print(x) when cond` 的产物漂一格
+                // （23-fill 实测）；统一不包则与显式花括号的产物漂一格。
+                //
+                // 这层漂移只在「入口 / void 语义」的 if 上可见，属于**已知缺口**，
+                // 不在本次三条 P0 范围内（要修必须在 MIR 里保留这条区别，即改 lower）。
                 self.emit_block(then_block, mir)?;
                 self.indent -= 1;
                 if let Some(else_block) = else_block {
@@ -1328,22 +1384,58 @@ impl Generator {
                 };
                 // 字符串的 == / != 要落成 strcmp（C 里指针比较是错的）。旧路径同形。
                 // 注意：要在 shadow 成 C 代码串之前判断类型。
+                //
+                // `value_is_text` 现在**按类型**判断、说不清就报错：以前它对
+                // `Callee::Function` 之类的形态返回 `false`，于是
+                // `cat("a","b") == cat("a","b")` 退化成指针比较，静默印 `false`。
                 let text_compare = matches!(op, BinOp::Eq | BinOp::Ne)
-                    && self.value_is_text(left)
-                    && self.value_is_text(right);
-                // `??` 的临时量类型要在 left 被 shadow 成 C 代码串之前取。
-                let coalesce_opt_ty = if *op == BinOp::Coalesce {
-                    Some(self.option_ctype(left))
+                    && self.value_is_text(left)?
+                    && self.value_is_text(right)?;
+                // 文本 `+` 是字符串拼接（C 里对两个 `const char*` 做加法是编译错误）。
+                // 两个操作数都必须是文本；混排（文本 + 整数）没有定义，直接报错而不是猜。
+                let text_concat = if *op == BinOp::Add {
+                    self.value_is_text(left)? || self.value_is_text(right)?
                 } else {
-                    None
+                    false
                 };
                 // `??` 分支还要看左值的 IR 结构，所以在 shadow 之前留一份引用。
                 let left_ir: &Value = left;
+                let right_ir: &Value = right;
+                // `m.get(k) ?? d` 是独立形态（下面有专门分支），不能走「非可选就取左」。
+                let map_get = match left_ir {
+                    Value::Call {
+                        callee: Callee::Method(method),
+                        recv: Some(receiver),
+                        ..
+                    } => method == "get" && self.value_ctype(receiver)?.as_str() == "hi_map",
+                    _ => false,
+                };
+                // `??` 左侧不是可选值：退化成「非空值直接取左」，**右值不求值**
+                // （与 `cbackend`「其余情况：非空值直接取左」同一结论、同一产物）。
+                if *op == BinOp::Coalesce && !map_get && self.option_ctype(left_ir).is_none() {
+                    return self.emit_value(left_ir);
+                }
                 let left = self.emit_value(left)?;
                 let right = self.emit_value(right)?;
                 if text_compare {
                     let compare = if *op == BinOp::Eq { "== 0" } else { "!= 0" };
                     return Ok(format!("(strcmp({left}, {right}) {compare})"));
+                }
+                // 字符串拼接：两个操作数都追加到同一块 fmt 池（与插值的生成形态同源，
+                // 所以不需要新的运行时函数）。旧直路径对此明确报错，不会生成指针加法。
+                if text_concat {
+                    if !(self.value_is_text(left_ir)? && self.value_is_text(right_ir)?) {
+                        return Err(
+                            "ir_to_c 不支持文本与非文本相加（文本拼接要求两侧都是 Text；\
+                             混排请用插值 \"{x}\"）"
+                                .to_string(),
+                        );
+                    }
+                    self.temp_seq += 1;
+                    let slot = format!("hi_t{}", self.temp_seq);
+                    return Ok(format!(
+                        "({{ char *{slot} = hi_fmt_begin(); hi_fmt_str({slot}, {left}); hi_fmt_str({slot}, {right}); {slot}; }})"
+                    ));
                 }
                 // `m.get(k) ?? d`：旧路径把 get 的查找与 `??` 合成一条语句表达式，
                 // 不包 hi_opt_int。这是 Map.get 的特例（其余 Option 走下面的通用形态）。
@@ -1354,7 +1446,7 @@ impl Generator {
                     ..
                 } = left_ir
                 {
-                    if method == "get" && self.value_ctype(receiver) == "hi_map" {
+                    if method == "get" && self.value_ctype(receiver)?.as_str() == "hi_map" {
                         let receiver_code = self.emit_value(receiver)?;
                         let key = match args.first() {
                             Some(arg) => self.emit_value(&arg.value)?,
@@ -1372,12 +1464,23 @@ impl Generator {
                     }
                 }
                 // `a ?? b`：Option 的合并，旧路径用具名临时量的语句表达式。
-                if let Some(opt_ty) = coalesce_opt_ty {
+                // 到这里左值一定是可选值——非可选的已在求值前直接取左。
+                if *op == BinOp::Coalesce {
+                    let opt_ty = self.option_ctype(left_ir).ok_or_else(|| {
+                        format!("ir_to_c 无法判断 `??` 左侧可选值的 C 类型：{left_ir:?}")
+                    })?;
                     self.temp_seq += 1;
                     let temp = format!("hi_t{}", self.temp_seq);
+                    // 回退值的类型跟着载荷走（与 `cbackend` 的 `??` 分支同一张表）。
+                    let fallback_cast = match opt_ty.as_str() {
+                        "hi_opt_str" => "const char*",
+                        _ if matches!(self.value_ctype_opt(right_ir), Some(ty) if ty == "hi_float") => {
+                            "hi_float"
+                        }
+                        _ => "hi_int",
+                    };
                     return Ok(format!(
-                        "({{ {opt_ty} {temp} = {left}; {temp}.has ? {temp}.value : ({})({right}); }})",
-                        if opt_ty == "hi_opt_str" { "const char*" } else { "hi_int" }
+                        "({{ {opt_ty} {temp} = {left}; {temp}.has ? {temp}.value : ({fallback_cast})({right}); }})"
                     ));
                 }
                 // 幂运算走 libm：`2 ** 10` → `((hi_int)pow((double)2, (double)10))`（旧路径同形）。
@@ -1630,7 +1733,7 @@ impl Generator {
                     }
                 }
             }
-            let receiver_ty = self.value_ctype(receiver);
+            let receiver_ty = self.value_ctype(receiver)?;
             // 只有**要用接收者字段**（`.len` / `.items`）的方法才需要先落临时量：
             // 否则 `f(...).len` 会在这条表达式里重复求值，产物也与旧路径不同形。
             // `split` 之类直接用接收者本身的，不需要。
@@ -2014,7 +2117,7 @@ impl Generator {
         // **不能拿不到 V 就退化成 nullptr**——那会让运行时按 "null" 落地，
         // 看起来像「函数返回值丢了载荷」。拿不到就不传（旧路径同形），
         // 但 V 在 MIR 里是可得的（Ty::Map 的第二个分量），正常程序不会走到那一支。
-        if self.value_ctype(&arg.value) == "hi_map" {
+        if self.value_ctype_opt(&arg.value).as_deref() == Some("hi_map") {
             let value_ty = self.map_value_of(&arg.value);
             let printer = match value_ty {
                 Some(ty) => self.val_printer(&ty)?,
@@ -2056,7 +2159,7 @@ impl Generator {
                 recv: Some(inner),
                 ..
             } => {
-                let inner_ty = self.value_ctype(inner);
+                let inner_ty = self.value_ctype(inner)?;
                 // 类方法优先：按 class_methods 查返回类型。
                 if let Some((_, method)) = self.class_methods.iter().enumerate().find(|(_, m)| {
                     let expected = if m.is_class {
@@ -2121,7 +2224,7 @@ impl Generator {
                     Value::Binary { op, .. } if Self::op_yields_bool(*op) => "hi_print_bool",
                     Value::Binary { .. } => "hi_print_int",
                     other => {
-                        let ty = self.value_ctype(other);
+                        let ty = self.value_ctype(other)?;
                         match ty.as_str() {
                             "const char*" => "hi_print_str",
                             "hi_float" => "hi_print_float",
@@ -2152,18 +2255,18 @@ impl Generator {
                 // Option / 其它：`??` 会把它变成标量，直接打印的情况按 hi_int 处理。
                 _ => "hi_print_int",
             },
-            // `??` 的结果是右侧类型：右侧是文本就打印字符串。
+            // `??` 的结果类型 = 左侧可选值的载荷类型（左值非可选时就是左值本身）。
+            // 以前这里只看**右值是不是文本**，于是 `f() ?? 0`（f 返回 `Text?`）
+            // 会被当成整数打印 —— 与 `value_ctype_opt` 的 `??` 分支对齐。
             Value::Binary {
                 op: BinOp::Coalesce,
-                right,
                 ..
-            } => {
-                if self.value_is_text(right) {
-                    "hi_print_str"
-                } else {
-                    "hi_print_int"
-                }
-            }
+            } => match self.value_ctype(&arg.value)?.as_str() {
+                "const char*" => "hi_print_str",
+                "hi_float" => "hi_print_float",
+                "int" => "hi_print_bool",
+                _ => "hi_print_int",
+            },
             // 一元运算：`not` 的结果恒为语言层 Boolean（C 类型 int），
             // 其余（负号 / 正号）沿用操作数类型。
             Value::Unary { op, operand, .. } => {
@@ -2180,6 +2283,13 @@ impl Generator {
             Value::Binary { op, left, right, .. } => {
                 if Self::op_yields_bool(*op) {
                     return Ok(format!("hi_print_bool({arg_code}); hi_nl();"));
+                }
+                // 文本拼接的结果必须走 hi_print_str。这里以前只在「是否浮点」之间二选一，
+                // 于是 `print(a + b)`（两个 Text 相加）被当成整数打印，C 侧报
+                // 「incompatible pointer to integer conversion passing 'char *'」。
+                // 说不清的类型（区间一类没有值表示）仍按旧口径落整数。
+                if matches!(self.value_ctype_opt(&arg.value), Some(ty) if ty == "const char*") {
+                    return Ok(format!("hi_print_str({arg_code}); hi_nl();"));
                 }
                 let float = self.value_is_float(left) || self.value_is_float(right);
                 if float { "hi_print_float" } else { "hi_print_int" }
@@ -2318,10 +2428,10 @@ impl Generator {
     }
 
     /// 选 `hi_fmt_*` 时用的 C 类型：读槽返回**当前**值语义，其余按 `value_ctype`。
-    fn value_print_ctype(&self, value: &Value) -> String {
+    fn value_print_ctype(&self, value: &Value) -> Result<String, String> {
         if let Value::Load(Place::Slot(slot)) = value {
             if let Some(ty) = self.slot_print_type(*slot) {
-                return ty.to_string();
+                return Ok(ty.to_string());
             }
         }
         self.value_ctype(value)
@@ -2352,11 +2462,12 @@ impl Generator {
             // 字面量：值的形态决定 V（与旧路径同一套判定：必须同为一种类型）
             Value::Map { entries, .. } => {
                 let (_, first) = entries.first()?;
-                let ty = self.value_ctype(first);
-                for (_, value) in entries {
-                    if self.value_ctype(value) != ty {
-                        return None;
-                    }
+                let ty = self.value_ctype_opt(first)?;
+                if entries
+                    .iter()
+                    .any(|(_, value)| self.value_ctype_opt(value).as_deref() != Some(ty.as_str()))
+                {
+                    return None;
                 }
                 Some(ty)
             }
@@ -2398,47 +2509,16 @@ impl Generator {
         Ok(name)
     }
 
-    fn value_ctype(&self, value: &Value) -> String {
-        match value {
-            Value::Literal(Literal::Int(_)) => "hi_int".to_string(),
-            Value::Literal(Literal::Text(_)) => "const char*".to_string(),
-            Value::Literal(Literal::Float(_)) => "hi_float".to_string(),
-            Value::Literal(Literal::Bool(_)) => "int".to_string(),
-            Value::Load(Place::Slot(slot)) => self
-                .slot_types
-                .get(&slot.0)
-                .cloned()
-                .unwrap_or_else(|| "hi_int".to_string()),
-            // 字段读取的类型按布局查（Boolean 字段是 int）。
-            Value::Field(place) => self
-                .field_ctype(place)
-                .unwrap_or_else(|| "hi_int".to_string()),
-            Value::Call {
-                callee: Callee::Function { name, .. },
-                ..
-            } => self
-                .function_return(name)
-                .unwrap_or_else(|| "hi_int".to_string()),
-            // 内建调用：按 owner.name 查返回类型（子集，补新内建时同步）。
-            Value::Call {
-                callee: Callee::Builtin { owner, name },
-                ..
-            } => Self::builtin_return(owner, name)
-                .map(|ty| ty.to_string())
-                .unwrap_or_else(|| "hi_int".to_string()),
-            // 链式方法调用（`parts.sorted().join(" | ")`）的接收者类型要递归看。
-            Value::Call {
-                callee: Callee::Method(name),
-                recv: Some(inner),
-                ..
-            } => {
-                let inner_ty = self.value_ctype(inner);
-                Self::method_return(&inner_ty, name)
-                    .map(|ty| ty.to_string())
-                    .unwrap_or_else(|| "hi_int".to_string())
-            }
-            _ => "hi_int".to_string(),
-        }
+    /// 一个值的 C 类型，**查不到就报错**。
+    ///
+    /// 这里是 `docs/audit-match-fallbacks.md` §3 P1 点名的那个「窄管子」的另一半：
+    /// 它以前把查不到的形状一律兜成 `hi_int`，于是「不知道」被伪装成「整数」——
+    /// 打印器选错、临时量声明错，而错误只在 C 编译器的两句报错里出现，
+    /// 离根因很远。现在只有 `value_ctype_opt` 能说「我不知道」，这里必须响。
+    fn value_ctype(&self, value: &Value) -> Result<String, String> {
+        self.value_ctype_opt(value).ok_or_else(|| {
+            format!("ir_to_c 无法判断该值的 C 类型（生成侧需要它来选类型 / 打印器）：{value:?}")
+        })
     }
 
     /// 分支条件。目前支持三种模式：
@@ -2795,7 +2875,7 @@ impl Generator {
             ("Time", "fromUnix") | ("DateTime", "fromUnix") => {
                 self.used_time = true;
                 let value = match args.first() {
-                    Some(arg) if self.value_ctype(&arg.value) == "hi_float" => {
+                    Some(arg) if self.value_ctype(&arg.value)?.as_str() == "hi_float" => {
                         format!("(hi_int)({arg0})")
                     }
                     _ => arg0.clone(),
@@ -2997,21 +3077,170 @@ impl Generator {
         }
     }
 
-    /// `??` 左侧的 Option 类型（决定语句表达式里临时量的 C 类型）。
-    fn option_ctype(&self, value: &Value) -> String {
-        match value {
-            Value::Call {
-                callee: Callee::Builtin { owner, name },
-                ..
-            } => Self::builtin_return(owner, name)
-                .filter(|ty| ty.starts_with("hi_opt"))
-                .unwrap_or("hi_opt_int")
-                .to_string(),
-            _ => "hi_opt_int".to_string(),
+    /// `??` 左侧**可选值**的 C 聚合类型（`hi_opt_int` / `hi_opt_str`）。
+    ///
+    /// 返回 `None` = 左值不是可选值，`??` 退化成「非空值直接取左」
+    /// （与 `cbackend` 的「其余情况：非空值直接取左」同一结论，产物也同形）。
+    ///
+    /// 以前这里对「非内建调用」一律兜 `hi_opt_int`：`fn f() -> String?` 之后
+    /// `f() ?? "none"` 的临时量被声明成 `hi_opt_int`，C 侧报
+    /// 「incompatible pointer to integer conversion」——报错位置离根因两跳。
+    /// 类型从 `value_ctype_opt` 取，**查不到不兜默认值**。
+    fn option_ctype(&self, value: &Value) -> Option<String> {
+        match self.value_ctype_opt(value)?.as_str() {
+            "hi_opt_int" => Some("hi_opt_int".to_string()),
+            "hi_opt_str" => Some("hi_opt_str".to_string()),
+            // 其余类型都不是可选聚合：调用方按「非空值直接取左」处理。
+            _ => None,
         }
     }
 
-    /// 从值的形态反推它的 C 类型。
+    /// 一个值的 C 类型（能判定时）。**类型推断的唯一入口**。
+    ///
+    /// `infer_value_ctype` / `value_is_text` / `option_ctype` 都从这里取，
+    /// 不再各写一套（同一文件里同一类函数分散成几份，就是
+    /// `docs/audit-match-fallbacks.md` §2.1 那批缺陷的温床）。
+    ///
+    /// 返回 `None` 表示**形态里没有可推断的信息**。调用方不许把它兜成默认值：
+    /// 需要类型又拿不到时应当报错——猜 `hi_int` 的代价是静默生成错码
+    /// （`ir_to_llvm` 的 `undecided_type()` 是同一口径）。
+    fn value_ctype_opt(&self, value: &Value) -> Option<String> {
+        match value {
+            Value::Literal(Literal::Int(_)) => Some("hi_int".to_string()),
+            Value::Literal(Literal::Text(_)) => Some("const char*".to_string()),
+            Value::Literal(Literal::Float(_)) => Some("hi_float".to_string()),
+            Value::Literal(Literal::Bool(_)) => Some("int".to_string()),
+            // `null` 在 C 侧没有表示（两个原生后端都还不支持），所以是「不知道」。
+            Value::Literal(Literal::Null) => None,
+            // 读槽 / 下标 / 解引用：按登记表与容器元素类型查。
+            Value::Load(place) | Value::Index(place) => self.place_ctype(place),
+            // 字段读取：按基座的记录 / 类布局查（Boolean 字段是 int）。
+            Value::Field(place) => self.field_ctype(place),
+            Value::Call { callee, recv, .. } => match callee {
+                // 用户函数调用：查登记表的返回类型。
+                //
+                // 缺这一支的后果是类型退化成 `hi_int`：`fn mk(...) -> Pair` 之后
+                // `let p = mk(3)` 会声明成 `hi_int p = mk(3);`；`-> Boolean` 的函数
+                // 返回值则印成 1 / 0（0034 §6.1 第五例）。
+                Callee::Function { name, .. } => self.function_return(name),
+                // 内建调用（`void` 没有值，按「不知道」处理）。
+                Callee::Builtin { owner, name } => Self::builtin_return(owner, name)
+                    .filter(|ty| *ty != "void")
+                    .map(|ty| ty.to_string()),
+                // 方法调用：接收者类型先查出来，再查方法的返回类型。
+                Callee::Method(name) => {
+                    let inner_ty = self.value_ctype_opt(recv.as_deref()?)?;
+                    Self::method_return(&inner_ty, name).map(|ty| ty.to_string())
+                }
+                // 构造调用：类是 `hi_cls_<Name>`，记录是记录名。
+                Callee::Construct(name) => {
+                    let class_name = format!("hi_cls_{name}");
+                    if self
+                        .class_layouts
+                        .iter()
+                        .any(|(layout, _)| *layout == class_name)
+                    {
+                        Some(class_name)
+                    } else {
+                        Some(name.clone())
+                    }
+                }
+                // 闭包调用：闭包一律返回 hi_int（IR 里的 ret 是 Unknown，与旧路径同口径）。
+                Callee::Closure(_) => Some("hi_int".to_string()),
+            },
+            // 二元运算：比较 / 逻辑 → int；`??` → 左值载荷类型；文本 `+` → 文本拼接；
+            // 其余算术 → 任一边浮点则 hi_float。
+            Value::Binary { op, left, right, .. } => {
+                if Self::op_yields_bool(*op) {
+                    return Some("int".to_string());
+                }
+                if *op == BinOp::Coalesce {
+                    return match self.option_ctype(left).as_deref() {
+                        // 与 `cbackend::expr_ctype` 的 `??` 分支同一张表。
+                        Some("hi_opt_int") => Some(
+                            if matches!(self.value_ctype_opt(right), Some(ty) if ty == "hi_float")
+                            {
+                                "hi_float"
+                            } else {
+                                "hi_int"
+                            }
+                            .to_string(),
+                        ),
+                        Some("hi_opt_str") => Some("const char*".to_string()),
+                        // 左值不是可选值：`??` 的结果就是左值本身。
+                        None => self.value_ctype_opt(left),
+                        Some(_) => None,
+                    };
+                }
+                if *op == BinOp::Add {
+                    // 文本相加是**字符串拼接**（旧路径 `expr_ctype` 同一结论；
+                    // 生成形态见 `emit_value` 的 `text_concat`）。
+                    let left_text = self.value_is_text(left).ok()?;
+                    let right_text = self.value_is_text(right).ok()?;
+                    if left_text || right_text {
+                        return Some("const char*".to_string());
+                    }
+                }
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                        let float = self.value_is_float(left) || self.value_is_float(right);
+                        Some(if float { "hi_float" } else { "hi_int" }.to_string())
+                    }
+                    // 取模 / 幂运算的结果恒为整数（与生成侧同口径）。
+                    BinOp::Mod | BinOp::Pow => Some("hi_int".to_string()),
+                    // 区间在 C 侧没有独立的**值**表示（只作为 `for` 的迭代源展开）。
+                    BinOp::Range | BinOp::RangeExclusive => None,
+                    _ => None,
+                }
+            }
+            // 一元运算：`not` 恒为语言层 Boolean（C 类型 int），其余沿用操作数类型。
+            Value::Unary { op: UnOp::Not, .. } => Some("int".to_string()),
+            Value::Unary { operand, .. } => self.value_ctype_opt(operand),
+            Value::List { .. } => Some("hi_ilist".to_string()),
+            Value::Map { .. } => Some("hi_map".to_string()),
+            // union 变体在 C 里是枚举常量（`enum { Attack = 0, … }` 的成员）。
+            Value::VariantValue(_) => Some("hi_int".to_string()),
+            // 元组 / 闭包值在 C 侧没有对应的**值**类型：
+            // 元组尚未落到产物里；闭包是函数名（`hi_lam_N`），不是可存放的值。
+            Value::Tuple { .. } | Value::Closure { .. } => None,
+            // 表达式位置的 if：两臂同类型时取那一臂（旧路径按 else 臂算）。
+            Value::If {
+                then_value,
+                else_value,
+                ..
+            } => self
+                .value_ctype_opt(else_value)
+                .or_else(|| self.value_ctype_opt(then_value)),
+            // 表达式位置的 switch：分支形态是「块 + 落 return」时没有静态类型可言，
+            // 这里**不猜**——需要类型的地方会明确报错。
+            Value::Match { .. } => None,
+            Value::Quote { .. } => Some("const char*".to_string()),
+            Value::Interpolate { .. } => Some("const char*".to_string()),
+            // comptime / 前置语句（then 展开）：类型由块尾值决定。
+            Value::Comptime { value: inner, .. } => self.value_ctype_opt(inner),
+            Value::Sequence { value: inner, .. } => self.value_ctype_opt(inner),
+        }
+    }
+
+    /// 一个 `Place`（读位置的 C 类型）。
+    ///
+    /// 槽查登记表；字段查布局；下标按**容器元素宽度**映射
+    /// （`hi_ilist` 存 `hi_int`、`hi_slist` 存 `const char*`）。
+    /// 值槽列表 / 记录列表的元素宽度取决于元素类型，这里不猜。
+    fn place_ctype(&self, place: &Place) -> Option<String> {
+        match place {
+            Place::Slot(slot) => self.slot_types.get(&slot.0).cloned(),
+            Place::Field(..) => self.field_ctype(place),
+            Place::Index(base, _) => match self.place_ctype(base)?.as_str() {
+                "hi_ilist" => Some("hi_int".to_string()),
+                "hi_slist" => Some("const char*".to_string()),
+                _ => None,
+            },
+            Place::Deref(value) => self.value_ctype_opt(value),
+        }
+    }
+
+    /// 从值的形态反推它的 C 类型（`Stmt::Decl` / `Stmt::Assign` 共用的入口）。
     ///
     /// **`Stmt::Decl` 与 `Stmt::Assign` 必须共用这一个函数**：这两条路径分别是
     /// 「函数体内的 `let`」和「顶层的 `let`」，历史上已经三次因为给一边加分支、
@@ -3019,112 +3248,26 @@ impl Generator {
     ///
     /// 返回 `None` 表示形态里没有可推断的信息，调用方保留原类型。
     fn infer_value_ctype(&self, value: &Value) -> Option<String> {
-        match value {
-            Value::List { .. } => Some("hi_ilist".to_string()),
-            Value::Map { .. } => Some("hi_map".to_string()),
-            Value::Literal(Literal::Text(_)) | Value::Interpolate { .. } => {
-                Some("const char*".to_string())
-            }
-            Value::Literal(Literal::Int(_)) => Some("hi_int".to_string()),
-            Value::Literal(Literal::Float(_)) => Some("hi_float".to_string()),
-            Value::Literal(Literal::Bool(_)) => Some("int".to_string()),
-            Value::Quote { .. } => Some("const char*".to_string()),
-            // comptime：按内部值的类型定。
-            Value::Comptime { value: inner, .. } => self.infer_value_ctype(inner),
-            // 二元运算：比较 / 逻辑 → int；算术 → 任一边浮点则 hi_float。
-            Value::Binary { op, left, right, .. } => {
-                if matches!(
-                    op,
-                    BinOp::Eq
-                        | BinOp::Ne
-                        | BinOp::Lt
-                        | BinOp::Le
-                        | BinOp::Gt
-                        | BinOp::Ge
-                        | BinOp::And
-                        | BinOp::Or
-                        | BinOp::IsNot
-                ) {
-                    return Some("int".to_string());
-                }
-                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
-                    let float = self.value_is_float(left) || self.value_is_float(right);
-                    return Some(
-                        if float { "hi_float" } else { "hi_int" }.to_string(),
-                    );
-                }
-                None
-            }
-            // 一元运算：`not` 恒为语言层 Boolean（C 类型 int），其余沿用操作数类型。
-            Value::Unary { op: UnOp::Not, .. } => Some("int".to_string()),
-            Value::Unary { operand, .. } => self.infer_value_ctype(operand),
-            // 字段读取：按基座的记录 / 类布局查（Boolean 字段是 int）。
-            Value::Field(place) => self.field_ctype(place),
-            // 用户函数调用：查登记表的返回类型。
-            //
-            // 缺这一支的后果是类型退化成 `hi_int`：`fn mk(...) -> Pair` 之后
-            // `let p = mk(3)` 会声明成 `hi_int p = mk(3);`，C 侧报
-            // 「initializing 'hi_int' with an expression of incompatible type 'Pair'」；
-            // `-> Boolean` 的函数返回值则印成 1 / 0（0034 §6.1 第五例）。
-            Value::Call {
-                callee: Callee::Function { name, .. },
-                ..
-            } => self.function_return(name),
-            // 内建调用。
-            Value::Call {
-                callee: Callee::Builtin { owner, name },
-                ..
-            } => Self::builtin_return(owner, name)
-                .filter(|ty| *ty != "void")
-                .map(|ty| ty.to_string()),
-            // 方法调用。
-            Value::Call {
-                callee: Callee::Method(name),
-                recv: Some(inner),
-                ..
-            } => {
-                let inner_ty = self.value_ctype(inner);
-                Self::method_return(&inner_ty, name).map(|ty| ty.to_string())
-            }
-            // 构造调用：类是 `hi_cls_<Name>`，记录是记录名。
-            Value::Call {
-                callee: Callee::Construct(name),
-                ..
-            } => {
-                let class_name = format!("hi_cls_{name}");
-                if self
-                    .class_layouts
-                    .iter()
-                    .any(|(layout, _)| *layout == class_name)
-                {
-                    Some(class_name)
-                } else {
-                    Some(name.clone())
-                }
-            }
-            // 表达式位置的 if：两臂同类型时取那一臂（旧路径按 else 臂算）。
-            Value::If { then_value, else_value, .. } => self
-                .infer_value_ctype(else_value)
-                .or_else(|| self.infer_value_ctype(then_value)),
-            // 别名：继承被读槽的类型。
-            Value::Load(Place::Slot(source)) => self.slot_types.get(&source.0).cloned(),
-            _ => None,
-        }
+        self.value_ctype_opt(value)
     }
 
-    /// 一个值是否是文本（决定 `==` 要不要落成 strcmp）。
-    fn value_is_text(&self, value: &Value) -> bool {
-        match value {
-            Value::Literal(Literal::Text(_)) | Value::Interpolate { .. } => true,
-            Value::Load(Place::Slot(slot)) => self
-                .slot_types
-                .get(&slot.0)
-                .map(|t| t == "const char*")
-                .unwrap_or(false),
-            _ => false,
+    /// 一个值在 C 侧**是不是文本**（决定 `==` 要不要落成 strcmp、`+` 要不要拼接）。
+    ///
+    /// **按类型判断，不按值形态判断**：`cat("a", "b")` 的调用、字段读取、表达式 if
+    /// 都会产出文本，而它们的形态里没有「Text」这个词。以前这里写 `_ => false`，
+    /// 于是 `cat("a", "b") == cat("a", "b")` 退化成**指针比较**，
+    /// 静默印 `false`（解释器与 LLVM 路径都是 `true`）。
+    ///
+    /// 说不清就报错（与 `ir_to_llvm` 的 `undecided_type()` 同一口径）：
+    /// 猜 `false` 的代价是静默错值，而报错至少能被看见。
+    fn value_is_text(&self, value: &Value) -> Result<bool, String> {
+        match self.value_ctype_opt(value) {
+            Some(ty) => Ok(ty == "const char*"),
+            None => Err(format!(
+                "ir_to_c 无法判断该值的 C 类型（决定比较 / 拼接是否按文本处理）：{value:?}"
+            )),
         }
     }
-
     /// 一个值是否是浮点（用于选择打印器）。
     fn value_is_float(&self, value: &Value) -> bool {
         match value {
@@ -3163,7 +3306,7 @@ impl Generator {
                 crate::ir::InterpPart::Value(value) => {
                     let code = self.emit_value(value)?;
                     // 追加用的函数按值的**当前** C 类型选（旧路径按当前登记，同口径）。
-                    let ty = self.value_print_ctype(value);
+                    let ty = self.value_print_ctype(value)?;
                     let append = match ty.as_str() {
                         "const char*" => "hi_fmt_str",
                         "hi_float" => "hi_fmt_float",
@@ -3331,7 +3474,7 @@ impl Generator {
         let all_text = !items.is_empty()
             && items
                 .iter()
-                .all(|item| self.value_ctype(item) == "const char*");
+                .all(|item| self.value_ctype_opt(item).as_deref() == Some("const char*"));
         if all_text {
             let mut elements = Vec::new();
             for item in items {
@@ -3450,7 +3593,18 @@ impl Generator {
             // 这里只能按「有没有对应布局」判，布局表由调用方填入；
             // `Named` 走到这里说明布局表里没有它，按 union 别名处理。
             Ty::Named(_) => "hi_int".to_string(),
-            _ => "hi_int".to_string(),
+            // `T?` 在 C 侧**按内层类型表示**——与 `cbackend::ctype_of_type_node` 的口径
+            // 一致（那里的注释写明「null 本身两边都还不支持」）。
+            //
+            // 不能落成 `hi_opt_*`：那是 `Integer.tryParse` / `Process.get` 这类内建
+            // 可选返回的聚合表示，与语言层的 `T?` 注解不是一回事——把 `T?` 声明成
+            // `hi_opt_int` 之后，函数体里 `return "x";` 仍然是「指针塞进整数」，
+            // 而 `??` 又会去解一个不存在的 `.has`。两处一起改之前，报错位置离根因两跳。
+            Ty::Nullable(inner) => Self::ctype(*inner),
+            // 没有注解（`Ty::Unknown`）：C 侧的既有表示就是整数。这是**显式**的选择，
+            // 不是「忘了处理」——无标注的闭包形参 / 返回类型在两个后端都按整数落
+            // （`ir_to_llvm::ir_type_of` 的兜底同样是 `i64`）。
+            Ty::Unknown => "hi_int".to_string(),
         }
     }
 

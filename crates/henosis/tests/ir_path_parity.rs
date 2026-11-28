@@ -206,6 +206,26 @@ fn inline_cases_match_direct_path() {
             "区间分区循环",
             "main() {\n    for i, x in 0..7 with 3 parts { print(\"{i}={x}\") }\n}\n",
         ),
+        // 文本相等：两侧都是**函数调用**，形态里没有「Text」这个词。
+        // `ir_to_c::value_is_text` 曾对 `Callee::Function` 返回 false（`_ => false`），
+        // 于是 `==` 退化成指针比较，静默印 false（解释器 / LLVM / 旧 C 路径都是 true）。
+        (
+            "文本相等：函数调用返回的文本",
+            "fn cat(a: String, b: String) -> String => \"{a}{b}\"\n\nprint(cat(\"a\", \"b\") == cat(\"a\", \"b\"))\n",
+        ),
+        // `T?` 的返回类型：`ctype` 的 `_ => "hi_int"` 曾把 `String?` 声明成 `hi_int f()`，
+        // `option_ctype` 的 `_ => "hi_opt_int"` 又把 `??` 的临时量声明成 `hi_opt_int`。
+        // 两条必须一起改，只改一条仍然报同一个 C 错误。
+        (
+            "可空返回类型与 ??",
+            "fn f() -> String? {\n    \"x\"\n}\n\nprint(f() ?? \"none\")\n",
+        ),
+        // 函数体里的闭包绑定：`Stmt::Decl` 曾漏了「初值是闭包就不发 C 变量」这条
+        // （`Stmt::Assign` 早就有了），生成 `hi_int f = hi_lam_0;`。
+        (
+            "函数体内闭包绑定",
+            "fn g() -> Integer {\n    let f = (x: Integer) => x + 1\n    f(1)\n}\n\nprint(g())\n",
+        ),
     ];
     for (name, src) in cases {
         let old = henosis::cbackend::compile(src).unwrap_or_else(|e| panic!("{name}: 旧路径失败 {e}"));
@@ -294,5 +314,91 @@ fn every_compilable_example_lowers_and_generates() {
         checked >= 30,
         "只检查了 {checked} 个示例（跳过了 {skipped_old} 个旧路径编不过的）——\
          COVERED 判据可能失效了"
+    );
+}
+
+/// 文本 `+` 的生成形态：**字符串拼接**，不是指针加法。
+///
+/// 这一条**不能**做两路径的逐字节比对：旧直译（`cbackend`）对文本 `+` 直接报
+/// 「C 后端暂不支持字符串拼接」，没有可比的产物。但它必须被钉住——曾经新路径
+/// 生成 `return (a + b);`，C 编译器报 `invalid operands to binary expression`
+/// （两个 `const char *` 相加），而解释器算出来是拼接。
+#[test]
+fn text_concat_is_generated_as_format_pool_concat() {
+    let src = "fn cat(a: String, b: String) -> String => a + b\n\nprint(cat(\"a\", \"b\") == cat(\"a\", \"b\"))\n";
+    let mir = henosis::lower::lower_source(src).expect("下降应当成功");
+    let generated = henosis::ir_to_c::compile(&mir).expect("文本拼接必须能在 C 路径上生成");
+    // 拼接走的是与插值同一块 fmt 池（运行时已有，不需要新函数）。
+    assert!(
+        generated.contains("hi_fmt_str("),
+        "文本拼接应当落成 hi_fmt_str 追加，实际产物：\n{generated}"
+    );
+    // 绝不能退化成两个 const char* 相加。
+    assert!(
+        !generated.contains("(a + b)") && !generated.contains("(a+b)"),
+        "文本拼接退化成了指针加法：\n{generated}"
+    );
+    // 比较仍然要走 strcmp（文本相等按内容比）。
+    assert!(
+        generated.contains("strcmp("),
+        "文本相等应当落成 strcmp，实际产物：\n{generated}"
+    );
+}
+
+/// 直接打印拼接结果：`print(a + b)` 必须选 `hi_print_str`。
+///
+/// 打印分派曾经只在「是否浮点」之间二选一，于是文本拼接的结果落到
+/// `hi_print_int`，C 侧报「incompatible pointer to integer conversion
+/// passing 'char *'」。
+#[test]
+fn printing_text_concat_selects_the_string_printer() {
+    let src = "print(\"a\" + \"b\")\n";
+    let mir = henosis::lower::lower_source(src).expect("下降应当成功");
+    let generated = henosis::ir_to_c::compile(&mir).expect("打印文本拼接必须能生成");
+    assert!(
+        generated.contains("hi_print_str(({ char *hi_t"),
+        "文本拼接的打印应当走 hi_print_str，实际产物：\n{generated}"
+    );
+    assert!(
+        !generated.contains("hi_print_int(({ char *"),
+        "文本拼接的打印退化成了 hi_print_int：\n{generated}"
+    );
+}
+
+/// 文本与非文本相加必须**明确报错**，不能猜（旧路径同样拒绝；LLVM 路径报类型转换）。
+#[test]
+fn mixed_text_and_number_addition_is_rejected_loudly() {
+    let src = "fn f(a: String) -> String => a + 1\n\nprint(f(\"x\"))\n";
+    let mir = henosis::lower::lower_source(src).expect("下降应当成功");
+    let error = match henosis::ir_to_c::compile(&mir) {
+        Ok(c) => panic!("文本 + 整数应当报错，却生成了：\n{c}"),
+        Err(error) => error,
+    };
+    assert!(!error.is_empty(), "报错文案不能为空");
+}
+
+/// 嵌套块里的闭包绑定**不能被发成普通变量**（审计 §4 P0-3 的原程序）。
+///
+/// 这一条不能做两路径的逐字节比对：入口 / void 语义里的 `if`，旧路径会把分支体
+/// 的 Block 整体再包一层 `{ }`，而 MIR 的 `then_block` 不区分「显式花括号」与
+/// 「后置 `when` 的单条语句」（见 `ir_to_c` 的 `Stmt::If` 分支注释），
+/// 这层漂移属于已知缺口、不在本次三条 P0 范围内。
+///
+/// 但缺陷本身必须钉住：`Stmt::Decl` 曾经漏了「初值是闭包就不发 C 变量」，
+/// 生成 `hi_int f = hi_lam_0;`，C 侧报
+/// 「incompatible pointer to integer conversion initializing 'hi_int' with an
+/// expression of type 'hi_int (hi_int)'」。
+#[test]
+fn closure_bound_in_nested_block_is_not_emitted_as_a_variable() {
+    let src = "if true {\n    let f = (x: Integer) => x + 1\n    print(f(1))\n}\n";
+    let mir = henosis::lower::lower_source(src).expect("下降应当成功");
+    let generated = henosis::ir_to_c::compile(&mir).expect("块内闭包必须能在 C 路径上生成");
+    assert!(
+        !generated.contains("hi_int f = "),
+        "闭包绑定的槽被发成了整数变量：\n{generated}"
+    );
+    assert!(
+        generated.contains("hi_lam_0(1)"),
+        "闭包调用应当直接落成 hi_lam_N(...)，实际产物：\n{generated}"
     );
 }
