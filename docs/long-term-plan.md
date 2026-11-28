@@ -273,7 +273,7 @@ MIR 现在是**结构化**的（0033 D2），这条一直为 WASM 留着。
 
 | 层 | 完成判据 | 当前 |
 |---|---|---|
-| L1 | `ir_to_llvm` 在 `native_parity` 上 33/33；直译函数删除；`three-way.ps1` 35/35 | 🔴 新路径 `native_parity` 仅 **14/33**（19 个红，名单见 L1 一节）；默认已回退到旧直译 |
+| L1 | 新路径 `native_parity` 33/33（双开关）；直译函数删除；`three-way.ps1` 37/37 | 🟡 **新路径已追平**（双开关 33/33、0 红），剩「切默认 + 删旧直译」 |
 | L2 | 闭包捕获 + `comptime` 三路一致；`examples/runnable` 加对应用例 | 两项只有解释器 |
 | L3 | `references` / `rename` / `signatureHelp` 可用 | 缺三项 |
 | L4 | WASM 能让 `01-hello` 跑在浏览器里 | 未开始 |
