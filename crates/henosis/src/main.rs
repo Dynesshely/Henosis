@@ -732,26 +732,22 @@ fn run_build(args: &[String]) -> ExitCode {
         .clone()
         .or_else(|| emit_llvm_requested.then(|| emit_path("ll").to_string_lossy().to_string()))
     {
-        // 0033 P3 的两条路径并存：**默认走新的 `MIR → LLVM`**（`ir_to_llvm`），
-        // 设了 `HENOSIS_LLVM_DIRECT=1` 才回退到旧的 AST 直译（`llvm::compile`）。
+        // 0033 P3 的两条路径并存：**默认走旧的 AST 直译**（`llvm::compile`），
+        // 设了 `HENOSIS_LLVM_VIA_IR=1` 才走新的 `MIR → LLVM`（`ir_to_llvm`）。
         //
-        // 为什么把默认反过来：退役旧直译（L1）的第一步就是让新路径成为默认——
-        // 这样既有测试（尤其走 CLI 的那些）会持续验证**将来要留下的那条路**，
-        // 而不是继续验证一条注定被删的路。两条路径的产物本就逐字节相同，
-        // 切默认不应该带来任何差异；一旦有差异，说明那个能力只在旧路径上工作过。
+        // 为什么默认又改回旧直译（2026-11-28）：`9f69795` 当初是照着
+        // 「`examples/runnable` 33/33」把默认切到新路径的，但那 33 个只是 runnable 那批；
+        // `native_parity` 的 33 个用例覆盖了更多构造（裸 `return`、`Partition`、
+        // `Literal(Null)`、`DateTime.fromUnix`、字符串 `switch` 等），
+        // 新路径在它上面只有 **14/33**。一次切换让主分支多出 19 个红，
+        // 之后谁分得清「我引入的失败」和「既有的旧失败」？19 个名单见
+        // `docs/long-term-plan.md` 的 L1 一节——那是「新路径还差什么」的事实源。
         //
-        // `HENOSIS_LLVM_DIRECT` 是临时逃生开关（只为第二步删代码前的对照保留），
-        // 旧直译删掉时一并移除。它不需要成为命令行选项：它的用途是**对比两条路径**。
-        let direct = std::env::var_os("HENOSIS_LLVM_DIRECT").is_some();
-        let ir = if direct {
-            match henosis::llvm::compile(&src) {
-                Ok(ir) => ir,
-                Err(e) => {
-                    eprintln!("LLVM 代码生成失败（旧直译）: {e}");
-                    return ExitCode::from(1);
-                }
-            }
-        } else {
+        // 所以新路径改为**显式 opt-in**：只有设了开关才走 MIR，默认与既有测试继续
+        // 验证旧直译。要跑新路径的工具（`scripts/llvm-diff.ps1` 的「新路径」腿、
+        // `scripts/three-way.ps1 -ViaIr`）自己把它打开。
+        let via_ir = std::env::var_os("HENOSIS_LLVM_VIA_IR").is_some();
+        let ir = if via_ir {
             let mir = match henosis::lower::lower_source(&src) {
                 Ok(mir) => mir,
                 Err(e) => {
@@ -763,6 +759,14 @@ fn run_build(args: &[String]) -> ExitCode {
                 Ok(ir) => ir,
                 Err(e) => {
                     eprintln!("LLVM 代码生成失败（MIR 路径）: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            match henosis::llvm::compile(&src) {
+                Ok(ir) => ir,
+                Err(e) => {
+                    eprintln!("LLVM 代码生成失败（旧直译）: {e}");
                     return ExitCode::from(1);
                 }
             }
@@ -845,19 +849,12 @@ fn run_build(args: &[String]) -> ExitCode {
         }
     }
 
-    // C 路线同样两条并存：**默认走新的 `MIR → C`**（`ir_to_c`），
-    // 设了 `HENOSIS_C_DIRECT=1` 才回退到旧的 AST 直译（`cbackend::compile`）。
-    // 理由与 LLVM 路线一致：让默认路径与将来留下的那条对齐（见上方 LLVM 注释）。
-    let direct_c = std::env::var_os("HENOSIS_C_DIRECT").is_some();
-    let c_code = if direct_c {
-        match henosis::cbackend::compile(&src) {
-            Ok(code) => code,
-            Err(e) => {
-                eprintln!("编译失败: {e}");
-                return ExitCode::from(1);
-            }
-        }
-    } else {
+    // C 路线同样两条并存：**默认走旧的 AST 直译**（`cbackend::compile`），
+    // 设了 `HENOSIS_C_VIA_IR=1` 才走新的 `MIR → C`（`ir_to_c`）。
+    // 理由与 LLVM 路线一致：新路径还没追平 `native_parity`，不能占着默认位
+    // 把主分支的一批红当常态（见上方 LLVM 注释与 `docs/long-term-plan.md` L1）。
+    let via_ir_c = std::env::var_os("HENOSIS_C_VIA_IR").is_some();
+    let c_code = if via_ir_c {
         let mir = match henosis::lower::lower_source(&src) {
             Ok(mir) => mir,
             Err(e) => {
@@ -869,6 +866,14 @@ fn run_build(args: &[String]) -> ExitCode {
             Ok(code) => code,
             Err(e) => {
                 eprintln!("编译失败（MIR 路径）: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        match henosis::cbackend::compile(&src) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("编译失败: {e}");
                 return ExitCode::from(1);
             }
         }

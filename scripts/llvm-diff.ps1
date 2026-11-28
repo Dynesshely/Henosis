@@ -9,6 +9,10 @@
   1. 两条路径是否都能生成（能 / 不能 + 原因）；
   2. 生成的可执行文件**运行输出是否一致**（这是唯一有语义意义的判据）。
 
+  两条腿的选法：**新路径 = `HENOSIS_LLVM_VIA_IR=1`，旧路径 = 不设开关（默认）**。
+  自 2026-11-28 起默认是旧直译——新路径在 `native_parity` 上只有 14/33，
+  占着默认位会让主分支常驻 19 个红（名单见 `docs/long-term-plan.md` L1）。
+
   输出逐用例的表格，末尾给出统计。
 
 .PARAMETER Files
@@ -40,13 +44,14 @@ try {
     foreach ($name in $Files) {
         $source = Join-Path $root ("examples/runnable/" + $name)
         if (-not (Test-Path $source)) { continue }
-        # 新路径（现在是默认）：MIR → LLVM
+        # 新路径是**显式 opt-in**：MIR → LLVM，必须打开 HENOSIS_LLVM_VIA_IR，
+        # 否则默认走旧直译、两次构建其实是同一条路（对比会假绿——9f69795/bff7fb1
+        # 那轮「以为切了其实没切」正是这么暴露出来的）。
+        $env:HENOSIS_LLVM_VIA_IR = '1'
         $newBuild = (& $exe build $source "--emit-llvm=$temp/new.ll" "--out=$temp/new.exe" 2>&1 | Out-String).Trim()
-        # 旧路径：AST → LLVM，必须显式打开逃生开关，否则默认就是新路径、
-        # 两次构建走同一条路（对比会假绿）。
-        $env:HENOSIS_LLVM_DIRECT = '1'
+        Remove-Item Env:HENOSIS_LLVM_VIA_IR -ErrorAction SilentlyContinue
+        # 旧路径：AST → LLVM，是当前默认，不设任何开关。
         $oldBuild = (& $exe build $source "--emit-llvm=$temp/old.ll" "--out=$temp/old.exe" 2>&1 | Out-String).Trim()
-        Remove-Item Env:HENOSIS_LLVM_DIRECT -ErrorAction SilentlyContinue
         $newOk = $newBuild -like '已生成*'
         $oldOk = $oldBuild -like '已生成*'
         if (-not $newOk) {
