@@ -287,8 +287,8 @@ fn compare_with_c_backend(
         .output()
         .map_err(|e| format!("跑不了产物：{e}"))?;
     let produced = String::from_utf8_lossy(&output.stdout).to_string();
-    // C 路径做参照：走 `cbackend` 生成 C，再用同一个 clang 编译。
-    let Ok(c_source) = henosis::cbackend::compile(&src) else {
+    // C 路径做参照：同一份 MIR 交给 `ir_to_c` 生成 C，再用同一个 clang 编译。
+    let Ok(c_source) = henosis::ir_to_c::compile(&mir) else {
         return Ok(());
     };
     let c_path = directory.join(format!("{name}-{label}.c"));

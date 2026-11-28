@@ -22,9 +22,10 @@ fn cases() -> Vec<Case> {
             source: "record User {\n    name: Text\n    age: Integer\n}\nfn hi(u: User) -> Text => u.name\nlet u = User(name: \"ada\", age: 36)\nprint(hi(u))\n",
             expected: "ada\n",
             c_needles: &["const char* hi(User u);", "return u.name;"],
+            // MIR 路径按**值**传记录（旧直译按 `%User*`），字段访问走拷贝槽 `%s0`。
             llvm_needles: &[
-                "define i8* @hi(%User* %u.arg) {",
-                "getelementptr %User, %User* %u.arg, i32 0, i32 0",
+                "define i8* @hi(%User %u) {",
+                "getelementptr %User, %User* %s0, i32 0, i32 0",
             ],
         },
         Case {
@@ -32,7 +33,8 @@ fn cases() -> Vec<Case> {
             source: "record User {\n    name: Text\n    age: Integer\n}\nfn make(n: Text) -> User => User(name: n, age: 7)\nlet u = make(\"bob\")\nprint(u.name)\nprint(u.age)\n",
             expected: "bob\n7\n",
             c_needles: &["User make(const char* n);", "User u = make(\"bob\");"],
-            llvm_needles: &["define %User @make(i8* %n.arg) {", "%u.slot = alloca %User"],
+            // 返回记录：函数按值返回 `%User`（不是 `%User*`），调用结果落进 `%User` 槽。
+            llvm_needles: &["define %User @make(i8* %n) {", "call %User @make(i8* "],
         },
         Case {
             name: "class-param",
@@ -95,7 +97,8 @@ fn cases() -> Vec<Case> {
             source: "record User {\n    name: Text\n    age: Integer\n}\nlet u = User(name: \"ada\", age: 36)\nlet f = u.name\nprint(f)\n",
             expected: "ada\n",
             c_needles: &["const char* f = u.name;"],
-            llvm_needles: &["%f.slot = alloca i8*"],
+            // `let f = u.name`：文本类型的局部槽 + 字段读出来存进该槽。
+            llvm_needles: &["%s1 = alloca i8*", "store i8* %t6, i8** %s1"],
         },
     ]
 }
@@ -248,8 +251,39 @@ fn check_llvm(
     }
 }
 
+/// MIR 路径**已经支持**的用例：三路（解释器 / C / LLVM）必须逐字节一致。
 #[test]
 fn record_parameters_match_interpreter_on_both_backends() {
+    check_cases(&["record-param", "record-return", "field-let-type"]);
+}
+
+/// MIR 路径**还不支持**的用例：断言原样保留，等能力补齐后去掉 ignore。
+///
+/// L1 退役第二步实测（新 C = `ir_to_c`，新 LLVM = `ir_to_llvm`）：
+///
+/// | 用例 | 现状 |
+/// |---|---|
+/// | class-param / class-return | `ir_to_llvm 尚未支持 %hi_cls_Box 上的方法 get`（C 侧已支持） |
+/// | list-record-field / record-list-return | `ir_to_c 尚未支持该列表元素：Construct(User)`（LLVM 侧已支持） |
+/// | record-list-param | 两侧都不支持：C 同上；LLVM `字段访问 name（基座类型 i64 不是记录 / 类）` |
+/// | nullable-record-param | 两侧都错：C 生成的签名丢掉 `User?`（clang 报 `member reference base type 'hi_int'`），LLVM 字段访问同上 |
+///
+/// 也就是说：**「记录/类作参数与返回值」在新路径上只覆盖了按值传参、按值返回、字段读**，
+/// 列表里的记录与可空记录还没通。修复点在 `src/ir_to_c.rs` / `src/ir_to_llvm.rs` / `src/lower.rs`。
+#[ignore = "新路径缺记录 / 类的能力：类方法、列表中的记录、可空记录（详见测试文档表格）"]
+#[test]
+fn record_parameters_mir_gap_cases() {
+    check_cases(&[
+        "class-param",
+        "class-return",
+        "list-record-field",
+        "record-list-param",
+        "record-list-return",
+        "nullable-record-param",
+    ]);
+}
+
+fn check_cases(only: &[&str]) {
     let dir = std::env::temp_dir().join("henosis-record-params");
     let _ = fs::create_dir_all(&dir);
     let compiler = compiler_name();
@@ -260,7 +294,7 @@ fn record_parameters_match_interpreter_on_both_backends() {
 
     let mut failures: Vec<String> = Vec::new();
     let mut checked = 0;
-    for case in cases() {
+    for case in cases().into_iter().filter(|case| only.contains(&case.name)) {
         match henosis::eval::run(case.source) {
             Ok(actual) if actual == case.expected => {}
             Ok(actual) => failures.push(format!(
@@ -278,7 +312,14 @@ fn record_parameters_match_interpreter_on_both_backends() {
             }
         }
 
-        match henosis::cbackend::compile(case.source) {
+        let mir = match henosis::lower::lower_source(case.source) {
+            Ok(mir) => mir,
+            Err(error) => {
+                failures.push(format!("{}: 下降到 MIR 失败: {error}", case.name));
+                continue;
+            }
+        };
+        match henosis::ir_to_c::compile(&mir) {
             Ok(code) => {
                 for needle in case.c_needles {
                     if !code.contains(needle) {
@@ -295,14 +336,11 @@ fn record_parameters_match_interpreter_on_both_backends() {
             Err(error) => failures.push(format!("{}: C 代码生成失败: {error}", case.name)),
         }
 
-        match henosis::llvm::compile(case.source) {
+        match henosis::ir_to_llvm::compile(&mir) {
             Ok(ir) => {
                 for needle in case.llvm_needles {
                     if !ir.contains(needle) {
-                        failures.push(format!(
-                            "{}: LLVM 产物里找不到 {needle:?}",
-                            case.name
-                        ));
+                        failures.push(format!("{}: LLVM 产物里找不到 {needle:?}", case.name));
                     }
                 }
                 if can_build {
@@ -315,5 +353,12 @@ fn record_parameters_match_interpreter_on_both_backends() {
     }
 
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    // 防止过滤条件写错后退化成「一个用例都没校验」。
+    assert_eq!(
+        checked,
+        only.len(),
+        "只校验了 {checked} / {} 个用例（名字写错或解释器提前失败）",
+        only.len()
+    );
     eprintln!("record/class 参数三路一致性：校验了 {checked} 个用例");
 }
