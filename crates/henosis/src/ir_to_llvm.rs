@@ -3390,6 +3390,26 @@ impl<'a> Generator<'a> {
                 }
                 self.emit_value(value)
             }
+            // 赋值表达式：值是**赋进去的值**（eval.rs 的
+            // assignment_as_tail_expression_returns_value）。
+            //
+            // 动作与 `Stmt::Assign` 同一条：取地址 → 求值 → 提升到目标宽度 → store，
+            // 再把写进去的那个值当结果返回。右值只求值一次，目标的地址也只算一次
+            // （`emit_place_address` 对下标 / 字段是一次求值 + getelementptr）。
+            Value::Assign { target, value, .. } => {
+                if let Place::Slot(slot) = target {
+                    self.check_captured_write(*slot)?;
+                }
+                let (pointer, ty) = self.emit_place_address(target)?;
+                let (code, value_ty) = self.emit_value(value)?;
+                let code = self.promote(code, &value_ty, &ty)?;
+                if let Place::Slot(slot) = target {
+                    self.note_value_kind(*slot, &value_ty);
+                    self.note_container_value(*slot, value);
+                }
+                self.line(format!("store {ty} {code}, {ty}* {pointer}"));
+                Ok((code, ty))
+            }
             // union 变体值：C 后端落成枚举常量（按出现顺序编号），LLVM 里就是一个
             // i64 常量。编号表在生成器里只有一份（见 variants 字段），
             // 所以「赋值」与「switch 里比较」看到的是同一个值。

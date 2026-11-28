@@ -2388,8 +2388,93 @@ impl Generator {
             // 被匹配值，再逐分支 `if / else if`，命中那一支把值写进结果临时量。
             // 与 `Value::If` 同一条思路，产物形状也一致。
             Value::Match { scrutinee, arms, .. } => self.emit_match_value(scrutinee, arms),
+            // 赋值表达式：值是**赋进去的值**（eval.rs 的
+            // assignment_as_tail_expression_returns_value）。
+            Value::Assign { target, value, origin } => {
+                self.emit_assign_value(target, value, origin)
+            }
             other => Err(format!("ir_to_c 尚未支持值：{other:?}")),
         }
+    }
+
+    /// 赋值**表达式**（值位置）：值是赋进去的值。
+    ///
+    /// 形态与 `Stmt::Assign` 的下标分支同一条思路，但多一个临时量承载结果：
+    ///
+    /// ```c
+    /// ({ <目标位置/右值里的临时语句>
+    ///    hi_int hi_tN = <右值>;
+    ///    <目标> = hi_tN;
+    ///    hi_tN; })
+    /// ```
+    ///
+    /// 右值只求值**一次**（先落临时量再写回），所以目标与右值里即使有副作用也不会重跑。
+    /// 下标表达式同样先落一次临时量：`xs[i]` 的 `i` 不能因为「写」与「取值」被算两遍
+    /// （与 `Stmt::Assign` 的下标分支同一形状）。
+    ///
+    /// 为什么不在 `lower` 里折成「赋值语句 + 读回」：那样会丢掉「表达式位置」这个约束
+    /// ——实参位置、链式 `p = q = 3`、分支尾值都得靠它；读回还会让下标 / 字段再求值一次。
+    fn emit_assign_value(
+        &mut self,
+        target: &Place,
+        value: &Value,
+        origin: &crate::ir::Origin,
+    ) -> Result<String, String> {
+        // 这些临时语句（目标 / 下标 / 右值里的副作用）必须一起进语句表达式，
+        // 不能留在外层：它们属于这个表达式，挪出去会改变求值顺序与作用域。
+        let start = self.lines.len();
+        // 捕获槽不能重新绑定（0035 §1.4）：与 `Stmt::Assign` 同一句运行时错误。
+        // 只能在**走到这个表达式**时才触发——生成期报错会把从未执行的分支也判死。
+        let captured = match target {
+            Place::Slot(slot) => self.captured_now.contains(&slot.0).then(|| {
+                let line = self.line_of_origin(origin).unwrap_or(0);
+                let shown = self.names.get(&slot.0).cloned().unwrap_or_default();
+                (line, shown)
+            }),
+            _ => None,
+        };
+        // 类型：赋值表达式的值就是写进去的值，所以取**目标位置**的 C 类型；
+        // 位置类型查不到时才按右值形态推（与 `value_ctype_opt` 的兜底顺序一致）。
+        let ctype = self
+            .place_ctype(target)
+            .or_else(|| self.value_ctype_opt(value))
+            .unwrap_or_else(|| "hi_int".to_string());
+        if let Some((line, shown)) = captured {
+            let zero = self.default_return(&ctype);
+            return Ok(format!(
+                "({{ hi_runtime_error({line}, \"闭包不能修改外层绑定 {shown}；要共享状态请用 Cell\"); {zero}; }})"
+            ));
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let out = self.fresh_temp();
+        match target {
+            // 下标：基座与下标表达式各求值一次，进临时量后再写。
+            Place::Index(base, index) => {
+                let base = self.emit_place(base)?;
+                let index_code = self.emit_value(index)?;
+                let value_code = self.emit_value(value)?;
+                parts.extend(self.lines.drain(start..));
+                let index = self.fresh_temp();
+                parts.push(format!("hi_int {index} = {index_code};"));
+                parts.push(format!("{ctype} {out} = {value_code};"));
+                parts.push(format!("{base}.items[{index}] = {out};"));
+            }
+            // 槽 / 字段 / 解引用：位置本身就是左值，直接写。
+            Place::Slot(_) | Place::Field(..) | Place::Deref(_) => {
+                let place = self.emit_place(target)?;
+                let value_code = self.emit_value(value)?;
+                parts.extend(self.lines.drain(start..));
+                parts.push(format!("{ctype} {out} = {value_code};"));
+                parts.push(format!("{place} = {out};"));
+            }
+        }
+        parts.push(format!("{out};"));
+        // 槽的值语义跟着写入值走（打印 / 插值按**当前**值选 hi_print_*）。
+        if let Place::Slot(slot) = target {
+            self.note_value_kind(*slot, value);
+            self.note_container_value(*slot, value);
+        }
+        Ok(format!("({{ {} }})", parts.join("\n")))
     }
 
     fn emit_call(
@@ -3256,6 +3341,13 @@ impl Generator {
                     }
                 }
             }
+            // 赋值表达式：值就是写进去的值，打印器按**目标位置**的 C 类型选。
+            Value::Assign { target, .. } => match self.place_ctype(target).as_deref() {
+                Some("const char*") => "hi_print_str",
+                Some("hi_float") => "hi_print_float",
+                Some("int") => "hi_print_bool",
+                _ => "hi_print_int",
+            },
             _ => return Err("ir_to_c 尚未支持打印该表达式".to_string()),
         };
         Ok(format!("{printed}({arg_code}); hi_nl();"))
