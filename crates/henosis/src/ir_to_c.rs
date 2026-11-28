@@ -2344,17 +2344,24 @@ impl Generator {
                             self.names.insert(slot.0, name.clone());
                             // 类型不能写死 `hi_result`：prelude 里既有 `?` 传播的临时槽，
                             // 也有宏展开带进来的普通 `let tmp = 1;`。按初值形态推断。
+                            // 读槽的初值（`let tmp = <某个槽>`）必须按**被读槽的类型**定，
+                            // 不能落进 `hi_result` 兜底：`primes[count then count += 1]`
+                            // 展开出的临时槽初值正是 `Load(Slot(count))`，兜成 `hi_result`
+                            // 就与使用侧的 `hi_int` 打架（C 编译直接失败）。
                             let ty = match init {
-                                Some(Value::Literal(Literal::Int(_))) => "hi_int",
-                                Some(Value::Literal(Literal::Float(_))) => "hi_float",
+                                Some(Value::Literal(Literal::Int(_))) => "hi_int".to_string(),
+                                Some(Value::Literal(Literal::Float(_))) => "hi_float".to_string(),
                                 Some(Value::Literal(Literal::Text(_)))
-                                | Some(Value::Interpolate { .. }) => "const char*",
-                                Some(Value::Literal(Literal::Bool(_))) => "int",
-                                Some(Value::List { .. }) => "hi_ilist",
-                                Some(Value::Map { .. }) => "hi_map",
-                                _ => "hi_result",
+                                | Some(Value::Interpolate { .. }) => "const char*".to_string(),
+                                Some(Value::Literal(Literal::Bool(_))) => "int".to_string(),
+                                Some(Value::List { .. }) => "hi_ilist".to_string(),
+                                Some(Value::Map { .. }) => "hi_map".to_string(),
+                                Some(Value::Load(place)) => self
+                                    .place_ctype(place)
+                                    .unwrap_or_else(|| "hi_result".to_string()),
+                                _ => "hi_result".to_string(),
                             };
-                            self.slot_types.insert(slot.0, ty.to_string());
+                            self.slot_types.insert(slot.0, ty.clone());
                             self.line(format!("{ty} {name} = {code};"));
                         }
                         Stmt::PropagateIfErr { result, .. } => {

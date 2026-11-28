@@ -11,7 +11,7 @@
 //!
 //! | 测试 | 运行对拍的程序 |
 //! |---|---|
-//! | 本文件 | `examples/runnable` 全部 38 个 + 13 个内联用例 + 9 个跨语料程序 |
+//! | 本文件 | `examples/runnable` 全部 38 个 + 14 个内联用例 + 跨语料程序若干 |
 //! | `native_parity` | 21 个内联程序（三路：解释器 / C / LLVM） |
 //!
 //! 两边都保留：`native_parity` 管 LLVM 与三路一致，本文件管 C 产物在**样例语料**上的语义。
@@ -301,11 +301,18 @@ fn inline_cases_match_the_interpreter() {
         // `Stmt::Expr`，函数体尾值为空。产物里是 `if (n < 2) { return n; } return 0;`，
         // `fib(10)` 静默印 0（解释器 55，LLVM 0）。
         //
-        // 注意：`scenarios/algorithms/02-primes`（索引里的 `then` 副作用）仍不能放进这里——
-        // 它在 C / LLVM 两条路径上都是生成即编译失败，由 `KNOWN_RUNTIME_GAPS` 与全语料测试守着。
         (
             "递归 + 表达式 if 尾表达式",
             "fn fib(n: Integer) -> Integer {\n    if n < 2 then n else fib(n - 1) + fib(n - 2)\n}\nprint(fib(10))\n",
+        ),
+        // 索引里的 `then` 副作用（`examples/scenarios/algorithms/02-primes` 的最小形状）：
+        // `then` 的临时槽初值是一次 `Load(Slot(count))`，C 生成侧 `Value::Sequence` 那条
+        // prelude Decl 的类型推断原先只认字面量 / 列表 / 映射，读槽落进 `hi_result` 兜底，
+        // 于是 `hi_result $then = count;` 与使用侧 `hi_int hi_t2 = $then;` 打架——clang 直接拒绝，
+        // 而同一程序走 LLVM 能构建、输出与解释器一致（2026-11-28 实测）。
+        (
+            "索引里带 then 的副作用",
+            "var xs = [ ... 8 ]\nvar count = 0\nfn fill(n: Integer) -> Integer {\n    for i in 1...n {\n        xs[count then count += 1] = i * 10\n    }\n    count\n}\nprint(fill(3))\nprint(xs)\n",
         ),
     ];
     for (index, (name, src)) in cases.iter().enumerate() {
@@ -372,13 +379,6 @@ const KNOWN_RUNTIME_GAPS: &[&str] = &[
     // 把同一个函数改写成「先 `let r = …`、再赋值、最后 `r`」两路都正确（2026-11-28 实测）。
     // 要修得给 `Value` 加赋值变体（连带两个后端），是另一笔账。
     "scenarios/algorithms/01-unite.henosis",
-    // `primes[count then count += 1] = i`：then 的临时槽在 MIR 里 `ty: Unknown`
-    // （`lower_then` 没登记槽类型），C 生成侧 `Value::Sequence` 那条 prelude Decl 的
-    // 类型推断兜底成 `hi_result`，使用侧又按 `hi_int` 取，clang 报 incompatible type。
-    // **只有 C 路线坏**：同一程序走 `--emit-llvm` 能构建，输出与解释器逐字节一致
-    // （2026-11-28 实测），所以这是 C 生成侧的槽类型兜底，不是共享语义缺口。
-    // 内联用例「索引里带 then 的副作用」覆盖了最小形状。
-    "scenarios/algorithms/02-primes.henosis",
 ];
 
 fn walk_examples() -> Vec<PathBuf> {
