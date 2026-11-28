@@ -34,13 +34,18 @@ test 之所以绿，是因为这些测试被跳过了。
 | `5a4fd2f`+`aacba46` casemeth | 9 | `case_folding` 3 条全清（两后端各一个提交） |
 | `78ee144`+`2475f54`+`dd5d6cf` mapval | 6 | 清 4 条、新增 1 条（`json` 用例上账），后又改成 `#[ignore]` |
 | `d30a4b7`+`207919c` mathfix | **4** | `math_api` 2 条全清（8 项 Math 内建 + 9 个实例方法） |
-| `4ccca03`+`c4ce9b4`+`ca4ec5e` jsonpat | **2** | `map_generic` 与 `native_parity` 的 Json 各 1 条全清 |
+| `4ccca03`+`c4ce9b4`+`ca4ec5e` jsonpat | 2 | `map_generic` 与 `native_parity` 的 Json 各 1 条全清 |
+| `1d8a4cd` allocafix | **1** | `native_parity` 的 alloca 位置（全模块唯一出口 `entry_alloca`） |
 
-## 当前 2 条
+## 当前 1 条
+
+只剩 `record_params.rs:284`：「元素是记录的列表」（`hi_rlist` / `%hi_rlist` 两侧都没有表示）。
+
+## 曾经 2 条
 
 | 文件 | 内容 | 状态 |
 |---|---|---|
-| `native_parity.rs:1355` | `ir_to_llvm` 把 alloca 发在非 entry 块 | **我复现不出来**，见下 |
+| ~~`native_parity.rs:1355`~~ | ✅ `1d8a4cd` 已清（59 处 alloca 全部改走 `entry_alloca`） | — |
 | `record_params.rs:284` | 元素是记录的列表（`hi_rlist` / `%hi_rlist`） | 两侧都没有表示 |
 
 ### 12 条 → 2 条的过程
