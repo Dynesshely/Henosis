@@ -135,35 +135,31 @@ fn parity(name: &str) {
     );
 }
 
-/// `parity()` 同时断言 C 与 LLVM 两条腿，所以下面两条忽略的**唯一**阻塞点在 LLVM 侧。
+/// `docs/stdlib/core/math.md` 的完整 API 面：三路（解释器 / C / LLVM）逐字节对拍。
 ///
-/// **C 腿已经通了**（2026-11-28 实测，`ir_to_c` 侧四处修复落地后）：
+/// 这两条长期是 `#[ignore]`，2026-11-28 一起清零。缺口的位置值得留一笔——
+/// **两条腿各缺一块，而 `#[ignore]` 的文案长期只写着其中一条**：
 ///
-/// - `math-api.henosis` 的 C 腿 50 行 stdout 与解释器逐字节一致；
-/// - `math-error.henosis` 的 C 腿一致（`4: clamp 的下界不能大于上界`，退出码 1）。
+/// - C 腿（`ir_to_c`）：`Math.clamp` 生成时漏传第三个实参（运行时原型要 4 个，
+///   clang 报 too few arguments）；`Math.abs/max/min/clamp` 的返回类别 `T` 被静态表
+///   写成 `hi_int`（`abs(-7.5)` 印 7、`max(9, 3.5)` 印 9）；`Math.sign` 对浮点先
+///   截断再判号（`sign(0.5)` 静默得 0）；`is_result_type` 不认 `hi_fresult`，
+///   于是 `switch Math.sqrt(…) { Ok(v) … }` 报「尚未支持该分支模式」。
+/// - LLVM 腿（`ir_to_llvm`）：缺 `clamp / lcm / pow / powMod / binomial / isPrime /
+///   primes / sqrt` 八项 Math 内建，以及 `n.clamp() / n.lcm() / n.pow() /
+///   n.isEven() / x.floor() / x.sqrt()` 等实例方法。
 ///
-/// 剩下的是 `ir_to_llvm` 的 Math 覆盖面。它目前只有
-/// `abs / sign / round / floor / ceil / trunc / max / min / isqrt / factorial / gcd` 十一个静态项
-/// （见 `ir_to_llvm::emit_builtin` 的 `("Math", …)` 分支），缺：
+/// 教训：`parity()` 断言两条腿，忽略文案一旦只写一条，下一个人就会照着错的
+/// 根因去修（这条记录的就是「文案指向分支模式、根因是类型判定漏项」那一类）。
 ///
-/// | 缺口 | 用例里的位置 |
-/// |---|---|
-/// | `clamp` / `lcm` / `pow` | `Math.clamp(5,1,3)`、`Math.lcm(4,6)`、`Math.pow(2,10)` |
-/// | `powMod` / `binomial` / `isPrime` / `primes` | 数论那一段 |
-/// | `sqrt`（`hi_fresult` 族） | `Math.sqrt(9.0)` 与 `switch Math.sqrt(-1.0) { Ok(v) … }` |
-/// | 实例方法 `n.clamp()` / `n.lcm()` / `n.pow()` / `n.isEven()` / `n.isOdd()` | `n = -7` 那一段 |
-/// | 实例方法 `x.floor()/ceil()/round()/trunc()/sqrt()` | `x = 2.6` 那一段 |
-///
-/// 修 `ir_to_llvm` 之前**不要**把这两条 `#[ignore]` 删掉，也不要把 `parity()` 拆成
-/// 「只断言 C 腿」——那会让测试看起来还在跑、其实测的东西变少了。
+/// 也**不要**为了让它变绿把 `parity()` 拆成「只断言 C 腿」——那会让测试看起来
+/// 还在跑、其实测的东西变少了。
 #[test]
-#[ignore = "C 腿已通；LLVM 腿缺 Math 的 clamp / lcm / pow / powMod / binomial / isPrime / primes / sqrt(hi_fresult) 与实例方法 n.clamp() / x.floor() 等"]
 fn math_api_three_way_matches() {
     parity("math-api.henosis");
 }
 
 #[test]
-#[ignore = "C 腿已通；LLVM 腿缺 Math.clamp（ir_to_llvm 的 Math 分支只有 abs / sign / round / floor / ceil / trunc / max / min / isqrt / factorial / gcd）"]
 fn math_error_path_three_way_matches() {
     parity("math-error.henosis");
 }
