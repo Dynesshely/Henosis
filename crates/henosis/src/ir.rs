@@ -217,6 +217,23 @@ pub enum Value {
         value: Box<Value>,
         origin: Origin,
     },
+    /// `Assign`：赋值表达式（`x = v`、`xs[i] = v`），值是**赋进去的值**。
+    ///
+    /// 它是**表达式**，不是语句：可以出现在任意值位置（分支尾值、实参、链式
+    /// `p = q = 3`）。语义凭证是解释器的 `assignment_as_tail_expression_returns_value`
+    /// （`eval.rs`）——`if x == 1 then 100 else x = 200` 的值是 100，而
+    /// `if x == 2 then 100 else x = 200` 的值是 200。
+    ///
+    /// **不要**折成「赋值语句 + 读回临时槽」：那会丢掉「表达式位置」这个约束——
+    /// 求值顺序（目标与右值谁先）与「能否直接作实参」都会变。
+    ///
+    /// 语句位置仍用 [`Stmt::Assign`]（不产生临时量，产物形状也更贴近旧路径）；
+    /// 两者的区别只在「值是否被使用」，不是两套语义。
+    Assign {
+        target: Place,
+        value: Box<Value>,
+        origin: Origin,
+    },
 }
 
 /// 一个已求值的接收者：避免方法调用把接收者求值两次。

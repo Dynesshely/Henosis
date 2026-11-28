@@ -4096,6 +4096,11 @@ impl Generator {
                 }
                 self.collect_value_map_value_lambdas(value, mir, found);
             }
+            // 赋值表达式：目标位置（下标）与右值都要扫——右值里可能构造 Map 值闭包。
+            Value::Assign { target, value, .. } => {
+                self.collect_place_map_value_lambdas(target, mir, found);
+                self.collect_value_map_value_lambdas(value, mir, found);
+            }
         }
     }
 
@@ -5568,6 +5573,8 @@ impl Generator {
             // comptime / 前置语句（then 展开）：类型由块尾值决定。
             Value::Comptime { value: inner, .. } => self.value_ctype_opt(inner),
             Value::Sequence { value: inner, .. } => self.value_ctype_opt(inner),
+            // 赋值表达式的值 = **写进去的值**，所以类型就是目标位置的类型。
+            Value::Assign { target, .. } => self.place_ctype(target),
         }
     }
 
