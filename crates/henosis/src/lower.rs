@@ -2773,6 +2773,11 @@ impl<'a> Lowerer<'a> {
                 }
                 Self::encode_value_names(value);
             }
+            // 赋值表达式：目标位置里的字段 / 下标名与右值名都要编码。
+            Value::Assign { target, value, .. } => {
+                Self::encode_place_names(target);
+                Self::encode_value_names(value);
+            }
             Value::Interpolate { parts, .. } => {
                 for part in parts {
                     if let crate::ir::InterpPart::Value(expr) = part {

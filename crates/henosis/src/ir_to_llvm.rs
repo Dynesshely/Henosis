@@ -992,6 +992,11 @@ impl<'a> Generator<'a> {
                 }
                 self.collect_value_map_value_lambdas(value, found);
             }
+            // 赋值表达式：目标位置（下标）与右值都要扫（与 C 侧同一份扫描腿）。
+            Value::Assign { target, value, .. } => {
+                self.collect_place_map_value_lambdas(target, found);
+                self.collect_value_map_value_lambdas(value, found);
+            }
         }
     }
 
