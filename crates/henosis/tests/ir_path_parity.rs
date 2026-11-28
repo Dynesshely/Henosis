@@ -41,6 +41,9 @@ const COVERED: &[&str] = &[
     // 顶层闭包被普通函数调用：闭包定义统一排在用户函数之后，调用点在函数体里
     // —— 闭包（`hi_lam_N`）没有前置声明时就是「call to undeclared function」。
     "33-closure-from-function.henosis",
+    // 函数返回 Map 后直接打印：打印回调（hi_valprint_N）的选择依据是 V 的静态类型。
+    // 旧路径按 AST 反推、新路径直接读 MIR 的 Ty::Map，两边都要拿到同一个 V。
+    "34-map-return.henosis",
 ];
 
 fn runnable(name: &str) -> Option<String> {

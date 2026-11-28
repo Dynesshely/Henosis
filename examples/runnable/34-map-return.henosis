@@ -1,0 +1,11 @@
+// intent: 函数返回 Map 后直接打印
+// shows: 返回值路径上的值槽（不是 {a: null, b: null}）
+fn make() -> Map<String, Integer> {
+    let n = {
+        "a": 1
+        "b": 2
+    }
+    n
+}
+
+print(make())
