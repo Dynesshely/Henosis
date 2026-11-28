@@ -46,6 +46,27 @@ pub fn native_runtime() -> &'static str    // NATIVE_RUNTIME
 
 **注意**：`ir.rs` / `lower.rs` / `stdlib_types.rs` 里的 `cbackend::` 引用**全是注释**，只改文案。
 
+### 勘误（2026-11-28，`rtstep1` 实地核对）
+
+上面说「真依赖共 5 处」是**错的**。实际是 **17 处**——漏了 `llvm.rs` 的 12 处。
+
+`llvm.rs` 依赖 `cbackend.rs` 的 4 个 `pub(crate)` 助手：
+
+| 助手（`cbackend.rs`） | `llvm.rs` 里的用处 | 次数 |
+|---|---|---|
+| `unsupported_log_api`（:7564） | `Log.bind` / `Log.attach` 的报错文案 | 4 |
+| `unescape_interpolation`（:7597） | 插值解转义 | 6 |
+| `switch_binding_name`（:7716） | switch 绑定名 | 1 |
+| `switch_arm_value`（:7748） | switch 分支值 | 2 |
+
+**三个后果**：
+
+1. 「改完后 `cbackend.rs` 就无人引用」这个说法**只对 `ir_to_c` 链成立**，对全 crate 不成立。
+2. **第四步两个文件必须同一次提交删掉**——删一个留一个必然编译失败。
+   所以第四步在 `cargo build` 层面**天然不可分割**，没有「先删一半试试」的余地。
+3. 那 4 个助手是纯字符串/Node 处理工具（不用 `Backend` 状态、没有 `&self`），
+   理论上可拆成独立小模块；但既然 `llvm.rs` 一起删，**不必拆**，直接同删。
+
 ## 四、`tests/` 的影响面（11 个文件、约 47 处）
 
 | 文件 | 处数 | 处置 |
