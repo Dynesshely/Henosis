@@ -159,7 +159,7 @@ fn lowercase_declaration_calls_uppercase() {
 }
 
 #[test]
-#[ignore = "ir_to_c 尚未支持内建调用 Math.Abs（L1 退役第二步实测）"]
+#[ignore = "ir_to_llvm 尚未支持内建 Math.Abs（C 侧已通，实测 2026-11-28）"]
 fn static_method_both_spellings() {
     assert_same(
         "static-lower",
@@ -174,7 +174,7 @@ fn static_method_both_spellings() {
 }
 
 #[test]
-#[ignore = "ir_to_c 尚未支持 hi_int 上的方法 abs（L1 退役第二步实测）"]
+#[ignore = "ir_to_llvm 尚未支持 i64 上的方法 abs（C 侧已通，实测 2026-11-28）"]
 fn instance_method_both_spellings() {
     assert_same(
         "instance-lower",
@@ -189,7 +189,7 @@ fn instance_method_both_spellings() {
 }
 
 #[test]
-#[ignore = "ir_to_c 尚未支持类方法 getName（L1 退役第二步实测）"]
+#[ignore = "ir_to_llvm 尚未支持 %hi_cls_Counter 上的方法 getName（C 侧已通，实测 2026-11-28）"]
 fn class_method_both_spellings() {
     assert_same(
         "class-method",
