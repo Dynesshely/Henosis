@@ -1684,6 +1684,20 @@ impl<'a> Generator<'a> {
                     }
                 }
             }
+            // 独立语句块（`then` 展开出的 `{ let t = …; … }`、分区循环体等）：
+            // 只发语句，**不做**「末条表达式即返回值」那一档收尾——那是函数体 /
+            // 分支体的判据（见 `emit_block` 开头的注释）。与 `ir_to_c` 的分工
+            // 一致：那边 `Stmt::Block` 走 `emit_block`，而不是
+            // `emit_body_with_returns`；块尾表达式在这里同样求值后丢弃。
+            Stmt::Block(block) => {
+                for statement in &block.stmts {
+                    self.emit_stmt(statement)?;
+                }
+                if let Some(tail) = &block.tail {
+                    self.emit_value(tail)?;
+                }
+                Ok(())
+            }
             other => Err(format!("ir_to_llvm 尚未支持语句：{other:?}")),
         }
     }
@@ -1705,11 +1719,21 @@ impl<'a> Generator<'a> {
     ///
     /// 语言层的布尔是 `i32`（见 `ir_type_of`），所以要显式比较一次。
     /// 别的一律报错——**不**把任意整数当成布尔悄悄放过。
+    ///
+    /// `i64` 是**列表元素**的表示：`%hi_ilist` 的元素恒为 `i64`，于是
+    /// `not is-composite[i]`、`if xs[i]` 这类「布尔装在整数数组里」的条件
+    /// 拿到的是 `i64`。这不是放行任意整数：0 / 非 0 的判读与 C 侧的
+    /// `if (x)` 同义（解释器只在布尔上定义 `not`，列表元素的值仍是布尔）。
     fn branch_flag(&mut self, condition: String, condition_ty: &str) -> Result<String, String> {
         match condition_ty {
             "i32" => {
                 let temp = self.temp();
                 self.line(format!("{temp} = icmp ne i32 {condition}, 0"));
+                Ok(temp)
+            }
+            "i64" => {
+                let temp = self.temp();
+                self.line(format!("{temp} = icmp ne i64 {condition}, 0"));
                 Ok(temp)
             }
             "i1" => Ok(condition),
@@ -3576,6 +3600,26 @@ impl<'a> Generator<'a> {
                     "%hi_dt_result".to_string(),
                 )
             }
+            // 秒 → 毫秒：越界统一由运行时的 `hi_time_unix_millis` 判（与解释器、
+            // C 侧的 `hi_time_from_unix`、旧 LLVM 路径同一个符号）。
+            ("Time", "fromUnix") | ("DateTime", "fromUnix") => {
+                let seconds = self.builtin_arg(
+                    &rendered,
+                    0,
+                    "i64",
+                    "Time.fromUnix 需要一个整数秒实参",
+                )?;
+                self.declare("declare i64 @hi_time_unix_millis(i64)");
+                let millis = self.temp();
+                self.line(format!(
+                    "{millis} = call i64 @hi_time_unix_millis(i64 {seconds})"
+                ));
+                // 偏移恒为 0（UTC）：fromUnix 没有时区实参（与旧路径同口径）。
+                (
+                    self.build_datetime(&millis, "0"),
+                    "%hi_datetime".to_string(),
+                )
+            }
             ("Time", "duration") => {
                 // 单位只能是字符串字面量（"ms" / "s" / "m" / "h" / "d"），与 C 后端同一条约束。
                 let unit = match args.first().map(|argument| &argument.value) {
@@ -4404,18 +4448,28 @@ impl<'a> Generator<'a> {
                 end.clone()
             };
             self.line(format!("{test}:"));
-            let constant = self.pattern_constant(&arm.pattern, value_ty)?;
-            let loaded = self.temp();
-            self.line(format!(
-                "{loaded} = load {value_ty}, {value_ty}* {slot}"
-            ));
-            let compare = self.temp();
-            self.line(format!(
-                "{compare} = icmp eq {value_ty} {loaded}, {constant}"
-            ));
-            self.line(format!(
-                "br i1 {compare}, label %{arm_label}, label %{next}"
-            ));
+            // `_` 无条件命中：标量这边没有字段可读，命中即跳——判据与
+            // `emit_result_switch` 里那个 `Pattern::Wildcard` 分支**同一套**，
+            // 不是另起一种「通配」语义。
+            match &arm.pattern {
+                crate::ir::Pattern::Wildcard => {
+                    self.line(format!("br label %{arm_label}"));
+                }
+                pattern => {
+                    let constant = self.pattern_constant(pattern, value_ty)?;
+                    let loaded = self.temp();
+                    self.line(format!(
+                        "{loaded} = load {value_ty}, {value_ty}* {slot}"
+                    ));
+                    let compare = self.temp();
+                    self.line(format!(
+                        "{compare} = icmp eq {value_ty} {loaded}, {constant}"
+                    ));
+                    self.line(format!(
+                        "br i1 {compare}, label %{arm_label}, label %{next}"
+                    ));
+                }
+            }
             self.line(format!("{arm_label}:"));
             match &arm.body {
                 crate::ir::MatchBody::Block(block) => self.emit_block(block)?,
@@ -4538,6 +4592,9 @@ impl<'a> Generator<'a> {
     ///
     /// 目前只支持常量模式（`.name`）；带载荷的变体模式（`Ok(v)`）要等
     /// Result 的内存布局落地，这里明确报错而不是猜。
+    ///
+    /// `Wildcard`（`_`）不经过这里：它没有常量可比，由 `emit_switch` 的调用处
+    /// 直接发一条无条件跳转，判据与 `emit_result_switch` 一致。
     fn pattern_constant(
         &mut self,
         pattern: &crate::ir::Pattern,
@@ -5180,6 +5237,42 @@ impl<'a> Generator<'a> {
                     "second" => crate::time::PART_SECOND,
                     _ => crate::time::PART_WEEKDAY,
                 };
+                self.declare("declare i64 @rt_time_part(i64, i64, i32)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i64 @rt_time_part(i64 {millis}, i64 {offset}, i32 {code})"
+                ));
+                Ok((out, "i64".to_string()))
+            }
+            // `t.part(.year)`：选项名是**编译期字面量**（`.year` 在 IR 里落成
+            // `Literal(Text("year"))`，与 `Time.duration` 的单位同一种约束），
+            // 这里映射成 ABI 编号再交给 `rt_time_part`——与 `t.year()` 那个
+            // 属性形态共用同一个运行时符号，两种写法不会各算一遍。
+            ("%hi_datetime", "part") => {
+                let option = match args.first().map(|argument| &argument.value) {
+                    Some(Value::Literal(Literal::Text(text))) => text.clone(),
+                    _ => {
+                        return Err(
+                            "DateTime.part 的选项必须是 .year / .month / .day / .hour / .minute / .second / .weekday"
+                                .to_string(),
+                        )
+                    }
+                };
+                let code = match option.as_str() {
+                    "year" => crate::time::PART_YEAR,
+                    "month" => crate::time::PART_MONTH,
+                    "day" => crate::time::PART_DAY,
+                    "hour" => crate::time::PART_HOUR,
+                    "minute" => crate::time::PART_MINUTE,
+                    "second" => crate::time::PART_SECOND,
+                    "weekday" => crate::time::PART_WEEKDAY,
+                    other => {
+                        return Err(format!(
+                            "part 不认识 .{other}（只支持 .year / .month / .day / .hour / .minute / .second / .weekday）"
+                        ))
+                    }
+                };
+                let (millis, offset) = self.datetime_parts(&receiver_code);
                 self.declare("declare i64 @rt_time_part(i64, i64, i32)");
                 let out = self.temp();
                 self.line(format!(
