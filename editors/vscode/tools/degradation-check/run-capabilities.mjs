@@ -5,7 +5,8 @@
  * A 段（extension 级）：用真进程假服务端激活扩展，断言
  *   1. package.json 与运行时都注册了 henosis.showServerCapabilities / henosis.selectExecutable；
  *   2. 执行能力命令打开的是一份 Markdown 文档（不弹模态框）；
- *   3. 文档包含 serverInfo 与能力摘要（completionProvider 等 7 项）。
+ *   3. 文档包含 serverInfo 与能力摘要，且名单里**每一项都渲染为「已声明」**；
+ *      行名单直接取自 src/capabilities.ts 的 CAPABILITY_PROVIDERS —— 本文件不手写第二份。
  *
  * B 段（client 级）：直接驱动 HenosisLanguageClient，通过 plan.initializeResult 注入
  * capabilities.experimental.henosis.api，断言
@@ -58,7 +59,20 @@ const work = mkdtempSync(path.join(os.tmpdir(), 'henosis-capabilities-'));
 const storageDir = path.join(work, 'storage');
 const fake = createFakeServer(path.join(work, 'fake'));
 
-/** 假服务端声明的能力：serverInfo + 7 项能力各给一个可辨认的取值。 */
+// 能力名单的唯一事实源在 src/capabilities.ts：先打成 CJS，既用来生成第 7 条的断言名单，
+// 也供 D 段的纯函数断言复用（只打一次）。capabilities.ts 不 import vscode，可以离线 require。
+const capabilitiesModule = require(await bundleSource('capabilities.ts', 'capabilities.cjs'));
+/** 扩展要展示的能力项 —— 与 src/capabilities.ts 的 CAPABILITY_PROVIDERS 同一份。 */
+const PROVIDERS = capabilitiesModule.CAPABILITY_PROVIDERS;
+
+/**
+ * 假服务端声明的能力：serverInfo + 名单里每一项各给一个可辨认的取值。
+ *
+ * **注意**：这是本脚本自己造的 `initializeResult`，不是真服务端返回的。
+ * 真服务端的 initialize 声明由 `tools/lsp-smoke/run.mjs` 校验。
+ * 这里把名单**每一项**都声明，是为了让「capabilities.ts 加了项、本 mock 没加」
+ * 立刻表现为文档里的「未声明」并被第 7 条断言抓住 —— 只加一处就是过去漏改的原因。
+ */
 const DECLARED = {
   serverInfo: { name: 'henosis', version: '9.9.9-test' },
   capabilities: {
@@ -68,6 +82,12 @@ const DECLARED = {
     documentSymbolProvider: true,
     hoverProvider: true,
     definitionProvider: true,
+    diagnosticProvider: { interFileDependencies: true, workspaceDiagnostics: false },
+    foldingRangeProvider: true,
+    codeActionProvider: { codeActionKinds: ['quickfix'] },
+    signatureHelpProvider: { triggerCharacters: ['(', ','] },
+    referencesProvider: true,
+    renameProvider: { prepareProvider: true },
     experimental: { henosis: { api: 1 } },
   },
 };
@@ -162,21 +182,23 @@ record(
   '文档 ' + opened.length + ' 份，showTextDocument ' + state.shownDocuments.length + ' 次，文档 ' + content.length + ' 字符',
 );
 
-const rows = [
-  'serverInfo',
-  'completionProvider',
-  'semanticTokensProvider',
-  'documentFormattingProvider',
-  'documentSymbolProvider',
-  'hoverProvider',
-  'definitionProvider',
-  'diagnosticProvider',
-];
+// 行名单来自 capabilities.ts 的 CAPABILITY_PROVIDERS（只有那一处），这里不再手写。
+// 假服务端把名单每一项都声明了，所以某一行显示「未声明 / 已关闭」只有两种可能：
+// capabilities.ts 新加了项而 mock 没给字段，或渲染丢了一行 —— 都要立刻失败。
+const rows = ['serverInfo', ...PROVIDERS];
 const missingRows = rows.filter((row) => !content.includes(row));
+const undeclaredRows = PROVIDERS.filter((name) => {
+  const line = content.split('\n').find((item) => item.startsWith('| ' + name + ' |'));
+  return line === undefined || !line.includes('| 已声明 |');
+});
 record(
-  '7. 文档包含 serverInfo 与 7 项能力摘要',
-  missingRows.length === 0,
-  missingRows.length === 0 ? rows.join(', ') : '缺少 ' + missingRows.join(', '),
+  '7. 文档包含 serverInfo 与全部 ' + String(PROVIDERS.length) + ' 项能力摘要（名单来自 capabilities.ts）',
+  missingRows.length === 0 && undeclaredRows.length === 0,
+  missingRows.length > 0
+    ? '缺少 ' + missingRows.join(', ')
+    : undeclaredRows.length > 0
+      ? '未渲染为「已声明」：' + undeclaredRows.join(', ') + '（mock 的 capabilities 少了字段？）'
+      : rows.join(', '),
 );
 record(
   '8. 文档带上服务端的真实取值（serverInfo.version / triggerCharacters / resolveProvider）',
@@ -358,7 +380,7 @@ record(
 );
 
 // ---- D. 纯函数：未就绪文档 + API 解析（不依赖进程，稳定覆盖边界） ----
-const capabilitiesModule = require(await bundleSource('capabilities.ts', 'capabilities.cjs'));
+// capabilitiesModule 在顶部已打好（第 7 条用的那份），这里复用，不重复 bundle。
 const notReadyDoc = capabilitiesModule.renderCapabilitiesMarkdown({
   available: false,
   degraded: true,

@@ -5,7 +5,8 @@
  * 直接 spawn `<henosis 可执行文件> lsp --stdio`，按 LSP 的 Content-Length 分帧收发 JSON-RPC，
  * 断言阶段二契约（docs/ecosystem/lsp.md）里声明过的能力真的可用：
  *
- *   1. initialize 的 capabilities 含 completionProvider / semanticTokensProvider / documentFormattingProvider
+ *   1. initialize 的 capabilities：键集合与 `crates/henosis/src/lsp.rs` 的声明一致，且名单里每一项
+ *      都由**真服务端**声明、形状正确 —— 名单派生自 `src/capabilities.ts` 与 `lsp.rs`，本文件不手写第二份；
  *   2. didOpen 后收到 textDocument/publishDiagnostics（同一 uri）
  *   3. semanticTokens/full 返回非空 data，且长度是 5 的倍数
  *   4. 服务端声明的 triggerCharacters 不被客户端篡改（只允许服务端给的那些）
@@ -217,6 +218,154 @@ async function pickSample(examplesDir) {
   return { file: fallback, text, name: path.relative(examplesDir, fallback).split(path.sep).join('/') };
 }
 
+// ---- 服务端能力契约（对着真服务端断言）----
+//
+// 期望名单**不在这里手写**：那是同一件事的第 N 份拷贝，过去就是这样漂移的。两处派生：
+//
+//   1. `src/capabilities.ts` 的 `CAPABILITY_PROVIDERS` —— 扩展要展示哪些能力（客户端期待的唯一事实源）；
+//   2. `crates/henosis/src/lsp.rs` 的 `initialize` 分支 —— 服务端**源码里**声明了哪些键。
+//
+// 两者互相独立，缺一不可：只从 `lsp.rs` 派生的话，删掉一个 Provider 声明时期望值会跟着消失，
+// 断言仍然绿（这正是要补的盲区）；只有客户端那份名单才能把「服务端忘了声明」钉成红。
+//
+// 反过来，`capabilities.ts` 会**故意**列出还没实现的能力（好让用户看到缺什么），
+// 所以那几项要显式登记在 NOT_DECLARED_YET 里，断言不能替服务端撒谎。
+
+const LSP_RS_PATH = path.join(REPO_ROOT, 'crates', 'henosis', 'src', 'lsp.rs');
+const CAPABILITIES_TS_PATH = path.join(extensionRoot, 'src', 'capabilities.ts');
+
+const isPlainObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const isNonEmptyStringArray = (value) =>
+  Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === 'string' && item !== '');
+
+/** 把能力取值压成一行，供 PASS/FAIL 摘要使用。 */
+function describeCapabilityValue(value) {
+  const text = value === undefined ? '未声明' : JSON.stringify(value);
+  return text.length > 120 ? text.slice(0, 117) + '…' : text;
+}
+
+/**
+ * 服务端**还没**声明（或按设计不声明）的能力 → 原因。
+ *
+ * 这些项在 `capabilities.ts` 里是故意列出来的，断言必须把它们排除；
+ * 一旦服务端真的声明了其中某一项，脚本会打一行 SKIP 提醒把它从这里删掉，免得登记表烂掉。
+ */
+const NOT_DECLARED_YET = new Map([
+  ['diagnosticProvider', '服务端用 push 诊断（textDocument/publishDiagnostics），lsp.rs 不声明该 Provider'],
+  ['referencesProvider', 'L3 后续项（docs/lsp-references-plan.md），服务端未实现'],
+  ['renameProvider', 'L3 后续项（docs/lsp-references-plan.md），服务端未实现'],
+]);
+
+/**
+ * 形状断言：返回 `undefined` 表示通过，否则返回一句人话。
+ * 不在表里的能力一律要求 `=== true`（LSP 里绝大多数 Provider 的简写形式）。
+ */
+const CAPABILITY_SHAPES = {
+  completionProvider(value) {
+    if (!isPlainObject(value)) return '期望对象（带 triggerCharacters），实际 ' + describeCapabilityValue(value);
+    return isNonEmptyStringArray(value.triggerCharacters)
+      ? undefined
+      : 'triggerCharacters 必须是非空字符串数组，实际 ' + describeCapabilityValue(value.triggerCharacters);
+  },
+  semanticTokensProvider(value) {
+    if (!isPlainObject(value)) return '期望对象（带 legend），实际 ' + describeCapabilityValue(value);
+    const legend = value.legend;
+    if (!isPlainObject(legend)) return '缺少 legend';
+    if (!isNonEmptyStringArray(legend.tokenTypes)) return 'legend.tokenTypes 必须是非空字符串数组';
+    if (!isNonEmptyStringArray(legend.tokenModifiers)) return 'legend.tokenModifiers 必须是非空字符串数组';
+    if (value.full !== true && !isPlainObject(value.full)) return '没有声明 full';
+    return undefined;
+  },
+  codeActionProvider(value) {
+    if (!isPlainObject(value)) return '期望对象（带 codeActionKinds），实际 ' + describeCapabilityValue(value);
+    return isNonEmptyStringArray(value.codeActionKinds) && value.codeActionKinds.includes('quickfix')
+      ? undefined
+      : 'codeActionKinds 必须含 quickfix，实际 ' + describeCapabilityValue(value.codeActionKinds);
+  },
+  signatureHelpProvider(value) {
+    if (!isPlainObject(value)) return '期望对象（带 triggerCharacters），实际 ' + describeCapabilityValue(value);
+    if (!isNonEmptyStringArray(value.triggerCharacters)) return 'triggerCharacters 必须是非空字符串数组';
+    if (value.retriggerCharacters !== undefined && !isNonEmptyStringArray(value.retriggerCharacters)) {
+      return 'retriggerCharacters 存在时必须是非空字符串数组';
+    }
+    return undefined;
+  },
+};
+
+const describeBooleanProvider = (value) =>
+  value === true ? undefined : '期望 === true，实际 ' + describeCapabilityValue(value);
+
+/**
+ * 从 `lsp.rs` 里抽出 `initialize` 的 capabilities 对象的**顶层键**。
+ *
+ * 扫描时跳过字符串字面量与注释：`"("` 这类触发字符本身含括号，不跳过就会把深度数乱。
+ * 只收「深度 = 2」的键 —— 深度 1 是 capabilities 的 `vec![`，2 是一层 `("键".into(), 值)` 元组，
+ * 更深的对象（legend / triggerCharacters）不是顶层键。
+ */
+function parseCapabilityKeys(source) {
+  const anchor = source.indexOf('"capabilities".into(),');
+  if (anchor < 0) return { keys: [], error: '找不到 "capabilities".into(), 锚点' };
+  const objectStart = source.indexOf('Json::Obj(vec![', anchor);
+  if (objectStart < 0) return { keys: [], error: '找不到 capabilities 的对象起始' };
+  const open = source.indexOf('[', objectStart);
+  if (open < 0) return { keys: [], error: '找不到 capabilities 的数组起始' };
+  const keys = [];
+  let depth = 0;
+  let index = open;
+  while (index < source.length) {
+    const char = source[index];
+    if (char === '/' && source[index + 1] === '/') {
+      const newline = source.indexOf('\n', index);
+      index = newline < 0 ? source.length : newline + 1;
+      continue;
+    }
+    if (char === '/' && source[index + 1] === '*') {
+      const end = source.indexOf('*/', index + 2);
+      index = end < 0 ? source.length : end + 2;
+      continue;
+    }
+    if (char === '"') {
+      const end = source.indexOf('"', index + 1);
+      if (end < 0) break;
+      if (depth === 2 && /^\s*\.into\(\)/.test(source.slice(end + 1, end + 12))) {
+        keys.push(source.slice(index + 1, end));
+      }
+      index = end + 1;
+      continue;
+    }
+    if (char === '[' || char === '(' || char === '{') {
+      depth += 1;
+    } else if (char === ']' || char === ')' || char === '}') {
+      depth -= 1;
+      if (depth === 0) break;
+    }
+    index += 1;
+  }
+  return { keys, error: undefined };
+}
+
+/** `src/capabilities.ts` 的 CAPABILITY_PROVIDERS —— 扩展侧唯一的能力名单。 */
+async function loadExpectedProviders() {
+  const source = await fs.readFile(CAPABILITIES_TS_PATH, 'utf8');
+  const block = /export const CAPABILITY_PROVIDERS\s*=\s*\[([\s\S]*?)\]\s*as const;/.exec(source);
+  if (block === null) {
+    throw new Error('无法从 ' + CAPABILITIES_TS_PATH + ' 解析 CAPABILITY_PROVIDERS（导出写法变了？）');
+  }
+  const names = [...block[1].matchAll(/'([A-Za-z]+)'/g)].map((match) => match[1]);
+  if (names.length === 0) throw new Error('CAPABILITY_PROVIDERS 解析出 0 项');
+  return names;
+}
+
+/** `lsp.rs` 的 initialize 分支里声明的 capabilities 顶层键。 */
+async function loadSourceDeclaredKeys() {
+  const { keys, error } = parseCapabilityKeys(await fs.readFile(LSP_RS_PATH, 'utf8'));
+  if (error !== undefined || keys.length === 0) {
+    throw new Error('无法从 ' + LSP_RS_PATH + ' 解析 capabilities 的键：' + (error ?? '解析出 0 项'));
+  }
+  return keys;
+}
+
 /** 故意写乱的样例：只有重排版才会改变缩进与运算符空格。 */
 // 故意不带结尾换行：默认格式化（format_source）至少会补上它，
 // 因此即使不做重排版也能拿到 TextEdit；重排版则会进一步改缩进与运算符空格。
@@ -376,22 +525,85 @@ async function main() {
       workspaceFolders: [{ uri: pathToFileURL(REPO_ROOT).toString(), name: 'henosis' }],
     });
     const capabilities = init?.result?.capabilities ?? {};
-    const missing = [];
-    if (capabilities.completionProvider === undefined) missing.push('completionProvider');
-    if (capabilities.semanticTokensProvider === undefined) missing.push('semanticTokensProvider');
-    if (capabilities.documentFormattingProvider !== true) missing.push('documentFormattingProvider');
+
+    // 1. 键集合：lsp.rs 源码里声明的键与 initialize 实际返回的键必须一一对应。
+    // 两个方向都抓 —— 源码有而返回缺（真服务端漏声明）、返回有而源码无（源码与实现分叉）。
+    let sourceKeys = [];
+    let sourceError = '';
+    try {
+      sourceKeys = await loadSourceDeclaredKeys();
+    } catch (error) {
+      sourceError = error instanceof Error ? error.message : String(error);
+    }
+    const responseKeys = isPlainObject(capabilities) ? Object.keys(capabilities) : [];
+    const missingKeys = sourceKeys.filter((name) => !responseKeys.includes(name));
+    const unexpectedKeys = responseKeys.filter((name) => !sourceKeys.includes(name));
     record(
-      '1. initialize 声明 completion / semanticTokens / formatting',
-      init !== undefined && init.error === undefined && missing.length === 0,
+      '1. initialize 返回 capabilities，且键集合与 crates/henosis/src/lsp.rs 的声明一致',
+      init !== undefined &&
+        init.error === undefined &&
+        isPlainObject(capabilities) &&
+        sourceError === '' &&
+        missingKeys.length === 0 &&
+        unexpectedKeys.length === 0,
       init === undefined
         ? '没有收到 initialize 响应'
-        : missing.length > 0
-          ? '缺少 ' + missing.join(', ')
-          : 'serverInfo ' + JSON.stringify(init.result.serverInfo ?? {}),
+        : init.error !== undefined
+          ? '返回错误：' + JSON.stringify(init.error)
+          : sourceError !== ''
+            ? sourceError
+            : missingKeys.length > 0 || unexpectedKeys.length > 0
+              ? '源码有而返回缺：' +
+                (missingKeys.join(', ') || '无') +
+                '；返回有而源码无：' +
+                (unexpectedKeys.join(', ') || '无')
+              : 'serverInfo ' + JSON.stringify(init.result.serverInfo ?? {}) + '，' + String(responseKeys.length) + ' 个键',
     );
     if (init === undefined || init.error !== undefined) {
       throw new Error('initialize 失败，后续断言无法进行');
     }
+
+    // 1a…：名单里每一项都必须由**真服务端**声明、且形状正确。
+    // 名单来自 src/capabilities.ts（客户端期待）而不是本文件；删掉 lsp.rs 的声明会让这里变红。
+    const expectedProviders = await loadExpectedProviders();
+    for (const [index, name] of expectedProviders.entries()) {
+      const label = '1' + String.fromCharCode('a'.charCodeAt(0) + index);
+      const pending = NOT_DECLARED_YET.get(name);
+      if (pending !== undefined) {
+        console.log(
+          'SKIP  ' +
+            label +
+            '. ' +
+            name +
+            '  —  ' +
+            pending +
+            (capabilities[name] === undefined
+              ? ''
+              : '（服务端已声明，请把它从 NOT_DECLARED_YET 删掉并补形状断言）'),
+        );
+        continue;
+      }
+      const shape = CAPABILITY_SHAPES[name] ?? describeBooleanProvider;
+      const problem = shape(capabilities[name]);
+      record(
+        label + '. ' + name + ' 由真服务端声明且形状正确',
+        problem === undefined,
+        problem ?? describeCapabilityValue(capabilities[name]),
+      );
+    }
+
+    // 扩展是按键取值的：版本门禁读 api，didOpen/didChange 按整文档同步处理。
+    const serverApiVersion = capabilities.experimental?.henosis?.api;
+    record(
+      '1y. experimental.henosis.api 是正整数（扩展版本门禁依赖它）',
+      Number.isInteger(serverApiVersion) && serverApiVersion >= 1,
+      describeCapabilityValue(serverApiVersion),
+    );
+    record(
+      '1z. textDocumentSync === 1（扩展按整文档同步处理 didOpen / didChange）',
+      capabilities.textDocumentSync === 1,
+      describeCapabilityValue(capabilities.textDocumentSync),
+    );
 
     // 记录 triggerCharacters，第 4 项断言用。
     const serverTriggers = capabilities.completionProvider?.triggerCharacters ?? [];
