@@ -434,7 +434,6 @@ print(DateTime.fromUnix(1795368605).format(Time.Constants.Iso8601Z))
 // 只是值类型换成 Number / Boolean。
 
 #[test]
-#[ignore = "ir_to_c 尚未支持 Float 作 Map 值；ir_to_llvm 尚未支持 %hi_map.values（L1 退役第二步实测）"]
 fn map_values_number() {
     let src = r#"let m: Map<Text, Number> = { "pi": 3.5 }
 let vs = m.values()
@@ -445,7 +444,6 @@ print(vs)
 }
 
 #[test]
-#[ignore = "ir_to_c 尚未支持 Bool 作 Map 值；ir_to_llvm 尚未支持 %hi_map.values（L1 退役第二步实测）"]
 fn map_values_boolean() {
     let src = r#"let m: Map<Text, Boolean> = { "ok": true }
 let vs = m.values()
