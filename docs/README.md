@@ -4,6 +4,7 @@
 |---|---|
 | [roadmap.md](roadmap.md) | **单一事实源**：做到哪、还剩什么、下一步先做什么 |
 | [long-term-plan.md](long-term-plan.md) | **分层目标**：L1–L4 的进入条件与可验证判据 |
+| [lsp-references-plan.md](lsp-references-plan.md) | **L3 方案**：references / rename / signatureHelp 的复用点与风险 |
 | [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
 | [handoff-cell-backends.md](handoff-cell-backends.md) | **交接**：`Cell` 的原生后端支持（未完成） |
