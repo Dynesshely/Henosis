@@ -2,7 +2,7 @@
 //!
 //! 已实现：initialize / didOpen / didChange / didClose（诊断）、formatting、
 //! documentSymbol、completion（基础）、hover（声明 + 内置词法）、semanticTokens、
-//! definition、signatureHelp、references（单文件）、shutdown / exit。
+//! definition、signatureHelp、references（单文件）、rename（单文件）、shutdown / exit。
 //! 未实现：codeAction。
 
 use crate::fmt::{format_source, normalize_spacing, reindent};
@@ -112,6 +112,20 @@ fn respond(id: Option<&Json>, result: Json) -> String {
 
 fn empty_object() -> Json {
     Json::Obj(Vec::new())
+}
+
+/// JSON-RPC 2.0 错误响应。
+///
+/// 用到它的只有 rename 的「拒绝」一类（新名字非法 / 会冲突）：请求本身合法，是执行失败，
+/// 所以用 LSP 的 `RequestFailed` 而不是 `InvalidParams`——编辑器会把 message 显示给用户。
+fn error_response(id: Option<&Json>, code: f64, message: &str) -> String {
+    let id = id.cloned().unwrap_or(Json::Null);
+    format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":{},\"message\":{}}}}}",
+        json::render(&id),
+        json::render(&Json::Num(code)),
+        json::render(&Json::Str(message.to_string()))
+    )
 }
 
 /// 语言服务器跨请求保存的状态：打开中的文档 + initialize 传入的格式化选项。
@@ -224,6 +238,12 @@ fn handle(
                         ("definitionProvider".into(), Json::Bool(true)),
                         // 引用查找（单文件）。跨文件是后续独立一步（docs/lsp-references-plan.md Step 4）。
                         ("referencesProvider".into(), Json::Bool(true)),
+                        // 重命名（单文件）。prepareRename 让编辑器按 F2 时先问「这里能不能改」
+                        // 并拿到当前写法当占位符；不能改的位置回 null（规范定义的「不可重命名」）。
+                        (
+                            "renameProvider".into(),
+                            Json::Obj(vec![("prepareProvider".into(), Json::Bool(true))]),
+                        ),
                         // 签名提示：左括号与逗号触发；retrigger 让编辑器在继续敲逗号时重新请求。
                         // 扩展侧没有 middleware 过滤，声明了就会自动转发（client.ts 是裸 LanguageClient）。
                         (
@@ -443,6 +463,36 @@ fn handle(
                 id,
                 Json::Arr(references(text, &uri, &position, include_declaration)),
             )]
+        }
+        "textDocument/prepareRename" => {
+            let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Null)] };
+            let position = params.get("position").cloned().unwrap_or(Json::Null);
+            let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Null)] };
+            // 规范里「不能重命名」就是 null：编辑器会直接禁用 F2；
+            // 抛错误反而会被当成服务端故障。所以这里不产生 error 响应。
+            vec![respond(
+                id,
+                prepare_rename(text, &position).unwrap_or(Json::Null),
+            )]
+        }
+        "textDocument/rename" => {
+            let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Null)] };
+            let position = params.get("position").cloned().unwrap_or(Json::Null);
+            let new_name = params
+                .get("newName")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string();
+            let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Null)] };
+            match rename(text, &uri, &position, &new_name) {
+                RenameOutcome::Edit(edit) => vec![respond(id, edit)],
+                RenameOutcome::NotRenameable => vec![respond(id, Json::Null)],
+                // 新名字非法 / 会冲突：请求本身合法但执行失败，走 RequestFailed，
+                // 编辑器会把 message 原样显示给用户（比笼统的「重命名失败」有用）。
+                RenameOutcome::Rejected(message) => {
+                    vec![error_response(id, REQUEST_FAILED, &message)]
+                }
+            }
         }
         "textDocument/documentSymbol" => {
             let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Arr(Vec::new()))] };
@@ -1199,6 +1249,72 @@ fn location_json(text: &str, uri: &str, start: usize, end: usize) -> Json {
     ])
 }
 
+/// 光标处的符号下标：先在声明名区间里反查，再从 `resolve` 的结果里找。
+///
+/// references 与 rename / prepareRename **共用这一份定位**（计划 §3.1 的「定位只有一处」），
+/// 各自不要另写一套「光标落在哪个名字上」的判定。
+fn symbol_at_position(
+    text: &str,
+    parsed: &ParseResult,
+    table: &SymbolTable,
+    resolution: &crate::symbols::Resolution,
+    position: &Json,
+) -> Option<usize> {
+    let byte = position_to_byte(text, position);
+    // 光标在声明上时从声明名区间反查，在引用上时从 resolve 的那一条取 target。
+    declaration_symbol_at(text, parsed, table, byte).or_else(|| {
+        resolution
+            .resolved
+            .iter()
+            .find(|entry| token_at(parsed, entry.start, byte))
+            .map(|entry| entry.target)
+    })
+}
+
+/// 一组符号在源码里的出现位置：声明名（可选）+ `resolve` 给出的全部 `Name` 引用。
+///
+/// **符号身份用符号表下标**，不是名字：`targets` 里的每个下标都算同一组，
+/// 其余符号的引用一概不收（同名不同符号不能混，见下一条注释的用例）。
+///
+/// 区间只来自 `decl_name_span` 与 token 的字节区间——**不按字符串搜索**：
+/// 注释与字符串里的同名文本根本不是 token（计划 §2.2d）。成员名、命名实参标签、
+/// 类型注解另有来源（见 `rename_spans`）。
+fn occurrence_spans(
+    text: &str,
+    parsed: &ParseResult,
+    table: &SymbolTable,
+    resolution: &crate::symbols::Resolution,
+    targets: &[usize],
+    include_declarations: bool,
+) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = resolution
+        .resolved
+        .iter()
+        .filter(|entry| targets.contains(&entry.target))
+        .filter_map(|entry| {
+            parsed
+                .tokens
+                .get(entry.start)
+                .map(|token| (token.start, token.end))
+        })
+        .collect();
+    if include_declarations {
+        for &target in targets {
+            let Some(symbol) = table.symbols.get(target) else { continue };
+            let (start, end) =
+                crate::symbols::decl_name_span(text, &parsed.tokens, symbol.start, &symbol.name);
+            // 取不到真正的名字 token（例如整段文本的导入绑定）时宁可不给声明位置，
+            // 也不给一个盖住关键字 / `show` 的区间。
+            if start < end && text.get(start..end) == Some(symbol.name.as_str()) {
+                spans.push((start, end));
+            }
+        }
+    }
+    spans.sort_unstable();
+    spans.dedup();
+    spans
+}
+
 /// textDocument/references 的结果（**单文件**，见 docs/lsp-references-plan.md Step 2）。
 ///
 /// **符号身份 = 符号表下标**，不是名字。同名不同符号是这里最容易做错的地方：
@@ -1216,47 +1332,460 @@ fn location_json(text: &str, uri: &str, start: usize, end: usize) -> Json {
 /// `math.add(...)`、导入名一律返回**空数组**（`resolve` 是文件内解析，成员名根本
 /// 没有 `Name` 节点）——不猜，比猜错安全（计划 §2.1 的「Step 2 明确不覆盖」）。
 fn references(text: &str, uri: &str, position: &Json, include_declaration: bool) -> Vec<Json> {
-    let byte = position_to_byte(text, position);
     let parsed = parse(text);
     let table = collect(&parsed.root);
     let resolution = crate::symbols::resolve(&parsed.root, &table);
-    // 光标在声明上时从声明名区间反查，在引用上时从 resolve 的那一条取 target。
-    let target = declaration_symbol_at(text, &parsed, &table, byte).or_else(|| {
-        resolution
-            .resolved
-            .iter()
-            .find(|entry| token_at(&parsed, entry.start, byte))
-            .map(|entry| entry.target)
-    });
-    let Some(target) = target else { return Vec::new() };
-    let mut spans: Vec<(usize, usize)> = resolution
-        .resolved
-        .iter()
-        .filter(|entry| entry.target == target)
-        .filter_map(|entry| {
-            parsed
-                .tokens
-                .get(entry.start)
-                .map(|token| (token.start, token.end))
-        })
-        .collect();
-    if include_declaration {
-        if let Some(symbol) = table.symbols.get(target) {
-            let (start, end) =
-                crate::symbols::decl_name_span(text, &parsed.tokens, symbol.start, &symbol.name);
-            // 取不到真正的名字 token（例如整段文本的导入绑定）时宁可不给声明位置，
-            // 也不给一个盖住关键字 / `show` 的区间。
-            if start < end && text.get(start..end) == Some(symbol.name.as_str()) {
-                spans.push((start, end));
-            }
-        }
-    }
-    spans.sort_unstable();
-    spans.dedup();
-    spans
+    let Some(target) = symbol_at_position(text, &parsed, &table, &resolution, position) else {
+        return Vec::new();
+    };
+    occurrence_spans(text, &parsed, &table, &resolution, &[target], include_declaration)
         .into_iter()
         .map(|(start, end)| location_json(text, uri, start, end))
         .collect()
+}
+
+// ---- rename ----
+
+/// LSP 3.17 的 `ErrorCodes.RequestFailed`（-32803）：请求合法但执行失败。
+/// 编辑器会把 `message` 原样显示给用户，正好用来解释「这次改名为什么被拒绝」。
+const REQUEST_FAILED: f64 = -32803.0;
+
+/// 一次改名的三种结局，与 LSP 的三种返回语义一一对应，不能混用。
+enum RenameOutcome {
+    /// 可以改：下发的 `WorkspaceEdit`
+    Edit(Json),
+    /// 这个位置不可重命名 → 响应 `null`（规范定义的「不能改」）
+    NotRenameable,
+    /// 拒绝 → `RequestFailed` 错误，理由给用户看
+    Rejected(String),
+}
+
+/// 会出现在 `Type` 节点里的声明种类（类型名不是 `Name` 节点，见 `type_reference_spans`）。
+const TYPE_KINDS: &[&str] = &["type", "record", "class", "interface", "view"];
+
+/// rename 的作用单元：光标处符号 + **同作用域里同名**的声明。
+///
+/// 裁决（task-71）：改名改的是「名字」本身，所以同名的重载必须一起改——
+/// 只改一条重载会让「两个同名函数变成一个改了名、一个没改」。函数的「同名」走
+/// `overload::same_fn_name`（0004 首字母折叠：`GetName` 与 `getName` 是同一个名字），
+/// 其余符号按字面相等；函数与非函数互不归组（`fn size` 与 `let size` 是两回事）。
+///
+/// **必须限同作用域**：不同作用域里的同名变量是遮蔽关系而不是同一个名字
+/// （references 的用例 `same_name_in_another_function_is_a_different_symbol` 钉住了这条），
+/// 改 `f` 里的 `x` 不能连带 `g` 里的 `x`。
+fn rename_group(table: &SymbolTable, target: usize) -> Vec<usize> {
+    let Some(anchor) = table.symbols.get(target) else {
+        return Vec::new();
+    };
+    table
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, symbol)| {
+            if symbol.scope != anchor.scope {
+                return false;
+            }
+            if anchor.kind == "fn" {
+                symbol.kind == "fn" && crate::overload::same_fn_name(&symbol.name, &anchor.name)
+            } else {
+                symbol.kind != "fn" && symbol.name == anchor.name
+            }
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// 「这一类声明能不能改名」的统一判定：不能改时给出一句理由。
+///
+/// 两种情况都是「节点层面定位不到使用处，只能改一半」的硬伤，所以明确拒绝而不是
+/// 下发半个编辑——半个编辑就是改坏用户的代码：
+/// - **成员名**（`todo.title` / `self.helper()`）：`Member::text` 带前导点，没有 `Name` 节点；
+/// - **导入子句里的名字**：`ImportBinding::text` 是整段 `show add`，属于跨文件重命名（Step 4）。
+fn rename_blocker(parsed: &ParseResult, table: &SymbolTable, group: &[usize]) -> Option<String> {
+    for &index in group {
+        let Some(symbol) = table.symbols.get(index) else { continue };
+        if symbol.kind == "import" {
+            return Some(format!(
+                "`{}` 出现在 import 子句里：跨文件重命名尚未支持（docs/lsp-references-plan.md Step 4）",
+                symbol.name
+            ));
+        }
+        if is_type_body_member(parsed, symbol) {
+            return Some(format!(
+                "`{}` 是类型体里的成员：成员名的使用处（`todo.{}` / `self.{}()`）在语法树里没有独立的 `Name` 节点，改名会只改声明、改不到使用处，故单文件 rename 暂不支持",
+                symbol.name, symbol.name, symbol.name
+            ));
+        }
+    }
+    None
+}
+
+/// 声明是不是**类型体里的成员**（`record` / `class` / `interface` 里的字段或方法）。
+///
+/// 判据是「声明节点**直接**挂在 `type-body` 块的子节点里」：只看直接父层，
+/// 方法体里声明的嵌套函数不是成员。
+fn is_type_body_member(parsed: &ParseResult, symbol: &crate::symbols::Symbol) -> bool {
+    fn walk(node: &Node, start: usize, parent_is_type_body: bool) -> Option<bool> {
+        if node.start == start && matches!(node.kind, NodeKind::Field | NodeKind::Fn) {
+            return Some(parent_is_type_body);
+        }
+        let child_is_member =
+            node.kind == NodeKind::Block && node.text.as_deref() == Some("type-body");
+        node.children
+            .iter()
+            .find_map(|child| walk(child, start, child_is_member))
+    }
+    walk(&parsed.root, symbol.start, false).unwrap_or(false)
+}
+
+/// 新名字是不是一个**标识符**：判据来自 lexer，不在这里手写字符规则
+/// （计划 §2.2b：不能拿 `is_word_char` 这种文本层启发式当语法规则）。
+///
+/// 返回 `Some(理由)` 表示不能用作名字。
+fn identifier_problem(raw: &str) -> Option<String> {
+    use crate::lexer::TokenKind;
+    if raw.is_empty() {
+        return Some("新名字不能为空".to_string());
+    }
+    let Ok(tokens) = crate::lexer::lex(raw) else {
+        return Some(format!("`{raw}` 不是合法标识符：词法分析失败"));
+    };
+    // 词法上必须**恰好一个 Ident token，且盖满整段输入**：
+    // 这一条同时挡掉空串、纯数字、含空格、含标点的情况。
+    let significant: Vec<&crate::lexer::Token> = tokens
+        .iter()
+        .filter(|token| {
+            !matches!(
+                token.kind,
+                TokenKind::Whitespace | TokenKind::Newline | TokenKind::Comment | TokenKind::Eof
+            )
+        })
+        .collect();
+    match significant.as_slice() {
+        [token] if token.kind == TokenKind::Ident && token.start == 0 && token.end == raw.len() => {}
+        _ => {
+            return Some(format!(
+                "`{raw}` 不是合法标识符：名字必须是一条词法上的标识符（允许字母、数字、`_` 与 `-`，不能以数字开头，不能含空格或标点）"
+            ));
+        }
+    }
+    // 关键字与内建类型名同样不能当名字：词表只有 parser 一处，不在 LSP 里另抄。
+    if crate::parser::keyword_list().iter().any(|keyword| *keyword == raw) {
+        return Some(format!("`{raw}` 是关键字，不能当作名字"));
+    }
+    if builtin_type_names().iter().any(|name| name == raw)
+        || type_alias_pairs().iter().any(|(alias, _)| alias == raw)
+    {
+        return Some(format!("`{raw}` 是内建类型名（或它的别名），不能当作名字"));
+    }
+    None
+}
+
+/// 类型名出现在 `Type` 节点里（`fn f(u: User)`、`List<User>`、`-> User`）：
+/// 那不是 `Name` 节点，`resolve` 不会给出它。按节点补上——否则改类型名只改声明，
+/// 使用处的注解还指着旧名，直接把代码改坏。
+fn type_reference_spans(
+    parsed: &ParseResult,
+    table: &SymbolTable,
+    group: &[usize],
+) -> Vec<(usize, usize)> {
+    let mut names: Vec<&str> = Vec::new();
+    for &index in group {
+        let Some(symbol) = table.symbols.get(index) else { continue };
+        if TYPE_KINDS.contains(&symbol.kind) {
+            names.push(symbol.name.as_str());
+        }
+    }
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    collect_type_spans(&parsed.root, &parsed.tokens, &names, &mut spans);
+    spans
+}
+
+fn collect_type_spans(
+    node: &Node,
+    tokens: &[crate::lexer::Token],
+    names: &[&str],
+    out: &mut Vec<(usize, usize)>,
+) {
+    if node.kind == NodeKind::Type {
+        if let Some(text) = node.text.as_deref() {
+            if names.contains(&text) {
+                if let Some(token) = tokens.get(node.start) {
+                    out.push((token.start, token.end));
+                }
+            }
+        }
+    }
+    for child in &node.children {
+        collect_type_spans(child, tokens, names, out);
+    }
+}
+
+/// 形参改名时，命名实参的标签要一起改。
+///
+/// `f(w: 2)` 里的 `w` 是 `Param::text`，**不是 `Name` 节点**，`resolve` 不会给出它。
+/// 只改形参名而标签留着旧名，调用点就绑不上——这是「按节点改」覆盖不到的一处，
+/// 必须补上（计划 §2.3 的探针 p1：`Param w w: 2`）。
+fn named_argument_spans(
+    parsed: &ParseResult,
+    table: &SymbolTable,
+    resolution: &crate::symbols::Resolution,
+    group: &[usize],
+) -> Vec<(usize, usize)> {
+    let params: Vec<&crate::symbols::Symbol> = group
+        .iter()
+        .filter_map(|&index| table.symbols.get(index))
+        .filter(|symbol| symbol.kind == "param")
+        .collect();
+    if params.is_empty() {
+        return Vec::new();
+    }
+    // 形参属于哪个函数：在 AST 里找「直接包含这个 Param 节点的 Fn」，再把那个 Fn 的
+    // 关键字 token 对回符号表。不能拿 scope 反查——形参在函数的**子**作用域里，
+    // 而 fn 符号本身在父作用域，两者 scope 不同。
+    let owners: Vec<usize> = params
+        .iter()
+        .filter_map(|param| owning_fn_start(&parsed.root, param.start))
+        .filter_map(|start| {
+            table
+                .symbols
+                .iter()
+                .position(|symbol| symbol.kind == "fn" && symbol.start == start)
+        })
+        .collect();
+    let names: Vec<&str> = params.iter().map(|param| param.name.as_str()).collect();
+    let mut spans = Vec::new();
+    collect_named_argument_spans(&parsed.root, parsed, resolution, &owners, &names, &mut spans);
+    spans
+}
+
+/// 包含某个形参声明的 `Fn` 节点的关键字 token 下标。
+fn owning_fn_start(node: &Node, param_start: usize) -> Option<usize> {
+    if node.kind == NodeKind::Fn
+        && node
+            .children
+            .iter()
+            .any(|child| child.kind == NodeKind::Param && child.start == param_start)
+    {
+        return Some(node.start);
+    }
+    node.children
+        .iter()
+        .find_map(|child| owning_fn_start(child, param_start))
+}
+
+fn collect_named_argument_spans(
+    node: &Node,
+    parsed: &ParseResult,
+    resolution: &crate::symbols::Resolution,
+    owners: &[usize],
+    names: &[&str],
+    out: &mut Vec<(usize, usize)>,
+) {
+    if node.kind == NodeKind::Call {
+        if let Some(callee) = node.children.first() {
+            if callee.kind == NodeKind::Name {
+                let target = resolution
+                    .resolved
+                    .iter()
+                    .find(|entry| entry.start == callee.start)
+                    .map(|entry| entry.target);
+                if target.map(|target| owners.contains(&target)).unwrap_or(false) {
+                    for argument in node.children.iter().skip(1) {
+                        if argument.kind != NodeKind::Param {
+                            continue;
+                        }
+                        // 位置实参的 `Param::text` 是 None，只有命名实参有标签。
+                        let Some(label) = argument.text.as_deref() else { continue };
+                        if !names.contains(&label) {
+                            continue;
+                        }
+                        if let Some(token) = parsed.tokens.get(argument.start) {
+                            out.push((token.start, token.end));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for child in &node.children {
+        collect_named_argument_spans(child, parsed, resolution, owners, names, out);
+    }
+}
+
+/// rename 要改的**全部**位置：声明名 + `Name` 引用 + 命名实参标签 + 类型注解。
+fn rename_spans(
+    text: &str,
+    parsed: &ParseResult,
+    table: &SymbolTable,
+    resolution: &crate::symbols::Resolution,
+    group: &[usize],
+) -> Vec<(usize, usize)> {
+    let mut spans = occurrence_spans(text, parsed, table, resolution, group, true);
+    spans.extend(named_argument_spans(parsed, table, resolution, group));
+    spans.extend(type_reference_spans(parsed, table, group));
+    spans.sort_unstable();
+    spans.dedup();
+    spans
+}
+
+/// 改名后同一作用域里是否还留着**另一个**同名声明。
+///
+/// `duplicates` 只覆盖函数 / 类型的重复定义；变量允许重复声明（后声明取代前值），
+/// 所以「把 `b` 改成已存在的 `a`」不会进 duplicates，却会让原来的 `a` 被遮蔽——
+/// 那同样是改坏代码，必须一起拒绝。函数按 0004 折叠判定（`same_fn_name`）。
+fn same_scope_conflict(table: &SymbolTable, group: &[usize], new_name: &str) -> Option<String> {
+    let anchor = table.symbols.get(*group.first()?)?;
+    let renaming_functions = anchor.kind == "fn";
+    let scopes: Vec<usize> = group
+        .iter()
+        .filter_map(|&index| table.symbols.get(index).map(|symbol| symbol.scope))
+        .collect();
+    table
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !group.contains(index))
+        .find(|(_, symbol)| {
+            scopes.contains(&symbol.scope)
+                && if renaming_functions {
+                    symbol.kind == "fn" && crate::overload::same_fn_name(&symbol.name, new_name)
+                } else {
+                    symbol.kind != "fn" && symbol.name == new_name
+                }
+        })
+        .map(|(_, symbol)| format!("{} `{}`", symbol.kind, symbol.name))
+}
+
+/// 把若干互不重叠的区间一次性替换成同一段文本。
+///
+/// 输入必须已排序（`rename_spans` 已排序去重）；遇到重叠 / 越界就跳过后面那一处，
+/// 宁可少改也不要拼出重复文本。
+fn replace_spans(text: &str, spans: &[(usize, usize)], replacement: &str) -> String {
+    let mut out = String::with_capacity(text.len() + spans.len() * replacement.len());
+    let mut cursor = 0usize;
+    for &(start, end) in spans {
+        if start < cursor || end > text.len() || start > end {
+            continue;
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str(replacement);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// 一条 `TextEdit`：range 覆盖**标识符本身**（UTF-16 码元），newText 是新名字。
+fn rename_edit(text: &str, start: usize, end: usize, new_name: &str) -> Json {
+    let (line, character) = offset_position(text, start);
+    let (end_line, end_character) = offset_position(text, end);
+    Json::Obj(vec![
+        (
+            "range".into(),
+            range_json(line, character, end_line, end_character),
+        ),
+        ("newText".into(), Json::Str(new_name.to_string())),
+    ])
+}
+
+/// `WorkspaceEdit.changes`：uri → 一组 `TextEdit`。
+///
+/// 返回的是**规范里的 WorkspaceEdit 对象**，不是自定义结构：
+/// 客户端（含其它语言的 LSP 客户端）只认这个形状（LSP 3.17 §textDocument/rename）。
+fn workspace_edit(uri: &str, edits: Vec<Json>) -> Json {
+    Json::Obj(vec![(
+        "changes".into(),
+        Json::Obj(vec![(uri.to_string(), Json::Arr(edits))]),
+    )])
+}
+
+/// `textDocument/prepareRename`：`{range, placeholder}`，不可改名时返回 `None` → `null`。
+fn prepare_rename(text: &str, position: &Json) -> Option<Json> {
+    let parsed = parse(text);
+    let table = collect(&parsed.root);
+    let resolution = crate::symbols::resolve(&parsed.root, &table);
+    let target = symbol_at_position(text, &parsed, &table, &resolution, position)?;
+    let group = rename_group(&table, target);
+    if group.is_empty() || rename_blocker(&parsed, &table, &group).is_some() {
+        return None;
+    }
+    let cursor = position_to_byte(text, position);
+    let (start, end) = rename_spans(text, &parsed, &table, &resolution, &group)
+        .into_iter()
+        .find(|&(start, end)| start <= cursor && cursor <= end)?;
+    let (line, character) = offset_position(text, start);
+    let (end_line, end_character) = offset_position(text, end);
+    Some(Json::Obj(vec![
+        (
+            "range".into(),
+            range_json(line, character, end_line, end_character),
+        ),
+        // 占位符是**光标处那一种写法**：折叠名场景下声明写 `GetName`、调用点写 `getName`，
+        // 用户正在改的是他看见的那个（改完以后全部统一成新名字）。
+        (
+            "placeholder".into(),
+            Json::Str(text.get(start..end)?.to_string()),
+        ),
+    ]))
+}
+
+/// `textDocument/rename` 的全部决策。
+fn rename(text: &str, uri: &str, position: &Json, new_name: &str) -> RenameOutcome {
+    let parsed = parse(text);
+    let table = collect(&parsed.root);
+    let resolution = crate::symbols::resolve(&parsed.root, &table);
+    let Some(target) = symbol_at_position(text, &parsed, &table, &resolution, position) else {
+        return RenameOutcome::NotRenameable;
+    };
+    let group = rename_group(&table, target);
+    if group.is_empty() {
+        return RenameOutcome::NotRenameable;
+    }
+    if let Some(problem) = rename_blocker(&parsed, &table, &group) {
+        return RenameOutcome::Rejected(problem);
+    }
+    if let Some(problem) = identifier_problem(new_name) {
+        return RenameOutcome::Rejected(problem);
+    }
+    let spans = rename_spans(text, &parsed, &table, &resolution, &group);
+    if spans.is_empty() {
+        return RenameOutcome::NotRenameable;
+    }
+    let edited = replace_spans(text, &spans, new_name);
+    // 自校验（计划 §2.2c）：改完**重新 parse + collect**。
+    let after = parse(&edited);
+    if after.diags.len() > parsed.diags.len() {
+        return RenameOutcome::Rejected(format!(
+            "改名为 `{new_name}` 后解析诊断由 {} 条变成 {} 条，已拒绝这次改动",
+            parsed.diags.len(),
+            after.diags.len()
+        ));
+    }
+    let after_table = collect(&after.root);
+    // duplicates 是 `symbols::collect` 对「同作用域重名」的判定；函数名比较走
+    // `symbols::same_declaration` → `overload::same_fn_name`（0004 首字母折叠）。
+    // 所以这里**不必也不该**再拿 `==` 比较名字：数一数有没有变多就够了。
+    if after_table.duplicates.len() > table.duplicates.len() {
+        return RenameOutcome::Rejected(format!(
+            "改名为 `{new_name}` 后同作用域出现重复定义（duplicates {} → {} 条），已拒绝这次改动",
+            table.duplicates.len(),
+            after_table.duplicates.len()
+        ));
+    }
+    if let Some(conflict) = same_scope_conflict(&table, &group, new_name) {
+        return RenameOutcome::Rejected(format!(
+            "改名为 `{new_name}` 会与同作用域的 {conflict} 冲突，已拒绝这次改动"
+        ));
+    }
+    let edits: Vec<Json> = spans
+        .iter()
+        .map(|&(start, end)| rename_edit(text, start, end, new_name))
+        .collect();
+    RenameOutcome::Edit(workspace_edit(uri, edits))
 }
 
 /// `record` 字段表最多显示的条数；其余归入「… 另有 N 个」。
@@ -3046,4 +3575,447 @@ mod references_tests {
         assert!(matches!(provider, Json::Bool(true)), "{provider:?}");
     }
 }
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    /// 拼多行源码：避免在测试里写转义，字节位置也更好数。
+    fn lines(items: &[&str]) -> String {
+        let mut out = String::new();
+        for item in items {
+            out.push_str(item);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// rename 的三种结局，与 LSP 的三种返回语义一一对应。
+    #[derive(Debug)]
+    enum Outcome {
+        /// 可以改：下发的 WorkspaceEdit
+        Edit(Json),
+        /// 这个位置不可重命名（响应 null）
+        NotRenameable,
+        /// 拒绝：RequestFailed 错误，消息给用户看
+        Rejected(String),
+    }
+
+    /// 走完整条 LSP 路径（docs → handle → JSON），与 references 的用例同一套做法。
+    fn rename_at(text: &str, byte: usize, new_name: &str) -> Outcome {
+        let (line, character) = offset_position(text, byte);
+        let uri = "file:///rename.henosis";
+        let mut state = ServerState::default();
+        state.docs.insert(uri.to_string(), text.to_string());
+        let params = json::parse(&format!(
+            r#"{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":{line},"character":{character}}},"newName":{}}}"#,
+            json::render(&Json::Str(new_name.to_string()))
+        ))
+        .unwrap();
+        let out = handle(
+            "textDocument/rename",
+            &params,
+            &mut state,
+            Some(&Json::Num(1.0)),
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        let response = json::parse(&out[0]).expect("rename 响应要是合法 JSON");
+        if let Some(error) = response.get("error") {
+            return Outcome::Rejected(
+                error
+                    .get("message")
+                    .and_then(|message| message.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            );
+        }
+        let result = response.get("result").expect("响应必须带 result");
+        if matches!(result, Json::Null) {
+            return Outcome::NotRenameable;
+        }
+        Outcome::Edit(result.clone())
+    }
+
+    /// 把 WorkspaceEdit 应用到原文。
+    ///
+    /// range 用**被测代码自己的** position_to_byte 反算字节：这样断言里写的是
+    /// 「改完应该长什么样」，不用手数每一处列号；而 UTF-16 列算错时反算出来的位置
+    /// 也会错——所以这个断言同时守着「编辑区间按 UTF-16 码元」这条硬约束。
+    fn apply(text: &str, edit: &Json) -> String {
+        let changes = edit.get("changes").expect("WorkspaceEdit 必须带 changes");
+        let Json::Obj(files) = changes else {
+            panic!("changes 必须是对象：{changes:?}");
+        };
+        let mut spans: Vec<(usize, usize, String)> = Vec::new();
+        for (_, edits) in files {
+            for item in edits.as_arr() {
+                let range = item.get("range").expect("编辑必须带 range");
+                let byte_at = |key: &str| {
+                    let side = range.get(key).expect("range 要有起止");
+                    position_to_byte(text, side)
+                };
+                assert_eq!(
+                    range.get("start").and_then(|side| side.get("line")),
+                    range.get("end").and_then(|side| side.get("line")),
+                    "标识符不跨行"
+                );
+                let new_text = item
+                    .get("newText")
+                    .and_then(|value| value.as_str())
+                    .expect("编辑必须带 newText")
+                    .to_string();
+                spans.push((byte_at("start"), byte_at("end"), new_text));
+            }
+        }
+        spans.sort_by_key(|(start, _, _)| *start);
+        let mut out = String::new();
+        let mut cursor = 0usize;
+        for (start, end, new_text) in spans {
+            assert!(start >= cursor, "编辑区间不能重叠");
+            out.push_str(&text[cursor..start]);
+            out.push_str(&new_text);
+            cursor = end;
+        }
+        out.push_str(&text[cursor..]);
+        out
+    }
+
+    /// 期望「可以改名」并返回改完的源码。
+    fn renamed(text: &str, byte: usize, new_name: &str) -> String {
+        match rename_at(text, byte, new_name) {
+            Outcome::Edit(edit) => apply(text, &edit),
+            other => panic!("期望可以改名，实际 {other:?}"),
+        }
+    }
+
+    /// 场景 1：重命名函数 —— 声明 + 所有调用点都改，注释 / 字符串里的同名文本不动。
+    #[test]
+    fn renaming_a_function_rewrites_declarations_and_calls_only() {
+        let src = lines(&[
+            "fn area(w: Integer, h: Integer) -> Integer => w * h",
+            "// area 在注释里只是字，不是引用",
+            "fn main() {",
+            "    let a = area(1, 2)",
+            "    let b = area(3, 4)",
+            "    print(\"area\")",
+            "}",
+        ]);
+        let expected = src
+            .replace("fn area(", "fn size_of(")
+            .replace("area(1, 2)", "size_of(1, 2)")
+            .replace("area(3, 4)", "size_of(3, 4)");
+        // 在调用点改
+        assert_eq!(renamed(&src, src.find("area(1").unwrap(), "size_of"), expected);
+        // 在声明上改必须得到同一份结果
+        assert_eq!(renamed(&src, src.find("area(").unwrap(), "size_of"), expected);
+    }
+
+    /// 场景 2：重命名局部变量 —— 只改本作用域（声明 + 本函数里的引用）。
+    #[test]
+    fn renaming_a_local_variable_touches_only_its_own_scope() {
+        let src = lines(&[
+            "fn f() -> Integer {",
+            "    let count = 1",
+            "    count",
+            "}",
+            "fn g() -> Integer {",
+            "    let count = 2",
+            "    count",
+            "}",
+        ]);
+        let expected = lines(&[
+            "fn f() -> Integer {",
+            "    let n = 1",
+            "    n",
+            "}",
+            "fn g() -> Integer {",
+            "    let count = 2",
+            "    count",
+            "}",
+        ]);
+        assert_eq!(renamed(&src, src.find("count = 1").unwrap(), "n"), expected);
+    }
+
+    /// 场景 3：另一函数里的同名变量**不受影响**（按符号表下标，不按名字）。
+    #[test]
+    fn a_same_named_variable_in_another_function_is_untouched() {
+        let src = lines(&[
+            "fn f() -> Integer {",
+            "    let count = 1",
+            "    count",
+            "}",
+            "fn g() -> Integer {",
+            "    let count = 2",
+            "    count",
+            "}",
+        ]);
+        // 在 g 的引用处改，f 里的 count 一处都不能动
+        let result = renamed(&src, src.rfind("count").unwrap(), "total");
+        assert!(result.contains("let count = 1"), "{result}");
+        assert!(result.contains("let total = 2"), "{result}");
+        assert_eq!(result.matches("count").count(), 2, "{result}");
+    }
+
+    /// 场景 4：新名与已有符号冲突 —— 自校验必须拒绝（不能把两条声明合成一条）。
+    #[test]
+    fn renaming_onto_an_existing_name_is_rejected() {
+        let src = lines(&[
+            "fn alpha() -> Integer => 1",
+            "fn beta() -> Integer => 2",
+            "fn main() -> Integer => alpha() + beta()",
+        ]);
+        match rename_at(&src, src.find("fn beta").unwrap() + 3, "alpha") {
+            Outcome::Rejected(message) => assert!(message.contains("alpha"), "{message}"),
+            other => panic!("与已有函数同名必须拒绝，实际 {other:?}"),
+        }
+        // 变量同理：改成同作用域里已存在的名字会遮蔽原来的声明
+        let locals = lines(&[
+            "fn f() -> Integer {",
+            "    let a = 1",
+            "    let b = 2",
+            "    a + b",
+            "}",
+        ]);
+        match rename_at(&locals, locals.find("b = 2").unwrap(), "a") {
+            Outcome::Rejected(message) => assert!(message.contains("a"), "{message}"),
+            other => panic!("与已有变量同名必须拒绝，实际 {other:?}"),
+        }
+    }
+
+    /// 场景 5：非法新名 —— 空、含空格、纯数字、关键字、内建类型名，全部拒绝。
+    #[test]
+    fn invalid_new_names_are_rejected() {
+        let src = lines(&["fn area() -> Integer => 1", "fn main() -> Integer => area()"]);
+        let at = src.find("fn area").unwrap() + 3;
+        for bad in ["", "two words", "123", "area()", "let", "Integer"] {
+            match rename_at(&src, at, bad) {
+                Outcome::Rejected(message) => {
+                    assert!(!message.trim().is_empty(), "拒绝理由为空：{bad}");
+                }
+                other => panic!("非法名字 {bad} 应被拒绝，实际 {other:?}"),
+            }
+        }
+        // 合法名字必须放行：连字符标识符是 0008 的正规写法
+        assert!(renamed(&src, at, "area-of").contains("fn area-of"));
+    }
+
+    /// 场景 6：注释与字符串里出现同名 —— **不改**。
+    ///
+    /// 这是「按节点改」与「字符串全局替换」的分界线：全局替换会把这三处一起改掉。
+    #[test]
+    fn comment_and_string_occurrences_are_never_edited() {
+        let src = lines(&[
+            "fn area() -> Integer => 1",
+            "// area 在注释里，不是引用",
+            "fn main() {",
+            "    let s = \"area\"",
+            "    print(area())",
+            "}",
+        ]);
+        let result = renamed(&src, src.find("fn area").unwrap() + 3, "size");
+        assert!(result.contains("// area 在注释里，不是引用"), "{result}");
+        assert!(result.contains("\"area\""), "{result}");
+        assert!(result.contains("print(size())"), "{result}");
+    }
+
+    /// 场景 7：重载 —— 同名不同签名的声明**一起改**（task-71 的裁决）。
+    #[test]
+    fn overload_declarations_with_the_same_name_are_renamed_together() {
+        let src = lines(&[
+            "fn area(w: Integer) -> Integer => w",
+            "fn area(w: Integer, h: Integer) -> Integer => w * h",
+            "fn main() -> Integer => area(2) + area(2, 3)",
+        ]);
+        let result = renamed(&src, src.rfind("fn area").unwrap() + 3, "size");
+        assert_eq!(result, src.replace("area", "size"));
+        // 两条声明都还在（没有把一条重载吞掉）
+        assert_eq!(result.matches("fn size(").count(), 2, "{result}");
+    }
+
+    /// 0004 首字母折叠：在调用点 getName() 上改名，声明 GetName 要一起改。
+    #[test]
+    fn renaming_through_a_folded_name_rewrites_the_declaration() {
+        let src = lines(&[
+            "fn GetName() -> Integer => 1",
+            "fn main() -> Integer => getName()",
+        ]);
+        let result = renamed(&src, src.find("getName()").unwrap(), "read_name");
+        assert!(result.contains("fn read_name()"), "{result}");
+        assert!(!result.contains("GetName"), "{result}");
+        assert!(!result.contains("getName"), "{result}");
+    }
+
+    /// 含 emoji 的行：编辑区间必须按 **UTF-16 码元**算。
+    ///
+    /// offset_position 曾经按 chars().count() 算列：这一行里 emoji 占 2 个码元、
+    /// 1 个 char，列号会差 1 —— 对 rename 就是**把源码改坏**（计划 §2.2a）。
+    #[test]
+    fn edits_on_a_line_with_emoji_use_utf16_columns() {
+        let src = lines(&[
+            "fn area() -> Integer => 1",
+            "fn main() {",
+            "    print(\"😀\", area())",
+            "}",
+        ]);
+        assert_eq!(
+            renamed(&src, src.find("area()").unwrap(), "size"),
+            src.replace("area", "size")
+        );
+    }
+
+    /// 命名实参的标签是 Param::text，不是 Name 节点：改形参名必须一起改。
+    #[test]
+    fn renaming_a_parameter_rewrites_named_argument_labels() {
+        let src = lines(&[
+            "fn area(width: Integer) -> Integer => width",
+            "fn main() -> Integer => area(width: 2)",
+        ]);
+        assert_eq!(
+            renamed(&src, src.find("width").unwrap(), "w"),
+            lines(&[
+                "fn area(w: Integer) -> Integer => w",
+                "fn main() -> Integer => area(w: 2)",
+            ])
+        );
+    }
+
+    /// 类型名出现在 Type 节点里（不是 Name 节点）：注解必须跟着改。
+    #[test]
+    fn renaming_a_type_rewrites_annotations() {
+        let src = lines(&[
+            "record User {",
+            "    name: Text",
+            "}",
+            "fn f(u: User) -> List<User> => [u]",
+        ]);
+        assert_eq!(
+            renamed(&src, src.find("User").unwrap(), "Person"),
+            src.replace("User", "Person")
+        );
+    }
+
+    /// map 字面量的键是**表达式**（{ id: 1 } 取变量 id 的值当键），所以它是真引用：
+    /// 改名时必须一起改，但注释 / 字符串里的同名不动。
+    #[test]
+    fn a_bare_name_map_key_is_a_real_reference() {
+        let src = lines(&[
+            "fn main() {",
+            "    let id = 5",
+            "    let m: Map<Integer, Integer> = { id: 1 }",
+            "    print(id)",
+            "    print(m)",
+            "}",
+        ]);
+        let result = renamed(&src, src.find("id = 5").unwrap(), "key");
+        assert!(result.contains("{ key: 1 }"), "{result}");
+        assert!(result.contains("print(key)"), "{result}");
+    }
+
+    /// 成员名（类型体里的字段 / 方法）**拒绝**，不给半个编辑。
+    #[test]
+    fn renaming_a_type_body_member_is_refused() {
+        let src = lines(&[
+            "record Todo {",
+            "    title: Text",
+            "}",
+            "fn f(todo: Todo) -> Text => todo.title",
+        ]);
+        match rename_at(&src, src.find("title").unwrap(), "name") {
+            Outcome::Rejected(message) => assert!(message.contains("成员"), "{message}"),
+            other => panic!("成员改名必须拒绝，实际 {other:?}"),
+        }
+    }
+
+    /// import 子句里的名字（`as math` 的别名）属于跨文件重命名：拒绝，不改半个。
+    #[test]
+    fn renaming_an_import_binding_is_refused() {
+        let src = lines(&[
+            "import demo.math as math show add, double",
+            "fn main() -> Integer => add(1, 2)",
+        ]);
+        match rename_at(&src, src.find("as math").unwrap() + 3, "m") {
+            Outcome::Rejected(message) => assert!(message.contains("import"), "{message}"),
+            other => panic!("导入别名改名必须拒绝，实际 {other:?}"),
+        }
+    }
+
+    /// 空白 / 注释上的光标：不可重命名（null），不是错误；改成同名是空编辑、不是错误。
+    #[test]
+    fn positions_without_a_symbol_are_not_renameable() {
+        let src = lines(&["fn f() -> Integer => 1", "// f 只是注释", ""]);
+        assert!(matches!(
+            rename_at(&src, src.find("// f").unwrap() + 3, "g"),
+            Outcome::NotRenameable
+        ));
+        assert!(matches!(
+            rename_at(&src, src.len(), "g"),
+            Outcome::NotRenameable
+        ));
+        match rename_at(&src, src.find("fn f").unwrap() + 3, "f") {
+            Outcome::Edit(edit) => assert_eq!(apply(&src, &edit), src, "改成同名应当原样返回"),
+            other => panic!("改成同名应当是空编辑，实际 {other:?}"),
+        }
+    }
+
+    /// prepareRename：给出**名字本身**的区间与当前写法。
+    #[test]
+    fn prepare_rename_reports_the_identifier_range() {
+        let src = lines(&["fn area() -> Integer => 1", "fn main() -> Integer => area()"]);
+        let area = src.rfind("area").unwrap();
+        let (line, character) = offset_position(&src, area);
+        let uri = "file:///rename.henosis";
+        let mut state = ServerState::default();
+        state.docs.insert(uri.to_string(), src.clone());
+        let params = json::parse(&format!(
+            r#"{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":{line},"character":{character}}}}}"#
+        ))
+        .unwrap();
+        let out = handle(
+            "textDocument/prepareRename",
+            &params,
+            &mut state,
+            Some(&Json::Num(1.0)),
+        );
+        let response = json::parse(&out[0]).expect("prepareRename 响应要是合法 JSON");
+        let result = response.get("result").expect("响应必须带 result");
+        assert_eq!(
+            result.get("placeholder").and_then(|value| value.as_str()),
+            Some("area"),
+            "{result:?}"
+        );
+        let range = result.get("range").expect("prepareRename 必须带 range");
+        let point = |side: &str| {
+            let value = range.get(side).expect("range 要有起止");
+            (
+                value.get("line").and_then(|v| v.as_usize()).expect("缺 line"),
+                value
+                    .get("character")
+                    .and_then(|v| v.as_usize())
+                    .expect("缺 character"),
+            )
+        };
+        assert_eq!(point("start"), (line, character), "起点必须落在名字上");
+        assert_eq!(point("end"), (line, character + 4), "终点必须正好是名字之后");
+    }
+
+    /// initialize 必须声明 renameProvider（带 prepareProvider）。
+    #[test]
+    fn initialize_advertises_rename_with_prepare() {
+        let mut state = ServerState::default();
+        let params = json::parse("{}").unwrap();
+        let out = handle("initialize", &params, &mut state, Some(&Json::Num(1.0)));
+        let response = json::parse(&out[0]).expect("initialize 响应要是合法 JSON");
+        let provider = response
+            .get("result")
+            .and_then(|result| result.get("capabilities"))
+            .and_then(|capabilities| capabilities.get("renameProvider"))
+            .expect("没声明 renameProvider");
+        assert_eq!(
+            provider.get("prepareProvider"),
+            Some(&Json::Bool(true)),
+            "{provider:?}"
+        );
+    }
+}
+
 
