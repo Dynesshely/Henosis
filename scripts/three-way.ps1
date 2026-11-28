@@ -74,9 +74,15 @@ try {
     }
 
     $rows = @()
+    $missing = @()
     foreach ($name in $Files) {
-        $source = Join-Path $root ("examples/runnable/" + $name)
-        if (-not (Test-Path $source)) { continue }
+        # 允许传「examples/runnable 下的文件名」或「仓库相对路径」。
+        #
+        # 原来只拼 examples/runnable/，传别的目录会静默 continue——
+        # 那是「不知道的失败」：调用方以为传了就比了，其实一条都没跑。
+        # 现在找不到就写进 $missing，最后统一报错。
+        $source = if ($name -match "[\\/]") { Join-Path $root $name } else { Join-Path $root ("examples/runnable/" + $name) }
+        if (-not (Test-Path $source)) { $missing += $name; continue }
         # 解释器：语义基准
         $reference = Invoke-Split $exe @('run', $source)
         # C 后端
@@ -94,11 +100,17 @@ try {
             else { 'C 与 LLVM 都不一致' }
         $rows += [pscustomobject]@{ Name = $name; Verdict = $verdict }
     }
+    if ($missing.Count -gt 0) {
+        Write-Host '找不到这些用例（不是静默跳过，报错）：'
+        $missing | ForEach-Object { Write-Host ('  ' + $_) }
+        Write-Host ''
+    }
     $rows | Group-Object Verdict | Sort-Object Name | ForEach-Object {
         "{0,-18} {1,3}" -f $_.Name, $_.Count | Write-Host
     }
     Write-Host ''
     $bad = $rows | Where-Object { $_.Verdict -ne '三路一致' }
+    if ($missing.Count -gt 0) { exit 1 }
     if ($bad) {
         Write-Host '需要看的用例：'
         $bad | ForEach-Object { Write-Host ("  {0,-26} {1}" -f $_.Name, $_.Verdict) }
