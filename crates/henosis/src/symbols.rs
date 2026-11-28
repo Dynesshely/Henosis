@@ -239,21 +239,31 @@ pub fn collect(root: &Node) -> SymbolTable {
 /// 这样各声明种类的差异不必在这里重复一遍。找不到时（名字带反引号、
 /// `ImportBinding` 的整段文本之类）回退到 `start` 指向的 token。
 pub fn decl_name_byte(src: &str, tokens: &[Token], start: usize, name: &str) -> usize {
+    decl_name_span(src, tokens, start, name).0
+}
+
+/// 声明名在源码里的字节区间 `(start, end)`。
+///
+/// 与 `decl_name_byte` 同一份查找逻辑：references 需要的不只是起点，
+/// 还要**标识符本身的终点**（LSP 的 `Location.range` 只覆盖名字，不覆盖整行）。
+/// 回退时区间的终点就是那个回退 token 的终点，因此调用方若要「只接受真正的名字」，
+/// 应自己比较 `src[start..end] == name`。
+pub fn decl_name_span(src: &str, tokens: &[Token], start: usize, name: &str) -> (usize, usize) {
     // 声明名最多往后跳几个 token（现有语法里始终是 1，留余量给装饰写法）。
     const LOOKAHEAD: usize = 3;
     let token_text = |token: &Token| src.get(token.start..token.end).unwrap_or("");
     let Some(head) = tokens.get(start) else {
-        return 0;
+        return (0, 0);
     };
     if token_text(head) == name {
-        return head.start;
+        return (head.start, head.end);
     }
     for token in tokens.iter().skip(start + 1).take(LOOKAHEAD) {
         if token_text(token) == name {
-            return token.start;
+            return (token.start, token.end);
         }
     }
-    head.start
+    (head.start, head.end)
 }
 
 fn kind_name(node: &Node, parent: Option<NodeKind>) -> Option<&'static str> {
@@ -504,6 +514,32 @@ mod tests {
                 symbol.kind,
                 symbol.name,
                 &src[byte..(byte + 8).min(src.len())]
+            );
+        }
+    }
+
+    /// references 要的是**标识符本身的区间**：终点必须正好在名字之后，
+    /// 不能停在下一个 token 上（`fn f(a: Integer)` 里 `a` 的区间只能是 `a`）。
+    #[test]
+    fn decl_name_span_covers_exactly_the_identifier() {
+        let src = concat!(
+            "fn f(a: Integer) -> Integer => a\n",
+            "let x = 1\n",
+            "record R { field: Integer }\n",
+            "class C(let r: Integer) { fn m() {} }\n",
+            "type T = A | B\n",
+        );
+        let parsed = parse(src);
+        let table = collect(&parsed.root);
+        assert!(!table.symbols.is_empty());
+        for symbol in &table.symbols {
+            let (start, end) = decl_name_span(src, &parsed.tokens, symbol.start, &symbol.name);
+            assert_eq!(
+                &src[start..end],
+                symbol.name.as_str(),
+                "{} {:?} 的声明名区间不对",
+                symbol.kind,
+                symbol.name
             );
         }
     }
