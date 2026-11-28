@@ -599,22 +599,20 @@ fn both_backends_encode_identifiers_identically() {
 
 /// 相邻混排（a-_b）会被编码拦下：宁可报错，也不静默生成可能撞名的符号。
 ///
-/// **#[ignore] 的原因（L1 退役第二步实测）**：这条语义**只存在于旧直译路径**。
-/// `names::encode_tree` 在 AST 上编码时才检查 is_ambiguous；MIR 路径的
-/// `lower::encode_mir_names` 直接调 `names::encode_ident`，**没有这道检查**。
-/// 实测 `henosis build`（C / LLVM 两条腿）对 `a-_b` 都成功生成产物——
-/// 而这正是本测试要拦的「静默生成可能撞名的符号」。
-/// 修复点在 `src/lower.rs`（不在本步骤的可改范围内）；修好后去掉 ignore。
-#[ignore = "MIR 下降的 encode_mir_names 缺 is_ambiguous 检查：新路径对 a-_b 静默生成产物"]
+/// 检查点在 `lower_source` 的**入口**（下降之前）：MIR 是两个原生后端共读的一层，
+/// 名字编码也只发生一次（`encode_mir_names`），所以这道诊断只能有一处——
+/// 两个后端都拿不到可生成的 MIR，效果等于「两条腿都拒绝」。
+/// 同时钉住行号：诊断必须指回源码第 1 行，而不是只给字节区间。
 #[test]
-fn ambiguous_identifier_is_rejected_by_both_backends() {
+fn ambiguous_identifier_is_rejected_before_both_backends() {
     let src = "fn a-_b() -> Integer { 1 }\nmain() { print(a-_b()) }\n";
-    let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
-    let c_error = henosis::ir_to_c::compile(&mir).expect_err("C 路径必须拒绝相邻混排的标识符");
-    let ll_error =
-        henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 路径必须拒绝相邻混排的标识符");
-    for error in [c_error, ll_error] {
-        assert!(error.contains("相邻"), "报错文案不对：{error}");
+    let error = henosis::lower::lower_source(src).expect_err("下降必须拒绝相邻混排的标识符");
+    for expected in ["相邻", "第 1 行", "a-_b"] {
+        assert!(
+            error.message.contains(expected),
+            "报错缺「{expected}」：{}",
+            error.message
+        );
     }
 }
 
@@ -1042,12 +1040,24 @@ fn dot_name_arm_does_not_swallow_next_line() {
 /// Json 的六个构造器模式（`JsonObject(fields)` 之类）不受 `.name` 常量模式影响：
 /// 它们仍按运行时种类编号分派，不走文本比较。
 ///
-/// **#[ignore] 的原因（L1 退役第二步实测）**：本用例的错误分支写 `Json.Constants.Null`，
-/// 而 MIR 路径的下降不支持「类型名.常量」这一形态——实测报
-/// `下降到 MIR 失败: 109..113: 未定义的变量 Json`（解释器与旧直译路径都正常）。
-/// 缺的是 `src/lower.rs` 对 `Json.Constants.*` 的构造/常量处理，不在本步骤的可改范围内。
-/// 修好后去掉 ignore（断言把 Json 种类分派钉在两条新路径的产物上，不能删）。
-#[ignore = "MIR 下降不支持 Json.Constants.Null：本用例的错误分支触发「未定义的变量 Json」"]
+/// **#[ignore] 的原因（task-54 实测；原记录只写到第 1 条，实际是三处缺口，缺一处都过不了）**：
+///
+/// | # | 位置 | 实测报错 |
+/// |---|---|---|
+/// | 1 | `lower.rs` 的值位置成员访问 | `Json.Constants.Null` 按字段链下降，报「未定义的变量 Json」 |
+/// | 2 | `ir_to_c` 的 switch 分支模式 | `ir_to_c 尚未支持该分支模式：Variant { name: "JsonObject", payload: … }` |
+/// | 3 | `ir_to_llvm` 的值位置 switch | `只支持整数 / 文本 / 结果聚合型被匹配值（实际是 %hi_json*）` |
+///
+/// 第 1 条在 task-54 修成了**明确诊断**（`MIR 路径尚不支持 Json.Constants.Null`）：
+/// 根因确实是「值位置成员访问没有认类型名开头的点名字」，而不是缺一个值变体；
+/// 同族的 `Math.` / `Integer.` / `Time.Constants.*` 已按旧路径同一张常量表折叠成字面量。
+/// 但 JSON 的 null 是**值**（`hi_json_null_value()`），与语言层表示缺席的 `null` 不同
+/// （json.md 明说不互相隐式转换），折成 `Literal::Null` 就是静默错值——真要支持得给 MIR
+/// 加常量表示并在两个后端各发一次运行时调用。
+/// 第 2、3 条是后端缺口：`hi_json_kind_value` 的构造器种类分派两个旧直译后端都有，
+/// 两个 MIR 后端都没有；不在 task-54 的写范围内（`ir_to_llvm` 当时由 `llvmmatch` 修改）。
+/// 三处全齐后才能去掉 ignore——断言把 Json 种类分派钉在两条新路径的产物上，不能删。
+#[ignore = "Json 构造器模式在 MIR 路线缺三处：Json.Constants.Null 的常量表示 / ir_to_c 的 Json 种类分支模式 / ir_to_llvm 的 %hi_json* 值位置 switch"]
 #[test]
 fn json_constructor_patterns_are_not_dot_name_patterns() {
     let src = r#"main() {
@@ -1144,24 +1154,21 @@ fn partition_continue_runs_three_way() {
     run_three_way("partition-continue", PARTITION_CONTINUE);
 }
 
-/// 分区数 < 1 是编译期诊断（0031 D7.1），两个原生后端都必须拒绝生成。
+/// 分区数 < 1 是编译期诊断（0031 D7.1），MIR 路线与解释器都必须拒绝。
 ///
-/// **#[ignore] 的原因（L1 退役第二步实测）**：`check::partition_errors` 只被
-/// **旧直译后端**调用；`henosis build` 的 MIR 路线不跑它（见 `ir_to_llvm` 里
-/// Stmt::Partition 的注释）。新路径对 `with 0 parts` **照常生成产物**，
-/// 到运行期才由生成代码里的兜底检查报 `3: 分区数必须 ≥ 1（见 0031）`（退出码 1）。
-/// 也就是说：**「静默退化」没有回归**，但「编译期诊断」退化成了「运行期错误」——
-/// 这正是本测试的名字所指的那条语义，不能改成只看运行期（否则等于放断言）。
-/// 修复点在 MIR 路线补跑 `check::partition_errors`，不在本步骤的可改范围内。
-#[ignore = "MIR 路径不跑 check::partition_errors：with 0 parts 从编译期诊断退化成运行期错误"]
+/// `check::partition_errors` 现在由 `lower_source` 在下降前调用——规则只有它一份实现，
+/// 两个原生后端拿到的是同一份 MIR，所以「都拒绝」由「根本下降不出来」保证。
+/// 判据里带上行号：旧的运行期兜底报的是 `3: 分区数必须 ≥ 1`，编译期诊断要能指回第 3 行。
 #[test]
-fn partition_count_below_one_is_rejected_by_both_backends() {
+fn partition_count_below_one_is_rejected_before_both_backends() {
     let src = "main() {\n    let xs = [1, 2]\n    for i, x in xs with 0 parts { print(\"{i}\") }\n}\n";
-    let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
-    let c = henosis::ir_to_c::compile(&mir).expect_err("C 路径必须拒绝分区数 < 1");
-    let ll = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 路径必须拒绝分区数 < 1");
-    for error in [c, ll] {
-        assert!(error.contains("分区数必须 ≥ 1"), "报错文案不对：{error}");
+    let error = henosis::lower::lower_source(src).expect_err("下降必须在编译期拒绝分区数 < 1");
+    for expected in ["分区数必须 ≥ 1", "第 3 行", "这里是 0"] {
+        assert!(
+            error.message.contains(expected),
+            "报错缺「{expected}」：{}",
+            error.message
+        );
     }
     let error = henosis::eval::run(src).unwrap_err();
     assert!(error.message.contains("分区数必须 ≥ 1"), "{}", error.message);
@@ -1169,21 +1176,12 @@ fn partition_count_below_one_is_rejected_by_both_backends() {
 
 /// 控制流限制（0031 D7.2）：分区体内的 break / return 与嵌套分区是编译期错误。
 ///
-/// **#[ignore] 的原因（L1 退役第二步实测，三种情形只剩一种）**：
-///
-/// | 情形 | 新 C 路径 | 新 LLVM 路径 |
-/// |---|---|---|
-/// | 分区体内 break | **照常生成**（产物正常退出，什么都不做） | 拒绝：「ir_to_llvm 的分区循环体内不能使用 break」 |
-/// | 分区体内 return | **照常生成** | **照常生成** |
-/// | 嵌套分区 | **照常生成** | **照常生成** |
-///
-/// 根因同上一测试：`check::partition_errors`（0031 D7.1/D7.2 的唯一实现）只被旧直译
-/// 后端调用，MIR 路线不跑；`ir_to_llvm` 只对 break 自己补了一道。
-/// 所以「两个后端都拒绝」这条语义在新路径上**三分之二失守**，且 C 侧是静默错值
-/// （break 被当成普通循环跳出）。修复点在 MIR 路线补跑诊断，不在本步骤的可改范围内。
-#[ignore = "MIR 路径不跑 check::partition_errors：分区体内的 return / 嵌套分区两条新路径都放行，break 只有 LLVM 拒绝"]
+/// 同一个根因（`check::partition_errors` 只被旧直译后端调用）在 MIR 路线上
+/// 曾让三种情形全部放行：C 侧 break 被当成普通循环跳出（静默错值）、return 与
+/// 嵌套分区两条腿都照常生成。现在诊断统一在 `lower_source` 入口跑，
+/// 三种情形都在下降阶段拒绝，并各自指回源码行。
 #[test]
-fn partition_body_control_flow_is_rejected_by_both_backends() {
+fn partition_body_control_flow_is_rejected_before_both_backends() {
     let cases = [
         (
             "main() {\n    let xs = [1, 2]\n    for i, x in xs with 2 parts { break }\n}\n",
@@ -1199,15 +1197,19 @@ fn partition_body_control_flow_is_rejected_by_both_backends() {
         ),
     ];
     for (src, expected) in cases {
-        let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
-        let c = henosis::ir_to_c::compile(&mir).expect_err("C 路径必须拒绝分区体内的控制流");
-        let ll = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 路径必须拒绝分区体内的控制流");
-        for error in [c, ll] {
-            assert!(
-                error.contains(expected),
-                "报错文案不含「{expected}」：{error}"
-            );
-        }
+        let error = henosis::lower::lower_source(src)
+            .err()
+            .unwrap_or_else(|| panic!("下降必须拒绝分区体内的控制流（期望「{expected}」）"));
+        assert!(
+            error.message.contains(expected),
+            "报错文案不含「{expected}」：{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("第 "),
+            "编译期诊断缺行号：{}",
+            error.message
+        );
     }
 }
 

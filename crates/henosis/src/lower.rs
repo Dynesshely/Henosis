@@ -1847,7 +1847,7 @@ impl<'a> Lowerer<'a> {
                 })
             }
             NodeKind::Index => Ok(Value::Index(self.lower_place(node)?)),
-            NodeKind::Member => Ok(Value::Field(self.lower_place(node)?)),
+            NodeKind::Member => self.lower_member_value(node),
             NodeKind::List => self.lower_list(node),
             NodeKind::Call => self.lower_call(node),
             NodeKind::Then => self.lower_then(node),
@@ -2003,6 +2003,52 @@ impl<'a> Lowerer<'a> {
             ))),
             _ => Err(self.unsupported(node)),
         }
+    }
+
+    /// 值位置的成员访问：先认**只读常量命名空间**，其余才是字段读。
+    ///
+    /// MIR 路线原先整块漏了这一支：`Json.Constants.Null` / `Math.Constants.Pi`
+    /// 一律按 `Place::Field` 下降，接收者 `Json` / `Math` 于是被当成变量解析，
+    /// 报「未定义的变量 Json」——错误指向变量解析，看着像「缺个值变体」，
+    /// 实际根因是**成员访问的点名字判定**（见下方探针与提交说明）。
+    ///
+    /// 常量的数值/文本只有一份事实源（`eval::math_constant` /
+    /// `eval::integer_constant` / `time::time_constant`），这里按与旧直译后端
+    /// 同一张表折叠成字面量——旧路径在 `cbackend` 里也是这么落成 C 字面量的。
+    fn lower_member_value(&mut self, node: &Node) -> R<Value> {
+        let Some(path) = crate::parser::member_path(node) else {
+            return Ok(Value::Field(self.lower_place(node)?));
+        };
+        // 只读命名空间不能整体取值（与解释器 / 两个旧后端同一句文案）。
+        if matches!(
+            path.as_str(),
+            "Math.Constants" | "Integer.Constants" | "Time.Constants" | "Json.Constants"
+        ) {
+            return Err(self.err(node, format!("{path} 是只读命名空间，不能单独取值")));
+        }
+        if let Some(value) = crate::eval::math_constant(&path) {
+            // 与旧 C 路径同形（`format!("{value:?}")`）：f64 的最短往返写法，
+            // 不在这里另定精度口径。
+            return Ok(Value::Literal(Literal::Float(format!("{value:?}"))));
+        }
+        if let Some(value) = crate::eval::integer_constant(&path) {
+            return Ok(Value::Literal(Literal::Int(value)));
+        }
+        if let Some(value) = crate::time::time_constant(&path) {
+            return Ok(Value::Literal(Literal::Text(value.to_string())));
+        }
+        if path == "Json.Constants.Null" {
+            // JSON 的 null 是一个**值**（`hi_json_null_value()`），与语言层表示
+            // 缺席的 `null` 不是一回事（json.md 明说两者不互相隐式转换）。
+            // MIR 里没有能承载它的变体，而两个后端都不认这个内建——
+            // 不能折叠成 `Literal::Null`（那是语言 null，C 落成 0、LLVM 根本不支持），
+            // 所以这里给一条**明确**的诊断，而不是让它掉进「未定义的变量 Json」。
+            return Err(self.err(
+                node,
+                "MIR 路径尚不支持 Json.Constants.Null：JSON 的 null 是值，需要 MIR 侧新增常量表示（不能折叠成语言层 null）",
+            ));
+        }
+        Ok(Value::Field(self.lower_place(node)?))
     }
 
     /// `Call`：用户函数 / 记录构造器 / 方法 / 内建四种形态。
@@ -3278,12 +3324,99 @@ impl<'a> Lowerer<'a> {
 }
 
 /// 把 src 下降成 MIR 的便捷入口（单测与将来的调用方共用）。
+///
+/// **入口处先跑 AST 层的编译期检查**。这些规则原先只写在旧直译后端里
+/// （`cbackend::compile` / `llvm::compile` 在生成前各调一次），MIR 路线不跑，
+/// 于是同一个程序「旧路径明确报错、新路径静默生成产物」——比两边都不报更糟，
+/// 因为用户会以为程序是对的。
+///
+/// 放在**下降之前**而不是下降之中，有两个理由：
+/// 1. 行号：诊断节点带的是 token 索引，入口处手上有 `tokens` 与 `src`，
+///    可以直接换算成字节偏移与真实行号；等名字编码到 MIR 之后信息已经丢了。
+/// 2. 单一检查点：两个后端拿到的是同一份 MIR，检查在这里做一次即可，
+///    不必（也不该）在 `ir_to_c` / `ir_to_llvm` 里各抄一遍。
 pub fn lower_source(src: &str) -> R<Mir> {
     let parsed = crate::parser::parse(src);
+    check_before_lowering(src, &parsed.tokens, &parsed.root)?;
     // 重载名编码要用 AST 上的签名信息（`Overloads` 按节点起始 token 索引），
     // 所以在构造时挂上——与两个原生后端同一份实现，不另造规则。
     let mut lowerer = Lowerer::new_with_root(src, &parsed.tokens, Some(&parsed.root));
     lowerer.lower_module(&parsed.root)
+}
+
+/// 下降前必须在 AST 上跑完的编译期规则（顺序与旧直译后端一致）。
+///
+/// 只放**两个旧后端都在生成前会跑**的规则；完整 lint（`check::check`）仍由
+/// `henosis lint` / LSP 负责，不在这里重复。
+fn check_before_lowering(src: &str, tokens: &[Token], root: &Node) -> R<()> {
+    // 1. 名字编码的单射性：连字符与下划线相邻的混排（a-_b / a_-b / a--b）会被
+    //    `names::encode_ident` 抹平成与另一个名字相同的产物符号。旧路径在
+    //    `names::encode_tree` 里查，MIR 路径的编码在下降之后（`encode_mir_names`），
+    //    所以这里按同一张节点表先查一遍（`identifier_nodes` 与 names.rs 的 `rewrites` 同表）。
+    if let Some((index, message)) = ambiguous_identifier(root) {
+        return Err(check_error_at(src, tokens, index, message));
+    }
+    // 2. 分区循环（0031 D7.1 / D7.2）：分区数 ≥ 1、体内不能 break / return / ?、不能嵌套。
+    //    规则本身只有 `check::partition_errors` 一份实现，这里只负责「跑它 + 换算行号」。
+    if let Some(error) = crate::check::partition_errors(root).first() {
+        return Err(check_error_at(src, tokens, error.start, error.message.clone()));
+    }
+    Ok(())
+}
+
+/// 名字编码要改写的节点类型——**与 `names.rs` 的 `rewrites` 同表**。
+///
+/// 那张表是私有的（编码只在 `encode_tree` 里做），这里镜像一份是为了能在
+/// 下降**之前**用 AST 上的节点位置报错。改一边必须同步另一边；判据是
+/// `names::encode_tree` 与 `Lowerer::encode_mir_names` 是否还覆盖同一批名字。
+fn identifier_nodes(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Fn
+            | NodeKind::Decl
+            | NodeKind::Param
+            | NodeKind::Name
+            | NodeKind::Member
+            | NodeKind::Field
+            | NodeKind::Pattern
+            | NodeKind::Class
+            | NodeKind::Record
+            | NodeKind::Interface
+            | NodeKind::Extend
+            | NodeKind::Type
+            | NodeKind::Implements
+            | NodeKind::Extends
+            | NodeKind::ForClause
+            | NodeKind::DefaultValue
+    )
+}
+
+/// 深度优先找第一个相邻混排的标识符，返回 (token 索引, 报错文案)。
+fn ambiguous_identifier(node: &Node) -> Option<(usize, String)> {
+    if identifier_nodes(node.kind) {
+        if let Some(text) = node.text.as_deref() {
+            if crate::names::is_ambiguous(text) {
+                return Some((node.start, crate::names::ambiguity_message(text)));
+            }
+        }
+    }
+    node.children.iter().find_map(ambiguous_identifier)
+}
+
+/// 把 `check` 模块的 token 索引换算成带行号的 `LowerError`。
+///
+/// 文案与旧直译后端同形（`第 N 行：…`）——同一个错误不该因为走哪条路径
+/// 而换一种说法。`span` 取那个 token 的字节区间，供 LSP / 编辑器划范围。
+fn check_error_at(src: &str, tokens: &[Token], index: usize, message: String) -> LowerError {
+    let (start, end) = tokens
+        .get(index)
+        .map(|token| (token.start, token.end))
+        .unwrap_or((0, 0));
+    let line = src[..start.min(src.len())].matches('\n').count() + 1;
+    LowerError {
+        message: format!("第 {line} 行：{message}"),
+        span: Span::new(start, end),
+    }
 }
 
 #[cfg(test)]
