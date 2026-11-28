@@ -149,6 +149,37 @@ native_parity 全员绿  +  ir_to_llvm_coverage 全绿  +  three-way.ps1 全绿
 一样会被带走。**多个 agent 并行时，写作用域不重叠是最根本的防护**；
 一旦重叠，就必须用 `git add -p` 逐 hunk 挑。
 
+### 最严重的一条：`git commit --amend` / `git reset` 在多 agent 下会吞掉别人的提交
+
+2026-11-28 下午，`reflog` 实证的事故：
+
+```
+ba0534c  commit: refactor(rt): native 模块判定抽到 henosis::rt   ← A 的提交
+54fb496  commit (amend): fix(lower): ...                          ← B amend 掉了它
+feda033  reset: moving to HEAD~1                                  ← B 再 reset
+feda033  commit: fix(lower): ...                                  ← B 重提交
+2986d3a  commit (amend): fix(lower): ...                          ← B 又 amend
+6f20c80  commit: refactor(rt): ...                                ← A 重新提交
+```
+
+**A 的提交一度从历史上消失。它靠「改动还在索引里」才重新提交回来——那是运气，不是设计。**
+
+为什么致命：`--amend` 替换的是**当前 HEAD**，而多 agent 并行时 HEAD 可能不是你刚提交的那个。
+**amend 别人的提交 = 用你的内容覆盖它的历史位置。**
+
+**硬规则**：
+
+| 禁止 | 原因 |
+|---|---|
+| `git commit --amend` | 覆盖 HEAD，而 HEAD 不一定是你提交的 |
+| `git reset` | 移动分支指针，会把别人的提交甩掉 |
+| `git rebase` | 重写历史 |
+
+**唯一允许的提交方式**：`git commit <确切路径> -m "..."`，每次都**新增**提交。
+要改已提交的内容？**再提交一个修正提交**，不要 amend。
+
+提交前加一步：`git log -1 --format="%h %s"` —— 确认 HEAD 是不是你自己的。
+
 ### 更隐蔽的一条：`git commit -m` 提交的是**整个暂存区**
 
 同一天我自己又犯了一次：只 `git add docs/loop-checklist.md`，然后 `git commit -m`，
