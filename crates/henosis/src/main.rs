@@ -943,7 +943,12 @@ fn c_code_needs_native(code: &str) -> bool {
 
 /// LLVM 产物是否调用了 native 适配层（其定义在 cbackend_native.c 里）。
 fn ir_needs_native_module(ir: &str) -> bool {
-    ir.contains("@hi_regex_") || ir.contains("@hi_json_") || ir.contains("@hi_native_")
+    ir.contains("@hi_regex_")
+        || ir.contains("@hi_json_")
+        || ir.contains("@hi_native_")
+        // `Ok(记录)` 的装箱入口：定义在 cbackend_native.c，纯记录载荷的程序
+        // （不含 Json.parse）同样要链接这一份。不加就会 undefined reference。
+        || ir.contains("@hi_result_record_box")
 }
 
 /// 用到原生时间库时准备内嵌静态库；ABI 不匹配或没有内嵌库时返回明确错误。
