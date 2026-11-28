@@ -176,6 +176,25 @@ size             -> binding  scope 2      ← 第二处是 size() 的调用点�
 | 限定调用 `math.add(2,3)` | 形状是 `Call(Member(Name math, ".add"), args)`，`add` 只在 Member.text | 探针 p5 |
 | 导入的名字 `add` / `double` | `resolve` 是文件内解析，导入名一律 `unresolved` | 探针：`import probe.math` 的文件 `resolved=0, unresolved: double print` |
 
+> **2026-11-28 更正**：上面这行原写「默认不含声明（LSP 默认）」，是错的。
+> LSP 3.17 的 `ReferenceContext.includeDeclaration` 是**必填布尔**，没有默认值；
+> 客户端漏传属于违反规范，此时按 `true` 处理是防御性选择（`ff85ae4` 即如此实现，实测三态）。
+
+### 2.1b `textDocument/references` 已完成（2026-11-28）
+
+`ff85ae4` 实现了单文件 `references`。关键实现点：
+
+| 点 | 做法 |
+|---|---|
+| 符号身份 | **只用 `symbols` 符号表下标**，从不比较名字字符串 |
+| 光标在引用上 | `resolve` 的 `Resolved.target`（符号下标）+ `start`（token 下标） |
+| 光标在声明上 | 声明名不是 `Name` 节点，按符号表的**声明名区间**反查下标 |
+| 声明 range | `decl_name_span(src, tokens, symbol.start, name)`：判据是「第一个文本等于声明名的 token」，不另抄关键字表 |
+| 位置换算 | 全部走 `offset_position`（UTF-16 码元） |
+
+**同名变量的反例已实测**：`fn f { let x }` 与 `fn g { let x }` 各是一个下标，
+`f` 的查询不含 `g` 的 `x`（真 stdio：`f=2, g=2`；负向改成按名字匹配后是 `f=3, g=3`）。
+
 ### 2.2 `textDocument/rename`
 
 **= `references` + 能改所有位置**。在 2.1 之上多四件事：
@@ -358,7 +377,7 @@ rename 校验新名字时必须查 `keyword_list()` / `describe_json()`，**不�
 
 | 问题 | 建议定义 | 落到哪 |
 |---|---|---|
-| 声明处算不算一处 reference | 由 `context.includeDeclaration` 决定，**默认不含声明**（LSP 默认） | `ecosystem/lsp.md` |
+| 声明处算不算一处 reference | 由 `context.includeDeclaration` 决定。**规范里它是 `ReferenceContext` 的必填项**，没有「LSP 默认」；客户端漏传（违反规范）时按 **true** 处理，不要猜 false | `ecosystem/lsp.md` |
 | 跨文件时改未打开的文件 | 改（WorkspaceEdit 就是多文件语义），但读取内容必须「打开文档用内存、否则用磁盘」 | 同上 |
 | 折叠名（`GetName`/`getName`）算不算同一符号 | 算（0004），一处改、全部改 | 同上 |
 | 无法解析的 `Name`（导入名、成员名） | **返回空**，不猜；并在 `serverInfo` 之外不加新能力声明 | 同上 |
