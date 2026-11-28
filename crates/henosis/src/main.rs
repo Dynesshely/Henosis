@@ -732,41 +732,25 @@ fn run_build(args: &[String]) -> ExitCode {
         .clone()
         .or_else(|| emit_llvm_requested.then(|| emit_path("ll").to_string_lossy().to_string()))
     {
-        // 0033 P3 的两条路径并存：**默认走新的 `MIR → LLVM`**（`ir_to_llvm`），
-        // 设了 `HENOSIS_LLVM_DIRECT=1` 才回退到旧的 AST 直译（`llvm::compile`）。
+        // LLVM 路线**只有 MIR 一条**：`lower` → `ir_to_llvm`。
         //
-        // 为什么这次可以切（2026-11-28 第二次）：判据是 `native_parity` 那 33 个用例，
-        // 而不是 `examples/runnable` 的 33/33——**两条腿（C 与 LLVM）走新路径都 33/33**，
-        // 另外两个组合（只切一边、两边都不切）同样 33/33。上一次 `9f69795` 只凭
-        // runnable 33/33 就切，`native_parity` 掉到 14/33、主分支常驻 19 个红；
-        // 那 19 项已由七批修复清零（见 `docs/long-term-plan.md` L1）。
-        //
-        // `HENOSIS_LLVM_DIRECT` 是临时逃生开关（第二步删代码前的对照保留）：
-        // **设了它就走旧直译，不设才是新路径**。变量名 `direct` 就是「走直译」，
-        // 不要按「开关 = 新路径」去读——`bff7fb1` 修的正是两个分支正文没互换的那次假切换。
-        let direct = std::env::var_os("HENOSIS_LLVM_DIRECT").is_some();
-        let ir = if direct {
-            match henosis::llvm::compile(&src) {
-                Ok(ir) => ir,
-                Err(e) => {
-                    eprintln!("LLVM 代码生成失败（旧直译）: {e}");
-                    return ExitCode::from(1);
-                }
+        // 旧的 AST 直译（`llvm.rs` 的 `compile`）连同它的 `HENOSIS_LLVM_DIRECT` 逃生开关
+        // 已于 2026-11-28（L1 第四步）随 `src/llvm.rs` 整体删除，两条腿并存期结束。
+        // 切换依据留档：判据是「与解释器对拍」（`native_parity`，当年 33 项、现 38 项），
+        // 不是「样例能跑」——只凭 `examples/runnable` 33/33 切，`native_parity` 掉到
+        // 14/33（`9f69795`）。那 19 项红已由七批修复清零，见 `docs/long-term-plan.md` L1。
+        let mir = match henosis::lower::lower_source(&src) {
+            Ok(mir) => mir,
+            Err(e) => {
+                eprintln!("下降到 MIR 失败: {e}");
+                return ExitCode::from(1);
             }
-        } else {
-            let mir = match henosis::lower::lower_source(&src) {
-                Ok(mir) => mir,
-                Err(e) => {
-                    eprintln!("下降到 MIR 失败: {e}");
-                    return ExitCode::from(1);
-                }
-            };
-            match henosis::ir_to_llvm::compile(&mir) {
-                Ok(ir) => ir,
-                Err(e) => {
-                    eprintln!("LLVM 代码生成失败（MIR 路径）: {e}");
-                    return ExitCode::from(1);
-                }
+        };
+        let ir = match henosis::ir_to_llvm::compile(&mir) {
+            Ok(ir) => ir,
+            Err(e) => {
+                eprintln!("LLVM 代码生成失败（MIR 路径）: {e}");
+                return ExitCode::from(1);
             }
         };
         if let Err(e) = fs::write(&llvm_path, &ir) {
@@ -849,34 +833,22 @@ fn run_build(args: &[String]) -> ExitCode {
         }
     }
 
-    // C 路线同样两条并存：**默认走新的 `MIR → C`**（`ir_to_c`），
-    // 设了 `HENOSIS_C_DIRECT=1` 才回退到旧的 AST 直译（`cbackend::compile`）。
-    // 理由与 LLVM 路线一致：判据是 `native_parity` 的 33/33（两条腿都走新路径），
-    // 不再拿 `examples/runnable` 的 33/33 当背书（见上方 LLVM 注释与
+    // C 路线同样只剩一条：`lower` → `ir_to_c`。旧的 AST 直译（`cbackend.rs` 的 `compile`）
+    // 连同 `HENOSIS_C_DIRECT` 开关已于 2026-11-28（L1 第四步）随 `src/cbackend.rs`
+    // 整体删除；理由与 LLVM 路线一致（判据是与解释器对拍，见上方注释与
     // `docs/long-term-plan.md` L1 的切换记录）。
-    let direct_c = std::env::var_os("HENOSIS_C_DIRECT").is_some();
-    let c_code = if direct_c {
-        match henosis::cbackend::compile(&src) {
-            Ok(code) => code,
-            Err(e) => {
-                eprintln!("编译失败: {e}");
-                return ExitCode::from(1);
-            }
+    let mir = match henosis::lower::lower_source(&src) {
+        Ok(mir) => mir,
+        Err(e) => {
+            eprintln!("下降到 MIR 失败: {e}");
+            return ExitCode::from(1);
         }
-    } else {
-        let mir = match henosis::lower::lower_source(&src) {
-            Ok(mir) => mir,
-            Err(e) => {
-                eprintln!("下降到 MIR 失败: {e}");
-                return ExitCode::from(1);
-            }
-        };
-        match henosis::ir_to_c::compile(&mir) {
-            Ok(code) => code,
-            Err(e) => {
-                eprintln!("编译失败（MIR 路径）: {e}");
-                return ExitCode::from(1);
-            }
+    };
+    let c_code = match henosis::ir_to_c::compile(&mir) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("编译失败（MIR 路径）: {e}");
+            return ExitCode::from(1);
         }
     };
 

@@ -16,22 +16,13 @@
 .PARAMETER Opt
   LLVM 路的优化级别，默认 0（默认级别会掩盖某些缺陷，见 ADR 0034 §6.1）。
 
-.PARAMETER Direct
-  两条原生腿强制走**旧直译**（`HENOSIS_LLVM_DIRECT=1` + `HENOSIS_C_DIRECT=1`）。
-  默认**不设**这两个开关，也就是走新的 MIR 路径（`ir_to_llvm` / `ir_to_c`）——
-  2026-11-28 第二次切换后默认就是新路径，`native_parity` 四条腿都 33/33
-  （见 `docs/long-term-plan.md` L1）。这个开关的用途是「旧路径还能跑」的对照，
-  也是下一步删旧直译前的退路。
-
 .EXAMPLE
   pwsh -NoProfile -File ./scripts/three-way.ps1
   pwsh -NoProfile -File ./scripts/three-way.ps1 -Files 20-log.henosis
-  pwsh -NoProfile -File ./scripts/three-way.ps1 -Direct   # 量旧直译那条路（对照）
 #>
 param(
     [string[]]$Files = @(),
-    [int]$Opt = 0,
-    [switch]$Direct
+    [int]$Opt = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,15 +40,16 @@ try {
     $temp = Join-Path $root 'target/three-way'
     New-Item -ItemType Directory -Force -Path $temp | Out-Null
 
-    # 默认两条原生腿都走新的 MIR 路径（不设 HENOSIS_*_DIRECT 就是新路径）。
-    # 先把可能从外部环境漏进来的 DIRECT 清掉，保证「默认腿 = 新路径」不是靠运气；
-    # -Direct 才设上逃生开关，两条腿改走旧直译。
+    # 两条原生腿都走 MIR 路径（`ir_to_c` / `ir_to_llvm`）：旧的 AST 直译已随
+    # `src/cbackend.rs` / `src/llvm.rs` 在 2026-11-28（L1）删除，`HENOSIS_*_DIRECT`
+    # 开关与 `-Direct` 参数也一并移除——现在已经没有任何代码读这两个变量。
+    #
+    # 仍然清一次同名环境变量：如果 `target/debug/henosis.exe` 还是**删代码之前**
+    # 构建的旧二进制，外部残留的开关会让那条腿悄悄回退旧直译、对比假绿。这个坑
+    # 在 `9f69795`/`bff7fb1` 那轮已经踩过一次，两行的代价换一个确定性，值得。
+    # （`tests/ir_path_parity.rs` 出于同一理由也保留 `env_remove("HENOSIS_C_DIRECT")`。）
     Remove-Item Env:HENOSIS_LLVM_DIRECT -ErrorAction SilentlyContinue
     Remove-Item Env:HENOSIS_C_DIRECT -ErrorAction SilentlyContinue
-    if ($Direct) {
-        $env:HENOSIS_LLVM_DIRECT = '1'
-        $env:HENOSIS_C_DIRECT = '1'
-    }
 
     # 跑一个可执行文件，把 stdout / stderr 分别读出来再拼成可比较的文本。
     function Invoke-Split($exePath, [string[]]$arguments) {
@@ -119,7 +111,6 @@ try {
     exit 0
 }
 finally {
-    Remove-Item Env:HENOSIS_LLVM_DIRECT -ErrorAction SilentlyContinue
-    Remove-Item Env:HENOSIS_C_DIRECT -ErrorAction SilentlyContinue
+    # 不再需要在这里清 DIRECT：脚本自己已经不会设它们了（见上方那段注释）。
     Pop-Location
 }
