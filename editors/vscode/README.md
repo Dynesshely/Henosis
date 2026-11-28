@@ -184,7 +184,8 @@ code --install-extension dist\vscode-henosis.vsix --force
 - **实际运行的可执行文件**：路径、命中来源（env / toml / setting / path）、所用 `henosis.toml` 路径、是副本还是源文件、源构建时间、大小；
 - 配置有问题时，多一节「工具链配置诊断」：**带行号**的错误与警告（ADR 0029）；
 - 启动时间、是否降级、启动次数（含重启次数）、日志路径；
-- 能力摘要表：`completionProvider`（`triggerCharacters`、`resolveProvider`）、`semanticTokensProvider`（full / range / delta）、`documentFormattingProvider`、`documentSymbolProvider`、`hoverProvider`、`definitionProvider`、`diagnosticProvider`。
+- 能力摘要表：按 `src/capabilities.ts` 的 `CAPABILITY_PROVIDERS` 顺序逐项列出（当前 12 项），**不在文档里再枚举一份**。
+  每项的状态与细节都取自服务端 `initialize` 的声明：服务端还没声明的项（如 `referencesProvider` / `renameProvider`）如实显示「未声明」，扩展不补也不猜。
 
 还没就绪时它输出「语言服务器未就绪」+ 当前日志路径，**不会抛错**（这正是最需要这份文档的时刻）。
 
@@ -302,7 +303,7 @@ code --install-extension dist\vscode-henosis.vsix --force
 npm run check              # 类型检查 + 打包 + 全部离线校验（grammar / format / lsp / completion / describe / degradation / ux）
 npm run check:grammar      # TextMate：96 条断言 + 15 项结构自检
 npm run check:format       # 格式化：11 项（逐字节一致、幂等、CRLF、EPIPE…）
-npm run check:lsp          # 语言服务器冒烟：12 项（含 7 类新语法的语义 token 审计）
+npm run check:lsp          # 语言服务器冒烟：26 项（含 7 类新语法语义 token 审计 + 对着真服务端逐项断言 initialize 的能力声明）
 npm run check:completion   # 补全回归：25 个场景（真实 stdio，包含式断言；全部为正式断言，无告警放行）
 npm run check:describe     # describe 漂移：3 项（关键字 / 内建类型 / 类型别名）
 npm run check:degradation  # 降级/重连/命令/能力/工具链定位：9 + 5 + 3 + 4 + 16 + 9 + 24 + 25 项

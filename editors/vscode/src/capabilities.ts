@@ -182,21 +182,56 @@ function describeDiagnostics(value: unknown): Described {
   };
 }
 
-/** 能力摘要表的行（顺序固定，便于肉眼对照）。 */
+/** 需要专门渲染细节的能力；名单里其余项一律走 {@link describePresence}。 */
+const DETAIL_DESCRIBERS: Partial<Record<CapabilityProvider, (value: unknown) => Described>> = {
+  completionProvider: describeCompletion,
+  semanticTokensProvider: describeSemanticTokens,
+  diagnosticProvider: describeDiagnostics,
+};
+
+/**
+ * 能力摘要要列出的**唯一名单**（顺序固定，便于肉眼对照）。
+ *
+ * 这是本文件的单一事实源：{@link capabilityRows} 只按这份名单出行，
+ * `tools/degradation-check/run-capabilities.mjs` 也**直接引用它**来断言文档内容，
+ * 因此「扩展要展示哪些能力」只有这一个地方可改。
+ *
+ * 名单比服务端已声明的多出几项是**故意的**：没声明的项会渲染成「未声明」，
+ * 让用户一眼看到扩展支持到哪、服务端还缺哪（服务端真声明了什么，以 `initialize` 结果为准）。
+ */
+export const CAPABILITY_PROVIDERS = [
+  // 早已落地的 7 项。
+  'completionProvider',
+  'semanticTokensProvider',
+  'documentFormattingProvider',
+  'documentSymbolProvider',
+  'hoverProvider',
+  'definitionProvider',
+  'diagnosticProvider',
+  // 服务端已实现但摘要一直没列出的项（codeAction / foldingRange 由 lsp.rs 声明）。
+  'foldingRangeProvider',
+  'codeActionProvider',
+  // L3 项：服务端声明之前先如实显示「未声明」。
+  'signatureHelpProvider',
+  'referencesProvider',
+  'renameProvider',
+] as const;
+
+export type CapabilityProvider = (typeof CAPABILITY_PROVIDERS)[number];
+
+/**
+ * 能力摘要表的行（顺序与 {@link CAPABILITY_PROVIDERS} 一致）。
+ *
+ * 只遍历名单，不再手写第二份 provider 名称 —— 过去那份硬编码列表就落后过服务端。
+ */
 export function capabilityRows(initializeResult: unknown): ProviderRow[] {
   const capabilities = asRecord(asRecord(initializeResult)?.['capabilities']);
-  const rows: ProviderRow[] = [];
-  const push = (name: string, described: Described): void => {
-    rows.push({ name, state: described.state, detail: described.detail });
-  };
-  push('completionProvider', describeCompletion(capabilities?.['completionProvider']));
-  push('semanticTokensProvider', describeSemanticTokens(capabilities?.['semanticTokensProvider']));
-  push('documentFormattingProvider', describePresence(capabilities?.['documentFormattingProvider']));
-  push('documentSymbolProvider', describePresence(capabilities?.['documentSymbolProvider']));
-  push('hoverProvider', describePresence(capabilities?.['hoverProvider']));
-  push('definitionProvider', describePresence(capabilities?.['definitionProvider']));
-  push('diagnosticProvider', describeDiagnostics(capabilities?.['diagnosticProvider']));
-  return rows;
+  return CAPABILITY_PROVIDERS.map((name) => {
+    const value = capabilities?.[name];
+    const describe = DETAIL_DESCRIBERS[name] ?? describePresence;
+    const described = describe(value);
+    return { name, state: described.state, detail: described.detail };
+  });
 }
 
 /** 表格单元格里的竖线必须转义，否则 Markdown 表格会串列。 */

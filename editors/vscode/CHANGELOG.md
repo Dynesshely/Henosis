@@ -34,6 +34,16 @@ TextMate 补 3 处漏染，语义高亮与补全各加一套审计。**服务端
   `then` / `filled` / `with` / `break` / `when` / `quote` / `comptime` 必须是 `keyword`，
   连字符标识符不被拆开，`Constants` / `Pi` / `Iso8601` 是 `property`（不是 `variable`），
   宏名是 `function`，反引号数字不被标成 `variable`。
+- `tools/lsp-smoke`：**26 项**（此前 15 项），补上「真服务端的 `initialize` 只断言过 3 项」这个盲区。
+  能力名单**不在脚本里手写第二份**：期望项派生自 `src/capabilities.ts` 的 `CAPABILITY_PROVIDERS`，
+  键集合再与 `crates/henosis/src/lsp.rs` 的声明双向对账（源码有而返回缺 / 返回有而源码无都算红），
+  `experimental.henosis.api` 与 `textDocumentSync` 也一并钉住；
+  `completionProvider` / `semanticTokensProvider` / `codeActionProvider` / `signatureHelpProvider` 断言形状，
+  其余 Provider 断言 `=== true`；`diagnosticProvider` / `referencesProvider` / `renameProvider`
+  显式登记为「服务端暂不声明」并打印 SKIP（服务端真声明了会提示把登记项删掉）。
+  **负向实测**（两次，都恢复后复跑 26/26）：① 临时副本里从 `crates/henosis/src/lsp.rs` 删掉
+  `foldingRangeProvider` 声明再构建 → 24/26，`1.`（键集合对不上）与 `1h`（未声明）变红；
+  ② 不动源码，只把真服务端返回里的该键改掉一个字符 → 同样 24/26。
 - `tools/completion-smoke`：16 → **25 个场景**，新增表达式 `then`、`break when`、`comptime`、
   `quote`、`Math.Constants.` / `Time.Constants.` 前缀。
 
