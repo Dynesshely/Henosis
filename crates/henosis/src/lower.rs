@@ -57,6 +57,12 @@ pub type R<T> = Result<T, LowerError>;
 /// **与下降阶段的区别**：`Lowerer::resolve_and_capture` 按槽（`SymbolId`）精确记，
 /// 这里只有名字，属于**保守**判断——函数内同名局部量会让顶层变量一并被提升，
 /// 代价只是多做一条全局声明，语义不变。别把它当成精确的作用域分析。
+///
+/// **扫描范围**（与 MIR 侧 `GlobalVar.referenced_by_function` 必须一致，
+/// 见 `tests/globals_reference_parity.rs`）：凡会发射成独立函数体的位置都算——
+/// 顶层函数体、类 / 记录 extend / 接口的方法体（含类自己的方法），以及 **lambda 体**
+/// （含顶层 `let f = () => g` 里的那个）。顶层语句**不算**：它们活在入口函数里，
+/// 与顶层变量同一个栈帧。
 pub fn names_used_in_functions(root: &Node) -> HashSet<String> {
     let mut names: Vec<String> = Vec::new();
     for item in &root.children {
@@ -65,9 +71,29 @@ pub fn names_used_in_functions(root: &Node) -> HashSet<String> {
             NodeKind::Fn | NodeKind::Class | NodeKind::Interface | NodeKind::Extend
         ) {
             collect_referenced_names(item, &mut names);
+            continue;
         }
+        // 其余顶层项里的 **lambda 体**同样要算：lambda 会发射成独立函数（C 的一个
+        // 函数、LLVM 的一个 define），函数体里能直接读的名字在那边读不到。
+        // 只收 lambda 体、不收顶层语句本身——顶层语句就活在入口里，与顶层变量同一个
+        // 栈帧，不需要提升（否则每个顶层变量都会被自己的声明统计进去）。
+        collect_lambda_names(item, &mut names);
     }
     names.into_iter().collect()
+}
+
+/// 收集一棵子树里**所有 lambda 体**引用到的名字。
+///
+/// 与 [`collect_referenced_names`] 的分工：那个收「整棵体」，这个只收 lambda 体。
+/// 判据是「这段代码会不会发射成独立的函数」——lambda 会，顶层语句不会。
+fn collect_lambda_names(node: &Node, out: &mut Vec<String>) {
+    if node.kind == NodeKind::Lambda {
+        collect_referenced_names(node, out);
+        return;
+    }
+    for child in &node.children {
+        collect_lambda_names(child, out);
+    }
 }
 
 /// 按源码顺序收集一棵子树里引用到的名字（不去重——调用方各取所需）。
@@ -114,7 +140,10 @@ pub struct Lowerer<'a> {
     comptime_seq: u32,
     /// 临时量序号（`hi_tN`）：与旧路径的 temp 空间同名同形。
     temp_seq: u32,
-    /// 当前是否在 `$script` 之外的函数体里下降。
+    /// 当前是否在**会发射成独立函数**的体里下降（顶层函数 / 方法 / lambda）。
+    ///
+    /// 入口 `$script` 与顶层语句**不算**：它们就活在入口函数里，与顶层变量同一个
+    /// 栈帧，不需要把变量提升。方法体与闭包体必须算——它们各自是独立的产物函数。
     in_function: usize,
     /// 这些槽在函数体里被访问过 → 需要提升成 static 全局。
     globals_used_in_functions: HashSet<SymbolId>,
@@ -220,6 +249,15 @@ impl<'a> Lowerer<'a> {
                                     fields.push(field);
                                 }
                             }
+                        }
+                    }
+                    // 类的**头部构造字段**（`class C(let value: Integer)`）不在 type-body
+                    // 里，AST 也只把它留在源码切片中。漏掉它们，
+                    // `extend C { fn show() => value }` 里的裸 `value` 就解析不到——
+                    // 报「未定义的变量 value」，而 `extend` 同形的记录却能过。
+                    if item.kind == NodeKind::Class {
+                        for (field, _ty, _mutable) in self.class_header_fields(item) {
+                            fields.push(field);
                         }
                     }
                     self.type_fields.insert(name, fields);
@@ -436,6 +474,58 @@ impl<'a> Lowerer<'a> {
     ///   Implements implements Shape       // Type 子节点承载体名字
     ///   Block type-body { r: Number }
     /// ```
+    /// `class C(let a: Integer, var b: Text)` **头部构造字段**：(名字, 类型文本, 是否 var)。
+    ///
+    /// 这些字段在 AST 里没有子节点：`node.text` 只有类名，字段只存在于**源码切片**里
+    /// （parser 把完整签名留在了 token 区间内）。两处要用它：
+    ///
+    /// 1. 类型布局（`lower_type_decl`）——不在 `TypeLayout.fields` 里就没有布局；
+    /// 2. extend 的字段预扫（`type_fields`）——漏了它们，
+    ///    `extend C { fn show() => value }` 里裸写的 `value` 解析不到，
+    ///    报「未定义的变量 value」，而同样写法的 `extend Tag`（记录，字段在 type-body 里）却能过。
+    ///
+    /// 只看**第一个 `{` 之前**：类体里的方法也有括号（`fn show(n: Integer)`），
+    /// 整段切片找第一个 `(` 会把方法形参当成构造字段。
+    fn class_header_fields(&self, node: &Node) -> Vec<(String, String, bool)> {
+        if node.kind != NodeKind::Class {
+            return Vec::new();
+        }
+        let span = self.span_of(node);
+        let slice = self.src.get(span.start..span.end).unwrap_or_default();
+        let header = match slice.find('{') {
+            Some(brace) => &slice[..brace],
+            None => slice,
+        };
+        let Some(open) = header.find('(') else {
+            return Vec::new();
+        };
+        let Some(close) = header[open..].find(')') else {
+            return Vec::new();
+        };
+        let inner = &header[open + 1..open + close];
+        let mut fields = Vec::new();
+        for piece in inner.split(',') {
+            let piece = piece.trim();
+            let (mutable, rest) = match piece.strip_prefix("var ") {
+                Some(rest) => (true, rest),
+                None => (false, piece.strip_prefix("let ").unwrap_or(piece)),
+            };
+            let Some((field_name, ty_text)) = rest.split_once(':') else {
+                continue;
+            };
+            let field_name = field_name.trim();
+            if field_name.is_empty() {
+                continue;
+            }
+            fields.push((
+                field_name.to_string(),
+                ty_text.trim().to_string(),
+                mutable,
+            ));
+        }
+        fields
+    }
+
     fn lower_type_decl(&mut self, node: &Node) -> R<crate::ir::TypeLayout> {
         let name = node
             .text
@@ -453,35 +543,13 @@ impl<'a> Lowerer<'a> {
         // 布局、构造、方法体里的 `self.field` 全都无从生成。
         // text 是权威来源（parser 完整记下了签名），所以从这里取，而不是猜。
         if is_class {
-            // 注意：`node.text` 只有类名（"Circle"），完整签名要从**源码切片**取。
-            let span = self.span_of(node);
-            let header = self.src.get(span.start..span.end).unwrap_or_default();
-            {
-                if let Some(open) = header.find('(') {
-                    if let Some(close) = header[open..].find(')') {
-                        let inner = &header[open + 1..open + close];
-                        for piece in inner.split(',') {
-                            let piece = piece.trim();
-                            let piece = piece
-                                .strip_prefix("let ")
-                                .or_else(|| piece.strip_prefix("var "))
-                                .unwrap_or(piece);
-                            let Some((field_name, ty_text)) = piece.split_once(':') else {
-                                continue;
-                            };
-                            let field_name = field_name.trim();
-                            if field_name.is_empty() {
-                                continue;
-                            }
-                            fields.push(crate::ir::FieldDecl {
-                                name: field_name.to_string(),
-                                ty: Self::ty_of_name(ty_text.trim()),
-                                mutable: piece.starts_with("var "),
-                                origin: self.origin_of(node),
-                            });
-                        }
-                    }
-                }
+            for (field_name, ty_text, mutable) in self.class_header_fields(node) {
+                fields.push(crate::ir::FieldDecl {
+                    name: field_name,
+                    ty: Self::ty_of_name(&ty_text),
+                    mutable,
+                    origin: self.origin_of(node),
+                });
             }
         }
         if let Some(body) = node
@@ -650,6 +718,12 @@ impl<'a> Lowerer<'a> {
             params.push((slot, param_name, ty));
         }
         // 方法体：`=> expr` 或 `{ ... }`。
+        //
+        // 方法体会发射成**独立函数**（C 的一个函数、LLVM 的一个 define），
+        // 所以它算「在函数体里」：这里读到的全局槽必须提升成模块级变量，
+        // 否则生成侧得到 `use of undeclared identifier 'g'`。
+        // `in_function` 原来只在 `lower_fn` 里加减，方法体因此整个漏掉（0034 第六例）。
+        self.in_function += 1;
         let body = match node
             .children
             .iter()
@@ -667,6 +741,7 @@ impl<'a> Lowerer<'a> {
                 tail: None,
             },
         };
+        self.in_function -= 1;
         let ret = node
             .children
             .iter()
@@ -2173,6 +2248,9 @@ impl<'a> Lowerer<'a> {
         // 捕获收集开始
         self.captures.push(Vec::new());
         self.capture_depths.push(start_depth);
+        // 闭包体同样会发射成独立函数（C 的一个函数、LLVM 的一个 define），
+        // 与函数体 / 方法体是同一类「体」：里面读到的全局槽也要提升。
+        self.in_function += 1;
         let body = match node
             .children
             .iter()
@@ -2184,12 +2262,14 @@ impl<'a> Lowerer<'a> {
                 tail: Some(self.lower_value(expr)?),
             },
             None => {
+                self.in_function -= 1;
                 self.captures.pop();
                 self.capture_depths.pop();
                 self.pop_scope();
                 return Err(self.err(node, "闭包缺少函数体"));
             }
         };
+        self.in_function -= 1;
         let captured = self.captures.pop().unwrap_or_default();
         self.capture_depths.pop();
         self.pop_scope();
@@ -2314,9 +2394,14 @@ impl<'a> Lowerer<'a> {
 
     /// 把 MIR 里所有「会变成产物符号」的名字编码一次。
     ///
-    /// 覆盖 `names.rs` 声明的那几类：函数名、变量名、形参名、记录字段名、成员名、
-    /// 类 / extend 方法名、类型名。`Callee::Builtin` 的 `owner` / `name` **不编码**
-    /// （它们是标准库成员名，后端按原样查表）；`SymbolId` 也不动（只改字符串）。
+    /// 覆盖：函数名、变量名（含 `Decl` / `For` / `Partition` 的绑定与 `Pattern::Bind`）、
+    /// 形参名、字段名（布局与 `Place::Field` 两处，必须同一次映射）、方法名（`MethodDef`）、
+    /// 类型名。`Callee::Builtin` 的 `owner` / `name` **不编码**（标准库成员名，后端按原样
+    /// 查表）；`SymbolId` 也不动（只改字符串）。
+    ///
+    /// 注意：`Callee::Method` / `Callee::Construct` 里的名字**不在这里编码**——
+    /// 后端按字面量分派内建方法（`take` / `length` …），而构造名与 `Ty::Named` 共用
+    /// 原始类型名。这两处与 `Ty` 的名字编码要一起改，属于另一条缺口，别在这里只改一半。
     fn encode_mir_names(mir: &mut Mir) {
         for function in &mut mir.functions {
             function.name = Self::encode_user_name(&function.name);
@@ -2369,9 +2454,12 @@ impl<'a> Lowerer<'a> {
                     Self::encode_value_names(init);
                 }
             }
-            Stmt::Assign { value, .. } | Stmt::Expr(value) => {
+            Stmt::Assign { target, value, .. } => {
+                // 目标也是 Place：`p.first-name = ...` 的字段名在 `Place::Field` 里。
+                Self::encode_place_names(target);
                 Self::encode_value_names(value);
             }
+            Stmt::Expr(value) => Self::encode_value_names(value),
             Stmt::If { cond, then_block, else_block, .. } => {
                 Self::encode_value_names(cond);
                 Self::encode_block_names(then_block);
@@ -2400,12 +2488,7 @@ impl<'a> Lowerer<'a> {
             }
             Stmt::Switch { arms, .. } => {
                 for arm in arms {
-                    if let crate::ir::Pattern::Variant { name, payload } = &mut arm.pattern {
-                        *name = Self::encode_user_name(name);
-                        if let Some((_, binding)) = payload {
-                            *binding = Self::encode_user_name(binding);
-                        }
-                    }
+                    Self::encode_pattern_names(&mut arm.pattern);
                     match &mut arm.body {
                         crate::ir::MatchBody::Block(block) => Self::encode_block_names(block),
                         crate::ir::MatchBody::Value(value) => Self::encode_value_names(value),
@@ -2413,7 +2496,59 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Stmt::Block(block) => Self::encode_block_names(block),
-            _ => {}
+            // `return <expr>`：表达式里可能有连字符函数调用 / 变量名。
+            // `c6c2ce1` 用 `_ => {}` 兜底时，这一支与下面那支一起被静默跳过——
+            // `fn is-even(n) { return is-odd(n - 1) }` 的调用点保留原始名 `is-odd`，
+            // 而声明被编码成 `is_odd`，`ir_to_llvm` 报「未知函数 `is-odd`」。
+            Stmt::Return { value, .. } => {
+                if let Some(value) = value {
+                    Self::encode_value_names(value);
+                }
+            }
+            // `expr?` 的载体：`result` 是 Place（槽或字段），名字在 Place 里。
+            Stmt::PropagateIfErr { result, .. } => Self::encode_place_names(result),
+            // 这两条只带跳转，没有名字。
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+
+    /// 编码一个模式里的**声明名**（`switch` / 表达式 switch 的分支绑定）。
+    ///
+    /// 与 [`Self::encode_user_name`] 同一个映射：绑定名会变成产物里的变量名。
+    /// 常量模式（`.get`）是**值名**不是声明，与 `Value::VariantValue` 共用原始名，不编码。
+    fn encode_pattern_names(pattern: &mut crate::ir::Pattern) {
+        match pattern {
+            crate::ir::Pattern::Bind(_, name) => *name = Self::encode_user_name(name),
+            crate::ir::Pattern::Tuple(patterns) => {
+                for pattern in patterns {
+                    Self::encode_pattern_names(pattern);
+                }
+            }
+            crate::ir::Pattern::Variant { name, payload } => {
+                *name = Self::encode_user_name(name);
+                if let Some((_, binding)) = payload {
+                    *binding = Self::encode_user_name(binding);
+                }
+            }
+            crate::ir::Pattern::Constant(_) | crate::ir::Pattern::Wildcard => {}
+        }
+    }
+
+    /// 编码一个位置里的名字：下标表达式与字段名。
+    ///
+    /// `Slot` 只带 `SymbolId`（名字在 `Decl` / 形参 / 全局那里编码过一次），不动。
+    fn encode_place_names(place: &mut Place) {
+        match place {
+            Place::Slot(_) => {}
+            Place::Index(base, index) => {
+                Self::encode_place_names(base);
+                Self::encode_value_names(index);
+            }
+            Place::Field(base, name) => {
+                Self::encode_place_names(base);
+                *name = Self::encode_user_name(name);
+            }
+            Place::Deref(value) => Self::encode_value_names(value),
         }
     }
 
@@ -2444,6 +2579,7 @@ impl<'a> Lowerer<'a> {
             Value::Match { scrutinee, arms, .. } => {
                 Self::encode_value_names(scrutinee);
                 for arm in arms {
+                    Self::encode_pattern_names(&mut arm.pattern);
                     match &mut arm.body {
                         crate::ir::MatchBody::Block(block) => Self::encode_block_names(block),
                         crate::ir::MatchBody::Value(value) => Self::encode_value_names(value),
@@ -2461,13 +2597,25 @@ impl<'a> Lowerer<'a> {
                 Self::encode_value_names(right);
             }
             Value::Unary { operand, .. } => Self::encode_value_names(operand),
-            Value::List { items, .. } => {
-                if let crate::ir::ListInit::Items(values) = items {
+            Value::List { items, .. } => match items {
+                crate::ir::ListInit::Items(values) => {
                     for value in values {
                         Self::encode_value_names(value);
                     }
                 }
-            }
+                crate::ir::ListInit::Sized(len) => Self::encode_value_names(len),
+                crate::ir::ListInit::Filled { len, value } => {
+                    Self::encode_value_names(len);
+                    Self::encode_value_names(value);
+                }
+                crate::ir::ListInit::Holes(items) => {
+                    for item in items {
+                        if let Some(value) = item {
+                            Self::encode_value_names(value);
+                        }
+                    }
+                }
+            },
             Value::Map { entries, .. } => {
                 for (key, entry_value) in entries {
                     Self::encode_value_names(key);
@@ -2487,7 +2635,16 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
-            _ => {}
+            // 位置读：`p.first-name` 的字段名在 Place 里，`xs[i]` 的下标是值。
+            Value::Load(place) | Value::Field(place) | Value::Index(place) => {
+                Self::encode_place_names(place);
+            }
+            // 字面量、union 变体值、语法片段没有用户标识符；
+            // 闭包构造的体在 `mir.closures` 里，由 `encode_mir_names` 单独一遍编码。
+            Value::Literal(_)
+            | Value::VariantValue(_)
+            | Value::Quote { .. }
+            | Value::Closure { .. } => {}
         }
     }
 
@@ -4026,5 +4183,191 @@ mod tests {
             Some(&Ty::List(Box::new(Ty::Text))),
             "闭包体里的 List 元素类型也必须保留注解"
         );
+    }
+
+    // ---- 名字编码（0033 D5）：Stmt / Value / Place / Pattern 必须逐一枚举 ----
+    //
+    // `c6c2ce1` 用 `_ => {}` 兜底，`Stmt::Return` 与 `Stmt::PropagateIfErr` 被静默跳过：
+    // `fn is-even(n) { return is-odd(n - 1) }` 的调用点保留原始名，声明却编码成 `is_odd`，
+    // `ir_to_llvm` 报「未知函数 `is-odd`」。下面几条钉住「每一处都编码」。
+
+    #[test]
+    fn return_call_site_is_encoded_like_its_declaration() {
+        let src = "fn is-even(n: Integer) -> Boolean {\n if n == 0 { return true }\n return is-odd(n - 1)\n}\n\nfn is-odd(n: Integer) -> Boolean {\n if n == 0 { return false }\n return is-even(n - 1)\n}\n\nprint(is-even(6))\n";
+        let mir = lower(src);
+        // 声明侧编码：`is-even` → `is_even`。
+        let is_even = mir
+            .functions
+            .iter()
+            .find(|function| function.name == "is_even")
+            .expect("函数声明没有被编码成 is_even");
+        // 调用侧（在 `Stmt::Return` 里）必须是同一个名字。
+        let returned = is_even
+            .body
+            .stmts
+            .iter()
+            .find_map(|stmt| match stmt {
+                Stmt::Return { value, .. } => Some(value),
+                _ => None,
+            })
+            .expect("is_even 应当有顶层 Return");
+        match returned {
+            Some(Value::Call {
+                callee: crate::ir::Callee::Function { name, .. },
+                ..
+            }) => assert_eq!(name, "is_odd", "Return 里的调用点没被编码：{name}"),
+            other => panic!("期望 Return 里的函数调用，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn question_mark_propagation_is_encoded() {
+        // `Stmt::PropagateIfErr` 是 `expr?` 的唯一载体：它的分支曾被 `_ => {}` 跳过。
+        // 这里只要不 panic、名字编码到位就够（Place 是槽，名字在声明处编码）。
+        let src = "fn parse-number(raw: String) -> Result<Integer, String> {\n if raw == \"bad\" {\n Err(\"no\")\n } else {\n Ok(7)\n }\n}\n\nfn doubled(raw: String) -> Result<Integer, String> {\n let value = parse-number(raw)?\n Ok(value * 2)\n}\n\nprint(doubled(\"ok\"))\n";
+        let mir = lower(src);
+        assert!(mir.functions.iter().any(|function| function.name == "parse_number"));
+        let doubled = mir
+            .functions
+            .iter()
+            .find(|function| function.name == "doubled")
+            .expect("没有 doubled");
+        // `?` 展开成「声明临时槽 + PropagateIfErr + 取字段」的 Sequence。
+        let has_propagate = format!("{:?}", doubled.body).contains("PropagateIfErr");
+        assert!(has_propagate, "`?` 没有下降成 PropagateIfErr");
+    }
+
+    #[test]
+    fn field_names_in_places_are_encoded_once() {
+        // 布局里的字段名与 `Place::Field` 里的字段名必须走**同一次**映射，
+        // 否则 `first_name` 在布局里是 `first__name`、在访问点上还是 `first_name`。
+        let mir = lower(
+            "record R { first_name: Text }\nfn get(r: R) -> Text { r.first_name }\nfn set(r: R) { r.first_name = \"x\" }\n",
+        );
+        let layout = mir.types.iter().find(|layout| layout.name == "R").expect("没有 R");
+        assert_eq!(layout.fields[0].name, "first__name", "布局字段名应编码一次");
+        let get = mir.functions.iter().find(|function| function.name == "get").expect("没有 get");
+        // 块体里的裸表达式是 `ExprStmt`（语句），不是块尾表达式。
+        match get.body.stmts.first() {
+            Some(Stmt::Expr(Value::Field(Place::Field(_, name)))) => {
+                assert_eq!(name, &"first__name".to_string(), "读取点没编码：{name}")
+            }
+            other => panic!("期望 Field 读取，得到 {other:?}"),
+        }
+        let set = mir.functions.iter().find(|function| function.name == "set").expect("没有 set");
+        match set.body.stmts.first() {
+            Some(Stmt::Assign { target: Place::Field(_, name), .. }) => {
+                assert_eq!(name, &"first__name".to_string(), "赋值目标没编码：{name}")
+            }
+            other => panic!("期望字段赋值，得到 {other:?}"),
+        }
+    }
+
+    // ---- extend 到类的字段登记（类头部构造字段不在 type-body 里） ----
+
+    #[test]
+    fn extend_on_class_sees_constructor_fields() {
+        // 回归：`class C(let value: Integer)` 的字段只存在于源码切片里（AST 没有子节点）。
+        // 预扫 `type_fields` 只看了 type-body，于是 `extend C { fn show() => g + value }`
+        // 里的裸 `value` 报「未定义的变量 value」——同样写法的 `extend Tag`（记录）却能过。
+        let src = "var g = 7\nclass C(let value: Integer) {}\nextend C {\n fn show() -> Integer => g + value\n}\nlet c = C(value: 5)\nprint(c.show())\n";
+        let mir = lower(src);
+        let layout = mir.types.iter().find(|layout| layout.name == "C").expect("没有 C");
+        let method = layout.methods.iter().find(|method| method.name == "show").expect("没有 show");
+        assert!(
+            method.field_refs.iter().any(|(_, name)| name == "value"),
+            "extend 方法没登记类的头部字段：{:?}",
+            method.field_refs
+        );
+    }
+
+    #[test]
+    fn class_without_constructor_does_not_invent_fields() {
+        // 头部字段只看第一个 `{` 之前：类体里方法的 `fn show(n: Integer)` 不是构造字段。
+        let mir = lower("class D {\n fn show(n: Integer) -> Integer => n\n}\nprint(1)");
+        let layout = mir.types.iter().find(|layout| layout.name == "D").expect("没有 D");
+        assert!(layout.fields.is_empty(), "方法形参被当成了构造字段：{:?}", layout.fields);
+    }
+
+    // ---- GlobalVar.referenced_by_function：方法体与闭包体都算 ----
+
+    fn flag_of(mir: &Mir, name: &str) -> bool {
+        mir.globals
+            .iter()
+            .find(|global| global.name == name)
+            .unwrap_or_else(|| panic!("没有顶层变量 {name}"))
+            .referenced_by_function
+    }
+
+    #[test]
+    fn global_used_only_from_method_is_marked_referenced() {
+        // `a8301f7` 的注释说的是「函数体」，实现只在 `lower_fn` 里加减 `in_function`，
+        // 于是方法体（`TypeLayout::methods`）里引用的 `g` 不被提升：
+        // `ir_to_c` 生成 `use of undeclared identifier 'g'`。
+        let mir = lower("var g = 7\nclass D(let n: Integer) {\n fn show() -> Integer => n + g\n}\nlet d = D(n: 1)\nprint(d.show())\n");
+        assert!(flag_of(&mir, "g"), "类方法里的引用必须让 g 提升成 static");
+    }
+
+    #[test]
+    fn global_used_only_from_extend_on_class_is_marked_referenced() {
+        let mir = lower("var g = 7\nclass C(let value: Integer) {}\nextend C {\n fn show() -> Integer => g + value\n}\nprint(1)\n");
+        assert!(flag_of(&mir, "g"));
+    }
+
+    #[test]
+    fn global_used_only_from_lambda_is_marked_referenced() {
+        // lambda 体进 `mir.closures`，也不在 `mir.functions` 里。
+        let src = "var g = 7\nlet f = () => g\nprint(f())\n";
+        let mir = lower(src);
+        assert!(flag_of(&mir, "g"), "lambda 体里的引用必须让 g 提升成 static");
+        // 与 AST 名字扫描（两个直译后端用的那份）必须一致：顶层 lambda 体也要算。
+        let parsed = crate::parser::parse(src);
+        assert!(
+            names_used_in_functions(&parsed.root).contains("g"),
+            "AST 名字扫描漏了顶层 lambda 体"
+        );
+    }
+
+    #[test]
+    fn top_level_statement_reference_does_not_hoist() {
+        // 顶层语句活在入口（`$script`）里，与顶层变量同一个栈帧：不提升。
+        // 反过来（把顶层语句也当函数体）会让每个顶层变量都被自己的声明统计进去。
+        let mir = lower("var g = 10\nprint(g)\n");
+        assert!(!flag_of(&mir, "g"));
+    }
+
+    #[test]
+    fn ast_scan_and_mir_flags_agree_on_methods_and_closures() {
+        // 两处统计（AST 名字扫描 / MIR 按槽）必须对同一批用例给出一致的结论。
+        // `tests/globals_reference_parity.rs` 在 examples 上守同一条线，这里补上
+        // 方法体与闭包体这两种「不在 mir.functions 里的体」。
+        let sources = [
+            "var g = 7\nfn show() -> Integer => g\nshow()",
+            "var g = 7\nclass D(let n: Integer) {\n fn show() -> Integer => n + g\n}\nprint(1)",
+            "var g = 7\nrecord R { x: Integer }\nextend R { fn show() -> Integer => x + g }\nprint(1)",
+            "var g = 7\nclass C(let value: Integer) {}\nextend C { fn show() -> Integer => g + value }\nprint(1)",
+            "var g = 7\nlet f = () => g\nprint(f())",
+            "var g = 7\nfn h() -> Integer {\n let f = () => g\n f()\n}\nprint(h())",
+            "var g = 7\nclass D {\n fn show() -> Integer {\n let f = () => g\n f()\n }\n}\nprint(1)",
+            "var g = 7\nprint(g)",
+        ];
+        for src in sources {
+            let parsed = crate::parser::parse(src);
+            let ast = names_used_in_functions(&parsed.root);
+            let mir = lower(src);
+            let from_ast: HashSet<&str> = mir
+                .globals
+                .iter()
+                .filter(|global| ast.contains(&global.name))
+                .map(|global| global.name.as_str())
+                .collect();
+            let from_mir: HashSet<&str> = mir
+                .globals
+                .iter()
+                .filter(|global| global.referenced_by_function)
+                .map(|global| global.name.as_str())
+                .collect();
+            assert_eq!(from_ast, from_mir, "两处统计不一致：{src}");
+        }
     }
 }
