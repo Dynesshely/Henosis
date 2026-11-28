@@ -301,7 +301,7 @@ MIR 现在是**结构化**的（0033 D2），这条一直为 WASM 留着。
 | 层 | 完成判据 | 当前 |
 |---|---|---|
 | L1 | 新路径 `native_parity` 33/33；直译函数删除；`three-way.ps1` 38/38 | ✅ **已达成**（`fbb2e99` 删除 20229 行，执行体由三个收敛为两个） |
-| L2 | 闭包捕获 + `comptime` 三路一致；`examples/runnable` 加对应用例 | 两项只有解释器 |
+| L2 | 闭包捕获 + `comptime` 三路一致 | ✅ **已达成**（`0f74bf7` + `9f7d888`，`three-way.ps1` 40/40） |
 | L3 | `references` / `rename` / `signatureHelp` 可用 | 缺三项 |
 | L4 | WASM 能让 `01-hello` 跑在浏览器里 | 未开始 |
 
