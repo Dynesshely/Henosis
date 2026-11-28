@@ -596,7 +596,8 @@ const BUILD_USAGE: &str = r#"用法: henosis build [<文件.henosis> | <包目�
   --target=<native|wasm>
                         目标平台（默认 native）。wasm 走 freestanding 最小运行时
                         （src/wasm_runtime.c），只支持 print / 算术 / 字符串；
-                        产物是 .wasm 加一个同名的 .mjs 加载器（Node 里直接能跑）。
+                        产物是 .wasm、同名的 .mjs 加载器（Node 直接跑）和同目录的
+                        index.html 浏览器演示页（须经 HTTP 打开，file:// 会被 CORS 挡）。
                         用到 Fs / Process / 时间 / Regex / Json 的程序会明确报错
   -h, --help            显示本帮助
 
@@ -891,7 +892,7 @@ fn run_build(args: &[String]) -> ExitCode {
     // 1. 生成物头部的运行时前缀换成 src/wasm_runtime.c（原生那份 include 了 12 个
     //    freestanding 下不存在的头，见 docs/l4-wasm-plan.md 第四节）；
     // 2. clang 参数换成 wasm32-unknown-unknown + freestanding；
-    // 3. 产物是 .wasm 加一个配套 .mjs 加载器。
+    // 3. 产物是 .wasm 加配套的 .mjs 加载器（Node）与 index.html（浏览器）。
     if target_kind == TargetKind::Wasm {
         return build_wasm(
             &c_code,
@@ -1008,6 +1009,121 @@ const code = exports.main();
 if (typeof code === "number" && code !== 0) process.exitCode = code;
 "#;
 
+/// 浏览器演示页模板。占位符 __WASM_JS_FILE__ 换成 JS 字符串字面量形式的产物文件名。
+///
+/// 为什么另生成一个 index.html（而不是把 .mjs 改成 Node / 浏览器同构）：
+/// 1. 浏览器 demo 本来就该是一页 HTML——用户起个静态服务、打开它，看到的就是输出；
+/// 2. .mjs 用 node:fs 读文件，同构要写两套加载分支，**两套分支只有一套会被测**，
+///    又回到「测的不是用户实际用的那条路」；
+/// 3. 页面把 ABI 与三处易错点（file:// 下的 CORS、Content-Type: application/wasm、
+///    必须 export memory）都写在明面上，加载失败时页面自己说得清原因。
+///
+/// DOM 契约（wasm_target.rs 的浏览器用例据此断言，改模板别改这些标记）：
+/// - body[data-henosis-status]：pending → ok / error；
+/// - #out 里是 stdout（与 Node 加载器、与解释器的 .out 逐字节同源）；
+/// - #err 里是 stderr / 加载失败原因；#code 里是退出码。
+const WASM_BROWSER_HTML: &str = r####"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Henosis WASM 演示</title>
+<style>
+  body { margin: 2rem; font-family: ui-monospace, Consolas, "Cascadia Mono", monospace; line-height: 1.6; }
+  h1 { font-size: 1rem; font-weight: 600; color: #555; }
+  pre { white-space: pre-wrap; margin: 0; }
+  #err { color: #b3261e; }
+  .muted { color: #666; font-size: .875rem; }
+</style>
+</head>
+<body data-henosis-status="pending">
+<h1>Henosis WASM 演示 · <span id="file"></span></h1>
+<pre id="out"></pre>
+<pre id="err"></pre>
+<pre id="code" class="muted"></pre>
+<script type="module">
+// 由 henosis build --target=wasm 生成：加载同目录下的产物并在浏览器里执行 main。
+// ABI 见 crates/henosis/src/wasm_runtime.c 的文件头注释；与同目录的 .mjs 用的是同一套 import。
+const file = __WASM_JS_FILE__;
+const outEl = document.getElementById("out");
+const errEl = document.getElementById("err");
+const codeEl = document.getElementById("code");
+document.getElementById("file").textContent = file;
+const status = (value) => { document.body.dataset.henosisStatus = value; };
+const append = (el, text) => { el.textContent += text; };
+
+// 第一次访问 import 时取到的实例：read_str 需要它的 memory。
+let instance;
+const decoder = new TextDecoder();
+// 从线性内存读 NUL 结尾的 UTF-8 串。每次现取 buffer：memory.grow 之后旧的 TypedArray 会 detach。
+const read_str = (ptr) => {
+  const bytes = new Uint8Array(instance.exports.memory.buffer);
+  let end = ptr;
+  while (bytes[end] !== 0) end++;
+  return decoder.decode(bytes.subarray(ptr, end));
+};
+
+const imports = { env: {
+  print_str: (ptr) => append(outEl, read_str(ptr)),
+  print_nl: () => append(outEl, "\n"),
+  print_err: (ptr) => append(errEl, read_str(ptr)),
+} };
+
+const fail = (error) => {
+  append(errEl, (errEl.textContent ? "\n" : "") + String((error && error.stack) || error));
+  status("error");
+};
+
+try {
+  // file:// 下 fetch 会被 CORS 挡住——这是浏览器路径第一个坑，直接在页面上说清楚。
+  if (location.protocol === "file:") {
+    throw new Error("请通过 HTTP 打开本页：file:// 下 fetch 会被 CORS 挡住。"
+      + "在产物目录起静态服务后访问 http://127.0.0.1:<port>/ 即可"
+      + "（例如 npx serve . 或 python -m http.server）。");
+  }
+  const response = await fetch(file);
+  if (!response.ok) {
+    throw new Error("读取 " + file + " 失败：HTTP " + response.status + " " + response.statusText);
+  }
+  // 第二个坑：instantiateStreaming 要求 Content-Type: application/wasm；静态服务没设对就会在这里报错。
+  instance = (await WebAssembly.instantiateStreaming(response, imports)).instance;
+  // 第三个坑：读线性内存要先 --export-memory，否则 exports.memory 是 undefined。
+  if (!instance.exports.memory) {
+    throw new Error("产物没有导出 memory（构建参数缺 -Wl,--export-memory？）");
+  }
+  if (typeof instance.exports.main !== "function") {
+    throw new Error("产物没有导出 main（构建参数缺 -Wl,--export=main？）");
+  }
+  const code = instance.exports.main();
+  codeEl.textContent = "exit " + (typeof code === "number" ? code : 0);
+  status("ok");
+} catch (error) {
+  fail(error);
+}
+</script>
+</body>
+</html>
+"####;
+
+/// 把任意文件名变成安全的 JS 字符串字面量（HTML 模板里以 const file = ... 嵌入）。
+fn js_string_literal(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// WASM 目标第一期的运行时只覆盖 print / 算术 / 字符串。
 ///
 /// fs / process / 时间 / Regex / Json 在 freestanding 下**没有实现**，必须在这里
@@ -1107,7 +1223,7 @@ fn wasm_missing_symbols(stderr: &str) -> Vec<String> {
     missing
 }
 
-/// WASM 产物：换运行时前缀 → 拒绝不支持的特性 → clang wasm32 → 写 .wasm 与 .mjs。
+/// WASM 产物：换运行时前缀 → 拒绝不支持的特性 → clang wasm32 → 写 .wasm、.mjs 与 index.html。
 fn build_wasm(
     c_code: &str,
     opt_level: &str,
@@ -1198,12 +1314,29 @@ fn build_wasm(
         eprintln!("写入加载器失败 {}: {error}", loader_path.display());
         return ExitCode::from(2);
     }
+
+    // 浏览器演示页：同样与 .wasm 同目录。固定叫 index.html，是为了「起静态服务、打开目录根」
+    // 就能看到——代价是同目录多次构建只有最后一份生效（每个 .wasm 的 .mjs 不受影响）。
+    let page_path = wasm_path.with_file_name("index.html");
+    let page = WASM_BROWSER_HTML.replace("__WASM_JS_FILE__", &js_string_literal(&wasm_file));
+    if let Err(error) = fs::write(&page_path, page) {
+        eprintln!("写入浏览器演示页失败 {}: {error}", page_path.display());
+        return ExitCode::from(2);
+    }
     println!(
         "已生成 {}（WASM 目标；C 源码 {}）",
         wasm_path.display(),
         c_path.display()
     );
-    println!("运行: node {}", loader_path.display());
+    println!("Node 运行: node {}", loader_path.display());
+    println!(
+        "浏览器运行: 在 {} 起静态服务后打开 index.html（file:// 下 fetch 会被 CORS 挡住）",
+        page_path
+            .parent()
+            .map(|parent| parent.display().to_string())
+            .filter(|parent| !parent.is_empty())
+            .unwrap_or_else(|| ".".to_string())
+    );
     ExitCode::SUCCESS
 }
 
