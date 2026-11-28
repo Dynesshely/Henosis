@@ -2203,12 +2203,46 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// 从「声明 / 赋值的初值形态」补全槽类型。
+    /// 补全槽类型：**先看声明注解，再看初值形态**。
     ///
-    /// 只填**确定能确定**的：字面量、列表 / Map 字面量、构造调用、别名继承。
-    /// 算术结果、内建返回值这些需要类型推导的，留给后端（各家表示不同）。
+    /// 只填**确定能确定**的：声明里的 Map / List 元素类型、字面量、列表 / Map
+    /// 字面量、构造调用、别名继承。算术结果、内建返回值这些需要类型推导的，
+    /// 留给后端（各家表示不同）。
+    ///
+    /// 顺序不能反。两处都是「登记类型」，但可信度不同：
+    ///
+    /// - **声明注解**是用户写下来的事实——`let a: Map<Text, Boolean> = { "y": true }`
+    ///   的 V 是 Boolean；
+    /// - **初值形态**只是一次粗看。`literal_init_ty` 看 Map 字面量时只能看到
+    ///   「这是一个映射」，V 一律按 `Int` 兜底；空列表 `[]` 连元素都没有。
+    ///
+    /// 原先只有第二遍，于是注解被初值的粗看结果盖掉：`Map<Text, Boolean>`
+    /// 在 `slot_types` 里变成 `Map(Text, Int)`，下游（比如 Map 打印要按 V 选
+    /// 值槽打印器）只能各自回到 AST 的 `Decl.ty` 重建 V。
+    ///
+    /// 注意这与 `Mir::set_slot_type` 的「拒绝 Unknown 覆盖已知」**不是同一条**：
+    /// 那条防的是反向（推断结果反过来盖注解），这里修的是正向（注解被推断结果
+    /// 覆盖）。两条都保留，不互相放松。
     fn fill_slot_types(mir: &mut Mir) {
-        // 先收构造点：`Type(a: 1)` 的槽类型就是那个类型名。
+        // 第一遍：声明注解里的容器类型优先落表。
+        //
+        // 只收 `Map` / `List`：元素类型只有注解带着，初值形态推不出来。别的
+        // 注解形态（尤其 `Result`）不在这里登记——`Ty` 表达不了「哪一种 Result」，
+        // 见下面内建调用那段注释；`Number` 与整数字面量的取舍也留给现有规则。
+        let mut declared: Vec<(crate::ir::SymbolId, Ty)> = Vec::new();
+        for function in &mir.functions {
+            for stmt in &function.body.stmts {
+                if let Stmt::Decl { slot, ty, .. } = stmt {
+                    if let Some(container) = Self::declared_container_ty(ty) {
+                        declared.push((*slot, container));
+                    }
+                }
+            }
+        }
+        for (slot, ty) in declared {
+            mir.set_slot_type(slot, ty);
+        }
+        // 第二遍：初值形态补齐（先收构造点：`Type(a: 1)` 的槽类型就是那个类型名）。
         let mut pending: Vec<(crate::ir::SymbolId, Ty)> = Vec::new();
         for function in &mir.functions {
             for stmt in &function.body.stmts {
@@ -2226,6 +2260,13 @@ impl<'a> Lowerer<'a> {
                     } => (*slot, init),
                     _ => continue,
                 };
+                // 注解已经把容器定下来了：初值形态只是同一件事的另一种说法，
+                // 而且它常更粗（Map 的 V 一律兜底 Int、空列表没有元素）。不覆盖。
+                if let Some(ty) = mir.slot_type(slot) {
+                    if matches!(ty, Ty::Map(..) | Ty::List(..)) {
+                        continue;
+                    }
+                }
                 // 内建调用：查共享签名表。
                 //
                 // **只登记非 Result 的**：`Ty` 表达不了「哪一种 Result」
@@ -2252,6 +2293,29 @@ impl<'a> Lowerer<'a> {
         }
         for (slot, ty) in pending {
             mir.set_slot_type(slot, ty);
+        }
+    }
+
+    /// 声明注解里的 `Map` / `List` 类型——元素类型只在这里看得见。
+    ///
+    /// 只接受「元素类型完全确定」的容器：`Map<Text, List>` 的内层 `List` 没写元素类型，
+    /// 那和 `Unknown` 一样说不清；把它塞进 `slot_types` 只会让下游多一份假信息。
+    fn declared_container_ty(ty: &Ty) -> Option<Ty> {
+        match ty {
+            Ty::Map(..) | Ty::List(..) if Self::fully_known(ty) => Some(ty.clone()),
+            _ => None,
+        }
+    }
+
+    /// 类型树上没有一处是 `Unknown`（含嵌套的容器 / 可空 / Result）。
+    fn fully_known(ty: &Ty) -> bool {
+        match ty {
+            Ty::Unknown => false,
+            Ty::List(inner) | Ty::Nullable(inner) => Self::fully_known(inner),
+            Ty::Map(key, value) | Ty::Result(key, value) => {
+                Self::fully_known(key) && Self::fully_known(value)
+            }
+            _ => true,
         }
     }
 
@@ -3354,5 +3418,86 @@ mod tests {
             Stmt::Expr(Value::Literal(Literal::Float(text))) => assert_eq!(text, "1.5"),
             other => panic!("期望浮点字面量，得到 {other:?}"),
         }
+    }
+
+    // ---- slot_types：声明注解是事实，初值形态不能盖掉它 ----
+    //
+    // 这一组钉住 `fill_slot_types` 的**顺序**：先登记 `Decl.ty` 里的 Map / List
+    // 元素类型，再用初值形态补空。反过来的话，Map 的 V 会被 `literal_init_ty`
+    // 硬编码的 `Int` 盖掉（下游只能回到 AST 的 `Decl.ty` 重建 V）。
+
+    fn map_slot_type_expect(src: &str, key: Ty, value: Ty) {
+        let mir = lower(src);
+        let slot = decl_slot(&mir, "a");
+        assert_eq!(
+            mir.slot_type(slot),
+            Some(&Ty::Map(Box::new(key), Box::new(value))),
+            "注解里的 Map 元素类型必须留在 slot_types：{src}"
+        );
+    }
+
+    #[test]
+    fn map_slot_type_keeps_declared_boolean_value() {
+        map_slot_type_expect(
+            "fn f() { let a: Map<Text, Boolean> = { \"y\": true } }",
+            Ty::Text,
+            Ty::Bool,
+        );
+    }
+
+    #[test]
+    fn map_slot_type_keeps_declared_number_value() {
+        map_slot_type_expect(
+            "fn f() { let a: Map<Text, Number> = { \"y\": 1.5 } }",
+            Ty::Text,
+            Ty::Num,
+        );
+    }
+
+    #[test]
+    fn map_slot_type_keeps_declared_text_value() {
+        map_slot_type_expect(
+            "fn f() { let a: Map<Text, Text> = { \"y\": \"z\" } }",
+            Ty::Text,
+            Ty::Text,
+        );
+    }
+
+    #[test]
+    fn list_slot_type_keeps_declared_element_type() {
+        let mir = lower("fn f() { let a: List<Text> = [\"x\", \"y\"] }");
+        let slot = decl_slot(&mir, "a");
+        assert_eq!(
+            mir.slot_type(slot),
+            Some(&Ty::List(Box::new(Ty::Text))),
+            "List 的元素类型必须来自注解"
+        );
+    }
+
+    #[test]
+    fn empty_list_slot_type_still_keeps_declared_element_type() {
+        // 空列表没有元素可看，`literal_init_ty` 只会兜底 `List<Int>`——
+        // 元素类型必须完全来自注解，否则 `let xs: List<Text> = []` 会被当成整数列表。
+        let mir = lower("fn f() { let a: List<Text> = [] }");
+        let slot = decl_slot(&mir, "a");
+        assert_eq!(
+            mir.slot_type(slot),
+            Some(&Ty::List(Box::new(Ty::Text))),
+            "空列表的元素类型也必须来自注解"
+        );
+    }
+
+    #[test]
+    fn later_map_assignment_does_not_undo_declared_value_type() {
+        // 声明之后的赋值也是按初值形态登记类型的——它同样不能反过来盖掉注解。
+        let mir = lower(
+            "fn f() {\n var a: Map<Text, Boolean> = { \"y\": true }\n a = { \"n\": false }\n }",
+        );
+        let slot = decl_slot(&mir, "a");
+        assert_eq!(
+            mir.slot_type(slot),
+            Some(&Ty::Map(Box::new(Ty::Text), Box::new(Ty::Bool))),
+            "后续赋值不该把注解定的 V 改回 Int"
+        );
     }
 }
