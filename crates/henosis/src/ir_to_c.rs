@@ -341,6 +341,25 @@ impl Generator {
         if has_prototypes {
             self.lines.push(String::new());
         }
+        // static 全局要排在**所有方法定义与函数定义之前**（旧路径顺序：
+        // 原型 → static → 方法定义 → 函数 → 闭包 → main）。
+        //
+        // 位置不是「顺手」决定的：方法体可以**直接读写**这些全局——
+        // `extend C { fn show() -> Integer => g + value }`、`fn bump() { bumps += 1 }`
+        // ——而 C 的文件作用域 `static` 声明必须出现在使用点之前。
+        // 早先这一块排在方法发射**之后**，`methods-globals` 用例直接报：
+        //
+        //   methods-globals.c:2412:17: error: use of undeclared identifier 'g'
+        //   methods-globals.c:2417:10: error: use of undeclared identifier 'bumps'
+        //
+        // 旧路径（`cbackend`）把 `global_decls` 发在 `method_defs` 之前，产物才能逐字节相同。
+        for (ctype, name) in &self.hoisted {
+            let line = format!("static {ctype} {name};");
+            self.lines.push(line);
+        }
+        if !self.hoisted.is_empty() {
+            self.lines.push(String::new());
+        }
         // 方法发射顺序：先所有 extend（`hi_ext_*`），再所有类方法（`hi_cls_*`）
         // ——旧路径就是这样分两批发，不是按类型声明顺序交错。
         let methods = self.class_methods.clone();
@@ -349,14 +368,6 @@ impl Generator {
         }
         for method in methods.iter().filter(|method| method.is_class) {
             self.emit_class_method(method, mir)?;
-        }
-        // static 全局要排在**所有函数之前**（旧路径顺序：static → 函数 → main）。
-        for (ctype, name) in &self.hoisted {
-            let line = format!("static {ctype} {name};");
-            self.lines.push(line);
-        }
-        if !self.hoisted.is_empty() {
-            self.lines.push(String::new());
         }
         // 每个非入口函数：只发定义（原型已经在最前面统一发过一轮，见上面）。
         for (index, function) in mir.functions.iter().enumerate() {
@@ -2187,37 +2198,37 @@ impl Generator {
         Ok(format!("{printed}({arg_code}); hi_nl();"))
     }
 
-    /// 用户函数在产物里的名字（新名字优先，找不到再按同一套映射编码后试）。
+    /// 用户函数在产物里的名字：**只做精确查表**。
     ///
-    /// `lower::encode_mir_names` 会把函数名编码（`is-odd` → `is_odd`），但它只走
-    /// `Stmt::*` 的几个位置——`return is-odd(n - 1)` 里的调用点没被覆盖，MIR 里留下的是
-    /// **原始名字**。生成侧按「原样查不到就按同一套映射编码后再查」兜住：
-    /// 为一个漏网的调用点报「未知函数」是把下降阶段的缺口错报成生成阶段的缺口。
+    /// 这里曾经还有一层「原样查不到就按连字符映射编码后再查」的兜底
+    /// （`4ff0883` 为 `mutual_recursion` 加的，`is-odd` → `is_odd`）。它现在的
+    /// 存在理由已经消失，所以删掉；删它的理由比当初加它更重要：
     ///
-    /// 只在不认识的**前三种例外**之外编码：`hi_` 开头的生成器符号与宏卫生后缀
-    /// 本来就不是用户标识符（与 `lower::encode_user_name` 同一套判据）。
+    /// - 当初之所以需要，是因为 `lower::encode_mir_names` 用 `_ => {}` 兜 `Stmt`
+    ///   的未列变体，把 `Stmt::Return` 里的调用点静默跳过——**声明**编码了、**调用点**
+    ///   没编码，生成侧只好替下降阶段猜一次；
+    /// - `a2fdb15` 把 `_ => {}` 改成逐一枚举 13 个语句变体之后，MIR 里调用点与声明
+    ///   已经是同一个名字（`lower` 的 `return_call_site_is_encoded_like_its_declaration`
+    ///   钉住这一点）。兜底便成了**同一份映射的第二处实现**——今天反复出现的那类缺陷：
+    ///   下降侧映射再变一次时，这里会按旧映射把漏掉的调用点「修」成看似能编过的产物，
+    ///   彩色产物掩盖真正的缺口。
+    ///
+    /// 于是：查不到就是查不到。那是下降阶段的缺口，应当以「未知函数」的形式暴露，
+    /// 而不是在生成阶段被猜过去。
+    ///
+    /// 相邻的两条缺口——**记录在案、未修**（两条都不是本路径能单方面修的）：
+    ///
+    /// 1. `Callee::Method` / `Callee::Construct` 的名字**不参与编码**（见
+    ///    `lower::encode_mir_names` 上的同一段说明）：内建方法按字面量分派，
+    ///    构造名与 `Ty::Named` 共用原始类型名。要改必须连 `Ty` 的名字编码一起改，
+    ///    只改一半会让「声明编码了、构造没编码」的分裂静默通过。
+    /// 2. 捕获变量的闭包仍不支持（下方 `emit_closure` 里显式报错）——与直译 C 后端
+    ///    （`cbackend`）同一限制，不是本路径独有的缺口。
     fn function_name(&self, name: &str) -> Option<String> {
         if self.functions.contains(name) {
             return Some(name.to_string());
         }
-        let encoded = Self::encode_like_lower(name);
-        if self.functions.contains(&encoded) {
-            return Some(encoded);
-        }
         None
-    }
-
-    /// 与 `lower::encode_user_name` 同一套口径的编码（只用于兜底查表）。
-    fn encode_like_lower(name: &str) -> String {
-        if name.starts_with("hi_") || name.contains("___macro") {
-            return name.to_string();
-        }
-        if let Some((_, rest)) = name.split_once("__") {
-            if rest.starts_with(|ch: char| ch.is_ascii_digit()) {
-                return name.to_string();
-            }
-        }
-        crate::names::encode_ident(name)
     }
 
     /// 用户函数的返回 C 类型（名字按 `function_name` 归一）。
