@@ -51,6 +51,11 @@ const COVERED: &[&str] = &[
     // 闭包（0035）：09 / 21 里的 lambda 都不捕获环境；33 是「顶层闭包被普通函数
     // 按名调用」（86aeb43 新增，C 侧靠前置声明解决，这里靠间接调用 + 全局槽）。
     "33-closure-from-function.henosis",
+    // 打印整个 Map（`9f69795` 把默认路径切到 MIR 后暴露的缺口，不是回归）：
+    // 值槽打印器 `hi_valprint_N` 由 MIR 的 `Ty::Map(K, V)` 直接定，
+    // 覆盖「函数返回 Map 后打印」与「函数体内打印」两条路。
+    "34-map-return.henosis",
+    "35-map-in-function.henosis",
     // Result 族（0034 §1）：Ok/Err 构造、带载荷的 switch、? 传播，
     // 以及返回 Result 的内建（Regex / Json / Time / Fs / Integer.parse）。
     "11-result.henosis",
