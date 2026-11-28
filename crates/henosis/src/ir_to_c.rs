@@ -269,6 +269,16 @@ struct Generator {
     entry_keys: Vec<(String, Vec<String>)>,
     /// 槽 → `hi_vlist` / `hi_rlist` 的元素 V（C 表示）：打印与取值要用。
     vlist_values: HashMap<u32, String>,
+    /// 槽 → **记录列表**（`hi_rlist`）的元素记录 / 类的 C 类型名。
+    ///
+    /// `hi_rlist.items` 是 `void **`——元素是**堆上记录副本的指针**（见运行时
+    /// `hi_record_box` / `hi_rlist_get`），不是记录本身。所以取一个元素要
+    /// `*(const User *)hi_rlist_get(list, i)`：解引用谁，只有声明处知道
+    /// （`Ty::List(User)` 或 `[User(…), …]` 的首元素形态），这里记下来。
+    ///
+    /// 与 `vlist_values` 分开存：那张表是**值槽打印器**的 V，语义不同，
+    /// 混在一张表里会让「打印用什么类型」和「解引用用什么类型」互相污染。
+    rlist_elements: HashMap<u32, String>,
     /// 槽 → 该槽是不是 `MapEntry`（`entry.key` / `entry.value` 的分派依据）。
     map_entry_slots: std::collections::HashSet<u32>,
     /// 静态数组（`[10, 20, 30]` 这类整数字面量列表）→ (数组名, 元素文本)。
@@ -587,6 +597,8 @@ impl Generator {
                 ctype
             };
             self.slot_types.insert(global.slot.0, stored);
+            // 顶层 `let users: List<User> = …`：元素类型只在声明注解上。
+            self.note_record_list_element_of_ty(global.slot, &global.ty);
         }
         // 用户函数的原型要**统一发在所有函数定义之前**（也在方法定义之前：
         // 方法体同样可以调用定义在后面的顶层函数）。
@@ -1275,6 +1287,8 @@ impl Generator {
             self.names.insert(slot.0, name.clone());
             self.slot_types
                 .insert(slot.0, self.param_ctype(ty.clone()));
+            // 记录列表形参：元素类型只在这里知道（`users: List<User>`）。
+            self.note_record_list_element_of_ty(*slot, ty);
         }
         // 局部槽的「已声明」状态按函数重置。
         self.declared.clear();
@@ -1491,6 +1505,7 @@ impl Generator {
                 }
                 self.names.insert(slot.0, name.clone());
                 self.record_map_value(*slot, mir);
+                self.note_record_list_element(*slot, mir, init.as_ref());
                 if let Some(init) = init {
                     self.note_value_kind(*slot, init);
                     self.note_map_value_from_init(*slot, init);
@@ -1576,6 +1591,7 @@ impl Generator {
                     self.slot_types.insert(slot.0, ty);
                 }
                 self.record_map_value(*slot, mir);
+                self.note_record_list_element(*slot, mir, Some(value));
                 self.note_value_kind(*slot, value);
                 self.note_map_value_from_init(*slot, value);
                 self.note_container_value(*slot, value);
@@ -3300,10 +3316,11 @@ impl Generator {
         let Place::Field(base, name) = place else {
             return None;
         };
-        let base_ty = match &**base {
-            Place::Slot(slot) => self.slot_types.get(&slot.0).cloned(),
-            other => self.field_ctype(other),
-        }?;
+        // 基座类型一律走 `place_ctype`：它认识槽、字段**与下标**。
+        // 只认槽 + 字段时，`users[0].name`（下标基座）一律落 `None`，
+        // 于是「记录列表里取字段」在类型判决这一层就被判成「不知道」——
+        // 而生成侧其实已经能发 `(*(const User *)hi_rlist_get(...)).name`。
+        let base_ty = self.place_ctype(base)?;
         // `JsonError` 不是记录（C 侧是运行时里写死的 `hi_json_error`），布局表里没有它。
         //
         // `position` 是**可选**的（字符串 / 树解析成功时没有位置，解释器印 `null`），
@@ -3525,7 +3542,7 @@ impl Generator {
         // 而 MIR 只到「列表」这一层（`hi_ilist` / `hi_slist`）。这两种形态由元素
         // 形态唯一决定，所以推断可以反超 MIR——与「hi_int 兜底被反超」同一条理由。
         if let (Some(inferred), Some(mir)) = (inferred.as_deref(), mir_ty.as_deref()) {
-            if matches!(inferred, "hi_entries" | "hi_vlist")
+            if matches!(inferred, "hi_entries" | "hi_vlist" | "hi_rlist")
                 && matches!(mir, "hi_ilist" | "hi_slist")
             {
                 return Some(inferred.to_string());
@@ -3720,6 +3737,70 @@ impl Generator {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// 记下记录列表槽的元素记录 / 类（`hi_rlist` 取值要按它解引用）。
+    ///
+    /// 类型来源按优先级：MIR 的槽类型（`Ty::List(记录)`——写注解的声明与形参都有）、
+    /// 初值形态（无注解的 `[User(…)]` 字面量、返回 `List<User>` 的函数调用）。
+    /// 两处都要，因为 `let users = [User(…)]` 这种写法在 MIR 里未必带注解类型。
+    fn note_record_list_element(
+        &mut self,
+        slot: crate::ir::SymbolId,
+        mir: &Mir,
+        value: Option<&Value>,
+    ) {
+        let element = match mir.slot_type(slot) {
+            Some(Ty::List(inner)) => self.record_name_of_ty(inner),
+            _ => None,
+        }
+        .or_else(|| value.and_then(|value| self.record_list_element_of_value(value, mir)));
+        if let Some(element) = element {
+            self.rlist_elements.insert(slot.0, element);
+        }
+    }
+
+    /// 从**声明的类型**登记记录列表元素（形参 / 顶层全局：它们的类型不在
+    /// `Mir::slot_types` 里，而是在 `Function::params` / `Mir::globals` 上）。
+    fn note_record_list_element_of_ty(&mut self, slot: crate::ir::SymbolId, ty: &Ty) {
+        let element = match ty {
+            Ty::List(inner) => self.record_name_of_ty(inner),
+            _ => None,
+        };
+        if let Some(element) = element {
+            self.rlist_elements.insert(slot.0, element);
+        }
+    }
+
+    /// 一个**值**是记录列表时，它的元素记录 / 类的 C 类型。
+    fn record_list_element_of_value(&self, value: &Value, mir: &Mir) -> Option<String> {
+        match value {
+            Value::List {
+                items: crate::ir::ListInit::Items(items),
+                ..
+            } => {
+                let ty = self.value_ctype_opt(items.first()?)?;
+                if self.record_layouts.iter().any(|(name, _)| *name == ty)
+                    || self.class_layouts.iter().any(|(name, _)| *name == ty)
+                {
+                    Some(ty)
+                } else {
+                    None
+                }
+            }
+            // `let users = make()`：元素类型在**被调函数的返回标注**上。
+            Value::Call {
+                callee: Callee::Function { name, .. },
+                ..
+            } => {
+                let function = mir.functions.iter().find(|f| &f.name == name)?;
+                match &function.ret {
+                    Ty::List(inner) => self.record_name_of_ty(inner),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -5517,6 +5598,10 @@ impl Generator {
             Some(MapValueKind::Num) | Some(MapValueKind::Bool) => {
                 Some("hi_vlist".to_string())
             }
+            // 记录 / 类元素的列表 → `hi_rlist`（元素是堆上记录副本的指针）。
+            // 判据取自共享表 `map_value_kind_of_ctype`，与 `param_ctype` 的
+            // `List<记录>` 分支是同一条判决，不在这里另认一遍类型名。
+            Some(MapValueKind::Record) => Some("hi_rlist".to_string()),
             _ => Some("hi_ilist".to_string()),
         }
     }
@@ -5525,12 +5610,26 @@ impl Generator {
         match place {
             Place::Slot(slot) => self.slot_types.get(&slot.0).cloned(),
             Place::Field(..) => self.field_ctype(place),
-            Place::Index(base, _) => match self.place_ctype(base)?.as_str() {
-                "hi_ilist" => Some("hi_int".to_string()),
-                "hi_slist" => Some("const char*".to_string()),
+            Place::Index(base, _) => self.index_element_ctype(base),
+            Place::Deref(value) => self.value_ctype_opt(value),
+        }
+    }
+
+    /// 列表下标读出来的元素 C 类型。
+    ///
+    /// 三种列表的元素宽度不同：`hi_ilist` → `hi_int`、`hi_slist` → `const char*`、
+    /// `hi_rlist` → 声明处记下的那个记录 / 类（元素指针已解引用，所以是**记录值**）。
+    /// `hi_rlist` 的元素类型只有声明处知道（`rlist_elements`），非槽基座查不到时
+    /// 返回 `None`——由调用方报「不知道」，不许兜成 `hi_int`。
+    fn index_element_ctype(&self, base: &Place) -> Option<String> {
+        match self.place_ctype(base)?.as_str() {
+            "hi_ilist" => Some("hi_int".to_string()),
+            "hi_slist" => Some("const char*".to_string()),
+            "hi_rlist" => match base {
+                Place::Slot(slot) => self.rlist_elements.get(&slot.0).cloned(),
                 _ => None,
             },
-            Place::Deref(value) => self.value_ctype_opt(value),
+            _ => None,
         }
     }
 
@@ -5838,6 +5937,37 @@ impl Generator {
             self.arrays.push((name.clone(), elements.clone()));
             return Ok(format!("hi_slist_from({}, {name})", elements.len()));
         }
+        // 记录 / 类元素的列表 → **`hi_rlist`**（元素是堆上记录副本的指针）。
+        // C 侧记录是按值传的结构体，而 `hi_rlist.items` 是 `void **`，所以每个元素
+        // 都要先装箱（运行时 `hi_record_box`）——与 Map 值槽装记录是同一处运行时。
+        //
+        // 判据落到**布局表**（记录 / 类），不按「具名类型」一概而论：
+        // `[Attack, Defend]`（union 变体）仍是 `hi_ilist`。
+        let all_records = !items.is_empty()
+            && items.iter().all(|item| {
+                self.value_ctype_opt(item)
+                    .map(|ty| {
+                        self.record_layouts.iter().any(|(name, _)| *name == ty)
+                            || self.class_layouts.iter().any(|(name, _)| *name == ty)
+                    })
+                    .unwrap_or(false)
+            });
+        if all_records {
+            let mut boxed = Vec::new();
+            for item in items {
+                let ctype = self.value_ctype(item)?;
+                let rendered = self.emit_value(item)?;
+                let holder = self.fresh_temp();
+                boxed.push(format!(
+                    "({{ {ctype} {holder} = {rendered}; hi_record_box(sizeof({ctype}), &{holder}); }})"
+                ));
+            }
+            return Ok(format!(
+                "hi_rlist_from({}, (void *[]){{ {} }})",
+                items.len(),
+                boxed.join(", ")
+            ));
+        }
         let mut elements = Vec::new();
         for item in items {
             match item {
@@ -5937,8 +6067,24 @@ impl Generator {
             }),
             // `xs[i]` → `(xs.items[i])`：旧路径给下标读包一层括号，产物形状要对齐。
             Place::Index(base, index) => {
+                let element = self.index_element_ctype(base);
+                let container = self.place_ctype(base);
                 let base = self.emit_place(base)?;
                 let index = self.emit_value(index)?;
+                // 记录列表：`hi_rlist.items` 是 `void **`——元素是**指向堆上记录副本的
+                // 指针**，所以取出来要先转成记录指针再解引用。取值走运行时的
+                // `hi_rlist_get`（越界判据在运行时那一处，不在生成器里重写一遍）。
+                //
+                // 不加 `const`：`users[0] = User(…)` 的写回也走这里，写进的是那份
+                // 堆上副本（记录是值类型，列表里存的就是它自己的副本）。
+                if container.as_deref() == Some("hi_rlist") {
+                    let element = element.ok_or_else(|| {
+                        "ir_to_c 无法确定这个记录列表的元素类型（只登记在声明处）".to_string()
+                    })?;
+                    return Ok(format!(
+                        "(*({element} *)hi_rlist_get({base}, {index}))"
+                    ));
+                }
                 Ok(format!("({base}.items[{index}])"))
             }
             Place::Field(base, name) => {
@@ -6020,6 +6166,29 @@ impl Generator {
         self.resolve_slot(slot)
     }
 
+    /// 一个 `Ty` 若落在记录 / 类的布局表里，返回它在本后端的 C 类型名。
+    ///
+    /// 「这个具名类型是记录 / 类，还是 union 别名」只有一个判决来源：布局表。
+    /// 只看 `Ty::Named` 不够——union 别名（`type Action = Attack | Defend`）
+    /// 也是 `Named`，而它在 C 里是 `hi_int`。
+    fn record_name_of_ty(&self, ty: &crate::ir::Ty) -> Option<String> {
+        let ty = match ty {
+            // 嵌套列表没有独立的 C 表示（`List<List<T>>` 两侧都还不支持），
+            // 直接说「不是记录」，也避免与 `param_ctype` 互相递归。
+            crate::ir::Ty::List(_) => return None,
+            crate::ir::Ty::Nullable(inner) => (**inner).clone(),
+            other => other.clone(),
+        };
+        let ctype = self.param_ctype(ty);
+        if self.record_layouts.iter().any(|(name, _)| *name == ctype)
+            || self.class_layouts.iter().any(|(name, _)| *name == ctype)
+        {
+            Some(ctype)
+        } else {
+            None
+        }
+    }
+
     fn ctype(ty: Ty) -> String {
         match ty {
             Ty::Int => "hi_int".to_string(),
@@ -6080,6 +6249,17 @@ impl Generator {
         // 也就是「生成的代码编译不过」，不是一句明确的不支持报错。
         if let crate::ir::Ty::Nullable(inner) = ty {
             return self.param_ctype(*inner);
+        }
+        // `List<记录>` / `List<类>` 在 C 侧是 **`hi_rlist`**（元素是堆上记录副本的
+        // 指针，见运行时），不是 `hi_ilist`。
+        //
+        // 判据必须落到**布局表**上：`List<Action>`（union 别名）同样是「具名类型的
+        // 列表」，但它在 C 里是 `hi_int` 的列表。按 `Ty::Named` 一概而论会把 union
+        // 列表错发成 `hi_rlist`，静默改变语义。
+        if let crate::ir::Ty::List(inner) = &ty {
+            if self.record_name_of_ty(inner).is_some() {
+                return "hi_rlist".to_string();
+            }
         }
         if let crate::ir::Ty::Named(name) = &ty {
             let class_name = format!("hi_cls_{name}");
