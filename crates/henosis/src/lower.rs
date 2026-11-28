@@ -231,11 +231,24 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        for item in &root.children {
+        // 用户写的 `main`（无参）**不是普通函数**：旧直译在 `cbackend:1588`
+        // 把它的函数体内联进入口，解释器在顶层语句之后调用它（`run_entry_main`）。
+        // MIR 路径若也把它当普通函数发射，产物里就会有两个入口：LLVM 报
+        // `invalid redefinition of function 'main'`，C 报 `conflicting types`。
+        // 判据与两个直译后端同一份：**第一条无参的 `main`**（有参的不是入口）。
+        let user_main = Self::user_main_position(root);
+        let mut user_main_body: Option<(Block, Ty)> = None;
+        for (position, item) in root.children.iter().enumerate() {
             match item.kind {
                 NodeKind::Fn => {
-                    let function = self.lower_fn(item)?;
-                    mir.functions.push(function);
+                    let mut function = self.lower_fn(item)?;
+                    if Some(position) == user_main {
+                        // 函数体留作入口（见下面合成 `$script`），函数本身不进 functions。
+                        let body = std::mem::take(&mut function.body);
+                        user_main_body = Some((body, function.ret));
+                    } else {
+                        mir.functions.push(function);
+                    }
                 }
                 // 顶层变量：进 globals，**同时**把初值降成入口里的一条赋值。
                 //
@@ -304,16 +317,31 @@ impl<'a> Lowerer<'a> {
         for global in &mut mir.globals {
             global.referenced_by_function = used.contains(&global.slot);
         }
-        // 顶层语句构成隐式入口：合成一个名为 `$script` 的函数，标记为 entry。
-        if !script.is_empty() {
+        // 入口：顶层语句构成隐式入口，用户 `main` 的函数体**内联**在它后面。
+        //
+        // 合成一个名为 `$script` 的函数并标记为 entry。两种情况都走这里：
+        // - 只有顶层语句（脚本式程序）→ `main` 为空；
+        // - 有用户 `main`（无参）→ 它的体接在顶层语句之后（与旧直译
+        //   `cbackend::emit_user_main_body` / 解释器 `run_entry_main` 同序）。
+        //
+        // 入口的返回类型只保留「退出码」这一种含义：旧直译只把 `-> Integer` 的
+        // 块尾值 / 显式 return 值当进程退出码，其余（未标注、None、其它类型）
+        // 一律 void 语义。这里就按这条归一到 NoneTy，后端不必各自再判一次。
+        if !script.is_empty() || user_main_body.is_some() {
+            let (mut stmts, tail, ret) = match user_main_body {
+                Some((body, ret)) => (body.stmts, body.tail, ret),
+                None => (Vec::new(), None, Ty::NoneTy),
+            };
+            script.append(&mut stmts);
+            let ret = if matches!(ret, Ty::Int) { Ty::Int } else { Ty::NoneTy };
             mir.entry = Some(mir.functions.len());
             mir.functions.push(crate::ir::Function {
                 name: "$script".to_string(),
                 params: Vec::new(),
-                ret: Ty::NoneTy,
+                ret,
                 body: Block {
                     stmts: script,
-                    tail: None,
+                    tail,
                 },
                 by_ref_params: Vec::new(),
                 origin: Origin::default(),
@@ -766,6 +794,19 @@ impl<'a> Lowerer<'a> {
     }
 
     // ---- 函数 ----
+
+    /// 用户写的 `main`（无参）在 `root.children` 里的位置。
+    ///
+    /// 判据与两个直译后端**同一份**（`cbackend::user_main` / `llvm::user_main`）：
+    /// 第一条无参的 `main` 函数声明。带参数的 `main(x)` 不是入口，
+    /// 仍按普通函数发射。
+    fn user_main_position(root: &Node) -> Option<usize> {
+        root.children.iter().position(|item| {
+            item.kind == NodeKind::Fn
+                && item.text.as_deref() == Some("main")
+                && !item.children.iter().any(|child| child.kind == NodeKind::Param)
+        })
+    }
 
     fn lower_fn(&mut self, node: &Node) -> R<Function> {
         self.in_function += 1;

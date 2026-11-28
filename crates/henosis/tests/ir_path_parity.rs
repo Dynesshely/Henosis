@@ -47,6 +47,12 @@ const COVERED: &[&str] = &[
     // 函数体内打印 Map：值打印器（hi_valprint_N）的定义排在所有函数之后，
     // 调用点却在函数体里 —— 没有前置声明就是「use of undeclared identifier」。
     "35-map-in-function.henosis",
+    // 用户写的 `main` 就是入口（函数体内联）：MIR 路径此前把它当普通函数发射，
+    // 与入口撞名（C: conflicting types for 'main' / LLVM: invalid redefinition）。
+    "36-main-function.henosis",
+    // break / continue / 分区循环：`runnable` 集长期缺这三类构造，
+    // 于是「35/35」掩盖了它们在原生后端上的缺口。
+    "37-loop-control.henosis",
 ];
 
 fn runnable(name: &str) -> Option<String> {

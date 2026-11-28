@@ -359,22 +359,35 @@ impl<'a> Generator<'a> {
             self.emit_method(&plan)?;
         }
         // 入口函数：`$script` → `i32 @main()`（与 llvm.rs 同一约定）。
-        let (entry_params, entry_body) = match entry {
+        //
+        // 入口的返回类型只有两种（见 `lower::lower_module` 的入口合成）：
+        // - `Ty::NoneTy`：脚本式入口 / 无返回值的用户 main；
+        // - `Ty::Int`：`fn main() -> Integer` → 块尾值截断成 i32 作退出码
+        //   （旧路径 `llvm.rs::rewrite_returns` 是同一口径）。
+        let (entry_params, entry_body, entry_ret) = match entry {
             Some(index) => (
                 self.mir.functions[index].params.clone(),
                 Some(&self.mir.functions[index].body),
+                self.mir.functions[index].ret.clone(),
             ),
-            None => (Vec::new(), None),
+            None => (Vec::new(), None, Ty::NoneTy),
         };
+        let exit_value = matches!(entry_ret, Ty::Int);
         self.definitions.push("define i32 @main() {".to_string());
         self.definitions.push("entry:".to_string());
         self.entry_allocas.clear();
         self.declared.clear();
         // 模块级槽已经由 `emit_module_globals` 分配过，函数体里不再 `alloca`。
         self.declared.extend(self.global_names.keys().copied());
-        // `$script` 不是值返回函数：块尾表达式求值后丢弃，恒定 `ret i32 0`。
+        // `$script` 默认不是值返回函数：块尾表达式求值后丢弃，恒定 `ret i32 0`。
+        // 只有 `-> Integer` 的用户 main 例外——那时块尾 / 显式 return 的值就是
+        // 进程退出码，按目标类型 `i32` 走 `promote`（i64 → trunc）。
         self.params = entry_params;
-        self.current_return = None;
+        self.current_return = if exit_value {
+            Some("i32".to_string())
+        } else {
+            None
+        };
         // `hi_init()`：Windows 上把 stdout / stderr 切到二进制模式。
         //
         // 不调的话 `\n` 会被写成 `\r\n`，与解释器和 C 后端的输出不一致。
@@ -1627,6 +1640,50 @@ impl<'a> Generator<'a> {
                 }
                 _ => Err("ir_to_llvm 的 continue 不在任何循环里".to_string()),
             },
+            // `return`：落到 `ret`。
+            //
+            // 值返回函数按 `current_return` 提升（i64 → i32 的收窄就是
+            // `main() -> Integer` 的退出码那一档）；`current_return` 为 `None`
+            // 只出现在入口没有退出码语义的时候（脚本式入口 / `main() {}`），
+            // 那时值求值后丢弃、裸 return 落成 `ret i32 0`——入口的返回类型恒为 i32。
+            //
+            // 出现在循环 / 分支体里时，后面的指令属于不可达代码；LLVM 允许
+            // terminator 后跟指令（`if` 分支的 `ret` 后面本来就跟着 `br`），
+            // 所以不在这里补基本块切分。
+            Stmt::Return { value, .. } => {
+                let target = self.current_return.clone();
+                match (value, target) {
+                    (Some(value), Some(target)) => {
+                        let (code, ty) = self.emit_value(value)?;
+                        let code = self.promote(code, &ty, &target)?;
+                        if target == "void" {
+                            self.line("ret void".to_string());
+                        } else {
+                            self.line(format!("ret {target} {code}"));
+                        }
+                        Ok(())
+                    }
+                    // 没有值：void 函数 `ret void`，入口 `ret i32 0`。
+                    (None, Some(target)) => {
+                        if target == "void" {
+                            self.line("ret void".to_string());
+                        } else {
+                            self.line(format!("ret {target} {}", self.zero_of(&target)));
+                        }
+                        Ok(())
+                    }
+                    // 入口没有退出码语义：值（如果有）求值后丢弃。
+                    (Some(value), None) => {
+                        self.emit_value(value)?;
+                        self.line("ret i32 0".to_string());
+                        Ok(())
+                    }
+                    (None, None) => {
+                        self.line("ret i32 0".to_string());
+                        Ok(())
+                    }
+                }
+            }
             other => Err(format!("ir_to_llvm 尚未支持语句：{other:?}")),
         }
     }
@@ -2749,7 +2806,7 @@ impl<'a> Generator<'a> {
         Ok((out, payload_ty.to_string()))
     }
 
-    /// 把值从 `from` 类型转换到 `to` 类型（只处理 int ↔ double）。
+    /// 把值从 `from` 类型转换到 `to` 类型（int 之间的收窄、int ↔ double）。
     ///
     /// LLVM 不做隐式类型提升——C 里 `1 + 1.5` 自动变 `2.5`，LLVM 里必须显式
     /// `sitofp`。**这是两个后端最容易出分歧的地方**，所以单独一个函数收口。
@@ -2762,6 +2819,11 @@ impl<'a> Generator<'a> {
             ("i64", "double") => self.line(format!("{temp} = sitofp i64 {code} to double")),
             ("double", "i64") => self.line(format!("{temp} = fptosi double {code} to i64")),
             ("i32", "i64") => self.line(format!("{temp} = zext i32 {code} to i64")),
+            // 收窄：LLVM 的入口 `main` 返回 i32，而语言里的 Integer 是 i64——
+            // `fn main() -> Integer` 的退出码必须显式 `trunc`（旧路径
+            // `llvm.rs::rewrite_returns` 就是这么改的）。C 侧对应 C 的隐式收窄，
+            // 所以这是「两个后端同一口径」，不是静默降级。
+            ("i64", "i32") => self.line(format!("{temp} = trunc i64 {code} to i32")),
             ("i32", "double") => {
                 let widened = self.temp();
                 self.line(format!("{widened} = zext i32 {code} to i64"));

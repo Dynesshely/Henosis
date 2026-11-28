@@ -1,0 +1,19 @@
+// intent: break / continue / 分区循环——早期的 runnable 集里一条都没有的三类构造
+// shows: break when / continue when / for ... with N parts（i 是段号，不是元素下标）
+print("continue:")
+for i in 0...6 {
+    continue when i mod 2 == 0
+    print("{i}")
+}
+
+print("break:")
+for i in 0...10 {
+    break when i == 3
+    print("{i}")
+}
+
+print("parts:")
+let xs = [10, 20, 30, 40, 50, 60, 70]
+for part, x in xs with 3 parts {
+    print("{part}={x}")
+}
