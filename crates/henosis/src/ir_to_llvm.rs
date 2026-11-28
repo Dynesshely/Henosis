@@ -264,6 +264,21 @@ struct Generator<'a> {
     /// 发射阶段只查这张表——**不拿那一份去兜底**，否则 Boolean 的 Map 会被
     /// 当成 Integer 打印（值槽读错字段，输出变成 1/0 甚至 0）。
     map_values: std::collections::HashMap<u32, Ty>,
+    /// 顶层 `let` 的声明类型（`GlobalVar.ty` → 槽）。
+    ///
+    /// 顶层 `let` 在 MIR 里首现是 `Stmt::Assign`（不是 `Decl`），
+    /// `emit_decl` 收到的是 `Ty::Unknown`；而 `Result<记录, JsonError>`
+    /// 的目标记录**只在声明注解上**（`Callee::Builtin { Json, parse }` 的
+    /// `Value::Call` 不带结果类型）。所以这里补一份「槽 → 注解」，
+    /// 与 `fill_slot_types` 对 `GlobalVar.ty` 的处理同一条理由。
+    global_tys: std::collections::HashMap<u32, Ty>,
+    /// 槽 → 「Ok 载荷是记录」的记录名（`Result<记录, JsonError>`）。
+    ///
+    /// 这张表是 `switch Ok(o)` / `Err(e)` 载荷绑定与 typed `Json.parse` 的
+    /// **同一份判据**：记录名来自 `Decl.ty` / `GlobalVar.ty`（MIR 里现成的注解），
+    /// 不从 JSON 树或调用实参反推。与 C 侧 `ir_to_c::slot_record_result`
+    /// 同表同名同来源，两个后端因此不会各推一次。
+    slot_record_ok: std::collections::HashMap<u32, String>,
     /// 值槽打印器：V 的 LLVM 类型 → 函数名（`hi_valprint_N`）。
     ///
     /// 与 C 侧的 `hi_valprint_N` 同一条编号规则：按 V 首次出现的类型分配序号，
@@ -348,6 +363,8 @@ impl<'a> Generator<'a> {
             variants: Vec::new(),
             map_keys: Vec::new(),
             map_values: std::collections::HashMap::new(),
+            global_tys: std::collections::HashMap::new(),
+            slot_record_ok: std::collections::HashMap::new(),
             val_printers: std::collections::HashMap::new(),
             val_printer_definitions: Vec::new(),
             closure_slot_of: std::collections::HashMap::new(),
@@ -388,6 +405,7 @@ impl<'a> Generator<'a> {
         // 与 `Callee::Closure` 的槽查找都依赖它。
         self.prepare_closures();
         self.prepare_map_values();
+        self.prepare_record_results();
         self.plan_methods()?;
         // 模块级槽要先发：函数体里会直接读写 `@gsN`。
         self.emit_module_globals()?;
@@ -614,6 +632,64 @@ impl<'a> Generator<'a> {
         self.map_values = table;
     }
 
+    /// 扫一遍全模块，登记「槽 → Result<记录, JsonError> 的记录名」与顶层声明类型。
+    ///
+    /// **为什么必须扫注解**：`Value::Call` 没有结果类型字段，
+    /// `Callee::Builtin { owner: "Json", name: "parse" }` 看不出 Ok 载荷是什么。
+    /// 目标记录在 MIR 里**只存在于声明注解**（`Stmt::Decl.ty` / `GlobalVar.ty`）——
+    /// 那是用户写的类型，是事实；从 JSON 树或实参形态反推才是猜。
+    ///
+    /// 因此这里不做任何推断：只看 `Ty::Result(Named(记录), Named("JsonError"))`，
+    /// 且`记录`在布局表里不是类 / 接口。判据与 C 侧
+    /// `ir_to_c::typed_json_parse_target` 的上半段逐条一致。
+    fn prepare_record_results(&mut self) {
+        let mir = self.mir;
+        let mut global_tys: std::collections::HashMap<u32, Ty> = std::collections::HashMap::new();
+        for global in &mir.globals {
+            global_tys.insert(global.slot.0, global.ty.clone());
+        }
+        let mut table: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        for (slot, ty) in &global_tys {
+            if let Some(record) = record_ok_name(ty, mir) {
+                table.insert(*slot, record);
+            }
+        }
+        let mut bodies: Vec<&Block> = Vec::new();
+        for function in &mir.functions {
+            bodies.push(&function.body);
+        }
+        for layout in &mir.types {
+            for method in &layout.methods {
+                bodies.push(&method.body);
+            }
+        }
+        for closure in &mir.closures {
+            bodies.push(&closure.body);
+        }
+        for block in bodies {
+            scan_block_for_record_results(block, mir, &mut table);
+        }
+        self.global_tys = global_tys;
+        self.slot_record_ok = table;
+    }
+
+    /// `Json.parse(文本)` 形态：返回那个文本实参；别的调用形态返回 `None`。
+    ///
+    /// 判据是「单实参的 `Json.parse`」，与 C 侧 `typed_json_parse_target` 的
+    /// 后半段一致；只看形态，不看值——实参的静态类型由 `emit_value` 实测后再校验。
+    fn typed_json_parse_text<'v>(init: Option<&'v Value>) -> Option<&'v Value> {
+        match init? {
+            Value::Call {
+                callee: Callee::Builtin { owner, name },
+                args,
+                ..
+            } if owner == "Json" && name == "parse" && args.len() == 1 => {
+                Some(&args[0].value)
+            }
+            _ => None,
+        }
+    }
+
     /// 按名字查类型布局。
     fn layout(&self, name: &str) -> Option<&'a crate::ir::TypeLayout> {
         let mir: &'a Mir = self.mir;
@@ -668,10 +744,24 @@ impl<'a> Generator<'a> {
             if let Some(mapped) = stdlib_named_llvm(name) {
                 return mapped.to_string();
             }
+
             // Named("Result") 是 ? 传播的占位（lower_try），不带载荷信息，
             // 它的真实类型由初值决定——见 slot_declared_ir_type 里的同名特判。
         }
         if let Ty::Result(ok, err) = ty {
+            // Ok 载荷是**用户记录**时走 `%hi_result`：记录实例放在第 4 个字段
+            // `obj`（`i8*`），与 C 侧「记录载荷走 hi_result.obj」是同一条判据。
+            //
+            // 不特判的话 `Result<Order, JsonError>` 会被 `result_aggregate_of_tys`
+            // 按错误类型判成 `%hi_json_result`（树），而 `Ok(Order(..))` 装箱后
+            // 是 `%hi_result`——声明的槽与构造的值成了两种聚合，`store` 直接不合法。
+            if let Ty::Named(name) = &**ok {
+                if let Some(layout) = self.layout(name) {
+                    if !layout.is_class && !layout.is_interface {
+                        return "%hi_result".to_string();
+                    }
+                }
+            }
             return result_aggregate_of_tys(ok, err).to_string();
         }
         ir_type_of(ty)
@@ -1811,6 +1901,35 @@ impl<'a> Generator<'a> {
         declared: &Ty,
         init: Option<&Value>,
     ) -> Result<(), String> {
+        // 带目标记录的 `Json.parse`：目标类型**只在声明注解上**，
+        // `Callee::Builtin { Json, parse }` 的 `Value::Call` 没有结果类型字段。
+        //
+        // 顶层 `let` 在 MIR 里首现是 `Assign`（`declared` 传进来的是 `Unknown`），
+        // 注解在 `GlobalVar.ty` 上——两者取同一个 `Ty`，typed parse 与载荷绑定
+        // 才不会一处看得见注解、另一处看不见。
+        //
+        // 不分流就会退化成「解析成 JSON 树就当 Ok」，于是
+        // `let loaded: Result<Order, JsonError> = Json.parse(r#"{"id": 1}"#)`
+        // 在类型不符时**静默走 Ok 分支**——比编译失败危险得多。
+        let declared_ty: Option<Ty> = if undecided_type(declared) {
+            self.global_tys.get(&slot.0).cloned()
+        } else {
+            Some(declared.clone())
+        };
+        if let Some(record) = declared_ty
+            .as_ref()
+            .and_then(|ty| record_ok_name(ty, self.mir))
+        {
+            if let Some(text) = Self::typed_json_parse_text(init) {
+                let value = self.emit_typed_json_parse(&record, text)?;
+                let name = self.slot_name(slot);
+                self.slot_llvm_types.insert(slot.0, "%hi_result".to_string());
+                self.declared.insert(slot.0);
+                self.line(format!("{name} = alloca %hi_result"));
+                self.line(format!("store %hi_result {value}, %hi_result* {name}"));
+                return Ok(());
+            }
+        }
         let hint = self.slot_declared_ir_type(slot, declared)?;
         let name = self.slot_name(slot);
         match init {
@@ -1842,6 +1961,201 @@ impl<'a> Generator<'a> {
             }
         }
         Ok(())
+    }
+
+    /// 带目标记录的 `Json.parse`：解析成树后逐字段填进堆上的记录实例。
+    ///
+    /// 形状与 C 侧 `ir_to_c::emit_typed_json_parse` **逐步同形**：同一个运行时入口
+    /// `hi_json_parse_ptr` + 逐字段 `hi_json_field_*`，错误文案与 path 全部在
+    /// `cbackend_native.c` 里，只此一份。产物是一个 `%hi_result`：
+    ///
+    /// | 情形 | is_err | obj（第 4 字段） |
+    /// |---|---|---|
+    /// | 文本解析失败 | 1 | `hi_json_error*`（path / position 来自解析器） |
+    /// | 字段缺失 / 类型不符 | 1 | `hi_json_error*`（position 为 null） |
+    /// | 全部成功 | 0 | 堆上的记录实例 |
+    ///
+    /// 记录载荷只覆盖**非空标量字段**（Integer / Number / Boolean / Text 及其可空形态），
+    /// 其它字段类型明确报错——不猜，猜错的代价是静默取错字段。
+    fn emit_typed_json_parse(&mut self, record: &str, text: &Value) -> Result<String, String> {
+        let layout = self
+            .layout(record)
+            .ok_or_else(|| format!("ir_to_llvm 未知记录 {record}"))?;
+        let declarations: Vec<(String, Ty)> = layout
+            .fields
+            .iter()
+            .map(|field| (field.name.clone(), field.ty.clone()))
+            .collect();
+        let record_ty = self
+            .named_types
+            .get(record)
+            .cloned()
+            .unwrap_or_else(|| format!("%{record}"));
+        // 先规划：每个字段用哪个提取器、是否可空。规划失败就整体报错，不生成半个产物。
+        let mut plan: Vec<(String, &'static str, &'static str, u32)> = Vec::new();
+        for (field, declared) in &declarations {
+            let (base, nullable) = match declared {
+                Ty::Nullable(inner) => (&**inner, 1u32),
+                other => (other, 0u32),
+            };
+            let (extractor, field_ty) = match base {
+                Ty::Int => ("hi_json_field_int", "i64"),
+                Ty::Num => ("hi_json_field_float", "double"),
+                Ty::Bool => ("hi_json_field_bool", "i32"),
+                Ty::Text => ("hi_json_field_string", "i8*"),
+                other => {
+                    return Err(format!(
+                        "ir_to_llvm 暂不支持把 Json.parse 落到 {record}.{field}：字段类型是 {other:?}；记录载荷只覆盖非空标量字段（见 docs/stdlib/core/json.md「原生后端边界」）"
+                    ))
+                }
+            };
+            plan.push((field.clone(), extractor, field_ty, nullable));
+        }
+        let (text_code, text_ty) = self.emit_value(text)?;
+        if text_ty != "i8*" {
+            return Err("ir_to_llvm 的 Json.parse 需要字符串实参".to_string());
+        }
+        let flag = self.out_param("i32");
+        let tree = self.out_param("%hi_json*");
+        let message = self.out_param("i8*");
+        let path = self.out_param("i8*");
+        let position = self.out_param("i64");
+        let has_position = self.out_param("i32");
+        self.declare(
+            "declare void @hi_json_parse_ptr(i8*, i32*, %hi_json**, i8**, i8**, i64*, i32*)",
+        );
+        self.line(format!(
+            "call void @hi_json_parse_ptr(i8* {text_code}, i32* {flag}, %hi_json** {tree}, i8** {message}, i8** {path}, i64* {position}, i32* {has_position})"
+        ));
+        let flag_value = self.load_slot("i32", &flag);
+        let parse_failed = self.temp();
+        self.line(format!("{parse_failed} = icmp ne i32 {flag_value}, 0"));
+        self.block_seq += 1;
+        let group = self.block_seq;
+        let parse_err = format!("jperr{group}");
+        let ok = format!("jpok{group}");
+        let field_err = format!("jpfielderr{group}");
+        let built = format!("jpbuilt{group}");
+        let done = format!("jpdone{group}");
+        self.line(format!(
+            "br i1 {parse_failed}, label %{parse_err}, label %{ok}"
+        ));
+        let out_slot = self.scratch("%hi_result");
+        self.declare("declare i8* @hi_json_error_new(i8*, i8*, i64, i32)");
+
+        // 解析失败：path / position 由解析器给出（语法错误的位置就在这里）。
+        self.line(format!("{parse_err}:"));
+        let message_value = self.load_slot("i8*", &message);
+        let path_value = self.load_slot("i8*", &path);
+        let position_value = self.load_slot("i64", &position);
+        let has_value = self.load_slot("i32", &has_position);
+        let parse_error = self.temp();
+        self.line(format!(
+            "{parse_error} = call i8* @hi_json_error_new(i8* {message_value}, i8* {path_value}, i64 {position_value}, i32 {has_value})"
+        ));
+        let failed_result = self.build_aggregate(
+            "%hi_result",
+            &[
+                (0, "i32".to_string(), "1".to_string()),
+                (1, "i64".to_string(), "0".to_string()),
+                (2, "i8*".to_string(), message_value),
+                (3, "i8*".to_string(), parse_error),
+            ],
+        );
+        self.line(format!(
+            "store %hi_result {failed_result}, %hi_result* {out_slot}"
+        ));
+        self.line(format!("br label %{done}"));
+
+        // 解析成功：按记录的**声明顺序**逐字段取值（与 C 侧同一个顺序）。
+        self.line(format!("{ok}:"));
+        let size_pointer = self.temp();
+        self.line(format!(
+            "{size_pointer} = getelementptr {record_ty}, {record_ty}* null, i32 1"
+        ));
+        let record_size = self.temp();
+        self.line(format!(
+            "{record_size} = ptrtoint {record_ty}* {size_pointer} to i64"
+        ));
+        self.declare("declare i8* @hi_result_record_box(i8*, i64)");
+        let storage = self.temp();
+        self.line(format!(
+            "{storage} = call i8* @hi_result_record_box(i8* null, i64 {record_size})"
+        ));
+        let instance = self.temp();
+        self.line(format!("{instance} = bitcast i8* {storage} to {record_ty}*"));
+        let tree_value = self.load_slot("%hi_json*", &tree);
+        for (index, (field, extractor, field_ty, nullable)) in plan.iter().enumerate() {
+            let key = self.text_constant(field);
+            let key_length = field.len() + 1;
+            let key_pointer = self.temp();
+            self.line(format!(
+                "{key_pointer} = getelementptr inbounds [{key_length} x i8], [{key_length} x i8]* {key}, i64 0, i64 0"
+            ));
+            let field_pointer = self.temp();
+            self.line(format!(
+                "{field_pointer} = getelementptr {record_ty}, {record_ty}* {instance}, i32 0, i32 {index}"
+            ));
+            self.declare(&format!(
+                "declare i32 @{extractor}(%hi_json*, i8*, i32, {field_ty}*, i8**, i8**)"
+            ));
+            let status = self.temp();
+            self.line(format!(
+                "{status} = call i32 @{extractor}(%hi_json* {tree_value}, i8* {key_pointer}, i32 {nullable}, {field_ty}* {field_pointer}, i8** {message}, i8** {path})"
+            ));
+            let failed = self.temp();
+            self.line(format!("{failed} = icmp eq i32 {status}, 0"));
+            let next = if index + 1 < plan.len() {
+                format!("jpnext{group}_{index}")
+            } else {
+                built.clone()
+            };
+            self.line(format!(
+                "br i1 {failed}, label %{field_err}, label %{next}"
+            ));
+            if index + 1 < plan.len() {
+                self.line(format!("{next}:"));
+            }
+        }
+        self.line(format!("{built}:"));
+        let success = self.build_aggregate(
+            "%hi_result",
+            &[
+                (0, "i32".to_string(), "0".to_string()),
+                (1, "i64".to_string(), "0".to_string()),
+                (2, "i8*".to_string(), "null".to_string()),
+                (3, "i8*".to_string(), storage),
+            ],
+        );
+        self.line(format!(
+            "store %hi_result {success}, %hi_result* {out_slot}"
+        ));
+        self.line(format!("br label %{done}"));
+
+        // 字段失败：形状错误（position 为 null，与 C 侧同一形状）。
+        self.line(format!("{field_err}:"));
+        let field_message = self.load_slot("i8*", &message);
+        let field_path = self.load_slot("i8*", &path);
+        let field_error = self.temp();
+        self.line(format!(
+            "{field_error} = call i8* @hi_json_error_new(i8* {field_message}, i8* {field_path}, i64 0, i32 0)"
+        ));
+        let shape_result = self.build_aggregate(
+            "%hi_result",
+            &[
+                (0, "i32".to_string(), "1".to_string()),
+                (1, "i64".to_string(), "0".to_string()),
+                (2, "i8*".to_string(), field_message),
+                (3, "i8*".to_string(), field_error),
+            ],
+        );
+        self.line(format!(
+            "store %hi_result {shape_result}, %hi_result* {out_slot}"
+        ));
+        self.line(format!("br label %{done}"));
+
+        self.line(format!("{done}:"));
+        Ok(self.load_slot("%hi_result", &out_slot))
     }
 
     /// `Decl` 的声明类型：`Decl.ty` → `slot_llvm_types` → `Mir::slot_types`。
@@ -2587,6 +2901,11 @@ impl<'a> Generator<'a> {
                 else_value,
                 ..
             } => self.emit_if_value(cond, then_value, else_value),
+            // 值位置的 switch：与语句位置共用分支判定与载荷绑定，只是分支体
+            // 写成「存进结果槽」而不是「按返回类型 ret」（见 `emit_match_value`）。
+            Value::Match {
+                scrutinee, arms, ..
+            } => self.emit_match_value(scrutinee, arms),
             other => Err(format!("ir_to_llvm 尚未支持的值：{other:?}")),
         }
     }
@@ -2952,6 +3271,43 @@ impl<'a> Generator<'a> {
         }
     }
 
+    /// 这个已生成的值类型是不是**记录**（走 `hi_result.obj` 的载荷）。
+    ///
+    /// 判据只认布局表里的非类非接口类型：类实例在 LLVM 里本来就是指针
+    /// （`%hi_cls_X*`），没有「按值装箱」这回事。
+    fn record_payload_type(&self, llvm_ty: &str) -> Option<String> {
+        let layout = self.layout_of_llvm_type(llvm_ty)?;
+        if layout.is_class || layout.is_interface {
+            return None;
+        }
+        Some(llvm_ty.to_string())
+    }
+
+    /// 把一个记录值装进 `hi_result_record_box`（原生句柄表里那块堆记录）。
+    ///
+    /// 返回 `i8*`——`%hi_result` 的 `obj` 字段类型。来源值先落栈再取地址：
+    /// `hi_result_record_box` 的形参是 `const void*`，而 LLVM 的 `store` 只写地址。
+    fn box_record(&mut self, record_ty: &str, value: &str) -> Result<String, String> {
+        let slot = self.scratch(record_ty);
+        self.line(format!("store {record_ty} {value}, {record_ty}* {slot}"));
+        let size_pointer = self.temp();
+        self.line(format!(
+            "{size_pointer} = getelementptr {record_ty}, {record_ty}* null, i32 1"
+        ));
+        let size = self.temp();
+        self.line(format!(
+            "{size} = ptrtoint {record_ty}* {size_pointer} to i64"
+        ));
+        let source = self.temp();
+        self.line(format!("{source} = bitcast {record_ty}* {slot} to i8*"));
+        self.declare("declare i8* @hi_result_record_box(i8*, i64)");
+        let boxed = self.temp();
+        self.line(format!(
+            "{boxed} = call i8* @hi_result_record_box(i8* {source}, i64 {size})"
+        ));
+        Ok(boxed)
+    }
+
     fn emit_call(
         &mut self,
         callee: &Callee,
@@ -2989,6 +3345,25 @@ impl<'a> Generator<'a> {
                     return Err(format!("`{name}` 缺少载荷"));
                 };
                 let (payload, payload_ty) = self.emit_value(&argument.value)?;
+                // `Ok(记录)`：记录实例装进 `hi_result.obj`（第 4 字段），
+                // 与 C 侧 `(hi_result){ 0, 0, 0, hi_result_record_box(...) }`
+                // 是同一形状。不装箱就会走下面的标量载荷路径：`promote`
+                // 把记录结构体当 i64，生成的 IR 连类型都对不上。
+                if name == "Ok" {
+                    if let Some(record_ty) = self.record_payload_type(&payload_ty) {
+                        let boxed = self.box_record(&record_ty, &payload)?;
+                        let value = self.build_aggregate(
+                            "%hi_result",
+                            &[
+                                (0, "i32".to_string(), "0".to_string()),
+                                (1, "i64".to_string(), "0".to_string()),
+                                (2, "i8*".to_string(), "null".to_string()),
+                                (3, "i8*".to_string(), boxed),
+                            ],
+                        );
+                        return Ok((value, "%hi_result".to_string()));
+                    }
+                }
                 let aggregate = if name == "Err" {
                     self.err_result_aggregate()
                 } else {
@@ -3028,6 +3403,24 @@ impl<'a> Generator<'a> {
                     "i8*" => {
                         self.declare("declare void @hi_print_str(i8*)");
                         self.line(format!("call void @hi_print_str(i8* {code})"));
+                    }
+                    // `JsonError` 是不可直接打印的聚合：印它的 `message` 字段
+                    // （与 C 侧 `hi_json_error` 的打印同一条；`e.path` 才是路径）。
+                    "%hi_json_error" => {
+                        let slot = self.spill("%hi_json_error", &code);
+                        let message = self.field_value("%hi_json_error", &slot, 0, "i8*");
+                        self.declare("declare void @hi_print_str(i8*)");
+                        self.line(format!("call void @hi_print_str(i8* {message})"));
+                    }
+                    // 可选整数：缺失印 `null`（`JsonError.position` 的语义）。
+                    "%hi_opt_int" => {
+                        let slot = self.spill("%hi_opt_int", &code);
+                        let has = self.field_value("%hi_opt_int", &slot, 0, "i32");
+                        let value = self.field_value("%hi_opt_int", &slot, 1, "i64");
+                        self.declare("declare void @hi_print_opt_int_fields(i32, i64)");
+                        self.line(format!(
+                            "call void @hi_print_opt_int_fields(i32 {has}, i64 {value})"
+                        ));
                     }
                     // 列表：打印器按「拆开的长度 + 元素指针」取参（结构体按值传参会踩
                     // Windows x64 的 ABI，见 0019 / cbackend_runtime.c 的注释）。
@@ -3336,6 +3729,30 @@ impl<'a> Generator<'a> {
                 let out = self.temp();
                 self.line(format!("{out} = select i1 {flag}, {ty} {left}, {ty} {right}"));
                 (out, ty.to_string())
+            }
+            // 返回 Result 的整数项：`%hi_result` 布局落地后接上（旧 `llvm.rs`
+            // 用的是同一批 `hi_math_*_ptr` 拆参入口，见 runtime 的注释）。
+            ("Math", method @ ("isqrt" | "factorial")) => {
+                let value = self.builtin_arg(
+                    &rendered,
+                    0,
+                    "i64",
+                    &format!("Math.{method} 需要一个整数实参"),
+                )?;
+                let flag = self.out_param("i32");
+                let out = self.out_param("i64");
+                let error = self.out_param("i8*");
+                self.declare(&format!(
+                    "declare void @hi_math_{method}_ptr(i64, i32*, i64*, i8**)"
+                ));
+                self.line(format!(
+                    "call void @hi_math_{method}_ptr(i64 {value}, i32* {flag}, i64* {out}, i8** {error})"
+                ));
+                let payload = self.load_slot("i64", &out);
+                (
+                    self.finish_result("%hi_result", &flag, "i64", payload, &error),
+                    "%hi_result".to_string(),
+                )
             }
             ("Math", "gcd") => {
                 let (a, a_ty) = rendered
@@ -4434,6 +4851,25 @@ impl<'a> Generator<'a> {
                                 "call void @hi_fmt_str(i8* {buffer}, i8* {code})"
                             ));
                         }
+                        // 插值里的 `JsonError`：拼它的 `message`（`e.path` 才是路径）。
+                        "%hi_json_error" => {
+                            let slot = self.spill("%hi_json_error", &code);
+                            let message = self.field_value("%hi_json_error", &slot, 0, "i8*");
+                            self.declare("declare void @hi_fmt_str(i8*, i8*)");
+                            self.line(format!(
+                                "call void @hi_fmt_str(i8* {buffer}, i8* {message})"
+                            ));
+                        }
+                        // 可选整数：`null` 或数字，文本由运行时的 `hi_fmt_opt_int` 给。
+                        "%hi_opt_int" => {
+                            let slot = self.spill("%hi_opt_int", &code);
+                            let has = self.field_value("%hi_opt_int", &slot, 0, "i32");
+                            let value = self.field_value("%hi_opt_int", &slot, 1, "i64");
+                            self.declare("declare void @hi_fmt_opt_int(i8*, i32, i64)");
+                            self.line(format!(
+                                "call void @hi_fmt_opt_int(i8* {buffer}, i32 {has}, i64 {value})"
+                            ));
+                        }
                         "i64" => {
                             self.declare("declare void @hi_fmt_int(i8*, i64)");
                             self.line(format!(
@@ -4523,6 +4959,275 @@ impl<'a> Generator<'a> {
         (self.variants.len() - 1) as i64
     }
 
+    /// 一个 switch 分支的判定：发 test 块里的比较与 `br`。
+    ///
+    /// 三种被匹配值（标量 / 文本 / 结果聚合）**共用这一份**：分开写会让
+    /// 「什么算命中」在三处各漂一点（`.get` 的 strcmp、`Ok` / `Err` 的 is_err、
+    /// `_` 的无条件跳转）。值位置的 switch 也走同一个判定。
+    ///
+    /// `subject_ty` 是被匹配值的 LLVM 类型，`subject_slot` 是它落栈后的指针。
+    fn emit_switch_test(
+        &mut self,
+        pattern: &crate::ir::Pattern,
+        subject_ty: &str,
+        subject_slot: &str,
+        arm_label: &str,
+        next: &str,
+    ) -> Result<(), String> {
+        // `_` 无条件命中：三种被匹配值同一套，没有任何字段可读。
+        if matches!(pattern, crate::ir::Pattern::Wildcard) {
+            self.line(format!("br label %{arm_label}"));
+            return Ok(());
+        }
+        if is_result_aggregate(subject_ty) {
+            let crate::ir::Pattern::Variant { name, .. } = pattern else {
+                return Err(format!(
+                    "ir_to_llvm 的结果聚合 switch 只支持 Ok(..) / Err(..) / _（实际是 {pattern:?}）"
+                ));
+            };
+            let want = match name.as_str() {
+                "Ok" => "0",
+                "Err" => "1",
+                other => {
+                    return Err(format!(
+                        "结果类型 {subject_ty} 上没有变体 {other}（只有 Ok / Err）"
+                    ));
+                }
+            };
+            let flag = self.field_value(subject_ty, subject_slot, 0, "i32");
+            let compare = self.temp();
+            self.line(format!("{compare} = icmp eq i32 {flag}, {want}"));
+            self.line(format!("br i1 {compare}, label %{arm_label}, label %{next}"));
+            return Ok(());
+        }
+        if subject_ty == "i8*" {
+            let crate::ir::Pattern::Constant(text) = pattern else {
+                return Err(format!(
+                    "ir_to_llvm 的文本 switch 只支持常量模式与 `_`（实际是 {pattern:?}）"
+                ));
+            };
+            self.declare("declare i32 @strcmp(i8*, i8*)");
+            let expected = self.text_constant(&pattern_text(text));
+            let loaded = self.load_slot("i8*", subject_slot);
+            let compared = self.temp();
+            self.line(format!(
+                "{compared} = call i32 @strcmp(i8* {loaded}, i8* {expected})"
+            ));
+            let hit = self.temp();
+            self.line(format!("{hit} = icmp eq i32 {compared}, 0"));
+            self.line(format!("br i1 {hit}, label %{arm_label}, label %{next}"));
+            return Ok(());
+        }
+        let constant = self.pattern_constant(pattern, subject_ty)?;
+        let loaded = self.load_slot(subject_ty, subject_slot);
+        let compare = self.temp();
+        self.line(format!(
+            "{compare} = icmp eq {subject_ty} {loaded}, {constant}"
+        ));
+        self.line(format!("br i1 {compare}, label %{arm_label}, label %{next}"));
+        Ok(())
+    }
+
+    /// 结果聚合分支的载荷绑定：把 `Ok(v)` / `Err(e)` 的载荷存进对应槽。
+    ///
+    /// 三种来源（与 C 侧 `bind_payload` 同形）：
+    /// 1. `record_ok` 命中（`Result<记录, JsonError>`）：载荷在 `obj` 字段
+    ///    （`i8*`）——`Ok` 是堆上的记录实例，`Err` 是 `hi_json_error`；
+    /// 2. `%hi_json_result` 的 `Err`：把聚合里的 error / path / position /
+    ///    has_position **重组**成 `%hi_json_error`，`e.path` / `e.position`
+    ///    因此和 `e.message()` 读的是同一个对象；
+    /// 3. 其余结果聚合：`Ok` 读字段 1（载荷）、`Err` 读字段 2（错误文本）。
+    fn bind_result_payload(
+        &mut self,
+        aggregate_ty: &str,
+        subject_slot: &str,
+        pattern: &crate::ir::Pattern,
+        record_ok: Option<&str>,
+    ) -> Result<(), String> {
+        let crate::ir::Pattern::Variant {
+            name,
+            payload: Some((payload_slot, _)),
+        } = pattern
+        else {
+            return Ok(());
+        };
+        let is_err = name == "Err";
+        let (value, field_ty) = if let Some(record) = record_ok {
+            let pointer = self.field_value(aggregate_ty, subject_slot, 3, "i8*");
+            if is_err {
+                let typed = self.temp();
+                self.line(format!("{typed} = bitcast i8* {pointer} to %hi_json_error*"));
+                let loaded = self.temp();
+                self.line(format!(
+                    "{loaded} = load %hi_json_error, %hi_json_error* {typed}"
+                ));
+                (loaded, "%hi_json_error".to_string())
+            } else {
+                let record_ty = self
+                    .named_types
+                    .get(record)
+                    .cloned()
+                    .ok_or_else(|| format!("ir_to_llvm 找不到记录 {record} 的布局"))?;
+                let typed = self.temp();
+                self.line(format!("{typed} = bitcast i8* {pointer} to {record_ty}*"));
+                let loaded = self.temp();
+                self.line(format!("{loaded} = load {record_ty}, {record_ty}* {typed}"));
+                (loaded, record_ty)
+            }
+        } else if is_err && aggregate_ty == "%hi_json_result" {
+            let error = self.field_value(aggregate_ty, subject_slot, 2, "i8*");
+            let path = self.field_value(aggregate_ty, subject_slot, 3, "i8*");
+            let position = self.field_value(aggregate_ty, subject_slot, 4, "i64");
+            let has = self.field_value(aggregate_ty, subject_slot, 5, "i32");
+            let built = self.build_aggregate(
+                "%hi_json_error",
+                &[
+                    (0, "i8*".to_string(), error),
+                    (1, "i8*".to_string(), path),
+                    (2, "i64".to_string(), position),
+                    (3, "i32".to_string(), has),
+                ],
+            );
+            (built, "%hi_json_error".to_string())
+        } else {
+            let payload_ty = result_payload_llvm(aggregate_ty)
+                .unwrap_or("i64")
+                .to_string();
+            let (field, field_ty) = if is_err {
+                (2u32, "i8*".to_string())
+            } else {
+                (1u32, payload_ty)
+            };
+            (
+                self.field_value(aggregate_ty, subject_slot, field, &field_ty),
+                field_ty,
+            )
+        };
+        self.slot_llvm_types.insert(payload_slot.0, field_ty.clone());
+        self.declared.insert(payload_slot.0);
+        let pointer = self.slot_name(*payload_slot);
+        self.line(format!("{pointer} = alloca {field_ty}"));
+        self.line(format!("store {field_ty} {value}, {field_ty}* {pointer}"));
+        Ok(())
+    }
+
+    /// 被匹配值若是「Ok 载荷是记录」的结果槽，返回那个记录名。
+    ///
+    /// 只认 `Load(Slot)`：目标记录来自声明注解（`prepare_record_results`），
+    /// 中间表达式（`Json.parse(...)` 直接进 switch）看不出记录名——那种形态
+    /// 载荷按普通结果聚合绑定，不在这里猜。与 C 侧 `match_record_ok` 同口径。
+    fn scrutinee_record_ok(&self, scrutinee: &Value) -> Option<String> {
+        match scrutinee {
+            Value::Load(crate::ir::Place::Slot(slot)) => self.slot_record_ok.get(&slot.0).cloned(),
+            _ => None,
+        }
+    }
+
+    /// 值位置的 `switch`（`let v = switch … { … }`）。
+    ///
+    /// 形状与 C 侧 `ir_to_c::emit_match_value` 同一条：被匹配值落槽（跨块要读），
+    /// 每个分支在自己的基本块里求值，结果写进**同一块**入口临时槽，汇合块读回来。
+    /// 为什么不用 `phi`：分支里的求值自身还可能开基本块（嵌套 if / comptime /
+    /// 带 prelude 的调用），`phi` 要按真正的前驱块写，得再追一次块名——
+    /// 与 `emit_if_value` 是同一个理由、同一种形状。
+    ///
+    /// 分支判定与载荷绑定**复用** `emit_switch_test` / `bind_result_payload`：
+    /// 值位置与语句位置对「什么算命中」「载荷在第几槽」只有一份判据。
+    ///
+    /// 结果类型取**第一个分支**实测出来的类型（C 侧取第一个能确定的分支值，
+    /// 语言层要求各分支同类型）：第一支没有值就明确报错，不兜底成 i64——
+    /// 猜成 i64 会静默截断文本。
+    fn emit_match_value(
+        &mut self,
+        scrutinee: &Value,
+        arms: &[crate::ir::MatchArm],
+    ) -> Result<(String, String), String> {
+        if arms.is_empty() {
+            return Err("ir_to_llvm 的值位置 switch 没有分支".to_string());
+        }
+        let (code, ty) = self.emit_value(scrutinee)?;
+        let record_ok = self.scrutinee_record_ok(scrutinee);
+        // 被匹配值落槽：每个 test / arm 块都要读它，SSA 临时量不支配后续块。
+        let (subject_slot, subject_ty) = if is_result_aggregate(&ty) {
+            (self.spill(&ty, &code), ty.clone())
+        } else if ty == "i8*" {
+            (self.spill("i8*", &code), "i8*".to_string())
+        } else {
+            let value_ty = match ty.as_str() {
+                "i64" => "i64",
+                "i32" => "i64",
+                other => {
+                    return Err(format!(
+                        "ir_to_llvm 的值位置 switch 只支持整数 / 文本 / 结果聚合型被匹配值（实际是 {other}）"
+                    ))
+                }
+            };
+            let promoted = self.promote(code, &ty, value_ty)?;
+            let slot = self.scratch(value_ty);
+            self.line(format!("store {value_ty} {promoted}, {value_ty}* {slot}"));
+            (slot, value_ty.to_string())
+        };
+        self.block_seq += 1;
+        let group = self.block_seq;
+        let end = format!("mvend{group}");
+        self.line(format!("br label %mvtest{group}_0"));
+        // 结果槽在第一个分支持有值时建立（类型由它实测），后续分支按它提升。
+        let mut out_slot: Option<String> = None;
+        let mut out_ty: Option<String> = None;
+        for (index, arm) in arms.iter().enumerate() {
+            let test = format!("mvtest{group}_{index}");
+            let arm_label = format!("mvarm{group}_{index}");
+            let next = if index + 1 < arms.len() {
+                format!("mvtest{group}_{}", index + 1)
+            } else {
+                end.clone()
+            };
+            self.line(format!("{test}:"));
+            self.emit_switch_test(&arm.pattern, &subject_ty, &subject_slot, &arm_label, &next)?;
+            self.line(format!("{arm_label}:"));
+            if is_result_aggregate(&subject_ty) {
+                self.bind_result_payload(&subject_ty, &subject_slot, &arm.pattern, record_ok.as_deref())?;
+            }
+            // 分支体：Value 直接求值；Block 先发语句再取块尾值。
+            let body_value: Option<&Value> = match &arm.body {
+                crate::ir::MatchBody::Value(value) => Some(value),
+                crate::ir::MatchBody::Block(block) => {
+                    for statement in &block.stmts {
+                        self.emit_stmt(statement)?;
+                    }
+                    block.tail.as_ref()
+                }
+            };
+            let Some(value) = body_value else {
+                return Err(format!(
+                    "ir_to_llvm 的值位置 switch 分支 {} 没有值（块尾为空；分支里必须给出值）",
+                    index
+                ));
+            };
+            let (body_code, body_ty) = self.emit_value(value)?;
+            match (&out_ty, &out_slot) {
+                (Some(target), Some(slot)) => {
+                    let promoted = self.promote(body_code, &body_ty, target)?;
+                    self.line(format!("store {target} {promoted}, {target}* {slot}"));
+                }
+                _ => {
+                    // 第一支定结果类型：语言层要求各分支同类型（解释器也这么判），
+                    // 所以这里不做跨族兼容，提升不了由 `promote` 明确报错。
+                    let slot = self.scratch(&body_ty);
+                    self.line(format!("store {body_ty} {body_code}, {body_ty}* {slot}"));
+                    out_ty = Some(body_ty);
+                    out_slot = Some(slot);
+                }
+            }
+            self.line(format!("br label %{end}"));
+        }
+        self.line(format!("{end}:"));
+        let target = out_ty.ok_or_else(|| "ir_to_llvm 的值位置 switch 没有可用的分支值".to_string())?;
+        let slot = out_slot.ok_or_else(|| "ir_to_llvm 的值位置 switch 没有结果槽".to_string())?;
+        let out = self.load_slot(&target, &slot);
+        Ok((out, target))
+    }
+
     /// `switch`：逐个模式比较，命中就跳进对应分支块。
     ///
     /// 被匹配值先落槽——它在多个基本块里都要读，SSA 形式下临时量不支配后续块。
@@ -4536,7 +5241,11 @@ impl<'a> Generator<'a> {
         // 一个整数——硬塞进下面的 i64 比较会读错字节（而且 Ok/Err 的编号在
         // union 变体表里也不存在）。所以先分流。
         if is_result_aggregate(&ty) {
-            return self.emit_result_switch(&ty, code, arms);
+            // 「Ok 载荷是记录」的判据只认「被匹配值直接来自一个槽」
+            // （与 C 侧 `match_record_ok` 同口径）：别的形态看不出记录名，
+            // 载荷按普通结果聚合绑定，而不是在这里猜一个。
+            let record_ok = self.scrutinee_record_ok(scrutinee);
+            return self.emit_result_switch(&ty, code, arms, record_ok.as_deref());
         }
         // 文本被匹配值（`.get` 这类 DotName 常量模式）：比**内容**，不比指针。
         // 运行期拼出来的字符串（`parts.join("")`）与字面量地址不同，`icmp eq i8*`
@@ -4575,28 +5284,7 @@ impl<'a> Generator<'a> {
                 end.clone()
             };
             self.line(format!("{test}:"));
-            // `_` 无条件命中：标量这边没有字段可读，命中即跳——判据与
-            // `emit_result_switch` 里那个 `Pattern::Wildcard` 分支**同一套**，
-            // 不是另起一种「通配」语义。
-            match &arm.pattern {
-                crate::ir::Pattern::Wildcard => {
-                    self.line(format!("br label %{arm_label}"));
-                }
-                pattern => {
-                    let constant = self.pattern_constant(pattern, value_ty)?;
-                    let loaded = self.temp();
-                    self.line(format!(
-                        "{loaded} = load {value_ty}, {value_ty}* {slot}"
-                    ));
-                    let compare = self.temp();
-                    self.line(format!(
-                        "{compare} = icmp eq {value_ty} {loaded}, {constant}"
-                    ));
-                    self.line(format!(
-                        "br i1 {compare}, label %{arm_label}, label %{next}"
-                    ));
-                }
-            }
+            self.emit_switch_test(&arm.pattern, value_ty, &slot, &arm_label, &next)?;
             self.line(format!("{arm_label}:"));
             self.emit_switch_arm(arm, &end)?;
         }
@@ -4643,13 +5331,13 @@ impl<'a> Generator<'a> {
         ty: &str,
         value: String,
         arms: &[crate::ir::MatchArm],
+        record_ok: Option<&str>,
     ) -> Result<(), String> {
         if arms.is_empty() {
             return Ok(());
         }
         let ty = ty.to_string();
         let slot = self.spill(&ty, &value);
-        let payload_ty = result_payload_llvm(&ty).unwrap_or("i64").to_string();
         self.block_seq += 1;
         let group = self.block_seq;
         let end = format!("swend{group}");
@@ -4663,52 +5351,11 @@ impl<'a> Generator<'a> {
                 end.clone()
             };
             self.line(format!("{test}:"));
-            // `_` 无条件命中；`Ok` / `Err` 都比较 is_err 字段，只是期望值不同。
-            match &arm.pattern {
-                crate::ir::Pattern::Wildcard => {
-                    self.line(format!("br label %{arm_label}"));
-                }
-                crate::ir::Pattern::Variant { name, .. } => {
-                    let want = match name.as_str() {
-                        "Ok" => "0",
-                        "Err" => "1",
-                        other => {
-                            return Err(format!(
-                                "结果类型 {ty} 上没有变体 {other}（只有 Ok / Err）"
-                            ));
-                        }
-                    };
-                    let flag = self.field_value(&ty, &slot, 0, "i32");
-                    let compare = self.temp();
-                    self.line(format!("{compare} = icmp eq i32 {flag}, {want}"));
-                    self.line(format!("br i1 {compare}, label %{arm_label}, label %{next}"));
-                }
-                other => {
-                    return Err(format!(
-                        "ir_to_llvm 的结果聚合 switch 只支持 Ok(..) / Err(..) / _（实际是 {other:?}）"
-                    ));
-                }
-            }
+            self.emit_switch_test(&arm.pattern, &ty, &slot, &arm_label, &next)?;
             self.line(format!("{arm_label}:"));
             // 载荷绑定：取出字段存进分支槽。槽在分支入口 `alloca`——每个分支
             // 只执行一次，不会像循环体那样让栈增长。
-            if let crate::ir::Pattern::Variant {
-                name,
-                payload: Some((payload_slot, _)),
-            } = &arm.pattern
-            {
-                let (field, field_ty) = if name == "Err" {
-                    (2u32, "i8*".to_string())
-                } else {
-                    (1u32, payload_ty.clone())
-                };
-                let extracted = self.field_value(&ty, &slot, field, &field_ty);
-                self.slot_llvm_types.insert(payload_slot.0, field_ty.clone());
-                self.declared.insert(payload_slot.0);
-                let pointer = self.slot_name(*payload_slot);
-                self.line(format!("{pointer} = alloca {field_ty}"));
-                self.line(format!("store {field_ty} {extracted}, {field_ty}* {pointer}"));
-            }
+            self.bind_result_payload(&ty, &slot, &arm.pattern, record_ok)?;
             self.emit_switch_arm(arm, &end)?;
         }
         self.line(format!("{end}:"));
@@ -4746,30 +5393,7 @@ impl<'a> Generator<'a> {
                 end.clone()
             };
             self.line(format!("{test}:"));
-            match &arm.pattern {
-                // `_` 无条件命中，判据与另外两处 switch 一致。
-                crate::ir::Pattern::Wildcard => {
-                    self.line(format!("br label %{arm_label}"));
-                }
-                crate::ir::Pattern::Constant(text) => {
-                    let expected = self.text_constant(&pattern_text(text));
-                    let loaded = self.load_slot("i8*", &slot);
-                    let compared = self.temp();
-                    self.line(format!(
-                        "{compared} = call i32 @strcmp(i8* {loaded}, i8* {expected})"
-                    ));
-                    let hit = self.temp();
-                    self.line(format!("{hit} = icmp eq i32 {compared}, 0"));
-                    self.line(format!(
-                        "br i1 {hit}, label %{arm_label}, label %{next}"
-                    ));
-                }
-                other => {
-                    return Err(format!(
-                        "ir_to_llvm 的文本 switch 只支持常量模式与 `_`（实际是 {other:?}）"
-                    ))
-                }
-            }
+            self.emit_switch_test(&arm.pattern, "i8*", &slot, &arm_label, &next)?;
             self.line(format!("{arm_label}:"));
             self.emit_switch_arm(arm, &end)?;
         }
@@ -4896,6 +5520,25 @@ impl<'a> Generator<'a> {
             }
             Place::Field(base, name) => {
                 let (base_pointer, base_ty) = self.emit_place_address(base)?;
+                self.field_address(&base_pointer, &base_ty, name)
+            }
+            Place::Deref(_) => Err("ir_to_llvm 尚未支持地址解引用（by ref）".to_string()),
+        }
+    }
+
+    /// `e.field` 的字段地址：基座指针 + 基座 LLVM 类型 + 字段名。
+    ///
+    /// 从 `emit_place_address` 的 `Place::Field` 分支抽出来，是因为读位置
+    /// （`emit_place_read`）有时要先看基座类型再决定怎么读（`e.position` 是可选整数）。
+    /// 抽成一处之后，读写两条路对「字段在第几槽」只有一份判据。
+    fn field_address(
+        &mut self,
+        base_pointer: &str,
+        base_ty: &str,
+        name: &str,
+    ) -> Result<(String, String), String> {
+        let base_pointer = base_pointer.to_string();
+        let base_ty = base_ty.to_string();
                 // 共享单元（`%hi_cell*`）：C 里 `i.value` 落成 `(*i).value`，
                 // 这里先把槽里的指针 load 出来，再 GEP 到它唯一的那一槽。
                 if base_ty == "%hi_cell*" {
@@ -4914,12 +5557,33 @@ impl<'a> Generator<'a> {
                     ));
                     return Ok((pointer, "i64".to_string()));
                 }
+                // `hi_json_error`（`Err(e)` 绑定后的 `e`）：message / path /
+                // position / has_position 四个字段。与 C 侧 `field_ctype` 的
+                // 同一张表——`position` 的「可选」语义在 `emit_place_read` 落地。
+                if base_ty == "%hi_json_error" {
+                    let (index, field_ty) = match name {
+                        "message" => (0u32, "i8*"),
+                        "path" => (1u32, "i8*"),
+                        "position" => (2u32, "i64"),
+                        "has_position" => (3u32, "i32"),
+                        other => {
+                            return Err(format!(
+                                "ir_to_llvm 的 JsonError 没有字段 {other}（只有 message / path / position）"
+                            ))
+                        }
+                    };
+                    let pointer = self.temp();
+                    self.line(format!(
+                        "{pointer} = getelementptr {base_ty}, {base_ty}* {base_pointer}, i32 0, i32 {index}"
+                    ));
+                    return Ok((pointer, field_ty.to_string()));
+                }
                 // 结果聚合的字段：`t.value`（Ok 载荷）、`t.error`（Err 文本）、
                 // `t.is_err`（标志位）。`?` 传播取的就是 `t.value`，switch 的载荷
                 // 绑定走的是同一批序号——两处只此一份，读的类型才不会分叉。
                 if is_result_aggregate(&base_ty) {
                     let payload = result_payload_llvm(&base_ty).unwrap_or("i64");
-                    let (index, field_ty) = match name.as_str() {
+                    let (index, field_ty) = match name {
                         "value" => (1u32, payload),
                         "error" => (2u32, "i8*"),
                         "is_err" => (0u32, "i32"),
@@ -4957,14 +5621,34 @@ impl<'a> Generator<'a> {
                 self.line(format!(
                     "{pointer} = getelementptr {base_ty}, {base_ty}* {base_pointer}, i32 0, i32 {index}"
                 ));
-                Ok((pointer, field_ty))
-            }
-            Place::Deref(_) => Err("ir_to_llvm 尚未支持地址解引用（by ref）".to_string()),
-        }
+        Ok((pointer, field_ty))
     }
 
     /// 读一个位置（`Value::Index` / `Value::Field`）。
     fn emit_place_read(&mut self, place: &Place) -> Result<(String, String), String> {
+        // `e.position`：JsonError 的位置是**可选**整数（解析失败才有值），
+        // 直接读 i64 会把「没有位置」印成 0；C 侧同样落成 `hi_opt_int`。
+        // 基座不是 JsonError 时照常读——判据只看基座的实际类型，不看名字。
+        if let Place::Field(base, name) = place {
+            if name == "position" {
+                let (base_pointer, base_ty) = self.emit_place_address(base)?;
+                if base_ty == "%hi_json_error" {
+                    let has = self.field_value("%hi_json_error", &base_pointer, 3, "i32");
+                    let value = self.field_value("%hi_json_error", &base_pointer, 2, "i64");
+                    let out = self.build_aggregate(
+                        "%hi_opt_int",
+                        &[
+                            (0, "i32".to_string(), has),
+                            (1, "i64".to_string(), value),
+                        ],
+                    );
+                    return Ok((out, "%hi_opt_int".to_string()));
+                }
+                let (pointer, ty) = self.field_address(&base_pointer, &base_ty, name)?;
+                let value = self.load_slot(&ty, &pointer);
+                return Ok((value, ty));
+            }
+        }
         let (pointer, ty) = self.emit_place_address(place)?;
         let value = self.temp();
         self.line(format!("{value} = load {ty}, {ty}* {pointer}"));
@@ -5062,6 +5746,17 @@ impl<'a> Generator<'a> {
             }
             // `Err(e)` 绑定的 `e` 就是文本本身（C 后端同口径），`message()` 恒等。
             ("i8*", "message") => Ok((receiver_code, "i8*".to_string())),
+            // `JsonError` 的 `message()`：就是它的 `message` 字段（C 侧同一张表）。
+            ("%hi_json_error", "message") => {
+                let slot = self.spill("%hi_json_error", &receiver_code);
+                let message = self.field_value("%hi_json_error", &slot, 0, "i8*");
+                Ok((message, "i8*".to_string()))
+            }
+            ("%hi_json_error", "path") => {
+                let slot = self.spill("%hi_json_error", &receiver_code);
+                let path = self.field_value("%hi_json_error", &slot, 1, "i8*");
+                Ok((path, "i8*".to_string()))
+            }
             // ---- 整数列表 ----
             ("%hi_ilist", "iter") => Ok((receiver_code, "%hi_ilist".to_string())),
             ("%hi_ilist", "to") => {
@@ -5863,6 +6558,10 @@ impl<'a> Generator<'a> {
         out.push_str("%hi_slist_result = type { i32, %hi_slist, i8* }\n");
         out.push_str("%hi_regex_result = type { i32, %hi_regex*, i8* }\n");
         out.push_str("%hi_json_result = type { i32, %hi_json*, i8*, i8*, i64, i32 }\n");
+        // `hi_json_error`（cbackend_native.c）：message / path / position / has_position。
+        // `Err(e)` 绑定的 `e` 就是这个聚合——`e.path` / `e.position` / `e.message()`
+        // 三处都从它取字段，与 C 侧同形（记录载荷的 Err 侧与 Json 树共用一份错误表示）。
+        out.push_str("%hi_json_error = type { i8*, i8*, i64, i32 }\n");
         out.push_str("%hi_json_str_result = type { i32, i8*, i8*, i8*, i64, i32 }\n");
         out.push_str("%hi_dt_result = type { i32, %hi_datetime, i8* }\n");
         out.push_str("%hi_cell = type { i64 }\n");
@@ -6233,6 +6932,76 @@ fn scan_block_for_map_values(block: &Block, table: &mut std::collections::HashMa
                 }
             }
             Stmt::Block(inner) => scan_block_for_map_values(inner, table),
+            _ => {}
+        }
+    }
+}
+
+/// `Ty::Result(记录, JsonError)` → 记录名；其余形态一律 `None`。
+///
+/// 这是「Ok 载荷是记录」的**唯一判据**：声明注解里两者都在，不需要看初值。
+/// 与 C 侧 `ir_to_c::typed_json_parse_target` 的条件逐条对应——
+/// 少一条就会有一侧把 `Result<Json, JsonError>` 也当成记录载荷。
+fn record_ok_name(ty: &Ty, mir: &Mir) -> Option<String> {
+    let Ty::Result(ok, err) = ty else {
+        return None;
+    };
+    let Ty::Named(err_name) = &**err else {
+        return None;
+    };
+    if err_name != "JsonError" {
+        return None;
+    }
+    let Ty::Named(record) = &**ok else {
+        return None;
+    };
+    // 只有记录：类与接口的实例在 LLVM 里是指针，不走 `hi_result.obj` 的装箱。
+    let layout = mir.types.iter().find(|candidate| candidate.name == *record)?;
+    if layout.is_class || layout.is_interface {
+        return None;
+    }
+    Some(record.clone())
+}
+
+/// 递归扫一个块，登记每个「`Result<记录, JsonError>`」的 `Decl`
+/// （`prepare_record_results` 的扫描腿）。
+///
+/// 与 `scan_block_for_map_values` 同样的递归范围：声明可以出现在任意嵌套块里，
+/// 而 `switch loaded { Ok(o) => … }` 用的仍是同一张表。漏扫的表现是载荷绑定
+/// 明确报错（`%hi_result` 的 Ok 载荷是 `i64`，与记录对不上），不会静默读错。
+fn scan_block_for_record_results(
+    block: &Block,
+    mir: &Mir,
+    table: &mut std::collections::HashMap<u32, String>,
+) {
+    for statement in &block.stmts {
+        match statement {
+            Stmt::Decl { slot, ty, .. } => {
+                if let Some(record) = record_ok_name(ty, mir) {
+                    table.insert(slot.0, record);
+                }
+            }
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                scan_block_for_record_results(then_block, mir, table);
+                if let Some(otherwise) = else_block {
+                    scan_block_for_record_results(otherwise, mir, table);
+                }
+            }
+            Stmt::While { body, .. } => scan_block_for_record_results(body, mir, table),
+            Stmt::For { body, .. } => scan_block_for_record_results(body, mir, table),
+            Stmt::Partition { body, .. } => scan_block_for_record_results(body, mir, table),
+            Stmt::Switch { arms, .. } => {
+                for arm in arms {
+                    if let crate::ir::MatchBody::Block(body) = &arm.body {
+                        scan_block_for_record_results(body, mir, table);
+                    }
+                }
+            }
+            Stmt::Block(inner) => scan_block_for_record_results(inner, mir, table),
             _ => {}
         }
     }
