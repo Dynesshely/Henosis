@@ -7,6 +7,7 @@
 | [lsp-references-plan.md](lsp-references-plan.md) | **L3 方案**：references / rename / signatureHelp 的复用点与风险 |
 | [l1-retirement-plan.md](l1-retirement-plan.md) | **L1 第三步施工计划**：删 20000 行旧直译的四步顺序与风险 |
 | [audit-match-fallbacks.md](audit-match-fallbacks.md) | **审计**：569 处 `_ =>` 兜底里哪些会静默吞掉遗漏 |
+| [ignore-ledger.md](ignore-ledger.md) | **L1 真实剩余缺口**：`#[ignore]` 账本（清零才算 L1 完成） |
 | [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
 | [handoff-cell-backends.md](handoff-cell-backends.md) | **交接**：`Cell` 的原生后端支持（未完成） |
