@@ -294,11 +294,19 @@ fn inline_cases_match_the_interpreter() {
             "函数体内闭包绑定",
             "fn g() -> Integer {\n    let f = (x: Integer) => x + 1\n    f(1)\n}\n\nprint(g())\n",
         ),
-        // 递归 + 表达式位置 if 作为函数体的尾表达式：`ir_to_c` 曾把 else 分支整段丢掉，
-        // 生成 `if (n < 2) { return n; } return 0;`，于是 `fib(22)` 静默印 0。
-        // 注意：`bench/light/01-fib`（递归 + if-else 尾表达式）与
-        // `scenarios/algorithms/02-primes`（索引 `then` 副作用）**不能**放进这里——
-        // 它们在 C 路径上仍是缺口，由 `KNOWN_RUNTIME_GAPS` 与全语料测试守着。
+        // 递归 + 表达式 if 作为函数体的尾表达式（`examples/bench/light/01-fib.henosis` 的最小形状）。
+        //
+        // 根因在**下降阶段**，两个后端只是忠实照 MIR 办事：`lower_if` 原先只挑 Block 子节点
+        // 当分支，表达式 if 的两个分支于是被降成语句——else 整段丢掉、then 的值降成一句
+        // `Stmt::Expr`，函数体尾值为空。产物里是 `if (n < 2) { return n; } return 0;`，
+        // `fib(10)` 静默印 0（解释器 55，LLVM 0）。
+        //
+        // 注意：`scenarios/algorithms/02-primes`（索引里的 `then` 副作用）仍不能放进这里——
+        // 它在 C / LLVM 两条路径上都是生成即编译失败，由 `KNOWN_RUNTIME_GAPS` 与全语料测试守着。
+        (
+            "递归 + 表达式 if 尾表达式",
+            "fn fib(n: Integer) -> Integer {\n    if n < 2 then n else fib(n - 1) + fib(n - 2)\n}\nprint(fib(10))\n",
+        ),
     ];
     for (index, (name, src)) in cases.iter().enumerate() {
         assert_matches_the_interpreter(name, &format!("inline-{index:02}"), src);
@@ -354,14 +362,20 @@ const KNOWN_GENERATION_GAPS: &[&str] = &[
 ];
 
 const KNOWN_RUNTIME_GAPS: &[&str] = &[
-    // 递归 + 表达式位置 if 的尾表达式：else 分支被整段丢掉，产物印 0（解释器 17711）。
-    // 同一个缺陷已在内联用例「递归 + if-else 尾表达式」上钉住形状。
-    "bench/light/01-fib.henosis",
     // main 里一长串 `x when cond` + 数组赋值：产物能构建、退出码 0，但**什么都不印**
     // （解释器印「1 和 4 连通」）。跑不对比编不过更危险，所以单列。
+    //
+    // 根因不在两个后端，也不在「数组赋值」本身：`find` 的 else 分支是
+    // `parent[x] = find(parent[x])` —— **赋值当值用**（解释器的赋值是有值的）。
+    // MIR 的 `Value` 没有赋值变体，下降只能把它当语句，赋值的结果于是丢掉：`find`
+    // 在非根结点上返回默认 0，并查集树当场被写坏，最后那句 `when` 永不成立。
+    // 把同一个函数改写成「先 `let r = …`、再赋值、最后 `r`」两路都正确（2026-11-28 实测）。
+    // 要修得给 `Value` 加赋值变体（连带两个后端），是另一笔账。
     "scenarios/algorithms/01-unite.henosis",
-    // `primes[count then count += 1] = i`：then 的结果槽生成成 `hi_result` 又当 `hi_int`，
-    // clang 报 incompatible type。内联用例「索引里带 then 的副作用」覆盖了最小形状。
+    // `primes[count then count += 1] = i`：then 的结果槽在 MIR 里 `ty: Unknown`，
+    // C 生成侧把它落成 `hi_result`、使用侧又按 `hi_int` 取，clang 报 incompatible type。
+    // LLVM 路线同样在 clang 这一步失败（它先发 C 再编）。内联用例「索引里带 then 的副作用」
+    // 覆盖了最小形状。
     "scenarios/algorithms/02-primes.henosis",
 ];
 
@@ -534,8 +548,8 @@ fn every_lowerable_example_generates_and_the_deterministic_ones_run() {
         "只有 {generated} 个语料生成成功（此前是 54）——账本可能掩盖了回归"
     );
     assert!(
-        ran_here >= 9,
-        "只在 {ran_here} 个跨语料程序上做了运行验证（此前是 9）；         跳过的不可对拍程序：{skipped_nondeterministic:?}"
+        ran_here >= 10,
+        "只在 {ran_here} 个跨语料程序上做了运行验证（此前是 10）；         跳过的不可对拍程序：{skipped_nondeterministic:?}"
     );
 }
 
