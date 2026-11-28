@@ -135,14 +135,35 @@ fn parity(name: &str) {
     );
 }
 
+/// `parity()` 同时断言 C 与 LLVM 两条腿，所以下面两条忽略的**唯一**阻塞点在 LLVM 侧。
+///
+/// **C 腿已经通了**（2026-11-28 实测，`ir_to_c` 侧四处修复落地后）：
+///
+/// - `math-api.henosis` 的 C 腿 50 行 stdout 与解释器逐字节一致；
+/// - `math-error.henosis` 的 C 腿一致（`4: clamp 的下界不能大于上界`，退出码 1）。
+///
+/// 剩下的是 `ir_to_llvm` 的 Math 覆盖面。它目前只有
+/// `abs / sign / round / floor / ceil / trunc / max / min / isqrt / factorial / gcd` 十一个静态项
+/// （见 `ir_to_llvm::emit_builtin` 的 `("Math", …)` 分支），缺：
+///
+/// | 缺口 | 用例里的位置 |
+/// |---|---|
+/// | `clamp` / `lcm` / `pow` | `Math.clamp(5,1,3)`、`Math.lcm(4,6)`、`Math.pow(2,10)` |
+/// | `powMod` / `binomial` / `isPrime` / `primes` | 数论那一段 |
+/// | `sqrt`（`hi_fresult` 族） | `Math.sqrt(9.0)` 与 `switch Math.sqrt(-1.0) { Ok(v) … }` |
+/// | 实例方法 `n.clamp()` / `n.lcm()` / `n.pow()` / `n.isEven()` / `n.isOdd()` | `n = -7` 那一段 |
+/// | 实例方法 `x.floor()/ceil()/round()/trunc()/sqrt()` | `x = 2.6` 那一段 |
+///
+/// 修 `ir_to_llvm` 之前**不要**把这两条 `#[ignore]` 删掉，也不要把 `parity()` 拆成
+/// 「只断言 C 腿」——那会让测试看起来还在跑、其实测的东西变少了。
 #[test]
-#[ignore = "MIR 下降不支持 Math.Constants.*（tests/data/math-api.henosis 报「未定义的变量 Math」）"]
+#[ignore = "C 腿已通；LLVM 腿缺 Math 的 clamp / lcm / pow / powMod / binomial / isPrime / primes / sqrt(hi_fresult) 与实例方法 n.clamp() / x.floor() 等"]
 fn math_api_three_way_matches() {
     parity("math-api.henosis");
 }
 
 #[test]
-#[ignore = "ir_to_c 生成 Math.clamp 调用时漏传 line 实参（clang: too few arguments）；ir_to_llvm 尚未支持 Math.clamp"]
+#[ignore = "C 腿已通；LLVM 腿缺 Math.clamp（ir_to_llvm 的 Math 分支只有 abs / sign / round / floor / ceil / trunc / max / min / isqrt / factorial / gcd）"]
 fn math_error_path_three_way_matches() {
     parity("math-error.henosis");
 }
