@@ -32,9 +32,30 @@ test 之所以绿，是因为这些测试被跳过了。
 | `2986d3a` mircheck | 21 | `native_parity` 5 → 2（另 3 条在 `ffb35ce` 相关） |
 | `6f20c80` nativedet | 12 | `result_record` 9 条全清 |
 | `5a4fd2f`+`aacba46` casemeth | 9 | `case_folding` 3 条全清（两后端各一个提交） |
-| `78ee144`+`2475f54` mapval | 5 → **6** | 清 4 条、**新增 1 条**（`json` 用例从 `programs()` 移出改成 `#[ignore]`，见下） |
+| `78ee144`+`2475f54`+`dd5d6cf` mapval | 6 | 清 4 条、新增 1 条（`json` 用例上账），后又改成 `#[ignore]` |
+| `d30a4b7`+`207919c` mathfix | **4** | `math_api` 2 条全清（8 项 Math 内建 + 9 个实例方法） |
+| `4ccca03`+`c4ce9b4`+`ca4ec5e` jsonpat | **2** | `map_generic` 与 `native_parity` 的 Json 各 1 条全清 |
 
-## 当前 12 条
+## 当前 2 条
+
+| 文件 | 内容 | 状态 |
+|---|---|---|
+| `native_parity.rs:1355` | `ir_to_llvm` 把 alloca 发在非 entry 块 | **我复现不出来**，见下 |
+| `record_params.rs:284` | 元素是记录的列表（`hi_rlist` / `%hi_rlist`） | 两侧都没有表示 |
+
+### 12 条 → 2 条的过程
+
+| 批次 | 提交 | 清了什么 |
+|---|---|---|
+| `resultfam` 系列 | `22d8b54` 等 | Result 族（L1 早期） |
+| `nativedet` | `6f20c80` | `result_record` 9 条（含 native 判定抽成一处） |
+| `mircheck` | `2986d3a` | `native_parity` 3 条（编译期检查接进 `lower_source` 入口） |
+| `casemeth` | `5a4fd2f`+`aacba46` | `case_folding` 3 条（名字折叠） |
+| `mapval` | `78ee144`+`2475f54` | `map_generic` 1 + `stdlib_contract` 2（Map 值类型与成员方法） |
+| `mathfix` | `d30a4b7`+`207919c` | `math_api` 2 条（8 项 Math 内建 + 9 个实例方法） |
+| `jsonpat` | `4ccca03`+`c4ce9b4`+`ca4ec5e` | Json 2 条（构造器模式 + `Json.of` + null 表示） |
+
+## 旧版本（历史）
 
 | 文件 | 条数 | 内容 | 归谁 |
 |---|---:|---|---|
@@ -88,6 +109,27 @@ ir_to_c 尚未支持该分支模式：Variant { name: "Ok", payload: Some((Symbo
 
 没找到它说的 `cthit8` / `forbody12` 标签。所以这条**状态未确认**——
 处理前必须先复现，否则可能去修一个不存在的问题。
+
+## `jsonpat` 在清账过程中查出的两个真问题（都不是它引入的）
+
+### (a) 共享判决点建了但没接线
+
+> `record_map_value` 走的是 `param_ctype`，而它对「不是记录 / 类的具名类型」一律落 `hi_int`；
+> `map_value_ctype_of_ty`（走共享 `map_value_kind`、能给出 `hi_json *`）**从未被调用**。
+> 后果是 Json 按整数装箱——打印成 `1`、取值取到指针低位。
+
+`mapval` 在 `78ee144` 刚建了 `map_value_kind` 作为唯一判决点，**但有一条路径没接线**。
+
+**这是「建了共享点」与「接上共享点」的区别**——前者只是消除了一半重复。
+
+### (b) 「表示相同、语义不同」的第二次实例
+
+> LLVM 的 `??` 把 Json 句柄当记录解包：`%hi_opt_obj` 命中路径统一 `bitcast i8* → %T*` 再 `load`。
+> 记录对（`hi_record_box` 存的是指向副本的指针），**Json 错**——
+> `hi_val` 的指针槽里**就是** Json 指针本身，多跳一次就取到节点首字段当指针。
+> 实测 `0xC0000005`。
+
+这与 `mapval` 报的 `hi_map_set_ptr` 8 参 / `remove` 7 参是同一类：**两个类型在 IR 里长得一样（都是指针），但解引用的层数不同**。
 
 ## 一组反复出现的缺陷形态
 
