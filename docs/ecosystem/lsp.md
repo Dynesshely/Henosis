@@ -33,6 +33,8 @@ LSP 规定 `Position.character` 以 **UTF-16 code unit** 计。仓库内部所�
 | 代码操作 | `textDocument/codeAction` | ✅ 已实现 |
 | 代码操作细节 | — | 已实现 | 未使用变量加下划线前缀、类型名改 PascalCase |
 | 签名提示 | `textDocument/signatureHelp` | ✅ 已实现 | 见下节「签名提示的 activeParameter 约定」 |
+| 引用查找 | `textDocument/references` | ✅ 已实现（单文件） | 跨文件见 `lsp-references-plan.md` Step 4 |
+| 重命名 | `textDocument/rename` + `prepareRename` | ✅ 已实现（单文件，含自校验） | 见下节「重命名的自校验」 |
 
 未列出的能力一律不声明（`capabilities` 里不出现），避免客户端期待落空。
 
@@ -65,6 +67,52 @@ LSP 规定 `Position.character` 以 **UTF-16 code unit** 计。仓库内部所�
 **未闭合括号的调用返回 `null`**——`parser` 遇未闭合括号会把整个 postfix 回退、
 连 `Name` 节点都不留，因此复用不了 `symbols::resolve`。
 这里选择返回 `null` 而不是自造第二套名字解析（那正是 0035/0037 反复警告的「同一语义四份实现」）。
+
+## 引用查找与重命名的符号身份
+
+`references` 与 `rename` 的**作用单元不同，这是刻意的**：
+
+| 能力 | 在问什么 | 作用单元 |
+|---|---|---|
+| `references` | 「这个**符号**被谁用」 | 符号表下标（`Resolved.target`） |
+| `rename` | 「这个**名字**要改叫什么」 | 同作用域 + 同名（函数走 `overload::same_fn_name` 的 0004 折叠） |
+
+所以同名重载：`references` 只列绑定的那一条，`rename` 全改。
+
+「同作用域」不是新发明的规则——既有用例 `same_name_in_another_function_is_a_different_symbol` 已钉住
+「`fn f` 里的 `x` 与 `fn g` 里的 `x` 是遮蔽关系，不是一个名字」。
+
+### 已知边界（都明确拒绝，不静默）
+
+| 位置 | 行为 |
+|---|---|
+| 空白 / 注释 / 无符号处 | `prepareRename` 返回 `null`（客户端禁用 F2） |
+| 成员名（`todo.title` 的 `title`） | `null` —— 语法树里是 `Member::text`，没有 `Name` 节点，改只会改声明、改不到使用处 |
+| import 别名（`as math` 的 `math`） | `null`，指向 Step 4（跨文件） |
+| 限定调用（`math.add(...)`） | `null` —— `resolve` 给不出，不猜 |
+| 新名非法 / 与已有符号冲突 | `RequestFailed(-32803)` + 中文理由（编辑器会把 message 显示给用户） |
+
+### 重命名的自校验
+
+改完在**编辑后的文本**上重跑 `parse` + `collect`，逐条比较：
+
+| 检查 | 拒绝条件 |
+|---|---|
+| 重复声明 | `after.duplicates.len() > before.duplicates.len()` |
+| 诊断 | `after.diags.len() > before.diags.len()` |
+| 同作用域遮蔽 | 新名在本作用域已存在（`duplicates` 不覆盖变量，变量允许重复声明） |
+
+名字比较不在 LSP 里做——`duplicates` 由 `symbols::same_declaration` 判，其函数名比较走 `overload::same_fn_name`。
+**这是三层里唯一「不依赖测试就能自证」的设计。**
+
+### 一条与「计划」相反的实测结论
+
+`docs/lsp-references-plan.md` §3.4 原说「map 字面量的键是 `Name` 节点，`resolve` 会把它当引用」是假阳性。
+
+**实测不成立**：`{ id: 1 }` 的键是**表达式**——`let id = 5` 时 `henosis run` 输出 `{5: 1}`。
+所以 `resolve` 把它算作引用是**正确的**，`rename` 也应该改它。
+
+因此没有去改 `symbols::walk_resolve`——**按原计划改反而会让 map 键漏改、改坏代码**。
 
 ## 诊断
 
