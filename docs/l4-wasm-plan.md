@@ -174,6 +174,26 @@ headless Chrome --dump-dom http://127.0.0.1:<port>/
 2. **端口不能随便挑**——`56895` 被用户的 `AwesomeRemote` 占着（PID 114544），
    第一次测试拿到的是那个应用的页面。按本机约定换 `56896` 才通。
 
+## 六之三、浏览器验证已自动化（`d12e9a0`）
+
+`wasmbrowser` 把手工验证变成了可重复的测试：
+
+| 项 | 做法 |
+|---|---|
+| 产物 | `.wasm` + `.mjs`（Node）+ **`index.html`（浏览器）** |
+| 端口避让 | **`TcpListener::bind(("127.0.0.1", 0))` 让内核分配**——结构上不可能抢别人的端口 |
+| 断言 | `body[data-henosis-status] == "ok"`、`#out` 与 `.out` 逐字节相同、`hello.wasm` 的 Content-Type 是 `application/wasm` |
+| **反向用例** | 故意把 MIME 设成 `application/octet-stream`，要求页面 `status=error` 且提到 MIME——**这是「前一条不是怎么都能过」的证据** |
+
+### 为什么选「额外生成 index.html」而不是同构 `.mjs`
+
+> B 的同构 `.mjs` 要写「Node 读文件 / 浏览器 fetch」两套分支，而**测试只会覆盖其中一套**，
+> 等于把今天的「测的不是用户实际走的那条路」换个地方重演。
+
+### 一个只有真跑过才会发现的细节
+
+> Windows 上 `--dump-dom` 会把元素里的 `\n` 写成 `\r\n`，已在提取时归一成 LF，否则比的不是同一件事。
+
 ## 七、与「性能」的关系
 
 L4 的标题是「WASM 与性能」，但**性能要等 WASM 有了基准才谈**——
