@@ -35,8 +35,7 @@ fn out_dir() -> PathBuf {
     dir
 }
 
-/// Json 作 Map 值（等 task-56，见 `programs()` 里的说明）。
-#[allow(dead_code)]
+/// Json 作 Map 值（由 `json_as_map_value_matches_three_way` 使用，那条暂时 `#[ignore]`）。
 const JSON_MAP_PROGRAM: &str = r#"let payload: Json = Json.of(1)
 let m: Map<Text, Json> = { "a": payload }
 print(m)
@@ -121,12 +120,9 @@ print(more)
 print(m)
 "#,
         ),
-        // "json" 用例暂时留在这里、不进 `programs()`：阻塞点**不在 Map**，
-        // 而在 MIR 路线的 Json 支持（task-56）——
-        //   * `Json.of(…)`：两个新后端都还没有这条内建分派；
-        //   * `Json.Constants.Null`：`lower` 明确报「MIR 路径尚不支持」。
-        // Map 这一侧已经就绪（`hi_val` 标签 6 的装箱 / 拆箱 / 值打印器），
-        // 那条落地后把 `JSON_MAP_PROGRAM` 放回 `programs()` 即可。
+        // "json" 不进这个共享列表，而是单列成 `json_as_map_value_matches_three_way`
+        // 并标 `#[ignore]`：阻塞点**不在 Map**，而在 task-56（Json 构造器模式 +
+        // Json null 的 MIR 表示）。用例本身仍然会被 `--ignored` 跑到，账本上也有它。
         (
             "roundtrip",
             r#"let es = [MapEntry(key: "x", value: 1), MapEntry(key: "y", value: 9), MapEntry(key: "x", value: 2)]
@@ -267,6 +263,41 @@ fn c_backend_matches_interpreter() {
         }
     }
     assert!(mismatched.is_empty(), "{}", mismatched.join("\n\n"));
+}
+
+/// Json 作 Map 值：阻塞点**不在 Map**，而在 task-56——
+///
+/// - `Json.of(…)`：两个新后端都还没有这条内建分派；
+/// - `Json.Constants.Null`：`lower` 明确报「MIR 路径尚不支持」。
+///
+/// Map 这一侧已经就绪（`hi_val` 标签 6 的装箱 / 拆箱 / 值打印器，两个后端都有），
+/// 所以 task-56 落地后**删掉这个 `#[ignore]`**，这条就会同时跑通解释器 / C / LLVM 三路。
+#[test]
+#[ignore = "等 task-56：Json.of() 两后端无内建分派、Json.Constants.Null 在 lower 就报错（Map 侧已就绪）"]
+fn json_as_map_value_matches_three_way() {
+    let src = JSON_MAP_PROGRAM;
+    let expected = henosis::eval::run(src)
+        .unwrap_or_else(|e| panic!("json 解释器失败: {}", e.message));
+    if !have_compiler() {
+        eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
+        return;
+    }
+    let mut problems = Vec::new();
+    match run_c("json", src) {
+        Ok(actual) if actual == expected => {}
+        Ok(actual) => problems.push(format!(
+            "C 后端输出不一致\n  解释器: {expected:?}\n  C 后端: {actual:?}"
+        )),
+        Err(message) => problems.push(format!("C 后端: {message}")),
+    }
+    match run_llvm("json", src) {
+        Ok(actual) if actual == expected => {}
+        Ok(actual) => problems.push(format!(
+            "LLVM 后端输出不一致\n  解释器: {expected:?}\n  LLVM 后端: {actual:?}"
+        )),
+        Err(message) => problems.push(format!("LLVM 后端: {message}")),
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n\n"));
 }
 
 #[test]
