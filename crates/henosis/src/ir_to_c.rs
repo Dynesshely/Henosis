@@ -2130,6 +2130,13 @@ impl Generator {
             let receiver = recv
                 .as_ref()
                 .ok_or_else(|| format!("方法 `{name}` 缺少接收者"))?;
+            // 调用点写的成员名参与首字母大小写折叠（0004）：`(-7).abs()` 与
+            // `(-7).Abs()` 是同一个方法。查表 / 分派一律用**规范键**，
+            // 而产物里的函数名仍用**声明处**的写法（`hi_cls_Counter_GetName`）。
+            // 旧路径同口径：cbackend 在成员调用入口就把名字过一遍
+            // `overload::canonical_fn_name`（见那里的 `folded_method`）。
+            let folded = crate::overload::canonical_fn_name(name);
+            let name = &folded;
             // `Iter.repeat(v).take(n)` 必须在**求值接收者之前**拦截：
             // `Iter.repeat` 是无限源，单独求值会产出一条无意义的临时量
             // （旧路径根本没有那条）。整条改写成 `hi_list_repeat(v, n)`。
@@ -2181,6 +2188,12 @@ impl Generator {
             }
             let arg0 = rendered.first().cloned().unwrap_or_default();
             let arg1 = rendered.get(1).cloned().unwrap_or_default();
+            // 行号：标量实例方法里的 `lcm` / `pow` / `clamp` 要走带行号的运行时入口
+            // 报错（与内建调用同一个取法：实参的 origin → 行号）。
+            let line = args
+                .first()
+                .and_then(|arg| self.line_of_origin(&arg.origin))
+                .unwrap_or(0);
             // 类方法：`c.area()` → `hi_cls_Circle_area(c)`。
             if let Some((_, method)) = self.class_methods.iter().enumerate().find(|(_, method)| {
                 let expected_ty = if method.is_class {
@@ -2188,7 +2201,8 @@ impl Generator {
                 } else {
                     method.owner.clone()
                 };
-                method.name == *name && expected_ty == receiver_ty
+                // 声明名与调用名都可能写在任一侧，按折叠后的规范键比对。
+                crate::overload::same_fn_name(&method.name, name) && expected_ty == receiver_ty
             }) {
                 let prefix = if method.is_class { "hi_cls" } else { "hi_ext" };
                 let fn_name = format!("{prefix}_{}_{}", method.owner, method.name);
@@ -2414,6 +2428,27 @@ impl Generator {
                 ("hi_slist", "join") => {
                     format!("hi_slist_join_fields({value}.len, {value}.items, {arg0})")
                 }
+                // 标量实例方法（`(-7).abs()` / `x.floor()`）：与 `Math.*` 的静态形式
+                // **共用同一批运行时函数**，语义不分叉。这一组必须与 cbackend 的
+                // `scalar_method` 名单逐项对应（那里是 hi_int 8 项 + hi_float 6 项）——
+                // 新路径自己另起一张小表，就是这一批「成员调用没接上」的来源。
+                // `lcm` / `pow` / `clamp` 带行号参数，行号取法同内建调用。
+                ("hi_int", "abs") => format!("hi_math_abs_int({value})"),
+                ("hi_int", "sign") => format!("hi_math_sign_int({value})"),
+                ("hi_int", "gcd") => format!("hi_math_gcd({value}, {arg0})"),
+                ("hi_int", "lcm") => format!("hi_math_lcm({value}, {arg0}, {line})"),
+                ("hi_int", "pow") => format!("hi_math_pow_int({value}, {arg0}, {line})"),
+                ("hi_int", "clamp") => {
+                    format!("hi_math_clamp_int({value}, {arg0}, {arg1}, {line})")
+                }
+                ("hi_int", "isEven") => format!("((({value}) % 2) == 0)"),
+                ("hi_int", "isOdd") => format!("((({value}) % 2) != 0)"),
+                ("hi_float", "abs") => format!("hi_math_abs_float({value})"),
+                ("hi_float", "floor") => format!("hi_math_floor_float({value})"),
+                ("hi_float", "ceil") => format!("hi_math_ceil_float({value})"),
+                ("hi_float", "round") => format!("hi_math_round_float({value})"),
+                ("hi_float", "trunc") => format!("hi_math_trunc_float({value})"),
+                ("hi_float", "sqrt") => format!("hi_math_sqrt({value})"),
                 (ty, method) => {
                     return Err(format!(
                         "ir_to_c 尚未支持 `{ty}` 上的方法 `{method}`"
@@ -2428,6 +2463,12 @@ impl Generator {
         // 字面量（`{"free": "2GiB"}`），必须先按 entries 拆开再逐值求值。
         // 先进通用求值就会在 Map 字面量处报「尚未支持该 Map 值形态」。
         if let Callee::Builtin { owner, name } = callee {
+            // 内建静态方法名同样参与首字母折叠（0004）：`Math.Abs` ≡ `Math.abs`。
+            // 这里只折叠**成员名**；所有者是类型门面（`Math` / `Json` / `Time`），
+            // 类型名不参与折叠——与 cbackend 的 `qualified = base.method` 同口径
+            // （那里 `base` 保持原样，只把成员名过 canonical_fn_name）。
+            let folded = crate::overload::canonical_fn_name(name);
+            let name = &folded;
             if owner == "Log" && matches!(name.as_str(), "debug" | "info" | "warn" | "error") {
                 return self.emit_log_write(name, args);
             }
@@ -2655,7 +2696,7 @@ impl Generator {
                     } else {
                         m.owner.clone()
                     };
-                    m.name == *name && expected == inner_ty
+                    crate::overload::same_fn_name(&m.name, name) && expected == inner_ty
                 }) {
                     return Ok(match method.ret.as_str() {
                         "hi_int" => format!("hi_print_int({arg_code}); hi_nl();"),
@@ -3471,7 +3512,8 @@ impl Generator {
                 } else {
                     candidate.owner.clone()
                 };
-                candidate.name == method && expected == receiver_ty
+                // 折叠同口径：声明写 `GetName`、调用写 `getName` 也是一条。
+                crate::overload::same_fn_name(&candidate.name, method) && expected == receiver_ty
             })
             .map(|candidate| candidate.ret.clone())
     }
@@ -3481,6 +3523,12 @@ impl Generator {
     /// 这是 `cbackend.rs::expr_ctype` 里那一套的子集；补新方法时**两边都要加**——
     /// 否则 ir_to_c 会因「不知道返回类型」而在声明处退化成 hi_int。
     fn method_return(receiver_ty: &str, method: &str) -> Option<&'static str> {
+        // 查表前先折叠成员名（0004）：声明写 `abs`、调用写 `Abs` 都查同一行。
+        // 这是**唯一的类型推断入口**，所以必须在这里折叠——调用方（打印分派、
+        // `value_ctype_opt`）各自折一遍就会漏（实测：`print((-7).Abs())` 在
+        // `emit_call` 通过之后，还会在打印分派这里报「无法判断返回类型」）。
+        let folded = crate::overload::canonical_fn_name(method);
+        let method = folded.as_str();
         // **优先查共享事实源**（`docs/stdlib` 的签名），再退回下面的手写表。
         //
         // 与 LLVM 侧同一个做法：文档说返回什么 → 翻译成 C 类型。
@@ -3515,6 +3563,13 @@ impl Generator {
             ("hi_json_error", "path") => Some("const char*"),
             ("hi_ilist", "sum") => Some("hi_int"),
             ("hi_cell *", "advance") | ("hi_cell *", "jump") => Some("hi_int"),
+            // 标量实例方法里共享表答不出的两项：`Number.abs()` 文档写 `-> Number`
+            // （可能是整数也可能是浮点，共享表不猜），而 C 侧接收者已经是
+            // `hi_float`，返回值确定是浮点；`Number.sqrt()` 文档写
+            // `Result<Number, MathError>`，C 侧的聚合是 `hi_fresult`——
+            // 与 cbackend 的 expr_ctype 逐项一致。
+            ("hi_float", "abs") => Some("hi_float"),
+            ("hi_float", "sqrt") => Some("hi_fresult"),
             _ => None,
         }
     }
@@ -3869,6 +3924,9 @@ impl Generator {
     }
     /// 内建调用的返回 C 类型（`emit_builtin` 的配套表，补新内建时两处都要加）。
     fn builtin_return(owner: &str, name: &str) -> Option<&'static str> {
+        // 与 `emit_call` 的内建分派同一口径：成员名先折叠成规范键。
+        let folded = crate::overload::canonical_fn_name(name);
+        let name = folded.as_str();
         match (owner, name) {
             ("Integer", "parse") => Some("hi_result"),
             ("Integer", "tryParse") => Some("hi_opt_int"),
