@@ -141,6 +141,15 @@ pub struct Lowerer<'a> {
     type_names: HashSet<String>,
     /// 这些槽里存的是闭包 → 调用它们时要生成 `Callee::Closure`。
     closure_slots: HashMap<SymbolId, crate::ir::ClosureId>,
+    /// 未标注返回类型的**顶层函数**结算后的返回类型（键是节点起始 token）。
+    ///
+    /// 为什么要在下降前一次性算好：无返回标注的函数，其 void 判定会互相参照
+    /// （`fn a() { b() }` 的签名取决于 `b` 是不是 None），而 `lower` 按源码顺序走，
+    /// 定义在前的那条压根看不到后面的函数。旧路径也踩过同一个坑：`8883c97` 修前向
+    /// 调用时，「原型按预登记表算、定义按已结算表再算一次」直接得到两种返回类型，
+    /// C 侧报 `conflicting types`。MIR 只有一份 `Function`，所以这里只要求
+    /// **结算结果与声明顺序无关**——见 `settle_unannotated_returns`。
+    unannotated_returns: HashMap<usize, Ty>,
     /// 宏定义表（名字 → 宏声明节点）。
     ///
     /// 宏在**生成期**才展开（`meta.rs` 被两个后端各调一次），不是 AST 层；
@@ -164,6 +173,7 @@ impl<'a> Lowerer<'a> {
             captures: Vec::new(),
             capture_depths: Vec::new(),
             macro_defs: HashMap::new(),
+            unannotated_returns: HashMap::new(),
             comptime_seq: 0,
             temp_seq: 0,
             in_function: 0,
@@ -187,6 +197,10 @@ impl<'a> Lowerer<'a> {
     pub fn lower_module(&mut self, root: &Node) -> R<Mir> {
         let mut mir = Mir::default();
         let mut script: Vec<Stmt> = Vec::new();
+        // 未标注返回类型的函数必须在**按源码顺序下降之前**全体结算一次：
+        // `fn a() { b() }` 的返回类型取决于定义在它后面的 `b`。见字段注释。
+        let settled = self.settle_unannotated_returns(root);
+        self.unannotated_returns = settled;
         // 先扫一遍类型的字段名：extend 可能在类型声明之前出现，它需要这份表。
         for item in &root.children {
             if matches!(
@@ -255,7 +269,7 @@ impl<'a> Lowerer<'a> {
                 // 只登记 GlobalVar 会丢掉初值——那不只是少个初始化，
                 // 初值表达式里的 lambda / 调用 / 内建都会被整个跳过（实测 09-lambdas 因此 0 闭包）。
                 NodeKind::Decl => {
-                    let global = self.lower_global(item)?;
+                    let mut global = self.lower_global(item)?;
                     let slot = global.slot;
                     let init = item
                         .children
@@ -269,6 +283,23 @@ impl<'a> Lowerer<'a> {
                         })
                         .map(|child| self.lower_value(child))
                         .transpose()?;
+                    // 没有声明注解时，`GlobalVar.ty` 必须按初值**形状**补上：
+                    // 两个后端都拿它当「模块级槽的权威类型」（`ir_to_c` 直接
+                    // `ctype(global.ty)` 发 `static T name;`，`ir_to_llvm` 的
+                    // `module_slot_ir_type` 也先看它）。留 `Unknown` 的后果实测是
+                    // `var primes = [ ... n ]` 被发成 `static hi_int primes;`，
+                    // 于是 `primes.items[j]` 报「base type 'hi_int' is not a
+                    // structure or union」——列表字面量的元素类型其实一直是确定的，
+                    // 只是没被搬到 `GlobalVar.ty` 上。`746bd9d`/`adf6f00` 修的是
+                    // **有注解**时的丢失，这里是**没有注解**时根本没登记。
+                    //
+                    // 只补「形态能确定」的那部分（与 `literal_init_ty` 同一套判据）：
+                    // 初值是调用 / 闭包时保持 `Unknown`，不在这里猜。
+                    if matches!(global.ty, Ty::Unknown) {
+                        if let Some(inferred) = init.as_ref().and_then(Self::literal_init_ty) {
+                            global.ty = inferred;
+                        }
+                    }
                     mir.globals.push(global);
                     if let Some(value) = init {
                         // 初值是闭包时登记槽 → id：后续 `add(2, 3)` 要认成闭包调用。
@@ -842,7 +873,7 @@ impl<'a> Lowerer<'a> {
             }
             params.push((slot, param_name, ty));
         }
-        let ret = self.return_type_of(node);
+        let ret = self.settled_return_type_of(node);
         let body = self.lower_fn_body(node)?;
         self.pop_scope();
         // 重载函数在产物里的名字是 mangling 后的唯一名（`show__1_Integer`）；
@@ -904,6 +935,160 @@ impl<'a> Lowerer<'a> {
             .last()
             .map(|child| Self::ty_of_annotation(child))
             .unwrap_or(Ty::Unknown)
+    }
+
+    /// 顶层函数的返回类型：**有注解用注解，没注解用已结算的表**。
+    ///
+    /// 表的键是节点起始 token（`node.start`），不是名字——重载函数的源码名可能相同，
+    /// 但声明处是唯一的 AST 节点。
+    fn settled_return_type_of(&self, node: &Node) -> Ty {
+        let annotated = self.return_type_of(node);
+        if !matches!(annotated, Ty::Unknown) {
+            return annotated;
+        }
+        self.unannotated_returns
+            .get(&node.start)
+            .cloned()
+            .unwrap_or(Ty::Unknown)
+    }
+
+    /// 结算所有**无返回标注的顶层函数**的返回类型（`8883c97` 的 MIR 版）。
+    ///
+    /// 判据与旧直译的 `cbackend::return_ctype` / `tail_is_unit_expr` 逐条对齐：
+    ///
+    /// - 块尾只做副作用（`print` / `write` / `Log.setLevel` / 已判定为 void 的用户函数）
+    ///   → `NoneTy`（C 侧 `void`）；
+    /// - 其余 → `Text`（C 侧 `const char*`，与旧路径的默认返回类型同一份）。
+    ///
+    /// **为什么是「先全体结算」而不是「下降到谁算谁」**：`fn a() { b() }` 里 a 的
+    /// 返回类型取决于 b，而 b 可以写在 a 后面。按源码顺序结算时，a 会先被定成
+    /// `Text`（还看不到 b），b 再定成 `NoneTy`——两段互相矛盾的结论。
+    /// 旧路径靠「预登记一遍、发原型时再算一遍」把 a 纠正过来，这里直接取那个
+    /// 固定点：**只允许把 `Text` 提升成 `NoneTy`，反复到不再变化**。
+    ///
+    /// 互相调用（`a` 尾调 `b`、`b` 尾调 `a`）收敛到「都不是 void」——与旧路径
+    /// 的顺序结算结果一致（两条都落在默认的 `const char*`）。
+    fn settle_unannotated_returns(&self, root: &Node) -> HashMap<usize, Ty> {
+        let mut all: Vec<&Node> = Vec::new();
+        Self::collect_fn_nodes(root, &mut all);
+        // 只有**无返回标注**的才需要结算。注解是用户写下的事实，直接压过推断。
+        let candidates: Vec<&Node> = all
+            .into_iter()
+            .filter(|node| matches!(self.return_type_of(node), Ty::Unknown))
+            .collect();
+        if candidates.is_empty() {
+            return HashMap::new();
+        }
+        // 重名的（重载）不参与「尾调用的是不是 void 函数」的判定：
+        // 旧路径按 mangling 后的名字登记、按源码名查表，重载调用本来就查不到。
+        let mut name_count: HashMap<&str, usize> = HashMap::new();
+        for node in &candidates {
+            if let Some(name) = node.text.as_deref() {
+                *name_count.entry(name).or_insert(0) += 1;
+            }
+        }
+        let mut void_names: HashSet<String> = HashSet::new();
+        let mut settled: HashMap<usize, bool> = HashMap::new();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for node in &candidates {
+                if settled.get(&node.start).copied().unwrap_or(false) {
+                    continue;
+                }
+                if !Self::tail_is_unit_call(node, &void_names) {
+                    settled.entry(node.start).or_insert(false);
+                    continue;
+                }
+                settled.insert(node.start, true);
+                changed = true;
+                if let Some(name) = node.text.as_deref() {
+                    if name_count.get(name).copied().unwrap_or(0) == 1 {
+                        void_names.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        settled
+            .into_iter()
+            .map(|(start, is_void)| {
+                let ty = if is_void { Ty::NoneTy } else { Ty::Text };
+                (start, ty)
+            })
+            .collect()
+    }
+
+    /// 收集整棵树里的函数节点（顶层 `fn` 与类型 / extend 里的方法都算）。
+    fn collect_fn_nodes<'n>(node: &'n Node, out: &mut Vec<&'n Node>) {
+        if node.kind == NodeKind::Fn {
+            out.push(node);
+        }
+        for child in &node.children {
+            Self::collect_fn_nodes(child, out);
+        }
+    }
+
+    /// 函数体的**块尾**是不是「只做副作用」的调用（判据与 `cbackend::tail_is_unit_expr` 同一份）。
+    fn tail_is_unit_call(node: &Node, void_names: &HashSet<String>) -> bool {
+        let Some(body) = crate::eval::body_for(node) else {
+            return false;
+        };
+        let mut tail = body;
+        loop {
+            match tail.kind {
+                NodeKind::Block => match tail.children.last() {
+                    Some(last) => tail = last,
+                    None => return false,
+                },
+                NodeKind::ExprStmt => match tail.children.first() {
+                    Some(inner) => tail = inner,
+                    None => return false,
+                },
+                _ => break,
+            }
+        }
+        Self::expr_is_unit_call(tail, void_names)
+    }
+
+    /// 这个表达式求值后是不是 Unit（没有值可返回）。
+    fn expr_is_unit_call(expr: &Node, void_names: &HashSet<String>) -> bool {
+        if expr.kind != NodeKind::Call {
+            return false;
+        }
+        let Some(callee) = expr.children.first() else {
+            return false;
+        };
+        match callee.kind {
+            NodeKind::Name => {
+                let name = callee.text.clone().unwrap_or_default();
+                name == "print" || name == "write" || void_names.contains(&name)
+            }
+            NodeKind::Member => {
+                let base = callee
+                    .children
+                    .first()
+                    .and_then(|receiver| receiver.text.clone())
+                    .unwrap_or_default();
+                let method = crate::overload::canonical_fn_name(
+                    callee
+                        .text
+                        .clone()
+                        .unwrap_or_default()
+                        .trim_start_matches("?.")
+                        .trim_start_matches('.'),
+                );
+                if base == "Log" && method == "setLevel" {
+                    return true;
+                }
+                void_names.contains(&method)
+            }
+            _ => false,
+        }
+    }
+
+    /// 这个节点是不是 `return <expr>`（`return` 在 AST 里是 `Unary`，text 为 "return"）。
+    fn is_return_node(node: &Node) -> bool {
+        node.kind == NodeKind::Unary && node.text.as_deref() == Some("return")
     }
 
     /// 形参的类型注解（`children` 里的 Type 节点）。
@@ -1369,8 +1554,30 @@ impl<'a> Lowerer<'a> {
                 .iter()
                 .find(|child| !matches!(child.kind, NodeKind::Pattern))
                 .ok_or_else(|| self.err(arm, "switch 分支缺少分支体"))?;
+            // `A => return 10`：分支体是**表达式位**的 return。
+            //
+            // return 在 MIR 里只有 `Stmt::Return`（语句），值层没有对应变体，
+            // 所以不能走 `lower_value`（那一层会报「return 只允许出现在语句位置」）。
+            // 语句 switch 的分支体本来就允许块形态（`MatchBody::Block`），把这条
+            // return 包成只有一条语句的块即可：两个后端都发成
+            // `if (匹配) { { return 10; } }`，语义与解释器一致。
+            //
+            // 表达式 switch（`let v = switch … { A => return 1 }`）没有这条出路：
+            // 那里分支体必须是值，而「有值的 return」在 MIR 里没有载体，继续报错。
             let body = if body_node.kind == NodeKind::Block {
                 crate::ir::MatchBody::Block(self.lower_block(body_node)?)
+            } else if Self::is_return_node(body_node) {
+                let value = match body_node.children.first() {
+                    Some(inner) => Some(self.lower_value(inner)?),
+                    None => None,
+                };
+                crate::ir::MatchBody::Block(Block {
+                    stmts: vec![Stmt::Return {
+                        value,
+                        origin: self.origin_of(body_node),
+                    }],
+                    tail: None,
+                })
             } else {
                 crate::ir::MatchBody::Value(self.lower_value(body_node)?)
             };
@@ -1652,6 +1859,25 @@ impl<'a> Lowerer<'a> {
                 if inner.tail.is_none() {
                     if let Some(Stmt::Assign { value, .. }) = inner.stmts.last() {
                         inner.tail = Some(value.clone());
+                    }
+                }
+                // `comptime { return 7 }` 的末位是 **return**：解释器的
+                // `eval_comptime` 把块内 `Flow::Return(v)` 直接当作块值（return 不
+                // 穿透 comptime，只在块内生效，见 eval.rs:1254-1258），所以这里的
+                // 语义就是「槽位存 7」。旧直译的 comptime 生成器也把这条 return 当
+                // 块值（`cbackend` 的「comptime 块内的 return 只能作为块的最后一条
+                // 语句」），两边同一口径。
+                //
+                // 只认**块尾**这一种形态：块中间的 / 分支里的 return 需要把返回值
+                // 冒出到块外，那是另一套语义（解释器同样不做），保持报错。
+                if inner.tail.is_none() {
+                    if let Some(Stmt::Return {
+                        value: Some(value), ..
+                    }) = inner.stmts.last()
+                    {
+                        let value = value.clone();
+                        inner.stmts.pop();
+                        inner.tail = Some(value);
                     }
                 }
                 let Some(value) = inner.tail else {
@@ -3646,6 +3872,144 @@ mod tests {
             Some(&Ty::Map(Box::new(Ty::Text), Box::new(Ty::Bool))),
             "方法体里的 Map V 也必须保留注解"
         );
+    }
+
+    // ---- 本轮四条缺口的回归 ----
+
+    /// 顶层列表字面量**没有注解**时，类型必须落到 `GlobalVar.ty` 上。
+    ///
+    /// 缺陷原貌（`native_parity::primes_like_program_runs_three_way`）：`var primes = [ ... n ]`
+    /// 的 `GlobalVar.ty` 留在 `Unknown`，C 侧按 `ctype(Unknown)=hi_int` 发
+    /// `static hi_int primes;`，于是函数体里的 `primes.items[j]` 报
+    /// 「member reference base type 'hi_int' is not a structure or union」。
+    /// 与 `746bd9d`/`adf6f00` 同一类，但那两条修的是**有注解**时的丢失。
+    #[test]
+    fn unannotated_global_list_infers_element_type() {
+        let mir = lower("var primes = [ ... 4 ]\nfn first() -> Integer { primes[0] }\nfirst()");
+        assert_eq!(mir.globals.len(), 1);
+        let slot = mir.globals[0].slot;
+        assert_eq!(
+            mir.globals[0].ty,
+            Ty::List(Box::new(Ty::Int)),
+            "无注解的顶层列表必须按初值形态补出 List(Int)"
+        );
+        assert_eq!(
+            mir.slot_type(slot),
+            Some(&Ty::List(Box::new(Ty::Int))),
+            "槽类型也要是列表，否则 .items 仍然会退化成整数"
+        );
+    }
+
+    /// 同一个空档的另一面：无注解的文本全局同样不能留 `Unknown`。
+    #[test]
+    fn unannotated_global_text_infers_text() {
+        let mir = lower("let greeting = \"hi\"\nfn show() -> None { write(greeting) }\nshow()");
+        assert_eq!(mir.globals[0].ty, Ty::Text);
+    }
+
+    /// 初值形态看不出类型的（调用 / 闭包）保持 `Unknown`，不在下降阶段猜。
+    #[test]
+    fn unannotated_global_with_call_initializer_stays_unknown() {
+        let mir = lower("fn f() -> Integer { 1 }\nlet g = f()");
+        assert_eq!(mir.globals[0].ty, Ty::Unknown);
+    }
+
+    /// `comptime { return 7 }`：解释器把块内 return 当块值（eval.rs 的
+    /// `Flow::Return(v) => v`），所以 MIR 里应当是「没有前导语句、值就是 7」。
+    #[test]
+    fn comptime_block_tail_return_is_the_block_value() {
+        let mir = lower("let k = comptime {\n    return 7\n}\nprint(k)");
+        let entry = &mir.functions[mir.entry.expect("应当有入口")];
+        let value = match &entry.body.stmts[0] {
+            Stmt::Assign { value, .. } => value,
+            other => panic!("期望入口的第一条是赋值，得到 {other:?}"),
+        };
+        match value {
+            Value::Comptime {
+                prelude, value, ..
+            } => {
+                assert!(prelude.is_empty(), "return 不该留在前导语句里：{prelude:?}");
+                assert_eq!(**value, Value::Literal(Literal::Int(7)));
+            }
+            other => panic!("期望 Comptime，得到 {other:?}"),
+        }
+    }
+
+    /// 语句 switch 的分支体可以是表达式位的 `return`。
+    ///
+    /// 缺陷原貌（`native_parity::return_statement_runs_three_way` 的
+    /// `A => return 10`）：分支体走了 `lower_value`，而值层没有 return 的载体，
+    /// 直接报「return 只允许出现在语句位置」。
+    #[test]
+    fn return_in_switch_arm_lowers_to_a_block() {
+        let mir = lower(
+            "type Kind = A | B\nfn pick(k: Kind) -> Integer {\n    switch k {\n        A => return 10\n        _ => 20\n    }\n}\npick(A)",
+        );
+        let pick = mir
+            .functions
+            .iter()
+            .find(|function| function.name == "pick")
+            .expect("没有 pick");
+        let switch = match &pick.body.stmts[0] {
+            Stmt::Switch { arms, .. } => arms,
+            other => panic!("期望 Switch，得到 {other:?}"),
+        };
+        match &switch[0].body {
+            crate::ir::MatchBody::Block(block) => match block.stmts.first() {
+                Some(Stmt::Return {
+                    value: Some(Value::Literal(Literal::Int(10))),
+                    ..
+                }) => {}
+                other => panic!("期望 Block 里的 Return(10)，得到 {other:?}"),
+            },
+            other => panic!("return 分支应当降成块形态，得到 {other:?}"),
+        }
+    }
+
+    /// 无返回标注的函数链：返回类型必须**一次结算**，与定义顺序无关。
+    ///
+    /// `fn a() { b() }` 的签名取决于后定义的 `b` 是不是 None。旧直译踩过这个坑
+    /// （`8883c97`：原型算一次、定义再算一次，C 侧 `conflicting types`）。
+    #[test]
+    fn unannotated_void_chain_settles_to_none() {
+        let mir = lower(
+            "fn a() {\n    b()\n}\nfn b() {\n    print(1)\n}\nfn c() {\n    a()\n}\nc()",
+        );
+        for name in ["a", "b", "c"] {
+            let function = mir
+                .functions
+                .iter()
+                .find(|function| function.name == name)
+                .unwrap_or_else(|| panic!("没有 {name}"));
+            assert_eq!(function.ret, Ty::NoneTy, "{name} 应当结算成 None（void）");
+        }
+    }
+
+    /// 有尾值但没标注的函数仍旧按 `Text`（旧路径的默认返回类型是 `const char*`）。
+    #[test]
+    fn unannotated_text_tail_stays_text() {
+        let mir = lower("fn text() {\n    \"hi\"\n}\nprint(text())");
+        let function = mir
+            .functions
+            .iter()
+            .find(|function| function.name == "text")
+            .expect("没有 text");
+        assert_eq!(function.ret, Ty::Text);
+    }
+
+    /// 互相调用（`a` 尾调 `b`、`b` 尾调 `a`）收敛到「都不是 void」，
+    /// 与旧路径的顺序结算结果一致。
+    #[test]
+    fn unannotated_mutual_chain_does_not_flip_to_void() {
+        let mir = lower("fn a() {\n    b()\n}\nfn b() {\n    a()\n}\na()");
+        for name in ["a", "b"] {
+            let function = mir
+                .functions
+                .iter()
+                .find(|function| function.name == name)
+                .expect("缺少函数");
+            assert_eq!(function.ret, Ty::Text, "{name} 不应当被提升成 void");
+        }
     }
 
     #[test]
