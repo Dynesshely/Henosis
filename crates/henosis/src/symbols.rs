@@ -4,6 +4,7 @@
 //! 变量允许重复声明（语言规定后声明取代前值），函数/类型不允许；函数允许重载——
 //! 只有参数类型列表完全相同的两条声明才算重复定义（见 docs 与 overload 模块）。
 
+use crate::lexer::Token;
 use crate::overload::Signature;
 use crate::parser::{Node, NodeKind};
 
@@ -45,6 +46,13 @@ pub struct Resolved {
     pub name: String,
     /// 指向 symbols 下标
     pub target: usize,
+    /// 这次引用的 `Name` 节点在 `ParseResult::tokens` 里的下标。
+    ///
+    /// 与 `Unresolved::start` **同一口径**（token 下标，不是字节偏移）：要字节就
+    /// `tokens[start].start`。光有名字不足以定位——同一个名字在文件里出现多次
+    /// （甚至一处绑函数、一处绑同名变量），调用方（`check::check_call`、将来的
+    /// LSP references / rename）必须能按位置对上**正是这一个**引用。
+    pub start: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -64,31 +72,63 @@ pub struct Resolution {
 pub fn resolve(root: &Node, table: &SymbolTable) -> Resolution {
     let mut resolution = Resolution::default();
     let mut next_scope = 1usize;
-    walk_resolve(root, None, 0, table, &mut resolution, &mut next_scope);
+    walk_resolve(root, None, false, 0, table, &mut resolution, &mut next_scope);
     resolution
 }
 
-fn lookup(table: &SymbolTable, scope: usize, name: &str) -> Option<usize> {
-    let mut current = Some(scope);
+/// 同一作用域里从后往前找第一条满足条件的声明。
+///
+/// 「从后往前」是语言既有语义：变量重复声明时后声明的取代前值。
+fn last_matching(table: &SymbolTable, predicate: impl Fn(&Symbol) -> bool) -> Option<usize> {
+    table
+        .symbols
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, symbol)| predicate(symbol))
+        .map(|(index, _)| index)
+}
+
+/// 把名字绑到最近作用域内的声明。
+///
+/// `callee` 表示这个 `Name` 处在 `Call` 的**被调位置**（`size()` 的 `size`）。
+///
+/// 为什么必须区分（见 docs/lsp-references-plan.md §3.5）：
+///
+/// ```henosis
+/// fn size() -> Integer { 10 }
+/// let size = 3
+/// print(size())   // 调用函数
+/// print(size)     // 变量
+/// ```
+///
+/// 两处是**不同的符号**。早先不分调用位置，两处都绑到后声明的变量 `size`，
+/// 于是 `check::check_call` 拿到 `kind != "fn"` 就返回——重载与实参检查被静默跳过。
+///
+/// 所以：调用位置**优先绑函数**，非调用位置**优先绑变量**；
+/// 每类都找不到时才退到另一类（函数也可以当值用：`let f = getName`）。
+fn lookup(table: &SymbolTable, scope: usize, name: &str, callee: bool) -> Option<usize> {
+    // 只有函数参与 0004 首字母折叠：`getName` 可以绑定到声明 `GetName`。
+    // 变量 / 字段 / 类型名不折叠，局部同名绑定仍应正确遮蔽。
     let folded = crate::overload::fold_first_case(name);
+    let as_fn = |symbol: &Symbol| {
+        symbol.kind == "fn"
+            && (symbol.name == name || folded.as_deref() == Some(symbol.name.as_str()))
+    };
+    let as_value = |symbol: &Symbol| symbol.kind != "fn" && symbol.name == name;
+
+    let mut current = Some(scope);
     while let Some(scope_id) = current {
-        // 先按原样找：变量 / 字段 / 类型名不折叠，局部同名绑定仍应正确遮蔽。
-        if let Some((index, _)) = table
-            .symbols
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, symbol)| symbol.scope == scope_id && symbol.name == name)
-        {
-            return Some(index);
-        }
-        // 只有函数参与首字母折叠：`getName` 可以绑定到声明 `GetName`。
-        if let Some(folded) = &folded {
-            if let Some((index, _)) = table.symbols.iter().enumerate().rev().find(|(_, symbol)| {
-                symbol.scope == scope_id && symbol.kind == "fn" && symbol.name == *folded
-            }) {
-                return Some(index);
-            }
+        let in_scope = |symbol: &Symbol| symbol.scope == scope_id;
+        let hit = if callee {
+            last_matching(table, |s| in_scope(s) && as_fn(s))
+                .or_else(|| last_matching(table, |s| in_scope(s) && as_value(s)))
+        } else {
+            last_matching(table, |s| in_scope(s) && as_value(s))
+                .or_else(|| last_matching(table, |s| in_scope(s) && as_fn(s)))
+        };
+        if hit.is_some() {
+            return hit;
         }
         current = table.scopes.get(scope_id).copied().flatten();
     }
@@ -98,6 +138,8 @@ fn lookup(table: &SymbolTable, scope: usize, name: &str) -> Option<usize> {
 fn walk_resolve(
     node: &Node,
     parent: Option<NodeKind>,
+    // 这个节点是不是 `Call` 的被调（callee）
+    callee: bool,
     scope: usize,
     table: &SymbolTable,
     resolution: &mut Resolution,
@@ -111,10 +153,11 @@ fn walk_resolve(
     }
     if node.kind == NodeKind::Name {
         if let Some(name) = &node.text {
-            match lookup(table, scope, name) {
+            match lookup(table, scope, name, callee) {
                 Some(target) => resolution.resolved.push(Resolved {
                     name: name.clone(),
                     target,
+                    start: node.start,
                 }),
                 None => resolution.unresolved.push(Unresolved {
                     name: name.clone(),
@@ -134,8 +177,20 @@ fn walk_resolve(
         scope
     };
 
-    for child in &node.children {
-        walk_resolve(child, Some(node.kind), child_scope, table, resolution, next_scope);
+    for (index, child) in node.children.iter().enumerate() {
+        // `Call` 的第一个子节点是被调；只有它是裸 `Name` 时才算调用位置。
+        // `todo.method()` 的被调是 `Member`，里面的 `todo` 是接收者而不是被调。
+        let child_callee =
+            index == 0 && node.kind == NodeKind::Call && child.kind == NodeKind::Name;
+        walk_resolve(
+            child,
+            Some(node.kind),
+            child_callee,
+            child_scope,
+            table,
+            resolution,
+            next_scope,
+        );
     }
 }
 
@@ -170,6 +225,35 @@ pub fn collect(root: &Node) -> SymbolTable {
     let mut next_scope = 1usize;
     walk(root, None, 0, &mut table, &mut next_scope);
     table
+}
+
+/// 声明**名字**在源码里的字节偏移。
+///
+/// `Symbol::start` 是声明**关键字** token 的下标（`fn` / `let` / `record` …），
+/// 关键字本身不是标识符，取名字要往后跳一个 token。这段逻辑原先在 `lsp.rs` 里手抄了
+/// 两份（`find_symbol` 与 `find_imported_symbol`），而且两份的关键字清单**不一致**
+/// （后者多 `type`、少 `let`/`var`/`const`）——清单一旦漂移，跳转 / 重命名就会落到
+/// 关键字上。所以唯一实现留在这里，LSP 侧只调它（见 docs/lsp-references-plan.md §3.1）。
+///
+/// 判据不另抄一张关键字表，而是「第一个文本等于声明名的 token」：名字本来就来自解析器，
+/// 这样各声明种类的差异不必在这里重复一遍。找不到时（名字带反引号、
+/// `ImportBinding` 的整段文本之类）回退到 `start` 指向的 token。
+pub fn decl_name_byte(src: &str, tokens: &[Token], start: usize, name: &str) -> usize {
+    // 声明名最多往后跳几个 token（现有语法里始终是 1，留余量给装饰写法）。
+    const LOOKAHEAD: usize = 3;
+    let token_text = |token: &Token| src.get(token.start..token.end).unwrap_or("");
+    let Some(head) = tokens.get(start) else {
+        return 0;
+    };
+    if token_text(head) == name {
+        return head.start;
+    }
+    for token in tokens.iter().skip(start + 1).take(LOOKAHEAD) {
+        if token_text(token) == name {
+            return token.start;
+        }
+    }
+    head.start
 }
 
 fn kind_name(node: &Node, parent: Option<NodeKind>) -> Option<&'static str> {
@@ -395,6 +479,49 @@ mod tests {
         assert_eq!(table.symbols[hit.target].name, "GetName");
     }
 
+    /// 声明名位置只有这一份实现：每种声明的 `Symbol::start` 都指向关键字（或名字本身），
+    /// 取名字后必须落在名字上，而不是落在 `fn` / `let` 上。
+    #[test]
+    fn decl_name_byte_points_at_the_name_for_every_declaration_kind() {
+        let src = concat!(
+            "fn f(a: Integer) -> Integer => a\n",
+            "let x = 1\n",
+            "var y = 2\n",
+            "const z = 3\n",
+            "var (p, q) = (1, 2)\n",
+            "record R { field: Integer }\n",
+            "class C(let r: Integer) { fn m() {} }\n",
+            "type T = A | B\n",
+        );
+        let parsed = parse(src);
+        let table = collect(&parsed.root);
+        assert!(!table.symbols.is_empty());
+        for symbol in &table.symbols {
+            let byte = decl_name_byte(src, &parsed.tokens, symbol.start, &symbol.name);
+            assert!(
+                src[byte..].starts_with(&symbol.name),
+                "{} {:?} 的声明名落到了 {:?}",
+                symbol.kind,
+                symbol.name,
+                &src[byte..(byte + 8).min(src.len())]
+            );
+        }
+    }
+
+    /// 名字前后都不能越界：`start` 指向末尾（或越界）时回退，而不是 panic。
+    #[test]
+    fn decl_name_byte_falls_back_instead_of_panicking() {
+        let src = "let a = 1\n";
+        let parsed = parse(src);
+        assert_eq!(decl_name_byte(src, &parsed.tokens, 0, "missing"), 0);
+        let last = parsed.tokens.len() - 1;
+        assert_eq!(
+            decl_name_byte(src, &parsed.tokens, last, "missing"),
+            parsed.tokens[last].start
+        );
+        assert_eq!(decl_name_byte(src, &[], 7, "a"), 0);
+    }
+
     #[test]
     fn variable_redeclaration_is_allowed() {
         let table = collect(&parse("let a = 1\nlet a = 2\n").root);
@@ -499,6 +626,55 @@ mod resolve_tests {
         let table = collect(&root);
         let resolution = resolve(&root, &table);
         assert!(resolution.unresolved.iter().any(|u| u.name == "missing"));
+    }
+
+    /// 每个 resolved 条目都要带自己的位置：带名字不带位置的话，
+    /// 同一个名字出现多次时调用方无法区分「哪一处」。
+    #[test]
+    fn resolved_entries_carry_their_own_position() {
+        let src = "let a = 1\nprint(a)\nprint(a)\n";
+        let parsed = parse(src);
+        let table = collect(&parsed.root);
+        let resolution = resolve(&parsed.root, &table);
+        let starts: Vec<usize> = resolution
+            .resolved
+            .iter()
+            .filter(|r| r.name == "a")
+            .map(|r| parsed.tokens[r.start].start)
+            .collect();
+        assert_eq!(starts.len(), 2, "{:?}", resolution.resolved);
+        assert_ne!(starts[0], starts[1], "两处引用应各自带自己的起点");
+        for start in starts {
+            assert_eq!(&src[start..start + 1], "a");
+        }
+    }
+
+    /// 变量遮蔽同名函数时：`size()` 的被调仍是函数，`size` 才是变量（计划 §3.5）。
+    #[test]
+    fn call_site_prefers_the_function_over_a_shadowing_variable() {
+        let src = "fn size() -> Integer { 10 }\nlet size = 3\nprint(size())\nprint(size)\n";
+        let root = parse(src).root;
+        let table = collect(&root);
+        let resolution = resolve(&root, &table);
+        let kinds: Vec<&str> = resolution
+            .resolved
+            .iter()
+            .filter(|r| r.name == "size")
+            .map(|r| table.symbols[r.target].kind)
+            .collect();
+        // 文件里的引用顺序：先 `size()` 的被调，再 `print(size)` 的实参。
+        assert_eq!(kinds, vec!["fn", "binding"], "{:?}", resolution.resolved);
+    }
+
+    /// 反向也要成立：函数当值用（不是调用位置）时仍然绑到函数。
+    #[test]
+    fn bare_function_name_still_resolves_without_a_call() {
+        let src = "fn g() -> Integer => 1\nlet f = g\n";
+        let root = parse(src).root;
+        let table = collect(&root);
+        let resolution = resolve(&root, &table);
+        let hit = resolution.resolved.iter().find(|r| r.name == "g").unwrap();
+        assert_eq!(table.symbols[hit.target].kind, "fn");
     }
 }
 

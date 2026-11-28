@@ -359,30 +359,41 @@ fn handle(
             let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Null)] };
             let byte = position_to_byte(text, &position);
             match word_at(text, byte) {
-                Some((start, _, word)) => {
+                Some((start, end, word)) => {
                     // definition 也要符号表：同样只 parse 一次，不回查第二份 AST。
                     let parsed = parse(text);
                     let table = collect(&parsed.root);
                     match find_symbol(&parsed, &table, text, &word, start) {
                         Some(hit) => {
+                            // 两端都走 offset_position：列宽不再按 char 数自己加。
                             let (line, character) = offset_position(text, hit.decl);
+                            let (end_line, end_character) =
+                                offset_position(text, hit.decl + word.len());
                             vec![respond(
                                 id,
                                 Json::Obj(vec![
                                     ("uri".into(), Json::Str(uri.clone())),
-                                    ("range".into(), range_json(line, character, line, character + word.chars().count())),
+                                    (
+                                        "range".into(),
+                                        range_json(line, character, end_line, end_character),
+                                    ),
                                 ]),
                             )]
                         }
                         // 本地找不到就查导入的模块
                         None => match find_imported_symbol(&uri, text, &word) {
-                            Some((target_uri, line, character)) => vec![respond(
-                                id,
-                                Json::Obj(vec![
-                                    ("uri".into(), Json::Str(target_uri)),
-                                    ("range".into(), range_json(line, character, line, character + word.chars().count())),
-                                ]),
-                            )],
+                            Some((target_uri, (line, character), (end_line, end_character))) => {
+                                vec![respond(
+                                    id,
+                                    Json::Obj(vec![
+                                        ("uri".into(), Json::Str(target_uri)),
+                                        (
+                                            "range".into(),
+                                            range_json(line, character, end_line, end_character),
+                                        ),
+                                    ]),
+                                )]
+                            }
                             None => vec![respond(id, Json::Null)],
                         },
                     }
@@ -518,11 +529,30 @@ fn position_of(text: &str, line1: usize, column1: usize) -> Json {
     ])
 }
 
+/// 字节偏移 →（行号, 行内列）。
+///
+/// 列的单位是 **UTF-16 码元**：LSP 规范把 `Position.character` 定义为
+/// "UTF-16 code units"（3.17 Position），所以这里必须按 `char::len_utf16()` 累加。
+///
+/// 曾经用的是 `chars().count()`，与反方向的 `position_to_byte`（用 `len_utf16()`）
+/// 单位不一致：`print("😀", area())` 里 `😀` 占 **2** 个码元、1 个 char，
+/// 于是 hover 的 range 起点报 11（应为 12）。hover 只是下划线偏一列，
+/// 但 rename 会用同一个函数生成 WorkspaceEdit——列算错就是**改坏源码**。
+/// 一进一出两个方向必须同单位，见 docs/lsp-references-plan.md §2.2(a)/§3.7。
 fn offset_position(text: &str, byte: usize) -> (usize, usize) {
-    let upto = &text[..byte.min(text.len())];
+    // 不在字符边界上时向下取整：宁可列号偏左一格，也不能在切片上 panic。
+    let mut limit = byte.min(text.len());
+    while !text.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    let upto = &text[..limit];
     let line = upto.matches('\n').count();
     let line_start = upto.rfind('\n').map(|i| i + 1).unwrap_or(0);
-    (line, text[line_start..byte.min(text.len())].chars().count())
+    let character = text[line_start..limit]
+        .chars()
+        .map(char::len_utf16)
+        .sum::<usize>();
+    (line, character)
 }
 
 /// 折叠范围：由花括号/圆括号配对得出（跨行才折叠）。
@@ -775,19 +805,8 @@ fn find_symbol<'a>(
     } else {
         1
     };
-    // 声明关键字本身不是标识符：跳到紧随其后的名字
-    let mut decl = byte_of(chosen.start);
-    if let Some(token) = parsed.tokens.get(chosen.start) {
-        let text_of = &text[token.start.min(text.len())..token.end.min(text.len())];
-        if matches!(
-            text_of,
-            "fn" | "function" | "record" | "class" | "interface" | "let" | "var" | "const"
-        ) {
-            if let Some(next) = parsed.tokens.get(chosen.start + 1) {
-                decl = next.start;
-            }
-        }
-    }
+    // 声明关键字本身不是标识符：取名字的规则只有 symbols 一份实现（见 §3.1）。
+    let decl = crate::symbols::decl_name_byte(text, &parsed.tokens, chosen.start, &chosen.name);
     Some(SymbolHit {
         symbol: chosen,
         decl,
@@ -1221,7 +1240,15 @@ fn path_to_uri(path: &std::path::Path) -> String {
 }
 
 /// 在导入的模块里找顶层声明（单层）。
-fn find_imported_symbol(uri: &str, text: &str, word: &str) -> Option<(String, usize, usize)> {
+///
+/// 返回 `(目标 uri, 名字起点, 名字终点)`，两端都是 **UTF-16** 行列：
+/// 调用方直接拿去拼 `range_json`，不要再按 `word.chars().count()` 自己加列宽
+/// （名字里只要有一个 BMP 外字符就会错位）。
+fn find_imported_symbol(
+    uri: &str,
+    text: &str,
+    word: &str,
+) -> Option<(String, (usize, usize), (usize, usize))> {
     let path = uri_to_path(uri)?;
     let parsed = parse(text);
     let resolver = crate::modules::Resolver::new(path.parent().unwrap_or(std::path::Path::new(".")));
@@ -1239,19 +1266,17 @@ fn find_imported_symbol(uri: &str, text: &str, word: &str) -> Option<(String, us
             if node.text.as_deref() != Some(word) {
                 continue;
             }
-            let start = other.tokens.get(node.start).map(|t| t.start).unwrap_or(0);
-            let mut byte = start;
-            if let Some(token) = other.tokens.get(node.start) {
-                let head = &source[token.start.min(source.len())..token.end.min(source.len())];
-                if matches!(head, "fn" | "function" | "record" | "class" | "interface" | "type") {
-                    if let Some(next) = other.tokens.get(node.start + 1) {
-                        byte = next.start;
-                    }
-                }
-            }
+            // 与 find_symbol 同一份取名字实现，不再手抄关键字清单。
+            let byte = crate::symbols::decl_name_byte(&source, &other.tokens, node.start, word);
+            let end = byte + word.len();
             let (line, character) = offset_position(&source, byte);
+            let (end_line, end_character) = offset_position(&source, end);
             let normalized = std::fs::canonicalize(&found).unwrap_or(found);
-            return Some((path_to_uri(&normalized), line, character));
+            return Some((
+                path_to_uri(&normalized),
+                (line, character),
+                (end_line, end_character),
+            ));
         }
     }
     None
@@ -1596,6 +1621,96 @@ mod nav_tests {
         let text = "let a = 1\nlet b = 2\n";
         let position = json::parse(r#"{"line":1,"character":4}"#).unwrap();
         assert_eq!(position_to_byte(text, &position), 14);
+    }
+
+    /// 出（offset_position）与入（position_to_byte）必须同单位：UTF-16 码元。
+    ///
+    /// 只要两侧有一侧按 chars() 数，含 BMP 外字符（emoji）、中文或组合字符的行
+    /// 就会往返不回来——而 rename 正是靠这一对函数生成编辑区间的。
+    #[test]
+    fn position_round_trip_stays_in_utf16_on_emoji_and_cjk() {
+        let text = "let a = 1\nprint(\"😀\", area())\nlet 名字 = \"中文\"\nlet e = e\u{301}\n";
+        for (byte, ch) in text.char_indices() {
+            let (line, character) = offset_position(text, byte);
+            let position = Json::Obj(vec![
+                ("line".into(), Json::Num(line as f64)),
+                ("character".into(), Json::Num(character as f64)),
+            ]);
+            assert_eq!(
+                position_to_byte(text, &position),
+                byte,
+                "byte {byte}（{ch:?}）往返失败：({line}, {character})"
+            );
+        }
+        // 文末也要能往返
+        let (line, character) = offset_position(text, text.len());
+        let position = Json::Obj(vec![
+            ("line".into(), Json::Num(line as f64)),
+            ("character".into(), Json::Num(character as f64)),
+        ]);
+        assert_eq!(position_to_byte(text, &position), text.len());
+    }
+
+    /// 不在字符边界上的字节不能 panic：向下取整到前一个边界。
+    #[test]
+    fn offset_position_tolerates_a_mid_character_byte() {
+        let text = "print(\"😀\")";
+        let emoji = text.find('😀').unwrap();
+        let (line, character) = offset_position(text, emoji + 1);
+        assert_eq!((line, character), (0, emoji));
+        assert_eq!(offset_position(text, text.len() + 99), (0, 11));
+    }
+
+    /// hover 的 range 起点必须是 UTF-16 列：emoji 占 2 个码元，area 从 12 开始。
+    #[test]
+    fn hover_range_after_emoji_is_in_utf16_units() {
+        let text = "fn area() -> Integer => 1\nprint(\"😀\", area())\n";
+        let mut state = ServerState::default();
+        state.docs.insert("file:///t.henosis".to_string(), text.to_string());
+        let params = json::parse(
+            r#"{"textDocument":{"uri":"file:///t.henosis"},"position":{"line":1,"character":14}}"#,
+        )
+        .unwrap();
+        let out = handle("textDocument/hover", &params, &mut state, Some(&Json::Num(1.0)));
+        assert_eq!(out.len(), 1, "{out:?}");
+        let response = json::parse(&out[0]).expect("hover 响应要是合法 JSON");
+        let range = response
+            .get("result")
+            .and_then(|r| r.get("range"))
+            .expect("hover 必须带 range");
+        let start = range.get("start").unwrap();
+        assert_eq!(start.get("line").and_then(|v| v.as_usize()), Some(1));
+        assert_eq!(
+            start.get("character").and_then(|v| v.as_usize()),
+            Some(12),
+            "{}",
+            out[0]
+        );
+        let end = range.get("end").unwrap();
+        assert_eq!(end.get("character").and_then(|v| v.as_usize()), Some(16));
+    }
+
+    /// go-to-definition 的 range 终点同样按 UTF-16 算（不是 start + chars().count()）。
+    #[test]
+    fn definition_range_end_is_in_utf16_units() {
+        let text = "fn area() -> Integer => 1\nprint(\"😀\", area())\n";
+        let mut state = ServerState::default();
+        state.docs.insert("file:///t.henosis".to_string(), text.to_string());
+        let params = json::parse(
+            r#"{"textDocument":{"uri":"file:///t.henosis"},"position":{"line":1,"character":14}}"#,
+        )
+        .unwrap();
+        let out = handle("textDocument/definition", &params, &mut state, Some(&Json::Num(1.0)));
+        let response = json::parse(&out[0]).expect("definition 响应要是合法 JSON");
+        let range = response
+            .get("result")
+            .and_then(|r| r.get("range"))
+            .expect("definition 必须带 range");
+        let start = range.get("start").unwrap();
+        assert_eq!(start.get("line").and_then(|v| v.as_usize()), Some(0));
+        assert_eq!(start.get("character").and_then(|v| v.as_usize()), Some(3));
+        let end = range.get("end").unwrap();
+        assert_eq!(end.get("character").and_then(|v| v.as_usize()), Some(7));
     }
 
     #[test]

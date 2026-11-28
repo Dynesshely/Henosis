@@ -562,10 +562,14 @@ fn check_call(
         return;
     }
     let Some(name) = callee.text.as_deref() else { return };
+    // 按**位置**取这次调用的被调绑定，不能按名字取第一个匹配：
+    // 同名变量遮蔽同名函数时（`fn size` + `let size`），按名字找会拿到变量，
+    // 下面 `kind != "fn"` 就直接返回——重载决议与实参检查被静默跳过。
+    // `symbols::resolve` 现在给每个引用带上 `start`，可以精确对上 callee 这一个节点。
     let Some(target) = resolution
         .resolved
         .iter()
-        .find(|r| r.name == name)
+        .find(|r| r.start == callee.start)
         .map(|r| r.target)
     else {
         return;
@@ -687,6 +691,24 @@ mod tests {
         let errors = errors_of("fn f(a: Integer, b: Integer) -> Integer => a\nf(1)\n");
         assert_eq!(errors.len(), 1);
         assert!(errors[0].message.contains("实参过少"), "{:?}", errors);
+    }
+
+    /// 变量遮蔽同名函数时，调用点**仍然**绑到函数，实参检查照常进行。
+    ///
+    /// 修 `symbols::resolve` 的 call-aware 之前这里是**静默跳过**的：按名字取第一个
+    /// 匹配拿到了变量，`kind != "fn"` 就返回。见 docs/lsp-references-plan.md §3.5。
+    #[test]
+    fn call_check_survives_a_shadowing_variable() {
+        let errors = errors_of("fn size(a: Integer) -> Integer => a\nlet size = 3\nprint(size())\n");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].message.contains("实参过少"), "{errors:?}");
+    }
+
+    /// 遮蔽关系不能反过来变成假阳性：实参对得上时不许报错。
+    #[test]
+    fn shadowing_variable_does_not_reject_valid_calls() {
+        let errors = errors_of("fn size(a: Integer) -> Integer => a\nlet size = 3\nprint(size(1))\n");
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]
