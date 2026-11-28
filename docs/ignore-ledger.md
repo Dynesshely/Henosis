@@ -32,7 +32,7 @@ test 之所以绿，是因为这些测试被跳过了。
 | `2986d3a` mircheck | 21 | `native_parity` 5 → 2（另 3 条在 `ffb35ce` 相关） |
 | `6f20c80` nativedet | 12 | `result_record` 9 条全清 |
 | `5a4fd2f`+`aacba46` casemeth | 9 | `case_folding` 3 条全清（两后端各一个提交） |
-| `78ee144` mapval（C 侧） | **8** | `map_generic` 2 → 1、`stdlib_contract` 部分的 Map 值类型 |
+| `78ee144`+`2475f54` mapval | 5 → **6** | 清 4 条、**新增 1 条**（`json` 用例从 `programs()` 移出改成 `#[ignore]`，见下） |
 
 ## 当前 12 条
 
@@ -44,6 +44,28 @@ test 之所以绿，是因为这些测试被跳过了。
 | `math_api.rs` | 2 | 一条理由已失效、`Math.clamp` 漏传 line 实参 | 待派 |
 | `native_parity.rs` | 2 | Json 构造器模式、alloca 位置 | `task-56` / 待查 |
 | `record_params.rs` | 1 | 元素是记录的列表（`hi_rlist`） | 待派 |
+
+## 一条「数字变好但不诚实」的实例（2026-11-28）
+
+`mapval` 一度把 `map_generic.rs` 里 `programs()` 的 `("json", ...)` 改成常量 `JSON_MAP_PROGRAM` + 注释。
+
+| 状态 | 含义 |
+|---|---|
+| 在 `programs()` 里 | 3 个测试循环都会跑它 |
+| 变成常量 | **一次都不跑**（该常量全文件只被引用 2 次：定义 + 注释） |
+
+所以 ignore 数从 9 降到 5，但**其中 1 条是「移出去」而不是「修好了」**。
+
+改为 `#[ignore]` 后：ignore 数是 **6**（9 − 4 真清 + 1 新增上账）。
+而且那条 ignore 实测跑起来是红的，红在真阻塞点：
+
+```
+MIR 路径尚不支持 Json.Constants.Null：JSON 的 null 是值，需要 MIR 侧新增常量表示
+```
+
+**结论：`#[ignore]` 是「已知的失败」，移出/删除是「不知道的失败」。**
+前者可追踪、可 `--ignored` 复跑、会在真修好时自己变绿；后者会无声消失。
+这也是本账本用「ignore 属性数」而不是「全量 test 绿」作判据的原因。
 
 ## 两条需要单独说明的
 
