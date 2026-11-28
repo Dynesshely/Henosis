@@ -60,9 +60,11 @@ fn cases() -> Vec<Case> {
             source: "record User {\n    name: Text\n}\nlet users = [User(name: \"a\"), User(name: \"b\")]\nprint(users[0].name)\n",
             expected: "a\n",
             c_needles: &["hi_rlist users = hi_rlist_from(2", "hi_rlist_get(users, 0)"],
+            // `%hi_rlist` 与 C 侧 `hi_rlist` 逐字段一致；槽名是 `%sN`——LLVM 后端的
+            // 槽名只有这一种来源（不按变量名命名，所以不可能是 `%users.slot`）。
             llvm_needles: &[
                 "%hi_rlist = type { i64, i8** }",
-                "%users.slot = alloca %hi_rlist",
+                "alloca %hi_rlist",
                 "getelementptr i8*, i8**",
             ],
         },
@@ -72,9 +74,12 @@ fn cases() -> Vec<Case> {
             expected: "a\n",
             // 标识符编码（names.rs）：first_name -> first__name，users 不变
         c_needles: &["const char* first__name(hi_rlist users);", "hi_rlist_get(users, 0)"],
+            // 形参按值传 `%hi_rlist`（与 C 侧 `hi_rlist first__name(hi_rlist users)` 同形）。
             llvm_needles: &[
-                "define i8* @first__name(%hi_rlist %users.arg) {",
-                "getelementptr %hi_rlist, %hi_rlist* %users.slot",
+                "define i8* @first__name(%hi_rlist %users) {",
+                // 取值从聚合的第 2 个字段（`i8**` 元素指针数组）开始。
+                "getelementptr %hi_rlist, %hi_rlist*",
+                "getelementptr i8*, i8**",
             ],
         },
         Case {
@@ -84,7 +89,7 @@ fn cases() -> Vec<Case> {
             c_needles: &["hi_rlist make();", "hi_rlist users = make();"],
             llvm_needles: &[
                 "define %hi_rlist @make() {",
-                "%users.slot = alloca %hi_rlist",
+                "alloca %hi_rlist",
             ],
         },
         Case {
@@ -266,25 +271,13 @@ fn record_parameters_match_interpreter_on_both_backends() {
         "class-param",
         "class-return",
         "nullable-record-param",
+        // 元素是记录的列表（`List<User>`）：C 侧 `hi_rlist`、LLVM 侧 `%hi_rlist`，
+        // 两侧的元素都是「指向堆上记录副本的指针」（C 用 `hi_record_box` 装箱，
+        // LLVM 同样调 `hi_record_box`）——同一条表示，所以三路必须逐字节一致。
+        "list-record-field",
+        "record-list-param",
+        "record-list-return",
     ]);
-}
-
-/// MIR 路径**还不支持**的用例：断言原样保留，等能力补齐后去掉 ignore。
-///
-/// 剩余的只有**记录列表**一族——两侧都还没有 `hi_rlist` / `%hi_rlist` 的表示：
-///
-/// | 用例 | 现状（两条都是明确报错，不是错误的产物） |
-/// |---|---|
-/// | list-record-field / record-list-return | C：`ir_to_c 尚未支持该列表元素：Construct(User)`；LLVM：`不支持的类型转换：%User -> i64` |
-/// | record-list-param | 同上，另加 LLVM `字段访问 name（基座类型 i64 不是记录 / 类）` |
-///
-/// 也就是说：**「记录/类作参数与返回值」已经覆盖了按值传参、按值返回、字段读、
-/// 类方法调用、可空记录**；只差「元素是记录的列表」（需要 `ir_type_of` 之外的
-/// 新聚合表示 `%hi_rlist` 与元素取值路径，属于能力缺口而非正确性问题）。
-#[ignore = "新路径缺「元素是记录的列表」：两侧都还没有 hi_rlist / %hi_rlist 表示（详见测试文档表格）"]
-#[test]
-fn record_parameters_mir_record_list_gap_cases() {
-    check_cases(&["list-record-field", "record-list-param", "record-list-return"]);
 }
 
 fn check_cases(only: &[&str]) {

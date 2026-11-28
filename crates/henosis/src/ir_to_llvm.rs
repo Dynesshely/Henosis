@@ -302,6 +302,13 @@ struct Generator<'a> {
     entry_values: std::collections::HashMap<u32, String>,
     /// 槽 → `%hi_vlist` / `%hi_rlist` 的元素 V（LLVM 类型）。
     vlist_values: std::collections::HashMap<u32, String>,
+    /// 槽 → **记录列表**（`%hi_rlist`）的元素记录 / 类（LLVM 类型，如 `%User`）。
+    ///
+    /// `%hi_rlist` 的布局是 `{ i64, i8** }`——**里面没有元素类型**。而元素是
+    /// 「指向堆上记录副本的指针」（与 C 侧 `hi_rlist` 的 `void**` 同一条），
+    /// `items[i]` 解引用之前必须知道它是哪个记录。这只能从声明处拿到
+    /// （`Ty::List(User)` / `[User(…)]` 的首元素形态），所以按槽登记。
+    rlist_elements: std::collections::HashMap<u32, String>,
     /// 槽 → Map 的 V（LLVM 类型）：给那些 MIR 槽类型是 Unknown 的 Map 槽
     /// （`let more = m.set(…)` / `let back = Map.from(…)`）。`map_values` 存的是
     /// 语言层 `Ty`，这类形状只能从右值形态得到 LLVM 类型。
@@ -400,6 +407,7 @@ impl<'a> Generator<'a> {
             closure_ret_types: std::collections::HashMap::new(),
             entry_values: std::collections::HashMap::new(),
             vlist_values: std::collections::HashMap::new(),
+            rlist_elements: std::collections::HashMap::new(),
             map_value_slots: std::collections::HashMap::new(),
             map_entry_used: false,
             bridge_definitions: Vec::new(),
@@ -576,6 +584,17 @@ impl<'a> Generator<'a> {
         }
         for (slot, ty) in table {
             self.slot_llvm_types.entry(slot).or_insert(ty);
+        }
+        // 模块级记录列表（`let users: List<User> = …` 且被函数引用）：元素类型只在
+        // 声明注解上。先拷成局部表再登记——`mir` 是共享引用，边迭代边 `&mut self`
+        // 会在借用检查处卡住。
+        let globals: Vec<(crate::ir::SymbolId, Ty)> = mir
+            .globals
+            .iter()
+            .map(|variable| (variable.slot, variable.ty.clone()))
+            .collect();
+        for (slot, declared) in globals {
+            self.note_rlist_element_of_ty(slot, &declared);
         }
     }
 
@@ -1092,6 +1111,18 @@ impl<'a> Generator<'a> {
             // Named("Result") 是 ? 传播的占位（lower_try），不带载荷信息，
             // 它的真实类型由初值决定——见 slot_declared_ir_type 里的同名特判。
         }
+        // `List<记录>` / `List<类>`：`%hi_rlist`（`{ i64, i8** }`，元素是指向堆上
+        // 记录副本的指针，与 C 侧 `hi_rlist` 的 `void**` 逐字段一致）。
+        //
+        // 判据落到 `named_types`（记录 / 类；接口不在其中）——`List<Action>`
+        // （union 别名）仍是 `%hi_ilist`，按「具名类型」一概而论会改变语义。
+        if let Ty::List(inner) = ty {
+            if let Ty::Named(name) = &**inner {
+                if self.named_types.contains_key(name) {
+                    return "%hi_rlist".to_string();
+                }
+            }
+        }
         if let Ty::Result(ok, err) = ty {
             // Ok 载荷是**用户记录**时走 `%hi_result`：记录实例放在第 4 个字段
             // `obj`（`i8*`），与 C 侧「记录载荷走 hi_result.obj」是同一条判据。
@@ -1225,6 +1256,8 @@ impl<'a> Generator<'a> {
             self.entry_alloca(&slot_name, &llvm_ty);
             self.line(format!("store {llvm_ty} %{name}, {llvm_ty}* {slot_name}"));
             self.slot_llvm_types.insert(slot.0, llvm_ty);
+            // 记录列表形参：元素类型只在这里知道（与 `emit_function` 同一条）。
+            self.note_rlist_element_of_ty(*slot, ty);
             self.declared.insert(slot.0);
         }
         for (slot, field) in &plan.field_refs {
@@ -1298,6 +1331,8 @@ impl<'a> Generator<'a> {
             self.entry_alloca(&slot_name, &llvm_ty);
             self.line(format!("store {llvm_ty} %{name}, {llvm_ty}* {slot_name}"));
             self.slot_llvm_types.insert(slot.0, llvm_ty.clone());
+            // 记录列表形参：元素类型只在这里知道（`users: List<User>`）。
+            self.note_rlist_element_of_ty(*slot, ty);
             self.declared.insert(slot.0);
         }
         self.emit_block(&function.body)?;
@@ -5169,6 +5204,39 @@ impl<'a> Generator<'a> {
     /// 与 C 侧 `note_container_value` 同一件事：MIR 的槽类型只到容器这一层
     /// （`List` / `Map`），而打印与 `entry.value` 拆箱需要元素 V。
     fn note_container_value(&mut self, slot: crate::ir::SymbolId, value: &Value) {
+        // 记录列表槽：元素是「哪个记录」只能从**值形态**里拿——字面量的首元素
+        // （`[User(…)]`），或返回 `List<User>` 的函数调用（`let users = make()`）。
+        let literal_element = match value {
+            Value::List {
+                items: crate::ir::ListInit::Items(items),
+                ..
+            } => match items.first() {
+                Some(Value::Call {
+                    callee: Callee::Construct(name),
+                    ..
+                }) => self.named_types.get(name).cloned(),
+                _ => None,
+            },
+            _ => None,
+        };
+        let call_ret: Option<Ty> = match value {
+            Value::Call {
+                callee: Callee::Function { name, .. },
+                ..
+            } => self
+                .mir
+                .functions
+                .iter()
+                .find(|function| &function.name == name)
+                .map(|function| function.ret.clone()),
+            _ => None,
+        };
+        if let Some(element) = literal_element {
+            self.rlist_elements.insert(slot.0, element);
+        }
+        if let Some(ret) = call_ret {
+            self.note_rlist_element_of_ty(slot, &ret);
+        }
         // 容器字面量的元素 V：`[MapEntry(…)]` / `[1.5, …]` / `[true, …]`。
         if let Value::List {
             items: crate::ir::ListInit::Items(items),
@@ -5225,6 +5293,36 @@ impl<'a> Generator<'a> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// 登记的记录列表元素：`Ty::List(记录)` 时把元素 LLVM 类型记进 `rlist_elements`。
+    ///
+    /// 形参 / 局部 / 全局三处声明都走这里——`%hi_rlist` 的布局里没有元素类型，
+    /// 错过声明处就再没有第二个能确定它的地方（与 C 侧 `note_record_list_element_of_ty`
+    /// 同一套来源，不各推一份）。
+    fn note_rlist_element_of_ty(&mut self, slot: crate::ir::SymbolId, ty: &Ty) {
+        let element = match ty {
+            Ty::List(inner) => match &**inner {
+                // 判据落到 `named_types`（记录 / 类）：union 别名不参与。
+                Ty::Named(name) => self.named_types.get(name).cloned(),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(element) = element {
+            self.rlist_elements.insert(slot.0, element);
+        }
+    }
+
+    /// 一个位置若是记录列表，它的元素记录 / 类的 LLVM 类型（如 `%User`）。
+    ///
+    /// 只看槽基座：元素类型只按**声明处**登记，嵌套位置（字段里的列表）没有登记，
+    /// 返回 `None` 让调用方明确报错——不兜成 `i64`（那会把记录当整数读）。
+    fn rlist_element_llvm(&self, base: &Place) -> Option<String> {
+        match base {
+            Place::Slot(slot) => self.rlist_elements.get(&slot.0).cloned(),
+            _ => None,
         }
     }
 
@@ -5413,6 +5511,62 @@ impl<'a> Generator<'a> {
                 // `[MapEntry(key:, value:)]` → %hi_entries（与 C 侧 emit_entry_list 同形）。
                 if let Some(out) = self.emit_entry_list(items)? {
                     return Ok(out);
+                }
+                // 记录 / 类元素的列表 → **%hi_rlist**（`{ i64, i8** }`）：元素是
+                // **指向堆上记录副本的指针**——记录本身是按值的聚合，列表要活过
+                // 当前函数帧，所以每个元素先 `hi_record_box` 拷一份到堆上
+                // （与 C 侧 `hi_record_box(sizeof(User), &tmp)` 逐字同一条理由）。
+                let record_list = !items.is_empty()
+                    && items.iter().all(|item| match item {
+                        Value::Call {
+                            callee: Callee::Construct(name),
+                            ..
+                        } => self.named_types.contains_key(name),
+                        _ => false,
+                    });
+                if record_list {
+                    let count = items.len().to_string();
+                    self.declare("declare i8* @malloc(i64)");
+                    self.declare("declare i8* @hi_record_box(i64, i8*)");
+                    let bytes = self.temp();
+                    self.line(format!("{bytes} = mul i64 {count}, 8"));
+                    let raw = self.temp();
+                    self.line(format!("{raw} = call i8* @malloc(i64 {bytes})"));
+                    let items_ptr = self.temp();
+                    self.line(format!("{items_ptr} = bitcast i8* {raw} to i8**"));
+                    for (index, item) in items.iter().enumerate() {
+                        let (rendered, rendered_ty) = self.emit_value(item)?;
+                        let holder = self.scratch(&rendered_ty);
+                        self.line(format!(
+                            "store {rendered_ty} {rendered}, {rendered_ty}* {holder}"
+                        ));
+                        let end = self.temp();
+                        self.line(format!(
+                            "{end} = getelementptr {rendered_ty}, {rendered_ty}* null, i32 1"
+                        ));
+                        let size = self.temp();
+                        self.line(format!("{size} = ptrtoint {rendered_ty}* {end} to i64"));
+                        let source = self.temp();
+                        self.line(format!(
+                            "{source} = bitcast {rendered_ty}* {holder} to i8*"
+                        ));
+                        let boxed = self.temp();
+                        self.line(format!(
+                            "{boxed} = call i8* @hi_record_box(i64 {size}, i8* {source})"
+                        ));
+                        let slot = self.temp();
+                        self.line(format!(
+                            "{slot} = getelementptr i8*, i8** {items_ptr}, i64 {index}"
+                        ));
+                        self.line(format!("store i8* {boxed}, i8** {slot}"));
+                    }
+                    return Ok((
+                        self.build_sequence(
+                            "%hi_rlist",
+                            &[("i64", &count), ("i8**", &items_ptr)],
+                        ),
+                        "%hi_rlist".to_string(),
+                    ));
                 }
                 // Number / Boolean 元素的列表 → %hi_vlist（带标签的值槽列表），
                 // 与 C 侧 hi_vlist 同一条：hi_ilist 只能装 i64，硬塞会改变语义。
@@ -7292,10 +7446,16 @@ impl<'a> Generator<'a> {
                 Ok((self.slot_name(*slot), ty))
             }
             Place::Index(base, index) => {
+                // 记录列表的元素类型只能从声明处拿到（`%hi_rlist` 的布局里没有它），
+                // 所以在递归取基座地址**之前**先查，免得下面再走一遍同样的查表。
+                let record = self.rlist_element_llvm(base);
                 let (base_pointer, base_ty) = self.emit_place_address(base)?;
+                // `%hi_rlist.items` 是 `i8**`：元素是**指向堆上记录副本的指针**，
+                // 所以这里的「元素宽度」是 `i8*`，解引用前还要按记录类型 bitcast。
                 let element_ty = match base_ty.as_str() {
                     "%hi_ilist" => "i64",
                     "%hi_slist" => "i8*",
+                    "%hi_rlist" => "i8*",
                     other => {
                         return Err(format!(
                             "ir_to_llvm 的下标只支持列表（基座的类型是 {other}）"
@@ -7317,6 +7477,18 @@ impl<'a> Generator<'a> {
                 self.line(format!(
                     "{element_pointer} = getelementptr {element_ty}, {element_ty}* {items}, i64 {index_code}"
                 ));
+                if base_ty == "%hi_rlist" {
+                    // 元素是 `i8*`（堆上记录副本），先取出指针再 bitcast 成记录地址。
+                    let record = record.ok_or_else(|| {
+                        "ir_to_llvm 无法确定这个记录列表的元素类型（只登记在声明处）"
+                            .to_string()
+                    })?;
+                    let raw = self.temp();
+                    self.line(format!("{raw} = load i8*, i8** {element_pointer}"));
+                    let casted = self.temp();
+                    self.line(format!("{casted} = bitcast i8* {raw} to {record}*"));
+                    return Ok((casted, record));
+                }
                 Ok((element_pointer, element_ty.to_string()))
             }
             Place::Field(base, name) => {
