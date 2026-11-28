@@ -151,8 +151,11 @@ fn run_c(name: &str, src: &str) -> Result<String, String> {
     let c_path = dir.join(format!("{name}.c"));
     let exe_path = dir.join(format!("{name}-c{}", std::env::consts::EXE_SUFFIX));
     fs::write(&c_path, &code).map_err(|e| e.to_string())?;
-    // 用到原生模块（Json 值）时要链接内嵌的 henosis-rt
-    let native = if code.contains("hi_json_") || code.contains("rt_") {
+    // 用到原生模块（Json 值）时要链接内嵌的 henosis-rt；
+    // 判据来自 `henosis::rt`，与 `henosis build` 同一份。
+    let uses_native =
+        henosis::rt::needs_native_module(&code) || henosis::rt::needs_native_lib(&code);
+    let native = if uses_native {
         match henosis::rt::link_support(&compiler_name()) {
             Ok(lib) => Some(lib),
             Err(message) => return Err(format!("跳过（原生运行库不可用）: {message}")),
@@ -198,8 +201,8 @@ fn run_llvm(name: &str, src: &str) -> Result<String, String> {
             String::from_utf8_lossy(&object.stderr)
         ));
     }
-    let uses_native_module = ir.contains("@hi_json_") || ir.contains("@hi_print_json_value");
-    let native = if ir.contains("@rt_time_") || uses_native_module {
+    let uses_native_module = henosis::rt::needs_native_module(&ir);
+    let native = if henosis::rt::needs_native_lib(&ir) || uses_native_module {
         match henosis::rt::link_support(&compiler_name()) {
             Ok(lib) => Some(lib),
             Err(message) => return Err(format!("跳过（原生运行库不可用）: {message}")),

@@ -4,6 +4,11 @@
 //! - Json.parse 带目标记录：成功、类型不符（e.path 指向出错字段）、缺字段、解析错误（e.position）
 //! - Ok(记录) 构造 + switch 绑定
 //! - 既有 Result 用法（Integer.parse / Math.factorial / Regex.compile / Json 树）输出未变
+//!
+//! 这九条原先全部 `#[ignore]`，理由是 `ir_to_llvm` 的缺口（Value::Match、JsonError
+//! 字段、带目标记录的 Json.parse、Ok(记录) 装箱）。`ffb35ce` 补齐后端后只剩一条
+//! `undefined reference to hi_result_record_box`——根因是测试自建的 clang 命令另写
+//! 了一份 native 模块判定，漏了这个符号。判定已抽到 `henosis::rt`，九条随之转正。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -56,7 +61,8 @@ fn run_c(src: &str, tag: &str) -> Option<String> {
     let c_path = dir.join("main.c");
     let exe_path = dir.join(format!("main{}", std::env::consts::EXE_SUFFIX));
     fs::write(&c_path, &code).unwrap();
-    let native = if code.contains("rt_json_") || code.contains("rt_regex_") {
+    // 原生运行时判据只有 `henosis::rt` 那一份（与 `henosis build` 同口径）。
+    let native = if henosis::rt::needs_native_lib(&code) {
         match henosis::rt::link_support(&compiler_name()) {
             Ok(lib) => Some(lib),
             Err(message) => {
@@ -108,7 +114,8 @@ fn run_llvm(src: &str, tag: &str) -> Option<String> {
         "clang 编译 IR 失败（{tag}）：{}",
         String::from_utf8_lossy(&object.stderr)
     );
-    let uses_native_module = ir.contains("@hi_json_") || ir.contains("@hi_regex_");
+    // 与 `henosis build` 同一条判据：`cbackend_native.c` 该不该参与链接由它决定。
+    let uses_native_module = henosis::rt::needs_native_module(&ir);
     let native = if uses_native_module {
         match henosis::rt::link_support(&compiler_name()) {
             Ok(lib) => Some(lib),
@@ -261,13 +268,11 @@ switch Json.parse(r#"{"a": 1}"#) {
 "##;
 
 #[test]
-#[ignore = "ir_to_llvm 缺 Value::Match / JsonError 字段 / 带目标记录的 Json.parse；另 Decimal 未映射（lower::ty_of_annotation）"]
 fn typed_parse_success_matches_three_way() {
     assert_three_way(TYPED_OK, "ada 3 2.5\nactive\n", "typed-ok");
 }
 
 #[test]
-#[ignore = "ir_to_llvm 缺 Value::Match / JsonError 字段 / 带目标记录的 Json.parse（C 腿已通）"]
 fn typed_parse_type_mismatch_points_at_field() {
     assert_three_way(
         TYPED_MISMATCH,
@@ -277,7 +282,6 @@ fn typed_parse_type_mismatch_points_at_field() {
 }
 
 #[test]
-#[ignore = "ir_to_llvm 缺 Value::Match / JsonError 字段 / 带目标记录的 Json.parse（C 腿已通）"]
 fn typed_parse_missing_field_points_at_field() {
     assert_three_way(
         TYPED_MISSING,
@@ -287,7 +291,6 @@ fn typed_parse_missing_field_points_at_field() {
 }
 
 #[test]
-#[ignore = "ir_to_llvm 缺 Value::Match / 带目标记录的 Json.parse；另原始字符串尾部空格被 lower::unquote 的 trim() 吃掉（位置 7→6）"]
 fn typed_parse_syntax_error_keeps_position() {
     assert_three_way(
         TYPED_PARSE_ERROR,
@@ -297,7 +300,6 @@ fn typed_parse_syntax_error_keeps_position() {
 }
 
 #[test]
-#[ignore = "ir_to_llvm 缺 Value::Match / Ok(记录) 装箱 / 带目标记录的 Json.parse；另 Decimal 未映射（lower）"]
 fn ok_record_payload_round_trips() {
     assert_three_way(TYPED_CONSTRUCTOR, "A-9 = 7.5\n", "typed-constructor");
 }
@@ -334,7 +336,6 @@ print(describe(r#"oops"#))
 "##;
 
 #[test]
-#[ignore = "ir_to_llvm 缺 Value::Match / JsonError 字段 / 带目标记录的 Json.parse；另 Decimal 未映射（lower）"]
 fn scoped_and_looped_parse_matches_three_way() {
     assert_three_way(
         SCOPED_OK,
@@ -344,7 +345,6 @@ fn scoped_and_looped_parse_matches_three_way() {
 }
 
 #[test]
-#[ignore = "ir_to_llvm 缺 Value::Match（C 腿已在 f36a34d 转绿）"]
 fn existing_result_usage_unchanged() {
     assert_three_way(
         EXISTING_RESULTS,
@@ -438,7 +438,6 @@ switch loaded {
 "##;
 
 #[test]
-#[ignore = "ir_to_llvm 缺 JsonError 字段 / 带目标记录的 Json.parse（C 腿已在 f36a34d 转绿）"]
 fn reversed_error_binding_order_three_way() {
     assert_three_way(
         REVERSED_ERROR_BINDINGS,
@@ -448,7 +447,6 @@ fn reversed_error_binding_order_three_way() {
 }
 
 #[test]
-#[ignore = "ir_to_llvm 缺 JsonError 字段 / 带目标记录的 Json.parse（C 腿已在 f36a34d 转绿）"]
 fn mixed_json_and_string_error_bindings_three_way() {
     assert_three_way(
         MIXED_ERROR_BINDINGS,
