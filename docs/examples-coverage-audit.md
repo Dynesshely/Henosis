@@ -26,8 +26,8 @@
 | 文件 | 现象 | 类别 |
 |---|---|---|
 | `bench/light/01-fib.henosis` | `if n < 2 then n else …` 作尾表达式时 else 丢掉，印 `0` 而非 `17711` | ✅ **已修**（`1a630d7`） |
-| `scenarios/algorithms/01-unite.henosis` | 能构建、退出码 0，但什么都不印 | **静默错值**（「赋值当值」在 MIR 无表示） |
-| `scenarios/algorithms/02-primes.henosis` | C 产物编译失败（`Value::Sequence` prelude 的类型推断只认 Literal/List/Map） | 编译失败 |
+| `scenarios/algorithms/01-unite.henosis` | 能构建、退出码 0，但什么都不印 | ✅ **已修**（`a1895ab`+`402d748`，`Value::Assign`） |
+| `scenarios/algorithms/02-primes.henosis` | C 产物编译失败（`Value::Sequence` prelude 的类型推断只认 Literal/List/Map） | ✅ **已修**（`c4bb932`） |
 | `basic/04-strings.henosis` | `ir_to_c 尚未支持 const char* 上的方法 count` | 缺能力 |
 | `basic/11-composition-and-extension.henosis` | `下降到 MIR 失败: 未定义的变量 this` | lower 缺口 |
 | `basic/13-numerics-and-decorators.henosis` | `无法解析的字面量 0xFFFF_FFFF` | lower 缺口 |
@@ -73,6 +73,22 @@
 **所以 `three-way.ps1` 用 CLI 当参照时，深递归的 bench 类程序会被栈限制挡住。**
 这不影响 `runnable`（都是浅递归），但意味着「bench 类语料无法用 CLI 做基准」。
 
+## 修复进度（2026-11-28）
+
+| 缺陷 | 状态 |
+|---|---|
+| `01-fib` if-else 尾表达式 | ✅ `1a630d7`（`lower_if` 按 `branches` 口径取分支） |
+| `01-unite` 赋值当值 | ✅ `a1895ab`+`402d748`（新增 `Value::Assign`，`target` 复用 `Place`） |
+| `02-primes` Sequence 类型推断 | ✅ `c4bb932`（读槽初值按被读槽类型） |
+| `04-strings` / `19-net` | ⬜ 缺能力（明确报错，不危险） |
+| `11-composition` / `13-numerics` | ⬜ lower 缺口（明确报错） |
+
+**`Value::Assign` 的设计要点**（`algofix` 的取舍）：
+
+- **没有折成「赋值语句 + 读回」**，因为赋值能出现在任意值位置（分支尾、实参、链式 `p = q = 3`）；
+  折语句会丢「表达式位置」、改求值顺序、嵌套赋值无法表达；读回还会让下标/字段二次求值。
+- 复合赋值在值位置仍**明确报错**（值语义是「算完的新值」，两后端只实现语句形态）——报错而非静默降级。
+
 ## 对 L1 的影响
 
 **不影响。** L1 的判据是 `runnable` 38 个 + `native_parity` 22 个 + `ir_path_parity` 60 个程序，
@@ -84,8 +100,8 @@
 
 | 优先级 | 项 | 理由 |
 |---|---|---|
-| 1 | `01-unite` 的「赋值当值」 | **静默错值**，且要动 `Value` 加变体（影响面大，早做早发现冲突） |
-| 2 | `02-primes` 的 `Value::Sequence` 类型推断 | 3 行修法，且是「类型推断只认字面量」的又一实例 |
+| ~~1~~ | ~~`01-unite` 的「赋值当值」~~ | ✅ 已修 |
+| ~~2~~ | ~~`02-primes` 的 `Value::Sequence` 类型推断~~ | ✅ 已修 |
 | 3 | `04-strings` / `19-net` 的缺能力 | 明确报错，不危险 |
 | 4 | `11-composition` / `13-numerics` 的 lower 缺口 | 明确报错 |
 | 5 | 解释器 CLI 栈 1 MiB | 影响 bench 类验证，但不影响语言正确性 |
