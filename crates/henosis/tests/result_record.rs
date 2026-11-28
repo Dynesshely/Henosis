@@ -261,13 +261,13 @@ switch Json.parse(r#"{"a": 1}"#) {
 "##;
 
 #[test]
-#[ignore = "ir_to_c 尚未支持值位置的 Match（Ok/Err 解构 + 插值里的字段）"]
+#[ignore = "ir_to_llvm 缺 Value::Match / JsonError 字段 / 带目标记录的 Json.parse；另 Decimal 未映射（lower::ty_of_annotation）"]
 fn typed_parse_success_matches_three_way() {
     assert_three_way(TYPED_OK, "ada 3 2.5\nactive\n", "typed-ok");
 }
 
 #[test]
-#[ignore = "ir_to_c 尚未支持值位置的 Match（Ok/Err 解构 + 插值里的字段与方法调用）"]
+#[ignore = "ir_to_llvm 缺 Value::Match / JsonError 字段 / 带目标记录的 Json.parse（C 腿已通）"]
 fn typed_parse_type_mismatch_points_at_field() {
     assert_three_way(
         TYPED_MISMATCH,
@@ -277,7 +277,7 @@ fn typed_parse_type_mismatch_points_at_field() {
 }
 
 #[test]
-#[ignore = "ir_to_c 尚未支持值位置的 Match（Ok/Err 解构 + 插值里的字段与 message()）"]
+#[ignore = "ir_to_llvm 缺 Value::Match / JsonError 字段 / 带目标记录的 Json.parse（C 腿已通）"]
 fn typed_parse_missing_field_points_at_field() {
     assert_three_way(
         TYPED_MISSING,
@@ -287,7 +287,7 @@ fn typed_parse_missing_field_points_at_field() {
 }
 
 #[test]
-#[ignore = "ir_to_c 尚未支持值位置的 Match（Ok/Err 解构 + 插值里的字段与 message()）"]
+#[ignore = "ir_to_llvm 缺 Value::Match / 带目标记录的 Json.parse；另原始字符串尾部空格被 lower::unquote 的 trim() 吃掉（位置 7→6）"]
 fn typed_parse_syntax_error_keeps_position() {
     assert_three_way(
         TYPED_PARSE_ERROR,
@@ -297,7 +297,7 @@ fn typed_parse_syntax_error_keeps_position() {
 }
 
 #[test]
-#[ignore = "ir_to_c 尚未支持值位置的 Match（Ok/Err 解构 + 插值里的字段）"]
+#[ignore = "ir_to_llvm 缺 Value::Match / Ok(记录) 装箱 / 带目标记录的 Json.parse；另 Decimal 未映射（lower）"]
 fn ok_record_payload_round_trips() {
     assert_three_way(TYPED_CONSTRUCTOR, "A-9 = 7.5\n", "typed-constructor");
 }
@@ -334,7 +334,7 @@ print(describe(r#"oops"#))
 "##;
 
 #[test]
-#[ignore = "ir_to_c 尚未支持值位置的 Match（Ok/Err 解构 + 插值里的字段与方法调用）"]
+#[ignore = "ir_to_llvm 缺 Value::Match / JsonError 字段 / 带目标记录的 Json.parse；另 Decimal 未映射（lower）"]
 fn scoped_and_looped_parse_matches_three_way() {
     assert_three_way(
         SCOPED_OK,
@@ -344,7 +344,7 @@ fn scoped_and_looped_parse_matches_three_way() {
 }
 
 #[test]
-#[ignore = "ir_to_c 尚未支持值位置的 Match（Ok/Err 解构）"]
+#[ignore = "ir_to_llvm 缺 Value::Match（C 腿已在 f36a34d 转绿）"]
 fn existing_result_usage_unchanged() {
     assert_three_way(
         EXISTING_RESULTS,
@@ -438,7 +438,7 @@ switch loaded {
 "##;
 
 #[test]
-#[ignore = "ir_to_c 插值里尚未支持该表达式（字段 + 方法调用）"]
+#[ignore = "ir_to_llvm 缺 JsonError 字段 / 带目标记录的 Json.parse（C 腿已在 f36a34d 转绿）"]
 fn reversed_error_binding_order_three_way() {
     assert_three_way(
         REVERSED_ERROR_BINDINGS,
@@ -448,7 +448,7 @@ fn reversed_error_binding_order_three_way() {
 }
 
 #[test]
-#[ignore = "ir_to_c 插值里尚未支持该表达式（字段 + 方法调用）"]
+#[ignore = "ir_to_llvm 缺 JsonError 字段 / 带目标记录的 Json.parse（C 腿已在 f36a34d 转绿）"]
 fn mixed_json_and_string_error_bindings_three_way() {
     assert_three_way(
         MIXED_ERROR_BINDINGS,
