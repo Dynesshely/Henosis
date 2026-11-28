@@ -372,10 +372,12 @@ const KNOWN_RUNTIME_GAPS: &[&str] = &[
     // 把同一个函数改写成「先 `let r = …`、再赋值、最后 `r`」两路都正确（2026-11-28 实测）。
     // 要修得给 `Value` 加赋值变体（连带两个后端），是另一笔账。
     "scenarios/algorithms/01-unite.henosis",
-    // `primes[count then count += 1] = i`：then 的结果槽在 MIR 里 `ty: Unknown`，
-    // C 生成侧把它落成 `hi_result`、使用侧又按 `hi_int` 取，clang 报 incompatible type。
-    // LLVM 路线同样在 clang 这一步失败（它先发 C 再编）。内联用例「索引里带 then 的副作用」
-    // 覆盖了最小形状。
+    // `primes[count then count += 1] = i`：then 的临时槽在 MIR 里 `ty: Unknown`
+    // （`lower_then` 没登记槽类型），C 生成侧 `Value::Sequence` 那条 prelude Decl 的
+    // 类型推断兜底成 `hi_result`，使用侧又按 `hi_int` 取，clang 报 incompatible type。
+    // **只有 C 路线坏**：同一程序走 `--emit-llvm` 能构建，输出与解释器逐字节一致
+    // （2026-11-28 实测），所以这是 C 生成侧的槽类型兜底，不是共享语义缺口。
+    // 内联用例「索引里带 then 的副作用」覆盖了最小形状。
     "scenarios/algorithms/02-primes.henosis",
 ];
 
