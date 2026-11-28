@@ -1391,35 +1391,54 @@ impl<'a> Lowerer<'a> {
         };
         // return 是一个 Unary，text 为 "return"（与 eval.rs 同口径）。
         if expr.kind == NodeKind::Unary && expr.text.as_deref() == Some("return") {
-            let value = match expr.children.first() {
-                Some(inner) => Some(self.lower_value(inner)?),
-                None => None,
-            };
-            return Ok(Stmt::Return {
-                value,
-                origin: self.origin_of(node),
-            });
+            return self.lower_return(node, expr);
         }
         // 赋值与复合赋值都落成 Binary，text 是操作符（"=" / "+=" …）。
-        if expr.kind == NodeKind::Binary {
-            if let Some(op) = expr.text.as_deref().and_then(Self::assign_op_of) {
-                let target = expr
-                    .children
-                    .first()
-                    .ok_or_else(|| self.err(expr, "赋值缺少目标"))?;
-                let value = expr
-                    .children
-                    .get(1)
-                    .ok_or_else(|| self.err(expr, "赋值缺少右值"))?;
-                return Ok(Stmt::Assign {
-                    target: self.lower_place(target)?,
-                    op,
-                    value: self.lower_value(value)?,
-                    origin: self.origin_of(node),
-                });
-            }
+        if expr.kind == NodeKind::Binary
+            && expr.text.as_deref().and_then(Self::assign_op_of).is_some()
+        {
+            return self.lower_assign(node, expr);
         }
         Ok(Stmt::Expr(self.lower_value(expr)?))
+    }
+
+    /// return <值>：值可以缺省（裸 return）。
+    ///
+    /// stmt 是**语句**节点，报错位置取它——指到整句而不是那个 return 符号。
+    /// 抽出来是因为语句 if 的分支体也可能就是 return（if c then return 1 else 2）：
+    /// 它不能走 lower_value（表达式层没有语句的位置），于是两条路径共用这一处下降。
+    fn lower_return(&mut self, stmt: &Node, expr: &Node) -> R<Stmt> {
+        let value = match expr.children.first() {
+            Some(inner) => Some(self.lower_value(inner)?),
+            None => None,
+        };
+        Ok(Stmt::Return {
+            value,
+            origin: self.origin_of(stmt),
+        })
+    }
+
+    /// 赋值 / 复合赋值（x = 1 / x += 1）。与 lower_return 同一个理由抽出来。
+    fn lower_assign(&mut self, stmt: &Node, expr: &Node) -> R<Stmt> {
+        let op = expr
+            .text
+            .as_deref()
+            .and_then(Self::assign_op_of)
+            .ok_or_else(|| self.err(expr, "无法识别的赋值操作符"))?;
+        let target = expr
+            .children
+            .first()
+            .ok_or_else(|| self.err(expr, "赋值缺少目标"))?;
+        let value = expr
+            .children
+            .get(1)
+            .ok_or_else(|| self.err(expr, "赋值缺少右值"))?;
+        Ok(Stmt::Assign {
+            target: self.lower_place(target)?,
+            op,
+            value: self.lower_value(value)?,
+            origin: self.origin_of(stmt),
+        })
     }
 
     fn assign_op_of(text: &str) -> Option<Option<BinOp>> {
@@ -1439,31 +1458,21 @@ impl<'a> Lowerer<'a> {
             .children
             .first()
             .ok_or_else(|| self.err(node, "if 缺少条件"))?;
-        // 条件与两个分支的排布：cond, Block, [Block]（eval.rs 同口径）。
-        let blocks: Vec<&Node> = node
-            .children
-            .iter()
-            .filter(|child| child.kind == NodeKind::Block)
-            .collect();
-        // 后置 `when`（`print(x) when cond`）的 then 侧**不是 Block**，而是一条语句：
-        // AST 是 `If(条件, ExprStmt)`。所以没有 Block 时把条件之后的第一个子节点当分支体。
-        let then_block = match blocks.first() {
-            Some(block) => self.lower_block(block)?,
-            None => {
-                let branch = node
-                    .children
-                    .iter()
-                    .skip(1)
-                    .next()
-                    .ok_or_else(|| self.err(node, "if 缺少 then 分支"))?;
-                Block {
-                    stmts: vec![self.lower_stmt(branch)?],
-                    tail: None,
-                }
-            }
+        // 分支体的排布：条件之后的**每一个**子节点按顺序是 then / else（与 eval.rs 的
+        // `branches` 同一口径）。以前这里只挑 **Block** 子节点，于是表达式形态的 if
+        // （`if c then a else b`：两个分支都是值表达式，没有 Block）被降成了错的东西：
+        //   - else 分支**整段丢掉**（`blocks.get(1)` 取不到）；
+        //   - then 分支的值被降成一句 `Stmt::Expr`，块的 `tail` 是空的。
+        // 函数尾位置时 MIR 里于是既没有 `else_block`、也没有块尾值，两个后端只能按
+        // 「没有值」补一句 `return 0`——合法、可编译、不报错，静默错值。
+        // `examples/bench/light/01-fib.henosis` 的 `fib` 就死在这里（2026-11-28）。
+        let branches: Vec<&Node> = node.children.iter().skip(1).collect();
+        let then_block = match branches.first() {
+            Some(branch) => self.lower_branch(branch)?,
+            None => return Err(self.err(node, "if 缺少 then 分支")),
         };
-        let else_block = match blocks.get(1) {
-            Some(block) => Some(self.lower_block(block)?),
+        let else_block = match branches.get(1) {
+            Some(branch) => Some(self.lower_branch(branch)?),
             None => None,
         };
         Ok(Stmt::If {
@@ -1472,6 +1481,63 @@ impl<'a> Lowerer<'a> {
             else_block,
             origin: self.origin_of(node),
         })
+    }
+
+    /// 一个分支体落成 `Block`。
+    ///
+    /// 三种形态，缺一不可：
+    ///
+    /// - `{ … }`：保持块形态（多条语句、自己的尾值都留着）；
+    /// - 语句形态（`v = 1` 赋值、`return x`、`break` / `continue`、后置
+    ///   `when` 的 `ExprStmt`）：落成「语句 + 无尾值」；
+    /// - 其余表达式：落成**块尾值**。`if c then a else b` 的两个分支就是这一类——
+    ///   它必须是尾值，否则 `Stmt::If` 没有任何值可返回（见上一条注释的静默错值）。
+    fn lower_branch(&mut self, node: &Node) -> R<Block> {
+        if node.kind == NodeKind::Block {
+            return self.lower_block(node);
+        }
+        if let Some(stmt) = self.lower_statement_branch(node)? {
+            return Ok(Block {
+                stmts: vec![stmt],
+                tail: None,
+            });
+        }
+        Ok(Block {
+            stmts: Vec::new(),
+            tail: Some(self.lower_value(node)?),
+        })
+    }
+
+    /// 分支体是「一条语句」时把它落成 Stmt；是「一个值」时返回 None。
+    ///
+    /// 三种语句形态必须在这里认出来，**不能**交给 lower_value（那里没有语句的位置）：
+    ///
+    /// - break / continue 与后置 when 的 then 侧是 ExprStmt；
+    /// - return 是 Unary；
+    /// - 赋值 / 复合赋值是 Binary（if parent[x] == x then x else parent[x] = find(…)
+    ///   的 else 分支就是这种，examples/scenarios/algorithms/01-unite.henosis）。
+    ///
+    /// **已知语义缺口（不在这条缺陷的账上）**：解释器把赋值当值（eval.rs 的
+    /// assignment_as_tail_expression_returns_value），而 MIR 的 Value 没有赋值变体，
+    /// 所以赋值落在块里只能当语句——它的值在这里是丢的。要修得给 Value 加变体
+    /// （连带两个后端），属于「表达式层赋值」的另一笔账。
+    fn lower_statement_branch(&mut self, node: &Node) -> R<Option<Stmt>> {
+        match node.kind {
+            NodeKind::ExprStmt => Ok(Some(self.lower_stmt(node)?)),
+            NodeKind::Unary if node.text.as_deref() == Some("return") => {
+                Ok(Some(self.lower_return(node, node)?))
+            }
+            NodeKind::Binary
+                if node.text.as_deref().and_then(Self::assign_op_of).is_some() =>
+            {
+                Ok(Some(self.lower_assign(node, node)?))
+            }
+            // 分支体是嵌套语句（if / while / for / switch）时按语句落，保持既有行为。
+            NodeKind::If | NodeKind::While | NodeKind::For | NodeKind::Switch => {
+                Ok(Some(self.lower_stmt(node)?))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn lower_while(&mut self, node: &Node) -> R<Stmt> {
@@ -4039,6 +4105,61 @@ mod tests {
     fn if_expr_without_else_is_an_error() {
         let error = lower_source("fn f() { let v = if true then 1 }").unwrap_err();
         assert!(error.message.contains("else") || error.message.contains("语法"), "{error}");
+    }
+
+    /// 表达式 if（`if c then a else b`）写在**函数尾位置**：MIR 里必须既有 else 分支、
+    /// 也有块尾值。
+    ///
+    /// 回归背景（2026-11-28，`examples/bench/light/01-fib.henosis`）：`lower_if` 原先只挑
+    /// Block 子节点当分支，表达式 if 的两个分支于是被降成语句——else **整段丢掉**、then 的
+    /// 值降成一句 `Stmt::Expr`，函数体尾值为空。两个后端都忠实照 MIR 办事，各补一句默认
+    /// `return 0`：合法、可编译、不报错，静默错值（解释器 55，C 0，LLVM 0）。
+    #[test]
+    fn expression_if_at_function_tail_keeps_both_branches() {
+        let mir = lower("fn f(n: Integer) -> Integer {\n    if n < 2 then n else n * 2\n}");
+        let body = &only_fn(&mir).body;
+        assert!(body.tail.is_none(), "语句 if 不填函数体的尾值");
+        let Stmt::If { then_block, else_block, .. } = &body.stmts[0] else {
+            panic!("期望 Stmt::If，得到 {:?}", body.stmts[0]);
+        };
+        assert!(
+            then_block.stmts.is_empty(),
+            "then 分支是值，不该落成语句：{:?}",
+            then_block
+        );
+        assert!(
+            matches!(then_block.tail, Some(Value::Load(_))),
+            "then 分支的值必须留在块尾：{:?}",
+            then_block
+        );
+        let else_block = else_block.as_ref().expect("表达式 if 的 else 分支被整段丢掉了");
+        assert!(
+            matches!(else_block.tail, Some(Value::Binary { .. })),
+            "else 分支的值必须留在块尾：{:?}",
+            else_block
+        );
+    }
+
+    /// 分支是**语句**（赋值）时仍按语句落——这条钉住 `lower_branch` 的另一半判定，
+    /// 别为了修尾值把 `v = 1` 送进 `lower_value`。
+    #[test]
+    fn expression_if_with_assignment_branches_keeps_else_as_statement() {
+        let mir = lower(
+            "fn f(c: Boolean) {\n    var v = 0\n    if c then v = 1 else v = 2\n    v\n}",
+        );
+        let body = &only_fn(&mir).body;
+        let Stmt::If { then_block, else_block, .. } = &body.stmts[1] else {
+            panic!("期望 Stmt::If，得到 {:?}", body.stmts[1]);
+        };
+        for (label, block) in [("then", then_block), ("else", else_block.as_ref().expect("else 丢了"))] {
+            assert!(block.tail.is_none(), "{label} 分支是赋值，不该有块尾值");
+            assert_eq!(block.stmts.len(), 1, "{label} 分支应当落成一条语句");
+            assert!(
+                matches!(block.stmts[0], Stmt::Assign { .. }),
+                "{label} 分支期望 Assign，得到 {:?}",
+                block.stmts[0]
+            );
+        }
     }
 
     #[test]

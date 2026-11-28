@@ -218,6 +218,63 @@ fn expression_if_and_continue_run_three_way() {
     run_three_way("ifexpr", IF_EXPR);
 }
 
+/// 表达式 if 作**函数尾表达式**：`if n < 2 then n else fib(n - 1) + fib(n - 2)`。
+///
+/// 回归背景（2026-11-28，`examples/bench/light/01-fib.henosis` 的最小形状）：
+/// 下降阶段的分支只认 Block，表达式 if 的两个分支于是被降成语句——else 整段丢掉、
+/// then 的值降成一句 Expr，函数体尾值为空。两个后端各自补上默认 `return 0`：
+/// **不报错、能编译、解释器 55 / C 0 / LLVM 0**。
+///
+/// 它能活到今天，是因为旧的三路判据只比「两条 C 路径产物相同」——两边都错所以一直绿。
+/// 这条测试的基准是解释器，才真正证明了「对」，而不只是「一致」。
+const TAIL_IF_EXPRESSION: &str = r#"fn fib(n: Integer) -> Integer {
+    if n < 2 then n else fib(n - 1) + fib(n - 2)
+}
+
+print(fib(10))
+"#;
+
+#[test]
+fn tail_if_expression_runs_three_way() {
+    let expected = henosis::eval::run(TAIL_IF_EXPRESSION).expect("解释器执行失败");
+    assert_eq!(expected, "55\n", "fib(10) 的语义基准变了：{expected:?}");
+    run_three_way("tail-if-expression", TAIL_IF_EXPRESSION);
+}
+
+/// 表达式 if 作 `let` 初值：同一个缺陷的对照形态——它一直是对的，
+/// 因为这里走的是 `Value::If` 而不是语句 `Stmt::If`。三条一起钉，防止「修一条坏两条」。
+const LET_IF_EXPRESSION: &str = r#"fn pick(n: Integer) -> Text {
+    let label = if n mod 2 == 0 then "even" else "odd"
+    label
+}
+
+print(pick(4))
+print(pick(5))
+"#;
+
+#[test]
+fn let_initializer_if_expression_runs_three_way() {
+    let expected = henosis::eval::run(LET_IF_EXPRESSION).expect("解释器执行失败");
+    assert_eq!(expected, "even\nodd\n", "let 初值形态的语义基准变了：{expected:?}");
+    run_three_way("let-if-expression", LET_IF_EXPRESSION);
+}
+
+/// 表达式 if 作 `return` 的参数（`return if … then … else …`）。
+const RETURN_IF_EXPRESSION: &str = r#"fn sign(n: Integer) -> Integer {
+    return if n < 0 then -1 else 1
+}
+
+print(sign(-7))
+print(sign(9))
+"#;
+
+#[test]
+fn return_argument_if_expression_runs_three_way() {
+    let expected = henosis::eval::run(RETURN_IF_EXPRESSION).expect("解释器执行失败");
+    assert_eq!(expected, "-1\n1\n", "return 参数形态的语义基准变了：{expected:?}");
+    run_three_way("return-if-expression", RETURN_IF_EXPRESSION);
+}
+
 /// 前向调用：调用写在被调用函数**之前**。
 ///
 /// 缺陷原貌（C 后端）：函数定义按源码顺序生成，而原型是紧贴各自定义发的，
