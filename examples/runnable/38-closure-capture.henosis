@@ -1,0 +1,55 @@
+// intent: 捕获闭包——环境在**构造点**按值复制（0035 D1 / D4）
+// shows: 定义点冻结 / 循环里每个闭包各拿当轮快照 / 嵌套捕获传递 / 捕获形参
+//
+// 这一类构造是 runnable 集长期的盲区：09/21/33 的 lambda 全都不捕获环境，
+// 于是「带捕获的闭包在默认 C 路径上 100% 编不过」一直没被 37/37 暴露出来。
+fn make(n: Integer) -> Integer {
+    let add = (x) => x + n
+    add(10)
+}
+print(make(5))
+
+// 捕获发生在**定义时**：frozen 冻结 x = 1，此后改 x 对它无效。
+var x      = 1
+let frozen = () => x
+x = 2
+print(frozen())
+print(x)
+
+// 循环里创建闭包：每个闭包拿**当轮**的值，不是终值。
+// 把环境实现成「指向外层槽的指针」时这两行会都印 2，而上面所有用例照常通过。
+var f0 = () => -1
+var f2 = () => -1
+for i in 0..3 {
+    if i == 0 {
+        f0 = () => i
+    }
+    if i == 2 {
+        f2 = () => i
+    }
+}
+print(f0())
+print(f2())
+
+// 每轮就地构造 + 调用
+for i in 0..3 {
+    let g = () => i
+    print(g())
+}
+
+// 嵌套：内层捕获的是外层快照里的 base（D5 的传递捕获）
+var base      = 10
+let outer     = (a: Integer) -> Integer {
+    let inner = (b: Integer) -> Integer { base + a + b }
+    inner(3)
+}
+base = 20
+print(outer(1))
+// 顶层捕获闭包被普通函数按名调用：C 里闭包值是**变量**（`hi_closure`），
+// 被函数引用时必须提升成 static——与 33 的无捕获版本同一条可见性约束。
+var n   = 2
+let top = (x) => x + n
+fn applyTop() -> Integer {
+    top(1)
+}
+print(applyTop())

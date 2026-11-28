@@ -58,6 +58,9 @@ const COVERED: &[&str] = &[
     "35-map-in-function.henosis",
     // 用户 `main` 当入口（体被内联，不单独发射）：与 C 侧 `36` 同一条缺陷。
     "36-main-function.henosis",
+    // 捕获闭包（0035 §3.5）：环境在**构造点**按值复制，循环里每个闭包各拿当轮值。
+    // 与 C 侧 `38` 同一份程序：`ir_to_llvm` 先实现、`ir_to_c` 照它的形状翻译。
+    "38-closure-capture.henosis",
     // break / continue / 分区循环的入口级对拍（`main()` 里的真实跳转）。
     "37-loop-control.henosis",
     // Result 族（0034 §1）：Ok/Err 构造、带载荷的 switch、? 传播，

@@ -402,3 +402,94 @@ fn closure_bound_in_nested_block_is_not_emitted_as_a_variable() {
         "闭包调用应当直接落成 hi_lam_N(...)，实际产物：\n{generated}"
     );
 }
+/// 旧直译（\`cbackend\`）**编不过**、但新路径已经支持的用例。
+///
+/// \`COVERED\` 的判据是「两条路径的 C 产物逐字节相同」，所以它只能收旧路径也编得过的
+/// 程序。捕获闭包恰好是旧路径**明确拒绝**的构造
+/// （\`C 后端暂不支持捕获环境的 lambda（引用了 x；…）\`），因此单列一份：
+///
+/// | 列表 | 判据 |
+/// |---|---|
+/// | \`COVERED\` | 旧路径能编 → 产物逐字节相同 |
+/// | \`COVERED_MIR_ONLY\` | 旧路径必须**明确报错**（缺口有记录）→ 新路径必须生成 |
+///
+/// 运行期一致性不在这里判，由 \`examples/runnable/38-closure-capture.out\` 与
+/// \`scripts/three-way.ps1\`（解释器 / 新 C / 新 LLVM 三路逐字节）守。
+const COVERED_MIR_ONLY: &[&str] = &["38-closure-capture.henosis"];
+
+#[test]
+fn mir_only_programs_are_rejected_by_the_direct_path_but_generate_here() {
+    let mut checked = 0;
+    for name in COVERED_MIR_ONLY {
+        let Some(src) = runnable(name) else {
+            panic!("{name} 不存在");
+        };
+        // 旧路径必须仍然明确报错；哪天它能编了，这个用例就该搬回 COVERED
+        // 去做逐字节比对（而不是留在这里被当成常态）。
+        let old = henosis::cbackend::compile(&src);
+        assert!(
+            old.is_err(),
+            "{name}: 旧直译已经能编过，应当搬进 COVERED 做逐字节比对"
+        );
+        let mir = henosis::lower::lower_source(&src)
+            .unwrap_or_else(|e| panic!("{name}: 下降到 MIR 失败 {e}"));
+        let new = henosis::ir_to_c::compile(&mir)
+            .unwrap_or_else(|e| panic!("{name}: ir_to_c 失败 {e}"));
+        // 形状守卫：闭包值不再是「一个函数名」，而是 { fn, env } 二元值。
+        assert!(
+            new.contains("    void *fn;\n    void *env;\n} hi_closure;"),
+            "{name}: 产物里没有 hi_closure 表示"
+        );
+        assert!(
+            new.contains("malloc(sizeof(hi_env_"),
+            "{name}: 环境没有在构造点堆分配"
+        );
+        checked += 1;
+    }
+    assert!(checked >= 1, "至少要检查一个 MIR-only 程序");
+}
+
+/// 循环里创建闭包：**每个闭包一份当轮快照**（0035 D4）。
+///
+/// 这一条不能只靠「输出对」来守：把环境实现成「指向外层 slot 的指针」时，
+/// 循环里所有闭包都读到终值（\`0 / 2\` 会变成 \`2 / 2\`），而 p1 / p5 / p11 / p15
+/// 这类**非循环**用例全部照常通过——不对称覆盖能让这种实现活很久。
+///
+/// 所以这里直接查产物形状：构造点必须是**逐字段复制值**，不能出现取地址。
+#[test]
+fn closures_created_in_a_loop_snapshot_each_iteration() {
+    let src = "var f0 = () => -1\nvar f2 = () => -1\nfor i in 0..3 {\n    if i == 0 {\n        f0 = () => i\n    }\n    if i == 2 {\n        f2 = () => i\n    }\n}\nprint(f0())\nprint(f2())\n";
+    let mir = henosis::lower::lower_source(src).expect("下降应当成功");
+    let generated = henosis::ir_to_c::compile(&mir).expect("循环里创建闭包必须能生成");
+    assert!(
+        generated.contains("malloc(sizeof(hi_env_"),
+        "环境必须在构造点堆分配：\n{generated}"
+    );
+    // 捕获的循环变量按**值**写进字段——「读外层槽 → 写环境字段」就是 D4 的全部实现。
+    assert!(
+        generated.contains("->f0 = i;"),
+        "捕获的循环变量必须按值复制进环境：\n{generated}"
+    );
+    // 「存地址」会让所有闭包读到终值：这种形状一个都不许出现。
+    assert!(
+        !generated.contains("&i)"),
+        "捕获被实现成了取地址（循环里会读到终值）：\n{generated}"
+    );
+}
+
+/// 闭包写回外层绑定必须**报错**（0035 D3），不能静默写一份局部副本。
+///
+/// 解释器的文案是 \`闭包不能修改外层绑定 n；要共享状态请用 Cell\`。
+/// 生成期这里是**合法**的 C（错误在运行到那条语句时才发生），所以判据是
+/// 「产物里带着这句运行时错误」，而不是「生成失败」。
+#[test]
+fn writing_a_captured_binding_reports_the_interpreter_message() {
+    let src = "var n = 0\nlet inc = () => {\n    n = n + 1\n}\ninc()\nprint(n)\n";
+    let mir = henosis::lower::lower_source(src).expect("下降应当成功");
+    let generated = henosis::ir_to_c::compile(&mir).expect("应当生成产物（错误发生在运行时）");
+    assert!(
+        generated.contains("hi_runtime_error(")
+            && generated.contains("闭包不能修改外层绑定 n；要共享状态请用 Cell"),
+        "写回捕获槽没有落成解释器同一条错误：\n{generated}"
+    );
+}
