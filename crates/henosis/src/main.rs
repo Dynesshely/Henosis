@@ -744,6 +744,14 @@ fn run_build(args: &[String]) -> ExitCode {
         // 旧直译删掉时一并移除。它不需要成为命令行选项：它的用途是**对比两条路径**。
         let direct = std::env::var_os("HENOSIS_LLVM_DIRECT").is_some();
         let ir = if direct {
+            match henosis::llvm::compile(&src) {
+                Ok(ir) => ir,
+                Err(e) => {
+                    eprintln!("LLVM 代码生成失败（旧直译）: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
             let mir = match henosis::lower::lower_source(&src) {
                 Ok(mir) => mir,
                 Err(e) => {
@@ -755,14 +763,6 @@ fn run_build(args: &[String]) -> ExitCode {
                 Ok(ir) => ir,
                 Err(e) => {
                     eprintln!("LLVM 代码生成失败（MIR 路径）: {e}");
-                    return ExitCode::from(1);
-                }
-            }
-        } else {
-            match henosis::llvm::compile(&src) {
-                Ok(ir) => ir,
-                Err(e) => {
-                    eprintln!("LLVM 代码生成失败: {e}");
                     return ExitCode::from(1);
                 }
             }
