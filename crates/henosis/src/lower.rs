@@ -835,6 +835,11 @@ impl<'a> Lowerer<'a> {
         match text.trim() {
             "Integer" => Ty::Int,
             "Number" => Ty::Num,
+            // `Decimal` 是 `Number` 的另一种写法（0004「类型」的简写表），
+            // 落到 `Ty::Named` 会被下游当成整数布局——`record P { w: Decimal }`
+            // 的 1.5 就这样被静默截成 1。类头字段走这里，记录字段走
+            // `ty_of_annotation`，两处必须同一判据。
+            "Decimal" | "decimal" => Ty::Num,
             "String" => Ty::Text,
             "Boolean" => Ty::Bool,
             other => Ty::Named(other.to_string()),
@@ -1196,7 +1201,10 @@ impl<'a> Lowerer<'a> {
                 let base = node.text.clone().unwrap_or_default();
                 match base.as_str() {
                     "Integer" | "int" | "i64" | "i32" | "u64" | "u32" => Ty::Int,
-                    "Number" | "float" | "Float" => Ty::Num,
+                    // `Decimal` / `decimal` 与 `Number` 同一语义（0004「类型」的简写表）。
+                    // 不映射的话它落到 `Ty::Named("Decimal")`，下游按整数布局取字段，
+                    // `1.5` 会被静默截成 `1`（错误值比报错危险）。
+                    "Number" | "float" | "Float" | "Decimal" | "decimal" => Ty::Num,
                     "Text" | "String" => Ty::Text,
                     "Boolean" | "bool" => Ty::Bool,
                     "None" => Ty::NoneTy,
@@ -3166,12 +3174,16 @@ impl<'a> Lowerer<'a> {
     /// - `r"..."` / `r#"..."#`：原始字符串，**不**还原转义；
     /// - 反引号：可读数字（千分位），由 `parse_int` 处理，不走这里。
     fn unquote(text: &str) -> String {
-        let trimmed = text.trim();
         // 原始字符串在解析期就被改写成 `\u{1}` + 原文（见 parser.rs 的 primary），
         // 所以这里只需识别那个标记，原文原样返回。
-        if let Some(rest) = trimmed.strip_prefix('\u{1}') {
+        //
+        // **判标记必须在 `trim()` 之前**：原始字符串的语义是「里面有什么就是什么」，
+        // 先 trim 会把内容的首尾空格吃掉（`r#"  x  "#` 丢尾部空格，
+        // 而解释器保留——静默错值）。普通字符串的 trim 只针对定界符外围，保持原样。
+        if let Some(rest) = text.strip_prefix('\u{1}') {
             return rest.to_string();
         }
+        let trimmed = text.trim();
         let inner = trimmed.trim_start_matches('"').trim_end_matches('"');
         inner.replace("\\\"", "\"").replace("\\\\", "\\")
     }
@@ -3911,6 +3923,72 @@ mod tests {
         match stmt {
             Stmt::Expr(Value::Literal(Literal::Float(text))) => assert_eq!(text, "1.5"),
             other => panic!("期望浮点字面量，得到 {other:?}"),
+        }
+    }
+
+    // ---- Decimal 与 Number 同一语义（0004「类型」的简写表）----
+    //
+    // 不映射时 `Decimal` 落到 `Ty::Named`，下游按整数取字段：`record P { w: Decimal }`
+    // 的 `1.5` 会静默变成 `1`。这是**错值**不是报错，所以必须有单测钉住。
+
+    #[test]
+    fn decimal_record_field_annotation_is_number() {
+        let mir = lower("record P {\n w: Decimal\n }");
+        assert_eq!(
+            mir.types[0].fields[0].ty,
+            Ty::Num,
+            "Decimal 应与 Number 同降成 Ty::Num"
+        );
+    }
+
+    #[test]
+    fn decimal_class_header_field_annotation_is_number() {
+        // 类头构造字段走 `ty_of_name`（AST 里没有对应子节点，只能解析 node.text），
+        // 与记录字段的 `ty_of_annotation` 不是同一函数——两处都要认 Decimal。
+        let mir = lower("class C(let w: Decimal) {\n }");
+        assert_eq!(
+            mir.types[0].fields[0].ty,
+            Ty::Num,
+            "类头字段与记录字段同一判据"
+        );
+    }
+
+    // ---- 原始字符串的首尾空格 ----
+
+    #[test]
+    fn raw_string_literal_keeps_surrounding_spaces() {
+        // `unquote` 曾在判 `\u{1}` 标记之前就 `trim()`，尾部空格被吃掉：
+        // 解释器输出 `[  x  ]`，C 输出 `[  x]`——静默错值。
+        let mir = lower("fn f() -> Text { r#\"  x  \"# }");
+        // 块体里的表达式是 ExprStmt（语句），不是块尾表达式（与上面浮点字面量同一形态）。
+        match &only_fn(&mir).body.stmts[0] {
+            Stmt::Expr(Value::Literal(Literal::Text(text))) => {
+                assert_eq!(text, "  x  ", "原始字符串「里面有什么就是什么」，首尾空格不能被 trim");
+            }
+            other => panic!("期望 Text 字面量，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn raw_string_for_json_position_stays_seven_chars() {
+        // `Json.parse(r#"{\"id\": \"#)` 的错误位置 = 内容长度。被 trim 吃掉尾部空格时
+        // 长度从 7 变 6，原生后端报的位置就比解释器少 1——症状看起来在 JSON，根因在 unquote。
+        let mir = lower("fn f() -> Text { r#\"{\"id\": \"# }");
+        match &only_fn(&mir).body.stmts[0] {
+            Stmt::Expr(Value::Literal(Literal::Text(text))) => {
+                assert_eq!(text.len(), 7, "内容必须一个字符都不少：{text:?}");
+            }
+            other => panic!("期望 Text 字面量，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plain_string_literal_keeps_interior_spaces() {
+        // 普通字符串的 trim 只针对定界符外围，内容里的空格一个都不能少。
+        let mir = lower("fn f() -> Text { \"  x  \" }");
+        match &only_fn(&mir).body.stmts[0] {
+            Stmt::Expr(Value::Literal(Literal::Text(text))) => assert_eq!(text, "  x  "),
+            other => panic!("期望 Text 字面量，得到 {other:?}"),
         }
     }
 
