@@ -103,7 +103,52 @@
 
 ### L1 — 收敛到三份执行器（当前优先级最高）
 
-**目标**：`ir_to_llvm` 覆盖 32 / 32，然后删掉 `cbackend.rs` 与 `llvm.rs` 的直译路径。
+**目标**：`ir_to_llvm` 在 `native_parity` 上覆盖 33 / 33，然后删掉 `cbackend.rs` 与 `llvm.rs` 的直译路径。
+
+#### L1 的事实源：新路径在 `native_parity` 上失败的 19 个用例
+
+**`examples/runnable` 的 33/33 不等于新路径追平。** `native_parity` 那 33 个用例覆盖了
+更多构造（裸 `return`、`Partition`、`Literal(Null)`、`DateTime.fromUnix`、字符串 `switch` 等），
+新的 MIR 路径在它上面只有 **14 / 33**（2026-11-28 实测，root 记录在 `target/np-fails.txt`）：
+
+| # | 失败的用例 |
+|---:|---|
+| 1 | `boolean_assignment_switches_between_bool_and_int_run_three_way` |
+| 2 | `boolean_prints_run_three_way` |
+| 3 | `boolean_value_interpolation_runs_three_way` |
+| 4 | `dot_name_patterns_run_three_way` |
+| 5 | `duplicate_loop_binding_names_run_three_way` |
+| 6 | `expression_if_and_continue_run_three_way` |
+| 7 | `many_time_error_texts_survive_three_way` |
+| 8 | `methods_referencing_top_level_variables_run_three_way` |
+| 9 | `mutual_recursion_runs_three_way` |
+| 10 | `partition_boundary_matrix_runs_three_way` |
+| 11 | `partition_continue_runs_three_way` |
+| 12 | `partition_official_sum_example_runs_three_way` |
+| 13 | `partition_part_number_runs_three_way` |
+| 14 | `primes_like_program_run_three_way` |
+| 15 | `return_statement_runs_three_way` |
+| 16 | `return_values_run_three_way` |
+| 17 | `stdlib_time_regex_run_three_way` |
+| 18 | `unannotated_forward_chain_runs_three_way` |
+| 19 | `void_tail_expression_runs_three_way` |
+
+复现方式（两个开关都打开，即强制两条原生腿走 MIR）：
+
+```powershell
+$env:HENOSIS_LLVM_VIA_IR = '1'
+$env:HENOSIS_C_VIA_IR = '1'
+pwsh -NoProfile -File .\scripts\cargo.ps1 test --test native_parity
+```
+
+2026-11-28 的实测：这条命令恰好 **14 passed / 19 failed**，失败名单与上表逐项一致。
+
+> **为什么默认路径又回到旧直译。** `9f69795`/`bff7fb1` 曾把默认切到 MIR，依据只有
+> `examples/runnable` 的 33/33。切完之后主分支常驻 19 个红——那会让后续每一次改动都
+> 分不清「我引入的失败」和「这 19 个既有失败」。所以新路径改为**显式 opt-in**：
+> 默认构建走旧直译（`llvm::compile` / `cbackend::compile`），
+> 只有设了 `HENOSIS_LLVM_VIA_IR=1` / `HENOSIS_C_VIA_IR=1` 才走 `ir_to_llvm` / `ir_to_c`。
+> 什么时候能再切默认？**上表 19 项全部清零**，而不是 `examples/runnable` 又一次 33/33。
 
 **剩余 9 个用例的缺口**（都是表示缺口，不是分派缺口）：
 
@@ -116,8 +161,9 @@
 
 **进入条件**：无。这条现在就该做。
 
-**完成判据**：`ir_to_llvm` 过 32/32 且 `three-way.ps1` 报 32/32；
-然后直译函数被删除，`--emit-llvm` 默认走 MIR。
+**完成判据**：`ir_to_llvm` 过 `native_parity` 33/33（**不是**只看 `examples/runnable`）
+且 `three-way.ps1` 报 35/35；然后直译函数被删除，最后才把默认切到 MIR
+（切默认为什么要放在最后一步，见下面「L1 的事实源」）。
 
 **退役的精确边界**（已核对）——`cbackend.rs` **不能整删**：
 
@@ -227,7 +273,7 @@ MIR 现在是**结构化**的（0033 D2），这条一直为 WASM 留着。
 
 | 层 | 完成判据 | 当前 |
 |---|---|---|
-| L1 | `ir_to_llvm` 33/33；直译函数删除；`three-way.ps1` 33/33 | 🟡 **前两条已达成**（33/33），剩「退役旧直译」 |
+| L1 | `ir_to_llvm` 在 `native_parity` 上 33/33；直译函数删除；`three-way.ps1` 35/35 | 🔴 新路径 `native_parity` 仅 **14/33**（19 个红，名单见 L1 一节）；默认已回退到旧直译 |
 | L2 | 闭包捕获 + `comptime` 三路一致；`examples/runnable` 加对应用例 | 两项只有解释器 |
 | L3 | `references` / `rename` / `signatureHelp` 可用 | 缺三项 |
 | L4 | WASM 能让 `01-hello` 跑在浏览器里 | 未开始 |

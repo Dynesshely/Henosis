@@ -16,13 +16,20 @@
 .PARAMETER Opt
   LLVM 路的优化级别，默认 0（默认级别会掩盖某些缺陷，见 ADR 0034 §6.1）。
 
+.PARAMETER ViaIr
+  两条原生腿强制走新的 MIR 路径（`HENOSIS_LLVM_VIA_IR=1` + `HENOSIS_C_VIA_IR=1`）。
+  默认**不设**这两个开关，也就是走旧直译——新路径在 `native_parity` 上只有 14/33，
+  不能占着默认位（名单见 `docs/long-term-plan.md` L1）。想量新路径就加这个开关。
+
 .EXAMPLE
   pwsh -NoProfile -File ./scripts/three-way.ps1
   pwsh -NoProfile -File ./scripts/three-way.ps1 -Files 20-log.henosis
+  pwsh -NoProfile -File ./scripts/three-way.ps1 -ViaIr   # 量新 MIR 路径还差多少
 #>
 param(
     [string[]]$Files = @(),
-    [int]$Opt = 0
+    [int]$Opt = 0,
+    [switch]$ViaIr
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,6 +46,12 @@ try {
     }
     $temp = Join-Path $root 'target/three-way'
     New-Item -ItemType Directory -Force -Path $temp | Out-Null
+
+    # -ViaIr：两条原生腿都换成新的 MIR 路径（显式 opt-in；默认是旧直译）。
+    if ($ViaIr) {
+        $env:HENOSIS_LLVM_VIA_IR = '1'
+        $env:HENOSIS_C_VIA_IR = '1'
+    }
 
     # 跑一个可执行文件，把 stdout / stderr 分别读出来再拼成可比较的文本。
     function Invoke-Split($exePath, [string[]]$arguments) {
@@ -88,5 +101,9 @@ try {
     exit 0
 }
 finally {
+    if ($ViaIr) {
+        Remove-Item Env:HENOSIS_LLVM_VIA_IR -ErrorAction SilentlyContinue
+        Remove-Item Env:HENOSIS_C_VIA_IR -ErrorAction SilentlyContinue
+    }
     Pop-Location
 }
