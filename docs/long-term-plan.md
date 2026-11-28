@@ -133,22 +133,48 @@
 | 18 | `unannotated_forward_chain_runs_three_way` |
 | 19 | `void_tail_expression_runs_three_way` |
 
-复现方式（两个开关都打开，即强制两条原生腿走 MIR）：
+**这 19 项已于 2026-11-28 全部清零**（七批修复，见下方「清零过程」）。
+
+## 清零过程（19 → 0）
+
+| 提交 | 修了什么 | 剩余红 |
+|---|---|---|
+| （切默认路径时） | — | 19 |
+| `f74445c` | 用户 `main` 内联进入口 | 15 |
+| `ab0f765` | lower 四条：全局槽类型 / comptime 末位 / 分支位 return / 无标注返回结算 | 13 |
+| `6e5daae` | LLVM 四条：i64 条件 / Wildcard switch / `Stmt::Block` / 时间内建 | 11 |
+| `4ff0883` | `ir_to_c` 十项：布尔语义 / `Value::If` / 文本列表 / 区间分区 / 零值 / 返回类型推断等 | 7 |
+| `17f674c` | LLVM 六条：布尔值语义登记 / `Value::If` / 文本 switch | 1 |
+| `a2fdb15` | lower 三处：`encode` 枚举补齐 13 个变体 / `class` 头部字段 / `GlobalVar` 统计 | 1 |
+| `e00fe16` | `static` 声明提到方法之前 + 删掉连字符名的生成侧兜底 | **0** |
+
+验证矩阵（`518b83b` 切默认后实测）：
+
+| 组合 | 结果 |
+|---|---|
+| 双开关（两条原生腿都走 MIR） | 33 / 33 |
+| 仅 LLVM 走 MIR | 33 / 33 |
+| 仅 C 走 MIR | 33 / 33 |
+| 旧直译（`HENOSIS_*_DIRECT=1`） | 33 / 33 |
+
+### 开关的当前语义（2026-11-28 起）
+
+**默认就走 MIR 路径**；设 `HENOSIS_LLVM_DIRECT=1` / `HENOSIS_C_DIRECT=1` 退回旧直译。
+`HENOSIS_*_VIA_IR` 这两个旧开关**已不存在**。
 
 ```powershell
-$env:HENOSIS_LLVM_VIA_IR = '1'
-$env:HENOSIS_C_VIA_IR = '1'
-pwsh -NoProfile -File .\scripts\cargo.ps1 test --test native_parity
+# 默认 = 新 MIR 路径
+pwsh -NoProfile -File .\scripts\cargo.ps1 test
+# 退回旧直译（退出前的逃生开关，下一步删代码时会一并消失）
+$env:HENOSIS_LLVM_DIRECT = '1'; $env:HENOSIS_C_DIRECT = '1'
 ```
 
-2026-11-28 的实测：这条命令恰好 **14 passed / 19 failed**，失败名单与上表逐项一致。
+`scripts/three-way.ps1` 随之改为 `-Direct`（默认腿走 MIR），`llvm-diff.ps1` 同理。
 
-> **为什么默认路径又回到旧直译。** `9f69795`/`bff7fb1` 曾把默认切到 MIR，依据只有
-> `examples/runnable` 的 33/33。切完之后主分支常驻 19 个红——那会让后续每一次改动都
-> 分不清「我引入的失败」和「这 19 个既有失败」。所以新路径改为**显式 opt-in**：
-> 默认构建走旧直译（`llvm::compile` / `cbackend::compile`），
-> 只有设了 `HENOSIS_LLVM_VIA_IR=1` / `HENOSIS_C_VIA_IR=1` 才走 `ir_to_llvm` / `ir_to_c`。
-> 什么时候能再切默认？**上表 19 项全部清零**，而不是 `examples/runnable` 又一次 33/33。
+> **历史教训（保留）**：第一次切默认（`9f69795`）失败，因为依据只有 `examples/runnable`
+> 的 33/33。那次之后主分支常驻 19 红，每次改动都分不清「我引入的失败」和「既有失败」。
+> 所以判据改成了「**`native_parity` 双腿全绿**」——不是 `runnable` 又一次 33/33。
+> 详见 [loop-checklist.md](loop-checklist.md) 的「判据必须用最宽的测试集」。
 
 **剩余 9 个用例的缺口**（都是表示缺口，不是分派缺口）：
 
