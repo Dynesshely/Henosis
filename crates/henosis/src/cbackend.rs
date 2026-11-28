@@ -80,6 +80,21 @@ pub struct Backend<'a> {
     val_printers: std::collections::HashMap<String, String>,
     /// 已生成的值打印器定义（拼在 main 之前）
     val_printer_defs: Vec<String>,
+    /// 值打印器（`hi_valprint_N`）的 C 原型。
+    ///
+    /// 与闭包原型是**同一条缺陷的第三例**：定义排在所有函数之后，而调用点可以
+    /// 出现在函数体 / 方法体里：
+    ///
+    /// ```henosis
+    /// fn show() -> None {
+    ///     let m: Map<Text, Integer> = {"a": 1}
+    ///     print(m)                      // 先发射的 show 里就要 hi_valprint_0
+    /// }
+    /// ```
+    ///
+    /// 只发定义就是 `use of undeclared identifier 'hi_valprint_0'`。签名与定义
+    /// 固定同形（`const hi_val *`），不存在推导分歧。
+    val_printer_prototypes: Vec<String>,
     /// 变量名 → 元素记录名（List<Record>，C 侧是 hi_rlist）
     record_lists: std::collections::HashMap<String, String>,
     /// 函数名 → 返回的记录列表的元素记录名
@@ -136,6 +151,17 @@ pub struct Backend<'a> {
     /// 原型同一条缺陷，只是漏了闭包。签名必须与定义用**同一份推导**（见
     /// `emit_lambda_with`），否则原型与定义不一致时 C 侧报 `conflicting types`。
     lambda_prototypes: Vec<String>,
+    /// 方法（`hi_cls_*` / `hi_ext_*`）的 C 原型。
+    ///
+    /// 方法定义排在用户函数原型之后、用户函数体之前，**方法之间**却是按
+    /// 声明顺序发射的：`fn a() { self.b() }` 里的 b 若声明在后，就是
+    /// `call to undeclared function 'hi_cls_A_b'`（同一条缺陷的第四例）。
+    /// 接口默认方法调实现类方法（`self.area()`）同理。
+    ///
+    /// 原型在生成各方法时按**同一份**签名登记（`ret` + `params` 就是定义用的
+    /// 那两份），再与闭包 / 值打印器原型一起回填到用户函数原型之后——位置
+    /// 与 `ir_to_c` 同口径，否则两条 C 路径的产物对不上。
+    method_prototypes: Vec<String>,
     /// 静态数组：名字 → 元素
     arrays: Vec<(String, Vec<String>)>,
     /// comptime 块的序号：每个块拿到一组唯一的静态缓存变量名
@@ -241,6 +267,7 @@ pub fn compile(src: &str) -> Result<String, String> {
         fn_map_values: std::collections::HashMap::new(),
         val_printers: std::collections::HashMap::new(),
         val_printer_defs: Vec::new(),
+        val_printer_prototypes: Vec::new(),
         record_lists: std::collections::HashMap::new(),
         fn_rlist_returns: std::collections::HashMap::new(),
         entry_lists: HashSet::new(),
@@ -263,6 +290,7 @@ pub fn compile(src: &str) -> Result<String, String> {
         lambdas: std::collections::HashMap::new(),
         lambda_defs: Vec::new(),
         lambda_prototypes: Vec::new(),
+        method_prototypes: Vec::new(),
         arrays: Vec::new(),
         comptime_seq: 0,
         macro_defs: std::collections::HashMap::new(),
@@ -981,6 +1009,10 @@ impl<'a> Backend<'a> {
                 ))
             }
         };
+        // 原型与定义同一处回填（见 `emit_program` 末尾）：打印 Map 的调用点
+        // 可能出现在**任何**先发射的函数 / 方法体里，定义却排在它们之后。
+        self.val_printer_prototypes
+            .push(format!("static void {name}(const hi_val *v);"));
         self.val_printer_defs.push(format!(
             "static void {name}(const hi_val *v) {{
 {body}
@@ -1814,6 +1846,7 @@ impl<'a> Backend<'a> {
         // 闭包原型（`hi_lam_N` / `hi_lamv_N`）和用户函数原型是**同一轮**、同一个位置：
         // 闭包体要等函数体全部生成完才齐（顶层 `let f = (x) => x + 1`，而
         // `fn g` 的函数体里调用 `f(1)`），所以这里只记下插入点，稍后回填。
+        // 值打印器（`hi_valprint_N`）同理，见下面回填那一段。
         // 位置：紧贴函数原型之后、空行之前——两条 C 路径的产物才对得上。
         let function_prototypes = !prototypes.is_empty();
         self.lines.extend(prototypes);
@@ -1840,14 +1873,25 @@ impl<'a> Backend<'a> {
         // 闭包原型的回填：此时所有函数体 / 方法体都已生成，闭包表齐了。
         // 只发定义（下面那段）而不发原型时，定义之前的调用点就是
         // `call to undeclared function 'hi_lam_0'`——0034 修用户函数原型时漏掉的闭包版。
-        let mut closure_prototypes = std::mem::take(&mut self.lambda_prototypes);
-        if !closure_prototypes.is_empty() {
+        //
+        // **值打印器原型（`hi_valprint_N`）走同一处**：同一条缺陷的第三例。凡是
+        // 「定义排在所有函数之后、调用点可能在函数体里」的辅助函数，都必须在
+        // 这一轮拿原型；新增同类定义时忘了这一步，就是下一次「use of undeclared
+        // identifier」。与它们同批的辅助定义还有：`hi_lam_N` / `hi_lamv_N`
+        // （已有原型）、`hi_valprint_N`（本条），以及 `hi_cls_*` / `hi_ext_*`
+        // 方法（互相调用同样缺原型，见提交说明里的清单）。
+        // 顺序必须与 `ir_to_c` 完全一致：闭包 → 方法 → 值打印器。三者各自
+        // 受「定义在函数之后」影响的方式不同，但都靠这一轮拿到原型。
+        let mut extra_prototypes = std::mem::take(&mut self.lambda_prototypes);
+        extra_prototypes.extend(std::mem::take(&mut self.method_prototypes));
+        extra_prototypes.extend(std::mem::take(&mut self.val_printer_prototypes));
+        if !extra_prototypes.is_empty() {
             // 没有用户函数原型时，空行得由这一段自己补，否则和 ir_to_c 的产物差一行。
             if !function_prototypes {
-                closure_prototypes.push(String::new());
+                extra_prototypes.push(String::new());
             }
             self.lines
-                .splice(proto_insert_at..proto_insert_at, closure_prototypes);
+                .splice(proto_insert_at..proto_insert_at, extra_prototypes);
         }
         // lambda 的静态函数定义（必须在 main 之前）
         for def in std::mem::take(&mut self.lambda_defs) {
@@ -1993,6 +2037,11 @@ impl<'a> Backend<'a> {
         let ret = self.return_ctype(node);
         self.method_returns
             .insert((class.to_string(), method.to_string()), ret.clone());
+        // 方法之间可以互相调用（`self.other()`），而定义按声明顺序发射：
+        // 先声明、后定义的那个就是 `call to undeclared function`。原型用**与定义
+        // 同一份** `ret` + `params`，与闭包原型一起回填到用户函数原型之后。
+        self.method_prototypes
+            .push(format!("{ret} {ctype}_{method}({});", params.join(", ")));
         self.lines.push(format!(
             "{ret} {ctype}_{method}({}) {{",
             params.join(", ")
@@ -2045,6 +2094,9 @@ impl<'a> Backend<'a> {
         let ret = self.return_ctype(node);
         self.method_returns
             .insert((record.to_string(), method.to_string()), ret.clone());
+        // extend 方法之间同样可以互相调用（`self.b()`），见 `method_prototypes`。
+        self.method_prototypes
+            .push(format!("{ret} hi_ext_{record}_{method}({});", params.join(", ")));
         self.lines.push(format!(
             "{ret} hi_ext_{record}_{method}({}) {{",
             params.join(", ")
@@ -2102,6 +2154,10 @@ impl<'a> Backend<'a> {
             ),
             ret.clone(),
         );
+        // 与方法 / extend 同一处理：类方法之间可以互相调用（`self.other()`），
+        // 接口默认方法也会调实现类方法，定义在后就是「undeclared function」。
+        self.method_prototypes
+            .push(format!("{ret} {ctype}_{method}({});", params.join(", ")));
         self.lines.push(format!(
             "{ret} {ctype}_{method}({}) {{",
             params.join(", ")
@@ -8441,6 +8497,70 @@ print(m.values())
         )
         .unwrap_err();
         assert!(error.contains("values()"), "{error}");
+    }
+}
+
+/// 「辅助定义排在函数之后」这一类缺陷的回归锚点。
+///
+/// 三次事故（8883c97 用户函数原型、86aeb43 闭包原型、本次 hi_valprint_N）都出在
+/// 同一个位置：定义统一排在函数体之后，而函数体里的调用点在先。这里直接钉住
+/// 「原型出现在第一次调用之前」，避免以后再靠编译失败才发现。
+#[cfg(test)]
+mod declaration_order_tests {
+    use super::*;
+
+    /// 一段文本里 `needle` 第一次出现的位置。
+    fn first_at(code: &str, needle: &str) -> usize {
+        code.find(needle)
+            .unwrap_or_else(|| panic!("产物里没有 {needle}:\n{code}"))
+    }
+
+    #[test]
+    fn value_printer_prototype_precedes_its_first_use() {
+        // 函数体内打印 Map：hi_valprint_0 的定义排在函数之后，调用点在函数体里
+        let code = compile(
+            "fn show() -> None {\n    let m: Map<Text, Integer> = {\"a\": 1}\n    print(m)\n}\nshow()\n",
+        )
+        .unwrap();
+        let prototype = first_at(&code, "static void hi_valprint_0(const hi_val *v);");
+        // 注意不能拿 `hi_print_map_fields(` 当基准：运行时前缀里就是它的定义。
+        let definition = first_at(&code, "static void hi_valprint_0(const hi_val *v) {");
+        assert!(
+            prototype < definition,
+            "值打印器没有前置声明：\n{code}"
+        );
+        assert!(
+            prototype < first_at(&code, "void show() {"),
+            "值打印器原型必须排在函数定义之前：\n{code}"
+        );
+    }
+
+    #[test]
+    fn method_prototypes_precede_their_first_use() {
+        // 同类方法互调：m2 声明在后，m1 的方法体先发射
+        let code = compile(
+            "class A {\n    fn m1() -> Integer { self.m2() + 1 }\n    fn m2() -> Integer { 41 }\n}\nlet a = A()\nprint(a.m1())\n",
+        )
+        .unwrap();
+        let prototype = first_at(&code, "hi_int hi_cls_A_m2(hi_cls_A self);");
+        assert!(
+            prototype < first_at(&code, "hi_int hi_cls_A_m1(hi_cls_A self) {"),
+            "方法原型必须排在方法定义之前：\n{code}"
+        );
+    }
+
+    #[test]
+    fn interface_default_method_sees_implementor_methods() {
+        // 接口默认方法先发，实现类的方法定义在后
+        let code = compile(
+            "interface Shape {\n    fn area() -> Integer\n    fn describe() -> Integer { self.area() + 100 }\n}\nclass Sq implements Shape {\n    fn area() -> Integer { 4 }\n}\nlet s = Sq()\nprint(s.describe())\n",
+        )
+        .unwrap();
+        let prototype = first_at(&code, "hi_int hi_cls_Sq_area(hi_cls_Sq self);");
+        assert!(
+            prototype < first_at(&code, "hi_int hi_cls_Sq_describe(hi_cls_Sq self) {"),
+            "实现类的方法原型必须排在接口默认方法之前：\n{code}"
+        );
     }
 }
 

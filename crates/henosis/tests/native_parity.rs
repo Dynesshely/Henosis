@@ -1191,3 +1191,32 @@ fn map_return_runs_three_way() {
     );
     run_three_way("map-return", MAP_RETURN);
 }
+
+/// **函数体内**打印 Map：值打印器（`hi_valprint_N`）的定义排在所有函数之后，
+/// 唯一的使用点在先发射的函数体里。
+///
+/// 缺陷原貌（2026-11-28，第三次同类）：解释器与 LLVM 输出 `{a: 1}`，C 后端
+/// `use of undeclared identifier 'hi_valprint_0'`。C 侧按「先发全部用户函数体、
+/// 再发值打印器定义、最后 int main」排列，函数体里的调用点看不见后面的定义。
+///
+/// 与 8883c97（用户函数原型）、86aeb43（闭包原型）是**同一条缺陷**：任何排在
+/// 函数定义之后的辅助定义，只要可能被函数体提前调用，就必须先有原型。
+const MAP_IN_FUNCTION: &str = r#"fn show() -> None {
+    let m: Map<Text, Integer> = {
+        "a": 1
+    }
+    print(m)
+}
+
+show()
+"#;
+
+#[test]
+fn map_in_function_runs_three_way() {
+    let expected = henosis::eval::run(MAP_IN_FUNCTION).expect("解释器执行失败");
+    assert_eq!(
+        expected, "{a: 1}\n",
+        "函数体内打印 Map 的语义基准变了：{expected:?}"
+    );
+    run_three_way("map-in-function", MAP_IN_FUNCTION);
+}

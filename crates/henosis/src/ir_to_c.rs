@@ -63,6 +63,12 @@ struct Generator {
     val_printers: HashMap<String, String>,
     /// 已生成的值打印器定义（与旧路径同位置：紧贴 int main 之前）。
     val_printer_defs: Vec<String>,
+    /// 值打印器（`hi_valprint_N`）的 C 原型。
+    ///
+    /// 与旧路径同一条缺陷：定义排在所有函数之后，而调用点可以出现在函数体 /
+    /// 方法体里（`fn show() { let m = {"a": 1}; print(m) }`）。原型在
+    /// `emit_module` 里占好插入点、等 `main` 也生成完再回填。
+    val_printer_prototypes: Vec<String>,
     /// 静态数组（`[10, 20, 30]` 这类整数字面量列表）→ (数组名, 元素文本)。
     arrays: Vec<(String, Vec<String>)>,
     /// 记录的 C 布局：名字 → [(字段名, C 类型)]。
@@ -293,8 +299,26 @@ impl Generator {
                 params.join(", ")
             ));
         }
-        if !prototypes.is_empty() {
+        // 方法原型（`hi_cls_*` / `hi_ext_*`）也排进这一轮、这个方法定义之前的位置：
+        // 方法按声明顺序发射，而方法体里可以调用**声明在后面的**同类方法
+        // （`fn a() { self.b() }`）、接口默认方法会调实现类的方法。与旧路径同序：
+        // 先 extend（`is_class == false`），再类方法（含接口默认方法）。
+        for method in self.class_methods.iter().filter(|method| !method.is_class) {
+            prototypes.push(Self::method_prototype(method));
+        }
+        for method in self.class_methods.iter().filter(|method| method.is_class) {
+            prototypes.push(Self::method_prototype(method));
+        }
+        // 值打印器原型（`hi_valprint_N`）落在这同一轮、同一个位置：定义统一排在
+        // 所有函数之后（`main` 之前），而打印 Map 的调用点可以在函数体 / 方法体里。
+        // 只发定义就是 `use of undeclared identifier 'hi_valprint_0'`。
+        // 生成到这一步时值打印器表还是空的，所以只记下插入点，末尾再回填。
+        let has_prototypes = !prototypes.is_empty();
+        if has_prototypes {
             self.lines.extend(prototypes);
+        }
+        let prototype_insert_at = self.lines.len();
+        if has_prototypes {
             self.lines.push(String::new());
         }
         // 方法发射顺序：先所有 extend（`hi_ext_*`），再所有类方法（`hi_cls_*`）
@@ -365,6 +389,18 @@ impl Generator {
         if !defs.is_empty() {
             self.lines.splice(val_printer_at..val_printer_at, defs);
         }
+        // 值打印器原型的回填：与旧路径同位置（紧贴用户函数 / 闭包原型之后）。
+        //
+        // 与旧路径的形状必须一致：前面一个原型都没有时，空行由这一段自己补
+        // （旧路径的 `function_prototypes` 分支同一处理），否则产物差一行。
+        let mut prototype_backfill = std::mem::take(&mut self.val_printer_prototypes);
+        if !prototype_backfill.is_empty() {
+            if !has_prototypes {
+                prototype_backfill.push(String::new());
+            }
+            self.lines
+                .splice(prototype_insert_at..prototype_insert_at, prototype_backfill);
+        }
         Ok(())
     }
 
@@ -402,6 +438,30 @@ impl Generator {
             }
         }
         slots
+    }
+
+    /// 一个类方法的 C 原型。
+    ///
+    /// 必须与 `emit_class_method` 用**同一份** `ret` / `params` 推导，否则 C 侧
+    /// 报 `conflicting types`。方法体里可以调用声明在后面的同类方法
+    /// （`fn a() { self.b() }`），接口默认方法也会调实现类的方法。
+    fn method_prototype(method: &ClassMethod) -> String {
+        let (self_ty, prefix) = if method.is_class {
+            (format!("hi_cls_{}", method.owner), "hi_cls")
+        } else {
+            (method.owner.clone(), "hi_ext")
+        };
+        let mut params = vec![format!("{self_ty} self")];
+        for (name, ctype) in &method.params {
+            params.push(format!("{ctype} {name}"));
+        }
+        format!(
+            "{} {prefix}_{}_{}({});",
+            method.ret,
+            method.owner,
+            method.name,
+            params.join(", ")
+        )
     }
 
     /// 发射一个类方法。
@@ -2012,6 +2072,10 @@ impl Generator {
                 ))
             }
         };
+        // 原型与定义同一处收集：定义排在所有函数之后，而打印 Map 的调用点
+        // 可能出现在任何先发射的函数 / 方法体里（见 `emit_module` 的回填）。
+        self.val_printer_prototypes
+            .push(format!("static void {name}(const hi_val *v);"));
         self.val_printer_defs
             .push(format!("static void {name}(const hi_val *v) {{\n{body}\n}}\n"));
         self.val_printers.insert(ctype.to_string(), name.clone());
