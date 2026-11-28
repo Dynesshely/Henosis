@@ -253,7 +253,6 @@ function describeCapabilityValue(value) {
  */
 const NOT_DECLARED_YET = new Map([
   ['diagnosticProvider', '服务端用 push 诊断（textDocument/publishDiagnostics），lsp.rs 不声明该 Provider'],
-  ['referencesProvider', 'L3 后续项（docs/lsp-references-plan.md），服务端未实现'],
   ['renameProvider', 'L3 后续项（docs/lsp-references-plan.md），服务端未实现'],
 ]);
 
@@ -729,6 +728,26 @@ async function main() {
       '8. textDocument/definition 不返回协议错误',
       definition !== undefined && definition.error === undefined,
       definition === undefined ? '没有响应' : 'ok',
+    );
+
+    // 8a. references（单文件）：形状必须是 Location[]，且不返回协议错误。
+    // 内容正确性由 crates/henosis/src/lsp.rs 的 inline 用例与真 stdio 探针负责；
+    // 这里只钉住「声明了能力就要真的应答」。
+    const references = await probe.request('textDocument/references', {
+      textDocument: { uri },
+      position: { line: 0, character: 0 },
+      context: { includeDeclaration: true },
+    });
+    record(
+      '8a. textDocument/references 返回 Location[] 且不返回协议错误',
+      references !== undefined && references.error === undefined && Array.isArray(references.result),
+      references === undefined
+        ? '没有响应'
+        : references.error !== undefined
+          ? '错误：' + JSON.stringify(references.error)
+          : Array.isArray(references.result)
+            ? references.result.length + ' 个位置'
+            : '结果不是数组',
     );
 
     // 9. 故意制造语法错误：诊断必须非空，且带 source / severity / range

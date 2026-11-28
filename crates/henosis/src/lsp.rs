@@ -2,7 +2,7 @@
 //!
 //! 已实现：initialize / didOpen / didChange / didClose（诊断）、formatting、
 //! documentSymbol、completion（基础）、hover（声明 + 内置词法）、semanticTokens、
-//! definition、shutdown / exit。
+//! definition、signatureHelp、references（单文件）、shutdown / exit。
 //! 未实现：codeAction。
 
 use crate::fmt::{format_source, normalize_spacing, reindent};
@@ -222,6 +222,8 @@ fn handle(
                         ),
                         ("hoverProvider".into(), Json::Bool(true)),
                         ("definitionProvider".into(), Json::Bool(true)),
+                        // 引用查找（单文件）。跨文件是后续独立一步（docs/lsp-references-plan.md Step 4）。
+                        ("referencesProvider".into(), Json::Bool(true)),
                         // 签名提示：左括号与逗号触发；retrigger 让编辑器在继续敲逗号时重新请求。
                         // 扩展侧没有 middleware 过滤，声明了就会自动转发（client.ts 是裸 LanguageClient）。
                         (
@@ -421,6 +423,26 @@ fn handle(
             let position = params.get("position").cloned().unwrap_or(Json::Null);
             let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Null)] };
             vec![respond(id, signature_help(text, &position))]
+        }
+        "textDocument/references" => {
+            let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Arr(Vec::new()))] };
+            let position = params.get("position").cloned().unwrap_or(Json::Null);
+            // includeDeclaration 是**客户端传的**（docs/lsp-references-plan.md §3.10）：
+            // VS Code 的「Find All References」传 true，也有客户端传 false。
+            // 想「声明总在里面」而写死 true，就是拿自己的假设冒充客户端的请求。
+            // 规范里它是 ReferenceContext 的必填项；漏传时按缺省 true，而不是猜成 false。
+            let include_declaration = match params
+                .get("context")
+                .and_then(|context| context.get("includeDeclaration"))
+            {
+                Some(Json::Bool(value)) => *value,
+                _ => true,
+            };
+            let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Arr(Vec::new()))] };
+            vec![respond(
+                id,
+                Json::Arr(references(text, &uri, &position, include_declaration)),
+            )]
         }
         "textDocument/documentSymbol" => {
             let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Arr(Vec::new()))] };
@@ -1125,6 +1147,116 @@ fn signature_help(text: &str, position: &Json) -> Json {
         result.push(("activeParameter".into(), Json::Num(parameter as f64)));
     }
     Json::Obj(result)
+}
+
+// ---- references ----
+
+/// 光标是否落在某个 token 上。
+///
+/// 右边界也算（`start <= byte <= end`）：「Find All References」是点在词上，
+/// 而编辑器（以及选区）经常把光标停在词的**末尾**；只认严格包含会漏掉这一种落点。
+/// token 之间总有分隔符，所以相邻的两个标识符不会同时命中同一个字节。
+fn token_at(parsed: &ParseResult, index: usize, byte: usize) -> bool {
+    matches!(parsed.tokens.get(index), Some(token) if token.start <= byte && byte <= token.end)
+}
+
+/// 光标落在哪条**声明**的名字上。
+///
+/// 声明名不是 `Name` 节点：它是 `Fn` / `Decl` / `Field` … 自己的 `text`，
+/// `symbols::resolve` 的结果里根本没有「声明处」这一条引用。所以光标在声明上时
+/// 必须先按符号表的「声明名区间」反查符号身份，不能指望拿名字去 `resolve` 里找。
+///
+/// 只认「区间原文正好等于符号名」的那些：`ImportBinding` 的 `text` 是整段
+/// `show add`，不是标识符；把它算进来会给出一个盖住 `show` 的假位置。
+fn declaration_symbol_at(
+    text: &str,
+    parsed: &ParseResult,
+    table: &SymbolTable,
+    byte: usize,
+) -> Option<usize> {
+    table.symbols.iter().position(|symbol| {
+        let (start, end) =
+            crate::symbols::decl_name_span(text, &parsed.tokens, symbol.start, &symbol.name);
+        start < end
+            && start <= byte
+            && byte <= end
+            && text.get(start..end) == Some(symbol.name.as_str())
+    })
+}
+
+/// 一条 `Location`：`uri` + **只覆盖标识符本身**的 range。
+///
+/// 两个方向都走 `offset_position`（UTF-16 码元），不在这里自己按字符数列宽。
+fn location_json(text: &str, uri: &str, start: usize, end: usize) -> Json {
+    let (line, character) = offset_position(text, start);
+    let (end_line, end_character) = offset_position(text, end);
+    Json::Obj(vec![
+        ("uri".into(), Json::Str(uri.to_string())),
+        (
+            "range".into(),
+            range_json(line, character, end_line, end_character),
+        ),
+    ])
+}
+
+/// textDocument/references 的结果（**单文件**，见 docs/lsp-references-plan.md Step 2）。
+///
+/// **符号身份 = 符号表下标**，不是名字。同名不同符号是这里最容易做错的地方：
+///
+/// ```henosis
+/// fn f() -> Integer { let x = 1  x }
+/// fn g() -> Integer { let x = 2  x }
+/// ```
+///
+/// 两个 `x` 在 `symbols` 里是两条声明、两个作用域。按名字匹配会把 `g` 的 `x`
+/// 一起算进 `f` 的引用里——用户据此重命名或删函数就会改错地方。
+/// 所以只收 `Resolved.target == target` 的条目。
+///
+/// 只对「经 `Name` 节点解析到的声明」给结果；成员名 `todo.title`、限定调用
+/// `math.add(...)`、导入名一律返回**空数组**（`resolve` 是文件内解析，成员名根本
+/// 没有 `Name` 节点）——不猜，比猜错安全（计划 §2.1 的「Step 2 明确不覆盖」）。
+fn references(text: &str, uri: &str, position: &Json, include_declaration: bool) -> Vec<Json> {
+    let byte = position_to_byte(text, position);
+    let parsed = parse(text);
+    let table = collect(&parsed.root);
+    let resolution = crate::symbols::resolve(&parsed.root, &table);
+    // 光标在声明上时从声明名区间反查，在引用上时从 resolve 的那一条取 target。
+    let target = declaration_symbol_at(text, &parsed, &table, byte).or_else(|| {
+        resolution
+            .resolved
+            .iter()
+            .find(|entry| token_at(&parsed, entry.start, byte))
+            .map(|entry| entry.target)
+    });
+    let Some(target) = target else { return Vec::new() };
+    let mut spans: Vec<(usize, usize)> = resolution
+        .resolved
+        .iter()
+        .filter(|entry| entry.target == target)
+        .filter_map(|entry| {
+            parsed
+                .tokens
+                .get(entry.start)
+                .map(|token| (token.start, token.end))
+        })
+        .collect();
+    if include_declaration {
+        if let Some(symbol) = table.symbols.get(target) {
+            let (start, end) =
+                crate::symbols::decl_name_span(text, &parsed.tokens, symbol.start, &symbol.name);
+            // 取不到真正的名字 token（例如整段文本的导入绑定）时宁可不给声明位置，
+            // 也不给一个盖住关键字 / `show` 的区间。
+            if start < end && text.get(start..end) == Some(symbol.name.as_str()) {
+                spans.push((start, end));
+            }
+        }
+    }
+    spans.sort_unstable();
+    spans.dedup();
+    spans
+        .into_iter()
+        .map(|(start, end)| location_json(text, uri, start, end))
+        .collect()
 }
 
 /// `record` 字段表最多显示的条数；其余归入「… 另有 N 个」。
@@ -2603,3 +2735,315 @@ mod signature_help_tests {
         assert!(triggers.contains(&","), "{triggers:?}");
     }
 }
+
+#[cfg(test)]
+mod references_tests {
+    use super::*;
+
+    /// 拼多行源码：避免在测试里写转义，字节位置也更好数。
+    fn lines(items: &[&str]) -> String {
+        let mut out = String::new();
+        for item in items {
+            out.push_str(item);
+            out.push('\n');
+        }
+        out
+    }
+
+    type Range = (usize, usize, usize, usize);
+
+    /// 走完整条 LSP 路径：文档先进 docs，再发 references。
+    /// context 为 None 表示客户端**漏传** context.includeDeclaration。
+    fn refs(text: &str, byte: usize, context: Option<bool>) -> Vec<Range> {
+        let (line, character) = offset_position(text, byte);
+        let uri = "file:///refs.henosis";
+        let mut state = ServerState::default();
+        state.docs.insert(uri.to_string(), text.to_string());
+        let context = match context {
+            Some(value) => format!(r#""context":{{"includeDeclaration":{value}}},"#),
+            None => String::new(),
+        };
+        let params = json::parse(&format!(
+            r#"{{{context}"textDocument":{{"uri":"{uri}"}},"position":{{"line":{line},"character":{character}}}}}"#
+        ))
+        .unwrap();
+        let out = handle(
+            "textDocument/references",
+            &params,
+            &mut state,
+            Some(&Json::Num(1.0)),
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        let response = json::parse(&out[0]).expect("references 响应要是合法 JSON");
+        let result = response.get("result").expect("响应必须带 result");
+        assert!(
+            matches!(result, Json::Arr(_)),
+            "references 的结果必须是数组（空也返回 []，不是 null）: {result:?}"
+        );
+        result
+            .as_arr()
+            .iter()
+            .map(|location| {
+                let range = location.get("range").expect("Location 必须带 range");
+                let point = |key: &str| {
+                    let side = range.get(key).expect("range 必须有起止");
+                    (
+                        side.get("line").and_then(|v| v.as_usize()).expect("缺 line"),
+                        side.get("character")
+                            .and_then(|v| v.as_usize())
+                            .expect("缺 character"),
+                    )
+                };
+                let (start_line, start_character) = point("start");
+                let (end_line, end_character) = point("end");
+                (start_line, start_character, end_line, end_character)
+            })
+            .collect()
+    }
+
+    /// 源码里字节 byte 处的名字对应的 LSP range。期望值这样算，避免手抄列号。
+    fn span_at(text: &str, byte: usize, name: &str) -> Range {
+        let (line, character) = offset_position(text, byte);
+        let (end_line, end_character) = offset_position(text, byte + name.len());
+        (line, character, end_line, end_character)
+    }
+
+    /// 所有 name 出现处的 range —— 仅用于「这里每一处都是同一个符号」的用例。
+    fn all_spans(text: &str, name: &str) -> Vec<Range> {
+        text.match_indices(name)
+            .map(|(byte, _)| span_at(text, byte, name))
+            .collect()
+    }
+
+    /// 场景 1：光标在函数**声明**上 —— 声明 + 所有调用点，对称于在调用点上。
+    #[test]
+    fn function_references_are_symmetric_on_declaration_and_call() {
+        let src = lines(&[
+            "fn area(w: Integer, h: Integer) -> Integer => w * h",
+            "fn main() {",
+            "    let a = area(1, 2)",
+            "    let b = area(3, 4)",
+            "}",
+        ]);
+        let expected = all_spans(&src, "area");
+        assert_eq!(expected.len(), 3, "{expected:?}");
+        let on_declaration = refs(&src, src.find("area(").unwrap(), Some(true));
+        assert_eq!(on_declaration, expected, "声明处查询");
+        let on_call = refs(&src, src.find("area(3").unwrap(), Some(true));
+        assert_eq!(on_call, expected, "调用点查询必须与声明处对称");
+        // 每条 range 只盖住标识符本身，不能盖住整行或整段调用
+        for (line, character, end_line, end_character) in on_call {
+            assert_eq!(line, end_line, "标识符不跨行");
+            assert_eq!(end_character - character, "area".len(), "range 要正好包住 area");
+        }
+    }
+
+    /// 场景 2（最容易错的一条）：同名变量分属两个函数，**不能跨符号混**。
+    ///
+    /// 按名字匹配时这里会返回 4 条；按符号表下标匹配只有 2 条（声明 + 本函数里的引用）。
+    #[test]
+    fn same_name_in_another_function_is_a_different_symbol() {
+        let src = lines(&[
+            "fn f() -> Integer {",
+            "    let x = 1",
+            "    x",
+            "}",
+            "fn g() -> Integer {",
+            "    let x = 2",
+            "    x",
+            "}",
+        ]);
+        let f_decl = src.find("let x = 1").unwrap() + 4;
+        let f_use = src.find("\n    x\n").unwrap() + 5;
+        let g_decl = src.find("let x = 2").unwrap() + 4;
+        let g_use = src.rfind("\n    x\n").unwrap() + 5;
+        assert_eq!(
+            refs(&src, f_decl, Some(true)),
+            vec![span_at(&src, f_decl, "x"), span_at(&src, f_use, "x")],
+            "f 里的 x 只应引到 f 里的 x"
+        );
+        assert_eq!(
+            refs(&src, g_decl, Some(true)),
+            vec![span_at(&src, g_decl, "x"), span_at(&src, g_use, "x")],
+            "g 里的 x 只应引到 g 里的 x"
+        );
+        // 在引用处查询同样不能跑出本函数
+        assert_eq!(
+            refs(&src, f_use, Some(true)),
+            vec![span_at(&src, f_decl, "x"), span_at(&src, f_use, "x")],
+            "在引用处查 f 的 x"
+        );
+    }
+
+    /// 场景 3：includeDeclaration 是客户端选项 —— false 必须去掉声明位置。
+    /// 同时钉住缺省：客户端漏传 context 时按 true（不是按 false 猜）。
+    #[test]
+    fn include_declaration_follows_the_client_option() {
+        let src = lines(&[
+            "fn area(w: Integer) -> Integer => w",
+            "fn main() {",
+            "    let a = area(1)",
+            "}",
+        ]);
+        let on_declaration = src.find("area(").unwrap();
+        let with_declaration = refs(&src, on_declaration, Some(true));
+        assert_eq!(with_declaration, all_spans(&src, "area"), "{with_declaration:?}");
+        let without_declaration = refs(&src, on_declaration, Some(false));
+        assert_eq!(
+            without_declaration,
+            vec![span_at(&src, src.find("area(1)").unwrap(), "area")],
+            "includeDeclaration=false 只能有调用点"
+        );
+        // 缺省（客户端没传 context.includeDeclaration）
+        assert_eq!(refs(&src, on_declaration, None), with_declaration, "缺省应含声明");
+    }
+
+    /// 只含声明的符号（没有引用）在 includeDeclaration=false 时返回空数组。
+    #[test]
+    fn declaration_only_symbol_can_return_an_empty_array() {
+        let src = lines(&[
+            "fn unused() -> Integer => 1",
+            "fn main() {",
+            "    let a = 2",
+            "}",
+        ]);
+        let on_declaration = src.find("unused(").unwrap();
+        assert_eq!(refs(&src, on_declaration, Some(true)), all_spans(&src, "unused"));
+        assert!(refs(&src, on_declaration, Some(false)).is_empty());
+    }
+
+    /// 场景 4：光标在空白 / 注释上 —— 空数组，不是错误、也不是碰巧命中某个词。
+    #[test]
+    fn blank_and_comment_positions_return_an_empty_array() {
+        let src = lines(&[
+            "fn f() -> Integer => 1",
+            "// f 在这里只是注释里的字",
+            "",
+            "fn g() -> Integer => 2",
+        ]);
+        // 注释里的 f：词法上是注释，不是引用
+        let in_comment = src.find("// f").unwrap() + 3;
+        assert!(refs(&src, in_comment, Some(true)).is_empty());
+        // 空行位置
+        let blank = src.find("\n\n").unwrap() + 1;
+        assert!(refs(&src, blank, Some(true)).is_empty());
+        // 形参表这种「名字附近但不在任何标识符上」的落点
+        let between = src.find("() ->").unwrap() + 1;
+        assert!(refs(&src, between, Some(true)).is_empty());
+    }
+
+    /// 场景 5：record 字段 / class 方法的**声明**能定位。
+    /// （成员名不是 Name 节点，所以这里只给声明位置；成员访问见下一个用例。）
+    #[test]
+    fn record_field_and_class_method_declarations_are_located() {
+        let src = lines(&[
+            "record User {",
+            "    name: String",
+            "    age: Integer",
+            "}",
+            "class Counter {",
+            "    fn run(self) -> Integer => 1",
+            "}",
+        ]);
+        let field = src.find("name:").unwrap();
+        assert_eq!(
+            refs(&src, field, Some(true)),
+            vec![span_at(&src, field, "name")],
+            "字段声明应能定位到自身"
+        );
+        let method = src.find("run(").unwrap();
+        assert_eq!(
+            refs(&src, method, Some(true)),
+            vec![span_at(&src, method, "run")],
+            "方法声明应能定位到自身"
+        );
+    }
+
+    /// 成员访问的名字不是 Name 节点，resolve 拿不到符号身份：
+    /// 返回空数组，不按名字猜（计划 §2.1）。
+    #[test]
+    fn member_access_returns_empty() {
+        let src = lines(&[
+            "record Todo {",
+            "    title: String",
+            "}",
+            "fn f(todo: Todo) {",
+            "    print(todo.title)",
+            "}",
+        ]);
+        let member = src.find("title)").unwrap();
+        assert!(
+            refs(&src, member, Some(true)).is_empty(),
+            "成员名没有符号身份，不能按名字匹配字段声明"
+        );
+    }
+
+    /// 变量遮蔽同名函数时（计划 §3.5 的 call-aware resolve）：
+    /// \`fn size\` 的引用只含**调用点**，不含那个同名变量。
+    #[test]
+    fn call_site_reference_does_not_leak_into_the_shadowing_variable() {
+        let src = lines(&[
+            "fn size() -> Integer => 10",
+            "let size = 3",
+            "fn main() {",
+            "    print(size())",
+            "    print(size)",
+            "}",
+        ]);
+        let declaration = src.find("fn size").unwrap() + 3;
+        let call = src.find("print(size())").unwrap() + 6;
+        let bare = src.find("print(size)").unwrap() + 6;
+        assert_ne!(call, bare);
+        assert_eq!(
+            refs(&src, declaration, Some(true)),
+            vec![span_at(&src, declaration, "size"), span_at(&src, call, "size")],
+            "调用点算 fn size 的引用，裸名字算变量"
+        );
+        // 反过来：在变量上查，不能把调用点算进去
+        let variable = src.find("let size").unwrap() + 4;
+        assert_eq!(
+            refs(&src, variable, Some(true)),
+            vec![span_at(&src, variable, "size"), span_at(&src, bare, "size")],
+            "变量的引用不含 size() 的调用点"
+        );
+    }
+
+    /// 0004 首字母折叠：getName() 与声明 GetName 是同一个符号。
+    /// range 仍必须盖住**源码里的写法**（调用点是 7 个字符的 getName）。
+    #[test]
+    fn folded_function_name_is_the_same_symbol() {
+        let src = lines(&[
+            "fn GetName() -> Integer => 1",
+            "fn main() {",
+            "    print(getName())",
+            "}",
+        ]);
+        let on_declaration = src.find("GetName").unwrap();
+        let call = src.find("getName()").unwrap();
+        assert_eq!(
+            refs(&src, on_declaration, Some(true)),
+            vec![span_at(&src, on_declaration, "GetName"), span_at(&src, call, "getName")],
+        );
+        assert_eq!(
+            refs(&src, call, Some(true)),
+            refs(&src, on_declaration, Some(true)),
+            "在折叠名的调用点查询应与声明处对称"
+        );
+    }
+
+    /// initialize 必须声明 referencesProvider（形状 === true）。
+    #[test]
+    fn initialize_advertises_references() {
+        let mut state = ServerState::default();
+        let params = json::parse("{}").unwrap();
+        let out = handle("initialize", &params, &mut state, Some(&Json::Num(1.0)));
+        let response = json::parse(&out[0]).expect("initialize 响应要是合法 JSON");
+        let provider = response
+            .get("result")
+            .and_then(|result| result.get("capabilities"))
+            .and_then(|capabilities| capabilities.get("referencesProvider"))
+            .expect("没声明 referencesProvider");
+        assert!(matches!(provider, Json::Bool(true)), "{provider:?}");
+    }
+}
+
