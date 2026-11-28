@@ -74,11 +74,9 @@ fn run_llvm(src: &str, tag: &str) -> Option<String> {
         String::from_utf8_lossy(&object.stderr)
     );
     // `hi_result_record_box` 定义在 cbackend_native.c 里（`Ok(记录)` 的装箱入口），
-    // 所以「只有 Ok(记录) 的产物」同样要链接 native 模块。
-    let uses_native_module = ir.contains("@hi_json_")
-        || ir.contains("@hi_regex_")
-        || ir.contains("@hi_native_")
-        || ir.contains("@hi_result_record_box");
+    // 所以「只有 Ok(记录) 的产物」同样要链接 native 模块——这条判据只有
+    // `henosis::rt::needs_native_module` 一份，不要在测试里另抄一遍。
+    let uses_native_module = henosis::rt::needs_native_module(&ir);
     let native = if uses_native_module {
         match henosis::rt::link_support(&compiler_name()) {
             Ok(lib) => Some(lib),

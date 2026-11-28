@@ -193,30 +193,6 @@ fn uncovered_programs_are_rejected_loudly() {
         silent.join("\n")
     );
 }
-/// **运行输出必须与 C 后端一致。**
-///
-/// `covered_programs_generate_llvm_clang_accepts` 只证明「IR 能被编译」，
-/// 不证明「程序算得对」。这条补上：生成 → clang 链接 → 跑 → 与 C 路径比输出。
-///
-/// 为什么必须有一条这样的测试：`ir_to_llvm` 第一版把块尾表达式漏成「求值后丢弃」，
-/// `fib` 输出 `0` 而不是 `55`——**IR 完全合法、clang 一声不响**。
-/// 只有真的跑起来比对才能发现。
-///
-/// clang 不可用时跳过。
-/// 一份产物是否引用**内嵌的原生运行时**（`henosis-rt` 的 `rt_*` 符号）。
-///
-/// 判据与 `main.rs::c_code_needs_native` 同一份：只有真用到才去解静态库，
-/// 否则每条用例都要多链一次几 MB 的库。
-fn needs_native_lib(code: &str) -> bool {
-    code.contains("rt_time_") || code.contains("rt_regex_") || code.contains("rt_json_")
-}
-
-/// 一份 IR 是否调用 `cbackend_native.c` 的适配层（正则 / JSON）。
-///
-/// 判据与 `main.rs::ir_needs_native_module` 同一份。
-fn needs_native_module(ir: &str) -> bool {
-    ir.contains("@hi_regex_") || ir.contains("@hi_json_") || ir.contains("@hi_native_")
-}
 
 /// 用 clang 把若干输入文件链接成可执行文件；失败时把 stderr 原文带回来。
 fn clang_link(
@@ -273,7 +249,7 @@ fn compare_with_c_backend(
     std::fs::write(&ll, &ir).map_err(|e| format!("写不了 .ll：{e}"))?;
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut inputs = vec![ll.clone(), manifest.join("src/cbackend_runtime.c")];
-    if needs_native_module(&ir) {
+    if henosis::rt::needs_native_module(&ir) {
         inputs.push(manifest.join("src/cbackend_native.c"));
     }
     let native = match native_lib(&ir, name)? {
@@ -324,8 +300,9 @@ fn native_lib(code: &str, name: &str) -> Result<Option<henosis::rt::NativeLib>, 
     // **两个判据都要看**：IR 本身只引用 `@hi_regex_*` 这类适配层符号，`rt_*` 是
     // 由 `cbackend_native.c` 引出来的；只按 `rt_*` 判会漏掉「适配层参与链接」
     // 这条，链接时就是一堆 `undefined reference to rt_json_*`。
-    // 与 `main.rs` 的 `ir.contains("@rt_time_") || uses_native_module` 同口径。
-    if !needs_native_lib(code) && !needs_native_module(code) {
+    // 与 `main.rs` 的 `needs_native_lib(ir) || needs_native_module(ir)` 同口径——
+    // 两个判据都只有 `henosis::rt` 一份，测试里不再自建。
+    if !henosis::rt::needs_native_lib(code) && !henosis::rt::needs_native_module(code) {
         return Ok(None);
     }
     match henosis::rt::link_support("clang") {
@@ -417,7 +394,7 @@ fn run_ir_source(src: &str, label: &str, directory: &Path) -> Result<String, Str
     std::fs::write(&ll, &ir).map_err(|error| format!("写不了 .ll：{error}"))?;
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut inputs = vec![ll, manifest.join("src/cbackend_runtime.c")];
-    if needs_native_module(&ir) {
+    if henosis::rt::needs_native_module(&ir) {
         inputs.push(manifest.join("src/cbackend_native.c"));
     }
     let native = native_lib(&ir, label)?;

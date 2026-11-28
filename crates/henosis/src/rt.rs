@@ -162,6 +162,38 @@ pub fn link_support(compiler: &str) -> Result<NativeLib, String> {
     Ok(NativeLib { dir, args })
 }
 
+/// 产物的文本形式是否引用**内嵌原生运行时**（`henosis-rt` 的 `rt_*` 符号）。
+///
+/// 同时适用于 LLVM IR 与生成的 C：IR 里的 `@rt_time_parse` 与 C 里的
+/// `rt_time_parse` 都含 `rt_time_` 这个子串，所以不必区分文本形式。
+///
+/// **全仓库只有这一份判据。** 以前 `main.rs::c_code_needs_native` 与
+/// `tests/ir_to_llvm_coverage.rs::needs_native_lib` 各写一遍，改一处漏一处；
+/// 现在 `main.rs` 的链接命令与 `tests/*.rs` 自建的 clang 命令都调它。
+pub fn needs_native_lib(artifact: &str) -> bool {
+    artifact.contains("rt_time_") || artifact.contains("rt_regex_") || artifact.contains("rt_json_")
+}
+
+/// 产物的文本形式是否引用 **native 适配层**（定义在 `cbackend_native.c` 里）。
+///
+/// 链接口径：命中就要把 `src/cbackend_native.c` 一起交给编译器。C 路线是把该
+/// 文件内嵌进产物（[`crate::runtime::native_runtime`]），LLVM 路线必须靠这条
+/// 判定单独把它加进链接命令——漏一个符号就是 `undefined reference`。
+///
+/// 符号清单（**只此一处**）：
+/// - `hi_regex_` / `hi_json_` / `hi_native_`：正则、JSON 与原生句柄表的适配层；
+/// - `hi_result_record_box`：`Ok(记录)` 的装箱入口，纯记录载荷的程序也会用到；
+/// - `hi_print_json_value`：Json 值的打印入口（旧直译路径直接调它）。
+///
+/// 同样同时适用于 IR 与 C：`@hi_json_` 与 `hi_json_` 都含后者。
+pub fn needs_native_module(artifact: &str) -> bool {
+    artifact.contains("hi_regex_")
+        || artifact.contains("hi_json_")
+        || artifact.contains("hi_native_")
+        || artifact.contains("hi_result_record_box")
+        || artifact.contains("hi_print_json_value")
+}
+
 /// C 编译器的目标 ABI 分类。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Abi {

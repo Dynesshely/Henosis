@@ -784,8 +784,10 @@ fn run_build(args: &[String]) -> ExitCode {
             }
         });
         // 用到原生模块时把内嵌的 henosis-rt 解到临时目录，链接后随 NativeLib 的 Drop 清理。
-        let uses_native_module = ir_needs_native_module(&ir);
-        let native = match native_rt_for(&compiler, ir.contains("@rt_time_") || uses_native_module) {
+        // 两个判据都来自 `henosis::rt`（唯一一份，测试里自建的 clang 命令也调它们）。
+        let uses_native_module = henosis::rt::needs_native_module(&ir);
+        let needs_native_rt = henosis::rt::needs_native_lib(&ir) || uses_native_module;
+        let native = match native_rt_for(&compiler, needs_native_rt) {
             Ok(value) => value,
             Err(message) => {
                 eprintln!("{message}");
@@ -904,7 +906,7 @@ fn run_build(args: &[String]) -> ExitCode {
             "cc".to_string()
         }
     });
-    let native = match native_rt_for(&compiler, c_code_needs_native(&c_code)) {
+    let native = match native_rt_for(&compiler, henosis::rt::needs_native_lib(&c_code)) {
         Ok(value) => value,
         Err(message) => {
             eprintln!("{message}");
@@ -934,21 +936,6 @@ fn run_build(args: &[String]) -> ExitCode {
     }
     println!("已生成 {exe_path}（C 源码 {c_path}）");
     ExitCode::SUCCESS
-}
-
-/// C 产物是否引用了内嵌运行时（时间 / 正则 / JSON 的 ABI 符号）。
-fn c_code_needs_native(code: &str) -> bool {
-    code.contains("rt_time_") || code.contains("rt_regex_") || code.contains("rt_json_")
-}
-
-/// LLVM 产物是否调用了 native 适配层（其定义在 cbackend_native.c 里）。
-fn ir_needs_native_module(ir: &str) -> bool {
-    ir.contains("@hi_regex_")
-        || ir.contains("@hi_json_")
-        || ir.contains("@hi_native_")
-        // `Ok(记录)` 的装箱入口：定义在 cbackend_native.c，纯记录载荷的程序
-        // （不含 Json.parse）同样要链接这一份。不加就会 undefined reference。
-        || ir.contains("@hi_result_record_box")
 }
 
 /// 用到原生时间库时准备内嵌静态库；ABI 不匹配或没有内嵌库时返回明确错误。
