@@ -40,12 +40,13 @@ try {
     foreach ($name in $Files) {
         $source = Join-Path $root ("examples/runnable/" + $name)
         if (-not (Test-Path $source)) { continue }
-        # 新路径：MIR → LLVM
-        $env:HENOSIS_LLVM_VIA_IR = '1'
+        # 新路径（现在是默认）：MIR → LLVM
         $newBuild = (& $exe build $source "--emit-llvm=$temp/new.ll" "--out=$temp/new.exe" 2>&1 | Out-String).Trim()
-        Remove-Item Env:HENOSIS_LLVM_VIA_IR -ErrorAction SilentlyContinue
-        # 旧路径：AST → LLVM
+        # 旧路径：AST → LLVM，必须显式打开逃生开关，否则默认就是新路径、
+        # 两次构建走同一条路（对比会假绿）。
+        $env:HENOSIS_LLVM_DIRECT = '1'
         $oldBuild = (& $exe build $source "--emit-llvm=$temp/old.ll" "--out=$temp/old.exe" 2>&1 | Out-String).Trim()
+        Remove-Item Env:HENOSIS_LLVM_DIRECT -ErrorAction SilentlyContinue
         $newOk = $newBuild -like '已生成*'
         $oldOk = $oldBuild -like '已生成*'
         if (-not $newOk) {
