@@ -1154,3 +1154,40 @@ fn return_lowers_to_native_return_statements() {
     assert!(ll.contains("ret void"), "LLVM 没有生成 ret void：\n{ll}");
 }
 
+/// 函数返回 Map 后直接打印：**值槽的打印回调（hi_valprint_N）必须选对**。
+///
+/// 缺陷原貌（2026-11-28）：解释器输出 `{a: 1, b: 2}`，两个原生后端都输出
+/// `{a: null, b: null}`。看起来像「返回值丢了载荷」，实际**载荷一直在**——
+/// `make().length` 是 2、`make().keys()` 也对。真正缺的是打印回调：
+/// Map 的值槽是带标签的 hi_val，打印时按 V 的静态类型选 `hi_valprint_N`；
+/// 而两个后端都只从「变量登记」反推 V，没有处理「V 来自函数返回标注」这一支，
+/// 于是回调传 NULL，运行时按 `"null"` 落地。
+///
+/// 判据只能用解释器：两个原生后端在这里是**一起错**的。
+const MAP_RETURN: &str = r#"fn make() -> Map<String, Integer> {
+    let n = {
+        "a": 1
+        "b": 2
+    }
+    n
+}
+
+fn one() -> Map<String, Integer> {
+    {
+        "only": 7
+    }
+}
+
+print(make())
+print(one())
+"#;
+
+#[test]
+fn map_return_runs_three_way() {
+    let expected = henosis::eval::run(MAP_RETURN).expect("解释器执行失败");
+    assert_eq!(
+        expected, "{a: 1, b: 2}\n{only: 7}\n",
+        "函数返回 Map 的语义基准变了：{expected:?}"
+    );
+    run_three_way("map-return", MAP_RETURN);
+}

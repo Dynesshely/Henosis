@@ -55,6 +55,14 @@ struct Generator {
     functions: std::collections::HashSet<String>,
     /// 用户函数的返回 C 类型（打印调用结果时要用）。
     function_returns: HashMap<String, String>,
+    /// 槽 → Map 的值类型（C 表示）。打印 Map 时它是值槽打印器 hi_valprint_N 的选择依据。
+    map_values: HashMap<u32, String>,
+    /// 函数名 → 返回的 Map 的值类型（C 表示）。
+    fn_map_values: HashMap<String, String>,
+    /// 值打印器：V 的 C 类型 → 已生成的函数名（每个 V 只生成一份）。
+    val_printers: HashMap<String, String>,
+    /// 已生成的值打印器定义（与旧路径同位置：紧贴 int main 之前）。
+    val_printer_defs: Vec<String>,
     /// 静态数组（`[10, 20, 30]` 这类整数字面量列表）→ (数组名, 元素文本)。
     arrays: Vec<(String, Vec<String>)>,
     /// 记录的 C 布局：名字 → [(字段名, C 类型)]。
@@ -120,6 +128,12 @@ impl Generator {
             self.functions.insert(function.name.clone());
             self.function_returns
                 .insert(function.name.clone(), Self::ctype(function.ret.clone()));
+            // 返回 Map 的函数：值类型 V 在 MIR 里是确定的（Ty::Map 的第二个分量），
+            // 打印结果时用它选值槽打印器——不需要像旧路径那样按 AST 反推。
+            if let Ty::Map(_, value) = &function.ret {
+                let value_ty = self.param_ctype((**value).clone());
+                self.fn_map_values.insert(function.name.clone(), value_ty);
+            }
         }
         // 记录与类的布局：class 用 `hi_cls_<Name>` 作 C 类型名（旧路径同口径）。
         for layout in &mir.types {
@@ -327,6 +341,10 @@ impl Generator {
         // 与旧路径一致——test 块在正常运行时跳过，产物只有 `hi_init()` + `return 0`。
         let empty_entry = Block::default();
         let body = entry_body.unwrap_or(&empty_entry);
+        // 值槽打印器：位置与旧路径同口径——排在所有函数之后、int main 之前。
+        // 它们可能在**生成 main 的过程中**才被用到（例子就是 print(make())），
+        // 所以先记下插入点，等 main 生成完再回填。
+        let val_printer_at = self.lines.len();
         self.line("int main(void) {");
         self.indent += 1;
         self.line("hi_init();");
@@ -337,6 +355,16 @@ impl Generator {
         self.line("return 0;");
         self.indent -= 1;
         self.line("}");
+        // 回填值槽打印器（与旧路径同形：每个 def 按行铺开，不留多余空行）
+        let mut defs: Vec<String> = Vec::new();
+        for def in std::mem::take(&mut self.val_printer_defs) {
+            for line in def.lines() {
+                defs.push(line.to_string());
+            }
+        }
+        if !defs.is_empty() {
+            self.lines.splice(val_printer_at..val_printer_at, defs);
+        }
         Ok(())
     }
 
@@ -656,12 +684,32 @@ impl Generator {
     }
 
     /// 返回类型的零值（旧路径的 default_return 同口径）。
+    ///
+    /// **必须与 `cbackend::default_return` 同一张表**：聚合类型的零值不是 `0`，
+    /// 写成 `0` 时 C 侧直接报「invalid initializer」。这张表缺 `hi_map` 的那次，
+    /// 兜底 return 就和旧路径的产物差一行（34-map-return 就是这么暴露的）。
     fn default_return(&self, ctype: &str) -> String {
         match ctype {
             "const char*" => "\"\"".to_string(),
             "hi_float" => "0.0".to_string(),
+            "hi_ilist" => "(hi_ilist){ 0, 0 }".to_string(),
+            "hi_slist" => "(hi_slist){ 0, 0 }".to_string(),
+            "hi_rlist" => "(hi_rlist){ 0, 0 }".to_string(),
+            "hi_map" => "(hi_map){ 0, 0, 0 }".to_string(),
+            "hi_datetime" => "(hi_datetime){ 0, 0 }".to_string(),
+            "hi_duration" => "(hi_duration){ 0 }".to_string(),
+            "hi_vlist" => "(hi_vlist){ 0, 0 }".to_string(),
+            "hi_dt_result" => "(hi_dt_result){ 0, { 0, 0 }, 0 }".to_string(),
+            "hi_str_result" => "(hi_str_result){ 0, 0, 0 }".to_string(),
+            "hi_slist_result" => "(hi_slist_result){ 0, { 0, 0 }, 0 }".to_string(),
+            "hi_opt_int" => "(hi_opt_int){ 0, 0 }".to_string(),
+            "hi_opt_str" => "(hi_opt_str){ 0, 0 }".to_string(),
             // 旧路径对 hi_result 用 4 个零初始化（`return (hi_result){ 0, 0, 0, 0 };`）。
             "hi_result" => "(hi_result){ 0, 0, 0, 0 }".to_string(),
+            "hi_regex_result" => "(hi_regex_result){ 0, 0, 0 }".to_string(),
+            "hi_json_result" => "(hi_json_result){ 0, 0, 0, 0, 0, 0 }".to_string(),
+            "hi_json_str_result" => "(hi_json_str_result){ 0, 0, 0, 0, 0, 0 }".to_string(),
+            "hi_json_error" => "(hi_json_error){ 0, 0, 0, 0 }".to_string(),
             _ => "0".to_string(),
         }
     }
@@ -703,6 +751,7 @@ impl Generator {
                     }
                 }
                 self.names.insert(slot.0, name.clone());
+                self.record_map_value(*slot, mir);
                 // 类型：`?` 的载荷是 hi_result.value 字段，类型要根据外层函数返回类型推断；
                 // 目前先按 hi_int 落地（整型 Result 覆盖 11-result；其它类型下一批）。
                 let ctype = self
@@ -732,6 +781,7 @@ impl Generator {
                 } else if let Some(ty) = self.infer_value_ctype(value) {
                     self.slot_types.insert(slot.0, ty);
                 }
+                self.record_map_value(*slot, mir);
                 // 初值是闭包的变量不生成 C 变量：旧路径把 lambda 变量直接当函数名用
                 // （`let add = (a, b) => ...` 之后 `add(2, 3)` 生成 `hi_lam_3(2, 3)`，
                 // 中间没有 `add` 这个 C 变量）。生成它反而会让产物多一行、且与旧路径不同形。
@@ -1677,6 +1727,27 @@ impl Generator {
             }
         }
         let arg_code = self.emit_value(&arg.value)?;
+        // Map：值槽打印器由 MIR 里的值类型决定（与旧路径同形）。
+        //
+        // 旧路径的产物形状是「语句表达式 + 值打印器回调」：
+        //   ({ hi_map hi_t1 = make();
+        //      hi_print_map_fields(hi_t1.len, hi_t1.keys, hi_t1.values, hi_valprint_0); 0; });
+        //
+        // **不能拿不到 V 就退化成 nullptr**——那会让运行时按 "null" 落地，
+        // 看起来像「函数返回值丢了载荷」。拿不到就不传（旧路径同形），
+        // 但 V 在 MIR 里是可得的（Ty::Map 的第二个分量），正常程序不会走到那一支。
+        if self.value_ctype(&arg.value) == "hi_map" {
+            let value_ty = self.map_value_of(&arg.value);
+            let printer = match value_ty {
+                Some(ty) => self.val_printer(&ty)?,
+                None => "0".to_string(),
+            };
+            self.temp_seq += 1;
+            let holder = format!("hi_t{}", self.temp_seq);
+            return Ok(format!(
+                "({{ hi_map {holder} = {arg_code}; hi_print_map_fields({holder}.len, {holder}.keys, {holder}.values, {printer}); 0; }}); hi_nl();"
+            ));
+        }
         // 打印函数按**实参类型**选：字面量直接看，读槽看槽的 C 类型。
         let printed = match &arg.value {
             Value::Literal(Literal::Int(_)) => "hi_print_int",
@@ -1883,6 +1954,70 @@ impl Generator {
     }
 
     /// 一个值的 C 类型（用于 switch 的临时量与字段选择）。
+    /// 登记一个槽的 Map 值类型（MIR 里 Ty::Map 的第二个分量）。
+    ///
+    /// 打印 Map 时要生成值槽打印器 hi_valprint_N；它的形状由 V 的 C 类型决定。
+    /// 这个类型在 MIR 里是确定的，不需要像旧路径那样按 AST 反推。
+    fn record_map_value(&mut self, slot: crate::ir::SymbolId, mir: &Mir) {
+        if let Some(Ty::Map(_, value)) = mir.slot_type(slot) {
+            let value_ty = self.param_ctype((**value).clone());
+            self.map_values.insert(slot.0, value_ty);
+        }
+    }
+
+    /// 一个 Map 值的值类型（C 表示）。拿不到就 None。
+    fn map_value_of(&self, value: &Value) -> Option<String> {
+        match value {
+            Value::Load(Place::Slot(slot)) => self.map_values.get(&slot.0).cloned(),
+            Value::Call {
+                callee: Callee::Function { name, .. },
+                ..
+            } => self.fn_map_values.get(name).cloned(),
+            // 字面量：值的形态决定 V（与旧路径同一套判定：必须同为一种类型）
+            Value::Map { entries, .. } => {
+                let (_, first) = entries.first()?;
+                let ty = self.value_ctype(first);
+                for (_, value) in entries {
+                    if self.value_ctype(value) != ty {
+                        return None;
+                    }
+                }
+                Some(ty)
+            }
+            _ => None,
+        }
+    }
+
+    /// V 的值打印器：`static void hi_valprint_N(const hi_val *v)`，给 hi_print_map_fields 当回调。
+    ///
+    /// 与旧路径**逐字同形**（函数名按首次使用顺序编号、函数体一致），否则
+    /// `ir_path_parity` 的产物会漂。记录值的打印函数只有生成代码能给——
+    /// 运行时不知道记录长什么样。
+    fn val_printer(&mut self, ctype: &str) -> Result<String, String> {
+        if let Some(name) = self.val_printers.get(ctype) {
+            return Ok(name.clone());
+        }
+        let name = format!("hi_valprint_{}", self.val_printers.len());
+        let body = match ctype {
+            "hi_int" => "    hi_print_int(v->i);".to_string(),
+            "hi_float" => "    hi_print_float(v->f);".to_string(),
+            "int" => "    hi_print_bool((int)v->i);".to_string(),
+            "const char*" => "    hi_print_str(hi_val_text_of(v));".to_string(),
+            other if self.record_layouts.iter().any(|(name, _)| name == other) => {
+                format!("    hi_print_{other}(*(const {other} *)v->p);")
+            }
+            other => {
+                return Err(format!(
+                    "ir_to_c 暂不支持打印值为 {other} 的 Map（只支持 Integer / Number / Boolean / Text / 记录）"
+                ))
+            }
+        };
+        self.val_printer_defs
+            .push(format!("static void {name}(const hi_val *v) {{\n{body}\n}}\n"));
+        self.val_printers.insert(ctype.to_string(), name.clone());
+        Ok(name)
+    }
+
     fn value_ctype(&self, value: &Value) -> String {
         match value {
             Value::Literal(Literal::Int(_)) => "hi_int".to_string(),

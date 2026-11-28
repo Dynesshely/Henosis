@@ -4281,6 +4281,16 @@ impl<'a> Llvm<'a> {
                         .and_then(|p| p.children.first())?;
                     return self.entry_value_llvm(entries);
                 }
+                // 用户函数返回 Map：V 来自它的返回标注（登记签名时已填进 fn_map_values）。
+                //
+                // 与 C 后端那一处同一条缺陷：少了这一格，`print(make())` 拿不到 V，
+                // 打印回调传 null，运行时按 "null" 落地。载荷本身没丢——
+                // `make().length` / `make().keys()` 都是对的。
+                if callee.kind == NodeKind::Name {
+                    let name = callee.text.clone()?;
+                    let target = self.call_target(&name, node).unwrap_or(name);
+                    return self.fn_map_values.get(&target).cloned();
+                }
                 if callee.kind != NodeKind::Member {
                     return None;
                 }

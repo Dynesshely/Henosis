@@ -735,6 +735,16 @@ impl<'a> Backend<'a> {
                         .and_then(|p| p.children.first())?;
                     return self.entry_value_ctype(entries);
                 }
+                // 用户函数返回 Map：V 来自它的返回标注（登记签名时已填进 fn_map_values）。
+                //
+                // 少了这一格，`print(make())` 拿不到 V——打印回调只能传 NULL，
+                // 运行时按 "null" 落地。这**不是**返回值丢了载荷：同一份 hi_map
+                // 的 len / keys 都还在（`make().length` 能打出 2）。
+                if callee.kind == NodeKind::Name {
+                    let name = callee.text.clone()?;
+                    let target = self.call_target(&name, node).unwrap_or(name);
+                    return self.fn_map_values.get(&target).cloned();
+                }
                 if callee.kind != NodeKind::Member {
                     return None;
                 }
