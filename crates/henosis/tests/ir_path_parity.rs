@@ -84,6 +84,10 @@ const COVERED: &[&str] = &[
     // 而解释器照常跑。同一轮还把「块尾赋值」统一成 `Value::Assign`——否则
     // 「前导有副作用 + 尾值另有表达式」的块两个后端各自猜错（42 / 1 / 1）。
     "39-comptime-statement.henosis",
+    // 闭包别名（F-3）：`let g = f` 是**值拷贝**。下降侧按「同一个 id、不同槽」登记，
+    // MIR 的 `Callee::Closure { id, slot }` 把调用点的槽带下来——按 id 反查槽会读到
+    // 原始绑定，`f` 重新赋值后 `g(1)` 就调错实例（2026-11-28 的三路实测）。
+    "40-closure-alias.henosis",
 ];
 
 fn runnable(name: &str) -> Option<String> {

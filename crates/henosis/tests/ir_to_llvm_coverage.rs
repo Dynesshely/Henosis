@@ -78,6 +78,9 @@ const COVERED: &[&str] = &[
     // 不认 `Macro`，语句位置的块落进兜底报错。这条用例同时钉住「块尾赋值统一成
     // `Value::Assign`」——否则「前导有副作用 + 尾值另有表达式」的块三路分裂。
     "39-comptime-statement.henosis",
+    // 闭包别名（F-3）：别名槽必须登记成 `%hi_closure`（16 字节聚合），
+    // 否则按 `Unknown → i64` 落成 8 字节槽，IR 合法但运行读到垃圾。
+    "40-closure-alias.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。

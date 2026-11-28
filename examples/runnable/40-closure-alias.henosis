@@ -1,0 +1,42 @@
+// intent: 闭包别名（`let g = f`）是**值拷贝**，不是换名字
+// shows: 别名可调用 / 别名链 / 源变量重赋值不影响别名 / 环境快照照旧 / 别名在函数里
+let f = (x) => x + 1
+let g = f
+print(g(41))
+
+// 别名链：`let h = g` 也连得上（登记的是「同一个闭包」，不是按名字查表）。
+let h = g
+print(h(1))
+
+// 值拷贝：f 之后被赋成另一个闭包，g 仍是**赋值那一刻**的那一个。
+var f2 = (x) => x + 1
+var g2 = f2
+f2 = (x) => x * 100
+print(g2(1))
+print(f2(1))
+
+// 环境也按值拷贝：别名拿到的是原闭包在**构造点**的快照。
+// inc 冻结 a = 1；a 改成 100 之后新建的闭包才看到 100。
+fn make() -> Integer {
+    var a     = 1
+    var inc   = (x) => x + a
+    let first = inc
+    a          = 100
+    inc        = (x) => x + a
+    let second = inc
+    first(0) + second(0)
+}
+print(make())
+
+// 别名在函数里当被调用者：走的是闭包调用（从槽里取环境），不是普通函数调用。
+fn applyAlias(n: Integer) -> Integer {
+    g(n)
+}
+print(applyAlias(9))
+
+// 别名也能在 lambda 里引出：它引用的是外层的闭包槽，按捕获处理。
+let twice     = (x: Integer) -> Integer {
+    let alias = f
+    alias(alias(x))
+}
+print(twice(40))

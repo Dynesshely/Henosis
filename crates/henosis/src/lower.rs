@@ -169,6 +169,11 @@ pub struct Lowerer<'a> {
     /// 已知的类型名（record / class / interface）：调用这些名字是构造，不是函数调用。
     type_names: HashSet<String>,
     /// 这些槽里存的是闭包 → 调用它们时要生成 `Callee::Closure`。
+    ///
+    /// 允许多个槽指向同一个 id：`let g = f` 是**值拷贝**（语义见
+    /// `note_closure_binding`），`g` 有自己的槽，但装的是同一个闭包字面量。
+    /// 调用点必须带着**自己的槽**进 MIR（`Callee::Closure { id, slot }`），
+    /// 否则别名会去读原始绑定的槽。
     closure_slots: HashMap<SymbolId, crate::ir::ClosureId>,
     /// 未标注返回类型的**顶层函数**结算后的返回类型（键是节点起始 token）。
     ///
@@ -847,9 +852,89 @@ impl<'a> Lowerer<'a> {
     }
 
     /// 记下「这个槽里存的是哪个闭包」，供后续 `add(2, 3)` 认出是闭包调用。
+    ///
+    /// 三种输入，三种动作：
+    ///
+    /// | 初值 / 右值 | 动作 |
+    /// |---|---|
+    /// | lambda 字面量 | 登记 `槽 → 新 id` |
+    /// | 读一个「装着闭包值的槽」 | 登记**同一个 id**（别名） |
+    /// | 其它（含复合赋值后的结果） | 注销该槽 |
+    ///
+    /// ## 别名的语义是「值拷贝」，不是「换个名字」
+    ///
+    /// 2026-11-28 用解释器逐条实测过（这是语义凭证，实现必须跟着它走）：
+    ///
+    /// ```henosis
+    /// var f = (x) => x + 1
+    /// var g = f
+    /// f = (x) => x * 100
+    /// print(g(1))     // 2   —— g 拿的是**赋值那一刻**的闭包值
+    /// print(f(1))     // 100
+    /// ```
+    ///
+    /// 还有两条同批实测：
+    ///
+    /// - `f = 42`（重新赋值成非闭包）之后 `g(1)` 仍是 `2` —— 别名不受源槽后续变化影响；
+    /// - 环境也是按值拷贝的：`var a = 1; var inc = (x) => x + a; a = 10; let g = inc;
+    ///   g(0)` 是 `1`（g 拿到的是 inc 构造点那份快照，不是 `a` 的当前值）。
+    ///
+    /// 所以别名登记的是「同一个闭包 id + 一个**不同的槽**」，而调用点必须从
+    /// **自己的槽**里取值（`Callee::Closure { slot }`）。若只按 id 反查一个「规范槽」，
+    /// 上面那段 `g(1)` 会挑到 `f` 的槽，读到重新赋值后的 `100`。
+    ///
+    /// 反过来，`f` 被重新赋值成非闭包时**自己的登记**要注销——否则 `f(1)` 会被
+    /// 当成闭包调用去读一个整数槽（`g` 不受影响：它自己的槽里仍是那个闭包值）。
+    ///
+    /// 只认「直接读槽」这一种别名形态。更深的包装（`let g = if c then f else h`、
+    /// `let g = cond.then(f)`）不登记——调用点会明确报「未知函数 g」，不静默降级。
     fn note_closure_binding(&mut self, slot: SymbolId, value: &Value) {
-        if let Value::Closure { id, .. } = value {
-            self.closure_slots.insert(slot, *id);
+        let id = match value {
+            Value::Closure { id, .. } => Some(*id),
+            // `let g = f` / `g = f`：初值就是读槽。源槽装着闭包时，`g` 拿到的是
+            // 同一个闭包（函数 + 环境快照都按值拷贝，见上）。
+            Value::Load(crate::ir::Place::Slot(source)) => {
+                self.closure_slots.get(source).copied()
+            }
+            _ => None,
+        };
+        match id {
+            Some(id) => {
+                self.closure_slots.insert(slot, id);
+            }
+            None => {
+                self.closure_slots.remove(&slot);
+            }
+        }
+    }
+
+    /// 赋值落定后同步「这个槽是不是闭包绑定」。
+    ///
+    /// 判据与 `note_closure_binding` 同一份，只多一条「复合赋值的结果必然不是闭包」：
+    ///
+    /// ```henosis
+    /// var f = (x) => x + 1
+    /// f = 42          // 之后 f 不再是闭包；`f(1)` 要报「未知函数 f」，
+    ///                 // 不能去读一个整数槽再间接调用
+    /// ```
+    ///
+    /// (`g = f` 这类**别名赋值**与 `let g = f` 同义——2026-11-28 解释器实测两者的
+    /// 可观察行为一致：`g` 拿到的是赋值那一刻的闭包值。)
+    fn note_assignment_binding(
+        &mut self,
+        target: &crate::ir::Place,
+        op: Option<BinOp>,
+        value: &Value,
+    ) {
+        let crate::ir::Place::Slot(slot) = target else {
+            return;
+        };
+        match op {
+            // 复合赋值是「读 - 算 - 写」，结果必然不是闭包。
+            Some(_) => {
+                self.closure_slots.remove(slot);
+            }
+            None => self.note_closure_binding(*slot, value),
         }
     }
 
@@ -1443,10 +1528,14 @@ impl<'a> Lowerer<'a> {
             .children
             .get(1)
             .ok_or_else(|| self.err(expr, "赋值缺少右值"))?;
+        let target = self.lower_place(target)?;
+        let value = self.lower_value(value)?;
+        // `f = (x) => …` / `g = f` / `f = 42`：赋完值后槽的「闭包身份」要跟着变。
+        self.note_assignment_binding(&target, op, &value);
         Ok(Stmt::Assign {
-            target: self.lower_place(target)?,
+            target,
             op,
-            value: self.lower_value(value)?,
+            value,
             origin: self.origin_of(stmt),
         })
     }
@@ -1894,9 +1983,14 @@ impl<'a> Lowerer<'a> {
                         .children
                         .get(1)
                         .ok_or_else(|| self.err(node, "赋值缺少右值"))?;
+                    let target = self.lower_place(target)?;
+                    let value = self.lower_value(value)?;
+                    // 表达式位置的赋值同样是「闭包身份可能变了」（这里 op 恒为 None，
+                    // 复合赋值在上面已明确拒绝）。
+                    self.note_assignment_binding(&target, None, &value);
                     return Ok(Value::Assign {
-                        target: self.lower_place(target)?,
-                        value: Box::new(self.lower_value(value)?),
+                        target,
+                        value: Box::new(value),
                         origin: self.origin_of(node),
                     });
                 }
@@ -2260,13 +2354,19 @@ impl<'a> Lowerer<'a> {
                 // 调用顺序：先看是不是「绑定了闭包的变量」，再看是不是构造器，最后才是函数。
                 // 闭包变量优先：`let add = (a, b) => ...` 之后 `add(2, 3)` 是闭包调用，
                 // 而函数表里根本没有 `add`。
-                let closure_slot = self
-                    .resolve(&name)
-                    .and_then(|slot| self.closure_slots.get(&slot).copied());
+                // 槽与 id 都要：**槽决定从哪一格取闭包值**（别名 `let g = f` 之后
+                // `g(1)` 必须读 `g` 的槽，不能读 `f` 的），id 决定形状（返回类型 /
+                // 形参个数 / 环境布局）。同一条闭包可以有多个槽（原始绑定 + 各层别名）。
+                let closure_slot = self.resolve(&name).and_then(|slot| {
+                    self.closure_slots
+                        .get(&slot)
+                        .copied()
+                        .map(|id| (slot, id))
+                });
                 // 闭包在**调用位置**被引用，也是「内层用到了外层的值」，同样要登记捕获。
                 //
-                // 只按 `Callee::Closure(id)` 生成调用是不够的：id 指不到任何槽，
-                // 生成期要靠 `captured` 才知道「要调的那个闭包值在环境的哪一格」。
+                // 只按 `Callee::Closure { id, .. }` 生成调用是不够的：调用位置的槽还得进
+                // `captured`，生成期才知道「要调的那个闭包值在环境的哪一格」。
                 // 调用位置不登记，内层环境里就没有它（0035 §3.5 第 4、5 条）。
                 //
                 // 判据先看 `closure_slots`：普通函数名根本不在作用域里（`resolve` 返回 `None`），
@@ -2275,7 +2375,7 @@ impl<'a> Lowerer<'a> {
                     self.resolve_and_capture(&name);
                 }
                 let callee = match closure_slot {
-                    Some(id) => crate::ir::Callee::Closure(id),
+                    Some((slot, id)) => crate::ir::Callee::Closure { id, slot },
                     None if self.type_names.contains(&name) => {
                         crate::ir::Callee::Construct(name)
                     }
@@ -3069,6 +3169,7 @@ impl<'a> Lowerer<'a> {
             .ok_or_else(|| self.err(node, "赋值缺少右值"))?;
         let place = self.lower_place(target)?;
         let value = self.lower_value(value)?;
+        self.note_assignment_binding(&place, assign, &value);
         Ok(Some(Stmt::Assign {
             target: place,
             op: assign,
