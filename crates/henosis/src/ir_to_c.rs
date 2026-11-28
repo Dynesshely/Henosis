@@ -117,6 +117,18 @@ struct Generator {
     arrays: Vec<(String, Vec<String>)>,
     /// 记录的 C 布局：名字 → [(字段名, C 类型)]。
     record_layouts: Vec<(String, Vec<(String, String)>)>,
+    /// 记录字段的**声明类型**（MIR 的 `TypeLayout.fields`）：名字 → [(字段名, Ty)]。
+    ///
+    /// 带目标记录的 `Json.parse` 要按声明类型选 `hi_json_field_*` 提取器，并判断是否可空；
+    /// 只看 `record_layouts` 不够——那里只剩 C 类型，`hi_int` 分不清 Integer 与可空。
+    record_declared: HashMap<String, Vec<(String, crate::ir::Ty)>>,
+    /// 「Ok 载荷是记录」的结果槽 → 记录名。
+    ///
+    /// `let loaded: Result<Order, JsonError> = …` 里的 `Order` 只在**声明注解**上
+    /// （`Stmt::Decl.ty`）；`Callee::Builtin{Json, parse}` 的 MIR 里没有目标类型。
+    /// 所以生成侧在 `Decl` 处把这条信息记下来，switch 绑定 Ok/Err 载荷时据此选类型：
+    /// Ok 走 `.obj` 里的记录实例，Err 走 `.obj` 里的 `hi_json_error`。
+    slot_record_result: HashMap<u32, String>,
     /// 类的 C 布局：`hi_cls_<Name>` → [(字段名, C 类型)]。
     class_layouts: Vec<(String, Vec<(String, String)>)>,
     /// 类方法：按声明顺序发射。
@@ -279,6 +291,15 @@ impl Generator {
                 self.class_layouts.push((format!("hi_cls_{}", layout.name), fields));
             } else {
                 self.record_layouts.push((layout.name.clone(), fields));
+                // 声明类型另存一份：带目标记录的 Json.parse 要按它选提取器 / 判可空。
+                self.record_declared.insert(
+                    layout.name.clone(),
+                    layout
+                        .fields
+                        .iter()
+                        .map(|field| (field.name.clone(), field.ty.clone()))
+                        .collect(),
+                );
             }
 
             // 方法表：类方法落成 `hi_cls_<Name>_<method>(hi_cls_<Name> self, ...)`。
@@ -1230,7 +1251,26 @@ impl Generator {
             // 入口里的顶层变量：被函数引用的已经提升成 static，这里只赋值；
             // 没被引用的留在局部（与旧路径同形）。
             // 显式声明（MIR 的 Decl）：`let v = ...?` 之类。
-            Stmt::Decl { slot, name, init, .. } => {
+            Stmt::Decl { slot, name, ty, init, .. } => {
+                // 带目标记录的 `Json.parse`：目标类型**只在声明注解上**
+                // （`Callee::Builtin{Json, parse}` 的 MIR 里没有 Ok 类型），
+                // 所以这里是全管线唯一还看得见 `Result<记录, JsonError>` 的地方。
+                //
+                // 不分流就会退化成「解析成 JSON 树就当 Ok」，于是
+                // `let loaded: Result<Order, JsonError> = Json.parse(r#"{"id": 1}"#")`
+                // 在类型不符时**静默走 Ok 分支**——比编译失败危险得多。
+                if let Some(record) = self.record_result_target(ty) {
+                    let code = match self.typed_json_parse_source(init.as_ref()) {
+                        Some(argument) => self.emit_typed_json_parse(&record, argument)?,
+                        None => match init {
+                            Some(init) => self.emit_value(init)?,
+                            None => "0".to_string(),
+                        },
+                    };
+                    self.register_record_result(*slot, name, &record);
+                    self.line(format!("hi_result {name} = {code};"));
+                    return Ok(());
+                }
                 let code = match init {
                     Some(init) => self.emit_value(init)?,
                     None => "0".to_string(),
@@ -1291,6 +1331,33 @@ impl Generator {
                         "hi_runtime_error({line}, \"闭包不能修改外层绑定 {shown}；要共享状态请用 Cell\");"
                     ));
                     return Ok(());
+                }
+                // 顶层 `let 名: Result<记录, JsonError> = …` 在 MIR 里落成 **Assign**
+                // （不是 Decl）：`Stmt::Assign` 自己没有 `ty` 字段，注解类型在
+                // `mir.globals` 那张表上——那是顶层声明唯一的类型来源。
+                // 不看它的话，顶层这条声明永远走树解析，于是「类型不符」静默变成 Ok。
+                if !self.declared.contains(&slot.0) {
+                    let declared = mir
+                        .globals
+                        .iter()
+                        .find(|global| global.name == name)
+                        .map(|global| global.ty.clone());
+                    let record = declared
+                        .as_ref()
+                        .and_then(|ty| self.record_result_target(ty));
+                    if let Some(record) = record {
+                        let code = match self.typed_json_parse_source(Some(value)) {
+                            Some(argument) => self.emit_typed_json_parse(&record, argument)?,
+                            None => self.emit_value(value)?,
+                        };
+                        self.register_record_result(*slot, &name, &record);
+                        if self.hoisted.iter().any(|(_, n)| *n == name) {
+                            self.line(format!("{name} = {code};"));
+                        } else {
+                            self.line(format!("hi_result {name} = {code};"));
+                        }
+                        return Ok(());
+                    }
                 }
                 let code = self.emit_value(value)?;
                 // 类型：优先查 MIR，查不到才退回生成器推断（与 Decl 同一套优先级）。
@@ -1602,9 +1669,10 @@ impl Generator {
             Stmt::Switch { scrutinee, arms, .. } => {
                 let subject = self.emit_value(scrutinee)?;
                 // 被匹配值先落到一个临时量（多个分支要复用它）。
-                self.temp_seq += 1;
-                let binder = format!("hi_t{}", self.temp_seq);
+                let binder = self.fresh_temp();
                 let subject_type = self.value_ctype(scrutinee)?;
+                // `Result<记录, JsonError>` 的载荷在 `.obj` 里，不在 `.value` / `.error` 里。
+                let record_ok = self.match_record_ok(scrutinee);
                 self.line(format!("{subject_type} {binder} = {subject};"));
                 for (index, arm) in arms.iter().enumerate() {
                     let cond = self.match_condition(&binder, &subject_type, &arm.pattern)?;
@@ -1614,30 +1682,10 @@ impl Generator {
                         self.line(format!("}} else if ({cond}) {{"));
                     }
                     self.indent += 1;
-                    if let Some((slot, name)) = Self::payload_of(&arm.pattern) {
-                        // `_` 在 C 里是保留标识符，旧路径把它写成 `__`（C 侧同理）。
-                        let name = if name == "_" { "__".to_string() } else { name };
-                        self.names.insert(slot.0, name.clone());
-                        let field = self.payload_field(&subject_type, &arm.pattern);
-                        self.slot_types.insert(slot.0, field.clone());
-                        // Ok 的载荷是 `.value`、Err 的是 `.error`。
-                        let field_name = match &arm.pattern {
-                            crate::ir::Pattern::Variant { name, .. } if name == "Err" => "error",
-                            _ => "value",
-                        };
-                        // `hi_json_result` 的 Err 载荷要重组成聚合字面量（旧路径同形）。
-                        if field == "hi_json_error" {
-                            self.line(format!(
-                                "{field} {name} = {{ {binder}.error, {binder}.path, {binder}.position, {binder}.has_position }};"
-                            ));
-                        } else if field.ends_with(" *") {
-                            // 指针声明有两种既存写法，必须分别复现：
-                            //   `hi_regex *re`  —— 类型文本以 " *" 结尾时直接拼名字；
-                            //   `const char* e` —— 其余情况类型与名字之间留一个空格。
-                            self.line(format!("{field}{name} = {binder}.{field_name};"));
-                        } else {
-                            self.line(format!("{field} {name} = {binder}.{field_name};"));
-                        }
+                    if let Some(line) =
+                        self.bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref())
+                    {
+                        self.line(line);
                     }
                     self.emit_match_body(&arm.body, mir)?;
                     self.indent -= 1;
@@ -2060,6 +2108,12 @@ impl Generator {
             // - print 位置：展开成一串 `hi_print_*(...); hi_nl();`，见 emit_interpolation。
             // 旧路径就是这两条不同的发射路径。
             Value::Interpolate { parts, .. } => self.emit_interpolation_value(parts),
+            // 值位置的 switch（`let v = switch …`）：落到 GNU 语句表达式。
+            //
+            // C 没有「表达式级 switch」，而语句表达式里可以有 `if`——先在临时量里装
+            // 被匹配值，再逐分支 `if / else if`，命中那一支把值写进结果临时量。
+            // 与 `Value::If` 同一条思路，产物形状也一致。
+            Value::Match { scrutinee, arms, .. } => self.emit_match_value(scrutinee, arms),
             other => Err(format!("ir_to_c 尚未支持值：{other:?}")),
         }
     }
@@ -2150,6 +2204,10 @@ impl Generator {
                 // 错误载荷取值：`Err(e)` 绑定的 `e` 在 C 里就是 `const char*`，
                 // `e.message()` 是**恒等取值**（旧路径与 LLVM 侧同一条语义）。
                 ("const char*", "message") => value.clone(),
+                // `JsonError`：`e.message()` 是 `e.message` 字段，`e.path` 也是字段。
+                // 旧路径同一结论（cbackend 的 `json_errors` 分支）。
+                ("hi_json_error", "message") => format!("{value}.message"),
+                ("hi_json_error", "path") => format!("{value}.path"),
                 // `.to(.upper)` / `.to(.lower)`：实参是 DotName，在 IR 里是
                 // `Literal::Text("upper")`（lower 的 DotName 分支），这里剥掉点号比对。
                 ("const char*", "to") => {
@@ -2440,6 +2498,24 @@ impl Generator {
                     None => return Err(format!("`{name}` 缺少载荷")),
                 };
                 let is_err = if name == "Err" { 1 } else { 0 };
+                // `Ok(记录)` 的载荷不能塞进 `hi_int value`：那会生成
+                // `(hi_result){ 0, (Order){…}, 0 }`——clang 直接报
+                // 「initializing 'hi_int' with an expression of incompatible type 'Order'」。
+                // 记录载荷要拷进句柄表管理的一块存储，`obj` 槽指向它（旧路径同形）。
+                if is_err == 0 {
+                    let payload_ty = args
+                        .first()
+                        .and_then(|arg| self.value_ctype_opt(&arg.value));
+                    if let Some(ctype) = payload_ty {
+                        if self.record_layouts.iter().any(|(name, _)| *name == ctype) {
+                            self.used_native = true;
+                            let holder = self.fresh_temp();
+                            return Ok(format!(
+                                "({{ {ctype} {holder} = {payload}; (hi_result){{ 0, 0, 0, hi_result_record_box(&{holder}, sizeof({ctype})) }}; }})"
+                            ));
+                        }
+                    }
+                }
                 // 旧路径只给 3 个字段（第 4 个 obj 靠 C 余项零初始化）。
                 return Ok(if is_err == 1 {
                     format!("(hi_result){{ 1, 0, {payload} }}")
@@ -2786,6 +2862,17 @@ impl Generator {
             Place::Slot(slot) => self.slot_types.get(&slot.0).cloned(),
             other => self.field_ctype(other),
         }?;
+        // `JsonError` 不是记录（C 侧是运行时里写死的 `hi_json_error`），布局表里没有它。
+        //
+        // `position` 是**可选**的（字符串 / 树解析成功时没有位置，解释器印 `null`），
+        // 所以它的 C 类型是 `hi_opt_int` 而不是裸整数——取值见 `emit_place` 的同一分支。
+        if base_ty == "hi_json_error" {
+            return match name.as_str() {
+                "message" | "path" => Some("const char*".to_string()),
+                "position" => Some("hi_opt_int".to_string()),
+                _ => None,
+            };
+        }
         let layouts = if base_ty.starts_with("hi_cls_") {
             &self.class_layouts
         } else {
@@ -2796,6 +2883,169 @@ impl Generator {
             .find(|(layout, _)| *layout == base_ty)
             .and_then(|(_, fields)| fields.iter().find(|(n, _)| n == name))
             .map(|(_, ctype)| ctype.clone())
+    }
+
+    /// 登记「Ok 载荷是记录」的结果槽：C 类型是 `hi_result`，两条载荷都读 `.obj`。
+    fn register_record_result(
+        &mut self,
+        slot: crate::ir::SymbolId,
+        name: &str,
+        record: &str,
+    ) {
+        self.slot_types.insert(slot.0, "hi_result".to_string());
+        self.names.insert(slot.0, name.to_string());
+        self.slot_record_result.insert(slot.0, record.to_string());
+        self.declared.insert(slot.0);
+    }
+
+    /// 生成侧的一个新临时量名（`hi_tN`），与下降阶段共用同一个编号空间。
+    fn fresh_temp(&mut self) -> String {
+        self.temp_seq += 1;
+        format!("hi_t{}", self.temp_seq)
+    }
+
+    /// `Result<记录, JsonError>` 注解 → 记录名。
+    ///
+    /// 命中意味着这个结果槽的两条载荷都在 `.obj` 里：Ok 是堆上的记录实例
+    /// （`hi_result_record_box` 分配的那块），Err 是 `hi_json_error`。
+    /// 不命中就按普通的 `hi_result` 族处理（`.value` / `.error`）。
+    fn record_result_target(&self, ty: &crate::ir::Ty) -> Option<String> {
+        let crate::ir::Ty::Result(ok, err) = ty else {
+            return None;
+        };
+        let crate::ir::Ty::Named(err_name) = &**err else {
+            return None;
+        };
+        if err_name != "JsonError" {
+            return None;
+        }
+        let crate::ir::Ty::Named(record) = &**ok else {
+            return None;
+        };
+        if !self.record_layouts.iter().any(|(name, _)| name == record) {
+            return None;
+        }
+        Some(record.clone())
+    }
+
+    /// 初值是「`Json.parse(一个实参)`」的表达式吗？是就返回那个文本实参的槽位。
+    fn typed_json_parse_source<'a>(&self, init: Option<&'a Value>) -> Option<&'a Value> {
+        match init {
+            Some(Value::Call {
+                callee: Callee::Builtin { owner, name },
+                args,
+                ..
+            }) if owner == "Json" && name == "parse" && args.len() == 1 => {
+                args.first().map(|argument| &argument.value)
+            }
+            _ => None,
+        }
+    }
+
+    /// 带目标记录的 `Json.parse`：解析成树后逐字段填进堆上的记录实例。
+    ///
+    /// 形状与旧直译（`cbackend::emit_typed_json_parse`）**逐步同形**——同一个运行时入口
+    /// `hi_json_parse_ptr` + 逐字段 `hi_json_field_*`，错误文案与 path 全部在
+    /// `cbackend_native.c` 里，只此一份。产物是一段 GNU 语句表达式，值是一个 `hi_result`：
+    ///
+    /// | 情形 | `.is_err` | `.error` | `.obj` |
+    /// |---|---|---|---|
+    /// | 文本解析失败 | 1 | message | `hi_json_error` |
+    /// | 字段缺失 / 类型不符 | 1 | message | `hi_json_error`（position 为 null） |
+    /// | 全部成功 | 0 | 空 | 堆上的记录实例 |
+    ///
+    /// 记录载荷只覆盖**非空标量字段**（Integer / Number / Boolean / Text 及其可空形态），
+    /// 其它字段类型明确报错——不猜，猜错的代价是生成的代码静默取错字段。
+    fn emit_typed_json_parse(&mut self, record: &str, text: &Value) -> Result<String, String> {
+        let fields = self
+            .record_declared
+            .get(record)
+            .cloned()
+            .ok_or_else(|| format!("ir_to_c 未知记录 {record} 的字段声明"))?;
+        let layout = self
+            .record_layouts
+            .iter()
+            .find(|(name, _)| name == record)
+            .map(|(_, fields)| fields.clone())
+            .ok_or_else(|| format!("ir_to_c 未知记录 {record} 的 C 布局"))?;
+        // 先规划：每个字段用哪个提取器、是否可空。规划失败就整体报错，不生成半个产物。
+        //
+        // 提取器按**C 布局**选（那是唯一的类型事实源），可空性按声明类型判——
+        // 两者的依据不同，混用会让「可空整数」落成「可空字符串」这类错位。
+        let mut plan: Vec<(String, &'static str, i32)> = Vec::new();
+        for (field, declared) in &fields {
+            let nullable = if matches!(declared, crate::ir::Ty::Nullable(_)) {
+                1
+            } else {
+                0
+            };
+            let ctype = layout
+                .iter()
+                .find(|(name, _)| name == field)
+                .map(|(_, ctype)| ctype.clone())
+                .unwrap_or_default();
+            let extractor = match ctype.as_str() {
+                "hi_int" => "hi_json_field_int",
+                "hi_float" => "hi_json_field_float",
+                "int" => "hi_json_field_bool",
+                "const char*" => "hi_json_field_string",
+                other => {
+                    return Err(format!(
+                        "ir_to_c 暂不支持把 Json.parse 落到 {record}.{field}：字段的 C 类型是 {other}；\
+                         记录载荷只覆盖非空标量字段（见 docs/stdlib/core/json.md「原生后端边界」）"
+                    ))
+                }
+            };
+            plan.push((field.clone(), extractor, nullable));
+        }
+        let text_code = self.emit_value(text)?;
+        self.used_native = true;
+        let flag = self.fresh_temp();
+        let tree = self.fresh_temp();
+        let message = self.fresh_temp();
+        let path = self.fresh_temp();
+        let position = self.fresh_temp();
+        let has_position = self.fresh_temp();
+        let out = self.fresh_temp();
+        let instance = self.fresh_temp();
+        let failed = self.fresh_temp();
+        let mut parts: Vec<String> = Vec::new();
+        parts.push(format!("int {flag} = 0;"));
+        parts.push(format!("hi_json *{tree} = 0;"));
+        parts.push(format!("const char *{message} = \"\";"));
+        parts.push(format!("const char *{path} = \"\";"));
+        parts.push(format!("hi_int {position} = 0;"));
+        parts.push(format!("int {has_position} = 0;"));
+        parts.push(format!(
+            "hi_json_parse_ptr({text_code}, &{flag}, &{tree}, &{message}, &{path}, &{position}, &{has_position});"
+        ));
+        parts.push(format!("hi_result {out};"));
+        parts.push(format!("if ({flag}) {{"));
+        parts.push(format!(
+            "{out} = (hi_result){{ 1, 0, {message}, hi_json_error_new({message}, {path}, {position}, {has_position}) }};"
+        ));
+        parts.push("} else {".to_string());
+        parts.push(format!(
+            "{record} *{instance} = ({record} *)hi_result_record_box(0, sizeof({record}));"
+        ));
+        parts.push(format!("int {failed} = 0;"));
+        for (field, extractor, nullable) in &plan {
+            parts.push(format!(
+                "if (!{failed} && !{extractor}({tree}, \"{}\", {nullable}, &{instance}->{field}, &{message}, &{path})) {failed} = 1;",
+                Self::escape_c(field)
+            ));
+        }
+        parts.push(format!("if ({failed}) {{"));
+        parts.push(format!(
+            "{out} = (hi_result){{ 1, 0, {message}, hi_json_error_new({message}, {path}, 0, 0) }};"
+        ));
+        parts.push("} else {".to_string());
+        parts.push(format!("{out} = (hi_result){{ 0, 0, 0, {instance} }};"));
+        parts.push("}".to_string());
+        parts.push("}".to_string());
+        parts.push(format!("{out};"));
+        Ok(format!("({{ {} }})", parts.join("
+")))
     }
 
     /// 一个槽该用哪个 C 类型：MIR 登记的与「按初值形态推出来」的取**更具体**的那个。
@@ -2997,6 +3247,66 @@ impl Generator {
         }
     }
 
+    /// 被匹配值的槽如果是「Ok 载荷是记录」的结果（`Result<记录, JsonError>`），
+    /// 返回那个记录名——载荷绑定要看它选 `.obj`。
+    fn match_record_ok(&self, scrutinee: &Value) -> Option<String> {
+        match scrutinee {
+            Value::Load(Place::Slot(slot)) => self.slot_record_result.get(&slot.0).cloned(),
+            _ => None,
+        }
+    }
+
+    /// switch 分支的载荷绑定（`Ok(v)` / `Err(e)`）：返回那一行 C 声明，并登记名字与类型。
+    ///
+    /// `record_ok` 命中时走 `.obj`：Ok 载荷是堆上的**记录实例**（`hi_result_record_box`
+    /// 分配的那块），Err 载荷是 `hi_json_error`。其余的 `hi_result` 族照旧读
+    /// `.value` / `.error`（`hi_json_result` 的 Err 还要重组成聚合字面量）。
+    fn bind_payload(
+        &mut self,
+        binder: &str,
+        subject_type: &str,
+        pattern: &crate::ir::Pattern,
+        record_ok: Option<&str>,
+    ) -> Option<String> {
+        let (slot, name) = Self::payload_of(pattern)?;
+        // `_` 在 C 里是保留标识符，旧路径把它写成 `__`（C 侧同理）。
+        let name = if name == "_" { "__".to_string() } else { name };
+        self.names.insert(slot.0, name.clone());
+        if let Some(record) = record_ok {
+            let is_err = matches!(
+                pattern,
+                crate::ir::Pattern::Variant { name, .. } if name == "Err"
+            );
+            return Some(if is_err {
+                self.slot_types.insert(slot.0, "hi_json_error".to_string());
+                format!("hi_json_error {name} = *(hi_json_error *)({binder}.obj);")
+            } else {
+                self.slot_types.insert(slot.0, record.to_string());
+                format!("{record} {name} = *({record} *)({binder}.obj);")
+            });
+        }
+        let field = self.payload_field(subject_type, pattern);
+        self.slot_types.insert(slot.0, field.clone());
+        // Ok 的载荷是 `.value`、Err 的是 `.error`。
+        let field_name = match pattern {
+            crate::ir::Pattern::Variant { name, .. } if name == "Err" => "error",
+            _ => "value",
+        };
+        // `hi_json_result` 的 Err 载荷要重组成聚合字面量（旧路径同形）。
+        if field == "hi_json_error" {
+            return Some(format!(
+                "{field} {name} = {{ {binder}.error, {binder}.path, {binder}.position, {binder}.has_position }};"
+            ));
+        }
+        if field.ends_with(" *") {
+            // 指针声明有两种既存写法，必须分别复现：
+            //   `hi_regex *re`  —— 类型文本以 " *" 结尾时直接拼名字；
+            //   `const char* e` —— 其余情况类型与名字之间留一个空格。
+            return Some(format!("{field}{name} = {binder}.{field_name};"));
+        }
+        Some(format!("{field} {name} = {binder}.{field_name};"))
+    }
+
     /// 分支的载荷绑定（`Ok(v)` / `Err(e)`）。
     fn payload_of(pattern: &crate::ir::Pattern) -> Option<(crate::ir::SymbolId, String)> {
         match pattern {
@@ -3023,6 +3333,102 @@ impl Generator {
             }
             _ => "hi_int".to_string(),
         }
+    }
+
+    /// 值位置的 switch（`let v = switch …`）：一段 GNU 语句表达式，值就是分支算出来的值。
+    ///
+    /// 产物形状：
+    ///
+    /// ```c
+    /// ({ hi_json_result hi_t5 = loaded;
+    ///    char *hi_t6 = "";
+    ///    if (!hi_t5.is_err) { Order o = *(Order *)(hi_t5.obj); hi_t6 = ({ …插值… }); }
+    ///    else if (hi_t5.is_err) { … }
+    ///    hi_t6; })
+    /// ```
+    ///
+    /// 结果类型取**第一个能确定的分支值**（语言层要求各分支同类型，解释器也这么判）；
+    /// 拿不到就明确报错——猜成 `hi_int` 会让文本被截成整数（那类静默错值最难查）。
+    fn emit_match_value(
+        &mut self,
+        scrutinee: &Value,
+        arms: &[crate::ir::MatchArm],
+    ) -> Result<String, String> {
+        let mut parts: Vec<String> = Vec::new();
+        // 被匹配值的求值语句（可能自带 prelude）要先落到语句表达式里面。
+        let start = self.lines.len();
+        let subject = self.emit_value(scrutinee)?;
+        parts.extend(self.lines.drain(start..));
+        let subject_type = self.value_ctype(scrutinee)?;
+        let record_ok = self.match_record_ok(scrutinee);
+        let binder = self.fresh_temp();
+        parts.push(format!("{subject_type} {binder} = {subject};"));
+        // 第一遍只登记载荷槽的类型：分支体里的 `o.id` / `e.path` 要按它查布局，
+        // 而结果类型也常常只能从分支值推出来（`"{o.id}"` → const char*）。
+        for arm in arms {
+            self.bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref());
+        }
+        let out_ty = arms
+            .iter()
+            .find_map(|arm| match &arm.body {
+                crate::ir::MatchBody::Value(value) => self.value_ctype_opt(value),
+                crate::ir::MatchBody::Block(block) => {
+                    block.tail.as_ref().and_then(|value| self.value_ctype_opt(value))
+                }
+            })
+            .ok_or_else(|| {
+                "ir_to_c 无法判断值位置 switch 的结果类型（分支里没有值）".to_string()
+            })?;
+        let out = self.fresh_temp();
+        let zero = self.default_return(&out_ty);
+        parts.push(format!("{out_ty} {out} = {zero};"));
+        for (index, arm) in arms.iter().enumerate() {
+            let cond = self.match_condition(&binder, &subject_type, &arm.pattern)?;
+            parts.push(if index == 0 {
+                format!("if ({cond}) {{")
+            } else {
+                format!("}} else if ({cond}) {{")
+            });
+            // 载荷绑定（名字 + 类型已经登记过，这里再取一次声明行）。
+            if let Some(line) =
+                self.bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref())
+            {
+                parts.push(line);
+            }
+            match &arm.body {
+                crate::ir::MatchBody::Value(value) => {
+                    let start = self.lines.len();
+                    let code = self.emit_value(value)?;
+                    parts.extend(self.lines.drain(start..));
+                    parts.push(format!("{out} = {code};"));
+                }
+                // 块形态的分支体：语句照发，块尾值写进结果临时量。
+                // 块里的临时语句必须留在本分支的 `{ }` 内——挪到外面就等于把没走那支的
+                // 副作用也执行一遍（与 `Value::If` 同一条）。
+                crate::ir::MatchBody::Block(block) => {
+                    let start = self.lines.len();
+                    let mut result = Ok(());
+                    for statement in &block.stmts {
+                        result = self.emit_stmt(statement, &Mir::default());
+                        if result.is_err() {
+                            break;
+                        }
+                    }
+                    parts.extend(self.lines.drain(start..));
+                    result?;
+                    if let Some(tail) = &block.tail {
+                        let start = self.lines.len();
+                        let code = self.emit_value(tail)?;
+                        parts.extend(self.lines.drain(start..));
+                        parts.push(format!("{out} = {code};"));
+                    }
+                }
+            }
+        }
+        parts.push("}".to_string());
+        // 语句表达式的值：命中分支已经把它写进 out，没命中任何分支时保持零值。
+        parts.push(format!("{out};"));
+        Ok(format!("({{ {} }})", parts.join("\n")))
     }
 
     /// 分支体：块或单个值（值形态在语句位被丢弃）。
@@ -3104,6 +3510,9 @@ impl Generator {
             // 错误载荷取值：`Err(e)` 绑定的 e 在 C 里就是 const char*，
             // `message()` 是恒等取值（旧路径与 LLVM 侧同一条）。
             ("const char*", "message") => Some("const char*"),
+            // JsonError 的 `message()` 就是它的 `message` 字段（见 emit_call 的分派）。
+            ("hi_json_error", "message") => Some("const char*"),
+            ("hi_json_error", "path") => Some("const char*"),
             ("hi_ilist", "sum") => Some("hi_int"),
             ("hi_cell *", "advance") | ("hi_cell *", "jump") => Some("hi_int"),
             _ => None,
@@ -3662,9 +4071,15 @@ impl Generator {
             } => self
                 .value_ctype_opt(else_value)
                 .or_else(|| self.value_ctype_opt(then_value)),
-            // 表达式位置的 switch：分支形态是「块 + 落 return」时没有静态类型可言，
-            // 这里**不猜**——需要类型的地方会明确报错。
-            Value::Match { .. } => None,
+            // 表达式位置的 switch：取第一个能确定的分支值（各分支在语言层必须同类型）。
+            // 块形态的分支按块尾值算；全都没有值时才说「不知道」。
+            Value::Match { arms, .. } => arms.iter().find_map(|arm| match &arm.body {
+                crate::ir::MatchBody::Value(value) => self.value_ctype_opt(value),
+                crate::ir::MatchBody::Block(block) => block
+                    .tail
+                    .as_ref()
+                    .and_then(|value| self.value_ctype_opt(value)),
+            }),
             Value::Quote { .. } => Some("const char*".to_string()),
             Value::Interpolate { .. } => Some("const char*".to_string()),
             // comptime / 前置语句（then 展开）：类型由块尾值决定。
@@ -3758,6 +4173,13 @@ impl Generator {
                     let code = self.emit_value(value)?;
                     // 追加用的函数按值的**当前** C 类型选（旧路径按当前登记，同口径）。
                     let ty = self.value_print_ctype(value)?;
+                    // JsonError 的可选位置：缺失要印 `null`，与 `hi_print_opt_int` 同一套文本。
+                    if ty == "hi_opt_int" {
+                        body.push_str(&format!(
+                            "hi_fmt_opt_int({{t}}, {code}.has, {code}.value);"
+                        ));
+                        continue;
+                    }
                     let append = match ty.as_str() {
                         "const char*" => "hi_fmt_str",
                         "hi_float" => "hi_fmt_float",
@@ -3815,7 +4237,31 @@ impl Generator {
                                 ));
                             }
                         },
-                        _ => return Err("插值里尚未支持该表达式".to_string()),
+                        // 其余表达式（字段读取 / 方法调用 / 内建调用 …）：按**类型**选打印器，
+                        // 与值位置插值（`emit_interpolation_value`）同一套判据。
+                        //
+                        // 这里原来一律报「插值里尚未支持该表达式」，于是
+                        // `print("ERR {e.path} {e.message()}")` 这种最普通的写法用不了——
+                        // 而它是 JsonError 唯一合理的输出方式。
+                        other => {
+                            let ty = self.value_print_ctype(other)?;
+                            if ty == "hi_opt_int" {
+                                // 缺失印 `null`（JsonError.position 的语义）。
+                                statements.push(format!("hi_print_opt_int({code});"));
+                                continue;
+                            }
+                            match ty.as_str() {
+                                "const char*" => "hi_print_str",
+                                "hi_float" => "hi_print_float",
+                                "int" => "hi_print_bool",
+                                "hi_json_error" => {
+                                    // 不可直接打印的聚合：取 message 字段（旧路径同形）。
+                                    statements.push(format!("hi_print_str({code}.message);"));
+                                    continue;
+                                }
+                                _ => "hi_print_int",
+                            }
+                        }
                     };
                     statements.push(format!("{printed}({code});"));
                 }
@@ -3988,6 +4434,13 @@ impl Generator {
                 } else {
                     base
                 };
+                // JsonError 的 `position` 在 C 里是「可选整数」聚合：`has_position` 决定
+                // 有没有值。直接取 `e.position` 会把「没有位置」印成 0 而不是 null。
+                if name == "position" && base_ty.as_deref() == Some("hi_json_error") {
+                    return Ok(format!(
+                        "(hi_opt_int){{ {base}.has_position, {base}.position }}"
+                    ));
+                }
                 if name == "length"
                     && base_ty
                         .as_deref()
