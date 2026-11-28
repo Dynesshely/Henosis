@@ -270,7 +270,6 @@ fn c_backend_matches_interpreter() {
 }
 
 #[test]
-#[ignore = "ir_to_llvm 缺 %hi_map 的 has 方法、%User 作 Map 值类型（L1 退役第二步实测）"]
 fn llvm_backend_matches_interpreter() {
     if !have_compiler() {
         eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
