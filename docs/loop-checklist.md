@@ -303,4 +303,4 @@ pwsh -NoProfile -File .\scripts\cargo.ps1 test
 
 再加两条本仓库特有的：
 - `three-way.ps1` 必须三路一致；
-- `llvm-diff.ps1` 必须「不同 0」。
+- ~~`llvm-diff.ps1` 必须「不同 0」~~（脚本已随旧直译删除，`fbb2e99`）。

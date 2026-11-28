@@ -86,7 +86,7 @@
 | P1 | `AST → MIR`（`src/lower.rs`） | ✅ `examples/runnable` **31 / 31** 可下降；`tests/lower_coverage.rs` 守护 |
 | P2 | `MIR → C`（`src/ir_to_c.rs`），与旧直译**并存** | ✅ 旧路径能编译的示例**全部**能生成，产物规范化后逐字节相同；`tests/ir_path_parity.rs` 守护 |
 | P3 | `MIR → LLVM`（`src/ir_to_llvm.rs`） | 🟡 **30 / 33** 用例的产物与 C 后端运行输出逐字节相同（剩 09-lambdas / 21-iter / 33-closure-from-function，都要闭包）；`native_parity` 三路对拍只有 **14 / 33**，19 个失败名单见 [long-term-plan.md](long-term-plan.md) 的 L1 一节 |
-| P4 | 旧直译路径退役 | 未开始 |
+| P4 | 旧直译路径退役 | ✅ `fbb2e99` 删除 `cbackend.rs` + `llvm.rs`（20229 行，源码 74105 → 53876，-27.3%） |
 
 P2 的判据是「两条路径的 `.c` 规范化后逐字节相同」，规范化只允许抹平三类与语义无关的差异
 （浮点字面量文本、临时符号编号、空行与行尾空白），工具是 `scripts/c-diff.ps1`。
@@ -215,7 +215,7 @@ opaque pointer 下 clang 不校验 pointee，所以**能编译**。
 | 判据 | 工具 |
 |---|---|
 | 生成的 IR 被 clang 接受 | `covered_programs_generate_llvm_clang_accepts` |
-| **运行输出与 C 后端一致** | `ir_to_llvm_runs_match_c_backend` / `scripts/llvm-diff.ps1` |
+| **运行输出与 C 后端一致** | `ir_to_llvm_runs_match_c_backend` |
 
 第二条不可省。`ir_to_llvm` 的第一版把块尾表达式漏成「求值后丢弃」，`fib` 输出 `0`
 而不是 `55`——**IR 完全合法，clang 一声不响**。同类问题还有「漏调 `hi_init()` 导致
