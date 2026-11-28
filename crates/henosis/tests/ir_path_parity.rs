@@ -44,6 +44,9 @@ const COVERED: &[&str] = &[
     // 函数返回 Map 后直接打印：打印回调（hi_valprint_N）的选择依据是 V 的静态类型。
     // 旧路径按 AST 反推、新路径直接读 MIR 的 Ty::Map，两边都要拿到同一个 V。
     "34-map-return.henosis",
+    // 函数体内打印 Map：值打印器（hi_valprint_N）的定义排在所有函数之后，
+    // 调用点却在函数体里 —— 没有前置声明就是「use of undeclared identifier」。
+    "35-map-in-function.henosis",
 ];
 
 fn runnable(name: &str) -> Option<String> {

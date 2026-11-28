@@ -1,0 +1,10 @@
+// intent: 函数体内打印 Map
+// shows: 值槽打印器（hi_valprint_N）要先有原型——定义排在所有函数之后
+fn show() -> None {
+    let m: Map<Text, Integer> = {
+        "a": 1
+    }
+    print(m)
+}
+
+show()
