@@ -913,3 +913,122 @@ print(t1.part(.day))
     );
 }
 
+// ---- native_parity 剩余三条缺口的回归守卫（2026-11-28）----
+
+/// 布尔语义 / 表达式 if / 文本 switch 三条的共同特征：**IR 合法、输出不对**。
+///
+/// 1. `value_kinds`：`slot_llvm_types` 是**声明**的槽宽，语言层的变量却是动态类型。
+///    `var n = 0` 之后 `n = 1 < 2`，槽仍是 i64；打印 / 插值若不查「此刻装的是什么」，
+///    `print(n)` 印 1 而解释器说 true——同一份语义两种结果（0034 §6.1 第五例）。
+/// 2. `Value::If`：以前落「尚未支持的值：If」。对照物只有解释器（C 侧另有实现）。
+/// 3. 文本 switch：`icmp eq i8*` 比的是**地址**，运行期 `join` 出来的字符串永远不等，
+///    所有分支静默走 `_`；必须 `strcmp`。
+///
+/// 判据与其它几条一致：解释器是语义基准，LLVM 路径逐字节相同。
+#[test]
+fn native_parity_boolean_if_text_switch_stay_closed() {
+    if clang().is_none() {
+        return;
+    }
+    let directory = scratch_dir("henosis-native-parity-tail");
+    std::fs::create_dir_all(&directory).expect("建不了临时目录");
+    // 两个方向都要钉住：布尔槽收整数、整数槽收布尔；插值两条路径（print / 值位置）。
+    let boolean_kinds = r#"var c = false
+c = 5
+print(c)
+print("c={c}")
+var n = 0
+n = 1 < 2
+print(n)
+print("n={n}")
+var flip = false
+flip = 7
+print(flip)
+flip = true
+print(flip)
+"#;
+    // 表达式 if：文本与整数两种结果类型，外加分支里的块尾表达式。
+    let expression_if = r#"let mode = "odd"
+
+fn tag(n: Integer) -> Text {
+    if n mod 2 == 0 {
+        "even"
+    } else {
+        "odd"
+    }
+}
+
+main() {
+    let label = if mode == "odd" then "奇" else "偶"
+    print(label)
+    let n = if 2 > 1 then 7 else 9
+    print(n)
+    print(tag(4))
+}
+"#;
+    // 文本 switch：`.name` 常量模式 + 运行期拼出来的字符串（后者比指针必失配）。
+    let text_switch = r#"fn classify(m: Text) -> Text {
+    switch m {
+        .get => "get"
+        .post => "post"
+        _ => "other"
+    }
+}
+
+main() {
+    print(classify(.get))
+    print(classify(.post))
+    print(classify(.dns))
+    let parts = ["ge", "t"]
+    print(classify(parts.join("")))
+}
+"#;
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "tail-boolean-kinds",
+            boolean_kinds,
+            "5\nc=5\ntrue\nn=true\n7\ntrue\n",
+        ),
+        (
+            "tail-expression-if",
+            expression_if,
+            "奇\n7\neven\n",
+        ),
+        (
+            "tail-text-switch",
+            text_switch,
+            "get\npost\nother\nget\n",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, src, expected) in cases {
+        let reference = match henosis::eval::run(src) {
+            Ok(text) => text,
+            Err(error) => {
+                failures.push(format!("{label}: 解释器跑不动（{}）", error.message));
+                continue;
+            }
+        };
+        if reference != *expected {
+            failures.push(format!(
+                "{label}: 解释器输出与期望不符（期望 {expected:?}，实际 {reference:?}）"
+            ));
+        }
+        match run_ir_source(src, label, &directory) {
+            Ok(produced) => {
+                if produced != *expected || produced != reference {
+                    failures.push(format!(
+                        "{label}: LLVM 路径与解释器不一致\n  IR 路径: {produced:?}\n  解释器: {reference:?}"
+                    ));
+                }
+            }
+            Err(error) => failures.push(error),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "布尔语义 / 表达式 if / 文本 switch 的回归守卫失败:\n{}",
+        failures.join("\n\n")
+    );
+}
+
