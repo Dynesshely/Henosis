@@ -4675,11 +4675,22 @@ impl Generator {
                     format!("hi_math_sign_int({arg0})")
                 }
             }
-            ("Math", "round") => format!("hi_math_round_float({arg0})"),
-            ("Math", "floor") => format!("hi_math_floor_float({arg0})"),
-            ("Math", "ceil") => format!("hi_math_ceil_float({arg0})"),
-            ("Math", "trunc") => format!("hi_math_trunc_float({arg0})"),
-            ("Math", "sqrt") => format!("hi_math_sqrt({arg0})"),
+            // round / floor / ceil / trunc 的签名是 `T -> Integer`：**整数实参不调
+            // 运行时**，落成恒等强转（旧路径同形，产物也同形）。一律走 `_float`
+            // 会让 `|x| > 2^53` 的整数先损失精度再截回。
+            ("Math", name @ ("round" | "floor" | "ceil" | "trunc")) => {
+                let float = args
+                    .first()
+                    .map(|arg| self.value_is_float(&arg.value))
+                    .unwrap_or(false);
+                if float {
+                    format!("hi_math_{name}_float({arg0})")
+                } else {
+                    format!("(hi_int)({arg0})")
+                }
+            }
+            // `sqrt(x: Number)`：显式转 double（旧路径同形）。
+            ("Math", "sqrt") => format!("hi_math_sqrt((double)({arg0}))"),
             // max / min 落成三元表达式（旧路径同形，含两边的类型强转）。
             ("Math", "max") | ("Math", "min") => {
                 let float = args.iter().any(|arg| self.value_is_float(&arg.value));
