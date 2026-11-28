@@ -136,6 +136,78 @@ pub(crate) fn map_value_kind(ty: &Ty) -> Option<MapValueKind> {
     }
 }
 
+/// JSON 无类型树的**种类**（`switch j { JsonObject(fields) => ... }` 的判定依据）。
+///
+/// 这是「Json 构造器模式名 → 运行时种类编号」的**唯一判决点**：`ir_to_c` 与
+/// `ir_to_llvm` 都查它，两边都不许再各写一份编号表。编号本身也不在这里另定——
+/// `json::KIND_*` 是解释器（`json::kind()`）与原生运行时（`hi_json_kind_value`
+/// → `rt_json_kind` → `json::kind()`）共用的那一份，这里只是把名字接上去。
+///
+/// 为什么需要它：六个 Json 构造器模式在 MIR 里**有两种形状**——
+/// 带载荷的（`JsonObject(fields)`）按 `lower_pattern` 的通用规则落成
+/// `Pattern::Variant`，不带载荷的（`JsonNull`）落成 `Pattern::Constant`。
+/// 形状只由源码写法决定，与语义无关，所以判决权放在后端、判据是
+/// 「被匹配值是不是 Json」：两种形状汇进同一张表，不存在「Json 变体名白名单」
+/// 的第二份拷贝，加第七个变体也只改这里。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum JsonKind {
+    Null,
+    Bool,
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+impl JsonKind {
+    /// 运行时 `hi_json_kind_value` 的编号，即 `json::KIND_*`。
+    pub(crate) fn code(self) -> i64 {
+        match self {
+            JsonKind::Null => crate::json::KIND_NULL,
+            JsonKind::Bool => crate::json::KIND_BOOL,
+            JsonKind::Number => crate::json::KIND_NUMBER,
+            JsonKind::String => crate::json::KIND_STRING,
+            JsonKind::Array => crate::json::KIND_ARRAY,
+            JsonKind::Object => crate::json::KIND_OBJECT,
+        }
+    }
+
+    /// 六个变体名的规范写法（报错时列出来，别让用户去翻文档）。
+    pub(crate) const NAMES: [&'static str; 6] = [
+        "JsonNull",
+        "JsonBool",
+        "JsonNumber",
+        "JsonString",
+        "JsonArray",
+        "JsonObject",
+    ];
+}
+
+/// 模式名 → Json 种类。**唯一判决点**；`None` = 不是 Json 的构造器模式名。
+///
+/// 用逐项 `match` 而不是「PascalCase 且以 Json 开头」之类的形状猜测：反例
+/// （用户 union 的 `Attack`、字面量文本 `"1"`）必须落到 `None`——猜错就静默走错分支。
+pub(crate) fn json_kind_of(name: &str) -> Option<JsonKind> {
+    match name {
+        "JsonNull" => Some(JsonKind::Null),
+        "JsonBool" => Some(JsonKind::Bool),
+        "JsonNumber" => Some(JsonKind::Number),
+        "JsonString" => Some(JsonKind::String),
+        "JsonArray" => Some(JsonKind::Array),
+        "JsonObject" => Some(JsonKind::Object),
+        _ => None,
+    }
+}
+
+/// 一个 C 类型是不是 Json 句柄。
+///
+/// 指针声明在既有产物里有两种写法（`hi_json*` / `hi_json *`），比对前抹掉空白
+/// ——与 `map_value_kind_of_ctype` 同一条口径，不另立一套。
+pub(crate) fn is_json_ctype(ctype: &str) -> bool {
+    let bare: String = ctype.chars().filter(|c| !c.is_whitespace()).collect();
+    bare == "hi_json*"
+}
+
 #[derive(Default)]
 struct Generator {
     lines: Vec<String>,
@@ -1860,8 +1932,8 @@ impl Generator {
                         self.line(format!("}} else if ({cond}) {{"));
                     }
                     self.indent += 1;
-                    if let Some(line) =
-                        self.bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref())
+                    if let Some(line) = self
+                        .bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref())?
                     {
                         self.line(line);
                     }
@@ -3069,6 +3141,8 @@ impl Generator {
                 Some("hi_float") => "hi_print_float",
                 Some("const char*") => "hi_print_str",
                 Some("int") => "hi_print_bool",
+                // `Json.Constants.Null` 这类返回 Json 句柄的零参内建：打印走运行时。
+                Some("hi_json*") => "hi_print_json_value",
                 Some("void") => return Err(format!("`{owner}.{name}` 没有返回值，不能打印")),
                 // Option / 其它：`??` 会把它变成标量，直接打印的情况按 hi_int 处理。
                 _ => "hi_print_int",
@@ -3126,6 +3200,32 @@ impl Generator {
                     Some("const char*") => "hi_print_str",
                     Some("hi_float") => "hi_print_float",
                     _ => "hi_print_int",
+                }
+            }
+            // 值位置 switch（`print(switch j { … })`）：打印器按**分支值**的类型选，
+            // 与 `emit_match_value` 取结果类型同一条判据（第一个能确定的分支）。
+            Value::Match { arms, .. } => {
+                let ty = arms
+                    .iter()
+                    .find_map(|arm| match &arm.body {
+                        crate::ir::MatchBody::Value(value) => self.value_ctype_opt(value),
+                        crate::ir::MatchBody::Block(block) => {
+                            block.tail.as_ref().and_then(|value| self.value_ctype_opt(value))
+                        }
+                    })
+                    .ok_or_else(|| {
+                        "print 里的 switch 无法判断结果类型（分支里没有值）".to_string()
+                    })?;
+                match ty.as_str() {
+                    "const char*" => "hi_print_str",
+                    "hi_float" => "hi_print_float",
+                    "int" => "hi_print_bool",
+                    "hi_json*" | "hi_json *" => "hi_print_json_value",
+                    other => {
+                        return Err(format!(
+                            "print 里的 switch 结果类型 {other} 还没有打印器"
+                        ))
+                    }
                 }
             }
             _ => return Err("ir_to_c 尚未支持打印该表达式".to_string()),
@@ -3207,6 +3307,14 @@ impl Generator {
             return match name.as_str() {
                 "message" | "path" => Some("const char*".to_string()),
                 "position" => Some("hi_opt_int".to_string()),
+                _ => None,
+            };
+        }
+        // JSON 无类型树句柄：`fields.length` 是**问运行时长度**，不是读 C 字段。
+        // 这样的基座在 C 里是不透明指针（没有 `.len`），所以类型只能在这里判。
+        if is_json_ctype(&base_ty) {
+            return match name.as_str() {
+                "length" => Some("hi_int".to_string()),
                 _ => None,
             };
         }
@@ -4048,6 +4156,26 @@ impl Generator {
                     other => Err(format!("结果类型上没有变体 `{other}`")),
                 }
             }
+            // JSON 无类型树：按运行时种类编号分派（`hi_json_kind_value(x) == kind`）。
+            //
+            // 判据是**被匹配值是不是 Json**，不是「模式名白名单」：六个构造器模式在
+            // MIR 里有两种形状（带载荷的 `Variant`、不带载荷的 `Constant`），形状只由
+            // 源码怎么写决定、与语义无关，所以两种形状都汇进这一处，查同一张
+            // `json_kind_of`。表外的名字**明确报错并列出六个**，不落到下面那条
+            // `{binder} == {text}`——那会让 clang 报「未声明的标识符」，把编译期错误
+            // 推到链接期。
+            crate::ir::Pattern::Variant { name, .. } | crate::ir::Pattern::Constant(name)
+                if is_json_ctype(subject_type) =>
+            {
+                let Some(kind) = json_kind_of(name) else {
+                    return Err(format!(
+                        "Json 上没有变体 `{name}`（只有 {}）",
+                        JsonKind::NAMES.join(" / ")
+                    ));
+                };
+                self.used_native = true;
+                return Ok(format!("hi_json_kind_value({binder}) == {}", kind.code()));
+            }
             // 文本常量模式（`.get` 这类 DotName，或文本字面量模式）**比内容，不比指针**：
             // `parts.join("")` 拼出来的字符串与字面量地址不同，比指针会静默失配。
             // 常量模式里的文本是去掉前导点的裸名字（见 `lower` 的 DotName 分支），
@@ -4114,23 +4242,62 @@ impl Generator {
         subject_type: &str,
         pattern: &crate::ir::Pattern,
         record_ok: Option<&str>,
-    ) -> Option<String> {
-        let (slot, name) = Self::payload_of(pattern)?;
+    ) -> Result<Option<String>, String> {
+        let Some((slot, name)) = Self::payload_of(pattern) else {
+            return Ok(None);
+        };
         // `_` 在 C 里是保留标识符，旧路径把它写成 `__`（C 侧同理）。
         let name = if name == "_" { "__".to_string() } else { name };
         self.names.insert(slot.0, name.clone());
+        // JSON 无类型树：**容器模式绑的是句柄本身**（不重新求值/重读一遍值），
+        // 标量模式按种类走对应的运行时转换。种类判定与 `match_condition` 同源
+        // （都查 `json_kind_of`），所以「能匹配上」与「能绑出来」不会各说各话。
+        if is_json_ctype(subject_type) {
+            let kind = match pattern {
+                crate::ir::Pattern::Variant { name: variant, .. } => json_kind_of(variant),
+                _ => None,
+            }
+            .ok_or_else(|| format!("Json 上没有能承载载荷的变体：{pattern:?}"))?;
+            self.used_native = true;
+            let line = match kind {
+                // `fields` / `items` 就是被匹配的那个句柄：后面还要 `.length`、打印、索引。
+                JsonKind::Array | JsonKind::Object => {
+                    self.slot_types.insert(slot.0, "hi_json*".to_string());
+                    format!("hi_json *{name} = {binder};")
+                }
+                JsonKind::Bool => {
+                    self.slot_types.insert(slot.0, "int".to_string());
+                    format!("int {name} = hi_json_bool_value({binder});")
+                }
+                // 无类型树里的 JSON 数字按 Decimal 取（与旧路径 declare_float 同口径）。
+                JsonKind::Number => {
+                    self.slot_types.insert(slot.0, "hi_float".to_string());
+                    format!("hi_float {name} = hi_json_float_value({binder});")
+                }
+                JsonKind::String => {
+                    self.slot_types.insert(slot.0, "const char*".to_string());
+                    format!("const char *{name} = hi_json_str_text({binder});")
+                }
+                JsonKind::Null => {
+                    return Err(format!(
+                        "JsonNull 不携带载荷（写成 JsonNull({name}) 绑不出值）；去掉括号，或改用 Json 的其它变体"
+                    ))
+                }
+            };
+            return Ok(Some(line));
+        }
         if let Some(record) = record_ok {
             let is_err = matches!(
                 pattern,
                 crate::ir::Pattern::Variant { name, .. } if name == "Err"
             );
-            return Some(if is_err {
+            return Ok(Some(if is_err {
                 self.slot_types.insert(slot.0, "hi_json_error".to_string());
                 format!("hi_json_error {name} = *(hi_json_error *)({binder}.obj);")
             } else {
                 self.slot_types.insert(slot.0, record.to_string());
                 format!("{record} {name} = *({record} *)({binder}.obj);")
-            });
+            }));
         }
         let field = self.payload_field(subject_type, pattern);
         self.slot_types.insert(slot.0, field.clone());
@@ -4141,17 +4308,17 @@ impl Generator {
         };
         // `hi_json_result` 的 Err 载荷要重组成聚合字面量（旧路径同形）。
         if field == "hi_json_error" {
-            return Some(format!(
+            return Ok(Some(format!(
                 "{field} {name} = {{ {binder}.error, {binder}.path, {binder}.position, {binder}.has_position }};"
-            ));
+            )));
         }
         if field.ends_with(" *") {
             // 指针声明有两种既存写法，必须分别复现：
             //   `hi_regex *re`  —— 类型文本以 " *" 结尾时直接拼名字；
             //   `const char* e` —— 其余情况类型与名字之间留一个空格。
-            return Some(format!("{field}{name} = {binder}.{field_name};"));
+            return Ok(Some(format!("{field}{name} = {binder}.{field_name};")));
         }
-        Some(format!("{field} {name} = {binder}.{field_name};"))
+        Ok(Some(format!("{field} {name} = {binder}.{field_name};")))
     }
 
     /// 分支的载荷绑定（`Ok(v)` / `Err(e)`）。
@@ -4213,7 +4380,7 @@ impl Generator {
         // 第一遍只登记载荷槽的类型：分支体里的 `o.id` / `e.path` 要按它查布局，
         // 而结果类型也常常只能从分支值推出来（`"{o.id}"` → const char*）。
         for arm in arms {
-            self.bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref());
+            self.bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref())?;
         }
         let out_ty = arms
             .iter()
@@ -4237,8 +4404,8 @@ impl Generator {
                 format!("}} else if ({cond}) {{")
             });
             // 载荷绑定（名字 + 类型已经登记过，这里再取一次声明行）。
-            if let Some(line) =
-                self.bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref())
+            if let Some(line) = self
+                .bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref())?
             {
                 parts.push(line);
             }
@@ -4755,6 +4922,14 @@ impl Generator {
                 self.used_native = true;
                 format!("hi_json_stringify_text({arg0})")
             }
+            // `Json.Constants.Null`：JSON 的 null 是运行时分配的值节点，**不是**
+            // 语言层 null（那是 `Literal::Null`，C 落成 0 就是静默错值）。
+            // MIR 里它是零参内建调用（见 `lower::lower_member_value`），生成一次
+            // 运行时分派即可。成员名在这里已折叠成小写首字母（见 `emit_call`）。
+            ("Json", "constants.Null") => {
+                self.used_native = true;
+                "hi_json_null_value()".to_string()
+            }
             // ---- Time / Duration：要内嵌时间库 ----
             ("Time", "parse") | ("DateTime", "parse") => {
                 self.used_time = true;
@@ -4985,6 +5160,8 @@ impl Generator {
             ("Regex", "compile") => Some("hi_regex_result"),
             ("Json", "parse") => Some("hi_json_result"),
             ("Json", "stringify") => Some("hi_str_result"),
+            // `Json.Constants.Null` 是 Json 句柄（零参内建调用，见 `emit_builtin`）。
+            ("Json", "constants.Null") => Some("hi_json*"),
             ("Json", "stringify") => Some("hi_str_result"),
             // ---- Log ----
             ("Cell", "new") => Some("hi_cell *"),
@@ -5682,6 +5859,20 @@ impl Generator {
                         return Ok(format!("({unboxed})"));
                     }
                 }
+                // JSON 无类型树句柄：`fields.length` 落成 `hi_json_length_value(fields)`。
+                //
+                // 必须在下面「指针基座先解引用」**之前**：`hi_json*` 也以 `*` 结尾，
+                // 走到那里会变成 `(*fields).length`——对一个不透明类型解引用。
+                if is_json_ctype(base_ty.as_deref().unwrap_or("")) {
+                    let handle = self.emit_place(base)?;
+                    self.used_native = true;
+                    return match name.as_str() {
+                        "length" => Ok(format!("hi_json_length_value({handle})")),
+                        other => Err(format!(
+                            "Json 句柄上没有字段 `{other}`（无类型树只有 `length`；取节点用 `at(...)`）"
+                        )),
+                    };
+                }
                 // 指针类型的基座要先解引用：`i.value` → `(*i).value`（旧路径同形）。
                 let base = self.emit_place(base)?;
                 let base = if base_ty
@@ -6208,3 +6399,89 @@ mod shared_method_tests {
     }
 }
 
+/// Json 构造器模式 → 运行时种类：**唯一判决点**的回归测试。
+///
+/// 这组测试是「不给两个后端各写一份名字白名单」的凭据：正例证明六个名字都接得上
+/// `json::KIND_*`，反例证明用户 union 的名字（`Attack`）与文本常量**不会**被误认。
+#[cfg(test)]
+mod json_kind_tests {
+    use super::*;
+
+    /// 六个构造器模式逐个命中，编号与运行时/解释器共用的 `json::KIND_*` 一致。
+    #[test]
+    fn json_patterns_map_to_runtime_kinds() {
+        let cases = [
+            ("JsonNull", JsonKind::Null),
+            ("JsonBool", JsonKind::Bool),
+            ("JsonNumber", JsonKind::Number),
+            ("JsonString", JsonKind::String),
+            ("JsonArray", JsonKind::Array),
+            ("JsonObject", JsonKind::Object),
+        ];
+        assert_eq!(
+            cases.len(),
+            JsonKind::NAMES.len(),
+            "名字表与种类枚举要同步（新增变体时两处一起改）"
+        );
+        for (name, kind) in cases {
+            assert_eq!(json_kind_of(name), Some(kind), "{name} 没有落到 {kind:?}");
+            assert!(
+                JsonKind::NAMES.contains(&name),
+                "{name} 不在报错用的名字表里，报错会漏掉它"
+            );
+        }
+        // 编号必须是运行时那一份：解释器 `json::kind()` 与原生运行时
+        // `hi_json_kind_value` → `rt_json_kind` → `json::kind()` 用的是同一组常量。
+        assert_eq!(JsonKind::Null.code(), crate::json::KIND_NULL);
+        assert_eq!(JsonKind::Bool.code(), crate::json::KIND_BOOL);
+        assert_eq!(JsonKind::Number.code(), crate::json::KIND_NUMBER);
+        assert_eq!(JsonKind::String.code(), crate::json::KIND_STRING);
+        assert_eq!(JsonKind::Array.code(), crate::json::KIND_ARRAY);
+        assert_eq!(JsonKind::Object.code(), crate::json::KIND_OBJECT);
+        // 六个编号互不相同：抄成重复值时两个变体会走同一分支（静默错分支）。
+        let mut codes: Vec<i64> = cases.iter().map(|(_, kind)| kind.code()).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), cases.len(), "种类编号有重复");
+    }
+
+    /// **反例比正例更重要**：表外的名字必须返回 `None`。
+    ///
+    /// 若这里失败，说明判决点开始「猜形状」（比如按 PascalCase 前缀认），
+    /// 后果是把用户 union 的 `Attack` 当成 Json 种类——不报错、静默走错分支。
+    #[test]
+    fn non_json_names_are_not_json_kinds() {
+        for name in [
+            "Attack",
+            "Defend",
+            "Ok",
+            "Err",
+            "Json",
+            "json",
+            "jsonnull",
+            "JsonNull(",
+            "JsonFoo",
+            "\"JsonObject\"",
+            "",
+        ] {
+            assert_eq!(json_kind_of(name), None, "{name} 不该被当成 Json 种类");
+        }
+    }
+
+    /// Json 句柄的两种既有写法都认，别的 `hi_json_*` 聚合一律不认。
+    #[test]
+    fn json_ctype_accepts_both_spellings_only() {
+        assert!(is_json_ctype("hi_json*"));
+        assert!(is_json_ctype("hi_json *"));
+        for other in [
+            "hi_json",
+            "hi_json_result",
+            "hi_json_str_result",
+            "hi_json_error",
+            "const char*",
+            "hi_map",
+        ] {
+            assert!(!is_json_ctype(other), "{other} 不是 Json 句柄");
+        }
+    }
+}
