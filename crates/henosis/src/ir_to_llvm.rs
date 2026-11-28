@@ -3569,6 +3569,12 @@ impl<'a> Generator<'a> {
         name: &str,
         args: &[crate::ir::Arg],
     ) -> Result<(String, String), String> {
+        // 内建成员名参与首字母折叠（0004）：`Math.Abs` ≡ `Math.abs`。
+        // 与 `ir_to_c::emit_call` 用**同一个** `overload::canonical_fn_name`——
+        // 不在 LLVM 侧另写一套折叠规则。只折成员名；所有者（`Math` / `Json` /
+        // `Time` …）是类型门面，不参与折叠（与 cbackend 的 `qualified` 同口径）。
+        let folded = crate::overload::canonical_fn_name(name);
+        let name = folded.as_str();
         // `Log.<level>(msg, {字段: 值})` 的第二个实参是**结构化字段字面量**，
         // 必须在通用实参求值之前拆开——先当 Map 值求值只会得到一份丢掉了键的映射。
         if owner == "Log" && matches!(name, "debug" | "info" | "warn" | "error") {
@@ -4245,6 +4251,9 @@ impl<'a> Generator<'a> {
     ///    `Cell` 根本不在文档里）；
     /// 3. None：说不清（`Math.abs` 的 `T` 由实参决定）——调用方跳过校验。
     fn builtin_declared_type(&self, owner: &str, name: &str) -> Option<String> {
+        // 与 `emit_builtin` 同一口径：先折叠成员名，再查两份表。
+        let folded = crate::overload::canonical_fn_name(name);
+        let name = folded.as_str();
         if let Some(text) = crate::stdlib_types::member_return_text(owner, name) {
             if let Some(mapped) = builtin_return_text_to_llvm(text) {
                 return Some(mapped);
@@ -5667,6 +5676,12 @@ impl<'a> Generator<'a> {
         args: &[crate::ir::Arg],
     ) -> Result<(String, String), String> {
         let receiver = recv.ok_or_else(|| format!("方法 {name} 缺少接收者"))?;
+        // 调用点写的成员名参与首字母折叠（0004）：`(-7).abs()` 与 `(-7).Abs()`
+        // 是同一个方法。查表 / 分派用**规范键**；产物里的函数名仍用**声明处**的
+        // 写法（`@hi_cls_Counter_GetName`）。与 `ir_to_c::emit_call` 共用
+        // `overload::canonical_fn_name`，不另写一套。
+        let folded = crate::overload::canonical_fn_name(name);
+        let name = folded.as_str();
         // `Iter.repeat(v).take(n)` 必须在**求值接收者之前**拦截：`Iter.repeat` 是
         // 无限源，单独求值毫无意义（C 后端同样把整条改写成一次分配，见
         // `ir_to_c::emit_call` 的同名分支）。判据只认「take 的接收者是
@@ -6216,6 +6231,43 @@ impl<'a> Generator<'a> {
                 self.line(format!("{out} = fdiv double {width}, {divisor}"));
                 Ok((out, "double".to_string()))
             }
+            // 标量实例方法（`(-7).abs()`）：与 `Math.*` 的静态形态
+            // **共用同一个运行时入口**（`hi_math_abs_int` 等），不是另起一套。
+            // 这里只补「本后端已经有静态形态」的那几项（abs / sign / gcd）——
+            // `lcm` / `clamp` / `pow` / `floor` / `sqrt` 在 LLVM 侧连
+            // `Math.*` 静态形态都还没有（见上面 Math 分支只有 abs / sign / gcd），
+            // 实例形态保持同一个缺口，不引入第三张表。
+            ("i64", "abs") => {
+                self.declare("declare i64 @hi_math_abs_int(i64)");
+                let out = self.temp();
+                self.line(format!("{out} = call i64 @hi_math_abs_int(i64 {receiver_code})"));
+                Ok((out, "i64".to_string()))
+            }
+            ("i64", "sign") => {
+                self.declare("declare i64 @hi_math_sign_int(i64)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i64 @hi_math_sign_int(i64 {receiver_code})"
+                ));
+                Ok((out, "i64".to_string()))
+            }
+            ("i64", "gcd") => {
+                let other = self.method_arg_as(args, 0, "i64", "gcd 需要一个整数实参")?;
+                self.declare("declare i64 @hi_math_gcd(i64, i64)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i64 @hi_math_gcd(i64 {receiver_code}, i64 {other})"
+                ));
+                Ok((out, "i64".to_string()))
+            }
+            ("double", "abs") => {
+                self.declare("declare double @hi_math_abs_float(double)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call double @hi_math_abs_float(double {receiver_code})"
+                ));
+                Ok((out, "double".to_string()))
+            }
             // 用户类型上的方法：类方法 / 记录 extend / 接口默认方法。
             //
             // 分派键是 (self 的 LLVM 类型, 方法名)——与 plan_methods 算出的表
@@ -6224,7 +6276,12 @@ impl<'a> Generator<'a> {
                 let Some(plan) = self
                     .methods
                     .iter()
-                    .find(|plan| plan.self_ty == receiver_ty && plan.name == name)
+                    // 声明名与调用名都可能写在任一侧，按折叠后的规范键比对
+                    // （`fn GetName` 之后 `c.getName()` 也命中同一个 plan）。
+                    .find(|plan| {
+                        plan.self_ty == receiver_ty
+                            && crate::overload::same_fn_name(&plan.name, name)
+                    })
                     .cloned()
                 else {
                     return Err(format!(

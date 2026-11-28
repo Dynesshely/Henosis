@@ -159,7 +159,6 @@ fn lowercase_declaration_calls_uppercase() {
 }
 
 #[test]
-#[ignore = "ir_to_llvm 尚未支持内建 Math.Abs（C 侧已通，实测 2026-11-28）"]
 fn static_method_both_spellings() {
     assert_same(
         "static-lower",
@@ -174,7 +173,6 @@ fn static_method_both_spellings() {
 }
 
 #[test]
-#[ignore = "ir_to_llvm 尚未支持 i64 上的方法 abs（C 侧已通，实测 2026-11-28）"]
 fn instance_method_both_spellings() {
     assert_same(
         "instance-lower",
@@ -189,7 +187,6 @@ fn instance_method_both_spellings() {
 }
 
 #[test]
-#[ignore = "ir_to_llvm 尚未支持 %hi_cls_Counter 上的方法 getName（C 侧已通，实测 2026-11-28）"]
 fn class_method_both_spellings() {
     assert_same(
         "class-method",
@@ -237,4 +234,176 @@ fn fields_types_and_namespace_segments_do_not_fold() {
         "字段不应折叠: {:?}",
         errors
     );
+}
+
+/// 把源码降到 MIR 后分别用两个原生后端生成产物（只生成，不编译不运行）。
+fn c_of(src: &str) -> String {
+    let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
+    henosis::ir_to_c::compile(&mir).expect("C 后端失败")
+}
+
+fn llvm_of(src: &str) -> String {
+    let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
+    henosis::ir_to_llvm::compile(&mir).expect("LLVM 后端失败")
+}
+
+/// 折叠回归：分派表里的**每个**名字，两种写法必须落到同一个入口。
+///
+/// 判据比「能编过」更严：两段源码生成的产物要**逐字节相同**。产物里的函数名
+/// 用**声明处**的写法（`hi_cls_Counter_GetName`、`hi_math_abs_int`），所以任一侧
+/// 绕过折叠（自己拼名字、或只在小写名下补表项）都会让两份产物分叉。
+///
+/// 这一簇缺陷的来源就是「新增方法时只在小写名下加一行」——`Math.Abs` /
+/// `(-7).abs()` / `c.getName()` 三条 ignore 全属于此类，所以在这里钉住：
+/// 以后往标量实例方法表 / 内建静态表里加项，**两种写法都要能过这条**。
+#[test]
+fn folded_call_spellings_generate_identical_products() {
+    // ---- C 侧：整张标量实例方法表 + 内建静态方法 + 文本方法 + 类方法 ----
+    let c_cases: [(&str, &str, &str); 18] = [
+        (
+            "Math.abs",
+            "print(Math.abs(-7))\n",
+            "print(Math.Abs(-7))\n",
+        ),
+        (
+            "Math.sign",
+            "print(Math.sign(-7))\n",
+            "print(Math.Sign(-7))\n",
+        ),
+        (
+            "Math.gcd",
+            "print(Math.gcd(12, 18))\n",
+            "print(Math.Gcd(12, 18))\n",
+        ),
+        // 整数接收者上的标量族
+        ("int.abs", "print((-7).abs())\n", "print((-7).Abs())\n"),
+        (
+            "int.sign",
+            "print((-7).sign())\n",
+            "print((-7).Sign())\n",
+        ),
+        (
+            "int.gcd",
+            "print((-6).gcd(4))\n",
+            "print((-6).Gcd(4))\n",
+        ),
+        (
+            "int.lcm",
+            "print((-6).lcm(4))\n",
+            "print((-6).Lcm(4))\n",
+        ),
+        ("int.pow", "print((2).pow(3))\n", "print((2).Pow(3))\n"),
+        (
+            "int.clamp",
+            "print((5).clamp(0, 3))\n",
+            "print((5).Clamp(0, 3))\n",
+        ),
+        (
+            "int.isEven",
+            "print((4).isEven())\n",
+            "print((4).IsEven())\n",
+        ),
+        (
+            "int.isOdd",
+            "print((3).isOdd())\n",
+            "print((3).IsOdd())\n",
+        ),
+        // 浮点接收者上的标量族
+        (
+            "float.abs",
+            "print((2.5).abs())\n",
+            "print((2.5).Abs())\n",
+        ),
+        (
+            "float.floor",
+            "print((2.5).floor())\n",
+            "print((2.5).Floor())\n",
+        ),
+        (
+            "float.ceil",
+            "print((2.5).ceil())\n",
+            "print((2.5).Ceil())\n",
+        ),
+        (
+            "float.round",
+            "print((2.5).round())\n",
+            "print((2.5).Round())\n",
+        ),
+        (
+            "float.trunc",
+            "print((2.5).trunc())\n",
+            "print((2.5).Trunc())\n",
+        ),
+        // 文本上的方法
+        (
+            "text.to",
+            "print(\"ab\".to(.upper))\n",
+            "print(\"ab\".To(.upper))\n",
+        ),
+        // 用户类方法：声明写 GetName，调用写哪一侧都行
+        (
+            "class.GetName",
+            "class Counter(let n: Integer) {\n    fn GetName() -> Integer => n + 100\n}\nlet c = Counter(n: 1)\nprint(c.getName())\n",
+            "class Counter(let n: Integer) {\n    fn GetName() -> Integer => n + 100\n}\nlet c = Counter(n: 1)\nprint(c.GetName())\n",
+        ),
+    ];
+    for &(name, lower, upper) in &c_cases {
+        assert_eq!(
+            c_of(lower),
+            c_of(upper),
+            "{name}: 两种写法的 C 产物应逐字节相同"
+        );
+    }
+
+    // ---- LLVM 侧：只列 LLVM 已支持的项 ----
+    //
+    // 标量族里 LLVM 目前只有 abs / sign / gcd（`Math.lcm` / `clamp` / `pow` /
+    // `floor` / `sqrt` 的静态形态都还没落地），实例形态与静态形态保持同一个
+    // 缺口——这里不拿「C 有、LLVM 没有」的项去要求 LLVM，也不因此在 LLVM 里
+    // 另造第二张表。
+    let llvm_cases: [(&str, &str, &str); 8] = [
+        (
+            "Math.abs",
+            "print(Math.abs(-7))\n",
+            "print(Math.Abs(-7))\n",
+        ),
+        (
+            "Math.sign",
+            "print(Math.sign(-7))\n",
+            "print(Math.Sign(-7))\n",
+        ),
+        (
+            "Math.gcd",
+            "print(Math.gcd(12, 18))\n",
+            "print(Math.Gcd(12, 18))\n",
+        ),
+        ("int.abs", "print((-7).abs())\n", "print((-7).Abs())\n"),
+        (
+            "int.sign",
+            "print((-7).sign())\n",
+            "print((-7).Sign())\n",
+        ),
+        (
+            "int.gcd",
+            "print((-6).gcd(4))\n",
+            "print((-6).Gcd(4))\n",
+        ),
+        (
+            "float.abs",
+            "print((2.5).abs())\n",
+            "print((2.5).Abs())\n",
+        ),
+        (
+            "class.GetName",
+            "class Counter(let n: Integer) {\n    fn GetName() -> Integer => n + 100\n}\nlet c = Counter(n: 1)\nprint(c.getName())\n",
+            "class Counter(let n: Integer) {\n    fn GetName() -> Integer => n + 100\n}\nlet c = Counter(n: 1)\nprint(c.GetName())\n",
+        ),
+    ];
+    for &(name, lower, upper) in &llvm_cases {
+        assert_eq!(
+            llvm_of(lower),
+            llvm_of(upper),
+            "{name}: 两种写法的 LLVM IR 应逐字节相同"
+        );
+    }
 }
