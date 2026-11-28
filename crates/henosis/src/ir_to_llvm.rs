@@ -346,11 +346,15 @@ struct Generator<'a> {
 
     /// 入口块里分配过的栈槽（`alloca`）的序号。
     scratch_seq: u32,
-    /// 待插到当前函数 `entry:` 之后的 `alloca` 行。
+    /// 待插到当前函数 `entry:` 之后的 `alloca` 行——**全模块所有 `alloca` 都进这里**。
     ///
     /// 为什么要单独缓冲：`alloca` 写在循环体内会被**每轮执行**，栈随之增长
-    /// （`llvm.rs` 在 `--opt=0` 下踩过 0xC00000FD）。这里只给「出参 / 中间聚合」
-    /// 这类临时槽用，函数体发完再统一插到入口块。
+    /// （`llvm.rs` 在 `--opt=0` 下踩过 0xC00000FD）。函数体发完再统一插到入口块。
+    ///
+    /// 曾有的缺陷：局部变量（`emit_decl`）、循环计数器与绑定（`for` 四种形态）、
+    /// switch 载荷绑定、`comptime` 命中块里的槽都直接 `self.line("… = alloca …")`
+    /// 就地发——38 个 runnable 里 9 个因此把 alloca 发进了非 entry 块，
+    /// 其中 2 个真在循环体内（`forbody12` / `cthit8`）。现在一律走 `entry_alloca`。
     entry_allocas: Vec<String>,
 
     /// 当前函数的返回类型（块尾表达式要按它 `ret`）。
@@ -1210,7 +1214,7 @@ impl<'a> Generator<'a> {
         self.params = plan.params.clone();
         self.current_return = Some(returns.clone());
         let self_slot = self.temp();
-        self.line(format!("{self_slot} = alloca {}", plan.self_ty));
+        self.entry_alloca(&self_slot, &plan.self_ty);
         self.line(format!(
             "store {} %self, {}* {self_slot}",
             plan.self_ty, plan.self_ty
@@ -1218,7 +1222,7 @@ impl<'a> Generator<'a> {
         for (slot, name, ty) in &plan.params {
             let llvm_ty = self.llvm_type(ty);
             let slot_name = self.slot_name(*slot);
-            self.line(format!("{slot_name} = alloca {llvm_ty}"));
+            self.entry_alloca(&slot_name, &llvm_ty);
             self.line(format!("store {llvm_ty} %{name}, {llvm_ty}* {slot_name}"));
             self.slot_llvm_types.insert(slot.0, llvm_ty);
             self.declared.insert(slot.0);
@@ -1226,7 +1230,7 @@ impl<'a> Generator<'a> {
         for (slot, field) in &plan.field_refs {
             let (index, field_ty) = self.field_of(&plan.owner, field)?;
             let slot_name = self.slot_name(*slot);
-            self.line(format!("{slot_name} = alloca {field_ty}"));
+            self.entry_alloca(&slot_name, &field_ty);
             let pointer = self.temp();
             self.line(format!(
                 "{pointer} = getelementptr {}, {}* {self_slot}, i32 0, i32 {index}",
@@ -1291,7 +1295,7 @@ impl<'a> Generator<'a> {
         for (slot, name, ty) in &function.params {
             let llvm_ty = self.llvm_type(ty);
             let slot_name = self.slot_name(*slot);
-            self.line(format!("{slot_name} = alloca {llvm_ty}"));
+            self.entry_alloca(&slot_name, &llvm_ty);
             self.line(format!("store {llvm_ty} %{name}, {llvm_ty}* {slot_name}"));
             self.slot_llvm_types.insert(slot.0, llvm_ty.clone());
             self.declared.insert(slot.0);
@@ -1485,7 +1489,7 @@ impl<'a> Generator<'a> {
                 self.slot_llvm_types.insert(slot.0, ty.clone());
                 self.declared.insert(slot.0);
                 let name = self.slot_name(*slot);
-                self.line(format!("{name} = alloca {ty}"));
+                self.entry_alloca(&name, &ty);
                 let field = self.temp();
                 self.line(format!(
                     "{field} = getelementptr {env_ty}, {env_ty}* {pointer}, i32 0, i32 {index}"
@@ -1503,7 +1507,7 @@ impl<'a> Generator<'a> {
         for (index, (slot, name, _)) in closure.params.iter().enumerate() {
             let llvm_ty = param_types[index].clone();
             let slot_name = self.slot_name(*slot);
-            self.line(format!("{slot_name} = alloca {llvm_ty}"));
+            self.entry_alloca(&slot_name, &llvm_ty);
             self.line(format!("store {llvm_ty} %{name}, {llvm_ty}* {slot_name}"));
             self.slot_llvm_types.insert(slot.0, llvm_ty);
             self.declared.insert(slot.0);
@@ -1696,6 +1700,23 @@ impl<'a> Generator<'a> {
             self.line(format!("ret {returns} {converted}"));
         }
         Ok(())
+    }
+
+    /// 发一行 `alloca`，但**发在入口块**（缓冲到 `entry_allocas`，函数体收尾时
+    /// 统一插到 `entry:` 之后），而不是写在**当前位置**。
+    ///
+    /// 这是全模块**唯一**的 `alloca` 出口。任何槽（局部变量、循环计数器、循环
+    /// 绑定、switch 载荷绑定、`comptime` 命中块里的槽）都走这里。理由只有一条：
+    /// `alloca` 落在循环体 / 分支块里时，**每执行一次就再要一块栈**——`clang -O0`
+    /// 不做 mem2reg，`--opt=0` 的产物会在筛法 / dfs 这类循环里把 8MB 栈吃光，
+    /// 退出码 `0xC00000FD`（栈溢出）。这不是「输出错了」，跑几百次都可能不崩，
+    /// 所以只靠功能测试发现不了，必须靠 `tests/native_parity.rs` 里的位置断言。
+    ///
+    /// 为什么不存在「两套表」：入口块 alloca 与 `scratch` 是同一个缓冲，区别只在
+    /// 名字来源（槽名 `%sN` / 循环名 `%forcN` / 临时量 `%rN`）。不存在「某些槽
+    /// 归入口表、某些槽就地发」的第二条路径。
+    fn entry_alloca(&mut self, name: &str, ty: &str) {
+        self.entry_allocas.push(format!("{name} = alloca {ty}"));
     }
 
     /// 入口块里的一个临时槽（`alloca`），返回指针名。
@@ -2277,7 +2298,7 @@ impl<'a> Generator<'a> {
                 let name = self.slot_name(slot);
                 self.slot_llvm_types.insert(slot.0, "%hi_result".to_string());
                 self.declared.insert(slot.0);
-                self.line(format!("{name} = alloca %hi_result"));
+                self.entry_alloca(&name, "%hi_result");
                 self.line(format!("store %hi_result {value}, %hi_result* {name}"));
                 return Ok(());
             }
@@ -2305,7 +2326,7 @@ impl<'a> Generator<'a> {
                 // 值语义按**值**的类型登记（不是按槽宽）：`var n = 0` 的槽是 i64，
                 // 初值若是 `1 < 2`（i32）则语义是 Boolean。
                 self.note_value_kind(slot, &value_ty);
-                self.line(format!("{name} = alloca {ty}"));
+                self.entry_alloca(&name, &ty);
                 self.line(format!("store {ty} {code}, {ty}* {name}"));
             }
             None => {
@@ -2317,7 +2338,7 @@ impl<'a> Generator<'a> {
                 })?;
                 self.slot_llvm_types.insert(slot.0, ty.clone());
                 self.declared.insert(slot.0);
-                self.line(format!("{name} = alloca {ty}"));
+                self.entry_alloca(&name, &ty);
             }
         }
         Ok(())
@@ -2595,11 +2616,11 @@ impl<'a> Generator<'a> {
         self.loop_seq += 1;
         let counter = format!("%forc{}", self.loop_seq);
         let bound = format!("%forh{}", self.loop_seq);
-        self.line(format!("{counter} = alloca {element_ty}"));
+        self.entry_alloca(&counter, &element_ty);
         self.line(format!(
             "store {element_ty} {low_code}, {element_ty}* {counter}"
         ));
-        self.line(format!("{bound} = alloca {element_ty}"));
+        self.entry_alloca(&bound, &element_ty);
         self.line(format!(
             "store {element_ty} {high_code}, {element_ty}* {bound}"
         ));
@@ -2610,14 +2631,14 @@ impl<'a> Generator<'a> {
             .insert(item_id.0, element_ty.to_string());
         self.declared.insert(item_id.0);
         let item_pointer = self.slot_name(item_id);
-        self.line(format!("{item_pointer} = alloca {element_ty}"));
+        self.entry_alloca(&item_pointer, &element_ty);
         let index_pointer = match index_slot {
             Some((index_id, _)) => {
                 self.slot_llvm_types
                     .insert(index_id.0, element_ty.to_string());
                 self.declared.insert(index_id.0);
                 let pointer = self.slot_name(*index_id);
-                self.line(format!("{pointer} = alloca {element_ty}"));
+                self.entry_alloca(&pointer, &element_ty);
                 Some(pointer)
             }
             None => None,
@@ -2738,7 +2759,7 @@ impl<'a> Generator<'a> {
         self.map_entry_used = true;
         self.loop_seq += 1;
         let counter = format!("%forc{}", self.loop_seq);
-        self.line(format!("{counter} = alloca i64"));
+        self.entry_alloca(&counter, "i64");
         self.line(format!("store i64 0, i64* {counter}"));
         let item_id = item_slot.0;
         self.slot_llvm_types
@@ -2746,14 +2767,14 @@ impl<'a> Generator<'a> {
         self.declared.insert(item_id.0);
         self.entry_values.insert(item_id.0, element.clone());
         let item_pointer = self.slot_name(item_id);
-        self.line(format!("{item_pointer} = alloca %MapEntry"));
+        self.entry_alloca(&item_pointer, "%MapEntry");
         let index_pointer = match index_slot {
             Some((index_id, _)) => {
                 self.slot_llvm_types
                     .insert(index_id.0, "i64".to_string());
                 self.declared.insert(index_id.0);
                 let pointer = self.slot_name(*index_id);
-                self.line(format!("{pointer} = alloca i64"));
+                self.entry_alloca(&pointer, "i64");
                 Some(pointer)
             }
             None => None,
@@ -2837,21 +2858,21 @@ impl<'a> Generator<'a> {
         let (length, items, element_ty) = self.list_parts("%hi_ilist", &code)?;
         self.loop_seq += 1;
         let counter = format!("%forc{}", self.loop_seq);
-        self.line(format!("{counter} = alloca i64"));
+        self.entry_alloca(&counter, "i64");
         self.line(format!("store i64 0, i64* {counter}"));
 
         let item_id = item_slot.0;
         self.slot_llvm_types.insert(item_id.0, element_ty.clone());
         self.declared.insert(item_id.0);
         let item_pointer = self.slot_name(item_id);
-        self.line(format!("{item_pointer} = alloca {element_ty}"));
+        self.entry_alloca(&item_pointer, &element_ty);
         let index_pointer = match index_slot {
             Some((index_id, _)) => {
                 // 索引恒为整数（与 C 后端的 `hi_int {name} = counter` 一致）。
                 self.slot_llvm_types.insert(index_id.0, "i64".to_string());
                 self.declared.insert(index_id.0);
                 let pointer = self.slot_name(*index_id);
-                self.line(format!("{pointer} = alloca i64"));
+                self.entry_alloca(&pointer, "i64");
                 Some(pointer)
             }
             None => None,
@@ -2939,14 +2960,14 @@ impl<'a> Generator<'a> {
 
         self.loop_seq += 1;
         let counter = format!("%forc{}", self.loop_seq);
-        self.line(format!("{counter} = alloca i64"));
+        self.entry_alloca(&counter, "i64");
         self.line(format!("store i64 0, i64* {counter}"));
         // 块绑定是列表值（`%hi_ilist`），不是整数——与元素迭代的形状不同。
         self.slot_llvm_types
             .insert(item_slot.0.0, "%hi_ilist".to_string());
         self.declared.insert(item_slot.0.0);
         let block_slot = self.slot_name(item_slot.0);
-        self.line(format!("{block_slot} = alloca %hi_ilist"));
+        self.entry_alloca(&block_slot, "%hi_ilist");
 
         self.block_seq += 1;
         let condition_label = format!("forcond{}", self.block_seq);
@@ -3102,10 +3123,10 @@ impl<'a> Generator<'a> {
 
         self.loop_seq += 1;
         let part_pointer = format!("%partc{}", self.loop_seq);
-        self.line(format!("{part_pointer} = alloca i64"));
+        self.entry_alloca(&part_pointer, "i64");
         self.line(format!("store i64 0, i64* {part_pointer}"));
         let offset_pointer = format!("%parto{}", self.loop_seq);
-        self.line(format!("{offset_pointer} = alloca i64"));
+        self.entry_alloca(&offset_pointer, "i64");
         self.line(format!("store i64 0, i64* {offset_pointer}"));
         // 段号绑定：单绑定形式（`for x in … with N parts`）没有名字，
         // `lower` 给的槽是 `SymbolId(u32::MAX)` 占位——不分配、也不写。
@@ -3115,7 +3136,7 @@ impl<'a> Generator<'a> {
             self.slot_llvm_types.insert(part_slot.0.0, "i64".to_string());
             self.declared.insert(part_slot.0.0);
             let pointer = self.slot_name(part_slot.0);
-            self.line(format!("{pointer} = alloca i64"));
+            self.entry_alloca(&pointer, "i64");
             Some(pointer)
         };
         let element_ty = match &list {
@@ -3126,7 +3147,7 @@ impl<'a> Generator<'a> {
             .insert(item_slot.0.0, element_ty.clone());
         self.declared.insert(item_slot.0.0);
         let item_pointer = self.slot_name(item_slot.0);
-        self.line(format!("{item_pointer} = alloca {element_ty}"));
+        self.entry_alloca(&item_pointer, &element_ty);
 
         self.block_seq += 1;
         let parts_head = format!("partshead{}", self.block_seq);
@@ -6774,7 +6795,7 @@ impl<'a> Generator<'a> {
         self.slot_llvm_types.insert(payload_slot.0, field_ty.clone());
         self.declared.insert(payload_slot.0);
         let pointer = self.slot_name(*payload_slot);
-        self.line(format!("{pointer} = alloca {field_ty}"));
+        self.entry_alloca(&pointer, &field_ty);
         self.line(format!("store {field_ty} {value}, {field_ty}* {pointer}"));
         Ok(())
     }
@@ -6839,7 +6860,7 @@ impl<'a> Generator<'a> {
         self.slot_llvm_types.insert(slot.0, value_ty.clone());
         self.declared.insert(slot.0);
         let pointer = self.slot_name(*slot);
-        self.line(format!("{pointer} = alloca {value_ty}"));
+        self.entry_alloca(&pointer, &value_ty);
         self.line(format!("store {value_ty} {value}, {value_ty}* {pointer}"));
         Ok(())
     }
