@@ -5,7 +5,7 @@
 //! `tests/stdlib_members.rs::generated_table_matches_docs` 判红。
 //!
 //! 为什么需要它：两个原生后端各自手写着一份「内建成员 → 自己的类型表示」的表
-//! （`cbackend::builtin_return` 40 项、`llvm::expr_type_of` 里另有一份，
+//! （`cbackend.rs` 的 `builtin_return` 40 项、`llvm::expr_type_of` 里另有一份，
 //! 用的是 `hi_result` / `%hi_result` 两种写法）。两份都是从签名推的，
 //! 也都会因为手写而漂移。把「读签名」这件事收在这里，两侧只需做
 //! 「类型文本 → 自己的表示」这一层翻译。

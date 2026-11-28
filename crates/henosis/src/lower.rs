@@ -391,7 +391,7 @@ impl<'a> Lowerer<'a> {
         // 合成一个名为 `$script` 的函数并标记为 entry。两种情况都走这里：
         // - 只有顶层语句（脚本式程序）→ `main` 为空；
         // - 有用户 `main`（无参）→ 它的体接在顶层语句之后（与旧直译
-        //   `cbackend::emit_user_main_body` / 解释器 `run_entry_main` 同序）。
+        //   `cbackend.rs` 的 `emit_user_main_body` / 解释器 `run_entry_main` 同序）。
         //
         // 入口的返回类型只保留「退出码」这一种含义：旧直译只把 `-> Integer` 的
         // 块尾值 / 显式 return 值当进程退出码，其余（未标注、None、其它类型）
@@ -903,7 +903,7 @@ impl<'a> Lowerer<'a> {
 
     /// 用户写的 `main`（无参）在 `root.children` 里的位置。
     ///
-    /// 判据与两个直译后端**同一份**（`cbackend::user_main` / `llvm::user_main`）：
+    /// 判据与两个直译后端**同一份**（`cbackend.rs` 的 `user_main` / `llvm.rs` 的 `user_main`）：
     /// 第一条无参的 `main` 函数声明。带参数的 `main(x)` 不是入口，
     /// 仍按普通函数发射。
     fn user_main_position(root: &Node) -> Option<usize> {
@@ -1029,7 +1029,7 @@ impl<'a> Lowerer<'a> {
 
     /// 结算所有**无返回标注的顶层函数**的返回类型（`8883c97` 的 MIR 版）。
     ///
-    /// 判据与旧直译的 `cbackend::return_ctype` / `tail_is_unit_expr` 逐条对齐：
+    /// 判据与旧直译的 `cbackend.rs` 的 `return_ctype` / `tail_is_unit_expr` 逐条对齐：
     ///
     /// - 块尾只做副作用（`print` / `write` / `Log.setLevel` / 已判定为 void 的用户函数）
     ///   → `NoneTy`（C 侧 `void`）；
@@ -1103,7 +1103,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// 函数体的**块尾**是不是「只做副作用」的调用（判据与 `cbackend::tail_is_unit_expr` 同一份）。
+    /// 函数体的**块尾**是不是「只做副作用」的调用（判据与 `cbackend.rs` 的 `tail_is_unit_expr` 同一份）。
     fn tail_is_unit_call(node: &Node, void_names: &HashSet<String>) -> bool {
         let Some(body) = crate::eval::body_for(node) else {
             return false;
