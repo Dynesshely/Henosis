@@ -127,6 +127,53 @@ windows.h  dirent.h  sys/stat.h  sys/types.h  unistd.h
 
 **先让一行 `print` 跑通，再谈别的。**
 
+## 六之二、第一期已达成（2026-11-28）
+
+`1c8d1cf` 实现了 `--target=wasm`：
+
+```
+henosis build examples\runnable\01-hello.henosis --target=wasm --out=target\hello.wasm
+→ hello.wasm 555 字节 + hello.mjs 1444 字节 + hello.c 256 行
+node target\hello.mjs → hello, world
+```
+
+| 项 | 结果 |
+|---|---|
+| `wasm_runtime.c` | 249 行，独立于 `cbackend_runtime.c`（后者一行未动） |
+| `01-hello` 实际调用的运行时符号 | **只有三个**：`hi_init` / `hi_print_str` / `hi_nl`（用 `--emit-c` 扫的，不是猜） |
+| 内存分配 | 第一期**不需要分配器**——字符串字面量在 data segment，输出用 64 字节静态缓冲 |
+| 整数格式化 | 手写十进制（freestanding 没有 `snprintf`） |
+| 额外可跑 | `02-fib`（输出 55）、`03-sum` |
+
+### 不支持的特性一律明确报错（按能力分组）
+
+```
+18-fs.henosis     → 不支持文件系统 / 进程 / 环境变量（Fs / Process）
+17-time.henosis   → 不支持时间（Time / DateTime / Duration）
+16-regex-json     → 不支持正则（Regex）
+06-collections    → 不支持列表 / Map / 记录 / Option / Result / 闭包（第二期）
+--target=wasm + --emit-llvm → 不能与 LLVM 后端同用
+```
+
+**报错时不留半成品 `.wasm`**（测试里断言了）。
+
+### 浏览器验证（root 实测）
+
+**L4 的判据是「跑在浏览器里」，Node 通过不等于浏览器。** 所以单独验了一次：
+
+```
+headless Chrome --dump-dom http://127.0.0.1:<port>/
+→ 浏览器输出: [hello, world]
+```
+
+用的是 `--headless=new --dump-dom`，**不碰用户桌面**（无窗口、无键鼠注入）。
+
+两个坑：
+
+1. **`file://` 下 `fetch` 被 CORS 挡住**，必须起 HTTP 服务；
+2. **端口不能随便挑**——`56895` 被用户的 `AwesomeRemote` 占着（PID 114544），
+   第一次测试拿到的是那个应用的页面。按本机约定换 `56896` 才通。
+
 ## 七、与「性能」的关系
 
 L4 的标题是「WASM 与性能」，但**性能要等 WASM 有了基准才谈**——
