@@ -74,6 +74,10 @@ const COVERED: &[&str] = &[
     // 元编程（0026）：quote 产出块内源码文本、comptime 的「一次运行只求值一次」
     // 靠模块级 done / value 双 global 承载（循环里写一次也只跑一次）。
     "27-metaprogramming.henosis",
+    // `comptime` 出现在**语句位置**：`is_expression_kind` 以前只认 `MacroCall`、
+    // 不认 `Macro`，语句位置的块落进兜底报错。这条用例同时钉住「块尾赋值统一成
+    // `Value::Assign`」——否则「前导有副作用 + 尾值另有表达式」的块三路分裂。
+    "39-comptime-statement.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。

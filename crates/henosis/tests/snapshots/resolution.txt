@@ -69,5 +69,6 @@
 36-main-function.henosis 5 3
 37-loop-control.henosis 3 6
 38-closure-capture.henosis 26 10
+39-comptime-statement.henosis 13 6
 main.henosis 0 4
 math.henosis 4 0

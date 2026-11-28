@@ -1295,6 +1295,16 @@ impl<'a> Lowerer<'a> {
                 | NodeKind::SwitchExpr
                 | NodeKind::Quote
                 | NodeKind::MacroCall
+                // `comptime { … }` 是 **Macro**（parser.rs 的表达式分支，text 为空），
+                // 不是 **MacroCall**（`$…$` 或宏调用，text 是整段源码）。
+                // 两者只共用「元编程」这一层归类，语义完全不同：前者是编译期纯块，
+                // 后者要展开成普通节点。以前这里只列了 MacroCall，于是语句位置的
+                // `comptime { … }` 落进 lower_stmt 的兜底 `_ => Err(unsupported)`，
+                // 两个原生后端都报「尚未下降到 MIR：Macro」，而解释器照常跑。
+                //
+                // 值位置由 lower_value 的 `NodeKind::Macro` 分支处理（具名宏声明会在
+                // 那里被明确拒绝），语句位置经这里落成 `Stmt::Expr(Value::Comptime)`。
+                | NodeKind::Macro
         )
     }
 
@@ -2030,11 +2040,44 @@ impl<'a> Lowerer<'a> {
                         inner.tail = Some(value);
                     }
                 }
-                // `comptime { runs = runs + 1 }` 的末位是**赋值语句**：它的值是右值
-                // （与解释器的 eval_assign 返回 Flow::Value 同口径），所以取右值当块的值。
+                // `comptime { runs = runs + 1 }` 的末位是**赋值语句**：块的值就是
+                // 「赋值表达式的值」（与解释器 eval_assign 返回 Flow::Value 同口径）。
+                //
+                // 所以把整条赋值**提升成尾值** `Value::Assign`，而不是「语句留在前导里、
+                // 右值另存一份当尾值」。后者有两个坑：
+                //
+                // 1. 右值被求值**两次**（一次在赋值语句里、一次在尾值里）——右值带副作用
+                //    时结果直接错；
+                // 2. 生成侧拿不到「这条赋值就是尾值」这个信息：C 把前导末位赋值**当成**
+                //    值，LLVM 把前导末位赋值**重读槽**当成值，于是「前导有副作用 + 尾值
+                //    另有表达式」的块（`comptime { runs = runs + 1; runs * 40 + 2 }`）
+                //    在被两端各自猜错，三路分裂成 42 / 1 / 1（2026-11-28 实测）。
+                //
+                // 复合赋值不在这里提升：`Value::Assign` 不承载 `op`（复合赋值在下降时
+                // 已展开成读 - 算 - 写）。明确拒绝，不猜一个值。
                 if inner.tail.is_none() {
-                    if let Some(Stmt::Assign { value, .. }) = inner.stmts.last() {
-                        inner.tail = Some(value.clone());
+                    if let Some(Stmt::Assign {
+                        target,
+                        op,
+                        value,
+                        origin,
+                    }) = inner.stmts.last()
+                    {
+                        if op.is_some() {
+                            return Err(self.err(
+                                node,
+                                "comptime 块的末位不能是复合赋值（块的值只认 = 的赋值表达式）",
+                            ));
+                        }
+                        let target = target.clone();
+                        let value = value.clone();
+                        let origin = origin.clone();
+                        inner.stmts.pop();
+                        inner.tail = Some(Value::Assign {
+                            target,
+                            value: Box::new(value),
+                            origin,
+                        });
                     }
                 }
                 // `comptime { return 7 }` 的末位是 **return**：解释器的

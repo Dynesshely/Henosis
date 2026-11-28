@@ -3531,49 +3531,18 @@ impl<'a> Generator<'a> {
             "br i1 {finished}, label %{hit}, label %{miss}"
         ));
         self.line(format!("{miss}:"));
-        // 块的尾值：`lower` 对「末位是赋值」的块把**右值**再存一份当尾值
-        // （见 `lower.rs` 的 Comptime 分支），于是 prelude 末位那条 Assign 与
-        // `value` 是同一个表达式。**既发语句又求值就会加两次**——这是静默的语义
-        // 错误，不是 IR 错误：`27-metaprogramming` 的 `runs` 会变成 2。
+        // 前导语句是**纯副作用**，块的值只由 `value` 决定——按序发出去即可。
         //
-        // 所以末位是槽赋值时：语句照发，块的值 = **存进去之后**的那个值（重读一次
-        // 槽）。这与 C 后端 `hi_ctval_N = (runs = (runs + 1))` 的取值口径一致
-        // （赋值表达式的值是存储后的值），而且不需要比较两个 `Value` 是否相等。
-        let tail_is_slot_assign = matches!(
-            prelude.last(),
-            Some(Stmt::Assign {
-                target: crate::ir::Place::Slot(_),
-                ..
-            })
-        );
-        let statements = if tail_is_slot_assign {
-            &prelude[..prelude.len() - 1]
-        } else {
-            prelude
-        };
-        for statement in statements {
+        // 这里曾经有一套「末位是槽赋值就把那条语句当尾值、重读一次槽」的特判：
+        // 当年 `lower` 对「末位是赋值」的块把**右值**另存了一份当尾值，于是 prelude
+        // 末位那条 Assign 与 `value` 是同一个表达式，既发语句又求值就会加两次。
+        // 现在下降侧把末位赋值整条提升成 `Value::Assign`，那条特判不但多余，还会
+        // 把「前导有副作用 + 尾值另有表达式」的块算错（`comptime { runs = runs + 1;
+        // runs * 40 + 2 }` 会算成 1，2026-11-28 实测）。删掉，与 C 后端同一口径。
+        for statement in prelude {
             self.emit_stmt(statement)?;
         }
-        let (code, ty) = if tail_is_slot_assign {
-            let last = prelude
-                .last()
-                .expect("tail_is_slot_assign 已证明 prelude 非空");
-            let Stmt::Assign {
-                target: crate::ir::Place::Slot(target_slot),
-                ..
-            } = last
-            else {
-                unreachable!("tail_is_slot_assign 已证明末位是槽赋值")
-            };
-            self.emit_stmt(last)?;
-            let ty = self.slot_ir_type(*target_slot)?;
-            let name = self.slot_name(*target_slot);
-            let reloaded = self.temp();
-            self.line(format!("{reloaded} = load {ty}, {ty}* {name}"));
-            (reloaded, ty)
-        } else {
-            self.emit_value(value)?
-        };
+        let (code, ty) = self.emit_value(value)?;
         self.line(format!("store {ty} {code}, {ty}* {slot}"));
         self.line(format!("store i1 true, i1* {done}"));
         self.line(format!("br label %{hit}"));
