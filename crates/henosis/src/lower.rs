@@ -724,22 +724,31 @@ impl<'a> Lowerer<'a> {
         // 否则生成侧得到 `use of undeclared identifier 'g'`。
         // `in_function` 原来只在 `lower_fn` 里加减，方法体因此整个漏掉（0034 第六例）。
         self.in_function += 1;
-        let body = match node
-            .children
-            .iter()
-            .find(|child| !matches!(child.kind, NodeKind::Param | NodeKind::Type | NodeKind::Name))
-        {
-            Some(block) if block.kind == NodeKind::Block => self.lower_block(block)?,
-            Some(expr) => Block {
-                stmts: Vec::new(),
-                tail: Some(self.lower_value(expr)?),
-            },
-            // 接口里的**方法声明**（`fn area() -> Number`）没有函数体。
-            // 那是合法的声明，不是缺口：用空块表示「只声明」。
-            None => Block {
+        // 方法体与顶层函数**同一套判据**（`lower_fn_body`）：先找 Block，否则取
+        // 最后一个「不是形参 / 类型注解」的子节点当 `=> expr` 的值。
+        //
+        // 这里原来额外排除了 `Name`，于是 `fn get() -> Integer => n`（箭头体是裸标识符）
+        // 被当成「没有函数体」，方法体整个留空——生成侧落成
+        // `hi_int hi_cls_Box_get(hi_cls_Box self) { hi_int n = self.n; }`：
+        // 能编译，但缺 return，调用方拿到的返回值是垃圾。这是**静默语义错误**，
+        // 比缺能力报错更糟。也不能再漏掉 `TypeNullable` / `DecoratedType`——
+        // `fn get() -> Integer? => n` 的箭头体会被 `TypeNullable` 节点抢走。
+        //
+        // 接口里的**方法声明**（`fn area() -> Number`）没有函数体：那是合法的声明，
+        // 不是缺口，用空块表示「只声明」。
+        let has_body = node.children.iter().any(|child| {
+            !matches!(
+                child.kind,
+                NodeKind::Param | NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+            )
+        });
+        let body = if has_body {
+            self.lower_fn_body(node)?
+        } else {
+            Block {
                 stmts: Vec::new(),
                 tail: None,
-            },
+            }
         };
         self.in_function -= 1;
         let ret = node

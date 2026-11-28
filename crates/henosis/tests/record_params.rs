@@ -41,9 +41,10 @@ fn cases() -> Vec<Case> {
             source: "class Box(let n: Integer) {\n    fn get() -> Integer => n\n}\nfn bump(b: Box) -> Integer => b.get() + 1\nlet b = Box(n: 4)\nprint(bump(b))\n",
             expected: "5\n",
             c_needles: &["hi_int bump(hi_cls_Box b);", "hi_cls_Box_get(b)"],
+            // MIR 路径的类**按值**传（与记录同一口径）；旧直译后端才是指针加 `.arg`。
             llvm_needles: &[
-                "define i64 @bump(%hi_cls_Box* %b.arg) {",
-                "define i64 @hi_cls_Box_get(%hi_cls_Box* %self) {",
+                "define i64 @bump(%hi_cls_Box %b) {",
+                "define i64 @hi_cls_Box_get(%hi_cls_Box %self) {",
             ],
         },
         Case {
@@ -51,7 +52,8 @@ fn cases() -> Vec<Case> {
             source: "class Box(let n: Integer) {\n    fn get() -> Integer => n\n}\nfn make(v: Integer) -> Box => Box(n: v)\nlet b = make(6)\nprint(b.get())\n",
             expected: "6\n",
             c_needles: &["hi_cls_Box make(hi_int v);", "hi_cls_Box b = make(6);"],
-            llvm_needles: &["define %hi_cls_Box @make(i64 %v.arg) {"],
+            // 按值返回 `%hi_cls_Box`（与 record-return 的 `%User` 同一口径）。
+            llvm_needles: &["define %hi_cls_Box @make(i64 %v) {"],
         },
         Case {
             name: "list-record-field",
@@ -90,7 +92,9 @@ fn cases() -> Vec<Case> {
             source: "record User {\n    name: Text\n}\nfn hi(u: User?) -> Text => u.name\nlet u = User(name: \"ada\")\nprint(hi(u))\n",
             expected: "ada\n",
             c_needles: &["const char* hi(User u);"],
-            llvm_needles: &["define i8* @hi(%User* %u.arg) {"],
+            // `User?` 两侧都按**内层类型**表示（ir_to_c::ctype / ir_to_llvm::llvm_type
+            // 的 Nullable 分支），所以是按值的 `%User`，不是指针。
+            llvm_needles: &["define i8* @hi(%User %u) {"],
         },
         Case {
             name: "field-let-type",
@@ -254,33 +258,33 @@ fn check_llvm(
 /// MIR 路径**已经支持**的用例：三路（解释器 / C / LLVM）必须逐字节一致。
 #[test]
 fn record_parameters_match_interpreter_on_both_backends() {
-    check_cases(&["record-param", "record-return", "field-let-type"]);
+    check_cases(&[
+        "record-param",
+        "record-return",
+        "field-let-type",
+        // 下面三条原本在 `#[ignore]` 里，是**生成错误代码**（不是「明确报错说不支持」）：
+        "class-param",
+        "class-return",
+        "nullable-record-param",
+    ]);
 }
 
 /// MIR 路径**还不支持**的用例：断言原样保留，等能力补齐后去掉 ignore。
 ///
-/// L1 退役第二步实测（新 C = `ir_to_c`，新 LLVM = `ir_to_llvm`）：
+/// 剩余的只有**记录列表**一族——两侧都还没有 `hi_rlist` / `%hi_rlist` 的表示：
 ///
-/// | 用例 | 现状 |
+/// | 用例 | 现状（两条都是明确报错，不是错误的产物） |
 /// |---|---|
-/// | class-param / class-return | `ir_to_llvm 尚未支持 %hi_cls_Box 上的方法 get`（C 侧已支持） |
-/// | list-record-field / record-list-return | `ir_to_c 尚未支持该列表元素：Construct(User)`（LLVM 侧已支持） |
-/// | record-list-param | 两侧都不支持：C 同上；LLVM `字段访问 name（基座类型 i64 不是记录 / 类）` |
-/// | nullable-record-param | 两侧都错：C 生成的签名丢掉 `User?`（clang 报 `member reference base type 'hi_int'`），LLVM 字段访问同上 |
+/// | list-record-field / record-list-return | C：`ir_to_c 尚未支持该列表元素：Construct(User)`；LLVM：`不支持的类型转换：%User -> i64` |
+/// | record-list-param | 同上，另加 LLVM `字段访问 name（基座类型 i64 不是记录 / 类）` |
 ///
-/// 也就是说：**「记录/类作参数与返回值」在新路径上只覆盖了按值传参、按值返回、字段读**，
-/// 列表里的记录与可空记录还没通。修复点在 `src/ir_to_c.rs` / `src/ir_to_llvm.rs` / `src/lower.rs`。
-#[ignore = "新路径缺记录 / 类的能力：类方法、列表中的记录、可空记录（详见测试文档表格）"]
+/// 也就是说：**「记录/类作参数与返回值」已经覆盖了按值传参、按值返回、字段读、
+/// 类方法调用、可空记录**；只差「元素是记录的列表」（需要 `ir_type_of` 之外的
+/// 新聚合表示 `%hi_rlist` 与元素取值路径，属于能力缺口而非正确性问题）。
+#[ignore = "新路径缺「元素是记录的列表」：两侧都还没有 hi_rlist / %hi_rlist 表示（详见测试文档表格）"]
 #[test]
-fn record_parameters_mir_gap_cases() {
-    check_cases(&[
-        "class-param",
-        "class-return",
-        "list-record-field",
-        "record-list-param",
-        "record-list-return",
-        "nullable-record-param",
-    ]);
+fn record_parameters_mir_record_list_gap_cases() {
+    check_cases(&["list-record-field", "record-list-param", "record-list-return"]);
 }
 
 fn check_cases(only: &[&str]) {
