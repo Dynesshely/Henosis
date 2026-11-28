@@ -2015,6 +2015,9 @@ impl<'a> Lowerer<'a> {
     /// 常量的数值/文本只有一份事实源（`eval::math_constant` /
     /// `eval::integer_constant` / `time::time_constant`），这里按与旧直译后端
     /// 同一张表折叠成字面量——旧路径在 `cbackend` 里也是这么落成 C 字面量的。
+    ///
+    /// `Json.Constants.Null` 是唯一例外：它是**运行时分配的值节点**，不是标量，
+    /// 落成字面量就是静默错值（见下）。
     fn lower_member_value(&mut self, node: &Node) -> R<Value> {
         let Some(path) = crate::parser::member_path(node) else {
             return Ok(Value::Field(self.lower_place(node)?));
@@ -2038,15 +2041,28 @@ impl<'a> Lowerer<'a> {
             return Ok(Value::Literal(Literal::Text(value.to_string())));
         }
         if path == "Json.Constants.Null" {
-            // JSON 的 null 是一个**值**（`hi_json_null_value()`），与语言层表示
-            // 缺席的 `null` 不是一回事（json.md 明说两者不互相隐式转换）。
-            // MIR 里没有能承载它的变体，而两个后端都不认这个内建——
-            // 不能折叠成 `Literal::Null`（那是语言 null，C 落成 0、LLVM 根本不支持），
-            // 所以这里给一条**明确**的诊断，而不是让它掉进「未定义的变量 Json」。
-            return Err(self.err(
-                node,
-                "MIR 路径尚不支持 Json.Constants.Null：JSON 的 null 是值，需要 MIR 侧新增常量表示（不能折叠成语言层 null）",
-            ));
+            // JSON 的 null 是一个**值**（`hi_json_null_value()`，运行时分配一个节点），
+            // 与语言层表示缺席的 `null` 不是一回事（json.md 明说两者不互相隐式转换）。
+            //
+            // **不能折叠成 `Literal::Null`**：那是语言 null，C 侧落成 `0`、
+            // LLVM 侧根本不支持该字面量——折过去是**静默错值**，不是报错。
+            //
+            // 用**零参内建调用**承载它：`Callee::Builtin { owner: "Json", name: "Constants.Null" }`。
+            //
+            // 为什么不给 `Value` 加一个变体：那要同时改 `encode_value_names`（本文件）
+            // 与 `ir_to_c` / `ir_to_llvm` 里 4 处穷尽匹配（实测），而这一阶段不许碰两个后端；
+            // 加变体会让整个 crate 编译不过，同树上还有别的会话在改 `ir_to_c.rs`。
+            // 语义上也更贴：生成形态本来就是一次零参运行时调用，MIR 与生成一对一同形。
+            // 名字保留用户写的成员路径（`Constants.Null`），后端分派与错误文案都还能对上源码。
+            return Ok(Value::Call {
+                callee: crate::ir::Callee::Builtin {
+                    owner: "Json".to_string(),
+                    name: "Constants.Null".to_string(),
+                },
+                recv: None,
+                args: Vec::new(),
+                origin: self.origin_of(node),
+            });
         }
         Ok(Value::Field(self.lower_place(node)?))
     }
@@ -3638,6 +3654,71 @@ mod tests {
             }
             other => panic!("期望 Builtin Call，得到 {other:?}"),
         }
+    }
+
+    /// `Json.Constants.Null` 的 MIR 表示：**零参内建调用**，不是语言层 null。
+    ///
+    /// JSON 的 null 是运行时分配的值节点（`hi_json_null_value()`），与表示缺席的
+    /// 语言层 `null` 不互相隐式转换（json.md）。折成 `Literal::Null` 会让 C 落成
+    /// `0`、LLVM 根本不支持该字面量——那是**静默错值**而不是报错，所以这条测试
+    /// 同时钉住「不能折」这个反例。
+    #[test]
+    fn json_null_becomes_a_zero_arg_builtin_not_a_language_null() {
+        let mir = lower("fn f() { Json.Constants.Null }");
+        let stmt = &only_fn(&mir).body.stmts[0];
+        match stmt {
+            Stmt::Expr(Value::Call { callee, recv, args, .. }) => {
+                assert_eq!(
+                    *callee,
+                    crate::ir::Callee::Builtin {
+                        owner: "Json".to_string(),
+                        name: "Constants.Null".to_string(),
+                    },
+                    "Json.Constants.Null 必须降成 Json 内建"
+                );
+                assert!(recv.is_none(), "常量取值不是方法调用");
+                assert!(args.is_empty(), "运行时入口 hi_json_null_value() 是零参");
+            }
+            other => panic!("期望 Call，得到 {other:?}"),
+        }
+        // Derive Debug 里语言层 null 的形状是 `Literal(Null)`；这里断言它没出现，
+        // 钉住 mircheck 的结论：复用语言层 null 是静默错值（C 落 0 / LLVM 不支持）。
+        let dump = format!("{stmt:?}");
+        assert!(
+            !dump.contains("Literal(Null)"),
+            "JSON 的 null 不能复用语言层 null：\n{dump}"
+        );
+    }
+
+    /// Json 的构造器模式（`JsonObject(fields)` / `JsonArray(items)`）在 MIR 里是
+    /// `Pattern::Variant`，不是 `.name` 常量模式——两者在后端的分派方式完全不同
+    /// （种类编号比较 vs 文本比较），这里把载荷绑定也钉住。
+    #[test]
+    fn json_constructor_patterns_lower_to_variant_patterns() {
+        let mir = lower(
+            "fn f(j: Json) {\n switch j {\n     JsonObject(fields) => 1\n     JsonArray(items) => 2\n     _ => 3\n }\n }",
+        );
+        let stmt = &only_fn(&mir).body.stmts[0];
+        let Stmt::Switch { arms, .. } = stmt else {
+            panic!("期望 Switch，得到 {stmt:?}");
+        };
+        assert_eq!(arms.len(), 3);
+        for (index, (variant, binding)) in [("JsonObject", "fields"), ("JsonArray", "items")]
+            .into_iter()
+            .enumerate()
+        {
+            match &arms[index].pattern {
+                crate::ir::Pattern::Variant { name, payload } => {
+                    assert_eq!(name, variant);
+                    let (_, bound) = payload
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{variant} 必须带载荷绑定"));
+                    assert_eq!(bound, binding);
+                }
+                other => panic!("{variant} 应降成 Variant 模式，得到 {other:?}"),
+            }
+        }
+        assert_eq!(arms[2].pattern, crate::ir::Pattern::Wildcard);
     }
 
     #[test]
