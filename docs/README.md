@@ -13,6 +13,7 @@
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
 | [handoff-cell-backends.md](handoff-cell-backends.md) | **交接**：`Cell` 的原生后端支持（未完成） |
 | [type-system-report.md](type-system-report.md) | **专题报告**：类型系统是否图灵完备、能否做类型体操 |
+| [0037-closure-alias.md](decisions/0037-closure-alias.md) | 闭包别名：值拷贝、不随源变量变；`Callee::Closure` 必须带槽 |
 | [0036-comptime-caching.md](decisions/0036-comptime-caching.md) | `comptime` 缓存语义：键、生命周期、惰性与三路差异 |
 | [0035-closure-capture.md](decisions/0035-closure-capture.md) | 闭包捕获：按值、定义时冻结、循环变量各拿当轮快照 |
 | [0034-result-representation.md](decisions/0034-result-representation.md) | `Result` 的 7 种后端聚合，与「共享事实源」的适用界限 |
