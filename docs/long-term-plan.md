@@ -169,7 +169,8 @@ pwsh -NoProfile -File .\scripts\cargo.ps1 test
 $env:HENOSIS_LLVM_DIRECT = '1'; $env:HENOSIS_C_DIRECT = '1'
 ```
 
-`scripts/three-way.ps1` 随之改为 `-Direct`（默认腿走 MIR），`llvm-diff.ps1` 同理。
+> **2026-11-28 更新**：旧直译已删除（`fbb2e99`），`-Direct` 开关与 `llvm-diff.ps1` 一并移除。
+> 现在只有一条原生路径，对比基准是解释器。
 
 > **历史教训（保留）**：第一次切默认（`9f69795`）失败，因为依据只有 `examples/runnable`
 > 的 33/33。那次之后主分支常驻 19 红，每次改动都分不清「我引入的失败」和「既有失败」。
@@ -288,7 +289,7 @@ MIR 现在是**结构化**的（0033 D2），这条一直为 WASM 留着。
 
 | 手段 | 说明 |
 |---|---|
-| 判据先行 | `three-way.ps1` / `llvm-diff.ps1` / `c-diff.ps1` 已在跑，不一致立刻可见 |
+| 判据先行 | `three-way.ps1` / `c-diff.ps1` 已在跑，不一致立刻可见 |
 | 只加不改 | 追平阶段对旧路径只做 bug 修复，不做重构 |
 | 用例先行 | 每个新构造先加进 `COVERED`，再实现 |
 | 一次一刀 | 本轮 8 个提交都是单一主题，每个都能独立回退 |
@@ -299,7 +300,7 @@ MIR 现在是**结构化**的（0033 D2），这条一直为 WASM 留着。
 
 | 层 | 完成判据 | 当前 |
 |---|---|---|
-| L1 | 新路径 `native_parity` 33/33（双开关）；直译函数删除；`three-way.ps1` 37/37 | 🟡 **新路径已追平**（双开关 33/33、0 红），剩「切默认 + 删旧直译」 |
+| L1 | 新路径 `native_parity` 33/33；直译函数删除；`three-way.ps1` 38/38 | ✅ **已达成**（`fbb2e99` 删除 20229 行，执行体由三个收敛为两个） |
 | L2 | 闭包捕获 + `comptime` 三路一致；`examples/runnable` 加对应用例 | 两项只有解释器 |
 | L3 | `references` / `rename` / `signatureHelp` 可用 | 缺三项 |
 | L4 | WASM 能让 `01-hello` 跑在浏览器里 | 未开始 |
