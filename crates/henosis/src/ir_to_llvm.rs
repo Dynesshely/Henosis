@@ -128,6 +128,37 @@ struct MethodPlan {
     field_refs: Vec<(crate::ir::SymbolId, String)>,
 }
 
+/// 一个槽**此刻承载的值的语义**：只有 Boolean / Integer 两根轴。
+///
+/// 这是**语义**，不是宽度（宽度由 `slot_llvm_types` 按声明定死）。两者必须分开：
+/// 槽宽换不得（换了等于换了变量），语义必须跟着赋值走（解释器的变量是动态类型）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueKind {
+    /// 语言层是 Boolean：LLVM 表示是 `i32`，打印走 `hi_print_bool`。
+    Boolean,
+    /// 语言层是 Integer：LLVM 表示是 `i64`，打印走 `hi_print_int`。
+    Integer,
+}
+
+impl ValueKind {
+    /// 这种语义对应的 LLVM 值宽度。
+    fn llvm(self) -> &'static str {
+        match self {
+            ValueKind::Boolean => "i32",
+            ValueKind::Integer => "i64",
+        }
+    }
+
+    /// 从 LLVM 值宽度认出语义（只认 i32 / i64，其余返回 `None`）。
+    fn of_llvm(ty: &str) -> Option<Self> {
+        match ty {
+            "i32" => Some(ValueKind::Boolean),
+            "i64" => Some(ValueKind::Integer),
+            _ => None,
+        }
+    }
+}
+
 /// 生成 LLVM IR 文本。
 ///
 /// 与 `ir_to_c::compile` 同签名：失败返回可读的中文原因，**不静默降级**。
@@ -175,6 +206,21 @@ struct Generator<'a> {
     /// 这些槽的类型由**发射它的那一侧**决定（循环按区间端点、`Decl` 按初值），
     /// 登记在这里供后续 `Load` 查——这不是第二套推断，而是「谁分配谁登记」。
     slot_llvm_types: std::collections::HashMap<u32, String>,
+    /// 槽**当前承载的值的语义**（Boolean ↔ Integer），与 `slot_llvm_types` 是两件事。
+    ///
+    /// `slot_llvm_types` 是**声明时定死的槽宽度**（i32 / i64），不能跟着赋值换——
+    /// 换槽等于换变量：分支没走到的那一侧、循环上一轮写过的路径都会读到旧槽
+    /// （3754d41 的教训）。但语言层的变量是动态类型：`var c = false` 之后
+    /// `c = 5`，槽还是 i32，值却已经是整数；`var n = 0` 之后 `n = 1 < 2`，
+    /// 槽还是 i64，值却已经是布尔。所以宽度按声明、语义按赋值，这里记后者。
+    ///
+    /// 打印与插值在 `emit_value` 的 `Load` 分支就按这份登记把值**换成语义宽度**
+    /// （i32 = Boolean / i64 = Integer），下游的类型分派因此只有一处判据。
+    /// 与旧路径 `llvm.rs` 的 `value_kinds`、C 侧的 `slot_kinds` 是同一套口径。
+    ///
+    /// 不做这件事的表现（0034 §6.1 第五例的残余）：`print(n)` 印 1 而不是 true，
+    /// `"c={c}"` 印 c=1 而不是 c=true——同一份语义两种结果。
+    value_kinds: std::collections::HashMap<u32, ValueKind>,
     /// 模块级槽（`GlobalVar.referenced_by_function`）→ LLVM 全局名（`@gsN`）。
     global_names: std::collections::HashMap<u32, String>,
     /// 循环内部临时量（计数槽 / 上界槽）的序号。
@@ -293,6 +339,7 @@ impl<'a> Generator<'a> {
             block_seq: 0,
             params: Vec::new(),
             slot_llvm_types: std::collections::HashMap::new(),
+            value_kinds: std::collections::HashMap::new(),
             global_names: std::collections::HashMap::new(),
             loop_seq: 0,
             loops: Vec::new(),
@@ -1458,6 +1505,8 @@ impl<'a> Generator<'a> {
                 let ty = self.slot_ir_type(*slot)?;
                 let (code, value_ty) = self.emit_value(value)?;
                 let code = self.promote(code, &value_ty, &ty)?;
+                // 赋值换了 Boolean / Integer 哪一边时，值语义跟着换（槽宽不变）。
+                self.note_value_kind(*slot, &value_ty);
                 self.line(format!("store {ty} {code}, {ty}* {name}"));
                 Ok(())
             }
@@ -1765,6 +1814,9 @@ impl<'a> Generator<'a> {
                 let code = self.promote(code, &value_ty, &ty)?;
                 self.slot_llvm_types.insert(slot.0, ty.clone());
                 self.declared.insert(slot.0);
+                // 值语义按**值**的类型登记（不是按槽宽）：`var n = 0` 的槽是 i64，
+                // 初值若是 `1 < 2`（i32）则语义是 Boolean。
+                self.note_value_kind(slot, &value_ty);
                 self.line(format!("{name} = alloca {ty}"));
                 self.line(format!("store {ty} {code}, {ty}* {name}"));
             }
@@ -2439,12 +2491,17 @@ impl<'a> Generator<'a> {
                 ..
             } => self.emit_call(callee, recv.as_deref(), args),
             // 槽读取：`Ty` 来自 MIR（下降阶段已登记），这里只做类型映射。
+            //
+            // load 出来的临时量再按**值语义**（`value_kinds`）换一次宽度：
+            // 槽宽是声明定的（i32 / i64），值语义是赋值定的。这一步放在 Load 上，
+            // 下游（打印 / 插值 / 继续赋值 / 传参）只认「类型」这一条判据，
+            // 不必各自去查 value_kinds——查的地方越多，漏掉一处就多一种输出。
             Value::Load(Place::Slot(slot)) => {
                 let ty = self.slot_ir_type(*slot)?;
                 let name = self.slot_name(*slot);
                 let temp = self.temp();
                 self.line(format!("{temp} = load {ty}, {ty}* {name}"));
-                Ok((temp, ty))
+                Ok(self.retype_to_value_kind(*slot, &ty, temp))
             }
             // 列表字面量（`[a, b]` / `[ ... n ]`）：落成 `%hi_ilist` 聚合。
             Value::List { items, .. } => self.emit_list(items),
@@ -2514,6 +2571,13 @@ impl<'a> Generator<'a> {
             // 插值：拼成字符串再交给调用方（print 位置与值位置都走这一条，
             // 输出字节与 C 后端的「逐段 print」完全一致，只是先落进缓冲）。
             Value::Interpolate { parts, .. } => self.emit_interpolation(parts),
+            // 表达式 if（`let v = if c then a else b`）：两个分支各落一个基本块。
+            Value::If {
+                cond,
+                then_value,
+                else_value,
+                ..
+            } => self.emit_if_value(cond, then_value, else_value),
             other => Err(format!("ir_to_llvm 尚未支持的值：{other:?}")),
         }
     }
@@ -4368,11 +4432,15 @@ impl<'a> Generator<'a> {
                             ));
                         }
                         "i32" => {
-                            // 布尔：语言层是 Boolean，C 后端也按整数格式化。
-                            let widened = self.promote(code, "i32", "i64")?;
-                            self.declare("declare void @hi_fmt_int(i8*, i64)");
+                            // 布尔：走 `hi_fmt_bool`（true / false），不是 `hi_fmt_int`。
+                            //
+                            // 原来在这里把 i32 放宽成 i64 交给 `hi_fmt_int`，于是
+                            // `let s = "{a}"`（a = 1 < 2）印成 1 而 `print(a)` 印 true——
+                            // 同一份语义在一个程序里两种结果（0034 §6.1 第五例）。
+                            // 运行时 `hi_fmt_bool` 与 `hi_print_bool` 是同一套文本。
+                            self.declare("declare void @hi_fmt_bool(i8*, i32)");
                             self.line(format!(
-                                "call void @hi_fmt_int(i8* {buffer}, i64 {widened})"
+                                "call void @hi_fmt_bool(i8* {buffer}, i32 {code})"
                             ));
                         }
                         "double" => {
@@ -4391,6 +4459,50 @@ impl<'a> Generator<'a> {
             }
         }
         Ok((buffer, "i8*".to_string()))
+    }
+
+    /// 表达式 if（`if c then a else b`）：两个分支各在自己的基本块里求值，
+    /// 结果落进入口块的临时槽，汇合块再读回来。
+    ///
+    /// 为什么用槽而不是 `phi`：分支里的求值**自身还可能开基本块**（嵌套的表达式 if、
+    /// 带 prelude 的调用、comptime），此时「算出值的那条指令」与「跳向汇合块的那个块」
+    /// 不是同一个——`phi` 要按真正的前驱块写 `[ 值, %前驱 ]`，得再追一次块名。
+    /// 而 `scratch` 的 `alloca` 在**入口块**（指针支配所有块），落一次栈就没有支配问题，
+    /// 形状也与本文件里「跨基本块读同一个值」的既有做法（`spill` / 结果聚合 switch）一致。
+    ///
+    /// 结果类型取**then 分支**实测出来的类型，else 侧按其提升：两个分支在语言层
+    /// 必须同类型（解释器也这么要求），所以这里不做跨族的「兼容」，提升不了就明确报错。
+    fn emit_if_value(
+        &mut self,
+        cond: &Value,
+        then_value: &Value,
+        else_value: &Value,
+    ) -> Result<(String, String), String> {
+        let (condition, condition_ty) = self.emit_value(cond)?;
+        let flag = self.branch_flag(condition, &condition_ty)?;
+        self.block_seq += 1;
+        let then_label = format!("ifvthen{}", self.block_seq);
+        self.block_seq += 1;
+        let else_label = format!("ifvelse{}", self.block_seq);
+        self.block_seq += 1;
+        let end_label = format!("ifvend{}", self.block_seq);
+        self.line(format!(
+            "br i1 {flag}, label %{then_label}, label %{else_label}"
+        ));
+        self.line(format!("{then_label}:"));
+        let (then_code, then_ty) = self.emit_value(then_value)?;
+        // `scratch` 只往入口块的 alloca 缓冲里追加一行，任何块里调用都安全。
+        let slot = self.scratch(&then_ty);
+        self.line(format!("store {then_ty} {then_code}, {then_ty}* {slot}"));
+        self.line(format!("br label %{end_label}"));
+        self.line(format!("{else_label}:"));
+        let (else_code, else_ty) = self.emit_value(else_value)?;
+        let else_code = self.promote(else_code, &else_ty, &then_ty)?;
+        self.line(format!("store {then_ty} {else_code}, {then_ty}* {slot}"));
+        self.line(format!("br label %{end_label}"));
+        self.line(format!("{end_label}:"));
+        let out = self.load_slot(&then_ty, &slot);
+        Ok((out, then_ty))
     }
 
     /// union 变体 → 枚举值（按出现顺序从 0 编号，与 C 后端的 `variants` 同一口径）。
@@ -4416,6 +4528,12 @@ impl<'a> Generator<'a> {
         // union 变体表里也不存在）。所以先分流。
         if is_result_aggregate(&ty) {
             return self.emit_result_switch(&ty, code, arms);
+        }
+        // 文本被匹配值（`.get` 这类 DotName 常量模式）：比**内容**，不比指针。
+        // 运行期拼出来的字符串（`parts.join("")`）与字面量地址不同，`icmp eq i8*`
+        // 会静默失配——与 `ir_to_c::match_condition` 的 strcmp 判据同一条。
+        if ty == "i8*" {
+            return self.emit_text_switch(code, arms);
         }
         // 变体比较统一在 i64 上做（Boolean 的 i32 在这里没有意义，但别的类型也不许）。
         let value_ty = match ty.as_str() {
@@ -4471,25 +4589,38 @@ impl<'a> Generator<'a> {
                 }
             }
             self.line(format!("{arm_label}:"));
-            match &arm.body {
-                crate::ir::MatchBody::Block(block) => self.emit_block(block)?,
-                crate::ir::MatchBody::Value(value) => {
-                    let (body_code, body_ty) = self.emit_value(value)?;
-                    if let Some(target) = self.current_return.clone() {
-                        let body_code = self.promote(body_code, &body_ty, &target)?;
-                        if target == "void" {
-                            self.line("ret void".to_string());
-                        } else {
-                            self.line(format!("ret {target} {body_code}"));
-                        }
+            self.emit_switch_arm(arm, &end)?;
+        }
+        self.line(format!("{end}:"));
+        Ok(())
+    }
+
+    /// `switch` 一个分支的体：语句块直接发，值体按当前函数的返回类型 `ret`。
+    ///
+    /// 抽成一处是因为标量 switch / 文本 switch / 结果聚合 switch **三种被匹配值**
+    /// 共用同一套分支体语义：分支体的发法若各写一遍，改一处就会漏两处。
+    fn emit_switch_arm(
+        &mut self,
+        arm: &crate::ir::MatchArm,
+        end: &str,
+    ) -> Result<(), String> {
+        match &arm.body {
+            crate::ir::MatchBody::Block(block) => self.emit_block(block)?,
+            crate::ir::MatchBody::Value(value) => {
+                let (body_code, body_ty) = self.emit_value(value)?;
+                if let Some(target) = self.current_return.clone() {
+                    let body_code = self.promote(body_code, &body_ty, &target)?;
+                    if target == "void" {
+                        self.line("ret void".to_string());
+                    } else {
+                        self.line(format!("ret {target} {body_code}"));
                     }
                 }
             }
-            // 分支体已经 `ret` 时这一行是死代码；LLVM 允许它跟在 terminator 后面
-            // （现有 `if` 分支就是这么发的），保持同一种形状便于读。
-            self.line(format!("br label %{end}"));
         }
-        self.line(format!("{end}:"));
+        // 分支体已经 `ret` 时这一行是死代码；LLVM 允许它跟在 terminator 后面
+        // （现有 `if` 分支就是这么发的），保持同一种形状便于读。
+        self.line(format!("br label %{end}"));
         Ok(())
     }
 
@@ -4569,25 +4700,74 @@ impl<'a> Generator<'a> {
                 self.line(format!("{pointer} = alloca {field_ty}"));
                 self.line(format!("store {field_ty} {extracted}, {field_ty}* {pointer}"));
             }
-            match &arm.body {
-                crate::ir::MatchBody::Block(block) => self.emit_block(block)?,
-                crate::ir::MatchBody::Value(value) => {
-                    let (body_code, body_ty) = self.emit_value(value)?;
-                    if let Some(target) = self.current_return.clone() {
-                        let body_code = self.promote(body_code, &body_ty, &target)?;
-                        if target == "void" {
-                            self.line("ret void".to_string());
-                        } else {
-                            self.line(format!("ret {target} {body_code}"));
-                        }
-                    }
-                }
-            }
-            self.line(format!("br label %{end}"));
+            self.emit_switch_arm(arm, &end)?;
         }
         self.line(format!("{end}:"));
         Ok(())
     }
+
+    /// 文本被匹配值的 `switch`：逐个模式比内容（`strcmp`），命中跳进分支块。
+    ///
+    /// 为什么必须 `strcmp`：LLVM 的 `icmp eq i8*` 比的是**地址**，而 `.get` 这类
+    /// 模式是另一份字符串常量——地址永远不同；运行期拼出来的字符串（`join`）
+    /// 更是每次都是新地址。比指针的后果是「所有分支都走 `_`」，而且不报错。
+    /// 与 `ir_to_c::match_condition` 的文本分支、本文件里 `BinOp::Eq` 的文本
+    /// 比较（`b6a1f43` 之后的 `strcmp`）是同一条判据。
+    fn emit_text_switch(
+        &mut self,
+        value: String,
+        arms: &[crate::ir::MatchArm],
+    ) -> Result<(), String> {
+        // 被匹配值先落槽：它在每个 test 块里都要 load 一次，SSA 临时量不支配后续块。
+        let slot = self.spill("i8*", &value);
+        if arms.is_empty() {
+            return Ok(());
+        }
+        self.declare("declare i32 @strcmp(i8*, i8*)");
+        self.block_seq += 1;
+        let group = self.block_seq;
+        let end = format!("swend{group}");
+        self.line(format!("br label %swtest{group}_0"));
+        for (index, arm) in arms.iter().enumerate() {
+            let test = format!("swtest{group}_{index}");
+            let arm_label = format!("swarm{group}_{index}");
+            let next = if index + 1 < arms.len() {
+                format!("swtest{group}_{}", index + 1)
+            } else {
+                end.clone()
+            };
+            self.line(format!("{test}:"));
+            match &arm.pattern {
+                // `_` 无条件命中，判据与另外两处 switch 一致。
+                crate::ir::Pattern::Wildcard => {
+                    self.line(format!("br label %{arm_label}"));
+                }
+                crate::ir::Pattern::Constant(text) => {
+                    let expected = self.text_constant(&pattern_text(text));
+                    let loaded = self.load_slot("i8*", &slot);
+                    let compared = self.temp();
+                    self.line(format!(
+                        "{compared} = call i32 @strcmp(i8* {loaded}, i8* {expected})"
+                    ));
+                    let hit = self.temp();
+                    self.line(format!("{hit} = icmp eq i32 {compared}, 0"));
+                    self.line(format!(
+                        "br i1 {hit}, label %{arm_label}, label %{next}"
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "ir_to_llvm 的文本 switch 只支持常量模式与 `_`（实际是 {other:?}）"
+                    ))
+                }
+            }
+            self.line(format!("{arm_label}:"));
+            self.emit_switch_arm(arm, &end)?;
+        }
+        self.line(format!("{end}:"));
+        Ok(())
+    }
+
     /// 一个 `switch` 模式的常量值。
     ///
     /// 目前只支持常量模式（`.name`）；带载荷的变体模式（`Ok(v)`）要等
@@ -5532,6 +5712,54 @@ impl<'a> Generator<'a> {
             .clone()
     }
 
+    /// 登记一个槽**此刻**的值语义。
+    ///
+    /// 只在真正的「写入槽」处调用（`Decl` / 纯赋值），并且**从值那一侧的类型认**，
+    /// 不是从槽宽认：`var n = 0` 的槽是 i64，`n = 1 < 2` 写进去的值是 i32，
+    /// 语义因此是 Boolean。复合赋值（`c += 1`）不改这层登记——与旧路径
+    /// `llvm.rs` 及 C 侧 `slot_kinds` 同一个口径（`Boolean += 1` 在解释器里本就是错误）。
+    fn note_value_kind(&mut self, slot: crate::ir::SymbolId, value_ty: &str) {
+        if let Some(kind) = ValueKind::of_llvm(value_ty) {
+            self.value_kinds.insert(slot.0, kind);
+        }
+    }
+
+    /// 把「按槽宽度 load 出来的值」换成**值语义的宽度**。
+    ///
+    /// 三种情形都按同一份登记处理：
+    /// - 槽是 i64、语义是 Boolean → `trunc i64 → i32`（打印走 `hi_print_bool`）；
+    /// - 槽是 i32、语义是 Integer → `sext i32 → i64`（`var c = false; c = 5` 印 5）；
+    /// - 查不到登记（形参 / 还没写过值的槽）→ 保持槽宽，即「声明的类型就是语义」。
+    ///
+    /// 收窄用 `trunc` 而不是比较：值本来就是布尔（0 / 1），截断就是取值；
+    /// 放宽用 `sext`：Boolean 的 1 放宽后仍是 1（`zext` 结果相同，与旧路径选 `sext` 对齐）。
+    fn retype_to_value_kind(
+        &mut self,
+        slot: crate::ir::SymbolId,
+        slot_ty: &str,
+        loaded: String,
+    ) -> (String, String) {
+        // 只有 i32 / i64 两根轴参与「语义 vs 宽度」的换算，其余类型保持原样。
+        if ValueKind::of_llvm(slot_ty).is_none() {
+            return (loaded, slot_ty.to_string());
+        }
+        let Some(kind) = self.value_kinds.get(&slot.0).copied() else {
+            return (loaded, slot_ty.to_string());
+        };
+        let want = kind.llvm();
+        if want == slot_ty {
+            return (loaded, slot_ty.to_string());
+        }
+        let casted = self.temp();
+        let (instruction, from, to) = if want == "i64" {
+            ("sext", "i32", "i64")
+        } else {
+            ("trunc", "i64", "i32")
+        };
+        self.line(format!("{casted} = {instruction} {from} {loaded} to {to}"));
+        (casted, want.to_string())
+    }
+
     /// 槽的 LLVM 类型。
     ///
     /// 三级查询：
@@ -5754,6 +5982,27 @@ fn quote_inner_text(text: &str) -> &str {
         Some(inner) => inner.trim(),
         None => body,
     }
+}
+
+/// `Pattern::Constant` 的源码文本 → 运行期要比较的那段字节。
+///
+/// 两种模式在 MIR 里的形态不同：
+/// - `.get` 这类 DotName 模式已经是**去掉前导点**的裸名字（`lower` 的 DotName 分支）；
+/// - 字面量模式（`"get" =>`）带着双引号，是源码原文。
+///
+/// 字面量的剥壳必须与 `lower::unquote` 同口径：那里对普通字符串只还原 `\"` 与
+/// `\\` 两种转义（其余转义在求值 / 插值时处理），原始字符串（解析期改写成
+/// `\u{1}` + 原文）不还原。两侧不一致的话，模式比的就是另一段字节——
+/// `switch "a\"b"` 这类写法会静默失配。
+fn pattern_text(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix('\u{1}') {
+        return rest.to_string();
+    }
+    let Some(inner) = text.strip_prefix('"') else {
+        return text.to_string();
+    };
+    let inner = inner.strip_suffix('"').unwrap_or(inner);
+    inner.replace("\\\"", "\"").replace("\\\\", "\\")
 }
 
 /// 递归扫一个块，收集「闭包 id → 槽」「闭包槽」「槽 → 名字」。
