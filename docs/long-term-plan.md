@@ -170,9 +170,19 @@ LSP 已实现 12 个方法，缺三个：
 按仓库硬约定（`AGENTS.md`「语法变更的工具链同步」），语法改动必须同步 LSP / 补全 /
 Linter / Formatter。这三项不属语法变更，但属「越来越智能、提供更多信息」这条长期要求。
 
-**进入条件**：L1 完成。**理由**：`references` / `rename` 要准确的符号解析，
-而 L1 之后 MIR 才是唯一的语义来源——四份实现并存时做符号解析，
-容易把某一后端的特例当成语言语义。
+**进入条件**：**Step 0 完成**（名字解析收敛成一处）。
+
+> **勘误（2026-11-28）**：初稿把进入条件写成「L1 完成（MIR 才唯一语义）」，
+> 这是错的。`references` / `rename` 依赖的是**前端**（`parser` / `symbols` / `check`），
+> L1 剩余项只是删后端，**不动前端**——两者没有依赖关系。
+> 由 `lsp-plan` 校正，见 [lsp-references-plan.md](lsp-references-plan.md)。
+
+Step 0 具体是四件事（详见那份方案 §3）：
+① 修 UTF-16 偏移不一致（会改坏源码）；② `resolve` 改成 call-aware；
+③ 给 `Resolved` 加位置；④ 抽掉两份重复的「跳过声明关键字取名字」。
+
+**顺序**：`signatureHelp` → `references` → `rename`（单文件）→ 跨文件。
+三者不是并列：references 是 rename 的前置，单文件是跨文件的前置。
 
 ### L4 — 第二个目标平台（WASM）与性能
 
