@@ -1339,20 +1339,18 @@ fn assert_allocas_only_in_entry(ir: &str) {
 
 /// 循环 / 分支里的临时量必须提到入口块：否则每轮迭代涨一次栈。
 ///
-/// **#[ignore] 的原因（L1 退役第二步实测）**：这条语义**新 LLVM 路径（`ir_to_llvm`）不成立**。
-/// 做法：用 `henosis build --emit-llvm` 把 `examples/runnable` 全 38 个程序 + 下面 6 个
-/// 最小用例都生成 IR 后逐个检查：9 个程序的 IR 里有 alloca 落在**非 entry 块**；
-/// 其中 2 个是真正落在**循环体**里（每轮迭代都 alloca 一块新栈）：
+/// 这条断言**曾经带 `#[ignore]`**（L1 退役第二步实测）：新 LLVM 路径（`ir_to_llvm`）把
+/// 局部变量、循环计数器与绑定、switch 载荷绑定、`comptime` 命中块里的槽就地 `alloca`
+/// ——按 `examples/runnable` 全量 + 下面 6 个最小用例统计，9 个程序的 IR 里有 alloca
+/// 落在**非 entry 块**，其中 2 个真在**循环体**里（每轮迭代都 alloca 一块新栈）：
 ///
 /// - `27-metaprogramming`：`main` 的 `cthit8` 块里 `%s4 = alloca i64`
 /// - `38-closure-capture`：`main` 的 `forbody12` 块里 `%s9 = alloca %hi_closure`
 ///
-/// 其余 7 个（switch 分支 arm、循环结束后的 `forend`、comptime 命中块）是一次性块，
-/// 单次执行不会涨栈，但同样违反这条「全部提到 entry」的强约束。
-/// 老 `tests/llvm.rs` 的这两条（`every_alloca_lives_in_the_entry_block` /
-/// `runnable_programs_keep_allocas_in_the_entry_block`）就是唯一的验证点；退役时按
-/// 「语义迁移而不是跟着文件消失」搬到此处。修复点在 `src/ir_to_llvm.rs`，不在本步骤范围内。
-#[ignore = "ir_to_llvm 把 alloca 发在非 entry 块（38 个 runnable 里 9 个违反，2 个真的在循环体内）"]
+/// 现在这些路径全部改走 `ir_to_llvm::Generator::entry_alloca`（全模块唯一的 `alloca`
+/// 出口），断言因此无条件成立，不再是 `#[ignore]`。老 `tests/llvm.rs` 的这两条
+/// （`every_alloca_lives_in_the_entry_block` / `runnable_programs_keep_allocas_in_the_entry_block`）
+/// 就是唯一的验证点；退役时按「语义迁移而不是跟着文件消失」搬到此处。
 #[test]
 fn every_alloca_lives_in_the_entry_block() {
     let sources: [&str; 6] = [
