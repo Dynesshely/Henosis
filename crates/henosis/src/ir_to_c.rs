@@ -3159,6 +3159,11 @@ impl Generator {
                 if self.record_layouts.iter().any(|(name, _)| *name == ty) {
                     return Ok(format!("hi_print_{ty}({arg_code}); hi_nl();"));
                 }
+                // Json 句柄：`m.get(k) ?? Json.Constants.Null` 的结果就是 Json。
+                // 落到 `hi_print_int` 是把指针当整数打印——能编过、输出错值。
+                if is_json_ctype(&ty) {
+                    return Ok(format!("hi_print_json_value({arg_code}); hi_nl();"));
+                }
                 match ty.as_str() {
                     "const char*" => "hi_print_str",
                     "hi_float" => "hi_print_float",
@@ -3577,7 +3582,14 @@ impl Generator {
     /// 这个类型在 MIR 里是确定的，不需要像旧路径那样按 AST 反推。
     fn record_map_value(&mut self, slot: crate::ir::SymbolId, mir: &Mir) {
         if let Some(Ty::Map(_, value)) = mir.slot_type(slot) {
-            let value_ty = self.param_ctype((**value).clone());
+            // V 走**共享判决**（`map_value_kind` → `map_value_ctype_of_ty`），
+            // 不能直接 `param_ctype`：`Named("Json")` 在 C 侧是运行时句柄
+            // （`hi_json *`），而 `param_ctype` 对「不是记录 / 类的具名类型」
+            // 一律落 `hi_int`（union 别名的兜底）。落错的后果是 Map<Text, Json>
+            // 把 Json 当成整数装箱——打印出 1、取值取到指针低位，全是静默错值。
+            let value_ty = self
+                .map_value_ctype_of_ty(value)
+                .unwrap_or_else(|| self.param_ctype((**value).clone()));
             self.map_values.insert(slot.0, value_ty);
         }
     }
@@ -4058,6 +4070,90 @@ impl Generator {
                     "({{ {ctype} {holder} = {expr}; (hi_val){{ 5, 0, 0.0, hi_record_box(sizeof({ctype}), &{holder}) }}; }})"
                 ))
             }
+        }
+    }
+
+/// 把一个 C 值构造成 JSON 树（`Json.of` 的发射体 / `Json.serialize` 将来共用）。
+    ///
+    /// 与旧路径 `cbackend::json_build_value_of` **逐项同形**：两边必须发同一批
+    /// `hi_json_new_*` / `hi_json_*_set`，否则同一段程序在两条路上构造出不同的树。
+    ///
+    /// `value` 只用来在 Map 上查 V（`hi_map` 的值槽要先按 V 拆箱再构造子节点）——
+    /// 与旧路径「Map 的值类型只能从上下文推断」同一条理由；其余形态只看 C 类型。
+    fn json_build(
+        &mut self,
+        ctype: &str,
+        code: &str,
+        value: Option<&Value>,
+    ) -> Result<String, String> {
+        self.used_native = true;
+        match ctype {
+            "hi_json*" | "hi_json *" => Ok(format!("hi_json_clone_value({code})")),
+            "const char*" => Ok(format!("hi_json_new_str({code})")),
+            // C 侧 Boolean 是 int、整数是 hi_int：混了就是把 true 变成 1（与旧路径同一条）。
+            "int" => Ok(format!("hi_json_new_bool({code})")),
+            "hi_int" => Ok(format!("hi_json_new_int((hi_int)({code}))")),
+            "hi_float" => Ok(format!("hi_json_new_float({code})")),
+            "hi_ilist" => {
+                let list = self.fresh_temp();
+                let index = self.fresh_temp();
+                let tree = self.fresh_temp();
+                Ok(format!(
+                    "({{ hi_ilist {list} = {code}; hi_json *{tree} = hi_json_new_array({list}.len); for (hi_int {index} = 0; {index} < {list}.len; {index}++) hi_json_array_set({tree}, {index}, hi_json_new_int({list}.items[{index}])); {tree}; }})"
+                ))
+            }
+            "hi_slist" => {
+                let list = self.fresh_temp();
+                let index = self.fresh_temp();
+                let tree = self.fresh_temp();
+                Ok(format!(
+                    "({{ hi_slist {list} = {code}; hi_json *{tree} = hi_json_new_array({list}.len); for (hi_int {index} = 0; {index} < {list}.len; {index}++) hi_json_array_set({tree}, {index}, hi_json_new_str({list}.items[{index}])); {tree}; }})"
+                ))
+            }
+            "hi_map" => {
+                let map = self.fresh_temp();
+                let index = self.fresh_temp();
+                let tree = self.fresh_temp();
+                let value_ty = value
+                    .and_then(|value| self.map_value_of(value))
+                    .ok_or_else(|| {
+                        "ir_to_c 无法确定 Map 的值类型（Json.of 需要 Map<Text, V> 的 V）：请给变量写上 Map<Text, V> 标注"
+                            .to_string()
+                    })?;
+                let slot = format!("{map}.values[{index}]");
+                let unboxed = self.unbox_value(&value_ty, &slot)?;
+                let child = self.json_build(&value_ty, &unboxed, None)?;
+                Ok(format!(
+                    "({{ hi_map {map} = {code}; hi_json *{tree} = hi_json_new_object({map}.len); for (hi_int {index} = 0; {index} < {map}.len; {index}++) hi_json_object_set({tree}, {index}, {map}.keys[{index}], {child}); {tree}; }})"
+                ))
+            }
+            other if self.record_layouts.iter().any(|(name, _)| name == other) => {
+                let fields = self
+                    .record_layouts
+                    .iter()
+                    .find(|(name, _)| name == other)
+                    .map(|(_, fields)| fields.clone())
+                    .unwrap_or_default();
+                let holder = self.fresh_temp();
+                let tree = self.fresh_temp();
+                let mut out = format!(
+                    "({{ {other} {holder} = {code}; hi_json *{tree} = hi_json_new_object({}); ",
+                    fields.len()
+                );
+                for (index, (field, field_ty)) in fields.iter().enumerate() {
+                    let child =
+                        self.json_build(field_ty, &format!("{holder}.{field}"), None)?;
+                    out.push_str(&format!(
+                        "hi_json_object_set({tree}, {index}, \"{}\", {child}); ",
+                        Self::escape_c(field)
+                    ));
+                }
+                out.push_str(&format!("{tree}; }})"));
+                Ok(out)
+            }
+            other => Err(format!(
+                "ir_to_c 暂不支持把 {other} 转成 Json（见 docs/stdlib/core/json.md「边界」）"
+            )),
         }
     }
 
@@ -4922,6 +5018,16 @@ impl Generator {
                 self.used_native = true;
                 format!("hi_json_stringify_text({arg0})")
             }
+            // `Json.of(v)`：把语言值构造成 JSON 树（边界见 docs/stdlib/core/json.md）。
+            // 逐项与旧路径 `cbackend::json_build_value_of` 同形——两条路径必须发同一批
+            // `hi_json_new_*` / `hi_json_*_set`，否则同一段程序在两条路上构造出不同的树。
+            ("Json", "of") => {
+                let argument = args
+                    .first()
+                    .ok_or_else(|| "Json.of 需要一个实参".to_string())?;
+                let ctype = self.value_ctype(&argument.value)?;
+                self.json_build(&ctype, &arg0, Some(&argument.value))?
+            }
             // `Json.Constants.Null`：JSON 的 null 是运行时分配的值节点，**不是**
             // 语言层 null（那是 `Literal::Null`，C 落成 0 就是静默错值）。
             // MIR 里它是零参内建调用（见 `lower::lower_member_value`），生成一次
@@ -5162,7 +5268,8 @@ impl Generator {
             ("Json", "stringify") => Some("hi_str_result"),
             // `Json.Constants.Null` 是 Json 句柄（零参内建调用，见 `emit_builtin`）。
             ("Json", "constants.Null") => Some("hi_json*"),
-            ("Json", "stringify") => Some("hi_str_result"),
+            // `Json.of(v)` 造出来的也是 Json 句柄。
+            ("Json", "of") => Some("hi_json*"),
             // ---- Log ----
             ("Cell", "new") => Some("hi_cell *"),
             ("Iter", "repeat") => Some("hi_ilist"),
