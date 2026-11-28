@@ -35,11 +35,29 @@ test 之所以绿，是因为这些测试被跳过了。
 | `78ee144`+`2475f54`+`dd5d6cf` mapval | 6 | 清 4 条、新增 1 条（`json` 用例上账），后又改成 `#[ignore]` |
 | `d30a4b7`+`207919c` mathfix | **4** | `math_api` 2 条全清（8 项 Math 内建 + 9 个实例方法） |
 | `4ccca03`+`c4ce9b4`+`ca4ec5e` jsonpat | 2 | `map_generic` 与 `native_parity` 的 Json 各 1 条全清 |
-| `1d8a4cd` allocafix | **1** | `native_parity` 的 alloca 位置（全模块唯一出口 `entry_alloca`） |
+| `1d8a4cd` allocafix | 1 | `native_parity` 的 alloca 位置（全模块唯一出口 `entry_alloca`） |
+| `c0f1aa7`+`8011d68` rlist | **0** ✅ | `record_params` 的记录列表（`hi_rlist` / `%hi_rlist`） |
 
-## 当前 1 条
+## 当前 **0 条** ✅
 
-只剩 `record_params.rs:284`：「元素是记录的列表」（`hi_rlist` / `%hi_rlist` 两侧都没有表示）。
+**2026-11-28 达成：全仓 `#[ignore]` 属性为 0，全量 test 每个 suite 都是 `0 ignored`。**
+
+这是 L1 的完成判据（不是「全量 test 绿」——那太容易被做绿）。
+
+### 最后一条是怎么清的
+
+`record_params.rs:284`「元素是记录的列表」，`rlist` 的 `c0f1aa7` + `8011d68`。
+
+它在清的过程中发现任务表里两条**过期信息**：
+
+| 我告诉它的 | 实际 |
+|---|---|
+| `ir_to_llvm` 缺整个 `%hi_rlist` 聚合 | **早就存在**（`ir_to_llvm.rs:8514`，`Map.values()` 的记录元素一直在用） |
+| 「判列表元素类型」要新建 | **本来就有**（`map_value_kind_of_ctype` / `list_ctype`），只是把 `Record` 落进默认 |
+
+所以量级从「300+ 行」降到 **172 行**。
+
+**又一次印证：ignore 文案与 root 的假设都是摘要，要以实测为准。**
 
 ## 曾经 2 条
 
