@@ -30,13 +30,14 @@ test 之所以绿，是因为这些测试被跳过了。
 | `4391cc5` nullparam | 24 | `record_params` 覆盖的用例 6 → 3，但属性还在 |
 | `ff9570f` decraw | 24 | 修了两个静默错值，但没有直接清 ignore |
 | `2986d3a` mircheck | 21 | `native_parity` 5 → 2（另 3 条在 `ffb35ce` 相关） |
-| `6f20c80` nativedet | **12** | `result_record` 9 条全清 |
+| `6f20c80` nativedet | 12 | `result_record` 9 条全清 |
+| `5a4fd2f`+`aacba46` casemeth | **9** | `case_folding` 3 条全清（两后端各一个提交） |
 
 ## 当前 12 条
 
 | 文件 | 条数 | 内容 | 归谁 |
 |---|---:|---|---|
-| `case_folding.rs` | 3 | `Math.Abs` / `hi_int.abs` / 类方法 `getName` | `casemeth`（进行中） |
+| ~~`case_folding.rs`~~ | ~~3~~ | ✅ `5a4fd2f` + `aacba46` 已清 |
 | `map_generic.rs` | 2 | Map 的 `has`/`to`、Float·Bool·记录作 Map 值 | 待派 |
 | `stdlib_contract.rs` | 2 | Float/Bool 作 Map 值、`%hi_map.values` | 待派 |
 | `math_api.rs` | 2 | 一条理由已失效、`Math.clamp` 漏传 line 实参 | 待派 |
