@@ -180,6 +180,32 @@ fn inline_cases_match_direct_path() {
             "布尔变量：赋值收窄",
             "var c = false\nlet a = 2 > 1\nc = a\nprint(c)\n",
         ),
+        // 布尔槽收整数 / 整数槽收布尔：打印分派要跟着**当前**值语义走，
+        // 不能只看声明时的 C 类型（`hi_int` 的槽里放布尔时也得印 true）。
+        (
+            "布尔↔整数：赋值后打印语义跟着换",
+            "var n = 0\nn = 1 < 2\nprint(n)\nprint(\"{n}\")\n",
+        ),
+        // 表达式位置的 if：GNU 语句表达式 + 输出槽（分支里的临时语句进各自块）。
+        (
+            "表达式 if",
+            "let mode = 3\nlet v = if mode > 0 then \"yes\" else \"no\"\nprint(v)\n",
+        ),
+        // 文本列表：稀疏列表 hi_slist（元素是指针数组），值由 hi_slist_from 拼。
+        (
+            "文本列表字面量",
+            "let parts = [\"ge\", \"t\"]\nprint(parts.join(\"\"))\n",
+        ),
+        // 记录返回值：`return <记录>` 的零值必须是复合字面量，返回类型也必须认得。
+        (
+            "记录返回值",
+            "record P {\n    a: Integer\n}\nfn mk(x: Integer) -> P {\n    return P(a: x)\n}\nlet p = mk(3)\nprint(p.a)\n",
+        ),
+        // 区间分区：`0..7 with 3 parts` 的元素不是列表元素，按「下界 + 偏移」算。
+        (
+            "区间分区循环",
+            "main() {\n    for i, x in 0..7 with 3 parts { print(\"{i}={x}\") }\n}\n",
+        ),
     ];
     for (name, src) in cases {
         let old = henosis::cbackend::compile(src).unwrap_or_else(|e| panic!("{name}: 旧路径失败 {e}"));
