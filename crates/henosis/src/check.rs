@@ -436,14 +436,23 @@ fn check_member(
     });
 }
 
+/// 一条函数声明的**实参契约**：必填几个、总共几个、形参都叫什么。
+///
+/// 必填数只能看 Param 下的 DefaultValue 子节点，所以这个判断只有这一处实现。
+/// 公开是给 LSP 的 textDocument/signatureHelp 用的：它需要「必填数 ≤ 实参个数 ≤ 总数」
+/// 来挑重载，**不许**在 lsp.rs 里再数一遍默认值（那就是同一条规则两处实现，
+/// 见 docs/lsp-references-plan.md §2.3 / §3）。
 #[derive(Debug, Default)]
-struct Signature {
-    required: usize,
-    total: usize,
-    names: Vec<String>,
+pub struct Signature {
+    /// 没有默认值的形参个数
+    pub required: usize,
+    /// 形参总数
+    pub total: usize,
+    /// 形参名（声明顺序），命名实参按它对齐
+    pub names: Vec<String>,
 }
 
-fn signature_of(fn_node: &Node) -> Signature {
+pub fn signature_of(fn_node: &Node) -> Signature {
     let params: Vec<&Node> = fn_node
         .children
         .iter()
@@ -534,7 +543,11 @@ fn walk(
     }
 }
 
-fn find_fn<'a>(root: &'a Node, table: &SymbolTable, target: usize) -> Option<&'a Node> {
+/// 符号表里第 target 条声明对应的 Fn 节点。
+///
+/// Symbol::start 是声明关键字 token 的下标，按它回查 AST。LSP 要拿它喂 signature_of，
+/// 所以一并公开：AST 形状的判断只留在这里，不在 lsp.rs 里另搜一遍。
+pub fn find_fn<'a>(root: &'a Node, table: &SymbolTable, target: usize) -> Option<&'a Node> {
     let start = table.symbols.get(target)?.start;
     fn search<'a>(node: &'a Node, start: usize) -> Option<&'a Node> {
         if node.kind == NodeKind::Fn && node.start == start {
