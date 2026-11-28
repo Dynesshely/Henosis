@@ -201,6 +201,28 @@ struct Generator<'a> {
     /// 值槽则相反（见 `emit_map` 的注释）。
     map_keys: Vec<(Vec<String>, String)>,
 
+    /// 槽 → 「这个 Map 的 V」（`Ty::Map(K, V)` 的第二个分量）。
+    ///
+    /// 为什么不直接查 `Mir::slot_types`：那一份对**每个** Map 槽都登记成
+    /// `Map(Text, Int)`（实测：`let a: Map<Text, Boolean> = { "y": true }` 的
+    /// 槽类型也是 `Map(Text, Int)`），V 分不出 Boolean / Number / Text。
+    /// 声明处的 `Decl.ty` 才带着用户写的注解，所以这里自己扫一遍，
+    /// 发射阶段只查这张表——**不拿那一份去兜底**，否则 Boolean 的 Map 会被
+    /// 当成 Integer 打印（值槽读错字段，输出变成 1/0 甚至 0）。
+    map_values: std::collections::HashMap<u32, Ty>,
+    /// 值槽打印器：V 的 LLVM 类型 → 函数名（`hi_valprint_N`）。
+    ///
+    /// 与 C 侧的 `hi_valprint_N` 同一条编号规则：按 V 首次出现的类型分配序号，
+    /// 同一种 V 复用同一支——两个后端因此产出同一批符号名。
+    val_printers: std::collections::HashMap<String, String>,
+    /// 已发好的值槽打印器定义（整支 `define` 的行）。
+    ///
+    /// 单独缓冲，理由与 `wrapper_definitions` 相同：它们是在**某个函数体发射到
+    /// 一半时**按需生成的，直接塞进 `definitions` 会插进当前那支 `define` 的中间。
+    /// 排在模块末尾即可——LLVM 的符号在模块级解析，调用点可以指向后面才出现的
+    /// `define`（C 侧要为这件事补前置声明，见 `b4f5e5f`；这里**不需要**）。
+    val_printer_definitions: Vec<String>,
+
     /// 闭包 id → 「存着这个闭包值的槽」。
     ///
     /// `Callee::Closure(id)` 只给出「调哪个闭包字面量」，**指不到任何槽**
@@ -269,6 +291,9 @@ impl<'a> Generator<'a> {
             methods: Vec::new(),
             variants: Vec::new(),
             map_keys: Vec::new(),
+            map_values: std::collections::HashMap::new(),
+            val_printers: std::collections::HashMap::new(),
+            val_printer_definitions: Vec::new(),
             closure_slot_of: std::collections::HashMap::new(),
             closure_value_slots: std::collections::HashSet::new(),
             slot_names_hint: std::collections::HashMap::new(),
@@ -306,6 +331,7 @@ impl<'a> Generator<'a> {
         // 闭包的表要在任何发射之前建好：模块级槽的类型判断（`%hi_closure`）
         // 与 `Callee::Closure` 的槽查找都依赖它。
         self.prepare_closures();
+        self.prepare_map_values();
         self.plan_methods()?;
         // 模块级槽要先发：函数体里会直接读写 `@gsN`。
         self.emit_module_globals()?;
@@ -476,6 +502,47 @@ impl<'a> Generator<'a> {
         self.closure_slot_of = slot_of;
         self.closure_value_slots = value_slots;
         self.slot_names_hint = names;
+    }
+
+    /// 扫一遍全模块，登记「槽 → 这个 Map 的 V」。
+    ///
+    /// **为什么必须自己扫**：`Mir::slot_types` 对每个 Map 槽都登记成
+    /// `Map(Text, Int)`（实测，连 `let a: Map<Text, Boolean> = { "y": true }`
+    /// 都是），V 在这里已经丢了。声明处的 `Decl.ty` / 形参类型 / `GlobalVar.ty`
+    /// 才带着用户写的注解，所以本表以它们为准，注解说不清 V 时退回「映射字面量的
+    /// entry 形态」（与 C 侧 `map_value_of` 同一判据，见 `map_value_of`）。
+    ///
+    /// 这是「谁声明谁登记」的又一例（与 `slot_llvm_types` 同一条）：
+    /// 生成阶段只查表，不做第二套推断。
+    fn prepare_map_values(&mut self) {
+        let mir = self.mir;
+        let mut table: std::collections::HashMap<u32, Ty> = std::collections::HashMap::new();
+        for global in &mir.globals {
+            if let Some(value) = map_value_of(&global.ty, None) {
+                table.insert(global.slot.0, value);
+            }
+        }
+        let mut bodies: Vec<(&Block, &[(crate::ir::SymbolId, String, Ty)])> = Vec::new();
+        for function in &mir.functions {
+            bodies.push((&function.body, &function.params));
+        }
+        for layout in &mir.types {
+            for method in &layout.methods {
+                bodies.push((&method.body, &method.params));
+            }
+        }
+        for closure in &mir.closures {
+            bodies.push((&closure.body, &closure.params));
+        }
+        for (block, params) in bodies {
+            for (slot, _, ty) in params {
+                if let Some(value) = map_value_of(ty, None) {
+                    table.insert(slot.0, value);
+                }
+            }
+            scan_block_for_map_values(block, &mut table);
+        }
+        self.map_values = table;
     }
 
     /// 按名字查类型布局。
@@ -2490,6 +2557,23 @@ impl<'a> Generator<'a> {
                             "call void @{function}(i64 {len}, {element_ty}* {items})"
                         ));
                     }
+                    // Map：整体打印走运行时的 `hi_print_map_fields`（键 + 值槽 +
+                    // 值槽打印器），与 C 后端的 `hi_print_map_fields(len, keys,
+                    // values, hi_valprint_N)` 是**同一个入口、同一份布局**。
+                    //
+                    // 值槽是带标签的 `%hi_val`，标签由 `box_value` 按 V 的静态类型
+                    // 写入；所以「值怎么打印」由 V 决定，而不是由标签动态分派——
+                    // 运行时只负责搬运（这是运行时的既定分工）。
+                    "%hi_map" => {
+                        let printer = self.map_printer(&argument.value)?;
+                        self.declare(
+                            "declare void @hi_print_map_fields(i64, i8**, %hi_val*, void (i8*)*)",
+                        );
+                        let (length, keys, values) = self.map_parts(&code)?;
+                        self.line(format!(
+                            "call void @hi_print_map_fields(i64 {length}, i8** {keys}, %hi_val* {values}, {printer})"
+                        ));
+                    }
                     "i64" => {
                         self.declare("declare void @hi_print_int(i64)");
                         self.line(format!("call void @hi_print_int(i64 {code})"));
@@ -3483,6 +3567,154 @@ impl<'a> Generator<'a> {
                 slot.0
             )),
         }
+    }
+
+    /// 打印 Map 时交给运行时的值槽打印器实参（`void (i8*)* @hi_valprint_N`）。
+    ///
+    /// 三条判据，顺序即优先级：
+    ///
+    /// 1. V 能从 MIR 读出来 → 生成 / 复用对应的 `hi_valprint_N`；
+    /// 2. 空映射字面量 `{ }` → 传 `null`。**这不是「拿不到 V 就退化」**：`len` 是 0，
+    ///    运行时一个值都不会取，输出就是 `{}`——与 C 侧的空 Map 同一份字节；
+    /// 3. 其余情形 → **明确报错**。传 `null` 会把每个值印成 "null"，看起来像
+    ///    「函数返回值丢了载荷」，那正是这条缺口最初被误判的形状（`b4f5e5f`）。
+    fn map_printer(&mut self, value: &Value) -> Result<String, String> {
+        let value_ty = match self.map_value_ty(value) {
+            Some(ty) => ty,
+            None => {
+                if matches!(value, Value::Map { entries, .. } if entries.is_empty()) {
+                    return Ok("void (i8*)* null".to_string());
+                }
+                return Err(
+                    "ir_to_llvm 无法确定要打印的 Map 的值类型（实参不是槽读取、不是用户函数调用，也不是映射字面量）"
+                        .to_string(),
+                );
+            }
+        };
+        if undecided_type(&value_ty) {
+            return Err(format!(
+                "ir_to_llvm 无法确定要打印的 Map 的值类型（MIR 里是 {}）",
+                value_ty.describe()
+            ));
+        }
+        let value_llvm = self.llvm_type(&value_ty);
+        let name = self.val_printer(&value_llvm)?;
+        Ok(format!("void (i8*)* @{name}"))
+    }
+
+    /// 打印 Map 时要用的 V（`Ty::Map(K, V)` 的第二个分量）。
+    ///
+    /// **这是本路径相对 C 侧省下的一步。** C 侧要为同一件事反推 V——它是「变量登记 +
+    /// 函数返回标注 + 字面量形态」三处拼出来的，漏了两处才补齐（`b4f5e5f`：
+    /// 函数返回 Map 后打印时值槽打印器为 NULL）。MIR 里 `Ty::Map` 是**显式**的，
+    /// 这里只查不推。
+    ///
+    /// 但**查哪一份**很关键：`Mir::slot_types` 对每个 Map 槽一律登记成
+    /// `Map(Text, Int)`（见 `prepare_map_values` 的注释），V 分不出 Boolean /
+    /// Number / Text。所以槽读取走预先扫好的 `map_values`（来源是声明处的注解），
+    /// 函数调用走 `Function.ret`，字面量按 entry 的形态取。
+    fn map_value_ty(&self, value: &Value) -> Option<Ty> {
+        match value {
+            // 槽读取：查**声明处**的注解表，不查 `Mir::slot_types`（理由见上）。
+            Value::Load(Place::Slot(slot)) => self.map_values.get(&slot.0).cloned(),
+            Value::Call {
+                callee: Callee::Function { name, .. },
+                ..
+            } => self
+                .mir
+                .functions
+                .iter()
+                .find(|function| function.name == *name)
+                .and_then(|function| match &function.ret {
+                    Ty::Map(_, inner) => Some((**inner).clone()),
+                    _ => None,
+                }),
+            // 映射字面量：V 由**每个 entry 的值**共同决定，全部同型才算得出。
+            // 不同型（`{ "a": 1, "b": "x" }`）返回 None，由调用方报错——与 C 侧
+            // 「必须同为一种类型，否则不给值槽打印器」同一判据。
+            Value::Map { entries, .. } => map_literal_value_ty(entries),
+            // `then` 之类展开出来的「前置语句 + 最终值」：V 看最终值。
+            Value::Sequence { value, .. } => self.map_value_ty(value),
+            _ => None,
+        }
+    }
+
+    /// V 的值槽打印器：`define void @hi_valprint_N(%hi_val* %v)`。
+    ///
+    /// 交给运行时的 `hi_print_map_fields` 当回调——它的形参类型是
+    /// `void (*)(const hi_val *)`（`cbackend_runtime.c` 的 `hi_val_printer`），
+    /// 在 IR 里就是 `void (i8*)*`。函数体与 C 侧 `val_printer` 逐条对应：
+    /// 值槽的**标签由 `box_value` 按 V 的静态类型写入**，所以这里读哪个字段
+    /// 是确定的，不需要看标签。
+    ///
+    /// 名字按 V 的类型首次使用顺序编号（`hi_valprint_0`、`hi_valprint_1`…），
+    /// 与 C 侧同一规则，同一种 V 只发一支。
+    fn val_printer(&mut self, ty: &str) -> Result<String, String> {
+        if let Some(name) = self.val_printers.get(ty) {
+            return Ok(name.clone());
+        }
+        let name = format!("hi_valprint_{}", self.val_printers.len());
+        let definition = self.val_printer_definition(ty, &name)?;
+        self.val_printer_definitions.extend(definition);
+        self.val_printers.insert(ty.to_string(), name.clone());
+        Ok(name)
+    }
+
+    /// 一支值槽打印器的完整 `define`（逐行）。
+    ///
+    /// 不经 `self.body`：`line()` 只认识「当前正在发射的函数」，而现在正处在
+    /// 别人的帧里（与 `emit_callback_wrapper` 换缓冲是同一类问题，只是这里更简单——
+    /// 打印器不需要 `alloca`，一行 `load` + 一行 `extractvalue` 就够）。
+    fn val_printer_definition(&mut self, ty: &str, name: &str) -> Result<Vec<String>, String> {
+        let mut out = vec![
+            format!("define void @{name}(%hi_val* %v) {{"),
+            "entry:".to_string(),
+        ];
+        let value = self.temp();
+        out.push(format!("  {value} = load %hi_val, %hi_val* %v"));
+        match ty {
+            "i64" => {
+                self.declare("declare void @hi_print_int(i64)");
+                let payload = self.temp();
+                out.push(format!("  {payload} = extractvalue %hi_val {value}, 1"));
+                out.push(format!("  call void @hi_print_int(i64 {payload})"));
+            }
+            "double" => {
+                self.declare("declare void @hi_print_float(double)");
+                let payload = self.temp();
+                out.push(format!("  {payload} = extractvalue %hi_val {value}, 2"));
+                out.push(format!("  call void @hi_print_float(double {payload})"));
+            }
+            // Boolean 在值槽里按整数存（标签 3，`box_value` 已 sext 到 hi_int），
+            // 打印时再截回 i32——不能直接走 `hi_print_int`，那会印成 1/0
+            // （与 0034 §6.1 的布尔打印分裂同一条：表示相同、语义不同）。
+            "i32" => {
+                self.declare("declare void @hi_print_bool(i32)");
+                let wide = self.temp();
+                out.push(format!("  {wide} = extractvalue %hi_val {value}, 1"));
+                let narrow = self.temp();
+                out.push(format!("  {narrow} = trunc i64 {wide} to i32"));
+                out.push(format!("  call void @hi_print_bool(i32 {narrow})"));
+            }
+            "i8*" => {
+                self.declare("declare void @hi_print_str(i8*)");
+                let payload = self.temp();
+                out.push(format!("  {payload} = extractvalue %hi_val {value}, 3"));
+                out.push(format!("  call void @hi_print_str(i8* {payload})"));
+            }
+            // C 侧还能打印记录值的 Map（`hi_print_<Record>`）。这里不兜底：
+            // `box_value` 目前只装得下 Integer / Number / Boolean / Text 四种，
+            // 记录值的 Map **根本构造不出来**，所以这一支是「说不清就报错」而不是
+            // 「先印个占位」。
+            other => {
+                return Err(format!(
+                    "ir_to_llvm 暂不支持打印值为 {other} 的 Map（只支持 Integer / Number / Boolean / Text）"
+                ))
+            }
+        }
+        out.push("  ret void".to_string());
+        out.push("}".to_string());
+        Ok(out)
     }
 
     /// 构造器：分配结构体、逐字段 store、再 `load` 出聚合值。
@@ -4952,6 +5184,13 @@ impl<'a> Generator<'a> {
             out.push_str(line);
             out.push('\n');
         }
+        // 值槽打印器（`hi_valprint_N`）排在最后：它们由「打印 Map」的那一处按需
+        // 生成，而那个调用点可能在**任何**先发射的函数体里。LLVM 的符号在模块级
+        // 解析，所以定义出现在调用点之后完全合法——不需要 C 侧那种前置声明。
+        for line in &self.val_printer_definitions {
+            out.push_str(line);
+            out.push('\n');
+        }
         out
     }
 }
@@ -5169,6 +5408,90 @@ fn ir_type_of(ty: &Ty) -> String {
         // 所以这里不需要看 K / V。
         Ty::Map(..) => "%hi_map".to_string(),
         _ => "i64".to_string(),
+    }
+}
+
+/// 一个声明 / 形参 / 模块级槽的 `Ty` 与初值 → 这个 Map 的 V。
+///
+/// 优先级即两种输入的分工：
+///
+/// 1. **注解**（`Decl.ty` / 形参类型 / `GlobalVar.ty`）带着 `Ty::Map(K, V)`——
+///    用户写的就是事实，直接取 V；
+/// 2. 注解说不出 V（`let m = { ... }` 没有类型标注）时，看**映射字面量的 entry
+///    形态**——必须全部同型，与 C 侧 `map_value_of` 同一判据。
+///
+/// 两边都说不清就返回 `None`，由调用方明确报错。
+fn map_value_of(ty: &Ty, init: Option<&Value>) -> Option<Ty> {
+    if let Ty::Map(_, value) = ty {
+        if !undecided_type(value) {
+            return Some((**value).clone());
+        }
+    }
+    match init {
+        Some(Value::Map { entries, .. }) => map_literal_value_ty(entries),
+        _ => None,
+    }
+}
+
+/// 映射字面量的 V：所有 entry 的静态类型必须一致。
+///
+/// 只服务「`print({"a": 1})` 该用哪支值槽打印器」这一件事：`emit_map` 已经把
+/// 每个 entry 的值求值过一遍，但那些类型在求值后就丢了；这里按值的形态重新取一次。
+/// 非字面量的 entry 一律 `None`——宁可报错，也不在这里造第二套类型推断。
+fn map_literal_value_ty(entries: &[(Value, Value)]) -> Option<Ty> {
+    fn one(value: &Value) -> Option<Ty> {
+        match value {
+            Value::Literal(Literal::Int(_)) => Some(Ty::Int),
+            Value::Literal(Literal::Float(_)) => Some(Ty::Num),
+            Value::Literal(Literal::Text(_)) => Some(Ty::Text),
+            Value::Literal(Literal::Bool(_)) => Some(Ty::Bool),
+            _ => None,
+        }
+    }
+    let (_, first) = entries.first()?;
+    let ty = one(first)?;
+    let same = entries.iter().all(|(_, entry)| one(entry).as_ref() == Some(&ty));
+    same.then_some(ty)
+}
+
+/// 递归扫一个块，登记每个 `let m: Map<…>` 的 V（`prepare_map_values` 的扫描腿）。
+///
+/// 必须递归：声明可以出现在 `if` / `while` / `for` / `switch` 分支 / 嵌套块里，
+/// 而那些槽同样可以被打印。漏扫的后果不是「少一条记录」，而是**打印时明确报错**
+/// （`map_value_ty` 查不到就不兜底），所以漏了会被立刻发现，不会静默印错。
+fn scan_block_for_map_values(block: &Block, table: &mut std::collections::HashMap<u32, Ty>) {
+    for statement in &block.stmts {
+        match statement {
+            Stmt::Decl {
+                slot, ty, init, ..
+            } => {
+                if let Some(value) = map_value_of(ty, init.as_ref()) {
+                    table.insert(slot.0, value);
+                }
+            }
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                scan_block_for_map_values(then_block, table);
+                if let Some(otherwise) = else_block {
+                    scan_block_for_map_values(otherwise, table);
+                }
+            }
+            Stmt::While { body, .. } => scan_block_for_map_values(body, table),
+            Stmt::For { body, .. } => scan_block_for_map_values(body, table),
+            Stmt::Partition { body, .. } => scan_block_for_map_values(body, table),
+            Stmt::Switch { arms, .. } => {
+                for arm in arms {
+                    if let crate::ir::MatchBody::Block(body) = &arm.body {
+                        scan_block_for_map_values(body, table);
+                    }
+                }
+            }
+            Stmt::Block(inner) => scan_block_for_map_values(inner, table),
+            _ => {}
+        }
     }
 }
 
@@ -5447,6 +5770,50 @@ mod tests {
         assert!(ir.contains("%hi_map = type { i64, i8**, %hi_val* }"), "{ir}");
         assert!(ir.contains("@.mkey.0 = private global [2 x i8*]"), "{ir}");
         assert!(ir.contains("@hi_vals"), "{ir}");
+    }
+
+    /// 打印整个 Map：值槽打印器 `hi_valprint_N` 由 **V 的静态类型**决定。
+    ///
+    /// 这条守两件事：
+    /// 1. 调用点出现在**函数体里**、打印器定义排在模块末尾——LLVM 的符号在模块级
+    ///    解析，所以不需要 C 侧那种前置声明（`b4f5e5f` 修的就是那个）；
+    /// 2. V 是从 `Ty::Map(K, V)` 直接读出来的，不是从标签或返回值形态反推。
+    #[test]
+    fn map_print_uses_value_slot_printer() {
+        let ir = compile_src(
+            "fn make() -> Map<String, Integer> {\n    { \"a\": 1 }\n}\nfn show() -> None {\n    print(make())\n}\nshow()",
+        );
+        assert!(
+            ir.contains("declare void @hi_print_map_fields(i64, i8**, %hi_val*, void (i8*)*)"),
+            "{ir}"
+        );
+        assert!(ir.contains("call void @hi_print_map_fields("), "{ir}");
+        assert!(ir.contains("void (i8*)* @hi_valprint_0"), "{ir}");
+        assert!(ir.contains("define void @hi_valprint_0(%hi_val* %v)"), "{ir}");
+        assert!(ir.contains("call void @hi_print_int(i64"), "{ir}");
+    }
+
+    /// 值槽打印器按 V 选打印入口：Boolean 走 `hi_print_bool`（不是 `hi_print_int`，
+    /// 那会印成 1/0），Number 走 `hi_print_float`。
+    #[test]
+    fn map_value_printer_picks_the_entry_by_static_type() {
+        let ir = compile_src(
+            "fn show() -> None {\n    let a: Map<Text, Boolean> = { \"y\": true }\n    let b: Map<Text, Number> = { \"x\": 1.5 }\n    print(a)\n    print(b)\n}\nshow()",
+        );
+        assert!(ir.contains("trunc i64"), "{ir}");
+        assert!(ir.contains("call void @hi_print_bool(i32"), "{ir}");
+        assert!(ir.contains("call void @hi_print_float(double"), "{ir}");
+    }
+
+    /// 空映射字面量：没有任何值要打印，值槽打印器可以不传——
+    /// 运行时按 `len == 0` 直接输出 `{}`，与解释器同字节。
+    ///
+    /// **这不是「拿不到 V 就退化」**：非空的、说不出 V 的 Map 走的是明确报错。
+    #[test]
+    fn empty_map_literal_prints_braces() {
+        let ir = compile_src("print({})");
+        assert!(ir.contains("void (i8*)* null"), "{ir}");
+        assert!(ir.contains("call void @hi_print_map_fields("), "{ir}");
     }
 
     /// `m.get(k)` 的返回值是**可选值**，不是载荷本身——`??` 靠那个标志位选择。
