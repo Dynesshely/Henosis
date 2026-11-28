@@ -56,6 +56,10 @@ const COVERED: &[&str] = &[
     // 覆盖「函数返回 Map 后打印」与「函数体内打印」两条路。
     "34-map-return.henosis",
     "35-map-in-function.henosis",
+    // 用户 `main` 当入口（体被内联，不单独发射）：与 C 侧 `36` 同一条缺陷。
+    "36-main-function.henosis",
+    // break / continue / 分区循环的入口级对拍（`main()` 里的真实跳转）。
+    "37-loop-control.henosis",
     // Result 族（0034 §1）：Ok/Err 构造、带载荷的 switch、? 传播，
     // 以及返回 Result 的内建（Regex / Json / Time / Fs / Integer.parse）。
     "11-result.henosis",

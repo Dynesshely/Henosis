@@ -66,5 +66,7 @@
 33-closure-from-function.henosis 2 2
 34-map-return.henosis 2 1
 35-map-in-function.henosis 2 1
+36-main-function.henosis 5 3
+37-loop-control.henosis 3 6
 main.henosis 0 4
 math.henosis 4 0

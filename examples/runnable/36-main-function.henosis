@@ -1,0 +1,14 @@
+// intent: 用户写的 main 就是入口——函数体内联进入口，产物里只有一个 main
+// shows: main() 形态 / 顶层函数调用 / 循环累加
+fn greet(name: Text) -> Text => "hello, {name}"
+
+main() {
+    let who = "henosis"
+    print(greet(who))
+    var total = 0
+    for i in 0...4 {
+        total += i
+    }
+    print(total)
+    print("total = {total}")
+}

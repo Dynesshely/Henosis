@@ -355,10 +355,17 @@ impl Generator {
             self.emit_closure(rank, &mir.closures[index], mir)?;
         }
         // 入口：$script → int main(void)。
+        //
+        // 入口的返回类型只会是两种情况（见 `lower::lower_module` 的入口合成）：
+        // - `Ty::NoneTy`：脚本式入口 / 无返回值的用户 main → 纯粹的 void 语义；
+        // - `Ty::Int`：用户写了 `fn main() -> Integer` → 块尾值（或显式 return）
+        //   就是进程退出码，与旧直译的 `emit_user_main_body` 同一口径。
         let mut entry_body: Option<&Block> = None;
+        let mut entry_ret = Ty::NoneTy;
         for (index, function) in mir.functions.iter().enumerate() {
             if Some(index) == mir.entry {
                 entry_body = Some(&function.body);
+                entry_ret = function.ret.clone();
             }
         }
         // 没有入口（纯 `test` 块 / 纯声明文件）：仍生成一个空的 `int main`，
@@ -374,7 +381,15 @@ impl Generator {
         self.line("hi_init();");
         self.in_entry = true;
         self.declared.clear();
-        self.emit_block(body, mir)?;
+        if matches!(entry_ret, Ty::Int) {
+            // 退出码：与函数体的落 return 规则同形（末条表达式 / 块尾值 → return）。
+            self.emit_body_with_returns(body, mir, &entry_ret)?;
+        } else {
+            // void 语义：块尾表达式求值后丢弃（不加 `return`——入口自己的
+            // `return 0;` 紧跟其后）。入口里的裸 `return` 由 `emit_stmt`
+            // 落成 `return 0;`（`int main(void)` 里 `return;` 非法）。
+            self.emit_block(body, mir)?;
+        }
         self.in_entry = false;
         self.line("return 0;");
         self.indent -= 1;
@@ -735,6 +750,8 @@ impl Generator {
                         let code = self.emit_value(value)?;
                         self.line(format!("return {code};"));
                     }
+                    // 入口是 `int main(void)`：裸 return 落成 `return 0;`。
+                    None if self.in_entry => self.line("return 0;".to_string()),
                     None => self.line("return;"),
                 }
                 Ok(())
@@ -997,7 +1014,7 @@ impl Generator {
                 iterable,
                 parts,
                 body,
-                ..
+                origin,
             } => {
                 let source_code = self.emit_value(iterable)?;
                 self.temp_seq += 1;
@@ -1010,7 +1027,12 @@ impl Generator {
                 self.temp_seq += 1;
                 let count = format!("hi_t{}", self.temp_seq);
                 self.line(format!("hi_int {count} = {parts_code};"));
-                self.line(format!("if ({count} < 1) hi_runtime_error(10, \"分区数必须 ≥ 1（见 0031）\");"));
+                // 行号取**这条分区语句自己**的：原先这里写死 10，
+                // 与旧路径（用真实行号）在 c-diff / ir_path_parity 上对不上。
+                let line = self.line_of_origin(origin).unwrap_or(0);
+                self.line(format!(
+                    "if ({count} < 1) hi_runtime_error({line}, \"分区数必须 ≥ 1（见 0031）\");"
+                ));
                 self.temp_seq += 1;
                 let base = format!("hi_t{}", self.temp_seq);
                 self.line(format!("hi_int {base} = {total};"));
@@ -1187,6 +1209,22 @@ impl Generator {
             }
             Stmt::Continue { .. } => {
                 self.line("continue;".to_string());
+                Ok(())
+            }
+            // 嵌套块里的 `return`（函数体顶层与 `if` 分支由
+            // `emit_body_with_returns` 先处理，这里接住其余位置）。
+            //
+            // 入口是 `int main(void)`：裸 return 必须落成 `return 0;`
+            // （与旧直译的 `entry_main_void` 同一条）。
+            Stmt::Return { value, .. } => {
+                match value {
+                    Some(value) => {
+                        let code = self.emit_value(value)?;
+                        self.line(format!("return {code};"));
+                    }
+                    None if self.in_entry => self.line("return 0;".to_string()),
+                    None => self.line("return;"),
+                }
                 Ok(())
             }
             other => Err(format!("ir_to_c 尚未支持语句：{other:?}")),
