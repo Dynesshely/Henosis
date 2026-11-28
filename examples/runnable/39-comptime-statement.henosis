@@ -1,0 +1,38 @@
+// intent: `comptime` 出现在**语句位置**（不是 let 初值）——块按节点位置缓存，
+//         块尾表达式 / 块尾 return 就是块的值。
+// shows: 语句位置只求值一次 / 块尾 return 当块值 / 非末位语句丢弃值 / 嵌在分支里
+var runs = 0
+
+fn compute() -> Integer {
+    comptime {
+        runs = runs + 1
+        runs * 40 + 2
+    }
+}
+
+// 同一个块只求值一次：两次调用结果相同，runs 也只加 1。
+print(compute())
+print(compute())
+print(runs)
+
+// 块尾 return 是**块**的值，不冒出 comptime 之外（0026 / eval 的 eval_comptime）。
+fn viaReturn() -> Integer {
+    comptime { return 7 }
+}
+print(viaReturn())
+
+// 非末位的 comptime 求值后丢弃它的值。
+fn discarded() -> Integer {
+    comptime { 99 }
+    9
+}
+print(discarded())
+
+// comptime 也能嵌在分支里，同样是那个块的值。
+if runs == 1 {
+    comptime {
+        runs = runs + 10
+        runs
+    }
+}
+print(runs)

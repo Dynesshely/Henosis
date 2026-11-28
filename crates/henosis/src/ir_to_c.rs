@@ -2202,9 +2202,13 @@ impl Generator {
                 ..
             } => {
                 let mut body = String::new();
-                // 最后一条赋值会成为**值表达式**本身：
-                // `hi_ctval_N = ((runs = (runs + 1)))`——旧路径不把它写进前导语句。
-                let mut tail_assign: Option<String> = None;
+                // 前导语句是**纯副作用**：照原样落成语句，块的值只由 `value` 决定。
+                //
+                // 以前这里把「前导末位的赋值」**当成**块的值（`hi_ctval_N = (runs = …)`），
+                // 因为旧下降侧把末位赋值的右值另存了一份当尾值，生成侧无法区分两者。
+                // 现在下降侧把末位赋值整条提升成 `Value::Assign`（见 lower 的 comptime
+                // 分支），前导里剩下的赋值就都是**副作用**——再拿它当值会把
+                // `comptime { runs = runs + 1; runs * 40 + 2 }` 算成 1（2026-11-28 实测）。
                 for stmt in prelude {
                     match stmt {
                         // 表达式语句：求值即可。
@@ -2221,7 +2225,7 @@ impl Generator {
                         } => {
                             let name = self.slot_name(*assign_slot, &Mir::default())?;
                             let code = self.emit_value(assign_value)?;
-                            tail_assign = Some(format!("({name} = {code})"));
+                            body.push_str(&format!("({name} = {code});"));
                         }
                         other => {
                             return Err(format!(
@@ -2233,10 +2237,7 @@ impl Generator {
                 let done = format!("hi_ctdone_{cache_id}");
                 let slot = format!("hi_ctval_{cache_id}");
                 // 值表达式外层再包一层括号——旧路径 `hi_ctval_N = ((3 * 4))` 是双括号。
-                let inner = match tail_assign {
-                    Some(assign) => assign,
-                    None => self.emit_value(value)?,
-                };
+                let inner = self.emit_value(value)?;
                 let value_code = format!("({inner})");
                 Ok(format!("({{ static int {done} = 0; static hi_int {slot}; if (!{done}) {{  {body}{slot} = {value_code}; {done} = 1; }} {slot}; }})"))
             }

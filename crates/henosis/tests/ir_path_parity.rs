@@ -79,6 +79,11 @@ const COVERED: &[&str] = &[
     // 所以旧判据下它只能待在 `COVERED_MIR_ONLY` 里「断言旧路径报错 + 新路径生成」。
     // 现在基准是解释器：C 产物必须把 `0 / 2` 这两个快照值印出来。
     "38-closure-capture.henosis",
+    // `comptime` 出现在**语句位置**（不是 let 初值）：`is_expression_kind` 以前只认
+    // `MacroCall`、不认 `Macro`，语句位置的 `comptime { … }` 落进兜底报错，
+    // 而解释器照常跑。同一轮还把「块尾赋值」统一成 `Value::Assign`——否则
+    // 「前导有副作用 + 尾值另有表达式」的块两个后端各自猜错（42 / 1 / 1）。
+    "39-comptime-statement.henosis",
 ];
 
 fn runnable(name: &str) -> Option<String> {
