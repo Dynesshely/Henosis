@@ -732,14 +732,18 @@ fn run_build(args: &[String]) -> ExitCode {
         .clone()
         .or_else(|| emit_llvm_requested.then(|| emit_path("ll").to_string_lossy().to_string()))
     {
-        // 0033 P3 的两条路径并存：默认仍走旧直译（`llvm::compile`），
-        // 设了 `HENOSIS_LLVM_VIA_IR=1` 才走新的 `MIR → LLVM`。
+        // 0033 P3 的两条路径并存：**默认走新的 `MIR → LLVM`**（`ir_to_llvm`），
+        // 设了 `HENOSIS_LLVM_DIRECT=1` 才回退到旧的 AST 直译（`llvm::compile`）。
         //
-        // 为什么用环境变量而不是命令行选项：新路径还在逐个补构造，
-        // 语法上不该成为「正规用法」。等覆盖率到 30/30 再换成显式选项。
-        // 环境变量恰好够用——它的用途是**对比两条路径**，不是日常构建。
-        let via_ir = std::env::var_os("HENOSIS_LLVM_VIA_IR").is_some();
-        let ir = if via_ir {
+        // 为什么把默认反过来：退役旧直译（L1）的第一步就是让新路径成为默认——
+        // 这样既有测试（尤其走 CLI 的那些）会持续验证**将来要留下的那条路**，
+        // 而不是继续验证一条注定被删的路。两条路径的产物本就逐字节相同，
+        // 切默认不应该带来任何差异；一旦有差异，说明那个能力只在旧路径上工作过。
+        //
+        // `HENOSIS_LLVM_DIRECT` 是临时逃生开关（只为第二步删代码前的对照保留），
+        // 旧直译删掉时一并移除。它不需要成为命令行选项：它的用途是**对比两条路径**。
+        let direct = std::env::var_os("HENOSIS_LLVM_DIRECT").is_some();
+        let ir = if direct {
             let mir = match henosis::lower::lower_source(&src) {
                 Ok(mir) => mir,
                 Err(e) => {
@@ -841,11 +845,32 @@ fn run_build(args: &[String]) -> ExitCode {
         }
     }
 
-    let c_code = match henosis::cbackend::compile(&src) {
-        Ok(code) => code,
-        Err(e) => {
-            eprintln!("编译失败: {e}");
-            return ExitCode::from(1);
+    // C 路线同样两条并存：**默认走新的 `MIR → C`**（`ir_to_c`），
+    // 设了 `HENOSIS_C_DIRECT=1` 才回退到旧的 AST 直译（`cbackend::compile`）。
+    // 理由与 LLVM 路线一致：让默认路径与将来留下的那条对齐（见上方 LLVM 注释）。
+    let direct_c = std::env::var_os("HENOSIS_C_DIRECT").is_some();
+    let c_code = if direct_c {
+        match henosis::cbackend::compile(&src) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("编译失败: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        let mir = match henosis::lower::lower_source(&src) {
+            Ok(mir) => mir,
+            Err(e) => {
+                eprintln!("下降到 MIR 失败: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        match henosis::ir_to_c::compile(&mir) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("编译失败（MIR 路径）: {e}");
+                return ExitCode::from(1);
+            }
         }
     };
 
