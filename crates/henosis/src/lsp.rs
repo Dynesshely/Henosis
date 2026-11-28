@@ -222,6 +222,21 @@ fn handle(
                         ),
                         ("hoverProvider".into(), Json::Bool(true)),
                         ("definitionProvider".into(), Json::Bool(true)),
+                        // 签名提示：左括号与逗号触发；retrigger 让编辑器在继续敲逗号时重新请求。
+                        // 扩展侧没有 middleware 过滤，声明了就会自动转发（client.ts 是裸 LanguageClient）。
+                        (
+                            "signatureHelpProvider".into(),
+                            Json::Obj(vec![
+                                (
+                                    "triggerCharacters".into(),
+                                    Json::Arr(vec![Json::Str("(".into()), Json::Str(",".into())]),
+                                ),
+                                (
+                                    "retriggerCharacters".into(),
+                                    Json::Arr(vec![Json::Str(",".into())]),
+                                ),
+                            ]),
+                        ),
                     ]),
                 ),
                 (
@@ -400,6 +415,12 @@ fn handle(
                 }
                 None => vec![respond(id, Json::Null)],
             }
+        }
+        "textDocument/signatureHelp" => {
+            let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Null)] };
+            let position = params.get("position").cloned().unwrap_or(Json::Null);
+            let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Null)] };
+            vec![respond(id, signature_help(text, &position))]
         }
         "textDocument/documentSymbol" => {
             let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Arr(Vec::new()))] };
@@ -812,6 +833,298 @@ fn find_symbol<'a>(
         decl,
         overloads,
     })
+}
+
+// ---- signatureHelp ----
+
+/// 光标在实参列表里的位置。
+///
+/// index 是顶层逗号个数，也就是光标所在实参的 0 基序号（LSP 的 activeParameter 用这个）；
+/// count 是「已经写下的实参个数」，只用来按「必填 ≤ 个数 ≤ 总数」筛重载：
+/// f( 是 0 个，f(1 是 1 个，f(1,  是 2 个（第一个已完成、第二个正在写）。
+struct ArgumentSlot {
+    index: usize,
+    count: usize,
+    /// 光标落在命名实参 key: 上时的 key
+    label: Option<String>,
+}
+
+fn token_start(parsed: &ParseResult, index: usize) -> Option<usize> {
+    parsed.tokens.get(index).map(|token| token.start)
+}
+
+fn token_text<'a>(text: &'a str, parsed: &ParseResult, index: usize) -> &'a str {
+    parsed
+        .tokens
+        .get(index)
+        .and_then(|token| text.get(token.start..token.end))
+        .unwrap_or("")
+}
+
+/// 找**最深**的、跨度包含光标的 Call 节点。
+///
+/// 光标落在被调名上（fo|o(...)）时也返回它，交给调用方判成「不给提示」——
+/// 不能退回外层调用：f(g|(1)) 里光标正在写 g，弹出 f 的签名是噪音。
+fn call_containing<'a>(parsed: &'a ParseResult, node: &'a Node, byte: usize) -> Option<&'a Node> {
+    for child in &node.children {
+        if let Some(found) = call_containing(parsed, child, byte) {
+            return Some(found);
+        }
+    }
+    if node.kind != NodeKind::Call || node.children.is_empty() {
+        return None;
+    }
+    let start = token_start(parsed, node.start)?;
+    let close = token_start(parsed, node.end.checked_sub(1)?)?;
+    if start <= byte && byte <= close {
+        Some(node)
+    } else {
+        None
+    }
+}
+
+/// 完整调用处的光标定位：返回 (被调 Name 的 token 下标, 左括号 token, 右括号 token)。
+fn complete_call_site(parsed: &ParseResult, byte: usize) -> Option<(usize, usize, usize)> {
+    let call = call_containing(parsed, &parsed.root, byte)?;
+    let callee = call.children.first()?;
+    if callee.kind != NodeKind::Name {
+        // todo.method(...) / math.add(...) 的被调不是裸名字：这一步不做成员解析
+        return None;
+    }
+    // callee.end 是「被调之后」的 token 下标，也就是左括号那一个；call.end - 1 是右括号。
+    let open = callee.end;
+    let close = call.end.checked_sub(1)?;
+    if byte <= token_start(parsed, open)? {
+        // 光标在被调名或它和左括号之间：不给提示
+        return None;
+    }
+    Some((callee.start, open, close))
+}
+
+/// 光标在左括号之后的实参列表里处于什么位置。
+///
+/// 只做词法层的括号 / 逗号配对（token 已经分好词，字符串与注释里的逗号不会混进来）；
+/// 名字 → 声明的解析不在这里做。按顶层逗号把实参列表切段，再取光标所在的那一段——
+/// 这样光标正好压在 `key` 的第一个字符上时也能看到后面的冒号。
+fn argument_slot(
+    text: &str,
+    parsed: &ParseResult,
+    open: usize,
+    close: usize,
+    byte: usize,
+) -> ArgumentSlot {
+    use crate::lexer::TokenKind;
+    let mut depth = 0usize;
+    let mut segments: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut commas = 0usize;
+    for index in (open + 1)..close.min(parsed.tokens.len()) {
+        match token_text(text, parsed, index) {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            "," if depth == 0 => {
+                if parsed.tokens[index].start < byte {
+                    commas += 1;
+                }
+                segments.push(Vec::new());
+                continue;
+            }
+            _ => {}
+        }
+        segments.last_mut().expect("至少有一段").push(index);
+    }
+    let current = segments.get(commas).cloned().unwrap_or_default();
+    let typed = current
+        .iter()
+        .any(|&index| parsed.tokens[index].start <= byte);
+    // 左括号后什么都没写时是「0 个实参」而不是「1 个空实参」；
+    // 逗号之后则是在写下一个实参（编辑器补全常常先补上「, 」）。
+    let count = if commas == 0 && !typed { 0 } else { commas + 1 };
+    // 命名实参的标签：这一段以「标识符 + 冒号」开头就是 key: value 写法。
+    let label = match current.as_slice() {
+        [first, colon, ..]
+            if parsed.tokens[*first].kind == TokenKind::Ident
+                && token_text(text, parsed, *colon) == ":" =>
+        {
+            Some(token_text(text, parsed, *first).to_string())
+        }
+        _ => None,
+    };
+    ArgumentSlot {
+        index: commas,
+        count,
+        label,
+    }
+}
+
+/// 一条声明的签名架子：label + 每个形参在 label 里的那段文本 + 实参契约。
+///
+/// parameter_labels 必须是 label 的子串（LSP 3.17 ParameterInformation.label 的要求），
+/// 所以两者都从同一组 (名字, 类型) 渲染出来。
+struct SignatureEntry {
+    label: String,
+    parameter_labels: Vec<String>,
+    names: Vec<String>,
+    required: usize,
+    total: usize,
+}
+
+fn signature_entry(
+    parsed: &ParseResult,
+    table: &SymbolTable,
+    index: usize,
+) -> Option<SignatureEntry> {
+    let symbol = table.symbols.get(index)?;
+    let fn_node = crate::check::find_fn(&parsed.root, table, index)?;
+    // 必填 / 总数只有 check::signature_of 算得出来（Param 下的 DefaultValue）——
+    // 这里不重数一遍，避免同一条规则两处实现。
+    let arity = crate::check::signature_of(fn_node);
+    let parameter_labels: Vec<String> = symbol
+        .params
+        .iter()
+        .map(|(name, ty)| {
+            if ty.is_empty() {
+                name.clone()
+            } else {
+                format!("{name}: {ty}")
+            }
+        })
+        .collect();
+    let mut label = format!("fn {}({})", symbol.name, parameter_labels.join(", "));
+    if let Some(ret) = &symbol.ret {
+        label.push_str(" -> ");
+        label.push_str(ret);
+    }
+    Some(SignatureEntry {
+        label,
+        parameter_labels,
+        names: arity.names,
+        required: arity.required,
+        total: arity.total,
+    })
+}
+
+/// 同作用域内的同名函数（合法重载），按声明顺序——activeSignature 的下标就是这里的下标。
+fn same_scope_functions(table: &SymbolTable, symbol: &crate::symbols::Symbol) -> Vec<usize> {
+    let mut indices: Vec<usize> = table
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, other)| {
+            other.kind == "fn"
+                && other.scope == symbol.scope
+                && crate::overload::same_fn_name(&other.name, &symbol.name)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    indices.sort_by_key(|&index| table.symbols[index].start);
+    indices
+}
+
+/// 选哪条重载当 activeSignature。
+///
+/// 打分三项，都越小越好：① 必填数不超过已给个数 ② 总参数数够用 ③ 总参数数与实参个数最接近。
+/// 并列时保持声明顺序——同一处代码的提示不该在两次请求间来回跳。
+fn signature_score(entry: &SignatureEntry, arg_count: usize) -> (u8, u8, usize) {
+    (
+        u8::from(entry.required > arg_count),
+        u8::from(arg_count > entry.total),
+        entry.total.abs_diff(arg_count),
+    )
+}
+
+fn pick_active_signature(
+    entries: &[SignatureEntry],
+    arg_count: usize,
+    label: Option<&str>,
+) -> usize {
+    // 命名实参先缩一圈：只留下确实有这个形参名的声明，否则「按名字写实参」无法区分重载。
+    let narrowed: Vec<usize> = match label {
+        Some(name) => (0..entries.len())
+            .filter(|&index| entries[index].names.iter().any(|n| n == name))
+            .collect(),
+        None => Vec::new(),
+    };
+    let pool: Vec<usize> = if narrowed.is_empty() {
+        (0..entries.len()).collect()
+    } else {
+        narrowed
+    };
+    let mut best = pool[0];
+    for &index in &pool {
+        if signature_score(&entries[index], arg_count) < signature_score(&entries[best], arg_count)
+        {
+            best = index;
+        }
+    }
+    best
+}
+
+/// textDocument/signatureHelp 的结果。
+///
+/// 只读提示：光标在某个调用的实参列表里时给出被调函数的签名（含重载）。
+/// 被调名上、成员调用、函数当值调用一律不给——那些要么不是调用，要么需要类型推导。
+fn signature_help(text: &str, position: &Json) -> Json {
+    let byte = position_to_byte(text, position);
+    let parsed = parse(text);
+    let table = collect(&parsed.root);
+    let Some((callee, open, close)) = complete_call_site(&parsed, byte) else {
+        return Json::Null;
+    };
+    let slot = argument_slot(text, &parsed, open, close, byte);
+    let resolution = crate::symbols::resolve(&parsed.root, &table);
+    let Some(target) = resolution
+        .resolved
+        .iter()
+        .find(|entry| entry.start == callee)
+        .map(|entry| entry.target)
+    else {
+        return Json::Null;
+    };
+    let Some(symbol) = table.symbols.get(target) else {
+        return Json::Null;
+    };
+    if symbol.kind != "fn" {
+        return Json::Null;
+    }
+    let entries: Vec<SignatureEntry> = same_scope_functions(&table, symbol)
+        .into_iter()
+        .filter_map(|index| signature_entry(&parsed, &table, index))
+        .collect();
+    if entries.is_empty() {
+        return Json::Null;
+    }
+    let active = pick_active_signature(&entries, slot.count, slot.label.as_deref());
+    let active_parameter = match &slot.label {
+        // 命名实参：activeParameter 指向**声明里那个名字**的位置，不是它在调用里排第几。
+        // LSP 3.16 的 SignatureInformation.activeParameter 就是按这个语义写的
+        // （「命名实参对不上任何形参时无活动参数」）。
+        // 对不上时干脆不给 activeParameter：宁可不高亮，也不指到错误的形参上。
+        Some(label) => entries[active].names.iter().position(|name| name == label),
+        None if entries[active].total == 0 => None,
+        None => Some(slot.index.min(entries[active].total - 1)),
+    };
+    let signatures: Vec<Json> = entries
+        .iter()
+        .map(|entry| {
+            let parameters: Vec<Json> = entry
+                .parameter_labels
+                .iter()
+                .map(|label| Json::Obj(vec![("label".into(), Json::Str(label.clone()))]))
+                .collect();
+            Json::Obj(vec![
+                ("label".into(), Json::Str(entry.label.clone())),
+                ("parameters".into(), Json::Arr(parameters)),
+            ])
+        })
+        .collect();
+    let mut result = vec![
+        ("signatures".into(), Json::Arr(signatures)),
+        ("activeSignature".into(), Json::Num(active as f64)),
+    ];
+    if let Some(parameter) = active_parameter {
+        result.push(("activeParameter".into(), Json::Num(parameter as f64)));
+    }
+    Json::Obj(result)
 }
 
 /// `record` 字段表最多显示的条数；其余归入「… 另有 N 个」。
@@ -1999,5 +2312,294 @@ mod nav_tests {
             );
             assert!(out[0].contains("定长列表"), "{}", out[0]);
         }
+    }
+}
+#[cfg(test)]
+mod signature_help_tests {
+    use super::*;
+
+    /// 拼多行源码：避免在测试里写转义，字节位置也更好数。
+    fn lines(items: &[&str]) -> String {
+        let mut out = String::new();
+        for item in items {
+            out.push_str(item);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// 走完整条 LSP 路径：文档先进 docs，再发 signatureHelp；byte 是光标字节偏移。
+    fn help(text: &str, byte: usize) -> Json {
+        let (line, character) = offset_position(text, byte);
+        let uri = "file:///sig.henosis";
+        let mut state = ServerState::default();
+        state.docs.insert(uri.to_string(), text.to_string());
+        let params = json::parse(&format!(
+            r#"{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":{line},"character":{character}}}}}"#
+        ))
+        .unwrap();
+        let out = handle(
+            "textDocument/signatureHelp",
+            &params,
+            &mut state,
+            Some(&Json::Num(1.0)),
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        json::parse(&out[0]).expect("signatureHelp 响应要是合法 JSON")
+    }
+
+    fn result_of(response: &Json) -> &Json {
+        response.get("result").expect("响应必须带 result")
+    }
+
+    fn signature_labels(result: &Json) -> Vec<String> {
+        result
+            .get("signatures")
+            .map(|signatures| signatures.as_arr())
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|signature| {
+                signature
+                    .get("label")
+                    .and_then(|label| label.as_str())
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    fn parameter_labels(result: &Json, signature: usize) -> Vec<String> {
+        let signatures = result
+            .get("signatures")
+            .map(|value| value.as_arr())
+            .unwrap_or(&[]);
+        signatures
+            .get(signature)
+            .and_then(|value| value.get("parameters"))
+            .map(|parameters| parameters.as_arr())
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|parameter| {
+                parameter
+                    .get("label")
+                    .and_then(|label| label.as_str())
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    fn active_signature(result: &Json) -> Option<usize> {
+        result
+            .get("activeSignature")
+            .and_then(|value| value.as_usize())
+    }
+
+    fn active_parameter(result: &Json) -> Option<usize> {
+        result
+            .get("activeParameter")
+            .and_then(|value| value.as_usize())
+    }
+
+    /// 位置实参：光标在第几个实参上，activeParameter 就是几号形参。
+    #[test]
+    fn positional_argument_sets_active_parameter() {
+        let src = lines(&[
+            "fn area(w: Integer, h: Integer) -> Integer => w * h",
+            "fn main() {",
+            "    let r = area(1, 2)",
+            "}",
+        ]);
+        // 第二个实参：", 2" 的 2
+        let cursor = src.find(", 2").unwrap() + 2;
+        let response = help(&src, cursor);
+        let result = result_of(&response);
+        assert_eq!(
+            signature_labels(result),
+            vec!["fn area(w: Integer, h: Integer) -> Integer".to_string()],
+            "{result:?}"
+        );
+        assert_eq!(active_signature(result), Some(0));
+        assert_eq!(active_parameter(result), Some(1));
+        // LSP 3.17：parameter.label 是字符串时必须是签名 label 的子串。
+        let label = &signature_labels(result)[0];
+        for parameter in parameter_labels(result, 0) {
+            assert!(
+                label.contains(&parameter),
+                "{parameter} 不是 {label} 的子串"
+            );
+        }
+    }
+
+    /// 命名实参：activeParameter 指向**声明里那个名字**的位置，不是它在调用里排第几。
+    #[test]
+    fn named_argument_points_at_the_declared_parameter() {
+        let src = lines(&[
+            "fn f(a: Integer, b: Integer) -> Integer => a + b",
+            "fn main() {",
+            "    let v = f(b: 1, a: 2)",
+            "}",
+        ]);
+        // 调用点相对偏移：f=0 ( =1 b=2 :=3 空格=4 1=5 ,=6 空格=7 a=8 :=9 空格=10 2=11
+        let call = src.find("f(b: 1").unwrap();
+        let on_label = help(&src, call + 8);
+        assert_eq!(
+            active_parameter(result_of(&on_label)),
+            Some(0),
+            "a 是第 1 个形参，虽然它是第 2 个实参：{:?}",
+            result_of(&on_label)
+        );
+        let on_value = help(&src, call + 11);
+        assert_eq!(active_parameter(result_of(&on_value)), Some(0));
+        assert_eq!(
+            parameter_labels(result_of(&on_label), 0),
+            vec!["a: Integer".to_string(), "b: Integer".to_string()]
+        );
+    }
+
+    /// 命名实参对不上任何形参时不给 activeParameter（宁可不高亮，也不指错形参）。
+    #[test]
+    fn unknown_named_argument_leaves_no_active_parameter() {
+        let src = lines(&[
+            "fn f(a: Integer) -> Integer => a",
+            "fn main() {",
+            "    let v = f(bogus: 1)",
+            "}",
+        ]);
+        let response = help(&src, src.find("bogus").unwrap());
+        let result = result_of(&response);
+        assert_eq!(signature_labels(result).len(), 1, "{result:?}");
+        assert_eq!(active_parameter(result), None, "{result:?}");
+        assert_eq!(active_signature(result), Some(0));
+    }
+
+    /// 被调名上、成员调用、函数声明的形参表：都不给签名提示。
+    #[test]
+    fn callee_member_and_declaration_positions_get_no_help() {
+        let src = lines(&[
+            "fn area(w: Integer) -> Integer => w",
+            "fn main() {",
+            "    area(1)",
+            "}",
+        ]);
+        let on_callee = help(&src, src.rfind("area").unwrap());
+        assert!(matches!(result_of(&on_callee), Json::Null), "{on_callee:?}");
+        // 函数声明的形参表（半截路径也必须判成「不是调用」）
+        let in_params = help(&src, src.find("area(w:").unwrap() + 5);
+        assert!(matches!(result_of(&in_params), Json::Null), "{in_params:?}");
+        // 成员调用
+        let member = lines(&[
+            "class C {",
+            "    fn run(x: Integer) -> Integer => x",
+            "}",
+            "fn main(c: C) {",
+            "    c.run(1)",
+            "}",
+        ]);
+        let on_member = help(&member, member.rfind("run(1)").unwrap() + 4);
+        assert!(matches!(result_of(&on_member), Json::Null), "{on_member:?}");
+    }
+
+    /// 重载按实参个数挑：两个实参、一个实参、零个实参各取各的。
+    #[test]
+    fn overload_selection_follows_the_argument_count() {
+        let src = lines(&[
+            "fn f() -> Integer => 0",
+            "fn f(a: Integer) -> Integer => a",
+            "fn f(a: Integer, b: Integer) -> Integer => a + b",
+            "fn main() {",
+            "    let x = f(1, 2)",
+            "    let y = f(1)",
+            "    let z = f()",
+            "}",
+        ]);
+        // 三条重载都要列出来（客户端可能自己切换），由 activeSignature 指哪条最匹配。
+        let two = help(&src, src.find("f(1, 2)").unwrap() + 5);
+        let result = result_of(&two);
+        assert_eq!(signature_labels(result).len(), 3, "{result:?}");
+        assert_eq!(active_signature(result), Some(2), "{result:?}");
+        assert_eq!(
+            signature_labels(result)[2],
+            "fn f(a: Integer, b: Integer) -> Integer"
+        );
+        assert_eq!(active_parameter(result), Some(1));
+        let one = help(&src, src.find("f(1)").unwrap() + 2);
+        let result = result_of(&one);
+        assert_eq!(active_signature(result), Some(1), "{result:?}");
+        assert_eq!(signature_labels(result)[1], "fn f(a: Integer) -> Integer");
+        assert_eq!(active_parameter(result), Some(0));
+        // 左括号后什么都没写：是 0 个实参，零参重载正好匹配
+        let zero = help(&src, src.rfind("f()").unwrap() + 2);
+        let result = result_of(&zero);
+        assert_eq!(active_signature(result), Some(0), "{result:?}");
+        assert_eq!(signature_labels(result)[0], "fn f() -> Integer");
+        assert_eq!(active_parameter(result), None);
+    }
+
+    /// 默认值：必填数由 check::signature_of 数 DefaultValue 得出（lsp 不自己数）。
+    #[test]
+    fn default_values_only_relax_the_required_count() {
+        let src = lines(&[
+            "fn f(a: Integer, b: Integer = 0) -> Integer => a + b",
+            "fn main() {",
+            "    let v = f(1)",
+            "}",
+        ]);
+        let response = help(&src, src.find("f(1)").unwrap() + 2);
+        let result = result_of(&response);
+        assert_eq!(
+            signature_labels(result),
+            vec!["fn f(a: Integer, b: Integer) -> Integer".to_string()],
+            "{result:?}"
+        );
+        assert_eq!(active_parameter(result), Some(0));
+    }
+
+    /// 嵌套调用落到内层；光标在外层第二个实参时给外层。
+    #[test]
+    fn nested_calls_pick_the_innermost_one() {
+        let src = lines(&[
+            "fn inner(a: Integer) -> Integer => a",
+            "fn outer(a: Integer, b: Integer) -> Integer => a + b",
+            "fn main() {",
+            "    let v = outer(inner(1), 2)",
+            "}",
+        ]);
+        let on_inner = help(&src, src.rfind("(1)").unwrap() + 1);
+        assert_eq!(
+            signature_labels(result_of(&on_inner)),
+            vec!["fn inner(a: Integer) -> Integer".to_string()],
+            "{:?}",
+            result_of(&on_inner)
+        );
+        let on_outer = help(&src, src.rfind(", 2").unwrap() + 2);
+        assert_eq!(
+            signature_labels(result_of(&on_outer)),
+            vec!["fn outer(a: Integer, b: Integer) -> Integer".to_string()],
+            "{:?}",
+            result_of(&on_outer)
+        );
+        assert_eq!(active_parameter(result_of(&on_outer)), Some(1));
+    }
+
+    /// initialize 必须声明 signatureHelpProvider，且触发字符含 ( 与 ,。
+    #[test]
+    fn initialize_advertises_signature_help() {
+        let mut state = ServerState::default();
+        let params = json::parse("{}").unwrap();
+        let out = handle("initialize", &params, &mut state, Some(&Json::Num(1.0)));
+        let response = json::parse(&out[0]).expect("initialize 响应要是合法 JSON");
+        let provider = response
+            .get("result")
+            .and_then(|result| result.get("capabilities"))
+            .and_then(|capabilities| capabilities.get("signatureHelpProvider"))
+            .expect("没声明 signatureHelpProvider");
+        let triggers: Vec<&str> = provider
+            .get("triggerCharacters")
+            .map(|value| value.as_arr())
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|value| value.as_str())
+            .collect();
+        assert!(triggers.contains(&"("), "{triggers:?}");
+        assert!(triggers.contains(&","), "{triggers:?}");
     }
 }
