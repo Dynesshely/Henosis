@@ -3,7 +3,7 @@
 //! 当前覆盖：字面量、读槽、二元/一元运算、`print` 调用、声明、赋值、表达式语句、
 //! 以及合成入口 `$script`。遇到其它构造返回 `Err` 并附节点名——那是 P2 的进度清单。
 //!
-//! 刻意与旧直译路径（`cbackend::compile`）**产物同形**：同一份 RUNTIME 前缀、
+//! 刻意与旧直译路径（`cbackend.rs` 的 `compile`）**产物同形**：同一份 RUNTIME 前缀、
 //! 同样的四空格缩进、同样的 `int main(void)` 外形，这样 `scripts/c-diff.ps1` 才有意义。
 //!
 //! ## 捕获闭包（0035 §3.5，与 `ir_to_llvm` 同一个形状）
@@ -83,7 +83,7 @@ struct Generator {
     /// `slot_types` 是**声明**的 C 类型，一旦落定就不该再变（C 变量不能中途换类型）。
     /// 但语言层的变量是动态的：`var c = false` 之后 `c = 5`，槽里的东西已经是整数；
     /// `var n = 0` 之后 `n = 1 < 2`，又变成布尔。旧路径（`cbackend`）靠按名字重登记
-    /// `bools` / `ints` 做到这一点（见 `cbackend::emit_assign`），打印查的是**当前**登记。
+    /// `bools` / `ints` 做到这一点（见 `cbackend.rs` 的 `emit_assign`），打印查的是**当前**登记。
     /// 这里按槽记同一份信息：打印分派先查这张表，查不到才退回 `slot_types`。
     ///
     /// 不做这张表的表现（0034 §6.1 第五例的残余）：`print(n)` 印 1、`print(flip)` 印 1，
@@ -1165,13 +1165,13 @@ impl Generator {
 
     /// 返回类型的零值（旧路径的 default_return 同口径）。
     ///
-    /// **必须与 `cbackend::default_return` 同一张表**：聚合类型的零值不是 `0`，
+    /// **必须与 `cbackend.rs` 的 `default_return` 同一张表**：聚合类型的零值不是 `0`，
     /// 写成 `0` 时 C 侧直接报「invalid initializer」。这张表缺 `hi_map` 的那次，
     /// 兜底 return 就和旧路径的产物差一行（34-map-return 就是这么暴露的）。
     fn default_return(&self, ctype: &str) -> String {
         // 记录 / 类的零值是复合字面量，不是 `0`：写成 `0` 时 C 侧直接报
         // 「returning 'int' from a function with incompatible result type 'Pair'」。
-        // 与 `cbackend::default_return` 同一支（那边同样先查 records / classes）。
+        // 与 `cbackend.rs` 的 `default_return` 同一支（那边同样先查 records / classes）。
         if self.record_layouts.iter().any(|(name, _)| name == ctype) {
             return format!("({ctype}){{0}}");
         }
@@ -3571,7 +3571,7 @@ impl Generator {
                 }
                 if *op == BinOp::Coalesce {
                     return match self.option_ctype(left).as_deref() {
-                        // 与 `cbackend::expr_ctype` 的 `??` 分支同一张表。
+                        // 与 `cbackend.rs` 的 `expr_ctype` 的 `??` 分支同一张表。
                         Some("hi_opt_int") => Some(
                             if matches!(self.value_ctype_opt(right), Some(ty) if ty == "hi_float")
                             {
@@ -3996,7 +3996,7 @@ impl Generator {
             Ty::NoneTy => "void".to_string(),
             // Result 落成运行时已有的 hi_result 聚合类型（cbackend_runtime.c 里定义）。
             Ty::Result(..) => "hi_result".to_string(),
-            // List / Map / 具名类型：与 `cbackend::ctype_of_type_node` 同一套映射，
+            // List / Map / 具名类型：与 `cbackend.rs` 的 `ctype_of_type_node` 同一套映射，
             // 只是拿不到元素类型（IR 的 Ty 只到 List 这一层），统一落成整数列表。
             // `List<Text>` 在 C 里是稀疏列表 hi_slist（指针数组），其余是 hi_ilist。
             // 这条以前一律落 hi_ilist，于是 `let parts = ["ge", "t"]` 声明成 hi_ilist、
@@ -4014,7 +4014,7 @@ impl Generator {
             // 这里只能按「有没有对应布局」判，布局表由调用方填入；
             // `Named` 走到这里说明布局表里没有它，按 union 别名处理。
             Ty::Named(_) => "hi_int".to_string(),
-            // `T?` 在 C 侧**按内层类型表示**——与 `cbackend::ctype_of_type_node` 的口径
+            // `T?` 在 C 侧**按内层类型表示**——与 `cbackend.rs` 的 `ctype_of_type_node` 的口径
             // 一致（那里的注释写明「null 本身两边都还不支持」）。
             //
             // 不能落成 `hi_opt_*`：那是 `Integer.tryParse` / `Process.get` 这类内建
@@ -4102,15 +4102,15 @@ impl Generator {
 
     fn finish(self) -> Result<String, String> {
         let mut out = String::new();
-        out.push_str(crate::cbackend::runtime_prelude());
+        out.push_str(crate::runtime::runtime_prelude());
         out.push('\n');
         // 时间库与原生运行时按需内嵌（旧路径同口径：不用就不带，控制产物大小）。
         if self.used_time {
-            out.push_str(crate::cbackend::time_prelude());
+            out.push_str(crate::runtime::time_prelude());
             out.push('\n');
         }
         if self.used_native {
-            out.push_str(crate::cbackend::native_runtime());
+            out.push_str(crate::runtime::native_runtime());
             out.push('\n');
         }
         // union 枚举：变体是按出现顺序编号的（与旧路径的 enum 定义同形）。
