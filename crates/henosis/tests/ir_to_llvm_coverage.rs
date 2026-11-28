@@ -799,3 +799,117 @@ for i, x in xs with 3 parts {
         failures.join("\n\n")
     );
 }
+
+// ---- native_parity 四条缺口的回归守卫（2026-11-28）----
+
+/// 这四条的共同特征：**产物合法、报错很晚**，单看 examples/runnable 全绿。
+///
+/// 修点都在 `ir_to_llvm`：
+///
+/// 1. `branch_flag` 只认 `i32` / `i1`，而 `%hi_ilist` 的元素恒为 `i64`，
+///    于是 `not is-composite[i]` 这类「布尔装在整数数组里」的条件直接报
+///    「条件类型不支持：i64」；
+/// 2. 标量 `switch` 的 `_` 走 `pattern_constant`（只认常量模式），报
+///    「尚未支持该 switch 模式：Wildcard」——而 `emit_result_switch` 早就支持了；
+/// 3. `DateTime.fromUnix` 与 `DateTime.part(.field)` 两个内建没接线；
+/// 4. `Stmt::Block`（`var j = 0 then while …` 展开出的独立块）不在 `emit_stmt` 里。
+///
+/// 判据与其它几条一致：解释器是语义基准，LLVM 路径的产物必须逐字节相同。
+/// C 侧（`ir_to_c`）当前另有缺口，所以这里只对解释器，不比较 C 产物。
+#[test]
+fn native_parity_gaps_stay_closed() {
+    if clang().is_none() {
+        return;
+    }
+    let directory = scratch_dir("henosis-native-parity-gaps");
+    std::fs::create_dir_all(&directory).expect("建不了临时目录");
+    // 1：布尔元素从整数数组里读出来是 i64，`not` 与 `if` 都得接受它。
+    let integer_array_condition = r#"var flags = [ ... 3 ] filled with false
+flags[1] = true
+print(not flags[0])
+print(not flags[1])
+if not flags[1] {
+    print("not-set")
+}
+for i in 0...2 {
+    if not flags[i] {
+        print(i)
+    }
+}
+"#;
+    // 2：标量 switch 的 `_`（通配无条件命中，与 emit_result_switch 同一判据）。
+    let wildcard_switch = r#"type Kind = A | B
+
+fn pick(k: Kind) -> Integer {
+    switch k {
+        A => 10
+        _ => 20
+    }
+}
+
+fn wide(k: Kind) -> Integer {
+    switch k {
+        _ => 99
+    }
+}
+
+print(pick(A))
+print(pick(B))
+print(wide(B))
+"#;
+    // 3：`then` 展开出的独立语句块（Decl + While 包在 Stmt::Block 里）。
+    // `j` 的作用域就是这个块（`then` 是块级作用域），循环外读它不合法。
+    let then_block = r#"fn drain(n: Integer) -> Integer {
+    var total = 0
+    var j = 0 then while j < n {
+        total += j
+        j += 1
+    }
+    total
+}
+
+main() {
+    print(drain(4))
+}
+"#;
+    // 4：时间内建（要链 henosis-rt，走 run_ir_source 的原生库那一档）。
+    let time_builtins = r#"let t0 = DateTime.fromUnix(0)
+let t1 = DateTime.fromUnix(86400)
+print(t0.toIso())
+print(t1.toIso())
+print(t0.part(.year))
+print(t1.part(.day))
+"#;
+    let cases: &[(&str, &str)] = &[
+        ("gap-i64-condition", integer_array_condition),
+        ("gap-wildcard-switch", wildcard_switch),
+        ("gap-then-block", then_block),
+        ("gap-time-builtins", time_builtins),
+    ];
+    let mut failures = Vec::new();
+    for (label, src) in cases {
+        let reference = match henosis::eval::run(src) {
+            Ok(text) => text,
+            Err(error) => {
+                failures.push(format!("{label}: 解释器跑不动（{}）", error.message));
+                continue;
+            }
+        };
+        match run_ir_source(src, label, &directory) {
+            Ok(produced) => {
+                if produced != reference {
+                    failures.push(format!(
+                        "{label}: LLVM 路径与解释器不一致\n  IR 路径: {produced:?}\n  解释器: {reference:?}"
+                    ));
+                }
+            }
+            Err(error) => failures.push(error),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "native_parity 四条缺口的回归守卫失败:\n{}",
+        failures.join("\n\n")
+    );
+}
+
