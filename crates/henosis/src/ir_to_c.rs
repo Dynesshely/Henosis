@@ -1041,7 +1041,12 @@ impl Generator {
                 let (part_slot_id, part_name) = part_slot;
                 self.names.insert(part_slot_id.0, part_name.clone());
                 self.slot_types.insert(part_slot_id.0, "hi_int".to_string());
-                self.line(format!("hi_int {part_name} = {part_index};"));
+                // 单绑定形式（`for x in xs with N parts`）没有段号名字：`lower` 给的
+                // 名字是空串，直接拼就是 `hi_int  = hi_t8;`（clang 报
+                // `expected identifier or '('`）。没有名字就不发这一行。
+                if !part_name.is_empty() {
+                    self.line(format!("hi_int {part_name} = {part_index};"));
+                }
                 let (item_slot_id, item_name) = item_slot;
                 self.names.insert(item_slot_id.0, item_name.clone());
                 self.slot_types.insert(item_slot_id.0, "hi_int".to_string());
@@ -1169,6 +1174,19 @@ impl Generator {
                     self.indent -= 1;
                 }
                 self.line("}");
+                Ok(())
+            }
+            // `break` / `continue`：C 的循环就是真循环，直接落成同名语句。
+            //
+            // 以前这两个在 MIR 里根本不存在（`lower` 把关键字降成了空语句）：
+            // `for i in 0...10 { if i == 3 { break } … }` 在新 C 路径上输出 55 而不是 3，
+            // C 也完全合法——静默错值是最坏的一类缺陷，必须让 MIR 承载真实语义。
+            Stmt::Break { .. } => {
+                self.line("break;".to_string());
+                Ok(())
+            }
+            Stmt::Continue { .. } => {
+                self.line("continue;".to_string());
                 Ok(())
             }
             other => Err(format!("ir_to_c 尚未支持语句：{other:?}")),

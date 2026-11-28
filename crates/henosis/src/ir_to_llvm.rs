@@ -180,6 +180,14 @@ struct Generator<'a> {
     /// 循环内部临时量（计数槽 / 上界槽）的序号。
     loop_seq: u32,
 
+    /// 最近一层循环的跳转目标（栈顶 = 最内层）：(break 目标, continue 目标)。
+    ///
+    /// `break` 为 `None` 表示「这一层不允许 break」——分区循环就是这种
+    /// （0031 D7.2：分区体内不能 break，要提前结束用 continue）。
+    /// 单独用一个栈而不是把标签穿在参数里：`break` / `continue` 出现在**任意深度**
+    /// 的语句里（`if` 里、嵌套块里），只有栈能回答「最近一层的目标是谁」。
+    loops: Vec<(Option<String>, Option<String>)>,
+
     /// 具名类型（记录 / 类）→ LLVM 结构体类型名。
     ///
     /// 记录用名字本身（Point → %Point），类用 hi_cls_ 前缀（Circle → %hi_cls_Circle）——
@@ -287,6 +295,7 @@ impl<'a> Generator<'a> {
             slot_llvm_types: std::collections::HashMap::new(),
             global_names: std::collections::HashMap::new(),
             loop_seq: 0,
+            loops: Vec::new(),
             named_types: std::collections::HashMap::new(),
             methods: Vec::new(),
             variants: Vec::new(),
@@ -1454,11 +1463,25 @@ impl<'a> Generator<'a> {
                 self.line(format!("store {ty} {code}, {ty}* {pointer}"));
                 Ok(())
             }
-            // 非槽目标的复合赋值：本批用例里没有，先明确报错而不是猜。
-            Stmt::Assign { target, op: Some(op), .. } if !matches!(target, Place::Slot(_)) => {
-                Err(format!(
-                    "ir_to_llvm 尚未支持非槽目标的复合赋值（{op:?}）：{target:?}"
-                ))
+            // 非槽目标的复合赋值（`xs[i] += v` / `p.x -= v`）：取地址 → 读 → 算 → 写回。
+            //
+            // 与「槽目标」那条走**同一套**运算（`emit_binary_codes`）：只是地址来自
+            // `emit_place_address`（与下标写同一条路），读写因此不会分叉。
+            // 分区官方示例（`sum[i] += x`）就靠这一条，以前是明确报错。
+            Stmt::Assign {
+                target,
+                op: Some(op),
+                value,
+                ..
+            } if !matches!(target, Place::Slot(_)) => {
+                let (pointer, ty) = self.emit_place_address(target)?;
+                let current = self.load_slot(&ty, &pointer);
+                let (value_code, value_ty) = self.emit_value(value)?;
+                let (result, result_ty) =
+                    self.emit_binary_codes(*op, current, &ty, value_code, &value_ty)?;
+                let result = self.promote(result, &result_ty, &ty)?;
+                self.line(format!("store {ty} {result}, {ty}* {pointer}"));
+                Ok(())
             }
             // 复合赋值（`+=` / `-=` …）：MIR 把 `op` 留在了语句上，没有展开。
             //
@@ -1513,7 +1536,13 @@ impl<'a> Generator<'a> {
                     "br i1 {flag}, label %{body_label}, label %{end_label}"
                 ));
                 self.line(format!("{body_label}:"));
+                // `continue` 在 while 里回到**条件**（不是回边末尾）：条件每轮都要重算。
+                self.loops.push((
+                    Some(end_label.clone()),
+                    Some(condition_label.clone()),
+                ));
                 self.emit_block(body)?;
+                self.loops.pop();
                 self.line(format!("br label %{condition_label}"));
                 self.line(format!("{end_label}:"));
                 Ok(())
@@ -1561,9 +1590,43 @@ impl<'a> Generator<'a> {
                 body,
                 ..
             } => self.emit_for(index_slot, item_slot, iterable, body),
+            Stmt::Partition {
+                part_slot,
+                item_slot,
+                iterable,
+                parts,
+                body,
+                origin,
+            } => self.emit_partition(part_slot, item_slot, iterable, parts, body, origin),
             Stmt::Switch {
                 scrutinee, arms, ..
             } => self.emit_switch(scrutinee, arms),
+            // `break` / `continue`：跳转到**最近一层**循环的目标（栈顶）。
+            //
+            // 这两个以前在 MIR 里根本不存在（`lower` 把关键字降成了空语句），
+            // 也就是说新路径下它们**静默失效**：`for i in 0...10 { if i == 3 { break } … }`
+            // 输出 55 而不是 3，IR 完全合法。0031 D7.2 的语义要求它们是真实跳转。
+            Stmt::Break { .. } => match self.loops.last() {
+                Some((Some(label), _)) => {
+                    let label = label.clone();
+                    self.line(format!("br label %{label}"));
+                    Ok(())
+                }
+                // 分区循环的 break 目标故意留空：见 `emit_partition` 里的注释。
+                Some((None, _)) => Err(
+                    "ir_to_llvm 的分区循环体内不能使用 break（见 0031 D7.2）；                     改用 continue 或提前 if"
+                        .to_string(),
+                ),
+                None => Err("ir_to_llvm 的 break 不在任何循环里".to_string()),
+            },
+            Stmt::Continue { .. } => match self.loops.last() {
+                Some((_, Some(label))) => {
+                    let label = label.clone();
+                    self.line(format!("br label %{label}"));
+                    Ok(())
+                }
+                _ => Err("ir_to_llvm 的 continue 不在任何循环里".to_string()),
+            },
             other => Err(format!("ir_to_llvm 尚未支持语句：{other:?}")),
         }
     }
@@ -1744,6 +1807,8 @@ impl<'a> Generator<'a> {
         self.block_seq += 1;
         let body_label = format!("forbody{}", self.block_seq);
         self.block_seq += 1;
+        let step_label = format!("forstep{}", self.block_seq);
+        self.block_seq += 1;
         let end_label = format!("forend{}", self.block_seq);
 
         self.line(format!("br label %{condition_label}"));
@@ -1785,7 +1850,16 @@ impl<'a> Generator<'a> {
                 "store {element_ty} {element}, {element_ty}* {pointer}"
             ));
         }
+        // `continue` 跳到**步进**那一行（不是条件）：跳过步进就是死循环。
+        self.loops
+            .push((Some(end_label.clone()), Some(step_label.clone())));
         self.emit_block(body)?;
+        self.loops.pop();
+        // **必须发一句 fallthrough 的 `br`**：LLVM 的文本 IR 里，基本块必须以终结
+        // 指令收尾才能开始下一个标签（否则 clang 报 `expected instruction opcode`）。
+        // 循环体末尾本来就是「落进步进」这条边，所以这只是把隐式落空写成显式跳转。
+        self.line(format!("br label %{step_label}"));
+        self.line(format!("{step_label}:"));
         let step = self.temp();
         self.line(format!("{step} = load {element_ty}, {element_ty}* {counter}"));
         let next = self.temp();
@@ -1849,6 +1923,8 @@ impl<'a> Generator<'a> {
         self.block_seq += 1;
         let body_label = format!("forbody{}", self.block_seq);
         self.block_seq += 1;
+        let step_label = format!("forstep{}", self.block_seq);
+        self.block_seq += 1;
         let end_label = format!("forend{}", self.block_seq);
 
         self.line(format!("br label %{condition_label}"));
@@ -1878,7 +1954,12 @@ impl<'a> Generator<'a> {
         self.line(format!(
             "store {element_ty} {element}, {element_ty}* {item_pointer}"
         ));
+        self.loops
+            .push((Some(end_label.clone()), Some(step_label.clone())));
         self.emit_block(body)?;
+        self.loops.pop();
+        self.line(format!("br label %{step_label}"));
+        self.line(format!("{step_label}:"));
         let step = self.temp();
         self.line(format!("{step} = load i64, i64* {counter}"));
         let next = self.temp();
@@ -1933,6 +2014,8 @@ impl<'a> Generator<'a> {
         self.block_seq += 1;
         let body_label = format!("forbody{}", self.block_seq);
         self.block_seq += 1;
+        let step_label = format!("forstep{}", self.block_seq);
+        self.block_seq += 1;
         let end_label = format!("forend{}", self.block_seq);
 
         self.line(format!("br label %{condition_label}"));
@@ -1976,7 +2059,12 @@ impl<'a> Generator<'a> {
             &[("i64", &real_len), ("i64*", &copied)],
         );
         self.line(format!("store %hi_ilist {block}, %hi_ilist* {block_slot}"));
+        self.loops
+            .push((Some(end_label.clone()), Some(step_label.clone())));
         self.emit_block(body)?;
+        self.loops.pop();
+        self.line(format!("br label %{step_label}"));
+        self.line(format!("{step_label}:"));
         let step = self.temp();
         self.line(format!("{step} = load i64, i64* {counter}"));
         let next = self.temp();
@@ -1985,6 +2073,248 @@ impl<'a> Generator<'a> {
         self.line(format!("br label %{condition_label}"));
         self.line(format!("{end_label}:"));
         Ok(())
+    }
+
+    /// `for i, x in E with N parts`（0031 D7.1）：两重循环 + 段号绑定。
+    ///
+    /// 语义以**解释器**（`eval::run_partition` + `partition_bounds`）为准：
+    ///
+    /// 1. 迭代表达式先求值（0028 的「文本顺序 = 执行顺序」），长度与元素指针在这里快照；
+    /// 2. `N` 后求值；`N < 1` 是运行期错误——字面量常量已由 `check::partition_errors`
+    ///    在下降前拦下，这里兜动态算出 0 / 负数的情形，**绝不静默退化成整循环**；
+    /// 3. 段长 `len / N + (p < len % N ? 1 : 0)`——余数归靠前的段；
+    /// 4. 外层按段号升序、内层按原顺序；`i` 是**段号**不是元素下标；空段一次都不执行。
+    ///
+    /// 段起点用 `p * 段长基数 + min(p, 余数)` 直接算，而不是维护一个游标槽：
+    /// 这与解释器 `partition_bounds` 的累加起点**逐值相同**，而且少一个跨块的活变量
+    /// ——游标一旦和「段长」分两处更新，两者错开就是那种「IR 合法、结果不对」的错。
+    ///
+    /// 与 `ir_to_c` 的 `Stmt::Partition` 有一处**刻意不同**：这里支持区间迭代源
+    /// （`for i, x in 0..7 with 3 parts`）。C 侧把区间当列表值求值（生成
+    /// `hi_ilist hi_t = (0 < 7)`），那是本任务之前就存在的问题；
+    /// 这里按解释器的 `range_bounds` 取端点：`..` 半开、`...` 闭区间（终值 +1），
+    /// 反向 / 空区间按 0 长度处理。
+    fn emit_partition(
+        &mut self,
+        part_slot: &(crate::ir::SymbolId, String),
+        item_slot: &(crate::ir::SymbolId, String),
+        iterable: &Value,
+        parts: &Value,
+        body: &Block,
+        origin: &crate::ir::Origin,
+    ) -> Result<(), String> {
+        // 迭代源：区间只记下界（元素 = 下界 + 偏移）；列表快照 (元素指针, 元素类型)。
+        let (length, list, low) = match iterable {
+            Value::Binary {
+                op,
+                left,
+                right,
+                ..
+            } if matches!(op, crate::ir::BinOp::Range | crate::ir::BinOp::RangeExclusive) => {
+                let (low_code, low_ty) = self.emit_value(left)?;
+                let (high_code, high_ty) = self.emit_value(right)?;
+                let low_code = self.promote(low_code, &low_ty, "i64")?;
+                let high_code = self.promote(high_code, &high_ty, "i64")?;
+                // `a...b` 的终值是 b + 1，与解释器 range_bounds 的同一个取法。
+                let end = if matches!(op, crate::ir::BinOp::Range) {
+                    let stepped = self.temp();
+                    self.line(format!("{stepped} = add i64 {high_code}, 1"));
+                    stepped
+                } else {
+                    high_code
+                };
+                let raw = self.temp();
+                self.line(format!("{raw} = sub i64 {end}, {low_code}"));
+                // 反向区间：解释器只在 `end > lo` 时取差，否则长度 0。
+                let positive = self.temp();
+                self.line(format!("{positive} = icmp sgt i64 {raw}, 0"));
+                let length = self.temp();
+                self.line(format!("{length} = select i1 {positive}, i64 {raw}, i64 0"));
+                (length, None, Some(low_code))
+            }
+            other => {
+                let (code, ty) = self.emit_value(other)?;
+                let (length, items, element_ty) = self.list_parts(&ty, &code)?;
+                (length, Some((items, element_ty)), None)
+            }
+        };
+        let (count_code, count_ty) = self.emit_value(parts)?;
+        let count = self.promote(count_code, &count_ty, "i64")?;
+        // N ≥ 1 的运行期兜底。文案与解释器 / 两个原生后端逐字节一致。
+        let line = self.source_line(origin);
+        self.block_seq += 1;
+        let fail_label = format!("partfail{}", self.block_seq);
+        let ok_label = format!("partok{}", self.block_seq);
+        let bad = self.temp();
+        self.line(format!("{bad} = icmp slt i64 {count}, 1"));
+        self.line(format!("br i1 {bad}, label %{fail_label}, label %{ok_label}"));
+        self.line(format!("{fail_label}:"));
+        let (message, _) = self.emit_text_value("分区数必须 ≥ 1（见 0031）");
+        self.declare("declare void @hi_runtime_error(i64, i8*)");
+        self.line(format!(
+            "call void @hi_runtime_error(i64 {line}, i8* {message})"
+        ));
+        self.line("unreachable".to_string());
+        self.line(format!("{ok_label}:"));
+        let base = self.temp();
+        self.line(format!("{base} = sdiv i64 {length}, {count}"));
+        let extra = self.temp();
+        self.line(format!("{extra} = srem i64 {length}, {count}"));
+
+        self.loop_seq += 1;
+        let part_pointer = format!("%partc{}", self.loop_seq);
+        self.line(format!("{part_pointer} = alloca i64"));
+        self.line(format!("store i64 0, i64* {part_pointer}"));
+        let offset_pointer = format!("%parto{}", self.loop_seq);
+        self.line(format!("{offset_pointer} = alloca i64"));
+        self.line(format!("store i64 0, i64* {offset_pointer}"));
+        // 段号绑定：单绑定形式（`for x in … with N parts`）没有名字，
+        // `lower` 给的槽是 `SymbolId(u32::MAX)` 占位——不分配、也不写。
+        let part_binding = if part_slot.0.0 == u32::MAX || part_slot.1.is_empty() {
+            None
+        } else {
+            self.slot_llvm_types.insert(part_slot.0.0, "i64".to_string());
+            self.declared.insert(part_slot.0.0);
+            let pointer = self.slot_name(part_slot.0);
+            self.line(format!("{pointer} = alloca i64"));
+            Some(pointer)
+        };
+        let element_ty = match &list {
+            Some((_, element_ty)) => element_ty.clone(),
+            None => "i64".to_string(),
+        };
+        self.slot_llvm_types
+            .insert(item_slot.0.0, element_ty.clone());
+        self.declared.insert(item_slot.0.0);
+        let item_pointer = self.slot_name(item_slot.0);
+        self.line(format!("{item_pointer} = alloca {element_ty}"));
+
+        self.block_seq += 1;
+        let parts_head = format!("partshead{}", self.block_seq);
+        self.block_seq += 1;
+        let parts_body = format!("partsbody{}", self.block_seq);
+        self.block_seq += 1;
+        let elems_head = format!("elemshead{}", self.block_seq);
+        self.block_seq += 1;
+        let elems_body = format!("elemsbody{}", self.block_seq);
+        self.block_seq += 1;
+        let elems_next = format!("elemsnext{}", self.block_seq);
+        self.block_seq += 1;
+        let elems_done = format!("elemsdone{}", self.block_seq);
+        self.block_seq += 1;
+        let parts_done = format!("partsdone{}", self.block_seq);
+
+        self.line(format!("br label %{parts_head}"));
+        self.line(format!("{parts_head}:"));
+        let part = self.temp();
+        self.line(format!("{part} = load i64, i64* {part_pointer}"));
+        let more = self.temp();
+        self.line(format!("{more} = icmp slt i64 {part}, {count}"));
+        self.line(format!(
+            "br i1 {more}, label %{parts_body}, label %{parts_done}"
+        ));
+
+        self.line(format!("{parts_body}:"));
+        let under = self.temp();
+        self.line(format!("{under} = icmp slt i64 {part}, {extra}"));
+        let bump = self.temp();
+        self.line(format!("{bump} = select i1 {under}, i64 1, i64 0"));
+        let size = self.temp();
+        self.line(format!("{size} = add i64 {base}, {bump}"));
+        let scaled = self.temp();
+        self.line(format!("{scaled} = mul i64 {part}, {base}"));
+        // 段起点 = p * base + min(p, rem)。注意 **min 不是** 上面那个 1/0：
+        // `bump` 说的是「这一段多不多一个元素」，`min(p, rem)` 说的才是
+        // 「前 p 段一共多摊了几个」——拿 1/0 当 min 会整体右移一位
+        //（实测：7 个元素切 3 段打印 20/30/40… 而不是 10/20/30…）。
+        let earned = self.temp();
+        self.line(format!(
+            "{earned} = select i1 {under}, i64 {part}, i64 {extra}"
+        ));
+        let start = self.temp();
+        self.line(format!("{start} = add i64 {scaled}, {earned}"));
+        self.line(format!("store i64 {start}, i64* {offset_pointer}"));
+        if let Some(pointer) = &part_binding {
+            self.line(format!("store i64 {part}, i64* {pointer}"));
+        }
+        let stop = self.temp();
+        self.line(format!("{stop} = add i64 {start}, {size}"));
+        self.line(format!("br label %{elems_head}"));
+
+        self.line(format!("{elems_head}:"));
+        let offset = self.temp();
+        self.line(format!("{offset} = load i64, i64* {offset_pointer}"));
+        let inside = self.temp();
+        self.line(format!("{inside} = icmp slt i64 {offset}, {stop}"));
+        self.line(format!(
+            "br i1 {inside}, label %{elems_body}, label %{elems_done}"
+        ));
+
+        self.line(format!("{elems_body}:"));
+        let element = match (&list, &low) {
+            (Some((items, element_ty)), _) => {
+                let pointer = self.temp();
+                self.line(format!(
+                    "{pointer} = getelementptr {element_ty}, {element_ty}* {items}, i64 {offset}"
+                ));
+                let element = self.temp();
+                self.line(format!(
+                    "{element} = load {element_ty}, {element_ty}* {pointer}"
+                ));
+                element
+            }
+            (None, Some(low)) => {
+                let element = self.temp();
+                self.line(format!("{element} = add i64 {low}, {offset}"));
+                element
+            }
+            (None, None) => unreachable!("分区迭代源必然是区间或列表"),
+        };
+        self.line(format!(
+            "store {element_ty} {element}, {element_ty}* {item_pointer}"
+        ));
+        // 循环体：与 for 同一条路。**break 目标是 `None`**——0031 D7.2 规定分区体内
+        // 不能 break，而 `henosis build` 的 MIR 路线**不跑** `check::partition_errors`
+        // （它只被两个旧直译后端调用），所以这里必须自己拒绝，不能落成「只跳出内层、
+        // 接着跑下一段」那种静默错值。continue 合法，目标是元素步进那一支。
+        self.loops
+            .push((None, Some(elems_next.clone())));
+        self.emit_block(body)?;
+        self.loops.pop();
+        self.line(format!("br label %{elems_next}"));
+
+        self.line(format!("{elems_next}:"));
+        let position = self.temp();
+        self.line(format!("{position} = load i64, i64* {offset_pointer}"));
+        let advanced = self.temp();
+        self.line(format!("{advanced} = add i64 {position}, 1"));
+        self.line(format!("store i64 {advanced}, i64* {offset_pointer}"));
+        self.line(format!("br label %{elems_head}"));
+
+        self.line(format!("{elems_done}:"));
+        let seen = self.temp();
+        self.line(format!("{seen} = load i64, i64* {part_pointer}"));
+        let next_part = self.temp();
+        self.line(format!("{next_part} = add i64 {seen}, 1"));
+        self.line(format!("store i64 {next_part}, i64* {part_pointer}"));
+        self.line(format!("br label %{parts_head}"));
+
+        self.line(format!("{parts_done}:"));
+        Ok(())
+    }
+
+    /// `Origin` 的字节偏移 → 1 起的源码行号（运行时错误信息要真实行号）。
+    ///
+    /// `Mir::source_lines` 是换行符的字节偏移（升序），所以行号就是
+    /// 「比它小的换行数 + 1」——与 `ir_to_c::line_of_byte` 同一口径。
+    fn source_line(&self, origin: &crate::ir::Origin) -> usize {
+        let offset = origin.span.start;
+        1 + self
+            .mir
+            .source_lines
+            .iter()
+            .filter(|newline| **newline < offset)
+            .count()
     }
 
     /// 生成一个右值，返回 (LLVM 代码, 它的类型)。

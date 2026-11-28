@@ -497,3 +497,301 @@ print(f2())\n";
     );
 }
 
+
+// ---- 分区循环（0031 D7.1）与循环控制（0031 D7.2）的回归守卫 ----
+
+/// 把一段源码走完「下降 → ir_to_c → clang → 运行」，返回 stdout。
+///
+/// 与 `run_ir_source`（LLVM 侧）配对：分区与 break/continue 都是**两条新路径
+/// 共享**的语义，任何一条算错都是「产物合法、结果不对」，必须真的跑起来比对。
+fn run_ir_c_source(src: &str, label: &str, directory: &Path) -> Result<String, String> {
+    let clang = clang().expect("clang 已确认可用");
+    let mir = henosis::lower::lower_source(src)
+        .map_err(|error| format!("{label}: 下降到 MIR 失败 {error}"))?;
+    let code = henosis::ir_to_c::compile(&mir)
+        .map_err(|error| format!("{label}: C 侧生成失败 {error}"))?;
+    let path = directory.join(format!("{label}-irc.c"));
+    let exe = directory.join(format!("{label}-irc{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&path, &code).map_err(|error| format!("写不了 .c：{error}"))?;
+    // `ir_to_c` 的产物自带 RUNTIME 前缀（见 `ir_to_c::finish`），所以只编这一个文件；
+    // 用到原生模块（时间 / 正则 / JSON）时才补内嵌静态库，与 `henosis build` 同口径。
+    let native = native_lib(&code, label)?;
+    let extra = native
+        .as_ref()
+        .map(|lib| lib.args.clone())
+        .unwrap_or_default();
+    clang_link(&clang, None, &exe, &[path], &extra)
+        .map_err(|stderr| format!("{label}: C 侧 clang 链接失败\n{stderr}"))?;
+    let output = Command::new(&exe)
+        .output()
+        .map_err(|error| format!("跑不了产物：{error}"))?;
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// 一条用例在三处（解释器 / 新 LLVM 路径 / 新 C 路径）必须给出**同一份**字节。
+///
+/// 期望值同时硬编码一份：硬编码那份防「解释器漂了」，现跑那份防「三处一起漂」。
+fn check_three_way(
+    label: &str,
+    src: &str,
+    expected: &str,
+    directory: &Path,
+    failures: &mut Vec<String>,
+) {
+    let reference = match henosis::eval::run(src) {
+        Ok(text) => text,
+        Err(error) => {
+            failures.push(format!("{label}: 解释器跑不动（{}）", error.message));
+            return;
+        }
+    };
+    if reference != expected {
+        failures.push(format!(
+            "{label}: 解释器输出与期望不符（期望 {expected:?}，实际 {reference:?}）"
+        ));
+    }
+    match run_ir_source(src, label, directory) {
+        Ok(produced) => {
+            if produced != expected || produced != reference {
+                failures.push(format!(
+                    "{label}: 新 LLVM 路径与解释器不一致\n  IR 路径: {produced:?}\n  解释器: {reference:?}"
+                ));
+            }
+        }
+        Err(error) => failures.push(error),
+    }
+    match run_ir_c_source(src, label, directory) {
+        Ok(produced) => {
+            if produced != expected || produced != reference {
+                failures.push(format!(
+                    "{label}: 新 C 路径与解释器不一致\n  C 路径: {produced:?}\n  解释器: {reference:?}"
+                ));
+            }
+        }
+        Err(error) => failures.push(error),
+    }
+}
+
+/// **`break` / `continue` 必须是真的跳转。**
+///
+/// 缺陷原貌（2026-11-28 实测）：`parse` 把关键字落成「text = 关键字、无子节点」的
+/// `ExprStmt`，`lower` 的兜底把它降成 `Stmt::Expr(Literal(Null))`——关键字变成空语句。
+/// 于是 `for i in 0...10 { if i == 3 { break } … }` 在新路径上输出 **55** 而不是 **3**，
+/// `continue` 同病（输出 **21** 而不是 **9**）。产物完全合法、编译器一声不响，
+/// 只有真的跑起来比对才能发现——所以这条测试必须走「下降 → 生成 → 链接 → 运行」。
+///
+/// `examples/runnable` 33 个用例里**一条都没有**用过 break/continue（grep 为 0），
+/// 这正是这个缺陷能活到现在的原因。
+#[test]
+fn break_and_continue_lower_to_real_jumps() {
+    if clang().is_none() {
+        return;
+    }
+    let directory = scratch_dir("henosis-loop-control");
+    std::fs::create_dir_all(&directory).expect("建不了临时目录");
+    // break：0 + 1 + 2 = 3
+    let break_for = r#"var total = 0
+for i in 0...10 {
+    if i == 3 {
+        break
+    }
+    total = total + i
+}
+print(total)
+"#;
+    // continue：跳过偶数 → 1 + 3 + 5 = 9
+    let continue_for = r#"var total = 0
+for i in 0...6 {
+    if i mod 2 == 0 {
+        continue
+    }
+    total = total + i
+}
+print(total)
+"#;
+    // break 在 while 里：跳的是**最近一层**
+    let break_while = r#"var n = 0
+while true {
+    n = n + 1
+    if n == 4 {
+        break
+    }
+}
+print(n)
+"#;
+    // continue 在 while 里：回到条件；递增写在前面，所以不会原地打转
+    let continue_while = r#"var n = 0
+var total = 0
+while n < 6 {
+    n = n + 1
+    if n mod 2 == 1 {
+        continue
+    }
+    total = total + n
+}
+print(total)
+"#;
+    // 嵌套循环：内层 break 只跳内层（0...3 是 0..3 四个值 × 2 = 8）
+    let break_nested = r#"var count = 0
+for i in 0...3 {
+    for j in 0...10 {
+        if j == 2 {
+            break
+        }
+        count = count + 1
+    }
+}
+print(count)
+"#;
+    // 列表迭代里的 continue（与区间循环共用同一套步进标签）
+    let continue_list = r#"let xs = [1, 2, 3, 4, 5]
+var total = 0
+for x in xs {
+    if x mod 2 == 0 {
+        continue
+    }
+    total = total + x
+}
+print(total)
+"#;
+    let cases: &[(&str, &str, &str)] = &[
+        ("break-for", break_for, "3\n"),
+        ("continue-for", continue_for, "9\n"),
+        ("break-while", break_while, "4\n"),
+        ("continue-while", continue_while, "12\n"),
+        ("break-nested", break_nested, "8\n"),
+        ("continue-list", continue_list, "9\n"),
+    ];
+    let mut failures = Vec::new();
+    for (label, src, expected) in cases {
+        check_three_way(label, src, expected, &directory, &mut failures);
+    }
+    assert!(
+        failures.is_empty(),
+        "break / continue 的语义守卫失败:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+/// **分区循环必须与解释器的 `partition_bounds` 逐字节一致。**
+///
+/// 段长 `len / N + (p < len % N ? 1 : 0)`、余数归靠前的段、`i` 是段号不是元素下标、
+/// 空段一次都不执行——四条都在这里钉住。此外还有三种迭代源：列表、
+/// 空列表 / `N > len` 的边界、**区间源**（`0..7 with 3 parts`，含闭区间 `0...6`）。
+///
+/// 区间源只出现在 LLVM 侧：`ir_to_c` 把区间当列表值求值（生成 `hi_ilist hi_t = (0 < 7)`），
+/// 那是本任务之前就存在的缺陷，不在这一刀的范围内——所以区间那两条只跑解释器 / LLVM 两处。
+#[test]
+fn partition_matches_interpreter() {
+    if clang().is_none() {
+        return;
+    }
+    let directory = scratch_dir("henosis-partition");
+    std::fs::create_dir_all(&directory).expect("建不了临时目录");
+    // 7 个元素切 3 段 → 3 / 2 / 2；`i` 是段号
+    let parts = r#"let xs = [10, 20, 30, 40, 50, 60, 70]
+for i, x in xs with 3 parts {
+    print("{i}={x}")
+}
+"#;
+    // 单绑定形式：只有元素，没有段号
+    let single = r#"let xs = [1, 2, 3]
+for x in xs with 2 parts {
+    print(x)
+}
+"#;
+    // 空列表：任何段都不执行
+    let empty = r#"let empty = [ ... 0 ]
+for i, x in empty with 3 parts {
+    print("never {i}")
+}
+print("done")
+"#;
+    // N > len：只有前面的段非空
+    let more_parts = r#"let one = [42]
+for i, x in one with 4 parts {
+    print("{i}={x}")
+}
+"#;
+    // 官方示例（0005:85）：以分区序号索引的容器带出结果
+    let sum = r#"let arr = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+let sum = [ , , ]
+for i, x in arr with 3 parts {
+    sum[i] += x
+}
+print(sum)
+"#;
+    // continue 在分区体内合法：`i` / `x` 的绑定是唯一可依赖的东西
+    let keep_odd = r#"let xs = [1, 2, 3, 4, 5, 6]
+for i, x in xs with 3 parts {
+    continue when x mod 2 == 0
+    print("{i}:{x}")
+}
+"#;
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "partition-parts",
+            parts,
+            "0=10\n0=20\n0=30\n1=40\n1=50\n2=60\n2=70\n",
+        ),
+        ("partition-single-binding", single, "1\n2\n3\n"),
+        ("partition-empty", empty, "done\n"),
+        ("partition-more-parts-than-items", more_parts, "0=42\n"),
+        ("partition-sum", sum, "[6, 15, 24]\n"),
+        ("partition-continue", keep_odd, "0:1\n1:3\n2:5\n"),
+    ];
+    let mut failures = Vec::new();
+    for (label, src, expected) in cases {
+        check_three_way(label, src, expected, &directory, &mut failures);
+    }
+
+    // 区间源：只有解释器 + 新 LLVM 路径（C 侧区间分区是既有缺陷，见上面的说明）。
+    let range_cases: &[(&str, &str, &str)] = &[
+        (
+            "partition-range",
+            r#"for i, x in 0..7 with 3 parts {
+    print("{i}={x}")
+}
+"#,
+            "0=0\n0=1\n0=2\n1=3\n1=4\n2=5\n2=6\n",
+        ),
+        (
+            "partition-range-inclusive",
+            r#"for i, x in 0...6 with 3 parts {
+    print("{i}={x}")
+}
+"#,
+            "0=0\n0=1\n0=2\n1=3\n1=4\n2=5\n2=6\n",
+        ),
+    ];
+    for (label, src, expected) in range_cases {
+        let reference = match henosis::eval::run(src) {
+            Ok(text) => text,
+            Err(error) => {
+                failures.push(format!("{label}: 解释器跑不动（{}）", error.message));
+                continue;
+            }
+        };
+        if reference != *expected {
+            failures.push(format!(
+                "{label}: 解释器输出与期望不符（期望 {expected:?}，实际 {reference:?}）"
+            ));
+        }
+        match run_ir_source(src, label, &directory) {
+            Ok(produced) => {
+                if produced != *expected || produced != reference {
+                    failures.push(format!(
+                        "{label}: 区间分区的 LLVM 输出与解释器不一致\n  IR 路径: {produced:?}\n  解释器: {reference:?}"
+                    ));
+                }
+            }
+            Err(error) => failures.push(error),
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "分区循环的语义守卫失败:\n{}",
+        failures.join("\n\n")
+    );
+}
