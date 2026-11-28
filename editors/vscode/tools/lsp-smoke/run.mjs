@@ -10,7 +10,8 @@
  *   2. didOpen 后收到 textDocument/publishDiagnostics（同一 uri）
  *   3. semanticTokens/full 返回非空 data，且长度是 5 的倍数
  *   4. 服务端声明的 triggerCharacters 不被客户端篡改（只允许服务端给的那些）
- *   5. 文档符号 + 格式化 + hover + definition 能返回结果（不要求内容正确，只要求不报错）
+ *   5. 文档符号 + 格式化 + hover + definition + references + rename/prepareRename 能返回结果
+ *      （不要求内容正确，只要求不报错、形状对；内容正确性由 lsp.rs 的 inline 用例负责）
  *   6. 格式化与 CLI 逐字一致：默认 = `format --stdin`，initializationOptions.format.reindent = true = `format --stdin --reindent`
  *   7. 语义 token 审计：近期新增的 7 类语法（then / 连字符标识符 / filled with /
  *      break when / 可读数字 / quote·comptime·$$...$$ / Math.Constants.Pi）不被误标成 variable；
@@ -253,7 +254,6 @@ function describeCapabilityValue(value) {
  */
 const NOT_DECLARED_YET = new Map([
   ['diagnosticProvider', '服务端用 push 诊断（textDocument/publishDiagnostics），lsp.rs 不声明该 Provider'],
-  ['renameProvider', 'L3 后续项（docs/lsp-references-plan.md），服务端未实现'],
 ]);
 
 /**
@@ -281,6 +281,14 @@ const CAPABILITY_SHAPES = {
     return isNonEmptyStringArray(value.codeActionKinds) && value.codeActionKinds.includes('quickfix')
       ? undefined
       : 'codeActionKinds 必须含 quickfix，实际 ' + describeCapabilityValue(value.codeActionKinds);
+  },
+  renameProvider(value) {
+    // 服务端声明成对象（带 prepareProvider），不是裸 true：客户端据此知道可以问
+    // "这里能不能改" 并拿到占位符（docs/ecosystem/lsp.md 的 references / rename 约定）。
+    if (!isPlainObject(value)) return '期望对象（带 prepareProvider），实际 ' + describeCapabilityValue(value);
+    return value.prepareProvider === true
+      ? undefined
+      : 'prepareProvider 必须是 true，实际 ' + describeCapabilityValue(value.prepareProvider);
   },
   signatureHelpProvider(value) {
     if (!isPlainObject(value)) return '期望对象（带 triggerCharacters），实际 ' + describeCapabilityValue(value);
@@ -369,6 +377,44 @@ async function loadSourceDeclaredKeys() {
 // 故意不带结尾换行：默认格式化（format_source）至少会补上它，
 // 因此即使不做重排版也能拿到 TextEdit；重排版则会进一步改缩进与运算符空格。
 const MESSY = 'fn   add( a:Integer,b:Integer ) {\nlet m = -a\nif m == 1 {\nprint( m )\n}\n}';
+
+/** 字节偏移 → LSP position（UTF-16 码元）。 */
+function positionAtByte(text, byte) {
+  const before = text.slice(0, byte);
+  const line = before.split('\n').length - 1;
+  const lineStart = before.lastIndexOf('\n') + 1;
+  const character = [...text.slice(lineStart, byte)].reduce(
+    (units, ch) => units + (ch.codePointAt(0) > 0xffff ? 2 : 1),
+    0,
+  );
+  return { line, character };
+}
+
+/** LSP position（UTF-16 码元）→ 字节偏移。 */
+function byteAtPosition(text, position) {
+  let line = 0;
+  let index = 0;
+  while (index < text.length && line < position.line) {
+    if (text[index] === '\n') line += 1;
+    index += 1;
+  }
+  let units = 0;
+  while (index < text.length && units < position.character) {
+    const width = (text.codePointAt(index) ?? 0) > 0xffff ? 2 : 1;
+    units += width;
+    index += width;
+  }
+  return index;
+}
+
+/**
+ * 一个名字作为**独立标识符**在源码里出现的次数（rename 的断言用）。
+ * 标识符只含字母 / 数字 / 下划线 / 连字符，没有正则元字符，直接拼进模式即可。
+ */
+function countIdentifier(text, name) {
+  const pattern = new RegExp('(^|[^A-Za-z0-9_-])' + name + '(?![A-Za-z0-9_-])', 'g');
+  return (text.match(pattern) ?? []).length;
+}
 
 /** 直接跑 CLI（stdin 管线），作为 LSP 输出的对照。 */
 function runCli(exe, args, input) {
@@ -749,6 +795,110 @@ async function main() {
             ? references.result.length + ' 个位置'
             : '结果不是数组',
     );
+
+    // 8b–8d. rename（单文件）：prepareRename 给出可改名区间与占位符；rename 返回
+    // 可应用的 WorkspaceEdit；非法新名字走 RequestFailed 拒绝。
+    // 内容正确性（按节点改、同名不同符号、注释/字符串不动、重载、UTF-16）由
+    // crates/henosis/src/lsp.rs 的 rename_tests 负责；这里钉住「声明了能力就要真的应答」。
+    const declaration = /^fn\s+([A-Za-z_][A-Za-z0-9_-]*)/m.exec(sample.text);
+    if (declaration === null) {
+      record('8b. textDocument/prepareRename 返回可改名区间', false, '样例里找不到 fn 声明');
+    } else {
+      const name = declaration[1];
+      const nameByte = declaration.index + declaration[0].length - name.length;
+      const namePosition = positionAtByte(sample.text, nameByte);
+      // 8b. prepareRename：占位符就是当前写法，range 正好盖住名字本身
+      const prepare = await probe.request('textDocument/prepareRename', {
+        textDocument: { uri },
+        position: namePosition,
+      });
+      const prepared = prepare?.result;
+      const prepareOk =
+        prepare !== undefined &&
+        prepare.error === undefined &&
+        isPlainObject(prepared) &&
+        prepared.placeholder === name &&
+        isPlainObject(prepared.range) &&
+        byteAtPosition(sample.text, prepared.range.start) === nameByte &&
+        byteAtPosition(sample.text, prepared.range.end) === nameByte + name.length;
+      record(
+        '8b. textDocument/prepareRename 返回可改名区间与占位符',
+        prepareOk,
+        prepare === undefined
+          ? '没有响应'
+          : prepare.error !== undefined
+            ? '错误：' + JSON.stringify(prepare.error)
+            : prepareOk
+              ? name + ' @ ' + JSON.stringify(prepared.range)
+              : JSON.stringify(prepared),
+      );
+
+      // 8c. rename：返回 WorkspaceEdit（changes[uri]），按它改完这个名字必须真的变了。
+      const newName = name + '-renamed';
+      const rename = await probe.request('textDocument/rename', {
+        textDocument: { uri },
+        position: namePosition,
+        newName,
+      });
+      const changes = isPlainObject(rename?.result?.changes) ? rename.result.changes[uri] : undefined;
+      const editsOk =
+        rename !== undefined &&
+        rename.error === undefined &&
+        Array.isArray(changes) &&
+        changes.length > 0 &&
+        changes.every((edit) => isPlainObject(edit.range) && edit.newText === newName) &&
+        changes.some((edit) => byteAtPosition(sample.text, edit.range.start) === nameByte);
+      let applied = '';
+      let appliedOk = false;
+      if (editsOk) {
+        const spans = changes
+          .map((edit) => ({
+            start: byteAtPosition(sample.text, edit.range.start),
+            end: byteAtPosition(sample.text, edit.range.end),
+            newText: edit.newText,
+          }))
+          .sort((a, b) => a.start - b.start);
+        let cursor = 0;
+        for (const span of spans) {
+          applied += sample.text.slice(cursor, span.start) + span.newText;
+          cursor = span.end;
+        }
+        applied += sample.text.slice(cursor);
+        appliedOk =
+          applied.includes('fn ' + newName + '(') &&
+          countIdentifier(applied, name) === 0 &&
+          applied.length === sample.text.length + spans.length * (newName.length - name.length);
+      }
+      record(
+        '8c. textDocument/rename 返回可应用的 WorkspaceEdit',
+        editsOk && appliedOk,
+        rename === undefined
+          ? '没有响应'
+          : rename.error !== undefined
+            ? '错误：' + JSON.stringify(rename.error)
+            : !Array.isArray(changes)
+              ? 'changes[' + uri + '] 不是数组：' + JSON.stringify(rename.result)
+              : editsOk && appliedOk
+                ? changes.length + ' 处编辑，' + name + ' → ' + newName + ' 改完不再有旧名'
+                : '编辑形状或应用结果不对：' + JSON.stringify(changes).slice(0, 120),
+      );
+
+      // 8d. 非法新名字：必须是 RequestFailed（-32803），而不是悄悄按字面插进去。
+      const rejected = await probe.request('textDocument/rename', {
+        textDocument: { uri },
+        position: namePosition,
+        newName: '1bad name',
+      });
+      record(
+        '8d. 非法新名字被拒绝（-32803 RequestFailed）',
+        rejected?.error?.code === -32803,
+        rejected === undefined
+          ? '没有响应'
+          : rejected.error !== undefined
+            ? 'code ' + rejected.error.code + '：' + String(rejected.error.message).slice(0, 80)
+            : '没有拒绝，返回了 ' + JSON.stringify(rejected.result).slice(0, 120),
+      );
+    }
 
     // 9. 故意制造语法错误：诊断必须非空，且带 source / severity / range
     const brokenUri = 'file:///henosis-smoke/broken.henosis';
