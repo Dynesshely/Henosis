@@ -262,6 +262,20 @@ pub enum ListInit {
     Sized(Box<Value>),
     /// `[ ... n ] filled with v`：长度 n、每槽 v。
     Filled { len: Box<Value>, value: Box<Value> },
+    /// `[ ... n ] started with xs [filled with v] [ended with ys]`：段修饰符（0038）。
+    ///
+    /// `started` 从索引 0 放起、`ended` 从末位向前放起（保持列表顺序）、`filled` 填中间。
+    /// **未写 `fill` 时中间段填零值**（与 `[ ... n ]` 一致，不是复制 `started` 的末元素）。
+    ///
+    /// 为什么不能由 `lower` 展开成 [`Items`]：`n` 允许运行期值（实测
+    /// `let n = 4; [ ... n ] filled with 0` 三路都成立），元素个数到运行期才知道。
+    /// 段总长超过容量的检查因此落在**运行期**，两个后端生成检查代码并带源码行号。
+    Composed {
+        len: Box<Value>,
+        started: Vec<Value>,
+        fill: Option<Box<Value>>,
+        ended: Vec<Value>,
+    },
     /// `[ , , ]`：空槽列表，按元素类型的零值填（0031 P1 顺带修的那处）。
     Holes(Vec<Option<Value>>),
 }
@@ -741,7 +755,7 @@ pub const NODE_KIND_PLAN: &[(NodeKind, Plan)] = &[
     (NodeKind::Extends, Plan::DeclOnly), // 并入 TypeLayout::extends
     (NodeKind::Partition, Plan::Desugar("→ Stmt::Partition（两重循环，见 0031 P1）")),
     (NodeKind::Hole, Plan::Desugar("空槽 → ListInit::Holes")),
-    (NodeKind::ListFill, Plan::Desugar("`filled with` → ListInit::Filled")),
+    (NodeKind::ListFill, Plan::Desugar("`filled with` → Filled；`started/ended with` → Composed（0038）")),
 ];
 #[cfg(test)]
 mod tests {

@@ -107,6 +107,41 @@ pub struct ParseResult {
     pub stats: Stats,
 }
 
+/// `ListFill` 的 `node.text` 里，标签与结构错误之间的分隔符。
+///
+/// 为什么把错误塞进 `text`：`henosis build` 与 `henosis run` 都不检查解析器的
+/// diagnostics（检查发生在 `lint` / `parse` 命令里），而重复修饰符、`started with`
+/// 后面不是列表这类形态必须在**编译 / 运行**时也拒绝。用一个不可能出现在源码里的
+/// 控制字符做分隔，下降与解释器读到就先报错（0038 第三节）。
+pub const LIST_FILL_ERROR_SEP: char = '\u{1}';
+
+fn list_fill_text(node: &Node) -> (&str, Option<&str>) {
+    let Some(text) = node.text.as_deref() else {
+        return ("", None);
+    };
+    match text.split_once(LIST_FILL_ERROR_SEP) {
+        Some((tags, error)) => (tags, Some(error)),
+        None => (text, None),
+    }
+}
+
+/// `ListFill` 节点的段修饰符标签（`filled` / `started` / `ended`）。
+///
+/// 与 `node.children[1..]` 一一对应；空表示没有修饰符（等价于 `[ ... n ]`）。
+/// 下降与解释器都从这里取，避免两处各写一份 `node.text` 的解析口径（0038）。
+pub fn list_fill_tags(node: &Node) -> Vec<&str> {
+    let (tags, _) = list_fill_text(node);
+    tags.split(',').filter(|tag| !tag.is_empty()).collect()
+}
+
+/// `ListFill` 的结构错误（重复修饰符 / `started with` 非列表字面量 / 缺初值）。
+///
+/// 下降与解释器都必须在做任何求值之前先报这条——它是**编译期**错误，
+/// 不是运行期边界（0038 第七节）。
+pub fn list_fill_error(node: &Node) -> Option<&str> {
+    list_fill_text(node).1
+}
+
 pub fn parse(src: &str) -> ParseResult {
     let mut tokens: Vec<Token> = lex(src)
         .unwrap_or_default()
@@ -2325,20 +2360,109 @@ impl<'a> Parser<'a> {
             } else {
                 self.diag("定长列表缺少长度表达式");
             }
-            // [ ... n ] filled with v：带初值的定长列表（见 0028）
-            if self.at_word("filled") && self.text_at(self.pos + 1) == "with" {
+            // 段修饰符（0038）：`filled with v` / `started with [..]` / `ended with [..]`。
+            //
+            // 三个修饰符可以任意顺序、任意组合；**顺序不影响语义**（内部归一化成
+            // `ListInit::Composed` 的 started / fill / ended 三段）。所以这里只负责
+            // 收集「标签 + 值节点」，由 `lower.rs` 与 `eval.rs` 按标签取用。
+            //
+            // 标签存在 `node.text` 里（逗号分隔，与 `children[1..]` 一一对应）：
+            // 不新增 NodeKind 变体，避免 check/symbols 那两处不在本次改动范围内的
+            // 遍历器被迫同步。children[0] 恒为长度表达式。
+            let mut tags: Vec<&'static str> = Vec::new();
+            // 结构错误（重复 / 不是列表字面量 / 缺初值）既要报解析诊断，又要让
+            // **下降与解释器**拒绝这份 AST：`henosis build` 目前不检查 parse 的
+            // diags（那是 main.rs 的事，不在本次改动范围），只检查下降结果。
+            let mut structure_error: Option<String> = None;
+            loop {
+                let tag = match self.text() {
+                    "filled" if self.text_at(self.pos + 1) == "with" => "filled",
+                    "started" if self.text_at(self.pos + 1) == "with" => "started",
+                    "ended" if self.text_at(self.pos + 1) == "with" => "ended",
+                    _ => break,
+                };
+                if tags.contains(&tag) {
+                    // 重复修饰符是编译期错误（0038 第三节）；仍然把值解析掉并
+                    // 登记进 children，让结构与标签保持对齐（下降先看错误标记）。
+                    //
+                    // **不要在这里 `diag`**：`try_parse_expr` 会把「解析期间新增了
+                    // 诊断」的表达式整体回滚（见它的实现），整条 `let` 会退化成
+                    // 不透明声明、在 build/run 里静默跳过。错误同样写进 text 标记，
+                    // 由 lower / eval / lint 三处报出来。
+                    structure_error.get_or_insert_with(|| {
+                        format!("`{tag} with` 重复：定长列表的每个段修饰符只能写一次")
+                    });
+                }
                 self.pos += 2;
                 self.skip_newlines();
-                match self.try_parse_expr() {
-                    Some(value) => children.push(value),
-                    None => self.diag("filled with 缺少初值表达式"),
+                if tag == "filled" {
+                    // 初值可以是任意表达式（与 0028 一致）。
+                    match self.try_parse_expr() {
+                        Some(value) => {
+                            children.push(value);
+                            tags.push("filled");
+                        }
+                        None => {
+                            structure_error.get_or_insert_with(|| {
+                                "filled with 缺少初值表达式".to_string()
+                            });
+                            break;
+                        }
+                    }
+                    continue;
                 }
+                // started / ended 第一期只接受列表字面量（0038 第三节）：
+                // 元素可以是表达式，但整个必须是 `[...]`，这样元素个数编译期已知。
+                if !self.at_punct("[") {
+                    structure_error.get_or_insert_with(|| {
+                        format!("{tag} with 后面必须是列表字面量，例如 {tag} with [1, 2, 3]")
+                    });
+                    if let Some(value) = self.try_parse_expr() {
+                        children.push(value);
+                        tags.push(tag);
+                    }
+                    break;
+                }
+                let Some(list) = self.parse_list(self.pos) else {
+                    structure_error.get_or_insert_with(|| {
+                        format!("{tag} with 的列表字面量不完整")
+                    });
+                    break;
+                };
+                let list_error = if list.kind != NodeKind::List {
+                    Some(format!(
+                        "{tag} with 后面必须是列表字面量，不能是 [ ... n ] 这种定长列表"
+                    ))
+                } else if list.children.iter().any(|child| child.kind == NodeKind::Hole) {
+                    Some(format!("{tag} with 的列表里不允许空槽"))
+                } else {
+                    None
+                };
+                if let Some(message) = &list_error {
+                    structure_error.get_or_insert_with(|| message.clone());
+                    children.push(list);
+                    tags.push(tag);
+                    break;
+                }
+                children.push(list);
+                tags.push(tag);
             }
+            let text = if tags.is_empty() && structure_error.is_none() {
+                None
+            } else {
+                let mut text = tags.join(",");
+                if let Some(error) = structure_error {
+                    // 分隔符之后是结构错误原文：下降 / 解释器读到就先报错。
+                    text.push(LIST_FILL_ERROR_SEP);
+                    text.push_str(&error);
+                }
+                Some(text)
+            };
             return Some(Node {
                 kind: NodeKind::ListFill,
                 start,
                 end: self.pos,
-                text: None,
+                text,
                 children,
             });
         }

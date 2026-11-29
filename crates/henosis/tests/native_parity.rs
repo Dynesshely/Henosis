@@ -1636,6 +1636,158 @@ fn option_values_print_like_the_interpreter() {
     run_three_way("option-prints", OPTION_PRINTS);
 }
 
+/// 段修饰符（0038）的三路对拍：五种形态 + 修饰符逆序 + 运行期长度。
+///
+/// 语义基准是解释器：`started` 从 0 放、`ended` 从末位向前放（保持列表顺序）、
+/// 未写 `filled` 时中间段填**零值**（不是复制 started 的末元素）。
+const LIST_SEGMENTS: &str = r#"let a = [ ... 5 ]
+let b = [ ... 5 ] filled with 0
+let c = [ ... 5 ] started with [1, 2, 3]
+let d = [ ... 5 ] ended with [3, 4, 5]
+let e = [ ... 7 ] filled with 0 started with [1, 2, 3] ended with [5, 6, 7]
+let swapped = [ ... 7 ] ended with [5, 6, 7] started with [1, 2, 3]
+let n = 4
+let grows = [ ... n ] started with [1]
+print(a)
+print(b)
+print(c)
+print(d)
+print(e)
+print(swapped)
+print(grows)
+print(e.length)
+"#;
+
+#[test]
+fn list_segments_run_three_way() {
+    let expected = henosis::eval::run(LIST_SEGMENTS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "[0, 0, 0, 0, 0]\n[0, 0, 0, 0, 0]\n[1, 2, 3, 0, 0]\n[0, 0, 3, 4, 5]\n[1, 2, 3, 0, 5, 6, 7]\n[1, 2, 3, 0, 5, 6, 7]\n[1, 0, 0, 0]\n7\n",
+        "段修饰符的语义基准变了：{expected:?}"
+    );
+    run_three_way("list-segments", LIST_SEGMENTS);
+}
+
+/// 运行期边界（0038 第七节）：`N` 是变量时「started+ended > N」只能运行期判定，
+/// 两个后端必须生成检查代码，且**行号取列表所在行**（clamp 那次的教训）。
+const LIST_SEGMENTS_OVERFLOW: &str = r#"fn main() {
+    let n = 3
+    let bad = [ ... n ] started with [1, 2] ended with [3, 4]
+    print(bad)
+}
+"#;
+
+/// 三路都**必须失败**，且 stderr 逐字节一致（解释器 / C / LLVM 同一个行号与文案）。
+fn assert_three_way_stderr(name: &str, src: &str, expected: &str) {
+    if !have_compiler() {
+        eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
+        return;
+    }
+    let out_dir = std::env::temp_dir().join("henosis-native-parity");
+    let _ = fs::create_dir_all(&out_dir);
+    let src_path = out_dir.join(format!("{name}.henosis"));
+    fs::write(&src_path, src).unwrap();
+
+    let interpreter = henosis::eval::run(src).expect_err("解释器必须拒绝这段源码");
+    assert_eq!(
+        format!("{}: {}\n", interpreter.line, interpreter.message),
+        expected,
+        "{name}: 解释器的行号 / 文案与基准不一致"
+    );
+
+    let c_exe = out_dir.join(format!("{name}-c{}", std::env::consts::EXE_SUFFIX));
+    let c_build = Command::new(env!("CARGO_BIN_EXE_henosis"))
+        .arg("build")
+        .arg(&src_path)
+        .arg(format!("--out={}", c_exe.display()))
+        .output()
+        .unwrap();
+    assert!(
+        c_build.status.success(),
+        "{name}: 运行期边界不该让 C 后端编译失败\n{}",
+        String::from_utf8_lossy(&c_build.stderr)
+    );
+    let c_run = Command::new(&c_exe).output().unwrap();
+    assert_eq!(c_run.status.code(), Some(1), "{name}: C 产物应当以 1 退出");
+    assert_eq!(
+        String::from_utf8_lossy(&c_run.stderr),
+        expected,
+        "{name}: C 产物的报错与解释器不一致"
+    );
+
+    let ll_exe = out_dir.join(format!("{name}-ll{}", std::env::consts::EXE_SUFFIX));
+    let ll_ir = out_dir.join(format!("{name}.ll"));
+    let ll_build = Command::new(env!("CARGO_BIN_EXE_henosis"))
+        .arg("build")
+        .arg(&src_path)
+        .arg(format!("--emit-llvm={}", ll_ir.display()))
+        .arg(format!("--out={}", ll_exe.display()))
+        .output()
+        .unwrap();
+    assert!(
+        ll_build.status.success(),
+        "{name}: 运行期边界不该让 LLVM 后端编译失败\n{}",
+        String::from_utf8_lossy(&ll_build.stderr)
+    );
+    let ll_run = Command::new(&ll_exe).output().unwrap();
+    assert_eq!(ll_run.status.code(), Some(1), "{name}: LLVM 产物应当以 1 退出");
+    assert_eq!(
+        String::from_utf8_lossy(&ll_run.stderr),
+        expected,
+        "{name}: LLVM 产物的报错与解释器不一致"
+    );
+}
+
+#[test]
+fn list_segments_overflow_is_a_runtime_error_with_line() {
+    assert_three_way_stderr(
+        "list-segments-overflow",
+        LIST_SEGMENTS_OVERFLOW,
+        "3: 定长列表的 started 与 ended 总长超过容量\n",
+    );
+}
+
+/// 编译期边界（0038 第三节 / 第七节）：结构错误与「filled 多余」在下降阶段就拒绝，
+/// 不留给运行期——这样编辑器与 `build` 看到的是同一条错误。
+#[test]
+fn list_segment_structure_errors_are_compile_time() {
+    for (src, needle) in [
+        (
+            "let e = [ ... 3 ] started with [1, 2, 3] filled with 0\n",
+            "没有可填充的区间",
+        ),
+        (
+            "let e = [ ... 5 ] started with [1] started with [2]\n",
+            "重复",
+        ),
+        (
+            "let e = [ ... 5 ] started with xs\n",
+            "必须是列表字面量",
+        ),
+        (
+            "let e = [ ... 5 ] ended with [ ... 2 ]\n",
+            "不能是",
+        ),
+        (
+            "let e = [ ... 5 ] started with [1, , 3]\n",
+            "不允许空槽",
+        ),
+        (
+            "let e = [ ... 5 ] started with [\"a\"]\n",
+            "只支持整数元素",
+        ),
+    ] {
+        let error = henosis::lower::lower_source(src)
+            .err()
+            .unwrap_or_else(|| panic!("这段源码必须被下降阶段拒绝：{src:?}"));
+        assert!(
+            error.to_string().contains(needle),
+            "报错没点明 {needle}：{error}"
+        );
+    }
+}
+
 /// 没有打印器的可选载荷（`Number?` / `Boolean?`）必须**明确报错**，
 /// 不能退回载荷打印——那正是本用例修掉的静默错值。
 #[test]
