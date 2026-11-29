@@ -2075,6 +2075,59 @@ fn main() {
 }
 "#;
 
+/// 字符串转义：**解释器是基准**，两个后端的字节数必须一样。
+///
+/// 缺陷：`lower::unquote` 只还原 `\"` 与 `\\`，其余转义留给插值那一步；
+/// 而「不含 `{` 的字符串」根本不进插值，于是 `"\ta"` 带着反斜杠走到
+/// `escape_c` 被二次转义成字面 `\t`——解释器 2 字节、两个后端 3 字节。
+/// 现在转义表只有一份（`lexer::escape_char`），三路同一个字节数。
+const ESCAPES: &str = r#"// 七个定义的转义：一律按一个字符算
+print("\ta".count(.inByte))
+print("\na".count(.inByte))
+print("\ra".count(.inByte))
+print("\\a".count(.inByte))
+print("\"a".count(.inByte))
+print("\{a\}".count(.inByte))
+
+// 未定义转义：丢反斜杠、留字符（不报错）
+print("\q".count(.inByte))
+print("[\q]")
+
+// 字面花括号不开启插值
+print("[\{ x \}]")
+
+// 多行字符串的定界符是三个引号
+print("""a\tb""".count(.inByte))
+
+// 模式位置的文本常量与值位置同口径
+switch "a\tb" {
+    "a\tb" => print("hit")
+    _ => print("miss")
+}
+"#;
+
+#[test]
+fn string_escapes_run_three_way() {
+    let expected = henosis::eval::run(ESCAPES).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "2
+2
+2
+2
+2
+3
+1
+[q]
+[{ x }]
+3
+hit
+",
+        "转义的语义基准变了（基准是解释器）：{expected:?}"
+    );
+    run_three_way("escapes", ESCAPES);
+}
+
 #[test]
 fn print_inline_aggregates_runs_three_way() {
     let expected = henosis::eval::run(PRINT_INLINE_AGGREGATES).expect("解释器执行失败");

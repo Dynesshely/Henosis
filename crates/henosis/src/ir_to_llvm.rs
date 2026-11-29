@@ -8982,6 +8982,11 @@ impl<'a> Generator<'a> {
                 // 的引号转义，必须写成十六进制的 `\22`。
                 b'\\' => escaped.push_str("\\\\"),
                 0x20..=0x7E if *byte != b'"' => escaped.push(*byte as char),
+                // **竖线必须单独放行**：它是 0x7C，但 LLVM 的汇编级字符串常量把 `|`
+                // 当记号分隔符（`junk after LLVM IR string`）。以前它落在「其余非
+                // 可打印字节」的兜底里写成 `\7C`，恰好躲过；改成按原字节输出后
+                // 就会炸——所以显式写成十六进制，别指望兜底。
+                b'|' => escaped.push_str("\\7C"),
                 other => escaped.push_str(&format!("\\{other:02X}")),
             }
         }
@@ -9311,19 +9316,18 @@ fn quote_inner_text(text: &str) -> &str {
 /// - `.get` 这类 DotName 模式已经是**去掉前导点**的裸名字（`lower` 的 DotName 分支）；
 /// - 字面量模式（`"get" =>`）带着双引号，是源码原文。
 ///
-/// 字面量的剥壳必须与 `lower::unquote` 同口径：那里对普通字符串只还原 `\"` 与
-/// `\\` 两种转义（其余转义在求值 / 插值时处理），原始字符串（解析期改写成
-/// `\u{1}` + 原文）不还原。两侧不一致的话，模式比的就是另一段字节——
-/// `switch "a\"b"` 这类写法会静默失配。
+/// 字面量的剥壳与 `lower::unquote` **同口径**：都走 `lexer::string_body` +
+/// `lexer::decode_escapes`（唯一一份转义表）。原始字符串（解析期改写成
+/// `\u{1}` + 原文）不还原。两侧一旦不一致，模式比的就是另一段字节——
+/// `switch "a\tb" { "a\tb" => … }` 这类写法会静默失配（C 曾因此永远走 `_`）。
 fn pattern_text(text: &str) -> String {
     if let Some(rest) = text.strip_prefix('\u{1}') {
         return rest.to_string();
     }
-    let Some(inner) = text.strip_prefix('"') else {
+    if !text.trim_start().starts_with('"') {
         return text.to_string();
-    };
-    let inner = inner.strip_suffix('"').unwrap_or(inner);
-    inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    }
+    crate::lexer::decode_escapes(crate::lexer::string_body(text))
 }
 
 /// 递归扫一个块，收集「闭包槽」与「槽 → 名字」。

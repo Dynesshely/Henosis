@@ -2328,8 +2328,16 @@ fn node_span(node: &Node) -> usize {
             _ => {}
         }
         if text.starts_with('"') {
-            let inner = text.trim_start_matches('"').trim_end_matches('"');
-            return self.interpolate(inner, node.start);
+            // 定界符与转义只有一份实现（`lexer::string_body` / `lexer::decode_escapes`），
+            // MIR 下降走的是同一条路——以前这里 `trim_end_matches('"')` 会把
+            // `"a\""` 的两个引号一起剥掉，末尾变成孤立反斜杠。
+            //
+            // 有没有插值看**原文**：`"\{x}"` 解码后是 `{x}`，但它是字面花括号。
+            let body = crate::lexer::string_body(&text);
+            if crate::lexer::has_interpolation(body) {
+                return self.interpolate(body, node.start);
+            }
+            return Ok(Value::Str(crate::lexer::decode_escapes(body)));
         }
         let cleaned = crate::lexer::clean_number_literal(&text);
         // 十六进制与十进制都走 lexer::parse_int_literal（与 lower.rs 同一份口径）。
@@ -2358,11 +2366,10 @@ fn node_span(node: &Node) -> usize {
         while i < chars.len() {
             match chars[i] {
                 '\\' if i + 1 < chars.len() => {
-                    out.push(match chars[i + 1] {
-                        'n' => '\n',
-                        't' => '\t',
-                        other => other,
-                    });
+                    // 转义表只有一份（`lexer::escape_char`）：补上 `\r`，`\{` / `\}` 也归它。
+                    // 早前这里是手写的三支，`\r` 落在 `other => other` 上——
+                    // `"a\rb"` 在解释器里是字母 r，而两个后端是回车。
+                    out.push(crate::lexer::escape_char(chars[i + 1]).unwrap_or(chars[i + 1]));
                     i += 2;
                 }
                 '{' => {

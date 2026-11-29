@@ -450,6 +450,64 @@ mod tests {
 }
 
 #[cfg(test)]
+mod escape_tests {
+    use super::*;
+
+    /// 七个语言定义的转义，一个不多一个不少。
+    #[test]
+    fn escape_table_matches_grammar() {
+        assert_eq!(escape_char('{'), Some('{'));
+        assert_eq!(escape_char('}'), Some('}'));
+        assert_eq!(escape_char('"'), Some('"'));
+        assert_eq!(escape_char('n'), Some('\n'));
+        assert_eq!(escape_char('t'), Some('\t'));
+        assert_eq!(escape_char('r'), Some('\r'));
+        assert_eq!(escape_char('\\'), Some('\\'));
+        // 未定义的一律 None：`\u` 不是 Unicode 转义（全库没有这个规定）
+        assert_eq!(escape_char('u'), None);
+        assert_eq!(escape_char('q'), None);
+        assert_eq!(escape_char('0'), None);
+    }
+
+    /// 未定义转义按解释器的既有口径：**丢反斜杠、留字符**，不报错。
+    #[test]
+    fn decode_keeps_undefined_escape_without_backslash() {
+        assert_eq!(decode_escapes("\\q"), "q");
+        assert_eq!(decode_escapes("\\u{1F600}"), "u{1F600}");
+        // 末尾孤立反斜杠原样保留（不制造第 8 种转义）
+        assert_eq!(decode_escapes("a\\"), "a\\");
+    }
+
+    #[test]
+    fn decode_handles_all_seven() {
+        assert_eq!(decode_escapes("\\{a\\}"), "{a}");
+        assert_eq!(decode_escapes("\\\""), "\"");
+        assert_eq!(decode_escapes("\\n\\t\\r"), "\n\t\r");
+        assert_eq!(decode_escapes("\\\\"), "\\");
+    }
+
+    /// 定界符只剥一层：`"a\""` 的正文是 `a\"`，不是末尾孤立反斜杠。
+    #[test]
+    fn string_body_strips_exactly_one_layer() {
+        // 源码文本是 `"a\""`（引号 a 反斜杠 引号 引号）——正文是 `a\"`，不是 `a\`。
+        assert_eq!(string_body("\"a\\\"\""), "a\\\"");
+        assert_eq!(decode_escapes(string_body("\"a\\\"\"")), "a\"");
+        // 多行字符串的定界符是三个引号
+        assert_eq!(string_body("\"\"\"a\"\"\""), "a");
+        assert_eq!(string_body("\"  x  \""), "  x  ");
+    }
+
+    /// 插值起点看**原文**：`\{x}` 是字面花括号。
+    #[test]
+    fn interpolation_detection_skips_escaped_brace() {
+        assert!(has_interpolation("a{x}b"));
+        assert!(!has_interpolation("a\\{x}b"));
+        // `a\\{x}`：反斜杠转义掉的是第二个反斜杠，`{` 仍然是插值起点
+        assert!(has_interpolation("a\\\\{x}b"));
+    }
+}
+
+#[cfg(test)]
 mod raw_tests {
     use super::*;
 
@@ -477,6 +535,89 @@ mod raw_tests {
     fn plain_ident_starting_with_r_still_lexes() {
         assert_eq!(kinds("result"), vec![TokenKind::Ident, TokenKind::Eof]);
     }
+}
+
+/// 语言定义的转义序列（0004 只点了 `\{`，完整集合见
+/// `docs/ecosystem/textmate.md` 的 grammar 骨架 `\\(?:[{}\"ntr]|\\\)`）。
+///
+/// 七个别名一一对应：`\{` / `\}` / `\"` / `\n` / `\t` / `\r` / `\\`。
+///
+/// **这是唯一一份转义表**：解释器（`eval::interpolate`）、MIR 下降（`lower`）
+/// 与两个后端处理模式字面量时全部调它。以前每处各写一份，于是 `\t` 在解释器里
+/// 是制表符、在下降后再被 `escape_c` 二次转义成字面反斜杠 + t——静默错值。
+pub fn escape_char(c: char) -> Option<char> {
+    match c {
+        '{' => Some('{'),
+        '}' => Some('}'),
+        '"' => Some('"'),
+        'n' => Some('\n'),
+        't' => Some('\t'),
+        'r' => Some('\r'),
+        '\\' => Some('\\'),
+        _ => None,
+    }
+}
+
+/// 普通字符串字面量 → **原文内容**（只去一层定界符，不解码转义）。
+///
+/// 必须**只剥一层**：`"a\""` 的正文是 `a\"`，用 `trim_end_matches('"')`
+/// 会把两个引号一起吃掉，末尾变成孤立反斜杠——解码出来是 `a\` 而不是 `a"`。
+pub fn string_body(text: &str) -> &str {
+    let trimmed = text.trim();
+    // 多行字符串的定界符是三个引号，**先**按三个剥，否则 `"""a"""` 只剥一层，
+    // 剩下的两个引号会被当成正文（解释器 3 字节、两个后端 7 字节）。
+    if let Some(rest) = trimmed
+        .strip_prefix("\"\"\"")
+        .and_then(|rest| rest.strip_suffix("\"\"\""))
+    {
+        return rest;
+    }
+    trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or_else(|| trimmed.trim_matches('"'))
+}
+
+/// 普通字符串的**内容**（已去定界符）→ 解码后的文本，一趟扫描。
+///
+/// 未定义的转义按解释器的既有口径：**丢掉反斜杠、保留字符本身**（`\q` → `q`），
+/// 不报错。词法器允许任何 `\\x` 通过，保持与解释器同一判据比「后端为了自己方便
+/// 忽然报错」更安全——三路必须给出同一个值，而不是一条路拒绝。
+///
+/// 末尾孤立的反斜杠原样保留（`"a\\"` 这类写法在词法层就已被反引号分支接住，
+/// 这里只是兜底，不制造第 8 种转义）。
+pub fn decode_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some(next) => out.push(escape_char(next).unwrap_or(next)),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// 内容里有没有**未被转义**的 `{`（插值起点）。
+///
+/// 判据必须看原文而不是解码后的文本：`"\{x}"` 解码后是 `{x}`，但它是一段
+/// **字面花括号**，不是插值。先解码再判就等于把转义白写了。
+pub fn has_interpolation(text: &str) -> bool {
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '{' => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// 数字字面量的可读形式：反引号包裹与 `_` / `,` 分隔符。
