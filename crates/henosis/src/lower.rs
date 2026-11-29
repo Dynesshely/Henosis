@@ -3173,7 +3173,35 @@ impl<'a> Lowerer<'a> {
                     .unwrap_or(Ty::Int),
                 _ => Ty::Int,
             }))),
-            Value::Map { .. } => Some(Ty::Map(Box::new(Ty::Text), Box::new(Ty::Int))),
+            // V 由 entry **值的形态**定，不再是写死的 Int。
+            //
+            // 写死 Int 的代价是静默错值：`let m = {"a": "x"}` 被当成 Map<Text, Int>，
+            // 生成侧按整数拆箱（C 直接编译不过：pointer/integer mismatch），
+            // 而 `let m = {}` 也被当成 Int，`.get` 静默给出 0（解释器给 null）。
+            //
+            // 三种情形（与 LLVM 侧 map_literal_value_ty 同一立场：宁可报错不猜）：
+            // - 空 Map：V 真的无从确定 → Unknown（用到 V 的地方各自明确报错，
+            //   不需要 V 的地方——`.length` / `.isEmpty`——照常工作）；
+            // - 所有 entry 的值形态一致 → 就是它；
+            // - 导不出来（变量 / 调用 / 混合）→ 保持原来的 Int 口径，不在这里
+            //   新造一套类型推断，也不静默改成 Unknown 让既有程序失效。
+            Value::Map { entries, .. } => {
+                let value = if entries.is_empty() {
+                    Ty::Unknown
+                } else {
+                    let kinds: Option<Vec<Ty>> = entries
+                        .iter()
+                        .map(|(_, entry)| Self::literal_init_ty(entry))
+                        .collect();
+                    match kinds {
+                        Some(kinds) if kinds.windows(2).all(|pair| pair[0] == pair[1]) => {
+                            kinds[0].clone()
+                        }
+                        _ => Ty::Int,
+                    }
+                };
+                Some(Ty::Map(Box::new(Ty::Text), Box::new(value)))
+            }
             // 构造调用：类 / 记录都用类型名登记，生成侧再按布局区分。
             Value::Call {
                 callee: crate::ir::Callee::Construct(name),
@@ -3732,6 +3760,34 @@ mod tests {
             format!("{:?}", method(&bare)),
             "this.value 与裸 value 的 MIR 必须一样"
         );
+    }
+
+    /// Map 字面量的 V 由 **entry 形态**决定，不是写死的 Int。
+    ///
+    /// 空 Map → `Unknown`：V 真的无从确定，用到 V 的地方（`.get`）各自明确报错；
+    /// 不需要 V 的地方（`.length` / `.isEmpty`）照常工作。
+    #[test]
+    fn map_literal_value_type_comes_from_entries() {
+        let mir = lower("let a = {}\nlet b = {\"k\": \"v\"}\nlet c = {\"k\": 1}\n");
+        let ty_of = |name: &str| {
+            mir.globals
+                .iter()
+                .find(|global| global.name == name)
+                .unwrap_or_else(|| panic!("没有全局 {name}"))
+                .ty
+                .clone()
+        };
+        assert_eq!(
+            ty_of("a"),
+            Ty::Map(Box::new(Ty::Text), Box::new(Ty::Unknown)),
+            "空 Map 的 V 必须是无从确定，不能猜成整数"
+        );
+        assert_eq!(
+            ty_of("b"),
+            Ty::Map(Box::new(Ty::Text), Box::new(Ty::Text)),
+            "文本值 Map 的 V 是 Text（早前写死 Int，生成整数拆箱）"
+        );
+        assert_eq!(ty_of("c"), Ty::Map(Box::new(Ty::Text), Box::new(Ty::Int)));
     }
 
     /// 方法体之外没有 `this`：仍然报未定义，不当成隐式接收者。

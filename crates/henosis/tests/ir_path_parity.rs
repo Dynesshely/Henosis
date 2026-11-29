@@ -387,7 +387,8 @@ const KNOWN_GENERATION_GAPS: &[&str] = &[
     "basic/11-composition-and-extension.henosis",
     // 跨模块调用：未知函数 add（模块解析不在 C 生成侧）
     "modules/main.henosis",
-    // 空 Map 字面量的值类型无从确定
+    // `Net.get` / `Net.post` 不在原生后端范围（'Net' 在两个后端里都还没有实现）；
+    // 空 Map 字面量本身已支持（见 lower 的 map_literal_value_type_comes_from_entries）
     "network/19-net.henosis",
 ];
 
