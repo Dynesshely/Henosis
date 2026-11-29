@@ -7098,7 +7098,7 @@ impl<'a> Generator<'a> {
                 "ir_to_llvm 的 switch 模式 `{text}` 走不到标量比较（被匹配值的类型是 {subject_ty}）"
             )
         })?;
-        match crate::ir_to_c::scalar_match(subject, text)? {
+        match crate::ir_to_c::scalar_match(subject, text) {
             // 恒不命中：模式常量与主语不同族（语言层的相等是严格相等）。
             // 直接跳下一分支——不许「跳到 arm」也不许报错：解释器对这种程序就是不命中。
             crate::ir_to_c::ScalarMatch::Never => {

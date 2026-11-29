@@ -267,7 +267,10 @@ impl ScalarSubject {
         }
     }
 
-    /// 报错里给人看的写法（两种后端共用，避免各写一份中文）。
+    /// 给人看的写法（两种后端共用，避免各写一份中文）。
+    ///
+    /// 现在只用在测试的失败信息里：判据本身是总函数，没有「拒绝」这条路要解释。
+    #[cfg(test)]
     pub(crate) fn describe(self) -> &'static str {
         match self {
             ScalarSubject::Boolean => "Boolean",
@@ -346,13 +349,16 @@ pub(crate) enum ScalarMatch<'a> {
 }
 
 /// 标量主语的模式判决。**唯一判决点**：两个后端不许各写一份「什么算命中」。
-pub(crate) fn scalar_match<'a>(
-    subject: ScalarSubject,
-    text: &'a str,
-) -> Result<ScalarMatch<'a>, String> {
+///
+/// 这是个**总函数**（不返回 `Result`）：解释器对任意模式常量都能给出「命中 / 不命中」，
+/// 后端没有「比基准更严格」的资格。以前这里对「union 变体名落在 Boolean / Number
+/// 主语上」返回 `Err`，理由是「说不清就 Err」——但那条规则管的是**实现方的无知**，
+/// 不是**语言层的裁定**：解释器（`three-way.ps1` 开头写明的语义基准）对这种程序
+/// 就是「不命中」，所以后端必须同样不命中，否则又是「run 能过、build 不过」。
+pub(crate) fn scalar_match<'a>(subject: ScalarSubject, text: &'a str) -> ScalarMatch<'a> {
     use PatternText as P;
     use ScalarMatch as M;
-    Ok(match (subject, classify_pattern_text(text)) {
+    match (subject, classify_pattern_text(text)) {
         // Boolean：`true` / `false` 就是 1 / 0；别族常量与布尔值不相等。
         (ScalarSubject::Boolean, P::Boolean(flag)) => M::Integer(i64::from(flag)),
         (ScalarSubject::Boolean, P::Integer(_) | P::Number(_) | P::Text(_)) => M::Never,
@@ -362,16 +368,13 @@ pub(crate) fn scalar_match<'a>(
         // Number：只有浮点常量能相等（`2.0` 配 `2` 在解释器里也不相等）。
         (ScalarSubject::Number, P::Number(value)) => M::Number(value),
         (ScalarSubject::Number, P::Boolean(_) | P::Integer(_) | P::Text(_)) => M::Never,
-        // 标识符：union 变体名。Boolean / Number 主语上没有变体（不是猜——
-        // 类型系统里变体只能属于 union），明确报错而不是静默「恒不命中」。
+        // 标识符：作为值出现的 union 变体名 → 比枚举编号。
         (ScalarSubject::Integer, P::Name(name)) => M::Variant(name),
-        (ScalarSubject::Boolean | ScalarSubject::Number, P::Name(name)) => {
-            return Err(format!(
-                "switch 的模式 `{name}` 是 union 变体名，但被匹配值是 {}——变体只能匹配 union",
-                subject.describe()
-            ))
-        }
-    })
+        // Boolean / Number 主语上没有变体（类型系统里变体只能属于 union）：
+        // 解释器比的是 `Value` 枚举本身，`Value::Bool(true) != Value::Variant("Attack")`，
+        // 结论是**不命中**。不许在这里报错——那会让 build 比 run 严格。
+        (ScalarSubject::Boolean | ScalarSubject::Number, P::Name(_)) => M::Never,
+    }
 }
 
 /// 文本拼接的一个操作数：MIR 值，或**已经求值的 C 表达式**。
@@ -4898,7 +4901,7 @@ impl Generator {
                     // （记录 / 列表主语本来就走不通，保持现状不在这里换口径）。
                     return Ok(format!("{binder} == {text}"));
                 };
-                match scalar_match(subject, text)? {
+                match scalar_match(subject, text) {
                     // 恒不命中：模式常量与主语不同族。写成常量 `0` 而不是报错——
                     // 解释器对这种程序就是「不命中」，后端不该比基准更严格。
                     ScalarMatch::Never => Ok("0".to_string()),
@@ -7640,16 +7643,16 @@ mod pattern_constant_tests {
     fn boolean_subject_matches_only_boolean_constants() {
         use ScalarSubject::Boolean;
         assert!(matches!(
-            scalar_match(Boolean, "true").unwrap(),
+            scalar_match(Boolean, "true"),
             ScalarMatch::Integer(1)
         ));
         assert!(matches!(
-            scalar_match(Boolean, "false").unwrap(),
+            scalar_match(Boolean, "false"),
             ScalarMatch::Integer(0)
         ));
         // 严格相等：布尔值不与 1 / 0 这些**整数常量**相等。
         assert!(matches!(
-            scalar_match(Boolean, "1").unwrap(),
+            scalar_match(Boolean, "1"),
             ScalarMatch::Never
         ));
     }
@@ -7659,15 +7662,15 @@ mod pattern_constant_tests {
     fn number_subject_never_matches_an_integer_pattern() {
         use ScalarSubject::Number;
         assert!(matches!(
-            scalar_match(Number, "2").unwrap(),
+            scalar_match(Number, "2"),
             ScalarMatch::Never
         ));
         assert!(matches!(
-            scalar_match(Number, "2.0").unwrap(),
+            scalar_match(Number, "2.0"),
             ScalarMatch::Number(value) if value == 2.0
         ));
         assert!(matches!(
-            scalar_match(Number, "true").unwrap(),
+            scalar_match(Number, "true"),
             ScalarMatch::Never
         ));
     }
@@ -7676,29 +7679,36 @@ mod pattern_constant_tests {
     fn integer_subject_never_matches_a_float_pattern() {
         use ScalarSubject::Integer;
         assert!(matches!(
-            scalar_match(Integer, "1.5").unwrap(),
+            scalar_match(Integer, "1.5"),
             ScalarMatch::Never
         ));
         assert!(matches!(
-            scalar_match(Integer, "true").unwrap(),
+            scalar_match(Integer, "true"),
             ScalarMatch::Never
         ));
         assert!(matches!(
-            scalar_match(Integer, "1").unwrap(),
+            scalar_match(Integer, "1"),
             ScalarMatch::Integer(1)
         ));
     }
 
-    /// union 变体名只对 Integer 主语有意义；对 Boolean / Number **明确报错**——
-    /// 静默「恒不命中」会让拼错的变体名看起来像「就是没命中」。
+    /// union 变体名落在**非 union** 主语上：结论是「恒不命中」，不是报错。
+    ///
+    /// 解释器比的是 `Value` 枚举本身（`Value::Bool(true) != Value::Variant("Attack")`），
+    /// 所以它跑得通、走 `_`。后端若在这里报错，就是「run 能过、build 不过」——
+    /// 同一语言两种行为，比「拼错的变体名静默不命中」更糟。
     #[test]
-    fn variant_names_are_union_only() {
+    fn variant_names_never_match_non_union_subjects() {
         assert!(matches!(
-            scalar_match(ScalarSubject::Integer, "Attack").unwrap(),
+            scalar_match(ScalarSubject::Integer, "Attack"),
             ScalarMatch::Variant("Attack")
         ));
-        assert!(scalar_match(ScalarSubject::Boolean, "Attack").is_err());
-        assert!(scalar_match(ScalarSubject::Number, "Attack").is_err());
+        for subject in [ScalarSubject::Boolean, ScalarSubject::Number] {
+            assert!(
+                matches!(scalar_match(subject, "Attack"), ScalarMatch::Never),
+                "{subject:?} 上的变体名应当恒不命中"
+            );
+        }
     }
 
     /// 带引号的文本模式对任何标量主语都不命中（严格相等）。
@@ -7710,7 +7720,7 @@ mod pattern_constant_tests {
             ScalarSubject::Number,
         ] {
             assert!(
-                matches!(scalar_match(subject, "\"1\"").unwrap(), ScalarMatch::Never),
+                matches!(scalar_match(subject, "\"1\""), ScalarMatch::Never),
                 "{subject:?} 上的文本模式应当恒不命中"
             );
         }

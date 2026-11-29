@@ -697,6 +697,57 @@ fn union_switch_patterns_run_three_way() {
     run_three_way("union-switch-patterns", UNION_SWITCH_PATTERNS);
 }
 
+/// union 变体名落在**非 union** 的被匹配值上：解释器是「不命中」，后端必须同样不命中。
+///
+/// 这一条守的是「run 能过、build 不过」——同一语言两种行为。
+/// 修缺陷 1 / 2 的那一版里，`scalar_match` 对 Boolean / Number 主语上的变体名返回
+/// `Err`（理由是「说不清就 Err」），于是
+///
+/// ```henosis
+/// type Action = Attack | Defend
+/// let b = true
+/// print(switch b { Attack => "atk" _ => "other" })
+/// ```
+///
+/// `run` 走 `_` 印 `other`、`build` 却报错。判据回到解释器（`three-way.ps1` 写明它
+/// 是语义基准）：它比的是 `Value` 枚举本身，`Value::Bool(true) != Value::Variant(..)`，
+/// 结论就是**不命中**。后端不许比基准更严格。
+const VARIANT_PATTERN_ON_NON_UNION: &str = r#"type Action = Attack | Defend
+
+// 布尔主语
+let flag = true
+print(switch flag {
+    Attack => "atk"
+    _ => "other"
+})
+
+// 浮点主语
+let ratio = 1.5
+print(switch ratio {
+    Attack => "atk"
+    _ => "other"
+})
+
+// 值位置（`let label = switch …`）：与语句位置共用同一份判据
+let off = false
+let label = switch off {
+    Attack => "atk"
+    _ => "fallback"
+}
+print(label)
+"#;
+
+#[test]
+fn variant_pattern_on_non_union_runs_three_way() {
+    let expected = henosis::eval::run(VARIANT_PATTERN_ON_NON_UNION).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "other\nother\nfallback\n",
+        "解释器对非 union 主语上的变体名应当不命中"
+    );
+    run_three_way("variant-pattern-non-union", VARIANT_PATTERN_ON_NON_UNION);
+}
+
 /// 错误文本池：一个函数里同时存活 16 条 Time.parse 的错误文本。
 ///
 /// C 后端早前只有 4 个槽并按 % 4 轮转，第 5 条起会覆盖前面的——用户拿到的是**别人的**
