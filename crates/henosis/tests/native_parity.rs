@@ -646,6 +646,57 @@ fn number_switch_patterns_run_three_way() {
     run_three_way("number-switch-patterns", NUMBER_SWITCH_PATTERNS);
 }
 
+/// `switch` 模式位置上的 **union 变体名**。
+///
+/// 缺陷（2026-11-29）：C 后端只为**值位置**出现过的变体发 enum 成员
+/// （`Value::VariantValue` 登记），只写在模式里的变体从没进过表，于是
+/// `let a = Attack; switch a { Attack => … Defend => … }` 生成的
+/// `enum { Attack = 0 }` 缺 `Defend`，clang 报 undeclared identifier ——
+/// 报错指向生成的 C，离根因两跳。
+///
+/// 这里同时钉住「编号口径」：变体按**首次出现顺序**编号，两个后端各自只在
+/// 生成到那一处时登记——所以「值位置先出现」与「模式先出现」两种顺序
+/// 三路都必须是同一个答案。
+const UNION_SWITCH_PATTERNS: &str = r#"type Action = Attack | Defend | Potion
+
+// 值位置只出现 Attack：Defend / Potion 只在模式里
+let first = Attack
+print(switch first {
+    Attack => "attack"
+    Defend => "defend"
+    Potion => "potion"
+})
+
+// 同一个 union 的第二种值（这一支的变体也在模式里出现过）
+let second = Defend
+print(switch second {
+    Attack => "a"
+    Defend => "d"
+    Potion => "p"
+})
+
+// 变体先由函数体的值位置登记（函数先于 main 发射），模式在后面
+fn pick() -> Action {
+    Defend
+}
+print(switch pick() {
+    Attack => "call-a"
+    Defend => "call-d"
+    Potion => "call-p"
+})
+"#;
+
+#[test]
+fn union_switch_patterns_run_three_way() {
+    let expected = henosis::eval::run(UNION_SWITCH_PATTERNS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "attack\nd\ncall-d\n",
+        "解释器的 union 模式语义变了"
+    );
+    run_three_way("union-switch-patterns", UNION_SWITCH_PATTERNS);
+}
+
 /// 错误文本池：一个函数里同时存活 16 条 Time.parse 的错误文本。
 ///
 /// C 后端早前只有 4 个槽并按 % 4 轮转，第 5 条起会覆盖前面的——用户拿到的是**别人的**
