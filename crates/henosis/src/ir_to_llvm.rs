@@ -1924,10 +1924,16 @@ impl<'a> Generator<'a> {
         if let Some(tail) = &block.tail {
             let (code, ty) = self.emit_value(tail)?;
             if let Some(target) = self.current_return.clone() {
-                let code = self.promote(code, &ty, &target)?;
                 if target == "void" {
+                    // void 函数的块尾表达式只是副作用，求值后丢弃——**不能 promote**。
+                    //
+                    // 与 `ir_to_c::emit_body_with_returns` 的 void 分支同一条判据
+                    // （那里早就有这一支）。漏掉它的后果是 `promote(i32 -> void)`
+                    // 报「不支持的类型转换」：只要块尾是一个 void 调用就会踩到，
+                    // 例如返回值标注成 `-> None` 的闭包（`let f = say` 的包装闭包）。
                     self.line("ret void".to_string());
                 } else {
+                    let code = self.promote(code, &ty, &target)?;
                     self.line(format!("ret {target} {code}"));
                 }
             }
