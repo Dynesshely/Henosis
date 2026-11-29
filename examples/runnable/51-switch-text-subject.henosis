@@ -1,0 +1,48 @@
+// intent: switch 的模式在 MIR 里保留「字面量 / 裸名字 / .name」三种语义
+// shows: 文本主语上裸名字不命中 / 文本字面量按内容命中 / .name 常量模式按内容命中
+//
+// 三种模式以前都降成同一个 `Pattern::Constant(文本)`，后端只能看文本形状猜：
+// 于是文本主语上的裸名字 `Attack` 走了 `strcmp`，静默命中。
+type Action = Attack | Defend
+
+let s = "Attack"
+
+// 裸名字比的是 union 变体（`Value::Variant`），文本主语上恒不命中
+print(switch s {
+    Attack => "bare-name-hit"
+    _ => "bare-name-miss"
+})
+
+// 同一个文本，写成字面量就按内容命中
+print(switch s {
+    "Attack" => "literal-hit"
+    _ => "literal-miss"
+})
+
+// `.name` 是常量成员模式（比 `Value::Str`）：运行期拼出来的字符串也要命中
+fn classify(m: Text) -> Text {
+    switch m {
+        .get => "get"
+        .post => "post"
+        _ => "other"
+    }
+}
+print(classify(.get))
+print(classify(.post))
+print(classify(.dns))
+let parts = ["ge", "t"]
+print(classify(parts.join("")))
+
+// union 主语上的裸名字照常命中
+let a = Defend
+print(switch a {
+    Attack => "atk"
+    Defend => "def"
+})
+
+// 整数主语上的变体名不命中（静态类型的相等是严格相等）
+let n = 0
+print(switch n {
+    Attack => "int-hit"
+    _ => "int-miss"
+})
