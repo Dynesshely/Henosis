@@ -1,8 +1,8 @@
 //! 类型检查骨架（第一阶段：调用实参数目）。
 
 use crate::overload::{self, SigType as OverloadType};
-use crate::lexer::Token;
-use crate::parser::{Node, NodeKind};
+use crate::lexer::{Token, TokenKind};
+use crate::parser::{Node, NodeKind, ParseResult};
 use crate::symbols::{Resolution, SymbolTable, resolve};
 use std::collections::{HashMap, HashSet};
 
@@ -1230,12 +1230,303 @@ impl CallTyper {
 
     /// 调用点的位置实参类型（按源码顺序；具名实参同样按位置取值——解释器本来就是这么绑定的）。
     pub fn arg_types(&self, call: &Node) -> Vec<OverloadType> {
-        let env = self
-            .owners
-            .get(&call.start)
-            .and_then(|start| self.scopes.get(start))
-            .unwrap_or(&self.env);
-        call_arg_sig_types(call, env)
+        call_arg_sig_types(call, self.env_for(self.owners.get(&call.start).copied()))
+    }
+
+    /// 某个函数体（`owner` 是 `Fn` 节点起点）的类型环境；不在函数里就用文件级环境。
+    ///
+    /// 形参只活在各自函数的作用域里（`scopes`），不在全局 `env.vars` 里：
+    /// `infer_vty` 对 `Name` 只查 `env.vars`，拿错环境就会把别的函数同名变量的
+    /// 类型当成本函数的。
+    fn env_for(&self, owner: Option<usize>) -> &TyEnv {
+        owner
+            .and_then(|start| self.scopes.get(&start))
+            .unwrap_or(&self.env)
+    }
+
+    /// 把无注解形参的类型从调用点回填进各函数的作用域环境。
+    ///
+    /// 只在 `type_at` 里调用：后端的重载决议沿用 `new()` 的口径，不因为 hover
+    /// 的需求改变生成代码。规则与 0024 的「宁可漏报」一致：
+    ///
+    /// - 同名多条声明（重载）整组跳过——分不清调用点属于哪一条，就不猜；
+    /// - 所有调用点同位置的实参类型必须都推得出且完全一致，否则保持 Unknown；
+    /// - 回填后重跑该函数体的无注解绑定推导（`let y = x + 1` 这类要跟着动）。
+    fn infer_param_types_from_calls(&mut self, root: &Node) {
+        let mut decls: HashMap<&str, Vec<(usize, &Node)>> = HashMap::new();
+        collect_fn_decls(root, 0, &mut decls);
+        if decls.is_empty() {
+            return;
+        }
+        let mut sites: HashMap<String, Vec<Vec<Vty>>> = HashMap::new();
+        collect_call_sites(self, root, &mut sites);
+        if sites.is_empty() {
+            return;
+        }
+        let mut updates: Vec<(usize, &Node, String, Vty)> = Vec::new();
+        for (name, group) in &decls {
+            if group.len() != 1 {
+                continue;
+            }
+            let (start, fn_node) = group[0];
+            let Some(calls) = sites.get(&crate::overload::canonical_fn_name(name)) else {
+                continue;
+            };
+            let params: Vec<&Node> = fn_node
+                .children
+                .iter()
+                .filter(|c| c.kind == NodeKind::Param)
+                .collect();
+            for (index, param) in params.iter().enumerate() {
+                if vty_of_annotation(param).is_some() {
+                    continue;
+                }
+                let Some(param_name) = &param.text else {
+                    continue;
+                };
+                let mut inferred: Option<Vty> = None;
+                let mut consistent = true;
+                for args in calls {
+                    let Some(arg) = args.get(index) else {
+                        continue;
+                    };
+                    if !arg.is_concrete() {
+                        consistent = false;
+                        break;
+                    }
+                    match &inferred {
+                        None => inferred = Some(arg.clone()),
+                        Some(known) if known == arg => {}
+                        _ => {
+                            consistent = false;
+                            break;
+                        }
+                    }
+                }
+                if consistent {
+                    if let Some(ty) = inferred {
+                        updates.push((start, fn_node, param_name.clone(), ty));
+                    }
+                }
+            }
+        }
+        let mut touched: HashSet<usize> = HashSet::new();
+        for (owner, _, name, ty) in updates {
+            if let Some(scope) = self.scopes.get_mut(&owner) {
+                scope.vars.insert(name, ty);
+                touched.insert(owner);
+            }
+        }
+        // 形参类型变了，函数体里的无注解绑定要重新推一遍
+        for (start, fn_node) in decls.values().flatten().copied() {
+            if !touched.contains(&start) {
+                continue;
+            }
+            if let Some(scope) = self.scopes.get_mut(&start) {
+                infer_decls_in(fn_node, scope);
+            }
+        }
+    }
+}
+
+/// 顶层函数声明（`Fn` 节点，depth 1）：折叠名 -> 各条声明。
+///
+/// 类 / 接口里的同名方法属于各自类型，不能与顶层函数混成一组（与 `collect_ty_env` 同口径）。
+fn collect_fn_decls<'a>(
+    node: &'a Node,
+    depth: usize,
+    out: &mut HashMap<&'a str, Vec<(usize, &'a Node)>>,
+) {
+    if node.kind == NodeKind::Fn && depth == 1 {
+        if let Some(name) = node.text.as_deref() {
+            out.entry(name).or_default().push((node.start, node));
+        }
+    }
+    for child in &node.children {
+        collect_fn_decls(child, depth + 1, out);
+    }
+}
+
+/// 每个调用点按位置记录的实参类型（用**调用方**所在函数的环境推导）。
+fn collect_call_sites(typer: &CallTyper, node: &Node, out: &mut HashMap<String, Vec<Vec<Vty>>>) {
+    if node.kind == NodeKind::Call {
+        if let Some(callee) = node.children.first() {
+            if callee.kind == NodeKind::Name {
+                if let Some(name) = callee.text.as_deref() {
+                    let env = typer.env_for(typer.owners.get(&node.start).copied());
+                    let args: Vec<Vty> = node
+                        .children
+                        .iter()
+                        .skip(1)
+                        .filter(|c| c.kind == NodeKind::Param)
+                        .map(|p| {
+                            p.children
+                                .first()
+                                .map(|expr| infer_vty(expr, env))
+                                .unwrap_or(Vty::Unknown)
+                        })
+                        .collect();
+                    out.entry(crate::overload::canonical_fn_name(name))
+                        .or_default()
+                        .push(args);
+                }
+            }
+        }
+    }
+    for child in &node.children {
+        collect_call_sites(typer, child, out);
+    }
+}
+
+/// 光标位置上的推断结果：展示文本 + 该表达式覆盖的字节区间。
+#[derive(Debug, Clone, PartialEq)]
+pub struct InferredType {
+    /// 面向用户的类型文本（`Vty::describe` 的产物，如 `Map<Text, Integer>`）
+    pub text: String,
+    /// 表达式起点（字节）
+    pub start: usize,
+    /// 表达式终点（字节，不含）
+    pub end: usize,
+}
+
+/// 光标（字节偏移）所在位置的推断类型；推断不出来返回 `None`。
+///
+/// 节点定位策略（四步，顺序不能换）：
+///
+/// 1. **找最内层包含该字节的节点**：`Node::start`/`end` 是 token 下标不是字节，
+///    所以先用 token 表换算成字节区间，再顺着同时包含该字节的子节点一路往下走；
+/// 2. **按 owner 选环境**：走的时候记住所在函数（`Fn` 节点起点），用 `CallTyper::scopes`
+///    里该函数的环境调 `infer_vty`。**不能只用全局 `env`**——`infer_vty` 对 `Name`
+///    直接查 `env.vars`，不分作用域，`fn f(x)` 里的 `x` 会拿到别的函数同名变量的类型；
+/// 3. **只在一处允许往外爬**：最内层是调用点的被调名（`greet(ada)` 的 `greet`）时，
+///    名字本身推不出类型（它是函数，不是变量），外层 `Call` 的返回类型才是「这里是什么」。
+///    其余情况不往外爬——否则 `u` 会显示成 `u.name` 的类型，那是错的；
+/// 4. **整棵树都能确定才返回**（`is_concrete`）：`List<?>` 这种半成品是噪音，宁可不说。
+pub fn type_at(src: &str, parsed: &ParseResult, byte: usize) -> Option<InferredType> {
+    let mut typer = CallTyper::new(&parsed.root);
+    typer.infer_param_types_from_calls(&parsed.root);
+    let mut path = deepest_path(&parsed.root, &parsed.tokens, byte, None)?;
+    let mut inner: Option<&Node> = None;
+    while let Some((node, owner)) = path.pop() {
+        let env = typer.env_for(owner);
+        if let Some(ty) = infer_at_node(node, src, &parsed.tokens, byte, env) {
+            if ty.is_concrete() {
+                let (start, end) = node_bytes(node, &parsed.tokens).unwrap_or((byte, byte));
+                return Some(InferredType {
+                    text: ty.describe(),
+                    start,
+                    end,
+                });
+            }
+        }
+        // 第 3 步：只有「调用点的被调名」可以往外爬一层
+        let climb_ok = match inner {
+            None => true,
+            Some(child) => {
+                node.kind == NodeKind::Call
+                    && node
+                        .children
+                        .first()
+                        .map(|first| std::ptr::eq(first, child))
+                        .unwrap_or(false)
+            }
+        };
+        if !climb_ok {
+            break;
+        }
+        inner = Some(node);
+    }
+    None
+}
+
+/// 包含该字节的最深节点链（根 → 最内层）。字节落在节点区间外返回 `None`。
+fn deepest_path<'a>(
+    node: &'a Node,
+    tokens: &[Token],
+    byte: usize,
+    owner: Option<usize>,
+) -> Option<Vec<(&'a Node, Option<usize>)>> {
+    let (start, end) = node_bytes(node, tokens)?;
+    if byte < start || byte >= end {
+        return None;
+    }
+    let owner = if node.kind == NodeKind::Fn {
+        Some(node.start)
+    } else {
+        owner
+    };
+    let mut deepest: Option<Vec<(&'a Node, Option<usize>)>> = None;
+    for child in &node.children {
+        if let Some(mut chain) = deepest_path(child, tokens, byte, owner) {
+            if deepest
+                .as_ref()
+                .map(|best| chain.len() > best.len())
+                .unwrap_or(true)
+            {
+                deepest = Some(std::mem::take(&mut chain));
+            }
+        }
+    }
+    let mut path = vec![(node, owner)];
+    if let Some(mut deeper) = deepest {
+        path.append(&mut deeper);
+    }
+    Some(path)
+}
+
+/// 节点的字节区间（起止都取整 token，空白不算）。
+fn node_bytes(node: &Node, tokens: &[Token]) -> Option<(usize, usize)> {
+    if node.end <= node.start {
+        return None;
+    }
+    Some((tokens.get(node.start)?.start, tokens.get(node.end - 1)?.end))
+}
+
+/// 名字 token 的字节区间。声明 / 形参的名字不是子节点，得在节点区间里按原文找。
+fn name_bytes(node: &Node, src: &str, tokens: &[Token], name: &str) -> Option<(usize, usize)> {
+    for index in node.start..node.end.min(tokens.len()) {
+        let token = tokens.get(index)?;
+        if token.kind != TokenKind::Ident && token.kind != TokenKind::Backtick {
+            continue;
+        }
+        if src.get(token.start..token.end) == Some(name) {
+            return Some((token.start, token.end));
+        }
+    }
+    None
+}
+
+/// 在单个节点上推类型。非表达式节点只在「字节正好落在名字上」时给绑定类型：
+/// 光标停在 `let` / `fn` 关键字上不该显示这个声明的类型。
+fn infer_at_node(
+    node: &Node,
+    src: &str,
+    tokens: &[Token],
+    byte: usize,
+    env: &TyEnv,
+) -> Option<Vty> {
+    match node.kind {
+        NodeKind::Decl | NodeKind::Param => {
+            let name = node.text.as_ref()?;
+            let (start, end) = name_bytes(node, src, tokens, name)?;
+            if byte < start || byte >= end {
+                return None;
+            }
+            env.vars.get(name).cloned()
+        }
+        NodeKind::Literal
+        | NodeKind::Name
+        | NodeKind::Member
+        | NodeKind::Call
+        | NodeKind::MacroCall
+        | NodeKind::Index
+        | NodeKind::Binary
+        | NodeKind::Then
+        | NodeKind::Unary
+        | NodeKind::Postfix
+        | NodeKind::List
+        | NodeKind::Map => Some(infer_vty(node, env)),
+        _ => None,
     }
 }
 

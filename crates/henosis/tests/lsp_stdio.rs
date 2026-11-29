@@ -81,6 +81,40 @@ impl Client {
         }
     }
 
+    /// 发一次 `textDocument/hover`（真 JSON-RPC 往返），返回正文与覆盖范围。
+    ///
+    /// 每次都用同一个请求 id：`wait_for` 会把每条响应读到才返回，所以串行取值不会错配。
+    fn hover(&mut self, uri: &str, text: &str, byte: usize) -> Option<Hover> {
+        let (line, character) = position_of(text, byte);
+        self.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"textDocument/hover","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":{line},"character":{character}}}}}}}"#
+        ));
+        let message = self.wait_for("\"id\":9");
+        let parsed = henosis::json::parse(&message).expect("hover 响应不是合法 JSON");
+        let result = parsed.get("result")?;
+        if matches!(result, henosis::json::Json::Null) {
+            return None;
+        }
+        let markdown = result
+            .get("contents")
+            .and_then(|c| c.get("value"))
+            .and_then(|v| v.as_str())?
+            .to_string();
+        let range = result.get("range")?;
+        let pos = |key: &str| {
+            let p = range.get(key)?;
+            Some((
+                p.get("line")?.as_num()? as usize,
+                p.get("character")?.as_num()? as usize,
+            ))
+        };
+        Some(Hover {
+            markdown,
+            start: pos("start")?,
+            end: pos("end")?,
+        })
+    }
+
     /// initialize → initialized → didOpen，返回 publishDiagnostics 里的 diagnostics 数组。
     fn open(&mut self, uri: &str, text: &str) -> Vec<henosis::json::Json> {
         self.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}"#);
@@ -207,6 +241,163 @@ fn stdio_does_not_duplicate_partition_and_tuple_rules() {
     messages.sort();
     messages.dedup();
     assert_eq!(messages.len(), total, "同一条消息被发布了多次：{items:?}");
+}
+
+// ---- hover 的推断类型（阶段 2）----
+
+struct Hover {
+    markdown: String,
+    start: (usize, usize),
+    end: (usize, usize),
+}
+
+/// hover 里「推断类型」那一行（与实现里的渲染形态一致）。
+fn inferred_line(expected: &str) -> String {
+    format!("推断类型：`{expected}`")
+}
+
+/// 六类位置各一条：成员访问 / 调用结果 / 无注解绑定 / 无注解形参 / 算术 / 集合字面量。
+///
+/// 语料是**一个文件**：推断必须按光标所在函数的作用域算（`takes` 的形参 `x` 只能在
+/// `takes` 体内拿到 `Integer`），单点单测测不出这类串味。
+#[test]
+fn stdio_hover_shows_inferred_types_for_six_positions() {
+    let text = r#"record User {
+    name: Text
+    age: Integer
+}
+
+fn greet(u: User) -> Text => u.name
+
+fn takes(x) -> Integer => x
+
+let ada = User(name: "ada", age: 36)
+let a = 1
+let sum = a + 1
+let xs = [1, 2, 3]
+let m = { "k": 1 }
+
+print(greet(ada))
+print(takes(42))
+"#;
+    let uri = "file:///stdio-hover-types.henosis";
+    let mut client = Client::start();
+    client.open(uri, text);
+    let cases: Vec<(&str, usize, &str)> = vec![
+        ("成员访问 u.name 的 name", text.find("u.name").unwrap() + 2, "Text"),
+        ("调用结果 greet(ada) 的 greet", text.rfind("greet(").unwrap(), "Text"),
+        ("无注解绑定 let ada 的 ada", text.find("let ada").unwrap() + 4, "User"),
+        ("无注解形参 fn takes(x) 的 x", text.find("takes(x)").unwrap() + 6, "Integer"),
+        ("算术 a + 1 的 +", text.find("a + 1").unwrap() + 2, "Integer"),
+        ("列表字面量 [1, 2, 3] 的 [", text.find("[1, 2, 3]").unwrap(), "List<Integer>"),
+        ("映射字面量 { \"k\": 1 } 的 {", text.find("{ \"k\": 1 }").unwrap(), "Map<Text, Integer>"),
+    ];
+    for (label, byte, expected) in cases {
+        let hover = client
+            .hover(uri, text, byte)
+            .unwrap_or_else(|| panic!("{label}：hover 返回 null"));
+        assert!(
+            hover.markdown.contains(&inferred_line(expected)),
+            "{label}：期望 {}，实际 {}",
+            inferred_line(expected),
+            hover.markdown
+        );
+        assert!(
+            hover.end > hover.start,
+            "{label}：hover 的 range 是零宽 {:?}",
+            (hover.start, hover.end)
+        );
+    }
+
+    // 声明形态与推断类型必须是两段（0037 的教训：同一处显示两个东西会分不清）
+    let ada = client
+        .hover(uri, text, text.find("let ada").unwrap() + 4)
+        .expect("ada 有 hover");
+    let separator = ada.markdown.find("---").expect("推断类型前应有分隔线");
+    let line = ada
+        .markdown
+        .find(&inferred_line("User"))
+        .expect("ada 应显示推断类型 User");
+    assert!(separator < line, "推断类型没有单起一段：{}", ada.markdown);
+}
+
+/// 作用域隔离：两个函数的同名形参各拿各的类型，全局同名的 let x 不许串进来。
+#[test]
+fn stdio_hover_keeps_function_scopes_apart() {
+    // 全局有个 x: Text，wide 的形参也叫 x 但是 Integer —— 只用全局 env 就会拿成 Text。
+    let text = r#"let x: Text = "global"
+
+fn wide(x: Integer) -> Integer => x
+
+fn tall(x: Text) -> Text => x
+"#;
+    let uri = "file:///stdio-hover-scopes.henosis";
+    let mut client = Client::start();
+    client.open(uri, text);
+
+    let wide = text.find("=> x").unwrap() + 3;
+    let tall = text.rfind("=> x").unwrap() + 3;
+    for (label, byte, expected) in [
+        ("wide 体内的 x", wide, "Integer"),
+        ("tall 体内的 x", tall, "Text"),
+    ] {
+        let hover = client
+            .hover(uri, text, byte)
+            .unwrap_or_else(|| panic!("{label}：hover 返回 null"));
+        assert!(
+            hover.markdown.contains(&inferred_line(expected)),
+            "{label}：期望 {}，实际 {}",
+            inferred_line(expected),
+            hover.markdown
+        );
+    }
+}
+
+/// 推不出来（Unknown / 半成品泛型）时**不显示**「推断类型」那一行：未知不是信息。
+#[test]
+fn stdio_hover_omits_the_line_when_the_type_is_unknown() {
+    // empty 是空列表（List<?>），w 的初值 print(...) 没有可当类型的返回值
+    let text = "let empty = []\nlet w = print(1)\n";
+    let uri = "file:///stdio-hover-unknown.henosis";
+    let mut client = Client::start();
+    client.open(uri, text);
+    for (label, byte) in [
+        ("空列表绑定 empty", text.find("let empty").unwrap() + 4),
+        ("无类型返回值 w", text.find("let w").unwrap() + 4),
+    ] {
+        let hover = client
+            .hover(uri, text, byte)
+            .unwrap_or_else(|| panic!("{label}：声明的 hover 不该是 null"));
+        assert!(
+            !hover.markdown.contains("推断类型"),
+            "{label}：Unknown 不该显示推断类型，实际 {}",
+            hover.markdown
+        );
+        // 声明形态仍在（少一行推断，不是少整条 hover）
+        assert!(hover.markdown.contains("binding"), "{}", hover.markdown);
+    }
+}
+
+/// 光标落在空白上不给推断（否则行尾 / 缩进位置会随机冒出一个类型）；
+/// 落在语法符号上则给出所在表达式的类型。
+#[test]
+fn stdio_hover_only_offers_a_type_on_a_real_symbol() {
+    // 加号后故意多一个空格：那个位置的表达式推得出来（Integer），但光标不在符号上
+    let text = "let a = 1\nlet sum = a +  1\n";
+    let uri = "file:///stdio-hover-symbols.henosis";
+    let mut client = Client::start();
+    client.open(uri, text);
+    let plus = text.find("a +").unwrap() + 2;
+    assert!(
+        client.hover(uri, text, plus + 1).is_none(),
+        "空白位置不该给推断"
+    );
+    let on_plus = client.hover(uri, text, plus).expect("加号上应有推断");
+    assert!(
+        on_plus.markdown.contains(&inferred_line("Integer")),
+        "{}",
+        on_plus.markdown
+    );
 }
 
 /// lint 自己的诊断（命名 / 未使用）不能因为合并而丢失。

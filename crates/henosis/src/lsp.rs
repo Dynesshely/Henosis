@@ -366,29 +366,61 @@ fn handle(
             if let Some((start, end, markdown)) = multiword_hover(text, byte) {
                 return vec![hover_response(id, text, start, end, &markdown)];
             }
+            // parse + collect 每次请求只做一遍：符号查询、AST 回查与类型推断共用这一份。
+            let parsed = parse(text);
+            let table = collect(&parsed.root);
+            let inferred = check::type_at(text, &parsed, byte);
             match word_at(text, byte) {
                 Some((start, end, word)) => {
                     // 内建词法要知道前一个字符：`.trace` 这类选项集成员只在点号后成立。
                     let prev = text[..start].chars().next_back();
-                    // parse + collect 每次请求只做一遍：符号查询与 AST 回查共用这一份。
-                    let parsed = parse(text);
-                    let table = collect(&parsed.root);
                     match find_symbol(&parsed, &table, text, &word, start) {
-                        Some(hit) => vec![hover_response(
-                            id,
-                            text,
-                            start,
-                            end,
-                            &symbol_hover_markdown(&hit, &word),
-                        )],
+                        Some(hit) => {
+                            let markdown = symbol_hover_markdown(&hit, &word);
+                            vec![hover_response(
+                                id,
+                                text,
+                                start,
+                                end,
+                                &with_inferred_type(&markdown, inferred.as_ref()),
+                            )]
+                        }
                         // 声明里找不到（关键字 / 内建类型 / 内建函数 / 日志级别）时回落到内建词法表。
                         None => match builtin_hover(&word, prev) {
                             Some(markdown) => vec![hover_response(id, text, start, end, &markdown)],
-                            None => vec![respond(id, Json::Null)],
+                            // 既没有声明也没有内建文案：退到「这里的表达式是什么类型」
+                            None => match inferred {
+                                Some(ty) => vec![hover_response(
+                                    id,
+                                    text,
+                                    ty.start,
+                                    ty.end,
+                                    &inferred_type_markdown(&ty.text),
+                                )],
+                                None => vec![respond(id, Json::Null)],
+                            },
                         },
                     }
                 }
-                None => vec![respond(id, Json::Null)],
+                // 光标不在标识符上：语法符号（`+` / `[` / `{` …）也给出所在表达式的推断类型。
+                // 空白不算——否则行尾 / 缩进这种位置会随机冒出一个类型。
+                None => {
+                    let on_symbol = text[byte..]
+                        .chars()
+                        .next()
+                        .map(|c| !c.is_whitespace())
+                        .unwrap_or(false);
+                    match (on_symbol, inferred) {
+                        (true, Some(ty)) => vec![hover_response(
+                            id,
+                            text,
+                            ty.start,
+                            ty.end,
+                            &inferred_type_markdown(&ty.text),
+                        )],
+                        _ => vec![respond(id, Json::Null)],
+                    }
+                }
             }
         }
         "textDocument/definition" => {
@@ -1956,6 +1988,23 @@ fn symbol_hover_markdown(hit: &SymbolHit, word: &str) -> String {
         value.push_str(&format!("\n// 另有 {others} 个重载"));
     }
     format!("```henosis\n{value}\n```")
+}
+
+/// 把「推断类型」追加到声明形态后面。
+///
+/// 单起一段而不是塞进签名：签名讲「声明是什么」，推断讲「这里是什么」——
+/// 两个语义塞在一起，用户分不清哪一段说的是哪个（0037 的教训）。
+/// 推断不出来（`check::type_at` 返回 None）时原样返回，不显示 `Unknown`。
+fn with_inferred_type(markdown: &str, inferred: Option<&check::InferredType>) -> String {
+    match inferred {
+        Some(ty) => format!("{markdown}\n\n---\n\n推断类型：`{}`", ty.text),
+        None => markdown.to_string(),
+    }
+}
+
+/// 只有推断类型、没有声明的 hover 正文（光标落在表达式 / 字面量上时）。
+fn inferred_type_markdown(text: &str) -> String {
+    format!("推断类型：`{text}`")
 }
 
 /// hover 响应的统一外壳：Markdown 正文 + 覆盖光标所在词的范围。
