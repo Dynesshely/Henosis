@@ -72,5 +72,6 @@
 39-comptime-statement.henosis 13 6
 40-closure-alias.henosis 24 13
 41-function-values.henosis 23 6
+42-text-concat.henosis 15 9
 main.henosis 0 4
 math.henosis 4 0

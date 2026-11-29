@@ -1,0 +1,34 @@
+// intent: 文本拼接——`+` 对两侧都是 Text 时是**字符串拼接**，不是算术
+// shows: Text + Text / 函数返回值再拼 / 循环累积 / 与插值的同一套运行时
+fn greet(name: Text) -> Text => "hi " + name
+
+fn tag(prefix: Text, value: Text) -> Text => prefix + ":" + value
+
+fn main() {
+    let name: Text = "ada"
+    print(greet(name))
+
+    // 多个 `+` 左结合：每一次都拼到同一个 fmt 池槽里
+    print("a" + "b" + "c")
+    print(tag("id", "42"))
+
+    // 拼接结果是普通 Text：可以赋值、可以按内容比较
+    let joined: Text = name + "!"
+    print(joined)
+    print(joined == "ada!")
+
+    // 循环里累积：文本在运行时拼接（不是编译期常量折叠）
+    var acc: Text = ""
+    for i in 0..3 {
+        acc = acc + "x"
+    }
+    print(acc)
+
+    // 操作数来自别处（列表元素 / 方法返回值 / 另一处拼接）
+    let items: List<Text> = ["p", "q"]
+    print("[" + items[0] + "]")
+    print(name.to(.upper) + "|" + acc)
+
+    // 插值是另一条路径，结果与拼接一致
+    print("{items[0]}{items[1]} and {joined}")
+}
