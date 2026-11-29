@@ -3613,8 +3613,10 @@ impl<'a> Generator<'a> {
         // 否则文本会一路落进下面的整数分支，报出与事实无关的
         // `i8* -> i64`（连 `fn greet(name: Text) -> Text => "hi " + name` 都编不过）。
         //
-        // 判据与 `ir_to_c::emit_value` 的 `text_concat` *同一条*：任一边是文本就按拼接
-        // 走，但**两侧都必须是文本**；混排（文本 + 整数）两边都明确报错，不各自猜一个。
+        // 判据与 `ir_to_c::emit_value` 的 `text_concat` *同一条*：**任一边是文本**就按拼接
+        // 走。混排（`"n=" + n`）按解释器的口径拼（解释器的 `add` 是「任一边是 Str 就按
+        // Display 拼」），两侧各自走与插值同一套追加分派——以前这里要求两侧都是 i8*，
+        // 于是同一行程序 `run` 印 `n=5`、`build` 编不过。
         if matches!(op, BinOp::Add) && (left_ty == "i8*" || right_ty == "i8*") {
             return self.emit_text_concat(left_code, left_ty, right_code, right_ty);
         }
@@ -3713,16 +3715,16 @@ impl<'a> Generator<'a> {
         }
     }
 
-    /// 文本拼接 `a + b` → 一个 `i8*`：`hi_fmt_begin` 取一个池槽，两次 `hi_fmt_str`。
+    /// 文本拼接 `a + b` → 一个 `i8*`：`hi_fmt_begin` 取一个池槽，两侧各自追加。
     ///
-    /// 生成形态与 `ir_to_c` 的 `text_concat` **逐字对应**
-    /// （`({ char *t = hi_fmt_begin(); hi_fmt_str(t, a); hi_fmt_str(t, b); t; })`）：
+    /// 生成形态与 `ir_to_c` 的 `emit_text_concat` **逐字对应**：
     /// 同一个运行时、同一套缓冲池，所以两条路径不会在「拼出来的文本」上分叉，
     /// 也不需要在运行时里为 LLVM 另加一个拼接函数。
     ///
-    /// 混排（文本 + 非文本）在语言层没有定义：`ir_to_c` 报
-    /// 「不支持文本与非文本相加（…混排请用插值）」，这里给同一句结论——
-    /// **报错要指对地方**，不能让调用方看到 `i8* -> i64` 这种类型转换错误。
+    /// 追加分派复用 `fmt_append`——那是插值用的**同一份**实现。以前这里要求两侧都是
+    /// `i8*`，混排（文本 + 整数）直接报错；而解释器的 `add` 是「任一边是 Str 就按
+    /// Display 拼」（`print("n=" + n)` 印 `n=5`），于是同一行程序 `run` 能跑、
+    /// `build` 编不过。
     fn emit_text_concat(
         &mut self,
         left: String,
@@ -3730,19 +3732,81 @@ impl<'a> Generator<'a> {
         right: String,
         right_ty: &str,
     ) -> Result<(String, String), String> {
-        if left_ty != "i8*" || right_ty != "i8*" {
-            return Err(format!(
-                "ir_to_llvm 不支持文本与非文本相加（{left_ty} + {right_ty}；\
-                 文本拼接要求两侧都是 Text；混排请用插值 \"{{x}}\"）"
-            ));
-        }
         self.declare("declare i8* @hi_fmt_begin()");
-        self.declare("declare void @hi_fmt_str(i8*, i8*)");
         let buffer = self.temp();
         self.line(format!("{buffer} = call i8* @hi_fmt_begin()"));
-        self.line(format!("call void @hi_fmt_str(i8* {buffer}, i8* {left})"));
-        self.line(format!("call void @hi_fmt_str(i8* {buffer}, i8* {right})"));
+        self.fmt_append(&buffer, &left, left_ty)?;
+        self.fmt_append(&buffer, &right, right_ty)?;
         Ok((buffer, "i8*".to_string()))
+    }
+
+    /// 把一个已求值的操作数追加进 fmt 池：**文本 `+` 与插值共用的唯一分派**。
+    ///
+    /// 认得的类型与运行时 `hi_fmt_*` 系列一一对应；其余类型明确报错，不退回按整数
+    /// 追加（那会把容器 / 记录按指针低位写进文本）。
+    fn fmt_append(&mut self, buffer: &str, code: &str, ty: &str) -> Result<(), String> {
+        match ty {
+            "i8*" => {
+                self.declare("declare void @hi_fmt_str(i8*, i8*)");
+                self.line(format!("call void @hi_fmt_str(i8* {buffer}, i8* {code})"));
+            }
+            // 插值里的 `JsonError`：拼它的 `message`（`e.path` 才是路径）。
+            "%hi_json_error" => {
+                let slot = self.spill("%hi_json_error", code);
+                let message = self.field_value("%hi_json_error", &slot, 0, "i8*");
+                self.declare("declare void @hi_fmt_str(i8*, i8*)");
+                self.line(format!(
+                    "call void @hi_fmt_str(i8* {buffer}, i8* {message})"
+                ));
+            }
+            // 可选整数：`null` 或数字，文本由运行时的 `hi_fmt_opt_int` 给。
+            "%hi_opt_int" => {
+                let slot = self.spill("%hi_opt_int", code);
+                let has = self.field_value("%hi_opt_int", &slot, 0, "i32");
+                let value = self.field_value("%hi_opt_int", &slot, 1, "i64");
+                self.declare("declare void @hi_fmt_opt_int(i8*, i32, i64)");
+                self.line(format!(
+                    "call void @hi_fmt_opt_int(i8* {buffer}, i32 {has}, i64 {value})"
+                ));
+            }
+            // 可选文本：`null` 或原文（与 C 侧的 `hi_fmt_opt_str` 同一套文本）。
+            "%hi_opt_str" => {
+                let slot = self.spill("%hi_opt_str", code);
+                let has = self.field_value("%hi_opt_str", &slot, 0, "i32");
+                let value = self.field_value("%hi_opt_str", &slot, 1, "i8*");
+                self.declare("declare void @hi_fmt_opt_str(i8*, i32, i8*)");
+                self.line(format!(
+                    "call void @hi_fmt_opt_str(i8* {buffer}, i32 {has}, i8* {value})"
+                ));
+            }
+            "i64" => {
+                self.declare("declare void @hi_fmt_int(i8*, i64)");
+                self.line(format!("call void @hi_fmt_int(i8* {buffer}, i64 {code})"));
+            }
+            // 布尔：走 `hi_fmt_bool`（true / false），不是 `hi_fmt_int`。
+            //
+            // 这里曾经把 i32 放宽成 i64 交给 `hi_fmt_int`，于是
+            // `let s = "{a}"`（a = 1 < 2）印成 1 而 `print(a)` 印 true——
+            // 同一份语义在一个程序里两种结果（0034 §6.1 第五例）。
+            // 运行时 `hi_fmt_bool` 与 `hi_print_bool` 是同一套文本。
+            "i32" => {
+                self.declare("declare void @hi_fmt_bool(i8*, i32)");
+                self.line(format!("call void @hi_fmt_bool(i8* {buffer}, i32 {code})"));
+            }
+            "double" => {
+                self.declare("declare void @hi_fmt_float(i8*, double)");
+                self.line(format!(
+                    "call void @hi_fmt_float(i8* {buffer}, double {code})"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "文本拼接 / 插值不支持该值类型：{other}（只支持 Text、Integer、\
+                     Number、Boolean 与可选值）"
+                ))
+            }
+        }
+        Ok(())
     }
 
     /// `a ?? b`：左值是可选的聚合，按「有没有命中」选左载荷还是右值。
@@ -6702,73 +6766,9 @@ impl<'a> Generator<'a> {
                     ));
                 }
                 crate::ir::InterpPart::Value(value) => {
+                    // 追加分派与文本 `+` 共用 `fmt_append`——同一件事不再有第二份实现。
                     let (code, ty) = self.emit_value(value)?;
-                    match ty.as_str() {
-                        "i8*" => {
-                            self.declare("declare void @hi_fmt_str(i8*, i8*)");
-                            self.line(format!(
-                                "call void @hi_fmt_str(i8* {buffer}, i8* {code})"
-                            ));
-                        }
-                        // 插值里的 `JsonError`：拼它的 `message`（`e.path` 才是路径）。
-                        "%hi_json_error" => {
-                            let slot = self.spill("%hi_json_error", &code);
-                            let message = self.field_value("%hi_json_error", &slot, 0, "i8*");
-                            self.declare("declare void @hi_fmt_str(i8*, i8*)");
-                            self.line(format!(
-                                "call void @hi_fmt_str(i8* {buffer}, i8* {message})"
-                            ));
-                        }
-                        // 可选整数：`null` 或数字，文本由运行时的 `hi_fmt_opt_int` 给。
-                        "%hi_opt_int" => {
-                            let slot = self.spill("%hi_opt_int", &code);
-                            let has = self.field_value("%hi_opt_int", &slot, 0, "i32");
-                            let value = self.field_value("%hi_opt_int", &slot, 1, "i64");
-                            self.declare("declare void @hi_fmt_opt_int(i8*, i32, i64)");
-                            self.line(format!(
-                                "call void @hi_fmt_opt_int(i8* {buffer}, i32 {has}, i64 {value})"
-                            ));
-                        }
-                        // 可选文本：`null` 或原文（与 C 侧的 `hi_fmt_opt_str` 同一套文本）。
-                        "%hi_opt_str" => {
-                            let slot = self.spill("%hi_opt_str", &code);
-                            let has = self.field_value("%hi_opt_str", &slot, 0, "i32");
-                            let value = self.field_value("%hi_opt_str", &slot, 1, "i8*");
-                            self.declare("declare void @hi_fmt_opt_str(i8*, i32, i8*)");
-                            self.line(format!(
-                                "call void @hi_fmt_opt_str(i8* {buffer}, i32 {has}, i8* {value})"
-                            ));
-                        }
-                        "i64" => {
-                            self.declare("declare void @hi_fmt_int(i8*, i64)");
-                            self.line(format!(
-                                "call void @hi_fmt_int(i8* {buffer}, i64 {code})"
-                            ));
-                        }
-                        "i32" => {
-                            // 布尔：走 `hi_fmt_bool`（true / false），不是 `hi_fmt_int`。
-                            //
-                            // 原来在这里把 i32 放宽成 i64 交给 `hi_fmt_int`，于是
-                            // `let s = "{a}"`（a = 1 < 2）印成 1 而 `print(a)` 印 true——
-                            // 同一份语义在一个程序里两种结果（0034 §6.1 第五例）。
-                            // 运行时 `hi_fmt_bool` 与 `hi_print_bool` 是同一套文本。
-                            self.declare("declare void @hi_fmt_bool(i8*, i32)");
-                            self.line(format!(
-                                "call void @hi_fmt_bool(i8* {buffer}, i32 {code})"
-                            ));
-                        }
-                        "double" => {
-                            self.declare("declare void @hi_fmt_float(i8*, double)");
-                            self.line(format!(
-                                "call void @hi_fmt_float(i8* {buffer}, double {code})"
-                            ));
-                        }
-                        other => {
-                            return Err(format!(
-                                "ir_to_llvm 的插值不支持该值类型：{other}"
-                            ))
-                        }
-                    }
+                    self.fmt_append(&buffer, &code, &ty)?;
                 }
             }
         }

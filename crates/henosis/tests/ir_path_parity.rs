@@ -621,16 +621,47 @@ fn printing_text_concat_selects_the_string_printer() {
     );
 }
 
-/// 文本与非文本相加必须**明确报错**，不能猜（LLVM 路径报类型转换）。
+/// 混排（`Text + Integer`）按解释器的 Display 口径拼，**不再拒绝**。
+///
+/// 缺陷背景：解释器的 `add` 从第一天起就是「任一边是 Str 就 `format!("{a}{b}")`」，
+/// 而两个后端各自报错——同一行程序 `run` 印 `n=5`、`build` 编不过。现在数值侧走
+/// `hi_fmt_int` 追加，与插值（`"{n}"`）同一套运行时。
 #[test]
-fn mixed_text_and_number_addition_is_rejected_loudly() {
-    let src = "fn f(a: String) -> String => a + 1\n\nprint(f(\"x\"))\n";
+fn mixed_text_and_number_addition_concatenates_by_display() {
+    let src = "fn f(a: String, n: Integer) -> String => a + n\n\nprint(f(\"n=\", 5))\n";
+    let mir = henosis::lower::lower_source(src).expect("下降应当成功");
+    let generated = henosis::ir_to_c::compile(&mir).expect("文本 + 整数必须能在 C 路径上生成");
+    assert!(
+        generated.contains("hi_fmt_str("),
+        "文本侧应当落成 hi_fmt_str 追加，实际产物：\n{generated}"
+    );
+    assert!(
+        generated.contains("hi_fmt_int("),
+        "整数侧应当落成 hi_fmt_int 追加，实际产物：\n{generated}"
+    );
+    // 绝不能退化成指针加法 / 类型转换。
+    assert!(
+        !generated.contains("(a + n)") && !generated.contains("(a+n)"),
+        "混排拼接退化成了算术：\n{generated}"
+    );
+}
+
+/// 没有追加器的类型（容器 / 记录）必须**明确报错**，不能猜。
+///
+/// 这是「放开混排」的边界，与字符串插值**完全相同**：运行时的 `hi_fmt_*` 只有
+/// Text / Integer / Number / Boolean / 可选值，容器没有对应的追加器。
+#[test]
+fn text_concat_with_container_is_rejected_loudly() {
+    let src = "let xs = [1, 2]\nprint(\"x=\" + xs)\n";
     let mir = henosis::lower::lower_source(src).expect("下降应当成功");
     let error = match henosis::ir_to_c::compile(&mir) {
-        Ok(c) => panic!("文本 + 整数应当报错，却生成了：\n{c}"),
+        Ok(c) => panic!("文本 + 列表应当报错，却生成了：\n{c}"),
         Err(error) => error,
     };
-    assert!(!error.is_empty(), "报错文案不能为空");
+    assert!(
+        error.contains("文本拼接 / 插值不支持"),
+        "报错没有指对地方：{error}"
+    );
 }
 
 /// 嵌套块里的闭包绑定**不能被发成普通变量**（审计 §4 P0-3 的原程序）。
