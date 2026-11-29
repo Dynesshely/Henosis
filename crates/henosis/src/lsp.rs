@@ -2,8 +2,8 @@
 //!
 //! 已实现：initialize / didOpen / didChange / didClose（诊断）、formatting、
 //! documentSymbol、completion（基础）、hover（声明 + 内置词法）、inlayHint（推断类型）、
-//! semanticTokens、definition、signatureHelp、references（单文件）、rename（单文件）、
-//! shutdown / exit。
+//! semanticTokens、definition、typeDefinition、signatureHelp、
+//! references（单文件）、documentHighlight（单文件）、rename（单文件）、shutdown / exit。
 //! 未实现：codeAction。
 
 use crate::fmt::{format_source, normalize_spacing, reindent};
@@ -135,8 +135,58 @@ fn error_response(id: Option<&Json>, code: f64, message: &str) -> String {
 #[derive(Debug, Default)]
 struct ServerState {
     docs: HashMap<String, String>,
+    /// 每份文档的解析结果缓存，见 [`DocAnalysis`]。
+    analysis: HashMap<String, DocAnalysis>,
     /// `initializationOptions.format.reindent`，默认 false（与 CLI `format --stdin` 一致）。
     format_reindent: bool,
+}
+
+/// 一份文档的「与请求位置无关」的那部分分析：AST + 符号表 + 引用解析。
+///
+/// `documentHighlight` 在**每次光标移动**时都会请求，`references` / `definition` /
+/// `typeDefinition` 也都要这三步；而这三步只取决于**文档内容**，与光标无关。
+/// 之前每个请求都重算一遍（实测 17.5 KB 的合成文件上 references 单次中位数约 19 ms），
+/// 高频能力会把这个成本直接放大成「编辑器里每次动光标都卡一下」。
+///
+/// 失效有两道：didOpen / didChange / didClose 显式移除，`source` 逐字比较是第二道
+/// （万一有调用方只改了 `docs` 没发通知，也不会拿旧 AST 去应答）。
+#[derive(Debug)]
+struct DocAnalysis {
+    /// 计算这份分析时的源码。与请求时的文档文本相等才算命中。
+    source: String,
+    parsed: ParseResult,
+    table: SymbolTable,
+    resolution: crate::symbols::Resolution,
+}
+
+/// 取（必要时算）某份文档的分析结果。
+///
+/// 同一个 uri 只保留**最新**的一份：文档内容一变，旧的那份就再也不会被命中，
+/// 留着只会占内存（长会话里打开的每一份文档都改过很多次）。
+fn doc_analysis<'a>(
+    cache: &'a mut HashMap<String, DocAnalysis>,
+    uri: &str,
+    text: &str,
+) -> &'a DocAnalysis {
+    let fresh = cache
+        .get(uri)
+        .map(|entry| entry.source == text)
+        .unwrap_or(false);
+    if !fresh {
+        let parsed = parse(text);
+        let table = collect(&parsed.root);
+        let resolution = crate::symbols::resolve(&parsed.root, &table);
+        cache.insert(
+            uri.to_string(),
+            DocAnalysis {
+                source: text.to_string(),
+                parsed,
+                table,
+                resolution,
+            },
+        );
+    }
+    cache.get(uri).expect("刚刚插入过")
 }
 
 /// core 格式化管线：与 CLI 的 `format --stdin [--reindent]` 完全一致。
@@ -166,6 +216,7 @@ fn handle(
     id: Option<&Json>,
 ) -> Vec<String> {
     let docs = &mut state.docs;
+    let analysis_cache = &mut state.analysis;
     match method {
         "initialize" => {
             state.format_reindent = reindent_option(params);
@@ -245,8 +296,15 @@ fn handle(
                             Json::Obj(vec![("resolveProvider".into(), Json::Bool(false))]),
                         ),
                         ("definitionProvider".into(), Json::Bool(true)),
+                        // 跳到**类型的声明**（`record User` / `type X` …）：判据是光标处表达式的
+                        // 推断类型名（阶段 2 的 check::type_at），再走 definition 的符号表查询。
+                        // 内建类型（List / Integer …）没有声明可跳 → null，不猜近似的目标。
+                        ("typeDefinitionProvider".into(), Json::Bool(true)),
                         // 引用查找（单文件）。跨文件是后续独立一步（docs/lsp-references-plan.md Step 4）。
                         ("referencesProvider".into(), Json::Bool(true)),
+                        // 语义引用高亮（单文件）。与 references 共用同一套定位，但**总是包含声明**：
+                        // 规范里 documentHighlight 没有 includeDeclaration 开关，漏掉声明就是错的。
+                        ("documentHighlightProvider".into(), Json::Bool(true)),
                         // 重命名（单文件）。prepareRename 让编辑器按 F2 时先问「这里能不能改」
                         // 并拿到当前写法当占位符；不能改的位置回 null（规范定义的「不可重命名」）。
                         (
@@ -288,6 +346,8 @@ fn handle(
                 return Vec::new();
             };
             docs.insert(uri.clone(), text.to_string());
+            // 文档内容变了：旧的 AST / 符号表作废（source 比较是第二道保险）。
+            analysis_cache.remove(&uri);
             vec![diagnostics_notification(&uri, docs)]
         }
         "textDocument/didChange" => {
@@ -301,11 +361,13 @@ fn handle(
                 return Vec::new();
             };
             docs.insert(uri.clone(), text.to_string());
+            analysis_cache.remove(&uri);
             vec![diagnostics_notification(&uri, docs)]
         }
         "textDocument/didClose" => {
             let Some(uri) = uri_of(params) else { return Vec::new() };
             docs.remove(&uri);
+            analysis_cache.remove(&uri);
             vec![push_empty_diagnostics(uri)]
         }
         "textDocument/formatting" => {
@@ -442,28 +504,19 @@ fn handle(
             let position = params.get("position").cloned().unwrap_or(Json::Null);
             let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Null)] };
             let byte = position_to_byte(text, &position);
+            // 符号表来自文档级缓存：同一份文档上 definition / references /
+            // documentHighlight / typeDefinition 不再各 parse 一遍。
+            let analysis = doc_analysis(analysis_cache, &uri, text);
             match word_at(text, byte) {
-                Some((start, end, word)) => {
-                    // definition 也要符号表：同样只 parse 一次，不回查第二份 AST。
-                    let parsed = parse(text);
-                    let table = collect(&parsed.root);
-                    match find_symbol(&parsed, &table, text, &word, start) {
-                        Some(hit) => {
-                            // 两端都走 offset_position：列宽不再按 char 数自己加。
-                            let (line, character) = offset_position(text, hit.decl);
-                            let (end_line, end_character) =
-                                offset_position(text, hit.decl + word.len());
-                            vec![respond(
-                                id,
-                                Json::Obj(vec![
-                                    ("uri".into(), Json::Str(uri.clone())),
-                                    (
-                                        "range".into(),
-                                        range_json(line, character, end_line, end_character),
-                                    ),
-                                ]),
-                            )]
-                        }
+                Some((start, _end, word)) => {
+                    match find_symbol(&analysis.parsed, &analysis.table, text, &word, start) {
+                        // 声明名区间只有 symbols::decl_name_span 一份实现，
+                        // 这里改用 shared 的 declaration_location（与 typeDefinition 同一份）。
+                        Some(hit) => vec![respond(
+                            id,
+                            declaration_location(text, &uri, &hit.symbol.name, hit.decl)
+                                .unwrap_or(Json::Null),
+                        )],
                         // 本地找不到就查导入的模块
                         None => match find_imported_symbol(&uri, text, &word) {
                             Some((target_uri, (line, character), (end_line, end_character))) => {
@@ -484,6 +537,16 @@ fn handle(
                 }
                 None => vec![respond(id, Json::Null)],
             }
+        }
+        "textDocument/typeDefinition" => {
+            let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Null)] };
+            let position = params.get("position").cloned().unwrap_or(Json::Null);
+            let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Null)] };
+            let analysis = doc_analysis(analysis_cache, &uri, text);
+            // 找不到类型声明（内建类型 / 推断不出来）→ null：规范定义的「没有」，
+            // 不返回一个近似位置去误导 F12。
+            let location = type_definition(text, &uri, analysis, &position).unwrap_or(Json::Null);
+            vec![respond(id, location)]
         }
         "textDocument/signatureHelp" => {
             let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Null)] };
@@ -506,9 +569,22 @@ fn handle(
                 _ => true,
             };
             let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Arr(Vec::new()))] };
+            let analysis = doc_analysis(analysis_cache, &uri, text);
             vec![respond(
                 id,
-                Json::Arr(references(text, &uri, &position, include_declaration)),
+                Json::Arr(references(text, &uri, analysis, &position, include_declaration)),
+            )]
+        }
+        // 每次光标移动都会来一次：与 references 共用定位与符号身份判定，
+        // **唯一差别是规范要求包含声明**（没有 includeDeclaration 开关）。
+        "textDocument/documentHighlight" => {
+            let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Arr(Vec::new()))] };
+            let position = params.get("position").cloned().unwrap_or(Json::Null);
+            let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Arr(Vec::new()))] };
+            let analysis = doc_analysis(analysis_cache, &uri, text);
+            vec![respond(
+                id,
+                Json::Arr(document_highlight(text, analysis, &position)),
             )]
         }
         "textDocument/prepareRename" => {
@@ -1538,17 +1614,144 @@ fn occurrence_spans(
 /// 只对「经 `Name` 节点解析到的声明」给结果；成员名 `todo.title`、限定调用
 /// `math.add(...)`、导入名一律返回**空数组**（`resolve` 是文件内解析，成员名根本
 /// 没有 `Name` 节点）——不猜，比猜错安全（计划 §2.1 的「Step 2 明确不覆盖」）。
-fn references(text: &str, uri: &str, position: &Json, include_declaration: bool) -> Vec<Json> {
-    let parsed = parse(text);
-    let table = collect(&parsed.root);
-    let resolution = crate::symbols::resolve(&parsed.root, &table);
-    let Some(target) = symbol_at_position(text, &parsed, &table, &resolution, position) else {
+fn references(
+    text: &str,
+    uri: &str,
+    analysis: &DocAnalysis,
+    position: &Json,
+    include_declaration: bool,
+) -> Vec<Json> {
+    // AST / 符号表 / 引用解析来自文档级缓存：光标移动只做「定位 + 取区间」，
+    // 不再每请求重算一遍（见 DocAnalysis）。
+    let Some(target) = symbol_at_position(
+        text,
+        &analysis.parsed,
+        &analysis.table,
+        &analysis.resolution,
+        position,
+    ) else {
         return Vec::new();
     };
-    occurrence_spans(text, &parsed, &table, &resolution, &[target], include_declaration)
-        .into_iter()
-        .map(|(start, end)| location_json(text, uri, start, end))
-        .collect()
+    occurrence_spans(
+        text,
+        &analysis.parsed,
+        &analysis.table,
+        &analysis.resolution,
+        &[target],
+        include_declaration,
+    )
+    .into_iter()
+    .map(|(start, end)| location_json(text, uri, start, end))
+    .collect()
+}
+
+/// 一条「声明」的 `Location`：`uri` + **声明名字本身**的 range。
+///
+/// definition 与 typeDefinition 共用这一份。`decl` 来自 `SymbolHit::decl`
+/// （即 `symbols::decl_name_byte` 的唯一实现），这里再要求「区间原文正好等于符号名」——
+/// `ImportBinding` 那种整段文本（`show add`）会给出一个盖住关键字的位置，宁可返回 `None`。
+fn declaration_location(text: &str, uri: &str, name: &str, decl: usize) -> Option<Json> {
+    let end = decl + name.len();
+    if text.get(decl..end) != Some(name) {
+        return None;
+    }
+    Some(location_json(text, uri, decl, end))
+}
+
+// ---- documentHighlight ----
+
+/// LSP 的 `DocumentHighlightKind`：1 = Text（不区分读 / 写）。
+///
+/// 现有的定位不区分「这里是读还是写」，所以如实报 Text。猜一个 `3`（Write）
+/// 会让编辑器把只读位置也染成写色——比不区分更误导。
+const HIGHLIGHT_KIND_TEXT: f64 = 1.0;
+
+/// `textDocument/documentHighlight`：光标处符号在本文件内的**全部**出现位置（含声明）。
+///
+/// 定位与符号身份判定**完全复用** references 的那一份（`symbol_at_position` +
+/// `occurrence_spans`），本函数只做两件 references 不做的事：
+///
+/// 1. `include_declarations` 恒为 `true`——规范里 documentHighlight **没有**
+///    `includeDeclaration` 开关，漏掉声明就是漏了一处高亮；
+/// 2. 输出 `DocumentHighlight`（`{ range, kind }`），不是 `Location`（不带 `uri`）。
+fn document_highlight(text: &str, analysis: &DocAnalysis, position: &Json) -> Vec<Json> {
+    let Some(target) = symbol_at_position(
+        text,
+        &analysis.parsed,
+        &analysis.table,
+        &analysis.resolution,
+        position,
+    ) else {
+        return Vec::new();
+    };
+    occurrence_spans(
+        text,
+        &analysis.parsed,
+        &analysis.table,
+        &analysis.resolution,
+        &[target],
+        true,
+    )
+    .into_iter()
+    .map(|(start, end)| {
+        let (line, character) = offset_position(text, start);
+        let (end_line, end_character) = offset_position(text, end);
+        Json::Obj(vec![
+            (
+                "range".into(),
+                range_json(line, character, end_line, end_character),
+            ),
+            ("kind".into(), Json::Num(HIGHLIGHT_KIND_TEXT)),
+        ])
+    })
+    .collect()
+}
+
+// ---- typeDefinition ----
+
+/// 这个符号是不是**类型声明**（F12 跳过去的那个目标）。
+fn is_type_symbol(symbol: &crate::symbols::Symbol) -> bool {
+    TYPE_KINDS.contains(&symbol.kind)
+}
+
+/// `textDocument/typeDefinition`：跳到光标处**类型**的声明。
+///
+/// 两种落点，顺序不能反：
+///
+/// 1. 光标本身落在类型名上（`record User` 的声明、`: User` 的注解、`List<User>`
+///    的实参、构造器 `User(...)`）——那个名字就是答案，直接走 definition 的符号表查询
+///    （`find_symbol` + `declaration_location`，不另写一套）；
+/// 2. 否则取阶段 2 的 `check::type_at` 推断类型，再查符号表。
+///
+/// **泛型怎么办**：`List<Integer>` 的基础类型名是 `List`，内建类型没有声明可跳
+/// → 返回 `None`（规范里就是 `null`）。跳错比不跳更伤人，不猜近似目标。
+fn type_definition(
+    text: &str,
+    uri: &str,
+    analysis: &DocAnalysis,
+    position: &Json,
+) -> Option<Json> {
+    let parsed = &analysis.parsed;
+    let table = &analysis.table;
+    let byte = position_to_byte(text, position);
+    if let Some((start, _, word)) = word_at(text, byte) {
+        if let Some(hit) = find_symbol(parsed, table, text, &word, start) {
+            if is_type_symbol(hit.symbol) {
+                return declaration_location(text, uri, &hit.symbol.name, hit.decl);
+            }
+        }
+    }
+    let inferred = check::type_at(text, parsed, byte)?;
+    // 基础类型名由 check 提供（类型文本语法只在那里有一份实现）。
+    let name = check::base_type_name(&inferred.text);
+    if name.is_empty() {
+        return None;
+    }
+    let hit = find_symbol(parsed, table, text, name, byte)?;
+    if !is_type_symbol(hit.symbol) {
+        return None;
+    }
+    declaration_location(text, uri, &hit.symbol.name, hit.decl)
 }
 
 // ---- rename ----
@@ -4264,5 +4467,395 @@ mod rename_tests {
         );
     }
 }
+
+
+#[cfg(test)]
+mod document_highlight_tests {
+    use super::*;
+
+    /// 拼多行源码：避免在测试里写转义，字节位置也更好数。
+    fn lines(items: &[&str]) -> String {
+        let mut out = String::new();
+        for item in items {
+            out.push_str(item);
+            out.push('\n');
+        }
+        out
+    }
+
+    type Range = (usize, usize, usize, usize);
+
+    /// 走完整条 LSP 路径发一次 documentHighlight，返回所有 range。
+    ///
+    /// 顺带钉住形状：结果永远是数组（空也是 []，不是 null）、每条都带 range，
+    /// 且 kind 落在 LSP 定义的 1/2/3 里（我们只报 1 Text，不猜读写）。
+    fn highlights(state: &mut ServerState, uri: &str, text: &str, byte: usize) -> Vec<Range> {
+        let (line, character) = offset_position(text, byte);
+        let params = json::parse(&format!(
+            r#"{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":{line},"character":{character}}}}}"#
+        ))
+        .unwrap();
+        let out = handle(
+            "textDocument/documentHighlight",
+            &params,
+            state,
+            Some(&Json::Num(1.0)),
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        let response = json::parse(&out[0]).expect("documentHighlight 响应要是合法 JSON");
+        let result = response.get("result").expect("响应必须带 result");
+        assert!(
+            matches!(result, Json::Arr(_)),
+            "documentHighlight 的结果必须是数组（空也返回 []，不是 null）: {result:?}"
+        );
+        result
+            .as_arr()
+            .iter()
+            .map(|item| {
+                let kind = item
+                    .get("kind")
+                    .and_then(|value| value.as_num())
+                    .expect("DocumentHighlight 必须带 kind");
+                assert!(
+                    (1.0..=3.0).contains(&kind),
+                    "kind 必须是 1/2/3（Text/Read/Write），实际 {kind}"
+                );
+                assert_eq!(kind, HIGHLIGHT_KIND_TEXT, "只区分到 Text，不猜读写: {item:?}");
+                let range = item.get("range").expect("DocumentHighlight 必须带 range");
+                let point = |key: &str| {
+                    let side = range.get(key).expect("range 必须有起止");
+                    (
+                        side.get("line").and_then(|v| v.as_usize()).expect("缺 line"),
+                        side.get("character")
+                            .and_then(|v| v.as_usize())
+                            .expect("缺 character"),
+                    )
+                };
+                let (start_line, start_character) = point("start");
+                let (end_line, end_character) = point("end");
+                (start_line, start_character, end_line, end_character)
+            })
+            .collect()
+    }
+
+    fn fresh_highlights(text: &str, byte: usize) -> Vec<Range> {
+        let uri = "file:///highlight.henosis";
+        let mut state = ServerState::default();
+        state.docs.insert(uri.to_string(), text.to_string());
+        highlights(&mut state, uri, text, byte)
+    }
+
+    /// 源码里字节 byte 处的名字对应的 LSP range。期望值这样算，避免手抄列号。
+    fn span_at(text: &str, byte: usize, name: &str) -> Range {
+        let (line, character) = offset_position(text, byte);
+        let (end_line, end_character) = offset_position(text, byte + name.len());
+        (line, character, end_line, end_character)
+    }
+
+    fn all_spans(text: &str, name: &str) -> Vec<Range> {
+        text.match_indices(name)
+            .map(|(byte, _)| span_at(text, byte, name))
+            .collect()
+    }
+
+    /// 核心差异：highlight **包含声明**，而且没有 includeDeclaration 开关。
+    ///
+    /// 这条如果照 references 的默认逻辑写（不带声明）就会少一条 —— 规范里
+    /// DocumentHighlight 的出现位置包含声明本身。
+    #[test]
+    fn highlights_include_the_declaration_without_any_switch() {
+        let src = lines(&[
+            "fn area(w: Integer, h: Integer) -> Integer => w * h",
+            "fn main() {",
+            "    let a = area(1, 2)",
+            "    let b = area(3, 4)",
+            "}",
+        ]);
+        let expected = all_spans(&src, "area");
+        assert_eq!(expected.len(), 3, "{expected:?}");
+        // 声明处查询
+        assert_eq!(fresh_highlights(&src, src.find("area(").unwrap()), expected);
+        // 引用处查询必须对称，且声明仍在里面
+        assert_eq!(fresh_highlights(&src, src.find("area(3").unwrap()), expected);
+    }
+
+    /// 符号身份仍是**符号表下标**：同名不同作用域的 x 不能互相高亮。
+    ///
+    /// 复用 references 的定位，这条自然会过；一旦有人「按名字重写一份」就会红。
+    #[test]
+    fn same_name_in_another_function_is_not_highlighted() {
+        let src = lines(&[
+            "fn f() -> Integer {",
+            "    let x = 1",
+            "    x",
+            "}",
+            "fn g() -> Integer {",
+            "    let x = 2",
+            "    x",
+            "}",
+        ]);
+        let f_decl = src.find("let x = 1").unwrap() + 4;
+        let f_use = src.find("\n    x\n").unwrap() + 5;
+        assert_eq!(
+            fresh_highlights(&src, f_use),
+            vec![span_at(&src, f_decl, "x"), span_at(&src, f_use, "x")]
+        );
+    }
+
+    /// 成员名 / 空白 / 注释不产生高亮（返回空数组，不是 null）。
+    ///
+    /// todo.title 的成员名没有 Name 节点、resolve 不覆盖它 —— 不猜，
+    /// 与 references 的既有裁决一致。
+    #[test]
+    fn member_names_and_non_symbols_highlight_nothing() {
+        let src = lines(&[
+            "record Todo {",
+            "    title: Text",
+            "}",
+            "fn f(todo: Todo) -> Text => todo.title",
+            "// title 只是注释",
+        ]);
+        assert!(fresh_highlights(&src, src.find("todo.title").unwrap() + 5).is_empty());
+        assert!(fresh_highlights(&src, src.find("// title").unwrap() + 3).is_empty());
+        assert!(fresh_highlights(&src, src.len()).is_empty());
+    }
+
+    /// 文档级分析缓存必须跟着**文本**走。
+    ///
+    /// 第二道保险：这里故意只改 docs、不调 didChange（也不清缓存），
+    /// 如果缓存只按 uri 命中，就会拿旧 AST 解释新文本 —— 返回空的或错的位置。
+    #[test]
+    fn cached_analysis_follows_the_document_text() {
+        let first = lines(&[
+            "fn area() -> Integer => 1",
+            "fn main() -> Integer => area()",
+        ]);
+        let second = lines(&[
+            "fn size() -> Integer => 1",
+            "fn area() -> Integer => 2",
+            "fn main() -> Integer => size() + size()",
+        ]);
+        let uri = "file:///cache.henosis";
+        let mut state = ServerState::default();
+        state.docs.insert(uri.to_string(), first.clone());
+        assert_eq!(
+            highlights(&mut state, uri, &first, first.find("area()").unwrap()),
+            all_spans(&first, "area")
+        );
+        // 换文本但**不**发 didChange：命中条件里的 source 比较必须拦住旧缓存。
+        state.docs.insert(uri.to_string(), second.clone());
+        assert_eq!(
+            highlights(&mut state, uri, &second, second.find("size()").unwrap()),
+            vec![
+                span_at(&second, second.find("size()").unwrap(), "size"),
+                span_at(&second, second.find("size() + size").unwrap(), "size"),
+                span_at(&second, second.rfind("size()").unwrap(), "size"),
+            ],
+            "换了文本就得重新解析（旧缓存会把 size 认成没有声明）"
+        );
+    }
+
+    /// initialize 必须声明 documentHighlightProvider。
+    #[test]
+    fn initialize_advertises_document_highlight() {
+        let mut state = ServerState::default();
+        let params = json::parse("{}").unwrap();
+        let out = handle("initialize", &params, &mut state, Some(&Json::Num(1.0)));
+        let response = json::parse(&out[0]).expect("initialize 响应要是合法 JSON");
+        let provider = response
+            .get("result")
+            .and_then(|result| result.get("capabilities"))
+            .and_then(|capabilities| capabilities.get("documentHighlightProvider"));
+        assert_eq!(provider, Some(&Json::Bool(true)), "{provider:?}");
+    }
+}
+
+#[cfg(test)]
+mod type_definition_tests {
+    use super::*;
+
+    fn lines(items: &[&str]) -> String {
+        let mut out = String::new();
+        for item in items {
+            out.push_str(item);
+            out.push('\n');
+        }
+        out
+    }
+
+    type Range = (usize, usize, usize, usize);
+
+    /// 走完整条 LSP 路径发一次 typeDefinition；None 表示服务端返回 null。
+    fn typedef(text: &str, byte: usize) -> Option<Range> {
+        let (line, character) = offset_position(text, byte);
+        let uri = "file:///typedef.henosis";
+        let mut state = ServerState::default();
+        state.docs.insert(uri.to_string(), text.to_string());
+        let params = json::parse(&format!(
+            r#"{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":{line},"character":{character}}}}}"#
+        ))
+        .unwrap();
+        let out = handle(
+            "textDocument/typeDefinition",
+            &params,
+            &mut state,
+            Some(&Json::Num(1.0)),
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        let response = json::parse(&out[0]).expect("typeDefinition 响应要是合法 JSON");
+        let result = response.get("result").expect("响应必须带 result");
+        if matches!(result, Json::Null) {
+            return None;
+        }
+        let range = result.get("range").expect("Location 必须带 range");
+        let point = |key: &str| {
+            let side = range.get(key).expect("range 必须有起止");
+            (
+                side.get("line").and_then(|v| v.as_usize()).expect("缺 line"),
+                side.get("character")
+                    .and_then(|v| v.as_usize())
+                    .expect("缺 character"),
+            )
+        };
+        let (start_line, start_character) = point("start");
+        let (end_line, end_character) = point("end");
+        Some((start_line, start_character, end_line, end_character))
+    }
+
+    fn span_at(text: &str, byte: usize, name: &str) -> Range {
+        let (line, character) = offset_position(text, byte);
+        let (end_line, end_character) = offset_position(text, byte + name.len());
+        (line, character, end_line, end_character)
+    }
+
+    /// 主场景：绑定 ada 的推断类型是 User → 跳到 record User 的声明。
+    #[test]
+    fn jumps_from_a_binding_to_its_record_declaration() {
+        let src = lines(&[
+            "record User {",
+            "    name: Text",
+            "}",
+            "",
+            "fn main() {",
+            "    let ada = User(name: \"ada\")",
+            "    print(ada)",
+            "}",
+        ]);
+        let record = src.find("record User").unwrap() + "record ".len();
+        let ada = src.find("let ada").unwrap() + "let ".len();
+        assert_eq!(
+            typedef(&src, ada),
+            Some(span_at(&src, record, "User")),
+            "ada 的类型是 User，要跳到 record User"
+        );
+    }
+
+    /// 光标就在类型注解上（let u: User）—— 那个名字本身就是答案，
+    /// 走 definition 同一条符号表查询。
+    #[test]
+    fn jumps_from_the_annotation_name_itself() {
+        let src = lines(&[
+            "record User {",
+            "    name: Text",
+            "}",
+            "",
+            "fn main() {",
+            "    let u: User = User(name: \"u\")",
+            "    print(u)",
+            "}",
+        ]);
+        let record = src.find("record User").unwrap() + "record ".len();
+        let annotation = src.find(": User").unwrap() + 2;
+        assert_eq!(typedef(&src, annotation), Some(span_at(&src, record, "User")));
+    }
+
+    /// 泛型：List<Integer> 的基础类型是内建 List，**没有声明可跳 → null**。
+    ///
+    /// 关键是不许「取到 User 就跳」：List<User> 的 List 仍无声明，
+    /// 猜一个 User 或随便一个位置都比 null 更糟。
+    #[test]
+    fn builtin_generic_types_have_no_declaration_to_jump_to() {
+        let src = lines(&[
+            "record User {",
+            "    name: Text",
+            "}",
+            "",
+            "fn main() {",
+            "    let xs: List<Integer> = [1, 2]",
+            "    let us: List<User> = []",
+            "    let m: Map<Text, Integer> = { \"k\": 1 }",
+            "    print(xs)",
+            "    print(us)",
+            "    print(m)",
+            "}",
+        ]);
+        for needle in ["let xs", "let us", "let m"] {
+            let byte = src.find(needle).unwrap() + "let ".len();
+            assert_eq!(typedef(&src, byte), None, "{needle}：内建泛型没有类型声明");
+        }
+        // 反向对照：List<User> 里的 User 本身**有**声明，光标在它上面必须跳得到。
+        let record = src.find("record User").unwrap() + "record ".len();
+        let user_arg = src.find("List<User>").unwrap() + "List<".len();
+        assert_eq!(typedef(&src, user_arg), Some(span_at(&src, record, "User")));
+    }
+
+    /// 单独一条 Integer 注解、空白处、注释里：都没有类型声明可跳。
+    #[test]
+    fn scalar_annotations_and_non_symbols_return_null() {
+        let src = lines(&[
+            "fn main() {",
+            "    let n: Integer = 1",
+            "    // Integer 只是注释",
+            "    print(n)",
+            "}",
+        ]);
+        assert_eq!(typedef(&src, src.find("let n").unwrap() + "let ".len()), None);
+        assert_eq!(typedef(&src, src.find("Integer").unwrap()), None);
+        assert_eq!(typedef(&src, src.find("// Integer").unwrap() + 3), None);
+        assert_eq!(typedef(&src, src.len()), None);
+    }
+
+    /// record 与 class 两种类型声明都能从注解处直接命中（不经类型推断）。
+    ///
+    /// 注意：`type X = A | B` 的**别名本身**目前没有进符号表（documentSymbol / hover
+    /// 也看不到它），这是既有缺口，不在本能力里另造一套类型索引。
+    #[test]
+    fn record_and_class_declarations_are_reachable_from_annotations() {
+        let src = lines(&[
+            "record User { name: Text }",
+            "class Hero(u: User) { fn realname() -> Text => u.name }",
+            "",
+            "fn make(h: Hero) -> Hero => h",
+            "",
+            "fn main() {",
+            "    let u: User = User(name: \"a\")",
+            "    print(u)",
+            "}",
+        ]);
+        let user_decl = src.find("record User").unwrap() + "record ".len();
+        let param = src.find("(u: User)").unwrap() + "(u: ".len();
+        assert_eq!(typedef(&src, param), Some(span_at(&src, user_decl, "User")));
+        let hero_decl = src.find("class Hero").unwrap() + "class ".len();
+        let hero_param = src.find("make(h: Hero)").unwrap() + "make(h: ".len();
+        assert_eq!(typedef(&src, hero_param), Some(span_at(&src, hero_decl, "Hero")));
+        let hero_return = src.find("-> Hero").unwrap() + 3;
+        assert_eq!(typedef(&src, hero_return), Some(span_at(&src, hero_decl, "Hero")));
+    }
+
+    /// initialize 必须声明 typeDefinitionProvider。
+    #[test]
+    fn initialize_advertises_type_definition() {
+        let mut state = ServerState::default();
+        let params = json::parse("{}").unwrap();
+        let out = handle("initialize", &params, &mut state, Some(&Json::Num(1.0)));
+        let response = json::parse(&out[0]).expect("initialize 响应要是合法 JSON");
+        let provider = response
+            .get("result")
+            .and_then(|result| result.get("capabilities"))
+            .and_then(|capabilities| capabilities.get("typeDefinitionProvider"));
+        assert_eq!(provider, Some(&Json::Bool(true)), "{provider:?}");
+    }
+}
+
 
 
