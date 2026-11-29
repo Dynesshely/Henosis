@@ -246,6 +246,64 @@ identifier` 编译失败——**至少它响了**。
 一直是对的——只有两个直译后端各抄了一份统计、都漏了「调用实参也包在 `Param` 里」
 这一个细节。**同一逻辑抄两份，两份一起错，而且 19 个既有用例都没触发它。**
 
+### 6.5 第七例：`switch` 的模式相等是一条**没有文档**的语义
+
+上面六例都是「兜底成默认值」。第七例换个形态：**语义本身没写下来**，于是三个执行体
+各按自己熟悉的语言习惯把它实现了。
+
+2026-11-29，`switch` 的模式常量查出三处不一致（表中是**修之前**的状态）：
+
+| 程序 | 解释器 | C 后端 | LLVM |
+|---|---|---|---|
+| `let b = true; switch b { true => "yes" false => "no" }` | `yes` | 构建失败（`true` 未声明） | **`no`** |
+| `let x = 2.0; switch x { 2 => "two" _ => "no" }` | `no` | **`two`** | 拒绝生成（不支持浮点主语） |
+| `let a = Attack; switch a { Attack => "atk" Defend => "def" }`（`Defend` 只在模式里） | `atk` | 构建失败（`Defend` 未声明） | `atk` |
+
+根因不是三处各写错一次，而是**这条语言层语义没有事实源**：`lower` 把模式统一降成一段
+文本（`Pattern::Constant(String)`），「这是布尔 / 整数 / 浮点 / 文本 / union 变体名」
+这层信息只剩文字，两个后端各自猜——C 把文本原样拼进表达式（`b == true` 在 C 产物里
+`true` 没有声明），LLVM 只认整数、**其余一律当 union 变体编号**（`true` → 0，而布尔
+在槽里是 1，于是 `true` 比较 0 不中、`false` 比较 1 命中，静默走错分支）。
+
+#### 语义（本轮定下，这里作为唯一事实源）
+
+> **`switch` 的模式相等是「按类型严格相等」**：解释器比的是 `Value` 枚举本身——
+> `Value::Int(2) ≠ Value::Float(2.0)`、`Value::Bool(true) ≠ Value::Int(1)`。
+> 跨族的模式常量**恒不命中**，不借用目标语言的隐式提升。
+
+依据三条：
+
+1. 解释器 `eval.rs::match_pattern` 的 `Literal` 分支是 `literal == *value`（值相等）；
+2. `docs/stdlib/core/number.md` 只承诺「整数字面量**参与算术**时按需提升成 `Number`」，
+   没有承诺比较时提升；
+3. `scripts/three-way.ps1` 开头写明「**解释器是语义基准**」。
+
+配套两条操作结论：
+
+1. **判决点只能有一个。** 模式常量的分类（`classify_pattern_text`）与「命中什么」
+   （`scalar_match`）都放在 `ir_to_c` 的共享表区；两个已有判决点
+   `ir_to_c::match_condition` / `ir_to_llvm::emit_switch_test` 只负责把结论翻成
+   `icmp` / `fcmp` / `strcmp`。主语种类也从**值语义**取（C 的 `slot_kinds`、
+   LLVM 的 `value_kinds`），不看槽宽——`var c = false; c = 5` 之后模式比较按整数比。
+2. **后端不许比基准更严格。** 第一版对「union 变体名落在 Boolean / Number 主语上」
+   返回 `Err`（理由是「说不清就 `Err`」），结果 `run` 印 `other`、`build` 报错——
+   又是一次「同一语言两种行为」。§6 的「说不清就 `None`」管的是**实现方的无知**，
+   不是**语言层的裁定**：解释器已经裁定「不命中」，后端照做（`scalar_match` 因此是
+   总函数，不返回 `Result`）。
+
+#### 同一语义仍在的两处分叉（记在这里，避免重新发现）
+
+1. **`==` 运算符。** `let a = 2.0; let b = 2; print(a == b)` —— 解释器 `false`，
+   C 与 LLVM 都是 `true`（C 的 `==` 把整数提升成浮点，LLVM 侧同形）。`switch` 这条
+   已按严格相等修好，**运算符这条还没修**：它动的是表达式层的类型规则，影响面比
+   `switch` 大，需要单独一轮。
+2. **`switch <Integer> { <变体名> => … }`。** `type Action = Attack | Defend` 之后
+   `let n = 0; switch n { Attack => "atk" _ => "other" }` —— 解释器 `other`，
+   C 与 LLVM 都走 `atk`（把 `Attack` 编成枚举 0，`n == 0` 命中）。修不了的原因是
+   **两个后端都区分不出「union 变量」与「整数变量」**：前者在本后端里就是 `hi_int` /
+   `i64`，与整数同形。要判它得把 MIR 的 `Ty`（`Ty::Named("Action")` 且不是记录 /
+   类 / Json）接进模式判决点——那要动 `Generator` 取类型的路径，不是三行能改完的。
+
 ## 7. 不做什么
 
 - **不**为 `Result` 造第 8 种聚合去统一字段名。那会动运行时 ABI，
