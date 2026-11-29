@@ -1817,21 +1817,39 @@ impl<'a> Parser<'a> {
         self.skip_newlines();
     }
 
-    /// 类型前置函数声明：TypeName Ident(params) 后接 { 或 =>。
-    /// 用"首字母大写"区分类型与普通标识符（语言命名规范已要求类型为 PascalCase）。
+    /// 类型前置函数声明：Type FnName(params) 后接 { 或 =>（ADR 0039 的姊妹条目见 0028）。
+    ///
+    /// 判据分三段，**每一段都必须成立**：
+    ///
+    /// 1. 当前位置能按**类型语法**吃掉一整段类型——语法与 `parse_type` 同一份
+    ///    （`Name[.Name]*[<Args>][?][with …]`）。所以 `List<Integer>` /
+    ///    `Map<Text, Integer>` / `Text?` / `a.b.C` 都算，而 `Map` 泛型里的 `,`
+    ///    只可能是**类型实参的分隔符**，不是声明的分隔符；
+    /// 2. 类型之后紧跟**一个标识符**（函数名）与 `(`；
+    /// 3. 与那个 `(` 匹配的 `)` 之后是 `{` 或 `=>`——一眼就是声明体，不是表达式语句。
+    ///
+    /// 为什么不再用「首字母大写」：那只认 `Ident Ident (`，`List<Integer>` 与 `Text?`
+    /// 全漏（解释器拒执行、新 C 静默输出 0）。也不能反过来放宽成「任何 PascalCase 开头」：
+    /// 那会把 `record R {` 一起当成函数。第 3 条天然把 `record R {` / `class C …`
+    /// 这类**声明**挡在外面（它们后面是 `{` 而不是「名字 + `(`」），
+    /// 再加上「首 token 不能是关键字」，判据不靠猜命名风格。
     fn looks_like_type_first_fn(&self) -> bool {
         if self.kind() != TokenKind::Ident {
             return false;
         }
-        let first = self.text();
-        if !first.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+        // 声明 / 语句关键字一律不是类型名（`record R { … }` 即使在更早的分支漏掉，
+        // 也会在这里被挡住，而不是被当成「类型 record + 名字 R」）。
+        if BLOCK_KEYWORDS.contains(&self.text()) || OTHER_KEYWORDS.contains(&self.text()) {
             return false;
         }
-        if self.kind_at(self.pos + 1) != TokenKind::Ident || self.text_at(self.pos + 2) != "(" {
+        let Some(after_type) = self.scan_type_at(self.pos, 0) else {
+            return false;
+        };
+        if self.kind_at(after_type) != TokenKind::Ident || self.text_at(after_type + 1) != "(" {
             return false;
         }
         let mut depth = 0i32;
-        let mut i = self.pos + 2;
+        let mut i = after_type + 1;
         while i < self.tokens.len() {
             match self.text_at(i) {
                 "(" => depth += 1,
@@ -1850,6 +1868,88 @@ impl<'a> Parser<'a> {
             i += 1;
         }
         matches!(self.text_at(i), "{" | "=>")
+    }
+
+    /// 从 `i` 起按 `parse_type` 的语法**只看不走**地扫一段类型，返回类型结束后的下标。
+    ///
+    /// 这里是 `parse_type_inner` / `parse_type_primary` 的只读镜像：现实中它们必须
+    /// 覆盖同一批写法，所以两边都有测试盯着（`scan_type_at_matches_parse_type`）。
+    /// 不改 `self.pos`：调用方（`parse_stmt_inner`）要在「是函数」与「是表达式」之间选，
+    /// 试探失败必须一点痕迹都不留。
+    ///
+    /// 不跨行：前置返回类型按约定写在同一行；跨行会让 `Foo` 单独一行、下一行
+    /// `bar(…)` 被误连成声明，而被拒的写法只会落回「表达式解析失败 → 明确报错」。
+    fn scan_type_at(&self, i: usize, depth: usize) -> Option<usize> {
+        // `pending` 在顶层是 0：内层从 `>>` / `>>>` 里「借」走的闭合数记在这里，
+        // 扫完之后还有剩余就是多写了闭合尖括号（`List<Integer>>`），判据拒绝。
+        let mut pending = 0u32;
+        let end = self.scan_type_body(i, depth, &mut pending)?;
+        (pending == 0).then_some(end)
+    }
+
+    fn scan_type_body(&self, i: usize, depth: usize, pending: &mut u32) -> Option<usize> {
+        if depth > 32 || self.kind_at(i) != TokenKind::Ident {
+            return None;
+        }
+        // 声明 / 语句关键字不能当类型名（与 looks_like_type_first_fn 同一道闸）。
+        if BLOCK_KEYWORDS.contains(&self.text_at(i)) || OTHER_KEYWORDS.contains(&self.text_at(i)) {
+            return None;
+        }
+        let mut i = i + 1;
+        // 限定名：a.b.C（与 parse_type_primary 的点分循环一致）
+        while self.text_at(i) == "." && self.kind_at(i + 1) == TokenKind::Ident {
+            i += 2;
+        }
+        // 泛型实参：<T, U>
+        if self.text_at(i) == "<" {
+            i += 1;
+            loop {
+                // 闭合：优先用内层从 `>>` 里借走的那一个，其次才吃一个 `>` 记号。
+                if *pending > 0 {
+                    *pending -= 1;
+                    break;
+                }
+                let here = self.text_at(i);
+                if here == ">" {
+                    i += 1;
+                    break;
+                }
+                // `>>` / `>>>` 是**一个**记号（词法器把位运算符整体切出来）：
+                // 本层用掉一个，其余留给外层。parse_type 那边是静默跳过，这里必须
+                // 记账——否则 `List<Map<Text, Integer?>>` 的下一 token 是 `>>`，
+                // 前置判据会误判成「不是类型」。
+                if !here.is_empty() && here.chars().all(|c| c == '>') {
+                    *pending += here.chars().count() as u32 - 1;
+                    i += 1;
+                    break;
+                }
+                i = self.scan_type_body(i, depth + 1, pending)?;
+                if self.text_at(i) == "," {
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        // 可空：T?（允许叠加，与 parse_type_inner 的 while 一致）
+        while self.text_at(i) == "?" {
+            i += 1;
+        }
+        // with 修饰器：with Name, Name
+        if self.text_at(i) == "with" && self.kind_at(i) == TokenKind::Ident {
+            i += 1;
+            loop {
+                match self.kind_at(i) {
+                    TokenKind::Ident | TokenKind::Number => i += 1,
+                    _ => break,
+                }
+                if self.text_at(i) == "," {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+        }
+        Some(i)
     }
 
     fn call_shape_followed_by_block(&self) -> bool {
@@ -2954,6 +3054,95 @@ mod tests {
             // 形参 2 个 + 返回类型 + 函数体，且返回类型排在函数体之前
             assert_eq!(f.children.len(), 4, "{src:?}");
             assert_eq!(f.children[2].kind, NodeKind::Type, "{src:?}");
+        }
+    }
+
+    /// 前置类型必须是**真的类型语法**，不是「PascalCase 开头」：泛型实参、可空、限定名都要认。
+    ///
+    /// 回归背景：判据原来只看 `Ident Ident (`，于是 `List<Integer> mk() …` 与
+    /// `Text? f() …` 都落不进声明分支——解释器拒执行（静默跳过整条语句），
+    /// 新 C 后端把返回类型兜底成 Text，`print(mk())` 输出 `0`（静默错值）。
+    #[test]
+    fn type_first_fn_accepts_generics_nullable_and_qualified_names() {
+        // (前置写法, 期望的函数名, 期望的返回类型文本)
+        let cases = [
+            ("List<Integer> mk() => [1]", "mk", "List"),
+            ("Map<Text, Integer> tally(m: Map<Text, Integer>) => m", "tally", "Map"),
+            ("Text? maybe() => null", "maybe", "Text"),
+            ("Result<Integer, Text> pick() => Ok(1)", "pick", "Result"),
+            ("List<Map<Text, Integer?>> nested() => []", "nested", "List"),
+            ("a.b.C qualified() => null", "qualified", "a.b.C"),
+        ];
+        for (src, name, ty) in cases {
+            let full = format!("{src}\n");
+            let r = parse(&full);
+            assert!(r.diags.is_empty(), "{src:?} diags: {:?}", r.diags);
+            assert_eq!(r.stats.exprstmt_fallback, 0, "{src:?} 退化成不透明区间了");
+            let f = &r.root.children[0];
+            assert_eq!(f.kind, NodeKind::Fn, "{src:?}");
+            assert_eq!(f.text.as_deref(), Some(name), "{src:?}");
+            let ret = f
+                .children
+                .iter()
+                .find(|c| {
+                    matches!(
+                        c.kind,
+                        NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                    )
+                })
+                .unwrap_or_else(|| panic!("{src:?} 的返回类型没落进 AST"));
+            // 顶层节点是 Type（泛型 / 限定名）或 TypeNullable（可空）。
+            let base = match ret.kind {
+                NodeKind::TypeNullable => ret.children.first().expect("可空包装是空的"),
+                _ => ret,
+            };
+            assert_eq!(base.text.as_deref(), Some(ty), "{src:?}");
+        }
+    }
+
+    /// 前置与后置写法在树上同形——泛型 / 可空也不例外（下游只认类型子节点）。
+    #[test]
+    fn type_first_generics_produce_the_same_tree_as_arrow_form() {
+        for ty in [
+            "List<Integer>",
+            "Map<Text, Integer>",
+            "Text?",
+            "a.b.C",
+            "List<Map<Text, Integer?>>",
+        ] {
+            let prefix = parse(&format!("{ty} f(a: Integer) => a\n"));
+            let suffix = parse(&format!("fn f(a: Integer) -> {ty} => a\n"));
+            assert!(prefix.diags.is_empty(), "{ty} 前置写法 diags: {:?}", prefix.diags);
+            assert!(suffix.diags.is_empty(), "{ty} 后置写法 diags: {:?}", suffix.diags);
+            assert_eq!(
+                render(&prefix.root.children[0]),
+                render(&suffix.root.children[0]),
+                "{ty} 前置与后置没有落成同一棵树"
+            );
+        }
+    }
+
+    /// `record R { … }` 是**声明**，不是「类型 record + 名字 R」的函数。
+    /// 放宽判据时最容易踩的就是这一脚，所以钉死它。
+    #[test]
+    fn record_declaration_is_not_mistaken_for_a_type_first_fn() {
+        for src in [
+            "record R {\n    name: Text\n}\n",
+            "class C {\n    fn get() -> Integer => 1\n}\n",
+            "interface I {\n    fn get() -> Integer\n}\n",
+        ] {
+            let r = parse(src);
+            assert!(r.diags.is_empty(), "{src:?} diags: {:?}", r.diags);
+            let head = &r.root.children[0];
+            assert_ne!(head.kind, NodeKind::Fn, "{src:?} 被当成函数了");
+            assert!(
+                matches!(
+                    head.kind,
+                    NodeKind::Record | NodeKind::Class | NodeKind::Interface
+                ),
+                "{src:?} 应当是类型声明，得到 {:?}",
+                head.kind
+            );
         }
     }
 
