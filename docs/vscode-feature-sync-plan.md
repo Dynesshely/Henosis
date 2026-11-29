@@ -89,7 +89,21 @@ struct CallTyper { env: TyEnv, scopes: HashMap<usize, TyEnv>, owners }  // pub
 
 ## 二、六个阶段
 
-### 阶段 1：`CheckError` 结构升级 + 诊断完整接入
+### 阶段 1：`CheckError` 结构升级 + 诊断完整接入  ✅ **已完成**（`8b675b0`）
+
+> **实测修正了方案的两处**：
+>
+> 1. **构造点是 23 个不是 24 个**——`grep 'CheckError {'` 的 24 处含结构体定义本身；
+> 2. **四处数据源不是正交的**——`check::check` 内部已含 `check_partitions` + `tuple_errors`，
+>    按方案再单独加会产生 **7 条同位置同消息重复**（实测）。所以合并只取 `lint`（剔除 `code=="check"`）+ `check::check`。
+>
+> **重叠实测**：examples 75 个文件（方案写 73），check × lint 同位置重叠 **0**；三元组碰撞 7 次全是同消息。
+>
+> `CheckCode` 22 个变体、无 `Default`、无 `..`；23 处逐个显式给 `end` + `code`。
+> 其中 2 个（`E-ANNOTATION` / `E-RETURN`）按「最小错节点」把起点改到初值/尾部表达式——
+> 理由是整条声明/整个函数体太宽，取舍写进了提交信息。
+>
+> 验收：`tests/lsp_stdio.rs` 3/3（真 `Command::new` + stdio）、负向实测 2 条转红、全量 test EXIT=0、three-way 40/40。
 
 **这是地基，必须先做。**
 
