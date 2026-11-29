@@ -378,8 +378,6 @@ const KNOWN_LOWER_GAPS: &[&str] = &[
 const KNOWN_GENERATION_GAPS: &[&str] = &[
     // `.get()` 的返回类型判不出来（决定比较 / 拼接是否按文本处理）
     "basic/03-bindings.henosis",
-    // `const char*` 上还没有 `count`
-    "basic/04-strings.henosis",
     // 插值里判不出值的类型（槽类型 hi_ilist）
     "basic/05-collections.henosis",
     // `hi_cell *` 上还没有 `get`

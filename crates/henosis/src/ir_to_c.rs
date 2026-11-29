@@ -2515,6 +2515,21 @@ impl Generator {
             let produced = match (receiver_ty.as_str(), name.as_str()) {
                 // 字符串 → 字符串列表
                 ("const char*", "split") => format!("hi_str_split_fields({value}, {arg0})"),
+                // `.count(.inGrapheme)` / `.count(.inByte)`（text.md：按单位计数）。
+                // 实参是 DotName，在 IR 里是 `Literal::Text("inGrapheme")`，这里剥掉引号与点号比对。
+                // **grapheme 按码点计**——与解释器同一口径（它写明这是近似、无 unicode 依赖）。
+                ("const char*", "count") => {
+                    let unit = arg0.trim_matches('"').trim_start_matches('.');
+                    match unit {
+                        // 无实参时解释器默认 inGrapheme
+                        "" | "inGrapheme" => format!("hi_str_count_grapheme({value})"),
+                        "inByte" => format!("hi_str_count_byte({value})"),
+                        other => return Err(format!("ir_to_c 尚未支持 `.count(.{other})`")),
+                    }
+                }
+                ("const char*", "grapheme") => {
+                    format!("hi_str_grapheme({value}, {arg0})")
+                }
                 // `hi_ilist` 的 `.to(.list)`：迭代管道的结果本来就是列表，恒等。
                 ("hi_ilist", "to") => value.clone(),
                 // 错误载荷取值：`Err(e)` 绑定的 `e` 在 C 里就是 `const char*`，

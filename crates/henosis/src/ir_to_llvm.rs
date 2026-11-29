@@ -7795,6 +7795,41 @@ impl<'a> Generator<'a> {
                     )),
                 }
             }
+            // `.count(.inGrapheme)` / `.count(.inByte)`：与 C 侧同一张表、同一份运行时。
+            ("i8*", "count") => {
+                let unit = match args.first() {
+                    Some(argument) => match &argument.value {
+                        Value::Literal(Literal::Text(text)) => {
+                            text.trim_start_matches('.').to_string()
+                        }
+                        other => {
+                            return Err(format!(
+                                "count 的选项实参必须是选项名（如 .inGrapheme），实际是：{other:?}"
+                            ))
+                        }
+                    },
+                    // 无实参时解释器默认 inGrapheme
+                    None => "inGrapheme".to_string(),
+                };
+                let function = match unit.as_str() {
+                    "inGrapheme" => "hi_str_count_grapheme",
+                    "inByte" => "hi_str_count_byte",
+                    other => return Err(format!("ir_to_llvm 尚未支持 `.count(.{other})`")),
+                };
+                self.declare(&format!("declare i64 @{function}(i8*)"));
+                let out = self.temp();
+                self.line(format!("{out} = call i64 @{function}(i8* {receiver_code})"));
+                Ok((out, "i64".to_string()))
+            }
+            ("i8*", "grapheme") => {
+                let index = self.method_arg_as(args, 0, "i64", "grapheme 需要一个下标实参")?;
+                self.declare("declare i8* @hi_str_grapheme(i8*, i64)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i8* @hi_str_grapheme(i8* {receiver_code}, i64 {index})"
+                ));
+                Ok((out, "i8*".to_string()))
+            }
             // `Err(e)` 绑定的 `e` 就是文本本身（C 后端同口径），`message()` 恒等。
             ("i8*", "message") => Ok((receiver_code, "i8*".to_string())),
             // `JsonError` 的 `message()`：就是它的 `message` 字段（C 侧同一张表）。
