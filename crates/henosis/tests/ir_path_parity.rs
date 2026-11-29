@@ -416,11 +416,24 @@ const KNOWN_GENERATION_GAPS: &[&str] = &[
 
 /// 下降 + 生成都成功、但产物构建失败或输出与解释器不一致的语料。
 ///
-/// **当前为空**：最后一条 `scenarios/algorithms/01-unite.henosis`（「赋值当值」在 MIR
-/// 里没有表示，`find` 在非根结点静默返回 0）已随 `Value::Assign` 落地销账
-/// （2026-11-28）。账本本体保留——「跑不对比编不过更危险」这条判据仍然成立，
-/// 下一个静默错值应当记在这里，而不是放宽测试。
-const KNOWN_RUNTIME_GAPS: &[&str] = &[];
+/// **判据仍然成立**：「跑不对比编不过更危险」，下一个静默错值应当记在这里，
+/// 而不是放宽测试。
+///
+/// - `scenarios/algorithms/01-unite.henosis`（「赋值当值」在 MIR 里没有表示，
+///   `find` 在非根结点静默返回 0）已随 `Value::Assign` 落地销账（2026-11-28）。
+///
+/// 下面这一条是**形参默认值落地后暴露出来的既有缺口**，不是默认值本身的问题：
+///
+/// - `basic/06-functions.henosis`：`Integer add2(a: Integer, b: Integer) => a + b`
+///   （**返回类型前置**的写法）的返回类型没有进 AST——`Fn` 节点只有 `text` 与源码切片，
+///   没有 `Type` 子节点，于是 `settle_unannotated_returns` 把它当无标注函数结算成
+///   `Text`（C 里 `const char*`），函数体却返回整数：
+///   `incompatible integer to pointer conversion returning hi_int from const char*`。
+///   以前这条用例在**解释器就失败**（`greet(name: "ada")` 报「需要 2 个实参」），
+///   于是走 `skipped_nondeterministic` 被跳过、从未进到 C 构建那一步；默认值打通之后
+///   它才第一次被真的编译。修法在 `parser.rs`（前置返回类型要落成 `Type` 子节点）——
+///   那是另一条线，不该混进默认值的提交。
+const KNOWN_RUNTIME_GAPS: &[&str] = &["basic/06-functions.henosis"];
 
 fn walk_examples() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");

@@ -557,7 +557,7 @@ fn check_member(
 /// 公开是给 LSP 的 textDocument/signatureHelp 用的：它需要「必填数 ≤ 实参个数 ≤ 总数」
 /// 来挑重载，**不许**在 lsp.rs 里再数一遍默认值（那就是同一条规则两处实现，
 /// 见 docs/lsp-references-plan.md §2.3 / §3）。
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Signature {
     /// 没有默认值的形参个数
     pub required: usize,
@@ -565,6 +565,11 @@ pub struct Signature {
     pub total: usize,
     /// 形参名（声明顺序），命名实参按它对齐
     pub names: Vec<String>,
+    /// 每个形参**有没有默认值**（声明顺序）。长度恒等于 `total`。
+    ///
+    /// 与 `required` 是同一份判据的两个投影：按位置补默认值必须知道
+    /// 「**哪一个**形参可以省」，只知道「能省几个」补不出来。
+    pub has_default: Vec<bool>,
 }
 
 pub fn signature_of(fn_node: &Node) -> Signature {
@@ -573,10 +578,11 @@ pub fn signature_of(fn_node: &Node) -> Signature {
         .iter()
         .filter(|c| c.kind == NodeKind::Param)
         .collect();
-    let required = params
+    let has_default: Vec<bool> = params
         .iter()
-        .filter(|p| !p.children.iter().any(|c| c.kind == NodeKind::DefaultValue))
-        .count();
+        .map(|p| p.children.iter().any(|c| c.kind == NodeKind::DefaultValue))
+        .collect();
+    let required = has_default.iter().filter(|has| !**has).count();
     Signature {
         required,
         total: params.len(),
@@ -584,7 +590,159 @@ pub fn signature_of(fn_node: &Node) -> Signature {
             .iter()
             .map(|p| p.text.clone().unwrap_or_default())
             .collect(),
+        has_default,
     }
+}
+
+/// 实参对不上形参的原因。
+///
+/// 单独一个枚举而不是直接给文案：三个执行体（`check` / 下降 / 解释器）都要
+/// 在**同一处**判定、报**同一句**话。任何一处自己写 `args.len() != params.len()`
+/// 就又是一份实现——那正是这条线反复出问题的地方。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlignError {
+    /// 必填形参没给全
+    TooFew { required: usize, provided: usize },
+    /// 实参多于形参总数
+    TooMany { total: usize, provided: usize },
+    /// 命名实参的名字在声明里不存在
+    UnknownName(String),
+    /// 同一个形参被给了两次（同名命名实参写两遍，或与位置实参撞上）
+    Duplicate(String),
+}
+
+/// 对齐失败的**唯一**文案。
+///
+/// 三处共用一份的理由与上面一致：同一件事只留一种说法。
+pub fn align_message(fn_name: &str, error: &AlignError) -> String {
+    match error {
+        AlignError::TooFew { required, provided } => format!(
+            "{fn_name} 实参过少：至少需要 {required} 个，实际 {provided} 个"
+        ),
+        AlignError::TooMany { total, provided } => {
+            format!("{fn_name} 实参过多：最多 {total} 个，实际 {provided} 个")
+        }
+        AlignError::UnknownName(name) => format!("{fn_name} 没有名为 {name} 的形参"),
+        AlignError::Duplicate(name) => format!(
+            "{fn_name} 的形参 {name} 被赋值了两次（命名实参与位置实参撞上，或同名实参写了两次）"
+        ),
+    }
+}
+
+/// 把一次调用的实参对齐到形参：返回**按声明顺序**的「实参下标 / None（用默认值）」。
+///
+/// 规则（与 docs/ecosystem/lsp.md「命名实参按声明里的序号对齐」同源）：
+///
+/// 1. 命名实参按**名字**落到声明里那个形参；
+/// 2. 位置实参按声明顺序填**尚未被命名实参占用的**形参；
+/// 3. 剩下的格子必须有默认值，否则是 `TooFew`；
+/// 4. 名字不存在 / 同一个形参给两次 / 位置实参多到填不下，各自明确报错。
+///
+/// 早前没有这条规则的三路共用实现：解释器与两个后端都按**源码顺序 zip**
+/// 绑定，于是 `sub(b: 1, a: 10)` 在三个执行体上都算成 `1 - 10 = -9`（三路一起错）。
+pub fn align_args(
+    sig: &Signature,
+    arg_names: &[Option<&str>],
+) -> Result<Vec<Option<usize>>, AlignError> {
+    let mut slots: Vec<Option<usize>> = vec![None; sig.total];
+    // 位置实参不回头：`f(1, b: 2)` 里第一个位置实参只能是第一个**未占用**的形参。
+    let mut cursor = 0usize;
+    for (index, name) in arg_names.iter().enumerate() {
+        match name {
+            Some(name) => {
+                let Some(param) = sig.names.iter().position(|declared| declared == name) else {
+                    return Err(AlignError::UnknownName((*name).to_string()));
+                };
+                if slots[param].is_some() {
+                    return Err(AlignError::Duplicate((*name).to_string()));
+                }
+                slots[param] = Some(index);
+            }
+            None => {
+                while cursor < sig.total && slots[cursor].is_some() {
+                    cursor += 1;
+                }
+                if cursor >= sig.total {
+                    return Err(AlignError::TooMany {
+                        total: sig.total,
+                        provided: arg_names.len(),
+                    });
+                }
+                slots[cursor] = Some(index);
+                cursor += 1;
+            }
+        }
+    }
+    for (index, slot) in slots.iter().enumerate() {
+        if slot.is_none() && !sig.has_default.get(index).copied().unwrap_or(false) {
+            return Err(AlignError::TooFew {
+                required: sig.required,
+                provided: arg_names.len(),
+            });
+        }
+    }
+    Ok(slots)
+}
+
+/// 默认值表达式里引用了**本函数的形参名**吗？是就返回那个名字。
+///
+/// 默认值在**调用点**求值（`lower.rs` 的 `collect_referenced_names` 与
+/// `ir.rs` 的下降计划都写明了这一点），调用点没有形参的绑定——
+/// `fn f(a: Integer, b: Integer = a * 2)` 里的 `a` 只可能读到**调用方**的同名变量，
+/// 那是静默取错值。所以三路统一明确拒绝，而不是各读各的。
+pub fn default_referencing_param(fn_node: &Node) -> Option<String> {
+    let names = param_names_of(fn_node);
+    let mut found = None;
+    fn scan(node: &Node, names: &[String], found: &mut Option<String>) {
+        if found.is_some() {
+            return;
+        }
+        if node.kind == NodeKind::DefaultValue {
+            if let Some(expr) = node.children.first() {
+                *found = expr_citing_param(expr, names);
+            }
+            return;
+        }
+        for child in &node.children {
+            scan(child, names, found);
+        }
+    }
+    scan(fn_node, &names, &mut found);
+    found
+}
+
+/// 一条函数声明里的形参名（声明顺序）。
+pub fn param_names_of(fn_node: &Node) -> Vec<String> {
+    fn_node
+        .children
+        .iter()
+        .filter(|c| c.kind == NodeKind::Param)
+        .filter_map(|p| p.text.clone())
+        .collect()
+}
+
+/// 这个表达式里引用了 `names` 中的哪一个名字？
+///
+/// 用于「默认值引用了本函数形参」的判定（见 [`default_param_message`]）。
+/// 只认 `Name` 节点：类型注解、字符串字面量里的同名文本都不是变量引用。
+pub fn expr_citing_param(expr: &Node, names: &[String]) -> Option<String> {
+    if expr.kind == NodeKind::Name {
+        return expr
+            .text
+            .as_deref()
+            .filter(|text| names.iter().any(|name| name == text))
+            .map(|text| text.to_string());
+    }
+    expr.children
+        .iter()
+        .find_map(|child| expr_citing_param(child, names))
+}
+
+/// 「默认值不能引用形参」的**唯一**文案（`check` / 下降 / 解释器共用）。
+pub fn default_param_message(fn_name: &str, param: &str) -> String {
+    format!(
+        "{fn_name} 的默认值引用了形参 {param}：默认值在调用点求值，那里没有形参的绑定（会读到调用方的同名变量）。请改成调用时显式传入"
+    )
 }
 
 fn walk_question(
@@ -737,42 +895,19 @@ fn check_call(
         .skip(1)
         .filter(|c| c.kind == NodeKind::Param)
         .collect();
-    let positional = args.iter().filter(|a| a.text.is_none()).count();
-    let mut named: Vec<&str> = args.iter().filter_map(|a| a.text.as_deref()).collect();
-    named.sort_unstable();
-    named.dedup();
-
-    for arg_name in &named {
-        if !signature.names.iter().any(|n| n == arg_name) {
-            errors.push(CheckError {
-                start: call.start,
-                end: call.end,
-                code: CheckCode::UnknownParamName,
-                message: format!("{name} 没有名为 {arg_name} 的形参"),
-            });
-        }
-    }
-    let provided = positional + named.len();
-    if provided < signature.required {
+    let arg_names: Vec<Option<&str>> = args.iter().map(|a| a.text.as_deref()).collect();
+    // 判据只有 `align_args` 一份：必填 / 总数 / 命名实参按名落位 / 重复赋值
+    // 全在它里面，三个执行体共用。这里只负责把失败换成诊断。
+    if let Err(error) = align_args(&signature, &arg_names) {
+        let code = match error {
+            AlignError::UnknownName(_) => CheckCode::UnknownParamName,
+            _ => CheckCode::Arity,
+        };
         errors.push(CheckError {
             start: call.start,
             end: call.end,
-            code: CheckCode::Arity,
-            message: format!(
-                "{name} 实参过少：至少需要 {} 个，实际 {} 个",
-                signature.required, provided
-            ),
-        });
-    }
-    if provided > signature.total {
-        errors.push(CheckError {
-            start: call.start,
-            end: call.end,
-            code: CheckCode::Arity,
-            message: format!(
-                "{name} 实参过多：最多 {} 个，实际 {} 个",
-                signature.total, provided
-            ),
+            code,
+            message: align_message(name, &error),
         });
     }
 }
