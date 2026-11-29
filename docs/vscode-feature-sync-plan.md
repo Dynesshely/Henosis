@@ -296,7 +296,25 @@ fn greet(u: User) -> Text
 
 **4a 的刷新策略**：跟随 `onDidChangeTextEditorSelection`，**加 150ms 去抖**（否则每次移动光标都请求 LSP）。
 
-### 阶段 5：两个 LSP 标准能力（与这个语言强相关，且复用现有索引）
+### 阶段 5：两个 LSP 标准能力  ✅ **已完成**（`6dd8684`）
+
+> **两处都是复用，没有第二份实现**：新增文档级 `DocAnalysis`（AST + 符号表 + `resolve`）挂在 `ServerState`，
+> `references` / `definition` / `typeDefinition` / `documentHighlight` 全部改走它——**原先每个请求都 parse+collect+resolve 一次**。
+>
+> `documentHighlight`：复用 `symbol_at_position` + `occurrence_spans`，`kind` 恒报 `1`（不猜读写）；
+> **`include_declarations = true` 写死**——LSP 规范里它没有开关，声明必须在结果里。
+>
+> `typeDefinition`：两种落点（光标在类型名上 → 走 `definition`；否则 → `type_at` 推断 + `base_type_name`；
+> 泛型 `List<Integer>` 的基础名是内建 `List` 无声明 → **`null`，不猜内层**）。
+>
+> **性能实测**（真 stdio / 真 JSON-RPC，N=200，debug，17.5 KB）：
+> `references` 改前 **19.1 ms** → 改后 **0.074 ms**；`documentHighlight` 热 0.110 ms；
+> **但 `typeDefinition` 仍 139.5 ms、hover 仍 161.9 ms**——根因是 `type_at` 每次新建全文件 `CallTyper`。
+> 阶段 5 如实报告了这个数字，**没有粉饰**，留给阶段 6 修。
+>
+> 负向实测 3 次（highlight 不含声明、泛型猜内层、拿掉缓存）。
+>
+> **附带发现（未修，超出边界）**：`type X = A | B` 的别名本身不在符号表里，typeDefinition 跳不到类型别名。
 
 | 能力 | 价值 | 复用 |
 |---|---|---|
