@@ -470,6 +470,61 @@ char *hi_str_lower(const char *text) {
     return slot;
 }
 
+/* 一个 UTF-8 序列按首字节看有多宽（1..4）。非法首字节按 1 处理——
+ * 宁可数错一个也不吞掉后面的字符。 */
+static size_t hi_utf8_width(unsigned char lead) {
+    if ((lead & 0x80) == 0) return 1;
+    if ((lead & 0xE0) == 0xC0) return 2;
+    if ((lead & 0xF0) == 0xE0) return 3;
+    if ((lead & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+/* `.count(.inByte)`：字节数 */
+hi_int hi_str_count_byte(const char *text) {
+    return (hi_int)strlen(text);
+}
+
+/* `.count(.inGrapheme)`：**按码点计**，与解释器同一口径。
+ * 解释器那边写的是「近似：grapheme 统一按 char 计（无 unicode 依赖，已记录偏离）」，
+ * 所以这里数首字节（延续字节恒为 0x80..0xBF），不做真正的字素簇切分。 */
+hi_int hi_str_count_grapheme(const char *text) {
+    hi_int count = 0;
+    size_t i = 0;
+    for (; text[i]; i++) {
+        if (((unsigned char)text[i] & 0xC0) != 0x80) count++;
+    }
+    return count;
+}
+
+/* `.grapheme(n)`：第 n 个码点的原文，越界给空串（解释器 `chars().nth(n)` 同形）。 */
+char *hi_str_grapheme(const char *text, hi_int index) {
+    char *slot = hi_fmt_begin();
+    slot[0] = '\0';
+    if (index < 0) return slot;
+    hi_int at = 0;
+    size_t i = 0;
+    while (text[i]) {
+        size_t width = hi_utf8_width((unsigned char)text[i]);
+        // 末尾被截断的多字节序列：只取现存的那几字节
+        for (size_t k = 1; k < width; k++) {
+            if (text[i + k] == '\0') {
+                width = k;
+                break;
+            }
+        }
+        if (at == index) {
+            if (width + 1 > HI_FMT_CAP) return slot;
+            for (size_t k = 0; k < width; k++) slot[k] = text[i + k];
+            slot[width] = '\0';
+            return slot;
+        }
+        at++;
+        i += width;
+    }
+    return slot;
+}
+
 
 /* ---- 定长空列表 [ ... n ] ----
  * 长度在运行时才确定，因此不能用静态数组，只能分配一段零初始化内存。 */
