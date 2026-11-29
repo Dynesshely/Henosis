@@ -184,7 +184,7 @@ code --install-extension dist\vscode-henosis.vsix --force
 - **实际运行的可执行文件**：路径、命中来源（env / toml / setting / path）、所用 `henosis.toml` 路径、是副本还是源文件、源构建时间、大小；
 - 配置有问题时，多一节「工具链配置诊断」：**带行号**的错误与警告（ADR 0029）；
 - 启动时间、是否降级、启动次数（含重启次数）、日志路径；
-- 能力摘要表：按 `src/capabilities.ts` 的 `CAPABILITY_PROVIDERS` 顺序逐项列出（当前 12 项），**不在文档里再枚举一份**。
+- 能力摘要表：按 `src/capabilities.ts` 的 `CAPABILITY_PROVIDERS` 顺序逐项列出（当前 13 项），**不在文档里再枚举一份**。
   每项的状态与细节都取自服务端 `initialize` 的声明：服务端还没声明的项（如 `referencesProvider` / `renameProvider`）如实显示「未声明」，扩展不补也不猜。
 
 还没就绪时它输出「语言服务器未就绪」+ 当前日志路径，**不会抛错**（这正是最需要这份文档的时刻）。

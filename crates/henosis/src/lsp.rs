@@ -1,8 +1,9 @@
 //! 最小 LSP 服务（stdio + JSON-RPC），契约见 docs/ecosystem/lsp.md。
 //!
 //! 已实现：initialize / didOpen / didChange / didClose（诊断）、formatting、
-//! documentSymbol、completion（基础）、hover（声明 + 内置词法）、semanticTokens、
-//! definition、signatureHelp、references（单文件）、rename（单文件）、shutdown / exit。
+//! documentSymbol、completion（基础）、hover（声明 + 内置词法）、inlayHint（推断类型）、
+//! semanticTokens、definition、signatureHelp、references（单文件）、rename（单文件）、
+//! shutdown / exit。
 //! 未实现：codeAction。
 
 use crate::fmt::{format_source, normalize_spacing, reindent};
@@ -236,6 +237,13 @@ fn handle(
                             )]),
                         ),
                         ("hoverProvider".into(), Json::Bool(true)),
+                        // 类型灰字（inlayHint）：与 hover 同源（check::type_at 的那套推断），
+                        // 但不用动鼠标。resolveProvider: false —— 一次就把 label 拼好返回，
+                        // 不需要 resolve 二次往返。
+                        (
+                            "inlayHintProvider".into(),
+                            Json::Obj(vec![("resolveProvider".into(), Json::Bool(false))]),
+                        ),
                         ("definitionProvider".into(), Json::Bool(true)),
                         // 引用查找（单文件）。跨文件是后续独立一步（docs/lsp-references-plan.md Step 4）。
                         ("referencesProvider".into(), Json::Bool(true)),
@@ -422,6 +430,12 @@ fn handle(
                     }
                 }
             }
+        }
+        "textDocument/inlayHint" => {
+            let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Arr(Vec::new()))] };
+            let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Arr(Vec::new()))] };
+            let range = params.get("range").cloned().unwrap_or(Json::Null);
+            vec![respond(id, Json::Arr(inlay_hints(text, &range)))]
         }
         "textDocument/definition" => {
             let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Null)] };
@@ -829,6 +843,51 @@ fn folding_ranges(text: &str) -> Vec<Json> {
         }
     }
     out
+}
+
+/// `textDocument/inlayHint`：请求范围（VS Code 传可视范围）内的类型灰字。
+///
+/// 两件事在这里分开管：
+///
+/// - **范围**：`range` 是线/字符（UTF-16），先换成字节再交给 `check::inlay_hints_in`；
+///   那边按节点字节区间剪枝，范围外的子树整棵跳过。VS Code 滚动时会频繁请求，
+///   全文件扫大文件会卡——范围过滤是性能要求，不是「返回前再筛一遍」。
+/// - **形状**：`label` 自带冒号（LSP 不会加）、`kind: 1` 是 Type、`paddingLeft: false`
+///   因为 label 里已经有空格（`": User"`），再加 padding 会多一列空白。
+///
+/// 没有 resolve：`inlayHintProvider.resolveProvider` 声明的是 false，这里一次给全。
+fn inlay_hints(text: &str, range: &Json) -> Vec<Json> {
+    let byte_at = |key: &str| {
+        range
+            .get(key)
+            .map(|position| position_to_byte(text, position))
+            .unwrap_or(0)
+    };
+    let start = byte_at("start");
+    let end = range
+        .get("end")
+        .map(|position| position_to_byte(text, position))
+        .unwrap_or(text.len());
+    // parse 每次请求只做一遍：hint 的内容（类型）与位置都从这一份 AST 来。
+    let parsed = parse(text);
+    check::inlay_hints_in(text, &parsed, start, end)
+        .into_iter()
+        .map(|hint| {
+            let (line, character) = offset_position(text, hint.byte);
+            Json::Obj(vec![
+                (
+                    "position".into(),
+                    Json::Obj(vec![
+                        ("line".into(), Json::Num(line as f64)),
+                        ("character".into(), Json::Num(character as f64)),
+                    ]),
+                ),
+                ("label".into(), Json::Str(hint.label)),
+                ("kind".into(), Json::Num(1.0)),
+                ("paddingLeft".into(), Json::Bool(false)),
+            ])
+        })
+        .collect()
 }
 
 fn code_actions(text: &str, range: &Json) -> Vec<Json> {

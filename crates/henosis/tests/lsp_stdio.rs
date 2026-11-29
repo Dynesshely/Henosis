@@ -115,6 +115,53 @@ impl Client {
         })
     }
 
+    /// 发一次 `textDocument/inlayHint`（真 JSON-RPC 往返），请求区间用字节给出。
+    ///
+    /// 返回的每一条都带上服务端原样给出的 kind / paddingLeft —— 形状错了这里就会失败，
+    /// 而不是等到 VS Code 里看见一个位置歪掉的灰字。
+    fn inlay_hint(&mut self, uri: &str, text: &str, start: usize, end: usize) -> Vec<InlayHint> {
+        let (start_line, start_char) = position_of(text, start);
+        let (end_line, end_char) = position_of(text, end);
+        self.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":10,"method":"textDocument/inlayHint","params":{{"textDocument":{{"uri":"{uri}"}},"range":{{"start":{{"line":{start_line},"character":{start_char}}},"end":{{"line":{end_line},"character":{end_char}}}}}}}}}"#
+        ));
+        let message = self.wait_for("\"id\":10");
+        let parsed = henosis::json::parse(&message).expect("inlayHint 响应不是合法 JSON");
+        let Some(result) = parsed.get("result") else {
+            panic!("inlayHint 响应没有 result：{message}")
+        };
+        // as_arr 对非数组返回空切片：result 不是数组时会表现为「没有 hint」而不是崩，
+        // 断言那边用「预期的那条必须存在」兜住。
+        let items = result.as_arr();
+        items
+            .iter()
+            .map(|item| {
+                let position = item.get("position").expect("inlayHint 缺 position");
+                InlayHint {
+                    line: position
+                        .get("line")
+                        .and_then(|v| v.as_num())
+                        .expect("position 缺 line") as usize,
+                    character: position
+                        .get("character")
+                        .and_then(|v| v.as_num())
+                        .expect("position 缺 character") as usize,
+                    label: item
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .expect("inlayHint 缺 label（字符串）")
+                        .to_string(),
+                    kind: item.get("kind").and_then(|v| v.as_num()),
+                    // 缺省按 true（LSP 的默认值），显式给了才按服务端的值判
+                    padding_left: match item.get("paddingLeft") {
+                        Some(henosis::json::Json::Bool(value)) => *value,
+                        _ => true,
+                    },
+                }
+            })
+            .collect()
+    }
+
     /// initialize → initialized → didOpen，返回 publishDiagnostics 里的 diagnostics 数组。
     fn open(&mut self, uri: &str, text: &str) -> Vec<henosis::json::Json> {
         self.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}"#);
@@ -398,6 +445,161 @@ fn stdio_hover_only_offers_a_type_on_a_real_symbol() {
         "{}",
         on_plus.markdown
     );
+}
+
+// ---- inlayHint（阶段 3）----
+
+struct InlayHint {
+    line: usize,
+    character: usize,
+    label: String,
+    kind: Option<f64>,
+    padding_left: bool,
+}
+
+/// 两类位置各至少一条：无注解绑定、无注解形参；且形状合规。
+///
+/// 语料故意**一整个文件**：形参 `x` 的类型只能从 `takes(42)` 回填，
+/// 绑定 `ada` 只能从构造器调用推。
+#[test]
+fn stdio_inlay_hint_shows_unannotated_binding_and_param_types() {
+    let text = r#"record User {
+    name: Text
+    age: Integer
+}
+
+fn takes(x) -> Integer => x
+
+let ada = User(name: "ada", age: 36)
+print(takes(42))
+"#;
+    let uri = "file:///stdio-inlay-types.henosis";
+    let mut client = Client::start();
+    client.open(uri, text);
+    let hints = client.inlay_hint(uri, text, 0, text.len());
+    assert!(!hints.is_empty(), "整篇范围里一个 inlayHint 都没有");
+
+    // 1) 无注解绑定：插在 ada 后面，label 含冒号
+    let ada = text.find("let ada").unwrap() + 7;
+    let (line, character) = position_of(text, ada);
+    let binding = hints
+        .iter()
+        .find(|hint| hint.line == line && hint.character == character)
+        .unwrap_or_else(|| {
+            panic!(
+                "ada 后面没有 hint：{:?}",
+                hints.iter().map(|h| (h.line, h.character, &h.label)).collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(binding.label, ": User", "label 必须自带冒号");
+    assert_eq!(binding.kind, Some(1.0), "kind 必须是 1（Type）");
+    assert!(!binding.padding_left, "label 里已有空格，paddingLeft 必须是 false");
+
+    // 2) 无注解形参：插在 x 后面，类型来自调用点 takes(42)
+    let param = text.find("takes(x)").unwrap() + 7;
+    let (line, character) = position_of(text, param);
+    let inferred_param = hints
+        .iter()
+        .find(|hint| hint.line == line && hint.character == character)
+        .unwrap_or_else(|| panic!("形参 x 后面没有 hint：{hints:?}", hints = hints.iter().map(|h| (h.line, h.character, &h.label)).collect::<Vec<_>>()));
+    assert_eq!(inferred_param.label, ": Integer", "形参类型要能从调用点回填");
+}
+
+/// 不显示的三类：已注解的、未知的（含 List<?> 这种半成品），且不是「什么都不返回」。
+#[test]
+fn stdio_inlay_hint_skips_annotated_and_unknown() {
+    // n 已注解；empty 是空列表（List<?>，is_concrete 为假）；w 的初值没有可当类型的返回值
+    let text = "let n: Integer = 1\nlet empty = []\nlet w = print(1)\nlet ok = \"fine\"\n";
+    let uri = "file:///stdio-inlay-unknown.henosis";
+    let mut client = Client::start();
+    client.open(uri, text);
+    let hints = client.inlay_hint(uri, text, 0, text.len());
+    let labels: Vec<(&usize, &usize, &String)> = hints
+        .iter()
+        .map(|hint| (&hint.line, &hint.character, &hint.label))
+        .collect();
+    let at = |needle: &str, offset: usize| {
+        let (line, character) = position_of(text, text.find(needle).unwrap() + offset);
+        hints
+            .iter()
+            .find(|hint| hint.line == line && hint.character == character)
+    };
+    assert!(
+        at("let n", 5).is_none(),
+        "已注解的绑定不该再挂一个同类型 hint：{labels:?}"
+    );
+    assert!(
+        at("let empty", 9).is_none(),
+        "List<?> 这种半成品不该显示：{labels:?}"
+    );
+    assert!(
+        at("let w", 5).is_none(),
+        "推不出类型（print 没有返回值类型）不该显示：{labels:?}"
+    );
+    // 反向对照：同一份文件里能推出来的那条必须在，否则上面的「没有」可能只是没实现
+    let ok = at("let ok", 6).expect("fine 的绑定应该有 hint");
+    assert_eq!(ok.label, ": Text");
+}
+
+/// `range` 是性能验收：只返回请求范围内的 hint，范围外的连类型都不推。
+#[test]
+fn stdio_inlay_hint_only_returns_hints_inside_the_requested_range() {
+    // 形参的调用点在请求范围之外（第 10 行），但形参本身在范围内：
+    // 范围过滤只能限制「报哪些」，不能把类型推断的来源一起剪掉。
+    let text = r#"fn takes(x) -> Integer => x
+
+let first = 1
+let second = "two"
+let third = 3
+
+print(takes(42))
+"#;
+    let uri = "file:///stdio-inlay-range.henosis";
+    let mut client = Client::start();
+    client.open(uri, text);
+
+    // 1) 只请求第 3 行（`let second = "two"`）那一行的范围
+    let line_start = text.find("let second").unwrap();
+    let line_end = text.find("let third").unwrap();
+    let hints = client.inlay_hint(uri, text, line_start, line_end);
+    let expected = position_of(text, line_start + 10);
+    assert_eq!(
+        hints.len(),
+        1,
+        "范围里只有 second 这一条，实际 {:?}",
+        hints.iter().map(|hint| (hint.line, hint.character, &hint.label)).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        (hints[0].line, hints[0].character),
+        expected,
+        "hint 位置不对"
+    );
+    assert_eq!(hints[0].label, ": Text");
+
+    // 2) 只请求第 1 行（函数声明）：形参在范围内，调用点在第 10 行也必须能回填
+    let fn_line_end = text.find("let first").unwrap();
+    let fn_hints = client.inlay_hint(uri, text, 0, fn_line_end);
+    let param = position_of(text, text.find("takes(x)").unwrap() + 7);
+    assert!(
+        fn_hints
+            .iter()
+            .any(|hint| (hint.line, hint.character) == param && hint.label == ": Integer"),
+        "范围外的调用点仍要被用来回填形参：{:?}",
+        fn_hints.iter().map(|hint| (hint.line, hint.character, &hint.label)).collect::<Vec<_>>()
+    );
+
+    // 3) 整篇范围里 first / second / third 各有 hint，说明第 1 步的「只有 1 条」确实来自范围
+    let all = client.inlay_hint(uri, text, 0, text.len());
+    for (needle, label) in [("let first", ": Integer"), ("let second", ": Text"), ("let third", ": Integer")] {
+        let name = needle.trim_start_matches("let ");
+        let position = position_of(text, text.find(needle).unwrap() + 4 + name.len());
+        assert!(
+            all.iter()
+                .any(|hint| (hint.line, hint.character) == position && hint.label == label),
+            "{needle} 应有 {label}：{:?}",
+            all.iter().map(|hint| (hint.line, hint.character, &hint.label)).collect::<Vec<_>>()
+        );
+    }
 }
 
 /// lint 自己的诊断（命名 / 未使用）不能因为合并而丢失。

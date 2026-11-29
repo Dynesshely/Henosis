@@ -1496,6 +1496,143 @@ fn name_bytes(node: &Node, src: &str, tokens: &[Token], name: &str) -> Option<(u
     None
 }
 
+/// 这条绑定 / 形参自己带类型标注吗？
+///
+/// 三处共用（`infer_decls_in` 的「无注解才推导」、inlayHint 的「已注解的不重复显示」），
+/// 写两份就会漂移：一个把 `DecoratedType` 当标注、另一个漏了，行为立刻不一致。
+fn has_type_annotation(node: &Node) -> bool {
+    node.children.iter().any(|child| {
+        matches!(
+            child.kind,
+            NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+        )
+    })
+}
+
+/// 一条 inlayHint：插入位置（字节）+ 已拼好冒号的标签。
+///
+/// label 自带冒号是 LSP 的约定：服务端给完整文本，客户端不会替你补任何东西。
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlayHintAt {
+    /// 插入位置（字节）：名字 token 之后（`let ada` 插在 `ada` 后面）
+    pub byte: usize,
+    /// 展示文本，形如 `: User`
+    pub label: String,
+}
+
+/// 字节区间 `[start, end)` 里要显示的 inlayHint：无注解绑定 + 无注解形参。
+///
+/// 三件事在这里定死（见 docs/vscode-feature-sync-plan.md 阶段 3）：
+///
+/// 1. **只算请求范围**：遍历按节点字节区间剪枝，范围外的子树整棵跳过（连类型都不推）。
+///    VS Code 滚动时会频繁请求 inlayHint，全文件扫大文件会卡——这是性能要求，不是优化项；
+/// 2. **只报确定的类型**：整棵类型树不是 `is_concrete()`（`List<?>` 这种半成品）就不报。
+///    未知不是信息，灰字挂个 `?` 只是噪音；
+/// 3. **已注解的不报**：`let x: Integer = 1` 已经有标注，再挂一个 `: Integer` 是重复。
+///
+/// **函数返回类型 hint 有意不做**：本仓库的类型引擎里没有「从函数体推返回类型」这条机制
+/// （`infer_vty` 对 `Call` 只读声明处的返回标注），而 `-> T` 该挂在声明处哪一侧、多个
+/// `return` 点又该怎么一致地收敛，都不是复用阶段 2 能回答的事。硬做等于让 inlayHint
+/// 显示一个 hover 无法印证的类型（同一个函数两处说法不一致）。要做得先补「返回路径推断」，
+/// 那是独立一步，不塞进这一阶段——详见提交信息与任务报告。
+pub fn inlay_hints_in(
+    src: &str,
+    parsed: &ParseResult,
+    start: usize,
+    end: usize,
+) -> Vec<InlayHintAt> {
+    if start >= end {
+        // 零宽范围没有可显示的位置（VS Code 的 range 是半开区间，end 必须大于 start）。
+        return Vec::new();
+    }
+    let mut typer = CallTyper::new(&parsed.root);
+    // 无注解形参的类型只能从调用点回填：与 type_at 共用同一份机制，不另写实现。
+    typer.infer_param_types_from_calls(&parsed.root);
+    let mut out = Vec::new();
+    collect_inlay_hints(
+        &typer,
+        &parsed.root,
+        src,
+        &parsed.tokens,
+        (start, end),
+        None,
+        &mut out,
+    );
+    out.sort_by_key(|hint| hint.byte);
+    out
+}
+
+/// 递归收集 hint，附带作用域与范围剪枝。
+fn collect_inlay_hints(
+    typer: &CallTyper,
+    node: &Node,
+    src: &str,
+    tokens: &[Token],
+    range: (usize, usize),
+    owner: Option<usize>,
+    out: &mut Vec<InlayHintAt>,
+) {
+    // 剪枝先于一切：整棵子树都在请求范围外时立刻返回，不看它也不推它的类型。
+    if let Some((node_start, node_end)) = node_bytes(node, tokens) {
+        if node_end <= range.0 || node_start >= range.1 {
+            return;
+        }
+    }
+    let owner = if node.kind == NodeKind::Fn {
+        Some(node.start)
+    } else {
+        owner
+    };
+    // 环境按所在函数取（与 type_at 同口径）：形参只在各自函数的作用域里，
+    // 拿全局 env 会让 `fn f(x)` 里的 x 显示成别处同名绑定的类型。
+    let env = typer.env_for(owner);
+    match node.kind {
+        NodeKind::Decl if !has_type_annotation(node) => {
+            if let (Some(name), Some(value)) = (node.text.clone(), node.children.last()) {
+                push_inlay_hint(node, &name, &infer_vty(value, env), src, tokens, range, out);
+            }
+        }
+        NodeKind::Param if vty_of_annotation(node).is_none() => {
+            if let Some(name) = node.text.clone() {
+                // 形参自己不带标注，类型只可能来自环境（声明处的标注或调用点回填）
+                if let Some(ty) = env.vars.get(&name).cloned() {
+                    push_inlay_hint(node, &name, &ty, src, tokens, range, out);
+                }
+            }
+        }
+        _ => {}
+    }
+    for child in &node.children {
+        collect_inlay_hints(typer, child, src, tokens, range, owner, out);
+    }
+}
+
+/// 把一条 hint 追加进结果：插入点必须落在请求范围内，且类型必须是确定的。
+fn push_inlay_hint(
+    node: &Node,
+    name: &str,
+    ty: &Vty,
+    src: &str,
+    tokens: &[Token],
+    range: (usize, usize),
+    out: &mut Vec<InlayHintAt>,
+) {
+    if !ty.is_concrete() {
+        return;
+    }
+    let Some((_, name_end)) = name_bytes(node, src, tokens, name) else {
+        return;
+    };
+    // 节点与范围只是相交时，hint 的插入点仍可能落在范围外：以插入点为准再判一次。
+    if name_end < range.0 || name_end >= range.1 {
+        return;
+    }
+    out.push(InlayHintAt {
+        byte: name_end,
+        label: format!(": {}", ty.describe()),
+    });
+}
+
 /// 在单个节点上推类型。非表达式节点只在「字节正好落在名字上」时给绑定类型：
 /// 光标停在 `let` / `fn` 关键字上不该显示这个声明的类型。
 fn infer_at_node(
@@ -1611,13 +1748,7 @@ const INFERENCE_ROUND_LIMIT: usize = 16;
 
 fn infer_decls_in(root: &Node, env: &mut TyEnv) {
     fn gather<'a>(node: &'a Node, out: &mut Vec<(String, &'a Node)>) {
-        let annotated = node.children.iter().any(|c| {
-            matches!(
-                c.kind,
-                NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
-            )
-        });
-        if node.kind == NodeKind::Decl && !annotated {
+        if node.kind == NodeKind::Decl && !has_type_annotation(node) {
             if let (Some(name), Some(value)) = (&node.text, node.children.last()) {
                 // 没有初值（或初值回退成不透明区间）就没有可推的东西
                 if !matches!(

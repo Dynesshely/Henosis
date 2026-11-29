@@ -88,6 +88,7 @@ const DECLARED = {
     signatureHelpProvider: { triggerCharacters: ['(', ','] },
     referencesProvider: true,
     renameProvider: { prepareProvider: true },
+    inlayHintProvider: { resolveProvider: false },
     experimental: { henosis: { api: 1 } },
   },
 };
