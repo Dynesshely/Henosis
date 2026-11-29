@@ -89,6 +89,8 @@ const DECLARED = {
     referencesProvider: true,
     renameProvider: { prepareProvider: true },
     inlayHintProvider: { resolveProvider: false },
+    documentHighlightProvider: true,
+    typeDefinitionProvider: true,
     experimental: { henosis: { api: 1 } },
   },
 };

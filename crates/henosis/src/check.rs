@@ -2231,6 +2231,25 @@ fn split_generic_args(text: &str) -> Vec<String> {
     }
     parts
 }
+
+/// 类型渲染文本的**基础类型名**：`List<Integer>` → `List`，`User?` → `User`。
+///
+/// 给「跳到类型定义」用：`Symbol::type_name` 已经只存外层名，但 `check::type_at`
+/// 返回的是 `Vty::describe` 的完整渲染（`Map<Text, Integer>`），所以要削掉泛型实参
+/// 与可空标记。只认最外层：`List<List<Integer>>` 的基础名仍是 `List`。
+///
+/// 内建类型同样会返回自己的名字（`List` / `Integer` …）——**调用方**负责判断它在
+/// 符号表里有没有声明；本函数不做「是不是内建」的裁决，避免第二份内建类型表。
+pub fn base_type_name(text: &str) -> &str {
+    let text = text.trim();
+    // `List<Integer>?` 这类可空泛型：先削 `?`，再在 `<` 处截断。
+    let text = text.strip_suffix('?').unwrap_or(text).trim_end();
+    match text.find('<') {
+        Some(index) => text[..index].trim_end(),
+        None => text,
+    }
+}
+
 /// 把类型名文本转成 Vty。认不出来的（泛型参数、未知类型）返回 Unknown。
 fn vty_of_type_text(text: &str) -> Vty {
     let text = text.trim();

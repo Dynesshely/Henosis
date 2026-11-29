@@ -1018,6 +1018,96 @@ async function main() {
       inferredError === '' && inferredMatch !== null && inferredMatch !== undefined,
       inferredError === '' ? '提取出 ' + JSON.stringify(inferredMatch?.[1]) : inferredError,
     );
+    // 8g / 8h. 阶段 5 的两个标准能力：对着**真服务端**断言形状与语义要点。
+    //
+    // documentHighlight 的「包含声明」是规范要求，且**没有** includeDeclaration 开关
+    // （与 references 的默认值不同）；typeDefinition 对泛型（内建 List<Integer>）必须返回 null，
+    // 不能猜一个近似目标。内容正确性由 crates/henosis/src/lsp.rs 的单元测试与
+    // crates/henosis/tests/lsp_stdio.rs 覆盖，这里钉住「声明了能力就要真的应答」。
+    const stage5Doc =
+      [
+        'record User {',
+        '    name: Text',
+        '}',
+        '',
+        'fn greet(u: User) -> Text => u.name',
+        '',
+        'fn main() {',
+        '    let ada = User(name: "ada")',
+        '    let xs: List<Integer> = [1, 2]',
+        '    print(greet(ada))',
+        '    print(xs)',
+        '}',
+      ].join('\n') + '\n';
+    const stage5Uri = 'file:///henosis-smoke/stage5.henosis';
+    probe.notify('textDocument/didOpen', {
+      textDocument: { uri: stage5Uri, languageId: 'henosis', version: 1, text: stage5Doc },
+    });
+    await probe.waitFor(
+      (message) => message.method === 'textDocument/publishDiagnostics' && message.params?.uri === stage5Uri,
+      15_000,
+    );
+    const adaByte = stage5Doc.indexOf('let ada') + 'let '.length;
+    const userByte = stage5Doc.indexOf('record User') + 'record '.length;
+
+    const highlight = await probe.request('textDocument/documentHighlight', {
+      textDocument: { uri: stage5Uri },
+      position: positionAtByte(stage5Doc, adaByte),
+    });
+    const highlightItems = Array.isArray(highlight?.result) ? highlight.result : [];
+    const highlightProblems = [];
+    if (highlight === undefined || highlight.error !== undefined) {
+      highlightProblems.push('没有响应或返回协议错误');
+    }
+    if (highlightItems.length < 2) {
+      highlightProblems.push('期望至少 2 条（声明 + 一处引用），实际 ' + highlightItems.length + ' 条');
+    }
+    if (!highlightItems.some((item) => byteAtPosition(stage5Doc, item.range?.start ?? {}) === adaByte)) {
+      highlightProblems.push('结果里没有声明位置（documentHighlight 必须含声明）');
+    }
+    for (const item of highlightItems) {
+      if (!isPlainObject(item.range)) highlightProblems.push('缺少 range');
+      if (![1, 2, 3].includes(item.kind)) {
+        highlightProblems.push('kind 必须是 1/2/3，实际 ' + JSON.stringify(item.kind));
+      }
+    }
+    record(
+      '8g. textDocument/documentHighlight 返回 DocumentHighlight[] 且含声明',
+      highlightProblems.length === 0,
+      highlightProblems.length === 0
+        ? highlightItems.length + ' 条（含声明 ada @ ' + JSON.stringify(positionAtByte(stage5Doc, adaByte)) + '）'
+        : highlightProblems.join('；'),
+    );
+
+    const typeDef = await probe.request('textDocument/typeDefinition', {
+      textDocument: { uri: stage5Uri },
+      position: positionAtByte(stage5Doc, adaByte),
+    });
+    const typeDefRange = typeDef?.result?.range;
+    const typeDefOk =
+      typeDef !== undefined &&
+      typeDef.error === undefined &&
+      isPlainObject(typeDefRange) &&
+      byteAtPosition(stage5Doc, typeDefRange.start) === userByte &&
+      byteAtPosition(stage5Doc, typeDefRange.end) === userByte + 'User'.length;
+    const genericTypeDef = await probe.request('textDocument/typeDefinition', {
+      textDocument: { uri: stage5Uri },
+      position: positionAtByte(stage5Doc, stage5Doc.indexOf('let xs') + 'let '.length),
+    });
+    const genericOk =
+      genericTypeDef !== undefined &&
+      genericTypeDef.error === undefined &&
+      genericTypeDef.result === null;
+    record(
+      '8h. textDocument/typeDefinition 跳到 record User；内建泛型返回 null',
+      typeDefOk && genericOk,
+      typeDefOk && genericOk
+        ? 'ada → record User @ ' + JSON.stringify(typeDefRange.start) + '；List<Integer> → null'
+        : (typeDefOk ? '' : 'ada 没有跳到 record User：' + JSON.stringify(typeDef?.result)) +
+          (genericOk ? '' : '；List<Integer> 期望 null，实际 ' + JSON.stringify(genericTypeDef?.result)),
+    );
+    probe.notify('textDocument/didClose', { textDocument: { uri: stage5Uri } });
+
     probe.notify('textDocument/didClose', { textDocument: { uri: hintUri } });
 
     // 9. 故意制造语法错误：诊断必须非空，且带 source / severity / range

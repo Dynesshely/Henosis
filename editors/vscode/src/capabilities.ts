@@ -237,6 +237,9 @@ export const CAPABILITY_PROVIDERS = [
   'signatureHelpProvider',
   'referencesProvider',
   'renameProvider',
+  // 阶段 5：语义引用高亮 + 跳到类型定义（都由 lsp.rs 声明）。
+  'documentHighlightProvider',
+  'typeDefinitionProvider',
 ] as const;
 
 export type CapabilityProvider = (typeof CAPABILITY_PROVIDERS)[number];

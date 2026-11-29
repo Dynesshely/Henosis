@@ -7,7 +7,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -160,6 +160,80 @@ impl Client {
                 }
             })
             .collect()
+    }
+
+
+    /// 发一次 `textDocument/documentHighlight`（真 JSON-RPC 往返）。
+    ///
+    /// 返回每条 highlight 的起止与 kind：kind 的形状错了这里就失败，
+    /// 而不是等到 VS Code 里看不出「这一条到底有没有盖住声明」。
+    fn highlight(&mut self, uri: &str, text: &str, byte: usize) -> Vec<Highlight> {
+        let (line, character) = position_of(text, byte);
+        self.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":11,"method":"textDocument/documentHighlight","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":{line},"character":{character}}}}}}}"#
+        ));
+        let message = self.wait_for("\"id\":11");
+        let parsed = henosis::json::parse(&message).expect("documentHighlight 响应不是合法 JSON");
+        let Some(result) = parsed.get("result") else {
+            panic!("documentHighlight 响应没有 result：{message}")
+        };
+        assert!(
+            matches!(result, henosis::json::Json::Arr(_)),
+            "documentHighlight 必须是数组（空也是 []，不是 null）：{message}"
+        );
+        result
+            .as_arr()
+            .iter()
+            .map(|item| {
+                let range = item.get("range").expect("DocumentHighlight 缺 range");
+                let point = |key: &str| {
+                    let side = range.get(key).expect("range 缺字段");
+                    (
+                        side.get("line").and_then(|v| v.as_usize()).expect("缺 line"),
+                        side.get("character")
+                            .and_then(|v| v.as_usize())
+                            .expect("缺 character"),
+                    )
+                };
+                Highlight {
+                    start: point("start"),
+                    end: point("end"),
+                    kind: item.get("kind").and_then(|v| v.as_num()),
+                }
+            })
+            .collect()
+    }
+
+    /// 发一次 `textDocument/typeDefinition`；`None` 表示服务端返回 `null`。
+    fn type_definition(
+        &mut self,
+        uri: &str,
+        text: &str,
+        byte: usize,
+    ) -> Option<((usize, usize), (usize, usize))> {
+        let (line, character) = position_of(text, byte);
+        self.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":12,"method":"textDocument/typeDefinition","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":{line},"character":{character}}}}}}}"#
+        ));
+        let message = self.wait_for("\"id\":12");
+        let parsed = henosis::json::parse(&message).expect("typeDefinition 响应不是合法 JSON");
+        let Some(result) = parsed.get("result") else {
+            panic!("typeDefinition 响应没有 result：{message}")
+        };
+        if matches!(result, henosis::json::Json::Null) {
+            return None;
+        }
+        let range = result.get("range").expect("Location 缺 range");
+        let point = |key: &str| {
+            let side = range.get(key).expect("range 缺字段");
+            (
+                side.get("line").and_then(|v| v.as_usize()).expect("缺 line"),
+                side.get("character")
+                    .and_then(|v| v.as_usize())
+                    .expect("缺 character"),
+            )
+        };
+        Some((point("start"), point("end")))
     }
 
     /// initialize → initialized → didOpen，返回 publishDiagnostics 里的 diagnostics 数组。
@@ -611,4 +685,135 @@ fn stdio_keeps_lint_diagnostics() {
     let codes = ranges(&items).into_iter().map(|r| r.code).collect::<Vec<_>>();
     assert!(codes.iter().any(|c| c == "unused-variable"), "{items:?}");
     assert!(codes.iter().any(|c| c == "naming/type"), "{items:?}");
+}
+
+// ---- documentHighlight / typeDefinition（阶段 5）----
+
+#[derive(Debug)]
+struct Highlight {
+    start: (usize, usize),
+    end: (usize, usize),
+    kind: Option<f64>,
+}
+
+/// 某个字节处的名字对应的 LSP range（起点、终点）。
+fn span_of(text: &str, byte: usize, name: &str) -> ((usize, usize), (usize, usize)) {
+    (position_of(text, byte), position_of(text, byte + name.len()))
+}
+
+/// 声明必须在高亮结果里 —— 这一点与 references 的 includeDeclaration 开关**无关**：
+/// 规范里 documentHighlight 没有那个开关，漏掉声明就是漏了一处高亮。
+#[test]
+fn stdio_document_highlight_includes_the_declaration() {
+    let text = "fn area(w: Integer, h: Integer) -> Integer => w * h\nfn main() {\n    let a = area(1, 2)\n    let b = area(3, 4)\n}\n";
+    let uri = "file:///stdio-highlight.henosis";
+    let mut client = Client::start();
+    client.open(uri, text);
+    let declaration = span_of(text, text.find("area(").unwrap(), "area");
+    let first_call = span_of(text, text.find("area(1").unwrap(), "area");
+    let second_call = span_of(text, text.find("area(3").unwrap(), "area");
+    // 声明处与调用处必须对称，结果里**都**有声明
+    for (label, byte) in [
+        ("声明处", text.find("area(").unwrap()),
+        ("调用处", text.find("area(3").unwrap()),
+    ] {
+        let highlights = client.highlight(uri, text, byte);
+        let spans: Vec<((usize, usize), (usize, usize))> =
+            highlights.iter().map(|item| (item.start, item.end)).collect();
+        assert_eq!(
+            spans,
+            vec![declaration, first_call, second_call],
+            "{label}：高亮应含声明 + 两处调用"
+        );
+        for item in &highlights {
+            assert_eq!(item.kind, Some(1.0), "kind 只报 Text（1），实际 {:?}", item.kind);
+            assert_eq!(item.start.0, item.end.0, "{label}：标识符不跨行");
+            assert_eq!(item.end.1 - item.start.1, "area".len(), "{label}：range 只盖住名字");
+        }
+    }
+    // 非符号位置（注释 / 空白）：空数组，不是 null
+    let comment = text.len();
+    assert!(client.highlight(uri, text, comment).is_empty(), "文末空白不该有高亮");
+}
+
+/// 跳到「类型的声明」：绑定与注解两种落点各一条；泛型（内建）一律 null。
+#[test]
+fn stdio_type_definition_jumps_to_the_type_declaration() {
+    let text = "record User {\n    name: Text\n}\n\nfn main() {\n    let ada = User(name: \"ada\")\n    let xs: List<Integer> = [1, 2]\n    print(ada)\n    print(xs)\n}\n";
+    let uri = "file:///stdio-typedef.henosis";
+    let mut client = Client::start();
+    client.open(uri, text);
+    let record = span_of(text, text.find("record User").unwrap() + "record ".len(), "User");
+    // 1) 绑定 ada 的推断类型是 User → record User
+    assert_eq!(
+        client.type_definition(uri, text, text.find("let ada").unwrap() + "let ".len()),
+        Some(record),
+        "ada 的类型是 User"
+    );
+    // 2) 光标就在注解里的类型名上
+    let annotation = text.find("User(name").unwrap();
+    assert_eq!(client.type_definition(uri, text, annotation), Some(record), "构造器里的 User");
+    // 3) 泛型：List<Integer> 的基础类型是内建 List，没有声明可跳 → null
+    assert_eq!(
+        client.type_definition(uri, text, text.find("let xs").unwrap() + "let ".len()),
+        None,
+        "内建泛型不该猜一个目标"
+    );
+    assert_eq!(
+        client.type_definition(uri, text, text.find("Integer").unwrap()),
+        None,
+        "内建标量类型没有声明"
+    );
+    // 4) 空白处
+    assert_eq!(client.type_definition(uri, text, text.len()), None);
+}
+
+/// 性能验收：documentHighlight 每次光标移动都会请求，不能每次重解析整个文件。
+///
+/// 冷请求（didOpen 之后第一次）必须 parse + collect + resolve；热请求只做定位。
+/// 这里用**同一进程**的冷 / 热对比：一旦缓存被拿掉，两者会回到同一数量级，断言随即转红。
+/// 合成文档约 500 行 / 17 KB —— 接近「大文件」而不是 hello world。
+#[test]
+fn stdio_document_highlight_is_cached_between_cursor_moves() {
+    let mut text = String::new();
+    for index in 0..120 {
+        text.push_str(&format!("record R{index} {{ a: Integer  b: Text }}\n"));
+        text.push_str(&format!(
+            "fn f{index}(x: R{index}) -> Integer => x.a + {index}\n"
+        ));
+        text.push_str(&format!(
+            "fn g{index}() -> Integer {{ let v{index}: Integer = f{index}(R{index}(a: {index}, b: \"s\"))  v{index} }}\n"
+        ));
+    }
+    let uri = "file:///stdio-highlight-perf.henosis";
+    let mut client = Client::start();
+    client.open(uri, &text);
+    let byte = text.find("let v0").unwrap() + "let ".len();
+
+    let cold_started = Instant::now();
+    let cold = client.highlight(uri, &text, byte);
+    let cold_ms = cold_started.elapsed().as_secs_f64() * 1000.0;
+    assert!(cold.len() >= 2, "高亮结果至少含声明与一处引用：{cold:?}");
+
+    let mut warm = Vec::new();
+    for _ in 0..30 {
+        let started = Instant::now();
+        let items = client.highlight(uri, &text, byte);
+        warm.push(started.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(items.len(), cold.len(), "热请求结果必须与冷请求一致");
+    }
+    warm.sort_by(|a, b| a.partial_cmp(b).expect("耗时不会是 NaN"));
+    let warm_median = warm[warm.len() / 2];
+    eprintln!(
+        "documentHighlight：{} 字节 / 冷 {cold_ms:.2} ms / 热中位数 {warm_median:.3} ms",
+        text.len()
+    );
+    assert!(
+        warm_median * 3.0 < cold_ms,
+        "文档级分析缓存没生效：冷 {cold_ms:.2} ms、热中位数 {warm_median:.3} ms（热应当快一个数量级）"
+    );
+    assert!(
+        warm_median < 5.0,
+        "热请求中位数 {warm_median:.3} ms，超出「每次光标移动都要快」的可接受范围"
+    );
 }
