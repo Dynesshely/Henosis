@@ -168,6 +168,16 @@ pub struct Lowerer<'a> {
     global_slots: HashSet<SymbolId>,
     /// 已知的类型名（record / class / interface）：调用这些名字是构造，不是函数调用。
     type_names: HashSet<String>,
+    /// union 变体名 → 声明它的 union 别名（`Attack` → `Action`）。
+    ///
+    /// 为什么下降期就要有这张表：解释器的相等是**严格相等**（比 `Value` 枚举本身，
+    /// `Value::Variant("Attack") != Value::Int(0)`），而两个后端里 union 与整数
+    /// **同形**（`hi_int` / `i64`）——唯一的区分渠道是 MIR 的 `Ty::Named("Action")`。
+    /// 不登记的话 `let a = Attack` 的槽类型是 `Unknown`，后端只能把「变体名模式」
+    /// 一律当成枚举编号比较，于是 `switch 0 { Attack => … }` 静默命中。
+    ///
+    /// 表源是 AST 的 `UnionType`（成员名 + 别名），见 `lower_module` 的预扫描。
+    variant_unions: HashMap<String, String>,
     /// 这些槽里存的是闭包 → 调用它们时要生成 `Callee::Closure`。
     ///
     /// 允许多个槽指向同一个 id：`let g = f` 是**值拷贝**（语义见
@@ -260,6 +270,7 @@ impl<'a> Lowerer<'a> {
             type_fields: HashMap::new(),
             global_slots: HashSet::new(),
             type_names: HashSet::new(),
+            variant_unions: HashMap::new(),
             closure_slots: HashMap::new(),
             fn_value_sigs: HashMap::new(),
             fn_value_overloaded: HashSet::new(),
@@ -329,6 +340,32 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        // 先收 union 声明：`type Action = Attack | Defend`。
+        //
+        // 变体名与整数在两个后端里同形，解释器却按 `Value::Variant` / `Value::Int`
+        // 严格区分；要把这条区分带进 MIR，先得知道「哪些名字是变体、属于哪个
+        // union」——AST 里只有 `UnionType` 的成员带着这个信息（别名的文本由
+        // `parser::parse_type_alias` 填进 `UnionType.text`）。
+        for item in &root.children {
+            if item.kind != NodeKind::TypeAlias {
+                continue;
+            }
+            let Some(union) = item
+                .children
+                .iter()
+                .find(|child| child.kind == NodeKind::UnionType)
+            else {
+                continue;
+            };
+            let Some(alias) = union.text.clone() else {
+                continue;
+            };
+            for member in &union.children {
+                if let Some(variant) = member.text.clone() {
+                    self.variant_unions.insert(variant, alias.clone());
+                }
+            }
+        }
         // 用户写的 `main`（无参）**不是普通函数**：旧直译在 `cbackend:1588`
         // 把它的函数体内联进入口，解释器在顶层语句之后调用它（`run_entry_main`）。
         // MIR 路径若也把它当普通函数发射，产物里就会有两个入口：LLVM 报
@@ -385,7 +422,10 @@ impl<'a> Lowerer<'a> {
                     // 只补「形态能确定」的那部分（与 `literal_init_ty` 同一套判据）：
                     // 初值是调用 / 闭包时保持 `Unknown`，不在这里猜。
                     if matches!(global.ty, Ty::Unknown) {
-                        if let Some(inferred) = init.as_ref().and_then(Self::literal_init_ty) {
+                        if let Some(inferred) = init
+                            .as_ref()
+                            .and_then(|value| Self::literal_init_ty(value, &self.variant_unions))
+                        {
                             global.ty = inferred;
                         }
                     }
@@ -485,7 +525,7 @@ impl<'a> Lowerer<'a> {
         // 这条规则原先只在生成器里（`ir_to_c::infer_value_ctype`），而两个原生后端
         // 各自都有一份等价实现。搬进 MIR 之后，后端只需查表——搬不动的部分留空，
         // 由后端按自己的表示补齐。
-        Self::fill_slot_types(&mut mir);
+        Self::fill_slot_types(&mut mir, &self.variant_unions);
         // 名字编码：**恰好一次**，在 IR 之后、后端之前（0033 D5）。
         //
         // 两个原生后端原来各调一次 `names::encode_tree(&mut parsed.root)`——在 AST 上编码。
@@ -3277,7 +3317,7 @@ impl<'a> Lowerer<'a> {
     /// 注意这与 `Mir::set_slot_type` 的「拒绝 Unknown 覆盖已知」**不是同一条**：
     /// 那条防的是反向（推断结果反过来盖注解），这里修的是正向（注解被推断结果
     /// 覆盖）。两条都保留，不互相放松。
-    fn fill_slot_types(mir: &mut Mir) {
+    fn fill_slot_types(mir: &mut Mir, unions: &HashMap<String, String>) {
         // 第一遍：声明注解里的容器类型优先落表。
         //
         // 只收 `Map` / `List`：元素类型只有注解带着，初值形态推不出来。别的
@@ -3347,7 +3387,7 @@ impl<'a> Lowerer<'a> {
                     }
                     continue;
                 }
-                if let Some(ty) = Self::literal_init_ty(init) {
+                if let Some(ty) = Self::literal_init_ty(init, unions) {
                     pending.push((slot, ty));
                 }
             }
@@ -3417,16 +3457,22 @@ impl<'a> Lowerer<'a> {
     }
 
 
-    fn literal_init_ty(value: &Value) -> Option<Ty> {
+    fn literal_init_ty(value: &Value, unions: &HashMap<String, String>) -> Option<Ty> {
         match value {
             Value::Literal(Literal::Int(_)) => Some(Ty::Int),
             Value::Literal(Literal::Float(_)) => Some(Ty::Num),
             Value::Literal(Literal::Text(_)) => Some(Ty::Text),
             Value::Literal(Literal::Bool(_)) => Some(Ty::Bool),
+            // union 变体值（`Attack`）：类型就是声明它的那个 union 别名。
+            //
+            // 不登记的话，`let a = Attack` 的槽是 `Unknown`，而 `Unknown` 在两侧
+            // 都落成整数——后端因此分不出「union 变量」与「整数变量」，
+            // `switch 0 { Attack => … }` 会按枚举编号 0 静默命中。
+            Value::VariantValue(name) => unions.get(name).map(|union| Ty::Named(union.clone())),
             Value::List { items, .. } => Some(Ty::List(Box::new(match items {
                 crate::ir::ListInit::Items(values) => values
                     .first()
-                    .and_then(Self::literal_init_ty)
+                    .and_then(|first| Self::literal_init_ty(first, unions))
                     .unwrap_or(Ty::Int),
                 // 段修饰符（0038）今天只承载整数元素：段内元素 / filled 初值在
                 // 下降阶段已按「整数元素」校验过，这里不再逐元素猜类型。
@@ -3451,7 +3497,7 @@ impl<'a> Lowerer<'a> {
                 } else {
                     let kinds: Option<Vec<Ty>> = entries
                         .iter()
-                        .map(|(_, entry)| Self::literal_init_ty(entry))
+                        .map(|(_, entry)| Self::literal_init_ty(entry, unions))
                         .collect();
                     match kinds {
                         Some(kinds) if kinds.windows(2).all(|pair| pair[0] == pair[1]) => {
@@ -3672,7 +3718,7 @@ impl<'a> Lowerer<'a> {
     /// 只拒绝「明确不是整数」的字面量形态；表达式 / 变量的类型留给生成侧——
     /// 那里若真不是整数，C / LLVM 会各自明确报错，而不是静默截断。
     fn check_segment_element(&self, value: &Value, node: &Node) -> R<()> {
-        match Self::literal_init_ty(value) {
+        match Self::literal_init_ty(value, &self.variant_unions) {
             Some(Ty::Int) | None => Ok(()),
             Some(other) => Err(self.err(
                 node,

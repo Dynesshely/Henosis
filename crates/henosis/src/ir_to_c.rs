@@ -240,12 +240,26 @@ pub(crate) enum ScalarSubject {
     Boolean,
     Integer,
     Number,
+    /// union 别名的值（`type Action = Attack | Defend` 的 `Attack`）。
+    ///
+    /// **表示上与 Integer 同形**（C 的 `hi_int` / LLVM 的 `i64`），所以两种后端
+    /// 都拿不到它——只能由调用方按 MIR 的 `Ty::Named`（且不是记录 / 类 / Json）
+    /// 判出来（见 `ir_to_c::Generator::scalar_subject_of` 与 LLVM 侧的同名判决）。
+    ///
+    /// 为什么非分开不可：解释器比的是 `Value` 枚举本身，
+    /// `Value::Variant("Attack") != Value::Int(0)`；把变体名当枚举编号与整数主语
+    /// 相比，`switch 0 { Attack => … }` 就会静默命中（2026-11-29 实测三路里两路错）。
+    Union,
 }
 
 impl ScalarSubject {
     /// C 侧：`int` 是 Boolean（见 `value_ctype_opt` 的 `Literal::Bool` / 比较运算 /
     /// `not`），`hi_int` 是 Integer（union 变体值也落在这个 C 类型上），
     /// `hi_float` 是 Number。
+    ///
+    /// **永远给出 Integer 而不是 Union**：单看 C 类型分不出「union 变量」与
+    /// 「整数变量」（两者都是 `hi_int`），那是 MIR 的信息。需要 Union 的调用方
+    /// 必须在拿到 Integer 之后再用 MIR 的槽类型把它升级（见 `scalar_subject_of`）。
     pub(crate) fn of_ctype(ctype: &str) -> Option<Self> {
         match ctype {
             "int" => Some(ScalarSubject::Boolean),
@@ -276,6 +290,7 @@ impl ScalarSubject {
             ScalarSubject::Boolean => "Boolean",
             ScalarSubject::Integer => "Integer",
             ScalarSubject::Number => "Number",
+            ScalarSubject::Union => "Union",
         }
     }
 }
@@ -365,17 +380,27 @@ pub(crate) fn scalar_match<'a>(subject: ScalarSubject, text: &'a str) -> ScalarM
         // Integer：只有整数常量能相等；`1.5` / `true` 都不行。
         (ScalarSubject::Integer, P::Integer(value)) => M::Integer(value),
         (ScalarSubject::Integer, P::Boolean(_) | P::Number(_) | P::Text(_)) => M::Never,
+        // Integer 主语上的标识符**不是**变体名：解释器比的是 `Value` 枚举本身，
+        // `Value::Int(0) != Value::Variant("Attack")`。以前这里一律落到
+        // `M::Variant`（按枚举编号比），于是 `let n = 0` 上的 `Attack` 命中 0——
+        // 两个后端都静默给出 `atk`，而解释器说 `other`。
+        (ScalarSubject::Integer, P::Name(_)) => M::Never,
         // Number：只有浮点常量能相等（`2.0` 配 `2` 在解释器里也不相等）。
         (ScalarSubject::Number, P::Number(value)) => M::Number(value),
         (ScalarSubject::Number, P::Boolean(_) | P::Integer(_) | P::Text(_)) => M::Never,
-        // 标识符：作为值出现的 union 变体名 → 比枚举编号。
-        (ScalarSubject::Integer, P::Name(name)) => M::Variant(name),
+        // union 主语：标识符是变体名 → 比枚举编号；别的写法都与它不同族，
+        // 解释器的结论一样是**不命中**（`Value::Variant("Attack") != Value::Int(0)`）。
+        (ScalarSubject::Union, P::Name(name)) => M::Variant(name),
+        (ScalarSubject::Union, P::Boolean(_) | P::Integer(_) | P::Number(_) | P::Text(_)) => {
+            M::Never
+        }
         // Boolean / Number 主语上没有变体（类型系统里变体只能属于 union）：
         // 解释器比的是 `Value` 枚举本身，`Value::Bool(true) != Value::Variant("Attack")`，
         // 结论是**不命中**。不许在这里报错——那会让 build 比 run 严格。
         (ScalarSubject::Boolean | ScalarSubject::Number, P::Name(_)) => M::Never,
     }
 }
+
 
 /// 文本拼接的一个操作数：MIR 值，或**已经求值的 C 表达式**。
 ///
@@ -389,7 +414,22 @@ enum ConcatOperand<'a> {
 
 #[derive(Default)]
 struct Generator {
-    lines: Vec<String>,
+    /// 槽 → MIR 静态类型（`Mir::slot_types` 的快照）。
+    ///
+    /// 为什么生成器必须有它：`switch` 的模式判决要区分「union 变量」与
+    /// 「整数变量」，而两者在 C 侧**同形**（都是 `hi_int`）。唯一的信息来源是
+    /// MIR 的 `Ty::Named("Action")`（且不是记录 / 类 / Json）。以前生成器不存
+    /// `Mir`，`emit_value` 这条路径根本拿不到槽的静态类型，于是变体名只能按
+    /// 枚举编号与整数比——`switch 0 { Attack => … }` 在两个后端都静默命中。
+    ///
+    /// `Mir` 本身在 `emit_module` 期间只读，逐条搬成表只为避开字段借用
+    /// （`&mut self` 的方法里读 `self.mir.slot_type(..)` 会同时要两个 borrow）。
+    slot_mir_types: HashMap<u32, crate::ir::Ty>,
+    /// 用户函数名 → 返回的 MIR 类型（`fn action() -> Action` 的被调方）。
+    ///
+    /// `switch action() { Attack => … }` 的主语不是槽，槽类型表查不到它；
+    /// 返回类型的 MIR 事实在 `Function::ret` 上。
+    fn_ret_mir_types: HashMap<String, crate::ir::Ty>,    lines: Vec<String>,
     indent: usize,
     /// 每个槽的 C 类型（声明时登记，打印时要用它选 hi_print_*）。
     slot_types: HashMap<u32, String>,
@@ -577,7 +617,23 @@ struct Generator {
 
 impl Generator {
     fn emit_module(&mut self, mir: &Mir) -> Result<(), String> {
-        // 临时序号从下降阶段的水位往后数。
+        // 槽与函数返回的 MIR 类型先搬成快照：模式判决要用它区分 union 与整数
+        // （见字段说明）。这一步只读 `mir`，之后所有生成路径都查 `self`。
+        // 必须走 `Mir::all_slot_types`：`slot_types` 只有局部槽，形参（
+        // `fn describe(action: Action)`）与模块级变量的类型分别挂在
+        // `Function::params` / `GlobalVar.ty` 上——漏掉它们，`switch action`
+        // 就会被判成整数主语，变体名模式一律「不命中」（2026-11-29 用 08-switch
+        // 实测过这条）。
+        self.slot_mir_types = mir
+            .all_slot_types()
+            .into_iter()
+            .map(|(slot, ty)| (slot.0, ty))
+            .collect();
+        self.fn_ret_mir_types = mir
+            .functions
+            .iter()
+            .map(|function| (function.name.clone(), function.ret.clone()))
+            .collect();        // 临时序号从下降阶段的水位往后数。
         self.temp_seq = mir.temp_watermark;
         // 闭包先分配名字（`hi_lam_N`，**按源码出现顺序**），函数体稍后发射。
         let mut by_span: Vec<(usize, u32)> = mir
@@ -2260,6 +2316,7 @@ impl Generator {
                 }
                 let left = self.emit_value(left)?;
                 let right = self.emit_value(right)?;
+
                 if text_compare {
                     let compare = if *op == BinOp::Eq { "== 0" } else { "!= 0" };
                     return Ok(format!("(strcmp({left}, {right}) {compare})"));
@@ -4072,8 +4129,58 @@ impl Generator {
     /// 那些主语由 `match_condition` 自己的分支处理，不走标量判据。
     fn scalar_subject_of(&self, value: &Value) -> Option<ScalarSubject> {
         let ctype = self.value_print_ctype(value).ok()?;
-        ScalarSubject::of_ctype(&ctype)
+        let base = ScalarSubject::of_ctype(&ctype)?;
+        // union 与整数在 C 里同形（都是 `hi_int`）：C 类型只能作到「整数族」这一层，
+        // 「这个整数其实是 union 变体」只有 MIR 说得清。升级只在整数族上做——
+        // Boolean / Number 的主语本来就不可能承载变体。
+        if base == ScalarSubject::Integer && self.value_is_union(value) {
+            return Some(ScalarSubject::Union);
+        }
+        Some(base)
     }
+
+    /// 这个值是不是 union 别名的值（`Ty::Named("Action")`，且不是记录 / 类 / Json）。
+    ///
+    /// 判据与 `record_name_of_ty` 同一份：**布局表**才是「具名类型是记录 / 类，
+    /// 还是 union 别名」的唯一来源（`param_ctype` 对查不到布局的具名类型一律落
+    /// `hi_int`，见 `ctype` 的 `Ty::Named` 分支）。`Json` / `Result` 另有自己的
+    /// 表示（`hi_json*` / `hi_result`），在 C 类型那一层就已被 `of_ctype` 挡掉，
+    /// 这里再显式排除一次，免得将来谁把它们落成整数时静默变成「union」。
+    fn value_is_union(&self, value: &Value) -> bool {
+        match value {
+            // 变体字面量（`Attack`）本身就是 union 值，不需要类型表。
+            Value::VariantValue(_) => true,
+            _ => self
+                .value_mir_ty(value)
+                .is_some_and(|ty| self.mir_ty_is_union(ty)),
+        }
+    }
+
+    /// 一个值的 MIR 静态类型：槽查快照，用户函数调用查返回类型。
+    ///
+    /// 其余形态（字段 / 下标 / 分支）一律说「不知道」——宁可退回原来的比较口径，
+    /// 也不在这里新造一套表达式类型推断（那是 `slot_types` 存在的理由）。
+    fn value_mir_ty(&self, value: &Value) -> Option<&crate::ir::Ty> {
+        match value {
+            Value::Load(Place::Slot(slot)) => self.slot_mir_types.get(&slot.0),
+            Value::Call {
+                callee: Callee::Function { name, .. },
+                ..
+            } => self.fn_ret_mir_types.get(name),
+            _ => None,
+        }
+    }
+
+    /// `Ty::Named(name)` 且布局表里没有它 → union 别名。
+    fn mir_ty_is_union(&self, ty: &crate::ir::Ty) -> bool {
+        match ty {
+            crate::ir::Ty::Named(name) => {
+                name != "Json" && name != "Result" && self.record_name_of_ty(ty).is_none()
+            }
+            _ => false,
+        }
+    }
+
 
     /// 一个值的 C 类型（用于 switch 的临时量与字段选择）。
     /// 登记一个槽的 Map 值类型（MIR 里 Ty::Map 的第二个分量）。
@@ -7694,19 +7801,36 @@ mod pattern_constant_tests {
 
     /// union 变体名落在**非 union** 主语上：结论是「恒不命中」，不是报错。
     ///
-    /// 解释器比的是 `Value` 枚举本身（`Value::Bool(true) != Value::Variant("Attack")`），
-    /// 所以它跑得通、走 `_`。后端若在这里报错，就是「run 能过、build 不过」——
-    /// 同一语言两种行为，比「拼错的变体名静默不命中」更糟。
+    /// 解释器比的是 `Value` 枚举本身（`Value::Bool(true) != Value::Variant("Attack")`、
+    /// `Value::Int(0) != Value::Variant("Attack")`），所以它跑得通、走 `_`。
+    /// 后端若在这里报错，就是「run 能过、build 不过」——同一语言两种行为；
+    /// 若按枚举编号比（`Attack` = 0），就是**静默错值**：`switch 0 { Attack => … }`
+    /// 会在两个后端里命中，而解释器说 `other`（2026-11-29 实测）。
     #[test]
     fn variant_names_never_match_non_union_subjects() {
-        assert!(matches!(
-            scalar_match(ScalarSubject::Integer, "Attack"),
-            ScalarMatch::Variant("Attack")
-        ));
-        for subject in [ScalarSubject::Boolean, ScalarSubject::Number] {
+        for subject in [
+            ScalarSubject::Boolean,
+            ScalarSubject::Integer,
+            ScalarSubject::Number,
+        ] {
             assert!(
                 matches!(scalar_match(subject, "Attack"), ScalarMatch::Never),
                 "{subject:?} 上的变体名应当恒不命中"
+            );
+        }
+    }
+
+    /// 变体名只对 **union 主语**有意义（那是「按枚举编号比」的唯一合法场合）。
+    #[test]
+    fn variant_names_match_only_union_subjects() {
+        assert!(matches!(
+            scalar_match(ScalarSubject::Union, "Attack"),
+            ScalarMatch::Variant("Attack")
+        ));
+        for pattern in ["1", "1.5", "true", "\"Attack\""] {
+            assert!(
+                matches!(scalar_match(ScalarSubject::Union, pattern), ScalarMatch::Never),
+                "union 主语上的模式 {pattern} 应当恒不命中"
             );
         }
     }
@@ -7718,6 +7842,7 @@ mod pattern_constant_tests {
             ScalarSubject::Boolean,
             ScalarSubject::Integer,
             ScalarSubject::Number,
+            ScalarSubject::Union,
         ] {
             assert!(
                 matches!(scalar_match(subject, "\"1\""), ScalarMatch::Never),
@@ -7725,4 +7850,5 @@ mod pattern_constant_tests {
             );
         }
     }
+
 }

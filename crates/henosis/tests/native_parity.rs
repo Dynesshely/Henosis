@@ -748,6 +748,74 @@ fn variant_pattern_on_non_union_runs_three_way() {
     run_three_way("variant-pattern-non-union", VARIANT_PATTERN_ON_NON_UNION);
 }
 
+/// union 变体名在**整数主语**上：解释器「不命中」，两个后端也必须不命中。
+///
+/// 缺陷（2026-11-29）：两个后端都把 union 值表示成**整数**（`hi_int` / `i64`），
+/// 于是「这个整数是 union 变体」与「这个整数只是整数」在生成侧同形。变体名模式
+/// 一律按枚举编号比，`switch 0 { Attack => … }` 因此命中编号 0——
+/// `run` 印 `other`、两条 `build` 腿都印 `atk`，**不报错、答案错**。
+///
+/// 修法是把 MIR 的 `Ty::Named("Action")`（且不是记录 / 类 / Json）接进模式判决：
+/// 只有 union 主语才允许「变体名 → 枚举编号」。所以这条同时钉住**对照**——
+/// 真 union 主语（初值推断 / 注解 / 函数返回三种来源）必须仍然命中。
+const UNION_VARIANT_NEEDS_UNION_SUBJECT: &str = r#"type Action = Attack | Defend
+
+// 整数主语：变体名不是编号 0
+let n = 0
+print(switch n {
+    Attack => "atk"
+    _ => "other"
+})
+
+// 浮点主语
+let ratio = 0.0
+print(switch ratio {
+    Attack => "atk"
+    _ => "other"
+})
+
+// 布尔主语（值位置：与语句位置同一份判据）
+let off = false
+let label = switch off {
+    Attack => "atk"
+    _ => "fallback"
+}
+print(label)
+
+// 对照 1：初值推断出来的 union 类型
+let move = Defend
+print(switch move {
+    Attack => "attack"
+    Defend => "defend"
+})
+
+// 对照 2：注解形式的 union
+let chosen: Action = Attack
+print(switch chosen {
+    Attack => "attack"
+    Defend => "defend"
+})
+
+// 对照 3：返回 union 的函数（被匹配值不是槽，类型在返回标注上）
+fn next() -> Action => Defend
+print(switch next() {
+    Attack => "call-a"
+    Defend => "call-d"
+})
+"#;
+
+#[test]
+fn union_variant_needs_union_subject_run_three_way() {
+    let expected =
+        henosis::eval::run(UNION_VARIANT_NEEDS_UNION_SUBJECT).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "other\nother\nfallback\ndefend\nattack\ncall-d\n",
+        "解释器对整数主语上的变体名应当不命中、对真 union 主语应当命中"
+    );
+    run_three_way("union-variant-needs-union", UNION_VARIANT_NEEDS_UNION_SUBJECT);
+}
+
 /// 错误文本池：一个函数里同时存活 16 条 Time.parse 的错误文本。
 ///
 /// C 后端早前只有 4 个槽并按 % 4 轮转，第 5 条起会覆盖前面的——用户拿到的是**别人的**

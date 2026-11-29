@@ -1397,7 +1397,13 @@ impl<'a> Parser<'a> {
 
     fn parse_type_alias(&mut self, start: usize) -> Node {
         self.pos += 1; // type
+        // 别名本身要**记下来**：`type Action = Attack | Defend` 的 `Action` 是一个
+        // 真正的类型名，下游要用它。`lsp.rs` 的 `type_alias_name` 早就在读
+        // `UnionType.text`，而这里一直没填——大纲里的 union 别名因此没有名字；
+        // `lower` 也要靠它把 `Attack` 认成「哪一个 union 的变体」。
+        let mut alias = None;
         if self.kind() == TokenKind::Ident {
+            alias = Some(self.text().to_string());
             self.pos += 1; // 别名
         }
         let mut children = Vec::new();
@@ -1423,7 +1429,9 @@ impl<'a> Parser<'a> {
                     kind: NodeKind::UnionType,
                     start,
                     end: self.pos,
-                    text: None,
+                    // 别名挂在这里（而不是 TypeAlias 上）：`lsp::type_alias_name`
+                    // 已经从 `UnionType` 读它，语义上「这个并集类型叫什么」。
+                    text: alias,
                     children: members,
                 });
             }
