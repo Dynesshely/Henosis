@@ -237,7 +237,22 @@ fn greet(u: User) -> Text
 | 算术表达式 `a + 1` | `Integer` / `Number`（按 `infer_vty` 的算术规则） |
 | 列表 / Map 字面量 | `List<T>` / `Map<K, V>` |
 
-### 阶段 3：`inlayHint`
+### 阶段 3：`inlayHint`  ✅ **已完成**（`cb1cbda`）
+
+> **`range` 做的是真剪枝，不是返回前筛选**：
+> ① `position_to_byte` 换成字节区间 → ② 递归遍历时节点与请求区间不相交就**整棵子树 return**（连类型都不推）→
+> ③ 插入点再判一次 → ④ **只限制「报哪些」，不限制「拿谁推类型」**（范围外的调用点照旧参与形参回填）。
+>
+> **方案与任务的一处矛盾**：方案写 `paddingLeft: true`，任务写 `false`。**按任务执行**——
+> label 里已有空格，再加 padding 会多一列。方案此处作废。
+>
+> **返回类型 hint 没做，理由是实质性的**：
+> 位置其实能定（参数表 `)` 之后），**真正障碍是本仓库没有「从函数体推返回类型」的机制**——
+> `infer_vty` 对 `Call` 只读声明处的标注，未注解函数的返回类型两侧都是 `Unknown`。
+> 硬从 `=> expr`/`return` 推，会出现「inlayHint 说 `-> Integer`、hover 说推不出来」的分歧，
+> 违反「宁可漏报，不许两处说法不一致」的口径。要做对得先补返回路径推断（多 return 收敛、分支、递归），是独立一步。
+>
+> 负向实测：删掉 `is_concrete()` → `List<?>` 这种半成品漏出来，测试转红。
 
 `textDocument/inlayHint` 是 VS Code 显示推断类型的主流方式，比 hover 常驻。
 
