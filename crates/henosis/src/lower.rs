@@ -2454,7 +2454,7 @@ impl<'a> Lowerer<'a> {
                     origin: self.origin_of(node),
                 })
             }
-            NodeKind::Index => Ok(Value::Index(self.lower_place(node)?)),
+            NodeKind::Index => self.lower_index_value(node),
             NodeKind::Member => self.lower_member_value(node),
             NodeKind::List => self.lower_list(node),
             NodeKind::Call => self.lower_call(node),
@@ -2665,7 +2665,7 @@ impl<'a> Lowerer<'a> {
             return Ok(Value::Load(Place::Slot(slot)));
         }
         let Some(path) = crate::parser::member_path(node) else {
-            return Ok(Value::Field(self.lower_place(node)?));
+            return self.lower_field_value(node);
         };
         // 只读命名空间不能整体取值（与解释器 / 两个旧后端同一句文案）。
         if matches!(
@@ -2709,7 +2709,128 @@ impl<'a> Lowerer<'a> {
                 origin: self.origin_of(node),
             });
         }
-        Ok(Value::Field(self.lower_place(node)?))
+        self.lower_field_value(node)
+    }
+
+    /// **读**路径：`xs[i]` —— 基座可以是任意有值的表达式。
+    ///
+    /// 与写路径的分歧只有 `lower_read_place` 那一处，见那个函数的说明。
+    fn lower_index_value(&mut self, node: &Node) -> R<Value> {
+        let (prelude, place) = self.lower_read_place(node)?;
+        Ok(self.read_sequence(prelude, Value::Index(place), node))
+    }
+
+    /// **读**路径：`p.x` —— 基座可以是任意有值的表达式。
+    fn lower_field_value(&mut self, node: &Node) -> R<Value> {
+        let (prelude, place) = self.lower_read_place(node)?;
+        Ok(self.read_sequence(prelude, Value::Field(place), node))
+    }
+
+    /// 读路径的「位置」：`Name` / `this.f` / `Member` / `Index` 递归下降，
+    /// **基座是临时值时先求值落槽**；其余形态（构造 / 调用 / 字面量 / 条件式…）
+    /// 整体求值后落槽。
+    ///
+    /// 这是「读」与「写」**唯一**的分歧点：
+    ///
+    /// | 路径 | 基座 |
+    /// |---|---|
+    /// | 写（`lower_place`） | 只认左值——临时值没有地址可写 |
+    /// | 读（这里） | 任何有值的表达式——读从来不要求「能被赋值」 |
+    ///
+    /// 以前只有 `lower_place` 一条实现、两个方向共用，于是纯读的 `R(x: 5).x` 被按
+    /// 「赋值目标」判据拒掉（`此构造不能作为赋值目标：Call`）——那句话本身是对的，
+    /// 只是用在了没有赋值的地方。`R(x: 5).x = 1` 仍然要拒：它走写路径。
+    ///
+    /// 左值形态**逐字复用 `lower_place`**（不放宽任何判据），所以
+    /// `p.x` / `xs[i]` / `this.f` 的产物与改动前逐字节相同；
+    /// 只有「根是临时值」的那条链上才多出一条前置语句。
+    ///
+    /// `f().x.y` 不会为每一层各开一个槽：临时值只有**根**那一处，
+    /// 上面几层是 `Place::Field(Place::Field(Slot, …), …)`，与 `p.x.y` 同形。
+    fn lower_read_place(&mut self, node: &Node) -> R<(Vec<Stmt>, Place)> {
+        match node.kind {
+            NodeKind::Name => Ok((Vec::new(), self.lower_place(node)?)),
+            // `this.<字段>`：与写路径同一条捷径（折成一个槽）。
+            NodeKind::Member if self.this_field_slot(node).is_some() => {
+                let slot = self
+                    .this_field_slot(node)
+                    .ok_or_else(|| self.err(node, "字段访问缺少接收者"))?;
+                Ok((Vec::new(), Place::Slot(slot)))
+            }
+            NodeKind::Member => {
+                let base = node
+                    .children
+                    .first()
+                    .ok_or_else(|| self.err(node, "字段访问缺少接收者"))?;
+                // Member 的 text 带前导点（`.x`），字段名要去掉它。
+                let field = node
+                    .text
+                    .clone()
+                    .map(|text| text.trim_start_matches('.').to_string())
+                    .ok_or_else(|| self.err(node, "字段访问缺少字段名"))?;
+                let (prelude, base_place) = self.lower_read_place(base)?;
+                Ok((prelude, Place::Field(Box::new(base_place), field)))
+            }
+            NodeKind::Index => {
+                let base = node
+                    .children
+                    .first()
+                    .ok_or_else(|| self.err(node, "下标缺少接收者"))?;
+                let index = node
+                    .children
+                    .get(1)
+                    .ok_or_else(|| self.err(node, "下标缺少索引"))?;
+                let (prelude, base_place) = self.lower_read_place(base)?;
+                let index_value = self.lower_value(index)?;
+                Ok((
+                    prelude,
+                    Place::Index(Box::new(base_place), Box::new(index_value)),
+                ))
+            }
+            // 根是临时值（构造 / 调用 / 字面量 / 条件式 / 块 …）：整体求值后落槽。
+            //
+            // **只求值一次**：`f().x` 里 `f()` 不能因为「要取字段」再调一遍。
+            _ => {
+                let value = self.lower_value(node)?;
+                Ok(self.temporary_place(node, value))
+            }
+        }
+    }
+
+    /// 把一个**已经求值好**的临时值落进临时槽：返回 (前置语句, 那个槽)。
+    ///
+    /// 名字沿用 `hi_t{N}`（与 `?` 的临时槽同一套：生成侧的临时符号规范化认得它）。
+    /// 类型留 `Unknown`：两个后端的 `Stmt::Decl` 都会按**初值形态**补齐
+    /// （`ir_to_c::sequence_decl_ctype` / `ir_to_llvm::emit_decl`）——
+    /// 这里先猜一个只会把报错位置推离根因两跳。
+    fn temporary_place(&mut self, node: &Node, value: Value) -> (Vec<Stmt>, Place) {
+        self.temp_seq += 1;
+        let name = format!("hi_t{}", self.temp_seq);
+        let slot = self.declare(&name);
+        let decl = Stmt::Decl {
+            slot,
+            name,
+            ty: Ty::Unknown,
+            mutable: false,
+            init: Some(value),
+            origin: self.origin_of(node),
+        };
+        (vec![decl], Place::Slot(slot))
+    }
+
+    /// 需要前置语句的读：用 `Value::Sequence` 承载（`then` / `?` 用的是同一个载体）。
+    ///
+    /// 前置语句为空时**原样返回**那个值——既有程序（基座都是左值）的 MIR 因此
+    /// 与改动前逐字节相同，这是「不漂」的前提。
+    fn read_sequence(&mut self, prelude: Vec<Stmt>, value: Value, node: &Node) -> Value {
+        if prelude.is_empty() {
+            return value;
+        }
+        Value::Sequence {
+            prelude,
+            value: Box::new(value),
+            origin: self.origin_of(node),
+        }
     }
 
     /// `Call`：用户函数 / 记录构造器 / 方法 / 内建四种形态。
@@ -4738,6 +4859,75 @@ mod tests {
             names.iter().all(|name| name.starts_with("$then")),
             "前缀要保持（用户标识符不能以 $ 开头）：{names:?}"
         );
+    }
+
+    /// 读一张**临时值**的字段：这是读，不是赋值目标。
+    ///
+    /// 以前读与写共用 `lower_place`，`R(x: 5).x` 被判成「此构造不能作为赋值目标」
+    /// ——文案没错，但用在了没有赋值的地方。
+    #[test]
+    fn field_read_on_temporary_is_a_read() {
+        let mir = lower("record R { x: Integer }\nprint(R(x: 5).x)");
+        let body = &only_fn(&mir).body;
+        let Some(Stmt::Expr(Value::Call { args, .. })) = body.stmts.first() else {
+            panic!("入口第一条应当是 print：{:?}", body.stmts.first());
+        };
+        let Some(Value::Sequence { prelude, value, .. }) = args.first().map(|arg| &arg.value) else {
+            panic!("基座是临时值时应当先落临时槽");
+        };
+        assert!(
+            matches!(&prelude[0], Stmt::Decl { name, .. } if name.starts_with("hi_t")),
+            "第一条必须是临时槽：{:?}",
+            prelude[0]
+        );
+        assert!(
+            matches!(
+                &**value,
+                Value::Field(Place::Field(base, field))
+                    if field == "x" && matches!(**base, Place::Slot(_))
+            ),
+            "值应当是取那个槽的字段：{value:?}"
+        );
+    }
+
+    /// 写路径**不**吃读路径的放宽：临时值的字段不能赋值。
+    ///
+    /// 这是读 / 写拆开之后必须保留的拒绝——`R(x: 5).x` 可读，`R(x: 5).x = 1` 不可写。
+    #[test]
+    fn assignment_to_temporary_field_is_rejected() {
+        let error =
+            lower_source("record R { x: Integer }\nR(x: 5).x = 1").expect_err("临时值不能赋值");
+        assert!(
+            error.message.contains("不能作为赋值目标"),
+            "写临时值必须明确拒绝：{}",
+            error.message
+        );
+    }
+
+    /// 基座本来就是左值时**不引入**临时槽：既有程序的 MIR 必须逐字节不变。
+    #[test]
+    fn field_read_on_variable_introduces_no_temporary() {
+        let mir = lower("record R { x: Integer }\nfn get(p: R) -> Integer { p.x }");
+        let body = &only_fn(&mir).body;
+        // 块尾与块内语句两种形态都看：解析器把 `{ p.x }` 归成哪一种不该影响这条断言。
+        let mut candidates: Vec<&Value> = Vec::new();
+        if let Some(tail) = &body.tail {
+            candidates.push(tail);
+        }
+        for stmt in &body.stmts {
+            if let Stmt::Expr(value) = stmt {
+                candidates.push(value);
+            }
+        }
+        match candidates.pop() {
+            Some(Value::Field(Place::Field(base, field))) if field == "x" => {
+                assert!(
+                    matches!(**base, Place::Slot(_)),
+                    "基座应当是形参槽：{base:?}"
+                );
+            }
+            other => panic!("左值基座应当直接读字段，不该有 Sequence：{other:?}"),
+        }
     }
 
     #[test]
