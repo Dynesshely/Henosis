@@ -2624,31 +2624,21 @@ impl Generator {
             Value::Sequence { prelude, value, .. } => {
                 for stmt in prelude {
                     match stmt {
-                        Stmt::Decl { slot, name, init, .. } => {
+                        Stmt::Decl { slot, name, ty, init, .. } => {
                             let code = match init {
                                 Some(init) => self.emit_value(init)?,
                                 None => "0".to_string(),
                             };
                             self.names.insert(slot.0, name.clone());
-                            // 类型不能写死 `hi_result`：prelude 里既有 `?` 传播的临时槽，
-                            // 也有宏展开带进来的普通 `let tmp = 1;`。按初值形态推断。
-                            // 读槽的初值（`let tmp = <某个槽>`）必须按**被读槽的类型**定，
-                            // 不能落进 `hi_result` 兜底：`primes[count then count += 1]`
-                            // 展开出的临时槽初值正是 `Load(Slot(count))`，兜成 `hi_result`
-                            // 就与使用侧的 `hi_int` 打架（C 编译直接失败）。
-                            let ty = match init {
-                                Some(Value::Literal(Literal::Int(_))) => "hi_int".to_string(),
-                                Some(Value::Literal(Literal::Float(_))) => "hi_float".to_string(),
-                                Some(Value::Literal(Literal::Text(_)))
-                                | Some(Value::Interpolate { .. }) => "const char*".to_string(),
-                                Some(Value::Literal(Literal::Bool(_))) => "int".to_string(),
-                                Some(Value::List { .. }) => "hi_ilist".to_string(),
-                                Some(Value::Map { .. }) => "hi_map".to_string(),
-                                Some(Value::Load(place)) => self
-                                    .place_ctype(place)
-                                    .unwrap_or_else(|| "hi_result".to_string()),
-                                _ => "hi_result".to_string(),
-                            };
+                            // 类型判据只有一份：`sequence_decl_ctype`（见该函数的注释）。
+                            //
+                            // 这里曾经是一张「按初值形态硬编码」的表，末尾是
+                            // `_ => "hi_result"` 兜底。记录构造 / 文本列表 / 表达式 if 的
+                            // 临时槽全部掉进那条兜底，生成错类型（实测：`R(x: 5) then 1`
+                            // → `hi_result $then = (R){ .x = 5 };`、`["a","b"] then 1`
+                            // → `hi_ilist $then = hi_slist_from(...);`，C 侧两者都编译不过，
+                            // 而 LLVM 腿正常）。2026-11-29 改成「推不出来就报错」。
+                            let ty = self.sequence_decl_ctype(name, ty, init.as_ref())?;
                             self.slot_types.insert(slot.0, ty.clone());
                             self.line(format!("{ty} {name} = {code};"));
                         }
@@ -4190,6 +4180,66 @@ impl Generator {
             (Some(mir), _) => Some(mir),
             (None, inferred) => inferred,
         }
+    }
+
+    /// `Value::Sequence` 的 prelude 里一条 `Stmt::Decl` 该用哪个 C 类型。
+    ///
+    /// 判据顺序与 `ir_to_llvm::emit_decl` 同一套（「声明注解优先，其次初值形态」）：
+    ///
+    /// 1. **Result 聚合先判**：`?` 的临时槽由 `lower_try` 写成 `Ty::Named("Result")`，
+    ///    而 `ctype` 对 `Ty::Named` 一律落 `hi_int`（只有 `Ty::Result` 才是 `hi_result`）。
+    ///    交给 `param_ctype` 会让**所有** `?` 的临时槽声明成整数。
+    /// 2. 声明注解是写下来的事实 → 走 `slot_ctype`，与普通 `Stmt::Decl` 同一条规则
+    ///    （含「`hi_int` 兜底可被初值形态反超」）。
+    /// 3. 没有注解 → 按初值形态推。**容器列表必须走 `list_kind`**（与 `emit_list` 的
+    ///    实际产物同一份判据）：`list_ctype` 对文本列表给 `hi_ilist`，而生成侧发的是
+    ///    `hi_slist`——两套判据一漂就是 C 编译失败。
+    /// 4. 都推不出来 → **报错**，不兜默认值。
+    ///
+    /// 第 4 条是这一版的重点：这里曾经是 `_ => "hi_result"` 的兜底，而
+    /// `value_ctype_opt` 的文档明说「返回 `None` 表示形态里没有可推断的信息。
+    /// 调用方不许把它兜成默认值：需要类型又拿不到时应当报错」——那条规则写在
+    /// 同一个文件里，下面几十行就是它的反例。兜成 `hi_result` 的代价实测是：
+    /// 记录构造 / 文本列表 / 表达式 if 的临时槽全部声明错类型，C 侧编译不过，
+    /// **报错位置离根因两跳**（指向运行时函数的形参，而不是这里的声明）。
+    /// **不要把它加回去。**
+    fn sequence_decl_ctype(
+        &self,
+        name: &str,
+        declared: &crate::ir::Ty,
+        init: Option<&Value>,
+    ) -> Result<String, String> {
+        if matches!(declared, crate::ir::Ty::Result(..))
+            || matches!(declared, crate::ir::Ty::Named(n) if n == "Result")
+        {
+            return Ok("hi_result".to_string());
+        }
+        if !matches!(declared, crate::ir::Ty::Unknown) {
+            if let Some(ty) = self.slot_ctype(Some(self.param_ctype(declared.clone())), init) {
+                return Ok(ty);
+            }
+        }
+        if let Some(init) = init {
+            if let Value::List { items, .. } = init {
+                return Ok(match self.list_kind(items) {
+                    ListKind::Ints => "hi_ilist",
+                    ListKind::Texts => "hi_slist",
+                    ListKind::Values(_) => "hi_vlist",
+                    ListKind::Records => "hi_rlist",
+                    ListKind::Entries => "hi_entries",
+                }
+                .to_string());
+            }
+            if let Some(ty) = self.value_ctype_opt(init) {
+                return Ok(ty);
+            }
+        }
+        Err(format!(
+            "ir_to_c 推不出 Sequence 临时槽 `{name}` 的 C 类型（声明类型 {declared:?}，初值形态 {}）：\
+             这里**不兜底**——给该表达式补类型标注，或报缺陷",
+            init.map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "无".to_string())
+        ))
     }
 
     /// 记下这个槽当前承载的是布尔还是整数（只关心 `hi_int` / `int` 这根轴）。
