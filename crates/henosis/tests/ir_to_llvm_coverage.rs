@@ -81,6 +81,10 @@ const COVERED: &[&str] = &[
     // 闭包别名（F-3）：别名槽必须登记成 `%hi_closure`（16 字节聚合），
     // 否则按 `Unknown → i64` 落成 8 字节槽，IR 合法但运行读到垃圾。
     "40-closure-alias.henosis",
+    // 函数当值（`let f = add`，路线 A：零捕获包装闭包）。包装闭包的形参 / 返回
+    // 类型取自声明，`%hi_closure` 间接调用按这份形状拼函数指针——形状错了 clang
+    // 会直接拒绝，所以这条用例同时守「类型没被写死成 i64」。
+    "41-function-values.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。
