@@ -1173,6 +1173,7 @@ struct TyEnv {
 ///
 /// 后端不自己写一套「实参是什么类型」的判断——check / cbackend / llvm 用同一份推导，
 /// 解释器则用运行期 Value 的类别（规则与这份静态规则一致：不做隐式提升）。
+#[derive(Debug)]
 pub struct CallTyper {
     env: TyEnv,
     /// 函数体起点 -> 该函数的局部类型环境（形参覆盖全局近似）
@@ -1191,6 +1192,21 @@ impl CallTyper {
         };
         let global = typer.env.clone();
         typer.walk(root, None, &global);
+        typer
+    }
+
+    /// 供**文档级缓存**使用：`new()` 的整树 walk 加上调用点回填，一次做完。
+    ///
+    /// 两件事必须一起缓存。`new()` 故意不带回填（后端重载决议沿用它的口径，见
+    /// [`Self::infer_param_types_from_calls`]），而 hover / inlayHint / typeDefinition
+    /// 要的是回填后的环境；它们原先每次请求各自 `new()` + 回填一遍，
+    /// 17.5 KB 文件上实测单次 161.9 ms——开销全在这里。
+    ///
+    /// 缓存的生命周期绑在文档上（`DocAnalysis`），文本一变整份作废：回填结果只取决于
+    /// 源码里的声明与调用点，所以不存在「源码变了而这里没失效」的可能。
+    pub fn for_analysis(root: &Node) -> Self {
+        let mut typer = CallTyper::new(root);
+        typer.infer_param_types_from_calls(root);
         typer
     }
 
@@ -1403,8 +1419,20 @@ pub struct InferredType {
 ///    其余情况不往外爬——否则 `u` 会显示成 `u.name` 的类型，那是错的；
 /// 4. **整棵树都能确定才返回**（`is_concrete`）：`List<?>` 这种半成品是噪音，宁可不说。
 pub fn type_at(src: &str, parsed: &ParseResult, byte: usize) -> Option<InferredType> {
-    let mut typer = CallTyper::new(&parsed.root);
-    typer.infer_param_types_from_calls(&parsed.root);
+    let typer = CallTyper::for_analysis(&parsed.root);
+    type_at_with_typer(src, parsed, byte, &typer)
+}
+
+/// 与 [`type_at`] 同一套定位，但环境由调用方给（通常是 `DocAnalysis` 里缓存的那一份）。
+///
+/// `typer` 必须是**用同一份 AST** 建的 `CallTyper::for_analysis`：`owners` / `scopes` 的键
+/// 是节点起点，跨 AST 复用会取到错误的函数环境（拿树 A 的 typer 解释树 B 就是串味）。
+pub fn type_at_with_typer(
+    src: &str,
+    parsed: &ParseResult,
+    byte: usize,
+    typer: &CallTyper,
+) -> Option<InferredType> {
     let mut path = deepest_path(&parsed.root, &parsed.tokens, byte, None)?;
     let mut inner: Option<&Node> = None;
     while let Some((node, owner)) = path.pop() {
@@ -1545,12 +1573,27 @@ pub fn inlay_hints_in(
         // 零宽范围没有可显示的位置（VS Code 的 range 是半开区间，end 必须大于 start）。
         return Vec::new();
     }
-    let mut typer = CallTyper::new(&parsed.root);
     // 无注解形参的类型只能从调用点回填：与 type_at 共用同一份机制，不另写实现。
-    typer.infer_param_types_from_calls(&parsed.root);
+    let typer = CallTyper::for_analysis(&parsed.root);
+    inlay_hints_in_with_typer(src, parsed, start, end, &typer)
+}
+
+/// 与 [`inlay_hints_in`] 同一套收集，但类型环境由调用方给（`DocAnalysis` 里缓存的那一份）。
+///
+/// 与 `type_at_with_typer` 同理：`typer` 必须建自同一份 AST。
+pub fn inlay_hints_in_with_typer(
+    src: &str,
+    parsed: &ParseResult,
+    start: usize,
+    end: usize,
+    typer: &CallTyper,
+) -> Vec<InlayHintAt> {
+    if start >= end {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     collect_inlay_hints(
-        &typer,
+        typer,
         &parsed.root,
         src,
         &parsed.tokens,

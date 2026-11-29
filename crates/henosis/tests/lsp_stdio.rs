@@ -241,10 +241,7 @@ impl Client {
         self.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}"#);
         self.wait_for("\"id\":1");
         self.send(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#);
-        let escaped = text
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\n', "\\n");
+        let escaped = escape_json(text);
         self.send(&format!(
             r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"henosis","version":1,"text":"{escaped}"}}}}}}"#
         ));
@@ -256,6 +253,23 @@ impl Client {
             .map(|d| d.as_arr().to_vec())
             .unwrap_or_default()
     }
+
+    /// 发一次 `textDocument/didChange`（整份替换，与客户端实际发的形状一致），
+    /// 等它的 `publishDiagnostics` 回来再返回——返回后再发别的请求才是串行的。
+    fn change(&mut self, uri: &str, text: &str) {
+        let escaped = escape_json(text);
+        self.send(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{uri}","version":2}},"contentChanges":[{{"text":"{escaped}"}}]}}}}"#
+        ));
+        self.wait_for("textDocument/publishDiagnostics");
+    }
+}
+
+/// 把源码塞进 JSON 字符串字面量里（只转义必需的三个字符）。
+fn escape_json(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 struct Range {
@@ -816,4 +830,107 @@ fn stdio_document_highlight_is_cached_between_cursor_moves() {
         warm_median < 5.0,
         "热请求中位数 {warm_median:.3} ms，超出「每次光标移动都要快」的可接受范围"
     );
+}
+
+// ---- 文档级缓存里的 CallTyper（阶段 6）----
+
+/// hover 的推断类型必须跟着**当前**源码走，而不是建缓存时那份。
+///
+/// 形参 `x` 自己没有标注，类型只能从调用点回填（`echo(1)` → Integer、
+/// `echo("s")` → Text）。所以这条同时钉住两件事：didChange 之后整份
+/// `DocAnalysis`（AST + 符号表 + `CallTyper`）作废，且缓存下来的类型环境
+/// 没有停在旧文本上——这正是「值变了但缓存没失效」的典型形态。
+#[test]
+fn stdio_hover_type_follows_did_change() {
+    let before = "fn echo(x) -> Text => x\nfn main() -> Text {\n    let v = echo(1)\n    v\n}\n";
+    let after =
+        "fn echo(x) -> Text => x\nfn main() -> Text {\n    let v = echo(\"s\")\n    v\n}\n";
+    let uri = "file:///stdio-call-typer.henosis";
+    let mut client = Client::start();
+    client.open(uri, before);
+    let byte = before.find("=> x").expect("语料里有 => x") + 3;
+    let first = client
+        .hover(uri, before, byte)
+        .expect("第一次 hover 不该是 null");
+    assert!(
+        first.markdown.contains(&inferred_line("Integer")),
+        "before: {}",
+        first.markdown
+    );
+    client.change(uri, after);
+    let second = client
+        .hover(uri, after, byte)
+        .expect("改完再 hover 不该是 null");
+    assert!(
+        second.markdown.contains(&inferred_line("Text")),
+        "调用点换成 echo(\"s\") 后必须推成 Text：{}",
+        second.markdown
+    );
+    assert!(
+        !second.markdown.contains(&inferred_line("Integer")),
+        "旧类型没被换掉，说明缓存的 CallTyper 没跟着失效：{}",
+        second.markdown
+    );
+}
+
+/// 重复 hover / typeDefinition 必须走文档级缓存。
+///
+/// 热请求要是还在每次重建 `CallTyper`，这里会以两个数量级的差距失败
+/// （阶段 5 实测：17.5 KB 文件上 hover 161.9 ms、typeDefinition 139.5 ms）。
+#[test]
+fn stdio_hover_and_type_definition_warm_requests_stay_fast() {
+    let mut text = String::new();
+    for index in 0..120 {
+        text.push_str(&format!("record R{index} {{ a: Integer  b: Text }}\n"));
+        text.push_str(&format!(
+            "fn f{index}(x: R{index}) -> Integer => x.a + {index}\n"
+        ));
+        text.push_str(&format!(
+            "fn g{index}() -> Integer {{ let v{index}: Integer = f{index}(R{index}(a: {index}, b: \"s\"))  v{index} }}\n"
+        ));
+    }
+    let uri = "file:///stdio-hover-perf.henosis";
+    let mut client = Client::start();
+    client.open(uri, &text);
+    let byte = text.find("let v0").expect("语料里有 let v0") + "let ".len();
+
+    /// 冷一次（建缓存）+ 热 30 次，断言热中位数既远快于冷、又落在个位数毫秒。
+    macro_rules! measure {
+        ($label:expr, $call:expr) => {{
+            let cold_started = Instant::now();
+            let _ = $call;
+            let cold_ms = cold_started.elapsed().as_secs_f64() * 1000.0;
+            let mut warm = Vec::new();
+            for _ in 0..30 {
+                let started = Instant::now();
+                let _ = $call;
+                warm.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+            warm.sort_by(|a, b| a.partial_cmp(b).expect("耗时不会是 NaN"));
+            let warm_median = warm[warm.len() / 2];
+            eprintln!(
+                "{}：{} 字节 / 冷 {cold_ms:.2} ms / 热中位数 {warm_median:.3} ms",
+                $label,
+                text.len()
+            );
+            (cold_ms, warm_median)
+        }};
+    }
+    let (hover_cold, hover_warm) = measure!("hover", client.hover(uri, &text, byte));
+    let (typedef_cold, typedef_warm) = measure!("typeDefinition", client.type_definition(uri, &text, byte));
+
+    // 冷热差距只对 hover 断言：它才是那个「第一请求要建整份文档分析」的人。
+    // typeDefinition 复用的就是 hover 建好的缓存（同一个 `ServerState`），
+    // 它的冷请求本来就该和热请求一样快——这里断言差距反而是在测上一次调用。
+    assert!(
+        hover_warm * 3.0 < hover_cold,
+        "hover：文档级缓存没生效——冷 {hover_cold:.2} ms、热中位数 {hover_warm:.3} ms"
+    );
+    eprintln!("typeDefinition 冷请求（缓存已被 hover 建好）：{typedef_cold:.2} ms");
+    for (label, warm) in [("hover", hover_warm), ("typeDefinition", typedef_warm)] {
+        assert!(
+            warm < 5.0,
+            "{label}：热请求中位数 {warm:.3} ms，超出「光标移动要即时」的可接受范围"
+        );
+    }
 }

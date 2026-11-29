@@ -141,12 +141,17 @@ struct ServerState {
     format_reindent: bool,
 }
 
-/// 一份文档的「与请求位置无关」的那部分分析：AST + 符号表 + 引用解析。
+/// 一份文档的「与请求位置无关」的那部分分析：AST + 符号表 + 引用解析 + 调用点类型环境。
 ///
 /// `documentHighlight` 在**每次光标移动**时都会请求，`references` / `definition` /
-/// `typeDefinition` 也都要这三步；而这三步只取决于**文档内容**，与光标无关。
-/// 之前每个请求都重算一遍（实测 17.5 KB 的合成文件上 references 单次中位数约 19 ms），
-/// 高频能力会把这个成本直接放大成「编辑器里每次动光标都卡一下」。
+/// `typeDefinition` / `hover` / `inlayHint` 也都要这几步；而它们只取决于**文档内容**，
+/// 与光标无关。之前每个请求都重算一遍（阶段 5 实测 17.5 KB 文件上 references 单次中位数
+/// 约 19 ms），高频能力会把这个成本直接放大成「编辑器里每次动光标都卡一下」。
+///
+/// `typer` 是同一份 AST 上建好的 [`check::CallTyper`]（含调用点回填）。它一同被缓存的原因：
+/// `type_at` 原先每次请求 `CallTyper::new` + `infer_param_types_from_calls` 扫两遍整棵树，
+/// hover 因此 161.9 ms / typeDefinition 139.5 ms。**它的失效与 AST 完全同一时刻**——
+/// 两者都只由源码决定，任何一条失效路径都不能只丢一个留一个。
 ///
 /// 失效有两道：didOpen / didChange / didClose 显式移除，`source` 逐字比较是第二道
 /// （万一有调用方只改了 `docs` 没发通知，也不会拿旧 AST 去应答）。
@@ -157,6 +162,8 @@ struct DocAnalysis {
     parsed: ParseResult,
     table: SymbolTable,
     resolution: crate::symbols::Resolution,
+    /// 与 `parsed` 配套的调用点类型环境（`hover` / `inlayHint` / `typeDefinition` 共用）。
+    typer: check::CallTyper,
 }
 
 /// 取（必要时算）某份文档的分析结果。
@@ -176,6 +183,8 @@ fn doc_analysis<'a>(
         let parsed = parse(text);
         let table = collect(&parsed.root);
         let resolution = crate::symbols::resolve(&parsed.root, &table);
+        // 和 AST 同一份源码、同一时刻构建：类型环境不可能比解析结果更旧。
+        let typer = check::CallTyper::for_analysis(&parsed.root);
         cache.insert(
             uri.to_string(),
             DocAnalysis {
@@ -183,6 +192,7 @@ fn doc_analysis<'a>(
                 parsed,
                 table,
                 resolution,
+                typer,
             },
         );
     }
@@ -436,15 +446,16 @@ fn handle(
             if let Some((start, end, markdown)) = multiword_hover(text, byte) {
                 return vec![hover_response(id, text, start, end, &markdown)];
             }
-            // parse + collect 每次请求只做一遍：符号查询、AST 回查与类型推断共用这一份。
-            let parsed = parse(text);
-            let table = collect(&parsed.root);
-            let inferred = check::type_at(text, &parsed, byte);
+            // 文档级缓存：AST / 符号表 / 类型环境都来自这一份，请求时不再重建。
+            // `typer` 与 `parsed` 是同一时刻、同一份源码的产物（`DocAnalysis` 一起建、一起失效）。
+            let analysis = doc_analysis(analysis_cache, &uri, text);
+            let inferred =
+                check::type_at_with_typer(text, &analysis.parsed, byte, &analysis.typer);
             match word_at(text, byte) {
                 Some((start, end, word)) => {
                     // 内建词法要知道前一个字符：`.trace` 这类选项集成员只在点号后成立。
                     let prev = text[..start].chars().next_back();
-                    match find_symbol(&parsed, &table, text, &word, start) {
+                    match find_symbol(&analysis.parsed, &analysis.table, text, &word, start) {
                         Some(hit) => {
                             let markdown = symbol_hover_markdown(&hit, &word);
                             vec![hover_response(
@@ -497,7 +508,8 @@ fn handle(
             let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Arr(Vec::new()))] };
             let Some(text) = docs.get(&uri) else { return vec![respond(id, Json::Arr(Vec::new()))] };
             let range = params.get("range").cloned().unwrap_or(Json::Null);
-            vec![respond(id, Json::Arr(inlay_hints(text, &range)))]
+            let analysis = doc_analysis(analysis_cache, &uri, text);
+            vec![respond(id, Json::Arr(inlay_hints(text, analysis, &range)))]
         }
         "textDocument/definition" => {
             let Some(uri) = uri_of(params) else { return vec![respond(id, Json::Null)] };
@@ -932,7 +944,7 @@ fn folding_ranges(text: &str) -> Vec<Json> {
 ///   因为 label 里已经有空格（`": User"`），再加 padding 会多一列空白。
 ///
 /// 没有 resolve：`inlayHintProvider.resolveProvider` 声明的是 false，这里一次给全。
-fn inlay_hints(text: &str, range: &Json) -> Vec<Json> {
+fn inlay_hints(text: &str, analysis: &DocAnalysis, range: &Json) -> Vec<Json> {
     let byte_at = |key: &str| {
         range
             .get(key)
@@ -944,9 +956,8 @@ fn inlay_hints(text: &str, range: &Json) -> Vec<Json> {
         .get("end")
         .map(|position| position_to_byte(text, position))
         .unwrap_or(text.len());
-    // parse 每次请求只做一遍：hint 的内容（类型）与位置都从这一份 AST 来。
-    let parsed = parse(text);
-    check::inlay_hints_in(text, &parsed, start, end)
+    // 与 hover 共用同一份文档级缓存：AST 与类型环境都不再每请求重建。
+    check::inlay_hints_in_with_typer(text, &analysis.parsed, start, end, &analysis.typer)
         .into_iter()
         .map(|hint| {
             let (line, character) = offset_position(text, hint.byte);
@@ -1741,7 +1752,7 @@ fn type_definition(
             }
         }
     }
-    let inferred = check::type_at(text, parsed, byte)?;
+    let inferred = check::type_at_with_typer(text, parsed, byte, &analysis.typer)?;
     // 基础类型名由 check 提供（类型文本语法只在那里有一份实现）。
     let name = check::base_type_name(&inferred.text);
     if name.is_empty() {
@@ -4854,6 +4865,82 @@ mod type_definition_tests {
             .and_then(|result| result.get("capabilities"))
             .and_then(|capabilities| capabilities.get("typeDefinitionProvider"));
         assert_eq!(provider, Some(&Json::Bool(true)), "{provider:?}");
+    }
+}
+
+#[cfg(test)]
+mod call_typer_cache_tests {
+    use super::*;
+
+    fn lines(items: &[&str]) -> String {
+        let mut out = String::new();
+        for item in items {
+            out.push_str(item);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// 走完整条 LSP 路径发一次 hover，取回 Markdown 正文。
+    fn hover_markdown(state: &mut ServerState, uri: &str, text: &str, byte: usize) -> String {
+        let (line, character) = offset_position(text, byte);
+        let params = json::parse(&format!(
+            r#"{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":{line},"character":{character}}}}}"#
+        ))
+        .expect("hover 参数要是合法 JSON");
+        let out = handle("textDocument/hover", &params, state, Some(&Json::Num(1.0)));
+        assert_eq!(out.len(), 1, "{out:?}");
+        let response = json::parse(&out[0]).expect("hover 响应要是合法 JSON");
+        response
+            .get("result")
+            .and_then(|result| result.get("contents"))
+            .and_then(|contents| contents.get("value"))
+            .and_then(|value| value.as_str())
+            .unwrap_or("<null> 或没有 value 字段")
+            .to_string()
+    }
+
+    /// 文档级缓存的 `CallTyper` 必须跟着**文本**走，而不只是 AST 跟着走。
+    ///
+    /// 这里故意只改 `docs`、不发 didChange（也不清缓存）：命中条件是 source 逐字比较，
+    /// 它保证 AST / 符号表 / 类型环境三者**同时**换新。只让 AST 换新、类型环境停在旧文本上，
+    /// 正是本阶段要防的那一类 bug——形参 `x` 的类型只能从调用点回填，
+    /// 旧环境会把 `echo("s")` 说成 `Integer`。
+    #[test]
+    fn cached_call_typer_follows_the_document_text() {
+        let first = lines(&[
+            "fn echo(x) -> Text => x",
+            "fn main() -> Text {",
+            "    let v = echo(1)",
+            "    v",
+            "}",
+        ]);
+        let second = lines(&[
+            "fn echo(x) -> Text => x",
+            "fn main() -> Text {",
+            "    let v = echo(\"s\")",
+            "    v",
+            "}",
+        ]);
+        let uri = "file:///call-typer.henosis";
+        let mut state = ServerState::default();
+        state.docs.insert(uri.to_string(), first.clone());
+        let byte = first.find("=> x").expect("语料里有 => x") + 3;
+        assert!(
+            hover_markdown(&mut state, uri, &first, byte).contains("推断类型：`Integer`"),
+            "调用点是 echo(1)，形参该推成 Integer"
+        );
+        // 换文本但**不**发 didChange：缓存必须自己发现文本变了。
+        state.docs.insert(uri.to_string(), second.clone());
+        let after = hover_markdown(&mut state, uri, &second, byte);
+        assert!(
+            after.contains("推断类型：`Text`"),
+            "换了文本就得重新推类型，实际：{after}"
+        );
+        assert!(
+            !after.contains("推断类型：`Integer`"),
+            "旧类型没被换掉：缓存的 CallTyper 没跟着 source 失效：{after}"
+        );
     }
 }
 
