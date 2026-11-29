@@ -2443,6 +2443,9 @@ fn keyword_doc(word: &str) -> Option<&'static str> {
         "break" => "跳出当前循环；也可写 `break when 条件` 作守卫。",
         "continue" => "跳过本轮剩余部分，进入下一轮循环。",
         "return" => "从当前函数返回；裸 `return` 返回 `None`。",
+        "filled" => "定长列表的初值填充（0028）：`[ ... n ] filled with v`；在段修饰符里只填 `started` 与 `ended` 之间的区段（0038）。",
+        "started" => "定长列表的前段修饰符（0038）：`started with [a, b]` 从索引 0 放起。",
+        "ended" => "定长列表的后段修饰符（0038）：`ended with [a, b]` 从末位向前放起。",
         _ => return None,
     })
 }
@@ -2459,6 +2462,14 @@ const MULTIWORD_HOVER: &[(&[Option<&str>], &str)] = &[
     (
         &[Some("filled"), Some("with")],
         "定长列表的初值填充（0028）：`[ ... n ] filled with v` 生成 n 个 v。v 是引用类型时所有槽共享同一个对象——需要各自独立的副本就写 `filled with <值>.clone()`。",
+    ),
+    (
+        &[Some("started"), Some("with")],
+        "定长列表的前段（0038）：`[ ... n ] started with [a, b]` 把元素从**索引 0** 依次放入，其余位置填零值（或 `filled with` 的值）。段总长超过 N 是**运行期**错误。",
+    ),
+    (
+        &[Some("ended"), Some("with")],
+        "定长列表的后段（0038）：`[ ... n ] ended with [a, b]` 把元素从**末位向前**依次放入（保持列表顺序），其余位置填零值（或 `filled with` 的值）。段总长超过 N 是**运行期**错误。",
     ),
     (
         &[Some("by"), Some("ref")],
@@ -3341,6 +3352,21 @@ mod nav_tests {
         // 光标落在后一个词上，拿到的必须是同一条说明 + 同一个范围。
         assert_eq!(multiword_hover(text, with).map(|(s, e, _)| (s, e)), Some((start, end)));
         assert_eq!(multiword_hover(text, with).map(|(_, _, d)| d), Some(doc));
+    }
+
+    /// 段修饰符（0038）也走多词 hover：`started with` / `ended with` 各自整体命中。
+    #[test]
+    fn multiword_hover_covers_started_and_ended_with() {
+        let text = "let a = [ ... 5 ] started with [1] ended with [2]\n";
+        for (word, phrase, needle) in [
+            ("started", "started with", "前段"),
+            ("ended", "ended with", "后段"),
+        ] {
+            let (start, end, doc) = multiword_hover(text, text.find(word).unwrap())
+                .unwrap_or_else(|| panic!("{word} with 应命中搭配"));
+            assert_eq!(&text[start..end], phrase);
+            assert!(doc.contains(needle), "{doc}");
+        }
     }
 
     /// 后一个词对不上就不许硬套搭配：`by` 后面不是 `ref` / `value` 时退回单词逻辑。

@@ -96,6 +96,10 @@ const COVERED: &[&str] = &[
     // 文本复合赋值（s += v / items[i] += v）：C 侧以前直接拼 +=，生成非法 C
     // （const char* + char[2]）；s += 1 更糟——那是合法的**指针前移**，值是错的。
     "44-text-concat-assign.henosis",
+    // 段修饰符（0038）：`[ ... n ] started with / ended with` 走 `ListInit::Composed`。
+    // N 可以是运行期值，所以段总长检查必须生成**运行期**分支（带源码行号），
+    // 而不是在生成期折掉；这条用例同时被 native_parity 按三路输出对拍。
+    "45-list-segments.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。

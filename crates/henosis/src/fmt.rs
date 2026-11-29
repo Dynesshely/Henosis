@@ -141,12 +141,106 @@ fn space_then_keyword(src: &str) -> String {
     out
 }
 
+/// 定点规范段修饰符（0038）的空格：`filled with` / `started with` / `ended with`。
+///
+/// 规则与 `filled with` 的既有写法一致：修饰词之前恰好一个空格、修饰词与 `with`
+/// 之间恰好一个空格、`with` 与值之间恰好一个空格。`with[1, 2]` 这种 `[` 紧贴
+/// 是 `normalize_spacing` 的产物（--reindent 路径），这里负责补回来。
+///
+/// 跨行片段、注释、文件开头一律原样保留——与 `then` 的同一条约束：格式化器不
+/// 制造行尾空格，也不把两行合成一行。只认这三个固定搭配，`for … with N parts` 不动。
+fn space_list_segment_keywords(src: &str) -> String {
+    use crate::lexer::{lex, TokenKind};
+
+    fn hspace(text: &str) -> bool {
+        !text.contains('\n') && text.chars().all(|c| matches!(c, ' ' | '\t' | '\r'))
+    }
+
+    let Ok(tokens) = lex(src) else {
+        return src.to_string();
+    };
+    let sig: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            !matches!(
+                t.kind,
+                TokenKind::Whitespace | TokenKind::Newline | TokenKind::Comment | TokenKind::Eof
+            )
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let is_modifier = |pos: usize| -> bool {
+        let Some(&index) = sig.get(pos) else {
+            return false;
+        };
+        let token = tokens[index];
+        if token.kind != TokenKind::Ident
+            || !matches!(token.text(src), "filled" | "started" | "ended")
+        {
+            return false;
+        }
+        let Some(&next) = sig.get(pos + 1) else {
+            return false;
+        };
+        tokens[next].kind == TokenKind::Ident && tokens[next].text(src) == "with"
+    };
+    if !(0..sig.len()).any(is_modifier) {
+        return src.to_string();
+    }
+
+    let mut out = String::with_capacity(src.len() + 8);
+    let mut copied = 0usize;
+    for pos in 0..sig.len() {
+        if !is_modifier(pos) {
+            continue;
+        }
+        let word = tokens[sig[pos]];
+        let with = tokens[sig[pos + 1]];
+        let gap_start = (if pos == 0 { 0 } else { tokens[sig[pos - 1]].end }).max(copied);
+        out.push_str(&src[copied..gap_start]);
+        let gap = &src[gap_start..word.start];
+        if gap_start == 0 || !hspace(gap) {
+            out.push_str(gap);
+        } else {
+            out.push(' ');
+        }
+        out.push_str(&src[word.start..word.end]);
+        let between = &src[word.end..with.start];
+        if hspace(between) {
+            out.push(' ');
+        } else {
+            out.push_str(between);
+        }
+        out.push_str(&src[with.start..with.end]);
+        // `with` 之后：行尾 / 换行不补空格；有值则恰好一个空格。
+        let mut after = with.end;
+        while after < src.len() && matches!(src.as_bytes()[after], b' ' | b'\t') {
+            after += 1;
+        }
+        let next = src[after..].chars().next();
+        if matches!(next, None | Some('\n') | Some('\r')) {
+            copied = after;
+        } else {
+            out.push(' ');
+            copied = after;
+        }
+    }
+    if copied < src.len() {
+        out.push_str(&src[copied..]);
+    }
+    out
+}
+
 /// 格式化整段源码。
 pub fn format_source(src: &str) -> String {
     // 定点：只给 `<=` / `>=` 两侧补空格（默认管线也做运算符合格化，见函数注释）。
     let src = space_comparison_operators(src);
     // 定点：`then` 两侧各一个空格（表达式层与语句层同一条规则，见 0028「二·补」）。
     let src = space_then_keyword(&src);
+    // 定点：`filled with` / `started with` / `ended with` 的空格（0038）。
+    // 它必须在 normalize_spacing 之后（--reindent 路径会把 `with [` 吃成 `with[`）。
+    let src = space_list_segment_keywords(&src);
     // 先把两种列表字面量定点规范成 0004 的带空格写法：越早做，后面的对齐列
     // 才能按最终宽度计算（否则注释列会短一截）。
     let src = normalize_list_literals(&src);
@@ -1428,6 +1522,31 @@ mod spacing_tests {
 
     /// 默认管线：把两种特殊列表字面量与普通数组都规范成约定写法，并保持幂等。
     #[test]
+    /// 段修饰符（0038）的空格：三个固定搭配都是「词 + with + 值」各一个空格。
+    #[test]
+    fn list_segment_modifiers_get_exactly_one_space() {
+        assert_eq!(
+            format_source("let a = [ ... 5 ]  started   with[1, 2]   ended  with[3, 4]\n"),
+            "let a = [ ... 5 ] started with [1, 2] ended with [3, 4]\n"
+        );
+        assert_eq!(
+            format_source("let e = [ ... 7 ] filled  with 0 started with [1] ended with [2]\n"),
+            "let e = [ ... 7 ] filled with 0 started with [1] ended with [2]\n"
+        );
+        // 幂等：格式化第二遍不能再变。
+        let once = format_source("let e = [ ... 7 ] filled with 0 started with [1]\n");
+        assert_eq!(format_source(&once), once);
+    }
+
+    /// 跨行的修饰符不把两行合并（与 then 同一条约束）。
+    #[test]
+    fn list_segment_modifiers_keep_line_breaks() {
+        assert_eq!(
+            format_source("let a = [ ... 3 ] filled\n    with 0\n"),
+            "let a = [ ... 3 ] filled\n    with 0\n"
+        );
+    }
+
     fn default_pipeline_normalizes_list_literals() {
         let cases = [
             // 定长空列表 / 空槽列表（0004 第 43-48 行）
