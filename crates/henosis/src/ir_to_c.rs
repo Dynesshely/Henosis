@@ -3549,18 +3549,39 @@ impl Generator {
                 }
             }
             // `print(fib(10))`：按被调函数的返回类型选打印器。
+            //
+            // 容器返回值（`List<Integer>` / `List<Text>` / 记录）曾经整个漏在这里：
+            // `fn mk() -> List<Integer> => [1, 2, 3]` 的 `print(mk())` 只报
+            // 「无法判断返回类型」。变量形态（`let xs = mk()`）能打是因为走的是
+            // 读槽分支——同一件事两处实现、漏一处的老账。这里补上同一张表里
+            // 读槽分支已有的那几种（见下面 `Value::Load` 的列表分支）。
             Value::Call {
                 callee: Callee::Function { name, .. },
                 ..
-            } => match self.function_return(name).as_deref() {
-                Some("hi_int") => "hi_print_int",
-                // `-> Boolean` 的 C 返回类型是 int
-                Some("int") => "hi_print_bool",
-                Some("hi_float") => "hi_print_float",
-                Some("const char*") => "hi_print_str",
-                Some("hi_result") => "hi_print_result",
-                _ => return Err(format!("ir_to_c 无法判断 `{name}` 的返回类型")),
-            },
+            } => {
+                let ret = self
+                    .function_return(name)
+                    .ok_or_else(|| format!("ir_to_c 无法判断 `{name}` 的返回类型"))?;
+                // 记录 / 类：交给生成的 `hi_print_<Record>`（读槽分支同一判据）。
+                if self.record_layouts.iter().any(|(layout, _)| *layout == ret) {
+                    return Ok(format!("hi_print_{ret}({arg_code}); hi_nl();"));
+                }
+                match ret.as_str() {
+                    "hi_int" => "hi_print_int",
+                    // `-> Boolean` 的 C 返回类型是 int
+                    "int" => "hi_print_bool",
+                    "hi_float" => "hi_print_float",
+                    "const char*" => "hi_print_str",
+                    "hi_result" => "hi_print_result",
+                    "hi_ilist" => "hi_print_ilist",
+                    "hi_slist" => "hi_print_slist",
+                    other => {
+                        return Err(format!(
+                            "ir_to_c 还不能直接打印 `{name}` 的返回值（C 类型 {other}）——请先 `let v = {name}(…)` 再 `print(v)`"
+                        ))
+                    }
+                }
+            }
             // 宏展开后的打印：按 Sequence 内部值的类型选打印器。
             Value::Sequence { value: inner, .. } => {
                 match &**inner {
