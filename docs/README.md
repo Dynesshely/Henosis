@@ -11,6 +11,8 @@
 | [examples-coverage-audit.md](examples-coverage-audit.md) | **73 个 examples 的实测盘点**：5 个后端缺陷 + 14 个语言未实现 |
 | [l4-wasm-plan.md](l4-wasm-plan.md) | **L4 WASM 方案**：freestanding 路线、本机工具链实测、三个坑 |
 | [milestone-four-layers.md](milestone-four-layers.md) | **四层目标收官**：判据、证据、五条方法论 |
+| [vscode-feature-sync-plan.md](vscode-feature-sync-plan.md) | **VS Code 功能同步方案**（六阶段，已完成） |
+| [vscode-feature-sync-delivery.md](vscode-feature-sync-delivery.md) | **交付摘要**：六个提交、你能看到什么、验收清单 |
 | [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
 | [handoff-cell-backends.md](handoff-cell-backends.md) | **交接**：`Cell` 的原生后端支持（未完成） |
