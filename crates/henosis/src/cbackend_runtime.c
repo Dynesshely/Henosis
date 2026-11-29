@@ -107,6 +107,16 @@ void hi_fmt_opt_int(char *slot, int has, hi_int value) {
     }
 }
 
+/* 可选文本：与 hi_print_opt_str 一致——缺失写 "null"（见 Process.get、
+ * Map<Text, Text>.get）。存在才追加载荷，缺失时绝不读它。 */
+void hi_fmt_opt_str(char *slot, int has, const char *value) {
+    if (has) {
+        hi_fmt_str(slot, value);
+    } else {
+        hi_fmt_str(slot, "null");
+    }
+}
+
 void hi_fmt_ilist(char *slot, hi_int len, hi_int *items) {
     hi_fmt_str(slot, "[");
     for (hi_int i = 0; i < len; i++) {

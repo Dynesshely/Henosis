@@ -3994,6 +3994,20 @@ impl<'a> Generator<'a> {
                             "call void @hi_print_opt_int_fields(i32 {has}, i64 {value})"
                         ));
                     }
+                    // 可选文本（`Process.get` / `Map<Text, Text>.get`）：缺失印 `null`。
+                    //
+                    // 漏这支时 `print(Process.get("X"))` 会掉进 `emit_print_record`
+                    // 并报「不支持该实参类型」——C 侧同样缺打印器，但那侧是 C 编译错误，
+                    // 两个后端的失败面因此不一致。
+                    "%hi_opt_str" => {
+                        let slot = self.spill("%hi_opt_str", &code);
+                        let has = self.field_value("%hi_opt_str", &slot, 0, "i32");
+                        let value = self.field_value("%hi_opt_str", &slot, 1, "i8*");
+                        self.declare("declare void @hi_print_opt_str_fields(i32, i8*)");
+                        self.line(format!(
+                            "call void @hi_print_opt_str_fields(i32 {has}, i8* {value})"
+                        ));
+                    }
                     // 列表：打印器按「拆开的长度 + 元素指针」取参（结构体按值传参会踩
                     // Windows x64 的 ABI，见 0019 / cbackend_runtime.c 的注释）。
                     "%hi_ilist" | "%hi_slist" => {
@@ -6665,6 +6679,16 @@ impl<'a> Generator<'a> {
                             self.declare("declare void @hi_fmt_opt_int(i8*, i32, i64)");
                             self.line(format!(
                                 "call void @hi_fmt_opt_int(i8* {buffer}, i32 {has}, i64 {value})"
+                            ));
+                        }
+                        // 可选文本：`null` 或原文（与 C 侧的 `hi_fmt_opt_str` 同一套文本）。
+                        "%hi_opt_str" => {
+                            let slot = self.spill("%hi_opt_str", &code);
+                            let has = self.field_value("%hi_opt_str", &slot, 0, "i32");
+                            let value = self.field_value("%hi_opt_str", &slot, 1, "i8*");
+                            self.declare("declare void @hi_fmt_opt_str(i8*, i32, i8*)");
+                            self.line(format!(
+                                "call void @hi_fmt_opt_str(i8* {buffer}, i32 {has}, i8* {value})"
                             ));
                         }
                         "i64" => {
