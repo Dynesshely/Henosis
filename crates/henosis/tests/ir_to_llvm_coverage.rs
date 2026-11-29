@@ -100,6 +100,9 @@ const COVERED: &[&str] = &[
     // N 可以是运行期值，所以段总长检查必须生成**运行期**分支（带源码行号），
     // 而不是在生成期折掉；这条用例同时被 native_parity 按三路输出对拍。
     "45-list-segments.henosis",
+    // 内联聚合表达式直接打印：LLVM 侧本来就按**值类型**分派打印器（不受 AST 形状影响），
+    // 所以它一直是 C 侧的对照片；这条用例把它钉在「生成且被 clang 接受」这一层。
+    "46-print-inline-aggregates.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。

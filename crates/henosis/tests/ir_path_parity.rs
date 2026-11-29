@@ -88,6 +88,10 @@ const COVERED: &[&str] = &[
     // MIR 的 `Callee::Closure { id, slot }` 把调用点的槽带下来——按 id 反查槽会读到
     // 原始绑定，`f` 重新赋值后 `g(1)` 就调错实例（2026-11-28 的三路实测）。
     "40-closure-alias.henosis",
+    // 内联聚合表达式直接打印：`print` 的形状分派只认 `Load(槽)`，列表字面量 /
+    // 记录构造落进兜底报「尚未支持打印该表达式」——变量能打、内联不能
+    // （`ir_to_c::list_kind` 那一轮修的就是它，见 `tests/native_parity.rs` 的三路用例）。
+    "46-print-inline-aggregates.henosis",
 ];
 
 fn runnable(name: &str) -> Option<String> {
@@ -337,6 +341,21 @@ fn inline_cases_match_the_interpreter() {
         (
             "链式赋值当值",
             "var p = 0\nvar q = 0\nprint(p = q = 3)\nprint(p)\nprint(q)\n",
+        ),
+        // 内联列表字面量直接打印：打印分派原先按**值的形状**选打印器，而形状里
+        // 没有「列表字面量」这一支（只有 `Load(槽)` 查得到 `hi_ilist`），于是
+        // `let a = [1, 2, 3]` + `print(a)` 能跑、`print([1, 2, 3])` 报
+        // 「ir_to_c 尚未支持打印该表达式」。文本列表与段修饰符各自是另一条产物
+        // （`hi_slist` / 全零数组 + 写入），所以一并钉住。
+        (
+            "内联列表字面量直接打印",
+            "print([1, 2, 3])\nprint([ ... 3 ] filled with 0)\nprint([ ... 5 ] started with [1, 2, 3] started with [4, 5])\nprint([\"a\", \"b\"])\nprint([])\n",
+        ),
+        // 记录构造与值位置 switch 同样是「内联聚合」：`Callee::Construct` 与
+        // `Match` 的整数分支都不在打印分派的形状表里（后者报「hi_int 还没有打印器」）。
+        (
+            "内联记录构造与 switch 直接打印",
+            "record P {\n    a: Integer\n}\n\nlet j = 2\nprint(P(a: 3))\nprint(switch j {\n    1 => 10\n    2 => 20\n    _ => 30\n})\n",
         ),
     ];
     for (index, (name, src)) in cases.iter().enumerate() {

@@ -1,0 +1,33 @@
+// intent: 内联聚合表达式直接打印（不必先落变量）
+// shows: print([…]) / print([ ... n ] …) / print(记录构造) / print(Map 字面量) / print(switch 表达式)
+record Point {
+    x: Integer
+    y: Integer
+}
+
+main() {
+    // 列表字面量：元素列表 / 定长 / 段修饰符 / 文本 / 空槽 / 空列表
+    print([1, 2, 3])
+    print([ ... 3 ] filled with 0)
+    print([ ... 5 ] started with [1, 2, 3] started with [4, 5])
+    print(["a", "b"])
+    print([ , , ])
+    print([])
+
+    // 记录构造与 Map 字面量：同样内联
+    print(Point(x: 3, y: 4))
+    print({ "a": 1 })
+
+    // 值位置 switch（整数分支）
+    let j = 2
+    print(switch j {
+        1 => 10
+        2 => 20
+        _ => 30
+    })
+
+    // 表达式 if / comptime 同样是内联聚合
+    let c = j == 2
+    print(if c then [1, 2] else [3, 4])
+    print(comptime { 1 + 1 })
+}

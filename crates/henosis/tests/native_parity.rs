@@ -1718,6 +1718,63 @@ const LIST_SEGMENTS_OVERFLOW: &str = r#"fn main() {
 }
 "#;
 
+/// 内联聚合表达式直接打印：`print([ ... 5 ] started with […])` 这类**不先落变量**
+/// 的写法以前只有 C 后端拒绝（「ir_to_c 尚未支持打印该表达式」），解释器与 LLVM 都行。
+///
+/// 根因不在下降（MIR 里 `print` 的实参就是原始 `Value::List`，没有被包成
+/// `Sequence` / 临时量），而在 **C 侧打印分派的判据**：它按值的**形状**选打印器，
+/// 形状表里只有 `Load(槽)` 查得到 `hi_ilist`，列表字面量本身没有分支。
+/// 修法是让打印与生成共用 `list_kind`（`ir_to_c`），并给记录构造 / 整数分支的
+/// switch 补上打印器。这一条把三种聚合形态固化在三路对拍上。
+const PRINT_INLINE_AGGREGATES: &str = r#"record Point {
+    x: Integer
+    y: Integer
+}
+
+fn main() {
+    print([1, 2, 3])
+    print([ ... 3 ] filled with 0)
+    print([ ... 5 ] started with [1, 2, 3] started with [4, 5])
+    print(["a", "b"])
+    print([])
+    print(Point(x: 3, y: 4))
+    print({ "a": 1 })
+
+    let j = 2
+    print(switch j {
+        1 => 10
+        2 => 20
+        _ => 30
+    })
+
+    // 表达式 if 与 comptime 也是「内联」的聚合来源，形状分派同样漏了它们。
+    let c = 1 < 2
+    print(if c then [1, 2] else [3, 4])
+    print(comptime { 1 + 1 })
+}
+"#;
+
+#[test]
+fn print_inline_aggregates_runs_three_way() {
+    let expected = henosis::eval::run(PRINT_INLINE_AGGREGATES).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "[1, 2, 3]
+[0, 0, 0]
+[4, 5, 3, 0, 0]
+[a, b]
+[]
+Point { x: 3, y: 4 }
+{a: 1}
+20
+[1, 2]
+2
+",
+        "内联聚合打印的语义基准变了：{expected:?}"
+    );
+    run_three_way("print-inline-aggregates", PRINT_INLINE_AGGREGATES);
+}
+
 /// 三路都**必须失败**，且 stderr 逐字节一致（解释器 / C / LLVM 同一个行号与文案）。
 fn assert_three_way_stderr(name: &str, src: &str, expected: &str) {
     if !have_compiler() {
