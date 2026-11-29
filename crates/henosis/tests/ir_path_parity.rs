@@ -646,6 +646,25 @@ fn mixed_text_and_number_addition_concatenates_by_display() {
     );
 }
 
+/// 文本复合赋值 `s += v` 走与 `+` **同一条**拼接路径，不生成 `(s += "b")`。
+///
+/// C 里 `const char* += char[2]` 直接编译不过；`s += 1` 更糟——那是**指针前移**，
+/// C 认为合法、值是错的（解释器给 `a1`）。
+#[test]
+fn text_compound_assignment_uses_the_concat_path() {
+    let src = "fn main() {\n    var s = \"a\"\n    s += \"b\"\n    s += 1\n    print(s)\n}\n";
+    let mir = henosis::lower::lower_source(src).expect("下降应当成功");
+    let generated = henosis::ir_to_c::compile(&mir).expect("文本 += 必须能在 C 路径上生成");
+    assert!(
+        generated.contains("hi_fmt_str(") && generated.contains("hi_fmt_int("),
+        "文本 += 应当落成 fmt 池追加，实际产物：\n{generated}"
+    );
+    // 绝不能落成 C 的复合赋值：文本侧编译不过、数值侧是错值。
+    assert!(
+        !generated.contains("s += \"b\"") && !generated.contains("s += 1"),
+        "文本 += 退化成了 C 的复合赋值：\n{generated}"
+    );
+}
 /// 没有追加器的类型（容器 / 记录）必须**明确报错**，不能猜。
 ///
 /// 这是「放开混排」的边界，与字符串插值**完全相同**：运行时的 `hi_fmt_*` 只有

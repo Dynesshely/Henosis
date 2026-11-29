@@ -74,5 +74,6 @@
 41-function-values.henosis 23 6
 42-text-concat.henosis 15 9
 43-text-concat-mixed.henosis 10 8
+44-text-concat-assign.henosis 9 4
 main.henosis 0 4
 math.henosis 4 0

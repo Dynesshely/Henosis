@@ -93,6 +93,9 @@ const COVERED: &[&str] = &[
     // hi_fmt_* 追加分派。解释器从第一天起就按 Display 拼，两个后端以前拒绝，
     // 于是同一行程序 run 印 n=5、build 编不过。
     "43-text-concat-mixed.henosis",
+    // 文本复合赋值（s += v / items[i] += v）：C 侧以前直接拼 +=，生成非法 C
+    // （const char* + char[2]）；s += 1 更糟——那是合法的**指针前移**，值是错的。
+    "44-text-concat-assign.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。
