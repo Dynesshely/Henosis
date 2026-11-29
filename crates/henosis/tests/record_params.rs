@@ -3,6 +3,8 @@
 //! 每条用例同时断言两侧后端的**生成文本**（签名与字段访问）和**运行输出**，
 //! 避免只测一侧。找不到 C 编译器时跳过编译运行，但仍校验生成文本。
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -281,8 +283,7 @@ fn record_parameters_match_interpreter_on_both_backends() {
 }
 
 fn check_cases(only: &[&str]) {
-    let dir = std::env::temp_dir().join("henosis-record-params");
-    let _ = fs::create_dir_all(&dir);
+    let dir = common::ScratchDir::new("record-params");
     let compiler = compiler_name();
     let can_build = have_compiler(&compiler);
     if !can_build {

@@ -3,6 +3,8 @@
 //! 事实源是 `docs/stdlib/core/math.md`：这里只验证三条实现路径（解释器 / C / LLVM）
 //! 对同一份程序给出**逐字节相同**的 stdout + stderr + 退出码。
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -119,8 +121,9 @@ fn parity(name: &str) {
     }
     let src = fs::read_to_string(data_dir().join(name)).unwrap();
     let expected = run_interpreter(&src);
-    let out_dir = std::env::temp_dir().join("henosis-math-api").join(name);
-    let _ = fs::create_dir_all(&out_dir);
+    // 每个用例独占目录（pid + 计数器，见 `tests/common/mod.rs`）；以前按用例名分子目录，
+    // 只解决了同进程内撞名，两个 `cargo test` 进程仍会抢同一个 `math-c.exe`。
+    let out_dir = common::ScratchDir::new("math-api");
     let c = run_exe(&compile_c(&src, &out_dir));
     let llvm = run_exe(&compile_llvm(&src, &out_dir));
     assert_eq!(

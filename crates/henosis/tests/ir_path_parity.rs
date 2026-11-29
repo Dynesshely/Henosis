@@ -17,6 +17,8 @@
 //! 两边都保留：`native_parity` 管 LLVM 与三路一致，本文件管 C 产物在**样例语料**上的语义。
 //! 合并会丢掉其中一边的覆盖面（见 `docs/l1-retirement-plan.md` §5）。
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -123,10 +125,11 @@ fn have_compiler() -> bool {
         .unwrap_or(false)
 }
 
-fn work_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join("henosis-ir-path-parity");
-    let _ = fs::create_dir_all(&dir);
-    dir
+/// 本次调用独占的临时目录（目录名含 pid + 计数器，见 `tests/common/mod.rs`）。
+///
+/// **每次调用都是新目录**：需要「构建与运行指向同一处」时，先取一次再复用。
+fn work_dir() -> common::ScratchDir {
+    common::ScratchDir::new("ir-path-parity")
 }
 
 /// 走真实 CLI 生成 C 产物并运行，返回 stdout。
@@ -513,23 +516,20 @@ fn every_lowerable_example_generates_and_the_deterministic_ones_run() {
             continue;
         }
         let stem = relative.replace(['/', '.'], "_");
+        // 产物路径只算一次：work_dir() 每次调用都给**新**目录，中途再取就找不到刚编出来的 exe。
+        let dir = work_dir();
+        let exe = dir.join(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
         let verdict = Command::new(env!("CARGO_BIN_EXE_henosis"))
             .env_remove("HENOSIS_C_DIRECT")
             .arg("build")
             .arg(&path)
-            .arg(format!(
-                "--out={}",
-                work_dir()
-                    .join(format!("{stem}{}", std::env::consts::EXE_SUFFIX))
-                    .display()
-            ))
+            .arg(format!("--out={}", exe.display()))
             .output()
             .map_err(|e| format!("无法启动构建：{e}"))
             .and_then(|build| {
                 if !build.status.success() {
                     return Err(format!("构建失败（退出码 {:?}）", build.status.code()));
                 }
-                let exe = work_dir().join(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
                 let run = Command::new(&exe)
                     .output()
                     .map_err(|e| format!("无法运行产物：{e}"))?;

@@ -27,6 +27,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+# 下面 try 里赋值，finally 里清理；先声明，免得 finally 读到未定义变量。
+$temp = $null
 Push-Location $root
 try {
     $exe = Join-Path $root 'target/debug/henosis.exe'
@@ -37,7 +39,10 @@ try {
         $Files = Get-ChildItem -Force (Join-Path $root 'examples/runnable') -Filter '*.henosis' |
             ForEach-Object { $_.Name }
     }
-    $temp = Join-Path $root 'target/three-way'
+    # 目录名带 $PID：两个 three-way.ps1 并跑时各用各的 c.exe / l.ll / run.out。
+    # 以前是固定的 `target/three-way`——并跑时一方刚编出的产物被另一方覆盖，
+    # 报出来的「LLVM 不一致」其实是别人家的 exe（2026-11-29 那次假红）。
+    $temp = Join-Path $root ("target/three-way-$PID")
     New-Item -ItemType Directory -Force -Path $temp | Out-Null
 
     # 两条原生腿都走 MIR 路径（`ir_to_c` / `ir_to_llvm`）：旧的 AST 直译已随
@@ -112,5 +117,7 @@ try {
 }
 finally {
     # 不再需要在这里清 DIRECT：脚本自己已经不会设它们了（见上方那段注释）。
+    # 产物目录是本进程独占的，用完即删（失败不掩盖真正的错误）。
+    if ($temp) { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
     Pop-Location
 }

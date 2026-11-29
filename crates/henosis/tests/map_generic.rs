@@ -3,6 +3,8 @@
 //! 值可以是任意标量或记录（见 docs/stdlib/core/map.md）；这里逐个种类把
 //! 编译产物的 stdout 与解释器逐字节比对，并确认 check 侧不再报错。
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,10 +31,9 @@ fn runtime_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cbackend_runtime.c")
 }
 
-fn out_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join("henosis-map-generic");
-    let _ = fs::create_dir_all(&dir);
-    dir
+/// 本次调用独占的临时目录（pid + 计数器，见 `tests/common/mod.rs`）。
+fn out_dir() -> common::ScratchDir {
+    common::ScratchDir::new("map-generic")
 }
 
 /// Json 作 Map 值（由 `json_as_map_value_matches_three_way` 使用；task-56 之后已转绿）。

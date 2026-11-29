@@ -9,6 +9,8 @@
 //!
 //! 每个用例都要求三路（解释器 / C / LLVM）**逐字节**一致。
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -151,8 +153,8 @@ fn run_three_way(name: &str, src: &str) {
     }
     let expected = henosis::eval::run(src)
         .unwrap_or_else(|e| panic!("{name}: 解释器失败 {}: {}", e.line, e.message));
-    let out_dir = std::env::temp_dir().join("henosis-native-parity");
-    let _ = fs::create_dir_all(&out_dir);
+    // 每个用例独占目录：两个 `cargo test` 进程并跑时不能抢同一批 .exe（见 tests/common/mod.rs）。
+    let out_dir = common::ScratchDir::new("native-parity");
     let src_path = out_dir.join(format!("{name}.henosis"));
     fs::write(&src_path, src).unwrap();
 
@@ -893,8 +895,7 @@ fn many_time_error_texts_survive_three_way() {
     let src = lines.join("\n") + "\n";
     let expected = henosis::eval::run(&src).expect("解释器失败");
 
-    let out_dir = std::env::temp_dir().join("henosis-errpool");
-    let _ = fs::create_dir_all(&out_dir);
+    let out_dir = common::ScratchDir::new("native-parity-errpool");
     let src_path = out_dir.join("errpool.henosis");
     fs::write(&src_path, &src).unwrap();
 
@@ -1169,8 +1170,8 @@ fn integer_main_returns_exit_code() {
     // 注意：省略 fn 关键字只对「无返回标注」的 main 生效（解析器既有规则），
     // 带 -> Integer 时必须写 fn main，否则整条语句会退化成不透明区间。
     let src = "fn main() -> Integer {\n    print(\"bye\")\n    3\n}\n";
-    let out_dir = std::env::temp_dir().join("henosis-native-parity");
-    let _ = fs::create_dir_all(&out_dir);
+    // 每个用例独占目录：两个 `cargo test` 进程并跑时不能抢同一批 .exe（见 tests/common/mod.rs）。
+    let out_dir = common::ScratchDir::new("native-parity");
 
     let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
     let code = henosis::ir_to_c::compile(&mir).expect("C 代码生成失败");
@@ -1837,8 +1838,7 @@ fn boolean_variables_match_the_interpreter_at_every_opt_level() {
         expected, "true\nfalse\ntrue\nyes\ntrue\nfalse\ntrue\ntrue\ntrue\n",
         "解释器对布尔变量的输出变了（本用例以它为基准）：{expected:?}"
     );
-    let out_dir = std::env::temp_dir().join("henosis-native-parity-bool-opt");
-    let _ = fs::create_dir_all(&out_dir);
+    let out_dir = common::ScratchDir::new("native-parity-bool-opt");
     let src_path = out_dir.join("bools.henosis");
     fs::write(&src_path, src).unwrap();
     for opt in ["0", "1", "2", "3"] {
@@ -2155,8 +2155,8 @@ fn assert_three_way_stderr(name: &str, src: &str, expected: &str) {
         eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
         return;
     }
-    let out_dir = std::env::temp_dir().join("henosis-native-parity");
-    let _ = fs::create_dir_all(&out_dir);
+    // 每个用例独占目录：两个 `cargo test` 进程并跑时不能抢同一批 .exe（见 tests/common/mod.rs）。
+    let out_dir = common::ScratchDir::new("native-parity");
     let src_path = out_dir.join(format!("{name}.henosis"));
     fs::write(&src_path, src).unwrap();
 
