@@ -3206,11 +3206,21 @@ impl Generator {
                     }
                 }
             }
-            // 闭包调用结果：闭包一律返回 hi_int（IR 里 ret 是 Unknown，旧路径同口径）。
+            // 闭包调用结果：按闭包登记的形状选打印器（与 `value_ctype_opt` 同一份
+            // `closure_shapes`）。一律 hi_int 只对 `x => x * 2` 成立——闭包也可能是
+            // 有标注返回类型的普通函数的包装（`let f = greet`，`-> Text`）。
             Value::Call {
-                callee: Callee::Closure { .. },
+                callee: Callee::Closure { id, .. },
                 ..
-            } => "hi_print_int",
+            } => match self.closure_shapes.get(&id.0).map(|(ret, _)| ret.as_str()) {
+                Some("const char*") => "hi_print_str",
+                Some("hi_float") => "hi_print_float",
+                Some("int") => "hi_print_bool",
+                Some("void") => {
+                    return Err("该闭包没有返回值（-> None），不能打印".to_string())
+                }
+                _ => "hi_print_int",
+            },
             // 内建调用结果：按 builtin_return 选打印器。
             //
             // `args` 必须从**内层**调用解构出来：写 `..` 就会命中外层 `emit_call` 的
@@ -5653,8 +5663,21 @@ impl Generator {
                         Some(name.clone())
                     }
                 }
-                // 闭包调用：闭包一律返回 hi_int（IR 里的 ret 是 Unknown，与旧路径同口径）。
-                Callee::Closure { .. } => Some("hi_int".to_string()),
+                // 闭包调用：查闭包登记的形状（`closure_shapes` 与原型 / 定义同源）。
+                //
+                // 原来这里一律 `hi_int`（理由是「IR 里的 ret 是 Unknown」）——那对
+                // `x => x * 2` 成立，但闭包也可以是**有标注返回类型的普通函数**的
+                // 包装（`let f = greet`，`fn greet(...) -> Text`），此时 ret 是确定的
+                // Text / Boolean：继续按整数印就会生成 `hi_print_int(<const char*>)`，
+                // 那个产物编译不过，而报错指向运行时函数，离根因两跳。
+                //
+                // void 调用没有值（与内建调用的 `.filter(ty != "void")` 同一口径）：
+                // 返回 None，让调用方按「推不出来」处理，而不是拿一个 void 当值用。
+                Callee::Closure { id, .. } => match self.closure_shapes.get(&id.0) {
+                    Some((ret, _)) if ret == "void" => None,
+                    Some((ret, _)) => Some(ret.clone()),
+                    None => Some("hi_int".to_string()),
+                },
             },
             // 二元运算：比较 / 逻辑 → int；`??` → 左值载荷类型；文本 `+` → 文本拼接；
             // 其余算术 → 任一边浮点则 hi_float。
