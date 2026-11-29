@@ -3655,6 +3655,16 @@ impl Generator {
     /// 这个类型在 MIR 里是确定的，不需要像旧路径那样按 AST 反推。
     fn record_map_value(&mut self, slot: crate::ir::SymbolId, mir: &Mir) {
         if let Some(Ty::Map(_, value)) = mir.slot_type(slot) {
+            // V 未知（`let m = {}` 没写标注）：**不登记**。
+            //
+            // 早前这里靠下面的 `param_ctype` 兜底，未知 V 会被当成 `hi_int`——
+            // 于是 `m.get(k)` 静默取到整数 0（解释器给 null），属于「静默错值」。
+            // 不登记之后，需要 V 的地方会报出
+            // 「无法确定 Map 的值类型（.get 需要 Map<Text, V> 的 V）：请给变量写上标注」。
+            // 空 Map 字面量本身不需要 V（没有值要装箱），所以 `{{}}` 仍然可以生成。
+            if matches!(value.as_ref(), Ty::Unknown) {
+                return;
+            }
             // V 走**共享判决**（`map_value_kind` → `map_value_ctype_of_ty`），
             // 不能直接 `param_ctype`：`Named("Json")` 在 C 侧是运行时句柄
             // （`hi_json *`），而 `param_ctype` 对「不是记录 / 类的具名类型」
@@ -5895,7 +5905,19 @@ impl Generator {
         // 以前这里只认 `Literal::Int`，于是 Number / Boolean / 记录 / Json 作值
         // 一律报「尚未支持该 Map 值形态」——那是这一批的两个根因之一。
         let Some((_, first_value)) = entries.first() else {
-            return Err("ir_to_c 尚未支持空的 Map 字面量（值类型 V 无从确定）".to_string());
+            // 空 Map：**V 在运行时根本不存在**——没有值可装箱，值槽数组长度为 0。
+            // 键同理，len==0 时没人读 keys/values，给空指针即可
+            // （LLVM 侧一直是这个做法：`[0 x i8*]` + `hi_vals(0)`）。
+            //
+            // 早前这里直接报「值类型 V 无从确定」，但 V 只在**用到它的地方**才需要
+            // （`.get(k)` 的结果类型、打印时选哪支值槽打印器），那些路径各自有明确报错
+            // （例如「无法确定 Map 的值类型（.get 需要 Map<Text, V> 的 V）：请给变量写上
+            // Map<Text, V> 标注」）。在字面量处拦下来只会把 `let m: Map<Text, Integer> = {}`
+            // 这种**V 明明由标注给出**的写法也一起挡掉。
+            let pool = self.fresh_temp();
+            return Ok(format!(
+                "({{ hi_val *{pool} = hi_vals(0); (hi_map){{ 0, 0, {pool} }}; }})"
+            ));
         };
         let value_ty = self.value_ctype(first_value)?;
         let mut keys = Vec::new();
