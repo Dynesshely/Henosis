@@ -2875,6 +2875,17 @@ impl Generator {
                 ("const char*", "grapheme") => {
                     format!("hi_str_grapheme({value}, {arg0})")
                 }
+                // `.trim()`：去首尾空白（`text.md` 已登记，运行时同一码点集合）。
+                ("const char*", "trim") => format!("hi_str_trim({value})"),
+                // `.replace(old, new)`：字面替换全部出现（不是正则，见 text.md）。
+                // 实参缺一个时**明确报错**：直接拼出来的是 `hi_str_replace(a, b, )`，
+                // clang 只会说「expected expression」，离根因很远。
+                ("const char*", "replace") => {
+                    if args.len() < 2 {
+                        return Err("replace 需要两个文本实参（old, new）".to_string());
+                    }
+                    format!("hi_str_replace({value}, {arg0}, {arg1})")
+                }
                 // `hi_ilist` 的 `.to(.list)`：迭代管道的结果本来就是列表，恒等。
                 ("hi_ilist", "to") => value.clone(),
                 // 错误载荷取值：`Err(e)` 绑定的 `e` 在 C 里就是 `const char*`，

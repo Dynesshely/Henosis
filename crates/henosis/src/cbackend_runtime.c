@@ -490,6 +490,114 @@ static size_t hi_utf8_width(unsigned char lead) {
     return 1;
 }
 
+/* 解码一个 UTF-8 码点：返回字节宽度，码点写进 *out（非法 / 截断按单字节）。 */
+static size_t hi_utf8_decode(const char *text, unsigned int *out) {
+    unsigned char lead = (unsigned char)text[0];
+    size_t width = hi_utf8_width(lead);
+    if (width <= 1) {
+        *out = lead;
+        return 1;
+    }
+    unsigned int code;
+    if ((lead & 0xE0) == 0xC0) code = lead & 0x1Fu;
+    else if ((lead & 0xF0) == 0xE0) code = lead & 0x0Fu;
+    else code = lead & 0x07u;
+    for (size_t i = 1; i < width; i++) {
+        unsigned char next = (unsigned char)text[i];
+        if ((next & 0xC0) != 0x80) {
+            /* 截断的多字节序列：按单字节处理，不吞掉后面的字符 */
+            *out = lead;
+            return 1;
+        }
+        code = (code << 6) | (next & 0x3Fu);
+    }
+    *out = code;
+    return width;
+}
+
+/* Rust char::is_whitespace 的码点集合（Unicode White_Space）。 */
+static int hi_code_is_space(unsigned int code) {
+    return code == 0x09 || code == 0x0A || code == 0x0B || code == 0x0C || code == 0x0D
+        || code == 0x20 || code == 0x85 || code == 0xA0 || code == 0x1680
+        || (code >= 0x2000 && code <= 0x200A)
+        || code == 0x2028 || code == 0x2029 || code == 0x202F || code == 0x205F
+        || code == 0x3000;
+}
+
+/* `.trim()`：去首尾空白，与解释器的 `str::trim()` 同一码点集合。
+ * 全空白给空串；结果放 fmt 池（与 upper / lower 同一套截断口径）。 */
+char *hi_str_trim(const char *text) {
+    char *slot = hi_fmt_begin();
+    if (!text) return slot;
+    size_t len = strlen(text);
+    size_t begin = 0;
+    size_t end = 0;
+    int seen = 0;
+    size_t at = 0;
+    while (at < len) {
+        unsigned int code = 0;
+        size_t width = hi_utf8_decode(text + at, &code);
+        at += width;
+        if (hi_code_is_space(code)) continue;
+        if (!seen) {
+            begin = at - width;
+            seen = 1;
+        }
+        end = at;
+    }
+    if (!seen) return slot;
+    size_t n = end - begin;
+    if (n >= HI_FMT_CAP) n = HI_FMT_CAP - 1;
+    memcpy(slot, text + begin, n);
+    slot[n] = '\0';
+    return slot;
+}
+
+/* `.replace(old, new)`：字面替换**全部**非重叠出现（Rust `str::replace` 同形）。
+ * `old` 为空串时在每个码点边界插入 `new`（含首尾）——解释器就是这条语义。 */
+char *hi_str_replace(const char *text, const char *pattern, const char *replacement) {
+    char *slot = hi_fmt_begin();
+    if (!text) text = "";
+    if (!pattern) pattern = "";
+    if (!replacement) replacement = "";
+    size_t pattern_len = strlen(pattern);
+    size_t replacement_len = strlen(replacement);
+    size_t used = 0;
+    if (pattern_len == 0) {
+        size_t at = 0;
+        for (;;) {
+            if (used + replacement_len + 1 > HI_FMT_CAP) break;
+            memcpy(slot + used, replacement, replacement_len);
+            used += replacement_len;
+            if (!text[at]) break;
+            unsigned int code = 0;
+            size_t width = hi_utf8_decode(text + at, &code);
+            if (used + width + 1 > HI_FMT_CAP) break;
+            memcpy(slot + used, text + at, width);
+            used += width;
+            at += width;
+        }
+        slot[used] = '\0';
+        return slot;
+    }
+    const char *cursor = text;
+    for (;;) {
+        const char *hit = strstr(cursor, pattern);
+        size_t chunk = hit ? (size_t)(hit - cursor) : strlen(cursor);
+        if (used + chunk + 1 > HI_FMT_CAP) chunk = HI_FMT_CAP - 1 - used;
+        memcpy(slot + used, cursor, chunk);
+        used += chunk;
+        if (!hit) break;
+        size_t copy = replacement_len;
+        if (used + copy + 1 > HI_FMT_CAP) copy = HI_FMT_CAP - 1 - used;
+        memcpy(slot + used, replacement, copy);
+        used += copy;
+        cursor = hit + pattern_len;
+    }
+    slot[used] = '\0';
+    return slot;
+}
+
 /* `.count(.inByte)`：字节数 */
 hi_int hi_str_count_byte(const char *text) {
     return (hi_int)strlen(text);
