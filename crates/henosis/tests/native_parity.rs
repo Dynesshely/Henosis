@@ -816,6 +816,58 @@ fn union_variant_needs_union_subject_run_three_way() {
     run_three_way("union-variant-needs-union", UNION_VARIANT_NEEDS_UNION_SUBJECT);
 }
 
+/// `==` / `!=` 是**严格相等**：解释器比 `Value` 枚举本身，不存在隐式提升。
+///
+/// 缺陷（2026-11-29）：两个后端直接发原生比较（C 的 `==` 走 usual arithmetic
+/// conversions、LLVM 侧先 `promote` 到 double），于是 `2.0 == 2` 两边都印 `true`，
+/// 而基准是 `false`。
+///
+/// 反例同样是重点：**同族**必须照常比（`2 == 2` 真、`"x" == "x"` 真）；
+/// 变量是动态类型的，`var c = false; c = 5` 之后比较要按**当前值**（整数）判。
+const EQUALITY_IS_STRICT: &str = r#"let whole = 2.0
+let two = 2
+print(whole == two)
+print(two == whole)
+print(whole != two)
+print(two == 2)
+print(whole == 2.0)
+print("x" == "x")
+print("2" == 2)
+
+let flag = true
+print(flag == 1)
+print(flag == true)
+
+type Action = Attack | Defend
+let move = Attack
+print(move == 0)
+
+// 值语义：槽声明成 Boolean，赋值后装的是整数
+var c = false
+c = 5
+print(c == 5)
+print(c == true)
+
+// 操作数里的副作用不能被「结果是常量」吃掉
+fn side() -> Integer {
+    print("side")
+    1
+}
+print(side() == 2.0)
+print(side() == 1)
+"#;
+
+#[test]
+fn equality_is_strict_run_three_way() {
+    let expected = henosis::eval::run(EQUALITY_IS_STRICT).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "false\nfalse\ntrue\ntrue\ntrue\ntrue\nfalse\nfalse\ntrue\nfalse\ntrue\nfalse\nside\nfalse\nside\ntrue\n",
+        "解释器的 == 语义变了（应当严格相等、无隐式提升）"
+    );
+    run_three_way("equality-strict", EQUALITY_IS_STRICT);
+}
+
 /// 错误文本池：一个函数里同时存活 16 条 Time.parse 的错误文本。
 ///
 /// C 后端早前只有 4 个槽并按 % 4 轮转，第 5 条起会覆盖前面的——用户拿到的是**别人的**

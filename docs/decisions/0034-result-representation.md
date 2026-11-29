@@ -267,17 +267,30 @@ identifier` 编译失败——**至少它响了**。
 
 #### 语义（本轮定下，这里作为唯一事实源）
 
-> **`switch` 的模式相等是「按类型严格相等」**：解释器比的是 `Value` 枚举本身——
-> `Value::Int(2) ≠ Value::Float(2.0)`、`Value::Bool(true) ≠ Value::Int(1)`、
-> `Value::Variant("Attack") ≠ Value::Int(0)`。
-> 跨族的模式常量**恒不命中**，不借用目标语言的隐式提升。
+> **`switch` 的模式相等与二元 `==` / `!=` 都是「按类型严格相等」**：解释器比的是
+> `Value` 枚举本身——`Value::Int(2) ≠ Value::Float(2.0)`、
+> `Value::Bool(true) ≠ Value::Int(1)`、`Value::Str("2") ≠ Value::Int(2)`、
+> `Value::Variant("Attack") ≠ Value::Int(0)`。跨族**恒不相等 / 恒不命中**，
+> 不借用目标语言的隐式提升（C 的 usual arithmetic conversions、LLVM 侧的
+> `sitofp` 提升都不算数）。
 
 依据三条：
 
 1. 解释器 `eval.rs::match_pattern` 的 `Literal` 分支是 `literal == *value`（值相等）；
+   二元运算符更直接：`eval.rs::eval_binary` 的 `"=="` / `"!="` 就是
+   `Value::Bool(lhs == rhs)`——**`Value` 派生的 `PartialEq`**，比的是枚举变体本身
+   与其中的载荷，因此「整数 2」与「浮点数 2.0」是两种不同的值，`==` 为 `false`；
+   `!=` 是同一个派生的取反，不存在第二套规则；
 2. `docs/stdlib/core/number.md` 只承诺「整数字面量**参与算术**时按需提升成 `Number`」，
    没有承诺比较时提升；
 3. `scripts/three-way.ps1` 开头写明「**解释器是语义基准**」。
+
+两处判决点（都只有一份实现）：
+
+- `switch` 的模式常量：`ir_to_c::scalar_match`（跨族 → `Never`，union 变体名只在
+  union 主语上按枚举编号比）；
+- `==` / `!=` 的操作数：`ir_to_c::EqFamily` + `strict_equality`（跨族 → 结果是常量，
+  同族交回后端自己的 `icmp` / `fcmp` / `strcmp`）。
 
 配套两条操作结论：
 
@@ -292,21 +305,23 @@ identifier` 编译失败——**至少它响了**。
    不是**语言层的裁定**：解释器已经裁定「不命中」，后端照做（`scalar_match` 因此是
    总函数，不返回 `Result`）。
 
-#### 两处原有的分叉：union 主语已修，`==` 仍待修
+#### 同一语义的两处实现缺口（同日已修，记下根因与判据）
 
 两处都是**不报错、能跑、答案错**：
 
 | 程序 | 解释器 | 修之前 C / LLVM |
 |---|---|---|
-| `type Action = Attack \| Defend; let n = 0; print(switch n { Attack => "atk" _ => "other" })` | `other` | 都是 `atk` |
 | `let a = 2.0; let b = 2; print(a == b)` | `false` | 都是 `true` |
+| `type Action = Attack \| Defend; let n = 0; print(switch n { Attack => "atk" _ => "other" })` | `other` | 都是 `atk` |
 
-1. **`==` / `!=` 落成了原生比较（仍未修）。** 两个后端都是「两个操作数各发一次
-   求值，再拼原生比较」：C 的 `==` 让整数操作数按 usual arithmetic conversions
-   提升成 `double`，LLVM 侧先 `promote` 到 `double` 再 `fcmp`。它动的是**表达式层**
-   的类型规则，影响面比 `switch` 大，需要单独一轮（`switch` 的同一语义已经在这里
-   定下，运算符照同一条办即可）。
-2. **`switch` 的整数主语分不出 union（已修）。** 根因是**两个后端里 union 与整数同形**
+1. **`==` / `!=` 落成了原生比较。** 两个后端都是「两个操作数各发一次求值，再拼
+   原生比较」：C 的 `==` 让整数操作数按 usual arithmetic conversions 提升成
+   `double`，LLVM 侧先 `promote` 到 `double` 再 `fcmp`。判决收到 `ir_to_c::EqFamily`
+   + `strict_equality`（两个后端共用），跨族直接落常量 `0` / `1`——但两个操作数
+   **仍要求值**（`f() == 2.0` 里的调用有副作用，C 侧写成逗号表达式）。
+   族别从**值语义**取（C 的 `slot_kinds`、LLVM 的 `value_kinds`）：`var c = false;
+   `c = 5` 之后 `c == 5` 必须仍为 `true`。
+2. **`switch` 的整数主语分不出 union。** 根因是**两个后端里 union 与整数同形**
    （`hi_int` / `i64`），`Attack` 被编成枚举 0，`switch 0` 就命中了。判它必须把
    MIR 的类型接进判决点，三件事缺一不可：
    - `lower` 把 union 变体的初值推断成 `Ty::Named("Action")`（否则 `let a = Attack`
@@ -323,7 +338,10 @@ identifier` 编译失败——**至少它响了**。
 - `switch <Text> { <变体名> => … }`：文本主语上的裸名字模式走 `strcmp`（那是给
   `.get` 一类 DotName 模式用的），于是 `switch "Attack" { Attack => … }` 在 C 侧命中，
   而解释器说「不命中」（`Value::Str ≠ Value::Variant`）。要修得先把「模式文本是
-  字面量还是裸名字」这层信息带进 MIR（`Pattern::Constant` 现在两者同形）。
+  字面量还是裸名字」这层信息带进 MIR（`Pattern::Constant` 现在两者同形）；
+- `==` 的族别只覆盖 `Boolean / Integer / Number / Union / Text`。记录、列表、
+  可空、结果聚合仍按后端原生比较（记录 / 列表在语言层是**结构相等**，C 里连比较
+  运算符都没有）——那是下一个独立缺口。
 
 ## 7. 不做什么
 

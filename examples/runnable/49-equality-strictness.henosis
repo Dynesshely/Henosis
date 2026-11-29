@@ -1,0 +1,33 @@
+// intent: == / != 是严格相等（解释器比 Value 枚举本身，任何隐式提升都不存在）
+// shows: 整数与浮点不相等 / 布尔与整数不相等 / 文本与整数不相等 / 同族照常 / 值语义
+let whole = 2.0
+let two   = 2
+
+// 跨族：两个后端曾直接发原生比较，C 的隐式提升让这一行印 true
+print(whole == two)
+print(two == whole)
+print(whole != two)
+
+// 同族照常
+print(two == 2)
+print(whole == 2.0)
+print("x" == "x")
+
+// 文本与整数不同族
+print("2" == 2)
+
+// 布尔与整数不同族（`Value::Bool(true) != Value::Int(1)`）
+let flag = true
+print(flag == 1)
+print(flag == true)
+
+// union 值与整数不同族
+type Action = Attack | Defend
+let move = Attack
+print(move == 0)
+
+// 变量是动态类型的：`c` 声明成 Boolean，赋值后槽里是整数，比较按**当前值**判
+var c = false
+c = 5
+print(c == 5)
+print(c == true)

@@ -3613,7 +3613,45 @@ impl<'a> Generator<'a> {
     ) -> Result<(String, String), String> {
         let (left_code, left_ty) = self.emit_value(left)?;
         let (right_code, right_ty) = self.emit_value(right)?;
+        // `==` / `!=` 的跨族判决（语言层的相等是严格相等）：判据与 C 侧同一份
+        // `EqFamily` / `strict_equality`，这里只把结论落成 `i32` 常量。
+        //
+        // 两个操作数**已经求值完**（上面的 `emit_value`）：与 C 侧同一条理由——
+        // `f() == 2.0` 里的调用有副作用，不能因为结果是常量就把调用丢了。
+        if matches!(op, crate::ir::BinOp::Eq | crate::ir::BinOp::Ne) {
+            if self.equality_is_cross_family(left, right, &left_ty, &right_ty) {
+                let constant = if matches!(op, crate::ir::BinOp::Eq) { "0" } else { "1" };
+                return Ok((constant.to_string(), "i32".to_string()));
+            }
+        }
         self.emit_binary_codes(op, left_code, &left_ty, right_code, &right_ty)
+    }
+
+    /// 这个值在 `==` 里的族别：LLVM 类型给基底，MIR 的槽类型把 union 从整数族里分出来。
+    fn value_eq_family(&self, value: &Value, ty: &str) -> Option<crate::ir_to_c::EqFamily> {
+        let base = crate::ir_to_c::EqFamily::of_llvm(ty)?;
+        if base == crate::ir_to_c::EqFamily::Integer && self.value_is_union(value) {
+            return Some(crate::ir_to_c::EqFamily::Union);
+        }
+        Some(base)
+    }
+
+    /// 两端族别都确定且不同族 → `==` 恒为 `false`、`!=` 恒为 `true`。
+    ///
+    /// 任一端说不清就返回 `false`（「不确定」不是「跨族」），退回原生比较。
+    fn equality_is_cross_family(
+        &self,
+        left: &Value,
+        right: &Value,
+        left_ty: &str,
+        right_ty: &str,
+    ) -> bool {
+        let (Some(left_family), Some(right_family)) =
+            (self.value_eq_family(left, left_ty), self.value_eq_family(right, right_ty))
+        else {
+            return false;
+        };
+        crate::ir_to_c::strict_equality(left_family, right_family) == Some(false)
     }
 
     /// 两个「已经求值成 LLVM 代码」的操作数做二元运算。
@@ -3730,7 +3768,13 @@ impl<'a> Generator<'a> {
                         "{temp} = fcmp {float_predicate} double {left_code}, {right_code}"
                     ));
                 } else {
-
+                    // 整数族统一提升到 i64 再比（与 `emit_switch` / `emit_match_value`
+                    // 落槽时的口径一致）：Boolean 的值语义宽度是 `i32`，直接拿它去发
+                    // `icmp eq i64` 会生成**非法 IR**（`%t defined with type i32 but
+                    // expected i64`），于是 `t == true` 这种 `run` 能过、`build` 编不过——
+                    // 后端比基准更严格，正是 0034 §6.5 那条禁止的情形。
+                    let left_code = self.promote(left_code, left_ty, "i64")?;
+                    let right_code = self.promote(right_code, right_ty, "i64")?;
                     self.line(format!(
                         "{temp} = icmp {predicate} i64 {left_code}, {right_code}"
                     ));
