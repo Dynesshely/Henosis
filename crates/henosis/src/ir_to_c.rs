@@ -367,11 +367,16 @@ struct Generator {
     /// （值就是函数名 `hi_lam_N`），`let g = f` 会读到一个不存在的名字。
     /// 所以只要出现别名，整个模块就按捕获形态处理（闭包值升级成 `hi_closure`）。
     closure_alias: bool,
-    /// 闭包 id → (返回 C 类型, 形参个数)。
+    /// 闭包 id → (返回 C 类型, 各形参的 C 类型)。
     ///
     /// `emit_value` 拿不到 `Mir`，而间接调用要拼函数指针类型。形状在 `emit_module`
-    /// 一次性登记，与 `emit_closure` 用**同一套** `Self::ctype` / 形参 `hi_int` 口径。
-    closure_shapes: HashMap<u32, (String, usize)>,
+    /// 一次性登记，与 `emit_closure` / 原型用**同一套** `closure_param_ctypes` 口径。
+    ///
+    /// 形参类型必须逐项登记，不能一律写 `hi_int`：C 侧间接调用会把函数指针强转成
+    /// 「返回类型 + 形参类型」拼出来的签名，声明是 `const char*` 而强转里写 `hi_int`
+    /// 时，传进去的指针会被当整数读（产物能过编译但语义错）。办法是把
+    /// 「闭包形参的 C 类型」收敛成一份表，原型 / 定义 / 间接调用三处都读它。
+    closure_shapes: HashMap<u32, (String, Vec<String>)>,
     /// 生成期：当前闭包体里「被捕获的槽 → 局部变量名」。
     ///
     /// 优先于 `names`：捕获来的量在闭包里是**本帧的局部变量**（构造点的快照），
@@ -443,12 +448,17 @@ impl Generator {
                 .closures
                 .iter()
                 .any(|closure| !closure.captured.is_empty());
-        // 闭包的「形状」（返回 C 类型 + 形参个数）：`emit_value` 拿不到 `Mir`，
-        // 而间接调用要拼函数指针类型。与 `emit_closure` 用同一套口径。
+        // 闭包的「形状」（返回 C 类型 + 各形参的 C 类型）：`emit_value` 拿不到
+        // `Mir`，而间接调用要拼函数指针类型。与 `emit_closure` 用同一套口径。
         for (index, closure) in mir.closures.iter().enumerate() {
+            let params: Vec<String> = closure
+                .params
+                .iter()
+                .map(|(_, _, ty)| Self::ctype(ty.clone()))
+                .collect();
             self.closure_shapes.insert(
                 index as u32,
-                (Self::ctype(closure.ret.clone()), closure.params.len()),
+                (Self::ctype(closure.ret.clone()), params),
             );
         }
         for function in &mir.functions {
@@ -1072,7 +1082,7 @@ impl Generator {
             closure
                 .params
                 .iter()
-                .map(|_| "hi_int".to_string())
+                .map(|(_, _, ty)| Self::ctype(ty.clone()))
                 .collect()
         })
     }
@@ -1180,11 +1190,12 @@ impl Generator {
         if !self.callback_done.insert(rank) {
             return Ok(format!("hi_lamw_{rank}"));
         }
-        let (ret, arity) = self
+        let (ret, param_ctypes) = self
             .closure_shapes
             .get(&id)
             .cloned()
             .ok_or_else(|| format!("ir_to_c 找不到闭包 hi_lam_{rank} 的形状"))?;
+        let arity = param_ctypes.len();
         let params: Vec<String> = (0..arity).map(|index| format!("hi_int a{index}")).collect();
         let mut arguments: Vec<String> = vec!["0".to_string()];
         for index in 0..arity {
@@ -2830,11 +2841,12 @@ impl Generator {
             if !self.capturing_closures {
                 return Ok(format!("hi_lam_{rank}({})", parts.join(", ")));
             }
-            let (ret, arity) = self
+            let (ret, param_ctypes) = self
                 .closure_shapes
                 .get(&id.0)
                 .cloned()
                 .ok_or_else(|| format!("ir_to_c 找不到闭包 hi_lam_{rank} 的形状"))?;
+            let arity = param_ctypes.len();
             if parts.len() != arity {
                 return Err(format!(
                     "ir_to_c 的闭包 hi_lam_{rank} 需要 {arity} 个实参，实际 {}",
@@ -2842,9 +2854,12 @@ impl Generator {
                 ));
             }
             let holder = self.resolve_slot(*slot)?;
+            // 强转里的形参类型必须与原型 / 定义**同源**（见 `closure_shapes` 的注释）：
+            // 一律写 hi_int 的话，`let g = f` 之后的 `g("hi")` 会把指针当整数传。
             let mut signature = format!("{ret} (*)(void *");
-            for _ in 0..arity {
-                signature.push_str(", hi_int");
+            for ctype in &param_ctypes {
+                signature.push_str(", ");
+                signature.push_str(ctype);
             }
             signature.push(')');
             let mut rendered = vec![format!("{holder}.env")];
