@@ -595,7 +595,12 @@ impl<'a> Lowerer<'a> {
         };
         let inner = &header[open + 1..open + close];
         let mut fields = Vec::new();
-        for piece in inner.split(',') {
+        // 按**顶层**逗号切分：`Map<Text, Integer>` 里的逗号不是字段分隔符。
+        // 以前直接 `split(',')`，`class C(let m: Map<Text, Integer>)` 被切成
+        // `let m: Map<Text` 与 ` Integer` 两段——前者类型文本不完整（泛型解析
+        // 不出来，按未知具名类型落成整数），后者没有冒号被静默丢掉。
+        // 记录字段走 AST 没有这个问题；类头字段只有文本，切分规则得自己带。
+        for piece in Self::split_header_fields(inner) {
             let piece = piece.trim();
             let (mutable, rest) = match piece.strip_prefix("var ") {
                 Some(rest) => (true, rest),
@@ -615,6 +620,29 @@ impl<'a> Lowerer<'a> {
             ));
         }
         fields
+    }
+
+    /// 类头构造字段列表按**顶层**逗号切成若干段（`let a: Text, var b: Integer`）。
+    ///
+    /// `<>` / `()` / `[]` 里的逗号不是字段分隔符：`Map<Text, Integer>` 切开后
+    /// 两段都解析不成合法类型，字段会静默落成整数布局。
+    fn split_header_fields(text: &str) -> Vec<&str> {
+        let mut pieces = Vec::new();
+        let mut depth = 0i32;
+        let mut start = 0usize;
+        for (index, ch) in text.char_indices() {
+            match ch {
+                '<' | '(' | '[' => depth += 1,
+                '>' | ')' | ']' => depth -= 1,
+                ',' if depth <= 0 => {
+                    pieces.push(&text[start..index]);
+                    start = index + 1;
+                }
+                _ => {}
+            }
+        }
+        pieces.push(&text[start..]);
+        pieces
     }
 
     fn lower_type_decl(&mut self, node: &Node) -> R<crate::ir::TypeLayout> {
@@ -637,7 +665,7 @@ impl<'a> Lowerer<'a> {
             for (field_name, ty_text, mutable) in self.class_header_fields(node) {
                 fields.push(crate::ir::FieldDecl {
                     name: field_name,
-                    ty: Self::ty_of_name(&ty_text),
+                    ty: Self::ty_of_text(&ty_text),
                     mutable,
                     origin: self.origin_of(node),
                 });
@@ -954,20 +982,46 @@ impl<'a> Lowerer<'a> {
 
     // ---- 作用域 ----
 
-    /// 类型名文本 → `Ty`（只认内建类型名；其它当作具名类型）。
-    fn ty_of_name(text: &str) -> Ty {
-        match text.trim() {
-            "Integer" => Ty::Int,
-            "Number" => Ty::Num,
-            // `Decimal` 是 `Number` 的另一种写法（0004「类型」的简写表），
-            // 落到 `Ty::Named` 会被下游当成整数布局——`record P { w: Decimal }`
-            // 的 1.5 就这样被静默截成 1。类头字段走这里，记录字段走
-            // `ty_of_annotation`，两处必须同一判据。
-            "Decimal" | "decimal" => Ty::Num,
-            "String" => Ty::Text,
-            "Boolean" => Ty::Bool,
-            other => Ty::Named(other.to_string()),
+    /// 类型**文本** → `Ty`。
+    ///
+    /// 只有一种调用者需要它：`class C(let a: Text)` 的**头部构造字段**——那些字段
+    /// 在 AST 里没有子节点（parser 只把签名留在 token 区间里，见
+    /// `class_header_fields`），所以拿不到 `Node` 去走 `ty_of_annotation`。
+    ///
+    /// 以前这里手写一张名字表，于是与 `ty_of_annotation` **漂移**：
+    /// 表里没有 `Text`，也没有 `List<…>` / `Map<…>` / `Result<…>` / `T?`，
+    /// 这些一律落到 `Ty::Named("Text")`，下游按「未知具名类型 = 整数」布局。
+    /// 记录字段走 `ty_of_annotation` 所以是对的，类字段全错——
+    /// `class Box(let label: Text)` 的字段落成 `hi_int`，而构造时塞进去的是
+    /// `const char*`：C 侧直接编不过，更早的版本则是把指针当整数印出来（`no 1`）。
+    ///
+    /// 现在不维护第二张表：把这段类型文本交给**真正的 parser**，再走
+    /// `ty_of_annotation` 的同一条判据。类型语法只有 parser 那一份事实源。
+    fn ty_of_text(text: &str) -> Ty {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ty::Unknown;
         }
+        // 合成一个最小声明来借 parser 的类型解析（`parse_type` 不是公开入口）。
+        let probe = format!("let __henosis_type_probe: {text} = null\n");
+        let parsed = crate::parser::parse(&probe);
+        if let Some(decl) = parsed.root.children.first() {
+            let annotation = decl.children.iter().find(|child| {
+                matches!(
+                    child.kind,
+                    NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                )
+            });
+            if let Some(annotation) = annotation {
+                let ty = Self::ty_of_annotation(annotation);
+                if ty != Ty::Unknown {
+                    return ty;
+                }
+            }
+        }
+        // parser 认不出的写法（例如已登记但尚未实现的元组类型）：与
+        // `ty_of_annotation` 的兜底同口径，落成具名类型，不在这里另造一套映射。
+        Ty::Named(text.to_string())
     }
 
     /// 记下「这个槽里存的是哪个闭包」，供后续 `add(2, 3)` 认出是闭包调用。
@@ -5004,13 +5058,59 @@ mod tests {
 
     #[test]
     fn decimal_class_header_field_annotation_is_number() {
-        // 类头构造字段走 `ty_of_name`（AST 里没有对应子节点，只能解析 node.text），
-        // 与记录字段的 `ty_of_annotation` 不是同一函数——两处都要认 Decimal。
+        // 类头构造字段只有源码文本（AST 里没有对应子节点），走 `ty_of_text`；
+        // 与记录字段的 `ty_of_annotation` 必须同一判据。
         let mir = lower("class C(let w: Decimal) {\n }");
         assert_eq!(
             mir.types[0].fields[0].ty,
             Ty::Num,
             "类头字段与记录字段同一判据"
+        );
+    }
+
+    // ---- 类头字段与记录字段的**类型判据必须同一份**（静默错值族）----
+    //
+    // 缺陷现场：`class Box(let label: Text)` 的 `label` 是 `Text` 还是 `String`
+    // 决定后端能不能编过。以前 `ty_of_name` 的手写表里只有 `String`，
+    // `Text` 落到 `Ty::Named("Text")` → 下游按未知具名类型当整数 →
+    // 字段是 `hi_int` 而构造塞的是 `const char*`。
+
+    #[test]
+    fn class_header_field_text_is_text() {
+        let mir = lower("class Box(let label: Text) {\n }");
+        assert_eq!(mir.types[0].fields[0].ty, Ty::Text, "类头字段的 Text 不能落成具名类型");
+    }
+
+    #[test]
+    fn class_header_field_identical_to_record_field() {
+        // 同一段类型文本，类头字段与记录字段必须得到同一个 `Ty`。
+        for (text, expected) in [
+            ("Text", Ty::Text),
+            ("Integer", Ty::Int),
+            ("Number", Ty::Num),
+            ("Boolean", Ty::Bool),
+            ("List<Integer>", Ty::List(Box::new(Ty::Int))),
+            ("Text?", Ty::Nullable(Box::new(Ty::Text))),
+        ] {
+            let class = lower(&format!("class C(let f: {text}) {{\n }}"));
+            let record = lower(&format!("record R {{ f: {text} }}"));
+            assert_eq!(class.types[0].fields[0].ty, expected, "类头字段 {text}");
+            assert_eq!(
+                class.types[0].fields[0].ty, record.types[0].fields[0].ty,
+                "{text} 在类头与记录上必须同一判据"
+            );
+        }
+    }
+
+    #[test]
+    fn class_header_field_with_generic_comma_stays_one_field() {
+        // `Map<Text, Integer>` 的逗号不是字段分隔符。
+        let mir = lower("class C(let m: Map<Text, Integer>, let n: Integer) {\n }");
+        assert_eq!(mir.types[0].fields.len(), 2, "泛型里的逗号不该切出第三个字段");
+        assert_eq!(
+            mir.types[0].fields[0].ty,
+            Ty::Map(Box::new(Ty::Text), Box::new(Ty::Int)),
+            "Map 的类型参数必须完整解析"
         );
     }
 

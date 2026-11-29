@@ -1,0 +1,24 @@
+// intent: class 头部构造字段的类型判据必须与 record 字段同一份
+// shows: class(let label: Text) / List<Integer> 字段 / 与 record 对照（同一段类型文本同一个结果）
+//
+// 类头构造字段在 AST 里没有子节点（只有源码文本），曾经因此与 record 走了
+// 两张不同的类型表：Text 不在那张表里，字段被当成整数，文本拼接的输出就成了乱码。
+// 这里的每一行都是那条判据的回归。
+class Box(let label: Text) {
+    fn show() -> Text => "[" + label + "]"
+}
+print(Box(label: "x").show())
+
+class Bag(let items: List<Integer>) {
+    fn first() -> Integer => items[0]
+    fn total() -> Integer => items.sum()
+}
+print(Bag(items: [7, 8]).first())
+print(Bag(items: [7, 8]).total())
+
+// 同一个 Text 字段写在 record 上：两侧必须得到同一个类型
+record Tag { label: Text }
+extend Tag {
+    fn show() -> Text => "[" + label + "]"
+}
+print(Tag(label: "x").show())
