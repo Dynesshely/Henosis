@@ -266,7 +266,24 @@ fn greet(u: User) -> Text
 
 **为什么不妥协**：hover 需要鼠标动，inlayHint 是「看一眼就知道」——这是两种不同场景，都要有。
 
-### 阶段 4：扩展侧 UI
+### 阶段 4：扩展侧 UI  ✅ **已完成**（`0cf509f`）
+
+> **4b 用了只读虚拟文档**（`TextDocumentContentProvider`，scheme `henosis-hover-type:`），理由：
+> `showInformationMessage` 会截断且代码块渲染差；untitled 文档可编辑、会留脏标记。
+>
+> **4c 的「关掉就不请求」靠 middleware 不调用 `next`**：
+> `LanguageClient` **没有**现成开关（`InlayHintsFeature.initialize` 只要服务端声明就注册 provider），
+> 唯一拦截点是 middleware；关闭时直接 `return []` 且**不调 `next`** → JSON-RPC 请求根本不产生。
+> 每次调用重读配置，立即生效。
+>
+> **4d 复用了 `tasks.ts` 整套组织**（`activeDocument` / `resolveSettings` / `ensureExecutable` / `workingDirectory` /
+> `terminalCommand`），只新增 `testArguments()` 与「输出去独立通道」这一条差异。
+>
+> **额外钉住了「解析自己输出」的静默失效风险**：`lsp-smoke` 从 `src/typeAtCursor.ts` 抽出正则，
+> 对着**真服务端** hover 断言——服务端改 Markdown 或扩展改正则，任一边都会让 `check:lsp` 变红。
+>
+> 验收：`typecheck` 0、`check:lsp` 35/35、`check:degradation` 全绿、`check:ux` 7 脚本全绿（新增 `run-typeui.mjs` 41 项）；
+> 负向实测：改坏正则 → `run-typeui` 36/41、`check:lsp` 34/35。
 
 | 项 | 内容 |
 |---|---|
