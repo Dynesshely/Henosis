@@ -4248,16 +4248,20 @@ impl Generator {
                     self.collect_value_map_value_lambdas(len, mir, found);
                     self.collect_value_map_value_lambdas(value, mir, found);
                 }
-                crate::ir::ListInit::Composed { len, started, fill, ended } => {
+                crate::ir::ListInit::Segmented { len, ops } => {
                     self.collect_value_map_value_lambdas(len, mir, found);
-                    for value in started {
-                        self.collect_value_map_value_lambdas(value, mir, found);
-                    }
-                    if let Some(value) = fill {
-                        self.collect_value_map_value_lambdas(value, mir, found);
-                    }
-                    for value in ended {
-                        self.collect_value_map_value_lambdas(value, mir, found);
+                    for op in ops {
+                        match op {
+                            crate::ir::ListSegment::Fill(value) => {
+                                self.collect_value_map_value_lambdas(value, mir, found);
+                            }
+                            crate::ir::ListSegment::Started(values)
+                            | crate::ir::ListSegment::Ended(values) => {
+                                for value in values {
+                                    self.collect_value_map_value_lambdas(value, mir, found);
+                                }
+                            }
+                        }
                     }
                 }
                 crate::ir::ListInit::Holes(holes) => {
@@ -6211,50 +6215,61 @@ impl Generator {
         init: &crate::ir::ListInit,
         origin: &crate::ir::Origin,
     ) -> Result<String, String> {
-        // 段修饰符（0038）：started / fill / ended。
+        // 段修饰符（0038）：ops 是**有序的写入列表**，按书写顺序依次执行、
+        // 后写覆盖先写（ADR 第二节）。这里绝不能重排——顺序就是语义。
         //
-        // N 可能是运行期值，所以「段总长 > N」只能落成**运行期**检查，并带源码行号
-        // （与解释器 stderr 的「行号: 消息」同口径，也比照 clamp 那次的教训）。
-        // 中间段没写 filled 时保持 hi_list_zeroed 的零值——与 `[ ... n ]` 一致，
-        // 不是复制 started 的末元素。
-        if let crate::ir::ListInit::Composed {
-            len,
-            started,
-            fill,
-            ended,
-        } = init
-        {
+        // 越界判据是「**这一次写入**是否超过容量」（不是段总长）：两次写入各自
+        // 合法、加起来超过容量并**不是**错误。N 可能是运行期值，所以检查落成
+        // **运行期**代码，并带源码行号（与解释器 stderr 的「行号: 消息」同口径，
+        // 也比照 clamp 那次的教训）。
+        if let crate::ir::ListInit::Segmented { len, ops } = init {
             let count_code = self.emit_value(len)?;
             let count = self.fresh_temp();
             self.line(format!("hi_int {count} = {count_code};"));
             let line = self.line_of_origin(origin).unwrap_or(0);
-            let started_len = started.len();
-            let ended_len = ended.len();
-            self.line(format!(
-                "if ({started_len} + {ended_len} > {count}) hi_runtime_error({line}, \"定长列表的 started 与 ended 总长超过容量\");"
-            ));
             let items = self.fresh_temp();
             self.line(format!("hi_int *{items} = hi_list_zeroed({count});"));
-            for (index, value) in started.iter().enumerate() {
-                let rendered = self.emit_value(value)?;
-                self.line(format!("{items}[{index}] = {rendered};"));
-            }
-            for (offset, value) in ended.iter().enumerate() {
-                let rendered = self.emit_value(value)?;
-                self.line(format!(
-                    "{items}[{count} - {ended_len} + {offset}] = {rendered};"
-                ));
-            }
-            if let Some(fill_value) = fill {
-                // 初值只求值一次（与 `filled with` 的 0028 同一条规则）：直接把它写进
-                // 循环体会让每轮都重算一次表达式，带副作用时静默变成 N 次。
-                let rendered = self.emit_value(fill_value)?;
-                let seed = self.fresh_temp();
-                self.line(format!("hi_int {seed} = {rendered};"));
-                let index = self.fresh_temp();
-                self.line(format!(
-                    "for (hi_int {index} = {started_len}; {index} < {count} - {ended_len}; {index}++) {items}[{index}] = {seed};"
-                ));
+            for op in ops {
+                match op {
+                    crate::ir::ListSegment::Fill(fill_value) => {
+                        // 初值只求值一次（与 `filled with` 的 0028 同一条规则）：直接把它
+                        // 写进循环体会让每轮都重算一次表达式，带副作用时静默变成 N 次。
+                        let rendered = self.emit_value(fill_value)?;
+                        let seed = self.fresh_temp();
+                        self.line(format!("hi_int {seed} = {rendered};"));
+                        let index = self.fresh_temp();
+                        self.line(format!(
+                            "for (hi_int {index} = 0; {index} < {count}; {index}++) {items}[{index}] = {seed};"
+                        ));
+                    }
+                    crate::ir::ListSegment::Started(values) => {
+                        let written = values.len();
+                        if written > 0 {
+                            self.line(format!(
+                                "if ({written} > {count}) hi_runtime_error({line}, \"定长列表的 started with 写入超过容量\");"
+                            ));
+                        }
+                        for (index, value) in values.iter().enumerate() {
+                            let rendered = self.emit_value(value)?;
+                            self.line(format!("{items}[{index}] = {rendered};"));
+                        }
+                    }
+                    crate::ir::ListSegment::Ended(values) => {
+                        let written = values.len();
+                        if written == 0 {
+                            continue;
+                        }
+                        self.line(format!(
+                            "if ({written} > {count}) hi_runtime_error({line}, \"定长列表的 ended with 写入超过容量\");"
+                        ));
+                        let base = self.fresh_temp();
+                        self.line(format!("hi_int {base} = {count} - {written};"));
+                        for (offset, value) in values.iter().enumerate() {
+                            let rendered = self.emit_value(value)?;
+                            self.line(format!("{items}[{base} + {offset}] = {rendered};"));
+                        }
+                    }
+                }
             }
             return Ok(format!("(hi_ilist){{ {count}, {items} }}"));
         }

@@ -2112,85 +2112,58 @@ fn node_span(node: &Node) -> usize {
                     }
                     return Ok(Value::list(vec![seed; count]));
                 }
-                // 求值顺序归一化成 started → fill → ended（与 lower 的 IR 顺序、
-                // 两个后端的发射顺序一致）：修饰符的**书写顺序**不影响语义，
-                // 但带副作用的元素表达式仍需要一个确定的次序。
-                let mut started_node = None;
-                let mut fill_node = None;
-                let mut ended_node = None;
+                // 段修饰符（0038）：按**书写顺序**依次执行每个修饰符，后写覆盖先写
+                // （ADR 第二节）。带副作用的元素表达式因此按源码顺序求值——这也是
+                // 两个后端的发射顺序，三路的副作用次序相同。
+                //
+                // 边界判据是「**这一次写入**是否超过容量」：两次写入各自不越界、
+                // 加起来超过容量**不是**错误（后写只是为了覆盖先写，见 ADR 第三节）。
+                // 必须带行号——报错位置是列表起点所在行（node.start），与两个后端
+                // 生成的 hi_runtime_error(line, …) 同口径。
+                let mut items = vec![Value::Int(0); count];
                 for (tag, child) in tags.iter().zip(node.children.iter().skip(1)) {
                     match *tag {
-                        "filled" => fill_node = Some(child),
-                        "started" => started_node = Some(child),
-                        "ended" => ended_node = Some(child),
-                        _ => {}
-                    }
-                }
-                let mut started = Vec::new();
-                for item in started_node
-                    .map(|list| list.children.as_slice())
-                    .unwrap_or_default()
-                {
-                    let value = self.eval(item)?;
-                    let value = Self::segment_element(value, item.start, self)?;
-                    started.push(value);
-                }
-                let fill = match fill_node {
-                    Some(seed_node) => {
-                        let seed = self.eval(seed_node)?;
-                        if matches!(seed, Value::List(_) | Value::Map(_) | Value::Record { .. }) {
-                            return Err(self.err(
-                                seed_node.start,
-                                "filled with 的初值是引用类型，所有槽会共享同一个对象；\n                                     需要独立副本请写 filled with <值>.clone()".to_string(),
-                            ));
+                        "filled" => {
+                            let seed = self.eval(child)?;
+                            if matches!(seed, Value::List(_) | Value::Map(_) | Value::Record { .. })
+                            {
+                                return Err(self.err(
+                                    child.start,
+                                    "filled with 的初值是引用类型，所有槽会共享同一个对象；\n                                     需要独立副本请写 filled with <值>.clone()".to_string(),
+                                ));
+                            }
+                            let seed = Self::segment_element(seed, child.start, self)?;
+                            // 全填：顺序模型下它执行时不知道后面还有没有
+                            // started / ended，所以只能是不依赖上下文的「全填」。
+                            for slot in items.iter_mut() {
+                                *slot = seed.clone();
+                            }
                         }
-                        Self::segment_element(seed.clone(), seed_node.start, self)?;
-                        Some(seed)
-                    }
-                    None => None,
-                };
-                let mut ended = Vec::new();
-                for item in ended_node
-                    .map(|list| list.children.as_slice())
-                    .unwrap_or_default()
-                {
-                    let value = self.eval(item)?;
-                    let value = Self::segment_element(value, item.start, self)?;
-                    ended.push(value);
-                }
-                // 运行期边界（0038 第七节）：N 可能是运行期值，所以段总长与容量的
-                // 关系只能在这里判定。**必须带行号**——报错位置是列表起点所在行
-                // （node.start），与两个后端生成的 hi_runtime_error(line, …) 同口径。
-                if started.len() + ended.len() > count {
-                    return Err(self.err(
-                        node.start,
-                        "定长列表的 started 与 ended 总长超过容量",
-                    ));
-                }
-                // 「filled 多余」的解释器对应项：N 是**字面量**时才判定得出来，
-                // 与 lower 的编译期检查同一条件、同一文案（0038 第七节的时机划分）。
-                let len_is_literal = node
-                    .children
-                    .first()
-                    .is_some_and(|child| child.kind == NodeKind::Literal);
-                if fill.is_some() && len_is_literal && started.len() + ended.len() == count {
-                    return Err(self.err(
-                        node.start,
-                        "定长列表没有可填充的区间：started 与 ended 已经占满容量，filled with 不会生效",
-                    ));
-                }
-                let mut items = vec![Value::Int(0); count];
-                let started_len = started.len();
-                for (index, value) in started.into_iter().enumerate() {
-                    items[index] = value;
-                }
-                let ended_len = ended.len();
-                for (offset, value) in ended.into_iter().enumerate() {
-                    items[count - ended_len + offset] = value;
-                }
-                if let Some(seed) = fill {
-                    for slot in items.iter_mut().take(count - ended_len).skip(started_len) {
-                        *slot = seed.clone();
+                        "started" | "ended" => {
+                            let mut values = Vec::new();
+                            for item in &child.children {
+                                let value = self.eval(item)?;
+                                let value = Self::segment_element(value, item.start, self)?;
+                                values.push(value);
+                            }
+                            if values.len() > count {
+                                return Err(self.err(
+                                    node.start,
+                                    format!("定长列表的 {tag} with 写入超过容量"),
+                                ));
+                            }
+                            if *tag == "started" {
+                                for (index, value) in values.into_iter().enumerate() {
+                                    items[index] = value;
+                                }
+                            } else {
+                                let offset = count - values.len();
+                                for (index, value) in values.into_iter().enumerate() {
+                                    items[offset + index] = value;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Ok(Value::list(items))
@@ -6383,6 +6356,52 @@ print(classify(.dns))
     fn filled_with_refuses_reference_values() {
         let err = run("print([ ... 2 ] filled with [0])\n").unwrap_err();
         assert!(err.message.contains("引用类型"), "{}", err.message);
+    }
+
+    /// 段修饰符（0038 修订）：一串按**书写顺序**执行的写入，后写覆盖先写。
+    ///
+    /// 修饰符可任意排序、可重复——不是「归一化成 started / fill / ended 三段」。
+    #[test]
+    fn list_segments_run_in_written_order() {
+        // 用户给的例子：filled 全填，两次 started 依次覆盖前 3 / 前 2 个槽。
+        assert_eq!(
+            out("print([ ... 5 ] filled with 0 started with [1, 2, 3] started with [4, 5])\n"),
+            "[4, 5, 3, 0, 0]\n"
+        );
+        // filled 写在后面 → 全填，把前面的段整个盖掉。
+        assert_eq!(
+            out("print([ ... 5 ] started with [1, 2, 3] filled with 0)\n"),
+            "[0, 0, 0, 0, 0]\n"
+        );
+        // ended 重复：后者覆盖末两位（保持列表顺序）。
+        assert_eq!(
+            out("print([ ... 5 ] ended with [1, 2] ended with [8, 9])\n"),
+            "[0, 0, 0, 8, 9]\n"
+        );
+        // 三段任意顺序：后面的 filled 全填后，前面写过的都看不见了。
+        assert_eq!(
+            out("print([ ... 7 ] ended with [5, 6, 7] started with [1, 2, 3] filled with 0)\n"),
+            "[0, 0, 0, 0, 0, 0, 0]\n"
+        );
+        // 没写 filled 时，没被写到的槽保持零值。
+        assert_eq!(
+            out("print([ ... 5 ] started with [1, 2, 3] ended with [7, 8] started with [3])\n"),
+            "[3, 2, 3, 7, 8]\n"
+        );
+    }
+
+    /// 越界判据是「**这一次写入**是否超过容量」（0038 第三节），不是段总长。
+    #[test]
+    fn list_segment_single_write_overflow_is_a_runtime_error() {
+        let err = run("let n = 3\nlet bad = [ ... n ] started with [1, 2, 3, 4]\nprint(bad)\n")
+            .unwrap_err();
+        assert_eq!(err.line, 2, "报错行号应当取列表所在行");
+        assert!(err.message.contains("写入超过容量"), "{}", err.message);
+        // 两次写入各自合法、合计超过容量**不是**错误（后写只是覆盖先写）。
+        assert_eq!(
+            out("let n = 3\nprint([ ... n ] started with [1, 2] ended with [3, 4])\n"),
+            "[1, 3, 4]\n"
+        );
     }
 
     #[test]

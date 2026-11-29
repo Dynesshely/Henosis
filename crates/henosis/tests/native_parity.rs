@@ -1638,8 +1638,12 @@ fn option_values_print_like_the_interpreter() {
 
 /// 段修饰符（0038）的三路对拍：五种形态 + 修饰符逆序 + 运行期长度。
 ///
-/// 语义基准是解释器：`started` 从 0 放、`ended` 从末位向前放（保持列表顺序）、
-/// 未写 `filled` 时中间段填**零值**（不是复制 started 的末元素）。
+/// 语义基准是解释器：先建全零列表，再**按书写顺序**依次执行修饰符、后写覆盖先写。
+/// `started` 从索引 0 放起、`ended` 从末位向前放起（保持列表顺序）、`filled` 全填。
+/// 未写 `filled` 时没被写到的槽保持**零值**（不是复制 started 的末元素）。
+///
+/// **这段源码是 0038 修订前的合法写法**：它的期望输出在修订前后**必须逐字不变**
+/// （归一化模型与顺序模型对单次修饰符的结果一致），这是向后兼容的直接证据。
 const LIST_SEGMENTS: &str = r#"let a = [ ... 5 ]
 let b = [ ... 5 ] filled with 0
 let c = [ ... 5 ] started with [1, 2, 3]
@@ -1669,11 +1673,47 @@ fn list_segments_run_three_way() {
     run_three_way("list-segments", LIST_SEGMENTS);
 }
 
-/// 运行期边界（0038 第七节）：`N` 是变量时「started+ended > N」只能运行期判定，
-/// 两个后端必须生成检查代码，且**行号取列表所在行**（clamp 那次的教训）。
+/// 0038 修订后的语义：修饰符**可任意排序、可重复**，按**书写顺序**依次执行、
+/// 后写覆盖先写（不再归一化）。
+///
+/// 覆盖用户给的例子、`filled` 写在后面（全填会盖掉前面的段）、`ended` 重复、
+/// 三段乱序、以及运行期长度。
+const LIST_SEGMENTS_ORDERED: &str = r#"let f = [ ... 5 ] filled with 0 started with [1, 2, 3] started with [4, 5]
+let g = [ ... 5 ] started with [1, 2, 3] filled with 0
+let h = [ ... 5 ] ended with [1, 2] ended with [8, 9]
+let i = [ ... 7 ] ended with [5, 6, 7] started with [1, 2, 3] filled with 0
+let j = [ ... 5 ] started with [1, 2, 3] ended with [7, 8] started with [3]
+let n = 4
+let k = [ ... n ] started with [1, 2, 3] filled with 9 ended with [7]
+print(f)
+print(g)
+print(h)
+print(i)
+print(j)
+print(k)
+"#;
+
+#[test]
+fn list_segments_run_in_written_order_three_way() {
+    let expected = henosis::eval::run(LIST_SEGMENTS_ORDERED).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "[4, 5, 3, 0, 0]\n[0, 0, 0, 0, 0]\n[0, 0, 0, 8, 9]\n[0, 0, 0, 0, 0, 0, 0]\n[3, 2, 3, 7, 8]\n[9, 9, 9, 7]\n",
+        "顺序执行 / 后者覆盖的语义基准不对：{expected:?}"
+    );
+    run_three_way("list-segments-ordered", LIST_SEGMENTS_ORDERED);
+}
+
+/// 运行期边界（0038 第七节）：`N` 是变量时「**这一次写入**是否超过容量」只能
+/// 运行期判定，两个后端必须生成检查代码，且**行号取列表所在行**（clamp 那次的教训）。
+///
+/// 注意判据从「段总长」改成了「单次写入」（0038 修订）：旧写法
+/// `started [1, 2] ended [3, 4]` 在 n=3 时合计 4 > 3，旧模型报错；
+/// 新模型两次写入各 2 个元素、都不越界，结果是 `[1, 3, 4]`（合法）。
+/// 所以这里用**单个 started 就超容量**的写法。
 const LIST_SEGMENTS_OVERFLOW: &str = r#"fn main() {
     let n = 3
-    let bad = [ ... n ] started with [1, 2] ended with [3, 4]
+    let bad = [ ... n ] started with [1, 2, 3, 4]
     print(bad)
 }
 "#;
@@ -1744,23 +1784,18 @@ fn list_segments_overflow_is_a_runtime_error_with_line() {
     assert_three_way_stderr(
         "list-segments-overflow",
         LIST_SEGMENTS_OVERFLOW,
-        "3: 定长列表的 started 与 ended 总长超过容量\n",
+        "3: 定长列表的 started with 写入超过容量\n",
     );
 }
 
-/// 编译期边界（0038 第三节 / 第七节）：结构错误与「filled 多余」在下降阶段就拒绝，
-/// 不留给运行期——这样编辑器与 `build` 看到的是同一条错误。
+/// 编译期边界（0038 第三节）：结构错误在下降阶段就拒绝，不留给运行期——
+/// 这样编辑器与 `build` 看到的是同一条错误。
+///
+/// 「重复修饰符」与「filled 多余」都已从这张表里移除：0038 修订后前者合法
+/// （每次都是独立写入）、后者不可能（`filled` 永远全填）。
 #[test]
 fn list_segment_structure_errors_are_compile_time() {
     for (src, needle) in [
-        (
-            "let e = [ ... 3 ] started with [1, 2, 3] filled with 0\n",
-            "没有可填充的区间",
-        ),
-        (
-            "let e = [ ... 5 ] started with [1] started with [2]\n",
-            "重复",
-        ),
         (
             "let e = [ ... 5 ] started with xs\n",
             "必须是列表字面量",

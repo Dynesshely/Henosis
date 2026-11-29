@@ -149,6 +149,9 @@ fn space_then_keyword(src: &str) -> String {
 ///
 /// 跨行片段、注释、文件开头一律原样保留——与 `then` 的同一条约束：格式化器不
 /// 制造行尾空格，也不把两行合成一行。只认这三个固定搭配，`for … with N parts` 不动。
+///
+/// **绝不重排、绝不去重**：修饰符是一串按书写顺序执行的写入操作，后写覆盖先写
+///（0038 第二节），顺序就是语义的一部分。格式化器只碰空白，不动 token 次序。
 fn space_list_segment_keywords(src: &str) -> String {
     use crate::lexer::{lex, TokenKind};
 
@@ -1536,6 +1539,27 @@ mod spacing_tests {
         // 幂等：格式化第二遍不能再变。
         let once = format_source("let e = [ ... 7 ] filled with 0 started with [1]\n");
         assert_eq!(format_source(&once), once);
+    }
+
+    /// 顺序是语义的一部分：格式化器**不重排、不去重**修饰符，只规范空白。
+    ///
+    /// 这条守的是 0038 修订后的模型：`filled with 0 started with [1] started with [2]`
+    /// 是「按顺序写入、后者覆盖」，把三个修饰符排成固定次序（或删掉重复项）会
+    /// 静默改变结果——格式化器绝不能做那种「整理」。
+    #[test]
+    fn list_segment_modifier_order_is_preserved() {
+        for src in [
+            "let e = [ ... 5 ] filled with 0 started with [1, 2, 3] started with [4, 5]\n",
+            "let e = [ ... 5 ] started with [1] filled with 0 ended with [2]\n",
+            "let e = [ ... 5 ] ended with [1] ended with [2] started with [3]\n",
+            "let e = [ ... 5 ]   started  with[1]  ended with[2]  started with[3]\n",
+        ] {
+            let once = format_source(src);
+            assert_eq!(once, format_source(&once), "格式化必须幂等：{src:?} → {once:?}");
+            // 去掉空白后必须与输入完全同序（含重复项）。
+            let squeeze = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            assert_eq!(squeeze(&once), squeeze(src), "格式化重排了修饰符：{src:?} → {once:?}");
+        }
     }
 
     /// 跨行的修饰符不把两行合并（与 then 同一条约束）。

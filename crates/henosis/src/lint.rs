@@ -74,9 +74,14 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
         });
     }
 
-    // 2.5 定长列表段修饰符（0038）：结构错误 + filled 多余。
+    // 2.5 定长列表段修饰符（0038）：只剩**结构错误**。
     //
-    // parser 不把这几类问题做成 diags（`try_parse_expr` 会因「解析期间新增诊断」整体
+    // 「重复修饰符」在顺序执行模型下是合法的（后者覆盖前者），parser 已不再产出
+    // 那条错误；「filled 多余」也不再存在——`filled` 永远全填，永远不越界。
+    // 越界判据是「这一次写入是否超过容量」，而容量可能是运行期值，
+    // 所以那条检查落在**运行期**（解释器与两个后端生成带行号的报错），不在 lint。
+    //
+    // parser 不把结构错误做成 diags（`try_parse_expr` 会因「解析期间新增诊断」整体
     // 回滚，整条 `let` 退化成不透明声明），而是把错误原文写进 ListFill 的 text 标记；
     // 这里翻成正常诊断，下降 / 解释器也从同一个标记拒绝——三处同一条事实源。
     fn walk_list_fills<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
@@ -87,57 +92,21 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
             walk_list_fills(child, out);
         }
     }
-    fn literal_int(node: &Node) -> Option<i128> {
-        if node.kind != NodeKind::Literal {
-            return None;
-        }
-        node.text
-            .as_deref()?
-            .trim()
-            .replace('_', "")
-            .parse::<i128>()
-            .ok()
-    }
     let mut list_fills = Vec::new();
     walk_list_fills(&parsed.root, &mut list_fills);
     for node in list_fills {
-        let byte = parsed.tokens.get(node.start).map(|t| t.start).unwrap_or(0);
-        let at = (line_of(src, byte), column_of(src, byte));
-        if let Some(message) = crate::parser::list_fill_error(node) {
-            out.push(Diagnostic {
-                line: at.0,
-                column: at.1,
-                length: 2,
-                severity: Severity::Error,
-                code: "list-segment",
-                message: message.to_string(),
-            });
-            continue;
-        }
-        let tags = crate::parser::list_fill_tags(node);
-        if !tags.iter().any(|tag| *tag == "filled") {
-            continue;
-        }
-        let Some(len) = node.children.first().and_then(literal_int) else {
+        let Some(message) = crate::parser::list_fill_error(node) else {
             continue;
         };
-        let occupied: usize = tags
-            .iter()
-            .zip(node.children.iter().skip(1))
-            .filter(|(tag, _)| **tag == "started" || **tag == "ended")
-            .map(|(_, child)| child.children.len())
-            .sum();
-        if len >= 0 && occupied == len as usize {
-            out.push(Diagnostic {
-                line: at.0,
-                column: at.1,
-                length: 2,
-                severity: Severity::Error,
-                code: "list-segment",
-                message: "定长列表没有可填充的区间：started 与 ended 已经占满容量，filled with 不会生效"
-                    .to_string(),
-            });
-        }
+        let byte = parsed.tokens.get(node.start).map(|t| t.start).unwrap_or(0);
+        out.push(Diagnostic {
+            line: line_of(src, byte),
+            column: column_of(src, byte),
+            length: 2,
+            severity: Severity::Error,
+            code: "list-segment",
+            message: message.to_string(),
+        });
     }
 
     // 3. 重复定义
@@ -822,18 +791,17 @@ mod tests {
         assert_eq!(found, vec!["syntax"]);
     }
 
-    /// 段修饰符（0038）：结构错误与 filled 多余都必须作为**错误**报出来。
+    /// 段修饰符（0038）：结构错误必须作为**错误**报出来。
     ///
     /// parser 不把这几类问题做成 diags（推测解析会整体回滚），错误原文写在
     /// ListFill 的 text 标记里；lint 负责翻译成编辑器诊断，下降 / 解释器也从
     /// 同一个标记拒绝——三处同一条事实源。
+    ///
+    /// **重复修饰符不再报错**：顺序执行模型下它合法（后者覆盖前者）。
+    /// 「filled 多余」也不再是错误：`filled` 永远全填，永远不越界。
     #[test]
     fn list_segment_rules_are_reported() {
         for (src, needle) in [
-            (
-                "let e = [ ... 5 ] started with [1] started with [2]\nprint(e)\n",
-                "重复",
-            ),
             (
                 "let e = [ ... 5 ] started with xs\nprint(e)\n",
                 "必须是列表字面量",
@@ -846,10 +814,6 @@ mod tests {
                 "let e = [ ... 5 ] started with [1, , 3]\nprint(e)\n",
                 "不允许空槽",
             ),
-            (
-                "let e = [ ... 3 ] started with [1, 2, 3] filled with 0\nprint(e)\n",
-                "没有可填充的区间",
-            ),
         ] {
             let found = lint(src);
             let hit = found
@@ -859,11 +823,15 @@ mod tests {
             assert_eq!(hit.severity, Severity::Error);
             assert!(hit.message.contains(needle), "{:?}", hit.message);
         }
-        // 合法形态不报。
-        assert!(
-            lint("let e = [ ... 5 ] started with [1] ended with [2]\nprint(e)\n").is_empty(),
-            "{:?}",
-            lint("let e = [ ... 5 ] started with [1] ended with [2]\nprint(e)\n")
-        );
+        // 合法形态不报：任意顺序、重复修饰符、filled 与段同时出现（后者覆盖前者）。
+        for src in [
+            "let e = [ ... 5 ] started with [1] ended with [2]\nprint(e)\n",
+            "let e = [ ... 5 ] started with [1] started with [2]\nprint(e)\n",
+            "let e = [ ... 5 ] started with [1, 2, 3] filled with 0\nprint(e)\n",
+            "let e = [ ... 5 ] ended with [1] filled with 0 ended with [2]\nprint(e)\n",
+        ] {
+            let found = lint(src);
+            assert!(found.is_empty(), "{src:?} 不该有诊断：{found:?}");
+        }
     }
 }

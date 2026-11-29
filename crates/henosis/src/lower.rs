@@ -3192,16 +3192,20 @@ impl<'a> Lowerer<'a> {
                     Self::encode_value_names(len);
                     Self::encode_value_names(value);
                 }
-                crate::ir::ListInit::Composed { len, started, fill, ended } => {
+                crate::ir::ListInit::Segmented { len, ops } => {
                     Self::encode_value_names(len);
-                    for value in started {
-                        Self::encode_value_names(value);
-                    }
-                    if let Some(value) = fill {
-                        Self::encode_value_names(value);
-                    }
-                    for value in ended {
-                        Self::encode_value_names(value);
+                    for op in ops {
+                        match op {
+                            crate::ir::ListSegment::Fill(value) => {
+                                Self::encode_value_names(value);
+                            }
+                            crate::ir::ListSegment::Started(values)
+                            | crate::ir::ListSegment::Ended(values) => {
+                                for value in values {
+                                    Self::encode_value_names(value);
+                                }
+                            }
+                        }
                     }
                 }
                 crate::ir::ListInit::Holes(items) => {
@@ -3426,7 +3430,7 @@ impl<'a> Lowerer<'a> {
                     .unwrap_or(Ty::Int),
                 // 段修饰符（0038）今天只承载整数元素：段内元素 / filled 初值在
                 // 下降阶段已按「整数元素」校验过，这里不再逐元素猜类型。
-                crate::ir::ListInit::Composed { .. } => Ty::Int,
+                crate::ir::ListInit::Segmented { .. } => Ty::Int,
                 _ => Ty::Int,
             }))),
             // V 由 entry **值的形态**定，不再是写死的 Int。
@@ -3622,67 +3626,42 @@ impl<'a> Lowerer<'a> {
                 origin,
             });
         }
-        // 按标签取三段。**归一化顺序是 started / fill / ended**（与源码里修饰符的
-        // 书写顺序无关，0038 第一节「顺序不影响语义」）——两个后端也按这个顺序求值，
-        // 解释器（eval.rs）同样按这个顺序求值，三路的副作用次序因此一致。
-        let mut started_node: Option<&Node> = None;
-        let mut fill_node: Option<&Node> = None;
-        let mut ended_node: Option<&Node> = None;
+        // 按标签收集**有序的写入列表**：ops 的顺序就是源码里的书写顺序，
+        // 后写覆盖先写（0038 第二节）。这里绝不能排序或归一化——顺序就是语义，
+        // 两个后端与解释器（eval.rs）都按同一个顺序求值与发射。
+        //
+        // 越界不在这里判：N 可能是运行期值，而且判据是「**这一次写入**是否超过容量」，
+        // 两次写入各自合法、加起来超过容量**不是**错误（后写只是为了覆盖先写）。
+        // 所以那条检查一律落到运行期，两个后端生成带行号的检查代码。
+        let mut ops = Vec::new();
         for (tag, child) in tags.iter().zip(node.children.iter().skip(1)) {
-            match *tag {
-                "filled" => fill_node = Some(child),
-                "started" => started_node = Some(child),
-                "ended" => ended_node = Some(child),
-                _ => {}
-            }
-        }
-        let mut started = Vec::new();
-        for item in started_node
-            .map(|list| list.children.as_slice())
-            .unwrap_or_default()
-        {
-            let value = self.lower_value(item)?;
-            self.check_segment_element(&value, item)?;
-            started.push(value);
-        }
-        let mut ended = Vec::new();
-        for item in ended_node
-            .map(|list| list.children.as_slice())
-            .unwrap_or_default()
-        {
-            let value = self.lower_value(item)?;
-            self.check_segment_element(&value, item)?;
-            ended.push(value);
-        }
-        let fill = match fill_node {
-            Some(value_node) => {
-                let value = self.lower_value(value_node)?;
-                self.check_segment_element(&value, value_node)?;
-                Some(Box::new(value))
-            }
-            None => None,
-        };
-        // 编译期边界（0038 第三节）：元素个数编译期已知，所以「写了 filled 却没有
-        // 可填区间」只在 N 是**整数字面量**时才判定得出来（N 是运行期值时无从判断，
-        // 那时 filled 的作用区间长度为 0，静默不生效——这是 ADR 明说的两个时机）。
-        // 段总长超过容量不在这里判：N 可能是运行期值，那条一律落到运行期检查。
-        if fill.is_some() {
-            if let Value::Literal(crate::ir::Literal::Int(n)) = &len {
-                let occupied = started.len() + ended.len();
-                if *n >= 0 && occupied == *n as usize {
-                    return Err(self.err(
-                        node,
-                        "定长列表没有可填充的区间：started 与 ended 已经占满容量，filled with 不会生效",
-                    ));
+            let op = match *tag {
+                "filled" => {
+                    let value = self.lower_value(child)?;
+                    self.check_segment_element(&value, child)?;
+                    crate::ir::ListSegment::Fill(value)
                 }
-            }
+                "started" | "ended" => {
+                    let mut values = Vec::new();
+                    for item in &child.children {
+                        let value = self.lower_value(item)?;
+                        self.check_segment_element(&value, item)?;
+                        values.push(value);
+                    }
+                    if *tag == "started" {
+                        crate::ir::ListSegment::Started(values)
+                    } else {
+                        crate::ir::ListSegment::Ended(values)
+                    }
+                }
+                _ => continue,
+            };
+            ops.push(op);
         }
         Ok(Value::List {
-            items: crate::ir::ListInit::Composed {
+            items: crate::ir::ListInit::Segmented {
                 len: Box::new(len),
-                started,
-                fill,
-                ended,
+                ops,
             },
             origin,
         })
