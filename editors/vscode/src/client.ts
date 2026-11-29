@@ -28,6 +28,7 @@ import {
   type ChildProcessInfo,
   type ExecutableOptions,
   type LanguageClientOptions,
+  type Middleware,
   type ServerOptions,
 } from 'vscode-languageclient/node';
 import {
@@ -106,6 +107,8 @@ class QuietLanguageClient extends LanguageClient {
 export const SETTING_EXECUTABLE = 'henosis.executable';
 export const SETTING_FORMAT_REINDENT = 'henosis.format.reindent';
 export const SETTING_LSP_TRACE = 'henosis.lsp.trace';
+/** 阶段 4c：inlayHint 灰字的开关。关掉时客户端**不发请求**（见 {@link createInlayHintsMiddleware}）。 */
+export const SETTING_INLAY_HINTS_ENABLED = 'henosis.inlayHints.enabled';
 
 export const OUTPUT_CHANNEL_NAME = 'Henosis Language Server';
 
@@ -590,9 +593,14 @@ export class HenosisLanguageClient implements vscode.Disposable {
       // 格式化是否重排版由服务端决定（与 CLI `format --stdin --reindent` 同一套规则）：
       // 客户端只把自己的设置原样告诉服务端，不参与任何格式化计算。
       initializationOptions: { format: { reindent: options.reindent } },
-      // 不注册任何 completion / hover / 语义高亮的 middleware：
+      // 不注册 completion / hover / 语义高亮的 middleware：
       // 服务端返回的 detail / documentation / kind 必须原样透传，客户端不加工，
       // 也不自行追加 triggerCharacters（服务端没声明 resolveProvider 就不开补全 resolve）。
+      //
+      // 唯一的例外是 inlayHint：库没有「关掉某个能力的请求」这种开关
+      // （InlayHintsFeature 一律注册 provider 并转发 JSON-RPC），所以只能在
+      // middleware 里拦——配置关掉时**不调用 next**，请求根本不会发出去。
+      middleware: createInlayHintsMiddleware(readInlayHintsEnabledSetting),
       // 重连由本类负责（退避见 supervisor.ts）；这里禁止库自己重启，
       // 也禁止库再弹一次错误通知（降级提示只由 notifyDegraded 发一次）。
       errorHandler: {
@@ -979,6 +987,35 @@ export function readTraceSetting(): LspTraceLevel {
 /** 从配置读取 `henosis.lsp.enabled`，默认 true。 */
 export function readEnabledSetting(): boolean {
   return vscode.workspace.getConfiguration('henosis').get<boolean>('lsp.enabled') !== false;
+}
+
+/** 从配置读取 `henosis.inlayHints.enabled`，默认 true（同 {@link readEnabledSetting}）。 */
+export function readInlayHintsEnabledSetting(): boolean {
+  return vscode.workspace.getConfiguration('henosis').get<boolean>('inlayHints.enabled') !== false;
+}
+
+/**
+ * inlayHint 的中间件：关掉时**不发请求**，而不是发出去再丢弃。
+ *
+ * 为什么只能在这里拦：`vscode-languageclient` 没有「禁用某个能力」的公开开关 ——
+ * `InlayHintsFeature.initialize` 只要服务端声明了 `inlayHintProvider` 就会注册
+ * `InlayHintsProvider`，而它的 `provideInlayHints` 里**只有 middleware 一个拦截点**
+ * （见 `node_modules/vscode-languageclient/lib/common/inlayHint.js` 的
+ * `middleware.provideInlayHints ? middleware.provideInlayHints(..., provideInlayHints) : ...`）。
+ *
+ * `next` 就是「发 `textDocument/inlayHint` 并转换结果」的那一步：不调用它，
+ * JSON-RPC 请求根本不会产生。配置在**每次调用时**读取，所以开关立即生效、无需重载。
+ */
+export function createInlayHintsMiddleware(isEnabled: () => boolean): Middleware {
+  return {
+    provideInlayHints: (document, viewPort, token, next) => {
+      if (!isEnabled()) {
+        // 返回空数组：VS Code 视为「这里没有灰字」，也不会再触发任何请求。
+        return [];
+      }
+      return next(document, viewPort, token);
+    },
+  };
 }
 
 function errorMessage(error: unknown): string {

@@ -119,6 +119,10 @@ const state = {
   statusBarItems: [],
   /** 文本编辑器 / 文档 / 窗口焦点事件：测试用 __state.fire* 触发。 */
   activeTextEditorEmitter: new EventEmitter(),
+  /** window.onDidChangeTextEditorSelection（阶段 4a 的状态栏去抖用它）。 */
+  textEditorSelectionEmitter: new EventEmitter(),
+  /** workspace.registerTextDocumentContentProvider 的登记（4b 的只读虚拟文档）。 */
+  textDocumentContentProviders: [],
   /** window.onDidChangeWindowState。 */
   windowStateEmitter: new EventEmitter(),
   openTextDocumentEmitter: new EventEmitter(),
@@ -454,6 +458,27 @@ state.fireActiveTextEditor = (editor) => {
   state.activeTextEditorEmitter.fire(editor);
 };
 
+/**
+ * 让测试能手动模拟「光标移动」。
+ *
+ * 真实契约：`onDidChangeTextEditorSelection(listener: (e: TextEditorSelectionChangeEvent) => any)`，
+ * 事件形状是 `{ textEditor, selections, kind }`。这里同时更新 activeTextEditor，
+ * 与真实宿主里「活动编辑器的 selection 变了」一致。
+ */
+state.fireTextEditorSelection = (editor) => {
+  state.activeTextEditor = editor;
+  const selection = editor?.selection ?? {
+    anchor: new Position(0, 0),
+    active: new Position(0, 0),
+    isEmpty: true,
+  };
+  state.textEditorSelectionEmitter.fire({
+    textEditor: editor,
+    selections: [selection],
+    kind: 1,
+  });
+};
+
 /** 让测试能手动模拟「打开了一个文档」。 */
 state.fireDidOpenTextDocument = (document) => {
   state.openTextDocumentEmitter.fire(document);
@@ -507,7 +532,18 @@ const base = {
   UIKind: { Desktop: 1, Web: 2 },
   Uri: {
     file: (p) => fileUri(p),
-    parse: (s) => ({ scheme: 'file', fsPath: String(s).replace(/^file:\/\//, ''), path: s, toString: () => s }),
+    /**
+     * 真实语义：`Uri.parse('scheme:path')` 保留 scheme（不是一律当 file）。
+     * 虚拟文档（4b 的 `henosis-hover-type:`）就靠这一点区分，写死 file 会让
+     * 「忘了注册 provider」与「注册了但 scheme 不对」两种情况都隐身。
+     */
+    parse: (s) => {
+      const text = String(s);
+      const match = /^([A-Za-z][A-Za-z0-9+.\-]*):(.*)$/.exec(text);
+      const scheme = match === null ? 'file' : match[1];
+      const rest = match === null ? text : match[2];
+      return { scheme, fsPath: rest, path: rest, toString: () => text };
+    },
     // 真实语义：把若干路径段拼到 base 后面（多余的分隔符会被规范化）。
     joinPath: (base, ...parts) => fileUri(path.join(base.fsPath, ...parts.map((part) => String(part)))),
   },
@@ -566,6 +602,8 @@ const base = {
     /** 真实签名：`onDidCloseTerminal(listener: (e: Terminal) => any)`。 */
     onDidCloseTerminal: (listener) => state.closeTerminalEmitter.event(listener),
     onDidChangeActiveTextEditor: (listener) => state.activeTextEditorEmitter.event(listener),
+    /** 真实签名：`onDidChangeTextEditorSelection(listener: (e: TextEditorSelectionChangeEvent) => any)`。 */
+    onDidChangeTextEditorSelection: (listener) => state.textEditorSelectionEmitter.event(listener),
     /**
      * 真实签名：`onDidChangeWindowState(listener: (e: WindowState) => any)`。
      * 与其它事件一样，非函数 listener 直接抛错（不比真实 API 宽松）。
@@ -622,6 +660,24 @@ const base = {
       return Promise.resolve(true);
     },
     createFileSystemWatcher,
+    /**
+     * 只读虚拟文档的内容提供者（4b）。真实契约：`registerTextDocumentContentProvider(scheme, provider)`，
+     * 返回 Disposable；同一个 scheme 重复注册会抛错（这里也照做，避免测试掩盖重复注册）。
+     */
+    registerTextDocumentContentProvider: (scheme, provider) => {
+      if (state.textDocumentContentProviders.some((item) => item.scheme === scheme)) {
+        throw new Error('vscode stub：scheme 重复注册 ' + scheme);
+      }
+      const record = { scheme, provider };
+      state.textDocumentContentProviders.push(record);
+      return {
+        dispose: () => {
+          state.textDocumentContentProviders = state.textDocumentContentProviders.filter(
+            (item) => item !== record,
+          );
+        },
+      };
+    },
     onWillSaveTextDocument: () => ({ dispose() {} }),
     onDidChangeConfiguration: () => ({ dispose() {} }),
     onDidOpenTextDocument: (listener) => state.openTextDocumentEmitter.event(listener),
@@ -665,19 +721,30 @@ const base = {
         return Promise.resolve(document);
       }
       if (typeof arg === 'object' && arg !== null && arg.scheme !== undefined) {
-        const document = {
-          uri: arg,
-          languageId: 'plaintext',
-          fileName: arg.fsPath,
-          isUntitled: false,
-          isClosed: false,
-          isDirty: false,
-          version: 1,
-          getText: () => '',
-          content: '',
-        };
-        state.openedDocuments.push(document);
-        return Promise.resolve(document);
+        // 真实语义：非 file / untitled 的 scheme 必须由 TextDocumentContentProvider 供给内容，
+        // 否则 openTextDocument 会失败。这里同样严格要求，避免「忘了注册 provider」在离线测试里隐身。
+        const registered = state.textDocumentContentProviders.find((item) => item.scheme === arg.scheme);
+        if (registered === undefined) {
+          throw new Error(
+            'vscode stub：scheme ' + String(arg.scheme) + ' 没有注册 TextDocumentContentProvider',
+          );
+        }
+        return Promise.resolve(registered.provider.provideTextDocumentContent(arg)).then((content) => {
+          const text = String(content ?? '');
+          const document = {
+            uri: arg,
+            languageId: 'markdown',
+            fileName: arg.fsPath,
+            isUntitled: false,
+            isClosed: false,
+            isDirty: false,
+            version: 1,
+            getText: () => text,
+            content: text,
+          };
+          state.openedDocuments.push(document);
+          return document;
+        });
       }
       throw new Error('vscode stub 的 workspace.openTextDocument 只支持 { content, language } 与 Uri：' + JSON.stringify(arg));
     },

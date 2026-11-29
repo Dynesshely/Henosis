@@ -24,7 +24,7 @@
  * 也可用环境变量 HENOSIS_EXE / HENOSIS_EXAMPLES_DIR。
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, promises as fs } from 'node:fs';
+import { existsSync, promises as fs, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -234,6 +234,8 @@ async function pickSample(examplesDir) {
 
 const LSP_RS_PATH = path.join(REPO_ROOT, 'crates', 'henosis', 'src', 'lsp.rs');
 const CAPABILITIES_TS_PATH = path.join(extensionRoot, 'src', 'capabilities.ts');
+/** 扩展状态栏「推断类型」的提取正则所在文件（与 check:typeui 同一个事实源）。 */
+const TYPE_AT_CURSOR_TS_PATH = path.join(extensionRoot, 'src', 'typeAtCursor.ts');
 
 const isPlainObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 
@@ -369,6 +371,22 @@ async function loadExpectedProviders() {
   const names = [...block[1].matchAll(/'([A-Za-z]+)'/g)].map((match) => match[1]);
   if (names.length === 0) throw new Error('CAPABILITY_PROVIDERS 解析出 0 项');
   return names;
+}
+
+/**
+ * 扩展状态栏的「推断类型」提取正则（唯一实现：`src/typeAtCursor.ts` 的 `INFERRED_TYPE_PATTERN`）。
+ *
+ * 状态栏的类型是**解析服务端 hover Markdown** 得到的，服务端改了那一行的形态，扩展就会
+ * 静默失效。所以这里把正则从扩展源码里抽出来、对着**真服务端**的 hover 断言：
+ * 任何一边改了格式，`check:lsp` 都会红。
+ */
+function loadInferredTypePattern() {
+  const source = readFileSync(TYPE_AT_CURSOR_TS_PATH, 'utf8');
+  const block = /export const INFERRED_TYPE_PATTERN\s*=\s*\/(.+)\/;/.exec(source);
+  if (block === null) {
+    throw new Error('无法从 ' + TYPE_AT_CURSOR_TS_PATH + ' 解析 INFERRED_TYPE_PATTERN（导出写法变了？）');
+  }
+  return new RegExp(block[1]);
 }
 
 /** `lsp.rs` 的 initialize 分支里声明的 capabilities 顶层键。 */
@@ -966,6 +984,39 @@ async function main() {
         ? hintItems.map((item) => item.label + ' @ ' + JSON.stringify(item.position)).join('；') +
             '（范围内 1 条；已注解的 n、空列表 empty 都不显示）'
         : hintProblems.join('；'),
+    );
+    // 8f. hover 的「推断类型」行必须仍能被扩展的提取正则拿到。
+    // 扩展的状态栏不请求结构化数据，而是解析服务端 Markdown；服务端改格式不能被静默放过。
+    let inferredError = '';
+    let inferredMatch;
+    try {
+      const pattern = loadInferredTypePattern();
+      const hoverResponse = await probe.request('textDocument/hover', {
+        textDocument: { uri: hintUri },
+        position: positionAtByte(hintDoc, hintDoc.indexOf('let ada') + 4),
+      });
+      const contents = hoverResponse?.result?.contents;
+      const markdown =
+        typeof contents === 'string'
+          ? contents
+          : typeof contents?.value === 'string'
+            ? contents.value
+            : Array.isArray(contents)
+              ? contents.map((item) => (typeof item === 'string' ? item : item?.value ?? '')).join('\n')
+              : '';
+      inferredMatch = pattern.exec(markdown);
+      if (inferredMatch === null) {
+        inferredError = 'hover 里没有匹配扩展正则的「推断类型」行：' + markdown.slice(0, 200);
+      } else if (inferredMatch[1] !== 'User') {
+        inferredError = '提取到的类型期望 User，实际 ' + JSON.stringify(inferredMatch[1]);
+      }
+    } catch (error) {
+      inferredError = error instanceof Error ? error.message : String(error);
+    }
+    record(
+      '8f. hover 的「推断类型」行仍能被扩展的正则提取（服务端改格式这里会红）',
+      inferredError === '' && inferredMatch !== null && inferredMatch !== undefined,
+      inferredError === '' ? '提取出 ' + JSON.stringify(inferredMatch?.[1]) : inferredError,
     );
     probe.notify('textDocument/didClose', { textDocument: { uri: hintUri } });
 

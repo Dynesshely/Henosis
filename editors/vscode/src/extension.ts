@@ -33,8 +33,22 @@ import {
   readTraceSetting,
   type LspLaunchOptions,
 } from './client';
-import { BUILD_COMMAND_ID, RUN_COMMAND_ID, TaskController, type TaskLaunchSettings } from './tasks';
+import {
+  BUILD_COMMAND_ID,
+  RUN_COMMAND_ID,
+  RUN_TESTS_COMMAND_ID,
+  TESTS_CHANNEL_NAME,
+  TaskController,
+  type TaskLaunchSettings,
+} from './tasks';
 import { StatusBarController } from './statusBar';
+import {
+  HOVER_PREVIEW_SCHEME,
+  SETTING_STATUS_BAR_SHOW_TYPE,
+  SHOW_TYPE_COMMAND_ID,
+  TypeUiController,
+  requestHoverMarkdown,
+} from './typeAtCursor';
 import {
   ActiveProjectFollower,
   SETTING_FOLLOW_ACTIVE_PROJECT,
@@ -48,6 +62,11 @@ const COMMAND_CAPABILITIES = CAPABILITIES_COMMAND_ID;
 const COMMAND_SELECT_EXECUTABLE = SELECT_EXECUTABLE_COMMAND_ID;
 const COMMAND_RUN_FILE = RUN_COMMAND_ID;
 const COMMAND_BUILD_FILE = BUILD_COMMAND_ID;
+const COMMAND_RUN_TESTS = RUN_TESTS_COMMAND_ID;
+const COMMAND_SHOW_TYPE = SHOW_TYPE_COMMAND_ID;
+
+/** inlayHint 的开关（阶段 4c）：立即生效，只影响客户端是否发请求。 */
+const SETTING_INLAY_HINTS_ENABLED = 'henosis.inlayHints.enabled';
 
 /**
  * `getConfiguration('henosis')` 之后的相对键。
@@ -100,6 +119,9 @@ let languageClient: HenosisLanguageClient | undefined;
 /** 状态栏控制器（唯一的状态项所有者）；undefined 表示尚未激活。 */
 let statusBar: StatusBarController | undefined;
 
+/** 状态栏里的「推断类型」项 + 4b 的虚拟文档（阶段 4a / 4b）。 */
+let typeUi: TypeUiController | undefined;
+
 /** 当前生效的 CLI provider 注册句柄；LSP 可用时置空，避免两条格式化路径打架。 */
 let cliFormattingRegistration: vscode.Disposable | undefined;
 
@@ -146,7 +168,27 @@ export function activate(context: vscode.ExtensionContext): void {
     client,
   );
 
-  // 「运行 / 构建」：只把 henosis CLI 原样跑起来（终端复用、产物落 target/）。
+  // 阶段 4a / 4b：状态栏显示光标处的推断类型；命令把完整 hover Markdown 开成只读虚拟文档。
+  // 两者的数据源都是 textDocument/hover（LSP 可用时由服务端提供），扩展不复制任何类型规则。
+  const typeController = new TypeUiController({
+    requestHover: (document, position) => requestHoverMarkdown(document, position),
+    isEnabled: () => readShowTypeSetting(),
+  });
+  typeUi = typeController;
+  context.subscriptions.push(
+    // 虚拟文档 scheme 必须注册，否则 openTextDocument 打不开 4b 的预览。
+    vscode.workspace.registerTextDocumentContentProvider(
+      HOVER_PREVIEW_SCHEME,
+      typeController.previewProvider,
+    ),
+    typeController,
+    vscode.commands.registerCommand(COMMAND_SHOW_TYPE, () => typeController.showTypeAtCursor()),
+  );
+
+  // 「运行 / 构建 / 测试」：只把 henosis CLI 原样跑起来。
+  // 测试的输出必须进独立通道，所以单独建一个（不混进 LSP 日志）。
+  const testsChannel = vscode.window.createOutputChannel(TESTS_CHANNEL_NAME);
+  context.subscriptions.push(testsChannel);
   const tasks = new TaskController({
     // 复用 readSettings：可执行文件来自 resolveToolchain（env > toml > setting > path），
     // 与语言服务器同一套定位，绝不直接拿设置值去 spawn。
@@ -156,11 +198,13 @@ export function activate(context: vscode.ExtensionContext): void {
     },
     reportToolchain: (document) => reportToolchainConfig(readSettings(document).toolchain),
     output,
+    testOutput: testsChannel,
   });
   context.subscriptions.push(
     tasks,
     vscode.commands.registerCommand(COMMAND_RUN_FILE, () => tasks.runActiveFile()),
     vscode.commands.registerCommand(COMMAND_BUILD_FILE, () => tasks.buildActiveFile()),
+    vscode.commands.registerCommand(COMMAND_RUN_TESTS, () => tasks.runTests()),
   );
 
   // 切换项目时自动重解析工具链（henosis.lsp.followActiveProject，默认开启）。
@@ -223,6 +267,8 @@ export function deactivate(): void {
   setCliFormattingOwner(false);
   statusBar?.dispose();
   statusBar = undefined;
+  typeUi?.dispose();
+  typeUi = undefined;
   languageClient = undefined;
 }
 
@@ -293,6 +339,14 @@ async function restartForProject(document: vscode.TextDocument): Promise<void> {
 /** `henosis.lsp.followActiveProject`：默认 true，关掉即回到 0.3.0 的行为。 */
 function readFollowSetting(): boolean {
   return vscode.workspace.getConfiguration('henosis').get<boolean>('lsp.followActiveProject') !== false;
+}
+
+/**
+ * `henosis.statusBar.showType`：默认 true。
+ * 关掉时状态栏项隐藏，并且**不再发 hover 请求**（见 TypeUiController 的 schedule）。
+ */
+function readShowTypeSetting(): boolean {
+  return vscode.workspace.getConfiguration('henosis').get<boolean>('statusBar.showType') !== false;
 }
 
 function isLspAvailable(): boolean {
@@ -837,6 +891,21 @@ function handleConfigurationChange(event: vscode.ConfigurationChangeEvent): void
     // 跟随开关是**立即生效**的（只是决定要不要重启），不需要重载窗口。
     outputChannel?.appendLine(
       '[client] henosis.lsp.followActiveProject = ' + readFollowSetting() + '（立即生效，无需重载）',
+    );
+  }
+  if (event.affectsConfiguration(SETTING_STATUS_BAR_SHOW_TYPE)) {
+    // 关掉后立刻隐藏状态项，并且不再发 hover 请求；打开则重新算一次。
+    typeUi?.onConfigurationChanged();
+    outputChannel?.appendLine(
+      '[client] ' + SETTING_STATUS_BAR_SHOW_TYPE + ' = ' + readShowTypeSetting() + '（立即生效，无需重载）',
+    );
+  }
+  if (event.affectsConfiguration(SETTING_INLAY_HINTS_ENABLED)) {
+    // 中间件每次请求都重读设置：这里只记一笔，让排查时能对上时间点。
+    outputChannel?.appendLine(
+      '[client] ' +
+        SETTING_INLAY_HINTS_ENABLED +
+        ' 已变更（立即生效：关闭时客户端不再发 textDocument/inlayHint）',
     );
   }
   if (
