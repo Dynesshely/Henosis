@@ -1557,6 +1557,35 @@ fn run_program(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // 解释之前先跑一遍**完整**的静态检查：`run` 不是「绕过 check」的入口。
+    //
+    // 早前 `run` 只走 `eval::run`，那条路的入口只有分区循环 / 元组解构两条规则，
+    // 于是「`henosis check` 报错的程序 `run` 照样跑出结果、`build` 却拒绝」——
+    // 同一个程序两条命令两种结论。ADR 0039 的「非 void 必须标注返回类型」是最新一例：
+    // `fn add3(a, b) => a + b` 在 run 下打出 3，build 因返回类型推不出来而拒绝。
+    //
+    // 跑**全部** check、而不是只补缺的那一条：只补一条等于把「run 不看静态错误」留到
+    // 下一次规则落地。规则的唯一事实源是 `check::check`（`henosis check` / `lint` / LSP
+    // 都指向它），以后新增规则不必再记得同步 `run`。
+    //
+    // 放在 `main` 而不是 `eval`：解释器不该关心命令行层的策略；`eval::run` 另有测试与
+    // 其它直接调用它的地方，把静态检查塞进去会改掉那些调用方的语义。
+    //
+    // 输入与 `build` 同一个口径：多文件按依赖图拼成一份再检查（跨模块调用因此能解析
+    // 到同一张符号表），单文件直接检查入口源码。
+    let static_gate = if units.len() > 1 {
+        let joined = units
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        reject_static_errors(&joined)
+    } else {
+        reject_static_errors(&src)
+    };
+    if let Some(code) = static_gate {
+        return code;
+    }
     // 多文件走 run_modules（依赖在前、入口最后，末尾调 main）；单文件仍走 run——
     // 两条路的入口约定一致（0e034c4 修的 B1），单文件多做的那几项检查（拒绝静默跳过的语句）不应丢。
     //
@@ -1599,6 +1628,48 @@ fn run_program(args: &[String]) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// 在一份源码上跑**完整**的 `check::check`：有静态错误就打到 stderr 并返回退出码 1。
+///
+/// `run` 靠它拿到与 `check` / `build` 同一套编译期规则（判据只有 `check` 模块一份，
+/// 这里不挑规则、不另写一份）。为什么是「全部」见 `run_program` 调用处的注释。
+///
+/// 语法没过（`diags` 非空）或有整条语句解析不出来时**直接放行**：那种情况 `eval` 会给出
+/// 「语法错误 / 这里还不支持的语法」的明确诊断，而拿残缺 AST 喂出来的语义错误只会把它盖掉。
+fn reject_static_errors(src: &str) -> Option<ExitCode> {
+    let parsed = henosis::parser::parse(src);
+    if !parsed.diags.is_empty() || henosis::parser::first_opaque(src, &parsed).is_some() {
+        return None;
+    }
+    let table = henosis::symbols::collect(&parsed.root);
+    let errors = henosis::check::check(&parsed.root, &table);
+    if errors.is_empty() {
+        return None;
+    }
+    for error in &errors {
+        print_check_error(src, &parsed, error);
+    }
+    Some(ExitCode::from(1))
+}
+
+/// 一条静态错误的一行输出：`行号: 文案`。
+///
+/// `henosis check` 与 `henosis run` 共用这一份：同一条错误不该因为换了条命令就换格式。
+/// 文案本身来自 `check` 模块——与 `build` 经 `lower` 报的是同一句话。
+fn print_check_error(
+    src: &str,
+    parsed: &henosis::parser::ParseResult,
+    error: &henosis::check::CheckError,
+) {
+    let byte = parsed
+        .tokens
+        .get(error.start)
+        .map(|token| token.start)
+        .unwrap_or(0)
+        .min(src.len());
+    let line = src[..byte].matches('\n').count() + 1;
+    eprintln!("{line}: {}", error.message);
 }
 
 fn run_stats(args: &[String]) -> ExitCode {
@@ -1666,10 +1737,9 @@ fn run_check(args: &[String]) -> ExitCode {
     let result = henosis::parser::parse(&src);
     let table = henosis::symbols::collect(&result.root);
     let errors = henosis::check::check(&result.root, &table);
+    // 与 `run` 共用同一份输出格式（见 `print_check_error`）。
     for error in &errors {
-        let byte = result.tokens.get(error.start).map(|t| t.start).unwrap_or(0);
-        let line = src[..byte].matches('\n').count() + 1;
-        eprintln!("{line}: {}", error.message);
+        print_check_error(&src, &result, error);
     }
     if errors.is_empty() {
         ExitCode::SUCCESS
