@@ -75,5 +75,6 @@
 42-text-concat.henosis 15 9
 43-text-concat-mixed.henosis 10 8
 44-text-concat-assign.henosis 9 4
+45-list-segments.henosis 9 8
 main.henosis 0 4
 math.henosis 4 0

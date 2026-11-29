@@ -2941,7 +2941,7 @@ const OTHER_KEYWORDS: &[&str] = &[
     "let", "var", "const", "import", "namespace", "using", "type", "break",
     "continue", "with", "expect", "override", "on", "fail", "for", "while",
     "if", "switch", "then", "when", "quote", "not", "and", "or", "xor", "mod",
-    "is", "true", "false", "null", "by", "ref", "filled",
+    "is", "true", "false", "null", "by", "ref", "filled", "started", "ended",
 ];
 
 pub fn describe_json() -> String {

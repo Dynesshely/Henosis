@@ -2298,33 +2298,125 @@ impl<'a> Ctx<'a> {
         ))
     }
 
-    /// [ ... n ] ▮：唯一合法的后续是 filled with <expr>（0028）。
+    /// `[ ... n ]` 之后（以及每写完一个段修饰符之后）提示**其余**段修饰符（0028 / 0038）。
+    ///
+    /// 只有「光标正好停在某个修饰符段的末尾、且整条尾巴都能解析成已知修饰符」才提示；
+    /// 普通列表 / 换行后的下一行 / 修饰符中间（例如 `filled with ` 还没写值）都返回
+    /// `None`，避免在错误位置倒出一堆候选。
     fn list_fill_context(&self) -> Option<Vec<Item>> {
         let prev = self.prev?;
-        if !self.is_punct(prev, "]") {
+        // 整条修饰符尾巴必须在同一行（与 parser 的「不跨行」口径一致）。
+        if self.is_newline(prev) {
             return None;
         }
-        let open = self.matching_open(prev, "[", "]")?;
-        if !self.is_punct(open + 1, "...") {
-            return None;
-        }
-        // 已经写了 filled with 就不再补。
-        for index in (open + 1)..=prev {
-            if self.is_word(index, "filled") {
+        let line_start = (0..=prev)
+            .rev()
+            .find(|&i| self.is_newline(i))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        // 同一行里最后一个 `[ ...` 才是定长列表的开头（started/ended 的列表不是）。
+        let open = (line_start..=prev)
+            .rev()
+            .find(|&i| self.is_punct(i, "[") && self.is_punct(i + 1, "..."))?;
+        let close = self.match_close(open, prev)?;
+        let mut used: Vec<&'static str> = Vec::new();
+        let mut index = close + 1;
+        while index <= prev {
+            let tag = if self.is_word(index, "filled") {
+                "filled"
+            } else if self.is_word(index, "started") {
+                "started"
+            } else if self.is_word(index, "ended") {
+                "ended"
+            } else {
+                return None;
+            };
+            if !self.is_word(index + 1, "with") {
                 return None;
             }
+            used.push(tag);
+            index += 2;
+            if tag == "filled" {
+                // filled 的值是任意表达式：吃到下一个修饰词或尾巴末尾。
+                if index > prev {
+                    return None; // 值还没写
+                }
+                while index <= prev
+                    && !self.is_word(index, "filled")
+                    && !self.is_word(index, "started")
+                    && !self.is_word(index, "ended")
+                {
+                    index += 1;
+                }
+            } else {
+                // started / ended 的列表字面量（0038 第一期只接受 `[...]`）。
+                if !self.is_punct(index, "[") {
+                    return None;
+                }
+                let end = self.match_close(index, prev)?;
+                index = end + 1;
+            }
         }
-        let quality = prefix_quality("filled with", &self.prefix, false)?;
-        Some(finish(
-            vec![keyword_item(
+        if index != prev + 1 {
+            return None;
+        }
+        let candidates: [(&str, &str, &str, &str); 3] = [
+            (
+                "filled",
                 "filled with expression",
-                "[ ... n ] filled with <expression>（0028：带初值的定长列表）",
+                "[ ... n ] filled with <expression>（0028：中间段初值）",
                 "filled with ${1:expression}",
-                quality,
-                0,
-            )],
-            L_CTX,
-        ))
+            ),
+            (
+                "started",
+                "started with list",
+                "[ ... n ] started with [..]（0038：从索引 0 放起）",
+                "started with [${1:expression}]",
+            ),
+            (
+                "ended",
+                "ended with list",
+                "[ ... n ] ended with [..]（0038：从末位向前放）",
+                "ended with [${1:expression}]",
+            ),
+        ];
+        let mut raw = Vec::new();
+        for (order, (tag, label, detail, insert)) in candidates.iter().enumerate() {
+            if used.contains(tag) {
+                continue;
+            }
+            let phrase = format!("{tag} with");
+            let Some(quality) = prefix_quality(&phrase, &self.prefix, false) else {
+                continue;
+            };
+            raw.push(keyword_item(label, detail, insert, quality, order));
+        }
+        if raw.is_empty() {
+            return None;
+        }
+        Some(finish(raw, L_CTX))
+    }
+
+    /// 从 `open` 处的左括号找到与它配对的右括号（只在 `limit` 之内找）。
+    fn match_close(&self, open: usize, limit: usize) -> Option<usize> {
+        let mut depth = 0i32;
+        for index in open..=limit {
+            if self.is_punct(index, "[") {
+                depth += 1;
+            } else if self.is_punct(index, "]") {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+        }
+        None
+    }
+
+    fn is_newline(&self, index: usize) -> bool {
+        self.tokens
+            .get(index)
+            .is_some_and(|token| token.kind == TokenKind::Newline)
     }
 
     // ---- S3 / S6：实参起点 ----
@@ -3401,10 +3493,42 @@ mod tests {
             let needle = format!("\"{}\"", snippet.keyword);
             assert!(described.contains(&needle), "describe 缺 {}", snippet.keyword);
         }
-        for keyword in ["filled", "when", "by", "ref"] {
+        for keyword in ["filled", "started", "ended", "when", "by", "ref"] {
             let needle = format!("\"{}\"", keyword);
             assert!(described.contains(&needle), "describe 缺 {keyword}");
         }
+    }
+
+    /// [ ... n ] ▮：三个段修饰符一起提示（0038）。
+    #[test]
+    fn ctx_three_segment_modifiers_after_fixed_length_list() {
+        let src = "fn f(n: Integer) {\n    let arr = [ ... n ] \n}\n";
+        let items = after(src, "[ ... n ] ");
+        assert!(has(&items, "filled with expression"), "{:?}", labels(&items));
+        assert!(has(&items, "started with list"), "{:?}", labels(&items));
+        assert!(has(&items, "ended with list"), "{:?}", labels(&items));
+        let started = find(&items, "started with list");
+        assert_eq!(started.insert_text, "started with [${1:expression}]");
+    }
+
+    /// 写完 filled 之后只补剩下的两个，不重复 filled。
+    #[test]
+    fn ctx_offers_remaining_modifiers_after_filled() {
+        let src = "fn f(n: Integer) {\n    let arr = [ ... n ] filled with 0 \n}\n";
+        let items = after(src, "filled with 0 ");
+        assert!(!has(&items, "filled with expression"), "{:?}", labels(&items));
+        assert!(has(&items, "started with list"), "{:?}", labels(&items));
+        assert!(has(&items, "ended with list"), "{:?}", labels(&items));
+    }
+
+    /// 写完 started 之后也不重复补 started。
+    #[test]
+    fn ctx_does_not_repeat_written_started() {
+        let src = "fn f(n: Integer) {\n    let arr = [ ... n ] started with [1] \n}\n";
+        let items = after(src, "started with [1] ");
+        assert!(!has(&items, "started with list"), "{:?}", labels(&items));
+        assert!(has(&items, "filled with expression"), "{:?}", labels(&items));
+        assert!(has(&items, "ended with list"), "{:?}", labels(&items));
     }
 
     fn find(items: &[Item], label: &str) -> Item {
