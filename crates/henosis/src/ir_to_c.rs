@@ -4906,7 +4906,19 @@ impl Generator {
                     // `:?` 是 Rust 的 Debug：给的是能按 C 读回的最短写法（`1.5`、`2.0`）。
                     ScalarMatch::Number(value) => Ok(format!("{binder} == {value:?}")),
                     // union 变体：C 里就是枚举常量名（`enum { Attack = 0, … }`）。
-                    ScalarMatch::Variant(name) => Ok(format!("{binder} == {name}")),
+                    //
+                    // **模式位置也要登记**：值位置（`Value::VariantValue`）只登记
+                    // 「作为值出现过」的变体，只写在模式里的变体从没进过 `variants`，
+                    // 于是 `enum { Attack = 0 }` 少一个成员，clang 报
+                    // `use of undeclared identifier 'Defend'`（缺陷 3）。
+                    // 编号口径与 LLVM 侧同一个「按首次出现顺序」——两边都只在
+                    // 生成到这一处时登记，所以同一个模块里的编号一致。
+                    ScalarMatch::Variant(name) => {
+                        if !self.variants.iter().any(|existing| existing == name) {
+                            self.variants.push(name.to_string());
+                        }
+                        Ok(format!("{binder} == {name}"))
+                    }
                 }
             }
             crate::ir::Pattern::Wildcard => Ok("1".to_string()),
@@ -7551,6 +7563,156 @@ mod json_kind_tests {
             "hi_map",
         ] {
             assert!(!is_json_ctype(other), "{other} 不是 Json 句柄");
+        }
+    }
+}
+
+/// 模式常量的**写法分类**与「命中什么」：唯一判决点的回归测试。
+///
+/// 反例比正例更重要（`docs/loop-checklist.md`）：判错的后果不是「报错」，而是
+/// **静默走错分支**——`true` 曾被编成 union 变体 0（于是 `let b = true` 命中
+/// `false` 分支）、`1.5` 曾被当成变体名。
+#[cfg(test)]
+mod pattern_constant_tests {
+    use super::*;
+
+    #[test]
+    fn boolean_literals_are_not_variant_names() {
+        assert!(matches!(
+            classify_pattern_text("true"),
+            PatternText::Boolean(true)
+        ));
+        assert!(matches!(
+            classify_pattern_text("false"),
+            PatternText::Boolean(false)
+        ));
+    }
+
+    #[test]
+    fn numeric_literals_are_parsed() {
+        assert!(matches!(
+            classify_pattern_text("1"),
+            PatternText::Integer(1)
+        ));
+        // 下划线分隔符：C 里不是合法记号，解析时去掉（否则会被当成变体名）。
+        assert!(matches!(
+            classify_pattern_text("1_000"),
+            PatternText::Integer(1000)
+        ));
+        assert!(matches!(
+            classify_pattern_text("-2"),
+            PatternText::Integer(-2)
+        ));
+        assert!(matches!(
+            classify_pattern_text("1.5"),
+            PatternText::Number(value) if value == 1.5
+        ));
+        assert!(matches!(
+            classify_pattern_text("1e3"),
+            PatternText::Number(value) if value == 1000.0
+        ));
+    }
+
+    /// 反例：`f64::from_str` 能解析 `inf` / `NaN`，但它们在模式位置只可能是名字。
+    #[test]
+    fn words_that_parse_as_floats_stay_names() {
+        for name in ["inf", "-inf", "NaN", "Attack", "JsonNull", "get"] {
+            assert!(
+                matches!(classify_pattern_text(name), PatternText::Name(_)),
+                "{name} 应当按变体名处理"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_literals_stay_text() {
+        assert!(matches!(
+            classify_pattern_text("\"1\""),
+            PatternText::Text(_)
+        ));
+        assert!(matches!(
+            classify_pattern_text("\"\""),
+            PatternText::Text(_)
+        ));
+    }
+
+    #[test]
+    fn boolean_subject_matches_only_boolean_constants() {
+        use ScalarSubject::Boolean;
+        assert!(matches!(
+            scalar_match(Boolean, "true").unwrap(),
+            ScalarMatch::Integer(1)
+        ));
+        assert!(matches!(
+            scalar_match(Boolean, "false").unwrap(),
+            ScalarMatch::Integer(0)
+        ));
+        // 严格相等：布尔值不与 1 / 0 这些**整数常量**相等。
+        assert!(matches!(
+            scalar_match(Boolean, "1").unwrap(),
+            ScalarMatch::Never
+        ));
+    }
+
+    /// 缺陷 2 的判决：整数模式匹配不上 Number 主语（`2.0` 也不等于 `2`）。
+    #[test]
+    fn number_subject_never_matches_an_integer_pattern() {
+        use ScalarSubject::Number;
+        assert!(matches!(
+            scalar_match(Number, "2").unwrap(),
+            ScalarMatch::Never
+        ));
+        assert!(matches!(
+            scalar_match(Number, "2.0").unwrap(),
+            ScalarMatch::Number(value) if value == 2.0
+        ));
+        assert!(matches!(
+            scalar_match(Number, "true").unwrap(),
+            ScalarMatch::Never
+        ));
+    }
+
+    #[test]
+    fn integer_subject_never_matches_a_float_pattern() {
+        use ScalarSubject::Integer;
+        assert!(matches!(
+            scalar_match(Integer, "1.5").unwrap(),
+            ScalarMatch::Never
+        ));
+        assert!(matches!(
+            scalar_match(Integer, "true").unwrap(),
+            ScalarMatch::Never
+        ));
+        assert!(matches!(
+            scalar_match(Integer, "1").unwrap(),
+            ScalarMatch::Integer(1)
+        ));
+    }
+
+    /// union 变体名只对 Integer 主语有意义；对 Boolean / Number **明确报错**——
+    /// 静默「恒不命中」会让拼错的变体名看起来像「就是没命中」。
+    #[test]
+    fn variant_names_are_union_only() {
+        assert!(matches!(
+            scalar_match(ScalarSubject::Integer, "Attack").unwrap(),
+            ScalarMatch::Variant("Attack")
+        ));
+        assert!(scalar_match(ScalarSubject::Boolean, "Attack").is_err());
+        assert!(scalar_match(ScalarSubject::Number, "Attack").is_err());
+    }
+
+    /// 带引号的文本模式对任何标量主语都不命中（严格相等）。
+    #[test]
+    fn text_pattern_never_matches_a_scalar_subject() {
+        for subject in [
+            ScalarSubject::Boolean,
+            ScalarSubject::Integer,
+            ScalarSubject::Number,
+        ] {
+            assert!(
+                matches!(scalar_match(subject, "\"1\"").unwrap(), ScalarMatch::Never),
+                "{subject:?} 上的文本模式应当恒不命中"
+            );
         }
     }
 }

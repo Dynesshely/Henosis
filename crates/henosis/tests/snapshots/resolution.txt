@@ -77,5 +77,6 @@
 44-text-concat-assign.henosis 9 4
 45-list-segments.henosis 9 8
 46-print-inline-aggregates.henosis 4 11
+47-switch-patterns.henosis 20 11
 main.henosis 0 4
 math.henosis 4 0

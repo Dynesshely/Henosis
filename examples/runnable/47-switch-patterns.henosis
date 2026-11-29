@@ -40,3 +40,22 @@ fn describe-number(x: Number) -> Text {
 print(describe-number(0.5))
 print(describe-number(1.5))
 print(describe-number(9.0))
+// union 变体只出现在**模式**位置：值位置里只有 Attack（它因此被登记进
+// 生成的 enum），Defend 只在模式里——以前 C 的 enum 缺这个成员，
+// clang 报 use of undeclared identifier 'Defend'。
+type Action = Attack | Defend
+
+let move = Defend
+print(switch move {
+    Attack => "attack"
+    Defend => "defend"
+})
+
+fn action-name(action: Action) -> Text {
+    switch action {
+        Attack => "a"
+        Defend => "d"
+    }
+}
+print(action-name(Attack))
+print(action-name(Defend))
