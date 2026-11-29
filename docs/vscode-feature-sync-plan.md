@@ -164,7 +164,22 @@ lint::lint(&text)                       // 风格（warning / info）
 **实现前必须先跑一次对比**：`check` 与 `lint` 是否有重叠规则（比如「未使用变量」两边都报）。
 如果有，去重规则要能识别——这是本阶段唯一的未知项，我会先用一个对比脚本扫 73 个 examples 拿到真实重叠情况。
 
-### 阶段 2：类型推断暴露 + hover 显示
+### 阶段 2：类型推断暴露 + hover 显示  ✅ **已完成**（`81ebb13`）
+
+> **`type_at` 的实际签名比方案细化**：`type_at(src, parsed, byte) -> Option<InferredType { text, start, end }>`
+> ——因为 `Node` 只有 **token 下标**（不是字节），byte→节点必须借 token 表 + 源码。
+>
+> **定位策略四步，顺序不能换**：
+> 1. token 下标 → 字节区间，取**最内层**包含该字节的节点链；
+> 2. 沿链记住所在 `Fn` 起点，用 `CallTyper.scopes[owner]`（**不是**全局 `env`）；
+> 3. **只允许一处往外爬**：最内层是调用点被调名时，外层 `Call` 的返回类型才是答案；其余不爬（否则 `u` 会显示成 `u.name` 的类型）；
+> 4. 只有整棵树 `is_concrete()` 才返回。
+>
+> **六类位置的实际输出**（真 stdio 抓的）：`u.name`→`Text`、`greet(ada)`→`Text`、`ada`→`User`、`fn takes(x)` 的 `x`→`Integer`、`a + 1`→`Integer`、`[1,2,3]`→`List<Integer>`、`{ "k": 1 }`→`Map<Text, Integer>`。
+>
+> **负向实测**：把 `env_for(owner)` 改成 `env_for(None)` → 2 条转红（`x` 拿到 `Text` 而非 `Integer`）。
+>
+> **额外实现**：无注解形参从调用点回填（`infer_param_types_from_calls`），只在 `type_at` 里调用，`CallTyper::new()` 口径不变 → 后端零影响。
 
 #### 2a. 暴露推断入口
 
