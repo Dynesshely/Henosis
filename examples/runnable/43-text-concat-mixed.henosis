@@ -1,0 +1,24 @@
+// intent: 混排拼接——`Text + 标量` 按 Display 拼，与解释器 / 插值同一套口径
+// shows: Text + Integer / Number / Boolean、两侧顺序、函数返回值、可选值
+fn label(name: Text, count: Integer) -> Text => name + "=" + count
+
+fn main() {
+    let n = 5
+    print("n=" + n)
+
+    // 两侧顺序无关：标量在左也是拼接
+    print(5 + " items")
+
+    print("pi=" + 3.5)
+    print("ok=" + (n < 10))
+    print(label("count", n))
+
+    // 拼接结果仍是 Text：可以带标注绑定
+    let s: Text = "x" + n
+    print(s)
+
+    // 可选值：缺失按 null，命中按载荷（与插值同一套文本）
+    let m: Map<Text, Integer> = { "a": 1 }
+    print("a=" + m.get("a"))
+    print("b=" + m.get("b"))
+}

@@ -2067,9 +2067,17 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
                         .map(|c| infer_vty(c, env))
                         .unwrap_or(Vty::Unknown);
                     match (left, right) {
+                        // 文本 + 标量 / 标量 + 文本：与解释器 / 两个后端同一口径，
+                        // 结果仍是 Text（"n=" + n 是 Display 拼接）。
+                        //
+                        // **必须排在 Num 那条前面**："x=" + 2.5 的右值是 Num，
+                        // 排在后面会被推成 Number——而结果是文本。
+                        // 容器与记录**不给**这条：运行时没有对应的追加器，三个执行体
+                        // 都做不到（字符串插值同样是这个边界）。
+                        (Vty::Text, Vty::Text | Vty::Int | Vty::Num | Vty::Bool)
+                        | (Vty::Int | Vty::Num | Vty::Bool, Vty::Text) => Vty::Text,
                         (Vty::Num, _) | (_, Vty::Num) => Vty::Num,
                         (Vty::Int, Vty::Int) => Vty::Int,
-                        (Vty::Text, Vty::Text) => Vty::Text,
                         _ => Vty::Unknown,
                     }
                 }

@@ -89,6 +89,10 @@ const COVERED: &[&str] = &[
     // 这条用例补的是「40 个用例里没有一个用文本拼接」的盲区——`fn greet(name: Text)
     // -> Text => "hi " + name` 曾经在 LLVM 路径上报 `i8* -> i64`。
     "42-text-concat.henosis",
+    // 混排拼接（Text + Integer / Number / Boolean、可选值）：两侧走与**插值**同一套
+    // hi_fmt_* 追加分派。解释器从第一天起就按 Display 拼，两个后端以前拒绝，
+    // 于是同一行程序 run 印 n=5、build 编不过。
+    "43-text-concat-mixed.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。
@@ -1099,27 +1103,64 @@ main() {
     );
 }
 
-/// 文本与非文本相加必须**明确报错**，而且报错要**指对地方**。
+/// 混排拼接（`Text + Integer / Number / Boolean`）走与插值**同一套**追加分派，
+/// 运行输出与解释器（语义基准）逐字节一致。
 ///
-/// 解释器（语义基准）对 `"n=" + 5` 是接受的（`eval::add` 会把非文本侧按
-/// Display 拼进去），两个后端则都不做隐式转换：`ir_to_c` 报
-/// 「不支持文本与非文本相加」，LLVM 以前报 `i8* -> i64`——那句话把
-/// 「语言层没有定义这个组合」说成了「类型转换失败」，查错的人会被带去相反的方向。
+/// 缺陷背景：解释器的 `add` 从第一天起就是「任一边是 Str 就按 Display 拼」，
+/// 两个后端却各自拒绝——同一行程序 `run` 印 `n=5`、`build` 编不过。
 #[test]
-fn mixed_text_and_number_addition_is_rejected_with_the_right_message() {
-    let source = "fn f(a: Text) -> Text => a + 1\n\nprint(f(\"x\"))\n";
+fn mixed_text_and_number_addition_uses_the_format_pool_and_runs() {
+    let source = r#"fn label(n: Integer, price: Number, ok: Boolean) -> Text {
+    "n=" + n + ", p=" + price + ", ok=" + ok
+}
+
+fn main() {
+    print(label(3, 2.5, true))
+    var s = "a"
+    s += "b"
+    print(s)
+}
+"#;
+    let expected = "n=3, p=2.5, ok=true\nab\n";
+    let mir = henosis::lower::lower_source(source).expect("下降应当成功");
+    let ir = henosis::ir_to_llvm::compile(&mir).expect("混排拼接必须能在 LLVM 路径上生成");
+    for append in ["@hi_fmt_int", "@hi_fmt_float", "@hi_fmt_bool"] {
+        assert!(
+            ir.contains(append),
+            "混排拼接应当落成 {append} 追加，实际的 IR：\n{ir}"
+        );
+    }
+    // 绝不能退化：指针当整数加会报「不支持的类型转换」。
+    assert!(
+        !ir.contains("不支持的类型转换"),
+        "混排拼接退化成了类型转换：\n{ir}"
+    );
+    let reference = henosis::eval::run(source).expect("解释器应当能跑");
+    assert_eq!(reference, expected, "解释器输出与期望不符");
+    if clang().is_none() {
+        return;
+    }
+    let directory = scratch_dir("henosis-ir-to-llvm-mixed-concat");
+    std::fs::create_dir_all(&directory).expect("建不了临时目录");
+    let produced =
+        run_ir_source(source, "mixed-concat", &directory).expect("混排拼接必须能链接并运行");
+    assert_eq!(produced, expected, "LLVM 路径的混排拼接输出与解释器不一致");
+}
+
+/// 没有追加器的类型（容器）必须**明确报错**，不能退回按整数追加。
+///
+/// 这是「放开混排」的边界，与字符串插值完全相同。
+#[test]
+fn text_concat_with_container_is_rejected_loudly() {
+    let source = "let xs = [1, 2]\nprint(\"x=\" + xs)\n";
     let mir = henosis::lower::lower_source(source).expect("下降应当成功");
     let error = match henosis::ir_to_llvm::compile(&mir) {
-        Ok(ir) => panic!("文本 + 整数应当报错，却生成了 IR：\n{ir}"),
+        Ok(ir) => panic!("文本 + 列表应当报错，却生成了 IR：\n{ir}"),
         Err(error) => error,
     };
     assert!(
-        error.contains("文本与非文本相加"),
-        "报错没有指对地方（应当说清是「文本 + 非文本」没有定义）：{error}"
-    );
-    assert!(
-        !error.contains("不支持的类型转换"),
-        "报错退化成了类型转换：{error}"
+        error.contains("文本拼接 / 插值不支持"),
+        "报错没有指对地方：{error}"
     );
 }
 

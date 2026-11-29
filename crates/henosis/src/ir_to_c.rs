@@ -208,6 +208,16 @@ pub(crate) fn is_json_ctype(ctype: &str) -> bool {
     bare == "hi_json*"
 }
 
+/// 文本拼接的一个操作数：MIR 值，或**已经求值的 C 表达式**。
+///
+/// 复合赋值（`s += v`）的左值是目标位置（槽名 / `items[i]`），不是 MIR `Value`；
+/// 但「怎么把一段文本追加进 fmt 池」只能有一份实现，操作数形态不该分裂出第二份
+/// ——见 `Generator::emit_text_concat`。
+enum ConcatOperand<'a> {
+    Value(&'a Value),
+    Code { code: String, ty: String },
+}
+
 #[derive(Default)]
 struct Generator {
     lines: Vec<String>,
@@ -2016,7 +2026,12 @@ impl Generator {
                     && self.value_is_text(left)?
                     && self.value_is_text(right)?;
                 // 文本 `+` 是字符串拼接（C 里对两个 `const char*` 做加法是编译错误）。
-                // 两个操作数都必须是文本；混排（文本 + 整数）没有定义，直接报错而不是猜。
+                // 判据与 `ir_to_llvm::emit_binary_codes` 同一条：**任一边是文本**就按拼接走。
+                //
+                // 混排（`"n=" + n`）按**解释器的口径**拼：解释器的 `add` 一直是
+                // 「任一边是 Str 就按 Display 拼」，而这里以前要求两侧都是 Text、否则报错，
+                // 于是同一行程序 `run` 印 `n=5`、`build` 编不过——两个后端与语义基准分家。
+                // 现在两侧都走与插值同一套追加分派（`fmt_append_parts`）：能插值的类型就能拼。
                 let text_concat = if *op == BinOp::Add {
                     self.value_is_text(left)? || self.value_is_text(right)?
                 } else {
@@ -2025,6 +2040,12 @@ impl Generator {
                 // `??` 分支还要看左值的 IR 结构，所以在 shadow 之前留一份引用。
                 let left_ir: &Value = left;
                 let right_ir: &Value = right;
+                if text_concat {
+                    return self.emit_text_concat(
+                        ConcatOperand::Value(left_ir),
+                        ConcatOperand::Value(right_ir),
+                    );
+                }
                 // `m.get(k) ?? d` 是独立形态（下面有专门分支），不能走「非可选就取左」。
                 let map_get = match left_ir {
                     Value::Call {
@@ -2044,22 +2065,6 @@ impl Generator {
                 if text_compare {
                     let compare = if *op == BinOp::Eq { "== 0" } else { "!= 0" };
                     return Ok(format!("(strcmp({left}, {right}) {compare})"));
-                }
-                // 字符串拼接：两个操作数都追加到同一块 fmt 池（与插值的生成形态同源，
-                // 所以不需要新的运行时函数）。旧直路径对此明确报错，不会生成指针加法。
-                if text_concat {
-                    if !(self.value_is_text(left_ir)? && self.value_is_text(right_ir)?) {
-                        return Err(
-                            "ir_to_c 不支持文本与非文本相加（文本拼接要求两侧都是 Text；\
-                             混排请用插值 \"{x}\"）"
-                                .to_string(),
-                        );
-                    }
-                    self.temp_seq += 1;
-                    let slot = format!("hi_t{}", self.temp_seq);
-                    return Ok(format!(
-                        "({{ char *{slot} = hi_fmt_begin(); hi_fmt_str({slot}, {left}); hi_fmt_str({slot}, {right}); {slot}; }})"
-                    ));
                 }
                 // `m.get(k) ?? d`：旧路径把 get 的查找与 `??` 合成一条语句表达式，
                 // 不包 hi_opt_int。这是 Map.get 的特例（其余 Option 走下面的通用形态）。
@@ -5881,6 +5886,89 @@ impl Generator {
         }
     }
 
+    /// 「值 → 文本」的**唯一**类型分派：把一段已求值的 C 表达式追加进 fmt 池。
+    ///
+    /// 插值、文本 `+`、复合赋值 `s += v` 全部走这一份。以前文本 `+` 只认
+    /// `const char*`（混排直接报错），而插值另有一套 `match ty`——同一件事两处实现，
+    /// 于是 `"n=" + n` 在解释器里印 `n=5`、两个后端却拒绝。
+    ///
+    /// 不认识的类型**报错**，不退回按整数拼：后者会把列表 / 记录按指针低位印出来。
+    fn fmt_append_code(slot: &str, code: &str, ty: &str) -> Result<String, String> {
+        let append = match ty {
+            "const char*" => "hi_fmt_str",
+            "hi_float" => "hi_fmt_float",
+            // Boolean 在 C 侧是 int：走 hi_fmt_bool，与 hi_fmt_int 分开
+            // （否则同一个布尔在拼接里印成 1、在 print 里印成 true）。
+            "int" => "hi_fmt_bool",
+            "hi_int" => "hi_fmt_int",
+            other => {
+                return Err(format!(
+                    "文本拼接 / 插值不支持 {other} 类型的值：只支持 Text、Integer、Number、\
+                     Boolean 与可选值（容器 / 记录请先用 print 或 std 的转换）"
+                ))
+            }
+        };
+        Ok(format!("{append}({slot}, {code});"))
+    }
+
+    /// 一个值的追加产物：`(前置声明, 追加语句)`。
+    ///
+    /// 可选值要先落临时量（`Map.get` 的求值是语句表达式，`.has` / `.value` 直接写
+    /// 会把它求值两次），所以声明不能省。追加函数仍由 `fmt_append_code` 一份分派。
+    fn fmt_append_parts(&mut self, slot: &str, value: &Value) -> Result<(String, String), String> {
+        // 可选值：先求值成聚合（`Map.get` 的值形态是裸载荷，这里临时构造一次）。
+        let (code, ty) = match self.option_print_ctype(value)? {
+            Some(opt_ty) => (self.emit_option_value(value, &opt_ty)?, opt_ty),
+            None => {
+                let code = self.emit_value(value)?;
+                // 追加用的函数按值的**当前** C 类型选（旧路径按当前登记，同口径）。
+                let ty = self.value_print_ctype(value)?;
+                (code, ty)
+            }
+        };
+        if matches!(ty.as_str(), "hi_opt_int" | "hi_opt_str") {
+            let temp = self.fresh_temp();
+            let append = if ty == "hi_opt_int" {
+                "hi_fmt_opt_int"
+            } else {
+                "hi_fmt_opt_str"
+            };
+            return Ok((
+                format!("{ty} {temp} = {code};"),
+                format!("{append}({slot}, {temp}.has, {temp}.value);"),
+            ));
+        }
+        Ok((String::new(), Self::fmt_append_code(slot, &code, &ty)?))
+    }
+
+    /// 文本拼接 `a + b` 的**唯一**实现（与 `ir_to_llvm::emit_text_concat` 同一形状）：
+    /// 取一个 fmt 池槽，两侧按各自的 C 类型追加进去。
+    ///
+    /// 左操作数允许是「已求值的 C 表达式」：复合赋值的左值是目标位置（槽名 /
+    /// `items[i]`），不是 MIR `Value`，但它必须走同一条拼接路径。
+    fn emit_text_concat(
+        &mut self,
+        left: ConcatOperand<'_>,
+        right: ConcatOperand<'_>,
+    ) -> Result<String, String> {
+        let slot = self.fresh_temp();
+        let mut body = format!("char *{slot} = hi_fmt_begin();");
+        for operand in [left, right] {
+            match operand {
+                ConcatOperand::Value(value) => {
+                    let (decl, stmt) = self.fmt_append_parts(&slot, value)?;
+                    body.push_str(&decl);
+                    body.push_str(&stmt);
+                }
+                ConcatOperand::Code { code, ty } => {
+                    body.push_str(&Self::fmt_append_code(&slot, &code, &ty)?);
+                }
+            }
+        }
+        body.push_str(&format!(" {slot};"));
+        Ok(format!("({{ {body} }})"))
+    }
+
     /// 值位置的插值：format 池表达式（旧路径同形）。
     ///
     /// ```c
@@ -5889,8 +5977,7 @@ impl Generator {
     ///
     /// 注意 `hi_fmt_str(...)` 后面**紧接** `hi_t1;`，没有空格——旧路径就是这样拼的。
     ///
-    /// 文本段用 `hi_fmt_str`，值段按值的 C 类型选 `hi_fmt_str` / `hi_fmt_int` /
-    /// `hi_fmt_float` / `hi_fmt_bool`。
+    /// 文本段用 `hi_fmt_str`；值段走 `fmt_append_parts`（与文本 `+` 同一份分派）。
     fn emit_interpolation_value(
         &mut self,
         parts: &[crate::ir::InterpPart],
@@ -5902,39 +5989,9 @@ impl Generator {
                     body.push_str(&format!("hi_fmt_str({{t}}, \"{}\");", Self::escape_c(text)));
                 }
                 crate::ir::InterpPart::Value(value) => {
-                    // 可选值先落一个具名临时量：`Map.get` 的求值是语句表达式，
-                    // `{code}.has` / `{code}.value` 直接写会把它求值两次。
-                    if let Some(opt_ty) = self.option_print_ctype(value)? {
-                        let code = self.emit_option_value(value, &opt_ty)?;
-                        let temp = self.fresh_temp();
-                        body.push_str(&format!("{opt_ty} {temp} = {code};"));
-                        let append = match opt_ty.as_str() {
-                            "hi_opt_int" => "hi_fmt_opt_int",
-                            _ => "hi_fmt_opt_str",
-                        };
-                        body.push_str(&format!(
-                            "{append}({{t}}, {temp}.has, {temp}.value);"
-                        ));
-                        continue;
-                    }
-                    let code = self.emit_value(value)?;
-                    // 追加用的函数按值的**当前** C 类型选（旧路径按当前登记，同口径）。
-                    let ty = self.value_print_ctype(value)?;
-                    // JsonError 的可选位置：缺失要印 `null`，与 `hi_print_opt_int` 同一套文本。
-                    if ty == "hi_opt_int" {
-                        body.push_str(&format!(
-                            "hi_fmt_opt_int({{t}}, {code}.has, {code}.value);"
-                        ));
-                        continue;
-                    }
-                    let append = match ty.as_str() {
-                        "const char*" => "hi_fmt_str",
-                        "hi_float" => "hi_fmt_float",
-                        // Boolean 在 C 侧是 int：走 hi_fmt_bool，与 hi_fmt_int 分开
-                        "int" => "hi_fmt_bool",
-                        _ => "hi_fmt_int",
-                    };
-                    body.push_str(&format!("{append}({{t}}, {code});"));
+                    let (decl, stmt) = self.fmt_append_parts("{t}", value)?;
+                    body.push_str(&decl);
+                    body.push_str(&stmt);
                 }
             }
         }
