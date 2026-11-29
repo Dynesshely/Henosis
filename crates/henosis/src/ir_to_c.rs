@@ -2967,6 +2967,13 @@ impl Generator {
                 ));
             }
         }
+        // 返回 `Option` 的值（`Map.get` / `Integer.tryParse` / `Process.get` /
+        // `JsonError.position`）必须按**可选值**打印：缺失时解释器印 `null`，
+        // 按载荷打印就是「能编过、答案错」——`Map.get` 缺失印 0，`tryParse` /
+        // `Process.get` 则是把 `hi_opt_int` / `hi_opt_str` 塞进 `hi_print_int`（C 编译错误）。
+        if let Some(opt_ty) = self.option_print_ctype(&arg.value)? {
+            return self.emit_print_option(&arg.value, &opt_ty);
+        }
         let arg_code = self.emit_value(&arg.value)?;
         // 容器类：条目流 / 值槽列表的元素 V 是静态的，打印要把它作为回调交给运行时
         // （不能只选一个 `hi_print_*` 函数名）。
@@ -3308,6 +3315,93 @@ impl Generator {
             _ => return Err("ir_to_c 尚未支持打印该表达式".to_string()),
         };
         Ok(format!("{printed}({arg_code}); hi_nl();"))
+    }
+
+    /// 语言层 `Option` 的 C 聚合类型（打印用）：`hi_opt_int` / `hi_opt_str`。
+    ///
+    /// 三个返回值：
+    ///
+    /// - `Ok(Some(ty))` —— 这是可选值，用 `ty` 这套打印器（缺失印 `null`）；
+    /// - `Ok(None)` —— 不是可选值，调用方按原来的载荷分派；
+    /// - `Err(…)` —— **是**可选值，但没有对应的打印器（`Number?` / `Boolean?` /
+    ///   记录 / Json）。必须报错：退回载荷打印就是静默错值（缺失印零值）。
+    ///
+    /// `Map.get` 要单独判：C 侧它的**值形态是裸载荷**（缺失给 V 的零值，见
+    /// `map_method_code`），可选形态只在打印 / `??` 处临时构造一次。
+    /// 其余三处（`Integer.tryParse` / `Process.get` / `JsonError.position`）
+    /// 求值本身就是聚合，直接看 `value_ctype` 即可。
+    fn option_print_ctype(&self, value: &Value) -> Result<Option<String>, String> {
+        if let Value::Call {
+            callee: Callee::Method(method),
+            recv: Some(receiver),
+            ..
+        } = value
+        {
+            if crate::overload::same_fn_name(method, "get")
+                && self.value_ctype(receiver)?.as_str() == "hi_map"
+            {
+                let value_ty = self.require_map_value(receiver, "get")?;
+                return match value_ty.as_str() {
+                    "hi_int" => Ok(Some("hi_opt_int".to_string())),
+                    "const char*" => Ok(Some("hi_opt_str".to_string())),
+                    other => Err(format!(
+                        "ir_to_c 还没有 `Map<Text, {other}>.get` 缺失值的打印器：解释器缺失时印 `null`，\
+                         按载荷打印会静默印成零值。请先用 `??` 给出缺省值"
+                    )),
+                };
+            }
+        }
+        match self.value_ctype_opt(value).as_deref() {
+            Some("hi_opt_int") => Ok(Some("hi_opt_int".to_string())),
+            Some("hi_opt_str") => Ok(Some("hi_opt_str".to_string())),
+            _ => Ok(None),
+        }
+    }
+
+    /// 把「语言层可选值」求值成 C 聚合（`hi_opt_int` / `hi_opt_str`）。
+    ///
+    /// 除 `Map.get` 之外的值求值本身就是聚合，直接 `emit_value`。
+    /// `Map.get` 要额外造一次「命中标志 + 载荷」——与 `??` 的语句表达式同一形状
+    /// （见 `emit_value` 的 Map.get 分支），只是这里把结果包成聚合而不是当场拆开。
+    /// 未命中时载荷是零值槽的内容，`has == 0` 时打印器不会读它。
+    fn emit_option_value(&mut self, value: &Value, opt_ty: &str) -> Result<String, String> {
+        if let Value::Call {
+            callee: Callee::Method(method),
+            recv: Some(receiver),
+            args,
+            ..
+        } = value
+        {
+            if crate::overload::same_fn_name(method, "get")
+                && self.value_ctype(receiver)?.as_str() == "hi_map"
+            {
+                let receiver_code = self.emit_value(receiver)?;
+                let key = match args.first() {
+                    Some(arg) => self.emit_value(&arg.value)?,
+                    None => return Err("Map.get 缺少键".to_string()),
+                };
+                let value_ty = self.require_map_value(receiver, "get")?;
+                let holder = self.fresh_temp();
+                let slot = self.fresh_temp();
+                let found = self.fresh_temp();
+                let unboxed = self.unbox_value(&value_ty, &slot)?;
+                return Ok(format!(
+                    "({{ hi_map {holder} = {receiver_code}; hi_val {slot} = {{ 0, 0, 0.0, 0 }}; hi_int {found} = hi_map_try_get_ptr({holder}.len, {holder}.keys, {holder}.values, {key}, &{slot}); ({opt_ty}){{ {found}, {unboxed} }}; }})"
+                ));
+            }
+        }
+        self.emit_value(value)
+    }
+
+    /// 值位置的 `print(<可选值>)`：缺失印 `null`，命中印载荷。
+    fn emit_print_option(&mut self, value: &Value, opt_ty: &str) -> Result<String, String> {
+        let code = self.emit_option_value(value, opt_ty)?;
+        let printer = match opt_ty {
+            "hi_opt_int" => "hi_print_opt_int",
+            "hi_opt_str" => "hi_print_opt_str",
+            other => return Err(format!("ir_to_c 没有可选值 {other} 的打印器")),
+        };
+        Ok(format!("{printer}({code}); hi_nl();"))
     }
 
     /// 用户函数在产物里的名字：**只做精确查表**。
@@ -5770,6 +5864,21 @@ impl Generator {
                     body.push_str(&format!("hi_fmt_str({{t}}, \"{}\");", Self::escape_c(text)));
                 }
                 crate::ir::InterpPart::Value(value) => {
+                    // 可选值先落一个具名临时量：`Map.get` 的求值是语句表达式，
+                    // `{code}.has` / `{code}.value` 直接写会把它求值两次。
+                    if let Some(opt_ty) = self.option_print_ctype(value)? {
+                        let code = self.emit_option_value(value, &opt_ty)?;
+                        let temp = self.fresh_temp();
+                        body.push_str(&format!("{opt_ty} {temp} = {code};"));
+                        let append = match opt_ty.as_str() {
+                            "hi_opt_int" => "hi_fmt_opt_int",
+                            _ => "hi_fmt_opt_str",
+                        };
+                        body.push_str(&format!(
+                            "{append}({{t}}, {temp}.has, {temp}.value);"
+                        ));
+                        continue;
+                    }
                     let code = self.emit_value(value)?;
                     // 追加用的函数按值的**当前** C 类型选（旧路径按当前登记，同口径）。
                     let ty = self.value_print_ctype(value)?;
@@ -5808,6 +5917,17 @@ impl Generator {
                     statements.push(format!("hi_print_str(\"{}\");", Self::escape_c(text)));
                 }
                 crate::ir::InterpPart::Value(value) => {
+                    // 可选值：缺失印 `null`，命中印载荷——与值位置打印同一套分派。
+                    // 漏这支的表现是 `{m.get(k)}` 印成 0（插值走了载荷路径）。
+                    if let Some(opt_ty) = self.option_print_ctype(value)? {
+                        let code = self.emit_option_value(value, &opt_ty)?;
+                        let printer = match opt_ty.as_str() {
+                            "hi_opt_int" => "hi_print_opt_int",
+                            _ => "hi_print_opt_str",
+                        };
+                        statements.push(format!("{printer}({code});"));
+                        continue;
+                    }
                     let mut code = self.emit_value(value)?;
                     // `hi_json_error` 的打印要取 `.message`（旧路径同形）。
                     if let Value::Load(Place::Slot(slot)) = value {

@@ -1545,3 +1545,106 @@ fn boolean_variables_match_the_interpreter_at_every_opt_level() {
         );
     }
 }
+
+// ---- Option 的打印分派（task-81）----
+
+/// 返回 `Option` 的四个调用点**直接 `print`** 时必须与解释器一致：
+///
+/// 回归背景：`ir_to_c` 的打印分派只认载荷类型。`Map.get` 缺失时**静默印 0**
+/// （能编过、能跑、答案错——最危险的一类）；`Integer.tryParse` / `Process.get` /
+/// `JsonError.position` 则把 `hi_opt_int` / `hi_opt_str` 塞进 `hi_print_int`，
+/// 变成 C 编译错误；LLVM 侧的 `%hi_opt_str` 干脆没有打印分支。
+/// 两个后端还必须与解释器逐字节一致，否则「C 印 0、LLVM 印 null」会互相掩盖。
+const OPTION_PRINTS: &str = r#"record R {
+    id: String
+}
+
+let m: Map<Text, Integer> = {
+    "a": 1
+}
+print("map-hit")
+print(m.get("a"))
+print("map-missing")
+print(m.get("b"))
+
+let t: Map<Text, Text> = {
+    "a": "x"
+}
+print("text-hit")
+print(t.get("a"))
+print("text-missing")
+print(t.get("b"))
+
+print("tryparse-hit")
+print(Integer.tryParse("42"))
+print("tryparse-missing")
+print(Integer.tryParse("nope"))
+
+print("process-hit")
+print(Process.get("PATH"))
+print("process-missing")
+print(Process.get("HENOSIS_OPT_PRINT_NOT_SET"))
+
+print("json-position")
+switch Json.parse("not json") {
+    Ok(doc) => print("ok")
+    Err(e) => print(e.position)
+}
+
+let wire = "\{\"id\": 1\}"
+let loaded: Result<R, JsonError> = Json.parse(wire)
+print("json-shape-position")
+switch loaded {
+    Ok(o) => print(o.id)
+    Err(e) => print(e.position)
+}
+
+// 插值走的是另一条发射路径（hi_fmt_opt_*）；漏了它就是 silently 0。
+let key = "b"
+let text = "interp={m.get(key)}"
+print(text)
+"#;
+
+#[test]
+fn option_values_print_like_the_interpreter() {
+    let expected = henosis::eval::run(OPTION_PRINTS).expect("解释器执行失败");
+    // 语义基准逐条钉住：缺失一律 `null`，命中印载荷。
+    for (label, want) in [
+        ("map-hit", "1"),
+        ("map-missing", "null"),
+        ("text-hit", "x"),
+        ("text-missing", "null"),
+        ("tryparse-hit", "42"),
+        ("tryparse-missing", "null"),
+        ("process-missing", "null"),
+        ("json-position", "1"),
+        ("json-shape-position", "null"),
+    ] {
+        assert!(
+            expected.contains(&format!("{label}\n{want}\n")),
+            "解释器输出里 `{label}` 不是 `{want}`：{expected:?}"
+        );
+    }
+    assert!(
+        !expected.contains("process-hit\nnull"),
+        "PATH 应当存在（本用例用它测「命中」分支）：{expected:?}"
+    );
+    assert!(
+        expected.contains("interp=null\n"),
+        "插值里的缺失 Map.get 应当是 null：{expected:?}"
+    );
+    run_three_way("option-prints", OPTION_PRINTS);
+}
+
+/// 没有打印器的可选载荷（`Number?` / `Boolean?`）必须**明确报错**，
+/// 不能退回载荷打印——那正是本用例修掉的静默错值。
+#[test]
+fn unsupported_option_payload_print_is_rejected_by_both_backends() {
+    let src = "let m: Map<Text, Number> = { \"a\": 1.5 }\nprint(m.get(\"b\"))\n";
+    let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
+    let c = henosis::ir_to_c::compile(&mir).expect_err("C 后端必须拒绝打印 Number? 的可选值");
+    assert!(c.contains("缺失值的打印器"), "C 侧报错没点明缺打印器：{c}");
+    let ll = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 后端必须拒绝打印 %hi_opt_float");
+    assert!(ll.contains("%hi_opt_float"), "LLVM 侧报错没带上类型：{ll}");
+}
+
