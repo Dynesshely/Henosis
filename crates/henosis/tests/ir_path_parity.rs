@@ -92,6 +92,10 @@ const COVERED: &[&str] = &[
     // 记录构造落进兜底报「尚未支持打印该表达式」——变量能打、内联不能
     // （`ir_to_c::list_kind` 那一轮修的就是它，见 `tests/native_parity.rs` 的三路用例）。
     "46-print-inline-aggregates.henosis",
+    // switch 模式常量：布尔字面量以前在 C 里是未声明标识符、在 LLVM 里被编成
+    // union 变体编号（true → 0、false → 1），而布尔的表示是 0 / 1 ——
+    // `let b = true` 的 switch 因此静默走了 `false` 分支（解释器说 yes）。
+    "47-switch-patterns.henosis",
 ];
 
 fn runnable(name: &str) -> Option<String> {

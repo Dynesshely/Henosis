@@ -228,6 +228,152 @@ pub(crate) fn is_json_ctype(ctype: &str) -> bool {
     bare == "hi_json*"
 }
 
+/// 标量被匹配值的语言层种类（`switch` 主语的 `Boolean` / `Integer` / `Number`）。
+///
+/// `switch` 的模式相等是**按类型的严格相等**：解释器比的是 `Value` 枚举本身
+/// （`Value::Int(2) != Value::Float(2.0)`、`Value::Bool(true) != Value::Int(1)`），
+/// 而 C 的 `==` 会把整数提升成浮点。所以「整数模式能不能匹配 Number 主语」
+/// 不是各后端按目标语言的隐式转换各自决定的事——判决在这里，两个后端只负责
+/// 把结论翻成各自的比较指令（见 `scalar_match`）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ScalarSubject {
+    Boolean,
+    Integer,
+    Number,
+}
+
+impl ScalarSubject {
+    /// C 侧：`int` 是 Boolean（见 `value_ctype_opt` 的 `Literal::Bool` / 比较运算 /
+    /// `not`），`hi_int` 是 Integer（union 变体值也落在这个 C 类型上），
+    /// `hi_float` 是 Number。
+    pub(crate) fn of_ctype(ctype: &str) -> Option<Self> {
+        match ctype {
+            "int" => Some(ScalarSubject::Boolean),
+            "hi_int" => Some(ScalarSubject::Integer),
+            "hi_float" => Some(ScalarSubject::Number),
+            _ => None,
+        }
+    }
+
+    /// LLVM 侧：Boolean 的**值语义**宽度是 `i32`（见 `ValueKind`）、Integer 是
+    /// `i64`、Number 是 `double`。调用方必须传值语义而不是槽宽——槽宽按声明定死，
+    /// `let b = true` 的槽是 i64 但值语义是 Boolean。
+    pub(crate) fn of_llvm(ty: &str) -> Option<Self> {
+        match ty {
+            "i32" => Some(ScalarSubject::Boolean),
+            "i64" => Some(ScalarSubject::Integer),
+            "double" => Some(ScalarSubject::Number),
+            _ => None,
+        }
+    }
+
+    /// 报错里给人看的写法（两种后端共用，避免各写一份中文）。
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            ScalarSubject::Boolean => "Boolean",
+            ScalarSubject::Integer => "Integer",
+            ScalarSubject::Number => "Number",
+        }
+    }
+}
+
+/// 模式常量文本的**写法**类别。
+///
+/// `lower` 把 `switch` 的模式统一降成一段文本（`Pattern::Constant(String)`），
+/// 于是「布尔字面量 / 整数 / 浮点 / 文本 / union 变体名」这层信息只剩文字。
+/// 两个后端各自猜过一次，各自错一点：
+///
+/// - C 把文本原样拼进表达式，`true` / `false` 是**未声明的标识符**（C 的布尔是
+///   `<stdbool.h>` 的宏，生成产物里没有它）；
+/// - LLVM 只认整数，其余一律丢给 `variant_index`，`true` / `false` 因此被编成
+///   union 变体 0 / 1 —— `let b = true` 的值是 1，于是**静默走了 `false` 分支**。
+///
+/// 判据收在这里，只此一份。
+pub(crate) enum PatternText<'a> {
+    Boolean(bool),
+    Integer(i64),
+    Number(f64),
+    /// 文本模式：保留**原文**（含引号与转义），各后端按自己的写法落到常量。
+    Text(&'a str),
+    /// 其余标识符：union 变体名（`Attack`）或选项集成员（`.get` 的 `get`）。
+    Name(&'a str),
+}
+
+/// 模式常量文本 → 写法类别。**唯一判决点**（两个后端都调它）。
+///
+/// 反例比正例重要（见 `docs/loop-checklist.md`「反例测试比正例更重要」）：
+/// `inf` / `NaN` 能被 `f64::from_str` 解析，但它们在模式位置只可能是名字，
+/// 所以只在「看起来像数字」时才试解析，而不是「解析得动就当数字」。
+pub(crate) fn classify_pattern_text(text: &str) -> PatternText<'_> {
+    match text {
+        "true" => PatternText::Boolean(true),
+        "false" => PatternText::Boolean(false),
+        _ => {
+            if text.starts_with('"') {
+                return PatternText::Text(text);
+            }
+            let trimmed = text.trim();
+            let body = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
+            if body.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+                // 字面量里的下划线分隔符（`1_000`）在 C 里不是合法记号，解析时去掉。
+                let digits: String = trimmed.chars().filter(|c| *c != '_').collect();
+                if let Ok(value) = digits.parse::<i64>() {
+                    return PatternText::Integer(value);
+                }
+                if let Ok(value) = digits.parse::<f64>() {
+                    if value.is_finite() {
+                        return PatternText::Number(value);
+                    }
+                }
+            }
+            PatternText::Name(text)
+        }
+    }
+}
+
+/// 一个模式常量与**标量主语**比较后命中什么（两个后端共用）。
+pub(crate) enum ScalarMatch<'a> {
+    /// 恒不命中：模式常量与主语不同族。语言层的相等是严格相等，没有隐式提升——
+    /// 以前 C 生成 `x == 1` 让 C 把整数提升成 double，`switch 2.0 { 2 => … }`
+    /// 因此命中，而解释器说不命中。
+    Never,
+    /// 与整数常量比较（Boolean 的 `true` / `false` 落成 1 / 0）。
+    Integer(i64),
+    /// 与浮点常量比较。
+    Number(f64),
+    /// union 变体：编号由各后端的 `variants` 表决定（谁登记谁编号）。
+    Variant(&'a str),
+}
+
+/// 标量主语的模式判决。**唯一判决点**：两个后端不许各写一份「什么算命中」。
+pub(crate) fn scalar_match<'a>(
+    subject: ScalarSubject,
+    text: &'a str,
+) -> Result<ScalarMatch<'a>, String> {
+    use PatternText as P;
+    use ScalarMatch as M;
+    Ok(match (subject, classify_pattern_text(text)) {
+        // Boolean：`true` / `false` 就是 1 / 0；别族常量与布尔值不相等。
+        (ScalarSubject::Boolean, P::Boolean(flag)) => M::Integer(i64::from(flag)),
+        (ScalarSubject::Boolean, P::Integer(_) | P::Number(_) | P::Text(_)) => M::Never,
+        // Integer：只有整数常量能相等；`1.5` / `true` 都不行。
+        (ScalarSubject::Integer, P::Integer(value)) => M::Integer(value),
+        (ScalarSubject::Integer, P::Boolean(_) | P::Number(_) | P::Text(_)) => M::Never,
+        // Number：只有浮点常量能相等（`2.0` 配 `2` 在解释器里也不相等）。
+        (ScalarSubject::Number, P::Number(value)) => M::Number(value),
+        (ScalarSubject::Number, P::Boolean(_) | P::Integer(_) | P::Text(_)) => M::Never,
+        // 标识符：union 变体名。Boolean / Number 主语上没有变体（不是猜——
+        // 类型系统里变体只能属于 union），明确报错而不是静默「恒不命中」。
+        (ScalarSubject::Integer, P::Name(name)) => M::Variant(name),
+        (ScalarSubject::Boolean | ScalarSubject::Number, P::Name(name)) => {
+            return Err(format!(
+                "switch 的模式 `{name}` 是 union 变体名，但被匹配值是 {}——变体只能匹配 union",
+                subject.describe()
+            ))
+        }
+    })
+}
+
 /// 文本拼接的一个操作数：MIR 值，或**已经求值的 C 表达式**。
 ///
 /// 复合赋值（`s += v`）的左值是目标位置（槽名 / `items[i]`），不是 MIR `Value`；
@@ -1946,11 +2092,14 @@ impl Generator {
                 // 被匹配值先落到一个临时量（多个分支要复用它）。
                 let binder = self.fresh_temp();
                 let subject_type = self.value_ctype(scrutinee)?;
+                // 模式比较看**值语义**（`var c = false` 之后 `c = 5` 就是整数），
+                // 而槽的声明类型只决定变量声明——两者分开取。
+                let scalar_subject = self.scalar_subject_of(scrutinee);
                 // `Result<记录, JsonError>` 的载荷在 `.obj` 里，不在 `.value` / `.error` 里。
                 let record_ok = self.match_record_ok(scrutinee);
                 self.line(format!("{subject_type} {binder} = {subject};"));
                 for (index, arm) in arms.iter().enumerate() {
-                    let cond = self.match_condition(&binder, &subject_type, &arm.pattern)?;
+                    let cond = self.match_condition(&binder, &subject_type, scalar_subject, &arm.pattern)?;
                     if index == 0 {
                         self.line(format!("if ({cond}) {{"));
                     } else {
@@ -3912,6 +4061,17 @@ impl Generator {
         self.value_ctype(value)
     }
 
+    /// 被匹配值的**标量值语义**（`Boolean` / `Integer` / `Number`），不是声明类型。
+    ///
+    /// 读槽时看 `slot_kinds` 的当前登记（`var c = false` 之后 `c = 5` 就是整数）——
+    /// 与打印选型 `value_print_ctype` 同一条口径；其余值按 `value_ctype` 推。
+    /// 推不出标量（文本 / 结果聚合 / Json / 记录 / 列表）时返回 `None`：
+    /// 那些主语由 `match_condition` 自己的分支处理，不走标量判据。
+    fn scalar_subject_of(&self, value: &Value) -> Option<ScalarSubject> {
+        let ctype = self.value_print_ctype(value).ok()?;
+        ScalarSubject::of_ctype(&ctype)
+    }
+
     /// 一个值的 C 类型（用于 switch 的临时量与字段选择）。
     /// 登记一个槽的 Map 值类型（MIR 里 Ty::Map 的第二个分量）。
     ///
@@ -4662,15 +4822,24 @@ impl Generator {
         })
     }
 
-    /// 分支条件。目前支持三种模式：
+    /// 分支条件（**模式命中判据的唯一判决点**之一，另一处是
+    /// `ir_to_llvm::emit_switch_test`）：按被匹配值的类型分派。
     ///
-    /// - `Variant { name }` 在 hi_result 上 → `!t.is_err` / `t.is_err`；
-    /// - `Constant` 在 hi_int 上 → `t == 常量`；
+    /// - `Variant { name }` 在结果聚合上 → `!t.is_err` / `t.is_err`；
+    /// - `Variant` / `Constant` 在 Json 上 → `hi_json_kind_value(t) == 种类编号`；
+    /// - `Constant` 在 `const char*` 上 → `strcmp`；
+    /// - `Constant` 在标量（`int` / `hi_int` / `hi_float`）上 → 查共享的
+    ///   `scalar_match`（写法分类与跨族规则都在那里，两个后端不许各写一份）；
     /// - `Wildcard` → `1`。
+    ///
+    /// `scalar_subject` 是**值语义**（`slot_kinds` 优先），`subject_type` 是槽的
+    /// **声明**类型：`var c = false` 之后 `c = 5`，槽仍是 `int`，值语义是 `hi_int`，
+    /// 模式比较必须按后者（解释器比的是运行时值）。
     fn match_condition(
         &mut self,
         binder: &str,
         subject_type: &str,
+        scalar_subject: Option<ScalarSubject>,
         pattern: &crate::ir::Pattern,
     ) -> Result<String, String> {
         match pattern {
@@ -4716,8 +4885,29 @@ impl Generator {
                 };
                 Ok(format!("strcmp({binder}, {expected}) == 0"))
             }
+            // 标量主语的常量模式：命中判据走 `scalar_match`（两种后端同一份）。
+            //
+            // 以前这里把模式文本原样拼进 C 表达式，于是两种形态各错一次：
+            // `b == true` 里的 `true` 在 C 产物里**没有声明**（C 的布尔是
+            // `<stdbool.h>` 的宏，生成产物不带它）；`x == 1`（x 是 double）则让
+            // C 把整数提升成浮点，而语言层的相等是严格相等（`switch 2.0 { 2 => … }`
+            // 在解释器里不命中）。
             crate::ir::Pattern::Constant(text) => {
-                Ok(format!("{binder} == {text}"))
+                let Some(subject) = scalar_subject else {
+                    // 既不是标量也不是上面几种主语：沿用原样比较
+                    // （记录 / 列表主语本来就走不通，保持现状不在这里换口径）。
+                    return Ok(format!("{binder} == {text}"));
+                };
+                match scalar_match(subject, text)? {
+                    // 恒不命中：模式常量与主语不同族。写成常量 `0` 而不是报错——
+                    // 解释器对这种程序就是「不命中」，后端不该比基准更严格。
+                    ScalarMatch::Never => Ok("0".to_string()),
+                    ScalarMatch::Integer(value) => Ok(format!("{binder} == {value}")),
+                    // `:?` 是 Rust 的 Debug：给的是能按 C 读回的最短写法（`1.5`、`2.0`）。
+                    ScalarMatch::Number(value) => Ok(format!("{binder} == {value:?}")),
+                    // union 变体：C 里就是枚举常量名（`enum { Attack = 0, … }`）。
+                    ScalarMatch::Variant(name) => Ok(format!("{binder} == {name}")),
+                }
             }
             crate::ir::Pattern::Wildcard => Ok("1".to_string()),
             other => Err(format!("ir_to_c 尚未支持该分支模式：{other:?}")),
@@ -4902,6 +5092,7 @@ impl Generator {
         let subject = self.emit_value(scrutinee)?;
         parts.extend(self.lines.drain(start..));
         let subject_type = self.value_ctype(scrutinee)?;
+        let scalar_subject = self.scalar_subject_of(scrutinee);
         let record_ok = self.match_record_ok(scrutinee);
         let binder = self.fresh_temp();
         parts.push(format!("{subject_type} {binder} = {subject};"));
@@ -4925,7 +5116,7 @@ impl Generator {
         let zero = self.default_return(&out_ty);
         parts.push(format!("{out_ty} {out} = {zero};"));
         for (index, arm) in arms.iter().enumerate() {
-            let cond = self.match_condition(&binder, &subject_type, &arm.pattern)?;
+            let cond = self.match_condition(&binder, &subject_type, scalar_subject, &arm.pattern)?;
             parts.push(if index == 0 {
                 format!("if ({cond}) {{")
             } else {

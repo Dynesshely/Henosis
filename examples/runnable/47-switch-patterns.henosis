@@ -1,0 +1,14 @@
+// intent: switch 的模式常量按写法分类（布尔 / 数值 / union 变体）
+// shows: switch 模式 / 布尔常量模式 / 两个分支命中同一个变量
+let flag = true
+print(switch flag {
+    true => "yes"
+    false => "no"
+})
+
+// 反向也要对：只靠「值的表示恰好是 1 / 0」是会颠倒的
+let off = false
+print(switch off {
+    true => "yes"
+    false => "no"
+})
