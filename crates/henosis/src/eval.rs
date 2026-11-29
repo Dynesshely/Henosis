@@ -2031,6 +2031,10 @@ fn node_span(node: &Node) -> usize {
                 if self.variants.contains(&name) {
                     return Ok(Value::Variant(name));
                 }
+                // 函数当值：`let f = add`。与下降路径同一套拒绝规则（重载 / 入口 main）。
+                if let Some(value) = self.function_value(&name, node.start)? {
+                    return Ok(value);
+                }
                 Err(self.err(node.start, format!("未定义的变量 {name}")))
             }
             NodeKind::Unary => self.eval_unary(node),
@@ -2620,6 +2624,7 @@ fn node_span(node: &Node) -> usize {
                             }
                         }
                     }
+                    self.reject_fn_value_args(&args, node.start)?;
                     match self.call_global(&qualified, &args, node.start)? {
                         Some(v) => return Ok(v),
                         None => {}
@@ -2666,6 +2671,7 @@ fn node_span(node: &Node) -> usize {
                     }
                 }
             }
+            self.reject_fn_value_args(&args, node.start)?;
             if let Value::Record { name: type_name, fields } = &receiver {
                 if let Some(method) = self.find_method(type_name, &name) {
                     let fields = fields.clone();
@@ -2691,6 +2697,13 @@ fn node_span(node: &Node) -> usize {
                     format!("{base}.{name}")
                 }
             }
+            _ => name,
+        };
+        // 函数值调用：`let f = add` 之后 `f(1, 2)` 应该与 `add(1, 2)` 完全同一条路径。
+        // 把被调名换成函数值里记下的那个名字，后面的构造器 / 内建 / 用户函数分派
+        // 就都原样生效——这也是 `Value::Fn` 里存名字而不是存函数体的原因。
+        let name = match self.lookup(&name) {
+            Some(Value::Fn(target)) => target,
             _ => name,
         };
         // 内建 net 记录（Url / Header / Request / Response / Tls / NetError）的构造：
@@ -3108,6 +3121,71 @@ impl<'a> Interp<'a> {
         self.method_fields = saved_fields;
         self.pop_scope();
         result
+    }
+
+    /// 函数值不能作实参——与下降路径（`lower::lower_call`）同一拒绝规则。
+    ///
+    /// 解释器本可以把它当普通值往下传，但两件事会立刻分裂：原生后端没有函数类型
+    /// （形参在 MIR 里是整数），迭代器的回调位置也只认 lambda（`Step::Map(usize)`）。
+    /// 与其让 `run` 报「map 需要 lambda」而 `build` 报别的，不如在三路都明确拒绝。
+    fn reject_fn_value_args(&self, args: &[Value], start: usize) -> R<()> {
+        for arg in args {
+            if let Value::Fn(name) = arg {
+                return Err(self.err(
+                    start,
+                    format!("函数 {name} 的值暂时不能作实参（语言还没有函数类型；先在函数里按名调用）"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 值位置的 `Name` 不是变量时，它是不是一个**顶层用户函数**？是就产出函数值。
+    ///
+    /// `Value::Fn(名字)` 早就是这个语义的载体（`value.rs` 里早有变体与 `<fn name>`
+    /// 的打印），只是一直没有构造点——`let f = add` 以前直接落到「未定义的变量 add」。
+    /// 这里只负责**构造**：调用点把名字换回去走同一条分派（见 `eval_call` 的注释）。
+    ///
+    /// 与下降路径（`lower::lower_function_value`）同一套拒绝规则，否则同一程序在
+    /// `run` 与 `build` 下结论不同：
+    /// - 重载函数当值：没有实参可供决议形状；
+    /// - 入口 `main`（无参）：它的体被内联进入口，没有可调用的独立实体；
+    /// - `by ref` 形参：函数值经闭包 / 值拷贝传递，地址语义透传不过去。
+    fn function_value(&self, name: &str, start: usize) -> R<Option<Value>> {
+        let key = crate::overload::canonical_fn_name(name);
+        let Some(declarations) = self.fns.get(&key) else {
+            return Ok(None);
+        };
+        if declarations.len() > 1 {
+            return Err(self.err(
+                start,
+                format!("函数 {name} 有多个重载，函数值无法确定重载形状（暂不支持重载函数当值）"),
+            ));
+        }
+        let (signature, declaration) = &declarations[0];
+        let params: Vec<&Node> = declaration
+            .children
+            .iter()
+            .filter(|child| child.kind == NodeKind::Param)
+            .collect();
+        if declaration.text.as_deref() == Some("main") && params.is_empty() {
+            return Err(self.err(
+                start,
+                format!("入口函数 {name} 不能当值引用（它的函数体会内联进入口，没有可调用的独立函数）"),
+            ));
+        }
+        if params.iter().any(|param| {
+            param
+                .children
+                .iter()
+                .any(|child| child.kind == NodeKind::With && child.text.as_deref() == Some("by ref"))
+        }) {
+            return Err(self.err(
+                start,
+                format!("函数 {name} 有 by ref 形参，暂时不能当值引用（闭包按值传参）"),
+            ));
+        }
+        Ok(Some(Value::Fn(signature.name.clone())))
     }
 
     /// 调用闭包：上下文换成捕获环境，调用结束**无论成败**都要还原。
@@ -6588,6 +6666,58 @@ print(classify(.dns))
     fn partition_body_allows_continue() {
         let src = "let xs = [1, 2, 3, 4]\nfor i, x in xs with 2 parts {\n    continue when x % 2 == 0\n    print(\"{i}:{x}\")\n}\n";
         assert_eq!(out(src), "0:1\n1:3\n");
+    }
+
+    // ---- 函数当值（`let f = add`，见 task-82）----
+
+    /// 基本形态：函数当值之后按名字调用，与直接调用同一结果。
+    #[test]
+    fn function_name_is_a_first_class_value() {
+        assert_eq!(
+            out("fn add(a: Integer, b: Integer) -> Integer => a + b\nlet f = add\nprint(f(1, 2))\n"),
+            "3\n"
+        );
+    }
+
+    /// 别名是值拷贝：`f` 换了函数，`g` 仍是赋值那一刻的那一个。
+    #[test]
+    fn function_value_alias_keeps_its_own_target() {
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nfn sub(a: Integer, b: Integer) -> Integer => a - b\nvar f = add\nlet g = f\nf = sub\nprint(g(5, 2))\nprint(f(5, 2))\n";
+        assert_eq!(out(src), "7\n3\n");
+    }
+
+    /// 函数体里取用函数值、以及 Text 形参 / 返回值都照常工作。
+    #[test]
+    fn function_values_work_inside_functions_and_with_text() {
+        assert_eq!(
+            out("fn add(a: Integer, b: Integer) -> Integer => a + b\nfn useIt(x: Integer) -> Integer {\n    let f = add\n    f(x, x)\n}\nprint(useIt(21))\n"),
+            "42\n"
+        );
+        assert_eq!(
+            out("fn greet(name: Text) -> Text => name\nlet f = greet\nlet g = f\nprint(g(\"ada\"))\n"),
+            "ada\n"
+        );
+    }
+
+    /// 负向：元数不符的报错用源码里的函数名。
+    #[test]
+    fn function_value_arity_error_names_the_function() {
+        let error = run("fn add(a: Integer, b: Integer) -> Integer => a + b\nlet f = add\nf(1)\n")
+            .expect_err("元数不符必须报错");
+        assert!(error.message.contains("add 需要 2 个实参"), "{}", error.message);
+    }
+
+    /// 负向：重载 / 入口 main / 作实参三种「当值」都在求值期明确拒绝。
+    #[test]
+    fn function_values_reject_what_the_language_cannot_represent() {
+        let overloaded = run("fn g(a: Integer) -> Integer => a\nfn g(a: Text) -> Text => a\nlet f = g\n")
+            .expect_err("重载函数当值必须报错");
+        assert!(overloaded.message.contains("多个重载"), "{}", overloaded.message);
+        let entry = run("fn main() -> Integer => 0\nlet f = main\n").expect_err("入口 main 不能当值");
+        assert!(entry.message.contains("入口函数 main"), "{}", entry.message);
+        let argument = run("fn inc(x: Integer) -> Integer => x + 1\nlet xs = [1]\nprint(xs.map(inc))\n")
+            .expect_err("函数值作实参必须报错");
+        assert!(argument.message.contains("不能作实参"), "{}", argument.message);
     }
 
 }

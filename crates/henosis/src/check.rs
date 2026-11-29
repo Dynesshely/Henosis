@@ -967,6 +967,68 @@ mod tests {
         let errors = errors_of("print(1)\n");
         assert!(errors.is_empty());
     }
+
+    // ---- 函数当值（`let f = add`）----
+
+    /// `let f = add` 之后：`f` 与值位置的 `add` 都报出函数签名，`f(1, 2)` 报返回类型。
+    #[test]
+    fn type_at_reports_function_values() {
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nlet f = add\nprint(f(1, 2))\n";
+        let parsed = parse(src);
+        // 值位置的 `add`
+        let add_byte = src.find("= add").unwrap() + 2;
+        let ty = type_at(src, &parsed, add_byte).expect("值位置的 add 应能推断");
+        assert_eq!(ty.text, "(Integer, Integer) -> Integer");
+        // 绑定 `f`
+        let f_byte = src.find("let f").unwrap() + 4;
+        let ty = type_at(src, &parsed, f_byte).expect("f 应能推断");
+        assert_eq!(ty.text, "(Integer, Integer) -> Integer");
+        // 调用表达式本身
+        let call_byte = src.find("f(1").unwrap();
+        let ty = type_at(src, &parsed, call_byte).expect("f(1, 2) 应能推断");
+        assert_eq!(ty.text, "Integer");
+    }
+
+    /// 取值位置时 `add` 也不被当成 union 变体（PascalCase 函数名同理）。
+    #[test]
+    fn pascal_case_function_is_a_value_not_a_variant() {
+        let src = "fn GetName() -> Text => \"x\"\nlet f = GetName\n";
+        let parsed = parse(src);
+        let byte = src.find("= GetName").unwrap() + 2;
+        let ty = type_at(src, &parsed, byte).expect("PascalCase 函数名在值位置应报函数签名");
+        assert_eq!(ty.text, "() -> Text");
+    }
+
+    /// 无注解的 `let f = add` 应该得到一条 inlayHint（与 hover 同一份推断）。
+    #[test]
+    fn inlay_hint_shows_the_function_value_type() {
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nlet f = add\n";
+        let parsed = parse(src);
+        let hints = inlay_hints_in(src, &parsed, 0, src.len());
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].label, ": (Integer, Integer) -> Integer");
+    }
+
+    /// 标注成整数却赋一个函数值：确认报「类型不符」，而不是静默放行。
+    #[test]
+    fn function_value_does_not_satisfy_an_integer_annotation() {
+        let errors = errors_of("fn add(a: Integer, b: Integer) -> Integer => a + b\nlet f: Integer = add\n");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, CheckCode::AnnotationMismatch, "{errors:?}");
+        assert!(
+            errors[0].message.contains("标注为 Integer"),
+            "{errors:?}"
+        );
+    }
+
+    /// 重载函数当值：静态侧不猜形状（返回 Unknown，由下降期明确拒绝）。
+    #[test]
+    fn overloaded_function_has_no_value_type() {
+        let src = "fn g(a: Integer) -> Integer => a\nfn g(a: Text) -> Text => a\nlet f = g\n";
+        let parsed = parse(src);
+        let byte = src.find("= g").unwrap() + 2;
+        assert!(type_at(src, &parsed, byte).is_none(), "重载函数当值不该报形状");
+    }
 }
 
 // ---- 第一阶段类型推导（见 0024）----
@@ -989,6 +1051,15 @@ enum Vty {
     Nullable(Box<Vty>),
     Result(Box<Vty>, Box<Vty>),
     Named(String),
+    /// 函数值：`let f = add` 之后 `f` 的类型，报成 `(Integer, Integer) -> Integer`。
+    ///
+    /// 语言里还没有**写**函数类型的语法，这个变体只活在「表达式 → 类型」这一侧
+    /// （hover / inlayHint）。它不参与重载决议：`OverloadType` 里没有对应项，
+    /// 转过去就是 `Unknown`（与 `MapEntry` 同一处置）。
+    Fn {
+        params: Vec<Vty>,
+        ret: Box<Vty>,
+    },
     Unknown,
 }
 
@@ -1010,6 +1081,9 @@ impl Vty {
             Vty::MapEntry(key, value) => key.is_concrete() && value.is_concrete(),
             Vty::Nullable(inner) => inner.is_concrete(),
             Vty::Result(ok, err) => ok.is_concrete() && err.is_concrete(),
+            Vty::Fn { params, ret } => {
+                params.iter().all(|param| param.is_concrete()) && ret.is_concrete()
+            }
             _ => true,
         }
     }
@@ -1027,6 +1101,15 @@ impl Vty {
             Vty::Nullable(inner) => format!("{}?", inner.describe()),
             Vty::Result(ok, err) => format!("Result<{}, {}>", ok.describe(), err.describe()),
             Vty::Named(name) => name.clone(),
+            Vty::Fn { params, ret } => format!(
+                "({}) -> {}",
+                params
+                    .iter()
+                    .map(Vty::describe)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                ret.describe()
+            ),
             Vty::Unknown => "?".to_string(),
         }
     }
@@ -1074,6 +1157,8 @@ impl From<&Vty> for OverloadType {
             // MapEntry 没有进重载决议用的 SigType：条目流不参与重载匹配，
             // 落成 Unknown 与「推不出来」同一档（不误报，也不假装匹配）。
             Vty::MapEntry(_, _) => OverloadType::Unknown,
+            // 函数值同样没有进 SigType：重载决议只按实参类型匹配，函数值参与不了。
+            Vty::Fn { .. } => OverloadType::Unknown,
             Vty::Unknown => OverloadType::Unknown,
         }
     }
@@ -1129,6 +1214,25 @@ fn is_sub_vty(actual: &Vty, expected: &Vty) -> bool {
         (Vty::Map(ak, av), Vty::Map(bk, bv)) => is_sub_vty(ak, bk) && is_sub_vty(av, bv),
         (Vty::MapEntry(ak, av), Vty::MapEntry(bk, bv)) => is_sub_vty(ak, bk) && is_sub_vty(av, bv),
         (Vty::Named(a), Vty::Named(b)) => a == b,
+        // 函数值只在「形状完全相同」时相容：参数与返回都要逐项相容（逆变不做，
+        // 本阶段没有函数子类型这个概念）。
+        (
+            Vty::Fn {
+                params: a_params,
+                ret: a_ret,
+            },
+            Vty::Fn {
+                params: b_params,
+                ret: b_ret,
+            },
+        ) => {
+            a_params.len() == b_params.len()
+                && a_params
+                    .iter()
+                    .zip(b_params.iter())
+                    .all(|(a, b)| is_sub_vty(a, b))
+                && is_sub_vty(a_ret, b_ret)
+        }
         _ => false,
     }
 }
@@ -1437,8 +1541,18 @@ pub fn type_at_with_typer(
     let mut inner: Option<&Node> = None;
     while let Some((node, owner)) = path.pop() {
         let env = typer.env_for(owner);
+        // 被调名（`add(1, 2)` 里的 `add`）不显示函数签名：那里的「这里是什么类型」
+        // 的答案是**调用结果**，第 3 步的「允许往外爬一层」正是为此。函数值类型只在
+        // 值位置（`let f = add`）显示，否则 `greet(ada)` 的 hover 会从 Text 变成函数签名。
+        let callee_of_call = path.last().is_some_and(|(parent, _)| {
+            parent.kind == NodeKind::Call
+                && parent
+                    .children
+                    .first()
+                    .is_some_and(|first| std::ptr::eq(first, node))
+        });
         if let Some(ty) = infer_at_node(node, src, &parsed.tokens, byte, env) {
-            if ty.is_concrete() {
+            if ty.is_concrete() && !(callee_of_call && matches!(ty, Vty::Fn { .. })) {
                 let (start, end) = node_bytes(node, &parsed.tokens).unwrap_or((byte, byte));
                 return Some(InferredType {
                     text: ty.describe(),
@@ -1829,6 +1943,33 @@ fn infer_decls_in(root: &Node, env: &mut TyEnv) {
     }
 }
 
+/// 一个名字的类型：先查绑定，再查「是不是一个唯一的、形状完全确定的顶层函数」。
+///
+/// 第二条是「函数当值」（`let f = add`）的类型来源：语言还没有写函数类型的语法，
+/// 所以 `add` 在值位置要能报出它自己的签名。三个前提缺一不可，都是「宁可漏报」：
+/// - 只有**一条**声明（重载函数当值无法确定形状，下降期已经明确拒绝）；
+/// - 形参与返回都推得出来（`is_concrete`），否则拼出来的 `(?) -> ?` 只是噪音；
+/// - 该名字不在绑定里（绑定优先：`let add = 3` 之后 `add` 是整数）。
+fn infer_name_vty(name: &str, env: &TyEnv) -> Vty {
+    if let Some(ty) = env.vars.get(name) {
+        return ty.clone();
+    }
+    let declarations = env.fns.get(&crate::overload::canonical_fn_name(name));
+    let Some(declarations) = declarations.filter(|list| list.len() == 1) else {
+        return Vty::Unknown;
+    };
+    let declaration = &declarations[0];
+    let ty = Vty::Fn {
+        params: declaration.params.clone(),
+        ret: Box::new(declaration.ret.clone()),
+    };
+    if ty.is_concrete() {
+        ty
+    } else {
+        Vty::Unknown
+    }
+}
+
 /// 推导表达式类型。推不出来返回 Unknown——永远不报错。
 fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
     match node.kind {
@@ -1836,7 +1977,7 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
         NodeKind::Name => node
             .text
             .as_ref()
-            .and_then(|n| env.vars.get(n).cloned())
+            .map(|name| infer_name_vty(name, env))
             .unwrap_or(Vty::Unknown),
         NodeKind::List => {
             let mut element = Vty::Unknown;
@@ -1999,6 +2140,12 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
             let Some(name) = callee.text.as_deref() else {
                 return Vty::Unknown;
             };
+            // 函数值调用：`let f = add` 之后 `f(1, 2)` 的类型就是那个绑定的返回类型。
+            // 必须排在「按函数名查表」之前：`f` 根本不在 `env.fns` 里，而绑定可能
+            // 遮蔽同名函数（`let add = ...`），与解释器「绑定优先」同一条规则。
+            if let Some(Vty::Fn { ret, .. }) = env.vars.get(name) {
+                return (**ret).clone();
+            }
             // 记录构造器：User(...) -> Named("User")。解释器也是先查 record 再查全局函数。
             if env.named_types.contains(name) {
                 return Vty::Named(name.to_string());

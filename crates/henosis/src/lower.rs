@@ -184,11 +184,48 @@ pub struct Lowerer<'a> {
     /// C 侧报 `conflicting types`。MIR 只有一份 `Function`，所以这里只要求
     /// **结算结果与声明顺序无关**——见 `settle_unannotated_returns`。
     unannotated_returns: HashMap<usize, Ty>,
+    /// 「函数当值」的顶层函数形状表：折叠名 → 形状。
+    ///
+    /// 这是「函数当值」在下降期唯一需要的新信息。`let f = add` 走路线 A：
+    /// 把 `add` 包成一个**零捕获闭包**（体就是调 `add`），于是调用、别名、
+    /// 两个后端全部复用已有的闭包机制，不需要新增 MIR 变体。
+    ///
+    /// 包装体的形状必须与 `add` 本人一致：形参类型决定 C 侧的形参宽度，
+    /// 返回类型决定闭包的返回类型。没有这张表就只能猜，而猜错是「产物能过编译、
+    /// 但把指针当整数读」那一类静默错误。
+    fn_value_sigs: HashMap<String, FnValueSig>,
+    /// 有多个重载的函数名：函数值没有实参可供决议重载，只能明确报错。
+    fn_value_overloaded: HashSet<String>,
+    /// 已经生成的包装闭包：折叠名 → 闭包 id。
+    ///
+    /// 同一个函数在多处被当值引用时复用同一份包装：形状只由函数签名决定，
+    /// 每处新建一份只会让产物里多出 N 个逐字相同的 `hi_lam_N`。
+    fn_value_closures: HashMap<String, crate::ir::ClosureId>,
+    /// 包装闭包 id → 源码里的函数名（只用于元数不符时的报错文案）。
+    ///
+    /// 生成侧对闭包元数不符的报错带内部符号（`hi_lam_3 需要 2 个实参`），
+    /// 对 `let f = add; f(1)` 这种写法毫无帮助，所以在下降期就按源码名报。
+    fn_value_closure_names: HashMap<u32, String>,
     /// 宏定义表（名字 → 宏声明节点）。
     ///
     /// 宏在**生成期**才展开（`meta.rs` 被两个后端各调一次），不是 AST 层；
     /// 所以下降要自己收集定义、自己展开，与解释器走同一条 `meta::expand`。
     macro_defs: HashMap<String, Node>,
+}
+
+/// 「函数当值」需要一个顶层函数的什么信息（路线 A 的包装闭包按它生成）。
+#[derive(Debug, Clone)]
+struct FnValueSig {
+    /// 产物里的函数名（重载 mangling 之后；单条声明就是原名）。
+    output: String,
+    /// 形参：(名字, 类型)。名字进包装闭包的 C 形参名，类型决定宽度。
+    params: Vec<(String, Ty)>,
+    /// 返回类型（有标注用标注，没标注用 `settle_unannotated_returns` 的结算值）。
+    ret: Ty,
+    /// 有 `by ref` 形参：包装闭包没法把地址语义透传过去（闭包按值传参），明确拒绝。
+    by_ref: bool,
+    /// 是不是用户写的入口 `main`（无参）：它的体被内联进入口，没有可调用的独立函数。
+    entry: bool,
 }
 
 impl<'a> Lowerer<'a> {
@@ -224,6 +261,10 @@ impl<'a> Lowerer<'a> {
             global_slots: HashSet::new(),
             type_names: HashSet::new(),
             closure_slots: HashMap::new(),
+            fn_value_sigs: HashMap::new(),
+            fn_value_overloaded: HashSet::new(),
+            fn_value_closures: HashMap::new(),
+            fn_value_closure_names: HashMap::new(),
         }
     }
 
@@ -294,6 +335,11 @@ impl<'a> Lowerer<'a> {
         // `invalid redefinition of function 'main'`，C 报 `conflicting types`。
         // 判据与两个直译后端同一份：**第一条无参的 `main`**（有参的不是入口）。
         let user_main = Self::user_main_position(root);
+        // 「函数当值」的形状表要在按源码顺序下降**之前**建好：`let f = add` 完全可以
+        // 写在 `fn add` 之前，而下降是顺序走的。
+        let (fn_value_sigs, fn_value_overloaded) = self.fn_value_table(root, user_main);
+        self.fn_value_sigs = fn_value_sigs;
+        self.fn_value_overloaded = fn_value_overloaded;
         let mut user_main_body: Option<(Block, Ty)> = None;
         for (position, item) in root.children.iter().enumerate() {
             match item.kind {
@@ -1029,6 +1075,160 @@ impl<'a> Lowerer<'a> {
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
+    }
+
+    // ---- 函数当值（`let f = add`）----
+
+    /// 收集「可以当值引用」的顶层函数：折叠名 → 形状，以及「有重载的名字」。
+    ///
+    /// 只收**顶层 fn**：
+    /// - 类型里的方法 / extend 方法不是自由函数（`obj.method` 是方法引用，属后续独立项）；
+    /// - 入口 `main`（无参）仍然收进来，但打上 `entry` 标记——引用它必须在下降期报错，
+    ///   而不是生成一个指向不存在实体的调用；
+    /// - 同名多条声明（重载）单独记下：函数值没有实参可供决议。
+    fn fn_value_table(
+        &self,
+        root: &Node,
+        user_main: Option<usize>,
+    ) -> (HashMap<String, FnValueSig>, HashSet<String>) {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for item in &root.children {
+            if item.kind != NodeKind::Fn {
+                continue;
+            }
+            if let Some(name) = &item.text {
+                *counts
+                    .entry(crate::overload::canonical_fn_name(name))
+                    .or_insert(0) += 1;
+            }
+        }
+        let mut sigs: HashMap<String, FnValueSig> = HashMap::new();
+        let mut overloaded: HashSet<String> = HashSet::new();
+        for (position, item) in root.children.iter().enumerate() {
+            if item.kind != NodeKind::Fn {
+                continue;
+            }
+            let Some(name) = item.text.clone() else {
+                continue;
+            };
+            let key = crate::overload::canonical_fn_name(&name);
+            if counts.get(&key).copied().unwrap_or(0) > 1 {
+                overloaded.insert(key);
+                continue;
+            }
+            let params: Vec<(String, Ty)> = item
+                .children
+                .iter()
+                .filter(|child| child.kind == NodeKind::Param)
+                .map(|param| (param.text.clone().unwrap_or_default(), self.type_of_node(param)))
+                .collect();
+            let by_ref = item
+                .children
+                .iter()
+                .filter(|child| child.kind == NodeKind::Param)
+                .any(Self::is_by_ref);
+            let output = self
+                .overloads
+                .declaration_name(item.start)
+                .map(|encoded| encoded.to_string())
+                .unwrap_or(name);
+            sigs.insert(
+                key,
+                FnValueSig {
+                    output,
+                    params,
+                    ret: self.settled_return_type_of(item),
+                    by_ref,
+                    entry: Some(position) == user_main,
+                },
+            );
+        }
+        (sigs, overloaded)
+    }
+
+    /// 值位置的 `Name` 解析不到变量时，它是不是一个函数名？是就产出「函数值」。
+    ///
+    /// **路线 A**：不新增 MIR 变体，把函数包成一个**零捕获闭包**——
+    /// `add` 变成 `(a, b) => add(a, b)`（体就是一次普通函数调用）。于是
+    /// `Value::Closure` / `Callee::Closure` / 闭包别名 / 两个后端全部原样复用，
+    /// 下降期新增的只有这一个包装动作。
+    ///
+    /// 返回 `Ok(None)` 表示这个名字既不是变量也不是函数（调用方继续走
+    /// 「union 变体 / 未定义的变量」）。
+    fn lower_function_value(&mut self, node: &Node, name: &str) -> R<Option<Value>> {
+        let key = crate::overload::canonical_fn_name(name);
+        if self.fn_value_overloaded.contains(&key) {
+            return Err(self.err(
+                node,
+                format!(
+                    "函数 {name} 有多个重载，函数值无法确定重载形状（暂不支持重载函数当值）"
+                ),
+            ));
+        }
+        let Some(sig) = self.fn_value_sigs.get(&key).cloned() else {
+            return Ok(None);
+        };
+        if sig.entry {
+            return Err(self.err(
+                node,
+                format!("入口函数 {name} 不能当值引用（它的函数体会内联进入口，没有可调用的独立函数）"),
+            ));
+        }
+        if sig.by_ref {
+            return Err(self.err(
+                node,
+                format!("函数 {name} 有 by ref 形参，暂时不能当值引用（闭包按值传参）"),
+            ));
+        }
+        let origin = self.origin_of(node);
+        if let Some(id) = self.fn_value_closures.get(&key) {
+            return Ok(Some(Value::Closure {
+                id: *id,
+                captured: Vec::new(),
+                origin,
+            }));
+        }
+        // 包装闭包的形参槽只属于这个闭包：直接分配，**不登记到作用域**
+        // （它们不是用户能写出来的名字，闭包体里只按槽读）。
+        let mut params = Vec::new();
+        let mut args = Vec::new();
+        for (param_name, ty) in &sig.params {
+            let slot = SymbolId(self.next_symbol);
+            self.next_symbol += 1;
+            params.push((slot, param_name.clone(), ty.clone()));
+            args.push(crate::ir::Arg {
+                value: Value::Load(Place::Slot(slot)),
+                mode: crate::ir::ArgMode::Value,
+                origin: origin.clone(),
+            });
+        }
+        let body = Block {
+            stmts: Vec::new(),
+            tail: Some(Value::Call {
+                callee: crate::ir::Callee::Function {
+                    name: sig.output,
+                    sig: None,
+                },
+                recv: None,
+                args,
+                origin: origin.clone(),
+            }),
+        };
+        let id = crate::ir::ClosureId(self.closures.len() as u32);
+        self.closures.push(crate::ir::Closure {
+            params,
+            ret: sig.ret,
+            body,
+            captured: Vec::new(),
+            origin: origin.clone(),
+        });
+        self.fn_value_closures.insert(key, id);
+        self.fn_value_closure_names.insert(id.0, name.to_string());
+        Ok(Some(Value::Closure {
+            id,
+            captured: Vec::new(),
+            origin,
+        }))
     }
 
     // ---- 函数 ----
@@ -1987,10 +2187,20 @@ impl<'a> Lowerer<'a> {
                     .ok_or_else(|| self.err(node, "名字节点缺少文本"))?;
                 match self.resolve_and_capture(&name) {
                     Some(slot) => Ok(Value::Load(Place::Slot(slot))),
-                    // 首字母大写且不在作用域里：union 变体（`Attack` / `Defend`）。
-                    // 降成 VariantValue 而不是 Text——前者在 C 里是枚举常量，后者是字符串。
-                    None if Self::looks_like_type(&name) => Ok(Value::VariantValue(name)),
-                    None => Err(self.err(node, format!("未定义的变量 {name}"))),
+                    None => {
+                        // 函数当值：`let f = add` 把 `add` 包成零捕获闭包（路线 A）。
+                        // 必须**先于**下面的「首字母大写 = union 变体」判断：
+                        // `fn GetName() ...` 是合法函数名，按 PascalCase 当成变体就静默错了。
+                        if let Some(value) = self.lower_function_value(node, &name)? {
+                            return Ok(value);
+                        }
+                        // 首字母大写且不在作用域里：union 变体（`Attack` / `Defend`）。
+                        // 降成 VariantValue 而不是 Text——前者在 C 里是枚举常量，后者是字符串。
+                        if Self::looks_like_type(&name) {
+                            return Ok(Value::VariantValue(name));
+                        }
+                        Err(self.err(node, format!("未定义的变量 {name}")))
+                    }
                 }
             }
             NodeKind::Binary => {
@@ -2363,8 +2573,21 @@ impl<'a> Lowerer<'a> {
             } else {
                 crate::ir::ArgMode::Value
             };
+            let value = self.lower_value(value_node)?;
+            // 函数值暂时不能作实参：语言里还没有函数类型，两个原生后端只能把
+            // 闭包值当函数指针传过去（形参在 MIR 里是 Unknown → 整数），而解释器
+            // 的迭代器回调位置只认 lambda（`Step::Map(usize)`）。三路会分裂，
+            // 所以明确拒绝——「函数类型 + 高阶签名」是下一批的事。
+            if let Value::Closure { id, .. } = &value {
+                if let Some(fn_name) = self.fn_value_closure_names.get(&id.0).cloned() {
+                    return Err(self.err(
+                        value_node,
+                        format!("函数 {fn_name} 的值暂时不能作实参（语言还没有函数类型；先在函数里按名调用）"),
+                    ));
+                }
+            }
             args.push(crate::ir::Arg {
-                value: self.lower_value(value_node)?,
+                value,
                 mode,
                 origin: self.origin_of(param),
             });
@@ -2410,6 +2633,24 @@ impl<'a> Lowerer<'a> {
                 // 所以不会因为一个函数调用就凭空多出捕获。
                 if closure_slot.is_some() {
                     self.resolve_and_capture(&name);
+                }
+                // 函数值的元数在下降期就报：生成侧的文案带内部符号（`hi_lam_3 需要
+                // 2 个实参`），对 `let f = add; f(1)` 这种写法毫无帮助。
+                // 只对「函数当值」的包装闭包生效，lambda 的元数错误保持原有行为。
+                if let Some((_, id)) = closure_slot {
+                    if let Some(fn_name) = self.fn_value_closure_names.get(&id.0).cloned() {
+                        let want = self
+                            .closures
+                            .get(id.0 as usize)
+                            .map(|closure| closure.params.len())
+                            .unwrap_or(0);
+                        if args.len() != want {
+                            return Err(self.err(
+                                node,
+                                format!("{fn_name} 需要 {want} 个实参，实际 {}", args.len()),
+                            ));
+                        }
+                    }
                 }
                 let callee = match closure_slot {
                     Some((slot, id)) => crate::ir::Callee::Closure { id, slot },
@@ -5139,5 +5380,119 @@ mod tests {
                 .collect();
             assert_eq!(from_ast, from_mir, "两处统计不一致：{src}");
         }
+    }
+
+    // ---- 函数当值（`let f = add`，路线 A：零捕获包装闭包）----
+
+    /// `let f = add` 产出一个零捕获闭包：形参 / 返回类型取自声明，体是一次普通调用。
+    #[test]
+    fn function_name_becomes_a_zero_capture_closure() {
+        let mir = lower("fn add(a: Integer, b: Integer) -> Integer => a + b\nlet f = add\n");
+        assert_eq!(mir.closures.len(), 1, "应当登记一个包装闭包");
+        let closure = &mir.closures[0];
+        assert!(closure.captured.is_empty(), "函数值不捕获任何外层槽");
+        assert_eq!(closure.params.len(), 2);
+        assert_eq!(closure.params[0].2, Ty::Int, "形参类型取自声明，不能是 Unknown");
+        assert_eq!(closure.params[1].2, Ty::Int);
+        assert_eq!(closure.ret, Ty::Int, "返回类型取自声明");
+        match closure.body.tail.as_ref() {
+            Some(Value::Call {
+                callee: crate::ir::Callee::Function { name, .. },
+                args,
+                ..
+            }) => {
+                assert_eq!(name, "add");
+                // 包装体把闭包的形参原样转给函数：`(a, b) => add(a, b)`
+                for (index, arg) in args.iter().enumerate() {
+                    assert_eq!(
+                        arg.value,
+                        Value::Load(Place::Slot(closure.params[index].0)),
+                        "第 {index} 个实参应当读包装闭包的形参槽"
+                    );
+                }
+            }
+            other => panic!("包装体应当是一次函数调用，得到 {other:?}"),
+        }
+    }
+
+    /// 同一个函数在多处当值时复用**同一个**包装闭包（形状只由签名决定）。
+    #[test]
+    fn repeated_function_value_reuses_one_closure() {
+        let mir = lower("fn add(a: Integer, b: Integer) -> Integer => a + b\nlet f = add\nlet g = add\n");
+        assert_eq!(mir.closures.len(), 1, "复用同一个包装，不该每处新建");
+    }
+
+    /// 调用点识别成闭包调用，并带着**自己的槽**（别名语义靠它）。
+    ///
+    /// `let g = f` 是值拷贝：`g` 有自己的槽，调用点必须读 `g` 的槽，
+    /// 否则 `f` 之后被重新赋值时 `g(1)` 会调错实例（F-3 的同一件事）。
+    #[test]
+    fn function_value_call_uses_the_binding_slot() {
+        let mir = lower(
+            "fn add(a: Integer, b: Integer) -> Integer => a + b\nlet f = add\nlet g = f\nprint(g(1, 2))\n",
+        );
+        assert_eq!(mir.closures.len(), 1, "包装闭包只有一份");
+        let entry = &mir.functions[mir.entry.expect("应当有入口")].body;
+        // 入口前两条是 `let f` / `let g` 的赋值；`g` 的槽就是别名自己的槽。
+        let g_slot = match entry.stmts.get(1) {
+            Some(Stmt::Assign {
+                target: Place::Slot(slot),
+                ..
+            }) => *slot,
+            other => panic!("第二条语句应当是 let g 的赋值，得到 {other:?}"),
+        };
+        let call = entry
+            .stmts
+            .iter()
+            .find_map(|stmt| match stmt {
+                Stmt::Expr(Value::Call { args, .. }) => args.first(),
+                _ => None,
+            })
+            .and_then(|arg| match &arg.value {
+                Value::Call {
+                    callee: crate::ir::Callee::Closure { id, slot },
+                    ..
+                } => Some((*slot, *id)),
+                _ => None,
+            })
+            .expect("print 的实参应当降成闭包调用");
+        assert_eq!(call.0, g_slot, "调用点必须读别名 g 自己的槽");
+        assert_eq!(call.1, crate::ir::ClosureId(0), "函数值只应有一个包装闭包");
+    }
+
+    /// 负向：元数不符在**下降期**就报，文案用源码里的函数名，不是 `hi_lam_N`。
+    #[test]
+    fn function_value_call_reports_the_source_arity() {
+        let error = lower_source("fn add(a: Integer, b: Integer) -> Integer => a + b\nlet f = add\nf(1)\n")
+            .expect_err("元数不符必须报错");
+        assert!(error.message.contains("add 需要 2 个实参"), "{}", error.message);
+        assert!(!error.message.contains("hi_lam"), "{}", error.message);
+    }
+
+    /// 负向：重载函数当值没有实参可供决议，明确拒绝。
+    #[test]
+    fn overloaded_function_as_value_is_rejected() {
+        let error = lower_source(
+            "fn g(a: Integer) -> Integer => a\nfn g(a: Text) -> Text => a\nlet f = g\n",
+        )
+        .expect_err("重载函数当值必须报错");
+        assert!(error.message.contains("多个重载"), "{}", error.message);
+    }
+
+    /// 负向：入口 `main` 没有独立函数体，不能当值。
+    #[test]
+    fn entry_main_as_value_is_rejected() {
+        let error = lower_source("fn main() -> Integer => 0\nlet f = main\n").expect_err("入口 main 不能当值");
+        assert!(error.message.contains("入口函数 main"), "{}", error.message);
+    }
+
+    /// 负向：函数值不能作实参（语言还没有函数类型，三路会分裂）。
+    #[test]
+    fn function_value_as_argument_is_rejected() {
+        let error = lower_source(
+            "fn inc(x: Integer) -> Integer => x + 1\nlet xs = [1, 2]\nprint(xs.map(inc))\n",
+        )
+        .expect_err("函数值作实参必须报错");
+        assert!(error.message.contains("不能作实参"), "{}", error.message);
     }
 }
