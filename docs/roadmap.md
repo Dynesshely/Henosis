@@ -36,7 +36,7 @@
 | M8 | property / snapshot 测试 | ✅ | [0018](decisions/0018-property-and-snapshot.md) |
 | M9 | C 后端 | ✅ 30 / 30，输出逐字节一致 | [0016](decisions/0016-c-backend.md) |
 | M10 | LLVM 后端 | ✅ 30 / 30，输出逐字节一致 | [0019](decisions/0019-llvm-backend.md) |
-| M11 | LSP | ✅ 八类能力 | [ecosystem/](ecosystem/README.md) |
+| M11 | LSP | ✅ 15 类能力（诊断 / 高亮 / 补全 / 悬停 / 推断类型灰字 / 跳转 / 类型定义 / 文档内高亮 / 格式化 / 折叠 / 修复 / 签名 / 引用 / 重命名） | [ecosystem/lsp.md](ecosystem/lsp.md) |
 | M12 | 元编程（`comptime` / `macro`） | 🟡 `quote` / `comptime` / 语法宏（`$...$`）三路可用；语法树 API 未做 | [0026](decisions/0026-metaprogramming-stage-one.md) · [0027](decisions/0027-macro-expansion.md) |
 | M13 | 抽 IR（HIR + MIR） | 🟡 P1 完成（30 / 30 下降到 MIR）；P2 进行中（`AST → IR → C` 覆盖 **17 / 30**，与旧直译产物逐字节一致） | [0033](decisions/0033-ir.md) |
 
