@@ -2981,21 +2981,72 @@ fn node_span(node: &Node) -> usize {
             .and_then(|declarations| declarations.get(index))
             .map(|(_, node)| node.clone())
             .unwrap_or_else(|| unreachable!("决议出的重载下标必然存在"));
-        let params: Vec<String> = f
+        // 形参契约（必填 / 总数 / 名字 / 有没有默认值）只有 `check::signature_of`
+        // 一份实现；实参怎么落到形参上也只由 `check::align_args` 判定。
+        let param_nodes: Vec<&Node> = f
             .children
             .iter()
             .filter(|c| c.kind == NodeKind::Param)
-            .filter_map(|p| p.text.clone())
             .collect();
-        if args.len() != params.len() {
-            return Err(self.err(
-                node.start,
-                format!("{name} 需要 {} 个实参，实际 {}", params.len(), args.len()),
-            ));
+        let params: Vec<String> = param_nodes.iter().filter_map(|p| p.text.clone()).collect();
+        let signature = crate::check::signature_of(&f);
+        let arg_names: Vec<Option<&str>> = node
+            .children
+            .iter()
+            .skip(1)
+            .filter(|c| c.kind == NodeKind::Param && !c.children.is_empty())
+            .map(|c| c.text.as_deref())
+            .collect();
+        if arg_names.len() != args.len() {
+            return Err(self.err(node.start, format!("{name} 的实参形状无法对齐")));
+        }
+        let slots = match crate::check::align_args(&signature, &arg_names) {
+            Ok(slots) => slots,
+            Err(error) => {
+                return Err(self.err(node.start, crate::check::align_message(&name, &error)));
+            }
+        };
+        // 默认值在**调用点**求值：必须在 `push_scope` 之前，那时作用域还是调用方的。
+        // 引用了本函数形参的默认值没有任何可读的绑定（会读到调用方的同名变量），
+        // 明确报错——三路同一句文案。
+        let mut bound: Vec<(String, Value)> = Vec::with_capacity(slots.len());
+        for (index, slot) in slots.iter().enumerate() {
+            let value = match slot {
+                Some(arg) => args[*arg].clone(),
+                None => {
+                    let default = param_nodes
+                        .get(index)
+                        .and_then(|param| {
+                            param
+                                .children
+                                .iter()
+                                .find(|c| c.kind == NodeKind::DefaultValue)
+                        })
+                        .and_then(|default| default.children.first())
+                        .ok_or_else(|| {
+                            self.err(
+                                node.start,
+                                format!(
+                                    "{name} 的第 {} 个形参没有默认值，却没有对应实参",
+                                    index + 1
+                                ),
+                            )
+                        })?;
+                    let param_names = crate::check::param_names_of(&f);
+                    if let Some(param) = crate::check::expr_citing_param(default, &param_names) {
+                        return Err(self.err(
+                            default.start,
+                            crate::check::default_param_message(&name, &param),
+                        ));
+                    }
+                    self.eval(default)?
+                }
+            };
+            bound.push((params[index].clone(), value));
         }
         self.push_scope();
-        for (param, value) in params.iter().zip(args) {
-            self.bind(param, value, true);
+        for (param, value) in bound {
+            self.bind(&param, value, true);
         }
         let body = body_of(&f);
         let mut result = Value::Unit;
@@ -6836,7 +6887,9 @@ print(classify(.dns))
     fn function_value_arity_error_names_the_function() {
         let error = run("fn add(a: Integer, b: Integer) -> Integer => a + b\nlet f = add\nf(1)\n")
             .expect_err("元数不符必须报错");
-        assert!(error.message.contains("add 需要 2 个实参"), "{}", error.message);
+        // 文案来自 `check::align_message`（三处共用一份），不再是各写一句。
+        assert!(error.message.contains("add 实参过少"), "{}", error.message);
+        assert!(error.message.contains("至少需要 2 个"), "{}", error.message);
     }
 
     /// 负向：重载 / 入口 main / 作实参三种「当值」都在求值期明确拒绝。

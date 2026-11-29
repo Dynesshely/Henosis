@@ -221,6 +221,21 @@ pub struct Lowerer<'a> {
     /// 宏在**生成期**才展开（`meta.rs` 被两个后端各调一次），不是 AST 层；
     /// 所以下降要自己收集定义、自己展开，与解释器走同一条 `meta::expand`。
     macro_defs: HashMap<String, Node>,
+    /// 产物函数名 → 形参默认值（与声明顺序一一对应，没有默认值的格是 `None`）。
+    ///
+    /// 默认值在**调用点**求值（见 `collect_referenced_names` 的注释与 `ir.rs`
+    /// 的下降计划）：调用点省略了形参，就在这里取那个表达式、降到调用点所在的
+    /// 上下文里求值。签名本身来自 `check::signature_of`（必填 / 总数 / 名字 /
+    /// 有没有默认值只有它一份实现），这里只额外持有「默认值表达式是哪个节点」。
+    fn_param_defaults: HashMap<String, FnDefaults>,
+}
+
+/// 一个函数的默认值材料：`check::signature_of` 的结果 + 每个形参的默认值表达式。
+#[derive(Debug, Clone)]
+struct FnDefaults {
+    signature: crate::check::Signature,
+    /// 与 `signature.total` 等长：第 i 格是该形参声明的默认值表达式。
+    exprs: Vec<Option<Node>>,
 }
 
 /// 「函数当值」需要一个顶层函数的什么信息（路线 A 的包装闭包按它生成）。
@@ -276,6 +291,7 @@ impl<'a> Lowerer<'a> {
             fn_value_overloaded: HashSet::new(),
             fn_value_closures: HashMap::new(),
             fn_value_closure_names: HashMap::new(),
+            fn_param_defaults: HashMap::new(),
         }
     }
 
@@ -372,6 +388,9 @@ impl<'a> Lowerer<'a> {
         // `invalid redefinition of function 'main'`，C 报 `conflicting types`。
         // 判据与两个直译后端同一份：**第一条无参的 `main`**（有参的不是入口）。
         let user_main = Self::user_main_position(root);
+        // 形参默认值的表同样要在下降**之前**收齐：`greet(...)` 完全可以写在
+        // `fn greet` 之前，调用点那时还没有签名可查。
+        self.collect_fn_defaults(root);
         // 「函数当值」的形状表要在按源码顺序下降**之前**建好：`let f = add` 完全可以
         // 写在 `fn add` 之前，而下降是顺序走的。
         let (fn_value_sigs, fn_value_overloaded) = self.fn_value_table(root, user_main);
@@ -1340,6 +1359,154 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// 收齐顶层函数的形参默认值：产物名 → （签名, 默认值表达式）。
+    ///
+    /// 签名取 `check::signature_of`——必填数 / 总数 / 形参名 / 有没有默认值
+    /// **只有它一份实现**，这里不再数一遍 `DefaultValue`。
+    ///
+    /// 产物名要与调用点解析出来的一致：`lower_call` 用 `overloads.resolve_call`
+    /// 拿产物名，这里同样走它（重载是 mangling 后的名字）。
+    fn collect_fn_defaults(&mut self, root: &Node) {
+        for item in &root.children {
+            if item.kind != NodeKind::Fn {
+                continue;
+            }
+            let Some(declared) = item.text.clone() else {
+                continue;
+            };
+            let output = self
+                .overloads
+                .declaration_name(item.start)
+                .map(|encoded| encoded.to_string())
+                .unwrap_or(declared);
+            let exprs: Vec<Option<Node>> = item
+                .children
+                .iter()
+                .filter(|child| child.kind == NodeKind::Param)
+                .map(|param| {
+                    param
+                        .children
+                        .iter()
+                        .find(|child| child.kind == NodeKind::DefaultValue)
+                        .and_then(|default| default.children.first().cloned())
+                })
+                .collect();
+            self.fn_param_defaults.insert(
+                output,
+                FnDefaults {
+                    signature: crate::check::signature_of(item),
+                    exprs,
+                },
+            );
+        }
+    }
+
+    /// 默认值可以引用的东西：**调用点**能看见的一切（全局变量 / 常量 / 标准库）。
+    ///
+    /// 唯一被拒绝的是引用**本函数的形参**：默认值在调用点求值，那里没有形参的
+    /// 绑定，`fn f(a: Integer, b: Integer = a * 2)` 里的 `a` 只会读到调用方的同名
+    /// 变量——那是静默取错值，所以明确报错（三路同一句文案）。
+    fn default_value_citing_a_param(&self, fn_name: &str, expr: &Node) -> Option<String> {
+        let defaults = self.fn_param_defaults.get(fn_name)?;
+        crate::check::expr_citing_param(expr, &defaults.signature.names)
+    }
+
+    /// 调用点的实参对齐：命名实参按名落位、位置实参填空、缺的用默认值。
+    ///
+    /// 判据全都来自 `check::align_args`（三处共用的那一份）。这里只负责
+    /// 把「用第几个实参」翻译成「哪个表达式」，并把默认值表达式降到**调用点**的上下文。
+    ///
+    /// 返回 `None` 表示这次调用查不到签名（内建 / 方法 / 闭包 / 转发名），
+    /// 调用方保持原样，不做补齐。
+    fn fill_default_args(&mut self, call: &Node, name: &str, args: &mut Vec<crate::ir::Arg>) -> R<()> {
+        self.fill_default_args_with_fn(call, name, args, None)
+    }
+
+    /// 同上，但调用方已知被调的声明节点时可以直接给（函数当值走这条：下划线
+    /// 报错要用**源码里的名字**，而 `name` 在这条路上已是产物名 / 闭包名）。
+    ///
+    /// `fn_node` 为 `None` 时按「省略的格子没有默认值」处理——这只可能出现在
+    /// 上游判据漂了的时候，所以明确报错，不静默补任何东西。
+    fn fill_default_args_with_fn(
+        &mut self,
+        call: &Node,
+        name: &str,
+        args: &mut Vec<crate::ir::Arg>,
+        fn_node: Option<&Node>,
+    ) -> R<()> {
+        let defaults = match self.fn_param_defaults.get(name).cloned() {
+            Some(defaults) => defaults,
+            None => match fn_node {
+                Some(node) => FnDefaults {
+                    signature: crate::check::signature_of(node),
+                    exprs: node
+                        .children
+                        .iter()
+                        .filter(|child| child.kind == NodeKind::Param)
+                        .map(|param| {
+                            param
+                                .children
+                                .iter()
+                                .find(|child| child.kind == NodeKind::DefaultValue)
+                                .and_then(|default| default.children.first().cloned())
+                        })
+                        .collect(),
+                },
+                None => return Ok(()),
+            },
+        };
+        // 实参已经按源码顺序降好了；这里只需要它们**各自的名字**来对齐。
+        let arg_names: Vec<Option<String>> = call
+            .children
+            .iter()
+            .skip(1)
+            .filter(|child| child.kind == NodeKind::Param)
+            .map(|param| param.text.clone())
+            .collect();
+        if arg_names.len() != args.len() {
+            // 形状对不上就是上游出了问题；不在这里猜，交给原有路径报错。
+            return Ok(());
+        }
+        let borrowed: Vec<Option<&str>> = arg_names.iter().map(|name| name.as_deref()).collect();
+        let slots = match crate::check::align_args(&defaults.signature, &borrowed) {
+            Ok(slots) => slots,
+            Err(error) => {
+                return Err(self.err(call, crate::check::align_message(name, &error)));
+            }
+        };
+        let mut aligned: Vec<crate::ir::Arg> = Vec::with_capacity(slots.len());
+        for (index, slot) in slots.iter().enumerate() {
+            match slot {
+                Some(arg) => aligned.push(args[*arg].clone()),
+                None => {
+                    let Some(default) = defaults.exprs.get(index).cloned().flatten() else {
+                        // `align_args` 已经保证「没给的格子必有默认值」，走到这里
+                        // 说明两处的判据漂了——明确报错，不静默补任何东西。
+                        return Err(self.err(
+                            call,
+                            format!("{name} 的第 {} 个形参没有默认值，却没有对应实参", index + 1),
+                        ));
+                    };
+                    if let Some(param) = self.default_value_citing_a_param(name, &default) {
+                        return Err(self.err(
+                            &default,
+                            crate::check::default_param_message(name, &param),
+                        ));
+                    }
+                    let origin = self.origin_of(&default);
+                    let value = self.lower_value(&default)?;
+                    aligned.push(crate::ir::Arg {
+                        value,
+                        mode: crate::ir::ArgMode::Value,
+                        origin,
+                    });
+                }
+            }
+        }
+        *args = aligned;
+        Ok(())
+    }
+
     fn lower_fn(&mut self, node: &Node) -> R<Function> {
         self.in_function += 1;
         let result = self.lower_fn_inner(node);
@@ -1611,21 +1778,26 @@ impl<'a> Lowerer<'a> {
         match node.kind {
             NodeKind::Type => {
                 let base = node.text.clone().unwrap_or_default();
-                match base.as_str() {
-                    "Integer" | "int" | "i64" | "i32" | "u64" | "u32" => Ty::Int,
+                // 内建类型名**大小写不敏感**：`overload::type_of_name` 与 `check` 都是
+                // 这么认的（0004 的简写表：`Text` / `text` / `String` / `string` 同义）。
+                // 这里以前只认大写那几种，于是 `greet(name: string, ...)` 的形参落成
+                // `Ty::Unknown` → C 侧 `hi_int`，传 `char*` 直接编译失败——同一份判据
+                // 两处实现、漏一处的老问题。
+                match base.to_lowercase().as_str() {
+                    "integer" | "int" | "i64" | "i32" | "u64" | "u32" => Ty::Int,
                     // `Decimal` / `decimal` 与 `Number` 同一语义（0004「类型」的简写表）。
                     // 不映射的话它落到 `Ty::Named("Decimal")`，下游按整数布局取字段，
                     // `1.5` 会被静默截成 `1`（错误值比报错危险）。
-                    "Number" | "float" | "Float" | "Decimal" | "decimal" => Ty::Num,
-                    "Text" | "String" => Ty::Text,
-                    "Boolean" | "bool" => Ty::Bool,
-                    "None" => Ty::NoneTy,
-                    "List" => node
+                    "number" | "float" | "decimal" => Ty::Num,
+                    "text" | "string" => Ty::Text,
+                    "boolean" | "bool" => Ty::Bool,
+                    "none" => Ty::NoneTy,
+                    "list" => node
                         .children
                         .first()
                         .map(|inner| Ty::List(Box::new(Self::ty_of_annotation(inner))))
                         .unwrap_or(Ty::Unknown),
-                    "Map" => {
+                    "map" => {
                         let mut children = node.children.iter();
                         match (children.next(), children.next()) {
                             (Some(k), Some(v)) => Ty::Map(
@@ -1635,7 +1807,7 @@ impl<'a> Lowerer<'a> {
                             _ => Ty::Unknown,
                         }
                     }
-                    "Result" => {
+                    "result" => {
                         let mut children = node.children.iter();
                         match (children.next(), children.next()) {
                             (Some(ok), Some(err)) => Ty::Result(
@@ -1645,7 +1817,9 @@ impl<'a> Lowerer<'a> {
                             _ => Ty::Unknown,
                         }
                     }
-                    other => Ty::Named(other.to_string()),
+                    // 具名类型**保留原样大小写**：`record P` 与 `record p` 是两个类型，
+                    // 这里若用折叠后的小写名，`-> P` 就找不到布局了。
+                    _ => Ty::Named(base),
                 }
             }
             NodeKind::TypeNullable => node
@@ -2748,6 +2922,9 @@ impl<'a> Lowerer<'a> {
                             .get(id.0 as usize)
                             .map(|closure| closure.params.len())
                             .unwrap_or(0);
+                        // 包装闭包的形参就是原函数的形参（形状由签名决定），所以
+                        // 省略的实参同样按默认值补——判据仍是 `check::align_args` 那份。
+                        self.fill_default_args(node, &fn_name, &mut args)?;
                         if args.len() != want {
                             return Err(self.err(
                                 node,
@@ -2772,6 +2949,8 @@ impl<'a> Lowerer<'a> {
                                     .ok()
                             })
                             .unwrap_or(name);
+                        // 形参默认值：调用点省略的形参在这里补上（判据见 check::align_args）。
+                        self.fill_default_args(node, &resolved, &mut args)?;
                         crate::ir::Callee::Function {
                             name: resolved,
                             sig: None,
@@ -5747,7 +5926,9 @@ mod tests {
     fn function_value_call_reports_the_source_arity() {
         let error = lower_source("fn add(a: Integer, b: Integer) -> Integer => a + b\nlet f = add\nf(1)\n")
             .expect_err("元数不符必须报错");
-        assert!(error.message.contains("add 需要 2 个实参"), "{}", error.message);
+        // 文案来自 `check::align_message`（三处共用一份），不再是各写一句。
+        assert!(error.message.contains("add 实参过少"), "{}", error.message);
+        assert!(error.message.contains("至少需要 2 个"), "{}", error.message);
         assert!(!error.message.contains("hi_lam"), "{}", error.message);
     }
 
