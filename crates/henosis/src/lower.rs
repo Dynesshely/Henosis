@@ -3698,7 +3698,18 @@ impl<'a> Lowerer<'a> {
     /// 值来自**左侧**，副作用来自**右侧**。MIR 里的形状是：先把左侧的值落进一个临时槽，
     /// 再执行右侧（它的值被丢弃），最后读回临时槽。
     ///
-    /// 临时槽必须进作用域，否则后端无法为它分配存储；用一个不会与用户标识符冲突的名字。
+    /// 临时槽必须进作用域，否则后端无法为它分配存储；名字用**不会与用户标识符冲突**
+    /// 的前缀（用户标识符不能以 `$` 开头），并且**每个 `then` 各有一个**。
+    ///
+    /// 「各有一个」不是洁癖：临时槽的名字会原样进 C 产物（`$then` 在 clang 里合法），
+    /// 同一个函数里两个 `then` 用同一个名字就是同一作用域里两次定义同一个 C 变量：
+    /// `R $then = (R){…}; hi_slist $then = …;` → `error: redefinition of '$then'
+    /// with a different type`。LLVM 腿看不出来（它自己会给重名的 alloca 改号），
+    /// 于是「一条腿过、一条腿不过」——与 2026-11-29 那批兜底缺陷同一种失败形态。
+    ///
+    /// 编号取**槽 id**（`SymbolId` 本来就全局唯一），不借 `temp_seq`：
+    /// 那是 `hi_tN` 的计数器，而且水位会交给生成阶段继续用，借它会把产物里
+    /// 所有 `hi_tN` 的编号一起平移。
     fn lower_then(&mut self, node: &Node) -> R<Value> {
         let left = node
             .children
@@ -3712,9 +3723,10 @@ impl<'a> Lowerer<'a> {
         // 临时槽的名字用不会与用户标识符冲突的前缀（用户标识符不能以 `$` 开头）。
         let left_value = self.lower_value(left)?;
         let slot = self.declare("$then");
+        let temp_name = format!("$then{}", slot.0);
         let mut prelude = vec![Stmt::Decl {
             slot,
-            name: "$then".to_string(),
+            name: temp_name,
             ty: Ty::Unknown,
             mutable: false,
             init: Some(left_value),
@@ -4673,7 +4685,7 @@ mod tests {
                 // 第一条是临时槽声明，第二条执行右侧。
                 assert_eq!(prelude.len(), 2, "prelude 应当有两条语句");
                 assert!(
-                    matches!(&prelude[0], Stmt::Decl { name, .. } if name == "$then"),
+                    matches!(&prelude[0], Stmt::Decl { name, .. } if name.starts_with("$then")),
                     "第一条必须是临时槽：{:?}",
                     prelude[0]
                 );
@@ -4685,6 +4697,47 @@ mod tests {
             }
             other => panic!("期望 Sequence，得到 {other:?}"),
         }
+    }
+
+    /// **每个** `then` 各有一个临时槽名——固定名会让同一条 C 函数体里两次定义
+    /// 同一个变量。
+    ///
+    /// 名字原样进 C 产物（`$then` 在 clang 里是合法标识符），所以
+    /// `print((R(x: 5) then 1)) print((["a"] then 2))` 曾经生成
+    /// `R $then = …; hi_slist $then = …;`，clang 报 `redefinition of '$then'
+    /// with a different type`，而 LLVM 腿自己给重名 alloca 改号、照常跑。
+    /// 一条腿过一条腿不过——只能靠**下降产物**上的断言钉住，三路对比看不出来。
+    #[test]
+    fn each_then_gets_its_own_temporary_slot_name() {
+        let mir = lower(
+            "record R { x: Integer }\nfn f() {\n    print((R(x: 5) then 1))\n    print(([\"a\"] then 2))\n}",
+        );
+        let body = &only_fn(&mir).body;
+        let names: Vec<String> = body
+            .stmts
+            .iter()
+            .filter_map(|stmt| match stmt {
+                // 两条都是 `Stmt::Expr(print(…))`：`then` 是 print 的实参。
+                Stmt::Expr(Value::Call { args, .. }) => args.first().map(|arg| &arg.value),
+                _ => None,
+            })
+            .filter_map(|value| match value {
+                Value::Sequence { prelude, .. } => match prelude.first() {
+                    Some(Stmt::Decl { name, .. }) => Some(name.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names.len(), 2, "两条 print 各带一个 then：{names:?}");
+        assert_ne!(
+            names[0], names[1],
+            "两个 then 的临时槽名不能相同（C 侧会重定义）：{names:?}"
+        );
+        assert!(
+            names.iter().all(|name| name.starts_with("$then")),
+            "前缀要保持（用户标识符不能以 $ 开头）：{names:?}"
+        );
     }
 
     #[test]

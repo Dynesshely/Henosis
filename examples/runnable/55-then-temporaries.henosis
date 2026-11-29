@@ -1,0 +1,32 @@
+// intent: `then` 的临时槽——每个 then 各有一个名字，打印器按值的类型选
+// shows: 同一个函数里的多个 then（记录 / 文本列表 / 整数列表 / 文本 / 整数）共存；
+//        每个右侧都真的执行了一次（结尾的计数是 5）
+// open: 无
+
+record Point {
+    x: Integer
+}
+
+fn demo() {
+    var count = 0
+
+    // 记录：临时槽是记录类型，打印器是生成的 hi_print_Point
+    print((Point(x: 5) then count += 1))
+
+    // 文本列表：临时槽是 hi_slist（不是 hi_ilist）
+    print((["a", "b"] then count += 1))
+
+    // 整数列表
+    print(([1, 2] then count += 1))
+
+    // 文本
+    print(("x" then count += 1))
+
+    // 整数
+    print((7 then count += 1))
+
+    // 右侧一共执行了 5 次：值来自左侧，副作用来自右侧
+    print(count)
+}
+
+demo()
