@@ -111,6 +111,9 @@ const COVERED: &[&str] = &[
     // 守的是「两个后端把 union 与整数当成同一个东西」那处静默错值——
     // 判据要靠 MIR 的 `Ty::Named`，而 `Mir::all_slot_types` 必须把形参也算进来。
     "48-union-switch-strictness.henosis",
+    // `==` / `!=` 是严格相等：跨族落常量（两个操作数照常求值），同族走原生比较。
+    // 这条同时守 LLVM 侧「布尔值之间的比较要提升到 i64 再 `icmp`」那一处非法 IR。
+    "49-equality-strictness.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。

@@ -401,6 +401,66 @@ pub(crate) fn scalar_match<'a>(subject: ScalarSubject, text: &'a str) -> ScalarM
     }
 }
 
+/// 二元 `==` / `!=` 的操作数**族别**（语言层的相等是严格相等，跨族恒不相等）。
+///
+/// 解释器的 `==` 是 `Value` 派生的 `PartialEq`：比的是枚举本身，
+/// `Value::Int(2) != Value::Float(2.0)`、`Value::Bool(true) != Value::Int(1)`、
+/// `Value::Str("2") != Value::Int(2)`——**没有任何隐式提升**（见 `eval.rs` 的
+/// `eval_binary` 的 `"=="` 分支）。两个后端却是直接发原生比较，于是 C 的
+/// usual arithmetic conversions 与 LLVM 的 `promote` 各自替语言做了决定：
+/// `let a = 2.0; let b = 2; a == b` 在两侧都印 `true`，而基准说 `false`。
+///
+/// 判据收在这里，只此一份：两个后端把自己那一侧的表示翻成族别，跨族就落常量。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EqFamily {
+    Boolean,
+    Integer,
+    Number,
+    /// union 别名的值：与 Integer 同形（`hi_int` / `i64`），只能由 MIR 的槽类型判出。
+    Union,
+    Text,
+}
+
+impl EqFamily {
+    /// C 侧：`int` 是 Boolean、`hi_int` 是 Integer、`hi_float` 是 Number、
+    /// `const char*` 是 Text。其余（记录 / 列表 / 可空 / 结果聚合 / `void`）说不上，
+    /// 返回 `None`——调用方退回后端原生比较（本判决只管「跨族恒不等」这一条）。
+    ///
+    /// union 与 Integer 在 C 类型上同形，需要 Union 的调用方要再用 MIR 升级。
+    pub(crate) fn of_ctype(ctype: &str) -> Option<Self> {
+        match ctype {
+            "int" => Some(EqFamily::Boolean),
+            "hi_int" => Some(EqFamily::Integer),
+            "hi_float" => Some(EqFamily::Number),
+            "const char*" => Some(EqFamily::Text),
+            _ => None,
+        }
+    }
+
+    /// LLVM 侧：Boolean 的值语义宽度是 `i32`、Integer 是 `i64`、Number 是
+    /// `double`、Text 是 `i8*`。其余（聚合 / 指针 / `void`）返回 `None`。
+    pub(crate) fn of_llvm(ty: &str) -> Option<Self> {
+        match ty {
+            "i32" => Some(EqFamily::Boolean),
+            "i64" => Some(EqFamily::Integer),
+            "double" => Some(EqFamily::Number),
+            "i8*" => Some(EqFamily::Text),
+            _ => None,
+        }
+    }
+}
+
+/// `==` 的判决：两族不同 → `false`；同族 → 交回后端原生比较（`None`）。
+///
+/// 只判「跨族恒不等」这一条。同族里的相等（整数、浮点、文本、布尔）与
+/// 各族的表示无关，后端照旧发自己的比较指令；`!=` 由调用方把结果取反即可。
+pub(crate) fn strict_equality(left: EqFamily, right: EqFamily) -> Option<bool> {
+    if left == right {
+        None
+    } else {
+        Some(false)
+    }
+}
 
 /// 文本拼接的一个操作数：MIR 值，或**已经求值的 C 表达式**。
 ///
@@ -2316,7 +2376,22 @@ impl Generator {
                 }
                 let left = self.emit_value(left)?;
                 let right = self.emit_value(right)?;
-
+                // `==` / `!=` 的跨族判决：语言层的相等是**严格相等**（解释器比的是
+                // `Value` 枚举本身），而 C 的 `==` 会替我们做 usual arithmetic
+                // conversions——`2.0 == 2` 因此印 `true`、`true == 1` 也印 `true`，
+                // 基准两种都说 `false`。判决在 `EqFamily`（两个后端共用），这里只负责
+                // 把结论落成常量。
+                //
+                // 两个操作数**必须照常求值**：`f() == 2.0` 里的调用有副作用，
+                // 直接丢掉会连调用一起丢掉。逗号表达式按左到右求值，与解释器同序。
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if self.equality_is_cross_family(left_ir, right_ir) {
+                        let constant = if *op == BinOp::Eq { "0" } else { "1" };
+                        return Ok(format!(
+                            "((void)({left}), (void)({right}), {constant})"
+                        ));
+                    }
+                }
                 if text_compare {
                     let compare = if *op == BinOp::Eq { "== 0" } else { "!= 0" };
                     return Ok(format!("(strcmp({left}, {right}) {compare})"));
@@ -4181,6 +4256,31 @@ impl Generator {
         }
     }
 
+    /// 这个值在 `==` 里的族别（`EqFamily`）。推不出来就 `None`——退回原生比较。
+    ///
+    /// 必须看**当前值语义**（`value_print_ctype` → `slot_kinds` 优先），不能看
+    /// 声明类型：`var c = false; c = 5` 的槽仍声明成 `int`，槽里却已经是整数，
+    /// 解释器的 `c == 5` 因此是 `true`。按声明类型判成「Boolean 对 Integer」
+    /// 会把这一行错成 `false`——那是拿一个静默错值换另一个静默错值。
+    fn value_eq_family(&self, value: &Value) -> Option<EqFamily> {
+        if self.value_is_union(value) {
+            return Some(EqFamily::Union);
+        }
+        EqFamily::of_ctype(&self.value_print_ctype(value).ok()?)
+    }
+
+    /// 两端的族别都确定、且**不同族**：`==` 恒为 `false`（`!=` 恒为 `true`）。
+    ///
+    /// 任一端说不清就返回 `false`（「不确定」≠「跨族」）：本判决只砍掉
+    /// 「后端替语言做了隐式提升」这一类，不去动记录 / 列表 / 可空的原生比较。
+    fn equality_is_cross_family(&self, left: &Value, right: &Value) -> bool {
+        let (Some(left_family), Some(right_family)) =
+            (self.value_eq_family(left), self.value_eq_family(right))
+        else {
+            return false;
+        };
+        strict_equality(left_family, right_family) == Some(false)
+    }
 
     /// 一个值的 C 类型（用于 switch 的临时量与字段选择）。
     /// 登记一个槽的 Map 值类型（MIR 里 Ty::Map 的第二个分量）。
@@ -7851,4 +7951,43 @@ mod pattern_constant_tests {
         }
     }
 
+    /// `==` 的跨族判决：族别不同 → 恒不相等；同族 → 交回后端原生比较。
+    ///
+    /// 反例比正例重要：**同族必须返回 `None`**（不是 `Some(true)`）——本判决只
+    /// 负责「后端替语言做了隐式提升」这一类，同族里的相等仍由各后端自己发指令
+    /// （整数 `icmp`、浮点 `fcmp`、文本 `strcmp`）。
+    #[test]
+    fn equality_is_strict_across_families() {
+        use EqFamily::*;
+        // 2026-11-29 实测错值的那一条：C / LLVM 都印 true，解释器 false。
+        assert_eq!(strict_equality(Integer, Number), Some(false));
+        assert_eq!(strict_equality(Boolean, Integer), Some(false));
+        assert_eq!(strict_equality(Text, Integer), Some(false));
+        assert_eq!(strict_equality(Union, Integer), Some(false));
+        assert_eq!(strict_equality(Text, Boolean), Some(false));
+        for family in [Boolean, Integer, Number, Union, Text] {
+            assert_eq!(strict_equality(family, family), None);
+        }
+    }
+
+    /// 两种后端的类型名到族别的映射：认得的给出族，认不得的必须 `None`
+    /// （`None` = 退回原生比较，不许在这里瞎归族）。
+    #[test]
+    fn eq_family_maps_only_known_representations() {
+        use EqFamily::*;
+        assert_eq!(EqFamily::of_ctype("int"), Some(Boolean));
+        assert_eq!(EqFamily::of_ctype("hi_int"), Some(Integer));
+        assert_eq!(EqFamily::of_ctype("hi_float"), Some(Number));
+        assert_eq!(EqFamily::of_ctype("const char*"), Some(Text));
+        for other in ["hi_result", "hi_ilist", "void", "hi_map", "User"] {
+            assert_eq!(EqFamily::of_ctype(other), None, "{other} 不该被归族");
+        }
+        assert_eq!(EqFamily::of_llvm("i32"), Some(Boolean));
+        assert_eq!(EqFamily::of_llvm("i64"), Some(Integer));
+        assert_eq!(EqFamily::of_llvm("double"), Some(Number));
+        assert_eq!(EqFamily::of_llvm("i8*"), Some(Text));
+        for other in ["%hi_result", "i1", "void", "%hi_map"] {
+            assert_eq!(EqFamily::of_llvm(other), None, "{other} 不该被归族");
+        }
+    }
 }
