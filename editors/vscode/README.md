@@ -21,6 +21,7 @@
 | 诊断 | **语言服务器** | 解析与 lint 问题，走 VS Code 原生 Problems 面板 |
 | 语义高亮 | **语言服务器** | 在 TextMate 之上细化 `function / method / property / parameter / enumMember / decorator / namespace` |
 | 悬停 / 定义 / 文档符号 | **语言服务器** | `F12`、`Ctrl+Shift+O` 可用 |
+| 推断类型 | **语言服务器**（hover / inlayHint） | 变量后灰字 + 状态栏显示光标处的类型；扩展只解析服务端 hover 里的「推断类型」行 |
 | 格式化 | **语言服务器**（回退 CLI） | 服务端走 CST 管线；服务端不可用时回退 `henosis format --stdin` |
 | 文件图标 | 扩展 | 派生自语言仓库 `assets/logo/`（唯一事实源） |
 
@@ -58,6 +59,8 @@
 | Henosis: Select Executable | `henosis.selectExecutable` | 扫描构建产物并写工作区设置（见下文） |
 | Henosis: Run File | `henosis.runFile` | 在终端里跑 `<exe> run <当前文件>`（见「运行与构建」） |
 | Henosis: Build File | `henosis.buildFile` | 构建到 `target/henosis-build/`，完成后可一键运行（见「运行与构建」） |
+| Henosis: Run Tests | `henosis.runTests` | 对当前文件执行 `henosis test`，输出进独立通道 `Henosis Tests` |
+| Henosis: Show Type at Cursor | `henosis.showTypeAtCursor` | 把光标处的完整 hover Markdown 开成只读虚拟文档（见「推断类型」） |
 
 ## 前置条件：需要 `henosis` 可执行文件
 
@@ -105,6 +108,8 @@ code --install-extension dist\vscode-henosis.vsix --force
 | `henosis.lsp.copyExecutable` | `true` | 先把 exe 复制到扩展存储目录再启动（见下文"为什么从副本启动"） |
 | `henosis.lsp.trace` | `off` | LSP 协议日志（`off / messages / verbose`），立即生效 |
 | `henosis.lsp.followActiveProject` | `true` | 切换项目时自动重解析工具链并按需重启语言服务器（见「切换项目」）；关闭后回到"只在激活时定位一次"。立即生效 |
+| `henosis.inlayHints.enabled` | `true` | 变量 / 形参后的推断类型灰字（inlayHint）。关闭后客户端**不再发** `textDocument/inlayHint` 请求（不是先请求再过滤）。立即生效 |
+| `henosis.statusBar.showType` | `true` | 状态栏显示光标处的推断类型（见「推断类型」）。关闭后不再发 `textDocument/hover` 请求。立即生效 |
 
 ## 补全能补什么
 
@@ -140,8 +145,9 @@ code --install-extension dist\vscode-henosis.vsix --force
 |---|---|---|
 | Henosis: Run File | `henosis.runFile` | `<exe> run <当前文件>` |
 | Henosis: Build File | `henosis.buildFile` | `<exe> build <当前文件> --out <产物>` |
+| Henosis: Run Tests | `henosis.runTests` | `<exe> test <当前文件>`（输出进独立通道 `Henosis Tests`） |
 
-两条命令都只出现在命令面板的 `editorLangId == henosis` 下（`menus.commandPalette` 的 `when`）。
+三条命令都只出现在命令面板的 `editorLangId == henosis` 下（`menus.commandPalette` 的 `when`）。
 
 - **`<exe>` 是 `resolveToolchain` 的结果**（`HENOSIS_EXE` > `henosis.toml` > 设置 > `PATH`，见「可执行文件定位」），
   与语言服务器同一套定位；**不**直接拿 `henosis.executable` 拼命令。
@@ -157,6 +163,47 @@ code --install-extension dist\vscode-henosis.vsix --force
 
 > 「构建成功」的判据是**产物落地**（文件存在且 mtime 属于本次构建）。命令跑在终端里（这样编译告警你看得见），
 > 扩展拿不到它的退出码，因此**不解析终端输出** —— 那不属于绑定层。
+
+**测试**（`henosis.runTests`）与上面两条复用同一套参数组织：`activeDocument` / `resolveSettings` /
+`ensureExecutable` / `workingDirectory` / `terminalCommand`，只有「输出去哪」不同：
+
+- 只跑**当前文件**的 `test` / `property` / `snapshot` 块：`<exe> test <当前文件>`，cwd 与 Run / Build 相同；
+- 跑在**子进程**里（不是终端）：这样才能拿到退出码与 CLI 的汇总行 `N passed, M failed`；
+- stdout / stderr 全部进**独立输出通道 `Henosis Tests`**，**不混进** LSP 日志（`Henosis Language Server`）；
+- 退出码 0 → 一条信息提示「测试通过（N passed, M failed）」；非 0 → 错误提示带退出码与汇总，
+  按钮「查看输出」跳到通道；spawn 失败（ENOENT 等）只报一次，不重复报 close 的尾巴；
+- 同一时间只跑一份：运行中再执行只提示「已经在运行」。
+
+## 推断类型（状态栏 / 灰字 / 预览）
+
+推断类型完全由语言服务器计算（hover 与 inlayHint 同源，见语言仓库 `check::type_at`），扩展只负责显示：
+
+| 入口 | 行为 |
+|---|---|
+| 编辑器内灰字（inlayHint） | 无注解的绑定 / 形参后面显示 `: User`；已注解的不重复、推不出的不显示。由 `henosis.inlayHints.enabled` 控制 |
+| 状态栏 | 光标处的推断类型，文案 `$(symbol-class) User`，**点击执行 `henosis.showTypeAtCursor`** |
+| 命令 `henosis.showTypeAtCursor` | 把 hover 返回的**完整 Markdown** 开成只读虚拟文档（键盘可达） |
+
+**状态栏的三个取舍**：
+
+- **去抖 150ms**：跟随 `onDidChangeTextEditorSelection` / `onDidChangeActiveTextEditor`，
+  连按方向键只在安静 150ms 后发**一次** `textDocument/hover`；请求发出后光标又动了，过期结果直接丢弃；
+- **推不出类型就隐藏**：不显示「未知」，也不留上一处的旧类型；切到非 `.henosis` 文件立即隐藏；
+- **关掉就不请求**：`henosis.statusBar.showType = false` 时连 hover 请求都不发（不是请求了再过滤），
+  改设置立即生效、不需要重载窗口。
+
+**「关掉就不请求」怎么做**（`henosis.inlayHints.enabled = false`）：`vscode-languageclient` 没有
+「禁用某个能力」的公开开关 —— 服务端一声明 `inlayHintProvider`，库就会注册 provider 并把每次
+`provideInlayHints` 转发成 JSON-RPC。唯一拦截点是 **middleware**：`clientOptions.middleware.provideInlayHints`
+在开关关闭时**不调用 `next`**（`next` 才是发请求的那一步），直接返回空数组。开关在每次调用时重读，立即生效。
+
+> ⚠️ **解析的是自己服务端的输出**：状态栏的类型是从 hover Markdown 里「推断类型：`X`」那一行提取的。
+> 服务端改了这段 Markdown，提取就会**静默失效**——所以 `tools/ux-check/run-typeui.mjs` 用服务端的实际格式钉住它
+> （负向实测：改坏正则，这条测试立刻转红）。要彻底摆脱这层解析，得让服务端返回结构化数据（需要改协议，不在本阶段）。
+
+**预览为什么用虚拟文档**：`showInformationMessage` 有长度限制且代码块渲染差；untitled 文档可编辑、
+会留脏标记。只读虚拟文档（`TextDocumentContentProvider` + `henosis-hover-type:` scheme）能原样显示完整
+Markdown，又改不坏。
 
 ## 切换项目
 
@@ -266,9 +313,13 @@ code --install-extension dist\vscode-henosis.vsix --force
 
 ## 状态栏
 
-状态栏有**一个常驻状态项**，只在当前活动编辑器是 `.henosis` 时出现（切到别的文件立即隐藏），
-让你不用开日志就能判断「扩展 / 语言服务器到底加载到哪一步了」。它只反映扩展自己知道的事实，
-不推断任何语言语义。
+状态栏有**两个**状态项：
+
+1. **常驻的服务器状态项**（本节主角）：只在当前活动编辑器是 `.henosis` 时出现（切到别的文件立即隐藏），
+   让你不用开日志就能判断「扩展 / 语言服务器到底加载到哪一步了」。它只反映扩展自己知道的事实，
+   不推断任何语言语义；
+2. **光标处的推断类型项**（`$(symbol-class) User`，见「推断类型」）：只在能取到类型时出现，
+   点击打开完整 hover 预览。
 
 | 状态 | 文案 | 点击行为 |
 |---|---|---|
@@ -303,7 +354,8 @@ code --install-extension dist\vscode-henosis.vsix --force
 npm run check              # 类型检查 + 打包 + 全部离线校验（grammar / format / lsp / completion / describe / degradation / ux）
 npm run check:grammar      # TextMate：96 条断言 + 15 项结构自检
 npm run check:format       # 格式化：11 项（逐字节一致、幂等、CRLF、EPIPE…）
-npm run check:lsp          # 语言服务器冒烟：26 项（含 7 类新语法语义 token 审计 + 对着真服务端逐项断言 initialize 的能力声明）
+npm run check:lsp          # 语言服务器冒烟：35 项（含 7 类新语法语义 token 审计、对着真服务端逐项断言 initialize 的能力声明，
+                           #   以及「hover 的推断类型行仍能被扩展的正则提取」这条跨端格式守卫）
 npm run check:completion   # 补全回归：25 个场景（真实 stdio，包含式断言；全部为正式断言，无告警放行）
 npm run check:describe     # describe 漂移：3 项（关键字 / 内建类型 / 类型别名）
 npm run check:degradation  # 降级/重连/命令/能力/工具链定位：9 + 5 + 3 + 4 + 16 + 9 + 24 + 25 项
@@ -312,8 +364,9 @@ npm run check:tasks        # 运行 / 构建：22 项（产物落点、终端复
 npm run check:follow       # 切换项目：12 项（该重启 / 不该重启 / 清单有错 / 关掉开关）
 npm run check:status       # 状态栏状态项（真实重连路径）：11 项（command、tooltip、就绪后常驻）
 npm run check:statusbar    # 状态栏控制器（纯离线）：19 项（可见性 / 四种状态 / 重连次数 / 不重建 item / tooltip）
+npm run check:typeui       # 推断类型（纯离线）：41 项（markdown 提取 / 150ms 去抖 / inlayHint「关掉就不请求」/ 虚拟文档 / runTests）
 npm run check:manifest     # 清单与文档：18 项（版本 / 命令 / when / 设置 / configurationDefaults / README / CHANGELOG）
-npm run check:ux           # 上面 6 个 ux 校验一起跑
+npm run check:ux           # 上面 7 个 ux 校验一起跑
 npm run package            # 打包 vsix
 pwsh -NoProfile -File .\scripts\install-local.ps1   # 编译 + 打包 + 装默认 profile
 ```
@@ -367,14 +420,15 @@ editors/vscode/
 │   ├── toolchain.ts             向上找 henosis.toml + 解析优先级（ADR 0029，纯逻辑）
 │   ├── toml.ts                  极简 TOML 解析器（只做语法，错误带行号）
 │   ├── executableScan.ts        构建产物扫描与排序（纯逻辑，不 import vscode）
-│   ├── tasks.ts                 运行 / 构建命令（产物落点、终端池、等产物）
+│   ├── tasks.ts                 运行 / 构建 / 测试命令（产物落点、终端池、等产物、独立测试通道）
+│   ├── typeAtCursor.ts          状态栏推断类型（150ms 去抖）+ 只读虚拟文档预览
 │   ├── follow.ts                切换项目时重解析工具链（防抖、该不该重启）
 │   ├── supervisor.ts            重连策略（退避、计数、稳定窗口）—— 纯逻辑、可注入时钟
 │   ├── serverCopy.ts            可执行文件副本（mtime+size 指纹）
 │   ├── format.ts                CLI 格式化与可执行文件解析（不依赖 vscode）
 │   ├── humanize.ts              时间 / 字节格式化
 │   └── logger.ts                输出通道 + 持久化日志
-├── tools/                       离线校验：grammar / format / lsp / completion / describe / degradation / ux（19 个脚本）
+├── tools/                       离线校验：grammar / format / lsp / completion / describe / degradation / ux（20 个脚本）
 └── scripts/                     打包与本地安装
 ```
 

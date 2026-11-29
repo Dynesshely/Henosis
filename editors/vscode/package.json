@@ -86,6 +86,14 @@
       {
         "command": "henosis.buildFile",
         "title": "Henosis: Build File"
+      },
+      {
+        "command": "henosis.runTests",
+        "title": "Henosis: Run Tests"
+      },
+      {
+        "command": "henosis.showTypeAtCursor",
+        "title": "Henosis: Show Type at Cursor"
       }
     ],
     "menus": {
@@ -112,6 +120,14 @@
         },
         {
           "command": "henosis.buildFile",
+          "when": "editorLangId == henosis"
+        },
+        {
+          "command": "henosis.runTests",
+          "when": "editorLangId == henosis"
+        },
+        {
+          "command": "henosis.showTypeAtCursor",
           "when": "editorLangId == henosis"
         }
       ]
@@ -158,6 +174,16 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "切换项目时自动重解析工具链：打开或激活另一目录下的 `.henosis` 文件后，按**该文件所在目录**重新找 `henosis.toml`（ADR 0029）；解析出的可执行文件与当前运行的不同就在 400ms 防抖后重启语言服务器。新项目的清单有错误时**不重启**，只写日志并在状态栏提示一次。关闭后回到 0.3.0 的行为（只在激活时定位一次）。立即生效，无需重载。"
+        },
+        "henosis.inlayHints.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "在变量 / 形参后面显示推断类型的灰字（inlayHint）。关闭后**客户端不再发送** `textDocument/inlayHint` 请求（不是先请求再过滤），VS Code 的编辑器设置 `editor.inlayHints.enabled` 与本项互不影响。立即生效，无需重载。"
+        },
+        "henosis.statusBar.showType": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "在状态栏显示**当前光标处**的推断类型（`$(symbol-class) User`），点击查看完整信息。光标移动后 150ms 去抖才请求一次 `textDocument/hover`；本项关闭后完全不再发这个请求，状态项也随之隐藏。推不出类型时不显示「未知」。立即生效，无需重载。"
         }
       }
     },
@@ -189,8 +215,9 @@
     "check:follow": "node tools/ux-check/run-follow.mjs",
     "check:status": "node tools/ux-check/run-status.mjs",
     "check:statusbar": "node tools/ux-check/run-statusbar.mjs",
+    "check:typeui": "node tools/ux-check/run-typeui.mjs",
     "check:manifest": "node tools/ux-check/run-manifest.mjs",
-    "check:ux": "npm run check:words && npm run check:tasks && npm run check:follow && npm run check:status && npm run check:statusbar && npm run check:manifest",
+    "check:ux": "npm run check:words && npm run check:tasks && npm run check:follow && npm run check:status && npm run check:statusbar && npm run check:manifest && npm run check:typeui",
     "package": "node scripts/ensure-dist.mjs && vsce package --no-dependencies --out dist/vscode-henosis.vsix",
     "deploy:local": "pwsh -NoProfile -File scripts/install-local.ps1",
     "check:describe": "node tools/describe-drift/run.mjs"

@@ -112,16 +112,16 @@ record(
 
 // —— npm 脚本接线 ——
 const scripts = manifest.scripts ?? {};
-const uxScripts = ['check:words', 'check:tasks', 'check:follow', 'check:status', 'check:statusbar', 'check:manifest'];
+const uxScripts = ['check:words', 'check:tasks', 'check:follow', 'check:status', 'check:statusbar', 'check:manifest', 'check:typeui'];
 record(
-  '12. npm 脚本里 6 个 ux 校验都接线，且 check 链包含 check:ux',
+  '12. npm 脚本里 7 个 ux 校验都接线，且 check 链包含 check:ux',
   uxScripts.every((name) => typeof scripts[name] === 'string') &&
     String(scripts.check ?? '').includes('npm run check:ux') &&
     uxScripts.every((name) => String(scripts['check:ux'] ?? '').includes('npm run ' + name)),
   String(scripts['check:ux'] ?? '(无)'),
 );
 record(
-  '13. 6 个 ux 校验脚本文件都存在',
+  '13. 7 个 ux 校验脚本文件都存在',
   [
     'run-words.mjs',
     'run-tasks.mjs',
@@ -129,6 +129,7 @@ record(
     'run-status.mjs',
     'run-statusbar.mjs',
     'run-manifest.mjs',
+    'run-typeui.mjs',
   ].every((file) => existsSync(path.join(extensionRoot, 'tools', 'ux-check', file))),
   'tools/ux-check/',
 );

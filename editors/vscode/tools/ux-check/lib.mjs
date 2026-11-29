@@ -54,7 +54,17 @@ export function makeDocument(vscode, filePath, languageId = 'henosis', text = ''
   };
 }
 
-/** 造一个「活动编辑器」。 */
-export function makeEditor(document) {
-  return { document, options: { tabSize: 4, insertSpaces: true } };
+/**
+ * 造一个「活动编辑器」。
+ *
+ * `position` 可给出光标位置（阶段 4a 的状态栏要读 `selection.active`）；
+ * 缺省是文档开头，与既有脚本的用法保持一致。
+ */
+export function makeEditor(document, position) {
+  const active = position ?? { line: 0, character: 0 };
+  return {
+    document,
+    options: { tabSize: 4, insertSpaces: true },
+    selection: { anchor: active, active, isEmpty: true },
+  };
 }

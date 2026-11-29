@@ -15,6 +15,7 @@
  * `tools/ux-check` 直接单测它们。
  */
 
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -23,6 +24,11 @@ import { LANGUAGE_ID } from './client';
 
 export const RUN_COMMAND_ID = 'henosis.runFile';
 export const BUILD_COMMAND_ID = 'henosis.buildFile';
+/** 阶段 4d：`henosis test`，输出进**独立**通道，不混进 LSP 日志。 */
+export const RUN_TESTS_COMMAND_ID = 'henosis.runTests';
+
+/** 测试输出的独立通道名（传输日志在 `Henosis Language Server`，两者不共用）。 */
+export const TESTS_CHANNEL_NAME = 'Henosis Tests';
 
 /** 复用终端的名字（同一工作区始终只有一个）。 */
 export const TERMINAL_NAME = 'Henosis';
@@ -132,6 +138,62 @@ export function runArguments(sourcePath: string): string[] {
 export function buildArguments(sourcePath: string, outputPath: string): string[] {
   return ['build', sourcePath, '--out', outputPath];
 }
+
+/**
+ * `henosis test <文件>`。
+ *
+ * 只跑**当前文件**的 test / property / snapshot 块：与 Run File / Build File 一样以活动文档
+ * 为单位，不猜项目的入口（`henosis test` 省略路径时按 `[project].entry` 或
+ * `examples/runnable` 走，那是 CLI 自己的默认值，扩展不替它决定）。
+ */
+export function testArguments(sourcePath: string): string[] {
+  return ['test', sourcePath];
+}
+
+/** `henosis test` 的汇总行：`{passed} passed, {failed} failed`（见 main.rs 的 run_test）。 */
+export const TEST_SUMMARY_PATTERN = /^(\d+) passed, (\d+) failed$/;
+
+export interface TestSummary {
+  readonly passed: number;
+  readonly failed: number;
+}
+
+/** 解析汇总行；不是汇总行返回 undefined（其余输出原样留在通道里）。 */
+export function parseTestSummaryLine(line: string): TestSummary | undefined {
+  const match = TEST_SUMMARY_PATTERN.exec(line.trim());
+  if (match === null) {
+    return undefined;
+  }
+  return { passed: Number(match[1]), failed: Number(match[2]) };
+}
+
+/** 子进程输出流的最小接口（离线校验注入假进程）。 */
+export interface TestStream {
+  on(event: 'data', listener: (chunk: unknown) => void): unknown;
+}
+
+/** 子进程的最小接口：只要 stdout / stderr / close / error 够用就行。 */
+export interface ChildProcessLike {
+  readonly stdout?: TestStream | null;
+  readonly stderr?: TestStream | null;
+  on(event: 'close', listener: (code: number | null) => void): unknown;
+  on(event: 'error', listener: (error: Error) => void): unknown;
+}
+
+export interface SpawnOptionsLike {
+  readonly cwd: string;
+  readonly windowsHide: boolean;
+}
+
+export type SpawnProcess = (
+  executable: string,
+  args: readonly string[],
+  options: SpawnOptionsLike,
+) => ChildProcessLike;
+
+/** 默认实现：真的 spawn，参数原样交给可执行文件（扩展不解析输出之外的任何语义）。 */
+const defaultSpawnProcess: SpawnProcess = (executable, args, options) =>
+  spawn(executable, [...args], options) as ChildProcessLike;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -248,12 +310,20 @@ export interface TaskControllerDeps {
   readonly reportToolchain: (document: vscode.TextDocument) => void;
   /** 输出通道（命令与实际 spawn/终端内容都记一笔，便于排查）。 */
   readonly output: vscode.OutputChannel;
+  /**
+   * 测试输出的**独立**通道（`Henosis Tests`）。Run / Build 的日志走 {@link output}
+   * （`Henosis Language Server`），两者互不混用。不传时本类自己建一个并在 dispose 时释放。
+   */
+  readonly testOutput?: vscode.OutputChannel;
   readonly terminals?: HenosisTerminalPool;
   readonly tmpDir?: string;
   readonly platform?: string;
   /** 等产物的实现；离线校验注入。 */
   readonly waitForArtifact?: (file: string, startedAt: number, timeoutMs: number) => Promise<boolean>;
   readonly showInformationMessage?: (message: string, ...actions: string[]) => Thenable<string | undefined>;
+  readonly showErrorMessage?: (message: string, ...actions: string[]) => Thenable<string | undefined>;
+  /** spawn 的实现；离线校验注入假进程（不真的跑 henosis test）。 */
+  readonly spawnProcess?: SpawnProcess;
 }
 
 /** 两条命令的实现。扩展激活时创建一次，随 `context.subscriptions` 释放。 */
@@ -261,11 +331,25 @@ export class TaskController implements vscode.Disposable {
   private readonly deps: TaskControllerDeps;
   private readonly pool: HenosisTerminalPool;
   private readonly platform: string;
+  /** 测试输出通道（由扩展传入并登记；离线校验注入记录型通道）。 */
+  private testChannel: vscode.OutputChannel | undefined;
+  /** 通道是本类自己创建的吗（是则 dispose 时一并释放）。 */
+  private readonly ownsTestChannel: boolean;
+  /** 同一条命令不并发跑两次。 */
+  private testsRunning = false;
+  /** 本次测试的 stdout 残行（chunk 可能从行中间切开）。 */
+  private testPending = '';
+  /** 从汇总行解析出来的结果。 */
+  private testSummary: TestSummary | undefined;
+  /** spawn 本身失败（ENOENT 等）：close 回调里不再重复报一次失败。 */
+  private testSpawnFailed = false;
 
   public constructor(deps: TaskControllerDeps) {
     this.deps = deps;
     this.pool = deps.terminals ?? new HenosisTerminalPool();
     this.platform = deps.platform ?? process.platform;
+    this.testChannel = deps.testOutput;
+    this.ownsTestChannel = deps.testOutput === undefined;
   }
 
   /** 命令 `Henosis: Run File`：`<exe> run <当前文件>`。 */
@@ -350,8 +434,132 @@ export class TaskController implements vscode.Disposable {
     terminal.sendText(terminalCommand(target.file, [], this.platform), true);
   }
 
+  /**
+   * 命令 `Henosis: Run Tests`：`<exe> test <当前文件>`，stdout / stderr 进独立输出通道。
+   *
+   * 复用与 Run / Build **同一套**：`activeDocument` / `resolveSettings` / `ensureExecutable` /
+   * `workingDirectory` / `terminalCommand` —— 只有「输出去哪」不同：
+   * 命令跑在子进程里（不是终端），因为要读退出码与汇总行；终端那套留给了 Run / Build。
+   */
+  public async runTests(): Promise<void> {
+    const document = this.activeDocument('测试');
+    if (document === undefined) {
+      return;
+    }
+    const settings = this.deps.resolveSettings(document);
+    if (!this.ensureExecutable(document, settings, '测试')) {
+      return;
+    }
+    if (this.testsRunning) {
+      this.info('Henosis：测试已经在运行，等它结束再试。');
+      return;
+    }
+    const channel = this.testsChannel();
+    const sourcePath = document.uri.fsPath;
+    const cwd = this.workingDirectory(document);
+    const args = testArguments(sourcePath);
+    channel.appendLine(
+      '[tests] ' + terminalCommand(settings.executable, args, this.platform) + '（cwd = ' + cwd + '）',
+    );
+    channel.show(true);
+
+    this.testsRunning = true;
+    this.testSpawnFailed = false;
+    this.testPending = '';
+    this.testSummary = undefined;
+    const spawnProcess = this.deps.spawnProcess ?? defaultSpawnProcess;
+    let child: ChildProcessLike;
+    try {
+      child = spawnProcess(settings.executable, args, { cwd, windowsHide: true });
+    } catch (error) {
+      this.testsRunning = false;
+      channel.appendLine('[tests] 启动失败：' + errorMessage(error));
+      void this.reportTestsFailure('启动失败：' + errorMessage(error), channel);
+      return;
+    }
+    child.stdout?.on('data', (chunk) => this.appendTestChunk(channel, chunk));
+    child.stderr?.on('data', (chunk) => this.appendTestChunk(channel, chunk));
+    child.on('error', (error) => {
+      this.testSpawnFailed = true;
+      this.testsRunning = false;
+      channel.appendLine('[tests] 启动失败：' + errorMessage(error));
+      void this.reportTestsFailure('启动失败：' + errorMessage(error), channel);
+    });
+    child.on('close', (code) => {
+      void this.finishTests(channel, code);
+    });
+  }
+
   public dispose(): void {
     this.pool.dispose();
+    if (this.ownsTestChannel) {
+      this.testChannel?.dispose();
+      this.testChannel = undefined;
+    }
+  }
+
+  /** 测试输出通道：优先用扩展传入的那一个。 */
+  private testsChannel(): vscode.OutputChannel {
+    this.testChannel ??= vscode.window.createOutputChannel(TESTS_CHANNEL_NAME);
+    return this.testChannel;
+  }
+
+  /** 把 chunk 按行切好写进通道；不完整的尾行留到下一次 / close 时再写。 */
+  private appendTestChunk(channel: vscode.OutputChannel, chunk: unknown): void {
+    const text =
+      typeof chunk === 'string'
+        ? chunk
+        : Buffer.isBuffer(chunk)
+          ? chunk.toString('utf8')
+          : String(chunk);
+    this.testPending += text;
+    const lines = this.testPending.split(/\r?\n/);
+    this.testPending = lines.pop() ?? '';
+    for (const line of lines) {
+      channel.appendLine(line);
+      const summary = parseTestSummaryLine(line);
+      if (summary !== undefined) {
+        this.testSummary = summary;
+      }
+    }
+  }
+
+  private async finishTests(channel: vscode.OutputChannel, code: number | null): Promise<void> {
+    if (this.testSpawnFailed) {
+      // spawn 失败已经报过：close 只是它的尾巴，不重复提示。
+      this.testsRunning = false;
+      return;
+    }
+    this.testsRunning = false;
+    if (this.testPending !== '') {
+      channel.appendLine(this.testPending);
+      this.testPending = '';
+    }
+    channel.appendLine('[tests] 退出码 ' + (code === null ? 'null（进程被结束）' : String(code)));
+    const summary = this.testSummary;
+    const detail =
+      summary === undefined
+        ? ''
+        : '（' + String(summary.passed) + ' passed, ' + String(summary.failed) + ' failed）';
+    if (code === 0) {
+      this.info('Henosis：测试通过' + detail + '。');
+      return;
+    }
+    await this.reportTestsFailure(
+      '退出码 ' + (code === null ? 'null' : String(code)) + detail,
+      channel,
+    );
+  }
+
+  private async reportTestsFailure(reason: string, channel: vscode.OutputChannel): Promise<void> {
+    const show = this.deps.showErrorMessage ?? vscode.window.showErrorMessage;
+    const answer = await show(
+      'Henosis：测试失败（' + reason + '）。详见输出通道 ' + TESTS_CHANNEL_NAME + '。',
+      '查看输出',
+    );
+    if (answer === '查看输出') {
+      channel.show(true);
+    }
   }
 
   /** 当前活动的 `.henosis` 文档；没有（或没保存）时给一条信息提示并返回 undefined。 */
