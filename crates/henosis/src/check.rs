@@ -66,6 +66,8 @@ pub enum CheckCode {
     ArgTypeMismatch,
     /// 形参默认值引用了本函数的其他形参（调用点求值时没有那个绑定）
     DefaultCitesParam,
+    /// 非 void 函数没有写返回类型标注（语言规则见 0039）
+    MissingReturnType,
 }
 
 impl CheckCode {
@@ -95,6 +97,7 @@ impl CheckCode {
             CheckCode::OverloadNoMatch => "E-OVERLOAD",
             CheckCode::ArgTypeMismatch => "E-ARG-TYPE",
             CheckCode::DefaultCitesParam => "E-DEFAULT-PARAM",
+            CheckCode::MissingReturnType => "E-RETURN-TYPE",
         }
     }
 }
@@ -326,6 +329,9 @@ pub fn check(root: &Node, table: &SymbolTable) -> Vec<CheckError> {
     // 形参默认值引用了本函数的形参：默认值在调用点求值，那里没有形参的绑定。
     // 判据与下降 / 解释器共用 `default_referencing_param`，文案共用 `default_param_message`。
     default_param_errors(root, &mut errors);
+    // 非 void 函数必须写返回类型标注（0039）。与 `lower` 共用 `missing_return_type_errors`：
+    // 同一条规则不在两处各写一份。
+    errors.extend(missing_return_type_errors(root));
     errors
 }
 
@@ -350,6 +356,241 @@ fn default_param_errors(root: &Node, errors: &mut Vec<CheckError>) {
         }
     }
     walk(root, errors);
+}
+
+/// 用户写的入口 `main`（无参）：`fn main()` 就是 void 入口，**不要求**返回类型标注。
+///
+/// 判据只有这一份：`lower` 的 `user_main_position` 也调它（与两个原生后端
+/// 早已同流的「第一条无参 main」约定一致）。带参数的 `main(x)` 不是入口，
+/// 仍按普通函数检查——它会返回值，就该写标注。
+pub fn is_entry_main(item: &Node) -> bool {
+    item.kind == NodeKind::Fn
+        && item.text.as_deref() == Some("main")
+        && !item.children.iter().any(|child| child.kind == NodeKind::Param)
+}
+
+/// 没有返回类型标注的函数里，哪些其实**没有返回值**（块尾只做副作用）→ void。
+///
+/// 判据**只有这一份**：`check` 的「非 void 必须标注」与 `lower` 的返回类型兜底
+/// 结算都走它。三条都来自「旧直译后端的 `return_ctype` / `tail_is_unit_expr`」，
+/// 这里只是把它们收进一处：
+///
+/// - 块尾是 `print` / `write` / `Log.setLevel` / 已判定为 void 的用户函数 → void；
+/// - 其余 → 有值（默认落 `Text`，但 0039 之后这类函数在 check 层就被拒了）。
+///
+/// **固定点**：`fn a() { b() }` 的 void 判定取决于 `b`，而 `b` 可能写在 `a` 后面；
+/// 互相调用收敛到「都不是 void」。只允许把「有值」提升成 void，反复到不再变化，
+/// 所以结果与声明顺序无关。
+pub fn unannotated_void_fns(root: &Node) -> HashSet<usize> {
+    let mut all: Vec<&Node> = Vec::new();
+    collect_fn_nodes(root, &mut all);
+    let candidates: Vec<&Node> = all
+        .into_iter()
+        .filter(|node| annotation_of(node).is_none())
+        .collect();
+    if candidates.is_empty() {
+        return HashSet::new();
+    }
+    // 重名的（重载）不参与「尾调用的是不是 void 函数」的判定：按源码名查表本来就
+    // 查不到重载，硬算只会让同名函数互相污染。
+    let mut name_count: HashMap<&str, usize> = HashMap::new();
+    for node in &candidates {
+        if let Some(name) = node.text.as_deref() {
+            *name_count.entry(name).or_insert(0) += 1;
+        }
+    }
+    let mut void_names: HashSet<String> = HashSet::new();
+    let mut settled: HashSet<usize> = HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for node in &candidates {
+            if settled.contains(&node.start) {
+                continue;
+            }
+            if !body_is_void(node, &void_names) {
+                continue;
+            }
+            settled.insert(node.start);
+            changed = true;
+            if let Some(name) = node.text.as_deref() {
+                if name_count.get(name).copied().unwrap_or(0) == 1 {
+                    void_names.insert(name.to_string());
+                }
+            }
+        }
+    }
+    settled
+}
+
+/// 收集整棵树里的函数节点（顶层 `fn` 与类型 / extend 里的方法都算）。
+///
+/// `pub(crate)`：`lower` 的返回类型结算要遍历同一批节点（两份遍历迟早漂开）。
+pub(crate) fn collect_fn_nodes<'n>(node: &'n Node, out: &mut Vec<&'n Node>) {
+    if node.kind == NodeKind::Fn {
+        out.push(node);
+    }
+    for child in &node.children {
+        collect_fn_nodes(child, out);
+    }
+}
+
+/// 函数体**不产生值**（void）吗？判据与两个原生后端的「隐式返回」规则逐条对齐：
+///
+/// - 「=> expr」形态：只有 unit 调用（print / write / void 函数）才没有值；
+/// - 「{ … }」形态：块尾那条语句必须是**会被落成 return 的表达式**——
+///   普通 ExprStmt、或 if / if-else 某一支的块尾；赋值、声明、循环、
+///   return 语句本身都不算；
+/// - 体内任何位置有**带值的 return**（不被内层 fn / lambda / comptime 吞掉）
+///   都让函数变成「有返回值」。
+///
+/// 只按「块尾是不是 unit 调用」判会漏掉「fn f() { var x = 1 }」这种显然 void
+/// 的写法，把它们也要求标注；而只按「块尾不是表达式就是 void」又会让
+/// 「fn f() { if c { 1 } else { 2 } }」漏网（后端会把分支尾巴落成 return）。
+fn body_is_void(node: &Node, void_names: &HashSet<String>) -> bool {
+    let Some(body) = crate::eval::body_for(node) else {
+        return false;
+    };
+    if body.kind != NodeKind::Block {
+        return expr_is_unit_call(body, void_names);
+    }
+    if body_has_value_return(body) {
+        return false;
+    }
+    match body.children.last() {
+        None => true,
+        Some(last) => !stmt_yields_value(last, void_names),
+    }
+}
+
+/// 体内有没有「return <值>」。内层 fn / lambda / comptime 各自的 return 不算。
+fn body_has_value_return(node: &Node) -> bool {
+    if matches!(
+        node.kind,
+        NodeKind::Fn | NodeKind::Lambda | NodeKind::Macro | NodeKind::MacroCall | NodeKind::Quote
+    ) {
+        return false;
+    }
+    if node.kind == NodeKind::Unary
+        && node.text.as_deref() == Some("return")
+        && !node.children.is_empty()
+    {
+        return true;
+    }
+    node.children.iter().any(body_has_value_return)
+}
+
+/// 这条语句作为函数体块尾时会不会落成返回值。
+fn stmt_yields_value(stmt: &Node, void_names: &HashSet<String>) -> bool {
+    match stmt.kind {
+        NodeKind::ExprStmt => match stmt.children.first() {
+            // break / continue：没有值
+            None => false,
+            Some(inner) => match inner.kind {
+                // return <值>：由 body_has_value_return 统一判定，这里不重复算
+                NodeKind::Unary if inner.text.as_deref() == Some("return") => false,
+                // 赋值语句的值在语句位置被丢弃（解释器与两个后端同口径）
+                NodeKind::Binary if is_assign_op(inner.text.as_deref().unwrap_or("")) => false,
+                NodeKind::Call => !expr_is_unit_call(inner, void_names),
+                _ => true,
+            },
+        },
+        // 语句形态的 if：分支块的块尾会被落成 return（if c { 1 } else { 2 }）。
+        NodeKind::If => stmt
+            .children
+            .iter()
+            .skip(1)
+            .any(|branch| branch_yields_value(branch, void_names)),
+        _ => false,
+    }
+}
+
+/// if 的一个分支会不会落成返回值。
+fn branch_yields_value(branch: &Node, void_names: &HashSet<String>) -> bool {
+    match branch.kind {
+        NodeKind::Block => branch
+            .children
+            .last()
+            .is_some_and(|last| stmt_yields_value(last, void_names)),
+        NodeKind::If | NodeKind::ExprStmt => stmt_yields_value(branch, void_names),
+        // 表达式形态的分支：它本身就是值。
+        _ => crate::lower::Lowerer::is_expression_kind(branch),
+    }
+}
+
+/// 赋值 / 复合赋值的操作符（与 lower::assign_op_of 同一张表，改一边必须同步）。
+fn is_assign_op(text: &str) -> bool {
+    matches!(text, "=" | "+=" | "-=" | "*=" | "/=" | "mod=")
+}
+
+/// 这个表达式求值后是不是 Unit（没有值可返回）。
+fn expr_is_unit_call(expr: &Node, void_names: &HashSet<String>) -> bool {
+    if expr.kind != NodeKind::Call {
+        return false;
+    }
+    let Some(callee) = expr.children.first() else {
+        return false;
+    };
+    match callee.kind {
+        NodeKind::Name => {
+            let name = callee.text.clone().unwrap_or_default();
+            name == "print" || name == "write" || void_names.contains(&name)
+        }
+        NodeKind::Member => {
+            let base = callee
+                .children
+                .first()
+                .and_then(|receiver| receiver.text.clone())
+                .unwrap_or_default();
+            let method = crate::overload::canonical_fn_name(
+                callee
+                    .text
+                    .clone()
+                    .unwrap_or_default()
+                    .trim_start_matches("?.")
+                    .trim_start_matches('.'),
+            );
+            if base == "Log" && method == "setLevel" {
+                return true;
+            }
+            void_names.contains(&method)
+        }
+        _ => false,
+    }
+}
+
+/// 非 void 函数必须写返回类型标注（0039）。**这是语言规则，不是风格建议**：
+/// 无标注时返回类型只能按块尾猜，猜错的表现是「静默按 Text 处理，然后 C 编译炸」，
+/// 或者更糟——编过了、答案是错的。
+///
+/// 豁免只有两类：入口 `main()`（void 入口），以及块尾确实没有返回值的 void 函数
+/// （判据见 `unannotated_void_fns`）。
+pub fn missing_return_type_errors(root: &Node) -> Vec<CheckError> {
+    let voids = unannotated_void_fns(root);
+    let mut errors = Vec::new();
+    walk_missing_returns(root, &voids, &mut errors);
+    errors
+}
+
+fn walk_missing_returns(node: &Node, voids: &HashSet<usize>, errors: &mut Vec<CheckError>) {
+    if node.kind == NodeKind::Fn
+        && annotation_of(node).is_none()
+        && !is_entry_main(node)
+        && !voids.contains(&node.start)
+    {
+        let name = node.text.clone().unwrap_or_default();
+        errors.push(CheckError {
+            start: node.start,
+            end: node.end,
+            code: CheckCode::MissingReturnType,
+            message: format!(
+                "函数 {name} 没有写返回类型标注：返回类型只能按块尾推断，推不出来时会被兜底成 Text（产物可能编不过，或者编过了却给出错值）。请写成 fn {name}(…) -> 类型（例如 -> Integer）；确实没有返回值就写 -> None。只有入口 main() 与块尾只做副作用的 void 函数可以省略"
+            ),
+        });
+    }
+    for child in &node.children {
+        walk_missing_returns(child, voids, errors);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -4047,6 +4288,93 @@ fn greet(a: None) -> Text => \"none\"
             resolved_ok(&format!("{GREET_OVERLOADS}let a: Integer = 1\ngreet(a)\n")),
             vec![expected_mangled(SigType::Int)]
         );
+    }
+}
+/// 非 void 函数必须写返回类型标注（ADR 0039）——语言规则的回归。
+#[cfg(test)]
+mod missing_return_type_tests {
+    use super::*;
+
+    fn errors_of(src: &str) -> Vec<CheckError> {
+        let root = crate::parser::parse(src).root;
+        let table = crate::symbols::collect(&root);
+        check(&root, &table)
+    }
+
+    fn missing(src: &str) -> Vec<String> {
+        errors_of(src)
+            .into_iter()
+            .filter(|error| error.code == CheckCode::MissingReturnType)
+            .map(|error| error.message)
+            .collect()
+    }
+
+    #[test]
+    fn unannotated_non_void_function_is_an_error() {
+        // 语言规则：非 void 函数必须标注，否则返回类型只能按块尾猜，猜错就是静默错值。
+        let errors = errors_of("fn add3(a: Integer, b: Integer) => a + b");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, CheckCode::MissingReturnType);
+        assert_eq!(errors[0].code.as_str(), "E-RETURN-TYPE");
+        assert!(errors[0].message.contains("add3"), "{errors:?}");
+        assert!(errors[0].message.contains("-> Integer"), "{errors:?}");
+        // 报错范围覆盖整条声明（不是零宽）
+        assert!(errors[0].end > errors[0].start, "{errors:?}");
+    }
+
+    #[test]
+    fn annotated_functions_are_fine() {
+        let src = "fn add3(a: Integer, b: Integer) -> Integer => a + b\nfn log(msg: Text) -> None { print(msg) }\nprint(add3(1, 2))\n";
+        assert!(errors_of(src).is_empty(), "{:?}", errors_of(src));
+    }
+
+    #[test]
+    fn entry_main_needs_no_annotation() {
+        // fn main() 是 void 入口：豁免（带参数的 main(x) 不是入口，不豁免）。
+        assert!(missing("fn main() { print(\"hi\") }\n").is_empty());
+        assert!(missing("main() {\n    print(\"hi\")\n}\n").is_empty());
+        let errors = missing("fn main(x: Integer) => 1\n");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+    }
+
+    #[test]
+    fn void_functions_need_no_annotation() {
+        // 块尾只做副作用 / 声明 / 赋值 / 循环：都是 void，不该要求标注。
+        for src in [
+            "fn log() { print(\"x\") }\n",
+            "fn nothing() {\n    var x = 1\n}\n",
+            "var g = 0\nfn set() { g = 2 }\n",
+            "fn loop() { for i in 0...3 { print(i) } }\n",
+            "fn wait() { while false { print(1) } }\n",
+            // 尾调用已判定为 void 的用户函数
+            "fn b() { print(1) }\nfn a() { b() }\n",
+            // lambda 里的 return 属于 lambda，不属于这个函数
+            "fn f() { let g = (x) => { return x } }\n",
+        ] {
+            let found = missing(src);
+            assert!(found.is_empty(), "{src:?} 应当豁免：{found:?}");
+        }
+    }
+
+    #[test]
+    fn block_tail_value_or_value_return_requires_annotation() {
+        // 这些形态后端都会落成 return：块尾表达式语句、if 分支尾巴、带值 return。
+        for src in [
+            "fn f() {\n    1\n}\n",
+            "fn pick(c: Boolean) { if c { 1 } else { 2 } }\n",
+            "fn f() { return 1 }\n",
+            "fn f() {\n    let x = 1\n    x\n}\n",
+        ] {
+            let found = missing(src);
+            assert_eq!(found.len(), 1, "{src:?} 应当要求标注：{found:?}");
+        }
+    }
+
+    #[test]
+    fn mutual_unannotated_chain_is_not_void_and_is_reported() {
+        // 互相尾调收敛到「都不是 void」：两条都要标注，别只报一条。
+        let found = missing("fn a() { b() }\nfn b() { a() }\n");
+        assert_eq!(found.len(), 2, "{found:?}");
     }
 }
 
