@@ -1,0 +1,26 @@
+// intent: String.trim / String.replace（docs/stdlib/core/text.md 已登记，两个后端原先拒绝）
+// shows: 去首尾空白 / 字面替换全部出现 / 空模式按码点边界插入 / 与插值拼接共用同一份运行时
+let s = "  hi  "
+print(s.trim())
+print(s.trim().count(.inByte))
+
+print("hello world".replace("world", "there"))
+print("a-b-c".replace("-", "+"))
+// 只替换不重叠的出现（与解释器的 str::replace 同形）
+print("aaa".replace("aa", "b"))
+// 空模式：每个码点边界插一次，首尾也算
+print("abc".replace("", "-"))
+// 找不到就原样返回
+print("abc".replace("z", "y"))
+
+// 全空白 → 空串；空串的 trim 也是空串
+print("   ".trim().count(.inByte))
+print("".trim().count(.inByte))
+
+// 多字节文本：trim 只去首尾，不碰中间
+print("  héllo  ".trim())
+print("  héllo  ".trim().count(.inGrapheme))
+
+// 结果照常参与插值 / 拼接
+let name = "  ada  "
+print("[{name.trim()}] ".trim() + name.trim())

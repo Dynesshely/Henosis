@@ -8240,6 +8240,23 @@ impl<'a> Generator<'a> {
                 ));
                 Ok((out, "i8*".to_string()))
             }
+            // `.trim()` / `.replace(old, new)`：与 C 侧同一份运行时（text.md 登记的签名）。
+            ("i8*", "trim") => {
+                self.declare("declare i8* @hi_str_trim(i8*)");
+                let out = self.temp();
+                self.line(format!("{out} = call i8* @hi_str_trim(i8* {receiver_code})"));
+                Ok((out, "i8*".to_string()))
+            }
+            ("i8*", "replace") => {
+                let pattern = self.method_arg(args, 0, "replace 需要被替换的文本")?;
+                let replacement = self.method_arg(args, 1, "replace 需要替换后的文本")?;
+                self.declare("declare i8* @hi_str_replace(i8*, i8*, i8*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i8* @hi_str_replace(i8* {receiver_code}, i8* {pattern}, i8* {replacement})"
+                ));
+                Ok((out, "i8*".to_string()))
+            }
             // `Err(e)` 绑定的 `e` 就是文本本身（C 后端同口径），`message()` 恒等。
             ("i8*", "message") => Ok((receiver_code, "i8*".to_string())),
             // `JsonError` 的 `message()`：就是它的 `message` 字段（C 侧同一张表）。

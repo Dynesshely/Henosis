@@ -120,6 +120,9 @@ const COVERED: &[&str] = &[
     // switch 模式在 MIR 里三种语义分开：文本主语上的裸名字（`Value::Variant`）
     // 恒不命中，字面量与 `.name` 才按内容比较。
     "51-switch-text-subject.henosis",
+    // `String.trim` / `String.replace`：文档早已登记（`docs/stdlib/core/text.md`），
+    // 两个后端原先明确报错。运行时与解释器的 `str::trim` / `str::replace` 同语义。
+    "52-text-trim-replace.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。
