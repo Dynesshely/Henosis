@@ -2361,7 +2361,7 @@ impl Generator {
                 }
                 self.emit_value(value)
             }
-            Value::List { items, .. } => self.emit_list(items),
+            Value::List { items, origin } => self.emit_list(items, origin),
             // 插值有两种生成形态，取决于**位置**：
             // - 值位置（`let s = "...{x}..."`）：format 池表达式，见 emit_interpolation_value；
             // - print 位置：展开成一串 `hi_print_*(...); hi_nl();`，见 emit_interpolation。
@@ -4247,6 +4247,18 @@ impl Generator {
                 crate::ir::ListInit::Filled { len, value } => {
                     self.collect_value_map_value_lambdas(len, mir, found);
                     self.collect_value_map_value_lambdas(value, mir, found);
+                }
+                crate::ir::ListInit::Composed { len, started, fill, ended } => {
+                    self.collect_value_map_value_lambdas(len, mir, found);
+                    for value in started {
+                        self.collect_value_map_value_lambdas(value, mir, found);
+                    }
+                    if let Some(value) = fill {
+                        self.collect_value_map_value_lambdas(value, mir, found);
+                    }
+                    for value in ended {
+                        self.collect_value_map_value_lambdas(value, mir, found);
+                    }
                 }
                 crate::ir::ListInit::Holes(holes) => {
                     for hole in holes.iter().flatten() {
@@ -6194,7 +6206,58 @@ impl Generator {
     ///
     /// 只有「全部元素都是整数字面量」这一种形态走这条路；其它形态（变量、字符串、
     /// `[ ... n ]` 等）明确报错——它们是下一刀的活。
-    fn emit_list(&mut self, init: &crate::ir::ListInit) -> Result<String, String> {
+    fn emit_list(
+        &mut self,
+        init: &crate::ir::ListInit,
+        origin: &crate::ir::Origin,
+    ) -> Result<String, String> {
+        // 段修饰符（0038）：started / fill / ended。
+        //
+        // N 可能是运行期值，所以「段总长 > N」只能落成**运行期**检查，并带源码行号
+        // （与解释器 stderr 的「行号: 消息」同口径，也比照 clamp 那次的教训）。
+        // 中间段没写 filled 时保持 hi_list_zeroed 的零值——与 `[ ... n ]` 一致，
+        // 不是复制 started 的末元素。
+        if let crate::ir::ListInit::Composed {
+            len,
+            started,
+            fill,
+            ended,
+        } = init
+        {
+            let count_code = self.emit_value(len)?;
+            let count = self.fresh_temp();
+            self.line(format!("hi_int {count} = {count_code};"));
+            let line = self.line_of_origin(origin).unwrap_or(0);
+            let started_len = started.len();
+            let ended_len = ended.len();
+            self.line(format!(
+                "if ({started_len} + {ended_len} > {count}) hi_runtime_error({line}, \"定长列表的 started 与 ended 总长超过容量\");"
+            ));
+            let items = self.fresh_temp();
+            self.line(format!("hi_int *{items} = hi_list_zeroed({count});"));
+            for (index, value) in started.iter().enumerate() {
+                let rendered = self.emit_value(value)?;
+                self.line(format!("{items}[{index}] = {rendered};"));
+            }
+            for (offset, value) in ended.iter().enumerate() {
+                let rendered = self.emit_value(value)?;
+                self.line(format!(
+                    "{items}[{count} - {ended_len} + {offset}] = {rendered};"
+                ));
+            }
+            if let Some(fill_value) = fill {
+                // 初值只求值一次（与 `filled with` 的 0028 同一条规则）：直接把它写进
+                // 循环体会让每轮都重算一次表达式，带副作用时静默变成 N 次。
+                let rendered = self.emit_value(fill_value)?;
+                let seed = self.fresh_temp();
+                self.line(format!("hi_int {seed} = {rendered};"));
+                let index = self.fresh_temp();
+                self.line(format!(
+                    "for (hi_int {index} = {started_len}; {index} < {count} - {ended_len}; {index}++) {items}[{index}] = {seed};"
+                ));
+            }
+            return Ok(format!("(hi_ilist){{ {count}, {items} }}"));
+        }
         // `[ ... n ]`：定长零值列表 → `(hi_ilist){ n, hi_list_zeroed(n) }`（旧路径同形）。
         if let crate::ir::ListInit::Sized(len) = init {
             let count = self.emit_value(len)?;

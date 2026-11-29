@@ -1042,6 +1042,16 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// 段修饰符（0038）的元素只支持整数：两个原生后端都落成整数列表，
+    /// 解释器若接受文本 / 布尔，三路就会在**同一份源码**上给出不同结果。
+    fn segment_element(value: Value, start: usize, interp: &Self) -> R<Value> {
+        if matches!(value, Value::Int(_)) {
+            Ok(value)
+        } else {
+            Err(interp.err(start, "定长列表的段修饰符目前只支持整数元素"))
+        }
+    }
+
     fn err(&self, start: usize, message: impl Into<String>) -> RuntimeError {
         // start 是 token 下标，转成字节偏移再算行号
         let byte = self
@@ -2057,6 +2067,11 @@ fn node_span(node: &Node) -> usize {
                 Ok(Value::Map(entries))
             }
             NodeKind::ListFill => {
+                // 结构错误（重复 / started 后缀不是列表字面量 / 缺初值）是编译期错误，
+                // 解释器同样要在求值前拒绝（`henosis run` 也不看 parse 的 diags）。
+                if let Some(message) = crate::parser::list_fill_error(node) {
+                    return Err(self.err(node.start, message));
+                }
                 let length = match node.children.first() {
                     Some(child) => self.eval(child)?,
                     None => {
@@ -2075,19 +2090,110 @@ fn node_span(node: &Node) -> usize {
                         ))
                     }
                 };
-                // 元素类型未知时按 Integer 的零值填充（见 0004「定长空列表」）
-                let Some(seed_node) = node.children.get(1) else {
+                // 段修饰符（0038）：filled / started / ended。判据是 node.text 的标签表，
+                // 与 children[1..] 一一对应（parser::list_fill_tags）。
+                let tags = crate::parser::list_fill_tags(node);
+                if tags.is_empty() {
+                    // 元素类型未知时按 Integer 的零值填充（见 0004「定长空列表」）
                     return Ok(Value::list(vec![Value::Int(0); count]));
+                }
+                // 只有 `filled with` 时保持 0028 的既有语义：初值可以是任意
+                // **非引用**值（Boolean 列表也在用这条），不受段修饰符的整数限制。
+                if tags.len() == 1 && tags[0] == "filled" {
+                    let Some(seed_node) = node.children.get(1) else {
+                        return Err(self.err(node.start, "filled with 缺少初值表达式"));
+                    };
+                    let seed = self.eval(seed_node)?;
+                    if matches!(seed, Value::List(_) | Value::Map(_) | Value::Record { .. }) {
+                        return Err(self.err(
+                            seed_node.start,
+                            "filled with 的初值是引用类型，所有槽会共享同一个对象；\n                                     需要独立副本请写 filled with <值>.clone()".to_string(),
+                        ));
+                    }
+                    return Ok(Value::list(vec![seed; count]));
+                }
+                // 求值顺序归一化成 started → fill → ended（与 lower 的 IR 顺序、
+                // 两个后端的发射顺序一致）：修饰符的**书写顺序**不影响语义，
+                // 但带副作用的元素表达式仍需要一个确定的次序。
+                let mut started_node = None;
+                let mut fill_node = None;
+                let mut ended_node = None;
+                for (tag, child) in tags.iter().zip(node.children.iter().skip(1)) {
+                    match *tag {
+                        "filled" => fill_node = Some(child),
+                        "started" => started_node = Some(child),
+                        "ended" => ended_node = Some(child),
+                        _ => {}
+                    }
+                }
+                let mut started = Vec::new();
+                for item in started_node
+                    .map(|list| list.children.as_slice())
+                    .unwrap_or_default()
+                {
+                    let value = self.eval(item)?;
+                    let value = Self::segment_element(value, item.start, self)?;
+                    started.push(value);
+                }
+                let fill = match fill_node {
+                    Some(seed_node) => {
+                        let seed = self.eval(seed_node)?;
+                        if matches!(seed, Value::List(_) | Value::Map(_) | Value::Record { .. }) {
+                            return Err(self.err(
+                                seed_node.start,
+                                "filled with 的初值是引用类型，所有槽会共享同一个对象；\n                                     需要独立副本请写 filled with <值>.clone()".to_string(),
+                            ));
+                        }
+                        Self::segment_element(seed.clone(), seed_node.start, self)?;
+                        Some(seed)
+                    }
+                    None => None,
                 };
-                // 初值只求值一次，然后复制到每个槽（见 0028）
-                let seed = self.eval(seed_node)?;
-                if matches!(seed, Value::List(_) | Value::Map(_) | Value::Record { .. }) {
+                let mut ended = Vec::new();
+                for item in ended_node
+                    .map(|list| list.children.as_slice())
+                    .unwrap_or_default()
+                {
+                    let value = self.eval(item)?;
+                    let value = Self::segment_element(value, item.start, self)?;
+                    ended.push(value);
+                }
+                // 运行期边界（0038 第七节）：N 可能是运行期值，所以段总长与容量的
+                // 关系只能在这里判定。**必须带行号**——报错位置是列表起点所在行
+                // （node.start），与两个后端生成的 hi_runtime_error(line, …) 同口径。
+                if started.len() + ended.len() > count {
                     return Err(self.err(
-                        seed_node.start,
-                        "filled with 的初值是引用类型，所有槽会共享同一个对象；\n                                     需要独立副本请写 filled with <值>.clone()".to_string(),
+                        node.start,
+                        "定长列表的 started 与 ended 总长超过容量",
                     ));
                 }
-                Ok(Value::list(vec![seed; count]))
+                // 「filled 多余」的解释器对应项：N 是**字面量**时才判定得出来，
+                // 与 lower 的编译期检查同一条件、同一文案（0038 第七节的时机划分）。
+                let len_is_literal = node
+                    .children
+                    .first()
+                    .is_some_and(|child| child.kind == NodeKind::Literal);
+                if fill.is_some() && len_is_literal && started.len() + ended.len() == count {
+                    return Err(self.err(
+                        node.start,
+                        "定长列表没有可填充的区间：started 与 ended 已经占满容量，filled with 不会生效",
+                    ));
+                }
+                let mut items = vec![Value::Int(0); count];
+                let started_len = started.len();
+                for (index, value) in started.into_iter().enumerate() {
+                    items[index] = value;
+                }
+                let ended_len = ended.len();
+                for (offset, value) in ended.into_iter().enumerate() {
+                    items[count - ended_len + offset] = value;
+                }
+                if let Some(seed) = fill {
+                    for slot in items.iter_mut().take(count - ended_len).skip(started_len) {
+                        *slot = seed.clone();
+                    }
+                }
+                Ok(Value::list(items))
             }
             NodeKind::List => {
                 // 空槽 = 元素类型的零值（0004:46 / SYN-19）：Integer→0、Number→0.0、

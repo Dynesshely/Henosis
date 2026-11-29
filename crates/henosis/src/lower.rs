@@ -3192,6 +3192,18 @@ impl<'a> Lowerer<'a> {
                     Self::encode_value_names(len);
                     Self::encode_value_names(value);
                 }
+                crate::ir::ListInit::Composed { len, started, fill, ended } => {
+                    Self::encode_value_names(len);
+                    for value in started {
+                        Self::encode_value_names(value);
+                    }
+                    if let Some(value) = fill {
+                        Self::encode_value_names(value);
+                    }
+                    for value in ended {
+                        Self::encode_value_names(value);
+                    }
+                }
                 crate::ir::ListInit::Holes(items) => {
                     for item in items {
                         if let Some(value) = item {
@@ -3412,6 +3424,9 @@ impl<'a> Lowerer<'a> {
                     .first()
                     .and_then(Self::literal_init_ty)
                     .unwrap_or(Ty::Int),
+                // 段修饰符（0038）今天只承载整数元素：段内元素 / filled 初值在
+                // 下降阶段已按「整数元素」校验过，这里不再逐元素猜类型。
+                crate::ir::ListInit::Composed { .. } => Ty::Int,
                 _ => Ty::Int,
             }))),
             // V 由 entry **值的形态**定，不再是写死的 Int。
@@ -3572,25 +3587,122 @@ impl<'a> Lowerer<'a> {
     /// `[ ... n ]` 的 children 是长度表达式；`filled with v` 时多一个初值。
     /// 注意判据是**子节点个数**，不是 text——text 里两种形态都含 `...`。
     fn lower_list_fill(&mut self, node: &Node) -> R<Value> {
+        // 结构错误（重复 / started 后缀不是列表字面量 / 缺初值）是编译期错误，
+        // 必须在任何求值前拒绝——`henosis build` 不看 parse 的 diags（main.rs 的事）。
+        if let Some(message) = crate::parser::list_fill_error(node) {
+            return Err(self.err(node, message));
+        }
         let len = node
             .children
             .first()
             .ok_or_else(|| self.err(node, "[ ... n ] 缺少长度"))?;
         let len = self.lower_value(len)?;
-        let items = match node.children.get(1) {
-            Some(value) => {
-                let value = self.lower_value(value)?;
-                crate::ir::ListInit::Filled {
+        let origin = self.origin_of(node);
+        let tags = crate::parser::list_fill_tags(node);
+        if tags.is_empty() {
+            return Ok(Value::List {
+                items: crate::ir::ListInit::Sized(Box::new(len)),
+                origin,
+            });
+        }
+        // 只有 `filled with` 时保持 0028 的既有变体与语义：初值可以是任意
+        // **非引用**值（`[ ... n ] filled with false` 得到 Boolean 列表），
+        // 不受段修饰符「整数元素」的限制。
+        if tags.len() == 1 && tags[0] == "filled" {
+            let value_node = node
+                .children
+                .get(1)
+                .ok_or_else(|| self.err(node, "filled with 缺少初值表达式"))?;
+            let value = self.lower_value(value_node)?;
+            return Ok(Value::List {
+                items: crate::ir::ListInit::Filled {
                     len: Box::new(len),
                     value: Box::new(value),
+                },
+                origin,
+            });
+        }
+        // 按标签取三段。**归一化顺序是 started / fill / ended**（与源码里修饰符的
+        // 书写顺序无关，0038 第一节「顺序不影响语义」）——两个后端也按这个顺序求值，
+        // 解释器（eval.rs）同样按这个顺序求值，三路的副作用次序因此一致。
+        let mut started_node: Option<&Node> = None;
+        let mut fill_node: Option<&Node> = None;
+        let mut ended_node: Option<&Node> = None;
+        for (tag, child) in tags.iter().zip(node.children.iter().skip(1)) {
+            match *tag {
+                "filled" => fill_node = Some(child),
+                "started" => started_node = Some(child),
+                "ended" => ended_node = Some(child),
+                _ => {}
+            }
+        }
+        let mut started = Vec::new();
+        for item in started_node
+            .map(|list| list.children.as_slice())
+            .unwrap_or_default()
+        {
+            let value = self.lower_value(item)?;
+            self.check_segment_element(&value, item)?;
+            started.push(value);
+        }
+        let mut ended = Vec::new();
+        for item in ended_node
+            .map(|list| list.children.as_slice())
+            .unwrap_or_default()
+        {
+            let value = self.lower_value(item)?;
+            self.check_segment_element(&value, item)?;
+            ended.push(value);
+        }
+        let fill = match fill_node {
+            Some(value_node) => {
+                let value = self.lower_value(value_node)?;
+                self.check_segment_element(&value, value_node)?;
+                Some(Box::new(value))
+            }
+            None => None,
+        };
+        // 编译期边界（0038 第三节）：元素个数编译期已知，所以「写了 filled 却没有
+        // 可填区间」只在 N 是**整数字面量**时才判定得出来（N 是运行期值时无从判断，
+        // 那时 filled 的作用区间长度为 0，静默不生效——这是 ADR 明说的两个时机）。
+        // 段总长超过容量不在这里判：N 可能是运行期值，那条一律落到运行期检查。
+        if fill.is_some() {
+            if let Value::Literal(crate::ir::Literal::Int(n)) = &len {
+                let occupied = started.len() + ended.len();
+                if *n >= 0 && occupied == *n as usize {
+                    return Err(self.err(
+                        node,
+                        "定长列表没有可填充的区间：started 与 ended 已经占满容量，filled with 不会生效",
+                    ));
                 }
             }
-            None => crate::ir::ListInit::Sized(Box::new(len)),
-        };
+        }
         Ok(Value::List {
-            items,
-            origin: self.origin_of(node),
+            items: crate::ir::ListInit::Composed {
+                len: Box::new(len),
+                started,
+                fill,
+                ended,
+            },
+            origin,
         })
+    }
+
+    /// 段修饰符目前只承载整数元素（两个后端都落成 `hi_ilist`）。
+    ///
+    /// 只拒绝「明确不是整数」的字面量形态；表达式 / 变量的类型留给生成侧——
+    /// 那里若真不是整数，C / LLVM 会各自明确报错，而不是静默截断。
+    fn check_segment_element(&self, value: &Value, node: &Node) -> R<()> {
+        match Self::literal_init_ty(value) {
+            Some(Ty::Int) | None => Ok(()),
+            Some(other) => Err(self.err(
+                node,
+                format!(
+                    "定长列表的段修饰符目前只支持整数元素，这里是 {}",
+                    other.describe()
+                ),
+            )),
+        }
     }
 
     /// `[a, b]` / `[ ... n ]` / `[ ... n ] filled with v` / `[ , , ]`。

@@ -930,6 +930,18 @@ impl<'a> Generator<'a> {
                     self.collect_value_map_value_lambdas(len, found);
                     self.collect_value_map_value_lambdas(value, found);
                 }
+                crate::ir::ListInit::Composed { len, started, fill, ended } => {
+                    self.collect_value_map_value_lambdas(len, found);
+                    for value in started {
+                        self.collect_value_map_value_lambdas(value, found);
+                    }
+                    if let Some(value) = fill {
+                        self.collect_value_map_value_lambdas(value, found);
+                    }
+                    for value in ended {
+                        self.collect_value_map_value_lambdas(value, found);
+                    }
+                }
                 crate::ir::ListInit::Holes(holes) => {
                     for hole in holes.iter().flatten() {
                         self.collect_value_map_value_lambdas(hole, found);
@@ -3371,7 +3383,7 @@ impl<'a> Generator<'a> {
                 Ok(self.retype_to_value_kind(*slot, &ty, temp))
             }
             // 列表字面量（`[a, b]` / `[ ... n ]`）：落成 `%hi_ilist` 聚合。
-            Value::List { items, .. } => self.emit_list(items),
+            Value::List { items, origin } => self.emit_list(items, origin),
             // 映射字面量（`{ "k": v }`）：落成 `%hi_map` 聚合。
             Value::Map { entries, .. } => self.emit_map(entries),
             // 下标读写走「取元素指针再 load / store」，不重新实现一遍边界逻辑。
@@ -5582,7 +5594,11 @@ impl<'a> Generator<'a> {
     ///
     /// 元素数组一律走**堆**：列表是共享引用（24-alias 里 `alias[0] = 9` 要改到
     /// `r` 看到的那份），栈上的静态数组做不到，也会在循环里被反复覆盖。
-    fn emit_list(&mut self, init: &ListInit) -> Result<(String, String), String> {
+    fn emit_list(
+        &mut self,
+        init: &ListInit,
+        origin: &crate::ir::Origin,
+    ) -> Result<(String, String), String> {
         match init {
             ListInit::Sized(len) => {
                 let (count, count_ty) = self.emit_value(len)?;
@@ -5605,6 +5621,116 @@ impl<'a> Generator<'a> {
                 self.line(format!(
                     "{items} = call i64* @hi_list_filled(i64 {count}, i64 {seed})"
                 ));
+                Ok((
+                    self.build_sequence("%hi_ilist", &[("i64", &count), ("i64*", &items)]),
+                    "%hi_ilist".to_string(),
+                ))
+            }
+            // 段修饰符（0038）：started / fill / ended。
+            //
+            // N 可能是运行期值，所以「段总长 > N」落成**运行期**检查，行号取列表
+            // 节点自己的源码行（与解释器 / C 后端同口径）。中间段未写 filled 时
+            // 保持 hi_list_zeroed 的零值——与 `[ ... n ]` 一致。
+            ListInit::Composed {
+                len,
+                started,
+                fill,
+                ended,
+            } => {
+                let (count_code, count_ty) = self.emit_value(len)?;
+                let count = self.promote(count_code, &count_ty, "i64")?;
+                let started_len = started.len();
+                let ended_len = ended.len();
+                let line = self.source_line(origin);
+                self.block_seq += 1;
+                let fail_label = format!("segfail{}", self.block_seq);
+                self.block_seq += 1;
+                let ok_label = format!("segok{}", self.block_seq);
+                let short = self.temp();
+                self.line(format!(
+                    "{short} = icmp slt i64 {count}, {}",
+                    started_len + ended_len
+                ));
+                self.line(format!(
+                    "br i1 {short}, label %{fail_label}, label %{ok_label}"
+                ));
+                self.line(format!("{fail_label}:"));
+                let (message, _) =
+                    self.emit_text_value("定长列表的 started 与 ended 总长超过容量");
+                self.declare("declare void @hi_runtime_error(i64, i8*)");
+                self.line(format!(
+                    "call void @hi_runtime_error(i64 {line}, i8* {message})"
+                ));
+                self.line("unreachable".to_string());
+                self.line(format!("{ok_label}:"));
+                self.declare("declare i64* @hi_list_zeroed(i64)");
+                let items = self.temp();
+                self.line(format!("{items} = call i64* @hi_list_zeroed(i64 {count})"));
+                for (offset, value) in started.iter().enumerate() {
+                    let (rendered, rendered_ty) = self.emit_value(value)?;
+                    let rendered = self.promote(rendered, &rendered_ty, "i64")?;
+                    let pointer = self.temp();
+                    self.line(format!(
+                        "{pointer} = getelementptr i64, i64* {items}, i64 {offset}"
+                    ));
+                    self.line(format!("store i64 {rendered}, i64* {pointer}"));
+                }
+                if ended_len > 0 {
+                    let base = self.temp();
+                    self.line(format!("{base} = sub i64 {count}, {ended_len}"));
+                    for (offset, value) in ended.iter().enumerate() {
+                        let (rendered, rendered_ty) = self.emit_value(value)?;
+                        let rendered = self.promote(rendered, &rendered_ty, "i64")?;
+                        let index = self.temp();
+                        self.line(format!("{index} = add i64 {base}, {offset}"));
+                        let pointer = self.temp();
+                        self.line(format!(
+                            "{pointer} = getelementptr i64, i64* {items}, i64 {index}"
+                        ));
+                        self.line(format!("store i64 {rendered}, i64* {pointer}"));
+                    }
+                }
+                if let Some(fill_value) = fill {
+                    // 初值只求值一次（0028 同一条规则）：落进入口块的槽，循环里只 load。
+                    let (rendered, rendered_ty) = self.emit_value(fill_value)?;
+                    let rendered = self.promote(rendered, &rendered_ty, "i64")?;
+                    let seed = self.scratch("i64");
+                    self.line(format!("store i64 {rendered}, i64* {seed}"));
+                    // 中间段 [started_len, count - ended_len)：上界运行期才知道，
+                    // 用入口块的游标槽写一个条件循环（不在循环体里 alloca）。
+                    let cursor = self.scratch("i64");
+                    self.line(format!("store i64 {started_len}, i64* {cursor}"));
+                    let bound = self.temp();
+                    self.line(format!("{bound} = sub i64 {count}, {ended_len}"));
+                    self.block_seq += 1;
+                    let cond_label = format!("segcond{}", self.block_seq);
+                    self.block_seq += 1;
+                    let body_label = format!("segbody{}", self.block_seq);
+                    self.block_seq += 1;
+                    let done_label = format!("segdone{}", self.block_seq);
+                    self.line(format!("br label %{cond_label}"));
+                    self.line(format!("{cond_label}:"));
+                    let index = self.temp();
+                    self.line(format!("{index} = load i64, i64* {cursor}"));
+                    let more = self.temp();
+                    self.line(format!("{more} = icmp slt i64 {index}, {bound}"));
+                    self.line(format!(
+                        "br i1 {more}, label %{body_label}, label %{done_label}"
+                    ));
+                    self.line(format!("{body_label}:"));
+                    let pointer = self.temp();
+                    self.line(format!(
+                        "{pointer} = getelementptr i64, i64* {items}, i64 {index}"
+                    ));
+                    let value = self.temp();
+                    self.line(format!("{value} = load i64, i64* {seed}"));
+                    self.line(format!("store i64 {value}, i64* {pointer}"));
+                    let next = self.temp();
+                    self.line(format!("{next} = add i64 {index}, 1"));
+                    self.line(format!("store i64 {next}, i64* {cursor}"));
+                    self.line(format!("br label %{cond_label}"));
+                    self.line(format!("{done_label}:"));
+                }
                 Ok((
                     self.build_sequence("%hi_ilist", &[("i64", &count), ("i64*", &items)]),
                     "%hi_ilist".to_string(),
