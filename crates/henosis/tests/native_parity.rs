@@ -1040,8 +1040,11 @@ fn top_level_values_referenced_only_as_call_arguments_become_globals() {
 /// 「returning 'void' from a function with incompatible result type 'const char *'」，
 /// LLVM 侧报「无法把 void 提升到 i8*」。解释器一直是 1。
 ///
-/// 判据同样是解释器：两路都必须是 1。同时钉住「有返回值但没标注」的既有行为
-/// （`fn text() { "hi" }` 仍按 Text），那是 (c) 方案刻意不改的部分。
+/// 判据同样是解释器：两路都必须是 1。
+///
+/// 无返回标注的 **void** 函数照旧不需要标注（ADR 0039 的豁免：块尾只做副作用 /
+/// 尾调 void 函数）。而「块尾是值」的函数——下面那个 `text`——0039 之后**必须**写
+/// 标注：不写就只能兜底成 `Text`，那是「猜对了也还是猜」的错值源头。
 const VOID_TAIL: &str = r#"fn show() {
     print(1)
 }
@@ -1056,8 +1059,8 @@ fn relay() {
     show()
 }
 
-// 有返回值但没标注：仍按尾表达式的类型（既有行为，不能被 (c) 顺手改掉）
-fn text() {
+// 有返回值：必须写标注（0039）。`-> Text` 与旧兜底的结论相同，区别是不再靠猜。
+fn text() -> Text {
     "hi"
 }
 

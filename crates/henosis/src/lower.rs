@@ -1352,11 +1352,8 @@ impl<'a> Lowerer<'a> {
     /// 第一条无参的 `main` 函数声明。带参数的 `main(x)` 不是入口，
     /// 仍按普通函数发射。
     fn user_main_position(root: &Node) -> Option<usize> {
-        root.children.iter().position(|item| {
-            item.kind == NodeKind::Fn
-                && item.text.as_deref() == Some("main")
-                && !item.children.iter().any(|child| child.kind == NodeKind::Param)
-        })
+        // 判据只有一份：`check::is_entry_main`（0039 的「main() 不要求标注」也用它）。
+        root.children.iter().position(crate::check::is_entry_main)
     }
 
     /// 收齐顶层函数的形参默认值：产物名 → （签名, 默认值表达式）。
@@ -1622,7 +1619,8 @@ impl<'a> Lowerer<'a> {
 
     /// 结算所有**无返回标注的顶层函数**的返回类型（`8883c97` 的 MIR 版）。
     ///
-    /// 判据与旧直译的 `cbackend.rs` 的 `return_ctype` / `tail_is_unit_expr` 逐条对齐：
+    /// 「块尾只做副作用 → void」这条判据**只有一份**，在 `check::unannotated_void_fns`：
+    /// `check` 层要求「非 void 必须写标注」（ADR 0039），用的是同一张表。这里只负责：
     ///
     /// - 块尾只做副作用（`print` / `write` / `Log.setLevel` / 已判定为 void 的用户函数）
     ///   → `NoneTy`（C 侧 `void`）；
@@ -1631,127 +1629,25 @@ impl<'a> Lowerer<'a> {
     /// **为什么是「先全体结算」而不是「下降到谁算谁」**：`fn a() { b() }` 里 a 的
     /// 返回类型取决于 b，而 b 可以写在 a 后面。按源码顺序结算时，a 会先被定成
     /// `Text`（还看不到 b），b 再定成 `NoneTy`——两段互相矛盾的结论。
-    /// 旧路径靠「预登记一遍、发原型时再算一遍」把 a 纠正过来，这里直接取那个
-    /// 固定点：**只允许把 `Text` 提升成 `NoneTy`，反复到不再变化**。
+    /// 共享判据取的是那个固定点：**只允许把「有值」提升成 void，反复到不再变化**，
+    /// 所以结果与声明顺序无关。
     ///
-    /// 互相调用（`a` 尾调 `b`、`b` 尾调 `a`）收敛到「都不是 void」——与旧路径
-    /// 的顺序结算结果一致（两条都落在默认的 `const char*`）。
+    /// ADR 0039 之后这条兜底**正常程序走不到**：非 void 的无标注函数在 `check` 层与
+    /// `check_before_lowering` 处都已经明确报错。它保留下来是给直接调 `Lowerer`
+    /// 的调用方（单测、工具）用的，行为与改动前逐条一致。
     fn settle_unannotated_returns(&self, root: &Node) -> HashMap<usize, Ty> {
+        let voids = crate::check::unannotated_void_fns(root);
         let mut all: Vec<&Node> = Vec::new();
-        Self::collect_fn_nodes(root, &mut all);
-        // 只有**无返回标注**的才需要结算。注解是用户写下的事实，直接压过推断。
-        let candidates: Vec<&Node> = all
-            .into_iter()
+        crate::check::collect_fn_nodes(root, &mut all);
+        // 判据仍是「`lower` 解不出返回类型」（`-> List` 这种缺实参的注解也解不出），
+        // 与共享表的口径不同：共享表只看「有没有写标注」，那是 0039 的规则口径。
+        all.into_iter()
             .filter(|node| matches!(self.return_type_of(node), Ty::Unknown))
-            .collect();
-        if candidates.is_empty() {
-            return HashMap::new();
-        }
-        // 重名的（重载）不参与「尾调用的是不是 void 函数」的判定：
-        // 旧路径按 mangling 后的名字登记、按源码名查表，重载调用本来就查不到。
-        let mut name_count: HashMap<&str, usize> = HashMap::new();
-        for node in &candidates {
-            if let Some(name) = node.text.as_deref() {
-                *name_count.entry(name).or_insert(0) += 1;
-            }
-        }
-        let mut void_names: HashSet<String> = HashSet::new();
-        let mut settled: HashMap<usize, bool> = HashMap::new();
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for node in &candidates {
-                if settled.get(&node.start).copied().unwrap_or(false) {
-                    continue;
-                }
-                if !Self::tail_is_unit_call(node, &void_names) {
-                    settled.entry(node.start).or_insert(false);
-                    continue;
-                }
-                settled.insert(node.start, true);
-                changed = true;
-                if let Some(name) = node.text.as_deref() {
-                    if name_count.get(name).copied().unwrap_or(0) == 1 {
-                        void_names.insert(name.to_string());
-                    }
-                }
-            }
-        }
-        settled
-            .into_iter()
-            .map(|(start, is_void)| {
-                let ty = if is_void { Ty::NoneTy } else { Ty::Text };
-                (start, ty)
+            .map(|node| {
+                let ty = if voids.contains(&node.start) { Ty::NoneTy } else { Ty::Text };
+                (node.start, ty)
             })
             .collect()
-    }
-
-    /// 收集整棵树里的函数节点（顶层 `fn` 与类型 / extend 里的方法都算）。
-    fn collect_fn_nodes<'n>(node: &'n Node, out: &mut Vec<&'n Node>) {
-        if node.kind == NodeKind::Fn {
-            out.push(node);
-        }
-        for child in &node.children {
-            Self::collect_fn_nodes(child, out);
-        }
-    }
-
-    /// 函数体的**块尾**是不是「只做副作用」的调用（判据与 `cbackend.rs` 的 `tail_is_unit_expr` 同一份）。
-    fn tail_is_unit_call(node: &Node, void_names: &HashSet<String>) -> bool {
-        let Some(body) = crate::eval::body_for(node) else {
-            return false;
-        };
-        let mut tail = body;
-        loop {
-            match tail.kind {
-                NodeKind::Block => match tail.children.last() {
-                    Some(last) => tail = last,
-                    None => return false,
-                },
-                NodeKind::ExprStmt => match tail.children.first() {
-                    Some(inner) => tail = inner,
-                    None => return false,
-                },
-                _ => break,
-            }
-        }
-        Self::expr_is_unit_call(tail, void_names)
-    }
-
-    /// 这个表达式求值后是不是 Unit（没有值可返回）。
-    fn expr_is_unit_call(expr: &Node, void_names: &HashSet<String>) -> bool {
-        if expr.kind != NodeKind::Call {
-            return false;
-        }
-        let Some(callee) = expr.children.first() else {
-            return false;
-        };
-        match callee.kind {
-            NodeKind::Name => {
-                let name = callee.text.clone().unwrap_or_default();
-                name == "print" || name == "write" || void_names.contains(&name)
-            }
-            NodeKind::Member => {
-                let base = callee
-                    .children
-                    .first()
-                    .and_then(|receiver| receiver.text.clone())
-                    .unwrap_or_default();
-                let method = crate::overload::canonical_fn_name(
-                    callee
-                        .text
-                        .clone()
-                        .unwrap_or_default()
-                        .trim_start_matches("?.")
-                        .trim_start_matches('.'),
-                );
-                if base == "Log" && method == "setLevel" {
-                    return true;
-                }
-                void_names.contains(&method)
-            }
-            _ => false,
-        }
     }
 
     /// 这个节点是不是 `return <expr>`（`return` 在 AST 里是 `Unary`，text 为 "return"）。
@@ -1860,7 +1756,10 @@ impl<'a> Lowerer<'a> {
         Ok(Block { stmts, tail })
     }
 
-    fn is_expression_kind(node: &Node) -> bool {
+    /// 这个节点在块尾算不算「表达式」（会落成块的值）。
+    ///
+    /// `pub(crate)`：`check` 的 void 判定要按同一条口径认「块尾有没有值」。
+    pub(crate) fn is_expression_kind(node: &Node) -> bool {
         matches!(
             node.kind,
             NodeKind::Literal
@@ -4312,6 +4211,14 @@ fn check_before_lowering(src: &str, tokens: &[Token], root: &Node) -> R<()> {
     if let Some(error) = crate::check::partition_errors(root).first() {
         return Err(check_error_at(src, tokens, error.start, error.message.clone()));
     }
+    // 3. 非 void 函数必须写返回类型标注（ADR 0039）。规则同样只有
+    //    `check::missing_return_type_errors` 一份实现——`henosis check` / lint / LSP
+    //    与两条原生腿因此给出同一句话。没有这一条，`fn add3(a, b) => a + b` 会被
+    //    兜底结算成 `Text`，用户拿到的是 C 编译器的
+    //    「incompatible integer to pointer conversion」或者 LLVM 的「i64 -> i8*」。
+    if let Some(error) = crate::check::missing_return_type_errors(root).into_iter().next() {
+        return Err(check_error_at(src, tokens, error.start, error.message));
+    }
     Ok(())
 }
 
@@ -4376,6 +4283,19 @@ mod tests {
 
     fn lower(src: &str) -> Mir {
         lower_source(src).unwrap_or_else(|error| panic!("下降失败: {error}"))
+    }
+
+    /// 绕过入口处的检查，直接跑 `Lowerer`：用来钉住「兜底结算」本身的行为。
+    ///
+    /// ADR 0039 之后，无标注的非 void 函数在 `lower_source` 入口就被拒了，
+    /// 所以这些用例不能再走 `lower()`——它们测的是**兜底**（直接调 `Lowerer` 的
+    /// 调用方仍在用），不是语言规则。
+    fn lower_without_entry_checks(src: &str) -> Mir {
+        let parsed = crate::parser::parse(src);
+        let mut lowerer = Lowerer::new_with_root(src, &parsed.tokens, Some(&parsed.root));
+        lowerer
+            .lower_module(&parsed.root)
+            .unwrap_or_else(|error| panic!("下降失败: {error}"))
     }
 
     /// `this.<字段>` 必须与裸字段名落到**同一个槽**：生成阶段再按
@@ -4605,7 +4525,7 @@ mod tests {
     fn unimplemented_construct_is_reported_by_name() {
         // 记录构造器目前与普通函数同路（等记录布局那一批再分）；
         // 这里测一个**结构上确实还没接**的：带 `by ref` 修饰但不是调用的表达式。
-        let error = lower_source("fn f() {\n 1 by ref\n }").unwrap_err();
+        let error = lower_source("fn f() -> Integer {\n 1 by ref\n }").unwrap_err();
         assert!(error.message.contains("by ref"), "{error}");
     }
 
@@ -4636,7 +4556,7 @@ mod tests {
 
     #[test]
     fn method_call_keeps_receiver() {
-        let mir = lower("fn f() { let s = \"abc\"\n s.to(.upper) }");
+        let mir = lower("fn f() -> Text { let s = \"abc\"\n s.to(.upper) }");
         let stmt = &only_fn(&mir).body.stmts[1];
         match stmt {
             Stmt::Expr(Value::Call { callee, recv, .. }) => {
@@ -4649,7 +4569,7 @@ mod tests {
 
     #[test]
     fn static_call_on_capitalized_name_is_builtin() {
-        let mir = lower("fn f() { Math.abs(-7) }");
+        let mir = lower("fn f() -> Integer { Math.abs(-7) }");
         let stmt = &only_fn(&mir).body.stmts[0];
         match stmt {
             Stmt::Expr(Value::Call { callee, recv, .. }) => {
@@ -4674,7 +4594,7 @@ mod tests {
     /// 同时钉住「不能折」这个反例。
     #[test]
     fn json_null_becomes_a_zero_arg_builtin_not_a_language_null() {
-        let mir = lower("fn f() { Json.Constants.Null }");
+        let mir = lower("fn f() -> Json { Json.Constants.Null }");
         let stmt = &only_fn(&mir).body.stmts[0];
         match stmt {
             Stmt::Expr(Value::Call { callee, recv, args, .. }) => {
@@ -4734,13 +4654,13 @@ mod tests {
     #[test]
     fn lowercase_receiver_is_a_method_not_a_builtin() {
         // `math` 是小写：按变量解析，找不到就报错，而不是当成内建。
-        let error = lower_source("fn f() { math.abs(-7) }").unwrap_err();
+        let error = lower_source("fn f() -> Integer { math.abs(-7) }").unwrap_err();
         assert!(error.message.contains("未定义的变量"), "{error}");
     }
 
     #[test]
     fn by_ref_argument_is_marked() {
-        let mir = lower("fn f() { var a = 1\n swap(a, a) by ref }");
+        let mir = lower("fn f() -> None { var a = 1\n swap(a, a) by ref }");
         let _ = mir;
     }
 
@@ -4929,7 +4849,7 @@ mod tests {
         // 只记最内层的话，外层闭包构造时拿不到 base，内层就无从复制它的环境——
         // 0035 的实测报错正是 `Closure { id: ClosureId(1), captured: [], … }`。
         let mir = lower(
-            "fn f() {\n let base = 10\n let make = (a) => {\n let inner = (b) => base + a + b\n inner(3) }\n make(1) }",
+            "fn f() -> None {\n let base = 10\n let make = (a) => {\n let inner = (b) => base + a + b\n inner(3) }\n make(1) }",
         );
         let base_slot = decl_slot(&mir, "base");
         let make = closure_by_param(&mir, "a");
@@ -4952,7 +4872,7 @@ mod tests {
         // 逐层独立判定：内层捕获的外层形参，对外层自己来说就是「自己的」，
         // 不该进外层的 captured——它生成时就地在自己的帧里。
         let mir = lower(
-            "fn f() {\n let make = (a) => {\n let inner = (b) => a + b\n inner(2) }\n make(1) }",
+            "fn f() -> None {\n let make = (a) => {\n let inner = (b) => a + b\n inner(2) }\n make(1) }",
         );
         let make = closure_by_param(&mir, "a");
         let inner = closure_by_param(&mir, "b");
@@ -4970,7 +4890,7 @@ mod tests {
         // 判据（0035 D5）的原文形式：一个槽若属于某个外层作用域，它必须出现在
         // 「从该槽所在作用域到使用点之间每一层 lambda」的 captured 里。
         let mir = lower(
-            "fn f() {\n let outer = (a) => {\n let mid = (b) => {\n let inner = (c) => a + b + c\n inner(0) }\n mid(1) }\n outer(2) }",
+            "fn f() -> None {\n let outer = (a) => {\n let mid = (b) => {\n let inner = (c) => a + b + c\n inner(0) }\n mid(1) }\n outer(2) }",
         );
         let outer = closure_by_param(&mir, "a");
         let mid = closure_by_param(&mir, "b");
@@ -4991,7 +4911,7 @@ mod tests {
         // ir_to_llvm 按 Value::Closure { captured } malloc 环境、逐字段 store，
         // 而 Callee::Closure 走 `Mir::closures[id]`。两份必须是同一份数据。
         let mir = lower(
-            "fn f() {\n let base = 10\n let make = (a) => {\n let inner = (x) => x + base\n inner }\n make(1) }",
+            "fn f() -> None {\n let base = 10\n let make = (a) => {\n let inner = (x) => x + base\n inner }\n make(1) }",
         );
         let base_slot = decl_slot(&mir, "base");
         let make = closure_by_param(&mir, "a");
@@ -5023,7 +4943,7 @@ mod tests {
         // 调用位置也要登记：`Callee::Closure(id)` 只给出「调哪个闭包」，
         // 生成期还得知道「那个闭包值存在环境的哪一格」——否则内层环境里没有它。
         let mir = lower(
-            "fn f() {\n let inc = (x) => x + 1\n let make = (a) => {\n let g = (y) => inc(y) + a\n g }\n make(1) }",
+            "fn f() -> None {\n let inc = (x) => x + 1\n let make = (a) => {\n let g = (y) => inc(y) + a\n g }\n make(1) }",
         );
         let inc_slot = decl_slot(&mir, "inc");
         let g = closure_by_param(&mir, "y");
@@ -5038,7 +4958,7 @@ mod tests {
     fn calling_a_plain_function_does_not_create_a_capture() {
         // 普通函数名根本不在作用域里，不该因为一次函数调用就凭空多出捕获。
         let mir = lower(
-            "fn add(a: Integer, b: Integer) -> Integer => a + b\nfn f() {\n let make = (a) => {\n let g = (y) => add(y, a)\n g }\n make(1) }",
+            "fn add(a: Integer, b: Integer) -> Integer => a + b\nfn f() -> None {\n let make = (a) => {\n let g = (y) => add(y, a)\n g }\n make(1) }",
         );
         let g = closure_by_param(&mir, "y");
         let a_slot = closure_by_param(&mir, "a").params[0].0;
@@ -5052,7 +4972,7 @@ mod tests {
     #[test]
     fn repeated_capture_is_recorded_once_per_layer() {
         // 同一个槽在一次 lambda 里用几次都只登记一次（captured 是集合语义）。
-        let mir = lower("fn f() {\n let base = 10\n let g = (x) => base + base + x + base\n g(1) }");
+        let mir = lower("fn f() -> None {\n let base = 10\n let g = (x) => base + base + x + base\n g(1) }");
         let base_slot = decl_slot(&mir, "base");
         assert_eq!(mir.closures[0].captured, vec![base_slot]);
     }
@@ -5148,7 +5068,7 @@ mod tests {
     #[test]
     fn expression_if_with_assignment_branches_keeps_them_as_values() {
         let mir = lower(
-            "fn f(c: Boolean) {\n    var v = 0\n    if c then v = 1 else v = 2\n    v\n}",
+            "fn f(c: Boolean) -> Integer {\n    var v = 0\n    if c then v = 1 else v = 2\n    v\n}",
         );
         let body = &only_fn(&mir).body;
         let Stmt::If { then_block, else_block, .. } = &body.stmts[1] else {
@@ -5615,9 +5535,12 @@ mod tests {
     }
 
     /// 有尾值但没标注的函数仍旧按 `Text`（旧路径的默认返回类型是 `const char*`）。
+    ///
+    /// 0039 之后 `lower_source` 会先拒掉这种函数，所以这里走**绕过入口检查**的
+    /// `lower_without_entry_checks`：测的是兜底结算本身，不是语言规则。
     #[test]
     fn unannotated_text_tail_stays_text() {
-        let mir = lower("fn text() {\n    \"hi\"\n}\nprint(text())");
+        let mir = lower_without_entry_checks("fn text() {\n    \"hi\"\n}\nprint(text())");
         let function = mir
             .functions
             .iter()
@@ -5630,7 +5553,7 @@ mod tests {
     /// 与旧路径的顺序结算结果一致。
     #[test]
     fn unannotated_mutual_chain_does_not_flip_to_void() {
-        let mir = lower("fn a() {\n    b()\n}\nfn b() {\n    a()\n}\na()");
+        let mir = lower_without_entry_checks("fn a() {\n    b()\n}\nfn b() {\n    a()\n}\na()");
         for name in ["a", "b"] {
             let function = mir
                 .functions
