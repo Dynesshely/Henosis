@@ -1,0 +1,34 @@
+// intent: 表达式位置取字段 / 下标——基座是构造或调用结果时也能读
+// shows: 记录构造 / 函数调用 / 调用结果取下标 / 列表字面量取下标；文本与布尔字段
+// open: 写路径仍然只认左值（`R(x: 5).x = 1` 明确拒绝，见 lower 的单测）
+
+record Point {
+    x:       Integer
+    label:   Text
+    enabled: Boolean
+}
+
+fn make() -> Point => Point(x: 7, label: "called", enabled: true)
+
+fn numbers() -> List<Integer> => [4, 5, 6]
+
+fn pick() -> Integer => make().x
+
+// 记录构造后取字段
+print(Point(x: 5, label: "literal", enabled: false).x)
+print(Point(x: 5, label: "literal", enabled: false).label)
+print(Point(x: 5, label: "literal", enabled: false).enabled)
+
+// 调用结果后取字段
+print(make().x)
+print(make().label)
+print(make().enabled)
+
+// 调用结果取下标
+print(numbers()[1])
+
+// 列表字面量取下标
+print([1, 2, 3][0])
+
+// 读路径的结果也能直接当返回值
+print(pick())
