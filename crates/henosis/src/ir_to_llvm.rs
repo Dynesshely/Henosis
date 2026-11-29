@@ -7330,9 +7330,12 @@ impl<'a> Generator<'a> {
             let value_ty = match ty.as_str() {
                 "i64" => "i64",
                 "i32" => "i64",
+                // 浮点被匹配值按自己的宽度落槽（与整数的 i64 提升无关）：
+                // 下面的判据走 `fcmp`，不能先 sitofp 成整数。
+                "double" => "double",
                 other => {
                     return Err(format!(
-                        "ir_to_llvm 的值位置 switch 只支持整数 / 文本 / 结果聚合型被匹配值（实际是 {other}）"
+                        "ir_to_llvm 的值位置 switch 只支持整数 / 浮点 / 文本 / 结果聚合型被匹配值（实际是 {other}）"
                     ))
                 }
             };
@@ -7445,13 +7448,15 @@ impl<'a> Generator<'a> {
         if ty == "%hi_json*" {
             return self.emit_json_switch(code, arms);
         }
-        // 变体比较统一在 i64 上做（Boolean 的 i32 在这里没有意义，但别的类型也不许）。
+        // 标量比较：整数族统一提升到 i64（Boolean 的 i32 在这里没有意义），
+        // 浮点保持 double（`fcmp` 不能拿整数比）。
         let value_ty = match ty.as_str() {
             "i64" => "i64",
             "i32" => "i64",
+            "double" => "double",
             other => {
                 return Err(format!(
-                    "ir_to_llvm 的 switch 只支持整数型被匹配值（实际是 {other}）"
+                    "ir_to_llvm 的 switch 只支持整数 / 浮点型被匹配值（实际是 {other}）"
                 ))
             }
         };

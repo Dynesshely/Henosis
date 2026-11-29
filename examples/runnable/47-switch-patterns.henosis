@@ -12,3 +12,31 @@ print(switch off {
     true => "yes"
     false => "no"
 })
+// 浮点被匹配值：模式常量按**严格相等**比较（解释器比的是 Value 枚举本身），
+// 所以 1.5 配 `1` 不命中、2.0 配 `2` 也不命中——整数模式只匹配整数。
+let ratio = 1.5
+print(switch ratio {
+    1.5 => "one-and-half"
+    _ => "other"
+})
+print(switch ratio {
+    1 => "int-one"
+    _ => "not-int"
+})
+
+let whole = 2.0
+print(switch whole {
+    2 => "int-two"
+    _ => "not-int"
+})
+
+fn describe-number(x: Number) -> Text {
+    switch x {
+        0.5 => "half"
+        1.5 => "one-half"
+        _ => "other"
+    }
+}
+print(describe-number(0.5))
+print(describe-number(1.5))
+print(describe-number(9.0))

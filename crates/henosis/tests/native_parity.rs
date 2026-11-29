@@ -593,6 +593,59 @@ fn boolean_switch_patterns_run_three_way() {
     run_three_way("boolean-switch-patterns", BOOLEAN_SWITCH_PATTERNS);
 }
 
+/// `switch` 上的**浮点被匹配值与数字模式常量**。
+///
+/// 缺陷（2026-11-29）：LLVM 的 switch 只认整数被匹配值，`let x = 1.5`
+/// 直接报「只支持整数 / 文本 / 结果聚合型」；而 C 侧把模式常量原样拼进
+/// 表达式，`x == 1`（x 是 double）被 C 的隐式提升算成命中——
+/// `switch 2.0 { 2 => "two" _ => "no" }` 在 C 里走 "two"、解释器走 "no"。
+///
+/// 语言层的相等是**严格相等**（解释器比 Value 枚举本身），所以判决是
+/// 「整数模式匹配不上 Number 主语」，两条路都按这个来。
+const NUMBER_SWITCH_PATTERNS: &str = r#"let ratio = 1.5
+print(switch ratio {
+    1.5 => "eq"
+    _ => "other"
+})
+print(switch ratio {
+    1 => "int"
+    _ => "not-int"
+})
+
+let whole = 2.0
+print(switch whole {
+    2 => "int-two"
+    _ => "not-int"
+})
+print(switch whole {
+    2.0 => "num-two"
+    _ => "other"
+})
+
+// 语句位置（带 `_`）与值位置共用同一份判据
+fn classify(x: Number) -> Text {
+    switch x {
+        0.5 => "half"
+        1.5 => "one-half"
+        _ => "other"
+    }
+}
+print(classify(0.5))
+print(classify(1.5))
+print(classify(9.0))
+"#;
+
+#[test]
+fn number_switch_patterns_run_three_way() {
+    let expected = henosis::eval::run(NUMBER_SWITCH_PATTERNS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "eq\nnot-int\nnot-int\nnum-two\nhalf\none-half\nother\n",
+        "解释器的浮点模式语义变了"
+    );
+    run_three_way("number-switch-patterns", NUMBER_SWITCH_PATTERNS);
+}
+
 /// 错误文本池：一个函数里同时存活 16 条 Time.parse 的错误文本。
 ///
 /// C 后端早前只有 4 个槽并按 % 4 轮转，第 5 条起会覆盖前面的——用户拿到的是**别人的**
