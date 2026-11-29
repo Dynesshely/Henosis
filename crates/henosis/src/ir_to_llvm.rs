@@ -3608,6 +3608,16 @@ impl<'a> Generator<'a> {
         if matches!(op, BinOp::Coalesce) {
             return self.emit_coalesce(left_code, left_ty, right_code, right_ty);
         }
+        // 文本 `+` 是**字符串拼接**，不是算术：C 里对两个 `const char*` 做加法是
+        // 编译错误，LLVM 里也没有「指针加法」这种指令。两个后端都必须在这里分流，
+        // 否则文本会一路落进下面的整数分支，报出与事实无关的
+        // `i8* -> i64`（连 `fn greet(name: Text) -> Text => "hi " + name` 都编不过）。
+        //
+        // 判据与 `ir_to_c::emit_value` 的 `text_concat` *同一条*：任一边是文本就按拼接
+        // 走，但**两侧都必须是文本**；混排（文本 + 整数）两边都明确报错，不各自猜一个。
+        if matches!(op, BinOp::Add) && (left_ty == "i8*" || right_ty == "i8*") {
+            return self.emit_text_concat(left_code, left_ty, right_code, right_ty);
+        }
         let temp = self.temp();
         // 任一边是浮点就按浮点算（与 C 的隐式提升一致）。
         let is_float = left_ty == "double" || right_ty == "double";
@@ -3701,6 +3711,38 @@ impl<'a> Generator<'a> {
             }
             other => Err(format!("ir_to_llvm 尚未支持该二元运算：{other:?}")),
         }
+    }
+
+    /// 文本拼接 `a + b` → 一个 `i8*`：`hi_fmt_begin` 取一个池槽，两次 `hi_fmt_str`。
+    ///
+    /// 生成形态与 `ir_to_c` 的 `text_concat` **逐字对应**
+    /// （`({ char *t = hi_fmt_begin(); hi_fmt_str(t, a); hi_fmt_str(t, b); t; })`）：
+    /// 同一个运行时、同一套缓冲池，所以两条路径不会在「拼出来的文本」上分叉，
+    /// 也不需要在运行时里为 LLVM 另加一个拼接函数。
+    ///
+    /// 混排（文本 + 非文本）在语言层没有定义：`ir_to_c` 报
+    /// 「不支持文本与非文本相加（…混排请用插值）」，这里给同一句结论——
+    /// **报错要指对地方**，不能让调用方看到 `i8* -> i64` 这种类型转换错误。
+    fn emit_text_concat(
+        &mut self,
+        left: String,
+        left_ty: &str,
+        right: String,
+        right_ty: &str,
+    ) -> Result<(String, String), String> {
+        if left_ty != "i8*" || right_ty != "i8*" {
+            return Err(format!(
+                "ir_to_llvm 不支持文本与非文本相加（{left_ty} + {right_ty}；\
+                 文本拼接要求两侧都是 Text；混排请用插值 \"{{x}}\"）"
+            ));
+        }
+        self.declare("declare i8* @hi_fmt_begin()");
+        self.declare("declare void @hi_fmt_str(i8*, i8*)");
+        let buffer = self.temp();
+        self.line(format!("{buffer} = call i8* @hi_fmt_begin()"));
+        self.line(format!("call void @hi_fmt_str(i8* {buffer}, i8* {left})"));
+        self.line(format!("call void @hi_fmt_str(i8* {buffer}, i8* {right})"));
+        Ok((buffer, "i8*".to_string()))
     }
 
     /// `a ?? b`：左值是可选的聚合，按「有没有命中」选左载荷还是右值。

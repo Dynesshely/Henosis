@@ -85,6 +85,10 @@ const COVERED: &[&str] = &[
     // 类型取自声明，`%hi_closure` 间接调用按这份形状拼函数指针——形状错了 clang
     // 会直接拒绝，所以这条用例同时守「类型没被写死成 i64」。
     "41-function-values.henosis",
+    // 文本拼接（`Text + Text`）：`+` 对两个 `i8*` 是**字符串拼接**，走 fmt 池。
+    // 这条用例补的是「40 个用例里没有一个用文本拼接」的盲区——`fn greet(name: Text)
+    // -> Text => "hi " + name` 曾经在 LLVM 路径上报 `i8* -> i64`。
+    "42-text-concat.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。
@@ -1022,4 +1026,102 @@ main() {
         failures.join("\n\n")
     );
 }
+
+// ---- 文本拼接（`Text + Text`）的回归守卫（2026-11-29）----
+
+/// 文本 `+` 在 LLVM 路径上必须落成 **fmt 池拼接**，而不是算术。
+///
+/// 缺陷背景：`fn greet(name: Text) -> Text => "hi " + name` 曾经报
+/// `ir_to_llvm 不支持的类型转换：i8* -> i64`——文本一路落进整数分支，
+/// 报出与事实无关的类型转换错误。C 后端一直是**对的**（它在 `emit_value` 里有一条
+/// `text_concat` 分支，落 `hi_fmt_begin` / `hi_fmt_str`），所以这条差异纯在
+/// `emit_binary_codes` 缺分支，不在 lower。
+///
+/// 三件事一起钉：
+///
+/// 1. 产物形状是 `@hi_fmt_begin` + 两次 `@hi_fmt_str`（与 C 侧同一套运行时）；
+/// 2. IR 被 clang 接受（形状错了会把 `i8*` 喂给 `add`，当场拒绝）；
+/// 3. 运行输出与解释器（语义基准）逐字节一致——`i8*` 一旦被当成 i64，
+///    IR 仍可能编译通过，只有跑起来才看得见。
+#[test]
+fn text_concat_generates_format_pool_concat_and_runs() {
+    let source = r#"fn greet(name: Text) -> Text => "hi " + name
+
+fn tag(prefix: Text, value: Text) -> Text => prefix + ":" + value
+
+main() {
+    let name: Text = "ada"
+    print(greet(name))
+    print("a" + "b" + "c")
+    print(tag("id", "42"))
+    let joined: Text = name + "!"
+    print(joined)
+    print(joined == "ada!")
+    var acc: Text = ""
+    for i in 0..3 {
+        acc = acc + "x"
+    }
+    print(acc)
+    let items: List<Text> = ["p", "q"]
+    print("[" + items[0] + "]")
+    print("{items[0]}{items[1]} and {joined}")
+}
+"#;
+    let expected = "hi ada\nabc\nid:42\nada!\ntrue\nxxx\n[p]\npq and ada!\n";
+    let mir = henosis::lower::lower_source(source).expect("下降应当成功");
+    let ir = henosis::ir_to_llvm::compile(&mir).expect("文本拼接必须能在 LLVM 路径上生成");
+    assert!(
+        ir.contains("call i8* @hi_fmt_begin()"),
+        "文本拼接应当落成 fmt 池拼接，实际的 IR：\n{ir}"
+    );
+    assert!(
+        ir.contains("@hi_fmt_str"),
+        "文本拼接应当用 hi_fmt_str 追加操作数，实际的 IR：\n{ir}"
+    );
+    // 绝不能退化成「把指针当整数加」——那正是缺陷的原始形态。
+    assert!(
+        !ir.contains("不支持的类型转换"),
+        "文本拼接退化成了类型转换：\n{ir}"
+    );
+    // 解释器是语义基准：先确认期望值本身是对的（防硬编码那份过时）。
+    let reference = henosis::eval::run(source).expect("解释器应当能跑");
+    assert_eq!(reference, expected, "解释器输出与期望不符");
+    if clang().is_none() {
+        return;
+    }
+    let directory = scratch_dir("henosis-ir-to-llvm-text-concat");
+    std::fs::create_dir_all(&directory).expect("建不了临时目录");
+    let produced =
+        run_ir_source(source, "text-concat", &directory).expect("文本拼接必须能链接并运行");
+    assert_eq!(
+        produced, expected,
+        "LLVM 路径的文本拼接输出与解释器不一致"
+    );
+}
+
+/// 文本与非文本相加必须**明确报错**，而且报错要**指对地方**。
+///
+/// 解释器（语义基准）对 `"n=" + 5` 是接受的（`eval::add` 会把非文本侧按
+/// Display 拼进去），两个后端则都不做隐式转换：`ir_to_c` 报
+/// 「不支持文本与非文本相加」，LLVM 以前报 `i8* -> i64`——那句话把
+/// 「语言层没有定义这个组合」说成了「类型转换失败」，查错的人会被带去相反的方向。
+#[test]
+fn mixed_text_and_number_addition_is_rejected_with_the_right_message() {
+    let source = "fn f(a: Text) -> Text => a + 1\n\nprint(f(\"x\"))\n";
+    let mir = henosis::lower::lower_source(source).expect("下降应当成功");
+    let error = match henosis::ir_to_llvm::compile(&mir) {
+        Ok(ir) => panic!("文本 + 整数应当报错，却生成了 IR：\n{ir}"),
+        Err(error) => error,
+    };
+    assert!(
+        error.contains("文本与非文本相加"),
+        "报错没有指对地方（应当说清是「文本 + 非文本」没有定义）：{error}"
+    );
+    assert!(
+        !error.contains("不支持的类型转换"),
+        "报错退化成了类型转换：{error}"
+    );
+}
+
+
 
