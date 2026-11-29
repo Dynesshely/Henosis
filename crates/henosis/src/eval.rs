@@ -2241,29 +2241,24 @@ fn node_span(node: &Node) -> usize {
             let inner = text.trim_start_matches('"').trim_end_matches('"');
             return self.interpolate(inner, node.start);
         }
-        let normalized = crate::lexer::clean_number_literal(&text);
-        if let Some(hex) = normalized.strip_prefix("0x") {
-            let digits = hex.replace('b', "");
-            return i128::from_str_radix(&digits, 16)
+        let cleaned = crate::lexer::clean_number_literal(&text);
+        // 十六进制与十进制都走 lexer::parse_int_literal（与 lower.rs 同一份口径）。
+        // 早前这里各写一份：十六进制分支把小写 b 当单位后缀 `replace` 掉
+        // （`0xab` 于是算成 10 而不是 171），而 lower.rs 干脆不认十六进制。
+        if crate::lexer::is_hex_number(&text) {
+            return crate::lexer::parse_int_literal(&text)
                 .map(Value::Int)
-                .map_err(|_| self.err(node.start, format!("无法解析整数 {text}")));
+                .ok_or_else(|| self.err(node.start, format!("无法解析整数 {text}")));
         }
-        let cleaned = normalized;
         if cleaned.contains('.') || cleaned.contains('e') || cleaned.contains('E') {
             return cleaned
                 .parse::<f64>()
                 .map(Value::Float)
                 .map_err(|_| self.err(node.start, format!("无法解析数值 {text}")));
         }
-        if let Some(num) = cleaned.strip_suffix('b') {
-            if let Ok(v) = num.parse::<i128>() {
-                return Ok(Value::Int(v));
-            }
-        }
-        cleaned
-            .parse::<i128>()
+        crate::lexer::parse_int_literal(&text)
             .map(Value::Int)
-            .map_err(|_| self.err(node.start, format!("无法解析整数 {text}")))
+            .ok_or_else(|| self.err(node.start, format!("无法解析整数 {text}")))
     }
 
     fn interpolate(&mut self, text: &str, start: usize) -> R<Value> {

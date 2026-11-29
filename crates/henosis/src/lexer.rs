@@ -415,6 +415,38 @@ mod tests {
     fn unterminated_string_reports_error() {
         assert!(lex("let s = \"abc").is_err());
     }
+
+    #[test]
+    fn int_literal_covers_hex_and_separators() {
+        // 十进制与可读千分位
+        assert_eq!(parse_int_literal("1_000_000"), Some(1_000_000));
+        assert_eq!(parse_int_literal("`1,000,000`"), Some(1_000_000));
+        // 十进制位宽/单位后缀
+        assert_eq!(parse_int_literal("32b"), Some(32));
+        // 十六进制：下划线、大小写 0X、超过 i32 上限的 32 位值
+        assert_eq!(parse_int_literal("0xFFFF"), Some(0xFFFF));
+        assert_eq!(parse_int_literal("0x1_0000"), Some(0x1_0000));
+        assert_eq!(parse_int_literal("0xFFFF_FFFF"), Some(0xFFFF_FFFF));
+        assert_eq!(parse_int_literal("0XFF"), Some(0xFF));
+        // 十六进制里的 b 是数字，不是「字节」单位后缀
+        assert_eq!(parse_int_literal("0xab"), Some(0xab));
+        assert_eq!(parse_int_literal("0xAB"), Some(0xAB));
+        // 浮点与非法输入仍然拒绝
+        assert_eq!(parse_int_literal("1.5"), None);
+        assert_eq!(parse_int_literal("0x"), None);
+        assert_eq!(parse_int_literal(""), None);
+    }
+
+    #[test]
+    fn hex_detection_wins_over_float_lookalike() {
+        // 0xE5 / 0xeb 含 e/E，但它们是十六进制，不能按浮点处理
+        assert!(is_hex_number("0xE5"));
+        assert!(is_hex_number("0xeb"));
+        assert!(is_hex_number("0XFF"));
+        assert!(!is_hex_number("1e-5"));
+        assert!(!is_hex_number("1.5"));
+        assert!(!is_hex_number("32b"));
+    }
 }
 
 #[cfg(test)]
@@ -457,4 +489,35 @@ pub fn clean_number_literal(text: &str) -> String {
         .and_then(|rest| rest.strip_suffix('`'))
         .unwrap_or(text);
     inner.chars().filter(|c| *c != '_' && *c != ',').collect()
+}
+
+/// 字面量原文是不是十六进制（`0x` / `0X`）——先剥反引号与分隔符再判断。
+///
+/// 判十六进制**必须在判浮点之前**：`0xE5` / `0xeb` 里就有 `e` / `E`，
+/// 按「含 e 就是浮点」的规则会把十六进制原文当浮点交给后端。
+pub fn is_hex_number(text: &str) -> bool {
+    let cleaned = clean_number_literal(text);
+    cleaned.starts_with("0x") || cleaned.starts_with("0X")
+}
+
+/// 整数字面量 → 数值。**解释器与 MIR 下降共用这一份，避免两处口径漂移。**
+///
+/// 早前每个调用点各写一份：lower.rs 只认十进制（`0xFFFF_FFFF` 报
+/// 「无法解析的字面量」），eval.rs 认十六进制但把 `b` 当单位后缀进
+/// `replace`（`0xab` 被算成 `0xa`，即 10 而不是 171）。
+pub fn parse_int_literal(text: &str) -> Option<i128> {
+    let cleaned = clean_number_literal(text);
+    if let Some(hex) = cleaned
+        .strip_prefix("0x")
+        .or_else(|| cleaned.strip_prefix("0X"))
+    {
+        // 十六进制里 `b` 本身就是合法数字，不能再当「字节」单位后缀剥掉
+        return i128::from_str_radix(hex, 16).ok();
+    }
+    // 十进制可以带位宽/单位后缀：`32b`、`100b`
+    cleaned
+        .strip_suffix('b')
+        .unwrap_or(&cleaned)
+        .parse::<i128>()
+        .ok()
 }

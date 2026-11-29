@@ -3424,17 +3424,26 @@ impl<'a> Lowerer<'a> {
                     Literal::Text(inner)
                 } else if text.starts_with('`') {
                     // 反引号可读数字（`1,000,000`）——先剥壳再走整数解析。
-                    match Self::parse_int(&text) {
+                    match crate::lexer::parse_int_literal(&text) {
                         Some(value) => Literal::Int(value),
                         None => {
                             return Err(self.err(node, format!("无法解析的可读数字 {text}")));
+                        }
+                    }
+                } else if crate::lexer::is_hex_number(&text) {
+                    // 十六进制要先于浮点判断：`0xE5` / `0xeb` 都含 e/E，
+                    // 按「含 e 就是浮点」会把它当浮点原文交给后端。
+                    match crate::lexer::parse_int_literal(&text) {
+                        Some(value) => Literal::Int(value),
+                        None => {
+                            return Err(self.err(node, format!("无法解析的字面量 {text}")));
                         }
                     }
                 } else if text.contains('.') || text.contains('e') || text.contains('E') {
                     // 浮点**保留原文**：格式由后端决定（0033 §4.1 点名这是 P2 最容易翻车的一项）。
                     Literal::Float(text.clone())
                 } else {
-                    match Self::parse_int(&text) {
+                    match crate::lexer::parse_int_literal(&text) {
                         Some(value) => Literal::Int(value),
                         None => {
                             return Err(self.err(
@@ -3447,19 +3456,6 @@ impl<'a> Lowerer<'a> {
             }
         };
         Ok(Value::Literal(literal))
-    }
-
-    /// 整数原文：允许 `1_000_000` 与反引号千分位 `` `1,000,000` ``（0004 的规则）。
-    fn parse_int(text: &str) -> Option<i128> {
-        let cleaned: String = text
-            .trim_matches('`')
-            .chars()
-            .filter(|ch| *ch != '_' && *ch != ',')
-            .collect();
-        if cleaned.is_empty() {
-            return None;
-        }
-        cleaned.parse::<i128>().ok()
     }
 
     /// 去掉字符串字面量的定界符。
