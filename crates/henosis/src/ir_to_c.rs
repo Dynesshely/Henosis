@@ -2641,6 +2641,20 @@ impl Generator {
                             let ty = self.sequence_decl_ctype(name, ty, init.as_ref())?;
                             self.slot_types.insert(slot.0, ty.clone());
                             self.line(format!("{ty} {name} = {code};"));
+                            // 值语义的登记必须与普通 `Stmt::Decl` **同一份**。
+                            //
+                            // 这里原先只登记名字与类型，漏了这三条，于是临时槽的
+                            // 「当前值承载什么」是空的：`print(({"a": 1} then 1))`
+                            // 的 Map V 查不到，值槽打印器退化成 null → 解释器印
+                            // `{a: 1}`、C 腿印 `{a: null}`（**静默错值**）；
+                            // 同理 `[MapEntry(…)] then …` 会报「无法判断 MapEntry
+                            // 列表的值类型 V」。普通声明路径（emit_stmt 的 Decl 分支）
+                            // 一直有这三条，Sequence 路径漏抄了。
+                            if let Some(init) = init {
+                                self.note_value_kind(*slot, init);
+                                self.note_map_value_from_init(*slot, init);
+                                self.note_container_value(*slot, init);
+                            }
                         }
                         Stmt::PropagateIfErr { result, .. } => {
                             let name = self.emit_place(result)?;
@@ -3572,24 +3586,48 @@ impl Generator {
                     }
                 }
             }
-            // 宏展开后的打印：按 Sequence 内部值的类型选打印器。
+            // `Sequence`（`then` 展开 / `?` 传播 / 宏体 / 值位置块）的打印：
+            // **按值的 C 类型分派**，不按内层节点的形状猜。
+            //
+            // 这一支原来是一张形状表（字面量 / 二元各一条，其余 `_ => "hi_print_int"`），
+            // 于是记录 / 类 / 列表的临时槽全部落成整数打印器：
+            // `print((R(x: 5) then 1))` → `hi_print_int($then)`，C 侧把 `R` 传进
+            // `hi_int` 形参，编译不过——而 LLVM 腿正常（它按生成出来的类型分派）。
+            // 这与 `sequence_decl_ctype` 修的那条兜底是同一类：`value_ctype_opt` 的文档
+            // 明说「不许兜成默认值」，这里就曾经兜成 `hi_print_int`。
+            //
+            // 能安全按类型分派的前提是：`arg_code` 已在上面由 `emit_value` 求过，
+            // 所以 prelude 里的临时槽类型已经登记进 `slot_types` / `slot_kinds`
+            // （`place_ctype` 因此查得到）。顺序不能反过来。
             Value::Sequence { value: inner, .. } => {
-                match &**inner {
-                    Value::Literal(Literal::Int(_)) => "hi_print_int",
-                    Value::Literal(Literal::Text(_)) => "hi_print_str",
-                    Value::Literal(Literal::Float(_)) => "hi_print_float",
-                    // 布尔字面量与比较结果都是语言层 Boolean：C 类型 int → hi_print_bool
-                    Value::Literal(Literal::Bool(_)) => "hi_print_bool",
-                    Value::Binary { op, .. } if Self::op_yields_bool(*op) => "hi_print_bool",
-                    Value::Binary { .. } => "hi_print_int",
+                let ty = self.value_ctype(inner)?;
+                // 记录：交给生成的 `hi_print_<Name>`（与"读槽"那条同一判据）。
+                // 类没有整值打印器（构造分支同样明确拒绝），所以这里只认记录布局。
+                if self.record_layouts.iter().any(|(layout, _)| *layout == ty) {
+                    return Ok(format!("hi_print_{ty}({arg_code}); hi_nl();"));
+                }
+                match ty.as_str() {
+                    "hi_int" => "hi_print_int",
+                    // C 的 `int` 就是语言层 Boolean（`ctype` 把 `Ty::Bool` 落成 int）。
+                    "int" => "hi_print_bool",
+                    "hi_float" => "hi_print_float",
+                    "const char*" => "hi_print_str",
+                    "hi_ilist" => "hi_print_ilist",
+                    "hi_slist" => "hi_print_slist",
+                    "hi_result" => "hi_print_result",
+                    "hi_str_result" => "hi_print_str_result",
+                    "hi_json_result" => "hi_print_json_result",
+                    "hi_slist_result" => "hi_print_slist_result",
+                    other if is_json_ctype(other) => {
+                        return Ok(format!("hi_print_json_value({arg_code}); hi_nl();"))
+                    }
+                    // 其余（类 / Map / 值槽列表 / 记录列表）运行时都没有整值打印器：
+                    // **明确报错**，不兜 `hi_print_int` —— 兜默认值正是本条修掉的形态。
                     other => {
-                        let ty = self.value_ctype(other)?;
-                        match ty.as_str() {
-                            "const char*" => "hi_print_str",
-                            "hi_float" => "hi_print_float",
-                            "int" => "hi_print_bool",
-                            _ => "hi_print_int",
-                        }
+                        return Err(format!(
+                            "ir_to_c 打印 Sequence 的结果时没有对应打印器（C 类型 {other}）；\
+                             请先 `let v = <表达式>` 再 `print(v)`"
+                        ))
                     }
                 }
             }
@@ -4392,8 +4430,24 @@ impl Generator {
         }
     }
 
+    /// 剥掉 `Value::Sequence` 的壳：对**类型 / 打印器判决**它是透明的。
+    ///
+    /// `Sequence` 只是「前置语句 + 值」（`then` 展开、`?` 传播、宏体、值位置块），
+    /// 它的类型与打印器都该按 `value` 判。不剥壳的代价实测是**静默错值**：
+    /// `print(({"a": 1} then 1))` 里 Map 的 V 查不到，值槽打印器退化成
+    /// `hi_valprint_null`，解释器印 `{a: 1}`、C 腿印 `{a: null}`。
+    ///
+    /// 循环剥而不是只剥一层：`Sequence` 可以嵌套（`(a then b) then c`）。
+    fn strip_sequence(mut value: &Value) -> &Value {
+        while let Value::Sequence { value: inner, .. } = value {
+            value = inner;
+        }
+        value
+    }
+
     /// 一个 Map 值的值类型（C 表示）。拿不到就 None。
     fn map_value_of(&self, value: &Value) -> Option<String> {
+        let value = Self::strip_sequence(value);
         match value {
             Value::Load(Place::Slot(slot)) => self.map_values.get(&slot.0).cloned(),
             Value::Call {
@@ -4464,6 +4518,7 @@ impl Generator {
     /// 条目流的来源只有三种：`m.entries()`（V 就是那个 Map 的 V）、
     /// `[MapEntry(…)]` 字面量、以及承载它们的变量。
     fn entries_value_ctype(&self, value: &Value) -> Option<String> {
+        let value = Self::strip_sequence(value);
         match value {
             Value::Call {
                 callee: Callee::Method(method),
@@ -4489,6 +4544,7 @@ impl Generator {
 
     /// `hi_vlist` / `hi_rlist` 值的元素 V（C 表示）。
     fn vlist_value_ctype(&self, value: &Value) -> Option<String> {
+        let value = Self::strip_sequence(value);
         match value {
             Value::Call {
                 callee: Callee::Method(method),
