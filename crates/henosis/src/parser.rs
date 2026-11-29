@@ -110,9 +110,11 @@ pub struct ParseResult {
 /// `ListFill` 的 `node.text` 里，标签与结构错误之间的分隔符。
 ///
 /// 为什么把错误塞进 `text`：`henosis build` 与 `henosis run` 都不检查解析器的
-/// diagnostics（检查发生在 `lint` / `parse` 命令里），而重复修饰符、`started with`
-/// 后面不是列表这类形态必须在**编译 / 运行**时也拒绝。用一个不可能出现在源码里的
+/// diagnostics（检查发生在 `lint` / `parse` 命令里），而 `started with` 后面不是
+/// 列表这类形态必须在**编译 / 运行**时也拒绝。用一个不可能出现在源码里的
 /// 控制字符做分隔，下降与解释器读到就先报错（0038 第三节）。
+///
+/// 修饰符**重复**在顺序执行模型下是合法的（后者覆盖前者），不再进这个标记。
 pub const LIST_FILL_ERROR_SEP: char = '\u{1}';
 
 fn list_fill_text(node: &Node) -> (&str, Option<&str>) {
@@ -134,7 +136,7 @@ pub fn list_fill_tags(node: &Node) -> Vec<&str> {
     tags.split(',').filter(|tag| !tag.is_empty()).collect()
 }
 
-/// `ListFill` 的结构错误（重复修饰符 / `started with` 非列表字面量 / 缺初值）。
+/// `ListFill` 的结构错误（`started with` 非列表字面量 / 缺初值 / 空槽等）。
 ///
 /// 下降与解释器都必须在做任何求值之前先报这条——它是**编译期**错误，
 /// 不是运行期边界（0038 第七节）。
@@ -2362,9 +2364,9 @@ impl<'a> Parser<'a> {
             }
             // 段修饰符（0038）：`filled with v` / `started with [..]` / `ended with [..]`。
             //
-            // 三个修饰符可以任意顺序、任意组合；**顺序不影响语义**（内部归一化成
-            // `ListInit::Composed` 的 started / fill / ended 三段）。所以这里只负责
-            // 收集「标签 + 值节点」，由 `lower.rs` 与 `eval.rs` 按标签取用。
+            // 三个修饰符**可以任意顺序、可以重复**：它们是一串按书写顺序执行的写入
+            // 操作，后写覆盖先写（ADR 0038 第二节）。所以这里只负责按顺序收集
+            // 「标签 + 值节点」，由 `lower.rs` / `eval.rs` 按**同一个顺序**取用。
             //
             // 标签存在 `node.text` 里（逗号分隔，与 `children[1..]` 一一对应）：
             // 不新增 NodeKind 变体，避免 check/symbols 那两处不在本次改动范围内的
@@ -2381,18 +2383,7 @@ impl<'a> Parser<'a> {
                     "ended" if self.text_at(self.pos + 1) == "with" => "ended",
                     _ => break,
                 };
-                if tags.contains(&tag) {
-                    // 重复修饰符是编译期错误（0038 第三节）；仍然把值解析掉并
-                    // 登记进 children，让结构与标签保持对齐（下降先看错误标记）。
-                    //
-                    // **不要在这里 `diag`**：`try_parse_expr` 会把「解析期间新增了
-                    // 诊断」的表达式整体回滚（见它的实现），整条 `let` 会退化成
-                    // 不透明声明、在 build/run 里静默跳过。错误同样写进 text 标记，
-                    // 由 lower / eval / lint 三处报出来。
-                    structure_error.get_or_insert_with(|| {
-                        format!("`{tag} with` 重复：定长列表的每个段修饰符只能写一次")
-                    });
-                }
+                // 重复修饰符**合法**：每次都是一次独立写入，后者覆盖前者（0038 第二节）。
                 self.pos += 2;
                 self.skip_newlines();
                 if tag == "filled" {

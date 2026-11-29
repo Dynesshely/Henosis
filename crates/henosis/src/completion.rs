@@ -2298,7 +2298,13 @@ impl<'a> Ctx<'a> {
         ))
     }
 
-    /// `[ ... n ]` 之后（以及每写完一个段修饰符之后）提示**其余**段修饰符（0028 / 0038）。
+    /// `[ ... n ]` 之后（以及每写完一个段修饰符之后）提示**全部三个**段修饰符
+    /// （0028 / 0038）。
+    ///
+    /// 为什么不排除刚写完的那个：顺序执行模型下修饰符**可以重复**、可以任意排序
+    /// （后写覆盖先写），`started with [1] started with [2]` 是合法写法。
+    /// 「只提示剩下的」是归一化模型（每种只能写一次）的产物，那个模型已被 0038 的
+    /// 修订取代——补全若继续隐藏已写过的修饰符，会把合法写法误导成写不出来。
     ///
     /// 只有「光标正好停在某个修饰符段的末尾、且整条尾巴都能解析成已知修饰符」才提示；
     /// 普通列表 / 换行后的下一行 / 修饰符中间（例如 `filled with ` 还没写值）都返回
@@ -2319,7 +2325,6 @@ impl<'a> Ctx<'a> {
             .rev()
             .find(|&i| self.is_punct(i, "[") && self.is_punct(i + 1, "..."))?;
         let close = self.match_close(open, prev)?;
-        let mut used: Vec<&'static str> = Vec::new();
         let mut index = close + 1;
         while index <= prev {
             let tag = if self.is_word(index, "filled") {
@@ -2334,7 +2339,6 @@ impl<'a> Ctx<'a> {
             if !self.is_word(index + 1, "with") {
                 return None;
             }
-            used.push(tag);
             index += 2;
             if tag == "filled" {
                 // filled 的值是任意表达式：吃到下一个修饰词或尾巴末尾。
@@ -2364,27 +2368,24 @@ impl<'a> Ctx<'a> {
             (
                 "filled",
                 "filled with expression",
-                "[ ... n ] filled with <expression>（0028：中间段初值）",
+                "[ ... n ] filled with <expression>（0028：全填；后写覆盖先写）",
                 "filled with ${1:expression}",
             ),
             (
                 "started",
                 "started with list",
-                "[ ... n ] started with [..]（0038：从索引 0 放起）",
+                "[ ... n ] started with [..]（0038：从索引 0 放起；可重复）",
                 "started with [${1:expression}]",
             ),
             (
                 "ended",
                 "ended with list",
-                "[ ... n ] ended with [..]（0038：从末位向前放）",
+                "[ ... n ] ended with [..]（0038：从末位向前放；可重复）",
                 "ended with [${1:expression}]",
             ),
         ];
         let mut raw = Vec::new();
         for (order, (tag, label, detail, insert)) in candidates.iter().enumerate() {
-            if used.contains(tag) {
-                continue;
-            }
             let phrase = format!("{tag} with");
             let Some(quality) = prefix_quality(&phrase, &self.prefix, false) else {
                 continue;
@@ -3511,24 +3512,34 @@ mod tests {
         assert_eq!(started.insert_text, "started with [${1:expression}]");
     }
 
-    /// 写完 filled 之后只补剩下的两个，不重复 filled。
+    /// 写完 filled 之后**仍然提示全部三个**：修饰符可以重复（后者覆盖前者）。
     #[test]
-    fn ctx_offers_remaining_modifiers_after_filled() {
+    fn ctx_still_offers_all_modifiers_after_filled() {
         let src = "fn f(n: Integer) {\n    let arr = [ ... n ] filled with 0 \n}\n";
         let items = after(src, "filled with 0 ");
-        assert!(!has(&items, "filled with expression"), "{:?}", labels(&items));
+        assert!(has(&items, "filled with expression"), "{:?}", labels(&items));
         assert!(has(&items, "started with list"), "{:?}", labels(&items));
         assert!(has(&items, "ended with list"), "{:?}", labels(&items));
     }
 
-    /// 写完 started 之后也不重复补 started。
+    /// 写完 started 之后**仍然提示 started**（0038 修订：重复修饰符合法）。
     #[test]
-    fn ctx_does_not_repeat_written_started() {
+    fn ctx_still_offers_started_after_started() {
         let src = "fn f(n: Integer) {\n    let arr = [ ... n ] started with [1] \n}\n";
         let items = after(src, "started with [1] ");
-        assert!(!has(&items, "started with list"), "{:?}", labels(&items));
+        assert!(has(&items, "started with list"), "{:?}", labels(&items));
         assert!(has(&items, "filled with expression"), "{:?}", labels(&items));
         assert!(has(&items, "ended with list"), "{:?}", labels(&items));
+    }
+
+    /// 写完 ended 之后同样全部三个在（任意顺序 + 重复都合法）。
+    #[test]
+    fn ctx_still_offers_all_modifiers_after_ended() {
+        let src = "fn f(n: Integer) {\n    let arr = [ ... n ] ended with [1] \n}\n";
+        let items = after(src, "ended with [1] ");
+        assert!(has(&items, "ended with list"), "{:?}", labels(&items));
+        assert!(has(&items, "started with list"), "{:?}", labels(&items));
+        assert!(has(&items, "filled with expression"), "{:?}", labels(&items));
     }
 
     fn find(items: &[Item], label: &str) -> Item {
@@ -3559,9 +3570,9 @@ mod tests {
         assert!(has(&items, "filled with expression"), "{:?}", labels(&items));
     }
 
-    /// 已经写了 filled with 就不再重复补。
+    /// 光标停在 `filled with ` 之后（值还没写）不提示任何修饰符——不是合法落点。
     #[test]
-    fn ctx_filled_with_is_not_offered_once_written() {
+    fn ctx_filled_with_is_not_offered_before_its_value() {
         let src = "fn f(n: Integer) {\n    let arr = [ ... n ] filled with 0\n}\n";
         let items = after(src, "filled with ");
         assert!(!has(&items, "filled with expression"), "{:?}", labels(&items));

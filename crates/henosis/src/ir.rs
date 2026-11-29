@@ -253,6 +253,23 @@ pub enum Literal {
     Null,
 }
 
+/// 段修饰符（0038）的一次**写入操作**。
+///
+/// `Vec` 的顺序就是源码里的书写顺序，所以修饰符可以重复、可以任意排列：
+/// 后者按顺序覆盖前者，无需归一化（ADR 0038 第二节 / 第七节）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ListSegment {
+    /// `filled with v`：索引 `0..n` **全填** `v`。
+    ///
+    /// 顺序模型下它执行时不知道自己后面还有没有 `started` / `ended`，
+    /// 所以只能有一个不依赖上下文的含义——全填（不是「填中间区段」）。
+    Fill(Value),
+    /// `started with [xs]`：从索引 0 起依次写入 `xs`。
+    Started(Vec<Value>),
+    /// `ended with [xs]`：从索引 n-1 向前依次写入 `xs`（保持 `xs` 的顺序）。
+    Ended(Vec<Value>),
+}
+
 /// 列表的初始化形态（对应 `List` / `ListFill` / `Hole` 三种 AST 节点）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ListInit {
@@ -262,19 +279,26 @@ pub enum ListInit {
     Sized(Box<Value>),
     /// `[ ... n ] filled with v`：长度 n、每槽 v。
     Filled { len: Box<Value>, value: Box<Value> },
-    /// `[ ... n ] started with xs [filled with v] [ended with ys]`：段修饰符（0038）。
+    /// `[ ... n ] started with xs / filled with v / ended with ys`：段修饰符（0038）。
     ///
-    /// `started` 从索引 0 放起、`ended` 从末位向前放起（保持列表顺序）、`filled` 填中间。
-    /// **未写 `fill` 时中间段填零值**（与 `[ ... n ]` 一致，不是复制 `started` 的末元素）。
+    /// 求值模型是**一串写入操作**：先建长度 n 的全零列表，再按 `ops` 的顺序依次写入，
+    /// **后写覆盖先写**。`ops` 的顺序就是源码里的书写顺序——所以修饰符可以重复、
+    /// 可以任意排列，不需要归一化或优先级逻辑（ADR 0038 第二节 / 第七节）。
+    ///
+    /// | 一次操作 | 写入 |
+    /// |---|---|
+    /// | [`ListSegment::Fill`] | 索引 `0..n` 全部写 `v`（永远不越界） |
+    /// | [`ListSegment::Started`] | 从索引 0 起依次写 |
+    /// | [`ListSegment::Ended`] | 从索引 n-1 向前依次写（保持列表顺序） |
     ///
     /// 为什么不能由 `lower` 展开成 [`Items`]：`n` 允许运行期值（实测
     /// `let n = 4; [ ... n ] filled with 0` 三路都成立），元素个数到运行期才知道。
-    /// 段总长超过容量的检查因此落在**运行期**，两个后端生成检查代码并带源码行号。
-    Composed {
+    /// 越界检查因此落在**运行期**，判据是「**这一次写入**是否超过容量」——
+    /// 两次写入各占一部分、加起来超过容量并**不是**错误（后写只是为了覆盖先写）。
+    /// 两个后端生成检查代码并带源码行号。
+    Segmented {
         len: Box<Value>,
-        started: Vec<Value>,
-        fill: Option<Box<Value>>,
-        ended: Vec<Value>,
+        ops: Vec<ListSegment>,
     },
     /// `[ , , ]`：空槽列表，按元素类型的零值填（0031 P1 顺带修的那处）。
     Holes(Vec<Option<Value>>),
