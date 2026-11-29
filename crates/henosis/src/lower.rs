@@ -638,6 +638,30 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// `this.<字段>` 落到哪个槽：0006 的「方法体内字段直接可见（隐式 this）」的显式写法。
+    ///
+    /// `this` **不是变量**：下降从来没绑过它，唯一成立的形态就是方法体里的字段访问。
+    /// 方法体降临时 `lower_method` 已经把目标类型的字段按原名 `declare` 进作用域，
+    /// 于是 `this.x` 与裸 `x` 落到同一个槽，生成阶段照旧按 `method_field_refs`
+    /// 落成 `self.x`。
+    ///
+    /// 判据必须是「这个槽确实是当前方法登记的字段槽」（`method_field_refs`）：
+    /// 只按能否解析来认，方法体里同名的**全局变量**就会被 `this.x` 悄悄读出来。
+    /// 方法体之外 `this` 仍然报「未定义的变量 this」。
+    fn this_field_slot(&mut self, node: &Node) -> Option<SymbolId> {
+        let base = node.children.first()?;
+        if base.kind != NodeKind::Name || base.text.as_deref() != Some("this") {
+            return None;
+        }
+        // Member 的 text 带前导点（`.x`）
+        let field = node.text.clone()?.trim_start_matches('.').to_string();
+        let slot = self.resolve(&field)?;
+        if !self.method_field_refs.iter().any(|(known, _)| *known == slot) {
+            return None;
+        }
+        self.resolve_and_capture(&field)
+    }
+
     /// `extend User { fn greet() -> String => "hi {name}" }`。
     ///
     /// 返回 (目标类型名, 方法列表)。方法体里的裸字段名同样要按目标类型的字段登记，
@@ -653,6 +677,15 @@ impl<'a> Lowerer<'a> {
                     .and_then(|child| child.text.clone())
             })
             .ok_or_else(|| self.err(node, "extend 缺少目标类型"))?;
+        // 目标类型不在本程序里：这批方法在合并阶段本来就挂不到任何 layout 上
+        // （`mir.types` 里找不到同名 layout，整批丢掉），产物里根本没有它们。
+        // 所以不要下降方法体：体内只能用到**这个类型之外无从知道**的字段
+        // （`extend User { fn f() => this.name }` 里的 `this.name`），下降得到的
+        // 「未定义的变量 this」指向方法体，而事实是「这条 extend 压根不生效」——
+        // 报错位置与真正的问题对不上。这里不静默：main 的 build 路径会打出警告。
+        if !self.type_names.contains(&target) {
+            return Ok((target, Vec::new()));
+        }
         // extend 的方法体里裸字段名按**目标类型**的字段登记（预扫表见 scan_type_fields）。
         let fields: Vec<(SymbolId, String)> = self
             .type_fields
@@ -2240,6 +2273,10 @@ impl<'a> Lowerer<'a> {
     /// `Json.Constants.Null` 是唯一例外：它是**运行时分配的值节点**，不是标量，
     /// 落成字面量就是静默错值（见下）。
     fn lower_member_value(&mut self, node: &Node) -> R<Value> {
+        // `this.<字段>`：与裸字段名同一形态（读到那个字段槽），不是字段链。
+        if let Some(slot) = self.this_field_slot(node) {
+            return Ok(Value::Load(Place::Slot(slot)));
+        }
         let Some(path) = crate::parser::member_path(node) else {
             return Ok(Value::Field(self.lower_place(node)?));
         };
@@ -3534,6 +3571,10 @@ impl<'a> Lowerer<'a> {
                 ))
             }
             NodeKind::Member => {
+                // `this.<字段>` 的写位置（`this.x = …`）：落在字段槽上，与裸 `x = …` 同形
+                if let Some(slot) = self.this_field_slot(node) {
+                    return Ok(Place::Slot(slot));
+                }
                 let base = node
                     .children
                     .first()
@@ -3670,6 +3711,34 @@ mod tests {
 
     fn lower(src: &str) -> Mir {
         lower_source(src).unwrap_or_else(|error| panic!("下降失败: {error}"))
+    }
+
+    /// `this.<字段>` 必须与裸字段名落到**同一个槽**：生成阶段再按
+    /// `MethodDef.field_refs` 落成 `self.<字段>`，两个后端才都不用认识 `this`。
+    #[test]
+    fn this_field_access_lowers_like_bare_field() {
+        let with_this = lower(
+            "class Box(let value: Integer) {\n    fn get() -> Integer => this.value\n}\nprint(Box(value: 1).get())\n",
+        );
+        let bare = lower(
+            "class Box(let value: Integer) {\n    fn get() -> Integer => value\n}\nprint(Box(value: 1).get())\n",
+        );
+        let method = |mir: &Mir| {
+            let layout = mir.types.iter().find(|l| l.name == "Box").expect("Box 布局");
+            layout.methods[0].body.clone()
+        };
+        assert_eq!(
+            format!("{:?}", method(&with_this)),
+            format!("{:?}", method(&bare)),
+            "this.value 与裸 value 的 MIR 必须一样"
+        );
+    }
+
+    /// 方法体之外没有 `this`：仍然报未定义，不当成隐式接收者。
+    #[test]
+    fn this_outside_method_still_undefined() {
+        let error = lower_source("fn f() -> Integer => this.x\n").expect_err("必须报错");
+        assert!(error.message.contains("未定义的变量 this"), "{}", error.message);
     }
 
     fn only_fn(mir: &Mir) -> &Function {

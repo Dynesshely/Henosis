@@ -186,6 +186,12 @@ pub struct Interp<'a> {
     expansion_seq: u64,
     /// 当前正在执行的分区循环层数：> 0 时说明在段内（0031 D7.2 的嵌套限制）
     partition_depth: usize,
+    /// 当前正在执行的方法体登记过的字段名（0006 的「方法体内字段直接可见（隐式 this）」）。
+    ///
+    /// `this` 不是变量——任何作用域都没绑过它——唯一成立的形态是方法体里的
+    /// `this.<字段>`。这里只需要名字：字段值本来就以同名的绑定躺在方法作用域里，
+    /// 所以 `this.x` 与裸 `x` 落到同一个绑定。方法体之外这个表是空的。
+    method_fields: Vec<String>,
     /// 当前展开深度
     expand_depth: u32,
     out: String,
@@ -908,6 +914,7 @@ impl<'a> Interp<'a> {
             macros: HashMap::new(),
             expansion_seq: 0,
             partition_depth: 0,
+            method_fields: Vec::new(),
             expand_depth: 0,
             out: String::new(),
             steps: 0,
@@ -2911,6 +2918,35 @@ fn node_span(node: &Node) -> usize {
 
 impl<'a> Interp<'a> {
     fn member_property(&mut self, node: &Node) -> R<Value> {
+        // `this.<字段>`：0006「方法体内字段直接可见（隐式 this）」的显式写法。
+        //
+        // `this` **不是变量**：任何作用域都没绑过它（全仓库也查不到第二处 `this`），
+        // 唯一成立的形态就是方法体里的字段访问。字段值本来就以同名的绑定躺在
+        // 方法作用域里，所以 `this.x` 与裸 `x` 读到同一个绑定；判据是本次方法调用
+        // 登记的字段清单（`method_fields`），方法体外/非字段名一律报「未定义的变量 this」——
+        // 早前这里干脆什么都不认，`this.name` 直接是「未定义的变量 this」。
+        if let Some(base) = node.children.first() {
+            if base.kind == NodeKind::Name && base.text.as_deref() == Some("this") {
+                let field = node
+                    .text
+                    .clone()
+                    .unwrap_or_default()
+                    .trim_start_matches("?.")
+                    .trim_start_matches('.')
+                    .to_string();
+                if self.method_fields.iter().any(|name| *name == field) {
+                    if let Some(value) = self.lookup(&field) {
+                        return Ok(value);
+                    }
+                }
+                return Err(self.err(
+                    node.start,
+                    format!(
+                        "未定义的变量 this（`this.{field}` 只在方法体内、且 {field} 是该方法的类型字段时成立）"
+                    ),
+                ));
+            }
+        }
         // 只读常量命名空间：Math.Constants.Pi / Math.Constants.E /
         // Integer.Constants.Max / Integer.Constants.Min
         if let Some(path) = crate::parser::member_path(node) {
@@ -3048,6 +3084,12 @@ impl<'a> Interp<'a> {
             return Err(self.err(start, "方法实参过多"));
         }
         self.push_scope();
+        // 方法体里 `this.<字段>` 只认这一次调用登记的字段名（见 member_property）。
+        // 必须成对还原：方法里再调方法时，内层结束后外层还要能读自己的字段。
+        let saved_fields = std::mem::replace(
+            &mut self.method_fields,
+            fields.iter().map(|(name, _)| name.clone()).collect(),
+        );
         for (name, value) in &fields {
             self.bind(name, value.clone(), false);
         }
@@ -3063,6 +3105,7 @@ impl<'a> Interp<'a> {
             },
             None => Ok(Value::Unit),
         };
+        self.method_fields = saved_fields;
         self.pop_scope();
         result
     }
@@ -5952,6 +5995,26 @@ Log.info("paid", { "amount": "42" })
     fn class_method_dispatch() {
         let src = "class Box(let value: Integer) {\n    fn doubled() -> Integer => value * 2\n}\nlet b = Box(value: 5)\nprint(b.doubled())\n";
         assert_eq!(out(src), "10\n");
+    }
+
+    /// `this.<字段>` 是 0006「方法体内字段直接可见（隐式 this）」的显式写法：
+    /// 与裸字段名读到同一个绑定（类方法与 extend 方法都一样）。
+    #[test]
+    fn this_is_the_explicit_spelling_of_implicit_field_access() {
+        let src = "class Point(let x: Integer, let y: Integer) {\n    fn sum() -> Integer => this.x + this.y\n}\nextend Point {\n    fn viaThis() -> Integer => this.x * this.y\n}\nlet p = Point(x: 2, y: 3)\nprint(p.sum())\nprint(p.viaThis())\n";
+        assert_eq!(out(src), "5\n6\n");
+    }
+
+    /// `this` 不是变量：方法体之外、或者名字不是该类型的字段时，仍然报错，
+    /// 不会悄悄读到同名的全局变量。
+    #[test]
+    fn this_outside_method_or_non_field_still_errors() {
+        let outside = crate::eval::run("let x = 1\nfn f() -> Integer => this.x\nf()\n");
+        assert!(outside.is_err(), "方法体外的 this 必须报错");
+        let non_field = crate::eval::run(
+            "class Box(let value: Integer) {\n    fn bad() -> Integer => this.nope\n}\nprint(Box(value: 1).bad())\n",
+        );
+        assert!(non_field.is_err(), "非字段名必须报错，不能退化成读全局");
     }
 
     #[test]
