@@ -123,6 +123,10 @@ const COVERED: &[&str] = &[
     // `String.trim` / `String.replace`：文档早已登记（`docs/stdlib/core/text.md`），
     // 两个后端原先明确报错。运行时与解释器的 `str::trim` / `str::replace` 同语义。
     "52-text-trim-replace.henosis",
+    // 字符串转义（\\{ \\} \\" \\n \\t \\r \\\\、未定义转义 \\q、多行字符串、
+    // 模式位置的文本常量）：\\\\t 曾在解释器里是制表符、在两个后端里是字面反斜杠 + t——
+    // 同一个字面量两种字节数。转义表现在只有一份（lexer::escape_char）。
+    "53-escapes.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。

@@ -1,0 +1,31 @@
+// intent: 字符串转义三路一致（解释器 / C / LLVM）
+// shows: \{ \} \" \n \t \r \\，以及未定义转义 \q 与多行字符串里的转义
+// open: \u 不是转义（语言里没有这个定义），它按「丢反斜杠」落成字母 u
+
+// 七个定义的转义：一律按**一个字符**算
+print("\ta".count(.inByte))
+print("\na".count(.inByte))
+print("\ra".count(.inByte))
+print("\\a".count(.inByte))
+print("\"a".count(.inByte))
+print("\{a\}".count(.inByte))
+
+// 未定义转义：丢反斜杠、留字符，不报错
+print("\q".count(.inByte))
+print("[\q]")
+
+// 字面花括号不开启插值
+print("[\{ x \}]")
+
+// 转义与插值共存：文本段与表达式段各自成立（ada + TAB + ada = 7 字节）
+let name = "ada"
+print("{name}\t{name}".count(.inByte))
+
+// 多行字符串的定界符是三个引号，转义同样生效
+print("""a\tb""".count(.inByte))
+
+// 模式位置的文本常量与值位置同口径（曾静默失配）
+switch "a\tb" {
+    "a\tb" => print("pattern hit")
+    _ => print("pattern miss")
+}

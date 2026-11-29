@@ -6780,7 +6780,17 @@ impl Generator {
         Ok(statements.join(" "))
     }
 
-    /// C 字符串字面量的转义：只处理反斜杠、引号与换行这三类。
+    /// C 字符串字面量的转义。
+    ///
+    /// 入参是**已解码**的文本（`Literal::Text` 走的是 `lexer::decode_escapes`），
+    /// 所以这里只要保证「文本里的字节原样回到运行期」：
+    /// 反斜杠与引号要转义，`\n` / `\t` / `\r` 写成别名，
+    /// 其余控制字符（以及 DEL）写成**三位八进制**——不能用 `\xNN`，
+    /// 它会把后面紧跟的十六进制字符一起吃进去（`\x0D` + `a` = `\x0Da`）。
+    ///
+    /// `\r` 以前没有这一支：CR 于是以**裸字节**落进 C 源文件的字符串字面量里，
+    /// 生成物 `"\ra"` 的长度按编译器对裸 CR 的解释变成 3，而解释器是 2——
+    /// `\r` 这一路的三路不一致就出在这里。
     fn escape_c(text: &str) -> String {
         let mut out = String::with_capacity(text.len());
         for ch in text.chars() {
@@ -6789,6 +6799,11 @@ impl Generator {
                 '"' => out.push_str("\\\""),
                 '\n' => out.push_str("\\n"),
                 '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                '?' => out.push_str("\\?"),
+                other if (other as u32) < 0x20 || other as u32 == 0x7F => {
+                    out.push_str(&format!("\\{:03o}", other as u32));
+                }
                 other => out.push(other),
             }
         }

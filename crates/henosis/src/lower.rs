@@ -3853,24 +3853,22 @@ impl<'a> Lowerer<'a> {
     ///
     /// 规则与 `eval.rs::interpolate` 一致：`\\{` 是字面花括号，`{expr}` 里的表达式
     /// **重新解析**成一个独立的 AST 再下降——这是 0028 的既有口径。
+    ///
+    /// 文本段在这里**一趟**就地解码（转义表在 `lexer::escape_char`，唯一一份）。
+    /// 不走 `lexer::decode_escapes` 是故意的：先解码再拆插值的话，`\\{` 会先变成
+    /// `{`，随后被当成插值起点——转义白写。
     fn lower_interpolation(&mut self, text: &str, node: &Node) -> R<Value> {
         let mut parts = Vec::new();
         let mut buffer = String::new();
         let mut chars = text.char_indices().peekable();
         while let Some((_, ch)) = chars.next() {
             match ch {
-                '\\' => {
-                    // 转义：`\{` / `\}` / `\n` / `\t` / `\\`
-                    match chars.next() {
-                        Some((_, '{')) => buffer.push('{'),
-                        Some((_, '}')) => buffer.push('}'),
-                        Some((_, 'n')) => buffer.push('\n'),
-                        Some((_, 't')) => buffer.push('\t'),
-                        Some((_, '\\')) => buffer.push('\\'),
-                        Some((_, other)) => buffer.push(other),
-                        None => buffer.push('\\'),
+                '\\' => match chars.next() {
+                    Some((_, escaped)) => {
+                        buffer.push(crate::lexer::escape_char(escaped).unwrap_or(escaped))
                     }
-                }
+                    None => buffer.push('\\'),
+                },
                 '{' => {
                     if !buffer.is_empty() {
                         parts.push(crate::ir::InterpPart::Text(std::mem::take(&mut buffer)));
@@ -3887,13 +3885,23 @@ impl<'a> Lowerer<'a> {
                     if !closed {
                         return Err(self.err(node, "插值缺少右花括号"));
                     }
+                    // 解析不出表达式的 `{...}`：**与解释器同一个口径**，整段当空文本跳过。
+                    //
+                    // 解释器（`eval::eval_str`）对空插值与语法错误都返回 `Unit`，
+                    // 拼进字符串就是空串。这里以前报错，于是 `"\u{1F600}"`
+                    // ——`\u` 不是转义，按「丢反斜杠」变成 `u` 后跟一段插值——
+                    // 解释器输出 `u`、两个后端直接编译失败。
+                    // 三路的判据必须一致：要么都报错，要么都跳过；基准是解释器，所以跳过。
                     let parsed = crate::parser::parse(&inner);
                     let Some(top) = parsed.root.children.first() else {
-                        return Err(self.err(node, format!("插值 `{inner}` 是空的")));
+                        continue;
                     };
                     // 解析一个表达式得到的是 Module > ExprStmt > <expr>，要剥掉那层包装。
                     let expression = match top.kind {
-                        NodeKind::ExprStmt => top.children.first().unwrap_or(top),
+                        NodeKind::ExprStmt => match top.children.first() {
+                            Some(inner) => inner,
+                            None => continue,
+                        },
                         _ => top,
                     };
                     let value = self.lower_value(expression)?;
@@ -3925,12 +3933,15 @@ impl<'a> Lowerer<'a> {
                     Literal::Text(Self::unquote(&text))
                 } else if text.starts_with('"') {
                     // 含 `{` 的普通字符串是**插值**：拆成 [文本段, 表达式段, …]。
-                    // 转义写法 `\{` 是字面花括号，不算插值起点。
-                    let inner = Self::unquote(&text);
-                    if inner.contains('{') {
-                        return self.lower_interpolation(&inner, node);
+                    //
+                    // 判据看**原文**：`"\{x}"` 解码后是 `{x}`，但它是一段字面花括号。
+                    // 先解码再判 `contains('{')` 就等于把转义白写了（解释器侧
+                    // `eval::interpolate` 也是按原文判，三路必须同一口径）。
+                    let body = crate::lexer::string_body(&text);
+                    if crate::lexer::has_interpolation(body) {
+                        return self.lower_interpolation(body, node);
                     }
-                    Literal::Text(inner)
+                    Literal::Text(crate::lexer::decode_escapes(body))
                 } else if text.starts_with('`') {
                     // 反引号可读数字（`1,000,000`）——先剥壳再走整数解析。
                     match crate::lexer::parse_int_literal(&text) {
@@ -3967,12 +3978,17 @@ impl<'a> Lowerer<'a> {
         Ok(Value::Literal(literal))
     }
 
-    /// 去掉字符串字面量的定界符。
+    /// 去掉字符串字面量的定界符，并**一趟**解码转义。
     ///
     /// 三种形态（0004 / LEX-08）：
     /// - `"..."`：普通字符串，需要还原转义；
     /// - `r"..."` / `r#"..."#`：原始字符串，**不**还原转义；
     /// - 反引号：可读数字（千分位），由 `parse_int` 处理，不走这里。
+    ///
+    /// 转义表只有一份（`lexer::escape_char`），解码只有一处（`lexer::decode_escapes`）。
+    /// 早前这里只还原 `\"` 与 `\\`，其余留给 `lower_interpolation`——于是
+    /// **不含 `{` 的字符串根本不经过插值那一步**，`"\ta"` 带着反斜杠一路走到
+    /// `escape_c`，被二次转义成字面 `\t`：解释器 2 字节、两个后端 3 字节的静默错值。
     fn unquote(text: &str) -> String {
         // 原始字符串在解析期就被改写成 `\u{1}` + 原文（见 parser.rs 的 primary），
         // 所以这里只需识别那个标记，原文原样返回。
@@ -3983,9 +3999,7 @@ impl<'a> Lowerer<'a> {
         if let Some(rest) = text.strip_prefix('\u{1}') {
             return rest.to_string();
         }
-        let trimmed = text.trim();
-        let inner = trimmed.trim_start_matches('"').trim_end_matches('"');
-        inner.replace("\\\"", "\"").replace("\\\\", "\\")
+        crate::lexer::decode_escapes(crate::lexer::string_body(text))
     }
 
     fn binop_of(text: &str) -> Option<BinOp> {
