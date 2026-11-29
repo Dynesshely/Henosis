@@ -290,6 +290,13 @@ const CAPABILITY_SHAPES = {
       ? undefined
       : 'prepareProvider 必须是 true，实际 ' + describeCapabilityValue(value.prepareProvider);
   },
+  inlayHintProvider(value) {
+    // 服务端一次就把 label 拼好返回（不用 resolve 往返），所以 resolveProvider 必须是 false。
+    if (!isPlainObject(value)) return '期望对象（带 resolveProvider），实际 ' + describeCapabilityValue(value);
+    return value.resolveProvider === false
+      ? undefined
+      : 'resolveProvider 必须是 false（一次返回完整 label），实际 ' + describeCapabilityValue(value.resolveProvider);
+  },
   signatureHelpProvider(value) {
     if (!isPlainObject(value)) return '期望对象（带 triggerCharacters），实际 ' + describeCapabilityValue(value);
     if (!isNonEmptyStringArray(value.triggerCharacters)) return 'triggerCharacters 必须是非空字符串数组';
@@ -899,6 +906,68 @@ async function main() {
             : '没有拒绝，返回了 ' + JSON.stringify(rejected.result).slice(0, 120),
       );
     }
+
+    // 8e. inlayHint：只返回请求范围内的类型灰字，且形状符合契约
+    // （label 自带冒号、kind = 1 Type、paddingLeft = false）。
+    // 内容正确性（两类位置、已注解 / 未知不显示）由 crates/henosis/tests/lsp_stdio.rs 覆盖；
+    // 这里钉住「声明了能力就要真的应答」与「range 真的生效」。
+    const hintUri = 'file:///henosis-smoke/inlay.henosis';
+    const hintDoc =
+      [
+        'record User {',
+        '    name: Text',
+        '}',
+        '',
+        'fn takes(x) -> Integer => x',
+        '',
+        'let ada = User(name: "ada")',
+        'let n: Integer = 1',
+        'let empty = []',
+        'print(takes(42))',
+      ].join('\n') + '\n';
+    probe.notify('textDocument/didOpen', {
+      textDocument: { uri: hintUri, languageId: 'henosis', version: 1, text: hintDoc },
+    });
+    await probe.waitFor(
+      (message) => message.method === 'textDocument/publishDiagnostics' && message.params?.uri === hintUri,
+      15_000,
+    );
+    const hintRange = {
+      start: positionAtByte(hintDoc, hintDoc.indexOf('let ada')),
+      end: positionAtByte(hintDoc, hintDoc.indexOf('let n:')),
+    };
+    const hintResponse = await probe.request('textDocument/inlayHint', {
+      textDocument: { uri: hintUri },
+      range: hintRange,
+    });
+    const hintItems = Array.isArray(hintResponse?.result) ? hintResponse.result : [];
+    const hintProblems = [];
+    if (hintResponse === undefined || hintResponse.error !== undefined) {
+      hintProblems.push('没有响应或返回协议错误');
+    }
+    const hintStart = byteAtPosition(hintDoc, hintRange.start);
+    const hintEnd = byteAtPosition(hintDoc, hintRange.end);
+    if (hintItems.length !== 1) {
+      hintProblems.push('期望恰好 1 条（只有 ada），实际 ' + hintItems.length + ' 条');
+    }
+    for (const item of hintItems) {
+      const byte = byteAtPosition(hintDoc, item.position ?? {});
+      if (!(byte > hintStart && byte < hintEnd)) {
+        hintProblems.push('位置 ' + JSON.stringify(item.position) + ' 落在请求范围之外');
+      }
+      if (item.label !== ': User') hintProblems.push('label 期望 ": User"，实际 ' + JSON.stringify(item.label));
+      if (item.kind !== 1) hintProblems.push('kind 期望 1（Type），实际 ' + JSON.stringify(item.kind));
+      if (item.paddingLeft !== false) hintProblems.push('paddingLeft 期望 false，实际 ' + JSON.stringify(item.paddingLeft));
+    }
+    record(
+      '8e. textDocument/inlayHint 只返回请求范围内的类型灰字',
+      hintProblems.length === 0,
+      hintProblems.length === 0
+        ? hintItems.map((item) => item.label + ' @ ' + JSON.stringify(item.position)).join('；') +
+            '（范围内 1 条；已注解的 n、空列表 empty 都不显示）'
+        : hintProblems.join('；'),
+    );
+    probe.notify('textDocument/didClose', { textDocument: { uri: hintUri } });
 
     // 9. 故意制造语法错误：诊断必须非空，且带 source / severity / range
     const brokenUri = 'file:///henosis-smoke/broken.henosis';

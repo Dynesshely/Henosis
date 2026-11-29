@@ -182,11 +182,31 @@ function describeDiagnostics(value: unknown): Described {
   };
 }
 
+/**
+ * 类型灰字（inlayHint）：服务端声明成 `{ resolveProvider }`，不是裸 true。
+ *
+ * 明细只报 resolveProvider —— 这是客户端唯一会据此改变行为的一项
+ * （false 表示一次请求就拿到完整 label，不会再发 resolve 往返）。
+ */
+function describeInlayHint(value: unknown): Described {
+  const record = asRecord(value);
+  if (record === undefined) {
+    return value === undefined || value === null
+      ? { state: '未声明', detail: '服务端没有声明类型提示' }
+      : { state: '已声明', detail: '—' };
+  }
+  return {
+    state: '已声明',
+    detail: 'resolveProvider ' + (record['resolveProvider'] === true ? '是' : '否'),
+  };
+}
+
 /** 需要专门渲染细节的能力；名单里其余项一律走 {@link describePresence}。 */
 const DETAIL_DESCRIBERS: Partial<Record<CapabilityProvider, (value: unknown) => Described>> = {
   completionProvider: describeCompletion,
   semanticTokensProvider: describeSemanticTokens,
   diagnosticProvider: describeDiagnostics,
+  inlayHintProvider: describeInlayHint,
 };
 
 /**
@@ -211,6 +231,8 @@ export const CAPABILITY_PROVIDERS = [
   // 服务端已实现但摘要一直没列出的项（codeAction / foldingRange 由 lsp.rs 声明）。
   'foldingRangeProvider',
   'codeActionProvider',
+  // 阶段 3：推断类型灰字（lsp.rs 声明 inlayHintProvider.resolveProvider = false）。
+  'inlayHintProvider',
   // L3 项：服务端声明之前先如实显示「未声明」。
   'signatureHelpProvider',
   'referencesProvider',
