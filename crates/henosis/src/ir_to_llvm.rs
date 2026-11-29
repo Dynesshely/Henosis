@@ -6998,6 +6998,7 @@ impl<'a> Generator<'a> {
         pattern: &crate::ir::Pattern,
         subject_ty: &str,
         subject_slot: &str,
+        scalar_subject: Option<crate::ir_to_c::ScalarSubject>,
         arm_label: &str,
         next: &str,
     ) -> Result<(), String> {
@@ -7079,13 +7080,57 @@ impl<'a> Generator<'a> {
             self.line(format!("br i1 {hit}, label %{arm_label}, label %{next}"));
             return Ok(());
         }
-        let constant = self.pattern_constant(pattern, subject_ty)?;
-        let loaded = self.load_slot(subject_ty, subject_slot);
-        let compare = self.temp();
-        self.line(format!(
-            "{compare} = icmp eq {subject_ty} {loaded}, {constant}"
-        ));
-        self.line(format!("br i1 {compare}, label %{arm_label}, label %{next}"));
+        // 标量主语（Integer / Boolean / Number）：命中判据与 C 侧同一个
+        // `ir_to_c::scalar_match`——模式常量的写法分类、跨族「恒不命中」的规则
+        // 都在那里，两个后端不许各写一份。
+        //
+        // 以前这里走 `pattern_constant`：整数比立即数、**其余一律当 union 变体编号**。
+        // `true` / `false` 因此被编成变体 0 / 1，而布尔值在槽里是 0 / 1——
+        // `let b = true` 的值是 1，于是 `true` 比较 0 不中、`false` 比较 1 命中，
+        // **静默走了 `false` 分支**（解释器说 `true`）。
+        let crate::ir::Pattern::Constant(text) = pattern else {
+            return Err(format!(
+                "ir_to_llvm 的 switch 只支持常量模式与 `_`（实际是 {pattern:?}）"
+            ));
+        };
+        let subject = scalar_subject.ok_or_else(|| {
+            format!(
+                "ir_to_llvm 的 switch 模式 `{text}` 走不到标量比较（被匹配值的类型是 {subject_ty}）"
+            )
+        })?;
+        match crate::ir_to_c::scalar_match(subject, text)? {
+            // 恒不命中：模式常量与主语不同族（语言层的相等是严格相等）。
+            // 直接跳下一分支——不许「跳到 arm」也不许报错：解释器对这种程序就是不命中。
+            crate::ir_to_c::ScalarMatch::Never => {
+                self.line(format!("br label %{next}"));
+            }
+            crate::ir_to_c::ScalarMatch::Integer(expected) => {
+                let loaded = self.load_slot(subject_ty, subject_slot);
+                let compare = self.temp();
+                self.line(format!("{compare} = icmp eq {subject_ty} {loaded}, {expected}"));
+                self.line(format!("br i1 {compare}, label %{arm_label}, label %{next}"));
+            }
+            // 浮点主语：`fcmp` 而不是 `icmp`（指令族与常量写法都不同）。
+            // 常量写十六进制位模式，避免十进制文本往返丢精度（与 `Literal::Float` 同一写法）。
+            crate::ir_to_c::ScalarMatch::Number(expected) => {
+                let bits = expected.to_bits();
+                let loaded = self.load_slot("double", subject_slot);
+                let compare = self.temp();
+                self.line(format!(
+                    "{compare} = fcmp oeq double {loaded}, 0x{bits:016X}"
+                ));
+                self.line(format!("br i1 {compare}, label %{arm_label}, label %{next}"));
+            }
+            // union 变体：编号由本生成器的 `variants` 表给（与 C 侧同一个「按首次
+            // 出现顺序」口径，不另立一张表）。
+            crate::ir_to_c::ScalarMatch::Variant(name) => {
+                let expected = self.variant_index(name);
+                let loaded = self.load_slot(subject_ty, subject_slot);
+                let compare = self.temp();
+                self.line(format!("{compare} = icmp eq {subject_ty} {loaded}, {expected}"));
+                self.line(format!("br i1 {compare}, label %{arm_label}, label %{next}"));
+            }
+        }
         Ok(())
     }
 
@@ -7296,6 +7341,9 @@ impl<'a> Generator<'a> {
             self.line(format!("store {value_ty} {promoted}, {value_ty}* {slot}"));
             (slot, value_ty.to_string())
         };
+        // 模式判据看**值语义**（`emit_value` 已经按 `value_kinds` 换过宽度）：
+        // i32 = Boolean / i64 = Integer / double = Number。槽宽（i64）不代表语义。
+        let scalar_subject = crate::ir_to_c::ScalarSubject::of_llvm(&ty);
         self.block_seq += 1;
         let group = self.block_seq;
         let end = format!("mvend{group}");
@@ -7312,7 +7360,14 @@ impl<'a> Generator<'a> {
                 end.clone()
             };
             self.line(format!("{test}:"));
-            self.emit_switch_test(&arm.pattern, &subject_ty, &subject_slot, &arm_label, &next)?;
+            self.emit_switch_test(
+                &arm.pattern,
+                &subject_ty,
+                &subject_slot,
+                scalar_subject,
+                &arm_label,
+                &next,
+            )?;
             self.line(format!("{arm_label}:"));
             if is_result_aggregate(&subject_ty) {
                 self.bind_result_payload(&subject_ty, &subject_slot, &arm.pattern, record_ok.as_deref())?;
@@ -7401,6 +7456,9 @@ impl<'a> Generator<'a> {
             }
         };
         let code = self.promote(code, &ty, value_ty)?;
+        // 模式判据看**值语义**（`ty` 已被 `emit_value` 按 `value_kinds` 换过宽度）：
+        // i32 = Boolean / i64 = Integer / double = Number。槽宽（i64）不代表语义。
+        let scalar_subject = crate::ir_to_c::ScalarSubject::of_llvm(&ty);
         let slot = self.scratch(value_ty);
         self.line(format!(
             "store {value_ty} {code}, {value_ty}* {slot}"
@@ -7421,7 +7479,14 @@ impl<'a> Generator<'a> {
                 end.clone()
             };
             self.line(format!("{test}:"));
-            self.emit_switch_test(&arm.pattern, value_ty, &slot, &arm_label, &next)?;
+            self.emit_switch_test(
+                &arm.pattern,
+                value_ty,
+                &slot,
+                scalar_subject,
+                &arm_label,
+                &next,
+            )?;
             self.line(format!("{arm_label}:"));
             self.emit_switch_arm(arm, &end)?;
         }
@@ -7488,7 +7553,7 @@ impl<'a> Generator<'a> {
                 end.clone()
             };
             self.line(format!("{test}:"));
-            self.emit_switch_test(&arm.pattern, &ty, &slot, &arm_label, &next)?;
+            self.emit_switch_test(&arm.pattern, &ty, &slot, None, &arm_label, &next)?;
             self.line(format!("{arm_label}:"));
             // 载荷绑定：取出字段存进分支槽。槽在分支入口 `alloca`——每个分支
             // 只执行一次，不会像循环体那样让栈增长。
@@ -7530,7 +7595,7 @@ impl<'a> Generator<'a> {
                 end.clone()
             };
             self.line(format!("{test}:"));
-            self.emit_switch_test(&arm.pattern, "i8*", &slot, &arm_label, &next)?;
+            self.emit_switch_test(&arm.pattern, "i8*", &slot, None, &arm_label, &next)?;
             self.line(format!("{arm_label}:"));
             self.emit_switch_arm(arm, &end)?;
         }
@@ -7565,49 +7630,13 @@ impl<'a> Generator<'a> {
                 end.clone()
             };
             self.line(format!("{test}:"));
-            self.emit_switch_test(&arm.pattern, "%hi_json*", &slot, &arm_label, &next)?;
+            self.emit_switch_test(&arm.pattern, "%hi_json*", &slot, None, &arm_label, &next)?;
             self.line(format!("{arm_label}:"));
             self.bind_json_payload(&slot, &arm.pattern)?;
             self.emit_switch_arm(arm, &end)?;
         }
         self.line(format!("{end}:"));
         Ok(())
-    }
-
-    /// 一个 `switch` 模式的常量值。
-    ///
-    /// 目前只支持常量模式（`.name`）；带载荷的变体模式（`Ok(v)`）要等
-    /// Result 的内存布局落地，这里明确报错而不是猜。
-    ///
-    /// `Wildcard`（`_`）不经过这里：它没有常量可比，由 `emit_switch` 的调用处
-    /// 直接发一条无条件跳转，判据与 `emit_result_switch` 一致。
-    fn pattern_constant(
-        &mut self,
-        pattern: &crate::ir::Pattern,
-        value_ty: &str,
-    ) -> Result<String, String> {
-        match pattern {
-            crate::ir::Pattern::Constant(name) => {
-                // 整数字面量模式（`switch n { 1 => … }`）：模式文本就是数字，直接当
-                // 立即数比较。**不能走 `variant_index`**——那是「union 变体名 → 枚举
-                // 编号」的表，"1" / "2" 会被当成两个**变体名**登记成 0 / 1，
-                // `let j = 2; switch j { 1 => "one" 2 => "two" _ => "many" }` 于是
-                // 只比 `j == 0` / `j == 1`，永远落到 `_`（解释器与 C 都是 "two"）。
-                // 字面量模式与变体模式在 MIR 里同形（都是 `Constant`），只能按文本判。
-                if let Ok(number) = name.trim().parse::<i64>() {
-                    return Ok(number.to_string());
-                }
-                let value = self.variant_index(name);
-                if value_ty == "i64" {
-                    Ok(value.to_string())
-                } else {
-                    Err(format!(
-                        "ir_to_llvm 的 switch 常量模式不支持类型 {value_ty}（模式 `{name}` 既不是整数也不是已登记的 union 变体）"
-                    ))
-                }
-            }
-            other => Err(format!("ir_to_llvm 尚未支持该 switch 模式：{other:?}")),
-        }
     }
 
     /// 把若干字段 `insertvalue` 成一个聚合值（`undef` 起步，逐字段插入）。

@@ -547,6 +547,52 @@ fn boolean_value_interpolation_runs_three_way() {
     run_three_way("boolean-value-interpolation", BOOLEAN_VALUE_INTERPOLATION);
 }
 
+/// `switch` 上的**布尔常量模式**（`true` / `false`）。
+///
+/// 缺陷（2026-11-29）：模式常量被当成「union 变体名」编号——`true` → 0、
+/// `false` → 1。而布尔在槽里的表示是 0 / 1，于是 `let b = true`
+/// 的 `switch b { true => "yes" false => "no" }` 命中了 **`false` 分支**：
+/// 不报错、能跑、答案是错的（解释器说 `yes`）。C 侧则把 `true` 原样拼进
+/// 表达式，clang 报「use of undeclared identifier」（C 的布尔是 stdbool 的宏）。
+const BOOLEAN_SWITCH_PATTERNS: &str = r#"let flag = true
+print(switch flag {
+    true => "yes"
+    false => "no"
+})
+
+let off = false
+print(switch off {
+    true => "yes"
+    false => "no"
+})
+
+// 语句位置与值位置共用同一份判据
+fn describe(flag: Boolean) -> Text {
+    switch flag {
+        true => "on"
+        false => "off"
+    }
+}
+print(describe(true))
+print(describe(false))
+print(1 < 2)
+print(switch 1 < 2 {
+    true => "computed"
+    false => "never"
+})
+"#;
+
+#[test]
+fn boolean_switch_patterns_run_three_way() {
+    let expected = henosis::eval::run(BOOLEAN_SWITCH_PATTERNS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "yes\nno\non\noff\ntrue\ncomputed\n",
+        "解释器的布尔模式语义变了"
+    );
+    run_three_way("boolean-switch-patterns", BOOLEAN_SWITCH_PATTERNS);
+}
+
 /// 错误文本池：一个函数里同时存活 16 条 Time.parse 的错误文本。
 ///
 /// C 后端早前只有 4 个槽并按 % 4 轮转，第 5 条起会覆盖前面的——用户拿到的是**别人的**
