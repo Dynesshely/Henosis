@@ -567,6 +567,23 @@ impl<'a> Parser<'a> {
 
     fn parse_block_stmt(&mut self, start: usize, kind: NodeKind) -> Node {
         let mut children = Vec::new();
+        // 返回类型前置的形态（`Integer add2(...) => ...`，见 looks_like_type_first_fn）：
+        // 首 token 是**类型**而不是声明关键字。这里先把它按类型解析下来，等形参收完
+        // 再落成一个 `Type` 子节点——与 `-> Integer` 同节点同位置。
+        // 不这么做的话，下面的 `self.pos += 1`（「跳过关键字」）会把这个类型 token
+        // 当关键字吃掉：树里既没有 text 也没有子节点，整段返回类型凭空消失，
+        // 下游一律按「没有返回标注」处理（见 lower::settle_unannotated_returns）。
+        let prefix_return = if matches!(kind, NodeKind::Fn | NodeKind::Macro)
+            && self.looks_like_type_first_fn()
+        {
+            let ty = self.parse_type();
+            if ty.is_none() {
+                self.stats.type_fallback += 1;
+            }
+            ty
+        } else {
+            None
+        };
         // 省略关键字的形态（只允许 main）：首个 token 就是名字，不能跳过
         let keywordless = matches!(
             self.kind(),
@@ -590,6 +607,12 @@ impl<'a> Parser<'a> {
         if matches!(kind, NodeKind::Fn | NodeKind::Macro) && name.is_some() {
             if self.at_punct("(") {
                 children.extend(self.parse_params_until_rparen());
+            }
+            // 前置返回类型与 `-> T` 落成同一种 `Type` 子节点、同一个位置
+            // （形参之后、函数体之前）：下游只按「`Fn` 的 `Type` 子节点」取返回类型，
+            // 不必知道它写在头的哪一侧。
+            if let Some(ty) = prefix_return {
+                children.push(ty);
             }
             if self.at_punct("->") {
                 self.pos += 1;
@@ -2893,6 +2916,67 @@ mod tests {
             .collect();
         assert_eq!(params, vec!["condition", "body"]);
         assert!(node.children.iter().any(|c| c.kind == NodeKind::Type));
+    }
+
+    /// 返回类型前置的声明（`Integer add2(...) => ...`）必须把那个类型**落进 AST**。
+    ///
+    /// 这条曾经是「只看树才看得见」的缺陷：`parse_block_stmt` 把前置类型 token
+    /// 当成声明关键字 `pos += 1` 吃掉了，`Fn` 节点里既没有 `text` 也没有子节点。
+    /// 解释器不读返回类型所以照旧能跑；`lower` 却只能按「没有返回标注」结算成
+    /// `Text`（C 侧 `const char*`），函数体返回整数时产物编译失败。
+    /// 只断言「不 panic / 能跑」是发现不了它的——必须断言树里有 `Type` 子节点。
+    #[test]
+    fn type_first_return_type_lands_as_a_type_child() {
+        for src in [
+            "Integer add2(a: Integer, b: Integer) => a + b
+",
+            "Integer add2(a: Integer, b: Integer) { a + b }
+",
+        ] {
+            let r = parse(src);
+            assert!(r.diags.is_empty(), "{src:?} diags: {:?}", r.diags);
+            assert_eq!(r.stats.type_fallback, 0, "{src:?}");
+            let f = &r.root.children[0];
+            assert_eq!(f.kind, NodeKind::Fn, "{src:?}");
+            assert_eq!(f.text.as_deref(), Some("add2"), "{src:?}");
+            let ret = f
+                .children
+                .iter()
+                .find(|c| {
+                    matches!(
+                        c.kind,
+                        NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                    )
+                })
+                .unwrap_or_else(|| panic!("前置返回类型没有落进 AST：{src:?}"));
+            assert_eq!(ret.kind, NodeKind::Type, "{src:?}");
+            assert_eq!(ret.text.as_deref(), Some("Integer"), "{src:?}");
+            // 形参 2 个 + 返回类型 + 函数体，且返回类型排在函数体之前
+            assert_eq!(f.children.len(), 4, "{src:?}");
+            assert_eq!(f.children[2].kind, NodeKind::Type, "{src:?}");
+        }
+    }
+
+    /// 前置与后置两种写法在树上**同形**（节点种类与顺序都一样）：
+    /// 下游（lower / check / symbols / eval）只认「`Fn` 的 `Type` 子节点」，
+    /// 不该再知道它写在头的哪一侧。
+    #[test]
+    fn return_type_before_and_after_the_name_are_the_same_tree() {
+        let prefix = parse("Integer add2(a: Integer, b: Integer) => a + b
+");
+        let suffix = parse("function add2(a: Integer, b: Integer) -> Integer => a + b
+");
+        assert!(prefix.diags.is_empty(), "{:?}", prefix.diags);
+        assert!(suffix.diags.is_empty(), "{:?}", suffix.diags);
+        let kinds = |r: &ParseResult| {
+            r.root.children[0]
+                .children
+                .iter()
+                .map(|c| c.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(&prefix), kinds(&suffix));
+        assert_eq!(render(&prefix.root.children[0]), render(&suffix.root.children[0]));
     }
 
 }
