@@ -1503,6 +1503,10 @@ fn run_test(args: &[String]) -> ExitCode {
 }
 
 const RUN_USAGE: &str = "用法: henosis run [<文件或包目录>]\n\n  省略路径时用当前目录链上最近 henosis.toml 的 [project].entry。\n";
+
+/// 解释器线程的栈大小。与 cargo test 的测试线程默认值（8 MiB）一致：
+/// 解释器是深度递归的树遍历器，Windows 主线程只有 1 MiB，放不下递归型程序。
+const EVAL_STACK_SIZE: usize = 8 * 1024 * 1024;
 fn run_program(args: &[String]) -> ExitCode {
     let mut path_arg: Option<&str> = None;
     for arg in args {
@@ -1554,10 +1558,35 @@ fn run_program(args: &[String]) -> ExitCode {
     };
     // 多文件走 run_modules（依赖在前、入口最后，末尾调 main）；单文件仍走 run——
     // 两条路的入口约定一致（0e034c4 修的 B1），单文件多做的那几项检查（拒绝静默跳过的语句）不应丢。
-    let result = if units.len() > 1 {
-        henosis::eval::run_modules(&units)
-    } else {
-        henosis::eval::run(&src)
+    //
+    // **两条路都必须在 8 MiB 栈的线程上跑**：解释器是深度递归的树遍历器，
+    // 而 Windows 主线程栈默认只有 1 MiB——递归型程序（bench 的 fib 就是）在主线程上
+    // 一进去就报 "thread 'main' has overflowed its stack"。测试里能跑是因为 cargo test
+    // 的测试线程栈本来就是 8 MiB；这里把命令行对解释器的栈对齐到同一口径。
+    // 只修一条（比如只包 run）会让多文件程序照旧溢出，所以两条都在闭包里。
+    let spawned = std::thread::Builder::new()
+        .name("henosis-eval".to_string())
+        .stack_size(EVAL_STACK_SIZE)
+        .spawn(move || {
+            if units.len() > 1 {
+                henosis::eval::run_modules(&units)
+            } else {
+                henosis::eval::run(&src)
+            }
+        });
+    let result = match spawned {
+        Ok(handle) => match handle.join() {
+            Ok(result) => result,
+            // 解释器线程 panic：不吞掉，也不伪装成正常退出
+            Err(_) => {
+                eprintln!("解释器线程异常终止（可能仍在栈溢出，或解释器内部 panic）");
+                return ExitCode::from(1);
+            }
+        },
+        Err(e) => {
+            eprintln!("无法创建解释器线程: {e}");
+            return ExitCode::from(1);
+        }
     };
     match result {
         Ok(out) => {
