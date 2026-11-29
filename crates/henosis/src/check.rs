@@ -1,6 +1,7 @@
 //! 类型检查骨架（第一阶段：调用实参数目）。
 
 use crate::overload::{self, SigType as OverloadType};
+use crate::lexer::Token;
 use crate::parser::{Node, NodeKind};
 use crate::symbols::{Resolution, SymbolTable, resolve};
 use std::collections::{HashMap, HashSet};
@@ -10,10 +11,122 @@ const UNIVERSAL_MEMBERS: &[&str] = &[
     "clone", "to", "format", "length", "isEmpty", "toString", "equals", "hash", "okOr", "map",
 ];
 
+/// 一条语义错误的**稳定类别**。
+///
+/// 为什么是枚举、不是字符串：新增构造点忘了给 code 会**编不过**。
+/// 本仓库反复出现的「同一件事两处实现、漏一处」只能靠编译器兜底，靠自觉兜不住。
+///
+/// as_str 是给 LSP 的 Diagnostic.code 用的稳定短名（E- 前缀，与 lint 自有小写 code 区分开）；
+/// 改名字等于改对外契约，改之前先看 docs/ecosystem/lsp.md。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CheckCode {
+    /// 类型没有这个成员
+    UnknownMember,
+    /// ? 传播的错误类型与函数返回的错误类型不兼容
+    QuestionErrorType,
+    /// ? 传播 Result，但所在函数不返回 Result
+    QuestionNotResult,
+    /// ? 传播可空值，但所在函数不返回可空类型
+    QuestionNotNullable,
+    /// 调用里写了不存在的具名实参
+    UnknownParamName,
+    /// 实参个数不在 [必填, 总数] 内
+    Arity,
+    /// let / var 的标注与初值不符
+    AnnotationMismatch,
+    /// 函数声明的返回类型与函数体尾部表达式不符
+    ReturnMismatch,
+    /// 列表字面量里元素类型不一致
+    MixedListElement,
+    /// switch 分支的模式类型不可能匹配
+    SwitchPattern,
+    /// 元组解构模式里有不受支持的形式
+    TuplePattern,
+    /// 元组解构的元素个数不匹配
+    TupleLength,
+    /// 元组解构缺少初值
+    TupleMissingValue,
+    /// 分区循环嵌套
+    NestedPartition,
+    /// 分区数 < 1
+    PartitionCount,
+    /// with 之后缺少分区数
+    PartitionMissingCount,
+    /// 同一个 for 头里重复写 with N parts
+    PartitionDuplicateClause,
+    /// 分区循环体内 break
+    PartitionBreak,
+    /// 分区循环体内 return
+    PartitionReturn,
+    /// 分区循环体内 ? 传播
+    PartitionQuestion,
+    /// 重载决议找不到匹配的候选
+    OverloadNoMatch,
+    /// 实参类型与形参不符
+    ArgTypeMismatch,
+}
+
+impl CheckCode {
+    /// 稳定的对外短名（LSP Diagnostic.code）。不要在 lsp.rs 里另写一份映射表。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CheckCode::UnknownMember => "E-MEMBER",
+            CheckCode::QuestionErrorType => "E-QUESTION-ERROR-TYPE",
+            CheckCode::QuestionNotResult => "E-QUESTION-NOT-RESULT",
+            CheckCode::QuestionNotNullable => "E-QUESTION-NULLABLE",
+            CheckCode::UnknownParamName => "E-PARAM-NAME",
+            CheckCode::Arity => "E-ARITY",
+            CheckCode::AnnotationMismatch => "E-ANNOTATION",
+            CheckCode::ReturnMismatch => "E-RETURN",
+            CheckCode::MixedListElement => "E-LIST-ELEMENT",
+            CheckCode::SwitchPattern => "E-SWITCH-PATTERN",
+            CheckCode::TuplePattern => "E-TUPLE-PATTERN",
+            CheckCode::TupleLength => "E-TUPLE-LENGTH",
+            CheckCode::TupleMissingValue => "E-TUPLE-MISSING",
+            CheckCode::NestedPartition => "E-PARTITION-NESTED",
+            CheckCode::PartitionCount => "E-PARTITION-COUNT",
+            CheckCode::PartitionMissingCount => "E-PARTITION-MISSING",
+            CheckCode::PartitionDuplicateClause => "E-PARTITION-DUPLICATE",
+            CheckCode::PartitionBreak => "E-PARTITION-BREAK",
+            CheckCode::PartitionReturn => "E-PARTITION-RETURN",
+            CheckCode::PartitionQuestion => "E-PARTITION-QUESTION",
+            CheckCode::OverloadNoMatch => "E-OVERLOAD",
+            CheckCode::ArgTypeMismatch => "E-ARG-TYPE",
+        }
+    }
+}
+
+/// 一条语义错误。
+///
+/// start / end 是 **token 下标**（与 Node::start / Node::end 同一坐标系，end 不含），
+/// 不是字节偏移——AST 内部一律用下标，只有面向编辑器/终端时才用 byte_range 换算。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckError {
     pub start: usize,
+    /// 错误的**结束** token 下标（不含）。零宽错误不接受：编辑器上的零宽等于看不见。
+    pub end: usize,
+    pub code: CheckCode,
     pub message: String,
+}
+
+impl CheckError {
+    /// token 下标区间 → 源码字节区间 [start, end)。
+    ///
+    /// 所有调用方（LSP 诊断、将来的其它编辑器集成）必须走这一份换算，
+    /// 否则 start / end 的坐标系会被各写一遍。
+    pub fn byte_range(&self, tokens: &[Token]) -> (usize, usize) {
+        let start = tokens.get(self.start).map(|t| t.start).unwrap_or(0);
+        let end = if self.end > self.start {
+            tokens
+                .get(self.end - 1)
+                .map(|t| t.end)
+                .unwrap_or(start)
+        } else {
+            // 兜底：理论上不会发生（节点至少覆盖一个 token），但宁可宽一格也不给零宽。
+            tokens.get(self.start).map(|t| t.end).unwrap_or(start)
+        };
+        (start, end.max(start))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -432,6 +545,8 @@ fn check_member(
     }
     errors.push(CheckError {
         start: node.start,
+        end: node.end,
+        code: CheckCode::UnknownMember,
         message: format!("类型 {ty} 没有成员 {member}"),
     });
 }
@@ -495,6 +610,8 @@ fn walk_question(
                         if !is_sub(&args[1], &rargs[1], is_a) {
                             errors.push(CheckError {
                                 start: node.start,
+                                end: node.end,
+                                code: CheckCode::QuestionErrorType,
                                 message: "? 传播的错误类型与函数返回的错误类型不兼容".into(),
                             });
                         }
@@ -502,6 +619,8 @@ fn walk_question(
                     Ty::Unknown => {}
                     _ => errors.push(CheckError {
                         start: node.start,
+                        end: node.end,
+                        code: CheckCode::QuestionNotResult,
                         message: "? 传播 Result，但所在函数不返回 Result".into(),
                     }),
                 },
@@ -509,6 +628,8 @@ fn walk_question(
                     if !matches!(ret, Ty::Nullable(_) | Ty::Unknown) {
                         errors.push(CheckError {
                             start: node.start,
+                            end: node.end,
+                            code: CheckCode::QuestionNotNullable,
                             message: "? 传播可空值，但所在函数不返回可空类型".into(),
                         });
                     }
@@ -625,6 +746,8 @@ fn check_call(
         if !signature.names.iter().any(|n| n == arg_name) {
             errors.push(CheckError {
                 start: call.start,
+                end: call.end,
+                code: CheckCode::UnknownParamName,
                 message: format!("{name} 没有名为 {arg_name} 的形参"),
             });
         }
@@ -633,6 +756,8 @@ fn check_call(
     if provided < signature.required {
         errors.push(CheckError {
             start: call.start,
+            end: call.end,
+            code: CheckCode::Arity,
             message: format!(
                 "{name} 实参过少：至少需要 {} 个，实际 {} 个",
                 signature.required, provided
@@ -642,6 +767,8 @@ fn check_call(
     if provided > signature.total {
         errors.push(CheckError {
             start: call.start,
+            end: call.end,
+            code: CheckCode::Arity,
             message: format!(
                 "{name} 实参过多：最多 {} 个，实际 {} 个",
                 signature.total, provided
@@ -2014,7 +2141,9 @@ fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
                         let actual = loosen_integral_literal(&infer_vty(value, env), value);
                         if !is_sub_vty(&actual, &annotation) {
                             errors.push(CheckError {
-                                start: node.start,
+                                start: value.start,
+                                end: value.end,
+                                code: CheckCode::AnnotationMismatch,
                                 message: format!(
                                     "{} 标注为 {}，初值是 {}",
                                     node.text.clone().unwrap_or_default(),
@@ -2035,7 +2164,9 @@ fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
                         let actual = loosen_integral_literal(&infer_vty(tail, env), tail);
                         if !is_sub_vty(&actual, &expected) {
                             errors.push(CheckError {
-                                start: node.start,
+                                start: tail.start,
+                                end: tail.end,
+                                code: CheckCode::ReturnMismatch,
                                 message: format!(
                                     "{} 声明的返回类型是 {}，函数体给出的是 {}",
                                     node.text.clone().unwrap_or_default(),
@@ -2061,6 +2192,8 @@ fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
                     Some(first) if *first != ty => {
                         errors.push(CheckError {
                             start: child.start,
+                            end: child.end,
+                            code: CheckCode::MixedListElement,
                             message: format!(
                                 "列表元素类型不一致：先是 {}，这里是 {}",
                                 first.describe(),
@@ -2161,6 +2294,8 @@ fn check_switch_pattern_types(node: &Node, env: &TyEnv, errors: &mut Vec<CheckEr
         if let Some(dot) = find_dot(pattern) {
             errors.push(CheckError {
                 start: dot.start,
+                end: dot.end,
+                code: CheckCode::SwitchPattern,
                 message: format!(
                     "模式 .{} 是文本常量，只能匹配 Text；这里的被匹配值是 {}",
                     dot.text.clone().unwrap_or_default(),
@@ -2256,6 +2391,8 @@ pub fn tuple_errors(root: &Node) -> Vec<CheckError> {
             if !matches!(pattern.kind, NodeKind::Name) {
                 errors.push(CheckError {
                     start: pattern.start,
+                    end: pattern.end,
+                    code: CheckCode::TuplePattern,
                     message: format!(
                         "元组解构模式只支持名字、_ 与嵌套元组，这里是 {}（见 0004「元组」）",
                         pattern.kind.as_str()
@@ -2271,6 +2408,8 @@ pub fn tuple_errors(root: &Node) -> Vec<CheckError> {
         if pattern.children.len() != value.children.len() {
             errors.push(CheckError {
                 start: pattern.start,
+                end: pattern.end,
+                code: CheckCode::TupleLength,
                 message: format!(
                     "元组解构的元素个数不匹配：模式期望 {} 个，右值给出 {} 个（见 0004「元组」）",
                     pattern.children.len(),
@@ -2300,6 +2439,8 @@ pub fn tuple_errors(root: &Node) -> Vec<CheckError> {
                 (Some(pattern), Some(value)) => compare(pattern, value, errors),
                 (Some(pattern), None) => errors.push(CheckError {
                     start: pattern.start,
+                    end: pattern.end,
+                    code: CheckCode::TupleMissingValue,
                     message: "元组解构缺少初值：右边必须是元组（见 0004「元组」）".to_string(),
                 }),
                 _ => {}
@@ -2345,6 +2486,8 @@ fn check_partitions(root: &Node, errors: &mut Vec<CheckError>) {
                 if inside {
                     errors.push(CheckError {
                         start: partition.start,
+                        end: partition.end,
+                        code: CheckCode::NestedPartition,
                         message: "分区循环不能嵌套（见 0031 D7.2）：并行度组合无定义，P3 再议"
                             .to_string(),
                     });
@@ -2355,6 +2498,8 @@ fn check_partitions(root: &Node, errors: &mut Vec<CheckError>) {
                             if value < 1 {
                                 errors.push(CheckError {
                                     start: count.start,
+                                    end: count.end,
+                                    code: CheckCode::PartitionCount,
                                     message: format!(
                                         "分区数必须 ≥ 1（见 0031 D7.1），这里是 {value}"
                                     ),
@@ -2364,6 +2509,8 @@ fn check_partitions(root: &Node, errors: &mut Vec<CheckError>) {
                     }
                     None => errors.push(CheckError {
                         start: partition.start,
+                        end: partition.end,
+                        code: CheckCode::PartitionMissingCount,
                         message: "with 之后缺少分区数".to_string(),
                     }),
                 }
@@ -2371,6 +2518,8 @@ fn check_partitions(root: &Node, errors: &mut Vec<CheckError>) {
             if partitions.len() > 1 {
                 errors.push(CheckError {
                     start: partitions[1].start,
+                    end: partitions[1].end,
+                    code: CheckCode::PartitionDuplicateClause,
                     message: "同一个 for 头里 with N parts 只能写一次".to_string(),
                 });
             }
@@ -2410,6 +2559,8 @@ fn check_partition_body_node(node: &Node, errors: &mut Vec<CheckError>) {
         // break 是「带关键字文本、没有子节点」的 ExprStmt（见 parser）
         NodeKind::ExprStmt if node.text.as_deref() == Some("break") => errors.push(CheckError {
             start: node.start,
+            end: node.end,
+            code: CheckCode::PartitionBreak,
             message: "分区循环体内不能使用 break（见 0031 D7.2）：并行下没有确定语义；改用 continue 或提前 if"
                 .to_string(),
         }),
@@ -2422,11 +2573,15 @@ fn check_partition_exit_node(node: &Node, errors: &mut Vec<CheckError>) {
     match node.kind {
         NodeKind::Unary if node.text.as_deref() == Some("return") => errors.push(CheckError {
             start: node.start,
+            end: node.end,
+            code: CheckCode::PartitionReturn,
             message: "分区循环体内不能使用 return（见 0031 D7.2）：等于提前离开一个可能正在跑别的段的任务组；要提前结束就用 continue，或用分区序号索引的容器带出结果"
                 .to_string(),
         }),
         NodeKind::Postfix if node.text.as_deref() == Some("?") => errors.push(CheckError {
             start: node.start,
+            end: node.end,
+            code: CheckCode::PartitionQuestion,
             message: "分区循环体内不能使用 ? 传播（见 0031 D7.2）：段内没有可传播的目标；改用 switch 显式处理"
                 .to_string(),
         }),
@@ -2483,6 +2638,8 @@ fn check_call_types(call: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
         if let Err(error) = overload::resolve(&signatures, &arg_types) {
             errors.push(CheckError {
                 start: callee.start,
+                end: callee.end,
+                code: CheckCode::OverloadNoMatch,
                 message: error.to_string(),
             });
         }
@@ -2514,6 +2671,8 @@ fn check_call_types(call: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
         if !is_sub_vty(&actual, expected) {
             errors.push(CheckError {
                 start: arg.start,
+                end: arg.end,
+                code: CheckCode::ArgTypeMismatch,
                 message: format!(
                     "{} 的第 {} 个形参是 {}，传入的是 {}",
                     name,

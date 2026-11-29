@@ -7,6 +7,7 @@
 
 use crate::fmt::{format_source, normalize_spacing, reindent};
 use crate::json::{self, Json};
+use crate::check;
 use crate::lint;
 use crate::parser::{Node, NodeKind, ParseResult, parse};
 use crate::symbols::{SymbolTable, collect};
@@ -576,35 +577,20 @@ fn write_message(writer: &mut impl Write, body: &str) -> std::io::Result<()> {
     writer.flush()
 }
 
+/// 合并前的一条诊断：既有**字节区间**（排序 / 去重只认它），也有渲染用的 LSP position。
+struct PendingDiagnostic {
+    start_byte: usize,
+    end_byte: usize,
+    start: Json,
+    end: Json,
+    severity: f64,
+    code: String,
+    message: String,
+}
+
 fn diagnostics_notification(uri: &str, docs: &HashMap<String, String>) -> String {
     let text = docs.get(uri).cloned().unwrap_or_default();
-    let items: Vec<Json> = lint::lint(&text)
-        .into_iter()
-        .map(|d| {
-            let start = position_of(&text, d.line, d.column);
-            let end = Json::Obj(vec![
-                ("line".into(), Json::Num(d.line as f64 - 1.0)),
-                ("character".into(), Json::Num((d.column - 1 + d.length.max(1)) as f64)),
-            ]);
-            Json::Obj(vec![
-                (
-                    "range".into(),
-                    Json::Obj(vec![("start".into(), start), ("end".into(), end)]),
-                ),
-                (
-                    "severity".into(),
-                    Json::Num(match d.severity {
-                        lint::Severity::Error => 1.0,
-                        lint::Severity::Warning => 2.0,
-                        lint::Severity::Info => 3.0,
-                    }),
-                ),
-                ("source".into(), Json::Str("henosis".into())),
-                ("code".into(), Json::Str(d.code.into())),
-                ("message".into(), Json::Str(d.message)),
-            ])
-        })
-        .collect();
+    let items = diagnostics_for(&text);
     notification(
         "textDocument/publishDiagnostics",
         Json::Obj(vec![
@@ -612,6 +598,136 @@ fn diagnostics_notification(uri: &str, docs: &HashMap<String, String>) -> String
             ("diagnostics".into(), Json::Arr(items)),
         ]),
     )
+}
+
+/// `publishDiagnostics` 的唯一数据来源：风格规则 + 语义检查合并后的结果。
+///
+/// 两个来源的分工：
+///
+/// - `lint::lint` 负责语法错误、命名约定、未使用变量、重复定义、缺模块——lint 自有 code；
+/// - `check::check` 负责全部语义错误（成员 / 实参 / 重载 / `?` 传播 / 列表 / switch 模式 /
+///   分区循环 / 元组解构）。
+///
+/// **不再单独调用 `check::partition_errors` / `check::tuple_errors`**：`check()` 内部已经
+/// 串了这两条规则（见 check.rs 的 check()），再调一遍会在同一位置产出**同一条消息**的
+/// 重复条目（实测 7 条：4 分区 + 3 元组）。这条依赖由 check.rs 的注释固定，改那边要同步这里。
+fn diagnostics_for(text: &str) -> Vec<Json> {
+    let parsed = parse(text);
+    let mut pending: Vec<PendingDiagnostic> = Vec::new();
+
+    for d in lint::lint(text) {
+        // `code == "check"` 是 lint 里语义错误的**粗粒度残留**：固定 1 字符宽、code 统一。
+        // 丢掉它们，改由下面的 `check::check` 给出真实区间与具体 code。
+        if d.code == "check" {
+            continue;
+        }
+        let length = d.length.max(1);
+        let start_byte = byte_of_line_col(text, d.line, d.column);
+        pending.push(PendingDiagnostic {
+            start_byte,
+            end_byte: byte_of_line_col(text, d.line, d.column + length).max(start_byte),
+            start: position_of(text, d.line, d.column),
+            end: Json::Obj(vec![
+                ("line".into(), Json::Num(d.line as f64 - 1.0)),
+                ("character".into(), Json::Num((d.column - 1 + length) as f64)),
+            ]),
+            severity: match d.severity {
+                lint::Severity::Error => 1.0,
+                lint::Severity::Warning => 2.0,
+                lint::Severity::Info => 3.0,
+            },
+            code: d.code.to_string(),
+            message: d.message,
+        });
+    }
+
+    // 语法有错时 AST 不完整，语义错误的判定没有意义——与 lint 的早退同口径。
+    if parsed.diags.is_empty() {
+        let table = collect(&parsed.root);
+        for error in check::check(&parsed.root, &table) {
+            let (start_byte, end_byte) = error.byte_range(&parsed.tokens);
+            let (start_line, start_char) = offset_position(text, start_byte);
+            let (end_line, end_char) = offset_position(text, end_byte);
+            pending.push(PendingDiagnostic {
+                start_byte,
+                end_byte,
+                start: Json::Obj(vec![
+                    ("line".into(), Json::Num(start_line as f64)),
+                    ("character".into(), Json::Num(start_char as f64)),
+                ]),
+                end: Json::Obj(vec![
+                    ("line".into(), Json::Num(end_line as f64)),
+                    ("character".into(), Json::Num(end_char as f64)),
+                ]),
+                severity: 1.0, // check 全部是错误；warning/info 只有 lint 会给
+                code: error.code.as_str().to_string(),
+                message: error.message.clone(),
+            });
+        }
+    }
+
+    // 排序：起点升序 → 同起点按 code 升序 → 同 code 按终点升序。
+    // 第三个键是去重的前置条件：只有同一三元组相邻，dedupe 才看得见它们。
+    // sort_by 是稳定排序，等价诊断的先后不会在两次请求之间抖动。
+    pending.sort_by(|a, b| {
+        a.start_byte
+            .cmp(&b.start_byte)
+            .then_with(|| a.code.cmp(&b.code))
+            .then_with(|| a.end_byte.cmp(&b.end_byte))
+    });
+    // 去重规则（由 75 个 examples + 26 条合成规则的实测数据定）：
+    // (start, end, code) 三者都相同 → 只保留第一条。实测两份语料里没有出现
+    // 「三元组相同但 message 不同」的情况；若将来出现，应在这里补 message 或换规则，
+    // 不能悄悄丢消息。
+    pending.dedup_by(|a, b| {
+        a.start_byte == b.start_byte && a.end_byte == b.end_byte && a.code == b.code
+    });
+
+    pending
+        .into_iter()
+        .map(|d| {
+            Json::Obj(vec![
+                (
+                    "range".into(),
+                    Json::Obj(vec![("start".into(), d.start), ("end".into(), d.end)]),
+                ),
+                ("severity".into(), Json::Num(d.severity)),
+                ("source".into(), Json::Str("henosis".into())),
+                ("code".into(), Json::Str(d.code)),
+                ("message".into(), Json::Str(d.message)),
+            ])
+        })
+        .collect()
+}
+
+/// 1-based（行, 列）→ 字节偏移；列与 lint 一样按 **char** 计。
+///
+/// 列超出行尾时给**行尾**，不能越过换行落到下一行：lint 的 `length` 偶尔会比行尾
+/// 长（例如末列的错误），跨行会让 `(start, end, code)` 去重键把两条无关诊断当成同一条。
+fn byte_of_line_col(text: &str, line1: usize, column1: usize) -> usize {
+    let mut line_start = 0usize;
+    let mut line = 1usize;
+    for (i, ch) in text.char_indices() {
+        if line >= line1 {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            line_start = i + 1;
+        }
+    }
+    let line_end = text[line_start..]
+        .find('\n')
+        .map(|i| line_start + i)
+        .unwrap_or(text.len());
+    let mut column = 1usize;
+    for (i, _) in text[line_start..line_end].char_indices() {
+        if column >= column1 {
+            return line_start + i;
+        }
+        column += 1;
+    }
+    line_end
 }
 
 fn position_of(text: &str, line1: usize, column1: usize) -> Json {
@@ -2545,6 +2661,29 @@ mod tests {
         assert_eq!(&text[hit.decl..hit.decl + 5], "alpha");
     }
 
+    /// check 诊断的列单位必须是 **UTF-16 码元**（LSP 规范），且区间要覆盖出错的表达式。
+    /// 这里在同一行里放一个 emoji：按 char 数算会少 1 列，被这条测试抓住。
+    #[test]
+    fn diagnostics_use_utf16_columns_and_real_ranges() {
+        let text = "fn g(x: Integer) -> Integer { x }\nprint(\"😀\", g(\"oops\"))\n";
+        let items = diagnostics_for(text);
+        let found = items
+            .iter()
+            .find(|d| d.get("code").and_then(|c| c.as_str()) == Some("E-ARG-TYPE"))
+            .unwrap_or_else(|| panic!("没有 E-ARG-TYPE：{items:?}"));
+        let range = found.get("range").expect("缺 range");
+        let position = |key: &str| {
+            let p = range.get(key).unwrap();
+            (
+                p.get("line").and_then(|v| v.as_num()).unwrap() as usize,
+                p.get("character").and_then(|v| v.as_num()).unwrap() as usize,
+            )
+        };
+        // `print("😀", g("oops"))`：`"oops"` 的 UTF-16 起点是 14，按 char 数是 13。
+        // 断言 14 而不是 13，就是为了让「按 char 算」的实现红。
+        assert_eq!(position("start"), (1, 14), "{items:?}");
+        assert_eq!(position("end"), (1, 20), "{items:?}");
+    }
     #[test]
     fn diagnostics_are_reported_for_open_document() {
         let mut state = ServerState::default();
