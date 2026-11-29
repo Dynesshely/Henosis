@@ -64,6 +64,8 @@ pub enum CheckCode {
     OverloadNoMatch,
     /// 实参类型与形参不符
     ArgTypeMismatch,
+    /// 形参默认值引用了本函数的其他形参（调用点求值时没有那个绑定）
+    DefaultCitesParam,
 }
 
 impl CheckCode {
@@ -92,6 +94,7 @@ impl CheckCode {
             CheckCode::PartitionQuestion => "E-PARTITION-QUESTION",
             CheckCode::OverloadNoMatch => "E-OVERLOAD",
             CheckCode::ArgTypeMismatch => "E-ARG-TYPE",
+            CheckCode::DefaultCitesParam => "E-DEFAULT-PARAM",
         }
     }
 }
@@ -320,7 +323,33 @@ pub fn check(root: &Node, table: &SymbolTable) -> Vec<CheckError> {
     check_partitions(root, &mut errors);
     // 元组解构的编译期规则（0004「元组」）：个数不匹配必须在编译期报，不是运行期
     errors.extend(tuple_errors(root));
+    // 形参默认值引用了本函数的形参：默认值在调用点求值，那里没有形参的绑定。
+    // 判据与下降 / 解释器共用 `default_referencing_param`，文案共用 `default_param_message`。
+    default_param_errors(root, &mut errors);
     errors
+}
+
+/// 「默认值引用了形参」这条规则**只有一份判据**，三个执行体都调它。
+fn default_param_errors(root: &Node, errors: &mut Vec<CheckError>) {
+    fn walk(node: &Node, errors: &mut Vec<CheckError>) {
+        if node.kind == NodeKind::Fn {
+            if let Some(param) = default_referencing_param(node) {
+                let name = node.text.clone().unwrap_or_default();
+                // 范围盖住整条声明：默认值表达式本身的 token 区间要另外找，
+                // 而报错要指向「这个函数的默认值有问题」。
+                errors.push(CheckError {
+                    start: node.start,
+                    end: node.end,
+                    code: CheckCode::DefaultCitesParam,
+                    message: default_param_message(&name, &param),
+                });
+            }
+        }
+        for child in &node.children {
+            walk(child, errors);
+        }
+    }
+    walk(root, errors);
 }
 
 #[derive(Debug, Default)]

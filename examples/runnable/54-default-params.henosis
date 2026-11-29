@@ -1,0 +1,34 @@
+// intent: 形参默认值（调用点补齐）+ 命名实参按名落位
+// shows: 默认值只在调用点求值；命名 / 位置 / 混合 / 乱序四种写法
+// open: 默认值表达式能否引用本函数的形参（今天的答案：不能，明确报错）
+
+fn greet(name: Text, punct: Text = "!") -> Text => "hi {name}{punct}"
+
+// 位置实参：punct 省略，用默认值
+print(greet("ada"))
+
+// 命名实参：同样省略 punct
+print(greet(name: "ada"))
+
+// 全给
+print(greet(name: "bob", punct: "?"))
+
+// 命名乱序：按**名字**落位，不是按源码顺序
+print(greet(punct: "?", name: "bob"))
+
+// 多个可省形参：从第一个省略的位置起全部用默认值
+fn box(a: Integer, b: Integer = 1, c: Integer = 2) -> Integer => a * 100 + b * 10 + c
+print(box(1))
+print(box(1, 5))
+print(box(1, 5, 9))
+print(box(a: 1, c: 9))
+
+// 默认值可以引用调用点可见的全局变量（默认值在调用点求值）
+let tag = "#"
+fn mark(text: Text, prefix: Text = tag) -> Text => "{prefix}{text}"
+print(mark("x"))
+print(mark("x", "*"))
+
+// 默认值也适用于「函数当值」的调用路径
+let g = greet
+print(g(name: "eve"))
