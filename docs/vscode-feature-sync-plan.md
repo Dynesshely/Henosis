@@ -310,7 +310,8 @@ fn greet(u: User) -> Text
 > **性能实测**（真 stdio / 真 JSON-RPC，N=200，debug，17.5 KB）：
 > `references` 改前 **19.1 ms** → 改后 **0.074 ms**；`documentHighlight` 热 0.110 ms；
 > **但 `typeDefinition` 仍 139.5 ms、hover 仍 161.9 ms**——根因是 `type_at` 每次新建全文件 `CallTyper`。
-> 阶段 5 如实报告了这个数字，**没有粉饰**，留给阶段 6 修。
+> 阶段 5 如实报告了这个数字，**没有粉饰**，留给阶段 6 修（**阶段 6 已修**：`CallTyper` 收进
+> `DocAnalysis`，hover → 2.60 ms、typeDefinition → 0.139 ms，见下节）。
 >
 > 负向实测 3 次（highlight 不含声明、泛型猜内层、拿掉缓存）。
 >
@@ -324,7 +325,28 @@ fn greet(u: User) -> Text
 **为什么列进来**：它们都是「编辑器里几乎人人会用到」的能力，而且**实现成本低**（复用已有代码），
 不做的话「用上全部功能」就还差一截。
 
-### 阶段 6：验收与文档
+### 阶段 6：验收与文档  ✅ **已完成**（`9cd001c` 性能修复 + 本次文档提交）
+
+> **`CallTyper` 收进 `DocAnalysis`**：`check::type_at` 原先每个请求 `CallTyper::new` +
+> `infer_param_types_from_calls` 各扫一遍整棵树；现在 `CallTyper::for_analysis` 与 AST
+> 同源同时刻构建、**同一时刻失效**，hover / inlayHint / typeDefinition 全部复用。
+> 后端重载决议仍走 `new()`（不含调用点回填），生成代码的口径不变。
+>
+> **性能实测**（真 stdio、debug、17.5 KB、N=200，中位数）：
+>
+> | 能力 | 阶段 5 | 阶段 6 | 倍数 |
+> |---|---|---|---|
+> | `hover` | 161.9 ms | **2.60 ms** | 62× |
+> | `typeDefinition` | 139.5 ms | **0.139 ms** | 1000× |
+> | `inlayHint` | 155.5 ms | **0.561 ms** | 277× |
+>
+> **缓存正确性**：didChange 后 hover 的推断类型必须跟着变（形参类型只从调用点回填，
+> 改实参类型就换）；另有「只改 `docs`、不发 didChange」的 source 逐字比较兜底测试。
+> 两条都做过负向实测（无视 source 比较 / hover 走回重建 `CallTyper` 都会红）。
+>
+> **文档**：`docs/ecosystem/lsp.md` 补齐三项能力 + 悬停的「推断类型」约定 + inlayHint
+> 约定 + 文档级分析缓存；`docs/architecture.md` / `docs/roadmap.md` 同步；
+> `editors/vscode/README.md` 补两项能力。
 
 ## 三、五个需要判断的取舍（我已决定）
 

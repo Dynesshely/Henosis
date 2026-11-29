@@ -25,8 +25,10 @@ LSP 规定 `Position.character` 以 **UTF-16 code unit** 计。仓库内部所�
 | 诊断 | `textDocument/publishDiagnostics` | ✅ 已实现 | 数据来自 `check`：实参数目、成员访问、`?` 传播、符号重复定义 |
 | 语义高亮 | `textDocument/semanticTokens/full` | ✅ 已实现（17 类 token） | 映射见 [semantic-tokens.md](semantic-tokens.md) |
 | 补全 | `textDocument/completion` | ✅ 基础版（声明 + 关键字） | 场景见 [completion.md](completion.md) |
-| 悬停 | `textDocument/hover` | ✅ 已实现（符号 + 内置词法 + 多词固定搭配） | 详见下节「悬停的返回约定」 |
+| 悬停 | `textDocument/hover` | ✅ 已实现（符号 + 内置词法 + 多词固定搭配 + 推断类型） | 详见下节「悬停的返回约定」 |
+| 推断类型灰字 | `textDocument/inlayHint` | ✅ 已实现 | 无注解绑定 / 形参后显示 `: User`，按请求范围剪枝；见下节「inlayHint 的返回约定」 |
 | 跳转定义 | `textDocument/definition` | ✅ 已实现（本地 + 单层导入模块） | 依赖 `symbols::resolve` 的结果 |
+| 跳转类型定义 | `textDocument/typeDefinition` | ✅ 已实现 | 光标处表达式的类型声明；泛型基础名是内建类型（`List<Integer>` 的 `List`）时返回 `null`，不猜内层 |
 | 文档符号 | `textDocument/documentSymbol` | ✅ 已实现 | 模块 → 类型 → 方法三层 |
 | 格式化 | `textDocument/formatting` | ✅ 已实现（整文件替换） | 复用 `fmt::format_source`，整文件替换 |
 | 折叠 | `textDocument/foldingRange` | ✅ 已实现 |
@@ -35,6 +37,7 @@ LSP 规定 `Position.character` 以 **UTF-16 code unit** 计。仓库内部所�
 | 签名提示 | `textDocument/signatureHelp` | ✅ 已实现 | 见下节「签名提示的 activeParameter 约定」 |
 | 引用查找 | `textDocument/references` | ✅ 已实现（单文件） | 跨文件见 `lsp-references-plan.md` Step 4 |
 | 重命名 | `textDocument/rename` + `prepareRename` | ✅ 已实现（单文件，含自校验） | 见下节「重命名的自校验」 |
+| 文档内高亮 | `textDocument/documentHighlight` | ✅ 已实现（单文件） | 复用 `references` 的定位；`kind` 恒为 `1`（不猜读写），声明必在结果里 |
 
 未列出的能力一律不声明（`capabilities` 里不出现），避免客户端期待落空。
 
@@ -126,13 +129,14 @@ LSP 规定 `Position.character` 以 **UTF-16 code unit** 计。仓库内部所�
 **内容**：Markdown。第一行是签名代码块（或 `**关键字** x` / `**固定搭配** a b` 这种标记），空行后是说明。
 客户端**原样透传**，不做二次加工（扩展侧不解析、不改写）。
 
-**覆盖范围**（三层，命中顺序：多词搭配 → 符号 → 单词词法）：
+**覆盖范围**（命中顺序：多词搭配 → 用户符号 → 内置词法 → 推断类型兜底）：
 
 | 层 | 例 | 说明来源 |
 |---|---|---|
 | 多词固定搭配 | `filled with` / `by ref` / `by value` / `on fail` / `expect error` / `is not` / `with N parts` | `lsp.rs` 的 `MULTIWORD_HOVER` 表 |
 | 用户符号 | 变量、函数、记录、类、字段、方法 | `symbols::collect` 的结果（含类型与签名） |
 | 内置词法 | 关键字、控制字、内建类型、内建函数、日志级别档位 | `describe_json()` / `stdlib_members` / `log::LEVELS`（**不得手抄**） |
+| 推断类型（兜底） | `a + 1` 的 `+`、`[1, 2, 3]`、`greet(ada)` 的 `greet` | `check::type_at`：光标处能整棵确定类型时才显示 |
 
 **多词搭配的硬性约定**：
 
@@ -140,6 +144,46 @@ LSP 规定 `Position.character` 以 **UTF-16 code unit** 计。仓库内部所�
 2. `range` 必须从首词起点覆盖到末词终点（编辑器下划线要盖住整条搭配）；
 3. 通配槽（`with N parts` 的 `N`）不触发搭配 hover —— 那个位置仍然按变量给提示；
 4. 搭配不成立时（`by reference`、裸 `filled`）**回落到单词说明**，不许硬套。
+
+**推断类型的约定**（命中用户符号时是追加在声明形态后面的一段）：
+
+1. **单起一段**：`---` 之后单独写一行「推断类型：`X`」，不塞进签名——签名讲「声明是什么」，
+   推断讲「这里是什么」，混在一段里用户分不清哪句说的是哪个；
+2. **推不出来就不显示**：整棵类型树不是 `is_concrete()`（`List<?>` 这种半成品）也算推不出来，
+   **不显示 `Unknown`**（未知不是信息）；
+3. **环境按光标所在函数取**（`CallTyper::scopes`）：`fn f(x)` 里的 `x` 不许拿到别的函数同名绑定的类型；
+4. 只有一处允许往外爬：光标落在调用点的被调名上（`greet(ada)` 的 `greet`）时取外层 `Call` 的返回类型，
+   其余位置不往外爬（否则 `u` 会显示成 `u.name` 的类型）。
+
+## inlayHint 的返回约定
+
+| 项 | 约定 |
+|---|---|
+| `label` | **自带冒号**（`": User"`）：LSP 不会替服务端补标点 |
+| `kind` | 恒为 `1`（Type） |
+| `paddingLeft` | `false`：label 里已经有空格，再补一列会多出空白 |
+| `resolveProvider` | `false`：一次给全，没有 resolve 回合 |
+
+- **只报能确定的类型**（`is_concrete`）：`List<?>` 这种半成品不报——未知不是信息，灰字挂个 `?` 只是噪音；
+- **已注解的不报**：`let x: Integer = 1` 再挂一个 `: Integer` 是重复；
+- **只算请求范围**：遍历按节点字节区间剪枝，范围外的子树整棵跳过（VS Code 滚动时频繁请求，这是性能要求，不是优化项）；
+- **函数返回类型 hint 有意不做**：类型引擎里没有「从函数体推返回类型」这条机制，硬做会让灰字与 hover 对同一个函数给出两种说法。
+
+## 文档级分析缓存
+
+`DocAnalysis`（AST + 符号表 + `resolve` 结果 + `CallTyper`）按文档缓存，挂在 `ServerState` 上。
+
+- **为什么**：`documentHighlight` 每次光标移动都请求，`references` / `definition` / `typeDefinition` /
+  `hover` / `inlayHint` 也都要这几步。原先每个请求 parse + collect + resolve 一遍（17.5 KB 上
+  `references` 单次中位数 19 ms），`hover` / `typeDefinition` / `inlayHint` 还要每请求重建整文件
+  `CallTyper`（161.9 / 139.5 / 155.5 ms）。
+- **失效有两道**：`didOpen` / `didChange` / `didClose` 显式移除该 uri 的缓存；`source` 逐字比较是
+  第二道（调用方只改文本、没发通知时，也不会拿旧 AST 应答）。
+- **`CallTyper` 与 AST 绑在一起失效**：类型环境只由源码决定，任何一条失效路径都不能只丢一个留一个——
+  否则会出现「AST 是新的、类型还是旧的」。这条有测试钉住（改调用点后 hover 的推断类型必须跟着变）。
+
+实测（真 stdio、debug、17.5 KB、N=200，中位数）：`hover` 163.4 → 2.60 ms，
+`typeDefinition` 142.1 → 0.139 ms，`inlayHint` 155.5 → 0.561 ms。
 
 ## 补全的返回约定
 
