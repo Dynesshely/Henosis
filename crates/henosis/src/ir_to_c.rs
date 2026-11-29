@@ -1606,6 +1606,17 @@ impl Generator {
                     return Ok(());
                 }
                 let name = self.slot_name(*slot, mir)?;
+                // 文本目标的 `+=` 必须走与 `+` **同一条**拼接路径：
+                // `(s += "b")` 在 C 里是 `const char* + char[2]`（编译不过），
+                // 而 `(s += 1)` 更糟——那是**指针前移**，C 认为合法、值是错的。
+                if *op == BinOp::Add && self.slot_print_type(*slot) == Some("const char*") {
+                    let concat = self.emit_text_concat(
+                        ConcatOperand::Value(&Value::Load(Place::Slot(*slot))),
+                        ConcatOperand::Value(value),
+                    )?;
+                    self.line(format!("({name} = {concat});"));
+                    return Ok(());
+                }
                 // 旧路径生成复合赋值（`(n -= 1)`）而不是展开形式，产物形状要对齐。
                 let symbol = Self::compound_symbol(*op)?;
                 let code = self.emit_value(value)?;
@@ -1877,12 +1888,27 @@ impl Generator {
                 value,
                 ..
             } => {
+                // 元素类型的判决要在 shadow 之前取（`base` 下面会被换成 C 代码串）。
+                let element_ty = self.index_element_ctype(base);
                 let base = self.emit_place(base)?;
                 let index_code = self.emit_value(index)?;
-                let symbol = Self::compound_symbol(*op)?;
-                let value_code = self.emit_value(value)?;
                 self.temp_seq += 1;
                 let temp = format!("hi_t{}", self.temp_seq);
+                // 文本元素同样走拼接：`items[t] += "x"` 在 C 里不是合法运算。
+                if *op == BinOp::Add && element_ty.as_deref() == Some("const char*") {
+                    let left = format!("{base}.items[{temp}]");
+                    let left_ty = element_ty.unwrap_or_else(|| "const char*".to_string());
+                    let concat = self.emit_text_concat(
+                        ConcatOperand::Code { code: left, ty: left_ty },
+                        ConcatOperand::Value(value),
+                    )?;
+                    self.line(format!(
+                        "({{ hi_int {temp} = {index_code}; {base}.items[{temp}] = {concat}; }});"
+                    ));
+                    return Ok(());
+                }
+                let symbol = Self::compound_symbol(*op)?;
+                let value_code = self.emit_value(value)?;
                 self.line(format!(
                     "({{ hi_int {temp} = {index_code}; {base}.items[{temp}] {symbol} {value_code}; }});"
                 ));

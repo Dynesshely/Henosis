@@ -1,0 +1,25 @@
+// intent: 文本复合赋值——`s += v` 与 `s = s + v` 走同一条拼接路径
+// shows: 文本累积、+= 混排标量、列表元素 +=、循环里累积
+fn main() {
+    var s = "a"
+    s += "b"
+    print(s)
+
+    // 混排同样按 Display 拼
+    var t = "n="
+    t += 1
+    print(t)
+
+    // 列表元素也是文本：`items[i] += v` 走同一条拼接
+    var xs: List<Text> = ["p"]
+    xs[0] += "q"
+    var joined: Text = xs[0]
+    print(joined)
+
+    // 循环里累积：文本在运行时拼接，不是编译期常量折叠
+    var acc = ""
+    for i in 0..3 {
+        acc += "{i}"
+    }
+    print(acc)
+}
