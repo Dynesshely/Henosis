@@ -366,9 +366,7 @@ const KNOWN_LOWER_GAPS: &[&str] = &[
     "basic/08-chain-and-pipeline.henosis",
     "basic/09-error-handling.henosis",
     "basic/10-inheritance.henosis",
-    "basic/11-composition-and-extension.henosis",
     "basic/12-data-and-processing.henosis",
-    "basic/13-numerics-and-decorators.henosis",
     "basic/14-naming.henosis",
     "basic/15-modules.henosis",
     "demos/01-prettier-loop.henosis",
@@ -386,6 +384,9 @@ const KNOWN_GENERATION_GAPS: &[&str] = &[
     "basic/05-collections.henosis",
     // `hi_cell *` 上还没有 `get`
     "basic/07-closures.henosis",
+    // 设计样本：`extend User` 的目标类型与 `Connection(url)` 都没有在本文件里声明，
+    // 生成侧落到「未知函数 Connection」。下降本身已经通过（`this.<字段>` 已落地）
+    "basic/11-composition-and-extension.henosis",
     // 跨模块调用：未知函数 add（模块解析不在 C 生成侧）
     "modules/main.henosis",
     // 空 Map 字面量的值类型无从确定

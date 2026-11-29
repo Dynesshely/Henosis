@@ -731,6 +731,7 @@ fn run_build(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    warn_undefined_extends(&src);
     let opt_level = effective_opt(opt_cli.as_deref(), target.manifest.as_ref());
     // 清单的 [build].backend = "llvm" 等同于 --emit-llvm（CLI 优先：--emit-c 可以把它压回去）。
     let manifest_llvm = target
@@ -1729,6 +1730,48 @@ fn report_fallbacks(node: &henosis::parser::Node, tokens: &[henosis::lexer::Toke
 
 fn epilogue_warn(message: &str) {
     eprintln!("{message}");
+}
+
+/// `extend <类型>` 指向本程序没有声明的类型时给出警告。
+///
+/// 这类 extend 在下降后挂不到任何类型布局上（方法整批丢弃），而方法体里的
+/// 裸字段名 / `this.<字段>` 只能按**目标类型的字段**解析——于是它们要么报一个
+/// 指向方法体的错（`examples/basic/11-composition` 的「未定义的变量 this」就是），
+/// 要么被静默丢掉。产物里反正没有这些方法，那就明确说一声，不让「丢掉」变成静默行为。
+fn warn_undefined_extends(src: &str) {
+    let parsed = henosis::parser::parse(src);
+    let declared: std::collections::HashSet<&str> = parsed
+        .root
+        .children
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.kind,
+                henosis::parser::NodeKind::Record
+                    | henosis::parser::NodeKind::Class
+                    | henosis::parser::NodeKind::Interface
+            )
+        })
+        .filter_map(|item| item.text.as_deref())
+        .collect();
+    for item in &parsed.root.children {
+        if item.kind != henosis::parser::NodeKind::Extend {
+            continue;
+        }
+        let target = item.text.clone().or_else(|| {
+            item.children
+                .iter()
+                .find(|child| child.kind == henosis::parser::NodeKind::Name)
+                .and_then(|child| child.text.clone())
+        });
+        if let Some(target) = target {
+            if !declared.contains(target.as_str()) {
+                epilogue_warn(&format!(
+                    "警告: extend 的目标类型 {target} 在本程序里没有声明——这批方法不会被生成"
+                ));
+            }
+        }
+    }
 }
 
 fn print_node(node: &henosis::parser::Node, tokens: &[henosis::lexer::Token], src: &str, depth: usize) {
