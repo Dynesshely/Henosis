@@ -7043,13 +7043,6 @@ impl<'a> Generator<'a> {
         (self.variants.len() - 1) as i64
     }
 
-    /// 一个 switch 分支的判定：发 test 块里的比较与 `br`。
-    ///
-    /// 三种被匹配值（标量 / 文本 / 结果聚合）**共用这一份**：分开写会让
-    /// 「什么算命中」在三处各漂一点（`.get` 的 strcmp、`Ok` / `Err` 的 is_err、
-    /// `_` 的无条件跳转）。值位置的 switch 也走同一个判定。
-    ///
-    /// `subject_ty` 是被匹配值的 LLVM 类型，`subject_slot` 是它落栈后的指针。
     /// 这个值是不是 union 别名的值（`Ty::Named("Action")`，且不是记录 / 类）。
     ///
     /// 与 C 侧 `ir_to_c::Generator::value_is_union` 同一条判据的 LLVM 版本：
@@ -7094,6 +7087,21 @@ impl<'a> Generator<'a> {
         Some(base)
     }
 
+    /// 一个 switch 分支的判定：发 test 块里的比较与 `br`。
+    ///
+    /// 三种「比常量」的模式在 MIR 里是**分开的**（见 `crate::ir::Pattern`），
+    /// 判决表与 C 侧 `ir_to_c::match_condition` 同一份：
+    ///
+    /// | 模式 | 结果聚合 | Json | `i8*` | 标量 | 其它主语 |
+    /// |---|---|---|---|---|---|
+    /// | `Variant`（裸名字 / `Ok(v)`） | `is_err` | 种类编号 | 恒不命中 | 只有 union 命中 | 恒不命中 |
+    /// | `Constant`（`.name`） | 恒不命中 | 恒不命中 | `strcmp` | 恒不命中 | 恒不命中 |
+    /// | `Literal`（`0` / `"x"`） | 恒不命中 | 恒不命中 | 文本字面量才 `strcmp` | `scalar_match` | 恒不命中 |
+    ///
+    /// 「恒不命中」直接 `br` 到下一分支——解释器对这些组合就是「不命中」，
+    /// 后端没有比基准更严格的资格。值位置的 switch 也走同一个判定。
+    ///
+    /// `subject_ty` 是被匹配值的 LLVM 类型，`subject_slot` 是它落栈后的指针。
     fn emit_switch_test(
         &mut self,
         pattern: &crate::ir::Pattern,
@@ -7103,136 +7111,160 @@ impl<'a> Generator<'a> {
         arm_label: &str,
         next: &str,
     ) -> Result<(), String> {
-        // `_` 无条件命中：三种被匹配值同一套，没有任何字段可读。
-        if matches!(pattern, crate::ir::Pattern::Wildcard) {
-            self.line(format!("br label %{arm_label}"));
-            return Ok(());
-        }
-        // JSON 无类型树：六种构造器模式按**运行时种类编号**比较
-        // （`hi_json_kind_value` 返回 `json::KIND_*`）。判据与 C 侧
-        // `ir_to_c::match_condition` 同源：都查同一张 `json_kind_of`，两边不各写白名单。
-        //
-        // 两种模式形状（带载荷的 Variant / 不带载荷的 Constant）在这里汇合——
-        // 形状只由源码怎么写决定、与语义无关；表外名字明确报错并列出六个，
-        // 不落到 `variant_index` 去比一个 union 编号（那永远不相等，静默走 `_`）。
-        if subject_ty == "%hi_json*" {
-            let name = match pattern {
-                crate::ir::Pattern::Variant { name, .. }
-                | crate::ir::Pattern::Constant(name) => name,
-                other => {
-                    return Err(format!(
-                        "ir_to_llvm 的 Json switch 只支持构造器模式与 `_`（实际是 {other:?}）"
-                    ))
-                }
-            };
-            let kind = crate::ir_to_c::json_kind_of(name).ok_or_else(|| {
-                format!(
-                    "Json 上没有变体 {name}（只有 {}）",
-                    crate::ir_to_c::JsonKind::NAMES.join(" / ")
-                )
-            })?;
-            self.declare("declare i64 @hi_json_kind_value(%hi_json*)");
-            let subject = self.load_slot("%hi_json*", subject_slot);
-            let actual = self.temp();
-            self.line(format!(
-                "{actual} = call i64 @hi_json_kind_value(%hi_json* {subject})"
-            ));
-            let hit = self.temp();
-            self.line(format!("{hit} = icmp eq i64 {actual}, {}", kind.code()));
-            self.line(format!("br i1 {hit}, label %{arm_label}, label %{next}"));
-            return Ok(());
-        }
-        if is_result_aggregate(subject_ty) {
-            let crate::ir::Pattern::Variant { name, .. } = pattern else {
-                return Err(format!(
-                    "ir_to_llvm 的结果聚合 switch 只支持 Ok(..) / Err(..) / _（实际是 {pattern:?}）"
-                ));
-            };
-            let want = match name.as_str() {
-                "Ok" => "0",
-                "Err" => "1",
-                other => {
-                    return Err(format!(
-                        "结果类型 {subject_ty} 上没有变体 {other}（只有 Ok / Err）"
-                    ));
-                }
-            };
-            let flag = self.field_value(subject_ty, subject_slot, 0, "i32");
-            let compare = self.temp();
-            self.line(format!("{compare} = icmp eq i32 {flag}, {want}"));
-            self.line(format!("br i1 {compare}, label %{arm_label}, label %{next}"));
-            return Ok(());
-        }
-        if subject_ty == "i8*" {
-            let crate::ir::Pattern::Constant(text) = pattern else {
-                return Err(format!(
-                    "ir_to_llvm 的文本 switch 只支持常量模式与 `_`（实际是 {pattern:?}）"
-                ));
-            };
-            self.declare("declare i32 @strcmp(i8*, i8*)");
-            let expected = self.text_constant(&pattern_text(text));
-            let loaded = self.load_slot("i8*", subject_slot);
-            let compared = self.temp();
-            self.line(format!(
-                "{compared} = call i32 @strcmp(i8* {loaded}, i8* {expected})"
-            ));
-            let hit = self.temp();
-            self.line(format!("{hit} = icmp eq i32 {compared}, 0"));
-            self.line(format!("br i1 {hit}, label %{arm_label}, label %{next}"));
-            return Ok(());
-        }
-        // 标量主语（Integer / Boolean / Number）：命中判据与 C 侧同一个
-        // `ir_to_c::scalar_match`——模式常量的写法分类、跨族「恒不命中」的规则
-        // 都在那里，两个后端不许各写一份。
-        //
-        // 以前这里走 `pattern_constant`：整数比立即数、**其余一律当 union 变体编号**。
-        // `true` / `false` 因此被编成变体 0 / 1，而布尔值在槽里是 0 / 1——
-        // `let b = true` 的值是 1，于是 `true` 比较 0 不中、`false` 比较 1 命中，
-        // **静默走了 `false` 分支**（解释器说 `true`）。
-        let crate::ir::Pattern::Constant(text) = pattern else {
-            return Err(format!(
-                "ir_to_llvm 的 switch 只支持常量模式与 `_`（实际是 {pattern:?}）"
-            ));
-        };
-        let subject = scalar_subject.ok_or_else(|| {
-            format!(
-                "ir_to_llvm 的 switch 模式 `{text}` 走不到标量比较（被匹配值的类型是 {subject_ty}）"
-            )
-        })?;
-        match crate::ir_to_c::scalar_match(subject, text) {
-            // 恒不命中：模式常量与主语不同族（语言层的相等是严格相等）。
-            // 直接跳下一分支——不许「跳到 arm」也不许报错：解释器对这种程序就是不命中。
-            crate::ir_to_c::ScalarMatch::Never => {
-                self.line(format!("br label %{next}"));
+        use crate::ir::Pattern as P;
+        match pattern {
+            // `_` 无条件命中：三种被匹配值同一套，没有任何字段可读。
+            P::Wildcard => {
+                self.line(format!("br label %{arm_label}"));
+                Ok(())
             }
-            crate::ir_to_c::ScalarMatch::Integer(expected) => {
-                let loaded = self.load_slot(subject_ty, subject_slot);
+            // 结果聚合：`Ok` / `Err` 比 `is_err`。
+            P::Variant { name, .. } if is_result_aggregate(subject_ty) => {
+                let want = match name.as_str() {
+                    "Ok" => "0",
+                    "Err" => "1",
+                    other => {
+                        return Err(format!(
+                            "结果类型 {subject_ty} 上没有变体 {other}（只有 Ok / Err）"
+                        ));
+                    }
+                };
+                let flag = self.field_value(subject_ty, subject_slot, 0, "i32");
                 let compare = self.temp();
-                self.line(format!("{compare} = icmp eq {subject_ty} {loaded}, {expected}"));
+                self.line(format!("{compare} = icmp eq i32 {flag}, {want}"));
                 self.line(format!("br i1 {compare}, label %{arm_label}, label %{next}"));
+                Ok(())
             }
-            // 浮点主语：`fcmp` 而不是 `icmp`（指令族与常量写法都不同）。
-            // 常量写十六进制位模式，避免十进制文本往返丢精度（与 `Literal::Float` 同一写法）。
-            crate::ir_to_c::ScalarMatch::Number(expected) => {
-                let bits = expected.to_bits();
-                let loaded = self.load_slot("double", subject_slot);
-                let compare = self.temp();
+            // JSON 无类型树：**裸名字**（六个构造器模式）按运行时种类编号比较
+            // （`hi_json_kind_value` 返回 `json::KIND_*`）。判据与 C 侧
+            // `ir_to_c::match_condition` 同源：都查同一张 `json_kind_of`。
+            P::Variant { name, .. } if subject_ty == "%hi_json*" => {
+                let kind = crate::ir_to_c::json_kind_of(name).ok_or_else(|| {
+                    format!(
+                        "Json 上没有变体 {name}（只有 {}）",
+                        crate::ir_to_c::JsonKind::NAMES.join(" / ")
+                    )
+                })?;
+                self.declare("declare i64 @hi_json_kind_value(%hi_json*)");
+                let subject = self.load_slot("%hi_json*", subject_slot);
+                let actual = self.temp();
                 self.line(format!(
-                    "{compare} = fcmp oeq double {loaded}, 0x{bits:016X}"
+                    "{actual} = call i64 @hi_json_kind_value(%hi_json* {subject})"
                 ));
-                self.line(format!("br i1 {compare}, label %{arm_label}, label %{next}"));
+                let hit = self.temp();
+                self.line(format!("{hit} = icmp eq i64 {actual}, {}", kind.code()));
+                self.line(format!("br i1 {hit}, label %{arm_label}, label %{next}"));
+                Ok(())
             }
-            // union 变体：编号由本生成器的 `variants` 表给（与 C 侧同一个「按首次
-            // 出现顺序」口径，不另立一张表）。
-            crate::ir_to_c::ScalarMatch::Variant(name) => {
+            // 文本主语：字面量与 `.name` 都**比内容，不比指针**（运行期拼出来的
+            // 字符串与字面量地址不同，比指针会静默失配）。
+            //
+            // 裸名字（`Variant`）**不在**这一支：解释器比的是
+            // `Value::Variant("Attack") != Value::Str("Attack")` → 不命中。
+            P::Literal(text) | P::Constant(text) if subject_ty == "i8*" => {
+                // `Literal` 里只有文本字面量能与文本相等（`switch "a" { 1 => }` 不命中）。
+                if matches!(pattern, P::Literal(_))
+                    && !matches!(
+                        crate::ir_to_c::classify_pattern_text(text),
+                        crate::ir_to_c::PatternText::Text(_)
+                    )
+                    && !text.starts_with('\u{1}')
+                {
+                    self.line(format!("br label %{next}"));
+                    return Ok(());
+                }
+                self.declare("declare i32 @strcmp(i8*, i8*)");
+                let expected = self.text_constant(&pattern_text(text));
+                let loaded = self.load_slot("i8*", subject_slot);
+                let compared = self.temp();
+                self.line(format!(
+                    "{compared} = call i32 @strcmp(i8* {loaded}, i8* {expected})"
+                ));
+                let hit = self.temp();
+                self.line(format!("{hit} = icmp eq i32 {compared}, 0"));
+                self.line(format!("br i1 {hit}, label %{arm_label}, label %{next}"));
+                Ok(())
+            }
+            // 标量主语上的字面量：命中判据与 C 侧同一个 `ir_to_c::scalar_match`——
+            // 模式常量的写法分类、跨族「恒不命中」的规则都在那里，两个后端不许各写一份。
+            //
+            // 以前这里走 `pattern_constant`：整数比立即数、**其余一律当 union 变体编号**。
+            // `true` / `false` 因此被编成变体 0 / 1，而布尔值在槽里是 0 / 1——
+            // `let b = true` 的值是 1，于是 `true` 比较 0 不中、`false` 比较 1 命中，
+            // **静默走了 `false` 分支**（解释器说 `true`）。
+            P::Literal(text) => {
+                let Some(subject) = scalar_subject else {
+                    // 记录 / 列表 / 聚合主语：字面量与它们不同族 → 恒不命中。
+                    self.line(format!("br label %{next}"));
+                    return Ok(());
+                };
+                // `null` 这类「Literal 节点但原文不是字面量写法」的形态：标量里
+                // 没有可比的 null，恒不命中（不许被 `scalar_match` 当成变体名）。
+                if matches!(
+                    crate::ir_to_c::classify_pattern_text(text),
+                    crate::ir_to_c::PatternText::Name(_)
+                ) {
+                    self.line(format!("br label %{next}"));
+                    return Ok(());
+                }
+                match crate::ir_to_c::scalar_match(subject, text) {
+                    // 恒不命中：模式常量与主语不同族（语言层的相等是严格相等）。
+                    // 直接跳下一分支——不许「跳到 arm」也不许报错：解释器对这种程序就是不命中。
+                    crate::ir_to_c::ScalarMatch::Never => {
+                        self.line(format!("br label %{next}"));
+                    }
+                    crate::ir_to_c::ScalarMatch::Integer(expected) => {
+                        let loaded = self.load_slot(subject_ty, subject_slot);
+                        let compare = self.temp();
+                        self.line(format!("{compare} = icmp eq {subject_ty} {loaded}, {expected}"));
+                        self.line(format!("br i1 {compare}, label %{arm_label}, label %{next}"));
+                    }
+                    // 浮点主语：`fcmp` 而不是 `icmp`（指令族与常量写法都不同）。
+                    // 常量写十六进制位模式，避免十进制文本往返丢精度（与 `Literal::Float` 同一写法）。
+                    crate::ir_to_c::ScalarMatch::Number(expected) => {
+                        let bits = expected.to_bits();
+                        let loaded = self.load_slot("double", subject_slot);
+                        let compare = self.temp();
+                        self.line(format!(
+                            "{compare} = fcmp oeq double {loaded}, 0x{bits:016X}"
+                        ));
+                        self.line(format!("br i1 {compare}, label %{arm_label}, label %{next}"));
+                    }
+                    // union 变体：编号由本生成器的 `variants` 表给（与 C 侧同一个
+                    // 「按首次出现顺序」口径，不另立一张表）。只有 union 主语能到这里。
+                    crate::ir_to_c::ScalarMatch::Variant(name) => {
+                        let expected = self.variant_index(name);
+                        let loaded = self.load_slot(subject_ty, subject_slot);
+                        let compare = self.temp();
+                        self.line(format!("{compare} = icmp eq {subject_ty} {loaded}, {expected}"));
+                        self.line(format!("br i1 {compare}, label %{arm_label}, label %{next}"));
+                    }
+                }
+                Ok(())
+            }
+            // 标量主语上的裸名字：只有 **union 主语**才有变体可比。整数 / 布尔 /
+            // 浮点主语上的变体名，解释器比的是 `Value::Int(0) != Value::Variant("Attack")`。
+            P::Variant { name, .. } => {
+                if scalar_subject != Some(crate::ir_to_c::ScalarSubject::Union) {
+                    self.line(format!("br label %{next}"));
+                    return Ok(());
+                }
                 let expected = self.variant_index(name);
                 let loaded = self.load_slot(subject_ty, subject_slot);
                 let compare = self.temp();
                 self.line(format!("{compare} = icmp eq {subject_ty} {loaded}, {expected}"));
                 self.line(format!("br i1 {compare}, label %{arm_label}, label %{next}"));
+                Ok(())
             }
+            // `.name` 比的是 `Value::Str(名字)`：与标量、记录、列表、结果聚合都不相等。
+            P::Constant(_) => {
+                self.line(format!("br label %{next}"));
+                Ok(())
+            }
+            other => Err(format!(
+                "ir_to_llvm 尚未支持该分支模式：{other:?}"
+            )),
         }
-        Ok(())
     }
 
     /// 结果聚合分支的载荷绑定：把 `Ok(v)` / `Err(e)` 的载荷存进对应槽。

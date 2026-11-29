@@ -143,12 +143,10 @@ pub(crate) fn map_value_kind(ty: &Ty) -> Option<MapValueKind> {
 /// `json::KIND_*` 是解释器（`json::kind()`）与原生运行时（`hi_json_kind_value`
 /// → `rt_json_kind` → `json::kind()`）共用的那一份，这里只是把名字接上去。
 ///
-/// 为什么需要它：六个 Json 构造器模式在 MIR 里**有两种形状**——
-/// 带载荷的（`JsonObject(fields)`）按 `lower_pattern` 的通用规则落成
-/// `Pattern::Variant`，不带载荷的（`JsonNull`）落成 `Pattern::Constant`。
-/// 形状只由源码写法决定，与语义无关，所以判决权放在后端、判据是
-/// 「被匹配值是不是 Json」：两种形状汇进同一张表，不存在「Json 变体名白名单」
-/// 的第二份拷贝，加第七个变体也只改这里。
+/// 为什么需要它：六个 Json 构造器模式都是**裸名字**，按 `lower_pattern` 的规则
+/// 落成 `Pattern::Variant`（`payload` 视写法有无）；判决权放在后端、判据是
+/// 「被匹配值是不是 Json」，不存在「Json 变体名白名单」的第二份拷贝，
+/// 加第七个变体也只改这里。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum JsonKind {
     Null,
@@ -295,10 +293,11 @@ impl ScalarSubject {
     }
 }
 
-/// 模式常量文本的**写法**类别。
+/// 字面量模式原文的**写法**类别。
 ///
-/// `lower` 把 `switch` 的模式统一降成一段文本（`Pattern::Constant(String)`），
-/// 于是「布尔字面量 / 整数 / 浮点 / 文本 / union 变体名」这层信息只剩文字。
+/// `Pattern::Literal` 只带源码原文（`0` / `1.5` / `"x"` / `true`），
+/// 「布尔 / 整数 / 浮点 / 文本」这层分类仍要**唯一一处**判出来——
+/// 它只作用于字面量，裸名字已经由 `Pattern::Variant` 单独承载，不再参与猜测。
 /// 两个后端各自猜过一次，各自错一点：
 ///
 /// - C 把文本原样拼进表达式，`true` / `false` 是**未声明的标识符**（C 的布尔是
@@ -313,7 +312,7 @@ pub(crate) enum PatternText<'a> {
     Number(f64),
     /// 文本模式：保留**原文**（含引号与转义），各后端按自己的写法落到常量。
     Text(&'a str),
-    /// 其余标识符：union 变体名（`Attack`）或选项集成员（`.get` 的 `get`）。
+    /// 其余标识符：万不得已的兜底（正常的裸名字已由 `Pattern::Variant` 承载）。
     Name(&'a str),
 }
 
@@ -5035,12 +5034,17 @@ impl Generator {
     /// 分支条件（**模式命中判据的唯一判决点**之一，另一处是
     /// `ir_to_llvm::emit_switch_test`）：按被匹配值的类型分派。
     ///
-    /// - `Variant { name }` 在结果聚合上 → `!t.is_err` / `t.is_err`；
-    /// - `Variant` / `Constant` 在 Json 上 → `hi_json_kind_value(t) == 种类编号`；
-    /// - `Constant` 在 `const char*` 上 → `strcmp`；
-    /// - `Constant` 在标量（`int` / `hi_int` / `hi_float`）上 → 查共享的
-    ///   `scalar_match`（写法分类与跨族规则都在那里，两个后端不许各写一份）；
-    /// - `Wildcard` → `1`。
+    /// 三种「比常量」的模式在 MIR 里是**分开的**（见 `crate::ir::Pattern`），
+    /// 因为解释器比的对象不同：
+    ///
+    /// | 模式 | 结果聚合 | Json | `const char*` | 标量 | 其它主语 |
+    /// |---|---|---|---|---|---|
+    /// | `Variant`（裸名字 / `Ok(v)`） | `is_err` | 种类编号 | 恒不命中 | 只有 union 命中 | 恒不命中 |
+    /// | `Constant`（`.name`） | 恒不命中 | 恒不命中 | `strcmp` | 恒不命中 | 恒不命中 |
+    /// | `Literal`（`0` / `"x"`） | 恒不命中 | 恒不命中 | 文本字面量才 `strcmp` | `scalar_match` | 恒不命中 |
+    ///
+    /// 「恒不命中」写成常量 `0` 而不是报错：解释器对这些组合就是「不命中」，
+    /// 后端没有比基准更严格的资格（与 `scalar_match` 同一条规则）。
     ///
     /// `scalar_subject` 是**值语义**（`slot_kinds` 优先），`subject_type` 是槽的
     /// **声明**类型：`var c = false` 之后 `c = 5`，槽仍是 `int`，值语义是 `hi_int`，
@@ -5052,28 +5056,24 @@ impl Generator {
         scalar_subject: Option<ScalarSubject>,
         pattern: &crate::ir::Pattern,
     ) -> Result<String, String> {
+        use crate::ir::Pattern as P;
         match pattern {
+            P::Wildcard => Ok("1".to_string()),
             // 结果类型不止 `hi_result` 一种：`hi_regex_result` / `hi_dt_result` /
             // `hi_str_result` / `hi_slist_result` …… 它们都有 `is_err` 字段，判据相同。
             // 硬认 `hi_result` 会让 Regex / Time / Fs 的 switch 全部报「不支持该分支模式」。
-            crate::ir::Pattern::Variant { name, .. } if Self::is_result_type(subject_type) => {
+            P::Variant { name, .. } if Self::is_result_type(subject_type) => {
                 match name.as_str() {
                     "Ok" => Ok(format!("!{binder}.is_err")),
                     "Err" => Ok(format!("{binder}.is_err")),
                     other => Err(format!("结果类型上没有变体 `{other}`")),
                 }
             }
-            // JSON 无类型树：按运行时种类编号分派（`hi_json_kind_value(x) == kind`）。
-            //
-            // 判据是**被匹配值是不是 Json**，不是「模式名白名单」：六个构造器模式在
-            // MIR 里有两种形状（带载荷的 `Variant`、不带载荷的 `Constant`），形状只由
-            // 源码怎么写决定、与语义无关，所以两种形状都汇进这一处，查同一张
-            // `json_kind_of`。表外的名字**明确报错并列出六个**，不落到下面那条
-            // `{binder} == {text}`——那会让 clang 报「未声明的标识符」，把编译期错误
+            // Json 无类型树：**裸名字**（六个构造器模式）比运行时种类编号
+            // （`hi_json_kind_value(x) == kind`）。表外的名字**明确报错并列出六个**，
+            // 不落到别的比较上——那会让 clang 报「未声明的标识符」，把编译期错误
             // 推到链接期。
-            crate::ir::Pattern::Variant { name, .. } | crate::ir::Pattern::Constant(name)
-                if is_json_ctype(subject_type) =>
-            {
+            P::Variant { name, .. } if is_json_ctype(subject_type) => {
                 let Some(kind) = json_kind_of(name) else {
                     return Err(format!(
                         "Json 上没有变体 `{name}`（只有 {}）",
@@ -5081,33 +5081,47 @@ impl Generator {
                     ));
                 };
                 self.used_native = true;
-                return Ok(format!("hi_json_kind_value({binder}) == {}", kind.code()));
+                Ok(format!("hi_json_kind_value({binder}) == {}", kind.code()))
             }
-            // 文本常量模式（`.get` 这类 DotName，或文本字面量模式）**比内容，不比指针**：
-            // `parts.join("")` 拼出来的字符串与字面量地址不同，比指针会静默失配。
-            // 常量模式里的文本是去掉前导点的裸名字（见 `lower` 的 DotName 分支），
-            // 字面量模式则带着双引号——两种都要落成 strcmp（旧路径同一结论）。
-            crate::ir::Pattern::Constant(text) if subject_type == "const char*" => {
+            // 文本主语：字面量与 `.name` 都**比内容，不比指针**（`parts.join("")`
+            // 拼出来的字符串与字面量地址不同，比指针会静默失配）。
+            //
+            // 裸名字（`Variant`）**不在**这一支：解释器比的是
+            // `Value::Variant("Attack") != Value::Str("Attack")`，结论是不命中；
+            // 以前两者同形（都落 `Constant`），这里用 `strcmp` 比出了命中。
+            P::Literal(text) | P::Constant(text) if subject_type == "const char*" => {
+                // `Literal` 里只有文本字面量能与文本相等（`switch "a" { 1 => }` 不命中）。
+                if matches!(pattern, P::Literal(_))
+                    && !matches!(classify_pattern_text(text), PatternText::Text(_))
+                    && !text.starts_with('\u{1}')
+                {
+                    return Ok("0".to_string());
+                }
                 let expected = if text.starts_with('"') {
                     text.clone()
                 } else {
-                    format!("\"{}\"", Self::escape_c(text))
+                    format!(r#""{}""#, Self::escape_c(text))
                 };
                 Ok(format!("strcmp({binder}, {expected}) == 0"))
             }
-            // 标量主语的常量模式：命中判据走 `scalar_match`（两种后端同一份）。
+            // 标量主语上的字面量：命中判据走 `scalar_match`（两种后端同一份）。
             //
             // 以前这里把模式文本原样拼进 C 表达式，于是两种形态各错一次：
             // `b == true` 里的 `true` 在 C 产物里**没有声明**（C 的布尔是
             // `<stdbool.h>` 的宏，生成产物不带它）；`x == 1`（x 是 double）则让
             // C 把整数提升成浮点，而语言层的相等是严格相等（`switch 2.0 { 2 => … }`
             // 在解释器里不命中）。
-            crate::ir::Pattern::Constant(text) => {
+            P::Literal(text) => {
                 let Some(subject) = scalar_subject else {
-                    // 既不是标量也不是上面几种主语：沿用原样比较
-                    // （记录 / 列表主语本来就走不通，保持现状不在这里换口径）。
-                    return Ok(format!("{binder} == {text}"));
+                    // 记录 / 列表 / 聚合主语：解释器比的是 `Value` 枚举本身，
+                    // 字面量与它们不同族 → 恒不命中。
+                    return Ok("0".to_string());
                 };
+                // `null` 这类「Literal 节点但原文不是字面量写法」的形态：标量里
+                // 没有可比的 null，恒不命中（不许被 `scalar_match` 当成变体名）。
+                if matches!(classify_pattern_text(text), PatternText::Name(_)) {
+                    return Ok("0".to_string());
+                }
                 match scalar_match(subject, text) {
                     // 恒不命中：模式常量与主语不同族。写成常量 `0` 而不是报错——
                     // 解释器对这种程序就是「不命中」，后端不该比基准更严格。
@@ -5115,25 +5129,38 @@ impl Generator {
                     ScalarMatch::Integer(value) => Ok(format!("{binder} == {value}")),
                     // `:?` 是 Rust 的 Debug：给的是能按 C 读回的最短写法（`1.5`、`2.0`）。
                     ScalarMatch::Number(value) => Ok(format!("{binder} == {value:?}")),
-                    // union 变体：C 里就是枚举常量名（`enum { Attack = 0, … }`）。
-                    //
-                    // **模式位置也要登记**：值位置（`Value::VariantValue`）只登记
-                    // 「作为值出现过」的变体，只写在模式里的变体从没进过 `variants`，
-                    // 于是 `enum { Attack = 0 }` 少一个成员，clang 报
-                    // `use of undeclared identifier 'Defend'`（缺陷 3）。
-                    // 编号口径与 LLVM 侧同一个「按首次出现顺序」——两边都只在
-                    // 生成到这一处时登记，所以同一个模块里的编号一致。
                     ScalarMatch::Variant(name) => {
-                        if !self.variants.iter().any(|existing| existing == name) {
-                            self.variants.push(name.to_string());
-                        }
-                        Ok(format!("{binder} == {name}"))
+                        Ok(self.union_variant_condition(binder, name))
                     }
                 }
             }
-            crate::ir::Pattern::Wildcard => Ok("1".to_string()),
+            // 标量主语上的裸名字：只有 **union 主语**才有变体可比。
+            // 整数 / 布尔 / 浮点主语上的变体名，解释器比的是
+            // `Value::Int(0) != Value::Variant("Attack")` → 不命中。
+            P::Variant { name, .. } => {
+                if scalar_subject != Some(ScalarSubject::Union) {
+                    return Ok("0".to_string());
+                }
+                Ok(self.union_variant_condition(binder, name))
+            }
+            // `.name` 比的是 `Value::Str(名字)`：与标量、记录、列表、结果聚合都不相等。
+            P::Constant(_) => Ok("0".to_string()),
             other => Err(format!("ir_to_c 尚未支持该分支模式：{other:?}")),
         }
+    }
+
+    /// union 变体模式的条件（C 里就是枚举常量名 `enum { Attack = 0, … }`）。
+    ///
+    /// **模式位置也要登记**：值位置（`Value::VariantValue`）只登记「作为值出现过」
+    /// 的变体，只写在模式里的变体从没进过 `variants`，于是 `enum { Attack = 0 }`
+    /// 少一个成员，clang 报 `use of undeclared identifier 'Defend'`。
+    /// 编号口径与 LLVM 侧同一个「按首次出现顺序」——两边都只在生成到这一处时登记，
+    /// 所以同一个模块里的编号一致。
+    fn union_variant_condition(&mut self, binder: &str, name: &str) -> String {
+        if !self.variants.iter().any(|existing| existing == name) {
+            self.variants.push(name.to_string());
+        }
+        format!("{binder} == {name}")
     }
 
     /// 一个 C 类型是不是「结果类型」（有 `is_err` 字段的聚合）。

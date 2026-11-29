@@ -80,5 +80,7 @@
 47-switch-patterns.henosis 20 11
 48-union-switch-strictness.henosis 18 6
 49-equality-strictness.henosis 15 12
+50-class-field-types.henosis 4 8
+51-switch-text-subject.henosis 15 8
 main.henosis 0 4
 math.henosis 4 0

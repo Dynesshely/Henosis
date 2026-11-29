@@ -2188,11 +2188,14 @@ impl<'a> Lowerer<'a> {
             1 => {
                 let child = &node.children[0];
                 match child.kind {
+                    // `.name` 比的是 `Value::Str(名字)`（解释器 DotName 分支）——
+                    // 与裸名字的 `Value::Variant` 是两回事，MIR 里分开记。
                     NodeKind::DotName => Ok(crate::ir::Pattern::Constant(
                         child.text.clone().unwrap_or_default(),
                     )),
-                    // 字面量模式（`0 =>` / `"x" =>`）：按常量模式处理，值记在 text 里。
-                    NodeKind::Literal => Ok(crate::ir::Pattern::Constant(
+                    // 字面量模式（`0 =>` / `"x" =>`）：原文记在 text 里，
+                    // 分类交给 `classify_pattern_text`（两个后端共用的唯一判决点）。
+                    NodeKind::Literal => Ok(crate::ir::Pattern::Literal(
                         child.text.clone().unwrap_or_default(),
                     )),
                     NodeKind::Wildcard => Ok(crate::ir::Pattern::Wildcard),
@@ -2229,10 +2232,17 @@ impl<'a> Lowerer<'a> {
                     _ => {
                         let name = child.text.clone().unwrap_or_default();
                         // union 变体（`Attack`）与变量绑定在 AST 里同形（都是 Name），
-                        // 靠 0004 的命名约定区分：PascalCase 是变体名（常量模式），
-                        // camelCase 才是绑定。
+                        // 靠 0004 的命名约定区分：PascalCase 是变体名，camelCase 才是绑定。
+                        //
+                        // 变体名落 `Variant { payload: None }`，**不落 `Constant`**：
+                        // 后者比的是文本内容（`.get` 那种），于是 `switch "Attack" {
+                        // Attack => … }` 会拿 `strcmp` 比出命中，而解释器比的是
+                        // `Value::Variant("Attack")`，结论是**不命中**（静默错分支）。
                         if Self::looks_like_type(&name) {
-                            return Ok(crate::ir::Pattern::Constant(name));
+                            return Ok(crate::ir::Pattern::Variant {
+                                name,
+                                payload: None,
+                            });
                         }
                         let slot = self.declare(&name);
                         Ok(crate::ir::Pattern::Bind(slot, name))
@@ -3208,7 +3218,9 @@ impl<'a> Lowerer<'a> {
                     *binding = Self::encode_user_name(binding);
                 }
             }
-            crate::ir::Pattern::Constant(_) | crate::ir::Pattern::Wildcard => {}
+            crate::ir::Pattern::Literal(_)
+            | crate::ir::Pattern::Constant(_)
+            | crate::ir::Pattern::Wildcard => {}
         }
     }
 
@@ -4338,6 +4350,25 @@ mod tests {
     }
 
     #[test]
+    fn switch_literal_and_bare_variant_are_different_patterns() {
+        // 缺陷现场：文本字面量 `"Attack"` 与裸名字 `Attack` 曾经同降成
+        // `Pattern::Constant("Attack")`，于是文本主语上的裸名字走了 strcmp，
+        // `switch "Attack" { Attack => … }` 静默命中，而解释器比的是
+        // `Value::Variant("Attack") != Value::Str("Attack")` → 不命中。
+        let mir = lower("type Action = Attack | Defend\nfn f() {\n switch \"Attack\" {\n     \"Attack\" => 1\n     Attack => 2\n     .attack => 3\n     _ => 4\n }\n }");
+        let Stmt::Switch { arms, .. } = &only_fn(&mir).body.stmts[0] else {
+            panic!("期望 Switch");
+        };
+        assert_eq!(arms[0].pattern, crate::ir::Pattern::Literal("\"Attack\"".to_string()));
+        assert_eq!(
+            arms[1].pattern,
+            crate::ir::Pattern::Variant { name: "Attack".to_string(), payload: None }
+        );
+        assert_eq!(arms[2].pattern, crate::ir::Pattern::Constant("attack".to_string()));
+        assert_eq!(arms[3].pattern, crate::ir::Pattern::Wildcard);
+    }
+
+    #[test]
     fn switch_constant_pattern_is_not_a_binding() {
         let mir = lower("fn f(a: Integer) {\n switch a {\n     .get => 1\n     .post => 2\n }\n }");
         let stmt = &only_fn(&mir).body.stmts[0];
@@ -4855,8 +4886,8 @@ mod tests {
         match &only_fn(&mir).body.stmts[0] {
             Stmt::Switch { arms, .. } => {
                 assert_eq!(arms.len(), 2);
-                // 字面量模式按常量处理（值记在 text 里），通配是 Wildcard。
-                assert_eq!(arms[0].pattern, crate::ir::Pattern::Constant("0".to_string()));
+                // 字面量模式落 `Literal`（原文记在 text 里），通配是 Wildcard。
+                assert_eq!(arms[0].pattern, crate::ir::Pattern::Literal("0".to_string()));
                 assert_eq!(arms[1].pattern, crate::ir::Pattern::Wildcard);
                 assert!(matches!(arms[0].body, crate::ir::MatchBody::Value(_)));
             }

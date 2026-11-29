@@ -114,6 +114,12 @@ const COVERED: &[&str] = &[
     // `==` / `!=` 是严格相等：跨族落常量（两个操作数照常求值），同族走原生比较。
     // 这条同时守 LLVM 侧「布尔值之间的比较要提升到 i64 再 `icmp`」那一处非法 IR。
     "49-equality-strictness.henosis",
+    // class 头部构造字段的类型判据（`Text` / `List<Integer>`）：类头字段只有源码
+    // 文本，曾经与 record 走两张不同的类型表，`Text` 字段被当成整数。
+    "50-class-field-types.henosis",
+    // switch 模式在 MIR 里三种语义分开：文本主语上的裸名字（`Value::Variant`）
+    // 恒不命中，字面量与 `.name` 才按内容比较。
+    "51-switch-text-subject.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。

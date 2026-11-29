@@ -397,11 +397,28 @@ pub enum MatchBody {
 
 /// 模式。
 ///
-/// `.name` 是**常量模式**（0030 L1 / 0004 的裁决：不需要注册成变体），不是绑定；
+/// 三种「比常量」的模式在**源码里就有语法差异**，MIR 必须把它们分开——
+/// 它们的比较对象不同，混成一个变体会让后端只能靠文本形状猜：
+///
+/// | 写法 | 变体 | 比什么 |
+/// |---|---|---|
+/// | `0` / `1.5` / `"x"` / `true` | [`Pattern::Literal`] | 字面量值 |
+/// | `.get` / `.post` | [`Pattern::Constant`] | 文本内容（解释器的 `Value::Str`） |
+/// | `Attack` / `JsonNull` / `Ok` | [`Pattern::Variant`] | 变体（解释器的 `Value::Variant`） |
+///
 /// 绑定只有 `Name` 与 `_`（`Wildcard`）两种。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pattern {
-    /// 常量模式：`.get` / `.post`。
+    /// 字面量模式：`0` / `1.5` / `"x"` / `true`（**源码原文**，含引号）。
+    ///
+    /// 原文交给 `ir_to_c::classify_pattern_text` 分类（两个后端共用的唯一判决点）。
+    /// 单独一个变体而不是塞进 `Constant`：文本字面量比较的是**值**，裸名字比较的是
+    /// **变体**，`switch "Attack" { Attack => … }` 里那个裸名字不该命中文本。
+    Literal(String),
+    /// 常量成员模式：`.get` / `.post`。
+    ///
+    /// 比的是 `Value::Str(名字)`（解释器 `NodeKind::DotName` 分支），所以它在
+    /// 文本主语上按**内容**比较；在标量主语上恒不命中。
     Constant(String),
     /// 绑定：把整个被匹配值绑到槽。
     Bind(SymbolId, String),
@@ -409,11 +426,16 @@ pub enum Pattern {
     Wildcard,
     /// 元组模式：`(a, b) =>`（0004 的 `switch` 元组分支，属 SYN-15 的开放项）。
     Tuple(Vec<Pattern>),
-    /// 带载荷的变体模式：`Ok(v)` / `Err(e)`。
+    /// 变体模式：`Attack`（裸名字、无载荷）/ `Ok(v)` / `Err(e)` / `JsonObject(fields)`。
     ///
-    /// `name` 是变体名（`Ok` / `Err` / union 变体），`payload` 是载荷绑定。
+    /// `name` 是变体名（union 成员 / Json 构造器 / `Ok` / `Err`），
+    /// `payload` 是载荷绑定（裸名字模式为 `None`）。
     /// 单独一个变体而不是复用 `Bind`：前者能区分「匹配 Ok」与「匹配 Err」，
     /// 后者只表达「绑到一个名字」，生成侧无从判断该比较什么。
+    ///
+    /// 空载荷的形态必须与 [`Pattern::Constant`] 分开：`switch "Attack" { Attack => … }`
+    /// 在解释器里比的是 `Value::Variant("Attack") != Value::Str("Attack")`，
+    /// **不命中**；两者同形时 C / LLVM 会拿 `strcmp` 比出命中（静默错分支）。
     Variant {
         name: String,
         payload: Option<(SymbolId, String)>,
