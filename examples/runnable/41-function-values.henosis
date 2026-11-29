@@ -1,0 +1,29 @@
+// intent: 函数是一等公民——把函数当值绑定，之后再按名字调用
+// shows: let f = add / 别名是值拷贝 / Text 形参与返回值 / 函数体内取用
+fn add(a: Integer, b: Integer) -> Integer => a + b
+fn sub(a: Integer, b: Integer) -> Integer => a - b
+
+var f = add
+print(f(1, 2))
+
+// 别名是**值拷贝**：f 换成别的函数之后，别名仍然是当初那一个
+var rebind = f
+f = sub
+print(rebind(10, 4))
+print(f(10, 4))
+
+// 别名链：`let again = rebind` 也连得上
+let again = rebind
+print(again(2, 2))
+
+// 返回类型是 Text 的函数同样可以当值
+fn greet(name: Text) -> Text => name
+let hi = greet
+print(hi("ada"))
+
+// 在函数体里取用：包在函数内的函数值照样能调
+fn twicePlus(x: Integer) -> Integer {
+    let step = add
+    step(step(x, x), x)
+}
+print(twicePlus(7))

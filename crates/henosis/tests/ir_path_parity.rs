@@ -362,7 +362,6 @@ fn inline_cases_match_the_interpreter() {
 /// 这正是旧版缺的那一环：`basic/16-testing` 之类的程序以前只验过「生成得出来」，
 /// 从没验过「跑得对」。
 const KNOWN_LOWER_GAPS: &[&str] = &[
-    "basic/06-functions.henosis",
     "basic/08-chain-and-pipeline.henosis",
     "basic/09-error-handling.henosis",
     "basic/10-inheritance.henosis",
