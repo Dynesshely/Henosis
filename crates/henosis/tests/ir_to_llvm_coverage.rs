@@ -107,6 +107,10 @@ const COVERED: &[&str] = &[
     // union 变体编号（true → 0、false → 1），而布尔的表示是 0 / 1 ——
     // let b = true 的 switch 因此静默走了 false 分支。
     "47-switch-patterns.henosis",
+    // union 变体名只匹配 union 主语：整数 / 浮点 / 布尔主语上的变体名恒不命中。
+    // 守的是「两个后端把 union 与整数当成同一个东西」那处静默错值——
+    // 判据要靠 MIR 的 `Ty::Named`，而 `Mir::all_slot_types` 必须把形参也算进来。
+    "48-union-switch-strictness.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。

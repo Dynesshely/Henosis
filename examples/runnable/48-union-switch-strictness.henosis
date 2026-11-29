@@ -1,0 +1,45 @@
+// intent: union 变体名的模式只匹配 union 主语（解释器的相等是严格相等，跨族恒不命中）
+// shows: switch 模式 / union 与整数在原生后端里同形 / 整数主语上的变体名
+type Action = Attack | Defend
+
+// 整数主语：`Attack` 不是枚举编号 0，解释器的结论是「不命中」
+let n = 0
+print(switch n {
+    Attack => "atk"
+    _ => "other"
+})
+
+// 浮点主语：同样不命中（不会被当成变体编号）
+let ratio = 0.0
+print(switch ratio {
+    Attack => "atk"
+    _ => "other"
+})
+
+// 布尔主语
+let flag = false
+print(switch flag {
+    Attack => "atk"
+    _ => "other"
+})
+
+// 对照 1：真正的 union 主语（由变体值的初值推断出类型）
+let move = Defend
+print(switch move {
+    Attack => "attack"
+    Defend => "defend"
+})
+
+// 对照 2：注解形式的 union
+let chosen: Action = Attack
+print(switch chosen {
+    Attack => "attack"
+    Defend => "defend"
+})
+
+// 对照 3：返回 union 的函数——被匹配值不是槽，类型在返回标注上
+fn next() -> Action => Defend
+print(switch next() {
+    Attack => "attack"
+    Defend => "defend"
+})

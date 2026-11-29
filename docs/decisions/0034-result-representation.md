@@ -268,7 +268,8 @@ identifier` 编译失败——**至少它响了**。
 #### 语义（本轮定下，这里作为唯一事实源）
 
 > **`switch` 的模式相等是「按类型严格相等」**：解释器比的是 `Value` 枚举本身——
-> `Value::Int(2) ≠ Value::Float(2.0)`、`Value::Bool(true) ≠ Value::Int(1)`。
+> `Value::Int(2) ≠ Value::Float(2.0)`、`Value::Bool(true) ≠ Value::Int(1)`、
+> `Value::Variant("Attack") ≠ Value::Int(0)`。
 > 跨族的模式常量**恒不命中**，不借用目标语言的隐式提升。
 
 依据三条：
@@ -291,18 +292,38 @@ identifier` 编译失败——**至少它响了**。
    不是**语言层的裁定**：解释器已经裁定「不命中」，后端照做（`scalar_match` 因此是
    总函数，不返回 `Result`）。
 
-#### 同一语义仍在的两处分叉（记在这里，避免重新发现）
+#### 两处原有的分叉：union 主语已修，`==` 仍待修
 
-1. **`==` 运算符。** `let a = 2.0; let b = 2; print(a == b)` —— 解释器 `false`，
-   C 与 LLVM 都是 `true`（C 的 `==` 把整数提升成浮点，LLVM 侧同形）。`switch` 这条
-   已按严格相等修好，**运算符这条还没修**：它动的是表达式层的类型规则，影响面比
-   `switch` 大，需要单独一轮。
-2. **`switch <Integer> { <变体名> => … }`。** `type Action = Attack | Defend` 之后
-   `let n = 0; switch n { Attack => "atk" _ => "other" }` —— 解释器 `other`，
-   C 与 LLVM 都走 `atk`（把 `Attack` 编成枚举 0，`n == 0` 命中）。修不了的原因是
-   **两个后端都区分不出「union 变量」与「整数变量」**：前者在本后端里就是 `hi_int` /
-   `i64`，与整数同形。要判它得把 MIR 的 `Ty`（`Ty::Named("Action")` 且不是记录 /
-   类 / Json）接进模式判决点——那要动 `Generator` 取类型的路径，不是三行能改完的。
+两处都是**不报错、能跑、答案错**：
+
+| 程序 | 解释器 | 修之前 C / LLVM |
+|---|---|---|
+| `type Action = Attack \| Defend; let n = 0; print(switch n { Attack => "atk" _ => "other" })` | `other` | 都是 `atk` |
+| `let a = 2.0; let b = 2; print(a == b)` | `false` | 都是 `true` |
+
+1. **`==` / `!=` 落成了原生比较（仍未修）。** 两个后端都是「两个操作数各发一次
+   求值，再拼原生比较」：C 的 `==` 让整数操作数按 usual arithmetic conversions
+   提升成 `double`，LLVM 侧先 `promote` 到 `double` 再 `fcmp`。它动的是**表达式层**
+   的类型规则，影响面比 `switch` 大，需要单独一轮（`switch` 的同一语义已经在这里
+   定下，运算符照同一条办即可）。
+2. **`switch` 的整数主语分不出 union（已修）。** 根因是**两个后端里 union 与整数同形**
+   （`hi_int` / `i64`），`Attack` 被编成枚举 0，`switch 0` 就命中了。判它必须把
+   MIR 的类型接进判决点，三件事缺一不可：
+   - `lower` 把 union 变体的初值推断成 `Ty::Named("Action")`（否则 `let a = Attack`
+     仍是 `Unknown`）。为此 `parser::parse_type_alias` 把别名记进 `UnionType.text`
+     ——`lsp::type_alias_name` 早就在读那个字段，只是它一直是 `None`；
+   - MIR 的类型要覆盖**形参**与**模块级变量**（`Mir::all_slot_types`）。只查
+     `Mir::slot_types` 会把 `fn describe(action: Action)` 判成整数主语，
+     `08-switch` / `47-switch-patterns` 当场变空输出；
+   - `ScalarSubject` 新增 `Union`：`hi_int` 只说明「整数族」，是不是 union 要看
+     MIR。`Integer` 主语上的变体名因此落到 `Never`（以前落到 `Variant`，即按编号比）。
+
+**仍然存在的同类缺口**（本轮未动，记在这里避免重新发现）：
+
+- `switch <Text> { <变体名> => … }`：文本主语上的裸名字模式走 `strcmp`（那是给
+  `.get` 一类 DotName 模式用的），于是 `switch "Attack" { Attack => … }` 在 C 侧命中，
+  而解释器说「不命中」（`Value::Str ≠ Value::Variant`）。要修得先把「模式文本是
+  字面量还是裸名字」这层信息带进 MIR（`Pattern::Constant` 现在两者同形）。
 
 ## 7. 不做什么
 

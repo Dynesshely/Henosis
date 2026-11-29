@@ -206,6 +206,13 @@ struct Generator<'a> {
     /// 这些槽的类型由**发射它的那一侧**决定（循环按区间端点、`Decl` 按初值），
     /// 登记在这里供后续 `Load` 查——这不是第二套推断，而是「谁分配谁登记」。
     slot_llvm_types: std::collections::HashMap<u32, String>,
+    /// 槽的 **MIR 静态类型**（`Mir::all_slot_types` 的快照）。
+    ///
+    /// 与 `slot_llvm_types` 是两件事：那一份是 LLVM 的**表示宽度**（`i64` / `i32` /
+    /// `double` …），而 union 与整数在表示上**同形**（都是 `i64`）。要区分
+    /// 「union 变量」与「整数变量」（`switch action { Attack => … }` 的判决依赖它）
+    /// 只能看 MIR 的类型。与 C 侧 `Generator::slot_mir_types` 同一份来源。
+    slot_mir_types: std::collections::HashMap<u32, Ty>,
     /// 槽**当前承载的值的语义**（Boolean ↔ Integer），与 `slot_llvm_types` 是两件事。
     ///
     /// `slot_llvm_types` 是**声明时定死的槽宽度**（i32 / i64），不能跟着赋值换——
@@ -386,6 +393,11 @@ impl<'a> Generator<'a> {
             block_seq: 0,
             params: Vec::new(),
             slot_llvm_types: std::collections::HashMap::new(),
+            slot_mir_types: mir
+                .all_slot_types()
+                .into_iter()
+                .map(|(slot, ty)| (slot.0, ty))
+                .collect(),
             value_kinds: std::collections::HashMap::new(),
             global_names: std::collections::HashMap::new(),
             loop_seq: 0,
@@ -3718,6 +3730,7 @@ impl<'a> Generator<'a> {
                         "{temp} = fcmp {float_predicate} double {left_code}, {right_code}"
                     ));
                 } else {
+
                     self.line(format!(
                         "{temp} = icmp {predicate} i64 {left_code}, {right_code}"
                     ));
@@ -6993,6 +7006,50 @@ impl<'a> Generator<'a> {
     /// `_` 的无条件跳转）。值位置的 switch 也走同一个判定。
     ///
     /// `subject_ty` 是被匹配值的 LLVM 类型，`subject_slot` 是它落栈后的指针。
+    /// 这个值是不是 union 别名的值（`Ty::Named("Action")`，且不是记录 / 类）。
+    ///
+    /// 与 C 侧 `ir_to_c::Generator::value_is_union` 同一条判据的 LLVM 版本：
+    /// union 与整数在两侧**同形**（`i64` / `hi_int`），只有 MIR 的槽类型说得清。
+    /// 「具名类型是记录还是 union」只看 `Mir::types`（那正是 `ir_type_of` 的落表来源）。
+    fn value_is_union(&self, value: &Value) -> bool {
+        let ty = match value {
+            Value::VariantValue(_) => return true,
+            Value::Load(Place::Slot(slot)) => self.slot_mir_types.get(&slot.0),
+            Value::Call {
+                callee: Callee::Function { name, .. },
+                ..
+            } => self
+                .mir
+                .functions
+                .iter()
+                .find(|function| &function.name == name)
+                .map(|function| &function.ret),
+            _ => None,
+        };
+        let Some(Ty::Named(name)) = ty else {
+            return false;
+        };
+        if name == "Json" || name == "Result" {
+            return false;
+        }
+        !self.mir.types.iter().any(|layout| &layout.name == name)
+    }
+
+    /// 标量主语的族别：LLVM 类型给基底，MIR 的槽类型把 union 从整数族里分出来。
+    ///
+    /// 与 C 侧 `ir_to_c::Generator::scalar_subject_of` 同一套判决（那边按 C 类型）。
+    fn scalar_subject_of(
+        &self,
+        value: &Value,
+        ty: &str,
+    ) -> Option<crate::ir_to_c::ScalarSubject> {
+        let base = crate::ir_to_c::ScalarSubject::of_llvm(ty)?;
+        if base == crate::ir_to_c::ScalarSubject::Integer && self.value_is_union(value) {
+            return Some(crate::ir_to_c::ScalarSubject::Union);
+        }
+        Some(base)
+    }
+
     fn emit_switch_test(
         &mut self,
         pattern: &crate::ir::Pattern,
@@ -7346,7 +7403,8 @@ impl<'a> Generator<'a> {
         };
         // 模式判据看**值语义**（`emit_value` 已经按 `value_kinds` 换过宽度）：
         // i32 = Boolean / i64 = Integer / double = Number。槽宽（i64）不代表语义。
-        let scalar_subject = crate::ir_to_c::ScalarSubject::of_llvm(&ty);
+        // union 与整数同形，要再由 MIR 的槽类型把两者分开（见 `scalar_subject_of`）。
+        let scalar_subject = self.scalar_subject_of(scrutinee, &ty);
         self.block_seq += 1;
         let group = self.block_seq;
         let end = format!("mvend{group}");
@@ -7463,7 +7521,8 @@ impl<'a> Generator<'a> {
         let code = self.promote(code, &ty, value_ty)?;
         // 模式判据看**值语义**（`ty` 已被 `emit_value` 按 `value_kinds` 换过宽度）：
         // i32 = Boolean / i64 = Integer / double = Number。槽宽（i64）不代表语义。
-        let scalar_subject = crate::ir_to_c::ScalarSubject::of_llvm(&ty);
+        // union 与整数同形，要再由 MIR 的槽类型把两者分开（见 `scalar_subject_of`）。
+        let scalar_subject = self.scalar_subject_of(scrutinee, &ty);
         let slot = self.scratch(value_ty);
         self.line(format!(
             "store {value_ty} {code}, {value_ty}* {slot}"

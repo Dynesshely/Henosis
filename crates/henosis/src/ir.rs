@@ -641,6 +641,52 @@ impl Mir {
         self.slot_types.get(&slot)
     }
 
+    /// 所有槽的静态类型：`slot_types` 之外，再把**形参与模块级变量**带上。
+    ///
+    /// 为什么需要它：`slot_types` 只收「声明点能从注解 / 初值确定」的局部槽，
+    /// 形参的类型在 `Function::params` / `MethodDef::params` / `Closure::params` 上，
+    /// 顶层 `let` 的在 `GlobalVar.ty` 上。后端要按「槽的静态类型」判决（比如区分
+    /// union 与整数——两者在两种后端里**同形**）时，漏掉形参就会把
+    /// `fn describe(action: Action)` 里的 `switch action` 判成整数主语。
+    ///
+    /// 已有的槽类型优先：`slot_types` 来自更细的推断（初值形态 / 内建返回），
+    /// 只有它没说清（缺项或 `Unknown`）时才用形参 / 全局的声明类型补。
+    pub fn all_slot_types(&self) -> std::collections::HashMap<SymbolId, Ty> {
+        let mut table = self.slot_types.clone();
+        let mut add = |slot: SymbolId, ty: &Ty| {
+            if matches!(ty, Ty::Unknown) {
+                return;
+            }
+            match table.get(&slot) {
+                Some(existing) if !matches!(existing, Ty::Unknown) => {}
+                _ => {
+                    table.insert(slot, ty.clone());
+                }
+            }
+        };
+        for global in &self.globals {
+            add(global.slot, &global.ty);
+        }
+        for function in &self.functions {
+            for (slot, _, ty) in &function.params {
+                add(*slot, ty);
+            }
+        }
+        for layout in &self.types {
+            for method in &layout.methods {
+                for (slot, _, ty) in &method.params {
+                    add(*slot, ty);
+                }
+            }
+        }
+        for closure in &self.closures {
+            for (slot, _, ty) in &closure.params {
+                add(*slot, ty);
+            }
+        }
+        table
+    }
+
     /// 登记一个槽的类型（下降阶段用）。
     ///
     /// 只在还能改进时覆盖：`Unknown` 不该盖掉已知类型。
