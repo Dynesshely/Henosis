@@ -183,6 +183,26 @@ impl JsonKind {
     ];
 }
 
+/// 列表字面量的 C 表示形态（`hi_ilist` / `hi_slist` / `hi_vlist` / `hi_rlist` / `hi_entries`）。
+///
+/// **打印分派与生成必须用同一份判据。** 以前两边各推一套：`emit_list` 决定产物是哪种
+/// 容器，打印侧却按 AST 形状 / `list_ctype` 另推一次——`value_ctype_opt` 对文本列表
+/// 给的是 `hi_ilist`（那个函数自己也注明只用来接住 MIR 缺失的情形），于是
+/// `print(["a", "b"])` 会挑到 `hi_print_ilist`，C 里就是类型不匹配。
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum ListKind {
+    /// 整数元素 / 定长 / 段修饰符 / 空槽 / 空列表 → `hi_ilist`。
+    Ints,
+    /// 元素全是文本 → `hi_slist`。
+    Texts,
+    /// 元素是 Number / Boolean → `hi_vlist`（带标签值槽）。第二个值是元素的 C 类型。
+    Values(String),
+    /// 元素是记录 / 类实例 → `hi_rlist`（元素是堆上副本的指针）。
+    Records,
+    /// `MapEntry(…)` 列表 → `hi_entries`（并行键值数组）。
+    Entries,
+}
+
 /// 模式名 → Json 种类。**唯一判决点**；`None` = 不是 Json 的构造器模式名。
 ///
 /// 用逐项 `match` 而不是「PascalCase 且以 Json 开头」之类的形状猜测：反例
@@ -3021,6 +3041,37 @@ impl Generator {
             return self.emit_print_option(&arg.value, &opt_ty);
         }
         let arg_code = self.emit_value(&arg.value)?;
+        // 列表**字面量**：形状分派只认 `Load(槽)`（变量能打、内联报错），所以在这里
+        // 直接按 `list_kind` 分派——与 `emit_list` 的产物同一判据，不是另推一套
+        // （`value_ctype_opt` 对文本列表给的是 `hi_ilist`，照它分派会挑错打印器）。
+        if let Value::List { items, .. } = &arg.value {
+            return match self.list_kind(items) {
+                ListKind::Ints => Ok(format!("hi_print_ilist({arg_code}); hi_nl();")),
+                ListKind::Texts => Ok(format!("hi_print_slist({arg_code}); hi_nl();")),
+                ListKind::Values(value_ty) => {
+                    let printer = self.val_printer(&value_ty)?;
+                    let holder = self.fresh_temp();
+                    Ok(format!(
+                        "({{ hi_vlist {holder} = {arg_code}; hi_print_vlist_fields({holder}.len, {holder}.items, {printer}); 0; }}); hi_nl();"
+                    ))
+                }
+                ListKind::Entries => {
+                    let value_ty = self.entries_value_ctype(&arg.value).ok_or_else(|| {
+                        "ir_to_c 无法判断这个 MapEntry 列表的值类型 V".to_string()
+                    })?;
+                    let printer = self.val_printer(&value_ty)?;
+                    let holder = self.fresh_temp();
+                    Ok(format!(
+                        "({{ hi_entries {holder} = {arg_code}; hi_print_entries_fields({holder}.len, {holder}.keys, {holder}.values, {printer}); 0; }}); hi_nl();"
+                    ))
+                }
+                // 记录 / 类元素的列表：运行时只有按元素回调的 `hi_print_rlist_fields`，
+                // 没有整表打印器——与 `print(hi_rlist 槽)` 同一条明确拒绝，不静默按指针印。
+                ListKind::Records => Err(
+                    "ir_to_c 还不能打印记录列表（hi_rlist）——请先逐个取值再打印".to_string(),
+                ),
+            };
+        }
         // 容器类：条目流 / 值槽列表的元素 V 是静态的，打印要把它作为回调交给运行时
         // （不能只选一个 `hi_print_*` 函数名）。
         match self.value_ctype_opt(&arg.value).as_deref() {
@@ -3349,10 +3400,28 @@ impl Generator {
                     .ok_or_else(|| {
                         "print 里的 switch 无法判断结果类型（分支里没有值）".to_string()
                     })?;
+                // 记录 / 类：交给生成的 `hi_print_<Name>`（与读槽那条同一判据）。
+                if self
+                    .record_layouts
+                    .iter()
+                    .any(|(layout, _)| *layout == ty)
+                {
+                    return Ok(format!("hi_print_{ty}({arg_code}); hi_nl();"));
+                }
+                // 整数列表 / 文本列表：运行时各有整表打印器。
+                if ty == "hi_ilist" {
+                    return Ok(format!("hi_print_ilist({arg_code}); hi_nl();"));
+                }
+                if ty == "hi_slist" {
+                    return Ok(format!("hi_print_slist({arg_code}); hi_nl();"));
+                }
                 match ty.as_str() {
                     "const char*" => "hi_print_str",
                     "hi_float" => "hi_print_float",
                     "int" => "hi_print_bool",
+                    // `print(switch j { 1 => 10, _ => 30 })`：整数分支的结果类型是 hi_int，
+                    // 以前只认布尔（int）就走兜底报错——一支整数 switch 打印不了。
+                    "hi_int" => "hi_print_int",
                     "hi_json*" | "hi_json *" => "hi_print_json_value",
                     other => {
                         return Err(format!(
@@ -3368,7 +3437,52 @@ impl Generator {
                 Some("int") => "hi_print_bool",
                 _ => "hi_print_int",
             },
-            _ => return Err("ir_to_c 尚未支持打印该表达式".to_string()),
+            // 记录 / 类构造（`print(Point(x: 3, y: 4))`）：`Callee::Construct` 不在上面的
+            // `Function` / `Method` 臂里，漏了它就是「尚未支持打印该表达式」——而变量形态
+            // （`let p = Point(…)` + `print(p)`）走 `Load(槽)` 一直是对的。
+            Value::Call {
+                callee: Callee::Construct(..),
+                ..
+            } => {
+                let ty = self.value_ctype(&arg.value)?;
+                if self.record_layouts.iter().any(|(layout, _)| *layout == ty) {
+                    return Ok(format!("hi_print_{ty}({arg_code}); hi_nl();"));
+                }
+                return Err(format!(
+                    "ir_to_c 还不能打印 {ty} 的实例：只给记录生成了 hi_print_ 打印器，类还没有"
+                ));
+            }
+            // 兜底：改走**类型分派**（与 LLVM 侧同一条判据：先求值、再按值的类型选打印器）。
+            //
+            // 形状分派天生漏项——每加一种表达式形态（表达式 if、comptime、元组后的新种类）
+            // 都要在这里补一支，漏了就报「尚未支持打印该表达式」，而同一段程序在 LLVM
+            // 上跑得好好的。类型是可推断的（`print_ctype`），就让类型来选。
+            //
+            // 仍然**只认有对应打印器的类型**：说不清 / 没有整表打印器（`hi_rlist` 等）
+            // 一律明确报错，不许退回 `hi_print_int` 把指针低位印出来。
+            other => {
+                let Some(ty) = self.print_ctype(&arg.value) else {
+                    return Err(format!(
+                        "ir_to_c 尚未支持打印该表达式（无法推断 C 类型）：{other:?}"
+                    ));
+                };
+                // 记录 / 类：交给生成的 `hi_print_<Name>`（类还没有，明确报错）。
+                if self.record_layouts.iter().any(|(layout, _)| *layout == ty) {
+                    return Ok(format!("hi_print_{ty}({arg_code}); hi_nl();"));
+                }
+                return match ty.as_str() {
+                    "hi_ilist" => Ok(format!("hi_print_ilist({arg_code}); hi_nl();")),
+                    "hi_slist" => Ok(format!("hi_print_slist({arg_code}); hi_nl();")),
+                    "const char*" => Ok(format!("hi_print_str({arg_code}); hi_nl();")),
+                    "hi_float" => Ok(format!("hi_print_float({arg_code}); hi_nl();")),
+                    // Boolean 在 C 侧是 int。
+                    "int" => Ok(format!("hi_print_bool({arg_code}); hi_nl();")),
+                    "hi_int" => Ok(format!("hi_print_int({arg_code}); hi_nl();")),
+                    other_ty => Err(format!(
+                        "ir_to_c 尚未支持打印该表达式（推断出的 C 类型：{other_ty}）：{other:?}"
+                    )),
+                };
+            }
         };
         Ok(format!("{printed}({arg_code}); hi_nl();"))
     }
@@ -5821,6 +5935,41 @@ impl Generator {
     /// 槽查登记表；字段查布局；下标按**容器元素宽度**映射
     /// （`hi_ilist` 存 `hi_int`、`hi_slist` 存 `const char*`）。
     /// 值槽列表 / 记录列表的元素宽度取决于元素类型，这里不猜。
+    /// 打印器要用的 C 类型——**类型分派的桥**（`emit_print` 兜底分支用）。
+    ///
+    /// `value_ctype_opt` 不能直接拿来选打印器：它对**文本列表**给的是 `hi_ilist`
+    /// （只为接住 MIR 缺声明的情形，见 `list_ctype` 的注释），而 `emit_list` 实际
+    /// 产出的是 `hi_slist`。所以列表走 `list_kind`，只有当**生成与打印用同一份
+    /// 判据**时打印器才不会挑错。
+    ///
+    /// 表达式 `if` 递归到两臂：值位置 if 的结果类型就是臂的类型（语言层要求两臂同型，
+    /// 与 `emit_if_value` 取 else 臂同一口径）。
+    fn print_ctype(&self, value: &Value) -> Option<String> {
+        if let Value::List { items, .. } = value {
+            return Some(
+                match self.list_kind(items) {
+                    ListKind::Ints => "hi_ilist",
+                    ListKind::Texts => "hi_slist",
+                    ListKind::Values(_) => "hi_vlist",
+                    ListKind::Records => "hi_rlist",
+                    ListKind::Entries => "hi_entries",
+                }
+                .to_string(),
+            );
+        }
+        if let Value::If {
+            then_value,
+            else_value,
+            ..
+        } = value
+        {
+            return self
+                .print_ctype(else_value)
+                .or_else(|| self.print_ctype(then_value));
+        }
+        self.value_ctype_opt(value)
+    }
+
     /// 列表字面量的 C 类型：默认 `hi_ilist`，两种形态例外——
     /// `[MapEntry(…), …]` 是 `hi_entries`（并行键值数组），元素是
     /// Number / Boolean 的是 `hi_vlist`（带标签的值槽列表，见 runtime）。
@@ -5828,6 +5977,58 @@ impl Generator {
     /// 其余（含 Text）保持原来的 `hi_ilist`：声明类型 `List<Text>` 由 MIR 给出
     /// `hi_slist`，这里的推断只用来接住「MIR 说是 hi_int」的兜底情形，
     /// 动它会改变既有产物的形状。
+    /// 列表字面量的 C 表示形态——**`emit_list` 与打印分派共用的唯一判据**。
+    ///
+    /// 顺序就是判据的优先级（条目 → 值槽 → 文本 → 记录 → 整数），与 `emit_list`
+    /// 各分支的产物一一对应。以前 `emit_list` 自己按四条 `if` 判断，打印侧又按
+    /// AST 形状另推一次，于是 `print([...])` 内联时根本没有分支可走
+    /// （`print` 的形状分派只认 `Load(槽)`）——变量能打、内联报「尚未支持打印该表达式」。
+    fn list_kind(&self, init: &crate::ir::ListInit) -> ListKind {
+        let crate::ir::ListInit::Items(items) = init else {
+            // 定长 / 分段 / 空槽：`emit_list` 一律产出 `hi_ilist`。
+            return ListKind::Ints;
+        };
+        if items.is_empty() {
+            return ListKind::Ints;
+        }
+        // `[MapEntry(…), …]`：按构造器名判，与 `emit_entry_list` 同一判据。
+        if items.iter().all(|item| {
+            matches!(
+                item,
+                Value::Call { callee: Callee::Function { name, .. }, .. }
+                    if crate::overload::same_fn_name(name, "MapEntry")
+            )
+        }) {
+            return ListKind::Entries;
+        }
+        // Number / Boolean 的元素只能进带标签的值槽列表（`hi_vlist`）；别的类别
+        // （Int / Text / Record / Json）继续往下判。
+        if let Some(ty) = self.value_ctype_opt(&items[0]) {
+            if let Ok(kind) = self.map_value_kind_of_ctype(&ty) {
+                if matches!(kind, MapValueKind::Num | MapValueKind::Bool) {
+                    return ListKind::Values(ty);
+                }
+            }
+        }
+        if items
+            .iter()
+            .all(|item| self.value_ctype_opt(item).as_deref() == Some("const char*"))
+        {
+            return ListKind::Texts;
+        }
+        if items.iter().all(|item| {
+            self.value_ctype_opt(item)
+                .map(|ty| {
+                    self.record_layouts.iter().any(|(name, _)| *name == ty)
+                        || self.class_layouts.iter().any(|(name, _)| *name == ty)
+                })
+                .unwrap_or(false)
+        }) {
+            return ListKind::Records;
+        }
+        ListKind::Ints
+    }
+
     fn list_ctype(&self, items: &crate::ir::ListInit) -> Option<String> {
         let crate::ir::ListInit::Items(items) = items else {
             return Some("hi_ilist".to_string());
@@ -6300,77 +6501,67 @@ impl Generator {
         let crate::ir::ListInit::Items(items) = init else {
             return Err(format!("ir_to_c 尚未支持这种列表初始化：{init:?}"));
         };
-        // `[MapEntry(key: …, value: …), …]` → `hi_entries`（并行键值数组，见 map.md）。
-        if let Some(entries) = self.emit_entry_list(items)? {
-            return Ok(entries);
-        }
-        // 元素是 Number / Boolean 的字面量列表 → `hi_vlist`（带标签的值槽列表）。
-        // `hi_ilist` 只能存整数、`hi_slist` 只能存指针，这两种类型硬塞进去会
-        // 静默改变语义（Number 截断、Boolean 印成 1/0）。
-        let element_kind = items
-            .first()
-            .and_then(|item| self.value_ctype_opt(item))
-            .and_then(|ty| self.map_value_kind_of_ctype(&ty).ok());
-        if matches!(
-            element_kind,
-            Some(MapValueKind::Num) | Some(MapValueKind::Bool)
-        ) {
-            let value_ty = self.value_ctype(&items[0])?;
-            let count = items.len();
-            let pool = self.fresh_temp();
-            let mut body = format!("hi_val *{pool} = hi_vals({count});");
-            for (index, item) in items.iter().enumerate() {
-                let rendered = self.emit_value(item)?;
-                let boxed = self.box_value(&value_ty, &rendered)?;
-                body.push_str(&format!(" {pool}[{index}] = {boxed};"));
+        // 形态判据与打印分派共用 `list_kind`（见那里的注释：各推一套会让
+        // `print([...])` 挑到与产物不符的打印器）。
+        match self.list_kind(init) {
+            // `[MapEntry(key: …, value: …), …]` → `hi_entries`（并行键值数组，见 map.md）。
+            ListKind::Entries => {
+                let entries = self.emit_entry_list(items)?.ok_or_else(|| {
+                    "ir_to_c 判定这是 MapEntry 列表，但条目生成器不认——两处判据已漂移"
+                        .to_string()
+                })?;
+                return Ok(entries);
             }
-            return Ok(format!("({{ {body} (hi_vlist){{ {count}, {pool} }}; }})"));
-        }
-        // 文本列表（`List<Text>`）是 **hi_slist**，不是 hi_ilist：元素是指针数组，
-        // 值由 `hi_slist_from(n, arr)` 拼出来（旧路径同一形状与同一套数组命名）。
-        let all_text = !items.is_empty()
-            && items
-                .iter()
-                .all(|item| self.value_ctype_opt(item).as_deref() == Some("const char*"));
-        if all_text {
-            let mut elements = Vec::new();
-            for item in items {
-                elements.push(self.emit_value(item)?);
+            // 元素是 Number / Boolean 的字面量列表 → `hi_vlist`（带标签的值槽列表）。
+            // `hi_ilist` 只能存整数、`hi_slist` 只能存指针，这两种类型硬塞进去会
+            // 静默改变语义（Number 截断、Boolean 印成 1/0）。
+            ListKind::Values(_) => {
+                let value_ty = self.value_ctype(&items[0])?;
+                let count = items.len();
+                let pool = self.fresh_temp();
+                let mut body = format!("hi_val *{pool} = hi_vals({count});");
+                for (index, item) in items.iter().enumerate() {
+                    let rendered = self.emit_value(item)?;
+                    let boxed = self.box_value(&value_ty, &rendered)?;
+                    body.push_str(&format!(" {pool}[{index}] = {boxed};"));
+                }
+                return Ok(format!("({{ {body} (hi_vlist){{ {count}, {pool} }}; }})"));
             }
-            let name = format!("hi_sarr_{}", self.arrays.len());
-            self.arrays.push((name.clone(), elements.clone()));
-            return Ok(format!("hi_slist_from({}, {name})", elements.len()));
-        }
-        // 记录 / 类元素的列表 → **`hi_rlist`**（元素是堆上记录副本的指针）。
-        // C 侧记录是按值传的结构体，而 `hi_rlist.items` 是 `void **`，所以每个元素
-        // 都要先装箱（运行时 `hi_record_box`）——与 Map 值槽装记录是同一处运行时。
-        //
-        // 判据落到**布局表**（记录 / 类），不按「具名类型」一概而论：
-        // `[Attack, Defend]`（union 变体）仍是 `hi_ilist`。
-        let all_records = !items.is_empty()
-            && items.iter().all(|item| {
-                self.value_ctype_opt(item)
-                    .map(|ty| {
-                        self.record_layouts.iter().any(|(name, _)| *name == ty)
-                            || self.class_layouts.iter().any(|(name, _)| *name == ty)
-                    })
-                    .unwrap_or(false)
-            });
-        if all_records {
-            let mut boxed = Vec::new();
-            for item in items {
-                let ctype = self.value_ctype(item)?;
-                let rendered = self.emit_value(item)?;
-                let holder = self.fresh_temp();
-                boxed.push(format!(
-                    "({{ {ctype} {holder} = {rendered}; hi_record_box(sizeof({ctype}), &{holder}); }})"
+            // 文本列表（`List<Text>`）是 **hi_slist**，不是 hi_ilist：元素是指针数组，
+            // 值由 `hi_slist_from(n, arr)` 拼出来（旧路径同一形状与同一套数组命名）。
+            ListKind::Texts => {
+                let mut elements = Vec::new();
+                for item in items {
+                    elements.push(self.emit_value(item)?);
+                }
+                let name = format!("hi_sarr_{}", self.arrays.len());
+                self.arrays.push((name.clone(), elements.clone()));
+                return Ok(format!("hi_slist_from({}, {name})", elements.len()));
+            }
+            // 记录 / 类元素的列表 → **`hi_rlist`**（元素是堆上记录副本的指针）。
+            // C 侧记录是按值传的结构体，而 `hi_rlist.items` 是 `void **`，所以每个元素
+            // 都要先装箱（运行时 `hi_record_box`）——与 Map 值槽装记录是同一处运行时。
+            //
+            // 判据落到**布局表**（记录 / 类），不按「具名类型」一概而论：
+            // `[Attack, Defend]`（union 变体）仍是 `hi_ilist`。
+            ListKind::Records => {
+                let mut boxed = Vec::new();
+                for item in items {
+                    let ctype = self.value_ctype(item)?;
+                    let rendered = self.emit_value(item)?;
+                    let holder = self.fresh_temp();
+                    boxed.push(format!(
+                        "({{ {ctype} {holder} = {rendered}; hi_record_box(sizeof({ctype}), &{holder}); }})"
+                    ));
+                }
+                return Ok(format!(
+                    "hi_rlist_from({}, (void *[]){{ {} }})",
+                    items.len(),
+                    boxed.join(", ")
                 ));
             }
-            return Ok(format!(
-                "hi_rlist_from({}, (void *[]){{ {} }})",
-                items.len(),
-                boxed.join(", ")
-            ));
+            // 整数元素 / 空列表：落到下面的静态整数数组。
+            ListKind::Ints => {}
         }
         let mut elements = Vec::new();
         for item in items {

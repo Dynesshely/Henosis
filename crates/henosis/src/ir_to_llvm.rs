@@ -7588,11 +7588,22 @@ impl<'a> Generator<'a> {
     ) -> Result<String, String> {
         match pattern {
             crate::ir::Pattern::Constant(name) => {
+                // 整数字面量模式（`switch n { 1 => … }`）：模式文本就是数字，直接当
+                // 立即数比较。**不能走 `variant_index`**——那是「union 变体名 → 枚举
+                // 编号」的表，"1" / "2" 会被当成两个**变体名**登记成 0 / 1，
+                // `let j = 2; switch j { 1 => "one" 2 => "two" _ => "many" }` 于是
+                // 只比 `j == 0` / `j == 1`，永远落到 `_`（解释器与 C 都是 "two"）。
+                // 字面量模式与变体模式在 MIR 里同形（都是 `Constant`），只能按文本判。
+                if let Ok(number) = name.trim().parse::<i64>() {
+                    return Ok(number.to_string());
+                }
                 let value = self.variant_index(name);
                 if value_ty == "i64" {
                     Ok(value.to_string())
                 } else {
-                    Err(format!("ir_to_llvm 的 switch 常量模式不支持类型 {value_ty}"))
+                    Err(format!(
+                        "ir_to_llvm 的 switch 常量模式不支持类型 {value_ty}（模式 `{name}` 既不是整数也不是已登记的 union 变体）"
+                    ))
                 }
             }
             other => Err(format!("ir_to_llvm 尚未支持该 switch 模式：{other:?}")),
