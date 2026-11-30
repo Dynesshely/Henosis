@@ -166,6 +166,7 @@ pub fn parse(src: &str) -> ParseResult {
         defer_when: false,
         allow_then: false,
         no_newline_chain: false,
+        type_gt_split: None,
     };
     let root = parser.parse_module();
     let mut diags = std::mem::take(&mut parser.diags);
@@ -235,6 +236,17 @@ struct Parser<'a> {
     /// 否则 `primes[count] = i then count += 1` 会变成 `primes[count] = (i then count += 1)`。
     /// 括号内、下标内、调用实参、声明右侧为 true（见 0028「二·补」）。
     allow_then: bool,
+    /// 类型语法里「已经借走第一个 `>` 的 `>>` 记号」的 token 下标。
+    ///
+    /// 词法器把 `>>` 当成**一个**记号（它也是右移运算符），而嵌套泛型
+    /// `List<List<Integer>>` 需要两个闭合 `>`。`parse_type_primary` 在类型上下文里
+    /// 遇到 `>>` 时只认第一个 `>`：剩下的那一个记在这里，等外层泛型收尾时再吃掉，
+    /// 此时 `pos` 才前进。
+    ///
+    /// 只在类型上下文里读写。表达式层（`a >> 2`）不认识这个状态，`>>` 照旧是右移；
+    /// 也不改 token 本身——`ParseResult.tokens` 还要给 formatter / LSP 用，
+    /// 改 `>>` 的区间会让源码位置对不上。
+    type_gt_split: Option<usize>,
     /// switch 分支的**模式**与单表达式体：后缀链不得跨换行续接。
     ///
     /// 没有这道闸门，`.get => "get"` 下一行的 `.post => …` 会被当成上一行末尾的
@@ -262,6 +274,36 @@ impl<'a> Parser<'a> {
     fn skip_newlines(&mut self) { while self.kind() == TokenKind::Newline { self.pos += 1; } }
     fn at_punct(&self, p: &str) -> bool { self.kind() == TokenKind::Punct && self.text() == p }
     fn at_word(&self, w: &str) -> bool { self.kind() == TokenKind::Ident && self.text() == w }
+
+    /// 类型语法里吃掉一个闭合尖括号；返回 false 表示当前位置不是闭合。
+    ///
+    /// `>` 直接吃掉。`>>` 是词法器的**一个**记号（右移运算符），但嵌套泛型
+    /// `List<List<Integer>>` 需要两个闭合 `>`：这里在**类型上下文**里把它拆开——
+    /// 本层只吞第一个 `>`，剩下的那个记进 `type_gt_split`，等外层泛型收尾时吞掉。
+    /// 这样 `Map<Text, Map<Text, Integer>>`（`>>` 在 `,` 之后）与
+    /// `List<Result<Integer, Text>>`（`>>` 在类型名之后）走的是同一条收尾逻辑。
+    ///
+    /// 拆开只发生在 `parse_type_primary` 里：表达式 `a >> 2` 走 Pratt 解析，
+    /// 根本不进类型语法，那里的 `>>` 仍是一个右移记号。
+    fn eat_type_gt(&mut self) -> bool {
+        if self.at_punct(">") {
+            self.pos += 1;
+            return true;
+        }
+        if !self.at_punct(">>") {
+            // `>=` / `->` 之类不是闭合尖括号，类型语法里也不猜
+            return false;
+        }
+        if self.type_gt_split == Some(self.pos) {
+            // 外层收走剩下的那一个 `>`：这个 `>>` 用完了，pos 前进
+            self.pos += 1;
+            self.type_gt_split = None;
+        } else {
+            // 本层借走第一个 `>`，剩下的留给外层泛型
+            self.type_gt_split = Some(self.pos);
+        }
+        true
+    }
 
     fn diag(&mut self, message: impl Into<String>) {
         let t = &self.tokens[self.pos.min(self.tokens.len() - 1)];
@@ -1390,8 +1432,8 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             loop {
                 self.skip_newlines();
-                if self.at_punct(">") {
-                    self.pos += 1;
+                // 收尾：`>`，或者是 `>>` 里借出来的那一个（见 eat_type_gt）
+                if self.eat_type_gt() {
                     break;
                 }
                 match self.parse_type() {
@@ -1403,9 +1445,8 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     continue;
                 }
-                if self.at_punct(">") {
-                    self.pos += 1;
-                }
+                // 不是 `,`：只有闭合尖括号才继续，否则保持原来的「就地收尾」
+                self.eat_type_gt();
                 break;
             }
         }
@@ -2826,6 +2867,108 @@ mod tests {
         assert_eq!(t.text.as_deref(), Some("List"));
         assert_eq!(t.children[0].text.as_deref(), Some("Map"));
         assert_eq!(t.children[0].children.len(), 2);
+    }
+
+    /// 嵌套泛型的收尾：`>>` 是词法器的**一个**记号，类型语法里必须拆成两个 `>`。
+    ///
+    /// 回归背景：`let xs: List<List<Integer>> = 5` 曾经被 check 放行——标注在解析阶段
+    /// 就断了（内层收不走 `>>`），整段退化成 Unknown，check 一律放行。
+    #[test]
+    fn nested_generic_annotation_closes_through_a_shift_token() {
+        let r = parse("let xs: List<List<Integer>> = 5\n");
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        assert_eq!(r.stats.type_fallback, 0, "嵌套泛型标注没解析出来");
+        let decl = &r.root.children[0];
+        // 标注与初值都在树里：`>>` 没有把初值卡在标注后面
+        assert_eq!(decl.children.len(), 2, "{:?}", decl);
+        let ty = &decl.children[0];
+        assert_eq!(ty.kind, NodeKind::Type);
+        assert_eq!(ty.text.as_deref(), Some("List"));
+        let inner = &ty.children[0];
+        assert_eq!(inner.kind, NodeKind::Type);
+        assert_eq!(inner.text.as_deref(), Some("List"));
+        assert_eq!(inner.children[0].text.as_deref(), Some("Integer"));
+        assert_eq!(decl.children[1].kind, NodeKind::Literal);
+    }
+
+    /// `>>` 落在两种位置都要收得住：`Map<Text, List<Integer>>`（在 `,` 之后）、
+    /// `List<Result<Integer, Text>>`（在类型名之后），以及更深的三层嵌套。
+    #[test]
+    fn nested_generic_shapes_all_close() {
+        for src in [
+            "let x: Map<Text, List<Integer>> = m\n",
+            "let x: Map<Text, Map<Text, Integer>> = m\n",
+            "let x: List<Result<Integer, Text>> = xs\n",
+            "let x: List<List<List<Integer>>> = xs\n",
+            // 没有空格的 `>>=`：词法器切 `>>` + `=`，同样要收得住
+            "let x: List<List<Integer>>= 5\n",
+        ] {
+            let r = parse(src);
+            assert!(r.diags.is_empty(), "{src:?} diags: {:?}", r.diags);
+            assert_eq!(r.stats.type_fallback, 0, "{src:?} 标注退化成不透明区间了");
+            assert_eq!(
+                r.root.children[0].children.len(),
+                2,
+                "{src:?} 初值没解析出来（标注吃掉了 `>>` 之后的东西）"
+            );
+        }
+    }
+
+    /// 可空标记挂在**外层**：`List<List<Integer>>?` 的 `?` 属于外层的 List，
+    /// 不能因为 `>>` 还剩半个没被外层收走就贴到内层类型上。
+    #[test]
+    fn nested_generic_nullable_binds_to_the_outer_type() {
+        let t = first_decl_type("let x: List<List<Integer>>? = null\n");
+        assert_eq!(t.kind, NodeKind::TypeNullable);
+        let outer = &t.children[0];
+        assert_eq!(outer.text.as_deref(), Some("List"));
+        let inner = &outer.children[0];
+        assert_eq!(inner.text.as_deref(), Some("List"));
+        assert_eq!(inner.children[0].text.as_deref(), Some("Integer"));
+    }
+
+    /// 拆 `>>` 只发生在**类型上下文**：表达式里的 `>>` 仍然是右移运算符。
+    ///
+    /// 这条是那个修复的红线：词法层把 `>>` 当成一个记号，若在词法层无条件拆开，
+    /// 右移就会变成两个 `>`。
+    #[test]
+    fn shift_right_expression_stays_an_operator() {
+        assert_eq!(render(&expr_of("a >> 2")), "(>> a 2)");
+        // 左结合，且优先级在 `+` 之下（与 describe_json 的 11 < 12 一致）
+        assert_eq!(render(&expr_of("a >> 2 >> 3")), "(>> (>> a 2) 3)");
+        assert_eq!(render(&expr_of("a + b >> 2")), "(>> (+ a b) 2)");
+        // 语句级（不是表达式位置）也还是右移
+        let r = parse("var a = 8 >> 2\nprint(a)\n");
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        // 没有类型标注的声明：children[0] 就是初值
+        let init = &r.root.children[0].children[0];
+        assert_eq!(init.kind, NodeKind::Binary);
+        assert_eq!(init.text.as_deref(), Some(">>"));
+    }
+
+    /// 端到端：标注被解析出来之后，check 才拿得到 `List<List<Integer>>`，
+    /// 才能对 `= 5` 报类型不符（修复前它退化成 Unknown，一律放行）。
+    #[test]
+    fn nested_generic_annotation_reaches_the_checker() {
+        let messages = |src: &str| -> Vec<String> {
+            let parsed = parse(src);
+            let table = crate::symbols::collect(&parsed.root);
+            crate::check::check(&parsed.root, &table)
+                .into_iter()
+                .map(|error| error.message)
+                .collect()
+        };
+        let found = messages("let xs: List<List<Integer>> = 5\n");
+        assert!(
+            found.iter().any(|m| m.contains("标注为")),
+            "嵌套泛型标注必须抵达 check 并报类型不符：{found:?}"
+        );
+        // 单层泛型不回归
+        let found = messages("let xs: List<Integer> = 5\n");
+        assert!(
+            found.iter().any(|m| m.contains("标注为")),
+            "List<Integer> 的判据不该受影响：{found:?}"
+        );
     }
 
     #[test]
