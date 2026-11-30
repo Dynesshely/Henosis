@@ -765,20 +765,24 @@ impl Generator {
             }
         }
         // 记录与类的布局：class 用 `hi_cls_<Name>` 作 C 类型名（旧路径同口径）。
+        //
+        // **字段类型必须走 `param_ctype`，而且必须先登记名字再填字段**（两遍）：
+        // 字段类型可能是另一个记录 / 类（`record Outer { i: Inner }`），而
+        // `param_ctype` 判「这个具名类型是记录还是 union 别名」靠的正是这两张布局表。
+        // 一遍写完的写法只能退回 `ctype`，它对 `Ty::Named` 一律落 `hi_int`——
+        // 于是 `record Outer { i: Inner }` 的字段声明成 `hi_int i`，构造时
+        // `(Outer){ .i = (Inner){…} }` 在 C 侧直接编译不过，而 LLVM 腿正常
+        // （它按 `%Inner` 落）。先登记名字（字段留空）再回填，两张表自己就成了
+        // 名字来源。
         for layout in &mir.types {
-            let is_class = layout.is_class;
-            let fields: Vec<(String, String)> = layout
-                .fields
-                .iter()
-                .map(|field| (field.name.clone(), Self::ctype(field.ty.clone())))
-                .collect();
-            // 接口不生成 C 类型：它只是方法集合，旧路径没有为它发 typedef / 打印器。
             if layout.is_interface {
-                // 跳过 typedef / 打印器，只保留方法表（默认方法要分发给实现类）。
-            } else if layout.is_class {
-                self.class_layouts.push((format!("hi_cls_{}", layout.name), fields));
+                // 接口不生成 C 类型：它只是方法集合，旧路径没有为它发 typedef / 打印器。
+                continue;
+            }
+            if layout.is_class {
+                self.class_layouts.push((format!("hi_cls_{}", layout.name), Vec::new()));
             } else {
-                self.record_layouts.push((layout.name.clone(), fields));
+                self.record_layouts.push((layout.name.clone(), Vec::new()));
                 // 声明类型另存一份：带目标记录的 Json.parse 要按它选提取器 / 判可空。
                 self.record_declared.insert(
                     layout.name.clone(),
@@ -789,6 +793,33 @@ impl Generator {
                         .collect(),
                 );
             }
+        }
+        // 第二遍：回填字段的 C 类型（现在 `param_ctype` 认得所有记录 / 类名了）。
+        for layout in &mir.types {
+            if layout.is_interface {
+                continue;
+            }
+            let fields: Vec<(String, String)> = layout
+                .fields
+                .iter()
+                .map(|field| (field.name.clone(), self.param_ctype(field.ty.clone())))
+                .collect();
+            let target = if layout.is_class {
+                &mut self.class_layouts
+            } else {
+                &mut self.record_layouts
+            };
+            let key = if layout.is_class {
+                format!("hi_cls_{}", layout.name)
+            } else {
+                layout.name.clone()
+            };
+            if let Some(entry) = target.iter_mut().find(|(name, _)| *name == key) {
+                entry.1 = fields;
+            }
+        }
+        for layout in &mir.types {
+            let is_class = layout.is_class;
 
             // 方法表：类方法落成 `hi_cls_<Name>_<method>(hi_cls_<Name> self, ...)`。
             //
@@ -6637,13 +6668,55 @@ impl Generator {
         }
     }
 
+    /// 一个 `Place`（读位置）的 C 类型；说不清就 `None`。
+    ///
+    /// **两级查**（顺序不能反）：
+    ///
+    /// 1. `slot_types`——本生成器**发射时登记**的 C 类型。它是精确表示（`hi_vlist` /
+    ///    `hi_entries` / 记录名 / 类名），而且带着「当前值语义」这一层信息，优先。
+    /// 2. `slot_mir_types`——MIR 静态类型的快照（`Mir::all_slot_types`，含形参与
+    ///    模块级变量），只在第 1 级缺席时用，且**必须经 `slot_mir_ctype` 转换**。
+    ///
+    /// 为什么需要第 2 级：C 侧的判决（`value_is_text` / `option_print_ctype` /
+    /// `value_ctype`）发生在 `emit_value` **之前**，而临时槽的类型要到发射时才
+    /// 登记。今天 `print(f().x + 1)` 就是撞在这条缝上——读路径把 `f()` 落进
+    /// `Sequence.prelude` 的临时槽，判决问「`f().x` 是不是文本」时 prelude 还没发，
+    /// 第 1 级查不到，第 2 级（MIR 里明明是 `R`）以前根本没有，于是报
+    /// 「无法判断该值的 C 类型」，而 LLVM 腿按自己的发射期登记表正常通过。
+    ///
+    /// 回落到 MIR 表**不会**重演 `strictness` 那次「形参查不到」的洞：`slot_mir_types`
+    /// 是 `Mir::all_slot_types()` 的快照，形参与模块级变量都在里面（`Mir::slot_types`
+    /// 才不含它们）。也不会把「不知道」伪装成整数：`all_slot_types` 的 `add` 跳过
+    /// `Ty::Unknown`，快照里没有 Unknown 条目。
+    ///
+    /// `Field` / `Index` / `Deref` 都递归回这里，所以槽这一级补上，
+    /// `f().x` 与 `mk().i.y` 两条链自动通，不必各自再补一遍。
     fn place_ctype(&self, place: &Place) -> Option<String> {
         match place {
-            Place::Slot(slot) => self.slot_types.get(&slot.0).cloned(),
+            Place::Slot(slot) => self
+                .slot_types
+                .get(&slot.0)
+                .cloned()
+                .or_else(|| self.slot_mir_types.get(&slot.0).map(|ty| self.slot_mir_ctype(ty))),
             Place::Field(..) => self.field_ctype(place),
             Place::Index(base, _) => self.index_element_ctype(base),
             Place::Deref(value) => self.value_ctype_opt(value),
         }
+    }
+
+    /// MIR 静态类型 → 槽的 C 类型（`place_ctype` 的回落一级）。
+    ///
+    /// **不能直接用 `param_ctype`**：它对 `Ty::Named` 一律落 `hi_int`（那是 union
+    /// 别名的正确形态），而 `?` 的临时槽在 MIR 里正是 `Ty::Named("Result")`
+    /// （`lower_try` 写的）。判据与 `sequence_decl_ctype` 的头一条同口径，
+    /// 两处必须一致——否则 `?` 的槽在「还没发射」的窗口里会被当成整数。
+    fn slot_mir_ctype(&self, ty: &crate::ir::Ty) -> String {
+        if matches!(ty, crate::ir::Ty::Result(..))
+            || matches!(ty, crate::ir::Ty::Named(name) if name == "Result")
+        {
+            return "hi_result".to_string();
+        }
+        self.param_ctype(ty.clone())
     }
 
     /// 列表下标读出来的元素 C 类型。
@@ -7592,6 +7665,24 @@ impl Generator {
             out.push('\n');
         }
         // 记录打印器（旧路径在 typedef 之后、main 之前生成）。
+        //
+        // **字段可以是另一个记录**（`record Outer { i: Inner }`）：那时要递归调用
+        // 那一个记录的打印器。定义按 `mir.types` 的顺序发，而字段引用不看顺序
+        // （`Outer` 可以写在 `Inner` 前面），所以有记录字段时先补一轮前置声明。
+        // 没有记录字段的模块**一行都不多发**：产物与改动前逐字节相同。
+        let record_names: std::collections::HashSet<&str> =
+            self.record_layouts.iter().map(|(name, _)| name.as_str()).collect();
+        let nested = self.record_layouts.iter().any(|(_, fields)| {
+            fields
+                .iter()
+                .any(|(_, ctype)| record_names.contains(ctype.as_str()))
+        });
+        if nested {
+            for (name, _) in &self.record_layouts {
+                out.push_str(&format!("static void hi_print_{name}({name} v);\n"));
+            }
+            out.push('\n');
+        }
         for (name, fields) in &self.record_layouts {
             out.push_str(&format!("\nstatic void hi_print_{name}({name} v) {{\n"));
             out.push_str(&format!("    hi_print_str(\"{name} {{\");\n"));
@@ -7599,6 +7690,12 @@ impl Generator {
                 // 旧路径：第一个字段前是一个空格，之后是 ", "。
                 let separator = if index == 0 { " " } else { ", " };
                 out.push_str(&format!("    hi_print_str(\"{separator}{field}: \");\n"));
+                // 记录字段走那个记录自己的打印器（递归），其余按标量类型分派。
+                if record_names.contains(ctype.as_str()) {
+                    let printer = format!("hi_print_{ctype}");
+                    out.push_str(&format!("    {printer}(v.{field});\n"));
+                    continue;
+                }
                 let printer = match ctype.as_str() {
                     "hi_int" => "hi_print_int",
                     // Boolean 字段的 C 类型是 int（旧路径同样走 hi_print_bool）
