@@ -716,13 +716,20 @@ fn build_types(root: &Node) -> HashMap<String, TypeInfo> {
     }
     walk(root, &mut types);
 
-    // 接口默认方法与 extend 追加的方法也算"存在的成员"
+    // 接口默认方法、extend 追加的方法与**父类的方法**都算「存在的成员」。
+    //
+    // 少一条就是一条独立的成员决议在漂移：这里的 `implements` 合了、`extends` 没合，
+    // 于是 `class B extends A` 的实例调 `b.name()` 在 check 阶段就被判「类型 B 没有成员 name」，
+    // 而解释了同一件事的 `eval::find_method` 早已沿链找到了——check 先拒绝，run 根本轮不到。
     let mut implements: HashMap<String, Vec<String>> = HashMap::new();
     let mut extensions: HashMap<String, Vec<String>> = HashMap::new();
+    // 子类 → 直接父类（单继承，与 `eval::extends_chain` 同口径只取第一个）。
+    let mut extends: HashMap<String, String> = HashMap::new();
     fn collect_relations(
         node: &Node,
         implements: &mut HashMap<String, Vec<String>>,
         extensions: &mut HashMap<String, Vec<String>>,
+        extends: &mut HashMap<String, String>,
     ) {
         if node.kind == NodeKind::Class {
             if let Some(name) = &node.text {
@@ -735,6 +742,15 @@ fn build_types(root: &Node) -> HashMap<String, TypeInfo> {
                     .collect();
                 if !list.is_empty() {
                     implements.insert(name.clone(), list);
+                }
+                if let Some(base) = node
+                    .children
+                    .iter()
+                    .find(|c| c.kind == NodeKind::Extends)
+                    .and_then(|c| c.children.first())
+                    .and_then(|t| t.text.clone())
+                {
+                    extends.insert(name.clone(), base);
                 }
             }
         }
@@ -755,10 +771,41 @@ fn build_types(root: &Node) -> HashMap<String, TypeInfo> {
             }
         }
         for child in &node.children {
-            collect_relations(child, implements, extensions);
+            collect_relations(child, implements, extensions, extends);
         }
     }
-    collect_relations(root, &mut implements, &mut extensions);
+    collect_relations(root, &mut implements, &mut extensions, &mut extends);
+
+    // 父类的方法按链合并进来。从**最上层往下**走，这样子类自己声明的方法在后面
+    // 覆盖同名父方法时仍然保留一份（成员检查只看「有没有」，重复无害；顺序也不影响）。
+    // 环保护与 `eval::extends_chain` 同一套：写错成互相 extends 时停下来，不死循环。
+    let chain_of = |start: &str| -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut current = extends.get(start).cloned();
+        while let Some(base) = current {
+            if !seen.insert(base.clone()) {
+                break;
+            }
+            current = extends.get(&base).cloned();
+            chain.push(base);
+        }
+        chain.reverse();
+        chain
+    };
+    let inherited_from_parents: Vec<(String, Vec<String>)> = extends
+        .keys()
+        .map(|child| {
+            let mut methods = Vec::new();
+            for base in chain_of(child) {
+                if let Some(info) = types.get(&base) {
+                    methods.extend(info.methods.iter().cloned());
+                    methods.extend(info.fields.iter().cloned());
+                }
+            }
+            (child.clone(), methods)
+        })
+        .collect();
 
     let inherited: Vec<(String, Vec<String>)> = implements
         .iter()
@@ -774,6 +821,34 @@ fn build_types(root: &Node) -> HashMap<String, TypeInfo> {
         .collect();
     for (class, methods) in inherited {
         if let Some(info) = types.get_mut(&class) {
+            info.methods.extend(methods);
+        }
+    }
+    // 父类的成员（方法 + 字段）先合进来，再合 extend 追加的方法。
+    // 父类自己的 `extend` 块对子类同样成立，所以下面 `extensions` 那一轮要再沿链展开一次
+    // （见后面的 `extensions_via_parents`）。
+    for (child, members) in inherited_from_parents {
+        if let Some(info) = types.get_mut(&child) {
+            info.methods.extend(members);
+        }
+    }
+    // 父类身上的 `extend` 对子类实例一样成立：把每个类型的 extend 方法沿 extends 链
+    // 分发下去。少了这一步，`extend A { fn hi() }` + `class B extends A` 会在 check 阶段
+    // 被判「类型 B 没有成员 hi」，而解释器的 find_method 明明沿链找到了它。
+    let via_parents: Vec<(String, Vec<String>)> = extends
+        .keys()
+        .map(|child| {
+            let mut methods = Vec::new();
+            for base in chain_of(child) {
+                if let Some(list) = extensions.get(&base) {
+                    methods.extend(list.iter().cloned());
+                }
+            }
+            (child.clone(), methods)
+        })
+        .collect();
+    for (child, methods) in via_parents {
+        if let Some(info) = types.get_mut(&child) {
             info.methods.extend(methods);
         }
     }
@@ -4205,6 +4280,39 @@ mod typing_tests {
     fn let_annotation_must_match() {
         let found = messages("let n: Integer = \"abc\"\n");
         assert!(found.iter().any(|m| m.contains("标注为 Integer")), "{found:?}");
+    }
+
+    /// 继承来的方法在**静态检查**阶段也必须认得。
+    ///
+    /// 这是今天最典型的「第二处实现」陷阱：`eval::find_method` 沿 `extends` 链找了，
+    /// 但 `check::build_types` 另有一份成员表 —— 它把 `implements` 的接口方法与
+    /// `extend` 的方法都合进了 TypeInfo，**唯独漏了 `extends`**。于是
+    /// `class B extends A` 的 `b.name()` 在 check 就被判「类型 B 没有成员 name」，
+    /// run 根本轮不到。内联的 `B().name()` 反而没事（那条不走这个表）。
+    #[test]
+    fn inherited_members_are_visible_to_the_static_check() {
+        let src = "class A {\n    fn name() -> Text => \"A\"\n}\nclass B extends A {\n    fn mid() -> Text => \"B\"\n}\nlet b = B()\nprint(b.name())\nprint(b.mid())\n";
+        let found = messages(src);
+        assert!(found.is_empty(), "继承来的方法不该被静态检查拒绝：{found:?}");
+    }
+
+    /// 三层链 + 父类身上的 `extend` 块：静态检查同样要沿链认。
+    #[test]
+    fn inherited_members_include_grandparents_and_parent_extensions() {
+        let src = "class A {\n    fn name() -> Text => \"A\"\n}\nextend A {\n    fn hi() -> Text => \"hi\"\n}\nclass B extends A {\n    fn mid() -> Text => \"B\"\n}\nclass C extends B {\n    fn low() -> Text => \"C\"\n}\nlet c = C()\nprint(c.name())\nprint(c.hi())\nprint(c.mid())\nprint(c.low())\n";
+        let found = messages(src);
+        assert!(found.is_empty(), "祖父层与父类 extend 的方法都该认得：{found:?}");
+    }
+
+    /// 负向：链上没有的成员仍然必须报「没有成员」，不能因为加了链查找就一律放过。
+    #[test]
+    fn unknown_member_after_inheritance_still_errors() {
+        let src = "class A {\n    fn name() -> Text => \"A\"\n}\nclass B extends A {\n    fn mid() -> Text => \"B\"\n}\nlet b = B()\nprint(b.nope())\n";
+        let found = messages(src);
+        assert!(
+            found.iter().any(|m| m.contains("没有成员 nope")),
+            "链上不存在的方法必须报错：{found:?}"
+        );
     }
 
     /// 接口引用 = 实现类实例：**合法**，这正是接口的用途（原先只比字符串，误报）。
