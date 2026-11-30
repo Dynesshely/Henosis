@@ -3270,11 +3270,24 @@ impl<'a> Interp<'a> {
                 .get(&base)
                 .cloned()
                 .unwrap_or_default();
-            for (field, ty) in declared {
+            for (field, _ty) in declared {
                 if fields.iter().any(|(known, _)| *known == field) {
                     continue;
                 }
-                fields.push((field, Self::coerce_declared(Value::Null, &ty)));
+                // **不要静默补 null**：以前这里补 null，`class Dog(let name: Text)
+                // extends Animal(name: name, age: 3)` 里父类的 `age` 会变成 null，
+                // 子类方法读它得到 null——而两个原生后端在同一份源码上明确拒绝
+                // （「未定义的变量 age」）。宁可三路都报错，也不要 run 给错值。
+                //
+                // 根因在 parser：`extends Base(...)` 的实参被整个丢掉，只剩类型名，
+                // 所以「父类字段与子类实参不同名」的对齐无从做起。同名对齐
+                // （`extends Animal(name: name)`）能过，其余明确报错。
+                return Err(self.err(
+                    0,
+                    format!(
+                        "父类 {base} 的构造字段 {field} 没有对应实参：extends 的构造实参目前只按**同名**字段对齐（`extends {base}({field}: …)` 里的实参还没被解析器保留下来）",
+                    ),
+                ));
             }
         }
         Ok(fields)
@@ -6490,8 +6503,27 @@ Log.info("paid", { "amount": "42" })
         assert_eq!(out(src), "A:x\nB\nC\n");
     }
 
-    /// 负向：父类方法里引用了**父类有、子类没构造**的字段时，实例化补上 null，
-    /// 但真正不存在的方法仍然必须报「未实现的方法」，不能因为加了链查找就一律放过。
+    /// 负向：父类的构造字段没有同名实参时**明确报错**，不静默补 null。
+    ///
+    /// 以前这里补 `null`：`class Dog(let name) extends Animal(name: name, age: 3)`
+    /// 里父类的 `age` 落成 null，子类方法读到 null——而两个原生后端在同一份源码上
+    /// 明确拒绝（「未定义的变量 age」）。三路必须同一结论：都拒绝。
+    ///
+    /// 根因在 parser：`extends Base(...)` 的实参被整个丢掉，只剩类型名，
+    /// 所以只有**同名对齐**能做，其余要等 parser 把实参留下来。
+    #[test]
+    fn parent_constructor_field_without_argument_is_an_error() {
+        let src = "class Animal(let name: Text, let age: Integer) {\n    fn ageOf() -> Integer => age\n}\nclass Dog(let name: Text) extends Animal(name: name, age: 3) {\n    fn own() -> Text => \"own:\" + name\n}\nprint(Dog(name: \"Rex\").own())\n";
+        let error = crate::eval::run(src).expect_err("父类字段缺实参必须报错");
+        assert!(
+            error.message.contains("没有对应实参"),
+            "应当指出父类字段缺实参，实得：{}",
+            error.message
+        );
+    }
+
+    /// 负向：继承链上不存在的方法仍然必须报「未实现的方法」，
+    /// 不能因为加了链查找就一律放过。
     #[test]
     fn unknown_method_after_inheritance_still_errors() {
         let src = "class Animal(let name: Text) {\n    fn speak() -> Text => \"...\"\n}\nclass Dog(let name: Text) extends Animal(name: name) {\n    fn bark() -> Text => \"Woof\"\n}\nprint(Dog(name: \"Rex\").fly())\n";
