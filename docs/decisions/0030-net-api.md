@@ -55,7 +55,7 @@
 | L2 | 错误载荷上的 `message()` | `Err(NetError(kind: …, message: …))` 的 `e.message()` 报 `未实现的方法 .message`（u01/u02） | 需像 `is_response` / `JsonError` 一样加内建分派（eval.rs:3591、3988） |
 | L3 | record 内联方法 | `record Res { fn isOk() … }` 不生效（t08/dd02）；`extend Res { fn isOk() { status >= 200 } }` 的隐式字段写法可用（dd01） | `Response` 的取值方法走**内建分派**，不依赖 record 方法 |
 | L4 | 带载荷的 union | `type Body = TextBody(String) \| …` 构造 `TextBody("hi")` → `未定义的函数 TextBody`（ee01） | 请求体不能设计成 `Text \| List<Byte>` 联合，只能分阶段 |
-| L5 | 嵌套泛型的收尾尖括号 | `Map<String, List<String>>` 报 `这里还不支持的语法 … >>`（x02/x03） | 多值头不能用 `Map<String, List<String>>`，改用 `List<HeaderEntry>` |
+| L5 | ~~嵌套泛型的收尾尖括号~~ **已解决（2026-11-30）** | 原现象：`Map<String, List<String>>` 报 `这里还不支持的语法 … >>`（x02/x03）。根因是**词法器把 `>>` 切成一个 token**，而 `parse_type_primary` 只认单字符 `>` 收尾——所以嵌套泛型的第二个 `>` 拿不到，标注在解析阶段就断，check 拿到 `Unknown` 一律放行。现已在**类型语法上下文里**拆 `>>`（`Parser::type_gt_split` 借走标记），表达式里的 `a >> 2` 不受影响，见 `a09e33d` | 多值头仍按 `List<HeaderEntry>` 设计（保序、保重复），但**不再是因为语法不支持** |
 | L6 | `@std/net` 模块文件 | import 报找不到 `std/net.henosis`（v02） | P1 继续走内建分派，import 行是「将来形态」 |
 | L7 | 后端记录载荷 | 返回位置 `Result<记录>` 未覆盖；记录的可空 / 嵌套 / 容器字段未覆盖（`2a4dd24` 已知边界） | 决定 §3 的分级：P2 才能把纯计算部分带到原生后端 |
 
@@ -214,7 +214,7 @@ record Header {
 | 方案 | 问题 |
 |---|---|
 | `Map<String, String>` | 重复头无处安放（实测：两条 `Set-Cookie` 变同名键，`get` 只取第一条，第二条值不可达） |
-| `Map<String, List<String>>` | 当前语法解析失败（`>>`，L5） |
+| `Map<String, List<String>>` | ~~当前语法解析失败（`>>`，L5）~~ **已可解析（2026-11-30，见 L5）**；仍不选它是因为「同键多值」在 Map 上没有顺序与重复语义 |
 | `List<HeaderEntry>` | 保序、保重复、可遍历；名字统一小写后判等即可大小写不敏感 |
 
 #### D4.2 语义
