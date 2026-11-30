@@ -117,6 +117,24 @@ void hi_fmt_opt_str(char *slot, int has, const char *value) {
     }
 }
 
+/* 可选浮点 / 可选布尔：与 hi_print_opt_float / hi_print_opt_bool 同一口径——
+ * 缺失写 "null"，存在才追加载荷（语言层 Number? / Boolean? 的插值）。 */
+void hi_fmt_opt_float(char *slot, int has, hi_float value) {
+    if (has) {
+        hi_fmt_float(slot, value);
+    } else {
+        hi_fmt_str(slot, "null");
+    }
+}
+
+void hi_fmt_opt_bool(char *slot, int has, int value) {
+    if (has) {
+        hi_fmt_bool(slot, value);
+    } else {
+        hi_fmt_str(slot, "null");
+    }
+}
+
 void hi_fmt_ilist(char *slot, hi_int len, hi_int *items) {
     hi_fmt_str(slot, "[");
     for (hi_int i = 0; i < len; i++) {
@@ -1239,6 +1257,12 @@ typedef struct {
     hi_int value;
 } hi_opt_int;
 
+/* 判空入口：`x == null` 判的是「有没有值」，不拿载荷与 0 比。
+ * 走函数而不是 `({ … })` 语句表达式——后者是 GNU 扩展，放进实参位置时 clang 会拒。 */
+int hi_opt_int_has(hi_opt_int value) {
+    return value.has;
+}
+
 void hi_print_opt_int(hi_opt_int value) {
     if (value.has) {
         hi_print_int(value.value);
@@ -1252,6 +1276,43 @@ void hi_print_opt_int_fields(int has, hi_int value) {
     option.has = has;
     option.value = value;
     hi_print_opt_int(option);
+}
+
+/* 语言层 Number? / Boolean? 的聚合表示：与 hi_opt_int 逐字段同构
+ * （{ 标志, 载荷 }），也与 ir_to_llvm 的 %hi_opt_float / %hi_opt_bool 同构。
+ * 缺失时打印器写 "null"——这正是解释器对缺失可空的输出，退回载荷会静默印 0。 */
+typedef struct {
+    int has;
+    hi_float value;
+} hi_opt_float;
+
+typedef struct {
+    int has;
+    int value;
+} hi_opt_bool;
+
+void hi_print_opt_float(hi_opt_float value) {
+    if (value.has) {
+        hi_print_float(value.value);
+    } else {
+        hi_print_str("null");
+    }
+}
+
+void hi_print_opt_bool(hi_opt_bool value) {
+    if (value.has) {
+        hi_print_bool(value.value);
+    } else {
+        hi_print_str("null");
+    }
+}
+
+int hi_opt_float_has(hi_opt_float value) {
+    return value.has;
+}
+
+int hi_opt_bool_has(hi_opt_bool value) {
+    return value.has;
 }
 
 static int hi_is_ascii_space(char c) {
@@ -1696,6 +1757,10 @@ typedef struct {
     int has;
     const char *value;
 } hi_opt_str;
+
+int hi_opt_str_has(hi_opt_str value) {
+    return value.has;
+}
 
 void hi_print_opt_str(hi_opt_str value) {
     if (value.has) {

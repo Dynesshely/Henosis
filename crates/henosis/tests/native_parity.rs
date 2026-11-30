@@ -2661,16 +2661,122 @@ fn construct_positional_args_keep_declaration_order() {
     }
 }
 
-/// 没有打印器的可选载荷（`Number?` / `Boolean?`）必须**明确报错**，
-/// 不能退回载荷打印——那正是本用例修掉的静默错值。
+/// 可选载荷的打印：**两侧都不许退回载荷打印**（缺失印零值就是这里的静默错值）。
+///
+/// C 侧已经给 `Number?` 补上 `hi_opt_float` 打印器（缺失印 `null`，与解释器一致，
+/// 见 `nullable_scalars_match_the_interpreter_in_c`）；LLVM 侧还没补，仍然明确报错。
+/// 一条覆盖率判据走两头：支持的那边必须与语义基准同形，不支持的那边必须拒绝。
 #[test]
-fn unsupported_option_payload_print_is_rejected_by_both_backends() {
+fn option_payload_print_never_falls_back_to_payload() {
     let src = "let m: Map<Text, Number> = { \"a\": 1.5 }\nprint(m.get(\"b\"))\n";
+    let expected = henosis::eval::run(src).expect("解释器执行失败");
+    assert_eq!(expected, "null\n", "语义基准变了：{expected:?}");
     let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
-    let c = henosis::ir_to_c::compile(&mir).expect_err("C 后端必须拒绝打印 Number? 的可选值");
-    assert!(c.contains("缺失值的打印器"), "C 侧报错没点明缺打印器：{c}");
+    let c = henosis::ir_to_c::compile(&mir).expect("C 后端应当支持打印 Number? 的可选值");
+    assert!(
+        c.contains("hi_print_opt_float"),
+        "C 侧没有走可选值打印器（会退回载荷印成 0）：\n{c}"
+    );
     let ll = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 后端必须拒绝打印 %hi_opt_float");
     assert!(ll.contains("%hi_opt_float"), "LLVM 侧报错没带上类型：{ll}");
+}
+
+/// 语言层 `T?`（Integer? / Text? / Number? / Boolean?）在 C 侧的表示：
+/// **可选聚合** `hi_opt_*`，`null` 落成 `{ 0, 0 }`。
+///
+/// 回归背景（2026-12-01）：`Ty::Nullable` 曾被 `ctype` 无条件剥成内层类型，
+/// 于是 `let a: Integer? = null` 落成 `hi_int a = 0`——`print(a)` 印 `0`、
+/// `a ?? 7` 因为「左值不是可选值」把右值**整个丢掉**也印 `0`，
+/// `Text? = null` 印空行。三条全是静默错值，退出码 0。
+const NULLABLE_SCALARS: &str = r#"let a: Integer? = null
+print(a)
+print(a ?? 7)
+let b: Text? = null
+print(b)
+print(b ?? "none")
+print(null)
+print(a == null)
+let c: Integer? = 42
+print(c)
+print(c ?? 0)
+print(c == null)
+let d: Number? = null
+print(d)
+let e: Boolean? = null
+print(e)
+let f: Text? = "hi"
+print(f)
+print(f == null)
+print("{b}|{f}")
+
+fn pass(x: Integer?) -> Integer? => x
+print(pass(null))
+print(pass(5))
+print(pass(null) ?? 9)
+
+record P {
+    x: Integer?
+}
+let p = P(x: null)
+print(p.x)
+print(P(x: 3).x ?? 8)
+"#;
+
+/// 只走 C 腿并与解释器**逐字节**比对。
+///
+/// LLVM 腿对 `Literal(Null)` 仍是明确拒绝（`ir_to_llvm 尚未支持的值`）——
+/// 这里顺手把「拒绝」也钉住：缺口不允许退化成静默错值。
+fn run_c_matches_interpreter(name: &str, src: &str) {
+    if !have_compiler() {
+        eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
+        return;
+    }
+    let expected = henosis::eval::run(src)
+        .unwrap_or_else(|e| panic!("{name}: 解释器失败 {}: {}", e.line, e.message));
+    let out_dir = common::ScratchDir::new("native-parity-c");
+    let src_path = out_dir.join(format!("{name}.henosis"));
+    fs::write(&src_path, src).unwrap();
+    let exe = out_dir.join(format!("{name}-c{}", std::env::consts::EXE_SUFFIX));
+    let build = Command::new(env!("CARGO_BIN_EXE_henosis"))
+        .arg("build")
+        .arg(&src_path)
+        .arg(format!("--out={}", exe.display()))
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{name}: C 后端构建失败\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&exe).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        expected,
+        "{name}: C 产物输出与解释器不一致"
+    );
+    // LLVM 侧：还没有可空 `Literal(Null)` 的表示 → 必须**明确拒绝**。
+    let ll_exe = out_dir.join(format!("{name}-ll{}", std::env::consts::EXE_SUFFIX));
+    let ll_build = Command::new(env!("CARGO_BIN_EXE_henosis"))
+        .arg("build")
+        .arg(&src_path)
+        .arg(format!("--emit-llvm={}", out_dir.join(format!("{name}.ll")).display()))
+        .arg(format!("--out={}", ll_exe.display()))
+        .output()
+        .unwrap();
+    assert!(
+        !ll_build.status.success(),
+        "{name}: LLVM 后端本应拒绝 `null`，却构建成功了（缺口被静默吞掉）"
+    );
+    let stderr = String::from_utf8_lossy(&ll_build.stderr);
+    assert!(
+        stderr.contains("Literal(Null)"),
+        "{name}: LLVM 的拒绝理由不是 `Literal(Null)`：{stderr}"
+    );
+}
+
+#[test]
+fn nullable_scalars_match_the_interpreter_in_c() {
+    run_c_matches_interpreter("nullable-scalars", NULLABLE_SCALARS);
 }
 
 /// 类继承（`class Dog extends Animal`）：**继承来的方法**必须三路一致。
