@@ -192,6 +192,17 @@ pub struct Interp<'a> {
     expansion_seq: u64,
     /// 当前正在执行的分区循环层数：> 0 时说明在段内（0031 D7.2 的嵌套限制）
     partition_depth: usize,
+    /// 当前正在执行的方法所属的**类型名**（栈）。
+    ///
+    /// `super.m()` 要跳过自己、从父类开始找（见 `find_method_on_parent`），
+    /// 而「自己是谁」只有调用点知道——`call_method` 把 owner 压进来，结束时弹出。
+    /// 方法里再调方法时内层有自己的 owner，栈保证外层恢复后仍然正确。
+    method_owner: Vec<String>,
+    /// 当前方法调用的接收者字段（栈，与 `method_owner` 同层）。
+    ///
+    /// `super.m()` 必须把**同一份**字段交给父类的方法：父类方法体里读的 `name`
+    /// 就是子类实例上的那个 `name`，而不是一份空表。
+    method_receiver: Vec<Vec<(String, Value)>>,
     /// 当前正在执行的方法体登记过的字段名（0006 的「方法体内字段直接可见（隐式 this）」）。
     ///
     /// `this` 不是变量——任何作用域都没绑过它——唯一成立的形态是方法体里的
@@ -922,6 +933,8 @@ impl<'a> Interp<'a> {
             expansion_seq: 0,
             partition_depth: 0,
             method_fields: Vec::new(),
+            method_owner: Vec::new(),
+            method_receiver: Vec::new(),
             expand_depth: 0,
             out: String::new(),
             steps: 0,
@@ -2691,6 +2704,19 @@ fn node_span(node: &Node) -> usize {
             Some(c) => c,
             None => return Err(self.err(node.start, "调用缺少被调者")),
         };
+        // `super.m(...)`：**必须在求值接收者之前拦截**——`super` 不是变量，
+        // 走普通成员调用会在 `eval(Name super)` 处报「未定义的变量 super」。
+        if callee.kind == NodeKind::Member {
+            if let Some(base) = callee.children.first() {
+                if base.kind == NodeKind::Name && base.text.as_deref() == Some("super") {
+                    let label = callee.text.clone().unwrap_or_default();
+                    let method_name = crate::overload::canonical_fn_name(
+                        label.trim_start_matches("?.").trim_start_matches('.'),
+                    );
+                    return self.call_super(node, &method_name, &label);
+                }
+            }
+        }
         if callee.kind == NodeKind::Member {
             // Type.member(...) —— 接收者是类型名时不求值，改为内建调用 "Type.member"
             if let Some(inner) = callee.children.first() {
@@ -2739,7 +2765,10 @@ fn node_span(node: &Node) -> usize {
                     if let Value::Record { name: type_name, fields } = &receiver {
                         if let Some(method) = self.find_method(type_name, &member) {
                             let fields = fields.clone();
-                            return self.call_method(&method, fields, args, node.start);
+                            // owner 是**接收者声明的类型**（实例上的 name），不是方法定义处：
+                            // 继承来的方法执行时 `super` 要跳过的是「调用者看到的这一层」。
+                            let owner = type_name.clone();
+                            return self.call_method(&owner, &method, fields, args, node.start);
                         }
                     }
                     return match self.call_builtin(&receiver, &member, &args, node.start)? {
@@ -2780,7 +2809,8 @@ fn node_span(node: &Node) -> usize {
             if let Value::Record { name: type_name, fields } = &receiver {
                 if let Some(method) = self.find_method(type_name, &name) {
                     let fields = fields.clone();
-                    return self.call_method(&method, fields, args, node.start);
+                    let owner = type_name.clone();
+                    return self.call_method(&owner, &method, fields, args, node.start);
                 }
             }
             return match self.call_builtin(&receiver, &name, &args, node.start)? {
@@ -3320,8 +3350,93 @@ impl<'a> Interp<'a> {
         None
     }
 
+    /// 调用一个方法。`owner` 是**接收者声明的类型名**（不是方法实际定义在谁身上）。
+    ///
+    /// 这个区分是 `super` 的全部关键：`Dog` 的 `describe` 里写 `super.describe()`，
+    /// 要的是「从 `Animal` 往上找 `describe`」，而不是「从 `Dog` 再找一遍我自己的」。
+    /// owner 压进 `method_owner` 栈，`super` 从栈顶取它再跳过一层。
+    /// `super.m(args)`：跳过**当前这一层**，从父类开始找同名方法。
+    ///
+    /// 与 `find_method` 是同一套决议，只是起点往后挪一位——不是另写一份。
+    /// 「当前这一层」取 `method_owner` 栈顶（`call_method` 压入的接收者类型），
+    /// 字段取同层 `method_receiver`（父类方法体读的 `name` 必须是实例上的那个）。
+    ///
+    /// 方法体之外写 `super` 没有「上一层」可言，明确报错而不是退化成读全局。
+    fn call_super(&mut self, node: &Node, method_name: &str, label: &str) -> R<Value> {
+        let Some(owner) = self.method_owner.last().cloned() else {
+            return Err(self.err(
+                node.start,
+                "super 只在方法体内成立（它指的是当前类型从它继承来的那一层）",
+            ));
+        };
+        let Some(method) = self.find_method_on_parent(&owner, method_name) else {
+            return Err(self.err(
+                node.start,
+                format!("父类链上没有方法 {label}（super 从 {owner} 的父类开始找）"),
+            ));
+        };
+        let fields = self.method_receiver.last().cloned().unwrap_or_default();
+        let mut args = Vec::new();
+        for arg in node.children.iter().skip(1) {
+            if arg.kind == NodeKind::Param {
+                if let Some(value) = arg.children.first() {
+                    args.push(self.eval(value)?);
+                }
+            }
+        }
+        // 内层接收者仍是同一个实例，声明的类型却是**父类**：
+        // 这样父类方法体里再写 `super` 会继续往上走，而不是指回自己（递归）。
+        let parent_owner = self
+            .extends
+            .get(&owner)
+            .cloned()
+            .unwrap_or_else(|| owner.clone());
+        self.call_method(&parent_owner, &method, fields, args, node.start)
+    }
+
+    /// 从 `type_name` 的**父类**开始沿链找方法（跳过自己）。`super` 专用。
+    fn find_method_on_parent(&self, type_name: &str, method: &str) -> Option<Node> {
+        let mut chain = self.extends_chain(type_name);
+        if !chain.is_empty() {
+            chain.remove(0);
+        }
+        for name in &chain {
+            if let Some(found) = self.classes.get(name).and_then(|m| m.get(method)) {
+                return Some(found.clone());
+            }
+        }
+        for name in &chain {
+            if let Some(found) = self.extensions.get(name).and_then(|m| m.get(method)) {
+                return Some(found.clone());
+            }
+        }
+        for name in &chain {
+            let Some(list) = self.implements.get(name) else {
+                continue;
+            };
+            for interface in list {
+                if let Some(found) = self.interfaces.get(interface).and_then(|m| m.get(method)) {
+                    let has_body = found.children.iter().any(|c| {
+                        !matches!(
+                            c.kind,
+                            NodeKind::Param
+                                | NodeKind::Type
+                                | NodeKind::TypeNullable
+                                | NodeKind::DecoratedType
+                        )
+                    });
+                    if has_body {
+                        return Some(found.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn call_method(
         &mut self,
+        owner: &str,
         method: &Node,
         fields: Vec<(String, Value)>,
         args: Vec<Value>,
@@ -3343,6 +3458,9 @@ impl<'a> Interp<'a> {
             &mut self.method_fields,
             fields.iter().map(|(name, _)| name.clone()).collect(),
         );
+        // `super` 要的两样东西：自己是谁（跳过它）、以及把同一份字段交给父类方法。
+        self.method_owner.push(owner.to_string());
+        self.method_receiver.push(fields.clone());
         for (name, value) in &fields {
             self.bind(name, value.clone(), false);
         }
@@ -3358,6 +3476,8 @@ impl<'a> Interp<'a> {
             },
             None => Ok(Value::Unit),
         };
+        self.method_owner.pop();
+        self.method_receiver.pop();
         self.method_fields = saved_fields;
         self.pop_scope();
         result
@@ -3550,7 +3670,8 @@ impl<'a> Interp<'a> {
             for sink in sinks {
                 if let Value::Record { name, fields: state } = &sink {
                     if let Some(method) = self.find_method(name, "emit") {
-                        self.call_method(&method, state.clone(), vec![entry.clone()], start)?;
+                        let owner = name.clone();
+                        self.call_method(&owner, &method, state.clone(), vec![entry.clone()], start)?;
                     }
                 }
             }
@@ -6313,6 +6434,46 @@ Log.info("paid", { "amount": "42" })
     fn inherited_methods_cover_three_levels_through_a_variable() {
         let src = "class A {\n    fn name() -> Text => \"A\"\n}\nclass B extends A {\n    fn mid() -> Text => \"B\"\n}\nclass C extends B {\n    fn low() -> Text => \"C\"\n}\nlet c = C()\nprint(c.name())\nprint(c.mid())\nprint(c.low())\n";
         assert_eq!(out(src), "A\nB\nC\n");
+    }
+
+    /// `super.m()` 跳过自己、从父类开始找；父类方法体读到的字段是**同一份实例字段**
+    /// （`describe` 里的 `name` 就是子类构造时传的那个 `name`）。
+    #[test]
+    fn super_calls_the_parent_implementation_with_the_same_fields() {
+        let src = "class Animal(let name: Text) {\n    fn describe() -> Text => \"I am \" + name\n}\nclass Dog(let name: Text) extends Animal(name: name) {\n    fn describe() -> Text => \"Dog: \" + super.describe()\n}\nprint(Dog(name: \"Rex\").describe())\n";
+        assert_eq!(out(src), "Dog: I am Rex\n");
+    }
+
+    /// 三层都覆盖 `describe` 时，每层的 `super` 只能看到**紧邻的上一层**：
+    /// `C(B(A))`。父类方法体里的 `super` 继续往上走，而不是指回自己（递归）。
+    #[test]
+    fn super_walks_one_level_at_a_time() {
+        let src = "class A {\n    fn describe() -> Text => \"A\"\n}\nclass B extends A {\n    fn describe() -> Text => \"B(\" + super.describe() + \")\"\n}\nclass C extends B {\n    fn describe() -> Text => \"C(\" + super.describe() + \")\"\n}\nprint(C().describe())\n";
+        assert_eq!(out(src), "C(B(A))\n");
+    }
+
+    /// 负向：父链上没有的方法必须明确报错，不能因为跳过自己就静默放过。
+    #[test]
+    fn super_reports_a_missing_parent_method() {
+        let src = "class A {\n    fn hi() -> Text => \"A.hi\"\n}\nclass B extends A {\n    fn call() -> Text => super.nope()\n}\nprint(B().call())\n";
+        let error = crate::eval::run(src).expect_err("父链上没有的方法必须报错");
+        assert!(
+            error.message.contains("父类链上没有方法"),
+            "文案应当指出 super 从父类开始找，实得：{}",
+            error.message
+        );
+    }
+
+    /// 负向：方法体之外的 `super` 没有「上一层」可言，必须报错而不是退化成读全局。
+    #[test]
+    fn super_outside_a_method_is_an_error() {
+        let error = crate::eval::run("fn f() -> Text => super.describe()\nprint(f())\n")
+            .expect_err("方法体外的 super 必须报错");
+        assert!(
+            error.message.contains("super 只在方法体内成立"),
+            "实得：{}",
+            error.message
+        );
     }
 
     /// 父类身上的 `extend` 块对子类实例同样成立（子类就是父类，只是多几个字段）。
