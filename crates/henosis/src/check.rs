@@ -4231,18 +4231,28 @@ mod typing_tests {
         assert!(found.is_empty(), "Result<List<Function>, Text> 收列表载荷不该报错：{found:?}");
     }
 
-    // 一条**没做**的，写在这里免得下次误以为已经覆盖：
-    //
-    //     let xs: List<List<Integer>> = [[1], ["a"]]   // 现在不报错
-    //
-    // 原因不在本次改动的这一侧：`List<List<Integer>>` 这个**标注本身**就解析不出来。
-    // `parse_type_primary` 按单字符 `>` 收尾泛型实参，而词法层把 `>>` 当成一个 token
-    // （它也是右移运算符），于是嵌套泛型在标注处就断了，check 拿到的是 Unknown，
-    // 一律放行。可对照：`let xs: List<List<Integer>> = 5` 同样不报错，
-    // 而 `let xs: List<Integer> = 5` 会报——差别只在标注有没有被解析出来。
-    //
-    // 修它要动 `parser.rs`（`>>` 在类型上下文里按两个 `>` 拆开），超出本任务边界；
-    // 修好之前，这里加任何断言都只是把洞换个地方藏。
+    /// 嵌套泛型标注**能解析**（`a09e33d` 在类型上下文里拆开 `>>`）：
+    /// 外层与内层标注都抵达 check，`[[1], ["a"]]` 按 `List<List<Integer>>` 逐层判。
+    ///
+    /// 回归背景：曾经标注在解析阶段就断了（内层收不走 `>>`），check 拿到 Unknown
+    /// 一律放行，连 `let xs: List<List<Integer>> = 5` 都不报。
+    #[test]
+    fn nested_generic_annotation_is_enforced_across_levels() {
+        let found = messages("let xs: List<List<Integer>> = [[1], [\"a\"]]\n");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("列表元素与标注 List<Integer> 不符"),
+            "{found:?}"
+        );
+        // 整体比较也认得出嵌套泛型（不再退化成 Unknown 放行标量初值）
+        let found = messages("let xs: List<List<Integer>> = 5\n");
+        assert!(
+            found.iter().any(|m| m.contains("标注为 List<List<Integer>>")),
+            "{found:?}"
+        );
+        // 本来就该过的那条，别修坏
+        assert!(messages("let xs: List<List<Integer>> = [[1], [2]]\n").is_empty());
+    }
 
     /// 单元素列表与标注不符时只报一条：整体比较与逐元素比较不能各报一次。
     #[test]
