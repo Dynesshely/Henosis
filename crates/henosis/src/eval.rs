@@ -6814,19 +6814,31 @@ print(classify(.dns))
         assert!(error.message.contains("尚未支持"), "{}", error.message);
     }
 
-    /// 元组作为参数 / 返回值没有类型可写：`fn pair() -> (Integer, Integer)` 明确报错。
+    /// 元组作为返回值现在有类型可写：`fn pair() -> (Integer, Integer)` 能解析、能跑。
+    ///
+    /// 类型标注的**解析与检查**在 check 层（`let t: (A, B) = …` 的逐元素比较）；
+    /// build 侧仍然不支持元组值（`ir_to_c 尚未支持值：Tuple`），那是独立的一步。
     #[test]
-    fn tuple_return_annotation_is_rejected_explicitly() {
-        let parsed = parse("fn pair() -> (Integer, Integer) {\n    (1, 2)\n}\n");
+    fn tuple_return_annotation_parses_and_runs() {
+        let parsed = parse("fn pair() -> (Integer, Integer) {
+    (1, 2)
+}
+");
         let message = parsed
             .diags
             .iter()
             .map(|d| d.message.clone())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(message.contains("元组类型 (A, B) 尚未支持"), "{message}");
-        let error = run("fn pair() -> (Integer, Integer) {\n    (1, 2)\n}\n").unwrap_err();
-        assert!(error.message.contains("语法错误"), "{}", error.message);
+        assert!(!message.contains("元组类型 (A, B) 尚未支持"), "{message}");
+        assert_eq!(
+            out("fn pair() -> (Integer, Integer) {
+    (1, 2)
+}
+print(pair()[0])
+"),
+            "1\n"
+        );
     }
 
     /// 元组可以装进 List、可以作为函数体尾值（无标注时两侧都不需要类型名）。

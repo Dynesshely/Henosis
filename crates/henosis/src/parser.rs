@@ -54,6 +54,16 @@ pub struct Node {
     pub children: Vec<Node>,
 }
 
+/// 这个节点是不是**元组类型** `(A, B)`（见 0004「元组」）。
+///
+/// 判据只有一条：`NodeKind::Type` 且 `text` 为 `None`。parser 里只有
+/// [`Parser::parse_tuple_type`] 会造出这种节点（别的 Type 节点一律带名字），
+/// 所以这是全仓库唯一的事实源——check / lower / overload / lsp / lint / fmt
+/// 都调它，不要再各写一份 `node.text.is_none()` 的推断。
+pub fn is_tuple_type(node: &Node) -> bool {
+    node.kind == NodeKind::Type && node.text.is_none()
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Stats {
     /// let/var/const 的右值未能按表达式解析的次数
@@ -878,15 +888,25 @@ impl<'a> Parser<'a> {
                 if parsed_ty.is_none() {
                     self.stats.type_fallback += 1;
                     self.pos = ty_start;
+                    // 回退重同步：走到**形参列表这一层**的 "," / ")" 才停。
+                    //
+                    // 这里以前是「先调整深度、再判断是否 , / )」，于是嵌套括号
+                    // （元组标注 (Integer, Text)、List<(A, B)> 这类形态）的
+                    // **内层 )** 就已经把深度降回 0，循环停在内层 ) 上：
+                    // 形参循环随即把这个 ) 当成列表结束吃掉并 break，紧跟着的
+                    // -> Integer 再也没人认领（tupleann 报的连带缺陷——
+                    // 形参元组标注让返回类型凭空消失）。
+                    // 现在先判「深度 0 处的 , / )」，再调整深度，这才对应
+                    // 「停在外层列表的分隔符上」。
                     let mut depth = 0i32;
                     while !self.at_eof() && self.kind() != TokenKind::Newline {
+                        if depth <= 0 && (self.at_punct(",") || self.at_punct(")")) {
+                            break;
+                        }
                         if self.at_punct("(") || self.at_punct("[") || self.at_punct("<") {
                             depth += 1;
                         } else if self.at_punct(")") || self.at_punct("]") || self.at_punct(">") {
-                            depth -= 1;
-                        }
-                        if depth <= 0 && (self.at_punct(",") || self.at_punct(")")) {
-                            break;
+                            depth = (depth - 1).max(0);
                         }
                         self.pos += 1;
                     }
@@ -1456,38 +1476,20 @@ impl<'a> Parser<'a> {
     fn parse_type_inner(&mut self) -> Option<Node> {
         self.skip_newlines();
         let start = self.pos;
-        // 元组类型 `(A, B)` 第一阶段没做（见 0004「元组」）：这里**明确报错**，
-        // 而不是让 parse_type_primary 直接失败、把整段标注丢成不透明区间。
-        if self.at_punct("(") {
-            let at = self.tokens.get(self.pos).map(|t| t.start).unwrap_or(0);
-            self.diags.push(Diag {
-                start: at,
-                end: at,
-                message: "元组类型 (A, B) 尚未支持（第一阶段只有解释器实现了元组值）：\
-请先把元组绑定到变量再用 t[0] / t[1] 取值（见 0004「元组」）"
-                    .into(),
-            });
-            self.stats.type_fallback += 1;
-            // 跳过整段 `( ... )`，让外层结构仍然是完整的（声明 / 函数头不碎）
-            let mut depth = 0i32;
-            while !self.at_eof() && self.kind() != TokenKind::Newline {
-                match self.text() {
-                    "(" => depth += 1,
-                    ")" => {
-                        depth -= 1;
-                        self.pos += 1;
-                        if depth <= 0 {
-                            break;
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-                self.pos += 1;
-            }
-            return None;
-        }
-        let mut node = self.parse_type_primary()?;
+        // 类型位置的元组 `(A, B)`（见 0004「元组」）：**能解析、能检查**，但 build 侧
+        // 仍然不支持元组值（`ir_to_c 尚未支持值：Tuple`），那一块是独立的一步。
+        //
+        // 落成 `NodeKind::Type` + `text: None` + 元素类型子节点：与 `List<T>` / `Map<K, V>`
+        // 同形（同一个节点种类、同样「children 是实参」），但**没有名字**。
+        // 「Type 节点没有 text」在整个仓库里只有一个含义：这是元组类型——
+        // 所有消费者都必须走 [`is_tuple_type`] 这一个判据，不要各自 `text.is_none()`。
+        // 这样 `symbols` / `eval` / `lower` 里「哪些节点算类型注解」的既有清单
+        // 不必新增一档：元组类型天然被它们当成类型节点（不会当成值去求值）。
+        let mut node = if self.at_punct("(") {
+            self.parse_tuple_type()?
+        } else {
+            self.parse_type_primary()?
+        };
         while self.at_punct("?") {
             self.pos += 1;
             node = Node {
@@ -1534,6 +1536,84 @@ impl<'a> Parser<'a> {
             };
         }
         Some(node)
+    }
+
+    /// 类型位置的元组 `(A, B[, C])`（见 0004「元组」）。
+    ///
+    /// 形状与元组值保持一致：
+    /// - 两个及以上元素 → 元组类型节点（`Type`，`text: None`，children 是元素类型）；
+    /// - **单元素 `(A,)` 是分组**，不是单元素元组——值侧的 `(1,)` 同样被解析成
+    ///   内层表达式（见 `(` 表达式分支里 `items.len() == 1` 的返回）。两侧一致
+    ///   比「更完整」重要：语言里没有单元素元组这个东西；
+    /// - 空元组 `()` 保留（值侧的 `()` 是零元素元组），children 为空。
+    ///
+    /// 元素不是类型时（`(1)`）：吃掉整段 `( ... )` 后返回 `None`，交给调用方
+    /// 按「类型标注退回原文区间」的既有口径记 `type_fallback`，外层结构不碎。
+    fn parse_tuple_type(&mut self) -> Option<Node> {
+        let start = self.pos;
+        self.pos += 1; // '('
+        let mut items = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.at_eof() {
+                self.diag("元组类型未闭合：缺少 `)`");
+                return None;
+            }
+            if self.at_punct(")") {
+                self.pos += 1;
+                break;
+            }
+            match self.parse_type() {
+                Some(ty) => items.push(ty),
+                None => {
+                    self.skip_unclosed_type_group();
+                    return None;
+                }
+            }
+            self.skip_newlines();
+            if self.at_punct(",") {
+                self.pos += 1;
+                continue;
+            }
+            if self.at_punct(")") {
+                self.pos += 1;
+            }
+            break;
+        }
+        let end = self.pos;
+        if items.len() == 1 {
+            // `(A,)` / `(A)` 是分组：不扩宽内层类型的 start/end——
+            // 类型节点的 start 是「类型名所在 token」，各消费者（符号表、跳转、重命名）
+            // 都按它取名字，指向 `(` 会把括号当成类型名。
+            return items.pop();
+        }
+        Some(Node {
+            kind: NodeKind::Type,
+            start,
+            end,
+            text: None,
+            children: items,
+        })
+    }
+
+    /// 从当前位置吃到配对的 `)`（含），用于「括号组里的内容不是类型」的退路。
+    fn skip_unclosed_type_group(&mut self) {
+        let mut depth = 1i32;
+        while !self.at_eof() && self.kind() != TokenKind::Newline {
+            match self.text() {
+                "(" => depth += 1,
+                ")" => {
+                    depth -= 1;
+                    self.pos += 1;
+                    if depth <= 0 {
+                        break;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            self.pos += 1;
+        }
     }
 
     fn parse_type_primary(&mut self) -> Option<Node> {
@@ -2951,18 +3031,9 @@ mod tests {
         assert_eq!(decl.children[1].kind, NodeKind::Tuple);
     }
 
-    /// 元组类型第一阶段没做：必须报明确诊断，而不是静默把标注丢成不透明区间。
+    /// 定长列表 / 解构的类型标注：解构那一半仍然明确拒绝（元组类型这一半已支持）。
     #[test]
-    fn tuple_type_annotations_are_rejected_with_a_diag() {
-        let r = parse("fn pair() -> (Integer, Integer) {
-    (1, 2)
-}
-");
-        assert!(
-            r.diags.iter().any(|d| d.message.contains("元组类型 (A, B) 尚未支持")),
-            "{:?}",
-            r.diags
-        );
+    fn destructuring_type_annotation_is_still_rejected_with_a_diag() {
         let r = parse("let (a, b): (Integer, Integer) = (1, 2)
 ");
         assert!(
@@ -2972,6 +3043,94 @@ mod tests {
             "{:?}",
             r.diags
         );
+    }
+
+    /// 类型位置认元组 `(A, B)`：与 `List<T>` / `Map<K, V>` 同形（Type + 元素子节点），
+    /// 但 `text` 为 None —— 这就是「元组类型」的唯一判据。
+    #[test]
+    fn tuple_type_annotation_becomes_a_type_node() {
+        let r = parse("fn pair() -> (Integer, Text) => (1, \"a\")
+");
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        assert_eq!(r.stats.type_fallback, 0);
+        let ret = r.root.children[0]
+            .children
+            .iter()
+            .find(|c| is_tuple_type(c))
+            .expect("返回类型应落成元组类型节点");
+        assert_eq!(ret.kind, NodeKind::Type);
+        assert_eq!(ret.children.len(), 2);
+        assert_eq!(ret.children[0].text.as_deref(), Some("Integer"));
+        assert_eq!(ret.children[1].text.as_deref(), Some("Text"));
+        // 嵌套：`((A, B), C)` 逐层都是元组类型
+        let r = parse("let t: ((Integer, Text), Boolean) = ((1, \"a\"), true)
+");
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        let ty = &r.root.children[0].children[0];
+        assert!(is_tuple_type(ty));
+        assert!(is_tuple_type(&ty.children[0]));
+        assert_eq!(ty.children[1].text.as_deref(), Some("Boolean"));
+    }
+
+    /// 单元素 / 空元组：与**元组值**的现状一致。
+    ///
+    /// 值侧 `(1,)` 是分组（`items.len() == 1` 时返回内层表达式），类型侧
+    /// `(A,)` 因此也只是分组；`()` 两侧都保留（零元素）。
+    #[test]
+    fn single_element_tuple_type_is_a_group_and_empty_stays() {
+        let r = parse("let t: (Integer,) = 1
+");
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        assert_eq!(r.stats.type_fallback, 0);
+        let ty = &r.root.children[0].children[0];
+        assert_eq!(ty.kind, NodeKind::Type);
+        assert_eq!(ty.text.as_deref(), Some("Integer"));
+        assert!(!is_tuple_type(ty), "单元素是分组，不是单元素元组");
+
+        let r = parse("let u: () = ()
+");
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        assert_eq!(r.stats.type_fallback, 0);
+        let ty = &r.root.children[0].children[0];
+        assert!(is_tuple_type(ty));
+        assert!(ty.children.is_empty());
+    }
+
+    /// 形参元组标注**不再**触发回退重同步：紧跟的 `-> Integer` 仍落在 Fn 上。
+    ///
+    /// 这是 tupleann 报的那条连带缺陷：回退重同步曾停在元组自己的 `)` 上，
+    /// 外层把这个 `)` 当成形参列表结束，丢掉 `-> Integer`。
+    #[test]
+    fn tuple_parameter_annotation_keeps_the_return_annotation() {
+        let r = parse("fn f(p: (Integer, Text)) -> Integer => 0
+");
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        assert_eq!(r.stats.type_fallback, 0);
+        let f = &r.root.children[0];
+        let ret = f
+            .children
+            .iter()
+            .rev()
+            .find(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
+            .expect("返回类型标注必须还在");
+        assert_eq!(ret.text.as_deref(), Some("Integer"));
+        let param = f.children.iter().find(|c| c.kind == NodeKind::Param).unwrap();
+        assert!(is_tuple_type(&param.children[0]));
+    }
+
+    /// 回退重同步（类型真的解析不出来时）也要停在外层 `)` 上，而不是内层。
+    #[test]
+    fn unparsable_parameter_type_with_parens_keeps_the_return_annotation() {
+        let r = parse("fn f(p: (1)) -> Integer => 0
+");
+        let f = &r.root.children[0];
+        let ret = f
+            .children
+            .iter()
+            .rev()
+            .find(|c| c.kind == NodeKind::Type)
+            .expect("回退重同步不能把返回类型一起吃掉");
+        assert_eq!(ret.text.as_deref(), Some("Integer"));
     }
 
     // ---- 解析兜底的位置（task-104）----
