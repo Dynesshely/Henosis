@@ -1,0 +1,40 @@
+// intent: 读路径的结果进复合表达式——类型在临时槽里不丢
+// shows: 算术 / 比较 / 文本拼接 / 嵌套记录读路径 / 列表下标运算
+// open: 写路径仍然只认左值（`R(x: 5).x = 1` 明确拒绝，见 lower 的单测）
+
+record R {
+    x: Integer
+}
+
+record Inner {
+    y: Integer
+}
+
+record Outer {
+    i: Inner
+}
+
+fn f() -> R => R(x: 7)
+
+fn mk() -> Outer => Outer(i: Inner(y: 42))
+
+fn numbers() -> List<Integer> => [4, 5, 6]
+
+// 读路径结果进算术
+print(f().x + 1)
+print(f().x * 2)
+
+// 读路径结果进比较
+print(f().x == 7)
+print(f().x < 10)
+
+// 读路径结果进文本拼接
+print("x=" + f().x)
+
+// 嵌套记录：两层字段读出来的值是 Inner，再取一层
+print(mk().i.y)
+print(mk().i.y + 1)
+print(mk().i)
+
+// 读路径 + 下标一起算
+print(numbers()[0] + numbers()[2])
