@@ -598,6 +598,14 @@ struct Generator {
     line_of_byte: Vec<usize>,
     /// 当前正在生成的函数的返回 C 类型（决定块尾值要不要落成 return）。
     current_return: Option<String>,
+    /// 当前正在生成的方法的 **self 的 C 类型**（`hi_cls_<声明类>` / 记录名）。
+    ///
+    /// 只在 `emit_class_method` 里置位：`Value::SelfValue` 的 C 类型、
+    /// 以及 `super.m()` 把 self 当第一个实参传出去时的类型，都从这里取。
+    /// 与 self 形参**同一份来源**（同一个 `self_ty` 表达式），所以传出去的
+    /// 类型必然与目标方法的形参一致——这正是「父类版本按子类 self 重发」
+    /// 能成立的前提。
+    current_self_ctype: Option<String>,
     /// 闭包表：id → (C 函数名, 参数名列表)。生成 lambda 函数体时用。
     closures: HashMap<u32, Vec<String>>,
     /// 闭包 id → `hi_lam_N` 的 N。
@@ -1353,7 +1361,11 @@ impl Generator {
         self.current_return = Some(method.ret.clone());
         // 方法体多一层缩进（旧路径既有行为）。
         self.indent = 2;
+        // `self` 的 C 类型与方法签名里的那一份**同源**（同一个 `self_ty`）。
+        // `super.m()` 把它当第一个实参传出去，类型因此必然与目标方法的形参一致。
+        self.current_self_ctype = Some(self_ty.clone());
         self.emit_body_with_returns(&method.body, mir, &crate::ir::Ty::Unknown)?;
+        self.current_self_ctype = None;
         self.current_return = None;
         self.indent = 0;
         self.lines.push("}".to_string());
@@ -2432,6 +2444,15 @@ impl Generator {
     fn emit_value(&mut self, value: &Value) -> Result<String, String> {
         match value {
             Value::Literal(literal) => Ok(Self::literal_code(literal)),
+            // `self`：当前方法体的 self 形参名字恒为 `self`（见 `emit_class_method`），
+            // 所以这里就是那个标识符本身。
+            //
+            // 为什么不是字段本地化那一套：方法体里的裸字段名已经在
+            // `emit_class_method` 里落成 `T name = self.name;` 的局部量，
+            // 读的是**值**；而 `super.m()` 要交出去的是**整个实例**，
+            // 只能引用形参本身。方法之外出现 `self` 时下降阶段就报错了
+            // （`lower` 只在方法体里认它），所以这里不必再检查上下文。
+            Value::SelfValue => Ok("self".to_string()),
             Value::Binary { op, left, right, .. } => {
                 // `??` 与取模不走通用符号表，提前分流（它们的生成形态不是 `a op b`）。
                 let symbol = if matches!(
@@ -4935,6 +4956,8 @@ impl Generator {
     ) {
         match value {
             Value::Literal(_) | Value::VariantValue(_) | Value::Quote { .. } => {}
+            // `self` 是方法体里的当前实例：既不是字面量也不含嵌套表达式，无 lambda 可收。
+            Value::SelfValue => {}
             Value::Load(place) | Value::Index(place) | Value::Field(place) => {
                 self.collect_place_map_value_lambdas(place, mir, found)
             }
@@ -6466,6 +6489,10 @@ impl Generator {
             Value::Literal(Literal::Bool(_)) => Some("int".to_string()),
             // `null` 在 C 侧没有表示（两个原生后端都还不支持），所以是「不知道」。
             Value::Literal(Literal::Null) => None,
+            // `self` 的 C 类型：方法体里它恒为**当前方法所属类的布局**
+            // （`hi_cls_<声明类>`）。这个推导与 `emit_class_method` 的 self 形参
+            // 同源，所以 `super.m()` 把 self 当第一个实参传出去时类型必然对得上。
+            Value::SelfValue => self.current_self_ctype.clone(),
             // 读槽 / 下标 / 解引用：按登记表与容器元素类型查。
             Value::Load(place) | Value::Index(place) => self.place_ctype(place),
             // 字段读取：按基座的记录 / 类布局查（Boolean 字段是 int）。

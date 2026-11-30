@@ -112,6 +112,23 @@ pub enum Value {
     Literal(Literal),
     /// `Name` / `DotName`：读一个槽（或对闭包槽的间接读）。
     Load(Place),
+    /// `self`：方法体里的**当前实例**。
+    ///
+    /// 语言一直有隐式 `this`（0006）：方法体里的裸字段名 `name` 由下降阶段
+    /// 绑定成字段槽，生成阶段再落成 `self.name`。所以 `self` 以前没有任何
+    /// **值位置**的载体——直到 `super.m()` 需要把「同一个实例」交给祖先那
+    /// 一份方法（解释器 `call_super` 交的是 `method_receiver` 里的同一份字段）。
+    ///
+    /// 与 `Load(Place::Slot(…))` 分开的两个理由：
+    /// - `self` 不占槽。继承方法按子类重发时，方法体里的字段引用来自**祖先**、
+    ///   形参槽也是祖先那一份，没有哪个槽装得下子类实例；
+    /// - 两个后端的 self 本来就不是槽：C 是形参 `hi_cls_Dog self`，LLVM 是
+    ///   `%self`（`emit_method` 里先 store 进一个隐藏 alloca）。给它一个专门的
+    ///   值形态，后端直接取那个既有表示，不必再发明「self 的槽号」。
+    ///
+    /// `self` 本身不是字段、不是变量：`lower` 只在方法体里认它，方法体之外写
+    /// `self` 与写 `this` 一样落到「未定义的变量」。
+    SelfValue,
     /// `Member`：读字段；`Call` 的接收者求值一次后存槽，见 [`Value::Call`]。
     Field(Place),
     /// `Call`：函数调用、方法调用、内建调用。`recv` 已求值成 Place（若有接收者）。
@@ -604,6 +621,24 @@ pub struct MethodDef {
     /// 带槽 id 是必须的——方法体里读字段用的是 `Load(Place::Slot(id))`，
     /// 生成阶段要把这些槽落成 `self.<字段>`，只给名字找不到对应槽。
     pub field_refs: Vec<(SymbolId, String)>,
+    /// 这一份方法是不是为 `super.<名>()` **物化**出来的父类版本。
+    ///
+    /// - `None`：普通方法（自己写的 / 接口默认实现 / 继承重发），符号名不变；
+    /// - `Some(目标)`：`Dog::describe` 里写了 `super.describe()`，`lower` 就把
+    ///   `Animal` 的 `describe`**复制**一份挂到 `Dog` 上，`target` 是 `super`
+    ///   决议到的那个祖先（`Mir::super_target` 的结果）。
+    ///
+    /// 为什么必须复制、而不是「调父类那份」：类方法的 self 恒为**声明它的类**的
+    /// 布局（`hi_cls_Animal_describe(hi_cls_Animal self)`），把 `hi_cls_Dog` 按值
+    /// 传给它是 C / LLVM 里都不成立的类型。继承重发（`clsinherit`）早就是这个
+    /// 形状，`super` 的副本与它同构，只是**不参与名字覆盖**——同一个类上因此
+    /// 可以同时存在 `hi_cls_Dog_describe`（自己的）与
+    /// `hi_cls_Dog__super_Animal_describe`（`super.describe()` 的目标）。
+    ///
+    /// 名字只在下降阶段定（`MethodDef.name` 里带 `__super_<祖先>_` 前缀），
+    /// 两个后端照 `layout.methods` 发、照 `Callee::Method` 查到什么发什么，
+    /// **不做任何 `super` 决议**——判据只有 `Mir::super_target` 一份。
+    pub super_of: Option<String>,
     pub origin: Origin,
 }
 
@@ -794,6 +829,37 @@ impl Mir {
             }
         }
         merged
+    }
+
+    /// `type_name` 的**父类侧方法表**：从父类开始、沿 `extends` 链由近到远。
+    ///
+    /// 这是 `super.<方法名>()` 的唯一决议入口，与解释器
+    /// `eval::Scope::find_method_on_parent` **同一套判据**：
+    ///
+    /// 1. `extends_chain` 给出「自己 + 父类链（自己在前）」，**去掉第一个**
+    ///    ——`super` 的全部含义就是「跳过当前这一层」；
+    /// 2. 由近到远，第一个有同名方法的类胜出（近祖先优先）。
+    ///
+    /// 仍然可以被子类**覆盖**：返回的是「父类链上的第一个同名方法」所在类，
+    /// 不是「当前类」。所以 `Dog::describe` 里写 `super.describe()` 拿到的是
+    /// `Animal::describe` 的体——绝不会绕回 `Dog` 自己（那就是无限递归）。
+    ///
+    /// 接口默认方法不在这里查：`super` 只对类的单继承链成立，与解释器同一条
+    /// 边界（`find_method_on_parent` 里那一段对 `implements` 的查找只在类链上
+    /// 继续找，不会把接口当成 `super` 的目标）。
+    ///
+    /// 返回 `None` 表示：没有父类（或父类链上没有这个方法）。调用方据此报错，
+    /// 措辞要说明「从哪个类的父类开始找」——那是用户唯一能检查的信息。
+    pub fn super_target(&self, type_name: &str, method: &str) -> Option<String> {
+        let mut chain = self.extends_chain(type_name);
+        if !chain.is_empty() {
+            // 第一个是自己：`super` 从父类开始。
+            chain.remove(0);
+        }
+        chain.into_iter().find(|ancestor| {
+            self.layout(ancestor)
+                .is_some_and(|layout| layout.methods.iter().any(|own| crate::overload::same_fn_name(&own.name, method)))
+        })
     }
 
     /// 登记一个槽的类型（下降阶段用）。

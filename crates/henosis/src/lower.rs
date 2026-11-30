@@ -1057,6 +1057,9 @@ impl<'a> Lowerer<'a> {
             ret,
             body,
             field_refs,
+            // 普通方法（自己写的）：不是为 `super` 物化出来的副本。
+            // `super` 的副本由 `materialize_super_methods` 在全部类型降完之后补。
+            super_of: None,
             origin: self.origin_of(node),
         })
     }
@@ -3752,11 +3755,12 @@ impl<'a> Lowerer<'a> {
             Value::Load(place) | Value::Field(place) | Value::Index(place) => {
                 Self::encode_place_names(place);
             }
-            // 字面量、union 变体值、语法片段没有用户标识符；
+            // 字面量、union 变体值、语法片段没有用户标识符；`self` 也不是用户写的名字。
             // 闭包构造的体在 `mir.closures` 里，由 `encode_mir_names` 单独一遍编码。
             Value::Literal(_)
             | Value::VariantValue(_)
             | Value::Quote { .. }
+            | Value::SelfValue
             | Value::Closure { .. } => {}
         }
     }
@@ -4065,6 +4069,8 @@ impl<'a> Lowerer<'a> {
             Value::Literal(_)
             | Value::VariantValue(_)
             | Value::Quote { .. }
+            // `self` 是叶子：没有内嵌语句。
+            | Value::SelfValue
             | Value::Closure { .. } => {}
             Value::Load(place) | Value::Field(place) | Value::Index(place) => {
                 Self::collect_place_values(place, out);
