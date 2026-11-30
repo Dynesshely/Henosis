@@ -318,6 +318,7 @@ pub fn check(root: &Node, table: &SymbolTable) -> Vec<CheckError> {
     let vars = infer_bindings(root, &types);
     let pattern_bindings = collect_pattern_bindings(root);
     let mut errors = Vec::new();
+    let extends = collect_extends(root);
     walk(
         root,
         root,
@@ -326,6 +327,8 @@ pub fn check(root: &Node, table: &SymbolTable) -> Vec<CheckError> {
         &types,
         &vars,
         &pattern_bindings,
+        &extends,
+        None,
         &mut errors,
     );
     errors.extend(question_errors);
@@ -679,6 +682,53 @@ struct TypeInfo {
     methods: Vec<String>,
 }
 
+/// 子类 → 直接父类（`class B extends A`）。
+///
+/// 单继承：`extends` 子节点下只取**第一个**类型名（与 `eval::extends_chain`、
+/// `lower::lower_type_decl` 同口径）。**这一份是全仓 check 侧的唯一来源**：
+/// 成员检查（`check_member` 的 `super`）与 `build_types` 的父链合并都从它取，
+/// 不再各自在 AST 上找一遍 `Extends` 子节点。
+fn collect_extends(root: &Node) -> HashMap<String, String> {
+    let mut extends = HashMap::new();
+    fn walk(node: &Node, extends: &mut HashMap<String, String>) {
+        if matches!(node.kind, NodeKind::Class | NodeKind::Record) {
+            if let Some(name) = &node.text {
+                if let Some(base) = node
+                    .children
+                    .iter()
+                    .find(|c| c.kind == NodeKind::Extends)
+                    .and_then(|c| c.children.first())
+                    .and_then(|t| t.text.clone())
+                {
+                    extends.insert(name.clone(), base);
+                }
+            }
+        }
+        for child in &node.children {
+            walk(child, extends);
+        }
+    }
+    walk(root, &mut extends);
+    extends
+}
+
+/// `start` 自己 + 它的 `extends` 链（父、祖父……不含接口）。
+///
+/// 环保护：互相 `extends` 时停下来。与 `eval::extends_chain` 同一判据、同一顺序。
+fn extends_chain(start: &str, extends: &HashMap<String, String>) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut current = Some(start.to_string());
+    while let Some(name) = current {
+        if !seen.insert(name.clone()) {
+            break;
+        }
+        current = extends.get(&name).cloned();
+        chain.push(name);
+    }
+    chain
+}
+
 fn build_types(root: &Node) -> HashMap<String, TypeInfo> {
     let mut types = HashMap::new();
     fn walk(node: &Node, types: &mut HashMap<String, TypeInfo>) {
@@ -723,13 +773,12 @@ fn build_types(root: &Node) -> HashMap<String, TypeInfo> {
     // 而解释了同一件事的 `eval::find_method` 早已沿链找到了——check 先拒绝，run 根本轮不到。
     let mut implements: HashMap<String, Vec<String>> = HashMap::new();
     let mut extensions: HashMap<String, Vec<String>> = HashMap::new();
-    // 子类 → 直接父类（单继承，与 `eval::extends_chain` 同口径只取第一个）。
-    let mut extends: HashMap<String, String> = HashMap::new();
+    // 子类 → 直接父类：取 `collect_extends`，不在 AST 上再找一遍 `Extends`。
+    let extends = collect_extends(root);
     fn collect_relations(
         node: &Node,
         implements: &mut HashMap<String, Vec<String>>,
         extensions: &mut HashMap<String, Vec<String>>,
-        extends: &mut HashMap<String, String>,
     ) {
         if node.kind == NodeKind::Class {
             if let Some(name) = &node.text {
@@ -742,15 +791,6 @@ fn build_types(root: &Node) -> HashMap<String, TypeInfo> {
                     .collect();
                 if !list.is_empty() {
                     implements.insert(name.clone(), list);
-                }
-                if let Some(base) = node
-                    .children
-                    .iter()
-                    .find(|c| c.kind == NodeKind::Extends)
-                    .and_then(|c| c.children.first())
-                    .and_then(|t| t.text.clone())
-                {
-                    extends.insert(name.clone(), base);
                 }
             }
         }
@@ -771,25 +811,17 @@ fn build_types(root: &Node) -> HashMap<String, TypeInfo> {
             }
         }
         for child in &node.children {
-            collect_relations(child, implements, extensions, extends);
+            collect_relations(child, implements, extensions);
         }
     }
-    collect_relations(root, &mut implements, &mut extensions, &mut extends);
+    collect_relations(root, &mut implements, &mut extensions);
 
     // 父类的方法按链合并进来。从**最上层往下**走，这样子类自己声明的方法在后面
     // 覆盖同名父方法时仍然保留一份（成员检查只看「有没有」，重复无害；顺序也不影响）。
-    // 环保护与 `eval::extends_chain` 同一套：写错成互相 extends 时停下来，不死循环。
+    // 链与环保护都走 `extends_chain`（与 `eval::extends_chain` 同一判据）。
     let chain_of = |start: &str| -> Vec<String> {
-        let mut chain = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut current = extends.get(start).cloned();
-        while let Some(base) = current {
-            if !seen.insert(base.clone()) {
-                break;
-            }
-            current = extends.get(&base).cloned();
-            chain.push(base);
-        }
+        let mut chain = extends_chain(start, &extends);
+        chain.remove(0); // 去掉自己：这里要的是「祖先」
         chain.reverse();
         chain
     };
@@ -943,17 +975,58 @@ fn type_of(
     }
 }
 
+/// 成员访问的静态检查。
+///
+/// `owner` 是**当前所在的类型名**（`class` / `record` 体内的方法为 `Some`，顶层为 `None`），
+/// 只有 `super.<成员>` 需要它：`super` 的「上一层」由它决定。
 fn check_member(
     node: &Node,
     table: &SymbolTable,
     types: &HashMap<String, TypeInfo>,
     vars: &HashMap<String, String>,
     pattern_bindings: &HashSet<String>,
+    extends: &HashMap<String, String>,
+    owner: Option<&str>,
     errors: &mut Vec<CheckError>,
 ) {
     let Some(receiver) = node.children.first() else { return };
     let Some(label) = node.text.as_deref() else { return };
     let member = label.trim_start_matches("?.").trim_start_matches('.');
+    // `super.<成员>`：**先于** `type_of` 处理。`type_of` 只认变量与调用，
+    // `super` 两样都不是，返回 None 后整个函数静默 return——
+    // 那正是「`super.nope()` 在 check 通过、在 run 报错」的成因。
+    if receiver.kind == NodeKind::Name && receiver.text.as_deref() == Some("super") {
+        let Some(owner) = owner else {
+            errors.push(CheckError {
+                start: node.start,
+                end: node.end,
+                code: CheckCode::UnknownMember,
+                message: "super 只能在类型（class / record）的方法体内使用：它指的是当前类型从它继承来的那一层".into(),
+            });
+            return;
+        };
+        // 从**父类**开始找：跳过 owner 自己。链与 `build_types` 的父链合并同源。
+        let mut chain = extends_chain(owner, extends);
+        chain.remove(0);
+        if chain.iter().any(|base| {
+            types.get(base).is_some_and(|info| {
+                info.fields.iter().any(|f| f == member)
+                    || info
+                        .methods
+                        .iter()
+                        .any(|m| crate::overload::same_fn_name(m, member))
+            })
+        }) {
+            return;
+        }
+        errors.push(CheckError {
+            start: node.start,
+            end: node.end,
+            code: CheckCode::UnknownMember,
+            message: format!("类型 {owner} 的父链上没有成员 {member}（super 从 {owner} 的父类开始找）"),
+        });
+        return;
+    }
     if UNIVERSAL_MEMBERS.contains(&member) {
         return;
     }
@@ -1234,16 +1307,45 @@ fn walk(
     types: &HashMap<String, TypeInfo>,
     vars: &HashMap<String, String>,
     pattern_bindings: &HashSet<String>,
+    extends: &HashMap<String, String>,
+    owner: Option<&str>,
     errors: &mut Vec<CheckError>,
 ) {
     if node.kind == NodeKind::Call {
         check_call(node, root, table, resolution, errors);
     }
     if node.kind == NodeKind::Member {
-        check_member(node, table, types, vars, pattern_bindings, errors);
+        check_member(
+            node,
+            table,
+            types,
+            vars,
+            pattern_bindings,
+            extends,
+            owner,
+            errors,
+        );
     }
+    // 进入 class / record 的体时记住「现在在哪个类型里」——`super` 要靠它取父类。
+    // 方法体、字段默认值都在这棵子树下，不用逐个 Fn 再判一次。
+    let inner_owner = if matches!(node.kind, NodeKind::Class | NodeKind::Record) {
+        node.text.as_deref().or(owner)
+    } else {
+        owner
+    };
     for child in &node.children {
-        walk(child, root, table, resolution, types, vars, pattern_bindings, errors);
+        walk(
+            child,
+            root,
+            table,
+            resolution,
+            types,
+            vars,
+            pattern_bindings,
+            extends,
+            inner_owner,
+            errors,
+        );
     }
 }
 
@@ -4302,6 +4404,43 @@ mod typing_tests {
         let src = "class A {\n    fn name() -> Text => \"A\"\n}\nextend A {\n    fn hi() -> Text => \"hi\"\n}\nclass B extends A {\n    fn mid() -> Text => \"B\"\n}\nclass C extends B {\n    fn low() -> Text => \"C\"\n}\nlet c = C()\nprint(c.name())\nprint(c.hi())\nprint(c.mid())\nprint(c.low())\n";
         let found = messages(src);
         assert!(found.is_empty(), "祖父层与父类 extend 的方法都该认得：{found:?}");
+    }
+
+    /// `super.m()` 在静态检查侧也必须走**同一条父链**，不能因为 `type_of` 认不出
+    /// `super` 就静默放过。
+    ///
+    /// 修之前：`super.describe()` 与 `super.nope()` 在 check 都是 exit 0 ——
+    /// `check_member` 里 `type_of(receiver)` 返回 `None` 就 `return`，
+    /// 于是 run 报错、check 说没问题，三路不一致。
+    #[test]
+    fn super_resolves_on_the_parent_chain_in_the_static_check() {
+        let src = "class Animal(let name: Text) {\n    fn describe() -> Text => \"I am \" + name\n}\nclass Dog(let name: Text) extends Animal(name: name) {\n    fn describe() -> Text => \"Dog: \" + super.describe()\n}\nprint(Dog(name: \"Rex\").describe())\n";
+        let found = messages(src);
+        assert!(found.is_empty(), "super 调用不该被静态检查拒绝：{found:?}");
+    }
+
+    /// 负向：父链上没有的成员，check 必须报错**并带类型名**（让人知道往哪找）。
+    #[test]
+    fn super_missing_parent_member_is_reported_with_the_type_name() {
+        let src = "class A {\n    fn hi() -> Text => \"A.hi\"\n}\nclass B extends A {\n    fn call() -> Text => super.nope()\n}\nprint(B().call())\n";
+        let found = messages(src);
+        assert!(
+            found
+                .iter()
+                .any(|m| m.contains("父链上没有成员 nope") && m.contains("类型 B")),
+            "应当带上类型名指出父链上没有该成员：{found:?}"
+        );
+    }
+
+    /// 负向：`super` 在类型体之外没有「上一层」可言，check 必须明确报错。
+    #[test]
+    fn super_outside_a_type_body_is_reported() {
+        let src = "class A {\n    fn hi() -> Text => \"A.hi\"\n}\nprint(super.hi())\n";
+        let found = messages(src);
+        assert!(
+            found.iter().any(|m| m.contains("super 只能在类型")),
+            "类型体之外的 super 必须报错：{found:?}"
+        );
     }
 
     /// 负向：链上没有的成员仍然必须报「没有成员」，不能因为加了链查找就一律放过。
