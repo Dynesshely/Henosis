@@ -2220,6 +2220,37 @@ fn override_without_super_runs_three_way() {
     run_three_way("override-without-super", OVERRIDE_WITHOUT_SUPER);
 }
 
+/// `super` 也要能落到 **`extend` 追加上去的方法**上。
+///
+/// 解释器 `find_method_on_parent` 在类方法之后继续查 `extensions`，所以
+/// `extend Base { fn extra() … }` 也属于「父类链上有这个方法」。
+/// 这条用例钉住的是**顺序**：物化阶段从 `layout.methods` 取父类版本，所以
+/// extend 的合并必须排在 `super` 物化**之前**——反过来写会得到
+/// 「下降期指向 Base，Mir::super_target 指向 None」。
+const SUPER_ONTO_EXTEND_METHOD: &str = r#"class Base {
+    fn greet() -> Text => "base-greet"
+}
+extend Base {
+    fn extra() -> Text => "base-extra"
+}
+class Sub extends Base {
+    fn greet() -> Text => "sub(" + super.greet() + ")"
+    fn callExtra() -> Text => super.extra()
+}
+print(Sub().greet())
+print(Sub().callExtra())
+"#;
+
+#[test]
+fn super_resolves_onto_extend_methods_three_way() {
+    let expected = henosis::eval::run(SUPER_ONTO_EXTEND_METHOD).expect("解释器执行失败");
+    assert_eq!(
+        expected, "sub(base-greet)\nbase-extra\n",
+        "super 落到 extend 方法上的语义基准变了：{expected:?}"
+    );
+    run_three_way("super-onto-extend", SUPER_ONTO_EXTEND_METHOD);
+}
+
 /// 负向：父类链上没有这个方法时必须报错，且**三路的文案与行号一致**。
 ///
 /// 不能退化成「调自己」（无限递归）或「编译通过、运行崩」。

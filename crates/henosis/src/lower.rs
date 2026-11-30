@@ -721,12 +721,13 @@ impl<'a> Lowerer<'a> {
             });
         }
         mir.closures = std::mem::take(&mut self.closures);
-        // `super` 的物化：把父类那份方法按**子类 self** 复制到子类上。
-        //
-        // 必须排在这里：`mir.types` 已经建完（父类的 `MethodDef` 含槽 id 都在），
-        // 而 extend 的合并还没开始——两者互不影响，但顺序固定下来才好推理。
-        self.materialize_super_methods(&mut mir)?;
         // 合并 extend：把追加的方法并到目标类型的方法表里。
+        //
+        // **必须排在 `super` 的物化之前**：解释器的 `find_method_on_parent` 在类方法
+        // 之后会继续查 `extensions`，所以 `super` 也能落到 extend 方法上。物化阶段
+        // 从 `layout.methods` 取父类版本，extend 还没并进来的话那份根本取不到——
+        // 实测会报「下降期指向 Base，Mir::super_target 指向 None」（那条一致性检查
+        // 正是为这类顺序错误准备的）。
         for (target, methods) in std::mem::take(&mut self.pending_extends) {
             if let Some(layout) = mir.types.iter_mut().find(|layout| layout.name == target) {
                 for method in methods {
@@ -736,6 +737,11 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        // `super` 的物化：把父类那份方法按**子类 self** 复制到子类上。
+        //
+        // 排在 extend 合并之后：那时父类的 `MethodDef`（含槽 id、含 extend 追加的
+        // 方法）都在 `mir.types` 里，决议与复制都只需要这一份数据。
+        self.materialize_super_methods(&mut mir)?;
         // 把临时序号的水位交给生成阶段，避免两套计数器撞名。
         mir.temp_watermark = self.temp_seq;
         // 槽类型：把「能从初值形态确定」的那部分填进 MIR。
