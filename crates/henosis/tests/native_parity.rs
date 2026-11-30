@@ -2408,6 +2408,102 @@ fn inherited_method_through_three_levels_runs_three_way() {
     run_three_way("inherited-three-levels", INHERITED_METHOD_THREE_LEVELS);
 }
 
+/// 第二步：**父类字段进子类布局**（字段平铺）。
+///
+/// 第一步只让「继承来的方法」有得调，但那时的方法体一读父类字段就露馅：
+/// `class Dog extends Animal` 的 `hi_cls_Dog` 里没有 `name`，C 报
+/// `no member named name in hi_cls_Dog`、LLVM 报 `类型 Dog 没有字段 name`。
+///
+/// 布局选的是**字段平铺**而不是「结构体首成员是父类」：
+/// - 方法签名恒为 `hi_cls_<声明类>_<method>(hi_cls_<声明类> self, ...)`，
+///   而继承方法已按子类重发一份——平铺时 `self.name` 一个字都不用改写；
+///   首成员形态则要让每个父级字段访问多绕一层 `self.base.name`；
+/// - 平铺与 LLVM 的 `%hi_cls_Dog = type { <父类字段>, <自己字段> }` 同构，
+///   两个后端的字段序号天然一致。
+///
+/// 顺序是「祖先在前、后代在后」，与 `lower` 预扫描的 `construct_fields`
+/// **同一份来源**，所以构造实参按位置落位在两层都成立。
+const INHERITED_FIELDS: &str = r#"class Animal(let name: Text, let age: Integer) {
+    fn describe() -> Text => name
+    fn years() -> Integer => age
+}
+
+class Dog extends Animal {
+    fn speak() -> Text => "Woof"
+}
+
+let d = Dog(name: "Rex", age: 3)
+print(d.describe())
+print(d.years())
+print(d.speak())
+"#;
+
+#[test]
+fn inherited_fields_are_readable_by_inherited_methods() {
+    let expected = henosis::eval::run(INHERITED_FIELDS).expect("解释器执行失败");
+    assert_eq!(
+        expected, "Rex\n3\nWoof\n",
+        "父类字段的语义基准变了：{expected:?}"
+    );
+    run_three_way("inherited-fields", INHERITED_FIELDS);
+}
+
+/// 三层链上的字段继承：`C` 读到最远祖先 `A` 的字段，中间层是纯转发。
+const INHERITED_FIELDS_THREE_LEVELS: &str = r#"class A(let name: Text) {
+    fn hi() -> Text => "A:" + name
+}
+
+class B extends A {
+    fn mid() -> Text => "B"
+}
+
+class C extends B {
+    fn low() -> Text => "C"
+}
+
+let c = C(name: "x")
+print(c.hi())
+print(c.mid())
+print(c.low())
+"#;
+
+#[test]
+fn inherited_fields_through_three_levels() {
+    let expected =
+        henosis::eval::run(INHERITED_FIELDS_THREE_LEVELS).expect("解释器执行失败");
+    assert_eq!(
+        expected, "A:x\nB\nC\n",
+        "三层继承字段的语义基准变了：{expected:?}"
+    );
+    run_three_way("inherited-fields-three-levels", INHERITED_FIELDS_THREE_LEVELS);
+}
+
+/// 子类**自己**新增字段与父类字段共存：平铺后两截都在，且序号不重叠。
+///
+/// 这条钉的是「合并不能把子类自己的字段挤掉」——合并只去重同名，不重排。
+const INHERITED_PLUS_OWN_FIELDS: &str = r#"class Animal(let name: Text) {
+    fn describe() -> Text => name
+}
+
+class Dog(let breed: Text) extends Animal {
+    fn own() -> Text => breed
+}
+
+let d = Dog(name: "Rex", breed: "lab")
+print(d.describe())
+print(d.own())
+"#;
+
+#[test]
+fn inherited_plus_own_fields() {
+    let expected = henosis::eval::run(INHERITED_PLUS_OWN_FIELDS).expect("解释器执行失败");
+    assert_eq!(
+        expected, "Rex\nlab\n",
+        "父类 + 子类字段的语义基准变了：{expected:?}"
+    );
+    run_three_way("inherited-plus-own-fields", INHERITED_PLUS_OWN_FIELDS);
+}
+
 /// 继承环（`class A extends B` / `class B extends A`）：链推导必须停下来。
 ///
 /// 判据不能是「报错」——解释器同样靠 `seen` 截断，三路都是「截断后照常出结果」。

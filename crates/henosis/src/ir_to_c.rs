@@ -795,12 +795,27 @@ impl Generator {
             }
         }
         // 第二遍：回填字段的 C 类型（现在 `param_ctype` 认得所有记录 / 类名了）。
+        //
+        // 类的字段走 `Mir::layout_fields`——**父类链的字段在前、自己的在后**
+        // （字段平铺）。不做这一步的话，`class Dog extends Animal` 的
+        // `hi_cls_Dog` 里没有父类的 `name`，而第一步重发到子类的
+        // `hi_cls_Dog_describe` 方法体里读的正是 `self.name`
+        // ——C 侧直接报 “no member named name in hi_cls_Dog”。
+        //
+        // 顺序与 `lower` 预扫描的 `construct_fields` 是**同一份来源**（同样「祖先在前」），
+        // 所以「构造实参第 index 个 → 字段第 index 个」在两层都成立。
+        //
+        // 记录没有继承：`layout.fields` 就是它的全部字段，不走合并。
         for layout in &mir.types {
             if layout.is_interface {
                 continue;
             }
-            let fields: Vec<(String, String)> = layout
-                .fields
+            let declared = if layout.is_class {
+                mir.layout_fields(&layout.name)
+            } else {
+                layout.fields.clone()
+            };
+            let fields: Vec<(String, String)> = declared
                 .iter()
                 .map(|field| (field.name.clone(), self.param_ctype(field.ty.clone())))
                 .collect();
