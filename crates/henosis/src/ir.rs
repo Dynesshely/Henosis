@@ -642,6 +642,45 @@ pub struct MethodDef {
     pub origin: Origin,
 }
 
+impl MethodDef {
+    /// 这份方法有没有**实现**（体里有语句或块尾表达式）。
+    ///
+    /// 只有声明的接口方法（`interface Shape { fn area() -> Number }`）没有体：
+    /// 接口自己不发方法、继承 / 接口默认两遍也都不复制它（没有体可发）。
+    /// 判据写在 `MethodDef` 上而不是各后端各写一遍——那正是会漂移的地方。
+    pub fn has_body(&self) -> bool {
+        !self.body.stmts.is_empty() || self.body.tail.is_some()
+    }
+}
+
+/// 一条**方法来源**：某个类要从哪儿拿到一份方法（见 `Mir::method_sources`）。
+///
+/// 两个原生后端（C / LLVM）都只按这份计划发射：名字里的 `owner` 恒为**目标类**
+/// （方法体按目标类重发、`self` 落目标类布局），`declared_in` 才是它真正
+/// 声明的地方（祖先类 / 接口）——`super` 决议与报错措辞要的是后者。
+#[derive(Debug, Clone, Copy)]
+pub struct MethodSource<'a> {
+    /// 这条来源要落成的类（生成 `hi_cls_<owner>_<method>` 里的 owner）。
+    pub owner: &'a str,
+    /// 方法体与签名。
+    pub method: &'a MethodDef,
+    /// 声明它的类型：祖先类名，或接口名。
+    pub declared_in: &'a str,
+    /// 是否是接口默认实现（字段引用的重建口径与类方法不同）。
+    pub from_interface: bool,
+}
+
+impl<'a> MethodSource<'a> {
+    /// 是不是目标类**自己**声明的方法（不是继承来的、也不是接口默认实现）。
+    ///
+    /// 两个后端用它区分「第一遍已经发过」与「这一遍是补发的」：类自己的方法
+    /// 由第一遍按声明顺序发（C 侧连没有体的也照发，与旧产物同形），补发的
+    /// 一律要求有体。
+    pub fn is_own(&self) -> bool {
+        !self.from_interface && self.declared_in == self.owner
+    }
+}
+
 /// 模块级变量。
 ///
 /// 今天的两个原生后端用 `hoist_globals` 从函数体里反推「哪些顶层变量被引用过」，
@@ -915,6 +954,95 @@ impl Mir {
             }
         }
         None
+    }
+
+    /// 一个类**要拿到哪些方法**——生成阶段的唯一一份来源推导。
+    ///
+    /// 两个原生后端（C / LLVM）都只按这份计划发射，各自不再写
+    /// 「接口默认方法复制到实现类」「继承方法沿 `extends` 链重发」两个循环。
+    ///
+    /// **为什么必须共享**：这两遍在同一天里已经漂移出真三路不一致——
+    /// 接口默认方法只复制给**直接 `implements` 的类**，而继承重发只读祖先的
+    /// `layout.methods`。于是
+    ///
+    /// ```henosis
+    /// interface I { fn twice() -> Text => "t-default" }
+    /// class Base implements I { }
+    /// class S extends Base { }
+    /// print(S().twice())
+    /// ```
+    ///
+    /// 里 `Base` 有 `hi_cls_Base_twice`，`S` 却没有任何一份：解释器印
+    /// `t-default`（它的 `find_method` 按链查接口），两个后端同声报
+    /// 「尚未支持 `hi_cls_S` 上的方法 `twice`」。
+    ///
+    /// **顺序就是解释器 `eval::Scope::find_method` 的顺序**（同一套判据，
+    /// 不另写一份）：先沿链逐层取类自己的方法（`extend X { … }` 已由下降阶段
+    /// 并进 `layout.methods`，所以它与类方法同层、同顺序），再由近到远逐层取
+    /// `implements` 的接口默认实现。近处胜出，同名只在最高优先级的那一处保留。
+    ///
+    /// 返回的每一条都带 `declared_in`（真正声明它的类或接口）——两个后端生成
+    /// 的符号名里的 `owner` 恒为**目标类**（方法体按目标类重发、self 落目标类布局），
+    /// 而 `super` / 报错措辞要的是「它从哪来」。
+    pub fn method_sources<'a>(&'a self, type_name: &'a str) -> Vec<MethodSource<'a>> {
+        let mut sources: Vec<MethodSource<'_>> = Vec::new();
+        // 链推导也只有一份（见 `extends_chain`）：自己在前、祖先后。
+        let chain = self.extends_chain(type_name);
+        // 第一轮：链上每一层**类自己的方法**（extend 块已并进 methods）。
+        for layer in &chain {
+            // 父类名没有对应布局（写错 / 未声明）：不猜，链到此为止——
+            // 与两个后端原来那两遍的边界一致。
+            let Some(layout) = self.layout(layer) else {
+                break;
+            };
+            for method in &layout.methods {
+                if sources
+                    .iter()
+                    .any(|known| crate::overload::same_fn_name(&known.method.name, &method.name))
+                {
+                    continue;
+                }
+                sources.push(MethodSource {
+                    owner: type_name,
+                    method,
+                    // 取布局自己的名字（借自 `self`），不借本地 `chain` 里的字符串。
+                    declared_in: &layout.name,
+                    from_interface: false,
+                });
+            }
+        }
+        // 第二轮：链上每一层 `implements` 的**接口默认实现**（只认有体的）。
+        //
+        // 这一轮的「沿链」就是本缺陷的修法：默认方法不因为是**父类**实现的
+        // 接口就与子类无关——子类实例一样能调它（解释器正是这么决议的）。
+        for layer in &chain {
+            let Some(layout) = self.layout(layer) else {
+                break;
+            };
+            for interface in &layout.interfaces {
+                let Some(iface) = self.layout(interface) else {
+                    continue;
+                };
+                for method in &iface.methods {
+                    if !method.has_body() {
+                        continue;
+                    }
+                    if sources
+                        .iter()
+                        .any(|known| crate::overload::same_fn_name(&known.method.name, &method.name))
+                    {
+                        continue;
+                    }
+                    sources.push(MethodSource {
+                        owner: type_name,
+                        method,
+                        declared_in: interface,
+                        from_interface: true,
+                    });
+                }
+            }
+        }
+        sources
     }
 
     /// 登记一个槽的类型（下降阶段用）。

@@ -841,20 +841,54 @@ impl Generator {
                 entry.1 = fields;
             }
         }
+        // 方法表：**一份来源推导**（`Mir::method_sources`）决定一个类要拿到哪些方法。
+        //
+        // 这里只做「MIR 计划 → C 方法表」的翻译，**不再自己遍历 `implements` /
+        // `extends`**。那两遍在同一天里漂移成了真三路不一致：接口默认方法只复制给
+        // **直接 implements 的类**，而继承重发只读祖先的 `layout.methods`——
+        // 于是 `class S extends Base` 拿不到 `Base implements I` 的默认方法，
+        // 解释器印 `t-default`、两个后端同声报「尚未支持 `hi_cls_S` 上的方法」。
+        // 判据现在只有 `Mir` 上那一份，LLVM 后端读的是同一个函数（防漂移）。
+        //
+        // 顺序即解释器 `find_method` 的顺序：链上逐层类自己的方法（近的在前）→
+        // 链上逐层 `implements` 的接口默认实现。同名只保留优先级最高的那一条，
+        // 所以每个 `(类, 方法)` 在表里唯一，下面按 `find` 查不会歧义。
         for layout in &mir.types {
-            let is_class = layout.is_class;
-
-            // 方法表：类方法落成 `hi_cls_<Name>_<method>(hi_cls_<Name> self, ...)`。
-            //
-            // **接口自己不发方法**：它的默认方法会分发给每个实现类（见第二遍），
-            // 自己再发一份就成了 `hi_ext_Shape_describe(Shape self)` 这种野生函数。
+            // **接口自己不发方法**：它的默认方法会分发给实现类，自己再发一份就成了
+            // `hi_ext_Shape_describe(Shape self)` 这种野生函数。
             if layout.is_interface {
                 continue;
             }
-            for method in &layout.methods {
+            // 记录没有继承：`layout.methods` 就是它的全部方法
+            // （`extend X { … }` 追加的也在里头），不走链推导。
+            let sources: Vec<(&crate::ir::MethodDef, bool, bool)> = if layout.is_class {
+                mir.method_sources(&layout.name)
+                    .into_iter()
+                    .map(|source| (source.method, source.from_interface, source.is_own()))
+                    .collect()
+            } else {
+                layout.methods.iter().map(|m| (m, false, true)).collect()
+            };
+            for (method, from_interface, is_own) in sources {
+                // 补发的（继承来的 / 接口默认实现）必须有体：没有体就没有可发的实现。
+                // 类自己的方法照旧全发（与旧产物同形），`is_own` 即那条边界。
+                if !is_own && !method.has_body() {
+                    continue;
+                }
+                // 接口默认方法的字段引用要按**实现类**的字段重建：
+                // 接口自己没有字段，它那份 `field_refs` 是空。
+                let field_refs: Vec<(crate::ir::SymbolId, String)> = if from_interface {
+                    layout
+                        .fields
+                        .iter()
+                        .map(|field| (crate::ir::SymbolId(u32::MAX), field.name.clone()))
+                        .collect()
+                } else {
+                    method.field_refs.clone()
+                };
                 self.class_methods.push(crate::ir_to_c::ClassMethod {
                     owner: layout.name.clone(),
-                    is_class,
+                    is_class: layout.is_class,
                     name: method.name.clone(),
                     params: method
                         .params
@@ -862,7 +896,7 @@ impl Generator {
                         .map(|(_, name, ty)| (name.clone(), Self::ctype(ty.clone())))
                         .collect(),
                     ret: Self::ctype(method.ret.clone()),
-                    field_refs: method.field_refs.clone(),
+                    field_refs,
                     param_slots: method.params.clone(),
                     body: method.body.clone(),
                     origin: method.origin.clone(),
@@ -889,124 +923,10 @@ impl Generator {
         // 把类型补进 `slot_types`：`emit_closure` 与闭包原型**同一来源**，
         // 不另开第二个推导。
         self.prepare_map_value_lambdas(mir);
-        // 接口默认方法：第二遍——为每个实现类生成一份 `hi_cls_<Class>_<method>`。
-        // 旧路径的做法是「按实现关系逐类复制」，不是运行时分派。
-        let interfaces: Vec<(String, Vec<crate::ir::MethodDef>)> = mir
-            .types
-            .iter()
-            .filter(|layout| !layout.is_class && !layout.interfaces.is_empty() || !layout.is_class)
-            .filter(|layout| layout.methods.iter().any(|m| !m.body.stmts.is_empty() || m.body.tail.is_some()))
-            .map(|layout| (layout.name.clone(), layout.methods.clone()))
-            .collect();
-        let mut defaults: Vec<ClassMethod> = Vec::new();
-        for layout in &mir.types {
-            if !layout.is_class {
-                continue;
-            }
-            for interface_name in &layout.interfaces {
-                if let Some((_, methods)) = interfaces.iter().find(|(n, _)| n == interface_name) {
-                    for method in methods {
-                        // 类自己实现了同名方法就不用默认方法。
-                        if layout.methods.iter().any(|own| own.name == method.name) {
-                            continue;
-                        }
-                        // 默认方法的字段引用要按**实现类**的字段重建：
-                        // 接口自己没有字段，`field_refs` 为空。
-                        let impl_fields: Vec<(crate::ir::SymbolId, String)> = layout
-                            .fields
-                            .iter()
-                            .map(|field| (crate::ir::SymbolId(u32::MAX), field.name.clone()))
-                            .collect();
-                        defaults.push(ClassMethod {
-                            owner: layout.name.clone(),
-                            is_class: true,
-                            name: method.name.clone(),
-                            params: method
-                                .params
-                                .iter()
-                                .map(|(_, name, ty)| (name.clone(), Self::ctype(ty.clone())))
-                                .collect(),
-                            ret: Self::ctype(method.ret.clone()),
-                            field_refs: impl_fields,
-                            param_slots: method.params.clone(),
-                            body: method.body.clone(),
-                            origin: method.origin.clone(),
-                        });
-                    }
-                }
-            }
-        }
-        // 类的继承方法：第三遍——沿 `extends` 链为子类重发一份父类方法。
-        //
-        // 为什么是「重发」而不是「调用父类那份」：类方法的 self 恒为**声明方法的类**
-        // 的布局（见 `method_prototype`），父类方法签名是
-        // `hi_cls_Animal_describe(hi_cls_Animal self)`。子类实例若直接传进去就是
-        // 把 `hi_cls_Dog` 按值赋给 `hi_cls_Animal` 形参——C 里是**不兼容类型**，
-        // 改指针又要动全部的 self 传参形态。逐子类复制一份、self 落成子类自己，
-        // 与接口默认实现（上面那一遍）**同一套判据**，两个后端也才同构。
-        //
-        // 顺序：接口默认 → 继承 → 类自己的方法。子类**自己实现**的方法优先，
-        // 继承来的只在子类没有同名方法时才补（与接口默认实现同一条判据）。
-        let mut inherited: Vec<ClassMethod> = Vec::new();
-        for layout in &mir.types {
-            if !layout.is_class {
-                continue;
-            }
-            // 链上第一个是子类自己：从父类开始。
-            let chain: Vec<String> = mir
-                .extends_chain(&layout.name)
-                .into_iter()
-                .skip(1)
-                .collect();
-            for base_name in &chain {
-                let Some(base) = mir.layout(base_name) else {
-                    // 父类名没有对应布局（写错 / 未声明）：不猜，链就到此为止。
-                    break;
-                };
-                for method in &base.methods {
-                    // 子类自己（或更近的祖先）已经提供了同名方法就不复制：
-                    // 这条同时实现「子类覆盖」与「最近祖先优先」——遍历从近到远。
-                    let shadowed_by_own = layout
-                        .methods
-                        .iter()
-                        .any(|own| crate::overload::same_fn_name(&own.name, &method.name));
-                    let shadowed_by_nearer = inherited
-                        .iter()
-                        .any(|plan| plan.owner == layout.name
-                            && crate::overload::same_fn_name(&plan.name, &method.name));
-                    if shadowed_by_own || shadowed_by_nearer {
-                        continue;
-                    }
-                    // 只有声明没有实现的方法（抽象方法）不复制：没有体可发。
-                    if method.body.stmts.is_empty() && method.body.tail.is_none() {
-                        continue;
-                    }
-                    inherited.push(ClassMethod {
-                        owner: layout.name.clone(),
-                        is_class: true,
-                        name: method.name.clone(),
-                        params: method
-                            .params
-                            .iter()
-                            .map(|(_, name, ty)| (name.clone(), Self::ctype(ty.clone())))
-                            .collect(),
-                        ret: Self::ctype(method.ret.clone()),
-                        // 方法体不变，字段引用也原样带过来：第二步（父类字段进子类
-                        // 布局）之前，子类布局里只认自己声明的字段，`emit_class_method`
-                        // 查不到就按 `hi_int` 兜底——那是既有的兜底行为，不在这一步改。
-                        field_refs: method.field_refs.clone(),
-                        param_slots: method.params.clone(),
-                        body: method.body.clone(),
-                        origin: method.origin.clone(),
-                    });
-                }
-            }
-        }
-        // 接口默认方法 + 继承方法排在类自己的方法**之前**（旧路径的顺序）。
-        let own = std::mem::take(&mut self.class_methods);
-        self.class_methods.extend(defaults);
-        self.class_methods.extend(inherited);
-        self.class_methods.extend(own);
+        // 旧的「第二遍：接口默认方法」「第三遍：继承方法沿 `extends` 链重发」
+        // 已合并进上面那一份 `Mir::method_sources` 计划——两遍各自只看半边来源
+        // 正是本缺陷的根因（接口默认方法只认直接 implements，继承重发只认
+        // `layout.methods`），分成两遍时子类永远拿不到父类实现的接口默认方法。
         // 先登记全局类型与名字，再决定谁提升。
         //
         // 闭包绑定的顶层槽（`let add = (a, b) => ...`）**不提升**：它们在产物里根本

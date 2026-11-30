@@ -2855,4 +2855,187 @@ fn inherited_cycle_terminates_three_way() {
     run_three_way("inherited-cycle", INHERITED_CYCLE);
 }
 
+/// 接口默认方法**随继承传递**（s7，2026-11-30 的真三路不一致）。
+///
+/// 缺陷原貌：
+///
+/// ```henosis
+/// interface I { fn twice() -> Text => "t-default" }
+/// class Base implements I { }
+/// class S extends Base { }
+/// print(S().twice())
+/// ```
+///
+/// 解释器印 `t-default`，两个原生后端同声报
+/// 「尚未支持 `hi_cls_S` 上的方法 `twice`」——退出码 1、无产物。
+///
+/// 根因是**两遍各只看半边来源**：接口默认方法那一遍只遍历目标类自己的
+/// `layout.interfaces`（直接 `implements` 的），继承重发那一遍只读祖先的
+/// `layout.methods`。`Base` 于是有 `hi_cls_Base_twice`，`S` 一份也没有。
+///
+/// 修法：两遍合成 `Mir::method_sources` 的**一份**推导（顺序 = 解释器
+/// `find_method`：链上逐层类方法 → 链上逐层 `implements` 的默认实现），
+/// 两个后端读同一个函数。
+const INHERITED_INTERFACE_DEFAULT: &str = r#"interface I {
+    fn twice() -> Text => "t-default"
+}
+
+class Base implements I { }
+class S extends Base { }
+
+print(S().twice())
+print(Base().twice())
+"#;
+
+#[test]
+fn interface_default_method_is_inherited_three_way() {
+    let expected = henosis::eval::run(INHERITED_INTERFACE_DEFAULT).expect("解释器执行失败");
+    assert_eq!(
+        expected, "t-default\nt-default\n",
+        "接口默认方法随继承传递的语义基准变了：{expected:?}"
+    );
+    run_three_way("inherited-interface-default", INHERITED_INTERFACE_DEFAULT);
+}
+
+/// 多层链：默认方法从最远祖先 `implements` 的接口一路传下来
+/// （`C extends B extends A`，`A implements I`）。
+const INHERITED_INTERFACE_DEFAULT_THREE_LEVELS: &str = r#"interface I {
+    fn twice() -> Text => "t-default"
+}
+
+class A implements I { }
+class B extends A { }
+class C extends B { }
+
+print(C().twice())
+print(B().twice())
+print(A().twice())
+"#;
+
+#[test]
+fn interface_default_method_through_three_levels_three_way() {
+    let expected =
+        henosis::eval::run(INHERITED_INTERFACE_DEFAULT_THREE_LEVELS).expect("解释器执行失败");
+    assert_eq!(
+        expected, "t-default\nt-default\nt-default\n",
+        "多层链上的接口默认方法语义变了：{expected:?}"
+    );
+    // 三路（解释器 / C / LLVM）逐字节一致，含「更近的类自己没覆盖」这一条。
+    run_three_way(
+        "inherited-interface-default-three-levels",
+        INHERITED_INTERFACE_DEFAULT_THREE_LEVELS,
+    );
+}
+
+/// 子类自己覆盖：调自己的那一份，父类仍是默认实现。
+const INHERITED_INTERFACE_DEFAULT_OVERRIDDEN: &str = r#"interface I {
+    fn twice() -> Text => "t-default"
+}
+
+class Base implements I { }
+class S extends Base {
+    fn twice() -> Text => "own"
+}
+
+print(S().twice())
+print(Base().twice())
+"#;
+
+#[test]
+fn inherited_interface_default_is_overridden_by_subclass_three_way() {
+    let expected =
+        henosis::eval::run(INHERITED_INTERFACE_DEFAULT_OVERRIDDEN).expect("解释器执行失败");
+    assert_eq!(
+        expected, "own\nt-default\n",
+        "子类覆盖接口默认方法的语义基准变了：{expected:?}"
+    );
+    run_three_way(
+        "inherited-interface-default-overridden",
+        INHERITED_INTERFACE_DEFAULT_OVERRIDDEN,
+    );
+}
+
+/// 优先级：**父类自己的类方法**胜过子类新 `implements` 的接口默认方法。
+///
+/// 这条钉的是两遍合并后的**顺序**——要是先取接口默认方法、再取链上类方法，
+/// 这里就会印 `iface`，而解释器（`find_method`：先链上类方法、后接口）
+/// 印 `base`。判据抽到 `Mir::method_sources` 后仍然按这个顺序，
+/// 两个后端才不会各自挑到不同的那一份。
+const PARENT_CLASS_METHOD_BEATS_CHILD_INTERFACE_DEFAULT: &str = r#"interface I {
+    fn twice() -> Text => "iface"
+}
+
+class Base {
+    fn twice() -> Text => "base"
+}
+
+class S extends Base implements I { }
+
+print(S().twice())
+"#;
+
+#[test]
+fn parent_class_method_beats_child_interface_default_three_way() {
+    let expected = henosis::eval::run(PARENT_CLASS_METHOD_BEATS_CHILD_INTERFACE_DEFAULT)
+        .expect("解释器执行失败");
+    assert_eq!(
+        expected, "base\n",
+        "父类类方法与子类接口默认方法的优先级变了：{expected:?}"
+    );
+    run_three_way(
+        "parent-class-method-beats-child-interface-default",
+        PARENT_CLASS_METHOD_BEATS_CHILD_INTERFACE_DEFAULT,
+    );
+}
+
+/// 继承来的默认方法体里**裸方法名调用**照样成立（默认方法之间互调）。
+///
+/// 与 `bare-call-in-interface-default` 同一条语义，只是接收者换成了子类：
+/// 默认方法 `greet` 里的 `name()` 必须也随继承一起到达 `S`，
+/// 否则这里会变成「C / LLVM 报 `尚未支持 hi_cls_S 上的方法 name`」。
+const INHERITED_INTERFACE_DEFAULT_CALLS_DEFAULT: &str = r#"interface Greeter {
+    fn name() -> Text => "base"
+    fn greet() -> Text => "hi " + name()
+}
+
+class Base implements Greeter { }
+class S extends Base { }
+
+print(S().greet())
+"#;
+
+#[test]
+fn inherited_interface_default_body_calls_its_sibling_three_way() {
+    let expected = henosis::eval::run(INHERITED_INTERFACE_DEFAULT_CALLS_DEFAULT)
+        .expect("解释器执行失败");
+    assert_eq!(
+        expected, "hi base\n",
+        "继承来的默认方法体内的裸调用语义变了：{expected:?}"
+    );
+    run_three_way(
+        "inherited-interface-default-bare-call",
+        INHERITED_INTERFACE_DEFAULT_CALLS_DEFAULT,
+    );
+}
+
+/// 负向：接口默认方法**不跨无继承关系的类**传递。
+///
+/// `Other` 实现了 `I`，但 `S extends Base` 与那条链毫无关系——
+/// 三路都必须拒绝，且不能一边拒绝一边静默给出别的值。
+#[test]
+fn interface_default_is_not_inherited_across_an_unrelated_chain() {
+    let src = "interface I {\n    fn twice() -> Text => \"t-default\"\n}\n\nclass Other implements I { }\nclass Base { }\nclass S extends Base { }\n\nprint(S().twice())\n";
+    let error = henosis::eval::run(src).expect_err("解释器必须拒绝无继承关系上的默认方法调用");
+    assert!(
+        error.message.contains("twice"),
+        "解释器的措辞变了：{}",
+        error.message
+    );
+    let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
+    let c = henosis::ir_to_c::compile(&mir).expect_err("C 后端必须拒绝：S 上没有 twice");
+    assert!(c.contains("twice"), "C 侧措辞没提到那个方法：{c}");
+    let ll = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 后端必须拒绝：S 上没有 twice");
+    assert!(ll.contains("twice"), "LLVM 侧措辞没提到那个方法：{ll}");
+}
+
 
