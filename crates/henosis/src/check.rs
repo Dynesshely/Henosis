@@ -1672,6 +1672,15 @@ fn loosen_integral_literal(actual: &Vty, expr: &Node) -> Vty {
         actual.clone()
     }
 }
+
+/// 函数值类型的**名字**：`let f: Function = add` / `List<Function>` 里的那个 `Function`。
+///
+/// 它不是内建类型（不在 `parser::describe_json` 的 `builtin_types`、也不在
+/// `semantic::BUILTIN_TYPES` 里）：那两个表是「有成员方法、能被当接收者」的类型，
+/// `Function` 没有自己的方法，它只是函数值形状的上界。写进那两张表反而会改变
+/// 编辑器的类型高亮与补全面，与这条规则的语义不符。
+pub(crate) const FUNCTION_TYPE_NAME: &str = "Function";
+
 /// `actual` 能不能当成 `expected` 用（类型标注 / 返回标注 / 实参位置的唯一判据）。
 ///
 /// 具名类型不是只比字符串相等：`env` 里带着声明处的 implements / extends 关系，
@@ -1705,6 +1714,22 @@ fn is_sub_vty(actual: &Vty, expected: &Vty, env: &TyEnv) -> bool {
         // 具名类型沿**声明处的** implements / extends 关系判断（含传递）。
         // 以前只比字符串相等，于是「接口引用 = 实现类实例」被误报成类型错误。
         (Vty::Named(a), Vty::Named(b)) => env.named_is_sub(a, b),
+        // `Function` 是**函数值类型的上界**：任何函数值都能当它用，别的都不行。
+        //
+        // 为什么需要：语言里的函数是一等公民（0003「函数视作由代码组成的数据，
+        // 可入容器、可比较、可序列化」），而 `List<Function>` 是「函数列表」的
+        // **唯一写法**——没有这条，`let ops: List<Function> = [totalOf, o => o.total]`
+        // 会被报成标注错误，那条设计目标就没有对应的类型语法。
+        //
+        // 为什么只放开这一个方向、只认这一个名字：
+        // - 本臂的 `actual` 被钉死成 `Vty::Fn`，所以 `let n: Function = 42` /
+        //   `= "abc"` / `= R(x: 1)` 仍然走 `_ => false`（下面有单测钉住）；
+        // - 不让 `Function` 进 `builtin_types` / `BUILTIN_TYPES`（它不是普通内建类型，
+        //   只是函数值形状的名字），也不让 `Named(x) -> Named("Function")` 放行——
+        //   否则任何具名类型都能冒充函数值，"万能类型"就是这么打开的；
+        // - 反方向（`let x: Integer = add`）不走本臂：expected 是 Integer 不是 Function，
+        //   仍按「形状不相容」报错。
+        (Vty::Fn { .. }, Vty::Named(name)) if name == FUNCTION_TYPE_NAME => true,
         // 函数值只在「形状完全相同」时相容：参数与返回都要逐项相容（逆变不做，
         // 本阶段没有函数子类型这个概念）。
         (
@@ -3915,6 +3940,107 @@ mod typing_tests {
         let found = messages(src);
         assert!(found.iter().any(|m| m.contains("标注为 B")), "{found:?}");
     }
+
+    // ---- `Function`：函数值类型的上界（List<Function> 是「函数列表」的唯一写法）----
+    //
+    // 这张表是**双向**的：三条该过、三条该拒。只验「该过的过了」挡不住
+    // 「Function 变成接受一切的万能类型」——那会把所有标注检查一起绕过。
+
+    /// 过：具名函数当值赋给 `Function`。
+    #[test]
+    fn function_type_accepts_a_named_function_value() {
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nlet f: Function = add\n";
+        let found = messages(src);
+        assert!(found.is_empty(), "函数值赋给 Function 不该报错：{found:?}");
+    }
+
+    /// 过：`List<Function>` 是「函数列表」的唯一写法（examples/basic/12 第 26 行）。
+    ///
+    /// 元素是「具名函数 + lambda」的混合——正是示例里那行的形状。lambda 的形状静态
+    /// 推不出来（`Vty::Unknown`，与 `closures_and_quotes_stay_unknown` 同口径），
+    /// 所以列表元素类型由具名函数那条定，再按 `Function` 判相容。
+    ///
+    /// 注明一条**没做**的：两条**形状不同**的具名函数放同一个列表（`[add, neg]`）仍会
+    /// 撞上「列表元素类型不一致」——那条规则只看元素、不看标注，是独立的一处行为，
+    /// 本次不动它（改它要动 `walk_typing` 的 List 分支去感知父级标注）。
+    #[test]
+    fn function_type_accepts_a_list_of_mixed_function_values() {
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nlet ops: List<Function> = [add, x => 0 - x]\n";
+        let found = messages(src);
+        assert!(found.is_empty(), "List<Function> 收函数值不该报错：{found:?}");
+    }
+
+    /// 过：实参位置同样认 `Function`（本条同时钉住另一条路径：形参标注 vs 传入值）。
+    #[test]
+    fn function_type_accepts_a_function_value_as_an_argument() {
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nfn pick(f: Function) -> Integer => 1\nprint(pick(f: add))\n";
+        let found = messages(src);
+        assert!(found.is_empty(), "函数值当实参传给 Function 形参不该报错：{found:?}");
+    }
+
+    /// 拒：标量不是函数值。这条一旦放行，`Function` 就是万能类型。
+    #[test]
+    fn function_type_rejects_an_integer_literal() {
+        let found = messages("let n: Function = 42\n");
+        assert!(
+            found.iter().any(|m| m.contains("标注为 Function")),
+            "整数赋给 Function 必须报错：{found:?}"
+        );
+    }
+
+    /// 拒：文本不是函数值。
+    #[test]
+    fn function_type_rejects_text() {
+        let found = messages("let s: Function = \"abc\"\n");
+        assert!(
+            found.iter().any(|m| m.contains("标注为 Function")),
+            "文本赋给 Function 必须报错：{found:?}"
+        );
+    }
+
+    /// 拒：记录（以及任何具名类型）不是函数值。
+    ///
+    /// 这条是「防止函数值名字变成万能类型」的关键：如果把规则写成
+    /// `Named(_) -> Named("Function")`，下面这些全都会静默放行。
+    #[test]
+    fn function_type_rejects_a_record_value() {
+        let src = "record R {\n    x: Integer\n}\nlet r: Function = R(x: 1)\n";
+        let found = messages(src);
+        assert!(
+            found.iter().any(|m| m.contains("标注为 Function")),
+            "记录赋给 Function 必须报错：{found:?}"
+        );
+    }
+
+    /// 拒：列表元素也走同一条判据——`List<Function>` 里塞非函数要报。
+    #[test]
+    fn function_type_rejects_non_function_list_elements() {
+        let found = messages("let ops: List<Function> = [1, 2]\n");
+        assert!(
+            found.iter().any(|m| m.contains("标注为 List<Function>")),
+            "非函数进 List<Function> 必须报错：{found:?}"
+        );
+    }
+
+    /// 反方向：函数值不能赋给**别的**具名类型。
+    ///
+    /// `Function` 只是「函数值能去哪」的一个上界，不是「具名类型都能收函数值」的通行证。
+    #[test]
+    fn function_value_does_not_satisfy_an_unrelated_named_type() {
+        let src = "interface Showable {\n    fn show() -> Integer\n}\nfn add(a: Integer, b: Integer) -> Integer => a + b\nlet x: Showable = add\n";
+        let found = messages(src);
+        assert!(
+            found.iter().any(|m| m.contains("标注为 Showable")),
+            "函数值赋给无关的具名类型必须报错：{found:?}"
+        );
+        // 文本同理（非具名但同样不是函数值）
+        let found = messages("fn add(a: Integer, b: Integer) -> Integer => a + b\nlet t: Text = add\n");
+        assert!(
+            found.iter().any(|m| m.contains("标注为 Text")),
+            "函数值赋给 Text 必须报错：{found:?}"
+        );
+    }
+
     #[test]
     fn integer_flows_into_number() {
         assert!(messages("let n: Number = 1\n").is_empty());
