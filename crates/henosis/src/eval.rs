@@ -3163,6 +3163,17 @@ fn node_span(node: &Node) -> usize {
         // 重载：按运行期 Value 的类别决议签名（规则与静态侧一致：只做精确匹配，
         // 不做隐式提升）。同名只有一条声明时保持原行为，不引入新的拒绝。
         let lookup = crate::overload::canonical_fn_name(&name);
+        // 方法体里的**裸方法名**：`fn twice() => "{greet()} {greet()}"`。
+        //
+        // 顶层函数优先（顺序见下面 `self.fns` 那一段），没有同名顶层函数时回退到
+        // 当前接收者类型的方法决议。回退放在这里、而不是复用后面对顶层函数那一整段：
+        // 形参对齐 / 默认值那套对方法是另一条路（方法走 `call_method`，要绑字段、
+        // 要压 `super` 的 owner 栈），两者共用会把两条路搅在一起。
+        if !self.fns.contains_key(&lookup) {
+            if let Some(value) = self.call_method_by_bare_name(node.start, &name, &args)? {
+                return Ok(value);
+            }
+        }
         let index = {
             let Some(declarations) = self.fns.get(&lookup) else {
                 return Err(self.err(node.start, format!("未定义的函数 {name}")));
@@ -3601,6 +3612,38 @@ impl<'a> Interp<'a> {
             .cloned()
             .unwrap_or_else(|| owner.clone());
         self.call_method(&parent_owner, &method, fields, args, node.start)
+    }
+
+    /// 方法体里的**裸方法名调用**（`fn twice() => "{greet()}"`）决议到方法。
+    ///
+    /// 判据**不在这里另写一份**：接收者类型取 `method_owner` 栈顶——那正是
+    /// `call_method` 压进去的「接收者声明的类型」，也就是成员调用 `a.m()` 交给
+    /// `find_method` 的那个 `type_name`。于是「接口默认方法里调本接口方法」与
+    /// 「普通类的方法之间互调」走的是**同一条**决议（自己 → 父类链 → extend →
+    /// 接口默认实现），没有第二条「方法体专用」的查找顺序。
+    ///
+    /// 动态派发是这条判据的副产品、不是额外逻辑：`Sub().twice()` 里 `call_method`
+    /// 压的 owner 是**接收者实例的类型** `Sub`（不是方法定义处的 `Greeter`），
+    /// 所以 `twice` 体的 `greet()` 先命中 `Sub::greet`——与 Java / Kotlin 的
+    /// default method 一致。接口自己那份 `greet` 只在实现类没有覆盖时才胜出。
+    ///
+    /// 方法体之外（`method_owner` 为空）返回 `None`，调用点照旧报「未定义的函数」：
+    /// 顶层作用域里的裸名就是顶层函数，不因为某个类里有同名方法就改变含义。
+    fn call_method_by_bare_name(
+        &mut self,
+        start: usize,
+        name: &str,
+        args: &[Value],
+    ) -> R<Option<Value>> {
+        let Some(owner) = self.method_owner.last().cloned() else {
+            return Ok(None);
+        };
+        let Some(method) = self.find_method(&owner, name) else {
+            return Ok(None);
+        };
+        // 接收者字段取同层 `method_receiver`：裸名调用的接收者就是 `this`。
+        let fields = self.method_receiver.last().cloned().unwrap_or_default();
+        self.call_method(&owner, &method, fields, args.to_vec(), start).map(Some)
     }
 
     /// 从 `type_name` 的**父类**开始沿链找方法（跳过自己）。`super` 专用。
@@ -6735,6 +6778,59 @@ Log.info("paid", { "amount": "42" })
     fn interface_default_and_extend_methods() {
         let src = "interface Shape {\n    fn describe() -> String => \"shape\"\n}\nclass Circle(let r: Integer) implements Shape {\n    fn area() -> Integer => r * r\n}\nextend Circle {\n    fn twice() -> Integer => 2\n}\nlet c = Circle(r: 3)\nprint(c.describe())\nprint(c.area())\nprint(c.twice())\n";
         assert_eq!(out(src), "shape\n9\n2\n");
+    }
+
+    /// 接口默认方法里写**裸方法名**：决议到同接口的默认方法，实现类覆盖则调实现类那份。
+    ///
+    /// 缺陷原貌（2026-11-30）：`twice()` 里的 `greet()` 被当成顶层函数，
+    /// 在 `eval_call` 的 `self.fns` 查表处报「未定义的函数 greet」——而 `greet`
+    /// 就写在同一个接口的第 2 行。普通类内部的互调同样如此（见下一条），
+    /// 接口只是把缺口暴露得最明显的地方。
+    ///
+    /// 判据复用 `find_method`：接收者类型取 `method_owner` 栈顶，即 `call_method`
+    /// 压进去的**接收者实例类型**。所以动态派发是这条判据的副产品——
+    /// `Sub().twice()` 压的是 `Sub`，`greet()` 先命中 `Sub::greet`（Java / Kotlin 语义）。
+    #[test]
+    fn interface_default_method_calls_sibling_method_by_bare_name() {
+        let src = "interface Greeter {\n    fn greet() -> Text => \"hello\"\n    fn twice() -> Text => \"{greet()} {greet()}\"\n}\nclass Sub implements Greeter {\n    fn greet() -> Text => \"sub\"\n}\nprint(Sub().twice())\n";
+        // 实现类覆盖了 `greet`：动态派发到 `Sub::greet`，与 Java / Kotlin 的 default method 一致。
+        assert_eq!(out(src), "sub sub\n");
+    }
+
+    /// 实现类**没有**覆盖时，裸名落回接口自己的默认实现。
+    #[test]
+    fn interface_default_method_bare_call_falls_back_to_the_default() {
+        let src = "interface Greeter {\n    fn greet() -> Text => \"hello\"\n    fn twice() -> Text => \"{greet()} {greet()}\"\n}\nclass Plain implements Greeter {\n}\nprint(Plain().twice())\n";
+        assert_eq!(out(src), "hello hello\n");
+    }
+
+    /// 普通类的方法之间互调同一判据：不是给接口开的特例。
+    #[test]
+    fn class_method_calls_sibling_method_by_bare_name() {
+        let src = "class A {\n    fn greet() -> Text => \"hi\"\n    fn twice() -> Text => \"{greet()}!\"\n}\nprint(A().twice())\n";
+        assert_eq!(out(src), "hi!\n");
+    }
+
+    /// **顶层函数优先**：同名顶层函数存在时，裸名仍然是那个函数。
+    ///
+    /// 这条钉住「不给既有程序改语义」——方法体里的裸名以前解析到顶层函数，
+    /// 加了方法回退之后不能反把既有调用抢走。
+    #[test]
+    fn bare_name_prefers_a_top_level_function_over_a_method() {
+        let src = "fn greet() -> Text => \"top\"\nclass A {\n    fn greet() -> Text => \"hi\"\n    fn twice() -> Text => \"{greet()}!\"\n}\nprint(A().twice())\n";
+        assert_eq!(out(src), "top!\n");
+    }
+
+    /// 方法体**之外**的裸名照旧是顶层函数：方法体里的同名方法不影响顶层作用域。
+    #[test]
+    fn bare_name_outside_a_method_still_reports_an_undefined_function() {
+        let src = "class A {\n    fn greet() -> Text => \"hi\"\n}\ngreet()\n";
+        let error = run(src).expect_err("顶层裸名不该找到方法");
+        assert!(
+            error.message.contains("未定义的函数 greet"),
+            "实得：{}",
+            error.message
+        );
     }
 
     /// 构造的**位置实参按声明顺序**绑定字段：`P(1, 2)` → `x = 1, y = 2`。
