@@ -981,20 +981,6 @@ impl<'a> Lowerer<'a> {
         })
     }
 
-    /// `self` / `this` 在方法体里：`super.m()` 的接收者就是当前实例。
-    ///
-    /// 与 `this_field_slot` 的分工：那里管 `this.<字段>`（落到字段槽），
-    /// 这里管**裸 `self`**（整套实例，交给父类版本的方法）。
-    ///
-    /// 判据是「当前确实在一个类的方法体里」（`method_owner` 非空）：
-    /// 方法体之外写 `self` 与写 `this` 一样落到「未定义的变量」。
-    fn self_value(&self, node: &Node) -> Option<Value> {
-        if node.kind != NodeKind::Name || node.text.as_deref() != Some("self") {
-            return None;
-        }
-        self.method_owner.as_ref().map(|_| Value::SelfValue)
-    }
-
     /// `this.<字段>` 落到哪个槽：0006 的「方法体内字段直接可见（隐式 this）」的显式写法。
     ///
     /// `this` **不是变量**：下降从来没绑过它，唯一成立的形态就是方法体里的字段访问。
@@ -1056,7 +1042,13 @@ impl<'a> Lowerer<'a> {
         if let Some(body) = node.children.iter().find(|child| child.kind == NodeKind::Block) {
             for item in &body.children {
                 if item.kind == NodeKind::Fn {
-                    methods.push(self.lower_method_with_fields(item, &fields)?);
+                    // `extend` 方法体里也能写 `super`（解释器的 `method_owner` 在
+                    // extend 方法里同样是目标类型名）：owner 落成 `target`，于是
+                    // `super` 的决议与「在类型体里写」完全同一条。
+                    let saved_owner = std::mem::replace(&mut self.method_owner, Some(target.clone()));
+                    let lowered = self.lower_method_with_fields(item, &fields);
+                    self.method_owner = saved_owner;
+                    methods.push(lowered?);
                 }
             }
         }
@@ -2598,11 +2590,6 @@ impl<'a> Lowerer<'a> {
         match node.kind {
             NodeKind::Literal => self.lower_literal(node),
             NodeKind::Name => {
-                // `self` 不是变量：方法体里它就是整套实例（`super.m()` 的接收者）。
-                // 必须**先于**作用域查找——否则它会落到「未定义的变量 self」。
-                if let Some(value) = self.self_value(node) {
-                    return Ok(value);
-                }
                 let name = node
                     .text
                     .clone()
