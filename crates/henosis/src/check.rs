@@ -68,6 +68,8 @@ pub enum CheckCode {
     DefaultCitesParam,
     /// 非 void 函数没有写返回类型标注（语言规则见 0039）
     MissingReturnType,
+    /// 标识符里连字符与下划线相邻：编码后可能与另一个名字撞成同一个产物符号
+    AmbiguousIdentifier,
 }
 
 impl CheckCode {
@@ -98,6 +100,7 @@ impl CheckCode {
             CheckCode::ArgTypeMismatch => "E-ARG-TYPE",
             CheckCode::DefaultCitesParam => "E-DEFAULT-PARAM",
             CheckCode::MissingReturnType => "E-RETURN-TYPE",
+            CheckCode::AmbiguousIdentifier => "E-IDENT-AMBIGUOUS",
         }
     }
 }
@@ -322,16 +325,15 @@ pub fn check(root: &Node, table: &SymbolTable) -> Vec<CheckError> {
     );
     errors.extend(question_errors);
     errors.extend(typing_check(root));
-    // 分区循环的编译期规则（0031 D7.1 / D7.2）：与语义收口一起落地
-    check_partitions(root, &mut errors);
+    // 下降之前就必须跑完的规则（标识符混排 / 分区循环 / 返回类型标注）。
+    // **判据只有 `pre_lower_errors` 这一处**：`lower_source` 入口与 `henosis build`
+    // 都指向它，不在别处另抄一份。
+    errors.extend(pre_lower_errors(root));
     // 元组解构的编译期规则（0004「元组」）：个数不匹配必须在编译期报，不是运行期
     errors.extend(tuple_errors(root));
     // 形参默认值引用了本函数的形参：默认值在调用点求值，那里没有形参的绑定。
     // 判据与下降 / 解释器共用 `default_referencing_param`，文案共用 `default_param_message`。
     default_param_errors(root, &mut errors);
-    // 非 void 函数必须写返回类型标注（0039）。与 `lower` 共用 `missing_return_type_errors`：
-    // 同一条规则不在两处各写一份。
-    errors.extend(missing_return_type_errors(root));
     errors
 }
 
@@ -591,6 +593,79 @@ fn walk_missing_returns(node: &Node, voids: &HashSet<usize>, errors: &mut Vec<Ch
     for child in &node.children {
         walk_missing_returns(child, voids, errors);
     }
+}
+
+/// 名字编码要改写的节点类型——**与 `names.rs` 的 `rewrites` 同表**。
+///
+/// 那张表在 `names.rs` 里是私有的（编码只在 `encode_tree` 里做），这里镜像一份是为了
+/// 能在下降**之前**用 AST 上的节点位置报错。改一边必须同步另一边；判据是
+/// `names::encode_tree` 与 `Lowerer::encode_mir_names` 是否还覆盖同一批名字。
+fn identifier_nodes(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Fn
+            | NodeKind::Decl
+            | NodeKind::Param
+            | NodeKind::Name
+            | NodeKind::Member
+            | NodeKind::Field
+            | NodeKind::Pattern
+            | NodeKind::Class
+            | NodeKind::Record
+            | NodeKind::Interface
+            | NodeKind::Extend
+            | NodeKind::Type
+            | NodeKind::Implements
+            | NodeKind::Extends
+            | NodeKind::ForClause
+            | NodeKind::DefaultValue
+    )
+}
+
+/// 标识符编码的单射性规则：连字符与下划线相邻的混排（`a-_b` / `a_-b` / `a--b`）
+/// 会被 `names::encode_ident` 抹平成与另一个名字相同的产物符号。
+///
+/// **判据只有这一处**。原先它在 `lower.rs`（`lower::check_before_lowering`），只有
+/// 下降路线跑它，于是 `henosis check` / `run` 放过而 `build` 拒绝——同一个程序两条结论。
+/// 现在 `check::check` 通过 `pre_lower_errors` 调用它，四条路（check / build / run /
+/// 直接 `lower_source`）共用同一份判据与同一句文案（文案来自 `names::ambiguity_message`）。
+pub fn ambiguous_identifier_errors(root: &Node) -> Vec<CheckError> {
+    fn walk(node: &Node, errors: &mut Vec<CheckError>) {
+        if identifier_nodes(node.kind)
+            && let Some(text) = node.text.as_deref()
+            && crate::names::is_ambiguous(text)
+        {
+            errors.push(CheckError {
+                start: node.start,
+                end: node.end.max(node.start + 1),
+                code: CheckCode::AmbiguousIdentifier,
+                message: crate::names::ambiguity_message(text),
+            });
+        }
+        for child in &node.children {
+            walk(child, errors);
+        }
+    }
+    let mut errors = Vec::new();
+    walk(root, &mut errors);
+    errors
+}
+
+/// 下降**之前**就必须跑完的编译期规则（`run` / `build` / `check` 共用的最小集）：
+///
+/// 1. 标识符混排（名字编码的单射性，`ambiguous_identifier_errors`）；
+/// 2. 分区循环（0031 D7.1 / D7.2，`partition_errors`）；
+/// 3. 非 void 函数必须写返回类型标注（0039，`missing_return_type_errors`）。
+///
+/// 三条都是「两个旧直译后端在生成前都会跑」的规则，**判据只有这一处**：
+/// - `check::check` 把它并进去，于是 `henosis check` / `lint` / LSP / `run` 全都有；
+/// - `lower::check_before_lowering` 只调它、再把 token 下标换算成行号；
+/// - `henosis build` 在下降之前跑完整 `check::check`，不再另开「只跑三条」的第二套门。
+pub fn pre_lower_errors(root: &Node) -> Vec<CheckError> {
+    let mut errors = ambiguous_identifier_errors(root);
+    check_partitions(root, &mut errors);
+    errors.extend(missing_return_type_errors(root));
+    errors
 }
 
 #[derive(Debug, Default)]
