@@ -2251,6 +2251,87 @@ fn super_resolves_onto_extend_methods_three_way() {
     run_three_way("super-onto-extend", SUPER_ONTO_EXTEND_METHOD);
 }
 
+/// 接口默认方法里写**裸方法名**：调同接口的另一个方法。
+///
+/// 缺陷原貌（2026-11-30）：`twice()` 里的 `greet()` 被下降成顶层函数调用，
+/// 两个后端都报「未知函数 greet」——而 `greet` 就写在同一个接口的第 2 行。
+/// 解释器此前同样不支持（`34d1bd7` 修的是它），三路一起缺。
+///
+/// 判据：接收者类型取 `method_owner` 栈顶（`call_method` 压进去的**接收者实例类型**），
+/// 于是实现类覆盖 `greet` 时调的是实现类的（动态派发，与 Java / Kotlin 的 default method 一致）。
+const BARE_CALL_IN_INTERFACE_DEFAULT: &str = r#"interface Greeter {
+    fn greet() -> Text => "hello"
+    fn twice() -> Text => "{greet()} {greet()}"
+}
+
+class Sub implements Greeter {
+    fn greet() -> Text => "sub"
+}
+
+class Plain implements Greeter {
+}
+
+print(Sub().twice())
+print(Plain().twice())
+"#;
+
+#[test]
+fn bare_method_call_inside_interface_default_runs_three_way() {
+    let expected =
+        henosis::eval::run(BARE_CALL_IN_INTERFACE_DEFAULT).expect("解释器执行失败");
+    assert_eq!(
+        expected, "sub sub\nhello hello\n",
+        "接口默认方法内裸名调用的语义基准变了：{expected:?}"
+    );
+    run_three_way("bare-call-in-interface-default", BARE_CALL_IN_INTERFACE_DEFAULT);
+}
+
+/// 普通类的方法之间互调：同一判据，不是给接口开的特例。
+///
+/// 缺陷原貌与上面同一条路：`eval_call` 的裸名分支根本不查方法。
+const BARE_CALL_IN_CLASS_METHOD: &str = r#"class A {
+    fn greet() -> Text => "hi"
+    fn twice() -> Text => "{greet()}!"
+}
+
+print(A().twice())
+"#;
+
+#[test]
+fn bare_method_call_inside_class_method_runs_three_way() {
+    let expected = henosis::eval::run(BARE_CALL_IN_CLASS_METHOD).expect("解释器执行失败");
+    assert_eq!(
+        expected, "hi!\n",
+        "类方法内裸名调用的语义基准变了：{expected:?}"
+    );
+    run_three_way("bare-call-in-class-method", BARE_CALL_IN_CLASS_METHOD);
+}
+
+/// **顶层函数优先**：方法体里的裸名只要是顶层函数，就不能被方法抢走。
+///
+/// 这条钉的是「向后兼容钉死的顺序」：方法体里的裸名以前解析到顶层函数，
+/// 加了方法回退之后不能反过来让既有程序静默改语义。
+const BARE_NAME_PREFERS_TOP_LEVEL_FUNCTION: &str = r#"fn greet() -> Text => "top"
+
+class A {
+    fn greet() -> Text => "hi"
+    fn twice() -> Text => "{greet()}!"
+}
+
+print(A().twice())
+"#;
+
+#[test]
+fn bare_name_prefers_a_top_level_function_three_way() {
+    let expected =
+        henosis::eval::run(BARE_NAME_PREFERS_TOP_LEVEL_FUNCTION).expect("解释器执行失败");
+    assert_eq!(
+        expected, "top!\n",
+        "裸名优先级（顶层函数优先）的语义基准变了：{expected:?}"
+    );
+    run_three_way("bare-name-prefers-top-level", BARE_NAME_PREFERS_TOP_LEVEL_FUNCTION);
+}
+
 /// 负向：父类链上没有这个方法时必须报错，且**三路的文案与行号一致**。
 ///
 /// 不能退化成「调自己」（无限递归）或「编译通过、运行崩」。
