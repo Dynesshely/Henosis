@@ -3596,12 +3596,10 @@ impl<'a> Lowerer<'a> {
                 declared.push((global.slot, container));
             }
         }
-        for body in Self::all_bodies(mir) {
-            for stmt in &body.stmts {
-                if let Stmt::Decl { slot, ty, .. } = stmt {
-                    if let Some(container) = Self::declared_container_ty(ty) {
-                        declared.push((*slot, container));
-                    }
+        for stmt in Self::all_stmt_refs(mir) {
+            if let Stmt::Decl { slot, ty, .. } = stmt {
+                if let Some(container) = Self::declared_container_ty(ty) {
+                    declared.push((*slot, container));
                 }
             }
         }
@@ -3610,51 +3608,49 @@ impl<'a> Lowerer<'a> {
         }
         // 第二遍：初值形态补齐（先收构造点：`Type(a: 1)` 的槽类型就是那个类型名）。
         let mut pending: Vec<(crate::ir::SymbolId, Ty)> = Vec::new();
-        for body in Self::all_bodies(mir) {
-            for stmt in &body.stmts {
-                let (slot, init) = match stmt {
-                    Stmt::Decl {
-                        slot,
-                        init: Some(init),
-                        ..
-                    }
-                    | Stmt::Assign {
-                        target: Place::Slot(slot),
-                        op: None,
-                        value: init,
-                        ..
-                    } => (*slot, init),
-                    _ => continue,
-                };
-                // 注解已经把容器定下来了：初值形态只是同一件事的另一种说法，
-                // 而且它常更粗（Map 的 V 一律兜底 Int、空列表没有元素）。不覆盖。
-                if let Some(ty) = mir.slot_type(slot) {
-                    if matches!(ty, Ty::Map(..) | Ty::List(..)) {
-                        continue;
-                    }
-                }
-                // 内建调用：查共享签名表。
-                //
-                // **只登记非 Result 的**：`Ty` 表达不了「哪一种 Result」
-                // （`hi_result` / `hi_dt_result` / `hi_regex_result` 各不同），
-                // 而 `switch Ok(t)` 的载荷类型要靠它区分。强行填 `Named("Result")`
-                // 会让 `17-time` 的 `switch` 报「不支持该分支模式」——宁可留空，
-                // 让后端按自己的表决定（它本来就知道该用哪个）。
-                if let Value::Call {
-                    callee: crate::ir::Callee::Builtin { owner, name },
+        for stmt in Self::all_stmt_refs(mir) {
+            let (slot, init) = match stmt {
+                Stmt::Decl {
+                    slot,
+                    init: Some(init),
                     ..
-                } = init
-                {
-                    if let Some(ty) = Self::builtin_member_ty(owner, name) {
-                        if !matches!(ty, Ty::Named(ref name) if name == "Result") {
-                            pending.push((slot, ty));
-                        }
-                    }
+                }
+                | Stmt::Assign {
+                    target: Place::Slot(slot),
+                    op: None,
+                    value: init,
+                    ..
+                } => (*slot, init),
+                _ => continue,
+            };
+            // 注解已经把容器定下来了：初值形态只是同一件事的另一种说法，
+            // 而且它常更粗（Map 的 V 一律兜底 Int、空列表没有元素）。不覆盖。
+            if let Some(ty) = mir.slot_type(slot) {
+                if matches!(ty, Ty::Map(..) | Ty::List(..)) {
                     continue;
                 }
-                if let Some(ty) = Self::literal_init_ty(init, unions) {
-                    pending.push((slot, ty));
+            }
+            // 内建调用：查共享签名表。
+            //
+            // **只登记非 Result 的**：`Ty` 表达不了「哪一种 Result」
+            // （`hi_result` / `hi_dt_result` / `hi_regex_result` 各不同），
+            // 而 `switch Ok(t)` 的载荷类型要靠它区分。强行填 `Named("Result")`
+            // 会让 `17-time` 的 `switch` 报「不支持该分支模式」——宁可留空，
+            // 让后端按自己的表决定（它本来就知道该用哪个）。
+            if let Value::Call {
+                callee: crate::ir::Callee::Builtin { owner, name },
+                ..
+            } = init
+            {
+                if let Some(ty) = Self::builtin_member_ty(owner, name) {
+                    if !matches!(ty, Ty::Named(ref name) if name == "Result") {
+                        pending.push((slot, ty));
+                    }
                 }
+                continue;
+            }
+            if let Some(ty) = Self::literal_init_ty(init, unions) {
+                pending.push((slot, ty));
             }
         }
         for (slot, ty) in pending {
@@ -3712,6 +3708,236 @@ impl<'a> Lowerer<'a> {
             bodies.push(&closure.body);
         }
         bodies
+    }
+
+    /// 所有语句的**引用**（深度优先，含块尾值里嵌的那些）。
+    ///
+    /// `fill_slot_types` 的两遍扫描都走这里——它以前的写法是「`all_bodies` 的
+    /// 每个 body 只看 `body.stmts` 的顶层一条 for」，于是**只扫到第 0 层**。
+    /// 命名上区分这两件事：`all_bodies` 回答「有哪些块」，这个回答「有哪些语句」。
+    ///
+    /// 为什么要扫到这么深：读路径（`f().x`）的临时槽落在 `Value::Sequence.prelude`
+    /// 里，`then` 展开、`?x` 传播、宏展开的前导块、值位置块全在同一层之下。
+    /// 只扫第 0 层时这些 `Decl` 的注解 / 初值形态一条都登记不进 `slot_types`，
+    /// 于是 C 腿的 `place_ctype` 查不到（`print(f().x + 1)` 报
+    /// 「无法判断该值的 C 类型」），而 LLVM 腿自己会按发射时登记的表兜过去——
+    /// 一条腿过、一条腿不过。
+    fn all_stmt_refs(mir: &Mir) -> Vec<&Stmt> {
+        let mut out: Vec<&Stmt> = Vec::new();
+        for body in Self::all_bodies(mir) {
+            Self::collect_block_stmts(body, &mut out);
+        }
+        out
+    }
+
+    /// 一个块里**所有**语句，含嵌套块、分支臂与值里嵌的（深度优先）。
+    fn collect_block_stmts<'b>(block: &'b Block, out: &mut Vec<&'b Stmt>) {
+        for stmt in &block.stmts {
+            out.push(stmt);
+            Self::collect_stmt_values(stmt, out);
+        }
+        // 块尾值也是「声明点可能藏身的地方」：值位置块 / 表达式 switch / 表达式 if
+        // 的临时槽都在这里（`let r = { let v = …; v }` 这类形状）。
+        if let Some(tail) = &block.tail {
+            Self::collect_value_stmts(tail, out);
+        }
+    }
+
+    /// 一条语句内层嵌着的语句（`if` / 循环 / `switch` 的块，以及各处的值）。
+    ///
+    /// 这里**必须与 `encode_stmt_names` 一样逐变体列全**，不留 `_ => {}`：
+    /// 漏一个变体只是「那一处的槽类型又登记不到」，症状与本次缺陷同形，
+    /// 而且不会编译失败、不会被任何测试红出来。
+    fn collect_stmt_values<'b>(stmt: &'b Stmt, out: &mut Vec<&'b Stmt>) {
+        match stmt {
+            Stmt::Decl { init, .. } => {
+                if let Some(init) = init {
+                    Self::collect_value_stmts(init, out);
+                }
+            }
+            Stmt::Assign { target, value, .. } => {
+                Self::collect_place_values(target, out);
+                Self::collect_value_stmts(value, out);
+            }
+            Stmt::Expr(value) => Self::collect_value_stmts(value, out),
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                Self::collect_value_stmts(cond, out);
+                Self::collect_block_stmts(then_block, out);
+                if let Some(else_block) = else_block {
+                    Self::collect_block_stmts(else_block, out);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                Self::collect_value_stmts(cond, out);
+                Self::collect_block_stmts(body, out);
+            }
+            Stmt::For {
+                iterable, body, ..
+            } => {
+                Self::collect_value_stmts(iterable, out);
+                Self::collect_block_stmts(body, out);
+            }
+            Stmt::Partition {
+                iterable,
+                parts,
+                body,
+                ..
+            } => {
+                Self::collect_value_stmts(iterable, out);
+                Self::collect_value_stmts(parts, out);
+                Self::collect_block_stmts(body, out);
+            }
+            Stmt::Switch {
+                scrutinee, arms, ..
+            } => {
+                Self::collect_value_stmts(scrutinee, out);
+                Self::collect_arm_stmts(arms, out);
+            }
+            Stmt::Block(block) => Self::collect_block_stmts(block, out),
+            Stmt::Return { value, .. } => {
+                if let Some(value) = value {
+                    Self::collect_value_stmts(value, out);
+                }
+            }
+            Stmt::PropagateIfErr { result, .. } => Self::collect_place_values(result, out),
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+
+    /// `switch` 臂里的语句：块形态递归，值形态继续看值里嵌的。
+    fn collect_arm_stmts<'b>(arms: &'b [crate::ir::MatchArm], out: &mut Vec<&'b Stmt>) {
+        for arm in arms {
+            match &arm.body {
+                crate::ir::MatchBody::Block(block) => Self::collect_block_stmts(block, out),
+                crate::ir::MatchBody::Value(value) => Self::collect_value_stmts(value, out),
+            }
+        }
+    }
+
+    /// 位置里的语句（`xs[i]` 的下标、`p.x` 的基座、`by ref` 的解引用）。
+    fn collect_place_values<'b>(place: &'b Place, out: &mut Vec<&'b Stmt>) {
+        match place {
+            Place::Slot(_) => {}
+            Place::Index(base, index) => {
+                Self::collect_place_values(base, out);
+                Self::collect_value_stmts(index, out);
+            }
+            Place::Field(base, _) => Self::collect_place_values(base, out),
+            Place::Deref(value) => Self::collect_value_stmts(value, out),
+        }
+    }
+
+    /// 一个值里嵌着的语句（`Sequence` / `Comptime` 的 prelude 是**语句**，其余是值）。
+    fn collect_value_stmts<'b>(value: &'b Value, out: &mut Vec<&'b Stmt>) {
+        match value {
+            Value::Literal(_)
+            | Value::VariantValue(_)
+            | Value::Quote { .. }
+            | Value::Closure { .. } => {}
+            Value::Load(place) | Value::Field(place) | Value::Index(place) => {
+                Self::collect_place_values(place, out);
+            }
+            Value::Call { recv, args, .. } => {
+                if let Some(recv) = recv {
+                    Self::collect_value_stmts(recv, out);
+                }
+                for argument in args {
+                    Self::collect_value_stmts(&argument.value, out);
+                }
+            }
+            Value::Binary { left, right, .. } => {
+                Self::collect_value_stmts(left, out);
+                Self::collect_value_stmts(right, out);
+            }
+            Value::Unary { operand, .. } => Self::collect_value_stmts(operand, out),
+            Value::List { items, .. } => match items {
+                crate::ir::ListInit::Items(values) => {
+                    for value in values {
+                        Self::collect_value_stmts(value, out);
+                    }
+                }
+                crate::ir::ListInit::Sized(len) => Self::collect_value_stmts(len, out),
+                crate::ir::ListInit::Filled { len, value } => {
+                    Self::collect_value_stmts(len, out);
+                    Self::collect_value_stmts(value, out);
+                }
+                crate::ir::ListInit::Segmented { len, ops } => {
+                    Self::collect_value_stmts(len, out);
+                    for op in ops {
+                        match op {
+                            crate::ir::ListSegment::Fill(value) => {
+                                Self::collect_value_stmts(value, out);
+                            }
+                            crate::ir::ListSegment::Started(values)
+                            | crate::ir::ListSegment::Ended(values) => {
+                                for value in values {
+                                    Self::collect_value_stmts(value, out);
+                                }
+                            }
+                        }
+                    }
+                }
+                crate::ir::ListInit::Holes(items) => {
+                    for item in items {
+                        if let Some(value) = item {
+                            Self::collect_value_stmts(value, out);
+                        }
+                    }
+                }
+            },
+            Value::Map { entries, .. } => {
+                for (key, entry) in entries {
+                    Self::collect_value_stmts(key, out);
+                    Self::collect_value_stmts(entry, out);
+                }
+            }
+            Value::Tuple { items, .. } => {
+                for item in items {
+                    Self::collect_value_stmts(item, out);
+                }
+            }
+            Value::If {
+                cond,
+                then_value,
+                else_value,
+                ..
+            } => {
+                Self::collect_value_stmts(cond, out);
+                Self::collect_value_stmts(then_value, out);
+                Self::collect_value_stmts(else_value, out);
+            }
+            Value::Match {
+                scrutinee, arms, ..
+            } => {
+                Self::collect_value_stmts(scrutinee, out);
+                Self::collect_arm_stmts(arms, out);
+            }
+            Value::Interpolate { parts, .. } => {
+                for part in parts {
+                    if let crate::ir::InterpPart::Value(value) = part {
+                        Self::collect_value_stmts(value, out);
+                    }
+                }
+            }
+            // 这两个变体的 prelude **就是语句**（`then` / `?` / 宏展开 / 值位置块）。
+            Value::Sequence { prelude, value, .. }
+            | Value::Comptime { prelude, value, .. } => {
+                for statement in prelude {
+                    out.push(statement);
+                    Self::collect_stmt_values(statement, out);
+                }
+                Self::collect_value_stmts(value, out);
+            }
+            Value::Assign { target, value, .. } => {
+                Self::collect_place_values(target, out);
+                Self::collect_value_stmts(value, out);
+            }
+        }
     }
 
     /// 初值形态 → 类型；推不出来就 `None`。
