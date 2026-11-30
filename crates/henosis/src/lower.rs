@@ -164,6 +164,15 @@ pub struct Lowerer<'a> {
     /// extend 的方法体里裸字段名要按**目标类型**的字段登记，而 extend 可能在类型
     /// 声明之前出现——所以要有一份预先扫好的字段表（`scan_type_fields`）。
     type_fields: HashMap<String, Vec<String>>,
+    /// 类 / 记录的构造实参**该按什么顺序落位**：类型名 → 字段名（按构造实参的语义顺序）。
+    ///
+    /// 与 `type_fields` 的区别是**顺序**：那张表是「方法体里哪些裸名算字段」，
+    /// 顺序无关；这张表是「`P(y: 2, x: 1)` 的实参各自落到第几格」，顺序就是语义。
+    ///
+    /// 类的头部构造字段（`class P(let x: Integer, let y: Integer)`）只存在于源码切片里，
+    /// 必须走 `class_header_fields` 才拿得到；记录字段在 type-body 上。
+    /// 构造实参在下降期按它重排，生成侧就能继续「按位置对应字段」。
+    construct_fields: HashMap<String, Vec<String>>,
     /// 已知的全局槽（用来判断一次访问是不是全局访问）。
     global_slots: HashSet<SymbolId>,
     /// 已知的类型名（record / class / interface）：调用这些名字是构造，不是函数调用。
@@ -283,6 +292,7 @@ impl<'a> Lowerer<'a> {
             typer: root.map(crate::check::CallTyper::new),
             pending_extends: Vec::new(),
             type_fields: HashMap::new(),
+            construct_fields: HashMap::new(),
             global_slots: HashSet::new(),
             type_names: HashSet::new(),
             variant_unions: HashMap::new(),
@@ -336,6 +346,42 @@ impl<'a> Lowerer<'a> {
                     self.type_fields.insert(name, fields);
                 }
             }
+        }
+        // 构造实参的落位顺序：类的头部构造字段在前、类体字段在后——与
+        // `lower_type_decl` 用同一个`class_header_fields` 拼出**同一份**顺序。
+        //
+        // 为什么必须在这里就定：构造实参在 `lower_call` 里重排，而 `lower_call`
+        // 按源码顺序运行；类可以声明在构造之后（甚至只在源码后面），
+        // 那时 `mir.types` 里还没有它。预扫一遍就没有这个前后依赖。
+        //
+        // 记录只有 type-body 字段（没有头部构造字段），顺序就是体里的声明顺序。
+        for item in &root.children {
+            if !matches!(item.kind, NodeKind::Record | NodeKind::Class) {
+                continue;
+            }
+            let Some(name) = item.text.clone() else {
+                continue;
+            };
+            let mut fields: Vec<String> = Vec::new();
+            if item.kind == NodeKind::Class {
+                for (field, _ty, _mutable) in self.class_header_fields(item) {
+                    fields.push(field);
+                }
+            }
+            if let Some(body) = item
+                .children
+                .iter()
+                .find(|child| child.kind == NodeKind::Block)
+            {
+                for entry in &body.children {
+                    if matches!(entry.kind, NodeKind::Field | NodeKind::Decl) {
+                        if let Some(field) = entry.text.clone() {
+                            fields.push(field);
+                        }
+                    }
+                }
+            }
+            self.construct_fields.insert(name, fields);
         }
         // 先扫类型名：调用一个类型名是**构造**，不是函数调用。
         for item in &root.children {
@@ -2964,6 +3010,77 @@ impl<'a> Lowerer<'a> {
                                 format!("{fn_name} 需要 {want} 个实参，实际 {}", args.len()),
                             ));
                         }
+                    }
+                }
+                // 构造实参按**字段名**重排（而不是按源码顺序直接落位）。
+                //
+                // 级联实体按名字绑字段（`eval.rs` 的实例化：`values.insert(field, value)`），
+                // 而两个原生后端的构造器都按**实参位置**对应字段顺序
+                // （`ir_to_c.rs` 的 `layout.get(index)` / `ir_to_llvm.rs` 的
+                // `layout.fields[index]`）。两边判据不一致的后果是**静默错值**：
+                // `P(y: 2, x: 1)` 在解释器给 `x=1, y=2`，两个后端一起给 `x=2, y=1`
+                // ——两个后端互相一致所以三路对拍发现不了，只有拿解释器做基准才看得出来。
+                //
+                // 排在这里（而不是生成阶段）：实参名只在 AST 的 `Param.text` 上，
+                // MIR 的 `Value::Call` 不带名字。`lower` 是最后一个还看得见名字的地方。
+                //
+                // 判据复用 `check::align_args` —— 与函数调用**同一套**命名实参规则
+                // （命名实参按名落位、位置实参填未占用的格子）。不另写一份对齐。
+                if self.type_names.contains(&name) {
+                    let order = self.construct_fields.get(&name).cloned().unwrap_or_default();
+                    let arg_names: Vec<Option<&str>> = node
+                        .children
+                        .iter()
+                        .skip(1)
+                        .filter(|child| child.kind == NodeKind::Param)
+                        .map(|child| child.text.as_deref())
+                        .collect();
+                    if arg_names.iter().any(|name| name.is_some()) {
+                        if arg_names.len() != args.len() {
+                            return Err(self.err(
+                                node,
+                                format!("构造 {name} 的实参形状无法对齐"),
+                            ));
+                        }
+                        let signature = crate::check::Signature {
+                            // 构造字段没有默认值：省略的字段在两个后端里都是零初始化，
+                            // 所以必填数是全量。写成 required = total 会让
+                            // `P(x: 1)` 这类**只给一部分字段**的既有写法变成 TooFew
+                            // ——那是另一条语义，不在这次修复里改（后端今天按
+                            // `(P){ .x = 1 }` 余项零初始化，解释器给 null）。
+                            required: 0,
+                            total: order.len(),
+                            names: order.clone(),
+                            has_default: vec![true; order.len()],
+                        };
+                        let slots = match crate::check::align_args(&signature, &arg_names) {
+                            Ok(slots) => slots,
+                            Err(error) => {
+                                return Err(self.err(
+                                    node,
+                                    crate::check::align_message(&name, &error),
+                                ));
+                            }
+                        };
+                        // 按字段顺序重排：`None` 的格子补一个零值占位。
+                        //
+                        // 补占位而不是跳过：生成侧是「第 index 个实参 → 第 index 个字段」，
+                        // 少一个实参就会整体错位（`P(x: 1)` 的 `1` 会落到别处）。
+                        let mut aligned: Vec<crate::ir::Arg> = Vec::with_capacity(order.len());
+                        for index in 0..order.len() {
+                            match slots[index] {
+                                Some(position) => aligned.push(args[position].clone()),
+                                None => {
+                                    let origin = self.origin_of(node);
+                                    aligned.push(crate::ir::Arg {
+                                        value: Value::Literal(crate::ir::Literal::Null),
+                                        mode: crate::ir::ArgMode::Value,
+                                        origin,
+                                    });
+                                }
+                            }
+                        }
+                        args = aligned;
                     }
                 }
                 let callee = match closure_slot {

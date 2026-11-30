@@ -2257,6 +2257,81 @@ fn list_segment_structure_errors_are_compile_time() {
     }
 }
 
+/// 构造实参必须按**字段名**落位，不是按源码顺序。
+///
+/// 缺陷原貌（2026-11-30，既有缺陷，不是本批引入）：解释器按字段名绑值
+/// （`values.insert(field, value)`），两个后端却按**实参位置**对应字段顺序
+/// （`ir_to_c` 的 `layout.get(index)` / `ir_to_llvm` 的 `layout.fields[index]`）。
+/// 于是 `P(y: 2, x: 1)` 在解释器给 `x=1, y=2`，两个后端一起给 `x=2, y=1`——
+/// **两个后端互相一致所以一起错**，只有拿解释器做基准才看得出来。
+///
+/// 修法在 `lower`：实参名只在 AST 的 `Param.text` 上（MIR 的 `Value::Call` 不带名字），
+/// 下降是最后一个还看得见名字的地方。判据复用 `check::align_args`（与函数调用同一套）。
+const CONSTRUCT_NAMED_ARGS_OUT_OF_ORDER: &str = r#"class P(let x: Integer, let y: Integer) {
+    fn showX() -> Integer => x
+    fn showY() -> Integer => y
+}
+
+let a = P(y: 2, x: 1)
+print(a.showX())
+print(a.showY())
+"#;
+
+#[test]
+fn construct_named_args_out_of_order_run_three_way() {
+    let expected = henosis::eval::run(CONSTRUCT_NAMED_ARGS_OUT_OF_ORDER).expect("解释器执行失败");
+    assert_eq!(
+        expected, "1\n2\n",
+        "乱序命名实参的语义基准变了：{expected:?}"
+    );
+    run_three_way("construct-named-out-of-order", CONSTRUCT_NAMED_ARGS_OUT_OF_ORDER);
+}
+
+/// 对照组：**位置实参**的构造按声明顺序落位，重排判据不能把它写坏。
+///
+/// 这条只走两个原生后端（解释器对全位置构造有既有的字段绑定缺陷，与本次修复无关），
+/// 所以直接调 `compile` 而不走 `run_three_way`——判据是「产物能构建且输出正确」。
+const CONSTRUCT_POSITIONAL_ARGS: &str = r#"class P(let x: Integer, let y: Integer) {
+    fn showX() -> Integer => x
+    fn showY() -> Integer => y
+}
+
+let a = P(1, 2)
+print(a.showX())
+print(a.showY())
+"#;
+
+#[test]
+fn construct_positional_args_keep_declaration_order() {
+    if !have_compiler() {
+        eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
+        return;
+    }
+    let out_dir = common::ScratchDir::new("construct-positional");
+    let src_path = out_dir.join("construct-positional.henosis");
+    fs::write(&src_path, CONSTRUCT_POSITIONAL_ARGS).unwrap();
+    for (flavor, extra) in [("c", None), ("llvm", Some("--emit-llvm"))] {
+        let exe = out_dir.join(format!("pos-{flavor}{}", std::env::consts::EXE_SUFFIX));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_henosis"));
+        command.arg("build").arg(&src_path).arg(format!("--out={}", exe.display()));
+        if let Some(flag) = extra {
+            command.arg(flag);
+        }
+        let build = command.output().unwrap();
+        assert!(
+            build.status.success(),
+            "位置实参构造（{flavor}）构建失败\n{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&exe).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "1\n2\n",
+            "位置实参构造（{flavor}）的输出不对：字段顺序被重排判据写坏了"
+        );
+    }
+}
+
 /// 没有打印器的可选载荷（`Number?` / `Boolean?`）必须**明确报错**，
 /// 不能退回载荷打印——那正是本用例修掉的静默错值。
 #[test]
