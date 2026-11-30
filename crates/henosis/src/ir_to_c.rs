@@ -1899,9 +1899,18 @@ impl Generator {
                     .slot_type(*slot)
                     .map(|ty| self.param_ctype(ty.clone()))
                     .or_else(|| {
+                        // **只有可空注解才需要补查全局声明类型**（`Mir::slot_type` 不认
+                        // 全局槽，而 `let a: Integer? = 5` 的可空信息只在 `mir.globals` 上）。
+                        //
+                        // 不能无条件采用全局声明类型：`let bad: Result<Json, JsonError> =
+                        // Json.parse(...)` 的初值反推是具体别名 `hi_json_result`，而声明
+                        // 类型是泛化的 `Ty::Result(..)` → `hi_result`；无条件采用就是
+                        // 「具体被泛化覆盖」，生成 `hi_result bad = hi_json_parse_text(...)`，
+                        // C 侧报 incompatible type（2026-12-01 回归，result_record 抓到）。
                         mir.globals
                             .iter()
                             .find(|global| global.name == name)
+                            .filter(|global| matches!(global.ty, crate::ir::Ty::Nullable(_)))
                             .map(|global| self.param_ctype(global.ty.clone()))
                     });
                 if let Some(ty) = self.keep_nullable(*slot, self.slot_ctype(mir_ty, Some(value))) {
@@ -4338,10 +4347,20 @@ impl Generator {
         let Some(existing) = self.slot_types.get(&slot.0) else {
             return chosen;
         };
-        if Self::optional_payload(existing).is_some() && chosen.as_deref() != Some(existing.as_str()) {
-            return Some(existing.clone());
+        // **只在「初值反推正好把可空反推成载荷」时生效**：那才是可空信息会被丢掉的
+        // 唯一形态（`Integer?` 的槽 + 初值 `5` → 反推成 `hi_int`）。
+        //
+        // 不能写成「只要不相同就保留已登记类型」：`let bad: Result<Json, JsonError> =
+        // Json.parse(...)` 的初值反推拿到的是更**具体**的别名 `hi_json_result`，
+        // 而已登记的是泛化 `hi_result`——一刀切保留就会把具体降级成泛化，
+        // 生成 `hi_result bad = hi_json_parse_text(...)`（C 侧编译不过）。
+        // 「补查 A」当 A 与推断都能给出类型时，判据必须是**更具体的那个赢**。
+        match Self::optional_payload(existing) {
+            Some(payload) if chosen.as_deref() == Some(payload) || chosen.is_none() => {
+                Some(existing.clone())
+            }
+            _ => chosen,
         }
-        chosen
     }
 
     fn slot_ctype(&self, mir_ty: Option<String>, init: Option<&Value>) -> Option<String> {
