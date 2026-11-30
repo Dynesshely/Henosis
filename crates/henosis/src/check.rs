@@ -933,12 +933,39 @@ fn collect_pattern_bindings(root: &Node) -> HashSet<String> {
     names
 }
 
+/// 成员访问静态检查用的表达式类型推导。
+///
+/// 返回 `Option<String>` 的 `None` 只表示**「推不出来」**（Lambda、quote、comptime、
+/// 模式绑定、内建容器的元素类型……）。调用方遇到 `None` 必须放行——那是「我不知道」，
+/// 不是「它不存在」。「它不存在」（未定义变量）由 `undefined_name` 单独判定。
+/// **两者不允许共用同一个返回值**：混在一起正是「`zzz.nope` 静默放过」的成因。
+///
+/// 深度上限是必须的：`Member(o, .f)` 要递归 `type_of(o)`，畸形 AST 会让它无限递归。
+/// 上限取 32——比任何真实表达式链都深；越界即「推不出来」。
+const TYPE_OF_DEPTH_LIMIT: usize = 32;
+
 fn type_of(
     expr: &Node,
     table: &SymbolTable,
+    types: &HashMap<String, TypeInfo>,
     vars: &HashMap<String, String>,
     pattern_bindings: &HashSet<String>,
 ) -> Option<String> {
+    type_of_at(expr, table, types, vars, pattern_bindings, 0)
+}
+
+fn type_of_at(
+    expr: &Node,
+    table: &SymbolTable,
+    types: &HashMap<String, TypeInfo>,
+    vars: &HashMap<String, String>,
+    pattern_bindings: &HashSet<String>,
+    depth: usize,
+) -> Option<String> {
+    if depth > TYPE_OF_DEPTH_LIMIT {
+        return None;
+    }
+    let next = depth + 1;
     match expr.kind {
         NodeKind::Name => {
             let name = expr.text.as_deref()?;
@@ -948,31 +975,138 @@ fn type_of(
             if let Some(ty) = vars.get(name) {
                 return Some(ty.clone());
             }
+            // 绑定表里没有、符号表里却有同名**值**声明（形参 / 已折叠到别处的变量）时
+            // 取它的外层类型名。`fn` 不算：函数当值时类型是签名，不是成员接收者。
             table
                 .symbols
                 .iter()
                 .rev()
-                .find(|s| s.name == name && s.type_name.is_some())
+                .find(|s| s.name == name && s.kind != "fn" && s.type_name.is_some())
                 .and_then(|s| s.type_name.clone())
         }
-        NodeKind::Call => {
-            let callee = expr.children.first()?;
-            if callee.kind == NodeKind::Name {
-                let name = callee.text.as_deref()?;
-                table
-                    .symbols
-                    .iter()
-                    .rev()
-                    .find(|s| {
-                        s.kind == "fn" && crate::overload::same_fn_name(&s.name, name)
-                    })
-                    .and_then(|s| s.type_name.clone())
+        // 字面量的类型是确定的，且与标注检查的 `literal_vty` 同一份判据——
+        // 不在两处各写一遍「哪些字面量是文本」。
+        NodeKind::Literal => {
+            let ty = literal_vty(&expr.text.clone().unwrap_or_default());
+            if ty.is_known() {
+                Some(ty.describe())
             } else {
                 None
             }
         }
+        NodeKind::Call => {
+            let callee = expr.children.first()?;
+            match callee.kind {
+                NodeKind::Name => {
+                    let name = callee.text.as_deref()?;
+                    table
+                        .symbols
+                        .iter()
+                        .rev()
+                        .find(|s| {
+                            s.kind == "fn" && crate::overload::same_fn_name(&s.name, name)
+                        })
+                        .and_then(|s| s.ret.clone().or_else(|| s.type_name.clone()))
+                }
+                // 链式调用 `o.get().nope()`：先算接收者的类型，再在这个类型的成员表
+                // 里查方法 `m` 的返回类型。成员表只有 `build_types` 那一份。
+                NodeKind::Member => {
+                    let receiver = callee.children.first()?;
+                    let receiver_ty =
+                        type_of_at(receiver, table, types, vars, pattern_bindings, next)?;
+                    member_declared_type(table, types, &receiver_ty, &member_label(callee)?, true)
+                }
+                _ => None,
+            }
+        }
+        // 字段访问 `o.f`：接收者推得出具名类型时，查这个类型里字段 `f` 的标注类型。
+        NodeKind::Member => {
+            let receiver = expr.children.first()?;
+            let receiver_ty =
+                type_of_at(receiver, table, types, vars, pattern_bindings, next)?;
+            let member = member_label(expr)?;
+            member_declared_type(table, types, &receiver_ty, &member, false)
+        }
+        // `xs[i]`：元素类型写在类型实参里，而 `vars` 只存外层名（`List`），
+        // 推不出元素类型——那是「不知道」，不是「不存在」。
+        NodeKind::Index => None,
         _ => None,
     }
+}
+
+/// `Member` 节点的成员名（去掉 `.x` / `?.x` 的前缀）。
+fn member_label(node: &Node) -> Option<String> {
+    node.text.as_deref().map(|label| {
+        label
+            .trim_start_matches("?.")
+            .trim_start_matches('.')
+            .to_string()
+    })
+}
+
+/// 在**已声明的成员**里查 `type_name.member` 的类型。
+///
+/// 「这个类型有没有这个成员」的事实源是 `build_types`（与 `check_member` 同一条），
+/// 这里只在**已经确认成员存在**之后补一层「它的类型是什么」：
+/// - 字段：取符号表里那条 `field` 声明的外层类型名；
+/// - 方法：取 `fn` 的返回类型标注；重载返回类型不一致时返回 `None`（不猜）。
+///
+/// `folding`：方法名参与 0004 首字母折叠，字段名不折叠——与 `check_member` 同口径。
+/// 返回 `None` 表示「查不到声明类型」，调用方只能当作「不知道」。
+fn member_declared_type(
+    table: &SymbolTable,
+    types: &HashMap<String, TypeInfo>,
+    type_name: &str,
+    member: &str,
+    folding: bool,
+) -> Option<String> {
+    let info = types.get(type_name)?;
+    let matches = |declared: &str| {
+        if folding {
+            crate::overload::same_fn_name(declared, member)
+        } else {
+            declared == member
+        }
+    };
+    let is_method = info.methods.iter().any(|m| matches(m));
+    let is_field = info.fields.iter().any(|f| f == member);
+    if is_method {
+        // 重载的返回类型不一致时不猜：把「不知道」伪装成确定类型会让上层的
+        // 成员检查误杀合法程序。
+        let mut found: Option<&String> = None;
+        let mut inconsistent = false;
+        for symbol in table
+            .symbols
+            .iter()
+            .filter(|s| s.kind == "fn" && matches(&s.name))
+        {
+            let Some(ret) = symbol.ret.as_ref().or(symbol.type_name.as_ref()) else {
+                continue;
+            };
+            match found {
+                None => found = Some(ret),
+                Some(seen) if seen == ret => {}
+                Some(_) => {
+                    inconsistent = true;
+                    break;
+                }
+            }
+        }
+        if inconsistent {
+            return None;
+        }
+        if let Some(ret) = found {
+            return Some(ret.clone());
+        }
+    }
+    if is_field {
+        return table
+            .symbols
+            .iter()
+            .find(|s| s.kind == "field" && s.name == member && s.type_name.is_some())
+            .and_then(|s| s.type_name.clone());
+    }
+    None
 }
 
 /// 成员访问的静态检查。
@@ -1030,7 +1164,7 @@ fn check_member(
     if UNIVERSAL_MEMBERS.contains(&member) {
         return;
     }
-    let Some(ty) = type_of(receiver, table, vars, pattern_bindings) else { return };
+    let Some(ty) = type_of(receiver, table, types, vars, pattern_bindings) else { return };
     let Some(info) = types.get(&ty) else { return };
     // 字段不折叠；方法参与首字母折叠（0004）。
     if info.fields.iter().any(|f| f == member)
