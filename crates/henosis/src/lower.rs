@@ -3649,6 +3649,30 @@ impl<'a> Lowerer<'a> {
                 }
                 continue;
             }
+            // 用户函数调用：返回类型在 `Function::ret` 上，是**已经写在源码里的
+            // 事实**（ADR 0039 之后非 void 函数必须有返回标注），不是推断。
+            //
+            // 缺这一条的代价正是本轮的 C 腿缺陷：读路径 `f().x` 把 `f()` 落进
+            // `Sequence.prelude` 的临时槽（`ty: Unknown`），C 侧的
+            // `value_is_text` 在发射 prelude **之前**就要判决「`f().x` 是不是文本」，
+            // 于是查不到 (`R` 明明就在 `Function::ret` 上）。这与
+            // `strictness` 那次「形参类型不在 `slot_types` 里」是同一类缺口：
+            // 类型事实存在，只是没被搬进这张表。
+            //
+            // `void` 不登记：调用没有值，登记进去只会让「把 void 当值用」的路径
+            // 得到一个假类型。`Unknown` 由 `set_slot_type` 自己拒绝。
+            if let Value::Call {
+                callee: crate::ir::Callee::Function { name, .. },
+                ..
+            } = init
+            {
+                if let Some(function) = mir.functions.iter().find(|f| &f.name == name) {
+                    if !matches!(function.ret, Ty::Unknown | Ty::NoneTy) {
+                        pending.push((slot, function.ret.clone()));
+                    }
+                }
+                continue;
+            }
             if let Some(ty) = Self::literal_init_ty(init, unions) {
                 pending.push((slot, ty));
             }
