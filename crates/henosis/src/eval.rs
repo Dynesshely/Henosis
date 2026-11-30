@@ -6296,6 +6296,32 @@ Log.info("paid", { "amount": "42" })
         assert_eq!(out(src), "Woof\nI am Rex\n");
     }
 
+    /// **变量持有实例**时必须与内联写法同结论：`let b = B()` 之后 `b.name()` 走的是
+    /// 普通成员调用（Packet 2762 那条），不是 `Type.member` 形式。
+    ///
+    /// 这条回归真正坏在 check 侧而不是解释器侧：`check::build_types` 当时把 `implements`
+    /// 与 `extend` 的方法合进了 TypeInfo，唯独漏了 `extends`，于是 check 先报
+    /// 「类型 B 没有成员 name」，run 根本轮不到。
+    #[test]
+    fn inherited_methods_resolve_on_a_variable_holding_the_instance() {
+        let src = "class A {\n    fn name() -> Text => \"A\"\n}\nclass B extends A {\n    fn mid() -> Text => \"B\"\n}\nlet b = B()\nprint(b.name())\nprint(b.mid())\n";
+        assert_eq!(out(src), "A\nB\n");
+    }
+
+    /// 三层 + 变量持有：祖父层 / 父层 / 自己三种来源都要在链上找到。
+    #[test]
+    fn inherited_methods_cover_three_levels_through_a_variable() {
+        let src = "class A {\n    fn name() -> Text => \"A\"\n}\nclass B extends A {\n    fn mid() -> Text => \"B\"\n}\nclass C extends B {\n    fn low() -> Text => \"C\"\n}\nlet c = C()\nprint(c.name())\nprint(c.mid())\nprint(c.low())\n";
+        assert_eq!(out(src), "A\nB\nC\n");
+    }
+
+    /// 父类身上的 `extend` 块对子类实例同样成立（子类就是父类，只是多几个字段）。
+    #[test]
+    fn extensions_on_the_parent_apply_to_the_child() {
+        let src = "class A {\n    fn name() -> Text => \"A\"\n}\nextend A {\n    fn hi() -> Text => \"hi\"\n}\nclass B extends A {\n    fn mid() -> Text => \"B\"\n}\nlet b = B()\nprint(b.hi())\nprint(b.mid())\n";
+        assert_eq!(out(src), "hi\nB\n");
+    }
+
     /// 祖父层的方法一样能找到：链是遍历的，不是只看一层父类。
     #[test]
     fn inherited_methods_reach_grandparents() {
