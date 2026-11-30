@@ -457,7 +457,8 @@ fn handle(
                     let prev = text[..start].chars().next_back();
                     match find_symbol(&analysis.parsed, &analysis.table, text, &word, start) {
                         Some(hit) => {
-                            let markdown = symbol_hover_markdown(&hit, &word);
+                            let markdown =
+                                fix_tuple_type_markdown(&symbol_hover_markdown(&hit, &word), &analysis.parsed);
                             vec![hover_response(
                                 id,
                                 text,
@@ -2263,6 +2264,45 @@ fn symbol_hover_markdown(hit: &SymbolHit, word: &str) -> String {
     format!("```henosis\n{value}\n```")
 }
 
+/// 元组类型的 hover 文案修正。
+///
+/// 类型文本由 symbols 渲染，而 symbols 只认「具名 + 泛型」形态：元组类型的 Type
+/// 节点没有 text，会被渲染成 `<Integer, Text>`——一个用户写不出来的类型。
+/// 这里按同一份 AST 把每种元组形态的「假渲染」换成 check 的口径（`(Integer, Text)`），
+/// 不改 symbols 的渲染规则（它还有别的调用方，且不在本任务的可改范围内）。
+fn fix_tuple_type_markdown(markdown: &str, parsed: &ParseResult) -> String {
+    if !markdown.contains('<') {
+        return markdown.to_string();
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    fn scan(node: &Node, pairs: &mut Vec<(String, String)>) {
+        if matches!(
+            node.kind,
+            NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+        ) && crate::check::annotation_has_tuple(node)
+        {
+            if let (Some(bogus), Some(proper)) = (
+                crate::symbols::type_display_of(node),
+                crate::check::annotation_display(node),
+            ) {
+                if bogus != proper && !pairs.iter().any(|(seen, _)| *seen == bogus) {
+                    pairs.push((bogus, proper));
+                }
+            }
+        }
+        for child in &node.children {
+            scan(child, pairs);
+        }
+    }
+    scan(&parsed.root, &mut pairs);
+    let mut out = markdown.to_string();
+    // 外层先替换（pre-order），内层的假渲染随之消失。
+    for (bogus, proper) in pairs {
+        out = out.replace(&bogus, &proper);
+    }
+    out
+}
+
 /// 把「推断类型」追加到声明形态后面。
 ///
 /// 单起一段而不是塞进签名：签名讲「声明是什么」，推断讲「这里是什么」——
@@ -3025,6 +3065,20 @@ mod tests {
         let out = handle("textDocument/didOpen", &params, &mut state, None);
         assert_eq!(out.len(), 1);
         assert!(out[0].contains("duplicate-definition"), "{}", out[0]);
+    }
+
+    /// 元组类型标注不再被 parser 当成语法错误：合法标注 0 诊断；元素 / 元数不符
+    /// 由 check 报（E-ANNOTATION），范围落在初值上。
+    #[test]
+    fn tuple_type_annotation_diagnostics_come_from_check() {
+        assert!(diagnostics_for("let t: (Integer, Text) = (1, \"a\")\nprint(t)\n").is_empty());
+        let items = diagnostics_for("let t: (Integer, Text) = (1, 2)\nprint(t)\n");
+        assert!(
+            items
+                .iter()
+                .any(|d| d.get("code").and_then(|c| c.as_str()) == Some("E-ANNOTATION")),
+            "{items:?}"
+        );
     }
 
     /// 格式化开关必须与 CLI 的 `--stdin` / `--stdin --reindent` 逐字对应：
@@ -4381,6 +4435,22 @@ mod rename_tests {
         );
     }
 
+    /// 元组类型标注里的类型名也走 collect_type_spans：它递归进元组节点的 children，
+    /// 所以形参与返回两处的 User 都要跟着改，半个都不许留。
+    #[test]
+    fn renaming_a_type_rewrites_tuple_annotations() {
+        let src = lines(&[
+            "record User {",
+            "    name: Text",
+            "}",
+            "fn f(p: (User, Text)) -> (User, Text) => (p[0], p[1])",
+        ]);
+        assert_eq!(
+            renamed(&src, src.find("User").unwrap(), "Person"),
+            src.replace("User", "Person")
+        );
+    }
+
     /// map 字面量的键是**表达式**（{ id: 1 } 取变量 id 的值当键），所以它是真引用：
     /// 改名时必须一起改，但注释 / 字符串里的同名不动。
     #[test]
@@ -4806,6 +4876,21 @@ mod type_definition_tests {
         assert_eq!(typedef(&src, annotation), Some(span_at(&src, record, "User")));
     }
 
+    /// 元组类型标注里的具名类型同样能跳到声明：光标落在 (User, Text) 的 User 上。
+    #[test]
+    fn jumps_from_a_type_inside_a_tuple_annotation() {
+        let src = lines(&[
+            "record User {",
+            "    name: Text",
+            "}",
+            "",
+            "fn f(p: (User, Text)) -> Integer => 0",
+        ]);
+        let record = src.find("record User").unwrap() + "record ".len();
+        let inside = src.find("(User").unwrap() + 1;
+        assert_eq!(typedef(&src, inside), Some(span_at(&src, record, "User")));
+    }
+
     /// 泛型：List<Integer> 的基础类型是内建 List，**没有声明可跳 → null**。
     ///
     /// 关键是不许「取到 User 就跳」：List<User> 的 List 仍无声明，
@@ -4924,6 +5009,19 @@ mod call_typer_cache_tests {
             .and_then(|value| value.as_str())
             .unwrap_or("<null> 或没有 value 字段")
             .to_string()
+    }
+
+    /// 元组标注的 hover 显示用户能写出来的形态 `(Integer, Text)`，
+    /// 而不是 symbols 的泛型渲染 `<Integer, Text>`。
+    #[test]
+    fn tuple_annotation_hover_shows_the_source_syntax() {
+        let text = "let t: (Integer, Text) = (1, \"a\")\nprint(t)\n";
+        let mut state = ServerState::default();
+        let uri = "file:///tuple.henosis";
+        state.docs.insert(uri.to_string(), text.to_string());
+        let markdown = hover_markdown(&mut state, uri, text, text.find("t: ").unwrap());
+        assert!(markdown.contains("(Integer, Text)"), "{markdown}");
+        assert!(!markdown.contains("<Integer, Text>"), "{markdown}");
     }
 
     /// 文档级缓存的 `CallTyper` 必须跟着**文本**走，而不只是 AST 跟着走。

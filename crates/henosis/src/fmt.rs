@@ -338,7 +338,10 @@ fn normalize_list_literals(src: &str) -> String {
     out
 }
 
-/// 元组字面量与解构模式的定点规范化：`(a,b)` / `( a , b )` → `(a, b)`。
+/// 元组字面量 / 解构模式 / **元组类型标注**的定点规范化：`(a,b)` / `( a , b )` → `(a, b)`。
+///
+/// 类型位置与值位置走同一条 token 级规则（`(Integer,Text)` → `(Integer, Text)`）：
+/// 括号前是 `:` 或 `->` 时不是调用括号，照常按元组排版。
 ///
 /// 规则（见 0004「元组」）：
 /// - 逗号后恰好一个空格，括号内侧不留空白；
@@ -380,8 +383,15 @@ fn normalize_tuple_literals(src: &str) -> String {
             continue;
         };
         let shut = tokens[sig[close]];
-        if src[open.end..shut.start].contains('\n') || is_call_paren(src, &tokens, &sig, i) {
+        if src[open.end..shut.start].contains('\n') {
             i = close + 1;
+            continue;
+        }
+        if is_call_paren(src, &tokens, &sig, i) {
+            // 调用括号**本身**不动，但里面的括号组仍要按元组排版：形参列表正是
+            // `fn f(p: (Integer, Text))` 这种形状——元组类型标注落在调用括号里。
+            // 只前进一个 token 继续扫描内部，外层括号保持原样。
+            i += 1;
             continue;
         }
         match render_tuple_group(src, &tokens, &sig[i + 1..close]) {
@@ -1456,6 +1466,28 @@ mod spacing_tests {
             format_source("let t = (1,\n2)\n"),
             "let t = (1,\n2)\n"
         );
+    }
+
+    /// 类型位置的元组（列表中只说「元组字面量 / 解构模式」，类型标注同一条规则）：
+    /// `(Integer,Text)` → `(Integer, Text)`，与元组值同一套空格规则。
+    ///
+    /// 单元素 `(A,)` 是分组（与元组值的现状一致），尾随逗号不归一、保持原样。
+    #[test]
+    fn tuple_type_annotations_get_the_same_spacing() {
+        assert_eq!(
+            format_source("let t: (Integer,Text) = (1,\"a\")\n"),
+            "let t: (Integer, Text) = (1, \"a\")\n"
+        );
+        assert_eq!(
+            format_source("fn f(p: ( Integer , Text )) -> (Integer,Text) => (1,\"a\")\n"),
+            "fn f(p: (Integer, Text)) -> (Integer, Text) => (1, \"a\")\n"
+        );
+        // 单元素 / 空元组：括号里没有顶层逗号就是分组，不动
+        assert_eq!(format_source("let t: (Integer,) = 1\n"), "let t: (Integer,) = 1\n");
+        assert_eq!(format_source("let u: () = ()\n"), "let u: () = ()\n");
+        // 幂等
+        let once = format_source("let t: (Integer,Text) = (1,\"a\")\n");
+        assert_eq!(format_source(&once), once);
     }
 
     #[test]

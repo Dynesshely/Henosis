@@ -58,6 +58,10 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
     let table = collect(&parsed.root);
 
     // 2. 语义检查
+    //
+    // 元组类型标注的误用（元素类型不符、元数不符）也走这一条：逐位置比较的唯一
+    // 事实源是 check 的 Vty::Tuple 臂，lint 不再复制第二套规则（两层各报一遍
+    // 同一条错，用户会在编辑器里看到两条重复的下划线）。
     for error in check::check(&parsed.root, &table) {
         let byte = parsed
             .tokens
@@ -700,6 +704,20 @@ mod tests {
         assert_eq!(mismatch.code, "check");
         assert_eq!(mismatch.severity, Severity::Error);
         assert!(mismatch.message.contains("模式期望 2 个，右值给出 3 个"), "{mismatch:?}");
+    }
+
+    /// 元组类型标注：合法的过，元素 / 元数不符由 check 层报（lint 不复制规则）。
+    #[test]
+    fn tuple_type_misuse_comes_from_the_check_layer() {
+        // 合法的标注不产生语义诊断（未使用的 t 另有 unused-binding，不算数）
+        assert!(!codes("let t: (Integer, Text) = (1, \"a\")\n").contains(&"check"));
+        for src in [
+            "let t: (Integer, Text) = (1, 2)\n",
+            "let t: (Integer, Text) = (1, \"a\", 3)\n",
+        ] {
+            let found = codes(src);
+            assert!(found.contains(&"check"), "{src:?} 应报 check：{found:?}");
+        }
     }
 
     #[test]

@@ -1036,6 +1036,12 @@ impl<'a> Lowerer<'a> {
                 if ty != Ty::Unknown {
                     return ty;
                 }
+                // 元组标注落的是 Unknown（见 ty_of_annotation）：不要掉进下面
+                // 「parser 认不出 → Ty::Named(原文)」的兜底，那会造一个叫
+                // "(Integer, Text)" 的假具名类型。
+                if crate::parser::is_tuple_type(annotation) {
+                    return Ty::Unknown;
+                }
             }
         }
         // parser 认不出的写法（例如已登记但尚未实现的元组类型）：与
@@ -1673,6 +1679,13 @@ impl<'a> Lowerer<'a> {
     fn ty_of_annotation(node: &Node) -> Ty {
         match node.kind {
             NodeKind::Type => {
+                // 元组类型（Type 节点没有 text，见 parser::is_tuple_type）：ir::Ty 没有
+                // 元组变体——build 侧本来就不支持元组值（ir_to_c 尚未支持值：Tuple），
+                // 加变体只会让两个后端各多一条永远走不到的分支。这里明确落 Unknown，
+                // 不落成 Ty::Named("(Integer, Text)") 那种不存在的假具名类型。
+                if crate::parser::is_tuple_type(node) {
+                    return Ty::Unknown;
+                }
                 let base = node.text.clone().unwrap_or_default();
                 // 内建类型名**大小写不敏感**：`overload::type_of_name` 与 `check` 都是
                 // 这么认的（0004 的简写表：`Text` / `text` / `String` / `string` 同义）。
@@ -5195,6 +5208,16 @@ mod tests {
                 assert_eq!(entries[0].1, Value::Literal(Literal::Text("a".to_string())));
             }
             other => panic!("期望 Map，得到 {other:?}"),
+        }
+    }
+
+    /// 元组类型标注在 ir::Ty 里没有变体：落 Unknown，不落成假具名类型。
+    #[test]
+    fn tuple_annotation_lowers_to_unknown_type() {
+        let mir = lower("fn f() { let t: (Integer, Text) = (1, \"a\") }");
+        match &only_fn(&mir).body.stmts[0] {
+            Stmt::Decl { ty, .. } => assert_eq!(*ty, Ty::Unknown),
+            other => panic!("期望 Decl，得到 {other:?}"),
         }
     }
 

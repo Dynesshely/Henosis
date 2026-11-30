@@ -697,13 +697,30 @@ struct FnInfo {
     params: Vec<ParamInfo>,
 }
 
+/// 形参 / 返回类型的标签文本：元组类型走 check 的口径渲染成 (Integer, Text)，
+/// 其余保持 symbols 的「外层名」既有形态（List 而不是 List<Integer>）——
+/// 补全标签一直是后者，不借这次改掉既有展示。
+fn param_type_label(param: &Node) -> Option<String> {
+    match crate::check::annotation_node_of(param) {
+        Some(ann) if crate::check::annotation_has_tuple(ann) => crate::check::annotation_display(ann),
+        _ => crate::symbols::type_name_of(param),
+    }
+}
+
+fn return_type_label(node: &Node) -> Option<String> {
+    match crate::check::annotation_node_of(node) {
+        Some(ann) if crate::check::annotation_has_tuple(ann) => crate::check::annotation_display(ann),
+        _ => crate::symbols::type_name_of(node),
+    }
+}
+
 fn fn_params(node: &Node) -> Vec<ParamInfo> {
     node.children
         .iter()
         .filter(|c| c.kind == NodeKind::Param)
         .map(|p| ParamInfo {
             name: strip_backticks(p.text.as_deref().unwrap_or("")).to_string(),
-            type_name: crate::symbols::type_name_of(p),
+            type_name: param_type_label(p),
             has_default: p.children.iter().any(|c| c.kind == NodeKind::DefaultValue),
         })
         .collect()
@@ -1078,7 +1095,7 @@ fn collect_fns(
             continue;
         };
         let params = fn_params(node);
-        let ret = crate::symbols::type_name_of(node);
+        let ret = return_type_label(node);
         let signature = fn_signature(&name, &params, ret.as_deref());
         signatures
             .entry(name.clone())
@@ -1100,7 +1117,7 @@ fn collect_fns(
         if node.kind == NodeKind::Fn {
             if let Some(name) = node.text.clone() {
                 let params = fn_params(node);
-                let ret = crate::symbols::type_name_of(node);
+                let ret = return_type_label(node);
                 let signature = fn_signature(&name, &params, ret.as_deref());
                 decls.entry(node.start).or_insert(FnDecl {
                     signature: signature.clone(),
@@ -3410,6 +3427,31 @@ mod tests {
         let src = "record Todo {\n    title: String\n}\nfn f(todo: Todo) {\n    todo.TITLE\n}\n";
         let items = after(src, "todo.TITLE");
         assert!(items.is_empty(), "{:?}", labels(&items));
+    }
+
+    // ---- 元组类型标注 ----
+
+    /// 元组形参在补全签名里显示 (Integer, Text)：既不能空着，也不能是 symbols 的
+    /// 泛型渲染 <Integer, Text>（用户写不出来）。
+    #[test]
+    fn tuple_annotated_signature_is_readable() {
+        let src = "fn pair(p: (Integer, Text)) -> Integer => 0\npai\n";
+        // marker 带上换行："pai" 在 "pair" 里也有，按裸子串会补在函数名中间。
+        let items = after(src, "0\npai");
+        let item = items
+            .iter()
+            .find(|item| item.label.starts_with("pair"))
+            .unwrap_or_else(|| panic!("应补到 pair：{:?}", labels(&items)));
+        assert_eq!(item.label, "pair(p: (Integer, Text))");
+        assert!(item.detail.contains("(Integer, Text)"), "{}", item.detail);
+    }
+
+    /// 类型位置在元组标注内部也是类型位置：照常补出模块里的类型名。
+    #[test]
+    fn tuple_type_position_still_completes_types() {
+        let src = "record Pair {\n    a: Integer\n}\nlet t: (Pa\n";
+        let items = after(src, "(Pa");
+        assert!(has(&items, "Pair"), "{:?}", labels(&items));
     }
 
     // ---- 上下文判定 ----
