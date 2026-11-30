@@ -19,6 +19,7 @@
 
 mod common;
 
+use henosis::parser::{Node, NodeKind};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -405,6 +406,26 @@ const KNOWN_CHECK_GAPS: &[&str] = &[
     "basic/17-metaprogramming.henosis",
 ];
 
+/// 用了**语言尚未实现**的语法的设计样本——不要求能构建。
+///
+/// 与另外四本账的区别：那四本是「实现有缺口，应当修」；这本是「语法还没实现，
+/// 用例只是在展示设计意图」。依据是 `examples/README.md:3`：
+///
+/// > 本目录存放**语法设计样本**（design samples）。除 `runnable/` 外，
+/// > 这些文件**只保证可解析、可格式化、可检查**——解释器目前只覆盖语言子集，
+/// > 不要用 `henosis test` 跑它们。
+///
+/// **判据是客观的，不是文件名**：进这本账的前提是 `unimplemented_payload_pattern`
+/// 在这份源码的 AST 上真的找到「类名并集 + 载荷解构」的 switch 模式——
+/// 那种模式解释器**永不命中**（见 `unimplemented_payload_pattern` 的注释）。
+/// 有这种模式却不在账本里 → 报错；账本里有但找不到这种模式 → 也报错（销账）。
+const KNOWN_UNIMPLEMENTED_SYNTAX: &[&str] = &[
+    // `type Shape2D = Circle | Square` + `switch shape { Circle(c) => c.radius … }`：
+    // 语言目前的 union 是**无载荷变体**的封闭集合（`type Action = Attack | Defend`），
+    // 「类名并集 + 载荷解构」还没有被实现。
+    "basic/10-inheritance.henosis",
+];
+
 const KNOWN_LOWER_GAPS: &[&str] = &[
     "basic/08-chain-and-pipeline.henosis",
     "basic/09-error-handling.henosis",
@@ -453,14 +474,54 @@ const KNOWN_GENERATION_GAPS: &[&str] = &[
 ///   以前这条用例在**解释器就失败**（`greet(name: "ada")` 报「需要 2 个实参」），
 ///   于是走 `skipped_nondeterministic` 被跳过、从未进到 C 构建那一步；默认值打通之后
 ///   它才第一次被真的编译。现在前置类型与 `-> T` 一样落成 `Type` 子节点，三路输出一致。
-/// 2026-11-30 从 `KNOWN_LOWER_GAPS` 转来：类继承打通（继承方法 / 父类字段 / `super` /
-/// 接口默认方法）之后，`basic/10-inheritance.henosis` 第一次真的走过了下降阶段，
-/// 于是暴露出**下一个**缺口——C 编译到一半报
-/// `member reference base type 'hi_int' ...`（某个临时槽被推成 `hi_int`，实际应是记录 / Result）。
+/// 曾经在这本账上的一条，现已挪去 `KNOWN_UNIMPLEMENTED_SYNTAX`（2026-12-01）：
+/// `basic/10-inheritance.henosis` 的 C 编译失败不是类型推断缺口，而是它用了
+/// 尚未实现的「类名并集 + 载荷解构」——见那本账的注释。
+const KNOWN_RUNTIME_GAPS: &[&str] = &[];
+
+/// 未实现的**载荷解构模式**：`switch shape { Circle(c) => … }`，返回第一处给人看。
 ///
-/// **这不是回归**：它在下降阶段失败时连 C 都没生成过。转到这里是「缺口前移」，
-/// 修好那条类型推断后应当再挪去销账。
-const KNOWN_RUNTIME_GAPS: &[&str] = &["basic/10-inheritance.henosis"];
+/// 解释器的 `match_pattern` 对 `NodeKind::Call` 模式只认 `Ok` / `Err` / `Json*`
+/// 这几种带载荷的构造，其余一律 `return Ok(None)`——**永不命中**。
+/// 语言目前的 union 是**无载荷变体**的封闭集合（`type Action = Attack | Defend`），
+/// 「类名并集 + 载荷解构」还没有被实现。
+///
+/// 这条判据是**客观的**（看 AST，不看文件名），所以账本不会变成「谁先加谁说了算」。
+fn unimplemented_payload_pattern(root: &Node) -> Option<String> {
+    // 与 `eval::match_pattern` 的 `NodeKind::Call` 分支一一对应。
+    const IMPLEMENTED: &[&str] = &[
+        "Ok",
+        "Err",
+        "JsonBool",
+        "JsonNumber",
+        "JsonString",
+        "JsonObject",
+        "JsonArray",
+    ];
+    fn walk(node: &Node, found: &mut Option<String>) {
+        if found.is_some() {
+            return;
+        }
+        if node.kind == NodeKind::Pattern {
+            if let Some(inner) = node.children.first() {
+                if inner.kind == NodeKind::Call {
+                    if let Some(name) = inner.children.first().and_then(|c| c.text.clone()) {
+                        if !IMPLEMENTED.contains(&name.as_str()) {
+                            *found = Some(format!("{name}(…)"));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        for child in &node.children {
+            walk(child, found);
+        }
+    }
+    let mut found = None;
+    walk(root, &mut found);
+    found
+}
 
 fn walk_examples() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
@@ -494,6 +555,7 @@ fn every_lowerable_example_generates_and_the_deterministic_ones_run() {
     let mut ran_here = 0usize;
     let mut skipped_nondeterministic: Vec<String> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
+    let mut observed_unimplemented: Vec<String> = Vec::new();
     let mut observed_check: Vec<String> = Vec::new();
     let mut observed_lower: Vec<String> = Vec::new();
     let mut observed_generation: Vec<String> = Vec::new();
@@ -508,6 +570,20 @@ fn every_lowerable_example_generates_and_the_deterministic_ones_run() {
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
+        // 用了**语言尚未实现**的语法（类名并集 + 载荷解构）——设计样本允许，
+        // 依据 `examples/README.md:3`。判据看 AST，不看文件名。
+        {
+            let parsed = henosis::parser::parse(&src);
+            if let Some(what) = unimplemented_payload_pattern(&parsed.root) {
+                observed_unimplemented.push(relative.clone());
+                if !KNOWN_UNIMPLEMENTED_SYNTAX.contains(&relative.as_str()) {
+                    failures.push(format!(
+                        "{relative}: 用了尚未实现的载荷解构模式 {what}（union 目前只支持无载荷变体）"
+                    ));
+                }
+                continue;
+            }
+        }
         let mir = match henosis::lower::lower_source(&src) {
             Err(error) => {
                 observed_lower.push(relative.clone());
@@ -622,6 +698,12 @@ fn every_lowerable_example_generates_and_the_deterministic_ones_run() {
                 ));
             }
         };
+    check_ledger(
+        "KNOWN_UNIMPLEMENTED_SYNTAX",
+        KNOWN_UNIMPLEMENTED_SYNTAX,
+        &observed_unimplemented,
+        &mut failures,
+    );
     check_ledger(
         "KNOWN_CHECK_GAPS",
         KNOWN_CHECK_GAPS,
