@@ -1762,6 +1762,11 @@ mod tests {
         check(&root, &table)
     }
 
+    /// 只要文案的版本（成员访问 / 未定义变量的用例读起来更直接）。
+    fn messages(src: &str) -> Vec<String> {
+        errors_of(src).into_iter().map(|e| e.message).collect()
+    }
+
     // ---- 元组解构（0004「元组」）----
 
     /// 个数不匹配必须在**编译期**报，文案指出期望几个、给了几个。
@@ -1929,10 +1934,94 @@ mod tests {
         assert!(option_set.is_empty(), "{option_set:?}");
     }
 
+    /// 推不出接收者类型时**必须放行**：那是「我不知道」，不是「它不存在」。
+    ///
+    /// 这条与下面「不存在」那几条是同一个返回值的两种含义——混在一起就是
+    /// `zzz.nope` 静默放过的成因，所以两边都要有测试钉住。
     #[test]
     fn unknown_receiver_type_is_skipped() {
         let errors = errors_of("let s = \"x\"\nlet n = s.length\n");
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    // ---- 成员访问：区分「推不出类型」与「名字 / 成员不存在」----
+
+    /// 内建类型上的成员：生成表里没有就必须拒。
+    #[test]
+    fn builtin_type_without_the_member_is_reported() {
+        let found = messages("print(\"abc\".nope)\n");
+        assert!(
+            found.iter().any(|m| m.contains("类型 Text 没有成员 nope")),
+            "文本字面量上的未知成员必须报：{found:?}"
+        );
+        let found = messages("let n: Integer = 1\nprint(n.nope)\n");
+        assert!(
+            found.iter().any(|m| m.contains("类型 Integer 没有成员 nope")),
+            "整数绑定上的未知成员必须报：{found:?}"
+        );
+    }
+
+    /// 白名单：`.length` 这类通用成员对所有类型都成立，不许因为「表里没有」被拒。
+    #[test]
+    fn universal_member_stays_allowed_on_builtin_types() {
+        for src in [
+            "print(\"abc\".length)\n",
+            "let xs = [1, 2, 3]\nprint(xs.length)\n",
+            "print(\"a,b\".split(\",\"))\n",
+            "print(\"x\".to(.upper))\n",
+        ] {
+            let found = messages(src);
+            assert!(found.is_empty(), "合法成员不该被拒（{src}）：{found:?}");
+        }
+    }
+
+    /// lambda / 闭包上的成员一律放行：类型推不出来，但那是保守放行的正确方向。
+    ///
+    /// `run` 会对 `f.nope` 报「未实现的成员」，静态侧**故意**不跟——线索只有
+    /// 「接收者是函数值」，成员集合是开放问题。
+    #[test]
+    fn member_on_a_lambda_binding_is_not_rejected() {
+        let found = messages("let f = x => x\nprint(f.nope)\n");
+        assert!(found.is_empty(), "lambda 绑定上的成员必须放行：{found:?}");
+    }
+
+    /// `zzz.nope`：名字不存在，且**先于**成员决议报出来（与 `run` 同一顺序）。
+    #[test]
+    fn undefined_receiver_is_reported_instead_of_the_member() {
+        let errors = errors_of("print(zzz.nope)\n");
+        assert_eq!(errors.len(), 1, "只该报一条：{errors:?}");
+        assert_eq!(errors[0].code, CheckCode::UndefinedVariable, "{errors:?}");
+        assert_eq!(errors[0].message, "未定义的变量 zzz", "{errors:?}");
+    }
+
+    /// 内建名 / 标准库门面 / 关键字不是「未定义变量」：它们根本不在符号表里。
+    ///
+    /// 这条是探针的**误杀防线**：判宽一点只是漏报，判窄一点就是拒掉合法程序。
+    #[test]
+    fn known_global_names_are_not_undefined_variables() {
+        for src in [
+            "print(1)\n",
+            "print(Math.abs(-1))\n",
+            "print(Integer.parse(\"1\"))\n",
+            "print(Json.parse(\"{}\"))\n",
+        ] {
+            let found = messages(src);
+            assert!(
+                !found.iter().any(|m| m.contains("未定义的变量")),
+                "已知全局名不该被判未定义（{src}）：{found:?}"
+            );
+        }
+    }
+
+    /// 链式调用：`o.get()` 返回具名类型时，`.nope` 要在 check 就被拒。
+    #[test]
+    fn chained_call_receiver_member_is_checked() {
+        let src = "class A {\n    fn get() -> A => this\n}\nlet o = A()\nprint(o.get().nope)\n";
+        let found = messages(src);
+        assert!(
+            found.iter().any(|m| m.contains("类型 A 没有成员 nope")),
+            "链式调用的接收者类型要推出来并检查成员：{found:?}"
+        );
     }
 
     #[test]
