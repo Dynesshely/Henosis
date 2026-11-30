@@ -566,7 +566,12 @@ pub struct TypeLayout {
     pub fields: Vec<FieldDecl>,
     /// 实现的接口名（`implements`）。
     pub interfaces: Vec<String>,
-    /// 扩展的类型名（`extend`）。
+    /// 类的**父类名**（`class Dog extends Animal` 里的 `Animal`）。
+    ///
+    /// 只对 `is_class` 有意义；记录 / 接口的这个字段恒为 `None`。
+    /// **不是** `extend` 块的目标——`extend X { … }` 那样写作用在已有类型上，
+    /// 由下降阶段并进那个类型自己的 `methods`，不经过这个字段。
+    /// 由 `lower.rs` 从 `NodeKind::Extends` 填（单继承，只取第一个类型名）。
     pub extends: Option<String>,
     /// 是否是类（有 `let` 构造字段与可变状态）。
     pub is_class: bool,
@@ -707,6 +712,41 @@ impl Mir {
             }
         }
         table
+    }
+
+    /// 按名字查一个类型布局。
+    pub fn layout(&self, name: &str) -> Option<&TypeLayout> {
+        self.types.iter().find(|layout| layout.name == name)
+    }
+
+    /// `type_name` 自己 + 它的 `extends` 父类链（自己在前，祖先后）。
+    ///
+    /// 只含类：`extends` 是单继承的唯一入口，记录 / 接口的这个字段恒为 `None`，
+    /// 所以非类类型只会得到 `[自己]`。
+    ///
+    /// **这是全仓唯一一份链推导**：两个原生后端（C / LLVM）的继承方法决议都调它，
+    /// 各自不再写一遍。今天反复出现的「两处实现漂移」就是同一判据写了两份——
+    /// 一处改了另一处没改，产物仍然合法，只是决议到不同的方法。共享一份推导让
+    /// 这种漂移**在结构上不可能发生**，而不是靠「记得两边都改」。
+    ///
+    /// 环保护：`class A extends B` / `class B extends A` 这类写法会让链无限上溯，
+    /// 所以每走到一个名字先查 `seen`，重复即停——结果是「不完整的链」，不是死循环。
+    /// 与解释器 `eval::Scope::extends_chain` 同一口径（同样用 `seen` 截断）。
+    ///
+    /// 父类名**不在** `types` 里时（写错名字 / 父类没声明）链就到此为止：
+    /// 决议侧找不到方法会各自报「不支持」，而不是在这里猜一个类型。
+    pub fn extends_chain(&self, type_name: &str) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut current = Some(type_name.to_string());
+        while let Some(name) = current {
+            if !seen.insert(name.clone()) {
+                break;
+            }
+            current = self.layout(&name).and_then(|layout| layout.extends.clone());
+            chain.push(name);
+        }
+        chain
     }
 
     /// 登记一个槽的类型（下降阶段用）。

@@ -1248,6 +1248,67 @@ impl<'a> Generator<'a> {
                 }
             }
         }
+        // 第三遍：类的继承方法——沿 `extends` 链为子类重发一份父类方法。
+        //
+        // 与上一遍（接口默认方法）**同一套判据**，也与 C 后端那一遍同构。
+        // 链由 `Mir::extends_chain` 给出（含环保护），两个后端读同一份推导。
+        //
+        // 为什么必须重发而不是直接调用父类那份：方法符号的 self 形参是
+        // `%hi_cls_<声明类>`（见 `emit_method` 的 `{self_ty} %self`），
+        // 子类实例传进去类型不符。逐子类复制一份、self 落成子类自己，
+        // 与 C 侧「`hi_cls_Dog_describe(hi_cls_Dog self)`」逐项对应。
+        for index in 0..count {
+            let layout = self.mir.types[index].clone();
+            if !layout.is_class {
+                continue;
+            }
+            let Some(self_ty) = self.named_types.get(&layout.name).cloned() else {
+                continue;
+            };
+            let chain: Vec<String> = self
+                .mir
+                .extends_chain(&layout.name)
+                .into_iter()
+                .skip(1)
+                .collect();
+            for base_name in &chain {
+                let Some(base) = self.layout(base_name) else {
+                    // 父类名没有对应布局：不猜，链到此为止（与 C 侧同一条）。
+                    break;
+                };
+                for method in &base.methods {
+                    // 只有声明没有实现的不复制：没有体可发（与上面那一遍同一条）。
+                    if method.body.stmts.is_empty() && method.body.tail.is_none() {
+                        continue;
+                    }
+                    // 子类自己或更近的祖先已经提供了同名方法就不复制：
+                    // 遍历从近到远，这条同时实现「子类覆盖」与「最近祖先优先」。
+                    if layout.methods.iter().any(|own| own.name == method.name) {
+                        continue;
+                    }
+                    if self
+                        .methods
+                        .iter()
+                        .any(|plan| plan.self_ty == self_ty && plan.name == method.name)
+                    {
+                        continue;
+                    }
+                    self.methods.push(MethodPlan {
+                        symbol: format!("hi_cls_{}_{}", layout.name, method.name),
+                        self_ty: self_ty.clone(),
+                        owner: layout.name.clone(),
+                        name: method.name.clone(),
+                        params: method.params.clone(),
+                        ret: method.ret.clone(),
+                        body: method.body.clone(),
+                        // 方法体原样带过来：字段引用仍是**声明类**的字段。
+                        // 第二步（父类字段进子类布局）之前这些字段在子类布局里还不存在，
+                        // `field_of` 会明确报错——那是这一步的边界，不在这一步改。
+                        field_refs: method.field_refs.clone(),
+                    });
+                }
+            }
+        }
         Ok(())
     }
 

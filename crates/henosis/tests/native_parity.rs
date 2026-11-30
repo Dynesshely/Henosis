@@ -2269,3 +2269,90 @@ fn unsupported_option_payload_print_is_rejected_by_both_backends() {
     assert!(ll.contains("%hi_opt_float"), "LLVM 侧报错没带上类型：{ll}");
 }
 
+/// 类继承（`class Dog extends Animal`）：**继承来的方法**必须三路一致。
+///
+/// 缺陷原貌（2026-11-30）：两个原生后端都在方法决议处明确拒绝——
+/// `ir_to_c 尚未支持 hi_cls_Dog 上的方法 describe`，退出码 1、无产物。
+///
+/// 修法是**沿 `extends` 链为子类重发一份父类方法**，与接口默认实现
+/// （`implements`，那一遍早就工作了）**同一套判据**：类方法的 self 恒为
+/// 「声明方法的类」的布局，子类实例直接传给父类签名在 C / LLVM 里都是类型不符。
+///
+/// 这里钉三件事：子类调继承方法、子类覆盖父类方法、三层链（最近祖先优先）。
+const INHERITED_METHOD: &str = r#"class Animal(let name: Text) {
+    fn speak() -> Text => "..."
+    fn describe() -> Text => "I am " + name
+}
+
+class Dog(let name: Text) extends Animal(name: name) {
+    fn speak() -> Text => "Woof"
+}
+
+print(Dog(name: "Rex").speak())
+print(Dog(name: "Rex").describe())
+"#;
+
+#[test]
+fn inherited_method_runs_three_way() {
+    let expected = henosis::eval::run(INHERITED_METHOD).expect("解释器执行失败");
+    assert_eq!(
+        expected, "Woof\nI am Rex\n",
+        "继承方法的语义基准变了：{expected:?}"
+    );
+    run_three_way("inherited-method", INHERITED_METHOD);
+}
+
+/// 三层链 `C extends B extends A`：最远祖先的方法也要到得了，
+/// 且中间层的方法是**最近祖先优先**（`B` 覆盖了 `A` 的 `hi`）。
+const INHERITED_METHOD_THREE_LEVELS: &str = r#"class A(let name: Text) {
+    fn hi() -> Text => "A:" + name
+}
+
+class B(let name: Text) extends A(name: name) {
+    fn hi() -> Text => "B:" + name
+    fn mid() -> Text => "mid"
+}
+
+class C(let name: Text) extends B(name: name) {
+    fn low() -> Text => "low"
+}
+
+let c = C(name: "x")
+print(c.hi())
+print(c.mid())
+print(c.low())
+"#;
+
+#[test]
+fn inherited_method_through_three_levels_runs_three_way() {
+    let expected = henosis::eval::run(INHERITED_METHOD_THREE_LEVELS).expect("解释器执行失败");
+    assert_eq!(
+        expected, "B:x\nmid\nlow\n",
+        "三层继承的语义基准变了：{expected:?}"
+    );
+    run_three_way("inherited-three-levels", INHERITED_METHOD_THREE_LEVELS);
+}
+
+/// 继承环（`class A extends B` / `class B extends A`）：链推导必须停下来。
+///
+/// 判据不能是「报错」——解释器同样靠 `seen` 截断，三路都是「截断后照常出结果」。
+/// 这里钉的是**不挂起**：没有环保护时这条测试会一直跑到超时。
+const INHERITED_CYCLE: &str = r#"class A extends B {
+    fn ha() -> Text => "A"
+}
+
+class B extends A {
+    fn hb() -> Text => "B"
+}
+
+print(A().ha())
+"#;
+
+#[test]
+fn inherited_cycle_terminates_three_way() {
+    let expected = henosis::eval::run(INHERITED_CYCLE).expect("解释器执行失败");
+    assert_eq!(expected, "A\n", "继承环的语义基准变了：{expected:?}");
+    run_three_way("inherited-cycle", INHERITED_CYCLE);
+}
+
+

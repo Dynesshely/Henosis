@@ -913,9 +913,76 @@ impl Generator {
                 }
             }
         }
-        // 接口默认方法排在类自己的方法**之前**（旧路径的顺序）。
+        // 类的继承方法：第三遍——沿 `extends` 链为子类重发一份父类方法。
+        //
+        // 为什么是「重发」而不是「调用父类那份」：类方法的 self 恒为**声明方法的类**
+        // 的布局（见 `method_prototype`），父类方法签名是
+        // `hi_cls_Animal_describe(hi_cls_Animal self)`。子类实例若直接传进去就是
+        // 把 `hi_cls_Dog` 按值赋给 `hi_cls_Animal` 形参——C 里是**不兼容类型**，
+        // 改指针又要动全部的 self 传参形态。逐子类复制一份、self 落成子类自己，
+        // 与接口默认实现（上面那一遍）**同一套判据**，两个后端也才同构。
+        //
+        // 顺序：接口默认 → 继承 → 类自己的方法。子类**自己实现**的方法优先，
+        // 继承来的只在子类没有同名方法时才补（与接口默认实现同一条判据）。
+        let mut inherited: Vec<ClassMethod> = Vec::new();
+        for layout in &mir.types {
+            if !layout.is_class {
+                continue;
+            }
+            // 链上第一个是子类自己：从父类开始。
+            let chain: Vec<String> = mir
+                .extends_chain(&layout.name)
+                .into_iter()
+                .skip(1)
+                .collect();
+            for base_name in &chain {
+                let Some(base) = mir.layout(base_name) else {
+                    // 父类名没有对应布局（写错 / 未声明）：不猜，链就到此为止。
+                    break;
+                };
+                for method in &base.methods {
+                    // 子类自己（或更近的祖先）已经提供了同名方法就不复制：
+                    // 这条同时实现「子类覆盖」与「最近祖先优先」——遍历从近到远。
+                    let shadowed_by_own = layout
+                        .methods
+                        .iter()
+                        .any(|own| crate::overload::same_fn_name(&own.name, &method.name));
+                    let shadowed_by_nearer = inherited
+                        .iter()
+                        .any(|plan| plan.owner == layout.name
+                            && crate::overload::same_fn_name(&plan.name, &method.name));
+                    if shadowed_by_own || shadowed_by_nearer {
+                        continue;
+                    }
+                    // 只有声明没有实现的方法（抽象方法）不复制：没有体可发。
+                    if method.body.stmts.is_empty() && method.body.tail.is_none() {
+                        continue;
+                    }
+                    inherited.push(ClassMethod {
+                        owner: layout.name.clone(),
+                        is_class: true,
+                        name: method.name.clone(),
+                        params: method
+                            .params
+                            .iter()
+                            .map(|(_, name, ty)| (name.clone(), Self::ctype(ty.clone())))
+                            .collect(),
+                        ret: Self::ctype(method.ret.clone()),
+                        // 方法体不变，字段引用也原样带过来：第二步（父类字段进子类
+                        // 布局）之前，子类布局里只认自己声明的字段，`emit_class_method`
+                        // 查不到就按 `hi_int` 兜底——那是既有的兜底行为，不在这一步改。
+                        field_refs: method.field_refs.clone(),
+                        param_slots: method.params.clone(),
+                        body: method.body.clone(),
+                        origin: method.origin.clone(),
+                    });
+                }
+            }
+        }
+        // 接口默认方法 + 继承方法排在类自己的方法**之前**（旧路径的顺序）。
         let own = std::mem::take(&mut self.class_methods);
         self.class_methods.extend(defaults);
+        self.class_methods.extend(inherited);
         self.class_methods.extend(own);
         // 先登记全局类型与名字，再决定谁提升。
         //
