@@ -844,9 +844,10 @@ impl Mir {
     /// 不是「当前类」。所以 `Dog::describe` 里写 `super.describe()` 拿到的是
     /// `Animal::describe` 的体——绝不会绕回 `Dog` 自己（那就是无限递归）。
     ///
-    /// 接口默认方法不在这里查：`super` 只对类的单继承链成立，与解释器同一条
-    /// 边界（`find_method_on_parent` 里那一段对 `implements` 的查找只在类链上
-    /// 继续找，不会把接口当成 `super` 的目标）。
+    /// 接口默认方法**在第二轮里查**：`super` 只对类的单继承链成立（接口不是 `super`
+    /// 的目标），但链上某个祖先 `implements` 的接口可能提供这个方法的默认实现。
+    /// 解释器 `find_method_on_parent` 就是三轮：类方法 → extend → `implements`，
+    /// 第三轮只认**有默认实现**（`has_body`）的接口方法。
     ///
     /// 返回 `None` 表示：没有父类（或父类链上没有这个方法）。调用方据此报错，
     /// 措辞要说明「从哪个类的父类开始找」——那是用户唯一能检查的信息。
@@ -856,10 +857,64 @@ impl Mir {
             // 第一个是自己：`super` 从父类开始。
             chain.remove(0);
         }
+        // 1) 祖先自己声明的方法（extend 追加的已由 `lower` 合并进 `layout.methods`）。
+        let class_own = chain.iter().find(|ancestor| {
+            self.layout(ancestor).is_some_and(|layout| {
+                layout
+                    .methods
+                    .iter()
+                    .any(|own| crate::overload::same_fn_name(&own.name, method))
+            })
+        });
+        if class_own.is_some() {
+            return class_own.cloned();
+        }
+        // 2) 祖先 `implements` 的接口上的**默认实现**。
+        //
+        // 只认有体的（与解释器同一口径）：只有声明没有实现的方法没有可复制的体，
+        // 物化阶段会发一份空方法。
         chain.into_iter().find(|ancestor| {
-            self.layout(ancestor)
-                .is_some_and(|layout| layout.methods.iter().any(|own| crate::overload::same_fn_name(&own.name, method)))
+            self.layout(ancestor).is_some_and(|layout| {
+                layout.interfaces.iter().any(|interface| {
+                    self.layout(interface).is_some_and(|iface| {
+                        iface.methods.iter().any(|own| {
+                            crate::overload::same_fn_name(&own.name, method)
+                                && (!own.body.stmts.is_empty() || own.body.tail.is_some())
+                        })
+                    })
+                })
+            })
         })
+    }
+    /// `type_name` 在**接口默认方法**里的同名方法（物化 `super` 时的取源）。
+    ///
+    /// `super_target` 返回的是**祖先类**（`super` 停在哪一层），而方法体可能在那个
+    /// 祖先 `implements` 的接口上。取源因此要分两步：先看祖先自己的方法表，
+    /// 再沿着它的 `implements` 找有默认实现的那一份。
+    ///
+    /// 与 `super_target` **同一批数据、同一套判据**（`has_body` 也一样），
+    /// 两处分开写是因为返回的是不同的东西（一层 / 一份方法体），不是两套决议。
+    pub fn super_method_source(&self, ancestor: &str, method: &str) -> Option<&MethodDef> {
+        let layout = self.layout(ancestor)?;
+        if let Some(own) = layout
+            .methods
+            .iter()
+            .find(|own| crate::overload::same_fn_name(&own.name, method))
+        {
+            return Some(own);
+        }
+        for interface in &layout.interfaces {
+            let Some(iface) = self.layout(interface) else {
+                continue;
+            };
+            if let Some(own) = iface.methods.iter().find(|own| {
+                crate::overload::same_fn_name(&own.name, method)
+                    && (!own.body.stmts.is_empty() || own.body.tail.is_some())
+            }) {
+                return Some(own);
+            }
+        }
+        None
     }
 
     /// 登记一个槽的类型（下降阶段用）。

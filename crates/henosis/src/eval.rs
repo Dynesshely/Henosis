@@ -209,6 +209,21 @@ pub struct Interp<'a> {
     /// 而「自己是谁」只有调用点知道——`call_method` 把 owner 压进来，结束时弹出。
     /// 方法里再调方法时内层有自己的 owner，栈保证外层恢复后仍然正确。
     method_owner: Vec<String>,
+    /// 「`super` 该从哪一层的父类开始找」（栈，与 `method_owner` 同层）。
+    ///
+    /// 与 `method_owner` 分开是因为它们是**两件事**：
+    ///
+    /// - `method_owner` 是**接收者声明的类型**，裸方法名按它做虚派发（`this.greet()`）；
+    /// - 这一层是**当前方法体的出处**，`super` 从它的父类开始找。
+    ///
+    /// 普通调用两者相同。只有 `super.m()` 会把它们分开：接收者仍是子类实例
+    /// （所以父类方法体里的裸名调用照样虚派发到子类覆盖的那一份，与 Java /
+    /// Kotlin 一致），而「跳过这一层」的起点是那个父类。
+    ///
+    /// 混用一个栈的后果是实测过的：`S extends Base`、`Base implements I`，
+    /// `viaDefault() => super.twice()`（`twice` 是 `I` 的默认方法、体内裸调 `greet()`）
+    /// 在解释器给出 `base/base`，两个后端给出 `s(base)/s(base)`——两种跑法两种输出。
+    method_layer: Vec<String>,
     /// 当前方法调用的接收者字段（栈，与 `method_owner` 同层）。
     ///
     /// `super.m()` 必须把**同一份**字段交给父类的方法：父类方法体里读的 `name`
@@ -1054,6 +1069,7 @@ impl<'a> Interp<'a> {
             partition_depth: 0,
             method_fields: Vec::new(),
             method_owner: Vec::new(),
+            method_layer: Vec::new(),
             method_receiver: Vec::new(),
             expand_depth: 0,
             out: String::new(),
@@ -3293,6 +3309,23 @@ fn node_span(node: &Node) -> usize {
     }
 }
 
+/// `find_method_on_parent` 的结果：方法节点 + **它声明在哪个类型上**。
+///
+/// 第二个字段是 `super` 调用之后的 `method_layer`：方法体里再写 `super` 时，
+/// 「跳过这一层」要从**它真正的出处**开始，而不是从「子类的直接父类」开始。
+///
+/// 取值域跨了「类」与「接口」两类，这是有意的：
+///
+/// - 类方法 / extend 方法 → 那个**祖先类**的名字；
+/// - 接口默认方法 → 那个**接口**的名字。接口不在 `extends` 链上，从它往上找
+///   必定找不到（`extends_chain` 只给 `[自己]`、去头后为空），于是接口默认方法体里
+///   写 `super.m()` 会明确报「父类链上没有方法」，而不会绕回实现类造成递归。
+///   （静态检查 `check.rs` 也拒绝那种写法，这里是解释器侧的同一条边界。）
+struct ParentMethod {
+    node: Node,
+    declared_in: String,
+}
+
 impl<'a> Interp<'a> {
     fn member_property(&mut self, node: &Node) -> R<Value> {
         // `this.<字段>`：0006「方法体内字段直接可见（隐式 this）」的显式写法。
@@ -3583,18 +3616,21 @@ impl<'a> Interp<'a> {
     ///
     /// 方法体之外写 `super` 没有「上一层」可言，明确报错而不是退化成读全局。
     fn call_super(&mut self, node: &Node, method_name: &str, label: &str) -> R<Value> {
-        let Some(owner) = self.method_owner.last().cloned() else {
+        // 「跳过这一层」的起点取 `method_layer`（当前方法体的出处），不是
+        // `method_owner`（接收者的类型）。两者只在嵌套 `super` 时不同。
+        let Some(owner) = self.method_layer.last().cloned() else {
             return Err(self.err(
                 node.start,
                 "super 只在方法体内成立（它指的是当前类型从它继承来的那一层）",
             ));
         };
-        let Some(method) = self.find_method_on_parent(&owner, method_name) else {
+        let Some(found) = self.find_method_on_parent(&owner, method_name) else {
             return Err(self.err(
                 node.start,
                 format!("父类链上没有方法 {label}（super 从 {owner} 的父类开始找）"),
             ));
         };
+        let method = found.node;
         let fields = self.method_receiver.last().cloned().unwrap_or_default();
         let mut args = Vec::new();
         for arg in node.children.iter().skip(1) {
@@ -3604,14 +3640,31 @@ impl<'a> Interp<'a> {
                 }
             }
         }
-        // 内层接收者仍是同一个实例，声明的类型却是**父类**：
-        // 这样父类方法体里再写 `super` 会继续往上走，而不是指回自己（递归）。
-        let parent_owner = self
-            .extends
-            .get(&owner)
+        // 接收者**不变**（还是这个实例、这个类型）：父类方法体里的裸名调用因此照样
+        // 虚派发到子类覆盖的那一份，与 Java / Kotlin 一致。
+        //
+        // 变的是 `layer`——`super` 接下来从哪一层往上找。类方法落点取那个**父类**；
+        // 接口默认方法落点没有「父类」可言（接口不在 extends 链上），取接口本身：
+        // 那里再写 `super` 会报「父类链上没有方法」，而不是指回实现类（递归）。
+        let receiver_owner = self
+            .method_owner
+            .last()
             .cloned()
             .unwrap_or_else(|| owner.clone());
-        self.call_method(&parent_owner, &method, fields, args, node.start)
+        // `layer` 取方法**声明处**的类型，不是「子类的直接父类」。
+        //
+        // 两者在「方法声明在祖父类上、直接父类没有」时不同：取直接父类会让祖父方法体
+        // 里的 `super.m()` 指回自己（无限递归）；取声明处才继续往上走。
+        // 接口默认方法同理：声明处是接口，从接口往上找为空——那里的 `super` 明确报错，
+        // 与静态检查 `check.rs` 拒绝「接口方法体里写 super」是同一条边界。
+        self.call_method_in_layer(
+            &receiver_owner,
+            &found.declared_in,
+            &method,
+            fields,
+            args,
+            node.start,
+        )
     }
 
     /// 方法体里的**裸方法名调用**（`fn twice() => "{greet()}"`）决议到方法。
@@ -3646,20 +3699,31 @@ impl<'a> Interp<'a> {
         self.call_method(&owner, &method, fields, args.to_vec(), start).map(Some)
     }
 
+
     /// 从 `type_name` 的**父类**开始沿链找方法（跳过自己）。`super` 专用。
-    fn find_method_on_parent(&self, type_name: &str, method: &str) -> Option<Node> {
+    ///
+    /// 三轮，与 `lower::super_target_of` / `Mir::super_target` 同一顺序：
+    /// 父类链上的类方法 → extend 追加的方法 → 链上每个类型的 `implements`
+    /// （只认有默认实现的接口方法）。
+    fn find_method_on_parent(&self, type_name: &str, method: &str) -> Option<ParentMethod> {
         let mut chain = self.extends_chain(type_name);
         if !chain.is_empty() {
             chain.remove(0);
         }
         for name in &chain {
             if let Some(found) = self.classes.get(name).and_then(|m| m.get(method)) {
-                return Some(found.clone());
+                return Some(ParentMethod {
+                    node: found.clone(),
+                    declared_in: name.clone(),
+                });
             }
         }
         for name in &chain {
             if let Some(found) = self.extensions.get(name).and_then(|m| m.get(method)) {
-                return Some(found.clone());
+                return Some(ParentMethod {
+                    node: found.clone(),
+                    declared_in: name.clone(),
+                });
             }
         }
         for name in &chain {
@@ -3678,7 +3742,13 @@ impl<'a> Interp<'a> {
                         )
                     });
                     if has_body {
-                        return Some(found.clone());
+                        return Some(ParentMethod {
+                            node: found.clone(),
+                            // 接口默认方法：`layer` 取**接口名**。接口不在 extends 链上，
+                            // 从它往上找必定为空——接口默认方法体里的 `super` 因此
+                            // 明确报错而不是绕回实现类（与 check.rs 同一条边界）。
+                            declared_in: interface.clone(),
+                        });
                     }
                 }
             }
@@ -3689,6 +3759,23 @@ impl<'a> Interp<'a> {
     fn call_method(
         &mut self,
         owner: &str,
+        method: &Node,
+        fields: Vec<(String, Value)>,
+        args: Vec<Value>,
+        start: usize,
+    ) -> R<Value> {
+        self.call_method_in_layer(owner, owner, method, fields, args, start)
+    }
+
+    /// `call_method` 的**分层**形态：`owner` 是接收者类型（裸名虚派发用），
+    /// `layer` 是这段方法体的出处（`super` 跳过的起点）。普通调用两者相同。
+    ///
+    /// 只有 `super.m()` 需要把两者分开。理由见 `method_layer` 的注释：它们是两件事，
+    /// 混用会让「`super` 进去之后体里再裸调本类型方法」在两种跑法下给出不同结果。
+    fn call_method_in_layer(
+        &mut self,
+        owner: &str,
+        layer: &str,
         method: &Node,
         fields: Vec<(String, Value)>,
         args: Vec<Value>,
@@ -3711,7 +3798,11 @@ impl<'a> Interp<'a> {
             fields.iter().map(|(name, _)| name.clone()).collect(),
         );
         // `super` 要的两样东西：自己是谁（跳过它）、以及把同一份字段交给父类方法。
+        //
+        // `method_owner` 收**接收者类型**（裸名虚派发的起点），`method_layer` 收
+        // 这个方法体的出处（`super` 跳过的起点）。普通调用两者相同。
         self.method_owner.push(owner.to_string());
+        self.method_layer.push(layer.to_string());
         self.method_receiver.push(fields.clone());
         for (name, value) in &fields {
             self.bind(name, value.clone(), false);
@@ -3729,6 +3820,7 @@ impl<'a> Interp<'a> {
             None => Ok(Value::Unit),
         };
         self.method_owner.pop();
+        self.method_layer.pop();
         self.method_receiver.pop();
         self.method_fields = saved_fields;
         self.pop_scope();
