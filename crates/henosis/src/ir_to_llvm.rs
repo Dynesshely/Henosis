@@ -896,6 +896,8 @@ impl<'a> Generator<'a> {
     fn collect_value_map_value_lambdas(&mut self, value: &Value, found: &mut Vec<(u32, String)>) {
         match value {
             Value::Literal(_) | Value::VariantValue(_) | Value::Quote { .. } => {}
+            // `self` 是方法体里的当前实例：无嵌套表达式，无 lambda 可收。
+            Value::SelfValue => {}
             Value::Load(place) | Value::Index(place) | Value::Field(place) => {
                 self.collect_place_map_value_lambdas(place, found)
             }
