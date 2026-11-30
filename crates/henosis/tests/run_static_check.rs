@@ -192,6 +192,108 @@ fn switch_pattern_type_is_rejected_by_all_three_paths() {
     assert_eq!(stderr_of(&build).trim(), stderr_of(&check).trim(), "build 与 check 的文案必须相同");
     assert!(!Path::new(&exe).exists(), "被拒绝的程序不该留下产物");
 }
+/// 不完整语法（`let x: Integer =`）：三条命令都必须拒绝，并指到第 1 行。
+///
+/// 回归背景（task-104）：parser 把它记进 `stats.decl_fallback` 却**不产生 diag**，
+/// 而原树形判据 `first_opaque` 只认「空 ExprStmt / 空 Decl」——这条声明有名字、有
+/// `Type Integer` 子节点，树上完全正常。于是 `check` / `run` / `build` 全部静默
+/// exit 0：编辑器里没有红波浪线，CI 里 `check` 对不完整语法放行。
+#[test]
+fn incomplete_initializer_is_rejected_by_all_three_paths() {
+    let dir = scratch("incomplete-init");
+    let program = write_program(&dir, "x.henosis", &["let x: Integer ="]);
+    let path = program.to_string_lossy().to_string();
+
+    let check = run_henosis(&dir, &["check", &path]);
+    let run = run_henosis(&dir, &["run", &path]);
+    let exe = dir.join("x.exe").to_string_lossy().to_string();
+    let build = run_henosis(&dir, &["build", &path, &format!("--out={exe}")]);
+    for (label, output) in [("check", &check), ("run", &run), ("build", &build)] {
+        assert!(
+            !output.status.success(),
+            "{label} 必须拒绝没写完的声明（exit={:?}）\n--- stderr ---\n{}",
+            output.status.code(),
+            stderr_of(output)
+        );
+        let err = stderr_of(output);
+        assert!(err.starts_with("1: "), "{label} 必须指到第 1 行：{err}");
+        assert!(err.contains("语法错误"), "{label} 必须报语法错误：{err}");
+        assert!(err.contains("初值"), "{label} 必须说清缺的是初值：{err}");
+    }
+    // 三条命令共用同一份诊断：同一份源码必须逐字相同。
+    assert_eq!(
+        stderr_of(&run).trim(),
+        stderr_of(&check).trim(),
+        "run 与 check 的文案必须相同"
+    );
+    assert_eq!(
+        stderr_of(&build).trim(),
+        stderr_of(&check).trim(),
+        "build 与 check 的文案必须相同"
+    );
+    assert_eq!(stdout_of(&run).trim(), "", "被拒绝的程序不许留下运行输出");
+    assert!(!Path::new(&exe).exists(), "被拒绝的程序不该留下产物");
+}
+
+/// 反向守卫：`let x: Integer` 是**合法**写法（有类型、没初值），不许被语法门误杀。
+///
+/// 判据一旦写成「声明没有初值就拒绝」，这一条会第一个红——它正是把
+/// `decl_fallback`（有 `=`、右边空）与「本来就不写初值」区分开的红线。
+#[test]
+fn declaration_without_initializer_still_passes_all_three_paths() {
+    let dir = scratch("no-init-ok");
+    let program = write_program(
+        &dir,
+        "ok.henosis",
+        &["var total: Integer", "total = 2", "print(total)"],
+    );
+    let path = program.to_string_lossy().to_string();
+
+    let check = run_henosis(&dir, &["check", &path]);
+    assert!(
+        check.status.success(),
+        "合法声明不该被 check 拒绝：{}",
+        stderr_of(&check)
+    );
+    let run = run_henosis(&dir, &["run", &path]);
+    assert!(
+        run.status.success(),
+        "合法声明不该被 run 拒绝：{}",
+        stderr_of(&run)
+    );
+    assert_eq!(stdout_of(&run), "2\n");
+    let exe = dir.join("ok.exe").to_string_lossy().to_string();
+    let build = run_henosis(&dir, &["build", &path, &format!("--out={exe}")]);
+    assert!(
+        build.status.success(),
+        "合法声明不该被 build 拒绝：{}",
+        stderr_of(&build)
+    );
+}
+
+/// `check` 也要报语法诊断：此前它完全没读 `parsed.diags`，
+/// 连 `for`（缺少绑定模式）都能 exit 0——同一个程序 run / build / lint 三种结论。
+#[test]
+fn check_reports_parse_diagnostics() {
+    let dir = scratch("parse-diag");
+    let program = write_program(&dir, "bad.henosis", &["for"]);
+    let path = program.to_string_lossy().to_string();
+
+    let check = run_henosis(&dir, &["check", &path]);
+    assert!(
+        !check.status.success(),
+        "check 必须拒绝语法错误（exit={:?}）",
+        check.status.code()
+    );
+    let err = stderr_of(&check);
+    assert!(err.starts_with("1: "), "必须带行号：{err}");
+    assert!(err.contains("for 子句缺少绑定模式"), "必须报那条语法诊断：{err}");
+
+    let run = run_henosis(&dir, &["run", &path]);
+    assert!(!run.status.success(), "run 必须拒绝");
+    assert_eq!(stderr_of(&run).trim(), err.trim(), "run 与 check 文案必须相同");
+}
+
 /// 语法没过时仍然由解释器那条路报「语法错误」，不被残缺 AST 喂出来的语义错误盖掉。
 #[test]
 fn syntax_error_still_reported_first() {

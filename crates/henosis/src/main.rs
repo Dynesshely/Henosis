@@ -731,15 +731,15 @@ fn run_build(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    // `build` 与 `run` / `check` 走**同一个编译期门**：完整 `check::check`。
+    // `build` 与 `run` / `check` 走**同一个编译期门**：语法门 + 完整 `check::check`。
     //
     // 早前 build 的静态门只有 `lower_source` 入口那三条（标识符混排 / 分区 / 返回类型标注），
     // 于是 `check::check` 里多出来的规则（例如 `switch` 模式类型）在 check / run 里拒绝、
     // 在 build 里却接受——同一个程序两条命令两种结论。门的判据只有 `check` 模块一份，
     // 这里不挑规则、不另写一份；诊断格式也复用 `print_check_error`（run / check 同款）。
     //
-    // 语法没过（`diags` 非空）时 `reject_static_errors` 会放行，让下降路线报出真正的
-    // 语法 / 下降错误，而不是拿残缺 AST 喂出来的语义错误把它盖掉。
+    // 语法没过时 `reject_static_errors` 直接拒绝（`reject_syntax_errors`），**不再放行给下降**：
+    // 放行会让「结构还在、只缺一块」的兜底（`let x: Integer =`）一路生成出可执行文件。
     if let Some(code) = reject_static_errors(&src) {
         return code;
     }
@@ -1642,17 +1642,59 @@ fn run_program(args: &[String]) -> ExitCode {
     }
 }
 
+/// 语法门：解析诊断 + 解析兜底，`check` / `run` / `build` 三条命令**共用这一份**。
+///
+/// 为什么兜底也算语法没过：`stats` 里的四类兜底是「解析失败就退化为不透明区间、不报错」
+/// 的产物（见 `docs/engineering-notes.md` 第二节）。它保证 corpus 不因新语法变红，代价是
+/// `let x: Integer =` 这种**语法上不完整**的声明在树上长得完全正常——有名字、有
+/// `Type Integer` 子节点，只是没有初值——于是 `check` / `run` / `build` 三个消费者
+/// 全都静默 exit 0，而 `lint` / `lsp` 也只看得到一条 `unused-variable`（task-104）。
+///
+/// 判据只有一份：`parser::first_parse_gap`（`Stats` 记下的位置 + 树形不透明区间，取最靠前的
+/// 一处）。`parse --fallbacks` 与它是同一个函数，所以「报错指到的行」和调试命令看到的一致。
+///
+/// 返回 true 表示语法没过、诊断已经打到 stderr。文案与 `eval` 同款
+/// （`行号: 语法错误: …`）——三条命令对同一份源码必须逐字相同。
+///
+/// **`type_fallback` 故意不在判据里**：标注解析不出来时丢的是标注本身，声明结构仍然成立；
+/// 它的触发面里既有「元组类型 / 元组解构标注」（本来就有 diag，另两条路已拒），也有
+/// `parse_type_primary` 只认 `Ident`、不认反引号类型名这类**前后端口径未定**的边界。
+/// 要一并拒绝，得先把反引号类型名的归属定下来，否则会误杀（task-104 的调研结论）。
+fn reject_syntax_errors(src: &str, parsed: &henosis::parser::ParseResult) -> bool {
+    let mut rejected = false;
+    for diag in &parsed.diags {
+        let byte = parsed
+            .tokens
+            .get(diag.start)
+            .map(|token| token.start)
+            .unwrap_or(0)
+            .min(src.len());
+        let line = src[..byte].matches('\n').count() + 1;
+        eprintln!("{line}: 语法错误: {}", diag.message);
+        rejected = true;
+    }
+    // 有 diag 时不再报兜底：语法树已经碎了，再报一条「兜底位置」只是噪声。
+    if !rejected {
+        if let Some(gap) = henosis::parser::first_parse_gap(src, parsed) {
+            eprintln!("{}: 语法错误: {}：{}", gap.line, gap.message, gap.text);
+            rejected = true;
+        }
+    }
+    rejected
+}
+
 /// 在一份源码上跑**完整**的 `check::check`：有静态错误就打到 stderr 并返回退出码 1。
 ///
 /// `run` 靠它拿到与 `check` / `build` 同一套编译期规则（判据只有 `check` 模块一份，
 /// 这里不挑规则、不另写一份）。为什么是「全部」见 `run_program` 调用处的注释。
 ///
-/// 语法没过（`diags` 非空）或有整条语句解析不出来时**直接放行**：那种情况 `eval` 会给出
-/// 「语法错误 / 这里还不支持的语法」的明确诊断，而拿残缺 AST 喂出来的语义错误只会把它盖掉。
+/// 语法没过时**由这里直接拒绝**（`reject_syntax_errors`），不再放行给 `eval` / `lower`：
+/// 放行意味着「结构还在、只缺一块」的兜底能一路走到执行/生成，而那正是静默的来源。
+/// 报的是解析器自己的诊断文案，所以也不会被残缺 AST 喂出来的语义错误盖掉。
 fn reject_static_errors(src: &str) -> Option<ExitCode> {
     let parsed = henosis::parser::parse(src);
-    if !parsed.diags.is_empty() || henosis::parser::first_opaque(src, &parsed).is_some() {
-        return None;
+    if reject_syntax_errors(src, &parsed) {
+        return Some(ExitCode::from(1));
     }
     let table = henosis::symbols::collect(&parsed.root);
     let errors = henosis::check::check(&parsed.root, &table);
@@ -1747,6 +1789,12 @@ fn run_check(args: &[String]) -> ExitCode {
         }
     };
     let result = henosis::parser::parse(&src);
+    // 语法是 check 的第一道判据：语法树不完整时，后面的语义检查没有意义。
+    // 早前 `check` 完全没读 `parsed.diags`，连 `for`（缺少绑定模式）都能 exit 0——
+    // 与 `run` / `build` / `lint` / LSP 同一个程序两种结论（task-104）。
+    if reject_syntax_errors(&src, &result) {
+        return ExitCode::from(1);
+    }
     let table = henosis::symbols::collect(&result.root);
     let errors = henosis::check::check(&result.root, &table);
     // 与 `run` 共用同一份输出格式（见 `print_check_error`）。
@@ -1775,7 +1823,7 @@ fn run_parse(args: &[String]) -> ExitCode {
     let result = henosis::parser::parse(&src);
     print_node(&result.root, &result.tokens, &src, 0);
     if args.iter().any(|a| a == "--fallbacks") {
-        report_fallbacks(&result.root, &result.tokens, &src);
+        report_fallbacks(&src, &result);
     }
     for diag in &result.diags {
         epilogue_warn(&format!(
@@ -1797,16 +1845,15 @@ fn run_parse(args: &[String]) -> ExitCode {
     }
 }
 
-fn report_fallbacks(node: &henosis::parser::Node, tokens: &[henosis::lexer::Token], src: &str) {
-    use henosis::parser::NodeKind;
-    if node.kind == NodeKind::ExprStmt && node.children.is_empty() {
-        let byte = tokens.get(node.start).map(|t| t.start).unwrap_or(0);
-        let line = src[..byte].matches('\n').count() + 1;
-        let text: String = src[byte..].lines().next().unwrap_or("").trim().chars().take(50).collect();
-        eprintln!("fallback line {line}: {text}");
-    }
-    for child in &node.children {
-        report_fallbacks(child, tokens, src);
+/// `parse --fallbacks`：把每一类兜底的**第一处**位置打出来。
+///
+/// 判据与语法门同源（`parser::parse_gaps`）：树形兜底（空 ExprStmt / 空 Decl）看不见
+/// `let x: Integer =` 这类「结构还在、只缺初值」的情况，而 `Stats` 知道——两边在
+/// `parse_gaps` 里合并。早前这里是「遍历树找空 ExprStmt」，于是 `decl_fallback` 与
+/// `for_opaque` 在调试命令里也**永远不出现**，无从查起。
+fn report_fallbacks(src: &str, parsed: &henosis::parser::ParseResult) {
+    for gap in henosis::parser::parse_gaps(src, parsed) {
+        eprintln!("fallback line {}: {}", gap.line, gap.text);
     }
 }
 
