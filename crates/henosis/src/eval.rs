@@ -159,6 +159,17 @@ pub struct Interp<'a> {
     classes: HashMap<String, HashMap<String, Node>>,
     /// 类名 → [(字段名, 声明类型)]
     class_field_types: HashMap<String, Vec<(String, String)>>,
+    /// 类名 → **自己声明的**构造字段（头部构造字段 + 类体字段）。
+    ///
+    /// 与 `class_field_types` 分开记：那张表只有**头部构造字段**的类型
+    /// （`inherit_fields` 按它检查父类字段），这里还带上类体字段——类体字段
+    /// 不在头部文本里，只能从 type-body 的 `Field` / `Decl` 取
+    /// （见 `class_construct_order`）。
+    ///
+    /// **父类字段不在这张表里**：实例化的落位顺序是
+    /// `class_layout_fields`（祖先在前、后代在后，同名只留祖先那一格），
+    /// 与 `Mir::layout_fields` / `lower` 的 `construct_fields` 同一份规则。
+    class_construct_fields: HashMap<String, Vec<(String, String)>>,
     /// 接口的默认方法
     interfaces: HashMap<String, HashMap<String, Node>>,
     /// 类 → 实现的接口
@@ -624,6 +635,11 @@ pub fn run(src: &str) -> R<String> {
 /// 解析类头部的构造字段：class X(let a: T, ...)。
 ///
 /// 解析器把整体文本记在 Class 节点上，这里按需切出括号里的 let name: Type。
+///
+/// 只看**第一个 `{` 之前**：类体里的方法也有括号（`fn show(n: Integer)`），
+/// 整段切片找第一个 `(` 会把方法形参当成构造字段（`class A { fn name() }`
+/// 曾因此多出一个名字叫 `name` 的假字段）。这与下降阶段 `class_header_fields`
+/// 的取法一致（`lower.rs`）。
 pub fn class_fields(
     src: &str,
     tokens: &[crate::lexer::Token],
@@ -635,12 +651,16 @@ pub fn class_fields(
         .map(|t| t.end)
         .unwrap_or(start);
     let text = &src[start.min(src.len())..end.min(src.len())];
-    let Some(open) = text.find('(') else {
+    let header = match text.find('{') {
+        Some(brace) => &text[..brace],
+        None => text,
+    };
+    let Some(open) = header.find('(') else {
         return Vec::new();
     };
     let mut depth = 0i32;
     let mut close = None;
-    for (offset, ch) in text[open..].char_indices() {
+    for (offset, ch) in header[open..].char_indices() {
         match ch {
             '(' => depth += 1,
             ')' => {
@@ -656,17 +676,24 @@ pub fn class_fields(
     let Some(close) = close else {
         return Vec::new();
     };
-    let inner = &text[open + 1..close];
+    let inner = &header[open + 1..close];
     let mut fields = Vec::new();
-    for piece in inner.split(',') {
+    // 按**顶层**逗号切分：`Map<Text, Integer>` 里的逗号不是字段分隔符。
+    // 以前直接 `split(',')`，`class C(let m: Map<Text, Integer>)` 被切成两段，
+    // 第二段被当成一个名字叫 `Integer` 的字段——位置实参于是整体错位（第一个
+    // 实参落到 `m`，第二个落到假字段上，真正的第二个字段什么都拿不到）。
+    for piece in split_header_commas(inner) {
         let piece = piece.trim();
-        let piece = piece.strip_prefix("let ").unwrap_or(piece).trim();
         if piece.is_empty() {
             continue;
         }
-        let (name, ty) = match piece.split_once(':') {
+        let rest = match piece.strip_prefix("var ") {
+            Some(rest) => rest,
+            None => piece.strip_prefix("let ").unwrap_or(piece),
+        };
+        let (name, ty) = match rest.split_once(':') {
             Some((name, ty)) => (name.trim(), ty.trim()),
-            None => (piece, "Integer"),
+            None => (rest.trim(), "Integer"),
         };
         if name.is_empty() {
             continue;
@@ -674,6 +701,98 @@ pub fn class_fields(
         fields.push((name.to_string(), ty.to_string()));
     }
     fields
+}
+
+/// 类头构造字段按**顶层**逗号切段（`let a: Text, var b: Integer`）。
+///
+/// `<>` / `()` / `[]` 里的逗号不是字段分隔符，与 `lower::split_header_fields`
+/// 同一套判据：两处必须切出同样的段，否则字段顺序先漂移，位置实参再跟着错位。
+fn split_header_commas(text: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth <= 0 => {
+                pieces.push(&text[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    pieces.push(&text[start..]);
+    pieces
+}
+
+/// 类实例的**构造字段顺序**：头部构造字段在前、类体字段（`Field` / `Decl`）在后。
+///
+/// 这就是两个原生后端的 `TypeLayout.fields` 顺序，也是下降阶段
+/// `Lowerer::construct_fields` 预扫出来的那份顺序（`lower.rs`：先
+/// `class_header_fields`，再按 type-body 里的 `Field` / `Decl` 顺序追加）。
+/// 位置实参按这个顺序落位（`ir_to_c` 的 `layout.get(index)` /
+/// `ir_to_llvm` 的 `layout.fields[index]`）。
+///
+/// 为什么没有直接复用 `Lowerer::construct_fields`：
+///
+/// 1. 它是 `Lowerer` 的**私有字段**（`HashMap<String, Vec<String>>`），只在
+///    `lower()` 内部预扫时填好，解释器手里没有 `Lowerer`；
+/// 2. 那份预扫还只记字段名、不记声明类型，而解释器给缺字段补零值时要类型。
+///
+/// 所以这里按同一份顺序重算一遍。判据不靠注释靠用例：
+/// `tests/class_construct_args.rs` 的三路对拍里，位置实参 / 乱序命名 /
+/// 位置+命名混用全部要求解释器与两个后端逐字节一致——两边顺序一旦漂移，
+/// 那几条立刻红。
+fn class_construct_order(
+    src: &str,
+    tokens: &[crate::lexer::Token],
+    node: &Node,
+) -> Vec<(String, String)> {
+    let mut fields = class_fields(src, tokens, node);
+    if let Some(body) = node
+        .children
+        .iter()
+        .find(|child| child.kind == NodeKind::Block)
+    {
+        for entry in &body.children {
+            if !matches!(entry.kind, NodeKind::Field | NodeKind::Decl) {
+                continue;
+            }
+            let Some(name) = entry.text.clone() else {
+                continue;
+            };
+            let ty = entry
+                .children
+                .iter()
+                .find(|child| {
+                    matches!(
+                        child.kind,
+                        NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                    )
+                })
+                .and_then(type_text_of)
+                .unwrap_or_default();
+            fields.push((name, ty));
+        }
+    }
+    fields
+}
+
+/// 声明类型的**零值**：构造只给了一部分字段时，其余字段在两个原生后端里是零初始化
+/// （C 的 designated initializer 缺项 / LLVM 的 `zeroinitializer`），所以
+/// `P(1)` 的 `showY()` 读回 `0`，**不是报错**。
+///
+/// 解释器必须给同一个值，否则三路在第一行就分叉（`print(null)` 是 `null`）。
+/// 类 / 记录 / 可空这些类型没有「零」，按 `null`。
+fn zero_of_declared(ty: &str) -> Value {
+    match ty {
+        "Integer" | "integer" | "int" => Value::Int(0),
+        "Number" | "number" | "Decimal" | "decimal" => Value::Float(0.0),
+        "Boolean" | "boolean" | "bool" => Value::Bool(false),
+        "Text" | "text" | "String" | "string" => Value::Str(String::new()),
+        _ => Value::Null,
+    }
 }
 
 /// union 变体：`type Action = Attack | Defend | UsePotion` 的成员可直接当值用。
@@ -917,6 +1036,7 @@ impl<'a> Interp<'a> {
         iters: Vec::new(),
             classes: HashMap::new(),
             class_field_types: HashMap::new(),
+            class_construct_fields: HashMap::new(),
             interfaces: HashMap::new(),
             implements: HashMap::new(),
             extends: HashMap::new(),
@@ -1020,6 +1140,11 @@ impl<'a> Interp<'a> {
                 if let Some(name) = &item.text {
                     self.class_field_types
                         .insert(name.clone(), class_fields(self.src, self.tokens, item));
+                    // 构造字段顺序必须**预扫**：类可以声明在构造之后（「构造在前、
+                    // 类在后面」的源码合法），实例化时再扫就晚了。与 lower 的
+                    // construct_fields 同名同义，两边顺序由三路用例钉住。
+                    self.class_construct_fields
+                        .insert(name.clone(), class_construct_order(self.src, self.tokens, item));
                     let mut methods = HashMap::new();
                     for child in &item.children {
                         if child.kind == NodeKind::Block {
@@ -2865,39 +2990,83 @@ fn node_span(node: &Node) -> usize {
                 return Ok(crate::net::construct(&name, &values));
             }
         }
-        let mut args = Vec::new();
-        for arg in node.children.iter().skip(1) {
-            if arg.kind == NodeKind::Param {
-                if let Some(value) = arg.children.first() {
-                    args.push(self.eval(value)?);
-                }
-            }
+        // 实参**只在这里求值一次**：类与 record 的构造分支直接消费这批值。
+        //
+        // 以前两个构造分支各自又跑了一遍 `self.eval(expr)`，带副作用的构造实参
+        // 于是在解释器里执行两次（`P(next())` 的自增跑两回），而两个原生后端
+        // 只执行一次——又一处「三路在同一份源码上不同结果」。
+        //
+        // 没有表达式的 `Param`（正常语法构造不出）按 null 占位，保证下标与
+        // `arg_nodes` 一一对应：构造分支要用位置索引去查这些值。
+        let arg_nodes: Vec<&Node> = node
+            .children
+            .iter()
+            .skip(1)
+            .filter(|arg| arg.kind == NodeKind::Param)
+            .collect();
+        let mut args: Vec<Value> = Vec::with_capacity(arg_nodes.len());
+        for arg in &arg_nodes {
+            args.push(match arg.children.first() {
+                Some(expr) => self.eval(expr)?,
+                None => Value::Null,
+            });
         }
         if let Some(methods) = self.classes.get(&name).cloned() {
-            let declared = self
-                .class_field_types
+            // 构造实参按**声明顺序的字段**落位：位置实参填下一个未占用的字段、
+            // 命名实参按名字落位，两者可以混用。
+            //
+            // 判据是 `check::align_args` —— 函数调用（同文件 `call_user_fn`）与
+            // 下降阶段（`lower.rs` 给两个原生后端重排构造实参）用的是**同一份**。
+            //
+            // 以前这里把每个实参的 `arg.text` 直接当字段名：位置实参根本没有名字，
+            // 于是造出一个名字为空串的字段，方法体读 `x` 报「未定义的变量 x」——
+            // 而两个后端在同一份源码上给 `1` / `2`。**「解释器是语义基准」的前提
+            // 在这里反过来被破坏了**：留着它，修好之后有人会以为是两个后端错了。
+            // 落位顺序是**父类链的字段在前、自己的字段在后**（同名只留祖先那一格），
+            // 与 `Mir::layout_fields` 同一份规则——两个后端按这份顺序发结构体。
+            let order = self.class_layout_fields(&name);
+            // 「自己声明的字段」才允许缺实参补零；继承字段缺实参要走 `inherit_fields`
+            // 的明确报错（parser 把 `extends Base(...)` 的实参整个丢掉，补零就会把
+            // `age: 3` 静默吞成 0——那正是那条用例在防的静默错值）。
+            let own_names: std::collections::HashSet<String> = self
+                .class_construct_fields
                 .get(&name)
-                .cloned()
+                .map(|own| own.iter().map(|(field, _)| field.clone()).collect())
                 .unwrap_or_default();
-            let mut fields: Vec<(String, Value)> = Vec::new();
-            for arg in node.children.iter().skip(1) {
-                if arg.kind != NodeKind::Param {
-                    continue;
+            let arg_names: Vec<Option<&str>> =
+                arg_nodes.iter().map(|arg| arg.text.as_deref()).collect();
+            // 构造字段没有默认值：没给的字段在两个后端里都是**零初始化**，所以
+            // `required` 是 0、每个格子都当「有默认值」——缺的格子走
+            // `zero_of_declared`，而不是 `AlignError::TooFew`。
+            // （写成 required = total 会把 `P(x: 1)` 这种只给一部分字段的既有写法
+            // 变成 TooFew 报错；那条语义不归这次修复改。）
+            let signature = crate::check::Signature {
+                required: 0,
+                total: order.len(),
+                names: order.iter().map(|(field, _)| field.clone()).collect(),
+                has_default: vec![true; order.len()],
+            };
+            let slots = match crate::check::align_args(&signature, &arg_names) {
+                Ok(slots) => slots,
+                Err(error) => {
+                    return Err(self.err(node.start, crate::check::align_message(&name, &error)));
                 }
-                let field = arg.text.clone().unwrap_or_default();
-                let mut value = match arg.children.first() {
-                    Some(expr) => self.eval(expr)?,
-                    None => Value::Null,
-                };
-                // 类型标注优先：声明为 Number 的字段用浮点承载
-                if let Some((_, ty)) = declared.iter().find(|(f, _)| *f == field) {
-                    if matches!(ty.as_str(), "Number" | "number" | "Decimal" | "decimal") {
-                        if let Value::Int(n) = value {
-                            value = Value::Float(n as f64);
-                        }
+            };
+            let mut fields: Vec<(String, Value)> = Vec::with_capacity(order.len());
+            for (index, (field, ty)) in order.iter().enumerate() {
+                match slots[index] {
+                    // 类型标注优先：声明为 Number / Decimal 的字段用浮点承载
+                    Some(position) => fields.push((
+                        field.clone(),
+                        Self::coerce_declared(args[position].clone(), ty),
+                    )),
+                    // 自己声明的字段：缺实参按声明类型补零（两个后端零初始化）。
+                    None if own_names.contains(field) => {
+                        fields.push((field.clone(), zero_of_declared(ty)));
                     }
+                    // 继承字段：不补零，缺实参由 `inherit_fields` 明确报错。
+                    None => {}
                 }
-                fields.push((field, value));
             }
             let _ = methods;
             // 父类字段：`class Dog(...) extends Animal(name: name)` 的父类构造字段
@@ -2909,22 +3078,17 @@ fn node_span(node: &Node) -> usize {
         if let Some(field_names) = self.records.get(&name).cloned() {
             let mut values: HashMap<String, Value> = HashMap::new();
             let mut positional: Vec<Value> = Vec::new();
-            for arg in node.children.iter().skip(1) {
-                if arg.kind != NodeKind::Param {
-                    continue;
-                }
-                let value = match arg.children.first() {
-                    Some(expr) => self.eval(expr)?,
-                    None => Value::Null,
-                };
+            // 消费上面**已经求值**的 args：这里再 `self.eval` 一遍会让构造实参的
+            // 副作用执行两次（与两个后端不一致，见上面实参求值处的注释）。
+            for (arg, value) in arg_nodes.iter().zip(args.iter()) {
                 match &arg.text {
                     Some(field) => {
                         if !field_names.contains(field) {
                             return Err(self.err(arg.start, format!("{name} 没有字段 {field}")));
                         }
-                        values.insert(field.clone(), value);
+                        values.insert(field.clone(), value.clone());
                     }
-                    None => positional.push(value),
+                    None => positional.push(value.clone()),
                 }
             }
             let mut fields = Vec::new();
@@ -3238,6 +3402,38 @@ impl<'a> Interp<'a> {
             }),
             _ => Err(self.err(node.start, format!("未实现的成员 {label}"))),
         }
+    }
+
+    /// 一个类的**构造字段落位顺序**：父类链的字段在前、自己的字段在后。
+    ///
+    /// 与 `Mir::layout_fields`（`ir.rs`）**同一份规则**：`extends_chain` 是
+    /// 「自己在前、祖先后」，翻转成「祖先在前」逐层合并，**同名只保留祖先那一格**
+    /// （`class Dog(let name: Text) extends Animal(name: name)` 只有一个 `name`，
+    /// 位置由祖先定）。两个原生后端的结构体就按这份顺序发字段，位置实参也按它落位。
+    ///
+    /// 为什么必须在解释器里再实现一遍：`Mir::layout_fields` 是 `Mir` 的方法，
+    /// 而解释器手里只有 AST（`eval` 不经过 `lower`）。判据由三路用例钉住
+    /// （`native_parity` 的 `inherited_fields_*` 与 `class_construct_args`）。
+    fn class_layout_fields(&self, name: &str) -> Vec<(String, String)> {
+        let mut merged: Vec<(String, String)> = Vec::new();
+        let mut chain = self.extends_chain(name);
+        if !chain.is_empty() {
+            chain.remove(0);
+        }
+        chain.reverse();
+        let own_scope = name.to_string();
+        for scope in chain.iter().chain(std::iter::once(&own_scope)) {
+            let Some(own) = self.class_construct_fields.get(scope) else {
+                continue;
+            };
+            for (field, ty) in own {
+                if merged.iter().any(|(known, _)| known == field) {
+                    continue;
+                }
+                merged.push((field.clone(), ty.clone()));
+            }
+        }
+        merged
     }
 
     /// 父类构造字段：`class Dog(let name: Text) extends Animal(name: name)` 的 `name` 要能被
@@ -6539,6 +6735,136 @@ Log.info("paid", { "amount": "42" })
     fn interface_default_and_extend_methods() {
         let src = "interface Shape {\n    fn describe() -> String => \"shape\"\n}\nclass Circle(let r: Integer) implements Shape {\n    fn area() -> Integer => r * r\n}\nextend Circle {\n    fn twice() -> Integer => 2\n}\nlet c = Circle(r: 3)\nprint(c.describe())\nprint(c.area())\nprint(c.twice())\n";
         assert_eq!(out(src), "shape\n9\n2\n");
+    }
+
+    /// 构造的**位置实参按声明顺序**绑定字段：`P(1, 2)` → `x = 1, y = 2`。
+    ///
+    /// 缺陷原貌（2026-11-30）：解释器把每个实参的 `text` 当字段名，而位置实参
+    /// 没有名字，于是造出一个名字为空串的字段；方法体读 `x` 报「未定义的变量 x」。
+    /// 两个原生后端在同一份源码上给 `1` / `2`——**三路的语义基准在这里反过来
+    /// 错了一路**，留着它最危险的地方是修好之后有人会以为该改后端。
+    #[test]
+    fn class_positional_arguments_bind_fields_in_declaration_order() {
+        let src = "class P(let x: Integer, let y: Integer) {\n    fn showX() -> Integer => x\n    fn showY() -> Integer => y\n}\nlet a = P(1, 2)\nprint(a.showX())\nprint(a.showY())\n";
+        assert_eq!(out(src), "1\n2\n");
+    }
+
+    /// 命名实参按**名字**落位：顺序写反也一样。
+    ///
+    /// `P(y: 2, x: 1)` 是 `clsinherit` 刚给两个后端修对的形态，这里钉住解释器
+    /// 不要被「按位置绑定」的改动写坏。
+    #[test]
+    fn class_named_arguments_bind_by_name_even_out_of_order() {
+        let src = "class P(let x: Integer, let y: Integer) {\n    fn showX() -> Integer => x\n    fn showY() -> Integer => y\n}\nlet a = P(y: 2, x: 1)\nprint(a.showX())\nprint(a.showY())\n";
+        assert_eq!(out(src), "1\n2\n");
+        let ordered = "class P(let x: Integer, let y: Integer) {\n    fn showX() -> Integer => x\n    fn showY() -> Integer => y\n}\nlet a = P(x: 1, y: 2)\nprint(a.showX())\nprint(a.showY())\n";
+        assert_eq!(out(ordered), "1\n2\n");
+    }
+
+    /// 位置 + 命名**混用**：位置实参填下一个未占用的字段。
+    ///
+    /// 语言定义里没写这条；判据按两个后端今天的行为定（`P(1, y: 2)` → `1` / `2`），
+    /// 解释器跟上，三路一致。
+    #[test]
+    fn class_positional_and_named_arguments_mix() {
+        let src = "class P(let x: Integer, let y: Integer) {\n    fn showX() -> Integer => x\n    fn showY() -> Integer => y\n}\nlet a = P(1, y: 2)\nprint(a.showX())\nprint(a.showY())\n";
+        assert_eq!(out(src), "1\n2\n");
+    }
+
+    /// 缺字段的构造是**零初始化**，不是报错：两个后端的构造器都按字段布局落零
+    /// （`P(1)` 的 `y` 是 `0`），解释器给同一个值。
+    #[test]
+    fn class_missing_constructor_fields_are_zero_initialized() {
+        let src = "class P(let x: Integer, let y: Integer) {\n    fn showX() -> Integer => x\n    fn showY() -> Integer => y\n}\nlet a = P(1)\nprint(a.showX())\nprint(a.showY())\nlet b = P(y: 2)\nprint(b.showX())\nprint(b.showY())\n";
+        assert_eq!(out(src), "1\n0\n0\n2\n");
+    }
+
+    /// 零值按**声明类型**给：Text 是空串、Boolean 是 false、Number 是 0.0
+    /// —— 与两个后端缺字段时的输出一致（`print` 不能出现 `null`）。
+    #[test]
+    fn class_missing_fields_use_the_declared_types_zero() {
+        let src = "class Q(let t: Text, let b: Boolean, let n: Number) {\n    fn text() -> Text => t\n    fn flag() -> Boolean => b\n    fn num() -> Number => n\n}\nlet q = Q()\nprint(\"[\" + q.text() + \"]\")\nprint(q.flag())\nprint(q.num())\n";
+        assert_eq!(out(src), "[]\nfalse\n0.0\n");
+    }
+
+    /// 类体字段也参与构造顺序：头部构造字段在前、类体字段在后（`TypeLayout.fields` 同）。
+    #[test]
+    fn class_body_fields_come_after_header_fields() {
+        let src = "class C(let head: Integer) {\n    body: Integer\n    fn showHead() -> Integer => head\n    fn showBody() -> Integer => body\n}\nlet c = C(1, 2)\nprint(c.showHead())\nprint(c.showBody())\n";
+        assert_eq!(out(src), "1\n2\n");
+    }
+
+    /// 负向：实参多于字段必须明确报错（两个后端也在生成阶段拒绝）。
+    #[test]
+    fn class_too_many_constructor_arguments_is_an_error() {
+        let error = crate::eval::run(
+            "class P(let x: Integer, let y: Integer) {\n    fn showX() -> Integer => x\n}\nlet a = P(1, 2, 3)\nprint(a.showX())\n",
+        )
+        .expect_err("多余实参必须报错");
+        assert!(
+            error.message.contains("实参过多"),
+            "文案应当指出实参过多，实得：{}",
+            error.message
+        );
+    }
+
+    /// 负向：命名实参的名字不是构造字段时明确报错，不静默造出一个不存在的字段。
+    #[test]
+    fn class_unknown_constructor_field_is_an_error() {
+        let error = crate::eval::run(
+            "class P(let x: Integer) {\n    fn showX() -> Integer => x\n}\nlet a = P(z: 1)\nprint(a.showX())\n",
+        )
+        .expect_err("未知构造字段必须报错");
+        assert!(
+            error.message.contains("没有名为 z"),
+            "文案应当指出没有这个形参，实得：{}",
+            error.message
+        );
+    }
+
+    /// 构造实参只求值**一次**。
+    ///
+    /// 解释器的类 / record 分支以前各自又跑了一遍 `self.eval(expr)`：`P(bump())`
+    /// 里 `bump` 执行两次、计数器变成 2，而两个原生后端只执行一次。
+    #[test]
+    fn class_constructor_arguments_are_evaluated_once() {
+        let src = "var n = 0\nclass P(let x: Integer) {\n    fn show() -> Integer => x\n}\nfn bump() -> Integer {\n    n += 1\n    n\n}\nlet p = P(bump())\nprint(p.show())\nprint(n)\n";
+        assert_eq!(out(src), "1\n1\n");
+    }
+
+    /// 构造实参按**文本出现顺序**从左到右求值（0028:103-117「所有子表达式一律
+    /// 按文本出现顺序从左到右求值，不留给实现自由」），不因为要按字段名重排
+    /// 就改掉求值次序。
+    ///
+    /// 注意：两个原生后端在 `lower` 把构造实参重排成字段顺序后求值，乱序命名
+    /// 实参的**副作用次序**因此是字段顺序（LLVM 实测 `eval a` 先于 `eval b`），
+    /// 与 0028 的规则相反。那不在本次改动的边界内（`lower.rs` / 两个后端），
+    /// 这里先把解释器按文档钉住。
+    #[test]
+    fn class_constructor_arguments_evaluate_left_to_right() {
+        let src = "class P(let a: Integer, let b: Integer) {\n    fn showA() -> Integer => a\n    fn showB() -> Integer => b\n}\nfn t(tag: Text, v: Integer) -> Integer {\n    print(\"eval \" + tag)\n    v\n}\nlet p = P(b: t(\"b\", 2), a: t(\"a\", 1))\nprint(p.showA())\nprint(p.showB())\n";
+        assert_eq!(out(src), "eval b\neval a\n1\n2\n");
+    }
+
+    /// record 构造同理：实参只求值一次。
+    #[test]
+    fn record_constructor_arguments_are_evaluated_once() {
+        let src = "var n = 0\nrecord R { x: Integer }\nfn bump() -> Integer {\n    n += 1\n    n\n}\nlet r = R(x: bump())\nprint(r.x)\nprint(n)\n";
+        assert_eq!(out(src), "1\n1\n");
+    }
+
+    /// 负向：同一个字段给了两次（位置 + 命名撞上）必须报错，不静默取一个。
+    #[test]
+    fn class_duplicate_constructor_field_is_an_error() {
+        let error = crate::eval::run(
+            "class P(let x: Integer, let y: Integer) {\n    fn showX() -> Integer => x\n}\nlet a = P(1, x: 2)\nprint(a.showX())\n",
+        )
+        .expect_err("重复赋值必须报错");
+        assert!(
+            error.message.contains("被赋值了两次"),
+            "文案应当指出重复赋值，实得：{}",
+            error.message
+        );
     }
 
     #[test]
