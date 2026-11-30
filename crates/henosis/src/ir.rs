@@ -749,6 +749,53 @@ impl Mir {
         chain
     }
 
+    /// 一个类型的**布局字段**：父类链的字段在前、自己的字段在后。
+    ///
+    /// 为什么必须合并（而不是让后端各自拼）：没有它，`class Dog extends Animal`
+    /// 的 `hi_cls_Dog` 里根本没有父类的 `name`，而继承来的方法（第一步已按子类
+    /// 重发了一份 `hi_cls_Dog_describe`）方法体里要读的是 `self.name`——两个后端
+    /// 各自都会在「查不到字段」处失败（C 报 `no member named 'name'`，
+    /// LLVM 报 `类型 Dog 没有字段 name`）。
+    ///
+    /// **选的布局是「字段平铺」，不是「结构体首成员是父类」**：
+    /// - 方法签名恒为 `hi_cls_<声明类>_<method>(hi_cls_<声明类> self, ...)`，
+    ///   而继承方法已按子类重发一份，self 就是子类布局本身——平铺时
+    ///   `self.name` 一句都不用改写；首成员形态则要让每个字段访问在父级字段上
+    ///   多绕一层 `self.base.name`；
+    /// - 平铺与 LLVM 的 `%hi_cls_Dog = type { <父类字段>, <自己字段> }` 同构，
+    ///   两个后端的字段序号天然一致。
+    ///
+    /// 同名重复声明（`class Dog(let name: Text) extends Animal(name: name)`）只保留
+    /// **父类那一格**：字段只有一个，位置由祖先定。顺序与 `lower` 预扫描的
+    /// `construct_fields` **同一份来源**——构造实参按那个顺序落位，这里按同一个
+    /// 顺序发结构体，才不会错位。
+    pub fn layout_fields(&self, name: &str) -> Vec<FieldDecl> {
+        let mut merged: Vec<FieldDecl> = Vec::new();
+        // `extends_chain` 是「自己在前、祖先后」，翻转成「祖先在前」。
+        let mut chain = self.extends_chain(name);
+        if !chain.is_empty() {
+            chain.remove(0);
+        }
+        chain.reverse();
+        for ancestor in &chain {
+            if let Some(layout) = self.layout(ancestor) {
+                for field in &layout.fields {
+                    if !merged.iter().any(|known| known.name == field.name) {
+                        merged.push(field.clone());
+                    }
+                }
+            }
+        }
+        if let Some(layout) = self.layout(name) {
+            for field in &layout.fields {
+                if !merged.iter().any(|known| known.name == field.name) {
+                    merged.push(field.clone());
+                }
+            }
+        }
+        merged
+    }
+
     /// 登记一个槽的类型（下降阶段用）。
     ///
     /// 只在还能改进时覆盖：`Unknown` 不该盖掉已知类型。

@@ -173,6 +173,12 @@ pub struct Lowerer<'a> {
     /// 必须走 `class_header_fields` 才拿得到；记录字段在 type-body 上。
     /// 构造实参在下降期按它重排，生成侧就能继续「按位置对应字段」。
     construct_fields: HashMap<String, Vec<String>>,
+    /// 类 → 父类名（单继承，`class Dog extends Animal` 的 `Animal`）。
+    ///
+    /// 必须在预扫描里就收齐（而不是等 `lower_type_decl` 走到那个类）：
+    /// 布局要拼父类链、继承方法的字段引用要查父类的字段类型，而这些查询
+    /// 都可能发生在**父类被下降之前**。
+    class_bases: HashMap<String, String>,
     /// 已知的全局槽（用来判断一次访问是不是全局访问）。
     global_slots: HashSet<SymbolId>,
     /// 已知的类型名（record / class / interface）：调用这些名字是构造，不是函数调用。
@@ -293,6 +299,7 @@ impl<'a> Lowerer<'a> {
             pending_extends: Vec::new(),
             type_fields: HashMap::new(),
             construct_fields: HashMap::new(),
+            class_bases: HashMap::new(),
             global_slots: HashSet::new(),
             type_names: HashSet::new(),
             variant_unions: HashMap::new(),
@@ -347,22 +354,31 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        // 构造实参的落位顺序：类的头部构造字段在前、类体字段在后——与
-        // `lower_type_decl` 用同一个`class_header_fields` 拼出**同一份**顺序。
+        // 具名类型的**字段顺序**（类含父类链，记录只有自己）——构造实参落位与
+        // 两个后端的布局共用这一份顺序，不允许各推一次。
         //
         // 为什么必须在这里就定：构造实参在 `lower_call` 里重排，而 `lower_call`
-        // 按源码顺序运行；类可以声明在构造之后（甚至只在源码后面），
-        // 那时 `mir.types` 里还没有它。预扫一遍就没有这个前后依赖。
+        // 按源码顺序运行；类可以声明在构造之后（甚至只在源码后面），那时
+        // `mir.types` 里还没有它。预扫一遍就没有这个前后依赖。
         //
-        // 记录只有 type-body 字段（没有头部构造字段），顺序就是体里的声明顺序。
+        // 三件事一起在这里定：
+        // - `class_bases`：类 → 父类名（单继承）。布局拼父类链、字段类型查父类
+        //   都要它，而这些查询可能发生在父类被下降之前。
+        // - `type_fields`：方法体里哪些裸名算字段（extend 需要；顺序无关）。
+        // - `construct_fields`：构造实参该按什么顺序落位（顺序**就是**语义）。
+        //
+        // 顺序规则：**父类链在前、子类自己的字段在后**（Swift / Kotlin 的单继承口径）。
+        // 记录没有继承，就是体里的声明顺序。
         for item in &root.children {
-            if !matches!(item.kind, NodeKind::Record | NodeKind::Class) {
+            if !matches!(item.kind, NodeKind::Record | NodeKind::Class | NodeKind::Interface) {
                 continue;
             }
             let Some(name) = item.text.clone() else {
                 continue;
             };
             let mut fields: Vec<String> = Vec::new();
+            // 类的头部构造字段（`class C(let value: Integer)`）不在 type-body 里，
+            // AST 也只把它留在源码切片中，必须走 `class_header_fields`。
             if item.kind == NodeKind::Class {
                 for (field, _ty, _mutable) in self.class_header_fields(item) {
                     fields.push(field);
@@ -381,7 +397,64 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
+            // 单继承：`extends` 子节点下只取**第一个**类型名（与 `lower_type_decl`
+            // 同一口径，那边也是 `.children.first()`）。
+            let base = item
+                .children
+                .iter()
+                .find(|child| child.kind == NodeKind::Extends)
+                .and_then(|child| child.children.first())
+                .and_then(|ty| ty.text.clone());
+            if let Some(base) = &base {
+                self.class_bases.insert(name.clone(), base.clone());
+            }
+            self.type_fields.insert(name.clone(), fields.clone());
             self.construct_fields.insert(name, fields);
+        }
+        // 父类字段拼进子类：沿 `extends` 链从**最上层往下**累积。
+        //
+        // 顺序就是「祖先在前、后代在后」，于是「第 index 个字段」在父类与子类里
+        // 是同一个含义——两个后端按位置拼 `(Dog){ .name = … }` 才对得上。
+        // 先算深度再按深度排序，保证父类一定排在子类之前（源码里子类可以写在
+        // 父类前面，那个顺序不能当成层次）。
+        let class_names: Vec<String> = self
+            .class_bases
+            .keys()
+            .cloned()
+            .collect();
+        let mut depth_of: HashMap<String, usize> = HashMap::new();
+        for name in &class_names {
+            let mut depth = 0usize;
+            let mut seen = HashSet::new();
+            let mut current = self.class_bases.get(name).cloned();
+            while let Some(base) = current {
+                if !seen.insert(base.clone()) {
+                    // 继承环：截断即可（与 `Mir::extends_chain` 的 `seen` 同口径）。
+                    break;
+                }
+                depth += 1;
+                current = self.class_bases.get(&base).cloned();
+            }
+            depth_of.insert(name.clone(), depth);
+        }
+        let mut ordered = class_names.clone();
+        ordered.sort_by_key(|name| depth_of.get(name).copied().unwrap_or(0));
+        for name in ordered {
+            // 祖先已经拼好了（按深度排序保证）。
+            let Some(base) = self.class_bases.get(&name).cloned() else {
+                continue;
+            };
+            let inherited = self.construct_fields.get(&base).cloned().unwrap_or_default();
+            let own = self.construct_fields.get(&name).cloned().unwrap_or_default();
+            let mut merged: Vec<String> = inherited;
+            for field in own {
+                // 子类重复声明同名构造字段（`class Dog(let name: Text) extends Animal(name: name)`）：
+                // 保留父类那一格的位置，**不重复添加**。字段只有一个，位置由祖先定。
+                if !merged.contains(&field) {
+                    merged.push(field);
+                }
+            }
+            self.construct_fields.insert(name, merged);
         }
         // 先扫类型名：调用一个类型名是**构造**，不是函数调用。
         for item in &root.children {

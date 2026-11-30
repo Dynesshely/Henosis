@@ -1102,8 +1102,16 @@ impl<'a> Generator<'a> {
         let layout = self
             .layout(layout_name)
             .ok_or_else(|| format!("ir_to_llvm 找不到类型布局 {layout_name}"))?;
-        let (index, declaration) = layout
-            .fields
+        // 字段序号必须按**结构体实际发出去的那份顺序**算：类走 `layout_fields`
+        // （父类链在前），与 `Output` 里 `%hi_cls_X = type {...}` 逐项对应。
+        // 按 `layout.fields`（只有自己的字段）查，父类字段会在这里报「没有字段」，
+        // 或者更糟——序号对不上而静默读到别的字段。
+        let declared = if layout.is_class {
+            self.mir.layout_fields(layout_name)
+        } else {
+            layout.fields.clone()
+        };
+        let (index, declaration) = declared
             .iter()
             .enumerate()
             .find(|(_, declaration)| declaration.name == field)
@@ -6864,11 +6872,18 @@ impl<'a> Generator<'a> {
             .get(name)
             .cloned()
             .ok_or_else(|| format!("ir_to_llvm 找不到具名类型 `{name}` 的 LLVM 类型"))?;
-        if args.len() > layout.fields.len() {
+        // 构造按**位置**对应字段顺序，所以这份顺序必须与 `%hi_cls_X = type {...}`
+        // 以及 C 侧的 `class_layouts` 完全一致：类走 `layout_fields`（父类链在前）。
+        let declared = if layout.is_class {
+            self.mir.layout_fields(name)
+        } else {
+            layout.fields.clone()
+        };
+        if args.len() > declared.len() {
             return Err(format!(
                 "构造 `{name}` 的实参有 {} 个，字段只有 {} 个",
                 args.len(),
-                layout.fields.len()
+                declared.len()
             ));
         }
         let slot = self.scratch(&llvm_ty);
@@ -6876,7 +6891,7 @@ impl<'a> Generator<'a> {
             "store {llvm_ty} zeroinitializer, {llvm_ty}* {slot}"
         ));
         for (index, argument) in args.iter().enumerate() {
-            let field_ty = self.llvm_type(&layout.fields[index].ty);
+            let field_ty = self.llvm_type(&declared[index].ty);
             let pointer = self.temp();
             self.line(format!(
                 "{pointer} = getelementptr {llvm_ty}, {llvm_ty}* {slot}, i32 0, i32 {index}"
@@ -9254,8 +9269,16 @@ impl<'a> Generator<'a> {
             let Some(name) = self.named_types.get(&layout.name) else {
                 continue;
             };
-            let fields: Vec<String> = layout
-                .fields
+            // 类的字段走 `Mir::layout_fields`（**字段平铺**：父类链在前、自己后），
+            // 与 C 后端的 `class_layouts` 用**同一份**推导——两个后端的
+            // 「第 index 个字段」必须是同一含义，否则同一个 .henosis 在两个
+            // 后端里读出不同的值。
+            let declared = if layout.is_class {
+                self.mir.layout_fields(&layout.name)
+            } else {
+                layout.fields.clone()
+            };
+            let fields: Vec<String> = declared
                 .iter()
                 .map(|field| self.llvm_type(&field.ty))
                 .collect();
