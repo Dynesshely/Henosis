@@ -2131,6 +2131,122 @@ hit
     run_three_way("escapes", ESCAPES);
 }
 
+/// `super.m()`：父类版本必须**物化**到子类上，而不是「找到现成的」。
+///
+/// 前提（已核实代码）：继承重发那一遍有 `shadowed_by_own`——子类自己有同名
+/// 方法就 `continue`，所以 `Dog` 上只有 `hi_cls_Dog_describe`（Dog 自己的体），
+/// 父类那份**根本不存在**。`super` 因此不是「查表命中」，而是「复制一份父类的
+/// 方法体、按子类 self 重发」。这条用例钉住的正是这条身份：
+/// 同一个类上两份方法并存，各调各的。
+///
+/// 防递归的判据：`Dog::describe` 调 `super.describe()`、而 `Animal::describe`
+/// **不调** super。若后者被错误的决议到 Dog 自己的版本，运行时就会栈溢出
+/// （不是输出错，是进程崩）——所以这条用例同时是「不递归」的证据。
+const SUPER_BASIC: &str = r#"class Animal(let name: Text) {
+    fn describe() -> Text => "I am " + name
+}
+class Dog(let name: Text) extends Animal(name: name) {
+    fn describe() -> Text => "Dog: " + super.describe()
+}
+print(Dog(name: "Rex").describe())
+"#;
+
+#[test]
+fn super_call_uses_the_parent_version_three_way() {
+    let expected = henosis::eval::run(SUPER_BASIC).expect("解释器执行失败");
+    assert_eq!(
+        expected, "Dog: I am Rex\n",
+        "super 的语义基准变了（解释器是基准）：{expected:?}"
+    );
+    run_three_way("super-basic", SUPER_BASIC);
+}
+
+/// 三层链：`C extends B extends A`，B 与 C 都覆盖并调 `super`。
+///
+/// 这条同时钉住两件事：
+/// - **每层的 super 只看得到紧邻的上一层**（C 的 super 是 B、B 的 super 是 A），
+///   不是「一路到最顶上」；
+/// - **父类方法体里的 super 继续往上走**：B 的 describe 里写 `super.describe()`，
+///   它自己的 `super` 早在 B 被下降时就决议成了 A。C 上物化的是 B 的体，
+///   而 B 的体里调的是 `super__A__describe`——链因此逐层收窄，不会绕回。
+const SUPER_THREE_LAYERS: &str = r#"class A {
+    fn describe() -> Text => "A"
+}
+class B extends A {
+    fn describe() -> Text => "B(" + super.describe() + ")"
+}
+class C extends B {
+    fn describe() -> Text => "C(" + super.describe() + ")"
+}
+print(C().describe())
+print(B().describe())
+print(A().describe())
+"#;
+
+#[test]
+fn super_call_walks_the_chain_layer_by_layer_three_way() {
+    let expected = henosis::eval::run(SUPER_THREE_LAYERS).expect("解释器执行失败");
+    assert_eq!(
+        expected, "C(B(A))\nB(A)\nA\n",
+        "三层 super 的语义基准变了：{expected:?}"
+    );
+    run_three_way("super-three-layers", SUPER_THREE_LAYERS);
+}
+
+/// 覆盖回归：**不写 super** 的继承 / 覆盖三路一致。
+///
+/// 与上面两条是一组对照：物化只在真的出现 `super` 时发生，普通覆盖的
+/// 产物形状（符号名、调用目标）一个字节都不该变。
+const OVERRIDE_WITHOUT_SUPER: &str = r#"class Animal(let name: Text) {
+    fn describe() -> Text => "I am " + name
+    fn speak() -> Text => "..."
+}
+class Dog(let name: Text) extends Animal(name: name) {
+    fn speak() -> Text => "Woof"
+}
+// 只覆盖 speak，describe 走继承重发
+print(Dog(name: "Rex").describe())
+print(Dog(name: "Rex").speak())
+print(Animal(name: "Cat").speak())
+"#;
+
+#[test]
+fn override_without_super_runs_three_way() {
+    let expected = henosis::eval::run(OVERRIDE_WITHOUT_SUPER).expect("解释器执行失败");
+    assert_eq!(
+        expected, "I am Rex\nWoof\n...\n",
+        "覆盖（无 super）的语义基准变了：{expected:?}"
+    );
+    run_three_way("override-without-super", OVERRIDE_WITHOUT_SUPER);
+}
+
+/// 负向：父类链上没有这个方法时必须报错，且**三路的文案与行号一致**。
+///
+/// 不能退化成「调自己」（无限递归）或「编译通过、运行崩」。
+/// 解释器的措辞是「父类链上没有方法 …（super 从 X 的父类开始找）」，
+/// 下降阶段必须逐字复刻——用户看到的同一个错误不该因为换了执行方式而变化。
+#[test]
+fn super_call_to_a_missing_parent_method_is_rejected() {
+    // 解释器：明确拒绝而不是崩。
+    let src = "class A {\n    fn hi() -> Text => \"A.hi\"\n}\nclass B extends A {\n    fn call() -> Text => super.nope()\n}\nprint(B().call())\n";
+    let error = henosis::eval::run(src).expect_err("父类链上没有 super.nope");
+    assert!(
+        error.message.contains("父类链上没有方法"),
+        "解释器的措辞变了：{}",
+        error.message
+    );
+
+    // 下降阶段：同一类错误必须在 build 时就报出来（不是留到运行期）。
+    let lowered = henosis::lower::Lowerer::new(src, &henosis::parser::parse(src).tokens)
+        .lower_module(&henosis::parser::parse(src).root);
+    let error = lowered.expect_err("下降阶段必须拒绝父类链上不存在的方法");
+    assert!(
+        error.message.contains("父类链上没有方法"),
+        "下降阶段的措辞应当与解释器一致，实际：{}",
+        error.message
+    );
+}
+
 #[test]
 fn print_inline_aggregates_runs_three_way() {
     let expected = henosis::eval::run(PRINT_INLINE_AGGREGATES).expect("解释器执行失败");

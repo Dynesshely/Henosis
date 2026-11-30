@@ -374,6 +374,12 @@ struct Generator<'a> {
     /// 第一版把入口也设成 `Some("i32")`，于是块尾的 `i64` 表达式被 `ret i32`，
     /// clang 报 `value doesn't match function result type 'i32'`。
     current_return: Option<String>,
+    /// 当前方法的 **self 的 LLVM 类型**与它的隐藏槽（`%self` 存进去的那个 alloca）。
+    ///
+    /// 只在 `emit_method` 里置位：`Value::SelfValue` 就按它取，`super.m()` 把
+    /// self 当第一个实参传出去时的类型也来自它。与 self 形参**同一份来源**
+    /// （同一个 `plan.self_ty`），所以传出去的类型必然与目标方法的形参一致。
+    current_self_llvm: Option<(String, String)>,
     indent: usize,
 }
 
@@ -430,6 +436,7 @@ impl<'a> Generator<'a> {
             scratch_seq: 0,
             entry_allocas: Vec::new(),
             current_return: None,
+            current_self_llvm: None,
             indent: 1,
         }
     }
@@ -1376,7 +1383,12 @@ impl<'a> Generator<'a> {
             self.slot_llvm_types.insert(slot.0, field_ty);
             self.declared.insert(slot.0);
         }
+        // `self` 的类型与槽留给 `Value::SelfValue`：与 self 形参**同一份来源**
+        // （同一个 `plan.self_ty` / 同一个隐藏 alloca），所以 `super.m()` 把
+        // self 当第一个实参传出去时类型必然与目标方法的形参一致。
+        self.current_self_llvm = Some((plan.self_ty.clone(), self_slot.clone()));
         self.emit_block(&plan.body)?;
+        self.current_self_llvm = None;
         if plan.body.tail.is_none() {
             let zero = self.zero_of(&returns);
             if returns == "void" {
@@ -3468,6 +3480,20 @@ impl<'a> Generator<'a> {
                 let temp = self.temp();
                 self.line(format!("{temp} = load {ty}, {ty}* {name}"));
                 Ok(self.retype_to_value_kind(*slot, &ty, temp))
+            }
+            // `self`：方法体的 self 形参 `%self` 在 `emit_method` 里已被 store 进
+            // 一个隐藏 alloca，这里按那个槽读回来。
+            //
+            // 为什么读槽而不是直接用 `%self`：`super.m()` 的调用点可能出现在
+            // 方法与入口块中间的分支里，而 LLVM 的 SSA 值 `%self` 在支配树之外的
+            // 位置不一定可用；槽是一直在的。与形参照常落槽是同一套做法。
+            Value::SelfValue => {
+                let Some((self_ty, slot)) = self.current_self_llvm.clone() else {
+                    return Err("ir_to_llvm: self 出现在方法体之外（lower 本应拒绝）".to_string());
+                };
+                let temp = self.temp();
+                self.line(format!("{temp} = load {self_ty}, {self_ty}* {slot}"));
+                Ok((temp, self_ty))
             }
             // 列表字面量（`[a, b]` / `[ ... n ]`）：落成 `%hi_ilist` 聚合。
             Value::List { items, origin } => self.emit_list(items, origin),
