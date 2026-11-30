@@ -149,6 +149,22 @@ pub struct Lowerer<'a> {
     globals_used_in_functions: HashSet<SymbolId>,
     /// 方法体里解析不到的裸名字（它们是类的字段）：(槽, 名字)。
     method_field_refs: Vec<(SymbolId, String)>,
+    /// 正在下降的方法属于哪个**类**（记录 / 接口的 extend 方法为 None）。
+    ///
+    /// `super` 的全部含义都是相对「当前这一层」的，而这一层在 MIR 里就是
+    /// 方法所在的 `TypeLayout`。下降到这里时布局还没建完，所以先存下来。
+    method_owner: Option<String>,
+    /// 类 → 自己声明的方法名（预扫描）。
+    ///
+    /// `super` 的决议要在**下降期**就知道父类链上谁有这个方法，而那时
+    /// `mir.types` 还没建完（类可以声明在调用点之后）。这张表是
+    /// `Mir::super_target` 的数据源在下降期的等价物——判据（跳过自己、
+    /// 由近到远、第一个有同名方法的胜出）只有一条，两边照同一条写。
+    class_own_methods: HashMap<String, Vec<String>>,
+    /// 待物化的 `super` 副本：(声明类, 祖先, 方法名)。
+    ///
+    /// 全部类型降完之后统一复制——那时父类的 `MethodDef`（含槽 id）已经就位。
+    pending_supers: Vec<(String, String, String)>,
     /// 宏展开的序号（`___macroN`，与两个原生后端同一套卫生性约定）。
     macro_seq: u32,
     /// 重载表：把「声明」与「调用点」都映射到产物里的唯一名字。
@@ -290,6 +306,9 @@ impl<'a> Lowerer<'a> {
             in_function: 0,
             globals_used_in_functions: HashSet::new(),
             method_field_refs: Vec::new(),
+            method_owner: None,
+            class_own_methods: HashMap::new(),
+            pending_supers: Vec::new(),
             macro_seq: 0,
             // 没有 root 时用空表（单测里 `Lowerer::new` 直接构造的场景）。
             overloads: root
@@ -410,6 +429,62 @@ impl<'a> Lowerer<'a> {
             }
             self.type_fields.insert(name.clone(), fields.clone());
             self.construct_fields.insert(name, fields);
+        }
+        // 类 → 自己声明的方法名（`super` 决议在下降期要用）。
+        //
+        // 与 `class_bases` 同一批预扫描、同一个理由：类可以声明在调用点之后，
+        // 而 `Dog::describe` 里的 `super.describe()` 在下降那一刻就要知道
+        // 「Animal 有没有 describe」。只收类自己的方法——继承来的不算：
+        // `super` 找的是「父类**声明**的那一份」。
+        for item in &root.children {
+            if item.kind != NodeKind::Class {
+                continue;
+            }
+            let Some(name) = item.text.clone() else {
+                continue;
+            };
+            let mut methods: Vec<String> = Vec::new();
+            if let Some(body) = item
+                .children
+                .iter()
+                .find(|child| child.kind == NodeKind::Block)
+            {
+                for entry in &body.children {
+                    if entry.kind == NodeKind::Fn {
+                        if let Some(method) = entry.text.clone() {
+                            methods.push(method);
+                        }
+                    }
+                }
+            }
+            self.class_own_methods.insert(name, methods);
+        }
+        // 同时收 `extend` 块追加到类上的方法：解释器 `find_method_on_parent` 在
+        // 类方法之后会继续查 `extensions`，`super` 因此也能落到 extend 方法上。
+        // 这里不收，`super` 的决议就比解释器窄一档——而窄的那一档是**静默**的
+        // （报「父类链上没有方法」，看起来像用户的错）。
+        for item in &root.children {
+            if item.kind != NodeKind::Extend {
+                continue;
+            }
+            let Some(target) = item.text.clone() else {
+                continue;
+            };
+            let Some(body) = item
+                .children
+                .iter()
+                .find(|child| child.kind == NodeKind::Block)
+            else {
+                continue;
+            };
+            let entry = self.class_own_methods.entry(target).or_default();
+            for child in &body.children {
+                if child.kind == NodeKind::Fn {
+                    if let Some(method) = child.text.clone() {
+                        entry.push(method);
+                    }
+                }
+            }
         }
         // 父类字段拼进子类：沿 `extends` 链从**最上层往下**累积。
         //
@@ -646,6 +721,11 @@ impl<'a> Lowerer<'a> {
             });
         }
         mir.closures = std::mem::take(&mut self.closures);
+        // `super` 的物化：把父类那份方法按**子类 self** 复制到子类上。
+        //
+        // 必须排在这里：`mir.types` 已经建完（父类的 `MethodDef` 含槽 id 都在），
+        // 而 extend 的合并还没开始——两者互不影响，但顺序固定下来才好推理。
+        self.materialize_super_methods(&mut mir)?;
         // 合并 extend：把追加的方法并到目标类型的方法表里。
         for (target, methods) in std::mem::take(&mut self.pending_extends) {
             if let Some(layout) = mir.types.iter_mut().find(|layout| layout.name == target) {
@@ -863,7 +943,12 @@ impl<'a> Lowerer<'a> {
                 .iter()
                 .map(|name| (SymbolId(u32::MAX), name.clone()))
                 .collect();
-            methods.push(self.lower_method_with_fields(method, &placeholders)?);
+            // `super` 要知道「当前这一层」是谁：方法所在的那个类。
+            // 记录的 `extend` 方法没有父类链，`method_owner` 保持 None（那里写 super 会报错）。
+            let saved_owner = std::mem::replace(&mut self.method_owner, Some(name.clone()));
+            let lowered = self.lower_method_with_fields(method, &placeholders);
+            self.method_owner = saved_owner;
+            methods.push(lowered?);
         }
         let interfaces = node
             .children
@@ -888,6 +973,20 @@ impl<'a> Lowerer<'a> {
             methods,
             origin: self.origin_of(node),
         })
+    }
+
+    /// `self` / `this` 在方法体里：`super.m()` 的接收者就是当前实例。
+    ///
+    /// 与 `this_field_slot` 的分工：那里管 `this.<字段>`（落到字段槽），
+    /// 这里管**裸 `self`**（整套实例，交给父类版本的方法）。
+    ///
+    /// 判据是「当前确实在一个类的方法体里」（`method_owner` 非空）：
+    /// 方法体之外写 `self` 与写 `this` 一样落到「未定义的变量」。
+    fn self_value(&self, node: &Node) -> Option<Value> {
+        if node.kind != NodeKind::Name || node.text.as_deref() != Some("self") {
+            return None;
+        }
+        self.method_owner.as_ref().map(|_| Value::SelfValue)
     }
 
     /// `this.<字段>` 落到哪个槽：0006 的「方法体内字段直接可见（隐式 this）」的显式写法。
@@ -2493,6 +2592,11 @@ impl<'a> Lowerer<'a> {
         match node.kind {
             NodeKind::Literal => self.lower_literal(node),
             NodeKind::Name => {
+                // `self` 不是变量：方法体里它就是整套实例（`super.m()` 的接收者）。
+                // 必须**先于**作用域查找——否则它会落到「未定义的变量 self」。
+                if let Some(value) = self.self_value(node) {
+                    return Ok(value);
+                }
                 let name = node
                     .text
                     .clone()
@@ -3201,6 +3305,18 @@ impl<'a> Lowerer<'a> {
                     .clone()
                     .map(|text| text.trim_start_matches('.').to_string())
                     .ok_or_else(|| self.err(callee_node, "方法调用缺少方法名"))?;
+                // `super.m(...)`：**必须在求值接收者之前拦截**——`super` 不是变量，
+                // 走普通成员调用会在 `lower_value` 的 `Name super` 处报
+                // 「未定义的变量 super」（解释器 `eval::eval_call` 同一个位置、同一条拦截）。
+                //
+                // 语义与解释器 `eval::call_super` **同一套判据**（`Mir::super_target`）：
+                // 跳过当前这一层、从父类沿 `extends` 链由近到远找第一个同名方法。
+                // 接收者不是 `self` 而是**父类版本的方法体**——本方法的名字因此被换成
+                // `__super_<祖先>_<原名>`，那一份由 `materialize_super_methods` 物化到
+                // 同一个类上（同一个类上两份，互不覆盖，这正是防递归的关键）。
+                if receiver.kind == NodeKind::Name && receiver.text.as_deref() == Some("super") {
+                    return self.lower_super_call(node, &method, args);
+                }
                 // 接收者是**类型名**（`Math` / `Text` / `Log` …）时是内建静态调用，
                 // 不是对某个值的求值——这类名字不在作用域里，不能按变量解析。
                 if let NodeKind::Name = receiver.kind {
@@ -3230,6 +3346,193 @@ impl<'a> Lowerer<'a> {
                 format!("此调用形态尚未下降到 MIR：{}", callee_node.kind.as_str()),
             )),
         }
+    }
+
+    /// 把 `super.m()` 需要的父类版本**物化**到子类的 `methods` 里。
+    ///
+    /// 每一项来自 `pending_supers`（`lower_super_call` 记下的「哪个类的哪个方法
+    /// 里写了 super」）：从 `target`（祖先）的 `MethodDef` 复制一份，名字换成
+    /// `__super_<target>_<method>`，挂到 `current`（子类）上。
+    ///
+    /// **为什么是复制而不是「调父类那份」**：类方法的 self 恒为声明它的类的布局
+    /// （`hi_cls_Animal_describe(hi_cls_Animal self)`），把 `hi_cls_Dog` 按值
+    /// 传给它在 C / LLVM 里都是类型不符。继承重发（`clsinherit`）早就是这个形状，
+    /// `super` 的副本与它同构——差别只在**名字不参与覆盖**：子类自己的
+    /// `describe` 与 `__super_Animal_describe` 在方法表里是两条不同的名字，
+    /// 两个后端按名字查，因此不可能互相遮住。
+    ///
+    /// **防递归就落在这一步**：副本的体是**祖先的**，它里面再写 `super` 早已在
+    /// 祖先自己的下降里处理过（祖先的 `super` 又指向祖先前父类）。子类的
+    /// `describe` 里那句 `super.describe()` 被换成了对副本的调用，副本里装的是
+    /// `Animal` 的体——永远不会绕回 `Dog` 的 `describe`。
+    ///
+    /// `field_refs` 与形参槽原样带过来：方法与槽 id 一起复制，方法体里读字段 /
+    /// 读形参用的还是同一批槽。**不重新下降**——重降会得到另一批槽 id，而方法体
+    /// 已经在「父类那一层」的上下文中降好了，重降只会让两处判据漂移。
+    fn materialize_super_methods(&mut self, mir: &mut Mir) -> R<()> {
+        // 同一个 (类, 祖先, 方法) 只需要一份：多处 `super.m()` 复用同一条。
+        let mut done: HashSet<(String, String, String)> = HashSet::new();
+        let pending = std::mem::take(&mut self.pending_supers);
+        for (current, target, method) in pending {
+            if !done.insert((current.clone(), target.clone(), method.clone())) {
+                continue;
+            }
+            // 决议复核：下降期按预扫描表算的那一份，与 `Mir::super_target` 这个
+            // **全仓唯一入口**必须一致。不一致说明两张表漂移了，宁可报错也不要
+            // 静默生成一份指向错误祖先的方法（那会变成「能跑但调错方法」）。
+            let verified = mir.super_target(&current, &method);
+            if verified.as_deref() != Some(target.as_str()) {
+                // 报错位置只能给个空区间：这里已经没有 AST 节点了，而这条是
+                // **内部一致性检查**（正常写法永远走不到）。
+                return Err(LowerError::at(
+                    Span::new(0, 0),
+                    format!(
+                        "内部错误：super 决议不一致（下降期指向 {target}，Mir::super_target 指向 {:?}）",
+                        verified
+                    ),
+                ));
+            }
+            let Some(source) = mir
+                .layout(&target)
+                .and_then(|layout| {
+                    layout
+                        .methods
+                        .iter()
+                        .find(|own| crate::overload::same_fn_name(&own.name, &method))
+                        .cloned()
+                })
+            else {
+                // `super_target` 只挑「有这个方法」的类，走不到这里；真到了说明
+                // 上面那条一致性已经在别处被绕过，明确报错而不是发一份空方法。
+                return Err(LowerError::at(
+                    Span::new(0, 0),
+                    format!("父类 {target} 上没有方法 {method}（internal）"),
+                ));
+            };
+            let copy = crate::ir::MethodDef {
+                name: Self::super_method_name(&target, &method),
+                params: source.params,
+                ret: source.ret,
+                body: source.body,
+                field_refs: source.field_refs,
+                super_of: Some(target.clone()),
+                origin: source.origin,
+            };
+            if let Some(layout) = mir.types.iter_mut().find(|layout| layout.name == current) {
+                // 同名只可能来自同一个 (类, 祖先, 方法)（上面已去重）；这里仍用
+                // 覆盖语义兜底，避免两份逐字相同的副本进产物。
+                layout.methods.retain(|own| own.name != copy.name);
+                layout.methods.push(copy);
+            }
+        }
+        Ok(())
+    }
+
+    /// `super.m(args)`：下降成「调**父类那份**方法，self 是当前实例」。
+    ///
+    /// 三件事在这里一次做完：
+    ///
+    /// 1. **决议**：`Mir::super_target` 给出父类链上第一个有 `m` 的类。判据与解释器
+    ///    `eval::call_super` 完全同一份（同一条 `extends_chain` 去头、同一条近祖先优先），
+    ///    不另写一套。方法体之外写 `super`、或父类链上没有这个方法，各自明确报错。
+    /// 2. **物化**：把那个祖先的 `m` 记进 `pending_supers`，由
+    ///    `materialize_super_methods` 在全部类型降完之后复制到当前类上。
+    ///    **为什么必须复制、不能直接调**：类方法的 self 恒为声明它的类的布局
+    ///    （`hi_cls_Animal_describe(hi_cls_Animal self)`），把 `hi_cls_Dog` 按值传
+    ///    进去在两个后端都是类型不符。继承重发（`clsinherit`）早就是这个形状。
+    /// 3. **接收者换成 `self`**：`super.m()` 与 `this.m()` 传的是**同一个实例**
+    ///    （解释器 `call_super` 交的也是 `method_receiver` 里那同一份字段）。
+    ///
+    /// 调用点上写的是**物化后的名字**（`__super_<祖先>_<原名>`），不是 `m`：
+    /// `Dog::describe` 里若写 `m`，后端会决议回 `Dog` 自己的版本——那就是无限递归。
+    fn lower_super_call(
+        &mut self,
+        call: &Node,
+        method: &str,
+        mut args: Vec<crate::ir::Arg>,
+    ) -> R<Value> {
+        let Some(current) = self.method_owner.clone() else {
+            return Err(self.err(
+                call,
+                "super 只在方法体内成立（它指的是当前类型从它继承来的那一层）",
+            ));
+        };
+        // 本身不是类（记录 / 接口的 extend 里的方法）就没有「父类链」可言。
+        let Some(target) = self.super_target_of(&current, method) else {
+            return Err(self.err(
+                call,
+                format!("父类链上没有方法 {method}（super 从 {current} 的父类开始找）"),
+            ));
+        };
+        // 名字里带祖先名：同一个类上可以有 `describe` 与
+        // `__super_Animal_describe` 两份，前者是子类自己的（可能还在互相调），
+        // 后者恒指向父类那份——所以 `super` 绝不会绕回自己。
+        let materialized = Self::super_method_name(&target, method);
+        self.pending_supers.push((current, target, method.to_string()));
+        // 实参照常求值（已在 `lower_call` 里做完）；这里只补接收者。
+        let _ = &mut args;
+        Ok(Value::Call {
+            callee: crate::ir::Callee::Method(materialized),
+            recv: Some(Box::new(Value::SelfValue)),
+            args,
+            origin: self.origin_of(call),
+        })
+    }
+
+    /// `super` 的决议：**与 `Mir::super_target` 同一套判据**，只是数据源换成预扫描。
+    ///
+    /// 下降时 `mir.types` 还没建完（类可以声明在调用点之后），所以这里用
+    /// `class_bases`（类 → 父类）与 `class_own_methods`（类 → 自己的方法名）
+    /// 拼出同一条链，按同一个规则（跳过自己、由近到远、第一个有同名方法的胜出）
+    /// 求值。判据本身不在两处各写一份「谁更好」的版本——顺序与去头都是同一条。
+    ///
+    /// 物化阶段（`materialize_super_methods`）拿到真正的 `Mir` 之后会再用
+    /// `Mir::super_target` 复核一次：两处不一致就报内部错误，而不是静默生成
+    /// 一份指向错误祖先的方法。
+    fn super_target_of(&self, class: &str, method: &str) -> Option<String> {
+        // 自己 + 父类链（自己在前），环保护与 `Mir::extends_chain` 同一口径。
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        let mut current = Some(class.to_string());
+        while let Some(name) = current {
+            if !seen.insert(name.clone()) {
+                break;
+            }
+            current = self.class_bases.get(&name).cloned();
+            chain.push(name);
+        }
+        if !chain.is_empty() {
+            // 第一个是自己：`super` 从父类开始。
+            chain.remove(0);
+        }
+        chain.into_iter().find(|ancestor| {
+            self.class_own_methods
+                .get(ancestor)
+                .is_some_and(|methods| {
+                    methods
+                        .iter()
+                        .any(|own| crate::overload::same_fn_name(own, method))
+                })
+        })
+    }
+
+    /// 物化出来的父类版本的方法名：`super__<祖先>__<原名>`。
+    ///
+    /// 三个约束一起决定了这个形状：
+    ///
+    /// 1. **不能以 `_` 开头**：`names::encode_ident` 会把每个 `_` 翻倍，于是
+    ///    名字的编码形态取决于祖先 / 方法名里有多少下划线，而调用点与声明点
+    ///    若各算一次就会漂移；
+    /// 2. **要能跳过编码**：`encode_user_name` 认「`__` 后面紧跟数字」与
+    ///    `hi_` / `___macro` 三种自造符号。这里用的是第四种——前缀 `super__`，
+    ///    由 `encode_user_name` 一并放行（见那里的分支）；
+    /// 3. **要在产物里可读**：`super__Animal__describe` 一眼能看出「谁的
+    ///    super、里面对应哪个方法」。
+    ///
+    /// 名字里带祖先名而不是随计数编号：同一个 (类, 祖先, 方法) 只需要一份副本，
+    /// 多处 `super.m()` 复用同一条，产物里不会堆出逐字相同的函数。
+    fn super_method_name(ancestor: &str, method: &str) -> String {
+        format!("super__{ancestor}__{method}")
     }
 
     /// `expr?`：Result 传播。
@@ -3471,6 +3774,12 @@ impl<'a> Lowerer<'a> {
         // 宏展开的卫生后缀（`tmp___macro2`）：`names.rs` 与两个原生后端约定好的
         // 形式，再加一层编码会变成 `tmp______macro2`，c-diff 也认不出。
         if name.contains("___macro") {
+            return name.to_string();
+        }
+        // `super` 物化出来的父类版本（`super__Animal__describe`）：与上面三种同属
+        // 「下降阶段自造、两个后端直接用」的符号。**必须绕开编码**，否则前缀里的
+        // 两个下划线会变成四个，而调用点与声明点各有一处，任一处漏掉就分叉。
+        if name.starts_with("super__") {
             return name.to_string();
         }
         // 重载 mangling 名（`show__1_Integer`）：`overload::mangled_name` 已经产出
