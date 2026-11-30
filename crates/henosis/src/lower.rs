@@ -154,6 +154,23 @@ pub struct Lowerer<'a> {
     /// `super` 的全部含义都是相对「当前这一层」的，而这一层在 MIR 里就是
     /// 方法所在的 `TypeLayout`。下降到这里时布局还没建完，所以先存下来。
     method_owner: Option<String>,
+    /// 接口名 → 它声明的方法名，以及有没有默认实现（有体）。
+    ///
+    /// 服务两处判据，都与解释器同一口径：
+    ///
+    /// - **裸方法名决议**（`fn twice() => "{greet()}"`）：方法体里调同接口的另一个方法时，
+    ///   下降期要判断「owner 有没有这个方法」。**带不带默认实现都算**——没有默认实现的
+    ///   由实现类提供，后端按 `self` 的实际布局分派。
+    /// - **`implements` 那一轮**：解释器 `find_method` 只接受**有体**的接口方法
+    ///   （`has_body` 那段，见 eval.rs），这里必须与它同一口径，否则
+    ///   「接口声明了但没给默认实现、实现类也没写」会在解释器报错、在两个后端静默调空。
+    interface_methods: HashMap<String, Vec<(String, bool)>>,
+    /// 类 / 记录 → `implements` 的接口名清单。
+    ///
+    /// 与 `class_bases` 同一批预扫描、同一个理由：类可以声明在方法体之后，
+    /// 而方法体里的裸名在下降那一刻就要知道「我的类型实现了哪些接口」。
+    class_implements: HashMap<String, Vec<String>>,
+
     /// 类 → 自己声明的方法名（预扫描）。
     ///
     /// `super` 的决议要在**下降期**就知道父类链上谁有这个方法，而那时
@@ -308,6 +325,8 @@ impl<'a> Lowerer<'a> {
             method_field_refs: Vec::new(),
             method_owner: None,
             class_own_methods: HashMap::new(),
+            interface_methods: HashMap::new(),
+            class_implements: HashMap::new(),
             pending_supers: Vec::new(),
             macro_seq: 0,
             // 没有 root 时用空表（单测里 `Lowerer::new` 直接构造的场景）。
@@ -458,6 +477,62 @@ impl<'a> Lowerer<'a> {
                 }
             }
             self.class_own_methods.insert(name, methods);
+        }
+        // 接口 → 自己声明的方法（名字, 有没有默认实现），以及类 / 记录 → implements 清单。
+        //
+        // 与上面 `class_own_methods` 同一批预扫描、同一个理由：接口和实现关系都可能
+        // 声明在**调用点之后**，而方法体里的裸名在下降那一刻就要决议。
+        //
+        // 「有没有默认实现」的判据与解释器一字不差（eval.rs 里 `find_method` 的
+        // `has_body`）：除形参与类型注解之外还有别的子节点——那才是有函数体的方法。
+        for item in &root.children {
+            if item.kind != NodeKind::Interface {
+                continue;
+            }
+            let Some(name) = item.text.clone() else {
+                continue;
+            };
+            let mut methods: Vec<(String, bool)> = Vec::new();
+            if let Some(body) = item
+                .children
+                .iter()
+                .find(|child| child.kind == NodeKind::Block)
+            {
+                for entry in &body.children {
+                    if entry.kind != NodeKind::Fn {
+                        continue;
+                    }
+                    let Some(method) = entry.text.clone() else {
+                        continue;
+                    };
+                    let has_body = entry.children.iter().any(|child| {
+                        !matches!(
+                            child.kind,
+                            NodeKind::Param | NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                        )
+                    });
+                    methods.push((method, has_body));
+                }
+            }
+            self.interface_methods.insert(name, methods);
+        }
+        for item in &root.children {
+            if !matches!(item.kind, NodeKind::Class | NodeKind::Record) {
+                continue;
+            }
+            let Some(name) = item.text.clone() else {
+                continue;
+            };
+            let implemented: Vec<String> = item
+                .children
+                .iter()
+                .filter(|child| child.kind == NodeKind::Implements)
+                .flat_map(|child| child.children.iter())
+                .filter_map(|ty| ty.text.clone())
+                .collect();
+            if !implemented.is_empty() {
+                self.class_implements.insert(name, implemented);
+            }
         }
         // 同时收 `extend` 块追加到类上的方法：解释器 `find_method_on_parent` 在
         // 类方法之后会继续查 `extensions`，`super` 因此也能落到 extend 方法上。
@@ -3256,6 +3331,31 @@ impl<'a> Lowerer<'a> {
                         args = aligned;
                     }
                 }
+                // 方法体里的**裸方法名**：`fn twice() => "{greet()}"`。
+                //
+                // 顺序与解释器 `eval_call` 一致：闭包变量 → 构造 → **内建全局** →
+                // **顶层函数** → 当前类型的方法。前四步都不成立时才落到方法，
+                // 因此「方法体里的裸名以前解析到顶层函数」的既有语义不会被抢走。
+                //
+                // 发的是 `Callee::Method(name)` + `recv: SelfValue`：接收者就是 `this`。
+                // 落到哪个实现由后端按 `self` 的实际布局查表——接口默认方法在两个
+                // 后端都是逐实现类复制的，复制体里的 `self` 就是实现类，动态派发自带。
+                if closure_slot.is_none() && !self.type_names.contains(&name) {
+                    if let Some(owner) = self.method_owner.clone() {
+                        if !Self::is_builtin_global_call(&name)
+                            && self.overloads.declaration_count(&name) == 0
+                        {
+                            if let Some(method) = self.bare_method_of(&owner, &name) {
+                                return Ok(Value::Call {
+                                    callee: crate::ir::Callee::Method(method),
+                                    recv: Some(Box::new(Value::SelfValue)),
+                                    args,
+                                    origin: self.origin_of(node),
+                                });
+                            }
+                        }
+                    }
+                }
                 let callee = match closure_slot {
                     Some((slot, id)) => crate::ir::Callee::Closure { id, slot },
                     None if self.type_names.contains(&name) => {
@@ -3472,6 +3572,82 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// 裸方法名的**下降期**决议：`fn twice() => "{greet()}"` 里的 `greet`。
+    ///
+    /// 判据与解释器 `eval::find_method` **同一套顺序**，只是数据源换成预扫描
+    /// （类可以声明在方法体之后）：
+    ///
+    /// 1. 自己 + 父类链上类**自己声明**的方法（含 `extend` 追加的，见 `class_own_methods`
+    ///    的预扫描注释）；
+    /// 2. 这条链上每个类型的 `implements`，逐个接口查它**有默认实现**的同名方法
+    ///    （`has_body`，与解释器隔离抽象方法的那段一致）。
+    ///
+    /// 返回命中的方法名（用**声明处**的写法，调用点可能写的是折叠后的另一种），
+    /// 调用点据此决定「这是方法调用还是顶层函数调用」。
+    ///
+    /// **为什么不在这里挑「具体调哪个类的那一份」**：下降是静态地降**声明**，
+    /// owner 是「声明这个方法的类型」（接口 `Greeter`），而解释器的 `method_owner`
+    /// 是「接收者实例的类型」（`Sub`）。两边本来就不是一个东西，也**不需要**是一个：
+    /// MIR 只回答「这是方法调用」，落到哪个实现由后端按 `self` 的实际布局查表——
+    /// 接口默认方法在两个后端都是**逐实现类复制**成 `hi_cls_<Impl>_<method>` 的
+    /// （`ir_to_c.rs` 第二遍），复制体里的 `self` 就是实现类，动态派发是它自带的。
+    fn bare_method_of(&self, owner: &str, method: &str) -> Option<String> {
+        // 自己 + 父类链（自己在前），环保护与 `extends_chain` 同一口径。
+        let mut chain: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut current = Some(owner.to_string());
+        while let Some(name) = current {
+            if !seen.insert(name.clone()) {
+                break;
+            }
+            current = self.class_bases.get(&name).cloned();
+            chain.push(name);
+        }
+        // 0) owner **本身是接口**时，先查它自己声明的方法。
+        //
+        // 这一步解释器里没有对应的一行，因为解释器执行接口默认方法时 `method_owner`
+        // 是**实现类**（`Sub`），`find_method("Sub", …)` 先在类方法里命中。下降期
+        // owner 是**声明处**的接口，所以这里要单独把接口自己的方法算进来——
+        // **不带默认实现的也算**：那种方法由实现类提供，后端按 `self` 的实际布局分派。
+        if let Some(methods) = self.interface_methods.get(owner) {
+            if let Some((found, _)) = methods
+                .iter()
+                .find(|(own, _body)| crate::overload::same_fn_name(own, method))
+            {
+                return Some(found.clone());
+            }
+        }
+        // 1) 类自己声明的方法（`class_own_methods` 里 extend 追加的也在）。
+        for name in &chain {
+            if let Some(methods) = self.class_own_methods.get(name) {
+                if let Some(found) = methods
+                    .iter()
+                    .find(|own| crate::overload::same_fn_name(own, method))
+                {
+                    return Some(found.clone());
+                }
+            }
+        }
+        // 2) 链上每个类型的 `implements`，逐个接口查**有默认实现**的同名方法。
+        for name in &chain {
+            let Some(interfaces) = self.class_implements.get(name) else {
+                continue;
+            };
+            for interface in interfaces {
+                let Some(methods) = self.interface_methods.get(interface) else {
+                    continue;
+                };
+                if let Some((found, _)) = methods
+                    .iter()
+                    .find(|(own, body)| *body && crate::overload::same_fn_name(own, method))
+                {
+                    return Some(found.clone());
+                }
+            }
+        }
+        None
+    }
+
     /// `super` 的决议：**与 `Mir::super_target` 同一套判据**，只是数据源换成预扫描。
     ///
     /// 下降时 `mir.types` 还没建完（类可以声明在调用点之后），所以这里用
@@ -3603,6 +3779,26 @@ impl<'a> Lowerer<'a> {
     ///
     /// 这是 0004 的命名约定：类型 PascalCase、变量 camelCase。用它区分
     /// `Math.abs(x)`（内建静态调用）与 `obj.method(x)`（对值的调用）。
+    /// 解释器 `call_global` / `eval_call` 里的**自由函数内建**名字。
+    ///
+    /// 这些名字在解释器里先于「顶层函数」和「方法」被处理（`eval_call` 的顺序是
+    /// 内建 → 顶层函数 → 方法），所以方法体里的裸名如果是它们，**不能被**裸方法名
+    /// 决议抢走。列表与 eval.rs 的两处一一对应：
+    ///
+    /// - `eval_call` 的 `match name.as_str()`：`Integer` / `Number` / `Cell` / `Ok` /
+    ///   `Err` / `print` / `write`；
+    /// - `call_global` 里**不带点**的自由函数：`log`（`Log.*` 与 `Math.*` 都带点，
+    ///   走的是成员调用那条路，不会以裸名出现）。
+    ///
+    /// 少一个名字的后果是**静默改语义**：方法体里写 `print(...)`，而某个类恰好有
+    /// `fn print()` 时，解释器调内建、后端调方法，同一份源码两种输出。
+    fn is_builtin_global_call(name: &str) -> bool {
+        matches!(
+            name,
+            "Integer" | "Number" | "Cell" | "Ok" | "Err" | "print" | "write" | "log"
+        )
+    }
+
     fn looks_like_type(name: &str) -> bool {
         name.chars()
             .next()
