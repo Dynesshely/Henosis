@@ -163,6 +163,12 @@ pub struct Interp<'a> {
     interfaces: HashMap<String, HashMap<String, Node>>,
     /// 类 → 实现的接口
     implements: HashMap<String, Vec<String>>,
+    /// 类 → 父类名（单继承：`extends` 只取第一个类型名）。
+    ///
+    /// 方法决议沿它上溯（见 Interp::method_chain）。**不另立一张方法表**：
+    /// 继承来的方法与接口默认实现由同一个 find_method 决议，只是查找范围从
+    /// 「一个类型」扩成「这条链」。
+    extends: HashMap<String, String>,
     /// extend 块给已有类型追加的方法
     extensions: HashMap<String, HashMap<String, Node>>,
     /// `?` 遇到 Err 时设置的提前返回
@@ -902,6 +908,7 @@ impl<'a> Interp<'a> {
             class_field_types: HashMap::new(),
             interfaces: HashMap::new(),
             implements: HashMap::new(),
+            extends: HashMap::new(),
             extensions: HashMap::new(),
             early_return: None,
             scopes: vec![Scope::default()],
@@ -1027,6 +1034,18 @@ impl<'a> Interp<'a> {
                         .collect();
                     if !implemented.is_empty() {
                         self.implements.insert(name.clone(), implemented);
+                    }
+                    // 单继承：`extends` 子节点下只取**第一个**类型名（多于一个时报错，
+                    // 见 method_chain 的注释）。父类的构造实参不在这里记——
+                    // 它们在实例化时按子类构造字段一并求值（见 eval_construct）。
+                    if let Some(base) = item
+                        .children
+                        .iter()
+                        .find(|c| c.kind == NodeKind::Extends)
+                        .and_then(|c| c.children.first())
+                        .and_then(|t| t.text.clone())
+                    {
+                        self.extends.insert(name.clone(), base);
                     }
                     self.classes.entry(name.clone()).or_insert(methods);
                 }
@@ -2851,6 +2870,9 @@ fn node_span(node: &Node) -> usize {
                 fields.push((field, value));
             }
             let _ = methods;
+            // 父类字段：`class Dog(...) extends Animal(name: name)` 的父类构造字段
+            // 按父类链**从最上层往下**补齐——子类同名实参覆盖父类的（见 inherit_fields）。
+            let fields = self.inherit_fields(&name, fields)?;
             return Ok(Value::Record { name, fields });
         }
 
@@ -3188,14 +3210,95 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// 父类构造字段：`class Dog(let name: Text) extends Animal(name: name)` 的 `name` 要能被
+    /// 继承来的 `describe()` 读到。
+    ///
+    /// 父类构造字段（`class Animal(let name: Text)`）不在子类 AST 里，只存在于**父类**的
+    /// `class_fields`（源码切片）。所以实例化时沿 `extends` 链**从最上层往下**，把每层的
+    /// 构造字段补进实例字段表：已经有的不动（子类的实参优先，`extends Animal(name: name)`
+    /// 的 `name` 正是子类同名实参），缺的补 `null` 并按父类声明类型做数值承载。
+    ///
+    /// 限制（已知，写在注释里而不是假装支持）：parser 目前把 `extends Base(...)` 的实参整个
+    /// 丢掉，只留下 `Type Base`（见 `parser::parse_stmt` 里 `Extends` 的分支）。于是「父类字段
+    /// 与子类实参**不同名**」的重命名构造（`extends Animal(nickname: name)`）落不下来——
+    /// 同名对齐覆盖了现有全部示例与验收用例，重命名要等 parser 把实参留下再补。
+    fn inherit_fields(&mut self, name: &str, mut fields: Vec<(String, Value)>) -> R<Vec<(String, Value)>> {
+        let mut ancestors = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut current = self.extends.get(name).cloned();
+        while let Some(base) = current {
+            if !seen.insert(base.clone()) {
+                break;
+            }
+            current = self.extends.get(&base).cloned();
+            ancestors.push(base);
+        }
+        ancestors.reverse();
+        for base in ancestors {
+            let declared = self
+                .class_field_types
+                .get(&base)
+                .cloned()
+                .unwrap_or_default();
+            for (field, ty) in declared {
+                if fields.iter().any(|(known, _)| *known == field) {
+                    continue;
+                }
+                fields.push((field, Self::coerce_declared(Value::Null, &ty)));
+            }
+        }
+        Ok(fields)
+    }
+
+    /// 按声明类型调整字段值的承载形态：声明为 `Number` / `Decimal` 的字段用浮点承载。
+    fn coerce_declared(value: Value, ty: &str) -> Value {
+        match (value, ty) {
+            (Value::Int(n), "Number" | "number" | "Decimal" | "decimal") => Value::Float(n as f64),
+            (value, _) => value,
+        }
+    }
+
+    /// `type_name` 自己 + 它的 `extends` 链（父、祖父……**不含**接口）。
+    ///
+    /// 环保护由 `seen` 负责：写错成 `class A extends B` / `class B extends A` 时会停下来，
+    /// 而不是让方法决议无限上溯。
+    fn extends_chain(&self, type_name: &str) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut current = Some(type_name.to_string());
+        while let Some(name) = current {
+            if !seen.insert(name.clone()) {
+                break;
+            }
+            current = self.extends.get(&name).cloned();
+            chain.push(name);
+        }
+        chain
+    }
+
+    /// 方法决议：**全仓唯一一处**（`implements` 的接口默认实现早就走这里）。
+    ///
+    /// 查找范围按优先级：自己 → 父类链 → 每个类型的 `extend` 块 → 每个类型的
+    /// `implements` 接口默认实现。继承来的方法与接口默认实现共用这条决议，
+    /// 不给继承另写一套——两套决议迟早漂移成「`implements` 能过、`extends` 不能」。
     fn find_method(&self, type_name: &str, method: &str) -> Option<Node> {
-        if let Some(found) = self.classes.get(type_name).and_then(|m| m.get(method)) {
-            return Some(found.clone());
+        let chain = self.extends_chain(type_name);
+        for name in &chain {
+            if let Some(found) = self.classes.get(name).and_then(|m| m.get(method)) {
+                return Some(found.clone());
+            }
         }
-        if let Some(found) = self.extensions.get(type_name).and_then(|m| m.get(method)) {
-            return Some(found.clone());
+        // extend 块与接口默认实现同样按链查：父类身上的 `extend` 与 `implements`
+        // 对子类实例一样成立（子类就是父类，只是多几个字段）。
+        for name in &chain {
+            if let Some(found) = self.extensions.get(name).and_then(|m| m.get(method)) {
+                return Some(found.clone());
+            }
         }
-        if let Some(list) = self.implements.get(type_name) {
+        for name in &chain {
+            let Some(list) = self.implements.get(name) else {
+                continue;
+            };
             for interface in list {
                 if let Some(found) = self.interfaces.get(interface).and_then(|m| m.get(method)) {
                     // 只取有默认实现的方法（除形参与返回类型外还有别的子节点）
@@ -6180,6 +6283,37 @@ Log.info("paid", { "amount": "42" })
     fn assert_binds_the_whole_expression() {
         assert_eq!(out("assert 1 + 1 == 2\nprint(\"ok\")"), "ok\n");
         assert!(run("assert 1 + 1 == 3\n").is_err());
+    }
+
+    /// 继承的方法决议：子类没声明的方法沿 `extends` 链向上找；
+    /// 子类覆盖了的方法仍走自己的（`Woof` 而不是 `...`）。
+    ///
+    /// 父类构造字段（`Animal(let name: Text)` 的 `name`）由实例化时的
+    /// `inherit_fields` 补齐，所以父类方法体里的裸 `name` 读得到。
+    #[test]
+    fn inherited_methods_resolve_up_the_extends_chain() {
+        let src = "class Animal(let name: Text) {\n    fn speak() -> Text => \"...\"\n    fn describe() -> Text => \"I am \" + name\n}\nclass Dog(let name: Text) extends Animal(name: name) {\n    fn speak() -> Text => \"Woof\"\n}\nprint(Dog(name: \"Rex\").speak())\nprint(Dog(name: \"Rex\").describe())\n";
+        assert_eq!(out(src), "Woof\nI am Rex\n");
+    }
+
+    /// 祖父层的方法一样能找到：链是遍历的，不是只看一层父类。
+    #[test]
+    fn inherited_methods_reach_grandparents() {
+        let src = "class A(let tag: Text) {\n    fn who() -> Text => \"A:\" + tag\n}\nclass B(let tag: Text) extends A(tag: tag) {\n    fn mid() -> Text => \"B\"\n}\nclass C(let tag: Text) extends B(tag: tag) {\n    fn leaf() -> Text => \"C\"\n}\nlet c = C(tag: \"x\")\nprint(c.who())\nprint(c.mid())\nprint(c.leaf())\n";
+        assert_eq!(out(src), "A:x\nB\nC\n");
+    }
+
+    /// 负向：父类方法里引用了**父类有、子类没构造**的字段时，实例化补上 null，
+    /// 但真正不存在的方法仍然必须报「未实现的方法」，不能因为加了链查找就一律放过。
+    #[test]
+    fn unknown_method_after_inheritance_still_errors() {
+        let src = "class Animal(let name: Text) {\n    fn speak() -> Text => \"...\"\n}\nclass Dog(let name: Text) extends Animal(name: name) {\n    fn bark() -> Text => \"Woof\"\n}\nprint(Dog(name: \"Rex\").fly())\n";
+        let error = crate::eval::run(src).expect_err("不存在的方法必须报错");
+        assert!(
+            error.message.contains("未实现的方法"),
+            "文案应当是「未实现的方法」，实得：{}",
+            error.message
+        );
     }
 
     #[test]
