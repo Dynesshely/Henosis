@@ -124,6 +124,74 @@ fn run_still_runs_annotated_program() {
     assert_eq!(stdout_of(&output), "3\n");
 }
 
+
+/// 标识符混排（`a-_b`）：编码后可能撞成同一个产物符号，属于静态错误。
+///
+/// 回归背景（task-99）：这条规则原先只在 `lower::check_before_lowering` 里，于是
+/// `check` / `run` 放过、`build` 拒绝——两个门各跑一套规则，差集就是反向不一致。
+/// 现在判据在 `check::pre_lower_errors`，三边同门同话。
+#[test]
+fn ambiguous_identifier_is_rejected_by_all_three_paths() {
+    let dir = scratch("ambiguous-ident");
+    let program = write_program(
+        &dir,
+        "amb.henosis",
+        &["fn a-_b() -> Integer { 1 }", "main() { print(a-_b()) }"],
+    );
+    let path = program.to_string_lossy().to_string();
+    let check = run_henosis(&dir, &["check", &path]);
+    let run = run_henosis(&dir, &["run", &path]);
+    let exe = dir.join("amb.exe").to_string_lossy().to_string();
+    let build = run_henosis(&dir, &["build", &path, &format!("--out={exe}")]);
+    for (label, output) in [("check", &check), ("run", &run), ("build", &build)] {
+        assert!(!output.status.success(), "{label} 必须拒绝标识符混排");
+        assert!(
+            stderr_of(output).contains("连字符与下划线相邻"),
+            "{label} 报的必须是同一条规则：{}",
+            stderr_of(output)
+        );
+    }
+    // 三边共用 `print_check_error`：同一份程序必须给出逐字相同的诊断。
+    assert_eq!(stderr_of(&run).trim(), stderr_of(&check).trim(), "run 与 check 的文案必须相同");
+    assert_eq!(stderr_of(&build).trim(), stderr_of(&check).trim(), "build 与 check 的文案必须相同");
+    assert!(!Path::new(&exe).exists(), "被拒绝的程序不该留下产物");
+}
+
+/// `switch` 的模式 `.foo` 是文本常量，只能匹配 Text；用 Integer 去匹配是静态错误。
+///
+/// 回归背景（task-99）：这条规则只在 `check::check` 里，`build` 的旧门（三条）不跑它，
+/// 于是 `check` / `run` 拒绝、`build` 照样生成产物。
+#[test]
+fn switch_pattern_type_is_rejected_by_all_three_paths() {
+    let dir = scratch("switch-pattern");
+    let program = write_program(
+        &dir,
+        "sw.henosis",
+        &[
+            "let n = 1",
+            "switch n {",
+            "    .foo => print(\"a\")",
+            "    _ => print(\"b\")",
+            "}",
+        ],
+    );
+    let path = program.to_string_lossy().to_string();
+    let check = run_henosis(&dir, &["check", &path]);
+    let run = run_henosis(&dir, &["run", &path]);
+    let exe = dir.join("sw.exe").to_string_lossy().to_string();
+    let build = run_henosis(&dir, &["build", &path, &format!("--out={exe}")]);
+    for (label, output) in [("check", &check), ("run", &run), ("build", &build)] {
+        assert!(!output.status.success(), "{label} 必须拒绝不可能的 switch 模式");
+        assert!(
+            stderr_of(output).contains("只能匹配 Text"),
+            "{label} 报的必须是同一条规则：{}",
+            stderr_of(output)
+        );
+    }
+    assert_eq!(stderr_of(&run).trim(), stderr_of(&check).trim(), "run 与 check 的文案必须相同");
+    assert_eq!(stderr_of(&build).trim(), stderr_of(&check).trim(), "build 与 check 的文案必须相同");
+    assert!(!Path::new(&exe).exists(), "被拒绝的程序不该留下产物");
+}
 /// 语法没过时仍然由解释器那条路报「语法错误」，不被残缺 AST 喂出来的语义错误盖掉。
 #[test]
 fn syntax_error_still_reported_first() {

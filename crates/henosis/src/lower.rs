@@ -4577,71 +4577,20 @@ pub fn lower_source(src: &str) -> R<Mir> {
     lowerer.lower_module(&parsed.root)
 }
 
-/// 下降前必须在 AST 上跑完的编译期规则（顺序与旧直译后端一致）。
+/// 下降前必须在 AST 上跑完的编译期规则。
 ///
-/// 只放**两个旧后端都在生成前会跑**的规则；完整 lint（`check::check`）仍由
-/// `henosis lint` / LSP 负责，不在这里重复。
+/// **判据不在这里**：规则的唯一实现是 `check::pre_lower_errors`（标识符混排 /
+/// 分区循环 / 返回类型标注）。这里只保留「跑它 + 把 token 下标换算成行号与字节区间」，
+/// 因为入口处手上有 `src` 与 `tokens`，而名字编码到 MIR 之后行号信息已经丢了。
+///
+/// 为什么不再自己列规则：早前这里是一张独立的「只跑三条」的表，与 `check::check`
+/// 形成两个门——`switch` 模式类型只在 `check` 里，`run` / `check` 拒、`build` 接受。
+/// 两个门的差集就是两个反向不一致，所以判据必须只有一处。
 fn check_before_lowering(src: &str, tokens: &[Token], root: &Node) -> R<()> {
-    // 1. 名字编码的单射性：连字符与下划线相邻的混排（a-_b / a_-b / a--b）会被
-    //    `names::encode_ident` 抹平成与另一个名字相同的产物符号。旧路径在
-    //    `names::encode_tree` 里查，MIR 路径的编码在下降之后（`encode_mir_names`），
-    //    所以这里按同一张节点表先查一遍（`identifier_nodes` 与 names.rs 的 `rewrites` 同表）。
-    if let Some((index, message)) = ambiguous_identifier(root) {
-        return Err(check_error_at(src, tokens, index, message));
+    match crate::check::pre_lower_errors(root).into_iter().next() {
+        Some(error) => Err(check_error_at(src, tokens, error.start, error.message)),
+        None => Ok(()),
     }
-    // 2. 分区循环（0031 D7.1 / D7.2）：分区数 ≥ 1、体内不能 break / return / ?、不能嵌套。
-    //    规则本身只有 `check::partition_errors` 一份实现，这里只负责「跑它 + 换算行号」。
-    if let Some(error) = crate::check::partition_errors(root).first() {
-        return Err(check_error_at(src, tokens, error.start, error.message.clone()));
-    }
-    // 3. 非 void 函数必须写返回类型标注（ADR 0039）。规则同样只有
-    //    `check::missing_return_type_errors` 一份实现——`henosis check` / lint / LSP
-    //    与两条原生腿因此给出同一句话。没有这一条，`fn add3(a, b) => a + b` 会被
-    //    兜底结算成 `Text`，用户拿到的是 C 编译器的
-    //    「incompatible integer to pointer conversion」或者 LLVM 的「i64 -> i8*」。
-    if let Some(error) = crate::check::missing_return_type_errors(root).into_iter().next() {
-        return Err(check_error_at(src, tokens, error.start, error.message));
-    }
-    Ok(())
-}
-
-/// 名字编码要改写的节点类型——**与 `names.rs` 的 `rewrites` 同表**。
-///
-/// 那张表是私有的（编码只在 `encode_tree` 里做），这里镜像一份是为了能在
-/// 下降**之前**用 AST 上的节点位置报错。改一边必须同步另一边；判据是
-/// `names::encode_tree` 与 `Lowerer::encode_mir_names` 是否还覆盖同一批名字。
-fn identifier_nodes(kind: NodeKind) -> bool {
-    matches!(
-        kind,
-        NodeKind::Fn
-            | NodeKind::Decl
-            | NodeKind::Param
-            | NodeKind::Name
-            | NodeKind::Member
-            | NodeKind::Field
-            | NodeKind::Pattern
-            | NodeKind::Class
-            | NodeKind::Record
-            | NodeKind::Interface
-            | NodeKind::Extend
-            | NodeKind::Type
-            | NodeKind::Implements
-            | NodeKind::Extends
-            | NodeKind::ForClause
-            | NodeKind::DefaultValue
-    )
-}
-
-/// 深度优先找第一个相邻混排的标识符，返回 (token 索引, 报错文案)。
-fn ambiguous_identifier(node: &Node) -> Option<(usize, String)> {
-    if identifier_nodes(node.kind) {
-        if let Some(text) = node.text.as_deref() {
-            if crate::names::is_ambiguous(text) {
-                return Some((node.start, crate::names::ambiguity_message(text)));
-            }
-        }
-    }
-    node.children.iter().find_map(ambiguous_identifier)
 }
 
 /// 把 `check` 模块的 token 索引换算成带行号的 `LowerError`。

@@ -731,6 +731,18 @@ fn run_build(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // `build` 与 `run` / `check` 走**同一个编译期门**：完整 `check::check`。
+    //
+    // 早前 build 的静态门只有 `lower_source` 入口那三条（标识符混排 / 分区 / 返回类型标注），
+    // 于是 `check::check` 里多出来的规则（例如 `switch` 模式类型）在 check / run 里拒绝、
+    // 在 build 里却接受——同一个程序两条命令两种结论。门的判据只有 `check` 模块一份，
+    // 这里不挑规则、不另写一份；诊断格式也复用 `print_check_error`（run / check 同款）。
+    //
+    // 语法没过（`diags` 非空）时 `reject_static_errors` 会放行，让下降路线报出真正的
+    // 语法 / 下降错误，而不是拿残缺 AST 喂出来的语义错误把它盖掉。
+    if let Some(code) = reject_static_errors(&src) {
+        return code;
+    }
     warn_undefined_extends(&src);
     let opt_level = effective_opt(opt_cli.as_deref(), target.manifest.as_ref());
     // 清单的 [build].backend = "llvm" 等同于 --emit-llvm（CLI 优先：--emit-c 可以把它压回去）。
