@@ -261,8 +261,11 @@ fn keywords() -> &'static std::collections::HashSet<&'static str> {
 }
 
 const BUILTIN_TYPES: &[&str] = &[
-    "Integer", "int", "integer", "Number", "number", "String", "string", "Boolean", "bool",
-    "Decimal", "decimal", "List", "Map", "Result", "None", "DateTime", "Duration",
+    // 0004 的规范名是 Text，String 只是别名。这里以前只收了 String，于是
+    // `let x: Text` 的 Text 被当成 variable 着色（与 describe --json 的
+    // builtin_types 漂移）——元组类型 (Integer, Text) 一来就暴露了。
+    "Integer", "int", "integer", "Number", "number", "Text", "text", "String", "string",
+    "Boolean", "bool", "Decimal", "decimal", "List", "Map", "Result", "None", "DateTime", "Duration",
 ];
 
 /// 标准库门面名（`docs/stdlib` 的入口名）：`Math` / `Time` / `Json` / `Regex` …
@@ -743,6 +746,26 @@ mod tests {
             prev = Some(token);
         }
         tokens
+    }
+
+    /// 元组类型标注里的每个元素名都是 type + defaultLibrary（与 List<T> 一致）：
+    /// 括号与逗号是结构标点，不产生 token，也不会把元素名误判成 variable。
+    #[test]
+    fn tuple_type_annotation_elements_are_types() {
+        let src = "fn f(p: (Integer, Text)) -> (Integer, Text) => (1, \"a\")\n";
+        let tokens = assert_well_formed(src);
+        let named: Vec<&Tok> = tokens
+            .iter()
+            .filter(|t| t.ty == "type" && t.has("defaultLibrary"))
+            .collect();
+        // 形参元组 2 个 + 返回元组 2 个
+        assert_eq!(named.len(), 4, "{tokens:?}");
+        assert!(named.iter().all(|t| t.len > 0));
+        // 没有任何 token 被标成 variable（元组值里的字面量是 number / string）
+        assert!(
+            !tokens.iter().any(|t| t.ty == "variable"),
+            "元组类型标注不该产生 variable：{tokens:?}"
+        );
     }
 
     #[test]

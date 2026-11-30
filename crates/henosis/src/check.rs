@@ -149,7 +149,12 @@ enum Ty {
 fn ty_from_node(node: &Node) -> Ty {
     match node.kind {
         NodeKind::Type => {
-            let base = node.text.clone().unwrap_or_default();
+            // 元组类型（Type 节点没有 text，见 parser::is_tuple_type）在这份旧 Ty 里
+            // 没有变体：它不是 Result / 可空，? 传播的判据对它无从下手，落 Unknown 放行。
+            // 逐元素比较在下面 Vty 那一侧（见 vty_of_type_node）。
+            let Some(base) = node.text.clone() else {
+                return Ty::Unknown;
+            };
             if node.children.is_empty() {
                 Ty::Named(base)
             } else {
@@ -1540,6 +1545,12 @@ enum Vty {
         params: Vec<Vty>,
         ret: Box<Vty>,
     },
+    /// 元组类型 / 元组值：(Integer, Text)。按**位置**比较，元数必须相同。
+    ///
+    /// 它没有进 OverloadType（ir::Ty 不加元组变体），所以元组形参参与重载决议时
+    /// 一律 Unknown——build 反正不支持元组值，加了变体只是让两个后端多一条
+    /// 永远走不到的分支。
+    Tuple(Vec<Vty>),
     Unknown,
 }
 
@@ -1564,6 +1575,7 @@ impl Vty {
             Vty::Fn { params, ret } => {
                 params.iter().all(|param| param.is_concrete()) && ret.is_concrete()
             }
+            Vty::Tuple(items) => items.iter().all(Vty::is_concrete),
             _ => true,
         }
     }
@@ -1589,6 +1601,10 @@ impl Vty {
                     .collect::<Vec<_>>()
                     .join(", "),
                 ret.describe()
+            ),
+            Vty::Tuple(items) => format!(
+                "({})",
+                items.iter().map(Vty::describe).collect::<Vec<_>>().join(", ")
             ),
             Vty::Unknown => "?".to_string(),
         }
@@ -1639,6 +1655,9 @@ impl From<&Vty> for OverloadType {
             Vty::MapEntry(_, _) => OverloadType::Unknown,
             // 函数值同样没有进 SigType：重载决议只按实参类型匹配，函数值参与不了。
             Vty::Fn { .. } => OverloadType::Unknown,
+            // 元组类型也没有进 SigType（ir::Ty 不加元组变体——build 不支持元组值）。
+            // 落 Unknown 与「推不出来」同一档：元组实参在重载决议里不假装匹配。
+            Vty::Tuple(_) => OverloadType::Unknown,
             Vty::Unknown => OverloadType::Unknown,
         }
     }
@@ -1646,8 +1665,77 @@ impl From<&Vty> for OverloadType {
 
 /// 从类型标注节点取类型；泛型与可空标注本阶段一律 Unknown（不猜）。
 /// 解析规则的事实源在 overload 模块，避免「检查用一套、后端用另一套」。
+///
+/// **元组类型是唯一例外**：ir::Ty 没有元组变体（build 不支持元组值），overload
+/// 那一侧把它认成 Unknown；而 check 的值类型 Vty 必须能表达它（逐元素比较是
+/// 本次验收矩阵的核心）。所以这里先认元组，其余仍然回到 overload 的同一条判据。
 fn vty_of_annotation(node: &Node) -> Option<Vty> {
-    overload::type_of_annotation(node).map(Vty::from)
+    node.children
+        .iter()
+        .find(|child| {
+            matches!(
+                child.kind,
+                NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+            )
+        })
+        .map(vty_of_type_node)
+}
+
+/// 类型节点 → Vty。元组走自己的分支，其余（含可空 / 装饰）与 overload 同口径。
+fn vty_of_type_node(node: &Node) -> Vty {
+    if crate::parser::is_tuple_type(node) {
+        return Vty::Tuple(node.children.iter().map(vty_of_type_node).collect());
+    }
+    match node.kind {
+        NodeKind::TypeNullable => {
+            let inner = node
+                .children
+                .first()
+                .map(vty_of_type_node)
+                .unwrap_or(Vty::Unknown);
+            if inner.is_known() {
+                Vty::Nullable(Box::new(inner))
+            } else {
+                Vty::Unknown
+            }
+        }
+        NodeKind::DecoratedType => node
+            .children
+            .first()
+            .map(vty_of_type_node)
+            .unwrap_or(Vty::Unknown),
+        _ => Vty::from(overload::type_of_type_node(node)),
+    }
+}
+
+/// 节点上挂着的类型注解节点（Decl / Param / Field / Fn 都有）。
+pub fn annotation_node_of(node: &Node) -> Option<&Node> {
+    node.children.iter().find(|child| {
+        matches!(
+            child.kind,
+            NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+        )
+    })
+}
+
+/// 这个类型节点里有没有元组类型（自身或任意嵌套层级）。
+pub fn annotation_has_tuple(node: &Node) -> bool {
+    crate::parser::is_tuple_type(node) || node.children.iter().any(annotation_has_tuple)
+}
+
+/// 类型标注的人读文本：元组渲染成 (Integer, Text)，其余**保持 symbols 的既有渲染**。
+///
+/// 存在的理由：symbols::type_display_of 只认「具名 + 泛型」形态，元组类型的 Type
+/// 节点没有 text，会被渲染成 <Integer, Text>——那是用户写不出来的类型。
+/// check 这边本来就有 Vty（逐元素比较），渲染口径自然落在它手里。
+pub fn annotation_display(node: &Node) -> Option<String> {
+    if annotation_has_tuple(node) {
+        let ty = vty_of_type_node(node);
+        if ty.is_known() {
+            return Some(ty.describe());
+        }
+    }
+    crate::symbols::type_display_of(node)
 }
 
 /// 单个类型名文本 -> Vty（标准库签名解析用）。
@@ -1710,6 +1798,11 @@ fn is_sub_vty(actual: &Vty, expected: &Vty, env: &TyEnv) -> bool {
         (Vty::Map(ak, av), Vty::Map(bk, bv)) => is_sub_vty(ak, bk, env) && is_sub_vty(av, bv, env),
         (Vty::MapEntry(ak, av), Vty::MapEntry(bk, bv)) => {
             is_sub_vty(ak, bk, env) && is_sub_vty(av, bv, env)
+        }
+        // 元组按位置逐个比较，**元数必须相同**：(Integer, Text) 与
+        // (Integer, Text, Boolean) 不相容——这就是标注元数不符的判据。
+        (Vty::Tuple(a), Vty::Tuple(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| is_sub_vty(a, b, env))
         }
         // 具名类型沿**声明处的** implements / extends 关系判断（含传递）。
         // 以前只比字符串相等，于是「接口引用 = 实现类实例」被误报成类型错误。
@@ -2545,6 +2638,14 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
             .as_ref()
             .map(|name| infer_name_vty(name, env))
             .unwrap_or(Vty::Unknown),
+        // 元组字面量：逐元素推；推不出来的元素留 Unknown（整棵树因此不 is_concrete，
+        // 不会写进绑定环境）。元数原样保留——元数不符由标注比较负责。
+        NodeKind::Tuple => Vty::Tuple(
+            node.children
+                .iter()
+                .map(|child| infer_vty(child, env))
+                .collect(),
+        ),
         NodeKind::List => {
             let mut element = Vty::Unknown;
             for child in &node.children {
@@ -2904,7 +3005,7 @@ fn tail_expression(body: &Node) -> Option<&Node> {
 fn builtin_member_vty(receiver: &Vty, member: &str) -> Vty {
     match (receiver, member) {
         (_, "length") => match receiver {
-            Vty::List(_) | Vty::Map(_, _) | Vty::Text => Vty::Int,
+            Vty::List(_) | Vty::Map(_, _) | Vty::Text | Vty::Tuple(_) => Vty::Int,
             _ => Vty::Unknown,
         },
         (Vty::List(inner), "get") => (**inner).clone(),
@@ -3599,6 +3700,17 @@ fn expected_for_child(
             }
         }
     }
+    // 3.5) 元组字面量：`(T1, T2)` 标注下第 i 个元素按 Ti 判（位置对应，不看元素之间
+    //      是否一致——元组本来就是异构的）。元数不符的位置没有期望，由外层整体比较报。
+    if parent.kind == NodeKind::Tuple {
+        if let Some(Vty::Tuple(items)) = expected {
+            if let Some(item) = items.get(index) {
+                if item.is_known() {
+                    return Some(item.clone());
+                }
+            }
+        }
+    }
     // 4) 调用实参：按位置取形参标注（第 i 个 Param 子节点对应第 i 个形参）。
     //    重载不在这里猜——多条声明时由 overload 决议负责，标注可能不是同一个。
     if parent.kind == NodeKind::Call && child.kind == NodeKind::Param {
@@ -4126,6 +4238,47 @@ mod typing_tests {
         let src = "interface A {\n    fn fa() -> Integer\n}\ninterface B {\n    fn fb() -> Integer\n}\nclass X(let n: Integer) implements A {\n    fn fa() -> Integer => n\n}\nclass Y(let n: Integer) implements B {\n    fn fb() -> Integer => n\n}\nlet z: B = X(n: 1)\n";
         let found = messages(src);
         assert!(found.iter().any(|m| m.contains("标注为 B")), "{found:?}");
+    }
+    // ---- 元组类型标注（(A, B)）：parser 负责解析，这里钉「逐元素比较」----
+
+    /// 过：元组标注 + 同形元组字面量；无标注的元组、形参 / 返回值标注都放行。
+    #[test]
+    fn tuple_annotation_matches_elementwise() {
+        let cases = [
+            "let t: (Integer, Text) = (1, \"a\")\n",
+            "let t = (1, 2)\n",
+            "fn f(p: (Integer, Text)) -> Integer => 0\n",
+            "fn f() -> (Integer, Text) => (1, \"a\")\n",
+        ];
+        for src in cases {
+            let found = messages(src);
+            assert!(found.is_empty(), "{src:?} 不该报错：{found:?}");
+        }
+    }
+
+    /// 拒：元素类型不符（两个方向都要报）。
+    #[test]
+    fn tuple_annotation_rejects_wrong_element_type() {
+        for src in [
+            "let t: (Integer, Text) = (1, 2)\n",
+            "let t: (Integer, Text) = (\"a\", 1)\n",
+        ] {
+            let found = messages(src);
+            assert!(
+                found.iter().any(|m| m.contains("标注为 (Integer, Text)")),
+                "{src:?} 必须报元素类型不符：{found:?}"
+            );
+        }
+    }
+
+    /// 拒：元数不符（元组按位置比较，元数必须相同）。
+    #[test]
+    fn tuple_annotation_rejects_wrong_arity() {
+        let found = messages("let t: (Integer, Text) = (1, \"a\", 3)\n");
+        assert!(
+            found.iter().any(|m| m.contains("标注为 (Integer, Text)")),
+            "元数不符必须报错：{found:?}"
+        );
     }
 
     // ---- `Function`：函数值类型的上界（List<Function> 是「函数列表」的唯一写法）----

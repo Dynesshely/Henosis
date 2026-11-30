@@ -250,6 +250,12 @@ pub fn type_of_name(name: &str) -> SigType {
 
 /// 从类型注解节点取类型；泛型与可空标注沿用 check 的既有规则（认不出来一律 Unknown）。
 pub fn type_of_type_node(node: &Node) -> SigType {
+    // 元组类型（Type 节点没有 text，见 parser::is_tuple_type）：SigType（= ir::Ty）
+    // **没有**元组变体。build 侧不支持元组值，加变体只会让两个后端各多一条永远走
+    // 不到的分支；落 Unknown 与「推不出来」同一档——元组形参在重载决议里不假装匹配。
+    if crate::parser::is_tuple_type(node) {
+        return SigType::Unknown;
+    }
     match node.kind {
         NodeKind::Type => {
             let base = node.text.clone().unwrap_or_default();
@@ -683,6 +689,13 @@ mod tests {
         assert_eq!(canonical_fn_name("GetName"), "getName");
         assert_eq!(canonical_fn_name("getName"), "getName");
         assert_eq!(canonical_fn_name("_Get"), "_Get");
+    }
+
+    /// 元组形参在签名里是 Unknown（ir::Ty 没有元组变体，见 type_of_type_node）。
+    #[test]
+    fn tuple_parameter_has_no_signature_type() {
+        let overloads = source_signatures("fn f(p: (Integer, Text)) -> Integer => 0\n");
+        assert_eq!(overloads.candidates("f")[0].params[0], SigType::Unknown);
     }
 
     #[test]
