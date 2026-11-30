@@ -70,6 +70,8 @@ pub enum CheckCode {
     MissingReturnType,
     /// 标识符里连字符与下划线相邻：编码后可能与另一个名字撞成同一个产物符号
     AmbiguousIdentifier,
+    /// 引用了一个所有作用域里都不存在的名字（不是「推不出类型」，是「没有这个值」）
+    UndefinedVariable,
 }
 
 impl CheckCode {
@@ -101,6 +103,7 @@ impl CheckCode {
             CheckCode::DefaultCitesParam => "E-DEFAULT-PARAM",
             CheckCode::MissingReturnType => "E-RETURN-TYPE",
             CheckCode::AmbiguousIdentifier => "E-IDENT-AMBIGUOUS",
+            CheckCode::UndefinedVariable => "E-UNDEFINED",
         }
     }
 }
@@ -1164,15 +1167,59 @@ fn check_member(
     if UNIVERSAL_MEMBERS.contains(&member) {
         return;
     }
+    // **名字存在性**先于成员决议：接收者是裸名字、而且在所有作用域里都找不到，
+    // 那么它根本不是一个值——报「未定义的变量」，与 `run` / `lower` 同一个结论、
+    // 同一个顺序（它们也是先解析接收者、再找成员）。
+    //
+    // 这一步是 `None` 的**第二种含义**的落点：`type_of` 返回 `None` 只能说
+    // 「我不知道它是什么类型」，不能推出「它不存在」；而「符号表里查无此名」是
+    // **确定的**「不存在」。两者混用一个返回值，就是 `zzz.nope` 被静默放过的原因。
+    // **类型体内一律不判名字存在性**：`class Circle(let radius: Number)` 的构造字段
+    // 不在 AST 里（parser 把它整个吞进 Class 节点的文本），只有 `eval::class_fields`
+    // 那种「拿源码切片再切括号」的做法才看得见它——check 手上没有 src / tokens。
+    // 于是 `fn first() -> Integer => items[0]` 里的 `items` 在这里「查无此名」，
+    // 报出去就是误杀 `examples/runnable/50-class-field-types`。
+    // 这条线宁可漏报：类型体内的未定义变量交给 `run` / `lower`（它们有源码）。
+    if owner.is_none() {
+        if let Some(name) = undefined_receiver_name(receiver, table, vars, pattern_bindings) {
+            errors.push(CheckError {
+                start: receiver.start,
+                end: receiver.end,
+                code: CheckCode::UndefinedVariable,
+                message: format!("未定义的变量 {name}"),
+            });
+            return;
+        }
+    }
     let Some(ty) = type_of(receiver, table, types, vars, pattern_bindings) else { return };
-    let Some(info) = types.get(&ty) else { return };
-    // 字段不折叠；方法参与首字母折叠（0004）。
-    if info.fields.iter().any(|f| f == member)
-        || info
-            .methods
-            .iter()
-            .any(|m| crate::overload::same_fn_name(m, member))
-    {
+    // 内建类型（Text / Integer / Number / Boolean / List / Map / Result …）没有
+    // TypeInfo：它们的成员写在 `stdlib_members` 的生成表里（上游是 docs/stdlib，
+    // 由 `scripts/gen-stdlib-members.ps1` 生成）。这条分支与上面用户类型的成员决议
+    // 是同一件事的两种类型来源，判据共用 `member_exists`。
+    if let Some(info) = types.get(&ty) {
+        // 字段不折叠；方法参与首字母折叠（0004）。
+        if info.fields.iter().any(|f| f == member)
+            || info
+                .methods
+                .iter()
+                .any(|m| crate::overload::same_fn_name(m, member))
+        {
+            return;
+        }
+        errors.push(CheckError {
+            start: node.start,
+            end: node.end,
+            code: CheckCode::UnknownMember,
+            message: format!("类型 {ty} 没有成员 {member}"),
+        });
+        return;
+    }
+    // 内建类型：标准库生成表里查不到就不是它的成员。**只在类型确实内建时才判**——
+    // 具名类型走上面那条，`Option` 为 None 在这里就是「不是内建类型」，一律放行。
+    if !is_builtin_type_name(&ty) {
+        return;
+    }
+    if stdlib_member_exists(&ty, member) {
         return;
     }
     errors.push(CheckError {
@@ -1181,6 +1228,136 @@ fn check_member(
         code: CheckCode::UnknownMember,
         message: format!("类型 {ty} 没有成员 {member}"),
     });
+}
+
+/// 内建类型的成员是否存在。
+///
+/// 只查生成表 `stdlib_members::STD_MEMBERS`——它的上游是 `docs/stdlib/**/*.md`，
+/// 是「内建类型有哪些成员」的唯一事实源。`members_of` 已经做了 `int` / `string`
+/// 这类别名归一。
+///
+/// 两处例外必须放行：
+/// - 长度 / 克隆这类**通用成员**（`UNIVERSAL_MEMBERS`，调用方已提前放行）；
+/// - 生成表里的 `Constants.X` 两级常量（`Math.Constants.Pi`）：它们不在 `member`
+///   这一层，比的是 `Constants` 这一段。
+fn stdlib_member_exists(type_name: &str, member: &str) -> bool {
+    // `members_of` 只归一 `int` / `integer` / `string` 三个小写别名；`Vty::describe`
+    // 给出的规范名是 `Text` / `Integer` / `Number` / `Boolean`，正好与生成表的
+    // 门面名（`String` / `Integer` / `Number` / `Boolean`）差 `Text` 这一个。
+    // 这层对应关系只在这里展开一次（与 `semantic::BUILTIN_TYPES` / describe_json 的
+    // `type_aliases` 同源：`string` ↔ `String`，规范名是 `Text`）。
+    let canonical = match type_name {
+        "Text" => "String",
+        other => other,
+    };
+    let Some(members) = crate::stdlib_members::members_of(canonical) else {
+        return false;
+    };
+    members.iter().any(|(name, _, _)| {
+        *name == member
+            // 两级常量：成员名里带点时，首段就是这个成员。
+            || name.split_once('.').is_some_and(|(head, _)| head == member)
+    })
+}
+
+/// 接收者是不是一个**查无此名**的裸名字？是就返回名字。
+///
+/// 这是「它不存在」的唯一判据，必须**保守**：只有以下全部成立才算不存在——
+///
+/// 1. 接收者是裸 `Name`（`foo.bar.baz` 的接收者 `foo.bar` 不在这里判：它的
+///    存在性由内层那一次成员访问负责）；
+/// 2. 不是模式绑定（解构 / `for` 引入的名字，`vars` 与符号表里可能都没有）；
+/// 3. 不在 `vars`（`TyEnv` 推出来的绑定）；
+/// 4. 符号表里没有任何同名声明（变量 / 字段 / 形参 / 函数 / 类型都算「存在」）；
+/// 5. 不是语言内建名（`print` / `Ok` / `this` / `super` …）或标准库门面与内建类型；
+/// 6. 不是语言关键字或字面量关键字。
+///
+/// 任何一条不成立都返回 `None`——那是「不知道」，调用方必须放行。
+fn undefined_receiver_name(
+    receiver: &Node,
+    table: &SymbolTable,
+    vars: &HashMap<String, String>,
+    pattern_bindings: &HashSet<String>,
+) -> Option<String> {
+    if receiver.kind != NodeKind::Name {
+        return None;
+    }
+    let name = receiver.text.as_deref()?;
+    if pattern_bindings.contains(name) || vars.contains_key(name) {
+        return None;
+    }
+    if table.symbols.iter().any(|s| s.name == name) {
+        return None;
+    }
+    if is_known_global_name(name) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// 这个裸名字是不是**语言层面已知的全局名**（不是用户定义的，所以符号表里查不到）。
+///
+/// 多认一个名字的代价是**漏报**，少认一个是**误杀**——所以这里取「宁可漏报」：
+/// 不确定的一律当已知。候选来源都是仓库里已有的单一事实源，不另抄一份清单。
+fn is_known_global_name(name: &str) -> bool {
+    // 语言关键字 / 值关键字 / 运算符词（`this` / `super` / `true` / `null` …）。
+    if crate::parser::keyword_list().iter().any(|k| *k == name) {
+        return true;
+    }
+    // 语言内建函数（print / write / Ok / Err / main …）。
+    if matches!(name, "print" | "write" | "Ok" | "Err" | "main") {
+        return true;
+    }
+    // 标准库门面（Math / Time / Json / Log / Fs / Process …）。
+    if crate::completion::STD_NAMES
+        .iter()
+        .any(|(facade, _, _)| *facade == name)
+    {
+        return true;
+    }
+    // 标准库类型名（含 String / int 这类别名）。
+    if crate::stdlib_members::members_of(name).is_some() {
+        return true;
+    }
+    // 内建类型名（Integer / Number / Text / Boolean / None / List / Map / Result）。
+    //
+    // **不能**拿 `vty_of_name` 判：`overload::type_of_name` 对任何未知名字都返回
+    // `Named(原样)`（它还要为具名类型服务），用它当「是不是内建」会得到恒 true，
+    // 探针就永远不触发——这个坑实测踩过一次，测试 `undefined_receiver_is_reported`
+    // 会把它钉住。
+    if is_builtin_type_name(name) {
+        return true;
+    }
+    false
+}
+
+/// 内建类型名（含 `int` / `string` 这类别名）。
+///
+/// 事实源是 `parser::describe_json` 的 `builtin_types` / `type_aliases`——
+/// 与 LSP 的类型 hover、语义高亮同一份清单。**不在 check 里再抄一张表**：
+/// 抄一份就是「新增内建类型时只改一处」的老问题，而这里的后果是误杀合法程序。
+fn is_builtin_type_name(name: &str) -> bool {
+    use std::sync::OnceLock;
+    static BUILTIN: OnceLock<Vec<String>> = OnceLock::new();
+    let names = BUILTIN.get_or_init(|| {
+        let json = crate::parser::describe_json();
+        let mut names: Vec<String> = Vec::new();
+        // 只取 `"builtin_types":["A","B"]` 与 `"type_aliases":{"a":"A"}` 两段，
+        // 其余字段（关键字 / 运算符）与本判据无关。
+        for key in ["\"builtin_types\":[", "\"type_aliases\":{"] {
+            let Some(start) = json.find(key) else { continue };
+            let rest = &json[start + key.len()..];
+            let end = rest.find(']').or_else(|| rest.find('}')).unwrap_or(rest.len());
+            for quoted in rest[..end].split('"').skip(1).step_by(2) {
+                // 类型别名段里 `"int":"Integer"` 的键与值都是名字，两个都要收。
+                if quoted.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    names.push(quoted.to_string());
+                }
+            }
+        }
+        names
+    });
+    names.iter().any(|known| known == name)
 }
 
 /// 一条函数声明的**实参契约**：必填几个、总共几个、形参都叫什么。
