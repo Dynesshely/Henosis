@@ -912,9 +912,25 @@ fn infer_bindings(root: &Node, types: &HashMap<String, TypeInfo>) -> HashMap<Str
         .collect()
 }
 
+/// 绑定在当前作用域里的名字：模式绑定 + **lambda 形参**。
+///
+/// lambda 形参必须算进来：`m.mapValues(x => x.name)` 里的 `x` 既不在 `vars`
+/// 也不在符号表里，漏了它 `undefined_receiver_name` 就会把合法的 lambda
+/// 判成「未定义的变量」（实测误杀 `map_generic` 的 record 用例）。
+/// 两类都是「由某个语法构造引入、生命周期限于该构造内」的名字，判据同源。
 fn collect_pattern_bindings(root: &Node) -> HashSet<String> {
     let mut names = HashSet::new();
     fn walk(node: &Node, names: &mut HashSet<String>) {
+        // lambda 形参：`Lambda` 的 `Param` 子节点。
+        if node.kind == NodeKind::Lambda {
+            for child in &node.children {
+                if child.kind == NodeKind::Param {
+                    if let Some(name) = &child.text {
+                        names.insert(name.clone());
+                    }
+                }
+            }
+        }
         if node.kind == NodeKind::Pattern {
             fn gather(node: &Node, names: &mut HashSet<String>) {
                 if node.kind == NodeKind::Name {

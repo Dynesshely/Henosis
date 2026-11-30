@@ -387,6 +387,24 @@ fn inline_cases_match_the_interpreter() {
 /// 运行验证只对「解释器能跑出确定输出」的程序做（同一个程序跑两遍、必须逐字节相同），
 /// 这正是旧版缺的那一环：`basic/16-testing` 之类的程序以前只验过「生成得出来」，
 /// 从没验过「跑得对」。
+/// 检查阶段就被拒的语料（`check::check` 或解析诊断非空）。
+///
+/// 2026-11-30 新增这本账：`build` / `run` 在此之前都先跑完整 `check::check`
+/// （`main.rs` 的 `reject_static_errors`），于是「`lower_source` 能过」不再等于
+/// 「`henosis build` 能过」——两者之间多了一道静态门，这条测试只测前者。
+///
+/// **这不是「放宽测试」**：单列一本账比塞进 `KNOWN_LOWER_GAPS`（语义是「下降失败」）
+/// 或 `KNOWN_RUNTIME_GAPS`（语义是「产物跑不对」）更准确，也更容易在修好时被发现。
+///
+/// 两条都是**真错误**，与解释器逐字一致：
+/// - `16-testing`:17 `未定义的变量 order`
+/// - `17-metaprogramming`:11 `未定义的变量 fnDef`
+/// 它们以前能「生成成功」只是因为 `build` 不跑 check——那时候的放过才是缺陷。
+const KNOWN_CHECK_GAPS: &[&str] = &[
+    "basic/16-testing.henosis",
+    "basic/17-metaprogramming.henosis",
+];
+
 const KNOWN_LOWER_GAPS: &[&str] = &[
     "basic/08-chain-and-pipeline.henosis",
     "basic/09-error-handling.henosis",
@@ -470,6 +488,7 @@ fn every_lowerable_example_generates_and_the_deterministic_ones_run() {
     let mut ran_here = 0usize;
     let mut skipped_nondeterministic: Vec<String> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
+    let mut observed_check: Vec<String> = Vec::new();
     let mut observed_lower: Vec<String> = Vec::new();
     let mut observed_generation: Vec<String> = Vec::new();
     let mut observed_runtime: Vec<String> = Vec::new();
@@ -501,6 +520,30 @@ fn every_lowerable_example_generates_and_the_deterministic_ones_run() {
             continue;
         }
         generated += 1;
+
+        // 静态门：`henosis build` / `run` 都会先跑这一套（`main.rs::reject_static_errors`），
+        // 所以「能下降、能生成」不等于「build 会接受」。这里用同一批公开 API 复刻判据——
+        // `first_parse_gap` 与 `check::check` 都是公开的，不另写规则。
+        //
+        // 位置在 `lower_source` / `ir_to_c::compile` **之后**：那两本账的语义是「下降 / 生成不行」，
+        // 而这一本只收「前两者都行、但静态检查不过」的——放前面会把三本账全吃空。
+        {
+            let parsed = henosis::parser::parse(&src);
+            let table = henosis::symbols::collect(&parsed.root);
+            let errors = henosis::check::check(&parsed.root, &table);
+            if !parsed.diags.is_empty()
+                || henosis::parser::first_parse_gap(&src, &parsed).is_some()
+                || !errors.is_empty()
+            {
+                observed_check.push(relative.clone());
+                if !KNOWN_CHECK_GAPS.contains(&relative.as_str()) {
+                    failures.push(format!(
+                        "{relative}: 检查阶段就拒绝（`build` / `run` 会先拒，见 main.rs::reject_static_errors）"
+                    ));
+                }
+                continue;
+            }
+        }
 
         // `examples/runnable` 的 38 个由上面那条测试逐个对拍，这里不重复跑（省一轮 clang）。
         if relative.starts_with("runnable/") {
@@ -573,6 +616,12 @@ fn every_lowerable_example_generates_and_the_deterministic_ones_run() {
                 ));
             }
         };
+    check_ledger(
+        "KNOWN_CHECK_GAPS",
+        KNOWN_CHECK_GAPS,
+        &observed_check,
+        &mut failures,
+    );
     check_ledger(
         "KNOWN_LOWER_GAPS",
         KNOWN_LOWER_GAPS,
