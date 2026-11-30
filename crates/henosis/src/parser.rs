@@ -64,39 +64,148 @@ pub struct Stats {
     pub for_opaque: usize,
     /// 类型注解未能按结构解析、退回原文区间的次数
     pub type_fallback: usize,
+    /// 第一处 `decl_fallback` 的**记号下标**（指向 `ParseResult::tokens`）。
+    ///
+    /// 位置必须跟计数一起记，因为 `first_opaque` 是**按树形**找兜底的：它只认
+    /// 「空 ExprStmt / 空 Decl」（`text` 与 `children` 都为空）。而
+    /// `let x: Integer =` 的兜底在树上长得完全正常——`Decl x` 有名字，还有一个
+    /// `Type Integer` 子节点，只是没有初值——树形上**看不出**这一行解析失败过。
+    /// 于是 `check` / `run` / `build` 三个消费者全部静默放行（task-104）。
+    pub decl_fallback_at: Option<usize>,
+    /// 第一处 `exprstmt_fallback` 的记号下标（这一类与 `first_opaque` 的判据重叠）。
+    pub exprstmt_fallback_at: Option<usize>,
+    /// 第一处 `for_opaque` 的记号下标（5 处里只有 1 处没有配套 diag）。
+    pub for_opaque_at: Option<usize>,
 }
 
+
+/// 树形兜底的位置：空 ExprStmt / 空 Decl（`first_opaque` 的判据）。
+///
+/// 只有这两类**整条语句**没解析出来的形态能在树上认出来；「结构还在、只缺一块」
+/// 的兜底（`let x: Integer =` 缺初值）树形上与正常声明一模一样，判据看不见——
+/// 那一类只能靠 `Stats` 里跟着计数记下来的位置。
+fn opaque_token(node: &Node) -> Option<usize> {
+    // 表达式语句：没有子节点、也没有关键字文本，说明是兜底产物
+    if node.kind == NodeKind::ExprStmt && node.children.is_empty() && node.text.is_none() {
+        return Some(node.start);
+    }
+    // 声明：连名字都没有，说明整行没解析出来
+    if node.kind == NodeKind::Decl && node.children.is_empty() && node.text.is_none() {
+        return Some(node.start);
+    }
+    for child in &node.children {
+        if let Some(found) = opaque_token(child) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn line_of_byte(src: &str, byte: usize) -> usize {
+    src[..byte.min(src.len())].matches('\n').count() + 1
+}
+
+fn line_text_at(src: &str, byte: usize) -> String {
+    let byte = byte.min(src.len());
+    let line_start = src[..byte].rfind('\n').map(|index| index + 1).unwrap_or(0);
+    src[line_start..]
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(60)
+        .collect()
+}
 
 /// 找出第一个「解析不出来、退化成不透明区间」的语句位置。
 ///
 /// 这类节点在运行期**什么都不做**，静默跳过——所以 `run` / `build` 要拒绝执行，
 /// 而不是让用户以为程序跑过了。
+///
+/// **它只认树形**：见 `opaque_token`。需要「这一行解析失败过」（含 `let x: Integer =`）
+/// 这种口径时用 `first_parse_gap`。
 pub fn first_opaque(src: &str, result: &ParseResult) -> Option<(usize, String)> {
-    fn walk(node: &Node) -> Option<usize> {
-        // 表达式语句：没有子节点、也没有关键字文本，说明是兜底产物
-        if node.kind == NodeKind::ExprStmt && node.children.is_empty() && node.text.is_none() {
-            return Some(node.start);
-        }
-        // 声明：连名字都没有，说明整行没解析出来
-        if node.kind == NodeKind::Decl && node.children.is_empty() && node.text.is_none() {
-            return Some(node.start);
-        }
-        for child in &node.children {
-            if let Some(found) = walk(child) {
-                return Some(found);
-            }
-        }
-        None
-    }
-    let token = walk(&result.root)?;
+    let token = opaque_token(&result.root)?;
     let byte = result.tokens.get(token).map(|t| t.start).unwrap_or(0);
-    let line = src[..byte.min(src.len())].matches('\n').count() + 1;
+    let line = line_of_byte(src, byte);
     let text = result
         .tokens
         .get(token)
         .map(|t| &src[t.start.min(src.len())..t.end.min(src.len())])
         .unwrap_or("");
     Some((line, text.to_string()))
+}
+
+/// 一处「解析不出来、只能兜底」的位置。
+///
+/// `check` / `run` / `build` 的语法门用它拒绝，`parse --fallbacks` 用它定位——
+/// 同一份判据（`parse_gaps`）只写一遍。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseGap {
+    /// 0-based 记号下标（指向 `ParseResult::tokens`）
+    pub token: usize,
+    /// 1-based 行号
+    pub line: usize,
+    /// 该行源码（去首尾空白，最多 60 字）
+    pub text: String,
+    /// 给用户看的拒绝理由
+    pub message: &'static str,
+}
+
+/// `decl_fallback` 的拒绝理由：声明**看起来**完整，只少了初值。
+pub const GAP_DECL: &str =
+    "声明的初值表达式解析不出来（`=` 后面没有表达式），这条声明会被当成「有类型、没有初值」静默放过";
+
+/// `exprstmt_fallback` / 树形不透明区间的拒绝理由（沿用 `first_opaque` 的旧文案）。
+pub const GAP_EXPRSTMT: &str = "这里还不支持的语法，整条语句会被静默跳过";
+
+/// `for_opaque` 的拒绝理由。
+pub const GAP_FOR: &str = "for 头解析不出来，循环结构会被静默跳过";
+
+/// 每类兜底的**第一处**位置，按源码先后排序。
+///
+/// 两类来源合在一起：
+/// 1. `Stats` 里跟着计数记下的位置（`decl_fallback_at` 这类）——这类兜底**有结构**，
+///    树形判据看不见；
+/// 2. `opaque_token` 的树形兜底（空 ExprStmt / 空 Decl）——这类连节点都没有。
+///
+/// 为什么必须两路都收：`exprstmt_fallback` 两头都命中（去重后只留一条），而
+/// `decl_fallback` 只有第 1 路能看见；反过来，某些空节点也可能没进计数。
+pub fn parse_gaps(src: &str, result: &ParseResult) -> Vec<ParseGap> {
+    let mut found: Vec<(usize, &'static str)> = Vec::new();
+    if let Some(token) = result.stats.decl_fallback_at {
+        found.push((token, GAP_DECL));
+    }
+    if let Some(token) = result.stats.exprstmt_fallback_at {
+        found.push((token, GAP_EXPRSTMT));
+    }
+    if let Some(token) = result.stats.for_opaque_at {
+        found.push((token, GAP_FOR));
+    }
+    if let Some(token) = opaque_token(&result.root) {
+        found.push((token, GAP_EXPRSTMT));
+    }
+    // 记号下标就是源码顺序：词法器输出的记号本来就单调递增。
+    found.sort_by_key(|(token, _)| *token);
+    found.dedup_by_key(|(token, _)| *token);
+    found
+        .into_iter()
+        .map(|(token, message)| {
+            let byte = result.tokens.get(token).map(|t| t.start).unwrap_or(0);
+            ParseGap {
+                token,
+                line: line_of_byte(src, byte),
+                text: line_text_at(src, byte),
+                message,
+            }
+        })
+        .collect()
+}
+
+/// 源码里第一处解析兜底。语法门（`check` / `run` / `build`）只问这一句。
+pub fn first_parse_gap(src: &str, result: &ParseResult) -> Option<ParseGap> {
+    parse_gaps(src, result).into_iter().next()
 }
 #[derive(Debug)]
 pub struct ParseResult {
@@ -425,6 +534,7 @@ impl<'a> Parser<'a> {
             // 那种情况绝不能当成 `(stmt)`：`(1, 2)` 是元组表达式语句，
             // 吞掉后 tree 里只剩一个空 ExprStmt，run 直接拒执行。
             let save_fallbacks = self.stats.exprstmt_fallback;
+            let save_fallback_at = self.stats.exprstmt_fallback_at;
             self.pos += 1;
             // 这里对 `(` 逐层递归，**必须**走 enter_depth：否则 `((((...))))` 会按括号层数
             // 真递归下去，MAX_DEPTH 闸门永不触发（实测 20000 层括号直接爆栈，主线程也崩）。
@@ -447,7 +557,9 @@ impl<'a> Parser<'a> {
                     }
                 } else {
                     // 内层是兜底产物：这不是 `(stmt)`，回退后按表达式重新解析。
+                    // 位置也要跟着回滚：否则外层会报一个「被丢弃的内层兜底」的行号。
                     self.stats.exprstmt_fallback = save_fallbacks;
+                    self.stats.exprstmt_fallback_at = save_fallback_at;
                 }
                 self.pos = save;
                 self.diags.truncate(save_diags);
@@ -489,6 +601,7 @@ impl<'a> Parser<'a> {
         self.pos = save_pos;
         self.diags.truncate(save_diags);
         self.stats.exprstmt_fallback += 1;
+        self.stats.exprstmt_fallback_at.get_or_insert(start);
         self.consume_expression_until_line_end();
         Some(self.node(NodeKind::ExprStmt, start))
     }
@@ -596,7 +709,10 @@ impl<'a> Parser<'a> {
             match self.try_parse_expr() {
                 Some(expr) => children.push(expr),
                 None => {
+                    // 结构还在（名字、类型都可能已经收下），只有初值缺了一块：
+                    // 树形判据看不见，位置必须跟计数一起记，否则消费者无从定位。
                     self.stats.decl_fallback += 1;
+                    self.stats.decl_fallback_at.get_or_insert(start);
                     self.consume_expression_until_line_end();
                 }
             }
@@ -1031,6 +1147,7 @@ impl<'a> Parser<'a> {
                     Some(n) => n,
                     None => {
                         self.stats.for_opaque += 1;
+                        self.stats.for_opaque_at.get_or_insert(start);
                         self.consume_expression_until_line_end();
                         self.node(NodeKind::ExprStmt, self.pos)
                     }
@@ -1092,6 +1209,7 @@ impl<'a> Parser<'a> {
             if bindings.is_empty() {
                 self.diag("for 子句缺少绑定模式");
                 self.stats.for_opaque += 1;
+                self.stats.for_opaque_at.get_or_insert(start);
                 break;
             }
             let pattern = Node {
@@ -1107,6 +1225,7 @@ impl<'a> Parser<'a> {
             } else {
                 self.diag("for 子句缺少 in");
                 self.stats.for_opaque += 1;
+                self.stats.for_opaque_at.get_or_insert(start);
                 break;
             }
             self.skip_newlines();
@@ -1115,6 +1234,7 @@ impl<'a> Parser<'a> {
                 None => {
                     self.diag("for 的迭代表达式无法解析");
                     self.stats.for_opaque += 1;
+                    self.stats.for_opaque_at.get_or_insert(start);
                     self.consume_expression_until_line_end();
                     break;
                 }
@@ -1141,6 +1261,7 @@ impl<'a> Parser<'a> {
                     None => {
                         self.diag("with 之后缺少分区数");
                         self.stats.for_opaque += 1;
+                        self.stats.for_opaque_at.get_or_insert(start);
                     }
                 }
             }
@@ -2851,6 +2972,107 @@ mod tests {
             "{:?}",
             r.diags
         );
+    }
+
+    // ---- 解析兜底的位置（task-104）----
+
+    /// `let x: Integer =` 是**不完整语法**：`decl_fallback` 记了数，但树形上完全正常。
+    ///
+    /// 这条钉住 `first_opaque` 与 `Stats` 的关系：树形判据看不见它（名字、类型子节点都在），
+    /// 所以消费者的语法门只能读 `first_parse_gap`（计数 + 位置）。
+    #[test]
+    fn incomplete_decl_keeps_its_structure_but_is_recorded_as_a_gap() {
+        let src = "let x: Integer =\n";
+        let r = parse(src);
+        assert!(r.diags.is_empty(), "它不是 diag：{:?}", r.diags);
+        assert_eq!(r.stats.decl_fallback, 1);
+        assert_eq!(r.stats.decl_fallback_at, Some(0));
+        // 树形判据看不见：名字与类型子节点都在，只有初值缺了
+        assert_eq!(r.root.children[0].kind, NodeKind::Decl);
+        assert_eq!(r.root.children[0].text.as_deref(), Some("x"));
+        assert_eq!(r.root.children[0].children.len(), 1);
+        assert!(
+            first_opaque(src, &r).is_none(),
+            "first_opaque 的判据覆盖不到这一类"
+        );
+        let gap = first_parse_gap(src, &r).expect("兜底位置必须能定位");
+        assert_eq!(gap.token, 0);
+        assert_eq!(gap.line, 1);
+        assert_eq!(gap.message, GAP_DECL);
+        assert_eq!(gap.text, "let x: Integer =");
+    }
+
+    /// 定位必须落在**声明所在的行**，不是文首、也不是「下一个记号」。
+    #[test]
+    fn incomplete_decl_gap_points_at_the_right_line() {
+        let src = "\n\nlet x: Integer =\n";
+        let r = parse(src);
+        let gap = first_parse_gap(src, &r).unwrap();
+        assert_eq!(gap.line, 3);
+    }
+
+    /// 合法写法不许被误报：`let x: Integer`（有类型、没初值）与
+    /// 「有 `=` 但右边是空的」不是一回事。
+    #[test]
+    fn decl_without_initializer_is_not_a_gap() {
+        for src in [
+            "let x: Integer\n",
+            "let x: Integer = 1\n",
+            "var y: Integer\ny = 2\n",
+        ] {
+            let r = parse(src);
+            assert_eq!(r.stats.decl_fallback, 0, "{src:?}");
+            assert!(first_parse_gap(src, &r).is_none(), "{src:?} 被误判成兜底");
+        }
+    }
+
+    /// 表达式语句兜底：树形与计数两条路都命中，`parse_gaps` 去重后只剩一条。
+    #[test]
+    fn exprstmt_fallback_is_one_gap() {
+        let src = "1 +\n";
+        let r = parse(src);
+        assert_eq!(r.stats.exprstmt_fallback, 1);
+        assert!(first_opaque(src, &r).is_some(), "这一类树形判据本来就看得见");
+        let gaps = parse_gaps(src, &r);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(gaps[0].line, 1);
+        assert_eq!(gaps[0].message, GAP_EXPRSTMT);
+    }
+
+    /// `for` 头兜底：`for` 一行本身就有 diag，位置照样要能定位
+    /// （语法门只在没有 diag 时才报兜底，这里单测定位这一半）。
+    #[test]
+    fn for_header_fallback_is_a_gap() {
+        let src = "for\n";
+        let r = parse(src);
+        assert_eq!(r.stats.for_opaque, 1);
+        assert!(!r.diags.is_empty(), "for 子句缺模式本来就有 diag");
+        let gap = first_parse_gap(src, &r).expect("兜底位置必须能定位");
+        assert_eq!(gap.line, 1);
+        assert_eq!(gap.message, GAP_FOR);
+    }
+
+    /// 多个兜底时取**最靠前**的一处：声明在第 2 行、表达式语句在第 4 行，
+    /// 报的必须是第 2 行那处（两条都在 `parse_gaps` 里）。
+    #[test]
+    fn first_gap_is_the_earliest_in_source_order() {
+        let src = "fn f() -> Integer {\n    let a: Integer =\n}\n1 +\n";
+        let r = parse(src);
+        let gaps = parse_gaps(src, &r);
+        assert_eq!(gaps.len(), 2, "{gaps:?}");
+        assert_eq!((gaps[0].line, gaps[0].message), (2, GAP_DECL), "{gaps:?}");
+        assert_eq!((gaps[1].line, gaps[1].message), (4, GAP_EXPRSTMT), "{gaps:?}");
+        let gap = first_parse_gap(src, &r).unwrap();
+        assert_eq!((gap.line, gap.message), (2, GAP_DECL));
+    }
+
+    /// 合法程序（含 for 循环）不许有兜底位置。
+    #[test]
+    fn valid_program_has_no_gap() {
+        let src = "let xs: List<Integer> = [1, 2]\nfor x in xs {\n    print(x)\n}\n";
+        let r = parse(src);
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        assert!(parse_gaps(src, &r).is_empty(), "{:?}", parse_gaps(src, &r));
     }
 
     fn first_decl_type(src: &str) -> Node {
