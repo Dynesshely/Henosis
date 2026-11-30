@@ -408,7 +408,6 @@ const KNOWN_CHECK_GAPS: &[&str] = &[
 const KNOWN_LOWER_GAPS: &[&str] = &[
     "basic/08-chain-and-pipeline.henosis",
     "basic/09-error-handling.henosis",
-    "basic/10-inheritance.henosis",
     "basic/12-data-and-processing.henosis",
     "basic/14-naming.henosis",
     "basic/15-modules.henosis",
@@ -454,7 +453,14 @@ const KNOWN_GENERATION_GAPS: &[&str] = &[
 ///   以前这条用例在**解释器就失败**（`greet(name: "ada")` 报「需要 2 个实参」），
 ///   于是走 `skipped_nondeterministic` 被跳过、从未进到 C 构建那一步；默认值打通之后
 ///   它才第一次被真的编译。现在前置类型与 `-> T` 一样落成 `Type` 子节点，三路输出一致。
-const KNOWN_RUNTIME_GAPS: &[&str] = &[];
+/// 2026-11-30 从 `KNOWN_LOWER_GAPS` 转来：类继承打通（继承方法 / 父类字段 / `super` /
+/// 接口默认方法）之后，`basic/10-inheritance.henosis` 第一次真的走过了下降阶段，
+/// 于是暴露出**下一个**缺口——C 编译到一半报
+/// `member reference base type 'hi_int' ...`（某个临时槽被推成 `hi_int`，实际应是记录 / Result）。
+///
+/// **这不是回归**：它在下降阶段失败时连 C 都没生成过。转到这里是「缺口前移」，
+/// 修好那条类型推断后应当再挪去销账。
+const KNOWN_RUNTIME_GAPS: &[&str] = &["basic/10-inheritance.henosis"];
 
 fn walk_examples() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
