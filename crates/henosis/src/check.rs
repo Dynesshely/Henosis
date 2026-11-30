@@ -1672,7 +1672,12 @@ fn loosen_integral_literal(actual: &Vty, expr: &Node) -> Vty {
         actual.clone()
     }
 }
-fn is_sub_vty(actual: &Vty, expected: &Vty) -> bool {
+/// `actual` 能不能当成 `expected` 用（类型标注 / 返回标注 / 实参位置的唯一判据）。
+///
+/// 具名类型不是只比字符串相等：`env` 里带着声明处的 implements / extends 关系，
+/// 所以「接口引用指向实现类实例」合法，而「没有声明关系的两个具名类型」仍不相容。
+/// 推不出来（Unknown）一律放行——与整个 `typing_check` 的「宁可漏报」同一口径。
+fn is_sub_vty(actual: &Vty, expected: &Vty, env: &TyEnv) -> bool {
     if !actual.is_known() || !expected.is_known() {
         return true;
     }
@@ -1688,12 +1693,18 @@ fn is_sub_vty(actual: &Vty, expected: &Vty) -> bool {
         (Vty::NoneTy, Vty::Nullable(_)) => true,
         // 可能为 null 的值不能当成非空用——这是本阶段最想要的那类错误
         (Vty::Nullable(_), _) => false,
-        (actual, Vty::Nullable(b)) => is_sub_vty(actual, b),
-        (Vty::List(a), Vty::List(b)) => is_sub_vty(a, b),
-        (Vty::Result(a1, b1), Vty::Result(a2, b2)) => is_sub_vty(a1, a2) && is_sub_vty(b1, b2),
-        (Vty::Map(ak, av), Vty::Map(bk, bv)) => is_sub_vty(ak, bk) && is_sub_vty(av, bv),
-        (Vty::MapEntry(ak, av), Vty::MapEntry(bk, bv)) => is_sub_vty(ak, bk) && is_sub_vty(av, bv),
-        (Vty::Named(a), Vty::Named(b)) => a == b,
+        (actual, Vty::Nullable(b)) => is_sub_vty(actual, b, env),
+        (Vty::List(a), Vty::List(b)) => is_sub_vty(a, b, env),
+        (Vty::Result(a1, b1), Vty::Result(a2, b2)) => {
+            is_sub_vty(a1, a2, env) && is_sub_vty(b1, b2, env)
+        }
+        (Vty::Map(ak, av), Vty::Map(bk, bv)) => is_sub_vty(ak, bk, env) && is_sub_vty(av, bv, env),
+        (Vty::MapEntry(ak, av), Vty::MapEntry(bk, bv)) => {
+            is_sub_vty(ak, bk, env) && is_sub_vty(av, bv, env)
+        }
+        // 具名类型沿**声明处的** implements / extends 关系判断（含传递）。
+        // 以前只比字符串相等，于是「接口引用 = 实现类实例」被误报成类型错误。
+        (Vty::Named(a), Vty::Named(b)) => env.named_is_sub(a, b),
         // 函数值只在「形状完全相同」时相容：参数与返回都要逐项相容（逆变不做，
         // 本阶段没有函数子类型这个概念）。
         (
@@ -1710,8 +1721,8 @@ fn is_sub_vty(actual: &Vty, expected: &Vty) -> bool {
                 && a_params
                     .iter()
                     .zip(b_params.iter())
-                    .all(|(a, b)| is_sub_vty(a, b))
-                && is_sub_vty(a_ret, b_ret)
+                    .all(|(a, b)| is_sub_vty(a, b, env))
+                && is_sub_vty(a_ret, b_ret, env)
         }
         _ => false,
     }
@@ -1751,6 +1762,41 @@ struct TyEnv {
     fields: HashMap<String, HashMap<String, Vty>>,
     /// 能当构造器调用的具名类型（record / class / interface）。
     named_types: HashSet<String>,
+    /// 类型名 → 直接父类型（`class C implements I` / `class D extends C` / `interface I extends J`）。
+    ///
+    /// 类型标注的相容判断要靠它：「接口引用指向实现类实例」是接口的用途，
+    /// 不是类型错误。只在**明确写了 implements / extends** 的地方登记，没写就没有关系。
+    bases: HashMap<String, Vec<String>>,
+}
+
+impl TyEnv {
+    /// `actual` 是不是 `expected` 的子类型：沿声明处的 implements / extends 关系向上走。
+    ///
+    /// 只认源码里写明的父子关系（含传递：`D extends C`、`C implements I` ⇒ D → I）。
+    /// 走不通就是 false——「两个没有声明关系的具名类型互不相容」仍要报。
+    /// 带 `seen` 去重：手写 AST 或将来允许循环声明也不会在这里死循环。
+    fn named_is_sub(&self, actual: &str, expected: &str) -> bool {
+        if actual == expected {
+            return true;
+        }
+        let mut stack = vec![actual.to_string()];
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            let Some(bases) = self.bases.get(&current) else {
+                continue;
+            };
+            for base in bases {
+                if base == expected {
+                    return true;
+                }
+                stack.push(base.clone());
+            }
+        }
+        false
+    }
 }
 
 /// 供后端在生成代码前做重载决议：按与 check 完全相同的静态规则推导实参类型。
@@ -2361,6 +2407,21 @@ fn collect_ty_env(root: &Node) -> TyEnv {
                         }
                     }
                     env.fields.insert(name.clone(), fields);
+                    // 声明处的父类型：`implements` / `extends` 子节点下每个类型名一条。
+                    // 与 `build_env`（is_a）取同一批节点，避免两处判据不一致。
+                    for child in &node.children {
+                        if !matches!(child.kind, NodeKind::Implements | NodeKind::Extends) {
+                            continue;
+                        }
+                        let bases: Vec<String> = child
+                            .children
+                            .iter()
+                            .filter_map(|base| base.text.clone())
+                            .collect();
+                        if !bases.is_empty() {
+                            env.bases.entry(name.clone()).or_default().extend(bases);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -3258,7 +3319,7 @@ fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
                         NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
                     ) {
                         let actual = loosen_integral_literal(&infer_vty(value, env), value);
-                        if !is_sub_vty(&actual, &annotation) {
+                        if !is_sub_vty(&actual, &annotation, env) {
                             errors.push(CheckError {
                                 start: value.start,
                                 end: value.end,
@@ -3281,7 +3342,7 @@ fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
                 if let Some(body) = crate::eval::body_for(node) {
                     if let Some(tail) = tail_expression(body) {
                         let actual = loosen_integral_literal(&infer_vty(tail, env), tail);
-                        if !is_sub_vty(&actual, &expected) {
+                        if !is_sub_vty(&actual, &expected, env) {
                             errors.push(CheckError {
                                 start: tail.start,
                                 end: tail.end,
@@ -3787,7 +3848,7 @@ fn check_call_types(call: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
             continue;
         };
         let actual = loosen_integral_literal(&infer_vty(expr, env), expr);
-        if !is_sub_vty(&actual, expected) {
+        if !is_sub_vty(&actual, expected, env) {
             errors.push(CheckError {
                 start: arg.start,
                 end: arg.end,
@@ -3822,6 +3883,38 @@ mod typing_tests {
         assert!(found.iter().any(|m| m.contains("标注为 Integer")), "{found:?}");
     }
 
+    /// 接口引用 = 实现类实例：**合法**，这正是接口的用途（原先只比字符串，误报）。
+    ///
+    /// 回归背景：`run` / `build` 共用 `check::check` 之后，`build` 也跑这条规则，
+    /// 于是 native_parity 的 methods-globals 因「s 标注为 Showable，初值是 C」被误杀。
+    #[test]
+    fn interface_reference_accepts_implementing_class() {
+        let src = "interface Showable {\n    fn show() -> Integer\n}\nclass C(let value: Integer) implements Showable {\n    fn show() -> Integer => value\n}\nlet s: Showable = C(value: 3)\n";
+        assert!(messages(src).is_empty(), "实现类实例赋给接口引用不该报错：{:?}", messages(src));
+    }
+
+    /// 传递关系：`D extends C`、`C implements I` ⇒ `let x: I = D(...)` 合法。
+    #[test]
+    fn interface_reference_accepts_transitively_inheriting_class() {
+        let src = "interface Shape {\n    fn name() -> Text\n}\nclass Circle(let r: Integer) implements Shape {\n    fn name() -> Text => \"circle\"\n}\nclass Colored(let r: Integer) extends Circle(r) {\n    fn name() -> Text => \"colored\"\n}\nlet s: Shape = Colored(r: 2)\n";
+        assert!(messages(src).is_empty(), "传递继承到接口也不该报错：{:?}", messages(src));
+    }
+
+    /// 反方向仍要报：整数字面量不是任何接口的实现，没有声明关系就是不相容。
+    #[test]
+    fn interface_reference_rejects_unrelated_value() {
+        let src = "interface Showable {\n    fn show() -> Integer\n}\nlet y: Showable = 123\n";
+        let found = messages(src);
+        assert!(found.iter().any(|m| m.contains("标注为 Showable")), "{found:?}");
+    }
+
+    /// 反方向仍要报：实现的是 A，赋给 B 用——两个接口之间没有声明关系。
+    #[test]
+    fn interface_reference_rejects_class_of_another_interface() {
+        let src = "interface A {\n    fn fa() -> Integer\n}\ninterface B {\n    fn fb() -> Integer\n}\nclass X(let n: Integer) implements A {\n    fn fa() -> Integer => n\n}\nclass Y(let n: Integer) implements B {\n    fn fb() -> Integer => n\n}\nlet z: B = X(n: 1)\n";
+        let found = messages(src);
+        assert!(found.iter().any(|m| m.contains("标注为 B")), "{found:?}");
+    }
     #[test]
     fn integer_flows_into_number() {
         assert!(messages("let n: Number = 1\n").is_empty());
