@@ -3485,16 +3485,10 @@ impl<'a> Lowerer<'a> {
                     ),
                 ));
             }
-            let Some(source) = mir
-                .layout(&target)
-                .and_then(|layout| {
-                    layout
-                        .methods
-                        .iter()
-                        .find(|own| crate::overload::same_fn_name(&own.name, &method))
-                        .cloned()
-                })
-            else {
+            // 取源走 `Mir::super_method_source`：祖先自己的方法表，再沿它的
+            // `implements` 找有默认实现的那一份（`super` 可以落到接口默认方法上，
+            // 与解释器 `find_method_on_parent` 的第三轮同一判据）。
+            let Some(source) = mir.super_method_source(&target, &method).cloned() else {
                 // `super_target` 只挑「有这个方法」的类，走不到这里；真到了说明
                 // 上面那条一致性已经在别处被绕过，明确报错而不是发一份空方法。
                 return Err(LowerError::at(
@@ -3674,14 +3668,39 @@ impl<'a> Lowerer<'a> {
             // 第一个是自己：`super` 从父类开始。
             chain.remove(0);
         }
-        chain.into_iter().find(|ancestor| {
+        // 1) 祖先**自己声明**的方法（`class_own_methods` 里 extend 追加的也在）。
+        let class_own = chain.iter().find(|ancestor| {
             self.class_own_methods
-                .get(ancestor)
+                .get(*ancestor)
                 .is_some_and(|methods| {
                     methods
                         .iter()
                         .any(|own| crate::overload::same_fn_name(own, method))
                 })
+        });
+        if class_own.is_some() {
+            return class_own.cloned();
+        }
+        // 2) 祖先 **implements 的接口**上的默认方法。
+        //
+        // 解释器的 `find_method_on_parent` 在类方法 / extend 之后还有第三轮：沿同一条
+        // 链查 `implements`，只认**有默认实现**（`has_body`）的接口方法。少了这一轮，
+        // `class Base implements I {}` + `class S extends Base { fn call() => super.greet() }`
+        // 会在两个后端报「父类链上没有方法」，而解释器给出 `I` 的默认实现——
+        // 这正是「三路不一致」里最糟的那一类：同一个程序一种跑法能跑、两种不能。
+        //
+        // 返回的是**祖先类**（不是接口）：`super` 的语义是「跳过当前这一层」，
+        // 停在哪一层由链决定；接口只是那一层上方法的来源（物化时再区分）。
+        chain.into_iter().find(|ancestor| {
+            self.class_implements.get(ancestor).is_some_and(|interfaces| {
+                interfaces.iter().any(|interface| {
+                    self.interface_methods.get(interface).is_some_and(|methods| {
+                        methods.iter().any(|(own, body)| {
+                            *body && crate::overload::same_fn_name(own, method)
+                        })
+                    })
+                })
+            })
         })
     }
 

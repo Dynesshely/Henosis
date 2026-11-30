@@ -2332,6 +2332,107 @@ fn bare_name_prefers_a_top_level_function_three_way() {
     run_three_way("bare-name-prefers-top-level", BARE_NAME_PREFERS_TOP_LEVEL_FUNCTION);
 }
 
+/// `super` 落到**父类 `implements` 的接口默认方法**上。
+///
+/// 缺陷原貌（2026-11-30）：解释器 `find_method_on_parent` 在类方法 / extend 之后
+/// 还有第三轮——沿同一条 extends 链查 `implements`，只认有默认实现的接口方法；
+/// 两个原生后端没有这一轮，同一个程序在解释器给出 `iface-default`、在 build 下
+/// 报「父类链上没有方法 greet」。这是**真三路不一致**里最糟的一类。
+///
+/// 注意与「自己直接 implements」的区别：那种写法 `super` 从**父类**开始找，
+/// 自己实现的接口不在链上，三路一致拒绝（见 `super_call_from_a_direct_implementer_is_rejected`）。
+const SUPER_ONTO_PARENT_IMPLEMENTS_DEFAULT: &str = r#"interface Greeter {
+    fn greet() -> Text => "iface-default"
+}
+
+class Base implements Greeter {
+}
+
+class S extends Base {
+    fn greet() -> Text => "s"
+    fn call() -> Text => super.greet()
+}
+
+print(S().call())
+"#;
+
+#[test]
+fn super_lands_on_a_parents_interface_default_three_way() {
+    let expected =
+        henosis::eval::run(SUPER_ONTO_PARENT_IMPLEMENTS_DEFAULT).expect("解释器执行失败");
+    assert_eq!(
+        expected, "iface-default\n",
+        "super 落到父类 implements 的接口默认方法的语义基准变了：{expected:?}"
+    );
+    run_three_way("super-parent-implements-default", SUPER_ONTO_PARENT_IMPLEMENTS_DEFAULT);
+}
+
+/// `super` 落到接口默认方法之后，方法体里**再裸调本接口方法**仍然虚派发到实现类。
+///
+/// 这一条钉住 `method_owner`（接收者类型，裸名虚派发）与 `method_layer`（方法体出处，
+/// `super` 跳过的起点）是**两个栈**。混用一个栈时解释器给 `base/base`、两个后端给
+/// `s(base)/s(base)`——同一份源码两种输出。
+const SUPER_DEFAULT_BODY_CALLS_VIRTUALLY: &str = r#"interface Greeter {
+    fn greet() -> Text => "iface-default"
+    fn twice() -> Text => "{greet()}/{greet()}"
+}
+
+class Base implements Greeter {
+    fn greet() -> Text => "base"
+}
+
+class S extends Base {
+    fn greet() -> Text => "s(" + super.greet() + ")"
+    fn viaDefault() -> Text => super.twice()
+}
+
+print(S().greet())
+print(S().viaDefault())
+"#;
+
+#[test]
+fn super_into_a_default_method_body_still_dispatches_virtually_three_way() {
+    let expected = henosis::eval::run(SUPER_DEFAULT_BODY_CALLS_VIRTUALLY)
+        .expect("解释器执行失败");
+    assert_eq!(
+        expected, "s(base)\ns(base)/s(base)\n",
+        "super 进入默认方法体后的虚派发语义变了：{expected:?}"
+    );
+    run_three_way("super-default-body-virtual", SUPER_DEFAULT_BODY_CALLS_VIRTUALLY);
+}
+
+/// 方法只声明在**祖父类**、直接父类没有时，`layer` 必须取声明处而不是直接父类。
+///
+/// 这条钉的是「`super` 跳过的起点是方法体的**出处**」：取直接父类会让祖父方法体里
+/// 再写 `super.m()` 指回自己（无限递归）；取声明处才继续往上走。
+/// 同一份程序还顺带钉住父类方法体里的裸名调用是**虚派发**（`A(describe)` 里
+/// 裸调 `name()` 拿到的是 `C::name`，不是 `A::name`）——Java / Kotlin 同一条语义。
+const SUPER_FROM_A_GRANDPARENT: &str = r#"class A {
+    fn describe() -> Text => "A(" + name() + ")"
+    fn name() -> Text => "a"
+}
+
+class B extends A {
+}
+
+class C extends B {
+    fn describe() -> Text => "C:" + super.describe()
+    fn name() -> Text => "c"
+}
+
+print(C().describe())
+"#;
+
+#[test]
+fn super_from_a_grandparent_keeps_dispatching_virtually_three_way() {
+    let expected = henosis::eval::run(SUPER_FROM_A_GRANDPARENT).expect("解释器执行失败");
+    assert_eq!(
+        expected, "C:A(c)\n",
+        "祖父类 super 的语义基准变了：{expected:?}"
+    );
+    run_three_way("super-from-grandparent", SUPER_FROM_A_GRANDPARENT);
+}
+
 /// 负向：父类链上没有这个方法时必须报错，且**三路的文案与行号一致**。
 ///
 /// 不能退化成「调自己」（无限递归）或「编译通过、运行崩」。
