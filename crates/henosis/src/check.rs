@@ -3318,6 +3318,23 @@ fn typing_check(root: &Node) -> Vec<CheckError> {
 }
 
 fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
+    walk_typing_at(node, env, errors, None);
+}
+
+/// 带「父级期望类型」的遍历。
+///
+/// `expected` 是父级标注对这一位置的要求：`let xs: List<T> = ...` 的那个 `List<T>`。
+/// 它只影响**列表字面量的元素怎么判**（有标注按标注、无标注要求一致），
+/// 其余分支一概不看——传它进来只是为了让标注能抵达嵌套位置：
+/// 返回尾值、块尾值、实参、`Ok(...)` / `Err(...)` 的载荷、嵌套列表的元素。
+///
+/// 没有标注的位置一律是 `None`，行为与本函数改造前完全相同。
+fn walk_typing_at(
+    node: &Node,
+    env: &TyEnv,
+    errors: &mut Vec<CheckError>,
+    expected: Option<&Vty>,
+) {
     // 函数体用「本函数的形参」覆盖全局近似：重载里不同声明可以用同名形参
     // （value: Integer / value: Text），不能用最后一条声明的注解去检查前一条的函数体。
     let mut scoped;
@@ -3384,30 +3401,70 @@ fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
                 }
             }
         }
-        // 列表元素必须同类型
+        // 列表元素：**有标注按标注、无标注要求一致**。
+        //
+        // 以前只有「元素之间必须一致」一条判据，于是 `let ops: List<Function> = [add, neg]`
+        // 被报成元素不一致——两条函数形状确实不同，但外面已经声明了它们共同的类型。
+        // 有标注时按标注判，正是「标注有意义」的全部理由；没有标注时**仍然要求一致**：
+        // 语言没有定义「求共同上界」，自动找 `add` 与 `neg` 的共同类型是猜测，
+        // 而不是推导（同一条理由也挡住 `[1, "a", true]` 推出某个类型）。
         NodeKind::List => {
-            let mut seen: Option<Vty> = None;
-            for child in &node.children {
-                let ty = infer_vty(child, env);
-                if !ty.is_known() {
-                    continue;
-                }
-                match &seen {
-                    None => seen = Some(ty),
-                    Some(first) if *first != ty => {
-                        errors.push(CheckError {
-                            start: child.start,
-                            end: child.end,
-                            code: CheckCode::MixedListElement,
-                            message: format!(
-                                "列表元素类型不一致：先是 {}，这里是 {}",
-                                first.describe(),
-                                ty.describe()
-                            ),
-                        });
-                        seen = None;
+            let element_expected = match expected {
+                Some(Vty::List(inner)) if inner.is_known() => Some(&**inner),
+                _ => None,
+            };
+            match element_expected {
+                Some(want) => {
+                    // 元素彼此一致时不在这一层报：那条不符由绑定 / 返回处的整体比较
+                    // 报成「标注为 List<T>」，同一条错误只出现一次。
+                    // 元素彼此不一致时，标注就是唯一判据——这正是本分支存在的理由。
+                    let agree = agree_on_one_type(&node.children, env);
+                    if !agree {
+                        for child in &node.children {
+                            let ty = loosen_integral_literal(&infer_vty(child, env), child);
+                            if !ty.is_known() {
+                                continue;
+                            }
+                            if !is_sub_vty(&ty, want, env) {
+                                errors.push(CheckError {
+                                    start: child.start,
+                                    end: child.end,
+                                    code: CheckCode::MixedListElement,
+                                    message: format!(
+                                        "列表元素与标注 {} 不符：这里是 {}",
+                                        want.describe(),
+                                        ty.describe()
+                                    ),
+                                });
+                            }
+                        }
                     }
-                    _ => {}
+                }
+                None => {
+                    let mut seen: Option<Vty> = None;
+                    for child in &node.children {
+                        let ty = infer_vty(child, env);
+                        if !ty.is_known() {
+                            continue;
+                        }
+                        match &seen {
+                            None => seen = Some(ty),
+                            Some(first) if *first != ty => {
+                                errors.push(CheckError {
+                                    start: child.start,
+                                    end: child.end,
+                                    code: CheckCode::MixedListElement,
+                                    message: format!(
+                                        "列表元素类型不一致：先是 {}，这里是 {}",
+                                        first.describe(),
+                                        ty.describe()
+                                    ),
+                                });
+                                seen = None;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
         }
@@ -3451,11 +3508,141 @@ fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
         NodeKind::Switch | NodeKind::SwitchExpr => check_switch_pattern_types(node, env, errors),
         _ => {}
     }
-    for child in &node.children {
-        walk_typing(child, env, errors);
+    // 标注只沿「值所在的位置」向下传（见 expected_for_child 的表）。
+    // 子节点没有自己的新期望时**沿用**当前期望：像 `f([1, 2])` 的实参包裹节点，
+    // 标注要穿过它才能抵达列表字面量。没有标注的位置全程是 None，
+    // 所以没写标注的代码行为与改造前完全一样。
+    let inherited: Vec<Option<Vty>> = node
+        .children
+        .iter()
+        .enumerate()
+        .map(|(index, _child)| {
+            expected_for_child(node, index, env, expected).or_else(|| expected.cloned())
+        })
+        .collect();
+    for (index, child) in node.children.iter().enumerate() {
+        walk_typing_at(child, env, errors, inherited[index].as_ref());
     }
 }
 
+/// 列表字面量的元素是否彼此一致（推不出来的元素不参与，与无标注分支同口径）。
+fn agree_on_one_type(children: &[Node], env: &TyEnv) -> bool {
+    let mut seen: Option<Vty> = None;
+    for child in children {
+        let ty = infer_vty(child, env);
+        if !ty.is_known() {
+            continue;
+        }
+        match &seen {
+            None => seen = Some(ty),
+            Some(first) if *first != ty => return false,
+            _ => {}
+        }
+    }
+    true
+}
+/// 某个子节点承载的「父级期望类型」：标注只沿着值所在的位置往下传。
+///
+/// 只认这几种形状，其余一律 `None`（＝改造前的行为）：
+///
+/// | 父节点 | 子节点 | 传下去的类型 |
+/// |---|---|---|
+/// | `let x: T = v` / 形参 / 字段 | 初值 v | `T` |
+/// | `fn f() -> T => e` | 尾表达式 | `T` |
+/// | `f(x: T)` 的调用 | 第 i 个实参 | 第 i 个形参的类型 |
+/// | `Ok(x)` / `Err(x)` | 载荷 | `Result` 对应的那一半 |
+/// | `List<T>` 标注下的列表字面量 | 元素 | `T` |
+///
+/// 传下去的只是**标注**，不是猜测：没有标注就没有期望类型，列表元素仍须彼此一致。
+fn expected_for_child(
+    parent: &Node,
+    index: usize,
+    env: &TyEnv,
+    expected: Option<&Vty>,
+) -> Option<Vty> {
+    let Some(child) = parent.children.get(index) else {
+        return None;
+    };
+    let is_last = index + 1 == parent.children.len();
+    let is_type_node = matches!(
+        child.kind,
+        NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+    );
+    // 1) `let x: T = v` / 形参 / 字段：把 T 交给最后一个子节点（初值）。
+    //    解析器保证初值是最后一个非类型子节点；这里只认「最末位」，
+    //    位置对不上就不传——宁可漏报，也不给错位置塞一个期望类型。
+    if is_last && !is_type_node {
+        if matches!(
+            parent.kind,
+            NodeKind::Decl | NodeKind::Param | NodeKind::Field
+        ) {
+            if let Some(annotation) = vty_of_annotation(parent) {
+                return Some(annotation);
+            }
+        }
+    }
+    // 2) 函数的尾表达式：返回标注就是它的期望类型（表达式形式的 body 也要覆盖）。
+    if parent.kind == NodeKind::Fn && !is_type_node {
+        if let Some(body) = crate::eval::body_for(parent) {
+            if body.start == child.start {
+                if let Some(annotation) = vty_of_annotation(parent) {
+                    return Some(annotation);
+                }
+            }
+        }
+    }
+    // 3) 列表字面量：`List<T>` 标注下每个元素都按 T 判
+    if parent.kind == NodeKind::List {
+        if let Some(Vty::List(inner)) = expected {
+            if inner.is_known() {
+                return Some((**inner).clone());
+            }
+        }
+    }
+    // 4) 调用实参：按位置取形参标注（第 i 个 Param 子节点对应第 i 个形参）。
+    //    重载不在这里猜——多条声明时由 overload 决议负责，标注可能不是同一个。
+    if parent.kind == NodeKind::Call && child.kind == NodeKind::Param {
+        let arg_index = parent.children[..index]
+            .iter()
+            .filter(|c| c.kind == NodeKind::Param)
+            .count();
+        if let Some(callee) = parent.children.first() {
+            if callee.kind == NodeKind::Name {
+                if let Some(name) = callee.text.as_deref() {
+                    if let Some(decls) = env.fns.get(&crate::overload::canonical_fn_name(name)) {
+                        if decls.len() == 1 {
+                            if let Some(param_ty) = decls[0].params.get(arg_index) {
+                                if param_ty.is_known() {
+                                    return Some(param_ty.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 5) `Ok(x)` / `Err(x)`：把 Result 的对应一半交给载荷
+    if parent.kind == NodeKind::Call && child.kind == NodeKind::Param {
+        if let Some(Vty::Result(ok, err)) = expected {
+            if let Some(callee) = parent.children.first() {
+                if callee.kind == NodeKind::Name {
+                    let half = match callee.text.as_deref() {
+                        Some("Ok") => Some(&**ok),
+                        Some("Err") => Some(&**err),
+                        _ => None,
+                    };
+                    if let Some(half) = half {
+                        if half.is_known() {
+                            return Some(half.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
 /// 模式位置的 `.name` 一律是**常量模式**，值就是去点的文本。
 ///
 /// 只报「确定错了」：被匹配值的类型能推出来、且不是 Text 时，该分支永远不可能匹配。
@@ -3960,14 +4147,108 @@ mod typing_tests {
     /// 推不出来（`Vty::Unknown`，与 `closures_and_quotes_stay_unknown` 同口径），
     /// 所以列表元素类型由具名函数那条定，再按 `Function` 判相容。
     ///
-    /// 注明一条**没做**的：两条**形状不同**的具名函数放同一个列表（`[add, neg]`）仍会
-    /// 撞上「列表元素类型不一致」——那条规则只看元素、不看标注，是独立的一处行为，
-    /// 本次不动它（改它要动 `walk_typing` 的 List 分支去感知父级标注）。
     #[test]
     fn function_type_accepts_a_list_of_mixed_function_values() {
         let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nlet ops: List<Function> = [add, x => 0 - x]\n";
         let found = messages(src);
         assert!(found.is_empty(), "List<Function> 收函数值不该报错：{found:?}");
+    }
+
+    // ---- 列表元素：**有标注按标注、无标注要求一致** ----
+    //
+    // 下面这些是同一件事的五个位置：绑定初值 / 返回尾值 / 实参 / Result 载荷 / 嵌套列表。
+    // 以前只有「元素之间必须一致」一条判据，于是两条形状不同的函数放一起就报，
+    // 哪怕外面已经写了 `List<Function>`。
+
+    /// 过：显式标注 `List<Function>`，元素是两条形状不同的具名函数。
+    #[test]
+    fn annotated_list_uses_the_annotation_not_element_agreement() {
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nfn neg(a: Integer) -> Integer => 0 - a\nlet ops: List<Function> = [add, neg]\n";
+        let found = messages(src);
+        assert!(found.is_empty(), "List<Function> 收两条不同形状的函数不该报错：{found:?}");
+    }
+
+    /// 拒：**无标注**时仍要求元素一致——语言没有定义「求共同上界」，
+    /// 自动找 `add` 与 `neg` 的共同类型就是猜测（同一条理由也挡住 `[1, "a", true]`）。
+    #[test]
+    fn unannotated_list_still_requires_element_agreement() {
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nfn neg(a: Integer) -> Integer => 0 - a\nlet ops = [add, neg]\n";
+        let found = messages(src);
+        assert!(
+            found.iter().any(|m| m.contains("列表元素类型不一致")),
+            "无标注的 [add, neg] 仍必须拒绝：{found:?}"
+        );
+    }
+
+    /// 拒：标注是 `List<Integer>`，元素之间再怎么不一致也不能放行。
+    #[test]
+    fn annotated_list_still_rejects_incompatible_elements() {
+        let found = messages("let xs: List<Integer> = [1, \"a\"]\n");
+        assert!(
+            found.iter().any(|m| m.contains("列表元素与标注 Integer 不符")),
+            "List<Integer> 里塞 Text 必须报错：{found:?}"
+        );
+    }
+
+    /// 过：本来就该过的那条，别修坏。
+    #[test]
+    fn annotated_list_of_uniform_elements_still_passes() {
+        assert!(messages("let xs: List<Integer> = [1, 2]\n").is_empty());
+    }
+
+    /// 拒：`List<Function>` 里塞标量——标注不是「什么都能进」的通行证。
+    #[test]
+    fn annotated_list_still_rejects_non_function_elements() {
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nlet ops: List<Function> = [add, 1]\n";
+        let found = messages(src);
+        assert!(
+            found.iter().any(|m| m.contains("列表元素与标注 Function 不符")),
+            "List<Function> 里塞整数必须报错：{found:?}"
+        );
+    }
+
+    /// 过：返回标注位置（`=> [...]` 尾值）。
+    #[test]
+    fn return_annotation_reaches_a_list_literal() {
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nfn neg(a: Integer) -> Integer => 0 - a\nfn ops() -> List<Function> => [add, neg]\nprint(ops().length)\n";
+        let found = messages(src);
+        assert!(found.is_empty(), "-> List<Function> 的尾值列表不该报错：{found:?}");
+    }
+
+    /// 过：实参位置（形参标注 `List<Function>`）。
+    #[test]
+    fn parameter_annotation_reaches_a_list_argument() {
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nfn neg(a: Integer) -> Integer => 0 - a\nfn take(xs: List<Function>) -> Integer => xs.length\nprint(take([add, neg]))\n";
+        let found = messages(src);
+        assert!(found.is_empty(), "形参是 List<Function> 时实参列表不该报错：{found:?}");
+    }
+
+    /// 过：标注穿过 `Ok(...)` 抵达列表载荷（`Result<List<Function>, Text>`）。
+    #[test]
+    fn result_annotation_reaches_a_list_payload() {
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nfn neg(a: Integer) -> Integer => 0 - a\nlet r: Result<List<Function>, Text> = Ok([add, neg])\n";
+        let found = messages(src);
+        assert!(found.is_empty(), "Result<List<Function>, Text> 收列表载荷不该报错：{found:?}");
+    }
+
+    // 一条**没做**的，写在这里免得下次误以为已经覆盖：
+    //
+    //     let xs: List<List<Integer>> = [[1], ["a"]]   // 现在不报错
+    //
+    // 原因不在本次改动的这一侧：`List<List<Integer>>` 这个**标注本身**就解析不出来。
+    // `parse_type_primary` 按单字符 `>` 收尾泛型实参，而词法层把 `>>` 当成一个 token
+    // （它也是右移运算符），于是嵌套泛型在标注处就断了，check 拿到的是 Unknown，
+    // 一律放行。可对照：`let xs: List<List<Integer>> = 5` 同样不报错，
+    // 而 `let xs: List<Integer> = 5` 会报——差别只在标注有没有被解析出来。
+    //
+    // 修它要动 `parser.rs`（`>>` 在类型上下文里按两个 `>` 拆开），超出本任务边界；
+    // 修好之前，这里加任何断言都只是把洞换个地方藏。
+
+    /// 单元素列表与标注不符时只报一条：整体比较与逐元素比较不能各报一次。
+    #[test]
+    fn list_annotation_mismatch_is_reported_once() {
+        let found = messages("let xs: List<Integer> = [\"a\"]\n");
+        assert_eq!(found.len(), 1, "同一条错误只该报一次：{found:?}");
     }
 
     /// 过：实参位置同样认 `Function`（本条同时钉住另一条路径：形参标注 vs 传入值）。
