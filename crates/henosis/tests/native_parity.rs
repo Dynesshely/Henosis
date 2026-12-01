@@ -3539,6 +3539,46 @@ fn else_if_chain_runs_three_way() {
     run_three_way("else-if-chain", ELSE_IF_CHAIN);
 }
 
+/// `and` / `or` 是**短路**求值（eval 的 Binary 分支），LLVM 侧必须用基本块实现，
+/// 不能发 `and i1` / `or i1`——那会把右侧也求值一次。
+///
+/// 判据就是这条：右边在左边定局时**不能**有副作用，否则 `safeDiv(0)` 会除零。
+#[test]
+fn and_or_short_circuit_three_way() {
+    let src = "fn safeDiv(x: Integer) -> Integer => if x != 0 and 10 / x > 1 then 1 else 0\n\
+print(safeDiv(0))\n\
+print(safeDiv(5))\n\
+print(true and false)\n\
+print(true or false)\n\
+print(false or true)\n\
+print(not false and not true)\n";
+    // 解释器的期望先钉死：三路一致还不够，一致地错也是三路一致。
+    let expected = "0\n1\nfalse\ntrue\ntrue\nfalse\n";
+    assert_eq!(
+        henosis::eval::run(src).expect("解释器执行失败"),
+        expected,
+        "短路语义错了（右边被求值？）"
+    );
+    run_three_way("and-or-short-circuit", src);
+
+    // 短路最硬的判据是**副作用**：右边不该被求值（不能被「结果一致」蒙混过去）。
+    let side = "fn sideEffect() -> Boolean {\n\
+    print(\"被求值了\")\n\
+    return true\n\
+}\n\
+print(false and sideEffect())\n\
+print(true or sideEffect())\n\
+print(true and sideEffect())\n\
+print(false or sideEffect())\n";
+    let expected = "false\ntrue\n被求值了\ntrue\n被求值了\ntrue\n";
+    assert_eq!(
+        henosis::eval::run(side).expect("解释器执行失败"),
+        expected,
+        "解释器侧的短路输出变了"
+    );
+    run_three_way("and-or-side-effect", side);
+}
+
 /// `Text.length` 不是语言的一部分：文本长度必须按单位计数
 /// （`docs/stdlib/core/text.md` 只有 `count(.inGrapheme|.inByte|.inCodePoint)`）。
 /// 解释器以前给 `s.chars().count()`（code point 数），那是文档之外的第四种语义。

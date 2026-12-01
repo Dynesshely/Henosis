@@ -3696,6 +3696,15 @@ impl<'a> Generator<'a> {
         left: &Value,
         right: &Value,
     ) -> Result<(String, String), String> {
+        // `and` / `or` 是**短路**求值：右边在左边定局时根本不求值
+        // （`eval.rs` 的 Binary 分支、0028 §二·补·二、C 侧发 `&&` / `||`）。
+        //
+        // 所以这里**不能**走下面那条「先求值两边、再发一条指令」的路径：
+        // `and i1` / `or i1` 会把两边都算一遍，`x != 0 and 10 / x > 1`
+        // 在 x = 0 时会直接除零。必须先分流到基本块实现。
+        if matches!(op, crate::ir::BinOp::And | crate::ir::BinOp::Or) {
+            return self.emit_short_circuit(op, left, right);
+        }
         let (left_code, left_ty) = self.emit_value(left)?;
         let (right_code, right_ty) = self.emit_value(right)?;
         // `==` / `!=` 的跨族判决（语言层的相等是严格相等）：判据与 C 侧同一份
@@ -7311,6 +7320,76 @@ impl<'a> Generator<'a> {
             }
         }
         Ok((buffer, "i8*".to_string()))
+    }
+
+    /// 短路逻辑运算 `a and b` / `a or b`。
+    ///
+    /// 语义以解释器为准（`eval.rs` 的 Binary 分支）：`and` 左边为假、`or` 左边为真时
+    /// **右边不求值**。C 侧天然如此（`&&` / `||`），LLVM 没有等价的单条指令——
+    /// `and i1` / `or i1` 会把两侧都算一遍，那是**不同的程序**：
+    ///
+    /// ```henosis
+    /// fn safeDiv(x: Integer) -> Integer => if x != 0 and 10 / x > 1 then 1 else 0
+    /// print(safeDiv(0))   // 若右侧被求值，这里除零
+    /// ```
+    ///
+    /// 形状与 `emit_if_value` **同一条**：先把左值归一成 `i1`，按它分支，
+    /// 短路分支写常量、正常分支才求值右侧，两边都落到入口块里的同一个 scratch 槽，
+    /// 汇合后读回来。
+    ///
+    /// 为什么用槽而不是 `phi`：右侧求值自身还可能开基本块（嵌套的表达式 if、
+    /// 带 prelude 的调用、comptime），此时「算出值那条指令」所在块与「跳向汇合块」
+    /// 的块不是同一个，`phi` 要按真正的前驱块写 `[ 值, %前驱 ]`，得再追一次块名。
+    /// scratch 的 `alloca` 在入口块（指针支配所有块），落一次栈就没有支配问题。
+    ///
+    /// 结果类型固定 `i32`（语言层 Boolean 的表示，与比较运算一致），
+    /// 所以 `print(a and b)` 走 `hi_print_bool` 印 `true` / `false`。
+    fn emit_short_circuit(
+        &mut self,
+        op: crate::ir::BinOp,
+        left: &Value,
+        right: &Value,
+    ) -> Result<(String, String), String> {
+        use crate::ir::BinOp;
+        let is_and = op == BinOp::And;
+        let (left_code, left_ty) = self.emit_value(left)?;
+        // 左侧归一成 `i1`：`br` 只接受 `i1`，而布尔在 LLVM 里是 `i32`
+        // （列表元素还可能是 `i64`）。判据与 `if` 的条件**同一份**。
+        let flag = self.branch_flag(left_code, &left_ty)?;
+        self.block_seq += 1;
+        let decide_label = format!("scrhs{}", self.block_seq);
+        self.block_seq += 1;
+        let short_label = format!("scshort{}", self.block_seq);
+        self.block_seq += 1;
+        let end_label = format!("scend{}", self.block_seq);
+        let slot = self.scratch("i32");
+        // `and`：左边真才要算右边；`or`：左边假才要算右边。
+        if is_and {
+            self.line(format!(
+                "br i1 {flag}, label %{decide_label}, label %{short_label}"
+            ));
+        } else {
+            self.line(format!(
+                "br i1 {flag}, label %{short_label}, label %{decide_label}"
+            ));
+        }
+        self.line(format!("{short_label}:"));
+        // 短路分支的结果就是左侧的定局值：and → false(0)，or → true(1)。
+        let short_value = if is_and { "0" } else { "1" };
+        self.line(format!("store i32 {short_value}, i32* {slot}"));
+        self.line(format!("br label %{end_label}"));
+        self.line(format!("{decide_label}:"));
+        let (right_code, right_ty) = self.emit_value(right)?;
+        // 与解释器同口径：右侧先读成布尔（`truthy().unwrap_or(false)`），
+        // 再落成 i32 的 0 / 1——不能把右侧原值直接当结果（`1 and 2` 不是 2）。
+        let right_flag = self.branch_flag(right_code, &right_ty)?;
+        let widened = self.temp();
+        self.line(format!("{widened} = zext i1 {right_flag} to i32"));
+        self.line(format!("store i32 {widened}, i32* {slot}"));
+        self.line(format!("br label %{end_label}"));
+        self.line(format!("{end_label}:"));
+        let out = self.load_slot("i32", &slot);
+        Ok((out, "i32".to_string()))
     }
 
     /// 表达式 if（`if c then a else b`）：两个分支各在自己的基本块里求值，
