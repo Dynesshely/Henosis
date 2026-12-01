@@ -3647,6 +3647,19 @@ impl Generator {
                 "({{ hi_map {holder} = {arg_code}; hi_print_map_fields({holder}.len, {holder}.keys, {holder}.values, {printer}); 0; }}); hi_nl();"
             ));
         }
+        // 值槽列表的元素（`xs[i]`，xs: List<Number> / List<Boolean>）：**按标签印**，
+        // 不按声明的 V。拓宽后的容器里元素带着 Integer 标签，按 V 用
+        // hi_print_float 会把 1 印成 1.0（`fn f(xs: List<Number>) -> Text => "{xs[0]}"`
+        // 实测就是这样，解释器印 1）。判据在运行时那一处（hi_print_val_display）。
+        if let Value::Load(place) | Value::Index(place) = &arg.value {
+            if let Some((base_code, index_code)) = self.vlist_element_parts(place)? {
+                let slot = self.fresh_temp();
+                let index = self.fresh_temp();
+                return Ok(format!(
+                    "({{ hi_vlist {slot} = {base_code}; hi_int {index} = {index_code}; hi_print_val_display(&{slot}.items[{index}]); }}); hi_nl();"
+                ));
+            }
+        }
         // 打印函数按**实参类型**选：字面量直接看，读槽看槽的 C 类型。
         let printed = match &arg.value {
             Value::Literal(Literal::Int(_)) => "hi_print_int",
@@ -5498,8 +5511,11 @@ impl Generator {
         let name = format!("hi_valprint_{}", self.val_printers.len());
         self.val_printer_prototypes
             .push(format!("static void {name}(const hi_val *v);"));
+        // **按标签印**，不按声明的 V：拓宽后的容器里元素带着 Integer 标签，
+        // 按 V 用 hi_print_float 会把 1 印成 1.0（与解释器差一层）。
+        // 判据在运行时那一处（`hi_print_val_display`），与解释器 Value::Display 同口径。
         self.val_printer_defs.push(format!(
-            "static void {name}(const hi_val *v) {{\n    hi_print_float(hi_val_number_of(v));\n}}\n"
+            "static void {name}(const hi_val *v) {{\n    hi_print_val_display(v);\n}}\n"
         ));
         self.val_printers.insert(key.to_string(), name.clone());
         Ok(name)
@@ -7243,6 +7259,24 @@ impl Generator {
         }
     }
 
+    /// `xs[i]` 是 `hi_vlist` 的元素时，交出 (容器表达式, 下标表达式)。
+    ///
+    /// 打印 / 插值**不能**走解箱后的载荷：解箱按声明的 V 选函数，而拓宽后的
+    /// 容器里元素带着 Integer 标签，`fn f(xs: List<Number>) -> Text => "{xs[0]}"`
+    /// 与 `f([1, 2])` 会印出 `1.0`（解释器是 `1`）。所以这两条路要拿到值槽本身，
+    /// 交给按标签分派的 `hi_print_val_display` / `hi_fmt_val_display`。
+    fn vlist_element_parts(&mut self, place: &Place) -> Result<Option<(String, String)>, String> {
+        let Place::Index(base, index) = place else {
+            return Ok(None);
+        };
+        if self.place_ctype(base).as_deref() != Some("hi_vlist") {
+            return Ok(None);
+        }
+        let base_code = self.emit_place(base)?;
+        let index_code = self.emit_value(index)?;
+        Ok(Some((base_code, index_code)))
+    }
+
     /// 值槽列表（`hi_vlist`）元素的**载荷** C 类型（`hi_int` / `hi_float` / `int` …）。
     ///
     /// 两条来源，缺一不可：
@@ -7408,6 +7442,20 @@ impl Generator {
                 String::new(),
                 format!("hi_fmt_str({slot}, \"null\");"),
             ));
+        }
+        // 值槽列表的元素（`xs[i]`）：**按标签格式化**，不按声明的 V——见
+        // `vlist_element_parts` 与运行时的 `hi_fmt_val_display`。
+        if let Value::Load(place) | Value::Index(place) = value {
+            if let Some((base_code, index_code)) = self.vlist_element_parts(place)? {
+                // `decl` 与 `stmt` 都会做 `{t}` → fmt 池槽的替换（见调用方），
+                // 所以第一个实参必须是 `{t}`，不能是容器本身。
+                let holder = self.fresh_temp();
+                let index = self.fresh_temp();
+                return Ok((
+                    format!("hi_vlist {holder} = {base_code}; hi_int {index} = {index_code};"),
+                    format!("hi_fmt_val_display({{t}}, &{holder}.items[{index}]);"),
+                ));
+            }
         }
         // 可选值：先求值成聚合（`Map.get` 的值形态是裸载荷，这里临时构造一次）。
         let (code, ty) = match self.option_print_ctype(value)? {
