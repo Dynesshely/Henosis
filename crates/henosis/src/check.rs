@@ -6,6 +6,18 @@ use crate::parser::{Node, NodeKind, ParseResult};
 use crate::symbols::{Resolution, SymbolTable, resolve};
 use std::collections::{HashMap, HashSet};
 
+/// `Text.length` 的拒绝文案。
+///
+/// 这不是「还没实现」——`docs/stdlib/core/text.md` 只登记了按单位计数
+/// （`count(.inGrapheme)` / `.inByte` / `.inCodePoint`），**没有** `length`。
+/// 解释器以前对文本给 `s.chars().count()`（**code point 数**），既不是字节数
+/// （`"héllo"` = 6）也不是 grapheme 数（= 5 只在这一个例子里恰好相等）——
+/// 那是文档三个单位之外的第四种语义。与其把歧义固化成语言特性，不如明确拒绝
+/// 并指名三种单位。四个消费方（check / eval / ir_to_c / ir_to_llvm）共用这一句，
+/// 保证三路报的是同一件事。
+pub const TEXT_LENGTH_MESSAGE: &str =
+    "类型 String 没有成员 length：文本长度必须按单位计数，用 .count(.inByte) / .count(.inGrapheme) / .count(.inCodePoint)";
+
 /// 任何类型上都不会报错的成员：语言内建或标准库约定。
 const UNIVERSAL_MEMBERS: &[&str] = &[
     "clone", "to", "format", "length", "isEmpty", "toString", "equals", "hash", "okOr", "map",
@@ -1180,6 +1192,22 @@ fn check_member(
         });
         return;
     }
+    // `Text` 没有 `.length`：`length` 在 UNIVERSAL_MEMBERS 里（集合类的通用成员），
+    // 但字符串不是集合——文本长度**必须按单位**（见 `TEXT_LENGTH_MESSAGE` 的说明）。
+    // 这条要放在 UNIVERSAL_MEMBERS **之前**，否则通用成员的放行会把它整个盖掉。
+    if member == "length" {
+        if let Some(ty) = type_of(receiver, table, types, vars, pattern_bindings) {
+            if matches!(ty.as_str(), "Text" | "String" | "string") {
+                errors.push(CheckError {
+                    start: node.start,
+                    end: node.end,
+                    code: CheckCode::UnknownMember,
+                    message: TEXT_LENGTH_MESSAGE.into(),
+                });
+                return;
+            }
+        }
+    }
     if UNIVERSAL_MEMBERS.contains(&member) {
         return;
     }
@@ -1783,6 +1811,27 @@ mod tests {
         errors_of(src).into_iter().map(|e| e.message).collect()
     }
 
+    // ---- 文本长度（缺口的「明确报错」一侧）----
+
+    /// `Text` 没有 `.length`：`docs/stdlib/core/text.md` 只登记了
+    /// `count(.inGrapheme)` / `.inByte` / `.inCodePoint`。
+    /// 列表 / 映射的 `.length`（`Countable`）不受影响。
+    #[test]
+    fn text_has_no_length_but_lists_and_maps_do() {
+        let msgs = messages("print(\"hello\".length)\n");
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert!(msgs[0].contains(".count(.inByte)"), "{msgs:?}");
+
+        let msgs = messages("let s: String = \"héllo\"\nprint(s.length)\n");
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert!(msgs[0].contains(".count(.inGrapheme)"), "{msgs:?}");
+
+        let msgs = messages(
+            "let xs: List<Integer> = [1, 2]\nprint(xs.length)\nlet m = {\"a\": 1}\nprint(m.length)\n",
+        );
+        assert!(msgs.is_empty(), "{msgs:?}");
+    }
+
     // ---- 元组解构（0004「元组」）----
 
     /// 个数不匹配必须在**编译期**报，文案指出期望几个、给了几个。
@@ -1978,10 +2027,12 @@ mod tests {
     }
 
     /// 白名单：`.length` 这类通用成员对所有类型都成立，不许因为「表里没有」被拒。
+    ///
+    /// **文本是例外**：`Text` 没有 `.length`（见 `text_has_no_length_but_lists_and_maps_do`）。
+    /// 这个用例以前拿 `"abc".length` 当「合法成员」的证据——那正是把歧义当成成的缺陷。
     #[test]
     fn universal_member_stays_allowed_on_builtin_types() {
         for src in [
-            "print(\"abc\".length)\n",
             "let xs = [1, 2, 3]\nprint(xs.length)\n",
             "print(\"a,b\".split(\",\"))\n",
             "print(\"x\".to(.upper))\n",
@@ -3598,7 +3649,8 @@ fn tail_expression(body: &Node) -> Option<&Node> {
 fn builtin_member_vty(receiver: &Vty, member: &str) -> Vty {
     match (receiver, member) {
         (_, "length") => match receiver {
-            Vty::List(_) | Vty::Map(_, _) | Vty::Text | Vty::Tuple(_) => Vty::Int,
+            // 文本**不在**这里：`Text.length` 不是语言的一部分（见 TEXT_LENGTH_MESSAGE）。
+            Vty::List(_) | Vty::Map(_, _) | Vty::Tuple(_) => Vty::Int,
             _ => Vty::Unknown,
         },
         (Vty::List(inner), "get") => (**inner).clone(),

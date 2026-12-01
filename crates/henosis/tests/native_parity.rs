@@ -3539,6 +3539,34 @@ fn else_if_chain_runs_three_way() {
     run_three_way("else-if-chain", ELSE_IF_CHAIN);
 }
 
+/// `Text.length` 不是语言的一部分：文本长度必须按单位计数
+/// （`docs/stdlib/core/text.md` 只有 `count(.inGrapheme|.inByte|.inCodePoint)`）。
+/// 解释器以前给 `s.chars().count()`（code point 数），那是文档之外的第四种语义。
+#[test]
+fn text_length_is_rejected_three_way() {
+    for src in [
+        "print(\"hello\".length)\n",
+        "let s: String = \"héllo\"\nprint(s.length)\n",
+    ] {
+        let error = henosis::eval::run(src).expect_err("解释器必须拒绝文本长度");
+        assert!(
+            error.message.contains(".count(.inByte)"),
+            "解释器的措辞变了：{}",
+            error.message
+        );
+        let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
+        let c = henosis::ir_to_c::compile(&mir).expect_err("C 后端必须拒绝文本长度");
+        assert!(c.contains(".count(.inByte)"), "C 侧措辞变了：{c}");
+        let ll = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 后端必须拒绝文本长度");
+        assert!(ll.contains(".count(.inByte)"), "LLVM 侧措辞变了：{ll}");
+    }
+    // 别修坏：集合的 `.length` 仍然三路可用。
+    run_three_way(
+        "text-length-ok",
+        "let xs: List<Integer> = [1, 2, 3]\nprint(xs.length)\nlet m = {\"a\": 1}\nprint(m.length)\nlet parts: List<String> = [\"a\"]\nprint(parts.length)\n",
+    );
+}
+
 #[test]
 fn interface_default_is_not_inherited_across_an_unrelated_chain() {
     let src = "interface I {\n    fn twice() -> Text => \"t-default\"\n}\n\nclass Other implements I { }\nclass Base { }\nclass S extends Base { }\n\nprint(S().twice())\n";

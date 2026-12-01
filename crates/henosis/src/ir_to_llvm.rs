@@ -8296,6 +8296,12 @@ impl<'a> Generator<'a> {
                     ));
                     return Ok((pointer, field_ty.to_string()));
                 }
+                // `Text.length` 不是语言的一部分（`text.md` 只有 `count(.in*)`）。
+                // 必须在落到「基座不是记录 / 类」那条泛化报错**之前**说清楚，
+                // 否则用户只看到「尚未支持字段访问 length」，会以为是我们没做。
+                if name == "length" && base_ty == "i8*" {
+                    return Err(crate::check::TEXT_LENGTH_MESSAGE.to_string());
+                }
                 // 容器的 .length：列表与映射的布局都是 `{ i64 长度, ... }`，
                 // 长度恒在第 0 槽。
                 if name == "length"
