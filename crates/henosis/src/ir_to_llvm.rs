@@ -2380,7 +2380,11 @@ impl<'a> Generator<'a> {
                 let target = self.current_return.clone();
                 match (value, target) {
                     (Some(value), Some(target)) => {
-                        let (code, ty) = self.emit_value(value)?;
+                        // 目标在**求值前**交下去：`return if c then 1 else null` 的返回类型
+                        // 是 `Integer?` 时，两支必须在 `%hi_opt_int` 上汇合，
+                        // 否则 `else null` 会在 `i64` 上落位、报 `null -> i64`。
+                        // 与 `emit_decl` 的可空分支同一条判据（见 `emit_value_into`）。
+                        let (code, ty) = self.emit_value_into(value, &target)?;
                         let code = self.coerce_value(Some(value), code, &ty, &target)?;
                         if target == "void" {
                             self.line("ret void".to_string());
@@ -2512,6 +2516,33 @@ impl<'a> Generator<'a> {
         let name = self.slot_name(slot);
         match init {
             Some(value) => {
+                // **可空目标 + 分支汇合**：目标必须在求值**之前**交下去。
+                //
+                // `let x: Integer? = if false then 1 else null` 的两支是
+                // `1`（`i64`）与 `null`（`"null"`）。按旧路先求值，两支会在
+                // `i64` 上汇合，`null -> i64` 当场报错——那是本任务在 LLVM 侧的原始形态。
+                //
+                // 判据刻意收窄成「hint 是可空聚合 且 值是 If / Match」：
+                // - 只有这一种形态需要把目标推进汇合处；
+                // - 其余（普通 if 两支同为 Integer、列表反超 i64 兜底、空容器换壳…）
+                //   一律走下面的旧路径，**不引入新风险**。
+                //
+                // 为什么不在这里重发：LLVM 的 `emit_value` 会追加 SSA 行，
+                // 重发一遍等于分支体执行两次（C 侧能重发是因为那边只返回字符串）。
+                if let (Some(target), Value::If { .. } | Value::Match { .. }) =
+                    (hint.as_deref(), value)
+                {
+                    if Self::optional_payload(target).is_some() {
+                        let target = target.to_string();
+                        let (code, _) = self.emit_value_into(value, &target)?;
+                        self.slot_llvm_types.insert(slot.0, target.clone());
+                        self.declared.insert(slot.0);
+                        self.note_container_value(slot, value);
+                        self.entry_alloca(&name, &target);
+                        self.line(format!("store {target} {code}, {target}* {name}"));
+                        return Ok(());
+                    }
+                }
                 let (code, value_ty) = self.emit_value(value)?;
                 let ty = match hint {
                     // `i64` 是「MIR 只到 Integer 这一层」的兜底：`let ps = Math.primes(20)`
@@ -3678,12 +3709,12 @@ impl<'a> Generator<'a> {
                 then_value,
                 else_value,
                 ..
-            } => self.emit_if_value(cond, then_value, else_value),
+            } => self.emit_if_value(cond, then_value, else_value, None),
             // 值位置的 switch：与语句位置共用分支判定与载荷绑定，只是分支体
             // 写成「存进结果槽」而不是「按返回类型 ret」（见 `emit_match_value`）。
             Value::Match {
                 scrutinee, arms, ..
-            } => self.emit_match_value(scrutinee, arms),
+            } => self.emit_match_value(scrutinee, arms, None),
             other => Err(format!("ir_to_llvm 尚未支持的值：{other:?}")),
         }
     }
@@ -4282,6 +4313,24 @@ impl<'a> Generator<'a> {
                 None => return Ok("zeroinitializer".to_string()),
                 Some(Value::Literal(Literal::Null)) => {
                     return Ok("zeroinitializer".to_string());
+                }
+                // **分支汇合形态不在这里处理**：`coerce_value` 拿到的 `code` 已经
+                // 求值完了，而在 LLVM 侧「求值」是**会追加 SSA 行**的副作用——
+                // 这里重发一遍 If / Match 会让分支体执行两次（有副作用时直接错，
+                // 没副作用时也是冗余代码）。C 侧可以重发，是因为那边 `emit_value`
+                // 只返回字符串、不写发射流。
+                //
+                // 目标必须在**求值之前**交下去，见 `emit_value_into`。
+                // 走到这里还带着 `If` / `Match` 就说明那条入口没接住——那是缺口，
+                // 明确报错而不是包壳（包壳对 `null` 就是 `null -> i64`）。
+                Some(value @ (Value::If { .. } | Value::Match { .. })) => {
+                    if from == to {
+                        return Ok(code);
+                    }
+                    return Err(format!(
+                        "ir_to_llvm 的内部缺口：值位置的分支汇合（{value:?}）没有在求值前拿到目标类型 \
+                         `{to}`。分支汇合必须走 `emit_value_into`，不能在求值之后再套壳"
+                    ));
                 }
                 Some(_) => {
                     if from == to {
@@ -7675,6 +7724,7 @@ impl<'a> Generator<'a> {
         cond: &Value,
         then_value: &Value,
         else_value: &Value,
+        target: Option<&str>,
     ) -> Result<(String, String), String> {
         let (condition, condition_ty) = self.emit_value(cond)?;
         let flag = self.branch_flag(condition, &condition_ty)?;
@@ -7687,20 +7737,112 @@ impl<'a> Generator<'a> {
         self.line(format!(
             "br i1 {flag}, label %{then_label}, label %{else_label}"
         ));
+        // 汇合处的目标类型：**落位点给的**（`let x: Integer? = if …` 里的 `Integer?`），
+        // 没给才退回「then 分支实测出来的类型」。
+        //
+        // 有了目标，两支都走收口 `coerce_value`——可空目标于是落成
+        // `%hi_opt_*` 聚合（`null` → `zeroinitializer`、非空值 → `insertvalue`），
+        // 而不是先在 `i64` 上汇合、再把汇合结果包一层。后者对 `else null` 就是
+        // 直接报 `null -> i64`——比 C 侧的静默印 0 好，但同样是缺口。
+        //
+        // 这就是 `9d4aaf7` 那条「落位点知道目标」的思路搬到分支汇合处：
+        // 与 C 侧 `coerce_to_ctype` / `emit_if_value` 同一判据、同一形状。
         self.line(format!("{then_label}:"));
         let (then_code, then_ty) = self.emit_value(then_value)?;
+        let out_ty = match target {
+            Some(target) => target.to_string(),
+            None => then_ty.clone(),
+        };
+        let then_code = self.land_branch_value(then_code, &then_ty, &out_ty, then_value)?;
         // `scratch` 只往入口块的 alloca 缓冲里追加一行，任何块里调用都安全。
-        let slot = self.scratch(&then_ty);
-        self.line(format!("store {then_ty} {then_code}, {then_ty}* {slot}"));
+        let slot = self.scratch(&out_ty);
+        self.line(format!("store {out_ty} {then_code}, {out_ty}* {slot}"));
         self.line(format!("br label %{end_label}"));
         self.line(format!("{else_label}:"));
         let (else_code, else_ty) = self.emit_value(else_value)?;
-        let else_code = self.promote(else_code, &else_ty, &then_ty)?;
-        self.line(format!("store {then_ty} {else_code}, {then_ty}* {slot}"));
+        let else_code = self.land_branch_value(else_code, &else_ty, &out_ty, else_value)?;
+        self.line(format!("store {out_ty} {else_code}, {out_ty}* {slot}"));
         self.line(format!("br label %{end_label}"));
         self.line(format!("{end_label}:"));
-        let out = self.load_slot(&then_ty, &slot);
-        Ok((out, then_ty))
+        let out = self.load_slot(&out_ty, &slot);
+        Ok((out, out_ty))
+    }
+
+    /// 求值一个值，**在求值前**把落位点的目标类型交下去。
+    ///
+    /// 这是 LLVM 侧的 `ir_to_c::coerce_to_ctype` 的对应物，但形状必须不同：
+    /// C 侧能「先求值、发现形状不对再重发」，LLVM 侧不能——`emit_value` 会往
+    /// 当前基本块追加 SSA 行，重发等于让分支体执行两次（有副作用时直接错）。
+    ///
+    /// 所以判据要**在求值之前**判：
+    ///
+    /// - 值是 `If` / `Match`（分支汇合）：把 `target` 直接传进汇合处，
+    ///   每一支各自落成目标类型；
+    /// - 其余值：照常求值，再交给 `coerce_value`（那里的判据一条不少）。
+    ///
+    /// 缺这一层的话，`let x: Integer? = if false then 1 else null` 会在
+    /// `i64` 上汇合，`else null` 当场报 `null -> i64`——本任务在 LLVM 侧的原始形态。
+    fn emit_value_into(
+        &mut self,
+        value: &Value,
+        target: &str,
+    ) -> Result<(String, String), String> {
+        match value {
+            Value::If {
+                cond,
+                then_value,
+                else_value,
+                ..
+            } => self.emit_if_value(cond, then_value, else_value, Some(target)),
+            Value::Match { scrutinee, arms, .. } => {
+                self.emit_match_value(scrutinee, arms, Some(target))
+            }
+            _ => {
+                let (code, ty) = self.emit_value(value)?;
+                let code = self.coerce_value(Some(value), code, &ty, target)?;
+                Ok((code, target.to_string()))
+            }
+        }
+    }
+
+    /// 一个分支值落进**汇合处的目标类型**（`if` / `switch` 的值位置共用）。
+    ///
+    /// 两条约束：
+    ///
+    /// 1. 走收口 `coerce_value`，不各写一份提升——`coerce_value` 里已含
+    ///    「目标可空 → `zeroinitializer` / `insertvalue`」与「空容器换壳」
+    ///    「列表加宽」三条判据；
+    /// 2. 分支本身是 `If` / `Match` 时**把目标传下去**，不先求值再包壳：
+    ///    后者正是 C 侧那个「`has` 恒为 1」的形状（把已汇合的标量套进聚合）。
+    ///    `emit_value` 对 `If` / `Match` 的发射是纯 SSA 追加，重发不会产生
+    ///    重复求值——函数体已经整体重发一次，这里只是把目标换掉。
+    fn land_branch_value(
+        &mut self,
+        code: String,
+        from: &str,
+        to: &str,
+        value: &Value,
+    ) -> Result<String, String> {
+        if from == to {
+            return Ok(code);
+        }
+        match value {
+            Value::If {
+                cond,
+                then_value,
+                else_value,
+                ..
+            } => {
+                let (nested, ty) = self.emit_if_value(cond, then_value, else_value, Some(to))?;
+                return Ok(self.promote(nested, &ty, to)?);
+            }
+            Value::Match { scrutinee, arms, .. } => {
+                let (nested, ty) = self.emit_match_value(scrutinee, arms, Some(to))?;
+                return Ok(self.promote(nested, &ty, to)?);
+            }
+            _ => {}
+        }
+        self.coerce_value(Some(value), code, from, to)
     }
 
     /// union 变体 → 枚举值（按出现顺序从 0 编号，与 C 后端的 `variants` 同一口径）。
@@ -8114,6 +8256,7 @@ impl<'a> Generator<'a> {
         &mut self,
         scrutinee: &Value,
         arms: &[crate::ir::MatchArm],
+        target: Option<&str>,
     ) -> Result<(String, String), String> {
         if arms.is_empty() {
             return Err("ir_to_llvm 的值位置 switch 没有分支".to_string());
@@ -8198,14 +8341,31 @@ impl<'a> Generator<'a> {
                 ));
             };
             let (body_code, body_ty) = self.emit_value(value)?;
-            match (&out_ty, &out_slot) {
+            // 结果类型**优先用落位点给的目标**：`let x: Integer? = switch …` 的两支
+            // 可能是 `1`（`i64`）与 `null`（`"null"`）。没有目标时先在 `i64` 上汇合，
+            // `null -> i64` 会明确报错（比 C 侧的静默印 0 好，但同样是缺口）。
+            let branch_target = target
+                .map(|target| target.to_string())
+                .or_else(|| out_ty.clone());
+            match (&branch_target, &out_slot) {
                 (Some(target), Some(slot)) => {
-                    let promoted = self.promote(body_code, &body_ty, target)?;
+                    let target = target.clone();
+                    let slot = slot.clone();
+                    let promoted = self.land_branch_value(body_code, &body_ty, &target, value)?;
                     self.line(format!("store {target} {promoted}, {target}* {slot}"));
                 }
-                _ => {
-                    // 第一支定结果类型：语言层要求各分支同类型（解释器也这么判），
-                    // 所以这里不做跨族兼容，提升不了由 `promote` 明确报错。
+                (Some(target), None) => {
+                    // 第一支定结果类型：有目标时目标说了算，否则取本支实测类型
+                    // （语言层要求各分支同类型，解释器也这么判，提升不了由
+                    // `land_branch_value` 明确报错）。
+                    let target = target.clone();
+                    let landed = self.land_branch_value(body_code, &body_ty, &target, value)?;
+                    let slot = self.scratch(&target);
+                    self.line(format!("store {target} {landed}, {target}* {slot}"));
+                    out_ty = Some(target);
+                    out_slot = Some(slot);
+                }
+                (None, _) => {
                     let slot = self.scratch(&body_ty);
                     self.line(format!("store {body_ty} {body_code}, {body_ty}* {slot}"));
                     out_ty = Some(body_ty);
