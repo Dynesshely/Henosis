@@ -3479,6 +3479,66 @@ fn inherited_interface_default_body_calls_its_sibling_three_way() {
 ///
 /// `Other` 实现了 `I`，但 `S extends Base` 与那条链毫无关系——
 /// 三路都必须拒绝，且不能一边拒绝一边静默给出别的值。
+
+/// `else if` 多路分支：三路（解释器 / C / LLVM）输出必须逐字节一致。
+///
+/// 覆盖面：四层链**每条分支都走一遍**（归属不对时只有第一支的 10 会被打印），
+/// 以及 `else if` 与「`else` 里嵌 `if`」两种写法在同一个程序里混用。
+const ELSE_IF_CHAIN: &str = r#"fn pick(a: Integer, b: Integer, c: Integer, d: Integer) -> Integer {
+    if a == 1 {
+        10
+    } else if b == 1 {
+        20
+    } else if c == 1 {
+        30
+    } else {
+        40
+    }
+}
+
+fn single-line(n: Integer) -> Text {
+    if n < 0 { "neg" } else if n == 0 { "zero" } else if n < 10 { "small" } else { "big" }
+}
+
+fn nested(n: Integer) -> Text {
+    if n < 0 {
+        "neg"
+    } else if n == 0 {
+        "zero"
+    } else {
+        if n < 10 { "small" } else { "big" }
+    }
+}
+
+fn main() {
+    print(pick(1, 0, 0, 0))
+    print(pick(0, 1, 0, 0))
+    print(pick(0, 0, 1, 0))
+    print(pick(0, 0, 0, 1))
+    print(pick(0, 0, 0, 0))
+    print(single-line(-3))
+    print(single-line(0))
+    print(single-line(5))
+    print(single-line(50))
+    print(nested(-3))
+    print(nested(0))
+    print(nested(5))
+    print(nested(50))
+}
+"#;
+
+#[test]
+fn else_if_chain_runs_three_way() {
+    // 解释器的期望输出先钉死：三路一致还不够，**一致地错**也是三路一致。
+    let expected = "10\n20\n30\n40\n40\nneg\nzero\nsmall\nbig\nneg\nzero\nsmall\nbig\n";
+    assert_eq!(
+        henosis::eval::run(ELSE_IF_CHAIN).expect("解释器执行失败"),
+        expected,
+        "else if 的分支归属错了"
+    );
+    run_three_way("else-if-chain", ELSE_IF_CHAIN);
+}
+
 #[test]
 fn interface_default_is_not_inherited_across_an_unrelated_chain() {
     let src = "interface I {\n    fn twice() -> Text => \"t-default\"\n}\n\nclass Other implements I { }\nclass Base { }\nclass S extends Base { }\n\nprint(S().twice())\n";

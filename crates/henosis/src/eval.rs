@@ -7730,6 +7730,49 @@ print(pair()[0])
         assert_eq!(out(src), "0:1\n1:3\n");
     }
 
+
+    /// `else if` 多路分支：**分支归属**必须正确，不能全走第一支。
+    ///
+    /// 这里连四层：`if a { 1 } else if b { 2 } else if c { 3 } else { 4 }`。
+    /// 以前 `else if` 根本解析不出来（`if` 是语句不是表达式），四层只可能是四个独立 if
+    /// 全走第一支；现在第三子是 If 节点，归属由每一层自己的条件决定。
+    #[test]
+    fn else_if_chain_picks_the_right_branch() {
+        let src = "fn pick(a: Integer, b: Integer, c: Integer, d: Integer) -> Integer {
+    if a == 1 { 10 } else if b == 1 { 20 } else if c == 1 { 30 } else { 40 }
+}
+print(pick(1, 0, 0, 0))
+print(pick(0, 1, 0, 0))
+print(pick(0, 0, 1, 0))
+print(pick(0, 0, 0, 1))
+print(pick(0, 0, 0, 0))
+";
+        assert_eq!(out(src), "10\n20\n30\n40\n40\n");
+    }
+
+    /// `else if` 与「`else` 里嵌 `if`」两种写法等价——正是这两种写法曾经一个能跑一个不能。
+    #[test]
+    fn else_if_matches_the_nested_form() {
+        let via_else_if = "fn kind(n: Integer) -> Text {
+    if n < 0 { \"neg\" } else if n == 0 { \"zero\" } else { \"pos\" }
+}
+print(kind(-1))
+print(kind(0))
+print(kind(1))
+";
+        let via_nested = "fn kind(n: Integer) -> Text {
+    if n < 0 { \"neg\" } else {
+        if n == 0 { \"zero\" } else { \"pos\" }
+    }
+}
+print(kind(-1))
+print(kind(0))
+print(kind(1))
+";
+        assert_eq!(out(via_else_if), "neg\nzero\npos\n");
+        assert_eq!(out(via_else_if), out(via_nested));
+    }
+
     // ---- 函数当值（`let f = add`，见 task-82）----
 
     /// 基本形态：函数当值之后按名字调用，与直接调用同一结果。
