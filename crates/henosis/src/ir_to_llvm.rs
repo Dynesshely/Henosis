@@ -4313,6 +4313,22 @@ impl<'a> Generator<'a> {
                 let Some(argument) = args.first() else {
                     return Err("print 需要至少一个实参".to_string());
                 };
+                // 值槽列表的元素（`xs[i]`，xs: List<Number> / List<Boolean>）：
+                // **按标签印，不按声明的 V**。与 `print(xs)` 的元素打印器同一判据
+                // （运行时 `hi_print_val_display`），C 侧 `emit_print` 的
+                // `vlist_element_parts` 分支也是这一条。
+                //
+                // 走下面那条普通路径会先按元素 V 解箱（Number → `double`），整数元素
+                // 于是印成 2.0 而解释器是 2。
+                if let Some(element) = self.vlist_element_pointer(&argument.value)? {
+                    self.declare("declare void @hi_print_val_display(%hi_val*)");
+                    self.line(format!(
+                        "call void @hi_print_val_display(%hi_val* {element})"
+                    ));
+                    self.declare("declare void @hi_nl()");
+                    self.line("call void @hi_nl()".to_string());
+                    return Ok(("0".to_string(), "i32".to_string()));
+                }
                 let (code, ty) = self.emit_value(&argument.value)?;
                 // 按实参类型选打印函数（`hi_print_str` / `hi_print_int` /
                 // `hi_print_float`），与 C 后端的打印器家族对应。
