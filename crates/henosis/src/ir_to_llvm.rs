@@ -2987,14 +2987,17 @@ impl<'a> Generator<'a> {
         body: &Block,
     ) -> Result<(), String> {
         let (code, ty) = self.emit_value(iterable)?;
-        if ty != "%hi_ilist" {
+        // 元素类型从容器类型定：`%hi_ilist` → `i64`，`%hi_slist` → `i8*`
+        // （`list_parts` 是「容器 → (长度, 元素指针, 元素类型)」的唯一判决点，
+        // 下面整段循环体已经按 `element_ty` 泛化，不需要第二份实现）。
+        if ty != "%hi_ilist" && ty != "%hi_slist" {
             return Err(format!(
-                "ir_to_llvm 的 for 只支持整数列表迭代（实际类型 {ty}）"
+                "ir_to_llvm 的 for 只支持整数列表与字符串列表迭代（实际类型 {ty}）"
             ));
         }
         // 长度与元素指针都是当前块里的临时量，它们支配后续的循环块，所以直接当值用；
         // 只有计数器与两个绑定槽要落 `alloca`（循环体内分配会让栈每轮增长）。
-        let (length, items, element_ty) = self.list_parts("%hi_ilist", &code)?;
+        let (length, items, element_ty) = self.list_parts(&ty, &code)?;
         self.loop_seq += 1;
         let counter = format!("%forc{}", self.loop_seq);
         self.entry_alloca(&counter, "i64");
@@ -10511,16 +10514,17 @@ mod tests {
     /// 说不清就报错，不许静默降级。
     #[test]
     fn unsupported_construct_is_rejected_loudly() {
-        // 用真正还没支持的构造：**文本列表的 `for` 迭代**。
+        // 用真正还没支持的构造：**值槽列表（`List<Number>`）的 `for` 迭代**。
         //
-        // 这条测试换过四次反例——先是列表字面量、再是映射字面量、再是 comptime、
-        // 再是闭包（`09-lambdas`），每次都是「那个构造落地那天测试变红」。
+        // 这条测试换过五次反例——先是列表字面量、再是映射字面量、再是 comptime、
+        // 再是闭包（`09-lambdas`）、再是文本列表（`%hi_slist`，已落地）。
+        // 每次都是「那个构造落地那天测试变红」。
         // 规则不变：换一个**还没做**的，**不要**把断言改松，它的价值全在「真的报错」。
         //
-        // 文本列表迭代在 C 后端同样没有生成器（`ir_to_c` 的 for 只认 `hi_ilist`），
+        // 值槽列表在 C 后端同样没有生成器（`ir_to_c` 的 for 明确拒绝 `hi_vlist`），
         // 所以它是两个原生后端**共同**的缺口，不会因为某一侧落地就悄悄失效。
         let mir = crate::lower::lower_source(
-            "let xs = [\"a\", \"b\"]\nfor s in xs {\n    print(s)\n}",
+            "let xs: List<Number> = [1.5, 2.5]\nfor x in xs {\n    print(x)\n}",
         )
         .expect("下降失败");
         let error = compile(&mir).expect_err("应当报错");

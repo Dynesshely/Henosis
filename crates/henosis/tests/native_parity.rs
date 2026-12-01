@@ -3539,6 +3539,25 @@ fn else_if_chain_runs_three_way() {
     run_three_way("else-if-chain", ELSE_IF_CHAIN);
 }
 
+/// 字符串列表的 `for`：C 侧以前把接收者一律声明成 `hi_ilist`（实际值是 `hi_slist`），
+/// LLVM 侧的 `for` 只认 `%hi_ilist`。两处都不再靠「元素恒为整数」的假设。
+#[test]
+fn string_list_for_runs_three_way() {
+    let src = "let xs: List<String> = [\"a\", \"b\"]\n\
+for x in xs { print(x) }\n\
+for x in [\"c\", \"d\"] { print(x) }\n\
+let parts = \"x,y\".split(\",\")\n\
+for i, p in parts { print(\"{i}={p}\") }\n\
+print(xs.length)\n";
+    let expected = "a\nb\nc\nd\n0=x\n1=y\n2\n";
+    assert_eq!(
+        henosis::eval::run(src).expect("解释器执行失败"),
+        expected,
+        "解释器侧的字符串列表遍历输出变了"
+    );
+    run_three_way("string-list-for", src);
+}
+
 /// `and` / `or` 是**短路**求值（eval 的 Binary 分支），LLVM 侧必须用基本块实现，
 /// 不能发 `and i1` / `or i1`——那会把右侧也求值一次。
 ///
