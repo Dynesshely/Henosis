@@ -971,6 +971,10 @@ impl Generator {
             self.slot_types.insert(global.slot.0, stored);
             // 顶层 `let users: List<User> = …`：元素类型只在声明注解上。
             self.note_record_list_element_of_ty(global.slot, &global.ty);
+            // 顶层 `let m: Map<Text, Integer> = …`：V 同理只在声明注解上。
+            // 这一条以前由发射期的 `Decl` 顺手补上；但没有任何 `Decl` 的全局
+            // （被提升成 static 的那种）会在 `main` 之前就被引用。
+            self.note_map_value_of_ty(global.slot, &global.ty);
         }
         // 用户函数的原型要**统一发在所有函数定义之前**（也在方法定义之前：
         // 方法体同样可以调用定义在后面的顶层函数）。
@@ -1287,6 +1291,8 @@ impl Generator {
         for (slot, name, ty) in &method.param_slots {
             self.names.insert(slot.0, name.clone());
             self.slot_types.insert(slot.0, Self::ctype(ty.clone()));
+            // Map 形参（函数那条的同形）：方法形参同样不在 `Stmt::Decl` 里。
+            self.note_map_value_of_ty(*slot, ty);
         }
         self.current_return = Some(method.ret.clone());
         // 方法体多一层缩进（旧路径既有行为）。
@@ -1591,6 +1597,14 @@ impl Generator {
                 .insert(slot.0, self.param_ctype(ty.clone()));
             // 记录列表形参：元素类型只在这里知道（`users: List<User>`）。
             self.note_record_list_element_of_ty(*slot, ty);
+            // Map 形参：V 只在这里知道（`m: Map<Text, Integer>`）。
+            //
+            // **形参不是 `Stmt::Decl`**，所以 `record_map_value`（查
+            // `Mir::slot_types`，而 `lower::fill_slot_types` 不收形参）与
+            // `note_map_value_from_init`（要一个初值）都不会碰到它。漏了这一步，
+            // `fn pick(m: Map<Text, Integer>) => m.get(key: "zzz")` 就在
+            // `require_map_value` 处报「请给变量写上标注」——而用户写在了形参上。
+            self.note_map_value_of_ty(*slot, ty);
         }
         // 局部槽的「已声明」状态按函数重置。
         self.declared.clear();
@@ -4634,6 +4648,46 @@ impl Generator {
         }
     }
 
+    /// 从**声明的类型**登记 Map 的 V（形参 / 模块级全局）。
+    ///
+    /// 这是 `record_map_value` 的姊妹口，两者分工是「事实从哪来」：
+    ///
+    /// | 口 | 来源 | 覆盖 |
+    /// |---|---|---|
+    /// | `record_map_value` | `Mir::slot_types` | 局部声明（下降阶段已登记的） |
+    /// | `note_map_value_of_ty` | `Function::params` / `ClassMethod::params` / `GlobalVar.ty` | 形参与顶层 |
+    ///
+    /// **为什么必须有第二个口**：`lower::fill_slot_types` 只扫 `Stmt::Decl` 与
+    /// `GlobalVar.ty`，形参的 `Ty::Map(K, V)` 一次都不会进 `slot_types`。
+    /// 于是 `fn pick(m: Map<Text, Integer>) => m.get(key: "zzz")` 在这里查不到 V，
+    /// 报出「请给变量写上 Map<Text, V> 标注」——而用户**已经写了**，只是写在形参上。
+    /// 这条文案会让人以为是自己的错，比单纯不支持更糟。
+    ///
+    /// 判据与 `record_map_value` **同一份**（共享判决 `map_value_kind`）：
+    /// 两处各推一套的话，`Map<Text, Json>` 会在一处是 `hi_json *`、另一处是
+    /// `hi_int`——那就不再是「漏登记」，而是「两份互相矛盾的事实」。
+    fn note_map_value_of_ty(&mut self, slot: crate::ir::SymbolId, ty: &Ty) {
+        // 已有登记不覆盖：`map_values` 里可能已经有一条更细的（初值形态、
+        // `set` / `remove` 的 V 继承）。声明类型是**同一条事实的另一种说法**，
+        // 不是更强的来源。
+        if self.map_values.contains_key(&slot.0) {
+            return;
+        }
+        let Ty::Map(_, value) = ty else {
+            return;
+        };
+        // V 未知（只写了 `Map`、没写元素类型的注解）：**不登记**。理由与
+        // `record_map_value` 那条相同——登记成兜底值会让 `.get(k)` 静默取到零值，
+        // 而解释器给 null。
+        if matches!(value.as_ref(), Ty::Unknown) {
+            return;
+        }
+        let value_ty = self
+            .map_value_ctype_of_ty(value)
+            .unwrap_or_else(|| self.param_ctype((**value).clone()));
+        self.map_values.insert(slot.0, value_ty);
+    }
+
     /// 剥掉 `Value::Sequence` 的壳：对**类型 / 打印器判决**它是透明的。
     ///
     /// `Sequence` 只是「前置语句 + 值」（`then` 展开、`?` 传播、宏体、值位置块），
@@ -5785,13 +5839,97 @@ impl Generator {
     }
 
     /// 取 Map 的 V（C 表示），拿不到就报出「需要哪个方法」的错误。
+    ///
+    /// **文案要说清是哪个接收者、哪种位置查不到。**
+    ///
+    /// 旧文案是「请给变量写上 `Map<Text, V>` 标注」——它默认「查不到 = 用户没写」，
+    /// 而形参接收者恰恰是**用户写了、后端没登记**：`lower::fill_slot_types` 不收形参，
+    /// `fn pick(m: Map<Text, Integer>) => m.get(key: "zzz")` 会落进这句，让用户以为
+    /// 自己少写了标注，去找一处本来就在的代码。**把后端缺口说成用户的错，比不支持更糟。**
+    ///
+    /// 现在的形状（三段：方法 → 接收者 → 该位置的归因）：
+    ///
+    ///     ir_to_c 无法确定 Map 的值类型（.get 需要 Map<Text, V> 的 V）：
+    ///     接收者 m（槽 41），该槽的 C 类型已确定是 hi_map，但没有登记值类型 V：
+    ///     请给它的声明或所在函数的形参写上 Map<Text, V> 标注。
     fn require_map_value(&self, receiver: &Value, method: &str) -> Result<String, String> {
         self.map_value_of(receiver).ok_or_else(|| {
             format!(
                 "ir_to_c 无法确定 Map 的值类型（.{method} 需要 Map<Text, V> 的 V）：\
-                 请给变量写上 Map<Text, V> 标注"
+                 接收者 {}，{}",
+                self.describe_map_receiver(receiver),
+                self.describe_where_the_v_was_lost(receiver),
             )
         })
+    }
+
+    /// 报错用：这个 Map 接收者在源码里长什么样。
+    ///
+    /// 只描述形态、不猜原因——名字来自 `names` 表（槽 → 源码里的标识符），
+    /// 查不到就退回「槽 N」，不编一个名字出来。
+    fn describe_map_receiver(&self, receiver: &Value) -> String {
+        match Self::strip_sequence(receiver) {
+            Value::Load(Place::Slot(slot)) => match self.names.get(&slot.0) {
+                Some(name) => format!("`{name}`（槽 {}）", slot.0),
+                None => format!("槽 {}", slot.0),
+            },
+            Value::Call {
+                callee: Callee::Function { name, .. },
+                ..
+            } => format!("函数调用 `{name}(…)`"),
+            Value::Call {
+                callee: Callee::Method(name),
+                ..
+            } => format!("方法调用 .{name}(…)"),
+            Value::Map { .. } => "映射字面量".to_string(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// 报错用：V 是从哪一步开始没有的。
+    ///
+    /// 三种位置的**归因不同**，所以必须分开说——这正是旧文案最大的问题
+    /// （它对三种位置说同一句话，而三种位置里只有第一种是用户能改的）：
+    ///
+    /// | 接收者 | V 本应来自 | 用户能做什么 |
+    /// |---|---|---|
+    /// | 槽 | 形参 / 声明注解 / set·remove 的继承 | 写上标注，或让来源可推 |
+    /// | 字面量 | 各 entry 的值的静态类型必须同型 | 让所有值同型 |
+    /// | 调用 / 其它 | 被调函数返回的 Map<Text, V> | 给函数写返回标注 |
+    fn describe_where_the_v_was_lost(&self, receiver: &Value) -> String {
+        match Self::strip_sequence(receiver) {
+            Value::Load(Place::Slot(slot)) => {
+                if self.slot_types.contains_key(&slot.0) {
+                    // 槽有 C 类型（所以它确实是 Map），只是没登记 V。
+                    "该槽的 C 类型已确定是 hi_map，但没有登记值类型 V：\
+                     请给它的声明或所在函数的形参写上 Map<Text, V> 标注。"
+                        .to_string()
+                } else {
+                    "查不到该槽的任何类型信息（它既没有声明注解，也不是已登记的形参）：\
+                     请写清 Map<Text, V> 标注。"
+                        .to_string()
+                }
+            }
+            Value::Map { entries, .. } => {
+                if entries.is_empty() {
+                    "空映射字面量本身没有值可推断 V：请给承载它的变量写上 Map<Text, V> 标注。"
+                        .to_string()
+                } else {
+                    "映射字面量的各 entry 值的类型必须全部相同，才能定出 V。"
+                        .to_string()
+                }
+            }
+            Value::Call {
+                callee: Callee::Function { name, .. },
+                ..
+            } => format!(
+                "函数 {name} 的返回类型里没有 Map<Text, V>（返回标注缺失或 V 未写）：\
+                 请给该函数写上返回标注 Map<Text, V>。"
+            ),
+            _ => "这个接收者不是槽读取、字面量或用户函数调用，V 无从推断：\
+                  请先把它落到一个带 Map<Text, V> 标注的变量上。"
+                .to_string(),
+        }
     }
 
     /// `hi_map` 上某个方法的方法体（接收者已经落在 `holder` 里）。

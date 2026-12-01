@@ -2948,6 +2948,134 @@ print(b)
     );
 }
 
+/// **Map 作为形参**：V 只在 `Function::params` / `ClassMethod::param_slots` 上，
+/// 而它不是任何 `Stmt::Decl`。
+///
+/// 缺陷原貌（2026-12-01）：`ir_to_c::map_values` 是一张**发射期**表，三个入口
+/// （`record_map_value` 查 `Mir::slot_types`、`note_map_value_from_init` 查右值、
+/// 以及 `map_value_of` 的字面量 / `Map.from` / `mapValues` 分支）全都只挂在声明点上。
+/// `lower::fill_slot_types` 又只扫 `Stmt::Decl` 与 `GlobalVar.ty`，形参的
+/// `Ty::Map(K, V)` 一次都进不去——于是形参接收者查不到 V：
+///
+/// ```text
+/// fn pick(m: Map<Text, Integer>) -> Integer? => m.get(key: "zzz")
+/// // ir_to_c 无法确定 Map 的值类型（.get 需要 Map<Text, V> 的 V）：请给变量写上标注
+/// ```
+///
+/// 文案本身也是缺陷的一半：**用户已经写了** `Map<Text, Integer>`，只是写在形参上。
+/// 「请给变量写上标注」把后端缺口说成用户的错，比单纯不支持更糟。
+///
+/// 注意 `fn pick(...) -> Integer?` 这条在 LLVM 侧仍被 `%hi_opt_int -> i64` 挡住
+/// （可空**返回**的另一条缺口，与 Map 无关：`fn f() -> Integer? { let v: Integer = 1; v }`
+/// 同样失败）。所以本用例的返回类型一律写成非可空的 `?? 兜底` 形态，
+/// 让三路都落在**这一刀修的那条**上。
+const MAP_PARAM: &str = r#"fn hit(m: Map<Text, Integer>) -> Integer => m.get(key: "a") ?? 0
+fn miss(m: Map<Text, Integer>) -> Integer => m.get(key: "zzz") ?? -1
+fn has(m: Map<Text, Integer>) -> Boolean => m.has(key: "a")
+fn show(m: Map<Text, Integer>) -> None {
+    print(m)
+}
+fn vals(m: Map<Text, Integer>) -> None {
+    for v in m.values() { print(v) }
+}
+fn keys(m: Map<Text, Integer>) -> None {
+    for e in m.entries() { print(e.key) }
+}
+fn texts(m: Map<Text, Text>) -> Text => m.get(key: "k") ?? "none"
+fn nums(m: Map<Text, Number>) -> Number => m.get(key: "a") ?? 0.0
+fn bools(m: Map<Text, Boolean>) -> Boolean => m.get(key: "a") ?? false
+
+class C {
+    base: Integer
+    fn chit(m: Map<Text, Integer>) -> Integer => m.get(key: "a") ?? 0
+    fn cshow(m: Map<Text, Integer>) -> None {
+        print(m)
+    }
+}
+
+record R {
+    tag: Text
+}
+
+extend R {
+    fn rhit(m: Map<Text, Integer>) -> Integer => m.get(key: "a") ?? 0
+}
+
+let m: Map<Text, Integer> = {"a": 1, "b": 2}
+print(hit(m))
+print(miss(m))
+print(has(m))
+show(m)
+vals(m)
+keys(m)
+let t: Map<Text, Text> = {"k": "v"}
+print(texts(t))
+let n: Map<Text, Number> = {"a": 1.5}
+print(nums(n))
+let b: Map<Text, Boolean> = {"a": true}
+print(bools(b))
+let c = C(base: 9)
+print(c.chit(m))
+c.cshow(m)
+let r = R(tag: "t")
+print(r.rhit(m))
+"#;
+
+#[test]
+fn map_parameter_receivers_find_their_value_type_three_way() {
+    let expected = henosis::eval::run(MAP_PARAM).expect("解释器执行失败");
+    assert_eq!(
+        expected, "1\n-1\ntrue\n{a: 1, b: 2}\n1\n2\na\nb\nv\n1.5\ntrue\n1\n{a: 1, b: 2}\n1\n",
+        "语义基准变了：{expected:?}"
+    );
+    run_three_way("map-param", MAP_PARAM);
+}
+
+/// 形参的 V 必须落到**共享判决**上，而不是另一套兜底：`Map<Text, Json>` 在 C 侧
+/// 是 `hi_json *`，落成 `hi_int` 就是静默错值。
+#[test]
+fn map_parameter_value_type_follows_the_shared_verdict() {
+    let src = r#"fn find(m: Map<Text, Json>) -> None {
+    print(m.has(key: "a"))
+}
+let m: Map<Text, Json> = {}
+find(m)
+"#;
+    let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
+    let c = henosis::ir_to_c::compile(&mir).expect("C 后端应当支持 Json 值的 Map 形参");
+    // 形参本身是 `hi_map`；V 的表示只有在 `values()` / `.get` 的结果类型上才看得见，
+    // 所以判据落在「没有落到兜底的 hi_int」——即编译通过且形参声明是 hi_map。
+    assert!(
+        c.contains("hi_map m"),
+        "Map 形参没有落成 hi_map：\n{c}"
+    );
+}
+
+/// 负向：**真的**没有来源时，文案必须说清是哪个接收者、哪种位置。
+///
+/// 旧文案「请给变量写上 `Map<Text, V>` 标注」对三种位置说同一句话，而槽接收者里
+/// 「形参已经写了」是最常见的那种——它会让用户去改一处本来就对的地方。
+#[test]
+fn undetermined_map_value_names_the_receiver_and_the_position() {
+    // 空字面量：V 无从推断（没有值可以给出类型）。
+    let src = "let m = {}\nprint(m.get(key: \"a\"))\n";
+    let mir = henosis::lower::lower_source(src).expect("下降应当成功");
+    let error = henosis::ir_to_c::compile(&mir)
+        .expect_err("C 后端本应拒绝：空字面量的 V 无从推断");
+    assert!(
+        error.contains("`m`"),
+        "报错没有点出接收者的名字（用户不知道是哪一个 Map）：{error}"
+    );
+    assert!(
+        error.contains("空映射字面量") || error.contains("没有登记值类型 V"),
+        "报错没有说清 V 是在哪种位置丢的：{error}"
+    );
+    assert!(
+        !error.contains("请给变量写上 Map<Text, V> 标注。"),
+        "旧文案还在：它把「后端没登记」说成「用户没写」：{error}"
+    );
+}
+
 /// 反向：可空来源落进**非可空目标**必须明确报错。
 ///
 /// 依据 `docs/decisions/0024-type-system.md`「可空值不能当非空用」与
