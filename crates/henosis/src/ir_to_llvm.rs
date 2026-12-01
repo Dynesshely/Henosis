@@ -1746,10 +1746,16 @@ impl<'a> Generator<'a> {
         self.line(format!("{target} = bitcast i8* {function} to {signature}"));
         let mut rendered = vec![format!("i8* {environment}")];
         for (index, argument) in args.iter().enumerate() {
-            let (code, ty) = self.emit_value(&argument.value)?;
-            let want = self
-                .llvm_type(&closure.params[index].2);
-            let code = self.promote(code, &ty, &want)?;
+            let want = self.llvm_type(&closure.params[index].2);
+            // 走**求值前拿目标**的入口（`emit_value_into`），不是 `promote`：
+            //
+            // `let f = (v: Integer?) => v ?? 9` 的形参是 `%hi_opt_int`，实参 `null`
+            // 要落成 `zeroinitializer`。直接 `promote` 只会报
+            // `null -> %hi_opt_int`——有值能过、无值才炸（与 C 侧 `x2` 同形）。
+            //
+            // 这是 A 类第 4 处（闭包包装体）的 LLVM 侧另一半：C 侧已在 `b8e8a7e`
+            // 的调用点修好，两侧现在同一个入口。
+            let code = self.emit_value_into(&argument.value, &want)?.0;
             rendered.push(format!("{want} {code}"));
         }
         let call = format!("call {returns} {target}({})", rendered.join(", "));
@@ -2061,7 +2067,19 @@ impl<'a> Generator<'a> {
             self.emit_stmt(statement)?;
         }
         if let Some(tail) = &block.tail {
-            let (code, ty) = self.emit_value(tail)?;
+            // 块尾值同样要在**求值前**拿到目标类型（`emit_value_into`）：
+            //   `let g = (c: Boolean) => if c then 1 else null` 的闭包体尾是
+            //   表达式 if，返回类型 `%hi_opt_int`。先求值会让两支在 `i64` 上汇合，
+            //   `else null` 当场报 `null -> %hi_opt_int`——本任务 LLVM 侧的最后一处。
+            //
+            // 与 `Stmt::Return` / `Stmt::Assign` / `emit_decl` / `emit_construct`
+            // 是**同一个入口**：凡是「值要落进已知目标」的地方都走它，
+            // 不再各写一次「先求值再 coerce」。
+            let target_opt = self.current_return.clone();
+            let (code, ty) = match target_opt.as_deref() {
+                Some(target) if target != "void" => self.emit_value_into(tail, target)?,
+                _ => self.emit_value(tail)?,
+            };
             if let Some(target) = self.current_return.clone() {
                 if target == "void" {
                     // void 函数的块尾表达式只是副作用，求值后丢弃——**不能 promote**。
@@ -2072,7 +2090,16 @@ impl<'a> Generator<'a> {
                     // 例如返回值标注成 `-> None` 的闭包（`let f = say` 的包装闭包）。
                     self.line("ret void".to_string());
                 } else {
-                    let code = self.coerce_value(Some(tail), code, &ty, &target)?;
+                    // `code` 可能已经由 `emit_value_into` 落在 `target` 上；
+                    // 再 coerce 一次会二次提升（`emit_construct` 那次实测的教训：
+                    // `%hi_opt_str` 被当 `ptr` 再包一层，clang 直接报类型不符）。
+                    // 判据是「落位后返回的类型是否已等于目标」——`emit_value_into`
+                    // 返回的是**值自身的类型**（不是 target），所以这里必须比较一次。
+                    let code = if ty == target {
+                        code
+                    } else {
+                        self.coerce_value(Some(tail), code, &ty, &target)?
+                    };
                     self.line(format!("ret {target} {code}"));
                 }
             }
@@ -2158,9 +2185,12 @@ impl<'a> Generator<'a> {
                 // `else null` 落在 `i64` 上、报 `null -> i64`
                 // （与 LLVM 的 `emit_value` 会追加 SSA 行同一条理由）。
                 //
-                // `code` 已经落在 `ty` 上，**不要再 coerce**（会二次提升）；
-                // 返回的 `value_ty` 是值自身类型，供下面的 `note_value_kind` 用。
-                let (code, value_ty) = self.emit_value_into(value, &ty)?;
+                // `emit_value_into` 返回落位后的**目标类型**，不是值自身类型——
+                // 所以 `note_value_kind` 不能用它：`var flag = 0 < 1` 的槽是 i64
+                // 而语义是 Boolean，用落位类型登记会让 `print(flag)` 印 1 而不是 true。
+                // 值语义单独判一次（只查形态，不求值）。
+                let (code, _) = self.emit_value_into(value, &ty)?;
+                let value_ty = self.value_llvm_type_of(value).unwrap_or_else(|| ty.clone());
                 // 赋值换了 Boolean / Integer 哪一边时，值语义跟着换（槽宽不变）。
                 self.note_value_kind(*slot, &value_ty);
                 self.note_container_value(*slot, value);
@@ -7800,23 +7830,22 @@ impl<'a> Generator<'a> {
                 then_value,
                 else_value,
                 ..
-            } => self.emit_if_value(cond, then_value, else_value, Some(target)),
+            } => {
+                // 汇合处返回的类型**就是** target（汇合槽按它开），
+                // 但调用方要把它当「值自身类型」用（`note_value_kind`），
+                // 所以这里统一回「值自身类型」的语义：汇合之后它就是 target 的宽度，
+                // 而语义由调用方的 `note_value_kind` 另行判断。
+                //
+                // 传回原类型会让 `Stmt::Assign` 把它当「未落位」再 coerce 一次。
+                self.emit_if_value(cond, then_value, else_value, Some(target))
+            }
             Value::Match { scrutinee, arms, .. } => {
                 self.emit_match_value(scrutinee, arms, Some(target))
             }
             _ => {
                 let (code, ty) = self.emit_value(value)?;
                 let code = self.coerce_value(Some(value), code, &ty, target)?;
-                // **返回值自身的类型，不是 target。**
-                //
-                // 调用方要拿它做 `note_value_kind`——那记的是「值语义」而不是槽宽：
-                // `var flag = 0 < 1` 的槽是 `i64`，初值语义却是 Boolean（`i32`）。
-                // 返回 target 的话，`flag = 1` 之后的 `print(flag)` 会印 `1`
-                // 而不是 `true`（native_parity 的 boolean-switch 当场抓到）。
-                //
-                // `code` 已经落位到 target，所以调用方**不要**再 coerce 一次
-                // （那会对已提升的值二次 `zext`）。
-                Ok((code, ty))
+                Ok((code, target.to_string()))
             }
         }
     }
@@ -9946,6 +9975,49 @@ impl<'a> Generator<'a> {
     /// 不是从槽宽认：`var n = 0` 的槽是 i64，`n = 1 < 2` 写进去的值是 i32，
     /// 语义因此是 Boolean。复合赋值（`c += 1`）不改这层登记——与旧路径
     /// `llvm.rs` 及 C 侧 `slot_kinds` 同一个口径（`Boolean += 1` 在解释器里本就是错误）。
+    /// 一个值在**语言层的语义类型**（LLVM 类型名），只做形态判断、**不求值**。
+    ///
+    /// 为什么需要它：`emit_value_into` 返回的是**落位后的目标类型**，而
+    /// `note_value_kind` 要的是「这个值本来是什么语义」——两者是两件事：
+    /// `var flag = 0 < 1` 落位到 i64（槽宽），语义却是 Boolean（i32）。
+    /// 混用的后果是 `flag = 0 < 1` 之后 `print(flag)` 印 `1` 而不是 `true`。
+    ///
+    /// 判据刻意**只回答能直接看出来的那些形态**（字面量 / 比较 / 逻辑运算），
+    /// 其余返回 `None`，调用方回落到落位类型（与改动前一致，不引入新判断）。
+    fn value_llvm_type_of(&self, value: &Value) -> Option<String> {
+        match value {
+            Value::Literal(Literal::Bool(_)) => Some("i32".to_string()),
+            Value::Literal(Literal::Int(_)) => Some("i64".to_string()),
+            Value::Literal(Literal::Float(_)) => Some("double".to_string()),
+            Value::Literal(Literal::Text(_)) => Some("i8*".to_string()),
+            Value::Literal(Literal::Null) => None,
+            // 比较 / 逻辑：语言层恒为 Boolean（与 `ir_to_c::op_yields_bool` 同一张表）。
+            Value::Binary { op, .. }
+                if matches!(
+                    op,
+                    crate::ir::BinOp::Eq
+                        | crate::ir::BinOp::Ne
+                        | crate::ir::BinOp::Lt
+                        | crate::ir::BinOp::Le
+                        | crate::ir::BinOp::Gt
+                        | crate::ir::BinOp::Ge
+                        | crate::ir::BinOp::And
+                        | crate::ir::BinOp::Or
+                        | crate::ir::BinOp::IsNot
+                ) =>
+            {
+                Some("i32".to_string())
+            }
+            Value::Unary {
+                op: crate::ir::UnOp::Not,
+                ..
+            } => Some("i32".to_string()),
+            // 读槽：按已登记的槽类型（宽度即语义的常见情形）。
+            Value::Load(Place::Slot(slot)) => self.slot_llvm_types.get(&slot.0).cloned(),
+            _ => None,
+        }
+    }
+
     fn note_value_kind(&mut self, slot: crate::ir::SymbolId, value_ty: &str) {
         if let Some(kind) = ValueKind::of_llvm(value_ty) {
             self.value_kinds.insert(slot.0, kind);
