@@ -63,6 +63,42 @@ pub struct SymbolId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClosureId(pub u32);
 
+/// 一个槽的**类型声明来源**（见 [`Mir::each_declared_slot`]）。
+///
+/// 槽的类型事实有四个来源，而下游各表过去只按其中一个来源建——今天已经出现
+/// 五次同形缺陷（`slot_types` 漏形参 / `fill_slot_types` 只扫第 0 层 /
+/// `mir.globals` 补查 / `coerce_to_ctype` 判据 / `map_values` 漏形参）。
+/// 把来源做成一等值，调用方才可能「要么全收、要么显式筛」，而不是靠记得。
+///
+/// 注意：`Stmt::Decl`（局部声明）**不是**这里的变体。它的结果已经落在
+/// [`Mir::slot_types`] 上，而那张表是**推断结果**、不是声明事实；把它也塞进
+/// 迭代器只会让「已推断」这个信号变假（`fill_slot_types` 正是它的建造者）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SlotSource {
+    /// 顶层 `let`：类型在 [`GlobalVar::ty`] 上。
+    Global,
+    /// 函数形参：类型在 [`Function::params`] 上。
+    FunctionParam,
+    /// 方法形参（类方法 / 记录 extend / 接口默认方法）：[`MethodDef::params`]。
+    MethodParam,
+    /// 闭包形参：类型在 [`Closure::params`] 上。
+    ClosureParam,
+}
+
+impl SlotSource {
+    /// 是不是「形参」这一类（函数 / 方法 / 闭包）。
+    ///
+    /// 只想要形参的表用它筛；只想要顶层声明的表取反。有了这个方法，
+    /// 「这张表该收哪几个来源」就是调用点上一行可读的判据，
+    /// 而不是散在三个 `for` 循环里靠注释提醒。
+    pub fn is_param(self) -> bool {
+        matches!(
+            self,
+            SlotSource::FunctionParam | SlotSource::MethodParam | SlotSource::ClosureParam
+        )
+    }
+}
+
 /// IR 的类型。
 ///
 /// **直接复用 `overload::SigType`**，不新造第三套：`check.rs` 的 `Vty` 负责「表达式 → 类型」，
@@ -752,11 +788,14 @@ impl Mir {
     ///
     /// 已有的槽类型优先：`slot_types` 来自更细的推断（初值形态 / 内建返回），
     /// 只有它没说清（缺项或 `Unknown`）时才用形参 / 全局的声明类型补。
+    ///
+    /// **建表方式已经归一**：四个来源全部经 [`Mir::each_declared_slot`]，
+    /// 这里不再各写一遍 `for` 循环——那种写法正是「漏一个来源」的温床。
     pub fn all_slot_types(&self) -> std::collections::HashMap<SymbolId, Ty> {
         let mut table = self.slot_types.clone();
-        let mut add = |slot: SymbolId, ty: &Ty| {
+        for (slot, ty, _) in self.each_declared_slot() {
             if matches!(ty, Ty::Unknown) {
-                return;
+                continue;
             }
             match table.get(&slot) {
                 Some(existing) if !matches!(existing, Ty::Unknown) => {}
@@ -764,28 +803,66 @@ impl Mir {
                     table.insert(slot, ty.clone());
                 }
             }
-        };
-        for global in &self.globals {
-            add(global.slot, &global.ty);
-        }
-        for function in &self.functions {
-            for (slot, _, ty) in &function.params {
-                add(*slot, ty);
-            }
-        }
-        for layout in &self.types {
-            for method in &layout.methods {
-                for (slot, _, ty) in &method.params {
-                    add(*slot, ty);
-                }
-            }
-        }
-        for closure in &self.closures {
-            for (slot, _, ty) in &closure.params {
-                add(*slot, ty);
-            }
         }
         table
+    }
+
+    /// 逐个产出「有**静态类型声明**的槽」：`(槽, 声明的类型, 来源)`。
+    ///
+    /// **这是槽类型声明的唯一入口。** 四个来源缺一不可：
+    ///
+    /// | 来源 | 出处 | 典型写法 |
+    /// |---|---|---|
+    /// | [`SlotSource::Global`] | [`GlobalVar::ty`] | 顶层 `let m: Map<Text, Integer> = …` |
+    /// | [`SlotSource::FunctionParam`] | [`Function::params`] | `fn pick(m: Map<Text, Integer>)` |
+    /// | [`SlotSource::MethodParam`] | [`MethodDef::params`] | `extend User { fn show(m: …) }` |
+    /// | [`SlotSource::ClosureParam`] | [`Closure::params`] | `(xs: List<Text>) => …` |
+    ///
+    /// **只产出声明的 `Ty`，不产出任何投影。** 各表要的是不同的东西——
+    /// `map_values` 要 `Ty::Map` 的第二个分量、`vlist_values` 要元素类型、
+    /// `slot_record_ok` 要 `Result<记录, JsonError>` 的记录名、`slot_llvm_types`
+    /// 要 LLVM 宽度。让本函数去推这些投影，等于把「同一份判据」复制到
+    /// 迭代器里一遍，又会漂。**提取什么由各表自己决定。**
+    ///
+    /// **局部声明（`Stmt::Decl`）不在其中**：那是 [`Mir::slot_types`] 的来源，
+    /// 而 `slot_types` 是**推断结果**，不是声明事实。需要它的调用方自己叠
+    /// `slot_types`（`all_slot_types` 就是这么做的）——本函数不替它做，
+    /// 也不假定它必须做。
+    ///
+    /// 顺序固定为 全局 → 函数形参 → 方法形参 → 闭包形参（同一槽可能被多个来源
+    /// 声明，调用方按自己的优先级取第一个或最后一个）。
+    ///
+    /// 注意**不筛 `Ty::Unknown`**：`fn f(x)` 这种没写标注的形参照样会出现，
+    /// 由调用方决定「未知算不算一条事实」。`all_slot_types` 的做法是跳过它。
+    pub fn each_declared_slot(&self) -> impl Iterator<Item = (SymbolId, &Ty, SlotSource)> {
+        let globals = self
+            .globals
+            .iter()
+            .map(|global| (global.slot, &global.ty, SlotSource::Global));
+        let function_params = self.functions.iter().flat_map(|function| {
+            function
+                .params
+                .iter()
+                .map(|(slot, _, ty)| (*slot, ty, SlotSource::FunctionParam))
+        });
+        let method_params = self.types.iter().flat_map(|layout| {
+            layout.methods.iter().flat_map(|method| {
+                method
+                    .params
+                    .iter()
+                    .map(|(slot, _, ty)| (*slot, ty, SlotSource::MethodParam))
+            })
+        });
+        let closure_params = self.closures.iter().flat_map(|closure| {
+            closure
+                .params
+                .iter()
+                .map(|(slot, _, ty)| (*slot, ty, SlotSource::ClosureParam))
+        });
+        globals
+            .chain(function_params)
+            .chain(method_params)
+            .chain(closure_params)
     }
 
     /// 按名字查一个类型布局。
@@ -1274,6 +1351,105 @@ mod tests {
             .find(|node| node.kind == NodeKind::Then);
         if let Some(node) = then {
             assert!(hir.then_parts(node).is_some());
+        }
+    }
+
+    /// `each_declared_slot` 必须收全**四个来源**，每个来源各钉一个槽。
+    ///
+    /// 这条测试的写法本身就是判据：四个来源写成四组独立的构造，
+    /// 少一组就少一个断言。以前每张下游表各写一遍 `for`，「漏哪个来源」
+    /// 只能靠人记得——这条测试把它变成「少一个来源就红」。
+    #[test]
+    fn each_declared_slot_covers_all_four_sources() {
+        let mir = Mir {
+            globals: vec![crate::ir::GlobalVar {
+                slot: SymbolId(10),
+                name: "g".to_string(),
+                ty: Ty::Map(Box::new(Ty::Text), Box::new(Ty::Int)),
+                mutable: false,
+                referenced_by_function: true,
+                origin: Origin::default(),
+            }],
+            functions: vec![Function {
+                name: "f".to_string(),
+                params: vec![(SymbolId(20), "p".to_string(), Ty::List(Box::new(Ty::Text)))],
+                ret: Ty::NoneTy,
+                body: Block::default(),
+                by_ref_params: Vec::new(),
+                origin: Origin::default(),
+            }],
+            types: vec![TypeLayout {
+                name: "User".to_string(),
+                fields: Vec::new(),
+                interfaces: Vec::new(),
+                extends: None,
+                is_class: true,
+                is_interface: false,
+                methods: vec![MethodDef {
+                    name: "show".to_string(),
+                    params: vec![(SymbolId(30), "m".to_string(), Ty::Named("Json".to_string()))],
+                    ret: Ty::NoneTy,
+                    body: Block::default(),
+                    field_refs: Vec::new(),
+                    super_of: None,
+                    origin: Origin::default(),
+                }],
+                origin: Origin::default(),
+            }],
+            closures: vec![Closure {
+                params: vec![(SymbolId(40), "c".to_string(), Ty::Bool)],
+                ret: Ty::NoneTy,
+                body: Block::default(),
+                captured: Vec::new(),
+                origin: Origin::default(),
+            }],
+            ..Mir::default()
+        };
+
+        let collected: Vec<(SymbolId, Ty, SlotSource)> = mir
+            .each_declared_slot()
+            .map(|(slot, ty, source)| (slot, ty.clone(), source))
+            .collect();
+
+        // 四个来源各一个，一个都不许少。
+        for (slot, expected, source) in [
+            (SymbolId(10), Ty::Map(Box::new(Ty::Text), Box::new(Ty::Int)), SlotSource::Global),
+            (SymbolId(20), Ty::List(Box::new(Ty::Text)), SlotSource::FunctionParam),
+            (SymbolId(30), Ty::Named("Json".to_string()), SlotSource::MethodParam),
+            (SymbolId(40), Ty::Bool, SlotSource::ClosureParam),
+        ] {
+            assert!(
+                collected
+                    .iter()
+                    .any(|(got_slot, got_ty, got_source)| *got_slot == slot
+                        && *got_ty == expected
+                        && *got_source == source),
+                "each_declared_slot 漏了来源 {source:?}（槽 {}）：{collected:?}",
+                slot.0
+            );
+        }
+        assert_eq!(collected.len(), 4, "每个来源恰好一条：{collected:?}");
+
+        // 「形参」这一类必须能一次性筛出来：只想要声明表的调用方靠它。
+        let params: Vec<SlotSource> = mir
+            .each_declared_slot()
+            .filter(|(_, _, source)| source.is_param())
+            .map(|(_, _, source)| source)
+            .collect();
+        assert_eq!(
+            params,
+            vec![
+                SlotSource::FunctionParam,
+                SlotSource::MethodParam,
+                SlotSource::ClosureParam
+            ],
+            "is_param 筛出来的集合不对"
+        );
+
+        // `all_slot_types` 与它同源：四个槽的声明类型都要在终表里。
+        let all = mir.all_slot_types();
+        for slot in [SymbolId(10), SymbolId(20), SymbolId(30), SymbolId(40)] {
+            assert!(all.contains_key(&slot), "all_slot_types 漏了槽 {}", slot.0);
         }
     }
 
