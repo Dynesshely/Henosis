@@ -3438,7 +3438,12 @@ impl<'a> Interp<'a> {
                 .find(|(k, _)| k.to_string() == key)
                 .map(|(_, v)| v.clone())
                 .ok_or_else(|| self.err(node.start, format!("没有键 {key}"))),
-            (Value::Str(s), "length") => Ok(Value::Int(s.chars().count() as i128)),
+            // 文本没有 `.length`：`text.md` 只登记了 `count(.inGrapheme|.inByte|.inCodePoint)`。
+            // 以前这里给 `s.chars().count()`（code point 数）——既不是字节数也不是
+            // grapheme 数，是文档之外的第四种语义。明确拒绝，与 check / 两个后端同一句话。
+            (Value::Str(_), "length") => {
+                Err(self.err(node.start, crate::check::TEXT_LENGTH_MESSAGE))
+            }
             // Json.length：非容器为 0（数组 / 对象的元素数）
             (Value::Json(tree), "length") => Ok(Value::Int(crate::json::length(tree) as i128)),
             // JsonError 的字段：path 是 JSON Pointer（"" 表示根），position 是解析位置

@@ -5576,6 +5576,15 @@ impl Generator {
     /// 离根因很远。现在只有 `value_ctype_opt` 能说「我不知道」，这里必须响。
     fn value_ctype(&self, value: &Value) -> Result<String, String> {
         self.value_ctype_opt(value).ok_or_else(|| {
+            // `Text.length` 不是语言的一部分（`text.md` 只有 `count(.in*)`）：
+            // 它在 C 里是「对 `const char*` 取结构体字段」，本来就无值可发。
+            // 必须在泛化的「无法判断 C 类型」**之前**说清楚，与 check / eval /
+            // ir_to_llvm 报同一句话（TEXT_LENGTH_MESSAGE）。
+            if let Value::Field(Place::Field(base, name)) = value {
+                if name == "length" && self.place_ctype(base).as_deref() == Some("const char*") {
+                    return crate::check::TEXT_LENGTH_MESSAGE.to_string();
+                }
+            }
             format!("ir_to_c 无法判断该值的 C 类型（生成侧需要它来选类型 / 打印器）：{value:?}")
         })
     }
@@ -8094,6 +8103,12 @@ impl Generator {
                             "Json 句柄上没有字段 `{other}`（无类型树只有 `length`；取节点用 `at(...)`）"
                         )),
                     };
+                }
+                // `Text.length` 不是语言的一部分（`text.md` 只有 `count(.in*)`）。
+                // 必须在「指针基座先解引用」**之前**拒绝：否则会生成 `(*s).length`，
+                // 把一个 C 编译错误留给用户，而真正的问题在语义层。
+                if name == "length" && base_ty.as_deref() == Some("const char*") {
+                    return Err(crate::check::TEXT_LENGTH_MESSAGE.to_string());
                 }
                 // 指针类型的基座要先解引用：`i.value` → `(*i).value`（旧路径同形）。
                 let base = self.emit_place(base)?;
