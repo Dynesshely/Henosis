@@ -50,6 +50,7 @@
 //! | `Map<K, V>` | `%hi_map = { i64, i8**, %hi_val* }` | `hi_map` |
 //! | 值槽 | `%hi_val = { i64, i64, double, i8* }`（标签 1/2/3/4 = 整数/浮点/布尔/文本） | `hi_val` |
 //! | `V?`（`m.get` / `Integer.tryParse`） | `%hi_opt_int = { i32, i64 }` | `hi_opt_int` |
+//! | 语言层 `T?`（`Integer?` / `Text?` / `Number?` / `Boolean?`） | `%hi_opt_*`（同上四种） | `hi_opt_*` |
 //! | `Cell` | `%hi_cell* = { i64 }*` | `hi_cell` |
 //!
 //! 三条都在 `cbackend_runtime.c` 里有逐字段对应的 typedef，理由与列表相同：
@@ -61,6 +62,12 @@
 //!   值槽走 `hi_vals(n)`——字面量可能出现在循环里，静态值槽会被上一轮覆盖。
 //! - **可选值不是「值本身」**：`m.get(k)` 命中一个 `0` 与「没命中」的区别只存在
 //!   那个 `i32` 标志位里，`??` 必须按它 `select`（26-maps-null 守的就是这条）。
+//! - **`T?` 的落位只有一个入口 `coerce_value`**（声明 / 赋值 / 返回 / 实参 / 字段初值
+//!   全走它）：`null` 落 `zeroinitializer`（`{ 0, 0 }`）、非空值 `insertvalue` 成
+//!   `{ 1, 载荷 }`。绕过它直接 `promote` 的路会报「不支持的类型转换：null -> …」——
+//!   这正是 `emit_construct` 曾经踩的那一脚。
+//! - **`== null` 判的是标志位**，不是拿载荷与 0 比（`Text?` 上那是拿指针与 0 比）；
+//!   拆字段的表是 `optional_parts` 一份，`??` / 判空 / 插值 / 打印共用。
 //!
 //! ## Result 一族（0034 §1）
 //!
@@ -1246,6 +1253,20 @@ impl<'a> Generator<'a> {
             "%hi_opt_str" => Some("i8*"),
             "%hi_opt_float" => Some("double"),
             "%hi_opt_bool" => Some("i32"),
+            _ => None,
+        }
+    }
+
+    /// 可选聚合的 `(标志类型, 载荷类型)`——**拆字段的唯一一份表**。
+    ///
+    /// `??` 的 `select`、`== null` 的判空、插值与打印的拆字段都从这里取，
+    /// 不再各写一份 match（写第二份就是下一个「字段序号漂移」）。
+    fn optional_parts(ty: &str) -> Option<(&'static str, &'static str)> {
+        match ty {
+            "%hi_opt_int" => Some(("i32", "i64")),
+            "%hi_opt_str" => Some(("i32", "i8*")),
+            "%hi_opt_float" => Some(("i32", "double")),
+            "%hi_opt_bool" => Some(("i32", "i32")),
             _ => None,
         }
     }
@@ -2508,7 +2529,7 @@ impl<'a> Generator<'a> {
                 // 这是**能力缺口**（推断不出可空载荷），必须明确报错而不是落成零值。
                 if ty == "null" {
                     return Err(format!(
-                        "ir_to_llvm 无法推断槽 {} 的类型：初值是 `null`，                         而声明上没有可空标量注解（Integer? / Text? / Number? / Boolean?）",
+                        "ir_to_llvm 无法推断槽 {} 的类型：初值是 `null`，而声明上没有可空标量注解（Integer? / Text? / Number? / Boolean?）",
                         slot.0
                     ));
                 }
@@ -3785,6 +3806,14 @@ impl<'a> Generator<'a> {
         if matches!(op, crate::ir::BinOp::And | crate::ir::BinOp::Or) {
             return self.emit_short_circuit(op, left, right);
         }
+        // `x == null` / `x != null`：判据是可选聚合的**标志位**，不是拿载荷与 0 比
+        // （`Text?` 上更是拿指针与 0 比）。必须赶在「两边各求值一次」之前分流：
+        // 另一侧的求值到这里为止只发生一次。
+        if matches!(op, crate::ir::BinOp::Eq | crate::ir::BinOp::Ne) {
+            if let Some(code) = self.emit_null_compare(op, left, right)? {
+                return Ok((code, "i32".to_string()));
+            }
+        }
         let (left_code, left_ty) = self.emit_value(left)?;
         let (right_code, right_ty) = self.emit_value(right)?;
         // `==` / `!=` 的跨族判决（语言层的相等是严格相等）：判据与 C 侧同一份
@@ -3826,6 +3855,55 @@ impl<'a> Generator<'a> {
             return false;
         };
         crate::ir_to_c::strict_equality(left_family, right_family) == Some(false)
+    }
+
+    /// `x == null` / `x != null` → `has` 字段的比较。
+    ///
+    /// 与 C 侧 `ir_to_c::emit_null_compare` **同一语义**，实现形态不同：那边调运行时
+    /// 的 `hi_opt_*_has`（结构体按值传参在 C 里是合法的），这里直接 `getelementptr`
+    /// 取第 0 字段——本文件与运行时的交互一律拆标量（0019）。
+    ///
+    /// 返回 `None` 表示「这一条不是与 null 的比较」，交回通用路径。
+    fn emit_null_compare(
+        &mut self,
+        op: crate::ir::BinOp,
+        left: &Value,
+        right: &Value,
+    ) -> Result<Option<String>, String> {
+        let other = match (left, right) {
+            (Value::Literal(Literal::Null), other) => other,
+            (other, Value::Literal(Literal::Null)) => other,
+            _ => return Ok(None),
+        };
+        let (code, ty) = self.emit_value(other)?;
+        // `%hi_opt_obj`（记录 / Json 的可选）也走这一套：标志位同样是第 0 字段。
+        // 只有「可选聚合」才有「有没有值」这一位，别的类型与 null 比较是类型错误。
+        let flag_ty = match ty.as_str() {
+            "%hi_opt_obj" => "i32",
+            other => match Self::optional_parts(other) {
+                Some((flag_ty, _)) => flag_ty,
+                None => {
+                    return Err(format!(
+                        "ir_to_llvm 只能把 null 与可空值比较，`{other}` 不是可空类型"
+                    ))
+                }
+            },
+        };
+        let slot = self.spill(&ty, &code);
+        let has = self.field_value(&ty, &slot, 0, flag_ty);
+        let predicate = if matches!(op, crate::ir::BinOp::Eq) {
+            "eq"
+        } else {
+            "ne"
+        };
+        let flag = self.temp();
+        self.line(format!(
+            "{flag} = icmp {predicate} {flag_ty} {has}, 0"
+        ));
+        // 语言层的布尔是 `i32`，比较结果是 `i1` → 提升。
+        let widened = self.temp();
+        self.line(format!("{widened} = zext i1 {flag} to i32"));
+        Ok(Some(widened))
     }
 
     /// 两个「已经求值成 LLVM 代码」的操作数做二元运算。
@@ -4035,6 +4113,25 @@ impl<'a> Generator<'a> {
                     "call void @hi_fmt_opt_str(i8* {buffer}, i32 {has}, i8* {value})"
                 ));
             }
+            // 可选浮点 / 可选布尔（语言层 `Number?` / `Boolean?`）：缺失写 `null`，
+            // 存在写载荷——与 C 侧插值走**同一个** `hi_fmt_opt_*` 入口，
+            // 也就是与可选值的 print 同一套文本（见 `emit_print_optional`）。
+            "%hi_opt_float" | "%hi_opt_bool" => {
+                let ty = ty.to_string();
+                let Some((_, payload_ty)) = Self::optional_parts(&ty) else {
+                    return Err(format!("ir_to_llvm 没有可选值 {ty} 的插值入口"));
+                };
+                let slot = self.spill(&ty, code);
+                let has = self.field_value(&ty, &slot, 0, "i32");
+                let value = self.field_value(&ty, &slot, 1, payload_ty);
+                let appended = self.fmt_optional(&ty, &has, &value)?;
+                // `fmt_optional` 开的是新池槽；这里要并进调用方的缓冲，
+                // 所以把它当作一段文本追加过去（池槽是 NUL 结尾的普通字符串）。
+                self.declare("declare void @hi_fmt_str(i8*, i8*)");
+                self.line(format!(
+                    "call void @hi_fmt_str(i8* {buffer}, i8* {appended})"
+                ));
+            }
             "i64" => {
                 self.declare("declare void @hi_fmt_int(i8*, i64)");
                 self.line(format!("call void @hi_fmt_int(i8* {buffer}, i64 {code})"));
@@ -4121,16 +4218,11 @@ impl<'a> Generator<'a> {
             let value = self.load_slot(right_ty, &out);
             return Ok((value, right_ty.to_string()));
         }
-        let (flag_ty, payload_ty) = match left_ty {
-            "%hi_opt_int" => ("i32", "i64"),
-            "%hi_opt_str" => ("i32", "i8*"),
-            "%hi_opt_float" => ("i32", "double"),
-            "%hi_opt_bool" => ("i32", "i32"),
-            other => {
-                return Err(format!(
-                    "ir_to_llvm 的 ?? 只支持可选值（左值的类型是 {other}）"
-                ))
-            }
+        // 拆字段用**唯一一份**表（`optional_parts`），与判空 / 插值 / 打印共用。
+        let Some((flag_ty, payload_ty)) = Self::optional_parts(left_ty) else {
+            return Err(format!(
+                "ir_to_llvm 的 ?? 只支持可选值（左值的类型是 {left_ty}）"
+            ));
         };
         let slot = self.scratch(left_ty);
         self.line(format!("store {left_ty} {left}, {left_ty}* {slot}"));
@@ -4214,7 +4306,7 @@ impl<'a> Generator<'a> {
         // 落成空指针更糟——`Text` 位置的 `null` 会变成空行。
         if matches!(value, Some(Value::Literal(Literal::Null))) {
             return Err(format!(
-                "ir_to_llvm 还没有 {to} 的可空表示（目前只支持 Integer? / Text? /                  Number? / Boolean?）：这是 `null` 落不进的目标类型，                 退回零值会静默印成假值"
+                "ir_to_llvm 还没有 {to} 的可空表示（目前只支持 Integer? / Text? / Number? / Boolean?）：这是 `null` 落不进的目标类型，退回零值会静默印成假值"
             ));
         }
         if from != to {
@@ -4468,6 +4560,17 @@ impl<'a> Generator<'a> {
                     self.line("call void @hi_nl()".to_string());
                     return Ok(("0".to_string(), "i32".to_string()));
                 }
+                // 裸 `null` 字面量：解释器印 `null`（C 侧同一句 `hi_print_str("null")`）。
+                // 它没有独立表示（占位类型 `"null"` 只在可空目标里有意义），所以必须
+                // 在这里分流——不能让它掉进 `emit_print_record` 报「不支持该实参类型」。
+                if matches!(&argument.value, Value::Literal(Literal::Null)) {
+                    let text = self.text_constant("null");
+                    self.declare("declare void @hi_print_str(i8*)");
+                    self.line(format!("call void @hi_print_str(i8* {text})"));
+                    self.declare("declare void @hi_nl()");
+                    self.line("call void @hi_nl()".to_string());
+                    return Ok(("0".to_string(), "i32".to_string()));
+                }
                 let (code, ty) = self.emit_value(&argument.value)?;
                 // 按实参类型选打印函数（`hi_print_str` / `hi_print_int` /
                 // `hi_print_float`），与 C 后端的打印器家族对应。
@@ -4484,34 +4587,15 @@ impl<'a> Generator<'a> {
                         self.declare("declare void @hi_print_str(i8*)");
                         self.line(format!("call void @hi_print_str(i8* {message})"));
                     }
-                    // 可选整数（`m.get(k)` / `Integer.tryParse` / 语言层 `Integer?`）：
-                    // 缺失印 `null`、命中印载荷，与 C 后端的 `hi_print_opt_int` 同一套规则。
-                    // 走 `_fields` 变体：结构体按值传参会踩 Windows x64 的 ABI（0019）。
+                    // 四种可选标量（`m.get(k)` / `Integer.tryParse` / 语言层 `T?`）：
+                    // 缺失印 `null`、命中印载荷——一个入口，四种载荷（见
+                    // `emit_print_optional`）。
                     //
                     // 这里原本有两个一模一样的 `%hi_opt_int` arm（后一个是不可达死代码，
                     // 只会让「改哪一支」变成猜谜），已删。
-                    "%hi_opt_int" => {
-                        let slot = self.spill("%hi_opt_int", &code);
-                        let has = self.field_value("%hi_opt_int", &slot, 0, "i32");
-                        let value = self.field_value("%hi_opt_int", &slot, 1, "i64");
-                        self.declare("declare void @hi_print_opt_int_fields(i32, i64)");
-                        self.line(format!(
-                            "call void @hi_print_opt_int_fields(i32 {has}, i64 {value})"
-                        ));
-                    }
-                    // 可选文本（`Process.get` / `Map<Text, Text>.get`）：缺失印 `null`。
-                    //
-                    // 漏这支时 `print(Process.get("X"))` 会掉进 `emit_print_record`
-                    // 并报「不支持该实参类型」——C 侧同样缺打印器，但那侧是 C 编译错误，
-                    // 两个后端的失败面因此不一致。
-                    "%hi_opt_str" => {
-                        let slot = self.spill("%hi_opt_str", &code);
-                        let has = self.field_value("%hi_opt_str", &slot, 0, "i32");
-                        let value = self.field_value("%hi_opt_str", &slot, 1, "i8*");
-                        self.declare("declare void @hi_print_opt_str_fields(i32, i8*)");
-                        self.line(format!(
-                            "call void @hi_print_opt_str_fields(i32 {has}, i8* {value})"
-                        ));
+                    "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool" => {
+                        let ty = ty.clone();
+                        self.emit_print_optional(&code, &ty)?;
                     }
                     // 列表：打印器按「拆开的长度 + 元素指针」取参（结构体按值传参会踩
                     // Windows x64 的 ABI，见 0019 / cbackend_runtime.c 的注释）。
@@ -7257,6 +7341,77 @@ impl<'a> Generator<'a> {
         Ok((value, llvm_ty))
     }
 
+    /// 可选标量的打印：缺失印 `null`、命中印载荷。
+    ///
+    /// **为什么 int / str 走 `_fields`、float / bool 走 `hi_fmt_*`**：
+    /// 运行时给 `hi_opt_int` / `hi_opt_str` 备了拆字段的打印器
+    /// （`hi_print_opt_int_fields` 等），却没有 `hi_opt_float` / `hi_opt_bool`
+    /// 的 `_fields` 变体；而把整个聚合按值传给 `hi_print_opt_float` 会踩
+    /// Windows x64 的 ABI（0019，本文件 88-89 行那条：实测链接通过、运行访问违例）。
+    ///
+    /// 于是 float / bool 走**与插值同一套追加函数**：`hi_fmt_opt_float` /
+    /// `hi_fmt_opt_bool` 收的是标量，缺失写 `null`，并且复用
+    /// `hi_print_float` / `hi_print_bool` **同一个**文本出口
+    /// （`hi_float_text` / `true|false`），所以字节完全一致。
+    fn emit_print_optional(&mut self, code: &str, ty: &str) -> Result<(), String> {
+        let Some((_, payload_ty)) = Self::optional_parts(ty) else {
+            return Err(format!("ir_to_llvm 没有可选值 {ty} 的打印器"));
+        };
+        let slot = self.spill(ty, code);
+        let has = self.field_value(ty, &slot, 0, "i32");
+        let payload = self.field_value(ty, &slot, 1, payload_ty);
+        match ty {
+            "%hi_opt_int" | "%hi_opt_str" => {
+                let function = if ty == "%hi_opt_int" {
+                    "hi_print_opt_int_fields"
+                } else {
+                    "hi_print_opt_str_fields"
+                };
+                self.declare(&format!(
+                    "declare void @{function}(i32, {payload_ty})"
+                ));
+                self.line(format!(
+                    "call void @{function}(i32 {has}, {payload_ty} {payload})"
+                ));
+            }
+            // float / bool：先格式化成文本，再整段打出去（见上面的理由）。
+            other => {
+                let buffer = self.fmt_optional(other, &has, &payload)?;
+                self.declare("declare void @hi_print_str(i8*)");
+                self.line(format!("call void @hi_print_str(i8* {buffer})"));
+            }
+        }
+        Ok(())
+    }
+
+    /// 把一个可选值追加进 fmt 池，返回池里的缓冲指针。
+    ///
+    /// `hi_fmt_opt_int` / `hi_fmt_opt_str` / `hi_fmt_opt_float` / `hi_fmt_opt_bool`
+    /// 收的都是**标量三元组**（缓冲, 标志, 载荷），所以跨语言边界是安全的。
+    /// 插值与「可选值的 print」共用它——两处的文本因此不可能分叉。
+    fn fmt_optional(&mut self, ty: &str, has: &str, payload: &str) -> Result<String, String> {
+        let Some((_, payload_ty)) = Self::optional_parts(ty) else {
+            return Err(format!("ir_to_llvm 没有可选值 {ty} 的格式化入口"));
+        };
+        let function = match ty {
+            "%hi_opt_int" => "hi_fmt_opt_int",
+            "%hi_opt_str" => "hi_fmt_opt_str",
+            "%hi_opt_float" => "hi_fmt_opt_float",
+            "%hi_opt_bool" => "hi_fmt_opt_bool",
+            other => return Err(format!("ir_to_llvm 没有可选值 {other} 的格式化入口")),
+        };
+        self.declare("declare i8* @hi_fmt_begin()");
+        let buffer = self.temp();
+        self.line(format!("{buffer} = call i8* @hi_fmt_begin()"));
+        self.declare(&format!(
+            "declare void @{function}(i8*, i32, {payload_ty})"
+        ));
+        self.line(format!(
+            "call void @{function}(i8* {buffer}, i32 {has}, {payload_ty} {payload})"
+        ));
+        Ok(buffer)
+    }
+
     /// 打印一个记录值：与 C 后端生成的 `hi_print_<Name>` 逐字节一致。
     ///
     /// C 的打印器接收结构体**按值**（Windows x64 上 16 字节的结构体要拆成两个
@@ -7301,6 +7456,11 @@ impl<'a> Generator<'a> {
                 "double" => {
                     self.declare("declare void @hi_print_float(double)");
                     self.line(format!("call void @hi_print_float(double {value})"));
+                }
+                // 可空字段（`record P { x: Integer? }`）：与顶层 print 同一入口，
+                // 缺失印 `null`——退回载荷打印就是静默印零值 / 空行。
+                "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool" => {
+                    self.emit_print_optional(&value, &field_ty)?;
                 }
                 other => {
                     return Err(format!(

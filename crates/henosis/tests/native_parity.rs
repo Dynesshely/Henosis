@@ -2762,9 +2762,10 @@ fn nullable_parameters_and_fields_run_three_way() {
 
 /// 可选载荷的打印：**两侧都不许退回载荷打印**（缺失印零值就是这里的静默错值）。
 ///
-/// C 侧已经给 `Number?` 补上 `hi_opt_float` 打印器（缺失印 `null`，与解释器一致，
-/// 见 `nullable_scalars_match_the_interpreter_in_c`）；LLVM 侧还没补，仍然明确报错。
-/// 一条覆盖率判据走两头：支持的那边必须与语义基准同形，不支持的那边必须拒绝。
+/// 判据分两层：
+/// 1. 产物形状——C 侧必须调 `hi_print_opt_float`，LLVM 侧必须走缺失感知的追加入口
+///    `hi_fmt_opt_float`（它复用 `hi_print_float` 的文本出口）；
+/// 2. 端到端——三路逐字节一致，所以「形状对了但印成 0」也过不了。
 #[test]
 fn option_payload_print_never_falls_back_to_payload() {
     let src = "let m: Map<Text, Number> = { \"a\": 1.5 }\nprint(m.get(\"b\"))\n";
@@ -2776,17 +2777,22 @@ fn option_payload_print_never_falls_back_to_payload() {
         c.contains("hi_print_opt_float"),
         "C 侧没有走可选值打印器（会退回载荷印成 0）：\n{c}"
     );
-    let ll = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 后端必须拒绝打印 %hi_opt_float");
-    assert!(ll.contains("%hi_opt_float"), "LLVM 侧报错没带上类型：{ll}");
+    let ll = henosis::ir_to_llvm::compile(&mir).expect("LLVM 后端应当支持打印 %hi_opt_float");
+    assert!(
+        ll.contains("hi_fmt_opt_float"),
+        "LLVM 侧没有走缺失感知的格式化入口（会退回载荷印成 0）：\n{ll}"
+    );
+    run_three_way("option-print-number", src);
 }
 
-/// 语言层 `T?`（Integer? / Text? / Number? / Boolean?）在 C 侧的表示：
-/// **可选聚合** `hi_opt_*`，`null` 落成 `{ 0, 0 }`。
+/// 语言层 `T?`（Integer? / Text? / Number? / Boolean?）的表示：
+/// 两个原生后端都是**可选聚合**（`hi_opt_*` / `%hi_opt_*`），`null` 落成 `{ 0, 0 }`，
+/// 与运行时逐字段同构。
 ///
-/// 回归背景（2026-12-01）：`Ty::Nullable` 曾被 `ctype` 无条件剥成内层类型，
-/// 于是 `let a: Integer? = null` 落成 `hi_int a = 0`——`print(a)` 印 `0`、
-/// `a ?? 7` 因为「左值不是可选值」把右值**整个丢掉**也印 `0`，
-/// `Text? = null` 印空行。三条全是静默错值，退出码 0。
+/// 回归背景（2026-12-01）：`Ty::Nullable` 曾被两边的类型映射无条件剥成内层类型
+/// （C 的 `ctype` / LLVM 的 `llvm_type`），于是 `let a: Integer? = null` 落成
+/// `hi_int a = 0` / `i64 a`——`print(a)` 印 `0`、`a ?? 7` 因为「左值不是可选值」
+/// 把右值**整个丢掉**也印 `0`，`Text? = null` 印空行。三条全是静默错值，退出码 0。
 const NULLABLE_SCALARS: &str = r#"let a: Integer? = null
 print(a)
 print(a ?? 7)
@@ -2821,69 +2827,117 @@ print(p.x)
 print(P(x: 3).x ?? 8)
 "#;
 
-/// C 腿与解释器**逐字节**比对；LLVM 腿钉「**不许静默错值**」。
-///
-/// LLVM 侧的可空标量正在逐段落位（`llvm_type` → 赋值 / 返回 → 形参 / 字段 →
-/// `??` / `print` / 插值，四段）。缺口还在时它可能构建期拒绝——这没问题；
-/// 但**已经能构建的就必须与解释器一致**，缺口不允许退化成「能跑、输出是错的」
-/// （那正是 `9d4aaf7` 之前 C 侧三处静默错值的形态）。补齐之后这条自然变成三路对拍。
-fn run_c_matches_interpreter(name: &str, src: &str) {
-    if !have_compiler() {
-        eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
-        return;
-    }
-    let expected = henosis::eval::run(src)
-        .unwrap_or_else(|e| panic!("{name}: 解释器失败 {}: {}", e.line, e.message));
-    let out_dir = common::ScratchDir::new("native-parity-c");
-    let src_path = out_dir.join(format!("{name}.henosis"));
-    fs::write(&src_path, src).unwrap();
-    let exe = out_dir.join(format!("{name}-c{}", std::env::consts::EXE_SUFFIX));
-    let build = Command::new(env!("CARGO_BIN_EXE_henosis"))
-        .arg("build")
-        .arg(&src_path)
-        .arg(format!("--out={}", exe.display()))
-        .output()
-        .unwrap();
-    assert!(
-        build.status.success(),
-        "{name}: C 后端构建失败\n{}",
-        String::from_utf8_lossy(&build.stderr)
-    );
-    let run = Command::new(&exe).output().unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&run.stdout),
-        expected,
-        "{name}: C 产物输出与解释器不一致"
-    );
-    // LLVM 侧：要么**明确拒绝**，要么与解释器**逐字节**一致。二者必居其一。
-    let ll_exe = out_dir.join(format!("{name}-ll{}", std::env::consts::EXE_SUFFIX));
-    let ll_build = Command::new(env!("CARGO_BIN_EXE_henosis"))
-        .arg("build")
-        .arg(&src_path)
-        .arg(format!("--emit-llvm={}", out_dir.join(format!("{name}.ll")).display()))
-        .arg(format!("--out={}", ll_exe.display()))
-        .output()
-        .unwrap();
-    if !ll_build.status.success() {
-        // 缺口形态：构建期拒绝（退出码 + 一句明确理由，不是静默产物）。
-        let stderr = String::from_utf8_lossy(&ll_build.stderr);
-        assert!(
-            !stderr.trim().is_empty(),
-            "{name}: LLVM 后端构建失败却没有任何说明（静默失败）"
-        );
-        return;
-    }
-    let ll_run = Command::new(&ll_exe).output().unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&ll_run.stdout),
-        expected,
-        "{name}: LLVM 产物能构建、输出却与解释器不一致（静默错值）"
-    );
+#[test]
+fn nullable_scalars_match_the_interpreter_three_way() {
+    // 四段补齐之后这条是**三路**对拍：表示、`null` 落位、`??`、`== null`、
+    // `print`、插值、形参 / 返回、记录字段全部参与。
+    run_three_way("nullable-scalars", NULLABLE_SCALARS);
 }
 
+/// 第 4 段：四种可空标量 × 两态 × **两种打印方式**（`print` 与插值）。
+///
+/// 每一对「`print(x ?? d)`」与「`print("{x ?? d}")`」必须**字节一致**——
+/// 这两个请求在 LLVM 侧走的是两条不同的运行时入口（可选值的 print 走
+/// `hi_fmt_opt_*` 再 `hi_print_str`；插值走同一个 `hi_fmt_opt_*` 但并进池槽），
+/// 一旦分叉就是「同一个值在两种写法下印出不同文本」。
+///
+/// 顺带钉三件事：
+/// - 直接打印可空值（缺失印 `null`、有值印载荷），四种载荷都走；
+/// - `== null` / `!= null` 判的是标志位，不是拿载荷与 0 比；
+/// - 裸 `print(null)` 印 `null`（C 侧同一句）。
+const NULLABLE_PRINT_AND_INTERPOLATION: &str = r#"let i1: Integer? = 7
+let i2: Integer? = null
+let t1: Text? = "x"
+let t2: Text? = null
+let n1: Number? = 2.5
+let n2: Number? = null
+let b1: Boolean? = true
+let b2: Boolean? = null
+let none = "none"
+
+print(i1 ?? 0)
+print("{i1 ?? 0}")
+print(i2 ?? 0)
+print("{i2 ?? 0}")
+print(t1 ?? none)
+print("{t1 ?? none}")
+print(t2 ?? none)
+print("{t2 ?? none}")
+print(n1 ?? 0.0)
+print("{n1 ?? 0.0}")
+print(n2 ?? 0.0)
+print("{n2 ?? 0.0}")
+print(b1 ?? false)
+print("{b1 ?? false}")
+print(b2 ?? false)
+print("{b2 ?? false}")
+
+print(i1)
+print(i2)
+print(t1)
+print(t2)
+print(n1)
+print(n2)
+print(b1)
+print(b2)
+print("{i1}|{i2}|{t1}|{t2}|{n1}|{n2}|{b1}|{b2}")
+print(i1 == null)
+print(i2 == null)
+print(t1 == null)
+print(t2 == null)
+print(n2 == null)
+print(b1 == null)
+print(null)
+"#;
+
 #[test]
-fn nullable_scalars_match_the_interpreter_in_c() {
-    run_c_matches_interpreter("nullable-scalars", NULLABLE_SCALARS);
+fn nullable_print_and_interpolation_run_three_way() {
+    let expected = henosis::eval::run(NULLABLE_PRINT_AND_INTERPOLATION).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "7\n7\n0\n0\nx\nx\nnone\nnone\n2.5\n2.5\n0.0\n0.0\ntrue\ntrue\nfalse\nfalse\n\
+         7\nnull\nx\nnull\n2.5\nnull\ntrue\nnull\n\
+         7|null|x|null|2.5|null|true|null\n\
+         false\ntrue\nfalse\ntrue\ntrue\nfalse\nnull\n",
+        "可空标量的打印基准变了：{expected:?}"
+    );
+    run_three_way("nullable-print-interp", NULLABLE_PRINT_AND_INTERPOLATION);
+}
+
+/// 没有可空注解的 `null`：两个后端都必须**明确拒绝**。
+///
+/// 解释器能跑（`null` 在它那里是无类型的值），但两个原生后端都需要一个载荷类型
+/// 才能把 `null` 落成 `{ 0, 0 }`。这里钉「明确拒绝」而不是「随便挑个类型」——
+/// 退回零值正是本缺陷的原始形态。
+#[test]
+fn null_without_a_nullable_annotation_is_rejected_by_both_backends() {
+    let src = "let a = null\nprint(a)\n";
+    let expected = henosis::eval::run(src).expect("解释器执行失败");
+    assert_eq!(expected, "null\n", "语义基准变了：{expected:?}");
+    for flavor in ["c", "llvm"] {
+        let out_dir = common::ScratchDir::new("native-parity-null");
+        let src_path = out_dir.join(format!("null-{flavor}.henosis"));
+        fs::write(&src_path, src).unwrap();
+        let exe = out_dir.join(format!("null-{flavor}{}", std::env::consts::EXE_SUFFIX));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_henosis"));
+        command.arg("build").arg(&src_path).arg(format!("--out={}", exe.display()));
+        if flavor == "llvm" {
+            command.arg(format!(
+                "--emit-llvm={}",
+                out_dir.join("null.ll").display()
+            ));
+        }
+        let build = command.output().unwrap();
+        assert!(
+            !build.status.success(),
+            "{flavor}: 没有可空注解的 null 本应被拒绝，却构建成功（静默落零值）"
+        );
+        let stderr = String::from_utf8_lossy(&build.stderr);
+        assert!(
+            stderr.contains("可空") || stderr.contains("null"),
+            "{flavor}: 拒绝理由没说到点上：{stderr}"
+        );
+    }
 }
 
 /// `xs[i] = null`：**必须明确报错**，不许静默落成 `0`。
