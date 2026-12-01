@@ -2101,6 +2101,23 @@ impl Generator {
                     self.line("}");
                     return Ok(());
                 }
+                // 容器与元素类型**从 MIR 的容器类型定**，不能一律写 `hi_ilist` / `hi_int`：
+                // `for x in ["a", "b"]` 的元素是 `const char*`，以前生成
+                // `hi_ilist hi_t = hi_slist_from(...)` 与 `hi_int x = ...items[i]`，
+                // clang 报 incompatible type —— 那是「C 侧生成错类型」的来源。
+                let (holder_ty, element_ty) =
+                    match self.value_ctype_opt(iterable).as_deref() {
+                        Some("hi_slist") => ("hi_slist", "const char*"),
+                        // 值槽列表（List<Number> / List<Boolean>）与记录列表的元素不是
+                        // 裸载荷：前者要按 V 拆箱、后者是 void* 再转记录指针。这一批
+                        // 还没接上，明确报错——不能生成一个必错的 C 声明。
+                        Some(other @ ("hi_vlist" | "hi_rlist")) => {
+                            return Err(format!(
+                                "ir_to_c 的 for 还不支持 {other} 迭代（只支持整数列表 / 字符串列表 / 条目流）"
+                            ))
+                        }
+                        _ => ("hi_ilist", "hi_int"),
+                    };
                 // 接收者先落到临时量上：后面要用 `<recv>.len` 与 `<recv>.items[i]`，
                 // 而且旧路径对表达式 iterable 也是先落临时量（`hi_ilist hi_t8 = xs;`）。
                 let receiver = if let Value::Load(Place::Slot(slot)) = iterable {
@@ -2113,7 +2130,7 @@ impl Generator {
                     let code = self.emit_value(iterable)?;
                     self.temp_seq += 1;
                     let temp = format!("hi_t{}", self.temp_seq);
-                    self.line(format!("hi_ilist {temp} = {code};"));
+                    self.line(format!("{holder_ty} {temp} = {code};"));
                     temp
                 };
                 self.temp_seq += 1;
@@ -2129,9 +2146,12 @@ impl Generator {
                 }
                 let (item_slot_id, item_name) = item_slot;
                 self.names.insert(item_slot_id.0, item_name.clone());
-                self.slot_types.insert(item_slot_id.0, "hi_int".to_string());
+                // 绑定槽的类型跟着**元素类型**走：字符串列表的元素是 `const char*`，
+                // 后面 `print(x)` / `x + "!"` 都靠这个登记选对打印器与拼接。
+                self.slot_types
+                    .insert(item_slot_id.0, element_ty.to_string());
                 self.line(format!(
-                    "hi_int {item_name} = {receiver}.items[{counter}];"
+                    "{element_ty} {item_name} = {receiver}.items[{counter}];"
                 ));
                 self.line("{");
                 self.indent += 1;
@@ -7198,6 +7218,12 @@ impl Generator {
             // 判据取自共享表 `map_value_kind_of_ctype`，与 `param_ctype` 的
             // `List<记录>` 分支是同一条判决，不在这里另认一遍类型名。
             Some(MapValueKind::Record) => Some("hi_rlist".to_string()),
+            // 文本字面量列表在 C 里是**稀疏列表** `hi_slist`（`{ len, const char** }`），
+            // `emit_list` 按 `ListKind::Texts` 发的就是 `hi_slist_from`。
+            // 这里以前漏了这一臂，于是同一个字面量在「生成」与「判型」两处各说一套：
+            // `for x in ["a", "b"]` 的接收者被判成 `hi_ilist`、实际值是 `hi_slist`，
+            // clang 报 incompatible type —— 那是「C 侧生成错类型」的根因。
+            Some(MapValueKind::Text) => Some("hi_slist".to_string()),
             _ => Some("hi_ilist".to_string()),
         }
     }
