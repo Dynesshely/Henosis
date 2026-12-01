@@ -4056,8 +4056,36 @@ impl<'a> Generator<'a> {
             if let Some(empty) = self.empty_container_aggregate(to, value) {
                 return Ok(empty);
             }
+            // 列表加宽：`List<Integer>` → `List<Number>`（check.rs 的 is_sub_vty 承诺的
+            // 子类型关系）。两种表示不同：整数列表是 `%hi_ilist`（元素裸 `i64`），
+            // 数值列表是 `%hi_vlist`（元素带标签的 `%hi_val`），所以落位必须**逐元素包装**。
+            //
+            // 包装交给运行时（`hi_vlist_of_ilist_slots`，标签规则与 `box_value` 同一条：
+            // Integer 落 HI_VAL_INT、载荷在字段 i）。**不能用按值返回的
+            // `hi_vlist_of_ilist`**：16 字节聚合按值跨运行时边界在 Windows x64 上与 C
+            // 的 ABI 不一致（ADR 0019）——出参 + 自己 insertvalue 才是安全的形状。
+            if to == "%hi_vlist" && from == "%hi_ilist" {
+                return Ok(self.widen_ilist_to_vlist(code));
+            }
         }
         self.promote(code, from, to)
+    }
+
+    /// `%hi_ilist` → `%hi_vlist`：运行时逐元素包成带标签的值槽，自己拼回聚合。
+    fn widen_ilist_to_vlist(&mut self, code: String) -> String {
+        let slot = self.spill("%hi_ilist", &code);
+        let len = self.field_value("%hi_ilist", &slot, 0, "i64");
+        let items = self.field_value("%hi_ilist", &slot, 1, "i64*");
+        let out = self.out_param("%hi_val*");
+        self.declare("declare void @hi_vlist_of_ilist_slots(i64, i64*, %hi_val**)");
+        self.line(format!(
+            "call void @hi_vlist_of_ilist_slots(i64 {len}, i64* {items}, %hi_val** {out})"
+        ));
+        let values = self.load_slot("%hi_val*", &out);
+        self.build_sequence(
+            "%hi_vlist",
+            &[("i64", &len), ("%hi_val*", &values)],
+        )
     }
 
     /// 空列表字面量在目标容器下的全零聚合；`None` = 不是这种情况。
