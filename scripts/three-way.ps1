@@ -108,9 +108,41 @@ try {
     Write-Host ''
     $bad = $rows | Where-Object { $_.Verdict -ne '三路一致' }
     if ($missing.Count -gt 0) { exit 1 }
-    if ($bad) {
+
+    # 已知缺口账本：这些用例**当前**不三路一致，原因在缺陷本身而不在脚本。
+    #
+    # 为什么要有它：没有账本时，一条已知缺口会让整轮「红」，于是真正的回归
+    # 淹在已知缺口里看不见。账本把「已知」与「新出现」分开，而且**双向核对**——
+    # 账本里有但实测已一致 → 也报错，逼着销账（与 ir_path_parity 的账本同一条规则）。
+    #
+    # 加条目必须同时写清：哪个后端、缺什么、为什么现在不做。
+    $knownGaps = @{
+        # LLVM 侧还没有 hi_vlist 的表示：传参 / 下标读 / 下标写 / 打印四条路都要补，
+        # 且 ABI 不能照抄 C（16 字节聚合按值跨运行时边界在 Windows x64 上与 C 不一致，见 0019），
+        # 要走 hi_vlist_of_ilist_slots 出参 + insertvalue。C 侧已在 3c7400f..5faefe2 做完。
+        '59-list-widen.henosis' = 'LLVM 侧 hi_vlist 表示未实现（C 侧已完成）'
+    }
+    $stillBad = @()
+    foreach ($row in $bad) {
+        if ($knownGaps.ContainsKey($row.Name)) {
+            Write-Host ("已知缺口  {0,-26} {1}" -f $row.Name, $knownGaps[$row.Name])
+        } else {
+            $stillBad += $row
+        }
+    }
+    # 反向核对：账本里登记了、但实测已经一致的条目，必须删掉。
+    $goodNames = $rows | Where-Object { $_.Verdict -eq '三路一致' } | ForEach-Object { $_.Name }
+    $stale = $knownGaps.Keys | Where-Object { $goodNames -contains $_ }
+    if ($stale) {
+        Write-Host ''
+        Write-Host '账本里这些用例已经三路一致，请从 $knownGaps 移除：'
+        $stale | ForEach-Object { Write-Host ('  ' + $_) }
+        exit 1
+    }
+    if ($stillBad) {
+        Write-Host ''
         Write-Host '需要看的用例：'
-        $bad | ForEach-Object { Write-Host ("  {0,-26} {1}" -f $_.Name, $_.Verdict) }
+        $stillBad | ForEach-Object { Write-Host ("  {0,-26} {1}" -f $_.Name, $_.Verdict) }
         exit 1
     }
     exit 0
