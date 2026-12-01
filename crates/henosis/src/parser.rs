@@ -282,6 +282,7 @@ pub fn parse(src: &str) -> ParseResult {
         depth: 0,
         depth_diag: None,
         depth_exceeded: false,
+        bang_diag: None,
         defer_when: false,
         allow_then: false,
         no_newline_chain: false,
@@ -290,6 +291,12 @@ pub fn parse(src: &str) -> ParseResult {
     let root = parser.parse_module();
     let mut diags = std::mem::take(&mut parser.diags);
     if let Some(diag) = parser.depth_diag.take() {
+        diags.push(diag);
+    }
+    // 粘性诊断：这些是在**表达式尝试**里记下的，而 `try_parse_expr` 失败时会
+    // truncate 掉普通 diags（那是语法探索的正常机制）。`!` 这类「语法本身不成立」
+    // 的诊断不能跟着被回滚掉，所以单独存放，最后并回来。
+    if let Some(diag) = parser.bang_diag.take() {
         diags.push(diag);
     }
     let stats = parser.stats;
@@ -340,6 +347,10 @@ struct Parser<'a> {
     /// 深度超限的诊断。单独存放：try_parse_expr 失败时会 truncate diags，
     /// 挂在 diags 里的诊断会被回滚掉，超限就永远报不出来。
     depth_diag: Option<Diag>,
+    /// `!` 的「语法不成立」诊断。与 `depth_diag` 同理单独存放：`try_parse_expr`
+    /// 失败时会 truncate 普通 diags，否则这条最需要被看到的诊断会被回滚掉，
+    /// 用户只会看到「不透明区间」的兜底报错。
+    bang_diag: Option<Diag>,
     /// 本次语句里已经撞到深度上限：后置链（`a[..][..]`、`f(..)(..)`）与二元链
     /// 必须停止继续包节点，否则回退路径会**迭代地**把 AST 叠成 n 层深，
     /// 后续递归 walk（打印 / 语义高亮 / drop）照样爆栈。
@@ -2400,7 +2411,32 @@ impl<'a> Parser<'a> {
             let end = operand.end;
             return Some(Node { kind: NodeKind::Unary, start, end, text: Some(op), children: vec![operand] });
         }
-        if self.at_punct("-") || self.at_punct("!") || self.at_punct("~") || self.at_word("not")
+        // 0028 §三「算符族 / 完整表」：逻辑族的**符号列是空的**，只有词形
+        // `and` / `or` / `xor` / `not`；「符号是别名」只对位运算成立（`~` = `bitnot`）。
+        // `!` 因此从来不是语言的一部分。以前这里把它当一元运算符收下，结果是
+        // `run` 能跑（eval 里也有一臂 `!`）、下降到 MIR 才报「未知一元运算符 !」——
+        // 「解析过了、后端说不知道」是最差的一种：用户以为语法成立。
+        // 现在在**解析**这一步就明确拒绝，并顺手指名正确写法。
+        if self.at_punct("!") {
+            if self.bang_diag.is_none() {
+                let t = &self.tokens[self.pos.min(self.tokens.len() - 1)];
+                self.bang_diag = Some(Diag {
+                    start: t.start,
+                    end: t.end,
+                    message: "这个语言用 `not` 表示逻辑取反，没有 `!`".into(),
+                });
+            }
+            self.pos += 1;
+            if !self.enter_depth() {
+                return None;
+            }
+            let operand = self.unary();
+            self.leave_depth();
+            // 仍把操作数交出去：诊断已经记下（run / build / check 据此拒绝），
+            // 但语法树保持完整，避免「吞掉表达式」引出一串连锁报错。
+            return operand;
+        }
+        if self.at_punct("-") || self.at_punct("~") || self.at_word("not")
             || self.at_word("bitnot")
         {
             let op = self.text().to_string();
@@ -3067,6 +3103,25 @@ mod tests {
             "{:?}",
             r.diags
         );
+    }
+
+    /// `!` 从来不是语言的一部分（0028 §三：逻辑族只有词形 `and` / `or` / `xor` / `not`，
+    /// 符号别名只给位运算）。必须在**解析**阶段明确拒绝，而不是「解析过了、下降到 MIR
+    /// 才报未知一元运算符」——后者会让用户以为语法成立。
+    #[test]
+    fn bang_is_rejected_at_parse_time_and_points_to_not() {
+        let r = parse("print(!true)
+");
+        let diag = r
+            .diags
+            .iter()
+            .find(|d| d.message.contains("not"))
+            .unwrap_or_else(|| panic!("应为 ! 报一条指向 not 的诊断：{:?}", r.diags));
+        assert!(diag.message.contains("没有"), "{}", diag.message);
+        // `!=` 是独立的两字符记号，不受影响。
+        let r = parse("print(1 != 2)
+");
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
     }
 
     /// 类型位置认元组 `(A, B)`：与 `List<T>` / `Map<K, V>` 同形（Type + 元素子节点），
@@ -3810,7 +3865,8 @@ pub fn describe_json() -> String {
     out.push(']');
     out.push_str(",\"builtin_types\":[\"Integer\",\"Number\",\"Text\",\"Boolean\",\"None\",\"List\",\"Map\",\"Result\"]");
     out.push_str(",\"type_aliases\":{\"int\":\"Integer\",\"bool\":\"Boolean\",\"string\":\"Text\",\"float\":\"Number\"}");
-    out.push_str(",\"unary_operators\":[\"not\",\"!\",\"-\",\"~\",\"bitnot\",\"assert\",\"return\"]");
+    // `!` 不在表里：0028 §三 的逻辑族没有符号别名，只有词形 `not`。
+    out.push_str(",\"unary_operators\":[\"not\",\"-\",\"~\",\"bitnot\",\"assert\",\"return\"]");
     out.push_str(",\"operators\":[");
     let ops: &[(&str, u8)] = &[
         ("=", 0), ("|>", 1), ("or", 2), ("xor", 3), ("and", 4), ("??", 5),

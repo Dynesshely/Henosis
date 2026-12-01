@@ -2597,7 +2597,10 @@ fn node_span(node: &Node) -> usize {
                 Value::Float(f) => Ok(Value::Float(-f)),
                 _ => Err(self.err(node.start, "一元 - 需要数值")),
             },
-            "not" | "!" => match value.truthy() {
+            // 只有 `not`：`!` 不是语言的一部分（0028 §三逻辑族没有符号别名），
+            // 解析器已在 `unary` 里明确拒绝。这里留一臂 `!` 只会让「解释器比语言宽」
+            // 死灰复燃——那正是本轮修掉的那个缺口。
+            "not" => match value.truthy() {
                 Some(b) => Ok(Value::Bool(!b)),
                 None => Err(self.err(node.start, "not 需要布尔值")),
             },
