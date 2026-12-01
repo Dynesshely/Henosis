@@ -5390,6 +5390,28 @@ impl Generator {
         }
     }
 
+    /// 值槽列表元素（`hi_vlist`）的解箱入口：按**元素 V** 选一个运行时函数名。
+    ///
+    /// 与 `unbox_value`（Map 值槽）分开的**唯一处**是 Number：Map 的标签与静态 V
+    /// 恒一致（写进去时按 V 打的标签），而列表会经过「`List<Integer>` 拓宽成
+    /// `List<Number>`」这条转换——元素带着 Integer 标签进了一个 V 是 Number 的容器。
+    /// 语言层的 Number 是 Integer / Float 的联合，所以这里必须读得进两者
+    /// （`hi_val_number_of`）；用 `hi_val_float_of` 只取 f 字段，整数元素一律读到 0。
+    ///
+    /// 其余三种与 `unbox_value` 同一条（标签与 V 恒一致），不另立表示。
+    fn vlist_unbox_of(ctype: &str) -> Result<&'static str, String> {
+        match ctype {
+            "hi_float" => Ok("hi_val_number_of"),
+            "hi_int" => Ok("hi_val_int_of"),
+            "int" => Ok("hi_val_bool_of"),
+            "const char*" => Ok("hi_val_text_of"),
+            other => Err(format!(
+                "ir_to_c 还不支持把 hi_vlist 的元素当 {other} 读（目前只有 Number / Integer / \
+                 Boolean / Text）"
+            )),
+        }
+    }
+
     /// 把 hi_val 值槽按 V 拆箱。`holder` 必须能取地址（左值表达式）。
     fn unbox_value(&mut self, ctype: &str, holder: &str) -> Result<String, String> {
         match self.map_value_kind_of_ctype(ctype)? {
@@ -7141,6 +7163,34 @@ impl Generator {
                 Place::Slot(slot) => self.rlist_elements.get(&slot.0).cloned(),
                 _ => None,
             },
+            // 值槽列表：元素是 `hi_val`，**载荷宽度**由 V 决定（Number → hi_float、
+            // Boolean → int）。这里以前不认 hi_vlist，于是 `xs[0] + xs[1]`
+            // （xs: List<Number>）在二元运算判断处报「无法判断该值的 C 类型」——
+            // 报错指向表达式，根因是元素类型没登记。
+            "hi_vlist" => self.vlist_element_ctype_of(base),
+            _ => None,
+        }
+    }
+
+    /// 值槽列表（`hi_vlist`）元素的**载荷** C 类型（`hi_int` / `hi_float` / `int` …）。
+    ///
+    /// 两条来源，缺一不可：
+    /// 1. `vlist_values`——发射期登记的表（字面量的 V、`Map.values()` 的 V）；
+    /// 2. MIR 的槽类型 `Ty::List(inner)`——形参与带注解的声明**没有值可看**，
+    ///    它们的 V 只写在注解上（`fn sum2(xs: List<Number>)` 就是这一种）。
+    ///
+    /// 都拿不到时返回 `None`，由调用方报错。**不许按目标类型猜一个**：
+    /// 猜错不报错、只印错值，正是今天反复出现的「判据太松」。
+    fn vlist_element_ctype_of(&self, base: &Place) -> Option<String> {
+        let Place::Slot(slot) = base else {
+            // 非槽基座（`f().items[0]` 一类）：V 没有登记的地方，明确报「不知道」。
+            return None;
+        };
+        if let Some(known) = self.vlist_values.get(&slot.0) {
+            return Some(known.clone());
+        }
+        match self.slot_mir_types.get(&slot.0)? {
+            crate::ir::Ty::List(inner) => self.map_value_ctype_of_ty(inner),
             _ => None,
         }
     }
@@ -7811,6 +7861,9 @@ impl Generator {
             Place::Index(base, index) => {
                 let element = self.index_element_ctype(base);
                 let container = self.place_ctype(base);
+                // 值槽列表的元素 V：**先算**（下面 `emit_place` 会把 base 换成代码串，
+                // 而 `vlist_element_ctype_of` 要的是 `Place`）。
+                let vlist_element = self.vlist_element_ctype_of(base);
                 let base = self.emit_place(base)?;
                 let index = self.emit_value(index)?;
                 // 记录列表：`hi_rlist.items` 是 `void **`——元素是**指向堆上记录副本的
@@ -7825,6 +7878,27 @@ impl Generator {
                     })?;
                     return Ok(format!(
                         "(*({element} *)hi_rlist_get({base}, {index}))"
+                    ));
+                }
+                // 值槽列表（`hi_vlist`）：`items` 是 `hi_val*`，元素**不是**载荷。
+                // 直接交出 `(xs.items[i])` 会让 `xs[0] + xs[1]` 变成两个结构体相加，
+                // clang 报 `used struct type value where scalar is required`。
+                //
+                // 解箱依据是**声明处的元素 V**（`vlist_element_ctype_of`：
+                // `List<Number>` → `hi_float`、`List<Boolean>` → `int`），不是从
+                // 使用处的目标类型反推——反推就是猜，猜错只错值不报错。
+                // V 拿不到时报错，不兜 `hi_val_int_of`（那会把浮点读成 0）。
+                if container.as_deref() == Some("hi_vlist") {
+                    let element = vlist_element.ok_or_else(|| {
+                        "ir_to_c 无法确定这个值槽列表（hi_vlist）的元素类型：\
+                         `List<Number>` / `List<Boolean>` 的 V 只登记在声明处，\
+                         请给该容器写上元素类型标注"
+                            .to_string()
+                    })?;
+                    let unboxed = Self::vlist_unbox_of(&element)?.to_string();
+                    let slot = self.fresh_temp();
+                    return Ok(format!(
+                        "({{ hi_vlist {slot} = {base}; {unboxed}(&{slot}.items[{index}]); }})"
                     ));
                 }
                 Ok(format!("({base}.items[{index}])"))

@@ -840,6 +840,22 @@ void *hi_val_obj_of(const hi_val *v) {
     return (v != NULL && v->kind != HI_VAL_NONE) ? v->p : NULL;
 }
 
+/* 按 Number 的**联合语义**读一个值槽：Integer 与 Float 都是 Number。
+ *
+ * 为什么不能直接用 hi_val_float_of：语言层的 Number 是「Integer 或 Float」的联合
+ * （解释器里就是 Value::Int / Value::Float 两种），而 List<Integer> 可以当
+ * List<Number> 用（check.rs 的 is_sub_vty）。拓宽后的容器里元素**仍然带着**
+ * Integer 标签——若按 Float 读只取 f 字段，1 就变成 0.0，这是「能编过、答案错」。
+ *
+ * 反过来把元素改包成 Float 也不行：打印会从 1 变成 1.0，与解释器又差一层。
+ * 所以标签保持元素真实的动态类型，读 Number 的地方用这个函数宽容两者。
+ * Map 值槽不走这里（那边的标签与静态 V 恒一致，照旧用 hi_val_float_of）。 */
+double hi_val_number_of(const hi_val *v) {
+    if (v == NULL || v->kind == HI_VAL_NONE) return 0.0;
+    if (v->kind == HI_VAL_FLOAT) return v->f;
+    return (double)v->i;
+}
+
 typedef struct {
     hi_int len;
     const char **keys;
