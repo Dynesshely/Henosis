@@ -5605,6 +5605,19 @@ impl<'a> Generator<'a> {
                         Some("%hi_vlist") => {
                             self.vlist_values.insert(slot.0, element);
                         }
+                        // 字面量自身是整数列表、但**落位目标是** `%hi_vlist`
+                        // （`var xs: List<Number> = [1, 2]`）：元素 V 仍由初值的
+                        // 真实形态决定（这里有 i64）。不登记就会回落到 MIR 注解的
+                        // `List<Number>` → `double`，于是 `xs[0] + xs[1]` 走浮点加法，
+                        // `print` 出 30.0 而解释器是 30。
+                        _ if self
+                            .slot_llvm_types
+                            .get(&slot.0)
+                            .map(|ty| ty.as_str())
+                            == Some("%hi_vlist") =>
+                        {
+                            self.vlist_values.insert(slot.0, element);
+                        }
                         _ => {}
                     }
                 }
@@ -5669,6 +5682,19 @@ impl<'a> Generator<'a> {
     fn rlist_element_llvm(&self, base: &Place) -> Option<String> {
         match base {
             Place::Slot(slot) => self.rlist_elements.get(&slot.0).cloned(),
+            _ => None,
+        }
+    }
+
+    /// 列表字面量首元素的**静态** LLVM 类型（不求值）。
+    ///
+    /// 只认字面量与槽读取：与 C 侧 `list_kind` 的 `value_ctype_opt(items[0])`
+    /// 覆盖的范围同宽。别的形态返回 `None`，由调用方按「不是数值列表」处理——
+    /// 不在这里猜：猜错的代价是 `1.5` 被塞进 `i64` 截断成 1（静默错值）。
+    fn literal_element_llvm(&self, value: &Value) -> Option<String> {
+        match value {
+            Value::Literal(_) => literal_ir_type(value).map(|ty| ty.to_string()),
+            Value::Load(Place::Slot(slot)) => self.slot_ir_type(*slot).ok(),
             _ => None,
         }
     }
@@ -6065,15 +6091,27 @@ impl<'a> Generator<'a> {
                 }
                 // Number / Boolean 元素的列表 → %hi_vlist（带标签的值槽列表），
                 // 与 C 侧 hi_vlist 同一条：hi_ilist 只能装 i64，硬塞会改变语义。
-                let float_list = !items.is_empty()
-                    && items
-                        .iter()
-                        .all(|item| matches!(item, Value::Literal(Literal::Float(_))));
-                let bool_list = !items.is_empty()
-                    && items
-                        .iter()
-                        .all(|item| matches!(item, Value::Literal(Literal::Bool(_))));
-                if float_list || bool_list {
+                // **判据与 C 侧 `ir_to_c::list_kind` 同源：看首元素的元素类别，
+                // 不是「所有元素都是同一种字面量」。**
+                //
+                // 旧判据要求「全部元素都是 Float 字面量」——`[1.5, 2]` 里 2 是 Integer
+                // 字面量，于是整列表被降成 `%hi_ilist`，1.5 塞进 i64 截断成 1：
+                // 能编过、退码 0、答案错。混合列表是**最容易被漏的边界**，因为它同时踩
+                // 「判据」与「装箱」两条路。
+                //
+                // 元素类别只看**静态形态**（字面量 / 槽读取），不求值——与 C 侧
+                // `value_ctype_opt(items[0])` 覆盖的范围同宽。归到 Number 类的列表
+                // 一律是 `%hi_vlist`：逐元素各自 `box_value`，Integer 元素保留整型标签
+                // （`[1.5, 2]` → `{FLOAT, f=1.5}`、`{INT, i=2}`），不在这里做类型统一。
+                let first_kind = items
+                    .first()
+                    .and_then(|item| self.literal_element_llvm(item))
+                    .and_then(|ty| self.map_value_kind_of_llvm(&ty).ok());
+                let values_list = matches!(
+                    first_kind,
+                    Some(crate::ir_to_c::MapValueKind::Num | crate::ir_to_c::MapValueKind::Bool)
+                );
+                if values_list {
                     let count = items.len().to_string();
                     self.declare("declare %hi_val* @hi_vals(i64)");
                     let pool = self.temp();
