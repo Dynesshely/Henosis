@@ -55,8 +55,11 @@ pub type R<T> = Result<T, LowerError>;
 /// 未声明的标识符（见 examples/runnable/31-globals-shared.henosis）。
 ///
 /// **与下降阶段的区别**：`Lowerer::resolve_and_capture` 按槽（`SymbolId`）精确记，
-/// 这里只有名字，属于**保守**判断——函数内同名局部量会让顶层变量一并被提升，
-/// 代价只是多做一条全局声明，语义不变。别把它当成精确的作用域分析。
+/// 这里只有名字。已经做到精确的那一类是**形参**：形参列表就是 `NodeKind::Param`，
+/// 能按函数单元逐个枚举，所以单元体里的名字会减掉**它自己的**形参名
+/// （见 [`collect_names_in_unit`]）。仍然保守的是**块内局部量**——那需要作用域分析，
+/// 同名局部量会让顶层变量一并被提升，代价只是多做一条全局声明，语义不变。
+/// 别把它当成完整的作用域分析。
 ///
 /// **扫描范围**（与 MIR 侧 `GlobalVar.referenced_by_function` 必须一致，
 /// 见 `tests/globals_reference_parity.rs`）：凡会发射成独立函数体的位置都算——
@@ -70,7 +73,9 @@ pub fn names_used_in_functions(root: &Node) -> HashSet<String> {
             item.kind,
             NodeKind::Fn | NodeKind::Class | NodeKind::Interface | NodeKind::Extend
         ) {
-            collect_referenced_names(item, &mut names);
+            // 类 / 接口 / extend 的体里有多个方法，每个方法各自是一个函数单元：
+            // 走同一套「按单元收集」，形参名就只会遮住自己那个体。
+            collect_names_in_bodies(item, &HashSet::new(), &mut names);
             continue;
         }
         // 其余顶层项里的 **lambda 体**同样要算：lambda 会发射成独立函数（C 的一个
@@ -88,7 +93,7 @@ pub fn names_used_in_functions(root: &Node) -> HashSet<String> {
 /// 判据是「这段代码会不会发射成独立的函数」——lambda 会，顶层语句不会。
 fn collect_lambda_names(node: &Node, out: &mut Vec<String>) {
     if node.kind == NodeKind::Lambda {
-        collect_referenced_names(node, out);
+        collect_names_in_bodies(node, &HashSet::new(), out);
         return;
     }
     for child in &node.children {
@@ -119,6 +124,72 @@ pub fn collect_referenced_names(node: &Node, out: &mut Vec<String>) {
     }
     for child in &node.children {
         collect_referenced_names(child, out);
+    }
+}
+
+/// 遍历「会发射成独立函数」的区域，**按函数单元**收名字。
+///
+/// 与 [`collect_referenced_names`] 的唯一区别：碰到 `Fn` / `Lambda` 时把它交给
+/// [`collect_names_in_unit`] 单独处理，于是**形参名只在自己那个单元里被排除**，
+/// 不会牵连别的函数。`Class` / `Interface` / `Extend` 直接递归就行——它们体里的
+/// 每个方法都是独立的 `Fn`，各自成立一个单元。
+///
+/// `shadowed` 是**外层函数单元的形参名**：单元里嵌套的 lambda 读到同名名字时，
+/// 解析到的是外层形参槽（闭包按槽捕获），不是顶层变量——MIR 侧同样解析到形参槽、
+/// 不记 `referenced_by_function`，所以这里也要跟着排除。
+fn collect_names_in_bodies(node: &Node, shadowed: &HashSet<&str>, out: &mut Vec<String>) {
+    match node.kind {
+        NodeKind::Fn | NodeKind::Lambda => {
+            collect_names_in_unit(node, shadowed, out);
+            return;
+        }
+        NodeKind::Name => {
+            if let Some(name) = &node.text {
+                if !shadowed.contains(name.as_str()) {
+                    out.push(name.clone());
+                }
+            }
+            return;
+        }
+        // 类型名不是变量引用；形参默认值在调用点求值，不属于函数体。
+        NodeKind::Type
+        | NodeKind::TypeNullable
+        | NodeKind::DecoratedType
+        | NodeKind::DefaultValue => return,
+        _ => {}
+    }
+    for child in &node.children {
+        collect_names_in_bodies(child, shadowed, out);
+    }
+}
+
+/// 一个函数单元（`Fn` / `Lambda`）引用的名字：体里的名字**减去它自己的形参名**。
+///
+/// 形参列表就在 `children` 里的 `NodeKind::Param` 上，能精确枚举——所以这一层
+/// 可以比「保守」更准（见 [`names_used_in_functions`] 的注释）。块内局部量仍然不排除
+/// （那需要作用域分析，保守面保留）。
+///
+/// **每个单元各自收集、各自排除**：绝不把全文件的形参名汇总起来统一减，
+/// 否则 `var n = 7` + `fn usesGlobal() => n` + `fn shadow(n) => n` 里的
+/// `usesGlobal` 会被误伤——漏记会让 `n` 不被提升，生成出
+/// `use of undeclared identifier`。
+fn collect_names_in_unit(unit: &Node, inherited: &HashSet<&str>, out: &mut Vec<String>) {
+    let own: HashSet<&str> = unit
+        .children
+        .iter()
+        .filter(|child| child.kind == NodeKind::Param)
+        .filter_map(|child| child.text.as_deref())
+        .collect();
+    let mut shadowed = inherited.clone();
+    shadowed.extend(own);
+    for child in &unit.children {
+        // 形参节点本身不是引用；它的子节点是类型与默认值，也不属于函数体。
+        // 调用实参虽然也包在 `Param` 里，但它们不是单元的**直接**子节点，
+        // 走到那里时仍由 [`collect_names_in_bodies`] 递归进去收（见其注释）。
+        if child.kind == NodeKind::Param {
+            continue;
+        }
+        collect_names_in_bodies(child, &shadowed, out);
     }
 }
 
@@ -6344,12 +6415,102 @@ mod tests {
         assert!(names.contains("g"), "实参里的 g 应当算「函数体引用到的名字」：{names:?}");
         // 类型名不是引用：类型名在 Type 节点里，整棵跳过。
         //
-        // 形参名**会**出现在结果里（函数体里的 `seed` 仍是一个 Name 节点）——
-        // 这正是上面文档说的保守面：有没有和顶层变量同名要靠作用域分析才知道，
-        // 代价只是多提升一个变量。别在这里断言「形参名不算引用」。
+        // 形参名**不会**出现在结果里：体里的 `seed` 解析到的是形参槽，不是顶层变量，
+        // 按单元排除（见 `collect_names_in_unit`）。
         let root = crate::parser::parse("fn f(seed: Integer) -> Integer { seed + 1 }\nprint(f(1))\n").root;
         let names = names_used_in_functions(&root);
         assert!(!names.contains("Integer"), "类型名不算引用：{names:?}");
+    }
+
+    // ---- 形参名按**函数单元**精确排除（59-list-widen 的 `xs` 即此类）----
+    //
+    // 形参列表就在 `NodeKind::Param` 上，能枚举；块内局部量不能（需要作用域分析，
+    // 保守面保留）。四条硬性：只收紧、不漏记、每个单元各自减、lambda 同理。
+
+    /// 硬性 2：形参 `xs` 不是对顶层 `var xs` 的引用——AST 名字扫描必须不记。
+    /// MIR 按槽同样不记（`globals_reference_parity` 要求两侧严格相等）。
+    #[test]
+    fn formal_parameter_is_not_a_reference_to_top_level_variable() {
+        let src = "var xs: List<Number> = [1, 2]\nfn g(xs: List<Number>) -> Integer => xs.length\nprint(g(xs))\n";
+        let root = crate::parser::parse(src).root;
+        let names = names_used_in_functions(&root);
+        assert!(
+            !names.contains("xs"),
+            "形参名 xs 被当成了顶层变量引用：{names:?}"
+        );
+        let mir = lower(src);
+        assert!(!flag_of(&mir, "xs"), "MIR 也没记 xs，AST 侧必须一致");
+    }
+
+    /// 硬性 1：**每个函数各自减自己的形参名**——`usesGlobal` 里的 `n` 是顶层变量，
+    /// 必须仍然记。若把全文件的形参名汇总起来统一减，这里就会漏记，
+    /// 生成出 `use of undeclared identifier`（多记是假问题，漏记是真 bug）。
+    #[test]
+    fn parameter_shadowing_is_per_function() {
+        let src = "var n = 7\nfn usesGlobal() -> Integer => n\nfn shadow(n: Integer) -> Integer => n\nprint(usesGlobal() + shadow(1))\n";
+        let root = crate::parser::parse(src).root;
+        let names = names_used_in_functions(&root);
+        assert!(
+            names.contains("n"),
+            "usesGlobal 里的 n 是顶层变量引用，漏记会让它不被提升：{names:?}"
+        );
+        let mir = lower(src);
+        assert!(flag_of(&mir, "n"), "MIR 侧同样必须记 n");
+    }
+
+    /// 硬性 3：函数体里真的引用了顶层变量（没有同名形参）→ 照旧记。
+    #[test]
+    fn top_level_variable_referenced_from_body_is_recorded() {
+        let src = "var total = 42\nfn read() -> Integer => total + 1\nprint(read())\n";
+        let root = crate::parser::parse(src).root;
+        let names = names_used_in_functions(&root);
+        assert!(names.contains("total"), "函数体里的顶层变量引用不能丢：{names:?}");
+        let mir = lower(src);
+        assert!(flag_of(&mir, "total"));
+    }
+
+    /// 类里有多个方法：形参只遮住**自己那个方法体**。
+    /// `byParam` 的形参 `xs` 不该记，`byGlobal` 里真的读顶层 `xs` 必须记。
+    #[test]
+    fn parameter_shadowing_is_per_method() {
+        let src = "var xs = 7\nclass Box(let n: Integer) {\n fn byParam(xs: Integer) -> Integer => xs\n fn byGlobal() -> Integer => xs\n}\nprint(1)\n";
+        let root = crate::parser::parse(src).root;
+        let names = names_used_in_functions(&root);
+        assert!(
+            names.contains("xs"),
+            "byGlobal 里的 xs 是顶层变量引用，不能被 byParam 的形参连带减掉：{names:?}"
+        );
+        let mir = lower(src);
+        assert!(flag_of(&mir, "xs"), "MIR 侧记了 xs（byGlobal），AST 侧必须一致");
+    }
+
+    /// lambda 同理：只有形参的 lambda 不记；另一个引用顶层变量的 lambda 必须记。
+    #[test]
+    fn lambda_parameter_shadowing_is_per_lambda() {
+        let root = crate::parser::parse("var w = 3\nlet f = (w: Integer) => w + 1\nprint(f(1))\n").root;
+        let names = names_used_in_functions(&root);
+        assert!(!names.contains("w"), "lambda 形参名不是顶层变量引用：{names:?}");
+        let mir = lower("var w = 3\nlet f = (w: Integer) => w + 1\nprint(f(1))\n");
+        assert!(!flag_of(&mir, "w"));
+
+        let src = "var v = 3\nlet shadowed = (v: Integer) => v + 1\nlet real = () => v\nprint(shadowed(1) + real())\n";
+        let root = crate::parser::parse(src).root;
+        let names = names_used_in_functions(&root);
+        assert!(names.contains("v"), "real 这个 lambda 读的是顶层 v：{names:?}");
+        let mir = lower(src);
+        assert!(flag_of(&mir, "v"));
+    }
+
+    /// 函数单元里嵌套的 lambda 读到的是**外层形参槽**（闭包按槽捕获），
+    /// 不是顶层变量：MIR 解析到形参槽、不记，AST 侧也要跟着排除。
+    #[test]
+    fn nested_lambda_sees_enclosing_parameter_as_local() {
+        let src = "var n = 0\nfn f(n: Integer) -> Integer {\n let g = () => n\n g()\n}\nprint(f(1))\n";
+        let root = crate::parser::parse(src).root;
+        let names = names_used_in_functions(&root);
+        assert!(!names.contains("n"), "内层 lambda 读到的是外层形参 n：{names:?}");
+        let mir = lower(src);
+        assert!(!flag_of(&mir, "n"));
     }
 
     #[test]
