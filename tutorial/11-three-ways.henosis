@@ -1,0 +1,55 @@
+// 第 11 课：同一段代码，三种执行
+//
+// Henosis 有三个执行体：
+//
+//   1. 解释器      henosis run tutorial/11-three-ways.henosis
+//   2. C 后端      henosis build tutorial/11-three-ways.henosis --out target/demo-c.exe
+//   3. LLVM 后端   henosis build tutorial/11-three-ways.henosis --emit-llvm target/demo.ll --out target/demo-llvm.exe
+//
+// 三者的输出**逐字节相同**。这不是巧合：解释器是语义基准，
+// 两个原生后端必须与它完全一致——不一致就是缺陷，而不是"实现细节"。
+//
+// 下面这些写法都在三路上验证过：整数与小数、文本插值、列表、Map、Result、类。
+
+fn classify(n: Integer) -> String => switch n {
+    0 => "零"
+    1 => "一"
+    _ => "很多"
+}
+
+class Counter(let start: Integer) {
+    fn plus(step: Integer) -> Integer => start + step
+}
+
+let c = Counter(start: 10)
+print(classify(0))
+print(classify(1))
+print(classify(42))
+print(c.plus(5))
+
+let xs = [3, 1, 2]
+print(xs.sorted())
+print(xs.sum())
+
+let ages = {
+    "ada": 36
+}
+print(ages.get("ada") ?? 0)
+print(ages.get("nobody") ?? -1)
+
+fn parse(raw: String) -> Result<Integer, String> {
+    if raw == "bad" {
+        Err("坏了")
+    } else {
+        Ok(7)
+    }
+}
+
+switch parse("bad") {
+    Ok(v) => print("ok {v}")
+    Err(e) => print("err {e}")
+}
+
+let n: Number = 3.5
+print(n * 2)
+print("插值 {n} 与 {c.plus(1)}")

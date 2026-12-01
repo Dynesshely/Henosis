@@ -1,0 +1,16 @@
+// 第 1 课：第一个程序
+//
+// 运行：henosis run tutorial/01-hello.henosis
+//
+// print 是最常用的函数：把一个值输出到屏幕，末尾自动换行。
+
+print("hello, world")
+
+// print 什么都能收：字符串、整数、小数、布尔
+print(42)
+print(3.14)
+print(true)
+
+// 三个双引号写多行字符串
+print("""第一行
+第二行""")

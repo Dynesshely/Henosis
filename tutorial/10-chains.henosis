@@ -1,0 +1,38 @@
+// 第 10 课：链式与声明式
+//
+// Henosis 鼓励「描述你要什么」而不是「写怎么一步步做」。
+// 下面每一行都是一个完整的数据处理流程。
+
+let nums = [5, 3, 8, 1, 9, 2]
+
+// 链式调用：每一步的结果直接接下一步
+print(nums.sorted())                            // [1, 2, 3, 5, 8, 9]
+print(nums.sorted().take(3))                    // [1, 2, 3]
+print(nums.filter(n => n > 3))                  // [5, 8, 9]
+print(nums.filter(n => n > 3).sum())            // 22
+print(nums.map(n => n * n))                     // [25, 9, 64, 1, 81, 4]
+
+// 链式 + 插值
+let total   = nums.sum()
+let howMany = nums.length
+print("一共 {howMany} 个数，加起来是 {total}")
+
+// 文本处理：拆分 → 排序 → 拼回
+let words = "delta,alpha,charlie".split(",")
+print(words.sorted().join(" | "))   // alpha | charlie | delta
+
+// ---- 定长列表与段修饰符 ----
+// 用 ... 声明长度，元素初始化为零值
+var slots = [ ... 3 ]
+print(slots)                      // [0, 0, 0]
+
+// filled with：整个填成同一个值
+let filled = [ ... 4 ] filled with 9
+print(filled)                     // [9, 9, 9, 9]
+
+// started with / ended with：首尾覆盖。修饰符按书写顺序执行，后面的覆盖前面的
+let mixed = [ ... 5 ] filled with 0 started with [1, 2]
+print(mixed)                      // [1, 2, 0, 0, 0]
+
+let tail = [ ... 5 ] filled with 0 ended with [8, 9]
+print(tail)                       // [0, 0, 0, 8, 9]

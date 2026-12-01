@@ -1,0 +1,47 @@
+// 第 4 课：条件分支
+
+let n = 7
+
+// if 是**表达式**：单行时用 then / else 直接产出值
+let size = if n > 5 then "big" else "small"
+print(size)                    // big
+
+let parity = if n mod 2 == 0 then "偶数" else "奇数"
+print(parity)                  // 奇数
+
+// 多路分支：then / else if / else 能连写
+let sign = if n < 0 then "负数" else if n == 0 then "零" else "正数"
+print(sign)                    // 正数
+
+// 块形态做多路分支
+if n < 0 {
+    print("负数")
+} else {
+    if n == 0 {
+        print("零")
+    } else {
+        print("正数")
+    }
+}
+
+// switch 按值分派：每个分支一个模式
+let cmd = "start"
+switch cmd {
+    "start" => print("启动")
+    "stop" => print("停止")
+    _ => print("未知命令")
+}
+
+// switch 也是表达式，能直接产出值
+let level = switch n {
+    0 => "零"
+    1 => "一"
+    _ => "很多"
+}
+print(level)                   // 很多
+
+// switch 匹配具体值
+switch n {
+    7 => print("正好是 7")
+    _ => print("不是 7")
+}
