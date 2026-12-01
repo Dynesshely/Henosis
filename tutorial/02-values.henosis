@@ -36,8 +36,10 @@ print((2 + 3) * 4)              // 20    括号优先
 print(7.0 / 2.0)            // 3.5
 
 // ---- 比较与逻辑 ----
-print(3 < 5)                    // true
-print(3 == 3)                   // true
-print(3 != 4)                   // true
-print(not true)                 // false
-print(not (3 == 4))             // true
+print(3 < 5)                        // true
+print(3 == 3)                       // true
+print(3 != 4)                       // true
+print(true and false)               // false
+print(true or false)                // true
+print(not true)                     // false
+print(not (3 == 4))                 // true

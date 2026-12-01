@@ -71,6 +71,19 @@ let names = ["ada", "alan"]
 print(names.join(" & "))        // ada & alan
 ```
 
+文本列表能 `join` / `sorted` / `length` / 下标 / `clone`，也能 `for` 遍历：
+
+```henosis
+let parts = "delta,alpha".split(",")
+for p in parts {
+    print(p)
+}
+```
+
+> **但 `map` / `filter` / `fold` 目前只支持整数列表。** 对文本列表用它们会得到一句明确的
+> 「尚未支持 `hi_slist` 上的方法 `map`」——不是算错，是明确拒绝。
+> 需要变换文本列表时，用 `for` 自己收集，或者先转成别的表示。
+
 ## 试一下
 
 1. 给 `ages` 加一个键，看 `length` 和 `keys()` 怎么变。
