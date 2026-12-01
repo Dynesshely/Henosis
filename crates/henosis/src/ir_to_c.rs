@@ -1827,7 +1827,25 @@ impl Generator {
                 };
                 // 类型：**优先查 MIR**（下降阶段已登记的），查不到才退回生成器推断。
                 // 每把一条规则搬进 `lower::fill_slot_types`，这里就少一条要维护的副本。
-                let mir_ty = mir.slot_type(*slot).map(|ty| self.param_ctype(ty.clone()));
+                //
+                // **可空注解必须在这里补查**（与 `Stmt::Assign` 查 `mir.globals` 同一口径）：
+                // `fill_slot_types` 的第一遍只收 Map / List 容器，`Integer?` 这类可空注解
+                // 它一条都不登记，而 `Stmt::Decl.ty` 是**声明事实**、就在手边。
+                //
+                // 不补查的后果比「丢掉可空」更远：函数体内的 `let x: Integer? = if … else null`
+                // 连 `hi_opt_int` 都不会生成，产物里是 `hi_int x = ({ … else 0 … });`
+                // —— 可空信息当场丢失，随后 `print(x)` / `x ?? 7` 全按载荷走，
+                // 而顶层同一个程序却是对的（顶层 `let` 在 MIR 里是 `Assign`，那里有 globals 补查）。
+                //
+                // 判据仍然**只认可空注解**：`let bad: Result<Json, JsonError> = Json.parse(…)`
+                // 的注解是泛化形态，无条件采用会把具体的 `hi_json_result` 降级（见 `keep_nullable`）。
+                let mir_ty = mir
+                    .slot_type(*slot)
+                    .map(|ty| self.param_ctype(ty.clone()))
+                    .or_else(|| match ty {
+                        crate::ir::Ty::Nullable(_) => Some(self.param_ctype(ty.clone())),
+                        _ => None,
+                    });
                 if let Some(ty) = self.keep_nullable(*slot, self.slot_ctype(mir_ty, init.as_ref())) {
                     self.slot_types.insert(slot.0, ty);
                 }
@@ -2778,34 +2796,7 @@ impl Generator {
                 then_value,
                 else_value,
                 ..
-            } => {
-                let out_ty = self
-                    .infer_value_ctype(else_value)
-                    .or_else(|| self.infer_value_ctype(then_value))
-                    .unwrap_or_else(|| "hi_int".to_string());
-                let mut parts: Vec<String> = Vec::new();
-                let start = self.lines.len();
-                let cond_code = self.emit_value(cond)?;
-                parts.extend(self.lines.drain(start..));
-                self.temp_seq += 1;
-                let out = format!("hi_t{}", self.temp_seq);
-                let zero = self.default_return(&out_ty);
-                parts.push(format!("{out_ty} {out} = {zero};"));
-                parts.push(format!("if ({cond_code}) {{"));
-                let start = self.lines.len();
-                let then_code = self.emit_value(then_value)?;
-                parts.extend(self.lines.drain(start..));
-                parts.push(format!("{out} = {then_code};"));
-                parts.push("}".to_string());
-                parts.push("else {".to_string());
-                let start = self.lines.len();
-                let else_code = self.emit_value(else_value)?;
-                parts.extend(self.lines.drain(start..));
-                parts.push(format!("{out} = {else_code};"));
-                parts.push("}".to_string());
-                parts.push(format!("{out};"));
-                Ok(format!("({{ {} }})", parts.join("\n")))
-            }
+            } => self.emit_if_value(cond, then_value, else_value, None),
             // Sequence：prelude 里的语句先发射，再求 value。
             //
             // prelude 里只可能出现 `?` 传播展开出来的两种语句（临时槽声明 + 提前返回检查），
@@ -2870,7 +2861,7 @@ impl Generator {
             // C 没有「表达式级 switch」，而语句表达式里可以有 `if`——先在临时量里装
             // 被匹配值，再逐分支 `if / else if`，命中那一支把值写进结果临时量。
             // 与 `Value::If` 同一条思路，产物形状也一致。
-            Value::Match { scrutinee, arms, .. } => self.emit_match_value(scrutinee, arms),
+            Value::Match { scrutinee, arms, .. } => self.emit_match_value(scrutinee, arms, None),
             // 赋值表达式：值是**赋进去的值**（eval.rs 的
             // assignment_as_tail_expression_returns_value）。
             Value::Assign { target, value, origin } => {
@@ -2878,6 +2869,106 @@ impl Generator {
             }
             other => Err(format!("ir_to_c 尚未支持值：{other:?}")),
         }
+    }
+
+    /// 表达式 if（`if c then a else b`）在**值位置**的发射。
+    ///
+    /// `target` 是**落位点给的目标 C 类型**（`Stmt::Decl` / `Assign` / `return` /
+    /// 实参 / 字段初值都已经持有它）。它是本函数存在的全部理由：
+    ///
+    /// **分支汇合必须走收口 `coerce_to_ctype`，不能各分支各自裸赋值。**
+    /// 传 `None` 时沿用旧行为（按分支形态推类型、原样赋值）——那是"没有落位点"的
+    /// 情形（例如 if 出现在一个不要求特定类型的表达式里）。
+    ///
+    /// 为什么必须有 `target`：`let x: Integer? = if false then 1 else null` 的两支
+    /// 分别是 `1`（`hi_int`）与 `null`（旧路径落 `0`）。没有目标时结果临时量被推成
+    /// `hi_int`，`else null` 就落成 `0`；随后 `coerce_to_ctype` 拿到这个 `0`
+    /// 再包成 `{ 1, 0 }`——**`has` 恒为 1**，`print(x)` 印 0、`x ?? 7` 也因为
+    /// "有值"而返回 0。两处静默错值，根因都是汇合处不知道目标。
+    ///
+    /// 产物形状：
+    ///
+    /// ```c
+    /// ({ <条件里的临时语句>
+    ///    T hi_tN = <T 的零值>;
+    ///    if (cond) { <then 里的临时语句> hi_tN = <then 落进 T>; }
+    ///    else      { <else 里的临时语句> hi_tN = <else 落进 T>; }
+    ///    hi_tN; })
+    /// ```
+    fn emit_if_value(
+        &mut self,
+        cond: &Value,
+        then_value: &Value,
+        else_value: &Value,
+        target: Option<&str>,
+    ) -> Result<String, String> {
+        let out_ty = match target {
+            Some(target) => target.to_string(),
+            None => self
+                .infer_value_ctype(else_value)
+                .or_else(|| self.infer_value_ctype(then_value))
+                .unwrap_or_else(|| "hi_int".to_string()),
+        };
+        let mut parts: Vec<String> = Vec::new();
+        let start = self.lines.len();
+        let cond_code = self.emit_value(cond)?;
+        parts.extend(self.lines.drain(start..));
+        self.temp_seq += 1;
+        let out = format!("hi_t{}", self.temp_seq);
+        // 零值按**目标**类型取：可空目标是 `(hi_opt_int){ 0, 0 }`（= null），
+        // 不是 `0`。它只在"两支都没写进 out"的不可达情形下可见，但写错就是
+        // 「类型一致、语义不对」的伪零值。
+        let zero = self.default_return(&out_ty);
+        parts.push(format!("{out_ty} {out} = {zero};"));
+        parts.push(format!("if ({cond_code}) {{"));
+        let then_code = self.emit_branch_into(then_value, &out_ty, target.is_some(), &mut parts)?;
+        parts.push(format!("{out} = {then_code};"));
+        parts.push("}".to_string());
+        parts.push("else {".to_string());
+        let else_code = self.emit_branch_into(else_value, &out_ty, target.is_some(), &mut parts)?;
+        parts.push(format!("{out} = {else_code};"));
+        parts.push("}".to_string());
+        parts.push(format!("{out};"));
+        Ok(format!("({{ {} }})", parts.join("\n")))
+    }
+
+    /// 一个 `if` / `switch` 分支值落进汇合处的**目标类型**。
+    ///
+    /// 两条约束：
+    ///
+    /// 1. 分支里的临时语句必须留在**本分支的 `{ }` 内**——挪到外面等于把没走的
+    ///    那一支的副作用也执行一遍；
+    /// 2. 落位必须走 `coerce_to_ctype`（收口）。已经有一个目标时不再先求值一遍：
+    ///    分支本身是 `If` / `Match` 时直接把目标**传下去**，汇合点逐层下传，
+    ///    最终每个叶子值各自落位——这正是"落位点知道目标"该有的形状。
+    fn emit_branch_into(
+        &mut self,
+        value: &Value,
+        target: &str,
+        coerce: bool,
+        parts: &mut Vec<String>,
+    ) -> Result<String, String> {
+        if coerce {
+            match value {
+                Value::If {
+                    cond,
+                    then_value,
+                    else_value,
+                    ..
+                } => return self.emit_if_value(cond, then_value, else_value, Some(target)),
+                Value::Match { scrutinee, arms, .. } => {
+                    return self.emit_match_value(scrutinee, arms, Some(target))
+                }
+                _ => {}
+            }
+        }
+        let start = self.lines.len();
+        let code = self.emit_value(value)?;
+        parts.extend(self.lines.drain(start..));
+        if !coerce {
+            return Ok(code);
+        }
+        self.coerce_to_ctype(target, Some(value), code)
     }
 
     /// 赋值**表达式**（值位置）：值是赋进去的值。
@@ -5912,6 +6003,7 @@ impl Generator {
         &mut self,
         scrutinee: &Value,
         arms: &[crate::ir::MatchArm],
+        target: Option<&str>,
     ) -> Result<String, String> {
         let mut parts: Vec<String> = Vec::new();
         // 被匹配值的求值语句（可能自带 prelude）要先落到语句表达式里面。
@@ -5928,17 +6020,20 @@ impl Generator {
         for arm in arms {
             self.bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref())?;
         }
-        let out_ty = arms
-            .iter()
-            .find_map(|arm| match &arm.body {
-                crate::ir::MatchBody::Value(value) => self.value_ctype_opt(value),
-                crate::ir::MatchBody::Block(block) => {
-                    block.tail.as_ref().and_then(|value| self.value_ctype_opt(value))
-                }
-            })
-            .ok_or_else(|| {
-                "ir_to_c 无法判断值位置 switch 的结果类型（分支里没有值）".to_string()
-            })?;
+        let out_ty = match target {
+            Some(target) => target.to_string(),
+            None => arms
+                .iter()
+                .find_map(|arm| match &arm.body {
+                    crate::ir::MatchBody::Value(value) => self.value_ctype_opt(value),
+                    crate::ir::MatchBody::Block(block) => {
+                        block.tail.as_ref().and_then(|value| self.value_ctype_opt(value))
+                    }
+                })
+                .ok_or_else(|| {
+                    "ir_to_c 无法判断值位置 switch 的结果类型（分支里没有值）".to_string()
+                })?,
+        };
         let out = self.fresh_temp();
         let zero = self.default_return(&out_ty);
         parts.push(format!("{out_ty} {out} = {zero};"));
@@ -5955,11 +6050,16 @@ impl Generator {
             {
                 parts.push(line);
             }
+            // 分支值落进结果临时量：与 `emit_if_value` 的分支同一条口径——
+            // 有目标时走收口 `coerce_to_ctype`（`emit_branch_into`），没有目标时维持旧行为。
+            //
+            // 不落位的话，`switch` 的分支值 `null` 与 `Integer?` 目标之间的
+            // 「有值 / 缺失」区别就丢了：`null` 落 0、结果临时量是 `hi_int`，
+            // 与 `if` 分支汇合处是同一种静默错值。
+            let coerce = target.is_some();
             match &arm.body {
                 crate::ir::MatchBody::Value(value) => {
-                    let start = self.lines.len();
-                    let code = self.emit_value(value)?;
-                    parts.extend(self.lines.drain(start..));
+                    let code = self.emit_branch_into(value, &out_ty, coerce, &mut parts)?;
                     parts.push(format!("{out} = {code};"));
                 }
                 // 块形态的分支体：语句照发，块尾值写进结果临时量。
@@ -5977,9 +6077,7 @@ impl Generator {
                     parts.extend(self.lines.drain(start..));
                     result?;
                     if let Some(tail) = &block.tail {
-                        let start = self.lines.len();
-                        let code = self.emit_value(tail)?;
-                        parts.extend(self.lines.drain(start..));
+                        let code = self.emit_branch_into(tail, &out_ty, coerce, &mut parts)?;
                         parts.push(format!("{out} = {code};"));
                     }
                 }
@@ -8516,6 +8614,30 @@ impl Generator {
                     // 丢弃刚拿到的 `code` 是安全的：`emit_value` 只返回字符串、不改发射流，
                     // 这里整段替换成重新求值的那一份，运行时**只求值一次**。
                     return self.emit_option_value(value, target);
+                }
+                // ---- 目标可空，而值是「分支汇合」形态 ----
+                //
+                // `let x: Integer? = if false then 1 else null` 以前走到下面那条兜底：
+                // 整条 if 表达式先被求成 `hi_int`（`else null` 落 `0`），再包成
+                // `{ 1, 0 }`——**`has` 恒为 1**，于是 `print(x)` 印 0、`x ?? 7`
+                // 也因为"有值"而返回 0。两处静默错值。
+                //
+                // 兜底那条判据本身没错，错在它把"已求值的标量"套进聚合：对 `If` / `Match`
+                // 而言值根本还没落位，目标必须**下传到分支汇合**，让每一支各自走本函数。
+                // 这正是 `emit_option_value` 处理 `Map.get` 的同一条思路（重新求值，
+                // 而不是把错形状包起来）：`emit_value` 对 `If` / `Match` 只返回字符串、
+                // 内部已 drain 临时语句，所以重发不会产生重复求值。
+                match value {
+                    Value::If {
+                        cond,
+                        then_value,
+                        else_value,
+                        ..
+                    } => return self.emit_if_value(cond, then_value, else_value, Some(target)),
+                    Value::Match { scrutinee, arms, .. } => {
+                        return self.emit_match_value(scrutinee, arms, Some(target))
+                    }
+                    _ => {}
                 }
                 Ok(format!("({target}){{ 1, ({payload})({code}) }}"))
             }
