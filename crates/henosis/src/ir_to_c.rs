@@ -8202,6 +8202,26 @@ impl Generator {
                     }
                 }
             }
+            // 列表**元素加宽**：整数列表喂给数值列表（`List<Integer>` → `List<Number>`）。
+            //
+            // 语言层明确承诺了这一条（`check.rs` 的 `is_sub_vty`：
+            // `(Vty::List(a), Vty::List(b)) => is_sub_vty(a, b)`），解释器也真的能跑；
+            // 但两个 C 表示不同——整数列表是 `hi_ilist`（元素是裸 `hi_int`），
+            // 数值列表是 `hi_vlist`（元素是带标签的 `hi_val`）。所以落位时**必须
+            // 逐元素包装**，直接把 `hi_ilist` 传过去只会得到
+            // `passing 'hi_ilist' to parameter of incompatible type 'hi_vlist'`。
+            //
+            // 包装交给运行时（`hi_vlist_of_ilist`），标签与 Map 值槽同一套规则
+            // （Integer → `HI_VAL_INT`，见 `box_value`）——生成侧不自己拼标签。
+            //
+            // 两条判据**都对上**才动手：目标的容器是 `hi_vlist`，源的发射形态是
+            // `hi_ilist`。源本来就是数值列表（`hi_vlist`）时下面的「同型原样」会接住。
+            if target == "hi_vlist" && source_ctype.as_deref() == Some("hi_ilist") {
+                let holder = self.fresh_temp();
+                return Ok(format!(
+                    "({{ hi_ilist {holder} = {code}; hi_vlist_of_ilist({holder}.len, {holder}.items); }})"
+                ));
+            }
             return Ok(code);
         };
         match value {

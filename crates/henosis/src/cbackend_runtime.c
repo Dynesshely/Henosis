@@ -1062,6 +1062,39 @@ void hi_print_vlist_fields(hi_int len, const hi_val *items, hi_val_printer print
     }
     hi_print_str("]");
 }
+/* ---- hi_ilist → hi_vlist 的元素包装（数值加宽在列表上）----
+ *
+ * 语言层 List<Integer> 可以当 List<Number> 用（check.rs 的 is_sub_vty 明确承诺），
+ * 解释器也真的能跑；但两个 C 表示不同：整数列表是 hi_ilist（元素裸 hi_int），
+ * 数值列表是 hi_vlist（元素是带标签的 hi_val）。所以调用点的形参落位必须
+ * **逐元素包装**——直接把 hi_ilist 塞过去，clang 只会说
+ * "passing 'hi_ilist' to parameter of incompatible type 'hi_vlist'"，离根因两跳。
+ *
+ * 标签与 Map 值槽**同一套规则**（生成代码 ir_to_c::box_value 发的就是这一条）：
+ * Integer 落 HI_VAL_INT，载荷在字段 i。**不要另发明标签值。**
+ *
+ * 出参形式是给 LLVM 后端用的：16 字节聚合按值跨越运行时边界在 Windows x64 上
+ * 与 C 的 ABI 不一致（见 0019），那边只拿到 %hi_val* 自己拼结构。 */
+void hi_vlist_of_ilist_slots(hi_int len, const hi_int *items, hi_val **out) {
+    hi_int count = len > 0 ? len : 1;
+    hi_val *values = (hi_val *)calloc((size_t)count, sizeof(hi_val));
+    if (values == NULL) { fputs("运行时错误: 内存不足\n", stderr); exit(1); }
+    for (hi_int i = 0; i < len; i++) {
+        values[i].kind = HI_VAL_INT;
+        values[i].i = items[i];
+        values[i].f = 0.0;
+        values[i].p = NULL;
+    }
+    *out = values;
+}
+
+hi_vlist hi_vlist_of_ilist(hi_int len, const hi_int *items) {
+    hi_vlist list;
+    list.len = len;
+    list.items = NULL;
+    hi_vlist_of_ilist_slots(len, items, &list.items);
+    return list;
+}
 
 /* ---- MapEntry 列表：`Map.entries()` 的产物 / `Map.from` 的入参 ----
  * 见 docs/stdlib/core/map.md：`List<MapEntry<K, V>>` 与 `Map<K, V>` 是同一个
