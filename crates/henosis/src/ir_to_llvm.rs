@@ -1983,7 +1983,7 @@ impl<'a> Generator<'a> {
                         .current_return
                         .clone()
                         .unwrap_or_else(|| ty.clone());
-                    let code = self.promote(code, &ty, &target)?;
+                    let code = self.coerce_value(Some(value), code, &ty, &target)?;
                     if target == "void" {
                         self.line("ret void".to_string());
                     } else {
@@ -2006,7 +2006,7 @@ impl<'a> Generator<'a> {
                     // 例如返回值标注成 `-> None` 的闭包（`let f = say` 的包装闭包）。
                     self.line("ret void".to_string());
                 } else {
-                    let code = self.promote(code, &ty, &target)?;
+                    let code = self.coerce_value(Some(tail), code, &ty, &target)?;
                     self.line(format!("ret {target} {code}"));
                 }
             }
@@ -2088,7 +2088,7 @@ impl<'a> Generator<'a> {
                 let name = self.slot_name(*slot);
                 let ty = self.slot_ir_type(*slot)?;
                 let (code, value_ty) = self.emit_value(value)?;
-                let code = self.promote(code, &value_ty, &ty)?;
+                let code = self.coerce_value(Some(value), code, &value_ty, &ty)?;
                 // 赋值换了 Boolean / Integer 哪一边时，值语义跟着换（槽宽不变）。
                 self.note_value_kind(*slot, &value_ty);
                 self.note_container_value(*slot, value);
@@ -2106,7 +2106,7 @@ impl<'a> Generator<'a> {
             } => {
                 let (pointer, ty) = self.emit_place_address(target)?;
                 let (code, value_ty) = self.emit_value(value)?;
-                let code = self.promote(code, &value_ty, &ty)?;
+                let code = self.coerce_value(Some(value), code, &value_ty, &ty)?;
                 self.line(format!("store {ty} {code}, {ty}* {pointer}"));
                 Ok(())
             }
@@ -2289,7 +2289,7 @@ impl<'a> Generator<'a> {
                 match (value, target) {
                     (Some(value), Some(target)) => {
                         let (code, ty) = self.emit_value(value)?;
-                        let code = self.promote(code, &ty, &target)?;
+                        let code = self.coerce_value(Some(value), code, &ty, &target)?;
                         if target == "void" {
                             self.line("ret void".to_string());
                         } else {
@@ -2432,7 +2432,7 @@ impl<'a> Generator<'a> {
                     Some(ty) => ty,
                     None => value_ty.clone(),
                 };
-                let code = self.promote(code, &value_ty, &ty)?;
+                let code = self.coerce_value(Some(value), code, &value_ty, &ty)?;
                 self.slot_llvm_types.insert(slot.0, ty.clone());
                 self.declared.insert(slot.0);
                 self.note_container_value(slot, value);
@@ -3489,7 +3489,7 @@ impl<'a> Generator<'a> {
                 }
                 let (pointer, ty) = self.emit_place_address(target)?;
                 let (code, value_ty) = self.emit_value(value)?;
-                let code = self.promote(code, &value_ty, &ty)?;
+                let code = self.coerce_value(Some(value), code, &value_ty, &ty)?;
                 if let Place::Slot(slot) = target {
                     self.note_value_kind(*slot, &value_ty);
                     self.note_container_value(*slot, value);
@@ -4037,6 +4037,53 @@ impl<'a> Generator<'a> {
         Ok((out, payload_ty.to_string()))
     }
 
+    /// 值落进目标类型：先试「空容器换壳」，其余交给 `promote`。
+    ///
+    /// 为什么需要这一层：`[]` 在 MIR 里是空列表，发射出来只能是 `%hi_ilist`
+    /// （`emit_list` 对空列表没有元素可判类别），而签名侧现在按**元素类型**
+    /// 声明容器（`ir_type_of`：`%hi_vlist` / `%hi_slist` / `%hi_rlist`）。
+    /// 与 C 侧 `ir_to_c::coerce_to_ctype` 的 `empty_container_literal`
+    /// **同一判据**：判据是「值为空」这条硬信息，零长度的容器在几种表示里
+    /// 只有长度字段有意义（其余字段为空指针 / 零值），所以换壳是语义无损的。
+    fn coerce_value(
+        &mut self,
+        value: Option<&Value>,
+        code: String,
+        from: &str,
+        to: &str,
+    ) -> Result<String, String> {
+        if from != to {
+            if let Some(empty) = self.empty_container_aggregate(to, value) {
+                return Ok(empty);
+            }
+        }
+        self.promote(code, from, to)
+    }
+
+    /// 空列表字面量在目标容器下的全零聚合；`None` = 不是这种情况。
+    ///
+    /// 字段顺序与 `finish()` 里那几个 `type` 定义逐字段一致。
+    fn empty_container_aggregate(&mut self, target: &str, value: Option<&Value>) -> Option<String> {
+        let Some(Value::List {
+            items: crate::ir::ListInit::Items(items),
+            ..
+        }) = value
+        else {
+            return None;
+        };
+        if !items.is_empty() {
+            return None;
+        }
+        let fields: &[(&str, &str)] = match target {
+            "%hi_ilist" => &[("i64", "0"), ("i64*", "null")],
+            "%hi_slist" | "%hi_rlist" => &[("i64", "0"), ("i8**", "null")],
+            "%hi_vlist" => &[("i64", "0"), ("%hi_val*", "null")],
+            "%hi_entries" => &[("i64", "0"), ("i8**", "null"), ("%hi_val*", "null")],
+            _ => return None,
+        };
+        Some(self.build_sequence(target, fields))
+    }
+
     /// 把值从 `from` 类型转换到 `to` 类型（int 之间的收窄、int ↔ double）。
     ///
     /// LLVM 不做隐式类型提升——C 里 `1 + 1.5` 自动变 `2.5`，LLVM 里必须显式
@@ -4419,7 +4466,7 @@ impl<'a> Generator<'a> {
                         .get(index)
                         .map(|(_, _, declared)| self.llvm_type(declared))
                         .unwrap_or_else(|| ty.clone());
-                    let code = self.promote(code, &ty, &target)?;
+                    let code = self.coerce_value(Some(&argument.value), code, &ty, &target)?;
                     rendered.push(format!("{target} {code}"));
                 }
                 let signature = rendered.join(", ");
@@ -8041,7 +8088,14 @@ impl<'a> Generator<'a> {
                 if name == "length"
                     && matches!(
                         base_ty.as_str(),
-                        "%hi_ilist" | "%hi_slist" | "%hi_map" | "%hi_vlist" | "%hi_entries"
+                        "%hi_ilist"
+                            | "%hi_slist"
+                            | "%hi_map"
+                            | "%hi_vlist"
+                            | "%hi_entries"
+                            // 记录 / 类的列表同样是 `{ i64, i8** }`，长度也在第 0 槽：
+                            // `fn count(us: List<User>) -> Integer => us.length`。
+                            | "%hi_rlist"
                     )
                 {
                     let pointer = self.temp();
@@ -8908,7 +8962,7 @@ impl<'a> Generator<'a> {
                         .get(index)
                         .map(|(_, _, declared)| self.llvm_type(declared))
                         .unwrap_or_else(|| ty.clone());
-                    let code = self.promote(code, &ty, &target)?;
+                    let code = self.coerce_value(Some(&argument.value), code, &ty, &target)?;
                     rendered.push(format!("{target} {code}"));
                 }
                 let call = format!(
@@ -9652,11 +9706,25 @@ fn ir_type_of(ty: &Ty) -> String {
         Ty::Text => "i8*".to_string(),
         Ty::Bool => "i32".to_string(),
         Ty::NoneTy => "void".to_string(),
-        // 列表按**元素类型**分两种表示，与 C 后端的 `hi_ilist` / `hi_slist` 一一对应：
-        // 元素是文本的走 `%hi_slist`（`const char**`），其余走 `%hi_ilist`（`i64*`）。
-        // 两者布局相同，只是元素宽度不同——所以这里必须分开，不能一律回 `i64`。
-        Ty::List(inner) => match inner.as_ref() {
-            Ty::Text => "%hi_slist".to_string(),
+        // 列表的表示由**元素类型**决定，判据与 C 侧**同一份**：
+        // `crate::ir_to_c::map_value_kind`（元素类别的唯一判决点）+ 这里只做
+        // 「类别 → LLVM 容器」的接续。
+        //
+        // 以前这里的规则是「Text → %hi_slist，其余 %hi_ilist」，于是
+        // `fn show(xs: List<Number>)` 的形参声明成 `%hi_ilist`，而调用点的
+        // `[1.5, …]` 发的是 `%hi_vlist`——`未支持的类型转换：%hi_vlist -> %hi_ilist`。
+        //
+        // 记录 / 类的列表不在这里判：`llvm_type` 已经在调用 `ir_type_of` 之前
+        // 用 `named_types` 把 `List<记录>` 拦成 `%hi_rlist`（布局表只有它拿得到）。
+        Ty::List(inner) => match crate::ir_to_c::map_value_kind(inner) {
+            // Number / Boolean 只能进带标签的值槽列表（`%hi_val` 池）。
+            Some(crate::ir_to_c::MapValueKind::Num) | Some(crate::ir_to_c::MapValueKind::Bool) => {
+                "%hi_vlist".to_string()
+            }
+            Some(crate::ir_to_c::MapValueKind::Text) => "%hi_slist".to_string(),
+            // Integer / Json / 记录（走到这里说明 `named_types` 里没有它，例如
+            // union 别名）以及「`Ty` 说不清」的元素 —— 一律整数列表，与 C 侧
+            // `list_ctype_of_ty` 的兜底同形。
             _ => "%hi_ilist".to_string(),
         },
         // 映射与列表同层：`Map` 在 LLVM 里是 `%hi_map`（`{ 长度, 键数组, 值槽 }`）。
