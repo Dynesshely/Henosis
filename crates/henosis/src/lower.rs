@@ -3948,7 +3948,7 @@ impl<'a> Lowerer<'a> {
         let captured = self.captures.pop().unwrap_or_default();
         self.capture_depths.pop();
         self.pop_scope();
-        let ret = node
+        let annotated_ret = node
             .children
             .iter()
             .take_while(|child| !matches!(child.kind, NodeKind::Block))
@@ -3956,6 +3956,21 @@ impl<'a> Lowerer<'a> {
             .last()
             .map(Self::ty_of_annotation)
             .unwrap_or(Ty::Unknown);
+        // 没写返回标注、而体是**表达式 if / switch 且有一支是 `null`** 时，
+        // 返回类型就是那个标量的可空形态。
+        //
+        // 不补这条的话 `let g = (c: Boolean) => if c then 1 else null` 的 ret
+        // 是 `Ty::Unknown`，两个后端都落 `hi_int` / `i64`——`else null` 静默落 `0`
+        // （C 印 `0`，解释器 `null`）：有值能过、无值静默错。
+        //
+        // 判据刻意**只认「有一支是 null」**：那是可空性唯一无需推断的直接证据。
+        // 别的形态（两支都是具体标量）一律保留 `Unknown`，让后端按既有规则落——
+        // 擅自把 `(x) => x + 1` 定成 `Integer` 会改变既有产物宽度，不该在本任务里做。
+        let ret = if matches!(annotated_ret, Ty::Unknown) {
+            Self::nullable_ret_from_tail(&body).unwrap_or(Ty::Unknown)
+        } else {
+            annotated_ret
+        };
         let id = crate::ir::ClosureId(self.closures.len() as u32);
         self.closures.push(crate::ir::Closure {
             params,
@@ -4513,6 +4528,63 @@ impl<'a> Lowerer<'a> {
     ///
     /// 只接受「元素类型完全确定」的容器：`Map<Text, List>` 的内层 `List` 没写元素类型，
     /// 那和 `Unknown` 一样说不清；把它塞进 `slot_types` 只会让下游多一份假信息。
+    /// 未标注返回的闭包：从体尾值的形状反推**可空**返回类型。
+    ///
+    /// 只认一条判据：体尾是表达式 `if` / `switch`，且**至少一支是 `null`**。
+    /// 那是可空性无需推断的直接证据（写出来了就是写出来了）。
+    ///
+    /// 其余一律回 `None`，调用方保留 `Ty::Unknown`：给后端留既有规则的余地。
+    /// 「两支都是 Integer 就定 Integer」看似合理，却会改变既有产物的宽度
+    /// （闭包形参 / 返回在 `Unknown` 时按 `hi_int` 落），那是本任务不该引入的风险。
+    ///
+    /// 可空内层只收四种标量——与 `declared_nullable_scalar`、
+    /// `ir_to_c::optional_scalar`、`ir_to_llvm::optional_scalar` 同一张表。
+    fn nullable_ret_from_tail(body: &Block) -> Option<Ty> {
+        let tail = body.tail.as_ref()?;
+        // 收集两支（switch 是各分支）的值。
+        let branches: Vec<&Value> = match tail {
+            Value::If {
+                then_value,
+                else_value,
+                ..
+            } => vec![then_value, else_value],
+            Value::Match { arms, .. } => arms
+                .iter()
+                .filter_map(|arm| match &arm.body {
+                    crate::ir::MatchBody::Value(value) => Some(value),
+                    crate::ir::MatchBody::Block(block) => block.tail.as_ref(),
+                })
+                .collect(),
+            _ => return None,
+        };
+        let has_null = branches
+            .iter()
+            .any(|value| matches!(value, Value::Literal(crate::ir::Literal::Null)));
+        if !has_null {
+            return None;
+        }
+        // 另一支给出载荷类型；全是 null 时说不清，回 None。
+        for branch in &branches {
+            if matches!(branch, Value::Literal(crate::ir::Literal::Null)) {
+                continue;
+            }
+            let inner = Self::nullable_scalar_ty_of_value(branch)?;
+            return Some(Ty::Nullable(Box::new(inner)));
+        }
+        None
+    }
+
+    /// 一个值形态能确定的**可空标量内层类型**（只收 Integer / Text / Number / Boolean）。
+    fn nullable_scalar_ty_of_value(value: &Value) -> Option<Ty> {
+        match value {
+            Value::Literal(crate::ir::Literal::Int(_)) => Some(Ty::Int),
+            Value::Literal(crate::ir::Literal::Text(_)) => Some(Ty::Text),
+            Value::Literal(crate::ir::Literal::Float(_)) => Some(Ty::Num),
+            Value::Literal(crate::ir::Literal::Bool(_)) => Some(Ty::Bool),
+            _ => None,
+        }
+    }
+
     /// 声明注解是不是**可空标量**（`Integer?` / `Text?` / `Number?` / `Boolean?`）。
     ///
     /// 返回 `None` 表示「不是这个形态」——记录 / 类 / Json / 列表的可空版本
