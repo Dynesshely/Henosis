@@ -88,5 +88,6 @@
 55-then-temporaries.henosis 8 6
 56-expr-read.henosis 10 9
 57-expr-compound.henosis 13 9
+58-list-param-kinds.henosis 20 12
 main.henosis 0 4
 math.henosis 4 0
