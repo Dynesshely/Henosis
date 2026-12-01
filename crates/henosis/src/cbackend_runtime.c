@@ -840,6 +840,45 @@ void *hi_val_obj_of(const hi_val *v) {
     return (v != NULL && v->kind != HI_VAL_NONE) ? v->p : NULL;
 }
 
+/* 按**动态标签**打印一个值槽——解释器的 Value::Display 就是按运行时值本身印：
+ * Value::Int(1) 印 1、Value::Float(1.5) 印 1.5。
+ *
+ * 为什么需要它：hi_vlist 的元素 V 是**静态声明**的（List<Number> 的 V 是 Number），
+ * 而拓宽转换会把 Integer 标签的元素放进来。按 V 硬选打印器（hi_print_float）会把
+ * 1 印成 1.0，与解释器差一层——「能编过、答案错」。所以打印这条路必须看标签，
+ * 不看声明。
+ *
+ * 与 hi_print_val_any 的区别：那边是「不知道静态类型」的兜底（记录印 <record>），
+ * 这里是「静态类型已知、但要按动态标签印」——记录仍然交给生成的记录打印器
+ * （调用方按 V 选，本函数不处理记录：hi_vlist 的记录元素是 hi_rlist 的职责）。 */
+void hi_print_val_display(const hi_val *v) {
+    if (v == NULL || v->kind == HI_VAL_NONE) { hi_print_str("null"); return; }
+    switch (v->kind) {
+        case HI_VAL_INT: hi_print_int(v->i); break;
+        case HI_VAL_BOOL: hi_print_bool((int)v->i); break;
+        case HI_VAL_FLOAT: hi_print_float(v->f); break;
+        case HI_VAL_TEXT: hi_print_str(v->p ? (const char *)v->p : "null"); break;
+        // 记录 / Json：与 hi_print_val_any 同一条兜底（该函数定义在本文件更靠后，
+        // 这里不引前向声明——两个分支各两行，比多一条声明更不容易漏）。
+        case HI_VAL_RECORD: hi_print_str("<record>"); break;
+        case HI_VAL_JSON: hi_print_str("<json>"); break;
+        default: hi_print_str("null"); break;
+    }
+}
+
+/* hi_print_val_display 的 format 池版本（文本插值 / `+` 拼接用）。
+ * 判据与上面逐条一致：这是**同一个决定的两个出口**，不许各写一套。 */
+void hi_fmt_val_display(char *slot, const hi_val *v) {
+    if (v == NULL || v->kind == HI_VAL_NONE) { hi_fmt_str(slot, "null"); return; }
+    switch (v->kind) {
+        case HI_VAL_INT: hi_fmt_int(slot, v->i); break;
+        case HI_VAL_BOOL: hi_fmt_bool(slot, (int)v->i); break;
+        case HI_VAL_FLOAT: hi_fmt_float(slot, v->f); break;
+        case HI_VAL_TEXT: hi_fmt_str(slot, v->p ? (const char *)v->p : "null"); break;
+        default: hi_fmt_str(slot, "null"); break;
+    }
+}
+
 /* 按 Number 的**联合语义**读一个值槽：Integer 与 Float 都是 Number。
  *
  * 为什么不能直接用 hi_val_float_of：语言层的 Number 是「Integer 或 Float」的联合
