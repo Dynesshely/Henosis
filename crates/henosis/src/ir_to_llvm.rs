@@ -7241,7 +7241,13 @@ impl<'a> Generator<'a> {
                 "{pointer} = getelementptr {llvm_ty}, {llvm_ty}* {slot}, i32 0, i32 {index}"
             ));
             let (code, ty) = self.emit_value(&argument.value)?;
-            let code = self.promote(code, &ty, &field_ty)?;
+            // 可空字段的初值同样要落成聚合（`P(x: null)` → `{ 0, 0 }`）：
+            // 与声明 / 赋值 / 返回 / 实参走**同一个** `coerce_value`。
+            //
+            // 这里以前直接 `promote`——「收口建了但有一条路不走它」的第四次
+            // （前三次：C 侧下标赋值、`promote` 的七处、本文件的下标赋值）。
+            // 后果就是 `P(x: null)` 报「不支持的类型转换：null -> %hi_opt_int」。
+            let code = self.coerce_value(Some(&argument.value), code, &ty, &field_ty)?;
             self.line(format!(
                 "store {field_ty} {code}, {field_ty}* {pointer}"
             ));

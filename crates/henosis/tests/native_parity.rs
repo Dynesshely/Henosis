@@ -2708,6 +2708,58 @@ fn nullable_assignment_and_return_run_three_way() {
     run_three_way("nullable-assign-return", NULLABLE_ASSIGNMENT_AND_RETURN);
 }
 
+/// 语言层 `T?` 的**形参 / 实参 / 字段**（四段补齐的第 3 段）。
+///
+/// 形参与实参本来就走 `coerce_value`；这一段真正修的是**字段初值**——
+/// `emit_construct` 曾经绕过那个收口直接 `promote`，于是 `R(tag: null)` 报
+/// 「不支持的类型转换：null -> %hi_opt_str」。记录与类在 MIR 里是两条路径
+/// （`layout_fields` / `layout_fields` 的父类链版本），所以两条都钉。
+///
+/// 注意 `x ?? fallback` 的 **fallback 不能是可空值**（`Integer?`）：
+/// 那在 C 侧就是既有缺陷（`(hi_int)(fallback)` 把聚合当标量强转，编译报错），
+/// 与本段无关，这里用非可空 fallback 把本段的判据隔出来。
+const NULLABLE_PARAMETERS_AND_FIELDS: &str = r#"record R {
+    tag: Text?
+    num: Integer?
+}
+
+extend R {
+    fn label() -> Text => tag ?? "none"
+    fn orElse(fallback: Integer) -> Integer? => num ?? fallback
+}
+
+class C {
+    let v: Integer?
+    let tag: Text?
+    fn get() -> Integer => v ?? -1
+    fn label() -> Text => tag ?? "none"
+    fn orElse(fallback: Integer) -> Integer? => v ?? fallback
+}
+
+fn pick(x: Integer?) -> Integer? => x
+
+print(R(tag: null, num: null).tag ?? "none")
+print(R(tag: "x", num: 3).tag ?? "none")
+print(R(tag: null, num: null).label())
+print(R(tag: null, num: 5).orElse(2) ?? 0)
+print(pick(null) ?? 1)
+print(pick(8) ?? 1)
+print(C(v: null, tag: null).get())
+print(C(v: 5, tag: "t").get())
+print(C(v: null, tag: null).label())
+print(C(v: null, tag: null).orElse(2) ?? 0)
+"#;
+
+#[test]
+fn nullable_parameters_and_fields_run_three_way() {
+    let expected = henosis::eval::run(NULLABLE_PARAMETERS_AND_FIELDS).expect("解释器执行失败");
+    assert_eq!(
+        expected, "none\nx\nnone\n5\n1\n8\n-1\n5\nnone\n2\n",
+        "可空字段的语义基准变了：{expected:?}"
+    );
+    run_three_way("nullable-params-fields", NULLABLE_PARAMETERS_AND_FIELDS);
+}
+
 /// 可选载荷的打印：**两侧都不许退回载荷打印**（缺失印零值就是这里的静默错值）。
 ///
 /// C 侧已经给 `Number?` 补上 `hi_opt_float` 打印器（缺失印 `null`，与解释器一致，
