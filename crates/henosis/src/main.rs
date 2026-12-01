@@ -1663,12 +1663,15 @@ fn run_program(args: &[String]) -> ExitCode {
 fn reject_syntax_errors(src: &str, parsed: &henosis::parser::ParseResult) -> bool {
     let mut rejected = false;
     for diag in &parsed.diags {
-        let byte = parsed
-            .tokens
-            .get(diag.start)
-            .map(|token| token.start)
-            .unwrap_or(0)
-            .min(src.len());
+        // `Diag.start` **已经是字节偏移**（`parser::diag` 里存的是 `token.start`）。
+        //
+        // 以前这里写成 `parsed.tokens.get(diag.start).map(|t| t.start)`——把
+        // **字节偏移当成了 token 下标**。两个错法都在：偏移落进 `tokens` 范围时
+        // 取到的是**另一个** token 的位置；落出范围时 `unwrap_or(0)` 直接给 0。
+        // 结果是 `run` / `build` / `check` 里**所有语法错误都报成 `1: 语法错误:`**，
+        // 而 `henosis parse` 报的位置是对的（它用 `diag.start` 直取）——两条命令
+        // 对同一份源码给出不同行号，正是这个错的证据。
+        let byte = diag.start.min(src.len());
         let line = src[..byte].matches('\n').count() + 1;
         eprintln!("{line}: 语法错误: {}", diag.message);
         rejected = true;
