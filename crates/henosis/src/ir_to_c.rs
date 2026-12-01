@@ -7840,13 +7840,22 @@ impl Generator {
             // `hi_ilist` 只能存整数、`hi_slist` 只能存指针，这两种类型硬塞进去会
             // 静默改变语义（Number 截断、Boolean 印成 1/0）。
             ListKind::Values(_) => {
-                let value_ty = self.value_ctype(&items[0])?;
                 let count = items.len();
                 let pool = self.fresh_temp();
                 let mut body = format!("hi_val *{pool} = hi_vals({count});");
+                // **标签按每个元素自己的真实类型打，不按首元素（= 容器 V）统一。**
+                //
+                // `List<Number>` 是 Integer / Float 的联合，所以 `[1.5, 2]` 里两个元素的
+                // 标签必须不同（FLOAT 与 INT）。照容器 V 一律包成 Float，`2` 就变成
+                // `(hi_val){ 2, 0, 2.0, 0 }`——kind 那一刻就定型了，后面「按 kind 打印」
+                // 再也印不回 `2`，与解释器的 `[1.5, 2]` 差一层。
+                //
+                // 与 `box_value` 同一条规则（它就是按传入的 C 类型发标签），这里只是
+                // 把「问哪个类型」从首元素改成逐元素，不另写一份判据。
                 for (index, item) in items.iter().enumerate() {
+                    let item_ty = self.value_ctype(item)?;
                     let rendered = self.emit_value(item)?;
-                    let boxed = self.box_value(&value_ty, &rendered)?;
+                    let boxed = self.box_value(&item_ty, &rendered)?;
                     body.push_str(&format!(" {pool}[{index}] = {boxed};"));
                 }
                 return Ok(format!("({{ {body} (hi_vlist){{ {count}, {pool} }}; }})"));
