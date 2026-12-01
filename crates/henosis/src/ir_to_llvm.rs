@@ -1152,13 +1152,26 @@ impl<'a> Generator<'a> {
     /// 槽声明、函数签名、字段、方法 self 全用它——类型映射只此一份，
     /// 读写两侧才不会各推一次（旧 LLVM 后端就栽在「写 4 字节读 8 字节」上）。
     fn llvm_type(&self, ty: &Ty) -> String {
-        // **先剥掉可空**：`T?` 在 LLVM 侧与 C 侧同一口径——按内层类型表示
-        // （`ir_to_c::ctype` 的 `Ty::Nullable` 分支同样返回内层）。
-        // 不剥的话 `Ty::Nullable(Ty::Named("User"))` 落到 `ir_type_of` 的 `_ => i64`，
-        // 形参声明成 i64，方法体里 `u.name` 直接报
-        // 「字段访问 name（基座类型 i64 不是记录 / 类）」；
-        // `fn f() -> Text?` 也会被声明成 i64 返回（`return "x"` 无法转 i64）。
+        // `T?` 的语言层表示：**标量走可选聚合**（`%hi_opt_int` / `%hi_opt_str` /
+        // `%hi_opt_float` / `%hi_opt_bool`）。
+        //
+        // 这一条与 C 侧 `ir_to_c::ctype` 的 `Ty::Nullable` 分支**逐条对应**，也与
+        // 运行时的 `hi_opt_int` / `hi_opt_str` / `hi_opt_float` / `hi_opt_bool`
+        // 逐字段同构——三个后端只有这一份可空表示。
+        //
+        // 以前这里**无条件**剥成内层类型（照着 `cbackend.rs` 的旧口径），可空信息在
+        // LLVM 侧整个丢掉：`let a: Integer? = null` 落成 `i64 a`，于是
+        // `a ?? 0` 报「?? 只支持可选值（左值的类型是 i64）」——可空回退机制失效；
+        // `a == null` 拿载荷与 0 比。C 侧 `9d4aaf7` 修的是同一个根因。
+        //
+        // 其余内层类型（记录 / 类 / Json / 列表 / Result）暂时没有可空表示：仍按
+        // 内层类型落（不剥的话 `Ty::Nullable(Ty::Named("User"))` 会落到 `ir_type_of`
+        // 的 `_ => i64`，方法体里 `u.name` 报「基座类型 i64 不是记录」），
+        // 但那种位置上的 `null` 会**明确报错**（见 `coerce_value`），不静默落零值。
         if let Ty::Nullable(inner) = ty {
+            if let Some(opt) = Self::optional_scalar(inner) {
+                return opt.to_string();
+            }
             return self.llvm_type(inner);
         }
         if let Ty::Named(name) = ty {
@@ -1203,6 +1216,38 @@ impl<'a> Generator<'a> {
             return result_aggregate_of_tys(ok, err).to_string();
         }
         ir_type_of(ty)
+    }
+
+    /// 语言层 `T?` 的 LLVM 聚合类型（标量四种）。
+    ///
+    /// `None` = 这个内层类型还没有可空表示：`T?` 仍按内层类型落，可空信息在
+    /// LLVM 侧丢失（见 `llvm_type` 的 `Ty::Nullable` 分支）。那种位置上出现
+    /// `null` 会**明确报错**（见 `coerce_value`），不再静默落成 `0`。
+    ///
+    /// 与 `ir_to_c::ctype` 的 `optional_scalar` 是**同一张表**——只是这里给的是
+    /// LLVM 类型名，那边给 C 类型名。
+    fn optional_scalar(inner: &Ty) -> Option<&'static str> {
+        match inner {
+            Ty::Int => Some("%hi_opt_int"),
+            Ty::Text => Some("%hi_opt_str"),
+            Ty::Num => Some("%hi_opt_float"),
+            Ty::Bool => Some("%hi_opt_bool"),
+            _ => None,
+        }
+    }
+
+    /// 可选聚合 → 载荷的 LLVM 类型；非可选类型返回 `None`。
+    ///
+    /// 字段顺序与 `cbackend_runtime.c` 的 `hi_opt_*`、本文件 `finish` 里的
+    /// `%hi_opt_*` 定义逐字段一致：**第 0 字段是 `i32` 标志、第 1 字段是载荷**。
+    fn optional_payload(ty: &str) -> Option<&'static str> {
+        match ty {
+            "%hi_opt_int" => Some("i64"),
+            "%hi_opt_str" => Some("i8*"),
+            "%hi_opt_float" => Some("double"),
+            "%hi_opt_bool" => Some("i32"),
+            _ => None,
+        }
     }
 
     /// 算出发射哪些方法。
@@ -2458,6 +2503,15 @@ impl<'a> Generator<'a> {
                     Some(ty) => ty,
                     None => value_ty.clone(),
                 };
+                // `let a = null`（没有注解、初值也给不出类型）：`null` 的占位类型
+                // `"null"` 不是合法 LLVM 类型，拿它 `alloca` 会发出非法 IR。
+                // 这是**能力缺口**（推断不出可空载荷），必须明确报错而不是落成零值。
+                if ty == "null" {
+                    return Err(format!(
+                        "ir_to_llvm 无法推断槽 {} 的类型：初值是 `null`，                         而声明上没有可空标量注解（Integer? / Text? / Number? / Boolean?）",
+                        slot.0
+                    ));
+                }
                 let code = self.coerce_value(Some(value), code, &value_ty, &ty)?;
                 self.slot_llvm_types.insert(slot.0, ty.clone());
                 self.declared.insert(slot.0);
@@ -2695,6 +2749,21 @@ impl<'a> Generator<'a> {
         }
         if let Some(ty) = self.slot_llvm_types.get(&slot.0) {
             return Ok(Some(ty.clone()));
+        }
+        // 顶层 `let a: Integer? = 5` 在 MIR 里是 **Assign**（不是 Decl），而
+        // `Mir::slot_type` 由 `fill_slot_types` 建：它只登记容器注解与**初值反推**。
+        // 于是可空注解 `Integer?` 被初值形态 `5` 反推成 `Ty::Int`，这里返回 `i64`——
+        // 可空信息在「声明」这一步就丢了（`a ?? 0` 报「左值的类型是 i64」）。
+        //
+        // 补查 `GlobalVar.ty`，**但只对 `Ty::Nullable` 生效**。这就是 `9281da0` 的
+        // 教训：补查若对所有类型开口，泛化的声明类型会盖掉初值形态反推出的**更具体**
+        // 类型（C 侧那次是 `hi_result` 盖掉了 `hi_json_result`）。
+        // 可空注解是**声明事实**，比「初值是个整数字面量」更具体，所以它赢；
+        // 其余类型一律让 `slot_types` / 初值形态判决。
+        if let Some(ty) = self.global_tys.get(&slot.0) {
+            if matches!(ty, Ty::Nullable(_)) && !undecided_type(ty) {
+                return Ok(Some(self.llvm_type(ty)));
+            }
         }
         match self.mir.slot_type(slot) {
             Some(ty) if !undecided_type(ty) => Ok(Some(self.llvm_type(ty))),
@@ -3436,6 +3505,14 @@ impl<'a> Generator<'a> {
                 Ok((if *flag { "1" } else { "0" }.to_string(), "i32".to_string()))
             }
             Value::Literal(Literal::Text(text)) => Ok(self.emit_text_value(text)),
+            // `null` 字面量：**没有独立表示**，它只在「目标类型是可空标量」时有意义。
+            //
+            // 所以这里返回一个占位：类型名 `"null"`（不是任何合法 LLVM 类型，任何
+            // 把它当真用的路径都会在 `promote` / `branch_flag` 处**明确报错**），
+            // 代码占位 `"0"`。真正的落位在 `coerce_value`：目标 `%hi_opt_*` 时落
+            // `{ 0, 0 }`，其余目标明确报错——退回零值正是本缺陷的原始形态
+            // （`Integer? = null` 静默印 `0`）。
+            Value::Literal(Literal::Null) => Ok(("0".to_string(), "null".to_string())),
             // `quote { ... }`：产物是**块内的源码文本**（0026），不是被求值的值。
             //
             // `text` 是 `lower` 存的源码切片，含 `quote { … }` 外壳；语言层的产物只有
@@ -4099,6 +4176,47 @@ impl<'a> Generator<'a> {
         from: &str,
         to: &str,
     ) -> Result<String, String> {
+        // `T?` 类型链的最后一环：目标类型是可选聚合时，值要包成 `{ has, 载荷 }`。
+        //
+        // 这是 LLVM 侧的 `ir_to_c::coerce_to_ctype`（`9d4aaf7`）：声明 / 赋值 /
+        // `return` / 块尾 / 实参 / 字段初值**全走它**，不许各写一份——同一类转换
+        // 分散成几份，就是 C 侧今天反复出现的两处漂移。
+        //
+        // - `null`（以及「没有初值」）→ `zeroinitializer`（=`{ 0, 0 }`）；
+        // - 已经是同一个可选聚合（`a = b` 两侧都 `Integer?`）→ 原样；
+        // - 其余 → `insertvalue` 拼 `{ 1, 载荷 }`（载荷先按目标载荷类型提升）。
+        if let Some(payload) = Self::optional_payload(to) {
+            match value {
+                None => return Ok("zeroinitializer".to_string()),
+                Some(Value::Literal(Literal::Null)) => {
+                    return Ok("zeroinitializer".to_string());
+                }
+                Some(_) => {
+                    if from == to {
+                        return Ok(code);
+                    }
+                    let payload = payload.to_string();
+                    let payload_code = self.promote(code, from, &payload)?;
+                    // 从 `zeroinitializer` 起逐字段 `insertvalue`：与结果聚合同一份
+                    // 拼装器（`build_aggregate`），标志位写常量 1、载荷写算出来的值。
+                    return Ok(self.build_aggregate(
+                        to,
+                        &[
+                            (0, "i32".to_string(), "1".to_string()),
+                            (1, payload, payload_code),
+                        ],
+                    ));
+                }
+            }
+        }
+        // 目标不是可选类型、值却是 `null`：**报错**。
+        // 退化成 `zero_of` 正是本缺陷的原始形态（`Integer? = null` 静默印 `0`）；
+        // 落成空指针更糟——`Text` 位置的 `null` 会变成空行。
+        if matches!(value, Some(Value::Literal(Literal::Null))) {
+            return Err(format!(
+                "ir_to_llvm 还没有 {to} 的可空表示（目前只支持 Integer? / Text? /                  Number? / Boolean?）：这是 `null` 落不进的目标类型，                 退回零值会静默印成假值"
+            ));
+        }
         if from != to {
             if let Some(empty) = self.empty_container_aggregate(to, value) {
                 return Ok(empty);
@@ -4366,7 +4484,12 @@ impl<'a> Generator<'a> {
                         self.declare("declare void @hi_print_str(i8*)");
                         self.line(format!("call void @hi_print_str(i8* {message})"));
                     }
-                    // 可选整数：缺失印 `null`（`JsonError.position` 的语义）。
+                    // 可选整数（`m.get(k)` / `Integer.tryParse` / 语言层 `Integer?`）：
+                    // 缺失印 `null`、命中印载荷，与 C 后端的 `hi_print_opt_int` 同一套规则。
+                    // 走 `_fields` 变体：结构体按值传参会踩 Windows x64 的 ABI（0019）。
+                    //
+                    // 这里原本有两个一模一样的 `%hi_opt_int` arm（后一个是不可达死代码，
+                    // 只会让「改哪一支」变成猜谜），已删。
                     "%hi_opt_int" => {
                         let slot = self.spill("%hi_opt_int", &code);
                         let has = self.field_value("%hi_opt_int", &slot, 0, "i32");
@@ -4489,31 +4612,6 @@ impl<'a> Generator<'a> {
                         // 这是「表示相同、语义不同」必须显式区分的一处。
                         self.declare("declare void @hi_print_bool(i32)");
                         self.line(format!("call void @hi_print_bool(i32 {code})"));
-                    }
-                    // 可选值（`m.get(k)` / `Integer.tryParse`）：缺失打印 `null`、
-                    // 命中打印载荷——与 C 后端的 `hi_print_opt_int` 同一套规则。
-                    // 走 `_fields` 变体：结构体按值传参会踩 Windows x64 的 ABI（0019）。
-                    "%hi_opt_int" => {
-                        let slot = self.scratch("%hi_opt_int");
-                        self.line(format!(
-                            "store %hi_opt_int {code}, %hi_opt_int* {slot}"
-                        ));
-                        let has_pointer = self.temp();
-                        self.line(format!(
-                            "{has_pointer} = getelementptr %hi_opt_int, %hi_opt_int* {slot}, i32 0, i32 0"
-                        ));
-                        let has = self.temp();
-                        self.line(format!("{has} = load i32, i32* {has_pointer}"));
-                        let payload_pointer = self.temp();
-                        self.line(format!(
-                            "{payload_pointer} = getelementptr %hi_opt_int, %hi_opt_int* {slot}, i32 0, i32 1"
-                        ));
-                        let payload = self.temp();
-                        self.line(format!("{payload} = load i64, i64* {payload_pointer}"));
-                        self.declare("declare void @hi_print_opt_int_fields(i32, i64)");
-                        self.line(format!(
-                            "call void @hi_print_opt_int_fields(i32 {has}, i64 {payload})"
-                        ));
                     }
                     // Json 句柄：走运行时的 `hi_print_json_value`（与 C 侧的
                     // `hi_print_json_value` 是同一个入口）。不补这一支的话，

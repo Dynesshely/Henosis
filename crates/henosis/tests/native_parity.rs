@@ -2722,10 +2722,12 @@ print(p.x)
 print(P(x: 3).x ?? 8)
 "#;
 
-/// 只走 C 腿并与解释器**逐字节**比对。
+/// C 腿与解释器**逐字节**比对；LLVM 腿钉「**不许静默错值**」。
 ///
-/// LLVM 腿对 `Literal(Null)` 仍是明确拒绝（`ir_to_llvm 尚未支持的值`）——
-/// 这里顺手把「拒绝」也钉住：缺口不允许退化成静默错值。
+/// LLVM 侧的可空标量正在逐段落位（`llvm_type` → 赋值 / 返回 → 形参 / 字段 →
+/// `??` / `print` / 插值，四段）。缺口还在时它可能构建期拒绝——这没问题；
+/// 但**已经能构建的就必须与解释器一致**，缺口不允许退化成「能跑、输出是错的」
+/// （那正是 `9d4aaf7` 之前 C 侧三处静默错值的形态）。补齐之后这条自然变成三路对拍。
 fn run_c_matches_interpreter(name: &str, src: &str) {
     if !have_compiler() {
         eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
@@ -2754,7 +2756,7 @@ fn run_c_matches_interpreter(name: &str, src: &str) {
         expected,
         "{name}: C 产物输出与解释器不一致"
     );
-    // LLVM 侧：还没有可空 `Literal(Null)` 的表示 → 必须**明确拒绝**。
+    // LLVM 侧：要么**明确拒绝**，要么与解释器**逐字节**一致。二者必居其一。
     let ll_exe = out_dir.join(format!("{name}-ll{}", std::env::consts::EXE_SUFFIX));
     let ll_build = Command::new(env!("CARGO_BIN_EXE_henosis"))
         .arg("build")
@@ -2763,14 +2765,20 @@ fn run_c_matches_interpreter(name: &str, src: &str) {
         .arg(format!("--out={}", ll_exe.display()))
         .output()
         .unwrap();
-    assert!(
-        !ll_build.status.success(),
-        "{name}: LLVM 后端本应拒绝 `null`，却构建成功了（缺口被静默吞掉）"
-    );
-    let stderr = String::from_utf8_lossy(&ll_build.stderr);
-    assert!(
-        stderr.contains("Literal(Null)"),
-        "{name}: LLVM 的拒绝理由不是 `Literal(Null)`：{stderr}"
+    if !ll_build.status.success() {
+        // 缺口形态：构建期拒绝（退出码 + 一句明确理由，不是静默产物）。
+        let stderr = String::from_utf8_lossy(&ll_build.stderr);
+        assert!(
+            !stderr.trim().is_empty(),
+            "{name}: LLVM 后端构建失败却没有任何说明（静默失败）"
+        );
+        return;
+    }
+    let ll_run = Command::new(&ll_exe).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ll_run.stdout),
+        expected,
+        "{name}: LLVM 产物能构建、输出却与解释器不一致（静默错值）"
     );
 }
 
