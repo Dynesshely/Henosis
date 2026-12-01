@@ -4387,14 +4387,18 @@ impl<'a> Generator<'a> {
                             "call void @hi_print_map_fields(i64 {length}, i8** {keys}, %hi_val* {values}, {printer})"
                         ));
                     }
-                    // 值槽列表（Map<Text, Number|Boolean>.values()）：元素打印器由 V 决定。
+                    // 值槽列表（`List<Number>` / `List<Boolean>` /
+                    // `Map.values()`）：元素打印器**按 kind 分派**，不按声明的 V。
+                    //
+                    // 这里以前按 V 选 `val_printer`（Number → `hi_print_float` 读 `f` 字段），
+                    // 而拓宽后的容器里 Integer 元素带着 Integer 标签、`f` 字段是 0.0——
+                    // `show(ints)` 印 `[0.0, 0.0]`，退码 0、产物在、答案全错。
+                    // C 侧同一处（`vlist_val_printer`）把它收口到运行时的
+                    // `hi_print_val_display`（按标签印，与解释器 Value::Display 同口径）。
                     "%hi_vlist" => {
                         let element = self.vlist_element_llvm(&argument.value)?;
-                        let printer = {
-                            self.val_printer(&element)?;
-                            let name = self.val_printers.get(&element).cloned().unwrap();
-                            format!("void (i8*)* @{name}")
-                        };
+                        let name = self.vlist_val_printer(&element)?;
+                        let printer = format!("void (i8*)* @{name}");
                         self.declare(
                             "declare void @hi_print_vlist_fields(i64, %hi_val*, void (i8*)*)",
                         );
@@ -6901,6 +6905,76 @@ impl<'a> Generator<'a> {
         Ok(name)
     }
 
+    /// `%hi_vlist` 的元素打印器：与 `val_printer` 只差 Number 一种。
+    ///
+    /// 列表会经过「`List<Integer>` 拓宽成 `List<Number>`」这条转换：元素带着
+    /// **Integer 标签**进了一个 V 是 Number 的容器。按 V 读 `f` 字段印出来就是
+    /// `[0.0, 0.0]`（退码 0、产物在、答案全错）。所以列表的 Number 打印器必须
+    /// **按标签印**——直接交给运行时的 `hi_print_val_display`（与解释器
+    /// Value::Display 同口径，C 侧 `vlist_val_printer` 同一处判据）。
+    ///
+    /// Map **不能**跟着改：那边的标签与静态 V 恒一致（写的时候按 V 打的标签），
+    /// 改了会漂既有产物。
+    fn vlist_val_printer(&mut self, ty: &str) -> Result<String, String> {
+        if ty != "double" {
+            return self.val_printer(ty);
+        }
+        let key = "double#vlist";
+        if let Some(name) = self.val_printers.get(key) {
+            return Ok(name.clone());
+        }
+        let name = format!("hi_valprint_{}", self.val_printers.len());
+        self.declare("declare void @hi_print_val_display(%hi_val*)");
+        // 入参就是值槽指针，一行 call 就够：与 C 侧同名函数逐行同形。
+        self.val_printer_definitions.extend([
+            format!("define void @{name}(%hi_val* %v) {{"),
+            "entry:".to_string(),
+            "  call void @hi_print_val_display(%hi_val* %v)".to_string(),
+            "  ret void".to_string(),
+            "}".to_string(),
+        ]);
+        self.val_printers.insert(key.to_string(), name.clone());
+        Ok(name)
+    }
+
+    /// `xs[i]` 且基座是 `%hi_vlist` 时，交回**元素地址**（`%hi_val*`）。
+    ///
+    /// 打印 / 插值**不能**走解箱后的载荷：解箱按声明的 V 选函数，而拓宽后的容器里
+    /// 元素带着 Integer 标签。这两条路要拿到值槽本身，交给按标签分派的
+    /// `hi_print_val_display` / `hi_fmt_val_display`（C 侧 `vlist_element_parts` 同一条）。
+    fn vlist_element_pointer(&mut self, value: &Value) -> Result<Option<String>, String> {
+        let place = match value {
+            Value::Index(place) | Value::Load(place) => place,
+            _ => return Ok(None),
+        };
+        let Place::Index(base, index) = place else {
+            return Ok(None);
+        };
+        let Place::Slot(slot) = &**base else {
+            // 非槽基座没有登记元素 V 的地方，按原路径走（解箱后的载荷）。
+            return Ok(None);
+        };
+        if self.slot_ir_type(*slot)? != "%hi_vlist" {
+            return Ok(None);
+        }
+        let holder = self.slot_name(*slot);
+        let items_pointer = self.temp();
+        self.line(format!(
+            "{items_pointer} = getelementptr %hi_vlist, %hi_vlist* {holder}, i32 0, i32 1"
+        ));
+        let items = self.temp();
+        self.line(format!(
+            "{items} = load %hi_val*, %hi_val** {items_pointer}"
+        ));
+        let (index_code, index_ty) = self.emit_value(index)?;
+        let index_code = self.promote(index_code, &index_ty, "i64")?;
+        let element = self.temp();
+        self.line(format!(
+            "{element} = getelementptr %hi_val, %hi_val* {items}, i64 {index_code}"
+        ));
+        Ok(Some(element))
+    }
+
     /// 一支值槽打印器的完整 `define`（逐行）。
     ///
     /// 不经 `self.body`：`line()` 只认识「当前正在发射的函数」，而现在正处在
@@ -7192,7 +7266,20 @@ impl<'a> Generator<'a> {
                     ));
                 }
                 crate::ir::InterpPart::Value(value) => {
-                    // 追加分派与文本 `+` 共用 `fmt_append`——同一件事不再有第二份实现。
+                    // 值槽列表的元素（`xs[i]`）：**按标签格式化**，不按声明的 V。
+                    //
+                    // 走解箱后的载荷再交给 `fmt_append` 会把 Integer 元素印成 1.0
+                    // （`f` 字段是 0 而 V 是 Number 时更糟：印成 0.0）。要拿到值槽本身，
+                    // 交给按标签分派的 `hi_fmt_val_display`——与打印那条路同一判据
+                    // （C 侧 `fmt_append_parts` 的 `vlist_element_parts` 分支）。
+                    if let Some(element) = self.vlist_element_pointer(value)? {
+                        self.declare("declare void @hi_fmt_val_display(i8*, %hi_val*)");
+                        self.line(format!(
+                            "call void @hi_fmt_val_display(i8* {buffer}, %hi_val* {element})"
+                        ));
+                        continue;
+                    }
+                    // 其余：追加分派与文本 `+` 共用 `fmt_append`——同一件事不再有第二份实现。
                     let (code, ty) = self.emit_value(value)?;
                     self.fmt_append(&buffer, &code, &ty)?;
                 }
