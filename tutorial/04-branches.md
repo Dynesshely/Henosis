@@ -23,21 +23,19 @@ print(sign)                     // 正数
 
 ## 块形态
 
-要做多件事，用大括号：
+要做多件事，用大括号。`else if` 直接连写，不必嵌套：
 
 ```henosis
 if n < 0 {
     print("负数")
+} else if n == 0 {
+    print("零")
 } else {
-    if n == 0 {
-        print("零")
-    } else {
-        print("正数")
-    }
+    print("正数")
 }
 ```
 
-> 目前 `else if` 的块形态还在补充中；连写用上面的 `then / else if / else`，或者写成嵌套。
+**`else if` 会保持你写的样子。** 格式化不会把它改写成嵌套的 `else { if ... }`——那会让缩进越缩越深。
 
 ## switch：按值分派
 

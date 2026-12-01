@@ -13,15 +13,13 @@ print(parity)                  // 奇数
 let sign = if n < 0 then "负数" else if n == 0 then "零" else "正数"
 print(sign)                    // 正数
 
-// 块形态做多路分支
+// if / else if / else 的块形态
 if n < 0 {
     print("负数")
+} else if n == 0 {
+    print("零")
 } else {
-    if n == 0 {
-        print("零")
-    } else {
-        print("正数")
-    }
+    print("正数")
 }
 
 // switch 按值分派：每个分支一个模式
