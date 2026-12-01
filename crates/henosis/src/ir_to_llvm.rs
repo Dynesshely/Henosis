@@ -5658,11 +5658,17 @@ impl<'a> Generator<'a> {
                 .map_value_ty(receiver)
                 .map(|ty| self.llvm_type(&ty))
                 .ok_or_else(|| "ir_to_llvm 无法确定 values() 的元素类型".to_string()),
-            Value::Load(Place::Slot(slot)) => self
-                .vlist_values
-                .get(&slot.0)
-                .cloned()
-                .ok_or_else(|| format!("ir_to_llvm 找不到槽 {} 的容器元素类型", slot.0)),
+            // 读槽：两条来源，与 `vlist_element_llvm_of_place` 同一优先级——
+            // 发射期登记表优先，MIR 的声明注解（形参唯一能查到 V 的地方）兜底。
+            Value::Load(Place::Slot(slot)) => {
+                if let Some(known) = self.vlist_values.get(&slot.0) {
+                    return Ok(known.clone());
+                }
+                match self.slot_mir_types.get(&slot.0) {
+                    Some(Ty::List(inner)) => Ok(self.llvm_type(inner)),
+                    _ => Err(format!("ir_to_llvm 找不到槽 {} 的容器元素类型", slot.0)),
+                }
+            }
             _ => Err("ir_to_llvm 无法确定该值槽列表的元素类型".to_string()),
         }
     }
@@ -7995,6 +8001,9 @@ impl<'a> Generator<'a> {
                     "%hi_ilist" => "i64",
                     "%hi_slist" => "i8*",
                     "%hi_rlist" => "i8*",
+                    // 值槽列表：元素是带标签的 `%hi_val`，**载荷不是元素本身**——
+                    // 读出来还要按元素 V 解箱（见 `vlist_unbox`）。
+                    "%hi_vlist" => "%hi_val",
                     other => {
                         return Err(format!(
                             "ir_to_llvm 的下标只支持列表（基座的类型是 {other}）"
@@ -8254,7 +8263,70 @@ impl<'a> Generator<'a> {
         let (pointer, ty) = self.emit_place_address(place)?;
         let value = self.temp();
         self.line(format!("{value} = load {ty}, {ty}* {pointer}"));
+        // 值槽列表的元素：`%hi_val` 是**容器槽**，语言层的值是按元素 V 解箱后的载荷。
+        // 不在这里解，`xs[0] + xs[1]` 会拿 `%hi_val` 去做浮点加法（IR 不合法）。
+        if ty == "%hi_val" {
+            let element = self.vlist_element_llvm_of_place(place)?;
+            let unboxed = self.vlist_unbox(&pointer, &value, &element)?;
+            return Ok((unboxed, element));
+        }
         Ok((value, ty))
+    }
+
+    /// `xs[i]` 的基座是 `%hi_vlist` 时，元素的 V（LLVM 类型）。
+    ///
+    /// 两条来源与 C 侧 `vlist_element_ctype_of` **同一优先级**：
+    /// 1. `vlist_values`——发射期登记的表（字面量的 V、`Map.values()` 的 V）；
+    /// 2. MIR 的槽类型 `Ty::List(inner)`——**形参**与带注解的声明没有值可看，
+    ///    它们的 V 只写在注解上（`fn sum2(xs: List<Number>)` 就是这一种）。
+    ///
+    /// 都拿不到时明确报错，**不按目标类型猜一个**——猜错不报错、只印错值。
+    fn vlist_element_llvm_of_place(&self, place: &Place) -> Result<String, String> {
+        let Place::Index(base, _) = place else {
+            return Err("ir_to_llvm 的值槽列表取值只支持下标位置".to_string());
+        };
+        let Place::Slot(slot) = &**base else {
+            return Err(
+                "ir_to_llvm 只支持槽基座的值槽列表取值（非槽基座的元素 V 没有登记处）"
+                    .to_string(),
+            );
+        };
+        if let Some(known) = self.vlist_values.get(&slot.0) {
+            return Ok(known.clone());
+        }
+        if let Some(Ty::List(inner)) = self.slot_mir_types.get(&slot.0) {
+            return Ok(self.llvm_type(inner));
+        }
+        Err(format!(
+            "ir_to_llvm 无法确定槽 {} 的值槽列表元素类型",
+            slot.0
+        ))
+    }
+
+    /// `%hi_vlist` 元素的解箱：**取值按元素 V 宽读**。
+    ///
+    /// Number 与 `unbox_value` 分开的**唯一**处：列表会经过「`List<Integer>`
+    /// 拓宽成 `List<Number>`」——元素带着 **Integer 标签**进了一个 V 是 Number 的
+    /// 容器。按 `unbox_value` 只取 `f` 字段，整数元素一律读到 0.0（退码 0、
+    /// 产物在、答案全错）。语言层的 Number 是 Integer / Float 的联合，所以这里走
+    /// 运行时的 `hi_val_number_of`，两种标签都读得进。
+    ///
+    /// 其余三种标签与 V 恒一致，与 `unbox_value` 同一条路，不另立表示。
+    fn vlist_unbox(
+        &mut self,
+        pointer: &str,
+        value: &str,
+        ty: &str,
+    ) -> Result<String, String> {
+        if ty == "double" {
+            self.declare("declare double @hi_val_number_of(%hi_val*)");
+            let out = self.temp();
+            self.line(format!(
+                "{out} = call double @hi_val_number_of(%hi_val* {pointer})"
+            ));
+            return Ok(out);
+        }
+        self.unbox_value(value, ty)
     }
 
     /// 方法调用：先求接收者，再按 (接收者类型, 方法名) 分派。
