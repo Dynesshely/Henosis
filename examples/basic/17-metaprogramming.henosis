@@ -4,7 +4,7 @@
 
 // 稳定层：操作语义语法模型
 macro unless(condition: Expression, body: Block) -> Expression {
-    if !condition { body }
+    if not condition { body }
 }
 
 macro logCalls(fnDef: Syntax) -> Syntax {
