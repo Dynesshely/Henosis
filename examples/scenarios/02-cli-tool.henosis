@@ -38,7 +38,7 @@ fn collect(opts: Options) -> Result<List<String>, Error> {
 fn run(opts: Options) -> Integer {
     switch collect(opts) {
         Ok(hits) => {
-            hits.take(MAX_PRINT).each(hit => print(hit)) when !opts.dryRun
+            hits.take(MAX_PRINT).each(hit => print(hit)) when not opts.dryRun
             print("{hits.length} hit(s)") when opts.verbose
             if hits.isEmpty() then 1 else 0
         }
