@@ -89,5 +89,6 @@
 56-expr-read.henosis 10 9
 57-expr-compound.henosis 13 9
 58-list-param-kinds.henosis 20 12
+59-list-widen.henosis 24 9
 main.henosis 0 4
 math.henosis 4 0

@@ -2174,15 +2174,20 @@ impl Generator {
                 // 值槽列表：元素是 `hi_val`，载荷要先装箱（标签与 `box_value` /
                 // `hi_vlist_of_ilist` 同一套规则）。直接写 `xs.items[i] = 10.0` 是
                 // `assigning to 'hi_val' from incompatible type 'double'`。
-                // V 拿不到时报错，不兜一个标签——兜错只错值不报错。
+                //
+                // **标签按写入值的真实形态打，不按容器的元素 V**：`xs[0] = 10`
+                // （xs: List<Number>）进容器的是整数 10，解释器印 `[10, 20]`；
+                // 照 V 包成 Float 就印成 `[10.0, 20.0]`——静默错值。
+                // 容器 V 只用来确认「这个值放得进去」，不用来改写它的动态类型。
                 let value_code = if container.as_deref() == Some("hi_vlist") {
-                    let element = vlist_element.ok_or_else(|| {
+                    vlist_element.ok_or_else(|| {
                         "ir_to_c 无法确定这个值槽列表（hi_vlist）的元素类型：\
                          `List<Number>` / `List<Boolean>` 的 V 只登记在声明处，\
                          请给该容器写上元素类型标注"
                             .to_string()
                     })?;
-                    self.box_value(&element, &value_code)?
+                    let written = self.value_ctype(value)?;
+                    self.box_value(&written, &value_code)?
                 } else {
                     value_code
                 };
@@ -2923,13 +2928,16 @@ impl Generator {
                 // 函数同一套标签规则）。直接写 `xs.items[i] = 10.0` 是
                 // `assigning to 'hi_val' from incompatible type 'double'`。
                 if container.as_deref() == Some("hi_vlist") {
-                    let element = vlist_element.ok_or_else(|| {
+                    vlist_element.ok_or_else(|| {
                         "ir_to_c 无法确定这个值槽列表（hi_vlist）的元素类型：\
                          `List<Number>` / `List<Boolean>` 的 V 只登记在声明处，\
                          请给该容器写上元素类型标注"
                             .to_string()
                     })?;
-                    let boxed = self.box_value(&element, &format!("({ctype})({value_code})"))?;
+                    // 标签按**写入值**的真实形态打（同 `Stmt::Assign` 的下标分支）：
+                    // 照容器 V 包成 Float 会把整数 10 印成 10.0。
+                    let written = self.value_ctype(value)?;
+                    let boxed = self.box_value(&written, &format!("({ctype})({value_code})"))?;
                     parts.push(format!("{ctype} {out} = {value_code};"));
                     parts.push(format!("{base}.items[{index}] = {boxed};"));
                 } else {
