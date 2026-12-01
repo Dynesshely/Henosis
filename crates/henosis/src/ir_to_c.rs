@@ -7575,6 +7575,23 @@ impl Generator {
                         statements.push(format!("{printer}({code});"));
                         continue;
                     }
+                    // 值槽列表的元素（`xs[i]`）：**按标签印**，不按声明的 V。
+                    //
+                    // 与值位置插值（`fmt_append_parts` 的 `vlist_element_parts` 分支）
+                    // 以及 `print(xs[i])`（`emit_print` 同名分支）**同一条判据**：
+                    // 拓宽后的容器里 Integer 元素带着 Integer 标签，按 V 用
+                    // `hi_print_float` 会把 2 印成 2.0。插值这条路以前漏了这一支，
+                    // 于是 `print("{m[1]}")` 印 2.0 而 `print(m[1])` 印 2——同一个值两种结果。
+                    if let Value::Load(place) | Value::Index(place) = value {
+                        if let Some((base_code, index_code)) = self.vlist_element_parts(place)? {
+                            let holder = self.fresh_temp();
+                            let index = self.fresh_temp();
+                            statements.push(format!(
+                                "({{ hi_vlist {holder} = {base_code}; hi_int {index} = {index_code}; hi_print_val_display(&{holder}.items[{index}]); }});"
+                            ));
+                            continue;
+                        }
+                    }
                     let mut code = self.emit_value(value)?;
                     // `hi_json_error` 的打印要取 `.message`（旧路径同形）。
                     if let Value::Load(Place::Slot(slot)) = value {
