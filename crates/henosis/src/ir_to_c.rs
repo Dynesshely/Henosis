@@ -7886,10 +7886,23 @@ impl Generator {
                         "(hi_opt_int){{ {base}.has_position, {base}.position }}"
                     ));
                 }
+                // 容器的 `.length` 在 C 里是 `len` 字段（槽 0）。`hi_entries` 同样是
+                // `{ len, keys, values }`——漏了它，`List<MapEntry<K, V>>` 形参的
+                // `xs.length` 会落成 `xs.length`，clang 报 `no member named 'length'`。
                 if name == "length"
                     && base_ty
                         .as_deref()
-                        .map(|ty| matches!(ty, "hi_ilist" | "hi_slist" | "hi_vlist" | "hi_rlist" | "hi_map"))
+                        .map(|ty| {
+                            matches!(
+                                ty,
+                                "hi_ilist"
+                                    | "hi_slist"
+                                    | "hi_vlist"
+                                    | "hi_rlist"
+                                    | "hi_entries"
+                                    | "hi_map"
+                            )
+                        })
                         .unwrap_or(false)
                 {
                     return Ok(format!("{base}.len"));
@@ -8017,9 +8030,18 @@ impl Generator {
     /// `None` = `Ty` 说不清（`List<?>` / 未知元素类型）；调用方沿用 `ctype`
     /// 的既有兜底（`hi_ilist`），不在这里猜。
     ///
-    /// `List<MapEntry<K, V>>` 暂未纳入：`Ty` 里它只剩 `Named("MapEntry")`，
-    /// K / V 已丢失（见 `lower::ty_of_annotation`），要单独查清再定，别在这里猜。
+    /// `List<MapEntry<K, V>>` 是**并行键值数组**（`hi_entries`，见 map.md），
+    /// 必须在 `map_value_kind` 之前拦下：那个函数把一切具名类型归成 `Record`，
+    /// 会让条目列表错落成 `hi_rlist`。
+    ///
+    /// `Ty` 里它确实只剩名字：`lower::ty_of_annotation` 对 `MapEntry<K, V>` 只保留
+    /// 基名（`Ty::Named("MapEntry")`，children 被忽略），K / V 已丢失。这**不影响
+    /// 签名**——`hi_entries` 是无元素类型的并行键值数组（`{ len, keys, values }`），
+    /// 实参由字面量自己的构造参数生成（`emit_entry_list`）。
     fn list_ctype_of_ty(&self, inner: &crate::ir::Ty) -> Option<&'static str> {
+        if matches!(inner, crate::ir::Ty::Named(name) if name == "MapEntry") {
+            return Some("hi_entries");
+        }
         Some(match map_value_kind(inner)? {
             // Number / Boolean 只能进带标签的值槽列表（`hi_val` 池）。
             MapValueKind::Num | MapValueKind::Bool => "hi_vlist",
