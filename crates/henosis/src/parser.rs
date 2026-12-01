@@ -2689,7 +2689,11 @@ impl<'a> Parser<'a> {
         }
         let after = self.text_at(i + 1);
         if after == "=>" || after == "->" {
-            let params = self.parse_params(self.pos + 1, i);
+            // 形参走**函数形参那一份**解析器（见 `parse_lambda_params` 的注释：
+            // 类型注解丢失与「靠逗号猜边界」两个缺陷都出在这里）。
+            // `parse_params_until_rparen` 自己会吃掉 `(`，所以这里**不要**先推进；
+            // 扫描阶段已确认配对 `)` 存在，它不会跑飞。
+            let params = self.parse_lambda_params();
             self.pos = i + 1;
             if self.at_punct("->") {
                 self.pos += 1;
@@ -2736,19 +2740,28 @@ impl<'a> Parser<'a> {
         Some(Node { kind: NodeKind::Tuple, start, end, text: None, children: items })
     }
 
-    fn parse_params(&self, start: usize, end: usize) -> Vec<Node> {
-        let mut params = Vec::new();
-        let mut i = start;
-        while i < end {
-            if self.kind_at(i) == TokenKind::Ident
-                && (i == start || self.text_at(i - 1) == ",")
-            {
-                params.push(Node { kind: NodeKind::Param, start: i, end: i + 1,
-                    text: Some(self.text_at(i).to_string()), children: Vec::new() });
-            }
-            i += 1;
-        }
-        params
+    /// lambda 的形参列表：**复用函数形参那一份**（`parse_params_until_rparen`）。
+    ///
+    /// 这里原先是一个**独立的简化解析器**：只按「`Ident` 且前一个 token 是 `,`」
+    /// 判断形参，`: 类型` 部分完全不认。两个后果都是真实的：
+    ///
+    /// 1. **类型注解丢失**：`let f = (v: Integer?) => v ?? 9` 的 AST 里那个
+    ///    `Param v v` **一个子节点都没有**（函数形参同样写法却有 `TypeNullable`）。
+    ///    于是 `Lower::type_of_node` 拿到 `Ty::Unknown`，两个后端都落 `hi_int`，
+    ///    `f(null)` 静默印 0（解释器 9）。
+    /// 2. **边界靠逗号猜**：`(xs: List<A, B>) => xs` 里的 `B` 前面是 `,`，
+    ///    被当成第二个形参——泛型参数名跑进形参表。
+    ///
+    /// 第 2 条正是「判据太松」在解析器层的形态：形参边界是**语法**事实
+    /// （顶层逗号分隔），不是「前一个 token 是不是逗号」。
+    ///
+    /// 为什么是复用而不是给简化版补类型解析：补一份就变成「两份都能解析类型」，
+    /// 那正是漂移的温床。`parse_params` 之所以是 `&self`（不需要真解析），
+    /// 恰恰说明它不该承担这件事——一旦要解析类型，它就得变成函数形参那一个。
+    ///
+    /// `self.pos` 在这里指向 `(`，与 `parse_params_until_rparen` 的约定一致。
+    fn parse_lambda_params(&mut self) -> Vec<Node> {
+        self.parse_params_until_rparen()
     }
 
     fn parse_lambda_body(&mut self) -> Option<Node> {

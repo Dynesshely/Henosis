@@ -755,15 +755,17 @@ impl Generator {
         // 闭包的「形状」（返回 C 类型 + 各形参的 C 类型）：`emit_value` 拿不到
         // `Mir`，而间接调用要拼函数指针类型。与 `emit_closure` 用同一套口径。
         for (index, closure) in mir.closures.iter().enumerate() {
-            let params: Vec<String> = closure
-                .params
-                .iter()
-                .map(|(_, _, ty)| Self::ctype(ty.clone()))
-                .collect();
-            self.closure_shapes.insert(
-                index as u32,
-                (Self::ctype(closure.ret.clone()), params),
-            );
+            // **必须与 `emit_closure` / 原型同源**（`closure_param_ctypes` /`closure_ret_ctype`）。
+            //
+            // 这里原先直接 `Self::ctype(ty)`：对 `mapValues` 的 lambda 会绕过
+            // `closure_param_types` 那张预扫描表，对普通闭包又忽略了签名处的同一层
+            // 查表。两边各算一次，形参宽度就会分叉——实测
+            // `let f = (v: Integer?) => …` 的调用点按 `hi_int` 传，而签名是
+            // `hi_opt_int v`，clang 报「passing int to parameter of incompatible type」。
+            // 这与 `closure_shapes` 自己的注释承诺的「同一套 closure_param_ctypes 口径」相反。
+            let params = self.closure_param_ctypes(index as u32, closure);
+            let ret = self.closure_ret_ctype(index as u32, closure);
+            self.closure_shapes.insert(index as u32, (ret, params));
         }
         for function in &mir.functions {
             self.functions.insert(function.name.clone());
@@ -1398,16 +1400,19 @@ impl Generator {
             shadowed = true;
         }
         // 闭包形参的槽 → 名字/类型（函数体里读它们用的是 Slot）。
+        //
+        // **类型必须来自 `closure_param_ctypes`**——那是原型与定义共用的唯一一份表
+        // （签名里发的就是它），也是 `Closure::params` 注解的顺位。
+        //
+        // 这里原先只查 `closure_param_types`（mapValues 预扫描登记的那张），
+        // 查不到就一律回落 `hi_int`：于是 `let f = (v: Integer?) => …` 的
+        // 形参槽在闭包体里是 `hi_int`，而签名/调用点却按注解走——
+        // **同一个形参两种宽度**。实测后果是 `f(null)` 印 `0`（解释器 `9`）：
+        // 有值能过、无值静默落零值，只测一个参数的用例永远抓不到。
+        let param_ctypes = self.closure_param_ctypes(id, closure);
         for (index, (slot, name, _)) in closure.params.iter().enumerate() {
             self.names.insert(slot.0, name.clone());
-            // 形参类型与上面的声明同一份来源（mapValues 的 lambda 是 V，其余 hi_int）。
-            let ctype = self
-                .closure_param_types
-                .get(&id)
-                .and_then(|types| types.get(index))
-                .cloned()
-                .unwrap_or_else(|| "hi_int".to_string());
-            self.slot_types.insert(slot.0, ctype);
+            self.slot_types.insert(slot.0, param_ctypes[index].clone());
         }
         self.current_return = Some(ret.clone());
         self.emit_body_with_returns(&closure.body, mir, &closure.ret)?;
@@ -1459,6 +1464,17 @@ impl Generator {
             .get(&id)
             .cloned()
             .unwrap_or_else(|| Self::ctype(closure.ret.clone()))
+    }
+
+    /// 闭包形参的 C 类型表（可缺失版）：供调用点落位实参用。
+    ///
+    /// 与 `emit_closure` / 原型 / 间接调用强转**同一份来源**：`closure_shapes`。
+    ///
+    /// 不能查 `closure_param_types`——那张表只登记 `mapValues` 的 lambda，
+    /// 普通闭包（`let f = (v: Integer?) => …`）在里面根本不存在，
+    /// 于是调用点回落成「不落位」，实参按裸 `hi_int` 传，而签名是 `hi_opt_int`。
+    fn closure_param_ctypes_opt(&self, id: u32) -> Option<Vec<String>> {
+        self.closure_shapes.get(&id).map(|(_, params)| params.clone())
     }
 
     fn closure_rank(&self, id: u32) -> Result<usize, String> {
@@ -3505,9 +3521,23 @@ impl Generator {
         // 就会去读 `f` 的槽，`f` 重新赋值后读到的是另一个闭包（甚至不是闭包）。
         if let Callee::Closure { id, slot } = callee {
             let rank = self.closure_rank(id.0)?;
+            // 实参按**形参的声明类型**落位（`f(null)` 要落成 `hi_opt_int`）。
+            //
+            // 原先这里直接 `emit_value` 拼进去：`let f = (v: Integer?) => …` 的
+            // 签名已经是 `hi_opt_int v`，而实参 `null` 发的是 `0`，C 侧报
+            // 「passing int to parameter of incompatible type hi_opt_int」。
+            // 有值是能过的，无值才炸——只测一个参数值的用例抓不到（与 `x2` 同形）。
+            //
+            // 形参类型与原型 / 定义 / 间接调用强转**同源**（`closure_param_ctypes`）。
+            let param_ctypes = self.closure_param_ctypes_opt(id.0);
             let mut parts = Vec::new();
-            for arg in args {
-                parts.push(self.emit_value(&arg.value)?);
+            for (index, arg) in args.iter().enumerate() {
+                let code = self.emit_value(&arg.value)?;
+                let code = match param_ctypes.as_ref().and_then(|types| types.get(index)) {
+                    Some(target) => self.coerce_to_ctype(target, Some(&arg.value), code)?,
+                    None => code,
+                };
+                parts.push(code);
             }
             if !self.capturing_closures {
                 return Ok(format!("hi_lam_{rank}({})", parts.join(", ")));
