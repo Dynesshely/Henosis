@@ -2892,6 +2892,115 @@ print(xs)
     }
 }
 
+/// 可空**值的来源**（`Map.get`）不许被发射形态骗成裸载荷（task-116）。
+///
+/// 缺陷原貌（2026-12-01）：`Map.get` 的 C 表达式是**裸载荷**——`map_method_code` 的
+/// `get` 分支把 `hi_map_try_get_ptr` 的命中标志丢掉，只留下 `unbox_value` 拆出来的
+/// `hi_val_int_of(&slot)`。而它在语言层是 `V?`。`coerce_to_ctype` 的「同型原样」
+/// 判据只比 C 类型串，于是：
+///
+/// ```henosis
+/// let m: Map<Text, Integer> = { "a": 1 }
+/// var a = m.get(key: "zzz")   // 无标注 → 声明成 `hi_int a`
+/// print(a)                    // 解释器 null / C 0
+/// print(a ?? 9)               // 解释器 9    / C 0（右值被整个丢掉）
+/// ```
+///
+/// 修法是让「源类型」判据同时看**发射形态 + 可空性**（`value_optional_ctype`），
+/// 无标注槽于是落成 `hi_opt_int`，`has` 取 `hi_map_try_get_ptr` 的命中标志。
+#[test]
+fn map_get_source_keeps_its_nullability_three_way() {
+    const SRC: &str = r#"let m: Map<Text, Integer> = { "a": 1 }
+var a = m.get(key: "zzz")
+print(a)
+print(a ?? 9)
+var hit = m.get(key: "a")
+print(hit)
+print(hit ?? 9)
+let c: Integer? = m.get(key: "zzz")
+print(c)
+print(c ?? 7)
+print(m.get(key: "a"))
+print(m.get(key: "zzz"))
+print(m.get(key: "zzz") ?? 42)
+let tm: Map<Text, Text> = { "k": "v" }
+var s = tm.get(key: "nope")
+print(s)
+print(s ?? "none")
+print(tm.get(key: "k"))
+var b = m.get(key: "a")
+print(b)
+"#;
+    // 语义基准（解释器）：缺失一律 `null`，命中印载荷。
+    let expected = "null\n9\n1\n1\nnull\n7\n1\nnull\n42\nnull\nnone\nv\n1\n";
+    assert_eq!(
+        henosis::eval::run(SRC).expect("解释器执行失败"),
+        expected,
+        "语义基准变了：先解释器为什么不是这个输出"
+    );
+    run_three_way("map-get-nullable-source", SRC);
+    // 判据落到产物上：无标注槽必须是可选聚合，而不是裸整数。
+    let mir = henosis::lower::lower_source(SRC).expect("下降到 MIR 失败");
+    let c = henosis::ir_to_c::compile(&mir).expect("C 后端应当支持可空来源落进无标注槽");
+    assert!(
+        c.contains("hi_opt_int a ="),
+        "无标注槽没有落成可选聚合（可空信息又在声明处丢了）：\n{c}"
+    );
+}
+
+/// 反向：可空来源落进**非可空目标**必须明确报错。
+///
+/// 依据 `docs/decisions/0024-type-system.md`「可空值不能当非空用」与
+/// `docs/tour.md`「可空值只有三条路：`??` / `?.` / 判空后的收敛」——没有隐式解包。
+/// 修前这三种都是**静默**：`b = m.get(key: "zzz")` 解释器 `null`、C 印 `0`，退出码 0。
+#[test]
+fn nullable_source_into_non_nullable_target_is_rejected_loudly() {
+    let cases: Vec<(&str, &str, &str)> = vec![
+        (
+            "assign-from-map-get",
+            r#"let m: Map<Text, Integer> = { "a": 1 }
+var b = 0
+b = m.get(key: "zzz")
+print(b)
+"#,
+            "可空值不能当非空用",
+        ),
+        (
+            "index-from-map-get-nonnull",
+            r#"let m: Map<Text, Integer> = { "a": 1 }
+var xs: List<Integer> = [1, 2, 3]
+xs[0] = m.get(key: "zzz")
+print(xs)
+"#,
+            "类型不符",
+        ),
+        (
+            "index-from-map-get-nullable",
+            r#"let m: Map<Text, Integer> = { "a": 1 }
+var xs: List<Integer?> = [1, 2, 3]
+xs[0] = m.get(key: "zzz")
+print(xs)
+"#,
+            "容器套可空",
+        ),
+    ];
+    for (name, src, expected) in cases {
+        // 解释器能跑（缺口在后端），所以这不是「输入非法」，是类型 / 能力缺口。
+        henosis::eval::run(src)
+            .unwrap_or_else(|e| panic!("{name}: 解释器也失败了 {}（用例选错了）：{}", e.line, e.message));
+        let mir = henosis::lower::lower_source(src).expect("下降应当成功");
+        match henosis::ir_to_c::compile(&mir) {
+            Ok(c) => panic!(
+                "{name}: C 后端把可空来源静默落成了裸载荷（退出码 0、有产物）：\n{c}"
+            ),
+            Err(error) => assert!(
+                error.contains(expected),
+                "{name}: 拒绝文案不对（期望含 {expected:?}）：{error}"
+            ),
+        }
+    }
+}
+
 
 /// 类继承（`class Dog extends Animal`）：**继承来的方法**必须三路一致。
 ///

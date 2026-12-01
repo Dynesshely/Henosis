@@ -2981,11 +2981,18 @@ impl Generator {
             }) {
                 let prefix = if method.is_class { "hi_cls" } else { "hi_ext" };
                 let fn_name = format!("{prefix}_{}_{}", method.owner, method.name);
+                // 形参目标类型先取出来：`coerce_to_ctype` 现在要 `&mut self`
+                //（可空来源要按可选形态重新求值），不能一边借着 `method.params`。
+                let param_targets: Vec<String> = method
+                    .params
+                    .iter()
+                    .map(|(_, target)| target.clone())
+                    .collect();
                 let mut parts = vec![value];
                 // 可空形参：与用户函数调用点同一份落位（`coerce_to_ctype`）。
                 for (index, code) in rendered.iter().enumerate() {
-                    let code = match (method.params.get(index), args.get(index)) {
-                        (Some((_, target)), Some(arg)) => {
+                    let code = match (param_targets.get(index), args.get(index)) {
+                        (Some(target), Some(arg)) => {
                             self.coerce_to_ctype(target, Some(&arg.value), code.clone())?
                         }
                         _ => code.clone(),
@@ -4005,17 +4012,17 @@ impl Generator {
             if crate::overload::same_fn_name(method, "get")
                 && self.value_ctype(receiver)?.as_str() == "hi_map"
             {
-                let value_ty = self.require_map_value(receiver, "get")?;
-                return match value_ty.as_str() {
-                    // Map 的值槽按 V 拆箱：四种标量 V 各有自己的缺失打印器。
-                    "hi_int" => Ok(Some("hi_opt_int".to_string())),
-                    "const char*" => Ok(Some("hi_opt_str".to_string())),
-                    "hi_float" => Ok(Some("hi_opt_float".to_string())),
-                    "int" => Ok(Some("hi_opt_bool".to_string())),
-                    other => Err(format!(
-                        "ir_to_c 还没有 `Map<Text, {other}>.get` 缺失值的打印器：解释器缺失时印 `null`，\
-                         按载荷打印会静默印成零值。请先用 `??` 给出缺省值"
-                    )),
+                // 可选形态的**唯一判决**在 `value_optional_ctype`（与落位 / 声明同一份），
+                // 这里只负责「没有可选表示时怎么报」——打印器缺失比落位失败更早暴露。
+                return match self.value_optional_ctype(value) {
+                    Some(optional) => Ok(Some(optional)),
+                    None => {
+                        let value_ty = self.require_map_value(receiver, "get")?;
+                        Err(format!(
+                            "ir_to_c 还没有 `Map<Text, {value_ty}>.get` 缺失值的打印器：解释器缺失时印 `null`，\
+                             按载荷打印会静默印成零值。请先用 `??` 给出缺省值"
+                        ))
+                    }
                 };
             }
         }
@@ -4381,6 +4388,22 @@ impl Generator {
 
     fn slot_ctype(&self, mir_ty: Option<String>, init: Option<&Value>) -> Option<String> {
         let inferred = init.and_then(|init| self.infer_value_ctype(init));
+        // **无标注槽不许把「可空来源」反推成裸载荷。**
+        //
+        // `var a = m.get(key: "zzz")` 在 MIR 里没有类型（`Ty::Unknown` 不进
+        // `slot_types`），槽类型完全由下一行「初值形态反推」决定；而 `Map.get` 的
+        // 初值形态是**裸载荷**（`hi_int`），语言层却是 `Integer?`。不在这里拦，
+        // 可空信息就在声明处丢光，后续 `print(a)` / `a ?? 9` 全按载荷走。
+        //
+        // 判据用 `value_optional_ctype`（语义形态），**不是** `infer_value_ctype`
+        // （发射形态）——后者对 `Map.get` 只会答 `hi_int`，这正是本缺陷的入口。
+        // 只在**没有 MIR 类型**时生效：有注解时注解说了算（`Integer?` 已经是
+        // `hi_opt_int`，`Integer` 则是显式的不符，交给 `coerce_to_ctype` 报）。
+        if mir_ty.is_none() {
+            if let Some(optional) = init.and_then(|init| self.value_optional_ctype(init)) {
+                return Some(optional);
+            }
+        }
         // C 侧的**容器形态**比 MIR 的 `Ty::List` 更细：`List<MapEntry>` 是
         // `hi_entries`、`List<Number>` / `List<Boolean>` 是 `hi_vlist`，
         // 而 MIR 只到「列表」这一层（`hi_ilist` / `hi_slist`）。这两种形态由元素
@@ -6520,6 +6543,57 @@ impl Generator {
         }
     }
 
+    /// 一个值**在语言层**是不是可空值；是的话，它的 C 聚合类型是什么。
+    ///
+    /// 这个函数与 `value_ctype_opt` 的分工必须分清，本文件最容易混的就是这一处：
+    ///
+    /// | 问的是 | 答 | 例子 |
+    /// |---|---|---|
+    /// | `value_ctype_opt` | 这个值**求值出来**是什么 C 类型（发射形态） | `m.get(k)` → `hi_int` |
+    /// | 本函数 | 这个值**在语言层**是不是 `T?`（语义形态） | `m.get(k)` → `hi_opt_int` |
+    ///
+    /// **两者不等的地方正是可空信息丢失的地方。** `Map.get` 的 C 表达式是**裸载荷**
+    /// ——`map_method_code` 的 `get` 分支把 `hi_map_try_get_ptr` 的命中标志**丢弃**，
+    /// 只留下 `unbox_value` 拆出来的载荷（`hi_val_int_of` 一类）。而它在语言层是
+    /// `V?`。只按 `value_ctype_opt` 判「源是不是可选值」，就会把可空来源当成裸值：
+    /// `var a = m.get(key: "zzz")` 声明成 `hi_int a`，`a ?? 9` 于是「左值不是可选值」，
+    /// 右值被整个丢掉——解释器 `null` / `9`，C 侧 `0` / `0`（复现见 task-116）。
+    ///
+    /// 判据只有两条，**第二条不能并进第一条**（并进去就是把「发射形态」当「语义形态」）：
+    ///
+    /// 1. 值的求值结果已经是可选聚合（`hi_opt_*`）→ 就是它；
+    /// 2. `Map.get` 且 V 是标量 → 对应的可选聚合（V 是记录 / Json 时没有可选表示，
+    ///    返回 `None`，调用方按原有路径处理——那种形态的可空表示还没做）。
+    fn value_optional_ctype(&self, value: &Value) -> Option<String> {
+        if let Some(ty) = self.value_ctype_opt(value) {
+            if Self::optional_payload(&ty).is_some() {
+                return Some(ty);
+            }
+        }
+        let Value::Call {
+            callee: Callee::Method(method),
+            recv: Some(receiver),
+            ..
+        } = value
+        else {
+            return None;
+        };
+        if !crate::overload::same_fn_name(method, "get") {
+            return None;
+        }
+        if self.value_ctype_opt(receiver).as_deref() != Some("hi_map") {
+            return None;
+        }
+        match self.map_value_of(receiver)?.as_str() {
+            "hi_int" => Some("hi_opt_int".to_string()),
+            "const char*" => Some("hi_opt_str".to_string()),
+            "hi_float" => Some("hi_opt_float".to_string()),
+            "int" => Some("hi_opt_bool".to_string()),
+            // 记录 / Json 的 V 还没有可选聚合表示：明确落 None，不猜一个 hi_opt_int。
+            _ => None,
+        }
+    }
+
     /// 一个值的 C 类型（能判定时）。**类型推断的唯一入口**。
     ///
     /// `infer_value_ctype` / `value_is_text` / `option_ctype` 都从这里取，
@@ -6928,23 +7002,31 @@ impl Generator {
     /// | `List<T?>` 的元素赋 `null` | 「容器套可空还没做」——不是用户写错 |
     /// | `List<T>`（非可空）赋 `null` | 「类型不符」——是用户写错 |
     fn coerce_index_element(
-        &self,
+        &mut self,
         element_ty: &str,
         nullable_element: bool,
         value: Option<&Value>,
         code: String,
     ) -> Result<String, String> {
-        // 只有裸 `null` 需要在这里拦：其余值的落位与槽赋值同构（原样穿过）。
-        if matches!(value, Some(Value::Literal(crate::ir::Literal::Null)))
-            && Self::optional_payload(element_ty).is_none()
+        // 两种可空**来源**都要在这里拦：裸 `null`，以及可空值（`Map.get` 一类）。
+        //
+        // 判据必须用语言层的 `value_optional_ctype`：元素的可空信息**不在 C 类型里**
+        // （`List<Integer>` 与 `List<Integer?>` 都是 `hi_ilist`），而可空来源的发射
+        // 形态同样是裸载荷（`hi_int`）——只看 C 类型串两者完全一样，这正是「判据太松」。
+        let nullable_source = value
+            .and_then(|value| self.value_optional_ctype(value))
+            .is_some();
+        if Self::optional_payload(element_ty).is_none()
+            && (matches!(value, Some(Value::Literal(crate::ir::Literal::Null)))
+                || nullable_source)
         {
             return Err(if nullable_element {
                 "ir_to_c 还不支持容器套可空（`List<T?>`）：元素没有独立的可空表示，\
-                 列表下标赋 `null` 无处可落（退回 0 会让 `xs[0] ?? 9` 静默印 0）"
+                 可空值（含 `null`）落进列表无处可放（退回 0 会让 `xs[0] ?? 9` 静默印 0）"
                     .to_string()
             } else {
                 format!(
-                    "ir_to_c 的类型不符：`{element_ty}` 不是可空类型，列表下标不能赋 `null`（退回 0 \
+                    "ir_to_c 的类型不符：`{element_ty}` 不是可空类型，列表下标不能赋可空值（退回 0 \
                      会让 `xs[0] ?? 9` 静默印 0）"
                 )
             });
@@ -7812,15 +7894,38 @@ impl Generator {
     /// 目标不是可选类型、值却是 `null`：**报错**。退化成 `0` 正是本缺陷的原始形态
     /// （`Integer? = null` 静默印 `0`）。
     fn coerce_to_ctype(
-        &self,
+        &mut self,
         target: &str,
         value: Option<&Value>,
         code: String,
     ) -> Result<String, String> {
+        // 源的**语义形态**（这个值在语言层是不是可空值）。
+        //
+        // 判据必须走 `value_optional_ctype`，不能只看 `value_ctype_opt`：
+        // `Map.get` 的发射形态是裸载荷（`hi_int`），语义形态却是 `Integer?`。
+        // 只比 C 类型串就会把「可空来源」与「本来就是裸载荷」混成一类——
+        // 这是今天第三次「判据太松」（前两次：`T?` 按内层类型表示、`mir.globals` 补查）。
+        // **判据要同时看两样：发射形态 + 可空性。**
+        let source_optional = value.and_then(|value| self.value_optional_ctype(value));
+        let source_ctype = value.and_then(|value| self.value_ctype_opt(value));
         let Some(payload) = Self::optional_payload(target) else {
+            // ---- 目标不是可空类型 ----
             if matches!(value, Some(Value::Literal(crate::ir::Literal::Null))) {
                 return Err(format!(
-                    "ir_to_c 还没有 {target} 的可空表示（目前只支持 Integer? / Text? / Number? /                      Boolean?）：这是 `null` 落不进的目标类型，退回 0 会静默印成零值"
+                    "ir_to_c 还没有 {target} 的可空表示（目前只支持 Integer? / Text? / Number? / \
+                     Boolean?）：这是 `null` 落不进的目标类型，退回 0 会静默印成零值"
+                ));
+            }
+            // **可空值不能当非空用**（0024「可空值」、tour.md「可空值只有三条路」：
+            // `??` 兜底 / `?.` 安全访问 / 判空后的流敏感收敛，没有隐式解包）。
+            //
+            // 这里以前是静默穿过：`var b = 0; b = m.get(key: "zzz")` 解释器印
+            // `null`、C 侧印 `0`——退出码 0、有产物，只是答案是错的。
+            if let Some(source) = &source_optional {
+                return Err(format!(
+                    "ir_to_c 的类型不符：`{target}` 不是可空类型，而这里给的是一个可空值（`{source}`）。\
+                     可空值不能当非空用（见 docs/decisions/0024-type-system.md）：\
+                     用 `??` 给缺省值，或先判空再取用"
                 ));
             }
             return Ok(code);
@@ -7830,8 +7935,25 @@ impl Generator {
                 Ok(format!("({target}){{ 0, 0 }}"))
             }
             Some(value) => {
-                if self.value_ctype_opt(value).as_deref() == Some(target) {
+                // 「同型原样」= **C 类型串相同 且 可空性相同**。
+                // 两样都对上才是真的同一个可选聚合，否则下面按语义重新落位。
+                if source_ctype.as_deref() == Some(target)
+                    && source_optional.as_deref() == Some(target)
+                {
                     return Ok(code);
+                }
+                if let Some(source) = &source_optional {
+                    if source != target {
+                        return Err(format!(
+                            "ir_to_c 的类型不符：目标是可空类型 `{target}`，而这里给的可空值是 `{source}`"
+                        ));
+                    }
+                    // 语义同型、但发射形态是裸载荷（`Map.get`）：按**可选形态重新求值**，
+                    // 让 `has` 取到 `hi_map_try_get_ptr` 的命中标志（`emit_option_value`）。
+                    //
+                    // 丢弃刚拿到的 `code` 是安全的：`emit_value` 只返回字符串、不改发射流，
+                    // 这里整段替换成重新求值的那一份，运行时**只求值一次**。
+                    return self.emit_option_value(value, target);
                 }
                 Ok(format!("({target}){{ 1, ({payload})({code}) }}"))
             }
