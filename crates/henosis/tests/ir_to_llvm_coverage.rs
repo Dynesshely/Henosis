@@ -142,6 +142,12 @@ const COVERED: &[&str] = &[
     // 判决发生在 `emit_value` 之前，而临时槽类型要到发射时才登记。
     // 另外覆盖嵌套记录（`record Outer { i: Inner }`）的读路径与递归打印器。
     "57-expr-compound.henosis",
+    // `List<T>` 形参的容器表示由**元素类型**决定：Number / Boolean → `%hi_vlist`、
+    // Text → `%hi_slist`、记录 → `%hi_rlist`、MapEntry → `%hi_entries`、其余 → `%hi_ilist`。
+    // 这条守的是「形参 / 返回值曾经走 `ctype`」那个洞——局部的对、形参的错，
+    // 差别正是「有没有经过 `param_ctype` / `ir_type_of`」。空列表一并覆盖：
+    // 字面量里没有元素可判类别，落位要按**目标容器**重发。
+    "58-list-param-kinds.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。

@@ -1,0 +1,41 @@
+// intent: List 形参的容器表示由元素类型决定（vlist / slist / ilist / rlist / entries）
+// shows: 五种形参各一 + 同一函数收字面量 / 变量 / 空列表；形参在函数体里能取 .length
+// open: `List<MapEntry<K, V>>` 的 K / V 在 Ty 里已丢失（只余名字），签名侧不需要它，
+//       但逐条取 `.value` 的拆箱仍按 `entry_values` 登记（见 ir_to_c 的 unbox_value）。
+//
+// 守的是什么：形参 / 返回值曾经走 `ctype`，只有「记录列表 → hi_rlist」一条特例，
+// `List<Number>` / `List<Boolean>` / `List<MapEntry>` 全落成 `hi_ilist`，而调用点
+// 的实参发的是 `hi_vlist` / `hi_entries` —— clang 报
+// `passing 'hi_vlist' to parameter of incompatible type 'hi_ilist'`。
+// 局部的对、形参的错，差别正是「有没有经过 param_ctype」。
+
+fn count_nums(xs: List<Number>) -> Integer => xs.length
+fn count_bools(xs: List<Boolean>) -> Integer => xs.length
+fn count_ints(xs: List<Integer>) -> Integer => xs.length
+fn count_texts(xs: List<Text>) -> Integer => xs.length
+fn count_entries(xs: List<MapEntry<Text, Integer>>) -> Integer => xs.length
+
+record User {
+    name: Text
+}
+
+fn count_users(us: List<User>) -> Integer => us.length
+
+// 五种元素类型各一（Number / Boolean 是 hi_vlist，Text 是 hi_slist，
+// Integer 与记录 / 条目各是 hi_ilist / hi_rlist / hi_entries）。
+print(count_nums([1.5, 2.5]))
+print(count_bools([true, false, true]))
+print(count_ints([1, 2, 3]))
+print(count_texts(["a", "b"]))
+print(count_entries([MapEntry(key: "a", value: 1), MapEntry(key: "b", value: 2)]))
+print(count_users([User(name: "x"), User(name: "y")]))
+
+// 同一个形参收「先声明成变量再传」的实参：签名与调用点必须是同一份判据。
+let nums: List<Number> = [1.5, 2.5, 3.5]
+print(count_nums(nums))
+print(count_nums([1.5]))
+
+// 空列表：字面量里没有元素可判类别，落位要按**目标容器**重发（C 与 LLVM 两条腿同一条判据）。
+let empty: List<Number> = []
+print(count_nums(empty))
+print(count_bools([]))

@@ -9716,6 +9716,15 @@ fn ir_type_of(ty: &Ty) -> String {
         //
         // 记录 / 类的列表不在这里判：`llvm_type` 已经在调用 `ir_type_of` 之前
         // 用 `named_types` 把 `List<记录>` 拦成 `%hi_rlist`（布局表只有它拿得到）。
+        // `List<MapEntry<K, V>>`：并行键值数组 `%hi_entries`（与 C 侧
+        // `list_ctype_of_ty` 的同一判据 —— 它在 `map_value_kind` 之前拦这条）。
+        // `Ty` 里只剩 `Named("MapEntry")`（K / V 在 lower 处已丢），而
+        // `%hi_entries` 的布局本来就不含元素类型，所以签名侧够用。
+        Ty::List(inner)
+            if matches!(&**inner, Ty::Named(name) if name == "MapEntry") =>
+        {
+            "%hi_entries".to_string()
+        }
         Ty::List(inner) => match crate::ir_to_c::map_value_kind(inner) {
             // Number / Boolean 只能进带标签的值槽列表（`%hi_val` 池）。
             Some(crate::ir_to_c::MapValueKind::Num) | Some(crate::ir_to_c::MapValueKind::Bool) => {
