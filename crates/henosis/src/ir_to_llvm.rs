@@ -3786,13 +3786,22 @@ impl<'a> Generator<'a> {
                     _ => unreachable!(),
                 };
                 let instruction = if is_float {
-                    // 浮点指令名是 `f` + 符号（`fadd` / `fdiv`），但取余是 `frem`。
+                    // 浮点指令名是 `f` + 符号（`fadd` / `fsub` / `fmul` / `fdiv`），
+                    // 但取余是 `frem`（没有 `fmod` 这条指令）。
                     match op {
                         BinOp::Mod => "frem".to_string(),
                         _ => format!("f{symbol}"),
                     }
                 } else {
-                    symbol.to_string()
+                    // **整数除法在 LLVM 里不叫 `div`**：有符号是 `sdiv`、无符号是 `udiv`。
+                    // 以前这里发的是 `div i64 a, b`，那是**不存在的指令**——
+                    // clang 报 `expected instruction opcode`，而报错行指向 `%t1 = div ...`，
+                    // 看起来像「常量表达式不接受 div」，很容易误判成常量折叠问题。
+                    // 语言层 `/` 是有符号除法（解释器按 `i128`/`f64` 算），所以用 `sdiv`。
+                    match op {
+                        BinOp::Div => "sdiv".to_string(),
+                        _ => symbol.to_string(),
+                    }
                 };
                 let ty = if is_float { "double" } else { "i64" };
                 // 一边是整数一边是浮点时，整数侧要先转换（LLVM 不做隐式提升）。
