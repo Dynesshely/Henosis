@@ -2123,9 +2123,25 @@ impl Generator {
                 value,
                 ..
             } => {
+                // 元素落位走与 `Decl` / `Assign(Slot)` **同一个入口**（`coerce_to_ctype`）。
+                //
+                // 以前这里直接 `emit_value(value)`，于是 `xs[0] = null` 生成
+                // `xs.items[hi_t] = 0`：解释器印 `null`、C 后端印 `0`——退出码 0、
+                // 有产物，**静默错值**。`coerce_to_ctype` 的注释早就说了「声明 / 赋值 /
+                // return / 实参 / 字段初值都走它」，下标赋值是那时漏掉的一环。
+                //
+                // 两个判据在 shadow 之前取：`base` 下面会被换成 C 代码串。
+                let element_ty = self.index_element_ctype(base);
+                let nullable_element = self.list_declares_nullable_element(base);
                 let base = self.emit_place(base)?;
                 let index_code = self.emit_value(index)?;
                 let value_code = self.emit_value(value)?;
+                let value_code = match &element_ty {
+                    Some(ty) => {
+                        self.coerce_index_element(ty, nullable_element, Some(value), value_code)?
+                    }
+                    None => value_code,
+                };
                 self.temp_seq += 1;
                 let temp = format!("hi_t{}", self.temp_seq);
                 self.line(format!(
@@ -6879,6 +6895,61 @@ impl Generator {
             },
             _ => None,
         }
+    }
+
+    /// 这个列表**声明的元素类型**是不是可空（`List<T?>`）。
+    ///
+    /// `index_element_ctype` 只答得了「元素的 C 宽度」（`hi_ilist` → `hi_int`），
+    /// 答不了「元素在语言层是不是 `T?`」——`List<Integer?>` 在 C 侧仍是
+    /// `hi_ilist`，可空信息**不在** C 类型里。所以这条判据只能回到 MIR 静态类型
+    /// （`slot_mir_types`，含形参与全局槽）上查。
+    ///
+    /// 用途只有一处：`xs[0] = null` 的报错文案要区分「容器套可空还没做」与
+    /// 「类型不符」——把两者混成一句，用户会以为自己写错了标注。
+    fn list_declares_nullable_element(&self, base: &Place) -> bool {
+        let Place::Slot(slot) = base else {
+            return false;
+        };
+        matches!(
+            self.slot_mir_types.get(&slot.0),
+            Some(crate::ir::Ty::List(inner)) if matches!(**inner, crate::ir::Ty::Nullable(_))
+        )
+    }
+
+    /// 列表**元素**的落位：`xs[0] = v` 与 `Decl` / `Assign(Slot)` 走同一个入口
+    /// （`coerce_to_ctype`），只在前面加一层元素语义的报错分派。
+    ///
+    /// 为什么不能直接调 `coerce_to_ctype`：它只认「目标 C 类型是不是可选聚合」，
+    /// 而列表元素的可空信息根本不在 C 类型里（`List<Integer?>` 与 `List<Integer>`
+    /// 都是 `hi_ilist`）。所以这里必须先按**语言层**判据把两种错分开：
+    ///
+    /// | 场景 | 报什么 |
+    /// |---|---|
+    /// | `List<T?>` 的元素赋 `null` | 「容器套可空还没做」——不是用户写错 |
+    /// | `List<T>`（非可空）赋 `null` | 「类型不符」——是用户写错 |
+    fn coerce_index_element(
+        &self,
+        element_ty: &str,
+        nullable_element: bool,
+        value: Option<&Value>,
+        code: String,
+    ) -> Result<String, String> {
+        // 只有裸 `null` 需要在这里拦：其余值的落位与槽赋值同构（原样穿过）。
+        if matches!(value, Some(Value::Literal(crate::ir::Literal::Null)))
+            && Self::optional_payload(element_ty).is_none()
+        {
+            return Err(if nullable_element {
+                "ir_to_c 还不支持容器套可空（`List<T?>`）：元素没有独立的可空表示，\
+                 列表下标赋 `null` 无处可落（退回 0 会让 `xs[0] ?? 9` 静默印 0）"
+                    .to_string()
+            } else {
+                format!(
+                    "ir_to_c 的类型不符：`{element_ty}` 不是可空类型，列表下标不能赋 `null`（退回 0 \
+                     会让 `xs[0] ?? 9` 静默印 0）"
+                )
+            });
+        }
+        self.coerce_to_ctype(element_ty, value, code)
     }
 
     /// 从值的形态反推它的 C 类型（`Stmt::Decl` / `Stmt::Assign` 共用的入口）。
