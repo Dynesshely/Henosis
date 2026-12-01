@@ -117,10 +117,6 @@ try {
     #
     # 加条目必须同时写清：哪个后端、缺什么、为什么现在不做。
     $knownGaps = @{
-        # LLVM 侧还没有 hi_vlist 的表示：传参 / 下标读 / 下标写 / 打印四条路都要补，
-        # 且 ABI 不能照抄 C（16 字节聚合按值跨运行时边界在 Windows x64 上与 C 不一致，见 0019），
-        # 要走 hi_vlist_of_ilist_slots 出参 + insertvalue。C 侧已在 3c7400f..5faefe2 做完。
-        '59-list-widen.henosis' = 'LLVM 侧 hi_vlist 表示未实现（C 侧已完成）'
     }
     $stillBad = @()
     foreach ($row in $bad) {
