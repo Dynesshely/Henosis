@@ -6335,6 +6335,35 @@ mod tests {
         }
     }
 
+
+    /// `else if` 下降成**嵌在 else_block 里的 Stmt::If**（AST 第三子是 If 节点，
+    /// `lower_branch` 走「分支体是嵌套语句」那一支）。
+    ///
+    /// 两个后端都只读 MIR，所以这条形状一变它们才可能受影响；AST 那一层怎么排不关它们的事。
+    #[test]
+    fn else_if_chain_lowers_to_nested_if_in_else_block() {
+        let mir = lower(
+            "fn f(a: Integer, b: Integer) -> Integer {
+    if a == 1 { 10 } else if b == 1 { 20 } else { 40 }
+}",
+        );
+        let body = &only_fn(&mir).body;
+        let Stmt::If { then_block, else_block, .. } = &body.stmts[0] else {
+            panic!("期望 Stmt::If，得到 {:?}", body.stmts[0]);
+        };
+        assert!(!then_block.stmts.is_empty(), "then 是块语句：{then_block:?}");
+        let else_block = else_block.as_ref().expect("else 分支丢了");
+        // 第三子是 If → 整支落成 else_block 里的一条 Stmt::If（不是块尾值）。
+        assert_eq!(else_block.stmts.len(), 1, "else-if 应当是一条语句：{else_block:?}");
+        assert!(else_block.tail.is_none(), "语句分支不该有尾值：{else_block:?}");
+        let Stmt::If { else_block: inner_else, .. } = &else_block.stmts[0] else {
+            panic!("期望 else 里是 Stmt::If，得到 {:?}", else_block.stmts[0]);
+        };
+        let inner_else = inner_else.as_ref().expect("最末的 else 块丢了");
+        assert_eq!(inner_else.tail, None);
+        assert_eq!(inner_else.stmts.len(), 1, "最末 else 是一条表达式语句：{inner_else:?}");
+    }
+
     #[test]
     fn record_fields_become_type_layout() {
         let mir = lower("record P {\n x: Integer\n y: Integer\n }");

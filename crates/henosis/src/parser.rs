@@ -1124,8 +1124,32 @@ impl<'a> Parser<'a> {
                 if self.at_word("else") {
                     self.pos += 1;
                     self.skip_newlines();
-                    if self.at_punct("{") { children.push(self.parse_block()); }
-                    else if let Some(e) = self.try_parse_expr() { children.push(e); }
+                    if self.at_punct("{") {
+                        children.push(self.parse_block());
+                    } else if self.at_word("if") {
+                        // `else if …`：`if` 是**语句**（`NodeKind::If`）不是表达式，
+                        // 落到下面的 `try_parse_expr` 会被吃掉半截、剩下的 `} else {` 变成
+                        // 「不支持的语法」。这里回到语句层递归，AST 里第三子就是内层 If
+                        // （**不展开成 `else { if … }`**：那会让 `format --write` 改写用户代码形状）。
+                        // dangling-else 由内层自己处理：它的 `else` 分支已经吃进去了。
+                        if let Some(inner) = self.parse_stmt() {
+                            // 只有条件、没有分支体（`else if a` / `else if a\n}`）：
+                            // 这种 If 在求值时直接落空，等于**静默跳过**分支，必须报出来。
+                            if inner.children.len() < 2 {
+                                // 定位到这个残缺 if 的 `if` 关键字（`inner.start` 是 token 下标）。
+                                // 不指向 `inner.end`：那里常常已经越过换行，落到下一行的 `}` 上。
+                                let t = &self.tokens[inner.start.min(self.tokens.len() - 1)];
+                                self.diags.push(Diag {
+                                    start: t.start,
+                                    end: t.end,
+                                    message: "else if 缺少分支体（需要 { … } 或 then 后的语句）".into(),
+                                });
+                            }
+                            children.push(inner);
+                        }
+                    } else if let Some(e) = self.try_parse_expr() {
+                        children.push(e);
+                    }
                 } else { self.pos = save; }
             }
             let mut node = self.node(kind, start);
@@ -3497,6 +3521,41 @@ mod tests {
         let node = expr_of("if a then b else c");
         assert_eq!(node.kind, NodeKind::IfExpr);
         assert_eq!(node.children.len(), 3);
+    }
+
+    /// `else if` 的 AST 形状：**第三子是 If 节点**，不是 `else { if … }` 那样的块。
+    ///
+    /// 这条形状是**契约**，不是实现细节：展开成嵌套会让 `format --write` 把用户写的
+    /// `else if` 改写成深层缩进（格式化不得改变代码形状，见 0004「格式化器」）。
+    #[test]
+    fn else_if_becomes_an_if_child_not_a_wrapping_block() {
+        let r = parse("if a { 1 } else if b { 2 } else if c { 3 } else { 4 }\n");
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        let outer = &r.root.children[0];
+        assert_eq!(outer.kind, NodeKind::If);
+        assert_eq!(outer.children.len(), 3, "条件 + then + else-if");
+        assert_eq!(outer.children[0].kind, NodeKind::Name);
+        assert_eq!(outer.children[1].kind, NodeKind::Block);
+        let second = &outer.children[2];
+        assert_eq!(second.kind, NodeKind::If, "第三子必须是 If 节点");
+        assert_eq!(second.children.len(), 3);
+        let third = &second.children[2];
+        assert_eq!(third.kind, NodeKind::If, "四层链的第三层仍是 If");
+        assert_eq!(third.children[2].kind, NodeKind::Block, "最末的 else 才是块");
+    }
+
+    /// 负向：`else if` 后面只有条件、没有分支体时必须报错。
+    ///
+    /// 以前这种节点会被静默接受：求值时 `branches` 为空直接返回 Unit，等于把整条分支
+    /// 吞掉。语法错误一律不许静默跳过（见 0028 与 `reject_syntax_errors`）。
+    #[test]
+    fn else_if_without_body_is_reported() {
+        let r = parse("if a { 1 } else if b\n");
+        assert!(
+            r.diags.iter().any(|d| d.message.contains("else if 缺少分支体")),
+            "{:?}",
+            r.diags
+        );
     }
 
     /// 回归：不完整输入不能让解析器越界 panic。

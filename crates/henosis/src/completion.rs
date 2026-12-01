@@ -160,6 +160,17 @@ const KEYWORD_SNIPPETS: &[KeywordSnippet] = &[
         detail: "if <condition> then <a> else <b>（0004：表达式形态必须带 then）",
         insert: "if ${1:condition} then ${2:a} else ${3:b}",
     },
+    // 块形态的 if：`if c { … } else if c2 { … } else { … }`。
+    //
+    // 与上一条的 then 形态并存：`else if` 是多路分支的惯用写法（parser 把第三子放成
+    // 内层 If 节点），光有 then 形态的话，用户在 `else` 后面补到的是
+    // `else if c then a else b`——合法但不是块形态的那种写法。
+    KeywordSnippet {
+        keyword: "if",
+        label: "if { } else if …",
+        detail: "if <condition> { … } else if <condition> { … } else { … }（多路分支）",
+        insert: "if ${1:condition} {\n\t${2}\n} else if ${3:condition} {\n\t${4}\n} else {\n\t${5}\n}",
+    },
     KeywordSnippet {
         keyword: "for",
         label: "for in",
@@ -2209,6 +2220,12 @@ impl<'a> Ctx<'a> {
         if self.tokens[prev].kind == TokenKind::Newline || !self.can_end_expression(prev) {
             return None;
         }
+        // `else ▮` 是**语句起始**（下面要写分支体），不是上一条语句的结尾。
+        // 必须让位给关键字结构补全，否则 `else if …` / `else { … }` 的位置弹出的却是
+        // 「when condition」「then ...」——一个都用不上。
+        if self.is_word(prev, "else") {
+            return None;
+        }
         // is / is not 之后是 is 判定（null / not null），交给 is_operand_snippets。
         if self.is_word(prev, "is")
             || (self.is_word(prev, "not") && prev > 0 && self.is_word(prev - 1, "is"))
@@ -3806,6 +3823,22 @@ mod tests {
         let item = find(&after(src, "\n    if"), "if then else");
         assert_eq!(item.insert_text, "if ${1:condition} then ${2:a} else ${3:b}");
         assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+    }
+
+    /// `else if`：`else` 之后仍是**语句起始**，语句结构（含 `if`）必须有候选。
+    ///
+    /// 解析层把 `else if` 的 `if` 当语句（第三子是 If 节点），补全侧的判据
+    /// （`at_statement_start` 认 `else` / `then`）本来就不区分这两种写法——
+    /// 这条用例把它钉住，避免以后有人把 `else` 当表达式前缀。
+    #[test]
+    fn ctx_after_else_offers_statement_snippets() {
+        // `} else if▮`：`else` 之后是语句起始，两条 if 结构都要在。
+        let items = after("fn f() {\n    if a { 1 } else if\n}\n", "} else if");
+        assert!(has(&items, "if then else"), "{:?}", labels(&items));
+        assert!(has(&items, "if { } else if …"), "{:?}", labels(&items));
+        // 语句后缀（when / then）不许在这个位置抢单。
+        assert!(!has(&items, "when condition"), "{:?}", labels(&items));
+        assert!(!has(&items, "then ..."), "{:?}", labels(&items));
     }
 
     /// for <x> in <iter> { … }。

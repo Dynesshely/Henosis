@@ -1342,6 +1342,22 @@ mod spacing_tests {
         assert_eq!(normalize_spacing("print(a,b)\n"), "print(a, b)\n");
     }
 
+    /// `else if` 必须原样保留成 `} else if … {`，**不能**改写成 `} else {\n if …`。
+    ///
+    /// 这正是「AST 里保留 If 节点、不展开成嵌套块」的理由：格式化不得改变代码形状。
+    /// （展开方案下这里会得到嵌套形态，用户写一次、格式化一次就变形。）
+    #[test]
+    fn else_if_keeps_its_shape() {
+        let src = "fn f(a: Integer) -> Integer {\nif a == 1 {\n1\n} else if a == 2 {\n2\n} else {\n3\n}\n}\n";
+        let once = format_source(&normalize_spacing(&reindent(src)));
+        assert_eq!(
+            once,
+            "fn f(a: Integer) -> Integer {\n    if a == 1 {\n        1\n    } else if a == 2 {\n        2\n    } else {\n        3\n    }\n}\n"
+        );
+        let twice = format_source(&normalize_spacing(&reindent(&once)));
+        assert_eq!(twice, once, "else if 的格式化必须幂等");
+    }
+
     #[test]
     fn keeps_calls_and_members_tight() {
         assert_eq!(normalize_spacing("print ( x )\n"), "print(x)\n");
