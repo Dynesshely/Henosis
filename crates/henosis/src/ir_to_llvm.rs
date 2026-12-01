@@ -2106,6 +2106,32 @@ impl<'a> Generator<'a> {
             } => {
                 let (pointer, ty) = self.emit_place_address(target)?;
                 let (code, value_ty) = self.emit_value(value)?;
+                // 值槽列表的元素：目标地址的类型是 `%hi_val`（容器槽），而语言层的
+                // 右值是按元素 V 的载荷。直接 `store` 类型不符，必须**先按 V 落位、
+                // 再装箱**——标签规则与 `box_value` / `hi_vlist_of_ilist_slots` 同一条
+                // （Integer 落 HI_VAL_INT、载荷在字段 i）。
+                //
+                // 反方向（读）在 `emit_place_read` / `vlist_unbox` 里，判据同为
+                // 「元素 V」：一边装箱、一边解箱，中间不经过声明 V 以外的任何猜测。
+                if ty == "%hi_val" {
+                    let element = self.vlist_element_llvm_of_place(target)?;
+                    // 先按容器 V 落位（与 C 侧 `coerce_to_ctype(ctype, …)` 同一步）。
+                    let written = self.coerce_value(Some(value), code, &value_ty, &element)?;
+                    // **标签按写入值自身的真实形态打，不按容器 V。**
+                    //
+                    // 与 C 侧 `ir_to_c::assign_value` 的主下标分支同一判据
+                    // （`let written = self.value_ctype(value)` 之后 `box_value(&written, …)`）。
+                    // 照容器 V 一律包成 Float 会把整数 10 印成 10.0；而不先落位直接
+                    // 按写入值装箱，又会让 `xs[0] = 1.5`（V 是 Integer 的容器）绕开截断。
+                    let payload = if element == value_ty {
+                        written
+                    } else {
+                        self.promote(written, &element, &value_ty)?
+                    };
+                    let boxed = self.box_value(payload, &value_ty)?;
+                    self.line(format!("store %hi_val {boxed}, %hi_val* {pointer}"));
+                    return Ok(());
+                }
                 let code = self.coerce_value(Some(value), code, &value_ty, &ty)?;
                 self.line(format!("store {ty} {code}, {ty}* {pointer}"));
                 Ok(())
