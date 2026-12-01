@@ -2661,6 +2661,53 @@ fn construct_positional_args_keep_declaration_order() {
     }
 }
 
+/// 语言层 `T?` 的**赋值与返回**（四段补齐的第 2 段）。
+///
+/// `let a: Integer? = 5` 的表示落对之后，这两条本该自动通——赋值与 `return` 都走
+/// `coerce_value`（LLVM 侧的 `ir_to_c::coerce_to_ctype`）。这里钉住它们**真的**通了，
+/// 并且 `b = null` 写进去的是缺失聚合（`b ?? 9` 必须是 9，不是载荷 0）。
+const NULLABLE_ASSIGNMENT_AND_RETURN: &str = r#"var b: Integer? = 1
+print(b ?? 9)
+b = null
+print(b ?? 9)
+b = 4
+print(b ?? 9)
+
+var d: Integer? = null
+d = 6
+print(d ?? 9)
+
+var c: Text? = "t"
+print(c ?? "none")
+c = null
+print(c ?? "none")
+
+fn five() -> Integer? => 5
+fn none() -> Integer? => null
+fn sign(n: Integer) -> Text? {
+    if n > 0 then "pos" else null
+}
+fn echo(x: Integer?) -> Integer? => x
+print(five() ?? 0)
+print(none() ?? 0)
+print(sign(1) ?? "none")
+print(sign(-1) ?? "none")
+print(echo(null) ?? 9)
+print(echo(5) ?? 9)
+"#;
+
+#[test]
+fn nullable_assignment_and_return_run_three_way() {
+    let expected = henosis::eval::run(NULLABLE_ASSIGNMENT_AND_RETURN).expect("解释器执行失败");
+    // 「先有值再 null」「先 null 再有值」两个方向都在：只测一个方向会漏掉
+    // 「聚合槽被部分覆盖」（例如只写了载荷、标志位还是上一轮的值）这类问题。
+    assert_eq!(
+        expected, "1\n9\n4\n6\nt\nnone\n5\n0\npos\nnone\n9\n5\n",
+        "可空赋值的语义基准变了：{expected:?}"
+    );
+    run_three_way("nullable-assign-return", NULLABLE_ASSIGNMENT_AND_RETURN);
+}
+
 /// 可选载荷的打印：**两侧都不许退回载荷打印**（缺失印零值就是这里的静默错值）。
 ///
 /// C 侧已经给 `Number?` 补上 `hi_opt_float` 打印器（缺失印 `null`，与解释器一致，
