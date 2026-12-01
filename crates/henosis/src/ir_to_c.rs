@@ -5849,9 +5849,11 @@ impl Generator {
     ///
     /// 现在的形状（三段：方法 → 接收者 → 该位置的归因）：
     ///
-    ///     ir_to_c 无法确定 Map 的值类型（.get 需要 Map<Text, V> 的 V）：
-    ///     接收者 m（槽 41），该槽的 C 类型已确定是 hi_map，但没有登记值类型 V：
-    ///     请给它的声明或所在函数的形参写上 Map<Text, V> 标注。
+    /// ```text
+    /// ir_to_c 无法确定 Map 的值类型（.get 需要 Map<Text, V> 的 V）：
+    /// 接收者 m（槽 41），该槽的 C 类型已确定是 hi_map，但没有登记值类型 V：
+    /// 请给它的声明或所在函数的形参写上 Map<Text, V> 标注。
+    /// ```
     fn require_map_value(&self, receiver: &Value, method: &str) -> Result<String, String> {
         self.map_value_of(receiver).ok_or_else(|| {
             format!(
