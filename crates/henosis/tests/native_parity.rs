@@ -2890,6 +2890,66 @@ print(b1 == null)
 print(null)
 "#;
 
+/// 分支汇合处的可空落位：`if` / `switch` 的分支值必须落进**声明类型**。
+///
+/// 缺陷形态（task-126）：`let x: Integer? = if false then 1 else null` 的结果临时量
+/// 被推成 `hi_int`，`else null` 当场落成 `0`；随后 `coerce_to_ctype` 又把这个
+/// 标量包成 `{ 1, 0 }`——**`has` 恒为 1**。于是 `print(x)` 印 `0`（解释器 `null`）、
+/// `x ?? 7` 印 `0`（解释器 `7`）：退出码 0、有产物，答案却错。
+///
+/// 这里同时钉三件事：
+/// - **两条分支都要测**（`if false` 走 else、`if true` 走 then）——只测一边等于没测；
+/// - **普通 `if`（两边都是 `Integer`）不许被拖进新路径**，结果必须与解释器一致；
+/// - **分支里有副作用时只求值一次**（汇合处的重新求值不能变成「整条 if 重跑」）。
+const IF_BRANCH_JOIN_NULLABLE: &str = r#"type Action = Attack | Defend
+
+fn side() -> Integer {
+    print("求值了")
+    return 1
+}
+fn go(a: Action) -> Integer {
+    let x: Integer? = if false then 1 else null
+    print(x)
+    print(x ?? 7)
+    let y: Integer? = if true then 1 else null
+    print(y)
+    print(y ?? 7)
+    let plain: Integer = if true then 10 else 20
+    print(plain)
+    let plain2: Integer = if false then 10 else 20
+    print(plain2)
+    let side_effect: Integer? = if false then side() else null
+    print(side_effect ?? 7)
+    let side_hit: Integer? = if true then side() else null
+    print(side_hit ?? 7)
+    let tag: Integer? = switch a {
+        Attack => 1
+        Defend => null
+    }
+    print(tag)
+    print(tag ?? 7)
+    return 0
+}
+go(Attack)
+go(Defend)
+"#;
+
+#[test]
+fn if_branch_join_lands_in_the_declared_nullable_type() {
+    let expected = henosis::eval::run(IF_BRANCH_JOIN_NULLABLE).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        // go(Attack)：`if false` 走 null 支 → `null` / `7`；`if true` 走 1 → `1` / `1`；
+        // 普通 if → `10` / `20`；`side_effect ?? 7` **不调用** side → `7`；
+        // `side_hit` 调用一次 → `求值了` / `1`；`switch` 命中 Attack → `1` / `1`。
+        // go(Defend)：`switch` 命中 Defend（null 支）→ `null` / `7`。
+        "null\n7\n1\n1\n10\n20\n7\n求值了\n1\n1\n1\nnull\n7\n\
+         1\n1\n10\n20\n7\n求值了\n1\nnull\n7\n",
+        "分支汇合的可空基准变了：{expected:?}"
+    );
+    run_three_way("if-branch-join-nullable", IF_BRANCH_JOIN_NULLABLE);
+}
+
 #[test]
 fn nullable_print_and_interpolation_run_three_way() {
     let expected = henosis::eval::run(NULLABLE_PRINT_AND_INTERPOLATION).expect("解释器执行失败");

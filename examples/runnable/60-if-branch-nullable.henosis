@@ -1,0 +1,36 @@
+type Action = Attack | Defend
+
+fn side() -> Integer {
+    print("求值了")
+    return 1
+}
+
+fn run(a: Action) -> None {
+    let absent: Integer? = if false then 1 else null
+    print(absent)
+    print(absent ?? 7)
+
+    let present: Integer? = if true then 1 else null
+    print(present)
+    print(present ?? 7)
+
+    let plain: Integer = if true then 10 else 20
+    print(plain)
+    let plain-off: Integer = if false then 10 else 20
+    print(plain-off)
+
+    let untouched: Integer? = if false then side() else null
+    print(untouched ?? 7)
+    let touched: Integer? = if true then side() else null
+    print(touched ?? 7)
+
+    let nullable-arm: Integer? = switch a {
+        Attack => 1
+        Defend => null
+    }
+    print(nullable-arm)
+    print(nullable-arm ?? 7)
+}
+
+run(Attack)
+run(Defend)
