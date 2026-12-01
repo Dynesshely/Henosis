@@ -1,0 +1,47 @@
+// intent: List<Integer> 当 List<Number> 用（数值加宽在列表上），元素值不丢
+// shows: 形参收拓宽后的列表，length / 下标读 / 下标写 / 打印 / 插值 五条路都走通
+//
+// 守的是什么：check.rs 的 is_sub_vty 明确承诺 List<Integer> 可以当 List<Number> 用，
+// 解释器也真的能跑，但 C 侧的整数列表是 hi_ilist（元素裸 hi_int）、数值列表是
+// hi_vlist（元素带标签 hi_val）。调用点不逐元素包装，clang 就报
+// passing 'hi_ilist' to parameter of incompatible type 'hi_vlist'。
+//
+// 更要紧的是元素值不能丢：只让 g(ints) 印出长度是不够的——那样在「转换做了一半」
+// 时也能过（元素全读到 0，长度照样是 2）。所以这里每条都真的把元素读出来。
+//
+// 为什么整数元素不同时用 sum2 验：Number 的**返回位置**在 C 侧会把整数值印成浮点
+// （fn h() -> Number => 2 印 2.0），那是 Number 的表示差异、与列表无关；带上它会让
+// 本用例记的就不是「列表加宽」而是一个既有缺口。元素值由下标读 / 打印 / 插值三条路
+// 证，它们同时能反映整数与浮点两种形态。
+
+fn g(xs: List<Number>) -> Integer => xs.length
+fn sum2(xs: List<Number>) -> Number => xs[0] + xs[1]
+fn show(xs: List<Number>) { print(xs) }
+fn first_text(xs: List<Number>) -> Text => "第一个是 {xs[0]}"
+
+let ints: List<Integer> = [1, 2]
+
+// 传参：形参是 List<Number>，实参是 List<Integer>。
+print(g(ints))
+print(g([1, 2]))
+
+// 元素值不丢：读到的必须是 1 / 2，不是 0。按标签印，整数不会被改成浮点。
+show(ints)
+print(first_text(ints))
+print(ints[1])
+
+// 已经是浮点的列表：同一条转换路径上的另一侧，下标读要按浮点读。
+print(sum2([1.5, 2.5]))
+show([1.5, 2.5])
+
+// 下标写：写进去的元素要装箱，读回来还是它原本的形态。
+var xs: List<Number> = [1, 2]
+xs[0] = 10
+xs[1] = 20
+print(xs[0] + xs[1])
+show(xs)
+print(first_text(xs))
+
+// 布尔列表与数值列表是两条独立的表示，各自照旧。
+fn firstb(bs: List<Boolean>) -> Boolean => bs[0]
+print(firstb([true, false]))
