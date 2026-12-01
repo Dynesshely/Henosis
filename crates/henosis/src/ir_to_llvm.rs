@@ -1042,6 +1042,13 @@ impl<'a> Generator<'a> {
     /// 因此这里不做任何推断：只看 `Ty::Result(Named(记录), Named("JsonError"))`，
     /// 且`记录`在布局表里不是类 / 接口。判据与 C 侧
     /// `ir_to_c::typed_json_parse_target` 的上半段逐条一致。
+    ///
+    /// **来源是「声明的类型」，不是「声明的语法形态」。** 这张表以前只扫
+    /// `GlobalVar.ty` 与 `Stmt::Decl.ty` 两处，于是
+    /// `fn load(r: Result<Order, JsonError>) => switch r { Ok(o) => o.id }`
+    /// 的 `r` 查不到记录名，载荷按普通 `i64` 绑定。声明的 `Ty` 同样挂在
+    /// 三种形参上——那是**同一条事实的另一种写法**，不是更强的来源，
+    /// 所以填法（`record_ok_name`）与全局完全同一份。
     fn prepare_record_results(&mut self) {
         let mir = self.mir;
         let mut global_tys: std::collections::HashMap<u32, Ty> = std::collections::HashMap::new();
@@ -1052,6 +1059,17 @@ impl<'a> Generator<'a> {
         for (slot, ty) in &global_tys {
             if let Some(record) = record_ok_name(ty, mir) {
                 table.insert(*slot, record);
+            }
+        }
+        // 形参（函数 / 方法 / 闭包）：声明类型同样带着 `Result<记录, JsonError>`。
+        // 走 `Mir::each_declared_slot` 而不是自己再写三个 `for`——本地声明那一头
+        // 仍由下面的 `scan_block_for_record_results` 负责（它在 `slot_types` 之外）。
+        for (slot, ty, source) in mir.each_declared_slot() {
+            if !source.is_param() {
+                continue;
+            }
+            if let Some(record) = record_ok_name(ty, mir) {
+                table.insert(slot.0, record);
             }
         }
         let mut bodies: Vec<&Block> = Vec::new();
