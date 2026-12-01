@@ -34,6 +34,16 @@ print(ints[1])
 print(sum2([1.5, 2.5]))
 show([1.5, 2.5])
 
+// 混合列表（**必须带标注**：无标注字面量里 Number 与 Integer 混用是类型错误，
+// 解释器会报「列表元素类型不一致」，那是正确的）。
+// 元素各自的标签必须守住（1.5 是 FLOAT、2 是 INT），打印不能被提升成 2.0。
+// 判据是「按首元素类别」，不是「全部都是浮点字面量」——后者会把整个列表降成 hi_ilist，
+// 1.5 被截断成 1，而三个后端里只有一个看得出来。
+let mixed: List<Number> = [1.5, 2]
+print(mixed)
+print(mixed[1])
+print(first_text(mixed))
+
 // 下标写：写进去的元素要装箱，读回来还是它原本的形态。
 var xs: List<Number> = [1, 2]
 xs[0] = 10
