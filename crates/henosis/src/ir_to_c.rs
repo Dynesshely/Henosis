@@ -888,16 +888,25 @@ impl Generator {
                 } else {
                     method.field_refs.clone()
                 };
+                // 形参 / 返回类型与用户函数**同一份判据**（`param_ctype`，见下面
+                // 908 行的说明）：`ctype` 拿不到布局表，也不认「`List<T>` 的容器由
+                // 元素类型决定」。用 `ctype` 的后果是方法形参 `List<Number>` 声明成
+                // `hi_ilist`，而调用点实参是 `hi_vlist`——C 侧直接
+                // `passing 'hi_vlist' to parameter of incompatible type 'hi_ilist'`。
+                // 必须先算好再 push：`param_ctype` 借 `&self`，不能与 `self.class_methods`
+                // 的可变借用同时存在。
+                let param_ctypes: Vec<(String, String)> = method
+                    .params
+                    .iter()
+                    .map(|(_, name, ty)| (name.clone(), self.param_ctype(ty.clone())))
+                    .collect();
+                let ret_ctype = self.param_ctype(method.ret.clone());
                 self.class_methods.push(crate::ir_to_c::ClassMethod {
                     owner: layout.name.clone(),
                     is_class: layout.is_class,
                     name: method.name.clone(),
-                    params: method
-                        .params
-                        .iter()
-                        .map(|(_, name, ty)| (name.clone(), Self::ctype(ty.clone())))
-                        .collect(),
-                    ret: Self::ctype(method.ret.clone()),
+                    params: param_ctypes,
+                    ret: ret_ctype,
                     field_refs,
                     param_slots: method.params.clone(),
                     body: method.body.clone(),
@@ -7976,6 +7985,61 @@ impl Generator {
         }
     }
 
+    /// 空容器在目标表示下的全零聚合字面量（`[]` 该长成什么样）。
+    ///
+    /// 字段顺序与运行时结构逐字段一致（见 `cbackend_runtime.c` 的
+    /// `hi_ilist` / `hi_slist` / `hi_vlist` / `hi_rlist` / `hi_entries`）。
+    /// `None` = 目标不是列表容器。
+    fn empty_container_literal(target: &str) -> Option<&'static str> {
+        match target {
+            "hi_ilist" => Some("(hi_ilist){ 0, 0 }"),
+            "hi_slist" => Some("(hi_slist){ 0, 0 }"),
+            "hi_vlist" => Some("(hi_vlist){ 0, 0 }"),
+            "hi_rlist" => Some("(hi_rlist){ 0, 0 }"),
+            "hi_entries" => Some("(hi_entries){ 0, 0, 0 }"),
+            _ => None,
+        }
+    }
+
+    /// `List<T>` 的 C 表示形态（`hi_ilist` / `hi_slist` / `hi_vlist` / `hi_rlist`）。
+    ///
+    /// **这是签名侧的唯一判据**，与字面量侧的 `list_kind` / `list_ctype` 是
+    /// 「同一张判据的两半」：
+    ///
+    /// - 重叠的部分必须给出同一个答案——两边的**元素类别 → 容器**映射都落在
+    ///   `map_value_kind`（本文件 123 行的唯一判决点）上，这里只做
+    ///   「类别 → 容器名」的接续，不另认一遍类型名；
+    /// - **不能合并成一个函数**：`list_kind` 手里是 `ListInit`，它能看见
+    ///   `Ints` 那一支真正的来源（空列表 / 定长 / 空槽 / 分段），以及 `Values`
+    ///   要的元素 C 类型（`hi_val` 打包用）；这些信息 `Ty` 里根本不存在。
+    ///   反过来，签名侧手上没有字面量。所以是「共用判决层、两个入口」。
+    ///
+    /// `None` = `Ty` 说不清（`List<?>` / 未知元素类型）；调用方沿用 `ctype`
+    /// 的既有兜底（`hi_ilist`），不在这里猜。
+    ///
+    /// `List<MapEntry<K, V>>` 暂未纳入：`Ty` 里它只剩 `Named("MapEntry")`，
+    /// K / V 已丢失（见 `lower::ty_of_annotation`），要单独查清再定，别在这里猜。
+    fn list_ctype_of_ty(&self, inner: &crate::ir::Ty) -> Option<&'static str> {
+        Some(match map_value_kind(inner)? {
+            // Number / Boolean 只能进带标签的值槽列表（`hi_val` 池）。
+            MapValueKind::Num | MapValueKind::Bool => "hi_vlist",
+            MapValueKind::Text => "hi_slist",
+            // 只有**布局表里有**的记录 / 类才是 `hi_rlist`（元素是堆上副本的指针）。
+            // union 别名（`List<Action>`）同样是「具名类型的列表」，但它在 C 里是
+            // `hi_int` 的列表——按 `Ty::Named` 一概而论会静默改变语义。
+            MapValueKind::Record => {
+                if self.record_name_of_ty(inner).is_some() {
+                    "hi_rlist"
+                } else {
+                    "hi_ilist"
+                }
+            }
+            // `List<Json>` 的既有产物仍是整数列表（`list_kind` 不认 Json，落到
+            // 整数那一支）；保持同形，改它属于另一件事。
+            MapValueKind::Int | MapValueKind::Json => "hi_ilist",
+        })
+    }
+
     /// 形参 / 返回值用的 C 类型：在 `ctype` 之上补「记录名与类名」两种具名类型。
     ///
     /// `ctype` 拿不到布局表，所以具名类型一律落成 `hi_int`（union 别名的正确形态）。
@@ -7994,15 +8058,17 @@ impl Generator {
             }
             return self.param_ctype(*inner);
         }
-        // `List<记录>` / `List<类>` 在 C 侧是 **`hi_rlist`**（元素是堆上记录副本的
-        // 指针，见运行时），不是 `hi_ilist`。
+        // `List<T>` 的 C 表示由**元素类型**决定（`hi_ilist` / `hi_slist` /
+        // `hi_vlist` / `hi_rlist` / `hi_entries`），判据只有一份：`list_ctype_of_ty`。
         //
-        // 判据必须落到**布局表**上：`List<Action>`（union 别名）同样是「具名类型的
-        // 列表」，但它在 C 里是 `hi_int` 的列表。按 `Ty::Named` 一概而论会把 union
-        // 列表错发成 `hi_rlist`，静默改变语义。
+        // 以前这里只认 `List<记录>`（`hi_rlist`），其余经 `ctype` 一律落 `hi_ilist`：
+        // `fn show(xs: List<Number>)` 声明成 `hi_ilist`，而调用点的 `[1.5, 2.5]`
+        // 发的是 `hi_vlist`——C 侧 `passing 'hi_vlist' to parameter of incompatible
+        // type 'hi_ilist'`。`List<Boolean>` 同形（`List<MapEntry<K, V>>` 另议，见
+        // `list_ctype_of_ty` 的说明）。
         if let crate::ir::Ty::List(inner) = &ty {
-            if self.record_name_of_ty(inner).is_some() {
-                return "hi_rlist".to_string();
+            if let Some(ctype) = self.list_ctype_of_ty(inner) {
+                return ctype.to_string();
             }
         }
         if let crate::ir::Ty::Named(name) = &ty {
@@ -8092,6 +8158,27 @@ impl Generator {
                      可空值不能当非空用（见 docs/decisions/0024-type-system.md）：\
                      用 `??` 给缺省值，或先判空再取用"
                 ));
+            }
+            // 空列表字面量 `[]`：目标容器由**元素类型**决定（`hi_vlist` /
+            // `hi_slist` / `hi_rlist` / `hi_entries`），而 `emit_list` 对空列表
+            // 只能发「整数列表」那一支——字面量里没有元素可判类别，`list_kind`
+            // 的 `Ints` 兜底正是为它留的。
+            //
+            // 这里按**目标容器**重发一句全零聚合。判据是「值为空」这一条硬信息，
+            // 不是猜：len = 0 的容器只有 len 字段有意义（`hi_entries` 多一个键数组，
+            // 同样零值），五种表示在这个前提下等价。
+            if source_ctype.as_deref() != Some(target) {
+                if let Some(empty) = Self::empty_container_literal(target) {
+                    if let Some(Value::List {
+                        items: crate::ir::ListInit::Items(items),
+                        ..
+                    }) = value
+                    {
+                        if items.is_empty() {
+                            return Ok(empty.to_string());
+                        }
+                    }
+                }
             }
             return Ok(code);
         };
