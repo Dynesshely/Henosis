@@ -1293,6 +1293,8 @@ impl Generator {
             self.slot_types.insert(slot.0, Self::ctype(ty.clone()));
             // Map 形参（函数那条的同形）：方法形参同样不在 `Stmt::Decl` 里。
             self.note_map_value_of_ty(*slot, ty);
+            // Result<记录, JsonError> 形参：记录名同样只在声明类型上。
+            self.note_record_result_of_ty(*slot, ty);
         }
         self.current_return = Some(method.ret.clone());
         // 方法体多一层缩进（旧路径既有行为）。
@@ -1605,6 +1607,8 @@ impl Generator {
             // `fn pick(m: Map<Text, Integer>) => m.get(key: "zzz")` 就在
             // `require_map_value` 处报「请给变量写上标注」——而用户写在了形参上。
             self.note_map_value_of_ty(*slot, ty);
+            // Result<记录, JsonError> 形参（与上一条同形，见 `note_record_result_of_ty`）。
+            self.note_record_result_of_ty(*slot, ty);
         }
         // 局部槽的「已声明」状态按函数重置。
         self.declared.clear();
@@ -4215,6 +4219,27 @@ impl Generator {
         self.names.insert(slot.0, name.to_string());
         self.slot_record_result.insert(slot.0, record.to_string());
         self.declared.insert(slot.0);
+    }
+
+    /// 从**声明的类型**登记「Ok 载荷是记录」的结果槽（形参）。
+    ///
+    /// 与 `note_map_value_of_ty` 同一件事、同一条理由：这张表（`slot_record_result`）
+    /// 以前只由 `Stmt::Decl` 的 `record_result_target` 填，而
+    /// `fn pick(r: Result<Order, JsonError>) => switch r { Ok(o) => o.id }`
+    /// 的形参不是任何 `Decl`——载荷于是按普通 `.value`（`hi_int`）绑定，
+    /// 生成 `hi_int o = ...`，随后 `o.id` 在 C 侧报
+    /// `member reference base type 'hi_int' is not a structure or union`。
+    ///
+    /// 判据与声明路径**同一份**（`record_result_target`）：声明类型是
+    /// 同一条事实的另一种写法，不是更强的来源。**已有登记不覆盖**——
+    /// `Decl` 那一头可能已经写了更具体的记录名。
+    fn note_record_result_of_ty(&mut self, slot: crate::ir::SymbolId, ty: &crate::ir::Ty) {
+        if self.slot_record_result.contains_key(&slot.0) {
+            return;
+        }
+        if let Some(record) = self.record_result_target(ty) {
+            self.slot_record_result.insert(slot.0, record);
+        }
     }
 
     /// 生成侧的一个新临时量名（`hi_tN`），与下降阶段共用同一个编号空间。
