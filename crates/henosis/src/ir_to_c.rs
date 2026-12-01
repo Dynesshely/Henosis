@@ -2157,9 +2157,11 @@ impl Generator {
                 // 有产物，**静默错值**。`coerce_to_ctype` 的注释早就说了「声明 / 赋值 /
                 // return / 实参 / 字段初值都走它」，下标赋值是那时漏掉的一环。
                 //
-                // 两个判据在 shadow 之前取：`base` 下面会被换成 C 代码串。
+                // 三个判据都在 shadow 之前取：`base` 下面会被换成 C 代码串。
                 let element_ty = self.index_element_ctype(base);
                 let nullable_element = self.list_declares_nullable_element(base);
+                let container = self.place_ctype(base);
+                let vlist_element = self.vlist_element_ctype_of(base);
                 let base = self.emit_place(base)?;
                 let index_code = self.emit_value(index)?;
                 let value_code = self.emit_value(value)?;
@@ -2168,6 +2170,21 @@ impl Generator {
                         self.coerce_index_element(ty, nullable_element, Some(value), value_code)?
                     }
                     None => value_code,
+                };
+                // 值槽列表：元素是 `hi_val`，载荷要先装箱（标签与 `box_value` /
+                // `hi_vlist_of_ilist` 同一套规则）。直接写 `xs.items[i] = 10.0` 是
+                // `assigning to 'hi_val' from incompatible type 'double'`。
+                // V 拿不到时报错，不兜一个标签——兜错只错值不报错。
+                let value_code = if container.as_deref() == Some("hi_vlist") {
+                    let element = vlist_element.ok_or_else(|| {
+                        "ir_to_c 无法确定这个值槽列表（hi_vlist）的元素类型：\
+                         `List<Number>` / `List<Boolean>` 的 V 只登记在声明处，\
+                         请给该容器写上元素类型标注"
+                            .to_string()
+                    })?;
+                    self.box_value(&element, &value_code)?
+                } else {
+                    value_code
                 };
                 self.temp_seq += 1;
                 let temp = format!("hi_t{}", self.temp_seq);
@@ -2891,6 +2908,10 @@ impl Generator {
         match target {
             // 下标：基座与下标表达式各求值一次，进临时量后再写。
             Place::Index(base, index) => {
+                // 值槽列表的元素 V：与下标读同一个判据（`vlist_element_ctype_of`），
+                // **要在 `emit_place` 把 base 换成代码串之前**算。
+                let vlist_element = self.vlist_element_ctype_of(base);
+                let container = self.place_ctype(base);
                 let base = self.emit_place(base)?;
                 let index_code = self.emit_value(index)?;
                 let value_code = self.emit_value(value)?;
@@ -2898,8 +2919,23 @@ impl Generator {
                 parts.extend(self.lines.drain(start..));
                 let index = self.fresh_temp();
                 parts.push(format!("hi_int {index} = {index_code};"));
-                parts.push(format!("{ctype} {out} = {value_code};"));
-                parts.push(format!("{base}.items[{index}] = {out};"));
+                // 值槽列表：元素是 `hi_val`，写进去要先装箱（与 `box_value` / 转换
+                // 函数同一套标签规则）。直接写 `xs.items[i] = 10.0` 是
+                // `assigning to 'hi_val' from incompatible type 'double'`。
+                if container.as_deref() == Some("hi_vlist") {
+                    let element = vlist_element.ok_or_else(|| {
+                        "ir_to_c 无法确定这个值槽列表（hi_vlist）的元素类型：\
+                         `List<Number>` / `List<Boolean>` 的 V 只登记在声明处，\
+                         请给该容器写上元素类型标注"
+                            .to_string()
+                    })?;
+                    let boxed = self.box_value(&element, &format!("({ctype})({value_code})"))?;
+                    parts.push(format!("{ctype} {out} = {value_code};"));
+                    parts.push(format!("{base}.items[{index}] = {boxed};"));
+                } else {
+                    parts.push(format!("{ctype} {out} = {value_code};"));
+                    parts.push(format!("{base}.items[{index}] = {out};"));
+                }
             }
             // 槽 / 字段 / 解引用：位置本身就是左值，直接写。
             Place::Slot(_) | Place::Field(..) | Place::Deref(_) => {
@@ -3533,7 +3569,7 @@ impl Generator {
                 ListKind::Ints => Ok(format!("hi_print_ilist({arg_code}); hi_nl();")),
                 ListKind::Texts => Ok(format!("hi_print_slist({arg_code}); hi_nl();")),
                 ListKind::Values(value_ty) => {
-                    let printer = self.val_printer(&value_ty)?;
+                    let printer = self.vlist_val_printer(&value_ty)?;
                     let holder = self.fresh_temp();
                     Ok(format!(
                         "({{ hi_vlist {holder} = {arg_code}; hi_print_vlist_fields({holder}.len, {holder}.items, {printer}); 0; }}); hi_nl();"
@@ -3573,7 +3609,8 @@ impl Generator {
                 let value_ty = self.vlist_value_ctype(&arg.value).ok_or_else(|| {
                     "ir_to_c 无法判断这个值槽列表的元素类型 V".to_string()
                 })?;
-                let printer = self.val_printer(&value_ty)?;
+                // 列表的打印器要宽容 Integer 标签的 Number（见 `vlist_val_printer`）。
+                let printer = self.vlist_val_printer(&value_ty)?;
                 let holder = self.fresh_temp();
                 return Ok(format!(
                     "({{ hi_vlist {holder} = {arg_code}; hi_print_vlist_fields({holder}.len, {holder}.items, {printer}); 0; }}); hi_nl();"
@@ -4843,7 +4880,13 @@ impl Generator {
                 recv: Some(receiver),
                 ..
             } if crate::overload::same_fn_name(method, "values") => self.map_value_of(receiver),
-            Value::Load(Place::Slot(slot)) => self.vlist_values.get(&slot.0).cloned(),
+            // 读槽：与下标读同一个入口（`vlist_element_ctype_of`）。
+            //
+            // 以前这里只查 `vlist_values`（发射期登记的表，只有「字面量的 V」与
+            // 「`Map.values()` 的 V」进得去），于是 `fn show(xs: List<Number>)
+            // { print(xs) }` 报「无法判断这个值槽列表的元素类型 V」——形参没有值可看，
+            // 但它的 V 明明白白写在注解上（MIR 的 `Ty::List`）。
+            Value::Load(Place::Slot(slot)) => self.vlist_element_ctype_of(&Place::Slot(*slot)),
             _ => None,
         }
     }
@@ -5432,6 +5475,34 @@ impl Generator {
                 ))
             }
         }
+    }
+
+    /// `hi_vlist` 的元素打印器：与 `val_printer` 只差 Number 一种。
+    ///
+    /// 列表会经过「`List<Integer>` 拓宽成 `List<Number>`」这条转换：元素带着
+    /// Integer 标签进了一个 V 是 Number 的容器。按 `v->f` 打印就得到 `[0.0, 0.0]`
+    /// （实测，本次缺陷暴露出来的第四处同形问题）。所以列表的 Number 打印器必须
+    /// 宽容两种标签（`hi_val_number_of`）。
+    ///
+    /// Map **不能**跟着改：那边的标签与静态 V 恒一致（写的时候按 V 打的标签），
+    /// 改了会漂既有产物（`ir_path_parity` 逐字节比对），而且没有对应的缺陷。
+    fn vlist_val_printer(&mut self, ctype: &str) -> Result<String, String> {
+        if ctype != "hi_float" {
+            return self.val_printer(ctype);
+        }
+        // 同一个编号空间，但键与 Map 的 Number 打印器分开（见上：两者不能合并）。
+        let key = "hi_float#vlist";
+        if let Some(name) = self.val_printers.get(key) {
+            return Ok(name.clone());
+        }
+        let name = format!("hi_valprint_{}", self.val_printers.len());
+        self.val_printer_prototypes
+            .push(format!("static void {name}(const hi_val *v);"));
+        self.val_printer_defs.push(format!(
+            "static void {name}(const hi_val *v) {{\n    hi_print_float(hi_val_number_of(v));\n}}\n"
+        ));
+        self.val_printers.insert(key.to_string(), name.clone());
+        Ok(name)
     }
 
     /// V 的值打印器：`static void hi_valprint_N(const hi_val *v)`，给 hi_print_map_fields 当回调。
