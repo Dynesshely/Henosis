@@ -2153,8 +2153,14 @@ impl<'a> Generator<'a> {
                 self.check_captured_write(*slot)?;
                 let name = self.slot_name(*slot);
                 let ty = self.slot_ir_type(*slot)?;
-                let (code, value_ty) = self.emit_value(value)?;
-                let code = self.coerce_value(Some(value), code, &value_ty, &ty)?;
+                // 目标在**求值前**交下去：`x = if c then 1 else null` 且槽是
+                // `Integer?` 时，两支必须在 `%hi_opt_int` 上汇合。先求值会让
+                // `else null` 落在 `i64` 上、报 `null -> i64`
+                // （与 LLVM 的 `emit_value` 会追加 SSA 行同一条理由）。
+                //
+                // `code` 已经落在 `ty` 上，**不要再 coerce**（会二次提升）；
+                // 返回的 `value_ty` 是值自身类型，供下面的 `note_value_kind` 用。
+                let (code, value_ty) = self.emit_value_into(value, &ty)?;
                 // 赋值换了 Boolean / Integer 哪一边时，值语义跟着换（槽宽不变）。
                 self.note_value_kind(*slot, &value_ty);
                 self.note_container_value(*slot, value);
@@ -2384,8 +2390,9 @@ impl<'a> Generator<'a> {
                         // 是 `Integer?` 时，两支必须在 `%hi_opt_int` 上汇合，
                         // 否则 `else null` 会在 `i64` 上落位、报 `null -> i64`。
                         // 与 `emit_decl` 的可空分支同一条判据（见 `emit_value_into`）。
-                        let (code, ty) = self.emit_value_into(value, &target)?;
-                        let code = self.coerce_value(Some(value), code, &ty, &target)?;
+                        // `code` 已经落在 `target` 上，**不要再 coerce**（会二次提升）。
+                        // 返回的 `ty` 是值自身的类型，只用于语义判断。
+                        let (code, _ty) = self.emit_value_into(value, &target)?;
                         if target == "void" {
                             self.line("ret void".to_string());
                         } else {
@@ -7373,14 +7380,14 @@ impl<'a> Generator<'a> {
             self.line(format!(
                 "{pointer} = getelementptr {llvm_ty}, {llvm_ty}* {slot}, i32 0, i32 {index}"
             ));
-            let (code, ty) = self.emit_value(&argument.value)?;
-            // 可空字段的初值同样要落成聚合（`P(x: null)` → `{ 0, 0 }`）：
-            // 与声明 / 赋值 / 返回 / 实参走**同一个** `coerce_value`。
+            // 目标同样在**求值前**交下去（`R(v: if c then 1 else null)`）：先求值会让
+            // `else null` 落在 `i64` 上、报 `null -> i64`。见 `emit_value_into`。
             //
-            // 这里以前直接 `promote`——「收口建了但有一条路不走它」的第四次
-            // （前三次：C 侧下标赋值、`promote` 的七处、本文件的下标赋值）。
-            // 后果就是 `P(x: null)` 报「不支持的类型转换：null -> %hi_opt_int」。
-            let code = self.coerce_value(Some(&argument.value), code, &ty, &field_ty)?;
+            // `emit_value_into` 返回的 `code` **已经落在 `field_ty` 上**，
+            // 不能再 coerce 一次——那会把 `%hi_opt_str` 当 `ptr` 再包一层
+            // （实测 clang 报 `%t86 defined with type %hi_opt_str but expected ptr`）。
+            // 可空字段的初值（`P(x: null)` → `{ 0, 0 }`）那条判据已经含在里面。
+            let code = self.emit_value_into(&argument.value, &field_ty)?.0;
             self.line(format!(
                 "store {field_ty} {code}, {field_ty}* {pointer}"
             ));
@@ -7800,7 +7807,16 @@ impl<'a> Generator<'a> {
             _ => {
                 let (code, ty) = self.emit_value(value)?;
                 let code = self.coerce_value(Some(value), code, &ty, target)?;
-                Ok((code, target.to_string()))
+                // **返回值自身的类型，不是 target。**
+                //
+                // 调用方要拿它做 `note_value_kind`——那记的是「值语义」而不是槽宽：
+                // `var flag = 0 < 1` 的槽是 `i64`，初值语义却是 Boolean（`i32`）。
+                // 返回 target 的话，`flag = 1` 之后的 `print(flag)` 会印 `1`
+                // 而不是 `true`（native_parity 的 boolean-switch 当场抓到）。
+                //
+                // `code` 已经落位到 target，所以调用方**不要**再 coerce 一次
+                // （那会对已提升的值二次 `zext`）。
+                Ok((code, ty))
             }
         }
     }
