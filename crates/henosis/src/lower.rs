@@ -4391,11 +4391,37 @@ impl<'a> Lowerer<'a> {
                 declared.push((global.slot, container));
             }
         }
+        // **可空标量注解**（`Integer?` / `Text?` / `Number?` / `Boolean?`）必须
+        // 一起登记，判据与容器那条**分开**（可空是标量标签，不是容器元素类型）。
+        //
+        // 为什么必须在这里而不是各后端自己补：
+        //
+        // 函数体里的 `let x: Integer? = …` 在 MIR 里是 **`Assign`（不是 `Decl`）**
+        // ——首现与后续赋值同一个变体，而 `Assign` 没有 `ty` 字段，注解只剩 AST 层
+        // 看得见。后端那边再补一次，就是「同一份声明事实的第二处实现」，
+        // 而两处判据迟早漂开（本任务实测：C 侧函数体内的 `Integer?` 直接丢失，
+        // 生成 `hi_int x`，而顶层同一个程序是对的）。
+        //
+        // 只登记**可空**注解，别的形态一律不动：
+        // - `Result<Json, JsonError>` 这类泛化注解采用后会把具体别名降级
+        //   （见 `ir_to_c::keep_nullable` 的注释）；
+        // - 无注解的槽由初值形态决定（`literal_init_ty` 那一遍）。
+        //
+        // 内层没有可空表示的（记录 / 类 / Json / 列表）也跳过：登记进去只会让
+        // 后端以为「这个槽有可空标签」，而它实际按内层类型落。
         for stmt in Self::all_stmt_refs(mir) {
             if let Stmt::Decl { slot, ty, .. } = stmt {
                 if let Some(container) = Self::declared_container_ty(ty) {
                     declared.push((*slot, container));
                 }
+                if Self::declared_nullable_scalar(ty).is_some() {
+                    declared.push((*slot, ty.clone()));
+                }
+            }
+        }
+        for global in &mir.globals {
+            if Self::declared_nullable_scalar(&global.ty).is_some() {
+                declared.push((global.slot, global.ty.clone()));
             }
         }
         for (slot, ty) in declared {
@@ -4420,8 +4446,14 @@ impl<'a> Lowerer<'a> {
             };
             // 注解已经把容器定下来了：初值形态只是同一件事的另一种说法，
             // 而且它常更粗（Map 的 V 一律兜底 Int、空列表没有元素）。不覆盖。
+            //
+            // `Nullable` 必须在这里一起跳过——这是本任务实测出的第二个丢类型点：
+            // `var y: Integer? = 0` 第一遍已经把 `Integer?` 登记进表，而第二遍按
+            // 初值 `0` 推出 `Ty::Int`，`set_slot_type` 只拒绝 `Unknown`，
+            // 于是可空注解被**初值形态盖掉**，产物又回到 `hi_int y`。
+            // 与上面容器那条是同一类「注解被推断覆盖」，只是之前漏了这个形态。
             if let Some(ty) = mir.slot_type(slot) {
-                if matches!(ty, Ty::Map(..) | Ty::List(..)) {
+                if matches!(ty, Ty::Map(..) | Ty::List(..) | Ty::Nullable(_)) {
                     continue;
                 }
             }
@@ -4481,6 +4513,25 @@ impl<'a> Lowerer<'a> {
     ///
     /// 只接受「元素类型完全确定」的容器：`Map<Text, List>` 的内层 `List` 没写元素类型，
     /// 那和 `Unknown` 一样说不清；把它塞进 `slot_types` 只会让下游多一份假信息。
+    /// 声明注解是不是**可空标量**（`Integer?` / `Text?` / `Number?` / `Boolean?`）。
+    ///
+    /// 返回 `None` 表示「不是这个形态」——记录 / 类 / Json / 列表的可空版本
+    /// 在两个原生后端都还没有聚合表示（按内层类型落，`null` 会明确报错），
+    /// 把一个它们不认的可空标签塞进 `slot_types` 只会让下游以为「有标签」。
+    ///
+    /// 与 `ir_to_c::optional_scalar` / `ir_to_llvm::optional_scalar` 是同一张
+    /// 四种标量的表；那两处按 C / LLVM 类型名判，这里按 `Ty` 判——**同一条事实的
+    /// 两个视角**，不是两份判据（值域必须一致，`lower` 的测试钉住这一点）。
+    fn declared_nullable_scalar(ty: &Ty) -> Option<&Ty> {
+        let Ty::Nullable(inner) = ty else {
+            return None;
+        };
+        match **inner {
+            Ty::Int | Ty::Text | Ty::Num | Ty::Bool => Some(inner),
+            _ => None,
+        }
+    }
+
     fn declared_container_ty(ty: &Ty) -> Option<Ty> {
         match ty {
             Ty::Map(..) | Ty::List(..) if Self::fully_known(ty) => Some(ty.clone()),
