@@ -440,6 +440,17 @@ impl<'a> Parser<'a> {
         self.diags.push(Diag { start: t.start, end: t.end, message: message.into() });
     }
 
+    /// 诊断挂在**指定 token** 上，而不是「当前位置」。
+    ///
+    /// 与 [`Self::diag`] 的分工：`diag` 用 `self.pos`，那是「解析停在哪」；
+    /// 而有些诊断要指向**已经吃过去的那一个** token。典型是 `for 子句缺少绑定模式`：
+    /// 报出时解析已经吃到行尾，`self.pos` 落在 EOF 上——单独一行 `for` 后接换行时
+    /// 行号因此多算一行（源码 `for\n` 的第 1 行报成第 2 行）。
+    fn diag_at(&mut self, index: usize, message: impl Into<String>) {
+        let t = &self.tokens[index.min(self.tokens.len().saturating_sub(1))];
+        self.diags.push(Diag { start: t.start, end: t.end, message: message.into() });
+    }
+
     /// 递归下降的深度闸门。返回 false 表示已到上限：调用方必须走回退路径
     /// （返回 None 或跳过剩余输入），不能再往下递归。
     fn enter_depth(&mut self) -> bool {
@@ -1262,7 +1273,8 @@ impl<'a> Parser<'a> {
                 break;
             }
             if bindings.is_empty() {
-                self.diag("for 子句缺少绑定模式");
+                // 挂在 `for` 关键字上：此刻解析已吃到行尾，`self.pos` 指向 EOF。
+                self.diag_at(start, "for 子句缺少绑定模式");
                 self.stats.for_opaque += 1;
                 self.stats.for_opaque_at.get_or_insert(start);
                 break;
