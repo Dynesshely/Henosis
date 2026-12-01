@@ -1,0 +1,36 @@
+// 第 3 课：字符串与插值
+//
+// {表达式} 是插值：把表达式的结果嵌进字符串里。
+
+let name = "ada"
+print("hello, {name}")
+
+let a = 3
+let b = 4
+print("{a} + {b} = {a + b}")   // 3 + 4 = 7
+
+// 插值里可以放任意表达式
+print("平方: {a * a}")
+
+// 拼接用 +，两侧都要是文本
+print("hello, " + name)
+
+// 字面花括号要转义
+print("\{name\}")            // {name}
+
+// ---- 常用方法 ----
+print("  hi  ".trim())                        // hi
+print("hello world".replace("world", "there"))
+print("a,b,c".split(","))               // [a, b, c]
+print("Henosis".to(.upper))             // HENOSIS
+print("Henosis".to(.lower))             // henosis
+
+// 统计长度：按字节数
+print("hello".count(.inByte))                 // 5
+
+// 空串与空白
+print("   ".trim().count(.inByte))            // 0
+
+// 多行字符串
+print("""第一行
+第二行""")

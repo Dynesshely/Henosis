@@ -1,0 +1,46 @@
+// 第 8 课：可空与错误
+
+// ---- 可空：T? 表示「要么是 T，要么是 null」 ----
+// 可空值最常见的来源是 Map.get：键不存在就是 null。
+let ages = {
+    "ada": 36
+}
+
+let value = ages.get("ada")
+
+// ?? 提供兜底值
+print(value ?? 0)                           // 36
+print(ages.get("nobody") ?? 0)              // 0
+
+// ---- Result：可能失败的操作 ----
+fn parse(raw: String) -> Result<Integer, String> {
+    if raw == "bad" {
+        Err("不是数字")
+    } else {
+        Ok(7)
+    }
+}
+
+print(parse("ok"))              // Ok(7)
+print(parse("bad"))             // Err(不是数字)
+
+// switch 解开 Result
+switch parse("bad") {
+    Ok(v) => print("成功: {v}")
+    Err(e) => print("失败: {e}")
+}
+
+// ? 传播：操作失败就**提前返回**，成功则拿到里面的值
+fn doubled(raw: String) -> Result<Integer, String> {
+    let v = parse(raw)?
+    Ok(v * 2)
+}
+print(doubled("ok"))                // Ok(14)
+print(doubled("bad"))               // Err(不是数字)
+
+// 标准库里就有返回 Result 的函数
+switch Integer.parse("42") {
+    Ok(v) => print("解析出 {v}")
+    Err(e) => print("解析失败: {e}")
+}
+print(Integer.tryParse("nope") ?? -1)   // -1

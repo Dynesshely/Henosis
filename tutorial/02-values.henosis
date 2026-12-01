@@ -1,0 +1,43 @@
+// 第 2 课：变量与类型
+//
+// let 绑定不可变，var 绑定可变。类型可以写出来，也可以让编译器推断。
+
+let name           = "ada"              // 推断成 String
+var count: Integer = 0                  // 显式标注
+
+count += 1
+count += 1
+print(count)                // 2
+
+// ---- 常用类型 ----
+let i: Integer = 42                 // 整数
+let n: Number  = 3.14               // 数字：整数或小数都算
+let b: Boolean = true               // 布尔：true / false
+let s: String  = "hi"               // 文本（Text 是 String 的另一个名字）
+
+print(i)
+print(n)
+print(b)
+print(s)
+
+// 不能给 let 重新赋值，但能读它
+print(name)
+
+// ---- 算术 ----
+print(1 + 2)                    // 3
+print(10 - 4)                   // 6
+print(3 * 4)                    // 12
+print(7 / 2)                    // 3     整数除法向下取整
+print(7 mod 2)                  // 1
+print(2 + 3 * 4)                // 14    先乘后加
+print((2 + 3) * 4)              // 20    括号优先
+
+// 小数除法保留小数
+print(7.0 / 2.0)            // 3.5
+
+// ---- 比较与逻辑 ----
+print(3 < 5)                    // true
+print(3 == 3)                   // true
+print(3 != 4)                   // true
+print(not true)                 // false
+print(not (3 == 4))             // true

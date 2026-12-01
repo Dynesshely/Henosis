@@ -1,0 +1,38 @@
+// 第 7 课：函数与 lambda
+
+// 表达式体：=> 后面直接是结果
+fn square(n: Integer) -> Integer => n * n
+print(square(5))              // 25
+
+// 块体：最后一条表达式就是返回值
+fn fib(n: Integer) -> Integer {
+    if n < 2 {
+        n
+    } else {
+        fib(n - 1) + fib(n - 2)
+    }
+}
+print(fib(10))                // 55
+
+// 形参默认值：只在调用点求值
+fn greet(name: String, punct: String = "!") -> String => "hi {name}{punct}"
+print(greet("ada"))                 // hi ada!
+print(greet("bob", "?"))            // hi bob?
+
+// 命名实参：按**名字**落位，顺序随意
+print(greet(punct: "?", name: "bob"))   // hi bob?
+
+// ---- lambda：小函数直接写在用的地方 ----
+let xs = [1, 2, 3, 4]
+
+print(xs.map(x => x * 2))                           // [2, 4, 6, 8]
+print(xs.filter(x => x % 2 == 0))                   // [2, 4]
+print(xs.fold(0, (acc, x) => acc + x))              // 10
+
+// 带类型标注的 lambda
+let add = (a: Integer, b: Integer) -> Integer { a + b }
+print(add(2, 3))              // 5
+
+// 函数是一等公民：能绑定到变量、再按名调用
+let op = square
+print(op(6))                  // 36

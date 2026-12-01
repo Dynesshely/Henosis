@@ -1,0 +1,47 @@
+// 第 9 课：记录与类
+
+// ---- record：一组有名字的字段 ----
+record Point {
+    x: Integer
+    y: Integer
+}
+
+let p = Point(x: 3, y: 4)
+print(p)                    // Point { x: 3, y: 4 }
+print(p.x + p.y)            // 7
+
+// ---- class：数据 + 方法 ----
+class Circle(let radius: Number) {
+    fn area() -> Number => 3.14159 * radius * radius
+    fn scaled(factor: Number) -> Number => radius * factor
+}
+
+let c = Circle(radius: 2)
+print(c.area())
+print(c.scaled(3))
+
+// ---- interface：规定一组方法，可带默认实现 ----
+interface Shape {
+    fn describe() -> String => "shape"
+    fn area() -> Number
+}
+
+class Square(let side: Number) implements Shape {
+    fn area() -> Number => side * side
+}
+
+let s = Square(side: 3)
+print(s.describe())             // shape    用的是接口的默认实现
+print(s.area())                 // 9
+
+// ---- extend：给已有类型加方法，不改原定义 ----
+record User {
+    name: String
+}
+
+extend User {
+    fn greet() -> String => "hi {name}"
+}
+
+let u = User(name: "ada")
+print(u.greet())              // hi ada

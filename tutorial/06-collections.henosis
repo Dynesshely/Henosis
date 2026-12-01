@@ -1,0 +1,39 @@
+// 第 6 课：集合
+
+// ---- 列表 ----
+let xs = [3, 1, 2]
+print(xs)                   // [3, 1, 2]
+print(xs.length)            // 3
+print(xs[0])                // 3
+
+// 常用方法
+print(xs.sorted())              // [1, 2, 3]
+print(xs.sum())                 // 6
+print(xs.join(", "))            // 3, 1, 2
+
+// 列表是**共享引用**：别名看到的是同一份数据
+let alias = xs
+alias[0] = 9
+print(xs)                     // [9, 1, 2]
+
+// 要独立副本必须显式 clone
+let copy = xs.clone()
+copy[1] = 7
+print(xs)               // [9, 1, 2]   原列表没变
+print(copy)             // [9, 7, 2]
+
+// ---- Map：键值对 ----
+let ages = {
+    "ada": 36
+    "alan": 41
+}
+print(ages.length)                          // 2
+print(ages.get("ada"))                      // 36
+print(ages.get("nobody"))                   // null
+print(ages.get("nobody") ?? 0)              // 0     ?? 提供兜底
+print(ages.keys().sorted())                 // [ada, alan]
+
+// ---- 文本列表 ----
+let names = ["ada", "alan"]
+print(names)
+print(names.join(" & "))
