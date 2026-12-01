@@ -2779,6 +2779,120 @@ fn nullable_scalars_match_the_interpreter_in_c() {
     run_c_matches_interpreter("nullable-scalars", NULLABLE_SCALARS);
 }
 
+/// `xs[i] = null`：**必须明确报错**，不许静默落成 `0`。
+///
+/// 缺陷原貌（2026-12-01）：`Stmt::Assign { target: Place::Index(..), op: None }`
+/// 直接 `emit_value(value)`，没有走补漏后的唯一入口 `coerce_to_ctype`。于是
+///
+/// ```henosis
+/// var xs: List<Integer> = [1, 2, 3]
+/// xs[0] = null
+/// print(xs)
+/// ```
+///
+/// 解释器印 `[null, 2, 3]`、C 后端印 `[0, 2, 3]` —— **退出码 0、有产物**，
+/// 是静默错值（`null` 落成 `0`），正是 `9d4aaf7` 修过的那类病在列表下标上的残留。
+///
+/// 这里钉两件事，且**区分文案**：
+///
+/// | 场景 | 要求 |
+/// |---|---|
+/// | `List<Integer>`（非可空）赋 `null` | 报错，文案说「类型不符」 |
+/// | `List<Integer?>` 赋 `null` | 报错，文案说「容器套可空」还没支持 |
+///
+/// 两者都必须是**生成期拒绝**（退出码 1、无产物），不是运行时错误——
+/// 那是类型错误，不是某一个分支才走到的事。
+#[test]
+fn index_assignment_of_null_is_rejected_loudly() {
+    let cases: Vec<(&str, &str, &str)> = vec![
+        (
+            "list-element-null-nonnull",
+            "var xs: List<Integer> = [1, 2, 3]
+xs[0] = null
+print(xs)
+",
+            "类型不符",
+        ),
+        (
+            "list-element-null-nullable",
+            "var xs: List<Integer?> = [1, 2, 3]
+xs[0] = null
+print(xs)
+",
+            "容器套可空",
+        ),
+        (
+            "text-list-element-null",
+            "var xs: List<Text> = [\"a\", \"b\"]
+xs[0] = null
+print(xs)
+",
+            "类型不符",
+        ),
+    ];
+    for (name, src, expected) in cases {
+        // 解释器能跑（缺口在后端），所以这不是「输入非法」，是能力缺口。
+        let out = henosis::eval::run(src)
+            .unwrap_or_else(|e| panic!("{name}: 解释器也失败了 {}（用例选错了）：{}", e.line, e.message));
+        assert!(
+            out.contains("null"),
+            "{name}: 解释器本应印出 null，实际是 {out:?}——用例前提变了"
+        );
+        let mir = henosis::lower::lower_source(src).expect("下降应当成功");
+        match henosis::ir_to_c::compile(&mir) {
+            Ok(c) => panic!(
+                "{name}: C 后端把 `xs[i] = null` 静默落成了值（退出码 0、有产物）。\
+                 这就是本次要消灭的静默错值：\n{c}"
+            ),
+            Err(error) => {
+                assert!(
+                    error.contains(expected),
+                    "{name}: 拒绝文案没说清是哪一种（期望含 {expected:?}）：{error}"
+                );
+                // 反向：不许退化成「落成 0」这种看似成功的产物。
+                assert!(
+                    !error.contains("尚未支持该列表元素"),
+                    "{name}: 报的仍是**字面量列表**那条旧文案，说明没走到下标赋值分支：{error}"
+                );
+            }
+        }
+    }
+}
+
+/// 同一处的**正向**：下标赋非 `null` 的值仍然三路一致（修缺陷不能把正常路径一起挡掉）。
+///
+/// `coerce_to_ctype` 对「目标非可空、值也不是 null」是原样穿过，所以这条应当毫无变化。
+#[test]
+fn index_assignment_of_non_null_still_works() {
+    let cases: Vec<(&str, &str)> = vec![
+        (
+            "int-list-index-assign",
+            "var xs: List<Integer> = [1, 2, 3]
+xs[0] = 5
+print(xs)
+",
+        ),
+        (
+            "text-list-index-assign",
+            "var xs: List<Text> = [\"a\", \"b\"]
+xs[1] = \"z\"
+print(xs)
+",
+        ),
+        (
+            "index-compound-assign",
+            "var xs: List<Integer> = [1, 2, 3]
+xs[0] += 10
+print(xs)
+",
+        ),
+    ];
+    for (name, src) in cases {
+        run_three_way(name, src);
+    }
+}
+
+
 /// 类继承（`class Dog extends Animal`）：**继承来的方法**必须三路一致。
 ///
 /// 缺陷原貌（2026-11-30）：两个原生后端都在方法决议处明确拒绝——
