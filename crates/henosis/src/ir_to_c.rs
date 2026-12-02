@@ -4483,6 +4483,17 @@ impl Generator {
                             "hi_print_json_str_result_fields({arg_code}.is_err, {arg_code}.text, {arg_code}.error); hi_nl();"
                         ))
                     }
+                    // `hi_dt_result`（`Result<DateTime, TimeError>`）：载荷是两个字段
+                    // （毫秒 + 偏移），运行时用 `hi_print_dt_result_fields` 按字段展开。
+                    // 与 LLVM 侧的同一分支逐字段对应——那一侧早就有这条。
+                    // 缺它时 `print(handle())`（handle 的返回里带 DateTime 载荷）会报
+                    // 「还不能打印 {ty} 类型的槽」并落到下面那条兜底的明确报错，
+                    // 而运行时打印器一直都在。
+                    Some("hi_dt_result") => {
+                        return Ok(format!(
+                            "hi_print_dt_result_fields({arg_code}.is_err, {arg_code}.value.unix_millis, {arg_code}.value.offset_minutes, {arg_code}.error); hi_nl();"
+                        ))
+                    }
                     Some(ty) if Self::is_result_type(ty) => {
                         // 还没有打印器的结果聚合（Regex、DateTime…）：明确报错，
                         // 不静默按载荷印。
@@ -4624,6 +4635,13 @@ impl Generator {
                     "hi_result" => "hi_print_result",
                     "hi_ilist" => "hi_print_ilist",
                     "hi_slist" => "hi_print_slist",
+                    // `-> Result<DateTime, TimeError>` 的返回值：两个载荷字段要拆开传
+                    // （与读槽分支同一入口、同一理由）。
+                    "hi_dt_result" => {
+                        return Ok(format!(
+                            "hi_print_dt_result_fields({arg_code}.is_err, {arg_code}.value.unix_millis, {arg_code}.value.offset_minutes, {arg_code}.error); hi_nl();"
+                        ))
+                    }
                     other => {
                         return Err(format!(
                             "ir_to_c 还不能直接打印 `{name}` 的返回值（C 类型 {other}）——请先 `let v = {name}(…)` 再 `print(v)`"
@@ -4663,6 +4681,11 @@ impl Generator {
                     "hi_str_result" => "hi_print_str_result",
                     "hi_json_result" => "hi_print_json_result",
                     "hi_slist_result" => "hi_print_slist_result",
+                    "hi_dt_result" => {
+                        return Ok(format!(
+                            "hi_print_dt_result_fields({arg_code}.is_err, {arg_code}.value.unix_millis, {arg_code}.value.offset_minutes, {arg_code}.error); hi_nl();"
+                        ))
+                    }
                     other if is_json_ctype(other) => {
                         return Ok(format!("hi_print_json_value({arg_code}); hi_nl();"))
                     }
