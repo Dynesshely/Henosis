@@ -2131,6 +2131,27 @@ hi_slist hi_slist_distinct_fields(hi_int len, const char **items) {
     return out;
 }
 
+/* ---- mean：可空浮点（第 3 批）----
+ * list.md:31 的签名是 xs.mean() -> Number?：空表给 null，非空给**浮点**平均
+ * （即使是整数列表，结果也带 .0——与解释器的 Value::Float 一致）。
+ * 返回的是 hi_opt_float（{ int has; hi_float value; }），打印走
+ * hi_print_opt_float / hi_fmt_opt_float（9d4aaf7），不绕开那两个入口。 */
+void hi_list_mean_ptr(hi_int len, hi_int *items, int *has, hi_float *value) {
+    *has = 0;
+    *value = 0.0;
+    if (len <= 0) return;
+    hi_float total = 0.0;
+    for (hi_int i = 0; i < len; i++) total += (hi_float)items[i];
+    *has = 1;
+    *value = total / (hi_float)len;
+}
+
+hi_opt_float hi_list_mean_fields(hi_int len, hi_int *items) {
+    hi_opt_float out;
+    hi_list_mean_ptr(len, items, &out.has, &out.value);
+    return out;
+}
+
 typedef struct {
     int is_err;
     const char *value;

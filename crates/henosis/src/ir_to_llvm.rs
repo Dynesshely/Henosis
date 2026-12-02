@@ -9570,6 +9570,30 @@ impl<'a> Generator<'a> {
                     "%hi_slist".to_string(),
                 ))
             }
+            // mean -> Number?（list.md:31）：空表给「无值」，非空给浮点平均。
+            // 可空浮点同样走 _ptr 出参（0019），再自己装成 %hi_opt_float——
+            // 打印由 hi_opt_float 那套入口负责（9d4aaf7），本后端不另拼文本。
+            ("%hi_ilist", "mean") => {
+                let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
+                let has = self.out_param("i32");
+                let value = self.out_param("double");
+                self.declare("declare void @hi_list_mean_ptr(i64, i64*, i32*, double*)");
+                self.line(format!(
+                    "call void @hi_list_mean_ptr(i64 {len}, i64* {items}, i32* {has}, double* {value})"
+                ));
+                let found = self.load_slot("i32", &has);
+                let payload = self.load_slot("double", &value);
+                Ok((
+                    self.build_aggregate(
+                        "%hi_opt_float",
+                        &[
+                            (0, "i32".to_string(), found),
+                            (1, "double".to_string(), payload),
+                        ],
+                    ),
+                    "%hi_opt_float".to_string(),
+                ))
+            }
             // 数值终结子只接数值列表：解释器是**运行期**拒绝（"product 需要整数列表"
             // / "mean 需要数值列表"），后端有类型信息，提前到编译期，措辞照抄。
             ("%hi_slist", "product") => Err("product 需要整数列表".to_string()),
