@@ -293,6 +293,15 @@ struct Generator<'a> {
     /// 不从 JSON 树或调用实参反推。与 C 侧 `ir_to_c::slot_record_result`
     /// 同表同名同来源，两个后端因此不会各推一次。
     slot_record_ok: std::collections::HashMap<u32, String>,
+    /// 「Ok 载荷是 Duration」的结果槽（`Result<Duration, TimeError>`）。
+    ///
+    /// 与 C 侧 `ir_to_c::Generator::slot_duration_result` 同一件事、同一条理由：
+    /// 内建 Result 不进 `fill_slot_types`（`Ty` 表达不了「哪一种 Result」），
+    /// 所以「这条内建的 Ok 载荷是 Duration」只能在**声明点**记下来。
+    ///
+    /// 不记的后果：`switch p { Ok(d) => d.to(.seconds) }` 的 `d` 是 `i64`，
+    /// 方法分派按类型名查表，报「`i64` 上的方法 `to`」。
+    slot_duration_result: std::collections::HashSet<u32>,
     /// 值槽打印器：V 的 LLVM 类型 → 函数名（`hi_valprint_N`）。
     ///
     /// 与 C 侧的 `hi_valprint_N` 同一条编号规则：按 V 首次出现的类型分配序号，
@@ -443,6 +452,7 @@ impl<'a> Generator<'a> {
             map_values: std::collections::HashMap::new(),
             global_tys: std::collections::HashMap::new(),
             slot_record_ok: std::collections::HashMap::new(),
+    slot_duration_result: std::collections::HashSet::new(),
             val_printers: std::collections::HashMap::new(),
             val_printer_definitions: Vec::new(),
             closure_param_types: std::collections::HashMap::new(),
@@ -2287,6 +2297,13 @@ impl<'a> Generator<'a> {
                 value,
                 ..
             } if !self.declared.contains(&slot.0) => {
+                // `let p = Duration.parse(s)`：内建 Result 的 Ok 载荷类型只在
+                // 声明点看得见（见 `slot_duration_result`）。顶层 `let` 降成
+                // `Assign`，所以这条登记必须在**两种形态**上都做，少了这条
+                // `switch p { Ok(d) => d.to(.seconds) }` 的 `d` 就是 `i64`。
+                if Self::is_duration_parse_call(value) {
+                    self.slot_duration_result.insert(slot.0);
+                }
                 self.emit_decl(*slot, &Ty::Unknown, Some(value))
             }
             // `if` / `else`：转成基本块 + `br`。
@@ -2691,6 +2708,17 @@ impl<'a> Generator<'a> {
         // 不分流就会退化成「解析成 JSON 树就当 Ok」，于是
         // `let loaded: Result<Order, JsonError> = Json.parse(r#"{"id": 1}"#)`
         // 在类型不符时**静默走 Ok 分支**——比编译失败危险得多。
+        // `let p = Duration.parse(s)`：这条内建的 Ok 载荷是 Duration，而
+        // 内建 Result 不进 `fill_slot_types`——只有声明点看得见。
+        //
+        // 登记放在 `emit_decl`（首现即声明的**唯一出口**），而不是在
+        // `Stmt::Assign` / `Stmt::Decl` 各自补一遍：那两处最终都走这里，
+        // 补两遍就是「同一件事两处实现」，漏一处正是本类缺陷的老账。
+        if let Some(init) = init {
+            if Self::is_duration_parse_call(init) {
+                self.slot_duration_result.insert(slot.0);
+            }
+        }
         let declared_ty: Option<Ty> = if undecided_type(declared) {
             self.global_tys.get(&slot.0).cloned()
         } else {
@@ -6104,6 +6132,61 @@ impl<'a> Generator<'a> {
                     "%hi_duration".to_string(),
                 )
             }
+            // `Duration.parse(s)`：Ok 走毫秒载荷、Err 走错误文本，形状与 `%hi_result`
+            // 完全一致（与 C 侧 `hi_duration_parse` 同一个运行时入口
+            // `rt_time_parse_duration`，所以「能解析 / 不能解析」的判据不分叉）。
+            //
+            // 载荷类型是 `%hi_result` 的第 1 个字段（`i64`）——`hi_duration` 的
+            // LLVM 表示是 `{ i64 }` 聚合，而这里必须与 C 侧同形（C 的 `hi_duration`
+            // 就是 `long long`，即 `hi_result.value` 的 `hi_int`）。
+            // `switch` 的 `Ok(d)` 因此绑成 `i64`，而 `d.to(.seconds)` 的接收者类型
+            // 由 `bind_result_payload` 登记（见那里的 Duration 细化）。
+            ("Duration", "parse") => {
+                let text =
+                    self.builtin_arg(&rendered, 0, "i8*", "Duration.parse 需要一个文本实参")?;
+                self.declare("declare i64 @strlen(i8*)");
+                let length = self.temp();
+                self.line(format!("{length} = call i64 @strlen(i8* {text})"));
+                let millis = self.out_param("i64");
+                // 错误文本写进一块 256 字节的栈缓冲，再拷进插值池——
+                // 与 `Time.parse` 同一套（缓冲是函数级共用的，Err 载荷要跨语句活）。
+                let buffer = self.scratch("[256 x i8]");
+                let error_pointer = self.temp();
+                self.line(format!(
+                    "{error_pointer} = getelementptr inbounds [256 x i8], [256 x i8]* {buffer}, i64 0, i64 0"
+                ));
+                self.line(format!("store i8 0, i8* {error_pointer}"));
+                self.declare("declare i32 @rt_time_parse_duration(i8*, i64, i64*, i8*, i64)");
+                let parsed = self.temp();
+                self.line(format!(
+                    "{parsed} = call i32 @rt_time_parse_duration(i8* {text}, i64 {length}, i64* {millis}, i8* {error_pointer}, i64 256)"
+                ));
+                self.declare("declare i8* @hi_fmt_begin()");
+                self.declare("declare void @hi_fmt_str(i8*, i8*)");
+                let error_text = self.temp();
+                self.line(format!("{error_text} = call i8* @hi_fmt_begin()"));
+                self.line(format!(
+                    "call void @hi_fmt_str(i8* {error_text}, i8* {error_pointer})"
+                ));
+                // `rt_time_parse_duration` 返回 1 表示成功；标志位反过来（1 = Err）。
+                let failed = self.temp();
+                self.line(format!("{failed} = icmp eq i32 {parsed}, 0"));
+                let flag = self.temp();
+                self.line(format!("{flag} = zext i1 {failed} to i32"));
+                let millis_value = self.load_slot("i64", &millis);
+                (
+                    self.build_aggregate(
+                        "%hi_result",
+                        &[
+                            (0, "i32".to_string(), flag),
+                            (1, "i64".to_string(), millis_value),
+                            (2, "i8*".to_string(), error_text),
+                            (3, "i8*".to_string(), "null".to_string()),
+                        ],
+                    ),
+                    "%hi_result".to_string(),
+                )
+            }
             ("Time", "duration") => {
                 // 单位只能是字符串字面量（"ms" / "s" / "m" / "h" / "d"），与 C 后端同一条约束。
                 let unit = match args.first().map(|argument| &argument.value) {
@@ -8666,6 +8749,7 @@ impl<'a> Generator<'a> {
         subject_slot: &str,
         pattern: &crate::ir::Pattern,
         record_ok: Option<&str>,
+        duration_ok: bool,
     ) -> Result<(), String> {
         let crate::ir::Pattern::Variant {
             name,
@@ -8716,6 +8800,35 @@ impl<'a> Generator<'a> {
             let payload_ty = result_payload_llvm(aggregate_ty)
                 .unwrap_or("i64")
                 .to_string();
+            // `%hi_result` 的 Ok 载荷按**声明类型**细化：`Result<Duration, TimeError>`
+            // 的 Ok 是 `%hi_duration`（`{ i64 }` 聚合），而 `%hi_result` 的第 1 字段
+            // 只是 `i64`——两者在 LLVM 里**形状就不同**（不像 C 那边是同形的 typedef）。
+            //
+            // 不细化的话，`switch p { Ok(d) => d.to(.seconds) }` 的 `d` 是 `i64`，
+            // 方法分派按类型名查表，报「`i64` 上的方法 `to`」。
+            //
+            // 判据与 C 侧 `duration_ok_payload` 同一条：只有声明处确实写着
+            // `Result<Duration, …>` 才细化，不按值形态猜。
+            let payload_ty = if !is_err && duration_ok && aggregate_ty == "%hi_result" {
+                "%hi_duration".to_string()
+            } else {
+                payload_ty
+            };
+            // `%hi_duration` 要落成聚合：`%hi_result` 的第 1 字段是裸 `i64`，
+            // 取出来之后包一层 `{ i64 }` 才能与其它 Duration 值的形状一致。
+            if payload_ty == "%hi_duration" {
+                let raw = self.field_value(aggregate_ty, subject_slot, 1, "i64");
+                let wrapped =
+                    self.build_aggregate("%hi_duration", &[(0, "i64".to_string(), raw)]);
+                self.slot_llvm_types.insert(payload_slot.0, payload_ty.clone());
+                self.declared.insert(payload_slot.0);
+                let pointer = self.slot_name(*payload_slot);
+                self.entry_alloca(&pointer, &payload_ty);
+                self.line(format!(
+                    "store {payload_ty} {wrapped}, {payload_ty}* {pointer}"
+                ));
+                return Ok(());
+            }
             let (field, field_ty) = if is_err {
                 (2u32, "i8*".to_string())
             } else {
@@ -8732,6 +8845,40 @@ impl<'a> Generator<'a> {
         self.entry_alloca(&pointer, &field_ty);
         self.line(format!("store {field_ty} {value}, {field_ty}* {pointer}"));
         Ok(())
+    }
+
+    /// 这个值是不是 `Duration.parse(...)` 的内建调用。
+    ///
+    /// 与 C 侧 `ir_to_c::Generator::is_duration_parse_call` 同源：只看
+    /// `Callee::Builtin{ owner: "Duration", name: "parse" }`——那是文档写着
+    /// `Result<Duration, TimeError>` 的那条内建，**声明处的事实**，不是按值形态猜。
+    fn is_duration_parse_call(value: &Value) -> bool {
+        matches!(
+            value,
+            Value::Call {
+                callee: crate::ir::Callee::Builtin { owner, name },
+                ..
+            } if owner == "Duration" && name == "parse"
+        )
+    }
+
+    /// 被匹配的结果聚合是不是「Ok 载荷是 Duration」的那一种。
+    ///
+    /// 判据与 C 侧 `duration_ok_payload` / `slot_duration_result` 同源：
+    /// 声明处写着 `Result<Duration, TimeError>`。LLVM 侧没有单独的登记表，
+    /// 因为 `%hi_result` 与 `%hi_duration_result` 在 LLVM 里**形状不同**——
+    /// 见 `result_aggregate_of_text`：带 TimeError 的非 DateTime 载荷一律落
+    /// `%hi_result`，所以聚合名本身已经带着这条信息。
+    ///
+    /// 这里只回答「这个聚合的 Ok 载荷该不该包成 `%hi_duration`」。
+    fn duration_result_subject(&self, scrutinee: &Value) -> bool {
+        // 只认「被匹配值直接来自一个槽」——与 `scrutinee_record_ok` 同一条限定：
+        // 别的形态（`switch Duration.parse(s) { … }` 内联）看不出声明类型，
+        // 那是**另一条**缺口，不在这里猜。
+        let Value::Load(crate::ir::Place::Slot(slot)) = scrutinee else {
+            return false;
+        };
+        self.slot_duration_result.contains(&slot.0)
     }
 
     /// Json 无类型树分支的载荷绑定：`JsonObject(fields)` / `JsonString(text)` …
@@ -8866,6 +9013,8 @@ impl<'a> Generator<'a> {
         // i32 = Boolean / i64 = Integer / double = Number。槽宽（i64）不代表语义。
         // union 与整数同形，要再由 MIR 的槽类型把两者分开（见 `scalar_subject_of`）。
         let scalar_subject = self.scalar_subject_of(scrutinee, &ty);
+        // 「Ok 载荷是 Duration」：与语句位置 switch 同一条判据（声明点登记）。
+        let duration_ok = self.duration_result_subject(scrutinee);
         self.block_seq += 1;
         let group = self.block_seq;
         let end = format!("mvend{group}");
@@ -8892,7 +9041,7 @@ impl<'a> Generator<'a> {
             )?;
             self.line(format!("{arm_label}:"));
             if is_result_aggregate(&subject_ty) {
-                self.bind_result_payload(&subject_ty, &subject_slot, &arm.pattern, record_ok.as_deref())?;
+                self.bind_result_payload(&subject_ty, &subject_slot, &arm.pattern, record_ok.as_deref(), duration_ok)?;
             } else if subject_ty == "%hi_json*" {
                 // Json 分支的载荷：容器绑句柄、标量按种类取值（见 bind_json_payload）。
                 self.bind_json_payload(&subject_slot, &arm.pattern)?;
@@ -8971,7 +9120,9 @@ impl<'a> Generator<'a> {
             // （与 C 侧 `match_record_ok` 同口径）：别的形态看不出记录名，
             // 载荷按普通结果聚合绑定，而不是在这里猜一个。
             let record_ok = self.scrutinee_record_ok(scrutinee);
-            return self.emit_result_switch(&ty, code, arms, record_ok.as_deref());
+            // 「Ok 载荷是 Duration」同样只认被匹配值直接来自一个槽的形态。
+            let duration_ok = self.duration_result_subject(scrutinee);
+            return self.emit_result_switch(&ty, code, arms, record_ok.as_deref(), duration_ok);
         }
         // 文本被匹配值（`.get` 这类 DotName 常量模式）：比**内容**，不比指针。
         // 运行期拼出来的字符串（`parts.join("")`）与字面量地址不同，`icmp eq i8*`
@@ -9076,6 +9227,7 @@ impl<'a> Generator<'a> {
         value: String,
         arms: &[crate::ir::MatchArm],
         record_ok: Option<&str>,
+        duration_ok: bool,
     ) -> Result<(), String> {
         if arms.is_empty() {
             return Ok(());
@@ -9099,7 +9251,7 @@ impl<'a> Generator<'a> {
             self.line(format!("{arm_label}:"));
             // 载荷绑定：取出字段存进分支槽。槽在分支入口 `alloca`——每个分支
             // 只执行一次，不会像循环体那样让栈增长。
-            self.bind_result_payload(&ty, &slot, &arm.pattern, record_ok)?;
+            self.bind_result_payload(&ty, &slot, &arm.pattern, record_ok, duration_ok)?;
             self.emit_switch_arm(arm, &end)?;
         }
         self.line(format!("{end}:"));
@@ -12259,6 +12411,22 @@ fn result_aggregate_of_text(ok: &str, err: &str) -> &'static str {
         if err == "JsonError" {
             return "%hi_json_str_result";
         }
+    }
+    // **`TimeError` 不能直接落 `%hi_dt_result`**：那只对 `Result<DateTime, TimeError>`
+    // 成立。`Result<Duration, TimeError>` 的 Ok 载荷是 Duration，与 `%hi_dt_result`
+    // 的第 1 字段（`%hi_datetime`，两个 i64）根本不是一回事。
+    //
+    // 先按 Ok 载荷分流，只有载荷确实是 `DateTime` 才走 `%hi_dt_result`；
+    // 其余带 TimeError 的形态落回按 Ok 判的那条路。
+    if err == "TimeError" && ok.trim() != "DateTime" {
+        return match ok.trim() {
+            "Duration" => "%hi_result",
+            "String" => "%hi_str_result",
+            "Number" => "%hi_fresult",
+            "Regex" => "%hi_regex_result",
+            "Json" => "%hi_json_result",
+            _ => "%hi_result",
+        };
     }
     match err {
         "JsonError" => return "%hi_json_result",
