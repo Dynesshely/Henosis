@@ -4,10 +4,11 @@
 
 ## 入口
 
-- `@std/fs`（`import { read, write, walk } from @std/fs`）。
-- `Path` —— 平台无关路径值：`Path.of("a/b")`、`Path.join(base, parts: List<String>)`；属性 `name` / `parent` / `ext` 不带括号。
-- `Entry` —— 目录项：`path` / `kind` / `size` / `modifiedAt`。
-- `File` —— 有界缓冲的流式句柄，由 `open` 产生，用后 `close()`。
+- 门面 `Fs`：**内建，不需要 `import`**。`import` 的花括号点名写法（点 `@std/fs` 的成员）当前**不生效**——解析通过、运行期不产生绑定，见下方「当前实现」。
+- 路径参数一律传 `Text`；`Path` 类型**尚未落地**，不要写 `Path.of(...)`，见下方「当前实现」。
+- `Path` —— 平台无关路径值（**设计承诺，尚未实现**）：`Path.of("a/b")`、`Path.join(base, parts: List<String>)`；属性 `name` / `parent` / `ext` 不带括号。
+- `Entry` —— 目录项：`path` / `kind` / `size` / `modifiedAt`（**设计承诺，尚未实现**；当前 `Fs.list` 返回的是名字列表）。
+- `File` —— 有界缓冲的流式句柄，由 `open` 产生，用后 `close()`（**设计承诺，尚未实现**）。
 - `FsError implements Error` —— 带 `kind`（`.notFound` / `.denied` / `.exists` / `.invalidEncoding` / `.io`）与 `path`。
 - 闭合选项集：`fs.mode`（`.read` / `.write` / `.append` / `.createNew`）、`fs.kind`（`.file` / `.dir` / `.link`）。
 
@@ -38,35 +39,65 @@
 ## 示例
 
 ```henosis
-import { read, write, walk } from @std/fs
-
-fn loadNotes(path: Path) -> Result<List<String>, Error> {
-    let text = read(path)?                  // Err 短路返回，Ok 取出内容
-    text.split("\n")
+fn loadNotes(path: Text) -> Result<List<Text>, Error> {
+    let text = Fs.read(path)?               // Err 短路返回；Ok 只剥离外壳
+    Ok(text.split("\n"))                    // 声明了 Result，所以要自己包回 Ok
 }
 
-fn saveNotes(path: Path, lines: List<String>) -> Result<None, Error> {
-    write(path, lines.join("\n"))?         // 原子替换，读者看不到半截文件
+fn saveNotes(path: Text, lines: List<Text>) -> Result<None, Error> {
+    Fs.write(path, lines.join("\n"))       // 原子替换，读者看不到半截文件
 }
 
 fn main() {
-    let notes = switch loadNotes(Path.of("notes/todo.md")) {
+    let file = "notes/todo.md"
+
+    let notes = switch loadNotes(file) {
         Ok(lines) => lines
         Err(e)    => {
-            log("read failed: {e.message()}")
-            []
+            print("read failed: {e.message()}")
+            let empty: List<Text> = []              // 空列表先落到具名绑定：块尾裸 [] 会被解析成下标
+            empty
         }
     }
 
-    switch saveNotes(Path.of("notes/todo.md"), notes) {
-        Ok(_)  => print("saved {notes.length} lines")
+    let merged = notes.concat(["buy milk"])
+    switch saveNotes(file, merged) {
+        Ok(_)  => print("saved {merged.length} lines")
         Err(e) => print(e.message())
     }
 
-    // 遍历是惰性的：depth 只限制层数，名字过滤交给调用方
-    for entry in walk(Path.of("notes"), depth: 2) {
-        print("{entry.path} {entry.kind} {entry.size}")
+    // 只列直接子项名（List<Text>），不递归；按层遍历的 walk 尚未实现
+    switch Fs.list("notes") {
+        Ok(names) => print("notes/ -> {names}")
+        Err(e)    => print(e.message())
     }
+}
+```
+
+## 当前实现（2026-12-02）
+
+> 本页上半部分（入口 / 函数表）是 **API 承诺**；解释器与两个原生后端**真正分派**的只有下表 ✅ 的部分。
+
+| 成员 | 状态 |
+|---|---|
+| `read` / `write` / `append` / `exists` / `remove` / `mkdir` | ✅ 三路一致；参数一律是 `Text` |
+| `list` | ✅ 返回 `List<Text>`（直接子项**名字**，已排序），不是 `List<Entry>` |
+| `isFile` / `isDirectory` | ✅ 解释器与两个原生后端都有；**函数表尚未收录**（待补） |
+| `join` / `basename` / `dirname` / `extension` / `currentDirectory` | ✅ 都吃 `Text`，返回 `String` |
+| `import` 花括号点名 `@std/fs` 的成员 | ❌ 运行期不产生绑定（`ir.rs` 把 `ImportBinding` 归为 `DeclOnly`）。**用门面名 `Fs.read`，不要 import。** |
+| `Path` 类型 / `Path.of` / `Path.join` | ❌ 不存在；路径直接传 `Text` |
+| `Entry` / `File` 记录类型 | ❌ 尚未落地；`list` 只给名字，`open` 无实现 |
+| `stat` / `walk` / `removeAll` / `move` / `readBytes` / `writeBytes` / `open` | ❌ open: 三路都没有分派，调用报「未定义的变量 Fs」。示例因此改用 `Fs.list` |
+
+### `?` 只剥不包
+
+`Fs.read(path)?` 做两件事：成功时**剥掉 `Ok` 取出载荷**，失败时**提前返回那个 `Err`**。
+它**不会**替你把返回值包回 `Ok`。所以声明返回 `Result<...>` 的函数，最后要自己 `Ok(...)`：
+
+```henosis
+fn loadNotes(path: Text) -> Result<List<Text>, Error> {
+    let text = Fs.read(path)?               // 这里 text 已经是 Text，不是 Result
+    Ok(text.split("\n"))                    // 少了这层 Ok 就是「函数体给出 List<Text>，声明 Result<...>」
 }
 ```
 

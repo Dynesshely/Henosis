@@ -7,7 +7,8 @@ HTTP 客户端：DNS、URL、TLS、超时。一次 `fetch` 就是一次请求，
 
 ## 入口
 
-- `@std/net`（`import { fetch, Url } from @std/net`）。
+- 门面 `Net` / 类型 `Url` / `Header` / `Request` / `Response`：**内建，不需要 `import`**。
+  `import` 的花括号点名写法（点 `@std/net` 的 `fetch` / `Url`）当前**不生效**——解析通过、运行期不产生绑定；直接用 `Url.parse(...)` / `Net.get(...)` / `fetch(...)`。
 - `Request` —— `url` / `method` / `headers` / `body` / `bodyBytes` / `timeout` / `tls` / `followRedirects`；缺字段为 null，缺省语义在 `fetch` 入口。
 - `Response` —— `status`（Integer，属性不带括号）/ `headers` / `url` / `body` / `bodyBytes`。
 - `Url` —— `scheme` / `userinfo` / `host` / `port` / `path` / `query` / `fragment`，字段是解析后的分量。
@@ -40,29 +41,34 @@ HTTP 客户端：DNS、URL、TLS、超时。一次 `fetch` 就是一次请求，
 ## 示例
 
 ```henosis
-import { fetch, Url } from @std/net
-
-fn getText(url: String) -> Result<String, Error> {
+fn getText(url: Text) -> Result<Text, Error> {
     let target = Url.parse(url)?
     let req    = Request(
-        url: target,
-        method: .get,
+        url:     target,
+        method:  .get,
         timeout: Duration.seconds(10),          // 整次请求的总时长，含 DNS 与 TLS
-        tls: Tls(verify: .system),
+        tls:     Tls(verify: .system),
     )
-    fetch(req)?.text()
+    let res = fetch(req)?               // 4xx / 5xx 也是 Ok，用 res.status 判断
+    res.text()
 }
 
-fn isHealthy(url: String) -> Result<Boolean, Error> {
+fn isHealthy(url: Text) -> Result<Boolean, Error> {
     let seed = Url.join(Url.parse(url)?, "/healthz")?
-    let res  = fetch(Request(url: seed, method: .head))?   // HEAD 只探活，不读体
-    res.status >= 200 and res.status < 300
+    let req  = Request(url: seed, method: .head)                    // HEAD 只探活，不读体
+    let res  = fetch(req)?
+    Ok(res.status >= 200 and res.status < 300)   // 声明了 Result，要自己包回 Ok
 }
 
 fn main() {
-    switch getText("https://example.com/items") {
-        Ok(body) => print(body)
+    switch getText("https://example.com/") {
+        Ok(body) => print(body.split("<title>")[1].split("</title>")[0])
         Err(e)   => print("request failed: {e.message()}")
+    }
+
+    switch isHealthy("https://example.com") {
+        Ok(ok) => print("healthy: {ok}")
+        Err(e) => print("failed: {e.message()}")
     }
 }
 ```
@@ -85,7 +91,7 @@ fn main() {
 | `Net.get` / `post` / `put` / `delete` / `urlEncode` | ✅ 过渡别名保留（**P2 删除**），内部转 `fetch` |
 | `Tls(.pinned)` / `Tls(.disabled)` | ❌ P1 未落地：显式写会得到 `Err(kind: .protocol)` 并说明原因（**绝不静默关闭校验**；0030 D6 / P3） |
 | `Response.stream()` / `resolve` / TLS 固定证书 | ❌ P2/P3，不在 P1 |
-| `@std/net` 模块文件 | ❌ 仍不存在；`import` 行是模块系统落地后的形态，今天全部走内建分派 |
+| `@std/net` 模块文件 | ❌ 仍不存在；**今天全部走内建分派**。`import` 花括号点名 `@std/net` 的写法只被解析（`ImportBinding` 归 `DeclOnly`），运行期不产生绑定 —— 写了也拿不到 `fetch` / `Url`，直接用内建名 |
 
 ### 修掉的三个静默错误（0030 §1.2）
 

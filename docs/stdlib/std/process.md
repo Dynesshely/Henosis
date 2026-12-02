@@ -4,7 +4,8 @@
 
 ## 入口
 
-- `@std/process`（`import { process, Command } from @std/process`）。
+- 门面 `Process`：**内建，不需要 `import`**。`import` 的花括号点名写法（点 `@std/process` 的 `process` / `Command`）当前**不生效**——解析通过、运行期不产生绑定；直接用 `Process.run(...)` / `Process.get(...)`。
+- 解释器里 `Process.run` 的形态是 `Process.run(program: Text, args: List<Text>)`（**不是** `Command` 记录）；`Command` 记录尚未落地，见「当前实现」。
 - `Command` —— `program` / `args` / `env` / `cwd` / `stdin` / `stdout` / `stderr`。
 - `Child` —— `pid`、三路流句柄、`wait()`、`kill()`。
 - `Exit` —— `code`（Integer）/ `signal`（`process.signal?`，正常退出时为空）/ `stdout` / `stderr`。
@@ -35,47 +36,52 @@
 ## 示例
 
 ```henosis
-import { process, Command } from @std/process
-
-fn build() -> Result<Integer, Error> {
-    let exit = process.run(Command(
-        program: "cargo",
-        args: ["build", "--release"],
-        env: { "RUST_LOG": "warn" },
-        stdout: .inherit,                       // 构建日志直接进终端
-    ))?
-    exit.code
-}
-
-fn startDev() -> Result<Child, Error> {
-    let port = process.env.get("PORT") ?? "8080"
-    process.spawn(Command(program: "dev-server", args: ["--port", port]))
-}
-
-fn runDev() -> Result<None, Error> {
-    let port = process.env.get("PORT")
-    if port is not null {
-        print("复用端口 {port}")
-    }
-
-    let dev = startDev()?
-    dev.endInput()?                             // 子进程不再需要输入
-    dev.kill(.interrupt)                        // 收尾：只杀这一个直接子进程
+fn version(program: Text, args: List<Text>) -> Result<Integer, Error> {
+    let exit = Process.run(program, args)?              // argv 列表，不经过 shell
+    print(exit.stdout.trim())
+    Ok(exit.code)                            // 声明了 Result，要自己包回 Ok
 }
 
 fn main() {
-    switch build() {
-        Ok(0)    => print("build ok")
-        Ok(code) => print("build failed: {code}")
+    switch version("cargo", ["--version"]) {
+        Ok(0)    => print("exit ok")
+        Ok(code) => print("exit {code}")
         Err(e)   => print(e.message())
     }
 
-    switch runDev() {
-        Ok(_)  => print("dev stopped")
-        Err(e) => print(e.message())
+    let port = Process.get("PORT") ?? "8080"            // 缺席为 null，用 ?? 给缺省
+    print("port {port}")
+
+    Process.set("HENOSIS_DEMO", "1")         // 只影响之后启动的子进程
+    print(Process.get("HENOSIS_DEMO"))
+
+    // 环境里没有这个程序：Err 是常态路径，不是异常
+    switch Process.run("definitely-not-a-program", []) {
+        Ok(exit) => print("unexpected: {exit.code}")
+        Err(e)   => print("spawn failed: {e.message()}")
     }
+
+    print(Process.platform())
+    print(Process.architecture())
 }
 ```
+
+## 当前实现（2026-12-02）
+
+> 上半部分是 **API 承诺**；下面才是真正分派的名字。**示例只写实测能跑的形态。**
+> 「三路」= 解释器 / C 后端 / LLVM 后端。
+
+| 能力 | 状态 |
+|---|---|
+| `Process.get` / `platform` / `architecture` | ✅ **三路一致**；`get` 缺席返回 `null`，平台名 `windows` / `macos` / `linux` |
+| `Process.run(program: Text, args: List<Text>)` | ✅ **仅解释器**；同步等完，返回 `Result<Exit, Error>`，`exit.code` / `exit.stdout` / `exit.stderr` 可读。C / LLVM 后端没有分派 |
+| `Process.set` / `environment` / `args` / `exit` | ✅ **仅解释器**；`environment()` 返回环境快照 `Map<String, String>`，`args()` 是当前进程 argv |
+| `import` 花括号点名 `@std/process` 的成员 | ❌ 运行期不产生绑定（`ImportBinding` 归 `DeclOnly`） |
+| `Command` 记录（`program` / `args` / `env` / `cwd` / 三路 `stdio`） | ❌ open: 尚未落地；`Process.run` 目前只吃 `(program, args)` 两个位置参数 |
+| `spawn` / `Child` / `wait` / `kill` / `write` / `endInput` | ❌ open: 三路都没有分派。异步子进程与三路流句柄未实现 |
+| `Exit.ok()` | ❌ open: 未实现；用 `exit.code == 0` 判断 |
+| `process.cwd()` / `process.chdir()` | ❌ open: 未实现；当前工作目录用 `Fs.currentDirectory()` 读 |
+| `process.env.get` / `env.set` / `env.all`（`env.*` 命名空间写法） | ❌ open: 只有设计与文档。可执行名字是平铺的 `Process.get` / `set` / `environment` |
 
 ## 边界（不做什么）
 
