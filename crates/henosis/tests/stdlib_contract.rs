@@ -334,6 +334,31 @@ switch Duration.parse("not a duration") {
 }
 
 #[test]
+fn duration_of_partial_named_args_bind_by_name() {
+    let src = r#"print(Duration.of(minutes: 1).to(.milliseconds))
+print(Duration.of(hours: 1).to(.milliseconds))
+print(Duration.of(days: 0, minutes: 1).to(.milliseconds))
+print(Duration.of(minutes: 90).to(.hours))
+"#;
+    // 「只给一个命名实参」必须与「四个全给」等价：内建静态调用的命名实参
+    // 曾经只按源码顺序落位，于是 `minutes: 1` 落进 `days` 那一格。
+    assert_program(src, "60000\n3600000\n60000\n1\n");
+}
+
+#[test]
+fn duration_to_and_to_millis_are_integers() {
+    let src = r#"print(Duration.of(days: 1, hours: 2).to(.milliseconds))
+print(Duration.seconds(5).to(.milliseconds))
+print(Duration.seconds(5).to(.seconds))
+print(Duration.of(seconds: 90).toMillis())
+"#;
+    // `to` 与 `toMillis` 都返回 Integer（文档写 `-> Integer`）。
+    // `to` 曾经被 `starts_with("to")` 的宽判据当成换算族，产物印 93600000.0；
+    // `toMillis` 同样被误判成浮点，而 LLVM 侧一直给整数。
+    assert_program(src, "93600000\n5000\n5\n90000\n");
+}
+
+#[test]
 fn duration_to_unit() {
     let src = r#"print(Time.duration("s", 5).to(.milliseconds))
 print(Time.duration("m", 2).to(.seconds))
