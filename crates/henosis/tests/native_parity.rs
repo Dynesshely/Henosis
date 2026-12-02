@@ -3897,6 +3897,85 @@ fn list_higher_order_non_integer_u_is_rejected_three_way() {
     );
 }
 
+/// 闭包**绑定后再传**（`let f = (x) => …` 之后 `map(f)`）：三路一致。
+///
+/// 缺陷原貌（2026-12-02）：`5882701` 把 `map` / `fold` 的结果类型收紧成
+/// 「U 不是 Integer 就明确报错」之后，`map(x => x * 2)` 仍能过，而
+/// `let f = (x: Integer) => x * 2` + `map(f)` 却进了「实参不是 lambda 字面量
+/// → U 推不出来」的拒绝分支 —— 报错本身是对的，丢的是**能力**。
+///
+/// 根因是缺一张映射：`scan_block_for_closures` 只记「哪些槽存过闭包值」
+/// （`closure_value_slots`），不记**是哪一个** lambda。无捕获模块里闭包槽
+/// 根本没有 C 变量（闭包值就是函数名 `hi_lam_N`），所以回调位置拼出来的实参
+/// 是那个不存在的变量名（`[1, 2].filter(g)` 曾生成
+/// `hi_list_filter_fields(…, g)`，clang 报 use of undeclared identifier）；
+/// LLVM 侧则在 `emit_callback` 直接报「只接受 lambda 字面量实参」。
+///
+/// 修法：同一次扫描里登记 `槽 → 闭包 id`（`closure_slot_ids`，别名
+/// `let g = f` 跟着源槽走），回调位置与 U 推断都先还原 id，再走与字面量
+/// **完全相同**的路径。这里同时钉住那条硬边界：还原**不等于放行** ——
+/// 绑定后的 lambda 若 U 不是 Integer，仍然必须明确报错（见下面的负向用例）。
+#[test]
+fn list_higher_order_bound_lambda_three_way() {
+    // 正向：绑定后的 lambda 作为实参，与内联写法同一条路径。
+    run_three_way(
+        "list-hof-bound-lambda",
+        "let f = (x: Integer) => x * 2\n\
+let g = (x) => x > 1\n\
+let h = (a, x) => a + x\n\
+print([1, 2].map(f))\n\
+print([1, 2].filter(g))\n\
+print([1, 2, 3].fold(0, h))\n\
+print([1, 2].iter().map(f).to(.list))\n",
+    );
+    // 块体 lambda：U 只能从**块的值**推，而 `Block.tail` 对语句位置的末条
+    // 表达式是 `None`（值在 `stmts.last()` 里）——两条尾巴不在同一位置。
+    // 判据收敛在 `ir_to_c::block_value_tail`，两个后端共用同一份。
+    run_three_way(
+        "list-hof-bound-lambda-block",
+        "let f = (x: Integer) -> Integer {\n    x * 2\n}\n\
+print([1, 2].map(f))\n\
+let g = (x: Integer) => {\n    x * 2\n}\n\
+print([1, 2].map(g))\n\
+print([1, 2].map((x: Integer) -> Integer { x * 2 }))\n",
+    );
+    // 别名（`let i = f`）也要能解析回同一个 lambda：别名把模块升级成
+    // `hi_closure` 形态，回调走的是另一条包装路径（`hi_lamw_N`）——
+    // 只修「无捕获模块」是不够的。
+    run_three_way(
+        "list-hof-bound-lambda-alias",
+        "let f = (x: Integer) => x * 2\nlet i = f\nprint([1, 2].map(i))\n",
+    );
+    // 负向（**关键判据**）：能解析出 lambda ≠ 放行。U 的判据照旧生效。
+    for (src, expected_u) in [
+        ("let f = (x) => x * 1.5\nprint([1, 2].map(f))\n", "Number"),
+        ("let f = (x) => x > 1\nprint([1, 2].map(f))\n", "Boolean"),
+        ("let h = (a, x) => a + x\nprint([1, 2].fold(0.0, h))\n", "Number"),
+        // 块体 lambda 的 U 同样要按块值判，不是「能解析就放行」。
+        ("let f = (x) => {\n    x * 1.5\n}\nprint([1, 2].map(f))\n", "Number"),
+        ("print([1, 2].map(x => { x * 1.5 }))\n", "Number"),
+    ] {
+        assert!(henosis::eval::run(src).is_ok(), "解释器不该拒绝：{src}");
+        let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
+        let c = henosis::ir_to_c::compile(&mir).expect_err("C 后端必须拒绝非整数的 U");
+        let ll = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 后端必须拒绝非整数的 U");
+        assert_eq!(c, ll, "两侧的拒绝理由必须逐字相同：\nC   = {c}\nLLVM= {ll}");
+        assert!(
+            c.contains(expected_u),
+            "报错里要点出 U 的实际类型 {expected_u}：{c}"
+        );
+        assert!(c.contains("只支持 U = Integer"), "报错里要给出判据：{c}");
+    }
+    // 产物侧：回调位置必须是**具体的闭包符号**，不能再是那个不存在的变量名。
+    let src = "let f = (x: Integer) => x * 2\nprint([1, 2].map(f))\n";
+    let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
+    let c = henosis::ir_to_c::compile(&mir).expect("C 代码生成失败");
+    assert!(
+        c.contains("hi_list_map_fields(hi_t1.len, hi_t1.items, hi_lam_0)"),
+        "C 没有把闭包槽还原成 hi_lam_0：\n{c}"
+    );
+}
+
 /// 容器字面量**直接**取 `.length`（`[1, 2, 3].length`）：三路一致。
 ///
 /// 缺陷原貌（2026-12-02）：解释器 `3`、LLVM `3`，C 后端**拒绝**：
