@@ -2479,6 +2479,29 @@ impl<'a> Parser<'a> {
                 self.pos = save;
                 break;
             }
+            // 下标 `[` 必须与接收者在**同一行**：换行之后行首的 `[` 是
+            // 一条新的**列表字面量语句**，不是对上一行结果的取下标。
+            //
+            // 这是「换行与语句边界」的消歧，与 `no_newline_chain` 挡的
+            // 「下一行 `.post` 被续成成员链」（0030）是同一类缺陷的另一次发作：
+            // `postfix` 无条件 `skip_newlines()` 之后逐个试后缀，而 `[ ` 那一段
+            // **没有「本行内」判据**，于是
+            //
+            //     let xs = [1]
+            //     [9]
+            //
+            // 被读成「对 `[1]` 取下标 9」——`[9]` 这条语句**整个消失**，
+            // 程序照常退出 0（两路后端同样静默错值）；空列表那条更糟：
+            // `print("hi")\n[]` 造出只有一个子节点的 `Index`，
+            // 解释器取 `children[1]` 直接越界 panic。
+            //
+            // 只拦 `[`、不动 `.`：成员链跨行续接是 0004 明示允许的
+            // （`examples/scenarios/*.henosis` 大量依赖），不能一刀切禁止跨行后缀。
+            // 同理也不拦 `(`：行首 `(` 在语句位置目前会明确报错（不是静默消失）。
+            if self.pos != save && self.at_punct("[") {
+                self.pos = save;
+                break;
+            }
             if self.at_punct("?") {
                 let start = node.start;
                 self.pos += 1;
@@ -3594,6 +3617,124 @@ mod tests {
             body.children[1].children[0].children[0].text.as_deref(),
             Some("post")
         );
+    }
+
+    /// 回归：**行首的 `[` 是新的列表字面量语句**，不是对上一条语句的取下标。
+    ///
+    /// 缺陷背景（task-140）：`postfix()` 无条件 `skip_newlines()` 后逐个试后缀，
+    /// `[` 那一臂没有「本行内」判据，于是
+    ///
+    /// ```text
+    /// let xs = [1]
+    /// [9]
+    /// ```
+    ///
+    /// 被读成「对 `[1]` 取下标 9」——`[9]` 这条语句**整个消失**，
+    /// 程序照常退出 0，两路后端按同一棵树生成同样错的代码。
+    /// 空列表那条更糟：`print("hi")\n[]` 造出只有一个子节点的 `Index`，
+    /// 解释器取 `children[1]` 直接越界 panic。
+    ///
+    /// 修法只拦 `[`、不动 `.`：成员链跨行续接是 0004 明示允许的
+    /// （`examples/scenarios/*.henosis` 大量依赖），
+    /// 与 switch 那条 `no_newline_chain` 闸门是同一类消歧。
+    #[test]
+    fn newline_before_bracket_starts_a_new_statement() {
+        // 顶层：`[9]` 必须是独立的第三条语句。
+        let r = parse("let xs = [1]\n[9]\nprint(xs)\n");
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        assert_eq!(r.stats.exprstmt_fallback, 0, "有语句退化成不透明区间了");
+        assert_eq!(r.root.children.len(), 3, "行首 [9] 被并进了上一条语句");
+        assert_eq!(r.root.children[0].kind, NodeKind::Decl);
+        assert_eq!(r.root.children[0].children[0].kind, NodeKind::List);
+        let second = &r.root.children[1];
+        assert_eq!(second.kind, NodeKind::ExprStmt);
+        assert_eq!(second.children.len(), 1);
+        assert_eq!(second.children[0].kind, NodeKind::List, "行首 [9] 不是列表字面量");
+    }
+
+    /// 回归（同一条缺陷的块内形态）：函数体两条语句 + 列表字面量。
+    ///
+    /// 修之前 `print("a")\n [9]` 被并成 `Index(Call(print, "a"), 9)`——
+    /// 这块的函数根本写不出来（`只支持列表下标`）。
+    #[test]
+    fn newline_before_bracket_inside_block_keeps_both_statements() {
+        let r = parse("fn f() -> List<Integer> {\n    print(\"a\")\n    [9]\n}\n");
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        let body = r.root.children[0]
+            .children
+            .iter()
+            .find(|c| c.kind == NodeKind::Block)
+            .expect("函数体缺失");
+        assert_eq!(body.children.len(), 2, "块里的 [9] 被并进了上一条语句");
+        assert_eq!(body.children[0].kind, NodeKind::ExprStmt);
+        assert_eq!(body.children[0].children[0].kind, NodeKind::Call);
+        assert_eq!(body.children[1].kind, NodeKind::ExprStmt);
+        assert_eq!(body.children[1].children[0].kind, NodeKind::List);
+    }
+
+    /// 回归：switch 分支块里的「副作用语句 + 列表字面量」同样是两条语句。
+    ///
+    /// 这是 task-140 报出的真 panic 形态：`[9]` 若被并成下标，空列表就造出
+    /// 只有一个子节点的 `Index`，解释器 `children[1]` 越界。
+    #[test]
+    fn newline_before_bracket_inside_switch_arm_keeps_both_statements() {
+        let src = r#"let v = switch 1 {
+    1 => {
+        print("hi")
+        []
+    }
+    _ => [2]
+}
+"#;
+        let r = parse(src);
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        // switch 的分支块：`Block`（text = "switch"）下面是一串 `Binary =>` 分支，
+        // 每个分支的第二个子节点就是体；第一个分支的体才是 `{ ... }`。
+        fn find_arm_block(node: &Node) -> Option<&Node> {
+            if node.kind == NodeKind::Block && node.text.as_deref() == Some("switch") {
+                let arm = node.children.first()?;
+                let body = arm.children.get(1)?;
+                if body.kind == NodeKind::Block {
+                    return Some(body);
+                }
+            }
+            node.children.iter().find_map(find_arm_block)
+        }
+        let body = find_arm_block(&r.root).expect("switch 分支块缺失");
+        assert_eq!(body.children.len(), 2, "分支体里的 [] 被并进了上一条语句");
+        assert_eq!(body.children[0].children[0].kind, NodeKind::Call);
+        assert_eq!(body.children[1].kind, NodeKind::ExprStmt);
+        assert_eq!(body.children[1].children[0].kind, NodeKind::List);
+    }
+
+    /// 不能修坏：真正的下标、跨行成员链、跨行调用链都照旧成立。
+    #[test]
+    fn index_member_and_call_chains_still_work() {
+        // 同一行的下标（含链式下标、字面量直接取下标）
+        assert_eq!(render(&expr_of("xs[0]")), "Index(xs 0)");
+        assert_eq!(render(&expr_of("m[k][0]")), "Index(Index(m k) 0)");
+        assert_eq!(render(&expr_of("[1, 2][0]")), "Index(List(1 2) 0)");
+        // 成员链跨行续接（0004 允许，examples 大量依赖）——闸门只拦 `[`
+        let r = parse("p\n    .x\n    .y()\n");
+        assert!(r.diags.is_empty(), "{:?}", r.diags);
+        assert_eq!(r.root.children.len(), 1, "跨行成员链被拆成了多条语句");
+        // 调用参数跨行照旧（`(` 后面的换行属于括号内，不是语句边界）
+        assert_eq!(render(&expr_of("f(1\n+ 2)")), "Call(f Param((+ 1 2)))");
+    }
+
+    /// 换行后的 `[` 一律按**新语句**处理：跨行下标不再被静默吞掉。
+    ///
+    /// 这是修法的另一面，必须钉住：修之前 `print(xs\n[0])` 会被读成
+    /// `print(xs[0])`（看起来「能跑」，实则是把两条语句揉成一条）。
+    /// 现在它在语句层明确报「语法错误」，而不是静默错配——
+    /// 「明确报错」与「静默按另一个意思执行」之间，只能选前者。
+    #[test]
+    fn cross_line_index_is_a_syntax_error_not_a_silent_index() {
+        let r = parse("let xs = [1, 2]\nprint(xs\n[0])\n");
+        assert_eq!(r.root.children.len(), 2, "第二条语句不该被吞");
+        // 第二条语句退化成不透明区间：语法门据此明确拒绝执行。
+        assert_eq!(r.stats.exprstmt_fallback, 1);
+        assert!(crate::parser::first_opaque("let xs = [1, 2]\nprint(xs\n[0])\n", &r).is_some());
     }
 
     #[test]
