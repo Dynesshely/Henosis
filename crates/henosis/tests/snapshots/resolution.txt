@@ -91,5 +91,6 @@
 58-list-param-kinds.henosis 20 12
 59-list-widen.henosis 28 12
 60-if-branch-nullable.henosis 19 11
+61-if-statement-branch.henosis 6 6
 main.henosis 0 4
 math.henosis 4 0
