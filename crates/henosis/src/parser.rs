@@ -2695,14 +2695,20 @@ impl<'a> Parser<'a> {
             // 扫描阶段已确认配对 `)` 存在，它不会跑飞。
             let params = self.parse_lambda_params();
             self.pos = i + 1;
+            // 返回类型 `-> T` 走**函数返回类型那一份**解析：就是下面这一个
+            // `parse_type`（`fn f(...) -> T` 用的是同一个），落节点位置也一致——
+            // 形参之后、体之前。
+            //
+            // 这里原先只是「把 `->` 后面的 token 逐个跳过」，类型注解从不建节点，
+            // 于是 `Lambda` 的 AST 里根本没有它：`Closure.ret` 永远是 `Unknown`，
+            // 两个后端只能退回「按体尾值推断」那条路（有标注也用不上）。
+            // `b8e8a7e` 修的是形参那一半，返回类型这一半当时仍是跳过的。
+            let mut annotated_ret = None;
             if self.at_punct("->") {
                 self.pos += 1;
-                while !self.at_eof()
-                    && !self.at_punct("=>")
-                    && !self.at_punct("{")
-                    && self.kind() != TokenKind::Newline
-                {
-                    self.pos += 1;
+                match self.parse_type() {
+                    Some(ty) => annotated_ret = Some(ty),
+                    None => self.stats.type_fallback += 1,
                 }
             }
             if self.at_punct("=>") {
@@ -2711,6 +2717,9 @@ impl<'a> Parser<'a> {
             let body = self.parse_lambda_body()?;
             let end = body.end;
             let mut children = params;
+            // 与 `Fn` 同形：形参、返回类型、体——下游只按「`Param` 之外的 `Type`
+            // 子节点」取返回类型，不必区分 `fn` 与 lambda。
+            children.extend(annotated_ret);
             children.push(body);
             return Some(Node { kind: NodeKind::Lambda, start, end, text: None, children });
         }
@@ -3072,6 +3081,57 @@ mod tests {
         let node = expr_of("(a, b) => a + b");
         assert_eq!(node.kind, NodeKind::Lambda);
         assert_eq!(node.children.len(), 3);
+    }
+
+    /// `-> T` 必须建节点，且与 `Fn` 同形（形参 → 返回类型 → 体）。
+    ///
+    /// 缺陷背景：这里原先只是「把 `->` 后面的 token 逐个跳过」，返回类型从不建
+    /// 节点——`henosis parse` 的 AST 里 `Lambda` 一个 `Type` 子节点都没有，
+    /// 于是 `Closure.ret` 永远是 `Unknown`，两个后端只能退回「按体尾值推断」。
+    /// `b8e8a7e` 修的是形参那一半，返回类型这一半当时仍是跳过的。
+    #[test]
+    fn lambda_return_type_is_parsed() {
+        let node = expr_of("(x: Integer) -> Integer { x * 2 }");
+        assert_eq!(node.kind, NodeKind::Lambda);
+        // 形参的类型挂在 `Param` 下，所以 `Lambda` 的直接 `Type` 子节点只该有一个。
+        let types: Vec<&Node> = node
+            .children
+            .iter()
+            .filter(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable))
+            .collect();
+        assert_eq!(types.len(), 1, "返回类型应当正好一个 Type 子节点");
+        assert_eq!(types[0].text.as_deref(), Some("Integer"));
+        // 位置与 `fn f(...) -> T { ... }` 一致：体之前的最后一个 children。
+        assert_eq!(node.children.last().map(|c| c.kind), Some(NodeKind::Block));
+        assert_eq!(
+            node.children[node.children.len() - 2].kind,
+            NodeKind::Type,
+            "返回类型必须落在体之前"
+        );
+    }
+
+    /// 可空返回类型 `-> Text?` 与函数那边是同一条 `parse_type`（`TypeNullable` 包一层）。
+    #[test]
+    fn lambda_nullable_return_type_is_parsed() {
+        let node = expr_of("(x: Integer) -> Text? { x }");
+        let ty = node
+            .children
+            .iter()
+            .find(|c| c.kind == NodeKind::TypeNullable)
+            .expect("`-> Text?` 应当落成 TypeNullable");
+        assert_eq!(ty.children[0].kind, NodeKind::Type);
+        assert_eq!(ty.children[0].text.as_deref(), Some("Text"));
+    }
+
+    /// 无返回标注时**不多长出一个** Type 子节点：`(a, b) => a + b` 仍是 形参 + 体。
+    #[test]
+    fn lambda_without_return_type_keeps_ast_shape() {
+        let node = expr_of("(a, b) => a + b");
+        assert_eq!(node.children.len(), 3);
+        assert!(!node
+            .children
+            .iter()
+            .any(|c| matches!(c.kind, NodeKind::Type | NodeKind::TypeNullable)));
     }
 
     // ---- 元组（0004「元组」）----
