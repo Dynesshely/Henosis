@@ -1056,7 +1056,7 @@ impl Generator {
                 self.closure_declared_rets
                     .insert(index as u32, Self::ctype(closure.ret.clone()));
             }
-            self.closure_tails.insert(index as u32, closure.body.tail.clone());
+            self.closure_tails.insert(index as u32, block_value_tail(&closure.body).cloned());
             self.closure_param_slots.insert(
                 index as u32,
                 closure
@@ -9705,6 +9705,35 @@ impl Generator {
             out.push('\n');
         }
         Ok(out)
+    }
+}
+
+/// 块体在**值位置**的尾值：`Block.tail`，没有则退到末条表达式语句。
+///
+/// 判据与 `emit_body_with_returns` 的 `last_is_expr` **同一条**（那里把它发成
+/// `return`，这里把它当 U 的推断来源）：`lower_block` 只把「最后一个表达式形态的
+/// 子节点」当 `tail`，而语句位置的表达式落进 `Stmt::Expr` —— 所以
+/// `let f = (x: Integer) -> Integer { x * 2 }` 的 `Block.tail` 是 `None`，
+/// 值在 `stmts.last()` 里。
+///
+/// 不认这一条，**块体 lambda** 一律报「U 推不出来」，而两个后端其实都能正确
+/// 返回它（`let f = (x: Integer) => { x * 2 }` 之后 `f(3)` 两侧都印 6）。
+/// 这不是「猜类型」：语言语义里块的值就是末条表达式（解释器同样如此），
+/// 生成侧早已按这条落码，推断侧只是要和它对齐。
+///
+/// **末条是调用时不算尾值**：调用可能「没有值」（`print` / 无返回标注的用户
+/// 函数），而「void」在两个后端**不可比** —— C 的类型表把它当「不知道」
+/// （`value_ctype_opt` 返回 `None`，判据是 `builtin_return_for` 的 `void` 过滤），
+/// LLVM 里 void 调用仍在 IR 上带一个 `i32` 返回（ABI），却被读成 Boolean。
+/// 把它当尾值就会让同一条程序撞上两种不同的拒绝文案 —— 比不支持更糟。
+/// 所以这里只认**表达式型**尾值（二元、读槽、索引、if / switch 表达式…）。
+pub(crate) fn block_value_tail(block: &Block) -> Option<&Value> {
+    if let Some(tail) = &block.tail {
+        return Some(tail);
+    }
+    match block.stmts.last() {
+        Some(Stmt::Expr(value)) if !matches!(value, Value::Call { .. }) => Some(value),
+        _ => None,
     }
 }
 
