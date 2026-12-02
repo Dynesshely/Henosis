@@ -9398,6 +9398,178 @@ impl<'a> Generator<'a> {
                     "%hi_opt_str".to_string(),
                 ))
             }
+            // ---- `list.md` 的取值 / 切片 / 拼接 / 去重（18 / 23 / 24 / 26 行）----
+            // 可空返回值一律走 `_ptr` 出参（0019：跨语言的聚合返回值不可靠）。
+            ("%hi_ilist", "get") => {
+                let index = self.method_arg_as(args, 0, "i64", "get 需要一个整数下标")?;
+                let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
+                let has = self.out_param("i32");
+                let value = self.out_param("i64");
+                self.declare("declare void @hi_list_get_ptr(i64, i64*, i64, i32*, i64*)");
+                self.line(format!(
+                    "call void @hi_list_get_ptr(i64 {len}, i64* {items}, i64 {index}, i32* {has}, i64* {value})"
+                ));
+                let found = self.load_slot("i32", &has);
+                let payload = self.load_slot("i64", &value);
+                Ok((
+                    self.build_aggregate(
+                        "%hi_opt_int",
+                        &[
+                            (0, "i32".to_string(), found),
+                            (1, "i64".to_string(), payload),
+                        ],
+                    ),
+                    "%hi_opt_int".to_string(),
+                ))
+            }
+            ("%hi_slist", "get") => {
+                let index = self.method_arg_as(args, 0, "i64", "get 需要一个整数下标")?;
+                let (len, items, _) = self.list_parts("%hi_slist", &receiver_code)?;
+                let has = self.out_param("i32");
+                let value = self.out_param("i8*");
+                self.declare("declare void @hi_slist_get_ptr(i64, i8**, i64, i32*, i8**)");
+                self.line(format!(
+                    "call void @hi_slist_get_ptr(i64 {len}, i8** {items}, i64 {index}, i32* {has}, i8** {value})"
+                ));
+                let found = self.load_slot("i32", &has);
+                let payload = self.load_slot("i8*", &value);
+                Ok((
+                    self.build_aggregate(
+                        "%hi_opt_str",
+                        &[
+                            (0, "i32".to_string(), found),
+                            (1, "i8*".to_string(), payload),
+                        ],
+                    ),
+                    "%hi_opt_str".to_string(),
+                ))
+            }
+            // 解释器的 `slice` 对缺省实参有定义（缺 from 按 0、缺 to 按长度），
+            // 后端照抄——少给实参是同一次切片，不是错误。
+            ("%hi_ilist", "slice") => {
+                let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
+                let from = if args.is_empty() {
+                    "0".to_string()
+                } else {
+                    self.method_arg_as(args, 0, "i64", "slice 需要一个整数起点")?
+                };
+                let to = if args.len() < 2 {
+                    len.clone()
+                } else {
+                    self.method_arg_as(args, 1, "i64", "slice 需要整数终点")?
+                };
+                let out_len = self.out_param("i64");
+                self.declare("declare i64* @hi_list_slice_ptr(i64, i64*, i64, i64, i64*)");
+                let copied = self.temp();
+                self.line(format!(
+                    "{copied} = call i64* @hi_list_slice_ptr(i64 {len}, i64* {items}, i64 {from}, i64 {to}, i64* {out_len})"
+                ));
+                let real_len = self.load_slot("i64", &out_len);
+                Ok((
+                    self.build_sequence("%hi_ilist", &[("i64", &real_len), ("i64*", &copied)]),
+                    "%hi_ilist".to_string(),
+                ))
+            }
+            ("%hi_slist", "slice") => {
+                let (len, items, _) = self.list_parts("%hi_slist", &receiver_code)?;
+                let from = if args.is_empty() {
+                    "0".to_string()
+                } else {
+                    self.method_arg_as(args, 0, "i64", "slice 需要一个整数起点")?
+                };
+                let to = if args.len() < 2 {
+                    len.clone()
+                } else {
+                    self.method_arg_as(args, 1, "i64", "slice 需要整数终点")?
+                };
+                let out_len = self.out_param("i64");
+                self.declare("declare i8** @hi_slist_slice_ptr(i64, i8**, i64, i64, i64*)");
+                let copied = self.temp();
+                self.line(format!(
+                    "{copied} = call i8** @hi_slist_slice_ptr(i64 {len}, i8** {items}, i64 {from}, i64 {to}, i64* {out_len})"
+                ));
+                let real_len = self.load_slot("i64", &out_len);
+                Ok((
+                    self.build_sequence("%hi_slist", &[("i64", &real_len), ("i8**", &copied)]),
+                    "%hi_slist".to_string(),
+                ))
+            }
+            ("%hi_ilist", "concat") => {
+                let Some(argument) = args.first() else {
+                    return Err("concat 需要列表".to_string());
+                };
+                let (other_code, other_ty) = self.emit_value(&argument.value)?;
+                if other_ty != "%hi_ilist" {
+                    return Err(format!(
+                        "concat 需要同类型的列表（接收者是 %hi_ilist，实参是 {other_ty}）"
+                    ));
+                }
+                let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
+                let (other_len, other_items, _) = self.list_parts("%hi_ilist", &other_code)?;
+                self.declare("declare i64* @hi_list_concat_ptr(i64, i64*, i64, i64*)");
+                let copied = self.temp();
+                self.line(format!(
+                    "{copied} = call i64* @hi_list_concat_ptr(i64 {len}, i64* {items}, i64 {other_len}, i64* {other_items})"
+                ));
+                let total = self.temp();
+                self.line(format!("{total} = add i64 {len}, {other_len}"));
+                Ok((
+                    self.build_sequence("%hi_ilist", &[("i64", &total), ("i64*", &copied)]),
+                    "%hi_ilist".to_string(),
+                ))
+            }
+            ("%hi_slist", "concat") => {
+                let Some(argument) = args.first() else {
+                    return Err("concat 需要列表".to_string());
+                };
+                let (other_code, other_ty) = self.emit_value(&argument.value)?;
+                if other_ty != "%hi_slist" {
+                    return Err(format!(
+                        "concat 需要同类型的列表（接收者是 %hi_slist，实参是 {other_ty}）"
+                    ));
+                }
+                let (len, items, _) = self.list_parts("%hi_slist", &receiver_code)?;
+                let (other_len, other_items, _) = self.list_parts("%hi_slist", &other_code)?;
+                self.declare("declare i8** @hi_slist_concat_ptr(i64, i8**, i64, i8**)");
+                let copied = self.temp();
+                self.line(format!(
+                    "{copied} = call i8** @hi_slist_concat_ptr(i64 {len}, i8** {items}, i64 {other_len}, i8** {other_items})"
+                ));
+                let total = self.temp();
+                self.line(format!("{total} = add i64 {len}, {other_len}"));
+                Ok((
+                    self.build_sequence("%hi_slist", &[("i64", &total), ("i8**", &copied)]),
+                    "%hi_slist".to_string(),
+                ))
+            }
+            ("%hi_ilist", "distinct") => {
+                let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
+                let out_len = self.out_param("i64");
+                self.declare("declare i64* @hi_list_distinct_ptr(i64, i64*, i64*)");
+                let copied = self.temp();
+                self.line(format!(
+                    "{copied} = call i64* @hi_list_distinct_ptr(i64 {len}, i64* {items}, i64* {out_len})"
+                ));
+                let real_len = self.load_slot("i64", &out_len);
+                Ok((
+                    self.build_sequence("%hi_ilist", &[("i64", &real_len), ("i64*", &copied)]),
+                    "%hi_ilist".to_string(),
+                ))
+            }
+            ("%hi_slist", "distinct") => {
+                let (len, items, _) = self.list_parts("%hi_slist", &receiver_code)?;
+                let out_len = self.out_param("i64");
+                self.declare("declare i8** @hi_slist_distinct_ptr(i64, i8**, i64*)");
+                let copied = self.temp();
+                self.line(format!(
+                    "{copied} = call i8** @hi_slist_distinct_ptr(i64 {len}, i8** {items}, i64* {out_len})"
+                ));
+                let real_len = self.load_slot("i64", &out_len);
+                Ok((
+                    self.build_sequence("%hi_slist", &[("i64", &real_len), ("i8**", &copied)]),
+                    "%hi_slist".to_string(),
+                ))
+            }
             // 数值终结子只接数值列表：解释器是**运行期**拒绝（"product 需要整数列表"
             // / "mean 需要数值列表"），后端有类型信息，提前到编译期，措辞照抄。
             ("%hi_slist", "product") => Err("product 需要整数列表".to_string()),

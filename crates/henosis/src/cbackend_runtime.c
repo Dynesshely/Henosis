@@ -1971,6 +1971,166 @@ hi_opt_str hi_slist_max_fields(hi_int len, const char **items) {
     return out;
 }
 
+/* ---- 取值 / 切片 / 拼接 / 去重（第 2 批）----
+ * 语义逐条对齐解释器：
+ *   get     越界（含负数）给「无值」，不是崩溃、也不是零值；
+ *   slice   左闭右开、两侧越界**钳制**（from < 0 → 0，to > len → len，
+ *           to < from → 空表）；
+ *   concat  两侧都不修改，返回新表；
+ *   distinct 按**首次出现**保序去重。
+ * 同样两版：C 后端用 _fields（返回结构体），LLVM 用 _ptr（标量出参），
+ * 理由见上面第 1 批的注释。 */
+
+void hi_list_get_ptr(hi_int len, hi_int *items, hi_int index, int *has, hi_int *value) {
+    *has = 0;
+    *value = 0;
+    if (index < 0 || index >= len) return;
+    *has = 1;
+    *value = items[index];
+}
+
+hi_opt_int hi_list_get_fields(hi_int len, hi_int *items, hi_int index) {
+    hi_opt_int out;
+    hi_list_get_ptr(len, items, index, &out.has, &out.value);
+    return out;
+}
+
+void hi_slist_get_ptr(hi_int len, const char **items, hi_int index, int *has,
+                      const char **value) {
+    *has = 0;
+    *value = "";
+    if (index < 0 || index >= len) return;
+    *has = 1;
+    *value = items[index];
+}
+
+hi_opt_str hi_slist_get_fields(hi_int len, const char **items, hi_int index) {
+    hi_opt_str out;
+    hi_slist_get_ptr(len, items, index, &out.has, &out.value);
+    return out;
+}
+
+/* 切片边界的**唯一一份**钳制规则（两种列表共用）。 */
+static void hi_slice_bounds(hi_int len, hi_int *from, hi_int *to) {
+    if (*from < 0) *from = 0;
+    if (*to < 0) *to = 0;
+    if (*to > len) *to = len;
+    if (*from > *to) *from = *to;
+}
+
+hi_int *hi_list_slice_ptr(hi_int len, hi_int *items, hi_int from, hi_int to,
+                          hi_int *out_len) {
+    hi_slice_bounds(len, &from, &to);
+    hi_int count = to - from;
+    hi_int *copy = (hi_int *)malloc(sizeof(hi_int) * (size_t)(count > 0 ? count : 1));
+    if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < count; i++) copy[i] = items[from + i];
+    *out_len = count;
+    return copy;
+}
+
+hi_ilist hi_list_slice_fields(hi_int len, hi_int *items, hi_int from, hi_int to) {
+    hi_ilist out;
+    out.items = hi_list_slice_ptr(len, items, from, to, &out.len);
+    return out;
+}
+
+const char **hi_slist_slice_ptr(hi_int len, const char **items, hi_int from, hi_int to,
+                                hi_int *out_len) {
+    hi_slice_bounds(len, &from, &to);
+    hi_int count = to - from;
+    const char **copy =
+        (const char **)malloc(sizeof(const char *) * (size_t)(count > 0 ? count : 1));
+    if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < count; i++) copy[i] = items[from + i];
+    *out_len = count;
+    return copy;
+}
+
+hi_slist hi_slist_slice_fields(hi_int len, const char **items, hi_int from, hi_int to) {
+    hi_slist out;
+    out.items = hi_slist_slice_ptr(len, items, from, to, &out.len);
+    return out;
+}
+
+hi_int *hi_list_concat_ptr(hi_int len, hi_int *items, hi_int other_len, hi_int *other_items) {
+    hi_int total = len + other_len;
+    hi_int *copy = (hi_int *)malloc(sizeof(hi_int) * (size_t)(total > 0 ? total : 1));
+    if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < len; i++) copy[i] = items[i];
+    for (hi_int i = 0; i < other_len; i++) copy[len + i] = other_items[i];
+    return copy;
+}
+
+hi_ilist hi_list_concat_fields(hi_int len, hi_int *items, hi_int other_len,
+                               hi_int *other_items) {
+    hi_ilist out;
+    out.len = len + other_len;
+    out.items = hi_list_concat_ptr(len, items, other_len, other_items);
+    return out;
+}
+
+const char **hi_slist_concat_ptr(hi_int len, const char **items, hi_int other_len,
+                                 const char **other_items) {
+    hi_int total = len + other_len;
+    const char **copy =
+        (const char **)malloc(sizeof(const char *) * (size_t)(total > 0 ? total : 1));
+    if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int i = 0; i < len; i++) copy[i] = items[i];
+    for (hi_int i = 0; i < other_len; i++) copy[len + i] = other_items[i];
+    return copy;
+}
+
+hi_slist hi_slist_concat_fields(hi_int len, const char **items, hi_int other_len,
+                                const char **other_items) {
+    hi_slist out;
+    out.len = len + other_len;
+    out.items = hi_slist_concat_ptr(len, items, other_len, other_items);
+    return out;
+}
+
+hi_int *hi_list_distinct_ptr(hi_int len, hi_int *items, hi_int *out_len) {
+    hi_int *copy = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
+    hi_int count = 0;
+    for (hi_int i = 0; i < len; i++) {
+        int seen = 0;
+        for (hi_int j = 0; j < count && !seen; j++) {
+            if (copy[j] == items[i]) seen = 1;
+        }
+        if (!seen) copy[count++] = items[i];
+    }
+    *out_len = count;
+    return copy;
+}
+
+hi_ilist hi_list_distinct_fields(hi_int len, hi_int *items) {
+    hi_ilist out;
+    out.items = hi_list_distinct_ptr(len, items, &out.len);
+    return out;
+}
+
+const char **hi_slist_distinct_ptr(hi_int len, const char **items, hi_int *out_len) {
+    const char **copy = (const char **)malloc(sizeof(const char *) * (size_t)(len > 0 ? len : 1));
+    if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
+    hi_int count = 0;
+    for (hi_int i = 0; i < len; i++) {
+        int seen = 0;
+        for (hi_int j = 0; j < count && !seen; j++) {
+            if (strcmp(copy[j], items[i]) == 0) seen = 1;
+        }
+        if (!seen) copy[count++] = items[i];
+    }
+    *out_len = count;
+    return copy;
+}
+
+hi_slist hi_slist_distinct_fields(hi_int len, const char **items) {
+    hi_slist out;
+    out.items = hi_slist_distinct_ptr(len, items, &out.len);
+    return out;
+}
+
 typedef struct {
     int is_err;
     const char *value;
