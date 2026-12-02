@@ -9633,6 +9633,32 @@ impl<'a> Generator<'a> {
                 ));
                 Ok((out, "i8*".to_string()))
             }
+            // `.padStart(n, fill)` / `.padEnd(n, fill)`（`text.md:27-28`）：
+            // `fill` 的缺省值是空格——缺实参时在这里发一个 `" "` 常量，
+            // 与 C 侧同一判断（运行时不替调用方猜缺省）。
+            ("i8*", method @ ("padStart" | "padEnd")) => {
+                let width = if args.is_empty() {
+                    "0".to_string()
+                } else {
+                    self.method_arg_as(args, 0, "i64", "padStart / padEnd 需要目标长度")?
+                };
+                let fill = if args.len() >= 2 {
+                    self.method_arg(args, 1, "padStart / padEnd 的填充文本")?
+                } else {
+                    self.text_constant(" ")
+                };
+                let function = if method == "padStart" {
+                    "hi_str_pad_start"
+                } else {
+                    "hi_str_pad_end"
+                };
+                self.declare(&format!("declare i8* @{function}(i8*, i64, i8*)"));
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i8* @{function}(i8* {receiver_code}, i64 {width}, i8* {fill})"
+                ));
+                Ok((out, "i8*".to_string()))
+            }
             // `Err(e)` 绑定的 `e` 就是文本本身（C 后端同口径），`message()` 恒等。
             ("i8*", "message") => Ok((receiver_code, "i8*".to_string())),
             // `JsonError` 的 `message()`：就是它的 `message` 字段（C 侧同一张表）。

@@ -3518,6 +3518,19 @@ impl Generator {
                         if has_to { 1 } else { 0 }
                     )
                 }
+                // `.padStart(n, fill)` / `.padEnd(n, fill)`（`text.md:27-28`）：
+                // `fill` 的缺省值是空格（文档写 `fill: String = " "`）——
+                // 实参缺省时由这里补上文本常量，运行时不替调用方猜缺省。
+                ("const char*", "padStart") => {
+                    let width = if args.is_empty() { "0".to_string() } else { arg0.clone() };
+                    let fill = if args.len() >= 2 { arg1 } else { "\" \"".to_string() };
+                    format!("hi_str_pad_start({value}, {width}, {fill})")
+                }
+                ("const char*", "padEnd") => {
+                    let width = if args.is_empty() { "0".to_string() } else { arg0.clone() };
+                    let fill = if args.len() >= 2 { arg1 } else { "\" \"".to_string() };
+                    format!("hi_str_pad_end({value}, {width}, {fill})")
+                }
                 // `hi_ilist` 的 `.to(.list)`：迭代管道的结果本来就是列表，恒等。
                 ("hi_ilist", "to") => value.clone(),
                 // 文本**没有** `.isEmpty`：`text.md` 没有登记（`isEmpty` 只挂在

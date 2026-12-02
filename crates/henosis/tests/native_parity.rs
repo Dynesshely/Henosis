@@ -4461,3 +4461,33 @@ print("héllo".count(.inGrapheme))
     );
     run_three_way("text-slice", src);
 }
+
+/// `text.md:27-28` 的 `padStart(n, fill)` / `padEnd(n, fill)`：长度按 **grapheme
+/// （码点）** 计，`fill` 取首个码点重复，**缺省 fill 是空格**。
+///
+/// 三条容易做错的地方都在用例里钉着：
+/// - 缺省 fill（`"5".padStart(10)` 是九个空格 + 5，不是补 "0" 也不是不补）；
+/// - 目标长度已经够时**原样返回、不截断**（`"hello".padEnd(2, "-")` → hello）；
+/// - `fill` 是**多字节**时按码点数（`"é".padEnd(3, "é")` → ééé，不是字节数）。
+#[test]
+fn text_pad_runs_three_way() {
+    let src = r#"print("5".padStart(3, "0"))
+print("5".padStart(10))
+print("5".padEnd(3, "-"))
+print("hello".padEnd(2, "-"))
+print("hello".padEnd(10))
+print("".padStart(3, "ab"))
+print("x".padStart(4, ""))
+print("héllo".padStart(6))
+print("é".padEnd(3, "é"))
+print("5".padStart(0))
+"#;
+    // 解释器基准先钉死：三路一致还不够，**一致地错**也是三路一致。
+    let expected = "005\n         5\n5--\nhello\nhello     \naaa\n   x\n héllo\nééé\n5\n";
+    assert_eq!(
+        henosis::eval::run(src).expect("解释器执行失败"),
+        expected,
+        "padStart / padEnd 的解释器基准变了"
+    );
+    run_three_way("text-pad", src);
+}
