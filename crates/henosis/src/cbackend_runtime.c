@@ -377,6 +377,36 @@ void hi_print_ilist(hi_ilist list) {
     hi_print_str("]");
 }
 
+/* ---- 列表（元素是整数列表）----
+ * `Iter.chunk(n) -> Iter<List<T>>`（`iter.md:24`）物化后的表示：每块是一个
+ * **独立的** hi_ilist（复制，不是指向源数组的切片——与 `for` 循环那条
+ * `emit_chunk_loop` 同口径）。以前 C 侧没有嵌套列表的表示，chunk 只在
+ * `for` 里被消费；这个类型把块列表也补上。 */
+typedef struct {
+    hi_int len;
+    hi_ilist *items;
+} hi_illist;
+
+void hi_print_illist(hi_illist list) {
+    hi_print_str("[");
+    for (hi_int i = 0; i < list.len; i++) {
+        if (i > 0) hi_print_str(", ");
+        hi_print_ilist(list.items[i]);
+    }
+    hi_print_str("]");
+}
+
+/* 字段版，供 LLVM 后端使用（结构体按值跨运行时边界会踩 Windows x64 ABI，
+ * 与 hi_print_ilist_fields 同一条理由）。 */
+void hi_print_illist_fields(hi_int len, hi_ilist *items) {
+    hi_print_str("[");
+    for (hi_int i = 0; i < len; i++) {
+        if (i > 0) hi_print_str(", ");
+        hi_print_ilist(items[i]);
+    }
+    hi_print_str("]");
+}
+
 hi_int hi_ilist_sum(hi_ilist list) {
     hi_int total = 0;
     for (hi_int i = 0; i < list.len; i++) total += list.items[i];
@@ -926,6 +956,22 @@ hi_ilist hi_list_filter_fields(hi_int len, hi_int *items, hi_int (*f)(hi_int)) {
     return result;
 }
 
+/* takeWhile：首个不满足处停止（`iter.md` 的 `it.takeWhile(p)`）。
+ * 后端把迭代管道按急切求值实现，所以它就是对前缀的一次拷贝。 */
+hi_ilist hi_list_takewhile_fields(hi_int len, hi_int *items, hi_int (*f)(hi_int)) {
+    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
+    hi_int count = 0;
+    for (hi_int i = 0; i < len; i++) {
+        if (!f(items[i])) break;
+        out[count++] = items[i];
+    }
+    hi_ilist result;
+    result.len = count;
+    result.items = out;
+    return result;
+}
+
 hi_int hi_list_fold_fields(hi_int len, hi_int *items, hi_int init, hi_int (*f)(hi_int, hi_int)) {
     hi_int acc = init;
     for (hi_int i = 0; i < len; i++) acc = f(acc, items[i]);
@@ -946,6 +992,18 @@ hi_int *hi_list_filter(hi_int len, hi_int *items, hi_int (*f)(hi_int), hi_int *o
     if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
     hi_int count = 0;
     for (hi_int i = 0; i < len; i++) if (f(items[i])) out[count++] = items[i];
+    *out_len = count;
+    return out;
+}
+
+hi_int *hi_list_takewhile(hi_int len, hi_int *items, hi_int (*f)(hi_int), hi_int *out_len) {
+    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
+    hi_int count = 0;
+    for (hi_int i = 0; i < len; i++) {
+        if (!f(items[i])) break;
+        out[count++] = items[i];
+    }
     *out_len = count;
     return out;
 }
@@ -1453,6 +1511,36 @@ hi_ilist hi_list_drop_fields(hi_int len, hi_int *items, hi_int count) {
     result.len = rest;
     result.items = out;
     return result;
+}
+
+/* chunk(n) -> List<List<Integer>>：每块复制一份，末块可短。
+ * n <= 0 夹到 1（与解释器 `Step::Chunk((*n).max(1))` 同一条口径）。 */
+hi_illist hi_list_chunk_fields(hi_int len, hi_int *items, hi_int size) {
+    if (size <= 0) size = 1;
+    hi_int chunks = len > 0 ? (len + size - 1) / size : 0;
+    hi_illist out;
+    out.len = chunks;
+    out.items = (hi_ilist *)malloc(sizeof(hi_ilist) * (size_t)(chunks > 0 ? chunks : 1));
+    if (!out.items) { fputs("内存分配失败\n", stderr); exit(1); }
+    for (hi_int c = 0; c < chunks; c++) {
+        hi_int from = c * size;
+        hi_int to = from + size;
+        if (to > len) to = len;
+        hi_int count = to - from;
+        hi_int *block = (hi_int *)malloc(sizeof(hi_int) * (size_t)(count > 0 ? count : 1));
+        if (!block) { fputs("内存分配失败\n", stderr); exit(1); }
+        for (hi_int i = 0; i < count; i++) block[i] = items[from + i];
+        out.items[c].len = count;
+        out.items[c].items = block;
+    }
+    return out;
+}
+
+/* 指针版，供 LLVM 后端使用（元素数组 + 长度）。 */
+hi_ilist *hi_list_chunk_ptr(hi_int len, hi_int *items, hi_int size, hi_int *out_len) {
+    hi_illist chunks = hi_list_chunk_fields(len, items, size);
+    *out_len = chunks.len;
+    return chunks.items;
 }
 
 hi_ilist hi_list_repeat(hi_int value, hi_int count) {

@@ -5002,6 +5002,15 @@ impl<'a> Generator<'a> {
                     }
                     // 列表：打印器按「拆开的长度 + 元素指针」取参（结构体按值传参会踩
                     // Windows x64 的 ABI，见 0019 / cbackend_runtime.c 的注释）。
+                    // 块列表（chunk 的物化结果）：运行时按嵌套形状印成
+                    // `[[1, 2], [3, 4], [5]]`，与 C 侧 hi_print_illist 同一份语义。
+                    "%hi_illist" => {
+                        let (len, items, _) = self.list_parts("%hi_illist", &code)?;
+                        self.declare("declare void @hi_print_illist_fields(i64, %hi_ilist*)");
+                        self.line(format!(
+                            "call void @hi_print_illist_fields(i64 {len}, %hi_ilist* {items})"
+                        ));
+                    }
                     "%hi_ilist" | "%hi_slist" => {
                         let element_ty = if ty == "%hi_ilist" { "i64" } else { "i8*" };
                         let function = if ty == "%hi_ilist" {
@@ -9033,6 +9042,8 @@ impl<'a> Generator<'a> {
         let element_ty = match aggregate {
             "%hi_ilist" => "i64",
             "%hi_slist" => "i8*",
+            // 块列表：元素是整数列表（chunk 的产物）。
+            "%hi_illist" => "%hi_ilist",
             // 值槽列表：元素是带标签的 %hi_val（与 C 侧 hi_vlist 同形）。
             "%hi_vlist" => "%hi_val",
             other => {
@@ -10290,7 +10301,7 @@ impl<'a> Generator<'a> {
             // 三个算子都只接受**不捕获**的 lambda：运行时的回调类型
             // （`hi_int (*)(hi_int)`）没有环境参数，捕获环境的闭包要另造入口
             // （新 ADR 的事）。这里明确报错，不做「传 null 环境」那种静默降级。
-            ("%hi_ilist", "map" | "filter") => {
+            ("%hi_ilist", "map" | "filter" | "takeWhile") => {
                 let Some(argument) = args.first() else {
                     return Err(format!("{name} 需要一个 lambda 实参"));
                 };
@@ -10304,10 +10315,10 @@ impl<'a> Generator<'a> {
                 let callback = self.emit_callback(&argument.value, &["i64"], "i64", name)?;
                 let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
                 let out_len = self.out_param("i64");
-                let function = if name == "map" {
-                    "hi_list_map"
-                } else {
-                    "hi_list_filter"
+                let function = match name {
+                    "map" => "hi_list_map",
+                    "takeWhile" => "hi_list_takewhile",
+                    _ => "hi_list_filter",
                 };
                 self.declare(&format!(
                     "declare i64* @{function}(i64, i64*, i64 (i64)*, i64*)"
@@ -10387,6 +10398,46 @@ impl<'a> Generator<'a> {
                     self.build_sequence("%hi_ilist", &[("i64", &real_len), ("i64*", &copied)]),
                     "%hi_ilist".to_string(),
                 ))
+            }
+            // `chunk(n) -> Iter<List<T>>`（`iter.md:24`）：物化成块列表
+            // `%hi_illist`，每块是**新分配**的 `%hi_ilist`（复制，不是切片）。
+            ("%hi_ilist", "chunk") => {
+                let size = match args.first() {
+                    Some(argument) => {
+                        let (code, ty) = self.emit_value(&argument.value)?;
+                        // 与 C 侧同一条判据、同一句文案（解释器是运行期拒绝）。
+                        if ty != "i64" {
+                            return Err("chunk 需要整数".to_string());
+                        }
+                        self.promote(code, &ty, "i64")?
+                    }
+                    None => return Err("chunk 需要整数".to_string()),
+                };
+                let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
+                let out_len = self.scratch("i64");
+                self.declare("declare %hi_ilist* @hi_list_chunk_ptr(i64, i64*, i64, i64*)");
+                let chunks = self.temp();
+                self.line(format!(
+                    "{chunks} = call %hi_ilist* @hi_list_chunk_ptr(i64 {len}, i64* {items}, i64 {size}, i64* {out_len})"
+                ));
+                let real_len = self.temp();
+                self.line(format!("{real_len} = load i64, i64* {out_len}"));
+                Ok((
+                    self.build_sequence(
+                        "%hi_illist",
+                        &[("i64", &real_len), ("%hi_ilist*", &chunks)],
+                    ),
+                    "%hi_illist".to_string(),
+                ))
+            }
+            // `chunk(…).to(.list)`：块列表已物化，.list 是恒等。
+            ("%hi_illist", "to") => {
+                let option = self.method_option(args, 0, "to")?;
+                if option == "list" {
+                    Ok((receiver_code, "%hi_illist".to_string()))
+                } else {
+                    Err(format!("ir_to_llvm 不支持块列表上的 .to(.{option})（只有 .list）"))
+                }
             }
             // ---- 字符串列表 ----
             ("%hi_slist", "sorted" | "clone") => {
@@ -11144,6 +11195,9 @@ impl<'a> Generator<'a> {
         // 按需登记会在某个分支漏掉一处，报出来的是 `unknown type name`。
         out.push_str("%hi_ilist = type { i64, i64* }\n");
         out.push_str("%hi_slist = type { i64, i8** }\n");
+        // 块列表：`chunk` 的物化结果（元素是整数列表）。布局与 C 侧
+        // `hi_illist` 逐字段一致（见 cbackend_runtime.c）。
+        out.push_str("%hi_illist = type { i64, %hi_ilist* }\n");
         // Map / 值槽 / 可选值 / 共享单元：逐字段对齐 `cbackend_runtime.c`
         // （`hi_map` / `hi_val` / `hi_opt_int` / `hi_cell`）。
         // 运行时是同一份 C 文件，表示必须也是同一份——按值传结构体会踩 Windows x64
