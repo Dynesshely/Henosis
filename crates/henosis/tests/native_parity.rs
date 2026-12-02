@@ -4023,6 +4023,52 @@ print(xs.max() ?? 0)
     run_three_way("list-aggregates", src);
 }
 
+/// `list.md` 的取值 / 切片 / 拼接 / 去重（第 2 批）：`get` / `slice` / `concat` / `distinct`。
+///
+/// 与第 1 批同一处根因（列表方法只有 `emit_call` 里那一个 match），但这一批**还要补判型**：
+/// `get -> T?`、`slice` / `concat` / `distinct -> List<T>` 都是泛型 / 可空，共享表
+/// （按 docs 原文翻 C 类型）答 `None`，必须在 `method_return` 里按接收者补上。
+///
+/// 判型没补的后果正是 `get` 那两条 `??`：左值判不成可空聚合，`??` 会走
+/// 「非空值直接取左」，右值被整个丢掉——发码对、外围错。
+///
+/// 边界：`get` 越界给 `null`（不是崩溃）；`slice` 两侧钳制，反向区间给空表
+/// （解释器口径：`from = min(from, to)`）；`distinct` 保首次出现顺序。
+#[test]
+fn list_access_members_run_three_way() {
+    let src = r#"let xs = [3, 1, 2]
+print(xs.get(0))
+print(xs.get(99))
+print([].get(0))
+print(xs.slice(1, 3))
+print(xs.slice(0, 99))
+print(xs.slice(3, 1))
+print(xs.slice(2))
+print(xs.slice())
+print([].slice(0, 5))
+print(xs.concat([9]))
+print([].concat([1]))
+print([1, 1, 2, 1].distinct())
+print([].distinct())
+print(xs.get(99) ?? 0)
+print(xs.get(0) ?? 0)
+let s: List<String> = ["b", "a", "b"]
+print(s.get(1))
+print(s.get(9))
+print(s.slice(0, 2))
+print(s.concat(["z"]))
+print(s.distinct())
+"#;
+    // 解释器基准先钉死：三路一致还不够，**一致地错**也是三路一致。
+    let expected = "3\nnull\nnull\n[1, 2]\n[3, 1, 2]\n[]\n[2]\n[3, 1, 2]\n[]\n[3, 1, 2, 9]\n[1]\n[1, 2]\n[]\n0\n3\na\nnull\n[b, a]\n[b, a, b, z]\n[b, a]\n";
+    assert_eq!(
+        henosis::eval::run(src).expect("解释器执行失败"),
+        expected,
+        "列表取值 / 变换成员的解释器基准变了"
+    );
+    run_three_way("list-access", src);
+}
+
 /// `product` / `mean` 只接数值列表：字符串列表在解释器是**运行期**拒绝
 /// （"product 需要整数列表" / "mean 需要数值列表"），两个后端在编译期就拒绝，
 /// 措辞照抄解释器——四路同一个结论，不是「后端没做」。

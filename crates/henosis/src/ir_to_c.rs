@@ -3482,6 +3482,71 @@ impl Generator {
                     return Err("product 需要整数列表".to_string())
                 }
                 ("hi_slist", "mean") => return Err("mean 需要数值列表".to_string()),
+                // ---- `list.md` 的取值 / 切片 / 拼接 / 去重（18 / 23 / 24 / 26 行）----
+                // `get` 越界给**可空聚合的无值**（不是崩溃、也不是元素零值）；
+                // `slice` 左闭右开、两侧钳制；`distinct` 按首次出现保序。
+                ("hi_ilist", "get") => {
+                    if arg0.is_empty() {
+                        return Err("get 需要整数下标".to_string());
+                    }
+                    format!("hi_list_get_fields({value}.len, {value}.items, {arg0})")
+                }
+                ("hi_slist", "get") => {
+                    if arg0.is_empty() {
+                        return Err("get 需要整数下标".to_string());
+                    }
+                    format!("hi_slist_get_fields({value}.len, {value}.items, {arg0})")
+                }
+                // 解释器的 `slice` 对缺省实参有定义（缺 from 按 0、缺 to 按长度），
+                // 后端照抄——少给实参是**同样的切片**，不是错误。
+                ("hi_ilist", "slice") => {
+                    let from = if arg0.is_empty() { "0".to_string() } else { arg0.clone() };
+                    let to = if arg1.is_empty() {
+                        format!("{value}.len")
+                    } else {
+                        arg1.clone()
+                    };
+                    format!("hi_list_slice_fields({value}.len, {value}.items, {from}, {to})")
+                }
+                ("hi_slist", "slice") => {
+                    let from = if arg0.is_empty() { "0".to_string() } else { arg0.clone() };
+                    let to = if arg1.is_empty() {
+                        format!("{value}.len")
+                    } else {
+                        arg1.clone()
+                    };
+                    format!("hi_slist_slice_fields({value}.len, {value}.items, {from}, {to})")
+                }
+                ("hi_ilist", "concat") | ("hi_slist", "concat") => {
+                    if arg0.is_empty() {
+                        return Err("concat 需要列表".to_string());
+                    }
+                    // 实参必须是**同一种列表**：类型对不上时明确报出来，而不是让
+                    // clang 在结构体赋值处报一句离根因两跳的 incompatible type。
+                    if let Some(other_ty) = self.value_ctype_opt(&args[0].value) {
+                        if other_ty != receiver_ty {
+                            return Err(format!(
+                                "concat 需要同类型的列表（接收者是 {receiver_ty}，实参是 {other_ty}）"
+                            ));
+                        }
+                    }
+                    // 实参只求值一次：先落临时量再取字段。
+                    let holder = self.fresh_temp();
+                    let function = if receiver_ty == "hi_ilist" {
+                        "hi_list_concat_fields"
+                    } else {
+                        "hi_slist_concat_fields"
+                    };
+                    format!(
+                        "({{ {receiver_ty} {holder} = {arg0}; {function}({value}.len, {value}.items, {holder}.len, {holder}.items); }})"
+                    )
+                }
+                ("hi_ilist", "distinct") => {
+                    format!("hi_list_distinct_fields({value}.len, {value}.items)")
+                }
+                ("hi_slist", "distinct") => {
+                    format!("hi_slist_distinct_fields({value}.len, {value}.items)")
+                }
                 // `Countable`：`list.md:17` 登记 `xs.isEmpty() -> Boolean`（带括号）。
                 // 两种列表的布局都是 `{ len, items }`，判空只看 `len`——元素类型无关。
                 // 返回类型不用在这里记：判型走 `method_return` → `shared_method_c_type`
@@ -6540,6 +6605,17 @@ impl Generator {
             ("hi_ilist", "product") => Some("hi_int"),
             ("hi_ilist", "min") | ("hi_ilist", "max") => Some("hi_opt_int"),
             ("hi_slist", "min") | ("hi_slist", "max") => Some("hi_opt_str"),
+            // 取值与变换：`get -> T?` 落成对应的可空聚合；`slice` / `concat` /
+            // `distinct -> List<T>` 跟随接收者（文档的 `List<T>` 分不清稠密 / 稀疏，
+            // 共享表因此答 `None`，这里按接收者的 C 类型给唯一答案）。
+            ("hi_ilist", "get") => Some("hi_opt_int"),
+            ("hi_slist", "get") => Some("hi_opt_str"),
+            ("hi_ilist", "slice") | ("hi_ilist", "concat") | ("hi_ilist", "distinct") => {
+                Some("hi_ilist")
+            }
+            ("hi_slist", "slice") | ("hi_slist", "concat") | ("hi_slist", "distinct") => {
+                Some("hi_slist")
+            }
             ("hi_map", "keys") => Some("hi_slist"),
             ("hi_regex *", "isMatch") => Some("int"),
             ("hi_regex *", "findAll") => Some("hi_slist"),
