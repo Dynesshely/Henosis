@@ -12025,23 +12025,28 @@ fn is_result_aggregate(ty: &str) -> bool {
 
 /// `Ty::Result(ok, err)` → 聚合表示（按载荷选，与 C 后端同一判据）。
 ///
-/// 错误类型是判别依据里最稳的一维（`JsonError` / `TimeError` / `RegexError`），
-/// 先看它再看 Ok 载荷——只看「是 Result」不够：`Result<String, FsError>` 与
-/// `Result<String, JsonError>` 是两种不同的聚合。
+/// **聚合由 Ok 载荷决定，不由错误类型决定。**
+///
+/// 错误类型只说明「失败时带什么」，而聚合的第 1 个字段装的是**成功**时的载荷：
+/// `%hi_dt_result` 的该字段是 `%hi_datetime`，`%hi_result` 的是 `i64`。
+/// 先按错误类型判会把 `Result<Integer, TimeError>` 认成 `%hi_dt_result`——
+/// `Ok(2026)` 这个整数于是被要求装成 `%hi_datetime`，报「不支持的类型转换：
+/// %hi_result -> %hi_dt_result」。
+///
+/// `JsonError` 是唯一的例外方向：它**区分**文本载荷的两种聚合
+/// （`%hi_json_str_result` 与 `%hi_str_result`），所以在文本里要用它再分一层。
 fn result_aggregate_of_tys(ok: &Ty, err: &Ty) -> &'static str {
-    if let Ty::Named(name) = err {
-        match name.as_str() {
-            "JsonError" => return "%hi_json_result",
-            "TimeError" => return "%hi_dt_result",
-            "RegexError" => return "%hi_regex_result",
-            _ => {}
-        }
+    // `Result<String, JsonError>`（`Json.serialize`）装的是文本，聚合名与
+    // `%hi_json_result` 不同——**必须先按 Ok 判**，否则会选成「Json 树聚合」。
+    if matches!(ok, Ty::Text) && matches!(err, Ty::Named(name) if name == "JsonError") {
+        return "%hi_json_str_result";
     }
     match ok {
         Ty::Text => "%hi_str_result",
         Ty::Num => "%hi_fresult",
         Ty::Named(name) => match name.as_str() {
             "DateTime" => "%hi_dt_result",
+            "Duration" => "%hi_duration_result",
             "Regex" => "%hi_regex_result",
             "Json" => "%hi_json_result",
             _ => "%hi_result",
