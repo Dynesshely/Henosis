@@ -1146,7 +1146,7 @@ impl Generator {
         self.declared.clear();
         if matches!(entry_ret, Ty::Int) {
             // 退出码：与函数体的落 return 规则同形（末条表达式 / 块尾值 → return）。
-            self.emit_body_with_returns(body, mir, &entry_ret)?;
+            self.emit_body_with_returns(body, mir, &entry_ret, true)?;
         } else {
             // void 语义：块尾表达式求值后丢弃（不加 `return`——入口自己的
             // `return 0;` 紧跟其后）。入口里的裸 `return` 由 `emit_stmt`
@@ -1313,7 +1313,7 @@ impl Generator {
         // `self` 的 C 类型与方法签名里的那一份**同源**（同一个 `self_ty`）。
         // `super.m()` 把它当第一个实参传出去，类型因此必然与目标方法的形参一致。
         self.current_self_ctype = Some(self_ty.clone());
-        self.emit_body_with_returns(&method.body, mir, &crate::ir::Ty::Unknown)?;
+        self.emit_body_with_returns(&method.body, mir, &crate::ir::Ty::Unknown, true)?;
         self.current_self_ctype = None;
         self.current_return = None;
         self.indent = 0;
@@ -1415,7 +1415,7 @@ impl Generator {
             self.slot_types.insert(slot.0, param_ctypes[index].clone());
         }
         self.current_return = Some(ret.clone());
-        self.emit_body_with_returns(&closure.body, mir, &closure.ret)?;
+        self.emit_body_with_returns(&closure.body, mir, &closure.ret, true)?;
         self.current_return = None;
         if shadowed {
             self.indent -= 1;
@@ -1643,7 +1643,7 @@ impl Generator {
         self.indent += 1;
         let ret_ty = function.ret.clone();
         self.current_return = Some(ret.clone());
-        self.emit_body_with_returns(&function.body, mir, &ret_ty)?;
+        self.emit_body_with_returns(&function.body, mir, &ret_ty, true)?;
         self.current_return = None;
         // 兜底 `return <零值>;` 的判据与 lambda 不同：
         // **函数**只要 body.tail 有值就不补（`=> expr` 形态），语句块形态才补。
@@ -1661,11 +1661,20 @@ impl Generator {
 
     /// 函数体：块尾表达式与「末条 If/Block 里的表达式」都要落成 `return`——
     /// 这正是旧路径对 `fn f() { if c { a } else { b } }` 的处理方式。
+    ///
+    /// `terminate_void`：块末尾要不要补一句 `return;`（void 语义）。
+    ///
+    /// **只有函数 / 方法 / 闭包的体本身该补**。`if` 的分支块**不该补**——
+    /// 分支走完要回到分支之后的语句，补 `return;` 等于让分支提前返回。
+    ///
+    /// 这是「`after` 丢失」的真正根因（2026-12-02 实测）：分支体里挂着 `return;`，
+    /// 于是 `if true then print("mid") else print("other")` 之后的 `print("after")` 成了死代码。
     fn emit_body_with_returns(
         &mut self,
         block: &Block,
         mir: &Mir,
         ret: &Ty,
+        terminate_void: bool,
     ) -> Result<(), String> {
         // 末条是表达式语句时，它就是块的值 → 落成 `return`（旧路径对
         // `fn f() { if c { a } else { b } }` 就是这样生成的）。
@@ -1697,7 +1706,7 @@ impl Generator {
                 self.emit_return_value(value)?;
             }
         }
-        if void {
+        if void && terminate_void {
             self.line("return;".to_string());
         }
         Ok(())
@@ -1717,7 +1726,9 @@ impl Generator {
                 self.indent += 1;
                 self.line("{");
                 self.indent += 1;
-                self.emit_body_with_returns(then_block, mir, ret)?;
+                // 分支块**不补** `return;`：走完要回到分支之后的语句。
+                // 补了就是分支提前返回，分支后面的代码全成死代码（见本函数上方注释）。
+                self.emit_body_with_returns(then_block, mir, ret, false)?;
                 self.indent -= 1;
                 self.line("}");
                 self.indent -= 1;
@@ -1726,7 +1737,7 @@ impl Generator {
                     self.indent += 1;
                     self.line("{");
                     self.indent += 1;
-                    self.emit_body_with_returns(else_block, mir, ret)?;
+                    self.emit_body_with_returns(else_block, mir, ret, false)?;
                     self.indent -= 1;
                     self.line("}");
                     self.indent -= 1;
