@@ -1,0 +1,26 @@
+// if cond then <语句> else <语句>：分支是**语句**不是值
+//
+// 这个形状以前在两个原生后端上都错：
+// - C 生成 `(void)(hi_print_str("zero"); hi_nl(););` —— 不是合法 C 表达式；
+// - LLVM 在 void 函数里把分支块尾当成值返回点，分支之后的语句全成死代码。
+//
+// 语义基准是解释器的 `exec_if`：它对分支走 `exec_stmt`，
+// 语句能执行、值是 Unit。所以「两支都是语句」在语句位置合法，
+// 用在值位置则明确报错（见 check 的 if_branch_mix_errors）。
+
+fn report(n: Integer) -> None {
+    print("before")
+    if n == 0 then print("zero") else print("nonzero")
+    print("after")
+}
+
+report(0)
+report(3)
+
+// 值分支不受影响：它走 Value::If。
+fn size(n: Integer) -> Text {
+    if n > 3 then "big" else "small"
+}
+
+print(size(5))
+print(size(1))
