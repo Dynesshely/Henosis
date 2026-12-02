@@ -4614,3 +4614,43 @@ fn iter_chunk_rejects_non_integer_size() {
     let ll = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 后端必须拒绝非整数块大小");
     assert!(ll.contains("chunk 需要整数"), "LLVM 侧措辞变了：{ll}");
 }
+
+/// `Number.parse` / `Number.tryParse` 的原生腿。
+///
+/// 背景（2026-12-02）：解释器早就有这两个成员，`Number` 的实例方法
+/// （`abs` / `floor` / …）也都在两个原生后端里，**只有 `parse` / `tryParse`
+/// 这一对静态入口没接**——同一件事修了一半。C / LLVM 都报
+/// 「尚未支持内建调用 Number.parse（共享事实源说它返回 …）」。
+///
+/// 表示与 `Integer` 的同名成员逐项对应，只换载荷类型：
+///   - `parse`：`hi_result` → `hi_fresult`（`Result<Number, ParseError>`）；
+///   - `tryParse`：`hi_opt_int` → `hi_opt_float`（`Number?`，9d4aaf7 的打印器）。
+///
+/// 解析口径必须与解释器的 `str::parse::<f64>()` 一致，所以这一条同时钉住
+/// 几个 strtod 会比 Rust 宽的边界（十六进制浮点、`nan(...)`、下划线）。
+const NUMBER_PARSE: &str = r#"print(Number.tryParse("3.5"))
+print(Number.tryParse("xx"))
+print(Number.tryParse("xx") ?? 0.0)
+print(Number.parse("2.5"))
+print(Number.parse("xx"))
+switch Number.parse(" -1e3 ") {
+    Ok(v) => print(v)
+    Err(e) => print(e.message())
+}
+print(Number.parse(".5"))
+print(Number.parse("3."))
+print(Number.parse("nan"))
+print(Number.parse("0x10"))
+print(Number.tryParse("1_0"))
+"#;
+
+#[test]
+fn number_parse_and_try_parse_run_three_way() {
+    let expected = "3.5\nnull\n0.0\nOk(2.5)\nErr(无法解析数值: xx)\n-1000.0\nOk(0.5)\nOk(3.0)\nOk(NaN)\nErr(无法解析数值: 0x10)\nnull\n";
+    assert_eq!(
+        henosis::eval::run(NUMBER_PARSE).expect("解释器执行失败"),
+        expected,
+        "Number.parse / tryParse 的解释器基准变了"
+    );
+    run_three_way("number-parse", NUMBER_PARSE);
+}

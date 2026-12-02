@@ -1897,6 +1897,87 @@ void hi_print_fresult_fields(int is_err, double value, const char *error) {
     hi_print_fresult(result);
 }
 
+/* ---- Number.parse / Number.tryParse（十进制浮点）----
+ *
+ * 语义对齐解释器：`text_arg` 先 trim，再走 Rust 的 `str::parse::<f64>()`。
+ * 与整数那份（hi_parse_int64）同一套形状，差别只有两点：
+ *   - 这里是浮点（strtod），并**显式拒绝** Rust 不接受的写法（0x 前缀的十六进制、
+ *     nan(...) 带括号形式）——strtod 接受它们，放过就是「能跑但语义比解释器宽」；
+ *   - `parse` 的失败载荷是 `Result<Number, ParseError>`（hi_fresult），
+ *     `tryParse` 的失败是 `Number?` 的缺失（hi_opt_float）。 */
+static int hi_parse_f64(const char *text, hi_float *out) {
+    const char *begin = text;
+    const char *end = text + strlen(text);
+    while (begin < end && hi_is_ascii_space(*begin)) begin++;
+    while (end > begin && hi_is_ascii_space(end[-1])) end--;
+    if (begin == end) return 0;
+    const char *digits = begin;
+    if (*digits == '+' || *digits == '-') digits++;
+    if (digits == end) return 0;
+    /* Rust 不收十六进制浮点，strtod 收（"0x1p3" → 8.0）。 */
+    if (digits[0] == '0' && (digits + 1) < end && (digits[1] == 'x' || digits[1] == 'X')) {
+        return 0;
+    }
+    /* Rust 的 "nan" 后面不许带括号（strtod 的 "nan(...)" 会整段吃掉）。 */
+    if ((end - digits) > 3 && (digits[0] == 'n' || digits[0] == 'N') &&
+        (digits[1] == 'a' || digits[1] == 'A') && (digits[2] == 'n' || digits[2] == 'N') &&
+        digits[3] == '(') {
+        return 0;
+    }
+    size_t len = (size_t)(end - begin);
+    char *buffer = (char *)malloc(len + 1);
+    if (!buffer) {
+        fputs("内存分配失败\n", stderr);
+        exit(1);
+    }
+    memcpy(buffer, begin, len);
+    buffer[len] = '\0';
+    char *stop = NULL;
+    double value = strtod(buffer, &stop);
+    /* 必须把**整段**都吃掉：strtod 遇到第一个非法字符就停，剩下的部分不能不算错。 */
+    int ok = (stop == buffer + len);
+    free(buffer);
+    if (!ok) return 0;
+    *out = (hi_float)value;
+    return 1;
+}
+
+hi_fresult hi_parse_float_result(const char *text) {
+    hi_fresult result;
+    hi_float value = 0.0;
+    if (hi_parse_f64(text, &value)) {
+        result.is_err = 0;
+        result.value = value;
+        result.error = NULL;
+    } else {
+        result.is_err = 1;
+        result.value = 0.0;
+        result.error = hi_parse_error_text("无法解析数值: ", text);
+    }
+    return result;
+}
+
+hi_opt_float hi_parse_float_opt(const char *text) {
+    hi_opt_float option;
+    option.value = 0.0;
+    option.has = hi_parse_f64(text, &option.value);
+    return option;
+}
+
+/* 标量出参版本，供 LLVM 后端使用（0019：聚合返回值跨语言 ABI 不可靠）。 */
+void hi_parse_float_result_ptr(const char *text, int *is_err, double *value, const char **error) {
+    hi_fresult result = hi_parse_float_result(text);
+    *is_err = result.is_err;
+    *value = result.value;
+    *error = result.error;
+}
+
+void hi_parse_float_opt_ptr(const char *text, int *has, double *value) {
+    hi_opt_float option = hi_parse_float_opt(text);
+    *has = option.has;
+    *value = option.value;
+}
+
 hi_fresult hi_math_sqrt(double value) {
     hi_fresult result;
     if (value < 0.0) {

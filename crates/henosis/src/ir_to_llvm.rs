@@ -2750,6 +2750,15 @@ impl<'a> Generator<'a> {
                     Some(hint_ty) if hint_ty == "i64" && value_ty.starts_with('%') => {
                         value_ty.clone()
                     }
+                    // 可空浮点（`Number?`）与上一条同源：MIR 的槽类型只到载荷
+                    // （`Number.tryParse` 的签名里 `?` 已被 `stdlib_types` 剥掉 → `double`），
+                    // 而初值形态给出的是 `%hi_opt_float`。不反超的话
+                    // `let t = Number.tryParse("2.0")` 会声明成 `double` 后报
+                    // 「不支持的类型转换：%hi_opt_float -> double」。
+                    // 判据收窄成这一对，与 `ir_to_c::slot_ctype` 同一口径。
+                    Some(hint_ty) if hint_ty == "double" && value_ty == "%hi_opt_float" => {
+                        value_ty.clone()
+                    }
                     Some(ty) => ty,
                     None => value_ty.clone(),
                 };
@@ -5668,6 +5677,44 @@ impl<'a> Generator<'a> {
                 let out = self.temp();
                 self.line(format!("{out} = call i8* @hi_fs_current_directory()"));
                 (out, "i8*".to_string())
+            }
+            // ---- Number.parse / tryParse：与 Integer 同名同形，载荷换成浮点 ----
+            // 两个入口都在运行时里（以 `_ptr` 出参形态暴露，0019：聚合返回值跨语言不可靠）。
+            ("Number", "tryParse") => {
+                let text = self.builtin_arg(&rendered, 0, "i8*", "Number.tryParse 需要一个实参")?;
+                let has = self.out_param("i32");
+                let value = self.out_param("double");
+                self.declare("declare void @hi_parse_float_opt_ptr(i8*, i32*, double*)");
+                self.line(format!(
+                    "call void @hi_parse_float_opt_ptr(i8* {text}, i32* {has}, double* {value})"
+                ));
+                let found = self.load_slot("i32", &has);
+                let payload = self.load_slot("double", &value);
+                (
+                    self.build_aggregate(
+                        "%hi_opt_float",
+                        &[
+                            (0, "i32".to_string(), found),
+                            (1, "double".to_string(), payload),
+                        ],
+                    ),
+                    "%hi_opt_float".to_string(),
+                )
+            }
+            ("Number", "parse") => {
+                let text = self.builtin_arg(&rendered, 0, "i8*", "Number.parse 需要一个文本实参")?;
+                let flag = self.out_param("i32");
+                let value = self.out_param("double");
+                let error = self.out_param("i8*");
+                self.declare("declare void @hi_parse_float_result_ptr(i8*, i32*, double*, i8**)");
+                self.line(format!(
+                    "call void @hi_parse_float_result_ptr(i8* {text}, i32* {flag}, double* {value}, i8** {error})"
+                ));
+                let payload = self.load_slot("double", &value);
+                (
+                    self.finish_result("%hi_fresult", &flag, "double", payload, &error),
+                    "%hi_fresult".to_string(),
+                )
             }
             // ---- Integer.parse：Result<Integer, ParseError> ----
             ("Integer", "parse") => {
@@ -11346,6 +11393,9 @@ fn builtin_return_text_to_llvm(text: &str) -> Option<String> {
         return match inner.trim() {
             "Integer" | "int" => Some("%hi_opt_int".to_string()),
             "String" => Some("%hi_opt_str".to_string()),
+            // `Number?`（`Number.tryParse` 的返回）：可空浮点聚合，与 C 侧的
+            // hi_opt_float 同形（9d4aaf7 的打印器）。
+            "Number" => Some("%hi_opt_float".to_string()),
             _ => None,
         };
     }

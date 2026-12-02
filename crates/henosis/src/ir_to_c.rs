@@ -4611,6 +4611,15 @@ impl Generator {
                 Some("hi_str_result") => "hi_print_str_result",
                 Some("hi_slist_result") => "hi_print_slist_result",
                 Some("hi_json_result") => "hi_print_json_result",
+                // `hi_fresult` 没有「整结构体」打印器，只有按字段展开的那一份
+                // （与 `Math.sqrt` 的上方特判同一入口）：`print(Number.parse(…))`。
+                // 落到下面的 `_ => "hi_print_int"` 就是「把聚合塞进 hi_int 形参」——
+                // 能过类型检查器的想象，但 clang 当场报 incompatible type。
+                Some("hi_fresult") => {
+                    return Ok(format!(
+                        "hi_print_fresult_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
+                    ))
+                }
                 Some("hi_float") => "hi_print_float",
                 Some("const char*") => "hi_print_str",
                 Some("int") => "hi_print_bool",
@@ -5261,6 +5270,15 @@ impl Generator {
         }
         match (mir_ty, inferred) {
             (Some(mir), Some(inferred)) if mir == "hi_int" && inferred != "hi_int" => {
+                Some(inferred)
+            }
+            // `Number?` 与 `Integer?` 是同一条：MIR 的槽类型只到**载荷**
+            // （`Number.tryParse` 的签名在 `stdlib_types` 里被剥掉 `?` 落成 `hi_float`），
+            // 可空聚合只出现在初值形态上。不许它反超的话，
+            // `let t = Number.tryParse("2.0")` 会声明成 `hi_float t = hi_parse_float_opt(…)`，
+            // C 侧报 incompatible type。判据刻意收窄成这一对，不做通用
+            // 「所有可空聚合都反超」——那会改变 `Process.get` 等既有产物的形状。
+            (Some(mir), Some(inferred)) if mir == "hi_float" && inferred == "hi_opt_float" => {
                 Some(inferred)
             }
             (Some(mir), _) => Some(mir),
@@ -7347,6 +7365,12 @@ impl Generator {
             // ---- Integer ----
             ("Integer", "parse") => format!("hi_parse_int_result({arg0})"),
             ("Integer", "tryParse") => format!("hi_parse_int_opt({arg0})"),
+            // ---- Number：与 Integer 同名同形，只把载荷换成浮点 ----
+            // `parse` 的 Result<Number, ParseError> 在 C 是 hi_fresult（Math.sqrt 同一种聚合），
+            // `tryParse` 的 Number? 是 hi_opt_float（9d4aaf7 的打印器，别绕开）。
+            // 运行时侧两个入口都直接对齐解释器的 trim + Rust f64 解析口径。
+            ("Number", "parse") => format!("hi_parse_float_result({arg0})"),
+            ("Number", "tryParse") => format!("hi_parse_float_opt({arg0})"),
             // ---- Math ----
             ("Math", "abs") => {
                 // 整数与浮点走不同运行时入口（与旧路径同口径：按实参类型选）。
@@ -7668,6 +7692,9 @@ impl Generator {
             ("Map", "from") => Some("hi_map"),
             ("Integer", "parse") => Some("hi_result"),
             ("Integer", "tryParse") => Some("hi_opt_int"),
+            // Number 的同名成员：返回类别与 Integer 只差载荷（hi_fresult / hi_opt_float）。
+            ("Number", "parse") => Some("hi_fresult"),
+            ("Number", "tryParse") => Some("hi_opt_float"),
             ("Math", "abs") => Some("hi_int"),
             ("Math", "sign") | ("Math", "gcd") => Some("hi_int"),
             ("Math", "round") | ("Math", "floor") | ("Math", "ceil") | ("Math", "trunc") => {
