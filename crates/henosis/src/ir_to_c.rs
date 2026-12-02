@@ -4360,6 +4360,23 @@ impl Generator {
         )
     }
 
+    /// 这个 C 类型是不是「长度存在第 0 槽」的容器（列表 / 映射族）。
+    ///
+    /// 语言层的 `.length` 在这些类型上**不是 C 字段访问**：运行时的布局是
+    /// `{ len, items… }`，生成侧把它翻成 `.len`。所以「这个字段叫什么、是什么类型」
+    /// 在同一条判据上，**判型侧（`field_ctype`）与生成侧（`emit_place`）必须共用这张表**。
+    ///
+    /// 只写在生成侧时，类型查询那条路（表达式位置取字段：`[1,2,3].length`、
+    /// `xs.length + 1`）会把 `.length` 当成「不认识的记录字段」判成 `None`，
+    /// 于是报「无法判断该值的 C 类型」——而生成侧明明知道怎么发。
+    /// 反过来只写在判型侧，就是「类型判得出、代码发不出」。两边同源才不会分裂。
+    fn container_length_ctype(ty: &str) -> bool {
+        matches!(
+            ty,
+            "hi_ilist" | "hi_slist" | "hi_vlist" | "hi_rlist" | "hi_entries" | "hi_map"
+        )
+    }
+
     /// 记录 / 类字段在 C 里的类型（按基座的布局查）。
     ///
     /// 字段读取（`r.flag`）的类型不能靠猜：Boolean 字段是 `int`，整数是 `hi_int`，
@@ -4391,6 +4408,18 @@ impl Generator {
                 "length" => Some("hi_int".to_string()),
                 _ => None,
             };
+        }
+        // 容器的 `.length`：语言层类型恒为 Integer（C 里是 `len` 字段）。
+        //
+        // 以前这一支只存在于生成侧（`emit_place`），判型侧没有，于是
+        // 「表达式位置取字段」这条查类型的路判不出：
+        // `print([1, 2, 3].length)`（字面量先落临时槽 → `Value::Sequence` 的类型分派）
+        // 和 `print(xs.length + 1)`（二元运算要先判「是不是文本拼接」）都报
+        // 「无法判断该值的 C 类型」。`print(xs.length)` 只是**碰巧**过了：
+        // 它对 `Value::Field` 的打印器选择有一条 `_ => hi_print_int` 的兜底。
+        // 判据与生成侧同一份：`container_length_ctype`。
+        if name == "length" && Self::container_length_ctype(&base_ty) {
+            return Some("hi_int".to_string());
         }
         // `MapEntry`：结构体字段是 `key` + `hi_val value`，但对外 `entry.value`
         // 的类型是 V（要按 V 拆箱，见 `emit_place` 的同一分支）。
@@ -8285,20 +8314,14 @@ impl Generator {
                 // 容器的 `.length` 在 C 里是 `len` 字段（槽 0）。`hi_entries` 同样是
                 // `{ len, keys, values }`——漏了它，`List<MapEntry<K, V>>` 形参的
                 // `xs.length` 会落成 `xs.length`，clang 报 `no member named 'length'`。
+                //
+                // 判据与**判型侧**（`field_ctype`）共用 `container_length_ctype`：
+                // 两处各写一份 `matches!` 就是本文件反复出现的「同一事实两份实现」，
+                // 而这次的缺陷正是其中一份（判型侧）漏了一整支。
                 if name == "length"
                     && base_ty
                         .as_deref()
-                        .map(|ty| {
-                            matches!(
-                                ty,
-                                "hi_ilist"
-                                    | "hi_slist"
-                                    | "hi_vlist"
-                                    | "hi_rlist"
-                                    | "hi_entries"
-                                    | "hi_map"
-                            )
-                        })
+                        .map(Self::container_length_ctype)
                         .unwrap_or(false)
                 {
                     return Ok(format!("{base}.len"));

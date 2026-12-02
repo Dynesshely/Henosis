@@ -3847,6 +3847,63 @@ fn text_length_is_rejected_three_way() {
     );
 }
 
+/// 容器字面量**直接**取 `.length`（`[1, 2, 3].length`）：三路一致。
+///
+/// 缺陷原貌（2026-12-02）：解释器 `3`、LLVM `3`，C 后端**拒绝**：
+/// `ir_to_c 无法判断该值的 C 类型 … Field(Field(Slot(SymbolId(0)), "length"))`。
+///
+/// 判据不是「字面量能不能取 length」，而是**同一条判据只写在了生成侧**：
+/// `.length` 在 C 里落成 `len` 字段，这条规则原先只在 `emit_place` 里，
+/// 判型侧 `field_ctype` 没有——于是凡是要**先查类型**的位置都判不出：
+///
+/// - `print([1, 2, 3].length)`：字面量先落临时槽，走 `Value::Sequence` 的类型分派；
+/// - `print(xs.length + 1)`：二元运算要先判「是不是文本拼接」——**先绑定也一样**，
+///   所以缺口与「字面量落位」无关（临时槽有机型：产物就是
+///   `hi_ilist hi_t1 = …; hi_print_int(hi_t1.len);`）；
+/// - `print(xs.length)` 只是**碰巧**过了：它对 `Value::Field` 的打印器选择有
+///   `_ => hi_print_int` 的兜底，恰好蒙对了整数字段。
+///
+/// 修法是把这条判据收敛成 `ir_to_c::container_length_ctype`，判型与生成共用同一份。
+#[test]
+fn container_literal_length_runs_three_way() {
+    let src = r#"record R { v: Integer }
+
+fn id(n: Integer) -> Integer => n
+
+print([1, 2, 3].length)
+print(["a", "b"].length)
+print({"a": 1}.length)
+print([1, 2].length + 10)
+print(id([1, 2, 3, 4].length))
+print([1, 2, 3].length == 3)
+print("n={[1, 2, 3].length}")
+
+let xs = [1, 2, 3]
+print(xs.length)
+print(xs.length + 1)
+print(R(v: 9).v + [7, 8].length)
+"#;
+    // 解释器基准先钉死：三路一致还不够，**一致地错**也是三路一致。
+    let expected = "3\n2\n1\n12\n4\ntrue\nn=3\n3\n4\n11\n";
+    assert_eq!(
+        henosis::eval::run(src).expect("解释器执行失败"),
+        expected,
+        "容器 .length 的解释器基准变了"
+    );
+    run_three_way("container-literal-length", src);
+    // 产物侧再钉一次「落位形状」：临时槽是容器，`.length` 落成 `.len`。
+    let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
+    let c = henosis::ir_to_c::compile(&mir).expect("C 代码生成失败");
+    assert!(
+        c.contains("hi_print_int(hi_t1.len);"),
+        "C 没有把 [1, 2, 3].length 落成临时槽的 .len：\n{c}"
+    );
+    assert!(
+        c.contains("hi_print_int((xs.len + 1));"),
+        "C 没有把 xs.length + 1 落成 .len（复合表达式里同样要判型）：\n{c}"
+    );
+}
+
 #[test]
 fn interface_default_is_not_inherited_across_an_unrelated_chain() {
     let src = "interface I {\n    fn twice() -> Text => \"t-default\"\n}\n\nclass Other implements I { }\nclass Base { }\nclass S extends Base { }\n\nprint(S().twice())\n";
