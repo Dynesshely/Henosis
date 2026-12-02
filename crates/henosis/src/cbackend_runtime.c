@@ -728,6 +728,31 @@ char *hi_str_grapheme(const char *text, hi_int index) {
     return slot;
 }
 
+/* `.startsWith(p)` / `.endsWith(p)` / `.contains(p)`：**字面**前缀 / 后缀 / 子串
+ * （`text.md:23-25`），与解释器的 `str::starts_with` / `ends_with` / `contains`
+ * 同一语义（空串恒真）。返回语言层 Boolean——C 的 `int`，不是 `hi_int`
+ * （打印器按类型分开：`hi_print_bool` 印 true/false）。 */
+int hi_str_starts_with(const char *text, const char *prefix) {
+    if (!text) text = "";
+    if (!prefix) prefix = "";
+    return strncmp(text, prefix, strlen(prefix)) == 0;
+}
+
+int hi_str_ends_with(const char *text, const char *suffix) {
+    if (!text) text = "";
+    if (!suffix) suffix = "";
+    size_t len = strlen(text);
+    size_t n = strlen(suffix);
+    if (n > len) return 0;
+    return memcmp(text + len - n, suffix, n) == 0;
+}
+
+int hi_str_contains(const char *text, const char *needle) {
+    if (!text) text = "";
+    if (!needle) needle = "";
+    return strstr(text, needle) != NULL;
+}
+
 
 /* ---- 定长空列表 [ ... n ] ----
  * 长度在运行时才确定，因此不能用静态数组，只能分配一段零初始化内存。 */

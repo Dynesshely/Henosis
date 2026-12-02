@@ -9568,6 +9568,23 @@ impl<'a> Generator<'a> {
                 ));
                 Ok((out, "i8*".to_string()))
             }
+            // `.startsWith(p)` / `.endsWith(p)` / `.contains(p)`：字面前缀 / 后缀 /
+            // 子串（`text.md:23-25`），与 C 侧同一份运行时。返回语言层 Boolean，
+            // LLVM 侧就是 `i32`（与 `isEmpty` 同一个表示）。
+            ("i8*", "startsWith" | "endsWith" | "contains") => {
+                let needle = self.method_arg(args, 0, "需要有一个字符串实参")?;
+                let function = match name {
+                    "startsWith" => "hi_str_starts_with",
+                    "endsWith" => "hi_str_ends_with",
+                    _ => "hi_str_contains",
+                };
+                self.declare(&format!("declare i32 @{function}(i8*, i8*)"));
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i32 @{function}(i8* {receiver_code}, i8* {needle})"
+                ));
+                Ok((out, "i32".to_string()))
+            }
             // `Err(e)` 绑定的 `e` 就是文本本身（C 后端同口径），`message()` 恒等。
             ("i8*", "message") => Ok((receiver_code, "i8*".to_string())),
             // `JsonError` 的 `message()`：就是它的 `message` 字段（C 侧同一张表）。
