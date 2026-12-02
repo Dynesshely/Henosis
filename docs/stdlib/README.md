@@ -54,6 +54,11 @@
 
 15 个模块全部落地（实现状态见 [0009](../decisions/0009-stdlib-implementation.md) 与后续 ADR）。
 
+> **写示例时不要 `import`。** 花括号点名某个 `@std/*` 模块成员的写法只会被解析，
+> 运行期不产生任何绑定（`ir.rs` 把 `ImportBinding` 归为 `DeclOnly`），调 `read(...)` 会报「未定义的函数」。
+> `Fs` / `Net` / `Process` / `Url` / `Json` 这些**内建门面名本来就在作用域里**，直接 `Fs.read(...)`。
+> 本目录下的示例都是在 `henosis.exe run` 里实跑过的；改示例就要重跑。
+
 | 模块 | 层 | 实现 |
 |---|---|---|
 | [integer](core/integer.md) | core | ✅ `Integer.parse` / `tryParse` |
@@ -67,7 +72,7 @@
 | [regex](core/regex.md) | core | ✅ 绑定 `regex` crate，见 0010 |
 | [json](core/json.md) | core | ✅ 自研，见 0010 |
 | [log](core/log.md) | core | ✅ 四级 + 结构化字段，见 0015 |
-| [fs](std/fs.md) | std | ✅ 19 个函数（含 `join` / `basename` / `dirname` / `extension` / `currentDirectory`，见 0012） |
-| [net](std/net.md) | std | 🟡 旧 API（`Net.get/post/put/delete`）可用；`fetch`/`Url`/`Header`/`Response` 未实现，差距见 [0030](../decisions/0030-net-api.md) |
-| [process](std/process.md) | std | ✅ 10 个函数（含 `get` / `platform` / `architecture`）；`cwd` / `chdir` / `env.*` 仍是设计（见该文「待定」） |
-| [test](std/test.md) | std | ✅ `test` / `property` / `snapshot`，见 0018 |
+| [fs](std/fs.md) | std | ✅ 14 个可调用成员（`read` / `write` / `append` / `exists` / `isFile` / `isDirectory` / `remove` / `mkdir` / `list` / `join` / `basename` / `dirname` / `extension` / `currentDirectory`）；`walk` / `stat` / `move` / `removeAll` / `open` / `readBytes` / `writeBytes` 与 `Path` 类型未实现（见该文「当前实现」） |
+| [net](std/net.md) | std | 🟡 **解释器已可用**：`fetch(Request)` / `Net.get` / `Url.parse` / `Url.join` / `Url.query` / `Header.*` / `Response.text` 都实测跑通；缺 `resolve` / `Response.stream` / `.pinned` TLS（P2/P3），两个原生后端在编译期明确报错（见 [0030](../decisions/0030-net-api.md) D8） |
+| [process](std/process.md) | std | 🟡 `get` / `platform` / `architecture` 三路一致；`Process.run(program, args)` / `set` / `environment` / `args` / `exit` 仅解释器。`Command` 记录、`spawn` / `kill` / `cwd` / `chdir` / `env.*` 仍是设计（见该文「当前实现」与「待定」） |
+| [test](std/test.md) | std | 🟡 `test` / `assert` / `property` / `snapshot` 可用；`assertNear` / `test … for` / `expect error` / `fail` / `builtIn.modules.replaced` 未实现（见该文「当前实现」，设计见 0018） |
