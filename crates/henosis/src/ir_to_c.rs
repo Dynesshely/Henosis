@@ -3506,6 +3506,18 @@ impl Generator {
                 // 找不到是 `null`，绝不是 -1 哨兵。落 `hi_opt_int`（判型见
                 // `method_return` 的手写条目：文档的 `Integer?` 共享表答 None）。
                 ("const char*", "indexOf") => format!("hi_str_index_of({value}, {arg0})"),
+                // `.slice(from, to)`（`text.md:17`）：**grapheme 下标、左闭右开**，
+                // 不是字节下标。省略 `to` 切到末尾：用 has_to 标志告诉运行时，
+                // 不能拿 -1 当哨兵（显式 -1 在解释器里给空串）。
+                ("const char*", "slice") => {
+                    let has_to = args.len() >= 2;
+                    let from = if args.is_empty() { "0".to_string() } else { arg0.clone() };
+                    let to = if has_to { arg1 } else { "0".to_string() };
+                    format!(
+                        "hi_str_slice({value}, {from}, {to}, {})",
+                        if has_to { 1 } else { 0 }
+                    )
+                }
                 // `hi_ilist` 的 `.to(.list)`：迭代管道的结果本来就是列表，恒等。
                 ("hi_ilist", "to") => value.clone(),
                 // 文本**没有** `.isEmpty`：`text.md` 没有登记（`isEmpty` 只挂在

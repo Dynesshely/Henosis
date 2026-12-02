@@ -738,6 +738,48 @@ static size_t hi_str_step(const char *text, size_t at) {
     return width;
 }
 
+/* `.slice(from, to)`（`text.md:17`）：**grapheme（码点）下标、左闭右开**。
+ *
+ * 绝不按字节切：`.inByte` / `.inGrapheme` 的分工是 `count` 的语义，
+ * `slice` 的下标与 `grapheme(i)` 同一个口径（解释器 `chars[from..to]`，
+ * grapheme 按码点近似，见 `hi_str_count_grapheme` 的同一段说明）。
+ *
+ * 边界照解释器：两侧钳制到 [0, 码点数]，反向区间给空串（`from = min(from, to)`）。
+ * 省略 `to` 表示切到末尾——用 `has_to` 标志区分，**不拿 -1 当哨兵**：
+ * 显式传 -1 在解释器里是钳制到 0、给空串，和省略不是一回事。
+ * 结果放 fmt 池（与 trim / replace 同一套截断口径）。 */
+char *hi_str_slice(const char *text, hi_int from, hi_int to, int has_to) {
+    char *slot = hi_fmt_begin();
+    if (!text) return slot;
+    size_t len = strlen(text);
+    hi_int count = 0;
+    for (size_t i = 0; text[i];) {
+        i += hi_str_step(text, i);
+        count++;
+    }
+    if (!has_to) to = count;
+    if (from < 0) from = 0;
+    if (to < 0) to = 0;
+    if (to > count) to = count;
+    if (from > to) from = to;
+    size_t at = 0;
+    hi_int index = 0;
+    while (index < from && text[at]) {
+        at += hi_str_step(text, at);
+        index++;
+    }
+    size_t begin = at;
+    while (index < to && text[at]) {
+        at += hi_str_step(text, at);
+        index++;
+    }
+    size_t n = at - begin;
+    if (n >= HI_FMT_CAP) n = HI_FMT_CAP - 1;
+    memcpy(slot, text + begin, n);
+    slot[n] = '\0';
+    return slot;
+}
+
 /* `.startsWith(p)` / `.endsWith(p)` / `.contains(p)`：**字面**前缀 / 后缀 / 子串
  * （`text.md:23-25`），与解释器的 `str::starts_with` / `ends_with` / `contains`
  * 同一语义（空串恒真）。返回语言层 Boolean——C 的 `int`，不是 `hi_int`
