@@ -2169,6 +2169,37 @@ impl<'a> Lowerer<'a> {
         Ok(Block { stmts, tail })
     }
 
+    /// 把一个块按**值位置**下降：块尾的 `Stmt::Expr` 提升成块的值。
+    ///
+    /// `lower_block` 认的「块尾值」是**裸表达式节点**（`is_expression_kind`），
+    /// 而解析器把语句位置的表达式一律归成 `ExprStmt`——两条口径只在「块是值」
+    /// 的场合才需要对齐。早先只有 `lower_value` 的 `Block` 分支自己做这次提升，
+    /// 于是**块形态的 switch 分支**（`1 => { print("hi")\n [] }`）漏掉了：
+    ///
+    /// - C 后端自己能兜回来（`ir_to_c` 的 `value_ctype_opt` 从块尾值取类型前
+    ///   也走这条提升），于是 `hi` / `[]` 照常输出；
+    /// - LLVM 直接报「值位置 switch 分支 0 没有值（块尾为空）」。
+    ///
+    /// 同一份 MIR 两种结局，正是三路不一致的来源。提升现在只写这一份，
+    /// 值位置的块与块形态的 switch 分支都走它。
+    ///
+    /// **不要把它并回 `lower_block`**：同一个 `Block` 在函数体 / 循环体 / 语句
+    /// 位置共用，给语句位置凭空加一个 tail 会造出「循环有返回值」这类怪语义。
+    fn lower_block_with_tail(&mut self, node: &Node) -> R<Block> {
+        let mut block = self.lower_block(node)?;
+        // 块的最后一条语句若是 `Stmt::Expr`，它的值就是块的值（与 eval 的 exec_block
+        // 同口径）。解析器把 `{ expr + expr }` 归成 ExprStmt，所以这里的 tail 通常为空。
+        //
+        // 先 `last()` 判断再 `pop()`：`if let ... = stmts.pop()` 会先执行 pop，
+        // 不匹配时语句已被弹出丢弃。
+        if block.tail.is_none() && matches!(block.stmts.last(), Some(Stmt::Expr(_))) {
+            if let Some(Stmt::Expr(value)) = block.stmts.pop() {
+                block.tail = Some(value);
+            }
+        }
+        Ok(block)
+    }
+
     /// 这个节点在块尾算不算「表达式」（会落成块的值）。
     ///
     /// `pub(crate)`：`check` 的 void 判定要按同一条口径认「块尾有没有值」。
@@ -2895,18 +2926,7 @@ impl<'a> Lowerer<'a> {
             // 值位置的块：把块内语句塞进 Sequence 的 prelude，块尾值作为结果。
             // 宏体是 `{ ... }`，展开后正好落成这种形态。
             NodeKind::Block => {
-                let mut block = self.lower_block(node)?;
-                // 块的最后一条语句若是 `Stmt::Expr`，它的值就是块的值（与 eval 的 exec_block 同口径）。
-                // 解析器把 `{ expr + expr }` 归成 ExprStmt，所以 tail 通常为空——
-                // 宏体、`quote` 体都走这条。
-                //
-                // 先 `last()` 判断再 `pop()`：`if let ... = stmts.pop()` 会先执行 pop，
-                // 不匹配时语句已被弹出丢弃。
-                if block.tail.is_none() && matches!(block.stmts.last(), Some(Stmt::Expr(_))) {
-                    if let Some(Stmt::Expr(value)) = block.stmts.pop() {
-                        block.tail = Some(value);
-                    }
-                }
+                let block = self.lower_block_with_tail(node)?;
                 match block.tail {
                     Some(value) => Ok(Value::Sequence {
                         prelude: block.stmts,
@@ -4087,8 +4107,13 @@ impl<'a> Lowerer<'a> {
                 .iter()
                 .find(|child| child.kind != NodeKind::Pattern)
                 .ok_or_else(|| self.err(arm, "switch 分支缺少分支体"))?;
+            // 块形态的分支体是**值位置**的块：块尾的 `ExprStmt` 要提升成分支值。
+            //
+            // 走 `lower_block` 会让 `1 => { print("hi")\n [] }` 的 tail 为空，
+            // 两个后端就此分叉：C 自己兜回来（照常输出），LLVM 报
+            // 「值位置 switch 分支 0 没有值」。见 `lower_block_with_tail`。
             let body = if body_node.kind == NodeKind::Block {
-                crate::ir::MatchBody::Block(self.lower_block(body_node)?)
+                crate::ir::MatchBody::Block(self.lower_block_with_tail(body_node)?)
             } else {
                 crate::ir::MatchBody::Value(self.lower_value(body_node)?)
             };
@@ -6534,6 +6559,73 @@ mod tests {
     }
 
 
+    /// 回归（task-140）：**块形态的值位置 switch 分支**必须把块尾 Stmt::Expr
+    /// 提升成分支值。
+    ///
+    /// 缺陷背景：lower_block 只把「块尾是裸表达式」当 tail，而解析器把语句位置的
+    /// 表达式归成 ExprStmt。lower_value 的 Block 分支自己做过一次提升，
+    /// 块形态的 switch 分支却漏了，于是同一份 MIR 两个后端两种结局：
+    ///
+    /// - C：value_ctype_opt 从块尾值取类型时也走提升，照常输出；
+    /// - LLVM：报「值位置 switch 分支 0 没有值（块尾为空；分支里必须给出值）」。
+    ///
+    /// 提升现在收敛到 lower_block_with_tail 一份，值位置的块与这里都走它。
+    #[test]
+    fn value_switch_block_arm_keeps_its_tail_as_the_arm_value() {
+        let mir = lower(
+            "fn f(n: Integer) -> Integer {\n    let v = switch n {\n        1 => {\n            print(\"hi\")\n            5\n        }\n        _ => 7\n    }\n    v\n}",
+        );
+        let body = &only_fn(&mir).body;
+        // 函数体里第一条是声明，初值就是那个 Match。
+        let Some(Stmt::Decl { init: Some(Value::Match { arms, .. }), .. }) = body.stmts.first() else {
+            panic!("期望 Decl(Match)，得到 {:?}", body.stmts.first());
+        };
+        let crate::ir::MatchBody::Block(block) = &arms[0].body else {
+            panic!("分支体应当是块，得到 {:?}", arms[0].body);
+        };
+        assert_eq!(block.stmts.len(), 1, "块尾表达式不该留在语句里：{block:?}");
+        assert!(
+            block.tail.is_some(),
+            "块形态的分支缺块尾值——LLVM 会报「分支 0 没有值」：{block:?}"
+        );
+    }
+
+    /// 与上一条同源：块尾值是**空列表**时同样要提升（task-140 的 panic 形态）。
+    #[test]
+    fn value_switch_block_arm_tail_empty_list_is_the_arm_value() {
+        // 顶层 `let` 不会进 MIR 的函数体，包一层函数才是函数体内的声明。
+        let mir = lower(
+            "fn f() -> List<Integer> {\n    let v = switch 1 {\n        1 => {\n            print(\"hi\")\n            []\n        }\n        _ => [2]\n    }\n    v\n}",
+        );
+        let Some(Stmt::Decl { init: Some(Value::Match { arms, .. }), .. }) =
+            only_fn(&mir).body.stmts.first()
+        else {
+            panic!("期望 Decl(Match)");
+        };
+        let crate::ir::MatchBody::Block(block) = &arms[0].body else {
+            panic!("分支体应当是块");
+        };
+        assert!(block.tail.is_some(), "块尾的空列表没被提升：{block:?}");
+    }
+
+    /// **不能改坏**：语句位置的 switch 分支仍然没有尾值（它不是值位置）。
+    ///
+    /// 收窄改动范围的判据就在这里——lower_block 本身不动，只有值位置那条
+    /// 路径做提升；语句位置的分支照旧落成语句。
+    #[test]
+    fn statement_switch_block_arm_has_no_tail() {
+        let mir = lower(
+            "fn f(n: Integer) {\n    switch n {\n        1 => {\n            print(\"hi\")\n            5\n        }\n        _ => print(\"x\")\n    }\n}",
+        );
+        let body = &only_fn(&mir).body;
+        let Stmt::Switch { arms, .. } = &body.stmts[0] else {
+            panic!("期望 Stmt::Switch，得到 {:?}", body.stmts[0]);
+        };
+        let crate::ir::MatchBody::Block(block) = &arms[0].body else {
+            panic!("分支体应当是块");
+        };
+        assert!(block.tail.is_none(), "语句位置的分支不该有值：{block:?}");
+    }
     /// `else if` 下降成**嵌在 else_block 里的 Stmt::If**（AST 第三子是 If 节点，
     /// `lower_branch` 走「分支体是嵌套语句」那一支）。
     ///
