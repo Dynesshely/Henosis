@@ -555,7 +555,9 @@ fn required_facades_have_members() {
     for name in ["compile", "escape"] {
         assert!(regex.contains(&name.to_string()), "Regex. 缺静态成员 {name}: {regex:?}");
     }
-    for name in ["isMatch", "first", "all", "replace", "split"] {
+    // `find` / `findAll` 是实际实现名（`docs/decisions/0010` 与 `regexrt.rs` 都用这两个）；
+    // 文档曾经写成 `first` / `all`，那是文档错，不是代码错。
+    for name in ["isMatch", "find", "findAll", "replace", "split"] {
         assert!(regex.contains(&name.to_string()), "Regex. 缺实例成员 {name}: {regex:?}");
     }
     for name in ["isEven", "tryParse", "abs", "sign", "gcd", "lcm", "pow", "clamp"] {
