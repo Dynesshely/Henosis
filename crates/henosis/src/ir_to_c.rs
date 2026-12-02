@@ -3494,6 +3494,14 @@ impl Generator {
                     }
                     format!("hi_str_replace({value}, {arg0}, {arg1})")
                 }
+                // `.startsWith(p)` / `.endsWith(p)` / `.contains(p)`：字面前缀 / 后缀 /
+                // 子串（`text.md:23-25`）。返回语言层 Boolean → C 的 `int`
+                // （共享表按文档的 `Boolean` 已经给出 `int`，这里只补发码）。
+                ("const char*", "startsWith") => {
+                    format!("hi_str_starts_with({value}, {arg0})")
+                }
+                ("const char*", "endsWith") => format!("hi_str_ends_with({value}, {arg0})"),
+                ("const char*", "contains") => format!("hi_str_contains({value}, {arg0})"),
                 // `hi_ilist` 的 `.to(.list)`：迭代管道的结果本来就是列表，恒等。
                 ("hi_ilist", "to") => value.clone(),
                 // 文本**没有** `.isEmpty`：`text.md` 没有登记（`isEmpty` 只挂在

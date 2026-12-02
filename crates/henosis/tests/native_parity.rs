@@ -4340,3 +4340,56 @@ fn vlist_non_numeric_reductions_reject_three_way() {
         assert_three_way_stderr(file, src, expected);
     }
 }
+
+/// `text.md:23-25` 的 `startsWith` / `endsWith` / `contains`：**字面**前缀 / 后缀 /
+/// 子串，返回 Boolean。
+///
+/// 缺陷原貌（2026-12-02）：解释器已实现，两个原生后端都报「尚未支持
+/// `const char*` / `i8*` 上的方法 startsWith」。这一批只补发码与运行时；
+/// 判型走共享表（文档写 `Boolean` → C 的 `int`），不另写手写条目。
+///
+/// 真 / 假两态都钉住——只判真的错实现（`return 1`）过不了假那几条；
+/// 空串按解释器的 Rust 语义恒真。
+#[test]
+fn text_search_members_run_three_way() {
+    let src = r#"let s = "hello"
+print(s.startsWith("he"))
+print(s.startsWith("lo"))
+print(s.startsWith(""))
+print(s.startsWith("hello!"))
+print(s.endsWith("lo"))
+print(s.endsWith("he"))
+print(s.endsWith(""))
+print(s.endsWith("xhello"))
+print(s.contains("ell"))
+print(s.contains("xyz"))
+print(s.contains(""))
+print(s.contains("hello!"))
+print("héllo".contains("é"))
+print("héllo".startsWith("hé"))
+print("héllo".endsWith("llo"))
+"#;
+    // 解释器基准先钉死：三路一致还不够，**一致地错**也是三路一致。
+    let expected = "true
+false
+true
+false
+true
+false
+true
+false
+true
+false
+true
+false
+true
+true
+true
+";
+    assert_eq!(
+        henosis::eval::run(src).expect("解释器执行失败"),
+        expected,
+        "文本前缀 / 后缀 / 子串成员的解释器基准变了"
+    );
+    run_three_way("text-search", src);
+}
