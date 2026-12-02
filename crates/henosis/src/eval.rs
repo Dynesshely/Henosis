@@ -3444,6 +3444,12 @@ impl<'a> Interp<'a> {
             (Value::Str(_), "length") => {
                 Err(self.err(node.start, crate::check::TEXT_LENGTH_MESSAGE))
             }
+            // 文本没有 `.isEmpty`：`text.md` 没有登记（只有 `count(.in*)`），
+            // `isEmpty` 只挂在 List / Map 的 `Countable` 契约上。
+            // 与 `.length` 同一类：不是「没实现」，是语言没定义（见 `TEXT_ISEMPTY_MESSAGE`）。
+            (Value::Str(_), "isEmpty") => {
+                Err(self.err(node.start, crate::check::TEXT_ISEMPTY_MESSAGE))
+            }
             // Json.length：非容器为 0（数组 / 对象的元素数）
             (Value::Json(tree), "length") => Ok(Value::Int(crate::json::length(tree) as i128)),
             // JsonError 的字段：path 是 JSON Pointer（"" 表示根），position 是解析位置
@@ -5649,7 +5655,11 @@ impl<'a> Interp<'a> {
                 }
             }
             Value::Str(text) => match name {
-                "isEmpty" => Ok(Some(Value::Bool(text.is_empty()))),
+                // 文本**没有** `.isEmpty()`：`isEmpty` 只在 List / Map 的
+                // `Countable` 契约上（`list.md:17` / `map.md:22`），`text.md` 没有登记。
+                // 以前这里给 `text.is_empty()`——那是文档之外的一种语义，与
+                // `Text.length`（code point 数）同类。见 `TEXT_ISEMPTY_MESSAGE`。
+                "isEmpty" => Err(bad(self, crate::check::TEXT_ISEMPTY_MESSAGE)),
                 "count" => {
                     let unit = match args.first() {
                         Some(Value::Str(u)) => u.as_str(),

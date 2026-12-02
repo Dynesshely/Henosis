@@ -3904,6 +3904,65 @@ print(R(v: 9).v + [7, 8].length)
     );
 }
 
+/// `List.isEmpty()`：`list.md:17` 登记的 `Countable` 方法——三路一致。
+///
+/// 缺陷原貌（2026-12-02）：解释器 `false`，**两个原生后端都拒绝**
+/// （`尚未支持 hi_ilist / %hi_ilist 上的方法 isEmpty`）。Map 一侧一直是好的
+/// （`map.md:22`），所以这是**同一份 `Countable` 契约只兑现了一半**：
+/// 文档定义了、Map 实现了、列表漏了。
+///
+/// 判据很干净：返回类型两边本来就知道是 Boolean（判型走 `docs/stdlib` 的签名，
+/// `List.isEmpty -> Boolean` → C 的 `int` / LLVM 的 `i32`），所以只补发码：
+/// 列表布局 `{ len, items }`，判空就是 `len == 0`，与元素类型无关。
+#[test]
+fn list_isempty_runs_three_way() {
+    let src = r#"print([1, 2].isEmpty())
+print([].isEmpty())
+let xs = [1, 2]
+print(xs.isEmpty())
+print({"a": 1}.isEmpty())
+print(["a"].isEmpty())
+let ys: List<String> = []
+print(ys.isEmpty())
+let m = {}
+print(m.isEmpty())
+"#;
+    // 解释器基准先钉死：三路一致还不够，**一致地错**也是三路一致。
+    let expected = "false\ntrue\nfalse\nfalse\nfalse\ntrue\ntrue\n";
+    assert_eq!(
+        henosis::eval::run(src).expect("解释器执行失败"),
+        expected,
+        "List / Map 的 isEmpty 解释器基准变了"
+    );
+    run_three_way("list-isempty", src);
+}
+
+/// `Text.isEmpty` **不是语言的一部分**：`text.md` 没有登记 `isEmpty`
+/// （`isEmpty` 只挂在 `list.md:17` / `map.md:22` 的 `Countable` 上）。
+///
+/// 与 `String.length`（4bb5436）同一类修法：后端原来报「尚未支持 `const char*` 上的
+/// 方法 isEmpty」——那是「后端没做」，而实话是「**语言没定义**」。四路报同一句话。
+/// 两种形态都要拒绝：属性形态（`t.isEmpty`）与调用形态（`"".isEmpty()`）。
+#[test]
+fn text_isempty_is_rejected_three_way() {
+    for src in [
+        "print(\"\".isEmpty())\n",
+        "let t = \"abc\"\nprint(t.isEmpty)\n",
+    ] {
+        let error = henosis::eval::run(src).expect_err("解释器必须拒绝文本 isEmpty");
+        assert!(
+            error.message.contains(".count(.inByte) == 0"),
+            "解释器的措辞变了：{}",
+            error.message
+        );
+        let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
+        let c = henosis::ir_to_c::compile(&mir).expect_err("C 后端必须拒绝文本 isEmpty");
+        assert!(c.contains(".count(.inByte) == 0"), "C 侧措辞变了：{c}");
+        let ll = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 后端必须拒绝文本 isEmpty");
+        assert!(ll.contains(".count(.inByte) == 0"), "LLVM 侧措辞变了：{ll}");
+    }
+}
+
 #[test]
 fn interface_default_is_not_inherited_across_an_unrelated_chain() {
     let src = "interface I {\n    fn twice() -> Text => \"t-default\"\n}\n\nclass Other implements I { }\nclass Base { }\nclass S extends Base { }\n\nprint(S().twice())\n";

@@ -18,6 +18,19 @@ use std::collections::{HashMap, HashSet};
 pub const TEXT_LENGTH_MESSAGE: &str =
     "类型 String 没有成员 length：文本长度必须按单位计数，用 .count(.inByte) / .count(.inGrapheme) / .count(.inCodePoint)";
 
+/// `Text.isEmpty` 的拒绝文案。
+///
+/// `isEmpty` 登记在 `Countable` 契约上，但文档只把它挂在**集合**上：
+/// `list.md:17`（`xs.isEmpty() -> Boolean`）与 `map.md:22`（`m.isEmpty()`），
+/// `text.md` **没有**这一行——文本判空在文档里是 `count(.inByte) == 0`。
+///
+/// 所以这与 `TEXT_LENGTH_MESSAGE` 是同一类判断：**不是「还没实现」，是语言没定义**。
+/// 后端原来报「尚未支持 `const char*` 上的方法 isEmpty」，把「语言没定义」说成了
+/// 「后端没做」，两者对用户的意义完全不同。四个消费方（check / eval / ir_to_c /
+/// ir_to_llvm）共用这一句，三路报的是同一件事。
+pub const TEXT_ISEMPTY_MESSAGE: &str =
+    "类型 Text 没有成员 isEmpty：判空用 .count(.inByte) == 0";
+
 /// 任何类型上都不会报错的成员：语言内建或标准库约定。
 const UNIVERSAL_MEMBERS: &[&str] = &[
     "clone", "to", "format", "length", "isEmpty", "toString", "equals", "hash", "okOr", "map",
@@ -1208,6 +1221,24 @@ fn check_member(
             }
         }
     }
+    // `Text` 也没有 `.isEmpty`：`docs/stdlib/core/text.md` 没有登记它，
+    // 而 `list.md:17` / `map.md:22` 把 `isEmpty` 登记在 `Countable` 上——
+    // 那份契约只覆盖集合，不覆盖文本。与 `Text.length` 同一类：不是「后端没做」，
+    // 是**语言没定义**（见 `TEXT_ISEMPTY_MESSAGE`）。
+    // 同样要放在 UNIVERSAL_MEMBERS **之前**，否则 `isEmpty` 的白名单会整个盖掉它。
+    if member == "isEmpty" {
+        if let Some(ty) = type_of(receiver, table, types, vars, pattern_bindings) {
+            if matches!(ty.as_str(), "Text" | "String" | "string") {
+                errors.push(CheckError {
+                    start: node.start,
+                    end: node.end,
+                    code: CheckCode::UnknownMember,
+                    message: TEXT_ISEMPTY_MESSAGE.into(),
+                });
+                return;
+            }
+        }
+    }
     if UNIVERSAL_MEMBERS.contains(&member) {
         return;
     }
@@ -1830,6 +1861,34 @@ mod tests {
             "let xs: List<Integer> = [1, 2]\nprint(xs.length)\nlet m = {\"a\": 1}\nprint(m.length)\n",
         );
         assert!(msgs.is_empty(), "{msgs:?}");
+    }
+
+    /// `Text` 没有 `.isEmpty`：`text.md` 没登记，`isEmpty` 只挂在
+    /// `list.md:17` / `map.md:22` 的 `Countable` 上。
+    ///
+    /// **两个方向必须分开**（这就是本用例的判据）：
+    /// - 列表 / 映射的 `.isEmpty()` 保留在成员表里，**不许被这条拒绝波及**；
+    /// - 文本的两种形态（属性 `t.isEmpty` / 调用 `"" .isEmpty()`）都报同一句话。
+    #[test]
+    fn text_has_no_isempty_but_lists_and_maps_do() {
+        for src in [
+            "print(\"\".isEmpty())\n",
+            "let t: String = \"abc\"\nprint(t.isEmpty)\n",
+        ] {
+            let msgs = messages(src);
+            assert_eq!(msgs.len(), 1, "{src}: {msgs:?}");
+            assert_eq!(
+                msgs[0], crate::check::TEXT_ISEMPTY_MESSAGE,
+                "{src}: 文案必须与后端同一句：{msgs:?}"
+            );
+        }
+
+        let msgs = messages(
+            "let xs: List<Integer> = [1, 2]\nprint(xs.isEmpty())\n\
+             let parts: List<String> = [\"a\"]\nprint(parts.isEmpty())\n\
+             let m = {\"a\": 1}\nprint(m.isEmpty())\nprint([3].isEmpty())\n",
+        );
+        assert!(msgs.is_empty(), "List / Map 的 isEmpty 必须仍然放行：{msgs:?}");
     }
 
     // ---- 元组解构（0004「元组」）----
