@@ -8872,9 +8872,15 @@ impl<'a> Generator<'a> {
     ///
     /// 这里只回答「这个聚合的 Ok 载荷该不该包成 `%hi_duration`」。
     fn duration_result_subject(&self, scrutinee: &Value) -> bool {
-        // 只认「被匹配值直接来自一个槽」——与 `scrutinee_record_ok` 同一条限定：
-        // 别的形态（`switch Duration.parse(s) { … }` 内联）看不出声明类型，
-        // 那是**另一条**缺口，不在这里猜。
+        // 两种来源，都是**声明事实**：
+        // 1. 被匹配值来自一个登记过的槽（`let p = Duration.parse(s)` 的常见形态）；
+        // 2. 内联 `switch Duration.parse(s) { … }` —— 那条内建的签名就写着
+        //    `Result<Duration, TimeError>`（共享事实源），看不出可疑之处。
+        //
+        // 别的不猜：`switch f()` 这种看不出返回载荷的形态仍是缺口，明确报错。
+        if Self::is_duration_parse_call(scrutinee) {
+            return true;
+        }
         let Value::Load(crate::ir::Place::Slot(slot)) = scrutinee else {
             return false;
         };

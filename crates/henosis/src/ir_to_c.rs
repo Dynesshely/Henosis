@@ -6959,6 +6959,15 @@ impl Generator {
     /// 2. 声明点登记的「这条内建的 Ok 载荷是 Duration」（`slot_duration_result`）
     ///    —— 内建 Result 不进 `fill_slot_types`，所以只能在这里补。
     fn scrutinee_ok_ty(&self, scrutinee: &Value) -> Option<crate::ir::Ty> {
+        // 内联形态 `switch Duration.parse(s) { … }`：被匹配值不是槽，但
+        // **那条内建的签名本身就是声明事实**（文档写 `Result<Duration, TimeError>`），
+        // 所以与「登记过的槽」是同一条判据的另一种输入，不是猜。
+        if Self::is_duration_parse_call(scrutinee) {
+            return Some(crate::ir::Ty::Result(
+                Box::new(crate::ir::Ty::Named("Duration".to_string())),
+                Box::new(crate::ir::Ty::Named("TimeError".to_string())),
+            ));
+        }
         let Value::Load(Place::Slot(slot)) = scrutinee else {
             return None;
         };
