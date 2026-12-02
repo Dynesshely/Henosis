@@ -6066,6 +6066,44 @@ impl<'a> Generator<'a> {
                     "%hi_datetime".to_string(),
                 )
             }
+            // `Duration.of(days:hours:minutes:seconds:)`：命名实参在 `lower` 已按签名位置
+            // 对齐（`check::align_args`），到这里 `args` 就是那四个位置——缺省的
+            // 已补成默认值表达式，按序取即可。与 C 侧 `hi_duration_of` 同一个运行时入口。
+            ("Duration", "of") => {
+                let mut parts: Vec<String> = Vec::with_capacity(4);
+                for index in 0..4 {
+                    match rendered.get(index) {
+                        Some((code, ty)) => parts.push(self.promote(code.clone(), ty, "i64")?),
+                        None => parts.push("0".to_string()),
+                    }
+                }
+                let out = self.out_param("i64");
+                self.declare("declare i32 @rt_time_duration_of(i64, i64, i64, i64, i64*)");
+                self.line(format!(
+                    "call i32 @rt_time_duration_of(i64 {}, i64 {}, i64 {}, i64 {}, i64* {out})",
+                    parts[0], parts[1], parts[2], parts[3]
+                ));
+                let millis = self.load_slot("i64", &out);
+                (
+                    self.build_aggregate("%hi_duration", &[(0, "i64".to_string(), millis)]),
+                    "%hi_duration".to_string(),
+                )
+            }
+            // `Duration.seconds(n)`：与 `Time.duration("s", n)` 共用同一个「秒 → 毫秒」
+            // 入口（C 侧 `hi_time_unix_millis`，LLVM 侧同名——越界走同一条判据）。
+            ("Duration", "seconds") => {
+                let seconds =
+                    self.builtin_arg(&rendered, 0, "i64", "Duration.seconds 需要秒数实参")?;
+                self.declare("declare i64 @hi_time_unix_millis(i64)");
+                let millis = self.temp();
+                self.line(format!(
+                    "{millis} = call i64 @hi_time_unix_millis(i64 {seconds})"
+                ));
+                (
+                    self.build_aggregate("%hi_duration", &[(0, "i64".to_string(), millis)]),
+                    "%hi_duration".to_string(),
+                )
+            }
             ("Time", "duration") => {
                 // 单位只能是字符串字面量（"ms" / "s" / "m" / "h" / "d"），与 C 后端同一条约束。
                 let unit = match args.first().map(|argument| &argument.value) {
@@ -10927,6 +10965,29 @@ impl<'a> Generator<'a> {
                     "%hi_duration".to_string(),
                 ))
             }
+            // `d.to(.milliseconds)`：选项名 → 单位编号（`time::duration_option_code` 是
+            // 权威映射，与 C 侧 `hi_duration_to`、解释器同一份），向零截断到**整数**。
+            //
+            // 判据必须是「方法名**恰好**是 `to`」：下面那一支的 `starts_with("to")`
+            // 会把 `to` 自己也吞进去（C 侧踩过，产物印成 `93600000.0`）。
+            // 这里两支的排列看着已经够用，但那只是**顺序**在兜底——真正把 `to`
+            // 排除在外的是上面这条精确匹配，所以别再合并两支。
+            ("%hi_duration", "to") => {
+                let option = self.method_option(args, 0, "Duration.to")?;
+                let code = crate::time::duration_option_code(&option).ok_or_else(|| {
+                    format!(
+                        "`.to(.{option})` 不认识（只支持 .milliseconds / .seconds / .minutes / .hours / .days）"
+                    )
+                })?;
+                let millis = self.duration_millis(&receiver_code);
+                let out = self.out_param("i64");
+                self.declare("declare i32 @rt_time_duration_to(i64, i32, i64*)");
+                self.line(format!(
+                    "call i32 @rt_time_duration_to(i64 {millis}, i32 {code}, i64* {out})"
+                ));
+                let unit = self.load_slot("i64", &out);
+                Ok((unit, "i64".to_string()))
+            }
             ("%hi_duration", "toMillis") => {
                 let millis = self.duration_millis(&receiver_code);
                 Ok((millis, "i64".to_string()))
@@ -12514,20 +12575,21 @@ mod tests {
 
     /// 不认识的内建必须报错，并且要把文档里的返回类型一并报出来。
     ///
-    /// 反例用 `Duration.of`：它**在文档里**（`Duration.of(...) -> Duration`），
-    /// 但这一条内建还没接，报错文案因此能带上「共享事实源说它返回 Duration」。
+    /// 反例用 `Time.fromMillis`：它**在文档里**（`Time.fromMillis(...) -> DateTime`），
+    /// 但这一条内建还没接，报错文案因此能带上「共享事实源说它返回 DateTime」。
     ///
-    /// 原来这里用的是 `Math.pow`——它 2026-11-28 接上了（连同 Math 的其余七项），
-    /// 这个测试随即变红。守的规则是「报错要带上文档类型」，不是某个具体成员名：
-    /// 将来 `Duration.of` 也接上时，换一个同样「有文档、没实现」的成员即可。
+    /// 这条测试已经换过两次反例：先是 `Math.pow`（2026-11-28 连同 Math 其余七项
+    /// 接上了），再是 `Duration.of`（本批接上）。守的规则是「报错要带上文档类型」，
+    /// 不是某个具体成员名——将来 `Time.fromMillis` 也接上时，同样换一个
+    /// 「有文档、没实现」的成员即可（`Time.Constants.*` 也可以）。
     #[test]
     fn unknown_builtin_is_rejected_loudly() {
-        let mir = crate::lower::lower_source("print(Duration.of(days: 1))").expect("下降失败");
+        let mir = crate::lower::lower_source("print(Time.fromMillis(millis: 0))").expect("下降失败");
         let error = compile(&mir).expect_err("应当报错");
         assert!(error.contains("ir_to_llvm"), "{error}");
-        assert!(error.contains("Duration.of"), "{error}");
+        assert!(error.contains("Time.fromMillis"), "{error}");
         assert!(
-            error.contains("共享事实源说它返回 Duration"),
+            error.contains("共享事实源说它返回 DateTime"),
             "报错要带上文档里的返回类型：{error}"
         );
     }
