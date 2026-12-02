@@ -23,6 +23,40 @@ print(xs.join(", "))            // 3, 1, 2
 
 这些都能链起来：`xs.sorted().join(" | ")`。
 
+## 查找与判断
+
+```henosis
+print(xs.contains(1))           // true
+print(xs.isEmpty())             // false
+print([].isEmpty())             // true
+```
+
+**`get` 和下标不一样**：
+
+```henosis
+print(xs[99])                   // 越界是运行时故障
+print(xs.get(99))               // null   ← 安全取值
+print(xs.get(99) ?? -1)         // -1
+```
+
+**下标什么时候用**：下标已经证明有效时（比如 `for` 循环里）。
+**`get` 什么时候用**：索引来自外部输入、可能越界时。
+
+## 统计与变换
+
+```henosis
+print(xs.product())             // 6
+print(xs.mean())                // 2.0
+print(xs.min())                 // 1
+print(xs.max())                 // 3
+
+print([1, 1, 2, 1].distinct())  // [1, 2]   保首次出现顺序
+print(xs.slice(0, 2))           // [3, 1]   左闭右开
+print(xs.concat([9, 8]))        // [3, 1, 2, 9, 8]
+```
+
+空集的统计有明确约定：`sum()` 是 `0`、`product()` 是 `1`、`mean()` / `min()` / `max()` 是 `null`。
+
 ## 一个必须知道的坑：列表是共享引用
 
 ```henosis

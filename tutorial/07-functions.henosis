@@ -33,6 +33,19 @@ print(xs.fold(0, (acc, x) => acc + x))              // 10
 let add = (a: Integer, b: Integer) -> Integer { a + b }
 print(add(2, 3))              // 5
 
+// ---- 把 lambda 绑到名字上，再传给高阶方法 ----
+// 同一个映射用两次时，命名比重复写 lambda 清楚。
+let double = (x: Integer) => x * 2
+print([1, 2, 3].map(double))        // [2, 4, 6]
+
+// filter / fold 同理
+let isBig = (n: Integer) => n > 2
+print([1, 2, 3].filter(isBig))      // [3]
+
+// 注意：传给 map 的 lambda 必须返回 Integer。
+// 返回 Text / Number / Boolean 的映射目前明确报错——
+// 与其悄悄截断成整数，不如直接告诉你还没支持。
+
 // 函数是一等公民：能绑定到变量、再按名调用
 let op = square
 print(op(6))                  // 36

@@ -11,6 +11,29 @@ print(xs.sorted())              // [1, 2, 3]
 print(xs.sum())                 // 6
 print(xs.join(", "))            // 3, 1, 2
 
+// ---- 查找与判断 ----
+print(xs.contains(1))               // true
+print(xs.contains(9))               // false
+print(xs.isEmpty())                 // false
+print([].isEmpty())                 // true
+
+// get 与下标不同：越界不报错，给 null
+print(xs.get(0))                    // 3
+print(xs.get(99))                   // null
+print(xs.get(99) ?? -1)             // -1
+
+// ---- 统计 ----
+print(xs.product())             // 6
+print(xs.mean())                // 2.0
+print(xs.min())                 // 1
+print(xs.max())                 // 3
+
+// ---- 变换与去重 ----
+print(xs.distinct())                        // [3, 1, 2]  本来就是唯一的
+print([1, 1, 2, 1].distinct())              // [1, 2]     保首次出现顺序
+print(xs.slice(0, 2))                       // [3, 1]     左闭右开
+print(xs.concat([9, 8]))                    // [3, 1, 2, 9, 8]
+
 // 列表是**共享引用**：别名看到的是同一份数据
 let alias = xs
 alias[0] = 9

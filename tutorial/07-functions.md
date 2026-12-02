@@ -68,6 +68,29 @@ let add = (a: Integer, b: Integer) -> Integer { a + b }
 print(add(2, 3))                // 5
 ```
 
+## 把 lambda 绑到名字上
+
+同一个映射用两次时，命名比重复写 lambda 清楚：
+
+```henosis
+let double = (x: Integer) => x * 2
+print([1, 2, 3].map(double))    // [2, 4, 6]
+```
+
+`filter` / `fold` 同理。
+
+## 一个当前的限制：`map` 的返回值必须是 Integer
+
+```henosis
+print(xs.map(x => x * 2))       // 可以
+print(xs.map(x => x > 1))       // 报错：U 是 Boolean
+```
+
+**报错是一件好事**。在还没支持的时候，另一个选择是「悄悄把 `true` 当成 `1`」，
+那会让你的程序算出看起来正常、实际错误的结果——比报错糟得多。
+
+`filter` 不受影响（它的返回值固定是 `Boolean`，结果列表元素类型不变）。
+
 ## 函数是一等公民
 
 函数能绑定到变量、按名调用：

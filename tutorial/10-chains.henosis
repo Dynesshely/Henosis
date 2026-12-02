@@ -21,6 +21,14 @@ print("一共 {howMany} 个数，加起来是 {total}")
 let words = "delta,alpha,charlie".split(",")
 print(words.sorted().join(" | "))   // alpha | charlie | delta
 
+// ---- iter()：显式声明「这是一条管道」 ----
+// 对 List 上的惰性方法，iter() 之后写链式语义更清楚。
+// 注意：当前原生后端把 iter() 处理成恒等，所以这里是急切求值——
+// 结果一样，但不会因为 take(1) 就少算。
+print(nums.iter().take(2).to(.list))            // [5, 3]
+print(nums.iter().takeWhile(n => n > 3).to(.list))
+print(nums.iter().chunk(2).to(.list))           // 每 2 个一块，末块可短
+
 // ---- 定长列表与段修饰符 ----
 // 用 ... 声明长度，元素初始化为零值
 var slots = [ ... 3 ]
