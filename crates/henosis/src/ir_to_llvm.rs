@@ -9473,6 +9473,49 @@ impl<'a> Generator<'a> {
                 return Ok((value, ty));
             }
         }
+        // `t.zone` / `t.unix` / `t.unixMillis`：**派生属性**，不是存储字段，
+        // 没有可读的字段地址——必须在走 `emit_place_address` 之前分流。
+        // 与 C 侧 `emit_place` 的同一张表逐条对应（那边调时间前导里的
+        // `hi_time_zone_name` 等，这里直接调同一批 `rt_time_*` 运行时入口）。
+        if let Place::Field(base, name) = place {
+            if matches!(name.as_str(), "zone" | "unix" | "unixMillis" | "offsetMinutes") {
+                let (base_pointer, base_ty) = self.emit_place_address(base)?;
+                if base_ty == "%hi_datetime" {
+                    let datetime = self.load_slot("%hi_datetime", &base_pointer);
+                    let (millis, offset) = self.datetime_parts(&datetime);
+                    return match name.as_str() {
+                        "unix" => {
+                            self.declare("declare i64 @rt_time_unix_seconds(i64)");
+                            let out = self.temp();
+                            self.line(format!(
+                                "{out} = call i64 @rt_time_unix_seconds(i64 {millis})"
+                            ));
+                            Ok((out, "i64".to_string()))
+                        }
+                        "unixMillis" => Ok((millis, "i64".to_string())),
+                        "offsetMinutes" => Ok((offset, "i64".to_string())),
+                        // `zone`：回偏移文本（固定偏移构造的 DateTime 没有名字）。
+                        _ => {
+                            let buffer = self.scratch("[16 x i8]");
+                            let pointer = self.temp();
+                            self.line(format!(
+                                "{pointer} = getelementptr inbounds [16 x i8], [16 x i8]* {buffer}, i64 0, i64 0"
+                            ));
+                            self.declare("declare i64 @rt_time_zone_text(i64, i8*, i64)");
+                            self.line(format!(
+                                "call i64 @rt_time_zone_text(i64 {offset}, i8* {pointer}, i64 16)"
+                            ));
+                            self.declare("declare i8* @hi_fmt_begin()");
+                            self.declare("declare void @hi_fmt_str(i8*, i8*)");
+                            let text = self.temp();
+                            self.line(format!("{text} = call i8* @hi_fmt_begin()"));
+                            self.line(format!("call void @hi_fmt_str(i8* {text}, i8* {pointer})"));
+                            Ok((text, "i8*".to_string()))
+                        }
+                    };
+                }
+            }
+        }
         // `fields.length`：Json 句柄是不透明指针，长度要问运行时
         // （`hi_json_length_value`），没有可读的字段地址——必须在走
         // `emit_place_address` 之前分流，否则会去找布局表并报「不是记录 / 类」。
@@ -10752,6 +10795,68 @@ impl<'a> Generator<'a> {
                     "{out} = call i64 @rt_time_part(i64 {millis}, i64 {offset}, i32 {code})"
                 ));
                 Ok((out, "i64".to_string()))
+            }
+            // ---- 时间：`at` / `zone` / `unix` / `unixMillis` ----
+            //
+            // 与 C 侧的 `hi_time_at` / `hi_time_zone_name` / `hi_time_unix_seconds`
+            // 是**同一批运行时入口**（`henosis-rt` 的 `rt_time_*`），语义不分叉。
+            //
+            // `at(zone)`：只换呈现偏移，瞬时不变。IANA 名在这里由
+            // `rt_time_zone_offset` 明确失败并 `exit(1)`——不静默当成 UTC
+            // （见 time.md 的「原生后端边界」）。
+            ("%hi_datetime", "at") => {
+                let zone = self.method_arg(args, 0, "DateTime.at 需要一个时区文本")?;
+                let (millis, _) = self.datetime_parts(&receiver_code);
+                // 长度经运行时的 `hi_str_len` 现算（LLVM 侧的文本是裸 `i8*`，
+                // 没有长度字段；不在生成侧另写一份字符串遍历）。
+                self.declare("declare i64 @hi_str_len(i8*)");
+                let text_len = self.temp();
+                self.line(format!("{text_len} = call i64 @hi_str_len(i8* {zone})"));
+                self.declare("declare i64 @rt_time_zone_offset_or_fail(i8*, i64)");
+                let offset = self.temp();
+                self.line(format!(
+                    "{offset} = call i64 @rt_time_zone_offset_or_fail(i8* {zone}, i64 {text_len})"
+                ));
+                Ok((
+                    self.build_datetime(&millis, &offset),
+                    "%hi_datetime".to_string(),
+                ))
+            }
+            // `t.zone`：固定偏移构造的 DateTime 没有名字，回偏移文本（`"UTC"` /
+            // `"+08:00"`）。走 `rt_time_zone_text`，与 C 侧同一个入口。
+            ("%hi_datetime", "zone") => {
+                let (_, offset) = self.datetime_parts(&receiver_code);
+                let buffer = self.scratch("[16 x i8]");
+                let pointer = self.temp();
+                self.line(format!(
+                    "{pointer} = getelementptr inbounds [16 x i8], [16 x i8]* {buffer}, i64 0, i64 0"
+                ));
+                self.declare("declare i64 @rt_time_zone_text(i64, i8*, i64)");
+                self.line(format!(
+                    "call i64 @rt_time_zone_text(i64 {offset}, i8* {pointer}, i64 16)"
+                ));
+                self.declare("declare i8* @hi_fmt_begin()");
+                self.declare("declare void @hi_fmt_str(i8*, i8*)");
+                let text = self.temp();
+                self.line(format!("{text} = call i8* @hi_fmt_begin()"));
+                self.line(format!("call void @hi_fmt_str(i8* {text}, i8* {pointer})"));
+                Ok((text, "i8*".to_string()))
+            }
+            // `t.unix` / `t.unixMillis`：派生属性，不带括号。
+            ("%hi_datetime", "unix") => {
+                let (millis, _) = self.datetime_parts(&receiver_code);
+                self.declare("declare i64 @rt_time_unix_seconds(i64)");
+                let out = self.temp();
+                self.line(format!("{out} = call i64 @rt_time_unix_seconds(i64 {millis})"));
+                Ok((out, "i64".to_string()))
+            }
+            ("%hi_datetime", "unixMillis" | "offsetMinutes") => {
+                let (millis, offset) = self.datetime_parts(&receiver_code);
+                if name == "unixMillis" {
+                    Ok((millis, "i64".to_string()))
+                } else {
+                    Ok((offset, "i64".to_string()))
+                }
             }
             // `t.part(.year)`：选项名是**编译期字面量**（`.year` 在 IR 里落成
             // `Literal(Text("year"))`，与 `Time.duration` 的单位同一种约束），

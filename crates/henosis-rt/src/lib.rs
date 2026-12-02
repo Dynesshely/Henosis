@@ -244,6 +244,16 @@ pub extern "C" fn rt_time_zone_text(offset_minutes: i64, buf: *mut u8, cap: usiz
     text.len() as i64
 }
 
+/// `t.unix`：自 epoch 的整秒（负值向负无穷取整，与解释器 `time::unix_seconds` 同一实现）。
+///
+/// C 侧的 `hi_time_unix_seconds` 是内联在 `runtime.rs` 的时间前导里的；
+/// LLVM 侧没有那段前导，所以走一个 `extern "C"` 入口——**两边回到同一个函数**，
+/// 语义不会分叉。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_time_unix_seconds(unix_millis: i64) -> i64 {
+    henosis::time::unix_seconds(unix_millis)
+}
+
 /// `DateTime.truncate(.unit)`：unit 见 `henosis::time::TRUNCATE_*`，返回毫秒。
 ///
 /// 非法单位返回 -1（调用方不产生这种编号，但保持失败可观测，不静默回绕）。
