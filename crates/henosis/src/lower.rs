@@ -340,6 +340,11 @@ pub struct Lowerer<'a> {
     /// 宏在**生成期**才展开（`meta.rs` 被两个后端各调一次），不是 AST 层；
     /// 所以下降要自己收集定义、自己展开，与解释器走同一条 `meta::expand`。
     macro_defs: HashMap<String, Node>,
+    /// 调用后**没有值**的函数名（`print` / `write` 之外的用户函数 + 无标注 void 函数）。
+    ///
+    /// 判据来源是 `check::expr_is_unit_call` 与 `check::unannotated_void_fns`——
+    /// `lower_branch` 判定「分支是值还是语句」时要用同一份表，不能自己另推一套。
+    void_call_names: HashSet<String>,
     /// 产物函数名 → 形参默认值（与声明顺序一一对应，没有默认值的格是 `None`）。
     ///
     /// 默认值在**调用点**求值（见 `collect_referenced_names` 的注释与 `ir.rs`
@@ -418,6 +423,7 @@ impl<'a> Lowerer<'a> {
             fn_value_closures: HashMap::new(),
             fn_value_closure_names: HashMap::new(),
             fn_param_defaults: HashMap::new(),
+            void_call_names: HashSet::new(),
         }
     }
 
@@ -429,6 +435,35 @@ impl<'a> Lowerer<'a> {
         // `fn a() { b() }` 的返回类型取决于定义在它后面的 `b`。见字段注释。
         let settled = self.settle_unannotated_returns(root);
         self.unannotated_returns = settled;
+        // 「调用后没有值」的用户函数名：`lower_branch` 判「分支是值还是语句」要用它。
+        // 判据与 `check::expr_is_unit_call` 同一份（无标注 void 函数的固定点结算），
+        // 这里只是把「节点起始 token」投影成「函数名」。
+        {
+            let voids = crate::check::unannotated_void_fns(root);
+            let mut all: Vec<&Node> = Vec::new();
+            crate::check::collect_fn_nodes(root, &mut all);
+            for node in all {
+                // 只收**有返回标注且是 None**、或**无标注且判定为 void** 的。
+                // 有标注 -> Integer 的函数即使被误收也进不来（它不在 voids 里、也不是 None）。
+                let annotated_none = node
+                    .children
+                    .iter()
+                    .find(|child| {
+                        matches!(
+                            child.kind,
+                            NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType
+                        )
+                    })
+                    .map(|child| matches!(Self::ty_of_annotation(child), Ty::NoneTy))
+                    .unwrap_or(false);
+                if annotated_none || voids.contains(&node.start) {
+                    if let Some(name) = node.text.as_deref() {
+                        self.void_call_names.insert(crate::overload::canonical_fn_name(name));
+                        self.void_call_names.insert(name.to_string());
+                    }
+                }
+            }
+        }
         // 先扫一遍类型的字段名：extend 可能在类型声明之前出现，它需要这份表。
         for item in &root.children {
             if matches!(
@@ -2378,6 +2413,24 @@ impl<'a> Lowerer<'a> {
         if let Some(stmt) = self.lower_statement_branch(node)? {
             return Ok(Block {
                 stmts: vec![stmt],
+                tail: None,
+            });
+        }
+        // 分支是一条**没有值的调用**（`print` / `write` / 已判定为 void 的用户函数）：
+        // 它是**语句**，不是块的值。落成块尾值会同时炸两个后端：
+        //
+        // - C：`(void)(hi_print_str("zero"); hi_nl(););` ——
+        //   `(void)(stmt; stmt;)` 根本不是 C 表达式，编译失败；
+        // - LLVM / void 函数：`emit_block` 把块尾当「值返回点」，生成 `ret void`，
+        //   于是分支提前返回，分支后面的语句全成死代码（2026-12-02 实测：
+        //   `if true then print("mid") else print("other")` 之后的 `print("after")` 丢失）。
+        //
+        // 判据是**类型**不是形状（见 `check::expr_is_unit_call`）：
+        // `f()` 返回 Integer 就仍然是值，只有返回 None 的调用落这里。
+        if crate::check::expr_is_unit_call(node, &self.void_call_names) {
+            let value = self.lower_value(node)?;
+            return Ok(Block {
+                stmts: vec![Stmt::Expr(value)],
                 tail: None,
             });
         }
