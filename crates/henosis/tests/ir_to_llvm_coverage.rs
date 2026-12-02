@@ -163,6 +163,12 @@ const COVERED: &[&str] = &[
     // 同时覆盖闭包形参可空（`(v: Integer?) => v ?? 9`）：它的类型注解曾在 parser 层
     // 就被丢掉（lambda 形参走的是另一份简化解析器）。
     "60-if-branch-nullable.henosis",
+    // `if cond then <语句> else <语句>`：分支是**语句**不是值（解释器的 `exec_if` 走 `exec_stmt`，
+    // 值是 Unit）。形状本身不难，难点是它暴露的两处「块尾被当成值返回点」：
+    // C 生成 `(void)(stmt; stmt;)` 不是合法表达式；LLVM 在 void 函数里把分支块尾当
+    // `ret void`，于是分支之后的语句全成死代码。后者只在**函数内**出现、
+    // 脚本级不出现 —— 又一个「换个位置就换个行为」的样本。
+    "61-if-statement-branch.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。
