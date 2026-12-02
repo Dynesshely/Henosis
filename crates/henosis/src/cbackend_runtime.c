@@ -1865,6 +1865,112 @@ void hi_print_opt_str_fields(int has, const char *value) {
     hi_print_opt_str(option);
 }
 
+/* ---- 列表成员：取值 / 切片 / 拼接 / 去重 / 聚合终结子 ----
+ * 事实源是 docs/stdlib/core/list.md；语义逐条对齐解释器（eval.rs 的 List 分支）：
+ * 越界与空表给「无值」（可空聚合的 null），不是崩溃、也不是零值。
+ *
+ * 返回可空值的入口有**两版**，两个后端各取一份：
+ *   - `_fields`：C 后端用，直接返回 hi_opt_* 结构体；
+ *   - `_ptr`   ：LLVM 后端用，拆成标量出参——跨语言的聚合返回值在 Windows x64
+ *                上不可靠（0019，链接通过、运行访问违例），见 ir_to_llvm.rs 顶部。
+ * 纯标量返回（contains / product）只有一份，两版共用。 */
+
+int hi_list_contains_fields(hi_int len, hi_int *items, hi_int needle) {
+    for (hi_int i = 0; i < len; i++) {
+        if (items[i] == needle) return 1;
+    }
+    return 0;
+}
+
+int hi_slist_contains_fields(hi_int len, const char **items, const char *needle) {
+    if (!needle) return 0;
+    for (hi_int i = 0; i < len; i++) {
+        if (items[i] && strcmp(items[i], needle) == 0) return 1;
+    }
+    return 0;
+}
+
+/* product 的幺元是 1（list.md：空表为 1），与 sum 的 0 对称。 */
+hi_int hi_list_product_fields(hi_int len, hi_int *items) {
+    hi_int total = 1;
+    for (hi_int i = 0; i < len; i++) total *= items[i];
+    return total;
+}
+
+/* min / max：空表给「无值」——退回载荷就会静默印 0 / 空串。 */
+void hi_list_min_ptr(hi_int len, hi_int *items, int *has, hi_int *value) {
+    *has = 0;
+    *value = 0;
+    if (len <= 0) return;
+    hi_int best = items[0];
+    for (hi_int i = 1; i < len; i++) {
+        if (items[i] < best) best = items[i];
+    }
+    *has = 1;
+    *value = best;
+}
+
+void hi_list_max_ptr(hi_int len, hi_int *items, int *has, hi_int *value) {
+    *has = 0;
+    *value = 0;
+    if (len <= 0) return;
+    hi_int best = items[0];
+    for (hi_int i = 1; i < len; i++) {
+        if (items[i] > best) best = items[i];
+    }
+    *has = 1;
+    *value = best;
+}
+
+hi_opt_int hi_list_min_fields(hi_int len, hi_int *items) {
+    hi_opt_int out;
+    hi_list_min_ptr(len, items, &out.has, &out.value);
+    return out;
+}
+
+hi_opt_int hi_list_max_fields(hi_int len, hi_int *items) {
+    hi_opt_int out;
+    hi_list_max_ptr(len, items, &out.has, &out.value);
+    return out;
+}
+
+/* 字符串列表的 min / max：与解释器的 Rust String 序一致（UTF-8 字节序 = strcmp）。 */
+void hi_slist_min_ptr(hi_int len, const char **items, int *has, const char **value) {
+    *has = 0;
+    *value = "";
+    if (len <= 0) return;
+    const char *best = items[0];
+    for (hi_int i = 1; i < len; i++) {
+        if (strcmp(items[i], best) < 0) best = items[i];
+    }
+    *has = 1;
+    *value = best;
+}
+
+void hi_slist_max_ptr(hi_int len, const char **items, int *has, const char **value) {
+    *has = 0;
+    *value = "";
+    if (len <= 0) return;
+    const char *best = items[0];
+    for (hi_int i = 1; i < len; i++) {
+        if (strcmp(items[i], best) > 0) best = items[i];
+    }
+    *has = 1;
+    *value = best;
+}
+
+hi_opt_str hi_slist_min_fields(hi_int len, const char **items) {
+    hi_opt_str out;
+    hi_slist_min_ptr(len, items, &out.has, &out.value);
+    return out;
+}
+
+hi_opt_str hi_slist_max_fields(hi_int len, const char **items) {
+    hi_opt_str out;
+    hi_slist_max_ptr(len, items, &out.has, &out.value);
+    return out;
+}
+
 typedef struct {
     int is_err;
     const char *value;

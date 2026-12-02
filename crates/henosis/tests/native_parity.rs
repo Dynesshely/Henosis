@@ -3979,4 +3979,71 @@ fn interface_default_is_not_inherited_across_an_unrelated_chain() {
     assert!(ll.contains("twice"), "LLVM 侧措辞没提到那个方法：{ll}");
 }
 
+/// `list.md` 的聚合终结子（第 1 批）：`product` / `contains` / `min` / `max`。
+///
+/// 缺陷原貌（2026-12-02）：`docs/stdlib/core/list.md` 已登记、解释器已实现，
+/// **两个原生后端都报「尚未支持 hi_ilist 上的方法 xxx」**。根因是一处：列表方法的
+/// 发码只有 `ir_to_c::emit_call` / `ir_to_llvm::emit_call` 里**同一个 match**，
+/// 新成员只加了文档与解释器，没有补 arm。
+///
+/// 判型回填在 `ir_to_c::method_return`：`product -> Number` 共享表答 `None`
+/// （Number 跟随元素类型），所以手写表给出 `hi_int`；`contains -> Boolean`
+/// 共享表本来就答 `int`——那一个**只缺 arm**。`min` / `max` 返回 `T?`，
+/// 手写表按接收者给 `hi_opt_int` / `hi_opt_str`。
+///
+/// 空表是对照组：`product` 的幺元是 1（不是 0），`min` / `max` 给 `null`。
+#[test]
+fn list_aggregate_members_run_three_way() {
+    let src = r#"print([1, 2, 3].product())
+print([].product())
+print([1, 2, 3].contains(2))
+print([1, 2, 3].contains(99))
+print([].contains(1))
+print([3, 1, 2].min())
+print([3, 1, 2].max())
+print([].min())
+print([].max())
+print(["b", "a", "c"].min())
+print(["b", "a", "c"].max())
+let no: List<String> = []
+print(no.min())
+print(no.max())
+let xs = [4, 5, 6]
+print(xs.product())
+print(xs.min() ?? 0)
+print(xs.max() ?? 0)
+"#;
+    // 解释器基准先钉死：三路一致还不够，**一致地错**也是三路一致。
+    let expected = "6\n1\ntrue\nfalse\nfalse\n1\n3\nnull\nnull\na\nc\nnull\nnull\n120\n4\n6\n";
+    assert_eq!(
+        henosis::eval::run(src).expect("解释器执行失败"),
+        expected,
+        "列表聚合终结子的解释器基准变了"
+    );
+    run_three_way("list-aggregates", src);
+}
+
+/// `product` / `mean` 只接数值列表：字符串列表在解释器是**运行期**拒绝
+/// （"product 需要整数列表" / "mean 需要数值列表"），两个后端在编译期就拒绝，
+/// 措辞照抄解释器——四路同一个结论，不是「后端没做」。
+#[test]
+fn list_numeric_terminals_reject_text_lists_four_way() {
+    for (src, expected) in [
+        ("print([\"a\"].product())\n", "product 需要整数列表"),
+        ("print([\"a\"].mean())\n", "mean 需要数值列表"),
+    ] {
+        let error = henosis::eval::run(src).expect_err("解释器必须拒绝文本列表的数值终结子");
+        assert!(
+            error.message.contains(expected),
+            "解释器的措辞变了：{}",
+            error.message
+        );
+        let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
+        let c = henosis::ir_to_c::compile(&mir).expect_err("C 后端必须拒绝");
+        assert!(c.contains(expected), "C 侧措辞变了：{c}");
+        let ll = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 后端必须拒绝");
+        assert!(ll.contains(expected), "LLVM 侧措辞变了：{ll}");
+    }
+}
+
 

@@ -9315,6 +9315,93 @@ impl<'a> Generator<'a> {
                 ));
                 Ok((out, "i8*".to_string()))
             }
+            // ---- `list.md` 的聚合终结子（27 / 30 / 32 / 33 行）----
+            //
+            // `contains` / `product` 是**纯标量返回**，与 C 后端共用同一批运行时
+            // 入口（签名里没有结构体参数，不存在 0019 的 ABI 问题）。
+            ("%hi_ilist", "contains") => {
+                let needle = self.method_arg_as(args, 0, "i64", "contains 需要一个元素实参")?;
+                let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
+                self.declare("declare i32 @hi_list_contains_fields(i64, i64*, i64)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i32 @hi_list_contains_fields(i64 {len}, i64* {items}, i64 {needle})"
+                ));
+                Ok((out, "i32".to_string()))
+            }
+            ("%hi_slist", "contains") => {
+                let needle = self.method_arg_as(args, 0, "i8*", "contains 需要一个元素实参")?;
+                let (len, items, _) = self.list_parts("%hi_slist", &receiver_code)?;
+                self.declare("declare i32 @hi_slist_contains_fields(i64, i8**, i8*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i32 @hi_slist_contains_fields(i64 {len}, i8** {items}, i8* {needle})"
+                ));
+                Ok((out, "i32".to_string()))
+            }
+            ("%hi_ilist", "product") => {
+                let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
+                self.declare("declare i64 @hi_list_product_fields(i64, i64*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i64 @hi_list_product_fields(i64 {len}, i64* {items})"
+                ));
+                Ok((out, "i64".to_string()))
+            }
+            // `min` / `max` 返回 `T?`：空表给「无值」。运行时的聚合返回值在
+            // C ↔ LLVM 之间不可靠（0019），所以走 `_ptr` 出参再自己装聚合。
+            ("%hi_ilist", method @ ("min" | "max")) => {
+                let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
+                let has = self.out_param("i32");
+                let value = self.out_param("i64");
+                let function = format!("hi_list_{method}_ptr");
+                self.declare(&format!(
+                    "declare void @{function}(i64, i64*, i32*, i64*)"
+                ));
+                self.line(format!(
+                    "call void @{function}(i64 {len}, i64* {items}, i32* {has}, i64* {value})"
+                ));
+                let found = self.load_slot("i32", &has);
+                let payload = self.load_slot("i64", &value);
+                Ok((
+                    self.build_aggregate(
+                        "%hi_opt_int",
+                        &[
+                            (0, "i32".to_string(), found),
+                            (1, "i64".to_string(), payload),
+                        ],
+                    ),
+                    "%hi_opt_int".to_string(),
+                ))
+            }
+            ("%hi_slist", method @ ("min" | "max")) => {
+                let (len, items, _) = self.list_parts("%hi_slist", &receiver_code)?;
+                let has = self.out_param("i32");
+                let value = self.out_param("i8*");
+                let function = format!("hi_slist_{method}_ptr");
+                self.declare(&format!(
+                    "declare void @{function}(i64, i8**, i32*, i8**)"
+                ));
+                self.line(format!(
+                    "call void @{function}(i64 {len}, i8** {items}, i32* {has}, i8** {value})"
+                ));
+                let found = self.load_slot("i32", &has);
+                let payload = self.load_slot("i8*", &value);
+                Ok((
+                    self.build_aggregate(
+                        "%hi_opt_str",
+                        &[
+                            (0, "i32".to_string(), found),
+                            (1, "i8*".to_string(), payload),
+                        ],
+                    ),
+                    "%hi_opt_str".to_string(),
+                ))
+            }
+            // 数值终结子只接数值列表：解释器是**运行期**拒绝（"product 需要整数列表"
+            // / "mean 需要数值列表"），后端有类型信息，提前到编译期，措辞照抄。
+            ("%hi_slist", "product") => Err("product 需要整数列表".to_string()),
+            ("%hi_slist", "mean") => Err("mean 需要数值列表".to_string()),
             // ---- 高阶方法（0023：lambda 落成运行时的函数指针）----
             //
             // 三个算子都只接受**不捕获**的 lambda：运行时的回调类型

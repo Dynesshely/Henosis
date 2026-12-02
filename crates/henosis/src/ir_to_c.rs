@@ -3454,6 +3454,34 @@ impl Generator {
                 ("hi_ilist", "sum") => {
                     format!("hi_list_sum_fields({value}.len, {value}.items)")
                 }
+                // ---- `list.md` 的聚合终结子（27 / 30 / 32 / 33 行）----
+                // `product` 的幺元是 1（空表为 1），`contains` 按元素相等判定，
+                // `min` / `max` 空表给 `null`——它们返回 `T?`，落成可空聚合。
+                ("hi_ilist", "product") => {
+                    format!("hi_list_product_fields({value}.len, {value}.items)")
+                }
+                ("hi_ilist", "contains") => {
+                    if arg0.is_empty() {
+                        return Err("contains 需要一个元素实参".to_string());
+                    }
+                    format!("hi_list_contains_fields({value}.len, {value}.items, {arg0})")
+                }
+                ("hi_slist", "contains") => {
+                    if arg0.is_empty() {
+                        return Err("contains 需要一个元素实参".to_string());
+                    }
+                    format!("hi_slist_contains_fields({value}.len, {value}.items, {arg0})")
+                }
+                ("hi_ilist", "min") => format!("hi_list_min_fields({value}.len, {value}.items)"),
+                ("hi_ilist", "max") => format!("hi_list_max_fields({value}.len, {value}.items)"),
+                ("hi_slist", "min") => format!("hi_slist_min_fields({value}.len, {value}.items)"),
+                ("hi_slist", "max") => format!("hi_slist_max_fields({value}.len, {value}.items)"),
+                // 数值终结子只接数值列表。解释器是**运行期**拒绝（"product 需要整数列表"
+                // / "mean 需要数值列表"）；后端有类型信息，提前到编译期，措辞照抄。
+                ("hi_slist", "product") => {
+                    return Err("product 需要整数列表".to_string())
+                }
+                ("hi_slist", "mean") => return Err("mean 需要数值列表".to_string()),
                 // `Countable`：`list.md:17` 登记 `xs.isEmpty() -> Boolean`（带括号）。
                 // 两种列表的布局都是 `{ len, items }`，判空只看 `len`——元素类型无关。
                 // 返回类型不用在这里记：判型走 `method_return` → `shared_method_c_type`
@@ -6503,6 +6531,15 @@ impl Generator {
             }
             ("hi_ilist", "to") => Some("hi_ilist"),
             ("hi_ilist", "fold") => Some("hi_int"),
+            // 列表聚合终结子（`list.md` 的 27 / 30 / 32 / 33 行）：返回类型
+            // **跟随元素类型**，文档写 `T?` / `Number`，共享表（按文档原文翻 C 类型）
+            // 对泛型与可空一律答 `None`，所以这里按**接收者的 C 类型**给出唯一答案。
+            // 缺了这几条，即使发码正确，外围的 print / `??` / 链式下一步仍判不出
+            // 类型（`litlen` 那一轮的同一类缺陷）。`contains -> Boolean` 不在此列：
+            // 共享表本来就答 `int`——那一个只缺 arm。
+            ("hi_ilist", "product") => Some("hi_int"),
+            ("hi_ilist", "min") | ("hi_ilist", "max") => Some("hi_opt_int"),
+            ("hi_slist", "min") | ("hi_slist", "max") => Some("hi_opt_str"),
             ("hi_map", "keys") => Some("hi_slist"),
             ("hi_regex *", "isMatch") => Some("int"),
             ("hi_regex *", "findAll") => Some("hi_slist"),
