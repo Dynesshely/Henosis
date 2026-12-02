@@ -683,6 +683,15 @@ struct Generator {
     /// 所以生成侧在 `Decl` 处把这条信息记下来，switch 绑定 Ok/Err 载荷时据此选类型：
     /// Ok 走 `.obj` 里的记录实例，Err 走 `.obj` 里的 `hi_json_error`。
     slot_record_result: HashMap<u32, String>,
+    /// 「Ok 载荷是 Duration」的结果槽（`Result<Duration, TimeError>`）。
+    ///
+    /// 与 `slot_record_result` 是同一类信息的另一个投影：`Duration.parse` 的 MIR
+    /// 里同样没有 Ok 类型，而 `fill_slot_types` 对**所有**内建 Result 一律不登记
+    /// （`Ty` 表达不了「哪一种 Result」）。所以「这条内建的 Ok 载荷是 Duration」
+    /// 这一事实由生成侧在声明点记下来，`switch` 的 `Ok(d)` 绑定据此把
+    /// `hi_int` 细化成 `hi_duration`——否则 `d.to(.seconds)` 报
+    /// 「`hi_int` 上的方法 `to`」。
+    slot_duration_result: std::collections::HashSet<u32>,
     /// 类的 C 布局：`hi_cls_<Name>` → [(字段名, C 类型)]。
     class_layouts: Vec<(String, Vec<(String, String)>)>,
     /// 类方法：按声明顺序发射。
@@ -2073,7 +2082,18 @@ impl Generator {
                 self.names.insert(slot.0, name.clone());
                 self.record_map_value(*slot, mir);
                 self.note_record_list_element(*slot, mir, init.as_ref());
+                // `let p = Duration.parse(s)`：这条内建的 Ok 载荷是 `Duration`
+                // （文档写 `Result<Duration, TimeError>`），而内建 Result 不进
+                // `fill_slot_types`——所以只有声明点还看得见它。
+                //
+                // 登记之后，`switch p { Ok(d) => d.to(.seconds) }` 的 `d` 才会
+                // 落成 `hi_duration` 而不是 `hi_int`（两者同形、类型名不同，
+                // 方法分派按名字查表）。
                 if let Some(init) = init {
+                    if Self::is_duration_parse_call(init) {
+                        self.slot_duration_result.insert(slot.0);
+                        self.used_time = true;
+                    }
                     self.note_value_kind(*slot, init);
                     self.note_map_value_from_init(*slot, init);
                     self.note_container_value(*slot, init);
@@ -2628,6 +2648,9 @@ impl Generator {
                 let scalar_subject = self.scalar_subject_of(scrutinee);
                 // `Result<记录, JsonError>` 的载荷在 `.obj` 里，不在 `.value` / `.error` 里。
                 let record_ok = self.match_record_ok(scrutinee);
+                // 声明处的 `Result<Duration, …>` 要用来细化 `Ok` 载荷的类型名
+                // （见 `duration_ok_payload`）：取不到就是 `None`，走原有兜底。
+                let ok_ty = self.scrutinee_ok_ty(scrutinee);
                 self.line(format!("{subject_type} {binder} = {subject};"));
                 for (index, arm) in arms.iter().enumerate() {
                     let cond = self.match_condition(&binder, &subject_type, scalar_subject, &arm.pattern)?;
@@ -2638,7 +2661,7 @@ impl Generator {
                     }
                     self.indent += 1;
                     if let Some(line) = self
-                        .bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref())?
+                        .bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref(), ok_ty.as_ref())?
                     {
                         self.line(line);
                     }
@@ -3636,6 +3659,23 @@ impl Generator {
                     format!("hi_time_format_pattern({value}, {arg0})")
                 }
                 ("hi_datetime", "unixMillis") => format!("{value}.unix_millis"),
+                // `d.to(.milliseconds)`：选项名 → 单位编号（`time::duration_option_code`
+                // 是权威映射，与解释器同一份），向零截断。
+                // 实参是 DotName，在 MIR 里是 `Literal::Text("milliseconds")`（可能带引号）。
+                ("hi_duration", "to") => {
+                    let option = arg0
+                        .trim()
+                        .trim_matches('"')
+                        .trim_start_matches('.');
+                    let code = crate::time::duration_option_code(option).ok_or_else(|| {
+                        format!(
+                            "`.to(.{option})` 不认识（只支持 .milliseconds / .seconds / .minutes / .hours / .days）"
+                        )
+                    })?;
+                    // `hi_duration_to` 是时间前导里的内联函数，要用得带上它。
+                    self.used_time = true;
+                    format!("hi_duration_to({value}, {code})")
+                }
                 // Duration 实例方法（纯算术，不置 used_time——旧路径同样不置）。
                 ("hi_duration", "toMillis") => value.clone(),
                 ("hi_duration", "toSeconds") => format!("((hi_float)({value}) / 1000.0)"),
@@ -6805,7 +6845,13 @@ impl Generator {
             crate::ir::Ty::Num => "hi_fresult",
             crate::ir::Ty::Named(name) => match name.as_str() {
                 "DateTime" => "hi_dt_result",
-                "Duration" => "hi_duration_result",
+                // `Duration` 的 Ok 载荷是 `hi_duration`（`long long`），与 `hi_result`
+                // 的 `value`（`hi_int`）**同形**——而 C 运行时里从来没有
+                // `hi_duration_result` 这个聚合（见 runtime.rs 的 TIME_PRELUDE：
+                // 只有 `hi_dt_result`，`Duration.parse` 的入口 `hi_duration_parse`
+                // 返回的也是 `hi_result`）。写成不存在的类型名就是 clang 的
+                // 「unknown type name」，所以这里必须落回 `hi_result`。
+                "Duration" => "hi_result",
                 "Regex" => "hi_regex_result",
                 "Json" => "hi_json_result",
                 _ => "hi_result",
@@ -6815,6 +6861,24 @@ impl Generator {
                 "hi_slist_result"
             }
             _ => "hi_result",
+        }
+    }
+
+    /// `Result<Duration, TimeError>` 的 Ok 载荷在 C 里的类型名。
+    ///
+    /// 只有声明类型**确实写着** `Duration` 时才返回 `Some`——这是声明处的既有信息，
+    /// 不是推断。其余形态一律 `None`，由调用方走原有的兜底。
+    ///
+    /// 为什么需要这一层：`hi_duration` 是 `long long` 的 typedef，与 `hi_int`
+    /// **同形但不同名**，而方法分派（`shared_method_c_type` / `emit_method`）
+    /// 按**类型名**查表。绑成 `hi_int` 的 `Ok(d)` 调 `d.to(.seconds)` 就查不到。
+    fn duration_ok_payload(ty: &crate::ir::Ty) -> Option<&'static str> {
+        let crate::ir::Ty::Result(ok, _) = ty else {
+            return None;
+        };
+        match &**ok {
+            crate::ir::Ty::Named(name) if name == "Duration" => Some("hi_duration"),
+            _ => None,
         }
     }
 
@@ -6835,6 +6899,12 @@ impl Generator {
         match subject_type {
             "hi_regex_result" => "hi_regex *",
             "hi_json_result" => "hi_json *",
+            // `hi_dt_result` 的载荷**按函数区分**：`DateTime.parse` 装的是
+            // `hi_datetime`，`Duration.parse` 装的是 `hi_duration`（标量毫秒）。
+            // 两者同名只是历史原因（`hi_dt_result` 的 Ok 字段类型固定为
+            // `hi_datetime`，而 `hi_duration` 是 `long long`）——Duration.parse
+            // 实际返回的是 `hi_result`（见 `runtime.rs` 的 `hi_duration_parse`），
+            // 所以这里不该把 `hi_dt_result` 的载荷给成 datetime 之外的东西。
             "hi_dt_result" => "hi_datetime",
             "hi_duration_result" => "hi_duration",
             "hi_str_result" => "const char*",
@@ -6843,8 +6913,54 @@ impl Generator {
             "hi_json_str_result" => "const char*",
             "hi_slist_result" => "hi_slist",
             "hi_fresult" => "hi_float",
+            // `hi_result` 的载荷按**声明类型**决定：`Result<Duration, TimeError>`
+            // 的 Ok 是 `hi_duration`（`long long`，与 `hi_int` 同形），但方法分派
+            // 按类型名查表——绑成 `hi_int` 的话 `d.to(.seconds)` 会报
+            // 「`hi_int` 上的方法 `to`」。调用点已知声明类型时那里会更准（见
+            // `bind_payload` 对 `hi_result` 的处理），这里只兜底。
             _ => "hi_int",
         }
+    }
+
+    /// 这个值是不是 `Duration.parse(...)` 的内建调用。
+    ///
+    /// 只看 `Callee::Builtin{ owner: "Duration", name: "parse" }` 这一条：
+    /// 那是文档写着 `Result<Duration, TimeError>` 的那条内建，**声明处的事实**，
+    /// 不是按值形态猜出来的。
+    fn is_duration_parse_call(value: &Value) -> bool {
+        matches!(
+            value,
+            Value::Call {
+                callee: crate::ir::Callee::Builtin { owner, name },
+                ..
+            } if owner == "Duration" && name == "parse"
+        )
+    }
+
+    /// 被匹配值的 **MIR 声明类型**（只对槽取值；其余形态 `None`）。
+    ///
+    /// 用途只有一个：`switch` 的 `Ok(v)` 载荷要按声明处的 `Result<Duration, …>`
+    /// 细化类型名（见 `duration_ok_payload`）。**这是声明事实，不是推断**——
+    /// `slot_mir_types` 是 `Mir::all_slot_types()` 的快照，只含声明点写得出的类型。
+    ///
+    /// 拿不到就返回 `None`，调用方走原有兜底：不猜、不按值形态反推。
+    /// 两个来源，按可靠度取：
+    ///
+    /// 1. `slot_mir_types` 里真有 `Result<…>` 的（用户函数返回类型写明的）；
+    /// 2. 声明点登记的「这条内建的 Ok 载荷是 Duration」（`slot_duration_result`）
+    ///    —— 内建 Result 不进 `fill_slot_types`，所以只能在这里补。
+    fn scrutinee_ok_ty(&self, scrutinee: &Value) -> Option<crate::ir::Ty> {
+        let Value::Load(Place::Slot(slot)) = scrutinee else {
+            return None;
+        };
+        if self.slot_duration_result.contains(&slot.0) {
+            return Some(crate::ir::Ty::Result(
+                Box::new(crate::ir::Ty::Named("Duration".to_string())),
+                Box::new(crate::ir::Ty::Named("TimeError".to_string())),
+            ));
+        }
+        let ty = self.slot_mir_types.get(&slot.0)?;
+        Some(ty.clone())
     }
 
     /// 被匹配值的槽如果是「Ok 载荷是记录」的结果（`Result<记录, JsonError>`），
@@ -6867,6 +6983,7 @@ impl Generator {
         subject_type: &str,
         pattern: &crate::ir::Pattern,
         record_ok: Option<&str>,
+        ok_ty: Option<&crate::ir::Ty>,
     ) -> Result<Option<String>, String> {
         let Some((slot, name)) = Self::payload_of(pattern) else {
             return Ok(None);
@@ -6924,7 +7041,21 @@ impl Generator {
                 format!("{record} {name} = *({record} *)({binder}.obj);")
             }));
         }
-        let field = self.payload_field(subject_type, pattern);
+        // `hi_result` 的 Ok 载荷按**声明类型**细化。
+        //
+        // `Result<Duration, TimeError>` 的 Ok 是 `hi_duration`（`long long`），与
+        // `hi_result.value` 的 `hi_int` **同形但不同名**，而方法分派按类型名查表：
+        // 绑成 `hi_int` 的话
+        // `switch Duration.parse(s) { Ok(d) => d.to(.seconds) }` 就报
+        // 「`hi_int` 上的方法 `to`」。
+        //
+        // 这里**不猜**：`ok_ty` 是被匹配值的声明类型（`Mir::all_slot_types` 里
+        // 写着 `Result<Duration, TimeError>`），只有它确实是 `Duration` 才细化；
+        // 其余情况保持原有的 `hi_int` 兜底。
+        let field = match ok_ty.map(Self::duration_ok_payload) {
+            Some(Some(refined)) if subject_type == "hi_result" => refined.to_string(),
+            _ => self.payload_field(subject_type, pattern),
+        };
         self.slot_types.insert(slot.0, field.clone());
         // Ok 的载荷是 `.value`、Err 的是 `.error`。
         // 例外：`hi_json_str_result`（`Result<String, JsonError>`）的 Ok 字段叫 `text`
@@ -7005,12 +7136,13 @@ impl Generator {
         let subject_type = self.value_ctype(scrutinee)?;
         let scalar_subject = self.scalar_subject_of(scrutinee);
         let record_ok = self.match_record_ok(scrutinee);
+        let ok_ty = self.scrutinee_ok_ty(scrutinee);
         let binder = self.fresh_temp();
         parts.push(format!("{subject_type} {binder} = {subject};"));
         // 第一遍只登记载荷槽的类型：分支体里的 `o.id` / `e.path` 要按它查布局，
         // 而结果类型也常常只能从分支值推出来（`"{o.id}"` → const char*）。
         for arm in arms {
-            self.bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref())?;
+            self.bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref(), ok_ty.as_ref())?;
         }
         let out_ty = match target {
             Some(target) => target.to_string(),
@@ -7038,7 +7170,7 @@ impl Generator {
             });
             // 载荷绑定（名字 + 类型已经登记过，这里再取一次声明行）。
             if let Some(line) = self
-                .bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref())?
+                .bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref(), ok_ty.as_ref())?
             {
                 parts.push(line);
             }
@@ -7833,6 +7965,23 @@ impl Generator {
                 "hi_json_null_value()".to_string()
             }
             // ---- Time / Duration：要内嵌时间库 ----
+            // `Duration.of(days:hours:minutes:seconds:)`：命名实参在 `lower` 已按
+            // 签名位置对齐（`align_args`），这里拿到的 `args` 就是那四个位置——
+            // 缺省的由 `lower` 补成默认值表达式，所以按序取即可。
+            ("Duration", "of") => {
+                self.used_time = true;
+                let days = if arg0.is_empty() { "0".to_string() } else { arg0.clone() };
+                let hours = if arg1.is_empty() { "0".to_string() } else { arg1.clone() };
+                let minutes = rendered.get(2).cloned().unwrap_or_else(|| "0".to_string());
+                let seconds = rendered.get(3).cloned().unwrap_or_else(|| "0".to_string());
+                format!("hi_duration_of({days}, {hours}, {minutes}, {seconds})")
+            }
+            // `Duration.parse(s)`：Ok 走毫秒载荷、Err 走错误文本，形状与 `hi_result`
+            // 一致（`switch` 与打印都复用既有规则）。
+            ("Duration", "parse") => {
+                self.used_time = true;
+                format!("hi_duration_parse({arg0})")
+            }
             ("Time", "parse") | ("DateTime", "parse") => {
                 self.used_time = true;
                 format!("hi_time_parse({arg0})")
@@ -8082,6 +8231,14 @@ impl Generator {
             ("Time", "now") | ("DateTime", "now") => Some("hi_datetime"),
             ("Time", "fromUnix") | ("DateTime", "fromUnix") => Some("hi_datetime"),
             ("Duration", "seconds") | ("Time", "duration") => Some("hi_duration"),
+            // `Duration.of(...)` 与 `Duration.seconds(n)` 同形。
+            ("Duration", "of") => Some("hi_duration"),
+            // `Duration.parse` 是 `Result<Duration, TimeError>`：与 `DateTime.parse`
+            // 同一聚合形状（`hi_dt_result`），Ok 载荷是 `hi_duration`（标量毫秒）。
+            // `Duration.parse` 的运行时是 `hi_duration_parse`，返回的是 **`hi_result`**
+            // （Ok 载荷是 `hi_duration` = `long long`，正好是 `hi_result.value` 的
+            // `hi_int`）；`hi_dt_result` 的 Ok 字段是 `hi_datetime` 结构体，装不下。
+            ("Duration", "parse") => Some("hi_result"),
             _ => None,
         }
     }
@@ -10437,7 +10594,17 @@ fn shared_method_c_type(receiver_ty: &str, method: &str) -> Option<&'static str>
     // `Duration` 的换算方法恒为浮点。文档写 `-> Number`，这里的 `Number`
     // 是方法的固有约定（换算结果带小数），不是泛型推导——与 `List.sum()` 的
     // `Number`（跟随元素类型）语义不同。
-    if receiver_ty == "hi_duration" && method.starts_with("to") {
+    // `d.to(.milliseconds)` 是**整数**（文档写 `-> Integer`，向零截断），
+    // 而 `toMillis` / `toSeconds` / … 那批是**浮点**（文档写 `-> Number`）。
+    // 判据是「方法名恰好是 `to`」这一条要**排除掉**，否则 `to` 会被当成换算族，
+    // 产物印成 `93600000.0` 而解释器给 `93600000`。
+    // 判据是**逐个方法名**，不是前缀：`toMillis` 的文档是 `-> Integer`，
+    // 落成浮点会让产物印 `93600000.0`（LLVM 侧是 `i64`，三路立刻不一致）。
+    // `to` 同样不在这个名单里——它也是整数（见 time.md 的 `d.to(.unit) -> Integer`）。
+    // 这一族只剩真正带小数的四个。
+    if receiver_ty == "hi_duration"
+        && matches!(method, "toSeconds" | "toMinutes" | "toHours" | "toDays")
+    {
         return Some("hi_float");
     }
     c_type_of_doc_return(text)
