@@ -2147,6 +2147,15 @@ impl Generator {
                     ));
                     return Ok(());
                 }
+                // 顶层 `let p = Duration.parse(s)` 同样是 **Assign**（不是 Decl）：
+                // 顶层 `let` 被提升成 `GlobalVar`，`Lowerer` 只在入口塞一条赋值。
+                // 所以 `Stmt::Decl` 那一处的登记在这条形态上看不到——不补这一处，
+                // `switch p { Ok(d) => d.to(.seconds) }` 的 `d` 仍是 `hi_int`，
+                // 报「`hi_int` 上的方法 `to`」。
+                if !self.declared.contains(&slot.0) && Self::is_duration_parse_call(value) {
+                    self.slot_duration_result.insert(slot.0);
+                    self.used_time = true;
+                }
                 // 顶层 `let 名: Result<记录, JsonError> = …` 在 MIR 里落成 **Assign**
                 // （不是 Decl）：`Stmt::Assign` 自己没有 `ty` 字段，注解类型在
                 // `mir.globals` 那张表上——那是顶层声明唯一的类型来源。
@@ -7052,7 +7061,11 @@ impl Generator {
         // 这里**不猜**：`ok_ty` 是被匹配值的声明类型（`Mir::all_slot_types` 里
         // 写着 `Result<Duration, TimeError>`），只有它确实是 `Duration` 才细化；
         // 其余情况保持原有的 `hi_int` 兜底。
-        let field = match ok_ty.map(Self::duration_ok_payload) {
+        // **只对 `Ok` 细化**：`Err` 的载荷恒为错误文本（`const char*`），
+        // 与 Ok 载荷的类型无关。不区分就会把 `Err(e)` 的 `e` 也当成
+        // `hi_duration`，随后 `print(e)` 报「无法判断要打印的值的类型」。
+        let is_ok = matches!(pattern, crate::ir::Pattern::Variant { name, .. } if name == "Ok");
+        let field = match ok_ty.filter(|_| is_ok).map(Self::duration_ok_payload) {
             Some(Some(refined)) if subject_type == "hi_result" => refined.to_string(),
             _ => self.payload_field(subject_type, pattern),
         };
