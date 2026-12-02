@@ -136,6 +136,66 @@ pub(crate) fn map_value_kind(ty: &Ty) -> Option<MapValueKind> {
     }
 }
 
+/// 列表高阶方法（`map` / `fold`）的泛型参数 U 不是 Integer 时的**统一报错文案**。
+///
+/// 两个后端共用这一段文本：同一条程序在 C / LLVM 上必须给出**一模一样**的
+/// 拒绝理由，否则用户会以为撞上了两个不同的限制。
+///
+/// 为什么必须报错而不是接着生成（这一批缺陷的教训）：
+/// `list.md` 写的是 `map(f: (T) => U) -> List<U>`、`fold(init: U, f: (U, T) => U) -> U`
+/// —— 结果表示取决于泛型参数 U。而两个后端**只有 U = Integer 的实现**，旧代码把
+/// U 硬编码成「接收者表示 / `hi_int`」，于是 `[1, 2].map(x => x * 1.5)` 在 C 与
+/// LLVM 上都静默给 `[1, 3]`、`fold(0.0, (a, x) => a + x)` 给 `3`，**退出码 0**。
+///
+/// **「推得出 U」也不等于「推得对」**：lambda 体依赖外部（调用返回 `Unknown`、
+/// `if` 两支类型不同）时推断不可靠，而推断错了就是静默错值——比「不支持」严重
+/// 得多。所以这里只放行 U = Integer，其余形态一律明确停下。
+pub(crate) fn list_higher_order_u_unsupported(method: &str, u_name: &str) -> String {
+    format!(
+        "`{method}` 的结果类型 U 是 {u_name}，而当前只支持 U = Integer：\
+         List<{u_name}> 的结果表示还没有实现，旧实现会把结果**静默截断成整数**。\
+         这里拒绝生成，而不是给你一个错值。\
+         请把映射 / 归约改成 Integer，或改用 fold / 手工循环。"
+    )
+}
+
+/// 列表高阶方法的 U **推不出来**时的统一报错文案（与上面同一条理由）。
+pub(crate) fn list_higher_order_u_unknown(method: &str) -> String {
+    format!(
+        "`{method}` 的结果类型 U 推不出来（lambda 体依赖外部推断 / 实参不是 lambda 字面量），\
+         而当前只支持 U = Integer。按推测的类型落码会静默给出**错值**，\
+         所以这里拒绝生成。请把 lambda 改成返回 Integer 的自足表达式，或显式改写成循环。"
+    )
+}
+
+/// LLVM 类型 → 报错里给人看的语言类型名（与 `scalar_language_name` 同一张表，
+/// 只是键是 LLVM 类型名）。两个后端报错文案必须一致，所以两边都落在这里。
+pub(crate) fn llvm_scalar_language_name(llvm: &str) -> &str {
+    match llvm {
+        "i64" => "Integer",
+        "double" => "Number",
+        "i1" | "i32" => "Boolean",
+        "i8*" => "Text",
+        "%hi_val" => "Number",
+        other => other,
+    }
+}
+
+/// 后端 C 类型 → 报错里给人看的语言类型名。
+///
+/// 只覆盖列表元素可能出现的标量；其余原样给出（用户看到的是记录名等），
+/// 比硬编一个「未知类型」更有用。
+pub(crate) fn scalar_language_name(ctype: &str) -> &str {
+    match ctype {
+        "hi_int" => "Integer",
+        "hi_float" => "Number",
+        "int" => "Boolean",
+        "const char*" => "Text",
+        "hi_val" => "Number",
+        other => other,
+    }
+}
+
 /// JSON 无类型树的**种类**（`switch j { JsonObject(fields) => ... }` 的判定依据）。
 ///
 /// 这是「Json 构造器模式名 → 运行时种类编号」的**唯一判决点**：`ir_to_c` 与
@@ -542,6 +602,22 @@ struct Generator {
     closure_param_types: HashMap<u32, Vec<String>>,
     /// `mapValues` 的 lambda：返回 C 类型（同上，按闭包体尾值推断）。
     closure_ret_types: HashMap<u32, String>,
+    /// 闭包 id → 体尾值（`Closure::body.tail` 的快照）。
+    ///
+    /// 列表高阶方法（`map` / `fold`）的结果表示取决于泛型参数 U，而 U 在 MIR 里
+    /// 是 `Unknown`，只能从**闭包体尾值**推断（与 `prepare_map_value_lambdas`
+    /// 同一手法）。`emit_value` 这条路拿不到 `&Mir`，所以在这里留一份快照：
+    /// 不搬这份表，`emit_call` 就只能猜 U——猜错就是静默错值。
+    closure_tails: HashMap<u32, Option<Value>>,
+    /// 闭包 id → 形参槽与**声明**类型（同上，推断尾值时要把形参槽登记进
+    /// `slot_types`，否则 `x => x` 这种「体就是读形参」的 lambda 推不出类型）。
+    closure_param_slots: HashMap<u32, Vec<(u32, crate::ir::Ty)>>,
+    /// 闭包 id → **标注过**的返回 C 类型（`Closure.ret` 不是 `Unknown` 时）。
+    ///
+    /// 有标注时它就是 U 的权威答案，不该再靠体尾值推：
+    /// `let f = (x: Integer) -> Integer { x * 2 }` 的体是块、没有尾值，
+    /// 只按尾值推会误报「U 推不出来」。
+    closure_declared_rets: HashMap<u32, String>,
     /// 是否已经发过 `MapEntry` 的 typedef（用到 entries / Map.from 才发）。
     map_entry_typedef: bool,
     /// `MapEntry` 字面量列表的静态键数组（`hi_ek_N`）：`hi_entries.keys` 是
@@ -944,6 +1020,23 @@ impl Generator {
         // 把类型补进 `slot_types`：`emit_closure` 与闭包原型**同一来源**，
         // 不另开第二个推导。
         self.prepare_map_value_lambdas(mir);
+        // 闭包的体尾值 / 形参槽快照：列表高阶方法的 U 只能从这里推断，
+        // 而 `emit_value` 那条路拿不到 `&Mir`（见字段上的注释）。
+        for (index, closure) in mir.closures.iter().enumerate() {
+            if !matches!(closure.ret, crate::ir::Ty::Unknown) {
+                self.closure_declared_rets
+                    .insert(index as u32, Self::ctype(closure.ret.clone()));
+            }
+            self.closure_tails.insert(index as u32, closure.body.tail.clone());
+            self.closure_param_slots.insert(
+                index as u32,
+                closure
+                    .params
+                    .iter()
+                    .map(|(slot, _, ty)| (slot.0, ty.clone()))
+                    .collect(),
+            );
+        }
         // 旧的「第二遍：接口默认方法」「第三遍：继承方法沿 `extends` 链重发」
         // 已合并进上面那一份 `Mir::method_sources` 计划——两遍各自只看半边来源
         // 正是本缺陷的根因（接口默认方法只认直接 implements，继承重发只认
@@ -3485,13 +3578,26 @@ impl Generator {
                     format!("({{ hi_map {holder} = {value}; {body}; }})")
                 }
                 // 高阶方法：lambda 在 C 里就是函数名，直接传。
+                //
+                // 结果表示取决于泛型参数 U（`map -> List<U>`、`fold -> U`），
+                // 而运行时只有 U = Integer 的入口——U 不是 Integer 时**明确报错**，
+                // 不许静默截断（见 `require_list_u_integer`）。
                 ("hi_ilist", "map") => {
+                    self.require_list_u_integer("map", None, args.first().map(|a| &a.value), "hi_int")?;
                     format!("hi_list_map_fields({value}.len, {value}.items, {arg0})")
                 }
                 ("hi_ilist", "filter") => {
+                    // `filter` 的判据是 `(T) => Boolean`、结果表示恒等于接收者，
+                    // 没有 U 的问题——所以这里不校验（它是唯一天然正确的那个）。
                     format!("hi_list_filter_fields({value}.len, {value}.items, {arg0})")
                 }
                 ("hi_ilist", "fold") => {
+                    self.require_list_u_integer(
+                        "fold",
+                        args.first().map(|a| &a.value),
+                        args.get(1).map(|a| &a.value),
+                        "hi_int",
+                    )?;
                     let arg1 = rendered.get(1).cloned().unwrap_or_default();
                     format!("hi_list_fold_fields({value}.len, {value}.items, {arg0}, {arg1})")
                 }
@@ -3526,6 +3632,8 @@ impl Generator {
                 // 所以这里也照做——产物形状必须一致。
                 ("hi_ilist", "iter") => value.clone(),
                 ("hi_ilist", "map") => {
+                    // 迭代管道里的 `map` 与直接调用同一条判据、同一条报错文案。
+                    self.require_list_u_integer("map", None, args.first().map(|a| &a.value), "hi_int")?;
                     format!("hi_list_map_fields({value}.len, {value}.items, {arg0})")
                 }
                 ("hi_ilist", "filter") => {
@@ -6783,6 +6891,85 @@ impl Generator {
             "set" | "remove" | "mapValues" => Some("hi_map".to_string()),
             _ => None,
         }
+    }
+
+    /// 列表高阶方法（`map` / `fold`）的泛型参数 U 必须是 Integer，否则明确报错。
+    ///
+    /// `list.md` 写的是 `map(f: (T) => U) -> List<U>`、`fold(init: U, f: (U, T) => U) -> U`
+    /// —— 结果表示由 U 决定。而两个后端**只有 U = Integer 的实现**：
+    /// `map` 发 `hi_list_map_fields`（`hi_int (*)(hi_int)` → `hi_ilist`）、
+    /// `fold` 发 `hi_list_fold_fields`（返回 `hi_int`）。U 不是 Integer 时继续按
+    /// 这套落码，结果会被**静默截断成整数**：`[1, 2].map(x => x * 1.5)` → `[1, 3]`，
+    /// 退出码 0。所以这里把它变成明确报错。
+    ///
+    /// U 的来源：`fold` 是初值 `init` 的类型，`map` 是 lambda 的返回类型；
+    /// 后者在 MIR 里是 `Unknown`，只能从闭包体尾值推断（与
+    /// `prepare_map_value_lambdas` 同一手法）。推断**不可靠**时也一并报错——
+    /// 见 `list_higher_order_u_unsupported` 的说明。
+    fn require_list_u_integer(
+        &mut self,
+        method: &str,
+        seed: Option<&Value>,
+        lambda: Option<&Value>,
+        elem_ctype: &str,
+    ) -> Result<(), String> {
+        // fold 的 U 由初值给出（`fold(init: U, …)`），先判它：初值不是 Integer 时
+        // 连 lambda 形参的宽度都不对，没必要再往下推。
+        let seed_ctype = seed.and_then(|value| self.value_ctype_opt(value));
+        if let Some(seed) = &seed_ctype {
+            if seed != "hi_int" {
+                return Err(list_higher_order_u_unsupported(
+                    method,
+                    scalar_language_name(seed),
+                ));
+            }
+        }
+        let u = match lambda {
+            Some(Value::Closure { id, .. }) => {
+                // 推断前先把形参槽登记进 `slot_types`（`fold` 的累加器是 U、
+                // 元素是接收者的元素类型），否则「体就是读形参」的 lambda 只能推成空。
+                if let Some(params) = self.closure_param_slots.get(&id.0).cloned() {
+                    for (index, (slot, _)) in params.iter().enumerate() {
+                        let ty = match (method, index) {
+                            ("fold", 0) => seed_ctype.clone(),
+                            ("fold", 1) | ("map", 0) => Some(elem_ctype.to_string()),
+                            _ => None,
+                        };
+                        if let Some(ty) = ty {
+                            self.slot_types.entry(*slot).or_insert(ty);
+                        }
+                    }
+                }
+                // 有标注时以标注为准（块体没有尾值，只按尾值推会误报）。
+                match self.closure_declared_rets.get(&id.0) {
+                    Some(declared) => Some(declared.clone()),
+                    None => match self.closure_tails.get(&id.0) {
+                        Some(Some(tail)) => self.value_ctype_opt(tail),
+                        _ => None,
+                    },
+                }
+            }
+            // 具名函数做实参（`.map(todoFrom)`）：U 就是它的返回类型。
+            Some(other) => self.callable_return_ctype(other),
+            None => None,
+        };
+        match u {
+            Some(ty) if ty == "hi_int" => Ok(()),
+            Some(ty) => Err(list_higher_order_u_unsupported(
+                method,
+                scalar_language_name(&ty),
+            )),
+            None => Err(list_higher_order_u_unknown(method)),
+        }
+    }
+
+    /// `Value` 作为「可调用值」时的返回 C 类型：只认具名函数引用。
+    fn callable_return_ctype(&self, value: &Value) -> Option<String> {
+        let Value::Load(Place::Slot(slot)) = value else {
+            return None;
+        };
+        let name = self.names.get(&slot.0)?;
+        self.function_returns.get(name).cloned()
     }
 
     /// 方法的返回 C 类型（接收者类型 + 方法名）。

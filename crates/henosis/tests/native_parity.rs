@@ -3847,6 +3847,56 @@ fn text_length_is_rejected_three_way() {
     );
 }
 
+/// 列表高阶方法的**结果表示**取决于泛型参数 U（`list.md`：`map(f: (T) => U) -> List<U>`、
+/// `fold(init: U, f: (U, T) => U) -> U`），而两个后端只有 U = Integer 的实现。
+///
+/// 缺陷原貌（2026-12-02）：U 被硬编码成「接收者表示 / `hi_int`」，于是
+///
+/// | 程序 | 解释器 | C / LLVM |
+/// |---|---|---|
+/// | `[1, 2].map(x => x * 1.5)` | `[1.5, 3.0]` | **`[1, 3]`** |
+/// | `[1, 2].fold(0.0, (a, x) => a + x)` | `3.0` | **`3`** |
+/// | `[1, 2].map(x => x > 1)` | `[false, true]` | **`[0, 1]`** |
+///
+/// 都是**退出码 0 的静默错值**——这比「明确报错」严重得多。修法是明确报错：
+/// U 在 MIR 里是 `Unknown`，只能从闭包体尾值推，而「推得出」不等于「推得对」
+/// （见 `ir_to_c::require_list_u_integer`），所以不放行任何非 Integer 的 U。
+///
+/// 两个后端必须给出**逐字相同**的理由：同一条程序撞上两种措辞，用户会以为
+/// 是两个不同的限制。
+#[test]
+fn list_higher_order_non_integer_u_is_rejected_three_way() {
+    for (src, expected_u) in [
+        ("print([1, 2].map(x => x * 1.5))\n", "Number"),
+        ("print([1, 2].map(x => x > 1))\n", "Boolean"),
+        ("print([1, 2].map(x => \"n\"))\n", "Text"),
+        ("print([1, 2].fold(0.0, (a, x) => a + x))\n", "Number"),
+        // 迭代管道里的 `map` 是**另一条发码路径**（`iter().map()`），一起钉。
+        ("print([1, 2].iter().map(x => x * 1.5).to(.list))\n", "Number"),
+    ] {
+        // 解释器是**对的**（它按运行期的值走），所以这条只钉两个原生后端。
+        assert!(henosis::eval::run(src).is_ok(), "解释器不该拒绝：{src}");
+        let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
+        let c = henosis::ir_to_c::compile(&mir).expect_err("C 后端必须拒绝非整数的 U");
+        let ll = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 后端必须拒绝非整数的 U");
+        assert_eq!(
+            c, ll,
+            "两侧的拒绝理由必须逐字相同：\nC   = {c}\nLLVM= {ll}"
+        );
+        assert!(
+            c.contains(expected_u),
+            "报错里要点出 U 的实际类型 {expected_u}：{c}"
+        );
+        assert!(c.contains("只支持 U = Integer"), "报错里要给出判据：{c}");
+    }
+    // 别修坏：U = Integer 的那几条仍然三路正确，且 `filter` 不受影响
+    // （它的判据是 `(T) => Boolean`、结果表示恒等于接收者，本来就没有 U 的问题）。
+    run_three_way(
+        "list-hof-integer",
+        "print([1, 2].map(x => x * 2))\nprint([1, 2].fold(0, (a, x) => a + x))\nprint([1, 2].filter(x => x > 1))\nprint([1, 2].map(x => x))\n",
+    );
+}
+
 /// 容器字面量**直接**取 `.length`（`[1, 2, 3].length`）：三路一致。
 ///
 /// 缺陷原貌（2026-12-02）：解释器 `3`、LLVM `3`，C 后端**拒绝**：
