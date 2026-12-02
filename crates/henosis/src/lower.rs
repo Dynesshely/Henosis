@@ -362,6 +362,19 @@ struct FnDefaults {
     exprs: Vec<Option<Node>>,
 }
 
+/// 内建成员的形参表：`check::Signature`（必填 / 总数 / 名字 / 有无默认值）
+/// 加每个形参的默认值（已降成 MIR 值）。
+///
+/// 与 [`FnDefaults`] 的差别只有一处：内建的默认值来自 `docs/stdlib` 的签名
+/// **原文**（`stdlib_members` 是它的生成物），所以是已经落好的 `Value`，
+/// 没有 AST 节点可降。
+#[derive(Debug, Clone)]
+struct BuiltinSignature {
+    signature: crate::check::Signature,
+    /// 与 `signature.total` 等长：第 i 格是该形参的默认值。
+    defaults: Vec<Option<Value>>,
+}
+
 /// 「函数当值」需要一个顶层函数的什么信息（路线 A 的包装闭包按它生成）。
 #[derive(Debug, Clone)]
 struct FnValueSig {
@@ -3559,13 +3572,24 @@ impl<'a> Lowerer<'a> {
                 if let NodeKind::Name = receiver.kind {
                     if let Some(type_name) = receiver.text.clone() {
                         if self.resolve(&type_name).is_none() && Self::looks_like_type(&type_name) {
+                            // 内建静态调用（`Duration.of(minutes: 90)`）的命名实参必须
+                            // 在这里按名落位：MIR 的 `Value::Call` 只带值、不带名字，
+                            // 生成侧两个后端按**位置**取，所以名字一旦丢失，
+                            // `minutes: 90` 就被当成第一个形参 `days`（产物 7776000000，
+                            // 解释器 5400000）——正是 0033 记录构造那条注释说的静默错值。
+                            // `lower` 是最后一个还看得见名字的地方。
+                            //
+                            // 判据复用 `check::align_args`，与函数调用 / 记录构造**同一套**：
+                            // 缺省的格子按签名补默认值表达式（`Duration.of` 的四个形参
+                            // 文档里都写了 `= 0`，C 侧原本就靠这一点按序取）。
+                            let aligned = self.align_builtin_args(node, &type_name, &method, &args)?;
                             return Ok(Value::Call {
                                 callee: crate::ir::Callee::Builtin {
                                     owner: type_name,
                                     name: method,
                                 },
                                 recv: None,
-                                args,
+                                args: aligned,
                                 origin: self.origin_of(node),
                             });
                         }
@@ -3583,6 +3607,155 @@ impl<'a> Lowerer<'a> {
                 format!("此调用形态尚未下降到 MIR：{}", callee_node.kind.as_str()),
             )),
         }
+    }
+
+    /// 内建成员的**形参表**（名字 + 默认值），来自共享事实源。
+    ///
+    /// 形参名与默认值都从 `docs/stdlib` 的签名原文读（`stdlib_members` 是它生成的），
+    /// 不在下降阶段另抄一份参数表——那正是「同一份事实两处实现」的口子。
+    ///
+    /// 默认值只解析**能确定落成 MIR 字面量**的那几种（整数 / `true` / `false`）。
+    /// 其余形态（`.info` / `{}` / `natural` / `" "`）返回 `None`：那些成员今天
+    /// 的调用路径各自有专门处理（`Log.*` 的结构化字段、`List.sorted` 的排序器），
+    /// 介进来只会多一条会漂的路径。`None` 表示「这次不做对齐」，不猜。
+    fn builtin_signature(owner: &str, member: &str) -> Option<BuiltinSignature> {
+        let rows = crate::stdlib_members::members_of(owner)?;
+        let signature = rows
+            .iter()
+            .find(|(name, _, _)| *name == member)
+            .map(|(_, signature, _)| *signature)?;
+        let open = signature.find('(')?;
+        let close = signature.rfind(')')?;
+        if close < open {
+            return None;
+        }
+        let inner = &signature[open + 1..close];
+        let mut names: Vec<String> = Vec::new();
+        let mut defaults: Vec<Option<Value>> = Vec::new();
+        if !inner.trim().is_empty() {
+            for part in Self::split_top_level_commas(inner) {
+                // `days: Integer = 0`：名字在第一个 `:` 之前，默认值在 `=` 之后。
+                let (head, default) = match part.split_once('=') {
+                    Some((head, default)) => (head, Some(default.trim())),
+                    None => (part.as_str(), None),
+                };
+                let name = head.split(':').next()?.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                names.push(name.to_string());
+                match default {
+                    None => defaults.push(None),
+                    Some(text) => defaults.push(Some(Value::Literal(Self::builtin_default_value(text)?))),
+                }
+            }
+        }
+        Some(BuiltinSignature {
+            signature: crate::check::Signature {
+                required: defaults.iter().filter(|value| value.is_none()).count(),
+                total: names.len(),
+                names,
+                has_default: defaults.iter().map(|value| value.is_some()).collect(),
+            },
+            defaults,
+        })
+    }
+
+    /// 按**顶层**逗号切分（`f: (T) => U` 里的逗号不算）。
+    fn split_top_level_commas(text: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (index, ch) in text.char_indices() {
+            match ch {
+                '(' | '<' | '{' | '[' => depth += 1,
+                ')' | '>' | '}' | ']' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    out.push(text[start..index].trim().to_string());
+                    start = index + 1;
+                }
+                _ => {}
+            }
+        }
+        out.push(text[start..].trim().to_string());
+        out
+    }
+
+    /// 签名里的默认值文本 → MIR 字面量。认不出就 `None`（不做这次对齐）。
+    fn builtin_default_value(text: &str) -> Option<crate::ir::Literal> {
+        let text = text.trim();
+        match text {
+            "true" => return Some(crate::ir::Literal::Bool(true)),
+            "false" => return Some(crate::ir::Literal::Bool(false)),
+            _ => {}
+        }
+        text.parse::<i128>().ok().map(crate::ir::Literal::Int)
+    }
+
+    /// 内建静态调用（`Duration.of(minutes: 90)`）的命名实参对齐。
+    ///
+    /// 名字与默认值都取自**共享事实源**（`docs/stdlib` 的签名原文，经
+    /// `stdlib_members` 生成），不在下降阶段另抄一份参数表。
+    ///
+    /// 三种情况原样返回（不做任何改动，与调用前一致）：
+    /// 1. `args` 里没有任何命名实参——位置实参按源码顺序落位就是对的；
+    /// 2. 签名里查不到这个成员——那不是已知的内建，交给后端报它自己的错；
+    /// 3. 签名解析不出形参名——同上，不猜。
+    ///
+    /// 否则按 `check::align_args` 重排（缺省格子补默认值表达式）：判据与
+    /// 函数调用、记录构造**同一份**，不另写一套。
+    fn align_builtin_args(
+        &mut self,
+        node: &Node,
+        owner: &str,
+        method: &str,
+        args: &[crate::ir::Arg],
+    ) -> R<Vec<crate::ir::Arg>> {
+        let arg_names: Vec<Option<&str>> = node
+            .children
+            .iter()
+            .skip(1)
+            .filter(|child| child.kind == NodeKind::Param)
+            .map(|child| child.text.as_deref())
+            .collect();
+        // 没有命名实参 / 形状对不上：原样返回，交给既有路径。
+        if !arg_names.iter().any(|name| name.is_some()) || arg_names.len() != args.len() {
+            return Ok(args.to_vec());
+        }
+        let Some(signature) = Self::builtin_signature(owner, &crate::overload::canonical_fn_name(method)) else {
+            return Ok(args.to_vec());
+        };
+        let slots = match crate::check::align_args(&signature.signature, &arg_names) {
+            Ok(slots) => slots,
+            Err(error) => {
+                return Err(self.err(
+                    node,
+                    crate::check::align_message(&format!("{owner}.{method}"), &error),
+                ));
+            }
+        };
+        let mut aligned: Vec<crate::ir::Arg> = Vec::with_capacity(slots.len());
+        for (index, slot) in slots.iter().enumerate() {
+            match slot {
+                Some(position) => aligned.push(args[*position].clone()),
+                None => {
+                    let Some(default) = signature.defaults.get(index).cloned().flatten() else {
+                        // `align_args` 保证「没给的格子必有默认值」，到这里说明
+                        // 签名表与形参表漂了——明确报错，不静默补 0。
+                        return Err(self.err(
+                            node,
+                            format!("{owner}.{method} 的实参形状无法对齐"),
+                        ));
+                    };
+                    // 默认值已经是 MIR 值（来自文档签名），没有 AST 节点可降。
+                    let mut arg = args[0].clone();
+                    arg.value = default;
+                    arg.origin = self.origin_of(node);
+                    aligned.push(arg);
+                }
+            }
+        }
+        Ok(aligned)
     }
 
     /// 把 `super.m()` 需要的父类版本**物化**到子类的 `methods` 里。
