@@ -728,6 +728,16 @@ char *hi_str_grapheme(const char *text, hi_int index) {
     return slot;
 }
 
+/* 一个码点占多少字节：末尾被截断的多字节序列只算现存的那几字节
+ * （与 `hi_str_grapheme` 同一套防护，避免步进越过 NUL）。 */
+static size_t hi_str_step(const char *text, size_t at) {
+    size_t width = hi_utf8_width((unsigned char)text[at]);
+    for (size_t k = 1; k < width; k++) {
+        if (text[at + k] == '\0') return k;
+    }
+    return width;
+}
+
 /* `.startsWith(p)` / `.endsWith(p)` / `.contains(p)`：**字面**前缀 / 后缀 / 子串
  * （`text.md:23-25`），与解释器的 `str::starts_with` / `ends_with` / `contains`
  * 同一语义（空串恒真）。返回语言层 Boolean——C 的 `int`，不是 `hi_int`
@@ -1456,6 +1466,39 @@ void hi_print_opt_int_fields(int has, hi_int value) {
     option.has = has;
     option.value = value;
     hi_print_opt_int(option);
+}
+
+/* `.indexOf(p)`（`text.md:26`）：**grapheme（码点）下标**，找不到给「无值」。
+ *
+ * 与解释器同一口径：先 `strstr` 找字节位置，再数它前面有多少个码点
+ * （`text[..byte].chars().count()`）。**不是字节下标** —— 那会与
+ * `count(.inByte)` / `count(.inGrapheme)` 的分工冲突。
+ *
+ * 可空整数的落法：C 侧直接返回聚合 `hi_opt_int`（C 内部结构体返回值没问题）；
+ * LLVM 侧走 `_ptr` 出参（0019：跨语言的聚合返回值不可靠）。 */
+hi_opt_int hi_str_index_of(const char *text, const char *needle) {
+    hi_opt_int out;
+    out.has = 0;
+    out.value = 0;
+    if (!text || !needle) return out;
+    const char *hit = strstr(text, needle);
+    if (!hit) return out;
+    hi_int index = 0;
+    size_t at = 0;
+    while (text + at < hit) {
+        at += hi_str_step(text, at);
+        index++;
+    }
+    out.has = 1;
+    out.value = index;
+    return out;
+}
+
+/* LLVM 侧的同一语义：聚合拆成两个出参。 */
+void hi_str_index_of_ptr(const char *text, const char *needle, int *has, hi_int *value) {
+    hi_opt_int option = hi_str_index_of(text, needle);
+    *has = option.has;
+    *value = option.value;
 }
 
 /* 语言层 Number? / Boolean? 的聚合表示：与 hi_opt_int 逐字段同构

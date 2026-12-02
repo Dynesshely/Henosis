@@ -3502,6 +3502,10 @@ impl Generator {
                 }
                 ("const char*", "endsWith") => format!("hi_str_ends_with({value}, {arg0})"),
                 ("const char*", "contains") => format!("hi_str_contains({value}, {arg0})"),
+                // `.indexOf(p)`（`text.md:26`）：返回 `Integer?`——**可空整数**，
+                // 找不到是 `null`，绝不是 -1 哨兵。落 `hi_opt_int`（判型见
+                // `method_return` 的手写条目：文档的 `Integer?` 共享表答 None）。
+                ("const char*", "indexOf") => format!("hi_str_index_of({value}, {arg0})"),
                 // `hi_ilist` 的 `.to(.list)`：迭代管道的结果本来就是列表，恒等。
                 ("hi_ilist", "to") => value.clone(),
                 // 文本**没有** `.isEmpty`：`text.md` 没有登记（`isEmpty` 只挂在
@@ -7144,6 +7148,10 @@ impl Generator {
             // 错误载荷取值：`Err(e)` 绑定的 e 在 C 里就是 const char*，
             // `message()` 是恒等取值（旧路径与 LLVM 侧同一条）。
             ("const char*", "message") => Some("const char*"),
+            // `.indexOf(p) -> Integer?`：文档写的是可空类型，共享表（`c_type_of_doc_return`）
+            // 对带 `?` 的返回一律答 `None`，所以可空聚合必须在这里手写。
+            // 缺这一条的表现：`??` 判不出左值是可选值，右值被整个丢掉。
+            ("const char*", "indexOf") => Some("hi_opt_int"),
             // `.to(.upper)` / `.to(.lower)` / `.to(.list)`：都是文本操作
             // （与 cbackend 的 `expr_ctype` 同一结论）。
             ("const char*", "to") => Some("const char*"),
