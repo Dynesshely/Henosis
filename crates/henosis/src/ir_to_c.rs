@@ -4396,6 +4396,54 @@ impl Generator {
                     // 列表类：runtime 里有对应的整体打印器。
                     Some("hi_ilist") => "hi_print_ilist",
                     Some("hi_slist") => "hi_print_slist",
+                    // ---- 结果聚合（`let r = f(); print(r)`）----
+                    //
+                    // 这一支**漏了整整一族**：方法调用 / 函数调用 / Sequence 三处的
+                    // 打印分派都有 `*_result`，只有读槽没有。于是
+                    // `print(Integer.parse("42"))`（内联）能过、
+                    // `let r = Integer.parse("42"); print(r)` 报
+                    // 「无法判断要打印的值的类型」——同一件事两处实现、漏一处的老账。
+                    //
+                    // 两个入口按字段展开而不是整结构体按值传（与各处的 `_fields` 同源）。
+                    //
+                    // **记录载荷必须挡在这些 arm 之前**：`Result<记录, JsonError>` 注册的
+                    // C 类型也是 `hi_result`，而它的载荷在 `.obj`（堆上的记录实例），
+                    // `.value` 恒为 0——落到 `hi_print_result` 就是**静默输出 `Ok(0)`**。
+                    // 文档写死了「print(Result<记录>) 暂不支持，先 switch」，这里维持拒绝。
+                    Some(ty)
+                        if Self::is_result_type(ty)
+                            && self.slot_record_result.contains_key(&slot.0) =>
+                    {
+                        return Err(
+                            "ir_to_c 还不能直接打印 Result<记录, …>——请先用 switch 取出载荷"
+                                .to_string(),
+                        )
+                    }
+                    Some("hi_result") => "hi_print_result",
+                    Some("hi_str_result") => "hi_print_str_result",
+                    Some("hi_slist_result") => "hi_print_slist_result",
+                    Some("hi_fresult") => {
+                        return Ok(format!(
+                            "hi_print_fresult_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
+                        ))
+                    }
+                    Some("hi_json_result") => {
+                        return Ok(format!(
+                            "hi_print_json_result_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
+                        ))
+                    }
+                    Some("hi_json_str_result") => {
+                        return Ok(format!(
+                            "hi_print_json_str_result_fields({arg_code}.is_err, {arg_code}.text, {arg_code}.error); hi_nl();"
+                        ))
+                    }
+                    Some(ty) if Self::is_result_type(ty) => {
+                        // 还没有打印器的结果聚合（Regex、DateTime…）：明确报错，
+                        // 不静默按载荷印。
+                        return Err(format!(
+                            "ir_to_c 还不能打印 {ty} 类型的槽——请先用 switch 取出载荷"
+                        ));
+                    }
                     _ => return Err("ir_to_c 无法判断要打印的值的类型".to_string()),
                 }
             }
@@ -4618,6 +4666,13 @@ impl Generator {
                 Some("hi_fresult") => {
                     return Ok(format!(
                         "hi_print_fresult_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
+                    ))
+                }
+                // `Json.serialize` 的 `Result<String, JsonError>`：载荷字段叫 `text`，
+                // 且 Err 侧带 path / position，与 `hi_str_result` 是两种聚合。
+                Some("hi_json_str_result") => {
+                    return Ok(format!(
+                        "hi_print_json_str_result_fields({arg_code}.is_err, {arg_code}.text, {arg_code}.error); hi_nl();"
                     ))
                 }
                 Some("hi_float") => "hi_print_float",
@@ -6526,6 +6581,9 @@ impl Generator {
             "hi_dt_result" => "hi_datetime",
             "hi_duration_result" => "hi_duration",
             "hi_str_result" => "const char*",
+            // `Result<String, JsonError>`（`Json.serialize`）：Ok 载荷同样是文本，
+            // 字段名是 `text` 而不是 `value`（见 `bind_payload` 的字段选择）。
+            "hi_json_str_result" => "const char*",
             "hi_slist_result" => "hi_slist",
             "hi_fresult" => "hi_float",
             _ => "hi_int",
@@ -6612,8 +6670,11 @@ impl Generator {
         let field = self.payload_field(subject_type, pattern);
         self.slot_types.insert(slot.0, field.clone());
         // Ok 的载荷是 `.value`、Err 的是 `.error`。
+        // 例外：`hi_json_str_result`（`Result<String, JsonError>`）的 Ok 字段叫 `text`
+        // ——与 C 侧结构体定义一致，写错就是 clang 的「no member named value」。
         let field_name = match pattern {
             crate::ir::Pattern::Variant { name, .. } if name == "Err" => "error",
+            _ if subject_type == "hi_json_str_result" => "text",
             _ => "value",
         };
         // `hi_json_result` 的 Err 载荷要重组成聚合字面量（旧路径同形）。
@@ -7477,6 +7538,25 @@ impl Generator {
                 self.used_native = true;
                 format!("hi_json_stringify_text({arg0})")
             }
+            // `Json.serialize(v, indent = 0)`：运行时早就有 `hi_json_serialize_text`
+            // （`cbackend_native.c`，`stringify` 就是它的 indent=0 入口），缺的只是这个 arm。
+            // 值先按 `Json.of` 同一条路径构树（`json_build`）——文档承诺 serialize 与 of
+            // 的转换规则一致，共用一份才不会再分叉；实参本来就是 Json 树时 json_build
+            // 落成 `hi_json_clone_value`。
+            ("Json", "serialize") => {
+                let argument = args
+                    .first()
+                    .ok_or_else(|| "Json.serialize 需要一个实参".to_string())?;
+                let ctype = self.value_ctype(&argument.value)?;
+                let tree = self.json_build(&ctype, &arg0, Some(&argument.value))?;
+                // `indent` 缺省是 0（紧凑）；显式给了就原样交给运行时。
+                let indent = if arg1.is_empty() {
+                    "0".to_string()
+                } else {
+                    arg1.clone()
+                };
+                format!("hi_json_serialize_text({tree}, {indent})")
+            }
             // `Json.of(v)`：把语言值构造成 JSON 树（边界见 docs/stdlib/core/json.md）。
             // 逐项与旧路径 `cbackend::json_build_value_of` 同形——两条路径必须发同一批
             // `hi_json_new_*` / `hi_json_*_set`，否则同一段程序在两条路上构造出不同的树。
@@ -7728,6 +7808,9 @@ impl Generator {
             ("Regex", "compile") => Some("hi_regex_result"),
             ("Json", "parse") => Some("hi_json_result"),
             ("Json", "stringify") => Some("hi_str_result"),
+            // `Json.serialize`：`Result<String, JsonError>`。与 `stringify` 的
+            // `Result<String, String>` 不是同一种聚合（Err 侧带 path / position）。
+            ("Json", "serialize") => Some("hi_json_str_result"),
             // `Json.Constants.Null` 是 Json 句柄（零参内建调用，见 `emit_builtin`）。
             ("Json", "constants.Null") => Some("hi_json*"),
             // `Json.of(v)` 造出来的也是 Json 句柄。

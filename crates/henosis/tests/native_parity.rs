@@ -4654,3 +4654,96 @@ fn number_parse_and_try_parse_run_three_way() {
     );
     run_three_way("number-parse", NUMBER_PARSE);
 }
+
+/// **「先把 Result 绑到变量、再打印」** —— 用户最自然的写法，C 侧一直是坏的。
+///
+/// 背景（2026-12-02）：`Value::Load` 的打印分派**漏了整整一族** `*_result`，
+/// 而方法调用 / 函数调用 / Sequence 三处都有。于是
+/// `print(Integer.parse("42"))`（内联）正常，而
+/// `let a = Integer.parse("42")\nprint(a)` 报「ir_to_c 无法判断要打印的值的类型」；
+/// LLVM 侧两条都好（它按生成出来的类型分派）。`Json.parse` 的报错
+/// 「无法判断要打印的值的类型」是这同一个缺口，**不是** parse 内建没实现。
+const READ_SLOT_RESULT_PRINT: &str = r#"let a = Integer.parse("42")
+print(a)
+let b = Integer.parse("xx")
+print(b)
+let c = Json.parse("\{\"a\":1\}")
+print(c)
+let d = Number.parse("3.5")
+print(d)
+let e = Json.of(3)
+print(Json.serialize(e))
+"#;
+
+#[test]
+fn read_slot_result_printing_runs_three_way() {
+    let expected = "Ok(42)\nErr(无法解析整数: xx)\nOk({a: 1})\nOk(3.5)\nOk(3)\n";
+    assert_eq!(
+        henosis::eval::run(READ_SLOT_RESULT_PRINT).expect("解释器执行失败"),
+        expected,
+        "读槽打印 Result 的解释器基准变了"
+    );
+    run_three_way("read-slot-result-print", READ_SLOT_RESULT_PRINT);
+}
+
+/// `Json.serialize(v, indent = 0)`：运行时早就有 `hi_json_serialize_text`
+/// （`Json.stringify` 是它的 indent=0 入口），缺的只是两个后端的 arm。
+///
+/// 返回值是 `Result<String, JsonError>` —— 在 C 是 `hi_json_str_result`、
+/// 在 LLVM 是 `%hi_json_str_result`（Ok 字段叫 `text`，与 `hi_str_result` 的 `value` 不同）。
+/// LLVM 侧还要把「按错误类型选聚合」的默认规则补一条：`Result<String, JsonError>`
+/// 不能落成 `%hi_json_result`（那是装 Json 树的）。
+const JSON_SERIALIZE: &str = r#"let j = Json.of(3)
+print(Json.serialize(j))
+print(Json.serialize(j, indent: 2))
+let s = Json.serialize(j, indent: 2)
+print(s)
+switch Json.serialize(j, indent: 2) {
+    Ok(text) => print(text)
+    Err(e) => print(e.message())
+}
+record Order {
+    id: Integer
+}
+let o = Order(id: 7)
+print(Json.serialize(o))
+print(Json.serialize(o, indent: 2))
+"#;
+
+#[test]
+fn json_serialize_runs_three_way() {
+    let expected = "Ok(3)\nOk(3)\nOk(3)\n3\nOk({\"id\":7})\nOk({\n  \"id\": 7\n})\n";
+    assert_eq!(
+        henosis::eval::run(JSON_SERIALIZE).expect("解释器执行失败"),
+        expected,
+        "Json.serialize 的解释器基准变了"
+    );
+    run_three_way("json-serialize", JSON_SERIALIZE);
+}
+
+/// **负向实测**：`print(Result<记录, JsonError>)` 仍然必须是编译错误。
+///
+/// 这一条守的是上一条修复的边界：`Result<记录, …>` 注册的 C 类型也是 `hi_result`，
+/// 但载荷在 `.obj`（堆上的记录实例），`.value` 恒为 0。放开打印就是**能编过、
+/// 输出 `Ok(0)`** 的静默错值（LLVM 侧原先就这样）。文档写死「先 switch」，
+/// 两个后端都必须明确拒绝，且文案说清下一步。
+const PRINT_RECORD_RESULT: &str = r#"record Order {
+    id: Integer
+}
+let bad: Result<Order, JsonError> = Json.parse("\{\"id\": 1\}")
+print(bad)
+"#;
+
+#[test]
+fn printing_record_result_stays_rejected() {
+    // 解释器支持（它会把记录完整打印出来）——拒绝的是两个原生后端。
+    assert_eq!(
+        henosis::eval::run(PRINT_RECORD_RESULT).expect("解释器执行失败"),
+        "Ok(Order { id: 1 })\n"
+    );
+    let mir = henosis::lower::lower_source(PRINT_RECORD_RESULT).expect("下降到 MIR 失败");
+    let c = henosis::ir_to_c::compile(&mir).expect_err("C 后端必须拒绝打印记录 Result");
+    assert!(c.contains("请先用 switch"), "C 侧措辞变了：{c}");
+    let ll = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 后端必须拒绝打印记录 Result");
+    assert!(ll.contains("请先用 switch"), "LLVM 侧措辞变了：{ll}");
+}

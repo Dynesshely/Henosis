@@ -5143,6 +5143,19 @@ impl<'a> Generator<'a> {
                         self.declare("declare void @hi_print_str(i8*)");
                         self.line(format!("call void @hi_print_str(i8* {text})"));
                     }
+                    // 记录载荷的结果（`Result<记录, JsonError>`）：文档写死「先 switch」。
+                    // 它的 Ok 载荷在 `%hi_result` 的第 4 字段（堆上的记录实例），
+                    // 而 `hi_print_result_fields` 印的是第 1 字段——那是空的，
+                    // 于是**能编过、输出 `Ok(0)`**。C 侧同一处也是拒绝，两边对齐。
+                    other
+                        if is_result_aggregate(other)
+                            && self.scrutinee_record_ok(&argument.value).is_some() =>
+                    {
+                        return Err(
+                            "ir_to_llvm 还不能直接打印 Result<记录, …>——请先用 switch 取出载荷"
+                                .to_string(),
+                        )
+                    }
                     // 结果聚合：走运行时的 `hi_print_*_result_fields`（拆开传参，
                     // 理由同列表 / 可选值——结构体按值传参会踩 Windows x64 的 ABI）。
                     other if is_result_aggregate(other) => {
@@ -5895,6 +5908,53 @@ impl<'a> Generator<'a> {
                     // 文档说它返回 Result<String, String>：载荷是文本，落 %hi_str_result。
                     self.finish_result("%hi_str_result", &flag, "i8*", payload, &error),
                     "%hi_str_result".to_string(),
+                )
+            }
+            // `Json.serialize(v, indent = 0)`：`Result<String, JsonError>`。
+            // 运行时入口与 C 后端同一个（`hi_json_serialize_ptr`），只是照 0019
+            // 走标量出参；值先按 `Json.of` 的同一份 `build_json_tree` 构树。
+            ("Json", "serialize") => {
+                let (code, ty) = rendered
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "Json.serialize 需要一个实参".to_string())?;
+                let tree = self.build_json_tree(&code, &ty)?;
+                let indent = match rendered.get(1).cloned() {
+                    Some((value, ty)) => self.promote(value, &ty, "i64")?,
+                    None => "0".to_string(),
+                };
+                let flag = self.out_param("i32");
+                let text = self.out_param("i8*");
+                let error = self.out_param("i8*");
+                // Err 侧还有 path / position / has_position 三个字段（见类型声明）。
+                let path = self.out_param("i8*");
+                let position = self.out_param("i64");
+                let has_position = self.out_param("i32");
+                self.declare(
+                    "declare void @hi_json_serialize_ptr(%hi_json*, i64, i32*, i8**, i8**, i8**, i64*, i32*)",
+                );
+                self.line(format!(
+                    "call void @hi_json_serialize_ptr(%hi_json* {tree}, i64 {indent}, i32* {flag}, i8** {text}, i8** {error}, i8** {path}, i64* {position}, i32* {has_position})"
+                ));
+                let flag_value = self.load_slot("i32", &flag);
+                let text_value = self.load_slot("i8*", &text);
+                let error_value = self.load_slot("i8*", &error);
+                let path_value = self.load_slot("i8*", &path);
+                let position_value = self.load_slot("i64", &position);
+                let has_value = self.load_slot("i32", &has_position);
+                (
+                    self.build_aggregate(
+                        "%hi_json_str_result",
+                        &[
+                            (0, "i32".to_string(), flag_value),
+                            (1, "i8*".to_string(), text_value),
+                            (2, "i8*".to_string(), error_value),
+                            (3, "i8*".to_string(), path_value),
+                            (4, "i64".to_string(), position_value),
+                            (5, "i32".to_string(), has_value),
+                        ],
+                    ),
+                    "%hi_json_str_result".to_string(),
                 )
             }
             // `Json.Constants.Null`：JSON 的 null 是运行时分配的值节点，**不是**语言层
@@ -11998,6 +12058,15 @@ fn result_aggregate_of_tys(ok: &Ty, err: &Ty) -> &'static str {
 /// 而内建只有文档文本——让谁去反推另一边都会多一条会漂的路径。
 fn result_aggregate_of_text(ok: &str, err: &str) -> &'static str {
     let err = err.trim();
+    // **先按 Ok 载荷判**：`Result<String, JsonError>`（`Json.serialize`）装的是文本，
+    // 而 `JsonError` 的默认聚合 `%hi_json_result` 里第 1 字段是 `%hi_json*`（Json 树）。
+    // 只看错误类型就会把 serialize 的结果声明成「Json 树聚合」，
+    // 与它真实生成的 `%hi_json_str_result` 冲突（交叉校验当场报「表示与共享事实源不一致」）。
+    if ok.trim() == "String" {
+        if err == "JsonError" {
+            return "%hi_json_str_result";
+        }
+    }
     match err {
         "JsonError" => return "%hi_json_result",
         "TimeError" => return "%hi_dt_result",
