@@ -97,6 +97,10 @@ pub enum CheckCode {
     AmbiguousIdentifier,
     /// 引用了一个所有作用域里都不存在的名字（不是「推不出类型」，是「没有这个值」）
     UndefinedVariable,
+    /// if 的两支分支形态不一致：一支产出值、另一支是语句（Unit）
+    IfBranchMixed,
+    /// 两支都是 Unit 的 if 出现在了需要值的位置
+    IfBranchUnitValue,
 }
 
 impl CheckCode {
@@ -129,6 +133,8 @@ impl CheckCode {
             CheckCode::MissingReturnType => "E-RETURN-TYPE",
             CheckCode::AmbiguousIdentifier => "E-IDENT-AMBIGUOUS",
             CheckCode::UndefinedVariable => "E-UNDEFINED",
+            CheckCode::IfBranchMixed => "E-IF-BRANCH",
+            CheckCode::IfBranchUnitValue => "E-IF-UNIT-VALUE",
         }
     }
 }
@@ -562,7 +568,10 @@ fn is_assign_op(text: &str) -> bool {
 }
 
 /// 这个表达式求值后是不是 Unit（没有值可返回）。
-fn expr_is_unit_call(expr: &Node, void_names: &HashSet<String>) -> bool {
+///
+/// `pub(crate)`：`lower` 的 `lower_branch` 必须按**同一份**判据决定
+/// 「分支是值还是语句」——两处各写一份，就会一边当值、一边当语句。
+pub(crate) fn expr_is_unit_call(expr: &Node, void_names: &HashSet<String>) -> bool {
     if expr.kind != NodeKind::Call {
         return false;
     }
@@ -701,7 +710,176 @@ pub fn pre_lower_errors(root: &Node) -> Vec<CheckError> {
     let mut errors = ambiguous_identifier_errors(root);
     check_partitions(root, &mut errors);
     errors.extend(missing_return_type_errors(root));
+    errors.extend(if_branch_mix_errors(root));
     errors
+}
+
+/// `if c then <值> else <语句>` 这种**混用**分支必须明确报错。
+///
+/// 语言里 `if` 的分支只允许两种一致的形状（解释器 `exec_if` 走 `exec_stmt`，
+/// 值分支与语句分支都能「执行」，所以它**不报错**——但那正是静默错值的来源）：
+///
+/// | then / else | 语义 | 这里 |
+/// |---|---|---|
+/// | 都是值 | `if` 的值就是那一支 | 放行 |
+/// | 都没有值 | 执行完是 Unit | 放行 |
+/// | **一支值、一支没有值** | **没有合理类型** | **报错** |
+///
+/// 为什么必须报错而不是「按 Unit 处理」：`let x = if c then 1 else print("x")`
+/// 在解释器上**印 1**（then 走值那支），两个后端却各自落一个临时量——
+/// 三路互不相同，而每一路都能编过。这是最坏的一类不一致：能编、能跑、答案错。
+///
+/// 判据是**类型**不是 AST 形状：`print(...)` 的返回类型是 `None`，
+/// 而 `f()`（返回 `Integer`）是值。按形状判会把后者误报成语句。
+///
+/// 判据只有这一份：四个执行体（check / lint / LSP / run）经 `check::check`
+/// 与 `lower::check_before_lowering` 拿到同一条规则。
+pub(crate) fn if_branch_mix_errors(root: &Node) -> Vec<CheckError> {
+    // 没有返回标注的 void 函数名（块尾只做副作用）——它们同样是「调用后没有值」。
+    // 与 `unannotated_void_fns` 用同一张表，不另算一份。
+    let void_starts = unannotated_void_fns(root);
+    let mut void_names: HashSet<String> = HashSet::new();
+    {
+        let mut all: Vec<&Node> = Vec::new();
+        collect_fn_nodes(root, &mut all);
+        for node in all {
+            if void_starts.contains(&node.start) {
+                if let Some(name) = node.text.as_deref() {
+                    void_names.insert(name.to_string());
+                }
+            }
+        }
+    }
+    let mut errors = Vec::new();
+    walk_if_branch_mix(root, &void_names, &mut errors);
+    walk_unit_value_position(root, &void_names, &mut errors);
+    errors
+}
+
+/// 两支都产出 Unit 的 `if` 出现在**值位置**时必须报错。
+///
+/// `let x = if true then print("a") else print("b")` 的 `x` 是 Unit——
+/// 解释器上 `print(x)` 什么都不印，而两个后端各自落一个临时量：
+/// LLVM 印 `false`（静默错值），C 直接编译失败（`hi_int x = hi_print_str(...)`）。
+/// 三路互不相同，所以这里明确拒绝，而不是让三条路各猜一种。
+///
+/// 判据：`if`/表达式 `if` 的两支**都** `branch_yields_unit` 为真，
+/// 且它正处在「需要值」的位置（声明初值 / 实参 / return / 赋值右值）。
+fn walk_unit_value_position(
+    node: &Node,
+    void_names: &HashSet<String>,
+    errors: &mut Vec<CheckError>,
+) {
+    let mut check = |candidate: &Node, what: &str, errors: &mut Vec<CheckError>| {
+        if matches!(candidate.kind, NodeKind::If | NodeKind::IfExpr)
+            && candidate.children.len() >= 3
+            && branch_yields_unit(&candidate.children[1], void_names)
+            && branch_yields_unit(&candidate.children[2], void_names)
+        {
+            errors.push(CheckError {
+                start: candidate.start,
+                end: candidate.end.max(candidate.start + 1),
+                code: CheckCode::IfBranchUnitValue,
+                message: format!(
+                    "这个 if 的两支都是语句（没有值），整体是 Unit，不能用在{what}位置\
+                     ——解释器与两个后端对它各给一种结果。请把它当**语句**写，\
+                     或让两支都产出值"
+                ),
+            });
+        }
+    };
+    match node.kind {
+        NodeKind::Decl => {
+            if let Some(init) = node.children.last() {
+                check(init, "声明初值", errors);
+            }
+        }
+        NodeKind::Unary if node.text.as_deref() == Some("return") => {
+            if let Some(value) = node.children.first() {
+                check(value, " return ", errors);
+            }
+        }
+        NodeKind::Binary if is_assign_op(node.text.as_deref().unwrap_or("")) => {
+            if let Some(value) = node.children.get(1) {
+                check(value, "赋值右值", errors);
+            }
+        }
+        _ => {}
+    }
+    for child in &node.children {
+        walk_unit_value_position(child, void_names, errors);
+    }
+}
+
+/// 遍历整棵树，对每个 `if` / 表达式 `if` 检查两支的值形态是否一致。
+fn walk_if_branch_mix(node: &Node, void_names: &HashSet<String>, errors: &mut Vec<CheckError>) {
+    if matches!(node.kind, NodeKind::If | NodeKind::IfExpr) && node.children.len() >= 3 {
+        let then_branch = &node.children[1];
+        let else_branch = &node.children[2];
+        if branch_yields_unit(then_branch, void_names)
+            != branch_yields_unit(else_branch, void_names)
+        {
+            errors.push(CheckError {
+                start: node.start,
+                end: node.end.max(node.start + 1),
+                code: CheckCode::IfBranchMixed,
+                message: "if 的两支分支形态不一致：一支产出值、另一支是语句（Unit）——两者没有共同的类型。请让两支都产出值（例如把语句那一支改成表达式），或都改成语句".to_string(),
+            });
+        }
+    }
+    for child in &node.children {
+        walk_if_branch_mix(child, void_names, errors);
+    }
+}
+
+/// 一个 `if` 分支**产出 Unit**（没有值）吗？
+///
+/// 三种分支形态：
+/// - `{ … }` 块：看块尾（块尾是 Unit 调用 → 没有值；否则是值）；
+/// - 表达式 / 语句：按 `expr_is_unit_call` 判——**这是类型判据**，
+///   `print(...)` / `write(...)` / 已判定为 void 的用户函数调用都是 Unit，
+///   而 `f()`（返回 Integer）是值；
+/// - 其余（`return` / 循环 / 声明等语句形态）：没有值。
+fn branch_yields_unit(branch: &Node, void_names: &HashSet<String>) -> bool {
+    match branch.kind {
+        NodeKind::Block => match branch.children.last() {
+            None => true,
+            Some(last) => stmt_yields_unit(last, void_names),
+        },
+        // `if c then a else b` 里嵌套的 if：递归看它的两支。
+        NodeKind::If | NodeKind::IfExpr if branch.children.len() >= 3 => {
+            branch_yields_unit(&branch.children[1], void_names)
+                && branch_yields_unit(&branch.children[2], void_names)
+        }
+        NodeKind::Call => expr_is_unit_call(branch, void_names),
+        NodeKind::ExprStmt => match branch.children.first() {
+            None => true,
+            Some(inner) => stmt_yields_unit(inner, void_names),
+        },
+        // return / 赋值 / 声明 / 循环：语句形态，没有值。
+        NodeKind::Unary => true,
+        NodeKind::While | NodeKind::For | NodeKind::Switch => true,
+        // 其余表达式形态（字面量、名字、算术……）都是值。
+        _ => !crate::lower::Lowerer::is_expression_kind(branch),
+    }
+}
+
+/// 一条**语句**（作为块尾）产出 Unit 吗？
+fn stmt_yields_unit(stmt: &Node, void_names: &HashSet<String>) -> bool {
+    match stmt.kind {
+        NodeKind::ExprStmt => match stmt.children.first() {
+            None => true,
+            Some(inner) => stmt_yields_unit(inner, void_names),
+        },
+        NodeKind::Call => expr_is_unit_call(stmt, void_names),
+        NodeKind::If | NodeKind::IfExpr if stmt.children.len() >= 3 => {
+            branch_yields_unit(&stmt.children[1], void_names)
+                && branch_yields_unit(&stmt.children[2], void_names)
+        }
+        // return / 赋值：语句位置的值被丢弃，没有值留下来。
+        NodeKind::Unary | NodeKind::Binary => true,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Default)]
