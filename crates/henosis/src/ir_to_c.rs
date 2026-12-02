@@ -4549,6 +4549,13 @@ impl Generator {
                             "hi_print_bool_result_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
                         ))
                     }
+                    // `Result<Duration, …>` 的载荷是毫秒（与 `hi_int` 同形），但打印
+                    // 要还原成 `Duration { millis: … }`：解释器的语义基准。
+                    Some("hi_result") if self.result_payload_is_duration(&arg.value) => {
+                        return Ok(format!(
+                            "hi_print_duration_result_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
+                        ))
+                    }
                     Some("hi_result") => "hi_print_result",
                     Some("hi_str_result") => "hi_print_str_result",
                     Some("hi_slist_result") => "hi_print_slist_result",
@@ -4723,6 +4730,11 @@ impl Generator {
                             "hi_print_bool_result_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
                         ))
                     }
+                    "hi_result" if self.result_payload_is_duration(&arg.value) => {
+                        return Ok(format!(
+                            "hi_print_duration_result_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
+                        ))
+                    }
                     "hi_result" => "hi_print_result",
                     "hi_ilist" => "hi_print_ilist",
                     "hi_slist" => "hi_print_slist",
@@ -4828,6 +4840,13 @@ impl Generator {
                 args,
                 ..
             } => match self.builtin_return_for(owner, name, args).as_deref() {
+                // `Duration.parse(...)` 的签名写着 `Result<Duration, TimeError>`：
+                // Ok 载荷按 Duration 印（与槽 / 用户函数两条路同一入口）。
+                Some("hi_result") if self.result_payload_is_duration(&arg.value) => {
+                    return Ok(format!(
+                        "hi_print_duration_result_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
+                    ))
+                }
                 Some("hi_result") => "hi_print_result",
                 Some("hi_str_result") => "hi_print_str_result",
                 Some("hi_slist_result") => "hi_print_slist_result",
@@ -5733,6 +5752,28 @@ impl Generator {
         matches!(
             self.value_mir_ty(value),
             Some(crate::ir::Ty::Result(ok, _)) if matches!(&**ok, crate::ir::Ty::Bool)
+        )
+    }
+
+    /// 这个值的**声明类型**是不是 `Result<Duration, …>`。
+    ///
+    /// 三种来源都是声明事实，任一成立即算：
+    /// 1. `value_mir_ty` 写着 `Result<Duration, …>`（槽 / 用户函数返回类型）；
+    /// 2. `slot_duration_result` 登记过（`let d = Duration.parse(s)` 的槽）；
+    /// 3. 值本身就是 `Duration.parse(...)`（内建签名即声明事实）。
+    fn result_payload_is_duration(&self, value: &Value) -> bool {
+        if Self::is_duration_parse_call(value) {
+            return true;
+        }
+        if let Value::Load(Place::Slot(slot)) = value {
+            if self.slot_duration_result.contains(&slot.0) {
+                return true;
+            }
+        }
+        matches!(
+            self.value_mir_ty(value),
+            Some(crate::ir::Ty::Result(ok, _))
+                if matches!(&**ok, crate::ir::Ty::Named(name) if name == "Duration")
         )
     }
 

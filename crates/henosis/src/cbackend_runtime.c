@@ -563,6 +563,21 @@ void hi_print_dt_result_fields(int is_err, hi_int unix_millis, hi_int offset_min
     }
 }
 
+/* Result<Duration, ...> 的 Ok 载荷：语言层是 Duration，运行时聚合是 hi_result
+ * （载荷与 hi_int 同形，装的是毫秒）。与 hi_print_dt_result_fields 同一条理由：
+ * 字段拆开传，不按结构体按值过 ABI；文本与解释器的 Duration Display 逐字节一致。 */
+void hi_print_duration_result_fields(int is_err, hi_int millis, const char *error) {
+    if (is_err) {
+        hi_print_str("Err(");
+        hi_print_str(error ? error : "null");
+        hi_print_str(")");
+    } else {
+        hi_print_str("Ok(");
+        hi_print_duration_fields(millis);
+        hi_print_str(")");
+    }
+}
+
 /* ---- 列表与字符串的内建方法（供两个后端共用） ----
  * 结构体按值传参会踩平台 ABI，这里统一用 (len, items) 标量形式。 */
 
