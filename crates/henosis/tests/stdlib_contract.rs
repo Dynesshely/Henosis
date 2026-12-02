@@ -346,6 +346,19 @@ print(Duration.of(minutes: 90).to(.hours))
 }
 
 #[test]
+fn duration_parse_ok_payload_is_a_duration_even_inline() {
+    // **内联** `switch Duration.parse(...)`：被匹配值不是槽，而是那条内建的
+    // 直接调用。Ok 载荷的声明类型仍然可从共享事实源的签名读到
+    // （`Result<Duration, TimeError>`），所以 `x.to(.seconds)` 必须能分派。
+    //
+    // 只剩「登记过的槽」一条来源时，这个写法报「`hi_int` 上的方法 `to`」。
+    let src = r#"let d = switch Duration.parse("P1DT2H") { Ok(x) => x  Err(e) => Duration.of() }
+print(d.to(.seconds))
+"#;
+    assert_program(src, "93600\n");
+}
+
+#[test]
 fn duration_to_and_to_millis_are_integers() {
     let src = r#"print(Duration.of(days: 1, hours: 2).to(.milliseconds))
 print(Duration.seconds(5).to(.milliseconds))
