@@ -4886,6 +4886,27 @@ impl<'a> Interp<'a> {
                 let items = self.drain_iter(index, start)?;
                 Value::list(items)
             }
+            // 终结子（`iter.md:26-30`）：消费整条管道后聚合。与 List 的同名成员
+            // 共用 `aggregate_terminal`，空集语义因此不可能两套。
+            "sum" | "product" | "min" | "max" | "mean" => {
+                let items = self.drain_iter(index, start)?;
+                self.aggregate_terminal(name, &items, start)?
+            }
+            // `iter.md:9` 的终端 `fold`：与 `list.fold` 同名同义。
+            // 缺这一条时 `xs.iter().fold(...)` 在解释器报「未实现的方法 .fold」，
+            // 而后端早已能跑——正是「后端有、基准没有」那类反向缺陷。
+            "fold" => {
+                let mut acc = args.first().cloned().unwrap_or(Value::Null);
+                let Some(Value::Closure(closure)) = args.get(1) else {
+                    return Err(self.err(start, "fold 需要初始值与 lambda"));
+                };
+                let closure = *closure;
+                let items = self.drain_iter(index, start)?;
+                for item in items {
+                    acc = self.call_closure(closure, vec![acc, item], start)?;
+                }
+                acc
+            }
             _ => return Ok(None),
         }))
     }
@@ -4966,6 +4987,86 @@ impl<'a> Interp<'a> {
             kind: TestKind::Property,
             error: None,
             snapshot: None,
+        }
+    }
+
+    /// 聚合终结子：`sum` / `product` / `min` / `max` / `mean`。
+    ///
+    /// `iter.md:26-30` 把它们定义在 `Iter` 上，`list.md` 提供同名便捷形态。
+    /// 两处共用这一份实现——各写一遍必然分叉，而「物化后再聚合」与「直接聚合」
+    /// 必须是同一批值。空集语义按文档：`sum -> 0`（幺元）、`product -> 1`（幺元）、
+    /// `min` / `max` / `mean -> null`。
+    fn aggregate_terminal(&self, name: &str, items: &[Value], start: usize) -> R<Value> {
+        match name {
+            "sum" => {
+                let mut int_total: i128 = 0;
+                let mut float_total: f64 = 0.0;
+                let mut is_float = false;
+                for item in items {
+                    match item {
+                        Value::Int(i) => {
+                            int_total += *i;
+                            float_total += *i as f64;
+                        }
+                        Value::Float(f) => {
+                            is_float = true;
+                            float_total += *f;
+                        }
+                        _ => return Err(self.err(start, "sum 需要数值列表".to_string())),
+                    }
+                }
+                Ok(if is_float {
+                    Value::Float(float_total)
+                } else {
+                    Value::Int(int_total)
+                })
+            }
+            "product" => {
+                let mut total: i128 = 1;
+                for item in items {
+                    match item {
+                        Value::Int(i) => total *= *i,
+                        _ => return Err(self.err(start, "product 需要整数列表".to_string())),
+                    }
+                }
+                Ok(Value::Int(total))
+            }
+            "mean" => {
+                if items.is_empty() {
+                    return Ok(Value::Null);
+                }
+                let mut total = 0.0;
+                for item in items {
+                    match item {
+                        Value::Int(i) => total += *i as f64,
+                        Value::Float(f) => total += f,
+                        _ => return Err(self.err(start, "mean 需要数值列表".to_string())),
+                    }
+                }
+                Ok(Value::Float(total / items.len() as f64))
+            }
+            "min" | "max" => {
+                if items.is_empty() {
+                    return Ok(Value::Null);
+                }
+                let mut best = items[0].clone();
+                for item in items.iter().skip(1) {
+                    let replace = match (name, item, &best) {
+                        ("min", Value::Int(a), Value::Int(b)) => a < b,
+                        ("max", Value::Int(a), Value::Int(b)) => a > b,
+                        ("min", Value::Float(a), Value::Float(b)) => a < b,
+                        ("max", Value::Float(a), Value::Float(b)) => a > b,
+                        ("min", Value::Str(a), Value::Str(b)) => a < b,
+                        ("max", Value::Str(a), Value::Str(b)) => a > b,
+                        _ => return Err(self.err(start, "min/max 需要同类型列表".to_string())),
+                    };
+                    if replace {
+                        best = item.clone();
+                    }
+                }
+                Ok(best)
+            }
+            other => Err(self.err(start, format!("{other} 不是聚合终结子"))),
         }
     }
 
@@ -5291,73 +5392,10 @@ impl<'a> Interp<'a> {
                     let parts: Vec<String> = items.iter().map(|v| v.to_string()).collect();
                     Ok(Some(Value::Str(parts.join(&sep))))
                 }
-                "sum" => {
-                    let mut int_total: i128 = 0;
-                    let mut float_total: f64 = 0.0;
-                    let mut is_float = false;
-                    for item in &items {
-                        match item {
-                            Value::Int(i) => {
-                                int_total += *i;
-                                float_total += *i as f64;
-                            }
-                            Value::Float(f) => {
-                                is_float = true;
-                                float_total += *f;
-                            }
-                            _ => return Err(bad(self, "sum 需要数值列表")),
-                        }
-                    }
-                    Ok(Some(if is_float {
-                        Value::Float(float_total)
-                    } else {
-                        Value::Int(int_total)
-                    }))
-                }
-                "product" => {
-                    let mut total: i128 = 1;
-                    for item in &items {
-                        match item {
-                            Value::Int(i) => total *= *i,
-                            _ => return Err(bad(self, "product 需要整数列表")),
-                        }
-                    }
-                    Ok(Some(Value::Int(total)))
-                }
-                "mean" => {
-                    if items.is_empty() {
-                        return Ok(Some(Value::Null));
-                    }
-                    let mut total = 0.0;
-                    for item in &items {
-                        match item {
-                            Value::Int(i) => total += *i as f64,
-                            Value::Float(f) => total += f,
-                            _ => return Err(bad(self, "mean 需要数值列表")),
-                        }
-                    }
-                    Ok(Some(Value::Float(total / items.len() as f64)))
-                }
-                "min" | "max" => {
-                    if items.is_empty() {
-                        return Ok(Some(Value::Null));
-                    }
-                    let mut best = items[0].clone();
-                    for item in items.iter().skip(1) {
-                        let replace = match (name, item, &best) {
-                            ("min", Value::Int(a), Value::Int(b)) => a < b,
-                            ("max", Value::Int(a), Value::Int(b)) => a > b,
-                            ("min", Value::Float(a), Value::Float(b)) => a < b,
-                            ("max", Value::Float(a), Value::Float(b)) => a > b,
-                            ("min", Value::Str(a), Value::Str(b)) => a < b,
-                            ("max", Value::Str(a), Value::Str(b)) => a > b,
-                            _ => return Err(bad(self, "min/max 需要同类型列表")),
-                        };
-                        if replace {
-                            best = item.clone();
-                        }
-                    }
-                    Ok(Some(best))
+                // 聚合终结子：List 与 Iter 共用同一份实现（见 aggregate_terminal），
+                // 否则「物化后再聚合」与「直接聚合」会给出两套语义。
+                "sum" | "product" | "min" | "max" | "mean" => {
+                    Ok(Some(self.aggregate_terminal(name, &items, start)?))
                 }
                 "contains" => {
                     let needle = args.first().cloned().unwrap_or(Value::Null);
