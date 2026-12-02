@@ -2514,13 +2514,22 @@ impl<'a> Generator<'a> {
                 let Some(target) = self.current_return.clone() else {
                     return Err("ir_to_llvm 的 ? 只能出现在值返回函数里".to_string());
                 };
-                // 返回的就是**同一个聚合**：类型必须一致，否则 `ret` 不合法。
-                // 这里不尝试做跨聚合转换——`?` 的语义是原样往上抛，转换会改字节。
-                if target != ty {
-                    return Err(format!(
-                        "ir_to_llvm 的 ? 传播类型与函数返回类型不一致：槽是 {ty}，函数返回 {target}"
-                    ));
-                }
+                // 跨聚合时做**隐式向上转型**（`docs/decisions/0004-syntax-baseline.md:202`：
+                // 「`Result<T, E1>` 经 `?` 传播到返回 `Result<U, Error>` 的函数时，
+                // **要求 `E1` 是 `Error` 的子类并做隐式向上转型**」）。
+                //
+                // **相容性判据不在这里。** check 层的 `is_sub`（`check.rs` 的
+                // `walk_question`）已经判过一轮，不兼容的程序到不了这里。本处只负责
+                // 「放行之后怎么搬」，**不重复判一次**——同一份判据写两处，两处迟早
+                // 漂开，而「两处实现」正是这一整轮反复出现的病根。与 C 侧
+                // `propagate_if_err_line` 是同一条转型的两种输出形式。
+                //
+                // 只搬 `is_err`（第 0 槽）与 `error`（第 2 槽，**所有结果聚合的这个
+                // 位置都是 `i8*`**），其余字段由 `zeroinitializer` 零初始化。
+                // 这条路只在 `is_err` 为真时走，目标聚合的 Ok 载荷没有值可言。
+                // 代价是目标聚合上多出来的错误字段（`%hi_json_result` /
+                // `%hi_json_str_result` 的 path / position / has_position）**会丢**——
+                // 那是文档规定的转型结果，不是缺陷。
                 let value = self.temp();
                 self.line(format!("{value} = load {ty}, {ty}* {pointer}"));
                 let slot = self.spill(&ty, &value);
@@ -2532,7 +2541,20 @@ impl<'a> Generator<'a> {
                 let cont = format!("propagateok{}", self.block_seq);
                 self.line(format!("br i1 {failed}, label %{propagate}, label %{cont}"));
                 self.line(format!("{propagate}:"));
-                self.line(format!("ret {target} {value}"));
+                if target == ty {
+                    self.line(format!("ret {target} {value}"));
+                } else {
+                    let error = self.field_value(&ty, &slot, 2, "i8*");
+                    let flagged = self.temp();
+                    self.line(format!(
+                        "{flagged} = insertvalue {target} zeroinitializer, i32 1, 0"
+                    ));
+                    let converted = self.temp();
+                    self.line(format!(
+                        "{converted} = insertvalue {target} {flagged}, i8* {error}, 2"
+                    ));
+                    self.line(format!("ret {target} {converted}"));
+                }
                 self.line(format!("{cont}:"));
                 Ok(())
             }

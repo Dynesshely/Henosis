@@ -6801,7 +6801,7 @@ impl Generator {
     /// |---|---|---|
     /// | 在入口 `$script` 里（没有返回类型） | `return hi_dt_result;` 于 `int main` | 明确报错 |
     /// | 函数返回 `DateTime`（不是 Result） | `return hi_dt_result;` | 明确报错 |
-    /// | 函数返回 `Result<X, E>` 但聚合不同（`hi_result` vs `hi_dt_result`） | 同上 | 明确报错 |
+    /// | 函数返回 `Result<X, E>` 但聚合不同（`hi_result` vs `hi_dt_result`） | 同上 | **隐式向上转型**（0004:202，见下） |
     ///
     /// LLVM 侧早就是明确报错（「`?` 只能出现在值返回函数里」/「`?` 传播类型与
     /// 函数返回类型不一致」），C 侧漏了——同一条程序在两条腿上一条给诊断、
@@ -6826,8 +6826,23 @@ impl Generator {
             );
         };
         if target != scrutinee_ty {
-            return Err(format!(
-                "ir_to_c 的 `?` 传播类型与函数返回类型不一致：槽是 {scrutinee_ty}，函数返回 {target}"
+            // `?` 的**隐式向上转型**（`docs/decisions/0004-syntax-baseline.md:202`：
+            // 「`Result<T, E1>` 经 `?` 传播到返回 `Result<U, Error>` 的函数时，
+            // **要求 `E1` 是 `Error` 的子类并做隐式向上转型**」）。
+            //
+            // **相容性判据不在这里。** check 层的 `is_sub`（`check.rs` 的
+            // `walk_question`）已经判过一轮，不兼容的程序到不了这里。本处只负责
+            // 「放行之后怎么搬」，**不重复判一次**——同一份判据写两处，两处迟早
+            // 漂开，而「两处实现」正是这一整轮反复出现的病根。
+            //
+            // 只搬 `is_err` + `error`，其余字段零初始化（C99 指定初始化器）：
+            // 这里走的是**失败路径**，目标聚合的 Ok 载荷没有值可言。
+            // 代价是目标聚合上多出来的错误字段（`hi_json_result` /
+            // `hi_json_str_result` 的 `path` / `position` / `has_position`）
+            // **会丢**——那是文档规定的转型结果，不是缺陷：目标是
+            // `Result<Integer, Text>` 时它本来就没有那几个字段。
+            return Ok(format!(
+                "if ({name}.is_err) return ({target}){{ .is_err = 1, .error = {name}.error }};"
             ));
         }
         Ok(format!("if ({name}.is_err) return {name};"))
