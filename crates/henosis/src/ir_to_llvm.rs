@@ -5231,7 +5231,8 @@ impl<'a> Generator<'a> {
                     // 结果聚合：走运行时的 `hi_print_*_result_fields`（拆开传参，
                     // 理由同列表 / 可选值——结构体按值传参会踩 Windows x64 的 ABI）。
                     other if is_result_aggregate(other) => {
-                        self.emit_print_result(&code, other)?;
+                        let bool_payload = self.result_payload_is_bool(&argument.value);
+                        self.emit_print_result(&code, other, bool_payload)?;
                     }
                     // 记录：C 后端为每个记录生成 hi_print_<Name>（形如
                     // `Point { x: 3, y: 4 }`）。LLVM 侧没有「结构体按值传参」这条
@@ -8198,7 +8199,12 @@ impl<'a> Generator<'a> {
     ///
     /// 一律**按字段拆开传参**（0019：结构体按值过 Windows x64 会换 ABI），
     /// 输出字节由运行时那侧的打印器保证与解释器一致——本后端不自己拼字符串。
-    fn emit_print_result(&mut self, code: &str, ty: &str) -> Result<(), String> {
+    fn emit_print_result(
+        &mut self,
+        code: &str,
+        ty: &str,
+        bool_payload: bool,
+    ) -> Result<(), String> {
         let ty = ty.to_string();
         let slot = self.spill(&ty, code);
         let flag = self.field_value(&ty, &slot, 0, "i32");
@@ -8206,10 +8212,19 @@ impl<'a> Generator<'a> {
         match ty.as_str() {
             "%hi_result" => {
                 let payload = self.field_value(&ty, &slot, 1, "i64");
-                self.declare("declare void @hi_print_result_fields(i32, i64, i8*)");
-                self.line(format!(
-                    "call void @hi_print_result_fields(i32 {flag}, i64 {payload}, i8* {error})"
-                ));
+                // `Result<Boolean, …>`：载荷字段是裸 `i64`，但语言层语义是 Boolean。
+                // 走布尔打印器，与解释器的 `Ok(true)` 逐字节一致（见 C 侧同名入口）。
+                if bool_payload {
+                    self.declare("declare void @hi_print_bool_result_fields(i32, i64, i8*)");
+                    self.line(format!(
+                        "call void @hi_print_bool_result_fields(i32 {flag}, i64 {payload}, i8* {error})"
+                    ));
+                } else {
+                    self.declare("declare void @hi_print_result_fields(i32, i64, i8*)");
+                    self.line(format!(
+                        "call void @hi_print_result_fields(i32 {flag}, i64 {payload}, i8* {error})"
+                    ));
+                }
             }
             "%hi_fresult" => {
                 let payload = self.field_value(&ty, &slot, 1, "double");
@@ -8530,6 +8545,29 @@ impl<'a> Generator<'a> {
         }
         self.variants.push(name.to_string());
         (self.variants.len() - 1) as i64
+    }
+
+    /// 这个值的**声明类型**是不是 `Result<Boolean, …>`。
+    ///
+    /// 与 C 侧 `ir_to_c::Generator::result_payload_is_bool` 同一条判据：只认
+    /// 声明事实（槽的 MIR 类型 / 用户函数的返回类型），不按值形态猜。
+    /// `Boolean` 在 LLVM 里是 `i32`、载荷字段是裸 `i64`——两者打印语义不同
+    /// （解释器印 `Ok(true)`，`hi_print_result_fields` 印 `Ok(1)`）。
+    fn result_payload_is_bool(&self, value: &Value) -> bool {
+        let ty = match value {
+            Value::Load(Place::Slot(slot)) => self.slot_mir_types.get(&slot.0),
+            Value::Call {
+                callee: Callee::Function { name, .. },
+                ..
+            } => self
+                .mir
+                .functions
+                .iter()
+                .find(|function| &function.name == name)
+                .map(|function| &function.ret),
+            _ => None,
+        };
+        matches!(ty, Some(Ty::Result(ok, _)) if matches!(&**ok, Ty::Bool))
     }
 
     /// 这个值是不是 union 别名的值（`Ty::Named("Action")`，且不是记录 / 类）。
