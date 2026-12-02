@@ -161,6 +161,75 @@ void hi_check_div(hi_int b) {
     }
 }
 
+/* ---- 列表搬运的共用骨架（ilist / slist / vlist 三种表示）----
+ *
+ * 判据是「元素语义」而不是「遍历形状」：**搬运型**操作（clone 的浅拷贝、
+ * slice、concat、distinct、sorted）只依赖「元素宽度」与「相等 / 比较器」，
+ * 三种表示完全同形，所以收成这一份；**归约型**（sum / product / mean /
+ * min / max / get）不在此列——那边的元素取值语义不同（bare hi_int /
+ * const char* / 带 kind 标签的 hi_val），返回类型也分叉，强行参数化只会
+ * 变成一堆函数指针 + 返回类型分叉。
+ *
+ * 这里只接受 void* 与元素宽度，不认具体列表类型：判据与表示解耦。 */
+static void *hi_slots_alloc(hi_int elem_size, hi_int count) {
+    void *copy = malloc((size_t)elem_size * (size_t)(count > 0 ? count : 1));
+    if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
+    return copy;
+}
+
+/* 切片：边界由调用方先用 hi_slice_bounds 钳制（那是唯一一份钳制规则）。 */
+static void *hi_slots_slice(hi_int elem_size, const void *items, hi_int from, hi_int count) {
+    void *copy = hi_slots_alloc(elem_size, count);
+    if (count > 0) {
+        memcpy(copy, (const char *)items + (size_t)from * (size_t)elem_size,
+               (size_t)elem_size * (size_t)count);
+    }
+    return copy;
+}
+
+static void *hi_slots_concat(hi_int elem_size, const void *items, hi_int len,
+                             const void *other, hi_int other_len) {
+    hi_int total = len + other_len;
+    void *copy = hi_slots_alloc(elem_size, total);
+    if (len > 0) memcpy(copy, items, (size_t)elem_size * (size_t)len);
+    if (other_len > 0) {
+        memcpy((char *)copy + (size_t)elem_size * (size_t)len, other,
+               (size_t)elem_size * (size_t)other_len);
+    }
+    return copy;
+}
+
+/* 相等器：元素宽度已知，取值方式由各表示给出。 */
+typedef int (*hi_slot_eq)(const void *a, const void *b);
+
+static void *hi_slots_distinct(hi_int elem_size, const void *items, hi_int len,
+                               hi_slot_eq eq, hi_int *out_len) {
+    void *copy = hi_slots_alloc(elem_size, len);
+    hi_int count = 0;
+    for (hi_int i = 0; i < len; i++) {
+        const void *candidate = (const char *)items + (size_t)i * (size_t)elem_size;
+        int seen = 0;
+        for (hi_int j = 0; j < count && !seen; j++) {
+            if (eq((const char *)copy + (size_t)j * (size_t)elem_size, candidate)) seen = 1;
+        }
+        if (!seen) {
+            memcpy((char *)copy + (size_t)count * (size_t)elem_size, candidate,
+                   (size_t)elem_size);
+            count += 1;
+        }
+    }
+    *out_len = count;
+    return copy;
+}
+
+static void *hi_slots_sorted(hi_int elem_size, const void *items, hi_int len,
+                             int (*cmp)(const void *, const void *)) {
+    void *copy = hi_slots_alloc(elem_size, len);
+    if (len > 0) memcpy(copy, items, (size_t)elem_size * (size_t)len);
+    qsort(copy, (size_t)len, (size_t)elem_size, cmp);
+    return copy;
+}
+
 /* ---- 字符串列表 ----
  * 与 hi_ilist 并列的独立类型：元素是 const char*，不做任何强转（见 0023）。
  * 两套列表是刻意接受的技术债：整数列表已在 15 个用例上稳定，迁移风险高于收益。 */
@@ -253,10 +322,9 @@ static int hi_cmp_str(const void *a, const void *b) {
 }
 
 hi_slist hi_slist_sorted_fields(hi_int len, const char **items) {
-    const char **copy = (const char **)malloc(sizeof(const char *) * (size_t)(len > 0 ? len : 1));
-    if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
-    for (hi_int i = 0; i < len; i++) copy[i] = items[i];
-    qsort(copy, (size_t)len, sizeof(const char *), hi_cmp_str);
+    /* 排序骨架与 ilist / vlist 共用（见 hi_slots_sorted）。 */
+    const char **copy =
+        (const char **)hi_slots_sorted(sizeof(const char *), items, len, hi_cmp_str);
     hi_slist out;
     out.len = len;
     out.items = copy;
@@ -450,9 +518,8 @@ static int hi_cmp_int(const void *a, const void *b) {
 }
 
 hi_ilist hi_list_sorted_fields(hi_int len, hi_int *items) {
-    hi_int *copy = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
-    for (hi_int i = 0; i < len; i++) copy[i] = items[i];
-    qsort(copy, (size_t)len, sizeof(hi_int), hi_cmp_int);
+    /* 与 slist / vlist 同一份排序骨架（见 hi_slots_sorted）。 */
+    hi_int *copy = (hi_int *)hi_slots_sorted(sizeof(hi_int), items, len, hi_cmp_int);
     hi_ilist out;
     out.len = len;
     out.items = copy;
@@ -2022,11 +2089,9 @@ hi_int *hi_list_slice_ptr(hi_int len, hi_int *items, hi_int from, hi_int to,
                           hi_int *out_len) {
     hi_slice_bounds(len, &from, &to);
     hi_int count = to - from;
-    hi_int *copy = (hi_int *)malloc(sizeof(hi_int) * (size_t)(count > 0 ? count : 1));
-    if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
-    for (hi_int i = 0; i < count; i++) copy[i] = items[from + i];
     *out_len = count;
-    return copy;
+    /* 搬运骨架与 slist / vlist 共用（见 hi_slots_slice）。 */
+    return (hi_int *)hi_slots_slice(sizeof(hi_int), items, from, count);
 }
 
 hi_ilist hi_list_slice_fields(hi_int len, hi_int *items, hi_int from, hi_int to) {
@@ -2039,12 +2104,8 @@ const char **hi_slist_slice_ptr(hi_int len, const char **items, hi_int from, hi_
                                 hi_int *out_len) {
     hi_slice_bounds(len, &from, &to);
     hi_int count = to - from;
-    const char **copy =
-        (const char **)malloc(sizeof(const char *) * (size_t)(count > 0 ? count : 1));
-    if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
-    for (hi_int i = 0; i < count; i++) copy[i] = items[from + i];
     *out_len = count;
-    return copy;
+    return (const char **)hi_slots_slice(sizeof(const char *), items, from, count);
 }
 
 hi_slist hi_slist_slice_fields(hi_int len, const char **items, hi_int from, hi_int to) {
@@ -2054,12 +2115,8 @@ hi_slist hi_slist_slice_fields(hi_int len, const char **items, hi_int from, hi_i
 }
 
 hi_int *hi_list_concat_ptr(hi_int len, hi_int *items, hi_int other_len, hi_int *other_items) {
-    hi_int total = len + other_len;
-    hi_int *copy = (hi_int *)malloc(sizeof(hi_int) * (size_t)(total > 0 ? total : 1));
-    if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
-    for (hi_int i = 0; i < len; i++) copy[i] = items[i];
-    for (hi_int i = 0; i < other_len; i++) copy[len + i] = other_items[i];
-    return copy;
+    /* 拼接骨架与 slist / vlist 共用（见 hi_slots_concat）。 */
+    return (hi_int *)hi_slots_concat(sizeof(hi_int), items, len, other_items, other_len);
 }
 
 hi_ilist hi_list_concat_fields(hi_int len, hi_int *items, hi_int other_len,
@@ -2072,13 +2129,8 @@ hi_ilist hi_list_concat_fields(hi_int len, hi_int *items, hi_int other_len,
 
 const char **hi_slist_concat_ptr(hi_int len, const char **items, hi_int other_len,
                                  const char **other_items) {
-    hi_int total = len + other_len;
-    const char **copy =
-        (const char **)malloc(sizeof(const char *) * (size_t)(total > 0 ? total : 1));
-    if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
-    for (hi_int i = 0; i < len; i++) copy[i] = items[i];
-    for (hi_int i = 0; i < other_len; i++) copy[len + i] = other_items[i];
-    return copy;
+    return (const char **)hi_slots_concat(sizeof(const char *), items, len, other_items,
+                                          other_len);
 }
 
 hi_slist hi_slist_concat_fields(hi_int len, const char **items, hi_int other_len,
@@ -2089,19 +2141,14 @@ hi_slist hi_slist_concat_fields(hi_int len, const char **items, hi_int other_len
     return out;
 }
 
+/* 整数元素的相等器（给共用去重骨架 hi_slots_distinct 用）。 */
+static int hi_slot_eq_int(const void *a, const void *b) {
+    return *(const hi_int *)a == *(const hi_int *)b;
+}
+
 hi_int *hi_list_distinct_ptr(hi_int len, hi_int *items, hi_int *out_len) {
-    hi_int *copy = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
-    if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
-    hi_int count = 0;
-    for (hi_int i = 0; i < len; i++) {
-        int seen = 0;
-        for (hi_int j = 0; j < count && !seen; j++) {
-            if (copy[j] == items[i]) seen = 1;
-        }
-        if (!seen) copy[count++] = items[i];
-    }
-    *out_len = count;
-    return copy;
+    /* 去重骨架（保首次出现）与 slist / vlist 共用，只有相等器不同。 */
+    return (hi_int *)hi_slots_distinct(sizeof(hi_int), items, len, hi_slot_eq_int, out_len);
 }
 
 hi_ilist hi_list_distinct_fields(hi_int len, hi_int *items) {
@@ -2110,19 +2157,17 @@ hi_ilist hi_list_distinct_fields(hi_int len, hi_int *items) {
     return out;
 }
 
+/* 文本元素的相等器：与 hi_slist_contains_fields 同一条判据（NULL 不命中）。 */
+static int hi_slot_eq_str(const void *a, const void *b) {
+    const char *left = *(const char *const *)a;
+    const char *right = *(const char *const *)b;
+    if (left == NULL || right == NULL) return left == right;
+    return strcmp(left, right) == 0;
+}
+
 const char **hi_slist_distinct_ptr(hi_int len, const char **items, hi_int *out_len) {
-    const char **copy = (const char **)malloc(sizeof(const char *) * (size_t)(len > 0 ? len : 1));
-    if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
-    hi_int count = 0;
-    for (hi_int i = 0; i < len; i++) {
-        int seen = 0;
-        for (hi_int j = 0; j < count && !seen; j++) {
-            if (strcmp(copy[j], items[i]) == 0) seen = 1;
-        }
-        if (!seen) copy[count++] = items[i];
-    }
-    *out_len = count;
-    return copy;
+    return (const char **)hi_slots_distinct(sizeof(const char *), items, len, hi_slot_eq_str,
+                                            out_len);
 }
 
 hi_slist hi_slist_distinct_fields(hi_int len, const char **items) {
@@ -2150,6 +2195,395 @@ hi_opt_float hi_list_mean_fields(hi_int len, hi_int *items) {
     hi_opt_float out;
     hi_list_mean_ptr(len, items, &out.has, &out.value);
     return out;
+}
+
+/* ---- hi_vlist（List<Number> / List<Boolean>）的成员入口 ----
+ *
+ * 元素是**带 kind 标签**的 hi_val：取值按声明 V 宽读，结果按 kind 载回。
+ * Number 在语言层是 Integer / Float 的联合（List<Integer> 可以拓宽成
+ * List<Number>，元素仍带 Integer 标签），所以：
+ *
+ *   - sum / product / min / max / get：**结果用 hi_val 承载**。统一按 Float
+ *     返回会把整数和印成 3.0（解释器是 3）——那是静默错值，不是表示差异。
+ *   - mean：恒为浮点（解释器的 Value::Float），走 hi_opt_float。
+ *
+ * 归约型入口与 ilist / slist 同一套两版约定：_fields 给 C 后端（返回聚合），
+ * _ptr 给 LLVM 后端（标量出参，0019 的 ABI 约束）。纯标量（contains）一份。 */
+
+/* 语言层 Number? / Boolean? 的值槽聚合：{ 标志, 带标签的值槽 }。 */
+typedef struct {
+    int has;
+    hi_val value;
+} hi_opt_val;
+
+void hi_print_opt_val(hi_opt_val option) {
+    if (option.has) {
+        hi_print_val_display(&option.value);
+    } else {
+        hi_print_str("null");
+    }
+}
+
+void hi_fmt_opt_val(char *slot, int has, const hi_val *value) {
+    if (has && value != NULL) {
+        hi_fmt_val_display(slot, value);
+    } else {
+        hi_fmt_str(slot, "null");
+    }
+}
+
+int hi_opt_val_has(hi_opt_val option) { return option.has; }
+
+/* 值槽相等：解释器的 Value 相等是「同变体 + 同值」——Int(1) 不等于 Float(1.0)。
+ * 记录 / Json 在 hi_vlist 里放不进来（记录走 hi_rlist），这里按指针兜底。 */
+/* 非 static：生成的 C 代码也要直接按值槽比较（hi_val 的 == / !=）。 */
+int hi_val_slot_equal(const hi_val *a, const hi_val *b) {
+    if (a->kind != b->kind) return 0;
+    switch (a->kind) {
+        case HI_VAL_NONE: return 1;
+        case HI_VAL_INT:
+        case HI_VAL_BOOL: return a->i == b->i;
+        case HI_VAL_FLOAT: return a->f == b->f;
+        case HI_VAL_TEXT: {
+            const char *left = a->p ? (const char *)a->p : NULL;
+            const char *right = b->p ? (const char *)b->p : NULL;
+            if (left == NULL || right == NULL) return left == right;
+            return strcmp(left, right) == 0;
+        }
+        default: return a->p == b->p;
+    }
+}
+
+static int hi_slot_eq_val(const void *a, const void *b) {
+    return hi_val_slot_equal((const hi_val *)a, (const hi_val *)b);
+}
+
+int hi_vlist_contains_fields(hi_int len, const hi_val *items, const hi_val *needle) {
+    if (needle == NULL) return 0;
+    for (hi_int i = 0; i < len; i++) {
+        if (hi_val_slot_equal(&items[i], needle)) return 1;
+    }
+    return 0;
+}
+
+void hi_vlist_get_ptr(hi_int len, const hi_val *items, hi_int index, int *has,
+                      hi_val *value) {
+    *has = 0;
+    *value = (hi_val){ HI_VAL_NONE, 0, 0.0, 0 };
+    if (index < 0 || index >= len) return;
+    *has = 1;
+    *value = items[index];
+}
+
+hi_opt_val hi_vlist_get_fields(hi_int len, const hi_val *items, hi_int index) {
+    hi_opt_val out;
+    hi_vlist_get_ptr(len, items, index, &out.has, &out.value);
+    return out;
+}
+
+/* sum：全整数给 Integer 标签的和，出现过 Float 就给 Float 标签的和。
+ * 非数值标签是**运行期**拒绝（解释器同一句），不是静默算 0。 */
+void hi_vlist_sum_ptr(hi_int len, const hi_val *items, hi_int line, hi_val *out) {
+    hi_int int_total = 0;
+    hi_float float_total = 0.0;
+    int any_float = 0;
+    for (hi_int i = 0; i < len; i++) {
+        switch (items[i].kind) {
+            case HI_VAL_INT:
+                int_total += items[i].i;
+                float_total += (hi_float)items[i].i;
+                break;
+            case HI_VAL_FLOAT:
+                any_float = 1;
+                float_total += items[i].f;
+                break;
+            default:
+                hi_runtime_error(line, "sum 需要数值列表");
+        }
+    }
+    if (any_float) {
+        *out = (hi_val){ HI_VAL_FLOAT, 0, float_total, 0 };
+    } else {
+        *out = (hi_val){ HI_VAL_INT, int_total, 0.0, 0 };
+    }
+}
+
+hi_val hi_vlist_sum_fields(hi_int len, const hi_val *items, hi_int line) {
+    hi_val out;
+    hi_vlist_sum_ptr(len, items, line, &out);
+    return out;
+}
+
+/* product 的幺元是 1（list.md）。解释器只接整数元素——浮点回退会静默变成
+ * 浮点乘积，所以这里同样运行期拒绝。 */
+void hi_vlist_product_ptr(hi_int len, const hi_val *items, hi_int line, hi_val *out) {
+    hi_int total = 1;
+    for (hi_int i = 0; i < len; i++) {
+        if (items[i].kind != HI_VAL_INT) hi_runtime_error(line, "product 需要整数列表");
+        total *= items[i].i;
+    }
+    *out = (hi_val){ HI_VAL_INT, total, 0.0, 0 };
+}
+
+hi_val hi_vlist_product_fields(hi_int len, const hi_val *items, hi_int line) {
+    hi_val out;
+    hi_vlist_product_ptr(len, items, line, &out);
+    return out;
+}
+
+/* min / max 的元素序：解释器只比较 Int/Int、Float/Float、Text/Text，
+ * 其余（含 Boolean 与整数混浮点）是运行期错误。空表 / 单元素不比较、不报错。 */
+static int hi_val_slot_order(const hi_val *a, const hi_val *b, hi_int line,
+                             const char *message) {
+    if (a->kind != b->kind) hi_runtime_error(line, message);
+    switch (a->kind) {
+        case HI_VAL_INT:
+            if (a->i < b->i) return -1;
+            if (a->i > b->i) return 1;
+            return 0;
+        case HI_VAL_FLOAT:
+            if (a->f < b->f) return -1;
+            if (a->f > b->f) return 1;
+            return 0;
+        case HI_VAL_TEXT: {
+            const char *left = a->p ? (const char *)a->p : "";
+            const char *right = b->p ? (const char *)b->p : "";
+            int cmp = strcmp(left, right);
+            return cmp < 0 ? -1 : (cmp > 0 ? 1 : 0);
+        }
+        default:
+            hi_runtime_error(line, message);
+    }
+    return 0;
+}
+
+void hi_vlist_min_ptr(hi_int len, const hi_val *items, hi_int line, int *has,
+                      hi_val *value) {
+    *has = 0;
+    *value = (hi_val){ HI_VAL_NONE, 0, 0.0, 0 };
+    if (len <= 0) return;
+    hi_val best = items[0];
+    for (hi_int i = 1; i < len; i++) {
+        if (hi_val_slot_order(&items[i], &best, line, "min/max 需要同类型列表") < 0) {
+            best = items[i];
+        }
+    }
+    *has = 1;
+    *value = best;
+}
+
+void hi_vlist_max_ptr(hi_int len, const hi_val *items, hi_int line, int *has,
+                      hi_val *value) {
+    *has = 0;
+    *value = (hi_val){ HI_VAL_NONE, 0, 0.0, 0 };
+    if (len <= 0) return;
+    hi_val best = items[0];
+    for (hi_int i = 1; i < len; i++) {
+        if (hi_val_slot_order(&items[i], &best, line, "min/max 需要同类型列表") > 0) {
+            best = items[i];
+        }
+    }
+    *has = 1;
+    *value = best;
+}
+
+hi_opt_val hi_vlist_min_fields(hi_int len, const hi_val *items, hi_int line) {
+    hi_opt_val out;
+    hi_vlist_min_ptr(len, items, line, &out.has, &out.value);
+    return out;
+}
+
+hi_opt_val hi_vlist_max_fields(hi_int len, const hi_val *items, hi_int line) {
+    hi_opt_val out;
+    hi_vlist_max_ptr(len, items, line, &out.has, &out.value);
+    return out;
+}
+
+/* 排序：三种可比较族（Int / Float / Text）各一个比较器。长度 <= 1 时
+ * 解释器一次比较都不做（[true].sorted() 是合法的 [true]），所以判据
+ * 必须放在 len > 1 里面，不能按声明 V 一刀切拒绝。 */
+static int hi_slot_cmp_val_int(const void *a, const void *b) {
+    const hi_val *left = (const hi_val *)a;
+    const hi_val *right = (const hi_val *)b;
+    if (left->i < right->i) return -1;
+    if (left->i > right->i) return 1;
+    return 0;
+}
+
+static int hi_slot_cmp_val_float(const void *a, const void *b) {
+    const hi_val *left = (const hi_val *)a;
+    const hi_val *right = (const hi_val *)b;
+    /* 解释器用 partial_cmp().unwrap_or(Equal)：NaN 与任何数相等对待。 */
+    if (left->f < right->f) return -1;
+    if (left->f > right->f) return 1;
+    return 0;
+}
+
+static int hi_slot_cmp_val_text(const void *a, const void *b) {
+    const hi_val *left = (const hi_val *)a;
+    const hi_val *right = (const hi_val *)b;
+    const char *x = left->p ? (const char *)left->p : "";
+    const char *y = right->p ? (const char *)right->p : "";
+    return strcmp(x, y);
+}
+
+void hi_vlist_sorted_ptr(hi_int len, const hi_val *items, hi_int line, hi_val **out) {
+    hi_val *copy = (hi_val *)hi_slots_alloc(sizeof(hi_val), len);
+    if (len > 0) memcpy(copy, items, sizeof(hi_val) * (size_t)len);
+    if (len > 1) {
+        hi_int kind = copy[0].kind;
+        if (kind != HI_VAL_INT && kind != HI_VAL_FLOAT && kind != HI_VAL_TEXT) {
+            hi_runtime_error(line, "sorted 需要同类型元素");
+        }
+        for (hi_int i = 1; i < len; i++) {
+            if (copy[i].kind != kind) hi_runtime_error(line, "sorted 需要同类型元素");
+        }
+        int (*cmp)(const void *, const void *) = hi_slot_cmp_val_int;
+        if (kind == HI_VAL_FLOAT) cmp = hi_slot_cmp_val_float;
+        else if (kind == HI_VAL_TEXT) cmp = hi_slot_cmp_val_text;
+        qsort(copy, (size_t)len, sizeof(hi_val), cmp);
+    }
+    *out = copy;
+}
+
+hi_vlist hi_vlist_sorted_fields(hi_int len, const hi_val *items, hi_int line) {
+    hi_vlist out;
+    out.len = len;
+    out.items = NULL;
+    hi_vlist_sorted_ptr(len, items, line, &out.items);
+    return out;
+}
+
+void hi_vlist_clone_ptr(hi_int len, const hi_val *items, hi_val **out) {
+    hi_val *copy = (hi_val *)hi_slots_alloc(sizeof(hi_val), len);
+    if (len > 0) memcpy(copy, items, sizeof(hi_val) * (size_t)len);
+    *out = copy;
+}
+
+hi_vlist hi_vlist_clone_fields(hi_int len, const hi_val *items) {
+    hi_vlist out;
+    out.len = len;
+    out.items = NULL;
+    hi_vlist_clone_ptr(len, items, &out.items);
+    return out;
+}
+
+void hi_vlist_slice_ptr(hi_int len, const hi_val *items, hi_int from, hi_int to,
+                        hi_int *out_len, hi_val **out) {
+    hi_slice_bounds(len, &from, &to);
+    hi_int count = to - from;
+    *out_len = count;
+    *out = (hi_val *)hi_slots_slice(sizeof(hi_val), items, from, count);
+}
+
+hi_vlist hi_vlist_slice_fields(hi_int len, const hi_val *items, hi_int from, hi_int to) {
+    hi_vlist out;
+    out.items = NULL;
+    hi_vlist_slice_ptr(len, items, from, to, &out.len, &out.items);
+    return out;
+}
+
+void hi_vlist_concat_ptr(hi_int len, const hi_val *items, hi_int other_len,
+                         const hi_val *other_items, hi_val **out) {
+    *out = (hi_val *)hi_slots_concat(sizeof(hi_val), items, len, other_items, other_len);
+}
+
+hi_vlist hi_vlist_concat_fields(hi_int len, const hi_val *items, hi_int other_len,
+                                const hi_val *other_items) {
+    hi_vlist out;
+    out.len = len + other_len;
+    out.items = NULL;
+    hi_vlist_concat_ptr(len, items, other_len, other_items, &out.items);
+    return out;
+}
+
+void hi_vlist_distinct_ptr(hi_int len, const hi_val *items, hi_int *out_len, hi_val **out) {
+    *out = (hi_val *)hi_slots_distinct(sizeof(hi_val), items, len, hi_slot_eq_val, out_len);
+}
+
+hi_vlist hi_vlist_distinct_fields(hi_int len, const hi_val *items) {
+    hi_vlist out;
+    out.items = NULL;
+    hi_vlist_distinct_ptr(len, items, &out.len, &out.items);
+    return out;
+}
+
+/* join：元素按**动态标签**印（解释器是 Value::Display），与列表打印同一判据。 */
+char *hi_vlist_join_fields(hi_int len, const hi_val *items, const char *sep) {
+    char *slot = hi_fmt_begin();
+    for (hi_int i = 0; i < len; i++) {
+        if (i > 0) hi_fmt_str(slot, sep);
+        hi_fmt_val_display(slot, &items[i]);
+    }
+    return slot;
+}
+
+/* mean：恒为浮点（解释器返回 Value::Float），Number 的整数标签按宽读取。 */
+void hi_vlist_mean_ptr(hi_int len, const hi_val *items, hi_int line, int *has,
+                       hi_float *value) {
+    *has = 0;
+    *value = 0.0;
+    if (len <= 0) return;
+    hi_float total = 0.0;
+    for (hi_int i = 0; i < len; i++) {
+        if (items[i].kind == HI_VAL_INT || items[i].kind == HI_VAL_FLOAT) {
+            total += hi_val_number_of(&items[i]);
+        } else {
+            hi_runtime_error(line, "mean 需要数值列表");
+        }
+    }
+    *has = 1;
+    *value = total / (hi_float)len;
+}
+
+hi_opt_float hi_vlist_mean_fields(hi_int len, const hi_val *items, hi_int line) {
+    hi_opt_float out;
+    hi_vlist_mean_ptr(len, items, line, &out.has, &out.value);
+    return out;
+}
+
+/* ---- 值槽的算术（Number 的 Integer / Float 联合）----
+ * sum / product 的结果是带标签的 hi_val：直接换成 double 会丢掉整数标签
+ * （解释器 xs.sum() + 1 给 4，不是 4.0）。所以算术也在值槽上做：
+ * 两个 Integer 给 Integer，任一 Float 给 Float——与解释器 add / arith 同一条规则。 */
+
+hi_val hi_val_add_slots(const hi_val *a, const hi_val *b) {
+    if (a->kind == HI_VAL_INT && b->kind == HI_VAL_INT) {
+        return (hi_val){ HI_VAL_INT, a->i + b->i, 0.0, 0 };
+    }
+    return (hi_val){ HI_VAL_FLOAT, 0, hi_val_number_of(a) + hi_val_number_of(b), 0 };
+}
+
+hi_val hi_val_sub_slots(const hi_val *a, const hi_val *b) {
+    if (a->kind == HI_VAL_INT && b->kind == HI_VAL_INT) {
+        return (hi_val){ HI_VAL_INT, a->i - b->i, 0.0, 0 };
+    }
+    return (hi_val){ HI_VAL_FLOAT, 0, hi_val_number_of(a) - hi_val_number_of(b), 0 };
+}
+
+hi_val hi_val_mul_slots(const hi_val *a, const hi_val *b) {
+    if (a->kind == HI_VAL_INT && b->kind == HI_VAL_INT) {
+        return (hi_val){ HI_VAL_INT, a->i * b->i, 0.0, 0 };
+    }
+    return (hi_val){ HI_VAL_FLOAT, 0, hi_val_number_of(a) * hi_val_number_of(b), 0 };
+}
+
+/* 整数除零 / 取模零：解释器在运行期报错（"除零" / "取模零"），这里同一句。 */
+hi_val hi_val_div_slots(const hi_val *a, const hi_val *b, hi_int line) {
+    if (a->kind == HI_VAL_INT && b->kind == HI_VAL_INT) {
+        if (b->i == 0) hi_runtime_error(line, "除零");
+        return (hi_val){ HI_VAL_INT, a->i / b->i, 0.0, 0 };
+    }
+    return (hi_val){ HI_VAL_FLOAT, 0, hi_val_number_of(a) / hi_val_number_of(b), 0 };
+}
+
+hi_val hi_val_mod_slots(const hi_val *a, const hi_val *b, hi_int line) {
+    if (a->kind == HI_VAL_INT && b->kind == HI_VAL_INT) {
+        if (b->i == 0) hi_runtime_error(line, "取模零");
+        return (hi_val){ HI_VAL_INT, a->i % b->i, 0.0, 0 };
+    }
+    hi_runtime_error(line, "取模需要整数");
+    return (hi_val){ HI_VAL_NONE, 0, 0.0, 0 };
 }
 
 typedef struct {

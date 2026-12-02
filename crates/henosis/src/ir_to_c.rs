@@ -1797,6 +1797,9 @@ impl Generator {
             // 语言层 `Number?` / `Boolean?` 的缺失聚合（与 hi_opt_int 同构）。
             "hi_opt_float" => "(hi_opt_float){ 0, 0.0 }".to_string(),
             "hi_opt_bool" => "(hi_opt_bool){ 0, 0 }".to_string(),
+            // 值槽结果（Number 的带标签承载，见 hi_vlist 的归约入口）。
+            "hi_val" => "(hi_val){ 0, 0, 0.0, 0 }".to_string(),
+            "hi_opt_val" => "(hi_opt_val){ 0, { 0, 0, 0.0, 0 } }".to_string(),
             // 旧路径对 hi_result 用 4 个零初始化（`return (hi_result){ 0, 0, 0, 0 };`）。
             "hi_result" => "(hi_result){ 0, 0, 0, 0 }".to_string(),
             "hi_regex_result" => "(hi_regex_result){ 0, 0, 0 }".to_string(),
@@ -2543,7 +2546,7 @@ impl Generator {
             // 只能引用形参本身。方法之外出现 `self` 时下降阶段就报错了
             // （`lower` 只在方法体里认它），所以这里不必再检查上下文。
             Value::SelfValue => Ok("self".to_string()),
-            Value::Binary { op, left, right, .. } => {
+            Value::Binary { op, left, right, origin } => {
                 // `x == null` / `x != null` 先分流：判据是可选聚合的 `has`，
                 // 不是拿载荷（或 Text 的指针）与 0 比。见 `emit_null_compare`。
                 if matches!(op, BinOp::Eq | BinOp::Ne) {
@@ -2606,6 +2609,76 @@ impl Generator {
                 }
                 let left = self.emit_value(left)?;
                 let right = self.emit_value(right)?;
+                // 值槽结果（hi_vlist 的 sum / product，hi_val）参与 `==` / `!=`：
+                // 语言层的相等是「同变体 + 同值」，而 hi_val 正是带上标签的那一份，
+                // 所以按值槽比较（`xs.sum() == 3.0` 在整数和上仍是 false）。
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    let left_is_val = self.value_ctype_opt(left_ir).as_deref() == Some("hi_val");
+                    let right_is_val = self.value_ctype_opt(right_ir).as_deref() == Some("hi_val");
+                    if left_is_val || right_is_val {
+                        let left_boxed = if left_is_val {
+                            left.clone()
+                        } else {
+                            let ty = self.value_ctype(left_ir)?;
+                            self.box_value(&ty, &left)?
+                        };
+                        let right_boxed = if right_is_val {
+                            right.clone()
+                        } else {
+                            let ty = self.value_ctype(right_ir)?;
+                            self.box_value(&ty, &right)?
+                        };
+                        let lh = self.fresh_temp();
+                        let rh = self.fresh_temp();
+                        let flag = if *op == BinOp::Eq { "1" } else { "0" };
+                        return Ok(format!(
+                            "({{ hi_val {lh} = {left_boxed}; hi_val {rh} = {right_boxed}; (hi_val_slot_equal(&{lh}, &{rh}) == {flag}); }})"
+                        ));
+                    }
+                }
+                // 值槽参与算术：**保留标签**（xs.sum() + 1 解释器是 4，不是 4.0）。
+                // 两边都装箱后交给运行时的值槽算术；Integer 与 Float 的规则
+                // 与解释器 add / arith 同一条（两个 Integer 给 Integer，否则 Float）。
+                let left_is_val = self.value_ctype_opt(left_ir).as_deref() == Some("hi_val");
+                let right_is_val = self.value_ctype_opt(right_ir).as_deref() == Some("hi_val");
+                if (left_is_val || right_is_val)
+                    && matches!(
+                        op,
+                        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+                    )
+                {
+                    let left_boxed = if left_is_val {
+                        left.clone()
+                    } else {
+                        let ty = self.value_ctype(left_ir)?;
+                        self.box_value(&ty, &left)?
+                    };
+                    let right_boxed = if right_is_val {
+                        right.clone()
+                    } else {
+                        let ty = self.value_ctype(right_ir)?;
+                        self.box_value(&ty, &right)?
+                    };
+                    let lh = self.fresh_temp();
+                    let rh = self.fresh_temp();
+                    let line = self.line_of_origin(origin).unwrap_or(0);
+                    let function = match op {
+                        BinOp::Add => "hi_val_add_slots",
+                        BinOp::Sub => "hi_val_sub_slots",
+                        BinOp::Mul => "hi_val_mul_slots",
+                        BinOp::Div => "hi_val_div_slots",
+                        _ => "hi_val_mod_slots",
+                    };
+                    // 除法 / 取模要带行号（解释器的「除零」/「取模零」是运行期错误）。
+                    let call = if matches!(op, BinOp::Div | BinOp::Mod) {
+                        format!("{function}(&{lh}, &{rh}, {line})")
+                    } else {
+                        format!("{function}(&{lh}, &{rh})")
+                    };
+                    return Ok(format!(
+                        "({{ hi_val {lh} = {left_boxed}; hi_val {rh} = {right_boxed}; {call}; }})"
+                    ));
+                }
                 // `==` / `!=` 的跨族判决：语言层的相等是**严格相等**（解释器比的是
                 // `Value` 枚举本身），而 C 的 `==` 会替我们做 usual arithmetic
                 // conversions——`2.0 == 2` 因此印 `true`、`true == 1` 也印 `true`，
@@ -2661,6 +2734,16 @@ impl Generator {
                     })?;
                     self.temp_seq += 1;
                     let temp = format!("hi_t{}", self.temp_seq);
+                    // 值槽载荷（hi_opt_val）：回退值要按**它自己的真实类型**装箱，
+                    // 不能强转成 hi_val（那是结构体）。`xs.get(9) ?? 0` 的回退值
+                    // 因此带 Integer 标签，打印仍是 0。
+                    if opt_ty == "hi_opt_val" {
+                        let fallback_ty = self.value_ctype(right_ir)?;
+                        let boxed = self.box_value(&fallback_ty, &right)?;
+                        return Ok(format!(
+                            "({{ hi_opt_val {temp} = {left}; {temp}.has ? {temp}.value : ({boxed}); }})"
+                        ));
+                    }
                     // 回退值的类型跟着载荷走（与 `cbackend` 的 `??` 分支同一张表）。
                     let fallback_cast = match opt_ty.as_str() {
                         "hi_opt_str" => "const char*",
@@ -2697,8 +2780,8 @@ impl Generator {
                 };
                 Ok(code)
             }
-            Value::Call { callee, recv, args, .. } => {
-                self.emit_call(callee, recv.as_deref(), args)
+            Value::Call { callee, recv, args, origin } => {
+                self.emit_call(callee, recv.as_deref(), args, origin)
             }
             Value::Load(place) => self.emit_place(place),
             // 读字段 `p.x`：与 Load(Place::Field) 等价，语法上 Value::Field 直接承载位置。
@@ -3107,6 +3190,7 @@ impl Generator {
         callee: &Callee,
         recv: Option<&Value>,
         args: &[crate::ir::Arg],
+        origin: &crate::ir::Origin,
     ) -> Result<String, String> {
         // 方法调用：按**接收者的 C 类型**分派（旧路径同口径，见 cbackend.rs 的
         // `let receiver_ty = self.expr_ctype(receiver);`）。
@@ -3148,7 +3232,12 @@ impl Generator {
             // 只有**要用接收者字段**（`.len` / `.items`）的方法才需要先落临时量：
             // 否则 `f(...).len` 会在这条表达式里重复求值，产物也与旧路径不同形。
             // `split` 之类直接用接收者本身的，不需要。
-            let needs_fields = receiver_ty == "hi_slist" || receiver_ty == "hi_ilist";
+            // 值槽列表（hi_vlist）的方法同样要取 .len / .items：内联接收者
+            // （[1.5, 2.5].sum()）必须先落临时量，否则拼出 ({…}).len 不合法。
+            let needs_fields = matches!(
+                receiver_ty.as_str(),
+                "hi_slist" | "hi_ilist" | "hi_vlist"
+            );
             let value = if !needs_fields || matches!(receiver, Value::Load(Place::Slot(_))) {
                 self.emit_value(receiver)?
             } else {
@@ -3178,6 +3267,10 @@ impl Generator {
                 .first()
                 .and_then(|arg| self.line_of_origin(&arg.origin))
                 .unwrap_or(0);
+            // 调用点自身的行号：无实参的方法（sum / mean / sorted）靠它定位
+            // 运行期错误。取实参 origin 的那条在 args 为空时只能给 0，
+            // 与解释器 stderr 的「行号: 消息」对不上。
+            let call_line = self.line_of_origin(origin).unwrap_or(0);
             // 类方法：`c.area()` → `hi_cls_Circle_area(c)`。
             if let Some((_, method)) = self.class_methods.iter().enumerate().find(|(_, method)| {
                 let expected_ty = if method.is_class {
@@ -3564,6 +3657,89 @@ impl Generator {
                 ("hi_ilist", "join") => {
                     format!("hi_list_join_fields({value}.len, {value}.items, {arg0})")
                 }
+                // ---- 值槽列表（List<Number> / List<Boolean>，hi_vlist）----
+                //
+                // 元素是带 kind 标签的 hi_val，所以入口全部落在运行时的
+                // hi_vlist_* 上（见 cbackend_runtime.c）：搬运型共用同一份
+                // 「字节搬运 + 比较器」骨架，归约型按 kind 取数。
+                // 归约入口带 call_line：非数值元素（Boolean / Text）在解释器是
+                // **运行期**拒绝，后端照抄同一句文案与行号（明确报错，不是静默错值）。
+                ("hi_vlist", "iter") | ("hi_vlist", "to") => value.clone(),
+                ("hi_vlist", "clone") => {
+                    format!("hi_vlist_clone_fields({value}.len, {value}.items)")
+                }
+                ("hi_vlist", "slice") => {
+                    let from = if arg0.is_empty() { "0".to_string() } else { arg0.clone() };
+                    let to = if arg1.is_empty() {
+                        format!("{value}.len")
+                    } else {
+                        arg1.clone()
+                    };
+                    format!("hi_vlist_slice_fields({value}.len, {value}.items, {from}, {to})")
+                }
+                ("hi_vlist", "concat") => {
+                    if arg0.is_empty() {
+                        return Err("concat 需要列表".to_string());
+                    }
+                    if let Some(other_ty) = self.value_ctype_opt(&args[0].value) {
+                        if other_ty != "hi_vlist" {
+                            return Err(format!(
+                                "concat 需要同类型的列表（接收者是 hi_vlist，实参是 {other_ty}）"
+                            ));
+                        }
+                    }
+                    let holder = self.fresh_temp();
+                    format!(
+                        "({{ hi_vlist {holder} = {arg0}; hi_vlist_concat_fields({value}.len, {value}.items, {holder}.len, {holder}.items); }})"
+                    )
+                }
+                ("hi_vlist", "distinct") => {
+                    format!("hi_vlist_distinct_fields({value}.len, {value}.items)")
+                }
+                ("hi_vlist", "sorted") => {
+                    format!("hi_vlist_sorted_fields({value}.len, {value}.items, {call_line})")
+                }
+                ("hi_vlist", "contains") => {
+                    if arg0.is_empty() {
+                        return Err("contains 需要一个元素实参".to_string());
+                    }
+                    // 相等按**运行时 kind**：Int(1) 与 Float(1.0) 不相等，
+                    // 与解释器的 Value 相等同一条判据（见 hi_val_slot_equal）。
+                    // 元素标签按值的真实类型打（box_value 与字面量共用一份规则）。
+                    let needle_ty = self.value_ctype(&args[0].value)?;
+                    let boxed = self.box_value(&needle_ty, &arg0)?;
+                    let holder = self.fresh_temp();
+                    format!(
+                        "({{ hi_val {holder} = {boxed}; hi_vlist_contains_fields({value}.len, {value}.items, &{holder}); }})"
+                    )
+                }
+                ("hi_vlist", "get") => {
+                    if arg0.is_empty() {
+                        return Err("get 需要整数下标".to_string());
+                    }
+                    format!("hi_vlist_get_fields({value}.len, {value}.items, {arg0})")
+                }
+                ("hi_vlist", "sum") => {
+                    format!("hi_vlist_sum_fields({value}.len, {value}.items, {call_line})")
+                }
+                ("hi_vlist", "product") => {
+                    format!("hi_vlist_product_fields({value}.len, {value}.items, {call_line})")
+                }
+                ("hi_vlist", "min") => {
+                    format!("hi_vlist_min_fields({value}.len, {value}.items, {call_line})")
+                }
+                ("hi_vlist", "max") => {
+                    format!("hi_vlist_max_fields({value}.len, {value}.items, {call_line})")
+                }
+                ("hi_vlist", "mean") => {
+                    format!("hi_vlist_mean_fields({value}.len, {value}.items, {call_line})")
+                }
+                ("hi_vlist", "join") => {
+                    // 分隔符缺省与 ilist 同口径（", "）。
+                    let sep = if arg0.is_empty() { "\", \"".to_string() } else { arg0.clone() };
+                    format!("hi_vlist_join_fields({value}.len, {value}.items, {sep})")
+                }
+                ("hi_vlist", "isEmpty") => format!("({value}.len == 0)"),
                 // 字符串列表的方法
                 ("hi_slist", "sorted") => {
                     format!("hi_slist_sorted_fields({value}.len, {value}.items)")
@@ -3832,6 +4008,16 @@ impl Generator {
         // `Process.get` 则是把 `hi_opt_int` / `hi_opt_str` 塞进 `hi_print_int`（C 编译错误）。
         if let Some(opt_ty) = self.option_print_ctype(&arg.value)? {
             return self.emit_print_option(&arg.value, &opt_ty);
+        }
+        // 值槽结果（hi_vlist 的 sum / product）：Number 是 Integer/Float 联合，
+        // 打印必须**按 kind**，所以先落一个左值再交给 hi_print_val_display。
+        // 统一按 Float 印会把整数结果印成 3.0（解释器是 3）。
+        if self.value_ctype_opt(&arg.value).as_deref() == Some("hi_val") {
+            let code = self.emit_value(&arg.value)?;
+            let holder = self.fresh_temp();
+            return Ok(format!(
+                "({{ hi_val {holder} = {code}; hi_print_val_display(&{holder}); }}); hi_nl();"
+            ));
         }
         let arg_code = self.emit_value(&arg.value)?;
         // 列表**字面量**：形状分派只认 `Load(槽)`（变量能打、内联报错），所以在这里
@@ -4425,6 +4611,8 @@ impl Generator {
             "hi_opt_str" => "hi_print_opt_str",
             "hi_opt_float" => "hi_print_opt_float",
             "hi_opt_bool" => "hi_print_opt_bool",
+            // 值槽列表的取值：按 kind 精确印（Int 印 1，Float 印 1.5）。
+            "hi_opt_val" => "hi_print_opt_val",
             other => return Err(format!("ir_to_c 没有可选值 {other} 的打印器")),
         };
         Ok(format!("{printer}({code}); hi_nl();"))
@@ -5195,6 +5383,26 @@ impl Generator {
                 recv: Some(receiver),
                 ..
             } if crate::overload::same_fn_name(method, "values") => self.map_value_of(receiver),
+            // 值槽列表的**变换型**结果（`sorted` / `clone` / `slice` / `distinct` /
+            // `concat` / `iter` / `to`）：元素 V 跟随接收者（concat 的类型检查
+            // 已要求两侧同型）。少了这一支，`print(xs.distinct())` 会在打印分派处
+            // 报「无法判断这个值槽列表的元素类型 V」——而它的 V 明明就是 xs 的 V。
+            Value::Call {
+                callee: Callee::Method(method),
+                recv: Some(receiver),
+                ..
+            } if ["sorted", "clone", "slice", "distinct", "concat", "iter", "to"]
+                .iter()
+                .any(|name| crate::overload::same_fn_name(method, name)) =>
+            {
+                self.vlist_value_ctype(receiver)
+            }
+            // 列表字面量（`print([1.5, 2.5].sorted())`）：V 由 `list_kind` 给出
+            // ——它同时是 `emit_list` 的判据，不能另推一套。
+            Value::List { items, .. } => match self.list_kind(items) {
+                ListKind::Values(ty) => Some(ty),
+                _ => None,
+            },
             // 读槽：与下标读同一个入口（`vlist_element_ctype_of`）。
             //
             // 以前这里只查 `vlist_values`（发射期登记的表，只有「字面量的 V」与
@@ -6624,6 +6832,27 @@ impl Generator {
             }
             // mean -> Number?：可空浮点，走 hi_opt_float（9d4aaf7 的打印器）。
             ("hi_ilist", "mean") => Some("hi_opt_float"),
+            // ---- 值槽列表（List<Number> / List<Boolean>，接收者 hi_vlist）----
+            // 搬运型跟随接收者；归约型按**语言层真实结果**选表示：
+            //   sum / product / min / max / get 可能是整数也可能是浮点
+            //   （Number 是 Integer / Float 的联合），统一落 Float 会把
+            //   整数结果印成 3.0 —— 用 hi_val / hi_opt_val 承载带标签的值槽；
+            //   mean 恒为浮点，走 hi_opt_float；
+            //   contains / isEmpty 是 Boolean（C 的 int）。
+            ("hi_vlist", "clone")
+            | ("hi_vlist", "sorted")
+            | ("hi_vlist", "slice")
+            | ("hi_vlist", "concat")
+            | ("hi_vlist", "distinct")
+            | ("hi_vlist", "iter")
+            | ("hi_vlist", "to") => Some("hi_vlist"),
+            ("hi_vlist", "sum") | ("hi_vlist", "product") => Some("hi_val"),
+            ("hi_vlist", "min") | ("hi_vlist", "max") | ("hi_vlist", "get") => {
+                Some("hi_opt_val")
+            }
+            ("hi_vlist", "mean") => Some("hi_opt_float"),
+            ("hi_vlist", "join") => Some("const char*"),
+            ("hi_vlist", "isEmpty") | ("hi_vlist", "contains") => Some("int"),
             ("hi_map", "keys") => Some("hi_slist"),
             ("hi_regex *", "isMatch") => Some("int"),
             ("hi_regex *", "findAll") => Some("hi_slist"),
@@ -7314,6 +7543,16 @@ impl Generator {
                 if Self::op_yields_bool(*op) {
                     return Some("int".to_string());
                 }
+                // 值槽参与算术的结果仍是**带标签的值槽**（见 emit_value 的
+                // hi_val_*_slots 分支）：整数和 + 1 必须还是整数，不能落成浮点。
+                if matches!(
+                    op,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+                ) && (self.value_ctype_opt(left).as_deref() == Some("hi_val")
+                    || self.value_ctype_opt(right).as_deref() == Some("hi_val"))
+                {
+                    return Some("hi_val".to_string());
+                }
                 if *op == BinOp::Coalesce {
                     return match self.option_ctype(left).as_deref() {
                         // 与 `cbackend.rs` 的 `expr_ctype` 的 `??` 分支同一张表。
@@ -7330,6 +7569,8 @@ impl Generator {
                         Some("hi_opt_float") => Some("hi_float".to_string()),
                         // Boolean 的载荷在 C 里是 int。
                         Some("hi_opt_bool") => Some("int".to_string()),
+                        // 值槽载荷（hi_vlist 的 get）：回退值装箱后仍是带标签的值。
+                        Some("hi_opt_val") => Some("hi_val".to_string()),
                         // 左值不是可选值：`??` 的结果就是左值本身。
                         None => self.value_ctype_opt(left),
                         Some(_) => None,
@@ -7747,13 +7988,19 @@ impl Generator {
         match value {
             Value::Literal(Literal::Float(_)) => true,
             Value::Load(Place::Slot(slot)) => {
-                self.slot_types.get(&slot.0).map(|t| t == "hi_float").unwrap_or(false)
+                // hi_val（Number 的带标签结果）参与算术时按浮点宽读（见 emit_value
+                // 的二元分支）——它承载的是 Number，不是 Boolean。
+                self.slot_types
+                    .get(&slot.0)
+                    .map(|t| t == "hi_float" || t == "hi_val")
+                    .unwrap_or(false)
             }
             Value::Binary { left, right, .. } => {
                 self.value_is_float(left) || self.value_is_float(right)
             }
             Value::Unary { operand, .. } => self.value_is_float(operand),
-            _ => false,
+            // 方法调用结果（xs.sum() 一类）：按它的 C 类型判，hi_val 视作浮点。
+            other => self.value_ctype_opt(other).as_deref() == Some("hi_val"),
         }
     }
 
@@ -7820,6 +8067,13 @@ impl Generator {
         };
         if Self::optional_payload(&ty).is_some() {
             let temp = self.fresh_temp();
+            // 值槽载荷（Number? / Boolean?）：按 kind 精确印，入口取指针。
+            if ty == "hi_opt_val" {
+                return Ok((
+                    format!("hi_opt_val {temp} = {code};"),
+                    format!("hi_fmt_opt_val({slot}, {temp}.has, &{temp}.value);"),
+                ));
+            }
             let append = match ty.as_str() {
                 "hi_opt_int" => "hi_fmt_opt_int",
                 "hi_opt_str" => "hi_fmt_opt_str",
@@ -7829,6 +8083,14 @@ impl Generator {
             return Ok((
                 format!("{ty} {temp} = {code};"),
                 format!("{append}({slot}, {temp}.has, {temp}.value);"),
+            ));
+        }
+        // 值槽结果（hi_vlist 的 sum / product）：按 kind 精确印。
+        if ty == "hi_val" {
+            let temp = self.fresh_temp();
+            return Ok((
+                format!("hi_val {temp} = {code};"),
+                format!("hi_fmt_val_display({slot}, &{temp});"),
             ));
         }
         Ok((String::new(), Self::fmt_append_code(slot, &code, &ty)?))
@@ -7913,9 +8175,19 @@ impl Generator {
                             "hi_opt_int" => "hi_print_opt_int",
                             "hi_opt_float" => "hi_print_opt_float",
                             "hi_opt_bool" => "hi_print_opt_bool",
+                            "hi_opt_val" => "hi_print_opt_val",
                             _ => "hi_print_opt_str",
                         };
                         statements.push(format!("{printer}({code});"));
+                        continue;
+                    }
+                    // 值槽结果（hi_vlist 的 sum / product）：按 kind 精确印。
+                    if self.value_ctype_opt(value).as_deref() == Some("hi_val") {
+                        let code = self.emit_value(value)?;
+                        let holder = self.fresh_temp();
+                        statements.push(format!(
+                            "({{ hi_val {holder} = {code}; hi_print_val_display(&{holder}); }});"
+                        ));
                         continue;
                     }
                     // 值槽列表的元素（`xs[i]`）：**按标签印**，不按声明的 V。
@@ -8706,6 +8978,9 @@ impl Generator {
             "hi_opt_str" => Some("const char*"),
             "hi_opt_float" => Some("hi_float"),
             "hi_opt_bool" => Some("int"),
+            // 值槽列表的取值 / 最小 / 最大：载荷本身就是带标签的值槽
+            // （Number 的 Integer/Float 联合不能压成一个标量）。
+            "hi_opt_val" => Some("hi_val"),
             _ => None,
         }
     }
@@ -8795,6 +9070,26 @@ impl Generator {
                 let holder = self.fresh_temp();
                 return Ok(format!(
                     "({{ hi_ilist {holder} = {code}; hi_vlist_of_ilist({holder}.len, {holder}.items); }})"
+                ));
+            }
+            // 值槽结果（hi_vlist 的 sum / product）落到标量目标：按**值的真实标签**
+            // 宽读。`let n: Number = xs.sum()` 因此取到 3 或 3.5，与打印同一条判据
+            // （hi_val_number_of 对 Integer / Float 两种标签都读得进）。
+            if source_ctype.as_deref() == Some("hi_val") {
+                let reader = match target {
+                    "hi_float" => "hi_val_number_of",
+                    "hi_int" => "hi_val_int_of",
+                    // Boolean 的载荷在 C 里是 int。
+                    "int" => "hi_val_bool_of",
+                    other => {
+                        return Err(format!(
+                            "ir_to_c 还不能把 hi_val 结果落进 {other}（只支持 Number / Integer / Boolean）"
+                        ))
+                    }
+                };
+                let holder = self.fresh_temp();
+                return Ok(format!(
+                    "({reader}(&({{ hi_val {holder} = {code}; {holder}; }})))"
                 ));
             }
             return Ok(code);
@@ -8907,6 +9202,7 @@ impl Generator {
             "hi_opt_str" => Some("hi_opt_str_has"),
             "hi_opt_float" => Some("hi_opt_float_has"),
             "hi_opt_bool" => Some("hi_opt_bool_has"),
+            "hi_opt_val" => Some("hi_opt_val_has"),
             _ => None,
         }
     }
