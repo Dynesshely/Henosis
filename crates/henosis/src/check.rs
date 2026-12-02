@@ -856,8 +856,10 @@ fn branch_yields_unit(branch: &Node, void_names: &HashSet<String>) -> bool {
             None => true,
             Some(inner) => stmt_yields_unit(inner, void_names),
         },
-        // return / 赋值 / 声明 / 循环：语句形态，没有值。
-        NodeKind::Unary => true,
+        // `return` 是语句；`-` / `+` / `not` **不是**——判别只看 text，
+        // 按 node.kind 一刀切会把 `return if n < 0 then -1 else 1` 的 `-1`
+        // 误判成语句（2026-12-02 实测，native_parity 当场抓到）。
+        NodeKind::Unary => branch.text.as_deref() == Some("return"),
         NodeKind::While | NodeKind::For | NodeKind::Switch => true,
         // 其余表达式形态（字面量、名字、算术……）都是值。
         _ => !crate::lower::Lowerer::is_expression_kind(branch),
@@ -876,8 +878,10 @@ fn stmt_yields_unit(stmt: &Node, void_names: &HashSet<String>) -> bool {
             branch_yields_unit(&stmt.children[1], void_names)
                 && branch_yields_unit(&stmt.children[2], void_names)
         }
-        // return / 赋值：语句位置的值被丢弃，没有值留下来。
-        NodeKind::Unary | NodeKind::Binary => true,
+        // `return` 与**赋值**：语句位置的值被丢弃，没有值留下来。
+        // 其余 Binary（`1 + 2`）仍是表达式；其余 Unary（`-1`）同理。
+        NodeKind::Unary => stmt.text.as_deref() == Some("return"),
+        NodeKind::Binary => is_assign_op(stmt.text.as_deref().unwrap_or("")),
         _ => false,
     }
 }
