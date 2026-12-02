@@ -4491,3 +4491,32 @@ print("5".padStart(0))
     );
     run_three_way("text-pad", src);
 }
+
+/// **负向实测**：文本成员缺实参时，解释器与两个后端都必须明确拒绝——
+/// 不能拼出 `hi_str_starts_with(a, )` 那种「clang 说 expected expression」的产物。
+///
+/// 三边的措辞不完全一样（解释器是运行期「行号: 消息」，后端是编译期报错），
+/// 所以只要求三者都**命中同一句根因**，不要求字节相同。
+#[test]
+fn text_members_reject_missing_args() {
+    for (src, needle) in [
+        ("print(\"hello\".startsWith())\n", "需要字符串参数"),
+        ("print(\"hello\".endsWith())\n", "需要字符串参数"),
+        ("print(\"hello\".contains())\n", "需要字符串参数"),
+        // 解释器这条的措辞是「indexOf 需要字符串」（无「参数」二字），
+        // 后端跟它对齐到同一句根因即可。
+        ("print(\"hello\".indexOf())\n", "需要字符串"),
+    ] {
+        let error = henosis::eval::run(src).expect_err("解释器必须拒绝缺实参的文本成员");
+        assert!(
+            error.message.contains(needle),
+            "解释器的措辞变了：{}",
+            error.message
+        );
+        let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
+        let c = henosis::ir_to_c::compile(&mir).expect_err("C 后端必须拒绝");
+        assert!(c.contains(needle), "C 侧措辞变了：{c}");
+        let ll = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 后端必须拒绝");
+        assert!(ll.contains(needle), "LLVM 侧措辞变了：{ll}");
+    }
+}
