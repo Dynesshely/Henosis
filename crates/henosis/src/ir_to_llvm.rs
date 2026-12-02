@@ -9609,6 +9609,30 @@ impl<'a> Generator<'a> {
                     "%hi_opt_int".to_string(),
                 ))
             }
+            // `.slice(from, to)`：**grapheme（码点）下标、左闭右开**（`text.md:17`），
+            // 不是字节下标。省略 `to` 时 has_to = 0（运行时切到末尾）；
+            // 显式 -1 仍按钳制处理、给空串——与解释器两回事，所以不能共用一个哨兵。
+            ("i8*", "slice") => {
+                let from = if args.is_empty() {
+                    "0".to_string()
+                } else {
+                    self.method_arg_as(args, 0, "i64", "slice 需要整数实参")?
+                };
+                let (to, has_to) = if args.len() >= 2 {
+                    (
+                        self.method_arg_as(args, 1, "i64", "slice 需要整数实参")?,
+                        1,
+                    )
+                } else {
+                    ("0".to_string(), 0)
+                };
+                self.declare("declare i8* @hi_str_slice(i8*, i64, i64, i32)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i8* @hi_str_slice(i8* {receiver_code}, i64 {from}, i64 {to}, i32 {has_to})"
+                ));
+                Ok((out, "i8*".to_string()))
+            }
             // `Err(e)` 绑定的 `e` 就是文本本身（C 后端同口径），`message()` 恒等。
             ("i8*", "message") => Ok((receiver_code, "i8*".to_string())),
             // `JsonError` 的 `message()`：就是它的 `message` 字段（C 侧同一张表）。

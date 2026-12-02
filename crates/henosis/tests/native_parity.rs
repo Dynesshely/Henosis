@@ -4428,3 +4428,36 @@ print(i ?? 0)
     );
     run_three_way("text-index-of", src);
 }
+
+/// `text.md:17` 的 `slice(from, to) -> String`：**grapheme（码点）下标、左闭右开**。
+///
+/// 判据是解释器的 `chars[from..to]`（eval.rs:5736-5743）：两侧钳制到
+/// [0, 码点数]，反向区间给空串（`from = min(from, to)`），省略 `to` 切到末尾。
+///
+/// **按字节切会当场露馅**：`"héllo".slice(1, 2)` 的 `é` 是 2 字节，
+/// 字节切片会切出半个 UTF-8 序列（印成乱码或空串）。
+#[test]
+fn text_slice_runs_three_way() {
+    let src = r#"let s = "hello"
+print(s.slice(1, 3))
+print(s.slice(0, 99))
+print(s.slice(3, 1))
+print(s.slice(2))
+print(s.slice())
+print(s.slice(-1, 2))
+print(s.slice(2, 2))
+print("héllo".slice(1, 2))
+print("héllo".slice(0, 2))
+print("héllo".slice(0, 99))
+print("".slice(0, 3))
+print("héllo".count(.inGrapheme))
+"#;
+    // 解释器基准先钉死：三路一致还不够，**一致地错**也是三路一致。
+    let expected = "el\nhello\n\nllo\nhello\nhe\n\né\nhé\nhéllo\n\n5\n";
+    assert_eq!(
+        henosis::eval::run(src).expect("解释器执行失败"),
+        expected,
+        "slice 的解释器基准变了"
+    );
+    run_three_way("text-slice", src);
+}
