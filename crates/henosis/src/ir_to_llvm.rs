@@ -532,7 +532,7 @@ impl<'a> Generator<'a> {
         self.declare("declare void @hi_init()");
         self.line("call void @hi_init()".to_string());
         if let Some(body) = entry_body {
-            self.emit_block(body)?;
+            self.emit_block(body, true)?;
         }
         self.body.push("  ret i32 0".to_string());
         // 函数体在 `body` 里，收尾时插到 `entry:` 之后（入口块的 `alloca` 排在最前）。
@@ -1415,7 +1415,7 @@ impl<'a> Generator<'a> {
         // （同一个 `plan.self_ty` / 同一个隐藏 alloca），所以 `super.m()` 把
         // self 当第一个实参传出去时类型必然与目标方法的形参一致。
         self.current_self_llvm = Some((plan.self_ty.clone(), self_slot.clone()));
-        self.emit_block(&plan.body)?;
+        self.emit_block(&plan.body, true)?;
         self.current_self_llvm = None;
         if plan.body.tail.is_none() {
             let zero = self.zero_of(&returns);
@@ -1474,7 +1474,7 @@ impl<'a> Generator<'a> {
             self.note_rlist_element_of_ty(*slot, ty);
             self.declared.insert(slot.0);
         }
-        self.emit_block(&function.body)?;
+        self.emit_block(&function.body, true)?;
         // 兜底返回：函数体没有明确 return 时补一个零值（与 C 后端同一判据）。
         if function.body.tail.is_none() {
             let zero = self.zero_of(&returns);
@@ -1686,7 +1686,7 @@ impl<'a> Generator<'a> {
             self.slot_llvm_types.insert(slot.0, llvm_ty);
             self.declared.insert(slot.0);
         }
-        self.emit_block(&closure.body)?;
+        self.emit_block(&closure.body, true)?;
         if closure.body.tail.is_none() {
             let zero = self.zero_of(&returns);
             if returns == "void" {
@@ -2028,7 +2028,24 @@ impl<'a> Generator<'a> {
         self.field_value("%hi_duration", &slot, 0, "i64")
     }
 
-    fn emit_block(&mut self, block: &Block) -> Result<(), String> {
+    /// `terminate_void`：块末尾要不要补一句 `ret void`。
+    ///
+    /// **只有函数 / 方法 / 闭包 / 入口的体本身该补**。`if` 的分支块不该补——
+    /// 分支走完要 `br` 到分支之后的块，补 `ret void` 等于让分支提前返回。
+    ///
+    /// 与 `ir_to_c::emit_body_with_returns` 的 `terminate_void` 是**同一条判据的
+    /// 两个投影**（那边补 `return;`，这边补 `ret void`）。
+    ///
+    /// 实测缺陷（2026-12-02）：
+    /// ```henosis
+    /// fn g() -> None {
+    ///     print("before")
+    ///     if true then 1 else 2
+    ///     print("after")        // ← LLVM 侧丢了这一行
+    /// }
+    /// ```
+    /// 分支块尾是值 `1`/`2`，在 void 函数里被当成「值返回点」落成 `ret void`。
+    fn emit_block(&mut self, block: &Block, terminate_void: bool) -> Result<(), String> {
         // 块尾表达式是**块的值**。在函数体里它要落成 `return`，在 if 分支里同样
         // （`fn f() { if c { a } else { b } }` 的两支各自返回）。
         //
@@ -2088,7 +2105,11 @@ impl<'a> Generator<'a> {
                     // （那里早就有这一支）。漏掉它的后果是 `promote(i32 -> void)`
                     // 报「不支持的类型转换」：只要块尾是一个 void 调用就会踩到，
                     // 例如返回值标注成 `-> None` 的闭包（`let f = say` 的包装闭包）。
-                    self.line("ret void".to_string());
+                    //
+                    // `terminate_void` 为假时**不补**：那是 `if` 分支块，走完要 `br` 出去。
+                    if terminate_void {
+                        self.line("ret void".to_string());
+                    }
                 } else {
                     // `code` 可能已经由 `emit_value_into` 落在 `target` 上；
                     // 再 coerce 一次会二次提升（`emit_construct` 那次实测的教训：
@@ -2160,11 +2181,11 @@ impl<'a> Generator<'a> {
                     }
                 }
                 self.line(format!("{then_label}:"));
-                self.emit_block(then_block)?;
+                self.emit_block(then_block, false)?;
                 self.line(format!("br label %{end_label}"));
                 if let Some(else_block) = else_block {
                     self.line(format!("{else_label}:"));
-                    self.emit_block(else_block)?;
+                    self.emit_block(else_block, false)?;
                     self.line(format!("br label %{end_label}"));
                 }
                 self.line(format!("{end_label}:"));
@@ -2316,7 +2337,7 @@ impl<'a> Generator<'a> {
                     Some(end_label.clone()),
                     Some(condition_label.clone()),
                 ));
-                self.emit_block(body)?;
+                self.emit_block(body, false)?;
                 self.loops.pop();
                 self.line(format!("br label %{condition_label}"));
                 self.line(format!("{end_label}:"));
@@ -2992,7 +3013,7 @@ impl<'a> Generator<'a> {
         // `continue` 跳到**步进**那一行（不是条件）：跳过步进就是死循环。
         self.loops
             .push((Some(end_label.clone()), Some(step_label.clone())));
-        self.emit_block(body)?;
+        self.emit_block(body, false)?;
         self.loops.pop();
         // **必须发一句 fallthrough 的 `br`**：LLVM 的文本 IR 里，基本块必须以终结
         // 指令收尾才能开始下一个标签（否则 clang 报 `expected instruction opcode`）。
@@ -3123,7 +3144,7 @@ impl<'a> Generator<'a> {
         ));
         self.loops
             .push((Some(end_label.clone()), Some(step_label.clone())));
-        self.emit_block(body)?;
+        self.emit_block(body, false)?;
         self.loops.pop();
         self.line(format!("br label %{step_label}"));
         self.line(format!("{step_label}:"));
@@ -3216,7 +3237,7 @@ impl<'a> Generator<'a> {
         ));
         self.loops
             .push((Some(end_label.clone()), Some(step_label.clone())));
-        self.emit_block(body)?;
+        self.emit_block(body, false)?;
         self.loops.pop();
         self.line(format!("br label %{step_label}"));
         self.line(format!("{step_label}:"));
@@ -3321,7 +3342,7 @@ impl<'a> Generator<'a> {
         self.line(format!("store %hi_ilist {block}, %hi_ilist* {block_slot}"));
         self.loops
             .push((Some(end_label.clone()), Some(step_label.clone())));
-        self.emit_block(body)?;
+        self.emit_block(body, false)?;
         self.loops.pop();
         self.line(format!("br label %{step_label}"));
         self.line(format!("{step_label}:"));
@@ -3539,7 +3560,7 @@ impl<'a> Generator<'a> {
         // 接着跑下一段」那种静默错值。continue 合法，目标是元素步进那一支。
         self.loops
             .push((None, Some(elems_next.clone())));
-        self.emit_block(body)?;
+        self.emit_block(body, false)?;
         self.loops.pop();
         self.line(format!("br label %{elems_next}"));
 
@@ -8518,7 +8539,7 @@ impl<'a> Generator<'a> {
         end: &str,
     ) -> Result<(), String> {
         match &arm.body {
-            crate::ir::MatchBody::Block(block) => self.emit_block(block)?,
+            crate::ir::MatchBody::Block(block) => self.emit_block(block, false)?,
             crate::ir::MatchBody::Value(value) => {
                 let (body_code, body_ty) = self.emit_value(value)?;
                 if let Some(target) = self.current_return.clone() {
