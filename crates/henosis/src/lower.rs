@@ -3979,11 +3979,11 @@ impl<'a> Lowerer<'a> {
         // 闭包体同样会发射成独立函数（C 的一个函数、LLVM 的一个 define），
         // 与函数体 / 方法体是同一类「体」：里面读到的全局槽也要提升。
         self.in_function += 1;
-        let body = match node
-            .children
-            .iter()
-            .find(|child| !matches!(child.kind, NodeKind::Param | NodeKind::Type))
-        {
+        // 体：与函数体**同一个判据**（`eval::body_for`：最后一个既不是形参、也不是
+        // 返回类型注解的子节点）。这里原先自己写了一份「跳过 `Param | Type`」——
+        // 返回类型是 `TypeNullable` / `DecoratedType`（`-> Integer?` / `-> Text with …`）
+        // 时那份判据会把类型注解当成函数体。
+        let body = match crate::eval::body_for(node) {
             Some(block) if block.kind == NodeKind::Block => self.lower_block(block)?,
             Some(expr) => Block {
                 stmts: Vec::new(),
@@ -4001,14 +4001,10 @@ impl<'a> Lowerer<'a> {
         let captured = self.captures.pop().unwrap_or_default();
         self.capture_depths.pop();
         self.pop_scope();
-        let annotated_ret = node
-            .children
-            .iter()
-            .take_while(|child| !matches!(child.kind, NodeKind::Block))
-            .filter(|child| matches!(child.kind, NodeKind::Type | NodeKind::TypeNullable))
-            .last()
-            .map(Self::ty_of_annotation)
-            .unwrap_or(Ty::Unknown);
+        // 返回类型：**复用函数那一份**（`return_type_of` 就是 `fn f(...) -> T`
+        // 用的同一个）。`b8e8a7e` 修形参时用同一条思路，这里补上返回类型这一半：
+        // parser 现在会为 `-> T` 建 `Type` 子节点，这条路径才第一次真正有东西可读。
+        let annotated_ret = self.return_type_of(node);
         // 没写返回标注、而体是**表达式 if / switch 且有一支是 `null`** 时，
         // 返回类型就是那个标量的可空形态。
         //
@@ -6201,6 +6197,32 @@ mod tests {
         // params 现在带槽 id：名字在第二个位置。
         assert_eq!(closure.params[0].1, "x");
         assert!(closure.captured.is_empty(), "没有引用外层变量时不该有捕获");
+    }
+
+    /// `-> T` 要进 `Closure.ret`：有标注就用标注，不是「按体尾推」。
+    ///
+    /// 这条在 parser 丢掉返回类型注解时永远不可能成立（`ret` 恒为 `Unknown`）。
+    /// 它同时是后端 `closure_declared_rets`（「有标注以标注为准」）的上游事实：
+    /// `5882701` 的 U 推断本来就是「有标注走标注、没标注推尾值」，缺的只是这个字段。
+    #[test]
+    fn lambda_return_annotation_fills_closure_ret() {
+        let mir = lower("fn f() { let g = (x: Integer) -> Text { \"n\" } }");
+        assert_eq!(mir.closures[0].ret, Ty::Text, "返回类型取自 `-> Text` 注解");
+        assert_eq!(mir.closures[0].params[0].2, Ty::Int, "形参类型仍取自形参注解");
+        // 可空返回类型也要原样落进 `ret`，且**不能**被当成函数体（`body_for` 的判据）。
+        let mir = lower("fn f() { let g = (x: Integer) -> Integer? { x } }");
+        assert_eq!(
+            mir.closures[0].ret,
+            Ty::Nullable(Box::new(Ty::Int)),
+            "`-> Integer?` 应当落成可空整数"
+        );
+        assert!(
+            !mir.closures[0].body.stmts.is_empty() || mir.closures[0].body.tail.is_some(),
+            "`TypeNullable` 不能被当成函数体"
+        );
+        // 无标注时保持既有行为：`ret` 仍是 `Unknown`，不替它猜。
+        let mir = lower("fn f() { let g = (x: Integer) => x * 2 }");
+        assert_eq!(mir.closures[0].ret, Ty::Unknown);
     }
 
     #[test]

@@ -4324,8 +4324,12 @@ fn walk_typing_at(
 ) {
     // 函数体用「本函数的形参」覆盖全局近似：重载里不同声明可以用同名形参
     // （value: Integer / value: Text），不能用最后一条声明的注解去检查前一条的函数体。
+    // lambda 与函数同一条：形参注解只属于自己那个体（`(x: Integer) => …` 里的 `x`
+    // 不能拿到文件级的同名绑定）。返回类型检查要把体尾值的类型推出来，就得先有
+    // 形参类型——否则形参在环境里是 `Unknown`，`-> Text { x * 2 }` 这类错配永远是
+    // 「推不出来」而不是「推出来不符」。
     let mut scoped;
-    let env = if node.kind == NodeKind::Fn {
+    let env = if matches!(node.kind, NodeKind::Fn | NodeKind::Lambda) {
         scoped = env.clone();
         for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
             if let (Some(name), Some(ty)) = (&param.text, vty_of_annotation(param)) {
@@ -4366,7 +4370,12 @@ fn walk_typing_at(
             }
         }
         // 返回标注 vs 返回表达式
-        NodeKind::Fn => {
+        //
+        // lambda 与函数是**同一条规则**：`(x: Integer) -> Text { x * 2 }` 与
+        // `fn f(x: Integer) -> Text { x * 2 }` 的错配性质完全相同。`-> T` 现在会落
+        // 成 `Lambda` 的 `Type` 子节点（parser 复用 `parse_type`），`vty_of_annotation`
+        // 与 `body_for` 都直接可用——不另写一套 lambda 专用判据。
+        NodeKind::Fn | NodeKind::Lambda => {
             if let Some(expected) = vty_of_annotation(node) {
                 if let Some(body) = crate::eval::body_for(node) {
                     if let Some(tail) = tail_expression(body) {
@@ -4378,7 +4387,8 @@ fn walk_typing_at(
                                 code: CheckCode::ReturnMismatch,
                                 message: format!(
                                     "{} 声明的返回类型是 {}，函数体给出的是 {}",
-                                    node.text.clone().unwrap_or_default(),
+                                    // lambda 没有名字：用 `lambda` 当主语（与函数名同一屏）。
+                                    node.text.clone().unwrap_or_else(|| "lambda".to_string()),
                                     expected.describe(),
                                     actual.describe()
                                 ),
@@ -5450,6 +5460,24 @@ mod typing_tests {
     fn return_annotation_must_match() {
         let found = messages("fn f(a: Integer) -> Text { a }\n");
         assert!(found.iter().any(|m| m.contains("声明的返回类型是 Text")), "{found:?}");
+    }
+
+    /// lambda 的 `-> T` 与函数返回标注走**同一条**判据：体尾值必须是它的子类型。
+    ///
+    /// 此前 `-> T` 被 parser 跳过，这条检查对 lambda 根本无从触发。
+    #[test]
+    fn lambda_return_annotation_must_match() {
+        let found = messages("let g = (x: Integer) -> Text { x * 2 }\n");
+        assert!(
+            found.iter().any(|m| m.contains("lambda 声明的返回类型是 Text")),
+            "lambda 的返回标注不符必须报错：{found:?}"
+        );
+        // 相符时不报（含形参类型参与推导：`x * 2` 是 Integer）。
+        let found = messages("let g = (x: Integer) -> Integer { x * 2 }\n");
+        assert!(found.is_empty(), "相符的 lambda 不该报错：{found:?}");
+        // 可空返回标注：`null` 字面量可以给可空类型。
+        let found = messages("let g = (x: Integer) -> Text? { null }\n");
+        assert!(found.is_empty(), "`null` 给可空返回类型不该报错：{found:?}");
     }
 
     #[test]
