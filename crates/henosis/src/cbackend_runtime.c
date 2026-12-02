@@ -2224,6 +2224,15 @@ void hi_print_opt_val(hi_opt_val option) {
     }
 }
 
+/* 拆字段版：LLVM 后端不能按值传 24 字节聚合（0019），所以传指针。 */
+void hi_print_opt_val_ptr(int has, const hi_val *value) {
+    if (has && value != NULL) {
+        hi_print_val_display(value);
+    } else {
+        hi_print_str("null");
+    }
+}
+
 void hi_fmt_opt_val(char *slot, int has, const hi_val *value) {
     if (has && value != NULL) {
         hi_fmt_val_display(slot, value);
@@ -2584,6 +2593,27 @@ hi_val hi_val_mod_slots(const hi_val *a, const hi_val *b, hi_int line) {
     }
     hi_runtime_error(line, "取模需要整数");
     return (hi_val){ HI_VAL_NONE, 0, 0.0, 0 };
+}
+
+/* LLVM 后端用的出参版本：聚合按值跨运行时边界不可靠（0019）。 */
+void hi_val_add_ptr(const hi_val *a, const hi_val *b, hi_val *out) {
+    *out = hi_val_add_slots(a, b);
+}
+
+void hi_val_sub_ptr(const hi_val *a, const hi_val *b, hi_val *out) {
+    *out = hi_val_sub_slots(a, b);
+}
+
+void hi_val_mul_ptr(const hi_val *a, const hi_val *b, hi_val *out) {
+    *out = hi_val_mul_slots(a, b);
+}
+
+void hi_val_div_ptr(const hi_val *a, const hi_val *b, hi_int line, hi_val *out) {
+    *out = hi_val_div_slots(a, b, line);
+}
+
+void hi_val_mod_ptr(const hi_val *a, const hi_val *b, hi_int line, hi_val *out) {
+    *out = hi_val_mod_slots(a, b, line);
 }
 
 typedef struct {
