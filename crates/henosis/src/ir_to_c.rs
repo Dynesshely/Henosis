@@ -731,6 +731,25 @@ struct Generator {
     /// （值就是函数名 `hi_lam_N`），`let g = f` 会读到一个不存在的名字。
     /// 所以只要出现别名，整个模块就按捕获形态处理（闭包值升级成 `hi_closure`）。
     closure_alias: bool,
+    /// **闭包槽 → 闭包 id**：`let f = (x) => x * 2` 的槽 → 那个 lambda 的定义。
+    ///
+    /// 这张表是 `closure_value_slots` 的「补完」：那个集合只记「哪些槽存过闭包值」，
+    /// 不记**是哪一个** lambda。于是 `[1, 2].map(f)` 里的实参只是
+    /// `Load(Slot(f))`，回调位置无法还原成具体的 lambda 定义 ——
+    /// 5882701 收紧 `map` / `fold` 的 U 判据以后，这一路就落进
+    /// 「实参不是 lambda 字面量 → U 推不出来」的拒绝分支（那是能力丢失，不是修复）。
+    ///
+    /// 建表与 `closure_value_slots` **同一遍**（`scan_block_for_closures`）：
+    /// 两处口径必须一致，否则「算闭包槽但查不到 id」会让槽类型与回调符号分叉。
+    /// 别名（`let g = f`）跟着源槽的 id 走；同一槽先后装两个 lambda 时保留**先登记**
+    /// 的那一个（静态快照，与 `closure_value_slots` 一样不追动态重绑定）。
+    closure_slot_ids: HashMap<u32, u32>,
+    /// 闭包 id → 它按值捕获的槽（`Closure.captured` 的快照）。
+    ///
+    /// 回调位置要判「这个闭包能不能当无环境回调」（`callback_symbol` 的判据），
+    /// 而 `emit_value` 那条路拿不到 `&Mir`。经闭包槽解析出来时只剩一个 id，
+    /// 捕获列表只能从这张快照取 —— 少了它，闭包槽的回调会静默按「无捕获」处理。
+    closure_captured: HashMap<u32, Vec<crate::ir::SymbolId>>,
     /// 闭包 id → (返回 C 类型, 各形参的 C 类型)。
     ///
     /// `emit_value` 拿不到 `Mir`，而间接调用要拼函数指针类型。形状在 `emit_module`
@@ -808,20 +827,30 @@ impl Generator {
         // lambda 字面量的槽，外加「读闭包槽」的别名）。
         {
             let mut value_slots: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            // 与 `value_slots` 同一遍、同一份判据：槽 → 具体是哪个 lambda。
+            let mut slot_ids: HashMap<u32, u32> = HashMap::new();
             let mut alias = false;
             for function in &mir.functions {
-                scan_block_for_closures(&function.body, &mut value_slots, &mut alias);
+                scan_block_for_closures(&function.body, &mut value_slots, &mut slot_ids, &mut alias);
             }
             for method in &mir.types {
                 for defined in &method.methods {
-                    scan_block_for_closures(&defined.body, &mut value_slots, &mut alias);
+                    scan_block_for_closures(&defined.body, &mut value_slots, &mut slot_ids, &mut alias);
                 }
             }
             for closure in &mir.closures {
-                scan_block_for_closures(&closure.body, &mut value_slots, &mut alias);
+                scan_block_for_closures(&closure.body, &mut value_slots, &mut slot_ids, &mut alias);
             }
             self.closure_value_slots = value_slots;
+            self.closure_slot_ids = slot_ids;
             self.closure_alias = alias;
+        }
+
+        // 回调位置要判「这个闭包能不能当无环境回调」，判据是 `Closure.captured`，
+        // 而 `emit_value` 那条路拿不到 `&Mir`——在这里一次性搬成快照。
+        for (index, closure) in mir.closures.iter().enumerate() {
+            self.closure_captured
+                .insert(index as u32, closure.captured.clone());
         }
         self.capturing_closures = self.closure_alias
             || mir
@@ -1687,6 +1716,45 @@ impl Generator {
             params.join(", ")
         ));
         Ok(format!("hi_lamw_{rank}"))
+    }
+
+    /// 回调位置的实参：lambda 字面量 **或指向闭包槽的读** → 运行时认的函数指针。
+    ///
+    /// 为什么需要它：`map(f)` / `filter(g)` / `fold(0, h)` 里的实参在 MIR 里只是
+    /// `Load(Slot)`。无捕获模块里闭包槽**没有 C 变量**（闭包值就是函数名
+    /// `hi_lam_N`），直接 `emit_value` 会拼出一个不存在的标识符 ——
+    /// `let g = (x) => x > 1` 之后的 `[1, 2].filter(g)` 曾生成
+    /// `hi_list_filter_fields(…, g)`，clang 报 use of undeclared identifier。
+    ///
+    /// 所以这里先按 `closure_slot_ids` 把槽还原成闭包 id，再走与 lambda 字面量
+    /// **完全同一条**符号生成（`hi_lam_N` / 捕获模块的 `hi_lamw_N`）。
+    ///
+    /// `None` 表示「不是闭包」（具名函数做实参、普通值），调用方照旧 `emit_value`。
+    fn closure_callback_code(&mut self, value: &Value) -> Result<Option<String>, String> {
+        let (id, captured) = match value {
+            Value::Closure { id, captured, .. } => (id.0, captured.clone()),
+            Value::Load(Place::Slot(slot)) => {
+                let Some(id) = self.closure_slot_ids.get(&slot.0).copied() else {
+                    return Ok(None);
+                };
+                // 捕获列表只在 `closure_captured` 快照里（见字段说明）。查不到就报错，
+                // 不按「无捕获」静默处理——那会把带环境的闭包当成裸函数调用。
+                let Some(captured) = self.closure_captured.get(&id).cloned() else {
+                    return Err(format!(
+                        "ir_to_c 找不到闭包 {id} 的捕获列表（它由槽 {} 的闭包值带出）",
+                        slot.0
+                    ));
+                };
+                (id, captured)
+            }
+            _ => return Ok(None),
+        };
+        // 无捕获模块：闭包值就是函数名，不落包装（产物与旧直译同形）。
+        if !self.capturing_closures {
+            let rank = self.closure_rank(id)?;
+            return Ok(Some(format!("hi_lam_{rank}")));
+        }
+        Ok(Some(self.callback_symbol(id, &captured)?))
     }
 
     /// 形参列表：先只支持按值传递（by ref 留到下一刀）。
@@ -3343,12 +3411,13 @@ impl Generator {
             let mut rendered = Vec::new();
             for arg in args {
                 // 高阶方法的 lambda 实参**不能**传闭包值本身：运行时的回调类型
-                // （`hi_int (*)(hi_int)`）没有环境形参。捕获模块里要换成转发包装。
-                if self.capturing_closures {
-                    if let Value::Closure { id, captured, .. } = &arg.value {
-                        rendered.push(self.callback_symbol(id.0, captured)?);
-                        continue;
-                    }
+                // （`hi_int (*)(hi_int)`）没有环境形参，捕获模块里要换成转发包装。
+                // 实参既可能是 lambda 字面量，也可能是**读一个闭包槽**
+                // （`let f = (x) => …` 之后 `map(f)`）——两者走同一条解析，
+                // 否则前一种能过、后一种会拼出不存在的 C 名字。
+                if let Some(code) = self.closure_callback_code(&arg.value)? {
+                    rendered.push(code);
+                    continue;
                 }
                 rendered.push(self.emit_value(&arg.value)?);
             }
@@ -6924,11 +6993,24 @@ impl Generator {
                 ));
             }
         }
-        let u = match lambda {
-            Some(Value::Closure { id, .. }) => {
+        // 实参可能是 lambda 字面量，也可能是**读一个闭包槽**
+        // （`let f = (x) => …` 之后 `map(f)`）。后者在 MIR 里只是 `Load(Slot)`，
+        // 具体是哪个 lambda 由 `closure_slot_ids` 还原 —— 不还原就只能报
+        // 「U 推不出来」（那正是本任务要修掉的退化）。
+        // 还原**只解决「推得出」**：U 的判据照旧在下面逐条生效，
+        // `let f = (x) => x * 1.5` 仍然因为 U = Number 被拒。
+        let closure_id = match lambda {
+            Some(Value::Closure { id, .. }) => Some(id.0),
+            Some(Value::Load(Place::Slot(slot))) => {
+                self.closure_slot_ids.get(&slot.0).copied()
+            }
+            _ => None,
+        };
+        let u = match (closure_id, lambda) {
+            (Some(id), _) => {
                 // 推断前先把形参槽登记进 `slot_types`（`fold` 的累加器是 U、
                 // 元素是接收者的元素类型），否则「体就是读形参」的 lambda 只能推成空。
-                if let Some(params) = self.closure_param_slots.get(&id.0).cloned() {
+                if let Some(params) = self.closure_param_slots.get(&id).cloned() {
                     for (index, (slot, _)) in params.iter().enumerate() {
                         let ty = match (method, index) {
                             ("fold", 0) => seed_ctype.clone(),
@@ -6941,17 +7023,17 @@ impl Generator {
                     }
                 }
                 // 有标注时以标注为准（块体没有尾值，只按尾值推会误报）。
-                match self.closure_declared_rets.get(&id.0) {
+                match self.closure_declared_rets.get(&id) {
                     Some(declared) => Some(declared.clone()),
-                    None => match self.closure_tails.get(&id.0) {
+                    None => match self.closure_tails.get(&id) {
                         Some(Some(tail)) => self.value_ctype_opt(tail),
                         _ => None,
                     },
                 }
             }
             // 具名函数做实参（`.map(todoFrom)`）：U 就是它的返回类型。
-            Some(other) => self.callable_return_ctype(other),
-            None => None,
+            (None, Some(other)) => self.callable_return_ctype(other),
+            (None, None) => None,
         };
         match u {
             Some(ty) if ty == "hi_int" => Ok(()),
@@ -9635,8 +9717,8 @@ impl Generator {
 ///
 /// | 形态 | 含义 |
 /// |---|---|
-/// | 初值 / 赋值右值直接是 lambda 字面量 | 这个槽存着闭包值 |
-/// | 初值 / 赋值右值是**读另一个闭包槽** | 别名（`let g = f`）：目标槽也是闭包槽 |
+/// | 初值 / 赋值右值直接是 lambda 字面量 | 这个槽存着闭包值，且是**哪一个** lambda |
+/// | 初值 / 赋值右值是**读另一个闭包槽** | 别名（`let g = f`）：目标槽也是闭包槽，id 跟着源槽 |
 ///
 /// 别名必须登记：否则 `g` 的槽会被当成 `hi_int`，而它实际装的是 16 字节的
 /// `hi_closure`——产物仍然合法，运行起来读到的是垃圾（与 0035 里那条
@@ -9651,21 +9733,25 @@ impl Generator {
 fn scan_block_for_closures(
     block: &Block,
     value_slots: &mut std::collections::HashSet<u32>,
+    closure_ids: &mut std::collections::HashMap<u32, u32>,
     alias: &mut bool,
 ) {
     for statement in &block.stmts {
         match statement {
             Stmt::Decl {
                 slot,
-                init: Some(Value::Closure { .. }),
+                init: Some(Value::Closure { id, .. }),
                 ..
             }
             | Stmt::Assign {
                 target: Place::Slot(slot),
-                value: Value::Closure { .. },
+                value: Value::Closure { id, .. },
                 ..
             } => {
                 value_slots.insert(slot.0);
+                // 先登记的为准：同一个槽先后装两个 lambda 时保留第一个，
+                // 与 `value_slots` 的「静态快照」口径一致（不追动态重绑定）。
+                closure_ids.entry(slot.0).or_insert(id.0);
             }
             // 别名：右值只是读一个**已经装着闭包值**的槽。
             Stmt::Decl {
@@ -9680,6 +9766,13 @@ fn scan_block_for_closures(
                 ..
             } if value_slots.contains(&source.0) => {
                 value_slots.insert(slot.0);
+                // 别名跟着**源槽**的 id 走：`map(g)` 要能顺着 `let g = f`
+                // 解析回 `f` 那个 lambda。源槽的 id 一定已在表里（上面那条
+                // 守卫 `value_slots.contains(&source.0)` 与它同一份扫描顺序），
+                // 取不到就只是不登记，不会登记一个错的 id。
+                if let Some(id) = closure_ids.get(&source.0).copied() {
+                    closure_ids.entry(slot.0).or_insert(id);
+                }
                 *alias = true;
             }
             Stmt::If {
@@ -9687,21 +9780,21 @@ fn scan_block_for_closures(
                 else_block,
                 ..
             } => {
-                scan_block_for_closures(then_block, value_slots, alias);
+                scan_block_for_closures(then_block, value_slots, closure_ids, alias);
                 if let Some(else_block) = else_block {
-                    scan_block_for_closures(else_block, value_slots, alias);
+                    scan_block_for_closures(else_block, value_slots, closure_ids, alias);
                 }
             }
             Stmt::While { body, .. } | Stmt::Block(body) => {
-                scan_block_for_closures(body, value_slots, alias);
+                scan_block_for_closures(body, value_slots, closure_ids, alias);
             }
             Stmt::For { body, .. } | Stmt::Partition { body, .. } => {
-                scan_block_for_closures(body, value_slots, alias);
+                scan_block_for_closures(body, value_slots, closure_ids, alias);
             }
             Stmt::Switch { arms, .. } => {
                 for arm in arms {
                     if let crate::ir::MatchBody::Block(body) = &arm.body {
-                        scan_block_for_closures(body, value_slots, alias);
+                        scan_block_for_closures(body, value_slots, closure_ids, alias);
                     }
                 }
             }
