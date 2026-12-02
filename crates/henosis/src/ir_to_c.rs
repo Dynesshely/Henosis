@@ -6718,14 +6718,16 @@ impl Generator {
     /// 与 `?` 抛出来的 `hi_dt_result` 对不上，生成期就撞「类型不一致」；
     /// 而 `switch` 的 `Ok(t)` 载荷也会按 `hi_result` 的 `value` 字段读成 `hi_int`。
     fn result_ctype_of(ok: &crate::ir::Ty, err: &crate::ir::Ty) -> &'static str {
-        if let crate::ir::Ty::Named(name) = err {
-            match name.as_str() {
-                "JsonError" => return "hi_json_result",
-                "TimeError" => return "hi_dt_result",
-                "RegexError" => return "hi_regex_result",
-                _ => {}
-            }
-        }
+        // **聚合由 Ok 载荷决定，不由错误类型决定。**
+        //
+        // 错误类型只说明「失败时带什么」，而 C 聚合的第 1 个字段装的是**成功**
+        // 时的载荷：`hi_dt_result` 的该字段是 `hi_datetime`，`hi_result` 的是 `hi_int`。
+        // 按错误类型先判会得到荒谬的结果：`Result<Integer, TimeError>` 会落成
+        // `hi_dt_result`（因为它带 TimeError），于是 `Ok(2026)` 这个整数被塞进
+        // `hi_datetime` 字段——能编过但语义错，或者编不过。
+        //
+        // `JsonError` 是唯一的例外方向：它**区分**文本载荷的两种聚合
+        // （`hi_json_str_result` 与 `hi_str_result`），所以要在文本里用它再分一层。
         // `Result<String, JsonError>`（`Json.serialize`）装的是文本，聚合名与
         // `hi_json_result` 不同——**必须先按 Ok 判**，否则会选成「Json 树聚合」。
         if matches!(ok, crate::ir::Ty::Text) && matches!(err, crate::ir::Ty::Named(n) if n == "JsonError") {
