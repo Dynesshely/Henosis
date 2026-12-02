@@ -8853,6 +8853,10 @@ impl<'a> Generator<'a> {
                 if name == "length" && base_ty == "i8*" {
                     return Err(crate::check::TEXT_LENGTH_MESSAGE.to_string());
                 }
+                // `Text.isEmpty` 同理：语言没定义（`text.md` 没有登记 isEmpty）。
+                if name == "isEmpty" && base_ty == "i8*" {
+                    return Err(crate::check::TEXT_ISEMPTY_MESSAGE.to_string());
+                }
                 // 容器的 .length：列表与映射的布局都是 `{ i64 长度, ... }`，
                 // 长度恒在第 0 槽。
                 if name == "length"
@@ -9260,6 +9264,18 @@ impl<'a> Generator<'a> {
                     "{out} = call i64 @hi_list_sum(i64 {len}, i64* {items})"
                 ));
                 Ok((out, "i64".to_string()))
+            }
+            // `Countable`（`list.md:17`）：两种列表的布局都是 `{ i64 长度, 元素指针 }`，
+            // 判空只看第 0 槽，与元素类型无关。返回语言层 Boolean（i32），
+            // 与 Map 那条 `isEmpty` 逐字同形。
+            ("%hi_ilist" | "%hi_slist", "isEmpty") => {
+                let container = receiver_ty.clone();
+                let (len, _items, _) = self.list_parts(&container, &receiver_code)?;
+                let empty = self.temp();
+                self.line(format!("{empty} = icmp eq i64 {len}, 0"));
+                let out = self.temp();
+                self.line(format!("{out} = zext i1 {empty} to i32"));
+                Ok((out, "i32".to_string()))
             }
             ("%hi_ilist", "join") => {
                 let separator = match args.first() {
@@ -9759,6 +9775,9 @@ impl<'a> Generator<'a> {
                     "%hi_fresult".to_string(),
                 ))
             }
+            // 文本**没有** `.isEmpty`：`text.md` 没有登记（`isEmpty` 只在 List / Map 的
+            // `Countable` 契约上，见 `TEXT_ISEMPTY_MESSAGE`）。放在用户方法兜底之前。
+            ("i8*", "isEmpty") => Err(crate::check::TEXT_ISEMPTY_MESSAGE.to_string()),
             // 用户类型上的方法：类方法 / 记录 extend / 接口默认方法。
             //
             // 分派键是 (self 的 LLVM 类型, 方法名)——与 plan_methods 算出的表

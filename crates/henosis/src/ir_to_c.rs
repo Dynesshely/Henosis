@@ -3230,6 +3230,12 @@ impl Generator {
                 }
                 // `hi_ilist` 的 `.to(.list)`：迭代管道的结果本来就是列表，恒等。
                 ("hi_ilist", "to") => value.clone(),
+                // 文本**没有** `.isEmpty`：`text.md` 没有登记（`isEmpty` 只挂在
+                // List / Map 的 `Countable` 契约上）。这句要在「尚未支持该方法」的
+                // 泛化报错之前说清楚：「语言没定义」与「后端没做」不是一回事。
+                ("const char*", "isEmpty") => {
+                    return Err(crate::check::TEXT_ISEMPTY_MESSAGE.to_string())
+                }
                 // 错误载荷取值：`Err(e)` 绑定的 `e` 在 C 里就是 `const char*`，
                 // `e.message()` 是**恒等取值**（旧路径与 LLVM 侧同一条语义）。
                 ("const char*", "message") => value.clone(),
@@ -3436,6 +3442,14 @@ impl Generator {
                 }
                 ("hi_ilist", "sum") => {
                     format!("hi_list_sum_fields({value}.len, {value}.items)")
+                }
+                // `Countable`：`list.md:17` 登记 `xs.isEmpty() -> Boolean`（带括号）。
+                // 两种列表的布局都是 `{ len, items }`，判空只看 `len`——元素类型无关。
+                // 返回类型不用在这里记：判型走 `method_return` → `shared_method_c_type`
+                // （`docs/stdlib` 的签名，`List.isEmpty -> Boolean` → `int`），
+                // 所以这里只补发码，不另立一张表。
+                ("hi_ilist", "isEmpty") | ("hi_slist", "isEmpty") => {
+                    format!("({value}.len == 0)")
                 }
                 ("hi_ilist", "join") => {
                     format!("hi_list_join_fields({value}.len, {value}.items, {arg0})")
@@ -5751,8 +5765,13 @@ impl Generator {
             // 必须在泛化的「无法判断 C 类型」**之前**说清楚，与 check / eval /
             // ir_to_llvm 报同一句话（TEXT_LENGTH_MESSAGE）。
             if let Value::Field(Place::Field(base, name)) = value {
-                if name == "length" && self.place_ctype(base).as_deref() == Some("const char*") {
+                let base_ty = self.place_ctype(base);
+                if name == "length" && base_ty.as_deref() == Some("const char*") {
                     return crate::check::TEXT_LENGTH_MESSAGE.to_string();
+                }
+                // 同一条口径：文本没有 `.isEmpty`（`text.md` 没有登记）。
+                if name == "isEmpty" && base_ty.as_deref() == Some("const char*") {
+                    return crate::check::TEXT_ISEMPTY_MESSAGE.to_string();
                 }
             }
             format!("ir_to_c 无法判断该值的 C 类型（生成侧需要它来选类型 / 打印器）：{value:?}")
@@ -8293,6 +8312,11 @@ impl Generator {
                 if name == "length" && base_ty.as_deref() == Some("const char*") {
                     return Err(crate::check::TEXT_LENGTH_MESSAGE.to_string());
                 }
+                // `Text.isEmpty` 同理：语言没定义（见 `TEXT_ISEMPTY_MESSAGE`）。
+                // 必须在「指针基座先解引用」之前拒绝，否则生成 `(*s).isEmpty`。
+                if name == "isEmpty" && base_ty.as_deref() == Some("const char*") {
+                    return Err(crate::check::TEXT_ISEMPTY_MESSAGE.to_string());
+                }
                 // 指针类型的基座要先解引用：`i.value` → `(*i).value`（旧路径同形）。
                 let base = self.emit_place(base)?;
                 let base = if base_ty
@@ -9156,6 +9180,11 @@ mod shared_method_tests {
             ("hi_datetime", "format", "const char*"),
             ("hi_datetime", "unixMillis", "hi_int"),
             ("hi_datetime", "inZone", "hi_datetime"),
+            // `Countable.isEmpty`（`list.md:17` / `map.md:22`）：返回 Boolean → C 的 int。
+            // 两种列表与映射同一条；判型与发码都不必各自再认一遍返回类型。
+            ("hi_ilist", "isEmpty", "int"),
+            ("hi_slist", "isEmpty", "int"),
+            ("hi_map", "isEmpty", "int"),
         ];
         for (receiver, method, expected) in cases {
             assert_eq!(
