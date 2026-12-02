@@ -4635,6 +4635,14 @@ impl Generator {
                     "hi_result" => "hi_print_result",
                     "hi_ilist" => "hi_print_ilist",
                     "hi_slist" => "hi_print_slist",
+                    "hi_str_result" => "hi_print_str_result",
+                    // `-> Result<Text, JsonError>` 的 Ok 字段叫 `text`（不是 `value`），
+                    // 且 Err 侧带 path / position——与 `hi_str_result` 是两种聚合。
+                    "hi_json_str_result" => {
+                        return Ok(format!(
+                            "hi_print_json_str_result_fields({arg_code}.is_err, {arg_code}.text, {arg_code}.error); hi_nl();"
+                        ))
+                    }
                     // `-> Result<DateTime, TimeError>` 的返回值：两个载荷字段要拆开传
                     // （与读槽分支同一入口、同一理由）。
                     "hi_dt_result" => {
@@ -4681,6 +4689,11 @@ impl Generator {
                     "hi_str_result" => "hi_print_str_result",
                     "hi_json_result" => "hi_print_json_result",
                     "hi_slist_result" => "hi_print_slist_result",
+                    "hi_json_str_result" => {
+                        return Ok(format!(
+                            "hi_print_json_str_result_fields({arg_code}.is_err, {arg_code}.text, {arg_code}.error); hi_nl();"
+                        ))
+                    }
                     "hi_dt_result" => {
                         return Ok(format!(
                             "hi_print_dt_result_fields({arg_code}.is_err, {arg_code}.value.unix_millis, {arg_code}.value.offset_minutes, {arg_code}.error); hi_nl();"
@@ -9972,7 +9985,71 @@ impl Generator {
         self.lines.push(format!("{pad}{text}"));
     }
 
-    fn finish(self) -> Result<String, String> {
+    /// 按**已经发射出来的文本**补齐运行时内嵌。
+    ///
+    /// `used_native` / `used_time` 是「生成过程中顺手置位」的机制——那是 15+ 处手工
+    /// 置位点，漏一处就产出无法编译的 C。这个函数不取代那些置位点（它们仍然保证
+    /// 运行时函数被带进来），而是补上**类型**这一维：只要产物里出现了某个只由
+    /// 某份运行时定义的类型名，那份运行时就必须在。
+    ///
+    /// 判据是「这个名字**只**由谁定义」，不是「谁也能定义」：
+    /// `hi_str_result` 两份运行时都有（`native.c` 里在 `#ifndef HI_RUNTIME_TYPES`
+    /// 之内，C 后端走 `runtime.c` 那份），所以它不在这里。
+    fn ensure_runtime_for_emitted_types(&mut self) {
+        // 只由 `cbackend_native.c` 定义的类型。
+        //
+        // `hi_regex` / `hi_json` 是不透明结构体（只有前置声明），
+        // `hi_json_error` / `hi_regex_result` / `hi_json_result` /
+        // `hi_json_str_result` 是它的四个聚合。
+        const NATIVE_ONLY_TYPES: [&str; 6] = [
+            "hi_json_error",
+            "hi_regex_result",
+            "hi_json_result",
+            "hi_json_str_result",
+            "hi_regex",
+            "hi_json",
+        ];
+        if self.used_native {
+            return;
+        }
+        // 已发射的文本：函数体 / 原型 / 记录布局 / 打印器全在里面。
+        let emitted = self.lines.join("\n");
+        let layout_text = self
+            .record_layouts
+            .iter()
+            .flat_map(|(_, fields)| fields.iter().map(|(_, ctype)| ctype.as_str()))
+            .chain(
+                self.class_layouts
+                    .iter()
+                    .flat_map(|(_, fields)| fields.iter().map(|(_, ctype)| ctype.as_str())),
+            )
+            .collect::<Vec<_>>()
+            .join("\n");
+        let haystack = format!("{emitted}\n{layout_text}");
+        // 按「词边界」判，避免 `hi_json` 命中 `hi_json_error` 之外的偶然子串。
+        // 这里刻意用朴素子串：类型名都以 `hi_` 开头且不以标识符字符续接，
+        // 误判的方向只会是「多带一份运行时」（安全），不会是「少带」（编译失败）。
+        if NATIVE_ONLY_TYPES.iter().any(|name| haystack.contains(name)) {
+            self.used_native = true;
+        }
+    }
+
+    fn finish(mut self) -> Result<String, String> {
+        // **不变式：产物里出现的每个 C 类型都必须有定义。**
+        //
+        // `run` / `native` 两份运行时各自定义一批聚合类型，而它们都是**按需内嵌**的。
+        // 以前这件事靠 15+ 处 `self.used_native = true` 手工置位——漏一处就是
+        // 「类型指对了、但那个文件没被带进来」，clang 报 `unknown type name`：
+        //
+        //   error: unknown type name 'hi_json_str_result'
+        //
+        // 实测触发：`fn s() -> Result<Text, JsonError> => Ok("hi")` 落成
+        // `hi_json_str_result`（正确），但这条路上没有任何一处置位 `used_native`。
+        //
+        // 与其在「决定聚合类型」的每个调用方补一次（那正是会漏的形状），
+        // 不如在**收尾时按实际发射的文本判一次**：文本是产物本身，它说什么就是什么。
+        // 判据是「这个类型名只由谁定义」，见 `NATIVE_ONLY_TYPES`。
+        self.ensure_runtime_for_emitted_types();
         let mut out = String::new();
         out.push_str(crate::runtime::runtime_prelude());
         out.push('\n');

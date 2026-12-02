@@ -4923,10 +4923,32 @@ impl<'a> Generator<'a> {
                         return Ok((value, "%hi_result".to_string()));
                     }
                 }
+                // **聚合由当前函数的返回类型定，载荷类型只是兜底。**
+                //
+                // 只看载荷会漏掉「同一个载荷、两种聚合」的情形：
+                // `Ok("hi")` 在 `Result<Text, JsonError>` 里要落 `%hi_json_str_result`
+                // （Err 侧带 path / position），而 `ok_result_aggregate("i8*")`
+                // 一律给 `%hi_str_result` —— 于是 `ret %hi_json_str_result` 收到
+                // 一个 `%hi_str_result`，报「不支持的类型转换」。
+                //
+                // 函数返回类型是**落位点**，它说了算；与 C 侧 `Ok(v)` 按
+                // `current_return` 选聚合是同一个判据。
+                let declared = self
+                    .current_return
+                    .as_deref()
+                    .filter(|ty| is_result_aggregate(ty))
+                    .map(|ty| ty.to_string());
                 let aggregate = if name == "Err" {
-                    self.err_result_aggregate()
+                    // `Err(e)` 的载荷恒为文本，只能看返回类型；返回类型也不是结果聚合时
+                    // 由 `err_result_aggregate` 按上下文兜底。
+                    declared.unwrap_or_else(|| self.err_result_aggregate())
                 } else {
-                    ok_result_aggregate(&payload_ty).to_string()
+                    match declared {
+                        // 返回类型是结果聚合：直接用它（落位点说了算）。
+                        Some(aggregate) => aggregate,
+                        // 值位置（没有返回类型可依）：按载荷选，与 C 侧同一口径。
+                        None => ok_result_aggregate(&payload_ty).to_string(),
+                    }
                 };
                 let target_payload = result_payload_llvm(&aggregate)
                     .ok_or_else(|| format!("`{name}` 的目标聚合 {aggregate} 不是结果聚合"))?
