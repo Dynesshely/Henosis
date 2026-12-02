@@ -4782,9 +4782,9 @@ fn try_duration_payload_runs_three_way() {
 /// 判，后端只该负责「放行之后怎么搬」。注意这跟「错误类型怎么写」无关：
 /// `Result<Integer, TimeError>` 一样是 `hi_result`，照样撞。
 ///
-/// Regex 那一支刻意写成 `if … then 1 else 0`：`Result<Boolean, _>` 的 **打印**
-/// 另有一处独立缺陷（C/LLVM 印 `Ok(1)`、解释器印 `Ok(true)`，与 `?` 无关，
-/// 见 `bool_payload_of_result_prints_as_integer`），不掺进这条用例。
+/// Regex 那一支刻意写成 `if … then 1 else 0`：这条用例只钉「跨聚合搬运」，
+/// 不掺 `Result<Boolean, _>` 的打印（那条由 `bool_payload_of_result_prints_as_boolean`
+/// 单独覆盖）。
 const TRY_CROSS_AGGREGATE_PAYLOAD: &str = r#"fn f() -> Result<Integer, Text> {
     let t = DateTime.parse("2026-11-23T01:30:05Z")?
     Ok(t.year())
@@ -4840,29 +4840,32 @@ fn try_cross_aggregate_error_carries_the_text_three_way() {
     run_three_way("try-cross-error", TRY_CROSS_AGGREGATE_ERROR);
 }
 
-/// 记录一处**与本任务无关、但会挡住「三路一致」**的既有缺陷：
-/// `Result<Boolean, E>` 的 Ok 载荷打印，C / LLVM 印 `Ok(1)`、解释器印
-/// `Ok(true)`。判据来自**声明类型**（Boolean），而结果聚合只带 `hi_int` 载荷，
-/// 打印器一律按整数走——修它要动运行时打印入口（`runtime.rs` /
-/// `cbackend_runtime.c`），不在本任务的改写范围里。
+/// `Result<Boolean, E>` 的 Ok 载荷**按布尔打印**，三路逐字节一致。
 ///
-/// 这条测试**钉住现状**，谁修好了会在这里变红，提醒把它改成三路一致。
+/// 回归背景（2026-12-03）：结果聚合的载荷字段只有 `hi_int` / `i64` 一种形状，
+/// `Boolean` 与 `Integer` 在 C / LLVM 里**同形**（`int` / `i32` 落位时拓宽成
+/// `hi_int` / `i64`），于是打印器一律按整数走——解释器印 `Ok(true)`，两个
+/// 原生后端印 `Ok(1)`。判据只能是**声明类型**（`Result<Boolean, …>`），
+/// 不需要给聚合加类型标签。
+///
+/// 覆盖三种落位形态，缺一条就会漏：
+/// 1. `print(h())` —— 直接打印用户函数返回值；
+/// 2. `let r = h(); print(r)` —— 读槽，类型来自 `slot_mir_types`；
+/// 3. `Ok(false)` —— 假值同样按布尔印（不能被 `value != 0` 的判据吞掉）。
 #[test]
-fn bool_payload_of_result_prints_as_integer() {
+fn bool_payload_of_result_prints_as_boolean() {
     const SRC: &str = r#"fn h() -> Result<Boolean, Text> {
     Ok(true)
 }
 
+fn f() -> Result<Boolean, Text> {
+    Ok(false)
+}
+
+let r = h()
 print(h())
+print(f())
+print(r)
 "#;
-    assert_eq!(
-        henosis::eval::run(SRC).expect("解释器执行失败"),
-        "Ok(true)\n"
-    );
-    let mir = henosis::lower::lower_source(SRC).expect("下降到 MIR 失败");
-    let c_source = henosis::ir_to_c::compile(&mir).expect("C 后端生成失败");
-    assert!(
-        c_source.contains("hi_print_result"),
-        "C 侧打印入口变了，这条钉住的现状要重看：\n{c_source}"
-    );
+    run_three_way("result-bool", SRC);
 }

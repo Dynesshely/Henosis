@@ -4541,6 +4541,14 @@ impl Generator {
                                 .to_string(),
                         )
                     }
+                    // `Result<Boolean, …>` 的 Ok 载荷在 C 里是 `hi_int`（Boolean 与
+                    // Integer 同形），打印语义却不同：解释器印 `Ok(true)`，而
+                    // `hi_print_result` 一律按整数印 `Ok(1)`。判据是声明类型。
+                    Some("hi_result") if self.result_payload_is_bool(&arg.value) => {
+                        return Ok(format!(
+                            "hi_print_bool_result_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
+                        ))
+                    }
                     Some("hi_result") => "hi_print_result",
                     Some("hi_str_result") => "hi_print_str_result",
                     Some("hi_slist_result") => "hi_print_slist_result",
@@ -4708,6 +4716,13 @@ impl Generator {
                     "int" => "hi_print_bool",
                     "hi_float" => "hi_print_float",
                     "const char*" => "hi_print_str",
+                    // 与读槽分支同一判据：声明类型写着 `Result<Boolean, …>` 时按
+                    // 布尔印 Ok 载荷（聚合里的载荷仍与整数同形）。
+                    "hi_result" if self.result_payload_is_bool(&arg.value) => {
+                        return Ok(format!(
+                            "hi_print_bool_result_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
+                        ))
+                    }
                     "hi_result" => "hi_print_result",
                     "hi_ilist" => "hi_print_ilist",
                     "hi_slist" => "hi_print_slist",
@@ -5706,6 +5721,19 @@ impl Generator {
             } => self.fn_ret_mir_types.get(name),
             _ => None,
         }
+    }
+
+    /// 这个值的**声明类型**是不是 `Result<Boolean, …>`。
+    ///
+    /// 判据只认声明事实（[`Self::value_mir_ty`]：槽的 MIR 类型 / 用户函数的
+    /// 返回类型），不按值形态猜。`Boolean` 的载荷在 C 里是 `hi_int`——与
+    /// `Integer` **同形**，所以「这个 Ok 该印 `true` 还是 `1`」只剩声明类型
+    /// 这一条线索（运行时聚合里没有类型标签，也不需要）。
+    fn result_payload_is_bool(&self, value: &Value) -> bool {
+        matches!(
+            self.value_mir_ty(value),
+            Some(crate::ir::Ty::Result(ok, _)) if matches!(&**ok, crate::ir::Ty::Bool)
+        )
     }
 
     /// `Ty::Named(name)` 且既不是记录 / 类、也不是标准库具名类型 → union 别名。

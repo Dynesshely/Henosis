@@ -494,6 +494,25 @@ void hi_print_result_fields(int is_err, hi_int value, const char *error) {
     hi_print_result(result);
 }
 
+/* Result<Boolean, ...> 的 Ok 载荷：语言层是 Boolean，而 hi_result.value 是
+ * hi_int ——**同一个槽、两种语义**。打印必须与 hi_print_bool 同一套文本，
+ * 否则 Ok(true) 会被 hi_print_int 印成 Ok(1)（解释器印 Ok(true)）。
+ *
+ * 判据来自**声明类型**（生成期就知道），不在运行时加标签：C 聚合不随载荷
+ * 类型变化（Boolean 与 Integer 都落 hi_int），所以标签只会在生成侧多一份
+ * 需要同步的事实，运行时反而不需要。 */
+void hi_print_bool_result_fields(int is_err, hi_int value, const char *error) {
+    if (is_err) {
+        hi_print_str("Err(");
+        hi_print_str(error ? error : "null");
+        hi_print_str(")");
+    } else {
+        hi_print_str("Ok(");
+        hi_print_bool((int)value);
+        hi_print_str(")");
+    }
+}
+
 /* ---- 秒 → 毫秒（DateTime.fromUnix / Duration.seconds 共用）----
  * 与解释器同一口径：越界即失败，绝不静默回绕。 */
 hi_int hi_time_unix_millis(hi_int seconds) {
