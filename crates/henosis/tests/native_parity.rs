@@ -4124,3 +4124,90 @@ fn list_numeric_terminals_reject_text_lists_four_way() {
 }
 
 
+
+/// `hi_vlist`（`List<Number>` / `List<Boolean>`）的成员：三路逐字节一致。
+///
+/// 缺陷原貌（2026-12-02）：整个接收者**没有任何 arm**——`[1.5, 2.5].mean()` /
+/// `sum()` / `sorted()` 在 C 与 LLVM 两侧都报「尚未支持 hi_vlist 上的方法」。
+///
+/// 判据是「元素语义」而不是「遍历形状」：
+///
+/// - 搬运型（clone / slice / concat / distinct / sorted）只依赖元素宽度与
+///   相等器 / 比较器，运行时抽出 `hi_slots_*` 共用骨架（ilist / slist / vlist
+///   三种表示真共用）；
+/// - 归约型（sum / product / mean / min / max / get / contains / join）的元素
+///   取值语义不同（裸 hi_int / const char* / 带 kind 的 hi_val），各自实现。
+///
+/// Number 是 Integer / Float 的联合：`xs.sum()` 对整数列表必须给 3（不是 3.0），
+/// 结果因此用带标签的 `hi_val` / `hi_opt_val` 承载，打印按 kind 精确印；
+/// 连算术也在值槽上做（`xs.sum() + 1` = 4，不是 4.0）。
+#[test]
+fn vlist_members_run_three_way() {
+    let src = r#"print([1.5, 2.5].mean())
+print([1.5, 2.5].sum())
+print([1.5, 2.5].sorted())
+print([2.5, 1.5].sorted())
+print([].mean())
+print([1.5].sum())
+let xs: List<Number> = [1, 2]
+print(xs.sum())
+print(xs.mean())
+print(xs.get(0))
+print(xs.get(9))
+print(xs.min())
+print(xs.max())
+print(xs.contains(2))
+print(xs.contains(2.0))
+print(xs.distinct())
+print(xs.slice(1))
+print(xs.concat([3.5]))
+print(xs.join(","))
+print(xs.isEmpty())
+print(xs.length)
+print(xs.clone())
+print(xs.sum() + 1)
+print(xs.sum() == 3)
+print(xs.get(9) ?? 0)
+print("sum={xs.sum()}")
+print([true, false].get(0))
+print([true, false].contains(true))
+print([true, false].distinct())
+print([true, false].slice(0, 1))
+print([true, false].concat([false]))
+print([true, false].isEmpty())
+print([true, false].join(","))
+print([true].sorted())
+let bs: List<Boolean> = [true, false, true]
+print(bs.get(1) ?? true)
+print(bs.distinct())
+"#;
+    // 解释器基准先钉死：三路一致还不够，**一致地错**也是三路一致。
+    let expected = "2.0\n4.0\n[1.5, 2.5]\n[1.5, 2.5]\nnull\n1.5\n3\n1.5\n1\nnull\n1\n2\ntrue\nfalse\n[1, 2]\n[2]\n[1, 2, 3.5]\n1,2\nfalse\n2\n[1, 2]\n4\ntrue\n0\nsum=3\ntrue\ntrue\n[true, false]\n[true]\n[true, false, false]\nfalse\ntrue,false\n[true]\nfalse\n[true, false]\n";
+    assert_eq!(
+        henosis::eval::run(src).expect("解释器执行失败"),
+        expected,
+        "hi_vlist 成员的解释器基准变了"
+    );
+    run_three_way("vlist-members", src);
+}
+
+/// 非数值元素（Boolean / 浮点）的归约：解释器是**运行期**拒绝，文案与行号
+/// 是基准。两个后端照抄同一句、同一个行号（明确报错，不是静默错值）。
+///
+/// 刻意**不**在编译期按 V 一刀切：`[true].sorted()` / `.min()` / `.max()`
+/// 在解释器里合法（单元素不比较），编译期拒绝会多拒合法程序；而 sum / mean /
+/// product 的判据是逐元素的，运行期同一句文案也覆盖 V 登记缺失的形态。
+#[test]
+fn vlist_non_numeric_reductions_reject_three_way() {
+    for (file, src, expected) in [
+        ("vlist-bool-sum", "print([true, false].sum())\n", "1: sum 需要数值列表\n"),
+        ("vlist-bool-mean", "print([true, false].mean())\n", "1: mean 需要数值列表\n"),
+        ("vlist-bool-product", "print([true, false].product())\n", "1: product 需要整数列表\n"),
+        ("vlist-bool-sorted", "print([true, false].sorted())\n", "1: sorted 需要同类型元素\n"),
+        ("vlist-bool-min", "print([true, false].min())\n", "1: min/max 需要同类型列表\n"),
+        ("vlist-bool-max", "print([true, false].max())\n", "1: min/max 需要同类型列表\n"),
+        ("vlist-float-product", "print([1.5].product())\n", "1: product 需要整数列表\n"),
+    ] {
+        assert_three_way_stderr(file, src, expected);
+    }
+}

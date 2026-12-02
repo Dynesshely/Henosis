@@ -6009,12 +6009,16 @@ impl Generator {
     ///
     /// Map **不能**跟着改：那边的标签与静态 V 恒一致（写的时候按 V 打的标签），
     /// 改了会漂既有产物（`ir_path_parity` 逐字节比对），而且没有对应的缺陷。
-    fn vlist_val_printer(&mut self, ctype: &str) -> Result<String, String> {
-        if ctype != "hi_float" {
-            return self.val_printer(ctype);
-        }
-        // 同一个编号空间，但键与 Map 的 Number 打印器分开（见上：两者不能合并）。
-        let key = "hi_float#vlist";
+    fn vlist_val_printer(&mut self, _ctype: &str) -> Result<String, String> {
+        // **一律按标签印**，不看声明的 V。
+        //
+        // 原先只有 Number（hi_float）走这一条，其余交回静态 `val_printer`。
+        // 但值槽列表的元素标签**不保证与 V 一致**：`List<Integer>` 拓宽成
+        // `List<Number>` 时元素仍带 Integer 标签，`concat` 还能把两种标签混进
+        // 同一个列表（解释器允许）。静态打印器读的是另一个字段——
+        // `[1, 2] ++ [3.5]` 会印成 `[1, 2, 0]`（实测）。
+        // 同一个编号空间，但键与 Map 的打印器分开（见上：两者不能合并）。
+        let key = "hi_vlist#kind";
         if let Some(name) = self.val_printers.get(key) {
             return Ok(name.clone());
         }

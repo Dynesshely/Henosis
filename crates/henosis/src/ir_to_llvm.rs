@@ -1253,6 +1253,8 @@ impl<'a> Generator<'a> {
             "%hi_opt_str" => Some("i8*"),
             "%hi_opt_float" => Some("double"),
             "%hi_opt_bool" => Some("i32"),
+            // 值槽列表的取值 / 最小 / 最大：载荷是带标签的 %hi_val。
+            "%hi_opt_val" => Some("%hi_val"),
             _ => None,
         }
     }
@@ -1267,6 +1269,7 @@ impl<'a> Generator<'a> {
             "%hi_opt_str" => Some(("i32", "i8*")),
             "%hi_opt_float" => Some(("i32", "double")),
             "%hi_opt_bool" => Some(("i32", "i32")),
+            "%hi_opt_val" => Some(("i32", "%hi_val")),
             _ => None,
         }
     }
@@ -2274,7 +2277,7 @@ impl<'a> Generator<'a> {
                 let current = self.load_slot(&ty, &pointer);
                 let (value_code, value_ty) = self.emit_value(value)?;
                 let (result, result_ty) =
-                    self.emit_binary_codes(*op, current, &ty, value_code, &value_ty)?;
+                    self.emit_binary_codes(*op, current, &ty, value_code, &value_ty, 0)?;
                 let result = self.promote(result, &result_ty, &ty)?;
                 self.line(format!("store {ty} {result}, {ty}* {pointer}"));
                 Ok(())
@@ -2302,7 +2305,7 @@ impl<'a> Generator<'a> {
                 self.line(format!("{current} = load {ty}, {ty}* {name}"));
                 let (value_code, value_ty) = self.emit_value(value)?;
                 let (result, result_ty) =
-                    self.emit_binary_codes(*op, current, &ty, value_code, &value_ty)?;
+                    self.emit_binary_codes(*op, current, &ty, value_code, &value_ty, 0)?;
                 let result = self.promote(result, &result_ty, &ty)?;
                 self.line(format!("store {ty} {result}, {ty}* {name}"));
                 Ok(())
@@ -3681,8 +3684,8 @@ impl<'a> Generator<'a> {
             Value::Index(place) => self.emit_place_read(place),
             Value::Field(place) => self.emit_place_read(place),
             Value::Binary {
-                op, left, right, ..
-            } => self.emit_binary(*op, left, right),
+                op, left, right, origin,
+            } => self.emit_binary(*op, left, right, origin),
             // 「前置语句 + 最终值」：先把 prelude 按序发出去，再求值 value。
             //
             // 宏展开（$$）、then、? 都靠它承载副作用；后端不需要另设机制。
@@ -3885,6 +3888,7 @@ impl<'a> Generator<'a> {
         op: crate::ir::BinOp,
         left: &Value,
         right: &Value,
+        origin: &crate::ir::Origin,
     ) -> Result<(String, String), String> {
         // `and` / `or` 是**短路**求值：右边在左边定局时根本不求值
         // （`eval.rs` 的 Binary 分支、0028 §二·补·二、C 侧发 `&&` / `||`）。
@@ -3905,6 +3909,36 @@ impl<'a> Generator<'a> {
         }
         let (left_code, left_ty) = self.emit_value(left)?;
         let (right_code, right_ty) = self.emit_value(right)?;
+        // 值槽（hi_vlist 的 sum / product，%hi_val）参与 `==` / `!=`：
+        // 语言层的相等是「同变体 + 同值」，按值槽比较（与 C 侧 hi_val_slot_equal
+        // 同一份判据），不能 promot 成标量再比——那会把 Int 3 与 Float 3.0 判等。
+        if matches!(op, crate::ir::BinOp::Eq | crate::ir::BinOp::Ne)
+            && (left_ty == "%hi_val" || right_ty == "%hi_val")
+        {
+            let boxed_left = if left_ty == "%hi_val" {
+                left_code.clone()
+            } else {
+                self.box_value(left_code.clone(), &left_ty)?
+            };
+            let boxed_right = if right_ty == "%hi_val" {
+                right_code.clone()
+            } else {
+                self.box_value(right_code.clone(), &right_ty)?
+            };
+            let lh = self.spill("%hi_val", &boxed_left);
+            let rh = self.spill("%hi_val", &boxed_right);
+            self.declare("declare i32 @hi_val_slot_equal(%hi_val*, %hi_val*)");
+            let equal = self.temp();
+            self.line(format!(
+                "{equal} = call i32 @hi_val_slot_equal(%hi_val* {lh}, %hi_val* {rh})"
+            ));
+            let wanted = if matches!(op, crate::ir::BinOp::Eq) { 1 } else { 0 };
+            let flag = self.temp();
+            self.line(format!("{flag} = icmp eq i32 {equal}, {wanted}"));
+            let out = self.temp();
+            self.line(format!("{out} = zext i1 {flag} to i32"));
+            return Ok((out, "i32".to_string()));
+        }
         // `==` / `!=` 的跨族判决（语言层的相等是严格相等）：判据与 C 侧同一份
         // `EqFamily` / `strict_equality`，这里只把结论落成 `i32` 常量。
         //
@@ -3916,7 +3950,7 @@ impl<'a> Generator<'a> {
                 return Ok((constant.to_string(), "i32".to_string()));
             }
         }
-        self.emit_binary_codes(op, left_code, &left_ty, right_code, &right_ty)
+        self.emit_binary_codes(op, left_code, &left_ty, right_code, &right_ty, self.source_line(origin))
     }
 
     /// 这个值在 `==` 里的族别：LLVM 类型给基底，MIR 的槽类型把 union 从整数族里分出来。
@@ -4007,6 +4041,7 @@ impl<'a> Generator<'a> {
         left_ty: &str,
         right_code: String,
         right_ty: &str,
+        line: usize,
     ) -> Result<(String, String), String> {
         use crate::ir::BinOp;
         // `??` 不是「两个操作数做一次运算」，而是「按有没有命中选一个」：
@@ -4026,6 +4061,63 @@ impl<'a> Generator<'a> {
         // 于是同一行程序 `run` 印 `n=5`、`build` 编不过。
         if matches!(op, BinOp::Add) && (left_ty == "i8*" || right_ty == "i8*") {
             return self.emit_text_concat(left_code, left_ty, right_code, right_ty);
+        }
+        // 值槽参与算术：**保留标签**（xs.sum() + 1 解释器是 4，不是 4.0）。
+        // 两边装箱后走运行时的值槽算术（与 C 侧 hi_val_*_slots 同一份规则），
+        // 聚合出参走指针（0019）。
+        if matches!(
+            op,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+        ) && (left_ty == "%hi_val" || right_ty == "%hi_val")
+        {
+            let boxed_left = if left_ty == "%hi_val" {
+                left_code.clone()
+            } else {
+                self.box_value(left_code.clone(), left_ty)?
+            };
+            let boxed_right = if right_ty == "%hi_val" {
+                right_code.clone()
+            } else {
+                self.box_value(right_code.clone(), right_ty)?
+            };
+            let lh = self.spill("%hi_val", &boxed_left);
+            let rh = self.spill("%hi_val", &boxed_right);
+            let out = self.out_param("%hi_val");
+            let (function, call) = match op {
+                BinOp::Add => (
+                    "hi_val_add_ptr",
+                    format!("call void @hi_val_add_ptr(%hi_val* {lh}, %hi_val* {rh}, %hi_val* {out})"),
+                ),
+                BinOp::Sub => (
+                    "hi_val_sub_ptr",
+                    format!("call void @hi_val_sub_ptr(%hi_val* {lh}, %hi_val* {rh}, %hi_val* {out})"),
+                ),
+                BinOp::Mul => (
+                    "hi_val_mul_ptr",
+                    format!("call void @hi_val_mul_ptr(%hi_val* {lh}, %hi_val* {rh}, %hi_val* {out})"),
+                ),
+                BinOp::Div => (
+                    "hi_val_div_ptr",
+                    format!("call void @hi_val_div_ptr(%hi_val* {lh}, %hi_val* {rh}, i64 {line}, %hi_val* {out})"),
+                ),
+                _ => (
+                    "hi_val_mod_ptr",
+                    format!("call void @hi_val_mod_ptr(%hi_val* {lh}, %hi_val* {rh}, i64 {line}, %hi_val* {out})"),
+                ),
+            };
+            // add / sub / mul 的运行时签名不带行号；div / mod 带（除零差错要行号）。
+            if matches!(op, BinOp::Div | BinOp::Mod) {
+                self.declare(&format!(
+                    "declare void @{function}(%hi_val*, %hi_val*, i64, %hi_val*)"
+                ));
+            } else {
+                self.declare(&format!(
+                    "declare void @{function}(%hi_val*, %hi_val*, %hi_val*)"
+                ));
+            }
+            self.line(call);
+            let payload = self.load_slot("%hi_val", &out);
+            return Ok((payload, "%hi_val".to_string()));
         }
         let temp = self.temp();
         // 任一边是浮点就按浮点算（与 C 的隐式提升一致）。
@@ -4221,6 +4313,24 @@ impl<'a> Generator<'a> {
                     "call void @hi_fmt_str(i8* {buffer}, i8* {appended})"
                 ));
             }
+            // 值槽结果（hi_vlist 的 sum / product）：按 kind 精确印。
+            "%hi_val" => {
+                let slot = self.spill("%hi_val", code);
+                self.declare("declare void @hi_fmt_val_display(i8*, %hi_val*)");
+                self.line(format!(
+                    "call void @hi_fmt_val_display(i8* {buffer}, %hi_val* {slot})"
+                ));
+            }
+            // 值槽载荷（%hi_vlist 的 get / min / max）：缺失写 null，命中按 kind 印。
+            "%hi_opt_val" => {
+                let slot = self.spill("%hi_opt_val", code);
+                let has = self.field_value("%hi_opt_val", &slot, 0, "i32");
+                let pointer = self.field_pointer("%hi_opt_val", &slot, 1);
+                self.declare("declare void @hi_fmt_opt_val(i8*, i32, %hi_val*)");
+                self.line(format!(
+                    "call void @hi_fmt_opt_val(i8* {buffer}, i32 {has}, %hi_val* {pointer})"
+                ));
+            }
             "i64" => {
                 self.declare("declare void @hi_fmt_int(i8*, i64)");
                 self.line(format!("call void @hi_fmt_int(i8* {buffer}, i64 {code})"));
@@ -4306,6 +4416,35 @@ impl<'a> Generator<'a> {
             self.line(format!("{end}:"));
             let value = self.load_slot(right_ty, &out);
             return Ok((value, right_ty.to_string()));
+        }
+        // 值槽载荷（%hi_opt_val）：载荷是 16 字节聚合，`select` 不接受聚合，
+        // 走两条分支 + 汇合槽；缺失分支要按**右值真实类型装箱**（保留标签）。
+        if left_ty == "%hi_opt_val" {
+            let slot = self.scratch("%hi_opt_val");
+            self.line(format!("store %hi_opt_val {left}, %hi_opt_val* {slot}"));
+            let has = self.field_value("%hi_opt_val", &slot, 0, "i32");
+            let payload_ptr = self.field_pointer("%hi_opt_val", &slot, 1);
+            let payload = self.load_slot("%hi_val", &payload_ptr);
+            let flag = self.temp();
+            self.line(format!("{flag} = icmp ne i32 {has}, 0"));
+            self.block_seq += 1;
+            let hit = format!("coalescehit{}", self.block_seq);
+            self.block_seq += 1;
+            let miss = format!("coalescemiss{}", self.block_seq);
+            self.block_seq += 1;
+            let end = format!("coalesceend{}", self.block_seq);
+            let out = self.scratch("%hi_val");
+            self.line(format!("br i1 {flag}, label %{hit}, label %{miss}"));
+            self.line(format!("{hit}:"));
+            self.line(format!("store %hi_val {payload}, %hi_val* {out}"));
+            self.line(format!("br label %{end}"));
+            self.line(format!("{miss}:"));
+            let boxed = self.box_value(right.clone(), right_ty)?;
+            self.line(format!("store %hi_val {boxed}, %hi_val* {out}"));
+            self.line(format!("br label %{end}"));
+            self.line(format!("{end}:"));
+            let value = self.load_slot("%hi_val", &out);
+            return Ok((value, "%hi_val".to_string()));
         }
         // 拆字段用**唯一一份**表（`optional_parts`），与判空 / 插值 / 打印共用。
         let Some((flag_ty, payload_ty)) = Self::optional_parts(left_ty) else {
@@ -4430,6 +4569,25 @@ impl<'a> Generator<'a> {
             // 的 ABI 不一致（ADR 0019）——出参 + 自己 insertvalue 才是安全的形状。
             if to == "%hi_vlist" && from == "%hi_ilist" {
                 return Ok(self.widen_ilist_to_vlist(code));
+            }
+            // 值槽结果（hi_vlist 的 sum / product）落到标量目标：按**真实标签**
+            // 宽读（与 C 侧 coerce_to_ctype 同一判据：Number 是 Integer/Float 联合）。
+            if from == "%hi_val" {
+                let reader = match to {
+                    "double" => Some(("hi_val_number_of", "double")),
+                    "i64" => Some(("hi_val_int_of", "i64")),
+                    "i32" => Some(("hi_val_bool_of", "i32")),
+                    _ => None,
+                };
+                if let Some((function, out_ty)) = reader {
+                    let slot = self.spill("%hi_val", &code);
+                    self.declare(&format!("declare {out_ty} @{function}(%hi_val*)"));
+                    let out = self.temp();
+                    self.line(format!(
+                        "{out} = call {out_ty} @{function}(%hi_val* {slot})"
+                    ));
+                    return Ok(out);
+                }
             }
         }
         self.promote(code, from, to)
@@ -4700,7 +4858,8 @@ impl<'a> Generator<'a> {
                     //
                     // 这里原本有两个一模一样的 `%hi_opt_int` arm（后一个是不可达死代码，
                     // 只会让「改哪一支」变成猜谜），已删。
-                    "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool" => {
+                    "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool"
+                    | "%hi_opt_val" => {
                         let ty = ty.clone();
                         self.emit_print_optional(&code, &ty)?;
                     }
@@ -4759,6 +4918,13 @@ impl<'a> Generator<'a> {
                         self.line(format!(
                             "call void @hi_print_vlist_fields(i64 {len}, %hi_val* {items}, {printer})"
                         ));
+                    }
+                    // 值槽结果（hi_vlist 的 sum / product）：按 kind 精确印。
+                    // 按 V 解箱再印会把整数和印成 3.0（解释器是 3）。
+                    "%hi_val" => {
+                        let slot = self.spill("%hi_val", &code);
+                        self.declare("declare void @hi_print_val_display(%hi_val*)");
+                        self.line(format!("call void @hi_print_val_display(%hi_val* {slot})"));
                     }
                     // 条目流（m.entries()）：与 C 侧 hi_print_entries_fields 同一入口。
                     "%hi_entries" => {
@@ -6051,6 +6217,27 @@ impl<'a> Generator<'a> {
                     _ => Err(format!("ir_to_llvm 找不到槽 {} 的容器元素类型", slot.0)),
                 }
             }
+            // 值槽列表的**变换型**结果（sorted / clone / slice / distinct /
+            // concat / iter / to）：元素 V 跟随接收者（concat 的类型检查已要求同型）。
+            // 少了这一支，`print(xs.distinct())` 会在打印分派处报「无法确定元素类型」。
+            Value::Call {
+                callee: Callee::Method(name),
+                recv: Some(receiver),
+                ..
+            } if ["sorted", "clone", "slice", "distinct", "concat", "iter", "to"]
+                .iter()
+                .any(|candidate| crate::overload::same_fn_name(name, candidate)) =>
+            {
+                self.vlist_element_llvm(receiver)
+            }
+            // 列表字面量（`print([1.5, 2.5].sorted())`）：元素 V 取首个元素的实际类型。
+            Value::List {
+                items: crate::ir::ListInit::Items(items),
+                ..
+            } => items
+                .first()
+                .and_then(|first| literal_ir_type(first).map(|ty| ty.to_string()))
+                .ok_or_else(|| "ir_to_llvm 无法确定列表字面量的元素类型".to_string()),
             _ => Err("ir_to_llvm 无法确定该值槽列表的元素类型".to_string()),
         }
     }
@@ -7241,11 +7428,10 @@ impl<'a> Generator<'a> {
     ///
     /// Map **不能**跟着改：那边的标签与静态 V 恒一致（写的时候按 V 打的标签），
     /// 改了会漂既有产物。
-    fn vlist_val_printer(&mut self, ty: &str) -> Result<String, String> {
-        if ty != "double" {
-            return self.val_printer(ty);
-        }
-        let key = "double#vlist";
+    fn vlist_val_printer(&mut self, _ty: &str) -> Result<String, String> {
+        // **一律按标签印**，不看声明的 V：拓宽 / concat 之后元素标签不保证
+        // 与声明一致（`[1, 2] ++ [3.5]` 会印成 `[1, 2, 0]`，实测）。
+        let key = "hi_vlist#kind";
         if let Some(name) = self.val_printers.get(key) {
             return Ok(name.clone());
         }
@@ -7479,6 +7665,14 @@ impl<'a> Generator<'a> {
                 ));
                 self.line(format!(
                     "call void @{function}(i32 {has}, {payload_ty} {payload})"
+                ));
+            }
+            // 值槽载荷（%hi_opt_val）：走拆字段入口（传载荷指针，§0019）。
+            "%hi_opt_val" => {
+                let pointer = self.field_pointer(ty, &slot, 1);
+                self.declare("declare void @hi_print_opt_val_ptr(i32, %hi_val*)");
+                self.line(format!(
+                    "call void @hi_print_opt_val_ptr(i32 {has}, %hi_val* {pointer})"
                 ));
             }
             // float / bool：先格式化成文本，再整段打出去（见上面的理由）。
@@ -8702,9 +8896,11 @@ impl<'a> Generator<'a> {
         let element_ty = match aggregate {
             "%hi_ilist" => "i64",
             "%hi_slist" => "i8*",
+            // 值槽列表：元素是带标签的 %hi_val（与 C 侧 hi_vlist 同形）。
+            "%hi_vlist" => "%hi_val",
             other => {
                 return Err(format!(
-                    "ir_to_llvm 尚未支持该列表类型：{other}（目前只有 %hi_ilist / %hi_slist）"
+                    "ir_to_llvm 尚未支持该列表类型：{other}（目前只有 %hi_ilist / %hi_slist / %hi_vlist）"
                 ))
             }
         };
@@ -9598,6 +9794,269 @@ impl<'a> Generator<'a> {
             // / "mean 需要数值列表"），后端有类型信息，提前到编译期，措辞照抄。
             ("%hi_slist", "product") => Err("product 需要整数列表".to_string()),
             ("%hi_slist", "mean") => Err("mean 需要数值列表".to_string()),
+            // ---- 值槽列表（List<Number> / List<Boolean>，%hi_vlist）----
+            //
+            // 返回**聚合**的入口一律走运行时 _ptr 出参（0019：16 字节以上的聚合
+            // 按值跨运行时边界在 Windows x64 上不可靠），再自己 insertvalue 拼回来。
+            // 注意 sum / product 也是聚合：Number 是 Integer/Float 联合，结果用
+            // %hi_val 承载（整数和仍是 3，不是 3.0），所以「纯标量一份即可」
+            // 在这里不适用——它们与 min/max/get 一样要 _ptr + load + 拼装。
+            ("%hi_vlist", "iter") | ("%hi_vlist", "to") => {
+                Ok((receiver_code, "%hi_vlist".to_string()))
+            }
+            ("%hi_vlist", "isEmpty") => {
+                let (len, _items, _) = self.list_parts("%hi_vlist", &receiver_code)?;
+                let empty = self.temp();
+                self.line(format!("{empty} = icmp eq i64 {len}, 0"));
+                let out = self.temp();
+                self.line(format!("{out} = zext i1 {empty} to i32"));
+                Ok((out, "i32".to_string()))
+            }
+            ("%hi_vlist", "clone") => {
+                let (len, items, _) = self.list_parts("%hi_vlist", &receiver_code)?;
+                let out = self.out_param("%hi_val*");
+                self.declare("declare void @hi_vlist_clone_ptr(i64, %hi_val*, %hi_val**)");
+                self.line(format!(
+                    "call void @hi_vlist_clone_ptr(i64 {len}, %hi_val* {items}, %hi_val** {out})"
+                ));
+                let copied = self.load_slot("%hi_val*", &out);
+                Ok((
+                    self.build_sequence(
+                        "%hi_vlist",
+                        &[("i64", &len), ("%hi_val*", &copied)],
+                    ),
+                    "%hi_vlist".to_string(),
+                ))
+            }
+            ("%hi_vlist", "sorted") => {
+                let (len, items, _) = self.list_parts("%hi_vlist", &receiver_code)?;
+                let line = self.source_line(origin);
+                let out = self.out_param("%hi_val*");
+                self.declare("declare void @hi_vlist_sorted_ptr(i64, %hi_val*, i64, %hi_val**)");
+                self.line(format!(
+                    "call void @hi_vlist_sorted_ptr(i64 {len}, %hi_val* {items}, i64 {line}, %hi_val** {out})"
+                ));
+                let copied = self.load_slot("%hi_val*", &out);
+                Ok((
+                    self.build_sequence(
+                        "%hi_vlist",
+                        &[("i64", &len), ("%hi_val*", &copied)],
+                    ),
+                    "%hi_vlist".to_string(),
+                ))
+            }
+            ("%hi_vlist", "slice") => {
+                let (len, items, _) = self.list_parts("%hi_vlist", &receiver_code)?;
+                let from = if args.is_empty() {
+                    "0".to_string()
+                } else {
+                    self.method_arg_as(args, 0, "i64", "slice 需要一个整数起点")?
+                };
+                let to = if args.len() < 2 {
+                    len.clone()
+                } else {
+                    self.method_arg_as(args, 1, "i64", "slice 需要整数终点")?
+                };
+                let out_len = self.out_param("i64");
+                let out = self.out_param("%hi_val*");
+                self.declare(
+                    "declare void @hi_vlist_slice_ptr(i64, %hi_val*, i64, i64, i64*, %hi_val**)",
+                );
+                self.line(format!(
+                    "call void @hi_vlist_slice_ptr(i64 {len}, %hi_val* {items}, i64 {from}, i64 {to}, i64* {out_len}, %hi_val** {out})"
+                ));
+                let real_len = self.load_slot("i64", &out_len);
+                let copied = self.load_slot("%hi_val*", &out);
+                Ok((
+                    self.build_sequence(
+                        "%hi_vlist",
+                        &[("i64", &real_len), ("%hi_val*", &copied)],
+                    ),
+                    "%hi_vlist".to_string(),
+                ))
+            }
+            ("%hi_vlist", "concat") => {
+                let Some(argument) = args.first() else {
+                    return Err("concat 需要列表".to_string());
+                };
+                let (other_code, other_ty) = self.emit_value(&argument.value)?;
+                if other_ty != "%hi_vlist" {
+                    return Err(format!(
+                        "concat 需要同类型的列表（接收者是 %hi_vlist，实参是 {other_ty}）"
+                    ));
+                }
+                let (len, items, _) = self.list_parts("%hi_vlist", &receiver_code)?;
+                let (other_len, other_items, _) =
+                    self.list_parts("%hi_vlist", &other_code)?;
+                let out = self.out_param("%hi_val*");
+                self.declare(
+                    "declare void @hi_vlist_concat_ptr(i64, %hi_val*, i64, %hi_val*, %hi_val**)",
+                );
+                self.line(format!(
+                    "call void @hi_vlist_concat_ptr(i64 {len}, %hi_val* {items}, i64 {other_len}, %hi_val* {other_items}, %hi_val** {out})"
+                ));
+                let total = self.temp();
+                self.line(format!("{total} = add i64 {len}, {other_len}"));
+                let copied = self.load_slot("%hi_val*", &out);
+                Ok((
+                    self.build_sequence(
+                        "%hi_vlist",
+                        &[("i64", &total), ("%hi_val*", &copied)],
+                    ),
+                    "%hi_vlist".to_string(),
+                ))
+            }
+            ("%hi_vlist", "distinct") => {
+                let (len, items, _) = self.list_parts("%hi_vlist", &receiver_code)?;
+                let out_len = self.out_param("i64");
+                let out = self.out_param("%hi_val*");
+                self.declare(
+                    "declare void @hi_vlist_distinct_ptr(i64, %hi_val*, i64*, %hi_val**)",
+                );
+                self.line(format!(
+                    "call void @hi_vlist_distinct_ptr(i64 {len}, %hi_val* {items}, i64* {out_len}, %hi_val** {out})"
+                ));
+                let real_len = self.load_slot("i64", &out_len);
+                let copied = self.load_slot("%hi_val*", &out);
+                Ok((
+                    self.build_sequence(
+                        "%hi_vlist",
+                        &[("i64", &real_len), ("%hi_val*", &copied)],
+                    ),
+                    "%hi_vlist".to_string(),
+                ))
+            }
+            ("%hi_vlist", "contains") => {
+                // 元素按**运行时 kind** 判等（Int(1) 与 Float(1.0) 不相等），
+                // 所以入参按值的真实类型装箱，再传指针。
+                let Some(argument) = args.first() else {
+                    return Err("contains 需要一个元素实参".to_string());
+                };
+                let (needle_code, needle_ty) = self.emit_value(&argument.value)?;
+                let boxed = self.box_value(needle_code, &needle_ty)?;
+                let needle_slot = self.spill("%hi_val", &boxed);
+                let (len, items, _) = self.list_parts("%hi_vlist", &receiver_code)?;
+                self.declare(
+                    "declare i32 @hi_vlist_contains_fields(i64, %hi_val*, %hi_val*)",
+                );
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i32 @hi_vlist_contains_fields(i64 {len}, %hi_val* {items}, %hi_val* {needle_slot})"
+                ));
+                Ok((out, "i32".to_string()))
+            }
+            ("%hi_vlist", "get") => {
+                let index = self.method_arg_as(args, 0, "i64", "get 需要一个整数下标")?;
+                let (len, items, _) = self.list_parts("%hi_vlist", &receiver_code)?;
+                let has = self.out_param("i32");
+                let out = self.out_param("%hi_val");
+                self.declare(
+                    "declare void @hi_vlist_get_ptr(i64, %hi_val*, i64, i32*, %hi_val*)",
+                );
+                self.line(format!(
+                    "call void @hi_vlist_get_ptr(i64 {len}, %hi_val* {items}, i64 {index}, i32* {has}, %hi_val* {out})"
+                ));
+                let found = self.load_slot("i32", &has);
+                let payload = self.load_slot("%hi_val", &out);
+                Ok((
+                    self.build_aggregate(
+                        "%hi_opt_val",
+                        &[
+                            (0, "i32".to_string(), found),
+                            (1, "%hi_val".to_string(), payload),
+                        ],
+                    ),
+                    "%hi_opt_val".to_string(),
+                ))
+            }
+            ("%hi_vlist", "sum" | "product") => {
+                let (len, items, _) = self.list_parts("%hi_vlist", &receiver_code)?;
+                let line = self.source_line(origin);
+                let out = self.out_param("%hi_val");
+                let function = if name == "sum" {
+                    "hi_vlist_sum_ptr"
+                } else {
+                    "hi_vlist_product_ptr"
+                };
+                self.declare(&format!(
+                    "declare void @{function}(i64, %hi_val*, i64, %hi_val*)"
+                ));
+                self.line(format!(
+                    "call void @{function}(i64 {len}, %hi_val* {items}, i64 {line}, %hi_val* {out})"
+                ));
+                let payload = self.load_slot("%hi_val", &out);
+                Ok((payload, "%hi_val".to_string()))
+            }
+            ("%hi_vlist", "min" | "max") => {
+                let (len, items, _) = self.list_parts("%hi_vlist", &receiver_code)?;
+                let line = self.source_line(origin);
+                let has = self.out_param("i32");
+                let out = self.out_param("%hi_val");
+                let function = if name == "min" {
+                    "hi_vlist_min_ptr"
+                } else {
+                    "hi_vlist_max_ptr"
+                };
+                self.declare(&format!(
+                    "declare void @{function}(i64, %hi_val*, i64, i32*, %hi_val*)"
+                ));
+                self.line(format!(
+                    "call void @{function}(i64 {len}, %hi_val* {items}, i64 {line}, i32* {has}, %hi_val* {out})"
+                ));
+                let found = self.load_slot("i32", &has);
+                let payload = self.load_slot("%hi_val", &out);
+                Ok((
+                    self.build_aggregate(
+                        "%hi_opt_val",
+                        &[
+                            (0, "i32".to_string(), found),
+                            (1, "%hi_val".to_string(), payload),
+                        ],
+                    ),
+                    "%hi_opt_val".to_string(),
+                ))
+            }
+            ("%hi_vlist", "mean") => {
+                let (len, items, _) = self.list_parts("%hi_vlist", &receiver_code)?;
+                let line = self.source_line(origin);
+                let has = self.out_param("i32");
+                let value = self.out_param("double");
+                self.declare(
+                    "declare void @hi_vlist_mean_ptr(i64, %hi_val*, i64, i32*, double*)",
+                );
+                self.line(format!(
+                    "call void @hi_vlist_mean_ptr(i64 {len}, %hi_val* {items}, i64 {line}, i32* {has}, double* {value})"
+                ));
+                let found = self.load_slot("i32", &has);
+                let payload = self.load_slot("double", &value);
+                Ok((
+                    self.build_aggregate(
+                        "%hi_opt_float",
+                        &[
+                            (0, "i32".to_string(), found),
+                            (1, "double".to_string(), payload),
+                        ],
+                    ),
+                    "%hi_opt_float".to_string(),
+                ))
+            }
+            ("%hi_vlist", "join") => {
+                let separator = match args.first() {
+                    Some(argument) => {
+                        let (code, ty) = self.emit_value(&argument.value)?;
+                        self.promote(code, &ty, "i8*")?
+                    }
+                    // 缺省分隔符与 C 后端同口径（", "）。
+                    None => self.text_constant(", "),
+                };
+                let (len, items, _) = self.list_parts("%hi_vlist", &receiver_code)?;
+                self.declare("declare i8* @hi_vlist_join_fields(i64, %hi_val*, i8*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i8* @hi_vlist_join_fields(i64 {len}, %hi_val* {items}, i8* {separator})"
+                ));
+                Ok((out, "i8*".to_string()))
+            }
             // ---- 高阶方法（0023：lambda 落成运行时的函数指针）----
             //
             // 三个算子都只接受**不捕获**的 lambda：运行时的回调类型
@@ -10452,6 +10911,9 @@ impl<'a> Generator<'a> {
         // 载荷按 V 的种类分（Number / Boolean / 记录与 Json 的指针）。
         out.push_str("%hi_opt_float = type { i32, double }\n");
         out.push_str("%hi_opt_bool = type { i32, i32 }\n");
+        // 值槽列表的取值 / 最小 / 最大：载荷本身是带标签的 %hi_val
+        // （Number 的 Integer / Float 联合不能压成一个标量）。
+        out.push_str("%hi_opt_val = type { i32, %hi_val }\n");
         out.push_str("%hi_opt_obj = type { i32, i8* }\n");
         // `values()` / `entries()` 的容器表示，逐字段对齐 cbackend_runtime.c 的
         // `hi_vlist` / `hi_entries` / `hi_rlist`。
