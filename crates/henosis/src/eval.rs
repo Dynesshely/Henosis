@@ -2391,8 +2391,23 @@ fn node_span(node: &Node) -> usize {
                 Ok(value)
             }
             NodeKind::Index => {
-                let target = self.eval(&node.children[0])?;
-                let index = self.eval(&node.children[1])?;
+                // 解释器**永远不 panic**：解析器给什么形状的树都要能处理。
+                // 下标节点约定是「接收者 + 索引」两个子节点，但**解析失败**时
+                // （典型是索引表达式解析不出来）解析器仍会造出一个只有接收者的
+                // `Index`——这里若直接 `children[1]` 就是越界 panic
+                // （`index out of bounds: the len is 1 but the index is 1`），
+                // 解释器线程整个死掉。改成明确报错：形状不对是**运行期错误**，
+                // 不是进程崩。
+                let target = node
+                    .children
+                    .first()
+                    .ok_or_else(|| self.err(node.start, "下标缺少接收者"))?;
+                let index = node
+                    .children
+                    .get(1)
+                    .ok_or_else(|| self.err(node.start, "下标缺少索引"))?;
+                let target = self.eval(target)?;
+                let index = self.eval(index)?;
                 match (target, index) {
                     (Value::List(shared), Value::Int(i)) => shared
                         .borrow()
@@ -7881,6 +7896,54 @@ print(kind(1))
         let argument = run("fn inc(x: Integer) -> Integer => x + 1\nlet xs = [1]\nprint(xs.map(inc))\n")
             .expect_err("函数值作实参必须报错");
         assert!(argument.message.contains("不能作实参"), "{}", argument.message);
+    }
+
+    /// 回归（task-140）：解释器**永远不 panic**，即使解析器给出形状不对的 `Index`。
+    ///
+    /// 缺陷原形（修复前）：
+    ///
+    /// ```text
+    /// thread 'henosis-eval' panicked at eval.rs:2395:53:
+    /// index out of bounds: the len is 1 but the index is 1
+    /// ```
+    ///
+    /// 解析器在「下标表达式解析不出来」时仍会造 `Index`，只是没有第二个子节点；
+    /// `children[1]` 于是越界，解释器线程整个死掉。这里从**树形**直接复现那种形状——
+    /// 不依赖解析器还能不能被诱导出它（那条路已经修了），防线要独立成立。
+    #[test]
+    fn index_with_malformed_shape_reports_instead_of_panicking() {
+        // 用字面量取下标：不依赖任何变量绑定，`eval` 直接算得出来。
+        let src = "print([1, 2][0])\n";
+        let parsed = parse(src);
+        assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+        // 找到那个正常的 Index 节点，然后把索引子节点摘掉——模拟解析失败时的树形。
+        fn find_index(node: &Node) -> Option<&Node> {
+            if node.kind == NodeKind::Index {
+                return Some(node);
+            }
+            node.children.iter().find_map(find_index)
+        }
+        let index = find_index(&parsed.root).expect("没找到 Index 节点").clone();
+        let mut broken = index.clone();
+        broken.children.truncate(1);
+        assert_eq!(broken.children.len(), 1, "构造失败：Index 应当只剩接收者");
+
+        // 直接对一个「只有接收者」的 Index 求值：必须得到**错误**，而不是 panic。
+        // 这条同时钉住空形状与文案（旧代码在这里 `children[1]` 越界，整个线程死掉）。
+        let mut interp = Interp::new(src, &parsed);
+        interp.prepare(&parsed.root);
+        let error = interp
+            .eval(&broken)
+            .expect_err("形状不完整的 Index 必须报错，不能求值成功");
+        assert!(
+            error.message.contains("下标缺少索引"),
+            "措辞应当指明缺的是索引，实际：{}",
+            error.message
+        );
+
+        // 反向：原来的正常 Index 仍然算得出值（防线没有把正常路径一起拦掉）。
+        let value = interp.eval(&index).expect("正常下标应当照常求值");
+        assert_eq!(format!("{value}"), "1");
     }
 
 }
