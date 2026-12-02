@@ -3710,6 +3710,11 @@ impl Generator {
                     // 没有 U 的问题——所以这里不校验（它是唯一天然正确的那个）。
                     format!("hi_list_filter_fields({value}.len, {value}.items, {arg0})")
                 }
+                // `takeWhile`（`iter.md:19`）：判据与 `filter` 同形（`(T) => Boolean`），
+                // 结果表示恒等于接收者，因此没有 U 的问题；区别只在「首个假处即停」。
+                ("hi_ilist", "takeWhile") => {
+                    format!("hi_list_takewhile_fields({value}.len, {value}.items, {arg0})")
+                }
                 ("hi_ilist", "fold") => {
                     self.require_list_u_integer(
                         "fold",
@@ -3764,6 +3769,25 @@ impl Generator {
                 ("hi_ilist", "drop") => {
                     format!("hi_list_drop_fields({value}.len, {value}.items, {arg0})")
                 }
+                // `chunk(n) -> Iter<List<Integer>>`（`iter.md:24`）：结果是嵌套列表
+                // `hi_illist`（每块一个独立 `hi_ilist`）。C 侧以前只有 for 循环
+                // 里的块消费路径，没有可携带的嵌套列表表示。
+                ("hi_ilist", "chunk") => {
+                    if arg0.is_empty() {
+                        return Err("chunk 需要整数".to_string());
+                    }
+                    // 非整数实参在解释器是**运行期**明确拒绝（"chunk 需要整数"）；
+                    // 后端有类型信息，提前到编译期用同一句文案，而不是让 clang
+                    // 报一句「指针转整数」——那离根因两跳。
+                    if let Some(ty) = self.value_ctype_opt(&args[0].value) {
+                        if ty != "hi_int" {
+                            return Err("chunk 需要整数".to_string());
+                        }
+                    }
+                    format!("hi_list_chunk_fields({value}.len, {value}.items, {arg0})")
+                }
+                // `chunk(…).to(.list)`：块列表已经物化，.list 是恒等。
+                ("hi_illist", "to") => value.clone(),
                 // 整数列表的方法
                 ("hi_ilist", "sorted") => {
                     format!("hi_list_sorted_fields({value}.len, {value}.items)")
@@ -4309,6 +4333,11 @@ impl Generator {
                     "ir_to_c 还不能打印记录列表（hi_rlist）——打印 Map 的 values() 请先逐个取值"
                         .to_string(),
                 )
+            }
+            // 块列表（`chunk` 的物化结果）：运行时按嵌套形状印成
+            // `[[1, 2], [3, 4], [5]]`（与解释器的 List<List<Integer>> 同形）。
+            Some("hi_illist") => {
+                return Ok(format!("hi_print_illist({arg_code}); hi_nl();"))
             }
             _ => {}
         }
@@ -7131,6 +7160,12 @@ impl Generator {
             ("hi_ilist", "iter") | ("hi_ilist", "take") | ("hi_ilist", "drop") => {
                 Some("hi_ilist")
             }
+            // `takeWhile` 是「不产新类型」的变换：结果表示与接收者相同。
+            ("hi_ilist", "takeWhile") => Some("hi_ilist"),
+            // `chunk` 的元素是**列表**，所以结果换成嵌套列表类型 `hi_illist`；
+            // 它在 `.to(.list)` 上是恒等（块已经物化）。
+            ("hi_ilist", "chunk") => Some("hi_illist"),
+            ("hi_illist", "to") => Some("hi_illist"),
             ("hi_ilist", "to") => Some("hi_ilist"),
             ("hi_ilist", "fold") => Some("hi_int"),
             // 列表聚合终结子（`list.md` 的 27 / 30 / 32 / 33 行）：返回类型

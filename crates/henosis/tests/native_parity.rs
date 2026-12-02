@@ -4520,3 +4520,97 @@ fn text_members_reject_missing_args() {
         assert!(ll.contains(needle), "LLVM 侧措辞变了：{ll}");
     }
 }
+
+/// `iter.md:26-30` 的五个聚合终结子（`sum` / `product` / `min` / `max` / `mean`）
+/// 与 `iter.md:9` 的终端 `fold`。
+///
+/// 缺陷原貌（2026-12-02）：这六个在解释器里一律报「未实现的方法」，而 C / LLVM
+/// 早已能跑 —— 与前几批方向相反：**后端比语义基准跑得多**，那些值从未被基准验证过。
+/// 所以这里的做法不是「让后端也拒绝」，而是补基准，再用基准去核对后端原有输出
+/// （实测 C 的原值全部正确，未改其发码）。
+///
+/// 空集语义按文档：`sum -> 0`、`product -> 1`、`min` / `max` / `mean -> null`。
+#[test]
+fn iter_aggregate_terminals_three_way() {
+    let src = r#"print([1, 2, 3].iter().sum())
+print([1, 2, 3].iter().product())
+print([3, 1, 2].iter().min())
+print([3, 1, 2].iter().max())
+print([1, 2, 3].iter().mean())
+print([].iter().sum())
+print([].iter().product())
+print([].iter().min())
+print([].iter().max())
+print([].iter().mean())
+print([1.5, 2.5].iter().sum())
+print([1.5, 2.5].iter().mean())
+print([1, 2, 3].iter().fold(0, (a, x) => a + x))
+print([1, 2, 3].iter().map(x => x * 2).sum())
+print([1, 2, 3, 4].iter().take(2).sum())
+"#;
+    // 解释器基准先钉死：三路一致还不够，**一致地错**也是三路一致。
+    let expected = "6\n6\n1\n3\n2.0\n0\n1\nnull\nnull\nnull\n4.0\n2.0\n6\n12\n3\n";
+    assert_eq!(
+        henosis::eval::run(src).expect("解释器执行失败"),
+        expected,
+        "Iter 聚合终结子的解释器基准变了"
+    );
+    run_three_way("iter-aggregate-terminals", src);
+}
+
+/// `iter.md:19` / `iter.md:24` 的 `takeWhile` 与 `chunk`。
+///
+/// 缺陷原貌：解释器两条都有（它把管道落成 `Step::TakeWhile` / `Step::Chunk`，
+/// 惰性求值），两个原生后端**一律拒绝**（C 报「无法判断该值的 C 类型」，
+/// LLVM 报「尚未支持 %hi_ilist 上的方法」）—— 典型的「一边有一边没有」。
+///
+/// `chunk` 的元素是**列表**（`Iter<List<T>>`）：C / LLVM 原先没有嵌套列表的
+/// 表示（只有 `for` 循环里那条 `emit_chunk_loop` 能消费块），所以两处都补了一个
+/// `hi_illist` = `{ len, hi_ilist *items }`，每块是**复制**而不是指向源数组的切片。
+///
+/// `n <= 0` 在 `iter.md` 里还是「待定」，这里按解释器的实现夹到 1，三路同一条。
+#[test]
+fn iter_takewhile_and_chunk_three_way() {
+    let src = r#"let xs: List<Integer> = [1, 2, 3, 4, 5]
+print(xs.iter().takeWhile(x => x < 3).to(.list))
+print(xs.iter().takeWhile(x => x < 0).to(.list))
+print(xs.iter().takeWhile(x => true).to(.list))
+print([].iter().takeWhile(x => true).to(.list))
+print(xs.iter().chunk(2).to(.list))
+print(xs.iter().chunk(3).to(.list))
+print(xs.iter().chunk(9).to(.list))
+print(xs.iter().chunk(1).to(.list))
+print([].iter().chunk(2).to(.list))
+for block in xs.iter().chunk(2) {
+    print(block.length)
+}
+"#;
+    let expected = "[1, 2]\n[]\n[1, 2, 3, 4, 5]\n[]\n[[1, 2], [3, 4], [5]]\n[[1, 2, 3], [4, 5]]\n[[1, 2, 3, 4, 5]]\n[[1], [2], [3], [4], [5]]\n[]\n2\n2\n1\n";
+    assert_eq!(
+        henosis::eval::run(src).expect("解释器执行失败"),
+        expected,
+        "takeWhile / chunk 的解释器基准变了"
+    );
+    run_three_way("iter-takewhile-chunk", src);
+}
+
+/// **负向实测**：`chunk` 的实参不是整数时，解释器与两个后端都必须明确拒绝。
+///
+/// 缺这条判据时，后端会把 `"x"` 原样塞进 `hi_int size` 形参，clang 报一句
+/// 「incompatible pointer to integer conversion」—— 离根因两跳。
+/// 三边措辞不完全一样（运行期「行号: 消息」vs 编译期报错），只要求命中同一句根因。
+#[test]
+fn iter_chunk_rejects_non_integer_size() {
+    let src = "print([1, 2, 3].iter().chunk(\"x\").to(.list))\n";
+    let error = henosis::eval::run(src).expect_err("解释器必须拒绝非整数块大小");
+    assert!(
+        error.message.contains("chunk 需要整数"),
+        "解释器的措辞变了：{}",
+        error.message
+    );
+    let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
+    let c = henosis::ir_to_c::compile(&mir).expect_err("C 后端必须拒绝非整数块大小");
+    assert!(c.contains("chunk 需要整数"), "C 侧措辞变了：{c}");
+    let ll = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 后端必须拒绝非整数块大小");
+    assert!(ll.contains("chunk 需要整数"), "LLVM 侧措辞变了：{ll}");
+}
