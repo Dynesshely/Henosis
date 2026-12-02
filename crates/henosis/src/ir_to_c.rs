@@ -3547,6 +3547,12 @@ impl Generator {
                 ("hi_slist", "distinct") => {
                     format!("hi_slist_distinct_fields({value}.len, {value}.items)")
                 }
+                // mean -> Number?：空表给 null，非空给浮点平均。可空浮点落成
+                // hi_opt_float——打印器是 9d4aaf7 加的那个，不是把平均值塞回
+                // hi_float 再自己判空。
+                ("hi_ilist", "mean") => {
+                    format!("hi_list_mean_fields({value}.len, {value}.items)")
+                }
                 // `Countable`：`list.md:17` 登记 `xs.isEmpty() -> Boolean`（带括号）。
                 // 两种列表的布局都是 `{ len, items }`，判空只看 `len`——元素类型无关。
                 // 返回类型不用在这里记：判型走 `method_return` → `shared_method_c_type`
@@ -6616,6 +6622,8 @@ impl Generator {
             ("hi_slist", "slice") | ("hi_slist", "concat") | ("hi_slist", "distinct") => {
                 Some("hi_slist")
             }
+            // mean -> Number?：可空浮点，走 hi_opt_float（9d4aaf7 的打印器）。
+            ("hi_ilist", "mean") => Some("hi_opt_float"),
             ("hi_map", "keys") => Some("hi_slist"),
             ("hi_regex *", "isMatch") => Some("int"),
             ("hi_regex *", "findAll") => Some("hi_slist"),

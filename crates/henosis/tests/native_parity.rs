@@ -4069,6 +4069,37 @@ print(s.distinct())
     run_three_way("list-access", src);
 }
 
+/// `list.md` 的 `mean`（第 3 批）：`xs.mean() -> Number?`。
+///
+/// 唯一一个**可空浮点**返回值：空表给 `null`、非空给浮点平均（整数列表也给 `5.0`）。
+/// 落位是 `hi_opt_float` / `%hi_opt_float`——`9d4aaf7` 加的那套打印器，
+/// 不是把平均值塞回 `hi_float` 再自己判空（那样空表会印成 `0.0`）。
+///
+/// LLVM 侧仍走 `_ptr` 出参：可空聚合按值跨语言返回在 Windows x64 上不可靠（0019）。
+/// 判型补在 `method_return`（`Number?` 共享表答 `None`），否则 `mean() ?? …` 判不出左值。
+#[test]
+fn list_mean_runs_three_way() {
+    let src = r#"print([1, 2, 3].mean())
+print([1, 2, 3, 4].mean())
+print([1, 2].mean())
+print([].mean())
+print([5].mean())
+let xs = [1, 2, 3]
+print(xs.mean() ?? 0.0)
+print(xs.mean() ?? 0)
+let empty: List<Integer> = []
+print(empty.mean())
+print(empty.mean() ?? 0.0)
+"#;
+    // 解释器基准先钉死：三路一致还不够，**一致地错**也是三路一致。
+    let expected = "2.0\n2.5\n1.5\nnull\n5.0\n2.0\n2.0\nnull\n0.0\n";
+    assert_eq!(
+        henosis::eval::run(src).expect("解释器执行失败"),
+        expected,
+        "mean 的解释器基准变了"
+    );
+    run_three_way("list-mean", src);
+}
 /// `product` / `mean` 只接数值列表：字符串列表在解释器是**运行期**拒绝
 /// （"product 需要整数列表" / "mean 需要数值列表"），两个后端在编译期就拒绝，
 /// 措辞照抄解释器——四路同一个结论，不是「后端没做」。
