@@ -8881,10 +8881,32 @@ impl<'a> Generator<'a> {
         if Self::is_duration_parse_call(scrutinee) {
             return true;
         }
-        let Value::Load(crate::ir::Place::Slot(slot)) = scrutinee else {
+        let Value::Load(place) = scrutinee else {
             return false;
         };
-        self.slot_duration_result.contains(&slot.0)
+        self.duration_ok_place(place)
+    }
+
+    /// 「这个位置的结果聚合，Ok 载荷是 Duration」——**按声明事实判**。
+    ///
+    /// 两个来源，与 C 侧 `ir_to_c::result_value_ctype` 逐条对应：
+    /// 1. `slot_duration_result`：声明点登记过（`let p = Duration.parse(s)`，
+    ///    以及 `?` 的临时槽——它的 `Decl` 就是那条内建调用，见 `emit_decl`）；
+    /// 2. MIR 槽类型写着 `Result<Duration, …>`（用户函数的返回类型）。
+    ///
+    /// 位置不是槽时一律 `false`：不按值形态猜。
+    fn duration_ok_place(&self, place: &crate::ir::Place) -> bool {
+        let crate::ir::Place::Slot(slot) = place else {
+            return false;
+        };
+        if self.slot_duration_result.contains(&slot.0) {
+            return true;
+        }
+        matches!(
+            self.slot_mir_types.get(&slot.0),
+            Some(Ty::Result(ok, _))
+                if matches!(&**ok, Ty::Named(name) if name == "Duration")
+        )
     }
 
     /// Json 无类型树分支的载荷绑定：`JsonObject(fields)` / `JsonString(text)` …
@@ -9728,6 +9750,32 @@ impl<'a> Generator<'a> {
                     ));
                     return Ok((out, "i64".to_string()));
                 }
+            }
+        }
+        // `d = Duration.parse(s)?` 取 Ok 载荷：`%hi_result` 的第 1 字段是**裸 `i64`**，
+        // 而 `%hi_duration` 是 `{ i64 }` 聚合——**形状不同**，必须在这里包一层。
+        //
+        // 与 C 侧 `ir_to_c::result_value_ctype` 是同一条判据的两种输出：那边
+        // `hi_duration` 与 `hi_int` 是同一个 typedef，只要**名字**对；这边连形状
+        // 都不一样，光取名不够。漏了它就是「`i64` 上的方法 `to`」。
+        //
+        // 判据与 `switch` 的载荷绑定（`duration_result_subject`）**同一份**：
+        // 声明点登记过「Ok 载荷是 Duration」。不按值形态猜。
+        if let Place::Field(base, name) = place {
+            if name == "value" && self.duration_ok_place(base) {
+                let (base_pointer, base_ty) = self.emit_place_address(base)?;
+                if base_ty == "%hi_result" {
+                    let (pointer, _) = self.field_address(&base_pointer, "%hi_result", "value")?;
+                    let raw = self.load_slot("i64", &pointer);
+                    let wrapped =
+                        self.build_aggregate("%hi_duration", &[(0, "i64".to_string(), raw)]);
+                    return Ok((wrapped, "%hi_duration".to_string()));
+                }
+                // 聚合不是 `%hi_result`：Ok 载荷在结构体里本来就带着类型，照常读。
+                // 地址已经取过，直接用——重取一遍会重复发射指令。
+                let (pointer, ty) = self.field_address(&base_pointer, &base_ty, name)?;
+                let value = self.load_slot(&ty, &pointer);
+                return Ok((value, ty));
             }
         }
         let (pointer, ty) = self.emit_place_address(place)?;
@@ -12392,7 +12440,15 @@ fn result_aggregate_of_tys(ok: &Ty, err: &Ty) -> &'static str {
         Ty::Num => "%hi_fresult",
         Ty::Named(name) => match name.as_str() {
             "DateTime" => "%hi_dt_result",
-            "Duration" => "%hi_duration_result",
+            // `Result<Duration, …>` 落回 `%hi_result`：**没有** `%hi_duration_result`
+            // 这个聚合（类型前导里只有 `%hi_result` / `%hi_dt_result` … 七种 + 时间）。
+            // 以前这里写的是 `%hi_duration_result`——一个**不存在的类型名**，
+            // 声明到它上面的槽会让 clang 报「Unknown type name」。
+            // `result_aggregate_of_text` 对同一条签名给的也是 `%hi_result`
+            // （见那条注释：Duration 的载荷与 `%hi_result` 第 1 字段同为 i64），
+            // 两处必须是同一个答案。载荷按声明类型包成 `%hi_duration` 的那一步
+            // 在 `switch` 的载荷绑定 / `?` 的取值处做（见 `emit_place_read`）。
+            "Duration" => "%hi_result",
             "Regex" => "%hi_regex_result",
             "Json" => "%hi_json_result",
             _ => "%hi_result",

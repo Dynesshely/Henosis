@@ -4747,3 +4747,26 @@ fn printing_record_result_stays_rejected() {
     let ll = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 后端必须拒绝打印记录 Result");
     assert!(ll.contains("请先用 switch"), "LLVM 侧措辞变了：{ll}");
 }
+
+/// `?` 剥出的 Ok 载荷必须**按声明类型细化**：`Result<Duration, TimeError>` 的
+/// Ok 载荷是 `hi_duration`（`long long`），与 `hi_result.value` 的 `hi_int`
+/// **同形但不同名**——方法分派按类型名查表，绑成 `hi_int` 就是
+/// 「`hi_int` 上的方法 `to`」。
+///
+/// 回归背景（2026-12-03）：`lower_try` 把 `?` 的临时槽声明成占位的
+/// `Ty::Named("Result")`——一个**不带载荷的**名字，于是「哪一种 Result」在
+/// 下降期就丢了。收起这一条的是两件事：临时槽的 `ty` 写成被传播表达式的真实
+/// `Ty::Result(ok, err)`（`lower_try`），以及读 `.value` 时按声明事实细化
+/// （C 的 `result_value_ctype` / LLVM 的 `emit_place_read`）。
+const TRY_DURATION_PAYLOAD: &str = r#"fn p(s: Text) -> Result<Integer, TimeError> {
+    let d = Duration.parse(s)?
+    Ok(d.to(.minutes))
+}
+
+print(p("PT2H"))
+"#;
+
+#[test]
+fn try_duration_payload_runs_three_way() {
+    run_three_way("try-duration", TRY_DURATION_PAYLOAD);
+}
