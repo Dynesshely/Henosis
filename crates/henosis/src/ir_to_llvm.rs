@@ -9585,6 +9585,30 @@ impl<'a> Generator<'a> {
                 ));
                 Ok((out, "i32".to_string()))
             }
+            // `.indexOf(p) -> Integer?`：**grapheme 下标**，找不到给「无值」。
+            // 可空聚合走 `_ptr` 出参（0019），再自己装 `%hi_opt_int`——
+            // 与 `%hi_ilist.get` 逐字同形，不是 -1 哨兵。
+            ("i8*", "indexOf") => {
+                let needle = self.method_arg(args, 0, "indexOf 需要一个子串实参")?;
+                let has = self.out_param("i32");
+                let value = self.out_param("i64");
+                self.declare("declare void @hi_str_index_of_ptr(i8*, i8*, i32*, i64*)");
+                self.line(format!(
+                    "call void @hi_str_index_of_ptr(i8* {receiver_code}, i8* {needle}, i32* {has}, i64* {value})"
+                ));
+                let found = self.load_slot("i32", &has);
+                let payload = self.load_slot("i64", &value);
+                Ok((
+                    self.build_aggregate(
+                        "%hi_opt_int",
+                        &[
+                            (0, "i32".to_string(), found),
+                            (1, "i64".to_string(), payload),
+                        ],
+                    ),
+                    "%hi_opt_int".to_string(),
+                ))
+            }
             // `Err(e)` 绑定的 `e` 就是文本本身（C 后端同口径），`message()` 恒等。
             ("i8*", "message") => Ok((receiver_code, "i8*".to_string())),
             // `JsonError` 的 `message()`：就是它的 `message` 字段（C 侧同一张表）。

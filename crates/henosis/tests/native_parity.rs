@@ -4393,3 +4393,38 @@ true
     );
     run_three_way("text-search", src);
 }
+
+/// `text.md:26` 的 `indexOf(p) -> Integer?`：**grapheme 下标**，找不到是 `null`。
+///
+/// 落法是可空整数 `hi_opt_int` / `%hi_opt_int`（两个字段：有没有值、载荷）——
+/// **不是 -1 之类的哨兵**：哨兵会把「找不到」和「真下标」混成一个值，
+/// `?? ` 也就没法把右值取出来。
+///
+/// 判型必须手写一条（文档的 `Integer?` 在共享表里一律答 `None`），
+/// 否则 `i ?? -1` 判不出左值是可选值、右值被丢掉。
+#[test]
+fn text_index_of_runs_three_way() {
+    let src = r#"let s = "hello"
+print(s.indexOf("ll"))
+print(s.indexOf("l"))
+print(s.indexOf("xyz"))
+print(s.indexOf(""))
+print(s.indexOf("hello"))
+print("héllo".indexOf("llo"))
+print("héllo".indexOf("é"))
+print("".indexOf("a"))
+print(s.indexOf("xyz") ?? -1)
+print(s.indexOf("ll") ?? -1)
+let i: Integer? = s.indexOf("l")
+print(i)
+print(i ?? 0)
+"#;
+    // 解释器基准先钉死：三路一致还不够，**一致地错**也是三路一致。
+    let expected = "2\n2\nnull\n0\n0\n2\n1\nnull\n-1\n2\n2\n2\n";
+    assert_eq!(
+        henosis::eval::run(src).expect("解释器执行失败"),
+        expected,
+        "indexOf 的解释器基准变了"
+    );
+    run_three_way("text-index-of", src);
+}
