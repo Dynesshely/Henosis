@@ -4770,3 +4770,99 @@ print(p("PT2H"))
 fn try_duration_payload_runs_three_way() {
     run_three_way("try-duration", TRY_DURATION_PAYLOAD);
 }
+
+/// `?` 的**跨聚合隐式向上转型**（`docs/decisions/0004-syntax-baseline.md:202`）。
+///
+/// `DateTime.parse` / `Json.parse` / `Regex.compile` 的 Err 聚合分别是
+/// `hi_dt_result` / `hi_json_result` / `hi_regex_result`，而
+/// `fn f() -> Result<Integer, Text>` 的返回聚合由 **Ok 载荷**决定 = `hi_result`。
+///
+/// 改写前两个后端都在 `PropagateIfErr` 处明确报错（「`?` 传播类型与函数返回
+/// 类型不一致」）——那是**比文档更严的第二道闸**：相容性归 `check` 的 `is_sub`
+/// 判，后端只该负责「放行之后怎么搬」。注意这跟「错误类型怎么写」无关：
+/// `Result<Integer, TimeError>` 一样是 `hi_result`，照样撞。
+///
+/// Regex 那一支刻意写成 `if … then 1 else 0`：`Result<Boolean, _>` 的 **打印**
+/// 另有一处独立缺陷（C/LLVM 印 `Ok(1)`、解释器印 `Ok(true)`，与 `?` 无关，
+/// 见 `bool_payload_of_result_prints_as_integer`），不掺进这条用例。
+const TRY_CROSS_AGGREGATE_PAYLOAD: &str = r#"fn f() -> Result<Integer, Text> {
+    let t = DateTime.parse("2026-11-23T01:30:05Z")?
+    Ok(t.year())
+}
+
+fn g() -> Result<Integer, Text> {
+    let j = Json.parse("[1]")?
+    Ok(j.length)
+}
+
+fn h() -> Result<Integer, Text> {
+    let r = Regex.compile("a+")?
+    Ok(if r.isMatch("xa") then 1 else 0)
+}
+
+print(f())
+print(g())
+print(h())
+"#;
+
+#[test]
+fn try_cross_aggregate_payload_runs_three_way() {
+    run_three_way("try-cross-payload", TRY_CROSS_AGGREGATE_PAYLOAD);
+}
+
+/// 跨聚合转型走的是**失败路径**：只搬 `is_err` 与 `error`，其余字段零初始化。
+///
+/// 成功路径压根不进那条分支，所以单靠上一条测不出「错误文本搬对没有」。
+/// 这一条同时钉住三件事：`is_err` 是 1、`error` 文本逐字相同、
+/// 目标聚合比源聚合少字段（`JsonError` 的 path / position）时**不越界写**。
+const TRY_CROSS_AGGREGATE_ERROR: &str = r#"fn badDuration(s: Text) -> Result<Integer, Text> {
+    let d = Duration.parse(s)?
+    Ok(0)
+}
+
+fn badTime() -> Result<Integer, Text> {
+    let t = DateTime.parse("nope")?
+    Ok(0)
+}
+
+fn badJson() -> Result<Integer, Text> {
+    let j = Json.parse("nope")?
+    Ok(0)
+}
+
+print(badDuration("not a duration"))
+print(badTime())
+print(badJson())
+"#;
+
+#[test]
+fn try_cross_aggregate_error_carries_the_text_three_way() {
+    run_three_way("try-cross-error", TRY_CROSS_AGGREGATE_ERROR);
+}
+
+/// 记录一处**与本任务无关、但会挡住「三路一致」**的既有缺陷：
+/// `Result<Boolean, E>` 的 Ok 载荷打印，C / LLVM 印 `Ok(1)`、解释器印
+/// `Ok(true)`。判据来自**声明类型**（Boolean），而结果聚合只带 `hi_int` 载荷，
+/// 打印器一律按整数走——修它要动运行时打印入口（`runtime.rs` /
+/// `cbackend_runtime.c`），不在本任务的改写范围里。
+///
+/// 这条测试**钉住现状**，谁修好了会在这里变红，提醒把它改成三路一致。
+#[test]
+fn bool_payload_of_result_prints_as_integer() {
+    const SRC: &str = r#"fn h() -> Result<Boolean, Text> {
+    Ok(true)
+}
+
+print(h())
+"#;
+    assert_eq!(
+        henosis::eval::run(SRC).expect("解释器执行失败"),
+        "Ok(true)\n"
+    );
+    let mir = henosis::lower::lower_source(SRC).expect("下降到 MIR 失败");
+    let c_source = henosis::ir_to_c::compile(&mir).expect("C 后端生成失败");
+    assert!(
+        c_source.contains("hi_print_result"),
+        "C 侧打印入口变了，这条钉住的现状要重看：\n{c_source}"
+    );
+}
