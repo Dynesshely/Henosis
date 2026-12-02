@@ -9572,7 +9572,7 @@ impl<'a> Generator<'a> {
             // 子串（`text.md:23-25`），与 C 侧同一份运行时。返回语言层 Boolean，
             // LLVM 侧就是 `i32`（与 `isEmpty` 同一个表示）。
             ("i8*", "startsWith" | "endsWith" | "contains") => {
-                let needle = self.method_arg(args, 0, "需要有一个字符串实参")?;
+                let needle = self.method_arg(args, 0, "需要字符串参数")?;
                 let function = match name {
                     "startsWith" => "hi_str_starts_with",
                     "endsWith" => "hi_str_ends_with",
@@ -9589,7 +9589,7 @@ impl<'a> Generator<'a> {
             // 可空聚合走 `_ptr` 出参（0019），再自己装 `%hi_opt_int`——
             // 与 `%hi_ilist.get` 逐字同形，不是 -1 哨兵。
             ("i8*", "indexOf") => {
-                let needle = self.method_arg(args, 0, "indexOf 需要一个子串实参")?;
+                let needle = self.method_arg(args, 0, "indexOf 需要字符串参数")?;
                 let has = self.out_param("i32");
                 let value = self.out_param("i64");
                 self.declare("declare void @hi_str_index_of_ptr(i8*, i8*, i32*, i64*)");

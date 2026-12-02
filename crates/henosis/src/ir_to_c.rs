@@ -3497,15 +3497,28 @@ impl Generator {
                 // `.startsWith(p)` / `.endsWith(p)` / `.contains(p)`：字面前缀 / 后缀 /
                 // 子串（`text.md:23-25`）。返回语言层 Boolean → C 的 `int`
                 // （共享表按文档的 `Boolean` 已经给出 `int`，这里只补发码）。
-                ("const char*", "startsWith") => {
-                    format!("hi_str_starts_with({value}, {arg0})")
+                // 缺实参时**明确报错**：直接拼出来的是 `hi_str_starts_with(a, )`，
+                // clang 只会说「expected expression」，离根因很远（与 replace 同一条约定）。
+                ("const char*", method @ ("startsWith" | "endsWith" | "contains")) => {
+                    if args.is_empty() {
+                        return Err(format!("{method} 需要字符串参数"));
+                    }
+                    let function = match method {
+                        "startsWith" => "hi_str_starts_with",
+                        "endsWith" => "hi_str_ends_with",
+                        _ => "hi_str_contains",
+                    };
+                    format!("{function}({value}, {arg0})")
                 }
-                ("const char*", "endsWith") => format!("hi_str_ends_with({value}, {arg0})"),
-                ("const char*", "contains") => format!("hi_str_contains({value}, {arg0})"),
                 // `.indexOf(p)`（`text.md:26`）：返回 `Integer?`——**可空整数**，
                 // 找不到是 `null`，绝不是 -1 哨兵。落 `hi_opt_int`（判型见
                 // `method_return` 的手写条目：文档的 `Integer?` 共享表答 None）。
-                ("const char*", "indexOf") => format!("hi_str_index_of({value}, {arg0})"),
+                ("const char*", "indexOf") => {
+                    if args.is_empty() {
+                        return Err("indexOf 需要字符串参数".to_string());
+                    }
+                    format!("hi_str_index_of({value}, {arg0})")
+                }
                 // `.slice(from, to)`（`text.md:17`）：**grapheme 下标、左闭右开**，
                 // 不是字节下标。省略 `to` 切到末尾：用 has_to 标志告诉运行时，
                 // 不能拿 -1 当哨兵（显式 -1 在解释器里给空串）。
