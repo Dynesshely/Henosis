@@ -172,12 +172,6 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
         ("mapValues", "m.mapValues(f: (V) => V2) -> Map<K, V2>", false),
         ("from", "Map.from(entries: List<MapEntry<K, V>>) -> Map<K, V>", true),
     ]),
-    ("Match", &[
-        ("value", "m.value -> String", false),
-        ("group", "m.group(name: String) -> String?", false),
-        ("groups", "m.groups -> List<String?>", false),
-        ("span", "m.span -> (Integer, Integer)", false),
-    ]),
     ("Math", &[
         ("Constants.Pi", "Math.Constants.Pi: Number", true),
         ("Constants.E", "Math.Constants.E: Number", true),
@@ -231,10 +225,10 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
         ("exit", "process.exit(code: Integer) -> None", true),
     ]),
     ("Regex", &[
-        ("compile", "Regex.compile(pattern: String, flags: List<Regex.flags> = []) -> Result<Regex, RegexError>", true),
+        ("compile", "Regex.compile(pattern: String) -> Result<Regex, RegexError>", true),
         ("isMatch", "r.isMatch(s: String) -> Boolean", false),
-        ("first", "r.first(s: String) -> Match?", false),
-        ("all", "r.all(s: String) -> List<Match>", false),
+        ("find", "r.find(s: String) -> String?", false),
+        ("findAll", "r.findAll(s: String) -> List<String>", false),
         ("replace", "r.replace(s: String, with: String) -> String", false),
         ("split", "r.split(s: String) -> List<String>", false),
         ("escape", "Regex.escape(s: String) -> String", true),

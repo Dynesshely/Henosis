@@ -2999,7 +2999,8 @@ mod tests {
         let src = "fn f() {\n    Regex.\n}\n";
         let items = after(src, "Regex.");
         let names = labels(&items);
-        for expected in ["compile", "escape", "isMatch", "first", "all", "replace", "split"] {
+        // `find` / `findAll` 是实际实现名（见 `docs/decisions/0010` 与 `regexrt.rs`）。
+        for expected in ["compile", "escape", "isMatch", "find", "findAll", "replace", "split"] {
             assert!(names.contains(&expected.to_string()), "Regex. 缺 {expected}: {names:?}");
         }
         // 同文件里 Match 的成员与别的模块的成员都不能混进来。
@@ -3958,21 +3959,25 @@ mod tests {
         assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
     }
 
-    /// 标准库静态成员：Regex.compile 逐个参数给占位。
+    /// 标准库静态成员：Json.serialize 逐个参数给占位。
+    ///
+    /// 这里原本用 `Regex.compile(pattern, flags)`——但 `flags` 从来就没实现过
+    /// （`regexrt::compile` 只接一个 pattern），文档 2026-12-02 已把它去掉。
+    /// `Json.serialize` 的 `indent` 是**真正有默认值且生效**的那个，用它当样本更实。
     #[test]
     fn stdlib_static_member_carries_parameter_placeholders() {
-        let item = find(&after("let r = Regex.comp", "Regex.comp"), "compile");
-        assert_eq!(item.insert_text, "compile(${1:pattern}, ${2:flags})");
+        let item = find(&after("let s = Json.serial", "Json.serial"), "serialize");
+        assert_eq!(item.insert_text, "serialize(${1:v}, ${2:indent})");
         assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
     }
 
     /// 带默认值的参数仍占一个位，但默认值本身不进插入文本。
     #[test]
     fn stdlib_default_value_parameter_is_still_a_placeholder() {
-        let items = after("let r = Regex.comp", "Regex.comp");
-        let compile = items.iter().find(|item| item.label == "compile").unwrap();
-        assert!(compile.insert_text.contains("${2:flags}"), "{}", compile.insert_text);
-        assert!(!compile.insert_text.contains('='), "{}", compile.insert_text);
+        let items = after("let s = Json.serial", "Json.serial");
+        let serialize = items.iter().find(|item| item.label == "serialize").unwrap();
+        assert!(serialize.insert_text.contains("${2:indent}"), "{}", serialize.insert_text);
+        assert!(!serialize.insert_text.contains('='), "{}", serialize.insert_text);
     }
 
     /// 无参成员：abs() 而不是 abs。
@@ -4067,10 +4072,12 @@ mod tests {
     /// 实参位置：已经写过的标签不重复补。
     #[test]
     fn stdlib_call_argument_position_skips_written_labels() {
-        let src = "let r = Regex.compile(pattern: \"a\", ";
-        let items = after(src, "pattern: \"a\", ");
-        assert_eq!(labels(&items), vec!["flags"]);
-        assert_eq!(items[0].insert_text, "flags: ${1}");
+        // 用 `Json.serialize(v, indent)`：两个参数都真实存在。
+        // 这里原先是 `Regex.compile(pattern, flags)`，但 `flags` 从未实现、已从文档去掉。
+        let src = "let s = Json.serialize(v: 1, ";
+        let items = after(src, "v: 1, ");
+        assert_eq!(labels(&items), vec!["indent"]);
+        assert_eq!(items[0].insert_text, "indent: ${1}");
     }
 
     /// 签名解析：只按顶层逗号切分，泛型/默认值/函数类型都算同一个参数。
