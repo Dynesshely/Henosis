@@ -102,6 +102,29 @@ pub fn result_payloads(text: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// `Result<Ok, Err>` 的两个载荷原文 → 后端无关的 `Ty::Result`。
+///
+/// 只给「下降期必须知道**被传播表达式**的结果类型」的地方用（`lower_try`）——
+/// `?` 的临时槽以前写成占位的 `Ty::Named("Result")`，载荷信息在那里就丢了，
+/// 后端只能各猜一次。这里把文档签名（共享事实源）直接翻成 `Ty`。
+///
+/// **`Json.parse` 的 Ok 在文档里是裸 `T`**（`Result<T, JsonError>`）：那是
+/// 「树」的泛化写法，运行时给的始终是 `Json` 句柄（C 的 `hi_json_result` /
+/// LLVM 的 `%hi_json_result`）。全库只有这一条签名用 `T`（见
+/// `every_stdlib_member_has_a_return_type` 扫的同一张表），所以在这里按 `Json`
+/// 落地；否则 `Ty::Named("T")` 会在后端选出一个不存在的聚合。
+pub fn result_ty_of_texts(ok: &str, err: &str) -> Ty {
+    Ty::Result(Box::new(payload_ty_of_text(ok.trim())), Box::new(payload_ty_of_text(err.trim())))
+}
+
+/// 单个载荷原文 → `Ty`（`T` 是 `Json` 的泛化写法，见 `result_ty_of_texts`）。
+fn payload_ty_of_text(text: &str) -> Ty {
+    if text == "T" {
+        return Ty::Named("Json".to_string());
+    }
+    ty_of_return_text(text)
+}
+
 /// C 后端的类型名 → `docs/stdlib` 里的类型名。
 ///
 /// 两个后端的类型推断都以**自己的表示**为索引（`const char*` / `hi_ilist`），

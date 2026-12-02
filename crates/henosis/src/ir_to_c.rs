@@ -3153,6 +3153,16 @@ impl Generator {
                             // → `hi_ilist $then = hi_slist_from(...);`，C 侧两者都编译不过，
                             // 而 LLVM 腿正常）。2026-11-29 改成「推不出来就报错」。
                             let ty = self.sequence_decl_ctype(name, ty, init.as_ref())?;
+                            // `? d = Duration.parse(s)?` 的临时槽：声明点就是这里，
+                            // 「Ok 载荷是 Duration」必须在这里登记——普通 `Stmt::Decl`
+                            // 那条路（`emit_stmt` 的 Decl 分支）登记过，Sequence 的
+                            // 前导块不走它。与 `ir_to_llvm::emit_decl` 的同名登记同源
+                            // （那边就在 emit_decl 里按 `is_duration_parse_call` 登记）。
+                            if let Some(init) = init {
+                                if Self::is_duration_parse_call(init) {
+                                    self.slot_duration_result.insert(slot.0);
+                                }
+                            }
                             // 可空目标：初值落成聚合（与普通 `Stmt::Decl` 同一份转换）。
                             let code = self.coerce_to_ctype(&ty, init.as_ref(), code)?;
                             self.slot_types.insert(slot.0, ty.clone());
@@ -5215,7 +5225,7 @@ impl Generator {
         // 在这里把它答成 `hi_json_error` 会让「能生成」与「判型」两处说法不一。
         if Self::is_result_type(&base_ty) {
             return match name.as_str() {
-                "value" => Some(Self::result_payload_ctype(&base_ty).to_string()),
+                "value" => Some(self.result_value_ctype(base, &base_ty)),
                 "text" => Some("const char*".to_string()),
                 "error" => Some("const char*".to_string()),
                 "is_err" => Some("int".to_string()),
@@ -6871,6 +6881,39 @@ impl Generator {
             }
             _ => "hi_result",
         }
+    }
+
+    /// 结果聚合 `value` 字段（Ok 载荷）的 C 类型。
+    ///
+    /// `hi_result` 的该字段是 `hi_int`，而 `Result<Duration, TimeError>` 的 Ok
+    /// 载荷是 `hi_duration`——两者是 **同一个底层类型的不同名字**，方法分派
+    /// 却按类型名查表（`d.to(.minutes)`）。所以「这个槽声明的是哪一种 Result」
+    /// 必须在读字段时用上，否则 `? d = Duration.parse(s)?` 会报
+    /// 「`hi_int` 上的方法 `to`」。
+    ///
+    /// 判据是**声明事实**，两个来源都不猜：
+    /// 1. `slot_duration_result`——声明点（`let p = Duration.parse(s)` 或 `?`
+    ///    的临时槽）登记过「Ok 载荷是 Duration」；
+    /// 2. `slot_mir_types` 里写着 `Result<Duration, …>`（用户函数返回类型）。
+    ///
+    /// 其余一律走 `result_payload_ctype`（聚合名本身已经带着载荷的那一族）。
+    fn result_value_ctype(&self, base: &Place, base_ty: &str) -> String {
+        // 只有 `hi_result` 需要细化：别的聚合（`hi_dt_result` / `hi_json_result` …）
+        // 的字段类型就写在结构体上，读出来天然是对的。
+        if base_ty == "hi_result" {
+            if let Place::Slot(slot) = base {
+                let duration_ok = self.slot_duration_result.contains(&slot.0)
+                    || self
+                        .slot_mir_types
+                        .get(&slot.0)
+                        .and_then(Self::duration_ok_payload)
+                        .is_some();
+                if duration_ok {
+                    return "hi_duration".to_string();
+                }
+            }
+        }
+        Self::result_payload_ctype(base_ty).to_string()
     }
 
     /// `Result<Duration, TimeError>` 的 Ok 载荷在 C 里的类型名。

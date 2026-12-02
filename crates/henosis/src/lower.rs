@@ -4057,6 +4057,15 @@ impl<'a> Lowerer<'a> {
             .first()
             .ok_or_else(|| self.err(node, "? 缺少被传播的表达式"))?;
         let result_value = self.lower_value(inner)?;
+        // 临时槽的**声明类型**：被传播表达式的结果类型（`Result<Ok, Err>`）。
+        //
+        // 以前这里写死 `Ty::Named("Result")`——那是个**不带载荷的占位名**，
+        // 于是「哪一种 Result」（`hi_result` / `hi_dt_result` / `hi_json_result` …）
+        // 在下降期就丢了，两个后端各自按初值 / 按自己的表再猜一次。
+        // `Result<Duration, TimeError>` 的 Ok 载荷是 `hi_duration`，与 `hi_result`
+        // 的 `value`（`hi_int`）**同形不同名**，猜的代价就是
+        // 「`hi_int` 上的方法 `to`」——类型信息该在产生它的地方保住。
+        let result_ty = Self::propagated_result_ty(&result_value);
         // 临时槽承载中间结果：既要检查 is_err，又要取值。
         //
         // 名字用 `hi_t` 前缀：与旧路径的 temp 空间一致，c-diff 的临时符号规范化也认得它
@@ -4068,7 +4077,7 @@ impl<'a> Lowerer<'a> {
             Stmt::Decl {
                 slot,
                 name: temp_name,
-                ty: Ty::Named("Result".to_string()),
+                ty: result_ty,
                 mutable: false,
                 init: Some(result_value),
                 origin: self.origin_of(inner),
@@ -4088,6 +4097,33 @@ impl<'a> Lowerer<'a> {
             ))),
             origin: self.origin_of(node),
         })
+    }
+
+    /// `expr?` 里被传播表达式的**结果类型**（写进临时槽的声明类型）。
+    ///
+    /// 只有内建调用问得到：`docs/stdlib` 的签名是共享事实源
+    /// （`stdlib_types::member_return_text`），`Result<Ok, Err>` 两个载荷都写得出来。
+    /// 用户函数调用的返回类型不在这条路上取——它已经在
+    /// `fill_slot_types` 的第二遍里按 `Function::ret` 登记过了（那是声明事实的
+    /// 另一条来路，不必在这里再推一遍）。
+    ///
+    /// 问不出结果类型时退回原来的占位名 `Ty::Named("Result")`：**信息没有就不编**，
+    /// 让后端按初值形态判决（与改动前逐字一致）。
+    fn propagated_result_ty(value: &Value) -> Ty {
+        let Value::Call {
+            callee: crate::ir::Callee::Builtin { owner, name },
+            ..
+        } = value
+        else {
+            return Ty::Named("Result".to_string());
+        };
+        let Some(text) = crate::stdlib_types::member_return_text(owner, name) else {
+            return Ty::Named("Result".to_string());
+        };
+        let Some((ok, err)) = crate::stdlib_types::result_payloads(text) else {
+            return Ty::Named("Result".to_string());
+        };
+        crate::stdlib_types::result_ty_of_texts(ok, err)
     }
 
     /// `call(...) by ref`：整次调用的实参都是 Ref。
