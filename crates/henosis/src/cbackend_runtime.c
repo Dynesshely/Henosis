@@ -504,6 +504,14 @@ hi_int hi_time_unix_millis(hi_int seconds) {
     return seconds * 1000;
 }
 
+/* ---- LLVM 侧的字符串长度桥 ----
+ * `rt_time_zone_offset_or_fail` / `rt_time_zone_text` 这族入口要 (指针, 长度)，
+ * 而 LLVM 后端拿到的是裸 `i8*`（没有长度字段）。C 侧有 `strlen` 可用，
+ * LLVM 侧就经这一个函数把长度算出来——**不**在生成侧另写一份字符串遍历。 */
+hi_int hi_str_len(const char *text) {
+    return (hi_int)strlen(text ? text : "");
+}
+
 /* ---- DateTime / Duration 的打印 ----
  * 与解释器 Value::Display 逐字节一致：
  *   DateTime { unixMillis: 1, offsetMinutes: 2 }

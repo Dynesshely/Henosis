@@ -3671,9 +3671,26 @@ impl Generator {
                     self.used_time = true;
                     format!("hi_time_part({value}, {})", crate::time::PART_WEEKDAY)
                 }
+                // `t.at(zone)`：只换呈现偏移，瞬时不变。实参是**文本表达式**
+                // （`"+08:00"` / `"UTC"` / IANA 名）。IANA 名在原生后端明确失败
+                // （`hi_time_at` → `rt_time_zone_offset` 给文案后 `exit(1)`），
+                // 不静默当成 UTC——见 `time.md` 的「原生后端边界」。
+                ("hi_datetime", "at") => {
+                    self.used_time = true;
+                    format!("hi_time_at({value}, {arg0})")
+                }
+                // `t.unixMillis()` 是方法形态；`t.unixMillis` / `t.unix` 是**属性**
+                // （不带括号），走 `emit_place` 的字段分支，不在这里。
+                // `t.toIso(zulu: Boolean = false)`：缺省 `false` 走 `hi_time_iso`
+                // （UTC 写 `+00:00`）；给了实参走 `hi_time_iso_mode`，
+                // 与 LLVM 侧 `FORMAT_ISO` / `FORMAT_ISO_Z` 的 `select` 同一条判据。
                 ("hi_datetime", "toIso") => {
                     self.used_time = true;
-                    format!("hi_time_iso({value})")
+                    if args.is_empty() {
+                        format!("hi_time_iso({value})")
+                    } else {
+                        format!("hi_time_iso_mode({value}, {arg0})")
+                    }
                 }
                 // `t.part(.year)`：选项名 → Part 的 ABI 编号（与 `t.year()` 同一个运行时符号）。
                 // 实参是 DotName，在 MIR 里是 `Literal::Text("year")`（可能带引号）。
@@ -5153,6 +5170,20 @@ impl Generator {
                 "text" => Some("const char*".to_string()),
                 "error" => Some("const char*".to_string()),
                 "is_err" => Some("int".to_string()),
+                _ => None,
+            };
+        }
+        // `hi_datetime` 的**派生属性**（`t.zone` / `t.unix` / `t.unixMillis`）：
+        // 它们不是存储字段，取值要走运行时函数（见 `emit_place` 的同一张表）。
+        //
+        // 缺这一支时判型阶会说「不知道」，而生成侧其实拼得出
+        // `hi_time_zone_name(t)`——两处各少一条就是「能生成但判不出类型」。
+        // `offsetMinutes` / `unixMillis` 是存储字段，C 里就是那两个成员。
+        if base_ty == "hi_datetime" {
+            return match name.as_str() {
+                "zone" => Some("const char*".to_string()),
+                "unix" | "unixMillis" => Some("hi_int".to_string()),
+                "offsetMinutes" => Some("hi_int".to_string()),
                 _ => None,
             };
         }
@@ -9393,6 +9424,30 @@ impl Generator {
                             self.unbox_value(&value_ty, &format!("{entry}.value"))?;
                         return Ok(format!("({unboxed})"));
                     }
+                }
+                // 标准库具名类型的**派生属性**：`t.zone` / `t.unix` / `t.unixMillis`。
+                //
+                // 它们**不是** `hi_datetime` 的存储字段——C 里只有 `unix_millis` 与
+                // `offset_minutes` 两个字段，其余是运行时算出来的。与解释器
+                // `eval.rs` 的两个特判（`DateTime.zone` / `DateTime.unix`）同一口径。
+                //
+                // 以前这里没有这一支：`t.zone` 直发成 `t.zone`，clang 报
+                // `no member named 'zone' in 'hi_datetime'`——报错指向 C 代码，
+                // 而根因是「派生属性没有落地」。
+                //
+                // 判型侧（`field_ctype`）有同一张表，两处必须逐条对应。
+                if self.place_ctype(base).as_deref() == Some("hi_datetime") {
+                    let handle = self.emit_place(base)?;
+                    self.used_time = true;
+                    return match name.as_str() {
+                        "zone" => Ok(format!("hi_time_zone_name({handle})")),
+                        "unix" => Ok(format!("hi_time_unix_seconds({handle})")),
+                        "unixMillis" => Ok(format!("{handle}.unix_millis")),
+                        "offsetMinutes" => Ok(format!("{handle}.offset_minutes")),
+                        other => Err(format!(
+                            "DateTime 没有属性 `{other}`（派生属性只有 zone / unix / unixMillis / offsetMinutes）"
+                        )),
+                    };
                 }
                 // JSON 无类型树句柄：`fields.length` 落成 `hi_json_length_value(fields)`。
                 //
