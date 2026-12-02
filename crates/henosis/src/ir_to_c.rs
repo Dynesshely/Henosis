@@ -277,6 +277,36 @@ pub(crate) fn json_kind_of(name: &str) -> Option<JsonKind> {
     }
 }
 
+/// **标准库具名类型**（`DateTime` / `Duration` / `Json` / `Regex`）在 C 侧的表示。
+///
+/// 这张表与本模块的 `param_ctype` 是**两个先后步骤**，不是两套判据：
+///
+/// 1. `param_ctype` 先查用户布局（`class_layouts` / `record_layouts`）——
+///    用户自己定义的同名类型**优先**，与 LLVM 侧 `llvm_type` 的顺序
+///    （先 `named_types`、再 `stdlib_named_llvm`）逐条对应；
+/// 2. 布局里没有，才落到这里问「这是不是标准库具名类型」；
+/// 3. 还不是，才是 union 别名（`hi_int`）。
+///
+/// 以前第 2 步**不存在**：`Ty::Named(_) => "hi_int"` 让所有被静态标注过的
+/// 标准库具名类型塌成整数，形参 / 返回值 / 记录字段三处全中。
+/// `fn f(j: Json)` 的形参因此是 `hi_int`，`j.length` 报
+/// 「`hi_int` 上的方法」；内建调用返回值因为走的是 `builtin_return`
+/// 那张表，一直是正确的——所以 `examples/runnable/17-time.henosis` 全绿，
+/// 这个洞藏了很久。
+///
+/// 返回 `None` = 不是标准库具名类型，由调用方按 union 别名处理。
+pub(crate) fn stdlib_named_ctype(name: &str) -> Option<&'static str> {
+    match name {
+        "DateTime" => Some("hi_datetime"),
+        "Duration" => Some("hi_duration"),
+        // Json / Regex 在 C 里是**运行时句柄**（不透明指针），与 LLVM 侧的
+        // `%hi_json*` / `%hi_regex*` 同构。空白的写法与 `builtin_return` 一致。
+        "Json" => Some("hi_json *"),
+        "Regex" => Some("hi_regex *"),
+        _ => None,
+    }
+}
+
 /// 一个 C 类型是不是 Json 句柄。
 ///
 /// 指针声明在既有产物里有两种写法（`hi_json*` / `hi_json *`），比对前抹掉空白
@@ -5486,11 +5516,19 @@ impl Generator {
         }
     }
 
-    /// `Ty::Named(name)` 且布局表里没有它 → union 别名。
+    /// `Ty::Named(name)` 且既不是记录 / 类、也不是标准库具名类型 → union 别名。
+    ///
+    /// 判据必须是**三选一**：标准库具名类型（`DateTime` / `Duration` / `Json` /
+    /// `Regex`）在 C 里各有自己的表示，把它们当成 union 归类会把它们当整数处理
+    /// （`switch` 的变体名模式会静默命中，见 `ScalarSubject::Union` 的说明）。
+    /// 以前这里只硬编了 `Json` 与 `Result` 两个名字，漏了其余三个——
+    /// `stdlib_named_ctype` 落地之后，这些名字必须走同一条判据。
     fn mir_ty_is_union(&self, ty: &crate::ir::Ty) -> bool {
         match ty {
             crate::ir::Ty::Named(name) => {
-                name != "Json" && name != "Result" && self.record_name_of_ty(ty).is_none()
+                name != "Result"
+                    && stdlib_named_ctype(name).is_none()
+                    && self.record_name_of_ty(ty).is_none()
             }
             _ => false,
         }
@@ -9287,14 +9325,27 @@ impl Generator {
                 _ => "hi_ilist".to_string(),
             },
             Ty::Map(..) => "hi_map".to_string(),
-            // 具名类型要分三种，不能一律用名字：
+            // 具名类型要分四种，不能一律用名字：
             // - 类 → `hi_cls_<Name>`；
             // - 记录 → 记录名本身（typedef 已发）；
+            // - **标准库具名类型**（`DateTime` / `Duration` / `Json` / `Regex`）→
+            //   运行时的那份表示，见 `stdlib_named_ctype`；
             // - union 别名（`type Action = Attack | Defend`）→ **`hi_int`**，
             //   因为它在 C 里是枚举常量，没有自己的类型。
-            // 这里只能按「有没有对应布局」判，布局表由调用方填入；
-            // `Named` 走到这里说明布局表里没有它，按 union 别名处理。
-            Ty::Named(_) => "hi_int".to_string(),
+            //
+            // 前两条由 `param_ctype` 查布局表拦截，走不到这里；走到这里的是
+            // 「标准库具名类型」与「union 别名」两种。
+            //
+            // **这条兜底以前一律给 `hi_int`**，于是凡是被**静态标注**过的
+            // 标准库具名类型全部塌成整数：`fn f(x: DateTime)` 的形参、
+            // `fn f(j: Json)` 的形参、`record W { at: DateTime }` 的字段、
+            // `fn mk() -> DateTime` 的返回值——它们进到方法分派表时接收者是
+            // `hi_int`，于是报「尚未支持 `hi_int` 上的方法 toIso」。
+            // 而内建调用（`DateTime.now()`）返回的值本来就是对的，
+            // 所以 `examples/runnable/17-time.henosis` 一直是绿的，掩盖了这个洞。
+            Ty::Named(name) => stdlib_named_ctype(name.as_str())
+                .unwrap_or("hi_int")
+                .to_string(),
             // `T?` 的 C 表示：**标量走可空聚合**（`hi_opt_int` / `hi_opt_str` /
             // `hi_opt_float` / `hi_opt_bool`），其余内层类型暂时仍按内层类型落。
             //
@@ -9839,6 +9890,24 @@ impl Generator {
                 if record_names.contains(ctype.as_str()) {
                     let printer = format!("hi_print_{ctype}");
                     out.push_str(&format!("    {printer}(v.{field});\n"));
+                    continue;
+                }
+                // 标准库具名类型的字段（`record W { at: DateTime }`）：
+                // 与解释器 `Value::Display` 逐字节一致（`DateTime { unixMillis: …,
+                // offsetMinutes: … }` / `Duration { millis: … }`），
+                // 运行时入口就在**常驻**的 `cbackend_runtime.c` 里。
+                //
+                // 以前这两个类型在记录字段上塌成 `hi_int`，打印器选 `hi_print_int`，
+                // 印出来是裸毫秒数——能编译、值错。类型映射修正之后必须把打印一起补上，
+                // 否则会把「静默错值」换成「编译失败」，那是退步。
+                if ctype == "hi_datetime" {
+                    out.push_str(&format!(
+                        "    hi_print_datetime_fields(v.{field}.unix_millis, v.{field}.offset_minutes);\n"
+                    ));
+                    continue;
+                }
+                if ctype == "hi_duration" {
+                    out.push_str(&format!("    hi_print_duration_fields(v.{field});\n"));
                     continue;
                 }
                 let printer = match ctype.as_str() {
