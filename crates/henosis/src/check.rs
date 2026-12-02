@@ -6070,5 +6070,80 @@ mod missing_return_type_tests {
         let found = missing("fn a() { b() }\nfn b() { a() }\n");
         assert_eq!(found.len(), 2, "{found:?}");
     }
+    // ---- if 分支的值形态（2026-12-02）----
+
+    /// 一支值、一支语句：没有共同类型，必须报错。
+    ///
+    /// 以前**静默给 1**（解释器只跑 then 那支），两个后端各落一个临时量。
+    /// 三路互不相同而每路都能编过——最坏的一类不一致。
+    #[test]
+    fn mixed_value_and_statement_branches_are_rejected() {
+        for src in [
+            "let x = if true then 1 else print(\"x\")\n",
+            "if true then 1 else print(\"x\")\n",
+            "if true then print(\"x\") else 1\n",
+        ] {
+            let found = errors_of(src);
+            assert!(
+                found.iter().any(|e| e.code == CheckCode::IfBranchMixed),
+                "{src:?} 应当报混用分支：{found:?}"
+            );
+        }
+    }
+
+    /// 两支都是语句：整体是 Unit，不能用在值位置。
+    ///
+    /// 以前解释器的 `x` 是 Unit、LLVM 印 `false`、C 编译失败。
+    #[test]
+    fn unit_if_in_value_position_is_rejected() {
+        let src = "let x = if true then print(\"a\") else print(\"b\")\n";
+        let found = errors_of(src);
+        assert!(
+            found.iter().any(|e| e.code == CheckCode::IfBranchUnitValue),
+            "{src:?} 应当报值位置用了 Unit if：{found:?}"
+        );
+    }
+
+    /// 两支都是语句、且**也**是语句位置：合法，不能误报。
+    #[test]
+    fn unit_if_as_statement_is_fine() {
+        let src = "if true then print(\"a\") else print(\"b\")\n";
+        let found = errors_of(src);
+        assert!(found.is_empty(), "{src:?} 是合法语句形态：{found:?}");
+    }
+
+    /// 两支都是值：合法（`Value::If` 的既有路径，不能修坏）。
+    #[test]
+    fn value_branches_stay_legal() {
+        for src in [
+            "let s = if 1 > 0 then \"big\" else \"small\"\n",
+            "let plain: Integer = if true then 10 else 20\n",
+            "let absent: Integer? = if false then 1 else null\n",
+        ] {
+            let found = errors_of(src);
+            assert!(found.is_empty(), "{src:?} 是合法值分支：{found:?}");
+        }
+    }
+
+    /// `return if … then -1 else 1`：一元运算符是**值**不是语句。
+    ///
+    /// 按 `node.kind == Unary` 一刀切会把 `-1` 判成语句、把整条 return 误报成混用。
+    #[test]
+    fn unary_operator_branch_is_a_value() {
+        let src = "fn sign(n: Integer) -> Integer {\n    return if n < 0 then -1 else 1\n}\nprint(sign(-7))\n";
+        let found = errors_of(src);
+        assert!(found.is_empty(), "一元运算符分支是值：{found:?}");
+    }
+
+    /// 无标注 void 函数作分支同样算「没有值」。
+    #[test]
+    fn unannotated_void_call_branch_is_rejected_with_a_value_branch() {
+        let src = "fn loud() {\n    print(\"lo\")\n}\nlet x = if true then 1 else loud()\n";
+        let found = errors_of(src);
+        assert!(
+            found.iter().any(|e| e.code == CheckCode::IfBranchMixed),
+            "{src:?} 应当报混用：{found:?}"
+        );
+    }
 }
 
