@@ -312,6 +312,19 @@ struct Generator<'a> {
     /// `prepare_map_value_lambdas` 按 Map 的 V 补上——与 `ir_to_c` 同一做法。
     closure_param_types: std::collections::HashMap<u32, Vec<String>>,
     closure_ret_types: std::collections::HashMap<u32, String>,
+    /// 闭包 id → **体尾值的 LLVM 类型**（`Closure.ret` 在 MIR 里是 `Unknown`）。
+    ///
+    /// 列表高阶方法的结果表示取决于泛型参数 U（`map -> List<U>`、`fold -> U`），
+    /// 而 LLVM 侧只有 U = i64 的实现。U 只能从闭包体尾值推断（试发一次、
+    /// 产物丢弃，与 `prepare_map_value_lambdas` 同一手法）——不这么做就只能按
+    /// 「MIR 的 Unknown → i64」落码，界面是`fptosi` **静默截断**：
+    /// `[1, 2].map(x => x * 1.5)` 给 `[1, 3]`，退出码 0。
+    closure_tail_types: std::collections::HashMap<u32, String>,
+    /// 闭包 id → **标注过**的返回 LLVM 类型（`Closure.ret` 不是 `Unknown` 时）。
+    ///
+    /// 有标注时它就是 U 的权威答案：`(x: Integer) -> Integer { x * 2 }` 的体是块、
+    /// 没有尾值，只按尾值推会误报「U 推不出来」。
+    closure_declared_rets: std::collections::HashMap<u32, String>,
     /// 槽 → `MapEntry` 的值 V（LLVM 类型）：`entry.value` 要按它拆箱。
     entry_values: std::collections::HashMap<u32, String>,
     /// 槽 → `%hi_vlist` / `%hi_rlist` 的元素 V（LLVM 类型）。
@@ -426,6 +439,8 @@ impl<'a> Generator<'a> {
             val_printer_definitions: Vec::new(),
             closure_param_types: std::collections::HashMap::new(),
             closure_ret_types: std::collections::HashMap::new(),
+            closure_tail_types: std::collections::HashMap::new(),
+            closure_declared_rets: std::collections::HashMap::new(),
             entry_values: std::collections::HashMap::new(),
             vlist_values: std::collections::HashMap::new(),
             rlist_elements: std::collections::HashMap::new(),
@@ -473,6 +488,8 @@ impl<'a> Generator<'a> {
         self.prepare_closures();
         self.prepare_map_values();
         self.prepare_map_value_lambdas();
+        // 闭包体尾值的 LLVM 类型：列表高阶方法的 U 只能从这里推（见字段注释）。
+        self.prepare_closure_tail_types();
         // 容器形态比 MIR 的 List 更细（条目流 / 值槽列表）：要赶在模块级
         // 槽分配之前登记，否则全局槽按 %hi_ilist 分配、条目流存进去是非法 IR。
         self.prepare_container_values();
@@ -745,6 +762,77 @@ impl<'a> Generator<'a> {
             scan_block_for_map_values(block, &mut table);
         }
         self.map_values = table;
+    }
+
+    /// 登记每个闭包**体尾值的 LLVM 类型**（`Closure.ret` 在 MIR 里是 `Unknown`）。
+    ///
+    /// 与 `prepare_map_value_lambdas` 同一手法：换缓冲试发一次尾值，取它的
+    /// LLVM 类型后丢弃产物。区别只是这里**不挑调用点**——列表高阶方法的 U
+    /// 要按实参 lambda 查，而预扫描阶段不必知道它出现在哪个 `.map()` 里
+    /// （查表按下标进行，比再写一套全模块遍历少一半可能漂移的代码）。
+    fn prepare_closure_tail_types(&mut self) {
+        let mir = self.mir;
+        let mut table = std::collections::HashMap::new();
+        for (index, closure) in mir.closures.iter().enumerate() {
+            let id = index as u32;
+            if !matches!(closure.ret, Ty::Unknown) {
+                self.closure_declared_rets
+                    .insert(id, self.llvm_type(&closure.ret));
+            }
+            // 形参宽度：`mapValues` 的 lambda 已由上面那张表给出（V），
+            // 其余按 MIR 声明（`Unknown` → i64）。
+            let params: Vec<String> = match self.closure_param_types.get(&id) {
+                Some(params) => params.clone(),
+                None => closure
+                    .params
+                    .iter()
+                    .map(|(_, _, ty)| self.llvm_type(ty))
+                    .collect(),
+            };
+            for (position, (slot, _, _)) in closure.params.iter().enumerate() {
+                self.slot_llvm_types.insert(slot.0, params[position].clone());
+            }
+            let Some(tail) = &closure.body.tail else {
+                continue;
+            };
+            let saved_body = std::mem::take(&mut self.body);
+            let saved_allocas = std::mem::take(&mut self.entry_allocas);
+            let probed = self.emit_value(tail).map(|(_, ty)| ty);
+            let restored_body = std::mem::take(&mut self.body);
+            let restored_allocas = std::mem::take(&mut self.entry_allocas);
+            self.body = saved_body;
+            self.entry_allocas = saved_allocas;
+            drop(restored_body);
+            drop(restored_allocas);
+            if let Ok(ty) = probed {
+                table.insert(id, ty);
+            }
+        }
+        self.closure_tail_types = table;
+    }
+
+    /// 列表高阶方法（`map` / `fold`）的泛型参数 U 必须是 Integer，否则明确报错。
+    ///
+    /// 与 C 侧 `ir_to_c::Generator::require_list_u_integer` **同一条判据、同一段
+    /// 文案**（两后端必须给出同一个拒绝理由）。判据与理由见
+    /// `crate::ir_to_c::list_higher_order_u_unsupported` 的说明。
+    fn require_list_u_integer(&self, method: &str, lambda: &Value) -> Result<(), String> {
+        let Value::Closure { id, .. } = lambda else {
+            return Err(crate::ir_to_c::list_higher_order_u_unknown(method));
+        };
+        // 有标注时以标注为准（块体没有尾值，只按尾值推会误报）。
+        let u = match self.closure_declared_rets.get(&id.0) {
+            Some(declared) => Some(declared.clone()),
+            None => self.closure_tail_types.get(&id.0).cloned(),
+        };
+        match u {
+            Some(ty) if ty == "i64" => Ok(()),
+            Some(ty) => Err(crate::ir_to_c::list_higher_order_u_unsupported(
+                method,
+                crate::ir_to_c::llvm_scalar_language_name(&ty),
+            )),
+            None => Err(crate::ir_to_c::list_higher_order_u_unknown(method)),
+        }
     }
 
     /// 扫全模块，补上 `mapValues` 的 lambda 的形参 / 返回类型。
@@ -10066,6 +10154,13 @@ impl<'a> Generator<'a> {
                 let Some(argument) = args.first() else {
                     return Err(format!("{name} 需要一个 lambda 实参"));
                 };
+                // `map` 的结果表示 = List<U>，而只有 U = Integer 的运行时入口
+                // (`hi_list_map`)：U 不是 Integer 时明确报错，不许静默截断。
+                // `filter` 不在此列——它的判据是 `(T) => Boolean`、结果表示恒等于
+                // 接收者，没有 U 的问题（两个后端都是天然正确的）。
+                if name == "map" {
+                    self.require_list_u_integer("map", &argument.value)?;
+                }
                 let callback = self.emit_callback(&argument.value, &["i64"], "i64", name)?;
                 let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
                 let out_len = self.out_param("i64");
@@ -10096,10 +10191,20 @@ impl<'a> Generator<'a> {
                     return Err("fold 需要一个初值实参".to_string());
                 };
                 let (seed_code, seed_ty) = self.emit_value(&seed.value)?;
+                // `fold(init: U, …) -> U`：U 由初值给出，只有 U = Integer 的入口
+                // （`hi_list_fold`）。其余形态明确报错——按 i64 落码就是 fptosi
+                // 静默截断（`fold(0.0, …)` 印 3 而不是 3.0）。
+                if seed_ty != "i64" {
+                    return Err(crate::ir_to_c::list_higher_order_u_unsupported(
+                        "fold",
+                        crate::ir_to_c::llvm_scalar_language_name(&seed_ty),
+                    ));
+                }
                 let seed_code = self.promote(seed_code, &seed_ty, "i64")?;
                 let Some(argument) = args.get(1) else {
                     return Err("fold 需要一个 lambda 实参".to_string());
                 };
+                self.require_list_u_integer("fold", &argument.value)?;
                 let callback =
                     self.emit_callback(&argument.value, &["i64", "i64"], "i64", "fold")?;
                 let (len, items, _) = self.list_parts("%hi_ilist", &receiver_code)?;
