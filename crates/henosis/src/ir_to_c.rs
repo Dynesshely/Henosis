@@ -2613,7 +2613,8 @@ impl Generator {
             // `expr?` 的传播：旧路径生成 `if (t.is_err) return t;`。
             Stmt::PropagateIfErr { result, .. } => {
                 let name = self.emit_place(result)?;
-                self.line(format!("if ({name}.is_err) return {name};"));
+                let line = self.propagate_if_err_line(result, &name)?;
+                self.line(line);
                 Ok(())
             }
             // `switch` 语句：旧路径展开成 if / else if 链（每个分支一个 if）。
@@ -3141,7 +3142,8 @@ impl Generator {
                         }
                         Stmt::PropagateIfErr { result, .. } => {
                             let name = self.emit_place(result)?;
-                            self.line(format!("if ({name}.is_err) return {name};"));
+                            let line = self.propagate_if_err_line(result, &name)?;
+                            self.line(line);
                         }
                         // 宏展开后的前导块就是**普通语句序列**（`let tmp$lower = 1;`），
                         // 必须能逐条发射——它不是一个受限的小集合。
@@ -4177,11 +4179,25 @@ impl Generator {
                         }
                     }
                 }
+                // 聚合形状按**当前函数的返回类型**选，与本条 `Ok(v)` 要落位的地方
+                // 同源——`fn f() -> Result<DateTime, TimeError> { Ok(t) }` 必须发出
+                // `(hi_dt_result){ 0, t, 0 }`，而写死 `(hi_result)` 会让
+                // `hi_int value` 接一个 `hi_datetime`，clang 报
+                // 「initializing 'hi_int' with an expression of incompatible type
+                // 'hi_datetime'」。
+                //
+                // 拿不到函数返回类型时（顶层 `Ok(1)` 之类）退回 `hi_result`：
+                // 那是旧产物形状，`ir_path_parity` 的逐字节比对依赖它。
+                let aggregate = self
+                    .current_return
+                    .as_deref()
+                    .filter(|ty| Self::is_result_type(ty))
+                    .unwrap_or("hi_result");
                 // 旧路径只给 3 个字段（第 4 个 obj 靠 C 余项零初始化）。
                 return Ok(if is_err == 1 {
-                    format!("(hi_result){{ 1, 0, {payload} }}")
+                    format!("({aggregate}){{ 1, 0, {payload} }}")
                 } else {
-                    format!("(hi_result){{ 0, {payload}, 0 }}")
+                    format!("({aggregate}){{ 0, {payload}, 0 }}")
                 });
             }
         }
@@ -5083,6 +5099,27 @@ impl Generator {
         if name == "length" && Self::container_length_ctype(&base_ty) {
             return Some("hi_int".to_string());
         }
+        // 结果聚合的字段：`t.value`（Ok 载荷）/ `t.error`（Err 文本）/ `t.is_err`。
+        //
+        // 缺这一支的后果是 `expr?` 的**载荷类型整个判不出来**：`lower_try` 把
+        // `DateTime.parse(s)?` 展开成「临时槽 + PropagateIfErr + `t.value`」，
+        // 而 `t.value` 落进本函数后查不到 `hi_dt_result` 的布局（它不是用户记录），
+        // 于是返回 `None` → 调用方按 `hi_int` 落 → `hi_int t = hi_t1.value;`
+        // 而 `hi_t1.value` 是 `hi_datetime`。三种载荷各错一次：
+        // `hi_dt_result` / `hi_regex_result` / `hi_json_result`。
+        // 只判**真实存在的 C 字段**：`hi_json_result` 的 Err 在 `switch` 里会被
+        // 重组成 `hi_json_error` 聚合，但那件事归 `payload_field` / `bind_payload`，
+        // 不是字段直读——`t.error` 在 C 里就是一个 `const char*` 成员。
+        // 在这里把它答成 `hi_json_error` 会让「能生成」与「判型」两处说法不一。
+        if Self::is_result_type(&base_ty) {
+            return match name.as_str() {
+                "value" => Some(Self::result_payload_ctype(&base_ty).to_string()),
+                "text" => Some("const char*".to_string()),
+                "error" => Some("const char*".to_string()),
+                "is_err" => Some("int".to_string()),
+                _ => None,
+            };
+        }
         // `MapEntry`：结构体字段是 `key` + `hi_val value`，但对外 `entry.value`
         // 的类型是 V（要按 V 拆箱，见 `emit_place` 的同一分支）。
         if base_ty == "MapEntry" {
@@ -5398,9 +5435,38 @@ impl Generator {
         declared: &crate::ir::Ty,
         init: Option<&Value>,
     ) -> Result<String, String> {
-        if matches!(declared, crate::ir::Ty::Result(..))
-            || matches!(declared, crate::ir::Ty::Named(n) if n == "Result")
-        {
+        // `Ty::Named("Result")` 是 `?` 传播的**占位名**（`lower_try` 写的），
+        // 它**不带载荷信息**——真实类型只能从初值（被传播的那次调用）推。
+        //
+        // 以前这里先无条件返回 `hi_result`，于是**每一种** `?` 都落成泛化聚合：
+        // `DateTime.parse(s)?` 得到 `hi_result hi_t1 = hi_time_parse(s);`，
+        // 而 `hi_time_parse` 返回的是 `hi_dt_result`——clang 直接报
+        // 「initializing 'hi_result' with an expression of incompatible type
+        // 'hi_dt_result'」。`Regex.compile` / `Json.parse` 同形（`hi_regex_result` /
+        // `hi_json_result`），三种载荷各错一次。
+        //
+        // 为什么以前没暴露：`examples/runnable/17-time.henosis` 用的是
+        // `switch Time.parse(...) { Ok(t) => … }`，**不走 `?`**。
+        if matches!(declared, crate::ir::Ty::Named(n) if n == "Result") {
+            if let Some(init) = init {
+                if let Some(ty) = self.value_ctype_opt(init) {
+                    return Ok(ty);
+                }
+            }
+            return Ok("hi_result".to_string());
+        }
+        // `Ty::Result(ok, err)` 带载荷信息，但 C 侧的聚合表示由**错误类型**决定
+        // （`TimeError` → `hi_dt_result` 等），判据与 LLVM 的
+        // `result_aggregate_of_tys` 同一条。这里仍按初值优先：
+        // 初值一定是构造这次结果的那个调用，它给出的表示最不可能错。
+        if let crate::ir::Ty::Result(..) = declared {
+            if let Some(init) = init {
+                if let Some(ty) = self.value_ctype_opt(init) {
+                    if Self::is_result_type(&ty) {
+                        return Ok(ty);
+                    }
+                }
+            }
             return Ok("hi_result".to_string());
         }
         if !matches!(declared, crate::ir::Ty::Unknown) {
@@ -6597,6 +6663,90 @@ impl Generator {
             self.variants.push(name.to_string());
         }
         format!("{binder} == {name}")
+    }
+
+    /// `?` 传播那一行：`if (t.is_err) return t;`。
+    ///
+    /// **这是 `?` 的语义检查点**，与 `ir_to_llvm` 的同名分支（`PropagateIfErr`）
+    /// 必须给出同一批结论。C 侧原先无条件照发，于是三种「语义上不成立」的
+    /// `?` 会生成**编译不过的 C**，报错停留在 clang 层：
+    ///
+    /// | 情形 | 旧产物 | 应该 |
+    /// |---|---|---|
+    /// | 在入口 `$script` 里（没有返回类型） | `return hi_dt_result;` 于 `int main` | 明确报错 |
+    /// | 函数返回 `DateTime`（不是 Result） | `return hi_dt_result;` | 明确报错 |
+    /// | 函数返回 `Result<X, E>` 但聚合不同（`hi_result` vs `hi_dt_result`） | 同上 | 明确报错 |
+    ///
+    /// LLVM 侧早就是明确报错（「`?` 只能出现在值返回函数里」/「`?` 传播类型与
+    /// 函数返回类型不一致」），C 侧漏了——同一条程序在两条腿上一条给诊断、
+    /// 一条把错误丢给 clang，那正是「三路不一致」里最难查的一类。
+    fn propagate_if_err_line(&self, result: &Place, name: &str) -> Result<String, String> {
+        let scrutinee_ty = self
+            .place_ctype(result)
+            .ok_or_else(|| format!("ir_to_c 判不出 `?` 临时槽的 C 类型：{result:?}"))?;
+        if !Self::is_result_type(&scrutinee_ty) {
+            return Err(format!(
+                "ir_to_c 的 `?` 只支持结果聚合（槽的类型是 {scrutinee_ty}）"
+            ));
+        }
+        // 返回的就是**同一个聚合**：`?` 的语义是原样往上抛，不做跨聚合转换。
+        let Some(target) = self.current_return.clone() else {
+            // 入口 `int main` 没有结果载荷可抛：`expr?` 在这里**没法**表达。
+            // 解释器在这种情况下是「`?` 失败就跳过后续语句」，那是它独有的行为，
+            // 两个原生后端都不实现——这里明确停下，不生成编译不过的 C。
+            return Err(
+                "ir_to_c 的 `?` 只能出现在返回 `Result<…>` 的函数里（入口 `$script` 没有可抛的结果）"
+                    .to_string(),
+            );
+        };
+        if target != scrutinee_ty {
+            return Err(format!(
+                "ir_to_c 的 `?` 传播类型与函数返回类型不一致：槽是 {scrutinee_ty}，函数返回 {target}"
+            ));
+        }
+        Ok(format!("if ({name}.is_err) return {name};"))
+    }
+
+    /// `Result<Ok, Err>` 的 C 聚合表示（C 侧专属入口）。
+    ///
+    /// 与 `ir_to_llvm::result_aggregate_of_tys` 是**同一条判据的两种输出形式**：
+    /// 先看错误类型（`JsonError` / `TimeError` / `RegexError` 是最稳的一维），
+    /// 再看 Ok 载荷（文本 / Number / DateTime / Regex / Json / 列表 / 记录）。
+    ///
+    /// 缺这一层时 `Ty::Result(..)` 一律落 `hi_result`：
+    /// `fn f() -> Result<DateTime, TimeError> { DateTime.parse(s)? }` 的返回类型
+    /// 与 `?` 抛出来的 `hi_dt_result` 对不上，生成期就撞「类型不一致」；
+    /// 而 `switch` 的 `Ok(t)` 载荷也会按 `hi_result` 的 `value` 字段读成 `hi_int`。
+    fn result_ctype_of(ok: &crate::ir::Ty, err: &crate::ir::Ty) -> &'static str {
+        if let crate::ir::Ty::Named(name) = err {
+            match name.as_str() {
+                "JsonError" => return "hi_json_result",
+                "TimeError" => return "hi_dt_result",
+                "RegexError" => return "hi_regex_result",
+                _ => {}
+            }
+        }
+        // `Result<String, JsonError>`（`Json.serialize`）装的是文本，聚合名与
+        // `hi_json_result` 不同——**必须先按 Ok 判**，否则会选成「Json 树聚合」。
+        if matches!(ok, crate::ir::Ty::Text) && matches!(err, crate::ir::Ty::Named(n) if n == "JsonError") {
+            return "hi_json_str_result";
+        }
+        match ok {
+            crate::ir::Ty::Text => "hi_str_result",
+            crate::ir::Ty::Num => "hi_fresult",
+            crate::ir::Ty::Named(name) => match name.as_str() {
+                "DateTime" => "hi_dt_result",
+                "Duration" => "hi_duration_result",
+                "Regex" => "hi_regex_result",
+                "Json" => "hi_json_result",
+                _ => "hi_result",
+            },
+            // 列表的 Result 只实现了 `List<String>`（`hi_slist_result`）。
+            crate::ir::Ty::List(inner) if matches!(&**inner, crate::ir::Ty::Text) => {
+                "hi_slist_result"
+            }
+            _ => "hi_result",
+        }
     }
 
     /// 一个 C 类型是不是「结果类型」（有 `is_err` 字段的聚合）。
@@ -9471,6 +9621,19 @@ impl Generator {
             if self.record_layouts.iter().any(|(layout, _)| layout == name) {
                 return name.clone();
             }
+        }
+        // `Result<Ok, Err>` 的 C 聚合**由载荷决定**，不是一律 `hi_result`。
+        //
+        // `fn f() -> Result<DateTime, TimeError>` 的返回类型原先落成 `hi_result`
+        // （`ctype` 的 `Ty::Result(..) => "hi_result"`），而 `DateTime.parse` 给出的是
+        // `hi_dt_result`——`?` 传播当场撞上「类型不一致」，`switch` 的 `Ok(t)` 绑定
+        // 也会拿到 `hi_int` 载荷。三种载荷各错一次（`hi_dt_result` /
+        // `hi_regex_result` / `hi_json_result`）。
+        //
+        // 判据与 `ir_to_llvm::result_aggregate_of_tys` **同一套**：先看错误类型
+        // （最稳的一维），再看 Ok 载荷。两处各写一份就是漂移的来源。
+        if let crate::ir::Ty::Result(ok, err) = &ty {
+            return Self::result_ctype_of(ok, err).to_string();
         }
         Self::ctype(ty)
     }
