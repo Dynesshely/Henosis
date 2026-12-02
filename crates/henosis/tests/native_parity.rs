@@ -4771,6 +4771,35 @@ fn try_duration_payload_runs_three_way() {
     run_three_way("try-duration", TRY_DURATION_PAYLOAD);
 }
 
+/// `Result<Duration, TimeError>` 的 **Ok 构造与打印**（`?` 之外的直接形态）。
+///
+/// 回归背景（2026-12-03）：LLVM 侧 `Ok(d)` 的载荷是 `%hi_duration`（`{ i64 }`
+/// 聚合），而 `%hi_result` 的第 1 字段是裸 `i64`——装箱缺少拆箱（`extractvalue`），
+/// 报「不支持的类型转换：%hi_duration -> i64」。C 侧能跑，但打印退化成
+/// `Ok(60000)`（解释器是 `Ok(Duration { millis: 60000 })`）。
+///
+/// 覆盖四个落位形态，缺一条都测不出完整行为：
+/// 1. `print(f())` —— 用户函数返回值；
+/// 2. `let r = f(); print(r)` —— 读槽（类型来自 `slot_mir_types`）；
+/// 3. `print(Duration.parse(...))` —— 内联内建（声明事实来自签名）；
+/// 4. `Duration.parse("nope")` —— 失败路径仍印 `Err(…)`。
+const RESULT_DURATION_PAYLOAD: &str = r#"fn f() -> Result<Duration, TimeError> {
+    let d = Duration.parse("PT1M")?
+    Ok(d)
+}
+
+let r = f()
+print(f())
+print(r)
+print(Duration.parse("PT2H"))
+print(Duration.parse("nope"))
+"#;
+
+#[test]
+fn duration_payload_of_result_runs_three_way() {
+    run_three_way("result-duration", RESULT_DURATION_PAYLOAD);
+}
+
 /// `?` 的**跨聚合隐式向上转型**（`docs/decisions/0004-syntax-baseline.md:202`）。
 ///
 /// `DateTime.parse` / `Json.parse` / `Regex.compile` 的 Err 聚合分别是

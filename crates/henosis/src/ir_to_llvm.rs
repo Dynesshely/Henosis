@@ -5011,7 +5011,15 @@ impl<'a> Generator<'a> {
                         (2u32, "i8*".to_string(), payload),
                     ]
                 } else {
-                    let converted = self.promote(payload, &payload_ty, &target_payload)?;
+                    // `Ok(d)`（d: Duration）：`%hi_duration` 是 `{ i64 }` 聚合，而
+                    // `%hi_result` 的第 1 字段是裸 `i64`——必须先拆箱（`extractvalue`，
+                    // 见 `duration_millis`）。交给 `promote` 会报
+                    // 「不支持的类型转换：%hi_duration -> i64」。
+                    let converted = if payload_ty == "%hi_duration" && target_payload == "i64" {
+                        self.duration_millis(&payload)
+                    } else {
+                        self.promote(payload, &payload_ty, &target_payload)?
+                    };
                     vec![
                         (0u32, "i32".to_string(), "0".to_string()),
                         (1u32, target_payload, converted),
@@ -5232,7 +5240,8 @@ impl<'a> Generator<'a> {
                     // 理由同列表 / 可选值——结构体按值传参会踩 Windows x64 的 ABI）。
                     other if is_result_aggregate(other) => {
                         let bool_payload = self.result_payload_is_bool(&argument.value);
-                        self.emit_print_result(&code, other, bool_payload)?;
+                        let duration_payload = self.result_payload_is_duration(&argument.value);
+                        self.emit_print_result(&code, other, bool_payload, duration_payload)?;
                     }
                     // 记录：C 后端为每个记录生成 hi_print_<Name>（形如
                     // `Point { x: 3, y: 4 }`）。LLVM 侧没有「结构体按值传参」这条
@@ -8204,6 +8213,7 @@ impl<'a> Generator<'a> {
         code: &str,
         ty: &str,
         bool_payload: bool,
+        duration_payload: bool,
     ) -> Result<(), String> {
         let ty = ty.to_string();
         let slot = self.spill(&ty, code);
@@ -8218,6 +8228,13 @@ impl<'a> Generator<'a> {
                     self.declare("declare void @hi_print_bool_result_fields(i32, i64, i8*)");
                     self.line(format!(
                         "call void @hi_print_bool_result_fields(i32 {flag}, i64 {payload}, i8* {error})"
+                    ));
+                } else if duration_payload {
+                    // `Result<Duration, …>`：载荷字段是毫秒（i64），打印要还原成
+                    // `Duration { millis: … }`——解释器的语义基准。
+                    self.declare("declare void @hi_print_duration_result_fields(i32, i64, i8*)");
+                    self.line(format!(
+                        "call void @hi_print_duration_result_fields(i32 {flag}, i64 {payload}, i8* {error})"
                     ));
                 } else {
                     self.declare("declare void @hi_print_result_fields(i32, i64, i8*)");
@@ -8568,6 +8585,36 @@ impl<'a> Generator<'a> {
             _ => None,
         };
         matches!(ty, Some(Ty::Result(ok, _)) if matches!(&**ok, Ty::Bool))
+    }
+
+    /// 这个值的**声明类型**是不是 `Result<Duration, …>`（打印分派用）。
+    ///
+    /// 与 C 侧 `ir_to_c::Generator::result_payload_is_duration` 同一条判据，
+    /// 都是**声明事实**：槽 / 用户函数返回类型写着 Duration，或值本身是
+    /// `Duration.parse(...)`（内建签名就写着 `Result<Duration, TimeError>`）。
+    fn result_payload_is_duration(&self, value: &Value) -> bool {
+        if Self::is_duration_parse_call(value) {
+            return true;
+        }
+        if let Value::Load(Place::Slot(slot)) = value {
+            if self.slot_duration_result.contains(&slot.0) {
+                return true;
+            }
+        }
+        let ty = match value {
+            Value::Load(Place::Slot(slot)) => self.slot_mir_types.get(&slot.0),
+            Value::Call {
+                callee: Callee::Function { name, .. },
+                ..
+            } => self
+                .mir
+                .functions
+                .iter()
+                .find(|function| &function.name == name)
+                .map(|function| &function.ret),
+            _ => None,
+        };
+        matches!(ty, Some(Ty::Result(ok, _)) if matches!(&**ok, Ty::Named(name) if name == "Duration"))
     }
 
     /// 这个值是不是 union 别名的值（`Ty::Named("Action")`，且不是记录 / 类）。
