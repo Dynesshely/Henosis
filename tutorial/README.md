@@ -58,4 +58,4 @@ pwsh -NoProfile -File .\scripts\cargo.ps1 build
 | 报错信息看不懂 | 先看报错里的**行号**，再对照那一课的源码 |
 | 想知道某条语法完整定义 | [docs/decisions/0004-syntax-baseline.md](../docs/decisions/0004-syntax-baseline.md) |
 
-更多示例见 [examples/runnable/](../examples/runnable/)——那里有 59 个按主题分的可运行程序。
+更多示例见 [examples/runnable/](../examples/runnable/)——那里有 61 个按主题分的可运行程序。

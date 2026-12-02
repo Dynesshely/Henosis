@@ -36,6 +36,22 @@ print(nums.filter(n => n > 3).sum())
 
 两段结果一样。**后者更短、更难写错、也更容易看出意图。** 能用链式的地方就用链式。
 
+## `iter()`：把管道写得更明确
+
+```henosis
+print(nums.iter().take(2).to(.list))              // [5, 3]
+print(nums.iter().takeWhile(n => n > 3).to(.list))
+print(nums.iter().chunk(2).to(.list))             // [[5, 3], [8, 1], [9, 2]]
+```
+
+`iter()` 在语义上声明「接下来是一条管道」，`.to(.list)` 是终点（把结果物化回列表）。
+`takeWhile` 是「一直取到第一个不满足为止」，`chunk(2)` 是「每 2 个切一块」。
+
+> **一个当前的实现细节**：两个原生后端把 `iter()` 处理成**恒等**，
+> 所以整条管道是**急切求值**的——结果与惰性版本相同，
+> 但 `map(f).take(1)` 仍然会把整个列表的 `f` 都算完。
+> 这条限制记录在 `docs/decisions/0023`。
+
 ## 文本处理
 
 ```henosis

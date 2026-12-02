@@ -31,6 +31,21 @@ print("hello".count(.inByte))                 // 5
 // 空串与空白
 print("   ".trim().count(.inByte))            // 0
 
+// ---- 查找与判断 ----
+print("hello".contains("ell"))              // true
+print("hello".startsWith("he"))             // true
+print("hello".endsWith("lo"))               // true
+
+// indexOf 找不到时是 null（可空整数），用 ?? 兜底
+print("hello".indexOf("ll"))                    // 2
+print("hello".indexOf("zz"))                    // null
+print("hello".indexOf("zz") ?? -1)              // -1
+
+// ---- 切片与填充 ----
+print("hello".slice(1, 3))              // el（左闭右开）
+print("5".padStart(3, "0"))             // 005
+print("5".padEnd(3, "-"))               // 5--
+
 // 多行字符串
 print("""第一行
 第二行""")
