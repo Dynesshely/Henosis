@@ -780,6 +780,69 @@ char *hi_str_slice(const char *text, hi_int from, hi_int to, int has_to) {
     return slot;
 }
 
+/* `.padStart(n, fill)` / `.padEnd(n, fill)`（`text.md:27-28`）：按 **grapheme（码点）**
+ * 数长度；`fill` 取**首个码点**并重复（解释器 `fill.chars().next()`），
+ * 空 `fill` 退化成空格。缺省实参 `" "` 由**代码生成侧**补——运行时没有「缺省」的概念。
+ * 目标长度已经够时**原样返回、不截断**（解释器 `current >= width` 同一分支）。 */
+static char *hi_str_pad(const char *text, hi_int width, const char *fill, int at_start) {
+    char *slot = hi_fmt_begin();
+    if (!text) text = "";
+    if (!fill || !fill[0]) fill = " ";
+    size_t text_len = strlen(text);
+    hi_int current = 0;
+    for (size_t i = 0; text[i];) {
+        i += hi_str_step(text, i);
+        current++;
+    }
+    if (width <= 0 || current >= width) {
+        size_t n = text_len;
+        if (n >= HI_FMT_CAP) n = HI_FMT_CAP - 1;
+        memcpy(slot, text, n);
+        slot[n] = '\0';
+        return slot;
+    }
+    hi_int pads = width - current;
+    /* 防止 pads * fill_len 在 size_t 上溢出：池子只有 HI_FMT_CAP，多了也是截断。 */
+    if (pads > (hi_int)HI_FMT_CAP) pads = HI_FMT_CAP;
+    size_t fill_len = hi_str_step(fill, 0);
+    size_t pad_len = (size_t)pads * fill_len;
+    size_t total = pad_len + text_len;
+    if (total > HI_FMT_CAP - 1) total = HI_FMT_CAP - 1;
+    size_t at = 0;
+    if (at_start) {
+        while (at < total && at < pad_len) {
+            size_t copy = fill_len;
+            if (at + copy > total) copy = total - at;
+            memcpy(slot + at, fill, copy);
+            at += copy;
+        }
+        size_t remain = total - at;
+        if (remain > text_len) remain = text_len;
+        memcpy(slot + at, text, remain);
+        at += remain;
+    } else {
+        size_t copy = text_len < total ? text_len : total;
+        memcpy(slot + at, text, copy);
+        at += copy;
+        while (at < total) {
+            size_t step = fill_len;
+            if (at + step > total) step = total - at;
+            memcpy(slot + at, fill, step);
+            at += step;
+        }
+    }
+    slot[at] = '\0';
+    return slot;
+}
+
+char *hi_str_pad_start(const char *text, hi_int width, const char *fill) {
+    return hi_str_pad(text, width, fill, 1);
+}
+
+char *hi_str_pad_end(const char *text, hi_int width, const char *fill) {
+    return hi_str_pad(text, width, fill, 0);
+}
+
 /* `.startsWith(p)` / `.endsWith(p)` / `.contains(p)`：**字面**前缀 / 后缀 / 子串
  * （`text.md:23-25`），与解释器的 `str::starts_with` / `ends_with` / `contains`
  * 同一语义（空串恒真）。返回语言层 Boolean——C 的 `int`，不是 `hi_int`
