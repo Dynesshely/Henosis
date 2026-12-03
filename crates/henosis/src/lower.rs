@@ -46,8 +46,14 @@ pub type R<T> = Result<T, LowerError>;
 ///
 /// 顶层 `let` / `var` 只在这些名字被引用时才需要提升成模块级变量（C 的 `static`、
 /// LLVM 的 `internal global`）：其余顶层变量仍旧只是入口函数里的局部量。
-/// 这个判断在 MIR 里是 `GlobalVar.referenced_by_function`；两个直译后端
-/// （`cbackend` / `llvm`）直接译 AST、拿不到 MIR，所以共用这一份统计。
+/// 这个判断在 MIR 里是 `GlobalVar.referenced_by_function`。
+///
+/// **现状（2026-12-03）：生成路径已经没有调用者，只剩测试在用。** 它存在的理由是
+/// 「有的后端直接译 AST、拿不到 MIR」——那两个直译后端（`cbackend` / `llvm`）已在
+/// 2026-11-28（L1）随 `cbackend.rs` / `llvm.rs` 一并删除，现在的 `ir_to_c` /
+/// `ir_to_llvm` 都走 MIR，直接读 `referenced_by_function`。本函数**不删**是另一个决定，
+/// 但它的调用方现在只有 `tests/globals_reference_parity.rs` 与本模块的单测，
+/// 所以改动它不会影响任何生成产物。
 ///
 /// **这里是名字统计的唯一实现。** 两个后端此前各抄了一份，抄的时候都把
 /// `NodeKind::Param` 整个跳过——可实参也包在 `Param` 里（`print(g)` 的 `g`），
@@ -156,11 +162,107 @@ fn collect_names_in_bodies(node: &Node, shadowed: &HashSet<&str>, out: &mut Vec<
         | NodeKind::TypeNullable
         | NodeKind::DecoratedType
         | NodeKind::DefaultValue => return,
+        // 模式里的名字是**绑定**，不是引用：`let (a, b) = …` / `for i, x in …` /
+        // `Ok(v) => …` 三处的 Pattern 全在绑定位置。MIR 侧由 `lower_pattern`
+        // `declare` 成局部槽，从不记 `referenced_by_function`，所以整棵跳过。
+        NodeKind::Pattern => return,
+        // `for`：绑定名只遮**循环体**——迭代源与 `with N parts` 的计数在绑定之前
+        // 求值（`lower_for` 的顺序就是「先降 iterable / count，再 push_scope」），
+        // 它们里面的同名名字仍然是对外层变量的引用。
+        NodeKind::For => {
+            let mut inner = shadowed.clone();
+            for clause in node.children.iter().filter(|c| c.kind == NodeKind::ForClause) {
+                for pattern in clause.children.iter().filter(|p| p.kind == NodeKind::Pattern) {
+                    inner.extend(pattern_binding_names(pattern));
+                }
+            }
+            for child in &node.children {
+                if child.kind == NodeKind::ForClause {
+                    for part in &child.children {
+                        if part.kind != NodeKind::Pattern {
+                            collect_names_in_bodies(part, shadowed, out);
+                        }
+                    }
+                } else {
+                    collect_names_in_bodies(child, &inner, out);
+                }
+            }
+            return;
+        }
+        // `switch` / 表达式 switch：被匹配值在模式之外，照常收；每个分支的绑定名
+        // 只遮**它自己的分支体**。`Ok(v) => v` 里体中的 `v` 解析到载荷槽，不是顶层
+        // 变量——MIR 侧同样按槽解析、不记 `referenced_by_function`。
+        NodeKind::Switch | NodeKind::SwitchExpr => {
+            for child in &node.children {
+                if child.kind != NodeKind::Block {
+                    collect_names_in_bodies(child, shadowed, out);
+                    continue;
+                }
+                for arm in &child.children {
+                    let mut inner = shadowed.clone();
+                    for part in &arm.children {
+                        if part.kind == NodeKind::Pattern {
+                            inner.extend(pattern_binding_names(part));
+                        }
+                    }
+                    for part in &arm.children {
+                        if part.kind != NodeKind::Pattern {
+                            collect_names_in_bodies(part, &inner, out);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         _ => {}
     }
     for child in &node.children {
         collect_names_in_bodies(child, shadowed, out);
     }
+}
+
+/// 一个模式子树里**真正被绑定**的名字（与 `lower_pattern` 的分类同一口径）。
+///
+/// `lower_pattern` 把模式分成三类：常量 / 变体名（PascalCase，不 `declare`）、
+/// 绑定名（`declare` 成局部槽）。只有第三类会遮蔽外层同名变量，所以这里只收它：
+///
+/// - `Ok(v)` / `Err(e)` 这类 `Call` 模式：变体名在 callee 上，载荷名在 `Param` 里；
+/// - 裸名字：PascalCase 是 union 变体（`Attack`），camelCase 才是绑定；
+/// - `.name`（`DotName`）/ 字面量 / `_`：都不是绑定。
+///
+/// 元组模式 MIR 还没实现（`lower_pattern` 直接报错），这里按「名字都可能是绑定」
+/// 保守收集——两侧都跑不到那条路径，不影响判据。
+fn pattern_binding_names(node: &Node) -> Vec<&str> {
+    let mut names = Vec::new();
+    fn walk<'a>(node: &'a Node, names: &mut Vec<&'a str>) {
+        match node.kind {
+            NodeKind::Pattern | NodeKind::Tuple => {
+                for child in &node.children {
+                    walk(child, names);
+                }
+            }
+            NodeKind::Call => {
+                for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
+                    for inner in &param.children {
+                        if let Some(name) = &inner.text {
+                            names.push(name.as_str());
+                        }
+                    }
+                }
+            }
+            NodeKind::Name => {
+                if let Some(name) = &node.text {
+                    // 与 `Lowerer::looks_like_type` 同一判据：首字母大写是变体名。
+                    if !Lowerer::looks_like_type(name) {
+                        names.push(name.as_str());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(node, &mut names);
+    names
 }
 
 /// 一个函数单元（`Fn` / `Lambda`）引用的名字：体里的名字**减去它自己的形参名**。
@@ -7025,6 +7127,94 @@ mod tests {
         let root = crate::parser::parse(src).root;
         let names = names_used_in_functions(&root);
         assert!(names.contains("v"), "real 这个 lambda 读的是顶层 v：{names:?}");
+        let mir = lower(src);
+        assert!(flag_of(&mir, "v"));
+    }
+
+    // ---- 绑定位置不是引用：`switch` 载荷 / `for` 绑定 / `let` 解构 ----
+    //
+    // `NodeKind::Pattern` 的三处构造全是**绑定位置**：
+    // - `let (a, b) = …`（parser.rs 的 parse_decl）：Pattern 在 Decl 的 children 里，
+    //   初值是它的**兄弟**节点；
+    // - `for i, x in xs`（parse_for 子句）：Pattern 在 ForClause 里，迭代源与
+    //   `with N parts` 的计数也是兄弟节点；
+    // - `Ok(v) => …`（parse_switch_body）：Pattern 是 Binary.children[0]，
+    //   分支体是 children[1]。
+    //
+    // MIR 侧这些名字由 `lower_pattern` / `lower_for` 的 `declare` 建成局部槽，
+    // 从不记 `referenced_by_function`；AST 侧必须同一口径，否则会多出一条全局声明。
+    // 保守多记曾经掩盖过这个洞（多记只多一条声明），但 `globals_reference_parity`
+    // 要求两侧**严格相等**，所以这不是可容忍的噪声。
+
+    /// `switch` 的载荷绑定不是对同名顶层变量的引用（含**分支体里**用到它的情形）。
+    #[test]
+    fn switch_payload_binding_is_not_a_top_level_reference() {
+        // 分支体里的 `v` 也是同一个载荷槽——它同样是 Pattern 的兄弟节点，
+        // 只跳过 Pattern 子树是不够的，还要让绑定名遮住自己那一支的分支体。
+        let src = "var v = 100\nfn f(s: Text) -> Integer {\n switch Integer.parse(s) {\n  Ok(v) => v\n  Err(e) => 0\n }\n}\nprint(f(\"1\"))\n";
+        let root = crate::parser::parse(src).root;
+        let names = names_used_in_functions(&root);
+        assert!(!names.contains("v"), "switch 载荷绑定 v 被当成了顶层变量引用：{names:?}");
+        let mir = lower(src);
+        assert!(!flag_of(&mir, "v"), "MIR 也不记 v（它解析到载荷槽）");
+    }
+
+    /// `for` 的绑定名不是引用；**迭代源**里的同名名字仍然是。
+    #[test]
+    fn for_binding_is_not_a_top_level_reference_but_the_iterable_is() {
+        // 循环体里的 `i` 解析到绑定槽；迭代表达式 `xs` 在绑定之前求值，是真引用。
+        let src = "var i = 9\nvar xs = [1, 2]\nfn h() -> Integer {\n var t = 0\n for i, x in xs {\n  t = t + i + x\n }\n t\n}\nprint(h())\n";
+        let root = crate::parser::parse(src).root;
+        let names = names_used_in_functions(&root);
+        assert!(!names.contains("i"), "for 绑定名 i 被当成了顶层变量引用：{names:?}");
+        assert!(names.contains("xs"), "迭代源 xs 是真引用，不能漏记：{names:?}");
+        let mir = lower(src);
+        assert!(!flag_of(&mir, "i"), "MIR 也不记 for 绑定名");
+        assert!(flag_of(&mir, "xs"), "MIR 记了迭代源 xs");
+    }
+
+    /// 绑定名与顶层变量同名时，**语义上不串到顶层**：三路都必须给出 2 而不是 8。
+    #[test]
+    fn switch_binding_shadowing_a_global_keeps_its_own_value() {
+        // 这是本组最关键的判据：如果绑定名被解析成顶层变量，`n + 1` 会读到 7 得 8。
+        let src = "var n = 7\nfn f() -> Integer {\n switch Integer.parse(\"1\") {\n  Ok(n) => n + 1\n  Err(e) => 0\n }\n}\nprint(f())\n";
+        let mir = lower(src);
+        assert!(!flag_of(&mir, "n"));
+        // 解释器是语义基准：走的是与两个后端相同的 AST，但按作用域逐层查找绑定。
+        let out = crate::eval::run(src).expect("解释器应当能跑").trim().to_string();
+        assert_eq!(out, "2", "载荷绑定应当遮蔽顶层 n（7），得到自己的 1 + 1");
+    }
+
+    /// `let` 解构里的名字是绑定，不是引用。
+    ///
+    /// 只钉「模式自身不被当成引用」这一条：体里再用 `a + b` 属于**块内局部量**，
+    /// 那一层按设计仍然保守收（见 [`names_used_in_functions`] 的「仍保守」一段），
+    /// 所以这里让块尾是 `0`，把两者分开。
+    #[test]
+    fn let_destructuring_binding_is_not_a_top_level_reference() {
+        let src = "var a = 5\nvar b = 5\nfn g() -> Integer {\n let (a, b) = (1, 2)\n 0\n}\nprint(g())\n";
+        let root = crate::parser::parse(src).root;
+        let names = names_used_in_functions(&root);
+        assert!(!names.contains("a"), "let 解构绑定 a 被当成了顶层变量引用：{names:?}");
+        assert!(!names.contains("b"), "let 解构绑定 b 被当成了顶层变量引用：{names:?}");
+    }
+
+    /// 绑定之外仍然要收：switch 的被匹配值、其他分支体里的真引用都不能漏。
+    #[test]
+    fn switch_and_for_still_collect_real_references_outside_bindings() {
+        // `Err(e) => v` 里的 v 是真引用（那一支没有绑定 v）；`Integer.parse` 的
+        // 被匹配值 `s` 是形参、不记。
+        let src = "var v = 7\nfn f(s: Text) -> Integer {\n switch Integer.parse(s) {\n  Ok(e) => 0\n  Err(e) => v\n }\n}\nprint(f(\"1\"))\n";
+        let root = crate::parser::parse(src).root;
+        let names = names_used_in_functions(&root);
+        assert!(names.contains("v"), "Err 分支体里的 v 是真引用，不能漏记：{names:?}");
+        let mir = lower(src);
+        assert!(flag_of(&mir, "v"), "MIR 同样记这一处");
+        // 没有绑定的分支（`.name` 常量模式）也不该把名字算成绑定。
+        let src = "var v = 7\nfn f() -> Integer {\n switch 1 {\n  0 => 0\n  _ => v\n }\n}\nprint(f())\n";
+        let root = crate::parser::parse(src).root;
+        let names = names_used_in_functions(&root);
+        assert!(names.contains("v"), "通配分支体里的 v 是真引用：{names:?}");
         let mir = lower(src);
         assert!(flag_of(&mir, "v"));
     }
