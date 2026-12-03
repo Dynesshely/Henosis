@@ -5,17 +5,17 @@
 | [roadmap.md](roadmap.md) | **单一事实源**：做到哪、还剩什么、下一步先做什么 |
 | [long-term-plan.md](long-term-plan.md) | **分层目标**：L1–L4 的进入条件与可验证判据 |
 | [lsp-references-plan.md](lsp-references-plan.md) | **L3 方案**：references / rename / signatureHelp 的复用点与风险 |
-| [l1-retirement-plan.md](l1-retirement-plan.md) | **L1 第三步施工计划**：删 20000 行旧直译的四步顺序与风险 |
+| [l1-retirement-plan.md](l1-retirement-plan.md) | **L1 第三步施工记录（已完成）**：删 20000 行旧直译的四步顺序与风险；文中 `cbackend.rs` / `llvm.rs` 已不存在 |
 | [audit-match-fallbacks.md](audit-match-fallbacks.md) | **审计**：569 处 `_ =>` 兜底里哪些会静默吞掉遗漏 |
 | [ignore-ledger.md](ignore-ledger.md) | **L1 真实剩余缺口**：`#[ignore]` 账本（已清零） |
-| [examples-coverage-audit.md](examples-coverage-audit.md) | **73 个 examples 的实测盘点**：5 个后端缺陷 + 14 个语言未实现 |
+| [examples-coverage-audit.md](examples-coverage-audit.md) | **示例覆盖盘点（历史快照）**：5 个后端缺陷 + 14 个语言未实现；文中计数早于当前语料，当前为 100 个 `.henosis` |
 | [l4-wasm-plan.md](l4-wasm-plan.md) | **L4 WASM 方案**：freestanding 路线、本机工具链实测、三个坑 |
 | [milestone-four-layers.md](milestone-four-layers.md) | **四层目标收官**：判据、证据、五条方法论 |
 | [vscode-feature-sync-plan.md](vscode-feature-sync-plan.md) | **VS Code 功能同步方案**（六阶段，已完成） |
 | [vscode-feature-sync-delivery.md](vscode-feature-sync-delivery.md) | **交付摘要**：六个提交、你能看到什么、验收清单 |
 | [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
-| [handoff-cell-backends.md](handoff-cell-backends.md) | **交接**：`Cell` 的原生后端支持（未完成） |
+| [handoff-cell-backends.md](handoff-cell-backends.md) | **历史交接（已失效）**：`Cell` 的原生后端支持，写于旧直译后端时期 |
 | [type-system-report.md](type-system-report.md) | **专题报告**：类型系统是否图灵完备、能否做类型体操 |
 | [0037-closure-alias.md](decisions/0037-closure-alias.md) | 闭包别名：值拷贝、不随源变量变；`Callee::Closure` 必须带槽 |
 | [0036-comptime-caching.md](decisions/0036-comptime-caching.md) | `comptime` 缓存语义：键、生命周期、惰性与三路差异 |
@@ -47,7 +47,7 @@
 | [0007-lossless-cst.md](decisions/0007-lossless-cst.md) | 无损 CST：不变量、字节偏移、重排缩进 |
 | [engineering-notes.md](engineering-notes.md) | **工程笔记**：歧义的四个层、兜底计数、踩过的 8 个坑 |
 | [stdlib/](stdlib/README.md) | **标准库门面**：三层划分、门面原则、各模块 API 面 |
-| [ecosystem/](ecosystem/README.md) | **编辑器生态**：语法高亮、语义高亮、补全、LSP 契约、VS Code 扩展骨架 |
+| [ecosystem/](ecosystem/README.md) | **编辑器生态**：语法高亮、语义高亮、补全、LSP 契约、VS Code 扩展（本仓库 `editors/vscode`，0.4.3） |
 | [open-questions.md](open-questions.md) | 待决问题登记表（语法 / 解析 / 语义 / 工具链） |
 | [dev-environment.md](dev-environment.md) | 构建环境与本机 MSVC 问题 |
 | [decisions/0001](decisions/0001-codename-henosis.md) | 项目代号 |

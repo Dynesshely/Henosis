@@ -52,7 +52,10 @@
 
 ## 模块索引
 
-15 个模块全部落地（实现状态见 [0009](../decisions/0009-stdlib-implementation.md) 与后续 ADR）。
+15 个模块都有**可用的实现与文档**，但**不是每个成员都已落地**：`fs` 的部分成员、
+`net` / `process` / `test` 仍标 🟡，边界写在各自文档的「当前实现」「待定」小节
+（设计沿革见 [0009](../decisions/0009-stdlib-implementation.md) 与后续 ADR）。
+下表「实现」列是当前状态的单一事实源。
 
 > **写示例时不要 `import`。** 花括号点名某个 `@std/*` 模块成员的写法只会被解析，
 > 运行期不产生任何绑定（`ir.rs` 把 `ImportBinding` 归为 `DeclOnly`），调 `read(...)` 会报「未定义的函数」。

@@ -20,18 +20,18 @@
 | 层 | 状态 |
 |---|---|
 | 语法设计 | 基线已定（`0004`），开放项见 `open-questions.md` |
-| 示例 corpus | 61 个 `.henosis`：17 basic / 4 scenarios / 2 demos / **27 runnable** / 8 bench / 1 network / 2 modules |
+| 示例 corpus | **100 个** `.henosis`：17 basic / 5 scenarios / 2 demos / **65 runnable**（各带 `.out`）/ 8 bench / 1 network / 2 modules |
 | 词法器 | ✅ 无损词法，含反引号、kebab、原始字符串、最长匹配 |
 | 解析器 | ✅ 语句 + 表达式（Pratt），四项兜底计数全为 0 |
 | 格式化器 | ✅ 行级三遍对齐，幂等 |
 | 语义层 | ✅ 符号收集、名字解析、实参数目、成员访问、`?` 传播、命名空间校验 |
-| 解释器 | ✅ **28 / 28 可运行用例** |，语义权威（[0006](decisions/0006-interpreter-plan.md)） |
-| C 后端 | ✅ **20 / 26**，输出与解释器逐字节一致（[0016](decisions/0016-c-backend.md)） |
-| LLVM 后端 | ✅ **20 / 26**，输出与解释器逐字节一致（[0019](decisions/0019-llvm-backend.md)） |
-| 标准库 | ✅ **14 个模块**全部落地（[stdlib/](stdlib/README.md)） |
+| 解释器 | ✅ **65 / 65** 可运行用例（`examples/runnable`），语义权威（[0006](decisions/0006-interpreter-plan.md)） |
+| C 后端 | ✅ 不再直译 AST：由 MIR 生成，逐字节一致由 `tests/ir_path_parity.rs` 强制（[0016](decisions/0016-c-backend.md) · [0033](decisions/0033-ir.md)） |
+| LLVM 后端 | ✅ 同样走 MIR，一致性由 `tests/ir_to_llvm_coverage.rs` 强制（[0019](decisions/0019-llvm-backend.md) · [0033](decisions/0033-ir.md)） |
+| 标准库 | 🟡 15 个模块（`core` 11 + `std` 4），对应 `docs/stdlib` 的 16 篇 `.md`（另 1 篇是顶层 README）；`net` / `process` / `test` 标 🟡，`fs` 有部分成员未实现（[stdlib/](stdlib/README.md)） |
 | LSP | ✅ 诊断 / 语义高亮 / 格式化 / 补全 / 悬停（含推断类型）/ 推断类型灰字 / 跳转（含类型定义）/ 文档内高亮 / 折叠 / 修复 |
 | 模块系统 | ✅ 命名空间绑定文件结构，`import` / `using`（[0021](decisions/0021-module-system.md)） |
-| 测试 | **268 个**，源码约 1.8 万行 |
+| 测试 | **1261 个**（`src/` 内嵌 962 + `tests/` 集成 299；`#[ignore]` 为 0），源码 37 个文件、75,145 行 |
 ## 仓库结构
 
 ```
@@ -49,17 +49,21 @@ crates/henosis/          单 crate：前端 + 解释器 + 双后端 + LSP
   src/value.rs           运行时值（近似模型，见 0006）
   src/eval.rs            树遍历解释器 + 标准库内建
   src/iter.rs            惰性迭代器（源 + 步骤链，见 0017）
-  src/cbackend.rs        C 后端（+ cbackend_runtime.c）
-  src/llvm.rs            LLVM IR 后端（见 0019）
+  src/runtime.rs         原生后端共用的 C 运行时前缀（内嵌 cbackend_runtime.c / cbackend_native.c）
+  src/ir.rs              HIR + MIR：三个执行体收敛到一份共享语义（见 0033）
+  src/lower.rs           AST → MIR
+  src/ir_to_c.rs         MIR → C
+  src/ir_to_llvm.rs      MIR → LLVM IR
   src/modules.rs         模块解析、命名空间、依赖图（见 0020/0021）
-  src/fs.rs   net.rs  process.rs  log.rs  time.rs    标准库 std 层
+  src/fs.rs   net.rs  process.rs  log.rs  time.rs    标准库运行时（std 层 + core 的 log/time）
   src/semantic.rs        语义高亮的 token 分类
   src/completion.rs      补全候选
   src/scan.rs            引号感知的扫描工具
   tests/corpus.rs        corpus 测试（示例即规范）
-  tests/runnable.rs      26 个可运行用例的期望输出
-  tests/cbackend.rs      C 后端一致性 + 覆盖率基线
-  tests/llvm.rs          LLVM 后端一致性 + 覆盖率基线
+  tests/runnable.rs      65 个可运行用例的期望输出（`examples/runnable/*.out`）
+  tests/ir_path_parity.rs       新 C 路径与解释器的一致性
+  tests/ir_to_llvm_coverage.rs  LLVM 路径：clang 接受 + 运行输出与 C 后端一致
+  tests/native_parity.rs        三路对拍
 examples/                语法样本与场景示例
 docs/decisions/          架构决策记录（ADR）
 scripts/cargo.ps1        构建封装（本机 MSVC 环境适配）
@@ -100,7 +104,7 @@ examples/bench/          微基准（light 三后端可比，heavy 只比原生�
 | `henosis stats <路径>` | 汇总四项兜底、解析计数与错误数 |
 | `henosis run <文件>` | 解释执行（支持多模块） |
 | `henosis build <文件> [--out <exe>]` | 编译为原生可执行（C 后端） |
-| `henosis build <文件> --emit-llvm <ll> --out <exe>` | 编译为原生可执行（LLVM 后端） |
+| `henosis build <文件> --emit-llvm[=<ll>] --out <exe>` | 编译为原生可执行（LLVM 后端）；`--emit-llvm` 是开关，不给值就写默认命名 |
 | `henosis test [--update] [路径...]` | 跑 `test` / `property` / `snapshot` 块 |
 | `henosis lint <路径>` | 诊断汇总（编辑器用） |
 | `henosis lsp --stdio` | 启动语言服务器 |
@@ -116,14 +120,15 @@ examples/bench/          微基准（light 三后端可比，heavy 只比原生�
 
 | 路径 | 定位 | 覆盖 |
 |---|---|---|
-| 解释器 | 语义定义 | 28 / 28 |
-| C 后端 | 证明「语义可移植」 | 20 / 26 |
-| LLVM 后端 | 优化路线 | 20 / 26 |
+| 解释器 | 语义定义 | 65 / 65（`examples/runnable`） |
+| C 后端 | 证明「语义可移植」 | 见 `tests/ir_path_parity.rs` |
+| LLVM 后端 | 优化路线 | 见 `tests/ir_to_llvm_coverage.rs` |
 
-两个原生后端覆盖**完全相同的 20 个用例**，输出逐字节一致。剩余 6 个全部依赖标准库运行时（见 [0023](decisions/0023-native-value-model.md)）。
-剩余缺口集中在 lambda / Map / 标准库——属于运行时特性而非语义核心。
+两个原生后端都已不从 AST 直译：`AST → MIR`（`src/lower.rs`）之后由 `ir_to_c` / `ir_to_llvm`
+各自生成，见 [0033](decisions/0033-ir.md)。旧的两份直译实现在 `fbb2e99` 已整体退役。
 
-验收由 `tests/cbackend.rs` 与 `tests/llvm.rs` 强制：编译产物输出必须与解释器逐字节相同，且覆盖率有基线守卫。
+验收由测试强制，不再由文档承诺：`tests/ir_path_parity.rs`（C 产物运行输出 == 解释器）、
+`tests/ir_to_llvm_coverage.rs`（clang 接受 + 运行输出与 C 后端一致）、`tests/native_parity.rs`（三路对拍）。
 
 ## 示例即规范
 

@@ -29,41 +29,41 @@
 | M1 | 语法基线 | ✅ | [0004](decisions/0004-syntax-baseline.md) |
 | M2 | 词法 / 语法 / 格式化 / CST | ✅ | [0005](decisions/0005-frontend-plan.md) · [0007](decisions/0007-lossless-cst.md) |
 | M3 | 语义层（符号 / 名字 / 检查 / 重载决议） | ✅ 子集 | [0006](decisions/0006-interpreter-plan.md) |
-| M4 | 解释器 | ✅ 22 / 22 用例 | [0006](decisions/0006-interpreter-plan.md) |
-| M5 | 标准库 14 模块 | ✅ 全部落地 | [0009](decisions/0009-stdlib-implementation.md) · [stdlib/](stdlib/README.md) |
+| M4 | 解释器 | ✅ 65 / 65 用例（`examples/runnable`） | [0006](decisions/0006-interpreter-plan.md) |
+| M5 | 标准库 15 模块 | 🟡 `docs/stdlib` 共 16 篇文档，其中 `net` / `process` / `test` 仍标 🟡、`fs` 有部分成员未实现 | [0009](decisions/0009-stdlib-implementation.md) · [stdlib/](stdlib/README.md) |
 | M6 | 惰性迭代器 | ✅ | [0017](decisions/0017-lazy-iter.md) |
 | M7 | 模块系统（命名空间绑定文件结构） | ✅ | [0020](decisions/0020-cross-file-compilation.md) · [0021](decisions/0021-module-system.md) |
 | M8 | property / snapshot 测试 | ✅ | [0018](decisions/0018-property-and-snapshot.md) |
-| M9 | C 后端 | ✅ 30 / 30，输出逐字节一致 | [0016](decisions/0016-c-backend.md) |
-| M10 | LLVM 后端 | ✅ 30 / 30，输出逐字节一致 | [0019](decisions/0019-llvm-backend.md) |
+| M9 | C 后端 | ✅ 由 MIR 生成，运行输出与解释器逐字节一致（`tests/ir_path_parity.rs`） | [0016](decisions/0016-c-backend.md) · [0033](decisions/0033-ir.md) |
+| M10 | LLVM 后端 | ✅ 由 MIR 生成，运行输出与 C 后端逐字节一致（`tests/ir_to_llvm_coverage.rs`） | [0019](decisions/0019-llvm-backend.md) · [0033](decisions/0033-ir.md) |
 | M11 | LSP | ✅ 15 类能力（诊断 / 高亮 / 补全 / 悬停 / 推断类型灰字 / 跳转 / 类型定义 / 文档内高亮 / 格式化 / 折叠 / 修复 / 签名 / 引用 / 重命名） | [ecosystem/lsp.md](ecosystem/lsp.md) |
 | M12 | 元编程（`comptime` / `macro`） | 🟡 `quote` / `comptime` / 语法宏（`$...$`）三路可用；语法树 API 未做 | [0026](decisions/0026-metaprogramming-stage-one.md) · [0027](decisions/0027-macro-expansion.md) |
-| M13 | 抽 IR（HIR + MIR） | 🟡 P1 完成（30 / 30 下降到 MIR）；P2 进行中（`AST → IR → C` 覆盖 **17 / 30**，与旧直译产物逐字节一致） | [0033](decisions/0033-ir.md) |
+| M13 | 抽 IR（HIR + MIR） | ✅ P1–P4 全部完成：`AST → MIR` 全量下降，`MIR → C` / `MIR → LLVM` 生成，旧直译后端已退役（`fbb2e99`） | [0033](decisions/0033-ir.md) |
 
 ## 规模
 
 | 项 | 数量 |
 |---|---|
-| `.henosis` 示例 | 64（17 basic / 5 scenarios / 2 demos / 29 runnable / 8 bench / 1 network / 2 modules） |
-| 可运行用例 | 29，全部有期望输出断言 |
-| 测试 | 268 个（库）+ 34 个集成用例 |
-| Rust 源码 | 约 1.9 万行，26 个文件 |
-| ADR | 27 份 |
-| 标准库模块 | 14 个 |
+| `.henosis` 示例 | **100**（17 basic / 5 scenarios / 2 demos / **65 runnable** / 8 bench / 1 network / 2 modules） |
+| 可运行用例 | **65**，每个都有对应的 `.out` 期望输出 |
+| 测试 | **1261**（`src/` 内嵌 962 + `tests/` 集成 299；`#[ignore]` 为 0） |
+| Rust 源码 | **75,145 行**，`crates/henosis/src` 下 37 个 `.rs` |
+| ADR | **39 份** |
+| 标准库模块 | **15 个**（core 11 + std 4），文档共 16 篇 |
 
 ## 三个后端的分工
 
 ```
-             ┌── 解释器（语义权威）  31 / 31
-源码 ────────┼── C 后端             31 / 31 ┐
-             └── LLVM 后端          31 / 31 ┴ 输出与解释器逐字节一致
+             ┌── 解释器（语义权威）  65 / 65
+源码 ────────┼── C 后端             见 tests/ir_path_parity.rs ┐
+             └── LLVM 后端          见 tests/ir_to_llvm_coverage.rs ┴ 输出与解释器逐字节一致
 ```
 
 **逐字节一致由测试强制**，不是文档承诺：
 
-- `tests/cbackend.rs`：`compiled_output_matches_interpreter` + `cbackend_coverage_baseline`
-- `tests/llvm.rs`：`llvm_output_matches_interpreter` + `llvm_coverage_baseline`
-- `tests/runnable.rs`：22 个可运行用例的期望输出
+- `tests/ir_path_parity.rs`：`ir_path_matches_the_interpreter_on_covered_programs`（C 产物运行输出 == 解释器）
+- `tests/ir_to_llvm_coverage.rs`：`covered_programs_generate_llvm_clang_accepts` + `ir_to_llvm_runs_match_c_backend`
+- `tests/runnable.rs`：65 个可运行用例的期望输出
 - `tests/native_parity.rs`：本轮新补的表达力回归（连字符标识符、顶层变量被函数引用、
   表达式 `if`、`break` / `continue`、`return` 语句、LLVM 下标读写与同名局部变量），
   同样三路逐字节比
@@ -71,9 +71,8 @@
 `examples/scenarios/algorithms/02-primes.henosis`（容量 10,000,010 的两个整数列表）现在
 **三路都跑通且输出逐字节一致**；它不在 `examples/runnable` 的计数里，属于场景示例。
 
-两个原生后端覆盖**完全相同**的 31 个用例（即 `examples/runnable` 全部）：
-`hello` `fib` `sum` `countdown` `enumerate` `collections` `records` `switch` `lambdas` `classes`
-`result` `interfaces` `tests` `maps` `iter` `property` `fill` `alias` `slist` `maps-null` `cells` `stdlib` `fs` `log` `time` `regex-json` `raw-strings` `overloads` `metaprogramming` `macros`
+`examples/runnable` 现在有 **65** 个用例、65 个 `.out`；`ir_path_parity` 的覆盖面（含内联与跨语料程序）
+比逐个列出用例名更准，**以上面的测试为唯一事实源**，本文不再手抄清单一遍——手抄过一次，立刻与语料漂移。
 
 ## 抽 IR 的进度（[0033](decisions/0033-ir.md)）
 
@@ -83,21 +82,16 @@
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| P1 | `AST → MIR`（`src/lower.rs`） | ✅ `examples/runnable` **31 / 31** 可下降；`tests/lower_coverage.rs` 守护 |
-| P2 | `MIR → C`（`src/ir_to_c.rs`），与旧直译**并存** | ✅ 旧路径能编译的示例**全部**能生成，产物规范化后逐字节相同；`tests/ir_path_parity.rs` 守护 |
-| P3 | `MIR → LLVM`（`src/ir_to_llvm.rs`） | 🟡 **30 / 33** 用例的产物与 C 后端运行输出逐字节相同（剩 09-lambdas / 21-iter / 33-closure-from-function，都要闭包）；`native_parity` 三路对拍只有 **14 / 33**，19 个失败名单见 [long-term-plan.md](long-term-plan.md) 的 L1 一节 |
+| P1 | `AST → MIR`（`src/lower.rs`） | ✅ `examples/runnable` 全部可下降（`tests/lower_coverage.rs` 用 `KNOWN_GAPS` 为空表 + 全量扫描守护，不手抄总数） |
+| P2 | `MIR → C`（`src/ir_to_c.rs`） | ✅ 已接管默认路径，旧直译随后退役；今天的判据是「产物运行输出 == 解释器」，`tests/ir_path_parity.rs` 守护 |
+| P3 | `MIR → LLVM`（`src/ir_to_llvm.rs`） | 🟡 产物与 C 后端运行输出逐字节一致的范围由 `tests/ir_to_llvm_coverage.rs` 的用例清单界定（闭包曾是最长的一段缺口）；本文不再手抄分子分母 |
 | P4 | 旧直译路径退役 | ✅ `fbb2e99` 删除 `cbackend.rs` + `llvm.rs`（20229 行，源码 74105 → 53876，-27.3%） |
 
-P2 的判据是「两条路径的 `.c` 规范化后逐字节相同」，规范化只允许抹平三类与语义无关的差异
-（浮点字面量文本、临时符号编号、空行与行尾空白），工具是 `scripts/c-diff.ps1`。
+P2 的判据原本是「两条路径的 `.c` 规范化后逐字节相同」（工具 `scripts/c-diff.ps1`）。
+**旧路径删除后这个判据已不存在**：第 3 步（`6668706`）把参照物换成了**解释器**——
+比对的是「CLI 构建产物的运行输出 == 解释器输出」，`normalize()` 的三条规则全删了，
+原因见 [l1-retirement-plan.md](l1-retirement-plan.md) §六之二。
 
-判据是**相对旧路径**的：旧路径能编译的示例，新路径必须也能下降 + 生成。
-整个 `examples/` 有 65 个 `.henosis`，其中 46 个旧路径能编译——这 46 个全部通过
-（1 个例外是故意报错的示例，见 `tests/ir_path_parity.rs` 的 `KNOWN_LOWER_ERRORS`），
-其余 18 个旧路径自己就编不过（缺 stdlib 模块 / 缺语言特性），不计入。
-
-**注意**：早期提交里写的「30 / 30」指的是 `examples/runnable` 那 30 个，
-是个有边界条件的说法；现在改用相对判据，覆盖面才完整。
 P2 期间在下降阶段补上的真实缺口（都不是「生成器写法问题」）：
 
 - **class 头部构造字段**在 AST 里没有子节点，TypeLayout.fields 恒为空；
@@ -114,7 +108,7 @@ P2 期间在下降阶段补上的真实缺口（都不是「生成器写法问�
 
 **P2 的副产物是一份「旧路径隐式约定」清单**——缩进宽度、循环体双括号、函数后空行、
 打印器首个字段前的空格、`hi_result` 的 Err 三字段、闭包兜底 return 的判据……
-这些从未被写下过，只存在于 `cbackend.rs` 的代码里。
+这些从未被写下过，只存在于已删除的旧 C 后端代码里。
 
 ## P3 的前置：三处类型推断收成一处
 
@@ -198,8 +192,9 @@ P2 期间在下降阶段补上的真实缺口（都不是「生成器写法问�
 
 ### 旧 LLVM 后端的两条真实缺陷（P3 期间发现）
 
-这两条与 `ir_to_llvm` 无关，是 `llvm.rs` 自己的问题，记下来因为它们是
-「22 条 `native_parity` 全绿却不代表正确」的直接证据：
+这两条与 `ir_to_llvm` 无关，是旧直译后端自己的问题，记下来因为它们是
+「22 条 `native_parity` 全绿却不代表正确」的直接证据（`llvm.rs` 已在 `fbb2e99` 整体删除，
+下面是历史记录，文中路径都已不存在）：
 
 | 缺陷 | 表现 |
 |---|---|
@@ -221,12 +216,13 @@ opaque pointer 下 clang 不校验 pointee，所以**能编译**。
 而不是 `55`——**IR 完全合法，clang 一声不响**。同类问题还有「漏调 `hi_init()` 导致
 换行多一个 `\r`」：IR 合法、算得对，只有逐字节比对才看得见。
 
-## 剩余缺口（0 / 29）
+## 剩余缺口
 
-`examples/runnable` 的 31 个用例现在**三路全通**，两个原生后端不再有「语法上不支持」的用例。
-元编程这块（`quote` / `comptime` / 语法宏）在 31/31 里已经可用，细节见 [0026](decisions/0026-metaprogramming-stage-one.md)。
+`examples/runnable` 的 **65** 个用例（65 个 `.out`）都有三路覆盖的用例；实际通过数不要从本文抄——
+以 `tests/ir_path_parity.rs` 与 `tests/ir_to_llvm_coverage.rs` 的运行为准（本批未编译，未实测）。
+元编程这块（`quote` / `comptime` / 语法宏）已经可用，细节见 [0026](decisions/0026-metaprogramming-stage-one.md)。
 
-仍存在的**非用例级**缺口（不影响 31/31，但值得排期）：
+仍存在的**非用例级**缺口：
 
 > 2026-11-24 起，标准库缺口由 `crates/henosis/tests/stdlib_contract.rs` 的 17 条 `#[ignore]` 契约钉住；
 > 已完成 9 条（Time/Duration/Text/Map），剩 8 条（Log 4、Net 2、IANA 时区 2）。

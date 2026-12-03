@@ -1,6 +1,8 @@
 # 生态：编辑器支持
 
-本目录面向**实现者**：描述编辑器支持的全部约定与事实。扩展本身在 `editors/vscode/`，与 CLI 同仓演进。
+本目录面向**实现者**：描述编辑器支持的全部约定与事实。扩展本身在 `editors/vscode/`，与 CLI 同仓演进；
+`package.json` 当前版本 **0.4.3**，vsix 由本仓库的 `.github/workflows/vscode-extension.yml` 打包，
+不存在独立的发布仓库。
 
 ## 文档地图
 
@@ -10,7 +12,7 @@
 | [semantic-tokens.md](semantic-tokens.md) | 语义高亮：类型/修饰符映射 | 扩展作者 + LSP 实现者 |
 | [completion.md](completion.md) | 智能补全：触发场景、来源、优先级、边界 | 扩展作者 + LSP 实现者 |
 | [lsp.md](lsp.md) | 语言服务器契约：能力、消息、位置与诊断格式 | LSP 实现者 |
-| [extension.md](extension.md) | 扩展骨架：package.json、激活、启动 LSP、发布 | 扩展作者 |
+| [extension.md](extension.md) | 扩展结构：package.json、激活、启动 LSP、发布（已落地为 0.4.3） | 扩展作者 |
 | [HANDOFF.md](HANDOFF.md) | **交接说明**：给新会话的单一入口（任务、必读、坑、验收） | 新会话 |
 
 ## 一条硬约束：扩展不实现语言逻辑
@@ -43,7 +45,7 @@
 |---|---|
 | 语言 id | `henosis` |
 | 扩展名 | `.henosis` |
-| 配置文件名 | `henosis.toml`（已定义，见 [ADR 0029](../decisions/0029-henosis.toml.md)） |
+| 配置文件名 | `henosis.toml`（已定义，见 [ADR 0029](../decisions/0029-toolchain-config.md)） |
 | 格式化命令 | `henosis format --stdin`（编辑器）/ `format --check`（CI） |
 
 ## 与语言本身的边界
