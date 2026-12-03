@@ -6058,6 +6058,32 @@ impl<'a> Generator<'a> {
                 let tree = self.build_json_tree(&code, &ty)?;
                 (tree, "%hi_json*".to_string())
             }
+            // `Json.equal(a, b) -> Boolean`（`json.md:41`）：与解释器 `eval.rs:4557`
+            // 及 C 侧的 `hi_json_equal_value` 走**同一个**运行时入口（`json::equal`
+            // 的深比较——对象键顺序不参与、数组顺序参与、数字按值比），
+            // 所以三条路的语义不可能分叉。
+            //
+            // 返回 `i32` 与共享事实源的 `Boolean` 一致（交叉校验会核对这一点）。
+            ("Json", "equal") => {
+                // 实参必须**已经求值成 Json 句柄**：`Json.equal(1, 2)` 若照发，
+                // `builtin_arg` 的 `promote` 会报「不支持的类型转换 i64 -> %hi_json*」
+                // （离根因两跳）。判据是 `rendered` 里实参的真实 LLVM 类型——
+                // 与 C 侧读 `value_ctype_opt` 是同一条结论的两种问法。
+                // 文案与解释器 `eval.rs:4559` 的「Json.equal 需要两个 Json」同口径。
+                for argument in rendered.iter().take(2) {
+                    if argument.1 != "%hi_json*" {
+                        return Err("Json.equal 需要两个 Json".to_string());
+                    }
+                }
+                let left = self.builtin_arg(&rendered, 0, "%hi_json*", "Json.equal 需要两个 Json 实参")?;
+                let right = self.builtin_arg(&rendered, 1, "%hi_json*", "Json.equal 需要两个 Json 实参")?;
+                self.declare("declare i32 @hi_json_equal_value(%hi_json*, %hi_json*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i32 @hi_json_equal_value(%hi_json* {left}, %hi_json* {right})"
+                ));
+                (out, "i32".to_string())
+            }
             ("Time", "parse") | ("DateTime", "parse") => {
                 let text = self.builtin_arg(&rendered, 0, "i8*", "Time.parse 需要一个文本实参")?;
                 self.declare("declare i64 @strlen(i8*)");
@@ -11451,6 +11477,23 @@ impl<'a> Generator<'a> {
                     self.finish_result("%hi_fresult", &flag, "double", payload, &error),
                     "%hi_fresult".to_string(),
                 ))
+            }
+            // Json 的 `Countable`：`j.isEmpty() -> Boolean`，判据与解释器
+            // `eval.rs:5673` 逐字同源（`Json.length(tree) == 0`）——**标量也算空**
+            // （`Json.of(3).isEmpty()` 是 `true`，因为标量的 length 是 0；
+            // `json.md:40` 明写「与 isEmpty() 同属 Countable，非容器为 0」）。
+            // 与 C 侧 `("hi_vlist", "isEmpty")` 那批共用同一个运行时入口。
+            ("%hi_json*", "isEmpty") => {
+                self.declare("declare i64 @hi_json_length_value(%hi_json*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i64 @hi_json_length_value(%hi_json* {receiver_code})"
+                ));
+                let zero = self.temp();
+                self.line(format!("{zero} = icmp eq i64 {out}, 0"));
+                let flag = self.temp();
+                self.line(format!("{flag} = zext i1 {zero} to i32"));
+                Ok((flag, "i32".to_string()))
             }
             // 文本**没有** `.isEmpty`：`text.md` 没有登记（`isEmpty` 只在 List / Map 的
             // `Countable` 契约上，见 `TEXT_ISEMPTY_MESSAGE`）。放在用户方法兜底之前。
