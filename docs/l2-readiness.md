@@ -1,7 +1,22 @@
 # L2 摸底：闭包捕获与 comptime 在三个执行体的真实一致度
 
 > 状态：**调研报告**（2026-11-28）。只记录实测，不改代码。
-> 结论一句话：**L2 的两项能力现在都不是「三路都缺」，而是「缺在两个不同的地方」**——
+>
+> **⚠️ 2026-12-04 标注：全文的「旧 C 直译 / 旧 LLVM 直译」两行对照已失效。**
+> 那两个后端连同 `HENOSIS_C_DIRECT` / `HENOSIS_LLVM_DIRECT` 开关，已在 `fbb2e99` 整体删除
+> （`src/cbackend.rs` `src/llvm.rs` `tests/cbackend.rs` `tests/llvm.rs` 均不存在）。
+> 因此：
+>
+> - 文中「旧直译仍是 X / 旧直译已删除 Y」这类**现状判断**一律过时，只当作当时证据；
+> - 只涉及**新 C / 新 LLVM / 解释器**三路的结论仍然有效（那两个生成器还在，
+>   现在是 `ir_to_c` / `ir_to_llvm`，入口符号与 `captured_now` / `check_captured_write` 都还在）；
+> - 「新 C 一处捕获都没有」也已过时，见 §1.2 的标注与 `38-closure-capture`。
+>
+> 现行事实源：[roadmap.md](roadmap.md)、[0033](decisions/0033-ir.md)。
+>
+> ---
+>
+> 结论一句话（**当日**）：**L2 的两项能力现在都不是「三路都缺」，而是「缺在两个不同的地方」**——
 > 闭包捕获缺在**新 C**（`ir_to_c` 一处都还没有）、`comptime` 缺在**语句位置**与**宏副本共享**（
 > 三路都受影响，新 C 还多几处生成缺陷）。两份 ADR 的「语义裁决」仍然有效，
 > 但「三路都不支持」/「ir_to_llvm 卡在 Quote 与 Comptime」这类**现状描述已大面积过时**。
@@ -16,7 +31,7 @@
 | 工作区改动 | 采集期间 `crates/henosis/src/ir_to_c.rs` 属另一个会话在改（本轮**未碰**）；本报告只新增 `docs/l2-readiness.md` |
 | 探针位置 | `target/l2-probe/`（**已随本文删除**），源码见 §5 |
 | 默认路径 | `build` → `ir_to_c`（新 C）；`build --emit-llvm` → `ir_to_llvm`（新 LLVM） |
-| 旧直译对照 | `HENOSIS_C_DIRECT=1` / `HENOSIS_LLVM_DIRECT=1`（语义是「设了就回退」，不要求 `=1`） |
+| 旧直译对照 | `HENOSIS_C_DIRECT=1` / `HENOSIS_LLVM_DIRECT=1`（语义是「设了就回退」，不要求 `=1`）——**⚠️ 已失效**：这两个开关随 `cbackend.rs` / `llvm.rs` 在 `fbb2e99` 一起删除，今天设了毫无作用，也没有旧直译可对照 |
 
 四条命令（本轮每一格都是这四条之一跑出来的）：
 
@@ -24,8 +39,9 @@
 .\target\debug\henosis.exe run  <probe>.henosis                                        # 解释器
 .\target\debug\henosis.exe build <probe>.henosis --out=...\x.exe                       # 新 C（默认）
 .\target\debug\henosis.exe build <probe>.henosis --emit-llvm=...\x.ll --out=...\y.exe --opt=0  # 新 LLVM
-$env:HENOSIS_C_DIRECT='1';    ... build ...                                              # 旧 C 直译（对照）
-$env:HENOSIS_LLVM_DIRECT='1'; ... build --emit-llvm ...                                  # 旧 LLVM 直译（对照）
+# ⚠️ 下面两行是历史写法，开关已随旧直译后端删除（fbb2e99），今天不再有任何效果：
+$env:HENOSIS_C_DIRECT='1';    ... build ...                                              # 旧 C 直译（对照，已失效）
+$env:HENOSIS_LLVM_DIRECT='1'; ... build --emit-llvm ...                                  # 旧 LLVM 直译（对照，已失效）
 ```
 
 **方法约定**：先跑探针、再下结论。本文出现的每一个「已过时」都附一条实测输出，
@@ -58,7 +74,12 @@ $env:HENOSIS_LLVM_DIRECT='1'; ... build --emit-llvm ...                         
 | `comptime`：`test` 块之间隔离 | **泄漏（FAIL）** | — | — | 基准缺陷 |
 | `Net.*` | 有 | 无（生成期拒绝） | 无（生成期拒绝） | 符合 L2 目标；仅文案不同 |
 
-### 1.2 闭包捕获：新 LLVM 已有、新 C 一处都没有
+### 1.2 闭包捕获：新 LLVM 已有、新 C 一处都没有（**⚠️ 2026-12-04 已过时**）
+
+> 本节记的是 2026-11-28 的实测。**新 C（`ir_to_c`）后来补上了捕获闭包**，
+> 回归用例是 `examples/runnable/38-closure-capture.henosis`（以及 `40-closure-alias.henosis`），
+> 由 `tests/ir_path_parity.rs` 的 `COVERED` 收录。下面的三路输出快照因此只作历史记录，
+> 不要再据此判断「新 C 不支持捕获」。
 
 ```henosis
 // cl01
@@ -74,8 +95,8 @@ print(x)
 解释器      1 / 1 / 2   [exit=0]
 新 C        编译失败（MIR 路径）: ir_to_c 尚未支持捕获变量的闭包（hi_lam_0 捕获 1 个）
 新 LLVM     1 / 1 / 2   [exit=0]
-旧 C 直译   编译失败: C 后端暂不支持捕获环境的 lambda（引用了 x；需要先有类型系统，见 0023）
-旧 LLVM 直译  LLVM 代码生成失败（旧直译）: LLVM 后端暂不支持捕获环境的 lambda（引用了 x；见 0023）
+旧 C 直译   编译失败: C 后端暂不支持捕获环境的 lambda（引用了 x；需要先有类型系统，见 0023）  ← 该后端已删除（fbb2e99）
+旧 LLVM 直译  LLVM 代码生成失败（旧直译）: LLVM 后端暂不支持捕获环境的 lambda（引用了 x；见 0023）  ← 该后端已删除（fbb2e99）
 ```
 
 这条与 0035 §1.8 的整列结论相反：**`ir_to_llvm` 已经按 0035 §3.5 的形状实现了捕获**
@@ -391,6 +412,7 @@ FAIL ct16_test_leak.henosis / second —— 第 6 行: 断言失败
 ### 明确的取舍
 
 - **不修 F-2**（文本级捕获检查）：旧直译退役时整段删除，现在补等于多写一份要删的东西。0035 已如此裁决。
+  ——✅ 已兑现：旧直译在 `fbb2e99` 整删，这段结论因此不需要再改，它已经是**已完成**的裁决。
 - **不把 `Net.*` 进原生后端**：0030 D8 的边界是对的；L2 只需把拒绝文案改成可操作的那句。
 - **F-4 不单独排期**：并入第 1 步 1c（改错代价是静默调错函数，所以要在写捕获之前顺手清掉）。
 - **列表方法 / 列表打印 / 全局槽类型**（cl03/cl04/cl09/cl20）不属于 L2 的三项能力，

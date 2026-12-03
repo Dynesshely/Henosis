@@ -4,6 +4,10 @@
 > （-20229 行）。**本文提到的 `cbackend.rs` / `llvm.rs` / `tests/cbackend.rs` / `tests/llvm.rs`
 > 现在都不存在**（glob 确认），下面保留为施工记录：文中的行号、路径、依赖清单都是**删之前**的快照。
 > 现行事实源见 [0033](decisions/0033-ir.md) 与 [roadmap.md](roadmap.md)。
+>
+> **读法**：第 1–5 节（要删什么 / 真依赖清单 / 测试影响面）是**快照**，其中的行号、
+> 路径、符号名今日全部无效；**不要照着这些行号去改代码**。第六节之后的顺序与判据已经是历史，
+> 现行判据是「CLI 构建产物的运行输出 == 解释器」，由 `tests/ir_path_parity.rs` 守。
 
 > 2026-11-28 实地调研写成。前置条件已满足：默认路径已切到 MIR（`518b83b`），
 > `native_parity` 双腿 33/33。
@@ -12,7 +16,7 @@
 
 | 文件 | 行数 | 处置 |
 |---|---|---|
-| `crates/henosis/src/llvm.rs` | **12010** | **整删**（只有 1 个 pub 接口 `compile`） |
+| `crates/henosis/src/llvm.rs` | **12010** | **整删**（只有 1 个 pub 接口 `compile`）——✅ 已删（`fbb2e99`） |
 | `crates/henosis/src/cbackend.rs` | **8189** | **几乎整删**，保留 3 个 prelude 转发（见下） |
 | `crates/henosis/tests/llvm.rs` | 396 | 整删 |
 | `crates/henosis/tests/cbackend.rs` | 146 | 整删 |
@@ -29,17 +33,25 @@ pub fn native_runtime() -> &'static str    // NATIVE_RUNTIME
 ```
 
 **好消息：这些已经搬好了。** `448d6f1` 新建了 `crates/henosis/src/runtime.rs` 承接三个常量，
-`cbackend.rs` 现在只是同名转发。
+`cbackend.rs` 当时只是同名转发。
 
-所以退役动作是：
+所以退役动作是（**⚠️ 这四步已全部执行完毕，下面是当初的工单，不要再照做**）：
 
 ```
-1. ir_to_c.rs:3684/3688/3692 从 crate::cbackend::* 改指 crate::runtime::*
-2. 删掉 cbackend.rs 整个文件（8189 行）
-3. 删掉 llvm.rs 整个文件（12010 行）
+1. ir_to_c.rs:3684/3688/3692 从 crate::cbackend::* 改指 crate::runtime::*   [已完成]
+2. 删掉 cbackend.rs 整个文件（8189 行）                                      [已完成 fbb2e99]
+3. 删掉 llvm.rs 整个文件（12010 行）                                        [已完成 fbb2e99]
 ```
+
+> 今天这三个函数就在 `crates/henosis/src/runtime.rs`（`pub fn`，第 21 / 26 / 31 行）；
+> 调用点搬到了 `crates/henosis/src/ir_to_c.rs` 的 10732 / 10736 / 10740 行。
+> 原文的 `ir_to_c.rs:3684/3688/3692` 早已失效——**别按旧行号定位，用 `grep runtime_prelude`**。
 
 ## 三、`src/` 的全部真依赖（实地核对，共 5 处）
+
+> **历史快照**：下表五处依赖今天一处都不存在了（`cbackend.rs` / `llvm.rs` 已整删，
+> 两个 `*_DIRECT` 分支也已从 `main.rs` 移除）。这里的 `ir_to_c.rs:3684`、`main.rs:749`、
+> `main.rs:857` 行号全部失效，**不要拿去定位或照改**。
 
 | 位置 | 依赖 | 处置 |
 |---|---|---|
@@ -73,6 +85,10 @@ pub fn native_runtime() -> &'static str    // NATIVE_RUNTIME
    理论上可拆成独立小模块；但既然 `llvm.rs` 一起删，**不必拆**，直接同删。
 
 ## 四、`tests/` 的影响面（11 个文件、约 47 处）
+
+> **历史快照**：这一节的 11 个文件名与处数都是删之前点的。今天 `tests/` 下是 24 个 `.rs`
+> （后来陆续加了 `lower_coverage.rs` / `result_record_llvm.rs` / `wasm_target.rs` 等），
+> 前两行的 `tests/cbackend.rs` / `tests/llvm.rs` 已整删。**照这一节去改测试会改错。**
 
 | 文件 | 处数 | 处置 |
 |---|---:|---|
@@ -119,6 +135,10 @@ pub fn native_runtime() -> &'static str    // NATIVE_RUNTIME
 **退役后应该做的**：`COVERED_MIR_ONLY` 与 `COVERED` 合并成一份「新路径必须生成且与解释器一致」
 的清单——那时候没有旧路径可报错，`MIR_ONLY` 这个名字就失去意义了。
 
+> **✅ 已做**：`tests/ir_path_parity.rs` 里现在只有一份 `COVERED`（`COVERED_MIR_ONLY` 已并入），
+> 判据统一为「C 产物运行输出 == 解释器」。本文提到的「38 个程序」「60 个程序」都是当时的快照，
+> 现值以该文件里 `COVERED` 数组的实际长度为准，**不要从本文抄**。
+
 ### 一个更根本的认识
 
 `ir_path_parity` 的绿**只证明「两条路径一致」，不证明「任意一条是对的」**。
@@ -133,14 +153,18 @@ pub fn native_runtime() -> &'static str    // NATIVE_RUNTIME
 
 **必须分四步，每步可独立回退**：
 
-| 步 | 动作 | 判据 |
-|---|---|---|
-| 1 | `ir_to_c` 改指 `runtime.rs`；`cbackend.rs` 保留但已无人用 | 全量 test 绿 |
-| 2 | 删 `tests/cbackend.rs` / `tests/llvm.rs`；其余 9 个测试文件改指新 API | 全量 test 绿 |
-| 3 | `ir_path_parity` 改造成「与解释器一致」（方案 B） | 全量 test 绿 + `three-way.ps1` 37/37 |
-| 4 | `main.rs` 删两个 `*_DIRECT` 分支；删 `cbackend.rs` + `llvm.rs` | 全量 test 绿，源码减 20000 行 |
+| 步 | 动作 | 判据 | 状态 |
+|---|---|---|---|
+| 1 | `ir_to_c` 改指 `runtime.rs`；`cbackend.rs` 保留但已无人用 | 全量 test 绿 | ✅ 已完成 |
+| 2 | 删 `tests/cbackend.rs` / `tests/llvm.rs`；其余 9 个测试文件改指新 API | 全量 test 绿 | ✅ 已完成 |
+| 3 | `ir_path_parity` 改造成「与解释器一致」（方案 B） | 全量 test 绿 + `three-way.ps1` 37/37 | ✅ 已完成（`6668706`，见 §六之二） |
+| 4 | `main.rs` 删两个 `*_DIRECT` 分支；删 `cbackend.rs` + `llvm.rs` | 全量 test 绿，源码减 20000 行 | ✅ 已完成（`fbb2e99`） |
 
-**第 4 步是不可逆的**（代码没了）。所以前三步必须都绿才走它。
+**第 4 步是不可逆的**（代码没了）。所以前三步必须都绿才走它——**如今它已经走过了**，
+本表只作流程记录；要回退只能 revert 提交，不要在树里找「删一半」的中间态。
+
+> 判据里的 `three-way.ps1` 37/37 是当时的口径，那个脚本与测试清单此后都变过；
+> 现行判据是 `tests/ir_path_parity.rs`（C 产物运行输出 == 解释器）与 `tests/native_parity.rs`（三路对拍）。
 
 ## 六之二、第 3 步已完成的记录（2026-11-28）
 
@@ -190,12 +214,16 @@ pub fn native_runtime() -> &'static str    // NATIVE_RUNTIME
 
 | 风险 | 缓解 |
 |---|---|
-| 某个测试其实依赖旧路径的**特殊行为**（而非 API） | 第 2 步逐个改时，若某测试改完报错，**先查清是「测试该删」还是「新路径有缺口」** |
-| `ir_path_parity` 的 38 个程序里有只有旧路径能过的 | 第 3 步改造时逐个跑，**过不了的单独列出** |
-| 删了之后想对比「产物形状变化」 | 第 4 步前先存一份旧产物基线到 `target/`（不进仓库），必要时人工比对 |
+| ~~某个测试其实依赖旧路径的特殊行为~~（已过：旧路径已删，测试全绿） | 第 2 步逐个改时，若某测试改完报错，**先查清是「测试该删」还是「新路径有缺口」** |
+| `ir_path_parity` 的 38 个程序里有只有旧路径能过的 | 第 3 步改造时逐个跑，**过不了的单独列出**（✅ 已处理：改造后 60 个程序零规范化全过） |
+| 删了之后想对比「产物形状变化」 | 第 4 步前先存一份旧产物基线到 `target/`（不进仓库），必要时人工比对（⚠️ 已过：第 4 步已执行，这份基线只在当时有用；今天要比对只能 revert 提交重建） |
 
 ## 八、这份计划的一个前提
 
-**`native_parity` 只覆盖 22 个程序**。删掉 20000 行之前，
+**`native_parity` 只覆盖 22 个程序**（当时口径）。删掉 20000 行之前，
 `ir_path_parity` 那 38 个程序的覆盖面是唯一的额外保险。
 所以**第 3 步（改造 `ir_path_parity`）不能省**——它是删代码后的最后一道防线。
+
+> **✅ 已执行**：第 3 步在 `6668706` 落地，第 4 步在 `fbb2e99` 落地。
+> 上面两个数字（22 / 38）是**施工时**的口径；两边的 `COVERED` 清单此后都扩过，
+> 现值以两个测试文件里的数组为准。
