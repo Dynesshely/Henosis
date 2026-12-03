@@ -2557,10 +2557,9 @@ fn assert_three_way_stderr(name: &str, src: &str, expected: &str) {
 /// 3. `print(f())`（f 返回 `Result<List<Text>, Text>`）：用户函数分支漏了
 ///    `hi_slist_result`，报「还不能直接打印 f 的返回值」而绑定形态正常。
 ///
-/// **`Regex` 仍不在这条判据里**，但理由已经换了：解释器那侧的基准现在**是确定的**
-/// （`Ok(<regex>)`，不再带分配序号，见 `value.rs` 的 `Value::Regex`），
-/// 缺的是后端的打印入口——`hi_regex_result` 没有 `hi_print_*_result_fields`，
-/// 生成期明确报错。见 `regex_compile_inline_print_is_rejected_readably`。
+/// **`Regex` 已经并回同一条判据**：`hi_regex_result` 的打印入口
+/// （`hi_print_regex_result_fields`）补齐后，三路都印 `Ok(<regex>)`——
+/// 见 `regex_compile_inline_print_runs_three_way`。
 const RESULT_AGGREGATE_TAIL: &str = r#"fn ok_list() -> Result<List<Text>, Text> {
     Ok(["a", "b"])
 }
@@ -2594,47 +2593,44 @@ fn result_aggregate_tail_runs_three_way() {
     run_three_way("result-aggregate-tail-err-bound", RESULT_AGGREGATE_TAIL_ERR_BOUND);
 }
 
-/// `print(Regex.compile(…))` 必须**明确报错**，不能 clang 崩。
+/// `print(Regex.compile(…))` 三路一致：`Ok(<regex>)`。
 ///
-/// 这条钉的不是「能打印」，而是「漏登记的聚合不落到 `hi_print_int`」：
-/// 内置返回分支原来的兜底是 `_ => "hi_print_int"`，于是产物是
-/// `hi_print_int(hi_regex_compile_text(…))`，clang 报
-/// 「passing 'hi_regex_result' to parameter of incompatible type 'hi_int'」。
+/// 基准来自解释器 `Value::Regex` 的 Display：**不带分配序号**（`value.rs:160`，
+/// c962899 之后是 `<regex>`）。两个后端各走一次同一段运行时文本：
 ///
-/// **目前不要求三路一致**，但**基准本身是可复现的**：解释器印 `Ok(<regex>)`
-/// （分配序号已从 Display 里去掉，见 `value.rs`）。不一致的原因是后端缺打印入口
-/// ——`hi_regex_result` 至今没有 `hi_print_regex_result_fields`，补它要动运行时；
-/// 在补上之前，明确报错比「能编过、输出与基准不同」好。
+/// - C：`result_print_statement` 的 `("hi_regex_result", _)` 分支 →
+///   `hi_print_regex_result_fields`；
+/// - LLVM：`emit_print_result` 的 `%hi_regex_result` 分支 → 同一个运行时入口。
+///
+/// **不透明指针是关键**：`hi_regex` 只有 `typedef struct hi_regex hi_regex;`，
+/// 打印器只按 `is_err` 分派、Ok 侧写死文本——所以不需要解引用、不需要读模式。
+///
+/// 这条以前钉的是「明确报错」（`hi_regex_result` 没有打印入口，兜底落
+/// `hi_print_int` 会让 clang 报 ABI 不兼容）。现在入口补齐，测试改为钉**三路一致**：
+/// 两个**不同**的正则必须印出**相同**文本（序号真的没了，不是碰巧相同）。
+///
+/// 另附一条回归：`switch` 取出 Ok 载荷后 `.isMatch` 仍可用（不能修坏）。
+const REGEX_RESULT_PRINT: &str = r#"print(Regex.compile("a+"))
+print(Regex.compile("b+"))
+switch Regex.compile("a+") {
+    Ok(x) => print(x.isMatch("xa"))
+    Err(e) => print(e)
+}
+"#;
+
 #[test]
-fn regex_compile_inline_print_is_rejected_readably() {
+fn regex_compile_inline_print_runs_three_way() {
     if !have_compiler() {
         eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
         return;
     }
-    let out_dir = common::ScratchDir::new("native-parity");
-    let src_path = out_dir.join("regex-inline-print.henosis");
-    fs::write(&src_path, "print(Regex.compile(\"a+\"))\n").unwrap();
-
-    let c_build = Command::new(env!("CARGO_BIN_EXE_henosis"))
-        .arg("build")
-        .arg(&src_path)
-        .arg(format!("--out={}", out_dir.join("regex-inline-print.exe").display()))
-        .output()
-        .unwrap();
-    assert!(
-        !c_build.status.success(),
-        "C 侧必须明确拒绝打印结果聚合，而不是产出 clang 编不过的 C"
+    let expected = henosis::eval::run(REGEX_RESULT_PRINT).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "Ok(<regex>)\nOk(<regex>)\ntrue\n",
+        "Regex 打印的语义基准变了（两个不同正则必须印同一段文本）：{expected:?}"
     );
-    let message = String::from_utf8_lossy(&c_build.stderr);
-    assert!(
-        message.contains("hi_regex_result"),
-        "报错要点名是哪种聚合，实际：{message}"
-    );
-    // 关键：**不是 clang 的 ABI 报错**（那说明又落进 hi_print_int 了）。
-    assert!(
-        !message.contains("incompatible type" ) && !message.contains("incompatible pointer"),
-        "报错来自 clang 而不是生成期——兜底分支又退回了 hi_print_int：{message}"
-    );
+    run_three_way("regex-inline-print", REGEX_RESULT_PRINT);
 }
 
 #[test]
