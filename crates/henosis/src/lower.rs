@@ -2780,12 +2780,24 @@ impl<'a> Lowerer<'a> {
                 .iter()
                 .find(|child| child.kind == NodeKind::Pattern)
                 .ok_or_else(|| self.err(arm, "switch 分支缺少模式"))?;
-            let pattern = self.lower_pattern(pattern)?;
             let body_node = arm
                 .children
                 .iter()
                 .find(|child| !matches!(child.kind, NodeKind::Pattern))
                 .ok_or_else(|| self.err(arm, "switch 分支缺少分支体"))?;
+            // **每个 arm 一个作用域**：模式里的载荷绑定（`Ok(v)` 的 `v`、
+            // 裸名字绑定 `n`）是**本分支私有**的，分支结束必须消失。
+            //
+            // 以前这里没有作用域，`lower_pattern` 的 `declare` 直接落在函数作用域里，
+            // 于是 `switch … { Ok(v) => 0 }` 之后的 `v` 被解析成那个载荷槽，
+            // 而该槽在后端只存在于 switch 内 —— C 直接报
+            // `use of undeclared identifier 'v'`（解释器却能正确找到外层的 `v`）。
+            //
+            // 顺序与 `lower_for` 的 Partition/For 分支一致：
+            // 被匹配值先下降（在外面）、模式与分支体在作用域内、`pop_scope` 收尾。
+            // `lower_block` 自己还会开一层作用域，分支体里的绑定名照样能解析。
+            self.push_scope();
+            let pattern = self.lower_pattern(pattern)?;
             // `A => return 10`：分支体是**表达式位**的 return。
             //
             // return 在 MIR 里只有 `Stmt::Return`（语句），值层没有对应变体，
@@ -2813,6 +2825,7 @@ impl<'a> Lowerer<'a> {
             } else {
                 crate::ir::MatchBody::Value(self.lower_value(body_node)?)
             };
+            self.pop_scope();
             arms.push(crate::ir::MatchArm {
                 pattern,
                 body,
@@ -4412,12 +4425,14 @@ impl<'a> Lowerer<'a> {
                 .iter()
                 .find(|child| child.kind == NodeKind::Pattern)
                 .ok_or_else(|| self.err(arm, "switch 分支缺少模式"))?;
-            let pattern = self.lower_pattern(pattern_node)?;
             let body_node = arm
                 .children
                 .iter()
                 .find(|child| child.kind != NodeKind::Pattern)
                 .ok_or_else(|| self.err(arm, "switch 分支缺少分支体"))?;
+            // 与语句 switch 同一口径：载荷绑定是**本分支私有**的。
+            self.push_scope();
+            let pattern = self.lower_pattern(pattern_node)?;
             // 块形态的分支体是**值位置**的块：块尾的 `ExprStmt` 要提升成分支值。
             //
             // 走 `lower_block` 会让 `1 => { print("hi")\n [] }` 的 tail 为空，
@@ -4428,6 +4443,7 @@ impl<'a> Lowerer<'a> {
             } else {
                 crate::ir::MatchBody::Value(self.lower_value(body_node)?)
             };
+            self.pop_scope();
             arms.push(crate::ir::MatchArm {
                 pattern,
                 body,
