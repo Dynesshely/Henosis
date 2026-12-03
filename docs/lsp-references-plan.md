@@ -27,7 +27,8 @@
 
 一条对 L3 进入条件的更正意见：`long-term-plan.md` 把 L3 的进入条件写成「L1 完成」，
 理由是「MIR 才是唯一语义来源」。但 `references` / `rename` 依赖的是**前端**的
-`parser` / `symbols` / `check`，而 L1 剩下的「退役旧直译」只删后端（`cbackend.rs` / `llvm.rs`），
+`parser` / `symbols` / `check`，而 L1 剩下的「退役旧直译」只删后端（`cbackend.rs` / `llvm.rs`，
+**两者已在 `fbb2e99` 删除**；现行后端是 `ir_to_c.rs` / `ir_to_llvm.rs`），
 **不动前端**。所以 L3 真正的进入条件不是 L1，而是本文的 Step 0：名字解析只有一处实现。
 这条建议由仓库所有者决定是否写回 `long-term-plan.md`。
 
