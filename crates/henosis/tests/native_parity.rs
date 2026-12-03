@@ -5234,6 +5234,48 @@ fn bare_name_binding_patterns_run_three_way() {
     run_three_way("bare-name-bind", BARE_NAME_BIND_PATTERNS);
 }
 
+/// 记录 / 列表主语的 `switch`：C 一直能跑，LLVM 的「被匹配值类型」白名单
+/// 只认标量，于是同一份程序在 LLVM 侧报错。修法是让聚合主语走**落槽 + 整体
+/// 绑定**的新路径（形状与 result / text 主语同一条），而不是扩白名单。
+///
+/// 覆盖四点：记录主语 `_`、记录主语绑定后取字段、列表主语绑定后取长度、
+/// 表达式位置的列表主语（走 `emit_match_value` 而不是 `emit_switch`）。
+const AGGREGATE_SUBJECT_SWITCH: &str = r#"record Point {
+    x: Integer
+    y: Integer
+}
+
+fn kind(p: Point) -> Text {
+    switch p {
+        _ => "any"
+    }
+}
+
+fn getx(p: Point) -> Integer {
+    switch p {
+        q => q.x
+    }
+}
+
+fn size(xs: List<Integer>) -> Integer {
+    switch xs {
+        ys => ys.length
+    }
+}
+
+print(kind(Point(x: 1, y: 2)))
+print(getx(Point(x: 5, y: 6)))
+print(size([1, 2, 3]))
+print(switch [9, 8] { zs => zs.length })
+"#;
+
+#[test]
+fn aggregate_subject_switch_runs_three_way() {
+    let expected = henosis::eval::run(AGGREGATE_SUBJECT_SWITCH).expect("解释器执行失败");
+    assert_eq!(expected, "any\n5\n3\n2\n", "聚合主语的 switch 解释器基准变了");
+    run_three_way("aggregate-subject-switch", AGGREGATE_SUBJECT_SWITCH);
+}
+
 /// `Json.of(null)` 与可空 `Json`（`j.at(path) -> Json?`）。
 ///
 /// 两件事在同一份程序里钉，因为它们的**表示**互相依赖：

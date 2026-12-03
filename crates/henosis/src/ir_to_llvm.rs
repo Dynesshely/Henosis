@@ -9294,23 +9294,26 @@ impl<'a> Generator<'a> {
         } else if ty == "%hi_json*" {
             // Json 句柄也是「不透明指针」：落槽后每个 test / arm 块各 load 一次。
             (self.spill("%hi_json*", &code), "%hi_json*".to_string())
-        } else {
+        } else if ty == "i64" || ty == "i32" || ty == "double" {
             let value_ty = match ty.as_str() {
                 "i64" => "i64",
                 "i32" => "i64",
                 // 浮点被匹配值按自己的宽度落槽（与整数的 i64 提升无关）：
                 // 下面的判据走 `fcmp`，不能先 sitofp 成整数。
-                "double" => "double",
-                other => {
-                    return Err(format!(
-                        "ir_to_llvm 的值位置 switch 只支持整数 / 浮点 / 文本 / 结果聚合型被匹配值（实际是 {other}）"
-                    ))
-                }
+                _ => "double",
             };
             let promoted = self.promote(code, &ty, value_ty)?;
             let slot = self.scratch(value_ty);
             self.line(format!("store {value_ty} {promoted}, {value_ty}* {slot}"));
             (slot, value_ty.to_string())
+        } else {
+            // 记录 / 列表 / Map / DateTime / 闭包这类**聚合句柄**：C 侧的
+            // `scalar_subject_of` 对它们同样给 `None`（`ScalarSubject::of_ctype`
+            // 只认 int / hi_int / hi_float），`match_condition` 因此只认 `_`
+            // 与裸名字绑定，其余模式恒不命中——`emit_switch_test` 的「其它主语」
+            // 列已经是这张表。这里缺的只是「聚合按值落槽」这一步：值语义的类型
+            // 就是它自己，没有位宽提升。
+            (self.spill(&ty, &code), ty.clone())
         };
         // 模式判据看**值语义**（`emit_value` 已经按 `value_kinds` 换过宽度）：
         // i32 = Boolean / i64 = Integer / double = Number。槽宽（i64）不代表语义。
@@ -9454,11 +9457,10 @@ impl<'a> Generator<'a> {
             "i64" => "i64",
             "i32" => "i64",
             "double" => "double",
-            other => {
-                return Err(format!(
-                    "ir_to_llvm 的 switch 只支持整数 / 浮点型被匹配值（实际是 {other}）"
-                ))
-            }
+            // 记录 / 列表 / Map / DateTime / 闭包这类**聚合句柄**：C 侧对它们
+            // 也是 `scalar_subject_of → None` 那一档（`ScalarSubject::of_ctype` 只认
+            // int / hi_int / hi_float）。判据表已经覆盖这种主语，缺的只是落槽。
+            other => return self.emit_aggregate_switch(other, code, arms, value_position),
         };
         let code = self.promote(code, &ty, value_ty)?;
         // 模式判据看**值语义**（`ty` 已被 `emit_value` 按 `value_kinds` 换过宽度）：
@@ -9664,6 +9666,56 @@ impl<'a> Generator<'a> {
             self.bind_json_payload(&slot, &arm.pattern)?;
             // 裸名字绑定：绑的是 Json 句柄本身。
             self.bind_whole_subject(&arm.pattern, "%hi_json*", "%hi_json*", &slot)?;
+            self.emit_switch_arm(arm, &end, value_position)?;
+        }
+        self.line(format!("{end}:"));
+        Ok(())
+    }
+
+    /// 记录 / 列表 / Map / DateTime 这类**聚合主语**上的 `switch`。
+    ///
+    /// 与 `emit_result_switch` / `emit_text_switch` 同形（被匹配值先落槽、每支一个
+    /// test 块）；判据直接复用 `emit_switch_test` 的「其它主语」列——它与 C 侧
+    /// `ir_to_c::match_condition` 在 `scalar_subject == None` 时的判决是同一份：
+    /// `_` 与裸名字绑定恒真，字面量 / 变体名 / `.name` 恒不命中（解释器对这些
+    /// 组合就是不命中，后端不比基准严格）。
+    ///
+    /// 绑定把**整个聚合值**（`%Point` / `%hi_ilist` / `%hi_map` …）存进绑定槽：
+    /// `semantic_ty` 与槽的实际类型是同一个，`promote` 在这里是恒等——
+    /// 聚合没有「槽宽 / 位宽提升」这回事（那是 i32 → i64 的标量路径）。
+    fn emit_aggregate_switch(
+        &mut self,
+        ty: &str,
+        value: String,
+        arms: &[crate::ir::MatchArm],
+        value_position: bool,
+    ) -> Result<(), String> {
+        // 聚合按值落槽：`store %Point %v, %Point* %slot` 与列表的 `list_parts`
+        // 是同一个做法，每个 test / arm 块各 load 一次。
+        let ty = ty.to_string();
+        let slot = self.spill(&ty, &value);
+        if arms.is_empty() {
+            return Ok(());
+        }
+        self.block_seq += 1;
+        let group = self.block_seq;
+        let end = format!("swend{group}");
+        self.line(format!("br label %swtest{group}_0"));
+        for (index, arm) in arms.iter().enumerate() {
+            let test = format!("swtest{group}_{index}");
+            let arm_label = format!("swarm{group}_{index}");
+            let next = if index + 1 < arms.len() {
+                format!("swtest{group}_{}", index + 1)
+            } else {
+                end.clone()
+            };
+            self.line(format!("{test}:"));
+            // `scalar_subject = None`：聚合主语在 C 侧也是这一档，字面量与
+            // 变体名因此恒不命中（与 `ir_to_c::match_condition` 同一个结论）。
+            self.emit_switch_test(&arm.pattern, &ty, &slot, None, &arm_label, &next)?;
+            self.line(format!("{arm_label}:"));
+            // 裸名字绑定 `q => …` / `ys => …`：整个聚合就是绑定的值。
+            self.bind_whole_subject(&arm.pattern, &ty, &ty, &slot)?;
             self.emit_switch_arm(arm, &end, value_position)?;
         }
         self.line(format!("{end}:"));
