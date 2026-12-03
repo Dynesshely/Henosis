@@ -4494,8 +4494,10 @@ impl<'a> Generator<'a> {
 
     /// 把一个已求值的操作数追加进 fmt 池：**文本 `+` 与插值共用的唯一分派**。
     ///
-    /// 认得的类型与运行时 `hi_fmt_*` 系列一一对应；其余类型明确报错，不退回按整数
-    /// 追加（那会把容器 / 记录按指针低位写进文本）。
+    /// 认得的标量类型与运行时 `hi_fmt_*` 系列一一对应；Json 句柄（`%hi_json*`）
+    /// 没有对应的 `hi_fmt_json`，改为先取运行时的 `hi_json_display_text`（与
+    /// `print(Json)` 同一个显示规则）再按文本追加。其余类型明确报错，不退回按整数
+    /// 追加（那会把容器 / 记录 / Json 句柄按指针低位写进文本）。
     fn fmt_append(&mut self, buffer: &str, code: &str, ty: &str) -> Result<(), String> {
         match ty {
             "i8*" => {
@@ -4510,6 +4512,26 @@ impl<'a> Generator<'a> {
                 self.line(format!(
                     "call void @hi_fmt_str(i8* {buffer}, i8* {message})"
                 ));
+            }
+            // Json 句柄（`Json.of(..)` / `Json.parse(..)` / `j.at(..)` /
+            // `Json.Constants.Null`）：走运行时的 `hi_json_display_text`——它内部就是
+            // `hi_json_to_text(value, 1)` → `rt_json_display`，与 `print(Json)` 的
+            // `hi_print_json_value` 是**同一份显示规则**（字符串不加引号、对象写
+            // `{k: v}`、数组写 `[a, b]`）。空指针（`Json?` 缺席，见 `llvm_type`
+            // 对 `Ty::Nullable` 的 Json 分支：不去壳，缺席就是 null）由运行时直接
+            // 给出字面量 `null`，与解释器的 `Value::Null` / `Json::Null` 同文本。
+            //
+            // 不能落到末尾的 `_ =>` 报错——那是 bug；更**不能**把指针当 `i64` 交给
+            // `hi_fmt_int`：那会把句柄低 64 位印进文本，能编过、输出错值。
+            // C 侧 `fmt_append_code` 的 `is_json_ctype` 分支就是这一格（cbf2239）。
+            "%hi_json*" => {
+                self.declare("declare i8* @hi_json_display_text(%hi_json*)");
+                let text = self.temp();
+                self.line(format!(
+                    "{text} = call i8* @hi_json_display_text(%hi_json* {code})"
+                ));
+                self.declare("declare void @hi_fmt_str(i8*, i8*)");
+                self.line(format!("call void @hi_fmt_str(i8* {buffer}, i8* {text})"));
             }
             // 可选整数：`null` 或数字，文本由运行时的 `hi_fmt_opt_int` 给。
             "%hi_opt_int" => {
