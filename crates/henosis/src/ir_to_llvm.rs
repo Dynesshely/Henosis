@@ -8294,6 +8294,16 @@ impl<'a> Generator<'a> {
                     "call void @hi_print_dt_result_fields(i32 {flag}, i64 {millis}, i64 {offset}, i8* {error})"
                 ));
             }
+            // 正则：载荷是**不透明指针**（`%hi_regex*`），打印器不解引用，
+            // 与 C 侧 `hi_print_regex_result_fields`、解释器的 `<regex>` 同一段文本。
+            // 以前这一支落进下面的兜底，报「print 还不支持结果类型 %hi_regex_result」。
+            "%hi_regex_result" => {
+                let payload = self.field_value(&ty, &slot, 1, "%hi_regex*");
+                self.declare("declare void @hi_print_regex_result_fields(i32, %hi_regex*, i8*)");
+                self.line(format!(
+                    "call void @hi_print_regex_result_fields(i32 {flag}, %hi_regex* {payload}, i8* {error})"
+                ));
+            }
             other => {
                 return Err(format!("ir_to_llvm 的 print 还不支持结果类型 {other}"));
             }

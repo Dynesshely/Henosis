@@ -5181,11 +5181,17 @@ impl Generator {
             ("hi_dt_result", _) => Ok(format!(
                 "hi_print_dt_result_fields({code}.is_err, {code}.value.unix_millis, {code}.value.offset_minutes, {code}.error); hi_nl();"
             )),
-            // 正则对象在后端还没有打印入口：解释器那侧的基准现在是确定的
-            // （`Ok(<regex>)`，分配序号已从 `Value::Display` 去掉），缺的只是运行时
-            // 没有 `hi_print_regex_result_fields` 这一侧。补它要动 `hi_regex` 运行时，
-            // 在补上之前这里明确拒绝——比「能编过、输出与基准不同」好。
-            // 让用户看到「先 switch 取出载荷」而不是 clang 的类型错。
+            // 载荷是**不透明指针**（`hi_regex *`），打印器不解引用它：语言层
+            // `Value::Regex` 的 Display 是常量 `<regex>`（`value.rs:160`，分配序号
+            // 已按 c962899 去掉），运行时那侧的 `hi_print_regex_result_fields`
+            // 也只按 `is_err` 分派、Ok 侧写死同一段文本——基准是确定的。
+            // 以前这一支明确拒绝（理由是「补它要动 hi_regex 运行时」）；现在
+            // 打印器已经落在 `cbackend_native.c`，与其余结果聚合同一条口径。
+            ("hi_regex_result", _) => Ok(format!(
+                "hi_print_regex_result_fields({code}.is_err, {code}.value, {code}.error); hi_nl();"
+            )),
+            // 仍未登记的结果聚合：明确报错——比「能编过、输出与基准不同」好，
+            // 也让用户看到「先 switch 取出载荷」而不是 clang 的类型错。
             _ => Err(format!(
                 "ir_to_c 还不能打印结果聚合 {ctype}（运行时没有对应的 `hi_print_*_result_fields` 入口）——请先用 switch 取出载荷"
             )),

@@ -696,6 +696,29 @@ typedef struct {
     const char *error;
 } hi_regex_result;
 
+/* print(Result<Regex, RegexError>)：Ok(<regex>) / Err(文案)。
+ *
+ * 载荷是**不透明指针**（`typedef struct hi_regex hi_regex;`），打印器不解引用它：
+ * 语言层的 `Value::Regex` Display 是常量 `<regex>`（`value.rs:160`，分配序号
+ * 已按 c962899 去掉），所以这里同样写死。Ok 侧仍判一次 value 是否为空——
+ * NULL 只在构造失败时出现，而那时 is_err 已经是 1，判它只是为了不把
+ * 「载荷凭空丢了」印成正常的 `Ok(<regex>)`。
+ *
+ * 字段拆开传参（0019）：结构体按值过 Windows x64 会换 ABI。 */
+void hi_print_regex_result_fields(int is_err, hi_regex *value, const char *error) {
+    if (is_err) {
+        fputs("Err(", stdout);
+        fputs(error ? error : "null", stdout);
+        fputs(")", stdout);
+        return;
+    }
+    if (!value) {
+        fputs("null", stdout);
+        return;
+    }
+    fputs("Ok(<regex>)", stdout);
+}
+
 /* Json 的两种 Result：树（parse）与文本（serialize）。
  * 两个结构体布局刻意不同，但都带 path / position 供 e.path / e.position 读取。 */
 typedef struct {
