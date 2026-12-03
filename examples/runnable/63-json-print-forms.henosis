@@ -44,3 +44,8 @@ print(w)
 
 // ⑤ 文本载荷
 print(Json.of("x"))
+
+// ⑥ null 载荷：MIR 的 `Literal(Null)` 不带类型，两个原生后端在
+//    `("Json", "of")` 这个调用点特化成 `hi_json_null_value()`。
+//    裸 `let x = null` 仍然被拒（见 native_parity 的既有约束）。
+print(Json.of(null))

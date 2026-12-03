@@ -5234,3 +5234,47 @@ fn bare_name_binding_patterns_run_three_way() {
     run_three_way("bare-name-bind", BARE_NAME_BIND_PATTERNS);
 }
 
+/// `Json.of(null)` 与可空 `Json`（`j.at(path) -> Json?`）。
+///
+/// 两件事在同一份程序里钉，因为它们的**表示**互相依赖：
+/// - `Literal(Null)` 在 MIR 里不带类型（`ir.rs` 的 `Literal::Null` 只是空变体），
+///   `Json.of(null)` 靠**调用点特化**落到 `hi_json_null_value()`（真节点）；
+/// - `Json?` 的缺席在原生侧用**空指针**承载，与那个真节点是两件事：
+///   `t.at("/zz")`（不存在）`is null` 为真，`t.at("/n")`（JSON null 值）为假。
+///
+/// 两者打印都成 `null`——所以判据必须同时看 `is null` 的结果，只看 print
+/// 会漏掉「把缺席与 JSON null 合并成一个表示」这类错。
+const JSON_NULL_AND_OPTIONAL_AT: &str = r##"fn main() {
+    print(Json.of(null))
+    print(Json.stringify(Json.of(null)))
+    print(Json.of(0))
+    let r = Json.parse(r#"{"a":1,"b":{"c":2},"n":null,"list":[7,8]}"#)
+    switch r {
+        Ok(t) => {
+            print(t.at("/a") ?? Json.Constants.Null)
+            print(t.at("/b/c") ?? Json.Constants.Null)
+            print(t.at("/zz") ?? Json.of("fallback"))
+            print(t.at("/list/1") ?? Json.Constants.Null)
+            print(t.at("/zz"))
+            print(t.at("/n"))
+            let x = t.at("/zz")
+            if x is null { print("none") } else { print("some") }
+            let y = t.at("/n")
+            if y is null { print("none") } else { print("some") }
+        }
+        Err(e) => print("bad json")
+    }
+}
+"##;
+
+#[test]
+fn json_null_and_optional_at_run_three_way() {
+    let expected = henosis::eval::run(JSON_NULL_AND_OPTIONAL_AT).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "null\nOk(null)\n0\n1\n2\nfallback\n8\nnull\nnull\nnone\nsome\n",
+        "Json.of(null) / j.at 的解释器基准变了"
+    );
+    run_three_way("json-null-and-at", JSON_NULL_AND_OPTIONAL_AT);
+}
+

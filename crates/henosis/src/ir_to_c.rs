@@ -2833,6 +2833,29 @@ impl Generator {
                     } => method == "get" && self.value_ctype(receiver)?.as_str() == "hi_map",
                     _ => false,
                 };
+                // `Json?` 的 `??`：左值是 Json 句柄，缺席 = **空指针**。
+                //
+                // 必须排在上面那条「非可选值直接取左」之前：`hi_json*` 不是
+                // `hi_opt_*` 聚合，`option_ctype` 会答 None，右值就会被整个丢掉
+                // （`t.at("/zz") ?? Json.of("fallback")` 静默印 `null`）。
+                //
+                // 判据用**空指针**而不是 `Json.Constants.Null`：后者是真实节点、
+                // 非空指针，命中它时必须原样返回（解释器 `Value::Json(Json::Null)`
+                // 也不是 `Value::Null`）。`Map<Text, Json>.get` 有独立的命中标志路径，
+                // 所以 `map_get` 排除在外。
+                if *op == BinOp::Coalesce && !map_get {
+                    if let Some(ty) = self.value_ctype_opt(left_ir) {
+                        if is_json_ctype(&ty) {
+                            self.used_native = true;
+                            let left_code = self.emit_value(left_ir)?;
+                            let right_code = self.emit_value(right)?;
+                            let temp = self.fresh_temp();
+                            return Ok(format!(
+                                "({{ hi_json *{temp} = {left_code}; {temp} ? {temp} : ({right_code}); }})"
+                            ));
+                        }
+                    }
+                }
                 // `??` 左侧不是可选值：退化成「非空值直接取左」，**右值不求值**
                 // （与 `cbackend`「其余情况：非空值直接取左」同一结论、同一产物）。
                 if *op == BinOp::Coalesce && !map_get && self.option_ctype(left_ir).is_none() {
@@ -4118,6 +4141,21 @@ impl Generator {
                     self.used_native = true;
                     format!("(hi_json_length_value({value}) == 0)")
                 }
+                // `j.at(path: String) -> Json?`（`json.md`）：RFC 6901 指针，
+                // 命中给**该节点的新句柄**，缺席给空指针。
+                //
+                // 缺席为什么落成空指针而不是新聚合：`rt_json_at` 的返回契约本来就是
+                // 「没命中 → NULL」（`henosis-rt/src/lib.rs:683`），`hi_json_at_text`
+                // 已经是它的薄封装；而 `Json.Constants.Null` 是**真实节点**（非空指针）。
+                // 两者因此天然可分，与解释器 `Value::Null` / `Value::Json(Json::Null)`
+                // 两种值一一对应，不需要把可空信息合并掉。
+                (ty, "at") if is_json_ctype(ty) => {
+                    if arg0.is_empty() {
+                        return Err("at 需要字符串路径".to_string());
+                    }
+                    self.used_native = true;
+                    format!("hi_json_at_text({value}, {arg0})")
+                }
                 // 字符串列表的方法
                 ("hi_slist", "sorted") => {
                     format!("hi_slist_sorted_fields({value}.len, {value}.items)")
@@ -4691,6 +4729,9 @@ impl Generator {
                     Some("hi_int") => "hi_print_int",
                     Some("hi_float") => "hi_print_float",
                     Some("int") => "hi_print_bool",
+                    // `print(t.at("/zz"))`：缺席是空指针，运行时的
+                    // `hi_print_json_value` 对空指针印 `null`（见 cbackend_native.c）。
+                    Some(ty) if is_json_ctype(ty) => "hi_print_json_value",
                     // 结果聚合走同一张表（`result_print_statement`）：运行时没有
                     // 「整结构体」入口，一律按字段展开。
                     Some(ty) if Self::is_result_type(ty) => {
@@ -8012,6 +8053,11 @@ impl Generator {
             // 判据里用 `is_json_ctype` 而不是写死一种指针写法：`hi_json *` 带空格
             // 是声明侧的形态，`hi_json*` 是产物里的另一种。
             (ty, "isEmpty") if is_json_ctype(ty) => Some("int"),
+            // `j.at(path) -> Json?`：文档的返回类型带 `?`，共享表对可空返回一律
+            // 答 `None`（`c_type_of_doc_return`），所以必须在这里给出唯一答案。
+            // 缺席用**空指针**表示，类型仍是 Json 句柄本身（见 `emit_call` 的
+            // `at` 分支与 `coerce_to_ctype` 的 null 落法）。
+            (ty, "at") if is_json_ctype(ty) => Some("hi_json*"),
             ("hi_map", "keys") => Some("hi_slist"),
             ("hi_regex *", "isMatch") => Some("int"),
             ("hi_regex *", "findAll") => Some("hi_slist"),
@@ -8286,6 +8332,21 @@ impl Generator {
                 let argument = args
                     .first()
                     .ok_or_else(|| "Json.of 需要一个实参".to_string())?;
+                // `Json.of(null)`：语言层 `null` 是**缺席**（`T?`），JSON 的 null 却是
+                // 一个**值**——解释器 `json::from_value(Value::Null)` 给的就是
+                // `Json::Null`。两者在 C 侧本来就各有表示，所以这里按**调用点**特化：
+                // 实参是裸 `null` 字面量时直接发运行时那个 JSON null 节点，
+                // 与 `Json.Constants.Null` 走同一个入口（`hi_json_null_value()`）。
+                //
+                // 为什么不在 `json_build` 里兜：那里拿到的只有 C 类型串，
+                // 裸 `null` 的 C 类型是「不知道」（`value_ctype_opt` 对
+                // `Literal::Null` 返回 `None`），根本走不到 `json_build`。
+                // 也不让裸 `Literal(Null)` 变得可推断——`let x = null` 必须继续被拒
+                // （见 tests/native_parity.rs 的 `null_without_a_nullable_annotation_...`）。
+                if matches!(&argument.value, Value::Literal(crate::ir::Literal::Null)) {
+                    self.used_native = true;
+                    return Ok("hi_json_null_value()".to_string());
+                }
                 let ctype = self.value_ctype(&argument.value)?;
                 self.json_build(&ctype, &arg0, Some(&argument.value))?
             }
@@ -10308,6 +10369,18 @@ impl Generator {
         // 只比 C 类型串就会把「可空来源」与「本来就是裸载荷」混成一类——
         // 这是今天第三次「判据太松」（前两次：`T?` 按内层类型表示、`mir.globals` 补查）。
         // **判据要同时看两样：发射形态 + 可空性。**
+        // `Json?` 的缺席用**空指针**表示（见 `emit_call` 的 `at` 分支）：
+        // `null` 落进 Json 句柄目标就是空指针，而 `Json.Constants.Null` 走的是
+        // 真实节点（`hi_json_null_value()`），两者不是一回事。
+        //
+        // 只对 `null` 字面量生效：显式的空指针不是「没有值」的另一种写法，
+        // 是它唯一的写法——C 里没有第二个可用的表示。
+        if is_json_ctype(target)
+            && matches!(value, Some(Value::Literal(crate::ir::Literal::Null)))
+        {
+            self.used_native = true;
+            return Ok("0".to_string());
+        }
         let source_optional = value.and_then(|value| self.value_optional_ctype(value));
         let source_ctype = value.and_then(|value| self.value_ctype_opt(value));
         let Some(payload) = Self::optional_payload(target) else {
@@ -10479,6 +10552,15 @@ impl Generator {
                 "ir_to_c 无法判断与 null 比较的那个值的 C 类型：{other:?}"
             ));
         };
+        // `Json?` 的判空：缺席用**空指针**表示（见 `emit_call` 的 `at` 分支）。
+        // 与 `Json.Constants.Null` 的真实节点不冲突——后者是非空指针，比较结果是
+        // 「不是 null」，与解释器 `Value::Json(Json::Null) is null == false` 一致。
+        if is_json_ctype(&ty) {
+            let code = self.emit_value(other)?;
+            let compare = if op == BinOp::Eq { "==" } else { "!=" };
+            self.used_native = true;
+            return Ok(Some(format!("(({code}) {compare} 0)")));
+        }
         if Self::optional_payload(&ty).is_none() {
             return Err(format!(
                 "ir_to_c 只能把 null 与可空值比较，`{ty}` 不是可空类型"

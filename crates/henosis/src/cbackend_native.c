@@ -349,8 +349,17 @@ void hi_print_json_str_result_fields(int is_err, const char *text, const char *e
     fputs(")", stdout);
 }
 
-/* print(Json 值) / 字符串插值里的 Json 段：与解释器 Value::Display 一致。 */
+/* print(Json 值) / 字符串插值里的 Json 段：与解释器 Value::Display 一致。
+ *
+ * 空指针 = `Json?` 的缺席（at 没命中，见 hi_json_at_text）。
+ * Json.Constants.Null 是**真实节点**（非空指针），打印同样得到 null——
+ * 两种值在解释器里都印 null（Value::Null 与 Value::Json(Json::Null)），
+ * 这里也保持同一个文本，只是判空 / ?? 的结论不同。 */
 void hi_print_json_value(hi_json *value) {
+    if (value == NULL) {
+        fputs("null", stdout);
+        return;
+    }
     char *text = hi_json_to_text(value, 1);
     if (text) {
         fputs(text, stdout);
@@ -358,8 +367,12 @@ void hi_print_json_value(hi_json *value) {
     }
 }
 
-/* 插值需要一个 const char*：与解释器的按调用分配同一策略（见遗留风险）。 */
+/* 插值需要一个 const char*：与解释器的按调用分配同一策略（见遗留风险）。
+ * 缺席（空指针）在解释器里印 null，这里给同一段文本。 */
 const char *hi_json_display_text(hi_json *value) {
+    if (value == NULL) {
+        return "null";
+    }
     char *text = hi_json_to_text(value, 1);
     return text ? text : "";
 }
