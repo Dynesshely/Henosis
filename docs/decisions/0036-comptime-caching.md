@@ -6,6 +6,12 @@
 > 前置：[0026](0026-metaprogramming-stage-one.md)（阶段一）、[0033](0033-ir.md)（IR）。
 > 相关开放问题：`SYN-24`（`docs/open-questions.md`）。
 
+> **历史注记（2026-12-04 补注）**：本文写于 2026-11-28。文中所有 `cbackend.rs:NNNN` / `llvm.rs:NNNN`
+> 行号引用已在 `fbb2e99` **失效**——两个旧 L1 直译后端整体删除（`tests/cbackend.rs` / `tests/llvm.rs`
+> 同批删除），现行实现是 `lower.rs` → `ir.rs` → `ir_to_c.rs` / `ir_to_llvm.rs`。
+> 凡以「照搬 `llvm.rs:8005-8036`」形式给出的**可执行指令**，下方已就地换成 2026-12-04 现查的现行位置；
+> 历史判断（当时 MIR 路径没有 `Value::Comptime`）不改，只补状态。
+
 ## 0. 一句话
 
 `comptime` 的缓存单位是**一个源码位置**，不是「一次函数调用」也不是「一次循环迭代」；
@@ -255,7 +261,7 @@ FAIL p9-tests.henosis / second —— 第 10 行: 断言失败
 | 探针 | 解释器 | C 直译 | LLVM 直译 | 说明 |
 |---|---|---|---|---|
 | p10：宏体里的 `comptime`，宏被展开两次 | `1 / 1 / 1` | `1 / 2 / 2` | 同 C | 解释器按**定义处**节点缓存（两次展开共享）；原生后端每次展开各得一个 static 槽 |
-| p5/p8：`fn f() -> Integer { comptime { … } }`（comptime 就在块尾） | 返回块值 | `0` | `0` | C 生成 `return 0;`：`comptime` 作为块尾时被当**语句**发出（`cbackend.rs:2654-2658`），值丢了 |
+| p5/p8：`fn f() -> Integer { comptime { … } }`（comptime 就在块尾） | 返回块值 | `0` | `0` | C 生成 `return 0;`：`comptime` 作为块尾时被当**语句**发出（`cbackend.rs:2654-2658`——**该文件已随 `fbb2e99` 删除，行号失效**），值丢了 |
 | p13：不可达分支里的 `comptime { print(1) }` | 正常输出 `0`，exit 0（惰性，没执行到就不检查） | 生成期报错 | 生成期报错 | 解释器运行期拒、原生后端生成期拒——0026 已声明这条差异 |
 
 p10 的源码：
@@ -400,7 +406,10 @@ if !done:
 
 ### 3.2 `ir_to_llvm`（当前缺失的那条）
 
-形状可以直接照搬 L1 已经跑通的 `llvm.rs:8005-8036`（那是我方已有的正确实现，不是「跟 C 对齐」）：
+形状可以直接照搬 L1 已经跑通的那份实现（原文写的是 `llvm.rs:8005-8036`，**该文件已随 `fbb2e99` 删除、行号失效**；
+照搬请直接读现行对应物，行号 2026-12-04 现查：LLVM 侧 `ir_to_llvm.rs:4042-4099` 的 `emit_comptime`，
+其调用点是 `emit_value` 的 `Value::Comptime` 分支 `ir_to_llvm.rs:3856-3865`；C 侧 `ir_to_c.rs:3056-3101`
+的 `Value::Comptime` 分支），那是我方已有的正确实现，不是「跟 C 对齐」：
 
 ```llvm
 ; 每个 cache_id 一对 internal global，类型由块值的类型决定
@@ -446,7 +455,7 @@ ct.hit.N:
 
 | 问题 | 后果 | 修法 |
 |---|---|---|
-| 值槽类型**写死 `hi_int`**（`ir_to_c.rs:1144` 的 `static hi_int {slot}`），而旁边就有 `infer_value_ctype`（`ir_to_c.rs:2416`） | `let s = comptime { "hi" }` 会生成 `static hi_int hi_ctval_1; … hi_ctval_1 = ("hi")` —— 非法 C（编译期报错，不是静默错值）。L1 用的是真实类型 `static {ty}`（`cbackend.rs:5154`），所以 L1 的 Text comptime 正常（p11 实测 `hi`） | 用 `infer_value_ctype(value)`（或等价的 MIR 侧类型）替代硬编码 |
+| 值槽类型**写死 `hi_int`**（`ir_to_c.rs:1144` 的 `static hi_int {slot}`），而旁边就有 `infer_value_ctype`（`ir_to_c.rs:2416`） | `let s = comptime { "hi" }` 会生成 `static hi_int hi_ctval_1; … hi_ctval_1 = ("hi")` —— 非法 C（编译期报错，不是静默错值）。L1 用的是真实类型 `static {ty}`（`cbackend.rs:5154`——**该文件已随 `fbb2e99` 删除**，这个行号只剩历史记录；现行 `ir_to_c.rs:3056-3101` 仍写死 `hi_int`，所以本条问题在今天依然成立），所以 L1 的 Text comptime 正常（p11 实测 `hi`） | 用 `infer_value_ctype(value)`（或等价的 MIR 侧类型）替代硬编码 |
 | 槽是**语句表达式里的 `static`**，在 C 里是「每个出现位置一个对象」 | 宏展开出的两个副本各得一个槽 → 与 D1 不一致（同 L1 的 1.4-c 第 1 行） | 要符合 D1，槽必须提到**文件作用域** `static`（`ir_to_c` 已有 `hoisted` 列表，`ir_to_c.rs:256-260`，且在函数之前发出） |
 | **与「两条 C 路径逐字节相同」的承诺冲突** | `tests/ir_path_parity.rs` 要求 `ir_to_c` 产物与旧 `cbackend` 一致；旧路径用的是函数内 `static` + 两个空格等历史形状 | 二选一，**必须显式裁决**：本文建议 MIR 路径按 D1 走（文件作用域槽），把 L1 退役当作这条 parity 承诺的终点；过渡期的 parity 测试承诺收窄为「`COVERED` 里列出的用例」，并在测试头注里写明这条不一致 |
 
@@ -491,8 +500,9 @@ cache_id 由「(单元, 源码位置)」查出，查不到才分配新号并登�
 - **L1 的两个原生后端（`cbackend` / `llvm`）早就实现了**：函数内 `static done/value`、
   模块级 `@hi_ct_done.N` + `@hi_ct_val.N`，`27-metaprogramming` 三路输出逐字节一致（§1.5 实测）。
   0026/0016/0019 都已记录，并被 `comptime_caches_in_a_static_slot` / `comptime_caches_in_globals` 两条测试守着
-  （`cbackend.rs:8426`、`llvm.rs:12235`）。
-- **真正缺的是 MIR 路径**：`ir_to_llvm` 没有 `Value::Comptime` 分支（`ir_to_llvm.rs:1201`）；
+  （`cbackend.rs:8426`、`llvm.rs:12235`）。**（2026-12-04 补注：两个文件已随 `fbb2e99` 删除，
+  这两条测试名今天在 `crates/henosis/tests/` 里也已搜不到；行号与测试名都只剩历史记录。）**
+- **真正缺的是 MIR 路径**：`ir_to_llvm` 没有 `Value::Comptime` 分支（`ir_to_llvm.rs:1201`）**（2026-12-04 补注：该分支其后已落地，现行实现是 `ir_to_llvm.rs:4042-4099` 的 `emit_comptime`；本节写的是当时的缺失状态，结论「是优先级问题不是难度问题」不变）**；
   `ir_to_c` 有，但槽类型写死 `hi_int`（`ir_to_c.rs:1144`）。
 
 **结论：是优先级 + 覆盖率顺序问题，不是难度问题。** 证据：
@@ -500,7 +510,8 @@ cache_id 由「(单元, 源码位置)」查出，查不到才分配新号并登�
 1. `docs/long-term-plan.md:108` 把 `Value::Comptime` 明确列进 `ir_to_llvm` 剩余 9 项缺口，成本标注是
    **「中——静态缓存槽 + 首次求值标志」**，与 `Callee::Closure`（标注「高」）并列对比；
    实施顺序写的是「L1 收敛在前，L2 补能力缺口在后」（同文件 97-110、128-138）。
-2. 现成形状就在仓库里：L1 的 `llvm.rs:8005-8036` 已经把这套 IR 写好了，MIR 路径缺的只是
+2. 现成形状就在仓库里：L1 的 `llvm.rs:8005-8036`（**已随 `fbb2e99` 删除；现行同类实现是
+   `ir_to_llvm.rs:4042-4099` 的 `emit_comptime`**）已经把这套 IR 写好了，MIR 路径缺的只是
    「在 `emit_value` 里加一个分支 + 把 globals 追加进 `self.globals`」，没有任何新概念。
 3. 它长期没被排上，是因为 `ir_to_llvm` 的扩张策略是**按 `examples/runnable` 用例逐个收**：
    `27-metaprogramming` 卡在 `Quote`（更大的缺口、且需要先定「quote 产物在 MIR 里是什么」），

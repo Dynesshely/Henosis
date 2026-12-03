@@ -3,6 +3,11 @@
 - 状态：P1 已落地（三路一致、仍顺序执行）；P2/P3 未实现。落地清单见 §5.1
 - 日期：2026-11-25
 
+> **历史注记（2026-12-04 补注）**：本文写于 2026-11-25。文中 `cbackend.rs` / `llvm.rs` 的
+> 行号与函数名引用已在 `fbb2e99` **失效**——两个文件被整体删除（`tests/cbackend.rs` / `tests/llvm.rs`
+> 同批删除），现行实现是 `lower.rs` → `ir.rs` → `ir_to_c.rs` / `ir_to_llvm.rs`。
+> 下文的实测结论与裁决**仍然有效**，只是**不要按 `cbackend.rs:NNNN` / `llvm.rs:NNNN` 去找文件**。
+
 本文裁决 [0002](0002-tech-stack.md):67 的 **OPEN-04**，并回答该行阻塞的全部 IO API 面（`fetch` / `fs` / `process`）。
 结论与 0002 的推荐默认值只差一处：**不引入 `async` / `await`**，只保留推荐值里的"结构化并发 + 单线程默认"。
 差的这一处正是本文的核心，理由见 D1。
@@ -352,7 +357,7 @@ P1 的语义部分**已全部落地**，三路（解释器 / C / LLVM）逐字�
 
 | P1 交付 | 落地位置 | 状态 |
 |---|---|---|
-| 切分（连续、余数归前段） | `eval.rs::partition_bounds` / `cbackend.rs::emit_partition_loops` / `llvm.rs::emit_partition_loops` | ✅ 三路 |
+| 切分（连续、余数归前段） | `eval.rs::partition_bounds` / `cbackend.rs::emit_partition_loops` / `llvm.rs::emit_partition_loops`（**后两个文件已随 `fbb2e99` 删除**；现行对应物在 `ir_to_c.rs` / `ir_to_llvm.rs` 的分区循环生成里） | ✅ 三路 |
 | `i` 是段号、`x` 是元素 | 同上 | ✅ 三路 |
 | `N ≥ 1` | 字面量：`check.rs::partition_errors`（编译期）；动态值：三处的运行期兜底 | ✅ |
 | `N > len(E)` 的空段不执行循环体 | 三处的段长公式 `len/N + (p < len%N)` | ✅ |
