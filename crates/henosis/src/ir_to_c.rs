@@ -508,6 +508,16 @@ pub(crate) enum EqFamily {
     /// union 别名的值：与 Integer 同形（`hi_int` / `i64`），只能由 MIR 的槽类型判出。
     Union,
     Text,
+    /// Json 句柄（`hi_json *` / `%hi_json*`）。
+    ///
+    /// 单独立一族是因为解释器的 `Value::Json(Rc<Json>)` **只与** `Value::Json` 相等：
+    /// 与整数 / 浮点 / 布尔 / 文本比恒为 `false`。不归族的话 `Json.of(1) == 1`
+    /// 在 C 侧落成「指针与整数比较」（clang 只给一条 warning，照样编出来），
+    /// 在 LLVM 侧落成「不支持的类型转换：%hi_json* -> i64」——两条路都与基准分家。
+    ///
+    /// 同族（Json 对 Json）时本判决返回 `None`，由两个后端各自发**深比较**
+    /// （`hi_json_equal_value`），不是指针比较。
+    Json,
 }
 
 impl EqFamily {
@@ -516,7 +526,13 @@ impl EqFamily {
     /// 返回 `None`——调用方退回后端原生比较（本判决只管「跨族恒不等」这一条）。
     ///
     /// union 与 Integer 在 C 类型上同形，需要 Union 的调用方要再用 MIR 升级。
+    ///
+    /// Json 句柄的声明有两种写法（`hi_json*` / `hi_json *`），比对前抹掉空白
+    /// ——与 `is_json_ctype` 同一条口径，不另立一套。
     pub(crate) fn of_ctype(ctype: &str) -> Option<Self> {
+        if is_json_ctype(ctype) {
+            return Some(EqFamily::Json);
+        }
         match ctype {
             "int" => Some(EqFamily::Boolean),
             "hi_int" => Some(EqFamily::Integer),
@@ -534,6 +550,8 @@ impl EqFamily {
             "i64" => Some(EqFamily::Integer),
             "double" => Some(EqFamily::Number),
             "i8*" => Some(EqFamily::Text),
+            // Json 句柄：LLVM 类型名是规范写法，不需要抹空白。
+            "%hi_json*" => Some(EqFamily::Json),
             _ => None,
         }
     }
@@ -2818,6 +2836,40 @@ impl Generator {
                 // `??` 分支还要看左值的 IR 结构，所以在 shadow 之前留一份引用。
                 let left_ir: &Value = left;
                 let right_ir: &Value = right;
+                // `Json == Json` / `Json != Json` 是**深比较**：语言层的相等就是
+                // JSON 树相等。解释器 `eval.rs` 的 `==` 比的是 `Value::Json(Rc<Json>)`
+                // 的 `PartialEq`——`Rc<T>` 比被指向的 `T`，而 `json.rs` 的 `Json`
+                // 派生 `PartialEq`，所以基准天然是深比较。C 的 `==` 只比指针，
+                // `Json.of(1) == Json.of(1)` 曾静默印 `false`。
+                //
+                // 调运行时 `hi_json_equal_value`（→ `rt_json_equal` → `json::equal`），
+                // 与 `Json.equal(a, b)` 是**同一份**实现，不在这里另写树遍历。
+                //
+                // 空指针：`Json?` 缺席在 C 侧就是空指针。两侧都空对应解释器的
+                // `Value::Null == Value::Null`（true），只有一侧空对应
+                // `Value::Null` 对 `Value::Json`（false）。`rt_json_equal` 对空指针
+                // 一律返回 0（见 `henosis-rt` 的 `handle_of`），单凭它会把「两侧都
+                // 缺席」错成 false，所以先用**指针同一性**短路。
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    let left_json =
+                        self.value_ctype_opt(left).as_deref().is_some_and(is_json_ctype);
+                    let right_json =
+                        self.value_ctype_opt(right).as_deref().is_some_and(is_json_ctype);
+                    // 只有一侧是 Json 时**不**在这里比：交给下面的跨族判决
+                    // （`EqFamily::Json` 与别的族恒不相等），与解释器的
+                    // `Value::Json != Value::Int` 同一条结论。
+                    if left_json && right_json {
+                        self.used_native = true;
+                        let left_code = self.emit_value(left)?;
+                        let right_code = self.emit_value(right)?;
+                        let lh = self.fresh_temp();
+                        let rh = self.fresh_temp();
+                        let negate = if *op == BinOp::Eq { "" } else { "!" };
+                        return Ok(format!(
+                            "({{ hi_json *{lh} = {left_code}; hi_json *{rh} = {right_code}; {negate}({lh} == {rh} ? 1 : ({lh} && {rh} ? hi_json_equal_value({lh}, {rh}) : 0)); }})"
+                        ));
+                    }
+                }
                 if text_concat {
                     return self.emit_text_concat(
                         ConcatOperand::Value(left_ir),
