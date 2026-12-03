@@ -1,0 +1,39 @@
+// intent: print(Json) 的两处表漏项（C 后端）
+// shows: 内建调用 / 用户函数返回值 / 读槽 / 先绑定再打印 四种落位形态
+//
+// C 后端里 Json 是运行时句柄 hi_json *，打印器一直是 hi_print_json_value
+// （cbackend_native.c，内部 hi_json_to_text → rt_json_display，
+// 与 docs/stdlib/core/json.md 的「print(Json 值) 与字符串插值 ✅ ✅（同一
+// rt_json_display）」一致）。坏的是**分派表**，不是能力：两张表各漏了一格——
+// - print(Json.of(3)) 走内建调用表，那一格本来就有；
+// - print(f("1"))（用户函数返回 Json）没有 → 报「还不能直接打印 f 的返回值」；
+// - let v = f("1"); print(v) 走读槽表，也没有 → 报「无法判断要打印的值的类型」。
+// 于是「先绑定能跑、内联不能跑」与「内联能跑、先绑定不能跑」**同时存在**：
+// 它们漏的不是同一格。两种形态都在这里钉住。
+//
+// 边界另记：print(Json.of([1, 2])) 在 LLVM 侧仍明确报错（缺循环构树，
+// 见 json.md 的边界表），本用例**不含**它。
+
+fn parse_or_zero(s: Text) -> Json {
+    switch Json.parse(s) {
+        Ok(v) => v
+        Err(e) => Json.of(0)
+    }
+}
+
+// ① 内建调用的返回值（内建表一直是通的）
+print(Json.of(3))
+
+// ② 用户函数的返回值：内联打印（漏的那一格）
+print(parse_or_zero("1"))
+
+// ③ 先绑定再打印（读槽表漏的另一格）
+let v = parse_or_zero("1")
+print(v)
+
+// ④ 内建调用的结果先绑定，再打印（同一格）
+let w = Json.of(3)
+print(w)
+
+// ⑤ 文本载荷
+print(Json.of("x"))
