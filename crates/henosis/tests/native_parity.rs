@@ -4898,3 +4898,36 @@ print(r)
 "#;
     run_three_way("result-bool", SRC);
 }
+
+/// `Result<Number, E>`（C 聚合 `hi_fresult`）的三种落位形态，三路逐字节一致。
+///
+/// 回归背景（2026-12-03）：`hi_fresult` 在 C 侧有**两处独立的表漏项**，
+/// 而 LLVM 侧从一开始就是通的——所以这是 C 独有的缺口，不是两个后端都缺。
+///
+/// 1. `default_return` 表整条漏了 `hi_fresult`，兜底落到 `_ => "0"`，clang 报
+///    `returning 'int' from a function with incompatible result type 'hi_fresult'`。
+///    这跟「`hi_float` 的零值表示与 `hi_int` 不同」无关：表里 `hi_float` 早写着
+///    `"0.0"`，是 `hi_fresult` **没进表**。注意零值仍是复合字面量而不是裸 `0.0`。
+/// 2. 用户函数返回值那条打印分派表漏了 `"hi_fresult"`——读槽 / 方法 / 内建三条
+///    分支都有，只有 `Callee::Function` 这一处没有，于是 `print(n())` 报
+///    「还不能直接打印 `n` 的返回值」，而 `let v = n(); print(v)` 反而正常。
+///
+/// 三条缺一不可：内联（新表项）、读槽（本来就通，防回归）、Err 路径（错误文本）。
+#[test]
+fn fresult_payload_of_result_runs_three_way() {
+    const SRC: &str = r#"fn n() -> Result<Number, Text> {
+    Ok(1.5)
+}
+
+fn m() -> Result<Number, Text> => Err("x")
+
+print(n())
+let v = n()
+print(v)
+print(m())
+let e = m()
+print(e)
+"#;
+    run_three_way("result-fresult", SRC);
+}
+

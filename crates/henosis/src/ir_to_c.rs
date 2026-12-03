@@ -2006,6 +2006,11 @@ impl Generator {
             "hi_json_result" => "(hi_json_result){ 0, 0, 0, 0, 0, 0 }".to_string(),
             "hi_json_str_result" => "(hi_json_str_result){ 0, 0, 0, 0, 0, 0 }".to_string(),
             "hi_json_error" => "(hi_json_error){ 0, 0, 0, 0 }".to_string(),
+            // `Result<Number, E>`（`hi_fresult` = `{ int, double, const char* }`）。
+            // 这张表原来**整条漏了它**，于是兜底落到 `_ => "0"`，clang 报
+            // 「returning 'int' from a function with incompatible result type 'hi_fresult'」。
+            // 注意零值不是裸 `0.0`：`hi_fresult` 是聚合，必须给复合字面量。
+            "hi_fresult" => "(hi_fresult){ 0, 0.0, 0 }".to_string(),
             _ => "0".to_string(),
         }
     }
@@ -4751,6 +4756,17 @@ impl Generator {
                     "hi_dt_result" => {
                         return Ok(format!(
                             "hi_print_dt_result_fields({arg_code}.is_err, {arg_code}.value.unix_millis, {arg_code}.value.offset_minutes, {arg_code}.error); hi_nl();"
+                        ))
+                    }
+                    // `-> Result<Number, E>`（`hi_fresult`）：读槽分支 / 方法分支 /
+                    // 内建分支三处都有这一项，**只有用户函数这一处漏了**，于是
+                    // `print(n())` 落到下面的兜底报「还不能直接打印 `n` 的返回值」，
+                    // 而先绑定再打印的形态正常（它走读槽分支）。
+                    // 必须按字段展开：运行时没有接受整个聚合的入口是**有意的**
+                    // （结构体按值过 Windows x64 会换 ABI，见 0019）。
+                    "hi_fresult" => {
+                        return Ok(format!(
+                            "hi_print_fresult_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
                         ))
                     }
                     other => {

@@ -1,0 +1,29 @@
+// intent: Result<Number, E> 的 Ok / Err 打印（三种落位形态）
+// shows: Result<Number, Text> 的内联打印、先绑定再打印、Err 路径
+//
+// C 后端聚合叫 hi_fresult（{ int is_err; double value; const char *error; }）。
+// 它曾经有两处独立的表漏项，而 LLVM 侧一直是通的：
+// - default_return 表整条漏了 hi_fresult，兜底落成 `return 0;`，clang 报
+//   「returning 'int' from a function with incompatible result type 'hi_fresult'」；
+// - 用户函数返回值的打印分派表漏了 hi_fresult，于是 `print(n())` 报
+//   「还不能直接打印 n 的返回值」，而先绑定再打印反而是通的。
+//
+// 打印文本与解释器的 Value::Display 逐字节一致：Ok(1.5) / Err(x)。
+
+fn plus() -> Result<Number, Text> {
+    Ok(1.5)
+}
+
+fn minus() -> Result<Number, Text> => Err("x")
+
+// ① 内联：打印用户函数的返回值
+print(plus())
+
+// ② 先绑定再打印
+let v = plus()
+print(v)
+
+// ③ Err 路径
+print(minus())
+let e = minus()
+print(e)

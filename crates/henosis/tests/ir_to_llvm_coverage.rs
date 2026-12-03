@@ -169,6 +169,10 @@ const COVERED: &[&str] = &[
     // `ret void`，于是分支之后的语句全成死代码。后者只在**函数内**出现、
     // 脚本级不出现 —— 又一个「换个位置就换个行为」的样本。
     "61-if-statement-branch.henosis",
+    // `Result<Number, E>` 的 Ok / Err 打印（C 聚合 `hi_fresult`）。
+    // 这条本来 LLVM 就是通的——它守的是「C 侧补两处表漏项时别把 LLVM 带红」，
+    // 同时把三种落位形态（内联 / 读槽 / 失败路径）固定在覆盖清单里。
+    "62-fresult-print.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。
