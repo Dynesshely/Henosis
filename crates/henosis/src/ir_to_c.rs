@@ -4104,6 +4104,18 @@ impl Generator {
                     format!("hi_vlist_join_fields({value}.len, {value}.items, {sep})")
                 }
                 ("hi_vlist", "isEmpty") => format!("({value}.len == 0)"),
+                // Json 的 `Countable`（`json.md:40`：「与 `isEmpty()` 同属 `Countable`，
+                // 非容器为 `0`」）。判据与解释器 `eval.rs:5673` 逐字同源：
+                // `Json.length(tree) == 0`——**标量也算「空」**（`Json.of(3).isEmpty()`
+                // 解释器给 `true`，因为标量的 length 是 0）。别按「空对象 / 空数组」
+                // 另立一套语义，那就是三路分裂。
+                //
+                // 基数用 `is_json_ctype` 判而不是写死 `"hi_json *"`：声明侧是带空格的
+                // `hi_json *`（`stdlib_named_ctype`），而产物里两种写法都出现过。
+                (ty, "isEmpty") if is_json_ctype(ty) => {
+                    self.used_native = true;
+                    format!("(hi_json_length_value({value}) == 0)")
+                }
                 // 字符串列表的方法
                 ("hi_slist", "sorted") => {
                     format!("hi_slist_sorted_fields({value}.len, {value}.items)")
@@ -7896,6 +7908,10 @@ impl Generator {
             ("hi_vlist", "mean") => Some("hi_opt_float"),
             ("hi_vlist", "join") => Some("const char*"),
             ("hi_vlist", "isEmpty") | ("hi_vlist", "contains") => Some("int"),
+            // `j.isEmpty() -> Boolean`（`Countable` 契约，见 `emit_method` 里同一判据）。
+            // 判据里用 `is_json_ctype` 而不是写死一种指针写法：`hi_json *` 带空格
+            // 是声明侧的形态，`hi_json*` 是产物里的另一种。
+            (ty, "isEmpty") if is_json_ctype(ty) => Some("int"),
             ("hi_map", "keys") => Some("hi_slist"),
             ("hi_regex *", "isMatch") => Some("int"),
             ("hi_regex *", "findAll") => Some("hi_slist"),
@@ -8173,6 +8189,33 @@ impl Generator {
                 let ctype = self.value_ctype(&argument.value)?;
                 self.json_build(&ctype, &arg0, Some(&argument.value))?
             }
+            // `Json.equal(a, b)`：`json.md:41` 的 `Json.equal(a: Json, b: Json) -> Boolean`。
+            //
+            // 语义**照解释器 `eval.rs:4557` 对齐**，而不是「序列化后比字符串」：
+            // 运行时 `hi_json_equal_value` → `rt_json_equal` → `json::equal`，
+            // 与解释器**同一份**深比较实现（对象键顺序不参与、数组顺序参与、
+            // 数字按 f64 值比 —— `Json.of(1)` 与 `Json.of(1.0)` 都是 `Json::Num(1.0)`，
+            // 因此相等。这是 `json.md:18`「JSON 数字不区分整数与小数」的直接推论）。
+            //
+            // 实参已经是 Json 句柄（`value_ctype` 会把它判成 `hi_json*`），
+            // 不需要再走 `json_build`：`Json.equal(Json.of(1), …)` 的两侧都是句柄。
+            ("Json", "equal") => {
+                if rendered.len() < 2 {
+                    return Err("Json.equal 需要两个 Json 实参".to_string());
+                }
+                // 实参必须**在语言层**就是 Json。不查的话 `Json.equal(1, 2)` 会把
+                // 两个 `hi_int` 当指针传给 `hi_json_equal_value`，clang 报
+                // 「incompatible integer to pointer conversion」——离根因两跳。
+                // 文案与解释器 `eval.rs:4559` 的「Json.equal 需要两个 Json」同口径。
+                for argument in args.iter().take(2) {
+                    let argument_ty = self.value_ctype_opt(&argument.value);
+                    if !argument_ty.as_deref().is_some_and(is_json_ctype) {
+                        return Err("Json.equal 需要两个 Json".to_string());
+                    }
+                }
+                self.used_native = true;
+                format!("hi_json_equal_value({arg0}, {arg1})")
+            }
             // `Json.Constants.Null`：JSON 的 null 是运行时分配的值节点，**不是**
             // 语言层 null（那是 `Literal::Null`，C 落成 0 就是静默错值）。
             // MIR 里它是零参内建调用（见 `lower::lower_member_value`），生成一次
@@ -8438,6 +8481,9 @@ impl Generator {
             ("Json", "constants.Null") => Some("hi_json*"),
             // `Json.of(v)` 造出来的也是 Json 句柄。
             ("Json", "of") => Some("hi_json*"),
+            // `Json.equal` 返回语言层 Boolean（C 的 int）。与文档
+            // `-> Boolean` 一致，也决定打印走 `hi_print_bool`。
+            ("Json", "equal") => Some("int"),
             // ---- Log ----
             ("Cell", "new") => Some("hi_cell *"),
             ("Iter", "repeat") => Some("hi_ilist"),

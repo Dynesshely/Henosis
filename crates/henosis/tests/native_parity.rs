@@ -4812,6 +4812,126 @@ fn json_serialize_runs_three_way() {
     run_three_way("json-serialize", JSON_SERIALIZE);
 }
 
+/// `Json.equal` / `j.isEmpty()`：两个**没有后端实现**的 Json 成员。
+///
+/// 两个成员的语义都不直觉，所以基准逐条钉住（都是文档 + 解释器共同给出的）：
+///
+/// - `Json.equal(Json.of(1), Json.of(1.0))` 是 `true`：JSON 数字不区分整数与小数
+///   （`json.md:18`），两侧都是 `Json::Num(1.0)`；而 `hi_val` 的 INT/FLOAT 标签
+///   是**值槽**的表示，Json 树里没有标签，两者不是一层。比较器本身是
+///   `henosis::json::equal`——解释器 `eval.rs:4562` 与运行时 `rt_json_equal` 调的
+///   **同一个函数**，不是「两份实现碰巧一致」。
+/// - `Json.of(3).isEmpty()` 是 `true`：`isEmpty` 的判据是 `length == 0`，
+///   标量的 length 是 0（`json.md:40`：「与 `isEmpty()` 同属 `Countable`，非容器为 `0`」）。
+///   按直觉实现成「空对象 / 空数组」会立刻三路分裂。
+///
+/// 还覆盖「两条构造路径产出同一棵树」：`Json.of(x)` 与 `Json.parse(文本)` 必须
+/// 互相 `equal`、`isEmpty` 答案一致——共用比较器只保证「同一棵树比较结果相同」，
+/// 不保证「两条构造路径产出同一棵树」。
+const JSON_EQUAL_ISEMPTY: &str = r#"fn parsed(s: String) -> Json {
+    switch Json.parse(s) {
+        Ok(v) => v
+        Err(e) => Json.Constants.Null
+    }
+}
+
+print(Json.equal(Json.of(1), Json.of(1)))
+print(Json.equal(Json.of(1), Json.of(1.0)))
+print(Json.equal(Json.of(1), Json.of(2)))
+print(Json.equal(Json.of("a"), Json.of("a")))
+print(Json.equal(Json.of(1.5), Json.of(1.5)))
+
+record P {
+    a: Integer
+    b: Integer
+}
+
+let p = P(a: 1, b: 2)
+let q = P(a: 1, b: 2)
+let r = P(a: 1, b: 3)
+print(Json.equal(Json.of(p), Json.of(q)))
+print(Json.equal(Json.of(p), Json.of(r)))
+
+let arr1 = parsed("[1, 2]")
+let arr2 = parsed("[2, 1]")
+let arr3 = parsed("[1, 2]")
+print(Json.equal(arr1, arr2))
+print(Json.equal(arr1, arr3))
+print(Json.equal(arr1, parsed("[1, 2]")))
+
+print(Json.equal(Json.of(1), parsed("1")))
+print(Json.equal(Json.of(1.5), parsed("1.5")))
+print(Json.equal(Json.of(1.0), parsed("1")))
+
+print(Json.of(3).isEmpty())
+print(Json.of(0).isEmpty())
+print(Json.of("").isEmpty())
+print(Json.of(1.5).isEmpty())
+print(Json.of(true).isEmpty())
+print(Json.of(p).isEmpty())
+print(Json.of(p).length)
+print(parsed("[]").isEmpty())
+print(parsed("{}").isEmpty())
+print(parsed("[1]").isEmpty())
+print(parsed("[1, 2]").isEmpty())
+print(parsed("[1, 2]").length)
+print(arr1.isEmpty())
+print(arr1.length)
+"#;
+
+#[test]
+fn json_equal_and_is_empty_run_three_way() {
+    // 27 行，按「equal 组 / isEmpty 组」两种语义分段写，读的时候能对上上面的程序。
+    let expected = concat!(
+        // 5 条 Json.equal：1==1 / 1==1.0 / 1==2 / "a"=="a" / 1.5==1.5
+        "true\n", "true\n", "false\n", "true\n", "true\n",
+        // record 深比较 + 键顺序无关：同字段 true、异字段 false
+        "true\n", "false\n",
+        // switch 出来的数组：[1,2] vs [2,1] / [1,2] vs [1,2] / 与 parse 再来一次
+        "false\n", "true\n", "true\n",
+        // Json.of 与 Json.parse 必须产出同一棵树（两条构造路径的交叉验证）
+        "true\n", "true\n", "true\n",
+        // isEmpty：标量 3 / 0 / "" / 1.5 / true 全是 true（length 为 0）
+        "true\n", "true\n", "true\n", "true\n", "true\n",
+        // 记录是对象、两个字段 → **不空**（false），length 印 2
+        "false\n", "2\n",
+        // parse 出来的空数组 / 空对象是空，[1] 与 [1, 2] 不是
+        "true\n", "true\n", "false\n", "false\n", "2\n",
+        // 从 switch 绑定的槽上再问一次（与内联形态同一判据）
+        "false\n", "2\n",
+    );
+    assert_eq!(
+        henosis::eval::run(JSON_EQUAL_ISEMPTY).expect("解释器执行失败"),
+        expected,
+        "Json.equal / isEmpty 的解释器基准变了"
+    );
+    run_three_way("json-equal-isempty", JSON_EQUAL_ISEMPTY);
+}
+
+/// **负向实测**：`Json.equal` 的实参必须**在语言层**就是 Json。
+///
+/// 不查的话 `Json.equal(1, 2)` 在 C 侧是「incompatible integer to pointer
+/// conversion」（clang 报的，离根因两跳）、LLVM 侧是「不支持的类型转换
+/// i64 -> %hi_json*」。解释器给的是「1: Json.equal 需要两个 Json」，所以
+/// 两个后端要在**生成期**给出同一句话——这里钉的就是这一点。
+const JSON_EQUAL_NON_JSON: &str = r#"print(Json.equal(1, 2))
+"#;
+
+#[test]
+fn json_equal_rejects_non_json_arguments() {
+    assert_eq!(
+        henosis::eval::run(JSON_EQUAL_NON_JSON)
+            .expect_err("解释器应当拒绝非 Json 实参")
+            .message,
+        "Json.equal 需要两个 Json"
+    );
+    let mir = henosis::lower::lower_source(JSON_EQUAL_NON_JSON).expect("下降到 MIR 失败");
+    let c = henosis::ir_to_c::compile(&mir).expect_err("C 后端必须拒绝非 Json 实参");
+    assert!(c.contains("Json.equal 需要两个 Json"), "C 侧措辞变了：{c}");
+    let ll = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 后端必须拒绝非 Json 实参");
+    assert!(ll.contains("Json.equal 需要两个 Json"), "LLVM 侧措辞变了：{ll}");
+}
+
 /// **负向实测**：`print(Result<记录, JsonError>)` 仍然必须是编译错误。
 ///
 /// 这一条守的是上一条修复的边界：`Result<记录, …>` 注册的 C 类型也是 `hi_result`，
