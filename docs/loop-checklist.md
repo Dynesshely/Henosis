@@ -16,8 +16,8 @@
 
 | 项 | 反例 |
 |---|---|
-| 目标文件范围 | 「不要碰 `ir_to_llvm.rs`」 |
-| 参考实现的位置 | 「`llvm.rs:8005-8036` 可直接平移」 |
+| 目标文件范围 | 「不要碰 `ir_to_llvm.rs`」**（该文件仍是现行 MIR → LLVM 后端，范围要给到函数名，别拿整个文件当边界）** |
+| 参考实现的位置 | ✗ 「`llvm.rs:8005-8036` 可直接平移」——**`llvm.rs` 已于 `fbb2e99` 删除**，这种写法只会让人去开一个不存在的文件。现行对应实现：LLVM 侧 `ir_to_llvm.rs:4042-4099`（`emit_comptime`，被 `emit_value` 在 `3860-3865` 调用）、C 侧 `ir_to_c.rs:3056-3101`（`emit_value` 里的 `Value::Comptime` 分支）。**写任务时给现行文件 + 现行行号，且发出去之前先 grep 一遍。** |
 | 已知的坑 | 「形参 Ty 只在 function.params」 |
 | 验收命令 | 「`--test ir_to_llvm_coverage` + `three-way.ps1`」 |
 | **谁是对的** | ✗ 我写过「C 的 `1` 是正确」，实际解释器输出 `true` 才是基准 |
@@ -57,7 +57,7 @@
 
 | # | 我说 | 实际 | 怎么错的 |
 |---|---|---|---|
-| 9 | `src/` 的真依赖共 5 处 | **17 处** | 只 grep 了 `ir_to_c` 链，漏了 `llvm.rs` 的 12 处 |
+| 9 | `src/` 的真依赖共 5 处 | **17 处** | 只 grep 了 `ir_to_c` 链，漏了 `llvm.rs` 的 12 处（当时的旧后端，`fbb2e99` 已删；教训与文件存续无关） |
 | 10 | `#[ignore]` 共 30 条 | **24 条** | grep 的 `#\[ignore` 把文档正文里的文字提及也算进去了 |
 
 **两次都是 grep 口径错，不是判断错。**
@@ -180,7 +180,8 @@ json_kind_of("JsonNull(") → None
 
 ### 1. 同一逻辑抄多份，每份各自漏一点
 
-实例：名字统计在 `cbackend.rs` 与 `llvm.rs` 各一份，都漏了「调用实参包在 `Param` 里」。
+实例：名字统计在 `cbackend.rs` 与 `llvm.rs` 各一份，都漏了「调用实参包在 `Param` 里」
+（**这两个文件已在 `fbb2e99` 删除**；现在只剩一份实现：`lower.rs:75` `lower::names_used_in_functions`）。
 **对策**：发现第二份实现就合并（`lower::names_used_in_functions`）。
 
 ### 2. 兜底成默认值

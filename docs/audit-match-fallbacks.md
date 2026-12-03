@@ -100,8 +100,9 @@
 .\target\debug\henosis.exe build target\audit-probes\p.henosis --out=target\audit-probes\p.exe
 # 新路径：MIR → ir_to_llvm → LLVM IR
 .\target\debug\henosis.exe build target\audit-probes\p.henosis --emit-llvm=target\audit-probes\p.ll --out=target\audit-probes\pllvm.exe
-# 旧路径（AST 直译），只在需要对比时开
-$env:HENOSIS_C_DIRECT=1    # 或 HENOSIS_LLVM_DIRECT=1
+# 旧路径（AST 直译）——**已失效**：`fbb2e99` 删除了 cbackend.rs / llvm.rs，
+# HENOSIS_C_DIRECT / HENOSIS_LLVM_DIRECT 开关一并移除，下面两行只是当时的命令
+# $env:HENOSIS_C_DIRECT=1    # 或 HENOSIS_LLVM_DIRECT=1
 ~~~
 
 **为什么两个后端都要跑**：本次三条缺陷全部表现为「C 错 / LLVM 对」。
@@ -193,6 +194,13 @@ $env:HENOSIS_C_DIRECT=1    # 或 HENOSIS_LLVM_DIRECT=1
 
 ### §2.5 旧路径（`cbackend.rs` / `llvm.rs`）：先诊断，不修
 
+> **状态（2026-12-04 补注）：本节已整节失效。** `cbackend.rs` 与 `llvm.rs` 已在 `fbb2e99`
+> **整体删除**（连同 `tests/cbackend.rs` / `tests/llvm.rs`），下面所有 `cbackend.rs:NNNN` /
+> `llvm.rs:NNNN` 行号指向的都是**不存在的文件**，只作为当时诊断过程的记录。
+> 现行替代物：`ir_to_c.rs` / `ir_to_llvm.rs`；同类兜底审计请看 §2.1（那两张表才是现役的），
+> 判据测试是 `tests/ir_path_parity.rs` / `tests/ir_to_llvm_coverage.rs` / `tests/native_parity.rs`。
+> **不要按本节的行号去改任何东西——那些文件已经没了。**
+
 | 结论 | 依据 |
 |---|---|
 | 两个 `emit_stmt` **本身没有兜底臂** | 扫描 + 逐行核对：`cbackend.rs:2448-2560`、`llvm.rs:5511-5623` 区间内 `_ =>` 数量为 **0**；`llvm.rs::emit_value`、`emit_place_read`、`emit_place_address` 同样是 0 |
@@ -278,7 +286,8 @@ $env:HENOSIS_C_DIRECT=1    # 或 HENOSIS_LLVM_DIRECT=1
 
 ## §4 `unreachable!()` / 已验证安全清单（避免下次重查）
 
-全仓 6 处 `unreachable!()`：
+全仓 6 处 `unreachable!()`（**2026-12-04 补注：其中 `llvm.rs:10320` 那一处已随文件删除，现存 5 处；
+计数口径是当时的 HEAD**）：
 
 | 位置 | 上下文 | 为什么安全 |
 |---|---|---|
@@ -287,7 +296,7 @@ $env:HENOSIS_C_DIRECT=1    # 或 HENOSIS_LLVM_DIRECT=1
 | `ir_to_llvm.rs:2824` | 同一臂内取浮点谓词 | 同上 |
 | `ir_to_llvm.rs:2768` | `format!("f{symbol}")`（**不是** `unreachable`，但同族） | 只在 `is_float` 且 `op != Mod` 时取，浮点指令名恒为 `f + symbol` |
 | `ir.rs:826` | `#[cfg(test)]` 里 `match stmt` 断言 `Partition` 的绑定 | 测试自己构造的是 `Stmt::Partition` |
-| `llvm.rs:10320` / `net.rs:775` | 旧路径 / URL 解析的「已判过」分支 | 前置 `if` 已排除其余情形（旧路径即将删除，不再展开） |
+| ~~`llvm.rs:10320`~~ / `net.rs:775` | 旧路径 / URL 解析的「已判过」分支 | 前置 `if` 已排除其余情形。**`llvm.rs` 已随 `fbb2e99` 删除**，该行只剩历史记录；`net.rs:775` 仍有效 |
 
 **一条经验**：`unreachable!()` 在**同一函数的紧邻外层 `match` 已限制变体集合**时是安全的；
 一旦中间隔了一次函数调用或一次 `let` 赋值，就不再安全（本次 6 处全部属于前者）。
@@ -337,6 +346,7 @@ C 路径上是「C 编译失败 / 静默错值」，LLVM 路径上是「正确�
    按 §1.2 的 B/C 类处理。
 5. **旧路径（`cbackend.rs` / `llvm.rs`）**按要求只做诊断，未逐条构造探针（其 `emit_*` 主分派无兜底臂，
    风险集中在「其他 137 处」的查询/登记，且该路径即将删除）。
+   **（2026-12-04 补注：两个文件已随 `fbb2e99` 删除，这条「未做」的遗留项也就不需要再补了。）**
 
 ---
 
