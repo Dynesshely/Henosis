@@ -6149,6 +6149,76 @@ mod tests {
         }
     }
 
+    /// `switch` 分支里的载荷绑定是**本分支私有**的，不能泄漏到 switch 之后。
+    ///
+    /// 缺陷现场：`lower_switch` 的循环里没有 `push_scope` / `pop_scope`，
+    /// `lower_pattern` 的 `declare` 直接落在**函数作用域**里。于是
+    /// `switch … { Ok(v) => 0 }` 之后的 `v` 被解析成那个载荷槽，而该槽只存在于
+    /// switch 内 —— C 报 `use of undeclared identifier 'v'`，而解释器正确找到外层
+    /// 的 `v`（三路不一致）。
+    ///
+    /// 判据放在**作用域**这一层（MIR 里查得到 / 查不到），而不是产物输出上：
+    /// 语句 switch 的值分支在当前两个后端都会被 `emit_match_body` 发成 `return`，
+    /// 那是另一处既有缺陷，会把这条判据的结果盖住。
+    #[test]
+    fn switch_payload_binding_does_not_leak_past_the_switch() {
+        // 两种绑定形态一起测：`Ok(v)` 的载荷绑定，与裸名字绑定 `n`。
+        for src in [
+            "fn f() -> Integer {\n var v = 1\n switch Integer.parse(\"1\") {\n     Ok(v) => 0\n     Err(e) => 0\n }\n v\n }",
+            "fn f() -> Integer {\n var n = 1\n switch 3 {\n     n => 0\n }\n n\n }",
+        ] {
+            let mir = lower(src);
+            let body = &only_fn(&mir).body;
+            let Stmt::Switch { arms, .. } = &body.stmts[1] else {
+                panic!("期望 Switch，得到 {:?}", body.stmts[1]);
+            };
+            let payload_slot = match &arms[0].pattern {
+                crate::ir::Pattern::Variant { payload: Some((slot, _)), .. } => *slot,
+                crate::ir::Pattern::Bind(slot, _) => *slot,
+                other => panic!("期望绑定形态的模式，得到 {other:?}"),
+            };
+            let Stmt::Expr(Value::Load(crate::ir::Place::Slot(after))) = &body.stmts[2] else {
+                panic!("期望 switch 之后的引用落成 Load，得到 {:?}", body.stmts[2]);
+            };
+            assert_ne!(
+                *after, payload_slot,
+                "switch 之后的同名引用不能解析到载荷槽 —— 那正是泄漏的现场：{src}"
+            );
+        }
+    }
+
+    /// 分支体**内部**仍然能看见载荷绑定（`Ok(v) => v + 1`）。
+    ///
+    /// 与上一条是一对：`pop_scope` 太早会让这条红，不 `pop_scope` 会让上一条红。
+    /// 两条一起才钉住「作用域从模式开始、到分支体结束」。
+    #[test]
+    fn switch_payload_binding_is_visible_inside_its_own_arm() {
+        let mir = lower(
+            "fn f(x: Result<Integer, String>) -> Integer {\n switch x {\n     Ok(v) => v + 1\n     Err(e) => 0\n }\n }",
+        );
+        let Stmt::Switch { arms, .. } = &only_fn(&mir).body.stmts[0] else {
+            panic!("期望 Switch");
+        };
+        let payload_slot = match &arms[0].pattern {
+            crate::ir::Pattern::Variant { payload: Some((slot, name)), .. } => {
+                assert_eq!(name, "v");
+                *slot
+            }
+            other => panic!("期望带载荷绑定的 Variant，得到 {other:?}"),
+        };
+        let crate::ir::MatchBody::Value(value) = &arms[0].body else {
+            panic!("期望值形态的分支体");
+        };
+        let Value::Binary { left, .. } = value else {
+            panic!("期望二元运算，得到 {value:?}");
+        };
+        assert_eq!(
+            **left,
+            Value::Load(crate::ir::Place::Slot(payload_slot)),
+            "分支体里的 v 必须解析到本分支的载荷槽"
+        );
+    }
+
     #[test]
     fn nested_block_shadows_outer_binding() {
         let mir = lower("fn f() {\n var a = 1\n if a > 0 { let a = 2 }\n }");
