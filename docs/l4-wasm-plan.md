@@ -73,7 +73,7 @@ instance.exports.main();
 
 ## 四、核心难点：现有运行时不适用于 WASM
 
-`cbackend_runtime.c` 是 **2160 行**，`#include` 了：
+`cbackend_runtime.c` 是 **2160 行**（⚠️ 2026-12-04 实测已是 **3841 行**；2160 是本文写作时的快照），`#include` 了：
 
 ```
 stdio.h  stdlib.h  string.h  math.h  errno.h  fcntl.h  io.h

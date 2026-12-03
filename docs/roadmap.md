@@ -13,7 +13,10 @@
 .\target\debug\henosis.exe build examples\runnable\10-classes.henosis --out target\app.exe
 
 # 编译为原生可执行（LLVM 后端）
-.\target\debug\henosis.exe build examples\runnable\10-classes.henosis --emit-llvm target\app.ll --out target\app.exe
+# 注意 `--emit-llvm` 是**开关**：不给值就用默认命名；要指定 .ll 路径必须写 `--emit-llvm=<路径>`（等号）。
+# 老写法 `--emit-llvm target\app.ll --out ...` 已失效（`--emit-llvm` 不再无条件吞下一个参数）。
+.\target\debug\henosis.exe build examples\runnable\10-classes.henosis --emit-llvm --out target\app.exe
+.\target\debug\henosis.exe build examples\runnable\10-classes.henosis --emit-llvm=target\app.ll --out target\app.exe
 
 # 跑测试块（test / property / snapshot）
 .\target\debug\henosis.exe test examples\runnable
@@ -84,8 +87,8 @@
 |---|---|---|
 | P1 | `AST → MIR`（`src/lower.rs`） | ✅ `examples/runnable` 全部可下降（`tests/lower_coverage.rs` 用 `KNOWN_GAPS` 为空表 + 全量扫描守护，不手抄总数） |
 | P2 | `MIR → C`（`src/ir_to_c.rs`） | ✅ 已接管默认路径，旧直译随后退役；今天的判据是「产物运行输出 == 解释器」，`tests/ir_path_parity.rs` 守护 |
-| P3 | `MIR → LLVM`（`src/ir_to_llvm.rs`） | 🟡 产物与 C 后端运行输出逐字节一致的范围由 `tests/ir_to_llvm_coverage.rs` 的用例清单界定（闭包曾是最长的一段缺口）；本文不再手抄分子分母 |
-| P4 | 旧直译路径退役 | ✅ `fbb2e99` 删除 `cbackend.rs` + `llvm.rs`（20229 行，源码 74105 → 53876，-27.3%） |
+| P3 | `MIR → LLVM`（`src/ir_to_llvm.rs`） | ✅ 产物与 C 后端运行输出逐字节一致的范围由 `tests/ir_to_llvm_coverage.rs` 的用例清单界定（闭包曾是最长的一段缺口，现由 `38-closure-capture` / `40-closure-alias` 覆盖）；**本文不手抄分子分母，以该测试的运行为准** |
+| P4 | 旧直译路径退役 | ✅ `fbb2e99` 删除 `cbackend.rs` + `llvm.rs`（20229 行，源码 74105 → 53876，-27.3%）。这两个行数是**删除当时**的快照；之后源码继续增长，现状为上表「规模」里的 75,145 行 / 37 个文件 |
 
 P2 的判据原本是「两条路径的 `.c` 规范化后逐字节相同」（工具 `scripts/c-diff.ps1`）。
 **旧路径删除后这个判据已不存在**：第 3 步（`6668706`）把参照物换成了**解释器**——
@@ -116,9 +119,13 @@ P2 期间在下降阶段补上的真实缺口（都不是「生成器写法问�
 
 | 后端 | 类型推断实现 | 行数 | 输出形态 |
 |---|---|---|---|
-| C | `cbackend::expr_ctype` | 648 | `hi_int` / `const char*` |
-| LLVM | `llvm::expr_type_of` | 464 | `i64` / `i8*` |
+| ~~C~~ | ~~`cbackend::expr_ctype`~~ | 648 | 已随 `fbb2e99` 删除 |
+| ~~LLVM~~ | ~~`llvm::expr_type_of`~~ | 464 | 已随 `fbb2e99` 删除 |
 | （`ir_to_c`） | 自己又一套 | — | `hi_int` |
+
+> 前两行是**审计当时的快照**：两个函数、两份实现都已不存在。今天类型推断的入口是 MIR 的
+> `Mir::slot_types` + `src/stdlib_types.rs` 的共享表（`ir_to_llvm` 侧收敛成 `Generator::llvm_type`），
+> 现行事实源见 [0033](decisions/0033-ir.md)。**不要再按这两条路径去改代码。**
 
 抽 IR 的目的之一是消掉这份重复。**直接写第三个 `ir_to_llvm`，只会让重复从两份变三份。**
 
@@ -126,7 +133,7 @@ P2 期间在下降阶段补上的真实缺口（都不是「生成器写法问�
 
 1. **槽类型搬进 MIR**（`Mir::slot_types`）：下降阶段填「确定能确定」的部分
    （字面量 / 列表 / Map / 构造调用），生成器优先查表、查不到才退回自己的推断。
-   当前 54 / 98 个槽由 MIR 提供（55%）。刻意没填满——`Ty` 槽位里四成是 `Unknown`，
+   当时的比例是 54 / 98 个槽由 MIR 提供（55%；**这是快照，现值不手抄**）。刻意没填满——`Ty` 槽位里四成是 `Unknown`，
    多填反而危险：填错会生成错误的后端类型，而这里没有校验环节。
 2. **内建返回类型收成共享事实源**（`src/stdlib_types.rs`）：权威来源是
    `docs/stdlib` 的签名（`Integer.parse(s: String) -> Result<Integer, ParseError>`），
@@ -155,8 +162,11 @@ P2 期间在下降阶段补上的真实缺口（都不是「生成器写法问�
 配一条 `habitual_receivers_are_all_actually_used` 防止白名单烂成死条目——
 **它第一次跑就抓出 19 个我凭想象列的、从没被用过的接收者**。
 
-**`BACKEND_ONLY` 清单**：后端支持、但 `docs/stdlib` 没记录的 16 项（文档缺口 + 命名不同），
+**`BACKEND_ONLY` 清单**：后端支持、但 `docs/stdlib` 没记录的那些项（当时是 16 项：文档缺口 + 命名不同），
 配一条测试——某项一旦补进文档就变红要求删掉。清单只会变短，不会变成永久豁免。
+
+> **该清单现已清空**（`src/stdlib_types.rs` 的 `BACKEND_ONLY` 是空表 `&[]`），
+> 那是它设计上允许的终点；**16 这个数字别再当现状引用**。
 
 **边界写进了 [0034](decisions/0034-result-representation.md)**：语言层的 `Result<T, E>`
 在 C 侧对应 **7 种**聚合，载荷字段名都不同（`hi_json_str_result` 的字段叫 `text`），
@@ -164,10 +174,13 @@ P2 期间在下降阶段补上的真实缺口（都不是「生成器写法问�
 各家聚合自己映射并在测试里钉住。同一份记录还定了 `DateTime` / `Duration` 的命名分歧走
 「文档补一行便捷形态」，而不是改语言。
 
-### P3 已覆盖的 8 个用例
+### P3 起步时覆盖的 8 个用例（历史快照）
 
 `01-hello` / `02-fib` / `03-sum` / `04-countdown` / `13-tests` / `22-property` /
 `28-macros` / `30-overloads`——产物与 C 后端**运行输出逐字节一致**（不只是能编译）。
+
+> 这是 P3 **刚起步**的 8 个，不是现状。当前覆盖面以 `tests/ir_to_llvm_coverage.rs`
+> 的用例清单为准——**要数字去看测试跑出来的结果，不要从本节抄。**
 
 已支持的构造：入口（含纯模块的空 `main`）、四种字面量、`print` 多类型、
 `Decl` / `Assign` / 复合赋值、用户函数定义与调用、`if` / `else`、`while`、
@@ -178,7 +191,8 @@ P2 期间在下降阶段补上的真实缺口（都不是「生成器写法问�
 `Value::Map`（`%hi_map` + `%hi_val` 值槽）、`%hi_opt_int`（可空）、`%hi_cell*`、
 16 个内建成员（Log / Cell / Math / Integer / Process / Fs）。
 
-**剩 9 个用例卡在哪**（都不是分派缺口，是表示缺口）：
+**（历史快照）当时剩 9 个用例卡在哪**（都不是分派缺口，是表示缺口。
+其中闭包与 `comptime` 两条今天已通，回归用例是 `38-closure-capture` 与 `39-comptime-statement`）：
 
 - `Result<…>` 一族聚合（8 项内建）：唯一消费者是**带载荷的 `switch`**
   （`Pattern::Variant` 绑定），那一刀没落地前建了也是死代码；
@@ -190,7 +204,7 @@ P2 期间在下降阶段补上的真实缺口（都不是「生成器写法问�
 槽 / 签名 / 字段 / 方法 self 全走它。这是为了让「读写同一宽度」成为结构上的保证，
 而不是靠人记得——旧 LLVM 后端正是在这里分了两条路，才有布尔槽那个缺陷。
 
-### 旧 LLVM 后端的两条真实缺陷（P3 期间发现）
+### 旧 LLVM 后端的两条真实缺陷（P3 期间发现，实现已随 `fbb2e99` 删除）
 
 这两条与 `ir_to_llvm` 无关，是旧直译后端自己的问题，记下来因为它们是
 「22 条 `native_parity` 全绿却不代表正确」的直接证据（`llvm.rs` 已在 `fbb2e99` 整体删除，
@@ -224,8 +238,10 @@ opaque pointer 下 clang 不校验 pointee，所以**能编译**。
 
 仍存在的**非用例级**缺口：
 
-> 2026-11-24 起，标准库缺口由 `crates/henosis/tests/stdlib_contract.rs` 的 17 条 `#[ignore]` 契约钉住；
-> 已完成 9 条（Time/Duration/Text/Map），剩 8 条（Log 4、Net 2、IANA 时区 2）。
+> 2026-11-24 起，标准库缺口曾由 `crates/henosis/tests/stdlib_contract.rs` 的 17 条 `#[ignore]` 契约钉住
+> （当时已完成 9 条，剩 8 条：Log 4、Net 2、IANA 时区 2）。
+> **这份清单现已清零：全仓 `#[ignore]` 为 0**（`src/` 962 内嵌 + `tests/` 299 集成）。
+> 那些缺口最终是补完了还是换了表达方式，以 `stdlib_contract.rs` 的现行内容为准，不要再按「17 条 / 剩 8 条」理解。
 
 | 类别 | 缺什么 |
 |---|---|
