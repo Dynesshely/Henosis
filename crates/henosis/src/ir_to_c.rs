@@ -1307,7 +1307,7 @@ impl Generator {
         self.declared.clear();
         if matches!(entry_ret, Ty::Int) {
             // 退出码：与函数体的落 return 规则同形（末条表达式 / 块尾值 → return）。
-            self.emit_body_with_returns(body, mir, &entry_ret, true)?;
+            self.emit_body_with_returns(body, mir, &entry_ret, true, true)?;
         } else {
             // void 语义：块尾表达式求值后丢弃（不加 `return`——入口自己的
             // `return 0;` 紧跟其后）。入口里的裸 `return` 由 `emit_stmt`
@@ -1474,7 +1474,7 @@ impl Generator {
         // `self` 的 C 类型与方法签名里的那一份**同源**（同一个 `self_ty`）。
         // `super.m()` 把它当第一个实参传出去，类型因此必然与目标方法的形参一致。
         self.current_self_ctype = Some(self_ty.clone());
-        self.emit_body_with_returns(&method.body, mir, &crate::ir::Ty::Unknown, true)?;
+        self.emit_body_with_returns(&method.body, mir, &crate::ir::Ty::Unknown, true, true)?;
         self.current_self_ctype = None;
         self.current_return = None;
         self.indent = 0;
@@ -1576,7 +1576,7 @@ impl Generator {
             self.slot_types.insert(slot.0, param_ctypes[index].clone());
         }
         self.current_return = Some(ret.clone());
-        self.emit_body_with_returns(&closure.body, mir, &closure.ret, true)?;
+        self.emit_body_with_returns(&closure.body, mir, &closure.ret, true, true)?;
         self.current_return = None;
         if shadowed {
             self.indent -= 1;
@@ -1843,7 +1843,7 @@ impl Generator {
         self.indent += 1;
         let ret_ty = function.ret.clone();
         self.current_return = Some(ret.clone());
-        self.emit_body_with_returns(&function.body, mir, &ret_ty, true)?;
+        self.emit_body_with_returns(&function.body, mir, &ret_ty, true, true)?;
         self.current_return = None;
         // 兜底 `return <零值>;` 的判据与 lambda 不同：
         // **函数**只要 body.tail 有值就不补（`=> expr` 形态），语句块形态才补。
@@ -1875,6 +1875,7 @@ impl Generator {
         mir: &Mir,
         ret: &Ty,
         terminate_void: bool,
+        is_value: bool,
     ) -> Result<(), String> {
         // 末条是表达式语句时，它就是块的值 → 落成 `return`（旧路径对
         // `fn f() { if c { a } else { b } }` 就是这样生成的）。
@@ -1883,8 +1884,18 @@ impl Generator {
         // 这与 `cbackend` 的发射形态一致（它先发语句、再发 `return;`）。不区分的话
         // `fn greet() -> None { print("hi") }` 会生成 `return hi_print_str(...)`——
         // 既是类型错误，也让 `ir_path_parity` 的逐字节比对漂。
+        //
+        // `is_value` 是**这个块的值是不是使用方的值**（函数体／闭包体／方法体为真，
+        // `if` 与 `switch` 的分支为**调用方是否值位置**）。
+        //
+        // 这是「末条表达式即返回值」这条规则的**唯一开关**：它以前对所有块都成立，
+        // 于是 `if c { print("then") } else { … }` 这种分支体被发成
+        // `return hi_print_str("then");`——C 直接「returning 'void' from a function
+        // with incompatible result type」（2026-12-03 实测，函数体中间位置的 if）。
+        // 分支体只有在其所在位置本身是值位置时才是「值」。
         let void = matches!(ret, Ty::NoneTy) || self.current_return.as_deref() == Some("void");
-        let last_is_expr = !void
+        let last_is_expr = is_value
+            && !void
             && matches!(block.stmts.last(), Some(Stmt::Expr(_)))
             && block.tail.is_none();
         for (index, stmt) in block.stmts.iter().enumerate() {
@@ -1895,11 +1906,23 @@ impl Generator {
                     continue;
                 }
             }
-            self.emit_stmt_with_return(stmt, mir, ret)?;
+            // 末条语句是 `switch` 时，它的分支体就是块的值——这是 `last_is_expr`
+            // 在 switch 上的镜像（`switch` 在 MIR 里是语句，不是表达式，
+            // 所以 `matches!(…, Stmt::Expr(_))` 认不出它）。
+            if is_last && is_value && !void {
+                if let Stmt::Switch { scrutinee, arms, .. } = stmt {
+                    self.emit_switch_stmt(scrutinee, arms, mir, Some(ret), true)?;
+                    continue;
+                }
+            }
+            // 位置**只沿末条语句往下传**：中间的 `if` / `switch` 后面还有语句，
+            // 它们的值是丢弃的，不是本块的返回值。
+            self.emit_stmt_with_return(stmt, mir, ret, is_value && is_last)?;
         }
         if let Some(value) = &block.tail {
-            if void {
-                // void 函数的尾表达式求值后丢弃（`hi_print_str(...)` 这种副作用语句）。
+            if void || !is_value {
+                // 不是值的块：尾表达式求值后丢弃（`hi_print_str(...)` 这种副作用语句，
+                // 或分支体里「值求了但不进返回值」的那一支）。
                 let code = self.emit_value(value)?;
                 self.line(format!("{code};"));
             } else {
@@ -1917,9 +1940,15 @@ impl Generator {
         stmt: &Stmt,
         mir: &Mir,
         ret: &Ty,
+        is_value: bool,
     ) -> Result<(), String> {
         match stmt {
             // 分支体里的末条表达式就是返回值（旧路径对 `if c { a } else { b }` 的处理）。
+            //
+            // 但**只有 `is_value` 时它才是值**：`if` 出现在函数体中段
+            // （`if c { print("then") }` 后面还有语句）时，分支体的表达式是
+            // 副作用语句，发成 `return` 会让后面的代码全成死代码。分支沿用调用方的
+            // 位置——它自己不产生新的值位置。
             Stmt::If { cond, then_block, else_block, .. } => {
                 let cond = self.emit_value(cond)?;
                 self.line(format!("if ({cond}) {{"));
@@ -1928,7 +1957,7 @@ impl Generator {
                 self.indent += 1;
                 // 分支块**不补** `return;`：走完要回到分支之后的语句。
                 // 补了就是分支提前返回，分支后面的代码全成死代码（见本函数上方注释）。
-                self.emit_body_with_returns(then_block, mir, ret, false)?;
+                self.emit_body_with_returns(then_block, mir, ret, false, is_value)?;
                 self.indent -= 1;
                 self.line("}");
                 self.indent -= 1;
@@ -1937,7 +1966,7 @@ impl Generator {
                     self.indent += 1;
                     self.line("{");
                     self.indent += 1;
-                    self.emit_body_with_returns(else_block, mir, ret, false)?;
+                    self.emit_body_with_returns(else_block, mir, ret, false, is_value)?;
                     self.indent -= 1;
                     self.line("}");
                     self.indent -= 1;
@@ -1954,6 +1983,7 @@ impl Generator {
                 }
                 Ok(())
             }
+            // 其余语句：`is_value` 不再往下传——它们自己不产生值位置。
             other => self.emit_stmt(other, mir),
         }
     }
@@ -2651,41 +2681,13 @@ impl Generator {
                 self.line(line);
                 Ok(())
             }
-            // `switch` 语句：旧路径展开成 if / else if 链（每个分支一个 if）。
+            // `switch` 写在**语句位置**：分支值求值后丢弃，**不是**返回值。
+            //
+            // 唯一的例外是「块末条语句」——那种情况由 `emit_body_with_returns` /
+            // `emit_stmt_with_return` 提前接住并传值位置（见那里的 `last_is_expr`）。
+            // 走到这里的 switch 后面还有代码，分支值必须丢弃。
             Stmt::Switch { scrutinee, arms, .. } => {
-                let subject = self.emit_value(scrutinee)?;
-                // 被匹配值先落到一个临时量（多个分支要复用它）。
-                let binder = self.fresh_temp();
-                let subject_type = self.value_ctype(scrutinee)?;
-                // 模式比较看**值语义**（`var c = false` 之后 `c = 5` 就是整数），
-                // 而槽的声明类型只决定变量声明——两者分开取。
-                let scalar_subject = self.scalar_subject_of(scrutinee);
-                // `Result<记录, JsonError>` 的载荷在 `.obj` 里，不在 `.value` / `.error` 里。
-                let record_ok = self.match_record_ok(scrutinee);
-                // 声明处的 `Result<Duration, …>` 要用来细化 `Ok` 载荷的类型名
-                // （见 `duration_ok_payload`）：取不到就是 `None`，走原有兜底。
-                let ok_ty = self.scrutinee_ok_ty(scrutinee);
-                self.line(format!("{subject_type} {binder} = {subject};"));
-                for (index, arm) in arms.iter().enumerate() {
-                    let cond = self.match_condition(&binder, &subject_type, scalar_subject, &arm.pattern)?;
-                    if index == 0 {
-                        self.line(format!("if ({cond}) {{"));
-                    } else {
-                        self.line(format!("}} else if ({cond}) {{"));
-                    }
-                    self.indent += 1;
-                    if let Some(line) = self
-                        .bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref(), ok_ty.as_ref())?
-                    {
-                        self.line(line);
-                    }
-                    self.emit_match_body(&arm.body, mir)?;
-                    self.indent -= 1;
-                }
-                if !arms.is_empty() {
-                    self.line("}");
-                }
-                Ok(())
+                self.emit_switch_stmt(scrutinee, arms, mir, None, false)
             }
             // 独立语句块（`then` 展开出的 `{ let t = ...; ... }`、分区循环体等）。
             Stmt::Block(block) => {
@@ -7457,31 +7459,99 @@ impl Generator {
         Ok(format!("({{ {} }})", parts.join("\n")))
     }
 
-    /// 分支体：块或单个值（值形态在语句位被丢弃）。
-    fn emit_match_body(&mut self, body: &crate::ir::MatchBody, mir: &Mir) -> Result<(), String> {
+    /// 分支体：块或单个值。
+    ///
+    /// `value_position` 是**这个 switch 是不是值位置**——由调用方显式判定后传下来，
+    /// 不从 `current_return.is_some()` 反推。「在不在函数体内」与「是不是值位置」
+    /// 是两件事：前者对所有语句都成立，后者只对「块的值就是分支值」的那一处成立。
+    ///
+    /// 判据错成后者时，`switch` 写在语句位置（后面还有代码）会把分支值当成返回值
+    /// 提前 `return`：程序能编过、不报错，后面的语句全成死代码（2026-12-03 实测，
+    /// 解释器 `after` / `99`、C 与 LLVM 都只给 `0`）。
+    fn emit_match_body(
+        &mut self,
+        body: &crate::ir::MatchBody,
+        mir: &Mir,
+        ret: Option<&Ty>,
+        value_position: bool,
+    ) -> Result<(), String> {
         match body {
             // 块形态的分支体外面多包一层 `{ }`——旧路径把 Block 当语句整体发射，
             // 与 if / while 的循环体同一口径。
             crate::ir::MatchBody::Block(block) => {
                 self.line("{");
                 self.indent += 1;
-                let result = self.emit_block(block, mir);
+                let result = match (value_position, ret) {
+                    // 值位置：块尾就是分支值（`0 => { print("a")\n 10 }`）。
+                    // 以前一律走 `emit_block`，那一层从不发 return，块尾值被
+                    // `(void)(…);` 丢掉——C 侧于是把这一支印成 0。
+                    (true, Some(ret)) => {
+                        self.emit_body_with_returns(block, mir, ret, false, true)
+                    }
+                    _ => self.emit_block(block, mir),
+                };
                 self.indent -= 1;
                 self.line("}");
                 result
             }
             crate::ir::MatchBody::Value(value) => {
                 let code = self.emit_value(value)?;
-                // 函数体内、且当前有返回类型时，分支值就是返回值（旧路径同形）。
-                if let Some(ty) = &self.current_return {
-                    let _ = ty;
+                if value_position {
                     self.line(format!("return {code};"));
                 } else {
+                    // 语句位置：求值后丢弃。副作用照常发生，值不进返回值。
                     self.line(format!("{code};"));
                 }
                 Ok(())
             }
         }
+    }
+
+    /// `switch` 语句的公共发射体（语句位置与值位置共用一份形状）。
+    ///
+    /// `value_position` 只影响**分支体**怎么发（见 `emit_match_body`），
+    /// 被测值的落位、模式判定、载荷绑定两边完全相同。
+    fn emit_switch_stmt(
+        &mut self,
+        scrutinee: &Value,
+        arms: &[crate::ir::MatchArm],
+        mir: &Mir,
+        ret: Option<&Ty>,
+        value_position: bool,
+    ) -> Result<(), String> {
+        let subject = self.emit_value(scrutinee)?;
+        // 被匹配值先落到一个临时量（多个分支要复用它）。
+        let binder = self.fresh_temp();
+        let subject_type = self.value_ctype(scrutinee)?;
+        // 模式比较看**值语义**（`var c = false` 之后 `c = 5` 就是整数），
+        // 而槽的声明类型只决定变量声明——两者分开取。
+        let scalar_subject = self.scalar_subject_of(scrutinee);
+        // `Result<记录, JsonError>` 的载荷在 `.obj` 里，不在 `.value` / `.error` 里。
+        let record_ok = self.match_record_ok(scrutinee);
+        // 声明处的 `Result<Duration, …>` 要用来细化 `Ok` 载荷的类型名
+        // （见 `duration_ok_payload`）：取不到就是 `None`，走原有兜底。
+        let ok_ty = self.scrutinee_ok_ty(scrutinee);
+        self.line(format!("{subject_type} {binder} = {subject};"));
+        for (index, arm) in arms.iter().enumerate() {
+            let cond = self.match_condition(&binder, &subject_type, scalar_subject, &arm.pattern)?;
+            if index == 0 {
+                self.line(format!("if ({cond}) {{"));
+            } else {
+                self.line(format!("}} else if ({cond}) {{"));
+            }
+            self.indent += 1;
+            if let Some(line) = self
+                .bind_payload(&binder, &subject_type, &arm.pattern, record_ok.as_deref(), ok_ty.as_ref())?
+            {
+                self.line(line);
+            }
+            self.emit_match_body(&arm.body, mir, ret, value_position)?;
+            self.indent -= 1;
+        }
+        if !arms.is_empty() {
+            self.line("}");
+        }
+        Ok(())
     }
 
     /// 取 Map 的 V（C 表示），拿不到就报出「需要哪个方法」的错误。

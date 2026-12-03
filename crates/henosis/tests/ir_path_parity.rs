@@ -99,6 +99,11 @@ const COVERED: &[&str] = &[
     // union 变体编号（true → 0、false → 1），而布尔的表示是 0 / 1 ——
     // `let b = true` 的 switch 因此静默走了 `false` 分支（解释器说 yes）。
     "47-switch-patterns.henosis",
+    // 语句位置的 switch / if 后还有代码：两个后端以前都把分支体发成 return，
+    // 后面的语句全成死代码，而 C 侧对**块形态**的分支尾又反向丢掉值（印 0）。
+    // 这条是「只在特定形态下才错」的那一类：runnable 里原有的语句 switch
+    // 恰好都在函数体最后一条，两种发法结果相同，所以一直没暴露。
+    "64-switch-statement-position.henosis",
 ];
 
 fn runnable(name: &str) -> Option<String> {

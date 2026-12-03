@@ -181,6 +181,15 @@ const COVERED: &[&str] = &[
     // 「先绑定能跑、内联不能跑」两种怪相其实是同一次漏登记的两张脸。
     // 这条同时钉住四种落位形态，并守 LLVM 侧继续一致（它一直是通的）。
     "63-json-print-forms.henosis",
+    // 语句位置的 switch / if 不把分支体发成 return。
+    //
+    // C 与 LLVM 各有一份「块尾表达式是不是返回值」的判据，方向相反、都是错的：
+    // C 的 emit_block 没有 last_is_value（从不返回，函数尾块形态的值被丢掉），
+    // LLVM 的有（总是返回，中段 switch / if 的分支体把函数提前返回）。
+    // 一直没被发现，是因为 examples/runnable 里语句位置的 switch 恰好都写在
+    // 函数体最后一条 —— 那种情况下两种发法结果相同。这条专门钉住
+    // 「语句 switch / if 之后还有代码」，同时守住函数尾值位置那一侧不退步。
+    "64-switch-statement-position.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。
