@@ -2542,6 +2542,98 @@ fn assert_three_way_stderr(name: &str, src: &str, expected: &str) {
     );
 }
 
+/// `Result` 的**最后三种聚合**：`hi_slist_result` / `hi_dt_result` / `hi_regex_result`。
+///
+/// 三种缺陷各有各的根因，一起钉在这里：
+///
+/// 1. `print(DateTime.parse(…))` 内联打印：C 的**内建返回分支**压根没登记
+///    `hi_dt_result`，落到 `_ => "hi_print_int"`，产物是
+///    `hi_print_int(hi_time_parse(…))`，clang 报「passing 'hi_dt_result' to
+///    parameter of incompatible type 'hi_int'」。先绑定再打印是通的（走读槽分支）
+///    ——同一件事两处实现、漏一处。
+/// 2. `Err("boom")` 的复合字面量：原来发 `{ 1, 0, "boom" }`，第 2 格给**标量 0**
+///    去初始化 `hi_slist`（结构体）字段，字段整体错位，clang 报的却是第 3 格
+///    `const char **` vs `char[5]` —— 离根因两跳。改 C99 指定初始化器。
+/// 3. `print(f())`（f 返回 `Result<List<Text>, Text>`）：用户函数分支漏了
+///    `hi_slist_result`，报「还不能直接打印 f 的返回值」而绑定形态正常。
+///
+/// **`Regex` 不在这条判据里**：解释器印 `Ok(<regex #N>)`，N 是分配序号，
+/// 同一份源码跑两次就变——那是不可能三路逐字节一致的**基准**。
+/// 所以只要求它「不 clang 崩」，见 `regex_compile_inline_print_is_rejected_readably`。
+const RESULT_AGGREGATE_TAIL: &str = r#"fn ok_list() -> Result<List<Text>, Text> {
+    Ok(["a", "b"])
+}
+
+print(ok_list())
+print(DateTime.parse("2026-11-23T01:30:05Z"))
+"#;
+
+/// `Err("boom")` 走**绑定**形态：这条以前是 clang 崩溃（复合字面量错位）。
+const RESULT_AGGREGATE_TAIL_ERR_BOUND: &str = r#"fn err_list() -> Result<List<Text>, Text> {
+    Err("boom")
+}
+
+let v = err_list()
+print(v)
+"#;
+
+#[test]
+fn result_aggregate_tail_runs_three_way() {
+    let expected = henosis::eval::run(RESULT_AGGREGATE_TAIL).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "Ok([a, b])\nOk(DateTime { unixMillis: 1795397405000, offsetMinutes: 0 })\n",
+        "Result 尾部聚合的语义基准变了：{expected:?}"
+    );
+    run_three_way("result-aggregate-tail", RESULT_AGGREGATE_TAIL);
+
+    let expected =
+        henosis::eval::run(RESULT_AGGREGATE_TAIL_ERR_BOUND).expect("解释器执行失败");
+    assert_eq!(expected, "Err(boom)\n", "绑定形态的 Err 语义基准变了");
+    run_three_way("result-aggregate-tail-err-bound", RESULT_AGGREGATE_TAIL_ERR_BOUND);
+}
+
+/// `print(Regex.compile(…))` 必须**明确报错**，不能 clang 崩。
+///
+/// 这条钉的不是「能打印」，而是「漏登记的聚合不落到 `hi_print_int`」：
+/// 内置返回分支原来的兜底是 `_ => "hi_print_int"`，于是产物是
+/// `hi_print_int(hi_regex_compile_text(…))`，clang 报
+/// 「passing 'hi_regex_result' to parameter of incompatible type 'hi_int'」。
+///
+/// **不要求三路一致**：解释器印 `Ok(<regex #N>)`，N 是分配序号，
+/// 同一份源码跑两次就变——那是不可复现的基准，不是实现差异。
+#[test]
+fn regex_compile_inline_print_is_rejected_readably() {
+    if !have_compiler() {
+        eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
+        return;
+    }
+    let out_dir = common::ScratchDir::new("native-parity");
+    let src_path = out_dir.join("regex-inline-print.henosis");
+    fs::write(&src_path, "print(Regex.compile(\"a+\"))\n").unwrap();
+
+    let c_build = Command::new(env!("CARGO_BIN_EXE_henosis"))
+        .arg("build")
+        .arg(&src_path)
+        .arg(format!("--out={}", out_dir.join("regex-inline-print.exe").display()))
+        .output()
+        .unwrap();
+    assert!(
+        !c_build.status.success(),
+        "C 侧必须明确拒绝打印结果聚合，而不是产出 clang 编不过的 C"
+    );
+    let message = String::from_utf8_lossy(&c_build.stderr);
+    assert!(
+        message.contains("hi_regex_result"),
+        "报错要点名是哪种聚合，实际：{message}"
+    );
+    // 关键：**不是 clang 的 ABI 报错**（那说明又落进 hi_print_int 了）。
+    assert!(
+        !message.contains("incompatible type" ) && !message.contains("incompatible pointer"),
+        "报错来自 clang 而不是生成期——兜底分支又退回了 hi_print_int：{message}"
+    );
+}
+
 #[test]
 fn list_segments_overflow_is_a_runtime_error_with_line() {
     assert_three_way_stderr(
