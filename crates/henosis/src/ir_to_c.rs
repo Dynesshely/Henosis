@@ -9322,6 +9322,18 @@ impl Generator {
     ///
     /// 不认识的类型**报错**，不退回按整数拼：后者会把列表 / 记录按指针低位印出来。
     fn fmt_append_code(slot: &str, code: &str, ty: &str) -> Result<String, String> {
+        // Json 句柄：走运行时的 `hi_json_display_text`——它内部就是
+        // `hi_json_to_text(value, display=1)` → `rt_json_display`，
+        // 与 `print(Json 值)` / `hi_print_json_value` 是**同一份显示规则**
+        // （字符串不加引号、对象写 `{k: v}`、空指针印 `null`），
+        // 生成器里不另写一套序列化。
+        //
+        // 拼接缓冲是固定容量池（`hi_fmt_append` 做 snprintf 拷贝），
+        // 所以这里直接吃 `const char *` 即可；返回文本按调用分配，
+        // 生命周期与解释器「按调用分配」同策略（见 cbackend_native.c 的说明）。
+        if is_json_ctype(ty) {
+            return Ok(format!("hi_fmt_str({slot}, hi_json_display_text({code}));"));
+        }
         let append = match ty {
             "const char*" => "hi_fmt_str",
             "hi_float" => "hi_fmt_float",
@@ -9540,6 +9552,8 @@ impl Generator {
                             Some("int") => "hi_print_bool",
                             // `hi_json_error` 是不可直接打印的聚合：取 message 字段。
                             Some("hi_json_error") => "hi_print_str",
+                            // Json 句柄：与 `print(j)` 同一个入口，空指针印 null。
+                            Some(ty) if is_json_ctype(ty) => "hi_print_json_value",
                             other => {
                                 return Err(format!(
                                     "插值里无法判断值的类型（槽类型 {other:?}）"
@@ -9554,6 +9568,13 @@ impl Generator {
                         // 而它是 JsonError 唯一合理的输出方式。
                         other => {
                             let ty = self.value_print_ctype(other)?;
+                            // Json 句柄（`Json.of(..)` / `Json.parse(..)` / `j.at(..)`
+                            // 等表达式）：与 `print(Json 值)` 同一个入口，
+                            // 不走下面按标量猜的 `_ => hi_print_int`（那会把指针低位印出来）。
+                            if is_json_ctype(&ty) {
+                                statements.push(format!("hi_print_json_value({code});"));
+                                continue;
+                            }
                             if ty == "hi_opt_int" {
                                 // 缺失印 `null`（JsonError.position 的语义）。
                                 statements.push(format!("hi_print_opt_int({code});"));

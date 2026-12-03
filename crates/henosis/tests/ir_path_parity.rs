@@ -783,6 +783,59 @@ fn text_concat_is_generated_as_format_pool_concat() {
     );
 }
 
+/// `Json` 值进字符串插值：C 侧必须与解释器逐字节一致。
+///
+/// 运行时入口 `hi_json_display_text` 一直存在（`cbackend_native.c`），但没有
+/// 生成器调用方；插值分派的两张类型表（值位置 `fmt_append_code`、print 位置
+/// 的槽表与表达式表）都没有 Json 这一格，于是报「插值里无法判断值的类型」。
+#[test]
+fn json_interpolation_matches_the_interpreter() {
+    if !have_compiler() {
+        eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
+        return;
+    }
+    let src = r#"record R {
+    a: Integer
+}
+
+let j = Json.of(42)
+let t = Json.of("x")
+let n = Json.of(null)
+let r = Json.of(R(a: 1))
+
+print("j={j} t={t} n={n}")
+let s = "s={j}"
+print(s)
+print("r={r}")
+print(j)
+"#;
+    let expected = assert_matches_the_interpreter("json-interpolation", "json-interp", src);
+    assert_eq!(
+        expected,
+        "j=42 t=x n=null\ns=42\nr={a: 1}\n42\n",
+        "Json 插值的解释器基准变了"
+    );
+}
+
+/// 插值里的 Json 段**不能**退化成 `hi_print_int`（那会把指针低位印成数字）。
+///
+/// 这是本改动最容易变成「静默错值」的一格：print 位置的表达式表以
+/// `_ => hi_print_int` 兜底，漏登记不会报错，只会印错。
+#[test]
+fn json_interpolation_does_not_fall_back_to_the_int_printer() {
+    let src = "let j = Json.of(42)\nprint(\"v={j}\")\n";
+    let mir = henosis::lower::lower_source(src).expect("下降应当成功");
+    let generated = henosis::ir_to_c::compile(&mir).expect("Json 插值必须能在 C 路径上生成");
+    assert!(
+        generated.contains("hi_print_json_value"),
+        "插值里的 Json 段应当走 hi_print_json_value，实际产物：\n{generated}"
+    );
+    assert!(
+        !generated.contains("hi_print_int(({ hi_json"),
+        "Json 段退化成了 hi_print_int（指针低位会印成数字）：\n{generated}"
+    );
+}
+
 /// 直接打印拼接结果：`print(a + b)` 必须选 `hi_print_str`。
 ///
 /// 打印分派曾经只在「是否浮点」之间二选一，于是文本拼接的结果落到
