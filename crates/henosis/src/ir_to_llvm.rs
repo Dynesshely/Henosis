@@ -4129,6 +4129,57 @@ impl<'a> Generator<'a> {
         }
         let (left_code, left_ty) = self.emit_value(left)?;
         let (right_code, right_ty) = self.emit_value(right)?;
+        // `Json == Json` / `Json != Json` 是**深比较**：语言层的相等就是 JSON 树相等
+        // （解释器比 `Value::Json(Rc<Json>)` 的 `PartialEq`，`Rc` 比被指向的值）。
+        // 以前这里一路落到 `emit_binary_codes` 的整数分支，`promote` 报
+        // 「不支持的类型转换：%hi_json* -> i64」——Json 的 `==` 在 LLVM 侧整个编不过。
+        //
+        // 运行时 `hi_json_equal_value` → `rt_json_equal` → `json::equal`，与
+        // `Json.equal` 及 C 侧同一条分支是**同一份**深比较，三条路不可能分叉。
+        //
+        // 空指针：`Json?` 缺席在 LLVM 侧也是空指针。两侧都空 = 解释器的
+        // `Value::Null == Value::Null`（true）；一侧空 = `Value::Null` 对
+        // `Value::Json`（false）。`rt_json_equal` 对空指针一律返回 0，所以
+        // 「两侧都缺席」必须先用**指针同一性**短路，否则会错成 false。
+        if matches!(op, crate::ir::BinOp::Eq | crate::ir::BinOp::Ne)
+            && left_ty == "%hi_json*"
+            && right_ty == "%hi_json*"
+        {
+            self.declare("declare i32 @hi_json_equal_value(%hi_json*, %hi_json*)");
+            let deep = self.temp();
+            self.line(format!(
+                "{deep} = call i32 @hi_json_equal_value(%hi_json* {left_code}, %hi_json* {right_code})"
+            ));
+            let same = self.temp();
+            self.line(format!("{same} = icmp eq %hi_json* {left_code}, {right_code}"));
+            let left_null = self.temp();
+            self.line(format!("{left_null} = icmp eq %hi_json* {left_code}, null"));
+            let right_null = self.temp();
+            self.line(format!("{right_null} = icmp eq %hi_json* {right_code}, null"));
+            let any_null = self.temp();
+            self.line(format!("{any_null} = or i1 {left_null}, {right_null}"));
+            // 先判「任一侧缺席 → 0」，再让「两侧同一个指针（含两侧都缺席）→ 1」覆盖它。
+            let empty = self.temp();
+            self.line(format!("{empty} = select i1 {any_null}, i32 0, i32 {deep}"));
+            let equal = self.temp();
+            self.line(format!("{equal} = select i1 {same}, i32 1, i32 {empty}"));
+            // `equal` 已经是「1 = 完全相等 / 0 = 不相等」的 i32 布尔，这里只做
+            // i32 → i1 的归一化：`==` 取 `ne 0`、`!=` 取 `eq 0`。
+            //
+            // **谓词方向容易写反**：这一步是「把结果转成 i1」，不是「再判一次相等」。
+            // 写成 `eq` 会让整个 `Json ==` 的输出逐位取反（实测 2026-12-04：
+            // 期望 true/false/true… 实测 false/true/false…，六条全反）。
+            let predicate = if matches!(op, crate::ir::BinOp::Eq) {
+                "ne"
+            } else {
+                "eq"
+            };
+            let flag = self.temp();
+            self.line(format!("{flag} = icmp {predicate} i32 {equal}, 0"));
+            let out = self.temp();
+            self.line(format!("{out} = zext i1 {flag} to i32"));
+            return Ok((out, "i32".to_string()));
+        }
         // 值槽（hi_vlist 的 sum / product，%hi_val）参与 `==` / `!=`：
         // 语言层的相等是「同变体 + 同值」，按值槽比较（与 C 侧 hi_val_slot_equal
         // 同一份判据），不能 promot 成标量再比——那会把 Int 3 与 Float 3.0 判等。
