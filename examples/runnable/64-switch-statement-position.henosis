@@ -1,0 +1,102 @@
+// intent: 语句位置的 switch / if 不把分支体发成 return（静默错值）
+// shows: 语句位置 switch（值形态 / 块形态）/ if 中段，与函数尾值位置四种形态
+//
+// 背景（2026-12-03）：C 与 LLVM 各有一份「块尾表达式是不是返回值」的判据，
+// 方向相反，而且都是错的：
+//
+//   C    emit_block 没有 last_is_value 规则 —— 从不返回：
+//        函数尾的块形态分支 `0 => { 10 }` 值被 (void)(…) 丢掉，印 0；
+//   LLVM emit_block 有 last_is_value      —— 总是返回：
+//        语句位置的 switch / if 分支体发成 ret，后面的代码全成死代码。
+//
+// 判据是「在不在函数体内」而不是「这个分支是不是值位置」，于是两边都错。
+//
+// 一直没被发现，是因为 examples/runnable 里语句位置的 switch 恰好都写在
+// 函数体最后一条 —— 那种情况下两种发法结果相同。本用例专门钉住
+// **「语句 switch / if 之后还有代码」** 这个形态。
+//
+// ① 原缺陷：语句位置 switch 之后还有 print 与尾值
+fn after_switch() -> Integer {
+    switch Integer.parse("1") {
+        Ok(v) => 0
+        Err(e) => 0
+    }
+    print("after")
+    99
+}
+print(after_switch())
+
+// ② 块形态的分支尾 + 后面还有代码（C 侧曾把块尾值丢掉）
+fn after_block_switch() -> Integer {
+    switch 1 {
+        1 => {
+            print("one")
+            10
+        }
+        _ => {
+            print("other")
+            20
+        }
+    }
+    print("done")
+    42
+}
+print(after_block_switch())
+
+// ③ if 中段：分支体是副作用语句（C 侧曾生成 'returning void' 编译失败）
+fn after_if() -> Integer {
+    if 1 < 2 {
+        print("then")
+    } else {
+        print("else")
+    }
+    print("after-if")
+    7
+}
+print(after_if())
+
+// ④ 函数尾的值位置：不能被修坏（四种形态里最容易退步的一侧）
+fn tail_value(n: Integer) -> Text {
+    switch n {
+        0 => "zero"
+        _ => "other"
+    }
+}
+print(tail_value(0))
+print(tail_value(5))
+
+// ⑤ 函数尾的块形态值位置（C 侧曾印 0）
+fn tail_block(n: Integer) -> Integer {
+    switch n {
+        0 => {
+            100
+        }
+        _ => {
+            200
+        }
+    }
+}
+print(tail_block(0))
+print(tail_block(5))
+
+// ⑥ 函数尾的 if 值位置
+fn tail_if(c: Boolean) -> Integer {
+    if c {
+        1
+    } else {
+        2
+    }
+}
+print(tail_if(true))
+print(tail_if(false))
+
+// ⑦ 值位置 switch 作为 let 初值（这条一直是通的，防回归）
+fn pick(n: Integer) -> Text {
+    let label = switch n {
+        0 => "zero"
+        _ => "other"
+    }
+    label
+}
+print(pick(0))
+print(pick(3))

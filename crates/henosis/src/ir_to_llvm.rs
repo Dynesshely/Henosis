@@ -568,7 +568,9 @@ impl<'a> Generator<'a> {
         self.declare("declare void @hi_init()");
         self.line("call void @hi_init()".to_string());
         if let Some(body) = entry_body {
-            self.emit_block(body, true)?;
+            // 入口体：`main() -> Integer` 时块尾是退出码（值位置），
+            // `$script` 时 `current_return` 为 `None`，值位置不产生 `ret`。
+            self.emit_block(body, true, true)?;
         }
         self.body.push("  ret i32 0".to_string());
         // 函数体在 `body` 里，收尾时插到 `entry:` 之后（入口块的 `alloca` 排在最前）。
@@ -1539,7 +1541,7 @@ impl<'a> Generator<'a> {
         // （同一个 `plan.self_ty` / 同一个隐藏 alloca），所以 `super.m()` 把
         // self 当第一个实参传出去时类型必然与目标方法的形参一致。
         self.current_self_llvm = Some((plan.self_ty.clone(), self_slot.clone()));
-        self.emit_block(&plan.body, true)?;
+        self.emit_block(&plan.body, true, true)?;
         self.current_self_llvm = None;
         if plan.body.tail.is_none() {
             let zero = self.zero_of(&returns);
@@ -1598,7 +1600,7 @@ impl<'a> Generator<'a> {
             self.note_rlist_element_of_ty(*slot, ty);
             self.declared.insert(slot.0);
         }
-        self.emit_block(&function.body, true)?;
+        self.emit_block(&function.body, true, true)?;
         // 兜底返回：函数体没有明确 return 时补一个零值（与 C 后端同一判据）。
         if function.body.tail.is_none() {
             let zero = self.zero_of(&returns);
@@ -1810,7 +1812,7 @@ impl<'a> Generator<'a> {
             self.slot_llvm_types.insert(slot.0, llvm_ty);
             self.declared.insert(slot.0);
         }
-        self.emit_block(&closure.body, true)?;
+        self.emit_block(&closure.body, true, true)?;
         if closure.body.tail.is_none() {
             let zero = self.zero_of(&returns);
             if returns == "void" {
@@ -2195,7 +2197,12 @@ impl<'a> Generator<'a> {
     /// }
     /// ```
     /// 分支块尾是值 `1`/`2`，在 void 函数里被当成「值返回点」落成 `ret void`。
-    fn emit_block(&mut self, block: &Block, terminate_void: bool) -> Result<(), String> {
+    fn emit_block(
+        &mut self,
+        block: &Block,
+        terminate_void: bool,
+        is_value: bool,
+    ) -> Result<(), String> {
         // 块尾表达式是**块的值**。在函数体里它要落成 `return`，在 if 分支里同样
         // （`fn f() { if c { a } else { b } }` 的两支各自返回）。
         //
@@ -2206,10 +2213,23 @@ impl<'a> Generator<'a> {
         // `void` 函数里块尾表达式**不是返回值**（`fn greet() -> None { print("hi") }`）。
         // 不加这一条会走 `promote(i32 -> void)` 并报「不支持的类型转换」——
     // 与 `ir_to_c` 那边是同一处判据，两边必须一起对。
-        let returns_value = self
-            .current_return
-            .as_deref()
-            .is_some_and(|target| target != "void");
+        // `is_value` 是「这个块的值是不是使用方的值」——函数体 / 闭包体 / 方法体为真，
+        // `if` 与 `switch` 的分支**沿用调用方的位置**。
+        //
+        // 这条判据以前只问「在不在值返回函数里」，于是两个方向都错：
+        //
+        // - 语句位置的 switch 分支 `Ok(v) => { print("x") }` 被当成返回值，
+        //   发 `ret`，块尾之后的语句全成死代码（解释器 `after` / `99`，
+        //   LLVM 只给 `0`）；
+        // - 函数体尾的块形态分支 `0 => { 10 }` 里的 10 被丢掉（LLVM 给 0）。
+        //
+        // 与 `ir_to_c::emit_body_with_returns` 的 `is_value` 是**同一条判据**，
+        // 两边必须一起对。
+        let returns_value = is_value
+            && self
+                .current_return
+                .as_deref()
+                .is_some_and(|target| target != "void");
         let last_is_value = returns_value
             && matches!(block.stmts.last(), Some(Stmt::Expr(_)))
             && block.tail.is_none();
@@ -2231,7 +2251,8 @@ impl<'a> Generator<'a> {
                     continue;
                 }
             }
-            self.emit_stmt(statement)?;
+            // 位置**只沿末条语句往下传**：中间的 if / switch 后面还有语句。
+            self.emit_stmt(statement, is_value && is_last)?;
         }
         if let Some(tail) = &block.tail {
             // 块尾值同样要在**求值前**拿到目标类型（`emit_value_into`）：
@@ -2278,7 +2299,9 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
-    fn emit_stmt(&mut self, statement: &Stmt) -> Result<(), String> {
+    /// `is_value`：这条语句是不是**所在块的值**（块末条）。它只对 `if` / `switch`
+    /// 有意义——只有那一层才需要知道「分支体的值要不要变成返回值」。
+    fn emit_stmt(&mut self, statement: &Stmt, is_value: bool) -> Result<(), String> {
         match statement {
             // 语句位置的表达式：求值并丢弃结果。
             Stmt::Expr(value) => {
@@ -2338,11 +2361,12 @@ impl<'a> Generator<'a> {
                     }
                 }
                 self.line(format!("{then_label}:"));
-                self.emit_block(then_block, false)?;
+                // 分支**沿用调用方的位置**：它自己不产生新的值位置。
+                self.emit_block(then_block, false, is_value)?;
                 self.line(format!("br label %{end_label}"));
                 if let Some(else_block) = else_block {
                     self.line(format!("{else_label}:"));
-                    self.emit_block(else_block, false)?;
+                    self.emit_block(else_block, false, is_value)?;
                     self.line(format!("br label %{end_label}"));
                 }
                 self.line(format!("{end_label}:"));
@@ -2494,7 +2518,7 @@ impl<'a> Generator<'a> {
                     Some(end_label.clone()),
                     Some(condition_label.clone()),
                 ));
-                self.emit_block(body, false)?;
+                self.emit_block(body, false, false)?;
                 self.loops.pop();
                 self.line(format!("br label %{condition_label}"));
                 self.line(format!("{end_label}:"));
@@ -2575,7 +2599,7 @@ impl<'a> Generator<'a> {
             } => self.emit_partition(part_slot, item_slot, iterable, parts, body, origin),
             Stmt::Switch {
                 scrutinee, arms, ..
-            } => self.emit_switch(scrutinee, arms),
+            } => self.emit_switch(scrutinee, arms, is_value),
             // `break` / `continue`：跳转到**最近一层**循环的目标（栈顶）。
             //
             // 这两个以前在 MIR 里根本不存在（`lower` 把关键字降成了空语句），
@@ -2658,7 +2682,7 @@ impl<'a> Generator<'a> {
             // `emit_body_with_returns`；块尾表达式在这里同样求值后丢弃。
             Stmt::Block(block) => {
                 for statement in &block.stmts {
-                    self.emit_stmt(statement)?;
+                    self.emit_stmt(statement, false)?;
                 }
                 if let Some(tail) = &block.tail {
                     self.emit_value(tail)?;
@@ -3212,7 +3236,7 @@ impl<'a> Generator<'a> {
         // `continue` 跳到**步进**那一行（不是条件）：跳过步进就是死循环。
         self.loops
             .push((Some(end_label.clone()), Some(step_label.clone())));
-        self.emit_block(body, false)?;
+        self.emit_block(body, false, false)?;
         self.loops.pop();
         // **必须发一句 fallthrough 的 `br`**：LLVM 的文本 IR 里，基本块必须以终结
         // 指令收尾才能开始下一个标签（否则 clang 报 `expected instruction opcode`）。
@@ -3343,7 +3367,7 @@ impl<'a> Generator<'a> {
         ));
         self.loops
             .push((Some(end_label.clone()), Some(step_label.clone())));
-        self.emit_block(body, false)?;
+        self.emit_block(body, false, false)?;
         self.loops.pop();
         self.line(format!("br label %{step_label}"));
         self.line(format!("{step_label}:"));
@@ -3436,7 +3460,7 @@ impl<'a> Generator<'a> {
         ));
         self.loops
             .push((Some(end_label.clone()), Some(step_label.clone())));
-        self.emit_block(body, false)?;
+        self.emit_block(body, false, false)?;
         self.loops.pop();
         self.line(format!("br label %{step_label}"));
         self.line(format!("{step_label}:"));
@@ -3541,7 +3565,7 @@ impl<'a> Generator<'a> {
         self.line(format!("store %hi_ilist {block}, %hi_ilist* {block_slot}"));
         self.loops
             .push((Some(end_label.clone()), Some(step_label.clone())));
-        self.emit_block(body, false)?;
+        self.emit_block(body, false, false)?;
         self.loops.pop();
         self.line(format!("br label %{step_label}"));
         self.line(format!("{step_label}:"));
@@ -3759,7 +3783,7 @@ impl<'a> Generator<'a> {
         // 接着跑下一段」那种静默错值。continue 合法，目标是元素步进那一支。
         self.loops
             .push((None, Some(elems_next.clone())));
-        self.emit_block(body, false)?;
+        self.emit_block(body, false, false)?;
         self.loops.pop();
         self.line(format!("br label %{elems_next}"));
 
@@ -3888,7 +3912,7 @@ impl<'a> Generator<'a> {
             // prelude 里就是普通语句（声明 / 赋值 / 表达式），所以直接复用 emit_stmt。
             Value::Sequence { prelude, value, .. } => {
                 for statement in prelude {
-                    self.emit_stmt(statement)?;
+                    self.emit_stmt(statement, false)?;
                 }
                 self.emit_value(value)
             }
@@ -4042,7 +4066,7 @@ impl<'a> Generator<'a> {
         // 把「前导有副作用 + 尾值另有表达式」的块算错（`comptime { runs = runs + 1;
         // runs * 40 + 2 }` 会算成 1，2026-11-28 实测）。删掉，与 C 后端同一口径。
         for statement in prelude {
-            self.emit_stmt(statement)?;
+            self.emit_stmt(statement, false)?;
         }
         let (code, ty) = self.emit_value(value)?;
         self.line(format!("store {ty} {code}, {ty}* {slot}"));
@@ -9222,7 +9246,7 @@ impl<'a> Generator<'a> {
                 crate::ir::MatchBody::Value(value) => Some(value),
                 crate::ir::MatchBody::Block(block) => {
                     for statement in &block.stmts {
-                        self.emit_stmt(statement)?;
+                        self.emit_stmt(statement, false)?;
                     }
                     block.tail.as_ref()
                 }
@@ -9281,6 +9305,7 @@ impl<'a> Generator<'a> {
         &mut self,
         scrutinee: &Value,
         arms: &[crate::ir::MatchArm],
+        value_position: bool,
     ) -> Result<(), String> {
         let (code, ty) = self.emit_value(scrutinee)?;
         // 结果聚合：判的是 is_err 字段，不是标量相等。它的「匹配值」根本不是
@@ -9293,18 +9318,25 @@ impl<'a> Generator<'a> {
             let record_ok = self.scrutinee_record_ok(scrutinee);
             // 「Ok 载荷是 Duration」同样只认被匹配值直接来自一个槽的形态。
             let duration_ok = self.duration_result_subject(scrutinee);
-            return self.emit_result_switch(&ty, code, arms, record_ok.as_deref(), duration_ok);
+            return self.emit_result_switch(
+                &ty,
+                code,
+                arms,
+                record_ok.as_deref(),
+                duration_ok,
+                value_position,
+            );
         }
         // 文本被匹配值（`.get` 这类 DotName 常量模式）：比**内容**，不比指针。
         // 运行期拼出来的字符串（`parts.join("")`）与字面量地址不同，`icmp eq i8*`
         // 会静默失配——与 `ir_to_c::match_condition` 的 strcmp 判据同一条。
         if ty == "i8*" {
-            return self.emit_text_switch(code, arms);
+            return self.emit_text_switch(code, arms, value_position);
         }
         // Json 无类型树：按运行时种类编号分派（与值位置 switch 共用 emit_switch_test
         // 的 Json 分支），载荷按种类绑定（bind_json_payload）。
         if ty == "%hi_json*" {
-            return self.emit_json_switch(code, arms);
+            return self.emit_json_switch(code, arms, value_position);
         }
         // 标量比较：整数族统一提升到 i64（Boolean 的 i32 在这里没有意义），
         // 浮点保持 double（`fcmp` 不能拿整数比）。
@@ -9352,33 +9384,46 @@ impl<'a> Generator<'a> {
                 &next,
             )?;
             self.line(format!("{arm_label}:"));
-            self.emit_switch_arm(arm, &end)?;
+            self.emit_switch_arm(arm, &end, value_position)?;
         }
         self.line(format!("{end}:"));
         Ok(())
     }
 
-    /// `switch` 一个分支的体：语句块直接发，值体按当前函数的返回类型 `ret`。
+    /// `switch` 一个分支的体：语句块直接发，值体按 `value_position` 决定去向。
     ///
-    /// 抽成一处是因为标量 switch / 文本 switch / 结果聚合 switch **三种被匹配值**
+    /// 抽成一处是因为标量 switch / 文本 switch / 结果聚合 switch **四种被匹配值**
     /// 共用同一套分支体语义：分支体的发法若各写一遍，改一处就会漏两处。
+    ///
+    /// `value_position` 是**这个 switch 是不是值位置**，由调用方显式判定后传下来。
+    /// 以前判据是 `current_return.is_some()`——那是「在不在函数体内」，与「是不是
+    /// 值位置」是两件事：`switch` 写在语句位置（后面还有代码）时，分支值被发成
+    /// `ret`，后面的语句全成死代码（2026-12-03 实测：解释器 `after` / `99`，
+    /// C 与 LLVM 都只给 `0`）。
     fn emit_switch_arm(
         &mut self,
         arm: &crate::ir::MatchArm,
         end: &str,
+        value_position: bool,
     ) -> Result<(), String> {
         match &arm.body {
-            crate::ir::MatchBody::Block(block) => self.emit_block(block, false)?,
+            // 块形态：值位置时块尾就是分支值（`0 => { print("a")\n 10 }`），
+            // 语句位置时块尾求值后丢弃。以前一律 `emit_block(block, false)`，
+            // 那一层按「在函数体内」把块尾当返回值——语句位置也照发 `ret`。
+            crate::ir::MatchBody::Block(block) => self.emit_block(block, false, value_position)?,
             crate::ir::MatchBody::Value(value) => {
                 let (body_code, body_ty) = self.emit_value(value)?;
-                if let Some(target) = self.current_return.clone() {
-                    let body_code = self.promote(body_code, &body_ty, &target)?;
-                    if target == "void" {
-                        self.line("ret void".to_string());
-                    } else {
-                        self.line(format!("ret {target} {body_code}"));
+                if value_position {
+                    if let Some(target) = self.current_return.clone() {
+                        let body_code = self.promote(body_code, &body_ty, &target)?;
+                        if target == "void" {
+                            self.line("ret void".to_string());
+                        } else {
+                            self.line(format!("ret {target} {body_code}"));
+                        }
                     }
                 }
+                // 语句位置：求值后丢弃（副作用照常发生），落到下面的 `br` 汇合。
             }
         }
         // 分支体已经 `ret` 时这一行是死代码；LLVM 允许它跟在 terminator 后面
@@ -9399,6 +9444,7 @@ impl<'a> Generator<'a> {
         arms: &[crate::ir::MatchArm],
         record_ok: Option<&str>,
         duration_ok: bool,
+        value_position: bool,
     ) -> Result<(), String> {
         if arms.is_empty() {
             return Ok(());
@@ -9423,7 +9469,7 @@ impl<'a> Generator<'a> {
             // 载荷绑定：取出字段存进分支槽。槽在分支入口 `alloca`——每个分支
             // 只执行一次，不会像循环体那样让栈增长。
             self.bind_result_payload(&ty, &slot, &arm.pattern, record_ok, duration_ok)?;
-            self.emit_switch_arm(arm, &end)?;
+            self.emit_switch_arm(arm, &end, value_position)?;
         }
         self.line(format!("{end}:"));
         Ok(())
@@ -9440,6 +9486,7 @@ impl<'a> Generator<'a> {
         &mut self,
         value: String,
         arms: &[crate::ir::MatchArm],
+        value_position: bool,
     ) -> Result<(), String> {
         // 被匹配值先落槽：它在每个 test 块里都要 load 一次，SSA 临时量不支配后续块。
         let slot = self.spill("i8*", &value);
@@ -9462,7 +9509,7 @@ impl<'a> Generator<'a> {
             self.line(format!("{test}:"));
             self.emit_switch_test(&arm.pattern, "i8*", &slot, None, &arm_label, &next)?;
             self.line(format!("{arm_label}:"));
-            self.emit_switch_arm(arm, &end)?;
+            self.emit_switch_arm(arm, &end, value_position)?;
         }
         self.line(format!("{end}:"));
         Ok(())
@@ -9477,6 +9524,7 @@ impl<'a> Generator<'a> {
         &mut self,
         value: String,
         arms: &[crate::ir::MatchArm],
+        value_position: bool,
     ) -> Result<(), String> {
         let slot = self.spill("%hi_json*", &value);
         if arms.is_empty() {
@@ -9498,7 +9546,7 @@ impl<'a> Generator<'a> {
             self.emit_switch_test(&arm.pattern, "%hi_json*", &slot, None, &arm_label, &next)?;
             self.line(format!("{arm_label}:"));
             self.bind_json_payload(&slot, &arm.pattern)?;
-            self.emit_switch_arm(arm, &end)?;
+            self.emit_switch_arm(arm, &end, value_position)?;
         }
         self.line(format!("{end}:"));
         Ok(())
