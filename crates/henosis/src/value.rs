@@ -228,3 +228,27 @@ mod size_tests {
         assert_eq!(Value::Tuple(Vec::new()).to_string(), "()");
     }
 }
+
+/// `Regex` / `Iter` 的 Display **不带分配序号**。
+///
+/// 序号是运行时内部状态（`Value::Regex(usize)` 存的是 `self.regexes` 的下标），
+/// 同一份源码在不同建对象顺序下会印出 `<regex #0>` / `<regex #1>`——
+/// 那样的输出跨运行不可复现，三路逐字节一致就无从谈起。
+/// 这里按**不同序号**构造：序号若重新进 Display，两条断言会直接不等。
+#[cfg(test)]
+mod display_without_allocation_index {
+    use super::*;
+
+    #[test]
+    fn regex_display_does_not_show_the_allocation_index() {
+        assert_eq!(Value::Regex(0).to_string(), "<regex>");
+        assert_eq!(Value::Regex(1).to_string(), "<regex>");
+        assert_eq!(Value::Ok(Box::new(Value::Regex(7))).to_string(), "Ok(<regex>)");
+    }
+
+    #[test]
+    fn iter_display_does_not_show_the_allocation_index() {
+        assert_eq!(Value::Iter(0).to_string(), "<iter>");
+        assert_eq!(Value::Iter(2).to_string(), "<iter>");
+    }
+}
