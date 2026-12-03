@@ -6853,6 +6853,10 @@ impl Generator {
         use crate::ir::Pattern as P;
         match pattern {
             P::Wildcard => Ok("1".to_string()),
+            // 裸名字绑定 `x`（`x => …`）：匹配范围与 `_` **完全相同**（任何值都命中），
+            // 区别只在「把整个被匹配值绑到槽」。所以条件是恒真 `1`；绑定本身
+            // 不在这里发，由 `bind_payload` 负责（与 `Ok(v)` 的载荷绑定同一条路）。
+            P::Bind(..) => Ok("1".to_string()),
             // 结果类型不止 `hi_result` 一种：`hi_regex_result` / `hi_dt_result` /
             // `hi_str_result` / `hi_slist_result` …… 它们都有 `is_err` 字段，判据相同。
             // 硬认 `hi_result` 会让 Regex / Time / Fs 的 switch 全部报「不支持该分支模式」。
@@ -7227,6 +7231,17 @@ impl Generator {
         record_ok: Option<&str>,
         ok_ty: Option<&crate::ir::Ty>,
     ) -> Result<Option<String>, String> {
+        // 裸名字绑定 `x`（`x => …`）：与 `Ok(v)` 的载荷绑定**只差读哪里**。
+        // 载荷绑定要从结果聚合里读 `.value` / `.error` 字段；这里没有字段可读——
+        // `binder` 装的就是整个被匹配值，直接声明一个新变量接住它即可。
+        //
+        // 语义上 `x => …` 等价于 `_ => { let x = <被匹配值>; … }`，
+        // 所以条件恒真（见 `match_condition`），绑定值就是被匹配值本身。
+        if let crate::ir::Pattern::Bind(slot, name) = pattern {
+            self.names.insert(slot.0, name.clone());
+            self.slot_types.insert(slot.0, subject_type.to_string());
+            return Ok(Some(format!("{subject_type} {name} = {binder};")));
+        }
         let Some((slot, name)) = Self::payload_of(pattern) else {
             return Ok(None);
         };

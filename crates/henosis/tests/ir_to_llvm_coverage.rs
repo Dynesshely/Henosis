@@ -190,6 +190,13 @@ const COVERED: &[&str] = &[
     // 函数体最后一条 —— 那种情况下两种发法结果相同。这条专门钉住
     // 「语句 switch / if 之后还有代码」，同时守住函数尾值位置那一侧不退步。
     "64-switch-statement-position.henosis",
+    // switch 模式位置上的**裸名字绑定**（`x => …`）：语义是「匹配任何值 + 绑到 x」，
+    // 与 `_ => { let x = <被匹配值>; … }` 等价。MIR 早就下降出 Pattern::Bind，
+    // 两个后端的模式判定却各缺一条，同一行程序解释器印 got、C / LLVM 报
+    // 「尚未支持该分支模式：Bind(SymbolId(1), "x")」。这条把七种被匹配值
+    // （整数 / 文本 / 浮点 / Boolean / union / Result / Json）与值 / 语句两个位置
+    // 一起固定在覆盖清单里。
+    "65-bare-name-bind.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。

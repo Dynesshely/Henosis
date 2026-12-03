@@ -1,0 +1,66 @@
+// intent: switch 的裸名字绑定（`x => …`）在两个原生后端都报「尚未支持该分支模式」
+// shows: 整数 / 文本 / 布尔 / 浮点 / union / Result / Json 主语上的 `x => …`，
+//        值位置与语句位置，以及「绑定真被赋值」与「字面量在前、裸名字兜底」
+//
+// 背景（2026-12-03）：`x => …` 的语义是「匹配任何值 + 把被匹配值绑到 x」，
+// 等价于 `_ => { let x = <被匹配值>; … }`。MIR 早就下降出 Pattern::Bind，
+// 两个后端的模式判定却各缺一条，于是同一行程序解释器印 got、
+// C / LLVM 报「尚未支持该分支模式：Bind(SymbolId(1), "x")」。
+//
+// ① 缺陷原文：只有一个裸名字分支
+fn bare(n: Integer) -> Text {
+    switch n {
+        x => "got"
+    }
+}
+
+// ② 字面量在前、裸名字兜底：x 的匹配范围与 `_` 相同，只是多了绑定
+fn fallback(n: Integer) -> Text {
+    switch n {
+        0 => "zero"
+        x => "other"
+    }
+}
+
+// ③ 绑定真被赋值：x 不是未定义，也不是 0
+fn twice(n: Integer) -> Integer {
+    switch n {
+        x => x * 2
+    }
+}
+
+// ④ 语句位置：分支体直接用 x，switch 之后还有代码
+fn after(n: Integer) -> Integer {
+    switch n {
+        x => print(x)
+    }
+    print("after")
+    99
+}
+
+// ⑤ 文本主语：绑定的是文本本身
+fn text_stmt(s: Text) -> Text {
+    switch s {
+        v => print(v)
+    }
+    "done"
+}
+
+type Action = Attack | Defend
+
+let flag = true
+let act  = Attack
+
+print(bare(3))
+print(fallback(0))
+print(fallback(7))
+print(twice(21))
+print(after(5))
+print(text_stmt("hi"))
+print(switch 42 { x => x + 1 })
+print(switch 2.5 { n => "{n}" })
+print(switch flag { b => b })
+print(switch act { v => "union-bound" })
+print(switch 3 { x => "first" y => "second" })
+print(switch Integer.parse("12") { r => "any" })
+print(switch Json.parse("1") { j => "json-bound" })
