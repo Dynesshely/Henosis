@@ -5234,6 +5234,81 @@ fn bare_name_binding_patterns_run_three_way() {
     run_three_way("bare-name-bind", BARE_NAME_BIND_PATTERNS);
 }
 
+/// `Json == Json` / `!=` 是**深比较**，不是指针比较。
+///
+/// 解释器比的是 `Value::Json(Rc<Json>)` 的 `PartialEq`，`Rc` 比被指向的值——
+/// 所以语言层语义就是「JSON 树相等」。这条用例的来历是一次**静默错值**：
+/// C 后端把两个句柄按指针比，`Json.of(1) == Json.of(1)` 印 `false`
+/// （能编译、值错），LLVM 则直接报 `不支持的类型转换：%hi_json* -> i64`。
+///
+/// 空指针两态必须分开钉：两侧都缺席 = 相等（`Value::Null == Value::Null`），
+/// 一侧缺席 ≠ 相等。`rt_json_equal` 对空指针一律返回 0，只靠它会把
+/// 「都缺席」错成 false——所以生成侧先用指针同一性短路。
+const JSON_EQUALITY: &str = r##"record R {
+    a: Integer
+}
+
+let p = Json.parse(r#"{"a":1}"#)
+let q = Json.parse(r#"{"a":1}"#)
+switch p {
+    Ok(x) => {
+        switch q {
+            Ok(y) => {
+                print(x == y)
+                print(x != y)
+                print(Json.equal(x, y))
+            }
+            Err(e) => print("bad")
+        }
+    }
+    Err(e) => print("bad")
+}
+print(Json.of(1) == Json.of(1))
+print(Json.of(1) == Json.of(2))
+print(Json.of(1) != Json.of(2))
+print(Json.of("a") == Json.of("a"))
+print(Json.of(null) == Json.of(null))
+print(Json.of(true) == Json.of(true))
+print(Json.of(1) == 1)
+"##;
+
+#[test]
+fn json_equality_is_deep_and_runs_three_way() {
+    let expected = henosis::eval::run(JSON_EQUALITY).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "true\nfalse\ntrue\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\nfalse\n",
+        "Json 相等的解释器基准变了（它必须与 Json.equal 一致）"
+    );
+    run_three_way("json-equality", JSON_EQUALITY);
+}
+
+/// `Json?` 的两个缺席判定：都缺席 = 相等，一侧缺席 ≠ 相等。
+///
+/// 单列一条是因为它不走 `hi_json_equal_value`（两侧都可能是空指针），
+/// 而是靠生成侧的先短路：只把两侧的「真节点」交给运行时。
+#[test]
+fn nullable_json_equality_distinguishes_absence_from_a_null_node() {
+    let src = r##"let r = Json.parse(r#"{"a":1,"n":null}"#)
+switch r {
+    Ok(t) => {
+        let missing1 = t.at("/missing")
+        let missing2 = t.at("/other")
+        print(missing1 == missing2)
+        let present1 = t.at("/a")
+        let present2 = t.at("/a")
+        print(present1 == present2)
+        let node = t.at("/n")
+        print(missing1 == node)
+    }
+    Err(e) => print("bad")
+}
+"##;
+    let expected = henosis::eval::run(src).expect("解释器执行失败");
+    assert_eq!(expected, "true\ntrue\nfalse\n", "Json? 相等的解释器基准变了");
+    run_three_way("nullable-json-equality", src);
+}
+
 /// `Json` 值进字符串插值：三路一致。
 ///
 /// 两侧的**分派形状不同**，这条用例同时钉住：C 有两张表（值位置 + print 位置），
