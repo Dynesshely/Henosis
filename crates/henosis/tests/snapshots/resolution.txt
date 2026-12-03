@@ -95,6 +95,6 @@
 62-fresult-print.henosis 6 6
 63-json-print-forms.henosis 5 15
 64-switch-statement-position.henosis 16 23
-65-bare-name-bind.henosis 14 36
+65-bare-name-bind.henosis 14 35
 main.henosis 0 4
 math.henosis 4 0

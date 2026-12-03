@@ -365,6 +365,29 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
         });
     }
 
+    // 10. switch 分支的可达性：irrefutable 模式之后的分支永远走不到。
+    //
+    // 「irrefutable」的判据是 lower.rs 的 lower_pattern 三分类（见
+    // unreachable_switch_arms），不在这里另立一套：`_` 与裸名字绑定
+    // （`x => ...`）永远匹配，PascalCase 是 union 变体名、仍然可失败。
+    // 解释器与两个后端都按「首个命中」求值，所以后面的分支是确定的死代码。
+    for (start, end, message) in unreachable_switch_arms(&parsed.root) {
+        let byte = parsed.tokens.get(start).map(|t| t.start).unwrap_or(0);
+        let end_byte = if end > start {
+            parsed.tokens.get(end - 1).map(|t| t.end).unwrap_or(byte + 1)
+        } else {
+            byte + 1
+        };
+        out.push(Diagnostic {
+            line: line_of(src, byte),
+            column: column_of(src, byte),
+            length: end_byte.saturating_sub(byte).max(1),
+            severity: Severity::Warning,
+            code: "switch/unreachable-arm",
+            message,
+        });
+    }
+
     out.sort_by_key(|d| (d.line, d.column));
     out
 }
@@ -600,6 +623,96 @@ fn check_write_target(
         }
         _ => {}
     }
+}
+
+/// switch 分支的可达性：一个 **irrefutable** 模式之后的分支永远走不到。
+///
+/// 判据与 lower.rs 里 `Lowerer::lower_pattern` 的三分类**同一口径**（常量 / 变体 /
+/// 绑定），不另立一套：
+///
+/// | 模式 | `lower_pattern` 的结果 | 可失败？ |
+/// |---|---|---|
+/// | `_`（`NodeKind::Wildcard`） | `Pattern::Wildcard` | 否 |
+/// | 裸名字且首字母**不是** ASCII 大写（`x` / `_x`） | `Pattern::Bind` | 否 |
+/// | 裸名字且 PascalCase（`Attack`） | `Pattern::Variant` | 是（只命中该变体） |
+/// | `.name`（`NodeKind::DotName`） | `Pattern::Constant` | 是 |
+/// | 字面量（`2` / `"a"`） | `Pattern::Literal` | 是 |
+/// | `Ok(v)` / `Err(e)`（`NodeKind::Call`） | `Pattern::Variant` | 是 |
+///
+/// 一个分支可以写多个逗号分隔的模式（`"a", _ => ...`）：只要**任意一个**
+/// irrefutable，整个分支就不会失败。
+///
+/// 返回 `(起 token, 止 token, 消息)`：区间是该分支的**模式**，不含分支体。
+fn unreachable_switch_arms(root: &Node) -> Vec<(usize, usize, String)> {
+    /// 一个 `Pattern` 节点是 irrefutable 时返回它的原文（`_` 或绑定名）。
+    ///
+    /// `Pattern` 下的子节点就是逗号分隔的若干个模式（`parse_switch_body`）：裸名字
+    /// 在 AST 里是 `Name`，`_` 是 `Wildcard`。首字母大写的裸名字是**变体**不是
+    /// 绑定，仍然可失败——判据与 `Lowerer::looks_like_type` 相同。
+    fn irrefutable_name(pattern: &Node) -> Option<String> {
+        let mut found = None;
+        for one in &pattern.children {
+            match one.kind {
+                NodeKind::Wildcard => found = Some("_".to_string()),
+                NodeKind::Name => {
+                    let name = one.text.as_deref().unwrap_or_default();
+                    // 空文本是退化 AST（解析兜底），不判：宁可漏报也不误报。
+                    if !name.is_empty()
+                        && !name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    {
+                        found = Some(name.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    fn walk(node: &Node, out: &mut Vec<(usize, usize, String)>) {
+        // 语句位置是 `Switch`、表达式位置是 `SwitchExpr`，分支列表形状相同。
+        if matches!(node.kind, NodeKind::Switch | NodeKind::SwitchExpr) {
+            // 分支列表是最后一个 `Block` 子节点（`parse_switch_body`）；每个分支是
+            // `Binary(text="=>")`，`children[0]` 是 `Pattern`、`children[1]` 是分支体。
+            // 与 `lower_switch` / `lower_switch_expr` 读的是同一形状。
+            if let Some(arms) = node
+                .children
+                .iter()
+                .rev()
+                .find(|child| child.kind == NodeKind::Block)
+            {
+                let mut earlier: Option<String> = None;
+                for arm in &arms.children {
+                    let Some(pattern) = arm.children.first() else {
+                        continue;
+                    };
+                    if pattern.kind != NodeKind::Pattern {
+                        continue;
+                    }
+                    if let Some(name) = &earlier {
+                        out.push((
+                            pattern.start,
+                            pattern.end,
+                            format!(
+                                "该分支在 {name} 之后不可达：{name} 已经匹配所有值，它之后的分支永远走不到；删除这一分支，或把 {name} 移到最后"
+                            ),
+                        ));
+                        continue;
+                    }
+                    if let Some(name) = irrefutable_name(pattern) {
+                        earlier = Some(name);
+                    }
+                }
+            }
+        }
+        for child in &node.children {
+            walk(child, out);
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(root, &mut out);
+    out
 }
 
 pub fn to_json(diagnostics: &[Diagnostic], file: &str) -> String {
@@ -851,5 +964,63 @@ mod tests {
             let found = lint(src);
             assert!(found.is_empty(), "{src:?} 不该有诊断：{found:?}");
         }
+    }
+
+    /// switch 的可达性：irrefutable 模式（`_` / 裸名字绑定）之后的分支永远走不到。
+    ///
+    /// 判据与 lower.rs 的 `lower_pattern` 同一口径：PascalCase 裸名字是 union 变体、
+    /// 仍然可失败，不能算 irrefutable。这一条钉住「可失败 / 不可失败」的分界。
+    #[test]
+    fn switch_arms_after_irrefutable_pattern_are_unreachable() {
+        let count = |src: &str| {
+            lint(src)
+                .into_iter()
+                .filter(|d| d.code == "switch/unreachable-arm")
+                .count()
+        };
+
+        // `_` 之后还有分支：后面的分支不可达
+        assert_eq!(
+            count("fn f(n: Integer) -> Integer { switch n { _ => 1 2 => 2 } }
+"),
+            1
+        );
+        // 裸名字绑定之后还有分支：同样不可达
+        assert_eq!(
+            count("fn f(n: Integer) -> Integer { switch n { x => 1 2 => x } }
+"),
+            1
+        );
+        // 表达式位置的 switch 也要报
+        assert_eq!(
+            count("print(switch 3 { y => \"a\" z => \"b\" })
+"),
+            1
+        );
+
+        // irrefutable 在最后：没有不可达分支
+        assert_eq!(
+            count("fn f(n: Integer) -> Integer { switch n { 1 => 1 _ => 2 } }
+"),
+            0
+        );
+        // 全是可失败模式：不报
+        assert_eq!(
+            count("fn f(n: Integer) -> Integer { switch n { 1 => 1 2 => 2 } }
+"),
+            0
+        );
+        // PascalCase 裸名字是变体（可失败），不能当绑定处理
+        assert_eq!(
+            count("fn f(a: Attack) -> Integer { switch a { Attack => 1 _ => 2 } }
+"),
+            0
+        );
+        // 一个分支写多个模式：任一 irrefutable 即整臂不可失败
+        assert_eq!(
+            count("fn f(n: Integer) -> Integer { switch n { 1, _ => 1 2 => 2 } }
+"),
+            1
+        );
     }
 }
