@@ -5234,6 +5234,39 @@ fn bare_name_binding_patterns_run_three_way() {
     run_three_way("bare-name-bind", BARE_NAME_BIND_PATTERNS);
 }
 
+/// `Json` 值进字符串插值：三路一致。
+///
+/// 两侧的**分派形状不同**，这条用例同时钉住：C 有两张表（值位置 + print 位置），
+/// 漏一张会掉进 `_ => hi_print_int` 印出指针低位；LLVM 只有一张 `fmt_append`，
+/// 但它的 print 位置同样要求插值先求值成 `i8*`。两边都必须走
+/// `hi_json_display_text`（与 `print(Json)` 共用 `rt_json_display`），
+/// 否则会出现「能编译、文本不同」。
+const JSON_INTERPOLATION: &str = r#"record R {
+    a: Integer
+}
+
+let j = Json.of(42)
+let t = Json.of("x")
+let n = Json.of(null)
+let r = Json.of(R(a: 1))
+
+print("j={j} t={t} n={n}")
+let s = "s={j}"
+print(s)
+print("r={r}")
+print(j)
+"#;
+
+#[test]
+fn json_interpolation_runs_three_way() {
+    let expected = henosis::eval::run(JSON_INTERPOLATION).expect("解释器执行失败");
+    assert_eq!(
+        expected, "j=42 t=x n=null\ns=42\nr={a: 1}\n42\n",
+        "Json 插值的解释器基准变了"
+    );
+    run_three_way("json-interpolation", JSON_INTERPOLATION);
+}
+
 /// 记录 / 列表主语的 `switch`：C 一直能跑，LLVM 的「被匹配值类型」白名单
 /// 只认标量，于是同一份程序在 LLVM 侧报错。修法是让聚合主语走**落槽 + 整体
 /// 绑定**的新路径（形状与 result / text 主语同一条），而不是扩白名单。
