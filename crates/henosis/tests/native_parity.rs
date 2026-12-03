@@ -2557,9 +2557,10 @@ fn assert_three_way_stderr(name: &str, src: &str, expected: &str) {
 /// 3. `print(f())`（f 返回 `Result<List<Text>, Text>`）：用户函数分支漏了
 ///    `hi_slist_result`，报「还不能直接打印 f 的返回值」而绑定形态正常。
 ///
-/// **`Regex` 不在这条判据里**：解释器印 `Ok(<regex #N>)`，N 是分配序号，
-/// 同一份源码跑两次就变——那是不可能三路逐字节一致的**基准**。
-/// 所以只要求它「不 clang 崩」，见 `regex_compile_inline_print_is_rejected_readably`。
+/// **`Regex` 仍不在这条判据里**，但理由已经换了：解释器那侧的基准现在**是确定的**
+/// （`Ok(<regex>)`，不再带分配序号，见 `value.rs` 的 `Value::Regex`），
+/// 缺的是后端的打印入口——`hi_regex_result` 没有 `hi_print_*_result_fields`，
+/// 生成期明确报错。见 `regex_compile_inline_print_is_rejected_readably`。
 const RESULT_AGGREGATE_TAIL: &str = r#"fn ok_list() -> Result<List<Text>, Text> {
     Ok(["a", "b"])
 }
@@ -2600,8 +2601,10 @@ fn result_aggregate_tail_runs_three_way() {
 /// `hi_print_int(hi_regex_compile_text(…))`，clang 报
 /// 「passing 'hi_regex_result' to parameter of incompatible type 'hi_int'」。
 ///
-/// **不要求三路一致**：解释器印 `Ok(<regex #N>)`，N 是分配序号，
-/// 同一份源码跑两次就变——那是不可复现的基准，不是实现差异。
+/// **目前不要求三路一致**，但**基准本身是可复现的**：解释器印 `Ok(<regex>)`
+/// （分配序号已从 Display 里去掉，见 `value.rs`）。不一致的原因是后端缺打印入口
+/// ——`hi_regex_result` 至今没有 `hi_print_regex_result_fields`，补它要动运行时；
+/// 在补上之前，明确报错比「能编过、输出与基准不同」好。
 #[test]
 fn regex_compile_inline_print_is_rejected_readably() {
     if !have_compiler() {

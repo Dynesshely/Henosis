@@ -4851,8 +4851,9 @@ impl Generator {
                 // 兜 `hi_print_int` 的后果是把聚合塞进 `hi_int` 形参：C 侧报的是
                 // ABI 类型错（离根因两跳），而「这个类型还没有打印器」才是真话。
                 // 尤其 `Math.primes` / `Iter.repeat` 这类返回 `hi_ilist` 的内建：
-                // 解释器印的是 `<iter #N>`（分配序号，**不可复现**），补一条列表
-                // 打印器会得到「能编过、与基准不同」——比明确报错更糟。
+                // 解释器那侧基准现在是确定的（`<iter>`，分配序号已从 `Value::Display`
+                // 去掉），但后端把迭代器落成列表，补一条列表打印器会得到「能编过、
+                // 与基准不同」——那属于 `Iter` 在后端本就有的表示偏差，比明确报错更糟。
                 Some(other) => {
                     return Err(format!(
                         "ir_to_c 还不能直接打印 `{owner}.{name}` 的返回值（C 类型 {other}）——\
@@ -5180,9 +5181,10 @@ impl Generator {
             ("hi_dt_result", _) => Ok(format!(
                 "hi_print_dt_result_fields({code}.is_err, {code}.value.unix_millis, {code}.value.offset_minutes, {code}.error); hi_nl();"
             )),
-            // 正则对象没有打印语义（见 `regex_print_semantics` 的报告结论）：
-            // 解释器印的是 `<regex #N>`，N 是**分配序号**，同一份源码跑两次就变。
-            // 那是不可复现的基准，不拿它当三路判据——这里明确拒绝，
+            // 正则对象在后端还没有打印入口：解释器那侧的基准现在是确定的
+            // （`Ok(<regex>)`，分配序号已从 `Value::Display` 去掉），缺的只是运行时
+            // 没有 `hi_print_regex_result_fields` 这一侧。补它要动 `hi_regex` 运行时，
+            // 在补上之前这里明确拒绝——比「能编过、输出与基准不同」好。
             // 让用户看到「先 switch 取出载荷」而不是 clang 的类型错。
             _ => Err(format!(
                 "ir_to_c 还不能打印结果聚合 {ctype}（运行时没有对应的 `hi_print_*_result_fields` 入口）——请先用 switch 取出载荷"
