@@ -13,10 +13,17 @@
 //
 // 边界另记：print(Json.of([1, 2])) 在 LLVM 侧仍明确报错（缺循环构树，
 // 见 json.md 的边界表），本用例**不含**它。
+//
+// 载荷绑定名刻意**不叫 v**（下面第 ③ 段的 `let v = ...` 是顶层变量）。
+// `collect_names_in_bodies`（lower.rs）对 `NodeKind::Pattern` 整棵子树无条件收名字，
+// 而 Pattern 的三处构造（`let` 解构 / `for` 绑定 / `switch` arm）**全是绑定位置**——
+// 于是「函数里 switch 绑定的名字 == 某个顶层变量名」会被 AST 侧误判成引用，
+// 与 MIR 的 `referenced_by_function` 对不上（tests/globals_reference_parity.rs 报红）。
+// 这是与本用例主题无关的**既有缺陷**，另案修；这里只需挑一个不撞名的绑定名。
 
 fn parse_or_zero(s: Text) -> Json {
     switch Json.parse(s) {
-        Ok(v) => v
+        Ok(parsed) => parsed
         Err(e) => Json.of(0)
     }
 }
