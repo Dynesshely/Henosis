@@ -4219,6 +4219,23 @@ impl<'a> Generator<'a> {
             _ => return Ok(None),
         };
         let (code, ty) = self.emit_value(other)?;
+        // Json 句柄的判空：缺席 = **空指针**（at 没命中）。与 `Json.Constants.Null`
+        // 的真实节点不冲突——后者非空，比较结果就是「不是 null」，与解释器
+        // `Value::Json(Json::Null) is null == false` 一致。
+        if ty == "%hi_json*" {
+            let predicate = if matches!(op, crate::ir::BinOp::Eq) {
+                "eq"
+            } else {
+                "ne"
+            };
+            let flag = self.temp();
+            self.line(format!(
+                "{flag} = icmp {predicate} %hi_json* {code}, null"
+            ));
+            let widened = self.temp();
+            self.line(format!("{widened} = zext i1 {flag} to i32"));
+            return Ok(Some(widened));
+        }
         // `%hi_opt_obj`（记录 / Json 的可选）也走这一套：标志位同样是第 0 字段。
         // 只有「可选聚合」才有「有没有值」这一位，别的类型与 null 比较是类型错误。
         let flag_ty = match ty.as_str() {
@@ -4595,6 +4612,31 @@ impl<'a> Generator<'a> {
         right: String,
         right_ty: &str,
     ) -> Result<(String, String), String> {
+        // Json 句柄的 `??`：左值是**裸指针**，缺席 = 空指针（与 `Json.Constants.Null`
+        // 的真实节点区分，见 `emit_method_call` 的 `at` 分支）。
+        //
+        // 指针本身可以直接 `select`（不是聚合），所以不必像 `%hi_opt_obj` 那样开
+        // 基本块；先于那条分支判断，两者表示不同、判据各一条。
+        if left_ty == "%hi_json*" {
+            // 右值要么是同类句柄，要么是 `null` 字面量（占位类型 `"null"`、代码 `0`）。
+            // 后者直接落成空指针：与 C 侧同一个结论（`t.at("/a") ?? null`）。
+            let right_pointer = match right_ty {
+                "%hi_json*" => right,
+                "null" => "null".to_string(),
+                other => {
+                    return Err(format!(
+                        "ir_to_llvm 的 `??` 两侧 Json 表示不一致：左侧 %hi_json*，右侧 {other}"
+                    ))
+                }
+            };
+            let present = self.temp();
+            self.line(format!("{present} = icmp ne %hi_json* {left}, null"));
+            let out = self.temp();
+            self.line(format!(
+                "{out} = select i1 {present}, %hi_json* {left}, %hi_json* {right_pointer}"
+            ));
+            return Ok((out, "%hi_json*".to_string()));
+        }
         // 记录 / Json 的载荷是指针：不能 `select` 结构体，走两条分支 + 汇合槽。
         if left_ty == "%hi_opt_obj" {
             let slot = self.scratch("%hi_opt_obj");
@@ -4716,6 +4758,12 @@ impl<'a> Generator<'a> {
         from: &str,
         to: &str,
     ) -> Result<String, String> {
+        // `Json?` 的缺席用**空指针**表示（见 `emit_method_call` 的 `at` 分支）：
+        // `null` 落进 Json 句柄目标就是 `null` 指针，而 `Json.Constants.Null`
+        // 走 `hi_json_null_value()`（真实节点），两者不是一回事。
+        if to == "%hi_json*" && matches!(value, Some(Value::Literal(Literal::Null))) {
+            return Ok("null".to_string());
+        }
         // `T?` 类型链的最后一环：目标类型是可选聚合时，值要包成 `{ has, 载荷 }`。
         //
         // 这是 LLVM 侧的 `ir_to_c::coerce_to_ctype`（`9d4aaf7`）：声明 / 赋值 /
@@ -6079,8 +6127,25 @@ impl<'a> Generator<'a> {
                     .first()
                     .cloned()
                     .ok_or_else(|| "Json.of 需要一个实参".to_string())?;
-                let tree = self.build_json_tree(&code, &ty)?;
-                (tree, "%hi_json*".to_string())
+                // `Json.of(null)`：语言层 `null` 是**缺席**（`T?`），JSON 的 null 却是
+                // 一个**值**——解释器 `json::from_value(Value::Null)` 给 `Json::Null`。
+                // 裸 `null` 的 LLVM 占位类型是 `"null"`（见 `emit_value` 的
+                // `Literal::Null` 分支），`build_json_tree` 不认识它；所以在这里按
+                // **调用点**特化：发运行时同一个 JSON null 节点构造入口
+                // ，与 `Json.Constants.Null` 完全同一条（`hi_json_null_value()`）。
+                //
+                // 为什么不在 `emit_value` 里给 `Literal::Null` 补一个真实类型：那会让
+                // `let x = null` 变得可推断，而它**必须继续被拒**（见
+                // tests/native_parity.rs 的 `null_without_a_nullable_annotation_...`）。
+                if ty == "null" {
+                    self.declare("declare %hi_json* @hi_json_null_value()");
+                    let out = self.temp();
+                    self.line(format!("{out} = call %hi_json* @hi_json_null_value()"));
+                    (out, "%hi_json*".to_string())
+                } else {
+                    let tree = self.build_json_tree(&code, &ty)?;
+                    (tree, "%hi_json*".to_string())
+                }
             }
             // `Json.equal(a, b) -> Boolean`（`json.md:41`）：与解释器 `eval.rs:4557`
             // 及 C 侧的 `hi_json_equal_value` 走**同一个**运行时入口（`json::equal`
@@ -11595,6 +11660,21 @@ impl<'a> Generator<'a> {
                 let flag = self.temp();
                 self.line(format!("{flag} = zext i1 {zero} to i32"));
                 Ok((flag, "i32".to_string()))
+            }
+            // ---- Json 寻址：`j.at(path: String) -> Json?` ----
+            //
+            // 运行时入口与 C 侧**同一个**（`hi_json_at_text`）：命中返回新句柄，
+            // 缺席返回**空指针**。`Json.Constants.Null` 是真实节点（非空指针），
+            // 所以「缺席」与「JSON null 节点」在表示上天然可分，与解释器的
+            // `Value::Null` / `Value::Json(Json::Null)` 两种值一一对应。
+            ("%hi_json*", "at") => {
+                let path = self.method_arg(args, 0, "at 需要一个字符串路径")?;
+                self.declare("declare %hi_json* @hi_json_at_text(%hi_json*, i8*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call %hi_json* @hi_json_at_text(%hi_json* {receiver_code}, i8* {path})"
+                ));
+                Ok((out, "%hi_json*".to_string()))
             }
             // 文本**没有** `.isEmpty`：`text.md` 没有登记（`isEmpty` 只在 List / Map 的
             // `Countable` 契约上，见 `TEXT_ISEMPTY_MESSAGE`）。放在用户方法兜底之前。

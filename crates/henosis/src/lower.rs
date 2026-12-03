@@ -3004,6 +3004,39 @@ impl<'a> Lowerer<'a> {
                         origin: self.origin_of(node),
                     });
                 }
+                // `is null` / `is not null`：可空判空（0004）。
+                //
+                // 解释器把它们算成**与语言层 null 的相等 / 不等**（`eval.rs:2725`），
+                // 所以这里降成同形的 `Eq` / `Ne`——两个后端已有的
+                // `emit_null_compare` 直接接管。不为它新造 IR 运算符：`BinOp` 在
+                // `ir.rs`，而本批的可改范围里没有它，也不该为一个语法糖扩枚举。
+                if matches!(op_text.as_str(), "is" | "is not") {
+                    let right = node
+                        .children
+                        .get(1)
+                        .ok_or_else(|| self.err(node, "is 缺少右操作数"))?;
+                    if right.text.as_deref() != Some("null") {
+                        return Err(self.err(
+                            node,
+                            "is / is not 只用于判空（`x is null` / `x is not null`）",
+                        ));
+                    }
+                    let left = node
+                        .children
+                        .first()
+                        .ok_or_else(|| self.err(node, "is 缺少左操作数"))?;
+                    let origin = self.origin_of(node);
+                    let compare = Value::Binary {
+                        op: if op_text == "is not" { BinOp::Ne } else { BinOp::Eq },
+                        left: Box::new(self.lower_value(left)?),
+                        right: Box::new(Value::Literal(Literal::Null)),
+                        origin,
+                    };
+                    // `is` → `==`、`is not` → `!=`：**逐字**取解释器的口径
+                    // （`eval.rs:2725`：`"is" => lhs == rhs`、`"is not" => lhs != rhs`）。
+                    // 不要再套一层 `not`——那会把 `is null` 变成 `is not null`。
+                    return Ok(compare);
+                }
                 let op = Self::binop_of(&op_text)
                     .ok_or_else(|| self.err(node, format!("未知二元运算符 {op_text}")))?;
                 let left = node
