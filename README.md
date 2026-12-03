@@ -16,15 +16,15 @@
 
 Henosis (Greek *ἕνωσις*, "union") is a programming language built on a single bet: **the standard library is not an ecosystem attached to the language — it is part of the language.**
 
-Most languages stay small and leave general-purpose work to third-party packages. Henosis ships it: text, collections, iterators, time, regular expressions, JSON, HTTP, files, processes, logging and testing all arrive with the compiler, share one naming scheme, and move with the language version — **14 modules, all implemented.**
+Most languages stay small and leave general-purpose work to third-party packages. Henosis ships it: text, collections, iterators, time, regular expressions, JSON, HTTP, files, processes, logging and testing all arrive with the compiler, share one naming scheme, and move with the language version — **15 modules documented so far (11 `core` + 4 `std`), with `net` / `process` / `test` still partial.**
 
-The project is a **working prototype with three execution paths**. Lexer, parser, formatter, language server, tree-walking interpreter and the full standard library work today; the C and LLVM backends cover the language core, and the language itself is not yet stable.
+The project is a **working prototype with three execution paths**. Lexer, parser, formatter, language server, tree-walking interpreter and most of the standard library work today; the C and LLVM backends are generated from a shared MIR, and the language itself is not yet stable.
 
 | Path | What it is | Coverage |
 |---|---|---|
-| Interpreter | the semantic definition | 28 / 28 runnable examples |
-| C backend | proves the semantics are portable | 20 / 26, byte-identical output |
-| LLVM backend | the optimisation route | 20 / 26, byte-identical output |
+| Interpreter | the semantic definition | all 65 runnable examples (the `.out` files) |
+| C backend | proves the semantics are portable | see `crates/henosis/tests/ir_path_parity.rs` |
+| LLVM backend | the optimisation route | see `crates/henosis/tests/ir_to_llvm_coverage.rs` |
 
 "Byte-identical" is enforced by tests, not promised by documentation: every backend's compiled output must match the interpreter exactly.
 
@@ -103,8 +103,9 @@ See [docs/roadmap.md](docs/roadmap.md) for what works today, what is left, and w
 ## Structure
 
 ```text
-crates/henosis/   lexer, parser, formatter, semantic checks, interpreter, C + LLVM backends
-                  (18.5k lines of Rust, 250 tests)
+crates/henosis/   lexer, parser, formatter, semantic checks, interpreter, MIR (HIR + MIR)
+                  and the C + LLVM generators built on it
+                  (37 files, ~75.1k lines of Rust; 962 unit + 299 integration tests)
 examples/         executable specification — syntax samples, runnable programs, real scenarios
 docs/             architecture, ADRs, standard library reference
 editors/vscode/   language server client and editor integration

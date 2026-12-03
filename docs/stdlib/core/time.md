@@ -104,6 +104,11 @@ let label = day.format(Time.Constants.IsoDate)  // 格式化归 text，本模块
 print("{label} spent {millis} ms, hour {day.part(.hour)}")
 ```
 
+上面这段是**解释器**里实跑过的形态（2026-12-03 重跑，exit 0）。搬到原生后端前要看两处边界：
+`DateTime.now()` 让输出不可复现，因此它不能进 `examples/runnable`；
+`log(...)` 与 IANA 名 `at("Asia/Hong_Kong")` 在 C / LLVM 侧明确报错（见「原生后端边界」）。
+换成固定偏移 `"+08:00"`、去掉 `log` 的版本三路同样成立。
+
 ## 当前实现
 
 - **已实现**：`now` / `parse` / `fromUnix` / `fromMillis` / `duration` / `toIso` / `toDate` / `toTime` /

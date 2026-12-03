@@ -1,6 +1,10 @@
 # 交接说明：实现 VS Code 扩展
 
 > 这份文档假设你（下一个会话）**没有**本仓库的任何上下文。读完它 + 链接的四份文档，就可以开工。
+>
+> **状态提示（2026-12-03）**：阶段一与阶段二**都已完成**，`editors/vscode/` 不是骨架，而是
+> 0.4.3 的正式扩展（CI 在本仓库打包 vsix）。下面的「阶段一/阶段二」保留为历史落地记录；
+> 新增工作请直接看 [extension.md](extension.md) 与 [lsp.md](lsp.md)。
 
 ## 任务
 
@@ -8,7 +12,10 @@
 
 - 语言仓库（只读参考）：<https://github.com/Dynesshely/Henosis>
 - 本机克隆：`Henosis`
-- 本仓库内已有骨架：`editors/vscode/`（`src/client.ts`、`syntaxes/henosis.tmLanguage.json`、`dist/*.vsix`）；独立仓库 `Dynesshely/vscode-henosis` 作为正式发布位置
+- 扩展**就在本仓库**：`editors/vscode/`，`package.json` 已是 **0.4.3**（publisher `Dynesshely`），
+  CI 在 `.github/workflows/vscode-extension.yml` 里 `npm run compile` + `check:grammar` + `vsce package`，
+  并上传 `dist/vscode-henosis.vsix` 产物。没有独立的发布仓库——
+  不要再按「新建仓库、从骨架开始」理解本文；下面是**当初**的落地步骤，两阶段均已完成。
 
 ## 先读这四份（按顺序）
 
@@ -23,7 +30,7 @@
 
 ## 阶段一（现在就能做完）
 
-1. 新建仓库，按 [extension.md](extension.md) 的目录结构搭骨架。
+1. ~~新建仓库~~（已不适用：扩展就在本仓库 `editors/vscode/`），按 [extension.md](extension.md) 的目录结构搭骨架。
 2. `contributes.languages`：id `henosis`、扩展名 `.henosis`。
 3. `contributes.grammars`：把 [textmate.md](textmate.md) 第 3 节的 JSON 存成 `syntaxes/henosis.tmLanguage.json`。
 4. `language-configuration.json`：行注释 `//`、`()[]{}` 自动闭合、续行缩进。

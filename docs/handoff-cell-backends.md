@@ -1,5 +1,25 @@
 # 交接：`Cell` 的原生后端支持
 
+> **历史文档，已失效（2026-12-03 标注）。**
+>
+> 本文写于 2026-11-23，记录的是**旧 L1 直译后端**（AST → C / AST → LLVM）的施工笔记。
+> 2026-11-28 的 `fbb2e99`（-20229 行）把这两个后端整体退役，现在两个原生后端都走
+> `AST → MIR → C` / `AST → MIR → LLVM`（见 [0033](decisions/0033-ir.md)）。
+>
+> **文中已不存在的路径**（glob 确认，下面这些路径在仓库里都已经没有了）：
+>
+> - `crates/henosis/src/cbackend.rs` —— 已删除；其运行时前缀由 `src/runtime.rs` 承接
+> - `crates/henosis/src/llvm.rs` —— 已删除
+> - `crates/henosis/tests/cbackend.rs` / `crates/henosis/tests/llvm.rs` —— 已删除
+> - `expr_ctype` / `expr_type_of` / `Backend` 结构体 / `emit_decl` / `emit_expr` 等符号随文件一起消失
+> - 命令 `henosis build … --llvm --out …` —— 该写法已不存在，现在是
+>   `henosis build … --emit-llvm[=<路径>]`（开关，不给值用默认命名）
+>
+> 保留本文是为了记住「半成品不要留在树里」这条结论与那两条真实缺陷；
+> `Cell` 本身今天是可用的，回归用例是 `examples/runnable/29-cells.henosis` + `.out`，
+> 由 `tests/ir_path_parity.rs` 与 `tests/ir_to_llvm_coverage.rs` 的覆盖清单各自收录。
+> 文中其余描述（`cargo test` 的 268 库测试、`--llvm` 的用法）同样是当时快照，不要照抄。
+
 日期：2026-11-23　状态：**已完成**（2026-11-23，提交 `4a219fe`；三路输出逐字节一致）
 
 ## 目标
@@ -172,8 +192,9 @@ LLVM 侧 `xor` 没有实现（会报「不支持运算符 xor」）。原因是*
 
 ```powershell
 .\target\debug\henosis.exe run  examples\runnable\29-cells.henosis
-.\target\debug\henosis.exe build examples\runnable\29-cells.henosis --out target\c.exe     ; target\c.exe
-.\target\debug\henosis.exe build examples\runnable\29-cells.henosis --llvm --out target\l.exe ; target\l.exe
+.\target\debug\henosis.exe build examples\runnable\29-cells.henosis --out target\c.exe            ; target\c.exe
+# ⚠️ 下面这行是历史写法（`--llvm` 已不存在）；今天应写 --emit-llvm[=<路径>]
+.\target\debug\henosis.exe build examples\runnable\29-cells.henosis --emit-llvm=target\l.ll --out target\l.exe ; target\l.exe
 ```
 
 三路输出均为 `0 1 2 2 4 10`，SHA-256 相同（`c9b3606d…`），与 `29-cells.out` 逐字节一致。
