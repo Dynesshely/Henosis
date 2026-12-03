@@ -4551,6 +4551,13 @@ impl Generator {
                     Some(record) if self.record_layouts.iter().any(|(name, _)| name == record) => {
                         return Ok(format!("hi_print_{record}({arg_code}); hi_nl();"));
                     }
+                    // Json 句柄：走运行时的 `hi_print_json_value`（与内建调用、
+                    // `??`、`Sequence` 三处同一入口）。缺这一格时
+                    // `let v = Json.of(3); print(v)` 报「无法判断要打印的值的类型」，
+                    // 而 `print(Json.of(3))` 内联是通的——同一件事两处实现、漏一处。
+                    Some(ty) if is_json_ctype(ty) => {
+                        return Ok(format!("hi_print_json_value({arg_code}); hi_nl();"))
+                    }
                     // 列表类：runtime 里有对应的整体打印器。
                     Some("hi_ilist") => "hi_print_ilist",
                     Some("hi_slist") => "hi_print_slist",
@@ -4737,6 +4744,14 @@ impl Generator {
                             self.result_payload_is_bool(&arg.value),
                             self.result_payload_is_duration(&arg.value),
                         );
+                    }
+                    // Json 句柄（`fn f(s: Text) -> Json` 的 `print(f("1"))`）：
+                    // 打印器与内建调用 / 读槽是**同一个** `hi_print_json_value`
+                    // （`json.md:130`：`print(Json 值)` 与插值共用 `rt_json_display`）。
+                    // 漏这一格的后果是「函数返回值不能打印、先绑定却能」——
+                    // 与前面 `hi_fresult` / `hi_dt_result` / `hi_regex_result` 同一条老账。
+                    ty if is_json_ctype(ty) => {
+                        return Ok(format!("hi_print_json_value({arg_code}); hi_nl();"))
                     }
                     other => {
                         return Err(format!(
