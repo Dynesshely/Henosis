@@ -154,8 +154,14 @@ impl fmt::Display for Value {
             }
             Value::Variant(name) => write!(f, "{name}"),
             Value::Closure(_) => write!(f, "<lambda>"),
-            Value::Regex(pattern) => write!(f, "<regex #{pattern}>"),
-            Value::Iter(index) => write!(f, "<iter #{index}>"),
+            // 正则只有「是不是正则」是语言语义：分配序号是运行时内部状态，
+            // 同一份源码跨运行会变（<regex #0> / <regex #1>），拿它当基准不可复现；
+            // 模式文本可能很长、带换行，也不该进打印。
+            Value::Regex(_) => write!(f, "<regex>"),
+            // 同一个形状：迭代器的分配序号也是运行时内部状态，会跨运行变
+            // （<iter #0> / <iter #1>）。`print(Iter.repeat(7))` 与
+            // `print([1, 2, 3].iter())` 都会走到这里，所以同样不能印序号。
+            Value::Iter(_) => write!(f, "<iter>"),
             Value::Ok(inner) => write!(f, "Ok({inner})"),
             Value::Err(inner) => write!(f, "Err({inner})"),
             Value::Map(entries) => {
