@@ -104,6 +104,10 @@ const COVERED: &[&str] = &[
     // 这条是「只在特定形态下才错」的那一类：runnable 里原有的语句 switch
     // 恰好都在函数体最后一条，两种发法结果相同，所以一直没暴露。
     "64-switch-statement-position.henosis",
+    // switch 模式位置上的裸名字绑定（`x => …`）：`x` 与 `_` 的匹配范围相同，
+    // 只是多了一次「把被匹配值绑到槽」。C 侧原先在这里报「尚未支持该分支模式」，
+    // 而解释器一直在跑——同一份程序两条腿两种行为。
+    "65-bare-name-bind.henosis",
 ];
 
 fn runnable(name: &str) -> Option<String> {

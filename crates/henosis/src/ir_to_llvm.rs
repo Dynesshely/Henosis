@@ -8752,6 +8752,13 @@ impl<'a> Generator<'a> {
                 self.line(format!("br label %{arm_label}"));
                 Ok(())
             }
+            // 裸名字绑定 `x`（`x => …`）：匹配范围与 `_` **完全相同**（任何值都命中），
+            // 区别只在「把整个被匹配值绑到槽」。条件因此是无条件跳分支；
+            // 绑定本身由 `bind_whole_subject` 在分支块里发（五种被匹配值同一份）。
+            P::Bind(..) => {
+                self.line(format!("br label %{arm_label}"));
+                Ok(())
+            }
             // 结果聚合：`Ok` / `Err` 比 `is_err`。
             P::Variant { name, .. } if is_result_aggregate(subject_ty) => {
                 let want = match name.as_str() {
@@ -9014,6 +9021,40 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
+    /// 裸名字绑定的分支块：`x => …` 把**整个被匹配值**存进 `x` 的槽。
+    ///
+    /// 与 `Ok(v)` / `JsonObject(o)` 那类载荷绑定**只差读哪里**：载荷要从聚合里
+    /// 取字段，这里没有字段可取——`subject_slot` 里装的就是要绑的值。
+    /// 语义上 `x => …` 等价于 `_ => { let x = <被匹配值>; … }`。
+    ///
+    /// `semantic_ty` 是值语义的类型，`slot_ty` 是 `subject_slot` 实际的 LLVM 类型。
+    /// 标量 switch 会把 `i32`（Boolean）提升到 `i64` 再落槽，两者因此可能不同：
+    /// 不显式 `trunc` 回来就会把 `true` 绑成整数 1——绑定的槽按 `i64` 登记，
+    /// 打印器于是按整数打印（解释器给的就是布尔）。
+    ///
+    /// 槽一律 `alloca` 在入口块（`entry_alloca`）：分支块里分配会让栈随执行增长
+    /// （与 `bind_result_payload` 同一个理由）。
+    fn bind_whole_subject(
+        &mut self,
+        pattern: &crate::ir::Pattern,
+        semantic_ty: &str,
+        slot_ty: &str,
+        subject_slot: &str,
+    ) -> Result<(), String> {
+        let crate::ir::Pattern::Bind(slot, _) = pattern else {
+            return Ok(());
+        };
+        let raw = self.load_slot(slot_ty, subject_slot);
+        let value = self.promote(raw, slot_ty, semantic_ty)?;
+        let ty = semantic_ty.to_string();
+        self.slot_llvm_types.insert(slot.0, ty.clone());
+        self.declared.insert(slot.0);
+        let pointer = self.slot_name(*slot);
+        self.entry_alloca(&pointer, &ty);
+        self.line(format!("store {ty} {value}, {ty}* {pointer}"));
+        Ok(())
+    }
+
     /// 这个值是不是 `Duration.parse(...)` 的内建调用。
     ///
     /// 与 C 侧 `ir_to_c::Generator::is_duration_parse_call` 同源：只看
@@ -9177,6 +9218,8 @@ impl<'a> Generator<'a> {
             return Err("ir_to_llvm 的值位置 switch 没有分支".to_string());
         }
         let (code, ty) = self.emit_value(scrutinee)?;
+        // 值语义的类型：裸名字绑定要按它登记槽（标量槽可能被提升成 i64）。
+        let semantic_ty = ty.clone();
         let record_ok = self.scrutinee_record_ok(scrutinee);
         // 被匹配值落槽：每个 test / arm 块都要读它，SSA 临时量不支配后续块。
         let (subject_slot, subject_ty) = if is_result_aggregate(&ty) {
@@ -9241,6 +9284,8 @@ impl<'a> Generator<'a> {
                 // Json 分支的载荷：容器绑句柄、标量按种类取值（见 bind_json_payload）。
                 self.bind_json_payload(&subject_slot, &arm.pattern)?;
             }
+            // 裸名字绑定 x => …：整个被匹配值就是绑定的值（与载荷绑定同一处发）。
+            self.bind_whole_subject(&arm.pattern, &semantic_ty, &subject_ty, &subject_slot)?;
             // 分支体：Value 直接求值；Block 先发语句再取块尾值。
             let body_value: Option<&Value> = match &arm.body {
                 crate::ir::MatchBody::Value(value) => Some(value),
@@ -9384,6 +9429,8 @@ impl<'a> Generator<'a> {
                 &next,
             )?;
             self.line(format!("{arm_label}:"));
+            // 裸名字绑定按**值语义**的类型登记（Boolean 的槽被提升成 i64 了）。
+            self.bind_whole_subject(&arm.pattern, &ty, value_ty, &slot)?;
             self.emit_switch_arm(arm, &end, value_position)?;
         }
         self.line(format!("{end}:"));
@@ -9469,6 +9516,8 @@ impl<'a> Generator<'a> {
             // 载荷绑定：取出字段存进分支槽。槽在分支入口 `alloca`——每个分支
             // 只执行一次，不会像循环体那样让栈增长。
             self.bind_result_payload(&ty, &slot, &arm.pattern, record_ok, duration_ok)?;
+            // 裸名字绑定：整个结果聚合就是绑定的值。
+            self.bind_whole_subject(&arm.pattern, &ty, &ty, &slot)?;
             self.emit_switch_arm(arm, &end, value_position)?;
         }
         self.line(format!("{end}:"));
@@ -9509,6 +9558,8 @@ impl<'a> Generator<'a> {
             self.line(format!("{test}:"));
             self.emit_switch_test(&arm.pattern, "i8*", &slot, None, &arm_label, &next)?;
             self.line(format!("{arm_label}:"));
+            // 裸名字绑定：绑的是文本指针本身（不复制内容，与解释器的共享语义一致）。
+            self.bind_whole_subject(&arm.pattern, "i8*", "i8*", &slot)?;
             self.emit_switch_arm(arm, &end, value_position)?;
         }
         self.line(format!("{end}:"));
@@ -9546,6 +9597,8 @@ impl<'a> Generator<'a> {
             self.emit_switch_test(&arm.pattern, "%hi_json*", &slot, None, &arm_label, &next)?;
             self.line(format!("{arm_label}:"));
             self.bind_json_payload(&slot, &arm.pattern)?;
+            // 裸名字绑定：绑的是 Json 句柄本身。
+            self.bind_whole_subject(&arm.pattern, "%hi_json*", "%hi_json*", &slot)?;
             self.emit_switch_arm(arm, &end, value_position)?;
         }
         self.line(format!("{end}:"));

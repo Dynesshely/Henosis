@@ -5142,3 +5142,95 @@ print(e)
     run_three_way("result-fresult", SRC);
 }
 
+/// `switch` 模式位置上的**裸名字绑定**（`x => …`）。
+///
+/// 语义：`x => …` = **匹配任何值 + 把被匹配值绑到 `x`**，等价于
+/// `_ => { let x = <被匹配值>; … }`。`_`（通配）与 `Ok(v)`（变体载荷绑定）
+/// 两个后端本来就支持，缺的只有「裸名字」这一条：MIR 下降出
+/// `Pattern::Bind(slot, name)` 之后，C / LLVM 的模式判定各自只差一条，
+/// 于是同一份程序解释器印 `got`、两个原生后端报
+/// 「尚未支持该分支模式：Bind(SymbolId(1), "x")」。
+///
+/// 修法：`Bind` 的**匹配条件恒真**（C 写 `1`、LLVM 无条件 `br`），绑定由
+/// `ir_to_c::bind_payload` / `ir_to_llvm::bind_whole_subject` 负责——
+/// 与 `Ok(v)` 的载荷绑定同一条路，只是没有聚合字段可读：被匹配值本身就是
+/// 要绑的值。
+///
+/// 覆盖四个面，缺一条都测不出完整行为：
+/// 1. 只有一个裸名字分支（`x => "got"`，缺陷原文）；
+/// 2. 字面量在前、裸名字兜底（`0 => … x => …`）——`x` 的匹配范围与 `_` 相同；
+/// 3. **绑定真被赋值**：`x => x * 2` / `x => x + 1`（不是 0、不是未定义）；
+/// 4. 各类被匹配值：整数（值位置 / 语句位置）、文本、浮点、Boolean、
+///    union、结果聚合、Json。Boolean 单列是因为标量 switch 会把 `i32` 提升
+///    成 `i64` 再落槽——绑定值必须按值语义 `trunc` 回来，否则 `true` 印成 `1`。
+///
+/// 顺带钉住「裸名字与 `_` 的匹配范围相同」的后果：
+/// `switch 3 { x => "first" y => "second" }` 的第二个分支**永远不可达**，
+/// 解释器本来就走第一个。后端照旧生成、三路一致；「要不要警告不可达分支」
+/// 是 linter 的事，不在本用例范围。
+const BARE_NAME_BIND_PATTERNS: &str = r#"fn bare(n: Integer) -> Text {
+    switch n {
+        x => "got"
+    }
+}
+
+fn fallback(n: Integer) -> Text {
+    switch n {
+        0 => "zero"
+        x => "other"
+    }
+}
+
+fn twice(n: Integer) -> Integer {
+    switch n {
+        x => x * 2
+    }
+}
+
+fn stmt_then_code(n: Integer) -> Integer {
+    switch n {
+        x => print(x)
+    }
+    print("after")
+    99
+}
+
+fn text_stmt(s: Text) -> Text {
+    switch s {
+        v => print(v)
+    }
+    "done"
+}
+
+type Action = Attack | Defend
+
+let flag = true
+let act = Attack
+
+print(bare(3))
+print(fallback(0))
+print(fallback(7))
+print(twice(21))
+print(stmt_then_code(5))
+print(text_stmt("hi"))
+print(switch 42 { x => x + 1 })
+print(switch "hi" { s => "{s}!" })
+print(switch 2.5 { n => "{n}" })
+print(switch flag { b => b })
+print(switch act { v => "union-bound" })
+print(switch 3 { x => "first" y => "second" })
+print(switch Json.parse("1") { j => "json-bound" })
+print(switch Integer.parse("12") { r => "any" })
+"#;
+
+#[test]
+fn bare_name_binding_patterns_run_three_way() {
+    let expected = henosis::eval::run(BARE_NAME_BIND_PATTERNS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "got\nzero\nother\n42\n5\nafter\n99\nhi\ndone\n43\nhi!\n2.5\ntrue\nunion-bound\nfirst\njson-bound\nany\n",
+        "解释器的裸名字绑定语义变了"
+    );
+    run_three_way("bare-name-bind", BARE_NAME_BIND_PATTERNS);
+}
+
