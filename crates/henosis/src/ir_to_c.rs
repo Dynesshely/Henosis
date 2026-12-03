@@ -4274,11 +4274,30 @@ impl Generator {
                     .as_deref()
                     .filter(|ty| Self::is_result_type(ty))
                     .unwrap_or("hi_result");
-                // 旧路径只给 3 个字段（第 4 个 obj 靠 C 余项零初始化）。
+                // **不要写裸的 `0` 去占「载荷」那一格。**
+                //
+                // `hi_result` / `hi_str_result` / `hi_fresult` 的载荷是标量，写 0 无妨；
+                // 但 `hi_slist_result` 的第 1 个字段是 `hi_slist`（结构体），
+                // `hi_dt_result` 的是 `hi_datetime`（结构体），`hi_regex_result` 的是指针。
+                // 原来一律发 `{ 1, 0, payload }`，C 的复合字面量会**按位置**填：
+                // `0` 去初始化一个结构体字段时只把首成员置零，后续成员与
+                // 「第 3 个字段 `const char *error`」全部错位——clang 报的是
+                // 「incompatible pointer types initializing 'const char **' with
+                // 'char[5]'」，指向第 3 个字段（`hi_slist_result` 的 error 恰好与
+                // `hi_slist.items` 的 `const char **` 混在一起），**离根因两跳**。
+                //
+                // 修法是**按字段名写**（C99 指定初始化器）：错位的可能性从根上消失，
+                // 也不用为每种聚合记一条「它的载荷零值长什么样」——`default_return`
+                // 已有那张表，直接复用。
+                let zero = self.default_return(Self::result_payload_ctype(aggregate));
+                // Ok 载荷的**字段名**：`hi_json_str_result`（`Result<String, JsonError>`）
+                // 叫 `text`，其余叫 `value`（0034 §1，与 `bind_payload` 同一判据）。
+                let ok_field = if aggregate == "hi_json_str_result" { "text" } else { "value" };
                 return Ok(if is_err == 1 {
-                    format!("({aggregate}){{ 1, 0, {payload} }}")
+                    // Err 侧：载荷零值 + 文本错误。
+                    format!("({aggregate}){{ .is_err = 1, .{ok_field} = {zero}, .error = {payload} }}")
                 } else {
-                    format!("({aggregate}){{ 0, {payload}, 0 }}")
+                    format!("({aggregate}){{ .is_err = 0, .{ok_field} = {payload} }}")
                 });
             }
         }
@@ -4546,56 +4565,24 @@ impl Generator {
                                 .to_string(),
                         )
                     }
-                    // `Result<Boolean, …>` 的 Ok 载荷在 C 里是 `hi_int`（Boolean 与
-                    // Integer 同形），打印语义却不同：解释器印 `Ok(true)`，而
-                    // `hi_print_result` 一律按整数印 `Ok(1)`。判据是声明类型。
-                    Some("hi_result") if self.result_payload_is_bool(&arg.value) => {
-                        return Ok(format!(
-                            "hi_print_bool_result_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
-                        ))
-                    }
-                    // `Result<Duration, …>` 的载荷是毫秒（与 `hi_int` 同形），但打印
-                    // 要还原成 `Duration { millis: … }`：解释器的语义基准。
-                    Some("hi_result") if self.result_payload_is_duration(&arg.value) => {
-                        return Ok(format!(
-                            "hi_print_duration_result_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
-                        ))
-                    }
-                    Some("hi_result") => "hi_print_result",
-                    Some("hi_str_result") => "hi_print_str_result",
-                    Some("hi_slist_result") => "hi_print_slist_result",
-                    Some("hi_fresult") => {
-                        return Ok(format!(
-                            "hi_print_fresult_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
-                        ))
-                    }
-                    Some("hi_json_result") => {
-                        return Ok(format!(
-                            "hi_print_json_result_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
-                        ))
-                    }
-                    Some("hi_json_str_result") => {
-                        return Ok(format!(
-                            "hi_print_json_str_result_fields({arg_code}.is_err, {arg_code}.text, {arg_code}.error); hi_nl();"
-                        ))
-                    }
-                    // `hi_dt_result`（`Result<DateTime, TimeError>`）：载荷是两个字段
-                    // （毫秒 + 偏移），运行时用 `hi_print_dt_result_fields` 按字段展开。
-                    // 与 LLVM 侧的同一分支逐字段对应——那一侧早就有这条。
-                    // 缺它时 `print(handle())`（handle 的返回里带 DateTime 载荷）会报
-                    // 「还不能打印 {ty} 类型的槽」并落到下面那条兜底的明确报错，
-                    // 而运行时打印器一直都在。
-                    Some("hi_dt_result") => {
-                        return Ok(format!(
-                            "hi_print_dt_result_fields({arg_code}.is_err, {arg_code}.value.unix_millis, {arg_code}.value.offset_minutes, {arg_code}.error); hi_nl();"
-                        ))
-                    }
+                    // ---- 结果聚合（`let r = f(); print(r)`）----
+                    //
+                    // **一张表，不在这里逐种列**：载荷怎么拆由
+                    // `result_print_statement`（`result_payload_ctype` 的同一份
+                    // 事实源）决定。以前这里是一长串 `Some("hi_xxx_result")` 的
+                    // arm，每加一种聚合就要逐处补一条，`hi_dt_result` 与
+                    // `hi_regex_result` 各漏过一次。
+                    //
+                    // `Result<Boolean, …>` / `Result<Duration, …>` 的 C 聚合都是
+                    // `hi_result`（载荷与 `hi_int` 同形），语义却不同——判据是
+                    // **声明类型**，两个标志位由调用点算好传进去。
                     Some(ty) if Self::is_result_type(ty) => {
-                        // 还没有打印器的结果聚合（Regex、DateTime…）：明确报错，
-                        // 不静默按载荷印。
-                        return Err(format!(
-                            "ir_to_c 还不能打印 {ty} 类型的槽——请先用 switch 取出载荷"
-                        ));
+                        return self.result_print_statement(
+                            ty,
+                            &arg_code,
+                            self.result_payload_is_bool(&arg.value),
+                            self.result_payload_is_duration(&arg.value),
+                        );
                     }
                     _ => return Err("ir_to_c 无法判断要打印的值的类型".to_string()),
                 }
@@ -4683,19 +4670,15 @@ impl Generator {
                     Some("hi_int") => "hi_print_int",
                     Some("hi_float") => "hi_print_float",
                     Some("int") => "hi_print_bool",
-                    Some("hi_result") => "hi_print_result",
-                    Some("hi_str_result") => "hi_print_str_result",
-                    Some("hi_json_result") => "hi_print_json_result",
-                    Some("hi_slist_result") => "hi_print_slist_result",
-                    // `hi_fresult` 在运行时没有「整结构体」打印器，只有按字段展开的
-                    // `hi_print_fresult_fields`（旧路径同形）：`print(x.sqrt())`。
-                    Some("hi_fresult") => {
-                        return Ok(format!(
-                            "hi_print_fresult_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
-                        ))
-                    }
+                    // 结果聚合走同一张表（`result_print_statement`）：运行时没有
+                    // 「整结构体」入口，一律按字段展开。
                     Some(ty) if Self::is_result_type(ty) => {
-                        return Err(format!("`{name}` 返回 {ty}，ir_to_c 还没有对应打印器"))
+                        return self.result_print_statement(
+                            ty,
+                            &arg_code,
+                            self.result_payload_is_bool(&arg.value),
+                            self.result_payload_is_duration(&arg.value),
+                        );
                     }
                     _ => {
                         return Err(format!(
@@ -4728,46 +4711,20 @@ impl Generator {
                     "int" => "hi_print_bool",
                     "hi_float" => "hi_print_float",
                     "const char*" => "hi_print_str",
-                    // 与读槽分支同一判据：声明类型写着 `Result<Boolean, …>` 时按
-                    // 布尔印 Ok 载荷（聚合里的载荷仍与整数同形）。
-                    "hi_result" if self.result_payload_is_bool(&arg.value) => {
-                        return Ok(format!(
-                            "hi_print_bool_result_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
-                        ))
-                    }
-                    "hi_result" if self.result_payload_is_duration(&arg.value) => {
-                        return Ok(format!(
-                            "hi_print_duration_result_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
-                        ))
-                    }
-                    "hi_result" => "hi_print_result",
                     "hi_ilist" => "hi_print_ilist",
                     "hi_slist" => "hi_print_slist",
-                    "hi_str_result" => "hi_print_str_result",
-                    // `-> Result<Text, JsonError>` 的 Ok 字段叫 `text`（不是 `value`），
-                    // 且 Err 侧带 path / position——与 `hi_str_result` 是两种聚合。
-                    "hi_json_str_result" => {
-                        return Ok(format!(
-                            "hi_print_json_str_result_fields({arg_code}.is_err, {arg_code}.text, {arg_code}.error); hi_nl();"
-                        ))
-                    }
-                    // `-> Result<DateTime, TimeError>` 的返回值：两个载荷字段要拆开传
-                    // （与读槽分支同一入口、同一理由）。
-                    "hi_dt_result" => {
-                        return Ok(format!(
-                            "hi_print_dt_result_fields({arg_code}.is_err, {arg_code}.value.unix_millis, {arg_code}.value.offset_minutes, {arg_code}.error); hi_nl();"
-                        ))
-                    }
-                    // `-> Result<Number, E>`（`hi_fresult`）：读槽分支 / 方法分支 /
-                    // 内建分支三处都有这一项，**只有用户函数这一处漏了**，于是
-                    // `print(n())` 落到下面的兜底报「还不能直接打印 `n` 的返回值」，
-                    // 而先绑定再打印的形态正常（它走读槽分支）。
-                    // 必须按字段展开：运行时没有接受整个聚合的入口是**有意的**
-                    // （结构体按值过 Windows x64 会换 ABI，见 0019）。
-                    "hi_fresult" => {
-                        return Ok(format!(
-                            "hi_print_fresult_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
-                        ))
+                    // 结果聚合（`-> Result<…>`）：**一张表**，见
+                    // `result_print_statement`。这里曾经是一长串逐种 arm，
+                    // `hi_slist_result` 与 `hi_dt_result` 各漏过一次——
+                    // 漏了就落到下面的 `other` 报「还不能直接打印 f 的返回值」，
+                    // 而同一段程序先绑定再打印是通的（走读槽分支）。
+                    ty if Self::is_result_type(ty) => {
+                        return self.result_print_statement(
+                            ty,
+                            &arg_code,
+                            self.result_payload_is_bool(&arg.value),
+                            self.result_payload_is_duration(&arg.value),
+                        );
                     }
                     other => {
                         return Err(format!(
@@ -4804,19 +4761,14 @@ impl Generator {
                     "const char*" => "hi_print_str",
                     "hi_ilist" => "hi_print_ilist",
                     "hi_slist" => "hi_print_slist",
-                    "hi_result" => "hi_print_result",
-                    "hi_str_result" => "hi_print_str_result",
-                    "hi_json_result" => "hi_print_json_result",
-                    "hi_slist_result" => "hi_print_slist_result",
-                    "hi_json_str_result" => {
-                        return Ok(format!(
-                            "hi_print_json_str_result_fields({arg_code}.is_err, {arg_code}.text, {arg_code}.error); hi_nl();"
-                        ))
-                    }
-                    "hi_dt_result" => {
-                        return Ok(format!(
-                            "hi_print_dt_result_fields({arg_code}.is_err, {arg_code}.value.unix_millis, {arg_code}.value.offset_minutes, {arg_code}.error); hi_nl();"
-                        ))
+                    // 结果聚合：与其余四处同一张表（`result_print_statement`）。
+                    ty if Self::is_result_type(ty) => {
+                        return self.result_print_statement(
+                            ty,
+                            &arg_code,
+                            self.result_payload_is_bool(&arg.value),
+                            self.result_payload_is_duration(&arg.value),
+                        );
                     }
                     other if is_json_ctype(other) => {
                         return Ok(format!("hi_print_json_value({arg_code}); hi_nl();"))
@@ -4856,41 +4808,62 @@ impl Generator {
                 args,
                 ..
             } => match self.builtin_return_for(owner, name, args).as_deref() {
-                // `Duration.parse(...)` 的签名写着 `Result<Duration, TimeError>`：
-                // Ok 载荷按 Duration 印（与槽 / 用户函数两条路同一入口）。
-                Some("hi_result") if self.result_payload_is_duration(&arg.value) => {
-                    return Ok(format!(
-                        "hi_print_duration_result_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
-                    ))
-                }
-                Some("hi_result") => "hi_print_result",
-                Some("hi_str_result") => "hi_print_str_result",
-                Some("hi_slist_result") => "hi_print_slist_result",
-                Some("hi_json_result") => "hi_print_json_result",
-                // `hi_fresult` 没有「整结构体」打印器，只有按字段展开的那一份
-                // （与 `Math.sqrt` 的上方特判同一入口）：`print(Number.parse(…))`。
-                // 落到下面的 `_ => "hi_print_int"` 就是「把聚合塞进 hi_int 形参」——
-                // 能过类型检查器的想象，但 clang 当场报 incompatible type。
-                Some("hi_fresult") => {
-                    return Ok(format!(
-                        "hi_print_fresult_fields({arg_code}.is_err, {arg_code}.value, {arg_code}.error); hi_nl();"
-                    ))
-                }
-                // `Json.serialize` 的 `Result<String, JsonError>`：载荷字段叫 `text`，
-                // 且 Err 侧带 path / position，与 `hi_str_result` 是两种聚合。
-                Some("hi_json_str_result") => {
-                    return Ok(format!(
-                        "hi_print_json_str_result_fields({arg_code}.is_err, {arg_code}.text, {arg_code}.error); hi_nl();"
-                    ))
+                // ---- 结果聚合：**一张表**，见 `result_print_statement` ----
+                //
+                // 这里曾经是逐种 `Some("hi_xxx_result")` 的 arm。`hi_dt_result` 与
+                // `hi_regex_result` **压根没登记**，于是 `print(DateTime.parse(…))` /
+                // `print(Regex.compile(…))` 落到下面那条 `_ => "hi_print_int"`，产物是
+                // `hi_print_int(hi_time_parse(…))`，clang 报「passing 'hi_dt_result'
+                // to parameter of incompatible type 'hi_int'」。
+                Some(ty) if Self::is_result_type(ty) => {
+                    return self.result_print_statement(
+                        ty,
+                        &arg_code,
+                        self.result_payload_is_bool(&arg.value),
+                        self.result_payload_is_duration(&arg.value),
+                    );
                 }
                 Some("hi_float") => "hi_print_float",
                 Some("const char*") => "hi_print_str",
                 Some("int") => "hi_print_bool",
+                // **整数字面量必须显式登记**：这条以前靠 `_ => "hi_print_int"` 兜着，
+                // 把兜底改成明确报错时就漏了它——`print(Math.abs(-7))` 当场变红
+                // （`ir_path_parity` 的 15-stdlib 就是这么暴露的）。
+                // 兜底改成报错的正确做法是**把兜底原本在干活的那几条显式列全**，
+                // 不是只把 `_` 换掉。
+                Some("hi_int") => "hi_print_int",
                 // `Json.Constants.Null` 这类返回 Json 句柄的零参内建：打印走运行时。
                 Some("hi_json*") => "hi_print_json_value",
                 Some("void") => return Err(format!("`{owner}.{name}` 没有返回值，不能打印")),
-                // Option / 其它：`??` 会把它变成标量，直接打印的情况按 hi_int 处理。
-                _ => "hi_print_int",
+                // `DateTime.now()` / `Time.now()` 返回 `hi_datetime`，`Duration.seconds(…)`
+                // 返回 `hi_duration`：运行时各有 `hi_print_*_fields`（记录字段那条路
+                // 早就在用），这里只是把内联打印接上同一批入口。
+                Some("hi_datetime") => {
+                    return Ok(format!(
+                        "hi_print_datetime_fields({arg_code}.unix_millis, {arg_code}.offset_minutes); hi_nl();"
+                    ))
+                }
+                Some("hi_duration") => {
+                    return Ok(format!("hi_print_duration_fields({arg_code}); hi_nl();"))
+                }
+                // ---- 其余：**明确报错**，不兜 'hi_print_int' ----
+                //
+                // 兜 `hi_print_int` 的后果是把聚合塞进 `hi_int` 形参：C 侧报的是
+                // ABI 类型错（离根因两跳），而「这个类型还没有打印器」才是真话。
+                // 尤其 `Math.primes` / `Iter.repeat` 这类返回 `hi_ilist` 的内建：
+                // 解释器印的是 `<iter #N>`（分配序号，**不可复现**），补一条列表
+                // 打印器会得到「能编过、与基准不同」——比明确报错更糟。
+                Some(other) => {
+                    return Err(format!(
+                        "ir_to_c 还不能直接打印 `{owner}.{name}` 的返回值（C 类型 {other}）——\
+                         请先 `let v = {owner}.{name}(…)` 再 `print(v)`，或用 switch 取出载荷"
+                    ))
+                }
+                None => {
+                    return Err(format!(
+                        "ir_to_c 无法判断内建 `{owner}.{name}` 的返回类型，不能直接打印它"
+                    ))
+                }
             },
             // `??` 的结果类型 = 左侧可选值的载荷类型（左值非可选时就是左值本身）。
             // 以前这里只看**右值是不是文本**，于是 `f() ?? 0`（f 返回 `Text?`）
@@ -5144,6 +5117,77 @@ impl Generator {
             other => return Err(format!("ir_to_c 没有可选值 {other} 的打印器")),
         };
         Ok(format!("{printer}({code}); hi_nl();"))
+    }
+
+    /// 结果聚合 → 一条完整的打印语句。`None` = 这个 C 类型不是结果聚合。
+    ///
+    /// **载荷怎么拆由 `result_payload_ctype` 决定，这里不另列一张表。**
+    /// 那一张表是「结果聚合 → Ok 载荷 C 类型」的唯一事实源：`hi_slist_result` 的
+    /// 载荷是 `hi_slist`（结构体，要拆 len / items）、`hi_dt_result` 是
+    /// `hi_datetime`（要拆 unix_millis / offset_minutes）、`hi_regex_result` 是
+    /// `hi_regex *`（运行时**没有**打印器）。以前每个打印分支各自 `match` 一遍
+    /// 聚合名，于是每加一种聚合就要在四五个地方各补一条——`hi_dt_result` 与
+    /// `hi_regex_result` 就各漏了一次，漏的那一处落进 `_ => "hi_print_int"`，
+    /// 产物是 `hi_print_int(hi_time_parse(...))`，clang 报
+    /// 「passing 'hi_dt_result' to parameter of incompatible type 'hi_int'」。
+    ///
+    /// 现在判据只有「是不是结果聚合」（`is_result_type`）+ 载荷表，
+    /// 漏登记的表现是**生成期的可读报错**，不是 clang 的 ABI 报错。
+    ///
+    /// `bool_payload` / `duration_payload` 只对 `hi_result` 有意义——
+    /// `Result<Boolean, …>` 与 `Result<Duration, …>` 的 C 聚合都是 `hi_result`
+    /// （载荷与 `hi_int` 同形），语义却不同，只能靠**声明类型**（调用方判）区分。
+    fn result_print_statement(
+        &self,
+        ctype: &str,
+        code: &str,
+        bool_payload: bool,
+        duration_payload: bool,
+    ) -> Result<String, String> {
+        if !Self::is_result_type(ctype) {
+            return Err(format!("ir_to_c 的内部判据不一致：{ctype} 不是结果聚合"));
+        }
+        let payload = Self::result_payload_ctype(ctype);
+        match (ctype, payload) {
+            // `Result<Boolean, …>` / `Result<Duration, …>`：同一个 C 聚合，两种语义。
+            ("hi_result", _) if bool_payload => Ok(format!(
+                "hi_print_bool_result_fields({code}.is_err, {code}.value, {code}.error); hi_nl();"
+            )),
+            ("hi_result", _) if duration_payload => Ok(format!(
+                "hi_print_duration_result_fields({code}.is_err, {code}.value, {code}.error); hi_nl();"
+            )),
+            ("hi_result", _) => Ok(format!(
+                "hi_print_result_fields({code}.is_err, {code}.value, {code}.error); hi_nl();"
+            )),
+            ("hi_fresult", _) => Ok(format!(
+                "hi_print_fresult_fields({code}.is_err, {code}.value, {code}.error); hi_nl();"
+            )),
+            ("hi_str_result", _) => Ok(format!(
+                "hi_print_str_result_fields({code}.is_err, {code}.value, {code}.error); hi_nl();"
+            )),
+            // 字段名是 `text` 而不是 `value`（0034 §1），且 Err 侧还有 path / position。
+            ("hi_json_str_result", _) => Ok(format!(
+                "hi_print_json_str_result_fields({code}.is_err, {code}.text, {code}.error); hi_nl();"
+            )),
+            ("hi_json_result", _) => Ok(format!(
+                "hi_print_json_result_fields({code}.is_err, {code}.value, {code}.error); hi_nl();"
+            )),
+            // 载荷是结构体：运行时只收拆开的 len / items。
+            ("hi_slist_result", _) => Ok(format!(
+                "hi_print_slist_result_fields({code}.is_err, {code}.value.len, {code}.value.items, {code}.error); hi_nl();"
+            )),
+            // 载荷是 `hi_datetime`：运行时只收拆开的两个标量。
+            ("hi_dt_result", _) => Ok(format!(
+                "hi_print_dt_result_fields({code}.is_err, {code}.value.unix_millis, {code}.value.offset_minutes, {code}.error); hi_nl();"
+            )),
+            // 正则对象没有打印语义（见 `regex_print_semantics` 的报告结论）：
+            // 解释器印的是 `<regex #N>`，N 是**分配序号**，同一份源码跑两次就变。
+            // 那是不可复现的基准，不拿它当三路判据——这里明确拒绝，
+            // 让用户看到「先 switch 取出载荷」而不是 clang 的类型错。
+            _ => Err(format!(
+                "ir_to_c 还不能打印结果聚合 {ctype}（运行时没有对应的 `hi_print_*_result_fields` 入口）——请先用 switch 取出载荷"
+            )),
+        }
     }
 
     /// 用户函数在产物里的名字：**只做精确查表**。
