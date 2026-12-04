@@ -2264,13 +2264,59 @@ impl Generator {
                             .filter(|global| matches!(global.ty, crate::ir::Ty::Nullable(_)))
                             .map(|global| self.param_ctype(global.ty.clone()))
                     });
-                // 第三个实参传 `None`：这条路径是**顶层 `let`**（MIR 里落成 `Assign`），
-                // 全局的 C 类型在 `emit_module_globals` 里按 `GlobalVar.ty` 独立定型、
-                // 且提升后的 static 也按那份类型声明。这里若让「文本列表反超」生效，
-                // 就会得到「static 声明 hi_ilist + 赋值 hi_slist」的**类型不符初始化**。
-                // 顶层 `[s]` 本批不修，所以这一格刻意不开放。
-                if let Some(ty) = self.keep_nullable(*slot, self.slot_ctype(mir_ty, Some(value), None)) {
-                    self.slot_types.insert(slot.0, ty);
+                // 提升成 `static` 的全局（`emit_module_globals` 那条路径）**不在这一格
+                // 开放反超**：它的 C 类型是模块层按 `GlobalVar.ty`（`Self::ctype`）
+                // 独立定型的，例如无注解的 `let xs = [s]` 是 `static hi_int xs;`。
+                // 这里让槽类型反超成 `hi_slist` 并不能修好它，只会把「声明一种类型、
+                // 初始化另一种类型」挪个地方——宁可继续报错，也不制造新的静默路径。
+                let hoisted = self.hoisted.iter().any(|(_, n)| *n == name);
+                // 第三个实参是**声明注解**（与 `Stmt::Decl` 传 `Some(Stmt::Decl.ty)`
+                // 是同一件事）：`Stmt::Assign` 自己没有 `ty` 字段，顶层 `let` / `var`
+                // 的注解只在 `mir.globals` 的 `GlobalVar.ty` 上。
+                //
+                // 但 `GlobalVar.ty` 在**无注解**时被下降阶段按初值形状补过
+                // （`lower.rs:933-940`），所以不能直接当注解用——先过
+                // `top_level_annotation`：声明类型与发射形态矛盾时判定为「补出来的形状」，
+                // 返回 `Ty::Unknown` 让 `slot_ctype` 的发射期反超生效。
+                //
+                // **重新赋值不查注解**（该槽已在 `self.declared` 里）：那条路径的
+                // 存储类型在声明点就定死了，由下面的 `keep_storage` 保持。
+                let declared_ty = if self.declared.contains(&slot.0) || hoisted {
+                    None
+                } else {
+                    mir.globals
+                        .iter()
+                        .find(|global| global.slot == *slot)
+                        .map(|global| self.top_level_annotation(global.ty.clone(), Some(value)))
+                };
+                if let Some(ty) = self.keep_nullable(
+                    *slot,
+                    self.slot_ctype(mir_ty, Some(value), declared_ty.as_ref()),
+                ) {
+                    // **重新赋值不改写容器槽的存储类型。**
+                    //
+                    // C 变量的类型在声明点就定死了，后续赋值只能往里写同形值。而
+                    // `Assign` 拿到的 MIR 类型会被 `lower::fill_slot_types` 的第二遍
+                    // 按**最后一次赋值的初值形态**重写：`var xs = ["a"]` + `xs = [s]`
+                    // 里 `[s]` 的首元素是读槽（`literal_init_ty` 给不出元素类型 →
+                    // 兜底 `List<Int>`），于是 `hi_ilist` 反超了声明点的 `hi_slist`。
+                    // 值本身仍是 `hi_slist`（`emit_list` 按 `list_kind` 发），
+                    // 于是打印分派经 `slot_print_type` 挑中 `hi_print_ilist`——
+                    // 能编译、值错。
+                    //
+                    // 判据只用 `container_length_ctype`（列表 / Map 这些**容器槽**；
+                    // 与 `.length` 的判据同一份）。标量不走这条：
+                    // `var c = false` 之后 `c = 5` 的「当前值语义」由 `slot_kinds`
+                    // 管（`note_value_kind` 在下面照旧执行），`slot_types` 不参与那件事。
+                    let keep_storage = self.declared.contains(&slot.0)
+                        && self
+                            .slot_types
+                            .get(&slot.0)
+                            .map(|existing| Self::container_length_ctype(existing))
+                            .unwrap_or(false);
+                    if !keep_storage {
+                        self.slot_types.insert(slot.0, ty);
+                    }
                 }
                 self.record_map_value(*slot, mir);
                 self.note_record_list_element(*slot, mir, Some(value));
@@ -2292,7 +2338,6 @@ impl Generator {
                 if matches!(value, Value::Closure { .. }) && !self.capturing_closures {
                     return Ok(());
                 }
-                let hoisted = self.hoisted.iter().any(|(_, n)| *n == name);
                 if !hoisted && self.declared.insert(slot.0) {
                     let ctype = self
                         .slot_types
@@ -5719,6 +5764,39 @@ impl Generator {
         }
     }
 
+    /// 顶层绑定的「声明注解」证据。
+    ///
+    /// `GlobalVar.ty` **不等于**用户写下的注解：无注解时下降阶段会用
+    /// `literal_init_ty` 按初值形状补上（`lower.rs:933-940`），而它对列表只看
+    /// **首元素是不是字面量**——首元素是读槽 / 调用 / 字段时一律兜底 `Ty::Int`。
+    /// 于是 `let xs = [s]` 的 `GlobalVar.ty` 与用户真写了 `let xs: List<Integer>`
+    /// 同形（都是 `List<Int>`）——**「注解是否存在」在 MIR 里已经丢了**。
+    ///
+    /// 所以这里不猜注解，而是拿「声明类型」和**发射形态**（`list_ctype`，与
+    /// `emit_list` 同一份判据）对一下：
+    ///
+    /// - 一致 → 这个类型可信（注解本来就与初值吻合，或补出来的形状正好也是它）；
+    /// - 矛盾 → 只可能是补出来的形状。用户真写矛盾的注解时 `check` 会先拒：
+    ///   `let xs: List<Integer> = [s]` 报「xs 标注为 List<Integer>，初值是
+    ///   List<Text>」（实测 exit=1），根本到不了代码生成。此时交回 `slot_ctype`
+    ///   的发射期反超，产物才能编过、且与解释器逐字节一致。
+    ///
+    /// 只认 `Ty::List`：其它形态没有「一个 Ty 多种 C 表示」的问题（Map / 记录
+    /// 各只有一种表示），标量的形状推断与发射形态必然一致。
+    fn top_level_annotation(&self, ty: crate::ir::Ty, init: Option<&Value>) -> crate::ir::Ty {
+        let crate::ir::Ty::List(_) = &ty else {
+            return ty;
+        };
+        let Some(Value::List { items, .. }) = init else {
+            return ty;
+        };
+        let declared = self.param_ctype(ty.clone());
+        match self.list_ctype(items) {
+            Some(emitted) if emitted != declared => crate::ir::Ty::Unknown,
+            _ => ty,
+        }
+    }
+
     /// `declared` 是 AST 上的**声明注解类型**（`Stmt::Decl.ty`），只用于下面那条
     /// 「文本列表反超」——它必须能区分「用户写了 `List<Integer>`」与「用户什么都没写」。
     /// 顶层 `let` 走 `Stmt::Assign`，那里传 `None`。
@@ -5780,9 +5858,17 @@ impl Generator {
         // 3. 初值是列表字面量，且 `list_kind` 判成 `Texts`——那正是 `emit_list`
         //    发出 `hi_slist` 的唯一判据（不是另推一套，见 `list_kind` 的注释）。
         //
-        // 作用域：形参 / 返回值 / 记录字段根本不经过本函数；顶层 `let` 走
-        // `Stmt::Assign`（那里 `declared` 传 `None`）与 `emit_module_globals`
-        // 的独立定型。所以这条只落在**函数体内的 `let` 声明**上。
+        // 作用域：形参 / 返回值 / 记录字段根本不经过本函数。两条声明路径都要覆盖：
+        //
+        // - 函数体内的 `let`：`Stmt::Decl`，`declared` 就是 `Stmt::Decl.ty`
+        //   （无注解就是 `Ty::Unknown`，没有被任何东西补过）；
+        // - 顶层 `let` / `var`：`Stmt::Assign`，`declared` 由 `mir.globals` 的
+        //   `GlobalVar.ty` 经 `top_level_annotation` 换算（那张表在无注解时被
+        //   `lower.rs:933-940` 按初值形状补过，与发射形态矛盾时换算成 `Ty::Unknown`）。
+        //
+        // **例外**是「提升成 `static` 的全局」与「重新赋值」：前者的 C 类型由
+        // `emit_module_globals` 按 `GlobalVar.ty` 独立定型（反超只会把类型不符挪
+        // 个地方），后者本来就不该改存储类型——两处调用点都传 `None`。
         if mir_ty.as_deref() == Some("hi_ilist")
             && matches!(declared, Some(crate::ir::Ty::Unknown))
         {
