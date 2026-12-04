@@ -5300,6 +5300,64 @@ fn list_literals_with_runtime_elements_run_three_way() {
     run_three_way("list-literals-runtime-elements", LIST_LITERAL_WITH_RUNTIME_ELEMENTS);
 }
 
+/// 顶层绑定的文本列表与容器槽的重新赋值。
+///
+/// 三处曾是 C 侧独有的硬编译错误（LLVM 一直能跑）：
+/// - 顶层 `let xs = [s]` / `var xs = [s]`：生成 `hi_ilist xs = … hi_slist …`；
+/// - `var xs = ["a"]` 之后 `xs = [s]`：声明对，但赋值把 `slot_types` 重写成
+///   `hi_ilist`，打印选成 `hi_print_ilist`。
+///
+/// 两条规则：①容器槽的**存储类型**不被赋值改写（`slot_kinds` 管标量值语义，
+/// 两者不是一回事）；②顶层没有注解时，`GlobalVar.ty` 已被 `lower` 用
+/// `literal_init_ty` 补成 `List(Int)`，与用户真写 `List<Integer>` 同形——所以
+/// 不能靠「ty 是不是 Unknown」判注解，改成「声明类型 vs 发射形态对账」，对不上
+/// 才当它是补出来的。用户真写矛盾注解会被 checker 先拒（本用例第三条钉这个）。
+const TOP_LEVEL_LIST_BINDING: &str = r#"
+let s = "hi"
+let xs = [s]
+print(xs)
+print(xs.length)
+
+var t = "a"
+var ys = [t]
+print(ys)
+
+let n = 2
+let ints = [n]
+print(ints)
+
+let literals = ["a", "b"]
+print(literals)
+"#;
+
+#[test]
+fn top_level_list_binding_runs_three_way() {
+    let expected = henosis::eval::run(TOP_LEVEL_LIST_BINDING).expect("解释器执行失败");
+    assert_eq!(expected, "[hi]\n1\n[a]\n[2]\n[a, b]\n", "顶层列表绑定的解释器基准变了");
+    run_three_way("top-level-list-binding", TOP_LEVEL_LIST_BINDING);
+}
+
+/// 容器槽的重新赋值不改变存储类型；标量槽的「当前值语义」照旧跟着赋值走。
+const CONTAINER_SLOT_REASSIGN: &str = r#"fn main() {
+    var xs = ["a"]
+    let s = "hi"
+    xs = [s]
+    print(xs)
+    print(xs.length)
+    var ints = [1]
+    ints = [2, 3]
+    print(ints)
+    var c = false
+    c = 5
+    print(c)
+}"#;
+
+#[test]
+fn container_slot_reassignment_keeps_its_storage_type() {
+    let expected = henosis::eval::run(CONTAINER_SLOT_REASSIGN).expect("解释器执行失败");
+    assert_eq!(expected, "[hi]\n1\n[2, 3]\n5\n", "容器槽重新赋值的解释器基准变了");
+    run_three_way("container-slot-reassign", CONTAINER_SLOT_REASSIGN);
+}
 /// `Json.of(列表)`：`%hi_ilist`（整数）与 `%hi_slist`（文本）两种列表转 JSON 数组。
 ///
 /// 这是「文档承诺、C 能跑、LLVM 不行」清单上的最后一个成员。C 侧用
