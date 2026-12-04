@@ -3202,7 +3202,11 @@ impl Generator {
                 // 值表达式外层再包一层括号——旧路径 `hi_ctval_N = ((3 * 4))` 是双括号。
                 let inner = self.emit_value(value)?;
                 let value_code = format!("({inner})");
-                Ok(format!("({{ static int {done} = 0; static hi_int {slot}; if (!{done}) {{  {body}{slot} = {value_code}; {done} = 1; }} {slot}; }})"))
+                // **槽必须按值的真实 C 类型定型**，不能写死 `hi_int`（ADR 0036 §3.3 第一条）：
+                // `comptime { 1.5 + 1.7 }` 会被截成 `3` 再印成 `3.0`（静默错值），
+                // `comptime { "a" + "b" }` 则是「pointer to integer」编不过。
+                let slot_ty = self.comptime_slot_ctype(value)?;
+                Ok(format!("({{ static int {done} = 0; static {slot_ty} {slot}; if (!{done}) {{  {body}{slot} = {value_code}; {done} = 1; }} {slot}; }})"))
             }
             // `quote { ... }` 的产物是**块内**的源码文本（0026），C 里就是字符串字面量。
             // `text` 是含 `quote { … }` 外壳的源码切片，要剥掉外壳与两侧空白。
@@ -7081,6 +7085,42 @@ impl Generator {
             }
             format!("ir_to_c 无法判断该值的 C 类型（生成侧需要它来选类型 / 打印器）：{value:?}")
         })
+    }
+
+    /// `comptime { … }` 缓存槽（`hi_ctval_N`）的 C 类型（0026 / ADR 0036 §3.3）。
+    ///
+    /// **槽的类型必须是 `emit_value(value)` 真实产出的类型**。以前这里写死 `hi_int`，
+    /// 后果分两种：
+    ///
+    /// - **静默错值**：`comptime { 1.5 + 1.7 }` 生成 `static hi_int hi_ctval_1; … hi_ctval_1 = (3.2)`
+    ///   —— 赋值处截成 `3`，打印成 `3.0`（解释器 / LLVM 都是 `3.2`）。
+    ///   整数形式的浮点结果（`comptime { 1.5 + 2.5 }`）会**假绿**：4.0 截成 4 再转回浮点仍是 4.0。
+    /// - **编不过**：`comptime { "a" + "b" }` 是「incompatible pointer to integer conversion」。
+    ///
+    /// 判据取 `print_ctype`——它按**发射形态**给类型（列表走 `list_kind`，与 `emit_list`
+    /// 的产物一一对应；其余走 `value_ctype_opt`），与打印分派同源，所以「槽的声明类型」
+    /// 与「打印器认的类型」不会各说一套（用 `value_ctype_opt` 判文本列表会得到 `hi_ilist`，
+    /// 而 `emit_list` 发的是 `hi_slist`）。
+    ///
+    /// **落不成 `static` 的类型一律明确报错，绝不退回 `hi_int`**（那正是本函数要消灭的错值）：
+    ///
+    /// | 情形 | 判据 |
+    /// |---|---|
+    /// | 推不出类型（裸 `null` / 元组 / 无捕获闭包的名字 / 区间） | `print_ctype` 给 `None` |
+    /// | `void`（值位置上的无返回值调用） | `static void x;` 是非法 C |
+    /// | 带数组 / 函数声明符的写法（含 `[` / `(`） | `static <那种类型> x;` 落不下来；现有 `value_ctype_opt` 只产出 typedef 名与指针（`const char*` / `hi_json *`），这条只防将来加形态时静默写坏 |
+    fn comptime_slot_ctype(&self, value: &Value) -> Result<String, String> {
+        let Some(ty) = self.print_ctype(value) else {
+            return Err(format!(
+                "ir_to_c 无法确定 `comptime` 缓存槽的 C 类型（不许退回 hi_int：那会静默截断或让文本 / 聚合类型编不过）：{value:?}"
+            ));
+        };
+        if ty == "void" || ty.contains('[') || ty.contains('(') {
+            return Err(format!(
+                "ir_to_c 不能把类型 `{ty}` 落成 `comptime` 的 static 缓存槽：{value:?}"
+            ));
+        }
+        Ok(ty)
     }
 
     /// 分支条件（**模式命中判据的唯一判决点**之一，另一处是
