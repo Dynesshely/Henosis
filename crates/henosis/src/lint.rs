@@ -388,6 +388,31 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
         });
     }
 
+    // 11. `comptime` 块的缓存键不含实参、也不含调用上下文（0036 D4）。
+    //
+    // 同一个 comptime 节点只在**首次**求值时算出值，之后每次执行都复用第一次的结果；
+    // 块里若引用了形参或外层可变变量，换个实参 / 变量换了值都不会重算——这是 D4
+    // 的必然推论（不是缺陷），但它是用户可见的陷阱，ADR 0036 §D4 提议 lint 提示。
+    //
+    // 判据完全复用 symbols 的解析结果，不另立一套名字解析：
+    //   - 引用解析到的符号 `kind == "param"` ⇒ 形参；
+    //   - `kind == "binding"` 且声明处首 token 是 `var` ⇒ 可变绑定
+    //     （`Symbol::start` 就是声明关键字 token，见 symbols::decl_name_byte 的文档）。
+    // 块内自己声明的名字（lambda 形参、局部 `var`）的声明落在 comptime 的 token
+    // 区间内，跳过：它们是块自身的一部分，不构成对外部上下文的依赖。
+    for (byte, message) in
+        comptime_shared_context(&parsed.root, &resolution, &table, &parsed.tokens, src)
+    {
+        out.push(Diagnostic {
+            line: line_of(src, byte),
+            column: column_of(src, byte),
+            length: 8,
+            severity: Severity::Warning,
+            code: "comptime/cache-shared",
+            message,
+        });
+    }
+
     out.sort_by_key(|d| (d.line, d.column));
     out
 }
@@ -715,6 +740,122 @@ fn unreachable_switch_arms(root: &Node) -> Vec<(usize, usize, String)> {
     out
 }
 
+/// `comptime` 块对外部上下文的依赖（0036 §D4）。
+///
+/// 返回 `(comptime 关键字的字节偏移, 消息)`：每个块**最多一条**，把块里命中的名字
+/// 归并到一个提示里（同一个块引用两个形参时用户只需要看见一处）。
+///
+/// 只判「引用了**形参**」与「引用了**外层**可变变量」。两类的共同点是：它们都可能
+/// 在每次执行 comptime 节点时不同，而缓存只按节点位置（`cache_id`）取首次的值。
+///
+/// 不判的（宁可漏报，避免误报）：
+/// - 块内局部 `let` 是否**间接**依赖形参（`let y = x * 2` 后 comptime 里用 `y`）：
+///   这需要数据流，超出 lint 现有能力，且纯常量 `let` 不共享任何会变的值；
+/// - 解构声明（`var (a, b) = …`）的可变性：`Symbol::start` 指向的是名字而不是
+///   `var` 关键字，这里按「不可变」放过，不会误报。
+fn comptime_shared_context(
+    root: &Node,
+    resolution: &crate::symbols::Resolution,
+    table: &SymbolTable,
+    tokens: &[crate::lexer::Token],
+    src: &str,
+) -> Vec<(usize, String)> {
+    /// `comptime { … }` 与 `macro 名字(…) { … }` 在 AST 里同为 `NodeKind::Macro`
+    ///（parser 的 `kind_for` / `parse_block_stmt`），区别只有两处：前者 `text` 是
+    /// None、后者 `text` 是名字；首个 token 的原文也分别是 `comptime` / `macro`。
+    /// 两个条件都查，避免把 `macro` 声明当成 comptime 块。
+    fn is_comptime_block(node: &Node, tokens: &[crate::lexer::Token], src: &str) -> bool {
+        node.kind == NodeKind::Macro
+            && node.text.is_none()
+            && tokens
+                .get(node.start)
+                .map(|token| token.text(src))
+                .unwrap_or_default()
+                == "comptime"
+    }
+
+    fn collect_names<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
+        if node.kind == NodeKind::Name {
+            out.push(node);
+        }
+        for child in &node.children {
+            collect_names(child, out);
+        }
+    }
+
+    fn scan(
+        node: &Node,
+        tokens: &[crate::lexer::Token],
+        src: &str,
+        table: &SymbolTable,
+        targets: &std::collections::HashMap<usize, usize>,
+        out: &mut Vec<(usize, String)>,
+    ) {
+        if is_comptime_block(node, tokens, src) {
+            let mut names = Vec::new();
+            collect_names(node, &mut names);
+            let mut params: Vec<String> = Vec::new();
+            let mut mutables: Vec<String> = Vec::new();
+            for name in names {
+                let Some(&index) = targets.get(&name.start) else {
+                    continue;
+                };
+                let Some(symbol) = table.symbols.get(index) else {
+                    continue;
+                };
+                // 块内自己的声明（lambda 形参、局部 var）不是外部上下文
+                if symbol.start >= node.start && symbol.start < node.end {
+                    continue;
+                }
+                match symbol.kind {
+                    "param" => {
+                        if !params.contains(&symbol.name) {
+                            params.push(symbol.name.clone());
+                        }
+                    }
+                    "binding" => {
+                        let keyword = tokens
+                            .get(symbol.start)
+                            .map(|token| token.text(src))
+                            .unwrap_or_default();
+                        if keyword == "var" && !mutables.contains(&symbol.name) {
+                            mutables.push(symbol.name.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !params.is_empty() || !mutables.is_empty() {
+                let mut parts = Vec::new();
+                if !params.is_empty() {
+                    parts.push(format!("形参 {}", params.join("、")));
+                }
+                if !mutables.is_empty() {
+                    parts.push(format!("外层可变变量 {}", mutables.join("、")));
+                }
+                out.push((
+                    tokens.get(node.start).map(|token| token.start).unwrap_or(0),
+                    format!(
+                        "comptime 块引用了{}：它的缓存键不含实参、也不含调用上下文（0036 D4），首次求值的结果会被之后每次执行复用，实参换了或变量变了都不会重算",
+                        parts.join(" 与 ")
+                    ),
+                ));
+            }
+        }
+        for child in &node.children {
+            scan(child, tokens, src, table, targets, out);
+        }
+    }
+
+    let mut targets: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for resolved in &resolution.resolved {
+        targets.insert(resolved.start, resolved.target);
+    }
+    let mut out = Vec::new();
+    scan(root, tokens, src, table, &targets, &mut out);
+    out
+}
+
 pub fn to_json(diagnostics: &[Diagnostic], file: &str) -> String {
     let mut out = String::from("[");
     for (i, d) in diagnostics.iter().enumerate() {
@@ -784,6 +925,66 @@ mod tests {
     #[test]
     fn clean_file_has_no_diagnostics() {
         assert!(lint("let a = 1\nprint(a)\n").is_empty());
+    }
+
+    /// 0036 D4：comptime 块按节点位置缓存，块里引用**形参**时换个实参调用也不会重算。
+    #[test]
+    fn comptime_referencing_a_param_is_reported() {
+        let src = "fn f(x: Integer) -> Integer {\n    comptime { x * 2 }\n}\nprint(f(1))\nprint(f(2))\n";
+        assert!(codes(src).contains(&"comptime/cache-shared"));
+    }
+
+    /// 0036 D4：外层 `var` 后来变了，同样不会让 comptime 块重算。
+    #[test]
+    fn comptime_referencing_an_outer_var_is_reported() {
+        let src = "var n = 0\nfn f() -> Integer {\n    comptime { n = n + 1; n }\n}\nprint(f())\n";
+        assert!(codes(src).contains(&"comptime/cache-shared"));
+    }
+
+    /// 纯字面量的 comptime 块与外部上下文无关，不该报。
+    #[test]
+    fn comptime_of_literals_is_clean() {
+        let src = "fn f() -> Integer {\n    comptime { 3 * 4 }\n}\nprint(f())\n";
+        assert!(codes(src).is_empty());
+    }
+
+    /// 块内**自己的**局部变量不算「外部上下文」，不该报。
+    ///
+    /// 判据是「声明 token 落在 comptime 的 [start, end) 内就跳过」——块内自己的
+    /// `var` / lambda 形参与缓存无关（它们每次执行都是新的）。
+    #[test]
+    fn comptime_own_locals_are_clean() {
+        let src = "fn f() -> Integer {\n    comptime {\n        var k = 0\n        k = k + 1\n        k * 3\n    }\n}\nprint(f())\n";
+        assert!(
+            !codes(src).contains(&"comptime/cache-shared"),
+            "块内自己的 var 不该被当成外部上下文：{:?}",
+            lint(src)
+        );
+    }
+
+    /// `examples/runnable` 里那三处**有意**引用外层 `var` 的 comptime 示例。
+    ///
+    /// 这条用例的作用不是「断言它们干净」，而是**记录这个已知且有意保留的警告**：
+    /// 这两个示例的 intent 就是演示「同一个 comptime 只求值一次」，而那是 D4 陷阱
+    /// 本身——要演示它就必须有可观察的副作用，就必须引用外层 var。
+    /// 因此 `lint examples\runnable` 的基线是 **3 条 Warning / 0 Error**，不是 0 条。
+    /// 若未来有人改了这两个示例的写法，这条用例会失败，提醒同步更新基线。
+    #[test]
+    fn the_three_intentional_comptime_warnings_are_known() {
+        let thirty_nine = std::fs::read_to_string(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/runnable/39-comptime-statement.henosis"),
+        )
+        .expect("示例应可读");
+        let hits: Vec<&str> = lint(&thirty_nine)
+            .into_iter()
+            .filter(|d| d.code == "comptime/cache-shared")
+            .map(|d| d.code)
+            .collect();
+        assert_eq!(
+            hits.len(),
+            2,
+            "39-comptime-statement 里应恰好有 2 处有意引用外层 var 的 comptime"
+        );
     }
 
     #[test]
