@@ -5234,6 +5234,40 @@ fn bare_name_binding_patterns_run_three_way() {
     run_three_way("bare-name-bind", BARE_NAME_BIND_PATTERNS);
 }
 
+/// `Json.of(列表)`：`%hi_ilist`（整数）与 `%hi_slist`（文本）两种列表转 JSON 数组。
+///
+/// 这是「文档承诺、C 能跑、LLVM 不行」清单上的最后一个成员。C 侧用
+/// `hi_json_new_array(len)` + `for` 循环 `hi_json_array_set`；LLVM 侧原来在
+/// `build_json_tree` 的 match 里**根本没有列表分支**，直接落到最后的 `other =>` 报错
+/// ——所以「缺循环构树」这个说法指的是缺一段发循环的代码，不是难。
+///
+/// 只覆盖 C 侧也认的两种列表：`%hi_vlist` / `%hi_rlist` / `%hi_entries` 在 C 侧同样
+/// 报错，LLVM 单方面接受会变成「C 编不过、LLVM 编得过」的三路分叉，比两边都不行更糟。
+const JSON_OF_LIST: &str = r#"fn main() {
+    print(Json.of([1, 2, 3]))
+    print(Json.of([]))
+    print(Json.of([1]))
+    print(Json.of(["a", "b"]))
+    print(Json.of([1, 2]) == Json.of([1, 2]))
+    print(Json.of([1, 2]) == Json.of([2, 1]))
+    print(Json.stringify(Json.of([1, 2])))
+    print(Json.of(1))
+    print(Json.of("x"))
+    print(Json.of(null))
+}
+"#;
+
+#[test]
+fn json_of_list_runs_three_way() {
+    let expected = henosis::eval::run(JSON_OF_LIST).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "[1, 2, 3]\n[]\n[1]\n[a, b]\ntrue\nfalse\nOk([1,2])\n1\nx\nnull\n",
+        "Json.of(列表) 的解释器基准变了"
+    );
+    run_three_way("json-of-list", JSON_OF_LIST);
+}
+
 /// `Json == Json` / `!=` 是**深比较**，不是指针比较。
 ///
 /// 解释器比的是 `Value::Json(Rc<Json>)` 的 `PartialEq`，`Rc` 比被指向的值——
