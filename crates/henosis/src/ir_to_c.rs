@@ -2129,7 +2129,10 @@ impl Generator {
                         crate::ir::Ty::Nullable(_) => Some(self.param_ctype(ty.clone())),
                         _ => None,
                     });
-                if let Some(ty) = self.keep_nullable(*slot, self.slot_ctype(mir_ty, init.as_ref())) {
+                // 第三个实参是**声明注解**（`Stmt::Decl.ty`）：只给 `slot_ctype` 里那条
+                // 「文本列表反超」用来区分「用户写了 `List<Integer>`」与「没写注解」。
+                if let Some(ty) = self.keep_nullable(*slot, self.slot_ctype(mir_ty, init.as_ref(), Some(ty)))
+                {
                     self.slot_types.insert(slot.0, ty);
                 }
                 self.names.insert(slot.0, name.clone());
@@ -2261,7 +2264,12 @@ impl Generator {
                             .filter(|global| matches!(global.ty, crate::ir::Ty::Nullable(_)))
                             .map(|global| self.param_ctype(global.ty.clone()))
                     });
-                if let Some(ty) = self.keep_nullable(*slot, self.slot_ctype(mir_ty, Some(value))) {
+                // 第三个实参传 `None`：这条路径是**顶层 `let`**（MIR 里落成 `Assign`），
+                // 全局的 C 类型在 `emit_module_globals` 里按 `GlobalVar.ty` 独立定型、
+                // 且提升后的 static 也按那份类型声明。这里若让「文本列表反超」生效，
+                // 就会得到「static 声明 hi_ilist + 赋值 hi_slist」的**类型不符初始化**。
+                // 顶层 `[s]` 本批不修，所以这一格刻意不开放。
+                if let Some(ty) = self.keep_nullable(*slot, self.slot_ctype(mir_ty, Some(value), None)) {
                     self.slot_types.insert(slot.0, ty);
                 }
                 self.record_map_value(*slot, mir);
@@ -5711,7 +5719,15 @@ impl Generator {
         }
     }
 
-    fn slot_ctype(&self, mir_ty: Option<String>, init: Option<&Value>) -> Option<String> {
+    /// `declared` 是 AST 上的**声明注解类型**（`Stmt::Decl.ty`），只用于下面那条
+    /// 「文本列表反超」——它必须能区分「用户写了 `List<Integer>`」与「用户什么都没写」。
+    /// 顶层 `let` 走 `Stmt::Assign`，那里传 `None`。
+    fn slot_ctype(
+        &self,
+        mir_ty: Option<String>,
+        init: Option<&Value>,
+        declared: Option<&crate::ir::Ty>,
+    ) -> Option<String> {
         let inferred = init.and_then(|init| self.infer_value_ctype(init));
         // **无标注槽不许把「可空来源」反推成裸载荷。**
         //
@@ -5738,6 +5754,42 @@ impl Generator {
                 && matches!(mir, "hi_ilist" | "hi_slist")
             {
                 return Some(inferred.to_string());
+            }
+        }
+        // **文本列表：MIR 的粗兜底被发射形态反超。**
+        //
+        // `let s = "hi"  let xs = [s]` 在 MIR 里的槽类型是 `List<Integer>`——
+        // `lower::fill_slot_types` 第二遍用 `literal_init_ty` 看初值，首元素是
+        // `Load(槽)`（非常量）时给不出元素类型，兜底 `Int`（`lower.rs:5341-5345`）。
+        // 而 `emit_list` 按 `list_kind` 判成 `Texts`，发的是
+        // `({ const char* hi_t1[] = { s }; hi_slist_clone_fields(1, hi_t1); })`。
+        // 不反超就是：
+        //
+        //     hi_ilist xs = ({ … hi_slist_clone_fields(1, hi_t1); });
+        //     error: initializing 'hi_ilist' with an expression of incompatible
+        //            type 'hi_slist'
+        //
+        // 与 `ir_to_llvm::emit_decl`（`ir_to_llvm.rs:2839-2850`）里
+        // `%hi_ilist` → `%hi_slist` 那条**同一口径**：推断可以反超 MIR 的粗兜底，
+        // 因为「值是什么形态」是**发射时**的事实。三条同时成立才生效：
+        //
+        // 1. MIR 说是 `hi_ilist`（那只是兜底，不是精确信息）；
+        // 2. **声明上没有类型注解**（`declared` 为 `Unknown`）——写下来的
+        //    `List<Integer>` 是用户的事实，不许被这条盖掉，否则
+        //    `let xs: List<Integer> = [s]` 会静默变成文本列表；
+        // 3. 初值是列表字面量，且 `list_kind` 判成 `Texts`——那正是 `emit_list`
+        //    发出 `hi_slist` 的唯一判据（不是另推一套，见 `list_kind` 的注释）。
+        //
+        // 作用域：形参 / 返回值 / 记录字段根本不经过本函数；顶层 `let` 走
+        // `Stmt::Assign`（那里 `declared` 传 `None`）与 `emit_module_globals`
+        // 的独立定型。所以这条只落在**函数体内的 `let` 声明**上。
+        if mir_ty.as_deref() == Some("hi_ilist")
+            && matches!(declared, Some(crate::ir::Ty::Unknown))
+        {
+            if let Some(Value::List { items, .. }) = init {
+                if matches!(self.list_kind(items), ListKind::Texts) {
+                    return Some("hi_slist".to_string());
+                }
             }
         }
         match (mir_ty, inferred) {
@@ -5820,7 +5872,10 @@ impl Generator {
             return Ok("hi_result".to_string());
         }
         if !matches!(declared, crate::ir::Ty::Unknown) {
-            if let Some(ty) = self.slot_ctype(Some(self.param_ctype(declared.clone())), init) {
+            // 注解是写下来的事实：第三个实参原样交下去，让「文本列表反超」只在
+            // 声明为 `Unknown` 时生效（这里 `declared` 已知不是 `Unknown`）。
+            if let Some(ty) = self.slot_ctype(Some(self.param_ctype(declared.clone())), init, Some(declared))
+            {
                 return Ok(ty);
             }
         }
@@ -6728,6 +6783,30 @@ impl Generator {
                 ))
             }
             "hi_map" => {
+                // **静态空 Map 字面量 `{}`：V 在运行时根本用不到**（没有值可装箱、
+                // 循环体一次都不进），所以不该去问 V。
+                //
+                // 以前这里无条件走 `map_value_of`，而它对空字面量走
+                // `entries.first()?` → `None`，于是 `Json.of({})` 报「无法确定
+                // Map 的值类型」。那是**判据用错了层次**：`{}` 在语言层就是明确的
+                // 空对象（`emit_map` 的注释也写着「V 在运行时根本不存在」），
+                // 拿不到 V 与「V 推不出来」是两件事。
+                //
+                // 判据是**「值本身是空 Items 的 Map 字面量」**这一条硬信息，
+                // 不是「V 查不到」——非空但 V 推不出的形态仍然落到下面的
+                // 明确报错（保留原行为），不会被这条放过。
+                // 与 LLVM 侧的空字面量特化（`hi_json_new_object(0)`）同形，
+                // 两条后端发同一个节点，不是各造一个「差不多」的对象。
+                //
+                // 先剥 `Sequence`（与 `map_value_of` 的第一行同一手法）：`?` 传播 /
+                // 表达式 if 会把值包一层前置语句，形状会变，但那条信息没变。
+                if let Some(Value::Map { entries, .. }) = value.map(Self::strip_sequence) {
+                    if entries.is_empty() {
+                        // 直接发运行时入口：它本身就是「新分配的空对象」，不需要
+                        // 再落一个临时量，也不会与 LLVM 侧的形态分叉。
+                        return Ok("hi_json_new_object(0)".to_string());
+                    }
+                }
                 let map = self.fresh_temp();
                 let index = self.fresh_temp();
                 let tree = self.fresh_temp();
@@ -9748,8 +9827,11 @@ impl Generator {
 
     /// 列表字面量：整数字面量 → 静态数组 + `(hi_ilist){ n, arr }`（旧路径同形）。
     ///
-    /// 只有「全部元素都是整数字面量」这一种形态走这条路；其它形态（变量、字符串、
-    /// `[ ... n ]` 等）明确报错——它们是下一刀的活。
+    /// **常量元素走静态数组，非常量元素走运行期构造**（见 `emit_list_runtime_ints`
+    /// 与 `emit_list_runtime_texts`）：元素只要有一个不是字面量，就没法在
+    /// file scope 写出那个数组——以前这里对 `[i]` 直接报错，而文本列表更糟：
+    /// 它把变量名当字面量塞进 `static const char* hi_sarr_N[] = { s };`，
+    /// 生成的是**非法 C**，且若那个名字恰好与某个 C 全局同名就静默绑错值。
     fn emit_list(
         &mut self,
         init: &crate::ir::ListInit,
@@ -9878,13 +9960,27 @@ impl Generator {
             // 文本列表（`List<Text>`）是 **hi_slist**，不是 hi_ilist：元素是指针数组，
             // 值由 `hi_slist_from(n, arr)` 拼出来（旧路径同一形状与同一套数组命名）。
             ListKind::Texts => {
-                let mut elements = Vec::new();
-                for item in items {
-                    elements.push(self.emit_value(item)?);
+                // **必须是字面量才走静态数组。** 以前这里不看形态，把 `emit_value` 的
+                // 文本直接拼进 file scope 的 `static const char* hi_sarr_N[] = { … };`：
+                // `[s]` 于是生成 `{ s }`——`s` 是个局部变量，产物是**非法 C**
+                // （`use of undeclared identifier`），而若那个名字恰好与某个 C 全局
+                // 同名，就变成**静默绑错值**。非常量元素改走运行期构造。
+                //
+                // 判据是**元素形态**（全部 `Literal::Text`），不是「拼出来的文本像
+                // 不像字面量」——按文本猜会把 `"\""` 之类的转义写法判错。
+                if items
+                    .iter()
+                    .all(|item| matches!(item, Value::Literal(Literal::Text(_))))
+                {
+                    let mut elements = Vec::new();
+                    for item in items {
+                        elements.push(self.emit_value(item)?);
+                    }
+                    let name = format!("hi_sarr_{}", self.arrays.len());
+                    self.arrays.push((name.clone(), elements.clone()));
+                    return Ok(format!("hi_slist_from({}, {name})", elements.len()));
                 }
-                let name = format!("hi_sarr_{}", self.arrays.len());
-                self.arrays.push((name.clone(), elements.clone()));
-                return Ok(format!("hi_slist_from({}, {name})", elements.len()));
+                return self.emit_list_runtime_texts(items);
             }
             // 记录 / 类元素的列表 → **`hi_rlist`**（元素是堆上记录副本的指针）。
             // C 侧记录是按值传的结构体，而 `hi_rlist.items` 是 `void **`，所以每个元素
@@ -9911,10 +10007,24 @@ impl Generator {
             // 整数元素 / 空列表：落到下面的静态整数数组。
             ListKind::Ints => {}
         }
+        // **元素必须全是整数字面量**才走静态数组；有任何一个不是（变量 / 字段 /
+        // 调用 / 循环变量…）就改走运行期构造。
+        //
+        // 这条判据以前不存在：`match item { Literal(Int) => …, other => Err }` 把
+        // 非常量元素一律拒了，于是 `print([i])` 报「尚未支持该列表元素」，
+        // 而 LLVM 腿正常跑——「C 编不过、LLVM 能跑」的反向缺口就是这里。
+        let all_literal_ints = items
+            .iter()
+            .all(|item| matches!(item, Value::Literal(Literal::Int(_))));
+        if !all_literal_ints {
+            return self.emit_list_runtime_ints(items);
+        }
         let mut elements = Vec::new();
         for item in items {
             match item {
                 Value::Literal(Literal::Int(value)) => elements.push(value.to_string()),
+                // `all_literal_ints` 已保证走不到这里；留着是为了将来加形态时
+                // 编译器不逼着重排分支，也避免 `unreachable!` 在生产代码里。
                 other => return Err(format!("ir_to_c 尚未支持该列表元素：{other:?}")),
             }
         }
@@ -9928,6 +10038,95 @@ impl Generator {
             }
         };
         Ok(format!("(hi_ilist){{ {}, {name} }}", elements.len()))
+    }
+
+    /// 非常量整数列表 → 运行期构造：**块作用域的数组 + 深拷贝到堆**。
+    ///
+    /// 生成形态（`let i = 5; print([i, 1])`）：
+    ///
+    /// ```c
+    /// ({ hi_int hi_t1[] = { i, 1 };
+    ///    hi_list_clone_fields(2, hi_t1); })
+    /// ```
+    ///
+    /// 三个约束都在这里：
+    ///
+    /// 1. **不能进 file scope**：元素是运行期表达式（读槽 / 字段 / 调用），
+    ///    file scope 的初始值只能是常量表达式——这正是以前那条路写不出来的原因。
+    /// 2. **必须拷贝到堆**：`hi_t1` 是**块作用域**数组，语句表达式一结束就失效。
+    ///    列表可以从函数返回（`fn f(x: Integer) -> List<Integer> { [x] }`），
+    ///    直接把 `(hi_ilist){ 1, hi_t1 }` 交出去就是**悬垂指针**——返回值仍能印对，
+    ///    直到那块栈被下一层调用覆盖。所以走 `hi_list_clone_fields`
+    ///    （`cbackend_runtime.c:969`）：它 malloc 一份新的 `hi_int*` 再逐项复制
+    ///    （内层 `hi_list_clone`，同文件 `:959`），返回的指针活得比这个块久。
+    /// 3. **元素只求值一次**：逐项落进数组，而不是在 `hi_list_clone_fields` 的
+    ///    实参里重复写表达式。
+    ///
+    /// 数组名直接用 `fresh_temp` 的 `hi_tN`：它本来就是这个生成器全局唯一的
+    /// 临时量编号（下划线路径里的 `hi_t1` 不是另一套命名）。
+    fn emit_list_runtime_ints(&mut self, items: &[Value]) -> Result<String, String> {
+        let mut elements = Vec::new();
+        for item in items {
+            // **只放行 C 类型是 `hi_int` 的元素**，其余一律保持拒绝。
+            //
+            // 能走到这条路径的形态是**封闭**的一小撮：`list_kind` 已经把
+            // Entries / Values / Texts / Records 全分走了，剩下的只有「全 Integer」
+            // （含 union 变体枚举常量，C 侧同样是 `hi_int`）、「Json 句柄」与
+            // 「混合类型」（`[1, b]`）。前者的正主是 `hi_int[]`；后两者塞进去
+            // 都能编过——Json 是「指针转整数」的 warning，`int` 是隐式提升成
+            // `hi_int`——于是变成**能编译、值错**。而这两种形态解释器本来就会
+            // 拒绝（`3: 列表元素类型不一致：先是 Integer，这里是 Boolean`），
+            // 后端没有资格比基准更宽松。
+            //
+            // 嵌套列表（`[[1], [2]]`）的元素是 `hi_ilist`，同样落在这里被拒：
+            // 那是两个后端都还不支持的独立缺口，本批只**保持既有拒绝**，不顺手实现。
+            if let Some(ty) = self.value_ctype_opt(item) {
+                if ty != "hi_int" {
+                    return Err(format!(
+                        "ir_to_c 尚未支持该列表元素：{item:?}（元素的 C 类型是 {ty}，还没有 `hi_int` 之外的运行期列表表示）"
+                    ));
+                }
+            } else {
+                // 类型都推不出来的元素（`null` / 元组 / 无捕获闭包值）同样保持拒绝：
+                // 它们以前落的是同一条「尚未支持该列表元素」，现在放过去就是
+                // 「能编译、值错」。判据仍是**推不出来就报错**，不猜成 0。
+                return Err(format!("ir_to_c 尚未支持该列表元素：{item:?}"));
+            }
+            elements.push(self.emit_value(item)?);
+        }
+        let count = elements.len();
+        let holder = self.fresh_temp();
+        Ok(format!(
+            "({{ hi_int {holder}[] = {{ {} }}; hi_list_clone_fields({count}, {holder}); }})",
+            elements.join(", ")
+        ))
+    }
+
+    /// 非常量文本列表 → 运行期构造（理由与 `emit_list_runtime_ints` 逐条相同）。
+    ///
+    /// 生成形态（`let s = "hi"; print([s])`）：
+    ///
+    /// ```c
+    /// ({ const char* hi_t1[] = { s };
+    ///    hi_slist_clone_fields(1, hi_t1); })
+    /// ```
+    ///
+    /// 为什么必须是 `hi_slist_clone_fields`（`cbackend_runtime.c:344`）而不是
+    /// `hi_slist_from`：`hi_slist_from`（`:258`）只存指针、**不复制**，
+    /// 既会让 `hi_t1` 悬垂（同上一条），也不复制**字符串本身**——而
+    /// `clone_fields` 每个元素 `malloc` 一份文本副本。这正是返回值能被安全带出
+    /// 这个块的原因（`fn g(s: Text) -> List<Text> { [s] }`）。
+    fn emit_list_runtime_texts(&mut self, items: &[Value]) -> Result<String, String> {
+        let mut elements = Vec::new();
+        for item in items {
+            elements.push(self.emit_value(item)?);
+        }
+        let count = elements.len();
+        let holder = self.fresh_temp();
+        Ok(format!(
+            "({{ const char* {holder}[] = {{ {} }}; hi_slist_clone_fields({count}, {holder}); }})",
+            elements.join(", ")
+        ))
     }
 
     /// `[MapEntry(key: …, value: …), …]` → `hi_entries`。`None` = 不是条目列表。
