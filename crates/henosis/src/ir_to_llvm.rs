@@ -13100,6 +13100,7 @@ fn map_value_of(generator: &Generator<'_>, ty: &Ty, init: Option<&Value>) -> Opt
 /// | 字段 | 记录 / 类布局的 `FieldDecl.ty` | 与 `field_ctype` / `field_of` 同源 |
 /// | 用户函数调用 | `Function.ret` | ADR 0039 之后非 void 必须写返回标注 |
 /// | 方法调用 | `Mir::method_sources` 的 `MethodDef.ret` | 与 `plan_methods` 同一份推导 |
+/// | 下标读 | 基座声明的 `Ty::List(inner)` → 元素 `Ty` | 只放行裸载荷列表，见 `static_ty_of_place` |
 ///
 /// 内建这一条正是 `let m = { "k": Json.of(9) }` 的缺陷所在：`literal_init_ty`
 /// 对 Call 给不出类型（兜 `Int`），而 `emit_map` 装箱用的是**实际**类型
@@ -13108,7 +13109,11 @@ fn map_value_of(generator: &Generator<'_>, ty: &Ty, init: Option<&Value>) -> Opt
 /// 其中顶层那一格原本是**静默错值**（`{k: 0}`）：补上之后
 /// `overtake_global_map_values` 才拿得到「初值形态」的答案。
 ///
-/// 仍不认的形态（分支 / `Index` / `Deref` / 记录与容器的 V）一律 `None`：
+/// 下标这一条（`let xs = [7, 8]; let m = { "k": xs[0] }`）与它们同源：元素类型来自
+/// 基座**声明的** `List<T>`，`static_ty_of_place` 只放行 `%hi_ilist` / `%hi_slist`
+/// 的裸载荷元素；`%hi_vlist`（Number / Boolean）与 `%hi_rlist`（记录）仍 `None`。
+///
+/// 仍不认的形态（分支 / `Deref` / 记录与容器的 V）一律 `None`：
 /// 推不出来 → 不登记 → 用到 V 的地方**明确报错**，不是静默错值。
 fn map_literal_value_ty(generator: &Generator<'_>, entries: &[(Value, Value)]) -> Option<Ty> {
     let (_, first) = entries.first()?;
@@ -13122,7 +13127,7 @@ fn map_literal_value_ty(generator: &Generator<'_>, entries: &[(Value, Value)]) -
 /// 映射字面量里**单个 entry 值**的静态 V（判据见上面那张形态表）。
 ///
 /// 与 C 侧 `value_ctype_opt`（`ir_to_c.rs:9207`）的覆盖面同一份：字面量 / 内建调用 /
-/// 读槽 / 字段 / 用户函数调用 / 方法调用。取到的 LLVM 类型都过 `map_value_ty_of_llvm`
+/// 读槽 / 字段 / 下标 / 用户函数调用 / 方法调用。取到的 LLVM 类型都过 `map_value_ty_of_llvm`
 /// ——只放行后端真有**裸载荷**的五种（Integer / Number / Boolean / Text / Json）；
 /// 记录 / 列表 / Map / 可选一律 `None`（宁可明确报错，也不猜一个会读错字段的 V）。
 fn map_entry_value_ty(generator: &Generator<'_>, value: &Value) -> Option<Ty> {
@@ -13154,10 +13159,15 @@ fn map_entry_value_ty(generator: &Generator<'_>, value: &Value) -> Option<Ty> {
                 let llvm = builtin_return_text_to_llvm(text)?;
                 map_value_ty_of_llvm(&llvm)
             }
-            // 读槽 / 字段：查 MIR 的静态类型。槽走 `slot_mir_types`（`all_slot_types`
-            // 的快照，形参、模块级槽、嵌套块里的声明都在里面）；字段走记录 / 类的
-            // 布局声明——与 C 侧 `place_ctype`（槽表 → 字段布局）同一个覆盖面。
-            Value::Load(place) | Value::Field(place) => {
+            // 读槽 / 字段 / 下标：查 MIR 的静态类型。槽走 `slot_mir_types`
+            // （`all_slot_types` 的快照，形参、模块级槽、嵌套块里的声明都在里面）；
+            // 字段走记录 / 类的布局声明——与 C 侧 `place_ctype`（槽表 → 字段布局）
+            // 同一个覆盖面。**下标**在这里第一次被认（`Value::Index`）：
+            // `{ "k": xs[0] }`（`xs: List<Integer>`）以前落到「无法确定要打印的
+            // Map 的值类型」，现在由 `static_ty_of_place` 的 `Place::Index` 分支
+            // 从基座的 `Ty::List(inner)` 取元素类型；`List<Number>` / `List<Boolean>`
+            // （`%hi_vlist`，元素带标签）在那里仍返回 `None`，继续明确报错。
+            Value::Load(place) | Value::Field(place) | Value::Index(place) => {
                 let ty = static_ty_of_place(generator, place)?;
                 map_value_ty_of_static_ty(generator, &ty)
             }
@@ -13220,10 +13230,54 @@ fn static_ty_of_place(generator: &Generator<'_>, place: &Place) -> Option<Ty> {
                 .find(|field| &field.name == name)
                 .map(|field| field.ty.clone())
         }
-        // 下标元素 / by ref 解引用：元素表示取决于容器而不是声明的 `Ty`
-        // （`%hi_vlist` 的元素是带标签的 `%hi_val`），不在这里猜——调用方落到
-        // `None`，用到 V 的地方明确报错。
-        Place::Index(..) | Place::Deref(..) => None,
+        // 下标元素：元素类型取自**基座声明的** `Ty::List(inner)` 的内层。
+        //
+        // 但声明的 `Ty` 与容器的**实际 LLVM 表示**是两件事，必须再核一次
+        // （这一核对只有「容器表示」这一份判据，就是 `ir_type_of` / `list_parts`
+        // 用的那条 `map_value_kind`）：
+        //
+        // - `List<Integer>` → `%hi_ilist`，元素是裸 `i64`；`List<Text>` →
+        //   `%hi_slist`，元素是裸 `i8*`。这两种元素**就是**值槽里的那个载荷，
+        //   与 V 的裸载荷同一口径，可以给；
+        // - `List<Number>` / `List<Boolean>` → `%hi_vlist`，元素是**带标签的**
+        //   `%hi_val`。语言层的值是解箱后的载荷（`emit_place_read` 里按
+        //   `vlist_element_llvm` + `vlist_unbox` 取），而那份宽度**不一定**等于
+        //   `llvm_type(inner)`：值槽列表按字面量形态登记（`vlist_values`，
+        //   `var xs: List<Number> = [1, 2]` 的元素是 `i64` 而不是 `double`，
+        //   见 `note_container_value`）。V 选错了就会按 `double` 读整数槽，
+        //   装箱 / 拆箱口径分家 —— 静默错值，比报错严重得多。所以这一支仍 `None`；
+        // - `List<记录>` → `%hi_rlist`，元素是堆副本指针，记录不是 V 的裸载荷。
+        //
+        // `Deref`（by ref 形参）连「容器声明」都拿不到，一并不猜。
+        Place::Index(base, _) => {
+            let Ty::List(inner) = static_ty_of_place(generator, base)? else {
+                return None;
+            };
+            // 元素类别走**容器表示的唯一判决点**（`ir_type_of` / `list_parts` /
+            // C 侧 `list_ctype_of_ty` 都查它），只放行两种裸载荷列表。
+            let expected = match crate::ir_to_c::map_value_kind(&inner) {
+                Some(crate::ir_to_c::MapValueKind::Int) => "%hi_ilist",
+                Some(crate::ir_to_c::MapValueKind::Text) => "%hi_slist",
+                _ => return None,
+            };
+            // 最后一关：声明说是裸载荷列表，槽的**实际** LLVM 表示也得是它。
+            // 实际表示只登记在 `slot_llvm_types`（由 `emit_decl` /
+            // `prepare_container_values` 写），与 C 侧 `vlist_element_ctype_of`「只认槽」
+            // 是同一个覆盖面。
+            //
+            // **这一关只能否决、不能给答案**，且有时序限制：`map_literal_value_ty`
+            // 也会在 `prepare_map_values`（任何发射之前）被调用，那时表还是空的——
+            // 查不到就按声明的事实走。反过来，发射期（`print({"k": xs[0]})` 这类
+            // 内联字面量）能查到，此时两者不符说明元素的载荷口径已经分家，宁可继续报错。
+            let Place::Slot(slot) = &**base else {
+                return None;
+            };
+            match generator.slot_llvm_types.get(&slot.0) {
+                Some(actual) if actual.as_str() != expected => None,
+                _ => Some((*inner).clone()),
+            }
+        }
+        Place::Deref(..) => None,
     }
 }
 
