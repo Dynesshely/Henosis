@@ -613,6 +613,20 @@ struct Generator {
     slot_kinds: HashMap<u32, String>,
     /// 需要提升成文件作用域 static 的全局（被函数引用过）。
     hoisted: Vec<(String, String)>,
+    /// `comptime` 缓存槽的 `cache_id` → 槽的 C 类型（ADR 0036 D1）。
+    ///
+    /// 为什么要**文件作用域**：以前槽写成语句表达式里的 `static`
+    /// （`({ static int hi_ctdone_N = 0; static T hi_ctval_N; … })`），在 C 里那是
+    /// 「每个出现位置一个对象」——宏展开出的两个副本各得一份缓存，副作用跑两次
+    /// （`print($$m()$$)` 两行印 1 / 2，解释器是 1 / 1）。
+    ///
+    /// 与 [`Self::hoisted`] **刻意分开**：那张表承载的是模块全局变量
+    /// （`GlobalVar`），它的成员还要参与 `Stmt::Assign` 的「提升全局的首次赋值是
+    /// 裸语句」判决（`emit_stmt` 里 `self.hoisted.iter().any(|(_, n)| *n == name)`）。
+    /// comptime 槽不是变量，混进那张表会让那些判决误命中。
+    ///
+    /// 存成 `Vec` 而不是 `HashMap`：声明行按**登记顺序**发，产物与跑测试的机器无关。
+    comptime_slots: Vec<(u32, String)>,
     /// 已被声明过的局部槽：第一次出现时生成 `T name = v;`，之后是 `(name = v)`。
     declared: std::collections::HashSet<u32>,
     /// 槽 → 名字（从 Mir::globals 来）。
@@ -3149,13 +3163,19 @@ impl Generator {
             Value::Index(place) => self.emit_place(place),
             // `comptime { ... }`：静态缓存槽 + 首次求值（0026）。
             //
-            // 旧路径的形状：
+            // 槽发在**文件作用域**（ADR 0036 D1），语句表达式里只有「判定 + 赋值 + 读」：
             //
             // ```c
-            // ({ static int hi_ctdone_1 = 0; static hi_int hi_ctval_1;
-            //    if (!hi_ctdone_1) {  hi_ctval_1 = <value>; hi_ctdone_1 = 1; }
+            // static int hi_ctdone_1;     /* 零初始化即「还没求值过」 */
+            // static hi_int hi_ctval_1;
+            //
+            // ({ if (!hi_ctdone_1) {  hi_ctval_1 = <value>; hi_ctdone_1 = 1; }
             //    hi_ctval_1; })
             // ```
+            //
+            // **不能写成语句表达式里的 `static`**：C 里那是「每个出现位置一个对象」，
+            // 宏展开出的两个副本各得一份缓存，副作用跑两次——那就是 C 印 1 / 2
+            // 而解释器印 1 / 1 的根因。详见 `finish` 里发这两行的那一段。
             //
             // 注意 `if` 花括号后面有**两个空格**（旧路径拼串留下的），照搬。
             Value::Comptime {
@@ -3206,7 +3226,13 @@ impl Generator {
                 // `comptime { 1.5 + 1.7 }` 会被截成 `3` 再印成 `3.0`（静默错值），
                 // `comptime { "a" + "b" }` 则是「pointer to integer」编不过。
                 let slot_ty = self.comptime_slot_ctype(value)?;
-                Ok(format!("({{ static int {done} = 0; static {slot_ty} {slot}; if (!{done}) {{  {body}{slot} = {value_code}; {done} = 1; }} {slot}; }})"))
+                // 槽本身**不在这里声明**：登记进 `comptime_slots`，由 `finish` 发成
+                // 文件作用域 `static`（ADR 0036 D1）。语句表达式里只留「首次判定 +
+                // 赋值 + 读」——两个宏副本于是共用同一个对象，副作用只发生一次。
+                self.record_comptime_slot(*cache_id, &slot_ty)?;
+                Ok(format!(
+                    "({{ if (!{done}) {{  {body}{slot} = {value_code}; {done} = 1; }} {slot}; }})"
+                ))
             }
             // `quote { ... }` 的产物是**块内**的源码文本（0026），C 里就是字符串字面量。
             // `text` 是含 `quote { … }` 外壳的源码切片，要剥掉外壳与两侧空白。
@@ -7121,6 +7147,26 @@ impl Generator {
             ));
         }
         Ok(ty)
+    }
+
+    /// 登记一个 `comptime` 缓存槽（`hi_ctdone_N` / `hi_ctval_N`），由 `finish`
+    /// 发成**文件作用域** static（ADR 0036 D1）。
+    ///
+    /// 同一个 `cache_id` 会登记多次：宏展开出的两个副本共享 id，各自走到这个分支。
+    /// 所以按 id 去重。**类型必须一致**——不一致说明同一个缓存键被两种值形态用到，
+    /// 那是 id 分配（`lower.rs` 按 `(单元, span)` 查表）出了问题，不是这里能兜的：
+    /// C 变量只有一种类型，静默取第一个会让第二个副本按错的宽度读写。
+    fn record_comptime_slot(&mut self, cache_id: u32, slot_ty: &str) -> Result<(), String> {
+        if let Some((_, existing)) = self.comptime_slots.iter().find(|entry| entry.0 == cache_id) {
+            if existing.as_str() != slot_ty {
+                return Err(format!(
+                    "ir_to_c 的 comptime 缓存槽 hi_ctval_{cache_id} 被两种 C 类型用到（`{existing}` 与 `{slot_ty}`）：同一个 cache_id 的两个副本必须是同一种值"
+                ));
+            }
+            return Ok(());
+        }
+        self.comptime_slots.push((cache_id, slot_ty.to_string()));
+        Ok(())
     }
 
     /// 分支条件（**模式命中判据的唯一判决点**之一，另一处是
@@ -11080,7 +11126,16 @@ impl Generator {
             )
             .collect::<Vec<_>>()
             .join("\n");
-        let haystack = format!("{emitted}\n{layout_text}");
+        // `comptime` 缓存槽的类型也在这份判据里：它们发在 `finish` 后半段
+        // （`self.lines` 之前），若某个槽是 `hi_json *` 这类只由 native 运行时
+        // 定义的类型，漏掉这一份就是「未知类型名」。
+        let comptime_text = self
+            .comptime_slots
+            .iter()
+            .map(|(_, ctype)| ctype.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let haystack = format!("{emitted}\n{layout_text}\n{comptime_text}");
         // 按「词边界」判，避免 `hi_json` 命中 `hi_json_error` 之外的偶然子串。
         // 这里刻意用朴素子串：类型名都以 `hi_` 开头且不以标识符字符续接，
         // 误判的方向只会是「多带一份运行时」（安全），不会是「少带」（编译失败）。
@@ -11286,6 +11341,33 @@ impl Generator {
             out.push_str(&format!("static {elem} {name}[] = {{ {} }};\n", items.join(", ")));
         }
         if !self.arrays.is_empty() {
+            out.push('\n');
+        }
+        // `comptime` 缓存槽（ADR 0036 D1）：`hi_ctdone_N` / `hi_ctval_N` 必须发在
+        // **文件作用域**，且在所有使用点（方法体 / 函数体 / 闭包体 / `main`，都在
+        // `self.lines` 里）之前。
+        //
+        // 以前它们写在语句表达式里（`({ static int hi_ctdone_N = 0; static T hi_ctval_N; … })`），
+        // 在 C 里那是「每个出现位置一个对象」——宏展开出的两个副本各得一份缓存，
+        // `comptime { n = n + 1; n }` 的副作用于是跑两次（C 印 1 / 2，解释器 1 / 1）。
+        // 提到文件作用域后两个副本共享同一个对象，与解释器的 D1 一致，也与
+        // `ir_to_llvm` 的 module-level global 同形。
+        //
+        // 为什么只能在这里发：槽是**发射期**才登记的（`emit_value` 走到那一处才知道
+        // 值是什么），类型要查记录 / 类布局、槽类型表、函数返回表——到那时这些都齐了。
+        // 所以不能像模块全局那样在发函数体之前就落笔，只能等全部发射完毕补在最前面。
+        //
+        // **零初始化已确认**：C 的文件作用域 `static` 默认零初始化（C11 §6.7.9p10），
+        // `hi_ctdone_N` 天然是 0（「还没求值过」），于是语句表达式里的
+        // `static int hi_ctdone_N = 0;` 这份显式初值可以去掉而不改变语义。
+        // 值槽本来就是 `static T hi_ctval_N;`（无初值），零初始化对它一视同仁——
+        // 聚合 / 指针类型的「零」与 `= 0` 不是一回事，这里保持不写初值。
+        if !self.comptime_slots.is_empty() {
+            for (cache_id, slot_ty) in &self.comptime_slots {
+                out.push_str(&format!(
+                    "static int hi_ctdone_{cache_id};\nstatic {slot_ty} hi_ctval_{cache_id};\n"
+                ));
+            }
             out.push('\n');
         }
         for line in &self.lines {
