@@ -5300,6 +5300,42 @@ fn list_literals_with_runtime_elements_run_three_way() {
     run_three_way("list-literals-runtime-elements", LIST_LITERAL_WITH_RUNTIME_ELEMENTS);
 }
 
+/// `comptime { … }` 的缓存槽按**值的真实 C 类型**定型。
+///
+/// 原来是写死 `static hi_int`，于是浮点被截断、文本编不过。最阴的一条是
+/// `comptime { 1.5 + 2.5 }` → `4.0`：4.0 截成 4 再按浮点打印仍是 4.0，**假绿**。
+/// 换成 `1.5 + 1.7` 才暴露（`3.0` vs `3.2`）。
+///
+/// 槽类型取 `print_ctype`（与打印分派同源）：列表走 `list_kind`，与 `emit_list`
+/// 的产物一一对应；否则文本列表会得 `hi_ilist` 而实际发 `hi_slist`。
+const COMPTIME_SLOT_TYPES: &str = r#"record Pair {
+    a: Integer
+    b: Integer
+}
+
+fn main() {
+    print(comptime { 3 * 4 })
+    print(comptime { "a" + "b" })
+    print(comptime { 1.5 + 1.7 })
+    print(comptime { 3 > 2 })
+    print(comptime { Pair(a: 1, b: 2) })
+    print(comptime { [1, 2, 3] })
+    var n = 0
+    print(comptime { n = n + 1; 42 })
+    print(comptime { n = n + 1; 42 })
+    print(n)
+}"#;
+
+#[test]
+fn comptime_slot_types_cover_every_value_kind() {
+    let expected = henosis::eval::run(COMPTIME_SLOT_TYPES).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "12\nab\n3.2\ntrue\nPair { a: 1, b: 2 }\n[1, 2, 3]\n42\n42\n2\n",
+        "comptime 的解释器基准变了（注意浮点必须是 3.2 而不是 3.0）"
+    );
+    run_three_way("comptime-slot-types", COMPTIME_SLOT_TYPES);
+}
 /// 顶层绑定的文本列表与容器槽的重新赋值。
 ///
 /// 三处曾是 C 侧独有的硬编译错误（LLVM 一直能跑）：
