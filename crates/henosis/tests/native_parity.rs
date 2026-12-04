@@ -5336,6 +5336,52 @@ fn comptime_slot_types_cover_every_value_kind() {
     );
     run_three_way("comptime-slot-types", COMPTIME_SLOT_TYPES);
 }
+/// `comptime` 的缓存单位 = **源码位置**（ADR 0036 D1）。
+///
+/// 两个方向都要钉：
+/// - **宏展开出的副本共享**：同一个 `comptime` 被宏调用两次，只求值一次，
+///   两个调用点读到同一个值（`1 / 1 / 1` 而不是 `1 / 2 / 2`）；
+/// - **两处源码书写不共享**：即使文本逐字相同，也各求值一次。
+///
+/// 这条曾是「两个后端一起错」：`cache_id` 按遇到顺序自增，宏副本各得一个 id；
+/// C 侧的槽还额外是语句表达式里的 `static`（每个出现位置一个对象），即使 id
+/// 相同也是两个对象。两处都修完才有 `1 / 1 / 1`。
+const COMPTIME_CACHE_UNIT: &str = r#"var n = 0
+
+macro m() {
+    comptime { n = n + 1; n }
+}
+
+fn f() -> Integer {
+    comptime { n = n + 1; n }
+}
+
+print($$m()$$)
+print($$m()$$)
+for i, x in [1, 2] {
+    print(comptime { n = n + 1; n })
+}
+print(f())
+print(f())
+
+// 两处源码书写：各求值一次，不共享
+print(comptime { n = n + 1; n })
+print(comptime { n = n + 1; n })
+print(n)
+"#;
+
+#[test]
+fn comptime_cache_unit_is_the_source_position() {
+    let expected = henosis::eval::run(COMPTIME_CACHE_UNIT).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        // 宏副本 1/1（n=1）；循环同一节点 2/2（n=2）；函数内同一节点 3/3（n=3）；
+        // 两处独立书写 4/5（各求值一次，n=5）。
+        "1\n1\n2\n2\n3\n3\n4\n5\n5\n",
+        "comptime 缓存单位的解释器基准变了（宏副本/循环/函数调用共享，两处书写不共享）"
+    );
+    run_three_way("comptime-cache-unit", COMPTIME_CACHE_UNIT);
+}
 /// 顶层绑定的文本列表与容器槽的重新赋值。
 ///
 /// 三处曾是 C 侧独有的硬编译错误（LLVM 一直能跑）：
