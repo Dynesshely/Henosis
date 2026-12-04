@@ -755,6 +755,12 @@ impl<'a> Generator<'a> {
     /// 才带着用户写的注解，所以本表以它们为准，注解说不清 V 时退回「映射字面量的
     /// entry 形态」（与 C 侧 `map_value_of` 同一判据，见 `map_value_of`）。
     ///
+    /// entry 形态只认**写在源码上的类型事实**（字面量、内建调用的文档返回类型，
+    /// 见 `map_literal_value_ty`）；顶层 `let` 那条「无注解时已被
+    /// `literal_init_ty` 补成 `Map(Text, Int)`」的粗兜底另有反超判据
+    /// （`overtake_global_map_values`，与 C 侧 `map_value_overtakes_fallback`
+    /// 同口径）。
+    ///
     /// 这是「谁声明谁登记」的又一例（与 `slot_llvm_types` 同一条）：
     /// 生成阶段只查表，不做第二套推断。
     fn prepare_map_values(&mut self) {
@@ -785,6 +791,11 @@ impl<'a> Generator<'a> {
             }
             scan_block_for_map_values(block, &mut table);
         }
+        // 顶层 `let` 的初值在 `$script` 的首条赋值里，不在 `GlobalVar.ty` 上
+        // （无注解时后者只剩 `literal_init_ty` 的粗兜底）。这一步按判据让
+        // 「初值形态」把它反超过去——与 C 侧 `map_value_overtakes_fallback`
+        // 同一分口径，见 `overtake_global_map_values`。
+        overtake_global_map_values(mir, &mut table);
         self.map_values = table;
     }
 
@@ -7911,6 +7922,24 @@ impl<'a> Generator<'a> {
                 self.line(format!(
                     "{found} = call i64 @hi_map_try_get_ptr(i64 {length}, i8** {keys}, %hi_val* {values}, i8* {key}, %hi_val* {slot})"
                 ));
+                // **V 是 Json 句柄时不套可选聚合，直接给裸句柄**：与 C 侧
+                // `ir_to_c::Generator::require_map_value` 的 `is_json_ctype` 例外
+                // 同一条（那边 `Ok(None)` 之后由打印分派按 `hi_print_json_value` 走）。
+                //
+                // 理由：Json 的「缺席」本来就是空指针——`hi_map_try_get_ptr` 没命中
+                // 时写的是 `hi_val_none()`（第 3 个字段空指针），而
+                // `hi_print_json_value` 对空指针印 `null`、`??` 的 `%hi_json*` 分支
+                // 按空指针判缺席、`==` 的深比较也按空指针短路。做成 `%hi_opt_obj`
+                // 反而**无路可走**：`emit_print_optional` 只认四种标量 +
+                // `%hi_opt_val`，`Json.stringify` 也只要 `%hi_json*`——
+                // `let v = m.get(key: "k"); print(v); Json.stringify(v)` 就是这条。
+                // 记录仍走 `%hi_opt_obj`（它的打印 / 拆箱是另一条路径）。
+                if kind == crate::ir_to_c::MapValueKind::Json {
+                    let pointer = self.field_value("%hi_val", &slot, 3, "i8*");
+                    let handle = self.temp();
+                    self.line(format!("{handle} = bitcast i8* {pointer} to %hi_json*"));
+                    return Ok((handle, "%hi_json*".to_string()));
+                }
                 let has = self.temp();
                 self.line(format!("{has} = trunc i64 {found} to i32"));
                 let payload = match kind {
@@ -8319,7 +8348,8 @@ impl<'a> Generator<'a> {
     ///
     /// 但**查哪一份**很关键：`Mir::slot_types` 对每个 Map 槽一律登记成
     /// `Map(Text, Int)`（见 `prepare_map_values` 的注释），V 分不出 Boolean /
-    /// Number / Text。所以槽读取走预先扫好的 `map_values`（来源是声明处的注解），
+    /// Number / Text。所以槽读取走预先扫好的 `map_values`（来源是声明处的注解，
+    /// 注解说不清时是初值形态——见 `map_literal_value_ty`），
     /// 函数调用走 `Function.ret`，字面量按 entry 的形态取。
     fn map_value_ty(&self, value: &Value) -> Option<Ty> {
         match value {
@@ -13040,16 +13070,55 @@ fn map_value_of(ty: &Ty, init: Option<&Value>) -> Option<Ty> {
 
 /// 映射字面量的 V：所有 entry 的静态类型必须一致。
 ///
-/// 只服务「`print({"a": 1})` 该用哪支值槽打印器」这一件事：`emit_map` 已经把
-/// 每个 entry 的值求值过一遍，但那些类型在求值后就丢了；这里按值的形态重新取一次。
-/// 非字面量的 entry 一律 `None`——宁可报错，也不在这里造第二套类型推断。
+/// 只服务「`print({"a": 1})` / `m.get(k)` 该用哪支值槽打印器、按哪个 V 拆箱」
+/// 这一件事：`emit_map` 已经把每个 entry 的值求值过一遍，但那些类型在求值后就丢了；
+/// 这里按值的**形态**重新取一次（不是第二套推断——见下面认得的形态）。
+///
+/// 与 C 侧 `ir_to_c::Generator::map_value_of` 的字面量分支**同一分口径**：那边对
+/// 每个 entry 取 `value_ctype_opt`，全部同型才给 V；这里取不到那个完整推断入口
+/// （`emit_value` 会真的发指令），只认**写在源码上的类型事实**：
+///
+/// | entry 形态 | 取法 | 为什么不会猜错 |
+/// |---|---|---|
+/// | 字面量 | 形态即类型 | 与 `lower::literal_init_ty` 同一张表 |
+/// | 内建调用 | `docs/stdlib` 的签名原文 → 本后端的返回表示 | 与 `emit_builtin` 的交叉校验同一张表 |
+///
+/// 内建这一条正是 `let m = { "k": Json.of(9) }` 的缺陷所在：`literal_init_ty`
+/// 对 Call 给不出类型（兜 `Int`），而 `emit_map` 装箱用的是**实际**类型
+/// （Json 句柄，标签 6）——打印器若按整数读 `i64` 字段，就是 `{k: 0}` 这种静默错值。
+///
+/// 其余形态（用户函数 / 方法调用 / 读槽 / 分支）一律 `None`：C 侧靠它的完整推断
+/// 入口覆盖得更多，LLVM 侧没有等价物，硬补一份就是两套会漂移的事实。
+/// 推不出来 → 不登记 → 用到 V 的地方**明确报错**，不是静默错值。
 fn map_literal_value_ty(entries: &[(Value, Value)]) -> Option<Ty> {
-    fn one(value: &Value) -> Option<Ty> {
+    fn one(mut value: &Value) -> Option<Ty> {
+        // `then` 之类展开出来的「前置语句 + 最终值」：类型看最终值。
+        // `Sequence.value` 是 `Box<Value>`，所以取 `&**inner` 才回到 `&Value`。
+        while let Value::Sequence { value: inner, .. } = value {
+            value = &**inner;
+        }
         match value {
             Value::Literal(Literal::Int(_)) => Some(Ty::Int),
             Value::Literal(Literal::Float(_)) => Some(Ty::Num),
             Value::Literal(Literal::Text(_)) => Some(Ty::Text),
             Value::Literal(Literal::Bool(_)) => Some(Ty::Bool),
+            // 内建调用：返回类型来自共享事实源（`docs/stdlib` 的签名原文），再按
+            // 本后端的「返回类型 → 表示」翻译一次——与 `emit_builtin` 的交叉校验
+            // （`builtin_declared_type`）查的是同一张文档表。
+            //
+            // `Json.of(v) -> Json` 就是这一条。手写表里另有 `Log.level` /
+            // `Cell.new` 两条文档缺口，它们都不是 Map 的 V，所以这里不另查那张表。
+            Value::Call {
+                callee: Callee::Builtin { owner, name },
+                ..
+            } => {
+                // 成员名先按全局那一份规则折叠（`Json.Of` ≡ `Json.of`），
+                // 与 `emit_builtin` 的分派同一条。
+                let folded = crate::overload::canonical_fn_name(name);
+                let text = crate::stdlib_types::member_return_text(owner, &folded)?;
+                let llvm = builtin_return_text_to_llvm(text)?;
+                map_value_ty_of_llvm(&llvm)
+            }
             _ => None,
         }
     }
@@ -13057,6 +13126,26 @@ fn map_literal_value_ty(entries: &[(Value, Value)]) -> Option<Ty> {
     let ty = one(first)?;
     let same = entries.iter().all(|(_, entry)| one(entry).as_ref() == Some(&ty));
     same.then_some(ty)
+}
+
+/// LLVM 类型 → Map 的 V（语言层 `Ty`）：`map_value_kind_of_llvm` 的反向。
+///
+/// 只认**后端有值槽表示**的那五种（`crate::ir_to_c::MapValueKind` 六类减去记录）：
+/// `i64` → Integer、`double` → Number、`i32` → Boolean、`i8*` → Text、
+/// `%hi_json*` → Json。记录由布局表决定名字，不是「LLVM 类型 → Ty」能反推的。
+///
+/// **其余一律 `None`**，包括那些「看起来也行」的形状：可空聚合（`%hi_opt_*`）、
+/// 列表、Map、Result 聚合。它们求值出来**不是 V 的裸载荷**——拿它去选打印器 /
+/// 拆箱，值槽里的标签与打印器读的字段就会错位（静默错值）。
+fn map_value_ty_of_llvm(ty: &str) -> Option<Ty> {
+    match ty {
+        "i64" => Some(Ty::Int),
+        "double" => Some(Ty::Num),
+        "i32" => Some(Ty::Bool),
+        "i8*" => Some(Ty::Text),
+        "%hi_json*" => Some(Ty::Named("Json".to_string())),
+        _ => None,
+    }
 }
 
 /// 递归扫一个块，登记每个 `let m: Map<…>` 的 V（`prepare_map_values` 的扫描腿）。
@@ -13096,6 +13185,81 @@ fn scan_block_for_map_values(block: &Block, table: &mut std::collections::HashMa
             }
             Stmt::Block(inner) => scan_block_for_map_values(inner, table),
             _ => {}
+        }
+    }
+}
+
+/// 顶层 `let` 的粗兜底 V 能不能被**初值形态**反超。
+///
+/// 与 C 侧 `ir_to_c::Generator::map_value_overtakes_fallback` **同一分口径**。
+/// 差别只在「粗兜底从哪来」：函数体内 `Stmt::Decl.ty` 无注解时是 `Ty::Unknown`
+/// （确定事实，`map_value_of` 直接走初值形态），而顶层 `let` 的注解在
+/// `GlobalVar.ty` 上，无注解时已被 `lower::literal_init_ty` 按初值补过一次——
+/// `Json.of(…)` 这类**不是字面量**的 entry 在那里一律兜 `Int`。
+///
+/// 四条同时成立才反超（与 C 侧逐条对应）：
+///
+/// 1. 已登记的必须是 `Ty::Int`——`literal_init_ty` 唯一的兜底值。登记成别的
+///    说明 MIR 拿到过更细的信息，不动；
+/// 2. 初值（剥掉 `Sequence`）是 **Map 字面量**，且各 entry 的形态一致
+///    （`map_literal_value_ty`）——V 与 `emit_map` 给值槽打标签用的是同一个来源，
+///    所以反超不会造出「按 A 装箱、按 B 拆箱」；
+/// 3. 形态给出的是**另一个**类型（`Ty::Int` 不需要反超）；
+/// 4. 证据：`GlobalVar.ty` 的形状恰好是 `Map(Text, Integer)`。那既可能是补出来的，
+///    也可能是用户写的 `Integer`——用户若写了与初值矛盾的注解
+///    （`Map<Text, Integer>` 配 `Json.of(9)`），`check` 会先拒，能走到发射期的
+///    注解必与初值吻合（与 C 侧 `MapVEvidence::Global` 同一条理由）。
+fn overtake_global_map_values(mir: &Mir, table: &mut std::collections::HashMap<u32, Ty>) {
+    // 顶层 `let` 的初值在入口 `$script` 的首条赋值里（`lower::lower_module`）：
+    // `GlobalVar` 只有声明类型，没有初值字段。
+    let Some(entry) = mir.entry else {
+        return;
+    };
+    let Some(body) = mir.functions.get(entry).map(|function| &function.body) else {
+        return;
+    };
+    let globals: std::collections::HashMap<u32, Ty> = mir
+        .globals
+        .iter()
+        .map(|global| (global.slot.0, global.ty.clone()))
+        .collect();
+    // 只看**首条**赋值：后续 `m = {…}` 是重新赋值，它的存储类型在声明点就定死了，
+    // 不在这里改语义（与 C 侧给 `None` 证据的那条同一条）。
+    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for statement in &body.stmts {
+        let Stmt::Assign {
+            target: Place::Slot(slot),
+            op: None,
+            value,
+            ..
+        } = statement
+        else {
+            continue;
+        };
+        let Some(declared) = globals.get(&slot.0) else {
+            continue;
+        };
+        if !seen.insert(slot.0) {
+            continue;
+        }
+        if table.get(&slot.0) != Some(&Ty::Int) {
+            continue;
+        }
+        if !matches!(declared, Ty::Map(_, inner) if matches!(**inner, Ty::Int)) {
+            continue;
+        }
+        let mut value = value;
+        while let Value::Sequence { value: inner, .. } = value {
+            value = &**inner;
+        }
+        let Value::Map { entries, .. } = value else {
+            continue;
+        };
+        let Some(fine) = map_literal_value_ty(entries) else {
+            continue;
+        };
+        if fine != Ty::Int {
+            table.insert(slot.0, fine);
         }
     }
 }
