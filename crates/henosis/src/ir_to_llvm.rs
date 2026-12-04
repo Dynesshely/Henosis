@@ -2824,6 +2824,30 @@ impl<'a> Generator<'a> {
                     Some(hint_ty) if hint_ty == "i64" && value_ty.starts_with('%') => {
                         value_ty.clone()
                     }
+                    // 文本列表：MIR 的槽类型只到 `List<Integer>`（`lower::literal_init_ty`
+                    // 对 `Load(槽)` 这类非常量首元素给不出元素类型，兜底 `Int`），
+                    // 而 `emit_list` 已经按元素的**静态类型**发出了 `%hi_slist`。
+                    // 不反超就是 `不支持的类型转换：%hi_slist -> %hi_ilist`——
+                    // `let s = "hi"; let xs = [s]; print(xs)` 正是这条（本任务的验收项）。
+                    //
+                    // 与 C 侧 `ir_to_c::slot_ctype` 的 `hi_int` 反超同一条理由：
+                    // 「推断可以反超 MIR 的粗兜底」，因为产物形态是**发射时**的事实。
+                    // 判据刻意收窄成 `%hi_ilist` → `%hi_slist` 这一对，且只在
+                    // **声明注解说不清**（`undecided_type(declared)`）时生效：
+                    // 写下来的 `List<Integer>` 注解是用户的事实，不许被这条盖掉
+                    // （那会让 `let xs: List<Integer> = [s]` 静默变成文本列表）。
+                    Some(hint_ty)
+                        if hint_ty == "%hi_ilist"
+                            && value_ty == "%hi_slist"
+                            && undecided_type(declared)
+                            // 模块级槽（`@gsN`）的表示在 `emit_module_globals` 里
+                            // 已经按 `GlobalVar.ty` 定型了，这里改不了它；放过去只会
+                            // 得到一句类型不符的 IR 报错。收窄掉，让下面的 `promote`
+                            // 报那句看得懂的「不支持的类型转换」。
+                            && !self.global_names.contains_key(&slot.0) =>
+                    {
+                        value_ty.clone()
+                    }
                     // 可空浮点（`Number?`）与上一条同源：MIR 的槽类型只到载荷
                     // （`Number.tryParse` 的签名里 `?` 已被 `stdlib_types` 剥掉 → `double`），
                     // 而初值形态给出的是 `%hi_opt_float`。不反超的话
@@ -6145,7 +6169,13 @@ impl<'a> Generator<'a> {
                     .first()
                     .cloned()
                     .ok_or_else(|| "Json.serialize 需要一个实参".to_string())?;
-                let tree = self.build_json_tree(&code, &ty)?;
+                // Map 要按实参的值形态查 V：`build_json_tree` 的 origin（与 C 侧
+                // `json_build(&ctype, &arg0, Some(&argument.value))` 同一处判据）。
+                let tree = self.build_json_tree(
+                    &code,
+                    &ty,
+                    args.first().map(|argument| &argument.value),
+                )?;
                 let indent = match rendered.get(1).cloned() {
                     Some((value, ty)) => self.promote(value, &ty, "i64")?,
                     None => "0".to_string(),
@@ -6216,7 +6246,11 @@ impl<'a> Generator<'a> {
                     self.line(format!("{out} = call %hi_json* @hi_json_null_value()"));
                     (out, "%hi_json*".to_string())
                 } else {
-                    let tree = self.build_json_tree(&code, &ty)?;
+                    let tree = self.build_json_tree(
+                        &code,
+                        &ty,
+                        args.first().map(|argument| &argument.value),
+                    )?;
                     (tree, "%hi_json*".to_string())
                 }
             }
@@ -6457,19 +6491,28 @@ impl<'a> Generator<'a> {
     /// 把一个值编译成 JSON 树（`Json.of` / `Json.serialize` 的发射体）。
     ///
     /// 覆盖面**以 C 侧 `ir_to_c::json_build`（:6700）为基准**，不另立一套：
-    /// 基础类型、Json 本身、记录、`%hi_ilist`（整数列表）、`%hi_slist`（文本列表）。
+    /// 基础类型、Json 本身、记录、`%hi_ilist`（整数列表）、`%hi_slist`（文本列表）、
+    /// `%hi_map`（映射）。
     ///
     /// `%hi_vlist` / `%hi_rlist` / `%hi_entries` / `%hi_illist` 在 C 侧同样是 ERROR
     /// （落到 `json_build` 的 `other =>` 分支），所以这里也**必须**报错：只补一头
     /// 会让「C 编不过、LLVM 编得过」，那是比两边都编不过更坏的三路分叉。
-    /// （`%hi_map` 是**另一处**既有缺口：C 有、LLVM 没有。它不在本批范围里，
-    /// 不要因为读到这段注释就顺手当成已覆盖。）
-    /// 列表构树要发循环，形状照本文件既有的 `emit_for_list`（:3384）：
+    ///
+    /// `origin` 只服务 Map 那一条分支：`%hi_map` 是**定型聚合**（`{ i64, i8**, %hi_val* }`），
+    /// V 不在 LLVM 类型里，只能回到 MIR 的值形态去查（与 C 侧 `json_build(..., value: Option<&Value>)`
+    /// 同一分工，见 `ir_to_c.rs:6698`）。其余分支一律传 `None`。
+    ///
+    /// 列表 / 映射构树要发循环，形状照本文件既有的 `emit_for_list`（:3384）：
     /// 计数器落入口块 alloca、四个基本块（cond / body / step / end）由 `block_seq` 编号。
     ///
     /// 每个 `declare` 上面的注释是 `cbackend_native.c` 里的**原型原文**：
     /// 照抄原型、不照调用点拼（拼错参数个数的后果是运行期崩溃，不是编译错误）。
-    fn build_json_tree(&mut self, value: &str, ty: &str) -> Result<String, String> {
+    fn build_json_tree(
+        &mut self,
+        value: &str,
+        ty: &str,
+        origin: Option<&Value>,
+    ) -> Result<String, String> {
         match ty {
             // hi_json *hi_json_clone_value(hi_json *value);
             "%hi_json*" => {
@@ -6521,6 +6564,11 @@ impl<'a> Generator<'a> {
             // 子节点仍交回本函数（i64 → `hi_json_new_int`、i8* → `hi_json_new_str`），
             // 叶子构造只此一份，不在这里另写一遍。
             "%hi_ilist" | "%hi_slist" => self.build_json_array(value, ty),
+            // 映射：与 C 侧 `json_build` 的 `"hi_map"` 分支（`ir_to_c.rs:6730`）同一条判据——
+            // `hi_json_new_object(len)` + 逐项 `hi_json_object_set(tree, i, keys[i], 子节点)`，
+            // 子节点由**先拆箱的值槽**递归构树。V 从 `origin` 的值形态来（`map_value_llvm_ty`），
+            // 拿不到就明确报错——猜一个 Integer 会让文本 / 布尔 Map 静默错值。
+            "%hi_map" => self.build_json_object(value, origin),
             // 记录：逐字段取出来递归建子节点。
             other if self.layout_of_llvm_type(other).is_some() => {
                 let layout = self
@@ -6548,7 +6596,7 @@ impl<'a> Generator<'a> {
                     ));
                     let loaded = self.temp();
                     self.line(format!("{loaded} = load {field_ty}, {field_ty}* {pointer}"));
-                    let child = self.build_json_tree(&loaded, &field_ty)?;
+                    let child = self.build_json_tree(&loaded, &field_ty, None)?;
                     let key = self.text_constant(&field.name);
                     self.line(format!(
                         "call void @hi_json_object_set(%hi_json* {object}, i64 {index}, i8* {key}, %hi_json* {child})"
@@ -6624,7 +6672,7 @@ impl<'a> Generator<'a> {
         ));
         // 元素交回 `build_json_tree`：i64 → new_int、i8* → new_str。
         // 这一层递归**不认**其它元素类型，遇到就明确报错（与 C 侧同一条）。
-        let child = self.build_json_tree(&element, &element_ty)?;
+        let child = self.build_json_tree(&element, &element_ty, None)?;
         self.line(format!(
             "call void @hi_json_array_set(%hi_json* {tree}, i64 {position}, %hi_json* {child})"
         ));
@@ -6640,6 +6688,131 @@ impl<'a> Generator<'a> {
         // 数组是堆上的运行时句柄，各轮 array_set 都改同一棵树：汇聚之后把句柄
         // 原样交出去即可（不需要 phi）。
         Ok(tree)
+    }
+
+    /// `%hi_map` → JSON 对象。
+    ///
+    /// 与 C 侧 `json_build` 的 `"hi_map"` 分支（`ir_to_c.rs:6730`）逐项同形：
+    /// `hi_json_new_object(len)` + `for i in 0..len { hi_json_object_set(tree, i,
+    /// keys[i], 子节点) }`，子节点 = `unbox_value(values[i], V)` 之后再交回
+    /// `build_json_tree`（Int → new_int、Text → new_str……叶子构造只此一份）。
+    ///
+    /// V 的来源与 C 侧 `map_value_of` 同一批形态（`json_map_value_ty`）：槽读取查
+    /// `map_values`（声明处注解），`set` / `remove` / `mapValues` / `Map.from`
+    /// 取值的形态。**拿不到就报错**——猜一个 Integer 会让 `Map<Text, Text>` 的每个
+    /// 值都走 `hi_json_new_int`：产物能链接、输出全错。
+    ///
+    /// 循环形状与 `build_json_array`（:6576）**同一种范式**：长度 / 键数组 / 值槽数组
+    /// 是本块的临时量（当前块支配它之后的所有循环块），只有计数器落入口块 `alloca`；
+    /// 四个基本块 cond / body / step / end 由 `block_seq` 编号，不用 `phi`——树是
+    /// 堆上的运行时句柄，每轮 `object_set` 改的是同一棵树。
+    fn build_json_object(&mut self, value: &str, origin: Option<&Value>) -> Result<String, String> {
+        // hi_json *hi_json_new_object(hi_int len);
+        self.declare("declare %hi_json* @hi_json_new_object(i64)");
+        // void hi_json_object_set(hi_json *target, hi_int index, const char *key, hi_json *child);
+        self.declare("declare void @hi_json_object_set(%hi_json*, i64, i8*, %hi_json*)");
+
+        // 静态空映射 `{ }`：没有一个 entry 能判出 V，而循环体**需要** V 才能构子节点。
+        // 但它的长度在生成期就确定是 0——直接发 `new_object(0)`，循环一次都不会进，
+        // 与解释器 `{}` 同字节。（C 侧 `map_value_of` 对空字面量给不出 V、会报错，
+        // 这一处 LLVM 比 C 宽；见本次报告。）
+        if matches!(origin, Some(Value::Map { entries, .. }) if entries.is_empty()) {
+            let empty = self.temp();
+            self.line(format!(
+                "{empty} = call %hi_json* @hi_json_new_object(i64 0)"
+            ));
+            return Ok(empty);
+        }
+
+        let value_ty = self.json_map_value_ty(origin).ok_or_else(|| {
+            "ir_to_llvm 无法确定 Map 的值类型（Json.of 需要 Map<Text, V> 的 V）：请给变量写上 Map<Text, V> 标注"
+                .to_string()
+        })?;
+        // 长度 / 键数组 / 值槽数组都落**当前块**的临时量（`map_parts` 用入口块 scratch
+        // 存聚合、这里 load 出三个字段），当前块支配后续所有循环块。
+        let (length, keys, values) = self.map_parts(value)?;
+        let tree = self.temp();
+        self.line(format!(
+            "{tree} = call %hi_json* @hi_json_new_object(i64 {length})"
+        ));
+
+        self.loop_seq += 1;
+        let counter = format!("%jmapc{}", self.loop_seq);
+        self.entry_alloca(&counter, "i64");
+        self.line(format!("store i64 0, i64* {counter}"));
+
+        self.block_seq += 1;
+        let condition_label = format!("jmapcond{}", self.block_seq);
+        self.block_seq += 1;
+        let body_label = format!("jmapbody{}", self.block_seq);
+        self.block_seq += 1;
+        let step_label = format!("jmapstep{}", self.block_seq);
+        self.block_seq += 1;
+        let end_label = format!("jmapend{}", self.block_seq);
+
+        self.line(format!("br label %{condition_label}"));
+        self.line(format!("{condition_label}:"));
+        let current = self.temp();
+        self.line(format!("{current} = load i64, i64* {counter}"));
+        let compare = self.temp();
+        self.line(format!("{compare} = icmp slt i64 {current}, {length}"));
+        self.line(format!(
+            "br i1 {compare}, label %{body_label}, label %{end_label}"
+        ));
+
+        self.line(format!("{body_label}:"));
+        let position = self.temp();
+        self.line(format!("{position} = load i64, i64* {counter}"));
+        // 键：`i8**` 数组的第 i 个元素，直接就是 `const char*`（运行时契约：
+        // 键恒为文本，见 cbackend_runtime.c 的 `hi_map`）。
+        let key_pointer = self.temp();
+        self.line(format!(
+            "{key_pointer} = getelementptr i8*, i8** {keys}, i64 {position}"
+        ));
+        let key = self.temp();
+        self.line(format!("{key} = load i8*, i8** {key_pointer}"));
+        // 值：`%hi_val*` 数组的第 i 个槽，先取整个槽再按 V 拆箱。
+        let value_pointer = self.temp();
+        self.line(format!(
+            "{value_pointer} = getelementptr %hi_val, %hi_val* {values}, i64 {position}"
+        ));
+        let slot = self.temp();
+        self.line(format!("{slot} = load %hi_val, %hi_val* {value_pointer}"));
+        let unboxed = self.unbox_value(&slot, &value_ty)?;
+        // 叶子只由 `build_json_tree` 构造一次：拆箱后的 LLVM 类型就是它的 ty。
+        let child = self.build_json_tree(&unboxed, &value_ty, None)?;
+        self.line(format!(
+            "call void @hi_json_object_set(%hi_json* {tree}, i64 {position}, i8* {key}, %hi_json* {child})"
+        ));
+        self.line(format!("br label %{step_label}"));
+        self.line(format!("{step_label}:"));
+        let step = self.temp();
+        self.line(format!("{step} = load i64, i64* {counter}"));
+        let next = self.temp();
+        self.line(format!("{next} = add i64 {step}, 1"));
+        self.line(format!("store i64 {next}, i64* {counter}"));
+        self.line(format!("br label %{condition_label}"));
+        self.line(format!("{end_label}:"));
+        Ok(tree)
+    }
+
+    /// `Json.of(Map)` / `Json.serialize(Map)` 的 V（**LLVM 类型**），只按值的形态判。
+    ///
+    /// 与 `map_printer`（:7981）同一个优先级，区别只在消费的是 LLVM 类型而不是打印器：
+    /// 1. `map_value_ty` 能给语言层 `Ty` 时**先做未定检查**——`ir_type_of` 对说不清的
+    ///    类型兜底成 `i64`，那正好是「静默猜一个 Integer」；
+    /// 2. V 只在值的形态里（`set` / `remove` / `mapValues` / `Map.from`）时交给
+    ///    `map_value_llvm_ty`。
+    ///
+    /// 两条都说不出就 `None`，由 `build_json_object` 明确报错。
+    fn json_map_value_ty(&self, origin: Option<&Value>) -> Option<String> {
+        let origin = origin?;
+        if let Some(ty) = self.map_value_ty(origin) {
+            if undecided_type(&ty) {
+                return None;
+            }
+        }
+        self.map_value_llvm_ty(origin)
     }
 
     /// `Log.<level>(msg, {字段: 值})` → `hi_log_write`。
@@ -7097,7 +7270,8 @@ impl<'a> Generator<'a> {
     ///
     /// 与 C 后端同一口径：`[ ... n ]` 与 `[ ... n ] filled with v` **恒为整数列表**
     /// （`hi_list_zeroed` / `hi_list_filled` 只产出 `hi_int*`），所以这里不猜元素类型；
-    /// `[a, b, c]` 则按元素的实际类型分流：全是文本 → `%hi_slist`，其余按 `i64`。
+    /// `[a, b, c]` 则按元素的**静态类型**分流：每个元素都是 `i8*`（文本）→ `%hi_slist`，
+    /// 其余按 `i64`（判据见下面 `text_list` 那一段）。
     ///
     /// 元素数组一律走**堆**：列表是共享引用（24-alias 里 `alias[0] = 9` 要改到
     /// `r` 看到的那份），栈上的静态数组做不到，也会在循环里被反复覆盖。
@@ -7356,36 +7530,106 @@ impl<'a> Generator<'a> {
                         "%hi_vlist".to_string(),
                     ));
                 }
+                // 文本列表的判据是**元素的静态类型**，不是「元素都是文本字面量」。
+                //
+                // 旧判据只认 `matches!(item, Value::Literal(Literal::Text(_)))`，于是
+                // `let s = "hi"; print([s])` 被判成整数列表：元素按 `i64` promote
+                // `i8*` 当场报「不支持的类型转换：i8* -> i64」（三个探针全撞这条）。
+                // C 侧同一个判据（`ir_to_c::list_kind` 的 :9111-9116）用的是
+                // `value_ctype_opt(item) == Some("const char*")`，**覆盖变量**——两边
+                // 在这里不一致，本处改为与 C 同宽。
+                //
+                // 用 `literal_element_llvm`（:7045）：它就是「静态元素类型、不求值」
+                // 的那一份，认 `Literal` 与 `Load(Slot)`。C 的 `value_ctype_opt`
+                // 略宽（还认字段 / 下标 / 调用 / 二元），所以 `[xs.length]`、
+                // `[Math.abs(-3)]` 这类在 C 侧落到 Texts / Ints 的推断，在这边落到
+                // 下面的 `i64` 分支——**都不进文本列表**，输出 `[3]`，与解释器一致
+                // （`list_literals_with_runtime_elements` 的基准里就有 `print([Math.abs(-3)])`
+                // → `[3]`）。差的是覆盖面，不是语义：给不出静态 `i8*` 的元素一律走整数。
+                //
+                // 空列表必须留在这里的 `!items.is_empty()` 里：`[]` 恒为 `%hi_ilist`
+                // （与 C 的 `list_kind` 空列表返回 `ListKind::Ints` 同一个判决）。
                 let text_list = !items.is_empty()
                     && items
                         .iter()
-                        .all(|item| matches!(item, Value::Literal(Literal::Text(_))));
+                        .all(|item| self.literal_element_llvm(item).as_deref() == Some("i8*"));
                 let aggregate = if text_list { "%hi_slist" } else { "%hi_ilist" };
                 let element_ty = if text_list { "i8*" } else { "i64" };
                 let count = items.len().to_string();
                 self.declare("declare i8* @malloc(i64)");
                 self.declare("declare i64* @hi_list_zeroed(i64)");
+                // **非常量文本元素要深拷贝到堆**——判据与 C 侧
+                // `ir_to_c::emit_list` 的 Texts 分支同一条（那边：全字面量 →
+                // file-scope static 数组 `hi_sarr_N`，否则
+                // `hi_slist_clone_fields` 深拷贝，见 :9916 / :10072）。
+                //
+                // 为什么必须拷：元素的文本指针可能指向 `hi_fmt_*` 的**固定容量池**
+                // （`.upper()` / `.trim()` / 插值 / `+` 拼接全落在那里，池槽
+                // `hi_fmt_next % 128` 会被后续调用**原地覆盖**）。直接把指针存进
+                // 列表，`let a = s.upper(); let xs = [a]; …; print(xs)` 在足够多次
+                // 拼接之后就可能印出别的串——而且 IR 合法、退码 0。
+                // 字面量不拷：它们指向模块级 `@.str.N`，永不改写（C 侧的静态数组同理）。
+                let all_text_literals = items
+                    .iter()
+                    .all(|item| matches!(item, Value::Literal(Literal::Text(_))));
+                let text_needs_copy = text_list && !all_text_literals;
                 let items_ptr = self.temp();
-                if text_list {
-                    // 字符串列表没有现成的分配器：`malloc(n * 8)` 再逐槽写。
-                    let bytes = self.temp();
-                    self.line(format!("{bytes} = mul i64 {count}, 8"));
-                    let raw = self.temp();
-                    self.line(format!("{raw} = call i8* @malloc(i64 {bytes})"));
-                    self.line(format!("{items_ptr} = bitcast i8* {raw} to i8**"));
+                // 需要拷贝时，先写进**入口块的栈数组**（`[n x i8*]`，与
+                // `emit_log_write` 的数组同一个手法），再一次性拷进堆：
+                // 这种做法不额外泄漏（循环里复用同一块栈），而直接写 malloc 的数组
+                // 再克隆会白扔一块堆内存。
+                let text_holder: Option<(String, String)> = if text_needs_copy {
+                    let array_ty = format!("[{count} x i8*]");
+                    let holder = self.scratch(&array_ty);
+                    Some((holder, array_ty))
                 } else {
-                    self.line(format!(
-                        "{items_ptr} = call i64* @hi_list_zeroed(i64 {count})"
-                    ));
+                    None
+                };
+                if text_holder.is_none() {
+                    if text_list {
+                        // 字符串列表没有现成的分配器：`malloc(n * 8)` 再逐槽写。
+                        let bytes = self.temp();
+                        self.line(format!("{bytes} = mul i64 {count}, 8"));
+                        let raw = self.temp();
+                        self.line(format!("{raw} = call i8* @malloc(i64 {bytes})"));
+                        self.line(format!("{items_ptr} = bitcast i8* {raw} to i8**"));
+                    } else {
+                        self.line(format!(
+                            "{items_ptr} = call i64* @hi_list_zeroed(i64 {count})"
+                        ));
+                    }
                 }
                 for (index, item) in items.iter().enumerate() {
                     let (rendered, rendered_ty) = self.emit_value(item)?;
                     let rendered = self.promote(rendered, &rendered_ty, element_ty)?;
                     let slot = self.temp();
-                    self.line(format!(
-                        "{slot} = getelementptr {element_ty}, {element_ty}* {items_ptr}, i64 {index}"
-                    ));
+                    match &text_holder {
+                        // 栈数组：先 GEP 到第 0 维再取下标（与 emit_log_write 同形）。
+                        Some((holder, array_ty)) => self.line(format!(
+                            "{slot} = getelementptr {array_ty}, {array_ty}* {holder}, i64 0, i64 {index}"
+                        )),
+                        None => self.line(format!(
+                            "{slot} = getelementptr {element_ty}, {element_ty}* {items_ptr}, i64 {index}"
+                        )),
+                    }
                     self.line(format!("store {element_ty} {rendered}, {element_ty}* {slot}"));
+                }
+                if let Some((holder, array_ty)) = &text_holder {
+                    // 栈数组是 `[n x i8*]*`，而入口要的是 `i8**`：先
+                    // `getelementptr … i64 0, i64 0` 取首元素地址（与
+                    // `emit_log_write` 传数组给 `hi_log_write` 的手法逐字同形）。
+                    // typed pointer 下两者是不同的类型，跳过这一步就是非法 IR。
+                    let base = self.temp();
+                    self.line(format!(
+                        "{base} = getelementptr inbounds {array_ty}, {array_ty}* {holder}, i64 0, i64 0"
+                    ));
+                    // `const char **hi_slist_clone(hi_int, const char **)`
+                    // （cbackend_runtime.c:1077 → :344 `clone_fields`，逐元素 malloc 副本）。
+                    // 用的是**已有**的运行时入口，与 :11614 的 `.clone()` 同一个。
+                    self.declare("declare i8** @hi_slist_clone(i64, i8**)");
+                    self.line(format!(
+                        "{items_ptr} = call i8** @hi_slist_clone(i64 {count}, i8** {base})"
+                    ));
                 }
                 let items_type = format!("{element_ty}*");
                 Ok((
