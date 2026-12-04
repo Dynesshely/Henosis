@@ -455,7 +455,7 @@ ct.hit.N:
 
 | 问题 | 后果 | 修法 |
 |---|---|---|
-| 值槽类型**写死 `hi_int`**（`ir_to_c.rs:1144` 的 `static hi_int {slot}`），而旁边就有 `infer_value_ctype`（`ir_to_c.rs:2416`） | `let s = comptime { "hi" }` 会生成 `static hi_int hi_ctval_1; … hi_ctval_1 = ("hi")` —— 非法 C（编译期报错，不是静默错值）。L1 用的是真实类型 `static {ty}`（`cbackend.rs:5154`——**该文件已随 `fbb2e99` 删除**，这个行号只剩历史记录；现行 `ir_to_c.rs:3056-3101` 仍写死 `hi_int`，所以本条问题在今天依然成立），所以 L1 的 Text comptime 正常（p11 实测 `hi`） | 用 `infer_value_ctype(value)`（或等价的 MIR 侧类型）替代硬编码 |
+| **已修（2026-12-04）**：值槽类型曾**写死 `hi_int`**（`static hi_int {slot}`），而旁边就有 `infer_value_ctype` | `let s = comptime { "hi" }` 会生成 `static hi_int hi_ctval_1; … hi_ctval_1 = ("hi")` —— 非法 C（编译期报错，不是静默错值）。L1 用的是真实类型 `static {ty}`（`cbackend.rs:5154`——**该文件已随 `fbb2e99` 删除**，这个行号只剩历史记录；现行实现曾长期写死 `hi_int`，**已于 2026-12-04 修复**：槽类型改由 `Generator::comptime_slot_ctype` 按值的真实 C 类型定型（取 `print_ctype`，与打印分派、`emit_list` 的产物同源）。修复前 `comptime { 1.5 + 1.7 }` 在 C 侧印 `3.0`（静默错值；`1.5+2.5` 因为截断后再按浮点打印仍是 4.0 而假绿），文本则编不过），所以 L1 的 Text comptime 正常（p11 实测 `hi`） | 已完成：用 `print_ctype`（或等价的发射形态类型）替代硬编码 |
 | 槽是**语句表达式里的 `static`**，在 C 里是「每个出现位置一个对象」 | 宏展开出的两个副本各得一个槽 → 与 D1 不一致（同 L1 的 1.4-c 第 1 行） | 要符合 D1，槽必须提到**文件作用域** `static`（`ir_to_c` 已有 `hoisted` 列表，`ir_to_c.rs:256-260`，且在函数之前发出） |
 | **与「两条 C 路径逐字节相同」的承诺冲突** | `tests/ir_path_parity.rs` 要求 `ir_to_c` 产物与旧 `cbackend` 一致；旧路径用的是函数内 `static` + 两个空格等历史形状 | 二选一，**必须显式裁决**：本文建议 MIR 路径按 D1 走（文件作用域槽），把 L1 退役当作这条 parity 承诺的终点；过渡期的 parity 测试承诺收窄为「`COVERED` 里列出的用例」，并在测试头注里写明这条不一致 |
 
@@ -491,7 +491,7 @@ cache_id 由「(单元, 源码位置)」查出，查不到才分配新号并登�
    另加两条针对性用例：
    `fn f() -> Integer { comptime { 40 + 2 } }` → 42（块尾，钉住 L1 的 1.4-c 第 2 行）；
    `macro + comptime` 的 p10 → 1/1/1（钉住 D1 的宏副本共享）。
-3. `ir_to_c`：Text / Number 值的 `comptime` 能编译（槽类型不再是 `hi_int`）。
+3. `ir_to_c`：Text / Number / Boolean / 记录 / 列表值的 `comptime` 都能编译且三路一致（槽类型按值定型，2026-12-04）。
 
 ## 4. 为什么两个原生后端至今没有它（是难度问题还是优先级问题）
 
@@ -503,7 +503,7 @@ cache_id 由「(单元, 源码位置)」查出，查不到才分配新号并登�
   （`cbackend.rs:8426`、`llvm.rs:12235`）。**（2026-12-04 补注：两个文件已随 `fbb2e99` 删除，
   这两条测试名今天在 `crates/henosis/tests/` 里也已搜不到；行号与测试名都只剩历史记录。）**
 - **真正缺的是 MIR 路径**：`ir_to_llvm` 没有 `Value::Comptime` 分支（`ir_to_llvm.rs:1201`）**（2026-12-04 补注：该分支其后已落地，现行实现是 `ir_to_llvm.rs:4042-4099` 的 `emit_comptime`；本节写的是当时的缺失状态，结论「是优先级问题不是难度问题」不变）**；
-  `ir_to_c` 有，但槽类型写死 `hi_int`（`ir_to_c.rs:1144`）。
+  `ir_to_c` 有，但槽类型曾写死 `hi_int`（**2026-12-04 已修**，见 §4 表格与 `comptime_slot_ctype`）。
 
 **结论：是优先级 + 覆盖率顺序问题，不是难度问题。** 证据：
 
