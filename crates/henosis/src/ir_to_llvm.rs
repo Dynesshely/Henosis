@@ -755,11 +755,20 @@ impl<'a> Generator<'a> {
     /// 才带着用户写的注解，所以本表以它们为准，注解说不清 V 时退回「映射字面量的
     /// entry 形态」（与 C 侧 `map_value_of` 同一判据，见 `map_value_of`）。
     ///
-    /// entry 形态只认**写在源码上的类型事实**（字面量、内建调用的文档返回类型，
-    /// 见 `map_literal_value_ty`）；顶层 `let` 那条「无注解时已被
-    /// `literal_init_ty` 补成 `Map(Text, Int)`」的粗兜底另有反超判据
-    /// （`overtake_global_map_values`，与 C 侧 `map_value_overtakes_fallback`
-    /// 同口径）。
+    /// entry 形态与 C 侧 `value_ctype_opt` 同宽：字面量、内建调用的文档返回类型、
+    /// **读槽、字段、用户函数调用、方法调用**（见 `map_literal_value_ty` 的形态表）。
+    /// 顶层 `let` 那条「无注解时已被 `literal_init_ty` 补成 `Map(Text, Int)`」的
+    /// 粗兜底另有反超判据（`overtake_global_map_values`，与 C 侧
+    /// `map_value_overtakes_fallback` 同口径）。
+    ///
+    /// **时序**：本步在 `emit_module` 里排在 `prepare_types` / `prepare_closures`
+    /// 之后、`plan_methods` 与任何发射之前（见那里的调用顺序）。所以
+    /// `slot_llvm_types` 与 `methods` 这时**都是空的**——本步一条都
+    /// 不查它们，只查**在 `Generator::new` 或 `prepare_types` 里就已建好**的静态表：
+    /// `slot_mir_types`（`Mir::all_slot_types` 快照）、`mir.functions[].ret`、
+    /// `mir.types[].fields`、`Mir::method_sources`（纯函数，与 `plan_methods`
+    /// 同一份推导）以及 `named_types`（`llvm_type` 要用）。补判据而查不到表
+    /// 是这一步最容易白做的地方，所以宁可只查这四份。
     ///
     /// 这是「谁声明谁登记」的又一例（与 `slot_llvm_types` 同一条）：
     /// 生成阶段只查表，不做第二套推断。
@@ -767,7 +776,7 @@ impl<'a> Generator<'a> {
         let mir = self.mir;
         let mut table: std::collections::HashMap<u32, Ty> = std::collections::HashMap::new();
         for global in &mir.globals {
-            if let Some(value) = map_value_of(&global.ty, None) {
+            if let Some(value) = map_value_of(self, &global.ty, None) {
                 table.insert(global.slot.0, value);
             }
         }
@@ -785,17 +794,17 @@ impl<'a> Generator<'a> {
         }
         for (block, params) in bodies {
             for (slot, _, ty) in params {
-                if let Some(value) = map_value_of(ty, None) {
+                if let Some(value) = map_value_of(self, ty, None) {
                     table.insert(slot.0, value);
                 }
             }
-            scan_block_for_map_values(block, &mut table);
+            scan_block_for_map_values(self, block, &mut table);
         }
         // 顶层 `let` 的初值在 `$script` 的首条赋值里，不在 `GlobalVar.ty` 上
         // （无注解时后者只剩 `literal_init_ty` 的粗兜底）。这一步按判据让
         // 「初值形态」把它反超过去——与 C 侧 `map_value_overtakes_fallback`
         // 同一分口径，见 `overtake_global_map_values`。
-        overtake_global_map_values(mir, &mut table);
+        overtake_global_map_values(self, &mut table);
         self.map_values = table;
     }
 
@@ -8370,7 +8379,7 @@ impl<'a> Generator<'a> {
             // 映射字面量：V 由**每个 entry 的值**共同决定，全部同型才算得出。
             // 不同型（`{ "a": 1, "b": "x" }`）返回 None，由调用方报错——与 C 侧
             // 「必须同为一种类型，否则不给值槽打印器」同一判据。
-            Value::Map { entries, .. } => map_literal_value_ty(entries),
+            Value::Map { entries, .. } => map_literal_value_ty(self, entries),
             // `then` 之类展开出来的「前置语句 + 最终值」：V 看最终值。
             Value::Sequence { value, .. } => self.map_value_ty(value),
             _ => None,
@@ -13056,14 +13065,18 @@ fn ir_type_of(ty: &Ty) -> String {
 ///    形态**——必须全部同型，与 C 侧 `map_value_of` 同一判据。
 ///
 /// 两边都说不清就返回 `None`，由调用方明确报错。
-fn map_value_of(ty: &Ty, init: Option<&Value>) -> Option<Ty> {
+///
+/// `generator` 只用来查**预扫描期就已经齐备**的静态表（`slot_mir_types` /
+/// `mir.functions` / `mir.types` / `Mir::method_sources` / `named_types`），
+/// 不碰任何发射期才填的登记表——理由见 `map_entry_value_ty` 的注释。
+fn map_value_of(generator: &Generator<'_>, ty: &Ty, init: Option<&Value>) -> Option<Ty> {
     if let Ty::Map(_, value) = ty {
         if !undecided_type(value) {
             return Some((**value).clone());
         }
     }
     match init {
-        Some(Value::Map { entries, .. }) => map_literal_value_ty(entries),
+        Some(Value::Map { entries, .. }) => map_literal_value_ty(generator, entries),
         _ => None,
     }
 }
@@ -13072,26 +13085,48 @@ fn map_value_of(ty: &Ty, init: Option<&Value>) -> Option<Ty> {
 ///
 /// 只服务「`print({"a": 1})` / `m.get(k)` 该用哪支值槽打印器、按哪个 V 拆箱」
 /// 这一件事：`emit_map` 已经把每个 entry 的值求值过一遍，但那些类型在求值后就丢了；
-/// 这里按值的**形态**重新取一次（不是第二套推断——见下面认得的形态）。
+/// 这里按值的**形态**重新取一次（不是第二套推断——见 `map_entry_value_ty` 的形态表）。
 ///
 /// 与 C 侧 `ir_to_c::Generator::map_value_of` 的字面量分支**同一分口径**：那边对
-/// 每个 entry 取 `value_ctype_opt`，全部同型才给 V；这里取不到那个完整推断入口
-/// （`emit_value` 会真的发指令），只认**写在源码上的类型事实**：
+/// 每个 entry 取 `value_ctype_opt`，全部同型才给 V。这里不调 `emit_value`
+/// （那会真的发指令），但取到的每个值都与 `value_ctype_opt` **同源**——要么是
+/// 写在源码上的类型事实，要么是 MIR 静态表：
 ///
 /// | entry 形态 | 取法 | 为什么不会猜错 |
 /// |---|---|---|
 /// | 字面量 | 形态即类型 | 与 `lower::literal_init_ty` 同一张表 |
 /// | 内建调用 | `docs/stdlib` 的签名原文 → 本后端的返回表示 | 与 `emit_builtin` 的交叉校验同一张表 |
+/// | 读槽 | `slot_mir_types`（`Mir::all_slot_types` 快照） | 与 `place_ctype` 的回落级同一份表 |
+/// | 字段 | 记录 / 类布局的 `FieldDecl.ty` | 与 `field_ctype` / `field_of` 同源 |
+/// | 用户函数调用 | `Function.ret` | ADR 0039 之后非 void 必须写返回标注 |
+/// | 方法调用 | `Mir::method_sources` 的 `MethodDef.ret` | 与 `plan_methods` 同一份推导 |
 ///
 /// 内建这一条正是 `let m = { "k": Json.of(9) }` 的缺陷所在：`literal_init_ty`
 /// 对 Call 给不出类型（兜 `Int`），而 `emit_map` 装箱用的是**实际**类型
 /// （Json 句柄，标签 6）——打印器若按整数读 `i64` 字段，就是 `{k: 0}` 这种静默错值。
+/// 读槽 / 字段 / 函数 / 方法这四条补的是同一类缺口（`let s = "x"; {"k": s}` 等），
+/// 其中顶层那一格原本是**静默错值**（`{k: 0}`）：补上之后
+/// `overtake_global_map_values` 才拿得到「初值形态」的答案。
 ///
-/// 其余形态（用户函数 / 方法调用 / 读槽 / 分支）一律 `None`：C 侧靠它的完整推断
-/// 入口覆盖得更多，LLVM 侧没有等价物，硬补一份就是两套会漂移的事实。
+/// 仍不认的形态（分支 / `Index` / `Deref` / 记录与容器的 V）一律 `None`：
 /// 推不出来 → 不登记 → 用到 V 的地方**明确报错**，不是静默错值。
-fn map_literal_value_ty(entries: &[(Value, Value)]) -> Option<Ty> {
-    fn one(mut value: &Value) -> Option<Ty> {
+fn map_literal_value_ty(generator: &Generator<'_>, entries: &[(Value, Value)]) -> Option<Ty> {
+    let (_, first) = entries.first()?;
+    let ty = map_entry_value_ty(generator, first)?;
+    let same = entries
+        .iter()
+        .all(|(_, entry)| map_entry_value_ty(generator, entry).as_ref() == Some(&ty));
+    same.then_some(ty)
+}
+
+/// 映射字面量里**单个 entry 值**的静态 V（判据见上面那张形态表）。
+///
+/// 与 C 侧 `value_ctype_opt`（`ir_to_c.rs:9207`）的覆盖面同一份：字面量 / 内建调用 /
+/// 读槽 / 字段 / 用户函数调用 / 方法调用。取到的 LLVM 类型都过 `map_value_ty_of_llvm`
+/// ——只放行后端真有**裸载荷**的五种（Integer / Number / Boolean / Text / Json）；
+/// 记录 / 列表 / Map / 可选一律 `None`（宁可明确报错，也不猜一个会读错字段的 V）。
+fn map_entry_value_ty(generator: &Generator<'_>, value: &Value) -> Option<Ty> {
+    let mut value = value;
         // `then` 之类展开出来的「前置语句 + 最终值」：类型看最终值。
         // `Sequence.value` 是 `Box<Value>`，所以取 `&**inner` 才回到 `&Value`。
         while let Value::Sequence { value: inner, .. } = value {
@@ -13119,13 +13154,112 @@ fn map_literal_value_ty(entries: &[(Value, Value)]) -> Option<Ty> {
                 let llvm = builtin_return_text_to_llvm(text)?;
                 map_value_ty_of_llvm(&llvm)
             }
+            // 读槽 / 字段：查 MIR 的静态类型。槽走 `slot_mir_types`（`all_slot_types`
+            // 的快照，形参、模块级槽、嵌套块里的声明都在里面）；字段走记录 / 类的
+            // 布局声明——与 C 侧 `place_ctype`（槽表 → 字段布局）同一个覆盖面。
+            Value::Load(place) | Value::Field(place) => {
+                let ty = static_ty_of_place(generator, place)?;
+                map_value_ty_of_static_ty(generator, &ty)
+            }
+            // 用户函数调用：返回标注在 `Function.ret` 上（非 void 必写，见 ADR 0039），
+            // 不需要看实参——与 C 侧 `function_return` 查登记表同一件事。
+            Value::Call {
+                callee: Callee::Function { name, .. },
+                ..
+            } => {
+                let function = generator
+                    .mir
+                    .functions
+                    .iter()
+                    .find(|function| function.name == *name)?;
+                map_value_ty_of_static_ty(generator, &function.ret)
+            }
+            // 方法调用：接收者的**静态类型** → 方法返回标注。方法的解析走
+            // `Mir::method_sources`（与 `plan_methods` 同一份推导：继承重发与接口
+            // 默认方法都在里面），所以 `d.total()` 得到的类方法是子类那份也算得对。
+            Value::Call {
+                callee: Callee::Method(name),
+                recv: Some(receiver),
+                ..
+            } => {
+                let Ty::Named(owner) = static_ty_of_value(generator, receiver)? else {
+                    return None;
+                };
+                let method = generator
+                    .mir
+                    .method_sources(&owner)
+                    .into_iter()
+                    .find(|source| crate::overload::same_fn_name(&source.method.name, name))?;
+                map_value_ty_of_static_ty(generator, &method.method.ret)
+            }
             _ => None,
         }
+}
+
+/// 一个位置在 MIR 里的**静态类型**（只查表，不做推断）。
+///
+/// 与 C 侧 `place_ctype` 同一条两级来源：`slot_mir_types`（`Mir::all_slot_types`
+/// 的快照）→ 记录 / 类的字段声明。
+fn static_ty_of_place(generator: &Generator<'_>, place: &Place) -> Option<Ty> {
+    match place {
+        Place::Slot(slot) => generator.slot_mir_types.get(&slot.0).cloned(),
+        Place::Field(base, name) => {
+            let Ty::Named(type_name) = static_ty_of_place(generator, base)? else {
+                return None;
+            };
+            let layout = generator.layout(&type_name)?;
+            // 字段顺序与 `field_of` 同源：类走 `layout_fields`（父类链在前），
+            // 记录走自己的 `fields`。
+            let declared = if layout.is_class {
+                generator.mir.layout_fields(&type_name)
+            } else {
+                layout.fields.clone()
+            };
+            declared
+                .iter()
+                .find(|field| &field.name == name)
+                .map(|field| field.ty.clone())
+        }
+        // 下标元素 / by ref 解引用：元素表示取决于容器而不是声明的 `Ty`
+        // （`%hi_vlist` 的元素是带标签的 `%hi_val`），不在这里猜——调用方落到
+        // `None`，用到 V 的地方明确报错。
+        Place::Index(..) | Place::Deref(..) => None,
     }
-    let (_, first) = entries.first()?;
-    let ty = one(first)?;
-    let same = entries.iter().all(|(_, entry)| one(entry).as_ref() == Some(&ty));
-    same.then_some(ty)
+}
+
+/// 一个值在 MIR 里的**静态类型**：只服务方法调用接收者的类型判定，不求值。
+fn static_ty_of_value(generator: &Generator<'_>, value: &Value) -> Option<Ty> {
+    let mut value = value;
+    while let Value::Sequence { value: inner, .. } = value {
+        value = &**inner;
+    }
+    match value {
+        Value::Load(place) | Value::Field(place) => static_ty_of_place(generator, place),
+        Value::Literal(Literal::Int(_)) => Some(Ty::Int),
+        Value::Literal(Literal::Float(_)) => Some(Ty::Num),
+        Value::Literal(Literal::Text(_)) => Some(Ty::Text),
+        Value::Literal(Literal::Bool(_)) => Some(Ty::Bool),
+        // `let r = R(…)` 的槽类型本来就是 `Named("R")`，但接收者是字面构造时
+        // 槽表里还没有它（`R(…).describe()`），这里按构造点补一级。
+        Value::Call {
+            callee: Callee::Construct(name),
+            ..
+        } => Some(Ty::Named(name.clone())),
+        _ => None,
+    }
+}
+
+/// 静态 `Ty` → Map 的 V。
+///
+/// 判据只有一条：用 `llvm_type` 拿到本后端的表示，再由 `map_value_ty_of_llvm`
+/// 认那五种裸载荷——**同一个入口**，所以「按什么装箱」与「按什么打印」不会分家。
+/// `Unknown` / `Named("Result")`（`undecided_type`）与 `NoneTy` 必须先挡掉：
+/// `llvm_type` 对它们会给出 `i64` / `void` 这种**看起来像**答案的表示。
+fn map_value_ty_of_static_ty(generator: &Generator<'_>, ty: &Ty) -> Option<Ty> {
+    if undecided_type(ty) || matches!(ty, Ty::NoneTy) {
+        return None;
+    }
+    map_value_ty_of_llvm(&generator.llvm_type(ty))
 }
 
 /// LLVM 类型 → Map 的 V（语言层 `Ty`）：`map_value_kind_of_llvm` 的反向。
@@ -13153,13 +13287,17 @@ fn map_value_ty_of_llvm(ty: &str) -> Option<Ty> {
 /// 必须递归：声明可以出现在 `if` / `while` / `for` / `switch` 分支 / 嵌套块里，
 /// 而那些槽同样可以被打印。漏扫的后果不是「少一条记录」，而是**打印时明确报错**
 /// （`map_value_ty` 查不到就不兜底），所以漏了会被立刻发现，不会静默印错。
-fn scan_block_for_map_values(block: &Block, table: &mut std::collections::HashMap<u32, Ty>) {
+fn scan_block_for_map_values(
+    generator: &Generator<'_>,
+    block: &Block,
+    table: &mut std::collections::HashMap<u32, Ty>,
+) {
     for statement in &block.stmts {
         match statement {
             Stmt::Decl {
                 slot, ty, init, ..
             } => {
-                if let Some(value) = map_value_of(ty, init.as_ref()) {
+                if let Some(value) = map_value_of(generator, ty, init.as_ref()) {
                     table.insert(slot.0, value);
                 }
             }
@@ -13168,22 +13306,22 @@ fn scan_block_for_map_values(block: &Block, table: &mut std::collections::HashMa
                 else_block,
                 ..
             } => {
-                scan_block_for_map_values(then_block, table);
+                scan_block_for_map_values(generator, then_block, table);
                 if let Some(otherwise) = else_block {
-                    scan_block_for_map_values(otherwise, table);
+                    scan_block_for_map_values(generator, otherwise, table);
                 }
             }
-            Stmt::While { body, .. } => scan_block_for_map_values(body, table),
-            Stmt::For { body, .. } => scan_block_for_map_values(body, table),
-            Stmt::Partition { body, .. } => scan_block_for_map_values(body, table),
+            Stmt::While { body, .. } => scan_block_for_map_values(generator, body, table),
+            Stmt::For { body, .. } => scan_block_for_map_values(generator, body, table),
+            Stmt::Partition { body, .. } => scan_block_for_map_values(generator, body, table),
             Stmt::Switch { arms, .. } => {
                 for arm in arms {
                     if let crate::ir::MatchBody::Block(body) = &arm.body {
-                        scan_block_for_map_values(body, table);
+                        scan_block_for_map_values(generator, body, table);
                     }
                 }
             }
-            Stmt::Block(inner) => scan_block_for_map_values(inner, table),
+            Stmt::Block(inner) => scan_block_for_map_values(generator, inner, table),
             _ => {}
         }
     }
@@ -13197,6 +13335,11 @@ fn scan_block_for_map_values(block: &Block, table: &mut std::collections::HashMa
 /// `GlobalVar.ty` 上，无注解时已被 `lower::literal_init_ty` 按初值补过一次——
 /// `Json.of(…)` 这类**不是字面量**的 entry 在那里一律兜 `Int`。
 ///
+/// 反超的**判据来源**与 C 侧同宽：entry 的形态可以是字面量、内建调用、读槽、
+/// 字段、用户函数调用、方法调用（见 `map_literal_value_ty`）。这一条正是
+/// 顶层 `let s = "x"; let m = { "k": s }; print(m)` 的修法：以前读槽给不出 V，
+/// 于是沿用 `Map(Text, Int)` 的粗兜底，按 `i64` 读文本槽、**静默印出 `{k: 0}`**。
+///
 /// 四条同时成立才反超（与 C 侧逐条对应）：
 ///
 /// 1. 已登记的必须是 `Ty::Int`——`literal_init_ty` 唯一的兜底值。登记成别的
@@ -13209,7 +13352,11 @@ fn scan_block_for_map_values(block: &Block, table: &mut std::collections::HashMa
 ///    也可能是用户写的 `Integer`——用户若写了与初值矛盾的注解
 ///    （`Map<Text, Integer>` 配 `Json.of(9)`），`check` 会先拒，能走到发射期的
 ///    注解必与初值吻合（与 C 侧 `MapVEvidence::Global` 同一条理由）。
-fn overtake_global_map_values(mir: &Mir, table: &mut std::collections::HashMap<u32, Ty>) {
+fn overtake_global_map_values(
+    generator: &Generator<'_>,
+    table: &mut std::collections::HashMap<u32, Ty>,
+) {
+    let mir = generator.mir;
     // 顶层 `let` 的初值在入口 `$script` 的首条赋值里（`lower::lower_module`）：
     // `GlobalVar` 只有声明类型，没有初值字段。
     let Some(entry) = mir.entry else {
@@ -13255,7 +13402,7 @@ fn overtake_global_map_values(mir: &Mir, table: &mut std::collections::HashMap<u
         let Value::Map { entries, .. } = value else {
             continue;
         };
-        let Some(fine) = map_literal_value_ty(entries) else {
+        let Some(fine) = map_literal_value_ty(generator, entries) else {
             continue;
         };
         if fine != Ty::Int {
