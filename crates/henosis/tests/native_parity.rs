@@ -5234,6 +5234,72 @@ fn bare_name_binding_patterns_run_three_way() {
     run_three_way("bare-name-bind", BARE_NAME_BIND_PATTERNS);
 }
 
+/// 列表字面量的**非常量元素**：变量、字段访问、函数调用。
+///
+/// C 侧原来只认 `Value::Literal(Literal::Int)`，其余直接报「尚未支持该列表元素」；
+/// 文本列表更糟——它把 `emit_value` 的结果塞进 file-scope static 数组，变量名在那
+/// 个作用域不可见，于是**生成非法 C**（`use of undeclared identifier 's'`）。
+///
+/// 修法的关键是**生命周期**：非常量元素要落成运行期构造，且必须调
+/// `hi_list_clone_fields` / `hi_slist_clone_fields`（深拷贝到堆），不能直接把块
+/// 作用域的复合字面量塞进 `hi_ilist` —— 那样 `fn f(x: Integer) -> List<Integer> { [x] }`
+/// 返回后就是悬垂指针。这条用例里的函数返回形态就是钉这一点的。
+const LIST_LITERAL_WITH_RUNTIME_ELEMENTS: &str = r#"fn from_var(x: Integer) -> List<Integer> {
+    [x]
+}
+
+fn from_text(s: Text) -> List<Text> {
+    [s]
+}
+
+let n = 2
+let s = "hi"
+
+print([5])
+print([n])
+print([1, n, 3])
+print([n, n])
+print(from_var(7))
+print(from_var(7).length)
+print([s])
+print(["a", s])
+print(from_text("hi"))
+print([Math.abs(-3)])
+print([1, 2, 3])
+print(["a", "b"])
+print([])
+
+// 绑定到变量：C 侧曾把槽声明成 hi_ilist 而值发 hi_slist（C 编译失败）；
+// LLVM 侧曾把 [s] 当整数列表（i8* -> i64）。两边各补了一条「发射期类型
+// 反超 MIR 粗兜底」的规则。
+//
+// 必须在函数体内：顶层 `let bound = [s]` 走模块全局定型
+// （emit_module_globals 按 GlobalVar.ty 定成 %hi_ilist），那是另一处既有缺口，
+// 两边都还没修。用例只钉函数内这一格。
+fn bind_and_print(s: Text) -> List<Text> {
+    let bound = [s]
+    print(bound)
+    print(bound.length)
+    for item in bound {
+        print(item)
+    }
+    bound
+}
+
+print(bind_and_print("hi"))
+"#;
+
+#[test]
+fn list_literals_with_runtime_elements_run_three_way() {
+    let expected = henosis::eval::run(LIST_LITERAL_WITH_RUNTIME_ELEMENTS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "[5]\n[2]\n[1, 2, 3]\n[2, 2]\n[7]\n1\n[hi]\n[a, hi]\n[hi]\n[3]\n[1, 2, 3]\n[a, b]\n[]\n[hi]\n1\nhi\n[hi]\n",
+        "列表字面量的解释器基准变了"
+    );
+    run_three_way("list-literals-runtime-elements", LIST_LITERAL_WITH_RUNTIME_ELEMENTS);
+}
+
 /// `Json.of(列表)`：`%hi_ilist`（整数）与 `%hi_slist`（文本）两种列表转 JSON 数组。
 ///
 /// 这是「文档承诺、C 能跑、LLVM 不行」清单上的最后一个成员。C 侧用
