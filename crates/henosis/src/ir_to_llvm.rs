@@ -4494,13 +4494,15 @@ impl<'a> Generator<'a> {
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 // 文本比较：C 里直接比指针是错的，两边都走 `strcmp`（与 `ir_to_c`
-                // 的 `text_compare` 同一条判据）。大小比较在语言层没有定义，报错。
+                // 的 `text_compare` 同一条判据）。
+                //
+                // **大小比较（`<` / `<=` / `>` / `>=`）也走 `strcmp`**：解释器
+                // `eval.rs::compare` 对 `(Str, Str)` 用 Rust `String::partial_cmp`，
+                // 也就是 UTF-8 **字节序**；`strcmp` 按 `unsigned char` 比到 NUL，同序
+                // （`cbackend_runtime.c:2388` 对 min/max 用的是同一条判据）。
+                // 以前这里在文本大小比较上直接报错，于是 `print("a" < "b")` 解释器印
+                // `true`、`build` 编不过——后端比基准更严格（0034 §6.5 禁止）。
                 if left_ty == "i8*" || right_ty == "i8*" {
-                    if !matches!(op, BinOp::Eq | BinOp::Ne) {
-                        return Err(format!(
-                            "ir_to_llvm 不支持文本的大小比较（{op:?}），只有 == / !="
-                        ));
-                    }
                     let left_code = self.promote(left_code, left_ty, "i8*")?;
                     let right_code = self.promote(right_code, right_ty, "i8*")?;
                     self.declare("declare i32 @strcmp(i8*, i8*)");
@@ -4508,11 +4510,20 @@ impl<'a> Generator<'a> {
                     self.line(format!(
                         "{compared} = call i32 @strcmp(i8* {left_code}, i8* {right_code})"
                     ));
-                    let zero = self.temp();
-                    let predicate = if matches!(op, BinOp::Eq) { "eq" } else { "ne" };
-                    self.line(format!("{zero} = icmp {predicate} i32 {compared}, 0"));
+                    // `strcmp` 的三值符号就是解释器的 `Ordering`：再拿结果与 0 比。
+                    let predicate = match op {
+                        BinOp::Eq => "eq",
+                        BinOp::Ne => "ne",
+                        BinOp::Lt => "slt",
+                        BinOp::Le => "sle",
+                        BinOp::Gt => "sgt",
+                        BinOp::Ge => "sge",
+                        _ => unreachable!(),
+                    };
+                    let flag = self.temp();
+                    self.line(format!("{flag} = icmp {predicate} i32 {compared}, 0"));
                     let widened = self.temp();
-                    self.line(format!("{widened} = zext i1 {zero} to i32"));
+                    self.line(format!("{widened} = zext i1 {flag} to i32"));
                     return Ok((widened, "i32".to_string()));
                 }
                 let predicate = match op {
@@ -4557,6 +4568,35 @@ impl<'a> Generator<'a> {
                 let widened = self.temp();
                 self.line(format!("{widened} = zext i1 {temp} to i32"));
                 Ok((widened, "i32".to_string()))
+            }
+            // `a ** b`：与解释器 `eval.rs::arith` 的 `"**"` 分支**同一条判据**——
+            // **两个操作数都是 Integer 时结果是整数**（`2 ** 10` 印 `1024`），
+            // 任一边是 Number 时结果是浮点（`2.0 ** 3` 印 `8.0`）。
+            //
+            // 整数幂**不能**落成 `(hi_int)pow((double)a, (double)b)`（`ir.rs:376`
+            // 记的是那种旧口径）：double 往返会把浮点结果截成整数，大整数也会丢
+            // 精度。这里直接调常驻运行时的 `hi_math_pow_int`（`cbackend_runtime.c:2271`，
+            // 与整数 `n.pow(e)` 的 `("i64", "pow")` 分支**同一个符号**）：负指数与
+            // 溢出都是运行期错误，语义与解释器的整数幂一致，也不必多链 libm。
+            // 浮点幂走 libm `pow`——与 `Math.pow`（本文件 `("Math", "pow")`）同符号。
+            BinOp::Pow => {
+                if is_float {
+                    let left_code = self.promote(left_code, left_ty, "double")?;
+                    let right_code = self.promote(right_code, right_ty, "double")?;
+                    self.declare("declare double @pow(double, double)");
+                    self.line(format!(
+                        "{temp} = call double @pow(double {left_code}, double {right_code})"
+                    ));
+                    Ok((temp, "double".to_string()))
+                } else {
+                    let left_code = self.promote(left_code, left_ty, "i64")?;
+                    let right_code = self.promote(right_code, right_ty, "i64")?;
+                    self.declare("declare i64 @hi_math_pow_int(i64, i64, i64)");
+                    self.line(format!(
+                        "{temp} = call i64 @hi_math_pow_int(i64 {left_code}, i64 {right_code}, i64 {line})"
+                    ));
+                    Ok((temp, "i64".to_string()))
+                }
             }
             other => Err(format!("ir_to_llvm 尚未支持该二元运算：{other:?}")),
         }
