@@ -132,11 +132,25 @@ pwsh -NoProfile -File .\scripts\cargo.ps1 test
 # 3. 格式化 0 违规
 .\target\debug\henosis.exe format --check examples
 
-# 4. lint 0 诊断
+# 4. lint **0 个 Error**（Warning 允许，见下）
 .\target\debug\henosis.exe lint examples\runnable
 ```
 
 四条全过再提交。任一条不确定，就先别提交，把情况报告给用户。
+
+### 关于 lint 的 Warning
+
+基线是 **0 Error + 3 Warning**（2026-12-04 起）。那 3 条来自
+`comptime/cache-shared`（ADR 0036 D4），命中：
+
+- `examples/runnable/27-metaprogramming.henosis:11`
+- `examples/runnable/39-comptime-statement.henosis:7` 与 `:33`
+
+这三个示例的 intent **就是**演示「同一个 `comptime` 只求值一次」，而那是 D4 陷阱
+本身——要演示它就必须有可观察的副作用，就必须引用外层 `var`。所以警告是对的，
+**不要把示例改掉来消警告**（那就删掉了教学点），也不要因此削规则。
+
+`lint` 的退出码只看 Error（`main.rs:383`），所以这 3 条不阻断任何流程。
 
 ## 八、文档的单一事实源
 
