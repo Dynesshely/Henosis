@@ -5336,6 +5336,29 @@ fn comptime_slot_types_cover_every_value_kind() {
     );
     run_three_way("comptime-slot-types", COMPTIME_SLOT_TYPES);
 }
+/// Map 的 V 也可以是**下标读**：`{ "k": xs[0] }`。
+///
+/// 只覆盖**裸载荷**列表（`List<Integer>` 的 `%hi_ilist`、`List<Text>` 的
+/// `%hi_slist`）。`List<Number>` / `List<Boolean>` 走的是 `%hi_vlist`：它的元素
+/// 宽度按**字面量形态**注册（`List<Number>` 里的 `1` 注册成 `i64` 而不是 `double`），
+/// 而静态类型只能给出 `double`——按 `double` 选打印器就会去读整数元素的 `f` 槽，
+/// 产生 `{k: 0.0}` 这种**不报错的错误值**。所以那两类刻意保留明确报错。
+const MAP_VALUE_FROM_INDEX: &str = r#"fn main() {
+    let xs = [7, 8]
+    let m = { "k": xs[0] }
+    print(m)
+
+    let ss = ["a", "b"]
+    let n = { "k": ss[1] }
+    print(n)
+}"#;
+
+#[test]
+fn map_value_from_index_runs_three_way() {
+    let expected = henosis::eval::run(MAP_VALUE_FROM_INDEX).expect("解释器执行失败");
+    assert_eq!(expected, "{k: 7}\n{k: b}\n", "下标作 V 的解释器基准变了");
+    run_three_way("map-value-from-index", MAP_VALUE_FROM_INDEX);
+}
 /// Map 的值类型 V 从**取值形态**推断：读槽 / 字段 / 用户函数调用 / 方法调用。
 ///
 /// 这些形状的 Map 字面量在 C 侧一直能过，LLVM 侧曾经一律报
