@@ -5336,6 +5336,57 @@ fn comptime_slot_types_cover_every_value_kind() {
     );
     run_three_way("comptime-slot-types", COMPTIME_SLOT_TYPES);
 }
+/// Map 的值类型 V 从**取值形态**推断：读槽 / 字段 / 用户函数调用 / 方法调用。
+///
+/// 这些形状的 Map 字面量在 C 侧一直能过，LLVM 侧曾经一律报
+/// 「无法确定要打印的 Map 的值类型」；**顶层更糟**——`GlobalVar.ty` 被
+/// `literal_init_ty` 补成 `Map(Text, Int)`，于是按 `i64` 读文本槽、静默印 `0`。
+///
+/// LLVM 的预扫描（`prepare_map_values`）在 `emit_module` 之前跑，那时发射期登记表
+/// 全空，所以这类判据只能查**静态**表（`slot_mir_types` / `mir.types` /
+/// `mir.functions[].ret` / `MethodDef.ret`）。
+const MAP_VALUE_FROM_STATIC_SHAPES: &str = r#"record R {
+    v: Text
+}
+
+fn pick() -> Integer {
+    7
+}
+
+fn main() {
+    let s = "x"
+    let m1 = { "k": s }
+    print(m1)
+
+    let n = 9
+    let m2 = { "k": n }
+    print(m2)
+
+    let r = R(v: "f")
+    let m3 = { "k": r.v }
+    print(m3)
+
+    let m4 = { "k": pick() }
+    print(m4)
+}
+
+// 顶层：曾是静默错值（{k: 0}）
+let top = "t"
+let mtop = { "k": top }
+print(mtop)
+"#;
+
+#[test]
+fn map_value_inferred_from_static_shapes_runs_three_way() {
+    let expected = henosis::eval::run(MAP_VALUE_FROM_STATIC_SHAPES).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        // 顶层语句先于 main 执行（脚本顺序），所以 mtop 的输出在最前。
+        "{k: t}\n{k: x}\n{k: 9}\n{k: f}\n{k: 7}\n",
+        "Map V 从取值形态推断的解释器基准变了"
+    );
+    run_three_way("map-value-static-shapes", MAP_VALUE_FROM_STATIC_SHAPES);
+}
 /// 无注解的 `Map<Text, Json>`：值类型 V 曾被 MIR 的粗兜底占住成整数。
 ///
 /// `let m = { "k": Json.of(9) }` 的槽类型来自 `literal_init_ty`，它对
