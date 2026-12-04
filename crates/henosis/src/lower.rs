@@ -309,8 +309,25 @@ pub struct Lowerer<'a> {
     captures: Vec<Vec<SymbolId>>,
     /// 每个 lambda 开始下降时的作用域深度，用来判断某个槽是「自己的」还是「外层的」。
     capture_depths: Vec<usize>,
-    /// comptime 块的序号：每个块一个稳定 id，供后端生成静态缓存槽。
-    comptime_seq: u32,
+    /// comptime 的缓存键：**源码位置**（`origin.span.start`，字节偏移）→ 缓存 id。
+    ///
+    /// 按位置而不是「遇到顺序」（ADR 0036 §3.4 / D1）。这一格的存在本身就表达了
+    /// 「谁与谁共享缓存」：
+    ///
+    /// - 宏展开复制出的多个副本带着**宏体定义处**的 `start` / `end`
+    ///   （`meta::rewrite_macro_body` 只改 `text` 与 `children`，不碰位置），
+    ///   于是同一个宏被调用 N 次只登记一项，**共享首次求值的结果**；
+    /// - 两处源码书写的 comptime 即使文本逐字相同也各有各的位置，**不共享**。
+    ///
+    /// 以前这里是「自增序号」（`comptime_seq += 1`），按遇到顺序编号，于是
+    /// 宏副本各得一个 id、同一个节点被求值两次——`1 / 2 / 2` 而不是 `1 / 1 / 1`。
+    comptime_ids: HashMap<usize, u32>,
+    /// 下一个要分配的 comptime 缓存 id。
+    ///
+    /// 从 1 开始（首个 comptime 拿到 1），槽名形状与改动前一致：
+    /// C 侧 `hi_ctdone_1` / `hi_ctval_1`，LLVM 侧 `@hi_ct_done.1` / `@hi_ct_val.1`。
+    /// 变的是**谁拿哪个号**（按源码位置查表），不是槽名怎么拼。
+    next_comptime_id: u32,
     /// 临时量序号（`hi_tN`）：与旧路径的 temp 空间同名同形。
     temp_seq: u32,
     /// 当前是否在**会发射成独立函数**的体里下降（顶层函数 / 方法 / lambda）。
@@ -509,7 +526,8 @@ impl<'a> Lowerer<'a> {
             capture_depths: Vec::new(),
             macro_defs: HashMap::new(),
             unannotated_returns: HashMap::new(),
-            comptime_seq: 0,
+            comptime_ids: HashMap::new(),
+            next_comptime_id: 0,
             temp_seq: 0,
             in_function: 0,
             globals_used_in_functions: HashSet::new(),
@@ -1512,6 +1530,31 @@ impl<'a> Lowerer<'a> {
 
     fn origin_of(&self, node: &Node) -> Origin {
         Origin::new(self.span_of(node))
+    }
+
+    /// comptime 的缓存 id：按「(单元, 源码位置)」查，查不到才分配新号并登记
+    /// （ADR 0036 §3.4 / D1）。
+    ///
+    /// 参数是 `origin.span.start`（源码**字节**偏移），不是 `Node::start`
+    /// （那是 token 下标）。两者对同一棵树是一一对应的，但字节偏移与
+    /// `Origin::span` 同源，缓存键与溯源信息不会出现「两套位置」。
+    ///
+    /// **单元标识**：ADR 的键是 `(UnitId, usize)`，而当前 MIR 里没有 `UnitId`
+    /// ——多文件 `import` 是在 `main.rs` 里把各单元源码**拼成一份**再下降的
+    /// （`main.rs:722-728` 与 `main.rs:1588-1593` 的 `join("\n")`），
+    /// 所以一次下降只见到一个 AST、一套 token 表、一份字节偏移空间：
+    /// 不同单元的位置天然落在不重叠的字节区间里，不会撞。
+    /// 换句话说，这里的 `usize` 已经是「拼接后那份源码里的偏移」——
+    /// 它对本进程的这一次下降就是唯一的单元标识。ADR 的 `UnitId` 要等
+    /// MIR 真的按单元分别下降（而不是先拼源码）时才有承载它的字段。
+    fn comptime_id(&mut self, span_start: usize) -> u32 {
+        if let Some(id) = self.comptime_ids.get(&span_start) {
+            return *id;
+        }
+        self.next_comptime_id += 1;
+        let id = self.next_comptime_id;
+        self.comptime_ids.insert(span_start, id);
+        id
     }
 
     // ---- 作用域 ----
@@ -3228,12 +3271,22 @@ impl<'a> Lowerer<'a> {
                 let Some(value) = inner.tail else {
                     return Err(self.err(node, "comptime 块没有值（末位不是表达式）"));
                 };
-                self.comptime_seq += 1;
+                // 缓存键 =「这个 comptime 节点在源码里的哪一处」，不是「第几个遇到的」。
+                //
+                // 键与 origin.span.start 是同一个数（两者都走 span_of），所以 IR 里记的
+                // 溯源信息与缓存身份不会漂：宏展开复制出的多个副本带着**宏体定义处**的
+                // start / end（meta::rewrite_macro_body 只改 text 与 children，不碰位置），
+                // 它们在这里落进同一格、共享同一个 id —— 正是 D1 要的「宏副本视为同一节点」。
+                //
+                // 反过来，两处源码书写的 comptime 各有各的起点字节，各自分配一个新号，
+                // 即使文本逐字相同也不共享（D1 的后半句）。
+                let origin = self.origin_of(node);
+                let cache_id = self.comptime_id(origin.span.start);
                 Ok(Value::Comptime {
-                    cache_id: self.comptime_seq,
+                    cache_id,
                     prelude: inner.stmts,
                     value: Box::new(value),
-                    origin: self.origin_of(node),
+                    origin,
                 })
             }
             NodeKind::IfExpr => self.lower_if_expr(node),
@@ -7154,6 +7207,82 @@ mod tests {
         });
         assert!(has_comptime, "comptime 表达式应当作为赋值右值保留：{:?}", script.body.stmts);
     }
+
+    /// 从值里取那个 comptime 的 `cache_id`。
+    ///
+    /// 两种形态都要认：
+    ///
+    /// - `let a = comptime { … }`：初值直接就是 `Value::Comptime`；
+    /// - `let a = $$m()$$`：宏调用展开成**宏体块**，而块作为值下降成
+    ///   `Value::Sequence { prelude, value }`（`lower_value` 的 `NodeKind::Block` 分支），
+    ///   comptime 在 `value` 里——多一层壳，不能漏。
+    fn comptime_id_of(value: &Value) -> Option<u32> {
+        match value {
+            Value::Comptime { cache_id, .. } => Some(*cache_id),
+            // `inner` 是 `&Box<Value>`；写 `&**inner` 是显式的「Box 解引用再借用」，
+            // 不依赖自动解引用，也不碰 `as_ref` 的重载歧义。
+            Value::Sequence { value: inner, .. } => comptime_id_of(&**inner),
+            _ => None,
+        }
+    }
+
+    /// 入口里顶层声明（`let` / `var`）的初值——它们的初值都落在 `$script` 的
+    /// 一条 `Stmt::Assign` 上（`lower_module` 把顶层全局统一成「登记 + 赋值」）。
+    fn script_assign_values<'m>(mir: &'m Mir) -> Vec<&'m Value> {
+        let script = &mir.functions[mir.entry.expect("应当有入口")];
+        // `let a = …` 是**顶层全局**：初值落在入口的一条 `Stmt::Assign` 上。
+        script
+            .body
+            .stmts
+            .iter()
+            .filter_map(|stmt| match stmt {
+                Stmt::Assign { value, .. } => Some(value),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// ADR 0036 §D1：**宏展开复制出的多个副本视为同一个 comptime 节点**，共享一个 `cache_id`。
+    ///
+    /// 缺陷原貌：按「遇到顺序」编号（`comptime_seq += 1`），同一个宏被调用两次就得到
+    /// `hi_ctdone_1` / `hi_ctdone_2` 两对槽，同一个 comptime 节点被求值两次——
+    /// 解释器印 `1 / 1 / 1`，C 与 LLVM 印 `1 / 2 / 2`（2026-12-04 实测）。
+    #[test]
+    fn macro_comptime_copies_share_one_cache_id() {
+        let mir = lower(
+            "var n = 0\nmacro m() {\n    comptime { n = n + 1; n }\n}\nlet a = $$m()$$\nlet b = $$m()$$\nprint(a)\nprint(b)\nprint(n)\n",
+        );
+        let ids: Vec<u32> = script_assign_values(&mir)
+            .into_iter()
+            .filter_map(|value| comptime_id_of(value))
+            .collect();
+        assert_eq!(ids.len(), 2, "两处宏调用各展开出一个 comptime：{ids:?}");
+        assert_eq!(
+            ids[0], ids[1],
+            "宏展开的副本必须共享同一个 cache_id（D1）：{ids:?}"
+        );
+    }
+
+    /// ADR 0036 §D1 的后半句：**两处源码书写即使文本相同也不共享**。
+    ///
+    /// 与上一条互为反面判据：只钉「宏副本共享」会把「按文本去重」也放过，
+    /// 那样这两处会被错误合并成一个槽（解释器印 `1 / 2 / 2`，不是 `1 / 1 / 1`）。
+    #[test]
+    fn comptime_written_twice_gets_two_cache_ids() {
+        let mir = lower(
+            "var n = 0\nlet a = comptime { n = n + 1; n }\nlet b = comptime { n = n + 1; n }\nprint(a)\nprint(b)\nprint(n)\n",
+        );
+        let ids: Vec<u32> = script_assign_values(&mir)
+            .into_iter()
+            .filter_map(|value| comptime_id_of(value))
+            .collect();
+        assert_eq!(ids.len(), 2, "两处书写各是一个 comptime 节点：{ids:?}");
+        assert_ne!(
+            ids[0], ids[1],
+            "两处源码书写的 comptime 不能共享 cache_id（D1）：{ids:?}"
+        );
+    }
+
     #[test]
     fn names_used_in_functions_sees_call_arguments() {
         // 回归：调用实参也包在 `NodeKind::Param` 里（parser.rs 的 `f(x)` 实参包装）。
