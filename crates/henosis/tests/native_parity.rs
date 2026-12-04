@@ -5336,6 +5336,46 @@ fn comptime_slot_types_cover_every_value_kind() {
     );
     run_three_way("comptime-slot-types", COMPTIME_SLOT_TYPES);
 }
+/// 无注解的 `Map<Text, Json>`：值类型 V 曾被 MIR 的粗兜底占住成整数。
+///
+/// `let m = { "k": Json.of(9) }` 的槽类型来自 `literal_init_ty`，它对
+/// `Json.of(...)` 这种 Call 给不出元素类型，兜 `Int` → `Map<Text, Int>`。于是
+/// 值槽打印器选了 `hi_print_int`，而 JSON 标签的 `v->i` 恒为 0：
+/// `print(m)` 印 `{k: 0}`、`m.get()` 取到整数、`== Json.of(9)` 恒 false。
+/// **装箱是对的（kind=6、指针也对），只是拆箱用错了类型。**
+///
+/// 两侧各按「发射期形态反超 MIR 粗兜底」修：判据都要求「已登记的是兜底值、
+/// 初值是 Map 字面量、细形态给出别的类型、且没有写 V 注解」。用户真写矛盾注解
+/// 会被 checker 先拒（本用例最后一条钉这个）。
+const MAP_OF_JSON_WITHOUT_ANNOTATION: &str = r#"fn main() {
+    let m = { "k": Json.of(9) }
+    print(m)
+    print(m.get(key: "k"))
+    print(Json.stringify(m.get(key: "k")))
+    print(m.get(key: "k") == Json.of(9))
+
+    // 内联字面量（曾经只有这一种能过）
+    print({ "k": Json.of(9) })
+
+    // 回归：其它 V 不受影响
+    print({ "k": "v" })
+    print({ "k": 9 })
+
+    // 写了注解：不反超
+    let n: Map<Text, Json> = { "k": Json.of(1) }
+    print(n)
+}"#;
+
+#[test]
+fn map_of_json_without_annotation_runs_three_way() {
+    let expected = henosis::eval::run(MAP_OF_JSON_WITHOUT_ANNOTATION).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "{k: 9}\n9\nOk(9)\ntrue\n{k: 9}\n{k: v}\n{k: 9}\n{k: 1}\n",
+        "Map<Text, Json> 的解释器基准变了"
+    );
+    run_three_way("map-of-json", MAP_OF_JSON_WITHOUT_ANNOTATION);
+}
 /// `comptime` 的缓存单位 = **源码位置**（ADR 0036 D1）。
 ///
 /// 两个方向都要钉：
