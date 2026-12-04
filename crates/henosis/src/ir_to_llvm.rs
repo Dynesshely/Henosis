@@ -6454,13 +6454,18 @@ impl<'a> Generator<'a> {
         Ok(produced)
     }
 
-    /// 把一个值编译成 JSON 树（`Json.of` 的发射体）。
+    /// 把一个值编译成 JSON 树（`Json.of` / `Json.serialize` 的发射体）。
     ///
-    /// 逐项照旧路径 `llvm.rs::build_json_tree`：支持基础类型、Json 本身与记录。
-    /// List / Map 的构建需要循环与元素类型分派，**原生后端暂不提供**（见
-    /// docs/stdlib/core/json.md 的「原生后端边界」）；C 侧的覆盖面比这里宽
-    /// （`ir_to_c::json_build` 支持列表与 Map）——那是既有差异，不在这里悄悄补，
-    /// 但报错要说清「边界在哪」。
+    /// 覆盖面**以 C 侧 `ir_to_c::json_build`（:6700）为基准**，不另立一套：
+    /// 基础类型、Json 本身、记录、`%hi_ilist`（整数列表）、`%hi_slist`（文本列表）。
+    ///
+    /// `%hi_vlist` / `%hi_rlist` / `%hi_entries` / `%hi_illist` 在 C 侧同样是 ERROR
+    /// （落到 `json_build` 的 `other =>` 分支），所以这里也**必须**报错：只补一头
+    /// 会让「C 编不过、LLVM 编得过」，那是比两边都编不过更坏的三路分叉。
+    /// （`%hi_map` 是**另一处**既有缺口：C 有、LLVM 没有。它不在本批范围里，
+    /// 不要因为读到这段注释就顺手当成已覆盖。）
+    /// 列表构树要发循环，形状照本文件既有的 `emit_for_list`（:3384）：
+    /// 计数器落入口块 alloca、四个基本块（cond / body / step / end）由 `block_seq` 编号。
     ///
     /// 每个 `declare` 上面的注释是 `cbackend_native.c` 里的**原型原文**：
     /// 照抄原型、不照调用点拼（拼错参数个数的后果是运行期崩溃，不是编译错误）。
@@ -6511,6 +6516,11 @@ impl<'a> Generator<'a> {
                 ));
                 Ok(out)
             }
+            // 列表（`%hi_ilist` / `%hi_slist`）：与 C 侧 `json_build` 的 :6714 / :6722
+            // 两条分支同一条规则——先按长度建数组，再逐元素 `array_set`。
+            // 子节点仍交回本函数（i64 → `hi_json_new_int`、i8* → `hi_json_new_str`），
+            // 叶子构造只此一份，不在这里另写一遍。
+            "%hi_ilist" | "%hi_slist" => self.build_json_array(value, ty),
             // 记录：逐字段取出来递归建子节点。
             other if self.layout_of_llvm_type(other).is_some() => {
                 let layout = self
@@ -6550,6 +6560,86 @@ impl<'a> Generator<'a> {
                 "ir_to_llvm 暂不支持把 {other} 转成 Json（见 docs/stdlib/core/json.md「边界」）"
             )),
         }
+    }
+
+    /// `%hi_ilist` / `%hi_slist` → JSON 数组。
+    ///
+    /// 形状照 C 侧 `json_build` 的两条列表分支（`ir_to_c.rs:6714` / `:6722`）：
+    /// `hi_json_new_array(len)` + `for i in 0..len { hi_json_array_set(tree, i, 子节点) }`。
+    /// 元素 V 由 `list_parts` 判决（它同时给出长度与元素指针），循环体的形状照
+    /// `emit_for_list`（`ir_to_llvm.rs:3401` 起的注释）：**长度与元素指针是当前块
+    /// 的临时量**（支配后续块），只有计数器落入口块 `alloca`——循环体里 alloca
+    /// 会让栈每轮增长（`entry_alloca` 的注释）。
+    ///
+    /// 空列表不需要特判：`hi_json_new_array(0)` 给出空数组，循环体一次都不进
+    /// （`icmp slt 0, 0` 为假），与 C 侧同一个形状。
+    fn build_json_array(&mut self, value: &str, ty: &str) -> Result<String, String> {
+        let (length, items, element_ty) = self.list_parts(ty, value)?;
+        // hi_json *hi_json_new_array(hi_int len);
+        self.declare("declare %hi_json* @hi_json_new_array(i64)");
+        // void hi_json_array_set(hi_json *target, hi_int index, hi_json *child);
+        self.declare("declare void @hi_json_array_set(%hi_json*, i64, %hi_json*)");
+        // 长度、元素指针、树句柄都是**当前块**里的临时量：当前块支配它之后的
+        // 所有循环块，所以直接当 SSA 值用，不落栈（与 emit_for_list 对 length /
+        // items 的处理同一条；只有计数器要 alloca，因为它在循环里被改写）。
+        let tree = self.temp();
+        self.line(format!(
+            "{tree} = call %hi_json* @hi_json_new_array(i64 {length})"
+        ));
+
+        self.loop_seq += 1;
+        let counter = format!("%jarrc{}", self.loop_seq);
+        self.entry_alloca(&counter, "i64");
+        self.line(format!("store i64 0, i64* {counter}"));
+
+        self.block_seq += 1;
+        let condition_label = format!("jarrcond{}", self.block_seq);
+        self.block_seq += 1;
+        let body_label = format!("jarrbody{}", self.block_seq);
+        self.block_seq += 1;
+        let step_label = format!("jarrstep{}", self.block_seq);
+        self.block_seq += 1;
+        let end_label = format!("jarrend{}", self.block_seq);
+
+        self.line(format!("br label %{condition_label}"));
+        self.line(format!("{condition_label}:"));
+        let current = self.temp();
+        self.line(format!("{current} = load i64, i64* {counter}"));
+        let compare = self.temp();
+        self.line(format!("{compare} = icmp slt i64 {current}, {length}"));
+        self.line(format!(
+            "br i1 {compare}, label %{body_label}, label %{end_label}"
+        ));
+
+        self.line(format!("{body_label}:"));
+        let position = self.temp();
+        self.line(format!("{position} = load i64, i64* {counter}"));
+        let element_pointer = self.temp();
+        self.line(format!(
+            "{element_pointer} = getelementptr {element_ty}, {element_ty}* {items}, i64 {position}"
+        ));
+        let element = self.temp();
+        self.line(format!(
+            "{element} = load {element_ty}, {element_ty}* {element_pointer}"
+        ));
+        // 元素交回 `build_json_tree`：i64 → new_int、i8* → new_str。
+        // 这一层递归**不认**其它元素类型，遇到就明确报错（与 C 侧同一条）。
+        let child = self.build_json_tree(&element, &element_ty)?;
+        self.line(format!(
+            "call void @hi_json_array_set(%hi_json* {tree}, i64 {position}, %hi_json* {child})"
+        ));
+        self.line(format!("br label %{step_label}"));
+        self.line(format!("{step_label}:"));
+        let step = self.temp();
+        self.line(format!("{step} = load i64, i64* {counter}"));
+        let next = self.temp();
+        self.line(format!("{next} = add i64 {step}, 1"));
+        self.line(format!("store i64 {next}, i64* {counter}"));
+        self.line(format!("br label %{condition_label}"));
+        self.line(format!("{end_label}:"));
+        // 数组是堆上的运行时句柄，各轮 array_set 都改同一棵树：汇聚之后把句柄
+        // 原样交出去即可（不需要 phi）。
+        Ok(tree)
     }
 
     /// `Log.<level>(msg, {字段: 值})` → `hi_log_write`。
