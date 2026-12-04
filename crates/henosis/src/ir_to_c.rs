@@ -569,6 +569,21 @@ pub(crate) fn strict_equality(left: EqFamily, right: EqFamily) -> Option<bool> {
     }
 }
 
+/// 「用户到底有没有写 `Map<Text, V>` 注解」的证据。
+///
+/// `note_map_value_from_init` 要用它决定「初值形态给出的细 V」能不能反超
+/// 「MIR 按 `literal_init_ty` 补出来的粗 V」。两条声明路径的证据形态**不同**，
+/// 不能都塞进一个 `Option<&Ty>`：函数体内没有注解就是 `Ty::Unknown`（确定事实），
+/// 而顶层 `GlobalVar.ty` 在无注解时已经被下降阶段补过一次，只剩形状可查。
+/// 见 `Generator::map_value_overtakes_fallback`。
+#[derive(Clone, Copy)]
+enum MapVEvidence<'a> {
+    /// 函数体内 `Stmt::Decl.ty`：无注解时是 `Ty::Unknown`，没有被任何东西补过。
+    Decl(&'a crate::ir::Ty),
+    /// 顶层 `let` 的 `GlobalVar.ty`：无注解时被 `literal_init_ty` 按初值补过。
+    Global(&'a crate::ir::Ty),
+}
+
 /// 文本拼接的一个操作数：MIR 值，或**已经求值的 C 表达式**。
 ///
 /// 复合赋值（`s += v`）的左值是目标位置（槽名 / `items[i]`），不是 MIR `Value`；
@@ -2165,7 +2180,8 @@ impl Generator {
                         self.used_time = true;
                     }
                     self.note_value_kind(*slot, init);
-                    self.note_map_value_from_init(*slot, init);
+                    // 证据是 `Stmt::Decl.ty` 本身：无注解就是 `Ty::Unknown`。
+                    self.note_map_value_from_init(*slot, init, Some(MapVEvidence::Decl(ty)));
                     self.note_container_value(*slot, init);
                 }
                 // 初值是闭包的声明**不生成 C 变量**：闭包在 C 里就是一个函数名
@@ -2335,7 +2351,15 @@ impl Generator {
                 self.record_map_value(*slot, mir);
                 self.note_record_list_element(*slot, mir, Some(value));
                 self.note_value_kind(*slot, value);
-                self.note_map_value_from_init(*slot, value);
+                // 证据是上面算出来的 `declared_ty`（顶层 `let` 的注解，或
+                // `GlobalVar.ty` 经 `top_level_annotation` 换算的结果）。
+                // 重新赋值 / 提升成 static 的全局传 `None`：那两种情形的存储
+                // 类型在声明点就定死了，不该在这里改语义。
+                self.note_map_value_from_init(
+                    *slot,
+                    value,
+                    declared_ty.as_ref().map(MapVEvidence::Global),
+                );
                 self.note_container_value(*slot, value);
                 // 可空目标：写入值同样要落成聚合（`a = null` → `{ 0, 0 }`）。
                 let code = {
@@ -3317,7 +3341,9 @@ impl Generator {
                             // → `hi_result $then = (R){ .x = 5 };`、`["a","b"] then 1`
                             // → `hi_ilist $then = hi_slist_from(...);`，C 侧两者都编译不过，
                             // 而 LLVM 腿正常）。2026-11-29 改成「推不出来就报错」。
-                            let ty = self.sequence_decl_ctype(name, ty, init.as_ref())?;
+                            // 名字用 `ctype` 而不是复用 `ty`：下面登记 Map 值类型要
+                            // 用**声明注解** `ty`（`&Ty`），复用会让它被这个 C 类型串遮蔽。
+                            let ctype = self.sequence_decl_ctype(name, ty, init.as_ref())?;
                             // `? d = Duration.parse(s)?` 的临时槽：声明点就是这里，
                             // 「Ok 载荷是 Duration」必须在这里登记——普通 `Stmt::Decl`
                             // 那条路（`emit_stmt` 的 Decl 分支）登记过，Sequence 的
@@ -3329,9 +3355,9 @@ impl Generator {
                                 }
                             }
                             // 可空目标：初值落成聚合（与普通 `Stmt::Decl` 同一份转换）。
-                            let code = self.coerce_to_ctype(&ty, init.as_ref(), code)?;
-                            self.slot_types.insert(slot.0, ty.clone());
-                            self.line(format!("{ty} {name} = {code};"));
+                            let code = self.coerce_to_ctype(&ctype, init.as_ref(), code)?;
+                            self.slot_types.insert(slot.0, ctype.clone());
+                            self.line(format!("{ctype} {name} = {code};"));
                             // 值语义的登记必须与普通 `Stmt::Decl` **同一份**。
                             //
                             // 这里原先只登记名字与类型，漏了这三条，于是临时槽的
@@ -3343,7 +3369,13 @@ impl Generator {
                             // 一直有这三条，Sequence 路径漏抄了。
                             if let Some(init) = init {
                                 self.note_value_kind(*slot, init);
-                                self.note_map_value_from_init(*slot, init);
+                                // 前导块里的 `Stmt::Decl.ty` 与普通声明同源，
+                                // 无注解同样是 `Ty::Unknown`。
+                                self.note_map_value_from_init(
+                                    *slot,
+                                    init,
+                                    Some(MapVEvidence::Decl(ty)),
+                                );
                                 self.note_container_value(*slot, init);
                             }
                         }
@@ -4838,6 +4870,16 @@ impl Generator {
                                     "ir_to_c 打印 `{name}` 的容器分支没有接上（应该在前面就分流了）"
                                 ))
                             }
+                            // `print(m.get(k))`：`Map<Text, Json>` 的 V 是 Json 句柄，
+                            // get 直接给出那一个句柄（缺席时是空指针）。
+                            //
+                            // 缺这一格时它是「`get` 返回 hi_json*，ir_to_c 还没有对应
+                            // 打印器」——而解释器照常印 `9`。与读槽 / 内建调用 / `??`
+                            // 三处同一入口：运行时 `hi_print_json_value`（空指针印 null，
+                            // 见 cbackend_native.c）。
+                            ty if is_json_ctype(ty) => {
+                                return Ok(format!("hi_print_json_value({arg_code}); hi_nl();"))
+                            }
                             // `set` / `remove` / `mapValues` 返回 Map：与 print(Map) 同一条。
                             "hi_map" => {
                                 let value_ty = self.map_value_of(&arg.value).ok_or_else(|| {
@@ -5261,6 +5303,16 @@ impl Generator {
                     Some(optional) => Ok(Some(optional)),
                     None => {
                         let value_ty = self.require_map_value(receiver, "get")?;
+                        // **例外：V 是 Json 句柄**——它没有可选聚合，但裸句柄本身
+                        // 就是正确表示：缺席 = 空指针，运行时的 `hi_print_json_value`
+                        // 对空指针印 `null`（cbackend_native.c），与解释器 `get`
+                        // 缺失给 `null` 同一条。走「载荷零值」那条才会静默印错。
+                        //
+                        // 放行（`Ok(None)`）之后由下面方法调用的打印分派按
+                        // `is_json_ctype` 选 `hi_print_json_value`，不在这里另发代码。
+                        if is_json_ctype(&value_ty) {
+                            return Ok(None);
+                        }
                         Err(format!(
                             "ir_to_c 还没有 `Map<Text, {value_ty}>.get` 缺失值的打印器：解释器缺失时印 `null`，\
                              按载荷打印会静默印成零值。请先用 `??` 给出缺省值"
@@ -6323,14 +6375,93 @@ impl Generator {
 
     /// 槽是 Map、而 MIR 的槽类型是 `Unknown`（`let more = m.set(…)`）时，
     /// V 只能从右值形态继承（`set` / `remove` 都保持 V）。
-    fn note_map_value_from_init(&mut self, slot: crate::ir::SymbolId, value: &Value) {
-        if self.map_values.contains_key(&slot.0) {
+    ///
+    /// 另一件事：MIR 登记过、但登记的是**粗兜底** `hi_int` 时，初值形态可以反超
+    /// （判据见 `map_value_overtakes_fallback`）。这正是
+    /// `let m = { "k": Json.of(9) }` 的缺陷所在：MIR 的 V 落 `Int`、
+    /// 打印器走整数分支，解释器 `{k: 9}`、C `{k: 0}`。
+    fn note_map_value_from_init(
+        &mut self,
+        slot: crate::ir::SymbolId,
+        value: &Value,
+        evidence: Option<MapVEvidence<'_>>,
+    ) {
+        if self.value_ctype_opt(value).as_deref() != Some("hi_map") {
             return;
         }
-        if self.value_ctype_opt(value).as_deref() == Some("hi_map") {
-            if let Some(value_ty) = self.map_value_of(value) {
+        let Some(value_ty) = self.map_value_of(value) else {
+            return;
+        };
+        match self.map_values.get(&slot.0).cloned() {
+            // 没有登记（MIR 的 V 是 Unknown）：细来源照旧补上。
+            None => {
                 self.map_values.insert(slot.0, value_ty);
             }
+            // 已经登记、且与初值形态一致：不动。
+            Some(existing) if existing == value_ty => {}
+            // 已经登记、但不一致：只有「粗兜底被细来源反超」这一种情形才覆盖。
+            Some(existing) => {
+                if self.map_value_overtakes_fallback(&existing, &value_ty, value, evidence) {
+                    self.map_values.insert(slot.0, value_ty);
+                }
+            }
+        }
+    }
+
+    /// 「MIR 登记的粗兜底 V」能不能被**初值形态**反超。
+    ///
+    /// 与列表那两处（`slot_ctype` 的「文本列表反超」、`ir_to_llvm::emit_decl`）
+    /// 同一精神：`lower::fill_slot_types` 用 `literal_init_ty` 看初值时，
+    /// **不是字面量**的条目值（调用 / 读槽 / 字段）一律兜底 `Int`
+    /// （`lower.rs` 里 `literal_init_ty` 的 `_ => Ty::Int`）——`Json.of(9)`
+    /// 就是这一类。发射时值到底是什么形态，只有这里知道。
+    ///
+    /// 四条同时成立才反超：
+    ///
+    /// 1. 已登记的是 `hi_int`——`literal_init_ty` 唯一的兜底值，也是
+    ///    `slot_ctype` 里「MIR 说是 hi_int」那条反超的同一判据。已登记是别的
+    ///    类型说明 MIR 拿到过更细的信息，不动；
+    /// 2. 初值（剥掉 `Sequence`）是 **Map 字面量**：`map_value_of` 只对它逐条目
+    ///    比对形态，给出的 V 与 `emit_map` 给值槽打标签用的**同一个**
+    ///    `value_ctype` 一致——所以反超不会造出「按 A 装箱、按 B 拆箱」；
+    /// 3. 细来源给出的是另一个类型（调用方已保证）；
+    /// 4. 证据证明**用户没写 V 注解**（`MapVEvidence`）。
+    ///
+    /// 为什么不会误伤 `Map<Text, Integer>`：函数体内的注解在 `Decl.ty` 上，
+    /// 写了就**不是** `Ty::Unknown`，第 4 条直接不成立；顶层的 `GlobalVar.ty`
+    /// 在无注解时才被补成 `Map(Text, Int)`，与用户真写 `Map<Text, Integer>`
+    /// 同形——但后者若给出 Json / Text 值，`check` 会先拒（与
+    /// `top_level_annotation` 对列表「矛盾注解 check 先拒」同一条理由），
+    /// 能走到发射的一定是「注解本来就与初值吻合」。真的整数 Map
+    /// （`let m = {"k": 9}`）里 `fine == "hi_int"`，第 1 条就不成立。
+    fn map_value_overtakes_fallback(
+        &self,
+        existing: &str,
+        fine: &str,
+        value: &Value,
+        evidence: Option<MapVEvidence<'_>>,
+    ) -> bool {
+        if existing != "hi_int" || fine == "hi_int" {
+            return false;
+        }
+        if !matches!(Self::strip_sequence(value), Value::Map { .. }) {
+            return false;
+        }
+        match evidence {
+            // 函数体内的 `let`：`Stmt::Decl.ty` 无注解就是 `Ty::Unknown`
+            // （它不会被任何东西补过），这是确定事实。
+            Some(MapVEvidence::Decl(ty)) => matches!(ty, Ty::Unknown),
+            // 顶层 `let`：只承认「声明 V 恰好就是 Int」这一种形状——
+            // 那既可能是补出来的，也可能是用户写的 `Integer`；用户的注解若与
+            // 初值矛盾，`check` 早就拒了（见函数注释第 4 条）。
+            Some(MapVEvidence::Global(ty)) => match ty {
+                Ty::Map(_, inner) => {
+                    self.map_value_ctype_of_ty(inner).as_deref() == Some("hi_int")
+                }
+                _ => false,
+            },
+            // 没有证据（重新赋值 / 提升成 static 的全局 / 其它路径）：不反超。
+            None => false,
         }
     }
 
