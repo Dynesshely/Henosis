@@ -1,0 +1,4 @@
+fn main() {
+    let ms = [{ "a": 1 }]
+    print(ms[0])
+}

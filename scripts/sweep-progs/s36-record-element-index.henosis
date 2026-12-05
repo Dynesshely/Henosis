@@ -1,0 +1,8 @@
+record P {
+    x: Integer
+}
+fn main() {
+    let ps = [P(x: 1)]
+    print(ps[0])
+    print(ps[0].x)
+}
