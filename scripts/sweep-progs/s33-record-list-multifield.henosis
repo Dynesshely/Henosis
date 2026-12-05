@@ -1,0 +1,8 @@
+record Q {
+    s: Text
+    n: Integer
+}
+
+fn main() {
+    print([Q(s: "a", n: 1), Q(s: "b", n: 2)])
+}
