@@ -4328,6 +4328,36 @@ impl<'a> Interp<'a> {
             "Fs.dirname" => crate::fs::dirname(&first),
             "Fs.extension" => crate::fs::extension(&first),
             "Fs.currentDirectory" => crate::fs::current_directory(),
+            // ---- 本批补的 7 个成员（只有解释器；两个原生后端见 ir_to_c / ir_to_llvm 的
+            // 「尚未支持内建调用」兜底，会明确报错而不是静默错值）----
+            "Fs.stat" => crate::fs::stat(&first),
+            "Fs.removeAll" => crate::fs::remove_all(&first),
+            "Fs.move" => {
+                let second = args.get(1).cloned().unwrap_or(Value::Null);
+                crate::fs::move_path(&first, &second)
+            }
+            "Fs.walk" => {
+                // depth 缺省 = 不限深度（与文档的 depth = 1 有意偏离，见 fs.rs 头注释）
+                let second = args.get(1).cloned().unwrap_or(Value::Null);
+                crate::fs::walk(&first, &second)
+            }
+            "Fs.readBytes" => crate::fs::read_bytes(&first),
+            "Fs.writeBytes" => {
+                let second = args.get(1).cloned().unwrap_or(Value::Null);
+                crate::fs::write_bytes(&first, &second)
+            }
+            // `Fs.open` 文档承诺返回 `Result<File, FsError>`，但 `File`（有界缓冲的
+            // 流式句柄）在语言里没有 `Value` 变体、也没有 close()/read() 这些成员。
+            // 这里**硬报错**而不是返回 `Value::Err(...)`：Err 是**值**，在语句位置会被
+            // 静默丢弃（见 eval 对 `Log.setLevel` 的同一条注释），而且它的载荷是
+            // `Text` 而不是 FsError（没有 e.message()）——用户按 Result 契约写
+            // `switch` 只会得到「没有成员 message」。硬报错把缺口直接摆在调用点。
+            "Fs.open" => {
+                return Err(self.err(
+                    start,
+                    "Fs.open 尚未实现：File（有界缓冲的流式句柄）还缺 Value 变体与 close()/read()/write() 成员；大文件请先用 Fs.read / Fs.readBytes 整读",
+                ))
+            }
             "Process.args" => crate::process::args(),
             "Process.get" => crate::process::get(&first),
             "Process.set" => {
