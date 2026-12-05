@@ -1,0 +1,8 @@
+fn main() {
+    print(Json.of(1))
+    print(Json.of("x"))
+    print(Json.of(null))
+    print(Json.of([1, 2]))
+    print(Json.of(1.5))
+    print(Json.of(true))
+}

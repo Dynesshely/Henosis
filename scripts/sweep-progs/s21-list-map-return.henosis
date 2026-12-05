@@ -1,0 +1,6 @@
+fn f() -> Map<Text, Integer> {
+    { "a": 1 }
+}
+fn main() {
+    print(f())
+}

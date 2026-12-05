@@ -1,0 +1,5 @@
+fn main() {
+    let m = { "a": 1 }
+    print(m.get(key: "a"))
+    print(m.get(key: "zz"))
+}

@@ -1,0 +1,5 @@
+fn main() {
+    print(Math.abs(-7))
+    print(Math.max(3, 9))
+    print(Math.sqrt(16.0))
+}

@@ -1,0 +1,7 @@
+fn make() -> Text {
+    "abc"
+}
+fn main() {
+    print(make() < "abd")
+    print(make() >= "abd")
+}

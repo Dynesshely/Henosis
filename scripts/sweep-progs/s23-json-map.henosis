@@ -1,0 +1,5 @@
+fn main() {
+    let m = { "k": Json.of(1) }
+    print(m)
+    print(m.get(key: "k"))
+}

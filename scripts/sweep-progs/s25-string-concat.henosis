@@ -1,0 +1,7 @@
+fn main() {
+    let a = "x"
+    let b = "y"
+    print(a + b)
+    print("v=" + a)
+    print("{a}{b}")
+}

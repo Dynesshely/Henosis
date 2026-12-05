@@ -1,0 +1,7 @@
+record R {
+    v: Integer
+}
+fn main() {
+    let r = R(v: 7)
+    print(r)
+}

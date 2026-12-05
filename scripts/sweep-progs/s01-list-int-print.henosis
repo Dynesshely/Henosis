@@ -1,0 +1,6 @@
+fn main() {
+    let xs = [1, 2, 3]
+    print(xs)
+    print(xs.length)
+    print(xs.sum())
+}

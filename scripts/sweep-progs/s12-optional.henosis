@@ -1,0 +1,8 @@
+fn main() {
+    let a = Integer.tryParse("12")
+    print(a)
+    print(a ?? 0)
+    let b = Integer.tryParse("zz")
+    print(b)
+    print(b ?? 0)
+}

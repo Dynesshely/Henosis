@@ -1,0 +1,9 @@
+record P {
+    x: Integer
+}
+fn main() {
+    let p = P(x: 5)
+    switch p { _ => print("any") }
+    let xs = [1]
+    switch xs { _ => print("list") }
+}

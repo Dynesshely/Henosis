@@ -1,0 +1,6 @@
+fn main() {
+    let j = Json.of(1)
+    print("v={j}")
+    let r = Json.of([1])
+    print("arr={r}")
+}
