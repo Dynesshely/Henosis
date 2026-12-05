@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "henosis"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "henosis-rt"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "henosis",
 ]
