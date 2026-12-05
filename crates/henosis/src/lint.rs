@@ -394,10 +394,12 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
     // 块里若引用了形参或外层可变变量，换个实参 / 变量换了值都不会重算——这是 D4
     // 的必然推论（不是缺陷），但它是用户可见的陷阱，ADR 0036 §D4 提议 lint 提示。
     //
-    // 判据完全复用 symbols 的解析结果，不另立一套名字解析：
+    // 判据复用 symbols 的解析结果，不另立一套名字解析：
     //   - 引用解析到的符号 `kind == "param"` ⇒ 形参；
     //   - `kind == "binding"` 且声明处首 token 是 `var` ⇒ 可变绑定
-    //     （`Symbol::start` 就是声明关键字 token，见 symbols::decl_name_byte 的文档）。
+    //     （`Symbol::start` 就是声明关键字 token，见 symbols::decl_name_byte 的文档）；
+    //   - 以上都不命中、但该名字在**数据流**上是脏的（`let y = n * 2` 里的 `y`）
+    //     ⇒ 间接依赖。脏表按语句顺序维护，`var` 恒脏、`let` 看初值。
     // 块内自己声明的名字（lambda 形参、局部 `var`）的声明落在 comptime 的 token
     // 区间内，跳过：它们是块自身的一部分，不构成对外部上下文的依赖。
     for (byte, message) in
@@ -745,14 +747,22 @@ fn unreachable_switch_arms(root: &Node) -> Vec<(usize, usize, String)> {
 /// 返回 `(comptime 关键字的字节偏移, 消息)`：每个块**最多一条**，把块里命中的名字
 /// 归并到一个提示里（同一个块引用两个形参时用户只需要看见一处）。
 ///
-/// 只判「引用了**形参**」与「引用了**外层**可变变量」。两类的共同点是：它们都可能
-/// 在每次执行 comptime 节点时不同，而缓存只按节点位置（`cache_id`）取首次的值。
+/// 判两类依赖，它们都可能在每次执行 comptime 节点时不同，而缓存只按节点位置
+/// （`cache_id`）取首次的值：
+///
+/// 1. **直接**依赖：块里引用的名字本身是形参，或是外层 `var`；
+/// 2. **间接**依赖（污点传播）：块里引用的名字是 `let` 绑定，但它的初值里出现了
+///    脏名字。典型是 `let y = n * 2` 之后 comptime 里用 `y`——`y` 不是形参、
+///    声明关键字也不是 `var`，两条直接判据都不命中，但它确实会跟着 `n` 变。
+///
+/// 「脏」的定义：直接或间接取自函数形参或外层 `var`。传播按语句顺序走一份
+/// **作用域栈**里的 `名字 → 脏` 表（见下面 `DirtyScopes`）：`var` 恒脏，`let` / `const`
+/// 脏 ⇔ 初值表达式里出现任一脏名字。
 ///
 /// 不判的（宁可漏报，避免误报）：
-/// - 块内局部 `let` 是否**间接**依赖形参（`let y = x * 2` 后 comptime 里用 `y`）：
-///   这需要数据流，超出 lint 现有能力，且纯常量 `let` 不共享任何会变的值；
-/// - 解构声明（`var (a, b) = …`）的可变性：`Symbol::start` 指向的是名字而不是
-///   `var` 关键字，这里按「不可变」放过，不会误报。
+/// - **解构声明**（`var (a, b) = …`）的可变性与数据流：名字在 `Pattern` 里，
+///   不能确定哪个分量接到了脏值，一律按「不脏」放过；
+/// - 初值缺省（`let x`）与解析兜底出来的 `Decl`：拿不到初值就当不脏。
 fn comptime_shared_context(
     root: &Node,
     resolution: &crate::symbols::Resolution,
@@ -783,19 +793,116 @@ fn comptime_shared_context(
         }
     }
 
+    /// 「脏」= 这个值直接或间接取自**函数形参**或**外层 `var`**。
+    ///
+    /// 用**作用域栈**而不是一张平表：同一个名字在内层被 `let` 重新绑成纯常量后，
+    /// 内层就不脏了（`dirty_lookup` 只看最内层的那条声明）。
+    type DirtyScopes = Vec<std::collections::HashMap<String, bool>>;
+
+    fn dirty_push(scopes: &mut DirtyScopes) {
+        scopes.push(std::collections::HashMap::new());
+    }
+
+    fn dirty_mark(scopes: &mut DirtyScopes, name: &str, dirty: bool) {
+        if name.is_empty() {
+            return;
+        }
+        if let Some(frame) = scopes.last_mut() {
+            frame.insert(name.to_string(), dirty);
+        }
+    }
+
+    /// 沿作用域链找**最内层**的同名声明；找不到时按「不脏」处理（保守放过）。
+    fn dirty_lookup(scopes: &DirtyScopes, name: &str) -> Option<bool> {
+        scopes
+            .iter()
+            .rev()
+            .find_map(|frame| frame.get(name).copied())
+    }
+
+    fn is_dirty(scopes: &DirtyScopes, name: &str) -> bool {
+        dirty_lookup(scopes, name).unwrap_or(false)
+    }
+
+    /// 表达式子树里是否出现**任何一个**脏名字。命中即短路。
+    fn depends_on_dirty(node: &Node, scopes: &DirtyScopes) -> bool {
+        if node.kind == NodeKind::Name {
+            if let Some(name) = node.text.as_deref() {
+                if is_dirty(scopes, name) {
+                    return true;
+                }
+            }
+        }
+        node.children
+            .iter()
+            .any(|child| depends_on_dirty(child, scopes))
+    }
+
+    /// `Decl` 的初值表达式。
+    ///
+    /// 依据 `parser::parse_decl`：children 依次是 `[Pattern]`（解构）/
+    /// `[Type?]` / `[初值?]`，所以初值就是「既不是 `Type` 也不是 `Pattern`」
+    /// 的那个子节点。**不扫 token 区间**：树里初值就是一个节点，而 token 扫描要自己
+    /// 处理注释、续行、括号深度与「到语句结束」的判定，容易多认或漏认。
+    fn initializer_of(node: &Node) -> Option<&Node> {
+        node.children
+            .iter()
+            .find(|child| child.kind != NodeKind::Type && child.kind != NodeKind::Pattern)
+    }
+
+    /// 声明的关键字（`let` / `var` / `const`）。`Symbol::start` 与
+    /// `Decl.start` 是**同一口径**（声明关键字 token 下标，见 `symbols` 模块文档）。
+    fn decl_keyword(tokens: &[crate::lexer::Token], src: &str, start: usize) -> String {
+        tokens
+            .get(start)
+            .map(|token| token.text(src).to_string())
+            .unwrap_or_default()
+    }
+
     fn scan(
         node: &Node,
         tokens: &[crate::lexer::Token],
         src: &str,
         table: &SymbolTable,
         targets: &std::collections::HashMap<usize, usize>,
+        scopes: &mut DirtyScopes,
         out: &mut Vec<(usize, String)>,
     ) {
+        // 1. 进入新作用域并**先**播种子。
+        //
+        // 作用域边界比 `symbols::walk` 的 `child_scope`（只有 `Fn` 与
+        // `type-body`）**多**在 `Block` / `Macro` / `Test` / `Lambda` 上也开一层——
+        // 脏表比符号表只需要更保守：多开一层只会让遮蔽更准确（内层 `let` 显式
+        // 重新绑定成纯常量时不脏），不会漏掉外层的帧（`dirty_lookup` 反向走整条链）。
+        //
+        // 形参是**脏源**：`fn` 与 lambda 的形参在 AST 里都是直接 `Param` 子节点
+        //（parser 的 `parse_params_until_rparen` / `parse_lambda` 同形）。
+        let is_function = matches!(node.kind, NodeKind::Fn | NodeKind::Lambda);
+        let opens_scope = is_function
+            || matches!(
+                node.kind,
+                NodeKind::Block | NodeKind::Macro | NodeKind::Test
+            );
+        if opens_scope {
+            dirty_push(scopes);
+        }
+        if is_function {
+            for child in &node.children {
+                if child.kind != NodeKind::Param {
+                    continue;
+                }
+                if let Some(name) = child.text.as_deref() {
+                    dirty_mark(scopes, name, true);
+                }
+            }
+        }
+
         if is_comptime_block(node, tokens, src) {
             let mut names = Vec::new();
             collect_names(node, &mut names);
             let mut params: Vec<String> = Vec::new();
             let mut mutables: Vec<String> = Vec::new();
+            let mut indirect: Vec<String> = Vec::new();
             for name in names {
                 let Some(&index) = targets.get(&name.start) else {
                     continue;
@@ -807,6 +914,7 @@ fn comptime_shared_context(
                 if symbol.start >= node.start && symbol.start < node.end {
                     continue;
                 }
+                // 现有判据，原样保留：直接引用形参 / 外层 var
                 match symbol.kind {
                     "param" => {
                         if !params.contains(&symbol.name) {
@@ -814,24 +922,33 @@ fn comptime_shared_context(
                         }
                     }
                     "binding" => {
-                        let keyword = tokens
-                            .get(symbol.start)
-                            .map(|token| token.text(src))
-                            .unwrap_or_default();
-                        if keyword == "var" && !mutables.contains(&symbol.name) {
-                            mutables.push(symbol.name.clone());
+                        if decl_keyword(tokens, src, symbol.start) == "var" {
+                            if !mutables.contains(&symbol.name) {
+                                mutables.push(symbol.name.clone());
+                            }
+                        } else if is_dirty(&*scopes, &symbol.name)
+                            && !indirect.contains(&symbol.name)
+                        {
+                            // 新增判据：**间接**依赖。`let y = n * 2` 里的 `y` 是
+                            // binding，但声明关键字是 `let`，前一条不命中；它脏不脏
+                            // 只能看数据流。只对 `binding` 查脏表：函数 / 类型 / 变体
+                            // 名字不参与数据流，避免被同名变量带成误报。
+                            indirect.push(symbol.name.clone());
                         }
                     }
                     _ => {}
                 }
             }
-            if !params.is_empty() || !mutables.is_empty() {
+            if !params.is_empty() || !mutables.is_empty() || !indirect.is_empty() {
                 let mut parts = Vec::new();
                 if !params.is_empty() {
                     parts.push(format!("形参 {}", params.join("、")));
                 }
                 if !mutables.is_empty() {
                     parts.push(format!("外层可变变量 {}", mutables.join("、")));
+                }
+                if !indirect.is_empty() {
+                    parts.push(format!("间接依赖形参或外层可变变量的 {}", indirect.join("、")));
                 }
                 out.push((
                     tokens.get(node.start).map(|token| token.start).unwrap_or(0),
@@ -842,8 +959,34 @@ fn comptime_shared_context(
                 ));
             }
         }
+
+        // 2. 声明：`var` 恒脏（脏源），`let` / `const` 脏 ⇔ 初值里出现脏名字。
+        //
+        // 判据用的是 `Decl` 节点本身，而不是符号表：只有节点才握有初值表达式。
+        // 解构声明（`Decl.text` 为 None）不做数据流——名字在 Pattern 里，
+        // 归到哪个分量无法在 AST 层确定，按「不脏」放过（宁可漏报，避免误报）。
+        if node.kind == NodeKind::Decl {
+            if let Some(name) = node.text.as_deref() {
+                let keyword = decl_keyword(tokens, src, node.start);
+                let dirty = if keyword == "var" {
+                    true
+                } else {
+                    initializer_of(node)
+                        .map(|init| depends_on_dirty(init, &*scopes))
+                        .unwrap_or(false)
+                };
+                dirty_mark(scopes, name, dirty);
+            }
+        }
+
         for child in &node.children {
-            scan(child, tokens, src, table, targets, out);
+            scan(child, tokens, src, table, targets, scopes, out);
+        }
+
+        // 3. 语句按源码顺序走完，离开作用域时**整帧丢弃**：内层同名 `let`
+        // 对外层不可见，函数形参也不会泄漏到函数外。
+        if opens_scope {
+            scopes.pop();
         }
     }
 
@@ -851,8 +994,10 @@ fn comptime_shared_context(
     for resolved in &resolution.resolved {
         targets.insert(resolved.start, resolved.target);
     }
+    let mut scopes: DirtyScopes = Vec::new();
+    dirty_push(&mut scopes);
     let mut out = Vec::new();
-    scan(root, tokens, src, table, &targets, &mut out);
+    scan(root, tokens, src, table, &targets, &mut scopes, &mut out);
     out
 }
 
@@ -958,6 +1103,57 @@ mod tests {
         assert!(
             !codes(src).contains(&"comptime/cache-shared"),
             "块内自己的 var 不该被当成外部上下文：{:?}",
+            lint(src)
+        );
+    }
+
+    /// 0036 D4：`let` **间接**取自外层 `var` 时同样要报。
+    ///
+    /// `let y = n * 2` 里的 `y` 是 binding，但声明关键字是 `let`——既不是形参、
+    /// 也不是 `var`，两条直接判据都不命中。它脏不脏只能看数据流：`y` 的初值里
+    /// 出现了外层 `var n`，所以 `y` 也脏。
+    #[test]
+    fn comptime_referencing_a_let_derived_from_an_outer_var_is_reported() {
+        let src = "var n = 0\nlet y = n * 2\ncomptime { y }\n";
+        assert!(
+            codes(src).contains(&"comptime/cache-shared"),
+            "{:?}",
+            lint(src)
+        );
+    }
+
+    /// 同一件事的**传递**形态：`a` 脏 ⇒ `b = a * 2` 也脏 ⇒ comptime 里用 `b` 要报。
+    #[test]
+    fn comptime_referencing_a_transitively_derived_let_is_reported() {
+        let src = "var n = 0\nlet a = n\nlet b = a * 2\ncomptime { b }\n";
+        assert!(
+            codes(src).contains(&"comptime/cache-shared"),
+            "{:?}",
+            lint(src)
+        );
+    }
+
+    /// 纯常量的 `let` 不取自任何脏源：不该报（这条钉住「不许多报」）。
+    #[test]
+    fn comptime_referencing_a_pure_let_is_clean() {
+        let src = "let y = 1\ncomptime { y }\n";
+        assert!(
+            !codes(src).contains(&"comptime/cache-shared"),
+            "{:?}",
+            lint(src)
+        );
+    }
+
+    /// 函数有**形参**、但 comptime 用的是纯常量 `let`：也不该报。
+    ///
+    /// 形参名只是脏表的种子，必须配合「初值里真的出现了脏名字」才传染；
+    /// 不能因为「这个函数有形参」就把函数体里所有 `let` 都标脏。
+    #[test]
+    fn comptime_referencing_a_pure_let_inside_a_function_with_params_is_clean() {
+        let src = "fn f(x: Integer) -> Integer {\n    let y = 1\n    comptime { y }\n}\nprint(f(1))\n";
+        assert!(
+            !codes(src).contains(&"comptime/cache-shared"),
+            "{:?}",
             lint(src)
         );
     }
