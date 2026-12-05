@@ -5336,6 +5336,52 @@ fn comptime_slot_types_cover_every_value_kind() {
     );
     run_three_way("comptime-slot-types", COMPTIME_SLOT_TYPES);
 }
+/// `DateTime` 的 `truncate` / `format`：两个原生后端都曾缺分派。
+///
+/// 两者都是「文档声称已实现、运行时入口也在、只差生成端接线」：
+/// - `truncate`：`docs/stdlib/core/time.md:115` 列在「已实现」，`:122` 甚至说两个后端
+///   编译期就定成 ABI 编号（`TRUNCATE_*`）；
+/// - `format`：`time.md:112-114` 明写「三个后端都调 `format_pattern`」，LLVM 侧没有。
+///
+/// `17-time.henosis` 用的是 `.format(...)`，所以 LLVM 那条腿此前跑不了它。
+/// 注意 `truncate` 的偏移必须保持不变：`+08:00` 的 `.day` 是当地 00:00。
+const DATETIME_TRUNCATE_AND_FORMAT: &str = r#"let t = DateTime.parse("2026-11-22T09:30:45.250+08:00")
+switch t {
+    Ok(d) => {
+        print(d.format(Time.Constants.IsoDate))
+        print(d.format("yyyy/MM/dd"))
+        print(d.truncate(.day).toIso())
+        print(d.truncate(.hour).toIso())
+        print(d.truncate(.day).format(Time.Constants.IsoDate))
+        print(d.part(.year))
+    }
+    Err(e) => print("bad")
+}
+"#;
+
+#[test]
+fn datetime_truncate_and_format_run_three_way() {
+    let expected = henosis::eval::run(DATETIME_TRUNCATE_AND_FORMAT).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "2026-11-22\n2026/11/22\n2026-11-22T00:00:00.000+08:00\n2026-11-22T09:00:00.000+08:00\n2026-11-22\n2026\n",
+        "truncate / format 的解释器基准变了"
+    );
+    run_three_way("datetime-truncate-format", DATETIME_TRUNCATE_AND_FORMAT);
+}
+
+/// `truncate` 的非法单位在三路都是**明确报错**，文案同口径。
+#[test]
+fn datetime_truncate_rejects_an_unknown_unit() {
+    let src = "let t = DateTime.parse(\"2026-11-22T09:30:00+08:00\")\nswitch t { Ok(d) => print(d.truncate(.year)) Err(e) => print(\"bad\") }\n";
+    // 解释器是运行期失败，两个原生后端是编译期失败——三路都要**明确报错**，
+    // 不能有谁静默给出一个错值。这里的判据是「解释器必须失败」，
+    // 后端的失败由 `run_three_way` 之外的路径覆盖（它要求三路成功）。
+    assert!(
+        henosis::eval::run(src).is_err(),
+        "truncate 对 .year 必须报错，不能静默截断"
+    );
+}
 /// 文本的 `<` / `<=` / `>` / `>=` 必须按**字节序**比较，不能是指针地址比较。
 ///
 /// C 侧曾经只有 `==` / `!=` 落 `strcmp`，其余四个直接发 `(a < b)`——比较两个
