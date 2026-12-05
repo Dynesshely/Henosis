@@ -813,6 +813,23 @@ impl<'a> Parser<'a> {
             }
         }
 
+        // `test "name" for [ (field: value), … ] { … }`：参数化用例（docs/stdlib/std/test.md）。
+        //
+        // 行列表**只在这里**有语法地位：`(a: 1)` 本身仍不是合法表达式（记录只有具名
+        // 实参 / Map 字面量两种写法），所以不去扩通用表达式语法，只把 test 头这一处收下。
+        // 落成 `List`（每条 `(…)` 是一个 `Map`，字段名用 `DotName` 承载）——节点种类
+        // 全部复用既有的，63 项下降计划表因此不需要新变体。
+        if kind == NodeKind::Test && self.text_at(start) == "test" && self.at_word("for") {
+            let for_at = self.pos;
+            self.pos += 1;
+            self.skip_newlines();
+            if self.at_punct("[") {
+                children.push(self.parse_test_rows(for_at));
+            }
+            // 不是列表（`for rows { … }`）时不认这条语法：`for` 一词已经吃掉，
+            // 下面照旧按头顶令牌跳过——与改动前的行为一致。
+        }
+
         let mut depth = 0i32;
         while !self.at_eof() {
             let here = self.kind();
@@ -3010,6 +3027,124 @@ impl<'a> Parser<'a> {
             }
         }
         Some(Node { kind: NodeKind::Map, start, end: self.pos, text: None, children: pairs })
+    }
+
+    /// `test "name" for [ (field: value), … ]` 的用例列表（docs/stdlib/std/test.md）。
+    ///
+    /// 语法只存在于 test 头里：每条是圆括号包着的「字段名: 表达式」列表。落成
+    /// `List`（每条一个 `Map`，字段名节点用 `DotName` 承载名字文本）：`eval` 对
+    /// `DotName` 求值就是字符串，因此不用为此新增节点种类或改 `Value::Map` 的键规则。
+    fn parse_test_rows(&mut self, start: usize) -> Node {
+        self.pos += 1; // '['
+        let mut rows = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.at_eof() {
+                self.diag("test for 的用例列表未闭合");
+                break;
+            }
+            if self.at_punct("]") {
+                self.pos += 1;
+                break;
+            }
+            let before = self.pos;
+            if self.at_punct("(") {
+                rows.push(self.parse_test_row());
+            } else {
+                self.diag_at(self.pos, "test for 的每一条必须是 (field: value, …)");
+                while !self.at_eof()
+                    && self.kind() != TokenKind::Newline
+                    && !self.at_punct(",")
+                    && !self.at_punct("]")
+                {
+                    self.pos += 1;
+                }
+            }
+            self.skip_newlines();
+            if self.at_punct(",") {
+                self.pos += 1;
+                continue;
+            }
+            if self.at_punct("]") {
+                self.pos += 1;
+                break;
+            }
+            if self.pos == before {
+                self.diag("test for 的用例列表无法推进");
+                self.pos += 1;
+            }
+        }
+        Node { kind: NodeKind::List, start, end: self.pos, text: None, children: rows }
+    }
+
+    /// `test … for` 列表里的一条记录：`(field: value, …)` → `Map`（子节点是 `:` 的
+    /// `Binary`，与 `parse_map` 同形；键是 `DotName`，求值即字段名的字符串）。
+    fn parse_test_row(&mut self) -> Node {
+        let row_start = self.pos;
+        self.pos += 1; // '('
+        let mut fields = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.at_eof() {
+                self.diag("test for 的记录未闭合");
+                break;
+            }
+            if self.at_punct(")") {
+                self.pos += 1;
+                break;
+            }
+            let field_at = self.pos;
+            if !matches!(self.kind(), TokenKind::Ident | TokenKind::Backtick) {
+                self.diag_at(field_at, "test for 的记录字段名必须是标识符");
+                break;
+            }
+            let field = self.text().to_string();
+            self.pos += 1;
+            if !self.at_punct(":") {
+                self.diag_at(field_at, "test for 的记录字段缺少 ':'");
+                break;
+            }
+            self.pos += 1; // ':'
+            let Some(value) = self.try_parse_expr() else {
+                self.diag_at(field_at, "test for 的记录字段缺少值表达式");
+                break;
+            };
+            // 键用 DotName：求值就是字段名的字符串，且不进入 `symbols::resolve` 的
+            // Name 统计（`tests/snapshots/resolution.txt` 因此不因这条语法变化）。
+            let key = Node {
+                kind: NodeKind::DotName,
+                start: field_at,
+                end: field_at + 1,
+                text: Some(field),
+                children: Vec::new(),
+            };
+            let end = value.end;
+            fields.push(Node {
+                kind: NodeKind::Binary,
+                start: field_at,
+                end,
+                text: Some(":".into()),
+                children: vec![key, value],
+            });
+            self.skip_newlines();
+            if self.at_punct(",") {
+                self.pos += 1;
+                continue;
+            }
+            if self.at_punct(")") {
+                self.pos += 1;
+                break;
+            }
+            self.diag_at(field_at, "test for 的记录字段之间缺少 ','");
+            break;
+        }
+        Node {
+            kind: NodeKind::Map,
+            start: row_start,
+            end: self.pos,
+            text: None,
+            children: fields,
+        }
     }
 }
 
