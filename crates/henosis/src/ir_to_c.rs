@@ -666,6 +666,19 @@ struct Generator {
     /// 方法体里（`fn show() { let m = {"a": 1}; print(m) }`）。原型在
     /// `emit_module` 里占好插入点、等 `main` 也生成完再回填。
     val_printer_prototypes: Vec<String>,
+    /// 记录的 **fmt 池**打印器：记录 C 类型名 → 生成的函数名（`hi_fmtprint_N`）。
+    ///
+    /// 运行时只有 `hi_print_<Record>`（**直接写 stdout**，见 `finish` 里记录打印器
+    /// 的生成），没有「记录 → fmt 池」的入口。而值位置插值（`let s = "p={p}"`）与
+    /// 文本 `+` 要的偏偏是把值**追加进池**——于是按需生成一份写池的版本，
+    /// 与 `hi_print_<Record>` 逐字段同源（字段文本、分隔符、嵌套递归）。
+    ///
+    /// 只在实际用到时才生成：不插值记录的模块产量与改动前逐字节相同。
+    record_fmt_printers: HashMap<String, String>,
+    /// 上面那些函数：(原型, 定义)。都在 `finish` 里发——**必须在记录 typedef 之后**
+    /// （形参是`<Record> v` 按值传，typedef 没发就是「未知类型名」），
+    /// 且原型要排在 `self.lines` 之前（调用点在函数体里）。
+    record_fmt_printer_defs: Vec<(String, String)>,
     /// MapEntry 列表项的**值类型**（C 表示）。`entry.value` 是 hi_val 值槽，
     /// 取值要按 V 拆箱，而 V 只在 `entries()` / `Map.from(...)` 的来源上确定。
     entry_values: HashMap<u32, String>,
@@ -2903,15 +2916,40 @@ impl Generator {
                 } else {
                     Self::binop_symbol(*op)?
                 };
-                // 字符串的 == / != 要落成 strcmp（C 里指针比较是错的）。旧路径同形。
+                // 文本的**六个**比较运算都要落成 strcmp（C 里比两个 `const char*`
+                // 比的是指针地址）。旧路径只处理了 == / !=。
                 // 注意：要在 shadow 成 C 代码串之前判断类型。
                 //
                 // `value_is_text` 现在**按类型**判断、说不清就报错：以前它对
                 // `Callee::Function` 之类的形态返回 `false`，于是
                 // `cat("a","b") == cat("a","b")` 退化成指针比较，静默印 `false`。
-                let text_compare = matches!(op, BinOp::Eq | BinOp::Ne)
-                    && self.value_is_text(left)?
-                    && self.value_is_text(right)?;
+                //
+                // 大小比较（`<` / `<=` / `>` / `>=`）以前完全不走这里，直接落进
+                // `binop_symbol` 发 `(a < b)`，于是 `print("zzz" < "aaa")` 解释器印
+                // `false`、C 印 `true`（两个字符串字面量在 `.rodata` 里的地址先后
+                // 恰好与字典序一致时才是对的 —— 静默错值）。
+                //
+                // 语义前提：解释器 `eval.rs::compare` 对 `(Str, Str)` 用
+                // `String::partial_cmp`（**UTF-8 字节序**），`strcmp` 按
+                // `unsigned char` 逐字节比到 NUL —— 同一条序，所以 strcmp 返回值的
+                // **符号**可直接当 `Ordering` 用（`ir_to_llvm` 的文本比较分支早就是
+                // 这么做的，见那里的 `predicate` 表）。
+                //
+                // 判据对两类运算**故意不同**：
+                // - Eq / Ne：沿用 `value_is_text`（判不出类型就报错）。这是既有行为，
+                //   产物逐字节不变，不许在这里放松；
+                // - 大小比较：用**宽容版**（判不出类型当「不是文本」）。这四个运算
+                //   原先根本不判类型，若改成一判不出就报错，会把本来能编译的程序
+                //   变成编译错误 —— 那是「后端比基准更严格」，同样不允许。
+                let text_compare = match op {
+                    BinOp::Eq | BinOp::Ne => {
+                        self.value_is_text(left)? && self.value_is_text(right)?
+                    }
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        self.value_is_text_lenient(left) && self.value_is_text_lenient(right)
+                    }
+                    _ => false,
+                };
                 // 文本 `+` 是字符串拼接（C 里对两个 `const char*` 做加法是编译错误）。
                 // 判据与 `ir_to_llvm::emit_binary_codes` 同一条：**任一边是文本**就按拼接走。
                 //
@@ -3093,7 +3131,24 @@ impl Generator {
                     }
                 }
                 if text_compare {
-                    let compare = if *op == BinOp::Eq { "== 0" } else { "!= 0" };
+                    // `strcmp` 返回值的**符号**就是解释器的 `Ordering`（UTF-8 字节序，
+                    // 见上面 `text_compare` 的说明），所以谓词逐一对应：
+                    // `==` → `== 0`、`!=` → `!= 0`、`<` → `< 0`、`<=` → `<= 0`、
+                    // `>` → `> 0`、`>=` → `>= 0`。
+                    //
+                    // Eq / Ne 的产物（`(strcmp(a, b) == 0)` / `"!= 0"`）必须与改动前
+                    // **逐字节相同**：既有用例依赖它，所以这里只是把二选一换成查表。
+                    let compare = match op {
+                        BinOp::Eq => "== 0",
+                        BinOp::Ne => "!= 0",
+                        BinOp::Lt => "< 0",
+                        BinOp::Le => "<= 0",
+                        BinOp::Gt => "> 0",
+                        BinOp::Ge => ">= 0",
+                        other => {
+                            return Err(format!("ir_to_c 尚未支持文本比较：{other:?}"));
+                        }
+                    };
                     return Ok(format!("(strcmp({left}, {right}) {compare})"));
                 }
                 // `m.get(k) ?? d`：旧路径把 get 的查找与 `??` 合成一条语句表达式，
@@ -7179,6 +7234,93 @@ impl Generator {
         Ok(name)
     }
 
+    /// 记录的 **fmt 池**打印器：`static void hi_fmtprint_N(char *slot, <Record> v)`。
+    ///
+    /// 运行时只有 `hi_print_<Record>`（直接 `hi_print_str` 到 stdout），**没有**
+    /// 「记录 → fmt 池」的入口；而值位置插值（`let s = "p={p}"`）与文本 `+`
+    /// 要的是把值追加进池。所以按需生成一份写池的版本。
+    ///
+    /// 与 `finish` 里的 `hi_print_<Record>` **逐字段同源**：同样的 `Name {` 开头、
+    /// 同样的 `" x: "` / `", y: "` 分隔、同样的 `" }"` 结尾，字段打印器一一对应
+    /// （`hi_print_int` ↔ `hi_fmt_int`、嵌套记录递归……）。两边一旦分叉，
+    /// `print(p)` 与 `print("p={p}")` 就会印出两种文本——这正是本任务要消除的分裂。
+    fn record_fmt_printer(&mut self, ctype: &str) -> Result<String, String> {
+        if let Some(name) = self.record_fmt_printers.get(ctype) {
+            return Ok(name.clone());
+        }
+        let fields = self
+            .record_layouts
+            .iter()
+            .find(|entry| entry.0.as_str() == ctype)
+            .map(|(_, fields)| fields.clone())
+            .ok_or_else(|| format!("ir_to_c 里没有记录 {ctype} 的布局，不能生成插值打印器"))?;
+        let name = format!("hi_fmtprint_{}", self.record_fmt_printers.len());
+        // 先登记名字再拼函数体：嵌套记录（`record Outer { i: Inner }`）要递归，
+        // 而编号顺序不该依赖 `mir.types` 的声明顺序。
+        self.record_fmt_printers.insert(ctype.to_string(), name.clone());
+        let record_names: std::collections::HashSet<String> =
+            self.record_layouts.iter().map(|(n, _)| n.clone()).collect();
+        let mut body = format!("    hi_fmt_str(slot, \"{ctype} {{\");\n");
+        for (index, (field, fctype)) in fields.iter().enumerate() {
+            let separator = if index == 0 { " " } else { ", " };
+            body.push_str(&format!(
+                "    hi_fmt_str(slot, \"{separator}{field}: \");\n"
+            ));
+            if record_names.contains(fctype.as_str()) {
+                let printer = self.record_fmt_printer(fctype)?;
+                body.push_str(&format!("    {printer}(slot, v.{field});\n"));
+                continue;
+            }
+            // DateTime / Duration 的文本与 `hi_print_datetime_fields` /
+            // `hi_print_duration_fields` 逐字节相同（运行时没有 fmt 版入口，
+            // 这里按同一串字面量展开，不改运行时）。
+            if fctype == "hi_datetime" {
+                // 注意：格式串里的字面 `{` / `}` 必须写成 `{{` / `}}`。
+                body.push_str(&format!(
+                    "    hi_fmt_str(slot, \"DateTime {{ unixMillis: \");\n    hi_fmt_int(slot, v.{field}.unix_millis);\n    hi_fmt_str(slot, \", offsetMinutes: \");\n    hi_fmt_int(slot, v.{field}.offset_minutes);\n    hi_fmt_str(slot, \" }}\");\n"
+                ));
+                continue;
+            }
+            if fctype == "hi_duration" {
+                body.push_str(&format!(
+                    "    hi_fmt_str(slot, \"Duration {{ millis: \");\n    hi_fmt_int(slot, v.{field});\n    hi_fmt_str(slot, \" }}\");\n"
+                ));
+                continue;
+            }
+            let statement = match fctype.as_str() {
+                "hi_int" => format!("hi_fmt_int(slot, v.{field});"),
+                // Boolean 的 C 类型是 int，与 hi_int 必须分开（同 fmt_append_code）。
+                "int" => format!("hi_fmt_bool(slot, v.{field});"),
+                "const char*" => format!("hi_fmt_str(slot, v.{field});"),
+                "hi_float" => format!("hi_fmt_float(slot, v.{field});"),
+                "hi_opt_int" => {
+                    format!("hi_fmt_opt_int(slot, v.{field}.has, v.{field}.value);")
+                }
+                "hi_opt_str" => {
+                    format!("hi_fmt_opt_str(slot, v.{field}.has, v.{field}.value);")
+                }
+                "hi_opt_float" => {
+                    format!("hi_fmt_opt_float(slot, v.{field}.has, v.{field}.value);")
+                }
+                "hi_opt_bool" => {
+                    format!("hi_fmt_opt_bool(slot, v.{field}.has, v.{field}.value);")
+                }
+                // 与 `hi_print_<Record>` 的同一条边界：类字段（`hi_cls_X`）没有
+                // 整值打印器，明确报错而不是猜一个。
+                other => {
+                    return Err(format!("记录字段 `{field}` 的类型 {other} 还不能插值"))
+                }
+            };
+            body.push_str(&format!("    {statement}\n"));
+        }
+        body.push_str("    hi_fmt_str(slot, \" }\");\n");
+        self.record_fmt_printer_defs.push((
+            format!("static void {name}(char *slot, {ctype} v);"),
+            format!("static void {name}(char *slot, {ctype} v) {{\n{body}}}\n"),
+        ));
+        Ok(name)
+    }
+
     /// V 的值打印器：`static void hi_valprint_N(const hi_val *v)`，给 hi_print_map_fields 当回调。
     ///
     /// 与旧路径**逐字同形**（函数名按首次使用顺序编号、函数体一致），否则
@@ -9727,6 +9869,28 @@ impl Generator {
             )),
         }
     }
+
+    /// `value_is_text` 的**宽容版**：类型判不出来时返回 `false`（当「不是文本」）。
+    ///
+    /// 只给文本的**大小比较**（`<` / `<=` / `>` / `>=`）用。理由是两个方向的
+    /// 错法不对等：
+    ///
+    /// - 判错成文本（本该是整数却发 `strcmp`）：产物里是 `strcmp(hi_int, hi_int)`，
+    ///   **clang 直接报错**，看得见、不会静默错值；
+    /// - 判错成非文本（本该是文本却发 `(a < b)`）：指针地址比较，
+    ///   **能编译、值错**。
+    ///
+    /// 而「判不出来」恰恰落在后者：那四个运算在改动前根本不判类型，若在这里
+    /// 沿用 `value_is_text` 的报错口径，就会把本来能编译的程序变成编译错误
+    /// （0034 §6.5 禁止后端比基准更严格）。所以判不出来时返回 `false` 是**与
+    /// 改动前完全一致**的行为（改动前这四个运算也不看类型），只把「两个操作数
+    /// 的类型都明确是 `const char*`」这一格从指针比较换成内容比较。
+    fn value_is_text_lenient(&self, value: &Value) -> bool {
+        self.value_ctype_opt(value)
+            .as_deref()
+            .is_some_and(|ty| ty == "const char*")
+    }
+
     /// 一个值是否是浮点（用于选择打印器）。
     fn value_is_float(&self, value: &Value) -> bool {
         match value {
@@ -9848,6 +10012,13 @@ impl Generator {
                 format!("hi_val {temp} = {code};"),
                 format!("hi_fmt_val_display({slot}, &{temp});"),
             ));
+        }
+        // 记录：运行时没有「记录 → fmt 池」的入口，按需生成一份写池的打印器
+        // （见 `record_fmt_printer`）。以前这里落到 `fmt_append_code` 的
+        // 「文本拼接 / 插值不支持 P 类型的值」——而同一份记录 `print(p)` 一直能打。
+        if self.record_layouts.iter().any(|(name, _)| *name == ty) {
+            let printer = self.record_fmt_printer(&ty)?;
+            return Ok((String::new(), format!("{printer}({slot}, {code});")));
         }
         Ok((String::new(), Self::fmt_append_code(slot, &code, &ty)?))
     }
@@ -9988,6 +10159,19 @@ impl Generator {
                             Some("hi_json_error") => "hi_print_str",
                             // Json 句柄：与 `print(j)` 同一个入口，空指针印 null。
                             Some(ty) if is_json_ctype(ty) => "hi_print_json_value",
+                            // 记录：与 `print(p)` **同一个入口**（`finish` 里生成的
+                            // `hi_print_<Record>`）。插值以前没有这一格，于是
+                            // `print("p={p}")` 报「插值里无法判断值的类型（槽类型 Some("P")）」
+                            // ——而 `print(p)` 一直能打，同一个值两种待遇。
+                            Some(record)
+                                if self
+                                    .record_layouts
+                                    .iter()
+                                    .any(|(name, _)| name == record) =>
+                            {
+                                statements.push(format!("hi_print_{record}({code});"));
+                                continue;
+                            }
                             other => {
                                 return Err(format!(
                                     "插值里无法判断值的类型（槽类型 {other:?}）"
@@ -10012,6 +10196,16 @@ impl Generator {
                             if ty == "hi_opt_int" {
                                 // 缺失印 `null`（JsonError.position 的语义）。
                                 statements.push(format!("hi_print_opt_int({code});"));
+                                continue;
+                            }
+                            // 记录（`print("p={P(x: 1, s: \"hi\")}")` 这类内联构造）：
+                            // 与 `print(<记录值>)` 同一个生成打印器。
+                            if self
+                                .record_layouts
+                                .iter()
+                                .any(|(name, _)| *name == ty)
+                            {
+                                statements.push(format!("hi_print_{ty}({code});"));
                                 continue;
                             }
                             match ty.as_str() {
@@ -11434,6 +11628,26 @@ impl Generator {
             out.push_str("    hi_print_str(\" }\");\n}\n");
         }
         if !self.record_layouts.is_empty() {
+            out.push('\n');
+        }
+        // 记录的 **fmt 池**打印器（值位置插值 / 文本 `+` 用，见
+        // `record_fmt_printer`）：只在某处真的把记录插进 fmt 池时才存在，
+        // 不插值记录的模块一行都不多发。
+        //
+        // 位置：原型与定义都排在记录 typedef **之后**（形参是 `<Record> v` 按值传，
+        // typedef 没发就是「未知类型名」）。原型必须与定义同批、且都排在
+        // `self.lines`（函数体，调用点所在）之前——所以两者都发在这里，
+        // 而 `finish` 的 `self.lines` 在更后面。
+        let record_fmt_printers = std::mem::take(&mut self.record_fmt_printer_defs);
+        if !record_fmt_printers.is_empty() {
+            for (prototype, _) in &record_fmt_printers {
+                out.push_str(prototype);
+                out.push('\n');
+            }
+            out.push('\n');
+            for (_, definition) in &record_fmt_printers {
+                out.push_str(definition);
+            }
             out.push('\n');
         }
         // `MapEntry` 字面量列表的静态键数组（`hi_ek_N`）。
