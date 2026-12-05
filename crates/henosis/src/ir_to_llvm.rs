@@ -307,6 +307,23 @@ struct Generator<'a> {
     /// 与 C 侧的 `hi_valprint_N` 同一条编号规则：按 V 首次出现的类型分配序号，
     /// 同一种 V 复用同一支——两个后端因此产出同一批符号名。
     val_printers: std::collections::HashMap<String, String>,
+    /// 记录的 **fmt 池**打印器：LLVM 记录类型名（`%P`）→ 生成的函数名
+    /// （`hi_fmtprint_N`）。
+    ///
+    /// 运行时的 `hi_fmt_*` 全家没有记录版（与 C 侧同一条结论），所以值位置的
+    /// 插值 / 文本 `+` 只能按需生成一份写池版本——见 `record_fmt_printer`。
+    record_fmt_printers: std::collections::HashMap<String, String>,
+    /// 已发好的记录写池打印器（整支 `define` 的行）。
+    ///
+    /// 单独缓冲的理由与 `val_printer_definitions` 相同：它们是在**某个函数体
+    /// 发射到一半时**按需生成的，直接进 `definitions` 会插进那支 `define` 的中间。
+    record_fmt_printer_definitions: Vec<String>,
+    /// 正在**就地展开**打印的记录类型栈（`emit_print_record` 的递归保护）。
+    ///
+    /// 记录自包含在类型层面不合法（`%Node = type { %Node }` 不是合法 IR），
+    /// 但生成期递归展开遇到那种输入会先栈溢出、而不是给出可读的报错。
+    /// 这一栈只为把「不可能的输入」变成一句明确的话。
+    record_print_stack: Vec<String>,
     /// 已发好的值槽打印器定义（整支 `define` 的行）。
     ///
     /// 单独缓冲，理由与 `wrapper_definitions` 相同：它们是在**某个函数体发射到
@@ -455,6 +472,9 @@ impl<'a> Generator<'a> {
     slot_duration_result: std::collections::HashSet::new(),
             val_printers: std::collections::HashMap::new(),
             val_printer_definitions: Vec::new(),
+            record_fmt_printers: std::collections::HashMap::new(),
+            record_fmt_printer_definitions: Vec::new(),
+            record_print_stack: Vec::new(),
             closure_param_types: std::collections::HashMap::new(),
             closure_ret_types: std::collections::HashMap::new(),
             closure_tail_types: std::collections::HashMap::new(),
@@ -4634,6 +4654,30 @@ impl<'a> Generator<'a> {
     /// `print(Json)` 同一个显示规则）再按文本追加。其余类型明确报错，不退回按整数
     /// 追加（那会把容器 / 记录 / Json 句柄按指针低位写进文本）。
     fn fmt_append(&mut self, buffer: &str, code: &str, ty: &str) -> Result<(), String> {
+        // 记录：运行时**没有**「记录 → fmt 池」的入口（`hi_fmt_*` 全家只有标量与
+        // 可选值，与 C 侧 `fmt_append_parts` 踩到的同一条），所以按需生成一份写池
+        // 打印器（`record_fmt_printer`），与 `emit_print_record` 逐字段同源：
+        // 同样的 `Name {` 开头、同样的 `" x: "` / `", y: "` 分隔、同样的 ` }` 结尾。
+        //
+        // 判据按**布局表**而不是 `records` 名单，与 `emit_print_record` 同一入口——
+        // 类（`%hi_cls_*`）从这里漏到下面的 `_` 分支，报的是与 print 同一句
+        // 「只有记录有打印器」，不会被当成整数追加。
+        let is_record = self
+            .layout_of_llvm_type(ty)
+            .is_some_and(|layout| !layout.is_class && !layout.is_interface);
+        if is_record {
+            let slot = self.spill(ty, code);
+            let printer = self.record_fmt_printer(ty)?;
+            // **不发 `declare`**：定义一定会由 `finish` 发射（record_fmt_printer_definitions），
+            // 而本机 clang（22.1）对「先 declare 后 define」的同名函数报
+            // `invalid redefinition`（2026-12-05 实测，最小复现：仅含 declare+define 的 .ll
+            // 就会失败，删掉 declare 即通过）。
+            // LLVM 的符号在模块级解析，调用点在定义之前完全合法，不需要前置声明。
+            self.line(format!(
+                "call void @{printer}(i8* {buffer}, {ty}* {slot})"
+            ));
+            return Ok(());
+        }
         match ty {
             "i8*" => {
                 self.declare("declare void @hi_fmt_str(i8*, i8*)");
@@ -8742,6 +8786,166 @@ impl<'a> Generator<'a> {
         Ok(buffer)
     }
 
+    /// 记录的 fmt 池打印器：`define void @hi_fmtprint_N(i8* %slot, <Record>* %v)`。
+    ///
+    /// 运行时只有 `hi_print_<Record>`（直接写 stdout），**没有**「记录 → fmt 池」的
+    /// 入口；而值位置插值（`let s = "p={p}"`）与文本 `+` 要的是往池里追加。
+    /// 所以按需生成一份写池版本——理由与 `ir_to_c::record_fmt_printer` 完全相同。
+    ///
+    /// **与 `emit_print_record` 逐字段同源**：同样的 `Name {` 开头、同样的
+    /// `" x: "` / `", y: "` 分隔、同样的 ` }` 结尾，字段追加器一一对应
+    /// （`hi_print_int` ↔ `hi_fmt_int`、嵌套记录递归……）。两边一旦分叉，
+    /// `print(p)` 与 `print("p={p}")` 就会印出两种文本。
+    ///
+    /// 形参用**指针**而不是按值：0019 那条 ABI 约束在 LLVM 侧同样成立，函数体内
+    /// 的字段读取与 `emit_print_record` 一样走 `getelementptr`（字段序号同一份）。
+    fn record_fmt_printer(&mut self, ty: &str) -> Result<String, String> {
+        if let Some(name) = self.record_fmt_printers.get(ty) {
+            return Ok(name.clone());
+        }
+        let layout = self
+            .layout_of_llvm_type(ty)
+            .ok_or_else(|| format!("ir_to_llvm 里没有记录 {ty} 的布局，不能生成插值打印器"))?
+            .clone();
+        if layout.is_class || layout.is_interface {
+            return Err(format!(
+                "记录插值不支持类型 `{}`（只有记录有写池打印器）",
+                layout.name
+            ));
+        }
+        let name = format!("hi_fmtprint_{}", self.record_fmt_printers.len());
+        // 先登记名字再拼函数体：嵌套记录（`record Outer { i: Inner }`）要递归，
+        // 而编号顺序不该依赖 `mir.types` 的声明顺序。
+        self.record_fmt_printers.insert(ty.to_string(), name.clone());
+        // 函数体直接拼行（不经 `self.line`）：`line()` 只认识「当前正在发射的函数」，
+        // 而现在正处在别人的帧里——与 `val_printer_definition` 换缓冲是同一类问题。
+        let mut body = vec!["entry:".to_string()];
+        self.declare("declare void @hi_fmt_str(i8*, i8*)");
+        let (header_line, header) = self.text_constant_line(&format!("{} {{", layout.name));
+        body.push(format!("  {header_line}"));
+        body.push(format!("  call void @hi_fmt_str(i8* %slot, i8* {header})"));
+        for (index, field) in layout.fields.iter().enumerate() {
+            // 与 `emit_print_record` / C 后端同形：第一个字段前是一个空格，之后是 ", "。
+            let separator = if index == 0 { " " } else { ", " };
+            let (label_line, label) =
+                self.text_constant_line(&format!("{separator}{}: ", field.name));
+            body.push(format!("  {label_line}"));
+            body.push(format!("  call void @hi_fmt_str(i8* %slot, i8* {label})"));
+            let field_ty = self.llvm_type(&field.ty);
+            let pointer = self.temp();
+            body.push(format!(
+                "  {pointer} = getelementptr {ty}, {ty}* %v, i32 0, i32 {index}"
+            ));
+            // 嵌套记录：**递归生成**那一支自己的写池打印器（与 `hi_print_<Record>`
+            // 的递归同一条判据：字段类型是另一个记录）。运行时没有组装能力，
+            // 只能在生成期展开；递归深度受记录定义关系的环路限制。
+            //
+            // 直接传字段地址（`pointer` 就是 `%Inner*`），不必先 load 再落一次
+            // alloca——写池打印器的形参本来就是指针。
+            let nested_record = self
+                .layout_of_llvm_type(&field_ty)
+                .is_some_and(|inner| !inner.is_class && !inner.is_interface);
+            if nested_record {
+                let inner_printer = self.record_fmt_printer(&field_ty)?;
+                // 同样**不发 `declare`**：内层打印器的定义也在
+                // `record_fmt_printer_definitions` 里（递归时已登记），本机 clang 对
+                // 「先 declare 后 define」报 invalid redefinition（见 `fmt_append` 的注释）。
+                body.push(format!(
+                    "  call void @{inner_printer}(i8* %slot, {field_ty}* {pointer})"
+                ));
+                continue;
+            }
+            let value = self.temp();
+            body.push(format!(
+                "  {value} = load {field_ty}, {field_ty}* {pointer}"
+            ));
+            match field_ty.as_str() {
+                "i64" => {
+                    self.declare("declare void @hi_fmt_int(i8*, i64)");
+                    body.push(format!("  call void @hi_fmt_int(i8* %slot, i64 {value})"));
+                }
+                "i8*" => {
+                    body.push(format!("  call void @hi_fmt_str(i8* %slot, i8* {value})"));
+                }
+                "double" => {
+                    self.declare("declare void @hi_fmt_float(i8*, double)");
+                    body.push(format!(
+                        "  call void @hi_fmt_float(i8* %slot, double {value})"
+                    ));
+                }
+                // 布尔字段：`hi_fmt_bool`（true / false），不是 `hi_fmt_int`——
+                // 与 `emit_print_record` 的分派保持一一对应（那边走 `hi_print_bool`）。
+                "i32" => {
+                    self.declare("declare void @hi_fmt_bool(i8*, i32)");
+                    body.push(format!("  call void @hi_fmt_bool(i8* %slot, i32 {value})"));
+                }
+                // 可空字段：运行时同一套 `hi_fmt_opt_*`（缺失写 null）。
+                "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool" => {
+                    for line in self.optional_fmt_lines("%slot", &value, &field_ty)? {
+                        body.push(format!("  {line}"));
+                    }
+                }
+                // 与 `hi_print_<Record>` 的同一条边界：其余类型明确报错，
+                // 不退回按整数追加（那会把指针低位写进文本）。
+                other => {
+                    return Err(format!(
+                        "记录 {} 的字段 {} 类型 {other} 还不能插值",
+                        layout.name, field.name
+                    ))
+                }
+            }
+        }
+        let (footer_line, footer) = self.text_constant_line(" }");
+        body.push(format!("  {footer_line}"));
+        body.push(format!("  call void @hi_fmt_str(i8* %slot, i8* {footer})"));
+        body.push("  ret void".to_string());
+        let mut definition = vec![format!("define void @{name}(i8* %slot, {ty}* %v) {{")];
+        definition.extend(body);
+        definition.push("}".to_string());
+        self.record_fmt_printer_definitions.extend(definition);
+        Ok(name)
+    }
+
+    /// 把一个可选字段追加进 fmt 池：返回要拼进函数体的若干行。
+    ///
+    /// `buffer` 是调用方的缓冲名（记录写池打印器里就是 `%slot`）；`code` 是
+    /// **已经 load 出来的聚合值**，所以拆字段用 `extractvalue`（直线代码，不必
+    /// 为两个字段开栈槽——与 `fmt_append` 的 `spill` 写法产物不同、语义相同）。
+    ///
+    /// 运行时入口与 `fmt_append` 的 `%hi_opt_*` 分支**同一批** `hi_fmt_opt_*`，
+    /// 所以插值里的可选值与记录字段里的可选值不会分叉。
+    fn optional_fmt_lines(
+        &mut self,
+        buffer: &str,
+        code: &str,
+        ty: &str,
+    ) -> Result<Vec<String>, String> {
+        let Some((_, payload_ty)) = Self::optional_parts(ty) else {
+            return Err(format!("ir_to_llvm 没有可选值 {ty} 的插值入口"));
+        };
+        // 记录字段上没有 `%hi_opt_val` 的来源（值槽只在 Map / 列表里流动），
+        // 遇到就明确报错——运行时没有拆字段的 `hi_fmt_opt_val_ptr`。
+        let function = match ty {
+            "%hi_opt_int" => "hi_fmt_opt_int",
+            "%hi_opt_str" => "hi_fmt_opt_str",
+            "%hi_opt_float" => "hi_fmt_opt_float",
+            "%hi_opt_bool" => "hi_fmt_opt_bool",
+            other => return Err(format!("ir_to_llvm 没有可选值 {other} 的插值入口")),
+        };
+        let mut out = Vec::new();
+        let has = self.temp();
+        out.push(format!("{has} = extractvalue {ty} {code}, 0"));
+        let payload = self.temp();
+        out.push(format!("{payload} = extractvalue {ty} {code}, 1"));
+        self.declare(&format!(
+            "declare void @{function}(i8*, i32, {payload_ty})"
+        ));
+        out.push(format!(
+            "call void @{function}(i8* {buffer}, i32 {has}, {payload_ty} {payload})"
+        ));
+        Ok(out)
+    }
+
     /// 打印一个记录值：与 C 后端生成的 `hi_print_<Name>` 逐字节一致。
     ///
     /// C 的打印器接收结构体**按值**（Windows x64 上 16 字节的结构体要拆成两个
@@ -8758,6 +8962,27 @@ impl<'a> Generator<'a> {
                 layout.name
             ));
         }
+        // 递归展开的环路保护：正常情况下走不到（自包含记录不是合法 IR），
+        // 但生成期递归在那种输入上会栈溢出，报错比崩溃可读。
+        if self.record_print_stack.iter().any(|seen| seen.as_str() == ty) {
+            return Err(format!(
+                "记录 {} 包含它自己（递归展开打印器时形成环路），不能直接打印",
+                layout.name
+            ));
+        }
+        self.record_print_stack.push(ty.to_string());
+        let outcome = self.emit_print_record_fields(&layout, code, ty);
+        self.record_print_stack.pop();
+        outcome
+    }
+
+    /// `emit_print_record` 的字段展开（环路保护登记之后的实际生成）。
+    fn emit_print_record_fields(
+        &mut self,
+        layout: &crate::ir::TypeLayout,
+        code: &str,
+        ty: &str,
+    ) -> Result<(), String> {
         let slot = self.scratch(ty);
         self.line(format!("store {ty} {code}, {ty}* {slot}"));
         self.declare("declare void @hi_print_str(i8*)");
@@ -8775,6 +9000,20 @@ impl<'a> Generator<'a> {
             ));
             let value = self.temp();
             self.line(format!("{value} = load {field_ty}, {field_ty}* {pointer}"));
+            // 嵌套记录（`record Outer { i: Inner }`）：**递归**展开子记录的打印，
+            // 与 C 侧 `hi_print_Outer` 里调 `hi_print_Inner` 是同一条判据。
+            //
+            // 以前这里落到 `other` 报「字段类型 %Inner 还不能打印」——而 C 侧与
+            // 解释器都能打。写池打印器（`record_fmt_printer`）本来就按同一条规则
+            // 递归，两条路若不对齐，`print(o)` 与 `print("o={o}")` 就会一个报错
+            // 一个出文本。
+            let nested_record = self
+                .layout_of_llvm_type(&field_ty)
+                .is_some_and(|inner| !inner.is_class && !inner.is_interface);
+            if nested_record {
+                self.emit_print_record(&value, &field_ty)?;
+                continue;
+            }
             match field_ty.as_str() {
                 "i64" => {
                     self.declare("declare void @hi_print_int(i64)");
@@ -8786,6 +9025,15 @@ impl<'a> Generator<'a> {
                 "double" => {
                     self.declare("declare void @hi_print_float(double)");
                     self.line(format!("call void @hi_print_float(double {value})"));
+                }
+                // 布尔字段（`record F { on: Boolean }`）：走 `hi_print_bool`（true /
+                // false），与 C 侧 `hi_print_<Record>` 的 `"int" => hi_print_bool`
+                // 同一格。这一支一直缺着，于是这种记录连 `print(f)` 都报
+                // 「字段类型 i32 还不能打印」——而插值侧的写池打印器有这一格，
+                // 两边不对齐就会「print 报错、插值能跑」。
+                "i32" => {
+                    self.declare("declare void @hi_print_bool(i32)");
+                    self.line(format!("call void @hi_print_bool(i32 {value})"));
                 }
                 // 可空字段（`record P { x: Integer? }`）：与顶层 print 同一入口，
                 // 缺失印 `null`——退回载荷打印就是静默印零值 / 空行。
@@ -12501,6 +12749,23 @@ impl<'a> Generator<'a> {
         temp
     }
 
+    /// 文本常量 → **一行** `getelementptr`（返回值名），由调用者塞进自己的函数体。
+    ///
+    /// 与 `text_constant` 的区别只有一处：那个把指令发进**当前**函数体，
+    /// 而按需生成的打印器（`hi_fmtprint_N` / `hi_valprint_N`）在别人的帧里
+    /// 拼自己的 `define`——指令必须落在打印器里，引用别的函数的 `%tN` 是非法 IR。
+    fn text_constant_line(&mut self, text: &str) -> (String, String) {
+        let name = self.string_constant(text);
+        let length = text.len() + 1;
+        let temp = self.temp();
+        (
+            format!(
+                "{temp} = getelementptr inbounds [{length} x i8], [{length} x i8]* {name}, i64 0, i64 0"
+            ),
+            temp,
+        )
+    }
+
     fn declare(&mut self, text: &str) {
         if !self.declarations.iter().any(|existing| existing == text) {
             self.declarations.push(text.to_string());
@@ -12824,6 +13089,13 @@ impl<'a> Generator<'a> {
         // 生成，而那个调用点可能在**任何**先发射的函数体里。LLVM 的符号在模块级
         // 解析，所以定义出现在调用点之后完全合法——不需要 C 侧那种前置声明。
         for line in &self.val_printer_definitions {
+            out.push_str(line);
+            out.push('\n');
+        }
+        // 记录的写池打印器（`hi_fmtprint_N`）：由值位置插值 / 文本 `+` 按需生成，
+        // 排在最后同理。**嵌套记录**时内层那一支由外层的生成过程递归产生，
+        // 同样已经收进这份缓冲（顺序：内层在前、外层在后），模块级解析不受影响。
+        for line in &self.record_fmt_printer_definitions {
             out.push_str(line);
             out.push('\n');
         }
