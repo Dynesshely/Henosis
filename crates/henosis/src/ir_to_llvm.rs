@@ -362,6 +362,14 @@ struct Generator<'a> {
     /// `items[i]` 解引用之前必须知道它是哪个记录。这只能从声明处拿到
     /// （`Ty::List(User)` / `[User(…)]` 的首元素形态），所以按槽登记。
     rlist_elements: std::collections::HashMap<u32, String>,
+    /// 槽 → `%hi_rlist` 的**打印器键**：记录 / `hi_map#<V 的 LLVM 类型>` / `%hi_json*`。
+    ///
+    /// 与 `rlist_elements`（解引用用，只对记录成立）分开存，理由与 C 侧
+    /// `rlist_printers_keys` 逐条相同：Map 元素要连**值类型 V** 一起带上，
+    /// 别的元素又根本没有「记录名」这种东西。
+    rlist_printers_keys: std::collections::HashMap<u32, String>,
+    /// 元素打印器键 → 已生成的 `@hi_rprint_N`，每个键只生成一份。
+    rlist_printers: std::collections::HashMap<String, String>,
     /// 槽 → Map 的 V（LLVM 类型）：给那些 MIR 槽类型是 Unknown 的 Map 槽
     /// （`let more = m.set(…)` / `let back = Map.from(…)`）。`map_values` 存的是
     /// 语言层 `Ty`，这类形状只能从右值形态得到 LLVM 类型。
@@ -482,6 +490,8 @@ impl<'a> Generator<'a> {
             entry_values: std::collections::HashMap::new(),
             vlist_values: std::collections::HashMap::new(),
             rlist_elements: std::collections::HashMap::new(),
+            rlist_printers_keys: std::collections::HashMap::new(),
+            rlist_printers: std::collections::HashMap::new(),
             map_value_slots: std::collections::HashMap::new(),
             map_entry_used: false,
             bridge_definitions: Vec::new(),
@@ -2895,6 +2905,22 @@ impl<'a> Generator<'a> {
                     // 「不支持的类型转换：%hi_opt_float -> double」。
                     // 判据收窄成这一对，与 `ir_to_c::slot_ctype` 同一口径。
                     Some(hint_ty) if hint_ty == "double" && value_ty == "%hi_opt_float" => {
+                        value_ty.clone()
+                    }
+                    // 记录 / Map / Json 元素的列表：MIR 的 `List<T>` 只到「列表」这一层
+                    // （`literal_init_ty` 对 `Construct` 首元素给 `Named`，对 `Json.of(…)`
+                    // 与映射字面量给不出，一律兜 `Int` → `%hi_ilist`），而 `emit_list`
+                    // 按元素的**静态形态**发的是 `%hi_rlist`。不反超就是
+                    // `不支持的类型转换：%hi_rlist -> %hi_ilist`。
+                    //
+                    // 判据与 C 侧 `slot_ctype` 的 `hi_rlist` 反超同一条：只在**声明注解说不清**
+                    // 时生效（写下来的 `List<Integer>` 是用户的事实，不许被盖掉）。
+                    Some(hint_ty)
+                        if (hint_ty == "%hi_ilist" || hint_ty == "%hi_slist")
+                            && value_ty == "%hi_rlist"
+                            && undecided_type(declared)
+                            && !self.global_names.contains_key(&slot.0) =>
+                    {
                         value_ty.clone()
                     }
                     Some(ty) => ty,
@@ -5453,12 +5479,31 @@ impl<'a> Generator<'a> {
                             "call void @hi_print_entries_fields(i64 {len}, i8** {keys}, %hi_val* {values}, {printer})"
                         ));
                     }
-                    // 记录列表没有字段版打印器（C 侧同样没有）：明确报错，不静默印成整数。
+                    // 记录 / Map / Json 元素的列表：三种元素共用 `%hi_rlist`
+                    // （`{ i64, i8** }`），元素打印器由**声明处登记的键**选。
+                    //
+                    // 运行时入口 `hi_print_rlist_fields(len, items, print_one)` 与
+                    // C 侧同名函数是**同一个**（同一份 `cbackend_runtime.c`），回调类型
+                    // 是 `void (i8*)*`。
                     "%hi_rlist" => {
-                        return Err(
-                            "ir_to_llvm 还不能打印记录列表（%hi_rlist）——请先逐个取值"
-                                .to_string(),
-                        )
+                        // 键的来源只有两处（声明处登记表 / 内联字面量的首位元素），
+                        // 收进一个小函数里，让 `emit_print` 这一支保持单一表达式形态。
+                        let key = self.rlist_print_key_of(&argument.value);
+                        let Some(key) = key else {
+                            return Err(
+                                "ir_to_llvm 还不能打印这个列表：元素类型（记录 / Map / Json）没有登记在声明处，\
+                                 请把列表落到一个带类型标注的变量上（let xs: List<记录> / List<Map<Text, V>> / List<Json>）"
+                                    .to_string(),
+                            );
+                        };
+                        let printer = self.rlist_val_printer(&key)?;
+                        let (len, items, _) = self.list_parts("%hi_rlist", &code)?;
+                        self.declare(
+                            "declare void @hi_print_rlist_fields(i64, i8**, void (i8*)*)",
+                        );
+                        self.line(format!(
+                            "call void @hi_print_rlist_fields(i64 {len}, i8** {items}, void (i8*)* @{printer})"
+                        ));
                     }
                     "i64" => {
                         self.declare("declare void @hi_print_int(i64)");
@@ -7063,6 +7108,18 @@ impl<'a> Generator<'a> {
         if let Some(ret) = call_ret {
             self.note_rlist_element_of_ty(slot, &ret);
         }
+        // 打印器键（记录 / Map / Json 三种）：字面量看元素形态，调用看返回标注。
+        // 与 C 侧 `rlist_printer_key_of_value` 同一份判据。
+        let literal_key = match value {
+            Value::List {
+                items: crate::ir::ListInit::Items(items),
+                ..
+            } => items.first().and_then(|first| self.rlist_printer_key_of_value(first)),
+            _ => None,
+        };
+        if let Some(key) = literal_key {
+            self.rlist_printers_keys.insert(slot.0, key);
+        }
         // 容器字面量的元素 V：`[MapEntry(…)]` / `[1.5, …]` / `[true, …]`。
         if let Value::List {
             items: crate::ir::ListInit::Items(items),
@@ -7152,6 +7209,49 @@ impl<'a> Generator<'a> {
         if let Some(element) = element {
             self.rlist_elements.insert(slot.0, element);
         }
+        // 打印器键同样要在**声明处**登记：形参 / 全局没有值可看，元素类型只写在
+        // 注解上（与 C 侧 `note_record_list_element_of_ty` 同一处、同一理由）。
+        let key = match ty {
+            Ty::List(inner) => self.rlist_printer_key_of_ty(inner),
+            _ => None,
+        };
+        if let Some(key) = key {
+            self.rlist_printers_keys.insert(slot.0, key);
+        }
+    }
+
+    /// 元素类型（`Ty`）→ `%hi_rlist` 的打印器键；不是记录 / Map / Json 就 `None`。
+    ///
+    /// 与 C 侧 `ir_to_c::rlist_printer_key_of_ty` **逐条对应**（同一个键格式），
+    /// 只有表示的写法不同（LLVM 类型名 vs C 类型名）。两边的判据都落在
+    /// `crate::ir_to_c::map_value_kind` 与各自的布局表上。
+    fn rlist_printer_key_of_ty(&self, inner: &Ty) -> Option<String> {
+        // Map 元素：键里带值类型 V（打印 Map 时要按 V 打值槽）。
+        if let Ty::Map(_, value) = inner {
+            if undecided_type(value) {
+                return None;
+            }
+            return Some(format!("hi_map#{}", self.llvm_type(value)));
+        }
+        // **记录优先**：用户可能自己定义叫 `Json` 的记录（与 C 侧同一条口径）。
+        // 判据落在 `named_types`（记录 / 类都在里面），再把类 / 接口挡掉——
+        // 它们没有生成的打印器（与 `emit_print_record` 的拒绝同一条）。
+        if let Ty::Named(name) = inner {
+            if let Some(llvm) = self.named_types.get(name) {
+                let printable = self
+                    .layout(name)
+                    .map(|layout| !layout.is_class && !layout.is_interface)
+                    .unwrap_or(false);
+                if printable {
+                    return Some(llvm.clone());
+                }
+            }
+        }
+        // Json 句柄：元素本身就是 `%hi_json*`，打印走原生模块的入口。
+        match crate::ir_to_c::map_value_kind(inner)? {
+            crate::ir_to_c::MapValueKind::Json => Some("%hi_json*".to_string()),
+            _ => None,
+        }
     }
 
     /// 一个位置若是记录列表，它的元素记录 / 类的 LLVM 类型（如 `%User`）。
@@ -7163,6 +7263,68 @@ impl<'a> Generator<'a> {
             Place::Slot(slot) => self.rlist_elements.get(&slot.0).cloned(),
             _ => None,
         }
+    }
+
+    /// 一个**打印实参** → `%hi_rlist` 的打印器键。
+    ///
+    /// 两处来源，与 C 侧 `emit_print` 同一顺序：
+    /// 1. 槽读取 → 声明处登记的 `rlist_printers_keys`；
+    /// 2. 内联列表字面量 → 首位元素的形态（`rlist_printer_key_of_value`）。
+    ///
+    /// 其余形态（方法调用 / 字段 / 分支）一律 `None`，由调用方明确报错——
+    /// 没有元素类型就没有打印器，按指针印出来是错值。
+    fn rlist_print_key_of(&self, value: &Value) -> Option<String> {
+        match value {
+            Value::Load(Place::Slot(slot)) => self.rlist_printers_keys.get(&slot.0).cloned(),
+            Value::List {
+                items: crate::ir::ListInit::Items(items),
+                ..
+            } => items
+                .first()
+                .and_then(|first| self.rlist_printer_key_of_value(first)),
+            _ => None,
+        }
+    }
+
+    /// 单个**元素值** → `%hi_rlist` 的打印器键（字面量里的首位元素）。
+    ///
+    /// 与 C 侧 `rlist_print_key_of_literal` 同一份判据：先看容器本身（Map 元素
+    /// 要给 V），再看 Json 句柄，最后按记录布局。**类不在此列**——类没有
+    /// 生成的打印器（与 `emit_print_record` 的拒绝同一条）。
+    fn rlist_printer_key_of_value(&self, value: &Value) -> Option<String> {
+        // 映射字面量：V 从 entry 的形态取（与 `map_value_llvm_ty` 同一入口）。
+        if matches!(value, Value::Map { .. }) {
+            let value_ty = self.map_value_llvm_ty(value)?;
+            return Some(format!("hi_map#{value_ty}"));
+        }
+        // Json 句柄：`Json.of(1)` / `Json.parse(…).value` 一类，返回类型由
+        // 共享事实源（`stdlib_types` 的签名原文）给出，与 `emit_builtin` 同一张表。
+        if let Value::Call {
+            callee: Callee::Builtin { owner, name },
+            ..
+        } = value
+        {
+            let folded = crate::overload::canonical_fn_name(name);
+            if let Some(text) = crate::stdlib_types::member_return_text(owner, &folded) {
+                if builtin_return_text_to_llvm(text).as_deref() == Some("%hi_json*") {
+                    return Some("%hi_json*".to_string());
+                }
+            }
+        }
+        // 记录构造：`%<记录>`（**类**也在这里出现，`layout` 里 is_class 的要挡掉）。
+        if let Value::Call {
+            callee: Callee::Construct(name),
+            ..
+        } = value
+        {
+            let layout = self.layout(name)?;
+            // 类与接口没有生成的打印器（与 `emit_print_record` 的拒绝同一条）。
+            if layout.is_class || layout.is_interface {
+                return None;
+            }
+            return self.named_types.get(name).cloned();
+        }
+        None
     }
 
     /// 列表字面量首元素的**静态** LLVM 类型（不求值）。
@@ -7546,6 +7708,23 @@ impl<'a> Generator<'a> {
                         } => self.named_types.contains_key(name),
                         _ => false,
                     });
+                // 映射元素的列表 → 同一个 `%hi_rlist`（与 C 侧 `ListKind::Maps` 同一条）。
+                // `%hi_map` 是 24 字节聚合，塞不进 `%hi_ilist` 的 `i64*`；每个元素先
+                // `hi_record_box` 拷一份到堆上，与记录元素同一套装箱。
+                let map_list = !items.is_empty() && items.iter().all(|item| {
+                    matches!(item, Value::Map { .. })
+                });
+                // Json 句柄的列表 → 同样 `%hi_rlist`，但**不装箱**：`%hi_json*` 本身
+                // 就是指针（与 C 侧 `ListKind::Jsons`、`Map<Text,Json>.values()`
+                // 的 `hi_map_values_objs` 同形）。
+                let json_list = !items.is_empty()
+                    && items.iter().all(|item| matches!(item, Value::Call {
+                        callee: Callee::Builtin { owner, name },
+                        ..
+                    } if crate::stdlib_types::member_return_text(owner, &crate::overload::canonical_fn_name(name))
+                        .and_then(|text| builtin_return_text_to_llvm(text))
+                        .as_deref()
+                        == Some("%hi_json*")));
                 if record_list {
                     let count = items.len().to_string();
                     self.declare("declare i8* @malloc(i64)");
@@ -7581,6 +7760,71 @@ impl<'a> Generator<'a> {
                             "{slot} = getelementptr i8*, i8** {items_ptr}, i64 {index}"
                         ));
                         self.line(format!("store i8* {boxed}, i8** {slot}"));
+                    }
+                    return Ok((
+                        self.build_sequence(
+                            "%hi_rlist",
+                            &[("i64", &count), ("i8**", &items_ptr)],
+                        ),
+                        "%hi_rlist".to_string(),
+                    ));
+                }
+                // 映射元素的列表 → 同一个 `%hi_rlist`（与 C 侧 `ListKind::Maps`
+                // 同一条）：`%hi_map` 是 24 字节聚合，塞不进 `%hi_ilist` 的 `i64*`，
+                // 所以每个元素同样先 `hi_record_box` 拷一份到堆上。
+                //
+                // Json 句柄的列表也走这里，但**不装箱**：`%hi_json*` 本身就是指针
+                // （与 C 侧 `ListKind::Jsons` 同一口径，也与
+                // `Map<Text, Json>.values()` 的 `hi_map_values_objs` 同形——
+                // 两者必须一致，否则 `print(xs)` 与 `print(m.values())` 会分家）。
+                if map_list || json_list {
+                    let count = items.len().to_string();
+                    self.declare("declare i8* @malloc(i64)");
+                    let bytes = self.temp();
+                    self.line(format!("{bytes} = mul i64 {count}, 8"));
+                    let raw = self.temp();
+                    self.line(format!("{raw} = call i8* @malloc(i64 {bytes})"));
+                    let items_ptr = self.temp();
+                    self.line(format!("{items_ptr} = bitcast i8* {raw} to i8**"));
+                    let boxed = !json_list;
+                    if boxed {
+                        self.declare("declare i8* @hi_record_box(i64, i8*)");
+                    }
+                    for (index, item) in items.iter().enumerate() {
+                        let (rendered, rendered_ty) = self.emit_value(item)?;
+                        let stored = if boxed {
+                            // Map 元素：元素本身是 `%hi_map` 聚合，先落一个栈槽再拷。
+                            let holder = self.scratch(&rendered_ty);
+                            self.line(format!(
+                                "store {rendered_ty} {rendered}, {rendered_ty}* {holder}"
+                            ));
+                            let end = self.temp();
+                            self.line(format!(
+                                "{end} = getelementptr {rendered_ty}, {rendered_ty}* null, i32 1"
+                            ));
+                            let size = self.temp();
+                            self.line(format!("{size} = ptrtoint {rendered_ty}* {end} to i64"));
+                            let source = self.temp();
+                            self.line(format!(
+                                "{source} = bitcast {rendered_ty}* {holder} to i8*"
+                            ));
+                            let out = self.temp();
+                            self.line(format!(
+                                "{out} = call i8* @hi_record_box(i64 {size}, i8* {source})"
+                            ));
+                            out
+                        } else {
+                            // Json 句柄：`%hi_json*` 直接当 `i8*` 存（typed pointer 下
+                            // 两者不同名，先 bitcast）。
+                            let out = self.temp();
+                            self.line(format!("{out} = bitcast {rendered_ty} {rendered} to i8*"));
+                            out
+                        };
+                        let slot = self.temp();
+                        self.line(format!(
+                            "{slot} = getelementptr i8*, i8** {items_ptr}, i64 {index}"
+                        ));
+                        self.line(format!("store i8* {stored}, i8** {slot}"));
                     }
                     return Ok((
                         self.build_sequence(
@@ -8642,6 +8886,99 @@ impl<'a> Generator<'a> {
         out.push("  ret void".to_string());
         out.push("}".to_string());
         Ok(out)
+    }
+
+    /// `%hi_rlist` 的元素打印器：`define void @hi_rprint_N(i8* %v)`。
+    ///
+    /// 交给运行时的 `hi_print_rlist_fields(len, items, print_one)` 当回调
+    /// （形参类型 `void (i8*)*`，对应 C 侧 `hi_obj_printer` = `void (*)(const void *)`）。
+    ///
+    /// 键与 C 侧是**同一套**（`rlist_printer_key_of_ty`），只有表示的写法不同：
+    ///
+    /// | 键 | 函数体 |
+    /// |---|---|
+    /// | `%<记录>` | `bitcast i8* → %<记录>*`，再按字段展开（与 `print(p)` 同一条） |
+    /// | `hi_map#<V>` | 把 `i8*` 当 `%hi_map*` 读三个字段，调 `@hi_print_map_fields` |
+    /// | `%hi_json*` | `bitcast i8* → %hi_json*`，调 `@hi_print_json_value` |
+    ///
+    /// 函数体**不经 `self.body`**：`line()` 只认「当前正在发射的函数」，而这里
+    /// 正处在别人的帧里（与 `val_printer_definition` / `emit_callback_wrapper` 同一套
+    /// 换缓冲手法）。
+    fn rlist_val_printer(&mut self, key: &str) -> Result<String, String> {
+        if let Some(name) = self.rlist_printers.get(key) {
+            return Ok(name.clone());
+        }
+        let name = format!("hi_rprint_{}", self.rlist_printers.len());
+        // **先登记名字再拼函数体**：记录打印器递归时可能回头再来要这一个。
+        self.rlist_printers.insert(key.to_string(), name.clone());
+        let mut out = vec![
+            format!("define void @{name}(i8* %v) {{"),
+            "entry:".to_string(),
+        ];
+        if key == "%hi_json*" {
+            // Json 句柄：与 `print(Json 值)` / Map 的 Json 元素**同一个入口**。
+            self.declare("declare void @hi_print_json_value(%hi_json*)");
+            let json = self.temp();
+            out.push(format!("  {json} = bitcast i8* %v to %hi_json*"));
+            out.push(format!("  call void @hi_print_json_value(%hi_json* {json})"));
+        } else if let Some(value_ty) = key.strip_prefix("hi_map#") {
+            // Map 元素：元素本身是指向堆上 `hi_map` 副本的指针。三个字段各 load 一次，
+            // 值槽打印器按 V 生成（与 `map_printer` 同一入口）。
+            let value_ty = value_ty.to_string();
+            let printer = self.val_printer(&value_ty)?;
+            let map = self.temp();
+            out.push(format!("  {map} = bitcast i8* %v to %hi_map*"));
+            // 三个字段各自一条 `getelementptr` + 一条 `load`——**不能**写成
+            // `load i64, i64* getelementptr (…)`：那是常量表达式，而 `%map` 是运行期
+            // 值，clang 会拒绝这条 IR（同样理由见 `list_parts` 的写法）。
+            let length_ptr = self.temp();
+            out.push(format!(
+                "  {length_ptr} = getelementptr %hi_map, %hi_map* {map}, i32 0, i32 0"
+            ));
+            let length = self.temp();
+            out.push(format!("  {length} = load i64, i64* {length_ptr}"));
+            let keys_ptr = self.temp();
+            out.push(format!(
+                "  {keys_ptr} = getelementptr %hi_map, %hi_map* {map}, i32 0, i32 1"
+            ));
+            let keys = self.temp();
+            out.push(format!("  {keys} = load i8**, i8*** {keys_ptr}"));
+            let values_ptr = self.temp();
+            out.push(format!(
+                "  {values_ptr} = getelementptr %hi_map, %hi_map* {map}, i32 0, i32 2"
+            ));
+            let values = self.temp();
+            out.push(format!("  {values} = load %hi_val*, %hi_val** {values_ptr}"));
+            self.declare("declare void @hi_print_map_fields(i64, i8**, %hi_val*, void (i8*)*)");
+            out.push(format!(
+                "  call void @hi_print_map_fields(i64 {length}, i8** {keys}, %hi_val* {values}, void (i8*)* @{printer})"
+            ));
+        } else if self.layout_of_llvm_type(key).is_some() {
+            // 记录：取元素指针、当记录读出来，再按字段展开（与 `print(p)` 同一条）。
+            // 打印要换缓冲（`emit_print_record` 写的是「当前函数体」）。
+            let saved_body = std::mem::take(&mut self.body);
+            let saved_allocas = std::mem::take(&mut self.entry_allocas);
+            let cast = self.temp();
+            self.line(format!("{cast} = bitcast i8* %v to {key}*"));
+            let loaded = self.load_slot(key, &cast);
+            let outcome = self.emit_print_record(&loaded, key);
+            let printed = std::mem::take(&mut self.body);
+            let allocas = std::mem::take(&mut self.entry_allocas);
+            self.body = saved_body;
+            self.entry_allocas = saved_allocas;
+            outcome?;
+            out.extend(printed);
+            // alloca 必须紧跟 entry:（out[1] 是 entry:，所以从 out[2] 起插）。
+            out.splice(2..2, allocas);
+        } else {
+            return Err(format!(
+                "ir_to_llvm 还不能打印元素类型为 {key} 的列表（%hi_rlist）：只支持记录 / Map / Json"
+            ));
+        }
+        out.push("  ret void".to_string());
+        out.push("}".to_string());
+        self.val_printer_definitions.extend(out);
+        Ok(name)
     }
 
     /// 构造器：分配结构体、逐字段 store、再 `load` 出聚合值。
@@ -10488,9 +10825,12 @@ impl<'a> Generator<'a> {
             "%hi_illist" => "%hi_ilist",
             // 值槽列表：元素是带标签的 %hi_val（与 C 侧 hi_vlist 同形）。
             "%hi_vlist" => "%hi_val",
+            // 记录 / Map / Json 列表：元素是「指向堆上副本的指针」，所以宽度是 i8*
+            // （与 C 侧 hi_rlist 的 void** 同一条）。解引用之前还要按元素类型 bitcast。
+            "%hi_rlist" => "i8*",
             other => {
                 return Err(format!(
-                    "ir_to_llvm 尚未支持该列表类型：{other}（目前只有 %hi_ilist / %hi_slist / %hi_vlist）"
+                    "ir_to_llvm 尚未支持该列表类型：{other}（目前只有 %hi_ilist / %hi_slist / %hi_vlist / %hi_rlist）"
                 ))
             }
         };
@@ -13477,15 +13817,22 @@ fn ir_type_of(ty: &Ty) -> String {
         {
             "%hi_entries".to_string()
         }
+        // 映射元素的列表：`%hi_rlist`（与 C 侧 `list_ctype_of_ty` 的 `hi_map` 分支
+        // 同一条）。`Ty::Map` 不是 `map_value_kind` 认的「V 类别」，必须先拦。
+        Ty::List(inner) if matches!(&**inner, Ty::Map(..)) => "%hi_rlist".to_string(),
         Ty::List(inner) => match crate::ir_to_c::map_value_kind(inner) {
             // Number / Boolean 只能进带标签的值槽列表（`%hi_val` 池）。
             Some(crate::ir_to_c::MapValueKind::Num) | Some(crate::ir_to_c::MapValueKind::Bool) => {
                 "%hi_vlist".to_string()
             }
             Some(crate::ir_to_c::MapValueKind::Text) => "%hi_slist".to_string(),
-            // Integer / Json / 记录（走到这里说明 `named_types` 里没有它，例如
-            // union 别名）以及「`Ty` 说不清」的元素 —— 一律整数列表，与 C 侧
-            // `list_ctype_of_ty` 的兜底同形。
+            // Json 句柄：[`List<Json>`] 是 `%hi_rlist`（元素是 `%hi_json*`，不装箱），
+            // 与 C 侧 `list_ctype_of_ty` 的 `hi_rlist` 同一判决。以前这里落到整数
+            // 列表，`print([Json.of(1)])` 报「不支持的类型转换」。
+            Some(crate::ir_to_c::MapValueKind::Json) => "%hi_rlist".to_string(),
+            // 记录（走到这里说明 `named_types` 里没有它，例如 union 别名）与
+            // 「`Ty` 说不清」的元素 —— 一律整数列表，与 C 侧 `list_ctype_of_ty`
+            // 的兜底同形。
             _ => "%hi_ilist".to_string(),
         },
         // 映射与列表同层：`Map` 在 LLVM 里是 `%hi_map`（`{ 长度, 键数组, 值槽 }`）。
