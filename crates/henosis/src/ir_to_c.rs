@@ -4830,10 +4830,17 @@ impl Generator {
         // 但 V 在 MIR 里是可得的（Ty::Map 的第二个分量），正常程序不会走到那一支。
         if self.value_ctype_opt(&arg.value).as_deref() == Some("hi_map") {
             let value_ty = self.map_value_of(&arg.value);
-            let printer = match value_ty {
-                Some(ty) => self.val_printer(&ty)?,
-                None => "0".to_string(),
+            // 拿不到 V **明确报错**，不传 `0`。传 0 会让运行时按 `null` 落地，
+            // 印出 `{a: null}` —— 那是静默错值（2026-12-05 的 `print(ms[0])` 实测）。
+            // 健全性优先：宁可编译失败，也不要印出结构对、值错的东西。
+            let Some(ty) = value_ty else {
+                return Err(
+                    "ir_to_c 无法确定要打印的 Map 的值类型（V 未登记）：\
+                     请给该 Map 落到一个带类型标注的变量上（let m: Map<Text, Integer> = …）"
+                        .to_string(),
+                );
             };
+            let printer = self.val_printer(&ty)?;
             self.temp_seq += 1;
             let holder = format!("hi_t{}", self.temp_seq);
             return Ok(format!(
@@ -5369,6 +5376,12 @@ impl Generator {
                 // 记录 / 类：交给生成的 `hi_print_<Name>`（类还没有，明确报错）。
                 if self.record_layouts.iter().any(|(layout, _)| *layout == ty) {
                     return Ok(format!("hi_print_{ty}({arg_code}); hi_nl();"));
+                }
+                // Json 句柄：与 `Value::Load(Place::Slot)` 那一支同一个入口。
+                // 缺这一格时 `print(js[0])`（js 是 List<Json>）报「尚未支持打印该表达式」
+                // ——类型判得出、打印分派没有对应格。
+                if is_json_ctype(&ty) {
+                    return Ok(format!("hi_print_json_value({arg_code}); hi_nl();"));
                 }
                 return match ty.as_str() {
                     "hi_ilist" => Ok(format!("hi_print_ilist({arg_code}); hi_nl();")),
@@ -6474,6 +6487,17 @@ impl Generator {
                     return None;
                 };
                 self.closure_ret_types.get(&id.0).cloned()
+            }
+            // 容器列表的**元素**（`ms[0]`，`ms: List<Map<Text, V>>`）：V 在元素列表的
+            // 打印机键里（`hi_map#<V>`，见 `note_record_list_element`）。缺这一支时
+            // `print(ms[0])` 拿不到 V，落到下面 `printer = "0"` 的兜底——运行时按
+            // `null` 落地，印出 `{a: null}`（**静默错值**，实测于 2026-12-05）。
+            Value::Load(Place::Index(base, _)) | Value::Index(Place::Index(base, _)) => {
+                let Place::Slot(slot) = &**base else {
+                    return None;
+                };
+                let key = self.rlist_printers_keys.get(&slot.0)?;
+                key.strip_prefix("hi_map#").map(|v| v.to_string())
             }
             // `Map.from(list)`：V 来自实参 `List<MapEntry<K, V>>` 的 V。
             Value::Call {
@@ -9980,8 +10004,21 @@ impl Generator {
         match self.place_ctype(base)?.as_str() {
             "hi_ilist" => Some("hi_int".to_string()),
             "hi_slist" => Some("const char*".to_string()),
+            // 记录 / Map / Json 三种元素共用 `hi_rlist`（`void**`），元素类型分两张表：
+            // 记录名在 `rlist_elements`，Map / Json 在 `rlist_printers_keys`
+            // （键：`hi_map#<V>` / `hi_json*`）。
+            //
+            // 这里返回的是**元素的 C 值类型**（记录名 / `hi_map` / `hi_json*`），
+            // 而「怎么从 `void**` 里取出它」三种不一样，交给 `emit_place` 判：
+            // 记录与 Map 装箱了要解引用，Json 不装箱、句柄就是元素本身。
             "hi_rlist" => match base {
-                Place::Slot(slot) => self.rlist_elements.get(&slot.0).cloned(),
+                Place::Slot(slot) => self.rlist_elements.get(&slot.0).cloned().or_else(|| {
+                    match self.rlist_printers_keys.get(&slot.0)?.as_str() {
+                        key if key.starts_with("hi_map#") => Some("hi_map".to_string()),
+                        "hi_json*" => Some("hi_json*".to_string()),
+                        _ => None,
+                    }
+                }),
                 _ => None,
             },
             // 值槽列表：元素是 `hi_val`，**载荷宽度**由 V 决定（Number → hi_float、
@@ -11022,12 +11059,23 @@ impl Generator {
                 // 不加 `const`：`users[0] = User(…)` 的写回也走这里，写进的是那份
                 // 堆上副本（记录是值类型，列表里存的就是它自己的副本）。
                 if container.as_deref() == Some("hi_rlist") {
+                    // `hi_rlist.items` 是 `void **`，但**元素在里面的形态有两种**：
+                    //
+                    // - 记录 / Map：`emit_list` 用 `hi_record_box` 装箱，`void**` 里是指向
+                    //   堆上副本的指针 ⇒ 取值要**解引用**，得到记录 / `hi_map` 值本身。
+                    // - Json：**不装箱**（`(void *)(句柄)`，见 `ListKind::Jsons`），
+                    //   `void**` 里就是 `hi_json *` 句柄 ⇒ 取值**只做转换、不解引用**。
+                    //   照记录那样加 `*(...)` 会把句柄当结构体读（`hi_json` 是 opaque，
+                    //   前 8 字节是 kind 标签）⇒ 段错误。
                     let element = element.ok_or_else(|| {
                         "ir_to_c 无法确定这个记录列表的元素类型（只登记在声明处）".to_string()
                     })?;
-                    return Ok(format!(
-                        "(*({element} *)hi_rlist_get({base}, {index}))"
-                    ));
+                    return Ok(match element.as_str() {
+                        // Json：句柄本身，**不解引用**。
+                        "hi_json*" => format!("(hi_json *)hi_rlist_get({base}, {index})"),
+                        // 记录 / Map：装箱了，解引用。
+                        _ => format!("(*({element} *)hi_rlist_get({base}, {index}))"),
+                    });
                 }
                 // 值槽列表（`hi_vlist`）：`items` 是 `hi_val*`，元素**不是**载荷。
                 // 直接交出 `(xs.items[i])` 会让 `xs[0] + xs[1]` 变成两个结构体相加，
