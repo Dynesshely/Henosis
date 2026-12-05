@@ -452,6 +452,29 @@ void *hi_rlist_get(hi_rlist list, hi_int index) {
 
 hi_int hi_rlist_length(hi_rlist list) { return list.len; }
 
+/* 记录 / Map 句柄列表的打印：元素是**指向堆上副本的指针**，解引用之后
+ * 怎么印只有生成代码知道（记录有自己的字段布局、Map 还要带值槽打印器），
+ * 所以与 hi_print_vlist_fields 同一条分工：运行时只管 "[", ", ", "]"，
+ * 元素交给回调。
+ *
+ * 为什么单独一个回调类型而不是复用 hi_val_printer：那边的入参是
+ * const hi_val *（带标签的值槽），这边是「裸的堆副本指针」，两者的 C 类型
+ * 不同，混用会让生成的打印器函数指针类型不匹配（clang 直接拒绝）。 */
+typedef void (*hi_obj_printer)(const void *value);
+
+void hi_print_rlist_fields(hi_int len, void **items, hi_obj_printer print_one) {
+    hi_print_str("[");
+    for (hi_int i = 0; i < len; i++) {
+        if (i > 0) hi_print_str(", ");
+        if (items != NULL && items[i] != NULL && print_one != NULL) {
+            print_one(items[i]);
+        } else {
+            hi_print_str("null");
+        }
+    }
+    hi_print_str("]");
+}
+
 /* ---- Result<T, E> ----
  * 标量载荷走 value（i64）与 error（文本）；记录载荷走 obj：
  * Ok(记录) 时 obj 指向堆上的记录实例（登记在原生句柄表里，按块回收），
