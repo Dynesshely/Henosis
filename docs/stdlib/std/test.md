@@ -34,10 +34,22 @@ test "adds" {
     assert add(1, 1) == 2
 }
 
-// 浮点比较没有内建 assertNear：把容差写进条件里（见「当前实现」）
+// 浮点比较用 assertNear（tolerance 可省，缺省 1e-9）
 test "average is close" {
-    let actual = 0.1 + 0.2
-    assert actual - 1e-9 <= 0.3 and actual + 1e-9 >= 0.3
+    assertNear(0.1 + 0.2, 0.3, 0.01)
+}
+
+// 期望抛错：块内抛错（或返回 Err）才算通过
+test "bad input is rejected" {
+    expect error { Integer.parse("zz") }
+}
+
+// 参数化：每条记录成为一组绑定，块对每条各跑一次
+test "totals" for [
+    (items: 3, total: 9.99)
+    (items: 0, total: 0.0)
+] {
+    assert total >= 0.0
 }
 
 // property：输入由类型生成，失败时报告最小反例
@@ -51,9 +63,9 @@ snapshot "rendered report" {
 }
 ```
 
-## 当前实现（2026-12-02）
+## 当前实现（2026-12-05）
 
-> 上半部分是 **API 承诺**。解释器里真正能跑的是下表 ✅ 的四种语法；❌ 的条目只存在于设计与函数表。
+> 上半部分是 **API 承诺**。下表 ✅ 的条目在解释器里都能跑；❌ 的仍只是设计。
 
 | 构造 | 状态 |
 |---|---|
@@ -61,9 +73,9 @@ snapshot "rendered report" {
 | `assert condition` | ✅ 失败即用例失败，报出行号与期望 |
 | `property(lambda)` | ✅ 按参数类型生成输入；通过时打 `PROPERTY` 标签 |
 | `snapshot "name" { … }` | ✅ 捕获块内 `print` 输出，与 `<文件>.snap` 逐字比对；首次运行要 `--update` |
-| `assertNear(actual, expected, tolerance)` | ❌ open: 没有这个函数（调用报「未定义的函数 assertNear」）。把容差写进 `assert` 的条件里 |
-| `test "name" for [ (field: value), … ]` | ❌ open: 参数化未实现（记录字段不会成为绑定，报「未定义的变量」） |
-| `expect error { … }` | ❌ open: 整条语法未实现（报「该表达式在解释器中尚未实现」） |
+| `assertNear(actual, expected, tolerance)` | ✅ 2026-12-05 落地：`tolerance` 可省（缺省 `1e-9`）；失败**返回运行期错误**（计入 test 块的失败数、`henosis test` 退出码非 0），消息含实际 / 期望 / 容差 / 绝对差 |
+| `test "name" for [ (field: value), … ]` | ✅ 2026-12-05 落地：每条记录成为一组绑定，块对每条各跑一次，第一条失败即整条用例失败（消息前缀「参数化第 N 条记录失败」）；**空记录列表直接报错**，不静默通过。`for` 只在 `test` 头生效，`snapshot … for` 保持旧行为 |
+| `expect error { … }` | ✅ 2026-12-05 落地：块内抛错**或块的值是 `Err`** 才算通过（`Integer.parse("zz")` 返回 `Err` 且不中断，所以不能只看异常）；没抛错即用例失败 |
 | `fail(message)` | ❌ open: 没有这个函数 |
 | `builtIn.modules.replaced(module, fake)` | ❌ open: 未实现 |
 | `--filter` / `--update-snapshots` | ❌ 不存在；CLI 只有 `henosis test [--update] [<路径>…]` |
