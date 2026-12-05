@@ -838,6 +838,39 @@ fn json_interpolation_does_not_fall_back_to_the_int_printer() {
     );
 }
 
+/// 记录值进字符串插值：C 侧必须与解释器一致。
+///
+/// `print(p)` 一直是好的（有生成的 `hi_print_<Record>`），只有**插值**没有：
+/// C 侧插值有两条路径、两张表，记录都不在其中；而运行时没有「记录 → fmt 池」
+/// 的入口（`hi_fmt_*` 全家没有记录版）。修法是按需生成写池版打印器
+/// `hi_fmtprint_N`，与 `hi_print_<Record>` 逐字段同源。
+///
+/// 只覆盖 C 侧：LLVM 的记录插值仍未支持（明确报错），所以不能写三路用例。
+#[test]
+fn record_in_string_interpolation_matches_the_interpreter() {
+    if !have_compiler() {
+        eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
+        return;
+    }
+    let src = r#"record P {
+    x: Integer
+    s: Text
+}
+
+let p = P(x: 1, s: "hi")
+print("p={p}")
+let line = "q={p}"
+print(line)
+print("mix={p} {1 + 1} {p}")
+print(p)
+"#;
+    let expected = assert_matches_the_interpreter("record-interpolation", "record-interp", src);
+    assert_eq!(
+        expected,
+        "p=P { x: 1, s: hi }\nq=P { x: 1, s: hi }\nmix=P { x: 1, s: hi } 2 P { x: 1, s: hi }\nP { x: 1, s: hi }\n",
+        "记录插值的解释器基准变了"
+    );
+}
 /// 直接打印拼接结果：`print(a + b)` 必须选 `hi_print_str`。
 ///
 /// 打印分派曾经只在「是否浮点」之间二选一，于是文本拼接的结果落到

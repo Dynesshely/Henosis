@@ -5336,6 +5336,40 @@ fn comptime_slot_types_cover_every_value_kind() {
     );
     run_three_way("comptime-slot-types", COMPTIME_SLOT_TYPES);
 }
+/// 文本的 `<` / `<=` / `>` / `>=` 必须按**字节序**比较，不能是指针地址比较。
+///
+/// C 侧曾经只有 `==` / `!=` 落 `strcmp`，其余四个直接发 `(a < b)`——比较两个
+/// `const char*` 的**地址**。9 行矩阵里只有 `"zzz" < "aaa"` 露出破绽，前 8 行
+/// 碰巧对（字符串字面量在 `.rodata` 里的布局刚好符合字典序）。
+///
+/// 这正是「用小样本验证会假绿」的典型：最初只用 `"a" < "b"` 探，通过了。
+/// 所以这条用例刻意把能让字典序与地址序相反的样本放进去。
+const TEXT_ORDERING_COMPARISON: &str = r#"fn main() {
+    print("a" < "b")
+    print("b" < "a")
+    print("a" <= "a")
+    print("a" > "b")
+    print("abc" >= "abd")
+    print("zzz" < "aaa")
+    print("" < "a")
+    print("a" == "a")
+    print("a" != "b")
+
+    let s = "abc"
+    print(s.to(.upper) < "B")
+}
+"#;
+
+#[test]
+fn text_ordering_comparison_runs_three_way() {
+    let expected = henosis::eval::run(TEXT_ORDERING_COMPARISON).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "true\nfalse\ntrue\nfalse\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\n",
+        "文本序比较的解释器基准变了"
+    );
+    run_three_way("text-ordering", TEXT_ORDERING_COMPARISON);
+}
 /// Map 的 V 也可以是**下标读**：`{ "k": xs[0] }`。
 ///
 /// 只覆盖**裸载荷**列表（`List<Integer>` 的 `%hi_ilist`、`List<Text>` 的
