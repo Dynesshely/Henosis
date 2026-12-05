@@ -1,0 +1,4 @@
+fn main() {
+    let js = [Json.of(1)]
+    print(js[0])
+}

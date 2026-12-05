@@ -5382,6 +5382,45 @@ fn datetime_truncate_rejects_an_unknown_unit() {
         "truncate 对 .year 必须报错，不能静默截断"
     );
 }
+/// 从容器列表里取元素再打印（`print(xs[0])`），三种元素形态。
+///
+/// 三者共用 `%hi_rlist` 的 `void**`，但**装进去的形态有两种**：
+/// - 记录 / Map：`hi_record_box` 装箱，槽里是指向堆上副本的指针 ⇒ 取值要解引用；
+/// - Json：**不装箱**（`(void *)(句柄)`），槽里就是句柄的位模式 ⇒ 只转换、不解引用。
+///   照记录那样解引用会去读 `hi_json` 对象的前 8 字节（kind 标签）当指针用 ⇒ 段错误。
+///
+/// 曾经只有「记录元素」是对的：`index_element_ctype` 对 `hi_rlist` 只查
+/// `rlist_elements`（那张表只存记录名），Map / Json 没有名字，于是报
+/// 「无法确定这个记录列表的元素类型（只登记在声明处）」。
+const CONTAINER_ELEMENT_INDEX: &str = r#"record P {
+    x: Integer
+}
+
+fn main() {
+    let ps = [P(x: 1), P(x: 2)]
+    print(ps[0])
+    print(ps[1].x)
+
+    let ms = [{ "a": 1 }, { "a": 2 }]
+    print(ms[0])
+    let one = ms[1]
+    print(one)
+
+    let js = [Json.of(1), Json.of(2)]
+    print(js[0])
+    print(Json.stringify(js[1]))
+}"#;
+
+#[test]
+fn container_element_index_runs_three_way() {
+    let expected = henosis::eval::run(CONTAINER_ELEMENT_INDEX).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "P { x: 1 }\n2\n{a: 1}\n{a: 2}\n1\nOk(2)\n",
+        "容器元素下标的解释器基准变了"
+    );
+    run_three_way("container-element-index", CONTAINER_ELEMENT_INDEX);
+}
 /// 记录值进字符串插值（LLVM 侧）。
 ///
 /// C 侧在 `4392c4a` 修好，LLVM 侧一直没有：`fmt_append` 的类型表里没有记录，
