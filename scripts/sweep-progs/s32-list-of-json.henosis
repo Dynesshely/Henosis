@@ -1,0 +1,4 @@
+fn main() {
+    let xs = [Json.of(1), Json.of(2)]
+    print(xs)
+}
