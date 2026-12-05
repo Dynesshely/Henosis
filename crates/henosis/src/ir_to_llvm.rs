@@ -8654,6 +8654,17 @@ impl<'a> Generator<'a> {
                 self.entries_value_llvm_ty(&args.first()?.value)
             }
             Value::Sequence { value, .. } => self.map_value_llvm_ty(value),
+            // 容器列表的**元素**（`ms[0]`，`ms: List<Map<Text, V>>`）：V 在元素列表的
+            // 打印机键里，键的形态恰好就是 `<llvm 类型>`（`hi_map#<V 的 LLVM 类型>`，
+            // 见 `rlist_printer_key_of_ty`），所以剥掉前缀直接就是本函数要的答案。
+            // 缺这一支时 `print(ms[0])` 报「无法确定要打印的 Map 的值类型」。
+            Value::Load(Place::Index(base, _)) | Value::Index(Place::Index(base, _)) => {
+                let Place::Slot(slot) = &**base else {
+                    return None;
+                };
+                let key = self.rlist_printers_keys.get(&slot.0)?;
+                key.strip_prefix("hi_map#").map(|v| v.to_string())
+            }
             Value::Load(Place::Slot(slot)) => self
                 .map_value_slots
                 .get(&slot.0)
@@ -10868,6 +10879,12 @@ impl<'a> Generator<'a> {
                 // 记录列表的元素类型只能从声明处拿到（`%hi_rlist` 的布局里没有它），
                 // 所以在递归取基座地址**之前**先查，免得下面再走一遍同样的查表。
                 let record = self.rlist_element_llvm(base);
+                // 元素是 Map / Json 时 `rlist_elements` 里没有名字（那表只存记录名），
+                // 类型在打印机键表里。**必须在 base 被消费之前取。**
+                let rlist_key = match &**base {
+                    Place::Slot(slot) => self.rlist_printers_keys.get(&slot.0).cloned(),
+                    _ => None,
+                };
                 let (base_pointer, base_ty) = self.emit_place_address(base)?;
                 // `%hi_rlist.items` 是 `i8**`：元素是**指向堆上记录副本的指针**，
                 // 所以这里的「元素宽度」是 `i8*`，解引用前还要按记录类型 bitcast。
@@ -10900,16 +10917,53 @@ impl<'a> Generator<'a> {
                     "{element_pointer} = getelementptr {element_ty}, {element_ty}* {items}, i64 {index_code}"
                 ));
                 if base_ty == "%hi_rlist" {
-                    // 元素是 `i8*`（堆上记录副本），先取出指针再 bitcast 成记录地址。
-                    let record = record.ok_or_else(|| {
-                        "ir_to_llvm 无法确定这个记录列表的元素类型（只登记在声明处）"
-                            .to_string()
-                    })?;
+                    // `%hi_rlist.items` 是 `i8**`，但**元素在里面的形态有两种**：
+                    //
+                    // - 记录 / Map：`emit_list` 用 `hi_record_box` 装箱，`i8*` 里是指向堆上
+                    //   副本的指针 ⇒ bitcast 成 `<类型>*`，它就是「值的地址」。
+                    // - Json：**不装箱**（`(void *)(句柄)`，见 `json_list`），`i8*` 里就是
+                    //   句柄的位模式 ⇒ 值本身就是 `%hi_json*`，「值的地址」只能用**槽的地址**
+                    //   （`element_pointer`）来当，见下面 Json 分支的说明。
+                    //
+                    // 记录名在 `rlist_elements`，Map / Json 的类型在 `rlist_printers_keys`
+                    // （键：记录 `<名>`、Map `hi_map#<V>`、Json `%hi_json*`）。
                     let raw = self.temp();
                     self.line(format!("{raw} = load i8*, i8** {element_pointer}"));
-                    let casted = self.temp();
-                    self.line(format!("{casted} = bitcast i8* {raw} to {record}*"));
-                    return Ok((casted, record));
+                    if let Some(record) = record {
+                        let casted = self.temp();
+                        self.line(format!("{casted} = bitcast i8* {raw} to {record}*"));
+                        return Ok((casted, record));
+                    }
+                    match rlist_key.as_deref() {
+                        // Map：装箱了，解引用得到 `hi_map` 值。
+                        Some(key) if key.starts_with("hi_map#") => {
+                            let casted = self.temp();
+                            self.line(format!("{casted} = bitcast i8* {raw} to %hi_map*"));
+                            return Ok((casted, "%hi_map".to_string()));
+                        }
+                        // Json：槽里存的 `i8*` **就是句柄的位模式**（`(void *)(句柄)`，
+                        // 不装箱），所以「值的地址」是**槽本身**的地址，不是句柄指向的地方。
+                        // 把 `element_pointer`（`i8**`，指向槽）转成 `%hi_json**`，
+                        // 调用方 load 它就得到句柄 —— 与 `hi_rprint_*` 回调里的
+                        // `bitcast i8* %v to %hi_json*` 是同一条路径。
+                        //
+                        // **不能**写 `bitcast i8* {raw} to %hi_json**` 再 load：raw 是句柄
+                        // 的位模式，把它当指针会去读 `hi_json` 对象的前 8 字节（kind 标签），
+                        // 当成 `%hi_json*` 用 ⇒ 段错误（0xC0000005）。
+                        Some("%hi_json*") => {
+                            let casted = self.temp();
+                            self.line(format!(
+                                "{casted} = bitcast i8** {element_pointer} to %hi_json**"
+                            ));
+                            return Ok((casted, "%hi_json*".to_string()));
+                        }
+                        _ => {
+                            return Err(
+                                "ir_to_llvm 无法确定这个记录列表的元素类型（只登记在声明处）"
+                                    .to_string(),
+                            )
+                        }
+                    }
                 }
                 Ok((element_pointer, element_ty.to_string()))
             }
