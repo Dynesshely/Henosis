@@ -1,0 +1,5 @@
+fn main() {
+    print(comptime { 3 * 4 })
+    print(comptime { "a" + "b" })
+    print(comptime { 1.5 + 1.7 })
+}

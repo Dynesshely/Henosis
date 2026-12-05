@@ -1,0 +1,5 @@
+fn main() {
+    print([1, 2, 3].map(x => x * 2))
+    print([1, 2, 3].filter(x => x > 1))
+    print([1, 2, 3].fold(0, (a, b) => a + b))
+}

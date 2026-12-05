@@ -1,0 +1,11 @@
+record P {
+    x: Integer
+    s: Text
+}
+fn main() {
+    let p = P(x: 1, s: "hi")
+    print(p)
+    print(p.x)
+    print(p.s)
+    print("p={p}")
+}

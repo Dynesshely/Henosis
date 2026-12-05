@@ -1,0 +1,4 @@
+fn main() {
+    let a = "ab"
+    print((a + "c") < "abd")
+}

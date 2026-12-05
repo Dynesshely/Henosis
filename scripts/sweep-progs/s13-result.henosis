@@ -1,0 +1,4 @@
+fn main() {
+    print(Integer.parse("3"))
+    print(Integer.parse("zz"))
+}

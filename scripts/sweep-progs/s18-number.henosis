@@ -1,0 +1,5 @@
+fn main() {
+    print(1.5 + 2)
+    print(2 * 1.5)
+    print(Number.tryParse("1.5"))
+}

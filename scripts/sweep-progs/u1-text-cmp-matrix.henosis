@@ -1,0 +1,11 @@
+fn main() {
+    print("a" < "b")
+    print("b" < "a")
+    print("a" <= "a")
+    print("a" > "b")
+    print("abc" >= "abd")
+    print("zzz" < "aaa")
+    print("" < "a")
+    print("a" == "a")
+    print("a" != "b")
+}

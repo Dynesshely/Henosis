@@ -1,0 +1,14 @@
+fn main() {
+    let t = DateTime.parse("2026-11-22T09:30:45.250+08:00")
+    switch t {
+        Ok(d) => {
+            print(d.format(Time.Constants.IsoDate))
+            print(d.format(Time.Constants.Iso8601))
+            print(d.format(Time.Constants.Iso8601Z))
+            print(d.format("yyyy/MM/dd"))
+            print(d.format("HH:mm:ss"))
+            print(d.truncate(.day).format(Time.Constants.IsoDate))
+        }
+        Err(e) => print("bad")
+    }
+}

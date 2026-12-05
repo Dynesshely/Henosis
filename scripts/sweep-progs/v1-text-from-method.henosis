@@ -1,0 +1,5 @@
+fn main() {
+    let s = "abc"
+    print(s.to(.upper) < "B")
+    print("B" > s.to(.upper))
+}

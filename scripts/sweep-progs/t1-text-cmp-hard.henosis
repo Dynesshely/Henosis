@@ -1,0 +1,5 @@
+fn main() {
+    print("abc" >= "abd")
+    print("zzz" < "aaa")
+    print("b" > "a")
+}
