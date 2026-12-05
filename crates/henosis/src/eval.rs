@@ -480,9 +480,17 @@ pub fn run_tests_units(units: &[(String, String)]) -> R<Vec<TestOutcome>> {
             continue;
         }
 
-        let result = match body {
-            Some(body) => interp.exec_stmt(body).map(|_| ()),
-            None => Ok(()),
+        // 参数化：`test "name" for [ (field: value), … ] { … }`（docs/stdlib/std/test.md）。
+        // 每条记录的字段成为同名绑定，块对每条各跑一次；第一条失败即整条用例失败。
+        // 参数化只发生在 test 上（parser 只在 test 头里收这条语法），snapshot 的
+        // `List` 子节点不存在，所以这里 `None` 就退回原来的单次执行。
+        let rows = item.children.iter().find(|c| c.kind == NodeKind::List);
+        let result = match (rows, body) {
+            (Some(rows), Some(body)) => interp.run_test_rows(rows, body),
+            _ => match body {
+                Some(body) => interp.exec_stmt(body).map(|_| ()),
+                None => Ok(()),
+            },
         };
         let snapshot = if is_snapshot && result.is_ok() {
             Some(interp.out.clone())
@@ -2389,6 +2397,39 @@ fn node_span(node: &Node) -> usize {
                 let value = self.eval(left)?;
                 drop(self.eval(right)?);
                 Ok(value)
+            }
+            // `expect error { … }`：块内必须抛错（docs/stdlib/std/test.md）。
+            //
+            // 「抛错」两条判据：解释器抛 `RuntimeError`，或块的值是 `Err`——后者是
+            // `Integer.parse("zz")` 这类 Result 错误值，它不会自己中断执行，但在
+            // 「期望出错」这个语义下它就是错误。通过返回 Unit；没抛错则本次求值本身
+            // 失败，于是 `henosis test` 天然把它计入该用例的失败数（那一层只看 Err）。
+            NodeKind::Expect => {
+                let Some(block) = node.children.first() else {
+                    return Err(self.err(node.start, "expect error 缺少块"));
+                };
+                if block.kind != NodeKind::Block {
+                    return Err(self.err(
+                        node.start,
+                        "expect error 后面必须是 { … } 块（docs/stdlib/std/test.md）",
+                    ));
+                }
+                // 吞掉块内错误 = 通过。但作用域必须回到进入前：`exec_for` 等循环在
+                // 错误路径上靠 `?` 早退，push 出去的作用域不会自己弹出。
+                let saved_depth = self.scopes.len();
+                let saved_early = self.early_return.take();
+                let result = self.exec_stmt(block);
+                self.scopes.truncate(saved_depth);
+                self.early_return = saved_early;
+                match result {
+                    Err(_) => Ok(Value::Unit),
+                    Ok(Flow::Return(Value::Err(_))) => Ok(Value::Unit),
+                    Ok(Flow::Value(Value::Err(_))) => Ok(Value::Unit),
+                    Ok(_) => Err(self.err(
+                        node.start,
+                        "expect error 失败：块内没有抛出错误（期望抛错，实际正常结束）",
+                    )),
+                }
             }
             NodeKind::Index => {
                 // 解释器**永远不 panic**：解析器给什么形状的树都要能处理。
@@ -4597,6 +4638,45 @@ impl<'a> Interp<'a> {
                 }
                 Value::Str(parts.join(&sep))
             }
+            // assertNear(actual, expected, tolerance = 1e-9) -> None
+            // （docs/stdlib/std/test.md 函数表：浮点比较，避免精确相等）。
+            //
+            // 失败**必须**走 Err，不能只 print 一行：`henosis test` 的失败数就是
+            // 「test 块有没有 Err」的计数（main.rs 的 outcome.error），print 不算数。
+            // 用户自己声明了 assertNear(...) 时让位（与自由函数 log 同一口径）。
+            "assertNear" if self.fns.contains_key("assertNear") => return Ok(None),
+            "assertNear" => {
+                let (Some(actual), Some(expected)) =
+                    (args.first().and_then(&number), args.get(1).and_then(&number))
+                else {
+                    return Err(self.err(
+                        start,
+                        "assertNear 需要三个数值：actual, expected, tolerance",
+                    ));
+                };
+                let tolerance = match args.get(2) {
+                    Some(value) => match number(value) {
+                        Some(t) => t,
+                        None => {
+                            return Err(self.err(start, "assertNear 的 tolerance 必须是数值"))
+                        }
+                    },
+                    // 文档给的是默认值 1e-9；缺省实参走这一格（解析器不管默认值）
+                    None => 1e-9,
+                };
+                if tolerance < 0.0 || tolerance.is_nan() {
+                    return Err(self.err(start, "assertNear 的 tolerance 不能为负"));
+                }
+                let diff = (actual - expected).abs();
+                if diff <= tolerance {
+                    Value::Unit
+                } else {
+                    let message = format!(
+                        "assertNear 失败：实际 actual = {actual}，期望 expected = {expected}，容差 tolerance = {tolerance}（|actual - expected| = {diff}）"
+                    );
+                    return Err(self.err(start, message));
+                }
+            }
             _ => return Ok(None),
         };
         Ok(Some(value))
@@ -5003,6 +5083,49 @@ impl<'a> Interp<'a> {
             error: None,
             snapshot: None,
         }
+    }
+
+    /// 参数化用例：`test "name" for [ (field: value), … ] { … }`（docs/stdlib/std/test.md）。
+    ///
+    /// `rows` 是 parser 收下的 `List`（每条一个 `Map`，键是 `DotName`）：这里只取
+    /// 字段名与值表达式，**逐条**先求值该条记录、再把它绑进新作用域跑一遍块。
+    /// 逐条求值（而不是先整体求值列表）保证副作用顺序与书写顺序一致，也让一条记录
+    /// 引用上一条的结果这种事不会悄悄发生（每条都在自己的作用域里）。
+    fn run_test_rows(&mut self, rows: &Node, body: &Node) -> R<()> {
+        if rows.children.is_empty() {
+            return Err(self.err(
+                rows.start,
+                "test for 的记录列表为空：至少需要一条 (field: value)",
+            ));
+        }
+        for (index, row) in rows.children.iter().enumerate() {
+            if row.kind != NodeKind::Map {
+                return Err(self.err(row.start, "test for 的每一条必须是 (field: value, …)"));
+            }
+            let mut bindings: Vec<(String, Binding)> = Vec::new();
+            for field in &row.children {
+                if field.kind != NodeKind::Binary || field.children.len() < 2 {
+                    return Err(self.err(field.start, "test for 的记录字段缺少值表达式"));
+                }
+                let key = &field.children[0];
+                let Some(name) = key.text.clone().filter(|name| !name.is_empty()) else {
+                    return Err(self.err(field.start, "test for 的记录字段名必须是标识符"));
+                };
+                let value = self.eval(&field.children[1])?;
+                bindings.push((name, Binding { value, mutable: false }));
+            }
+            self.push_scope_with(bindings);
+            let result = self.exec_stmt(body);
+            self.pop_scope();
+            if let Err(error) = result {
+                // 带上第几条记录（1 起）：只报一条断言失败的话看不出是哪组数据
+                return Err(RuntimeError {
+                    line: error.line,
+                    message: format!("参数化第 {} 条记录失败：{}", index + 1, error.message),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// 聚合终结子：`sum` / `product` / `min` / `max` / `mean`。

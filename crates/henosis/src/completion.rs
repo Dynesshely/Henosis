@@ -135,6 +135,12 @@ pub const STD_NAMES: &[(&str, &str, u8)] = &[
 pub const BUILTIN_FNS: &[(&str, &str, &[&str])] = &[
     ("print", "print(...) -> None", &["value"]),
     ("write", "write(...) -> None", &["value"]),
+    // 测试断言（docs/stdlib/std/test.md 函数表）：一样由 eval 的 call_global 直接分派。
+    (
+        "assertNear",
+        "assertNear(actual: Number, expected: Number, tolerance: Number = 1e-9) -> None",
+        &["actual", "expected", "tolerance"],
+    ),
 ];
 
 /// 上下文语法：语句起始处（关键字前缀）可补的固定结构。
@@ -267,6 +273,13 @@ const KEYWORD_SNIPPETS: &[KeywordSnippet] = &[
         label: "test",
         detail: "test \"<name>\" { … }（docs/std/test.md）",
         insert: "test \"${1:name}\" {\n\t${2}\n}",
+    },
+    // 参数化用例（docs/std/test.md 函数表）：每条记录的字段成为同名绑定。
+    KeywordSnippet {
+        keyword: "test",
+        label: "test for",
+        detail: "test \"<name>\" for [ (field: value), … ] { … }（docs/std/test.md）",
+        insert: "test \"${1:name}\" for [\n\t(${2:field}: ${3:value}),\n] {\n\t${4}\n}",
     },
     KeywordSnippet {
         keyword: "snapshot",
