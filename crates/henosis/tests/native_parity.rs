@@ -5382,6 +5382,48 @@ fn datetime_truncate_rejects_an_unknown_unit() {
         "truncate 对 .year 必须报错，不能静默截断"
     );
 }
+/// 记录值进字符串插值（LLVM 侧）。
+///
+/// C 侧在 `4392c4a` 修好，LLVM 侧一直没有：`fmt_append` 的类型表里没有记录，
+/// 插值直接报「文本拼接 / 插值不支持该值类型：%P」。而运行时**没有**「记录 → fmt 池」
+/// 的入口（`hi_fmt_*` 全家只有标量与可选值），所以按需生成写池打印器
+/// `hi_fmtprint_N`，与记录打印器逐字段同源。
+///
+/// **踩到的坑**：clang 22.1 对「先 `declare` 后 `define`」的同名函数报
+/// `invalid redefinition`（最小复现：只含这两行的 .ll 就失败，删掉 declare 即通过）。
+/// 所以生成器**不发** `declare` —— LLVM 的符号在模块级解析，调用点在定义之前合法。
+const RECORD_INTERPOLATION: &str = r#"record P {
+    x: Integer
+    s: Text
+}
+
+record Outer {
+    i: P
+    t: Text
+}
+
+fn main() {
+    let p = P(x: 1, s: "hi")
+    print("p={p}")
+    let line = "q={p}"
+    print(line)
+
+    let o = Outer(i: p, t: "z")
+    print("o={o}")
+
+    print(p)
+}"#;
+
+#[test]
+fn record_interpolation_runs_three_way() {
+    let expected = henosis::eval::run(RECORD_INTERPOLATION).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "p=P { x: 1, s: hi }\nq=P { x: 1, s: hi }\no=Outer { i: P { x: 1, s: hi }, t: z }\nP { x: 1, s: hi }\n",
+        "记录插值的解释器基准变了"
+    );
+    run_three_way("record-interpolation", RECORD_INTERPOLATION);
+}
 /// 文本的 `<` / `<=` / `>` / `>=` 必须按**字节序**比较，不能是指针地址比较。
 ///
 /// C 侧曾经只有 `==` / `!=` 落 `strcmp`，其余四个直接发 `(a < b)`——比较两个
