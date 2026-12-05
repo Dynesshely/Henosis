@@ -11866,6 +11866,28 @@ impl<'a> Generator<'a> {
                 let text = self.datetime_format(&millis, &offset, &kind)?;
                 Ok((text, "i8*".to_string()))
             }
+            // `t.format(pattern)`：记号映射只有一份（`henosis::strfmt::format_pattern`），
+            // C 侧经 TIME_PRELUDE 的 `hi_time_format_pattern` 回到它，LLVM 侧**不能**
+            // 照抄那一支——TIME_PRELUDE 只内嵌进 C 路线的产物，LLVM 的链接命令只带
+            // `cbackend_runtime.c`（`main.rs` 的 `link.arg(&runtime)`），调它必是
+            // undefined reference。所以这里直接调 rt_ 层入口，与 `part` / `truncate`
+            // 同一种模式（C 那边是 `hi_time_*` 内联，LLVM 这边是 `rt_time_*`）。
+            //
+            // pattern 走 **(指针, 长度)** 协议（`rt_time_format_pattern` 的形参是
+            // `*const u8` + `usize`，不是 C 字符串）：长度一律经 `hi_str_len` 现算。
+            // 字面量（含 `Time.Constants.*`，`lower` 已折成 `Literal::Text`）与变量
+            // 在 LLVM 侧都是裸 `i8*`，没有长度字段，所以两种情况同一条代码路径，
+            // 不在这里另写一份字符串遍历，也不会把字面量当「已带 NUL 的 C 串」处理。
+            ("%hi_datetime", "format") => {
+                let pattern = self.method_arg(args, 0, "DateTime.format 需要一个 pattern 文本")?;
+                let (millis, offset) = self.datetime_parts(&receiver_code);
+                self.declare("declare i64 @hi_str_len(i8*)");
+                let pattern_len = self.temp();
+                self.line(format!("{pattern_len} = call i64 @hi_str_len(i8* {pattern})"));
+                let text =
+                    self.datetime_format_pattern(&millis, &offset, &pattern, &pattern_len, origin)?;
+                Ok((text, "i8*".to_string()))
+            }
             (
                 "%hi_datetime",
                 part @ ("year" | "month" | "day" | "hour" | "minute" | "second" | "weekday"),
@@ -12342,6 +12364,74 @@ impl<'a> Generator<'a> {
         self.line(format!(
             "{written} = call i64 @rt_time_format(i64 {millis}, i64 {offset}, i32 {kind}, i8* {pointer}, i64 64)"
         ));
+        self.declare("declare i8* @hi_fmt_begin()");
+        self.declare("declare void @hi_fmt_str(i8*, i8*)");
+        let text = self.temp();
+        self.line(format!("{text} = call i8* @hi_fmt_begin()"));
+        self.line(format!("call void @hi_fmt_str(i8* {text}, i8* {pointer})"));
+        Ok(text)
+    }
+
+    /// `t.format(pattern)`：`rt_time_format_pattern` + 拷进插值池。
+    ///
+    /// 与上面的 `datetime_format` 是**两件事**，不是一个函数的两副参数：
+    /// 那条走的是 `rt_time_format(millis, offset, kind, …)`（`toIso` / `toDate` /
+    /// `toTime` 的预置形状编号），这条走的是程序给出的 pattern 文本
+    /// （`rt_time_format_pattern(millis, offset, ptr, len, …)`）。两者最后都落到
+    /// `henosis::strfmt` / `henosis::time`，记号映射仍然只有一份。
+    ///
+    /// 缓冲区 256 字节：与 C 侧 `hi_time_format_pattern` 的池槽同宽（`runtime.rs:164`），
+    /// 超出时 rt_ 返回 -1 而不是静默截断。这里**必须**立刻拷进轮转池——栈缓冲是
+    /// 函数级共用的，第二次格式化会覆盖它。
+    ///
+    /// 失败路径（rt_ 返回负数）：C 侧是 `hi_time_fail("时间格式化失败")`，即
+    /// `fprintf(stderr, "运行时错误: %s\n")` + `exit(1)`。LLVM 侧不能内联那段 C，
+    /// 所以发射一段 `icmp slt` + 分流块，失败块里调 `hi_runtime_error(行号, 文案)`
+    /// 后 `unreachable`（本文件既有的运行期报错形状，`cbackend_runtime.c:1888`）。
+    ///
+    /// 文案取 `运行时错误: <message>` 的**裸 message**：`hi_runtime_error` 自己
+    /// 印的是 `"%lld: %s\n"`（带行号），而 C 侧 `hi_time_fail` 印的是
+    /// `"运行时错误: %s\n"`（不带行号）。这两条本来就不是同一个形状，选前者是因为
+    /// 它是本后端唯一可用的、已链接进来的报错入口（`cbackend_runtime.c` 恒参与链接）；
+    /// 而且 `strfmt::format_pattern` 当前**不会**失败（`strfmt.rs:53` 恒 `Ok`），
+    /// 这条路径实际只在缓冲区不足（< 256 字节的输出）时才可能走到。
+    fn datetime_format_pattern(
+        &mut self,
+        millis: &str,
+        offset: &str,
+        pattern: &str,
+        pattern_len: &str,
+        origin: &crate::ir::Origin,
+    ) -> Result<String, String> {
+        let buffer = self.scratch("[256 x i8]");
+        let pointer = self.temp();
+        self.line(format!(
+            "{pointer} = getelementptr inbounds [256 x i8], [256 x i8]* {buffer}, i64 0, i64 0"
+        ));
+        self.declare("declare i64 @rt_time_format_pattern(i64, i64, i8*, i64, i8*, i64)");
+        let written = self.temp();
+        self.line(format!(
+            "{written} = call i64 @rt_time_format_pattern(i64 {millis}, i64 {offset}, i8* {pattern}, i64 {pattern_len}, i8* {pointer}, i64 256)"
+        ));
+        // rt_ 返回写入字节数（不含 NUL），负数表示失败。
+        self.block_seq += 1;
+        let fail_label = format!("fmtfail{}", self.block_seq);
+        self.block_seq += 1;
+        let ok_label = format!("fmtok{}", self.block_seq);
+        let failed = self.temp();
+        self.line(format!("{failed} = icmp slt i64 {written}, 0"));
+        self.line(format!(
+            "br i1 {failed}, label %{fail_label}, label %{ok_label}"
+        ));
+        self.line(format!("{fail_label}:"));
+        let line = self.source_line(origin);
+        let (message, _) = self.emit_text_value("时间格式化失败");
+        self.declare("declare void @hi_runtime_error(i64, i8*)");
+        self.line(format!(
+            "call void @hi_runtime_error(i64 {line}, i8* {message})"
+        ));
+        self.line("unreachable".to_string());
+        self.line(format!("{ok_label}:"));
         self.declare("declare i8* @hi_fmt_begin()");
         self.declare("declare void @hi_fmt_str(i8*, i8*)");
         let text = self.temp();
