@@ -11887,6 +11887,45 @@ impl<'a> Generator<'a> {
                 ));
                 Ok((out, "i64".to_string()))
             }
+            // `t.truncate(.day)`：截断到单位边界、**偏移不变**（与 C 侧的
+            // `hi_time_truncate` 同一个 `rt_time_truncate` 入口，语义不分叉）。
+            // 选项名同样是编译期字面量，编号只用 `crate::time::truncate_unit_code`
+            // （解释器的唯一映射），不在这里另写一份 match。
+            ("%hi_datetime", "truncate") => {
+                let option = match args.first().map(|argument| &argument.value) {
+                    Some(Value::Literal(Literal::Text(text))) => text
+                        .trim()
+                        .trim_matches('"')
+                        .trim_start_matches('.')
+                        .to_string(),
+                    _ => {
+                        return Err(
+                            "DateTime.truncate 的选项必须是 .day / .hour / .minute / .second"
+                                .to_string(),
+                        )
+                    }
+                };
+                let code = match crate::time::truncate_unit_code(&option) {
+                    Some(code) => code,
+                    None => {
+                        return Err(format!(
+                            "truncate 不认识 .{option}（只支持 .day / .hour / .minute / .second）"
+                        ))
+                    }
+                };
+                let (millis, offset) = self.datetime_parts(&receiver_code);
+                self.declare("declare i32 @rt_time_truncate(i64, i64, i32, i64*)");
+                let out = self.out_param("i64");
+                self.line(format!(
+                    "call i32 @rt_time_truncate(i64 {millis}, i64 {offset}, i32 {code}, i64* {out})"
+                ));
+                // 偏移不变：只有毫秒被落到边界（与 `add` 的收尾同形）。
+                let value = self.load_slot("i64", &out);
+                Ok((
+                    self.build_datetime(&value, &offset),
+                    "%hi_datetime".to_string(),
+                ))
+            }
             // ---- 时间：`at` / `zone` / `unix` / `unixMillis` ----
             //
             // 与 C 侧的 `hi_time_at` / `hi_time_zone_name` / `hi_time_unix_seconds`

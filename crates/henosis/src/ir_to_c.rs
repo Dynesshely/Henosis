@@ -4027,6 +4027,22 @@ impl Generator {
                     self.used_time = true;
                     format!("hi_time_part({value}, {code})")
                 }
+                // `t.truncate(.day)`：截断到单位边界、**偏移不变**（与 eval.rs 的
+                // `truncate` 分支同一条语义）。选项名 → ABI 编号只用
+                // `crate::time::truncate_unit_code`（解释器的唯一映射），不在这里
+                // 另写一份 match——两份 match 迟早漂移。实参是 DotName，在 MIR 里
+                // 是 `Literal::Text("day")`（可能带引号，见 `part` 的同一处理）。
+                ("hi_datetime", "truncate") => {
+                    let option = arg0.trim().trim_matches('"').trim_start_matches('.');
+                    let code = crate::time::truncate_unit_code(option).ok_or_else(|| {
+                        format!(
+                            "truncate 不认识 .{option}（只支持 .day / .hour / .minute / .second）"
+                        )
+                    })?;
+                    // `hi_time_truncate` 是时间前导里的内联函数，要用得带上它。
+                    self.used_time = true;
+                    format!("hi_time_truncate({value}, {code})")
+                }
                 ("hi_datetime", "toDate") => {
                     self.used_time = true;
                     format!("hi_time_date({value})")
