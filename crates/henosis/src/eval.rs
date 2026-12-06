@@ -238,7 +238,15 @@ pub struct Interp<'a> {
     /// 当前展开深度
     expand_depth: u32,
     out: String,
+    /// **非分区执行**的累计步数（全局预算，见 `tick`）。
+    ///
+    /// 分区循环的段内步数**不**计入这里：每一段有自己的预算 `part_steps`
+    /// （0031 D9.3）。把段步数合并回这个计数器是行不通的——见 `tick` 的注释。
     steps: usize,
+    /// **当前分区段**的累计步数（段独立预算，0031 D9.3）。
+    ///
+    /// 只在 `partition_depth > 0` 时累加；每段开始清零，离开分区循环后归零。
+    part_steps: usize,
     /// 当前表达式的期望类型（来自 let / var / const 的标注）。
     ///
     /// 只有 `Json.parse(s)` 会读它：「目标类型由接收端标注给出」。
@@ -322,9 +330,18 @@ fn type_text_of(node: &Node) -> Option<String> {
     }
 }
 
+/// 步数上限，**按段独立计量**（0031 D9.3）。
+///
+/// 非分区执行：整个程序共用 `Interp::steps` 一个计数器，超限即报
+/// 「执行步数超限（疑似死循环）」——与改造前完全一致。
+/// 分区循环：每一段从零开始计 `Interp::part_steps`，**段与段之间不累加**。
+/// 所以「4 段 × 每段 300 万步」不再因为总步数 1200 万而误判死循环，
+/// 而单段真要转到 500 万步以上仍会被抓住。
+/// 这条区分只是统计口径，不改变任何一条既有诊断的文案与出现条件。
 const STEP_LIMIT: usize = 5_000_000;
 
-/// 实际生效的步数上限。基准脚本与长跑程序可以用 HENOSIS_STEP_LIMIT 放宽；
+/// 实际生效的步数上限（单段 / 非分区执行各自独立套用这个上限）。
+/// 基准脚本与长跑程序可以用 HENOSIS_STEP_LIMIT 放宽；
 /// 默认仍是 STEP_LIMIT，死循环照样会被抓住。
 fn step_limit() -> usize {
     // 每个 tick 都会走到这里：环境变量只读一次，缓存起来。
@@ -1082,6 +1099,7 @@ impl<'a> Interp<'a> {
             expand_depth: 0,
             out: String::new(),
             steps: 0,
+            part_steps: 0,
             expected: None,
             record_field_types: HashMap::new(),
             log_sinks: Vec::new(),
@@ -1246,9 +1264,30 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// 记一步并检查预算。**两套互不累加的计数器**（0031 D9.3）：
+    ///
+    /// - 段外（`partition_depth == 0`）：计 `steps`，与改造前那一个全局 `usize` 完全同义；
+    /// - 段内（`partition_depth > 0`）：计 `part_steps`，**每段从零开始**（见 run_partition）。
+    ///
+    /// 为什么不是"段步数合并回全局"：`4 parts × 每段 300 万步` 合计 1200 万，
+    /// 任何跨段累加的量都会在 1200 万处重新误报死循环——那正是本次要修掉的东西；
+    /// 反过来，把段步数回灌 `steps` 也会让**后续的非分区代码**替前面所有段还账，
+    /// 于是"今天能跑完的程序"变成"今天报错"。两套计数器各自独立，才同时满足
+    /// 「非分区逐个字节不变」与「每段独立预算」。
+    /// 这也与 P2 的目标形态一致：并行时段跑在各自线程、各自一个解释器实例上，
+    /// 本来就不存在"把各段步数合并成一个总数"这件事。
+    ///
+    /// 报错文案、行号（0）与判定边界（> step_limit()）保持原样。
     fn tick(&mut self) -> R<()> {
-        self.steps += 1;
-        if self.steps > step_limit() {
+        // 两套计数器互不累加，各自套用同一个 step_limit()。
+        let over = if self.partition_depth > 0 {
+            self.part_steps += 1;
+            self.part_steps > step_limit()
+        } else {
+            self.steps += 1;
+            self.steps > step_limit()
+        };
+        if over {
             return Err(RuntimeError {
                 line: 0,
                 message: "执行步数超限（疑似死循环）".into(),
@@ -2004,10 +2043,16 @@ impl<'a> Interp<'a> {
             .filter_map(|c| c.text.clone())
             .collect();
         let bounds = partition_bounds(source.len(), parts);
+        // 段独立预算（0031 D9.3）：每段一个从零开始的计数器，段与段之间**不累加**，
+        // 也不合并回全局的 `steps`——理由见 `tick()` 的注释。
+        // 段内调用的函数同样计入当前段的预算（分区期间 partition_depth > 0）。
         let outer_depth = self.partition_depth;
         self.partition_depth = outer_depth + 1;
         self.push_scope();
         for (part, (start, size)) in bounds.into_iter().enumerate() {
+            // 进入新的一段：预算清零。空段（len(E) < N 的靠后段）也清零，
+            // 免得上一段剩下的余量被下一段继承（那等于又变回共享计数器）。
+            self.part_steps = 0;
             // 空段（len(E) < N 时的靠后段）不执行循环体
             for offset in start..start + size {
                 self.tick()?;
@@ -2072,6 +2117,10 @@ impl<'a> Interp<'a> {
         }
         self.pop_scope();
         self.partition_depth = outer_depth;
+        // 离开分区循环：段预算废掉，后面的非分区代码回到全局计数器。
+        // （前面几条错误返回路径不在这里清，因为它们都以 `return Err` 结束本次执行；
+        //  照同一格式在每处补一句只会增加遗漏的机会。）
+        self.part_steps = 0;
         // 段内没有可带出的值：结果只能通过以分区序号索引的容器 / Cell 带出（0031 D4）
         Ok(Flow::Value(Value::Unit))
     }
