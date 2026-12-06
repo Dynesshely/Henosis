@@ -593,6 +593,8 @@ const BUILD_USAGE: &str = r#"用法: henosis build [<文件.henosis> | <包目�
   --emit-c[=<路径>]     额外保留生成的 C 源码（不带值时默认 <产物目录>/<名字>.c）
   --emit-llvm[=<路径>]  走 LLVM 后端（不带值时默认 <产物目录>/<名字>.ll）
   --opt=<0|1|2|3>       优化级别（默认取 [build].opt，再缺省为 2）
+  --jobs=<N>            分区循环的并行度（ADR 0031）。本版本只接受 --jobs=1：
+                        并行只在解释器，C / LLVM 上 N > 1 是编译错误
   --target=<native|wasm>
                         目标平台（默认 native）。wasm 走 freestanding 最小运行时
                         （src/wasm_runtime.c），只支持 print / 算术 / 字符串；
@@ -630,6 +632,9 @@ fn run_build(args: &[String]) -> ExitCode {
     let mut out_path: Option<String> = None;
     // CLI 的 --opt= 与清单的 [build].opt 是**同一个选择**：CLI 优先，清单只提供默认（0032 D6-3）。
     let mut opt_cli: Option<String> = None;
+    // 并行度（0031 P2）：值合法就收下，是否兑现由后面的后端分级决定。
+    let mut jobs: u32 = MAX_SUPPORTED_JOBS;
+    let mut jobs_given = false;
     let mut target_kind = TargetKind::Native;
     for arg in args {
         match arg.as_str() {
@@ -664,6 +669,23 @@ fn run_build(args: &[String]) -> ExitCode {
                     }
                 }
             }
+            other if other.starts_with("--jobs=") => {
+                if jobs_given {
+                    eprintln!("--jobs= 只能给一次");
+                    return ExitCode::from(2);
+                }
+                match parse_jobs_value(&other["--jobs=".len()..]) {
+                    Ok(n) => {
+                        jobs = n;
+                        jobs_given = true;
+                    }
+                    Err(message) => {
+                        eprintln!("{message}");
+                        eprint!("{BUILD_USAGE}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             other if other.starts_with("--target=") => {
                 match &other["--target=".len()..] {
                     "native" => target_kind = TargetKind::Native,
@@ -679,7 +701,7 @@ fn run_build(args: &[String]) -> ExitCode {
                 eprint!("{BUILD_USAGE}");
                 return ExitCode::from(2);
             }
-            "--out" | "--opt" => {
+            "--out" | "--opt" | "--jobs" => {
                 eprintln!("{arg} 需要写成等号形式，例如 {arg}=<值>");
                 eprint!("{BUILD_USAGE}");
                 return ExitCode::from(2);
@@ -697,6 +719,20 @@ fn run_build(args: &[String]) -> ExitCode {
                 file = Some(other.to_string());
             }
         }
+    }
+    // 并行度的后端分级（0031:325 / P2 验收 6）：C / LLVM（含 wasm 那条 C 路线）没有并行执行器，
+    // 而解释器那边也要到 P2 才有。所以构建侧**只接受 --jobs=1**：N > 1 是**编译期错误**，
+    // 不是告警、更不是静默串行——静默串行会让用户以为拿到的是并行产物。
+    // 文案必须让读者能直接找到依据：0031 与「并行只在解释器」两处关键词都在。
+    if jobs > MAX_SUPPORTED_JOBS {
+        eprintln!(
+            "--jobs={jobs}：并行只在解释器（ADR 0031 的 P2 起），C / LLVM 后端不提供并行执行器。"
+        );
+        eprintln!("按 0031:325 的三路分级，构建在这里失败，而不是静默按 --jobs=1 编译。");
+        eprintln!(
+            "请改用 --jobs=1（或省略 --jobs）；需要 --jobs>1 请用 henosis run（P2 落地后）。"
+        );
+        return ExitCode::from(1);
     }
     // 传目录 / 省略参数都合法（0032 D6-2）：入口、源码根、产物根全部由 Target 算。
     let target = match resolve_target(file.as_deref()) {
@@ -1515,18 +1551,79 @@ fn run_test(args: &[String]) -> ExitCode {
     }
 }
 
-const RUN_USAGE: &str = "用法: henosis run [<文件或包目录>]\n\n  省略路径时用当前目录链上最近 henosis.toml 的 [project].entry。\n";
+const RUN_USAGE: &str = "用法: henosis run [<文件或包目录>] [选项]\n\n  省略路径时用当前目录链上最近 henosis.toml 的 [project].entry。\n  --jobs=<N>            并行度，默认 1（ADR 0031 P2）。本版本只有顺序执行器，\n                        只接受 --jobs=1：N > 1 会明确报错，不会静默按 1 跑。\n";
 
 /// 解释器线程的栈大小。与 cargo test 的测试线程默认值（8 MiB）一致：
 /// 解释器是深度递归的树遍历器，Windows 主线程只有 1 MiB，放不下递归型程序。
 const EVAL_STACK_SIZE: usize = 8 * 1024 * 1024;
+/// 本版本唯一支持的并行度（ADR 0031 P2）。
+///
+/// 0031 的 P2 才是「解释器并行执行器」；到 P1 为止三个执行路径都还是顺序的。
+/// 所以本版本**只接受 `--jobs=1`**：`>1` 明确报错，而不是静默按 1 跑
+/// ——那正是 0031:19 「不发布兑现不了的语法」与 P2 验收 6「不静默降级」要禁止的事。
+const MAX_SUPPORTED_JOBS: u32 = 1;
+
+/// 解析 `--jobs=<N>` 的值（`run` / `build` 共用，保证两条命令对同一个值的判定一致）。
+///
+/// `Err(文案)` 表示**参数错误**（调用方用 exit 2）；`Ok(n)` 时 n 可能大于
+/// `MAX_SUPPORTED_JOBS`——「值不合法」与「值合法但本版本做不到」是两件事：后者由调用方
+/// 按各自后端给不同文案（解释器 → P2 未实现；C/LLVM → 并行只在解释器）。
+fn parse_jobs_value(raw: &str) -> Result<u32, String> {
+    if raw.is_empty() {
+        return Err("--jobs= 需要一个正整数，例如 --jobs=1".to_string());
+    }
+    // 只认十进制非负整数：`2x` / `0x2` / `2.0` / `+2` / ` 2` 都不接受。负数单独报，「不是数字」更好懂。
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        let negative = raw
+            .strip_prefix('-')
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+        return Err(if negative {
+            format!("--jobs= 需要正整数（给了 {raw}）")
+        } else {
+            format!("--jobs= 需要正整数，不是数字（给了 {raw}）")
+        });
+    }
+    match raw.parse::<u32>() {
+        Ok(0) => Err("--jobs= 需要正整数（给了 0）：并行度至少是 1".to_string()),
+        Ok(n) => Ok(n),
+        // 纯数字但溢出 u32：按「值太大」处理，不替用户猜一个上限。
+        Err(_) => Err(format!("--jobs= 的值太大，无法解析（给了 {raw}）")),
+    }
+}
+
 fn run_program(args: &[String]) -> ExitCode {
     let mut path_arg: Option<&str> = None;
+    // 省略 `--jobs` 与 `--jobs=1` 走**同一条**执行路径：这个变量只用于判断
+    // 「是否要求了本版本做不到的并行度」，为 1 时后续行为与没有该参数时逐字节一致。
+    let mut jobs: u32 = MAX_SUPPORTED_JOBS;
+    let mut jobs_given = false;
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => {
                 eprint!("{RUN_USAGE}");
                 return ExitCode::SUCCESS;
+            }
+            other if other.starts_with("--jobs=") => {
+                if jobs_given {
+                    eprintln!("--jobs= 只能给一次");
+                    return ExitCode::from(2);
+                }
+                match parse_jobs_value(&other["--jobs=".len()..]) {
+                    Ok(n) => {
+                        jobs = n;
+                        jobs_given = true;
+                    }
+                    Err(message) => {
+                        eprintln!("{message}");
+                        eprint!("{RUN_USAGE}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--jobs" => {
+                eprintln!("--jobs 需要写成等号形式，例如 --jobs=1");
+                eprint!("{RUN_USAGE}");
+                return ExitCode::from(2);
             }
             other if other.starts_with("--") => {
                 eprintln!("未知选项 {other}");
@@ -1541,6 +1638,22 @@ fn run_program(args: &[String]) -> ExitCode {
                 path_arg = Some(other);
             }
         }
+    }
+    // 并行度门（0031 P2 第一步）：本版本没有并行执行器，所以 `--jobs>1` 明确失败。
+    //
+    // 为什么不放行：0031:19 的原则是「不发布兑现不了的语法」，P2 验收 6 则是「不静默降级」。
+    // 悄悄按 1 跑会让用户以为自己在并行验证，实际拿到的是顺序结果——这正是要禁止的事。
+    // `--jobs=1` 与省略该参数在下面走**完全同一条**路径（本变量不再参与任何判断），
+    // 所以两者与今天的输出逐字节一致。
+    if jobs > MAX_SUPPORTED_JOBS {
+        eprintln!(
+            "--jobs={jobs} 要求并行执行，但解释器并行执行器尚未实现（ADR 0031 P2；当前只有 P1 的顺序执行器）。"
+        );
+        eprintln!("按 0031:19「不发布兑现不了的语法」，这里明确失败，而不是静默按 --jobs=1 跑。");
+        eprintln!("请改用 --jobs=1（或省略 --jobs）。");
+        // 退出码 1 =「请求的东西本版本兑现不了」，与参数写错（exit 2：--jobs=0 / --jobs=abc）
+        // 分开——两者对用户的意义不同：一个要改代码/版本，一个只要改命令行。
+        return ExitCode::from(1);
     }
     // 文件 / 包目录 / 省略参数（0032 D6-2）：入口与源码根都来自包。
     let target = match resolve_target(path_arg) {
