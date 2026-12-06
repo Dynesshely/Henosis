@@ -2313,13 +2313,18 @@ impl<'a> Ctx<'a> {
         let start = self.current_line_start(prev);
         let mut for_index = None;
         let mut in_index = None;
+        let mut with_index = None;
         for index in start..=prev {
             if self.is_punct(index, "{") || self.is_punct(index, "}") || self.is_punct(index, ";") {
                 return None;
             }
-            // 已写过 with：不再补 with N parts。
             if self.is_word(index, "with") {
-                return None;
+                // 已写过 with：不再补 with N parts，改看是不是 `parts` 之后要补 timeout:
+                // （0031 D6）。两个 with 说明这不是分区头，直接放弃。
+                if with_index.is_some() {
+                    return None;
+                }
+                with_index = Some(index);
             }
             if self.is_word(index, "for") {
                 for_index = Some(index);
@@ -2329,6 +2334,38 @@ impl<'a> Ctx<'a> {
             }
         }
         let (for_index, in_index) = (for_index?, in_index?);
+        if let Some(with_index) = with_index {
+            // 0031 D6：`for … with N parts ▮` 之后补 `timeout: <Duration>`。
+            //
+            // 判据是「本行里 `parts` 已经写完、且还没写过 `timeout`」——
+            // 不能只看 `prev == parts`：用户在 `parts` 之后接着敲 `to` 时 prev 是 `to`，
+            // 而那时正是最该提示的一刻（前缀过滤交给 `prefix_quality`）。
+            if !self.is_word(prev, "parts") && !self.is_word(prev, "timeout") {
+                let has_parts = (with_index + 1..=prev).any(|i| self.is_word(i, "parts"));
+                if !has_parts {
+                    return None;
+                }
+            }
+            // 已经写过 `timeout` 就不再重复提示。
+            if (with_index..=prev).any(|i| self.is_word(i, "timeout")) {
+                return None;
+            }
+            // `with` 必须在 `in` 之后（分区头），否则是别的 with 三义里的用法。
+            if with_index <= in_index {
+                return None;
+            }
+            let quality = prefix_quality("timeout", &self.prefix, false)?;
+            return Some(finish(
+                vec![keyword_item(
+                    "timeout: Duration",
+                    "分区循环的总时间预算（0031 D6）：超时即取消并报运行时致命错误；当前只有解释器实现，C / LLVM 后端会明确拒绝",
+                    "timeout: ${1:Duration.seconds(5)}",
+                    quality,
+                    1,
+                )],
+                L_CTX,
+            ));
+        }
         if in_index <= for_index || prev <= in_index {
             return None;
         }
@@ -3727,6 +3764,28 @@ mod tests {
         assert_eq!(item.insert_text, "by ref");
         assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
         assert!(has(&items, "by value"), "{:?}", labels(&items));
+    }
+
+    /// `with 3 parts ▮` 之后补 `timeout: <Duration>`（0031 D6）。
+    #[test]
+    fn ctx_timeout_after_parts_in_partition_header() {
+        let src = "fn f(arr: List<Integer>) {\n    for i, x in arr with 3 parts ti\n}\n";
+        let items = after(src, "with 3 parts ti");
+        let item = find(&items, "timeout: Duration");
+        assert_eq!(item.insert_text, "timeout: ${1:Duration.seconds(5)}");
+        assert_eq!(item.insert_text_format, INSERT_TEXT_SNIPPET);
+        // 已经写过 timeout 就不再重复提示。
+        let done = "fn f(arr: List<Integer>) {\n    for i, x in arr with 3 parts timeout: Duration.seconds(1) \n}\n";
+        let items = after(done, "timeout: Duration.seconds(1) ");
+        assert!(!has(&items, "timeout: Duration"), "{:?}", labels(&items));
+    }
+
+    /// 非分区头（`for x in arr ▮`）不补 timeout：`timeout:` 只属于分区循环头。
+    #[test]
+    fn ctx_timeout_is_not_offered_without_parts() {
+        let src = "fn f(arr: List<Integer>) {\n    for x in arr to\n}\n";
+        let items = after(src, "for x in arr to");
+        assert!(!has(&items, "timeout: Duration"), "{:?}", labels(&items));
     }
 
     /// for i, x in arr with 3 parts → with ${1:count} parts。

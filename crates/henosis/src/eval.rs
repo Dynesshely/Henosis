@@ -285,6 +285,15 @@ pub struct Interp<'a> {
     /// 其它直接调用方一律是 1，所以它们的执行路径与 P1 逐字节一致。
     /// 它只影响**分区循环**：非分区代码永远是单线程。
     jobs: usize,
+    /// 当前分区循环的**总时间预算**（0031 D6）：绝对截止时刻，由循环头的
+    /// `timeout: Duration` 算出，`None` = 不设预算。
+    ///
+    /// - 只在 `timeout:` 出现时才被置上，**离开循环即恢复为原值**；绝大多数程序
+    ///   永远是 `None`，所以 `tick()` 那条 `if let Some(..)` 分支恒为假、
+    ///   连一次 `Instant::now()` 都不发生——非 timeout 程序的每拍与改造前同价。
+    /// - `Instant` 是 `Copy`：`--jobs>1` 时直接抄进每个段子解释器
+    ///   （`fork_for_partition`），各段因此看到**同一个绝对截止时刻**。
+    partition_deadline: Option<std::time::Instant>,
 }
 
 /// 注释里的类型，供 `Json.parse` 做目标类型转换（不做完整类型检查）。
@@ -1171,6 +1180,7 @@ impl<'a> Interp<'a> {
             record_field_types: HashMap::new(),
             log_sinks: Vec::new(),
             jobs: 1,
+            partition_deadline: None,
         }
     }
 
@@ -1347,6 +1357,17 @@ impl<'a> Interp<'a> {
     ///
     /// 报错文案、行号（0）与判定边界（> step_limit()）保持原样。
     fn tick(&mut self) -> R<()> {
+        // 0031 D6：分区循环的**总预算**（不是分阶段预算）。取「设了 timeout 才有这一支」
+        // 的形状：`None` 时不调用 `Instant::now()`，非 timeout 程序的热路径零成本。
+        // 取消点就放在这里，与「执行步数超限」同一处、同一形状（line: 0 的运行期致命错误）。
+        if let Some(deadline) = self.partition_deadline
+            && std::time::Instant::now() >= deadline
+        {
+            return Err(RuntimeError {
+                line: 0,
+                message: "分区循环超时（见 0031 D6）".into(),
+            });
+        }
         // 两套计数器互不累加，各自套用同一个 step_limit()。
         let over = if self.partition_depth > 0 {
             self.part_steps += 1;
@@ -2108,6 +2129,49 @@ impl<'a> Interp<'a> {
                 ))
             }
         };
+        // 0031 D6：`timeout:` 是**整个循环的总预算**（与 0030 D7 的 fetch 同口径，
+        // 不拆阶段）。求值顺序与文本顺序一致：E → N → timeout。
+        //
+        // 只有 `Some` 才动 `partition_deadline`——不带 timeout 的程序一个字节、
+        // 一拍 tick 都不变（P2 第 4 步的硬约束）。
+        let deadline = match partition.children.get(1) {
+            Some(node) => {
+                let value = self.eval(node)?;
+                match &value {
+                    Value::Record { name, .. } if name == "Duration" => {
+                        let millis = match Self::field(&value, "millis") {
+                            Value::Int(millis) => millis,
+                            // 理论上进不来：duration_value 只有这一个字段且恒为整数。
+                            _ => 0,
+                        };
+                        // 非正预算 = 预算已经用光（`Duration.seconds(0)` 同理），
+                        // 第一拍 tick 就报超时；不静默当成「无预算」。
+                        //
+                        // 上限取 100 年：`Instant + Duration` 溢出会 panic，而几百年
+                        // 的预算在语义上等于「永不超时」，夹紧只是把溢出变成无操作。
+                        const MAX_TIMEOUT_MS: i128 = 100 * 365 * 24 * 60 * 60 * 1000;
+                        let millis = millis.clamp(0, MAX_TIMEOUT_MS);
+                        Some(
+                            std::time::Instant::now()
+                                + std::time::Duration::from_millis(millis as u64),
+                        )
+                    }
+                    // 编译器通常已在 check 里拒掉；运行期兜底，绝不把非 Duration
+                    // 静默当成 0（那会让本该有保护的循环变成立刻或永不超时）。
+                    other => {
+                        return Err(self.err(
+                            node.start,
+                            format!("分区循环的 timeout 必须是 Duration（见 0031 D6），得到 {other}"),
+                        ))
+                    }
+                }
+            }
+            None => None,
+        };
+        let previous_deadline = self.partition_deadline;
+        if let Some(deadline) = deadline {
+            self.partition_deadline = Some(deadline);
+        }
         let bindings: Vec<String> = pattern
             .children
             .iter()
@@ -2120,7 +2184,7 @@ impl<'a> Interp<'a> {
         // 分支**：下面的顺序循环与 P1 逐字节一致——这是 P2 的硬约束，不是尽量。
         // `parts == 1` 也没有并行的意义（一个段），同样留在顺序路径上。
         if self.jobs > 1 && parts > 1 {
-            return self.run_partition_parallel(
+            let result = self.run_partition_parallel(
                 partition,
                 &source,
                 &bindings,
@@ -2129,6 +2193,10 @@ impl<'a> Interp<'a> {
                 body,
                 bounds,
             );
+            // 并行路径的段线程各自 fork 时抄走了同一个 deadline（见 fork_for_partition）；
+            // 主实例这里把它恢复，避免预算泄漏到循环之后的非分区代码。
+            self.partition_deadline = previous_deadline;
+            return result;
         }
         // 段独立预算（0031 D9.3）：每段一个从零开始的计数器，段与段之间**不累加**，
         // 也不合并回全局的 `steps`——理由见 `tick()` 的注释。
@@ -2208,6 +2276,9 @@ impl<'a> Interp<'a> {
         // （前面几条错误返回路径不在这里清，因为它们都以 `return Err` 结束本次执行；
         //  照同一格式在每处补一句只会增加遗漏的机会。）
         self.part_steps = 0;
+        // 0031 D6：离开分区循环，总预算随之作废（`previous_deadline` 在嵌套禁止的
+        // 前提下恒为 None，仍按通用写法恢复，免得将来放开嵌套时留个洞）。
+        self.partition_deadline = previous_deadline;
         // 段内没有可带出的值：结果只能通过以分区序号索引的容器 / Cell 带出（0031 D4）
         Ok(Flow::Value(Value::Unit))
     }
@@ -2290,6 +2361,9 @@ impl<'a> Interp<'a> {
             record_field_types: self.record_field_types.clone(),
             log_sinks: self.log_sinks.clone(),
             jobs: 1,
+            // 0031 D6：总预算是**绝对时刻**，段线程必须看到同一个点（不是各自重新计时），
+            // 所以直接抄 `Copy` 的 `Option<Instant>`，不按段重置。
+            partition_deadline: self.partition_deadline,
         }
     }
 
@@ -7336,6 +7410,42 @@ Log.info("paid", { "amount": "42" })
         assert_eq!(
             out("let l = Log.level()\nprint(Log.enabled(l))\n"),
             "true\n"
+        );
+    }
+
+    /// 0031 D6：分区循环头的 `timeout:` 是**整个循环的总预算**，超时即取消，
+    /// 且是**运行时致命错误**（与「执行步数超限」同形：`line` 报 0），不是 Result。
+    #[test]
+    fn partition_timeout_cancels_with_a_runtime_error() {
+        // 预算足够：照常跑完，输出一个元素都不少。
+        let ok = "for i, x in [1, 2, 3] with 3 parts timeout: Duration.seconds(5) {\n    print(x)\n}\n";
+        assert_eq!(out(ok), "1\n2\n3\n");
+        // 预算用光：报超时，且**不把已完成的段带出**（run 的 Err 路径丢弃 out）。
+        let slow = "var n = 0\nfor i, x in 0..20000000 with 2 parts timeout: Duration.seconds(0) {\n    n += 1\n}\nprint(n)\n";
+        let error = run(slow).expect_err("0 预算必须立刻超时");
+        assert_eq!(error.line, 0, "超时与步数超限同形：line 报 0");
+        assert!(error.message.contains("分区循环超时"), "{}", error.message);
+        assert!(error.message.contains("0031"), "{}", error.message);
+    }
+
+    /// `--jobs>1` 与 `--jobs=1` 对**同一个** deadline 达成同一结论（段线程抄到的是绝对值）。
+    #[test]
+    fn partition_timeout_is_seen_by_every_segment_thread() {
+        let slow = "var n = 0\nfor i, x in 0..20000000 with 4 parts timeout: Duration.seconds(0) {\n    n += 1\n}\nprint(n)\n";
+        for jobs in [1usize, 2, 4] {
+            let error = run_with_jobs(slow, jobs).expect_err("jobs={jobs} 也必须超时");
+            assert!(error.message.contains("分区循环超时"), "jobs={jobs}: {}", error.message);
+        }
+    }
+
+    /// 静态类型不对时 check 层就拒（不走到解释器）；运行期兜底同样不许静默当成 0。
+    #[test]
+    fn partition_timeout_requires_a_duration() {
+        let bad = "for i, x in [1, 2] with 2 parts timeout: 5 {\n    print(i)\n}\n";
+        let errors = crate::check::partition_errors(&crate::parser::parse(bad).root);
+        assert!(
+            errors.iter().any(|e| e.message.contains("timeout 必须是 Duration")),
+            "{errors:?}"
         );
     }
 

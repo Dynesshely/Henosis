@@ -85,6 +85,8 @@ pub enum CheckCode {
     PartitionReturn,
     /// 分区循环体内 ? 传播
     PartitionQuestion,
+    /// 分区循环头的 `timeout:` 不是 Duration（0031 D6）
+    PartitionTimeout,
     /// 重载决议找不到匹配的候选
     OverloadNoMatch,
     /// 实参类型与形参不符
@@ -127,6 +129,7 @@ impl CheckCode {
             CheckCode::PartitionBreak => "E-PARTITION-BREAK",
             CheckCode::PartitionReturn => "E-PARTITION-RETURN",
             CheckCode::PartitionQuestion => "E-PARTITION-QUESTION",
+            CheckCode::PartitionTimeout => "E-PARTITION-TIMEOUT",
             CheckCode::OverloadNoMatch => "E-OVERLOAD",
             CheckCode::ArgTypeMismatch => "E-ARG-TYPE",
             CheckCode::DefaultCitesParam => "E-DEFAULT-PARAM",
@@ -699,16 +702,18 @@ pub fn ambiguous_identifier_errors(root: &Node) -> Vec<CheckError> {
 /// 下降**之前**就必须跑完的编译期规则（`run` / `build` / `check` 共用的最小集）：
 ///
 /// 1. 标识符混排（名字编码的单射性，`ambiguous_identifier_errors`）；
-/// 2. 分区循环（0031 D7.1 / D7.2，`partition_errors`）；
+/// 2. 分区循环（0031 D7.1 / D7.2 / D6 的 `timeout:` 类型，`partition_errors`）；
 /// 3. 非 void 函数必须写返回类型标注（0039，`missing_return_type_errors`）。
 ///
-/// 三条都是「两个旧直译后端在生成前都会跑」的规则，**判据只有这一处**：
+/// 这几条都是「两个旧直译后端在生成前都会跑」的规则，**判据只有这一处**：
 /// - `check::check` 把它并进去，于是 `henosis check` / `lint` / LSP / `run` 全都有；
 /// - `lower::check_before_lowering` 只调它、再把 token 下标换算成行号；
 /// - `henosis build` 在下降之前跑完整 `check::check`，不再另开「只跑三条」的第二套门。
 pub fn pre_lower_errors(root: &Node) -> Vec<CheckError> {
     let mut errors = ambiguous_identifier_errors(root);
     check_partitions(root, &mut errors);
+    // 0031 D6：`timeout:` 的静态类型必须是 Duration（需要绑定环境，见该函数注释）。
+    errors.extend(partition_timeout_errors(root));
     errors.extend(missing_return_type_errors(root));
     errors.extend(if_branch_mix_errors(root));
     errors
@@ -4712,7 +4717,8 @@ fn check_switch_pattern_types(node: &Node, env: &TyEnv, errors: &mut Vec<CheckEr
 // 语义在 eval.rs / cbackend.rs / llvm.rs 三处落地；这里只管「写错了要报」：
 //   1. 分区数必须 ≥ 1（字面量直接判；动态值留运行期兜底）；
 //   2. 分区循环体内 break / return / ? / 嵌套分区 = 编译期错误；
-//   3. 同一个 for 头里 with N parts 只能出现一次。
+//   3. 同一个 for 头里 with N parts 只能出现一次；
+//   4. `timeout:` 的静态类型必须是 Duration（0031 D6，`partition_timeout_errors`）。
 // ---------------------------------------------------------------------------
 
 /// 从字面量节点取出整数值（支持 `1_000` 与负号的 `-1`）。
@@ -4738,6 +4744,94 @@ fn literal_int(node: &Node) -> Option<i128> {
 pub fn partition_errors(root: &Node) -> Vec<CheckError> {
     let mut errors = Vec::new();
     check_partitions(root, &mut errors);
+    // 0031 D6：`timeout:` 必须是 Duration。静态类型检查需要绑定环境，单独一遍。
+    errors.extend(partition_timeout_errors(root));
+    errors
+}
+
+/// 分区循环头 `timeout: <expr>` 的静态类型必须能推出 **`Duration`**（0031 D6）。
+///
+/// 与 `check_partitions` 分开的原因只有一个：后者是纯 CST 规则（`run` / `lower`
+/// 直接调、没有绑定环境），而「timeout 是不是 Duration」要读 `let` / 形参 / 标准库
+/// 返回类型。**判据仍然只有这一处**：`check::check`（经 `pre_lower_errors`）、
+/// `lower_source`（同一入口）与 `run`（经 `partition_errors`）都走它。
+///
+/// **推不出来就报错**，不放过：`timeout` 是「超时保护」，静默接受一个未必是
+/// Duration 的值，等于让用户以为循环有预算而运行期才发现——那正是 0031 D6 要避免的。
+pub fn partition_timeout_errors(root: &Node) -> Vec<CheckError> {
+    /// 收集全部 `timeout:` 表达式节点。没有就立刻返回：绝大多数程序不该为这条
+    /// 规则付「建一次类型环境」的钱（`run` 每个程序都会经过 `partition_errors`）。
+    fn collect<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
+        if node.kind == NodeKind::For {
+            for clause in node.children.iter().filter(|c| c.kind == NodeKind::ForClause) {
+                for part in clause.children.iter().filter(|c| c.kind == NodeKind::Partition) {
+                    if let Some(timeout) = part.children.get(1) {
+                        out.push(timeout);
+                    }
+                }
+            }
+        }
+        for child in &node.children {
+            collect(child, out);
+        }
+    }
+    fn walk(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
+        // 函数 / lambda 的形参只属于自己那个体：与 `walk_typing_at` 同一条口径，
+        // 否则形参注解 `d: Duration` 在全局环境里是 Unknown → 误报。
+        let mut scoped;
+        let env = if matches!(node.kind, NodeKind::Fn | NodeKind::Lambda) {
+            scoped = env.clone();
+            for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
+                if let (Some(name), Some(ty)) = (&param.text, vty_of_annotation(param)) {
+                    scoped.vars.insert(name.clone(), ty);
+                }
+            }
+            infer_decls_in(node, &mut scoped);
+            &scoped
+        } else {
+            env
+        };
+        if node.kind == NodeKind::For {
+            for clause in node.children.iter().filter(|c| c.kind == NodeKind::ForClause) {
+                for part in clause.children.iter().filter(|c| c.kind == NodeKind::Partition) {
+                    let Some(timeout) = part.children.get(1) else {
+                        continue;
+                    };
+                    let ty = infer_vty(timeout, env);
+                    match &ty {
+                        Vty::Named(name) if name == "Duration" => {}
+                        Vty::Unknown => errors.push(CheckError {
+                            start: timeout.start,
+                            end: timeout.end,
+                            code: CheckCode::PartitionTimeout,
+                            message: "分区循环的 timeout 无法确定静态类型：它必须是 Duration（见 0031 D6）。直接写 Duration.seconds(...) / Time.duration(...)，或给绑定加 Duration 标注".to_string(),
+                        }),
+                        other => errors.push(CheckError {
+                            start: timeout.start,
+                            end: timeout.end,
+                            code: CheckCode::PartitionTimeout,
+                            message: format!(
+                                "分区循环的 timeout 必须是 Duration（见 0031 D6），这里是 {}",
+                                other.describe()
+                            ),
+                        }),
+                    }
+                }
+            }
+        }
+        for child in &node.children {
+            walk(child, env, errors);
+        }
+    }
+    let mut nodes = Vec::new();
+    collect(root, &mut nodes);
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    // 收集与检查一步做完（上面的 walk 同时负责作用域），这里只需要环境。
+    let env = collect_ty_env(root);
+    let mut errors = Vec::new();
+    walk(root, &env, &mut errors);
     errors
 }
 

@@ -2670,9 +2670,19 @@ impl Generator {
                 item_slot,
                 iterable,
                 parts,
+                timeout,
                 body,
                 origin,
             } => {
+                // 0031:350 的三路分级：循环级 `timeout:` 是**级别 B**（解释器 ✅ / C ❌ /
+                // LLVM ❌）。这里必须**明确拒绝**，绝不静默忽略——静默会让用户以为
+                // 分区循环有超时保护，实际却一路跑到底。
+                if timeout.is_some() {
+                    return Err(
+                        "分区循环的 timeout: 只在解释器实现（ADR 0031 D6；0031:350 的分级是解释器 ✅ / C ❌ / LLVM ❌）：C 后端不能生成它。请用 `henosis run` 运行，或去掉 timeout:"
+                            .to_string(),
+                    );
+                }
                 // 迭代源有两种形态：区间（`0..7` / `0...7`）与列表。
                 //
                 // 区间**不是列表值**：以前把 `0..7` 当普通值求值，生成

@@ -1330,16 +1330,62 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 match self.try_parse_expr() {
                     Some(count) => {
-                        if self.at_word("parts") {
+                        // `parts` 是 `timeout:` 的**前置条件**：D6 的形态是
+                        // `with N parts timeout: …`，缺一个都不算分区头。
+                        let saw_parts = self.at_word("parts");
+                        if saw_parts {
                             self.pos += 1;
                         }
                         clause_end = count.end;
+                        let mut partition_children = vec![count];
+                        // 0031 D6：`parts` 之后可选的 `timeout: <Duration 表达式>`。
+                        //
+                        // `timeout` 保持**上下文词**地位（与 `parts` 一样），**不进关键字表**：
+                        // 它今天已经是 `Request.timeout` 的字段名，0003:32 不允许升成关键字。
+                        // 所以只在「紧跟 `parts`、且下一个记号恰好是 `:`」这一处按文本识别，
+                        // 字段名 `x.timeout` / 命名实参 `timeout:` 完全不受影响。
+                        if saw_parts
+                            && self.at_word("timeout")
+                            && self.kind_at(self.pos + 1) == TokenKind::Punct
+                            && self.text_at(self.pos + 1) == ":"
+                        {
+                            let timeout_start = self.pos;
+                            // 吃掉 `timeout` 与它后面的冒号
+                            self.pos += 2;
+                            // 紧随其后的这些记号不可能是 Duration 表达式的开头：
+                            // `{` 若交给 `try_parse_expr` 会被当成 Map 字面量，最终只报出
+                            // 「多余的 }」——那种诊断指不回 `timeout:`，等于没说清楚。
+                            // （换行**不在**这份名单里：`timeout:` 的值可以写在下一行，
+                            //  try_parse_expr 自己会跳过换行。）
+                            let nowhere_to_go = self.at_eof()
+                                || matches!(self.text(), "{" | "}" | ")" | "]" | "," | ";");
+                            let parsed = if nowhere_to_go {
+                                None
+                            } else {
+                                self.try_parse_expr()
+                            };
+                            match parsed {
+                                Some(timeout) => {
+                                    clause_end = timeout.end;
+                                    partition_children.push(timeout);
+                                }
+                                None => {
+                                    // 缺表达式必须明确报，不能退化成「/N 个分区、无预算」
+                                    self.diag_at(
+                                        timeout_start,
+                                        "timeout: 之后缺少 Duration 表达式（见 0031 D6）",
+                                    );
+                                    self.stats.for_opaque += 1;
+                                    self.stats.for_opaque_at.get_or_insert(start);
+                                }
+                            }
+                        }
                         clause_children.push(Node {
                             kind: NodeKind::Partition,
                             start: part_start,
                             end: self.pos,
                             text: None,
-                            children: vec![count],
+                            children: partition_children,
                         });
                     }
                     None => {
