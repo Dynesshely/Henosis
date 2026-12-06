@@ -57,10 +57,16 @@ fn blocks_with_bindings(root: &Node) -> std::collections::HashSet<usize> {
     walk(root, &mut out);
     out
 }
-/// 名字驻留：同一个名字只分配一次 `Rc<str>`，绑定与查找都不再分配。
-fn rent(name: &str) -> std::rc::Rc<str> {
+/// 名字驻留：同一个名字只分配一次 `Arc<str>`，绑定与查找都不再分配。
+///
+/// 池仍然是 thread_local（0031 P2 第 3 步只换句柄类型，不动分配策略）：
+/// 每个线程一份池，同一线程内同名拿到的是同一个 `Arc`，跨线程则可能不同。
+/// 这**不影响值相等**——`Arc<str>` 的 `PartialEq` 按内容比，与 `Rc<str>` 一致；
+/// 也**没人依赖指针相等**（全仓库没有 `Rc::ptr_eq` / `Arc::ptr_eq` / `as_ptr` 比较），
+/// 所以跨线程重驻留得到不同句柄是安全的。
+fn rent(name: &str) -> std::sync::Arc<str> {
     thread_local! {
-        static POOL: std::cell::RefCell<HashMap<String, std::rc::Rc<str>>> =
+        static POOL: std::cell::RefCell<HashMap<String, std::sync::Arc<str>>> =
             std::cell::RefCell::new(HashMap::new());
     }
     POOL.with(|pool| {
@@ -68,7 +74,7 @@ fn rent(name: &str) -> std::rc::Rc<str> {
         if let Some(existing) = pool.get(name) {
             return existing.clone();
         }
-        let fresh: std::rc::Rc<str> = std::rc::Rc::from(name);
+        let fresh: std::sync::Arc<str> = std::sync::Arc::from(name);
         pool.insert(name.to_string(), fresh.clone());
         fresh
     })
@@ -83,9 +89,9 @@ fn scope_from(pairs: Vec<(String, Binding)>) -> Scope {
     scope
 }
 /// 一个作用域。变量少（通常个位数），线性扫描比哈希更快；
-/// 名字用 `Rc<str>` 驻留，绑定与查找都不再分配。
+/// 名字用 `Arc<str>` 驻留，绑定与查找都不再分配。
 struct Scope {
-    entries: Vec<(std::rc::Rc<str>, Binding)>,
+    entries: Vec<(std::sync::Arc<str>, Binding)>,
 }
 
 impl Default for Scope {
@@ -119,7 +125,7 @@ impl Scope {
             .map(|(_, binding)| binding)
     }
 
-    fn insert(&mut self, name: std::rc::Rc<str>, binding: Binding) {
+    fn insert(&mut self, name: std::sync::Arc<str>, binding: Binding) {
         if let Some(slot) = self
             .entries
             .iter_mut()
@@ -190,7 +196,7 @@ pub struct Interp<'a> {
     /// 需要建作用域的块（按节点起点）
     scoped_blocks: std::collections::HashSet<usize>,
     /// 最内层作用域的命中缓存：(名字, 条目下标)
-    last_hit: Option<(std::rc::Rc<str>, usize)>,
+    last_hit: Option<(std::sync::Arc<str>, usize)>,
     /// 正在求值 comptime 块（块内禁止 IO）
     in_comptime: bool,
     /// 闭包执行时，捕获环境占的作用域层数；用于拒绝「改外层 var」
@@ -939,8 +945,9 @@ fn sig_type_of_value(value: &Value) -> crate::overload::SigType {
         Value::Int(_) => SigType::Int,
         Value::Float(_) => SigType::Num,
         Value::Str(_) => SigType::Text,
-        Value::List(items) => {
-            let items = items.borrow();
+        Value::List(shared) => {
+            // 快照（arc 级浅拷贝），锁在语句结束就释放：common_value_type 会对元素递归。
+            let items: Vec<Value> = crate::value::lock_list(shared).clone();
             SigType::List(Box::new(common_value_type(items.iter())))
         }
         Value::Map(entries) => SigType::Map(
@@ -1709,6 +1716,7 @@ impl<'a> Interp<'a> {
                 let children: Vec<&Node> = pattern.children.iter().collect();
                 if children.len() > 1 {
                     // 元组模式：按位置匹配列表
+                    // 快照：下面是逐层递归 match_pattern，不能持锁。
                     let Some(items) = value.as_list() else {
                         return Ok(None);
                     };
@@ -2236,13 +2244,16 @@ fn node_span(node: &Node) -> usize {
                     .map(|(i, v)| (Some(i), v))
                     .collect())
             }
-            Value::List(shared) => Ok(shared
-                .borrow()
-                .iter()
-                .cloned()
-                .enumerate()
-                .map(|(i, v)| (Some(i), v))
-                .collect()),
+            Value::List(shared) => {
+                // 快照先落地，锁不跨语句（后面还要逐元素构造枚举对）。
+                // 这里 scrutinee 是**求值出来的 owned Value**，所以取 `&shared`。
+                let items: Vec<Value> = crate::value::lock_list(&shared).clone();
+                Ok(items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| (Some(i), v))
+                    .collect())
+            }
             Value::Str(s) => Ok(s
                 .chars()
                 .enumerate()
@@ -2499,11 +2510,11 @@ fn node_span(node: &Node) -> usize {
                 let target = self.eval(target)?;
                 let index = self.eval(index)?;
                 match (target, index) {
-                    (Value::List(shared), Value::Int(i)) => shared
-                        .borrow()
-                        .get(i as usize)
-                        .cloned()
-                        .ok_or_else(|| self.err(node.start, format!("下标越界: {i}"))),
+                    (Value::List(shared), Value::Int(i)) => {
+                        // 只取一格，但同样让锁在语句内结束（clone 出的元素可能被再打印）。
+                        let found = crate::value::lock_list(&shared).get(i as usize).cloned();
+                        found.ok_or_else(|| self.err(node.start, format!("下标越界: {i}")))
+                    }
                     // 元组下标：负下标与越界都是**运行时错误**，绝不返回 null
                     // （元组长度的意义在类型里，越界就是写错了）
                     (Value::Tuple(items), Value::Int(i)) => {
@@ -2915,10 +2926,22 @@ fn node_span(node: &Node) -> usize {
                 format!("元组不可变，不能写 {name}[{index}]（见 0004「元组」）"),
             ));
         }
-        let Some(current) = self
-            .lookup(&name)
-            .and_then(|value| value.as_list().and_then(|items| items.get(index.max(0) as usize).cloned()))
-        else {
+        // **只取一个元素，不克隆整表**。
+        //
+        // 这里以前写的是 `value.as_list()` —— 换成 `Arc<Mutex>` 之后，`as_list()`
+        // 返回 owned `Vec<Value>`（快照），于是 `xs[i] = v` 每次写都**克隆整个列表**。
+        // `examples/bench/heavy/03-list.henosis`（500 万元素、50 万次下标写）因此从
+        // 「撞步数上限」退化到「算不完」——**性能退化不会让测试失败，只会让测试挂住**，
+        // 这是最难察觉的一类回归。
+        //
+        // 锁内只做一次 `get(i).cloned()`：守卫活不过这条语句，也满足「不得持锁重入」。
+        let Some(current) = self.lookup(&name).and_then(|value| {
+            let Value::List(shared) = &value else {
+                return None;
+            };
+            let items = crate::value::lock_list(shared);
+            items.get(index.max(0) as usize).cloned()
+        }) else {
             return Err(self.err(
                 node.start,
                 format!("{name} 不是列表或下标越界: {index}"),
@@ -2938,6 +2961,10 @@ fn node_span(node: &Node) -> usize {
             }
         };
         // 列表是共享引用：直接改内容，所有别名都能看到
+        //
+        // **锁只活这一条语句**：右侧 `rhs` 在 2905 行就已经求值完（复合赋值也已在
+        // 上面用 `current` 算好），锁内只剩一次写入；`drop` 把守卫显式收在最窄的
+        // 作用域里，之后不会再有对同一列表的加锁动作。
         let Some(mut items) = target.as_list_mut() else {
             return Err(self.err(
                 node.start,
@@ -2945,6 +2972,7 @@ fn node_span(node: &Node) -> usize {
             ));
         };
         items[index as usize] = value.clone();
+        drop(items);
         Ok(value)
     }
 
@@ -3264,7 +3292,7 @@ fn node_span(node: &Node) -> usize {
             }
             "Cell" => {
                 let inner = args.into_iter().next().unwrap_or(Value::Unit);
-                return Ok(Value::Cell(std::rc::Rc::new(std::cell::RefCell::new(inner))));
+                return Ok(Value::Cell(std::sync::Arc::new(std::sync::Mutex::new(inner))));
             }
             "Ok" => return Ok(Value::Ok(Box::new(args.into_iter().next().unwrap_or(Value::Unit)))),
             "Err" => return Ok(Value::Err(Box::new(args.into_iter().next().unwrap_or(Value::Unit)))),
@@ -3533,10 +3561,10 @@ impl<'a> Interp<'a> {
                 }
                 Err(self.err(node.start, format!("没有字段 {field_name}")))
             }
-            (Value::List(shared), "length") => Ok(Value::Int(shared.borrow().len() as i128)),
+            (Value::List(shared), "length") => Ok(Value::Int(crate::value::lock_list(&shared).len() as i128)),
             // 元组长度与 List / Map 同口径：元素个数
             (Value::Tuple(items), "length") => Ok(Value::Int(items.len() as i128)),
-            (Value::Cell(inner), "value") => Ok(inner.borrow().clone()),
+            (Value::Cell(inner), "value") => Ok(crate::value::lock_cell(&inner).clone()),
             (Value::Map(entries), "length") => Ok(Value::Int(entries.len() as i128)),
             (Value::Map(entries), key) => entries
                 .iter()
@@ -4586,7 +4614,8 @@ impl<'a> Interp<'a> {
                 let Some(Value::List(items)) = args.first() else {
                     return Err(self.err(start, "Map.from 需要一个 MapEntry 列表"));
                 };
-                let items = items.borrow().clone();
+                // `args.first()` 借出的是 `&Value`，模式里的 `items` 是 `&Arc<..>`。
+                let items: Vec<Value> = crate::value::lock_list(items).clone();
                 let mut out: Vec<(Value, Value)> = Vec::new();
                 for item in items {
                     let Value::Record { name, fields } = &item else {
@@ -4644,7 +4673,7 @@ impl<'a> Interp<'a> {
                 };
                 match self.parse_json(&text) {
                     Ok(value) => value,
-                    Err(info) => Value::Err(Box::new(Value::JsonError(std::rc::Rc::new(info)))),
+                    Err(info) => Value::Err(Box::new(Value::JsonError(std::sync::Arc::new(info)))),
                 }
             }
             "Json.of" => match crate::json::from_value(&first) {
@@ -4671,7 +4700,7 @@ impl<'a> Interp<'a> {
                     Ok(tree) => Value::Ok(Box::new(Value::Str(
                         crate::json::render_indented(&tree, indent),
                     ))),
-                    Err(info) => Value::Err(Box::new(Value::JsonError(std::rc::Rc::new(info)))),
+                    Err(info) => Value::Err(Box::new(Value::JsonError(std::sync::Arc::new(info)))),
                 }
             }
             "Json.equal" => {
@@ -4710,7 +4739,9 @@ impl<'a> Interp<'a> {
                 for value in args.iter().skip(1) {
                     match value {
                         Value::List(shared) => {
-                            parts.extend(shared.borrow().iter().map(|v| v.to_string()))
+                            // 快照先落地：`to_string` 是递归 Display，不能在持锁的迭代器里做。
+                            let items: Vec<Value> = crate::value::lock_list(shared).clone();
+                            parts.extend(items.iter().map(|v| v.to_string()))
                         }
                         other => parts.push(other.to_string()),
                     }
@@ -5568,7 +5599,7 @@ impl<'a> Interp<'a> {
         match receiver {
             // 列表方法都是只读的：先取一份元素快照，避免与闭包调用时的借用冲突
             Value::List(shared) => {
-                let items: Vec<Value> = shared.borrow().clone();
+                let items: Vec<Value> = crate::value::lock_list(shared).clone();
                 match name {
                 "isEmpty" => Ok(Some(Value::Bool(items.is_empty()))),
                 // 显式深拷贝：列表默认共享，独立副本只能靠 clone（见 0003）
@@ -5596,7 +5627,9 @@ impl<'a> Interp<'a> {
                 "concat" => match args.first() {
                     Some(Value::List(other)) => {
                         let mut out = items.clone();
-                        out.extend(other.borrow().iter().cloned());
+                        // 快照先落地（与其它点同形），锁不跨语句。
+                        let extra: Vec<Value> = crate::value::lock_list(other).clone();
+                        out.extend(extra);
                         Ok(Some(Value::list(out)))
                     }
                     _ => Err(bad(self, "concat 需要列表")),
@@ -5773,18 +5806,18 @@ impl<'a> Interp<'a> {
                         Some(_) => return Err(bad(self, "advance 的步长必须是整数")),
                         None => 1,
                     };
-                    let current = inner.borrow().clone();
+                    let current: Value = crate::value::lock_cell(inner).clone();
                     let Value::Int(value) = current else {
                         return Err(bad(self, "advance 需要整数单元"));
                     };
                     let next = value + step;
                     match mode.as_str() {
                         "after" => {
-                            *inner.borrow_mut() = Value::Int(next);
+                            *crate::value::lock_cell(inner) = Value::Int(next);
                             Ok(Some(Value::Int(value)))
                         }
                         "before" => {
-                            *inner.borrow_mut() = Value::Int(next);
+                            *crate::value::lock_cell(inner) = Value::Int(next);
                             Ok(Some(Value::Int(next)))
                         }
                         other => Err(self.err(start, format!("advance 不认识 .{other}"))),
@@ -5792,7 +5825,7 @@ impl<'a> Interp<'a> {
                 }
                 "jump" => {
                     let value = args.first().cloned().unwrap_or(Value::Int(0));
-                    *inner.borrow_mut() = value;
+                    *crate::value::lock_cell(inner) = value;
                     Ok(Some(Value::Unit))
                 }
                 _ => Ok(None),
