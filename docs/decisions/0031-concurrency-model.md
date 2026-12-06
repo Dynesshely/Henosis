@@ -1,6 +1,6 @@
 # 0031 — 并发模型：结构化并发 + 分区任务组（无 async）
 
-- 状态：P1 已落地（三路一致、仍顺序执行）；**P2 已完成四步（含真并行线程池）**；P3 未实现。落地清单见 §5.1 与 §5.2
+- 状态：P1 已落地（三路一致、仍顺序执行）；**P2 五步全部落地（含真并行线程池与 timeout 子句）**；P3 未实现。落地清单见 §5.1–§5.5
 - 日期：2026-11-25
 
 > **历史注记（2026-12-04 补注）**：本文写于 2026-11-25。文中 `cbackend.rs` / `llvm.rs` 的
@@ -462,7 +462,28 @@ P1 的语义部分**已全部落地**，三路（解释器 / C / LLVM）逐字�
 **输出顺序改为「顺序确定」**（每段独立 `out`、按段号升序拼回），因此 0031:390 那条 lint 提示
 **不需要了**——理由见 P2 表格的修订。
 
-### 5.4 一次性能回归的教训（写给以后改 `as_list` 的人）
+### 5.4 P2 第五步落地状态（2026-12-06）
+
+**循环头 `timeout: Duration`**（`b029f22`）—— D6 的最后一条。
+
+| 项 | 落地 |
+|---|---|
+| CST 形态 | `Partition` 节点的 `children[1]`（`children[0]` 仍是计数）—— 保持「表达式一律挂 children」的既有形状，`lower` 按 `children.get(1)` 取 |
+| MIR 形态 | `Stmt::Partition.timeout: Option<Value>`（具名字段；两个后端按 `timeout.is_some()` 判断，不必记下标） |
+| 取消点 | `tick()`，与「执行步数超限」同一处、同一形状（`line: 0`） |
+| 零开销 | 写成 `if let Some(deadline) = self.partition_deadline && Instant::now() >= deadline`：`partition_deadline` 恒为 `None` 时短路，**一次 `Instant::now()` 都不调用**。实测 `03-list` 1.20s→1.20s、`02-loop` 479→464ms、`01-fib` 3805→3656ms |
+| 上下文词 | **不进 `BLOCK_KEYWORDS` / `OTHER_KEYWORDS` / `fmt::KEYWORDS`**。parser 只在「紧跟 `parts` 之后、且下一记号恰为 `:`」这一处按**文本**识别。实测 `x.timeout` / 命名实参 `timeout:` / `Duration.of(seconds:)` 全部不受影响 |
+| 五处工具链 | parser / MIR+check（新 `E-PARTITION-TIMEOUT`）/ formatter / LSP / 补全 / Linter（两条 Warning，基线仍 3 条） |
+| 两后端 | **明确编译错误**，文案指向本文 D6。不可静默忽略——那会让用户以为有超时保护 |
+
+**并行下的 deadline 共享**（这是最容易做错的一点）：`partition_deadline: Option<Instant>` 是 `Copy`，
+`fork_for_partition` 直接抄**绝对值**进每个段子解释器，各段看到同一个截止时刻。
+实测 4 段各 120 万次、预算 1s：`--jobs=1` 1055ms / `2` 1029ms / `4` 1024ms 都超时
+（若各段各自计时，`--jobs=4` 会是 4s）。
+
+超时后不拼接任何 `out`（与 Err 路径同处置），stdout 无半截输出。
+
+### 5.5 一次性能回归的教训（写给以后改 `as_list` 的人）
 
 `as_list()` 从返回 `Ref` 改成 owned `Vec<Value>` 之后，`eval.rs` 的下标写 `xs[i] = v`
 **每次写都克隆整个列表**：
@@ -490,7 +511,7 @@ for i in 0..5000000 { xs[i] = i * 2 }
 | 值边界 | 段开始时深克隆捕获值（C3：把 `clone` 做成完整深克隆）；`Cell` 改 `Arc<Mutex<…>>` 且 `advance` 原子化 |
 | 执行器 | 有界线程池 + CLI `--jobs=N`（默认 1）；`--jobs=1` 必须与 P1 逐字节一致 |
 | 取消 | 协作取消点：阻塞 IO 入口 + 每次迭代的 `tick()`；段级独立步数预算（D9.3） |
-| 超时 | 循环头 `timeout:` 生效（D6），超时 = 取消 → 运行时致命错误 |
+| 超时 | ✅ **循环头 `timeout:` 已生效**（D6，`b029f22`），超时 = 取消 → 运行时致命错误。取消点在 `tick()`，不带 `timeout` 时短路、零 `Instant::now()` 开销；`Option<Instant>` 是 `Copy`，并行时各段共享**同一个**截止时刻 |
 | 三路分级 | C/LLVM 对 `--jobs>1` 编译期报错（文案含「0031」「并行只在解释器」） |
 | 诊断 | ~~lint 增"分区循环内的输出顺序不作保证"提示~~ —— **实现改为「顺序确定」**：每段独立 `out`、按段号升序拼回。可复现性对三路对拍与快照测试更有用，且「与 `--jobs=1` 逐字节相等」比「不保证顺序」是更强的保证。因此**不需要**这条诊断 |
 
