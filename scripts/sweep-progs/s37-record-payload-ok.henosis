@@ -1,0 +1,15 @@
+record E {
+    code: Integer
+    msg: Text
+}
+
+fn make() -> Result<E, JsonError> {
+    Ok(E(code: 1, msg: "hi"))
+}
+
+fn main() {
+    switch make() {
+        Ok(e) => print(e.msg)
+        Err(t) => print(t.message)
+    }
+}
