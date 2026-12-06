@@ -1,5 +1,6 @@
 //! 面向编辑器的检查输出：把语义检查、符号查重与少量风格规则合成统一诊断。
 
+use crate::lexer::TokenKind;
 use crate::parser::{Node, NodeKind, parse};
 use crate::symbols::{SymbolTable, collect, resolve};
 use crate::check;
@@ -111,6 +112,71 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
             code: "list-segment",
             message: message.to_string(),
         });
+    }
+
+    // 2.6 分区循环头的 `timeout:` 误用（0031 D6）。
+    //
+    // `timeout` 是**上下文词**，只有紧跟 `parts` 且带冒号时才被 parser 认成超时预算。
+    // 写错位置时 parser 不报错，而是把那一行当成**循环体**（`ExprStmt` fallback）——
+    // 循环照跑、却没有任何超时保护。这类「看起来生效、实际没生效」必须给提示。
+    {
+        /// `for` 后面第一条循环体语句（块或单语句，与 eval / check 同一取法）。
+        fn first_body(node: &Node) -> Option<&Node> {
+            node.children
+                .iter()
+                .find(|c| matches!(c.kind, NodeKind::Block | NodeKind::ExprStmt))
+        }
+        fn walk_timeout_misuse(node: &Node, src: &str, tokens: &[crate::lexer::Token], out: &mut Vec<(usize, String)>) {
+            if node.kind == NodeKind::For {
+                let partition = node
+                    .children
+                    .iter()
+                    .filter(|c| c.kind == NodeKind::ForClause)
+                    .flat_map(|c| c.children.iter())
+                    .find(|c| c.kind == NodeKind::Partition);
+                if let Some(body) = first_body(node) {
+                    let is_timeout = tokens
+                        .get(body.start)
+                        .is_some_and(|t| t.kind == TokenKind::Ident && t.text(src) == "timeout");
+                    if is_timeout {
+                        let next = tokens.get(body.start + 1);
+                        let colon =
+                            next.is_some_and(|t| t.kind == TokenKind::Punct && t.text(src) == ":");
+                        let ident = next.is_some_and(|t| t.kind == TokenKind::Ident);
+                        let message = if partition.is_none() {
+                            // `for x in E timeout: d { … }`：根本没有分区
+                            colon.then_some(
+                                "`timeout:` 只能写在分区循环头（`for … with N parts timeout: Duration.…`，见 0031 D6）：这里没有 `with N parts`，这一行会被当成循环体，而不是超时预算",
+                            )
+                        } else {
+                            // `for … with N parts timeout d`：漏了冒号
+                            ident.then_some(
+                                "分区循环的 `timeout` 之后必须紧跟 `:`（0031 D6）：`with N parts timeout: Duration.…`；缺冒号时这一行会被当成循环体，超时预算不会生效",
+                            )
+                        };
+                        if let Some(message) = message {
+                            out.push((body.start, message.to_string()));
+                        }
+                    }
+                }
+            }
+            for child in &node.children {
+                walk_timeout_misuse(child, src, tokens, out);
+            }
+        }
+        let mut misuses = Vec::new();
+        walk_timeout_misuse(&parsed.root, src, &parsed.tokens, &mut misuses);
+        for (token_index, message) in misuses {
+            let byte = parsed.tokens.get(token_index).map(|t| t.start).unwrap_or(0);
+            out.push(Diagnostic {
+                line: line_of(src, byte),
+                column: column_of(src, byte),
+                length: 7,
+                severity: Severity::Warning,
+                code: "partition/timeout",
+                message,
+            });
+        }
     }
 
     // 3. 重复定义
@@ -1194,6 +1260,25 @@ mod tests {
             2,
             "39-comptime-statement 里应恰好有 2 处有意引用外层 var 的 comptime"
         );
+    }
+
+    /// 0031 D6：`timeout:` 是上下文词，写错位置会被当成**循环体**而不报错。
+    /// 两种误用各给一条 warning；合法写法与普通 `with N parts` 一律不报。
+    #[test]
+    fn timeout_outside_a_partition_header_is_reported() {
+        // 没有分区：`for x in E timeout: d { … }`
+        let no_parts = "for x in [1, 2] timeout: Duration.seconds(1) {\n    print(x)\n}\n";
+        assert!(codes(no_parts).contains(&"partition/timeout"), "{:?}", codes(no_parts));
+        // 分区但漏了冒号：`with N parts timeout d`
+        let no_colon = "for i, x in [1, 2] with 2 parts timeout Duration.seconds(1) {\n    print(i)\n}\n";
+        assert!(codes(no_colon).contains(&"partition/timeout"), "{:?}", codes(no_colon));
+        // 合法写法（无论带不带 timeout）不报。
+        assert!(!codes("for i, x in [1, 2] with 2 parts {\n    print(i)\n}\n")
+            .contains(&"partition/timeout"));
+        assert!(!codes(
+            "for i, x in [1, 2] with 2 parts timeout: Duration.seconds(1) {\n    print(i)\n}\n"
+        )
+        .contains(&"partition/timeout"));
     }
 
     #[test]

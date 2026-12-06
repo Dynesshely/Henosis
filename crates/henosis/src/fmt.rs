@@ -235,6 +235,100 @@ fn space_list_segment_keywords(src: &str) -> String {
     out
 }
 
+/// 定点规范分区循环头的 `timeout:` 空格（0031 D6）。
+///
+/// 只认**紧跟 `parts` 的 `timeout` + `:`** 这一种搭配：`timeout` 是上下文词
+/// 而不是关键字，`Request.timeout` 之类的字段名与命名实参都不进这里。
+/// 规则与命名实参同一形态——`parts` 与 `timeout` 之间恰好一个空格、
+/// `timeout` 与 `:` 紧贴、`:` 之后（同行有值时）恰好一个空格。
+///
+/// **既有 `with N parts` 的产物逐字节不变**：没有 `timeout` 的循环头在这里
+/// 直接原样返回，一个字节都不重写。跨行、注释、字符串里的 `timeout:` 一律原样保留。
+fn space_partition_timeout(src: &str) -> String {
+    use crate::lexer::{lex, TokenKind};
+
+    fn hspace(text: &str) -> bool {
+        !text.contains('\n') && text.chars().all(|c| matches!(c, ' ' | '\t' | '\r'))
+    }
+
+    let Ok(tokens) = lex(src) else {
+        return src.to_string();
+    };
+    let sig: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            !matches!(
+                t.kind,
+                TokenKind::Whitespace | TokenKind::Newline | TokenKind::Comment | TokenKind::Eof
+            )
+        })
+        .map(|(i, _)| i)
+        .collect();
+    // 命中位置：`parts` / `timeout` / `:` 三个连续的有效记号。
+    let is_hit = |pos: usize| -> bool {
+        let (Some(&a), Some(&b), Some(&c)) = (sig.get(pos), sig.get(pos + 1), sig.get(pos + 2))
+        else {
+            return false;
+        };
+        tokens[a].kind == TokenKind::Ident
+            && tokens[a].text(src) == "parts"
+            && tokens[b].kind == TokenKind::Ident
+            && tokens[b].text(src) == "timeout"
+            && tokens[c].kind == TokenKind::Punct
+            && tokens[c].text(src) == ":"
+    };
+    if !(0..sig.len()).any(is_hit) {
+        return src.to_string();
+    }
+
+    let mut out = String::with_capacity(src.len() + 8);
+    let mut copied = 0usize;
+    for pos in 0..sig.len() {
+        if !is_hit(pos) {
+            continue;
+        }
+        let parts = tokens[sig[pos]];
+        let timeout = tokens[sig[pos + 1]];
+        let colon = tokens[sig[pos + 2]];
+        // 上一处命中已经写到这里之后（同一行里出现两次 `parts timeout:`）：
+        // 直接跳过，别让切片越界 panic。
+        if parts.end < copied {
+            continue;
+        }
+        out.push_str(&src[copied..parts.end]);
+        // `parts` 与 `timeout` 之间：同一行压成一个空格；换行 / 注释原样保留。
+        let gap = &src[parts.end..timeout.start];
+        if hspace(gap) {
+            out.push(' ');
+        } else {
+            out.push_str(gap);
+        }
+        out.push_str(&src[timeout.start..timeout.end]);
+        // `timeout` 与 `:` 之间：同一行的空白删掉（`timeout :` → `timeout:`），
+        // 换行 / 注释原样保留（格式化器不合并两行）。
+        let colon_gap = &src[timeout.end..colon.start];
+        if !hspace(colon_gap) {
+            out.push_str(colon_gap);
+        }
+        out.push(':');
+        // `:` 之后：同行有值恰好一个空格；行尾 / 换行不补空格。
+        let mut after = colon.end;
+        while after < src.len() && matches!(src.as_bytes()[after], b' ' | b'\t') {
+            after += 1;
+        }
+        let next = src[after..].chars().next();
+        if !matches!(next, None | Some('\n') | Some('\r')) {
+            out.push(' ');
+        }
+        copied = after;
+    }
+    if copied < src.len() {
+        out.push_str(&src[copied..]);
+    }
+    out
+}
+
 /// 格式化整段源码。
 pub fn format_source(src: &str) -> String {
     // 定点：只给 `<=` / `>=` 两侧补空格（默认管线也做运算符合格化，见函数注释）。
@@ -244,6 +338,9 @@ pub fn format_source(src: &str) -> String {
     // 定点：`filled with` / `started with` / `ended with` 的空格（0038）。
     // 它必须在 normalize_spacing 之后（--reindent 路径会把 `with [` 吃成 `with[`）。
     let src = space_list_segment_keywords(&src);
+    // 定点：分区循环头的 `timeout:` 空格（0031 D6）。只碰「`parts` `timeout` `:`」
+    // 这一种搭配，所以既有 `with N parts` 的产物一个字节都不变。
+    let src = space_partition_timeout(&src);
     // 先把两种列表字面量定点规范成 0004 的带空格写法：越早做，后面的对齐列
     // 才能按最终宽度计算（否则注释列会短一截）。
     let src = normalize_list_literals(&src);
@@ -1409,6 +1506,68 @@ mod spacing_tests {
         );
         // 列表内部同样归一
         assert_eq!(format_source("let xs = [a<=b, c]\n"), "let xs = [a <= b, c]\n");
+    }
+
+    /// 0031 D6：分区循环头 `timeout:` 的空格。
+    ///
+    /// 三条都要成立：`parts` 与 `timeout` 之间恰好一个空格、`timeout` 与 `:` 紧贴、
+    /// `:` 之后同行恰好一个空格；而**既有 `with N parts` 的产物逐字节不变**。
+    #[test]
+    fn partition_timeout_gets_canonical_spacing() {
+        for (src, want) in [
+            (
+                "for i, x in [1, 2] with 2 parts   timeout :Duration.seconds(1) {
+    print(x)
+}
+",
+                "for i, x in [1, 2] with 2 parts timeout: Duration.seconds(1) {
+    print(x)
+}
+",
+            ),
+            (
+                "for i, x in E with 4 parts timeout:Duration.seconds(2) {
+}
+",
+                "for i, x in E with 4 parts timeout: Duration.seconds(2) {
+}
+",
+            ),
+            // 已经规范的输入不变（幂等的前提）。
+            (
+                "for i, x in E with 4 parts timeout: Duration.seconds(2) {
+}
+",
+                "for i, x in E with 4 parts timeout: Duration.seconds(2) {
+}
+",
+            ),
+            // 不带 timeout 的循环头：一个字节都不重写。
+            (
+                "for i, x in E with 4 parts {
+    print(i)
+}
+",
+                "for i, x in E with 4 parts {
+    print(i)
+}
+",
+            ),
+        ] {
+            let once = format_source(src);
+            assert_eq!(once, want, "输入 {src:?}");
+            assert_eq!(format_source(&once), once, "格式化必须幂等：{src:?}");
+        }
+    }
+
+    /// `timeout:` 后换行时不把两行合并（与 `then` / 段修饰符同一条约束）。
+    #[test]
+    fn partition_timeout_keeps_line_breaks() {
+        let src = "for i, x in E with 4 parts timeout:
+    Duration.seconds(2) {
+}
+";
+        assert_eq!(format_source(src), src);
     }
 
     /// A 方案的核心边界：只补 `<=` / `>=` 的空格，其余字节一律原样。

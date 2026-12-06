@@ -2535,6 +2535,13 @@ const MULTIWORD_HOVER: &[(&[Option<&str>], &str)] = &[
         &[Some("with"), None, Some("parts")],
         "分区循环（0004 / demos/02、0031 D7）：`for i, x in E with N parts` 把 E 连续切成 N 段。`i` 是**段号**（`0..N-1`），`x` 是当前元素，每个元素恰被一个段处理一次；除不尽时余数归靠前的段，N 大于元素数时后面的段为空。**P1 仍顺序执行**——并行只是执行器策略（`--jobs`），要到 P2 才真并行；当前版本 `--jobs` 只接受 1，`--jobs>1` 在解释器与两个后端都是明确报错（指向 0031，不静默按 1 跑）。体内禁用 `break` / `return` / `?` 传播 / 嵌套分区（都是编译期错误），`continue` 合法。跨段共享写只能用 `Cell` 或**按段号索引**的容器（`sum[i] = …`）；改外层 `var` 或按别的下标写会被 lint 拒绝。",
     ),
+    (
+        // 0031 D6：分区循环头的总预算是 `parts` 之后的上下文搭配。
+        // 排在 `with … parts` 之后：光标落在 with / parts 上仍先命中上一条说明，
+        // 只有 `timeout` 这个实词槽会落到这一条。
+        &[Some("parts"), Some("timeout")],
+        "分区循环的总时间预算（0031 D6）：`for i, x in E with N parts timeout: Duration.…` 给**整个循环**一个总预算，与 0030 D7 的 fetch 超时同口径，不按阶段拆分。超时即取消，是**运行时致命错误**（与「执行步数超限」同类，不是 Result；`line` 报 0）。`timeout` 是**上下文词而非关键字**：只在 `parts` 之后、紧跟 `:` 时成立，`Request.timeout` 这类字段名不受影响。当前只有解释器实现；C / LLVM 后端遇到带 `timeout:` 的分区循环会明确编译报错（0031:350 的分级：解释器 ✅ / C ❌ / LLVM ❌）。",
+    ),
 ];
 
 /// 多词固定搭配的 hover：命中返回（起点字节, 终点字节, markdown）。
@@ -3461,6 +3468,26 @@ mod nav_tests {
             multiword_hover(text, text.find("not").unwrap()).map(|(s, e, _)| (s, e)),
             Some((start, end))
         );
+    }
+
+    /// `parts timeout`：0031 D6 的分区循环总预算搭配，只有 `timeout` 这个实词抢 hover。
+    ///
+    /// 必须同时守住两条：`with … parts` 的原有范围不被它抢走（旧的通配槽仍盖住它），
+    /// 以及 `Request.timeout` 这类**字段名**不会被误认成搭配（它前面不是 `parts`）。
+    #[test]
+    fn multiword_hover_covers_parts_timeout_but_not_field_access() {
+        let text = "for i, x in arr with 3 parts timeout: Duration.seconds(1) {\n    print(x)\n}\n";
+        let (start, end, doc) = multiword_hover(text, text.find("timeout").unwrap())
+            .expect("parts timeout 应命中");
+        assert_eq!(&text[start..end], "parts timeout");
+        assert!(doc.contains("0031"), "{doc}");
+        // `parts` 仍归上一条 `with … parts`（表里在前），不被这条吞掉。
+        let parts = text.find("parts").unwrap();
+        let (pstart, pend, _) = multiword_hover(text, parts).expect("parts 应命中 with … parts");
+        assert_eq!(&text[pstart..pend], "with 3 parts");
+        // 字段访问 / 普通标识符不命中这条搭配。
+        let field = "let t = r.timeout\nprint(t)\n";
+        assert!(multiword_hover(field, field.find("timeout").unwrap()).is_none());
     }
 
     /// `with N parts`：实词（with / parts）命中整条，通配槽里的计数仍归普通符号。

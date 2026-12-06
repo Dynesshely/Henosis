@@ -2761,6 +2761,13 @@ impl<'a> Lowerer<'a> {
                     .first()
                     .ok_or_else(|| self.err(partition, "with N parts 缺少计数"))?;
                 let parts = self.lower_value(count)?;
+                // 0031 D6：`parts` 之后可选的 `timeout: <Duration>`。求值顺序与文本顺序
+                // 一致（0028）：E → N → timeout，三者在**进入段作用域之前**求值，
+                // 所以预算只算一次，不会每轮迭代重算，也不受段内绑定影响。
+                let timeout = match partition.children.get(1) {
+                    Some(node) => Some(self.lower_value(node)?),
+                    None => None,
+                };
                 self.push_scope();
                 let part_slot = if part_name.is_empty() {
                     // 单绑定形式：段号没有名字，但仍然要有一个槽承载它。
@@ -2776,6 +2783,7 @@ impl<'a> Lowerer<'a> {
                     item_slot: (item_slot, item_name),
                     iterable,
                     parts,
+                    timeout,
                     body,
                     origin: self.origin_of(node),
                 })
@@ -4662,11 +4670,15 @@ impl<'a> Lowerer<'a> {
                 Self::encode_value_names(iterable);
                 Self::encode_block_names(body);
             }
-            Stmt::Partition { part_slot, item_slot, iterable, parts, body, .. } => {
+            Stmt::Partition { part_slot, item_slot, iterable, parts, timeout, body, .. } => {
                 part_slot.1 = Self::encode_user_name(&part_slot.1);
                 item_slot.1 = Self::encode_user_name(&item_slot.1);
                 Self::encode_value_names(iterable);
                 Self::encode_value_names(parts);
+                // 0031 D6：`timeout:` 表达式里的用户名字同样要编码（与 iterable / parts 同一口径）
+                if let Some(timeout) = timeout {
+                    Self::encode_value_names(timeout);
+                }
                 Self::encode_block_names(body);
             }
             Stmt::Switch { arms, .. } => {
@@ -5214,11 +5226,15 @@ impl<'a> Lowerer<'a> {
             Stmt::Partition {
                 iterable,
                 parts,
+                timeout,
                 body,
                 ..
             } => {
                 Self::collect_value_stmts(iterable, out);
                 Self::collect_value_stmts(parts, out);
+                if let Some(timeout) = timeout {
+                    Self::collect_value_stmts(timeout, out);
+                }
                 Self::collect_block_stmts(body, out);
             }
             Stmt::Switch {

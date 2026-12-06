@@ -2644,9 +2644,20 @@ impl<'a> Generator<'a> {
                 item_slot,
                 iterable,
                 parts,
+                timeout,
                 body,
                 origin,
-            } => self.emit_partition(part_slot, item_slot, iterable, parts, body, origin),
+            } => {
+                // 0031:350 的三路分级：循环级 `timeout:` 是**级别 B**（解释器 ✅ / LLVM ❌）。
+                // 必须明确拒绝，不能静默忽略（否则用户以为有超时保护）。
+                if timeout.is_some() {
+                    return Err(
+                        "分区循环的 timeout: 只在解释器实现（ADR 0031 D6；0031:350 的分级是解释器 ✅ / C ❌ / LLVM ❌）：LLVM 后端不能生成它。请用 `henosis run` 运行，或去掉 timeout:"
+                            .to_string(),
+                    );
+                }
+                self.emit_partition(part_slot, item_slot, iterable, parts, body, origin)
+            }
             Stmt::Switch {
                 scrutinee, arms, ..
             } => self.emit_switch(scrutinee, arms, is_value),

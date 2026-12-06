@@ -564,6 +564,12 @@ pub enum Stmt {
         item_slot: (SymbolId, String),
         iterable: Value,
         parts: Value,
+        /// `timeout: <Duration>`：整个循环的**总预算**（0031 D6，与 0030 D7 的 fetch
+        /// 同口径，不拆阶段）。`None` = 不设预算，行为与 P2 第 4 步**逐字节一致**。
+        ///
+        /// 只有解释器落地；两个原生后端在 `Some(..)` 时**明确拒绝**（0031:350 的
+        /// 三路分级把「循环级 timeout」标成级别 B：解释器 ✅ / C ❌ / LLVM ❌）。
+        timeout: Option<Value>,
         body: Block,
         origin: Origin,
     },
@@ -1461,6 +1467,7 @@ mod tests {
             item_slot: (SymbolId(1), "x".to_string()),
             iterable: Value::Literal(Literal::Int(0)),
             parts: Value::Literal(Literal::Int(3)),
+            timeout: None,
             body: Block::default(),
             origin: Origin::default(),
         };
