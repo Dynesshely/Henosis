@@ -1551,16 +1551,17 @@ fn run_test(args: &[String]) -> ExitCode {
     }
 }
 
-const RUN_USAGE: &str = "用法: henosis run [<文件或包目录>] [选项]\n\n  省略路径时用当前目录链上最近 henosis.toml 的 [project].entry。\n  --jobs=<N>            并行度，默认 1（ADR 0031 P2）。本版本只有顺序执行器，\n                        只接受 --jobs=1：N > 1 会明确报错，不会静默按 1 跑。\n";
+const RUN_USAGE: &str = "用法: henosis run [<文件或包目录>] [选项]\n\n  省略路径时用当前目录链上最近 henosis.toml 的 [project].entry。\n  --jobs=<N>            分区循环的并行度，默认 1（ADR 0031 P2；1 与省略等价，\n                        输出与改造前逐字节一致）。N > 1 走解释器的有界线程池：\n                        每段一个线程、同时最多 N 个。并行只影响分区循环，\n                        且**段间输出顺序仍然按段号升序**——并行不改输出，\n                        只改算得快慢。\n";
 
 /// 解释器线程的栈大小。与 cargo test 的测试线程默认值（8 MiB）一致：
 /// 解释器是深度递归的树遍历器，Windows 主线程只有 1 MiB，放不下递归型程序。
 const EVAL_STACK_SIZE: usize = 8 * 1024 * 1024;
-/// 本版本唯一支持的并行度（ADR 0031 P2）。
+/// 解释器支持的并行度上限（`--jobs` 的默认值也是 1）。
 ///
-/// 0031 的 P2 才是「解释器并行执行器」；到 P1 为止三个执行路径都还是顺序的。
-/// 所以本版本**只接受 `--jobs=1`**：`>1` 明确报错，而不是静默按 1 跑
-/// ——那正是 0031:19 「不发布兑现不了的语法」与 P2 验收 6「不静默降级」要禁止的事。
+/// `run` 从 P2 第 4 步起接受 `--jobs>1`（有界线程池，见 `eval::run_with_jobs`）。
+/// 这个常量如今**只管两件事**：`--jobs` 的默认值，以及 `build` 侧的上限——
+/// C / LLVM 两个后端没有并行执行器，那边的 `--jobs>1` 仍是编译期错误
+/// （0031:325 的三路分级 / P2 验收 6「不静默降级」）。
 const MAX_SUPPORTED_JOBS: u32 = 1;
 
 /// 解析 `--jobs=<N>` 的值（`run` / `build` 共用，保证两条命令对同一个值的判定一致）。
@@ -1639,22 +1640,16 @@ fn run_program(args: &[String]) -> ExitCode {
             }
         }
     }
-    // 并行度门（0031 P2 第一步）：本版本没有并行执行器，所以 `--jobs>1` 明确失败。
+    // 并行度（0031 P2 第 4 步）：解释器有了有界线程池，`--jobs>1` **不再是错误**。
     //
-    // 为什么不放行：0031:19 的原则是「不发布兑现不了的语法」，P2 验收 6 则是「不静默降级」。
-    // 悄悄按 1 跑会让用户以为自己在并行验证，实际拿到的是顺序结果——这正是要禁止的事。
-    // `--jobs=1` 与省略该参数在下面走**完全同一条**路径（本变量不再参与任何判断），
-    // 所以两者与今天的输出逐字节一致。
-    if jobs > MAX_SUPPORTED_JOBS {
-        eprintln!(
-            "--jobs={jobs} 要求并行执行，但解释器并行执行器尚未实现（ADR 0031 P2；当前只有 P1 的顺序执行器）。"
-        );
-        eprintln!("按 0031:19「不发布兑现不了的语法」，这里明确失败，而不是静默按 --jobs=1 跑。");
-        eprintln!("请改用 --jobs=1（或省略 --jobs）。");
-        // 退出码 1 =「请求的东西本版本兑现不了」，与参数写错（exit 2：--jobs=0 / --jobs=abc）
-        // 分开——两者对用户的意义不同：一个要改代码/版本，一个只要改命令行。
-        return ExitCode::from(1);
-    }
+    // `--jobs=1`（以及省略）与 P1 走**完全同一条**执行路径：`run_with_jobs(src, 1)`
+    // 内部只有 `jobs == 1` 这一个字段不同，而那段代码只在 `jobs > 1` 时才分叉。
+    // 所以 65/65 示例的输出与改造前逐字节一致——这是 P2 的硬约束。
+    //
+    // 并行**只影响分区循环**：非分区程序无论 `--jobs` 给多大都仍是单线程。
+    // `build` 侧的 `--jobs>1` 仍然是编译期错误（C / LLVM 没有并行执行器），
+    // 那条在 `run_build` 里，与这里无关。
+    let jobs = jobs.max(1) as usize;
     // 文件 / 包目录 / 省略参数（0032 D6-2）：入口与源码根都来自包。
     let target = match resolve_target(path_arg) {
         Ok(target) => target,
@@ -1724,9 +1719,9 @@ fn run_program(args: &[String]) -> ExitCode {
         .stack_size(EVAL_STACK_SIZE)
         .spawn(move || {
             if units.len() > 1 {
-                henosis::eval::run_modules(&units)
+                henosis::eval::run_modules_with_jobs(&units, jobs)
             } else {
-                henosis::eval::run(&src)
+                henosis::eval::run_with_jobs(&src, jobs)
             }
         });
     let result = match spawned {

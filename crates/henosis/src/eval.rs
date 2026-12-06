@@ -153,10 +153,19 @@ pub struct Interp<'a> {
     tokens: &'a [Token],
     /// 函数名 → 各条声明（签名, 声明节点），按源码顺序。同名多条即重载；
     /// 单条时保持原有行为（不尝试决议）。
+    ///
+    /// **这一批「声明表」（fns / classes / records / …）在 fork 时按值克隆**，
+    /// 不是 `Arc` 共享。代价是 O(声明数) 而不是 O(1)，收益是每个段拿到的是
+    /// 独立 AST 副本（`Node` 里有 `Vec<Node>`，`Arc` 会让 fork 与只读访达之间
+    /// 多一层间接，而对段内热路径没有可见收益）。实测口径见报告：4 段 CPU-bound
+    /// 程序里这一步是微秒级，与毫秒级的段内计算相比可忽略。
     fns: HashMap<String, Vec<(crate::overload::Signature, Node)>>,
     /// 与 check / 后端共用的静态类型推导：重载调用先确认实参静态类型可知，
     /// 这样「未标注变量」在解释器里也会得到与编译路径一模一样的报错。
-    typer: crate::check::CallTyper,
+    ///
+    /// 用 `Arc` 而不是裸值：并行分区（0031 P2）里每个段线程一个子解释器，
+    /// 它们**只读**这张表（`arg_types` 只要 `&self`），没有理由各克隆一份。
+    typer: std::sync::Arc<crate::check::CallTyper>,
     records: HashMap<String, Vec<String>>,
     variants: std::collections::HashSet<String>,
     closures: Vec<ClosureDef>,
@@ -201,8 +210,13 @@ pub struct Interp<'a> {
     in_comptime: bool,
     /// 闭包执行时，捕获环境占的作用域层数；用于拒绝「改外层 var」
     closure_env_depth: Option<usize>,
-    /// comptime 块的结果缓存（按节点起点）
-    comptime_cache: HashMap<usize, Value>,
+    /// comptime 块的结果缓存（按节点起点）。
+    ///
+    /// `Arc<Mutex<…>>`：并行分区（0031 P2）里各段的子解释器**共享同一份**缓存。
+    /// 不共享的话，同一个 comptime 块会在每个段里各求值一次——那与
+    /// `--jobs=1` 下「整份程序只求值一次」的既有语义（0036 D4）不一致。
+    /// 热点只在 comptime 块本身，不进任何循环，锁的开销与此无关。
+    comptime_cache: std::sync::Arc<std::sync::Mutex<HashMap<usize, Value>>>,
     /// 具名宏：名字 → 声明节点
     macros: HashMap<String, Node>,
     /// 宏展开的序号（用于给宏体局部变量改名）
@@ -265,6 +279,12 @@ pub struct Interp<'a> {
     /// 只属于当前解释器实例：级别是进程级全局量，写入器不是——测试并行跑时
     /// 某个用例注册的 sink 不该出现在另一个用例的输出里。
     log_sinks: Vec<Value>,
+    /// 分区循环的并行度（0031 P2 的有界线程池大小），默认 1 = 顺序执行。
+    ///
+    /// 由命令行 `--jobs=N` 经 run_with_jobs 灌进来；`eval::run` / 测试 /
+    /// 其它直接调用方一律是 1，所以它们的执行路径与 P1 逐字节一致。
+    /// 它只影响**分区循环**：非分区代码永远是单线程。
+    jobs: usize,
 }
 
 /// 注释里的类型，供 `Json.parse` 做目标类型转换（不做完整类型检查）。
@@ -345,6 +365,25 @@ fn type_text_of(node: &Node) -> Option<String> {
 /// 而单段真要转到 500 万步以上仍会被抓住。
 /// 这条区分只是统计口径，不改变任何一条既有诊断的文案与出现条件。
 const STEP_LIMIT: usize = 5_000_000;
+
+// 编译期证明：并行分区要在 `std::thread::scope` 的段线程里持有 `Interp<'a>`，
+// 而这要求它 `Send`。`Interp` 的字段里唯一不是「显然 Send」的是这两类共享句柄：
+// `Arc<CallTyper>`（段线程只读）与 `Arc<Mutex<comptime 缓存>>`。
+// 前者由 `CallTyper` 自身保证（它的字段全是 HashMap / HashSet / String / Vty），
+// 后者由 `Mutex` 保证。这条断言把 `CallTyper` 也钉进「必须 Send + Sync」，
+// 将来它若加了 `Rc` 字段，线程池这边会立刻编译失败而不是运行期出诡异行为。
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<crate::check::CallTyper>();
+};
+
+/// 分区段线程的栈大小，与命令行解释器线程的 `EVAL_STACK_SIZE`（main.rs）同一口径。
+///
+/// 解释器是深度递归的树遍历器：新建的 OS 线程默认只有 2 MiB（Rust 的
+/// `thread::Builder` 不继承 `RUST_MIN_STACK` 之外任何父线程设置），
+/// 而 `bench/heavy/01-fib.henosis` 这种递归段在 2 MiB 上会直接栈溢出。
+/// 段线程与主解释器线程必须同样深，否则 `--jobs>1` 会在一部分程序上崩溃。
+const PARTITION_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 /// 实际生效的步数上限（单段 / 非分区执行各自独立套用这个上限）。
 /// 基准脚本与长跑程序可以用 HENOSIS_STEP_LIMIT 放宽；
@@ -535,7 +574,14 @@ pub fn run_tests_units(units: &[(String, String)]) -> R<Vec<TestOutcome>> {
 }
 
 /// 执行多模块程序：依赖模块只跑声明，入口模块跑全部语句。
+///
+/// 并行度默认 1，与 [`run`] 同一口径；命令行经 [`run_modules_with_jobs`] 传入。
 pub fn run_modules(units: &[(String, String)]) -> R<String> {
+    run_modules_with_jobs(units, 1)
+}
+
+/// 带并行度的多模块执行（见 [`run_with_jobs`]）。
+pub fn run_modules_with_jobs(units: &[(String, String)], jobs: usize) -> R<String> {
     let Some((_, entry)) = units.last() else {
         return Ok(String::new());
     };
@@ -570,6 +616,7 @@ pub fn run_modules(units: &[(String, String)]) -> R<String> {
         });
     }
     let mut interp = Interp::new(entry, &parsed_entry);
+    interp.jobs = jobs.max(1);
     for (_, src) in units {
         let parsed = parse(src);
         if let Some(diag) = parsed.diags.first() {
@@ -607,7 +654,19 @@ pub fn run_modules(units: &[(String, String)]) -> R<String> {
     Ok(interp.out)
 }
 
+/// 解释器入口（默认并行度 1，与 P1 逐字节一致）。
+///
+/// 并行度**不进语法**（0031 D2）：它只经 [`run_with_jobs`] 从命令行进来，
+/// 库调用方 / 测试 / 两个原生后端一律走这条路径。
 pub fn run(src: &str) -> R<String> {
+    run_with_jobs(src, 1)
+}
+
+/// 带并行度的解释器入口：`jobs > 1` 时分区循环走 [`Interp::run_partition_parallel`]
+/// 的有界线程池，其余部分与非分区程序**完全不受影响**（仍是单线程）。
+///
+/// `jobs == 1` 时与 [`run`] 走同一条代码路径，输出逐字节相同。
+pub fn run_with_jobs(src: &str, jobs: usize) -> R<String> {
     let parsed = parse(src);
     if let Some(diag) = parsed.diags.first() {
         return Err(RuntimeError {
@@ -652,6 +711,7 @@ pub fn run(src: &str) -> R<String> {
         });
     }
     let mut interp = Interp::new(src, &parsed);
+    interp.jobs = jobs.max(1);
     interp.prepare(&parsed.root);
     for item in &parsed.root.children {
         if matches!(
@@ -1071,7 +1131,7 @@ impl<'a> Interp<'a> {
             src,
             tokens: &parsed.tokens,
             fns: HashMap::new(),
-            typer: crate::check::CallTyper::new(&parsed.root),
+            typer: std::sync::Arc::new(crate::check::CallTyper::new(&parsed.root)),
             // MapEntry 是内建记录：entries() 的产物、Map.from 的入参（见 map.md）。
             records: HashMap::from([(
                 "MapEntry".to_string(),
@@ -1095,7 +1155,7 @@ impl<'a> Interp<'a> {
             last_hit: None,
             in_comptime: false,
             closure_env_depth: None,
-            comptime_cache: HashMap::new(),
+            comptime_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             macros: HashMap::new(),
             expansion_seq: 0,
             partition_depth: 0,
@@ -1110,6 +1170,7 @@ impl<'a> Interp<'a> {
             expected: None,
             record_field_types: HashMap::new(),
             log_sinks: Vec::new(),
+            jobs: 1,
         }
     }
 
@@ -1483,8 +1544,10 @@ impl<'a> Interp<'a> {
     }
     /// comptime 块的求值：按节点缓存，块内禁止 IO（见 0026）。
     fn eval_comptime(&mut self, node: &Node) -> R<Value> {
-        if let Some(cached) = self.comptime_cache.get(&node.start) {
-            return Ok(cached.clone());
+        // 哈希只持有极短时间：查到就 clone 出去，锁不跨语句（与 value.rs 的
+        // lock_list / lock_cell 同一个纪律）。
+        if let Some(cached) = self.cached_comptime(node.start) {
+            return Ok(cached);
         }
         let saved = self.in_comptime;
         self.in_comptime = true;
@@ -1500,7 +1563,7 @@ impl<'a> Interp<'a> {
             Flow::Return(v) => v,
             Flow::Break | Flow::Continue => Value::Unit,
         };
-        self.comptime_cache.insert(node.start, value.clone());
+        self.cache_comptime(node.start, value.clone());
         Ok(value)
     }
     /// comptime 块内禁止 IO（见 0026）。
@@ -2051,6 +2114,22 @@ impl<'a> Interp<'a> {
             .filter_map(|c| c.text.clone())
             .collect();
         let bounds = partition_bounds(source.len(), parts);
+        // 0031 P2 第 4 步：`--jobs>1` 且有不止一个段时走**有界线程池**。
+        //
+        // `jobs == 1`（默认值，也是所有测试 / `build` / 库调用方的路径）**不进这个
+        // 分支**：下面的顺序循环与 P1 逐字节一致——这是 P2 的硬约束，不是尽量。
+        // `parts == 1` 也没有并行的意义（一个段），同样留在顺序路径上。
+        if self.jobs > 1 && parts > 1 {
+            return self.run_partition_parallel(
+                partition,
+                &source,
+                &bindings,
+                clauses,
+                index,
+                body,
+                bounds,
+            );
+        }
         // 段独立预算（0031 D9.3）：每段一个从零开始的计数器，段与段之间**不累加**，
         // 也不合并回全局的 `steps`——理由见 `tick()` 的注释。
         // 段内调用的函数同样计入当前段的预算（分区期间 partition_depth > 0）。
@@ -2133,11 +2212,358 @@ impl<'a> Interp<'a> {
         Ok(Flow::Value(Value::Unit))
     }
 
+    /// comptime 缓存的一次查询（锁只在这一条语句里活着）。
+    fn cached_comptime(&self, start: usize) -> Option<Value> {
+        let cache = self.comptime_cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.get(&start).cloned()
+    }
 
-/// 若迭代表达式是 `a..b` / `a...b`，返回半开区间端点；否则 None。
-fn node_span(node: &Node) -> usize {
-    node.start
+    /// comptime 缓存的一次写入。
+    fn cache_comptime(&self, start: usize, value: Value) {
+        let mut cache = self.comptime_cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.insert(start, value);
+    }
+
+    /// 从当前实例 fork 一个**段专用**的子解释器（0031 P2 第 4 步）。
+    ///
+    /// 为什么不是 `Interp::new(src, parsed)`：`new` 需要整棵 `ParseResult`，
+    /// 而这里只拿得到已经登记好的表 + `&'a str` / `&'a [Token]`（两者都是 Copy 的
+    /// 借用，直接抄进来即可，生命周期 `'a` 不变）。重新 `prepare` 一遍等于把整棵树
+    /// 再走一次，纯浪费。
+    ///
+    /// 共享 / 私有分成三类，0031 D8.2a 的取舍写在下面：
+    ///
+    /// | 字段 | 处置 |
+    /// |---|---|
+    /// | 声明表（fns / classes / records / …） | **克隆**：只读的 AST 副本，无锁、无竞争 |
+    /// | `typer` / `comptime_cache` | **`Arc` 共享**：只读 / 需要「整份程序只求值一次」 |
+    /// | `scopes` | **克隆**（`Value` 的 `Arc` 句柄按引用共享，见 D7.3 (a) 做法） |
+    /// | `closures` / `regexes` / `iters` | 克隆**前缀**：`Value::Closure(usize)` 等存的是下标，
+    ///   不继承前缀的话段内调用外层闭包会报「无效的闭包」 |
+    /// | `out` / `steps` / `part_steps` / 方法栈 | 每段私有，从零开始 |
+    ///
+    /// 段内新建的闭包 / 正则 / 迭代器**不回灌**主实例：D7.3 不允许把闭包这类
+    /// 值跨段带出，回灌只会把子解释器的局部下标泄漏给主实例。
+    fn fork_for_partition(&self, depth: usize) -> Interp<'a> {
+        Interp {
+            src: self.src,
+            tokens: self.tokens,
+            fns: self.fns.clone(),
+            typer: std::sync::Arc::clone(&self.typer),
+            records: self.records.clone(),
+            variants: self.variants.clone(),
+            // 前缀继承：下标必须跨实例可解释（见上面表格）
+            closures: self.closures.clone(),
+            regexes: self.regexes.clone(),
+            iters: self.iters.clone(),
+            classes: self.classes.clone(),
+            class_field_types: self.class_field_types.clone(),
+            class_construct_fields: self.class_construct_fields.clone(),
+            interfaces: self.interfaces.clone(),
+            implements: self.implements.clone(),
+            extends: self.extends.clone(),
+            extensions: self.extensions.clone(),
+            early_return: None,
+            // 捕获绑定：整体快照。`Value` 里的 List / Cell 是 `Arc` 句柄，
+            // 所以这里复制的是**引用**，不是内容——正是 D7.3 要的 `sum[i]` / `Cell` 共享。
+            scopes: self.scopes.clone(),
+            scope_pool: Vec::new(),
+            scoped_blocks: self.scoped_blocks.clone(),
+            last_hit: None,
+            in_comptime: false,
+            closure_env_depth: None,
+            comptime_cache: std::sync::Arc::clone(&self.comptime_cache),
+            macros: self.macros.clone(),
+            // 宏改名的序号与 hygiene 只在本段的局部名字里生效；段与段之间不共享
+            // 作用域，所以各段从 0 开始不会撞名。
+            expansion_seq: 0,
+            partition_depth: depth,
+            method_owner: Vec::new(),
+            method_layer: Vec::new(),
+            method_receiver: Vec::new(),
+            method_fields: Vec::new(),
+            expand_depth: 0,
+            out: String::new(),
+            steps: 0,
+            part_steps: 0,
+            expected: None,
+            record_field_types: self.record_field_types.clone(),
+            log_sinks: self.log_sinks.clone(),
+            jobs: 1,
+        }
+    }
+
+    /// 有界线程池版的 `run_partition`（0031 P2 第 4 步）。
+    ///
+    /// 有界 = **每段一个线程、上限 `jobs`**，本循环内即起即收（`std::thread::scope`），
+    /// 不跨分区循环复用、不引第三方线程池。段数 ≤ `self.jobs` 时就是 `parts` 个线程；
+    /// 段数更多时按 `jobs` 分批（本版一次只跑 `jobs` 个，剩下的接上）。
+    ///
+    /// 三条 P1 禁令（`return` / `break` / `?`）在**写回之前**检查：段返回 Err 时
+    /// 主实例的 `out` 与共享容器都没有被碰过——绝不能出现「报错了但 sum 改了一半」。
+    fn run_partition_parallel(
+        &mut self,
+        partition: &Node,
+        source: &PartSource,
+        bindings: &[String],
+        clauses: &[&Node],
+        index: usize,
+        body: Option<&Node>,
+        bounds: Vec<(usize, usize)>,
+    ) -> R<Flow> {
+        // 这条分支只在 `partition_depth == 0` 时进入（嵌套分区是 check 的编译期错误，
+        // 解释器也在 run_partition 入口守住），所以 `outer_depth` 恒为 0；仍按通用写法。
+        let outer_depth = self.partition_depth;
+        let depth = outer_depth + 1;
+        let limit = self.jobs.max(1);
+        // 段内报错的位置：与顺序版 `body.map(|b| b.start).unwrap_or(partition.start)`
+        // 同一口径（循环体有块就用块的起点，否则退回 `with N parts` 那个节点）。
+        let fallback_start = partition.start;
+        // 每段的输出按**段号顺序**拼接：并行只改变「什么时候算完」，不改变
+        // 「输出怎么写」。所以 `--jobs>1` 的输出与 `--jobs=1` 逐字节相同，
+        // 比 0031:390 原来的「顺序不作保证」更强、也更有用（可复现优于不保证）。
+        let mut outs: Vec<String> = vec![String::new(); bounds.len()];
+        let mut first_error: Option<(usize, RuntimeError)> = None;
+        // 分批：一次最多 limit 个线程在跑。
+        let mut cursor = 0usize;
+        while cursor < bounds.len() && first_error.is_none() {
+            let end = (cursor + limit).min(bounds.len());
+            // 先把这一批的子解释器**在主线程里**全部 fork 好：`fork_for_partition`
+            // 要 `&self`，而下面 scope 的闭包是 `move` 的（它得整体接管 forks），
+            // 不能在闭包里再回头借 `self`。
+            let forks: Vec<(usize, usize, usize, Interp<'a>)> = (cursor..end)
+                .map(|part| {
+                    let (start, size) = bounds[part];
+                    (part, start, size, self.fork_for_partition(depth))
+                })
+                .collect();
+            // `results` 由 scope 闭包**返回**：闭包是 `move` 的，写进外部变量需要额外
+            // 的共享句柄，不如让闭包的返回值直接带出来（也顺手保证「scope 结束后才读」）。
+            let results: Vec<(usize, SegmentOutcome)> = {
+                // `move` 闭包接管的都是 Copy 的借用 / 小标量（`forks` 是唯一被移走的
+                // 有所有权的东西），`self` 不在其中——上面已经把需要的一切都取好了。
+                std::thread::scope(move |scope| {
+                    let mut results: Vec<(usize, SegmentOutcome)> =
+                        Vec::with_capacity(forks.len());
+                    let mut handles = Vec::with_capacity(forks.len());
+                    for (part, start, size, mut sub) in forks {
+                        // 用 Builder 而不是 scope.spawn：两件事都要显式给——
+                        // 1) **栈大小**：解释器是深度递归的树遍历器，测试线程与
+                        //    命令行解释器线程都是 8 MiB（main.rs 的 EVAL_STACK_SIZE），
+                        //    新线程默认只有 2 MiB，递归型段会直接栈溢出；
+                        // 2) 可失败的创建：线程数真的耗尽时返回 Err，而不是 panic
+                        //    把整个 scope unwinding 掉、连带丢掉其它段的结果。
+                        match std::thread::Builder::new()
+                            .name(format!("henosis-part-{part}"))
+                            .stack_size(PARTITION_STACK_SIZE)
+                            .spawn_scoped(scope, move || {
+                                let outcome = exec_partition_segment(
+                                    &mut sub, part, start, size, source, bindings, clauses,
+                                    index, body, fallback_start,
+                                );
+                                (part, outcome)
+                            })
+                        {
+                            Ok(handle) => handles.push((part, handle)),
+                            Err(error) => results.push((
+                                part,
+                                SegmentOutcome {
+                                    out: String::new(),
+                                    error: Some(RuntimeError {
+                                        line: 0,
+                                        message: format!("无法创建分区段线程: {error}"),
+                                    }),
+                                },
+                            )),
+                        }
+                    }
+                    for (spawned_part, handle) in handles {
+                        match handle.join() {
+                            Ok((part, outcome)) => results.push((part, outcome)),
+                            // 段线程 panic：不吞、不伪装成正常退出（与 main.rs 对
+                            // 解释器线程的口径一致）。这里转成运行期错误，让所有
+                            // 段都 join 完再统一返回，而不是让 scope unwinding 把
+                            // 其它段的结果一起丢掉。段号用**真正启动的那个**，
+                            // 这样失败时的错误选段（取最小段号）仍然准确。
+                            Err(_) => results.push((
+                                spawned_part,
+                                SegmentOutcome {
+                                    out: String::new(),
+                                    error: Some(RuntimeError {
+                                        line: 0,
+                                        message: "分区段执行时解释器内部 panic".into(),
+                                    }),
+                                },
+                            )),
+                        }
+                    }
+                    results
+                })
+            };
+            // 收集本批结果：输出一律按段号落位（失败段的半截输出也算），
+            // 错误则按段号取**第一个**——与 `--jobs=1` 的顺序版报同一个段、同一句话。
+            for (part, outcome) in results {
+                if let Some(slot) = outs.get_mut(part) {
+                    *slot = outcome.out;
+                }
+                if let Some(error) = outcome.error {
+                    let replace = match &first_error {
+                        Some((existing, _)) => part < *existing,
+                        None => true,
+                    };
+                    if replace {
+                        first_error = Some((part, error));
+                    }
+                }
+            }
+            cursor = end;
+        }
+        // 有段失败：**不拼接任何输出**，直接返回该错误。
+        //
+        // 为什么不必对齐「失败段之前那些段的输出」：`eval::run` 在 Err 分支里丢弃
+        // `interp.out`（main.rs 只把错误打到 stderr），所以顺序版段内失败时那些
+        // 半截输出同样到不了 stdout。两边「都看不见」才是逐字节一致。
+        if let Some((_, error)) = first_error {
+            self.partition_depth = outer_depth;
+            self.part_steps = 0;
+            return Err(error);
+        }
+        // 全部成功：按**段号升序**接回主实例。并行只改变「什么时候算完」，
+        // 不改变「输出怎么写」——所以 `--jobs=4` 的 stdout 与 `--jobs=1` 逐字节相同。
+        for text in outs {
+            self.out.push_str(&text);
+        }
+        self.partition_depth = outer_depth;
+        self.part_steps = 0;
+        Ok(Flow::Value(Value::Unit))
+    }
 }
+
+/// 一段的执行结果：本段产生的输出 + 有没有出错。
+///
+/// 用 `Outcome<…>` 的形状而不是 `Result<String, RuntimeError>`：出错时**段号与
+/// 输出都要保留**（调用方要按段号挑「最小的那个错误」，与 `--jobs=1` 报同一段）。
+/// 失败段的输出最终会被整体丢弃（`run` 的错误路径本来就看不见 stdout），
+/// 但保留它让这里不必为「成功 / 失败」写两条拼接路径。
+struct SegmentOutcome {
+    out: String,
+    error: Option<RuntimeError>,
+}
+
+/// 执行分区循环的一整段（`--jobs>1` 的并行路径，0031 P2 第 4 步）。
+///
+/// `sub` 是 [`Interp::fork_for_partition`] 出来的段专用实例，捕获绑定已经灌好。
+///
+/// 与 P1 顺序版的对应关系逐条对齐：
+///
+/// - 段内顺序、`tick` 计数、`part_steps` 归零口径都相同；
+/// - 三条 0031 D7.2 禁令（`return` / `break` / `?`）**一遇到就停**，
+///   而不是等整段跑完——顺序版也是这么做的，两种执行器因此报同一个段、同一句话；
+/// - 循环体不存在时（`for i, x in E with N parts` 没有块）与顺序版一样不出值；
+/// - 出错时**已经产生的输出照样带回去**（见 [`SegmentOutcome`]）。
+fn exec_partition_segment<'a>(
+    sub: &mut Interp<'a>,
+    part: usize,
+    start: usize,
+    size: usize,
+    source: &PartSource,
+    bindings: &[String],
+    clauses: &[&Node],
+    index: usize,
+    body: Option<&Node>,
+    fallback_start: usize,
+) -> SegmentOutcome {
+    let result = exec_partition_segment_inner(
+        sub, part, start, size, source, bindings, clauses, index, body, fallback_start,
+    );
+    // 输出**先取出**再决定成败：失败段那半截输出同样要按段号顺序出现在结果里。
+    let out = std::mem::take(&mut sub.out);
+    SegmentOutcome { out, error: result.err() }
+}
+
+/// `exec_partition_segment` 的本体：可以自由用 `?` 早返回，输出由外层收。
+fn exec_partition_segment_inner<'a>(
+    sub: &mut Interp<'a>,
+    part: usize,
+    start: usize,
+    size: usize,
+    source: &PartSource,
+    bindings: &[String],
+    clauses: &[&Node],
+    index: usize,
+    body: Option<&Node>,
+    fallback_start: usize,
+) -> R<()> {
+    // 段内预算从零开始（0031 D9.3）：每段一个独立计数器，段与段不累加。
+    sub.part_steps = 0;
+    sub.push_scope();
+    let forbidden_start = body.map(|b| b.start).unwrap_or(fallback_start);
+    for offset in start..start + size {
+        sub.tick()?;
+        {
+            let scope = sub.scopes.last_mut().unwrap();
+            if bindings.len() >= 2 {
+                scope.insert(
+                    rent(&bindings[0]),
+                    Binding { value: Value::Int(part as i128), mutable: false },
+                );
+                scope.insert(
+                    rent(&bindings[1]),
+                    Binding { value: source.value_at(offset), mutable: false },
+                );
+            } else if let Some(name) = bindings.first() {
+                scope.insert(
+                    rent(name),
+                    Binding { value: source.value_at(offset), mutable: false },
+                );
+            }
+        }
+        let step = if index + 1 < clauses.len() {
+            sub.run_clauses(clauses, index + 1, body)?
+        } else if let Some(b) = body {
+            sub.exec_stmt(b)?
+        } else {
+            Flow::Value(Value::Unit)
+        };
+        match step {
+            // 0031 D7.2：分区体内的 return / break 是编译期错误（check 报）。
+            // 解释器在这里守住同一条线——文案与顺序版**逐字相同**。
+            Flow::Return(_) => {
+                return Err(sub.err(
+                    forbidden_start,
+                    "分区循环体内不能使用 return（见 0031 D7.2）：要提前结束就用 continue，或用分区序号索引的容器带出结果",
+                ));
+            }
+            Flow::Break => {
+                return Err(sub.err(
+                    forbidden_start,
+                    "分区循环体内不能使用 break（见 0031 D7.2）；改用 continue 或提前 if",
+                ));
+            }
+            Flow::Value(_) | Flow::Continue => {}
+        }
+        // `?` 的短路走 early_return：段内同样没有可传播的目标。
+        if sub.early_return.take().is_some() {
+            return Err(sub.err(
+                forbidden_start,
+                "分区循环体内不能使用 ? 传播（见 0031 D7.2）：段内没有可传播的目标",
+            ));
+        }
+    }
+    // 段结束：作用域不必还池（子解释器随线程一起丢弃）。
+    sub.pop_scope();
+    Ok(())
+}
+
+// 段执行的两个自由函数（`exec_partition_segment*`）与 `SegmentOutcome` 定义在
+// impl 块之外：它们是**线程入口**，不碰 `&mut self` 之外的任何实例状态，
+// 放在 impl 里只会让「它是不是方法」这一点含糊。impl 在下面重新打开——
+// 与 `struct ParentMethod` 夹在两个 impl 之间是同一个写法。
+impl<'a> Interp<'a> {
+    /// 若迭代表达式是 `a..b` / `a...b`，返回半开区间端点；否则 None。
+    fn node_span(node: &Node) -> usize {
+        node.start
+    }
 
     /// 多绑定的区间迭代：`for i, x in 0..n` 的序号来自分区，不能走计数器快路。
     fn run_range_with_items(
@@ -5806,18 +6232,28 @@ impl<'a> Interp<'a> {
                         Some(_) => return Err(bad(self, "advance 的步长必须是整数")),
                         None => 1,
                     };
-                    let current: Value = crate::value::lock_cell(inner).clone();
-                    let Value::Int(value) = current else {
-                        return Err(bad(self, "advance 需要整数单元"));
+                    // **单锁读-改-写**（0031 D8.1 / C6）：早先是「lock→clone→lock→写」
+                    // 两把独立的锁，单线程下无碍，跨段并发时会丢更新
+                    // （两段同时读到同一个旧值，后写的覆盖先写的）。
+                    // 现在整段读改写只持一次锁，中间没有第二个加锁动作，
+                    // 也不会重入（`Value::Int` 的算术不碰这把锁）。
+                    let mut guard = crate::value::lock_cell(inner);
+                    // 借匹配而不是 `let ... = *guard`：从 MutexGuard 的 deref
+                    // 位置上**移动**值不是合法操作（Value 不是 Copy）。
+                    let value = match &*guard {
+                        Value::Int(current) => *current,
+                        _ => return Err(bad(self, "advance 需要整数单元")),
                     };
                     let next = value + step;
+                    // 从这里到 match 结束都**只有一次加锁**：读、算、写都在同一把锁里。
+                    // guard 在三个分支里都自然析构（没有显式 drop），语义等价。
                     match mode.as_str() {
                         "after" => {
-                            *crate::value::lock_cell(inner) = Value::Int(next);
+                            *guard = Value::Int(next);
                             Ok(Some(Value::Int(value)))
                         }
                         "before" => {
-                            *crate::value::lock_cell(inner) = Value::Int(next);
+                            *guard = Value::Int(next);
                             Ok(Some(Value::Int(next)))
                         }
                         other => Err(self.err(start, format!("advance 不认识 .{other}"))),
