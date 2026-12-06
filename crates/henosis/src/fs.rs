@@ -415,7 +415,8 @@ fn byte_list_of(value: &Value) -> Result<Vec<u8>, &'static str> {
     let Value::List(shared) = value else {
         return Err("必须是字节列表 List<Integer>");
     };
-    let items = shared.borrow();
+    // 快照先落地：锁不跨语句（下面逐元素校验并可能多次早退）。
+    let items: Vec<Value> = crate::value::lock_list(&shared).clone();
     let mut out: Vec<u8> = Vec::with_capacity(items.len());
     for item in items.iter() {
         let Value::Int(n) = item else {
