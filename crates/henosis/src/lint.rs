@@ -353,6 +353,19 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
     //    允许：以分区序号索引的写入（sum[i] = …，0005:85 的正规带出方式）、
     //    Cell 的 jump / advance（不是赋值语句，天然不会被这里扫到）、
     //    段内自己声明的局部变量。
+    //
+    // 0031:390 另有一条「分区循环内的输出顺序不作保证（`--jobs>1` 时 `print` 交错）」——
+    // **这里有意不做**，因为它的适用条件 `lint` 根本拿不到：
+    //
+    // - 前提是 `--jobs>1`，而 `lint` 只有源码、没有 CLI 上下文；并行度不在语法树里，
+    //   也不在 `henosis.toml` 里（0031 把默认值钉成 1）。硬做成「只要用了分区循环就提示」等于
+    //   对每个走默认顺序执行的程序都说「输出顺序不作保证」——与事实相反，是假警报。
+    // - 它会立刻打破 lint 基线：`examples/runnable/37-loop-control.henosis:17` 就是分区循环，
+    //   加一条就从 3 条变 4 条，而基线（3 条 `comptime/cache-shared`）被 AGENTS.md §七钉住。
+    //
+    // 现阶段这条提醒写在 `henosis run --help`（RUN_USAGE）里：那里知道 `--jobs` 的语义。
+    // P2 执行器落地、`--jobs` 真的可大于 1 之后，正确的落点是**运行期**在首段启动时提示一次
+    // （只有那时才知道并行度是否 > 1），而不是编译期的 lint。
     for (start, message) in partition_shared_writes(&parsed.root) {
         let byte = parsed.tokens.get(start).map(|t| t.start).unwrap_or(0);
         out.push(Diagnostic {
