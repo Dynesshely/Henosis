@@ -29,6 +29,17 @@ pub fn lock_cell(shared: &SharedCell) -> MutexGuard<'_, Value> {
     shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+// 编译期证明：`Token` 是 `Send + Sync`。
+//
+// 0031 P2 第 4 步的并行分区把 `&'a [Token]` 借给段线程（`Interp` 持有它），
+// scoped thread 的闭包因此要求它 `Sync`。`Token` 是 `Copy` 的纯数据
+// （`TokenKind` + 两个 `usize`），**但 `Copy` 不等于 `Sync`**——
+// 这个断言机检这一点，任何一个字段将来变成 `Cell` / 裸指针都会在这里失败。
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<crate::lexer::Token>();
+};
+
 #[derive(Clone)]
 pub enum Value {
     Null,
