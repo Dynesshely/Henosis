@@ -331,13 +331,18 @@ record Tls {
 
 | 能力 | 解释器 | C | LLVM | 级别 | 卡点 |
 |---|---|---|---|---|---|
-| `Url.parse` / `join` / `query` / `queryAll` | P1 可做 | ❌ | ❌ | **B** | 需「返回位置 `Result<记录>`」+ `Url` 的 `Integer?` 字段（记录可空字段） |
-| `Header.get` / `getAll` / `with` / `set` | P1 可做 | ❌ | ❌ | **B** | 需记录持有 `List<HeaderEntry>`（嵌套记录字段） |
-| `Request` / `Response` / `Tls` 构造 | P1 可做 | ❌ | ❌ | **B** | 同上的记录形状；`List<Byte>` 字段 |
-| `NetError` 记录构造 + 字段读 | ✅（t04） | ✅ 记录可构造 | ✅ | **A** | 仅需后端把「`Err(记录)`」按 `NetError` 表示；`message()` 需要内建 |
+| **`Result<记录, JsonError>` 的载荷绑定**（任何 ADR 的返回位置记录） | ✅ | ✅ `07a073e` | ✅ `07a073e` | **B ✅ 已落地** | 曾经两后端都把载荷兜成 `hi_int`。根因是「登记表只覆盖一种输入」：`slot_record_result` 只在 `Json.parse` 带类型标注时写，于是**内联被匹配值与普通函数返回的槽都落空**。修法：两条路都回退到声明类型（C 的 `value_mir_ty` / LLVM 的 `record_ok_name`），不另立判据 |
+| `Url.parse` / `join` / `query` / `queryAll` | P1 可做 | ❌ | ❌ | **B** | 「返回位置 `Result<记录>`」**已解锁**（见上一行）。剩下的卡点是**跨 C ABI 传记录**：`Url` 有 4 个 `Option` 字段（`userinfo` / `port` / `query` / `fragment`），`henosis-rt` 今天 47 个 C ABI 全是标量进出，没有「返回记录」的形态。要么新增`hi_url` 聚合 + `rt_url_*`，要么先把 `Option` 字段的 ABI 定下来 |
+| `Header.get` / `getAll` / `with` / `set` | P1 可做 | ❌ | ❌ | **B** | 需记录持有 `List<HeaderEntry>`（嵌套记录字段）。**记录作字段已可用**（`b1-nested` 三路一致），但**记录持有列表**要 `hi_rlist` 的元素类型登记——与 0031 的容器嵌套那条线同源 |
+| `Request` / `Response` / `Tls` 构造 | P1 可做 | ❌ | ❌ | **B** | 同上；另需 `List<Byte>` 字段的 ABI |
+| `NetError` 记录构造 + 字段读 | ✅（t04） | ✅ 记录可构造 | ✅ | **A** | `Err(记录)` 已在 `bind_payload` 的 `record_ok` 分支覆盖（Err 载荷是 `hi_json_error`，与 Ok 记录载荷走同一处） |
 | `e.message()` 在 `NetError` 上 | ❌（u01） | ❌ | ❌ | **A→B** | L2：内建分派，三处同步（解释器 / check / 两后端） |
 | `fetch` / `resolve` / `stream` | P1/P3 可做 | ❌ | ❌ | **C** | 后端没有 HTTP/TLS 运行时，也不生成网络调用（实测 `C 后端未知的静态方法 Net.get`） |
 | `Net.get` 等过渡别名 | P1 保留 | ❌ | ❌ | **C** | 实测 `C 后端未知的静态方法 Net.get`（y02 构建） |
+
+> **2026-12-07 注记**：第一行那个 B 级卡点（返回位置 `Result<记录>`）已落地，但它**不足以**把
+> `Url.parse` 带进原生后端——剩下的是「记录跨 C ABI」这一层，属于 `henosis-rt` 的 ABI 扩张，
+> 不是记录与载荷的表示问题。所以 `Url.*` 仍是 B 级未完成，卡点已改写。
 
 分级口径：
 
