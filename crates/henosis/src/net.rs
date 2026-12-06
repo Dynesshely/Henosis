@@ -631,18 +631,21 @@ pub fn header_entries(value: &Value) -> Option<Vec<(String, String)>> {
                 .map(|(_, value)| value)?;
             match entries {
                 Value::Null | Value::Unit => Some(Vec::new()),
-                Value::List(shared) => Some(
-                    shared
-                        .borrow()
-                        .iter()
-                        .filter_map(|entry| {
-                            Some((
-                                text_of(record_field(entry, "name"))?,
-                                text_of(record_field(entry, "value"))?,
-                            ))
-                        })
-                        .collect(),
-                ),
+                Value::List(shared) => {
+                    // 快照先落地：闭包里要读每条记录，锁不能跨语句。
+                    let entries: Vec<Value> = crate::value::lock_list(shared).clone();
+                    Some(
+                        entries
+                            .iter()
+                            .filter_map(|entry| {
+                                Some((
+                                    text_of(record_field(entry, "name"))?,
+                                    text_of(record_field(entry, "value"))?,
+                                ))
+                            })
+                            .collect(),
+                    )
+                }
                 _ => None,
             }
         }
@@ -896,7 +899,7 @@ pub fn method(receiver: &Value, name: &str, args: &[Value]) -> Option<Result<Val
             "text" => Some(Ok(response_text(receiver))),
             "bytes" => {
                 let bytes = match record_field(receiver, "bodyBytes") {
-                    Value::List(shared) => shared.borrow().clone(),
+                    Value::List(shared) => crate::value::lock_list(&shared).clone(),
                     _ => Vec::new(),
                 };
                 Some(Ok(ok(Value::list(bytes))))
@@ -916,14 +919,17 @@ pub fn method(receiver: &Value, name: &str, args: &[Value]) -> Option<Result<Val
 /// r.text() -> Result<String, NetError>：严格 UTF-8，不再做有损替换（0030 D5.2）。
 fn response_text(receiver: &Value) -> Value {
     let bytes: Vec<u8> = match record_field(receiver, "bodyBytes") {
-        Value::List(shared) => shared
-            .borrow()
-            .iter()
-            .filter_map(|item| match item {
-                Value::Int(byte) if (0..=255).contains(byte) => Some(*byte as u8),
-                _ => None,
-            })
-            .collect(),
+        Value::List(shared) => {
+            // 快照先落地：闭包里要遍历，锁不能跨语句。
+            let items: Vec<Value> = crate::value::lock_list(&shared).clone();
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::Int(byte) if (0..=255).contains(byte) => Some(*byte as u8),
+                    _ => None,
+                })
+                .collect()
+        }
         _ => Vec::new(),
     };
     let url_text = Url::from_value(record_field(receiver, "url"))
@@ -1165,7 +1171,7 @@ pub fn fetch(request: &Value) -> Value {
     };
     let body_bytes_present = match request_field(fields, "bodyBytes") {
         Value::Null | Value::Unit => false,
-        Value::List(shared) => !shared.borrow().is_empty(),
+        Value::List(shared) => !crate::value::lock_list(&shared).is_empty(),
         _ => {
             return net_error(
                 "protocol",
@@ -1511,7 +1517,7 @@ mod tests {
         let all = call_header(&header, "getAll", &[Value::Str("set-cookie".into())]);
         match all {
             Value::List(shared) => {
-                let items = shared.borrow();
+                let items: Vec<Value> = crate::value::lock_list(&shared).clone();
                 assert_eq!(items.len(), 2);
                 assert_eq!(items[0], Value::Str("a=1".into()));
                 assert_eq!(items[1], Value::Str("b=2".into()));
@@ -1645,7 +1651,7 @@ mod tests {
         let all = call_header(&headers, "getAll", &[Value::Str("set-cookie".into())]);
         match all {
             Value::List(shared) => {
-                let items = shared.borrow();
+                let items: Vec<Value> = crate::value::lock_list(&shared).clone();
                 assert_eq!(items.len(), 2);
                 assert_ne!(items[0], items[1]);
             }
@@ -1672,7 +1678,7 @@ mod tests {
         let bytes = method(&response, "bytes", &[]).unwrap().unwrap();
         match response_of(bytes) {
             Value::List(shared) => {
-                let items = shared.borrow();
+                let items: Vec<Value> = crate::value::lock_list(&shared).clone();
                 let raw: Vec<i128> = items
                     .iter()
                     .map(|item| match item {

@@ -727,9 +727,13 @@ fn from_value_at(value: &Value, path: String, depth: usize) -> Result<Json, Json
         Value::Ast(text) => Json::Str(text.clone()),
         Value::Json(tree) => (**tree).clone(),
         Value::JsonError(info) => Json::Str(info.message.clone()),
-        Value::Cell(inner) => from_value_at(&inner.borrow(), path, depth + 1)?,
+        Value::Cell(inner) => {
+            // 快照先落地：from_value_at 是递归的，锁不能跨语句。
+            let deref: Value = crate::value::lock_cell(inner).clone();
+            from_value_at(&deref, path, depth + 1)?
+        }
         Value::List(shared) => {
-            let items = shared.borrow();
+            let items: Vec<Value> = crate::value::lock_list(shared).clone();
             let mut out = Vec::with_capacity(items.len());
             for (index, item) in items.iter().enumerate() {
                 out.push(from_value_at(item, push_pointer(&path, &index.to_string()), depth + 1)?);
@@ -1002,14 +1006,15 @@ fn to_json(value: &Value, depth: usize) -> Result<Json, String> {
         // 语法片段没有结构化表示，按文本序列化（见 0026）
         Value::Ast(text) => Json::Str(text.clone()),
         // 共享单元没有结构化表示，按内部值序列化
-        Value::Cell(inner) => to_json(&inner.borrow(), depth + 1)?,
-        Value::List(shared) => Json::Arr(
-            shared
-                .borrow()
-                .iter()
-                .map(|v| to_json(v, depth + 1))
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
+        Value::Cell(inner) => {
+            // 快照先落地：to_json 是递归的，锁不能跨语句。
+            let deref: Value = crate::value::lock_cell(inner).clone();
+            to_json(&deref, depth + 1)?
+        }
+        Value::List(shared) => {
+            let items: Vec<Value> = crate::value::lock_list(shared).clone();
+            Json::Arr(items.iter().map(|v| to_json(v, depth + 1)).collect::<Result<Vec<_>, _>>()?)
+        }
         Value::Map(entries) => Json::Obj(
             entries
                 .iter()
