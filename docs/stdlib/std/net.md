@@ -127,6 +127,16 @@ fn main() {
 C / LLVM 没有 HTTP/TLS 运行时。`fetch` / `Url.*` / `Header.*` / `Request` / `Response` / `Tls` / `NetError`
 在**编译期**明确报错，文案指向 [0030](../decisions/0030-net-api.md)，不生成网络调用、不静默降级（0030 D8 的 C 级）。
 
+**2026-12-07 现状细分**（`07a073e` 之后）：
+
+| 缺口 | 还剩什么 |
+|---|---|
+| 「返回位置 `Result<记录>`」 | ✅ **已落地**。`switch make() { Ok(e) => e.field }` 与 `let r = make()` + `switch r` 两种形态三路一致；以前两后端都把 `e` 兜成整数 |
+| `Url.*` | 卡点从「返回位置记录」变成**「记录跨 C ABI」**：`Url` 有 4 个 `Option` 字段，而 `henosis-rt` 今天全是标量进出，没有「返回记录」的形态 |
+| `Header.*` / `Request` / `Response` | 需**记录持有列表**（`List<HeaderEntry>` / `List<Byte>`），与容器嵌套那条线同源 |
+
+也就是说：**解释器侧已完整；原生侧的第一道门（记录载荷）开了，第二道门（记录跨 ABI）还没开。**
+
 ### 实测工具
 
 探针与本地回显服务不入库（工作区 `.meta/dynesshely/henosis/probes/`）：200 / 404 / 302、双 `Set-Cookie`、
