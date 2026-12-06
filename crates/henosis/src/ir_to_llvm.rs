@@ -10340,16 +10340,45 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
-    /// 被匹配值若是「Ok 载荷是记录」的结果槽，返回那个记录名。
+    /// 被匹配值是「Ok 载荷是记录」的结果时，返回那个记录名。
     ///
-    /// 只认 `Load(Slot)`：目标记录来自声明注解（`prepare_record_results`），
-    /// 中间表达式（`Json.parse(...)` 直接进 switch）看不出记录名——那种形态
-    /// 载荷按普通结果聚合绑定，不在这里猜。与 C 侧 `match_record_ok` 同口径。
+    /// 两个来源，**同一个判据**（`record_ok_name`）：
+    /// 1. 槽读取 —— 查 `slot_record_ok` 那张声明注解表（`prepare_record_results`）；
+    /// 2. **非槽读取**（`switch make() { Ok(e) => e.msg }`，被匹配值是函数调用）——
+    ///    表里没有，但 `mir.functions[].ret` 就是那个声明事实。
+    ///
+    /// 第 2 条以前没有，注释当时的说法是「中间表达式看不出记录名、不在这里猜」。
+    /// 但用户函数的返回类型是**写死在 MIR 里的**，不是猜——与 C 侧
+    /// `scrutinee_ok_ty` 复用 `value_mir_ty` 是同一条理由。
+    /// 缺它的后果：`Ok(e)` 的 `e` 兜成 i64，取字段报
+    /// 「基座类型 i64 不是记录 / 类」。
     fn scrutinee_record_ok(&self, scrutinee: &Value) -> Option<String> {
-        match scrutinee {
-            Value::Load(crate::ir::Place::Slot(slot)) => self.slot_record_ok.get(&slot.0).cloned(),
-            _ => None,
+        // 槽：登记表优先，查不到再回退到 `slot_mir_types`（那张表只有
+        // `Json.parse` 带类型标注时才写，普通函数返回的 `Result<记录, JsonError>`
+        // 不在里面）。两条路用的是同一个判据 `record_ok_name`。
+        if let Value::Load(crate::ir::Place::Slot(slot)) = scrutinee {
+            if let Some(record) = self.slot_record_ok.get(&slot.0) {
+                return Some(record.clone());
+            }
+            return self
+                .slot_mir_types
+                .get(&slot.0)
+                .and_then(|ty| record_ok_name(ty, self.mir));
         }
+        // 非槽读取（`switch make() { … }`）：用户函数的返回类型写在 MIR 里，不是猜。
+        if let Value::Call {
+            callee: crate::ir::Callee::Function { name, .. },
+            ..
+        } = scrutinee
+        {
+            return self
+                .mir
+                .functions
+                .iter()
+                .find(|function| &function.name == name)
+                .and_then(|function| record_ok_name(&function.ret, self.mir));
+        }
+        None
     }
 
     /// 值位置的 `switch`（`let v = switch … { … }`）。

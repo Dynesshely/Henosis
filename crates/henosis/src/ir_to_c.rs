@@ -8072,26 +8072,57 @@ impl Generator {
                 Box::new(crate::ir::Ty::Named("TimeError".to_string())),
             ));
         }
-        let Value::Load(Place::Slot(slot)) = scrutinee else {
-            return None;
-        };
-        if self.slot_duration_result.contains(&slot.0) {
-            return Some(crate::ir::Ty::Result(
-                Box::new(crate::ir::Ty::Named("Duration".to_string())),
-                Box::new(crate::ir::Ty::Named("TimeError".to_string())),
-            ));
+        // **不只认槽**：`switch r { … }` 与 `switch make() { … }` 是同一件事的两种写法。
+        // 以前这里 `let Value::Load(Place::Slot(slot)) = scrutinee else { return None }`，
+        // 于是内联的被匹配值（函数调用）拿不到声明类型，`Ok(e)` 的 `e` 被兜成 `hi_int`：
+        // C 侧生成 `hi_print_int(e.msg)`，clang 报「base type 'hi_int' is not a
+        // structure or union」；LLVM 侧报「基座类型 i64 不是记录」。
+        //
+        // `value_mir_ty` 本来就是「槽查快照 + 用户函数调用查返回类型」的同一条判据，
+        // 复用它可以覆盖两种写法，且不新造表达式类型推断。
+        if let Value::Load(Place::Slot(slot)) = scrutinee {
+            if self.slot_duration_result.contains(&slot.0) {
+                return Some(crate::ir::Ty::Result(
+                    Box::new(crate::ir::Ty::Named("Duration".to_string())),
+                    Box::new(crate::ir::Ty::Named("TimeError".to_string())),
+                ));
+            }
         }
-        let ty = self.slot_mir_types.get(&slot.0)?;
-        Some(ty.clone())
+        self.value_mir_ty(scrutinee).cloned()
     }
 
-    /// 被匹配值的槽如果是「Ok 载荷是记录」的结果（`Result<记录, JsonError>`），
-    /// 返回那个记录名——载荷绑定要看它选 `.obj`。
+    /// 被匹配值是「Ok 载荷是记录」的结果时，返回那个记录名——载荷绑定要看它选 `.obj`。
+    ///
+    /// 两个来源，**同一个判据**（`record_result_target`）：
+    ///
+    /// 1. 槽读取（`switch r { … }`，`r` 是 `let r = f()` 或形参）：查
+    ///    `slot_record_result` 那张登记表（`Stmt::Decl` 与形参两条路都往里写）。
+    /// 2. **非槽读取**（`switch make() { Ok(e) => e.msg }`，被匹配值是函数调用）：
+    ///    表里查不到，但**声明类型**仍在手边——`scrutinee_ok_ty` 给的就是它。
+    ///
+    /// 第 2 条以前没有，于是 `switch make() { Ok(e) => print(e.msg) }` 两后端都把
+    /// `e` 兜成 `hi_int`：C 侧生成 `hi_print_int(e.msg)`、clang 报
+    /// `member reference base type 'hi_int' is not a structure or union`；
+    /// LLVM 侧报「基座类型 i64 不是记录」。**`Result<记录, JsonError>` 与
+    /// `Result<记录, Text>` 都中**——所以这不是「错误类型不对」，
+    /// 是「被匹配值的形状没覆盖」。
+    ///
+    /// 与 `note_record_result_of_ty` 同一件事的第三种来源写法：那里是**形参**，
+    /// 这里是**内联的被匹配值**。判据不另写一份。
     fn match_record_ok(&self, scrutinee: &Value) -> Option<String> {
-        match scrutinee {
-            Value::Load(Place::Slot(slot)) => self.slot_record_result.get(&slot.0).cloned(),
-            _ => None,
+        // 登记表优先（`Json.parse` 的执行期登记最具体），查不到再按**声明类型**判。
+        // 两条路最终用的是同一个判据 `record_result_target`——登记表只是它的一个更早的
+        // 快照，不是另一套规则。
+        //
+        // 槽读取**也要回退**：`let r = make()` 的槽不在 `slot_record_result` 里
+        // （那张表只有 `Json.parse` 带类型标注时才写），回退到 `slot_mir_types`。
+        if let Value::Load(Place::Slot(slot)) = scrutinee {
+            if let Some(record) = self.slot_record_result.get(&slot.0) {
+                return Some(record.clone());
+            }
         }
+        self.scrutinee_ok_ty(scrutinee)
+            .and_then(|ty| self.record_result_target(&ty))
     }
 
     /// switch 分支的载荷绑定（`Ok(v)` / `Err(e)`）：返回那一行 C 声明，并登记名字与类型。
