@@ -1,0 +1,8 @@
+let a: Map<Text, Integer> = { "a": 1, "b": 2 }
+let b: Map<Text, Integer> = { "a": 1, "b": 2 }
+let c: Map<Text, Integer> = { "a": 1, "b": 3 }
+let d: Map<Text, Integer> = { "b": 2, "a": 1 }
+print(a == b)
+print(a == c)
+print(a == d)
+print(a != c)
