@@ -1,0 +1,8 @@
+let h = Header()
+let h2 = h.with("Content-Type", "text/plain")
+print(h2.get("content-type"))
+let h3 = h.with("X", "1").with("X", "2")
+print(h3.getAll("x"))
+print(h3.get("x"))
+print(h3.length)
+print(h.with("X", "1").set("X", "9").get("x"))
