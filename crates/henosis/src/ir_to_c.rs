@@ -3131,6 +3131,50 @@ impl Generator {
                         }
                     }
                 }
+                // **Result 的结构相等**（`Ok(1) == Ok(1)`）：先比变体、再比载荷。
+                //
+                // 覆盖 `hi_result`（标量载荷）与 `hi_ilist_result`（`List<Integer>`）。
+                // **记录载荷的 `hi_result` 明确拒绝**：`.obj` 是装箱指针，比指针是错值。
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if let (Some(left_ty), Some(right_ty)) =
+                        (self.value_ctype_opt(left), self.value_ctype_opt(right))
+                    {
+                        if left_ty == right_ty {
+                            let function = match left_ty.as_str() {
+                                "hi_result" => Some("hi_result_equal"),
+                                "hi_ilist_result" => Some("hi_ilist_result_equal"),
+                                _ => None,
+                            };
+                            if let Some(function) = function {
+                                // 记录载荷的 `hi_result`（`.obj` 非空）不能比：
+                                // 判据是「这个槽登记为记录载荷」——与打印那条同一张表。
+                                if left_ty == "hi_result" {
+                                    let record_payload = match &**left {
+                                        Value::Load(Place::Slot(slot)) => self
+                                            .slot_record_result
+                                            .contains_key(&slot.0),
+                                        _ => false,
+                                    };
+                                    if record_payload {
+                                        return Err(
+                                            "ir_to_c 还不能比较载荷是记录的 Result：\
+                                             `.obj` 是装箱指针，直接比指针会静默给出错误的相等结果"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                                let left_code = self.emit_value(left)?;
+                                let right_code = self.emit_value(right)?;
+                                let call =
+                                    format!("{function}({left_code}, {right_code})");
+                                return Ok(match op {
+                                    BinOp::Eq => format!("({call} != 0)"),
+                                    _ => format!("({call} == 0)"),
+                                });
+                            }
+                        }
+                    }
+                }
                 // **记录的结构相等**（`a == b` / `a != b`）。
                 //
                 // 聚合类型在 C 里没有内建 `==`——不接管的话会生成 `a == b`，

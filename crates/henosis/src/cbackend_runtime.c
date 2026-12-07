@@ -3958,6 +3958,37 @@ int hi_slist_equal(hi_int a_len, const char **a_items, hi_int b_len, const char 
  * 比较方式由调用方给的回调决定（与 `hi_print_rlist_fields` 同一条协议）。
  *
  * 回调签名是 `int (*)(const void *, const void *)`——返回 0 表示不相等。 */
+/* Result 的结构相等（`Ok(1) == Ok(1)`）。
+ *
+ * 语义基准是解释器的 `Value::Ok(a) == Value::Ok(b)`——**先比变体、再比载荷**。
+ *
+ * 覆盖：
+ *   - `hi_result`（标量载荷，`value` 是 `hi_int`）；
+ *   - `hi_ilist_result`（`List<Integer>` 载荷）。
+ *
+ * **不覆盖**记录载荷的 `hi_result`：那种的 `obj` 是装箱指针，比指针是错值——
+ * 生成侧会明确拒绝。其余聚合（`hi_fresult` / `hi_str_result` / `hi_slist_result` …）
+ * 同属下一批，落下去也是明确报错。 */
+int hi_result_equal(hi_result a, hi_result b) {
+    if (a.is_err != b.is_err) {
+        return 0;
+    }
+    if (a.is_err) {
+        return hi_text_equal(a.error, b.error);
+    }
+    return a.value == b.value;
+}
+
+int hi_ilist_result_equal(hi_ilist_result a, hi_ilist_result b) {
+    if (a.is_err != b.is_err) {
+        return 0;
+    }
+    if (a.is_err) {
+        return hi_text_equal(a.error, b.error);
+    }
+    return hi_ilist_equal(a.value.len, a.value.items, b.value.len, b.value.items);
+}
+
 /* Map 的结构相等（`{ "a": 1 } == { "a": 1 }`）。
  *
  * 语义基准是解释器的 `Value::Map(Vec<(Value, Value)>)`——它是**有序对列表**，
