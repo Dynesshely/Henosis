@@ -4888,6 +4888,43 @@ impl Generator {
             Value::Literal(Literal::Float(_)) => "hi_print_float",
             Value::Literal(Literal::Bool(_)) => "hi_print_bool",
             Value::Literal(Literal::Text(_)) => "hi_print_str",
+            // **字段读取**（`print(r.items)`）：类型来自布局表，与读槽同一条分派。
+            //
+            // 以前这里只认 `Load(Slot)`，`Value::Field` 落到末尾的 `_ => hi_print_int`
+            // 兜底——于是 `record R { items: List<Integer> }` 的 `print(r.items)`
+            // 生成 `hi_print_int(r.items)`，clang 报「passing 'hi_ilist' to parameter of
+            // incompatible type 'hi_int'」。记录**字段的打印器**（`print(r)` 内部）
+            // 早就对了，只有「把字段单独拿出来打印」这一条没接上。
+            //
+            // **只在能确定打印器时接管，否则落回下面原有的形状分派**：这条分支排在
+            // `Value::Load` 之前，一刀切会让 `print(i.value)`（`i` 是 `Cell`，
+            // `field_ctype` 说不清）生成没有打印器的语句，`29-cells` 的输出从
+            // `0|1|2|2|4|10` 变成 `0||2|2`（实测回归）。
+            Value::Field(place)
+                if matches!(
+                    self.field_ctype(place).as_deref(),
+                    Some("hi_int" | "int" | "hi_float" | "const char*" | "hi_ilist" | "hi_slist")
+                ) =>
+            {
+                match self.field_ctype(place).as_deref() {
+                    Some("hi_int") => "hi_print_int",
+                    Some("int") => "hi_print_bool",
+                    Some("hi_float") => "hi_print_float",
+                    Some("const char*") => "hi_print_str",
+                    Some("hi_ilist") => "hi_print_ilist",
+                    Some("hi_slist") => "hi_print_slist",
+                    _ => "hi_print_int",
+                }
+            }
+            // 记录字段：交给生成的 `hi_print_<Record>`。
+            Value::Field(place)
+                if self
+                    .field_ctype(place)
+                    .is_some_and(|ty| self.record_layouts.iter().any(|(name, _)| *name == ty)) =>
+            {
+                let ty = self.field_ctype(place).unwrap_or_default();
+                return Ok(format!("hi_print_{ty}({arg_code}); hi_nl();"));
+            }
             // 读槽：基础类型选对应打印器，记录类型用生成的 hi_print_<Record>。
             Value::Load(Place::Slot(slot)) => {
                 match self.slot_print_type(*slot) {
@@ -11255,8 +11292,36 @@ impl Generator {
             Place::Field(base, name) => {
                 // `xs.length` 在 C 里是 `xs.len`（列表/字符串列表的共同字段名），
                 // 而记录字段就是字段名本身。按基座的 C 类型区分。
+                //
+                // **基座不只可能是槽**：`r.items.length` 的基座是 `Place::Field`，
+                // `users[0].tags.length` 的基座是 `Place::Index`。只认槽时
+                // `base_ty` 恒为 `None`，`.length` 落到末尾的 `{base}.{name}`，
+                // 生成 `r.items.length`，clang 报 `no member named 'length' in 'hi_ilist'`。
+                //
+                // **但不能直接用 `place_ctype`**：它对槽在 `slot_types` 未登记时会回落到
+                // `slot_mir_ctype`，而 `Cell` 在 MIR 里是 `Ty::Named("Cell")` → 落成
+                // `hi_int`。于是 `i.advance(.after)`（i 是 Cell）走错分支，`29-cells`
+                // 的输出从 `0|1|2|2|4|10` 变成 `0||2|2`（实测回归）。
+                //
+                // 所以按来源分开取：
+                //   - 槽：**只查 `slot_types`**（发射期登记的当前值语义），与改动前一致；
+                //   - 字段 / 下标：查 `place_ctype`（那里没有"当前值"的概念，
+                //     布局与元素类型就是唯一事实）。
+                // 基座类型分三种来源，**顺序不能换**：
+                //   1. 槽：只查 `slot_types`（发射期登记的当前值语义，与改动前一致）。
+                //      回落到 `place_ctype` 会让 `Cell`（MIR 里是 `Ty::Named\("Cell"\)`）
+                //      落成 `hi_int`，`i.value` / `i.advance(…)` 全走错分支——
+                //      `29-cells` 的输出会从 `0|1|2|2|4|10` 变成 `0||2|2`（实测回归）。
+                //   2. **只在 `.length` 上**为字段 / 下标基座补查 `place_ctype`：
+                //      `r.items.length` 的基座是 `Place::Field`、`xs[0].tags.length` 是
+                //      `Place::Index`，以前一律 `None`，于是 `.length` 落到末尾的
+                //      `{base}.{name}`，生成 `r.items.length`，clang 报
+                //      `no member named 'length' in 'hi_ilist'`。
+                //   3. 其余一律 `None`（保持改动前的行为——`hi_cell` / `hi_url` 这些
+                //      不透明句柄的字段读取各有专门分支，不能靠这里的兜底）。
                 let base_ty = match &**base {
                     Place::Slot(slot) => self.slot_types.get(&slot.0).cloned(),
+                    other if name == "length" => self.place_ctype(other),
                     _ => None,
                 };
                 // `MapEntry`：`entry.key` 是普通字段；`entry.value` 是 hi_val 值槽，
@@ -12188,6 +12253,29 @@ impl Generator {
                 }
                 if ctype == "hi_duration" {
                     out.push_str(&format!("    hi_print_duration_fields(v.{field});\n"));
+                    continue;
+                }
+                // 列表 / 映射字段（`record R { items: List<Integer> }`）：
+                // 这些是**按值传的聚合**，运行时的整表打印器直接吃它——与
+                // 顶层 `print(xs)` 走同一个入口，不是另写一套。
+                //
+                // 以前它们落到下面的 `other` 分支报「还不能打印」。而**记录字段的
+                // 打印器是生成期定死的**（不像顶层 print 那样有类型分派可挑），
+                // 所以每加一种可放的字段类型，这里就要多一格。
+                //
+                // `hi_rlist`（记录 / Map / Json 元素的列表）单独处理：它需要元素
+                // 打印器，而元素类型登记在 `rlist_printers_keys` 的**槽**上，
+                // 记录字段里的列表没有槽——见下面的明确报错。
+                if ctype == "hi_ilist" {
+                    out.push_str(&format!("    hi_print_ilist(v.{field});\n"));
+                    continue;
+                }
+                if ctype == "hi_slist" {
+                    out.push_str(&format!("    hi_print_slist(v.{field});\n"));
+                    continue;
+                }
+                if ctype == "hi_vlist" {
+                    out.push_str(&format!("    hi_print_vlist(v.{field});\n"));
                     continue;
                 }
                 let printer = match ctype.as_str() {
