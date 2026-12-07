@@ -680,6 +680,64 @@ impl<'a> Generator<'a> {
         for (slot, ty) in table {
             self.slot_llvm_types.entry(slot).or_insert(ty);
         }
+        // **顶层列表 `[s]`（首位是变量）的兜底。**
+        //
+        // `lower::literal_init_ty` 对首位是**变量**的列表只能 `unwrap_or(Ty::Int)`，
+        // 于是 `GlobalVar.ty` 是 `List(Int)`，模块级槽落成 `%hi_ilist`——而赋值侧
+        // 生成的是 `%hi_slist`：`不支持的类型转换：%hi_slist -> %hi_ilist`。
+        //
+        // `container_ir_type` 是自由函数、只看字面量，救不了这条；所以这里用**槽的
+        // MIR 静态类型**再推一次（`let s = "hi"` 在 MIR 里就是 `Text`）。
+        // 只认「首位是槽」这一种形态，其余不猜。
+        if let Some(entry) = mir.entry {
+            if let Some(body) = mir.functions.get(entry).map(|function| &function.body) {
+                for variable in &mir.globals {
+                    if !variable.referenced_by_function {
+                        continue;
+                    }
+                    if self.slot_llvm_types.contains_key(&variable.slot.0) {
+                        continue;
+                    }
+                    let Ty::List(inner) = &variable.ty else {
+                        continue;
+                    };
+                    if !matches!(**inner, Ty::Int) {
+                        continue;
+                    }
+                    let init = body.stmts.iter().find_map(|statement| match statement {
+                        Stmt::Assign {
+                            target: Place::Slot(slot),
+                            value,
+                            ..
+                        } if slot == &variable.slot => Some(value),
+                        Stmt::Decl {
+                            slot,
+                            init: Some(value),
+                            ..
+                        } if slot == &variable.slot => Some(value),
+                        _ => None,
+                    });
+                    let Some(Value::List {
+                        items: ListInit::Items(items),
+                        ..
+                    }) = init
+                    else {
+                        continue;
+                    };
+                    let Some(Value::Load(Place::Slot(element))) = items.first() else {
+                        continue;
+                    };
+                    let Some(element_ty) = mir.slot_type(*element) else {
+                        continue;
+                    };
+                    // **推的是「列表」的类型，不是元素的类型。**
+                    // 直接把 element_ty 喂给 `llvm_type` 会得到 `i8*`（Text），
+                    // 而槽装的是 `%hi_slist`——实测报 `%hi_slist -> i8*`。
+                    let ty = self.llvm_type(&Ty::List(Box::new(element_ty.clone())));
+                    self.slot_llvm_types.insert(variable.slot.0, ty);
+                }
+            }
+        }
         // 模块级记录列表（`let users: List<User> = …` 且被函数引用）：元素类型只在
         // 声明注解上。先拷成局部表再登记——`mir` 是共享引用，边迭代边 `&mut self`
         // 会在借用检查处卡住。
