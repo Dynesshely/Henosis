@@ -312,6 +312,9 @@ pub(crate) fn stdlib_named_ctype(name: &str) -> Option<&'static str> {
         // `%hi_json*` / `%hi_regex*` 同构。空白的写法与 `builtin_return` 一致。
         "Json" => Some("hi_json *"),
         "Regex" => Some("hi_regex *"),
+        // `Url`：语言层是内建记录，原生侧是**不透明句柄**（布局只属于
+        // `cbackend_native.c`，见那里的「Url」一节）。
+        "Url" => Some("hi_url *"),
         _ => None,
     }
 }
@@ -2114,6 +2117,8 @@ impl Generator {
             "hi_json_result" => "(hi_json_result){ 0, 0, 0, 0, 0, 0 }".to_string(),
             "hi_json_str_result" => "(hi_json_str_result){ 0, 0, 0, 0, 0, 0 }".to_string(),
             "hi_json_error" => "(hi_json_error){ 0, 0, 0, 0 }".to_string(),
+            // `Result<Url, NetError>`：载荷是不透明句柄，两侧都可零初始化。
+            "hi_url_result" => "(hi_url_result){ 0, 0, 0 }".to_string(),
             // `Result<Number, E>`（`hi_fresult` = `{ int, double, const char* }`）。
             // 这张表原来**整条漏了它**，于是兜底落到 `_ => "0"`，clang 报
             // 「returning 'int' from a function with incompatible result type 'hi_fresult'」。
@@ -4453,6 +4458,13 @@ impl Generator {
                 ("hi_float", "round") => format!("hi_math_round_float({value})"),
                 ("hi_float", "trunc") => format!("hi_math_trunc_float({value})"),
                 ("hi_float", "sqrt") => format!("hi_math_sqrt({value})"),
+                // `NetError.message()`：解释器 `NetError.message` 返回 `detail`
+                // （0030 D2）。运行时入口 `hi_net_error_message` 早已存在
+                // （`cbackend_native.c`），缺的只是这条分派。
+                ("hi_net_error *", "message") | ("hi_net_error*", "message") => {
+                    self.used_native = true;
+                    format!("hi_net_error_message({value})")
+                }
                 (ty, method) => {
                     return Err(format!(
                         "ir_to_c 尚未支持 `{ty}` 上的方法 `{method}`"
@@ -4894,6 +4906,18 @@ impl Generator {
                     // 而 `print(Json.of(3))` 内联是通的——同一件事两处实现、漏一处。
                     Some(ty) if is_json_ctype(ty) => {
                         return Ok(format!("hi_print_json_value({arg_code}); hi_nl();"))
+                    }
+                    // `Url` 句柄（`let u = Url.parse(s)` 解构出来的那份）：与解释器
+                    // `Value::Display` 的 `Url {{ scheme: …, … }}` 逐字节一致。
+                    Some("hi_url *") | Some("hi_url*") => {
+                        self.used_native = true;
+                        return Ok(format!("hi_print_url_value({arg_code}); hi_nl();"))
+                    }
+                    // `NetError` 整条（`let e = …` 之后 `print(e)`）：
+                    // `hi_print_net_error` 与解释器 Display 逐字节一致。
+                    Some("hi_net_error *") | Some("hi_net_error*") => {
+                        self.used_native = true;
+                        return Ok(format!("hi_print_net_error({arg_code}); hi_nl();"))
                     }
                     // 列表类：runtime 里有对应的整体打印器。
                     Some("hi_ilist") => "hi_print_ilist",
@@ -5393,6 +5417,27 @@ impl Generator {
                 if is_json_ctype(&ty) {
                     return Ok(format!("hi_print_json_value({arg_code}); hi_nl();"));
                 }
+                // `Url` 句柄：与解释器 `Value::Display` 的 `Url {{ … }}` 逐字节一致。
+                if ty == "hi_url *" || ty == "hi_url*" {
+                    self.used_native = true;
+                    return Ok(format!("hi_print_url_value({arg_code}); hi_nl();"));
+                }
+                // `NetError` 整条打印：`hi_print_net_error` 与解释器 `Value::Display`
+                // 的 `NetError { kind: …, url: …, status: …, detail: … }` 逐字节一致
+                // （`cbackend_native.c`）。缺这一支时 `print(e)` 报「无法判断要打印的值的类型」。
+                if ty == "hi_net_error *" || ty == "hi_net_error*" {
+                    self.used_native = true;
+                    return Ok(format!("hi_print_net_error({arg_code}); hi_nl();"));
+                }
+                // 结果聚合（含 `Result<Url, NetError>`）：同一张表，不在各处分列。
+                if Self::is_result_type(&ty) {
+                    return self.result_print_statement(
+                        &ty,
+                        &arg_code,
+                        self.result_payload_is_bool(&arg.value),
+                        self.result_payload_is_duration(&arg.value),
+                    );
+                }
                 return match ty.as_str() {
                     "hi_ilist" => Ok(format!("hi_print_ilist({arg_code}); hi_nl();")),
                     "hi_slist" => Ok(format!("hi_print_slist({arg_code}); hi_nl();")),
@@ -5583,6 +5628,11 @@ impl Generator {
             ("hi_regex_result", _) => Ok(format!(
                 "hi_print_regex_result_fields({code}.is_err, {code}.value, {code}.error); hi_nl();"
             )),
+            // `Result<Url, NetError>`：Ok 是 `hi_url *`、Err 是 `hi_net_error *`，
+            // 两者都由 `cbackend_native.c` 的打印器展开（与解释器 `Value::Display` 逐字节一致）。
+            ("hi_url_result", _) => Ok(format!(
+                "hi_print_url_result_fields({code}.is_err, {code}.value, {code}.error); hi_nl();"
+            )),
             // 仍未登记的结果聚合：明确报错——比「能编过、输出与基准不同」好，
             // 也让用户看到「先 switch 取出载荷」而不是 clang 的类型错。
             _ => Err(format!(
@@ -5675,6 +5725,20 @@ impl Generator {
         // 于是「记录列表里取字段」在类型判决这一层就被判成「不知道」——
         // 而生成侧其实已经能发 `(*(const User *)hi_rlist_get(...)).name`。
         let base_ty = self.place_ctype(base)?;
+        // `NetError` 也不是记录：C 侧是 `cbackend_native.c` 里写死的 `hi_net_error`。
+        //
+        // 三个 `Text` 字段 + 一个 `Integer?`。缺这一支时 `Err(e) => print(e.kind)`
+        // 报「ir_to_c 无法判断该值的 C 类型（生成侧需要它来选类型 / 打印器）」——
+        // 与 `hi_json_error` 当初缺同一格是同一类缺口（判型侧少一条）。
+        // 载荷按指针绑定（`hi_net_error *`），所以判据要认带星号的形式。
+        if base_ty == "hi_net_error" || base_ty == "hi_net_error *" {
+            return match name.as_str() {
+                "kind" | "url" | "detail" => Some("const char*".to_string()),
+                // `status` 是 `Integer?`：与 `JsonError.position` 同一个可选整数表示。
+                "status" => Some("hi_opt_int".to_string()),
+                _ => None,
+            };
+        }
         // `JsonError` 不是记录（C 侧是运行时里写死的 `hi_json_error`），布局表里没有它。
         //
         // `position` 是**可选**的（字符串 / 树解析成功时没有位置，解释器印 `null`），
@@ -5683,6 +5747,21 @@ impl Generator {
             return match name.as_str() {
                 "message" | "path" => Some("const char*".to_string()),
                 "position" => Some("hi_opt_int".to_string()),
+                _ => None,
+            };
+        }
+        // `Url` 句柄：字段不是 C 结构体成员，而是 `hi_url_str_field` /
+        // `hi_url_str_optional` 一类运行时的返回值。类型按语言层声明（net.md 的
+        // 字段表）：`scheme` / `host` / `path` 是 `Text`；`userinfo` / `query` / `fragment`
+        // 是 `Text?`；`port` 是 `Integer?`——与解释器 `to_value` 里 `Value::Str` /
+        // `Value::Null` 的分布逐项对应。
+        if base_ty == "hi_url *" || base_ty == "hi_url*" {
+            return match name.as_str() {
+                "scheme" | "host" | "path" => Some("const char*".to_string()),
+                // `Text?`：可空文本聚合（与 `hi_opt_str` 同构）。
+                "userinfo" | "query" | "fragment" => Some("hi_opt_str".to_string()),
+                // `Integer?`：可空整数聚合（与 `hi_opt_int` 同构）。
+                "port" => Some("hi_opt_int".to_string()),
                 _ => None,
             };
         }
@@ -7934,6 +8013,8 @@ impl Generator {
                 "Duration" => "hi_result",
                 "Regex" => "hi_regex_result",
                 "Json" => "hi_json_result",
+                // `Result<Url, NetError>`：载荷是不透明句柄（见 cbackend_native.c）。
+                "Url" => "hi_url_result",
                 _ => "hi_result",
             },
             // 列表的 Result 只实现了 `List<String>`（`hi_slist_result`）。
@@ -8012,6 +8093,8 @@ impl Generator {
         match subject_type {
             "hi_regex_result" => "hi_regex *",
             "hi_json_result" => "hi_json *",
+            // `Result<Url, NetError>`：两侧都是句柄（见 cbackend_native.c 的 `hi_url_result`）。
+            "hi_url_result" => "hi_url *",
             // `hi_dt_result` 的载荷**按函数区分**：`DateTime.parse` 装的是
             // `hi_datetime`，`Duration.parse` 装的是 `hi_duration`（标量毫秒）。
             // 两者同名只是历史原因（`hi_dt_result` 的 Ok 字段类型固定为
@@ -8239,6 +8322,8 @@ impl Generator {
                 "{field} {name} = {{ {binder}.error, {binder}.path, {binder}.position, {binder}.has_position }};"
             )));
         }
+        // `Result<Url, NetError>` 的两条载荷都是**指针**（`hi_url *` / `hi_net_error *`）：
+        // 直接赋值即可，与下面两条指针拼写规则同形。
         if field.ends_with(" *") {
             // 指针声明有两种既存写法，必须分别复现：
             //   `hi_regex *re`  —— 类型文本以 " *" 结尾时直接拼名字；
@@ -8265,6 +8350,10 @@ impl Generator {
                     // 其它结果类型是 `const char*`。旧路径同样区分。
                     if subject_type == "hi_json_result" {
                         "hi_json_error".to_string()
+                    } else if subject_type == "hi_url_result" {
+                        // `Url.parse` / `Url.join` 的 Err 是 `NetError` 记录，
+                        // 载荷是不透明聚合（cbackend_native.c 的 `hi_net_error`）。
+                        "hi_net_error *".to_string()
                     } else {
                         "const char*".to_string()
                     }
@@ -8943,6 +9032,10 @@ impl Generator {
             ("const char*", "to") => Some("const char*"),
             // JsonError 的 `message()` 就是它的 `message` 字段（见 emit_call 的分派）。
             ("hi_json_error", "message") => Some("const char*"),
+        // `NetError.message()` → `detail`（0030 D2）。缺这一格时 `print(e.message())`
+        // 走打印兜底、`print_ctype` 把整条 `NetError` 的类型答回来，于是印出整条
+        // 记录而不是那行 detail。
+        ("hi_net_error *", "message") | ("hi_net_error*", "message") => Some("const char*"),
             ("hi_json_error", "path") => Some("const char*"),
             ("hi_ilist", "sum") => Some("hi_int"),
             ("hi_cell *", "advance") | ("hi_cell *", "jump") => Some("hi_int"),
@@ -9157,6 +9250,18 @@ impl Generator {
             ("Process", "get") => format!("hi_env_get({arg0})"),
             ("Process", "platform") => "hi_platform()".to_string(),
             ("Process", "architecture") => format!("\"{}\"", std::env::consts::ARCH),
+            // ---- Url ----
+            // 语义（RFC 3986 的 parse / join / 归一化）全部在 `henosis::net`，
+            // 运行时入口只做指针适配（`cbackend_native.c` 的 `hi_url_*_text`）。
+            ("Url", "parse") => {
+                self.used_native = true;
+                format!("hi_url_parse_text({arg0})")
+            }
+            // `Url.join(base, ref)`：语义与解释器同一份（`henosis::net::join`）。
+            ("Url", "join") => {
+                self.used_native = true;
+                format!("hi_url_join_text({arg0}, {arg1})")
+            }
             // ---- Regex ----
             // 注意：C 后端**根本不读** flags 参数（旧路径的既有行为，见 static-method-map.md）。
             ("Regex", "compile") => {
@@ -9497,6 +9602,12 @@ impl Generator {
             // ---- Process ----
             ("Process", "get") => Some("hi_opt_str"),
             ("Process", "platform") | ("Process", "architecture") => Some("const char*"),
+            // ---- Url ----
+            // `Url.parse` / `Url.join` 都是 `Result<Url, NetError>`：与其余 Result
+            // 一样是「一个 is_err + 一个载荷」，但**载荷本身是不透明句柄**
+            // （`hi_url *`），错误侧是 `hi_net_error *`。见 cbackend_native.c 的
+            // 「Url」一节：`Option` 字段在那里按「指针是否为 NULL」编码。
+            ("Url", "parse") | ("Url", "join") => Some("hi_url_result"),
             // ---- Regex / Json ----
             ("Regex", "compile") => Some("hi_regex_result"),
             ("Json", "parse") => Some("hi_json_result"),
@@ -11190,6 +11301,79 @@ impl Generator {
                         )),
                     };
                 }
+                // `Url` 句柄的字段读取：**不能**直接拼 `base.name`——`hi_url` 是不透明
+                // 结构体，布局只属于 `cbackend_native.c`。走它给出的取值入口，
+                // 与判型侧（`field_ctype`）那张表逐项对应。
+                //
+                // `Option` 字段在这里**不**丢可空信息：`Text?` 取回来是 `hi_opt_str`
+                // （`has = 指针非 NULL`），`Integer?` 取回来是 `hi_opt_int`——与 `??` /
+                // 打印 / `== null` 的现有路径完全同形。缺席是 NULL，**不是空串**：
+                // `"http://a.com/x?"` 的 query 是 `Some("")`，它的 has 是 1。
+                // `NetError` 的字段读取：同样是**不透明聚合**（`cbackend_native.c` 的
+                // `hi_net_error`），不能拼 `base.name`。三个 `Text` 走
+                // `hi_net_error_str_field`，`status` 走与 `hi_opt_int` 同构的聚合。
+                //
+                // 缺这一支时 `Err(e) => print(e.kind)` 生成 `hi_print_int((*e).kind)`——
+                // 判型侧有分支、生成侧没有，clang 报 incompatible pointer to integer。
+                if base_ty.as_deref() == Some("hi_net_error *") || base_ty.as_deref() == Some("hi_net_error*") {
+                    let handle = self.emit_place(base)?;
+                    self.used_native = true;
+                    return match name.as_str() {
+                        "kind" | "url" | "detail" => Ok(format!(
+                            "hi_net_error_str_field({handle}, \"{name}\")"
+                        )),
+                        // `Integer?`：与 `hi_url` 的 `port` 同一个可选整数聚合。
+                        "status" => {
+                            let has = self.fresh_temp();
+                            let payload = self.fresh_temp();
+                            let option = self.fresh_temp();
+                            Ok(format!(
+                                "({{ hi_opt_int {option}; int32_t {has} = 0; hi_int {payload} = 0; hi_net_error_status_optional_ptr({handle}, &{has}, &{payload}); {option}.has = {has}; {option}.value = {payload}; {option}; }})"
+                            ))
+                        }
+                        other => Err(format!(
+                            "NetError 没有字段 `{other}`（只有 kind / url / status / detail；message 是方法）"
+                        )),
+                    };
+                }
+                if base_ty.as_deref() == Some("hi_url *") || base_ty.as_deref() == Some("hi_url*") {
+                    let handle = self.emit_place(base)?;
+                    self.used_native = true;
+                    let field = crate::net::url_field_index(name).ok_or_else(|| {
+                        format!(
+                            "Url 没有字段 `{name}`（字段表见 docs/stdlib/std/net.md：scheme / userinfo / host / port / path / query / fragment）"
+                        )
+                    })?;
+                    return match name.as_str() {
+                        // `Text`：直接给指针（句柄内存储，不分配）。
+                        "scheme" | "host" | "path" => {
+                            Ok(format!("hi_url_str_field({handle}, {field})"))
+                        }
+                        // `Text?`：落成与 `hi_opt_str` 同构的聚合（`{ has, value }`），
+                        // 判据是**指针是否为 NULL**——`Some("")` 的指针非 NULL，因此与缺席不同。
+                        "userinfo" | "query" | "fragment" => {
+                            let has = self.fresh_temp();
+                            let payload = self.fresh_temp();
+                            let option = self.fresh_temp();
+                            Ok(format!(
+                                "({{ hi_opt_str {option}; int32_t {has} = 0; const char *{payload} = 0; hi_url_str_field_optional_ptr({handle}, {field}, &{has}, &{payload}); {option}.has = {has}; {option}.value = {payload}; {option}; }})"
+                            ))
+                        }
+                        // `Integer?`：落成与 `hi_opt_int` 同构的聚合。
+                        "port" => {
+                            let has = self.fresh_temp();
+                            let payload = self.fresh_temp();
+                            let option = self.fresh_temp();
+                            Ok(format!(
+                                "({{ hi_opt_int {option}; int32_t {has} = 0; hi_int {payload} = 0; hi_url_port_field_optional_ptr({handle}, &{has}, &{payload}); {option}.has = {has}; {option}.value = {payload}; {option}; }})"
+                            ))
+                        }
+                        // 判型侧（`field_ctype`）已经挡住了其余名字，这里是兜底而不是猜测。
+                        other => Err(format!(
+                            "ir_to_c 的 Url 字段表与运行时不一致：{other}"
+                        )),
+                    };
+                }
                 // JSON 无类型树句柄：`fields.length` 落成 `hi_json_length_value(fields)`。
                 //
                 // 必须在下面「指针基座先解引用」**之前**：`hi_json*` 也以 `*` 结尾，
@@ -11818,13 +12002,18 @@ impl Generator {
         // `hi_regex` / `hi_json` 是不透明结构体（只有前置声明），
         // `hi_json_error` / `hi_regex_result` / `hi_json_result` /
         // `hi_json_str_result` 是它的四个聚合。
-        const NATIVE_ONLY_TYPES: [&str; 6] = [
+        // `hi_url` / `hi_net_error` / `hi_url_result`：`Url` 族的不透明句柄，
+        // 同样只由 `cbackend_native.c` 定义（见那里的「Url」一节）。
+        const NATIVE_ONLY_TYPES: [&str; 9] = [
             "hi_json_error",
             "hi_regex_result",
             "hi_json_result",
             "hi_json_str_result",
             "hi_regex",
             "hi_json",
+            "hi_url",
+            "hi_net_error",
+            "hi_url_result",
         ];
         if self.used_native {
             return;

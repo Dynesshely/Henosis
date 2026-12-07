@@ -5313,12 +5313,18 @@ impl<'a> Generator<'a> {
                 let target_payload = result_payload_llvm(&aggregate)
                     .ok_or_else(|| format!("`{name}` 的目标聚合 {aggregate} 不是结果聚合"))?
                     .to_string();
+                // 第 3 字段的类型随聚合走：`hi_url_result` 的错误对象是不透明句柄。
+                let error_slot_ty = if aggregate == "%hi_url_result" {
+                    "%hi_net_error*"
+                } else {
+                    "i8*"
+                };
                 let fields = if name == "Err" {
                     let empty = self.zero_of(&target_payload);
                     vec![
                         (0u32, "i32".to_string(), "1".to_string()),
                         (1u32, target_payload.clone(), empty),
-                        (2u32, "i8*".to_string(), payload),
+                        (2u32, error_slot_ty.to_string(), payload),
                     ]
                 } else {
                     // `Ok(d)`（d: Duration）：`%hi_duration` 是 `{ i64 }` 聚合，而
@@ -5333,7 +5339,7 @@ impl<'a> Generator<'a> {
                     vec![
                         (0u32, "i32".to_string(), "0".to_string()),
                         (1u32, target_payload, converted),
-                        (2u32, "i8*".to_string(), "null".to_string()),
+                        (2u32, error_slot_ty.to_string(), "null".to_string()),
                     ]
                 };
                 let value = self.build_aggregate(&aggregate, &fields);
@@ -5542,6 +5548,19 @@ impl<'a> Generator<'a> {
                     "%hi_json*" => {
                         self.declare("declare void @hi_print_json_value(%hi_json*)");
                         self.line(format!("call void @hi_print_json_value(%hi_json* {code})"));
+                    }
+                    // `Url` 句柄：与解释器 `Value::Display` 的 `Url {{ … }}` 逐字节一致
+                    // （打印器在 cbackend_native.c，与 C 侧同一入口）。
+                    "%hi_url*" => {
+                        self.declare("declare void @hi_print_url_value(%hi_url*)");
+                        self.line(format!("call void @hi_print_url_value(%hi_url* {code})"));
+                    }
+                    // `NetError` 整条打印：与 C 侧同一个运行时入口 `hi_print_net_error`，
+                    // 输出与解释器 Display 逐字节一致。缺这一支时 `print(e)` 报
+                    // 「print 不支持该实参类型：%hi_net_error*」。
+                    "%hi_net_error*" => {
+                        self.declare("declare void @hi_print_net_error(%hi_net_error*)");
+                        self.line(format!("call void @hi_print_net_error(%hi_net_error* {code})"));
                     }
                     // 闭包值：打印成 `<lambda>`（与解释器同一句，0035 §1.10 的 p21）。
                     //
@@ -6252,6 +6271,45 @@ impl<'a> Generator<'a> {
                 )
             }
             // ---- Regex / Json / Time：原生模块（hi_*_ptr 是共享的适配层） ----
+            // ---- Url ----
+            // 语义（RFC 3986）在 `henosis::net`，运行时入口只做指针适配。
+            // 两条都是 `Result<Url, NetError>`：载荷是不透明句柄，错误对象也是。
+            ("Url", "parse") => {
+                let text = self.builtin_arg(&rendered, 0, "i8*", "Url.parse 需要一个文本实参")?;
+                let flag = self.out_param("i32");
+                let value = self.out_param("%hi_url*");
+                let error = self.out_param("%hi_net_error*");
+                self.declare(
+                    "declare void @hi_url_parse_ptr(i8*, i32*, %hi_url**, %hi_net_error**)",
+                );
+                self.line(format!(
+                    "call void @hi_url_parse_ptr(i8* {text}, i32* {flag}, %hi_url** {value}, %hi_net_error** {error})"
+                ));
+                let payload = self.load_slot("%hi_url*", &value);
+                (
+                    self.finish_result("%hi_url_result", &flag, "%hi_url*", payload, &error),
+                    "%hi_url_result".to_string(),
+                )
+            }
+            ("Url", "join") => {
+                let base = self.builtin_arg(&rendered, 0, "%hi_url*", "Url.join 的第一个实参必须是 Url")?;
+                let reference =
+                    self.builtin_arg(&rendered, 1, "i8*", "Url.join 的第二个实参必须是文本")?;
+                let flag = self.out_param("i32");
+                let value = self.out_param("%hi_url*");
+                let error = self.out_param("%hi_net_error*");
+                self.declare(
+                    "declare void @hi_url_join_ptr(%hi_url*, i8*, i32*, %hi_url**, %hi_net_error**)",
+                );
+                self.line(format!(
+                    "call void @hi_url_join_ptr(%hi_url* {base}, i8* {reference}, i32* {flag}, %hi_url** {value}, %hi_net_error** {error})"
+                ));
+                let payload = self.load_slot("%hi_url*", &value);
+                (
+                    self.finish_result("%hi_url_result", &flag, "%hi_url*", payload, &error),
+                    "%hi_url_result".to_string(),
+                )
+            }
             ("Regex", "compile") => {
                 // 与 C 后端同一口径：flags 实参不参与生成（那边也不读）。
                 let pattern =
@@ -9512,6 +9570,17 @@ impl<'a> Generator<'a> {
                     "call void @hi_print_regex_result_fields(i32 {flag}, %hi_regex* {payload}, i8* {error})"
                 ));
             }
+            // `Result<Url, NetError>`：两侧都是不透明句柄，打印器在 cbackend_native.c
+            // （与解释器 `Value::Display` 逐字节一致）。
+            "%hi_url_result" => {
+                let payload = self.field_value(&ty, &slot, 1, "%hi_url*");
+                self.declare(
+                    "declare void @hi_print_url_result_fields(i32, %hi_url*, %hi_net_error*)",
+                );
+                self.line(format!(
+                    "call void @hi_print_url_result_fields(i32 {flag}, %hi_url* {payload}, %hi_net_error* {error})"
+                ));
+            }
             other => {
                 return Err(format!("ir_to_llvm 的 print 还不支持结果类型 {other}"));
             }
@@ -10161,8 +10230,17 @@ impl<'a> Generator<'a> {
                 ));
                 return Ok(());
             }
+            // `Err` 的载荷按**聚合**定类型：`hi_url_result` 的第 3 字段是
+            // `%hi_net_error*`（不透明句柄），其余结果聚合的都是 `i8*` 错误文本。
+            // 硬写 `i8*` 会让 `Err(e) => e.kind` 拿一个 `i8*` 当句柄用——能生成、
+            // 运行期读到垃圾。
+            let error_ty = if aggregate_ty == "%hi_url_result" {
+                "%hi_net_error*"
+            } else {
+                "i8*"
+            };
             let (field, field_ty) = if is_err {
-                (2u32, "i8*".to_string())
+                (2u32, error_ty.to_string())
             } else {
                 (1u32, payload_ty)
             };
@@ -11028,6 +11106,14 @@ impl<'a> Generator<'a> {
     ) -> Result<(String, String), String> {
         let base_pointer = base_pointer.to_string();
         let base_ty = base_ty.to_string();
+        // @@BT@@Url@@BT@@ / @@BT@@NetError@@BT@@ 是不透明句柄：字段没有「第几槽」可言，读取一律
+        // 走 @@BT@@emit_place_read@@BT@@ 的运行时入口。走到这里说明调用方漏了那条分流，
+        // 明确报错而不是去查布局表（查不到会说「不是记录 / 类」，离根因两跳）。
+        if base_ty == "%hi_url*" || base_ty == "%hi_net_error*" {
+            return Err(format!(
+                "{base_ty} 的字段 {name} 由运行时取值，不在 field_address 这条路上"
+            ));
+        }
                 // 共享单元（`%hi_cell*`）：C 里 `i.value` 落成 `(*i).value`，
                 // 这里先把槽里的指针 load 出来，再 GEP 到它唯一的那一槽。
                 if base_ty == "%hi_cell*" {
@@ -11049,6 +11135,14 @@ impl<'a> Generator<'a> {
                 // `hi_json_error`（`Err(e)` 绑定后的 `e`）：message / path /
                 // position / has_position 四个字段。与 C 侧 `field_ctype` 的
                 // 同一张表——`position` 的「可选」语义在 `emit_place_read` 落地。
+                // `NetError`：`Url.parse` / `Url.join` 的 `Err(e)` 绑出来的对象之一。
+                // 它是**不透明句柄**（cbackend_native.c），字段要问运行时。
+                // `status` 是 `Integer?`，在 `emit_place_read` 里包成 `%hi_opt_int`。
+                if base_ty == "%hi_net_error*" {
+                    return Err(format!(
+                        "NetError 是不透明句柄，字段 `{name}` 要走 emit_place_read 的取值入口"
+                    ));
+                }
                 if base_ty == "%hi_json_error" {
                     let (index, field_ty) = match name {
                         "message" => (0u32, "i8*"),
@@ -11071,10 +11165,16 @@ impl<'a> Generator<'a> {
                 // `t.is_err`（标志位）。`?` 传播取的就是 `t.value`，switch 的载荷
                 // 绑定走的是同一批序号——两处只此一份，读的类型才不会分叉。
                 if is_result_aggregate(&base_ty) {
+                    // `Result<Url, NetError>` 的错误字段是句柄而不是文本。
+                    let error_ty = if base_ty == "%hi_url_result" {
+                        "%hi_net_error*"
+                    } else {
+                        "i8*"
+                    };
                     let payload = result_payload_llvm(&base_ty).unwrap_or("i64");
                     let (index, field_ty) = match name {
                         "value" => (1u32, payload),
-                        "error" => (2u32, "i8*"),
+                        "error" => (2u32, error_ty.clone()),
                         "is_err" => (0u32, "i32"),
                         other => {
                             return Err(format!(
@@ -11279,6 +11379,116 @@ impl<'a> Generator<'a> {
                     ));
                     return Ok((out, "i64".to_string()));
                 }
+            }
+        }
+        // `u.path` / `u.query` / `u.port`：`Url` 是不透明句柄，字段要问运行时。
+        //
+        // 与 C 侧 `emit_place` 的 `hi_url` 分支**同一张表**（`henosis::net::URL_FIELDS`）：
+        // `Text` 直接给指针；`Text?` / `Integer?` 包成与 `%hi_opt_str` / `%hi_opt_int` 同构的
+        // 聚合。`Option` 的缺席是**空指针 / has==0**，不是空串——`"http://a.com/x?"`
+        // 的 query 是 `Some("")`，它的 has 是 1。
+        if let Place::Field(base, name) = place {
+            let (base_pointer, base_ty) = self.emit_place_address(base)?;
+            if base_ty == "%hi_url*" {
+                let field = crate::net::url_field_index(name).ok_or_else(|| {
+                    format!(
+                        "Url 没有字段 `{name}`（字段表见 docs/stdlib/std/net.md）"
+                    )
+                })?;
+                let handle = self.load_slot("%hi_url*", &base_pointer);
+                return match name.as_str() {
+                    "scheme" | "host" | "path" => {
+                        self.declare("declare i8* @hi_url_str_field(%hi_url*, i32)");
+                        let out = self.temp();
+                        self.line(format!(
+                            "{out} = call i8* @hi_url_str_field(%hi_url* {handle}, i32 {field})"
+                        ));
+                        Ok((out, "i8*".to_string()))
+                    }
+                    "userinfo" | "query" | "fragment" => {
+                        let has = self.out_param("i32");
+                        let payload = self.out_param("i8*");
+                        self.declare(
+                            "declare void @hi_url_str_field_optional_ptr(%hi_url*, i32, i32*, i8**)",
+                        );
+                        self.line(format!(
+                            "call void @hi_url_str_field_optional_ptr(%hi_url* {handle}, i32 {field}, i32* {has}, i8** {payload})"
+                        ));
+                        let has_value = self.load_slot("i32", &has);
+                        let payload_value = self.load_slot("i8*", &payload);
+                        let option = self.build_aggregate(
+                            "%hi_opt_str",
+                            &[
+                                (0, "i32".to_string(), has_value),
+                                (1, "i8*".to_string(), payload_value),
+                            ],
+                        );
+                        Ok((option, "%hi_opt_str".to_string()))
+                    }
+                    "port" => {
+                        let has = self.out_param("i32");
+                        let payload = self.out_param("i64");
+                        self.declare(
+                            "declare void @hi_url_port_field_optional_ptr(%hi_url*, i32*, i64*)",
+                        );
+                        self.line(format!(
+                            "call void @hi_url_port_field_optional_ptr(%hi_url* {handle}, i32* {has}, i64* {payload})"
+                        ));
+                        let has_value = self.load_slot("i32", &has);
+                        let payload_value = self.load_slot("i64", &payload);
+                        let option = self.build_aggregate(
+                            "%hi_opt_int",
+                            &[
+                                (0, "i32".to_string(), has_value),
+                                (1, "i64".to_string(), payload_value),
+                            ],
+                        );
+                        Ok((option, "%hi_opt_int".to_string()))
+                    }
+                    other => Err(format!("ir_to_llvm 的 Url 字段表与运行时不一致：{other}")),
+                };
+            }
+        }
+        // `e.kind` / `e.url` / `e.detail` / `e.status`：`NetError` 是不透明句柄
+        // （cbackend_native.c），字段要问运行时；`status` 是 `Integer?`，落 `%hi_opt_int`。
+        if let Place::Field(base, name) = place {
+            let (base_pointer, base_ty) = self.emit_place_address(base)?;
+            if base_ty == "%hi_net_error*" {
+                let handle = self.load_slot("%hi_net_error*", &base_pointer);
+                if name == "status" {
+                    let has = self.out_param("i32");
+                    let payload = self.out_param("i64");
+                    self.declare(
+                        "declare void @hi_net_error_status_field(%hi_net_error*, i32*, i64*)",
+                    );
+                    self.line(format!(
+                        "call void @hi_net_error_status_field(%hi_net_error* {handle}, i32* {has}, i64* {payload})"
+                    ));
+                    let has_value = self.load_slot("i32", &has);
+                    let payload_value = self.load_slot("i64", &payload);
+                    let option = self.build_aggregate(
+                        "%hi_opt_int",
+                        &[
+                            (0, "i32".to_string(), has_value),
+                            (1, "i64".to_string(), payload_value),
+                        ],
+                    );
+                    return Ok((option, "%hi_opt_int".to_string()));
+                }
+                if !matches!(name.as_str(), "kind" | "url" | "detail") {
+                    return Err(format!(
+                        "ir_to_llvm 的 NetError 没有字段 {name}（只有 kind / url / status / detail）"
+                    ));
+                }
+                self.declare(
+                    "declare i8* @hi_net_error_str_field(%hi_net_error*, i8*)",
+                );
+                let field = self.text_constant(name);
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i8* @hi_net_error_str_field(%hi_net_error* {handle}, i8* {field})"
+                ));
+                return Ok((out, "i8*".to_string()));
             }
         }
         // `d = Duration.parse(s)?` 取 Ok 载荷：`%hi_result` 的第 1 字段是**裸 `i64`**，
@@ -11617,6 +11827,16 @@ impl<'a> Generator<'a> {
             }
             // `Err(e)` 绑定的 `e` 就是文本本身（C 后端同口径），`message()` 恒等。
             ("i8*", "message") => Ok((receiver_code, "i8*".to_string())),
+            // `NetError` 的 `message()`：解释器里它返回 `detail`（0030 D2）。
+            // 与 C 侧 `hi_net_error_message` 同一个运行时入口。
+            ("%hi_net_error*", "message") => {
+                self.declare("declare i8* @hi_net_error_message(%hi_net_error*)");
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i8* @hi_net_error_message(%hi_net_error* {receiver_code})"
+                ));
+                Ok((out, "i8*".to_string()))
+            }
             // `JsonError` 的 `message()`：就是它的 `message` 字段（C 侧同一张表）。
             ("%hi_json_error", "message") => {
                 let slot = self.spill("%hi_json_error", &receiver_code);
@@ -13440,6 +13660,9 @@ impl<'a> Generator<'a> {
         // 不透明句柄：内存布局由 Rust 侧决定（C 侧同样只有 `hi_regex*` / `hi_json*`）。
         out.push_str("%hi_regex = type opaque\n");
         out.push_str("%hi_json = type opaque\n");
+        // `Url` / `NetError` 也是不透明句柄（布局只属 cbackend_native.c）。
+        out.push_str("%hi_url = type opaque\n");
+        out.push_str("%hi_net_error = type opaque\n");
         // Result 一族（0034 §1 的七种 + 时间）。字段顺序逐一对齐
         // cbackend_runtime.c / cbackend_native.c 的 typedef：
         //   hi_result          { int is_err; hi_int value; const char *error; void *obj }
@@ -13466,6 +13689,8 @@ impl<'a> Generator<'a> {
         out.push_str("%hi_json_error = type { i8*, i8*, i64, i32 }\n");
         out.push_str("%hi_json_str_result = type { i32, i8*, i8*, i8*, i64, i32 }\n");
         out.push_str("%hi_dt_result = type { i32, %hi_datetime, i8* }\n");
+        // `Result<Url, NetError>`：两侧都是不透明指针（见 cbackend_native.c）。
+        out.push_str("%hi_url_result = type { i32, %hi_url*, %hi_net_error* }\n");
         out.push_str("%hi_cell = type { i64 }\n");
         // 闭包值：`{ 函数指针, 环境指针 }`（0035 §3.5-2）。环境为 `null` 表示不捕获。
         // 把它做成**具名**类型而不是内联的 `{ i8*, i8* }`：`zero_of` 只有对
@@ -13588,6 +13813,8 @@ fn builtin_return_text_to_llvm(text: &str) -> Option<String> {
         "Duration" => "%hi_duration",
         "Regex" => "%hi_regex*",
         "Json" => "%hi_json*",
+        // `Url`：语言层是内建记录，原生侧是不透明句柄（cbackend_native.c）。
+        "Url" => "%hi_url*",
         _ => return None,
     };
     Some(mapped.to_string())
@@ -14436,6 +14663,8 @@ fn stdlib_named_llvm(name: &str) -> Option<&'static str> {
         "Duration" => Some("%hi_duration"),
         "Regex" => Some("%hi_regex*"),
         "Json" => Some("%hi_json*"),
+        // `Url`：语言层是内建记录，原生侧是不透明句柄（见 cbackend_native.c）。
+        "Url" => Some("%hi_url*"),
         _ => None,
     }
 }
@@ -14453,6 +14682,8 @@ fn result_payload_llvm(aggregate: &str) -> Option<&'static str> {
         "%hi_slist_result" => Some("%hi_slist"),
         "%hi_regex_result" => Some("%hi_regex*"),
         "%hi_json_result" => Some("%hi_json*"),
+        // `Result<Url, NetError>`：两侧都是不透明句柄（cbackend_native.c）。
+        "%hi_url_result" => Some("%hi_url*"),
         "%hi_dt_result" => Some("%hi_datetime"),
         _ => None,
     }
@@ -14498,6 +14729,8 @@ fn result_aggregate_of_tys(ok: &Ty, err: &Ty) -> &'static str {
             "Duration" => "%hi_result",
             "Regex" => "%hi_regex_result",
             "Json" => "%hi_json_result",
+            // `Result<Url, NetError>`：载荷是不透明句柄（见 cbackend_native.c）。
+            "Url" => "%hi_url_result",
             _ => "%hi_result",
         },
         Ty::List(inner) if matches!(inner.as_ref(), Ty::Text) => "%hi_slist_result",
@@ -14553,6 +14786,8 @@ fn result_aggregate_of_text(ok: &str, err: &str) -> &'static str {
         "DateTime" => "%hi_dt_result",
         "Regex" => "%hi_regex_result",
         "Json" => "%hi_json_result",
+        // `Result<Url, NetError>`：载荷是不透明句柄（见 cbackend_native.c）。
+        "Url" => "%hi_url_result",
         _ => "%hi_result",
     }
 }
@@ -14571,6 +14806,8 @@ fn ok_result_aggregate(payload_ty: &str) -> &'static str {
         "%hi_regex*" => "%hi_regex_result",
         "%hi_json*" => "%hi_json_result",
         "%hi_datetime" => "%hi_dt_result",
+        // `Ok(Url 句柄)`：与 `Result<Url, NetError>` 的声明聚合一致。
+        "%hi_url*" => "%hi_url_result",
         _ => "%hi_result",
     }
 }

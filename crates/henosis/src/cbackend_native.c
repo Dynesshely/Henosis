@@ -32,6 +32,12 @@ typedef struct {
 } hi_str_result;
 #endif
 
+/* `hi_print_*`：定义在 `cbackend_runtime.c`。C 后端把两份运行时拼成**一个**翻译单元，
+ * 所以那边不需要声明；**LLVM 路线是分别编译再链接**（见 main.rs），这里必须给出原型，
+ * 否则 `hi_print_url_value` 这类打印器在 LLVM 产物里过不了编译（ISO C99 禁隐式声明）。 */
+void hi_print_str(const char *text);
+void hi_print_int(hi_int value);
+void hi_print_bool(int value);
 /* 不透明类型：C 侧只允许出现 hi_regex* / hi_json*，内存布局由 Rust 决定。 */
 typedef struct hi_regex hi_regex;
 typedef struct hi_json hi_json;
@@ -66,6 +72,18 @@ extern int32_t rt_json_bool_value(void *value);
 extern int64_t rt_json_int_value(void *value);
 extern double rt_json_float_value(void *value);
 extern int64_t rt_json_str_value(void *value, uint8_t *buf, size_t cap);
+
+/* ---- Url 的 ABI 入口（henosis-rt 的 rt_url_*，见 crates/henosis-rt/src/lib.rs）----
+ * 句柄的全部语义（RFC 3986）在 Rust 侧；这里只做指针适配。 */
+extern int32_t rt_url_parse(const uint8_t *text, size_t n, void **out, char *err, size_t err_cap);
+extern int32_t rt_url_join(void *base, const uint8_t *reference, size_t n, void **out, char *err, size_t err_cap);
+extern void rt_url_free(void *value);
+extern int64_t rt_url_str_field(void *value, int32_t field, uint8_t *buf, size_t cap);
+extern int32_t rt_url_int_field(void *value, int32_t field, int64_t *out);
+extern int64_t rt_url_to_text(void *value, uint8_t *buf, size_t cap);
+/* 字段名 → 字段编号；表的唯一来源是 Rust 的 `henosis::net::URL_FIELDS`。 */
+extern int32_t rt_url_field_index(const uint8_t *name, size_t n);
+
 
 static void hi_native_fail(const char *message) {
     fprintf(stderr, "运行时错误: %s\n", message ? message : "未知错误");
@@ -812,3 +830,470 @@ hi_slist hi_regex_find_all_text(hi_regex *regex, const char *text) {
     hi_regex_find_all_ptr(regex, text, &list.len, &list.items);
     return list;
 }
+
+/* ---- Url ----
+ *
+ * `Url` 在语言层是**内建记录**（0030 D3.1），不是用户写的 `record`，所以它没有
+ * MIR 布局。这里按 `hi_json` 那一族的做法给它一个**不透明句柄**：两个后端都只
+ * 持有 `hi_url *`，内存布局只由本文件决定。
+ *
+ * 句柄里是**已经物化好的 C 字符串**，不是 `rt_url_*` 的裸句柄，理由是可读性：
+ * `rt_url_str_field` 是「两次调用 + 调用方缓冲区」协议，一次表达式拿不到值；
+ * 而 `.path` / `.host` 在语言层就是**普通字段读**，必须一次求值。
+ * 物化手法与 `hi_json_error_new` 相同：结构体 + 全部文本一次 malloc，
+ * 整块登记进 `hi_native_track`（kind 2），整块释放。
+ *
+ * **`Option` 字段的编码**（底层硬要求：无歧义、不与空串混淆）：
+ *
+ * - 文本字段存 `const char *`：**`NULL` 表示缺席**，非 NULL 表示有值；
+ * - 整数字段存 `int has_port` + `hi_int port` 一对（与 `hi_opt_int` 逐字段同构）。
+ *
+ * 空串是**合法的有值**——`http://a.com/x?` 的 query 是 `Some("")`，它的指针非
+ * NULL，二进制上与 `NULL`（缺席）不同。这正是 `rt_url_str_field` 用 `-1` / `0`
+ * 区分的那种差别，物化之后仍然保持。**绝不把 None 编码成空串**：那会让
+ * `u.query == null` 与 `u.query == ""` 撞成同一个值。
+ */
+typedef struct hi_url hi_url;
+
+struct hi_url {
+    const char *scheme;
+    const char *userinfo;
+    const char *host;
+    int has_port;
+    hi_int port;
+    const char *path;
+    const char *query;
+    const char *fragment;
+    /* `to_text()` 的物化结果（`Url` 的文本形式）；只在真要打印整条 URL 时用。 */
+    const char *text;
+};
+
+typedef struct {
+    const char *kind;
+    const char *url;
+    int has_status;
+    hi_int status;
+    const char *detail;
+} hi_net_error;
+
+typedef struct {
+    int is_err;
+    hi_url *value;
+    hi_net_error *error;
+} hi_url_result;
+
+
+/* 字段名 → 字段编号：包一层 `rt_url_field_index`（唯一的表在 Rust 侧）。 */
+static int32_t hi_url_field_by_name(const char *name) {
+    return rt_url_field_index((const uint8_t *)name, strlen(name));
+}
+
+/* `Url` 的字段表一共有七项（见 `henosis::net::URL_FIELDS`）。 */
+#define HI_URL_FIELD_COUNT 7
+
+static char *hi_url_copy_field(void *raw, int32_t field) {
+    int64_t needed = rt_url_str_field(raw, field, NULL, 0);
+    if (needed < 0) {
+        /* -1 = 这个字段缺席（None）。与「空串」是两种值，所以这里必须回 NULL，
+         * 不能 malloc 一个空串——那就是本任务要消灭的歧义编码。 */
+        return NULL;
+    }
+    char *buffer = (char *)malloc((size_t)needed + 1);
+    if (!buffer) {
+        hi_native_fail("内存分配失败");
+    }
+    if (rt_url_str_field(raw, field, (uint8_t *)buffer, (size_t)needed + 1) < 0) {
+        free(buffer);
+        return NULL;
+    }
+    return buffer;
+}
+
+/* 把 `rt_url_*` 的裸句柄物化成 `hi_url`（登记进句柄表并接管所有权）。 */
+static hi_url *hi_url_take(void *raw) {
+    if (raw == NULL) {
+        return NULL;
+    }
+    int32_t port_field = hi_url_field_by_name("port");
+    int32_t fields[HI_URL_FIELD_COUNT];
+    fields[0] = hi_url_field_by_name("scheme");
+    fields[1] = hi_url_field_by_name("userinfo");
+    fields[2] = hi_url_field_by_name("host");
+    fields[3] = port_field;
+    fields[4] = hi_url_field_by_name("path");
+    fields[5] = hi_url_field_by_name("query");
+    fields[6] = hi_url_field_by_name("fragment");
+    char *texts[HI_URL_FIELD_COUNT] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+    for (int index = 0; index < HI_URL_FIELD_COUNT; index++) {
+        if (index == 3) {
+            continue; /* port 是整数字段，下面单独取 */
+        }
+        texts[index] = hi_url_copy_field(raw, fields[index]);
+    }
+    hi_int port = 0;
+    int has_port = rt_url_int_field(raw, port_field, (int64_t *)&port) != 0;
+    int64_t text_needed = rt_url_to_text(raw, NULL, 0);
+    char *whole = NULL;
+    if (text_needed >= 0) {
+        whole = (char *)malloc((size_t)text_needed + 1);
+        if (!whole) {
+            hi_native_fail("内存分配失败");
+        }
+        if (rt_url_to_text(raw, (uint8_t *)whole, (size_t)text_needed + 1) < 0) {
+            free(whole);
+            whole = NULL;
+        }
+    }
+    /* 裸句柄用完即还：物化之后它没有任何用处，留着就是泄漏。 */
+    rt_url_free(raw);
+    size_t lengths[HI_URL_FIELD_COUNT] = {0, 0, 0, 0, 0, 0, 0};
+    size_t total = 0;
+    for (int index = 0; index < HI_URL_FIELD_COUNT; index++) {
+        lengths[index] = texts[index] ? strlen(texts[index]) + 1 : 0;
+        total += lengths[index];
+    }
+    size_t whole_len = whole ? strlen(whole) + 1 : 0;
+    /* 一次分配：结构体 + 六段文本 + 整条 URL 文本。释放时整块归还（kind 2）。 */
+    char *block = (char *)malloc(sizeof(struct hi_url) + total + whole_len);
+    if (!block) {
+        hi_native_fail("内存分配失败");
+    }
+    struct hi_url *url = (struct hi_url *)block;
+    char *cursor = block + sizeof(struct hi_url);
+    const char *sources[HI_URL_FIELD_COUNT] = {
+        texts[0], texts[1], texts[2], NULL, texts[4], texts[5], texts[6]
+    };
+    const char **slots[HI_URL_FIELD_COUNT] = {
+        &url->scheme, &url->userinfo, &url->host, NULL, &url->path,
+        &url->query, &url->fragment
+    };
+    for (int index = 0; index < HI_URL_FIELD_COUNT; index++) {
+        if (slots[index] == NULL) {
+            continue;
+        }
+        if (sources[index] == NULL) {
+            *slots[index] = NULL;
+            continue;
+        }
+        memcpy(cursor, sources[index], lengths[index]);
+        *slots[index] = cursor;
+        cursor += lengths[index];
+        free((void *)sources[index]);
+    }
+    url->has_port = has_port;
+    url->port = port;
+    if (whole == NULL) {
+        url->text = NULL;
+    } else {
+        memcpy(cursor, whole, whole_len);
+        url->text = cursor;
+        free(whole);
+    }
+    hi_native_track(block, 2);
+    return url;
+}
+
+const char *hi_url_str_field(hi_url *value, int32_t field) {
+    if (value == NULL) {
+        return NULL;
+    }
+    if (field == hi_url_field_by_name("scheme")) return value->scheme;
+    if (field == hi_url_field_by_name("userinfo")) return value->userinfo;
+    if (field == hi_url_field_by_name("host")) return value->host;
+    if (field == hi_url_field_by_name("path")) return value->path;
+    if (field == hi_url_field_by_name("query")) return value->query;
+    if (field == hi_url_field_by_name("fragment")) return value->fragment;
+    return NULL;
+}
+
+int32_t hi_url_int_field_value(hi_url *value, int32_t field, hi_int *out) {
+    if (value == NULL || out == NULL) {
+        return 0;
+    }
+    if (field != hi_url_field_by_name("port")) {
+        return 0;
+    }
+    if (!value->has_port) {
+        return 0;
+    }
+    *out = value->port;
+    return 1;
+}
+
+const char *hi_url_text(hi_url *value) {
+    if (value == NULL || value->text == NULL) {
+        return "";
+    }
+    return value->text;
+}
+
+/* `Url.parse` / `Url.join` 的失败壳：与解释器 `net_error(...)` 逐字段同构
+ * （kind / url / status / detail），整块登记、整块释放。 */
+static hi_net_error *hi_net_error_new(const char *kind, const char *url, int has_status,
+                                      hi_int status, const char *detail) {
+    const char *safe_kind = kind ? kind : "";
+    const char *safe_url = url ? url : "";
+    const char *safe_detail = detail ? detail : "";
+    size_t kind_len = strlen(safe_kind) + 1;
+    size_t url_len = strlen(safe_url) + 1;
+    size_t detail_len = strlen(safe_detail) + 1;
+    char *block = (char *)malloc(sizeof(hi_net_error) + kind_len + url_len + detail_len);
+    if (!block) {
+        hi_native_fail("内存分配失败");
+    }
+    hi_net_error *error = (hi_net_error *)block;
+    char *cursor = block + sizeof(hi_net_error);
+    memcpy(cursor, safe_kind, kind_len);
+    error->kind = cursor;
+    cursor += kind_len;
+    memcpy(cursor, safe_url, url_len);
+    error->url = cursor;
+    cursor += url_len;
+    memcpy(cursor, safe_detail, detail_len);
+    error->detail = cursor;
+    error->has_status = has_status;
+    error->status = status;
+    hi_native_track(block, 2);
+    return error;
+}
+
+hi_url_result hi_url_parse_text(const char *text) {
+    hi_url_result result;
+    char *slot = hi_native_err_slot();
+    void *raw = NULL;
+    if (!rt_url_parse((const uint8_t *)text, strlen(text), &raw, slot, 256)) {
+        result.is_err = 1;
+        result.value = NULL;
+        result.error = hi_net_error_new("protocol", text, 0, 0, slot);
+        return result;
+    }
+    result.is_err = 0;
+    result.value = hi_url_take(raw);
+    result.error = NULL;
+    return result;
+}
+
+hi_url_result hi_url_join_text(hi_url *base, const char *reference) {
+    hi_url_result result;
+    char *slot = hi_native_err_slot();
+    void *raw = NULL;
+    if (!rt_url_join((void *)base, (const uint8_t *)reference, strlen(reference), &raw, slot, 256)) {
+        result.is_err = 1;
+        result.value = NULL;
+        /* 与解释器同一口径：`url` 是 base 的文本形式。 */
+        result.error = hi_net_error_new("protocol", hi_url_text(base), 0, 0, slot);
+        return result;
+    }
+    result.is_err = 0;
+    result.value = hi_url_take(raw);
+    result.error = NULL;
+    return result;
+}
+
+/* `print(Result<Url, NetError>)`：与解释器 `Value::Display` 逐字节一致——
+ * `Ok(Url { scheme: …, … })` / `Err(NetError { kind: …, … })`。 */
+void hi_print_url_result_fields(int is_err, hi_url *value, const hi_net_error *error) {
+    if (is_err) {
+        hi_print_str("Err(NetError { kind: ");
+        hi_print_str(error ? error->kind : "null");
+        hi_print_str(", url: ");
+        hi_print_str(error ? error->url : "null");
+        hi_print_str(", status: ");
+        if (error && error->has_status) {
+            hi_print_int(error->status);
+        } else {
+            hi_print_str("null");
+        }
+        hi_print_str(", detail: ");
+        hi_print_str(error ? error->detail : "null");
+        hi_print_str(" })");
+        return;
+    }
+    hi_print_str("Ok(Url { scheme: ");
+    hi_print_str(value ? value->scheme : "null");
+    hi_print_str(", userinfo: ");
+    hi_print_str(value && value->userinfo ? value->userinfo : "null");
+    hi_print_str(", host: ");
+    hi_print_str(value ? value->host : "null");
+    hi_print_str(", port: ");
+    if (value && value->has_port) {
+        hi_print_int(value->port);
+    } else {
+        hi_print_str("null");
+    }
+    hi_print_str(", path: ");
+    hi_print_str(value ? value->path : "null");
+    hi_print_str(", query: ");
+    hi_print_str(value && value->query ? value->query : "null");
+    hi_print_str(", fragment: ");
+    hi_print_str(value && value->fragment ? value->fragment : "null");
+    hi_print_str(" })");
+}
+
+/* `Text` 位置上取一个 `Url` 字段：**缺席印 `null`**（与解释器 `Value::Display`
+ * 对 `Value::Null` 的写法一致），有值才印载荷——与 `hi_print_opt_str` 同一条口径。 */
+void hi_print_url_str_field(hi_url *value, int32_t field) {
+    const char *text = hi_url_str_field(value, field);
+    if (text == NULL) {
+        hi_print_str("null");
+        return;
+    }
+    hi_print_str(text);
+}
+
+/* `Integer?` 位置上的 `port`：缺席印 `null`。 */
+void hi_print_url_port_field(hi_url *value) {
+    hi_int number = 0;
+    if (value == NULL || !hi_url_int_field_value(value, hi_url_field_by_name("port"), &number)) {
+        hi_print_str("null");
+        return;
+    }
+    hi_print_int(number);
+}
+
+/* `Option<Text>` 字段的**出参**形态（`_ptr` 版）：跨 ABI 一律拆成标量出参，
+ * 与 `hi_parse_int_opt_ptr` / `hi_list_get_ptr` 一族同一条理由（0019：结构体返回值在
+ * Windows x64 上不可靠）。`has` 的判据是**指针是否为 NULL**，不是字符串是否为空。 */
+void hi_url_str_field_optional_ptr(hi_url *value, int32_t field, int32_t *has, const char **out) {
+    const char *text = hi_url_str_field(value, field);
+    *out = text;
+    *has = text != NULL;
+}
+
+/* `Option<Integer>`（port）的出参形态。 */
+void hi_url_port_field_optional_ptr(hi_url *value, int32_t *has, hi_int *out) {
+    hi_int number = 0;
+    int32_t found = 0;
+    if (value != NULL) {
+        found = hi_url_int_field_value(value, hi_url_field_by_name("port"), &number);
+    }
+    *out = found ? number : 0;
+    *has = found;
+}
+
+/* `Err(e)` 位置上把错误当成值打印：与解释器 `Value::Display` 逐字节一致
+ * （`NetError { kind: …, url: …, status: …, detail: … }`）。 */
+void hi_print_net_error(const hi_net_error *error) {
+    hi_print_str("NetError { kind: ");
+    hi_print_str(error ? error->kind : "null");
+    hi_print_str(", url: ");
+    hi_print_str(error ? error->url : "null");
+    hi_print_str(", status: ");
+    if (error && error->has_status) {
+        hi_print_int(error->status);
+    } else {
+        hi_print_str("null");
+    }
+    hi_print_str(", detail: ");
+    hi_print_str(error ? error->detail : "null");
+    hi_print_str(" }");
+}
+
+/* `e.message()`：解释器 `NetError.message` 返回 `detail`（0030 D2）。 */
+const char *hi_net_error_message(const hi_net_error *error) {
+    return error ? error->detail : "";
+}
+
+/* `e.kind` / `e.url` / `e.detail`（`NetError` 的三个 `Text` 字段）。
+ *
+ * **LLVM 侧此前只 declare、没有实现**：`ir_to_llvm.rs` 发了
+ * `declare i8* @hi_net_error_str_field(%hi_net_error*, i8*)`，链接时
+ * `undefined reference`——而 C 侧走的是另一条路（`hi_print_net_error` / 直接读字段），
+ * 所以这个问题只在「`Err(e)` 分支里读 `e.kind`」时暴露。
+ *
+ * 形状与 `hi_url_str_field` 一致：字段名进来、字符串出去，未知字段返回 NULL
+ * （调用方按「缺失」处理，不静默给 `kind` 冒充）。 */
+const char *hi_net_error_str_field(const hi_net_error *error, const char *field) {
+    if (!error || !field) {
+        return NULL;
+    }
+    if (strcmp(field, "kind") == 0) {
+        return error->kind;
+    }
+    if (strcmp(field, "url") == 0) {
+        return error->url;
+    }
+    if (strcmp(field, "detail") == 0) {
+        return error->detail;
+    }
+    return NULL;
+}
+
+/* `e.status`（`Integer?`）：与 `hi_url_str_field_optional_ptr` 同一形状——
+ * 有值写 1 + 载荷，缺失写 0 且**不写** `out`（缺失绝不与 0 混淆）。 */
+void hi_net_error_status_optional_ptr(const hi_net_error *error, int32_t *has, hi_int *out) {
+    if (error && error->has_status) {
+        *has = 1;
+        *out = error->status;
+    } else {
+        *has = 0;
+    }
+}
+
+/* LLVM 侧要的是「`has` 用返回值表达」的形态：跨 ABI 的 out 参数越多越容易出错，
+ * 而「有没有值」本来就适合用返回值表达（与 `rt_url_int_field` 同一条）。
+ *
+ * 两个入口**不能合并**：C 后端已经按 `*_optional_ptr` 那组出参形状生成了代码，
+ * 改它要动 C 侧的 `hi_opt_int` 构造语句。所以两套都留着，
+ * 各自与自己的后端对应——底层的风格统一是次要的，正确性与明确性优先。 */
+int32_t hi_net_error_status_field(const hi_net_error *error, hi_int *out) {
+    if (!error || !error->has_status) {
+        return 0;
+    }
+    if (out) {
+        *out = error->status;
+    }
+    return 1;
+}
+
+/* ---- Url 的 `_ptr` 入口（LLVM 后端用）----
+ *
+ * C 后端可以直接吃结构体返回值，LLVM 侧不行：跨 ABI 的结构体返回值在 Windows
+ * x64 上不可靠（0019）。所以与 `hi_json_parse_ptr` / `hi_parse_int_opt_ptr` 一族同一形状，
+ * 把 `hi_url_result` 拆成三个标量出参：is_err / 载荷 / 错误对象。 */
+void hi_url_parse_ptr(const char *text, int32_t *is_err, hi_url **value, hi_net_error **error) {
+    hi_url_result result = hi_url_parse_text(text);
+    *is_err = result.is_err;
+    *value = result.value;
+    *error = result.error;
+}
+
+void hi_url_join_ptr(hi_url *base, const char *reference, int32_t *is_err, hi_url **value,
+                     hi_net_error **error) {
+    hi_url_result result = hi_url_join_text(base, reference);
+    *is_err = result.is_err;
+    *value = result.value;
+    *error = result.error;
+}
+
+/* `let u = Url.parse(s)?` 之后取值：文本字段读 `hi_url_str_field`（NULL = 缺席），
+ * `Option` 字段走 `_optional_ptr`。这两条是 LLVM 侧的全部字段入口。 */
+
+
+/* `print(Url 值)`：与解释器 `Value::Display` 的 `Url {{ scheme: …, … }}` 逐字节一致。
+ *
+ * 字段顺序就是 `to_value` 的顺序（scheme / userinfo / host / port / path /
+ * query / fragment），`Option` 字段缺席印 `null`——与 `Value::Null` 的 Display 一致。 */
+void hi_print_url_value(hi_url *value) {
+    hi_print_str("Url { scheme: ");
+    hi_print_str(value ? value->scheme : "null");
+    hi_print_str(", userinfo: ");
+    hi_print_str(value && value->userinfo ? value->userinfo : "null");
+    hi_print_str(", host: ");
+    hi_print_str(value ? value->host : "null");
+    hi_print_str(", port: ");
+    if (value && value->has_port) {
+        hi_print_int(value->port);
+    } else {
+        hi_print_str("null");
+    }
+    hi_print_str(", path: ");
+    hi_print_str(value ? value->path : "null");
+    hi_print_str(", query: ");
+    hi_print_str(value && value->query ? value->query : "null");
+    hi_print_str(", fragment: ");
+    hi_print_str(value && value->fragment ? value->fragment : "null");
+    hi_print_str(" }");
+}
+
+
