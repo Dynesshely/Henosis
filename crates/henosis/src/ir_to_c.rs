@@ -4460,6 +4460,44 @@ impl Generator {
                 ("hi_float", "round") => format!("hi_math_round_float({value})"),
                 ("hi_float", "trunc") => format!("hi_math_trunc_float({value})"),
                 ("hi_float", "sqrt") => format!("hi_math_sqrt({value})"),
+                // **`Header` 的实例方法**（0030 D4.2：保序、保重复，名字大小写不敏感）。
+                //
+                // `Header` 在 C 里是普通记录 `{ hi_rlist entries; }`，运行时看不到那个
+                // typedef，所以元素大小 / 字段偏移由这里用 `sizeof` / `offsetof` 传进去
+                // （见 `cbackend_native.c` 的「Header 的条目操作」一节）。
+                ("Header", "get") => {
+                    self.used_native = true;
+                    // 返回 `Text?`：落成与 `hi_opt_str` 同构的聚合（`{ has, value }`），
+                    // 判据是**指针是否为 NULL**——与 `Url.query` 那条完全同形。
+                    //
+                    // 直接给裸 `const char*` 会让 `print(h.get("missing"))` 走
+                    // `hi_print_str`，而它对 NULL 是 `fputs(NULL)`——输出**空**而不是
+                    // 解释器的 `null`（实测少一整行）。
+                    let has = self.fresh_temp();
+                    let payload = self.fresh_temp();
+                    let option = self.fresh_temp();
+                    format!(
+                        "({{ hi_opt_str {option}; const char *{payload} = hi_header_get({value}.entries, offsetof(HeaderEntry, name), offsetof(HeaderEntry, value), {arg0}); int32_t {has} = {payload} != NULL; {option}.has = {has}; {option}.value = {payload}; {option}; }})"
+                    )
+                }
+                ("Header", "getAll") => {
+                    self.used_native = true;
+                    format!(
+                        "hi_header_get_all({value}.entries, offsetof(HeaderEntry, name), offsetof(HeaderEntry, value), {arg0})"
+                    )
+                }
+                ("Header", "with") => {
+                    self.used_native = true;
+                    format!(
+                        "(Header){{ .entries = hi_header_with({value}.entries, sizeof(HeaderEntry), offsetof(HeaderEntry, name), offsetof(HeaderEntry, value), {arg0}, {arg1}) }}"
+                    )
+                }
+                ("Header", "set") => {
+                    self.used_native = true;
+                    format!(
+                        "(Header){{ .entries = hi_header_set({value}.entries, sizeof(HeaderEntry), offsetof(HeaderEntry, name), offsetof(HeaderEntry, value), {arg0}, {arg1}) }}"
+                    )
+                }
                 // `NetError.message()`：解释器 `NetError.message` 返回 `detail`
                 // （0030 D2）。运行时入口 `hi_net_error_message` 早已存在
                 // （`cbackend_native.c`），缺的只是这条分派。
@@ -4671,6 +4709,55 @@ impl Generator {
         let Callee::Function { name, .. } = callee else {
             return Err(format!("ir_to_c 尚未支持这类调用：{callee:?}"));
         };
+        // **内建 net 记录的构造**（`Header()` / `HeaderEntry(…)` / `Response(…)` 等）。
+        //
+        // 解释器在 `eval.rs` 里按 `net::constructor_fields` 的表装配（缺字段为 null，
+        // `Header.entries` 归一成空列表）。但那些名字**不在** `lower::type_names` 里
+        // （它们不是用户声明的 record），所以下降阶段把它们降成普通
+        // `Callee::Function`，生成侧就到不了 `Callee::Construct` 那条路——
+        // 于是报「未知函数 `Header`」。
+        //
+        // 这里按**同一张表**（`net::constructor_fields`）接住，不另立字段名清单。
+        if let Some(fields) = crate::net::constructor_fields(name) {
+            // 布局可能不存在：net 的内建记录**不在** `mir.types` 里（解释器用
+            // `Value::Record` 的动态字段表，没有静态布局）。这里按需合成一份。
+            //
+            // 只合成**纯记录形状**的两个（`Header` / `HeaderEntry`）：它们的字段
+            // 都是语言里已有的类型（`List<HeaderEntry>` / `Text`），能直接落到
+            // C 布局。`Url` / `NetError` 走各自的不透明句柄（`hi_url` / `hi_net_error`），
+            // 不在这里合成——那会与既有表示打架。
+            if !self.record_layouts.iter().any(|(layout, _)| layout == name) {
+                self.synthesize_net_record(name)?;
+            }
+            // **无条件返回**：这里不能再套一层「布局是否存在」的判断。
+            // 布局在第一次调用时就合成好了（`synthesize_net_record` 有副作用），
+            // 于是第二次走到这里时布局已存在——按旧写法就跳过返回、落到下面的
+            // 「未知函数」（实测就是这个形状：布局表里明明有 `Header`，仍然报错）。
+            //
+            // 同一段 `emit_value` 会被反复调用（判型 / 落位 / 打印各一次），
+            // 所以分支的判据必须是**输入的性质**，不能是「我刚造成的副作用还在不在」。
+            let mut parts: Vec<String> = Vec::new();
+            for (index, field) in fields.iter().enumerate() {
+                let code = match args.get(index) {
+                    Some(argument) => self.emit_value(&argument.value)?,
+                    // `Header.entries` 缺省是**空列表**而不是 null（0030 D4.2）。
+                    //
+                    // 直接给 `hi_rlist` 的零值，**不走** `emit_value(空列表字面量)`：
+                    // 空字面量没有首位元素，`list_kind` 只能猜成 `hi_ilist`，
+                    // 而字段声明的 C 类型是 `hi_rlist`（元素是 `HeaderEntry` 记录）。
+                    // 实测生成 `(Header){ .entries = (hi_ilist){ 0, hi_arr_0 } }`，
+                    // clang 报 `initializing 'hi_int' with an expression of
+                    // incompatible type 'hi_ilist'`。`hi_rlist` 的表示是
+                    // `{ len, items }`，零值合法。
+                    None if *field == "entries" && *name == "Header" => {
+                        "(hi_rlist){ 0, 0 }".to_string()
+                    }
+                    None => "0".to_string(),
+                };
+                parts.push(format!(".{field} = {code}"));
+            }
+            return Ok(format!("({name}){{ {} }}", parts.join(", ")));
+        }
         if name != "print" {
             // 用户函数：按源码顺序传参（0028 的求值顺序从左到右）。
             let Some(actual) = self.function_name(name) else {
@@ -5774,6 +5861,12 @@ impl Generator {
         // 于是「记录列表里取字段」在类型判决这一层就被判成「不知道」——
         // 而生成侧其实已经能发 `(*(const User *)hi_rlist_get(...)).name`。
         let base_ty = self.place_ctype(base)?;
+        // `Header.length`：条目数（解释器 `net::header_length`）。
+        // 它不是存储字段——C 里只有 `entries` 一个成员，长度要从列表取。
+        if base_ty == "Header" && name == "length" {
+            return Some("hi_int".to_string());
+        }
+
         // `NetError` 也不是记录：C 侧是 `cbackend_native.c` 里写死的 `hi_net_error`。
         //
         // 三个 `Text` 字段 + 一个 `Integer?`。缺这一支时 `Err(e) => print(e.kind)`
@@ -5938,6 +6031,62 @@ impl Generator {
     /// 命中意味着这个结果槽的两条载荷都在 `.obj` 里：Ok 是堆上的记录实例
     /// （`hi_result_record_box` 分配的那块），Err 是 `hi_json_error`。
     /// 不命中就按普通的 `hi_result` 族处理（`.value` / `.error`）。
+    /// 给 net 的**纯记录形状**内建（`Header` / `HeaderEntry`）合成 C 布局。
+    ///
+    /// 它们不在 `mir.types` 里（解释器侧是 `Value::Record` 的动态字段表），
+    /// 所以 `record_layouts` / `record_declared` 都没有它们。字段类型全都能用
+    /// 语言层的 `Ty` 表达，因此合成一份与用户记录**完全同形**的布局即可——
+    /// 打印器、字段读写、列表元素键全部复用既有路径，不新增任何机制。
+    ///
+    /// `Url` / `NetError` **不在这里**：它们走各自的不透明句柄（`hi_url` /
+    /// `hi_net_error`），合成记录会与既有表示打架。`Request` / `Response` / `Tls`
+    /// 承载 `fetch`，属于 0030 的 C 级，不参与三路承诺。
+    fn synthesize_net_record(&mut self, name: &str) -> Result<(), String> {
+        match name {
+            "HeaderEntry" => {
+                let fields = vec![
+                    ("name".to_string(), Ty::Text),
+                    ("value".to_string(), Ty::Text),
+                ];
+                self.register_synthesized_record("HeaderEntry", &fields);
+                Ok(())
+            }
+            "Header" => {
+                // `entries` 的元素是记录，所以**先**保证 `HeaderEntry` 已登记：
+                // `param_ctype` 判「具名类型是记录」靠的就是布局表。
+                self.synthesize_net_record("HeaderEntry")?;
+                let fields = vec![(
+                    "entries".to_string(),
+                    Ty::List(Box::new(Ty::Named("HeaderEntry".to_string()))),
+                )];
+                self.register_synthesized_record("Header", &fields);
+                Ok(())
+            }
+            other => Err(format!(
+                "ir_to_c 还不能为内建记录 `{other}` 合成 C 布局（Url / NetError 走不透明句柄；\
+                 Request / Response / Tls 属于 0030 的 C 级，见 docs/decisions/0030-net-api.md）"
+            )),
+        }
+    }
+
+    /// 把一份合成布局登记进两张表（名字先登记、字段后回填，与 `mir.types` 同一顺序）。
+    fn register_synthesized_record(&mut self, name: &str, fields: &[(String, Ty)]) {
+        self.record_layouts.push((name.to_string(), Vec::new()));
+        self.record_declared.insert(name.to_string(), fields.to_vec());
+        let mut layout = Vec::new();
+        for (field, ty) in fields {
+            let c = self.param_ctype(ty.clone());
+            layout.push((field.clone(), c));
+        }
+        if let Some(entry) = self
+            .record_layouts
+            .iter_mut()
+            .find(|(layout, _)| layout == name)
+        {
+            entry.1 = layout;
+        }
+    }
+
     fn record_result_target(&self, ty: &crate::ir::Ty) -> Option<String> {
         let crate::ir::Ty::Result(ok, err) = ty else {
             return None;
@@ -6921,13 +7070,20 @@ impl Generator {
         let Place::Slot(slot) = &**base else {
             return None;
         };
-        let Ty::Named(type_name) = self.slot_mir_types.get(&slot.0)? else {
-            return None;
+        // **先查发射期登记的 `slot_types`，再退回 MIR 类型**。
+        //
+        // MIR 里 `let h = Header()` 的槽是 `Ty::Unknown`（内建 net 记录不在
+        // `lower::type_names` 里，下降阶段不知道它是构造），只有发射期补登的
+        // `slot_types` 才知道它是 `Header`。只查 MIR 时这条判据对
+        // `print(h.entries)` 恒为 `None`，于是报「元素类型没有登记在声明处」。
+        let type_name = match self.slot_types.get(&slot.0) {
+            Some(ctype) => ctype.clone(),
+            None => match self.slot_mir_types.get(&slot.0)? {
+                Ty::Named(name) => name.clone(),
+                _ => return None,
+            },
         };
-        let declared = self
-            .record_declared
-            .get(type_name)
-            .or_else(|| self.record_declared.get(type_name.as_str()))?;
+        let declared = self.record_declared.get(type_name.as_str())?;
         let (_, ty) = declared.iter().find(|(field, _)| field == name)?;
         let Ty::List(inner) = ty else {
             return None;
@@ -9113,6 +9269,11 @@ impl Generator {
         // 走打印兜底、`print_ctype` 把整条 `NetError` 的类型答回来，于是印出整条
         // 记录而不是那行 detail。
         ("hi_net_error *", "message") | ("hi_net_error*", "message") => Some("const char*"),
+        // `Header` 的四个实例方法：`get` 是 `Text?`（载荷是 `const char*`，NULL = 缺席），
+        // `getAll` 是 `List<Text>`，`with` / `set` 返回新的 `Header`。
+        ("Header", "get") => Some("hi_opt_str"),
+        ("Header", "getAll") => Some("hi_slist"),
+        ("Header", "with") | ("Header", "set") => Some("Header"),
             ("hi_json_error", "path") => Some("const char*"),
             ("hi_ilist", "sum") => Some("hi_int"),
             ("hi_cell *", "advance") | ("hi_cell *", "jump") => Some("hi_int"),
@@ -9846,7 +10007,18 @@ impl Generator {
                 // 缺这一支的后果是类型退化成 `hi_int`：`fn mk(...) -> Pair` 之后
                 // `let p = mk(3)` 会声明成 `hi_int p = mk(3);`；`-> Boolean` 的函数
                 // 返回值则印成 1 / 0（0034 §6.1 第五例）。
-                Callee::Function { name, .. } => self.function_return(name),
+                // 内建 net 记录的构造（`Header()` 等）：下降阶段把它们降成普通
+                // `Callee::Function`（它们不在 `lower::type_names` 里），
+                // 于是 `function_return` 查不到、答 `hi_int`——
+                // `let h = Header()` 会声明成 `hi_int h = (Header){…}`，clang 报
+                // `initializing 'hi_int' with an expression of incompatible type 'Header'`。
+                //
+                // 布局由 `emit_value` 按需合成（见 `synthesize_net_record`），
+                // 判型这一步只查表：**输入是构造调用、表里有那个布局**，就返回它。
+                Callee::Function { name, .. } => crate::net::constructor_fields(name)
+                    .filter(|_| self.record_layouts.iter().any(|(layout, _)| layout == name))
+                    .map(|_| name.clone())
+                    .or_else(|| self.function_return(name)),
                 // 内建调用（`void` 没有值，按「不知道」处理）。
                 Callee::Builtin { owner, name } => self
                     .builtin_return_for(owner, name, args)
@@ -11521,6 +11693,11 @@ impl Generator {
                     return Ok(format!(
                         "(hi_opt_int){{ {base}.has_position, {base}.position }}"
                     ));
+                }
+                // `Header.length`：条目数。C 里没有这个成员，它等于 `entries.len`
+                // （解释器 `net::header_length` 数的是条目表）。
+                if name == "length" && base_ty.as_deref() == Some("Header") {
+                    return Ok(format!("{base}.entries.len"));
                 }
                 // 容器的 `.length` 在 C 里是 `len` 字段（槽 0）。`hi_entries` 同样是
                 // `{ len, keys, values }`——漏了它，`List<MapEntry<K, V>>` 形参的
