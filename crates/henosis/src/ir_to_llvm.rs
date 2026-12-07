@@ -259,6 +259,8 @@ struct Generator<'a> {
     /// 它们是**内建 net 记录**，不在 `mir.types` 里（解释器用 `Value::Record` 的
     /// 动态字段表），所以类型定义不能走「按 `mir.types` 逐个发」那条路。
     net_header_used: bool,
+    /// 用到了 `==` / `!=` 的记录名（决定 `finish` 要不要发它们的结构相等函数）。
+    record_eq_used: std::collections::BTreeSet<String>,
     /// 要发射的方法（类方法 / 记录 extend / 接口默认方法副本）。
     methods: Vec<MethodPlan>,
     /// union 变体 → 枚举值。按**出现顺序**编号，与 C 后端 variants 同一口径。
@@ -477,6 +479,7 @@ impl<'a> Generator<'a> {
             loops: Vec::new(),
             named_types: std::collections::HashMap::new(),
             net_header_used: false,
+            record_eq_used: std::collections::BTreeSet::new(),
             methods: Vec::new(),
             variants: Vec::new(),
             map_keys: Vec::new(),
@@ -4307,6 +4310,26 @@ impl<'a> Generator<'a> {
         }
         let (left_code, left_ty) = self.emit_value(left)?;
         let (right_code, right_ty) = self.emit_value(right)?;
+        // **记录的结构相等**（`a == b` / `a != b`）：与解释器 `value.rs:183` 的
+        // `impl PartialEq for Value` 同一条语义——**逐字段比**，不是比内存。
+        // 缺这一步时 `promote` 报 `%P -> i64`。
+        //
+        // 入口是 C 侧运行时里的 `hi_eqeq_<Record>`？不——那边是**生成**的专用函数，
+        // LLVM 侧看不到。这里生成 IR 内联的逐字段比较（见 `emit_record_equal`）。
+        if matches!(op, crate::ir::BinOp::Eq | crate::ir::BinOp::Ne)
+            && left_ty == right_ty
+            && self.layout_of_llvm_type(&left_ty).is_some()
+        {
+            let equal = self.emit_record_equal(&left_ty, &left_code, &right_code)?;
+            let wanted = if matches!(op, crate::ir::BinOp::Eq) { 1 } else { 0 };
+            let flag = self.temp();
+            self.line(format!("{flag} = zext i1 {equal} to i32"));
+            let result = self.temp();
+            self.line(format!("{result} = icmp eq i32 {flag}, {wanted}"));
+            let as_int = self.temp();
+            self.line(format!("{as_int} = zext i1 {result} to i32"));
+            return Ok((as_int, "i32".to_string()));
+        }
         // `Json == Json` / `Json != Json` 是**深比较**：语言层的相等就是 JSON 树相等
         // （解释器比 `Value::Json(Rc<Json>)` 的 `PartialEq`，`Rc` 比被指向的值）。
         // 以前这里一路落到 `emit_binary_codes` 的整数分支，`promote` 报
@@ -11938,6 +11961,160 @@ impl<'a> Generator<'a> {
         self.line(format!("{len} = extractvalue %hi_rlist {list}, 0"));
         self.line(format!("{items} = extractvalue %hi_rlist {list}, 1"));
         Ok((len, items))
+    }
+
+    /// 记录的结构相等：逐字段生成比较，返回 `i1`。
+    ///
+    /// 与 C 侧生成的 `hi_eqeq_<Record>` **同一条语义**（都对齐解释器
+    /// `value.rs:183` 的 `impl PartialEq for Value`）：标量直接比、文本走
+    /// `hi_text_equal`、嵌套记录递归、可选先比 `has` 再比载荷。
+    ///
+    /// 其余字段类型（列表 / Map / DateTime）**明确报错**——猜错就是静默的 `false`。
+    fn emit_record_equal(
+        &mut self,
+        record_ty: &str,
+        left: &str,
+        right: &str,
+    ) -> Result<String, String> {
+        let layout = self
+            .layout_of_llvm_type(record_ty)
+            .cloned()
+            .ok_or_else(|| format!("ir_to_llvm 找不到记录 {record_ty} 的布局"))?;
+        self.record_eq_used.insert(layout.name.clone());
+        let left_holder = self.spill(record_ty, left);
+        let right_holder = self.spill(record_ty, right);
+        let mut all: Vec<String> = Vec::new();
+        for (index, field) in layout.fields.iter().enumerate() {
+            let field_ty = self.llvm_type(&field.ty);
+            let left_pointer = self.temp();
+            self.line(format!(
+                "{left_pointer} = getelementptr {record_ty}, {record_ty}* {left_holder}, i32 0, i32 {index}"
+            ));
+            let left_value = self.temp();
+            self.line(format!(
+                "{left_value} = load {field_ty}, {field_ty}* {left_pointer}"
+            ));
+            let right_pointer = self.temp();
+            self.line(format!(
+                "{right_pointer} = getelementptr {record_ty}, {record_ty}* {right_holder}, i32 0, i32 {index}"
+            ));
+            let right_value = self.temp();
+            self.line(format!(
+                "{right_value} = load {field_ty}, {field_ty}* {right_pointer}"
+            ));
+            let equal = match field_ty.as_str() {
+                "i64" | "i32" | "i8*" | "double" => {
+                    if field_ty == "i8*" {
+                        self.declare("declare i32 @hi_text_equal(i8*, i8*)");
+                        let code = self.temp();
+                        self.line(format!(
+                            "{code} = call i32 @hi_text_equal(i8* {left_value}, i8* {right_value})"
+                        ));
+                        let flag = self.temp();
+                        self.line(format!("{flag} = icmp ne i32 {code}, 0"));
+                        flag
+                    } else if field_ty == "double" {
+                        let code = self.temp();
+                        self.line(format!(
+                            "{code} = fcmp oeq double {left_value}, {right_value}"
+                        ));
+                        code
+                    } else {
+                        let code = self.temp();
+                        self.line(format!(
+                            "{code} = icmp eq {field_ty} {left_value}, {right_value}"
+                        ));
+                        code
+                    }
+                }
+                // 嵌套记录：递归。
+                other if self.layout_of_llvm_type(other).is_some() => {
+                    self.emit_record_equal(other, &left_value, &right_value)?
+                }
+                // 可空聚合：先比 `has`，都有值再比载荷。
+                "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool" => {
+                    let payload_ty = if field_ty == "%hi_opt_str" {
+                        "i8*"
+                    } else if field_ty == "%hi_opt_float" {
+                        "double"
+                    } else if field_ty == "%hi_opt_bool" {
+                        "i32"
+                    } else {
+                        "i64"
+                    };
+                    let left_has = self.temp();
+                    self.line(format!(
+                        "{left_has} = extractvalue {field_ty} {left_value}, 0"
+                    ));
+                    let right_has = self.temp();
+                    self.line(format!(
+                        "{right_has} = extractvalue {field_ty} {right_value}, 0"
+                    ));
+                    let same_has = self.temp();
+                    self.line(format!(
+                        "{same_has} = icmp eq i32 {left_has}, {right_has}"
+                    ));
+                    let left_payload = self.temp();
+                    self.line(format!(
+                        "{left_payload} = extractvalue {field_ty} {left_value}, 1"
+                    ));
+                    let right_payload = self.temp();
+                    self.line(format!(
+                        "{right_payload} = extractvalue {field_ty} {right_value}, 1"
+                    ));
+                    let same_payload = if payload_ty == "i8*" {
+                        self.declare("declare i32 @hi_text_equal(i8*, i8*)");
+                        let code = self.temp();
+                        self.line(format!(
+                            "{code} = call i32 @hi_text_equal(i8* {left_payload}, i8* {right_payload})"
+                        ));
+                        let flag = self.temp();
+                        self.line(format!("{flag} = icmp ne i32 {code}, 0"));
+                        flag
+                    } else if payload_ty == "double" {
+                        let code = self.temp();
+                        self.line(format!(
+                            "{code} = fcmp oeq double {left_payload}, {right_payload}"
+                        ));
+                        code
+                    } else {
+                        let code = self.temp();
+                        self.line(format!(
+                            "{code} = icmp eq {payload_ty} {left_payload}, {right_payload}"
+                        ));
+                        code
+                    };
+                    // 缺失时载荷不参与比较：`(same_has && (!left_has || same_payload))`。
+                    let zero = self.temp();
+                    self.line(format!("{zero} = icmp eq i32 {left_has}, 0"));
+                    let payload_ok = self.temp();
+                    self.line(format!("{payload_ok} = or i1 {zero}, {same_payload}"));
+                    let combined = self.temp();
+                    self.line(format!("{combined} = and i1 {same_has}, {payload_ok}"));
+                    combined
+                }
+                other => {
+                    return Err(format!(
+                        "ir_to_llvm 还不能比较记录 {} 的字段 {}（类型 {other}）：\
+                         结构相等目前覆盖标量 / 文本 / 可空标量 / 嵌套记录",
+                        layout.name, field.name
+                    ));
+                }
+            };
+            all.push(equal);
+        }
+        if all.is_empty() {
+            let one = self.temp();
+            self.line(format!("{one} = icmp eq i32 0, 0"));
+            return Ok(one);
+        }
+        let mut combined = all[0].clone();
+        for next in &all[1..] {
+            let merged = self.temp();
+            self.line(format!("{merged} = and i1 {combined}, {next}"));
+            combined = merged;
+        }
+        Ok(combined)
     }
 
     fn emit_method_call(

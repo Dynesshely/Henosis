@@ -674,6 +674,10 @@ struct Generator {
     val_printer_defs: Vec<String>,
     /// 记录列表字段预生成的那批打印器定义（`finish` 里补写到 `out`）。
     rlist_pre_generated_defs: Vec<String>,
+    /// 用到了 `==` / `!=` 的记录名：决定 `finish` 要不要发它们的结构相等函数。
+    ///
+    /// 只在**真的比较过**时才发，产物不为「定义了 `==` 却没用到」的记录多发一行。
+    record_eq_used: std::collections::BTreeSet<String>,
     /// 值打印器（`hi_valprint_N`）的 C 原型。
     ///
     /// 与旧路径同一条缺陷：定义排在所有函数之后，而调用点可以出现在函数体 /
@@ -2999,6 +3003,34 @@ impl Generator {
                 // - 大小比较：用**宽容版**（判不出类型当「不是文本」）。这四个运算
                 //   原先根本不判类型，若改成一判不出就报错，会把本来能编译的程序
                 //   变成编译错误 —— 那是「后端比基准更严格」，同样不允许。
+                // **记录的结构相等**（`a == b` / `a != b`）。
+                //
+                // 聚合类型在 C 里没有内建 `==`——不接管的话会生成 `a == b`，
+                // clang 报 `invalid operands to binary expression ('P' and 'P')`。
+                // 判据与打印器同一张布局表：「两边都是同一个具名记录」。
+                //
+                // 必须在 `text_compare` 之前：记录**不是**文本，落进去会让
+                // `value_is_text` 报「无法判断该值的 C 类型」。
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if let (Some(left_ty), Some(right_ty)) =
+                        (self.value_ctype_opt(left), self.value_ctype_opt(right))
+                    {
+                        if left_ty == right_ty
+                            && self.record_layouts.iter().any(|(name, _)| *name == left_ty)
+                        {
+                            let left_code = self.emit_value(left)?;
+                            let right_code = self.emit_value(right)?;
+                            self.record_eq_used.insert(left_ty.clone());
+                            let call = format!(
+                                "hi_eqeq_{left_ty}({left_code}, {right_code})"
+                            );
+                            return Ok(match op {
+                                BinOp::Eq => format!("({call} != 0)"),
+                                _ => format!("({call} == 0)"),
+                            });
+                        }
+                    }
+                }
                 let text_compare = match op {
                     BinOp::Eq | BinOp::Ne => {
                         self.value_is_text(left)? && self.value_is_text(right)?
@@ -12773,6 +12805,101 @@ impl Generator {
         }
         if !self.record_layouts.is_empty() {
             out.push('\n');
+        }
+        // **记录的结构相等**（`a == b` / `a != b`）。
+        //
+        // 与解释器 `value.rs:183` 的 `impl PartialEq for Value` 同一条语义：**逐字段比**，
+        // 不是比内存、也不是比指针。缺这一步时 C 直接生成 `a == b`，clang 报
+        // `invalid operands to binary expression ('P' and 'P')`——聚合类型没有内建 `==`。
+        //
+        // 字段分派与打印器同一张表（那是「字段的 C 类型」唯一的事实源）：
+        // 标量直接比、文本走 strcmp、嵌套记录递归、可选比 `has` + 载荷。
+        // **其余字段类型明确报错**——不猜，猜错就是静默的 `false`。
+        if !self.record_eq_used.is_empty() {
+            // **传递闭包**：比较器会递归调用字段记录的比较器
+            // （`record B { a: A }` 的 `hi_eqeq_B` 里调 `hi_eqeq_A`），
+            // 所以被引用到的记录也要生成。只登记「用户直接比较的那个」时，
+            // 字段分派会落到「不支持的字段类型」分支，报
+            // `还不能比较记录 B 的字段 a（类型 A）`——实测 e10 就是这么挂的。
+            loop {
+                let mut added = Vec::new();
+                for (name, fields) in &self.record_layouts {
+                    if !self.record_eq_used.contains(name) {
+                        continue;
+                    }
+                    for (_, ctype) in fields {
+                        if self.record_layouts.iter().any(|(other, _)| other == ctype)
+                            && !self.record_eq_used.contains(ctype)
+                        {
+                            added.push(ctype.clone());
+                        }
+                    }
+                }
+                if added.is_empty() {
+                    break;
+                }
+                for name in added {
+                    self.record_eq_used.insert(name);
+                }
+            }
+            // 互相引用（`record A { b: B }` + `record B { a: A }`）时先补一轮前置声明。
+            for record in &self.record_eq_used {
+                out.push_str(&format!(
+                    "static int hi_eqeq_{record}({record} a, {record} b);\n"
+                ));
+            }
+            out.push('\n');
+            let layouts = self.record_layouts.clone();
+            let used = self.record_eq_used.clone();
+            for (name, fields) in &layouts {
+                if !used.contains(name) {
+                    continue;
+                }
+                out.push_str(&format!(
+                    "\nstatic int hi_eqeq_{name}({name} a, {name} b) {{\n"
+                ));
+                for (field, ctype) in fields {
+                    let comparison = match ctype.as_str() {
+                        "hi_int" | "int" | "hi_float" => format!("a.{field} == b.{field}"),
+                        "const char*" => format!(
+                            "(hi_text_equal(a.{field}, b.{field}))"
+                        ),
+                        // 可空：先比 `has`，都有值再比载荷。缺失与零值必须分开
+                        // （`x: Integer?` 的 `null` 与 `0` 不相等）。
+                        "hi_opt_int" => format!(
+                            "(a.{field}.has == b.{field}.has && (!a.{field}.has || a.{field}.value == b.{field}.value))"
+                        ),
+                        "hi_opt_str" => format!(
+                            "(a.{field}.has == b.{field}.has && (!a.{field}.has || hi_text_equal(a.{field}.value, b.{field}.value)))"
+                        ),
+                        "hi_opt_float" => format!(
+                            "(a.{field}.has == b.{field}.has && (!a.{field}.has || a.{field}.value == b.{field}.value))"
+                        ),
+                        "hi_opt_bool" => format!(
+                            "(a.{field}.has == b.{field}.has && (!a.{field}.has || a.{field}.value == b.{field}.value))"
+                        ),
+                        other if used.contains(other) => {
+                            format!("(hi_eqeq_{other}(a.{field}, b.{field}))")
+                        }
+                        // 列表 / Map / DateTime 等：本批**明确报错**，不猜。
+                        // 猜错（比如比成内存）就是静默的 `false`，比编译失败危险得多。
+                        other => {
+                            return Err(format!(
+                                "ir_to_c 还不能比较记录 `{name}` 的字段 `{field}`（类型 {other}）：\
+                                 结构相等目前覆盖标量 / 文本 / 可空标量 / 嵌套记录"
+                            ))
+                        }
+                    };
+                    // **括号不能省**：`comparison` 是 `a.v == b.v` 这类表达式，
+                    // 写成 `if (!{comparison})` 会被解析成 `if ((!a.v) == b.v)`——
+                    // 实测 `P(v: 1) == P(v: 2)` 返回 `true`（`0 == 2` 是假，于是
+                    // 不 return 0，走到 return 1）。必须包一层括号。
+                    out.push_str(&format!(
+                        "    if (!({comparison})) {{\n        return 0;\n    }}\n"
+                    ));
+                }
+                out.push_str("    return 1;\n}\n");
+            }
         }
         // 记录的 **fmt 池**打印器（值位置插值 / 文本 `+` 用，见
         // `record_fmt_printer`）：只在某处真的把记录插进 fmt 池时才存在，
