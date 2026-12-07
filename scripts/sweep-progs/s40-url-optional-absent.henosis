@@ -1,0 +1,8 @@
+switch Url.parse("http://a.com/x") {
+    Ok(u) => {
+        print(u.query == null)
+        print(u.fragment == null)
+        print(u.port == null)
+    }
+    Err(e) => print("err")
+}

@@ -1,0 +1,12 @@
+switch Url.parse("http://user@example.com:8080/a/b?q=1#frag") {
+    Ok(u) => {
+        print(u.scheme)
+        print(u.host)
+        print(u.path)
+        print(u.query ?? "NONE")
+        print(u.fragment ?? "NONE")
+        print(u.userinfo ?? "NONE")
+        print(u.port ?? -1)
+    }
+    Err(e) => print("err")
+}
