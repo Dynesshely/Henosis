@@ -3922,6 +3922,31 @@ int hi_slist_equal(hi_int a_len, const char **a_items, hi_int b_len, const char 
  * 比较方式由调用方给的回调决定（与 `hi_print_rlist_fields` 同一条协议）。
  *
  * 回调签名是 `int (*)(const void *, const void *)`——返回 0 表示不相等。 */
+/* Map 的结构相等（`{ "a": 1 } == { "a": 1 }`）。
+ *
+ * 语义基准是解释器的 `Value::Map(Vec<(Value, Value)>)`——它是**有序对列表**，
+ * 所以 `a == b` 就是**逐位置的键值比较**，不是「查表找同一个键」。顺序有意义：
+ * `{ "a": 1, "b": 2 }` 与 `{ "b": 2, "a": 1 }` 在解释器里**不相等**。
+ *
+ * 键按文本比（`hi_text_equal`），值按 `hi_val_slot_equal`（先比 kind 再比载荷）。
+ * **值槽里放记录的 Map 不在这里**：记录的 `p` 是装箱指针，直接比指针是错值——
+ * 那种 Map 目前由生成侧明确报错，属下一批（要按 V 生成值比较器）。 */
+int hi_map_equal(hi_int a_len, const char **a_keys, const hi_val *a_values,
+                 hi_int b_len, const char **b_keys, const hi_val *b_values) {
+    if (a_len != b_len) {
+        return 0;
+    }
+    for (hi_int i = 0; i < a_len; i++) {
+        if (!hi_text_equal(a_keys[i], b_keys[i])) {
+            return 0;
+        }
+        if (!hi_val_slot_equal(&a_values[i], &b_values[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int hi_rlist_equal(hi_int a_len, void **a_items, hi_int b_len, void **b_items,
                    int (*equal)(const void *, const void *)) {
     if (a_len != b_len) {
