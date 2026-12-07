@@ -4412,6 +4412,52 @@ impl<'a> Generator<'a> {
                 return Ok((as_int, "i32".to_string()));
             }
         }
+        // **Map 的结构相等**：解释器的 `Value::Map(Vec<(Value, Value)>)` 是**有序对列表**，
+        // 所以逐位置比键值，不是查表。运行时入口与 C 侧同一个（`hi_map_equal`）。
+        if matches!(op, crate::ir::BinOp::Eq | crate::ir::BinOp::Ne)
+            && left_ty == "%hi_map"
+            && right_ty == "%hi_map"
+        {
+            let value_ty = self
+                .map_value_llvm_ty(left)
+                .or_else(|| self.map_value_llvm_ty(right));
+            if let Some(value_ty) = value_ty {
+                // 值槽里放记录：`p` 是装箱指针，直接比指针会静默给错值。
+                if self.layout_of_llvm_type(&value_ty).is_some() {
+                    return Err(format!(
+                        "ir_to_llvm 还不能比较值类型为记录（{value_ty}）的 Map：\
+                         值槽里是装箱指针，直接比指针会静默给出错误的相等结果"
+                    ));
+                }
+            }
+            let left_len = self.temp();
+            let left_keys = self.temp();
+            let left_values = self.temp();
+            self.line(format!("{left_len} = extractvalue %hi_map {left_code}, 0"));
+            self.line(format!("{left_keys} = extractvalue %hi_map {left_code}, 1"));
+            self.line(format!("{left_values} = extractvalue %hi_map {left_code}, 2"));
+            let right_len = self.temp();
+            let right_keys = self.temp();
+            let right_values = self.temp();
+            self.line(format!("{right_len} = extractvalue %hi_map {right_code}, 0"));
+            self.line(format!("{right_keys} = extractvalue %hi_map {right_code}, 1"));
+            self.line(format!("{right_values} = extractvalue %hi_map {right_code}, 2"));
+            self.declare(
+                "declare i32 @hi_map_equal(i64, i8**, %hi_val*, i64, i8**, %hi_val*)",
+            );
+            let code = self.temp();
+            self.line(format!(
+                "{code} = call i32 @hi_map_equal(i64 {left_len}, i8** {left_keys}, %hi_val* {left_values}, i64 {right_len}, i8** {right_keys}, %hi_val* {right_values})"
+            ));
+            let flag = self.temp();
+            self.line(format!("{flag} = icmp ne i32 {code}, 0"));
+            let wanted = if matches!(op, crate::ir::BinOp::Eq) { "1" } else { "0" };
+            let result = self.temp();
+            self.line(format!("{result} = icmp eq i1 {flag}, {wanted}"));
+            let as_int = self.temp();
+            self.line(format!("{as_int} = zext i1 {result} to i32"));
+            return Ok((as_int, "i32".to_string()));
+        }
         // **记录的结构相等**（`a == b` / `a != b`）：与解释器 `value.rs:183` 的
         // `impl PartialEq for Value` 同一条语义——**逐字段比**，不是比内存。
         // 缺这一步时 `promote` 报 `%P -> i64`。

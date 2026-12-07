@@ -3088,6 +3088,48 @@ impl Generator {
                         }
                     }
                 }
+                // **Map 的结构相等**（`{ "a": 1 } == { "a": 1 }`）。
+                //
+                // 语义基准是解释器的 `Value::Map(Vec<(Value, Value)>)`——**有序对列表**，
+                // 所以是逐位置的键值比较，不是查表。顺序有意义。
+                //
+                // **值槽里放记录的 Map 明确拒绝**：记录的 `hi_val.p` 是装箱指针，
+                // 直接比指针是错值（两个内容相同的记录是不同指针）。那种要按 V
+                // 生成值比较器，属下一批。
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if let (Some(left_ty), Some(right_ty)) =
+                        (self.value_ctype_opt(left), self.value_ctype_opt(right))
+                    {
+                        if left_ty == "hi_map" && right_ty == "hi_map" {
+                            let value_ty = self
+                                .map_value_of(left)
+                                .or_else(|| self.map_value_of(right));
+                            if let Some(value_ty) = value_ty {
+                                if self
+                                    .record_layouts
+                                    .iter()
+                                    .any(|(name, _)| *name == value_ty)
+                                {
+                                    return Err(format!(
+                                        "ir_to_c 还不能比较值类型为记录（{value_ty}）的 Map：\
+                                         值槽里是装箱指针，直接比指针会静默给出错误的相等结果"
+                                    ));
+                                }
+                            }
+                            let left_code = self.emit_value(left)?;
+                            let right_code = self.emit_value(right)?;
+                            let left_holder = self.fresh_temp();
+                            let right_holder = self.fresh_temp();
+                            let call = format!(
+                                "({{ hi_map {left_holder} = {left_code}; hi_map {right_holder} = {right_code}; hi_map_equal({left_holder}.len, {left_holder}.keys, {left_holder}.values, {right_holder}.len, {right_holder}.keys, {right_holder}.values); }})"
+                            );
+                            return Ok(match op {
+                                BinOp::Eq => format!("({call} != 0)"),
+                                _ => format!("({call} == 0)"),
+                            });
+                        }
+                    }
+                }
                 // **记录的结构相等**（`a == b` / `a != b`）。
                 //
                 // 聚合类型在 C 里没有内建 `==`——不接管的话会生成 `a == b`，
