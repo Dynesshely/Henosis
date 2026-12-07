@@ -12901,6 +12901,12 @@ impl Generator {
             {
                 let layouts = self.record_layouts.clone();
                 let mut keys: Vec<String> = Vec::new();
+                // **Map 字段的值槽打印器**同样要预生成：它进的是同一张
+                // `val_printer_defs` / `val_printer_prototypes`，而原型必须排在
+                // 记录打印器之前。缺这一步时 `record R { m: Map<…> }` 那行生成
+                // `hi_print_map_fields(…, hi_valprint_0)`，clang 报
+                // `use of undeclared identifier 'hi_valprint_0'`。
+                let mut map_values: Vec<String> = Vec::new();
                 for (record, fields) in &layouts {
                     for (field, ctype) in fields {
                         let declared = self.record_declared.get(record.as_str()).and_then(
@@ -12919,6 +12925,16 @@ impl Generator {
                                     keys.push(key);
                                 }
                             }
+                            "hi_map" => {
+                                if let Some(value_ty) =
+                                    declared.and_then(|(_, ty)| match ty {
+                                        Ty::Map(_, value) => self.map_value_ctype_of_ty(value),
+                                        _ => None,
+                                    })
+                                {
+                                    map_values.push(value_ty);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -12928,16 +12944,37 @@ impl Generator {
                 for key in &keys {
                     self.rlist_val_printer(key)?;
                 }
+                for value_ty in &map_values {
+                    self.val_printer(value_ty)?;
+                }
                 // 定义同样要留一份：`val_printer_defs` 在 `emit_module` 里已被
                 // `std::mem::take` 消费，此处新 push 的条目没有别的读者。
                 self.rlist_pre_generated_defs = self.val_printer_defs.drain(before..).collect();
             }
+            // **两类原型都要补**：`rlist_printers`（`hi_rprint_N`，参数 `const void *`）
+            // 与 `val_printer_prototypes`（`hi_valprint_N`，参数 `const hi_val *`）。
+            // 后者的签名由 `val_printer` 自己给出，直接用它的文本。
             let mut prototypes: Vec<String> = self
                 .rlist_printers
                 .values()
                 .map(|name| format!("static void {name}(const void *v);"))
                 .collect();
+            prototypes.extend(self.val_printer_prototypes.iter().cloned());
+            // **按表重建**，不只补新生成的：`emit_module` 阶段就已经调用过
+            // `val_printer` 的场景（`print(r.m)` 直接打 Map 字段）里，原型
+            // 被那轮 `std::mem::take` 回填进了 `self.lines`——**位置在记录打印器
+            // 之后**（`self.lines` 追加在 `out` 末尾）。而记录打印器里也要用它，
+            // 于是报 `use of undeclared identifier 'hi_valprint_0'`。
+            //
+            // 表里有的就都能重建：名字已经定了，签名是固定的
+            // （`static void {name}(const hi_val *v)`）。
+            prototypes.extend(
+                self.val_printers
+                    .values()
+                    .map(|name| format!("static void {name}(const hi_val *v);")),
+            );
             prototypes.sort();
+            prototypes.dedup();
             if !prototypes.is_empty() {
                 // 打印器定义里会调 `hi_print_<记录>`，所以**记录的打印器也要先声明**。
                 // `nested` 那条前置声明只覆盖「记录作字段」的情形
@@ -13048,6 +13085,32 @@ impl Generator {
                 // （`record_declared`），与槽那条同一个 `rlist_printer_key_of_ty`。
                 //
                 // 拿不到键时明确报错，不兜 `hi_print_int`——那会把指针印成数值。
+                // **记录字段里的 Map**（`record R { m: Map<Text, Integer> }`）：
+                // `hi_map` 是按值传的聚合（`{ len, keys, values }`），整表打印器直接吃它，
+                // 但**值槽打印器要按 V 选**——V 只写在字段声明上。
+                if ctype == "hi_map" {
+                    let value_ty = self
+                        .record_declared
+                        .get(name.as_str())
+                        .and_then(|declared| {
+                            declared.iter().find(|(field_name, _)| field_name == field)
+                        })
+                        .and_then(|(_, ty)| match ty {
+                            Ty::Map(_, value) => self.map_value_ctype_of_ty(value),
+                            _ => None,
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "记录字段 `{field}` 的类型 {ctype} 还不能打印：\
+                                 它的值类型没有写在字段声明上（写成 `{field}: Map<Text, V>`）"
+                            )
+                        })?;
+                    let printer = self.val_printer(&value_ty)?;
+                    out.push_str(&format!(
+                        "    hi_print_map_fields(v.{field}.len, v.{field}.keys, v.{field}.values, {printer});\n"
+                    ));
+                    continue;
+                }
                 if ctype == "hi_rlist" {
                     let key = self
                         .record_declared
