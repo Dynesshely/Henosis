@@ -124,18 +124,29 @@ fn main() {
 
 ### 原生后端边界
 
-C / LLVM 没有 HTTP/TLS 运行时。`fetch` / `Url.*` / `Header.*` / `Request` / `Response` / `Tls` / `NetError`
-在**编译期**明确报错，文案指向 [0030](../decisions/0030-net-api.md)，不生成网络调用、不静默降级（0030 D8 的 C 级）。
+C / LLVM 没有 HTTP/TLS 运行时。`fetch` / `Request` / `Response` / `Tls` 与
+`Response.stream()` / `resolve` 在**编译期**明确报错，文案指向
+[0030](../decisions/0030-net-api.md)，不生成网络调用、不静默降级（0030 D8 的 C 级）。
 
-**2026-12-07 现状细分**（`07a073e` 之后）：
+**2026-12-07 现状**（`ae9ae27` 之后）——B 级已全部落地：
 
-| 缺口 | 还剩什么 |
-|---|---|
-| 「返回位置 `Result<记录>`」 | ✅ **已落地**。`switch make() { Ok(e) => e.field }` 与 `let r = make()` + `switch r` 两种形态三路一致；以前两后端都把 `e` 兜成整数 |
-| `Url.*` | 卡点从「返回位置记录」变成**「记录跨 C ABI」**：`Url` 有 4 个 `Option` 字段，而 `henosis-rt` 今天全是标量进出，没有「返回记录」的形态 |
-| `Header.*` / `Request` / `Response` | 需**记录持有列表**（`List<HeaderEntry>` / `List<Byte>`），与容器嵌套那条线同源 |
+| 能力 | 解释器 | C | LLVM |
+|---|---|---|---|
+| `Result<记录>` 的载荷 | ✅ | ✅ | ✅ |
+| `Url.parse` / `Url.join` / 七个字段 | ✅ | ✅ | ✅ |
+| `NetError` 的 `kind` / `url` / `status` / `detail` / `message()` | ✅ | ✅ | ✅ |
+| `Header()` 构造 / `entries` / `length` | ✅ | ✅ | ✅ |
+| `Header.get` / `getAll` / `with` / `set` | ✅ | ✅ | ✅ |
+| `Request` / `Response` / `Tls` 构造、`fetch` | ✅ | ❌ | ❌ |
 
-也就是说：**解释器侧已完整；原生侧的第一道门（记录载荷）开了，第二道门（记录跨 ABI）还没开。**
+原生侧现在分两套 ABI（**有意的**）：C 后端按值传 `hi_rlist` 结构体（同一翻译单元，
+没有跨 ABI 问题）；LLVM 侧一律走 `_ptr` 出参（0019：Windows x64 上跨 ABI 的结构体
+传参 / 返回不可靠）。所以运行时里有 `hi_header_get` 与 `hi_header_get_ptr` 两组入口。
+**底层形状跟着各自调用方的 ABI 安全边界走，风格统一是次要的。**
+
+原生侧仍拒绝的只有 `fetch` 那一族：后端没有 HTTP/TLS 运行时，0030 把它们定为 C 级，
+不参与三路承诺。**不要为了「三路一致」把 `fetch` 降级成返回字符串**——那会同时毁掉
+错误模型与 0013 的语义。
 
 ### 实测工具
 
