@@ -1,0 +1,4 @@
+let h = Header()
+print(h.entries.length)
+print(h)
+print(h.get("missing"))
