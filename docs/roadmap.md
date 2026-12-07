@@ -250,6 +250,25 @@ opaque pointer 下 clang 不校验 pointee，所以**能编译**。
 | 块尾无值 | `comptime { let x = 1 }` 这类块尾不产生值，后端明确报错 |
 | 类字段名 / union 别名 | 未参与标识符编码（记录字段已覆盖） |
 | `Unit` 作为值 | `(print("x") then 5)` 这类左侧为 Unit 的表达式在原生后端不可用 |
+| **容器的可空表示** | `List<Integer>?` / `Map<Text, Integer>?`：解释器给 `null`，两个后端**明确拒绝**（「还没有 hi_ilist 的可空表示」）。今天只有标量四种（`Integer?` / `Text?` / `Number?` / `Boolean?`）有可空聚合 |
+| **容器的 Result 载荷** | `Result<List<Integer>, Text>`：`hi_result.value` 是 `hi_int`，装不下 `hi_ilist`。C 报 `initializing 'hi_int' with 'hi_ilist'`，LLVM 报 `%hi_ilist -> i64`。记录载荷走 `.obj` 已有通路，容器载荷还没有 |
+| **嵌套 Map 的值类型** | `Map<Text, Map<Text, Integer>>`：`hi_val` 装不下 `hi_map`（24 字节聚合），两后端明确拒绝 |
+
+> 2026-12-07：上面三条是同一批「矩阵探针」扫出来的（`target/probe-matrix2` 的 n01 / n07 / n08 / n10）。
+> 共同点是**解释器接受、两个后端明确拒绝**——按「后端真理标准」，它们是真实缺口，
+> 但都需要**新的运行时表示**（新的可空聚合 / 新的结果载荷通路 / 新的容器值槽），
+> 属于**结构性决策**，不是补一条分支能解决的。**先记在这里，等 ADR。**
+
+| **聚合类型的 `==`** | `record P { v: Integer }` 的 `a == b`、`[1, 2] == [1, 2]`：解释器按**结构相等**给 `true`（`value.rs:183` 的 `impl PartialEq for Value` 递归比较，含同一句柄短路），两个后端**直接报错**——C 生成 `a == b`（clang：`invalid operands to binary expression ('P' and 'P')`），LLVM 报 `%P -> i64` |
+
+> 2026-12-07：`==` 那条是第三批矩阵（`target/probe-matrix3` 的 p09 / p10）扫出来的。
+> 它比上面三条**容易**：不需要新的运行时表示，只需要生成「逐字段 / 逐元素」的比较，
+> 判据在解释器那边已经写得很清楚（`value.rs:183`）。但它是**基础操作**，
+> 一旦做就要覆盖记录 / 列表 / Map / 可选四族，否则会造出「列表能比、记录不能比」的新分歧。
+>
+> 参考：这份矩阵方法（按「字段类型 × 容器 × 嵌套 × 可选」枚举组合、三路对拍）
+> 一次就找出 6 条缺口。**继续扩大矩阵是有效的找缺口手段**，
+> 但它找出的大多需要 ADR，小的那类已经基本扫干净了。
 ## 下一步候选
 
 > 分层目标与进入条件见 [长期发展目标方案](long-term-plan.md)。
