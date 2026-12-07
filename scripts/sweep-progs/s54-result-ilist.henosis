@@ -1,0 +1,11 @@
+fn mk() -> Result<List<Integer>, Text> {
+    Ok([1, 2])
+}
+switch mk() {
+    Ok(xs) => {
+        print(xs)
+        print(xs.length)
+    }
+    Err(e) => print("err")
+}
+print(mk())
