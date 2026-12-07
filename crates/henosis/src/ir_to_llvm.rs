@@ -10052,6 +10052,16 @@ impl<'a> Generator<'a> {
                     "call void @hi_print_json_result_fields(i32 {flag}, %hi_json* {payload}, i8* {error})"
                 ));
             }
+            "%hi_ilist_result" => {
+                let list = self.field_value(&ty, &slot, 1, "%hi_ilist");
+                let (len, items, _) = self.list_parts("%hi_ilist", &list)?;
+                self.declare(
+                    "declare void @hi_print_ilist_result_fields(i32, i64, i64*, i8*)",
+                );
+                self.line(format!(
+                    "call void @hi_print_ilist_result_fields(i32 {flag}, i64 {len}, i64* {items}, i8* {error})"
+                ));
+            }
             "%hi_slist_result" => {
                 let list = self.field_value(&ty, &slot, 1, "%hi_slist");
                 let (len, items, _) = self.list_parts("%hi_slist", &list)?;
@@ -14504,6 +14514,8 @@ impl<'a> Generator<'a> {
         out.push_str("%hi_fresult = type { i32, double, i8* }\n");
         out.push_str("%hi_str_result = type { i32, i8*, i8* }\n");
         out.push_str("%hi_slist_result = type { i32, %hi_slist, i8* }\n");
+        // `Result<List<Integer>, …>`：载荷是 `%hi_ilist`（12 字节聚合），与 slist 同构。
+        out.push_str("%hi_ilist_result = type { i32, %hi_ilist, i8* }\n");
         out.push_str("%hi_regex_result = type { i32, %hi_regex*, i8* }\n");
         out.push_str("%hi_json_result = type { i32, %hi_json*, i8*, i8*, i64, i32 }\n");
         // `hi_json_error`（cbackend_native.c）：message / path / position / has_position。
@@ -15503,6 +15515,8 @@ fn result_payload_llvm(aggregate: &str) -> Option<&'static str> {
         // hi_str_result 的字段叫 value、hi_json_str_result 的叫 text，两者都是文本。
         "%hi_str_result" | "%hi_json_str_result" => Some("i8*"),
         "%hi_slist_result" => Some("%hi_slist"),
+        // `Result<List<Integer>, …>`：载荷是 `%hi_ilist`（12 字节聚合）。
+        "%hi_ilist_result" => Some("%hi_ilist"),
         "%hi_regex_result" => Some("%hi_regex*"),
         "%hi_json_result" => Some("%hi_json*"),
         // `Result<Url, NetError>`：两侧都是不透明句柄（cbackend_native.c）。
@@ -15556,7 +15570,15 @@ fn result_aggregate_of_tys(ok: &Ty, err: &Ty) -> &'static str {
             "Url" => "%hi_url_result",
             _ => "%hi_result",
         },
-        Ty::List(inner) if matches!(inner.as_ref(), Ty::Text) => "%hi_slist_result",
+        // 列表的 Result：按**元素类型**选聚合（与 C 侧同一条判据）。
+        //   `List<Text>`    → `%hi_slist_result`
+        //   `List<Integer>` → `%hi_ilist_result`
+        // 后者原先落到 `%hi_result`（载荷是 i64），装不下 `%hi_ilist`。
+        Ty::List(inner) => match inner.as_ref() {
+            Ty::Text => "%hi_slist_result",
+            Ty::Int => "%hi_ilist_result",
+            _ => "%hi_result",
+        },
         _ => "%hi_result",
     }
 }

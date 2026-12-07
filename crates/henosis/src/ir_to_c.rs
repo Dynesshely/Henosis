@@ -2137,6 +2137,7 @@ impl Generator {
             "hi_dt_result" => "(hi_dt_result){ 0, { 0, 0 }, 0 }".to_string(),
             "hi_str_result" => "(hi_str_result){ 0, 0, 0 }".to_string(),
             "hi_slist_result" => "(hi_slist_result){ 0, { 0, 0 }, 0 }".to_string(),
+            "hi_ilist_result" => "(hi_ilist_result){ 0, { 0, 0 }, 0 }".to_string(),
             "hi_opt_int" => "(hi_opt_int){ 0, 0 }".to_string(),
             "hi_opt_str" => "(hi_opt_str){ 0, 0 }".to_string(),
             // 语言层 `Number?` / `Boolean?` 的缺失聚合（与 hi_opt_int 同构）。
@@ -5933,6 +5934,10 @@ impl Generator {
             ("hi_slist_result", _) => Ok(format!(
                 "hi_print_slist_result_fields({code}.is_err, {code}.value.len, {code}.value.items, {code}.error); hi_nl();"
             )),
+            // `Result<List<Integer>, …>`：载荷是 `hi_ilist`，同样只收拆开的 len / items。
+            ("hi_ilist_result", _) => Ok(format!(
+                "hi_print_ilist_result_fields({code}.is_err, {code}.value.len, {code}.value.items, {code}.error); hi_nl();"
+            )),
             // 载荷是 `hi_datetime`：运行时只收拆开的两个标量。
             ("hi_dt_result", _) => Ok(format!(
                 "hi_print_dt_result_fields({code}.is_err, {code}.value.unix_millis, {code}.value.offset_minutes, {code}.error); hi_nl();"
@@ -8570,10 +8575,22 @@ impl Generator {
                 "Url" => "hi_url_result",
                 _ => "hi_result",
             },
-            // 列表的 Result 只实现了 `List<String>`（`hi_slist_result`）。
-            crate::ir::Ty::List(inner) if matches!(&**inner, crate::ir::Ty::Text) => {
-                "hi_slist_result"
-            }
+            // 列表的 Result：按**元素类型**选聚合，与其它分支同一条判据
+            // （聚合由 Ok 载荷决定）。
+            //   `List<Text>`    → `hi_slist_result`（`hi_slist`，16 字节）
+            //   `List<Integer>` → `hi_ilist_result`（`hi_ilist`，12 字节）
+            //
+            // 后者原先落到 `hi_result`，而那个的 `value` 是 `hi_int`——装不下
+            // `hi_ilist`，clang 报 `initializing 'hi_int' with an expression of
+            // incompatible type 'hi_ilist'`。
+            crate::ir::Ty::List(inner) => match &**inner {
+                crate::ir::Ty::Text => "hi_slist_result",
+                crate::ir::Ty::Int => "hi_ilist_result",
+                // `List<Number>` / `List<Boolean>`（`hi_vlist`）与 `List<记录>`
+                // （`hi_rlist`）的 Result 仍未覆盖——它们要各自的聚合与装箱通路，
+                // 属下一批。这里明确落入 `hi_result` 会在构造处报错，不是静默错值。
+                _ => "hi_result",
+            },
             _ => "hi_result",
         }
     }
@@ -8661,6 +8678,7 @@ impl Generator {
             // 字段名是 `text` 而不是 `value`（见 `bind_payload` 的字段选择）。
             "hi_json_str_result" => "const char*",
             "hi_slist_result" => "hi_slist",
+            "hi_ilist_result" => "hi_ilist",
             "hi_fresult" => "hi_float",
             // `hi_result` 的载荷按**声明类型**决定：`Result<Duration, TimeError>`
             // 的 Ok 是 `hi_duration`（`long long`，与 `hi_int` 同形），但方法分派
