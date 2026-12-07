@@ -1,0 +1,6 @@
+let s = "hi"
+let xs = [s]
+fn show() {
+    print(xs)
+}
+show()
