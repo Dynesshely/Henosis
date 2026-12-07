@@ -1,0 +1,10 @@
+record R {
+    m: Map<Text, Integer>
+}
+let r = R(m: { "a": 1, "b": 2 })
+print(r.m)
+print(r)
+record S {
+    mt: Map<Text, Text>
+}
+print(S(mt: { "k": "v" }))
