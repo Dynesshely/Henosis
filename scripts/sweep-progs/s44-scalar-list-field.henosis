@@ -1,0 +1,6 @@
+record R {
+    items: List<Integer>
+}
+let r = R(items: [1, 2, 3])
+print(r.items)
+print(r.items.length)
