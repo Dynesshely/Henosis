@@ -4458,6 +4458,79 @@ impl<'a> Generator<'a> {
             self.line(format!("{as_int} = zext i1 {result} to i32"));
             return Ok((as_int, "i32".to_string()));
         }
+        // **Result 的结构相等**（`Ok(1) == Ok(1)`）：先比变体、再比载荷。
+        // 与 C 侧同一条语义。覆盖 `%hi_result`（标量载荷）与 `%hi_ilist_result`。
+        //
+        // **记录载荷的 `%hi_result` 明确拒绝**（`.obj` 是装箱指针）。
+        // 内联生成而不是调运行时：C 那个入口按值收 `hi_result` 结构体（0019 不允许）。
+        if matches!(op, crate::ir::BinOp::Eq | crate::ir::BinOp::Ne)
+            && left_ty == right_ty
+            && (left_ty == "%hi_result" || left_ty == "%hi_ilist_result")
+        {
+            let left_is_err = self.temp();
+            let left_payload = self.temp();
+            let left_error = self.temp();
+            self.line(format!("{left_is_err} = extractvalue {left_ty} {left_code}, 0"));
+            self.line(format!("{left_payload} = extractvalue {left_ty} {left_code}, 1"));
+            self.line(format!("{left_error} = extractvalue {left_ty} {left_code}, 2"));
+            let right_is_err = self.temp();
+            let right_payload = self.temp();
+            let right_error = self.temp();
+            self.line(format!("{right_is_err} = extractvalue {left_ty} {right_code}, 0"));
+            self.line(format!("{right_payload} = extractvalue {left_ty} {right_code}, 1"));
+            self.line(format!("{right_error} = extractvalue {left_ty} {right_code}, 2"));
+            let same_variant = self.temp();
+            self.line(format!(
+                "{same_variant} = icmp eq i32 {left_is_err}, {right_is_err}"
+            ));
+            let is_err = self.temp();
+            self.line(format!("{is_err} = icmp ne i32 {left_is_err}, 0"));
+            self.declare("declare i32 @hi_text_equal(i8*, i8*)");
+            let error_equal = self.temp();
+            self.line(format!(
+                "{error_equal} = call i32 @hi_text_equal(i8* {left_error}, i8* {right_error})"
+            ));
+            let error_same = self.temp();
+            self.line(format!("{error_same} = icmp ne i32 {error_equal}, 0"));
+            let payload_same = if left_ty == "%hi_result" {
+                let code = self.temp();
+                self.line(format!(
+                    "{code} = icmp eq i64 {left_payload}, {right_payload}"
+                ));
+                code
+            } else {
+                let left_len = self.temp();
+                let left_items = self.temp();
+                self.line(format!("{left_len} = extractvalue %hi_ilist {left_payload}, 0"));
+                self.line(format!("{left_items} = extractvalue %hi_ilist {left_payload}, 1"));
+                let right_len = self.temp();
+                let right_items = self.temp();
+                self.line(format!("{right_len} = extractvalue %hi_ilist {right_payload}, 0"));
+                self.line(format!("{right_items} = extractvalue %hi_ilist {right_payload}, 1"));
+                self.declare("declare i32 @hi_ilist_equal(i64, i64*, i64, i64*)");
+                let code = self.temp();
+                self.line(format!(
+                    "{code} = call i32 @hi_ilist_equal(i64 {left_len}, i64* {left_items}, i64 {right_len}, i64* {right_items})"
+                ));
+                let flag = self.temp();
+                self.line(format!("{flag} = icmp ne i32 {code}, 0"));
+                flag
+            };
+            // 两个分支都算出来再 `select`，由 `and` 与 `same_variant` 兜住。
+            let chosen = self.temp();
+            self.line(format!(
+                "{chosen} = select i1 {is_err}, i1 {error_same}, i1 {payload_same}"
+            ));
+            let equal = self.temp();
+            self.line(format!("{equal} = and i1 {same_variant}, {chosen}"));
+            let wanted = if matches!(op, crate::ir::BinOp::Eq) { "1" } else { "0" };
+            let result = self.temp();
+            self.line(format!("{result} = icmp eq i1 {equal}, {wanted}"));
+            let as_int = self.temp();
+            self.line(format!("{as_int} = zext i1 {result} to i32"));
+            return Ok((as_int, "i32".to_string()));
+        }
+
         // **记录的结构相等**（`a == b` / `a != b`）：与解释器 `value.rs:183` 的
         // `impl PartialEq for Value` 同一条语义——**逐字段比**，不是比内存。
         // 缺这一步时 `promote` 报 `%P -> i64`。
