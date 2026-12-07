@@ -6809,10 +6809,59 @@ impl Generator {
     }
 
     /// 一个 Map 值的值类型（C 表示）。拿不到就 None。
+    /// 一个**字段读取**的声明类型（`r.m` / `o.xs` 的 `Ty`）。
+    ///
+    /// 记录里的容器字段（`m: Map<Text, Integer>` / `xs: List<Inner>`）的 V 与元素类型
+    /// 只写在**字段声明**上——槽表里没有它（那个位置是字段，不是槽）。
+    /// 判据与 `field_list_printer_key` 同一份：字段基座是槽、具名类型查 `slot_types`
+    /// （发射期登记的 C 类型名，对合成记录也有效），字段取 `record_declared`。
+    fn field_declared_ty(&self, place: &Place) -> Option<crate::ir::Ty> {
+        let Place::Field(base, name) = place else {
+            return None;
+        };
+        let Place::Slot(slot) = &**base else {
+            return None;
+        };
+        let type_name = match self.slot_types.get(&slot.0) {
+            Some(ctype) => ctype.clone(),
+            None => match self.slot_mir_types.get(&slot.0)? {
+                Ty::Named(name) => name.clone(),
+                _ => return None,
+            },
+        };
+        self.record_declared
+            .get(type_name.as_str())?
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, ty)| ty.clone())
+    }
+
+    /// 记录列表元素键 → 元素的 **C 值类型**（`hi_map` / `hi_json*` / 记录名）。
+    ///
+    /// 槽与字段两条来源共用这一处：键的形态（`hi_map#<V>` 前缀 / `hi_json*`）
+    /// 决定「怎么从 `void**` 里取出来」，与 `emit_place` 的 `hi_rlist` 分支同一条判据。
+    fn rlist_element_ctype_of_key(key: &str) -> Option<String> {
+        if key.starts_with("hi_map#") {
+            return Some("hi_map".to_string());
+        }
+        if key == "hi_json*" {
+            return Some("hi_json*".to_string());
+        }
+        Some(key.to_string())
+    }
+
     fn map_value_of(&self, value: &Value) -> Option<String> {
         let value = Self::strip_sequence(value);
         match value {
             Value::Load(Place::Slot(slot)) => self.map_values.get(&slot.0).cloned(),
+            // **记录字段里的 Map**（`record R { m: Map<Text, Integer> }` + `print(r.m)`）：
+            // V 只写在字段声明上，槽表里没有这个位置。缺这一支时打印
+            // `print(r.m)` 报「无法确定要打印的 Map 的值类型（V 未登记）」——
+            // 而同一个 Map 落到槽上再打印是通的。
+            Value::Field(place) => match self.field_declared_ty(place)? {
+                Ty::Map(_, value) => self.map_value_ctype_of_ty(&value),
+                _ => None,
+            },
             Value::Call {
                 callee: Callee::Function { name, .. },
                 ..
@@ -10490,12 +10539,20 @@ impl Generator {
             // 记录与 Map 装箱了要解引用，Json 不装箱、句柄就是元素本身。
             "hi_rlist" => match base {
                 Place::Slot(slot) => self.rlist_elements.get(&slot.0).cloned().or_else(|| {
-                    match self.rlist_printers_keys.get(&slot.0)?.as_str() {
-                        key if key.starts_with("hi_map#") => Some("hi_map".to_string()),
-                        "hi_json*" => Some("hi_json*".to_string()),
-                        _ => None,
-                    }
+                    let key = self.rlist_printers_keys.get(&slot.0)?;
+                    Self::rlist_element_ctype_of_key(key)
                 }),
+                // **记录字段里的记录列表**（`o.xs[0]`）：元素类型只写在字段声明上。
+                // 缺这一支时报「无法确定这个记录列表的元素类型（只登记在声明处）」——
+                // `print(o.xs)` 是通的（那条走 `field_list_printer_key`），
+                // 但**下标访问**走的是这里，两条路各漏一次。
+                Place::Field(_, _) => match self.field_declared_ty(base)? {
+                    Ty::List(inner) => {
+                        let key = self.rlist_printer_key_of_ty(&inner)?;
+                        Self::rlist_element_ctype_of_key(&key)
+                    }
+                    _ => None,
+                },
                 _ => None,
             },
             // 值槽列表：元素是 `hi_val`，**载荷宽度**由 V 决定（Number → hi_float、
@@ -12529,21 +12586,23 @@ impl Generator {
                 let mut keys: Vec<String> = Vec::new();
                 for (record, fields) in &layouts {
                     for (field, ctype) in fields {
-                        if ctype != "hi_rlist" {
-                            continue;
-                        }
-                        if let Some(key) = self
-                            .record_declared
-                            .get(record.as_str())
-                            .and_then(|declared| {
+                        let declared = self.record_declared.get(record.as_str()).and_then(
+                            |declared| {
                                 declared.iter().find(|(name, _)| name == field)
-                            })
-                            .and_then(|(_, ty)| match ty {
-                                Ty::List(inner) => self.rlist_printer_key_of_ty(inner),
-                                _ => None,
-                            })
-                        {
-                            keys.push(key);
+                            },
+                        );
+                        match ctype.as_str() {
+                            "hi_rlist" => {
+                                if let Some(key) =
+                                    declared.and_then(|(_, ty)| match ty {
+                                        Ty::List(inner) => self.rlist_printer_key_of_ty(inner),
+                                        _ => None,
+                                    })
+                                {
+                                    keys.push(key);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }

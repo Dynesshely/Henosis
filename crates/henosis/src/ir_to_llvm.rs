@@ -7489,8 +7489,37 @@ impl<'a> Generator<'a> {
     fn rlist_element_llvm(&self, base: &Place) -> Option<String> {
         match base {
             Place::Slot(slot) => self.rlist_elements.get(&slot.0).cloned(),
+            // **记录字段里的记录列表**（`o.xs[0]`）：元素类型只写在字段声明上。
+            // 缺这一支时报「无法确定这个记录列表的元素类型（只登记在声明处）」——
+            // `print(o.xs)` 是通的（那条走 `field_list_print_key`），
+            // 但**下标访问**走的是这里，两条路各漏一次。
+            Place::Field(inner, field) => {
+                let key = self.field_list_print_key(base)?;
+                let _ = (inner, field);
+                self.record_name_of_llvm_key(&key)
+            }
             _ => None,
         }
+    }
+
+    /// 一个打印器键（记录名 / `hi_map#<V>` / `hi_json*`）→ 元素的 LLVM 值类型。
+    ///
+    /// `rlist_elements` 里存的是**记录名**（`Inner`），而 `hi_map` 与 Json 的元素
+    /// 类型由键的形态决定——与 C 侧 `rlist_element_ctype_of_key` 同一条判据。
+    fn record_name_of_llvm_key(&self, key: &str) -> Option<String> {
+        if key.starts_with("hi_map#") {
+            return Some("%hi_map".to_string());
+        }
+        if key == "hi_json*" {
+            return Some("%hi_json*".to_string());
+        }
+        // `field_list_print_key` 给的是**裸记录名**（`Inner`），而
+        // `rlist_elements` 里存的是**带前缀的 LLVM 类型**（`%Inner`）——
+        // 统一在这里补前缀，但**已带的不重复加**（否则 `%%Inner`）。
+        if key.starts_with('%') {
+            return Some(key.to_string());
+        }
+        Some(format!("%{key}"))
     }
 
     /// 一个**打印实参** → `%hi_rlist` 的打印器键。
