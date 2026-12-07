@@ -9209,7 +9209,43 @@ impl<'a> Generator<'a> {
     /// 与 `map_value_ty` 的分工：那个从声明注解取（V 是语言层 `Ty`），这个补上
     /// 「V 只在值的形态里」的四种形状——`Map.from` / `set` / `remove` / `mapValues`
     /// （`mapValues` 的 V2 只存在于 lambda 返回类型上，见 `closure_ret_types`）。
+    /// 一个**字段读取**的声明类型（`r.m` 的 `Ty`）。
+    ///
+    /// 与 C 侧 `field_declared_ty` 同一条判据：字段基座是槽 → 具名类型查
+    /// `slot_mir_types` → 字段取 `mir.types[].fields`。
+    fn field_declared_llvm_ty(&self, place: &Place) -> Option<Ty> {
+        let Place::Field(base, name) = place else {
+            return None;
+        };
+        let Place::Slot(slot) = &**base else {
+            return None;
+        };
+        let Ty::Named(type_name) = self.slot_mir_types.get(&slot.0)? else {
+            return None;
+        };
+        let layout = self
+            .mir
+            .types
+            .iter()
+            .find(|layout| &layout.name == type_name)?;
+        layout
+            .fields
+            .iter()
+            .find(|field| &field.name == name)
+            .map(|field| field.ty.clone())
+    }
+
     fn map_value_llvm_ty(&self, value: &Value) -> Option<String> {
+        // **记录字段里的 Map**（`record R { m: Map<Text, Integer> }` + `print(r.m)`）：
+        // V 只写在字段声明上，槽表里没有这个位置。与 C 侧 `map_value_of` 同一条判据。
+        if let Value::Field(place) = value {
+            if let Some(ty) = self.field_declared_llvm_ty(place) {
+                if let Ty::Map(_, map_value) = ty {
+                    return Some(self.llvm_type(&map_value));
+                }
+            }
+            return None;
+        }
         match value {
             Value::Call {
                 callee: Callee::Method(name),
@@ -10069,6 +10105,33 @@ impl<'a> Generator<'a> {
                     self.declare("declare void @hi_print_slist_fields(i64, i8**)");
                     self.line(format!(
                         "call void @hi_print_slist_fields(i64 {len}, i8** {items})"
+                    ));
+                }
+                // **记录字段里的 Map**（`record R { m: Map<Text, Integer> }`）：
+                // 值槽打印器按 V 生成（与 C 侧 `hi_map` 那条分支逐项对应）。
+                "%hi_map" => {
+                    let Ty::Map(_, map_value) = &field.ty else {
+                        return Err(format!(
+                            "记录 {} 的字段 {} 声明类型不是 Map，但 LLVM 类型是 %hi_map",
+                            layout.name, field.name
+                        ));
+                    };
+                    // 值槽打印器的键就是 V 的 LLVM 类型——直接从**字段声明类型**推
+                    // （`map_value_llvm_ty` 那个是从**值**推，这里只有 `Ty`）。
+                    // 注意变量名：外层 `value` 是字段的 LLVM 值，别遮蔽它。
+                    let value_ty = self.llvm_type(map_value);
+                    let printer = self.val_printer(&value_ty)?;
+                    let length = self.temp();
+                    let keys = self.temp();
+                    let values = self.temp();
+                    self.line(format!("{length} = extractvalue %hi_map {value}, 0"));
+                    self.line(format!("{keys} = extractvalue %hi_map {value}, 1"));
+                    self.line(format!("{values} = extractvalue %hi_map {value}, 2"));
+                    self.declare(
+                        "declare void @hi_print_map_fields(i64, i8**, %hi_val*, void (i8*)*)",
+                    );
+                    self.line(format!(
+                        "call void @hi_print_map_fields(i64 {length}, i8** {keys}, %hi_val* {values}, void (i8*)* @{printer})"
                     ));
                 }
                 // **记录 / Map / Json 元素的列表字段**（`record Outer { xs: List<Inner> }`）：
