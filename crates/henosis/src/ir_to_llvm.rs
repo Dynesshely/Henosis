@@ -261,6 +261,8 @@ struct Generator<'a> {
     net_header_used: bool,
     /// 用到了 `==` / `!=` 的记录名（决定 `finish` 要不要发它们的结构相等函数）。
     record_eq_used: std::collections::BTreeSet<String>,
+    /// 记录列表的元素比较器：键 → `hi_requal_N`（与 `rlist_printers` 同一套机制）。
+    rlist_eqeqs: std::collections::HashMap<String, String>,
     /// 要发射的方法（类方法 / 记录 extend / 接口默认方法副本）。
     methods: Vec<MethodPlan>,
     /// union 变体 → 枚举值。按**出现顺序**编号，与 C 后端 variants 同一口径。
@@ -480,6 +482,7 @@ impl<'a> Generator<'a> {
             named_types: std::collections::HashMap::new(),
             net_header_used: false,
             record_eq_used: std::collections::BTreeSet::new(),
+            rlist_eqeqs: std::collections::HashMap::new(),
             methods: Vec::new(),
             variants: Vec::new(),
             map_keys: Vec::new(),
@@ -4347,6 +4350,57 @@ impl<'a> Generator<'a> {
                 let code = self.temp();
                 self.line(format!(
                     "{code} = call i32 @{function}(i64 {left_len}, {item_ty} {left_items}, i64 {right_len}, {item_ty} {right_items})"
+                ));
+                let flag = self.temp();
+                self.line(format!("{flag} = icmp ne i32 {code}, 0"));
+                let wanted = if matches!(op, crate::ir::BinOp::Eq) { "1" } else { "0" };
+                let result = self.temp();
+                self.line(format!("{result} = icmp eq i1 {flag}, {wanted}"));
+                let as_int = self.temp();
+                self.line(format!("{as_int} = zext i1 {result} to i32"));
+                return Ok((as_int, "i32".to_string()));
+            }
+        }
+        // **记录列表的结构相等**（`[Inner(v:1)] == [Inner(v:1)]`）：
+        // 元素是装箱的裸指针，运行时 `hi_rlist_equal` 收一个元素比较器回调，
+        // 回调由 `rlist_val_equal` 按记录名生成（与打印器同一套机制）。
+        if matches!(op, crate::ir::BinOp::Eq | crate::ir::BinOp::Ne)
+            && left_ty == "%hi_rlist"
+            && right_ty == "%hi_rlist"
+        {
+            // 键的三个来源，与打印那条同一条判据。
+            let key = match (left, right) {
+                (Value::Load(Place::Slot(slot)), _) => {
+                    self.rlist_printers_keys.get(&slot.0).cloned()
+                }
+                (Value::Field(place), _) => self.field_list_print_key(place),
+                (
+                    Value::List {
+                        items: ListInit::Items(items),
+                        ..
+                    },
+                    _,
+                ) => items
+                    .first()
+                    .and_then(|first| self.rlist_printer_key_of_value(first)),
+                _ => None,
+            };
+            if let Some(key) = key {
+                let equal = self.rlist_val_equal(&key)?;
+                let left_len = self.temp();
+                let left_items = self.temp();
+                self.line(format!("{left_len} = extractvalue %hi_rlist {left_code}, 0"));
+                self.line(format!("{left_items} = extractvalue %hi_rlist {left_code}, 1"));
+                let right_len = self.temp();
+                let right_items = self.temp();
+                self.line(format!("{right_len} = extractvalue %hi_rlist {right_code}, 0"));
+                self.line(format!("{right_items} = extractvalue %hi_rlist {right_code}, 1"));
+                self.declare(
+                    "declare i32 @hi_rlist_equal(i64, i8**, i64, i8**, i32 (i8*, i8*)*)",
+                );
+                let code = self.temp();
+                self.line(format!(
+                    "{code} = call i32 @hi_rlist_equal(i64 {left_len}, i8** {left_items}, i64 {right_len}, i8** {right_items}, i32 (i8*, i8*)* bitcast (i32 (i8*, i8*)* @{equal} to i32 (i8*, i8*)*))"
                 ));
                 let flag = self.temp();
                 self.line(format!("{flag} = icmp ne i32 {code}, 0"));
@@ -9375,6 +9429,66 @@ impl<'a> Generator<'a> {
             ));
         }
         out.push("  ret void".to_string());
+        out.push("}".to_string());
+        self.val_printer_definitions.extend(out);
+        Ok(name)
+    }
+
+    /// 记录列表的元素比较器：`define i32 @hi_requal_N(i8* %a, i8* %b)`。
+    ///
+    /// 与 `rlist_val_printer` 同一套机制（同一个 `key` 空间），区别只在返回类型与
+    /// 内部动作——那边调打印器，这边内联逐字段比较（`emit_record_equal`）。
+    fn rlist_val_equal(&mut self, key: &str) -> Result<String, String> {
+        if let Some(name) = self.rlist_eqeqs.get(key) {
+            return Ok(name.clone());
+        }
+        let name = format!("hi_requal_{}", self.rlist_eqeqs.len());
+        // **先登记名字再拼函数体**：递归时可能回头再来要这一个。
+        self.rlist_eqeqs.insert(key.to_string(), name.clone());
+        let mut out = vec![
+            format!("define i32 @{name}(i8* %a, i8* %b) {{"),
+            "entry:".to_string(),
+        ];
+        if key == "%hi_json*" {
+            self.declare("declare i32 @hi_json_equal_value(%hi_json*, %hi_json*)");
+            let left = self.temp();
+            let right = self.temp();
+            out.push(format!("  {left} = bitcast i8* %a to %hi_json*"));
+            out.push(format!("  {right} = bitcast i8* %b to %hi_json*"));
+            let code = self.temp();
+            out.push(format!(
+                "  {code} = call i32 @hi_json_equal_value(%hi_json* {left}, %hi_json* {right})"
+            ));
+            out.push(format!("  ret i32 {code}"));
+        } else if self.layout_of_llvm_type(key).is_some() {
+            // 记录：取元素指针、当记录读出来，再内联逐字段比较。
+            // 生成要换缓冲（`emit_record_equal` 写的是「当前函数体」）。
+            let saved_body = std::mem::take(&mut self.body);
+            let saved_allocas = std::mem::take(&mut self.entry_allocas);
+            let left_cast = self.temp();
+            self.line(format!("{left_cast} = bitcast i8* %a to {key}*"));
+            let left = self.load_slot(key, &left_cast);
+            let right_cast = self.temp();
+            self.line(format!("{right_cast} = bitcast i8* %b to {key}*"));
+            let right = self.load_slot(key, &right_cast);
+            let outcome = self.emit_record_equal(key, &left, &right);
+            let compared = std::mem::take(&mut self.body);
+            let allocas = std::mem::take(&mut self.entry_allocas);
+            self.body = saved_body;
+            self.entry_allocas = saved_allocas;
+            let equal = outcome?;
+            out.extend(compared);
+            // alloca 必须紧跟 entry:（out[1] 是 entry:，所以从 out[2] 起插）。
+            out.splice(2..2, allocas);
+            let code = self.temp();
+            out.push(format!("  {code} = zext i1 {equal} to i32"));
+            out.push(format!("  ret i32 {code}"));
+        } else {
+            return Err(format!(
+                "ir_to_llvm 还不能比较元素类型为 {key} 的列表（%hi_rlist）：\
+                 目前覆盖记录与 Json；Map 元素要逐键查值，属下一批"
+            ));
+        }
         out.push("}".to_string());
         self.val_printer_definitions.extend(out);
         Ok(name)

@@ -678,6 +678,11 @@ struct Generator {
     ///
     /// 只在**真的比较过**时才发，产物不为「定义了 `==` 却没用到」的记录多发一行。
     record_eq_used: std::collections::BTreeSet<String>,
+    /// 记录列表（`hi_rlist`）的元素比较器：键（记录名）→ `hi_requal_N`。
+    ///
+    /// 与 `rlist_printers` 同一套机制：元素是**装箱的裸指针**，所以运行时
+    /// `hi_rlist_equal` 需要一个 `int (*)(const void *, const void *)` 回调。
+    rlist_eqeqs: HashMap<String, String>,
     /// 值打印器（`hi_valprint_N`）的 C 原型。
     ///
     /// 与旧路径同一条缺陷：定义排在所有函数之后，而调用点可以出现在函数体 /
@@ -3034,6 +3039,46 @@ impl Generator {
                                 let call = format!(
                                     "({{ {} {left_holder} = {left_code}; {} {right_holder} = {right_code}; {function}({left_holder}.len, {left_holder}.items, {right_holder}.len, {right_holder}.items); }})",
                                     left_ty, left_ty
+                                );
+                                return Ok(match op {
+                                    BinOp::Eq => format!("({call} != 0)"),
+                                    _ => format!("({call} == 0)"),
+                                });
+                            }
+                        }
+                    }
+                }
+                // **记录列表的结构相等**（`[Inner(v:1)] == [Inner(v:1)]`）：
+                // 元素是装箱的裸指针，元素比较器由 `rlist_val_equal` 按记录名生成。
+                // 元素键从**声明处**取（槽表 / 字段声明），与打印那条同一个判据。
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if let (Some(left_ty), Some(right_ty)) =
+                        (self.value_ctype_opt(left), self.value_ctype_opt(right))
+                    {
+                        if left_ty == "hi_rlist" && right_ty == "hi_rlist" {
+                            // 键的三个来源，与打印那条同一条判据：
+                            //   1. 槽 → 声明处登记的 `rlist_printers_keys`；
+                            //   2. 字段 → 字段声明类型（`field_list_printer_key`）；
+                            //   3. 内联列表字面量 → 首位元素的形态。
+                            let key = match &**left {
+                                Value::Load(Place::Slot(slot)) => {
+                                    self.rlist_printers_keys.get(&slot.0).cloned()
+                                }
+                                Value::Field(place) => self.field_list_printer_key(place),
+                                Value::List {
+                                    items: crate::ir::ListInit::Items(items),
+                                    ..
+                                } => self.rlist_print_key_of_literal(items),
+                                _ => None,
+                            };
+                            if let Some(key) = key {
+                                let equal = self.rlist_val_equal(&key)?;
+                                let left_code = self.emit_value(left)?;
+                                let right_code = self.emit_value(right)?;
+                                let left_holder = self.fresh_temp();
+                                let right_holder = self.fresh_temp();
+                                let call = format!(
+                                    "({{ hi_rlist {left_holder} = {left_code}; hi_rlist {right_holder} = {right_code}; hi_rlist_equal({left_holder}.len, {left_holder}.items, {right_holder}.len, {right_holder}.items, {equal}); }})"
                                 );
                                 return Ok(match op {
                                     BinOp::Eq => format!("({call} != 0)"),
@@ -8093,6 +8138,42 @@ impl Generator {
         self.val_printer_defs
             .push(format!("static void {name}(const void *v) {{\n{body}\n}}\n"));
         self.rlist_printers.insert(key.to_string(), name.clone());
+        Ok(name)
+    }
+
+    /// 记录列表的元素比较器：`static int hi_requal_N(const void *a, const void *b)`。
+    ///
+    /// 与 `rlist_val_printer` 同一套机制（同一个 `key` 空间：记录名 / `hi_map#<V>` /
+    /// `hi_json*`），区别只在回调签名——运行时 `hi_rlist_equal` 收
+    /// `int (*)(const void *, const void *)`。
+    ///
+    /// **元素是装箱的裸指针**：记录按值解引用后调它自己的 `hi_eqeq_<Record>`。
+    fn rlist_val_equal(&mut self, key: &str) -> Result<String, String> {
+        if let Some(name) = self.rlist_eqeqs.get(key) {
+            return Ok(name.clone());
+        }
+        let name = format!("hi_requal_{}", self.rlist_eqeqs.len());
+        let body = if self.record_layouts.iter().any(|(layout, _)| layout == key) {
+            // 先把这个记录的结构相等函数登记上（`finish` 据此生成）。
+            self.record_eq_used.insert(key.to_string());
+            format!("    return hi_eqeq_{key}(*(const {key} *)a, *(const {key} *)b);")
+        } else if key == "hi_json*" {
+            // Json 句柄：**不装箱**，句柄本身就是元素（与打印那侧同形）。
+            self.used_native = true;
+            "    return hi_json_equal_value((hi_json *)a, (hi_json *)b);".to_string()
+        } else {
+            return Err(format!(
+                "ir_to_c 还不能比较元素类型为 {key} 的列表（hi_rlist）：\
+                 目前覆盖记录与 Json；Map 元素（hi_map#…）要逐键查值，属下一批"
+            ));
+        };
+        // 原型与定义同一处收集（与 `rlist_val_printer` 同一个回填位置）。
+        self.val_printer_prototypes
+            .push(format!("static int {name}(const void *a, const void *b);"));
+        self.val_printer_defs.push(format!(
+            "static int {name}(const void *a, const void *b) {{\n{body}\n}}\n"
+        ));
+        self.rlist_eqeqs.insert(key.to_string(), name.clone());
         Ok(name)
     }
 
