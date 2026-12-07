@@ -173,6 +173,39 @@ pub struct Url {
     pub fragment: Option<String>,
 }
 
+/// `Url` 的字段表，**按声明的顺序**——这是 C ABI 里 `rt_url_str_field` /
+/// `rt_url_int_field` 的 `field` 编号的唯一来源（解释器、C、LLVM 三路共用）。
+///
+/// 每一项是 `(字段名, 是不是文本字段)`：文本字段走 `rt_url_str_field`
+/// （`Option<Text>` 的缺席由返回值 `-1` 表示），其余走 `rt_url_int_field`
+/// （`Option<Integer>` 的缺席由返回值 `0` 表示）。**没有第三种表示**：
+/// 缺席绝不用空串 / 魔法值编码，见 `docs/stdlib/std/net.md` 的字段表。
+pub const URL_FIELDS: &[(&str, bool)] = &[
+    ("scheme", true),
+    ("userinfo", true),
+    ("host", true),
+    ("port", false),
+    ("path", true),
+    ("query", true),
+    ("fragment", true),
+];
+
+/// 字段名 → `URL_FIELDS` 里的下标（ABI 的 `field` 编号）。
+pub fn url_field_index(name: &str) -> Option<i32> {
+    URL_FIELDS
+        .iter()
+        .position(|(field, _)| *field == name)
+        .map(|index| index as i32)
+}
+
+/// 字段名在语言层是不是 `Text?`（`userinfo` / `query` / `fragment`）。
+///
+/// 后端用它决定「这个字段缺席时要写成 `Value::Null` 还是空串」——两者在语言层
+/// 是两种值，混用就是本文件 `to_value` 修掉的那处歧义。
+pub fn url_field_is_optional(name: &str) -> bool {
+    matches!(name, "userinfo" | "query" | "fragment" | "port")
+}
+
 impl Url {
     /// 是否有 authority 分量。空 host 视为「没有 authority」（g:h 这类）。
     fn has_authority(&self) -> bool {
@@ -229,13 +262,20 @@ impl Url {
                     self.port.map(Value::Int).unwrap_or(Value::Null),
                 ),
                 ("path".to_string(), Value::Str(self.path.clone())),
+                // `query` / `fragment` 的语言层类型是 `Text?`（docs/stdlib/std/net.md）。
+                //
+                // 以前这两行写成 `Value::Str(unwrap_or_default())`，于是 **None 与
+                // Some("") 编码成同一个值**：`Url.parse("http://a.com/x")` 与
+                // `http://a.com/x?` 因此无法区分，`u.query == null` 恒为 false、
+                // `u.query ?? "NONE"` 恒取到空串。同一条 `to_value` 里 `userinfo` /
+                // `port` 用的就是 `Value::Null`——这两行是遗漏，不是设计。
                 (
                     "query".to_string(),
-                    Value::Str(self.query.clone().unwrap_or_default()),
+                    self.query.clone().map(Value::Str).unwrap_or(Value::Null),
                 ),
                 (
                     "fragment".to_string(),
-                    Value::Str(self.fragment.clone().unwrap_or_default()),
+                    self.fragment.clone().map(Value::Str).unwrap_or(Value::Null),
                 ),
             ],
         }

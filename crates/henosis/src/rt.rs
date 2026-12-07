@@ -96,7 +96,9 @@ pub fn link_support(compiler: &str) -> Result<NativeLib, String> {
     };
     if embedded_archive().is_none() {
         return Err(format!(
-            "该程序用到了 Time，需要原生时间库 henosis-rt，但当前 henosis 构建没有内嵌它。\n\
+            "该程序用到了 Time / Regex / Json / Url 之一，需要原生运行时库 henosis-rt，\
+              但当前 henosis 构建没有内嵌它。\
+              \n\
              常见原因：本机没有安装 gnu 目标的 Rust 标准库（build.rs 在编译期已给出 cargo:warning）。\n\
              解决：rustup target add {embedded_triple}，或改用 'henosis run <文件>' 走解释器。"
         ));
@@ -111,7 +113,7 @@ pub fn link_support(compiler: &str) -> Result<NativeLib, String> {
             Abi::Gnu => {}
             Abi::Msvc => {
                 return Err(format!(
-                    "Time 的原生后端需要 ABI 匹配的静态库：当前 C 编译器 {compiler} 是 MSVC 目标，\n\
+                    "原生后端（Time / Regex / Json / Url）需要 ABI 匹配的静态库：当前 C 编译器 {compiler} 是 MSVC 目标，\n\
                      而内嵌的 henosis-rt 是为 {embedded_triple} 编译的，二者不能混链。\n\
                      请把 HENOSIS_CC 指向 gnu 工具链（例如 MSYS2 UCRT64 的 clang），或用 'henosis run' 运行。"
                 ));
@@ -171,7 +173,11 @@ pub fn link_support(compiler: &str) -> Result<NativeLib, String> {
 /// `tests/ir_to_llvm_coverage.rs::needs_native_lib` 各写一遍，改一处漏一处；
 /// 现在 `main.rs` 的链接命令与 `tests/*.rs` 自建的 clang 命令都调它。
 pub fn needs_native_lib(artifact: &str) -> bool {
-    artifact.contains("rt_time_") || artifact.contains("rt_regex_") || artifact.contains("rt_json_")
+    artifact.contains("rt_time_")
+        || artifact.contains("rt_regex_")
+        || artifact.contains("rt_json_")
+        // `Url` 的语义（RFC 3986）在 `henosis::net`，它的 C ABI 是 `rt_url_*`。
+        || artifact.contains("rt_url_")
 }
 
 /// 产物的文本形式是否引用 **native 适配层**（定义在 `cbackend_native.c` 里）。
@@ -192,6 +198,11 @@ pub fn needs_native_module(artifact: &str) -> bool {
         || artifact.contains("hi_native_")
         || artifact.contains("hi_result_record_box")
         || artifact.contains("hi_print_json_value")
+        // `Url` / `NetError` 的适配层（句柄物化、字段取值、打印器）在
+        // `cbackend_native.c`：LLVM 路线靠这条判定把它加进链接命令。
+        || artifact.contains("hi_url_")
+        || artifact.contains("hi_net_error_")
+        || artifact.contains("hi_print_net_error")
 }
 
 /// C 编译器的目标 ABI 分类。

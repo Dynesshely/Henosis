@@ -840,3 +840,224 @@ pub extern "C" fn rt_json_str_value(
         _ => -1,
     }
 }
+
+/* ---- Url ----
+ *
+ * 句柄内部是 `Box<henosis::net::Url>`：语义（RFC 3986 的 parse / join / 归一化 /
+ * 百分号编码）全部来自 `henosis::net`，与解释器共用唯一事实源；这里只做指针与
+ * ABI 的适配。
+ *
+ * **`Option` 字段在 ABI 上怎么编码**（本族与 `rt_json_*` 唯一的形状差别）：
+ *
+ * - 每个字段一个**独立的取值入口**，缺席由**返回值**表达，载荷由**出参**表达：
+ * - `rt_url_str_field` 返回**文本字节数**，缺席返回 `-1`。文本本体写进调用方
+ *   的缓冲区（照 `rt_time_format_pattern` 的缓冲区风格：容量不足时也返回
+ *   所需字节数，调用方据此分配后再次调用）；
+ * - `rt_url_int_field` 返回 `1` = 有值、`0` = 缺席（`Option<Integer>`）。
+ * - **没有第三种表示**：`None` 绝不编码成空串 / `0` / `-1` 之类魔法载荷。
+ *   这正是 `Option<Text>` 与 `Text` 的分界——`Url.query` 缺席（`None`）与
+ *   `Some("")`（`"http://a.com/x?"` 解析出来的空查询串）在语言层是两种值，
+ *   ABI 上因此也是两种信号（`-1` vs `0`），不会被静默合并。
+ *
+ * 句柄由 `rt_url_free` 释放（与 `rt_json_free` 同一条约定）。
+ */
+
+unsafe fn url_ref<'a>(value: *mut std::ffi::c_void) -> Option<&'a henosis::net::Url> {
+    unsafe { handle_of::<henosis::net::Url>(value) }
+}
+
+/// `Url.parse`：成功时把 URL 写进 `out`（须用 `rt_url_free` 释放）；
+/// 失败时写回错误文本（与解释器 `Url.parse` 的 Err detail 逐字节一致）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_url_parse(
+    text: *const u8,
+    n: usize,
+    out: *mut *mut std::ffi::c_void,
+    err: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    if out.is_null() {
+        write_error(err, err_cap, "rt_url_parse: 输出指针为空");
+        return 0;
+    }
+    let Some(text) = (unsafe { text_of(text, n) }) else {
+        write_error(err, err_cap, "rt_url_parse: 输入不是合法的 UTF-8");
+        return 0;
+    };
+    match henosis::net::parse(text) {
+        Ok(url) => {
+            unsafe {
+                *out = Box::into_raw(Box::new(url)) as *mut std::ffi::c_void;
+            }
+            1
+        }
+        Err(detail) => {
+            write_error(err, err_cap, &detail);
+            0
+        }
+    }
+}
+
+/// `Url.join`：成功时把结果写进 `out`（须用 `rt_url_free` 释放）。
+///
+/// 失败时只回 detail：解释器把 base 的 `to_text()` 当作 `NetError.url`，
+/// 那一侧由调用方用 `rt_url_to_text(base)` 补上，两路因此同形。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_url_join(
+    base: *mut std::ffi::c_void,
+    reference: *const u8,
+    n: usize,
+    out: *mut *mut std::ffi::c_void,
+    err: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    if out.is_null() {
+        write_error(err, err_cap, "rt_url_join: 输出指针为空");
+        return 0;
+    }
+    let Some(base) = (unsafe { url_ref(base) }) else {
+        write_error(err, err_cap, "Url.join 的第一个实参必须是 Url");
+        return 0;
+    };
+    let Some(reference) = (unsafe { text_of(reference, n) }) else {
+        write_error(err, err_cap, "rt_url_join: 引用不是合法的 UTF-8");
+        return 0;
+    };
+    match henosis::net::join(base, reference) {
+        Ok(url) => {
+            unsafe {
+                *out = Box::into_raw(Box::new(url)) as *mut std::ffi::c_void;
+            }
+            1
+        }
+        Err(detail) => {
+            write_error(err, err_cap, &detail);
+            0
+        }
+    }
+}
+
+/// 释放 URL 句柄。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_url_free(value: *mut std::ffi::c_void) {
+    if value.is_null() {
+        return;
+    }
+    unsafe {
+        drop(Box::from_raw(value as *mut henosis::net::Url));
+    }
+}
+
+/// 文本字段的取值：返回文本字节数（不含 NUL），**缺席返回 `-1`**。
+///
+/// 缓冲区协议与 `rt_time_format_pattern` 相同：`buf` 为空或容量不足时不写入、
+/// 只回报所需字节数（调用方据此分配后再次调用）；其余失败（空句柄 / 非法编号 /
+/// 非法 UTF-8）也返回 `-1`——那种情况调用方不会产生。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_url_str_field(
+    value: *mut std::ffi::c_void,
+    field: i32,
+    buf: *mut u8,
+    cap: usize,
+) -> i64 {
+    let Some(url) = (unsafe { url_ref(value) }) else {
+        return -1;
+    };
+    let Some(text) = url_text_field(url, field) else {
+        return -1;
+    };
+    unsafe { write_result_text(buf, cap, text) }
+}
+
+/// 整数字段的取值：`1` = 有值（写进 `out`）、`0` = 缺席（**不写** `out`）。
+///
+/// `out` 为空指针时一律返回 `0`（调用方不会这样调用）。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_url_int_field(
+    value: *mut std::ffi::c_void,
+    field: i32,
+    out: *mut i64,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Some(url) = (unsafe { url_ref(value) }) else {
+        return 0;
+    };
+    match url_int_field(url, field) {
+        Some(number) => {
+            unsafe {
+                *out = number;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+/// 序列化回 URL 文本（与解释器 `Url::to_text` 同一份）。
+///
+/// 返回写入的字节数（不含 NUL）；缓冲区不足或句柄为空时返回 `-1`。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_url_to_text(
+    value: *mut std::ffi::c_void,
+    buf: *mut u8,
+    cap: usize,
+) -> i64 {
+    let Some(url) = (unsafe { url_ref(value) }) else {
+        return -1;
+    };
+    let text = url.to_text();
+    if buf.is_null() || cap == 0 || text.len() + 1 > cap {
+        return -1;
+    }
+    write_text(buf, cap, &text);
+    text.len() as i64
+}
+
+
+/// 字段名 → 字段编号（`henosis::net::URL_FIELDS` 的下标）；不认识返回 `-1`。
+///
+/// 生成侧与 C 适配层都不写死字段编号：一张表（Rust 的 `URL_FIELDS`）同时供给
+/// `rt_url_str_field` / `rt_url_int_field` 与两端的名字查找，加字段只有一处要改。
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_url_field_index(name: *const u8, n: usize) -> i32 {
+    let Some(name) = (unsafe { text_of(name, n) }) else {
+        return -1;
+    };
+    henosis::net::url_field_index(name).unwrap_or(-1)
+}
+
+/// 与 `rt_url_str_field` 同一条判据的 Rust 侧实现（字段表来自 `henosis::net::URL_FIELDS`）。
+fn url_text_field<'a>(url: &'a henosis::net::Url, field: i32) -> Option<&'a str> {
+    let index = usize::try_from(field).ok()?;
+    let (name, is_text) = *henosis::net::URL_FIELDS.get(index)?;
+    if !is_text {
+        return None;
+    }
+    match name {
+        "scheme" => Some(url.scheme.as_str()),
+        "userinfo" => url.userinfo.as_deref(),
+        "host" => Some(url.host.as_str()),
+        "path" => Some(url.path.as_str()),
+        "query" => url.query.as_deref(),
+        "fragment" => url.fragment.as_deref(),
+        _ => None,
+    }
+}
+
+/// 与 `rt_url_int_field` 同一条判据的 Rust 侧实现（`port` 受 `i128` → `i64` 的宽度约束）。
+///
+/// 端口在 `parse_port` 里已限定在 `0..=65535`，因此 `i64` 装得下；
+/// 万一越界（手工构造的 Url），按「缺席」处理而不是截断——截断是静默错值。
+fn url_int_field(url: &henosis::net::Url, field: i32) -> Option<i64> {
+    let index = usize::try_from(field).ok()?;
+    let (name, is_text) = *henosis::net::URL_FIELDS.get(index)?;
+    if is_text {
+        return None;
+    }
+    match name {
+        "port" => url.port.and_then(|port| i64::try_from(port).ok()),
+        _ => None,
+    }
+}
