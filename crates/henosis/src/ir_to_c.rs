@@ -3003,6 +3003,46 @@ impl Generator {
                 // - 大小比较：用**宽容版**（判不出类型当「不是文本」）。这四个运算
                 //   原先根本不判类型，若改成一判不出就报错，会把本来能编译的程序
                 //   变成编译错误 —— 那是「后端比基准更严格」，同样不允许。
+                // **列表的结构相等**（`[1, 2] == [1, 2]`）：长度 + 逐元素。
+                //
+                // 与解释器 `value.rs:183` 的 `impl PartialEq for Value` 同一条语义。
+                // 三种标量列表各有运行时入口（`hi_ilist_equal` / `hi_slist_equal` /
+                // `hi_vlist_equal`，都在 `cbackend_runtime.c` 末尾）。
+                //
+                // `hi_rlist`（记录 / Map / Json 元素）**不在这里**：元素要各自的比较器，
+                // 属同一族的下一批——落下去会走下面的「明确报错」，不是静默 false。
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if let (Some(left_ty), Some(right_ty)) =
+                        (self.value_ctype_opt(left), self.value_ctype_opt(right))
+                    {
+                        if left_ty == right_ty {
+                            let function = match left_ty.as_str() {
+                                "hi_ilist" => Some("hi_ilist_equal"),
+                                "hi_slist" => Some("hi_slist_equal"),
+                                "hi_vlist" => Some("hi_vlist_equal"),
+                                _ => None,
+                            };
+                            if let Some(function) = function {
+                                let left_code = self.emit_value(left)?;
+                                let right_code = self.emit_value(right)?;
+                                // 运行时入口收**拆开的标量**（0019：跨 ABI 的结构体传参
+                                // 不可靠，两后端共用一份入口）。所以先各落一个临时量，
+                                // 再传它的 `len` / `items`——**不能直接对表达式取值**，
+                                // 那是重复求值（列表字面量带 prelude，副作用会跑两遍）。
+                                let left_holder = self.fresh_temp();
+                                let right_holder = self.fresh_temp();
+                                let call = format!(
+                                    "({{ {} {left_holder} = {left_code}; {} {right_holder} = {right_code}; {function}({left_holder}.len, {left_holder}.items, {right_holder}.len, {right_holder}.items); }})",
+                                    left_ty, left_ty
+                                );
+                                return Ok(match op {
+                                    BinOp::Eq => format!("({call} != 0)"),
+                                    _ => format!("({call} == 0)"),
+                                });
+                            }
+                        }
+                    }
+                }
                 // **记录的结构相等**（`a == b` / `a != b`）。
                 //
                 // 聚合类型在 C 里没有内建 `==`——不接管的话会生成 `a == b`，

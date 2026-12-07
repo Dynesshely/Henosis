@@ -4310,6 +4310,54 @@ impl<'a> Generator<'a> {
         }
         let (left_code, left_ty) = self.emit_value(left)?;
         let (right_code, right_ty) = self.emit_value(right)?;
+        // **列表的结构相等**（`[1, 2] == [1, 2]`）：长度 + 逐元素。
+        // 运行时入口与 C 侧**同一个**（`hi_ilist_equal` / `hi_slist_equal` /
+        // `hi_vlist_equal`，在 `cbackend_runtime.c` 末尾）。
+        //
+        // **参数拆成标量**（`i64 len, T* items`）而不是按值传结构体——0019 那条
+        // 边界在两个后端都成立：跨 ABI 的结构体传参不可靠。所以运行时入口收的是
+        // 字段而不是聚合。`hi_rlist` 与 `hi_map` 不在这里（需要元素比较器，下一批）。
+        if matches!(op, crate::ir::BinOp::Eq | crate::ir::BinOp::Ne)
+            && left_ty == right_ty
+        {
+            let function = match left_ty.as_str() {
+                "%hi_ilist" => Some("hi_ilist_equal"),
+                "%hi_slist" => Some("hi_slist_equal"),
+                "%hi_vlist" => Some("hi_vlist_equal"),
+                _ => None,
+            };
+            if let Some(function) = function {
+                let parts = match function {
+                    "hi_ilist_equal" => Some(("i64*", 0)),
+                    "hi_slist_equal" => Some(("i8**", 0)),
+                    _ => Some(("%hi_val*", 0)),
+                };
+                let (item_ty, _) = parts.unwrap();
+                let left_len = self.temp();
+                let left_items = self.temp();
+                self.line(format!("{left_len} = extractvalue {left_ty} {left_code}, 0"));
+                self.line(format!("{left_items} = extractvalue {left_ty} {left_code}, 1"));
+                let right_len = self.temp();
+                let right_items = self.temp();
+                self.line(format!("{right_len} = extractvalue {left_ty} {right_code}, 0"));
+                self.line(format!("{right_items} = extractvalue {left_ty} {right_code}, 1"));
+                self.declare(&format!(
+                    "declare i32 @{function}(i64, {item_ty}, i64, {item_ty})"
+                ));
+                let code = self.temp();
+                self.line(format!(
+                    "{code} = call i32 @{function}(i64 {left_len}, {item_ty} {left_items}, i64 {right_len}, {item_ty} {right_items})"
+                ));
+                let flag = self.temp();
+                self.line(format!("{flag} = icmp ne i32 {code}, 0"));
+                let wanted = if matches!(op, crate::ir::BinOp::Eq) { "1" } else { "0" };
+                let result = self.temp();
+                self.line(format!("{result} = icmp eq i1 {flag}, {wanted}"));
+                let as_int = self.temp();
+                self.line(format!("{as_int} = zext i1 {result} to i32"));
+                return Ok((as_int, "i32".to_string()));
+            }
+        }
         // **记录的结构相等**（`a == b` / `a != b`）：与解释器 `value.rs:183` 的
         // `impl PartialEq for Value` 同一条语义——**逐字段比**，不是比内存。
         // 缺这一步时 `promote` 报 `%P -> i64`。
