@@ -2238,6 +2238,30 @@ impl Generator {
                 self.names.insert(slot.0, name.clone());
                 self.record_map_value(*slot, mir);
                 self.note_record_list_element(*slot, mir, init.as_ref());
+                // **初值是「记录字段里的容器」时，把元素键登记到槽上。**
+                //
+                // `let y = o.xs` 的 `y` 在 MIR 里没有声明类型（`o.xs` 是字段读取），
+                // `note_record_list_element` 只看 `Stmt::Decl.ty` 与初值形态，
+                // 两条都拿不到——于是 `print(y)` 报「元素类型没有登记在声明处」，
+                // 而 `print(o.xs)` 是通的（那条走 `field_list_printer_key`）。
+                //
+                // 判据复用 `field_list_printer_key` 与 `map_value_of`：**同一份推导**，
+                // 只是把结果从「字段读取」搬到「槽」上。
+                // **`init` 是 `Option<&Value>`**——直接 `match init { Value::Field(..) }`
+                // 永远匹配不上（第一版就写错成那样，改了却没生效）。
+                if let Some(init) = init {
+                    if let Value::Field(place) = init {
+                        // 用 `insert` 不是 `entry().or_insert()`：上面那几条登记
+                        // （`note_record_list_element` 等）对「初值是字段」这条形态
+                        // 只会写入缺失，先到者可能是个错的空值。这里的信息更具体。
+                        if let Some(key) = self.field_list_printer_key(place) {
+                            self.rlist_printers_keys.insert(slot.0, key);
+                        }
+                        if let Some(value_ty) = self.map_value_of(init) {
+                            self.map_values.insert(slot.0, value_ty);
+                        }
+                    }
+                }
                 // `let p = Duration.parse(s)`：这条内建的 Ok 载荷是 `Duration`
                 // （文档写 `Result<Duration, TimeError>`），而内建 Result 不进
                 // `fill_slot_types`——所以只有声明点还看得见它。
@@ -2312,6 +2336,20 @@ impl Generator {
                 if !self.declared.contains(&slot.0) && Self::is_duration_parse_call(value) {
                     self.slot_duration_result.insert(slot.0);
                     self.used_time = true;
+                }
+                // **顶层 `let y = o.xs` 同样是 `Assign`**（顶层 `let` 被提升成
+                // `GlobalVar`，入口只塞一条赋值）。`Decl` 那一处的登记在这条形态上
+                // 看不到——不补这一处，`print(y)` 报
+                // 「元素类型没有登记在声明处」，而 `print(o.xs)` 是通的。
+                if !self.declared.contains(&slot.0) {
+                    if let Value::Field(place) = value {
+                        if let Some(key) = self.field_list_printer_key(place) {
+                            self.rlist_printers_keys.insert(slot.0, key);
+                        }
+                        if let Some(value_ty) = self.map_value_of(value) {
+                            self.map_values.insert(slot.0, value_ty);
+                        }
+                    }
                 }
                 // 顶层 `let 名: Result<记录, JsonError> = …` 在 MIR 里落成 **Assign**
                 // （不是 Decl）：`Stmt::Assign` 自己没有 `ty` 字段，注解类型在
@@ -5456,6 +5494,16 @@ impl Generator {
             } => {
                 let ret = self
                     .function_return(name)
+                    // **内建 net 记录**（`print(Header())`）：它们是纯记录形状，
+                    // 布局由 `synthesize_net_record` 在 emit 时合成——上面那行
+                    // `emit_value(&arg.value)` 已经跑过，所以此刻布局一定在。
+                    //
+                    // 缺这一条时 `print(Header())` 报「无法判断 `Header` 的返回类型」，
+                    // 而同一个值落到变量上（`let h = Header()` + `print(h)`）是通的。
+                    .or_else(|| {
+                        matches!(name.as_str(), "Header" | "HeaderEntry")
+                            .then(|| name.clone())
+                    })
                     .ok_or_else(|| format!("ir_to_c 无法判断 `{name}` 的返回类型"))?;
                 // 记录 / 类：交给生成的 `hi_print_<Record>`（读槽分支同一判据）。
                 if self.record_layouts.iter().any(|(layout, _)| *layout == ret) {
@@ -10397,10 +10445,22 @@ impl Generator {
                 //
                 // 布局由 `emit_value` 按需合成（见 `synthesize_net_record`），
                 // 判型这一步只查表：**输入是构造调用、表里有那个布局**，就返回它。
-                Callee::Function { name, .. } => crate::net::constructor_fields(name)
-                    .filter(|_| self.record_layouts.iter().any(|(layout, _)| layout == name))
-                    .map(|_| name.clone())
-                    .or_else(|| self.function_return(name)),
+                Callee::Function { name, .. } => {
+                    // **不能依赖「布局已合成」**：判型常常发生在 `emit_value` 之前
+                    // （`let h = Header().with(…)` 要先算 `h` 的 C 类型，再 emit 初值）。
+                    // 那时 `record_layouts` 里还没有 `Header`，`filter` 会把它滤掉，
+                    // 于是整条链判型失败——实测 `p5` 报
+                    // 「无法判断该值的 C 类型：Call { callee: Function { name: "Header" } }」。
+                    //
+                    // 判据改成**静态事实**：`Header` / `HeaderEntry` 是纯记录形状
+                    // （见 `synthesize_net_record`），布局**一定**会在 emit 时合成。
+                    // 其余内建记录（Url / NetError / Request …）走各自的不透明句柄，
+                    // 不在这里冒充记录。
+                    if matches!(name.as_str(), "Header" | "HeaderEntry") {
+                        return Some(name.clone());
+                    }
+                    self.function_return(name)
+                }
                 // 内建调用（`void` 没有值，按「不知道」处理）。
                 Callee::Builtin { owner, name } => self
                     .builtin_return_for(owner, name, args)
