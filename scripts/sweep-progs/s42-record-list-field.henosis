@@ -1,0 +1,8 @@
+record Inner {
+    v: Integer
+}
+record Outer {
+    xs: List<Inner>
+}
+let o = Outer(xs: [Inner(v: 1), Inner(v: 2)])
+print(o.xs)
