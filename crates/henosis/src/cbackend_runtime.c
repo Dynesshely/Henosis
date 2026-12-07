@@ -3873,7 +3873,62 @@ int hi_log_write(const char *level, const char *message, hi_int count, const cha
     for (hi_int i = 0; i < count; i++) {
         fprintf(stderr, " %s=%s", keys[i], values[i]);
     }
-    fputc('\n', stderr);
+     fputc('\n', stderr);
     return 0;
 }
 
+/* ---- 列表的结构相等（`[1, 2] == [1, 2]`）----
+ *
+ * 与解释器 `value.rs:183` 的 `impl PartialEq for Value` 同一条语义：**长度 + 逐元素**。
+ * 放在文件末尾是因为用到三个列表 typedef（`hi_slist` / `hi_ilist` / `hi_vlist`），
+ * 它们都定义在这之前。
+ *
+ * `hi_rlist`（记录 / Map / Json 元素）**不在这里**：它的元素要各自的比较器，
+ * 属同一族的下一批，目前仍由生成侧明确报错。 */
+
+/* **参数是拆开的标量，不是聚合。**
+ *
+ * 0019 那条边界对两个后端都成立：跨 ABI 的结构体传参不可靠，所以这里收
+ * `(len, items, len, items)` 而不是两个 `hi_ilist`。C 侧的生成代码拆开传
+ * （它本来就在同一个翻译单元，但**两后端共用一份入口**比各写一套更安全），
+ * LLVM 侧同样拆。
+ *
+ * 返回 `int`（0 / 1），与 C 的布尔同形。 */
+int hi_ilist_equal(hi_int a_len, hi_int *a_items, hi_int b_len, hi_int *b_items) {
+    if (a_len != b_len) {
+        return 0;
+    }
+    for (hi_int i = 0; i < a_len; i++) {
+        if (a_items[i] != b_items[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int hi_slist_equal(hi_int a_len, const char **a_items, hi_int b_len, const char **b_items) {
+    if (a_len != b_len) {
+        return 0;
+    }
+    for (hi_int i = 0; i < a_len; i++) {
+        if (!hi_text_equal(a_items[i], b_items[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int hi_vlist_equal(hi_int a_len, const hi_val *a_items, hi_int b_len, const hi_val *b_items) {
+    if (a_len != b_len) {
+        return 0;
+    }
+    for (hi_int i = 0; i < a_len; i++) {
+        /* 值槽元素带标签（Integer 与 Number 同形但标签不同），
+         * 所以用 `hi_val_slot_equal`——它先比 `kind` 再比载荷，
+         * 与 `List.contains` / `indexOf` 同一份判据。 */
+        if (!hi_val_slot_equal(&a_items[i], &b_items[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
