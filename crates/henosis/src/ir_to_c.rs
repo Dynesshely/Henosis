@@ -672,6 +672,8 @@ struct Generator {
     val_printers: HashMap<String, String>,
     /// 已生成的值打印器定义（与旧路径同位置：紧贴 int main 之前）。
     val_printer_defs: Vec<String>,
+    /// 记录列表字段预生成的那批打印器定义（`finish` 里补写到 `out`）。
+    rlist_pre_generated_defs: Vec<String>,
     /// 值打印器（`hi_valprint_N`）的 C 原型。
     ///
     /// 与旧路径同一条缺陷：定义排在所有函数之后，而调用点可以出现在函数体 /
@@ -12264,6 +12266,43 @@ impl Generator {
         //
         // 定义仍在 `self.lines` 的既有位置（所有函数之后），C 允许先声明后定义。
         {
+            // **先预生成**：记录打印器的循环体里才调 `rlist_val_printer`，
+            // 而原型必须排在记录打印器**之前**。不预生成时 `rlist_printers` 还是空的，
+            // 补写的原型也就是空的——`print(o)` 于是报
+            // `use of undeclared identifier 'hi_rprint_0'`（`print(o.xs)` 那条不经过
+            // 记录打印器，所以先修那条时看不出来）。
+            {
+                let layouts = self.record_layouts.clone();
+                let mut keys: Vec<String> = Vec::new();
+                for (record, fields) in &layouts {
+                    for (field, ctype) in fields {
+                        if ctype != "hi_rlist" {
+                            continue;
+                        }
+                        if let Some(key) = self
+                            .record_declared
+                            .get(record.as_str())
+                            .and_then(|declared| {
+                                declared.iter().find(|(name, _)| name == field)
+                            })
+                            .and_then(|(_, ty)| match ty {
+                                Ty::List(inner) => self.rlist_printer_key_of_ty(inner),
+                                _ => None,
+                            })
+                        {
+                            keys.push(key);
+                        }
+                    }
+                }
+                self.rlist_pre_generated_defs.clear();
+                let before = self.val_printer_defs.len();
+                for key in &keys {
+                    self.rlist_val_printer(key)?;
+                }
+                // 定义同样要留一份：`val_printer_defs` 在 `emit_module` 里已被
+                // `std::mem::take` 消费，此处新 push 的条目没有别的读者。
+                self.rlist_pre_generated_defs = self.val_printer_defs.drain(before..).collect();
+            }
             let mut prototypes: Vec<String> = self
                 .rlist_printers
                 .values()
@@ -12271,8 +12310,23 @@ impl Generator {
                 .collect();
             prototypes.sort();
             if !prototypes.is_empty() {
+                // 打印器定义里会调 `hi_print_<记录>`，所以**记录的打印器也要先声明**。
+                // `nested` 那条前置声明只覆盖「记录作字段」的情形
+                // （`record Outer { i: Inner }`）；「记录作列表元素」在这里才第一次出现，
+                // 不补就是 `call to undeclared function 'hi_print_Inner'`。
+                for (record, _) in &self.record_layouts {
+                    out.push_str(&format!("static void hi_print_{record}({record} v);\n"));
+                }
+                out.push('\n');
                 for prototype in &prototypes {
                     out.push_str(prototype);
+                    out.push('\n');
+                }
+                out.push('\n');
+                // 定义紧随其后：C 允许先声明后定义，而记录打印器（下面马上要发）
+                // 只要**声明**在它之前就够了。
+                for definition in &self.rlist_pre_generated_defs {
+                    out.push_str(definition);
                     out.push('\n');
                 }
                 out.push('\n');

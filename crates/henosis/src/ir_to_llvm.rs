@@ -7351,8 +7351,42 @@ impl<'a> Generator<'a> {
             } => items
                 .first()
                 .and_then(|first| self.rlist_printer_key_of_value(first)),
+            // **字段读取**（`print(o.xs)`，`o.xs` 是 `List<记录>` 字段）：
+            // 元素类型写在字段声明上（`mir.types[].fields`），与槽那条同一个
+            // `rlist_printer_key_of_ty`。
+            //
+            // 缺这一条时 `record Outer { xs: List<Inner> }` 的 `print(o.xs)` 报
+            // 「元素类型没有登记在声明处」——而**同一个列表落到槽上**再打印是通的。
+            Value::Field(place) => self.field_list_print_key(place),
             _ => None,
         }
+    }
+
+    /// 记录 / 类的**列表字段**在 LLVM 侧的打印器键（`print(o.xs)` 用）。
+    ///
+    /// 与 C 侧 `field_list_printer_key` 同一判据：字段基座必须是槽，类型取
+    /// `slot_mir_types`，字段声明取 `mir.types[].fields`。只覆盖最常见的一层——
+    /// 嵌套字段 / 下标基座返回 `None`，由调用方保留原来的明确报错（不猜元素类型）。
+    fn field_list_print_key(&self, place: &Place) -> Option<String> {
+        let Place::Field(base, name) = place else {
+            return None;
+        };
+        let Place::Slot(slot) = &**base else {
+            return None;
+        };
+        let Ty::Named(type_name) = self.slot_mir_types.get(&slot.0)? else {
+            return None;
+        };
+        let layout = self
+            .mir
+            .types
+            .iter()
+            .find(|layout| &layout.name == type_name)?;
+        let field = layout.fields.iter().find(|field| &field.name == name)?;
+        let Ty::List(inner) = &field.ty else {
+            return None;
+        };
+        self.rlist_printer_key_of_ty(inner)
     }
 
     /// 单个**元素值** → `%hi_rlist` 的打印器键（字面量里的首位元素）。
@@ -9456,6 +9490,37 @@ impl<'a> Generator<'a> {
                 // 缺失印 `null`——退回载荷打印就是静默印零值 / 空行。
                 "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool" => {
                     self.emit_print_optional(&value, &field_ty)?;
+                }
+                // **记录 / Map / Json 元素的列表字段**（`record Outer { xs: List<Inner> }`）：
+                // 元素打印器由**字段声明类型**推（`rlist_printer_key_of_ty`），
+                // 运行时入口与顶层 `print(xs)` 是同一个 `hi_print_rlist_fields`。
+                //
+                // 缺这一支时 `print(o)` 报「记录 Outer 的字段 xs 类型 %hi_rlist 还不能打印」——
+                // 而 `print(o.xs)`（C 侧新补的那条路）已经通了，两处不齐就是半残。
+                "%hi_rlist" => {
+                    let Ty::List(inner) = &field.ty else {
+                        return Err(format!(
+                            "记录 {} 的字段 {} 声明类型不是列表，但 C 类型是 %hi_rlist",
+                            layout.name, field.name
+                        ));
+                    };
+                    let Some(key) = self.rlist_printer_key_of_ty(inner) else {
+                        return Err(format!(
+                            "记录 {} 的字段 {} 的元素类型没有写在声明上（写成 `{}: List<记录>`）",
+                            layout.name, field.name, field.name
+                        ));
+                    };
+                    let printer = self.rlist_val_printer(&key)?;
+                    let len = self.temp();
+                    let items = self.temp();
+                    self.line(format!("{len} = extractvalue %hi_rlist {value}, 0"));
+                    self.line(format!("{items} = extractvalue %hi_rlist {value}, 1"));
+                    self.declare(
+                        "declare void @hi_print_rlist_fields(i64, i8**, void (i8*)*)",
+                    );
+                    self.line(format!(
+                        "call void @hi_print_rlist_fields(i64 {len}, i8** {items}, void (i8*)* @{printer})"
+                    ));
                 }
                 other => {
                     return Err(format!(
