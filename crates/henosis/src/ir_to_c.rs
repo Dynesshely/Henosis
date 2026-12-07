@@ -4820,10 +4820,20 @@ impl Generator {
             // 拿不到键时**保留明确拒绝**：没有元素类型就没有打印器，按指针印出来
             // 是错值（这正是这条缺口最早的形状）。
             Some("hi_rlist") => {
+                // 两个来源，同一条判据（`rlist_printer_key_of_ty`）：
+                //   1. 读槽：查发射期登记的键表；
+                //   2. **字段读取**（`print(o.xs)`，`xs` 是 `List<记录>` 字段）：
+                //      按记录的**声明字段类型**推——`record_declared` 是那张表的
+                //      事实源，与槽表同一份推导，不是新规则。
+                //
+                // 第 2 条以前没有，于是 `record Outer { xs: List<Inner> }` 的
+                // `print(o.xs)` 两后端都报「元素类型没有登记在声明处」——
+                // 而**同一个列表落到槽上**再打印是通的。
                 let key = match &arg.value {
                     Value::Load(Place::Slot(slot)) => {
                         self.rlist_printers_keys.get(&slot.0).cloned()
                     }
+                    Value::Field(place) => self.field_list_printer_key(place),
                     _ => None,
                 };
                 let Some(key) = key else {
@@ -6893,6 +6903,34 @@ impl Generator {
             MapValueKind::Json => Some("hi_json*".to_string()),
             _ => None,
         }
+    }
+
+    /// 记录 / 类的**列表字段**在 C 侧的打印器键（`print(o.xs)` 用）。
+    ///
+    /// 判据与槽那条**同一个** `rlist_printer_key_of_ty`：字段的声明类型就是那条事实。
+    /// 只在字段基座是具名记录 / 类时才查得到；其余（下标、嵌套字段）返回 `None`，
+    /// 调用方保留原来的明确报错——不猜元素类型（猜错就是按指针印值）。
+    fn field_list_printer_key(&self, place: &Place) -> Option<String> {
+        let Place::Field(base, name) = place else {
+            return None;
+        };
+        // 字段基座必须是**槽**（`o.xs` 的 `o`）；嵌套字段 / 下标基座这里不追——
+        // 追下去就是另写一套路径类型推断，而这条缺口只需要覆盖最常见的一层。
+        let Place::Slot(slot) = &**base else {
+            return None;
+        };
+        let Ty::Named(type_name) = self.slot_mir_types.get(&slot.0)? else {
+            return None;
+        };
+        let declared = self
+            .record_declared
+            .get(type_name)
+            .or_else(|| self.record_declared.get(type_name.as_str()))?;
+        let (_, ty) = declared.iter().find(|(field, _)| field == name)?;
+        let Ty::List(inner) = ty else {
+            return None;
+        };
+        self.rlist_printer_key_of_ty(inner)
     }
 
     /// 从**声明的类型**登记记录列表元素（形参 / 顶层全局：它们的类型不在
@@ -12205,14 +12243,55 @@ impl Generator {
             }
             out.push('\n');
         }
+        // **记录打印器可能要调值槽打印器**（`record Outer { xs: List<Inner> }` 的
+        // `hi_rprint_N`）：它们的原型原本只回填进 `self.lines`，而本函数拼的
+        // `out` 在 `self.lines` **之前**输出——于是记录打印器调用了一个
+        // 还没声明的函数，clang 报 `use of undeclared identifier 'hi_rprint_0'`。
+        //
+        // 所以在记录打印器**之前**把已生成的原型写进 `out`。
+        // 只写原型、不写定义：定义仍留在 `val_printer_defs`，与旧路径同位置
+        // （所有函数之后），产物形状只在「记录里有列表字段」时才多这几行。
+        // **记录打印器要调用的元素打印器，必须在这之前声明。**
+        //
+        // `hi_rprint_N` 的原型原本只回填进 `self.lines`，而本函数拼的 `out`
+        // 排在 `self.lines` **之前**——于是记录打印器调用了一个还没声明的函数，
+        // clang 报 use of undeclared identifier。
+        //
+        // 这里直接按 `rlist_printers`（已生成的那批）**补写原型**，
+        // 不再依赖 `val_printer_prototypes`——那张表在 `emit_module` 里已被
+        // `std::mem::take` 消费过一次，`finish` 里新 push 的条目没有人会读
+        // （实测：表里有、产物里没有）。
+        //
+        // 定义仍在 `self.lines` 的既有位置（所有函数之后），C 允许先声明后定义。
+        {
+            let mut prototypes: Vec<String> = self
+                .rlist_printers
+                .values()
+                .map(|name| format!("static void {name}(const void *v);"))
+                .collect();
+            prototypes.sort();
+            if !prototypes.is_empty() {
+                for prototype in &prototypes {
+                    out.push_str(prototype);
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+        }
+
         // 记录打印器（旧路径在 typedef 之后、main 之前生成）。
         //
         // **字段可以是另一个记录**（`record Outer { i: Inner }`）：那时要递归调用
         // 那一个记录的打印器。定义按 `mir.types` 的顺序发，而字段引用不看顺序
         // （`Outer` 可以写在 `Inner` 前面），所以有记录字段时先补一轮前置声明。
         // 没有记录字段的模块**一行都不多发**：产物与改动前逐字节相同。
-        let record_names: std::collections::HashSet<&str> =
-            self.record_layouts.iter().map(|(name, _)| name.as_str()).collect();
+        // owned `String`：循环体里要 `&mut self`（`rlist_val_printer`），
+        // 借 `&str` 会把 `record_layouts` 借住一整个作用域。
+        let record_names: std::collections::HashSet<String> = self
+            .record_layouts
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
         let nested = self.record_layouts.iter().any(|(_, fields)| {
             fields
                 .iter()
@@ -12224,7 +12303,10 @@ impl Generator {
             }
             out.push('\n');
         }
-        for (name, fields) in &self.record_layouts {
+        // **遍历快照**：循环体里要调 `rlist_val_printer`（需要 `&mut self`），
+        // 而 `&self.record_layouts` 会把整个 self 借住。生成期代码，克隆一次无妨。
+        let layouts_snapshot = self.record_layouts.clone();
+        for (name, fields) in &layouts_snapshot {
             out.push_str(&format!("\nstatic void hi_print_{name}({name} v) {{\n"));
             out.push_str(&format!("    hi_print_str(\"{name} {{\");\n"));
             for (index, (field, ctype)) in fields.iter().enumerate() {
@@ -12276,6 +12358,34 @@ impl Generator {
                 }
                 if ctype == "hi_vlist" {
                     out.push_str(&format!("    hi_print_vlist(v.{field});\n"));
+                    continue;
+                }
+                // **记录 / Map / Json 元素的列表**（`record Outer { xs: List<Inner> }`）：
+                // 整表打印器需要一个元素打印器，元素类型只能从**声明字段类型**推
+                // （`record_declared`），与槽那条同一个 `rlist_printer_key_of_ty`。
+                //
+                // 拿不到键时明确报错，不兜 `hi_print_int`——那会把指针印成数值。
+                if ctype == "hi_rlist" {
+                    let key = self
+                        .record_declared
+                        .get(name.as_str())
+                        .and_then(|declared| {
+                            declared.iter().find(|(field_name, _)| field_name == field)
+                        })
+                        .and_then(|(_, ty)| match ty {
+                            Ty::List(inner) => self.rlist_printer_key_of_ty(inner),
+                            _ => None,
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "记录字段 `{field}` 的类型 {ctype} 还不能打印：\
+                                 它的元素类型没有写在字段声明上（写成 `{field}: List<记录>`）"
+                            )
+                        })?;
+                    let printer = self.rlist_val_printer(&key)?;
+                    out.push_str(&format!(
+                        "    hi_print_rlist_fields(v.{field}.len, v.{field}.items, {printer});\n"
+                    ));
                     continue;
                 }
                 let printer = match ctype.as_str() {
