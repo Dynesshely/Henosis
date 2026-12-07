@@ -1,0 +1,10 @@
+switch Url.parse(":::") {
+    Ok(u) => print("ok")
+    Err(e) => {
+        print(e.kind)
+        print(e.url)
+        print(e.detail)
+        print(e.status ?? -1)
+        print(e.message())
+    }
+}
