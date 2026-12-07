@@ -1,0 +1,9 @@
+record A {
+    v: Integer
+}
+record B {
+    a: A
+    opt: Integer?
+}
+print(B(a: A(v: 1), opt: null) == B(a: A(v: 1), opt: null))
+print(B(a: A(v: 1), opt: null) == B(a: A(v: 1), opt: 0))

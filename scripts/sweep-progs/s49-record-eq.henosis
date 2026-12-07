@@ -1,0 +1,12 @@
+record P {
+    v: Integer
+    s: Text
+    x: Integer?
+}
+let a = P(v: 1, s: "ab", x: 3)
+let b = P(v: 1, s: "ab", x: 3)
+let c = P(v: 2, s: "ab", x: 3)
+print(a == b)
+print(a == c)
+print(a != c)
+print(a == a)
