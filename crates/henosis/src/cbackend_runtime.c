@@ -3918,6 +3918,23 @@ int hi_slist_equal(hi_int a_len, const char **a_items, hi_int b_len, const char 
     return 1;
 }
 
+/* 记录 / Map / Json 元素的列表（`hi_rlist`）：元素是**装箱的裸指针**，
+ * 比较方式由调用方给的回调决定（与 `hi_print_rlist_fields` 同一条协议）。
+ *
+ * 回调签名是 `int (*)(const void *, const void *)`——返回 0 表示不相等。 */
+int hi_rlist_equal(hi_int a_len, void **a_items, hi_int b_len, void **b_items,
+                   int (*equal)(const void *, const void *)) {
+    if (a_len != b_len) {
+        return 0;
+    }
+    for (hi_int i = 0; i < a_len; i++) {
+        if (!equal(a_items[i], b_items[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int hi_vlist_equal(hi_int a_len, const hi_val *a_items, hi_int b_len, const hi_val *b_items) {
     if (a_len != b_len) {
         return 0;
