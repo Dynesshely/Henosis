@@ -13,6 +13,8 @@
  *   - C 后端：作为 prelude 内嵌进生成的 .c（此时 hi_* 运行时类型已存在）；
  *   - LLVM 后端：单独编译成目标文件，与 cbackend_runtime.c 一起链接。
  */
+/* `offsetof`（`Header` 的条目字段偏移由生成侧传进来）需要它。 */
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +27,16 @@ typedef struct {
     hi_int len;
     const char **items;
 } hi_slist;
+/* 记录 / Map / Json 元素的列表（`Header.entries` 是它）：元素是堆上的裸指针。
+ *
+ * **单独编译时必须自己定义**：C 后端把两份运行时拼成一个翻译单元，
+ * `hi_rlist` 由 `cbackend_runtime.c` 给出；而 LLVM 路线是**分别编译再链接**，
+ * 这里缺了就报 `unknown type name 'hi_rlist'`——实测 `class_construct_args`
+ * 那批测试全挂在 `hi_header_get` 的形参上。 */
+typedef struct {
+    hi_int len;
+    void **items;
+} hi_rlist;
 typedef struct {
     int is_err;
     const char *value;
@@ -1244,6 +1256,147 @@ int32_t hi_net_error_status_field(const hi_net_error *error, hi_int *out) {
         *out = error->status;
     }
     return 1;
+}
+
+/* ---- Header 的条目操作（`get` / `getAll` / `with` / `set`）----
+ *
+ * `Header` 在 C 里是**生成的普通记录** `{ hi_rlist entries; }`，元素是
+ * `HeaderEntry`（`{ const char *name; const char *value; }`）。运行时看不到那些
+ * typedef（它们在产物里、本文件之后），所以这里**只吃裸的内存形状**：
+ * 元素大小与两个字段的偏移由生成侧用 `sizeof` / `offsetof` 传进来。
+ *
+ * 为什么不把 `Header` 做成 opaque handle（像 `hi_url`）：那样每个字段读取都要
+ * 走取值函数，而 `entries` 本身是个记录列表、已经能走既有的 `hi_rlist` 打印与
+ * `hi_rlist_from` 构造。**底层的表示选最直接的，开发者侧的读法才不用变形。**
+ *
+ * 条目按 0030 D4.2 的语义：保序、保重复，名字存小写、查值大小写不敏感。 */
+
+/* HTTP 头名的比较：**大小写不敏感**（`Content-Type` 与 `content-type` 是同一个头）。
+ * 只做 ASCII 折叠——头名按 RFC 7230 是 ASCII token，非 ASCII 字节原样比。 */
+static int hi_header_name_eq(const char *a, const char *b) {
+    if (!a || !b) {
+        return 0;
+    }
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = (unsigned char)(ca - 'A' + 'a');
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb = (unsigned char)(cb - 'A' + 'a');
+        }
+        if (ca != cb) {
+            return 0;
+        }
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+/* 一条条目的名字 / 值指针（字段偏移由生成侧给）。 */
+static const char *hi_header_entry_name(const void *entry, hi_int name_off) {
+    return *(const char *const *)((const char *)entry + name_off);
+}
+static const char *hi_header_entry_value(const void *entry, hi_int value_off) {
+    return *(const char *const *)((const char *)entry + value_off);
+}
+
+/* `h.get(name)`：第一条同名条目的值；没有则 NULL（语言层是 `Text?`）。 */
+const char *hi_header_get(hi_rlist entries, hi_int name_off, hi_int value_off, const char *name) {
+    for (hi_int i = 0; i < entries.len; i++) {
+        const void *entry = entries.items[i];
+        if (hi_header_name_eq(hi_header_entry_name(entry, name_off), name)) {
+            return hi_header_entry_value(entry, value_off);
+        }
+    }
+    return NULL;
+}
+
+/* `h.getAll(name)`：全部同名条目的值，**保序保重复**（重复头必须用它）。 */
+hi_slist hi_header_get_all(hi_rlist entries, hi_int name_off, hi_int value_off, const char *name) {
+    hi_slist out;
+    out.len = 0;
+    out.items = NULL;
+    for (hi_int i = 0; i < entries.len; i++) {
+        const void *entry = entries.items[i];
+        if (hi_header_name_eq(hi_header_entry_name(entry, name_off), name)) {
+            out.len++;
+        }
+    }
+    if (out.len == 0) {
+        return out;
+    }
+    out.items = (const char **)malloc(sizeof(const char *) * (size_t)out.len);
+    hi_int at = 0;
+    for (hi_int i = 0; i < entries.len; i++) {
+        const void *entry = entries.items[i];
+        if (hi_header_name_eq(hi_header_entry_name(entry, name_off), name)) {
+            out.items[at++] = hi_header_entry_value(entry, value_off);
+        }
+    }
+    return out;
+}
+
+/* 复制一份条目指针数组（`Header` 是不可变的，旧条目指针可以直接共享）。 */
+static void **hi_header_copy_items(hi_rlist entries, hi_int extra) {
+    hi_int total = entries.len + extra;
+    if (total == 0) {
+        return NULL;
+    }
+    void **items = (void **)malloc(sizeof(void *) * (size_t)total);
+    for (hi_int i = 0; i < entries.len; i++) {
+        items[i] = entries.items[i];
+    }
+    return items;
+}
+
+/* 堆上的一条 `HeaderEntry`（`{ name, value }` 两次指针，偏移由生成侧给）。 */
+static void *hi_header_make_entry(hi_int entry_size, hi_int name_off, hi_int value_off,
+                                   const char *name, const char *value) {
+    char *entry = (char *)calloc(1, (size_t)entry_size);
+    if (!entry) {
+        return NULL;
+    }
+    *(const char **)(entry + name_off) = name;
+    *(const char **)(entry + value_off) = value;
+    return entry;
+}
+
+/* `h.with(name, value)`：**追加**一条（保留同名重复），返回新的 entries。 */
+hi_rlist hi_header_with(hi_rlist entries, hi_int entry_size, hi_int name_off, hi_int value_off,
+                        const char *name, const char *value) {
+    hi_rlist out;
+    out.items = hi_header_copy_items(entries, 1);
+    out.items[entries.len] = hi_header_make_entry(entry_size, name_off, value_off, name, value);
+    out.len = entries.len + 1;
+    return out;
+}
+
+/* `h.set(name, value)`：**替换**全部同名条目（第一条给新值，其余同名丢掉）。 */
+hi_rlist hi_header_set(hi_rlist entries, hi_int entry_size, hi_int name_off, hi_int value_off,
+                       const char *name, const char *value) {
+    hi_rlist out;
+    out.items = hi_header_copy_items(entries, 1);
+    out.len = 0;
+    int replaced = 0;
+    void *fresh = hi_header_make_entry(entry_size, name_off, value_off, name, value);
+    for (hi_int i = 0; i < entries.len; i++) {
+        void *entry = entries.items[i];
+        if (hi_header_name_eq(hi_header_entry_name(entry, name_off), name)) {
+            if (!replaced) {
+                out.items[out.len++] = fresh;
+                replaced = 1;
+            }
+            continue;
+        }
+        out.items[out.len++] = entry;
+    }
+    if (!replaced) {
+        out.items[out.len++] = fresh;
+    }
+    return out;
 }
 
 /* ---- Url 的 `_ptr` 入口（LLVM 后端用）----
