@@ -1,0 +1,17 @@
+fn one() -> Result<Integer, Text> {
+    Ok(1)
+}
+fn two() -> Result<Integer, Text> {
+    Ok(2)
+}
+fn bad() -> Result<Integer, Text> {
+    Err("x")
+}
+print(one() == one())
+print(one() == two())
+print(one() == bad())
+print(bad() == bad())
+fn mk() -> Result<List<Integer>, Text> {
+    Ok([1, 2])
+}
+print(mk() == mk())
