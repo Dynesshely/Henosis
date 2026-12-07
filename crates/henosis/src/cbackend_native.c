@@ -1258,6 +1258,58 @@ int32_t hi_net_error_status_field(const hi_net_error *error, hi_int *out) {
     return 1;
 }
 
+/* 条目字段的取值函数定义在下面的「Header 的条目操作」一节（`static`）；
+ * 打印器在它之前，先给原型。 */
+static const char *hi_header_entry_name(const void *entry, hi_int name_off);
+static const char *hi_header_entry_value(const void *entry, hi_int value_off);
+
+/* ---- Header / HeaderEntry 的打印器 ----
+ *
+ * 与解释器 `Value::Display` 逐字节一致（`net.rs` 的 `to_value` 形状）：
+ *   `Header { entries: [] }`
+ *   `HeaderEntry { name: x, value: 1 }`
+ *
+ * 字段偏移同样由生成侧传（运行时看不到产物里的 typedef）。 */
+/* `hi_print_rlist_fields` 定义在 `cbackend_runtime.c`：C 后端同一个翻译单元，
+ * LLVM 路线分别编译 —— 这里必须给原型（与 `hi_print_str` 那批同一处理由）。 */
+void hi_print_rlist_fields(hi_int len, void **items, void (*print_one)(const void *));
+
+/* **非 static**：LLVM 路线分别编译、按符号链接，`static` 在那边是 undefined reference。
+ * C 后端同一个翻译单元里没有区别。 */
+void hi_print_header_entry_fields(const void *entry, hi_int name_off, hi_int value_off) {
+    hi_print_str("HeaderEntry { name: ");
+    hi_print_str(hi_header_entry_name(entry, name_off));
+    hi_print_str(", value: ");
+    hi_print_str(hi_header_entry_value(entry, value_off));
+    hi_print_str(" }");
+}
+
+/* `%hi_rlist` 的元素打印器要求 `void (i8*)*`，所以偏移要带进来——这用一个
+ * 文件作用域的小结构承载当前这一次打印的偏移（打印是同步的，不存在重入）。
+ * **不走全局可变状态之外的东西**：偏移只在 `hi_print_header` 调用期间有效。 */
+static hi_int hi_header_print_name_off;
+static hi_int hi_header_print_value_off;
+
+static void hi_print_header_entry_cb(const void *entry) {
+    hi_print_header_entry_fields(entry, hi_header_print_name_off, hi_header_print_value_off);
+}
+
+/* **参数是拆开的标量与指针，不是 `hi_rlist` 结构体**。
+ *
+ * LLVM 侧不能按值传结构体（0019：Windows x64 的跨 ABI 结构体传参不可靠），
+ * 所以它发的是 `i64 len, i8** items` 两个标量。C 侧曾经按 `hi_rlist` 收，
+ * 与 LLVM 的 `declare` 一对照就是**调用约定不匹配**——实测 `exit=0xC0000005`
+ * （访问违例），stdout 一个字都没有。
+ *
+ * 底层的签名以**调用方最安全的形态**为准，风格统一是次要的。 */
+void hi_print_header(hi_int len, void **items, hi_int name_off, hi_int value_off) {
+    hi_print_str("Header { entries: ");
+    hi_header_print_name_off = name_off;
+    hi_header_print_value_off = value_off;
+    hi_print_rlist_fields(len, items, hi_print_header_entry_cb);
+    hi_print_str(" }");
+}
+
 /* ---- Header 的条目操作（`get` / `getAll` / `with` / `set`）----
  *
  * `Header` 在 C 里是**生成的普通记录** `{ hi_rlist entries; }`，元素是
@@ -1397,6 +1449,59 @@ hi_rlist hi_header_set(hi_rlist entries, hi_int entry_size, hi_int name_off, hi_
         out.items[out.len++] = fresh;
     }
     return out;
+}
+
+/* ---- Header 的 `_ptr` 入口（LLVM 后端用）----
+ *
+ * 与 Url 那一节同一条理由（0019）：LLVM 侧不能按值传 / 返 `hi_rlist` 结构体，
+ * 所以拆成标量 + 出参。**这些入口只喂 LLVM**；C 后端直接用上一节按值的那组。
+ * 两套并存是**有意的**：底层的形状跟着各自调用方的 ABI 安全边界走，
+ * 风格统一是次要的，正确性优先。 */
+
+/* `h.get(name)` → `{ has, value }`（`%hi_opt_str` 的两个字段）。 */
+void hi_header_get_ptr(hi_int len, void **items, hi_int name_off, hi_int value_off,
+                       const char *name, int32_t *has, const char **out) {
+    hi_rlist entries;
+    entries.len = len;
+    entries.items = items;
+    const char *value = hi_header_get(entries, name_off, value_off, name);
+    *has = value != NULL;
+    *out = value;
+}
+
+/* `h.getAll(name)` → `hi_slist` 拆成两个出参。 */
+void hi_header_get_all_ptr(hi_int len, void **items, hi_int name_off, hi_int value_off,
+                           const char *name, hi_int *out_len, const char ***out_items) {
+    hi_rlist entries;
+    entries.len = len;
+    entries.items = items;
+    hi_slist values = hi_header_get_all(entries, name_off, value_off, name);
+    *out_len = values.len;
+    *out_items = values.items;
+}
+
+/* `h.with(name, value)` → 新的 `hi_rlist` 拆成两个出参。 */
+void hi_header_with_ptr(hi_int len, void **items, hi_int entry_size, hi_int name_off,
+                        hi_int value_off, const char *name, const char *value,
+                        hi_int *out_len, void ***out_items) {
+    hi_rlist entries;
+    entries.len = len;
+    entries.items = items;
+    hi_rlist next = hi_header_with(entries, entry_size, name_off, value_off, name, value);
+    *out_len = next.len;
+    *out_items = next.items;
+}
+
+/* `h.set(name, value)`：同上。 */
+void hi_header_set_ptr(hi_int len, void **items, hi_int entry_size, hi_int name_off,
+                       hi_int value_off, const char *name, const char *value,
+                       hi_int *out_len, void ***out_items) {
+    hi_rlist entries;
+    entries.len = len;
+    entries.items = items;
+    hi_rlist next = hi_header_set(entries, entry_size, name_off, value_off, name, value);
+    *out_len = next.len;
+    *out_items = next.items;
 }
 
 /* ---- Url 的 `_ptr` 入口（LLVM 后端用）----

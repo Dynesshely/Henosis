@@ -254,6 +254,11 @@ struct Generator<'a> {
     /// 与 C 后端的 Point / hi_cls_Circle 一一对应。
     /// **接口不发结构体**：它只是方法集合，没有实例。
     named_types: std::collections::HashMap<String, String>,
+    /// 产物里出现过 `Header` / `HeaderEntry`：决定 finish 要不要发那两个类型定义。
+    ///
+    /// 它们是**内建 net 记录**，不在 `mir.types` 里（解释器用 `Value::Record` 的
+    /// 动态字段表），所以类型定义不能走「按 `mir.types` 逐个发」那条路。
+    net_header_used: bool,
     /// 要发射的方法（类方法 / 记录 extend / 接口默认方法副本）。
     methods: Vec<MethodPlan>,
     /// union 变体 → 枚举值。按**出现顺序**编号，与 C 后端 variants 同一口径。
@@ -471,6 +476,7 @@ impl<'a> Generator<'a> {
             loop_seq: 0,
             loops: Vec::new(),
             named_types: std::collections::HashMap::new(),
+            net_header_used: false,
             methods: Vec::new(),
             variants: Vec::new(),
             map_keys: Vec::new(),
@@ -731,6 +737,19 @@ impl<'a> Generator<'a> {
             };
             self.named_types.insert(layout.name.clone(), llvm);
         }
+        // 内建 net 记录 `Header` / `HeaderEntry`：它们不在 `mir.types` 里，但
+        // `llvm_type` 的 `Ty::Named` 分支与 `List<Named>` → `%hi_rlist` 的判据
+        // 都查这张表。**只登记名字，类型定义按需在 `finish` 里发**
+        // （判据是 `net_header_used`），否则每个产物都会多两行。
+        //
+        // 这两个名字与用户可能自己声明的同名记录冲突时，**用户声明优先**：
+        // 上面的循环已经写过一遍，这里只在空缺时补。
+        self.named_types
+            .entry("HeaderEntry".to_string())
+            .or_insert_with(|| "%HeaderEntry".to_string());
+        self.named_types
+            .entry("Header".to_string())
+            .or_insert_with(|| "%Header".to_string());
     }
 
     /// 扫一遍全模块，建两张关于闭包的表（闭包槽集合、槽 → 名字）。
@@ -5252,6 +5271,53 @@ impl<'a> Generator<'a> {
         let Callee::Function { name, .. } = callee else {
             return Err(format!("ir_to_llvm 尚未支持被调用者：{callee:?}"));
         };
+        // **内建 net 记录的构造**（`Header()` / `HeaderEntry(…)`）。
+        //
+        // 下降阶段把它们降成普通 `Callee::Function`——那两个名字不在
+        // `lower::type_names` 里（解释器用 `Value::Record` 的动态字段表），
+        // 于是到不了上面的 `Callee::Construct` 分支，落进下面的「未知函数」。
+        //
+        // 字段顺序与 C 侧的 `synthesize_net_record` **同一份**（`net::constructor_fields`
+        // 给的是用户可见的字段名，这里用它定位实参）：
+        //   `record HeaderEntry { name: Text, value: Text }`
+        //   `record Header { entries: List<HeaderEntry> }`
+        if let Some(fields) = crate::net::constructor_fields(name) {
+            match name.as_str() {
+                "HeaderEntry" => {
+                    self.net_header_used = true;
+                    let mut parts: Vec<(u32, String, String)> = Vec::new();
+                    for (index, field) in fields.iter().enumerate() {
+                        let code = match args.get(index) {
+                            Some(argument) => self.emit_value(&argument.value)?.0,
+                            None => "null".to_string(),
+                        };
+                        parts.push((index as u32, "i8*".to_string(), code));
+                    }
+                    let value = self.build_aggregate("%HeaderEntry", &parts);
+                    return Ok((value, "%HeaderEntry".to_string()));
+                }
+                "Header" => {
+                    self.net_header_used = true;
+                    // `entries` 的缺省是**空列表**而不是 null（0030 D4.2）。
+                    // `%hi_rlist` 的表示是 `{ i64 len, i8** items }`，零值是合法值。
+                    let entries = match args.first() {
+                        Some(argument) => self.emit_value(&argument.value)?.0,
+                        None => "{ i64 0, i8** null }".to_string(),
+                    };
+                    let value = self
+                        .build_aggregate("%Header", &[(0, "%hi_rlist".to_string(), entries)]);
+                    return Ok((value, "%Header".to_string()));
+                }
+                // `Url` / `NetError` 走各自的不透明句柄；`Request` / `Response` / `Tls`
+                // 承载 `fetch`，属于 0030 的 C 级，不参与三路承诺。
+                other => {
+                    return Err(format!(
+                        "ir_to_llvm 还不能构造内建记录 `{other}`（Url / NetError 走不透明句柄；\
+                         Request / Response / Tls 属于 0030 的 C 级，见 docs/decisions/0030-net-api.md）"
+                    ))
+                }
+            }
+        }
         match name.as_str() {
             // `Ok(v)` / `Err(e)`：与 `ir_to_c` 同一处特判（它们在 MIR 里就是普通函数调用）。
             //
@@ -5561,6 +5627,41 @@ impl<'a> Generator<'a> {
                     "%hi_net_error*" => {
                         self.declare("declare void @hi_print_net_error(%hi_net_error*)");
                         self.line(format!("call void @hi_print_net_error(%hi_net_error* {code})"));
+                    }
+                    // 内建 net 记录 `Header` / `HeaderEntry`：打印器在 `cbackend_native.c`，
+                    // 输出与解释器的 `Value::Display` 逐字节一致。
+                    //
+                    // 字段偏移由生成侧传（运行时看不到产物里的 typedef），
+                    // 与 `hi_header_get` 一族同一条理由。
+                    "%Header" => {
+                        // 字段偏移是 **`%HeaderEntry = type { i8*, i8* }` 的常量**：
+                        // name 在 0、value 在 8（x86_64 指针宽度）。
+                        // 运行时看不到产物里的 typedef，所以偏移必须这样传进去。
+                        let holder = self.spill("%Header", &code);
+                        let entries = self.temp();
+                        self.line(format!(
+                            "{entries} = getelementptr %Header, %Header* {holder}, i32 0, i32 0"
+                        ));
+                        let list = self.temp();
+                        self.line(format!("{list} = load %hi_rlist, %hi_rlist* {entries}"));
+                        let len = self.temp();
+                        let items = self.temp();
+                        self.line(format!("{len} = extractvalue %hi_rlist {list}, 0"));
+                        self.line(format!("{items} = extractvalue %hi_rlist {list}, 1"));
+                        self.declare(
+                            "declare void @hi_print_header(i64, i8**, i64, i64)",
+                        );
+                        self.line(format!(
+                            "call void @hi_print_header(i64 {len}, i8** {items}, i64 0, i64 8)"
+                        ));
+                    }
+                    "%HeaderEntry" => {
+                        self.declare(
+                            "declare void @hi_print_header_entry_fields(i8*, i64, i64)",
+                        );
+                        self.line(format!(
+                            "call void @hi_print_header_entry_fields(i8* {code}, i64 0, i64 8)"
+                        ));
                     }
                     // 闭包值：打印成 `<lambda>`（与解释器同一句，0035 §1.10 的 p21）。
                     //
@@ -7374,6 +7475,12 @@ impl<'a> Generator<'a> {
         let Place::Slot(slot) = &**base else {
             return None;
         };
+        // **内建 net 记录优先**：`Header` 不在 `mir.types` 里（解释器用
+        // `Value::Record` 的动态字段表），所以查 `slot_mir_types` 查不到。
+        // 它的元素类型是固定的（`entries: List<HeaderEntry>`），判据直接写死并说明。
+        if matches!(self.slot_ir_type(*slot), Ok(ty) if ty == "%Header") {
+            return (name == "entries").then(|| "HeaderEntry".to_string());
+        }
         let Ty::Named(type_name) = self.slot_mir_types.get(&slot.0)? else {
             return None;
         };
@@ -7803,12 +7910,24 @@ impl<'a> Generator<'a> {
                 // **指向堆上记录副本的指针**——记录本身是按值的聚合，列表要活过
                 // 当前函数帧，所以每个元素先 `hi_record_box` 拷一份到堆上
                 // （与 C 侧 `hi_record_box(sizeof(User), &tmp)` 逐字同一条理由）。
+                // 判据要**两种调用形态都认**：用户记录走 `Callee::Construct`，
+                // 而内建 net 记录（`HeaderEntry`）走 `Callee::Function`——它们不在
+                // `lower::type_names` 里，下降阶段不知道那是构造。
+                // 只认前者时 `[HeaderEntry(…)]` 被判成整数列表，元素要 `promote`
+                // 到 i64，报「不支持的类型转换：%HeaderEntry -> i64」。
                 let record_list = !items.is_empty()
                     && items.iter().all(|item| match item {
                         Value::Call {
                             callee: Callee::Construct(name),
                             ..
                         } => self.named_types.contains_key(name),
+                        Value::Call {
+                            callee: Callee::Function { name, .. },
+                            ..
+                        } => {
+                            crate::net::constructor_fields(name).is_some()
+                                && self.named_types.contains_key(name)
+                        }
                         _ => false,
                     });
                 // 映射元素的列表 → 同一个 `%hi_rlist`（与 C 侧 `ListKind::Maps` 同一条）。
@@ -9067,6 +9186,14 @@ impl<'a> Generator<'a> {
             out.push(format!(
                 "  call void @hi_print_map_fields(i64 {length}, i8** {keys}, %hi_val* {values}, void (i8*)* @{printer})"
             ));
+        } else if key == "HeaderEntry" {
+            // 内建 net 记录：不在 `mir.types` 里，`layout_of_llvm_type` 查不到。
+            // 打印器在 `cbackend_native.c`，偏移是 `%HeaderEntry = type { i8*, i8* }`
+            // 的常量（name=0 / value=8）。
+            self.declare(
+                "declare void @hi_print_header_entry_fields(i8*, i64, i64)",
+            );
+            out.push(format!("  call void @hi_print_header_entry_fields(i8* %v, i64 0, i64 8)"));
         } else if self.layout_of_llvm_type(key).is_some() {
             // 记录：取元素指针、当记录读出来，再按字段展开（与 `print(p)` 同一条）。
             // 打印要换缓冲（`emit_print_record` 写的是「当前函数体」）。
@@ -11253,6 +11380,58 @@ impl<'a> Generator<'a> {
                     ));
                     return Ok((pointer, field_ty.to_string()));
                 }
+                // **内建 net 记录的字段**（`h.entries` / `entry.name` / `entry.value`）。
+                //
+                // 它们不在 `mir.types` 里，`layout_of_llvm_type` 查不到——所以不能走
+                // 下面「按布局查字段序号」那条通用路。序号是固定的，直接写死并说明：
+                //   `%HeaderEntry = type { i8*, i8* }`        → name=0, value=1
+                //   `%Header = type { %hi_rlist }`            → entries=0
+                if base_ty == "%Header" {
+                    match name {
+                        "entries" => {
+                            let pointer = self.temp();
+                            self.line(format!(
+                                "{pointer} = getelementptr %Header, %Header* {base_pointer}, i32 0, i32 0"
+                            ));
+                            return Ok((pointer, "%hi_rlist".to_string()));
+                        }
+                        // `h.length` **不是存储字段**：它等于 `entries.len`
+                        // （`%hi_rlist` 的第 0 个成员），与 C 侧的 `h.entries.len` 同一条。
+                        "length" => {
+                            let entries = self.temp();
+                            self.line(format!(
+                                "{entries} = getelementptr %Header, %Header* {base_pointer}, i32 0, i32 0"
+                            ));
+                            let list = self.temp();
+                            self.line(format!("{list} = load %hi_rlist, %hi_rlist* {entries}"));
+                            let len = self.temp();
+                            self.line(format!("{len} = extractvalue %hi_rlist {list}, 0"));
+                            let slot = self.spill("i64", &len);
+                            return Ok((slot, "i64".to_string()));
+                        }
+                        other => {
+                            return Err(format!(
+                                "Header 没有字段 `{other}`（只有 entries；条目数用 `length`）"
+                            ))
+                        }
+                    }
+                }
+                if base_ty == "%HeaderEntry" {
+                    let index = match name {
+                        "name" => 0,
+                        "value" => 1,
+                        other => {
+                            return Err(format!(
+                                "HeaderEntry 没有字段 `{other}`（只有 name / value）"
+                            ))
+                        }
+                    };
+                    let pointer = self.temp();
+                    self.line(format!(
+                        "{pointer} = getelementptr %HeaderEntry, %HeaderEntry* {base_pointer}, i32 0, i32 {index}"
+                    ));
+                    return Ok((pointer, "i8*".to_string()));
+                }
                 // `Text.length` 不是语言的一部分（`text.md` 只有 `count(.in*)`）。
                 // 必须在落到「基座不是记录 / 类」那条泛化报错**之前**说清楚，
                 // 否则用户只看到「尚未支持字段访问 length」，会以为是我们没做。
@@ -11656,6 +11835,24 @@ impl<'a> Generator<'a> {
     /// 与 `ir_to_c::emit_call` 的分派口径一致——那边按 C 类型，这边按 LLVM 类型，
     /// 但**同一张表**：`hi_ilist` ↔ `%hi_ilist`、`const char*` ↔ `i8*`。
     /// 不认识的方法一律报错，**不兜底**。
+    /// `%Header` 的 `entries` 拆成 `(len, items)` 两个标量——`hi_rlist` 的成员。
+    ///
+    /// 运行时入口一律接拆开的标量（0019：不放结构体过 ABI），所以这里统一拆一次。
+    fn header_entries_parts(&mut self, receiver_code: &str) -> Result<(String, String), String> {
+        let holder = self.spill("%Header", receiver_code);
+        let pointer = self.temp();
+        self.line(format!(
+            "{pointer} = getelementptr %Header, %Header* {holder}, i32 0, i32 0"
+        ));
+        let list = self.temp();
+        self.line(format!("{list} = load %hi_rlist, %hi_rlist* {pointer}"));
+        let len = self.temp();
+        let items = self.temp();
+        self.line(format!("{len} = extractvalue %hi_rlist {list}, 0"));
+        self.line(format!("{items} = extractvalue %hi_rlist {list}, 1"));
+        Ok((len, items))
+    }
+
     fn emit_method_call(
         &mut self,
         name: &str,
@@ -13242,6 +13439,89 @@ impl<'a> Generator<'a> {
                 ));
                 Ok((out, "%hi_json*".to_string()))
             }
+            // ---- 内建 net 记录 `Header` 的四个实例方法（0030 D4.2）----
+            //
+            // 运行时入口走 **`_ptr` 形式**：LLVM 侧不能按值传 / 返 `hi_rlist`
+            // 结构体（0019），所以与 C 侧按值那组并存、各跟自己的 ABI 走。
+            // 底层风格统一是次要的，正确性优先。
+            ("%Header", "get") => {
+                let (len, items) = self.header_entries_parts(&receiver_code)?;
+                let name = self.method_arg(args, 0, "get 需要一个头名")?;
+                self.declare(
+                    "declare void @hi_header_get_ptr(i64, i8**, i64, i64, i8*, i32*, i8**)",
+                );
+                let has = self.out_param("i32");
+                let out = self.out_param("i8*");
+                self.line(format!(
+                    "call void @hi_header_get_ptr(i64 {len}, i8** {items}, i64 0, i64 8, i8* {name}, i32* {has}, i8** {out})"
+                ));
+                // `Text?` → `%hi_opt_str`：`has` 是「指针非 NULL」，与 C 侧
+                // 和 `Url.query` 那条完全同形（空串与缺席可分）。
+                let has_value = self.load_slot("i32", &has);
+                let value = self.load_slot("i8*", &out);
+                Ok((
+                    self.build_aggregate(
+                        "%hi_opt_str",
+                        &[
+                            (0, "i32".to_string(), has_value),
+                            (1, "i8*".to_string(), value),
+                        ],
+                    ),
+                    "%hi_opt_str".to_string(),
+                ))
+            }
+            ("%Header", "getAll") => {
+                let (len, items) = self.header_entries_parts(&receiver_code)?;
+                let name = self.method_arg(args, 0, "getAll 需要一个头名")?;
+                self.declare(
+                    "declare void @hi_header_get_all_ptr(i64, i8**, i64, i64, i8*, i64*, i8***)",
+                );
+                let out_len = self.out_param("i64");
+                let out_items = self.out_param("i8**");
+                self.line(format!(
+                    "call void @hi_header_get_all_ptr(i64 {len}, i8** {items}, i64 0, i64 8, i8* {name}, i64* {out_len}, i8*** {out_items})"
+                ));
+                let real_len = self.load_slot("i64", &out_len);
+                let real_items = self.load_slot("i8**", &out_items);
+                Ok((
+                    self.build_sequence(
+                        "%hi_slist",
+                        &[("i64", &real_len), ("i8**", &real_items)],
+                    ),
+                    "%hi_slist".to_string(),
+                ))
+            }
+            ("%Header", "with") | ("%Header", "set") => {
+                let (len, items) = self.header_entries_parts(&receiver_code)?;
+                let header_name = self.method_arg(args, 0, "with / set 需要一个头名")?;
+                let header_value = self.method_arg(args, 1, "with / set 需要一个头值")?;
+                // 元素大小 = 两个指针宽度；用 `getelementptr` 的空指针差算出来，
+                // 免得把 16 写死（布局若变，这里跟着变）。
+                let size = self.temp();
+                self.line(format!(
+                    "{size} = ptrtoint %HeaderEntry* getelementptr (%HeaderEntry, %HeaderEntry* null, i32 1) to i64"
+                ));
+                // **方法名是外层的 `name`**（"with" / "set" 的联合臂）。
+                let function = if name == "set" { "hi_header_set_ptr" } else { "hi_header_with_ptr" };
+                self.declare(&format!(
+                    "declare void @{function}(i64, i8**, i64, i64, i64, i8*, i8*, i64*, i8***)"
+                ));
+                let out_len = self.out_param("i64");
+                let out_items = self.out_param("i8**");
+                self.line(format!(
+                    "call void @{function}(i64 {len}, i8** {items}, i64 {size}, i64 0, i64 8, i8* {header_name}, i8* {header_value}, i64* {out_len}, i8*** {out_items})"
+                ));
+                let real_len = self.load_slot("i64", &out_len);
+                let real_items = self.load_slot("i8**", &out_items);
+                let list = self.build_sequence(
+                    "%hi_rlist",
+                    &[("i64", &real_len), ("i8**", &real_items)],
+                );
+                Ok((
+                    self.build_aggregate("%Header", &[(0, "%hi_rlist".to_string(), list)]),
+                    "%Header".to_string(),
+                ))
+            }
             // 文本**没有** `.isEmpty`：`text.md` 没有登记（`isEmpty` 只在 List / Map 的
             // `Countable` 契约上，见 `TEXT_ISEMPTY_MESSAGE`）。放在用户方法兜底之前。
             ("i8*", "isEmpty") => Err(crate::check::TEXT_ISEMPTY_MESSAGE.to_string()),
@@ -13715,6 +13995,12 @@ impl<'a> Generator<'a> {
         // 用到 MapEntry 才发（与 C 侧同一条判据）。
         if self.map_entry_used {
             out.push_str("%MapEntry = type { i8*, %hi_val }\n");
+        }
+        // 内建 net 记录：与 C 侧的合成布局逐字段一致
+        // （`record HeaderEntry { name: Text, value: Text }` / `record Header { entries: List<HeaderEntry> }`）。
+        if self.net_header_used {
+            out.push_str("%HeaderEntry = type { i8*, i8* }\n");
+            out.push_str("%Header = type { %hi_rlist }\n");
         }
         // 时间族：`hi_datetime` / `hi_duration` 在 C 侧分别是结构体与标量 typedef
         // （见 cbackend.rs 的嵌入前导）。这里按「两个 i64 字段」与「一个 i64 字段」发，
