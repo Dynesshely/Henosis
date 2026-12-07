@@ -1,0 +1,10 @@
+record Inner {
+    v: Integer
+}
+let a = [Inner(v: 1), Inner(v: 2)]
+let b = [Inner(v: 1), Inner(v: 2)]
+let c = [Inner(v: 1), Inner(v: 3)]
+print(a == b)
+print(a == c)
+print(a != c)
+print([Inner(v: 5)] == [Inner(v: 5)])
