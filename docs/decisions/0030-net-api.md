@@ -332,17 +332,27 @@ record Tls {
 | 能力 | 解释器 | C | LLVM | 级别 | 卡点 |
 |---|---|---|---|---|---|
 | **`Result<记录, JsonError>` 的载荷绑定**（任何 ADR 的返回位置记录） | ✅ | ✅ `07a073e` | ✅ `07a073e` | **B ✅ 已落地** | 曾经两后端都把载荷兜成 `hi_int`。根因是「登记表只覆盖一种输入」：`slot_record_result` 只在 `Json.parse` 带类型标注时写，于是**内联被匹配值与普通函数返回的槽都落空**。修法：两条路都回退到声明类型（C 的 `value_mir_ty` / LLVM 的 `record_ok_name`），不另立判据 |
-| `Url.parse` / `join` / `query` / `queryAll` | P1 可做 | ❌ | ❌ | **B** | 「返回位置 `Result<记录>`」**已解锁**（见上一行）。剩下的卡点是**跨 C ABI 传记录**：`Url` 有 4 个 `Option` 字段（`userinfo` / `port` / `query` / `fragment`），`henosis-rt` 今天 47 个 C ABI 全是标量进出，没有「返回记录」的形态。要么新增`hi_url` 聚合 + `rt_url_*`，要么先把 `Option` 字段的 ABI 定下来 |
-| `Header.get` / `getAll` / `with` / `set` | P1 可做 | ❌ | ❌ | **B** | 需记录持有 `List<HeaderEntry>`（嵌套记录字段）。**记录作字段已可用**（`b1-nested` 三路一致），但**记录持有列表**要 `hi_rlist` 的元素类型登记——与 0031 的容器嵌套那条线同源 |
-| `Request` / `Response` / `Tls` 构造 | P1 可做 | ❌ | ❌ | **B** | 同上；另需 `List<Byte>` 字段的 ABI |
-| `NetError` 记录构造 + 字段读 | ✅（t04） | ✅ 记录可构造 | ✅ | **A** | `Err(记录)` 已在 `bind_payload` 的 `record_ok` 分支覆盖（Err 载荷是 `hi_json_error`，与 Ok 记录载荷走同一处） |
-| `e.message()` 在 `NetError` 上 | ❌（u01） | ❌ | ❌ | **A→B** | L2：内建分派，三处同步（解释器 / check / 两后端） |
+| **记录持有列表**（`record R { xs: List<记录> }`） | ✅ | ✅ `3fcab4b` | ✅ `3fcab4b` | **B ✅ 已落地** | 元素键原本只**按槽**登记（`rlist_printers_keys` / `rlist_printers`），记录**字段**里的 `hi_rlist` 没有槽。修法：字段那条按 `record_declared` / `mir.types[].fields` 的声明类型推，判据仍是既有的 `rlist_printer_key_of_ty` |
+| **`Url.parse` / `join` / 七个字段** | ✅ | ✅ `5a81ae7` | ✅ `5a81ae7` | **B ✅ 已落地** | 走 `hi_url` 不透明句柄（`rt_url_*`，照 `rt_json_*` 的堆对象 + `free` 协议）。`Option` 字段用**返回值表达「有没有」**：`rt_url_str_field` 缺席返 -1、`Some("")` 返 0——二者二进制不同（`http://a.com/x` 与 `http://a.com/x?` 因此可分）。顺带修了解释器侧 `Url::to_value` 把 `query` / `fragment` 编码成 `Value::Str` 的**既有一处歧义** |
+| **`Header` 构造 / `entries` / `length` / `get` / `getAll` / `with` / `set`** | ✅ | ✅ `a8f912d` | ✅ `ae9ae27` | **B ✅ 已落地** | 两处根因：① `Header()` 走 `Callee::Function`（不在 `lower::type_names` 里），到不了 `Construct` 分支；② 布局不在 `mir.types`（解释器用 `Value::Record` 的动态字段表），按需合成。**原生侧两套 ABI 并存是故意的**：C 按值传 `hi_rlist`（同一翻译单元），LLVM 走 `_ptr` 出参（0019）。`get` 必须返回 `hi_opt_str` 聚合——裸 `const char*` 会让 `print(null)` 走 `fputs(NULL)`，输出空而不是 `null` |
+| `NetError` 记录构造 + 五个字段 / `message()` | ✅ | ✅ `5a81ae7` | ✅ `5a81ae7` | **B ✅ 已落地** | `kind` / `url` / `detail` / `status` / `message()`。补掉三处「声明了但没实现 / 判型有但生成没有」：`hi_net_error_str_field` 只在 LLVM 侧 `declare` 过；`field_ctype` 缺分支（且判据要认带星号的 `hi_net_error *`）；`emit_place` 缺字段生成，曾发 `hi_print_int((*e).kind)` |
+| `Request` / `Response` / `Tls` 构造 | P1 可做 | ❌ | ❌ | **B（未做）** | 承载 `fetch`，与它同一批才有意义；另需 `List<Byte>` 字段的表示 |
 | `fetch` / `resolve` / `stream` | P1/P3 可做 | ❌ | ❌ | **C** | 后端没有 HTTP/TLS 运行时，也不生成网络调用（实测 `C 后端未知的静态方法 Net.get`） |
 | `Net.get` 等过渡别名 | P1 保留 | ❌ | ❌ | **C** | 实测 `C 后端未知的静态方法 Net.get`（y02 构建） |
 
-> **2026-12-07 注记**：第一行那个 B 级卡点（返回位置 `Result<记录>`）已落地，但它**不足以**把
-> `Url.parse` 带进原生后端——剩下的是「记录跨 C ABI」这一层，属于 `henosis-rt` 的 ABI 扩张，
-> 不是记录与载荷的表示问题。所以 `Url.*` 仍是 B 级未完成，卡点已改写。
+> **2026-12-07 注记（收尾）**：B 级已全部落地——`Result<记录>` 载荷、记录持有列表、
+> `Url.*`、`Header.*`、`NetError` 的五个读法在两个原生后端都与解释器逐字节一致。
+> 剩下的只有 `Request` / `Response` / `Tls` 与 `fetch`：它们**成组**才有意义，
+> 而后端没有 HTTP/TLS 运行时，按本文仍是 C 级，不在三路承诺内。
+>
+> 进程中的三条教训，留给后来者：
+> 1. **同一判据往往有多种输入**（槽 / 字段 / 内联调用 / 形参）。修一处就以为完事的，
+>    通常还剩至少一处——`s38` 探针就是这么暴露的。
+> 2. **C 侧全绿 ≠ LLVM 侧能跑**。两份运行时在 C 后端是**同一个翻译单元**，在 LLVM 路线是
+>    **分别编译再链接**：`static` 函数在那边是 `undefined reference`，`hi_rlist` 这类类型
+>    在 `#ifndef HI_RUNTIME_TYPES` 块里缺一行就是 `unknown type name`。
+> 3. **签名不匹配不报编译错，而是运行时 `0xC0000005`**。C 侧收结构体、LLVM 侧发拆开的
+>    标量时，链接是通的、程序静默崩溃、stdout 一个字都没有。
 
 分级口径：
 
