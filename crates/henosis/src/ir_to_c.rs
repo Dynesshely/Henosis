@@ -1200,7 +1200,30 @@ impl Generator {
         // 两条路径的产物就对不上。
         for global in &mir.globals {
             self.names.insert(global.slot.0, global.name.clone());
-            let ctype = Self::ctype(global.ty.clone());
+            // **必须走 `param_ctype`，不能走 `ctype`**：后者对任何 `Ty::List` 都答
+            // `hi_ilist`（默认整数列表），不看元素类型；而 `param_ctype` 会按
+            // `list_ctype_of_ty` 分出 `hi_slist` / `hi_vlist` / `hi_rlist`。
+            //
+            // 只错在**被函数引用的顶层列表**（它们才提升成 `static`）：
+            // `let s = "hi"` + `let xs = [s]` + 某函数读 `xs` 会生成
+            // `static hi_ilist xs;` 再赋 `hi_slist_clone_fields(...)`，clang 报
+            // `assigning to 'hi_ilist' from incompatible type 'hi_slist'`。
+            // 函数体内的同名写法一直是对的（那条路本来就走 `param_ctype`）。
+            let mut ctype = self.param_ctype(global.ty.clone());
+            // **列表的兜底类型靠初值纠一次。**
+            //
+            // `lower::literal_init_ty` 对 `[s]`（首位是**变量**而不是字面量）只能
+            // `unwrap_or(Ty::Int)`，于是 `global.ty` 是 `List(Int)`——而实际元素是
+            // `Text`，生成出来的 `static hi_ilist xs;` 与赋值侧的
+            // `hi_slist_clone_fields(...)` 类型不符：
+            // `assigning to 'hi_ilist' from incompatible type 'hi_slist'`。
+            //
+            // 只修**被函数引用**的那批（它们才提升成 `static`）：函数体内的同名写法
+            // 走的是另一条路，一直是对的。判据**不猜**——只认「首位是槽」这一种
+            // 形态，槽的静态类型从 MIR 拿（`let s = "hi"` 在 MIR 里就是 `Text`）。
+            if let Some(refined) = self.refine_hoisted_list_ctype(mir, global, &ctype) {
+                ctype = refined;
+            }
             // 闭包槽来自扫描（含别名），不再单独扫一遍：扫描已经覆盖了
             // 「初值是 lambda / 赋值右值是 lambda」的同一批复，并额外带上别名。
             let is_closure_slot = self.closure_value_slots.contains(&global.slot.0);
@@ -6295,6 +6318,59 @@ impl Generator {
     /// `declared` 是 AST 上的**声明注解类型**（`Stmt::Decl.ty`），只用于下面那条
     /// 「文本列表反超」——它必须能区分「用户写了 `List<Integer>`」与「用户什么都没写」。
     /// 顶层 `let` 走 `Stmt::Assign`，那里传 `None`。
+    /// 顶层列表的 C 类型：`global.ty` 说不清元素时，用初值再推一次。
+    ///
+    /// 判据**只认一种形态**：`[<槽>]`。其余（字面量 / 调用 / 嵌套列表）一律返回
+    /// `None`，交给原来的 `param_ctype`——不猜，猜错的代价是静默换成另一种容器。
+    fn refine_hoisted_list_ctype(
+        &self,
+        mir: &Mir,
+        global: &crate::ir::GlobalVar,
+        current: &str,
+    ) -> Option<String> {
+        // 只有「已经落成默认整数列表」的才需要纠：其余说明 `param_ctype` 已经认出来了。
+        if current != "hi_ilist" {
+            return None;
+        }
+        let Ty::List(inner) = &global.ty else {
+            return None;
+        };
+        if !matches!(**inner, Ty::Int) {
+            return None;
+        }
+        // 入口函数里那个槽的初值。
+        let index = mir.entry?;
+        let body = &mir.functions.get(index)?.body;
+        // **顶层 `let` 在 MIR 里是 `Stmt::Assign` 而不是 `Stmt::Decl`**
+        // （入口函数是 `$script`，它的顶层绑定都落成赋值语句）。
+        // 只认 `Decl` 的话这里恒为 `None`——实测就是这么漏的。
+        let init = body.stmts.iter().find_map(|statement| match statement {
+            crate::ir::Stmt::Assign {
+                target: crate::ir::Place::Slot(slot),
+                value,
+                ..
+            } if slot == &global.slot => Some(value),
+            crate::ir::Stmt::Decl {
+                slot,
+                init: Some(init),
+                ..
+            } if slot == &global.slot => Some(init),
+            _ => None,
+        })?;
+        let crate::ir::Value::List {
+            items: crate::ir::ListInit::Items(items),
+            ..
+        } = init
+        else {
+            return None;
+        };
+        let crate::ir::Value::Load(crate::ir::Place::Slot(element)) = items.first()? else {
+            return None;
+        };
+        let element_ty = mir.slot_type(*element)?.clone();
+        self.list_ctype_of_ty(&element_ty).map(|ty| ty.to_string())
+    }
+
     fn slot_ctype(
         &self,
         mir_ty: Option<String>,
