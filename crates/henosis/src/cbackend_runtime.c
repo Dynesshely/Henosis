@@ -151,6 +151,21 @@ void hi_print_float(hi_float v) {
 }
 
 void hi_print_str(const char *s) { fputs(s, stdout); }
+
+/* 文本的**值相等**（`record P { s: Text }` 的 `a == b` 要按内容比，不是比指针）。
+ *
+ * 与 `strcmp` 的关系：C 侧的 `==` 已经用 `strcmp(a, b) == 0`，但**记录比较器**
+ * 是生成出来的逐字段表达式，用一个具名入口读起来更清楚，也避免生成侧再拼一次 `strcmp`。
+ * NULL 当作空串（与 `hi_print_str` 对 NULL 的空行为一致，且解释器没有 NULL 文本）。 */
+int hi_text_equal(const char *a, const char *b) {
+    if (a == b) {
+        return 1;
+    }
+    if (!a || !b) {
+        return 0;
+    }
+    return strcmp(a, b) == 0;
+}
 void hi_print_bool(int v) { fputs(v ? "true" : "false", stdout); }
 void hi_nl(void) { fputc('\n', stdout); }
 
