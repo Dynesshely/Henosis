@@ -744,6 +744,33 @@ impl<'a> Generator<'a> {
                 }
             }
         }
+        // **顶层 `let y = o.xs` 的元素键**：`scan_block_for_container_values` 是自由函数、
+        // 只看字面量，对「初值是字段读取」拿不到键。而顶层 `let` 在 MIR 里是
+        // `Assign`（入口 `$script` 只塞一条赋值），所以这里按 Assign 形态单独扫一遍。
+        //
+        // 与 C 侧 `Stmt::Assign` 那一段同一条判据（`field_list_print_key`）。
+        for function in &mir.functions {
+            for statement in &function.body.stmts {
+                let (slot, value) = match statement {
+                    Stmt::Assign {
+                        target: Place::Slot(slot),
+                        value,
+                        ..
+                    } => (slot, value),
+                    Stmt::Decl {
+                        slot,
+                        init: Some(value),
+                        ..
+                    } => (slot, value),
+                    _ => continue,
+                };
+                if let Value::Field(place) = value {
+                    if let Some(key) = self.field_list_print_key(place) {
+                        self.rlist_printers_keys.entry(slot.0).or_insert(key);
+                    }
+                }
+            }
+        }
         // 模块级记录列表（`let users: List<User> = …` 且被函数引用）：元素类型只在
         // 声明注解上。先拷成局部表再登记——`mir` 是共享引用，边迭代边 `&mut self`
         // 会在借用检查处卡住。
@@ -5961,8 +5988,13 @@ impl<'a> Generator<'a> {
                         self.declare(
                             "declare void @hi_print_header_entry_fields(i8*, i64, i64)",
                         );
+                        // 运行时收的是**指针**，而这里 `code` 是记录**值**——
+                        // 先落一个栈槽再传地址。直接传值会让 clang 报
+                        // `'%t5' defined with type '%HeaderEntry = type { ptr, ptr }'
+                        //  but expected 'ptr'`。
+                        let holder = self.spill("%HeaderEntry", &code);
                         self.line(format!(
-                            "call void @hi_print_header_entry_fields(i8* {code}, i64 0, i64 8)"
+                            "call void @hi_print_header_entry_fields(i8* {holder}, i64 0, i64 8)"
                         ));
                     }
                     // 闭包值：打印成 `<lambda>`（与解释器同一句，0035 §1.10 的 p21）。
@@ -10008,6 +10040,36 @@ impl<'a> Generator<'a> {
                 // 缺失印 `null`——退回载荷打印就是静默印零值 / 空行。
                 "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool" => {
                     self.emit_print_optional(&value, &field_ty)?;
+                }
+                // **标量列表字段**（`record R { items: List<Integer> }` / `List<Text>`）：
+                // 与 C 侧 `hi_ilist` / `hi_slist` 那两条分支逐项对应。
+                //
+                // 缺这两支时 `print(R(items: [1,2,3]))` 报
+                // 「记录 R 的字段 items 类型 %hi_ilist 还不能打印」——
+                // 而 **C 侧一直是对的**，这就是「C 能跑、LLVM 不行」的不对称。
+                //
+                // `%hi_vlist`（`List<Number>` / `List<Boolean>`）**不在这里**：
+                // 它的打印需要值槽打印器参数（按 V 分派），属下一批；
+                // 落下去仍走下面的明确报错。
+                "%hi_ilist" => {
+                    let len = self.temp();
+                    let items = self.temp();
+                    self.line(format!("{len} = extractvalue %hi_ilist {value}, 0"));
+                    self.line(format!("{items} = extractvalue %hi_ilist {value}, 1"));
+                    self.declare("declare void @hi_print_ilist_fields(i64, i64*)");
+                    self.line(format!(
+                        "call void @hi_print_ilist_fields(i64 {len}, i64* {items})"
+                    ));
+                }
+                "%hi_slist" => {
+                    let len = self.temp();
+                    let items = self.temp();
+                    self.line(format!("{len} = extractvalue %hi_slist {value}, 0"));
+                    self.line(format!("{items} = extractvalue %hi_slist {value}, 1"));
+                    self.declare("declare void @hi_print_slist_fields(i64, i8**)");
+                    self.line(format!(
+                        "call void @hi_print_slist_fields(i64 {len}, i8** {items})"
+                    ));
                 }
                 // **记录 / Map / Json 元素的列表字段**（`record Outer { xs: List<Inner> }`）：
                 // 元素打印器由**字段声明类型**推（`rlist_printer_key_of_ty`），
