@@ -3050,6 +3050,21 @@ typedef struct {
     const char *error;
 } hi_slist_result;
 
+/* `Result<List<Integer>, …>`：`value` 是 `hi_ilist`（12 字节聚合）。
+ *
+ * 0034 的表里 `hi_slist_result` 标的是「`Result<List<…>, …>`」，但它只装得下
+ * `hi_slist`（`List<Text>`）。`Result<List<Integer>, Text>` 原先落到 `hi_result`，
+ * 而那个的 `value` 是 `hi_int`——装不下 `hi_ilist`，
+ * clang 报 `initializing 'hi_int' with an expression of incompatible type 'hi_ilist'`。
+ *
+ * 元素只做 `hi_int`：`List<Number>` / `List<Boolean>` 的 Result 仍未覆盖
+ * （它们要 `hi_vlist` 版本），属下一批。 */
+typedef struct {
+    int is_err;
+    hi_ilist value;
+    const char *error;
+} hi_ilist_result;
+
 void hi_print_str_result(hi_str_result result) {
     if (result.is_err) {
         hi_print_str("Err(");
@@ -3080,6 +3095,27 @@ void hi_print_slist_result(hi_slist_result result) {
         hi_print_slist(result.value);
         hi_print_str(")");
     }
+}
+
+void hi_print_ilist_result(hi_ilist_result result) {
+    if (result.is_err) {
+        hi_print_str("Err(");
+        hi_print_str(result.error ? result.error : "null");
+        hi_print_str(")");
+    } else {
+        hi_print_str("Ok(");
+        hi_print_ilist(result.value);
+        hi_print_str(")");
+    }
+}
+
+void hi_print_ilist_result_fields(int is_err, hi_int len, hi_int *items, const char *error) {
+    hi_ilist_result result;
+    result.is_err = is_err;
+    result.value.len = len;
+    result.value.items = items;
+    result.error = error;
+    hi_print_ilist_result(result);
 }
 
 void hi_print_slist_result_fields(int is_err, hi_int len, const char **items, const char *error) {
