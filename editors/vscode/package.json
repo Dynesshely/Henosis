@@ -227,12 +227,12 @@
   },
   "devDependencies": {
     "@types/node": "^20.19.0",
-    "@types/vscode": "^1.85.0",
+    "@types/vscode": "^1.150.0",
     "@vscode/vsce": "^4.1.1",
-    "esbuild": "^0.25.12",
+    "esbuild": "^0.28.2",
     "typescript": "^5.9.3",
     "vscode-oniguruma": "^2.0.1",
-    "vscode-textmate": "^9.3.2"
+    "vscode-textmate": "^9.4.1"
   },
   "overrides": {
     "@vscode/vsce": {
