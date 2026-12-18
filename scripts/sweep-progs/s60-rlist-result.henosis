@@ -1,0 +1,25 @@
+record P {
+    v: Integer
+    s: Text
+}
+fn mk() -> Result<List<P>, Text> {
+    Ok([P(v: 1, s: "a")])
+}
+fn bad() -> Result<List<P>, Text> {
+    Err("x")
+}
+print(mk())
+switch mk() {
+    Ok(xs) => {
+        print(xs)
+        print(xs.length)
+    }
+    Err(e) => print("err")
+}
+print(mk() == mk())
+print(mk() == bad())
+print(bad())
+fn empty() -> Result<List<P>, Text> {
+    Ok([])
+}
+print(empty())
