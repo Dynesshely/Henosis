@@ -16,6 +16,7 @@ C 运行时的 `Result` 家族（实测，全部带 `is_err` 与 `error`）：
 | `hi_slist_result` | `hi_slist` | — | `Result<List<Text>, …>` |
 | `hi_ilist_result` | `hi_ilist` | — | `Result<List<Integer>, …>`（2026-12-07 补） |
 | `hi_vlist_result` | `hi_vlist` | — | `Result<List<Number\|Boolean>, …>`（2026-12-18 补） |
+| `hi_rlist_result` | `hi_rlist` | — | `Result<List<记录>, …>`（2026-12-18 补） |
 | `hi_regex_result` | `hi_regex*` | — | `Result<Regex, RegexError>` |
 | `hi_json_result` | `hi_json*` | `path` / `position` / `has_position` | `Json.parse` 的树 |
 | `hi_json_str_result` | `const char*`（字段名是 **`text`** 不是 `value`） | `path` / `position` / `has_position` | `Json.serialize` 的文本 |
@@ -23,7 +24,7 @@ C 运行时的 `Result` 家族（实测，全部带 `is_err` 与 `error`）：
 再看时间：`hi_dt_result` 另有定义。LLVM 侧对应 `%hi_*_result`，字段布局一致。
 
 > **2026-12-18 补注**：本文正文里的「7 种」是 2026-11-29 写作时的快照。
-> 此后又补了 `hi_ilist_result`（2026-12-07）、`hi_vlist_result`（2026-12-18），
+> 此后又补了 `hi_ilist_result`（2026-12-07）、`hi_vlist_result` 与 `hi_rlist_result`（2026-12-18），
 > 以及 `hi_url_result` / `hi_dt_result` 等；**计数以 `cbackend_runtime.c` 的
 > 现行定义为准**，不要从正文的历史数字反推。那张表也只是当时那一批的清单。
 
