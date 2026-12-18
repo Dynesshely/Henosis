@@ -2138,6 +2138,7 @@ impl Generator {
             "hi_str_result" => "(hi_str_result){ 0, 0, 0 }".to_string(),
             "hi_slist_result" => "(hi_slist_result){ 0, { 0, 0 }, 0 }".to_string(),
             "hi_ilist_result" => "(hi_ilist_result){ 0, { 0, 0 }, 0 }".to_string(),
+            "hi_vlist_result" => "(hi_vlist_result){ 0, { 0, 0 }, 0 }".to_string(),
             "hi_opt_int" => "(hi_opt_int){ 0, 0 }".to_string(),
             "hi_opt_str" => "(hi_opt_str){ 0, 0 }".to_string(),
             // 语言层 `Number?` / `Boolean?` 的缺失聚合（与 hi_opt_int 同构）。
@@ -3181,6 +3182,7 @@ impl Generator {
                             let function = match left_ty.as_str() {
                                 "hi_result" => Some("hi_result_equal"),
                                 "hi_ilist_result" => Some("hi_ilist_result_equal"),
+                                "hi_vlist_result" => Some("hi_vlist_result_equal"),
                                 _ => None,
                             };
                             if let Some(function) = function {
@@ -4877,6 +4879,30 @@ impl Generator {
                     None => return Err(format!("`{name}` 缺少载荷")),
                 };
                 let is_err = if name == "Err" { 1 } else { 0 };
+                // `Ok(载荷)` 的容器**加宽**：`Result<List<Number>, _>` 的 Ok 是
+                // `hi_vlist`，而 `Ok([1])` 的字面量是 `hi_ilist`。直接放进
+                // `.value` 会让 clang 报 `initializing 'hi_vlist' with 'hi_ilist'`。
+                // 与 `coerce_to_ctype` 的「列表元素加宽」同一条路（运行时
+                // `hi_vlist_of_ilist`），这里只是补在 Ok 字段这一处。
+                let widened_payload = if is_err == 0 {
+                    let aggregate = self
+                        .current_return
+                        .as_deref()
+                        .filter(|ty| Self::is_result_type(ty))
+                        .unwrap_or("hi_result");
+                    let target = Self::result_payload_ctype(aggregate);
+                    let source = args.first().and_then(|arg| self.value_ctype_opt(&arg.value));
+                    if matches!(target, "hi_ilist" | "hi_slist" | "hi_vlist" | "hi_rlist")
+                        && source.as_deref() != Some(target)
+                    {
+                        Some(self.coerce_to_ctype(target, args.first().map(|a| &a.value), payload.clone())?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let payload = widened_payload.unwrap_or(payload);
                 // `Ok(记录)` 的载荷不能塞进 `hi_int value`：那会生成
                 // `(hi_result){ 0, (Order){…}, 0 }`——clang 直接报
                 // 「initializing 'hi_int' with an expression of incompatible type 'Order'」。
@@ -6029,6 +6055,11 @@ impl Generator {
             // `Result<List<Integer>, …>`：载荷是 `hi_ilist`，同样只收拆开的 len / items。
             ("hi_ilist_result", _) => Ok(format!(
                 "hi_print_ilist_result_fields({code}.is_err, {code}.value.len, {code}.value.items, {code}.error); hi_nl();"
+            )),
+            // `Result<List<Number|Boolean>, …>`：载荷是 `hi_vlist`（值槽列表）。
+            // 运行时按**动态标签**印元素——Number 的列表里可以有 Integer 标签的 1。
+            ("hi_vlist_result", _) => Ok(format!(
+                "hi_print_vlist_result_fields({code}.is_err, {code}.value.len, {code}.value.items, {code}.error); hi_nl();"
             )),
             // 载荷是 `hi_datetime`：运行时只收拆开的两个标量。
             ("hi_dt_result", _) => Ok(format!(
@@ -8678,9 +8709,12 @@ impl Generator {
             crate::ir::Ty::List(inner) => match &**inner {
                 crate::ir::Ty::Text => "hi_slist_result",
                 crate::ir::Ty::Int => "hi_ilist_result",
-                // `List<Number>` / `List<Boolean>`（`hi_vlist`）与 `List<记录>`
-                // （`hi_rlist`）的 Result 仍未覆盖——它们要各自的聚合与装箱通路，
-                // 属下一批。这里明确落入 `hi_result` 会在构造处报错，不是静默错值。
+                // `List<Number>` / `List<Boolean>`：两者都是 `hi_vlist`
+                // （元素带动态标签的值槽列表），共用 `hi_vlist_result`。
+                crate::ir::Ty::Num | crate::ir::Ty::Bool => "hi_vlist_result",
+                // `List<记录>`（`hi_rlist`）的 Result 仍未覆盖——它要元素装箱与
+                // 比较 / 打印回调，属下一批。这里明确落入 `hi_result` 会在构造处报错，
+                // 不是静默错值。
                 _ => "hi_result",
             },
             _ => "hi_result",
@@ -8771,6 +8805,7 @@ impl Generator {
             "hi_json_str_result" => "const char*",
             "hi_slist_result" => "hi_slist",
             "hi_ilist_result" => "hi_ilist",
+            "hi_vlist_result" => "hi_vlist",
             "hi_fresult" => "hi_float",
             // `hi_result` 的载荷按**声明类型**决定：`Result<Duration, TimeError>`
             // 的 Ok 是 `hi_duration`（`long long`，与 `hi_int` 同形），但方法分派
@@ -8971,6 +9006,20 @@ impl Generator {
             _ => self.payload_field(subject_type, pattern),
         };
         self.slot_types.insert(slot.0, field.clone());
+        // 容器载荷（`Result<List<Number>>` 的 `hi_vlist`）把元素 V 登记到槽上：
+        // 打印器要按 V 选（Number / Boolean 共用动态打印器，但 `vlist_values`
+        // 这张表是索引与 `sum` 等路径的唯一来源）。`ok_ty` 是声明处的事实。
+        if is_ok && field == "hi_vlist" {
+            // `ok_ty` 是**整个 `Result<Ok, Err>`**（`scrutinee_ok_ty` 返回声明类型），
+            // 先取 Ok 内层再判列表——直接匹配 `Ty::List` 永远不会命中。
+            if let Some(crate::ir::Ty::Result(ok, _)) = ok_ty {
+                if let crate::ir::Ty::List(inner) = &**ok {
+                    if let Some(element) = self.map_value_ctype_of_ty(inner) {
+                        self.vlist_values.insert(slot.0, element);
+                    }
+                }
+            }
+        }
         // Ok 的载荷是 `.value`、Err 的是 `.error`。
         // 例外：`hi_json_str_result`（`Result<String, JsonError>`）的 Ok 字段叫 `text`
         // ——与 C 侧结构体定义一致，写错就是 clang 的「no member named value」。
