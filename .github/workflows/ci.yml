@@ -4,23 +4,50 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
+  # The native backends embed a GNU-ABI Rust runtime and link with the C
+  # compiler. The stock windows-latest clang targets MSVC; use MSYS2 UCRT64
+  # explicitly so tests do not link the GNU runtime with the MSVC linker.
+  HENOSIS_CC: C:\msys64\ucrt64\bin\clang.exe
+  CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: C:\msys64\ucrt64\bin\x86_64-w64-mingw32-gcc.exe
 
 jobs:
   build-and-test:
     name: Build and test (Windows, stable)
     runs-on: windows-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install MSYS2 UCRT64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-gcc
+          path-type: inherit
+
+      - name: Put UCRT64 bin on PATH
+        shell: pwsh
+        run: echo "C:\msys64\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
 
       - name: Cache cargo registry and target directory
         uses: actions/cache@v4
@@ -38,7 +65,10 @@ jobs:
         run: cargo build --all-targets
 
       - name: Run tests
-        run: cargo test
+        run: cargo test -- --test-threads=4
 
       - name: Check example corpus formatting
         run: cargo run --quiet -- format --check examples
+
+      - name: Lint examples
+        run: cargo run --quiet -- lint examples/runnable
