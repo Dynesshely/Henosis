@@ -3065,6 +3065,17 @@ typedef struct {
     const char *error;
 } hi_ilist_result;
 
+/* `Result<List<Number|Boolean>, …>`：载荷是 `hi_vlist`（值槽列表，元素带动态标签）。
+ *
+ * 与 `hi_ilist_result` 同形，只把载荷字段换成 `hi_vlist`。
+ * 打印按**动态标签**（`hi_print_val_display`）：Number 的列表元素可以是 Integer
+ * 标签的 1 也可以是 Float 标签的 1.5，按静态 Number 印会得到 1.0。 */
+typedef struct {
+    int is_err;
+    hi_vlist value;
+    const char *error;
+} hi_vlist_result;
+
 void hi_print_str_result(hi_str_result result) {
     if (result.is_err) {
         hi_print_str("Err(");
@@ -3116,6 +3127,29 @@ void hi_print_ilist_result_fields(int is_err, hi_int len, hi_int *items, const c
     result.value.items = items;
     result.error = error;
     hi_print_ilist_result(result);
+}
+
+void hi_print_vlist_result(hi_vlist_result result) {
+    if (result.is_err) {
+        hi_print_str("Err(");
+        hi_print_str(result.error ? result.error : "null");
+        hi_print_str(")");
+    } else {
+        hi_print_str("Ok(");
+        /* 按标签印（不是按静态 V）：与顶层 `print(vlist)` 的生成打印器走同一个
+         * `hi_print_val_display`。 */
+        hi_print_vlist_fields(result.value.len, result.value.items, hi_print_val_display);
+        hi_print_str(")");
+    }
+}
+
+void hi_print_vlist_result_fields(int is_err, hi_int len, const hi_val *items, const char *error) {
+    hi_vlist_result result;
+    result.is_err = is_err;
+    result.value.len = len;
+    result.value.items = (hi_val *)items;
+    result.error = error;
+    hi_print_vlist_result(result);
 }
 
 void hi_print_slist_result_fields(int is_err, hi_int len, const char **items, const char *error) {
@@ -3969,6 +4003,8 @@ int hi_slist_equal(hi_int a_len, const char **a_items, hi_int b_len, const char 
  * **不覆盖**记录载荷的 `hi_result`：那种的 `obj` 是装箱指针，比指针是错值——
  * 生成侧会明确拒绝。其余聚合（`hi_fresult` / `hi_str_result` / `hi_slist_result` …）
  * 同属下一批，落下去也是明确报错。 */
+int hi_vlist_equal(hi_int a_len, const hi_val *a_items, hi_int b_len, const hi_val *b_items);
+
 int hi_result_equal(hi_result a, hi_result b) {
     if (a.is_err != b.is_err) {
         return 0;
@@ -3987,6 +4023,16 @@ int hi_ilist_result_equal(hi_ilist_result a, hi_ilist_result b) {
         return hi_text_equal(a.error, b.error);
     }
     return hi_ilist_equal(a.value.len, a.value.items, b.value.len, b.value.items);
+}
+
+int hi_vlist_result_equal(hi_vlist_result a, hi_vlist_result b) {
+    if (a.is_err != b.is_err) {
+        return 0;
+    }
+    if (a.is_err) {
+        return hi_text_equal(a.error, b.error);
+    }
+    return hi_vlist_equal(a.value.len, a.value.items, b.value.len, b.value.items);
 }
 
 /* Map 的结构相等（`{ "a": 1 } == { "a": 1 }`）。

@@ -4492,7 +4492,9 @@ impl<'a> Generator<'a> {
         // 内联生成而不是调运行时：C 那个入口按值收 `hi_result` 结构体（0019 不允许）。
         if matches!(op, crate::ir::BinOp::Eq | crate::ir::BinOp::Ne)
             && left_ty == right_ty
-            && (left_ty == "%hi_result" || left_ty == "%hi_ilist_result")
+            && (left_ty == "%hi_result"
+                || left_ty == "%hi_ilist_result"
+                || left_ty == "%hi_vlist_result")
         {
             let left_is_err = self.temp();
             let left_payload = self.temp();
@@ -4525,7 +4527,7 @@ impl<'a> Generator<'a> {
                     "{code} = icmp eq i64 {left_payload}, {right_payload}"
                 ));
                 code
-            } else {
+            } else if left_ty == "%hi_ilist_result" {
                 let left_len = self.temp();
                 let left_items = self.temp();
                 self.line(format!("{left_len} = extractvalue %hi_ilist {left_payload}, 0"));
@@ -4538,6 +4540,24 @@ impl<'a> Generator<'a> {
                 let code = self.temp();
                 self.line(format!(
                     "{code} = call i32 @hi_ilist_equal(i64 {left_len}, i64* {left_items}, i64 {right_len}, i64* {right_items})"
+                ));
+                let flag = self.temp();
+                self.line(format!("{flag} = icmp ne i32 {code}, 0"));
+                flag
+            } else {
+                // `%hi_vlist_result`：值槽列表按带标签的元素比较（hi_vlist_equal）。
+                let left_len = self.temp();
+                let left_items = self.temp();
+                self.line(format!("{left_len} = extractvalue %hi_vlist {left_payload}, 0"));
+                self.line(format!("{left_items} = extractvalue %hi_vlist {left_payload}, 1"));
+                let right_len = self.temp();
+                let right_items = self.temp();
+                self.line(format!("{right_len} = extractvalue %hi_vlist {right_payload}, 0"));
+                self.line(format!("{right_items} = extractvalue %hi_vlist {right_payload}, 1"));
+                self.declare("declare i32 @hi_vlist_equal(i64, %hi_val*, i64, %hi_val*)");
+                let code = self.temp();
+                self.line(format!(
+                    "{code} = call i32 @hi_vlist_equal(i64 {left_len}, %hi_val* {left_items}, i64 {right_len}, %hi_val* {right_items})"
                 ));
                 let flag = self.temp();
                 self.line(format!("{flag} = icmp ne i32 {code}, 0"));
@@ -5729,7 +5749,16 @@ impl<'a> Generator<'a> {
                     let converted = if payload_ty == "%hi_duration" && target_payload == "i64" {
                         self.duration_millis(&payload)
                     } else {
-                        self.promote(payload, &payload_ty, &target_payload)?
+                        // `coerce_value` 而不是 `promote`：`Ok([1])` 落进
+                        // `Result<List<Number>, _>` 要把 `%hi_ilist` 逐元素加宽成
+                        // `%hi_vlist`（`widen_ilist_to_vlist`）。只调 `promote` 会报
+                        // 「不支持的类型转换：%hi_ilist -> %hi_vlist」。
+                        self.coerce_value(
+                            Some(&argument.value),
+                            payload,
+                            &payload_ty,
+                            &target_payload,
+                        )?
                     };
                     vec![
                         (0u32, "i32".to_string(), "0".to_string()),
@@ -10260,6 +10289,16 @@ impl<'a> Generator<'a> {
                     "call void @hi_print_ilist_result_fields(i32 {flag}, i64 {len}, i64* {items}, i8* {error})"
                 ));
             }
+            "%hi_vlist_result" => {
+                let list = self.field_value(&ty, &slot, 1, "%hi_vlist");
+                let (len, items, _) = self.list_parts("%hi_vlist", &list)?;
+                self.declare(
+                    "declare void @hi_print_vlist_result_fields(i32, i64, %hi_val*, i8*)",
+                );
+                self.line(format!(
+                    "call void @hi_print_vlist_result_fields(i32 {flag}, i64 {len}, %hi_val* {items}, i8* {error})"
+                ));
+            }
             "%hi_slist_result" => {
                 let list = self.field_value(&ty, &slot, 1, "%hi_slist");
                 let (len, items, _) = self.list_parts("%hi_slist", &list)?;
@@ -10869,6 +10908,7 @@ impl<'a> Generator<'a> {
         pattern: &crate::ir::Pattern,
         record_ok: Option<&str>,
         duration_ok: bool,
+        ok_ty: Option<&Ty>,
     ) -> Result<(), String> {
         let crate::ir::Pattern::Variant {
             name,
@@ -10968,6 +11008,15 @@ impl<'a> Generator<'a> {
             )
         };
         self.slot_llvm_types.insert(payload_slot.0, field_ty.clone());
+        // `Result<List<Number>, _>` 的载荷是 `%hi_vlist`：元素 V 只能从
+        // 声明处的 `Result<List<Number>, _>` 取（`ok_ty`），否则 `print(xs)` 在
+        // `vlist_element_llvm` 里报「找不到槽的容器元素类型」。
+        if !is_err && field_ty == "%hi_vlist" {
+            if let Some(Ty::List(inner)) = ok_ty {
+                let element = self.llvm_type(inner);
+                self.vlist_values.insert(payload_slot.0, element);
+            }
+        }
         self.declared.insert(payload_slot.0);
         let pointer = self.slot_name(*payload_slot);
         self.entry_alloca(&pointer, &field_ty);
@@ -11148,6 +11197,37 @@ impl<'a> Generator<'a> {
     /// `scrutinee_ok_ty` 复用 `value_mir_ty` 是同一条理由。
     /// 缺它的后果：`Ok(e)` 的 `e` 兜成 i64，取字段报
     /// 「基座类型 i64 不是记录 / 类」。
+    /// 一个值在 MIR 里的静态类型（槽 → `slot_mir_types`，用户函数调用 → `ret`）。
+    ///
+    /// 与 C 侧 `value_mir_ty` 同一条判据。结果聚合的 **Ok 元素类型**要从这里取：
+    /// `Result<List<Number>, _>` 的 `switch` 载荷是 `%hi_vlist`，元素 V 只写在
+    /// 声明处，打印 / 索引都要它。
+    fn value_static_ty(&self, value: &Value) -> Option<Ty> {
+        match value {
+            Value::Load(crate::ir::Place::Slot(slot)) => {
+                self.slot_mir_types.get(&slot.0).cloned()
+            }
+            Value::Call {
+                callee: crate::ir::Callee::Function { name, .. },
+                ..
+            } => self
+                .mir
+                .functions
+                .iter()
+                .find(|function| &function.name == name)
+                .map(|function| function.ret.clone()),
+            _ => None,
+        }
+    }
+
+    /// 结果聚合的 Ok 载荷类型（`Result<Ok, Err>` 的 `Ok`）。
+    fn scrutinee_ok_ty(&self, scrutinee: &Value) -> Option<Ty> {
+        match self.value_static_ty(scrutinee)? {
+            Ty::Result(ok, _) => Some(*ok),
+            _ => None,
+        }
+    }
+
     fn scrutinee_record_ok(&self, scrutinee: &Value) -> Option<String> {
         // 槽：登记表优先，查不到再回退到 `slot_mir_types`（那张表只有
         // `Json.parse` 带类型标注时才写，普通函数返回的 `Result<记录, JsonError>`
@@ -11239,6 +11319,8 @@ impl<'a> Generator<'a> {
         let scalar_subject = self.scalar_subject_of(scrutinee, &ty);
         // 「Ok 载荷是 Duration」：与语句位置 switch 同一条判据（声明点登记）。
         let duration_ok = self.duration_result_subject(scrutinee);
+        // 载荷元素 V（`Result<List<Number>, _>`）：与语句位置 switch 同一份来源。
+        let ok_ty = self.scrutinee_ok_ty(scrutinee);
         self.block_seq += 1;
         let group = self.block_seq;
         let end = format!("mvend{group}");
@@ -11265,7 +11347,14 @@ impl<'a> Generator<'a> {
             )?;
             self.line(format!("{arm_label}:"));
             if is_result_aggregate(&subject_ty) {
-                self.bind_result_payload(&subject_ty, &subject_slot, &arm.pattern, record_ok.as_deref(), duration_ok)?;
+                self.bind_result_payload(
+                    &subject_ty,
+                    &subject_slot,
+                    &arm.pattern,
+                    record_ok.as_deref(),
+                    duration_ok,
+                    ok_ty.as_ref(),
+                )?;
             } else if subject_ty == "%hi_json*" {
                 // Json 分支的载荷：容器绑句柄、标量按种类取值（见 bind_json_payload）。
                 self.bind_json_payload(&subject_slot, &arm.pattern)?;
@@ -11349,12 +11438,15 @@ impl<'a> Generator<'a> {
             let record_ok = self.scrutinee_record_ok(scrutinee);
             // 「Ok 载荷是 Duration」同样只认被匹配值直接来自一个槽的形态。
             let duration_ok = self.duration_result_subject(scrutinee);
+            // `Result<List<Number>, _>` 的载荷元素 V：声明处的事实（`value_static_ty`）。
+            let ok_ty = self.scrutinee_ok_ty(scrutinee);
             return self.emit_result_switch(
                 &ty,
                 code,
                 arms,
                 record_ok.as_deref(),
                 duration_ok,
+                ok_ty.as_ref(),
                 value_position,
             );
         }
@@ -11476,6 +11568,7 @@ impl<'a> Generator<'a> {
         arms: &[crate::ir::MatchArm],
         record_ok: Option<&str>,
         duration_ok: bool,
+        ok_ty: Option<&Ty>,
         value_position: bool,
     ) -> Result<(), String> {
         if arms.is_empty() {
@@ -11500,7 +11593,14 @@ impl<'a> Generator<'a> {
             self.line(format!("{arm_label}:"));
             // 载荷绑定：取出字段存进分支槽。槽在分支入口 `alloca`——每个分支
             // 只执行一次，不会像循环体那样让栈增长。
-            self.bind_result_payload(&ty, &slot, &arm.pattern, record_ok, duration_ok)?;
+            self.bind_result_payload(
+                &ty,
+                &slot,
+                &arm.pattern,
+                record_ok,
+                duration_ok,
+                ok_ty,
+            )?;
             // 裸名字绑定：整个结果聚合就是绑定的值。
             self.bind_whole_subject(&arm.pattern, &ty, &ty, &slot)?;
             self.emit_switch_arm(arm, &end, value_position)?;
@@ -14714,6 +14814,8 @@ impl<'a> Generator<'a> {
         out.push_str("%hi_slist_result = type { i32, %hi_slist, i8* }\n");
         // `Result<List<Integer>, …>`：载荷是 `%hi_ilist`（12 字节聚合），与 slist 同构。
         out.push_str("%hi_ilist_result = type { i32, %hi_ilist, i8* }\n");
+        // `Result<List<Number|Boolean>, …>`：载荷是 `%hi_vlist`（值槽列表）。
+        out.push_str("%hi_vlist_result = type { i32, %hi_vlist, i8* }\n");
         out.push_str("%hi_regex_result = type { i32, %hi_regex*, i8* }\n");
         out.push_str("%hi_json_result = type { i32, %hi_json*, i8*, i8*, i64, i32 }\n");
         // `hi_json_error`（cbackend_native.c）：message / path / position / has_position。
@@ -15715,6 +15817,8 @@ fn result_payload_llvm(aggregate: &str) -> Option<&'static str> {
         "%hi_slist_result" => Some("%hi_slist"),
         // `Result<List<Integer>, …>`：载荷是 `%hi_ilist`（12 字节聚合）。
         "%hi_ilist_result" => Some("%hi_ilist"),
+        // `Result<List<Number|Boolean>, …>`：载荷是 `%hi_vlist`。
+        "%hi_vlist_result" => Some("%hi_vlist"),
         "%hi_regex_result" => Some("%hi_regex*"),
         "%hi_json_result" => Some("%hi_json*"),
         // `Result<Url, NetError>`：两侧都是不透明句柄（cbackend_native.c）。
@@ -15775,6 +15879,8 @@ fn result_aggregate_of_tys(ok: &Ty, err: &Ty) -> &'static str {
         Ty::List(inner) => match inner.as_ref() {
             Ty::Text => "%hi_slist_result",
             Ty::Int => "%hi_ilist_result",
+            // `List<Number>` / `List<Boolean>`：两者都是 `%hi_vlist`。
+            Ty::Num | Ty::Bool => "%hi_vlist_result",
             _ => "%hi_result",
         },
         _ => "%hi_result",
@@ -15846,6 +15952,7 @@ fn ok_result_aggregate(payload_ty: &str) -> &'static str {
         "double" => "%hi_fresult",
         "i8*" => "%hi_str_result",
         "%hi_slist" => "%hi_slist_result",
+        "%hi_vlist" => "%hi_vlist_result",
         "%hi_regex*" => "%hi_regex_result",
         "%hi_json*" => "%hi_json_result",
         "%hi_datetime" => "%hi_dt_result",
