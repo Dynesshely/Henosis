@@ -2,6 +2,10 @@
 name = "henosis"
 version = "0.1.0"
 edition = "2024"
+description = "Henosis compiler, interpreter, and language server"
+license = "AGPL-3.0-only"
+repository = "https://github.com/Dynesshely/Henosis"
+rust-version = "1.85"
 
 [lib]
 name = "henosis"

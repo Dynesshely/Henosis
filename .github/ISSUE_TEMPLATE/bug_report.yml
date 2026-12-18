@@ -1,0 +1,58 @@
+name: Bug report
+description: Something is broken or behaves differently from the documented semantics.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please provide a *minimal* reproduction and avoid real secrets or personal data.
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Minimal reproduction
+      description: A small `.henosis` file or exact command. Strip private paths and data.
+      render: henosis
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+      description: What should happen, and which ADR or stdlib doc defines it?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: Include the exact error text or output.
+    validations:
+      required: true
+  - type: dropdown
+    id: path
+    attributes:
+      label: Execution path
+      options:
+        - Interpreter
+        - C backend
+        - LLVM backend
+        - LSP / editor
+        - Build / packaging
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      placeholder: output of `henosis --version` and the commit if known
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Rust version, C compiler. Do not paste private paths.
+    validations:
+      required: false

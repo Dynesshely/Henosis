@@ -29,14 +29,15 @@
 | C 后端 | ✅ 不再直译 AST：由 MIR 生成，逐字节一致由 `tests/ir_path_parity.rs` 强制（[0016](decisions/0016-c-backend.md) · [0033](decisions/0033-ir.md)） |
 | LLVM 后端 | ✅ 同样走 MIR，一致性由 `tests/ir_to_llvm_coverage.rs` 强制（[0019](decisions/0019-llvm-backend.md) · [0033](decisions/0033-ir.md)） |
 | 标准库 | 🟡 15 个模块（`core` 11 + `std` 4），对应 `docs/stdlib` 的 16 篇 `.md`（另 1 篇是顶层 README）；`net` / `process` / `test` 标 🟡，`fs` 有部分成员未实现（[stdlib/](stdlib/README.md)） |
-| LSP | ✅ 诊断 / 语义高亮 / 格式化 / 补全 / 悬停（含推断类型）/ 推断类型灰字 / 跳转（含类型定义）/ 文档内高亮 / 折叠 / 修复 |
+| LSP | ✅ 15 项能力：诊断 / 语义高亮 / 补全 / 悬停（含推断类型）/ 推断类型灰字 / 跳转定义 / 跳转类型定义 / 文档符号 / 格式化 / 折叠 / 代码操作 / 签名提示 / 引用 / 重命名 / 文档内高亮（详见 `ecosystem/lsp.md`） |
 | 模块系统 | ✅ 命名空间绑定文件结构，`import` / `using`（[0021](decisions/0021-module-system.md)） |
-| 测试 | **1261 个**（`src/` 内嵌 962 + `tests/` 集成 299；`#[ignore]` 为 0），源码 37 个文件、75,145 行 |
+| 测试 | **1317 个**（24 个集成测试套件；`#[ignore]` 为 0），源码 37 个文件、83,908 行 |
 ## 仓库结构
 
 ```
 Cargo.toml               workspace
-crates/henosis/          单 crate：前端 + 解释器 + 双后端 + LSP
+crates/henosis/          前端 + 解释器 + 双后端 + LSP
+crates/henosis-rt/       原生运行时静态库（Time / JSON / regex 等）
   src/lexer.rs           词法：无损 token 流
   src/parser.rs          解析：Node 树 + 四项兜底计数
   src/fmt.rs             格式化：声明组 / 字段组 / 注释列

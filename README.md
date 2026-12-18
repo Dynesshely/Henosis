@@ -16,7 +16,7 @@
 
 Henosis (Greek *ἕνωσις*, "union") is a programming language built on a single bet: **the standard library is not an ecosystem attached to the language — it is part of the language.**
 
-Most languages stay small and leave general-purpose work to third-party packages. Henosis ships it: text, collections, iterators, time, regular expressions, JSON, HTTP, files, processes, logging and testing all arrive with the compiler, share one naming scheme, and move with the language version — **15 modules documented so far (11 `core` + 4 `std`), with `net` / `process` / `test` still partial.**
+Most languages stay small and leave general-purpose work to third-party packages. Henosis ships it: text, collections, iterators, time, regular expressions, JSON, HTTP, files, processes, logging and testing all arrive with the compiler, share one naming scheme, and move with the language version — **15 modules documented so far (11 `core` + 4 `std`); the `std` layer, especially `fs` / `net` / `process` / `test`, is still partial.**
 
 The project is a **working prototype with three execution paths**. Lexer, parser, formatter, language server, tree-walking interpreter and most of the standard library work today; the C and LLVM backends are generated from a shared MIR, and the language itself is not yet stable.
 
@@ -31,7 +31,7 @@ The project is a **working prototype with three execution paths**. Lexer, parser
 ## Why a new language
 
 - **One way to do a thing.** A closed library surface is cheaper to learn than five competing idioms for the same job.
-- **Declarative first.** `record` and `view` describe data and interface; chains and `|>` describe flow.
+- **Declarative direction.** `record` and chains are implemented today. `view` and `|>` are exploratory syntax recorded in the ADRs; execution semantics are not implemented yet (see `docs/roadmap.md`).
 - **Failure is a value.** `Result` and `T?`, with no `unwrap` and no exceptions — the compiler will not let you skip handling it.
 - **Machine-checkable by construction.** The examples are the specification and formatting is enforced, so tooling can reason about source code instead of guessing.
 
@@ -87,7 +87,7 @@ switch Integer.parse("42") {
 ## How to contribute
 
 - **Read the decisions first.** Every syntax rule has an ADR in `docs/decisions/` explaining why it exists; proposals without that context are hard to evaluate.
-- **Examples are the specification.** A syntax change is accepted only when the whole corpus still passes:
+- **Executable examples are the specification.** A syntax change is accepted only when the 65 runnable programs still pass. `examples/` also contains syntax, scenario, and benchmark samples that are not all executed:
 
 ```bash
 cargo test
@@ -96,7 +96,7 @@ cargo run --quiet -- lint examples/runnable
 ```
 
 - **Open questions go to `docs/open-questions.md`** before they become pull requests.
-- Issues and pull requests are welcome; small, focused changes with a test are the easiest to merge.
+- Issues and pull requests are welcome; small, focused changes with a test are the easiest to merge. Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, review expectations, and the DCO sign-off requirement.
 
 See [docs/roadmap.md](docs/roadmap.md) for what works today, what is left, and what comes next.
 

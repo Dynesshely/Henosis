@@ -1,0 +1,5 @@
+# Default owner. Replace with narrower owners as the team grows.
+* @Dynesshely
+
+/.github/ @Dynesshely
+/docs/decisions/ @Dynesshely
