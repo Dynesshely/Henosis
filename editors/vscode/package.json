@@ -230,7 +230,7 @@
     "@types/vscode": "^1.85.0",
     "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.25.12",
-    "typescript": "^5.9.3",
+    "typescript": "^7.0.2",
     "vscode-oniguruma": "^2.0.1",
     "vscode-textmate": "^9.3.2"
   },
