@@ -34,7 +34,7 @@ pwsh -NoProfile -File .\scripts\three-way.ps1
 pwsh -NoProfile -File .\scripts\sweep.ps1
 ```
 
-CI currently runs on **Windows**. Linux and macOS are not yet in the CI matrix; contributions that make the toolchain portable are welcome.
+CI currently runs on **Windows and Ubuntu**. macOS is not yet in the CI matrix; contributions that make the toolchain portable are welcome.
 
 ## Architecture map
 
