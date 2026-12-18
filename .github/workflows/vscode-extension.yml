@@ -30,7 +30,9 @@ jobs:
       - name: TextMate 语法离线校验
         run: npm run check:grammar
       - name: 打包 vsix
-        run: npx vsce package --no-dependencies --out dist/vscode-henosis.vsix
+        run: |
+          mkdir -p dist
+          npx vsce package --no-dependencies --out dist/vscode-henosis.vsix
       - uses: actions/upload-artifact@v4
         with:
           name: vscode-henosis-vsix
