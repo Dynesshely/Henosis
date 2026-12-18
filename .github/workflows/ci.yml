@@ -124,7 +124,7 @@ jobs:
         run: cargo build --all-targets
 
       - name: Run tests
-        run: cargo test -- --test-threads=4
+        run: cargo test --no-fail-fast -- --test-threads=4
 
       - name: Check example corpus formatting
         run: cargo run --quiet -- format --check examples

@@ -69,13 +69,17 @@ fn three_ways(name: &str, src: &str) -> (String, String, String) {
     let c_path = out_dir.join(format!("{stem}.c"));
     fs::write(&c_path, &c_code).expect("写 C 源失败");
     let c_exe = out_dir.join(format!("{stem}-c{exe_suffix}"));
-    let built = Command::new(compiler_name())
+    let mut command = Command::new(compiler_name());
+    command
         .arg("-O2")
         .arg("-o")
         .arg(&c_exe)
-        .arg(&c_path)
-        .output()
-        .expect("无法启动 C 编译器");
+        .arg(&c_path);
+    // Linux 的数学函数在 libm；Windows CRT 自带，不需要也不接受 -lm 的 MSVC 风格。
+    if !cfg!(windows) {
+        command.arg("-lm");
+    }
+    let built = command.output().expect("无法启动 C 编译器");
     assert!(
         built.status.success(),
         "{name}: C 编译失败\n{}",

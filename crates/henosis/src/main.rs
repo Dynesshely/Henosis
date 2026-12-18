@@ -990,6 +990,11 @@ fn run_build(args: &[String]) -> ExitCode {
         command.args(["/nologo", "/Fe:", &exe_path, &c_path]);
     } else {
         command.args([format!("-O{opt_level}").as_str(), "-o", &exe_path, &c_path]);
+        // Linux/glibc 的 floor/ceil/round/sqrt 在 libm，不在 libc；
+        // 不加会在链接期报 undefined reference，而不是生成期。
+        if cfg!(not(windows)) {
+            command.arg("-lm");
+        }
     }
     if let Some(native) = &native {
         command.args(&native.args);
