@@ -61,11 +61,24 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
+      - name: Verify C toolchain
+        shell: pwsh
+        run: |
+          Write-Host "HENOSIS_CC=$env:HENOSIS_CC"
+          & $env:HENOSIS_CC --version
+          & $env:HENOSIS_CC -dumpmachine
+          where.exe clang
+          Get-Command clang | Format-List Name,Source
+
       - name: Build all targets
         run: cargo build --all-targets
+        env:
+          HENOSIS_CC: C:\msys64\ucrt64\bin\clang.exe
 
       - name: Run tests
         run: cargo test -- --test-threads=4
+        env:
+          HENOSIS_CC: C:\msys64\ucrt64\bin\clang.exe
 
       - name: Check example corpus formatting
         run: cargo run --quiet -- format --check examples
