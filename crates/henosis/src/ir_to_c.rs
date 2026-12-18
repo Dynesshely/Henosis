@@ -2139,6 +2139,7 @@ impl Generator {
             "hi_slist_result" => "(hi_slist_result){ 0, { 0, 0 }, 0 }".to_string(),
             "hi_ilist_result" => "(hi_ilist_result){ 0, { 0, 0 }, 0 }".to_string(),
             "hi_vlist_result" => "(hi_vlist_result){ 0, { 0, 0 }, 0 }".to_string(),
+            "hi_rlist_result" => "(hi_rlist_result){ 0, { 0, 0 }, 0 }".to_string(),
             "hi_opt_int" => "(hi_opt_int){ 0, 0 }".to_string(),
             "hi_opt_str" => "(hi_opt_str){ 0, 0 }".to_string(),
             // 语言层 `Number?` / `Boolean?` 的缺失聚合（与 hi_opt_int 同构）。
@@ -3162,6 +3163,30 @@ impl Generator {
                             let right_holder = self.fresh_temp();
                             let call = format!(
                                 "({{ hi_map {left_holder} = {left_code}; hi_map {right_holder} = {right_code}; hi_map_equal({left_holder}.len, {left_holder}.keys, {left_holder}.values, {right_holder}.len, {right_holder}.keys, {right_holder}.values); }})"
+                            );
+                            return Ok(match op {
+                                BinOp::Eq => format!("({call} != 0)"),
+                                _ => format!("({call} == 0)"),
+                            });
+                        }
+                    }
+                }
+                // `Result<List<记录>, _>` 的相等：载荷是装箱指针列表，必须用
+                // **元素比较器**（`rlist_val_equal`）逐元素比，不能比指针。
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if let (Some(left_ty), Some(right_ty)) =
+                        (self.value_ctype_opt(left), self.value_ctype_opt(right))
+                    {
+                        if left_ty == "hi_rlist_result" && right_ty == left_ty {
+                            let key = self.result_rlist_key(left).ok_or_else(|| {
+                                "ir_to_c 无法比较 Result<List<记录>>：取不到元素记录类型"
+                                    .to_string()
+                            })?;
+                            let equal = self.rlist_val_equal(&key)?;
+                            let left_code = self.emit_value(left)?;
+                            let right_code = self.emit_value(right)?;
+                            let call = format!(
+                                "hi_rlist_result_equal({left_code}, {right_code}, {equal})"
                             );
                             return Ok(match op {
                                 BinOp::Eq => format!("({call} != 0)"),
@@ -5317,7 +5342,11 @@ impl Generator {
             }
             // 读槽：基础类型选对应打印器，记录类型用生成的 hi_print_<Record>。
             Value::Load(Place::Slot(slot)) => {
-                match self.slot_print_type(*slot) {
+                // 先取出拥有所有权的类型：下面的结果打印可能要**生成**元素打印器
+                // （`rlist_val_printer` 需要 `&mut self`），不能借着 `self` 的
+                // 不可变借用跨过整个 match。
+                let print_ty = self.slot_print_type(*slot).map(str::to_owned);
+                match print_ty.as_deref() {
                     Some("hi_int") => "hi_print_int",
                     // 槽类型 `int` 就是语言层的 Boolean（`ctype` 把 Ty::Bool 落成 int）。
                     // 与 hi_int 合并会印成 1/0，与解释器的 true/false 分裂（0034 §6.1 第五例）。
@@ -5389,6 +5418,7 @@ impl Generator {
                             &arg_code,
                             self.result_payload_is_bool(&arg.value),
                             self.result_payload_is_duration(&arg.value),
+                            Some(&arg.value),
                         );
                     }
                     _ => return Err("ir_to_c 无法判断要打印的值的类型".to_string()),
@@ -5498,6 +5528,7 @@ impl Generator {
                             &arg_code,
                             self.result_payload_is_bool(&arg.value),
                             self.result_payload_is_duration(&arg.value),
+                            Some(&arg.value),
                         );
                     }
                     _ => {
@@ -5554,6 +5585,7 @@ impl Generator {
                             &arg_code,
                             self.result_payload_is_bool(&arg.value),
                             self.result_payload_is_duration(&arg.value),
+                            Some(&arg.value),
                         );
                     }
                     // Json 句柄（`fn f(s: Text) -> Json` 的 `print(f("1"))`）：
@@ -5606,6 +5638,7 @@ impl Generator {
                             &arg_code,
                             self.result_payload_is_bool(&arg.value),
                             self.result_payload_is_duration(&arg.value),
+                            Some(&arg.value),
                         );
                     }
                     other if is_json_ctype(other) => {
@@ -5659,6 +5692,7 @@ impl Generator {
                         &arg_code,
                         self.result_payload_is_bool(&arg.value),
                         self.result_payload_is_duration(&arg.value),
+                            Some(&arg.value),
                     );
                 }
                 Some("hi_float") => "hi_print_float",
@@ -5873,6 +5907,7 @@ impl Generator {
                         &arg_code,
                         self.result_payload_is_bool(&arg.value),
                         self.result_payload_is_duration(&arg.value),
+                            Some(&arg.value),
                     );
                 }
                 return match ty.as_str() {
@@ -6014,11 +6049,12 @@ impl Generator {
     /// `Result<Boolean, …>` 与 `Result<Duration, …>` 的 C 聚合都是 `hi_result`
     /// （载荷与 `hi_int` 同形），语义却不同，只能靠**声明类型**（调用方判）区分。
     fn result_print_statement(
-        &self,
+        &mut self,
         ctype: &str,
         code: &str,
         bool_payload: bool,
         duration_payload: bool,
+        source: Option<&Value>,
     ) -> Result<String, String> {
         if !Self::is_result_type(ctype) {
             return Err(format!("ir_to_c 的内部判据不一致：{ctype} 不是结果聚合"));
@@ -6061,6 +6097,20 @@ impl Generator {
             ("hi_vlist_result", _) => Ok(format!(
                 "hi_print_vlist_result_fields({code}.is_err, {code}.value.len, {code}.value.items, {code}.error); hi_nl();"
             )),
+            // `Result<List<记录>, …>`：载荷是 `hi_rlist`，打印要元素打印器回调。
+            // 键取自**声明处**（`result_rlist_key`），不是按值猜。
+            ("hi_rlist_result", _) => {
+                let key = source
+                    .and_then(|value| self.result_rlist_key(value))
+                    .ok_or_else(|| {
+                        "ir_to_c 无法判断 Result<List<记录>> 的元素类型：请把结果落到带类型标注的变量上"
+                            .to_string()
+                    })?;
+                let printer = self.rlist_val_printer(&key)?;
+                Ok(format!(
+                    "hi_print_rlist_result_fields({code}.is_err, {code}.value.len, {code}.value.items, {code}.error, {printer}); hi_nl();"
+                ))
+            }
             // 载荷是 `hi_datetime`：运行时只收拆开的两个标量。
             ("hi_dt_result", _) => Ok(format!(
                 "hi_print_dt_result_fields({code}.is_err, {code}.value.unix_millis, {code}.value.offset_minutes, {code}.error); hi_nl();"
@@ -6930,6 +6980,23 @@ impl Generator {
             } => self.fn_ret_mir_types.get(name),
             _ => None,
         }
+    }
+
+    /// `Result<List<记录>, _>` 的**元素打印 / 比较键**（记录名）。
+    ///
+    /// 两种输入同一条判据：`value_mir_ty` 给出 `Result<List<记录>, _>`（函数返回 /
+    /// 结果槽），或已经是绑定出来的 `List<记录>`（`switch` 的 `Ok(xs)` 槽）。
+    /// 取不到就返回 `None`，调用方明确报错——按指针打印 / 比较是静默错值。
+    fn result_rlist_key(&self, value: &Value) -> Option<String> {
+        let ty = self.value_mir_ty(value)?;
+        let ok = match ty {
+            crate::ir::Ty::Result(ok, _) => &**ok,
+            other => other,
+        };
+        let crate::ir::Ty::List(inner) = ok else {
+            return None;
+        };
+        self.rlist_printer_key_of_ty(inner)
     }
 
     /// 这个值的**声明类型**是不是 `Result<Boolean, …>`。
@@ -8664,7 +8731,7 @@ impl Generator {
     /// `fn f() -> Result<DateTime, TimeError> { DateTime.parse(s)? }` 的返回类型
     /// 与 `?` 抛出来的 `hi_dt_result` 对不上，生成期就撞「类型不一致」；
     /// 而 `switch` 的 `Ok(t)` 载荷也会按 `hi_result` 的 `value` 字段读成 `hi_int`。
-    fn result_ctype_of(ok: &crate::ir::Ty, err: &crate::ir::Ty) -> &'static str {
+    fn result_ctype_of(&self, ok: &crate::ir::Ty, err: &crate::ir::Ty) -> &'static str {
         // **聚合由 Ok 载荷决定，不由错误类型决定。**
         //
         // 错误类型只说明「失败时带什么」，而 C 聚合的第 1 个字段装的是**成功**
@@ -8712,9 +8779,10 @@ impl Generator {
                 // `List<Number>` / `List<Boolean>`：两者都是 `hi_vlist`
                 // （元素带动态标签的值槽列表），共用 `hi_vlist_result`。
                 crate::ir::Ty::Num | crate::ir::Ty::Bool => "hi_vlist_result",
-                // `List<记录>`（`hi_rlist`）的 Result 仍未覆盖——它要元素装箱与
-                // 比较 / 打印回调，属下一批。这里明确落入 `hi_result` 会在构造处报错，
-                // 不是静默错值。
+                // `List<记录>`（`hi_rlist`）：元素是装箱指针，打印 / 相等靠
+                // **元素回调**（与 `hi_print_rlist_fields` 同一套协议）。
+                other if self.record_name_of_ty(other).is_some() => "hi_rlist_result",
+                // `List<Map>` 等其余形态仍未覆盖：明确落 `hi_result`，构造处报错。
                 _ => "hi_result",
             },
             _ => "hi_result",
@@ -8806,6 +8874,7 @@ impl Generator {
             "hi_slist_result" => "hi_slist",
             "hi_ilist_result" => "hi_ilist",
             "hi_vlist_result" => "hi_vlist",
+            "hi_rlist_result" => "hi_rlist",
             "hi_fresult" => "hi_float",
             // `hi_result` 的载荷按**声明类型**决定：`Result<Duration, TimeError>`
             // 的 Ok 是 `hi_duration`（`long long`，与 `hi_int` 同形），但方法分派
@@ -9016,6 +9085,15 @@ impl Generator {
                 if let crate::ir::Ty::List(inner) = &**ok {
                     if let Some(element) = self.map_value_ctype_of_ty(inner) {
                         self.vlist_values.insert(slot.0, element);
+                    }
+                }
+            }
+        }
+        if is_ok && field == "hi_rlist" {
+            if let Some(crate::ir::Ty::Result(ok, _)) = ok_ty {
+                if let crate::ir::Ty::List(inner) = &**ok {
+                    if let Some(key) = self.rlist_printer_key_of_ty(inner) {
+                        self.rlist_printers_keys.insert(slot.0, key);
                     }
                 }
             }
@@ -12432,7 +12510,7 @@ impl Generator {
         // 判据与 `ir_to_llvm::result_aggregate_of_tys` **同一套**：先看错误类型
         // （最稳的一维），再看 Ok 载荷。两处各写一份就是漂移的来源。
         if let crate::ir::Ty::Result(ok, err) = &ty {
-            return Self::result_ctype_of(ok, err).to_string();
+            return self.result_ctype_of(ok, err).to_string();
         }
         Self::ctype(ty)
     }

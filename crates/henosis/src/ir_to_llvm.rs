@@ -1503,6 +1503,17 @@ impl<'a> Generator<'a> {
                     }
                 }
             }
+            // `Result<List<记录>, _>`：Ok 是 `%hi_rlist`，与 C 侧按布局表
+            // 判「是记录而不是 union 别名」同一条判据。
+            if let Ty::List(inner) = &**ok {
+                if let Ty::Named(name) = &**inner {
+                    if let Some(layout) = self.layout(name) {
+                        if !layout.is_class && !layout.is_interface {
+                            return "%hi_rlist_result".to_string();
+                        }
+                    }
+                }
+            }
             return result_aggregate_of_tys(ok, err).to_string();
         }
         ir_type_of(ty)
@@ -4494,7 +4505,8 @@ impl<'a> Generator<'a> {
             && left_ty == right_ty
             && (left_ty == "%hi_result"
                 || left_ty == "%hi_ilist_result"
-                || left_ty == "%hi_vlist_result")
+                || left_ty == "%hi_vlist_result"
+                || left_ty == "%hi_rlist_result")
         {
             let left_is_err = self.temp();
             let left_payload = self.temp();
@@ -4544,7 +4556,7 @@ impl<'a> Generator<'a> {
                 let flag = self.temp();
                 self.line(format!("{flag} = icmp ne i32 {code}, 0"));
                 flag
-            } else {
+            } else if left_ty == "%hi_vlist_result" {
                 // `%hi_vlist_result`：值槽列表按带标签的元素比较（hi_vlist_equal）。
                 let left_len = self.temp();
                 let left_items = self.temp();
@@ -4558,6 +4570,32 @@ impl<'a> Generator<'a> {
                 let code = self.temp();
                 self.line(format!(
                     "{code} = call i32 @hi_vlist_equal(i64 {left_len}, %hi_val* {left_items}, i64 {right_len}, %hi_val* {right_items})"
+                ));
+                let flag = self.temp();
+                self.line(format!("{flag} = icmp ne i32 {code}, 0"));
+                flag
+            } else {
+                // `%hi_rlist_result`：元素是装箱指针，必须用生成的元素比较器
+                // （`hi_requal_N`）逐元素比，不能比指针。
+                let key = self.result_rlist_key(left).ok_or_else(|| {
+                    "ir_to_llvm 无法比较 Result<List<记录>>：取不到元素记录类型"
+                        .to_string()
+                })?;
+                let equal = self.rlist_val_equal(&key)?;
+                let left_len = self.temp();
+                let left_items = self.temp();
+                self.line(format!("{left_len} = extractvalue %hi_rlist {left_payload}, 0"));
+                self.line(format!("{left_items} = extractvalue %hi_rlist {left_payload}, 1"));
+                let right_len = self.temp();
+                let right_items = self.temp();
+                self.line(format!("{right_len} = extractvalue %hi_rlist {right_payload}, 0"));
+                self.line(format!("{right_items} = extractvalue %hi_rlist {right_payload}, 1"));
+                self.declare(
+                    "declare i32 @hi_rlist_equal(i64, i8**, i64, i8**, i32 (i8*, i8*)*)",
+                );
+                let code = self.temp();
+                self.line(format!(
+                    "{code} = call i32 @hi_rlist_equal(i64 {left_len}, i8** {left_items}, i64 {right_len}, i8** {right_items}, i32 (i8*, i8*)* @{equal})"
                 ));
                 let flag = self.temp();
                 self.line(format!("{flag} = icmp ne i32 {code}, 0"));
@@ -6053,7 +6091,14 @@ impl<'a> Generator<'a> {
                     other if is_result_aggregate(other) => {
                         let bool_payload = self.result_payload_is_bool(&argument.value);
                         let duration_payload = self.result_payload_is_duration(&argument.value);
-                        self.emit_print_result(&code, other, bool_payload, duration_payload)?;
+                        let rlist_key = self.result_rlist_key(&argument.value);
+                        self.emit_print_result(
+                            &code,
+                            other,
+                            bool_payload,
+                            duration_payload,
+                            rlist_key.as_deref(),
+                        )?;
                     }
                     // 记录：C 后端为每个记录生成 hi_print_<Name>（形如
                     // `Point { x: 3, y: 4 }`）。LLVM 侧没有「结构体按值传参」这条
@@ -10217,6 +10262,7 @@ impl<'a> Generator<'a> {
         ty: &str,
         bool_payload: bool,
         duration_payload: bool,
+        rlist_key: Option<&str>,
     ) -> Result<(), String> {
         let ty = ty.to_string();
         let slot = self.spill(&ty, code);
@@ -10297,6 +10343,23 @@ impl<'a> Generator<'a> {
                 );
                 self.line(format!(
                     "call void @hi_print_vlist_result_fields(i32 {flag}, i64 {len}, %hi_val* {items}, i8* {error})"
+                ));
+            }
+            // `Result<List<记录>, …>`：载荷 `%hi_rlist`，元素打印器按声明处的
+            // 记录名生成（`rlist_val_printer`），运行时只搬字段。
+            "%hi_rlist_result" => {
+                let key = rlist_key.ok_or_else(|| {
+                    "ir_to_llvm 无法判断 Result<List<记录>> 的元素类型：请把结果落到带类型标注的变量上"
+                        .to_string()
+                })?;
+                let printer = self.rlist_val_printer(key)?;
+                let list = self.field_value(&ty, &slot, 1, "%hi_rlist");
+                let (len, items, _) = self.list_parts("%hi_rlist", &list)?;
+                self.declare(
+                    "declare void @hi_print_rlist_result_fields(i32, i64, i8**, i8*, void (i8*)*)",
+                );
+                self.line(format!(
+                    "call void @hi_print_rlist_result_fields(i32 {flag}, i64 {len}, i8** {items}, i8* {error}, void (i8*)* @{printer})"
                 ));
             }
             "%hi_slist_result" => {
@@ -11017,6 +11080,17 @@ impl<'a> Generator<'a> {
                 self.vlist_values.insert(payload_slot.0, element);
             }
         }
+        if !is_err && field_ty == "%hi_rlist" {
+            // `Result<List<记录>, _>` 的载荷：元素打印器键同样来自声明处，
+            // 否则 `switch` 里 `print(xs)` 不知道元素是什么记录。
+            // `ok_ty` 在 LLVM 侧是 **Ok 内层**（`scrutinee_ok_ty` 已经剥了 `Result`），
+            // 与 C 侧返回整个 `Result` 不同——别再套一层 `Ty::Result`。
+            if let Some(Ty::List(inner)) = ok_ty {
+                if let Some(key) = self.rlist_printer_key_of_ty(inner) {
+                    self.rlist_printers_keys.insert(payload_slot.0, key);
+                }
+            }
+        }
         self.declared.insert(payload_slot.0);
         let pointer = self.slot_name(*payload_slot);
         self.entry_alloca(&pointer, &field_ty);
@@ -11226,6 +11300,22 @@ impl<'a> Generator<'a> {
             Ty::Result(ok, _) => Some(*ok),
             _ => None,
         }
+    }
+
+    /// `Result<List<记录>, _>` 的元素打印 / 比较键（记录名）。
+    ///
+    /// 与 C 侧 `result_rlist_key` 同一条判据：声明类型是 `Result<List<记录>, _>`
+    /// 或已经绑出来的 `List<记录>`。取不到就让调用方明确报错。
+    fn result_rlist_key(&self, value: &Value) -> Option<String> {
+        let ty = self.value_static_ty(value)?;
+        let ok = match &ty {
+            Ty::Result(ok, _) => &**ok,
+            other => other,
+        };
+        let Ty::List(inner) = ok else {
+            return None;
+        };
+        self.rlist_printer_key_of_ty(inner)
     }
 
     fn scrutinee_record_ok(&self, scrutinee: &Value) -> Option<String> {
@@ -14816,6 +14906,8 @@ impl<'a> Generator<'a> {
         out.push_str("%hi_ilist_result = type { i32, %hi_ilist, i8* }\n");
         // `Result<List<Number|Boolean>, …>`：载荷是 `%hi_vlist`（值槽列表）。
         out.push_str("%hi_vlist_result = type { i32, %hi_vlist, i8* }\n");
+        // `Result<List<记录>, …>`：载荷是 `%hi_rlist`（元素是装箱指针）。
+        out.push_str("%hi_rlist_result = type { i32, %hi_rlist, i8* }\n");
         out.push_str("%hi_regex_result = type { i32, %hi_regex*, i8* }\n");
         out.push_str("%hi_json_result = type { i32, %hi_json*, i8*, i8*, i64, i32 }\n");
         // `hi_json_error`（cbackend_native.c）：message / path / position / has_position。
@@ -15819,6 +15911,7 @@ fn result_payload_llvm(aggregate: &str) -> Option<&'static str> {
         "%hi_ilist_result" => Some("%hi_ilist"),
         // `Result<List<Number|Boolean>, …>`：载荷是 `%hi_vlist`。
         "%hi_vlist_result" => Some("%hi_vlist"),
+        "%hi_rlist_result" => Some("%hi_rlist"),
         "%hi_regex_result" => Some("%hi_regex*"),
         "%hi_json_result" => Some("%hi_json*"),
         // `Result<Url, NetError>`：两侧都是不透明句柄（cbackend_native.c）。
@@ -15953,6 +16046,7 @@ fn ok_result_aggregate(payload_ty: &str) -> &'static str {
         "i8*" => "%hi_str_result",
         "%hi_slist" => "%hi_slist_result",
         "%hi_vlist" => "%hi_vlist_result",
+        "%hi_rlist" => "%hi_rlist_result",
         "%hi_regex*" => "%hi_regex_result",
         "%hi_json*" => "%hi_json_result",
         "%hi_datetime" => "%hi_dt_result",

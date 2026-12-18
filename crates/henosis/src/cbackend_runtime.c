@@ -3076,6 +3076,16 @@ typedef struct {
     const char *error;
 } hi_vlist_result;
 
+/* `Result<List<记录>, …>`：载荷是 `hi_rlist`（元素是**装箱的裸指针**）。
+ *
+ * 打印 / 相等都要元素比较或打印**回调**：运行时不知道元素是哪个记录，
+ * 与 `hi_print_rlist_fields` 收 `hi_obj_printer` 是同一套协议。 */
+typedef struct {
+    int is_err;
+    hi_rlist value;
+    const char *error;
+} hi_rlist_result;
+
 void hi_print_str_result(hi_str_result result) {
     if (result.is_err) {
         hi_print_str("Err(");
@@ -3150,6 +3160,19 @@ void hi_print_vlist_result_fields(int is_err, hi_int len, const hi_val *items, c
     result.value.items = (hi_val *)items;
     result.error = error;
     hi_print_vlist_result(result);
+}
+
+void hi_print_rlist_result_fields(int is_err, hi_int len, void **items, const char *error,
+                                  hi_obj_printer print_one) {
+    if (is_err) {
+        hi_print_str("Err(");
+        hi_print_str(error ? error : "null");
+        hi_print_str(")");
+        return;
+    }
+    hi_print_str("Ok(");
+    hi_print_rlist_fields(len, items, print_one);
+    hi_print_str(")");
 }
 
 void hi_print_slist_result_fields(int is_err, hi_int len, const char **items, const char *error) {
@@ -4004,6 +4027,8 @@ int hi_slist_equal(hi_int a_len, const char **a_items, hi_int b_len, const char 
  * 生成侧会明确拒绝。其余聚合（`hi_fresult` / `hi_str_result` / `hi_slist_result` …）
  * 同属下一批，落下去也是明确报错。 */
 int hi_vlist_equal(hi_int a_len, const hi_val *a_items, hi_int b_len, const hi_val *b_items);
+int hi_rlist_equal(hi_int a_len, void **a_items, hi_int b_len, void **b_items,
+                   int (*equal)(const void *, const void *));
 
 int hi_result_equal(hi_result a, hi_result b) {
     if (a.is_err != b.is_err) {
@@ -4033,6 +4058,17 @@ int hi_vlist_result_equal(hi_vlist_result a, hi_vlist_result b) {
         return hi_text_equal(a.error, b.error);
     }
     return hi_vlist_equal(a.value.len, a.value.items, b.value.len, b.value.items);
+}
+
+int hi_rlist_result_equal(hi_rlist_result a, hi_rlist_result b,
+                          int (*equal)(const void *, const void *)) {
+    if (a.is_err != b.is_err) {
+        return 0;
+    }
+    if (a.is_err) {
+        return hi_text_equal(a.error, b.error);
+    }
+    return hi_rlist_equal(a.value.len, a.value.items, b.value.len, b.value.items, equal);
 }
 
 /* Map 的结构相等（`{ "a": 1 } == { "a": 1 }`）。
