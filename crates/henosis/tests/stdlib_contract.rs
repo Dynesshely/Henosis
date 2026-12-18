@@ -109,6 +109,7 @@ fn run_c_product(code: &str, dir: &Path) -> String {
         .arg("-o")
         .arg(&exe)
         .arg(&c_path)
+        .arg("-lm")
         .output()
         .expect("调用 C 编译器失败");
     assert!(

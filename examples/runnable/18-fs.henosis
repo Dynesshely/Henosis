@@ -26,7 +26,9 @@ switch Fs.list(dir) {
 
 print(Fs.basename(file))
 print(Fs.extension(file))
-print(Process.platform())
+// platform 名字随宿主变化；断言它属于受支持的名字，而不是写死 windows。
+let platform = Process.platform()
+print(platform == "windows" or platform == "linux" or platform == "macos")
 print(Process.get("HENOSIS_NOT_SET") ?? "unset")
 
 switch Fs.remove(file) {

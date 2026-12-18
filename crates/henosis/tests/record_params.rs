@@ -162,6 +162,7 @@ fn check_c(
         .arg("-o")
         .arg(&exe_path)
         .arg(&c_path)
+        .arg("-lm")
         .output();
     match build {
         Ok(output) if output.status.success() => {}

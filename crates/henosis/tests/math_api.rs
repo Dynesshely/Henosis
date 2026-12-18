@@ -67,6 +67,7 @@ fn compile_c(src: &str, out_dir: &Path) -> PathBuf {
         .arg("-o")
         .arg(&exe_path)
         .arg(&c_path)
+        .arg("-lm")
         .output()
         .unwrap();
     assert!(

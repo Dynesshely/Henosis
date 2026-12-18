@@ -1187,6 +1187,7 @@ fn integer_main_returns_exit_code() {
         .arg("-o")
         .arg(&c_exe)
         .arg(&c_path)
+        .arg("-lm")
         .output()
         .unwrap();
     assert!(

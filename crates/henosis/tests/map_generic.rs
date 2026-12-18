@@ -168,7 +168,7 @@ fn run_c(name: &str, src: &str) -> Result<String, String> {
         None
     };
     let mut build = Command::new(compiler_name());
-    build.arg("-O2").arg("-o").arg(&exe_path).arg(&c_path);
+    build.arg("-O2").arg("-o").arg(&exe_path).arg(&c_path).arg("-lm");
     if let Some(native) = &native {
         build.args(&native.args);
     }
