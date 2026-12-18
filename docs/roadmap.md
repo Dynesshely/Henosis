@@ -251,7 +251,7 @@ opaque pointer 下 clang 不校验 pointee，所以**能编译**。
 | 类字段名 / union 别名 | 未参与标识符编码（记录字段已覆盖） |
 | `Unit` 作为值 | `(print("x") then 5)` 这类左侧为 Unit 的表达式在原生后端不可用 |
 | **容器的可空表示** | `List<Integer>?` / `Map<Text, Integer>?`：解释器给 `null`，两个后端**明确拒绝**（「还没有 hi_ilist 的可空表示」）。今天只有标量四种（`Integer?` / `Text?` / `Number?` / `Boolean?`）有可空聚合 |
-| ~~容器的 Result 载荷~~ | ✅ **`List<Integer>` 已落地**（2026-12-07）：新增 `hi_ilist_result` / `%hi_ilist_result`（`{ is_err, hi_ilist, error }`），与 `hi_slist_result` 同构。`Result<List<Number\|Boolean\|记录>, _>` **仍未覆盖**（要 `hi_vlist` / `hi_rlist` 版本），目前落 `hi_result` 并**明确报错** |
+| ~~容器的 Result 载荷~~ | ✅ **`List<Integer>` 已落地**（2026-12-07），**`List<Number>` / `List<Boolean>` 已落地**（2026-12-18，`hi_vlist_result` / `%hi_vlist_result`，打印按动态标签）。**`Result<List<记录>, _>` 仍未覆盖**（要 `hi_rlist` 版本与元素打印回调），目前落 `hi_result` 并在构造处**明确报错** |
 | **嵌套 Map 的值类型** | `Map<Text, Map<Text, Integer>>`：`hi_val` 装不下 `hi_map`（24 字节聚合），两后端明确拒绝 |
 
 > 2026-12-07：上面三条是同一批「矩阵探针」扫出来的（`target/probe-matrix2` 的 n01 / n07 / n08 / n10）。
