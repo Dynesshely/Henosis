@@ -19,6 +19,11 @@ pub const STAMP: &str = env!("HENOSIS_RT_STAMP");
 pub const TRIPLE: &str = env!("HENOSIS_RT_TRIPLE");
 
 /// Windows gnu 目标链接 Rust 静态库所需的系统库。
+///
+/// `synchronization` 是 rustc 1.100 的 std futex 路径新要的：
+/// `WaitOnAddress` / `WakeByAddressSingle` / `WakeByAddressAll` 在这份导入库里。
+/// 缺它时 **LLVM 侧每个用到 henosis-rt 的程序**（甚至 `01-hello`）都链接失败，
+/// 而 C 路线不受影响（它把自己的运行时嵌进同一翻译单元，没有单独的 Rust 静态库）。
 pub const SYSTEM_LIBS: &[&str] = &[
     "ws2_32",
     "bcrypt",
@@ -28,6 +33,7 @@ pub const SYSTEM_LIBS: &[&str] = &[
     "ole32",
     "shell32",
     "user32",
+    "synchronization",
 ];
 
 #[cfg(not(no_rt_lib))]
