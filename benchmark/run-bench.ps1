@@ -88,8 +88,8 @@ function Resolve-Tool {
     throw "找不到 $Fallback：请安装 clang，或用环境变量指定路径。"
 }
 
-$ClangPath   = Resolve-Tool -EnvVarName 'HENOSIS_CC'  -Pinned 'C:\msys64\ucrt64\bin\clang.exe'   -Fallback 'clang.exe'
-$ClangXXPath = Resolve-Tool -EnvVarName 'HENOSIS_CXX' -Pinned 'C:\msys64\ucrt64\bin\clang++.exe' -Fallback 'clang++.exe'
+$ClangPath   = Resolve-Tool -EnvVarName 'HENOSIS_CC'  -Fallback 'clang.exe'
+$ClangXXPath = Resolve-Tool -EnvVarName 'HENOSIS_CXX' -Fallback 'clang++.exe'
 
 foreach ($p in @($TemplateFile, $CppFile, $HenosisDebug, $HenosisRelease)) {
     if (-not (Test-Path $p)) { throw "缺少前置产物：$p" }

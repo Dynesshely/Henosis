@@ -225,7 +225,7 @@ C++ 对照用 `std::chrono::steady_clock`（纳秒精度）做同一件事，字
 | CPU | AMD Ryzen 9 9950X（16 核 / 32 线程） |
 | 内存 | 125.7 GB |
 | OS | Windows（64 位） |
-| clang / clang++ | 22.1.4，MSYS2 UCRT64，`C:\msys64\ucrt64\bin\clang.exe` |
+| clang / clang++ | 22.1.4，MSYS2 UCRT64（把 `clang` / `clang++` 放进 `PATH`，或用 `HENOSIS_CC` / `HENOSIS_CXX` 指定） |
 | Henosis | `target/debug/henosis.exe` 与 `target/release/henosis.exe`，均为基准运行时的最新构建 |
 
 脚本会自动探测这些并写进每次的 `.md` 里，所以历史结果自带环境快照。
@@ -268,7 +268,7 @@ C++ 对照用 `std::chrono::steady_clock`（纳秒精度）做同一件事，字
 ## 复现检查清单
 
 - [ ] `target/debug/henosis.exe` 与 `target/release/henosis.exe` 是最新构建（否则先 `cargo build`）；
-- [ ] clang / clang++ 在 `C:\msys64\ucrt64\bin\`，或用 `HENOSIS_CC` / `HENOSIS_CXX` 指定；
+- [ ] clang / clang++ 在 `PATH` 里，或用 `HENOSIS_CC` / `HENOSIS_CXX` 指定；
 - [ ] 关掉后台重负载（本机常驻别的 agent 与浏览器，会让 min/max 明显变宽）；
 - [ ] `pwsh -NoProfile -File benchmark/run-bench.ps1`；
 - [ ] 看退出码：0 = 闸门通过；1 = 一致性失败，先修再比。

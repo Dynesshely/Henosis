@@ -15,8 +15,8 @@
 | 项 | 结果 |
 |---|---|
 | `clang --print-targets` | **有** `wasm32` / `wasm64` |
-| `wasm-ld` | **有**，`<LLVM>\bin\wasm-ld.exe` |
-| `wasi-sdk` / `wasi-libc` | **没有**，`<wasi-sdk>` 等位置都没有 |
+| `wasm-ld` | **有**（在 LLVM 安装目录的 `bin/wasm-ld`，随 clang 一起提供） |
+| `wasi-sdk` / `wasi-libc` | **没有**（常见安装位置均未找到） |
 | `--target=wasm32-unknown-unknown` 能否 `#include <stdio.h>` | **不能**，12 个常见头全部缺失 |
 
 **所以本机的 wasm32 是 freestanding 的**，没有 libc。
