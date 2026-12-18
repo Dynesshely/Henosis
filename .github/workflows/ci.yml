@@ -89,3 +89,45 @@ jobs:
 
       - name: Lint examples
         run: cargo run --quiet -- lint examples/runnable
+
+  build-and-test-linux:
+    name: Build and test (Ubuntu, stable)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      HENOSIS_CC: clang
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install C toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target directory
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build all targets
+        run: cargo build --all-targets
+
+      - name: Run tests
+        run: cargo test -- --test-threads=4
+
+      - name: Check example corpus formatting
+        run: cargo run --quiet -- format --check examples
+
+      - name: Lint examples
+        run: cargo run --quiet -- lint examples/runnable

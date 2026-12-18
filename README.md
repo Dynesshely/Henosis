@@ -96,7 +96,7 @@ cargo run --quiet -- lint examples/runnable
 ```
 
 - **Open questions go to `docs/open-questions.md`** before they become pull requests.
-- Issues and pull requests are welcome; small, focused changes with a test are the easiest to merge. Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, review expectations, and the DCO sign-off requirement.
+- Issues and pull requests are welcome; small, focused changes with a test are the easiest to merge. Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, review expectations, and the DCO sign-off requirement. 中文入口见 [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md).
 
 See [docs/roadmap.md](docs/roadmap.md) for what works today, what is left, and what comes next.
 
