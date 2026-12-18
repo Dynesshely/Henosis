@@ -1,0 +1,25 @@
+fn nums() -> Result<List<Number>, Text> {
+    Ok([1])
+}
+fn bad() -> Result<List<Number>, Text> {
+    Err("x")
+}
+print(nums())
+switch nums() {
+    Ok(xs) => {
+        print(xs)
+        print(xs.length)
+    }
+    Err(e) => print("err")
+}
+print(nums() == nums())
+print(nums() == bad())
+print(bad())
+fn flags() -> Result<List<Boolean>, Text> {
+    Ok([true, false])
+}
+print(flags())
+switch flags() {
+    Ok(fs) => print(fs.length)
+    Err(e) => print("err")
+}
