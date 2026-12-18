@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 
 /// headless Chrome 抓一次 DOM 的时间上限。
 ///
-/// 页面只加载一个几百字节的 wasm，正常 1 秒内结束；给 30 秒是为了 CI 上冷启动。
+/// 页面只加载一个几百字节的 wasm，正常 1 秒内结束；给 60 秒是为了 CI 上冷启动；同进程的多个 Chrome 由 CHROME_LOCK 串行化。
 /// 超时就 kill 掉浏览器进程并**报失败**，不让测试挂在 wait() 上。
-pub const DUMP_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DUMP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 某次请求的记录：用来断言「页面确实取到了 .wasm，且服务给的是 application/wasm」。
 #[derive(Clone, Debug)]
@@ -249,6 +249,13 @@ pub fn find_chrome() -> Option<PathBuf> {
 
 static CHROME_RUN: AtomicUsize = AtomicUsize::new(0);
 
+/// 同一测试进程内的 Chrome 启动串行化。
+///
+/// `wasm_target` 的浏览器用例会并行各起一个 Chrome；共享 CI runner 上
+/// 同时冷启动两个浏览器时会互相拖到 30 秒超时，且服务端连请求都收不到。
+/// 这里只序列化「抓 DOM」这段，单个用例本身仍独立、可并行跑其他编译测试。
+static CHROME_LOCK: Mutex<()> = Mutex::new(());
+
 /// headless Chrome 抓 DOM：--headless=new --dump-dom URL → stdout 的序列化 DOM。
 ///
 /// 三个细节都是踩出来的，删任何一个都会退化成「不在测用户实际走的路」：
@@ -257,6 +264,7 @@ static CHROME_RUN: AtomicUsize = AtomicUsize::new(0);
 /// - **--virtual-time-budget**：模块脚本是异步的，不加会抓到 wasm 还没跑完的 DOM；
 /// - **带超时地等**：浏览器卡住时不能让测试永久挂死。
 pub fn dump_dom(chrome: &Path, url: &str) -> Result<String, String> {
+    let _chrome_guard = CHROME_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let run = CHROME_RUN.fetch_add(1, Ordering::Relaxed);
     let profile = std::env::temp_dir().join(format!("henosis-chrome-{}-{run}", std::process::id()));
     fs::create_dir_all(&profile).expect("无法创建 Chrome 的临时 profile 目录");

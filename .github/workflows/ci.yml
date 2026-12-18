@@ -131,3 +131,43 @@ jobs:
 
       - name: Lint examples
         run: cargo run --quiet -- lint examples/runnable
+
+  build-and-test-macos:
+    name: Build and test (macOS, stable)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    env:
+      HENOSIS_CC: clang
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify C toolchain
+        run: clang --version
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target directory
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build all targets
+        run: cargo build --all-targets
+
+      - name: Run tests
+        run: cargo test --no-fail-fast -- --test-threads=4
+
+      - name: Check example corpus formatting
+        run: cargo run --quiet -- format --check examples
+
+      - name: Lint examples
+        run: cargo run --quiet -- lint examples/runnable

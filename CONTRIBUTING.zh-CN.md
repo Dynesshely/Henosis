@@ -29,7 +29,7 @@ pwsh -NoProfile -File .\scripts\cargo.ps1 build
 pwsh -NoProfile -File .\scripts\cargo.ps1 test
 ```
 
-CI 目前覆盖 **Windows（必需）和 Ubuntu**；macOS 还没有 CI。
+CI 目前覆盖 **Windows、Ubuntu 和 macOS**。
 
 ## PR 自检
 

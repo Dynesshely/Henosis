@@ -164,8 +164,13 @@ pub fn link_support(compiler: &str) -> Result<NativeLib, String> {
         for lib in SYSTEM_LIBS {
             args.push(format!("-l{lib}"));
         }
-    } else {
+    } else if cfg!(target_os = "linux") {
+        // Linux: libm 独立，pthread/dl 通过单独的库提供。
         args.extend(["-lm", "-lpthread", "-ldl"].map(|s| s.to_string()));
+    } else {
+        // macOS (以及其它 Unix)：数学与 pthread 都在 libSystem 中；
+        // libdl 不存在，传 -ldl 会被 ld 拒绝。
+        args.push("-lm".to_string());
     }
     Ok(NativeLib { dir, args })
 }
