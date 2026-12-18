@@ -1,0 +1,43 @@
+name: Feature request
+description: Propose a capability or a design change.
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For syntax or semantic changes, please read `docs/decisions/` and `docs/open-questions.md` first. Large changes need an ADR before implementation.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What can't you express or do today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed direction
+      description: Examples, alternatives, and how it fits the existing design.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Syntax / semantics
+        - Standard library
+        - C / LLVM backend
+        - LSP / tooling
+        - Package / build
+        - Documentation
+    validations:
+      required: true
+  - type: checkboxes
+    id: adr
+    attributes:
+      label: Design process
+      options:
+        - label: I have read the relevant ADRs and open questions.
+          required: true

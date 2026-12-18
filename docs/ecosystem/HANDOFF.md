@@ -11,7 +11,7 @@
 为一个叫 **Henosis** 的编程语言实现 VS Code 扩展。
 
 - 语言仓库（只读参考）：<https://github.com/Dynesshely/Henosis>
-- 本机克隆：`Henosis`
+- 克隆：`git clone https://github.com/Dynesshely/Henosis.git`
 - 扩展**就在本仓库**：`editors/vscode/`，`package.json` 已是 **0.4.3**（publisher `Dynesshely`），
   CI 在 `.github/workflows/vscode-extension.yml` 里 `npm run compile` + `check:grammar` + `vsce package`，
   并上传 `dist/vscode-henosis.vsix` 产物。没有独立的发布仓库——
