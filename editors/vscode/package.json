@@ -232,7 +232,7 @@
     "esbuild": "^0.25.12",
     "typescript": "^5.9.3",
     "vscode-oniguruma": "^2.0.1",
-    "vscode-textmate": "^9.3.2"
+    "vscode-textmate": "^9.4.1"
   },
   "icon": "./icons/icon.png"
 }
