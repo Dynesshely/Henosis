@@ -22,5 +22,6 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
     ignore:
+      - dependency-name: "@types/vscode"
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
