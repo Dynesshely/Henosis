@@ -36,7 +36,14 @@
 
 - 解释器：`List` 是 `Arc<Mutex<Vec<Value>>>`，`Cell` 是 `Arc<Mutex<Value>>`，
   依赖 Rust 的 `Arc` 引用计数归还句柄；`Value` 的显式 clone / deep_clone 语义已有实现。
-- 原生后端：手写 C 运行时，句柄按作用域释放；生成代码与运行时共享 ABI。
+- 解释器运行时注册表：`closures` / `regexes` / `iters` 只增不减（直到 `Interp` drop），
+  `Value::Closure` / `Value::Regex` / `Value::Iter` 只是下标，丢弃值句柄不会回收表项；
+  这是 P1 判据要求显式列出的缺口。
+- 原生后端：手写 C 运行时，生成代码与运行时共享 ABI。原生句柄**不是**按作用域释放：
+  `cbackend_native.c` 的 `hi_native_mark` / `hi_native_release` 目前没有调用者，
+  已登记句柄实际依赖 `atexit` 才归还；Header 的部分分配（`cbackend_native.c` 的
+  `hi_header_get_all`（`1383` 行）、`hi_header_copy_items`（`1400` 行）、
+  `hi_header_make_entry`（`1410` 行）等）未登记，`atexit` 也释放不到。
 - 关闭的捕获环境由 `malloc` 分配，0035 已明确记录**每个构造都 malloc 一份、不释放**；
   这是已知泄漏，不是可以对外承诺的语义。
 - 解释器与两个原生后端还没有共享的生命周期验收；**docs 不得宣称 leak-free**。
