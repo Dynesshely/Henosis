@@ -96,29 +96,29 @@
 
 **2026-12-19 决定（#16 Option A）：下一里程碑 parity-first。** 三路仍是一等公民。
 
-**当前基线（2026-12-20 重跑，112 个探针，冻结 exe 快照 `fff16095…96aed61` 的 `results.json`）：**
+**当前基线（2026-12-20 重跑，112 个探针，冻结 exe 快照 `f48059f0…738878` 的 `results.json`）：**
 
 | 四类 | 计数 |
 |---|---:|
-| SAME | 106 |
-| BUILD_FAIL | 6 |
+| SAME | 107 |
+| BUILD_FAIL | 5 |
 | VALUE_DIFF | 0 |
 | ASYMMETRY | 0 |
 | **合计** | **112** |
 
 其中 `interpreter_failed = 3`：解释器自身 exit=1、同时两个后端也构建失败，不是有效的三路基准。
 
-- 非 SAME 共 **6** 项 = **1 个剩余可修** + **1 个 accepted-gap 候选（未批准）** + **4 个撤下 / 改写**。
-  - **已关闭 5**（原「6 个可修」中的前 5 项）：`hdr/p4`、`hdr/p5`（`7ed4ccf`：原生的 `with` / `set` 把 Header 名折成 ASCII 小写，与解释器和 `net.md` 一致）、`matrix/m03-list-of-lists`（`b772ad2`：`List<List<T>>` 的嵌套列表表示）、`matrix2/n01-opt-container`（`0da8768`：可空标量列表 `List<T>?`）、`matrix2/n08-record-opt-map`（`4713166`：可空 Map `Map<K,V>?`）。
-  - **剩余可修 1**：`matrix2/n10-nested-map-value`（`Map<Text, Map<…>>` 的值槽，两个后端在构建期显式拒绝）。原「同一族容器表示缺口」（n01 / n08 / n10）只剩这一项。
-  - **accepted-gap 候选 1**：`hdr/q1`（合法的 `Request` / `Response` / `Tls` 构造，两后端在 `Tls` 布局处显式报错并指向 [0030](decisions/0030-net-api.md)）。**但 0030 自身口径未统一（#27 跟踪）**：D8 主表仍把这三者的构造标为「B（未做）」，而 2026-12-07 收尾注记与 `net.md` 说它们属 C 级、不在三路承诺内。**口径统一前不批准。**
+- 非 SAME 共 **5** 项 = **0 个可修** + **1 个 accepted-gap 候选（未批准）** + **4 个撤下 / 改写**。
+  - **已关闭 6**（原「6 个可修」全部）：`hdr/p4`、`hdr/p5`（`7ed4ccf`：原生的 `with` / `set` 把 Header 名折成 ASCII 小写，与解释器和 `net.md` 一致）、`matrix/m03-list-of-lists`（`b772ad2`：`List<List<T>>` 的嵌套列表表示）、`matrix2/n01-opt-container`（`0da8768`：可空标量列表 `List<T>?`）、`matrix2/n08-record-opt-map`（`4713166`：可空 Map `Map<K,V>?`）、`matrix2/n10-nested-map-value`（`22ff8ec`：嵌套 Map 值 `Map<Text, Map<…>>` 的值槽）。
+  - **剩余可修：0 个**（原「同一族容器表示缺口」n01 / n08 / n10 已全部关闭）。
+  - **accepted-gap 候选 1**：`hdr/q1`（合法的 `Request` / `Response` / `Tls` 构造，两后端在 `Tls` 布局处显式报错并指向 [0030](decisions/0030-net-api.md)）。**但 0030 自身口径未统一（#27 跟踪）**：D8 主表仍把这三者的构造标为「B（未做）」，而 2026-12-07 收尾注记与 `net.md` 说它们属 C 级、不在三路承诺内。**口径统一前不批准**；若 #27 选 C 才可把它列入 accepted-gap，若选 B（未做）它就是仍需修的真实缺口。
   - **撤下 / 改写 4**：`hdr/h1-with`（文档只承诺实例方法 `h.with(...)`，没有静态 `Header.with(...)`）、`hdr/q4`（解释器先在 `4: 未实现的成员 .value` 处失败，没走到 `Tls` 边界）、`hdr/q5`（`Tls.verify: 1`、`roots: [1, 2]`、`Request.method: "post"`、`NetError.kind: "dns"` 等不符合 0030 D5.1 / D6 的类型契约，不能算 accepted）、`matrix3/p08-map-iter`（`map.md` 明确 Map 不可直接迭代，要经 `entries()`；解释器自身也失败）。这 4 项是「解释器本来就失败 / 文档本来不承诺」，**不是漏修**。
-- **旧「9」不可再用**：issue #16 的 9 个 id 来自更早的 runner；`scripts/three-way.ps1:94` / `scripts/sweep.ps1:82` 用 PowerShell `-eq` 比较输出，而 `-eq` 默认大小写不敏感，把 `hdr/p4` / `hdr/p5`（小写 `x`/`y` vs 大写 `X`/`Y`）误判成 SAME；按大小写不敏感重算旧结果恰好得 `103 SAME + 9 BUILD_FAIL`。它既漏了这 2 个 `VALUE_DIFF`，又混进了上面 4 个无效 / 类型不合法探针。口径修正后的基线是 `101 / 9 / 2`，p4、p5、m03、n01、n08 关闭后为 `106 / 6 / 0`。
-- **门（生效中）**：在 **最后 1 个可修缺口**（`n10`）关闭、或形成一份明确的 accepted-gap 清单之前，**不新增语言特性**。Bug 修复、诊断、文档、已有语义的类型 / 内存实现和测试不受此门限制。
+- **旧「9」不可再用**：issue #16 的 9 个 id 来自更早的 runner；`scripts/three-way.ps1:94` / `scripts/sweep.ps1:82` 用 PowerShell `-eq` 比较输出，而 `-eq` 默认大小写不敏感，把 `hdr/p4` / `hdr/p5`（小写 `x`/`y` vs 大写 `X`/`Y`）误判成 SAME；按大小写不敏感重算旧结果恰好得 `103 SAME + 9 BUILD_FAIL`。它既漏了这 2 个 `VALUE_DIFF`，又混进了上面 4 个无效 / 类型不合法探针。口径修正后的基线是 `101 / 9 / 2`，p4、p5、m03、n01、n08、n10 关闭后为 `107 / 5 / 0`。
+- **门（生效中，暂不解除）**：6 个可修缺口已全部关闭，但 accepted 清单仍为空、`hdr/q1` 仍是未决候选——**在 #27 对 ADR 0030 的 B / C 口径做出决定前，门不解除，仍不新增语言特性**。若 #27 选 C（`Request` / `Response` / `Tls` 构造属 C 级、不在三路承诺内），才可把 `hdr/q1` 写入 accepted-gap（含理由与复审条件）；若选 B（未做），q1 就是仍要修的真实缺口。Bug 修复、诊断、文档、已有语义的类型 / 内存实现和测试不受此门限制。
 - **已接受清单：当前为空。** `剩余缺口` 表是现状记录，不是豁免；`hdr/q1` 只有在 [0030](decisions/0030-net-api.md) 的 B / C 口径统一（#27）后才可批准。在清单被明确接受前，不因为“已知”就绕过门。
 - **解除条件**：矩阵零缺口，或在本文写下逐项 accepted-gap（含理由与复审条件）。若之后后端维护开始阻塞语言工作，再评估 #16 Option B。
 - 关联：#21 的 `|>` 实现是新的语言特性，排在 parity 门之后；#22 的 `view` 契约等有明确消费方再启动。
-- 证据与复核：112 项逐条结果、独立重算 112 行、11 项 triage、旧 runner 大小写实测，以及「冻结 exe 只锁住解释器与 C 路、LLVM 路仍链接工作树里的 `cbackend_native.c`」这一可复现性限制，记录在工作区 `.meta` 下的 `parity-baseline/` 与 `parity-review/` 报告（不入库）。上表是 p4 / p5 / m03 / n01 / n08 关闭后的重跑结果；关闭前的 `101 / 9 / 2` 与 11 项 triage 留在同一份报告的历史记录里。
+- 证据与复核：112 项逐条结果、独立重算 112 行、11 项 triage、旧 runner 大小写实测，以及「冻结 exe 只锁住解释器与 C 路、LLVM 路仍链接工作树里的 `cbackend_native.c`」这一可复现性限制，记录在工作区 `.meta` 下的 `parity-baseline/` 与 `parity-review/` 报告（不入库）。上表是 p4 / p5 / m03 / n01 / n08 / n10 关闭后的重跑结果；关闭前的 `101 / 9 / 2` 与 11 项 triage 留在同一份报告的历史记录里。
 
 ## 抽 IR 的进度（[0033](decisions/0033-ir.md)）
 
