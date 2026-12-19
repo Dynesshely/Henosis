@@ -54,6 +54,14 @@ pwsh -NoProfile -File .\scripts\cargo.ps1 build --release
 
 Editor support ships separately: a VS Code extension with syntax highlighting, completion and LSP integration lives in `editors/vscode`.
 
+## Platforms
+
+**Windows, Ubuntu, and macOS are all officially supported.** Required CI runs the build, tests, formatting, lint and DCO checks on all three platforms; native backend bugs on any of them get normal bug-fix priority.
+
+## Packages
+
+Packages today mean the P1 layer: `henosis.toml` manifests, directory builds, `@std` modules and `henosis build|run|test <dir>` works. `[dependencies]` is parsed and validated but **not fetched**; there is no registry or network package manager yet. The next package step is **local `path` dependencies plus `henosis new`**, after the type and memory work; remote dependencies remain a later milestone. See [0032 §9](docs/decisions/0032-package-and-build.md).
+
 ## Your first Henosis
 
 Write `hello.henosis`:

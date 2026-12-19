@@ -32,7 +32,7 @@
 | SYN-19 | 空槽列表的默认值 | CLOSED | 元素类型的零值；类型不可确定时空槽报错 |
 | SYN-20 | 单语句循环体 | CLOSED | `for` / `while` 允许；`if` 必须 `{}` 或 `then` |
 
-| SYN-21 | 包管理形态（`<user>/<package>` + GitHub 托管 + 独立索引仓库） | DEFERRED | 意图已记录于 0021，实现等命名空间稳定 |
+| SYN-21 | 包管理形态（`<user>/<package>` + GitHub 托管 + 独立索引仓库） | DEFERRED | 2026-12-19 #17：下一步只做本地 path 包，见 0032 §9；远程 registry 仍等 API 稳定与安全审查 |
 | SYN-22 | 字符串列表（`split` 等的返回类型） | OPEN | 当前 `hi_ilist` 只承载整数，原生后端因此拒编译 `split` |
 | SYN-23 | lambda / `Map` 的运行时表示 | OPEN | 决定原生后端能否覆盖 06 / 09 / 14 / 21 |
 | SYN-24 | 元编程（`comptime` / `macro`）的求值模型 | OPEN | 语法可解析，语义从未实现 |

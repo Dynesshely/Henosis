@@ -29,7 +29,7 @@ pwsh -NoProfile -File .\scripts\cargo.ps1 build
 pwsh -NoProfile -File .\scripts\cargo.ps1 test
 ```
 
-CI 目前覆盖 **Windows、Ubuntu 和 macOS**。
+**Windows、Ubuntu 和 macOS 都是正式支持的平台**；三平台都跑必需的 CI（构建、测试、格式、lint、DCO），原生后端问题按正常优先级处理。
 
 ## PR 自检
 
@@ -54,6 +54,8 @@ git commit -s -m "docs: 说明……"
 ```
 
 README 里的 additional commercial licensing 只覆盖项目所有者持有的版权；外部贡献不会自动并入。若你的贡献需要单独商业授权，请先联系维护者。
+
+贡献许可路径目前**搁置**（2026-12-19，issue #13）：现行 AGPL-3.0-only + DCO 政策不变。
 
 ## 沟通
 

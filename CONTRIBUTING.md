@@ -34,7 +34,7 @@ pwsh -NoProfile -File .\scripts\three-way.ps1
 pwsh -NoProfile -File .\scripts\sweep.ps1
 ```
 
-CI currently runs on **Windows, Ubuntu, and macOS**.
+**Windows, Ubuntu, and macOS are all officially supported platforms.** Required CI runs the build, tests, formatting, lint and DCO checks on all three; native backend bugs on any platform get normal bug-fix priority (decision #18).
 
 ## Architecture map
 
@@ -48,6 +48,10 @@ crates/henosis/src/lsp.rs / completion.rs / fmt.rs / lint.rs   editor-facing too
 ```
 
 A syntax change is not complete until it is reflected in **parser, formatter, LSP, completion, and linter** and covered by the corpus. See `AGENTS.md` for the repository's engineering rules.
+
+## Packages
+
+"Packages" today means the P1 layer: manifests, directory builds, `@std` modules and package test/build entry points. `[dependencies]` is parsed but not fetched; there is no registry or network package manager. The next agreed step is **local `path` dependencies plus `henosis new`**, after the type and memory work; remote dependencies are a later milestone. See [0032 §9](docs/decisions/0032-package-and-build.md).
 
 ## Pull request checklist
 
@@ -73,7 +77,7 @@ git commit -s -m "docs: explain ..."
 
 The README mentions a separate commercial licensing option. External contributions are **not** automatically included in that option: it applies only to code whose copyright is held by the project owner unless a separate written agreement is made. If that matters for your contribution, contact the maintainer before opening the PR.
 
-We use DCO rather than a CLA to keep the contribution path lightweight. This may be revisited if the project adopts a CLA for commercial relicensing.
+We use DCO rather than a CLA to keep the contribution path lightweight. This may be revisited if the project adopts a CLA for commercial relicensing. The contribution-license path is **deferred** (2026-12-19, issue #13): the current AGPL-3.0-only + DCO policy stands, and external contributions are not automatically included in the commercial option.
 
 ## AI-assisted contributions
 
@@ -82,5 +86,7 @@ AI-assisted work is welcome. You are responsible for understanding the change, i
 ## Communication
 
 Design documents and most internal docs are written in Chinese; English issues and PRs are welcome. The maintainer will translate when needed. Response is best-effort: this is currently a single-maintainer project.
+
+Branch protection currently requires the three platform checks plus DCO and one approving review. Admin bypass remains enabled during the single-maintainer stage; commit signatures are not required. These governance choices are **deferred** (2026-12-19, issue #19) until a second regular maintainer/reviewer joins.
 
 Security reports: **do not open a public issue**. See `SECURITY.md`.
