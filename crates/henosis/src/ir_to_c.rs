@@ -60,6 +60,48 @@ pub(crate) fn is_supported_nullable_map(ty: &Ty) -> bool {
     }
 }
 
+/// n10：作为 Map 值 V 的 Map 形状（只开放一层嵌套）。
+///
+/// 叶子只收 Integer / Text / Boolean：Number 在非可空 Map 上就有既有的字面量
+/// 宽度缺陷（`Map<Text, Number> = {"q": 1}` 两后端都印 `{q: 0.0}`），不能借嵌套
+/// Map 把这条静默错值再放出去；记录 / Json / 列表 / 可空值同样明确拒绝。
+/// 更深一层（`Map<Text, Map<Text, Map<...>>>`）也不在本批。
+pub(crate) fn is_supported_nested_map_value(ty: &Ty) -> bool {
+    match ty {
+        Ty::Int | Ty::Text | Ty::Bool => true,
+        Ty::Map(key, value) => {
+            matches!(key.as_ref(), Ty::Text)
+                && matches!(value.as_ref(), Ty::Int | Ty::Text | Ty::Bool)
+        }
+        _ => false,
+    }
+}
+
+/// n10：嵌套 Map 值槽的 **V 键必须逐项一致** 时的共享报错（C / LLVM 同一段理由）。
+///
+/// 值槽的标签由**实际写入的类型**打，而打印器 / 拆箱按**声明 / 首个 entry 的 V**
+/// 读。一个外层 Map 只能有一个 V：后续 entry 用别的叶子类型装箱，就会按错宽度读
+/// （实测 `{"a": {"b": 1}, "c": {"d": 2.5}}` 在 C 上印 `{a: 0, c: 0}`，
+/// `Map<Text, Map<Text, Text>>` 混进一个整数在 LLVM 上印 `{d: }`）。
+///
+/// 两个后端的键文本不同（C 是 `hi_map#hi_int`，LLVM 是 `hi_map#i64`），
+/// 所以文案里原样带上各自的键，方便定位。
+pub(crate) fn map_value_key_mismatch(context: &str, expected: &str, actual: &str) -> String {
+    format!(
+        "拒绝生成这个{context}：各值槽的 V 必须一致——期望 {expected}，而这里给出的是 {actual}。\
+         值槽标签按实际类型打，打印 / 拆箱却按声明的 V 读；不一致会按错宽度读值（静默错值）。\
+         请让所有 Map 值使用同一种叶子类型（Integer / Text / Boolean）。"
+    )
+}
+
+/// n10：嵌套 Map 的 V 不是「一层、Integer / Text / Boolean 叶子」时的共享报错。
+pub(crate) fn nested_map_value_unsupported(actual: &str) -> String {
+    format!(
+        "拒绝生成嵌套 Map 的值：只支持一层 Map<Text, Map<Text, Integer|Text|Boolean>>；收到 {actual}。\
+         Number / 记录 / Json / 更深嵌套 / 内层空 Map / 混合值型都不在本批。"
+    )
+}
+
 /// 声明类型里的 Map 值类型 V —— **可空 Map** 与裸 Map 都拆得出 V。
 /// Map 的 V 不进 C 布局；打印 / 比较 / 拆箱都要从声明处取它。
 pub(crate) fn map_value_ty_of(ty: &Ty) -> Option<&Ty> {
@@ -224,6 +266,8 @@ pub(crate) enum MapValueKind {
     Text,
     Json,
     Record,
+    /// n10：V 本身是 `Map<Text, Map<Text, Integer|Text|Boolean>>` 的内层 Map。
+    Map,
 }
 
 impl MapValueKind {
@@ -236,6 +280,7 @@ impl MapValueKind {
             MapValueKind::Text => "Text",
             MapValueKind::Json => "Json",
             MapValueKind::Record => "记录",
+            MapValueKind::Map => "Map",
         }
     }
 }
@@ -404,6 +449,12 @@ pub(crate) fn map_value_kind(ty: &Ty) -> Option<MapValueKind> {
         Ty::Named(_) => Some(MapValueKind::Record),
         // `T?` 按内层类型表示（与 `ctype` 的 `Ty::Nullable` 分支同口径）。
         Ty::Nullable(inner) => map_value_kind(inner),
+        // n10：Map 值 = Map（只有一层，叶子 = Integer / Text / Boolean）。
+        Ty::Map(key, value)
+            if matches!(key.as_ref(), Ty::Text) && is_supported_nested_map_value(value) =>
+        {
+            Some(MapValueKind::Map)
+        }
         _ => None,
     }
 }
@@ -1306,7 +1357,9 @@ impl Generator {
             // n08：函数返回可空 Map（`-> Map<Text, V>?`）时同样登记 V——打印返回值
             // 要按 V 选值槽打印器。
             if let Some(value) = map_value_ty_of(&function.ret) {
-                let value_ty = self.param_ctype(value.clone());
+                let value_ty = self
+                    .map_value_ctype_of_ty(value)
+                    .unwrap_or_else(|| self.param_ctype(value.clone()));
                 self.fn_map_values.insert(function.name.clone(), value_ty);
             }
         }
@@ -3546,48 +3599,61 @@ impl Generator {
                 // n08：可空 Map 的结构相等（null 只等于 null；有值按 hi_map_equal 逐位置比）。
                 // 同一份运行时入口形参拆成标量字段（0019），两个后端共用。
                 if matches!(op, BinOp::Eq | BinOp::Ne) {
-                    if let (Some(left_ty), Some(right_ty)) =
-                        (self.value_ctype_opt(left), self.value_ctype_opt(right))
-                    {
-                        if left_ty == "hi_opt_map" && right_ty == "hi_opt_map" {
-                            let left_code = self.emit_value(left)?;
-                            let right_code = self.emit_value(right)?;
-                            let lh = self.fresh_temp();
-                            let rh = self.fresh_temp();
-                            let call = format!(
-                                "({{ hi_opt_map {lh} = {left_code}; hi_opt_map {rh} = {right_code}; hi_opt_map_equal_fields({lh}.has, {lh}.value.len, {lh}.value.keys, {lh}.value.values, {rh}.has, {rh}.value.len, {rh}.value.keys, {rh}.value.values); }})"
-                            );
-                            return Ok(match op {
-                                BinOp::Eq => format!("({call} != 0)"),
-                                _ => format!("({call} == 0)"),
-                            });
-                        }
+                    // n10：`Map<Text, Map<…>>.get` 的发射形态是裸 hi_map，但语义是
+                    // `Map<Text, V>?`（hi_opt_map）。判据用「语义是可选 Map」，求值
+                    // 走 `emit_optional_map_operand`（裸载荷形态重新构造 has + 载荷）。
+                    let left_opt_map = self.expr_is_optional_map(left);
+                    let right_opt_map = self.expr_is_optional_map(right);
+                    if left_opt_map && right_opt_map {
+                        let left_code = self.emit_optional_map_operand(left)?;
+                        let right_code = self.emit_optional_map_operand(right)?;
+                        let lh = self.fresh_temp();
+                        let rh = self.fresh_temp();
+                        let call = format!(
+                            "({{ hi_opt_map {lh} = {left_code}; hi_opt_map {rh} = {right_code}; hi_opt_map_equal_fields({lh}.has, {lh}.value.len, {lh}.value.keys, {lh}.value.values, {rh}.has, {rh}.value.len, {rh}.value.keys, {rh}.value.values); }})"
+                        );
+                        return Ok(match op {
+                            BinOp::Eq => format!("({call} != 0)"),
+                            _ => format!("({call} == 0)"),
+                        });
                     }
                 }
                 // n08：可空 Map 与非空同类 Map（`r.m == { "a": 1 }` / `{} == r.m`）。
                 if matches!(op, BinOp::Eq | BinOp::Ne) {
-                    if let (Some(left_ty), Some(right_ty)) =
-                        (self.value_ctype_opt(left), self.value_ctype_opt(right))
-                    {
-                        let opt_left = match (left_ty.as_str(), right_ty.as_str()) {
-                            ("hi_opt_map", "hi_map") => Some(true),
-                            ("hi_map", "hi_opt_map") => Some(false),
-                            _ => None,
+                    let left_opt_map = self.expr_is_optional_map(left);
+                    let right_opt_map = self.expr_is_optional_map(right);
+                    let left_plain_map = !left_opt_map
+                        && self.value_ctype_opt(left).as_deref() == Some("hi_map");
+                    let right_plain_map = !right_opt_map
+                        && self.value_ctype_opt(right).as_deref() == Some("hi_map");
+                    let opt_left = if left_opt_map && right_plain_map {
+                        Some(true)
+                    } else if right_opt_map && left_plain_map {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    if let Some(opt_left) = opt_left {
+                        let l = if left_opt_map {
+                            self.emit_optional_map_operand(left)?
+                        } else {
+                            self.emit_value(left)?
                         };
-                        if let Some(opt_left) = opt_left {
-                            let l = self.emit_value(left)?;
-                            let r = self.emit_value(right)?;
-                            let oh = self.fresh_temp();
-                            let ph = self.fresh_temp();
-                            let (opt_code, plain_code) = if opt_left { (l, r) } else { (r, l) };
-                            let call = format!(
-                                "({{ hi_opt_map {oh} = {opt_code}; hi_map {ph} = {plain_code}; hi_opt_map_equal_fields({oh}.has, {oh}.value.len, {oh}.value.keys, {oh}.value.values, 1, {ph}.len, {ph}.keys, {ph}.values); }})"
-                            );
-                            return Ok(match op {
-                                BinOp::Eq => format!("({call} != 0)"),
-                                _ => format!("({call} == 0)"),
-                            });
-                        }
+                        let r = if right_opt_map {
+                            self.emit_optional_map_operand(right)?
+                        } else {
+                            self.emit_value(right)?
+                        };
+                        let oh = self.fresh_temp();
+                        let ph = self.fresh_temp();
+                        let (opt_code, plain_code) = if opt_left { (l, r) } else { (r, l) };
+                        let call = format!(
+                            "({{ hi_opt_map {oh} = {opt_code}; hi_map {ph} = {plain_code}; hi_opt_map_equal_fields({oh}.has, {oh}.value.len, {oh}.value.keys, {oh}.value.values, 1, {ph}.len, {ph}.keys, {ph}.values); }})"
+                        );
+                        return Ok(match op {
+                            BinOp::Eq => format!("({call} != 0)"),
+                            _ => format!("({call} == 0)"),
+                        });
                     }
                 }
                 // **记录列表的结构相等**（`[Inner(v:1)] == [Inner(v:1)]`）：
@@ -3655,6 +3721,14 @@ impl Generator {
                                     return Err(format!(
                                         "ir_to_c 还不能比较值类型为记录（{value_ty}）的 Map：\
                                          值槽里是装箱指针，直接比指针会静默给出错误的相等结果"
+                                    ));
+                                }
+                                // n10：Map 值同样是「装箱指针 + 标签 5」——直接走
+                                // hi_map_equal → hi_val_slot_equal 的 default 分支会比指针。
+                                // 逐 V 的比较器本批没做，明确拒绝（三路同一类报错，不静默）。
+                                if matches!(ValueKey::parse(&value_ty), ValueKey::Map(_)) {
+                                    return Err(format!(
+                                        "ir_to_c 还不能比较值类型为 Map（{value_ty}）的 Map：值槽里是装箱指针，直接比指针会静默给出错误的相等结果"
                                     ));
                                 }
                             }
@@ -7828,10 +7902,10 @@ impl Generator {
             // 字面量：值的形态决定 V（与旧路径同一套判定：必须同为一种类型）
             Value::Map { entries, .. } => {
                 let (_, first) = entries.first()?;
-                let ty = self.value_ctype_opt(first)?;
+                let ty = self.map_value_key_of_value(first)?;
                 if entries
                     .iter()
-                    .any(|(_, value)| self.value_ctype_opt(value).as_deref() != Some(ty.as_str()))
+                    .any(|(_, value)| self.map_value_key_of_value(value).as_deref() != Some(ty.as_str()))
                 {
                     return None;
                 }
@@ -7856,6 +7930,21 @@ impl Generator {
                     return None;
                 };
                 self.closure_ret_types.get(&id.0).cloned()
+            }
+            // n10：`Map<Text, V>.get(k)` 命中时给出 V。V 本身是 Map 时，
+            // 结果（可选 Map）的载荷 V 是内层 V（剥掉一层 `hi_map#`）。
+            Value::Call {
+                callee: Callee::Method(method),
+                recv: Some(receiver),
+                ..
+            } if crate::overload::same_fn_name(method, "get")
+                && self.value_ctype_opt(receiver).as_deref() == Some("hi_map") =>
+            {
+                let value = self.map_value_of(receiver)?;
+                match ValueKey::parse(&value) {
+                    ValueKey::Map(inner) => Some(inner.text()),
+                    _ => None,
+                }
             }
             // n08：用户类 / 记录方法返回 Map?（或 Map）时，V 在 MethodPlan 的 ret_ty 上。
             // 缺这一支时 `print(b.get())` 与 `let g = b.get(); print(g)` 拿不到 V。
@@ -8302,7 +8391,9 @@ impl Generator {
                 .and_then(map_value_ty_of)
                 .cloned()
             {
-                Some(inner) => Some(self.param_ctype(inner)),
+                Some(inner) => self
+                    .map_value_ctype_of_ty(&inner)
+                    .or_else(|| Some(self.param_ctype(inner))),
                 None => self.map_values.get(&slot.0).cloned(),
             },
             other => self.map_value_of(other),
@@ -8608,12 +8699,22 @@ impl Generator {
     /// 一个 C 类型名 → Map 值类别。`box_value` / `unbox_value` / 值打印器 /
     /// `values()` 的列表形态都从这里分派，不各写一张 if 链。
     fn map_value_kind_of_ctype(&self, ctype: &str) -> Result<MapValueKind, String> {
-        // **先按唯一的一份键语法解析**（见 `ValueKey`）：本函数只答「V 是哪种标量 /
-        // 记录 / Json」——容器键（`hi_map#…` / `hi_list#…`）不是 V 类别，明确拒绝。
+        // **先按唯一的一份键语法解析**（见 `ValueKey`）：本函数答「V 是哪种标量 /
+        // 记录 / Json / 一层嵌套 Map」——更深的键与列表键明确拒绝。
         let key = ValueKey::parse(ctype);
         let ValueKey::Scalar(ctype) = &key else {
+            // n10：`hi_map#<叶子>`，叶子只收 Integer / Text / Boolean（与共享
+            // `is_supported_nested_map_value` 同一集合）。
+            if let ValueKey::Map(inner) = &key {
+                if let ValueKey::Scalar(leaf) = &**inner {
+                    let bare: String = leaf.chars().filter(|c| !c.is_whitespace()).collect();
+                    if matches!(bare.as_str(), "hi_int" | "constchar*" | "int") {
+                        return Ok(MapValueKind::Map);
+                    }
+                }
+            }
             return Err(format!(
-                "ir_to_c 暂不支持作为 Map 值的类型 {}（只支持 Integer / Number / Boolean / Text / 记录 / Json）",
+                "ir_to_c 暂不支持作为 Map 值的类型 {}（只支持 Integer / Number / Boolean / Text / 记录 / Json，以及一层嵌套 Map<Text, Map<Text, Integer|Text|Boolean>>）",
                 key.text()
             ));
         };
@@ -8650,6 +8751,44 @@ impl Generator {
                 "hi_int" => None,
                 other => Some(other.to_string()),
             },
+            // n10：V 本身是 Map，键要带上内层 V（`hi_map#<内层键>`）。
+            MapValueKind::Map => self.map_value_key_of_ty(ty),
+        }
+    }
+
+    /// n10：把一个**已判为受支持**的 V `Ty` 编成值键文本（`Integer` → `hi_int`，
+    /// `Map<Text, Integer>` → `hi_map#hi_int`）。只服务 Map 值 = Map 的一层嵌套；
+    /// 叶子由调用方用 `is_supported_nested_map_value` 收窄。
+    fn map_value_key_of_ty(&self, ty: &Ty) -> Option<String> {
+        match ty {
+            Ty::Int => Some("hi_int".to_string()),
+            Ty::Text => Some("const char*".to_string()),
+            Ty::Bool => Some("int".to_string()),
+            Ty::Map(key, value)
+                if matches!(key.as_ref(), Ty::Text)
+                    && matches!(value.as_ref(), Ty::Int | Ty::Text | Ty::Bool) =>
+            {
+                Some(format!("hi_map#{}", self.map_value_key_of_ty(value)?))
+            }
+            _ => None,
+        }
+    }
+
+    /// n10：一个值作为「Map 的 V」时的键（`hi_map#<内层键>` 或标量 ctype）。
+    /// 不是 Map 的值返回其普通 ctype；Map 值返回它自己的 V 键（内层 Map 再套一层）。
+    fn map_value_key_of_value(&self, value: &Value) -> Option<String> {
+        let ctype = self.value_ctype_opt(value)?;
+        if ctype == "hi_map" {
+            let inner = self.map_value_of(value)?;
+            // 只放行一层叶子（Integer / Text / Boolean）；更深 / Number / 记录 / Json
+            // 一律返回 None → 上层明确报错（不生成按错宽度读的 C）。
+            if matches!(inner.as_str(), "hi_int" | "const char*" | "int") {
+                Some(format!("hi_map#{inner}"))
+            } else {
+                None
+            }
+        } else {
+            Some(ctype)
         }
     }
 
@@ -8671,6 +8810,14 @@ impl Generator {
                 let holder = self.fresh_temp();
                 Ok(format!(
                     "({{ {ctype} {holder} = {expr}; (hi_val){{ 5, 0, 0.0, hi_record_box(sizeof({ctype}), &{holder}) }}; }})"
+                ))
+            }
+            // n10：Map 值也按「堆副本指针 + 标签 5」装箱（与记录同一条表示；
+            // hi_val 结构不变，内层 V 由键 `hi_map#…` 在生成期携带）。
+            MapValueKind::Map => {
+                let holder = self.fresh_temp();
+                Ok(format!(
+                    "({{ hi_map {holder} = {expr}; (hi_val){{ 5, 0, 0.0, hi_record_box(sizeof(hi_map), &{holder}) }}; }})"
                 ))
             }
         }
@@ -8825,6 +8972,14 @@ impl Generator {
                     "({{ void *{object} = hi_val_obj_of(&({holder})); {ctype} {slot} = {object} ? *(const {ctype} *){object} : ({ctype}){{0}}; {slot}; }})"
                 ))
             }
+            // n10：Map 值的拆箱——槽里是指向 hi_map 副本的指针，缺失给零值。
+            MapValueKind::Map => {
+                let object = self.fresh_temp();
+                let slot = self.fresh_temp();
+                Ok(format!(
+                    "({{ void *{object} = hi_val_obj_of(&({holder})); hi_map {slot} = {object} ? *(const hi_map *){object} : (hi_map){{0, 0, 0}}; {slot}; }})"
+                ))
+            }
         }
     }
 
@@ -8965,29 +9120,40 @@ impl Generator {
             return Ok(name.clone());
         }
         let name = format!("hi_valprint_{}", self.val_printers.len());
-        // 键语法只有一份（见 `ValueKey`）：值槽打印器只认**标量 / 记录 / Json** 的
-        // 键——容器键（`hi_map#…` / `hi_list#…`）不是值槽里的东西，明确拒绝。
-        let ValueKey::Scalar(ctype) = ValueKey::parse(ctype) else {
-            return Err(format!(
-                "ir_to_c 暂不支持打印值为 {ctype} 的 Map（只支持 Integer / Number / Boolean / Text / 记录）"
-            ));
-        };
-        let body = match ctype.as_str() {
-            "hi_int" => "    hi_print_int(v->i);".to_string(),
-            "hi_float" => "    hi_print_float(v->f);".to_string(),
-            "int" => "    hi_print_bool((int)v->i);".to_string(),
-            "const char*" => "    hi_print_str(hi_val_text_of(v));".to_string(),
-            // Json 是运行时句柄：打印函数来自原生模块（与旧路径同一入口）。
-            "hi_json*" | "hi_json *" => {
-                self.used_native = true;
-                "    hi_print_json_value((hi_json *)v->p);".to_string()
+        // **先登记名字再生成函数体**：Map 值（n10）的打印器会递归要内层 V 的打印器，
+        // 先登记才不会让内外两层抢到同一个 `hi_valprint_N` 编号。
+        self.val_printers.insert(ctype.to_string(), name.clone());
+        // 键语法只有一份（见 `ValueKey`）：值槽打印器认标量 / 记录 / Json，
+        // 也认一层嵌套的 `hi_map#<叶子键>`（n10）。更深的容器键仍明确拒绝。
+        let body = match ValueKey::parse(ctype) {
+            ValueKey::Map(inner) => {
+                let printer = self.val_printer(&inner.text())?;
+                format!(
+                    "    hi_map m = *(const hi_map *)v->p;\n    hi_print_map_fields(m.len, m.keys, m.values, {printer});"
+                )
             }
-            other if self.record_layouts.iter().any(|(name, _)| name == other) => {
-                format!("    hi_print_{other}(*(const {other} *)v->p);")
-            }
-            other => {
+            ValueKey::Scalar(text) => match text.as_str() {
+                "hi_int" => "    hi_print_int(v->i);".to_string(),
+                "hi_float" => "    hi_print_float(v->f);".to_string(),
+                "int" => "    hi_print_bool((int)v->i);".to_string(),
+                "const char*" => "    hi_print_str(hi_val_text_of(v));".to_string(),
+                // Json 是运行时句柄：打印函数来自原生模块（与旧路径同一入口）。
+                "hi_json*" | "hi_json *" => {
+                    self.used_native = true;
+                    "    hi_print_json_value((hi_json *)v->p);".to_string()
+                }
+                other if self.record_layouts.iter().any(|(name, _)| name == other) => {
+                    format!("    hi_print_{other}(*(const {other} *)v->p);")
+                }
+                other => {
+                    return Err(format!(
+                        "ir_to_c 暂不支持打印值为 {other} 的 Map（只支持 Integer / Number / Boolean / Text / 记录 / 一层嵌套 Map）"
+                    ))
+                }
+            },
+            ValueKey::List(_) => {
                 return Err(format!(
-                    "ir_to_c 暂不支持打印值为 {other} 的 Map（只支持 Integer / Number / Boolean / Text / 记录）"
+                    "ir_to_c 暂不支持打印值为 {ctype} 的 Map（列表值不在本批）"
                 ))
             }
         };
@@ -8997,7 +9163,6 @@ impl Generator {
             .push(format!("static void {name}(const hi_val *v);"));
         self.val_printer_defs
             .push(format!("static void {name}(const hi_val *v) {{\n{body}\n}}\n"));
-        self.val_printers.insert(ctype.to_string(), name.clone());
         Ok(name)
     }
 
@@ -10240,13 +10405,50 @@ impl Generator {
                         "ir_to_c 的 Map<Text, Json>.values() 没有对应的列表类型（见 map.md「原生后端边界」）"
                             .to_string(),
                     ),
+                    // n10：Map 值没有对应的列表表示（List<Map<…>> 的 V 不进 C 布局）。
+                    // 不猜一个；明确拒绝。
+                    MapValueKind::Map => Err(
+                        "ir_to_c 的 Map<Text, Map<…>>.values() 尚未支持：Map 值的列表没有对应的元素打印器 / 比较器（拒绝生成，不给错值）"
+                            .to_string(),
+                    ),
                 }
             }
-            "entries" => Ok(format!(
-                "(hi_entries){{ {holder}.len, {holder}.keys, {holder}.values }}"
-            )),
+            "entries" => {
+                if self
+                    .require_map_value(receiver, method)
+                    .ok()
+                    .is_some_and(|key| matches!(ValueKey::parse(&key), ValueKey::Map(_)))
+                {
+                    return Err(
+                        "ir_to_c 的 Map<Text, Map<…>>.entries() 尚未支持：MapEntry.value 的 Map 拆箱 / 比较 / 打印本批未覆盖（拒绝生成，不给错值）"
+                            .to_string(),
+                    );
+                }
+                Ok(format!(
+                    "(hi_entries){{ {holder}.len, {holder}.keys, {holder}.values }}"
+                ))
+            }
             "set" => {
                 let value_ty = self.require_map_value(receiver, method)?;
+                // n10：`.set` 的实参若是 Map（或接收者的 V 是 Map），同样必须
+                // 「实际 V 键 == 接收者的 V 键」；否则值槽按实参叶子打标签、按
+                // 接收者 V 读，静默错值（实测 Integer 嵌套 Map 塞 Text 值印 0）。
+                let expected_is_map = matches!(ValueKey::parse(&value_ty), ValueKey::Map(_));
+                let argument_is_map = args
+                    .get(1)
+                    .map(|argument| self.value_ctype_opt(&argument.value).as_deref() == Some("hi_map"))
+                    .unwrap_or(false);
+                if expected_is_map || argument_is_map {
+                    let Some(argument) = args.get(1) else {
+                        return Err("Map.set 需要键与值（m.set(key:, value:)）".to_string());
+                    };
+                    let actual = self.map_value_key_of_value(&argument.value).ok_or_else(|| {
+                        nested_map_value_unsupported("Map.set 实参 Map 的 V")
+                    })?;
+                    if actual != value_ty {
+                        return Err(map_value_key_mismatch(" Map.set 调用", &value_ty, &actual));
+                    }
+                }
                 let boxed = self.box_value(&value_ty, arg1)?;
                 let out_len = self.fresh_temp();
                 let out_keys = self.fresh_temp();
@@ -10266,6 +10468,12 @@ impl Generator {
             }
             "mapValues" => {
                 let value_ty = self.require_map_value(receiver, method)?;
+                if matches!(ValueKey::parse(&value_ty), ValueKey::Map(_)) {
+                    return Err(
+                        "ir_to_c 的 Map<Text, Map<…>>.mapValues() 尚未支持：Map 值槽的桥接（拆箱 / 装箱 / 比较）本批未覆盖（拒绝生成，不给错值）"
+                            .to_string(),
+                    );
+                }
                 let Some(argument) = args.first() else {
                     return Err("mapValues 需要一个 lambda 实参".to_string());
                 };
@@ -10345,7 +10553,16 @@ impl Generator {
             "has" | "contains" | "isEmpty" => Some("int".to_string()),
             // `get` 在 C 侧**直接给出 V**（缺失即 V 的零值），`??` 由
             // `emit_value` 的语句表达式承载「是否命中」（见那里的 Map.get 分支）。
-            "get" => self.map_value_of(receiver),
+            "get" => {
+                let key = self.map_value_of(receiver)?;
+                // n10：V 的键是 `hi_map#…` 时，拆箱后的 C 值类型是 `hi_map`；
+                // 其他键本身就是载荷 ctype。
+                Some(match ValueKey::parse(&key) {
+                    ValueKey::Map(_) => "hi_map".to_string(),
+                    ValueKey::Scalar(text) => text,
+                    ValueKey::List(container) => container,
+                })
+            }
             "values" => {
                 let value_ty = self.map_value_of(receiver)?;
                 match self.map_value_kind_of_ctype(&value_ty).ok()? {
@@ -10354,6 +10571,7 @@ impl Generator {
                     MapValueKind::Record => Some("hi_rlist".to_string()),
                     MapValueKind::Num | MapValueKind::Bool => Some("hi_vlist".to_string()),
                     MapValueKind::Json => None,
+                    MapValueKind::Map => None,
                 }
             }
             "set" | "remove" | "mapValues" => Some("hi_map".to_string()),
@@ -11265,11 +11483,39 @@ impl Generator {
             "const char*" => Some("hi_opt_str".to_string()),
             "hi_float" => Some("hi_opt_float".to_string()),
             "int" => Some("hi_opt_bool".to_string()),
-            // n08：V 本身是 Map 时，.get() 的语言层结果是 Map?（n10 的嵌套 Map 值
-            // 会走到这一行；本批只把可选聚合的一格补上，不改 map_value_kind）。
-            "hi_map" => Some("hi_opt_map".to_string()),
+            // n10：V 本身是 Map<Text, 叶子> 时，.get() 的语言层结果是 Map?（载荷 Map
+            // 的 V 是那个叶子）。键形如 `hi_map#hi_int`；只认受支持的叶子集合，
+            // 与 `is_supported_nullable_map` 同一份。
+            key => {
+                if let ValueKey::Map(inner) = ValueKey::parse(key) {
+                    if let ValueKey::Scalar(leaf) = &*inner {
+                        let bare: String = leaf.chars().filter(|c| !c.is_whitespace()).collect();
+                        if matches!(bare.as_str(), "hi_int" | "constchar*" | "int") {
+                            return Some("hi_opt_map".to_string());
+                        }
+                    }
+                }
+                None
+            }
             // 记录 / Json 的 V 还没有可选聚合表示：明确落 None，不猜一个 hi_opt_int。
-            _ => None,
+        }
+    }
+
+    /// n10：这个表达式在语言层的类型是不是 `Map<Text, V>?`（含 `Map<Text, Map<…>>.get`
+    /// 那种「发射形态是裸载荷 hi_map、语义却是可选 Map」的形态）。
+    fn expr_is_optional_map(&self, value: &Value) -> bool {
+        self.value_ctype_opt(value).as_deref() == Some("hi_opt_map")
+            || self.value_optional_ctype(value).as_deref() == Some("hi_opt_map")
+    }
+
+    /// n10：把一个「可选 Map 语义」的表达式求成 `hi_opt_map` 聚合。
+    /// 槽 / 字段 / 可空值本身已是聚合 → 直接 `emit_value`；`Map.get` 的裸载荷
+    /// 形态 → 走 `emit_option_value` 重新构造「命中标志 + 载荷」。
+    fn emit_optional_map_operand(&mut self, value: &Value) -> Result<String, String> {
+        if self.value_ctype_opt(value).as_deref() == Some("hi_opt_map") {
+            self.emit_value(value)
+        } else {
+            self.emit_option_value(value, "hi_opt_map")
         }
     }
 
@@ -12370,13 +12616,45 @@ impl Generator {
                 "({{ hi_val *{pool} = hi_vals(0); (hi_map){{ 0, 0, {pool} }}; }})"
             ));
         };
-        let value_ty = self.value_ctype(first_value)?;
+        // n10：entry 值是 Map 字面量时，`value_ctype` 只能给出裸 `hi_map`（说不
+        // 出内层 V）；V 键要带上内层类型（`hi_map#<叶子键>`），否则 box_value
+        // 无法把一个 Map 正确装进值槽。
+        //
+        // **每一层 Map 只能有一个 V**：首个 entry 定了键之后，后续 entry 必须用
+        // 同一个键（同一叶子）；否则标签按实际类型打、打印器按首个 V 读，会静默错值。
+        // 校验只在「值涉及 Map」时启用——标量 Map 的既有混型行为不在本批扩大。
+        let expected_is_map = self.value_ctype_opt(first_value).as_deref() == Some("hi_map");
+        let expected_key = if expected_is_map {
+            Some(self.map_value_key_of_value(first_value).ok_or_else(|| {
+                nested_map_value_unsupported("首项内层 Map 的 V 不是受支持叶子")
+            })?)
+        } else {
+            None
+        };
+        let value_ty = match &expected_key {
+            Some(key) => key.clone(),
+            None => self
+                .value_ctype(first_value)
+                .unwrap_or_else(|_| "hi_map".to_string()),
+        };
         let mut keys = Vec::new();
         let mut values = Vec::new();
-        for (key, value) in entries {
+        for (index, (key, value)) in entries.iter().enumerate() {
             match key {
                 Value::Literal(Literal::Text(text)) => keys.push(Self::escape_c(text)),
                 other => return Err(format!("ir_to_c 尚未支持该 Map 键形态：{other:?}")),
+            }
+            // n10：逐项核对「实际 V 键 == 期望 V 键」。值涉及 Map 时（本项是 Map，
+            // 或期望是 Map）不相等就明确拒绝；标量 ↔ 标量的既有混型不在此列。
+            let entry_is_map = self.value_ctype_opt(value).as_deref() == Some("hi_map");
+            if entry_is_map || expected_is_map {
+                let actual = self.map_value_key_of_value(value).ok_or_else(|| {
+                    nested_map_value_unsupported(&format!("第 {} 项的 Map 值 V", index + 1))
+                })?;
+                let expected = expected_key.as_deref().unwrap_or("（非 Map）");
+                if actual != expected {
+                    return Err(map_value_key_mismatch(" Map 字面量", expected, &actual));
+                }
             }
             // 每一项都按**同一个 V** 装箱：V 的标签由静态类型写死（见 map.md）。
             let rendered = self.emit_value(value)?;
@@ -13552,6 +13830,9 @@ impl Generator {
             // `List<Json>` 的既有产物仍是整数列表（`list_kind` 不认 Json，落到
             // 整数那一支）；保持同形，改它属于另一件事。
             MapValueKind::Int | MapValueKind::Json => "hi_ilist",
+            // n10：Map 元素的列表在签名侧沿用既有行为（字面量侧由 list_ctype 判
+            // 成 hi_rlist）；这里不借新变体顺带改 List<Map> 的签名口径。
+            MapValueKind::Map => return None,
         })
     }
 
@@ -13882,6 +14163,15 @@ impl Generator {
                 "ir_to_c 无法判断与 null 比较的那个值的 C 类型：{other:?}"
             ));
         };
+        // n10：`Map<Text, Map<…>>.get` 的发射形态是裸 hi_map，语义却是
+        // `Map<Text, V>?`（hi_opt_map）。判空要看可选语义 → 构造 has + 载荷。
+        let optional_map_get = ty != "hi_opt_map"
+            && self.value_optional_ctype(other).as_deref() == Some("hi_opt_map");
+        let ty = if optional_map_get {
+            "hi_opt_map".to_string()
+        } else {
+            ty
+        };
         // `Json?` 的判空：缺席用**空指针**表示（见 `emit_call` 的 `at` 分支）。
         // 与 `Json.Constants.Null` 的真实节点不冲突——后者是非空指针，比较结果是
         // 「不是 null」，与解释器 `Value::Json(Json::Null) is null == false` 一致。
@@ -13899,7 +14189,11 @@ impl Generator {
         let Some(has) = Self::optional_has_fn(&ty) else {
             return Err(format!("ir_to_c 没有 {ty} 的判空入口"));
         };
-        let code = self.emit_value(other)?;
+        let code = if optional_map_get {
+            self.emit_option_value(other, "hi_opt_map")?
+        } else {
+            self.emit_value(other)?
+        };
         let wanted = if op == BinOp::Eq { 0 } else { 1 };
         // 用运行时的判空入口，不拼 `({ … })` 语句表达式：那是 GNU 扩展，
         // 放进外来 API 的实参位置时 clang 会拒绝（`hi_print_bool(({ … }))`）。

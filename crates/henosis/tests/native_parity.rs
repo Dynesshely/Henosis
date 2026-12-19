@@ -6639,3 +6639,114 @@ fn optional_map_nonslot_receiver_methods_run_three_way() {
         OPTIONAL_MAP_NONSLOT_RECEIVER_METHODS,
     );
 }
+
+/// n10（parity 基线 `matrix2/n10-nested-map-value`）：Map 值 = Map 的原文。
+/// 修正前两后端都在 `map_value_kind` 处报「暂不支持作为 Map 值的类型 hi_map」；
+/// n10 之后三路都必须输出 `{a: {b: 1}}`。
+#[test]
+fn nested_map_probe_runs_three_way() {
+    let src = "let m: Map<Text, Map<Text, Integer>> = { \"a\": { \"b\": 1 } }\nprint(m)\n";
+    let expected = henosis::eval::run(src).expect("解释器执行失败");
+    assert_eq!(expected, "{a: {b: 1}}\n", "n10 探针的解释器基准变了");
+    run_three_way("n10-nested-map-value", src);
+}
+
+/// n10：嵌套 Map 值的打印 / `.length` / `.get` / `??` / 可选 `.get` 结果的
+/// 相等与判空 / 插值——即设计报告 §1.4 的 `s4` 与 `nested_map_ops_three_way`。
+const NESTED_MAP_OPS: &str = r#"let m: Map<Text, Map<Text, Integer>> = { "a": { "b": 1 }, "c": { "d": 2 } }
+print(m)
+print(m.length)
+print(m.get(key: "a"))
+print(m.get(key: "z"))
+let inner = m.get(key: "a") ?? {}
+print(inner)
+print(m.get(key: "z") ?? {"c": 2})
+let g = m.get(key: "c")
+print(g)
+if g is not null { print(g.length) }
+print(g == null)
+print(m.get(key: "a") == m.get(key: "a"))
+print(m.get(key: "a") == m.get(key: "z"))
+print(m.get(key: "a") != null)
+print(m.get(key: "a") == {"b": 1})
+print(m.get(key: "z") == {})
+print("g={g}")
+"#;
+
+#[test]
+fn nested_map_ops_run_three_way() {
+    let expected = henosis::eval::run(NESTED_MAP_OPS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "{a: {b: 1}, c: {d: 2}}\n2\n{b: 1}\nnull\n{b: 1}\n{c: 2}\n{d: 2}\n1\nfalse\ntrue\nfalse\ntrue\ntrue\nfalse\ng={d: 2}\n",
+        "嵌套 Map 取值 / 相等 / 插值的解释器基准变了"
+    );
+    run_three_way("nested-map-ops", NESTED_MAP_OPS);
+}
+
+/// n10：记录字段 / 函数形参与返回 / `.set` / 叶子类型 Text 与 Boolean / 空外层 Map。
+const NESTED_MAP_RECORDS_AND_FUNCTIONS: &str = r#"record R { m: Map<Text, Map<Text, Integer>> }
+let r = R(m: {"a": {"b": 1}, "c": {"d": 2}})
+print(r)
+print(r.m)
+print(r.m.get(key: "a"))
+fn wrap() -> Map<Text, Map<Text, Integer>> { return {"x": {"y": 7}} }
+print(wrap())
+print(wrap().get(key: "x"))
+fn getM(m: Map<Text, Map<Text, Integer>>) -> Map<Text, Map<Text, Integer>> { return m }
+let mm = getM(r.m)
+print(mm.get(key: "a"))
+let m2 = r.m.set(key: "d", value: {"e": 5})
+print(m2)
+print(m2.get(key: "d") ?? {})
+print(m2.length)
+let t: Map<Text, Map<Text, Text>> = {"a": {"b": "hi"}}
+print(t)
+print(t.get(key: "a"))
+let b: Map<Text, Map<Text, Boolean>> = {"a": {"b": true, "c": false}}
+print(b)
+print(b.get(key: "a"))
+let e: Map<Text, Map<Text, Integer>> = {}
+print(e)
+"#;
+
+#[test]
+fn nested_map_records_and_functions_run_three_way() {
+    let expected =
+        henosis::eval::run(NESTED_MAP_RECORDS_AND_FUNCTIONS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "R { m: {a: {b: 1}, c: {d: 2}} }\n{a: {b: 1}, c: {d: 2}}\n{b: 1}\n{x: {y: 7}}\n{y: 7}\n{b: 1}\n{a: {b: 1}, c: {d: 2}, d: {e: 5}}\n{e: 5}\n3\n{a: {b: hi}}\n{b: hi}\n{a: {b: true, c: false}}\n{b: true, c: false}\n{}\n",
+        "嵌套 Map 记录字段 / 函数返回 / set 的解释器基准变了"
+    );
+    run_three_way(
+        "nested-map-records-and-functions",
+        NESTED_MAP_RECORDS_AND_FUNCTIONS,
+    );
+}
+
+/// n10-review 次要项：显式标注的 `List<Map<Text, Map<Text, Integer>>>` 字面量
+/// （元素是 Map 槽，不是映射字面量）——C 早就能跑，LLVM 曾在 `emit_list` 把
+/// `%hi_map` 当 `i64` 报「不支持的类型转换」。同步补齐后三路一致，
+/// 覆盖列表打印 / 长度 / 下标 / 下标元素上继续 `.get`。
+const NESTED_MAP_LISTS: &str = r#"let m: Map<Text, Map<Text, Integer>> = {"a": {"b": 1}}
+let xs: List<Map<Text, Map<Text, Integer>>> = [m]
+print(xs)
+print(xs.length)
+print(xs[0])
+print(xs[0].get(key: "a"))
+let ys = [{"a": {"b": 2}}]
+print(ys)
+print(ys[0])
+"#;
+
+#[test]
+fn nested_map_in_explicit_list_runs_three_way() {
+    let expected = henosis::eval::run(NESTED_MAP_LISTS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "[{a: {b: 1}}]\n1\n{a: {b: 1}}\n{b: 1}\n[{a: {b: 2}}]\n{a: {b: 2}}\n",
+        "List<Map<…>> 的解释器基准变了"
+    );
+    run_three_way("nested-map-lists", NESTED_MAP_LISTS);
+}

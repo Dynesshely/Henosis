@@ -1296,6 +1296,70 @@ fn optional_scalar_list_unsupported_payloads_are_rejected_by_both_backends() {
         assert_both_backends_reject(name, src, needle);
     }
 }
+
+/// n10-review 阻塞项：嵌套 Map 的 **V 必须逐项一致**。
+///
+/// 值槽标签按实际写入类型打，打印 / 拆箱按声明的 V 读——混合叶子会在 C / LLVM
+/// 上印出错值（实测 C `{a: 0, c: 0}` / `{a: {b: 1}, c: {d: 0}}`，
+/// LLVM `{a: {b: hi}, c: {d: }}`）。修法是在 C / LLVM 的 `emit_map` 与
+/// `.set` 装箱前核对「实际 V 键 == 期望 V 键（首个 entry / 接收者）」，
+/// 不等即生成期拒绝。这里钉住混合字面量与 `.set` 错配两组。
+#[test]
+fn nested_map_mixed_leaf_values_are_rejected_by_both_backends() {
+    for (name, src, needle) in [
+        (
+            "未标注字面量：Integer 内层 + Number 内层",
+            "let m = {\"a\": {\"b\": 1}, \"c\": {\"d\": 2.5}}\nprint(m)\n",
+            "拒绝生成嵌套 Map",
+        ),
+        (
+            "标注 Integer：混入 Number 内层",
+            "let m: Map<Text, Map<Text, Integer>> = {\"a\": {\"b\": 1}, \"c\": {\"d\": 2.5}}\nprint(m)\n",
+            "拒绝生成嵌套 Map",
+        ),
+        (
+            "Map<Text, Map<Text, Text>>：混入 Integer 内层",
+            "let m: Map<Text, Map<Text, Text>> = {\"a\": {\"b\": \"hi\"}, \"c\": {\"d\": 1}}\nprint(m)\n",
+            "各值槽的 V 必须一致",
+        ),
+        (
+            "Map<Text, Map<Text, Boolean>>：混入 Integer 内层",
+            "let m: Map<Text, Map<Text, Boolean>> = {\"a\": {\"b\": true}, \"c\": {\"d\": 1}}\nprint(m)\n",
+            "各值槽的 V 必须一致",
+        ),
+        (
+            "首个 entry 是标量、后续 entry 是 Map",
+            "let m = {\"a\": 1, \"b\": {\"c\": 2}}\nprint(m)\n",
+            "各值槽的 V 必须一致",
+        ),
+    ] {
+        assert_both_backends_reject(name, src, needle);
+    }
+}
+
+/// n10-review 阻塞项：`.set(key, value)` 的实参 V 必须等于接收者的 V。
+#[test]
+fn nested_map_set_value_mismatch_is_rejected_by_both_backends() {
+    for (name, src, needle) in [
+        (
+            "Integer 嵌套 Map 上 set 浮点 Map",
+            "let m: Map<Text, Map<Text, Integer>> = {\"a\": {\"b\": 1}}\nprint(m.set(key: \"z\", value: {\"e\": 2.5}))\n",
+            "拒绝生成嵌套 Map",
+        ),
+        (
+            "Integer 嵌套 Map 上 set Text Map",
+            "let m: Map<Text, Map<Text, Integer>> = {\"a\": {\"b\": 1}}\nprint(m.set(key: \"z\", value: {\"e\": \"hi\"}))\n",
+            "各值槽的 V 必须一致",
+        ),
+        (
+            "Integer 嵌套 Map 上 set 内部混型的 Map 字面量",
+            "let m: Map<Text, Map<Text, Integer>> = {\"a\": {\"b\": 1}}\nprint(m.set(key: \"z\", value: {\"e\": 5, \"f\": 2.5}))\n",
+            "拒绝生成嵌套 Map",
+        ),
+    ] {
+        assert_both_backends_reject(name, src, needle);
+    }
+}
 /// n01 P2：`List<T>? ?? null` 本轮不做可空结果类型，两后端必须明确拒绝，
 /// 不能把 `null` 当载荷塞进 `hi_ilist` / `%hi_ilist`（那会生成非法 C / 非法 IR）。
 #[test]
@@ -1513,4 +1577,75 @@ fn optional_map_null_length_fails_loudly_in_both_backends() {
         stderrs.push(stderr);
     }
     assert_eq!(stderrs[0], stderrs[1], "n08 null .length 的 C / LLVM 报错文本必须一致");
+}
+
+/// n10：Map 值 = Map 的 `==` 必须**两后端明确拒绝**。
+///
+/// 值槽里是「指向 hi_map 拷贝的装箱指针 + 标签 5」，直接走 hi_map_equal →
+/// hi_val_slot_equal 的 default 分支只会比指针，给出静默错值；逐 V 比较器不在
+/// 本批。两条后端都必须报「还不能比较值类型为 Map」。
+#[test]
+fn nested_map_equality_is_rejected_by_both_backends() {
+    let src = "let m: Map<Text, Map<Text, Integer>> = {\"a\": {\"b\": 1}}\nlet n: Map<Text, Map<Text, Integer>> = {\"a\": {\"b\": 1}}\nprint(m == n)\n";
+    assert_both_backends_reject("嵌套 Map 相等", src, "还不能比较值类型为 Map");
+}
+
+/// n10：**未覆盖的嵌套形态必须 fail-loud**（两后端都生成期拒绝，不交给 clang）。
+///
+/// - 内层叶子不是 Integer / Text / Boolean（Number / 记录 / Json）；
+/// - 嵌套超过一层（Map<Text, Map<Text, Map<…>>>）；
+/// - 内层空 Map 字面量（`{"a": {}}`：本批的 V 推导只从内层字面量首值取，取不到就拒绝）；
+/// - 可空嵌套 Map `Map<Text, Map<Text, Integer>>?` 仍由 n08 闸门拒绝；
+/// - `.values()` / `.entries()` / `.mapValues()`（Map 值的列表 / 条目 / 桥接本批未覆盖）。
+#[test]
+fn nested_map_uncovered_shapes_are_rejected_by_both_backends() {
+    for (name, src, needle) in [
+        (
+            "Map<Text, Map<Text, Number>>",
+            "let m: Map<Text, Map<Text, Number>> = {\"a\": {\"b\": 1.5}}\nprint(m)\n",
+            "拒绝生成嵌套 Map",
+        ),
+        (
+            "Map<Text, Map<Text, Map<Text, Integer>>>（两层嵌套）",
+            "let m: Map<Text, Map<Text, Map<Text, Integer>>> = {\"a\": {\"b\": {\"c\": 1}}}\nprint(m)\n",
+            "拒绝生成嵌套 Map",
+        ),
+        (
+            "Map<Text, Map<Text, 记录>>",
+            "record P { v: Integer }\nlet m: Map<Text, Map<Text, P>> = {\"a\": {\"b\": P(v: 1)}}\nprint(m)\n",
+            "拒绝生成嵌套 Map",
+        ),
+        (
+            "Map<Text, Map<Text, Json>>",
+            "let m: Map<Text, Map<Text, Json>> = {\"a\": {\"b\": Json.of(1)}}\nprint(m)\n",
+            "拒绝生成嵌套 Map",
+        ),
+        (
+            "Map<Text, Map<Text, Integer>> 的内层空 Map 字面量",
+            "let m: Map<Text, Map<Text, Integer>> = {\"a\": {}}\nprint(m)\n",
+            "拒绝生成嵌套 Map",
+        ),
+        (
+            "可空嵌套 Map（n08 闸门保持拒绝）",
+            "record R { m: Map<Text, Map<Text, Integer>>? }\nlet r = R(m: null)\nprint(r.m)\n",
+            "不接受可空容器",
+        ),
+        (
+            "Map<Text, Map<Text, Integer>>.values()",
+            "let m: Map<Text, Map<Text, Integer>> = {\"a\": {\"b\": 1}}\nprint(m.values())\n",
+            "尚未支持",
+        ),
+        (
+            "Map<Text, Map<Text, Integer>>.entries()",
+            "let m: Map<Text, Map<Text, Integer>> = {\"a\": {\"b\": 1}}\nprint(m.entries())\n",
+            "尚未支持",
+        ),
+        (
+            "Map<Text, Map<Text, Integer>>.mapValues(...)",
+            "let m: Map<Text, Map<Text, Integer>> = {\"a\": {\"b\": 1}}\nprint(m.mapValues(v => v))\n",
+            "尚未支持",
+        ),
+    ] {
+        assert_both_backends_reject(name, src, needle);
+    }
 }

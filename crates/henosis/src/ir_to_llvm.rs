@@ -4700,6 +4700,15 @@ impl<'a> Generator<'a> {
                          值槽里是装箱指针，直接比指针会静默给出错误的相等结果"
                     ));
                 }
+                // n10：Map 值同样是「装箱指针 + 标签 5」；逐 V 比较器没做，明确拒绝。
+                if matches!(
+                    crate::ir_to_c::ValueKey::parse(&value_ty),
+                    crate::ir_to_c::ValueKey::Map(_)
+                ) {
+                    return Err(format!(
+                        "ir_to_llvm 还不能比较值类型为 Map（{value_ty}）的 Map：值槽里是装箱指针，直接比指针会静默给出错误的相等结果"
+                    ));
+                }
             }
             let left_len = self.temp();
             let left_keys = self.temp();
@@ -8213,7 +8222,9 @@ impl<'a> Generator<'a> {
             if undecided_type(value) {
                 return None;
             }
-            return Some(format!("hi_map#{}", self.llvm_type(value)));
+            // n10：V 本身是 Map 时 llvm_type 只会给出裸 `%hi_map`（说不出内层 V）；
+            // 走值键助手，Map 值的键才是 `hi_map#<内层叶子>`。
+            return Some(format!("hi_map#{}", self.llvm_value_key_of_ty(value)?));
         }
         // **嵌套列表**（`List<List<T>>`）：元素是另一个列表容器 → `hi_list#<容器>`。
         // 容器类型走 `llvm_type`（它能查 `named_types`，所以
@@ -8617,6 +8628,15 @@ impl<'a> Generator<'a> {
             let value_ty = self.map_value_llvm_ty(value)?;
             return Some(format!("hi_map#{value_ty}"));
         }
+        // 映射**槽**（`[m]`，m 是 Map<Text, V>）：与字面量同一条，V 从槽的
+        // 声明 / 发射期登记取。缺这一支时显式 / 未标注的 `List<Map<…>>`
+        // 内联列表拿不到元素键（C 侧 `value_ctype_opt` 一直是通的）。
+        if let Value::Load(Place::Slot(slot)) = value {
+            if self.slot_ir_type(*slot).ok().as_deref() == Some("%hi_map") {
+                let value_ty = self.map_value_llvm_ty(value)?;
+                return Some(format!("hi_map#{value_ty}"));
+            }
+        }
         // Json 句柄：`Json.of(1)` / `Json.parse(…).value` 一类，返回类型由
         // 共享事实源（`stdlib_types` 的签名原文）给出，与 `emit_builtin` 同一张表。
         if let Value::Call {
@@ -8764,7 +8784,7 @@ impl<'a> Generator<'a> {
             return Ok(None);
         }
         let mut texts: Vec<String> = Vec::new();
-        let mut boxes: Vec<(String, String)> = Vec::new();
+        let mut boxes: Vec<(String, String, Value)> = Vec::new();
         for item in items {
             let Value::Call { args, .. } = item else {
                 return Ok(None);
@@ -8777,7 +8797,7 @@ impl<'a> Generator<'a> {
             };
             texts.push(text.clone());
             let (code, ty) = self.emit_value(&value_arg.value)?;
-            boxes.push((code, ty));
+            boxes.push((code, ty, value_arg.value.clone()));
         }
         let count = items.len();
         let keys_global = self.entry_key_global(texts);
@@ -8788,8 +8808,8 @@ impl<'a> Generator<'a> {
         self.declare("declare %hi_val* @hi_vals(i64)");
         let pool = self.temp();
         self.line(format!("{pool} = call %hi_val* @hi_vals(i64 {count})"));
-        for (index, (code, ty)) in boxes.into_iter().enumerate() {
-            let boxed = self.box_value(code, &ty)?;
+        for (index, (code, ty, value)) in boxes.into_iter().enumerate() {
+            let boxed = self.box_value_for_value(code, &ty, &value)?;
             let slot = self.temp();
             self.line(format!(
                 "{slot} = getelementptr %hi_val, %hi_val* {pool}, i64 {index}"
@@ -9060,9 +9080,11 @@ impl<'a> Generator<'a> {
                 // 映射元素的列表 → 同一个 `%hi_rlist`（与 C 侧 `ListKind::Maps` 同一条）。
                 // `%hi_map` 是 24 字节聚合，塞不进 `%hi_ilist` 的 `i64*`；每个元素先
                 // `hi_record_box` 拷一份到堆上，与记录元素同一套装箱。
-                let map_list = !items.is_empty() && items.iter().all(|item| {
-                    matches!(item, Value::Map { .. })
-                });
+                let map_list = !items.is_empty()
+                    && items.iter().all(|item| {
+                        matches!(item, Value::Map { .. })
+                            || self.literal_element_llvm(item).as_deref() == Some("%hi_map")
+                    });
                 // Json 句柄的列表 → 同样 `%hi_rlist`，但**不装箱**：`%hi_json*` 本身
                 // 就是指针（与 C 侧 `ListKind::Jsons`、`Map<Text,Json>.values()`
                 // 的 `hi_map_values_objs` 同形）。
@@ -9420,9 +9442,47 @@ impl<'a> Generator<'a> {
         self.declare("declare %hi_val* @hi_vals(i64)");
         let pool = self.temp();
         self.line(format!("{pool} = call %hi_val* @hi_vals(i64 {count})"));
+        // n10：外层 Map 只能有一个 V。首个 entry 定键后，后续 entry 的值若涉及
+        // Map（本项是 Map 或期望是 Map），实际 V 键必须与它一致；否则标签按
+        // 实际叶子打、打印器按期望 V 读，会静默印错（Text/Boolean 叶子尤其）。
+        // 标量 ↔ 标量的既有混型不在此列（不在本批扩大）。
+        let mut expected_key: Option<String> = None;
         for (index, (_, value)) in entries.iter().enumerate() {
             let (code, ty) = self.emit_value(value)?;
-            let boxed = self.box_value(code, &ty)?;
+            let actual = self.map_entry_value_key(value, &ty);
+            let entry_is_map = ty == "%hi_map";
+            if index == 0 {
+                expected_key = if entry_is_map {
+                    Some(actual.ok_or_else(|| {
+                        crate::ir_to_c::nested_map_value_unsupported(
+                            "首项内层 Map 的 V 不是受支持叶子",
+                        )
+                    })?)
+                } else {
+                    Some(ty.clone())
+                };
+            } else {
+                let expected_map = expected_key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("hi_map#"));
+                if entry_is_map || expected_map {
+                    let actual = actual.ok_or_else(|| {
+                        crate::ir_to_c::nested_map_value_unsupported(&format!(
+                            "第 {} 项的 Map 值 V",
+                            index + 1
+                        ))
+                    })?;
+                    let expected = expected_key.as_deref().unwrap_or("（非 Map）");
+                    if actual != expected {
+                        return Err(crate::ir_to_c::map_value_key_mismatch(
+                            " Map 字面量",
+                            expected,
+                            &actual,
+                        ));
+                    }
+                }
+            }
+            let boxed = self.box_value_for_value(code, &ty, value)?;
             let slot = self.temp();
             self.line(format!(
                 "{slot} = getelementptr %hi_val, %hi_val* {pool}, i64 {index}"
@@ -9488,6 +9548,27 @@ impl<'a> Generator<'a> {
                 ));
                 ("5", "0".to_string(), "0.0".to_string(), pointer)
             }
+            // n10：Map 值按「指向堆上 \`%hi_map\` 拷贝的指针 + 标签 5」装箱
+            // （与 C 侧同一条表示；内层 V 只存在于键里）。
+            crate::ir_to_c::MapValueKind::Map => {
+                let map_ty = "%hi_map";
+                let slot = self.scratch(map_ty);
+                self.line(format!("store {map_ty} {code}, {map_ty}* {slot}"));
+                let end = self.temp();
+                self.line(format!(
+                    "{end} = getelementptr {map_ty}, {map_ty}* null, i32 1"
+                ));
+                let size = self.temp();
+                self.line(format!("{size} = ptrtoint {map_ty}* {end} to i64"));
+                self.declare("declare i8* @hi_record_box(i64, i8*)");
+                let raw = self.temp();
+                self.line(format!("{raw} = bitcast {map_ty}* {slot} to i8*"));
+                let pointer = self.temp();
+                self.line(format!(
+                    "{pointer} = call i8* @hi_record_box(i64 {size}, i8* {raw})"
+                ));
+                ("5", "0".to_string(), "0.0".to_string(), pointer)
+            }
         };
         Ok(self.build_sequence(
             "%hi_val",
@@ -9500,6 +9581,46 @@ impl<'a> Generator<'a> {
         ))
     }
 
+    /// n10：一个 entry 值作为外层 Map 的 V 时的键：标量就是其 LLVM 类型；
+    /// Map 值则是 `hi_map#<叶子 LLVM 类型>`（叶子只收 i64 / i8* / i32）。
+    fn map_entry_value_key(&self, value: &Value, ty: &str) -> Option<String> {
+        if ty == "%hi_map" {
+            let inner = self.map_value_llvm_ty(value)?;
+            if matches!(inner.as_str(), "i64" | "i8*" | "i32") {
+                Some(format!("hi_map#{inner}"))
+            } else {
+                None
+            }
+        } else {
+            Some(ty.to_string())
+        }
+    }
+
+    /// n10：把一个刚发射出来的值装进 `%hi_val`。值类型是 `%hi_map` 时普通
+    /// `box_value("%hi_map")` 说不出内层 V——改查值的值键（`hi_map#<叶子>`）。
+    fn box_value_for_value(
+        &mut self,
+        code: String,
+        ty: &str,
+        value: &Value,
+    ) -> Result<String, String> {
+        if ty == "%hi_map" {
+            // `map_value_llvm_ty(值)` 是这个 Map 值自己的 V；装进外层 Map 的 V 槽时
+            // 要把它包成「Map 值的类型键」`hi_map#<它的 V>`（只放行叶子）。
+            let inner = self
+                .map_value_llvm_ty(value)
+                .filter(|key| matches!(key.as_str(), "i64" | "i8*" | "i32"));
+            if let Some(inner) = inner {
+                return self.box_value(code, &format!("hi_map#{inner}"));
+            }
+            return Err(
+                "ir_to_llvm 暂不支持把 Map 值装进 Map 的值槽：只覆盖一层嵌套 Map<Text, Map<Text, Integer|Text|Boolean>>（拒绝生成，不给错值）"
+                    .to_string(),
+            );
+        }
+        self.box_value(code, ty)
+    }
+
     /// LLVM 类型名 → Map 值类别（共享表的本后端反射，只此一处）。
     fn map_value_kind_of_llvm(
         &self,
@@ -9510,8 +9631,16 @@ impl<'a> Generator<'a> {
         // （`hi_map#…` / `hi_list#…`）不是 V 类别，明确拒绝。
         let key = crate::ir_to_c::ValueKey::parse(ty);
         let crate::ir_to_c::ValueKey::Scalar(ty) = &key else {
+            // n10：`hi_map#<叶子键>`（叶子只收 Integer i64 / Text i8* / Boolean i32）。
+            if let crate::ir_to_c::ValueKey::Map(inner) = &key {
+                if let crate::ir_to_c::ValueKey::Scalar(leaf) = &**inner {
+                    if matches!(leaf.as_str(), "i64" | "i8*" | "i32") {
+                        return Ok(crate::ir_to_c::MapValueKind::Map);
+                    }
+                }
+            }
             return Err(format!(
-                "ir_to_llvm 暂不支持作为 Map 值的类型 {}（只支持 Integer / Number / Boolean / Text / 记录 / Json）",
+                "ir_to_llvm 暂不支持作为 Map 值的类型 {}（只支持 Integer / Number / Boolean / Text / 记录 / Json，以及一层嵌套 Map<Text, Map<Text, Integer|Text|Boolean>>）",
                 key.text()
             ));
         };
@@ -9582,6 +9711,32 @@ impl<'a> Generator<'a> {
                 self.line(format!("br label %{end}"));
                 self.line(format!("{end}:"));
                 Ok(self.load_slot(ty, &out))
+            }
+            // n10：Map 值拆箱——槽里是指向 hi_map 拷贝的指针；缺失给零值（不 UB）。
+            crate::ir_to_c::MapValueKind::Map => {
+                let map_ty = "%hi_map";
+                let pointer = self.field_value("%hi_val", &slot, 3, "i8*");
+                let out = self.scratch(map_ty);
+                let valid = self.temp();
+                self.line(format!("{valid} = icmp ne i8* {pointer}, null"));
+                self.block_seq += 1;
+                let hit = format!("unboxhit{}", self.block_seq);
+                self.block_seq += 1;
+                let miss = format!("unboxmiss{}", self.block_seq);
+                self.block_seq += 1;
+                let end = format!("unboxend{}", self.block_seq);
+                self.line(format!("br i1 {valid}, label %{hit}, label %{miss}"));
+                self.line(format!("{hit}:"));
+                let cast = self.temp();
+                self.line(format!("{cast} = bitcast i8* {pointer} to {map_ty}*"));
+                let loaded = self.load_slot(map_ty, &cast);
+                self.line(format!("store {map_ty} {loaded}, {map_ty}* {out}"));
+                self.line(format!("br label %{end}"));
+                self.line(format!("{miss}:"));
+                self.line(format!("store {map_ty} zeroinitializer, {map_ty}* {out}"));
+                self.line(format!("br label %{end}"));
+                self.line(format!("{end}:"));
+                Ok(self.load_slot(map_ty, &out))
             }
         }
     }
@@ -9675,6 +9830,17 @@ impl<'a> Generator<'a> {
                 }
                 let has = self.temp();
                 self.line(format!("{has} = trunc i64 {found} to i32"));
+                // n10：V 是 Map 时结果是 `%hi_opt_map`（载荷 `%hi_map`）。先按值槽
+                // 拆出 Map（缺失槽 p 为空 → 零值），再以 { has, map } 聚合交回。
+                if kind == crate::ir_to_c::MapValueKind::Map {
+                    let slot_value = self.load_slot("%hi_val", &slot);
+                    let payload = self.unbox_value(&slot_value, &value_ty)?;
+                    let built = self.build_sequence(
+                        "%hi_opt_map",
+                        &[("i32", &has), ("%hi_map", &payload)],
+                    );
+                    return Ok((built, "%hi_opt_map".to_string()));
+                }
                 let payload = match kind {
                     crate::ir_to_c::MapValueKind::Int => {
                         self.field_value("%hi_val", &slot, 1, "i64")
@@ -9704,6 +9870,7 @@ impl<'a> Generator<'a> {
                     crate::ir_to_c::MapValueKind::Text => ("%hi_opt_str", "i8*"),
                     crate::ir_to_c::MapValueKind::Json
                     | crate::ir_to_c::MapValueKind::Record => ("%hi_opt_obj", "i8*"),
+                    crate::ir_to_c::MapValueKind::Map => ("%hi_opt_map", "%hi_map"),
                 };
                 let built = self.build_sequence(
                     aggregate,
@@ -9781,26 +9948,64 @@ impl<'a> Generator<'a> {
                         "ir_to_llvm 的 Map<Text, Json>.values() 没有对应的列表类型（见 map.md「原生后端边界」）"
                             .to_string(),
                     ),
+                    crate::ir_to_c::MapValueKind::Map => Err(
+                        "ir_to_llvm 的 Map<Text, Map<…>>.values() 尚未支持：Map 值的列表没有对应的元素打印器 / 比较器（拒绝生成，不给错值）"
+                            .to_string(),
+                    ),
                 }
             }
             // 唯一出口：Map → List<MapEntry>（并行键值数组，与 C 侧 hi_entries 同形）。
-            "entries" => Ok((
-                self.build_sequence(
-                    "%hi_entries",
-                    &[("i64", &length), ("i8**", &keys), ("%hi_val*", &values)],
-                ),
-                "%hi_entries".to_string(),
-            )),
+            "entries" => {
+                let value_ty = require_value.clone()?;
+                if matches!(
+                    crate::ir_to_c::ValueKey::parse(&value_ty),
+                    crate::ir_to_c::ValueKey::Map(_)
+                ) {
+                    return Err(
+                        "ir_to_llvm 的 Map<Text, Map<…>>.entries() 尚未支持：MapEntry.value 的 Map 拆箱 / 比较 / 打印本批未覆盖（拒绝生成，不给错值）"
+                            .to_string(),
+                    );
+                }
+                Ok((
+                    self.build_sequence(
+                        "%hi_entries",
+                        &[("i64", &length), ("i8**", &keys), ("%hi_val*", &values)],
+                    ),
+                    "%hi_entries".to_string(),
+                ))
+            }
             // `set` / `remove` 的运行时签名**不同**：`set` 多一个值槽实参
             // （`hi_map_set_ptr` 8 个形参、`hi_map_remove_ptr` 7 个）。
             // 拼成同一条调用会让 remove 的出参整体错位（实测：访问冲突）。
             "set" => {
+                let value_ty = require_value.clone()?;
                 let key = self.method_arg(args, 0, "Map.set 缺少键")?;
                 let Some(argument) = args.get(1) else {
                     return Err("Map.set 需要键与值（m.set(key:, value:)）".to_string());
                 };
                 let (code, ty) = self.emit_value(&argument.value)?;
-                let boxed = self.box_value(code, &ty)?;
+                // n10：`.set` 的实参若是 Map（或接收者 V 是 Map），实际 V 键必须
+                // 等于接收者 V；否则标签按实参叶子打、按接收者 V 读，静默错值。
+                let expected_is_map = matches!(
+                    crate::ir_to_c::ValueKey::parse(&value_ty),
+                    crate::ir_to_c::ValueKey::Map(_)
+                );
+                let argument_is_map = ty == "%hi_map";
+                if expected_is_map || argument_is_map {
+                    let actual = self
+                        .map_entry_value_key(&argument.value, &ty)
+                        .ok_or_else(|| {
+                            crate::ir_to_c::nested_map_value_unsupported("Map.set 实参 Map 的 V")
+                        })?;
+                    if actual != value_ty {
+                        return Err(crate::ir_to_c::map_value_key_mismatch(
+                            " Map.set 调用",
+                            &value_ty,
+                            &actual,
+                        ));
+                    }
+                }
+                let boxed = self.box_value_for_value(code, &ty, &argument.value)?;
                 let value_slot = self.scratch("%hi_val");
                 self.line(format!("store %hi_val {boxed}, %hi_val* {value_slot}"));
                 let out_len = self.out_param("i64");
@@ -9829,6 +10034,15 @@ impl<'a> Generator<'a> {
             }
             "mapValues" => {
                 let value_ty = require_value.clone()?;
+                if matches!(
+                    crate::ir_to_c::ValueKey::parse(&value_ty),
+                    crate::ir_to_c::ValueKey::Map(_)
+                ) {
+                    return Err(
+                        "ir_to_llvm 的 Map<Text, Map<…>>.mapValues() 尚未支持：Map 值槽的桥接（拆箱 / 装箱 / 比较）本批未覆盖（拒绝生成，不给错值）"
+                            .to_string(),
+                    );
+                }
                 let Some(argument) = args.first() else {
                     return Err("mapValues 需要一个 lambda 实参".to_string());
                 };
@@ -10053,7 +10267,7 @@ impl<'a> Generator<'a> {
             if let Some(ty) = self.field_declared_llvm_ty(place) {
                 // n08：字段可以是可空 Map（`r.m: Map<Text, Integer>?`）。
                 if let Some(map_value) = crate::ir_to_c::map_value_ty_of(&ty) {
-                    return Some(self.llvm_type(map_value));
+                    return self.llvm_value_key_of_ty(map_value);
                 }
             }
             return None;
@@ -10079,7 +10293,8 @@ impl<'a> Generator<'a> {
                 }
                 // n08：用户类 / 记录方法返回 Map?（或 Map）时走 map_value_ty 的
                 // MethodPlan.ret 查找（与 C 侧 map_value_of 同一格）。
-                self.map_value_ty(value).map(|ty| self.llvm_type(&ty))
+                self.map_value_ty(value)
+                    .and_then(|ty| self.llvm_value_key_of_ty(&ty))
             }
             Value::Call {
                 callee: Callee::Builtin { owner, name },
@@ -10108,8 +10323,13 @@ impl<'a> Generator<'a> {
                 .map_value_slots
                 .get(&slot.0)
                 .cloned()
-                .or_else(|| self.map_value_ty(value).map(|ty| self.llvm_type(&ty))),
-            _ => self.map_value_ty(value).map(|ty| self.llvm_type(&ty)),
+                .or_else(|| {
+                    self.map_value_ty(value)
+                        .and_then(|ty| self.llvm_value_key_of_ty(&ty))
+                }),
+            _ => self
+                .map_value_ty(value)
+                .and_then(|ty| self.llvm_value_key_of_ty(&ty)),
         }
     }
 
@@ -10142,6 +10362,21 @@ impl<'a> Generator<'a> {
         match value {
             // 槽读取：查**声明处**的注解表，不查 `Mir::slot_types`（理由见上）。
             Value::Load(Place::Slot(slot)) => self.map_values.get(&slot.0).cloned(),
+            // n08 / n10：记录字段里的 Map（`r.m`）——V 只在字段声明上，槽表里没有。
+            Value::Field(place) => self
+                .field_declared_llvm_ty(place)
+                .and_then(|ty| crate::ir_to_c::map_value_ty_of(&ty).cloned()),
+            // n10：列表元素里的 Map（`xs[0].get(...)`，xs: List<Map<…>>）：元素
+            // 类型只在列表槽的声明上；取元素的 V（Map<Text, V> 的 V）。
+            Value::Load(Place::Index(base, _)) | Value::Index(Place::Index(base, _)) => {
+                let Place::Slot(slot) = &**base else {
+                    return None;
+                };
+                let Ty::List(inner) = self.slot_mir_types.get(&slot.0)? else {
+                    return None;
+                };
+                crate::ir_to_c::map_value_ty_of(inner).cloned()
+            }
             Value::Call {
                 callee: Callee::Function { name, .. },
                 ..
@@ -10177,6 +10412,19 @@ impl<'a> Generator<'a> {
                 recv: Some(receiver),
                 ..
             } => {
+                // `set` / `remove` 保持接收者的 V（与 map_value_llvm_ty 同一条）。
+                if crate::overload::same_fn_name(name, "set")
+                    || crate::overload::same_fn_name(name, "remove")
+                {
+                    return self.map_value_ty(receiver);
+                }
+                // n10：`Map<Text, Map<Text, V>>.get(k)` 的结果是 `Map<Text, V>?`；
+                // 这个可选 Map 的载荷 V 是接收者 V（Map）的内层 V。
+                if crate::overload::same_fn_name(name, "get") {
+                    if let Some(Ty::Map(_, inner)) = self.map_value_ty(receiver) {
+                        return Some((*inner).clone());
+                    }
+                }
                 // 与 C 侧 `value_ctype_opt(receiver)` 同宽：位置（含 `bs[0]`）、
                 // 构造表达式（`Box(...).grab()`）、返回记录 / 类的函数调用
                 // （`mk().grab()`）、以及**方法链**（`Box(...).inner().grab()`）
@@ -10190,6 +10438,25 @@ impl<'a> Generator<'a> {
                 crate::ir_to_c::map_value_ty_of(&planned.ret).map(|inner| inner.clone())
             }
             _ => None,
+        }
+    }
+
+    /// n10：把一个 V 的 `Ty` 编成「LLVM 值键」：标量 / 记录 / Json → 它的 LLVM 类型；
+    /// `Map<Text, Integer|Text|Boolean>` → `hi_map#<叶子 LLVM 类型>`。
+    /// 不受支持的 Map 值（Number / 更深 / 记录 / Json）返回 `None`（上层明确报错）。
+    fn llvm_value_key_of_ty(&self, ty: &Ty) -> Option<String> {
+        match ty {
+            Ty::Int => Some("i64".to_string()),
+            Ty::Text => Some("i8*".to_string()),
+            Ty::Bool => Some("i32".to_string()),
+            Ty::Map(key, value)
+                if matches!(key.as_ref(), Ty::Text)
+                    && matches!(value.as_ref(), Ty::Int | Ty::Text | Ty::Bool) =>
+            {
+                Some(format!("hi_map#{}", self.llvm_value_key_of_ty(value)?))
+            }
+            Ty::Map(..) => None,
+            other => Some(self.llvm_type(other)),
         }
     }
 
@@ -10207,15 +10474,19 @@ impl<'a> Generator<'a> {
         if let Some(name) = self.val_printers.get(ty) {
             return Ok(name.clone());
         }
-        // 键语法只有一份（见 `crate::ir_to_c::ValueKey`）：值槽打印器只认**标量 /
-        // 记录 / Json** 的键——容器键（`hi_map#…` / `hi_list#…`）不是值槽里的东西。
-        let crate::ir_to_c::ValueKey::Scalar(ty) = crate::ir_to_c::ValueKey::parse(ty) else {
+        // 键语法只有一份（见 `crate::ir_to_c::ValueKey`）：值槽打印器认标量 /
+        // 记录 / Json，也认一层嵌套的 `hi_map#<叶子键>`（n10）；更深的键明确拒绝。
+        if !matches!(
+            crate::ir_to_c::ValueKey::parse(ty),
+            crate::ir_to_c::ValueKey::Scalar(_) | crate::ir_to_c::ValueKey::Map(_)
+        ) {
             return Err(format!("ir_to_llvm 暂不支持打印值为 {ty} 的 Map"));
-        };
+        }
         let name = format!("hi_valprint_{}", self.val_printers.len());
-        let definition = self.val_printer_definition(&ty, &name)?;
+        // 先登记名字：Map 值打印器递归要内层 V 的打印器，避免内外抢同一编号。
+        self.val_printers.insert(ty.to_string(), name.clone());
+        let definition = self.val_printer_definition(ty, &name)?;
         self.val_printer_definitions.extend(definition);
-        self.val_printers.insert(ty, name.clone());
         Ok(name)
     }
 
@@ -10300,6 +10571,40 @@ impl<'a> Generator<'a> {
         ];
         let value = self.temp();
         out.push(format!("  {value} = load %hi_val, %hi_val* %v"));
+        // n10：V 是 Map（`hi_map#<叶子键>`）——值槽的 p 指向 hi_map 拷贝，交回
+        // 内层 V 的值槽打印器按字段逐项打印。
+        if let crate::ir_to_c::ValueKey::Map(inner) = crate::ir_to_c::ValueKey::parse(ty) {
+            let printer = self.val_printer(&inner.text())?;
+            let pointer = self.temp();
+            out.push(format!("  {pointer} = extractvalue %hi_val {value}, 3"));
+            let map = self.temp();
+            out.push(format!("  {map} = bitcast i8* {pointer} to %hi_map*"));
+            let length_ptr = self.temp();
+            out.push(format!(
+                "  {length_ptr} = getelementptr %hi_map, %hi_map* {map}, i32 0, i32 0"
+            ));
+            let length = self.temp();
+            out.push(format!("  {length} = load i64, i64* {length_ptr}"));
+            let keys_ptr = self.temp();
+            out.push(format!(
+                "  {keys_ptr} = getelementptr %hi_map, %hi_map* {map}, i32 0, i32 1"
+            ));
+            let keys = self.temp();
+            out.push(format!("  {keys} = load i8**, i8*** {keys_ptr}"));
+            let values_ptr = self.temp();
+            out.push(format!(
+                "  {values_ptr} = getelementptr %hi_map, %hi_map* {map}, i32 0, i32 2"
+            ));
+            let values = self.temp();
+            out.push(format!("  {values} = load %hi_val*, %hi_val** {values_ptr}"));
+            self.declare("declare void @hi_print_map_fields(i64, i8**, %hi_val*, void (i8*)*)");
+            out.push(format!(
+                "  call void @hi_print_map_fields(i64 {length}, i8** {keys}, %hi_val* {values}, void (i8*)* @{printer})"
+            ));
+            out.push("  ret void".to_string());
+            out.push("}".to_string());
+            return Ok(out);
+        }
         match ty {
             "i64" => {
                 self.declare("declare void @hi_print_int(i64)");
@@ -11157,7 +11462,13 @@ impl<'a> Generator<'a> {
                     // 值槽打印器的键就是 V 的 LLVM 类型——直接从**字段声明类型**推
                     // （`map_value_llvm_ty` 那个是从**值**推，这里只有 `Ty`）。
                     // 注意变量名：外层 `value` 是字段的 LLVM 值，别遮蔽它。
-                    let value_ty = self.llvm_type(map_value);
+                    // n10：V 本身是 Map 时要用值键（`hi_map#<内层>`），不能用裸 `%hi_map`。
+                    let value_ty = self.llvm_value_key_of_ty(map_value).ok_or_else(|| {
+                        format!(
+                            "ir_to_llvm 记录 {} 的字段 {} 的 Map 值类型不受支持",
+                            layout.name, field.name
+                        )
+                    })?;
                     let printer = self.val_printer(&value_ty)?;
                     let length = self.temp();
                     let keys = self.temp();
@@ -16722,6 +17033,17 @@ fn map_entry_value_ty(generator: &Generator<'_>, value: &Value) -> Option<Ty> {
             Value::Literal(Literal::Float(_)) => Some(Ty::Num),
             Value::Literal(Literal::Text(_)) => Some(Ty::Text),
             Value::Literal(Literal::Bool(_)) => Some(Ty::Bool),
+            // n10：entry 值是嵌套 Map 字面量 → 它的类型是 Map<Text, 内层 V>。
+            // 只放行一层、叶子 = Integer / Text / Boolean；其余返回 None（明确报错）。
+            Value::Map { entries, .. } => {
+                let inner = map_literal_value_ty(generator, entries)?;
+                let ty = Ty::Map(Box::new(Ty::Text), Box::new(inner));
+                if crate::ir_to_c::is_supported_nested_map_value(&ty) {
+                    Some(ty)
+                } else {
+                    None
+                }
+            }
             // 内建调用：返回类型来自共享事实源（`docs/stdlib` 的签名原文），再按
             // 本后端的「返回类型 → 表示」翻译一次——与 `emit_builtin` 的交叉校验
             // （`builtin_declared_type`）查的是同一张文档表。
@@ -16892,6 +17214,15 @@ fn static_ty_of_value(generator: &Generator<'_>, value: &Value) -> Option<Ty> {
 fn map_value_ty_of_static_ty(generator: &Generator<'_>, ty: &Ty) -> Option<Ty> {
     if undecided_type(ty) || matches!(ty, Ty::NoneTy) {
         return None;
+    }
+    // n10：Map 值本身作为 entry 的静态类型时，LLVM 类型 `%hi_map` 说不出内层 V，
+    // 但它就是一个受支持的 Map 值（一层嵌套）：返回 Ty 本身当 V。
+    if matches!(ty, Ty::Map(..)) {
+        return if crate::ir_to_c::is_supported_nested_map_value(ty) {
+            Some(ty.clone())
+        } else {
+            None
+        };
     }
     map_value_ty_of_llvm(&generator.llvm_type(ty))
 }
