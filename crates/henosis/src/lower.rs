@@ -5106,6 +5106,11 @@ impl<'a> Lowerer<'a> {
         };
         match **inner {
             Ty::Int | Ty::Text | Ty::Num | Ty::Bool => Some(inner),
+            // n01：可空标量列表（List<Integer>? / List<Text>?）的可空标签也要
+            // 落进 slot_types，否则局部槽 / 可空返回会被初值反推成裸列表。
+            // 其余载荷（Number / Boolean / 记录 / 嵌套列表 / Map）不登记，
+            // 由两个后端的 reject_unsupported_nullable_containers 明确拒绝。
+            Ty::List(ref elem) if matches!(&**elem, Ty::Int | Ty::Text) => Some(inner),
             _ => None,
         }
     }
@@ -5170,7 +5175,7 @@ impl<'a> Lowerer<'a> {
     /// 于是 C 腿的 `place_ctype` 查不到（`print(f().x + 1)` 报
     /// 「无法判断该值的 C 类型」），而 LLVM 腿自己会按发射时登记的表兜过去——
     /// 一条腿过、一条腿不过。
-    fn all_stmt_refs(mir: &Mir) -> Vec<&Stmt> {
+    pub(crate) fn all_stmt_refs(mir: &Mir) -> Vec<&Stmt> {
         let mut out: Vec<&Stmt> = Vec::new();
         for body in Self::all_bodies(mir) {
             Self::collect_block_stmts(body, &mut out);

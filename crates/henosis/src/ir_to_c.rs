@@ -43,9 +43,90 @@ use std::collections::HashMap;
 
 use crate::ir::{Block, Callee, BinOp, Literal, Mir, Place, Stmt, Ty, UnOp, Value};
 
+/// n01 的负例闸门：可空容器目前只收 `List<Integer>?` 与 `List<Text>?`。
+///
+/// 其余可空容器（`List<Number>?` / `List<Boolean>?` / `List<记录>?` /
+/// `List<List<T>>?` / `Map<...>?`，包括嵌套在其它类型里的同形）都在生成前
+/// **明确拒绝**——否则可空标签会被静默剥掉，`null` 只能走到别的报错点，
+/// 非空路径又看起来可用，是一条半开门的静默边界。两个后端共用这一份判决。
+pub(crate) fn reject_unsupported_nullable_containers(mir: &Mir) -> Result<(), String> {
+    fn visit(ty: &Ty, top: bool) -> Result<(), String> {
+        match ty {
+            Ty::Nullable(inner) => match &**inner {
+                Ty::List(elem) => {
+                    if top && matches!(&**elem, Ty::Int | Ty::Text) {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "不接受可空容器 `{}`：n01 只支持标量载荷的 `List<Integer>?` 与 `List<Text>?`；\
+                             其余可空列表（Number / Boolean / 记录 / 嵌套列表）与 Map 尚未支持，拒绝生成",
+                            ty.describe()
+                        ))
+                    }
+                }
+                Ty::Map(..) => Err(format!(
+                    "不接受可空容器 `{}`：可空 Map（n08）尚未实现，n01 只支持 `List<Integer>?` 与 `List<Text>?`",
+                    ty.describe()
+                )),
+                other => visit(other, false),
+            },
+            Ty::List(inner) => visit(inner, false),
+            Ty::Map(k, v) | Ty::Result(k, v) => {
+                visit(k, false)?;
+                visit(v, false)
+            }
+            _ => Ok(()),
+        }
+    }
+    for ty in mir.slot_types.values() {
+        visit(ty, true)?;
+    }
+    for global in &mir.globals {
+        visit(&global.ty, true)?;
+    }
+    for function in &mir.functions {
+        for (_, _, ty) in &function.params {
+            visit(ty, true)?;
+        }
+        visit(&function.ret, true)?;
+    }
+    for layout in &mir.types {
+        for field in &layout.fields {
+            visit(&field.ty, true)?;
+        }
+        for method in &layout.methods {
+            for (_, _, ty) in &method.params {
+                visit(ty, true)?;
+            }
+            visit(&method.ret, true)?;
+        }
+    }
+    for closure in &mir.closures {
+        for (_, _, ty) in &closure.params {
+            visit(ty, true)?;
+        }
+        visit(&closure.ret, true)?;
+    }
+    // Reviewer P1：函数 / 方法 / 闭包的**函数体内**局部 `Stmt::Decl.ty` 也要扫。
+    // 未收的 Nullable 不会被 lower 登记进 slot_types（第一遍只收接受的两种列表），
+    // 所以只看 slot_types 会漏掉真正的局部声明。这里复用 lower 的全量遍历：
+    // 含嵌套块 / if / 循环 / switch 臂 / 尾值 / Sequence·Comptime 的 prelude。
+    for stmt in crate::lower::Lowerer::all_stmt_refs(mir) {
+        if let Stmt::Decl { ty, .. } = stmt {
+            visit(ty, true)?;
+        }
+    }
+    Ok(())
+}
+/// n01 的 `??` 负例文案（C / LLVM 共用）：`List<T>? ?? null` 本轮不做成可空结果。
+pub(crate) const OPTIONAL_LIST_COALESCE_NULL_MESSAGE: &str =
+    "`??` 右侧为 null 的 `List<T>? ?? null` 尚未支持（本批不扩成可空结果类型）：右侧请给出同载荷的列表，例如 `?? []`";
+
 /// 把一个 MIR 模块生成 C 源码。
 pub fn compile(mir: &Mir) -> Result<String, String> {
+    reject_unsupported_nullable_containers(mir)?;
     let mut generator = Generator::default();
+
     // 行号表：换行符的字节偏移（运行时错误信息要用真实行号）。
     generator.line_of_byte = mir
         .source_lines
@@ -2348,6 +2429,9 @@ impl Generator {
             // 语言层 `Number?` / `Boolean?` 的缺失聚合（与 hi_opt_int 同构）。
             "hi_opt_float" => "(hi_opt_float){ 0, 0.0 }".to_string(),
             "hi_opt_bool" => "(hi_opt_bool){ 0, 0 }".to_string(),
+            // n01：可空标量列表的缺失聚合（载荷本身是列表聚合）。
+            "hi_opt_ilist" => "(hi_opt_ilist){ 0, { 0, 0 } }".to_string(),
+            "hi_opt_slist" => "(hi_opt_slist){ 0, { 0, 0 } }".to_string(),
             // 值槽结果（Number 的带标签承载，见 hi_vlist 的归约入口）。
             "hi_val" => "(hi_val){ 0, 0, 0.0, 0 }".to_string(),
             "hi_opt_val" => "(hi_opt_val){ 0, { 0, 0, 0.0, 0 } }".to_string(),
@@ -3327,6 +3411,86 @@ impl Generator {
                         }
                     }
                 }
+                // **可空标量列表的结构相等**（`a == b` 两边都是 `List<Integer>?` /
+                // `List<Text>?`）：null 只等于 null；两边有值按载荷逐元素比。
+                // 运行时入口形参拆成标量（0019），两个后端共用同一份。
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if let (Some(left_ty), Some(right_ty)) =
+                        (self.value_ctype_opt(left), self.value_ctype_opt(right))
+                    {
+                        if left_ty == right_ty
+                            && matches!(left_ty.as_str(), "hi_opt_ilist" | "hi_opt_slist")
+                        {
+                            let function = if left_ty == "hi_opt_ilist" {
+                                "hi_opt_ilist_equal_fields"
+                            } else {
+                                "hi_opt_slist_equal_fields"
+                            };
+                            let left_code = self.emit_value(left)?;
+                            let right_code = self.emit_value(right)?;
+                            let lh = self.fresh_temp();
+                            let rh = self.fresh_temp();
+                            let call = format!(
+                                "({{ {left_ty} {lh} = {left_code}; {left_ty} {rh} = {right_code}; {function}({lh}.has, {lh}.value.len, {lh}.value.items, {rh}.has, {rh}.value.len, {rh}.value.items); }})"
+                            );
+                            return Ok(match op {
+                                BinOp::Eq => format!("({call} != 0)"),
+                                _ => format!("({call} == 0)"),
+                            });
+                        }
+                    }
+                }
+                // n01：可空列表与**非空同类列表**的比较（`b.xs == [1, 2]`）：
+                // 非空一侧包成 has=1 再按可选列表比较；null 与任何非空列表不等。
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if let (Some(left_ty), Some(right_ty)) =
+                        (self.value_ctype_opt(left), self.value_ctype_opt(right))
+                    {
+                        let mixed = match (left_ty.as_str(), right_ty.as_str()) {
+                            ("hi_opt_ilist", "hi_ilist") => Some(("hi_opt_ilist", "hi_ilist", true)),
+                            ("hi_ilist", "hi_opt_ilist") => Some(("hi_opt_ilist", "hi_ilist", false)),
+                            ("hi_opt_slist", "hi_slist") => Some(("hi_opt_slist", "hi_slist", true)),
+                            ("hi_slist", "hi_opt_slist") => Some(("hi_opt_slist", "hi_slist", false)),
+                            // `List<Text>? == []`：空列表字面量默认发 `hi_ilist`，按
+                            // 另一侧的可空载荷收敛到 `hi_slist` 后再比。
+                            ("hi_opt_slist", "hi_ilist")
+                                if matches!(right.as_ref(), Value::List { items: crate::ir::ListInit::Items(items), .. } if items.is_empty()) =>
+                            {
+                                Some(("hi_opt_slist", "hi_slist", true))
+                            }
+                            ("hi_ilist", "hi_opt_slist")
+                                if matches!(left.as_ref(), Value::List { items: crate::ir::ListInit::Items(items), .. } if items.is_empty()) =>
+                            {
+                                Some(("hi_opt_slist", "hi_slist", false))
+                            }
+                            _ => None,
+                        };
+                        if let Some((opt_ty, payload_ty, opt_left)) = mixed {
+                            let function = if opt_ty == "hi_opt_ilist" {
+                                "hi_opt_ilist_equal_fields"
+                            } else {
+                                "hi_opt_slist_equal_fields"
+                            };
+                            let mut l = self.emit_value(left)?;
+                            let mut r = self.emit_value(right)?;
+                            if opt_left && right_ty != payload_ty {
+                                r = self.coerce_to_ctype(payload_ty, Some(right), r)?;
+                            } else if !opt_left && left_ty != payload_ty {
+                                l = self.coerce_to_ctype(payload_ty, Some(left), l)?;
+                            }
+                            let oh = self.fresh_temp();
+                            let ph = self.fresh_temp();
+                            let (opt_code, plain_code) = if opt_left { (l, r) } else { (r, l) };
+                            let call = format!(
+                                "({{ {opt_ty} {oh} = {opt_code}; {payload_ty} {ph} = {plain_code}; {function}({oh}.has, {oh}.value.len, {oh}.value.items, 1, {ph}.len, {ph}.items); }})"
+                            );
+                            return Ok(match op {
+                                BinOp::Eq => format!("({call} != 0)"),
+                                _ => format!("({call} == 0)"),
+                            });
+                        }
+                    }
+                }
                 // **记录列表的结构相等**（`[Inner(v:1)] == [Inner(v:1)]`）：
                 // 元素是装箱的裸指针，元素比较器由 `rlist_val_equal` 按记录名生成。
                 // 元素键从**声明处**取（槽表 / 字段声明），与打印那条同一个判据。
@@ -3759,6 +3923,20 @@ impl Generator {
                         let boxed = self.box_value(&fallback_ty, &right)?;
                         return Ok(format!(
                             "({{ hi_opt_val {temp} = {left}; {temp}.has ? {temp}.value : ({boxed}); }})"
+                        ));
+                    }
+                    // n01：可空列表的回退值要落成载荷列表（`[]` 还要按载荷
+                    // 容器换壳）。不能像标量那样强转成 `hi_int`——那是编译错误。
+                    if opt_ty == "hi_opt_ilist" || opt_ty == "hi_opt_slist" {
+                        // P2：右侧 null 不能当载荷落（C 这里本来会走到旧的「只支持标量
+                        // 可空」文案）；与 LLVM 共用一条明确的「本轮不支持」诊断。
+                        if matches!(right_ir, Value::Literal(Literal::Null)) {
+                            return Err(OPTIONAL_LIST_COALESCE_NULL_MESSAGE.to_string());
+                        }
+                        let payload = Self::optional_payload(&opt_ty).unwrap();
+                        let fallback = self.coerce_to_ctype(payload, Some(right_ir), right)?;
+                        return Ok(format!(
+                            "({{ {opt_ty} {temp} = {left}; {temp}.has ? {temp}.value : ({fallback}); }})"
                         ));
                     }
                     // 回退值的类型跟着载荷走（与 `cbackend` 的 `??` 分支同一张表）。
@@ -5535,6 +5713,11 @@ impl Generator {
             Some("hi_illist") => {
                 return Ok(format!("hi_print_illist({arg_code}); hi_nl();"))
             }
+            // n01：`b.xs ?? [9]` / `if ... then [...] else [...]` 这类列表
+            // **表达式**（不是读槽 / 字段 / 字面量）的 C 类型就是裸列表容器。
+            // 以前这里落进形状分派末尾的 `_ => hi_print_int`，C 侧报类型不符。
+            Some("hi_ilist") => return Ok(format!("hi_print_ilist({arg_code}); hi_nl();")),
+            Some("hi_slist") => return Ok(format!("hi_print_slist({arg_code}); hi_nl();")),
             _ => {}
         }
         // Map：值槽打印器由 MIR 里的值类型决定（与旧路径同形）。
@@ -6306,6 +6489,9 @@ impl Generator {
             "hi_opt_bool" => "hi_print_opt_bool",
             // 值槽列表的取值：按 kind 精确印（Int 印 1，Float 印 1.5）。
             "hi_opt_val" => "hi_print_opt_val",
+            // n01：可空标量列表（缺失印 null，命中印列表）。
+            "hi_opt_ilist" => "hi_print_opt_ilist",
+            "hi_opt_slist" => "hi_print_opt_slist",
             other => return Err(format!("ir_to_c 没有可选值 {other} 的打印器")),
         };
         Ok(format!("{printer}({code}); hi_nl();"))
@@ -6566,6 +6752,11 @@ impl Generator {
         // 它对 `Value::Field` 的打印器选择有一条 `_ => hi_print_int` 的兜底。
         // 判据与生成侧同一份：`container_length_ctype`。
         if name == "length" && Self::container_length_ctype(&base_ty) {
+            return Some("hi_int".to_string());
+        }
+        // n01：可空标量列表的 `.length` 是载荷列表的长度（非空时）。生成侧
+        // 走带判空的运行时入口——null 接收者报运行时错误，不静默读成 0。
+        if name == "length" && matches!(base_ty.as_str(), "hi_opt_ilist" | "hi_opt_slist") {
             return Some("hi_int".to_string());
         }
         // 结果聚合的字段：`t.value`（Ok 载荷）/ `t.error`（Err 文本）/ `t.is_err`。
@@ -8588,6 +8779,9 @@ impl Generator {
                 "hi_opt_bool" => {
                     format!("hi_fmt_opt_bool(slot, v.{field}.has, v.{field}.value);")
                 }
+                // n01：可空标量列表的字段插值（缺失写 null）。
+                "hi_opt_ilist" => format!("hi_fmt_opt_ilist(slot, v.{field}.has, v.{field}.value.len, v.{field}.value.items);"),
+                "hi_opt_slist" => format!("hi_fmt_opt_slist(slot, v.{field}.has, v.{field}.value.len, v.{field}.value.items);"),
                 // 与 `hi_print_<Record>` 的同一条边界：类字段（`hi_cls_X`）没有
                 // 整值打印器，明确报错而不是猜一个。
                 other => {
@@ -11062,6 +11256,9 @@ impl Generator {
                         Some("hi_opt_bool") => Some("int".to_string()),
                         // 值槽载荷（hi_vlist 的 get）：回退值装箱后仍是带标签的值。
                         Some("hi_opt_val") => Some("hi_val".to_string()),
+                        // n01：可空标量列表的 `??` 结果是它的载荷列表。
+                        Some("hi_opt_ilist") => Some("hi_ilist".to_string()),
+                        Some("hi_opt_slist") => Some("hi_slist".to_string()),
                         // 左值不是可选值：`??` 的结果就是左值本身。
                         None => self.value_ctype_opt(left),
                         Some(_) => None,
@@ -11684,6 +11881,20 @@ impl Generator {
                 "hi_opt_float" => "hi_fmt_opt_float",
                 _ => "hi_fmt_opt_bool",
             };
+            // n01：可空列表走拆字段的 `hi_fmt_opt_*`（列表聚合按值传参只在 C 侧；
+            // 这里传字段，与 LLVM 侧同一个运行时入口）。
+            if ty == "hi_opt_ilist" {
+                return Ok((
+                    format!("{ty} {temp} = {code};"),
+                    format!("hi_fmt_opt_ilist({slot}, {temp}.has, {temp}.value.len, {temp}.value.items);"),
+                ));
+            }
+            if ty == "hi_opt_slist" {
+                return Ok((
+                    format!("{ty} {temp} = {code};"),
+                    format!("hi_fmt_opt_slist({slot}, {temp}.has, {temp}.value.len, {temp}.value.items);"),
+                ));
+            }
             return Ok((
                 format!("{ty} {temp} = {code};"),
                 format!("{append}({slot}, {temp}.has, {temp}.value);"),
@@ -11787,6 +11998,8 @@ impl Generator {
                             "hi_opt_float" => "hi_print_opt_float",
                             "hi_opt_bool" => "hi_print_opt_bool",
                             "hi_opt_val" => "hi_print_opt_val",
+                            "hi_opt_ilist" => "hi_print_opt_ilist",
+                            "hi_opt_slist" => "hi_print_opt_slist",
                             _ => "hi_print_opt_str",
                         };
                         statements.push(format!("{printer}({code});"));
@@ -12488,6 +12701,11 @@ impl Generator {
             Place::Index(base, index) => {
                 let element = self.index_element_ctype(base);
                 let container = self.place_ctype(base);
+                // n01：可空标量列表还没有下标取用（`.length` 已有带判空的入口）。
+                // 明确拒绝，别让它落到 `{base}.items[...]` 生成 clang 的成员错误。
+                if matches!(container.as_deref(), Some("hi_opt_ilist" | "hi_opt_slist")) {
+                    return Err("ir_to_c 还不支持对可空列表下标取值：先用 `??` 收敛成非空列表，或改用 `.length`".to_string());
+                }
                 // 值槽列表的元素 V：**先算**（下面 `emit_place` 会把 base 换成代码串，
                 // 而 `vlist_element_ctype_of` 要的是 `Place`）。
                 let vlist_element = self.vlist_element_ctype_of(base);
@@ -12753,6 +12971,15 @@ impl Generator {
                         .unwrap_or(false)
                 {
                     return Ok(format!("{base}.len"));
+                }
+                // n01：可空标量列表 `.length`：先判 has，null 时由运行时报错；
+                // 非空时取载荷的 len。`base` 只求值一次（窗口里落临时量）。
+                if name == "length" && matches!(base_ty.as_deref(), Some("hi_opt_ilist" | "hi_opt_slist")) {
+                    let ty = base_ty.as_deref().unwrap();
+                    let holder = self.fresh_temp();
+                    return Ok(format!(
+                        "({{ {ty} {holder} = {base}; hi_opt_list_length_fields({holder}.has, {holder}.value.len); }})"
+                    ));
                 }
                 Ok(format!("{base}.{name}"))
             }
@@ -13206,6 +13433,14 @@ impl Generator {
             Ty::Text => Some("hi_opt_str"),
             Ty::Num => Some("hi_opt_float"),
             Ty::Bool => Some("hi_opt_bool"),
+            // n01：只收标量元素的两种列表（Integer / Text）。
+            // 其余列表（Number / Boolean / 记录 / 嵌套列表）与 Map 的可空版本
+            // 由 `reject_unsupported_nullable_containers` 明确拒绝。
+            Ty::List(elem) => match &**elem {
+                Ty::Int => Some("hi_opt_ilist"),
+                Ty::Text => Some("hi_opt_slist"),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -13224,6 +13459,9 @@ impl Generator {
             // 值槽列表的取值 / 最小 / 最大：载荷本身就是带标签的值槽
             // （Number 的 Integer/Float 联合不能压成一个标量）。
             "hi_opt_val" => Some("hi_val"),
+            // n01：可空标量列表的载荷就是列表聚合本身。
+            "hi_opt_ilist" => Some("hi_ilist"),
+            "hi_opt_slist" => Some("hi_slist"),
             _ => None,
         }
     }
@@ -13351,7 +13589,10 @@ impl Generator {
         };
         match value {
             Some(Value::Literal(crate::ir::Literal::Null)) | None => {
-                Ok(format!("({target}){{ 0, 0 }}"))
+                // 聚合载荷的零值不能写 `{ 0, 0 }`（hi_ilist / hi_slist 是嵌套
+                // 聚合，必须按 default_return 逐层给零值）。标量载荷的产物与
+                // 以前逐字节相同（default_return 对 hi_opt_int 等给的正是 { 0, 0 }）。
+                Ok(self.default_return(target))
             }
             Some(value) => {
                 // 「同型原样」= **C 类型串相同 且 可空性相同**。
@@ -13397,6 +13638,14 @@ impl Generator {
                         return self.emit_match_value(scrutinee, arms, Some(target))
                     }
                     _ => {}
+                }
+                // n01：可空列表的载荷是**聚合**，C 不允许把聚合强转换成类型名
+                // （`(hi_ilist)(code)` 是约束违规）。落位走载荷目标的同一条
+                // `coerce_to_ctype`（含 `[]` 的容器换壳），再包成 `{ 1, 载荷 }`。
+                if target == "hi_opt_ilist" || target == "hi_opt_slist" {
+                    let payload = Self::optional_payload(target).unwrap();
+                    let payload_code = self.coerce_to_ctype(payload, Some(value), code)?;
+                    return Ok(format!("({target}){{ 1, {payload_code} }}"));
                 }
                 Ok(format!("({target}){{ 1, ({payload})({code}) }}"))
             }
@@ -13472,6 +13721,8 @@ impl Generator {
             "hi_opt_float" => Some("hi_opt_float_has"),
             "hi_opt_bool" => Some("hi_opt_bool_has"),
             "hi_opt_val" => Some("hi_opt_val_has"),
+            "hi_opt_ilist" => Some("hi_opt_ilist_has"),
+            "hi_opt_slist" => Some("hi_opt_slist_has"),
             _ => None,
         }
     }
@@ -13957,6 +14208,8 @@ impl Generator {
                     "hi_opt_str" => "hi_print_opt_str",
                     "hi_opt_float" => "hi_print_opt_float",
                     "hi_opt_bool" => "hi_print_opt_bool",
+                    "hi_opt_ilist" => "hi_print_opt_ilist",
+                    "hi_opt_slist" => "hi_print_opt_slist",
                     other => return Err(format!("记录字段 `{field}` 的类型 {other} 还不能打印")),
                 };
                 out.push_str(&format!("    {printer}(v.{field});\n"));
@@ -14038,6 +14291,9 @@ impl Generator {
                         "hi_opt_bool" => format!(
                             "(a.{field}.has == b.{field}.has && (!a.{field}.has || a.{field}.value == b.{field}.value))"
                         ),
+                        // n01：可空标量列表先比 has，两边都有值时逐元素比（null 只等于 null）。
+                        "hi_opt_ilist" => format!("hi_opt_ilist_equal_fields(a.{field}.has, a.{field}.value.len, a.{field}.value.items, b.{field}.has, b.{field}.value.len, b.{field}.value.items)"),
+                        "hi_opt_slist" => format!("hi_opt_slist_equal_fields(a.{field}.has, a.{field}.value.len, a.{field}.value.items, b.{field}.has, b.{field}.value.len, b.{field}.value.items)"),
                         other if used.contains(other) => {
                             format!("(hi_eqeq_{other}(a.{field}, b.{field}))")
                         }

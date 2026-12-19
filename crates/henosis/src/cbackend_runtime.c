@@ -270,6 +270,51 @@ void hi_print_slist_fields(hi_int len, const char **items) {
     hi_print_slist(list);
 }
 
+/* ---- n01：可空标量列表（List<Text>? / List<Integer>?）----
+ * 与 hi_opt_int 同形：{ int has; <列表聚合> value; }。只收标量元素的
+ * 两种列表（hi_slist / hi_ilist）；Map 与其余元素类型的可空版本不在这一批。
+ * has 为 0 时载荷是零值，打印器绝不读它。 */
+typedef struct {
+    int has;
+    hi_slist value;
+} hi_opt_slist;
+
+int hi_opt_slist_has(hi_opt_slist option) { return option.has; }
+
+void hi_print_opt_slist(hi_opt_slist option) {
+    if (option.has) {
+        hi_print_slist(option.value);
+    } else {
+        hi_print_str("null");
+    }
+}
+
+/* LLVM 后端不能按值传聚合（0019），所以另给拆字段入口。 */
+void hi_print_opt_slist_fields(int has, hi_int len, const char **items) {
+    if (has) {
+        hi_print_slist_fields(len, items);
+    } else {
+        hi_print_str("null");
+    }
+}
+
+void hi_fmt_slist(char *slot, hi_int len, const char **items) {
+    hi_fmt_str(slot, "[");
+    for (hi_int i = 0; i < len; i++) {
+        if (i > 0) hi_fmt_str(slot, ", ");
+        hi_fmt_str(slot, items[i]);
+    }
+    hi_fmt_str(slot, "]");
+}
+
+void hi_fmt_opt_slist(char *slot, int has, hi_int len, const char **items) {
+    if (has) {
+        hi_fmt_slist(slot, len, items);
+    } else {
+        hi_fmt_str(slot, "null");
+    }
+}
+
 hi_slist hi_slist_from(hi_int len, const char **items) {
     hi_slist out;
     out.len = len;
@@ -390,6 +435,51 @@ void hi_print_ilist(hi_ilist list) {
         hi_print_int(list.items[i]);
     }
     hi_print_str("]");
+}
+
+/* ---- n01：可空整数列表（List<Integer>?）---- */
+typedef struct {
+    int has;
+    hi_ilist value;
+} hi_opt_ilist;
+
+int hi_opt_ilist_has(hi_opt_ilist option) { return option.has; }
+
+void hi_print_opt_ilist(hi_opt_ilist option) {
+    if (option.has) {
+        hi_print_ilist(option.value);
+    } else {
+        hi_print_str("null");
+    }
+}
+
+void hi_print_opt_ilist_fields(int has, hi_int len, hi_int *items) {
+    if (has) {
+        hi_ilist list;
+        list.len = len;
+        list.items = items;
+        hi_print_ilist(list);
+    } else {
+        hi_print_str("null");
+    }
+}
+
+void hi_fmt_opt_ilist(char *slot, int has, hi_int len, hi_int *items) {
+    if (has) {
+        hi_fmt_ilist(slot, len, items);
+    } else {
+        hi_fmt_str(slot, "null");
+    }
+}
+
+/* `.length`：解释器对非空列表给整数、对 null 直接报错；这里同样在
+ * has==0 时运行时失败，绝不把缺失的载荷读成 0（那会静默印成 0）。 */
+hi_int hi_opt_list_length_fields(int has, hi_int len) {
+    if (!has) {
+        fputs("运行时错误: 对 null 的列表取 .length\n", stderr);
+        exit(1);
+    }
+    return len;
 }
 
 /* ---- 列表（元素是整数列表）----
@@ -4009,6 +4099,22 @@ int hi_slist_equal(hi_int a_len, const char **a_items, hi_int b_len, const char 
         }
     }
     return 1;
+}
+
+/* n01：可空列表的结构相等。null 只等于 null；有值按载荷逐元素比。
+ * 形参拆成标量（0019），两个后端共用这一份入口。 */
+int hi_opt_ilist_equal_fields(int a_has, hi_int a_len, hi_int *a_items,
+                              int b_has, hi_int b_len, hi_int *b_items) {
+    if (a_has != b_has) return 0;
+    if (!a_has) return 1;
+    return hi_ilist_equal(a_len, a_items, b_len, b_items);
+}
+
+int hi_opt_slist_equal_fields(int a_has, hi_int a_len, const char **a_items,
+                              int b_has, hi_int b_len, const char **b_items) {
+    if (a_has != b_has) return 0;
+    if (!a_has) return 1;
+    return hi_slist_equal(a_len, a_items, b_len, b_items);
 }
 
 /* 记录 / Map / Json 元素的列表（`hi_rlist`）：元素是**装箱的裸指针**，

@@ -6170,3 +6170,214 @@ fn nested_list_same_container_field_method_closure_three_way() {
     assert_eq!(expected, "[[1]]\n[[1]]\n[[1]]\n", "同容器字段链/方法/闭包的基准变了");
     run_three_way("nested-list-same-container-callees", NESTED_LIST_SAME_CONTAINER_CALLEES);
 }
+
+/// n01（PR2）：**标量载荷的可空列表** `List<Integer>?` / `List<Text>?` 的三路回归。
+///
+/// 覆盖 null / 非空 / 打印 / 可空相等 / 混合相等 / `??` / 插值 / `.length`：
+/// - 字段读取走 `hi_opt_ilist` / `hi_opt_slist`（`{ int has; <列表> value; }`）；
+/// - `== null` 判 `has`，可空对可空与可空对非空都要按载荷结构比较；
+/// - `.length` 在 `is not null` 的收敛分支里可用（null 接收者运行时失败，见负例）；
+/// - 打印 / 插值 / 记录打印与记录插值都印 `null` 或缺省时的列表文本。
+const OPTIONAL_SCALAR_LIST_FIELDS: &str = r#"record R { xs: List<Integer>? ys: List<Text>? }
+let a = R(xs: null, ys: null)
+let b = R(xs: [1, 2], ys: ["a", "b"])
+print(a.xs)
+print(b.xs)
+print(a.ys)
+print(b.ys)
+print(a.xs == null)
+print(b.xs != null)
+print(a.ys == null)
+print(b.ys != null)
+print(a.xs == b.xs)
+print(a.xs == a.xs)
+print(b.xs == b.xs)
+print(a.ys == b.ys)
+print(b.ys == b.ys)
+print(b.xs ?? [9])
+print(a.xs ?? [9])
+print(b.ys ?? ["z"])
+print(a.ys ?? ["z"])
+if b.xs is not null { print(b.xs.length) }
+if a.xs is null { print("nil") }
+print("xs={b.xs} ys={b.ys} axs={a.xs}")
+print(b)
+print("{b}")
+print(b.xs == [1, 2])
+print(b.ys == ["a", "b"])
+"#;
+
+#[test]
+fn optional_scalar_list_fields_run_three_way() {
+    let expected = henosis::eval::run(OPTIONAL_SCALAR_LIST_FIELDS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "null\n[1, 2]\nnull\n[a, b]\ntrue\ntrue\ntrue\ntrue\nfalse\ntrue\ntrue\nfalse\ntrue\n[1, 2]\n[9]\n[a, b]\n[z]\n2\nnil\nxs=[1, 2] ys=[a, b] axs=null\nR { xs: [1, 2], ys: [a, b] }\nR { xs: [1, 2], ys: [a, b] }\ntrue\ntrue\n",
+        "可空列表字段 / 打印 / 比较的解释器基准变了"
+    );
+    run_three_way("optional-scalar-list-fields", OPTIONAL_SCALAR_LIST_FIELDS);
+}
+
+/// n01：可空列表的**槽 / 形参 / 返回值 / 分支汇合 / 闭包 / 空列表换壳**。
+///
+/// - 顶层 `let g: List<Integer>? = null`：`fill_slot_types` 必须登记可空列表标签；
+/// - `fn pick(...) -> List<Integer>?` / `fn measure(...) -> Integer?`：形参与返回值；
+/// - `let z: List<Integer>? = if ... then [1, 2] else null`：分支按目标可空聚合汇合；
+/// - `e: List<Text>? = []` 与 `e == []`：空列表字面量按载荷容器换壳 `%hi_slist`；
+/// - 有返回标注的闭包 `(xs: List<Integer>?) -> List<Integer> => xs ?? [0]`。
+const OPTIONAL_SCALAR_LIST_FORMS: &str = r#"let g: List<Integer>? = null
+let h: List<Integer>? = [3]
+let h2: List<Text>? = ["x"]
+let e: List<Text>? = []
+let e2: List<Integer>? = []
+print(g)
+print(h)
+print(h2)
+print(e)
+print(e2)
+print(h.length)
+print(h2.length)
+print(e.length)
+print(g == null)
+print(h != null)
+print(e == [])
+print(h == [3])
+print(e2 == [])
+fn show(xs: List<Integer>?) -> Text { return "xs={xs}" }
+print(show(null))
+print(show([1, 2]))
+fn pick(xs: List<Integer>?) -> List<Integer>? { if xs is null { return null } return xs }
+print(pick(null))
+print(pick([7, 8]))
+fn measure(xs: List<Integer>?) -> Integer? { if xs is null { return null } return xs.length }
+print(measure(null))
+print(measure([1, 2, 3]))
+let z1: List<Integer>? = if true then [1, 2] else null
+let z2: List<Integer>? = if false then [1, 2] else null
+let z3: List<Text>? = if true then [] else null
+print(z1)
+print(z2)
+print(z3)
+let f = (xs: List<Integer>?) -> List<Integer> => xs ?? [0]
+print(f(null))
+print(f([4, 5]))
+print(h ?? [9])
+print(g ?? [9])
+print(e ?? ["z"])
+"#;
+
+#[test]
+fn optional_scalar_list_slots_returns_and_branches_run_three_way() {
+    let expected = henosis::eval::run(OPTIONAL_SCALAR_LIST_FORMS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "null\n[3]\n[x]\n[]\n[]\n1\n1\n0\ntrue\ntrue\ntrue\ntrue\ntrue\nxs=null\nxs=[1, 2]\nnull\n[7, 8]\nnull\n3\n[1, 2]\nnull\n[]\n[0]\n[4, 5]\n[3]\n[9]\n[]\n",
+        "可空列表槽 / 返回值 / 分支汇合的解释器基准变了"
+    );
+    run_three_way("optional-scalar-list-forms", OPTIONAL_SCALAR_LIST_FORMS);
+}
+/// n01：空列表回退 / 可空变量重赋值 / 类字段方法，防「只修记录字段」的半开门。
+/// - `e ?? []`（`List<Text>?` 空回退）要按载荷容器换壳成 `%hi_slist`；
+/// - `var v: List<Integer>?` 的 `v = [1, 2]` 与 `v = null` 走同一落位；
+/// - `class Box { let xs: List<Integer>? }` 的字段 + 方法内 `xs.length` / 插值。
+const OPTIONAL_SCALAR_LIST_EMPTY_FALLBACK_AND_CLASS: &str = r#"let e: List<Text>? = null
+print(e ?? [])
+print(e ?? ["z"])
+var v: List<Integer>? = null
+print(v)
+v = [1, 2]
+print(v)
+print(v == [1, 2])
+v = null
+print(v)
+class Box { let xs: List<Integer>?
+    fn n() -> Integer? { if xs is null { return null } return xs.length }
+    fn show() -> Text { return "xs={xs}" }
+}
+let b1 = Box(xs: null)
+let b2 = Box(xs: [4, 5])
+print(b1.show())
+print(b2.show())
+print(b1.n())
+print(b2.n())
+"#;
+
+#[test]
+fn optional_scalar_list_empty_fallback_and_class_fields_run_three_way() {
+    let expected = henosis::eval::run(OPTIONAL_SCALAR_LIST_EMPTY_FALLBACK_AND_CLASS)
+        .expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "[]\n[z]\nnull\n[1, 2]\ntrue\nnull\nxs=null\nxs=[4, 5]\nnull\n2\n",
+        "可空列表空回退 / 重赋值 / 类字段的解释器基准变了"
+    );
+    run_three_way(
+        "optional-scalar-list-empty-fallback-and-class",
+        OPTIONAL_SCALAR_LIST_EMPTY_FALLBACK_AND_CLASS,
+    );
+}
+/// n01 P3：`??` 必须短路——左值非空时 fallback（含可观察副作用）不执行。
+///
+/// 覆盖可空列表与可空标量：`g ?? noisy()` / `n ?? noisyn()` 在左值非空时
+/// 不能先打印 `noise*`；左值为 null 时三路都必须打印 fallback 的副作用并取值。
+const OPTIONAL_SCALAR_LIST_COALESCE_SHORT_CIRCUIT: &str = r#"fn noisy() -> List<Integer> {
+    print("noise")
+    return [1]
+}
+fn noisyn() -> Integer {
+    print("noise-n")
+    return 7
+}
+let g: List<Integer>? = [5]
+print(g ?? noisy())
+let h: List<Integer>? = null
+print(h ?? noisy())
+let n: Integer? = 5
+print(n ?? noisyn())
+let m: Integer? = null
+print(m ?? noisyn())
+"#;
+
+#[test]
+fn optional_scalar_list_coalesce_is_short_circuit_three_way() {
+    let expected = henosis::eval::run(OPTIONAL_SCALAR_LIST_COALESCE_SHORT_CIRCUIT)
+        .expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "[5]\nnoise\n[1]\n5\nnoise-n\n7\n",
+        "可空列表/标量 ?? 短路的解释器基准变了"
+    );
+    run_three_way(
+        "optional-scalar-list-coalesce-short-circuit",
+        OPTIONAL_SCALAR_LIST_COALESCE_SHORT_CIRCUIT,
+    );
+}
+
+/// n01：**记录整体 `==`** 且字段里含可空标量列表（reviewer p08b）。
+///
+/// C 的 `hi_eqeq_R` 与 LLVM 的 `emit_record_equal` 都要按 `has + 载荷` 比较，
+/// 不能比聚合内存或恒真；`a == c` / `a != c` 同时钉住不是恒真。
+const OPTIONAL_SCALAR_LIST_RECORD_EQUALITY: &str = r#"record R { xs: List<Integer>? ys: List<Text>? }
+let a = R(xs: null, ys: null)
+let b = R(xs: null, ys: null)
+let c = R(xs: [1], ys: ["x"])
+print(a == b)
+print(a == c)
+print(a != c)
+print(c == R(xs: [1], ys: ["x"]))
+"#;
+
+#[test]
+fn optional_scalar_list_record_equality_run_three_way() {
+    let expected = henosis::eval::run(OPTIONAL_SCALAR_LIST_RECORD_EQUALITY)
+        .expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "true\nfalse\ntrue\ntrue\n",
+        "记录整体 == 的解释器基准变了"
+    );
+    run_three_way(
+        "optional-scalar-list-record-equality",
+        OPTIONAL_SCALAR_LIST_RECORD_EQUALITY,
+    );
+}

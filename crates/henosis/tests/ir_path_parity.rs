@@ -1234,3 +1234,137 @@ fn writing_a_captured_binding_reports_the_interpreter_message() {
         "写回捕获槽没有落成解释器同一条错误：\n{generated}"
     );
 }
+/// n01（PR2）的负例：**未收进本批的可空容器载荷，两个后端都必须明确拒绝**。
+///
+/// 只收 `List<Integer>?` / `List<Text>?`（标量载荷）。其余可空列表
+/// （Number / Boolean / 记录 / 嵌套列表，含 `List<List<T>>?`）与可空 Map（n08）
+/// 在生成前统一拒绝——不能让可空标签被静默剥掉后走到半开门的非空路径。
+#[test]
+fn optional_scalar_list_unsupported_payloads_are_rejected_by_both_backends() {
+    let needle = "不接受可空容器";
+    for (name, src) in [
+        (
+            "List<List<Integer>>? 的 null",
+            "record R { xss: List<List<Integer>>? }\nlet r = R(xss: null)\nprint(r.xss)\n",
+        ),
+        (
+            "List<List<Integer>>? 的非空嵌套列表",
+            "record R { xss: List<List<Integer>>? }\nlet r = R(xss: [[1, 2], [3]])\nprint(r.xss)\n",
+        ),
+        (
+            "List<Number>? 的 null",
+            "record R { xs: List<Number>? }\nlet r = R(xs: null)\nprint(r.xs)\n",
+        ),
+        (
+            "List<Boolean>? 的非空值",
+            "record R { xs: List<Boolean>? }\nlet r = R(xs: [true])\nprint(r.xs)\n",
+        ),
+        (
+            "List<记录>? 的 null",
+            "record P { v: Integer }\nrecord R { xs: List<P>? }\nlet r = R(xs: null)\nprint(r.xs)\n",
+        ),
+        (
+            "Map<Text, Integer>? 的 null（n08 未做）",
+            "record R { m: Map<Text, Integer>? }\nlet r = R(m: null)\nprint(r.m)\n",
+        ),
+        (
+            "Map<Text, Integer>? 的非空值（n08 未做）",
+            "record R { m: Map<Text, Integer>? }\nlet r = R(m: {\"a\": 1})\nprint(r.m)\n",
+        ),
+        // Reviewer P1：真正的**函数体内**局部声明（不是顶层 `let` / GlobalVar）。
+        (
+            "fn 内 List<Boolean>? = [true]",
+            "fn t() {\n    let xs: List<Boolean>? = [true]\n    print(xs)\n}\nt()\n",
+        ),
+        (
+            "fn 内 List<List<Integer>>? = [[1, 2]]",
+            "fn t() {\n    let xs: List<List<Integer>>? = [[1, 2]]\n    print(xs)\n}\nt()\n",
+        ),
+        (
+            "fn 内 Map<Text, Integer>? = {\"a\": 1}",
+            "fn t() {\n    let m: Map<Text, Integer>? = {\"a\": 1}\n    print(m)\n}\nt()\n",
+        ),
+        (
+            "fn 内 List<Number>? = null",
+            "fn t() {\n    let xs: List<Number>? = null\n    print(xs)\n}\nt()\n",
+        ),
+        (
+            "方法内 List<Boolean>? = [true]",
+            "class Box {\n    fn t() {\n        let xs: List<Boolean>? = [true]\n        print(xs)\n    }\n}\nBox().t()\n",
+        ),
+        (
+            "闭包内 List<Boolean>? = [true]",
+            "let f = () -> None => {\n    let xs: List<Boolean>? = [true]\n    print(xs)\n}\nf()\n",
+        ),
+        (
+            "嵌套 if 内 List<Boolean>? = [true]",
+            "fn t() {\n    if true {\n        let xs: List<Boolean>? = [true]\n        print(xs)\n    }\n}\nt()\n",
+        ),
+        (
+            "元素位置的可空列表（List<List<Integer>?>）",
+            "let xs: List<List<Integer>?> = [[1], null]\nprint(xs)\n",
+        ),
+    ] {
+        assert_both_backends_reject(name, src, needle);
+    }
+}
+/// n01 P2：`List<T>? ?? null` 本轮不做可空结果类型，两后端必须明确拒绝，
+/// 不能把 `null` 当载荷塞进 `hi_ilist` / `%hi_ilist`（那会生成非法 C / 非法 IR）。
+#[test]
+fn optional_scalar_list_coalesce_null_is_rejected_by_both_backends() {
+    let needle = "右侧为 null";
+    for (name, src) in [
+        (
+            "List<Integer>? ?? null（槽）",
+            "let xs: List<Integer>? = null\nprint(xs ?? null)\n",
+        ),
+        (
+            "List<Text>? ?? null（字段）",
+            "record R { ys: List<Text>? }\nlet r = R(ys: null)\nprint(r.ys ?? null)\n",
+        ),
+    ] {
+        assert_both_backends_reject(name, src, needle);
+    }
+}
+/// n01 的第二个负例：**可空列表为 null 时取 `.length` 必须失败，不能静默给 0**。
+///
+/// 解释器对 null 接收者的 `.length` 报错（`未实现的成员 .length`）。两个原生
+/// 后端共用 `hi_opt_list_length_fields(has, len)`：has==0 时运行时失败，退出码 1、
+/// stdout 为空。这里钉「两个后端都失败且报错文本一致」，避免把缺失载荷读成 0。
+#[test]
+fn optional_scalar_list_null_length_fails_loudly_in_both_backends() {
+    if !have_compiler() {
+        eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
+        return;
+    }
+    let src = "let xs: List<Integer>? = null\nprint(xs.length)\n";
+    assert!(henosis::eval::run(src).is_err(), "解释器必须拒绝 null 的 .length");
+    let dir = work_dir();
+    let src_path = dir.join("optional-list-null-length.henosis");
+    fs::write(&src_path, src).unwrap();
+    let mut stderrs: Vec<String> = Vec::new();
+    for (tag, llvm) in [("c", false), ("llvm", true)] {
+        let exe = dir.join(format!("optional-list-null-length-{tag}{}", std::env::consts::EXE_SUFFIX));
+        let mut build = Command::new(env!("CARGO_BIN_EXE_henosis"));
+        build.arg("build").arg(&src_path).arg(format!("--out={}", exe.display()));
+        if llvm {
+            build.arg(format!("--emit-llvm={}", dir.join("optional-list-null-length.ll").display()));
+        }
+        let output = build.output().unwrap();
+        assert!(
+            output.status.success(),
+            "n01 null .length（{tag}）应当构建成功、到运行时才失败：\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let run = Command::new(&exe).output().unwrap();
+        assert_eq!(run.status.code(), Some(1), "n01 null .length（{tag}）应当以 1 退出");
+        assert!(run.stdout.is_empty(), "n01 null .length（{tag}）不应该印出任何值");
+        let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+        assert!(
+            stderr.contains("对 null 的列表取 .length"),
+            "n01 null .length（{tag}）的报错没有说清是 null：{stderr}"
+        );
+        stderrs.push(stderr);
+    }
+    assert_eq!(stderrs[0], stderrs[1], "n01 null .length 的 C / LLVM 报错文本必须一致");
+}

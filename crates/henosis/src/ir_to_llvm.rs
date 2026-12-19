@@ -170,6 +170,7 @@ impl ValueKind {
 ///
 /// 与 `ir_to_c::compile` 同签名：失败返回可读的中文原因，**不静默降级**。
 pub fn compile(mir: &Mir) -> Result<String, String> {
+    crate::ir_to_c::reject_unsupported_nullable_containers(mir)?;
     let mut generator = Generator::new(mir);
     generator.emit_module()?;
     Ok(generator.finish())
@@ -1537,6 +1538,12 @@ impl<'a> Generator<'a> {
             Ty::Text => Some("%hi_opt_str"),
             Ty::Num => Some("%hi_opt_float"),
             Ty::Bool => Some("%hi_opt_bool"),
+            // n01：只收标量元素的两种列表（Integer / Text）；其余由共享闸门拒绝。
+            Ty::List(elem) => match &**elem {
+                Ty::Int => Some("%hi_opt_ilist"),
+                Ty::Text => Some("%hi_opt_slist"),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -1553,6 +1560,9 @@ impl<'a> Generator<'a> {
             "%hi_opt_bool" => Some("i32"),
             // 值槽列表的取值 / 最小 / 最大：载荷是带标签的 %hi_val。
             "%hi_opt_val" => Some("%hi_val"),
+            // n01：可空标量列表的载荷就是列表聚合本身。
+            "%hi_opt_ilist" => Some("%hi_ilist"),
+            "%hi_opt_slist" => Some("%hi_slist"),
             _ => None,
         }
     }
@@ -1568,6 +1578,9 @@ impl<'a> Generator<'a> {
             "%hi_opt_float" => Some(("i32", "double")),
             "%hi_opt_bool" => Some(("i32", "i32")),
             "%hi_opt_val" => Some(("i32", "%hi_val")),
+            // n01：可空标量列表。
+            "%hi_opt_ilist" => Some(("i32", "%hi_ilist")),
+            "%hi_opt_slist" => Some(("i32", "%hi_slist")),
             _ => None,
         }
     }
@@ -4395,8 +4408,72 @@ impl<'a> Generator<'a> {
                 return Ok((code, "i32".to_string()));
             }
         }
-        let (left_code, left_ty) = self.emit_value(left)?;
-        let (right_code, right_ty) = self.emit_value(right)?;
+        let (mut left_code, mut left_ty) = self.emit_value(left)?;
+        // P3：`??` 必须**短路**——右值只在左值缺席时求值。可空列表与可空标量
+        // 走延迟求值入口（右值在 miss 块里才 emit）；其余左类型仍走原有路径。
+        if matches!(op, crate::ir::BinOp::Coalesce) {
+            if matches!(left_ty.as_str(), "%hi_opt_ilist" | "%hi_opt_slist") {
+                return self.emit_coalesce_optional_list(left_code, &left_ty, right);
+            }
+            if matches!(
+                left_ty.as_str(),
+                "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool"
+            ) && !matches!(right, Value::Literal(Literal::Null))
+            {
+                return self.emit_coalesce_optional_scalar(left_code, &left_ty, right);
+            }
+        }
+        let (mut right_code, mut right_ty) = self.emit_value(right)?;
+        // n01：可空列表与非空同类列表比较（`b.xs == [1, 2]`）：把非空一侧
+        // 包成 has=1 的可选聚合，下面同一段可选列表比较即可（null 与非空不等）。
+        if matches!(op, crate::ir::BinOp::Eq | crate::ir::BinOp::Ne) {
+            let mixed = match (left_ty.as_str(), right_ty.as_str()) {
+                ("%hi_opt_ilist", "%hi_ilist") => Some(("%hi_opt_ilist", "%hi_ilist", true)),
+                ("%hi_ilist", "%hi_opt_ilist") => Some(("%hi_opt_ilist", "%hi_ilist", false)),
+                ("%hi_opt_slist", "%hi_slist") => Some(("%hi_opt_slist", "%hi_slist", true)),
+                ("%hi_slist", "%hi_opt_slist") => Some(("%hi_opt_slist", "%hi_slist", false)),
+                // `List<Text>? == []`：空列表字面量默认发 `%hi_ilist`，按另一侧的
+                // 可空载荷先收敛到 `%hi_slist`。
+                ("%hi_opt_slist", "%hi_ilist")
+                    if matches!(right, Value::List { items: ListInit::Items(items), .. } if items.is_empty()) =>
+                {
+                    Some(("%hi_opt_slist", "%hi_slist", true))
+                }
+                ("%hi_ilist", "%hi_opt_slist")
+                    if matches!(left, Value::List { items: ListInit::Items(items), .. } if items.is_empty()) =>
+                {
+                    Some(("%hi_opt_slist", "%hi_slist", false))
+                }
+                _ => None,
+            };
+            if let Some((opt_ty, payload_ty, opt_left)) = mixed {
+                let plain = if opt_left {
+                    if right_ty == payload_ty {
+                        right_code.clone()
+                    } else {
+                        self.coerce_value(Some(right), right_code.clone(), &right_ty, payload_ty)?
+                    }
+                } else if left_ty == payload_ty {
+                    left_code.clone()
+                } else {
+                    self.coerce_value(Some(left), left_code.clone(), &left_ty, payload_ty)?
+                };
+                let wrapped = self.build_aggregate(
+                    opt_ty,
+                    &[
+                        (0, "i32".to_string(), "1".to_string()),
+                        (1, payload_ty.to_string(), plain),
+                    ],
+                );
+                if opt_left {
+                    right_code = wrapped;
+                    right_ty = opt_ty.to_string();
+                } else {
+                    left_code = wrapped;
+                    left_ty = opt_ty.to_string();
+                }
+            }
+        }
         // **列表的结构相等**（`[1, 2] == [1, 2]`）：长度 + 逐元素。
         // 运行时入口与 C 侧**同一个**（`hi_ilist_equal` / `hi_slist_equal` /
         // `hi_vlist_equal`，在 `cbackend_runtime.c` 末尾）。
@@ -4444,6 +4521,50 @@ impl<'a> Generator<'a> {
                 self.line(format!("{as_int} = zext i1 {result} to i32"));
                 return Ok((as_int, "i32".to_string()));
             }
+        }
+        // n01：可空标量列表的结构相等（null 只等于 null；有值按载荷逐元素比）。
+        // 运行时入口收拆开的标量字段（0019），与 C 侧共用同一份比较。
+        if matches!(op, crate::ir::BinOp::Eq | crate::ir::BinOp::Ne)
+            && left_ty == right_ty
+            && matches!(left_ty.as_str(), "%hi_opt_ilist" | "%hi_opt_slist")
+        {
+            let left_has = self.temp();
+            self.line(format!("{left_has} = extractvalue {left_ty} {left_code}, 0"));
+            let left_payload = self.temp();
+            self.line(format!("{left_payload} = extractvalue {left_ty} {left_code}, 1"));
+            let payload_ty = if left_ty == "%hi_opt_ilist" { "%hi_ilist" } else { "%hi_slist" };
+            let left_len = self.temp();
+            self.line(format!("{left_len} = extractvalue {payload_ty} {left_payload}, 0"));
+            let left_items = self.temp();
+            self.line(format!("{left_items} = extractvalue {payload_ty} {left_payload}, 1"));
+            let right_has = self.temp();
+            self.line(format!("{right_has} = extractvalue {left_ty} {right_code}, 0"));
+            let right_payload = self.temp();
+            self.line(format!("{right_payload} = extractvalue {left_ty} {right_code}, 1"));
+            let right_len = self.temp();
+            self.line(format!("{right_len} = extractvalue {payload_ty} {right_payload}, 0"));
+            let right_items = self.temp();
+            self.line(format!("{right_items} = extractvalue {payload_ty} {right_payload}, 1"));
+            let (function, items_ty) = if left_ty == "%hi_opt_ilist" {
+                ("hi_opt_ilist_equal_fields", "i64*")
+            } else {
+                ("hi_opt_slist_equal_fields", "i8**")
+            };
+            self.declare(&format!(
+                "declare i32 @{function}(i32, i64, {items_ty}, i32, i64, {items_ty})"
+            ));
+            let code = self.temp();
+            self.line(format!(
+                "{code} = call i32 @{function}(i32 {left_has}, i64 {left_len}, {items_ty} {left_items}, i32 {right_has}, i64 {right_len}, {items_ty} {right_items})"
+            ));
+            let flag = self.temp();
+            self.line(format!("{flag} = icmp ne i32 {code}, 0"));
+            let wanted = if matches!(op, crate::ir::BinOp::Eq) { "1" } else { "0" };
+            let result = self.temp();
+            self.line(format!("{result} = icmp eq i1 {flag}, {wanted}"));
+            let as_int = self.temp();
+            self.line(format!("{as_int} = zext i1 {result} to i32"));
+            return Ok((as_int, "i32".to_string()));
         }
         // **记录列表的结构相等**（`[Inner(v:1)] == [Inner(v:1)]`）：
         // 元素是装箱的裸指针，运行时 `hi_rlist_equal` 收一个元素比较器回调，
@@ -5221,6 +5342,26 @@ impl<'a> Generator<'a> {
                     "call void @hi_fmt_opt_str(i8* {buffer}, i32 {has}, i8* {value})"
                 ));
             }
+            // n01：可空标量列表的插值（与 C 侧 hi_fmt_opt_ilist / hi_fmt_opt_slist 同一入口）。
+            "%hi_opt_ilist" | "%hi_opt_slist" => {
+                let slot = self.spill(ty, code);
+                let has = self.field_value(ty, &slot, 0, "i32");
+                let payload_ty = if ty == "%hi_opt_ilist" { "%hi_ilist" } else { "%hi_slist" };
+                let payload = self.field_value(ty, &slot, 1, payload_ty);
+                let len = self.temp();
+                self.line(format!("{len} = extractvalue {payload_ty} {payload}, 0"));
+                let items = self.temp();
+                self.line(format!("{items} = extractvalue {payload_ty} {payload}, 1"));
+                let (function, items_ty) = if ty == "%hi_opt_ilist" {
+                    ("hi_fmt_opt_ilist", "i64*")
+                } else {
+                    ("hi_fmt_opt_slist", "i8**")
+                };
+                self.declare(&format!("declare void @{function}(i8*, i32, i64, {items_ty})"));
+                self.line(format!(
+                    "call void @{function}(i8* {buffer}, i32 {has}, i64 {len}, {items_ty} {items})"
+                ));
+            }
             // 可选浮点 / 可选布尔（语言层 `Number?` / `Boolean?`）：缺失写 `null`，
             // 存在写载荷——与 C 侧插值走**同一个** `hi_fmt_opt_*` 入口，
             // 也就是与可选值的 print 同一套文本（见 `emit_print_optional`）。
@@ -5295,6 +5436,88 @@ impl<'a> Generator<'a> {
     ///
     /// **为什么不能把左值当整数用**：`m.get("a")` 命中一个 `0` 与「没命中」
     /// 在旧路径里都是 `0`，两者的区别只存在于那个标志位里（26-maps-null 守的就是这条）。
+    /// n01 P3：可空列表的 `??` 短路求值。
+    ///
+    /// 左值先求值并判 `has`；右值（`emit_value_into`，含 `[]` 换壳）只在 miss
+    /// 基本块内发射，所以左值非空时 fallback 的副作用不会执行。
+    fn emit_coalesce_optional_list(
+        &mut self,
+        left: String,
+        left_ty: &str,
+        right: &Value,
+    ) -> Result<(String, String), String> {
+        // P2：`List<T>? ?? null` 本轮不做可空结果类型；明确拒绝，不把 null 当载荷存。
+        if matches!(right, Value::Literal(Literal::Null)) {
+            return Err(crate::ir_to_c::OPTIONAL_LIST_COALESCE_NULL_MESSAGE.to_string());
+        }
+        let Some((_, payload_ty)) = Self::optional_parts(left_ty) else {
+            return Err(format!("ir_to_llvm 的可空列表 {left_ty} 缺少载荷类型"));
+        };
+        let slot = self.scratch(left_ty);
+        self.line(format!("store {left_ty} {left}, {left_ty}* {slot}"));
+        let has = self.field_value(left_ty, &slot, 0, "i32");
+        let payload = self.field_value(left_ty, &slot, 1, payload_ty);
+        let flag = self.temp();
+        self.line(format!("{flag} = icmp ne i32 {has}, 0"));
+        self.block_seq += 1;
+        let hit = format!("coalescehit{}", self.block_seq);
+        self.block_seq += 1;
+        let miss = format!("coalescemiss{}", self.block_seq);
+        self.block_seq += 1;
+        let end = format!("coalesceend{}", self.block_seq);
+        let out = self.scratch(payload_ty);
+        self.line(format!("br i1 {flag}, label %{hit}, label %{miss}"));
+        self.line(format!("{hit}:"));
+        self.line(format!("store {payload_ty} {payload}, {payload_ty}* {out}"));
+        self.line(format!("br label %{end}"));
+        self.line(format!("{miss}:"));
+        let (right_code, _) = self.emit_value_into(right, payload_ty)?;
+        self.line(format!("store {payload_ty} {right_code}, {payload_ty}* {out}"));
+        self.line(format!("br label %{end}"));
+        self.line(format!("{end}:"));
+        let value = self.load_slot(payload_ty, &out);
+        Ok((value, payload_ty.to_string()))
+    }
+
+    /// n01 P3：可空标量的 `??` 短路求值（与列表同一套基本块形状）。
+    ///
+    /// 只处理 `Integer?` / `Text?` / `Number?` / `Boolean?`；`%hi_opt_obj` 与
+    /// `%hi_opt_val` 的结果类型取决于右值，仍留在既有路径（不在 n01 范围）。
+    fn emit_coalesce_optional_scalar(
+        &mut self,
+        left: String,
+        left_ty: &str,
+        right: &Value,
+    ) -> Result<(String, String), String> {
+        let Some((flag_ty, payload_ty)) = Self::optional_parts(left_ty) else {
+            return Err(format!("ir_to_llvm 的可空标量 {left_ty} 缺少载荷类型"));
+        };
+        let slot = self.scratch(left_ty);
+        self.line(format!("store {left_ty} {left}, {left_ty}* {slot}"));
+        let has = self.field_value(left_ty, &slot, 0, flag_ty);
+        let payload = self.field_value(left_ty, &slot, 1, payload_ty);
+        let flag = self.temp();
+        self.line(format!("{flag} = icmp ne {flag_ty} {has}, 0"));
+        self.block_seq += 1;
+        let hit = format!("coalescehit{}", self.block_seq);
+        self.block_seq += 1;
+        let miss = format!("coalescemiss{}", self.block_seq);
+        self.block_seq += 1;
+        let end = format!("coalesceend{}", self.block_seq);
+        let out = self.scratch(payload_ty);
+        self.line(format!("br i1 {flag}, label %{hit}, label %{miss}"));
+        self.line(format!("{hit}:"));
+        self.line(format!("store {payload_ty} {payload}, {payload_ty}* {out}"));
+        self.line(format!("br label %{end}"));
+        self.line(format!("{miss}:"));
+        let (right_code, _) = self.emit_value_into(right, payload_ty)?;
+        self.line(format!("store {payload_ty} {right_code}, {payload_ty}* {out}"));
+        self.line(format!("br label %{end}"));
+        self.line(format!("{end}:"));
+        let value = self.load_slot(payload_ty, &out);
+        Ok((value, payload_ty.to_string()))
+    }
+
     fn emit_coalesce(
         &mut self,
         left: String,
@@ -5326,6 +5549,36 @@ impl<'a> Generator<'a> {
                 "{out} = select i1 {present}, %hi_json* {left}, %hi_json* {right_pointer}"
             ));
             return Ok((out, "%hi_json*".to_string()));
+        }
+        // n01：可空标量列表的载荷是聚合，`select` 不接受聚合——与 %hi_opt_obj
+        // 同形走两条分支 + 汇合槽；右值已在 emit_binary 里按载荷类型落位。
+        if left_ty == "%hi_opt_ilist" || left_ty == "%hi_opt_slist" {
+            let Some((_, payload_ty)) = Self::optional_parts(left_ty) else {
+                return Err(format!("ir_to_llvm 的可空列表 {left_ty} 缺少载荷类型"));
+            };
+            let slot = self.scratch(left_ty);
+            self.line(format!("store {left_ty} {left}, {left_ty}* {slot}"));
+            let has = self.field_value(left_ty, &slot, 0, "i32");
+            let payload = self.field_value(left_ty, &slot, 1, payload_ty);
+            let flag = self.temp();
+            self.line(format!("{flag} = icmp ne i32 {has}, 0"));
+            self.block_seq += 1;
+            let hit = format!("coalescehit{}", self.block_seq);
+            self.block_seq += 1;
+            let miss = format!("coalescemiss{}", self.block_seq);
+            self.block_seq += 1;
+            let end = format!("coalesceend{}", self.block_seq);
+            let out = self.scratch(payload_ty);
+            self.line(format!("br i1 {flag}, label %{hit}, label %{miss}"));
+            self.line(format!("{hit}:"));
+            self.line(format!("store {payload_ty} {payload}, {payload_ty}* {out}"));
+            self.line(format!("br label %{end}"));
+            self.line(format!("{miss}:"));
+            self.line(format!("store {payload_ty} {right}, {payload_ty}* {out}"));
+            self.line(format!("br label %{end}"));
+            self.line(format!("{end}:"));
+            let value = self.load_slot(payload_ty, &out);
+            return Ok((value, payload_ty.to_string()));
         }
         // 记录 / Json 的载荷是指针：不能 `select` 结构体，走两条分支 + 汇合槽。
         if left_ty == "%hi_opt_obj" {
@@ -5492,7 +5745,10 @@ impl<'a> Generator<'a> {
                         return Ok(code);
                     }
                     let payload = payload.to_string();
-                    let payload_code = self.promote(code, from, &payload)?;
+                    // n01：载荷是列表聚合时，`[]` 要按载荷容器换壳（例如
+                    // `List<Text>? = []` 的 `%hi_ilist` → `%hi_slist`）。走与
+                    // 普通落位同一条 `coerce_value`，不再直接 `promote`。
+                    let payload_code = self.coerce_value(value, code, from, &payload)?;
                     // 从 `zeroinitializer` 起逐字段 `insertvalue`：与结果聚合同一份
                     // 拼装器（`build_aggregate`），标志位写常量 1、载荷写算出来的值。
                     return Ok(self.build_aggregate(
@@ -5909,7 +6165,7 @@ impl<'a> Generator<'a> {
                     // 这里原本有两个一模一样的 `%hi_opt_int` arm（后一个是不可达死代码，
                     // 只会让「改哪一支」变成猜谜），已删。
                     "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool"
-                    | "%hi_opt_val" => {
+                    | "%hi_opt_val" | "%hi_opt_ilist" | "%hi_opt_slist" => {
                         let ty = ty.clone();
                         self.emit_print_optional(&code, &ty)?;
                     }
@@ -10357,6 +10613,20 @@ impl<'a> Generator<'a> {
                     "call void @hi_print_opt_val_ptr(i32 {has}, %hi_val* {pointer})"
                 ));
             }
+            // n01：可空标量列表（缺失印 null、命中按列表拆字段打印；0019 不按值传聚合）。
+            "%hi_opt_ilist" | "%hi_opt_slist" => {
+                let len = self.temp();
+                self.line(format!("{len} = extractvalue {payload_ty} {payload}, 0"));
+                let items = self.temp();
+                self.line(format!("{items} = extractvalue {payload_ty} {payload}, 1"));
+                let (function, items_ty) = if ty == "%hi_opt_ilist" {
+                    ("hi_print_opt_ilist_fields", "i64*")
+                } else {
+                    ("hi_print_opt_slist_fields", "i8**")
+                };
+                self.declare(&format!("declare void @{function}(i32, i64, {items_ty})"));
+                self.line(format!("call void @{function}(i32 {has}, i64 {len}, {items_ty} {items})"));
+            }
             // float / bool：先格式化成文本，再整段打出去（见上面的理由）。
             other => {
                 let buffer = self.fmt_optional(other, &has, &payload)?;
@@ -10489,7 +10759,8 @@ impl<'a> Generator<'a> {
                     body.push(format!("  call void @hi_fmt_bool(i8* %slot, i32 {value})"));
                 }
                 // 可空字段：运行时同一套 `hi_fmt_opt_*`（缺失写 null）。
-                "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool" => {
+                "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool"
+                | "%hi_opt_ilist" | "%hi_opt_slist" => {
                     for line in self.optional_fmt_lines("%slot", &value, &field_ty)? {
                         body.push(format!("  {line}"));
                     }
@@ -10534,6 +10805,28 @@ impl<'a> Generator<'a> {
         };
         // 记录字段上没有 `%hi_opt_val` 的来源（值槽只在 Map / 列表里流动），
         // 遇到就明确报错——运行时没有拆字段的 `hi_fmt_opt_val_ptr`。
+        let mut out = Vec::new();
+        let has = self.temp();
+        out.push(format!("{has} = extractvalue {ty} {code}, 0"));
+        let payload = self.temp();
+        out.push(format!("{payload} = extractvalue {ty} {code}, 1"));
+        // n01：可空标量列表的插值（记录字段的 fmt 打印器用）。
+        if ty == "%hi_opt_ilist" || ty == "%hi_opt_slist" {
+            let len = self.temp();
+            out.push(format!("{len} = extractvalue {payload_ty} {payload}, 0"));
+            let items = self.temp();
+            out.push(format!("{items} = extractvalue {payload_ty} {payload}, 1"));
+            let (function, items_ty) = if ty == "%hi_opt_ilist" {
+                ("hi_fmt_opt_ilist", "i64*")
+            } else {
+                ("hi_fmt_opt_slist", "i8**")
+            };
+            self.declare(&format!("declare void @{function}(i8*, i32, i64, {items_ty})"));
+            out.push(format!(
+                "call void @{function}(i8* {buffer}, i32 {has}, i64 {len}, {items_ty} {items})"
+            ));
+            return Ok(out);
+        }
         let function = match ty {
             "%hi_opt_int" => "hi_fmt_opt_int",
             "%hi_opt_str" => "hi_fmt_opt_str",
@@ -10541,11 +10834,6 @@ impl<'a> Generator<'a> {
             "%hi_opt_bool" => "hi_fmt_opt_bool",
             other => return Err(format!("ir_to_llvm 没有可选值 {other} 的插值入口")),
         };
-        let mut out = Vec::new();
-        let has = self.temp();
-        out.push(format!("{has} = extractvalue {ty} {code}, 0"));
-        let payload = self.temp();
-        out.push(format!("{payload} = extractvalue {ty} {code}, 1"));
         self.declare(&format!(
             "declare void @{function}(i8*, i32, {payload_ty})"
         ));
@@ -10646,7 +10934,8 @@ impl<'a> Generator<'a> {
                 }
                 // 可空字段（`record P { x: Integer? }`）：与顶层 print 同一入口，
                 // 缺失印 `null`——退回载荷打印就是静默印零值 / 空行。
-                "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool" => {
+                "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool"
+                | "%hi_opt_ilist" | "%hi_opt_slist" => {
                     self.emit_print_optional(&value, &field_ty)?;
                 }
                 // **标量列表字段**（`record R { items: List<Integer> }` / `List<Text>`）：
@@ -12930,6 +13219,23 @@ impl<'a> Generator<'a> {
         if let Place::Field(base, name) = place {
             if name == "length" {
                 let (base_pointer, base_ty) = self.emit_place_address(base)?;
+                // n01：可空标量列表的 `.length`：先判 has；null 走运行时错误（不静默读 0）。
+                if base_ty == "%hi_opt_ilist" || base_ty == "%hi_opt_slist" {
+                    let payload_ty = if base_ty == "%hi_opt_ilist" { "%hi_ilist" } else { "%hi_slist" };
+                    let option = self.load_slot(&base_ty, &base_pointer);
+                    let has = self.temp();
+                    self.line(format!("{has} = extractvalue {base_ty} {option}, 0"));
+                    let payload = self.temp();
+                    self.line(format!("{payload} = extractvalue {base_ty} {option}, 1"));
+                    let len = self.temp();
+                    self.line(format!("{len} = extractvalue {payload_ty} {payload}, 0"));
+                    self.declare("declare i64 @hi_opt_list_length_fields(i32, i64)");
+                    let out = self.temp();
+                    self.line(format!(
+                        "{out} = call i64 @hi_opt_list_length_fields(i32 {has}, i64 {len})"
+                    ));
+                    return Ok((out, "i64".to_string()));
+                }
                 if base_ty == "%hi_json*" {
                     self.declare("declare i64 @hi_json_length_value(%hi_json*)");
                     let handle = self.load_slot("%hi_json*", &base_pointer);
@@ -13298,6 +13604,45 @@ impl<'a> Generator<'a> {
                     let combined = self.temp();
                     self.line(format!("{combined} = and i1 {same_has}, {payload_ok}"));
                     combined
+                }
+                // n01：可空标量列表字段（先比 has，两边有值再按载荷逐元素比）。
+                "%hi_opt_ilist" | "%hi_opt_slist" => {
+                    let payload_ty = if field_ty == "%hi_opt_ilist" {
+                        "%hi_ilist"
+                    } else {
+                        "%hi_slist"
+                    };
+                    let left_has = self.temp();
+                    self.line(format!("{left_has} = extractvalue {field_ty} {left_value}, 0"));
+                    let left_payload = self.temp();
+                    self.line(format!("{left_payload} = extractvalue {field_ty} {left_value}, 1"));
+                    let left_len = self.temp();
+                    self.line(format!("{left_len} = extractvalue {payload_ty} {left_payload}, 0"));
+                    let left_items = self.temp();
+                    self.line(format!("{left_items} = extractvalue {payload_ty} {left_payload}, 1"));
+                    let right_has = self.temp();
+                    self.line(format!("{right_has} = extractvalue {field_ty} {right_value}, 0"));
+                    let right_payload = self.temp();
+                    self.line(format!("{right_payload} = extractvalue {field_ty} {right_value}, 1"));
+                    let right_len = self.temp();
+                    self.line(format!("{right_len} = extractvalue {payload_ty} {right_payload}, 0"));
+                    let right_items = self.temp();
+                    self.line(format!("{right_items} = extractvalue {payload_ty} {right_payload}, 1"));
+                    let (function, items_ty) = if field_ty == "%hi_opt_ilist" {
+                        ("hi_opt_ilist_equal_fields", "i64*")
+                    } else {
+                        ("hi_opt_slist_equal_fields", "i8**")
+                    };
+                    self.declare(&format!(
+                        "declare i32 @{function}(i32, i64, {items_ty}, i32, i64, {items_ty})"
+                    ));
+                    let code = self.temp();
+                    self.line(format!(
+                        "{code} = call i32 @{function}(i32 {left_has}, i64 {left_len}, {items_ty} {left_items}, i32 {right_has}, i64 {right_len}, {items_ty} {right_items})"
+                    ));
+                    let flag = self.temp();
+                    self.line(format!("{flag} = icmp ne i32 {code}, 0"));
+                    flag
                 }
                 other => {
                     return Err(format!(
@@ -15457,6 +15802,9 @@ impl<'a> Generator<'a> {
         // （Number 的 Integer / Float 联合不能压成一个标量）。
         out.push_str("%hi_opt_val = type { i32, %hi_val }\n");
         out.push_str("%hi_opt_obj = type { i32, i8* }\n");
+        // n01：可空标量列表（与 C 运行时 hi_opt_ilist / hi_opt_slist 逐字段一致）。
+        out.push_str("%hi_opt_ilist = type { i32, %hi_ilist }\n");
+        out.push_str("%hi_opt_slist = type { i32, %hi_slist }\n");
         // `values()` / `entries()` 的容器表示，逐字段对齐 cbackend_runtime.c 的
         // `hi_vlist` / `hi_entries` / `hi_rlist`。
         out.push_str("%hi_vlist = type { i64, %hi_val* }\n");
@@ -16862,12 +17210,22 @@ mod tests {
     }
 
     /// `m.get(k)` 的返回值是**可选值**，不是载荷本身——`??` 靠那个标志位选择。
+    ///
+    /// `??` 的右支必须**短路**（P3）：命中/缺失走 `icmp` + `br` 两条基本块，
+    /// 而不是提前求值后用 `select`。这里钉住新形态（coalescehit / coalescemiss /
+    /// coalesceend），并仍验证 fallback 只在 miss 块里落 99。
     #[test]
     fn map_get_returns_an_optional_value() {
         let ir = compile_src("let m = { \"a\": 0 }\nprint(m.get(\"a\") ?? 99)");
         assert!(ir.contains("@hi_map_try_get_ptr"), "{ir}");
         assert!(ir.contains("%hi_opt_int"), "{ir}");
-        assert!(ir.contains("select i1"), "{ir}");
+        assert!(ir.contains("icmp ne i32"), "{ir}");
+        assert!(ir.contains("br i1"), "{ir}");
+        assert!(ir.contains("coalescehit"), "{ir}");
+        assert!(ir.contains("coalescemiss"), "{ir}");
+        assert!(ir.contains("coalesceend"), "{ir}");
+        assert!(ir.contains("store i64 99, i64*"), "{ir}");
+        assert!(!ir.contains("select i1"), "{ir}");
     }
 
     /// 内建成员走运行时符号，且返回类型与共享事实源交叉校验。
