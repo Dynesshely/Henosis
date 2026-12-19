@@ -6381,3 +6381,261 @@ fn optional_scalar_list_record_equality_run_three_way() {
         OPTIONAL_SCALAR_LIST_RECORD_EQUALITY,
     );
 }
+
+/// parity 基线 `matrix2/n08-record-opt-map` 的原文（3 行）。修正前 C / LLVM
+/// 都在生成期报「不接受可空容器」；n08 之后三路都必须输出 `null`。
+#[test]
+fn optional_map_probe_runs_three_way() {
+    let src = "record R { m: Map<Text, Integer>? }\nlet r = R(m: null)\nprint(r.m)\n";
+    let expected = henosis::eval::run(src).expect("解释器执行失败");
+    assert_eq!(expected, "null\n", "n08 探针的解释器基准变了");
+    run_three_way("n08-record-opt-map", src);
+}
+
+/// n08：**已三路验证的可空 Map** `Map<Text, V>?`（V = Integer / Text / Boolean）
+/// 的三路回归：null / 非空 / 打印 / 可空相等 / 混合相等 / `??` / `.length` /
+/// 插值 / 记录打印与记录插值。
+const OPTIONAL_MAP_FIELDS: &str = r#"record R { m: Map<Text, Integer>? s: Map<Text, Text>? b: Map<Text, Boolean>? }
+let a = R(m: null, s: null, b: null)
+let c = R(m: {"k": 3}, s: {"x": "y"}, b: {"t": true})
+print(a.m)
+print(c.m)
+print(a.s)
+print(c.s)
+print(a.b)
+print(c.b)
+print(a.m == null)
+print(c.m != null)
+print(a.s == null)
+print(c.b != null)
+print(a.m == c.m)
+print(a.m == a.m)
+print(c.m == c.m)
+print(c.s == c.s)
+print(c.b == c.b)
+print(c.m ?? {"z": 9})
+print(a.m ?? {"z": 9})
+print(c.s ?? {"z": "w"})
+print(a.s ?? {"z": "w"})
+print(c.b ?? {"z": false})
+if c.m is not null { print(c.m.length) }
+if a.m is null { print("nil") }
+print("m={c.m} s={c.s} b={c.b} am={a.m}")
+print(c)
+print("{c}")
+print(c.m == {"k": 3})
+print(c.s == {"x": "y"})
+print(a.m == {"k": 3})
+"#;
+
+#[test]
+fn optional_map_fields_run_three_way() {
+    let expected = henosis::eval::run(OPTIONAL_MAP_FIELDS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "null\n{k: 3}\nnull\n{x: y}\nnull\n{t: true}\ntrue\ntrue\ntrue\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\n{k: 3}\n{z: 9}\n{x: y}\n{z: w}\n{t: true}\n1\nnil\nm={k: 3} s={x: y} b={t: true} am=null\nR { m: {k: 3}, s: {x: y}, b: {t: true} }\nR { m: {k: 3}, s: {x: y}, b: {t: true} }\ntrue\ntrue\nfalse\n",
+        "可空 Map 字段 / 打印 / 比较的解释器基准变了"
+    );
+    run_three_way("optional-map-fields", OPTIONAL_MAP_FIELDS);
+}
+
+/// n08：可空 Map 的槽 / 形参 / 返回值 / 分支汇合 / 闭包 / 空 Map。
+const OPTIONAL_MAP_FORMS: &str = r#"let g: Map<Text, Integer>? = null
+let h: Map<Text, Integer>? = {"a": 1}
+let h2: Map<Text, Text>? = {"x": "y"}
+let e: Map<Text, Text>? = {}
+let e2: Map<Text, Integer>? = {}
+print(g)
+print(h)
+print(h2)
+print(e)
+print(e2)
+print(h.length)
+print(h2.length)
+print(e.length)
+print(g == null)
+print(h != null)
+print(h == {"a": 1})
+print(e == {})
+fn show(m: Map<Text, Integer>?) -> Text { return "m={m}" }
+print(show(null))
+print(show({"a": 1}))
+fn pick(m: Map<Text, Integer>?) -> Map<Text, Integer>? { if m is null { return null } return m }
+print(pick(null))
+print(pick({"a": 1}))
+fn measure(m: Map<Text, Integer>?) -> Integer? { if m is null { return null } return m.length }
+print(measure(null))
+print(measure({"a": 1, "b": 2}))
+let z1: Map<Text, Integer>? = if true then {"a": 1, "b": 2} else null
+let z2: Map<Text, Integer>? = if false then {"a": 1} else null
+let z3: Map<Text, Text>? = if true then {} else null
+print(z1)
+print(z2)
+print(z3)
+let f = (m: Map<Text, Integer>?) -> Map<Text, Integer> => m ?? {"z": 0}
+print(f(null))
+print(f({"a": 4}))
+print(h ?? {"z": 9})
+print(g ?? {"z": 9})
+print(e ?? {})
+"#;
+
+#[test]
+fn optional_map_slots_returns_and_branches_run_three_way() {
+    let expected = henosis::eval::run(OPTIONAL_MAP_FORMS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "null\n{a: 1}\n{x: y}\n{}\n{}\n1\n1\n0\ntrue\ntrue\ntrue\ntrue\nm=null\nm={a: 1}\nnull\n{a: 1}\nnull\n2\n{a: 1, b: 2}\nnull\n{}\n{z: 0}\n{a: 4}\n{a: 1}\n{z: 9}\n{}\n",
+        "可空 Map 槽 / 返回值 / 分支汇合的解释器基准变了"
+    );
+    run_three_way("optional-map-forms", OPTIONAL_MAP_FORMS);
+}
+
+/// n08：`??` 必须短路——左值非空时 fallback（含可观察副作用）不执行。
+const OPTIONAL_MAP_COALESCE_SHORT_CIRCUIT: &str = r#"fn noisym() -> Map<Text, Integer> {
+    print("noise")
+    return {"z": 1}
+}
+let g: Map<Text, Integer>? = {"a": 5}
+print(g ?? noisym())
+let h: Map<Text, Integer>? = null
+print(h ?? noisym())
+"#;
+
+#[test]
+fn optional_map_coalesce_is_short_circuit_three_way() {
+    let expected =
+        henosis::eval::run(OPTIONAL_MAP_COALESCE_SHORT_CIRCUIT).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "{a: 5}\nnoise\n{z: 1}\n",
+        "可空 Map ?? 短路的解释器基准变了"
+    );
+    run_three_way(
+        "optional-map-coalesce-short-circuit",
+        OPTIONAL_MAP_COALESCE_SHORT_CIRCUIT,
+    );
+}
+
+/// n08：空 Map 回退 / 可空变量重赋值 / 类字段方法。
+const OPTIONAL_MAP_EMPTY_FALLBACK_AND_CLASS: &str = r#"let e: Map<Text, Text>? = null
+print(e ?? {})
+print(e ?? {"z": "q"})
+var v: Map<Text, Integer>? = null
+print(v)
+v = {"a": 1}
+print(v)
+print(v == {"a": 1})
+v = null
+print(v)
+class Box { let m: Map<Text, Integer>?
+    fn n() -> Integer? { if m is null { return null } return m.length }
+    fn show() -> Text { return "m={m}" }
+    fn dump() -> Text {
+        print(m)
+        return "ok"
+    }
+    fn get() -> Map<Text, Integer>? { return m }
+}
+let b1 = Box(m: null)
+let b2 = Box(m: {"a": 4, "b": 5})
+print(b1.show())
+print(b2.show())
+print(b1.n())
+print(b2.n())
+print(b1.dump())
+print(b2.dump())
+print(b1.get())
+print(b2.get())
+let g = b2.get()
+print(g)
+"#;
+
+#[test]
+fn optional_map_empty_fallback_and_class_fields_run_three_way() {
+    let expected =
+        henosis::eval::run(OPTIONAL_MAP_EMPTY_FALLBACK_AND_CLASS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "{}\n{z: q}\nnull\n{a: 1}\ntrue\nnull\nm=null\nm={a: 4, b: 5}\nnull\n2\nnull\nok\n{a: 4, b: 5}\nok\nnull\n{a: 4, b: 5}\n{a: 4, b: 5}\n",
+        "可空 Map 空回退 / 重赋值 / 类字段的解释器基准变了"
+    );
+    run_three_way(
+        "optional-map-empty-fallback-and-class",
+        OPTIONAL_MAP_EMPTY_FALLBACK_AND_CLASS,
+    );
+}
+
+/// n08：记录整体 `==` 且字段含可空 Map（先比 has，再按 Map 结构逐位置比）。
+const OPTIONAL_MAP_RECORD_EQUALITY: &str = r#"record R { m: Map<Text, Integer>? s: Map<Text, Text>? }
+let a = R(m: null, s: null)
+let b = R(m: null, s: null)
+let c = R(m: {"a": 1}, s: {"x": "y"})
+print(a == b)
+print(a == c)
+print(a != c)
+print(c == R(m: {"a": 1}, s: {"x": "y"}))
+print(c == R(m: {"a": 2}, s: {"x": "y"}))
+"#;
+
+#[test]
+fn optional_map_record_equality_run_three_way() {
+    let expected = henosis::eval::run(OPTIONAL_MAP_RECORD_EQUALITY).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "true\nfalse\ntrue\ntrue\nfalse\n",
+        "记录整体 ==（可空 Map 字段）的解释器基准变了"
+    );
+    run_three_way(
+        "optional-map-record-equality",
+        OPTIONAL_MAP_RECORD_EQUALITY,
+    );
+}
+
+/// n08 review P1 + 二轮阻塞：方法返回 Map / Map? 的**非槽接收者**（类构造表达式、
+/// 返回类的函数调用、**列表元素下标 `bs[0]`**）——LLVM 侧接收者类型判定必须与
+/// C 的 `value_ctype_opt` 同宽，否则同一程序 C 能编、LLVM 报「V 未登记」。
+/// 同时覆盖可空 / 非可空 Map 两种返回、槽路径 `let g = bs[0].grab()` 与显式
+/// `List<Box>` 标注，以及**方法链接收者**（`Box(...).inner().grab()`、`make().inner().grab()`、
+/// 槽 `let b = Box(m: null).inner(); b.grab()`）。
+const OPTIONAL_MAP_NONSLOT_RECEIVER_METHODS: &str = r#"class Box { let m: Map<Text, Text>?
+    fn grab() -> Map<Text, Text>? { return m }
+    fn inner() -> Box { return Box(m: {"k": "v"}) }
+}
+print(Box(m: {"x": "y"}).grab())
+print(Box(m: null).grab())
+class Plain { let m: Map<Text, Text>
+    fn grab() -> Map<Text, Text> { return m }
+}
+print(Plain(m: {"p": "q"}).grab())
+fn make() -> Box { return Box(m: {"k": "v"}) }
+print(make().grab())
+let bs = [Box(m: {"i": "j"})]
+print(bs[0].grab())
+let g = bs[0].grab()
+print(g)
+let ps = [Plain(m: {"p": "q"})]
+print(ps[0].grab())
+let bs2: List<Box> = [Box(m: {"d": "e"})]
+print(bs2[0].grab())
+print(Box(m: {"z": "w"}).inner().grab())
+let g2 = make().inner().grab()
+print(g2)
+let b = Box(m: null).inner()
+print(b.grab())
+"#;
+
+#[test]
+fn optional_map_nonslot_receiver_methods_run_three_way() {
+    let expected =
+        henosis::eval::run(OPTIONAL_MAP_NONSLOT_RECEIVER_METHODS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "{x: y}\nnull\n{p: q}\n{k: v}\n{i: j}\n{i: j}\n{p: q}\n{d: e}\n{k: v}\n{k: v}\n{k: v}\n",
+        "非槽接收者方法返回 Map 的解释器基准变了"
+    );
+    run_three_way(
+        "optional-map-nonslot-receiver-methods",
+        OPTIONAL_MAP_NONSLOT_RECEIVER_METHODS,
+    );
+}

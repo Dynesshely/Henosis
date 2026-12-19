@@ -5111,6 +5111,9 @@ impl<'a> Lowerer<'a> {
             // 其余载荷（Number / Boolean / 记录 / 嵌套列表 / Map）不登记，
             // 由两个后端的 reject_unsupported_nullable_containers 明确拒绝。
             Ty::List(ref elem) if matches!(&**elem, Ty::Int | Ty::Text) => Some(inner),
+            // n08：可空 Map（Map<Text, V>?，V 为 Integer / Text / Boolean）与 C / LLVM 的
+            // optional_scalar 用同一份共享判决（is_supported_nullable_map）。
+            Ty::Map(..) if crate::ir_to_c::is_supported_nullable_map(inner) => Some(inner),
             _ => None,
         }
     }

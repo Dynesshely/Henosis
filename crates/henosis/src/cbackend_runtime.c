@@ -1336,6 +1336,25 @@ typedef struct {
     hi_val *values;
 } hi_map;
 
+/* ---- n08：可空 Map（Map<Text, V>?，V 为 Integer / Text / Boolean） ----
+ * 与 hi_opt_int 同形：{ int has; hi_map value; }。Map 的 V 不进 C 布局
+ * （值槽 hi_val 按生成期静态类型打标签）；按 V 选打印器 / 比较的判决在生成期做。
+ * has 为 0 时载荷是零值，打印器只印 null，不读它。 */
+typedef struct {
+    int has;
+    hi_map value;
+} hi_opt_map;
+
+int hi_opt_map_has(hi_opt_map option) { return option.has; }
+
+hi_int hi_opt_map_length_fields(int has, hi_int len) {
+    if (!has) {
+        fputs("运行时错误: 对 null 的 Map 取 .length\n", stderr);
+        exit(1);
+    }
+    return len;
+}
+
 /* 值槽数组：堆上分配并清零（缺失即 HI_VAL_NONE），生成代码逐个写入。 */
 hi_val *hi_vals(hi_int len) {
     hi_int count = len > 0 ? len : 1;
@@ -1392,6 +1411,36 @@ void hi_print_map_fields(hi_int len, const char **keys, const hi_val *values,
         }
     }
     hi_print_str("}");
+}
+
+/* n08：可空 Map 的打印 / 插值入口（值槽打印器由生成期按 V 选择，0019 不按值传聚合，
+ * 所以两个入口都拆成标量字段；null 印 "null"，不读缺失载荷）。 */
+void hi_print_opt_map_fields(int has, hi_int len, const char **keys, const hi_val *values,
+                             hi_val_printer print_one) {
+    if (has) {
+        hi_print_map_fields(len, keys, values, print_one);
+    } else {
+        hi_print_str("null");
+    }
+}
+
+/* 插值 / 拼接：V 被闸门限为 Integer / Text / Boolean，它们的值槽标签与静态 V 恒一致，
+ * 所以按动态标签写池与 val_printer 的静态打印逐字节相同（复用同一份
+ * hi_fmt_val_display，不另写一套格式化）。 */
+void hi_fmt_opt_map_display(char *slot, int has, hi_int len, const char **keys,
+                            const hi_val *values) {
+    if (!has) {
+        hi_fmt_str(slot, "null");
+        return;
+    }
+    hi_fmt_str(slot, "{");
+    for (hi_int i = 0; i < len; i++) {
+        if (i > 0) hi_fmt_str(slot, ", ");
+        hi_fmt_str(slot, keys[i]);
+        hi_fmt_str(slot, ": ");
+        hi_fmt_val_display(slot, &values[i]);
+    }
+    hi_fmt_str(slot, "}");
 }
 
 /* 键的位置；-1 表示缺失。 */
@@ -4200,6 +4249,18 @@ int hi_map_equal(hi_int a_len, const char **a_keys, const hi_val *a_values,
         }
     }
     return 1;
+}
+
+/* n08：可空 Map 的结构相等（null 只等于 null；有值按 hi_map_equal 逐位置比）。
+ * 闸门只放行 V ∈ {Integer, Text, Boolean}，这些 V 的值槽标签与静态类型一致，
+ * hi_map_equal 的逐槽比较就是答案；记录 / Json 值不会走到这里。
+ * Number 在放行前必须先修字面量宽度（Map<Text, Number> = {"q": 1} 目前按 Int
+ * 标签装箱、按 f 字段读出 0.0），否则 hi_val_slot_equal 的逐槽比较会给出错值。 */
+int hi_opt_map_equal_fields(int a_has, hi_int a_len, const char **a_keys, const hi_val *a_values,
+                            int b_has, hi_int b_len, const char **b_keys, const hi_val *b_values) {
+    if (a_has != b_has) return 0;
+    if (!a_has) return 1;
+    return hi_map_equal(a_len, a_keys, a_values, b_len, b_keys, b_values);
 }
 
 int hi_rlist_equal(hi_int a_len, void **a_items, hi_int b_len, void **b_items,

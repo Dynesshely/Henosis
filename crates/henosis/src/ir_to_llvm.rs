@@ -1544,6 +1544,8 @@ impl<'a> Generator<'a> {
                 Ty::Text => Some("%hi_opt_slist"),
                 _ => None,
             },
+            // n08：标量值的 Map<Text, V>?（与 C 侧 optional_scalar 同一份共享判决）。
+            Ty::Map(..) if crate::ir_to_c::is_supported_nullable_map(inner) => Some("%hi_opt_map"),
             _ => None,
         }
     }
@@ -1563,6 +1565,8 @@ impl<'a> Generator<'a> {
             // n01：可空标量列表的载荷就是列表聚合本身。
             "%hi_opt_ilist" => Some("%hi_ilist"),
             "%hi_opt_slist" => Some("%hi_slist"),
+            // n08：可空 Map 的载荷就是 %hi_map 聚合本身。
+            "%hi_opt_map" => Some("%hi_map"),
             _ => None,
         }
     }
@@ -1581,6 +1585,7 @@ impl<'a> Generator<'a> {
             // n01：可空标量列表。
             "%hi_opt_ilist" => Some(("i32", "%hi_ilist")),
             "%hi_opt_slist" => Some(("i32", "%hi_slist")),
+            "%hi_opt_map" => Some(("i32", "%hi_map")),
             _ => None,
         }
     }
@@ -1725,6 +1730,22 @@ impl<'a> Generator<'a> {
             ));
             self.slot_llvm_types.insert(slot.0, field_ty);
             self.declared.insert(slot.0);
+            // n08：类 / 记录扩展字段若是可空 Map，方法内 `print(m)` 需要 V；
+            // field_refs 的槽只是字段副本，V 在声明类型上（与 C 侧同一处登记）。
+            if !self.map_values.contains_key(&slot.0) {
+                if let Some(decl) = self
+                    .mir
+                    .layout_fields(&plan.owner)
+                    .iter()
+                    .find(|decl| &decl.name == field)
+                {
+                    if let Some(map_value) = crate::ir_to_c::map_value_ty_of(&decl.ty) {
+                        if !undecided_type(map_value) {
+                            self.map_values.insert(slot.0, map_value.clone());
+                        }
+                    }
+                }
+            }
         }
         // `self` 的类型与槽留给 `Value::SelfValue`：与 self 形参**同一份来源**
         // （同一个 `plan.self_ty` / 同一个隐藏 alloca），所以 `super.m()` 把
@@ -4412,7 +4433,7 @@ impl<'a> Generator<'a> {
         // P3：`??` 必须**短路**——右值只在左值缺席时求值。可空列表与可空标量
         // 走延迟求值入口（右值在 miss 块里才 emit）；其余左类型仍走原有路径。
         if matches!(op, crate::ir::BinOp::Coalesce) {
-            if matches!(left_ty.as_str(), "%hi_opt_ilist" | "%hi_opt_slist") {
+            if matches!(left_ty.as_str(), "%hi_opt_ilist" | "%hi_opt_slist" | "%hi_opt_map") {
                 return self.emit_coalesce_optional_list(left_code, &left_ty, right);
             }
             if matches!(
@@ -4432,6 +4453,9 @@ impl<'a> Generator<'a> {
                 ("%hi_ilist", "%hi_opt_ilist") => Some(("%hi_opt_ilist", "%hi_ilist", false)),
                 ("%hi_opt_slist", "%hi_slist") => Some(("%hi_opt_slist", "%hi_slist", true)),
                 ("%hi_slist", "%hi_opt_slist") => Some(("%hi_opt_slist", "%hi_slist", false)),
+                // n08：可空 Map 与非空 Map 比较（`r.m == { "a": 1 }` / `{} == r.m`）。
+                ("%hi_opt_map", "%hi_map") => Some(("%hi_opt_map", "%hi_map", true)),
+                ("%hi_map", "%hi_opt_map") => Some(("%hi_opt_map", "%hi_map", false)),
                 // `List<Text>? == []`：空列表字面量默认发 `%hi_ilist`，按另一侧的
                 // 可空载荷先收敛到 `%hi_slist`。
                 ("%hi_opt_slist", "%hi_ilist")
@@ -4556,6 +4580,48 @@ impl<'a> Generator<'a> {
             let code = self.temp();
             self.line(format!(
                 "{code} = call i32 @{function}(i32 {left_has}, i64 {left_len}, {items_ty} {left_items}, i32 {right_has}, i64 {right_len}, {items_ty} {right_items})"
+            ));
+            let flag = self.temp();
+            self.line(format!("{flag} = icmp ne i32 {code}, 0"));
+            let wanted = if matches!(op, crate::ir::BinOp::Eq) { "1" } else { "0" };
+            let result = self.temp();
+            self.line(format!("{result} = icmp eq i1 {flag}, {wanted}"));
+            let as_int = self.temp();
+            self.line(format!("{as_int} = zext i1 {result} to i32"));
+            return Ok((as_int, "i32".to_string()));
+        }
+        // n08：可空 Map 的结构相等（null 只等于 null；有值按 hi_map_equal 逐位置比）。
+        // 运行时入口收拆开的标量字段（0019），与 C 侧共用同一份比较。
+        if matches!(op, crate::ir::BinOp::Eq | crate::ir::BinOp::Ne)
+            && left_ty == "%hi_opt_map"
+            && right_ty == "%hi_opt_map"
+        {
+            let left_has = self.temp();
+            self.line(format!("{left_has} = extractvalue %hi_opt_map {left_code}, 0"));
+            let left_payload = self.temp();
+            self.line(format!("{left_payload} = extractvalue %hi_opt_map {left_code}, 1"));
+            let left_len = self.temp();
+            self.line(format!("{left_len} = extractvalue %hi_map {left_payload}, 0"));
+            let left_keys = self.temp();
+            self.line(format!("{left_keys} = extractvalue %hi_map {left_payload}, 1"));
+            let left_values = self.temp();
+            self.line(format!("{left_values} = extractvalue %hi_map {left_payload}, 2"));
+            let right_has = self.temp();
+            self.line(format!("{right_has} = extractvalue %hi_opt_map {right_code}, 0"));
+            let right_payload = self.temp();
+            self.line(format!("{right_payload} = extractvalue %hi_opt_map {right_code}, 1"));
+            let right_len = self.temp();
+            self.line(format!("{right_len} = extractvalue %hi_map {right_payload}, 0"));
+            let right_keys = self.temp();
+            self.line(format!("{right_keys} = extractvalue %hi_map {right_payload}, 1"));
+            let right_values = self.temp();
+            self.line(format!("{right_values} = extractvalue %hi_map {right_payload}, 2"));
+            self.declare(
+                "declare i32 @hi_opt_map_equal_fields(i32, i64, i8**, %hi_val*, i32, i64, i8**, %hi_val*)",
+            );
+            let code = self.temp();
+            self.line(format!(
+                "{code} = call i32 @hi_opt_map_equal_fields(i32 {left_has}, i64 {left_len}, i8** {left_keys}, %hi_val* {left_values}, i32 {right_has}, i64 {right_len}, i8** {right_keys}, %hi_val* {right_values})"
             ));
             let flag = self.temp();
             self.line(format!("{flag} = icmp ne i32 {code}, 0"));
@@ -5362,6 +5428,22 @@ impl<'a> Generator<'a> {
                     "call void @{function}(i8* {buffer}, i32 {has}, i64 {len}, {items_ty} {items})"
                 ));
             }
+            // n08：可空 Map 的插值（与 C 侧 hi_fmt_opt_map_display 同一入口）。
+            "%hi_opt_map" => {
+                let slot = self.spill(ty, code);
+                let has = self.field_value(ty, &slot, 0, "i32");
+                let payload = self.field_value(ty, &slot, 1, "%hi_map");
+                let len = self.temp();
+                self.line(format!("{len} = extractvalue %hi_map {payload}, 0"));
+                let keys = self.temp();
+                self.line(format!("{keys} = extractvalue %hi_map {payload}, 1"));
+                let values = self.temp();
+                self.line(format!("{values} = extractvalue %hi_map {payload}, 2"));
+                self.declare("declare void @hi_fmt_opt_map_display(i8*, i32, i64, i8**, %hi_val*)");
+                self.line(format!(
+                    "call void @hi_fmt_opt_map_display(i8* {buffer}, i32 {has}, i64 {len}, i8** {keys}, %hi_val* {values})"
+                ));
+            }
             // 可选浮点 / 可选布尔（语言层 `Number?` / `Boolean?`）：缺失写 `null`，
             // 存在写载荷——与 C 侧插值走**同一个** `hi_fmt_opt_*` 入口，
             // 也就是与可选值的 print 同一套文本（见 `emit_print_optional`）。
@@ -5446,9 +5528,15 @@ impl<'a> Generator<'a> {
         left_ty: &str,
         right: &Value,
     ) -> Result<(String, String), String> {
-        // P2：`List<T>? ?? null` 本轮不做可空结果类型；明确拒绝，不把 null 当载荷存。
+        // P2：`List<T>? ?? null` / `Map<Text, V>? ?? null` 本轮不做可空结果类型；
+        // 明确拒绝，不把 null 当载荷存。
         if matches!(right, Value::Literal(Literal::Null)) {
-            return Err(crate::ir_to_c::OPTIONAL_LIST_COALESCE_NULL_MESSAGE.to_string());
+            let message = if left_ty == "%hi_opt_map" {
+                crate::ir_to_c::OPTIONAL_MAP_COALESCE_NULL_MESSAGE
+            } else {
+                crate::ir_to_c::OPTIONAL_LIST_COALESCE_NULL_MESSAGE
+            };
+            return Err(message.to_string());
         }
         let Some((_, payload_ty)) = Self::optional_parts(left_ty) else {
             return Err(format!("ir_to_llvm 的可空列表 {left_ty} 缺少载荷类型"));
@@ -5552,9 +5640,9 @@ impl<'a> Generator<'a> {
         }
         // n01：可空标量列表的载荷是聚合，`select` 不接受聚合——与 %hi_opt_obj
         // 同形走两条分支 + 汇合槽；右值已在 emit_binary 里按载荷类型落位。
-        if left_ty == "%hi_opt_ilist" || left_ty == "%hi_opt_slist" {
+        if left_ty == "%hi_opt_ilist" || left_ty == "%hi_opt_slist" || left_ty == "%hi_opt_map" {
             let Some((_, payload_ty)) = Self::optional_parts(left_ty) else {
-                return Err(format!("ir_to_llvm 的可空列表 {left_ty} 缺少载荷类型"));
+                return Err(format!("ir_to_llvm 的可空聚合 {left_ty} 缺少载荷类型"));
             };
             let slot = self.scratch(left_ty);
             self.line(format!("store {left_ty} {left}, {left_ty}* {slot}"));
@@ -6164,6 +6252,13 @@ impl<'a> Generator<'a> {
                     //
                     // 这里原本有两个一模一样的 `%hi_opt_int` arm（后一个是不可达死代码，
                     // 只会让「改哪一支」变成猜谜），已删。
+                    // n08：可空 Map 要按 V 选值槽打印器（不能走固定入口）。
+                    "%hi_opt_map" => {
+                        let value_llvm = self.map_value_llvm_ty(&argument.value).ok_or_else(|| {
+                            "ir_to_llvm 无法确定要打印的可空 Map 的值类型（V 未登记）".to_string()
+                        })?;
+                        self.emit_print_optional_map(&code, &ty, &value_llvm)?;
+                    }
                     "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool"
                     | "%hi_opt_val" | "%hi_opt_ilist" | "%hi_opt_slist" => {
                         let ty = ty.clone();
@@ -8044,12 +8139,14 @@ impl<'a> Generator<'a> {
                 }
             }
         }
-        // Map 槽的 V：MIR 的槽类型是 Unknown 时（set / Map.from 的结果）只能从右值取。
+        // Map 槽的 V：MIR 的槽类型是 Unknown 时（set / Map.from / 返回 Map 的
+        // 方法调用等）只能从右值取。n08：可空 Map 的初值同样要补——先补语义
+        // Ty 表，只有形态给出 LLVM 类型而 Ty 说不清时才落 map_value_slots。
         if !self.map_values.contains_key(&slot.0) {
-            if let Some(element) = self.map_value_llvm_ty(value) {
-                if self.map_value_ty(value).is_none() {
-                    self.map_value_slots.insert(slot.0, element);
-                }
+            if let Some(ty) = self.map_value_ty(value) {
+                self.map_values.insert(slot.0, ty);
+            } else if let Some(element) = self.map_value_llvm_ty(value) {
+                self.map_value_slots.insert(slot.0, element);
             }
         }
         match value {
@@ -9954,8 +10051,9 @@ impl<'a> Generator<'a> {
         // V 只写在字段声明上，槽表里没有这个位置。与 C 侧 `map_value_of` 同一条判据。
         if let Value::Field(place) = value {
             if let Some(ty) = self.field_declared_llvm_ty(place) {
-                if let Ty::Map(_, map_value) = ty {
-                    return Some(self.llvm_type(&map_value));
+                // n08：字段可以是可空 Map（`r.m: Map<Text, Integer>?`）。
+                if let Some(map_value) = crate::ir_to_c::map_value_ty_of(&ty) {
+                    return Some(self.llvm_type(map_value));
                 }
             }
             return None;
@@ -9979,7 +10077,9 @@ impl<'a> Generator<'a> {
                 {
                     return self.map_value_llvm_ty(receiver);
                 }
-                None
+                // n08：用户类 / 记录方法返回 Map?（或 Map）时走 map_value_ty 的
+                // MethodPlan.ret 查找（与 C 侧 map_value_of 同一格）。
+                self.map_value_ty(value).map(|ty| self.llvm_type(&ty))
             }
             Value::Call {
                 callee: Callee::Builtin { owner, name },
@@ -10050,9 +10150,8 @@ impl<'a> Generator<'a> {
                 .functions
                 .iter()
                 .find(|function| function.name == *name)
-                .and_then(|function| match &function.ret {
-                    Ty::Map(_, inner) => Some((**inner).clone()),
-                    _ => None,
+                .and_then(|function| {
+                    crate::ir_to_c::map_value_ty_of(&function.ret).map(|inner| inner.clone())
                 }),
             // 映射字面量：V 由**每个 entry 的值**共同决定，全部同型才算得出。
             // 不同型（`{ "a": 1, "b": "x" }`）返回 None，由调用方报错——与 C 侧
@@ -10060,6 +10159,36 @@ impl<'a> Generator<'a> {
             Value::Map { entries, .. } => map_literal_value_ty(self, entries),
             // `then` 之类展开出来的「前置语句 + 最终值」：V 看最终值。
             Value::Sequence { value, .. } => self.map_value_ty(value),
+            // n08：`m ?? {...}` 的结果是载荷 Map，V 取左值（可空 Map）或右值。
+            Value::Binary { op: crate::ir::BinOp::Coalesce, left, right, .. } => self
+                .map_value_ty(left)
+                .or_else(|| self.map_value_ty(right)),
+            // n08：有返回标注的闭包返回 Map（载荷）时，V 在闭包声明类型上。
+            Value::Call { callee: Callee::Closure { id, .. }, .. } => self
+                .mir
+                .closures
+                .get(id.0 as usize)
+                .and_then(|closure| {
+                    crate::ir_to_c::map_value_ty_of(&closure.ret).map(|inner| inner.clone())
+                }),
+            // n08：用户类 / 记录方法返回 Map?（或 Map）时，V 在 MethodPlan 的 ret 上。
+            Value::Call {
+                callee: Callee::Method(name),
+                recv: Some(receiver),
+                ..
+            } => {
+                // 与 C 侧 `value_ctype_opt(receiver)` 同宽：位置（含 `bs[0]`）、
+                // 构造表达式（`Box(...).grab()`）、返回记录 / 类的函数调用
+                // （`mk().grab()`）、以及**方法链**（`Box(...).inner().grab()`）
+                // 都要能取得接收者类型，否则同一程序 C 通、LLVM 报「V 未登记」。
+                let recv_ty = self.receiver_static_ty(receiver)?;
+                let recv_llvm = self.llvm_type(&recv_ty);
+                let planned = self.methods.iter().find(|planned| {
+                    crate::overload::same_fn_name(&planned.name, name)
+                        && planned.self_ty == recv_llvm
+                })?;
+                crate::ir_to_c::map_value_ty_of(&planned.ret).map(|inner| inner.clone())
+            }
             _ => None,
         }
     }
@@ -10637,6 +10766,29 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
+    /// n08：可空 Map 的打印（缺失印 null、命中按 V 的值槽打印器印载荷）。
+    /// 载荷是聚合，按 0019 拆字段（len / keys / values）跨运行时边界。
+    fn emit_print_optional_map(&mut self, code: &str, ty: &str, value_ty: &str) -> Result<(), String> {
+        let Some((_, payload_ty)) = Self::optional_parts(ty) else {
+            return Err(format!("ir_to_llvm 没有可选值 {ty} 的打印器"));
+        };
+        let slot = self.spill(ty, code);
+        let has = self.field_value(ty, &slot, 0, "i32");
+        let payload = self.field_value(ty, &slot, 1, payload_ty);
+        let len = self.temp();
+        self.line(format!("{len} = extractvalue {payload_ty} {payload}, 0"));
+        let keys = self.temp();
+        self.line(format!("{keys} = extractvalue {payload_ty} {payload}, 1"));
+        let values = self.temp();
+        self.line(format!("{values} = extractvalue {payload_ty} {payload}, 2"));
+        let printer = self.val_printer(value_ty)?;
+        self.declare("declare void @hi_print_opt_map_fields(i32, i64, i8**, %hi_val*, void (i8*)*)");
+        self.line(format!(
+            "call void @hi_print_opt_map_fields(i32 {has}, i64 {len}, i8** {keys}, %hi_val* {values}, void (i8*)* @{printer})"
+        ));
+        Ok(())
+    }
+
     /// 把一个可选值追加进 fmt 池，返回池里的缓冲指针。
     ///
     /// `hi_fmt_opt_int` / `hi_fmt_opt_str` / `hi_fmt_opt_float` / `hi_fmt_opt_bool`
@@ -10760,7 +10912,7 @@ impl<'a> Generator<'a> {
                 }
                 // 可空字段：运行时同一套 `hi_fmt_opt_*`（缺失写 null）。
                 "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool"
-                | "%hi_opt_ilist" | "%hi_opt_slist" => {
+                | "%hi_opt_ilist" | "%hi_opt_slist" | "%hi_opt_map" => {
                     for line in self.optional_fmt_lines("%slot", &value, &field_ty)? {
                         body.push(format!("  {line}"));
                     }
@@ -10810,6 +10962,20 @@ impl<'a> Generator<'a> {
         out.push(format!("{has} = extractvalue {ty} {code}, 0"));
         let payload = self.temp();
         out.push(format!("{payload} = extractvalue {ty} {code}, 1"));
+        // n08：可空 Map 的插值（记录字段的 fmt 打印器用）。
+        if ty == "%hi_opt_map" {
+            let len = self.temp();
+            out.push(format!("{len} = extractvalue {payload_ty} {payload}, 0"));
+            let keys = self.temp();
+            out.push(format!("{keys} = extractvalue {payload_ty} {payload}, 1"));
+            let values = self.temp();
+            out.push(format!("{values} = extractvalue {payload_ty} {payload}, 2"));
+            self.declare("declare void @hi_fmt_opt_map_display(i8*, i32, i64, i8**, %hi_val*)");
+            out.push(format!(
+                "call void @hi_fmt_opt_map_display(i8* {buffer}, i32 {has}, i64 {len}, i8** {keys}, %hi_val* {values})"
+            ));
+            return Ok(out);
+        }
         // n01：可空标量列表的插值（记录字段的 fmt 打印器用）。
         if ty == "%hi_opt_ilist" || ty == "%hi_opt_slist" {
             let len = self.temp();
@@ -10937,6 +11103,17 @@ impl<'a> Generator<'a> {
                 "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool"
                 | "%hi_opt_ilist" | "%hi_opt_slist" => {
                     self.emit_print_optional(&value, &field_ty)?;
+                }
+                // n08：可空 Map 字段——V 从字段声明类型取，缺失印 null。
+                "%hi_opt_map" => {
+                    let map_value = crate::ir_to_c::map_value_ty_of(&field.ty).ok_or_else(|| {
+                        format!(
+                            "记录 {} 的字段 {} 声明类型里没有 Map 的 V",
+                            layout.name, field.name
+                        )
+                    })?;
+                    let value_ty = self.llvm_type(map_value);
+                    self.emit_print_optional_map(&value, &field_ty, &value_ty)?;
                 }
                 // **标量列表字段**（`record R { items: List<Integer> }` / `List<Text>`）：
                 // 与 C 侧 `hi_ilist` / `hi_slist` 那两条分支逐项对应。
@@ -12119,6 +12296,70 @@ impl<'a> Generator<'a> {
             .map(|plan| plan.ret.clone())
     }
 
+    /// 一个**方法接收者**的静态 MIR 类型：比 `static_ty_of_value` 宽，支持方法链。
+    ///
+    /// - 位置形态用 `place_static_ty`（`Place::Index` 直接取 `List<inner>` 的
+    ///   元素类型，不经 `static_ty_of_place` 里只放行裸载荷的选 V 限制）；
+    /// - `Construct` → `Ty::Named`；`Function` → 返回标注（滤掉 undecided / None）；
+    /// - `Method` → 递归求内层接收者类型，再按 `(self_ty, name)` 从 `self.methods`
+    ///   取 `plan.ret`（与 `emit_method_call` 的分派键同源）。
+    fn receiver_static_ty(&self, value: &Value) -> Option<Ty> {
+        let mut value = value;
+        while let Value::Sequence { value: inner, .. } = value {
+            value = &**inner;
+        }
+        match value {
+            Value::Load(place) | Value::Index(place) | Value::Field(place) => {
+                // 位置形态优先查 MIR 静态类型（place_static_ty 的 Index 直接取
+                // List<inner>，不走选 V 的裸载荷限制）。无标注的方法链槽
+                // （`let b = Box(...).inner()`）在 MIR 里没有 Ty，但发射期已经
+                // 记下它的 LLVM 类型——从 named_types 反查成 Ty::Named。
+                self.place_static_ty(place).or_else(|| match place {
+                    Place::Slot(slot) => self
+                        .slot_llvm_types
+                        .get(&slot.0)
+                        .and_then(|llvm| {
+                            self.named_types
+                                .iter()
+                                .find(|(_, mapped)| *mapped == llvm)
+                                .map(|(name, _)| Ty::Named(name.clone()))
+                        }),
+                    _ => None,
+                })
+            }
+            Value::Call {
+                callee: Callee::Construct(name),
+                ..
+            } => Some(Ty::Named(name.clone())),
+            Value::Call {
+                callee: Callee::Function { name, .. },
+                ..
+            } => self
+                .mir
+                .functions
+                .iter()
+                .find(|function| &function.name == name)
+                .map(|function| function.ret.clone())
+                .filter(|ty| !undecided_type(ty) && !matches!(ty, Ty::NoneTy)),
+            Value::Call {
+                callee: Callee::Method(name),
+                recv: Some(receiver),
+                ..
+            } => {
+                let recv_ty = self.receiver_static_ty(receiver)?;
+                let recv_llvm = self.llvm_type(&recv_ty);
+                self.methods
+                    .iter()
+                    .find(|plan| {
+                        plan.self_ty == recv_llvm
+                            && crate::overload::same_fn_name(&plan.name, name)
+                    })
+                    .map(|plan| plan.ret.clone())
+            }
+            _ => None,
+        }
+    }
+
     /// 读位置的静态 MIR 类型（`value_static_ty` 的一半）。
     fn place_static_ty(&self, place: &Place) -> Option<Ty> {
         match place {
@@ -13236,6 +13477,22 @@ impl<'a> Generator<'a> {
                     ));
                     return Ok((out, "i64".to_string()));
                 }
+                // n08：可空 Map 的 `.length`：先判 has；null 走运行时错误（不静默读 0）。
+                if base_ty == "%hi_opt_map" {
+                    let option = self.load_slot(&base_ty, &base_pointer);
+                    let has = self.temp();
+                    self.line(format!("{has} = extractvalue %hi_opt_map {option}, 0"));
+                    let payload = self.temp();
+                    self.line(format!("{payload} = extractvalue %hi_opt_map {option}, 1"));
+                    let len = self.temp();
+                    self.line(format!("{len} = extractvalue %hi_map {payload}, 0"));
+                    self.declare("declare i64 @hi_opt_map_length_fields(i32, i64)");
+                    let out = self.temp();
+                    self.line(format!(
+                        "{out} = call i64 @hi_opt_map_length_fields(i32 {has}, i64 {len})"
+                    ));
+                    return Ok((out, "i64".to_string()));
+                }
                 if base_ty == "%hi_json*" {
                     self.declare("declare i64 @hi_json_length_value(%hi_json*)");
                     let handle = self.load_slot("%hi_json*", &base_pointer);
@@ -13639,6 +13896,39 @@ impl<'a> Generator<'a> {
                     let code = self.temp();
                     self.line(format!(
                         "{code} = call i32 @{function}(i32 {left_has}, i64 {left_len}, {items_ty} {left_items}, i32 {right_has}, i64 {right_len}, {items_ty} {right_items})"
+                    ));
+                    let flag = self.temp();
+                    self.line(format!("{flag} = icmp ne i32 {code}, 0"));
+                    flag
+                }
+                // n08：可空 Map 字段（先比 has，两边有值再按 Map 结构逐位置比）。
+                "%hi_opt_map" => {
+                    let left_has = self.temp();
+                    self.line(format!("{left_has} = extractvalue %hi_opt_map {left_value}, 0"));
+                    let left_payload = self.temp();
+                    self.line(format!("{left_payload} = extractvalue %hi_opt_map {left_value}, 1"));
+                    let left_len = self.temp();
+                    self.line(format!("{left_len} = extractvalue %hi_map {left_payload}, 0"));
+                    let left_keys = self.temp();
+                    self.line(format!("{left_keys} = extractvalue %hi_map {left_payload}, 1"));
+                    let left_values = self.temp();
+                    self.line(format!("{left_values} = extractvalue %hi_map {left_payload}, 2"));
+                    let right_has = self.temp();
+                    self.line(format!("{right_has} = extractvalue %hi_opt_map {right_value}, 0"));
+                    let right_payload = self.temp();
+                    self.line(format!("{right_payload} = extractvalue %hi_opt_map {right_value}, 1"));
+                    let right_len = self.temp();
+                    self.line(format!("{right_len} = extractvalue %hi_map {right_payload}, 0"));
+                    let right_keys = self.temp();
+                    self.line(format!("{right_keys} = extractvalue %hi_map {right_payload}, 1"));
+                    let right_values = self.temp();
+                    self.line(format!("{right_values} = extractvalue %hi_map {right_payload}, 2"));
+                    self.declare(
+                        "declare i32 @hi_opt_map_equal_fields(i32, i64, i8**, %hi_val*, i32, i64, i8**, %hi_val*)",
+                    );
+                    let code = self.temp();
+                    self.line(format!(
+                        "{code} = call i32 @hi_opt_map_equal_fields(i32 {left_has}, i64 {left_len}, i8** {left_keys}, %hi_val* {left_values}, i32 {right_has}, i64 {right_len}, i8** {right_keys}, %hi_val* {right_values})"
                     ));
                     let flag = self.temp();
                     self.line(format!("{flag} = icmp ne i32 {code}, 0"));
@@ -15805,6 +16095,8 @@ impl<'a> Generator<'a> {
         // n01：可空标量列表（与 C 运行时 hi_opt_ilist / hi_opt_slist 逐字段一致）。
         out.push_str("%hi_opt_ilist = type { i32, %hi_ilist }\n");
         out.push_str("%hi_opt_slist = type { i32, %hi_slist }\n");
+        // n08：可空 Map（与 C 运行时 hi_opt_map { int has; hi_map value; } 逐字段一致）。
+        out.push_str("%hi_opt_map = type { i32, %hi_map }\n");
         // `values()` / `entries()` 的容器表示，逐字段对齐 cbackend_runtime.c 的
         // `hi_vlist` / `hi_entries` / `hi_rlist`。
         out.push_str("%hi_vlist = type { i64, %hi_val* }\n");
@@ -16357,9 +16649,10 @@ fn ir_type_of(ty: &Ty) -> String {
 /// `mir.functions` / `mir.types` / `Mir::method_sources` / `named_types`），
 /// 不碰任何发射期才填的登记表——理由见 `map_entry_value_ty` 的注释。
 fn map_value_of(generator: &Generator<'_>, ty: &Ty, init: Option<&Value>) -> Option<Ty> {
-    if let Ty::Map(_, value) = ty {
+    // n08：可空 Map 的 V 同样在声明类型上（Ty::Nullable(Ty::Map(_, V))）。
+    if let Some(value) = crate::ir_to_c::map_value_ty_of(ty) {
         if !undecided_type(value) {
-            return Some((**value).clone());
+            return Some(value.clone());
         }
     }
     match init {

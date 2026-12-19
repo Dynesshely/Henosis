@@ -1263,14 +1263,6 @@ fn optional_scalar_list_unsupported_payloads_are_rejected_by_both_backends() {
             "List<记录>? 的 null",
             "record P { v: Integer }\nrecord R { xs: List<P>? }\nlet r = R(xs: null)\nprint(r.xs)\n",
         ),
-        (
-            "Map<Text, Integer>? 的 null（n08 未做）",
-            "record R { m: Map<Text, Integer>? }\nlet r = R(m: null)\nprint(r.m)\n",
-        ),
-        (
-            "Map<Text, Integer>? 的非空值（n08 未做）",
-            "record R { m: Map<Text, Integer>? }\nlet r = R(m: {\"a\": 1})\nprint(r.m)\n",
-        ),
         // Reviewer P1：真正的**函数体内**局部声明（不是顶层 `let` / GlobalVar）。
         (
             "fn 内 List<Boolean>? = [true]",
@@ -1279,10 +1271,6 @@ fn optional_scalar_list_unsupported_payloads_are_rejected_by_both_backends() {
         (
             "fn 内 List<List<Integer>>? = [[1, 2]]",
             "fn t() {\n    let xs: List<List<Integer>>? = [[1, 2]]\n    print(xs)\n}\nt()\n",
-        ),
-        (
-            "fn 内 Map<Text, Integer>? = {\"a\": 1}",
-            "fn t() {\n    let m: Map<Text, Integer>? = {\"a\": 1}\n    print(m)\n}\nt()\n",
         ),
         (
             "fn 内 List<Number>? = null",
@@ -1367,4 +1355,162 @@ fn optional_scalar_list_null_length_fails_loudly_in_both_backends() {
         stderrs.push(stderr);
     }
     assert_eq!(stderrs[0], stderrs[1], "n01 null .length 的 C / LLVM 报错文本必须一致");
+}
+
+/// n08 的负例：**未收进本批的可空 Map 载荷 / 嵌套**，两个后端都必须明确拒绝。
+///
+/// n08 只放行已三路验证的 `Map<Text, V>?`（Integer / Text / Boolean）；Number 因
+/// 非可空 Map 的既有整数字面量宽度缺陷也保持拒绝。
+/// 记录 / Json / 嵌套容器值、作为元素或 Result 载荷的可空 Map 都在生成前
+/// 统一拒绝——不能让可空标签被静默剥掉后半开门的路径编出产物。
+#[test]
+fn optional_map_unsupported_payloads_are_rejected_by_both_backends() {
+    let needle = "不接受可空容器";
+    for (name, src) in [
+        (
+            "Map<Text, Number>?（既有 Number 字面量宽度缺陷，n08 不放行）",
+            "record R { m: Map<Text, Number>? }\nlet r = R(m: null)\nprint(r.m)\n",
+        ),
+        (
+            "Map<Text, 记录>? 的 null",
+            "record P { v: Integer }\nrecord R { m: Map<Text, P>? }\nlet r = R(m: null)\nprint(r.m)\n",
+        ),
+        (
+            "Map<Text, Json>? 的 null",
+            "record R { m: Map<Text, Json>? }\nlet r = R(m: null)\nprint(r.m)\n",
+        ),
+        (
+            "Map<Text, Map<Text, Integer>>? 的 null",
+            "record R { m: Map<Text, Map<Text, Integer>>? }\nlet r = R(m: null)\nprint(r.m)\n",
+        ),
+        (
+            "Map<Text, List<Integer>>? 的 null",
+            "record R { m: Map<Text, List<Integer>>? }\nlet r = R(m: null)\nprint(r.m)\n",
+        ),
+        (
+            "可空 Map 作为列表元素（List<Map<Text, Integer>?>）",
+            "let xs: List<Map<Text, Integer>?> = [null]\nprint(xs)\n",
+        ),
+        (
+            "Result 载荷里的可空 Map",
+            "record R { r: Result<Map<Text, Integer>?, Text> }\nlet x = R(r: Ok(null))\nprint(x.r)\n",
+        ),
+        (
+            "fn 内 Map<Text, Json>? = null",
+            "fn t() {\n    let m: Map<Text, Json>? = null\n    print(m)\n}\nt()\n",
+        ),
+        (
+            "fn 内 Map<Text, 记录>? = null",
+            "record P { v: Integer }\nfn t() {\n    let m: Map<Text, P>? = null\n    print(m)\n}\nt()\n",
+        ),
+        (
+            "Map<Text, Integer?>?（值本身可空）",
+            "record R { m: Map<Text, Integer?>? }\nlet r = R(m: null)\nprint(r.m)\n",
+        ),
+    ] {
+        assert_both_backends_reject(name, src, needle);
+    }
+}
+
+/// n08：`Map<Text, V>? ?? null` 同样不做成可空结果类型，两后端必须明确拒绝，
+/// 不能把 null 当载荷塞进 `hi_opt_map` / `%hi_opt_map`。
+#[test]
+fn optional_map_coalesce_null_is_rejected_by_both_backends() {
+    let needle = "右侧为 null";
+    for (name, src) in [
+        (
+            "Map<Text, Integer>? ?? null（槽）",
+            "let m: Map<Text, Integer>? = null\nprint(m ?? null)\n",
+        ),
+        (
+            "Map<Text, Text>? ?? null（字段）",
+            "record R { m: Map<Text, Text>? }\nlet r = R(m: null)\nprint(r.m ?? null)\n",
+        ),
+    ] {
+        assert_both_backends_reject(name, src, needle);
+    }
+}
+
+/// n08 review P4：可空 Map 上的 `.get` 不在本批范围，两后端生成期都必须明确拒绝
+/// （解释器能跑；不静默生成半开门）。
+#[test]
+fn optional_map_method_get_is_rejected_by_both_backends() {
+    let src = "let m: Map<Text, Integer>? = {\"a\": 1}\nif m is not null { print(m.get(key: \"a\")) }\n";
+    assert_both_backends_reject("可空 Map 上的 .get", src, "hi_opt_map");
+}
+
+/// n08 review P4：`a ?? b`（两侧都可空）解释器能跑，两后端都拒绝；**两后端文案
+/// 不一致**（C 类型不符 / LLVM 类型转换）——同族既有边界，这里分别钉住各自的拒绝，
+/// 避免日后误以为两边是同一句话。
+#[test]
+fn optional_map_nullable_coalesce_fallback_is_rejected_by_both_backends() {
+    let src = "let a: Map<Text, Integer>? = null\nlet b: Map<Text, Integer>? = {\"k\": 1}\nprint(a ?? b)\n";
+    assert!(
+        henosis::eval::run(src).is_ok(),
+        "解释器应能运行两可空 Map 的 ??"
+    );
+    let mir = henosis::lower::lower_source(src).expect("下降应当成功");
+    let c_err = henosis::ir_to_c::compile(&mir).expect_err("C 后端应拒绝两可空 ??");
+    assert!(
+        c_err.contains("不是可空类型"),
+        "C 侧两可空 ?? 的拒绝文案变了：{c_err}"
+    );
+    let llvm_err = henosis::ir_to_llvm::compile(&mir).expect_err("LLVM 后端应拒绝两可空 ??");
+    assert!(
+        llvm_err.contains("不支持的类型转换"),
+        "LLVM 侧两可空 ?? 的拒绝文案变了：{llvm_err}"
+    );
+}
+
+/// n08 的运行期负例：**可空 Map 为 null 时取 `.length` 必须失败，不能静默给 0**。
+/// 两个原生后端共用 `hi_opt_map_length_fields(has, len)`：has==0 时退出 1、stdout 为空，
+/// 报错文本逐字相同。解释器的失败文案是 `未实现的成员 .length`（成员解析层面，不是
+/// 同一 null 守卫）——这里单独断言它，不把它算成三路语义一致。
+#[test]
+fn optional_map_null_length_fails_loudly_in_both_backends() {
+    if !have_compiler() {
+        eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
+        return;
+    }
+    let src = "let m: Map<Text, Integer>? = null\nprint(m.length)\n";
+    let interp_err = henosis::eval::run(src).expect_err("解释器必须拒绝 null 的 .length");
+    assert!(
+        interp_err.message.contains("未实现的成员 .length"),
+        "解释器的失败应是成员解析（既有边界），不是 null 守卫：{}",
+        interp_err.message
+    );
+    let dir = work_dir();
+    let src_path = dir.join("optional-map-null-length.henosis");
+    fs::write(&src_path, src).unwrap();
+    let mut stderrs: Vec<String> = Vec::new();
+    for (tag, llvm) in [("c", false), ("llvm", true)] {
+        let exe = dir.join(format!(
+            "optional-map-null-length-{tag}{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        let mut build = Command::new(env!("CARGO_BIN_EXE_henosis"));
+        build.arg("build").arg(&src_path).arg(format!("--out={}", exe.display()));
+        if llvm {
+            build.arg(format!(
+                "--emit-llvm={}",
+                dir.join("optional-map-null-length.ll").display()
+            ));
+        }
+        let output = build.output().unwrap();
+        assert!(
+            output.status.success(),
+            "n08 null .length（{tag}）应当构建成功、到运行时才失败：\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let run = Command::new(&exe).output().unwrap();
+        assert_eq!(run.status.code(), Some(1), "n08 null .length（{tag}）应当以 1 退出");
+        assert!(run.stdout.is_empty(), "n08 null .length（{tag}）不应该印出任何值");
+        let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+        assert!(
+            stderr.contains("对 null 的 Map 取 .length"),
+            "n08 null .length（{tag}）的报错没有说清是 null：{stderr}"
+        );
+        stderrs.push(stderr);
+    }
+    assert_eq!(stderrs[0], stderrs[1], "n08 null .length 的 C / LLVM 报错文本必须一致");
 }
