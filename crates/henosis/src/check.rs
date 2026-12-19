@@ -3959,18 +3959,20 @@ fn builtin_member_vty(receiver: &Vty, member: &str) -> Vty {
 }
 
 
-/// 从 `x != null` / `x == null` 条件里取出被窄化的变量名与「when-true 时的类型」。
+/// 从 `x != null` / `x == null` / `x is not null` / `x is null` 条件里取出被窄化的
+/// 变量名与「when-true 时的类型」。`is` / `is not` 是 0004 的可空判定写法，
+/// 与 `==` / `!=` 同一口径（只配 `null`，类型测试不在这里猜）。
 fn narrow_from_condition(cond: &Node, env: &TyEnv) -> Option<(String, Vty)> {
     if cond.kind != NodeKind::Binary {
         return None;
     }
     let op = cond.text.clone().unwrap_or_default();
-    if op != "!=" && op != "==" {
+    if !matches!(op.as_str(), "!=" | "==" | "is not" | "is") {
         return None;
     }
     let left = cond.children.first()?;
     let right = cond.children.get(1)?;
-    // 只认 `变量 != null` 这一种形状，其余不猜
+    // 只认 `变量 <op> null` 这四种形状，其余不猜
     if left.kind != NodeKind::Name || literal_vty(&right.text.clone().unwrap_or_default()) != Vty::NoneTy {
         return None;
     }
@@ -3982,7 +3984,7 @@ fn narrow_from_condition(cond: &Node, env: &TyEnv) -> Option<(String, Vty)> {
     if !inner.is_known() {
         return None;
     }
-    // `x != null` 在 then 分支成立；`x == null` 在 else 分支成立
+    // `x != null` / `x is not null` 在 then 分支成立；`x == null` / `x is null` 在 else 分支成立
     Some((name, *inner))
 }
 
@@ -4347,7 +4349,7 @@ fn typing_check(root: &Node) -> Vec<CheckError> {
 }
 
 fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
-    walk_typing_at(node, env, errors, None);
+    walk_typing_at(node, env, errors, None, None);
 }
 
 /// 带「父级期望类型」的遍历。
@@ -4358,11 +4360,16 @@ fn walk_typing(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
 /// 返回尾值、块尾值、实参、`Ok(...)` / `Err(...)` 的载荷、嵌套列表的元素。
 ///
 /// 没有标注的位置一律是 `None`，行为与本函数改造前完全相同。
+///
+/// `return_ty` 是当前所在函数的返回标注：显式 `return expr` 必须与它相容，
+/// 判据与函数体尾表达式的 `ReturnMismatch` 完全相同。进入嵌套函数 / lambda 时
+/// 换成它自己的标注；顶层没有函数标注，所以是 `None`（不检查）。
 fn walk_typing_at(
     node: &Node,
     env: &TyEnv,
     errors: &mut Vec<CheckError>,
     expected: Option<&Vty>,
+    return_ty: Option<&Vty>,
 ) {
     // 函数体用「本函数的形参」覆盖全局近似：重载里不同声明可以用同名形参
     // （value: Integer / value: Text），不能用最后一条声明的注解去检查前一条的函数体。
@@ -4440,6 +4447,27 @@ fn walk_typing_at(
                 }
             }
         }
+        // 显式 `return expr`：与函数体尾表达式同一条 ReturnMismatch 规则。
+        // 以前只看尾表达式，`fn f() -> Integer { return "abc" }` 整个漏报。
+        // 只比推得出来的类型：返回表达式是 Unknown 时一律放行。
+        // 裸 `return`（void）没有子节点，不参与这里的非空标注比较。
+        NodeKind::Unary if node.text.as_deref() == Some("return") => {
+            if let (Some(expected), Some(value)) = (return_ty, node.children.first()) {
+                let actual = loosen_integral_literal(&infer_vty(value, env), value);
+                if !is_sub_vty(&actual, expected, env) {
+                    errors.push(CheckError {
+                        start: value.start,
+                        end: value.end,
+                        code: CheckCode::ReturnMismatch,
+                        message: format!(
+                            "声明的返回类型是 {}，return 给出的是 {}",
+                            expected.describe(),
+                            actual.describe()
+                        ),
+                    });
+                }
+            }
+        }
         // 列表元素：**有标注按标注、无标注要求一致**。
         //
         // 以前只有「元素之间必须一致」一条判据，于是 `let ops: List<Function> = [add, neg]`
@@ -4507,12 +4535,12 @@ fn walk_typing_at(
                 }
             }
         }
-        // 空值窄化：if x != null { ... } else { ... }
+        // 空值窄化：if x != null / x is not null { ... } else { ... }
         NodeKind::If => {
             let mut handled = false;
             if let Some(cond) = node.children.first() {
                 if let Some((name, inner)) = narrow_from_condition(cond, env) {
-                    let truthy = cond.text.as_deref() != Some("==");
+                    let truthy = matches!(cond.text.as_deref(), Some("!=") | Some("is not"));
                     let then_branch = node.children.get(1);
                     let else_branch = node.children.get(2);
                     let mut then_env = env.clone();
@@ -4525,10 +4553,10 @@ fn walk_typing_at(
                         else_env.vars.insert(name, inner);
                     }
                     if let Some(branch) = then_branch {
-                        walk_typing(branch, &then_env, errors);
+                        walk_typing_at(branch, &then_env, errors, None, return_ty);
                     }
                     if let Some(branch) = else_branch {
-                        walk_typing(branch, &else_env, errors);
+                        walk_typing_at(branch, &else_env, errors, None, return_ty);
                     }
                     handled = true;
                 }
@@ -4536,7 +4564,7 @@ fn walk_typing_at(
             if handled {
                 // 条件本身还要走一遍（其中可能有调用要检查）
                 if let Some(cond) = node.children.first() {
-                    walk_typing(cond, env, errors);
+                    walk_typing_at(cond, env, errors, None, return_ty);
                 }
                 return;
             }
@@ -4559,8 +4587,26 @@ fn walk_typing_at(
             expected_for_child(node, index, env, expected).or_else(|| expected.cloned())
         })
         .collect();
+    // 嵌套函数 / lambda 的 `return` 属于它自己的标注，不继承外层；`quote`
+    // 里的代码是数据，不按当前函数做返回类型检查；`comptime`（`Macro`）的
+    // `return` 是块自己的值（不冒出块外），同样不继承外层函数标注。
+    let own_return_ty = if matches!(node.kind, NodeKind::Fn | NodeKind::Lambda) {
+        vty_of_annotation(node)
+    } else {
+        None
+    };
+    let inherited_return_ty = if matches!(node.kind, NodeKind::Quote | NodeKind::Macro) {
+        None
+    } else {
+        return_ty
+    };
+    let child_return_ty = if matches!(node.kind, NodeKind::Fn | NodeKind::Lambda) {
+        own_return_ty.as_ref()
+    } else {
+        inherited_return_ty
+    };
     for (index, child) in node.children.iter().enumerate() {
-        walk_typing_at(child, env, errors, inherited[index].as_ref());
+        walk_typing_at(child, env, errors, inherited[index].as_ref(), child_return_ty);
     }
 }
 
@@ -6337,4 +6383,3 @@ mod missing_return_type_tests {
     }
 
 }
-
