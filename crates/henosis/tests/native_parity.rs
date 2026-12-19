@@ -5944,3 +5944,44 @@ fn json_null_and_optional_at_run_three_way() {
     run_three_way("json-null-and-at", JSON_NULL_AND_OPTIONAL_AT);
 }
 
+/// `Header.with` / `Header.set` 的头名按 0030 D4.2 存 ASCII 小写（解释器
+/// `net.rs` 的 `to_ascii_lowercase`）；原生 `hi_header_make_entry` 曾把 `name`
+/// 原样存下来，C / LLVM 的 `print(h.entries)` 打出大写，和解释器静默不一致
+/// （parity 基线 `hdr/p4`、`hdr/p5`）。
+///
+/// 同一个用例还要钉住两条路径的语义差别：`with`/`set` 的入参头名归一为 ASCII
+/// 小写；直接构造 `HeaderEntry(name: ...)` 不过 `with`/`set`，三路都保留调用者原样。
+const HEADER_NAME_CASE: &str = r#"let h = Header().with("X-Mixed-Case", "1").with("Y", "2").with("x-MIXED-case", "3")
+print(h)
+print(h.entries)
+print(h.length)
+print(h.get("X-MIXED-CASE"))
+print(h.getAll("x-Mixed-Case"))
+let s = h.set("Y", "two")
+print(s.entries)
+let e = HeaderEntry(name: "X-Direct", value: "v")
+print(e)
+print(e.name)
+print(Header(entries: [HeaderEntry(name: "X-Inline", value: "w")]))
+"#;
+
+#[test]
+fn header_name_case_matches_interpreter_three_way() {
+    let expected = henosis::eval::run(HEADER_NAME_CASE).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        concat!(
+            "Header { entries: [HeaderEntry { name: x-mixed-case, value: 1 }, HeaderEntry { name: y, value: 2 }, HeaderEntry { name: x-mixed-case, value: 3 }] }\n",
+            "[HeaderEntry { name: x-mixed-case, value: 1 }, HeaderEntry { name: y, value: 2 }, HeaderEntry { name: x-mixed-case, value: 3 }]\n",
+            "3\n",
+            "1\n",
+            "[1, 3]\n",
+            "[HeaderEntry { name: x-mixed-case, value: 1 }, HeaderEntry { name: y, value: two }, HeaderEntry { name: x-mixed-case, value: 3 }]\n",
+            "HeaderEntry { name: X-Direct, value: v }\n",
+            "X-Direct\n",
+            "Header { entries: [HeaderEntry { name: X-Inline, value: w }] }\n",
+        ),
+        "Header 头名大小写解释器基准变了"
+    );
+    run_three_way("header-name-case", HEADER_NAME_CASE);
+}

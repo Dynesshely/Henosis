@@ -1404,6 +1404,25 @@ static void **hi_header_copy_items(hi_rlist entries, hi_int extra) {
     return items;
 }
 
+/* 头名归一：只折 ASCII A-Z，其余字节原样（与解释器 `to_ascii_lowercase` 一致）。
+ * `with` / `set` 传进来的名字存成小写；直接构造 `HeaderEntry(...)` 不经过这里，
+ * 保留调用者原样——那两条路的解释器语义本来就不同（0030 D4.2：只有 `with`/`set` 归一）。 */
+static const char *hi_header_lower_name(const char *name) {
+    if (!name) {
+        return NULL;
+    }
+    size_t len = strlen(name);
+    char *lower = (char *)malloc(len + 1);
+    if (!lower) {
+        return name;
+    }
+    for (size_t i = 0; i <= len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        lower[i] = (char)((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
+    }
+    return lower;
+}
+
 /* 堆上的一条 `HeaderEntry`（`{ name, value }` 两次指针，偏移由生成侧给）。 */
 static void *hi_header_make_entry(hi_int entry_size, hi_int name_off, hi_int value_off,
                                    const char *name, const char *value) {
@@ -1411,7 +1430,7 @@ static void *hi_header_make_entry(hi_int entry_size, hi_int name_off, hi_int val
     if (!entry) {
         return NULL;
     }
-    *(const char **)(entry + name_off) = name;
+    *(const char **)(entry + name_off) = hi_header_lower_name(name);
     *(const char **)(entry + value_off) = value;
     return entry;
 }
