@@ -31,7 +31,7 @@ The project is a **working prototype with three execution paths**. Lexer, parser
 ## Why a new language
 
 - **One way to do a thing.** A closed library surface is cheaper to learn than five competing idioms for the same job.
-- **Declarative direction.** `record` and chains are implemented today. `view` and `|>` are exploratory syntax recorded in the ADRs; execution semantics are not implemented yet (see `docs/roadmap.md`).
+- **Declarative direction.** `record` and chains are implemented today. `view` and `|>` are **reserved syntax**: parsed, but not implemented yet (see `docs/roadmap.md` known gaps and issue #9).
 - **Failure is a value.** `Result` and `T?`, with no `unwrap` and no exceptions — the compiler will not let you skip handling it.
 - **Machine-checkable by construction.** The examples are the specification and formatting is enforced, so tooling can reason about source code instead of guessing.
 

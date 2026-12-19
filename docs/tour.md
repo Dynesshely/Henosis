@@ -73,6 +73,8 @@ class Circle(let radius: Number) implements Shape {
 
 ## 5. 链式、管道与声明式 view
 
+> 2026-12-19：`|>` 与 `view` 是**保留语法，尚未实现**（issue #9）。下面涉及两者的片段是设计示意，不是可运行示例；当前 `check` / `run` / `build` 会报 `E-RESERVED`。
+
 定长空列表用 `...` 声明长度，运行期求值，元素初始化为零值（[0004](decisions/0004-syntax-baseline.md)）：
 
 ```henosis

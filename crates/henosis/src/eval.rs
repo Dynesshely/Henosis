@@ -1687,6 +1687,8 @@ impl<'a> Interp<'a> {
             }
             NodeKind::Macro => Ok(Flow::Value(Value::Unit)),
             NodeKind::For => self.exec_for(node),
+            // `view` 是保留语法：不能像普通声明那样静默跳过。
+            NodeKind::View => Err(self.err(node.start, crate::check::RESERVED_VIEW_MESSAGE)),
             // 声明类节点在解释器里没有运行时效果，直接跳过
             NodeKind::Fn
             | NodeKind::Class
@@ -1694,7 +1696,6 @@ impl<'a> Interp<'a> {
             | NodeKind::Record
             | NodeKind::TypeAlias
             | NodeKind::Import
-            | NodeKind::View
             | NodeKind::Test
             | NodeKind::Namespace
             | NodeKind::Using
@@ -3330,6 +3331,7 @@ impl<'a> Interp<'a> {
             "<" | "<=" | ">" | ">=" => compare(&lhs, &rhs, &op, self, node.start),
             "+" => add(&lhs, &rhs, self, node.start),
             "-" | "*" | "/" | "%" | "**" => arith(&lhs, &rhs, &op, self, node.start),
+            "|>" => Err(self.err(node.start, crate::check::RESERVED_PIPE_MESSAGE)),
             other => Err(self.err(node.start, format!("未知二元运算符 {other}"))),
         }
     }

@@ -6,7 +6,7 @@
 
 ## 入口
 
-- `Math` —— 静态命名空间；成员写作 `Math.factorial(n)`，可接入管道：`n |> Math.isqrt`。
+- `Math` —— 静态命名空间；成员写作 `Math.factorial(n)`。管道仍是保留语法，尚未实现（issue #9）。
 - `Math.Constants` —— 只读常量命名空间，只承载 `Pi` / `E`。它不能再往下挂别的成员，也不能整体取值：`Math.Constants` 单独出现是错误，必须写到常量名（`Math.Constants.Pi`）。
 - `MathError` —— 继承 `Error`，用 `e.message()` 读取原因。
 - 判定规则：定义域违规是**错误**，返回 `Result<T, MathError>`；签名不是 `Result` 的 API（`clamp`、实例 `pow`）把参数非法当**运行时错误**。

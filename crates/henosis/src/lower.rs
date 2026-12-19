@@ -994,8 +994,10 @@ impl<'a> Lowerer<'a> {
                 | NodeKind::Test
                 | NodeKind::Macro
                 | NodeKind::DecorationSet
-                | NodeKind::View
                 | NodeKind::Transaction => {}
+                NodeKind::View => {
+                    return Err(self.err(item, crate::check::RESERVED_VIEW_MESSAGE));
+                }
                 _ => return Err(self.unsupported(item)),
             }
         }
@@ -3088,8 +3090,13 @@ impl<'a> Lowerer<'a> {
                     // 不要再套一层 `not`——那会把 `is null` 变成 `is not null`。
                     return Ok(compare);
                 }
-                let op = Self::binop_of(&op_text)
-                    .ok_or_else(|| self.err(node, format!("未知二元运算符 {op_text}")))?;
+                let op = match Self::binop_of(&op_text) {
+                    Some(op) => op,
+                    None if op_text == "|>" => {
+                        return Err(self.err(node, crate::check::RESERVED_PIPE_MESSAGE));
+                    }
+                    None => return Err(self.err(node, format!("未知二元运算符 {op_text}"))),
+                };
                 let left = node
                     .children
                     .first()

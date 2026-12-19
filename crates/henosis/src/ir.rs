@@ -1218,7 +1218,7 @@ pub const NODE_KIND_PLAN: &[(NodeKind, Plan)] = &[
     (NodeKind::Test, Plan::DeclOnly), // test 块不进 MIR（由 run_tests 直接跑 AST）
     (NodeKind::Macro, Plan::DeclOnly), // 宏在 meta.rs 已展开，定义本身不进 IR
     (NodeKind::DecorationSet, Plan::DeclOnly), // 修饰器集合，检查期概念
-    (NodeKind::View, Plan::Reject("view 只在解释器实现（cbackend/llvm 无处理）")),
+    (NodeKind::View, Plan::Reject("view 是保留语法，尚未实现（issue #9）")),
     (NodeKind::Transaction, Plan::Reject("transaction/on fail 只在解释器实现")),
     (NodeKind::For, Plan::Mir("→ Stmt::For")),
     (NodeKind::While, Plan::Mir("→ Stmt::While")),

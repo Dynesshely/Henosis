@@ -245,6 +245,8 @@ opaque pointer 下 clang 不校验 pointee，所以**能编译**。
 
 | 类别 | 缺什么 |
 |---|---|
+| **保留语法：`\|>`** | 2026-12-19 决定（issue #9）：保留为 reserved syntax，**尚未实现**。解析器仍接受 `\|>`；`check` / `run` / `build` 现在报 `E-RESERVED`（专用“保留语法，尚未实现”诊断），不再误报成普通未知运算符。实现前不得宣称可用 |
+| **保留语法：`view`** | 2026-12-19 决定（issue #9）：保留为 reserved syntax，**尚未实现**；没有执行/渲染语义。解析器仍接受 `view` 声明；`check` / `run` / `build` 现在报 `E-RESERVED`，**不再静默跳过**。渲染契约留待未来 ADR |
 | 顶层 `return` | 函数外的 `return` 三路未对齐：解释器把返回值当输出、C 明确报错、LLVM 落成 `ret i32 0` |
 | `return` 的边缘形状 | 非 void 函数的裸 `return`：解释器给 Unit、原生后端补零值；`comptime` / 宏体块中间的 `return` 原生后端明确报错 |
 | 块尾无值 | `comptime { let x = 1 }` 这类块尾不产生值，后端明确报错 |

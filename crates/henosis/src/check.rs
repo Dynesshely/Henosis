@@ -103,6 +103,8 @@ pub enum CheckCode {
     IfBranchMixed,
     /// 两支都是 Unit 的 if 出现在了需要值的位置
     IfBranchUnitValue,
+    /// `view` / `|>` 是保留语法，尚未实现（issue #9）
+    ReservedSyntax,
 }
 
 impl CheckCode {
@@ -138,6 +140,7 @@ impl CheckCode {
             CheckCode::UndefinedVariable => "E-UNDEFINED",
             CheckCode::IfBranchMixed => "E-IF-BRANCH",
             CheckCode::IfBranchUnitValue => "E-IF-UNIT-VALUE",
+            CheckCode::ReservedSyntax => "E-RESERVED",
         }
     }
 }
@@ -710,12 +713,46 @@ pub fn ambiguous_identifier_errors(root: &Node) -> Vec<CheckError> {
 /// - `lower::check_before_lowering` 只调它、再把 token 下标换算成行号；
 /// - `henosis build` 在下降之前跑完整 `check::check`，不再另开「只跑三条」的第二套门。
 pub fn pre_lower_errors(root: &Node) -> Vec<CheckError> {
-    let mut errors = ambiguous_identifier_errors(root);
+    let mut errors = reserved_syntax_errors(root);
+    errors.extend(ambiguous_identifier_errors(root));
     check_partitions(root, &mut errors);
     // 0031 D6：`timeout:` 的静态类型必须是 Duration（需要绑定环境，见该函数注释）。
     errors.extend(partition_timeout_errors(root));
     errors.extend(missing_return_type_errors(root));
     errors.extend(if_branch_mix_errors(root));
+    errors
+}
+
+/// `view` / `|>` 在 2026-12-19 的决定（issue #9）中保持为**保留语法**：
+/// 语法仍可解析，但尚未实现；任何执行/构建路径都必须明确报错，不能静默跳过。
+pub const RESERVED_PIPE_MESSAGE: &str =
+    "`|>` 是保留语法，尚未实现（见 docs/roadmap.md 的「剩余缺口」/ issue #9）";
+pub const RESERVED_VIEW_MESSAGE: &str =
+    "`view` 是保留语法，尚未实现（见 docs/roadmap.md 的「剩余缺口」/ issue #9）";
+
+/// 找出所有保留语法的使用点。判据只有这一处：`check::check`、`run`、`build`、
+/// `lint` 与 LSP 都经由 `pre_lower_errors` 得到同一批 `E-RESERVED` 诊断。
+pub fn reserved_syntax_errors(root: &Node) -> Vec<CheckError> {
+    fn walk(node: &Node, errors: &mut Vec<CheckError>) {
+        let message = match node.kind {
+            NodeKind::Binary if node.text.as_deref() == Some("|>") => Some(RESERVED_PIPE_MESSAGE),
+            NodeKind::View => Some(RESERVED_VIEW_MESSAGE),
+            _ => None,
+        };
+        if let Some(message) = message {
+            errors.push(CheckError {
+                start: node.start,
+                end: node.end.max(node.start + 1),
+                code: CheckCode::ReservedSyntax,
+                message: message.to_string(),
+            });
+        }
+        for child in &node.children {
+            walk(child, errors);
+        }
+    }
+    let mut errors = Vec::new();
+    walk(root, &mut errors);
     errors
 }
 
@@ -6267,5 +6304,37 @@ mod missing_return_type_tests {
             "{src:?} 应当报混用：{found:?}"
         );
     }
+
+    #[test]
+    fn reserved_pipe_has_dedicated_error() {
+        let found = errors_of("print(1 |> 2)\n");
+        assert!(
+            found.iter().any(|e| e.code == CheckCode::ReservedSyntax),
+            "|> 必须报 E-RESERVED：{found:?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|e| e.message.contains("保留语法") && e.message.contains("|>")),
+            "|> 的文案必须说明是保留语法：{found:?}"
+        );
+    }
+
+    #[test]
+    fn reserved_view_is_rejected_not_ignored() {
+        let src = "view ReportPage(report: Integer) {\n    heading \"hi\"\n}\nprint(\"ok\")\n";
+        let found = errors_of(src);
+        assert!(
+            found.iter().any(|e| e.code == CheckCode::ReservedSyntax),
+            "view 不得静默跳过，必须报 E-RESERVED：{found:?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|e| e.message.contains("保留语法") && e.message.contains("view")),
+            "view 的文案必须说明是保留语法：{found:?}"
+        );
+    }
+
 }
 
