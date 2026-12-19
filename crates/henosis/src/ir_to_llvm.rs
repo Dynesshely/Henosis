@@ -444,7 +444,10 @@ struct Generator<'a> {
     /// 它的块尾表达式求值后丢弃，函数恒定 `ret i32 0`。
     /// 第一版把入口也设成 `Some("i32")`，于是块尾的 `i64` 表达式被 `ret i32`，
     /// clang 报 `value doesn't match function result type 'i32'`。
-    current_return: Option<String>,
+   current_return: Option<String>,
+    /// 当前函数 / 方法 / 闭包的返回类型（MIR 的 `Ty`）：与 `current_return` 成对设置。
+    /// 嵌套列表的容器一致性闸门要看语义类型里的内层容器（`current_return` 只剩 C 类型）。
+    current_return_ty: Option<Ty>,
     /// 当前方法的 **self 的 LLVM 类型**与它的隐藏槽（`%self` 存进去的那个 alloca）。
     ///
     /// 只在 `emit_method` 里置位：`Value::SelfValue` 就按它取，`super.m()` 把
@@ -519,6 +522,7 @@ impl<'a> Generator<'a> {
             scratch_seq: 0,
             entry_allocas: Vec::new(),
             current_return: None,
+            current_return_ty: None,
             current_self_llvm: None,
             indent: 1,
         }
@@ -1675,6 +1679,7 @@ impl<'a> Generator<'a> {
         self.declared.extend(self.global_names.keys().copied());
         self.params = plan.params.clone();
         self.current_return = Some(returns.clone());
+        self.current_return_ty = Some(plan.ret.clone());
         let self_slot = self.temp();
         self.entry_alloca(&self_slot, &plan.self_ty);
         self.line(format!(
@@ -1760,6 +1765,7 @@ impl<'a> Generator<'a> {
         self.declared.extend(self.global_names.keys().copied());
         self.params = function.params.clone();
         self.current_return = Some(returns.clone());
+        self.current_return_ty = Some(function.ret.clone());
         // 形参先落进槽：MIR 里形参是槽，LLVM 里形参是 SSA 值，要 alloca 一次。
         for (slot, name, ty) in &function.params {
             let llvm_ty = self.llvm_type(ty);
@@ -1915,6 +1921,14 @@ impl<'a> Generator<'a> {
     /// （p3b 就是这样）。让签名只依赖「有无环境」以外的信息——也就是不依赖任何
     /// 闭包个体信息——调用点才能对任何闭包值都推出同一个函数类型。
     fn emit_closure(&mut self, id: u32, closure: &crate::ir::Closure) -> Result<(), String> {
+        // 未标注返回、体尾是嵌套列表：返回类型只能按 `Ty::Unknown` 落成 `i64`，
+        // 而体尾发的是 `%hi_rlist` → 类型转换失败（P0-S3）。明确拒绝并要求补标注
+        // （与 C 的 `emit_closure` 同一条文案）。
+        if matches!(closure.ret, Ty::Unknown)
+            && closure.body.tail.as_ref().and_then(|tail| self.element_container_llvm(tail)).is_some()
+        {
+            return Err(crate::ir_to_c::unannotated_closure_nested_list());
+        }
         // 返回 / 形参类型走覆盖表：`mapValues` 的 lambda 由 Map 的 V 决定
         // （与 `prepare_map_value_lambdas` 同一份，原型与定义不会分叉）。
         let returns = self
@@ -1949,6 +1963,7 @@ impl<'a> Generator<'a> {
         self.captured_now.clear();
         self.params = closure.params.clone();
         self.current_return = Some(returns.clone());
+        self.current_return_ty = Some(closure.ret.clone());
         if let Some(env_ty) = &env_ty {
             let pointer = self.temp();
             self.line(format!("{pointer} = bitcast i8* %env to {env_ty}*"));
@@ -2408,6 +2423,11 @@ impl<'a> Generator<'a> {
             let is_last = index + 1 == block.stmts.len();
             if is_last && last_is_value {
                 if let Stmt::Expr(value) = statement {
+                    // 嵌套列表的返回值：与 `block.tail` 分支同一道闸门（这条路径是
+                    // 「末条是表达式语句」形态，不走 tail）。
+                    if let Some(declared) = self.current_return_ty.clone() {
+                        self.check_nested_list_value(&declared, value)?;
+                    }
                     let (code, ty) = self.emit_value(value)?;
                     let target = self
                         .current_return
@@ -2434,6 +2454,10 @@ impl<'a> Generator<'a> {
             // 与 `Stmt::Return` / `Stmt::Assign` / `emit_decl` / `emit_construct`
             // 是**同一个入口**：凡是「值要落进已知目标」的地方都走它，
             // 不再各写一次「先求值再 coerce」。
+            // 嵌套列表的块尾返回值：同 `Stmt::Return` 的闸门。
+            if let Some(declared) = self.current_return_ty.clone() {
+                self.check_nested_list_value(&declared, tail)?;
+            }
             let target_opt = self.current_return.clone();
             let (code, ty) = match target_opt.as_deref() {
                 Some(target) if target != "void" => self.emit_value_into(tail, target)?,
@@ -2551,6 +2575,10 @@ impl<'a> Generator<'a> {
                 ..
             } => {
                 self.check_captured_write(*slot)?;
+                // 嵌套列表的容器一致性闸门（与 `emit_decl` 同一份，见那里）。
+                if let Some(declared) = self.mir.slot_type(*slot).cloned() {
+                    self.check_nested_list_value(&declared, value)?;
+                }
                 let name = self.slot_name(*slot);
                 let ty = self.slot_ir_type(*slot)?;
                 // 目标在**求值前**交下去：`x = if c then 1 else null` 且槽是
@@ -2819,6 +2847,13 @@ impl<'a> Generator<'a> {
             // terminator 后跟指令（`if` 分支的 `ret` 后面本来就跟着 `br`），
             // 所以不在这里补基本块切分。
             Stmt::Return { value, .. } => {
+                // 嵌套列表返回值：函数声明的内层容器必须与返回的字面量一致（见
+                // `check_nested_list_value`）。
+                if let (Some(declared), Some(value)) =
+                    (self.current_return_ty.clone(), value.as_ref())
+                {
+                    self.check_nested_list_value(&declared, value)?;
+                }
                 let target = self.current_return.clone();
                 match (value, target) {
                     (Some(value), Some(target)) => {
@@ -2952,6 +2987,17 @@ impl<'a> Generator<'a> {
         } else {
             Some(declared.clone())
         };
+        // **嵌套列表的容器一致性闸门**（首现即声明的唯一出口，见 C 侧同名函数）。
+        // 类型来源与上面同一优先级，再补一条 MIR 的槽类型（顶层 `let` 在 MIR 里是
+        // `Assign`、`declared` 传进来的是 `Unknown`，注解在 `GlobalVar.ty` / 槽类型上）。
+        if let Some(init) = init {
+            let gate_ty = declared_ty
+                .clone()
+                .or_else(|| self.mir.slot_type(slot).cloned());
+            if let Some(gate_ty) = gate_ty {
+                self.check_nested_list_value(&gate_ty, init)?;
+            }
+        }
         if let Some(record) = declared_ty
             .as_ref()
             .and_then(|ty| record_ok_name(ty, self.mir))
@@ -6116,6 +6162,11 @@ impl<'a> Generator<'a> {
                 let returns = self.llvm_type(&function.ret);
                 let mut rendered = Vec::new();
                 for (index, argument) in args.iter().enumerate() {
+                    // 嵌套列表形参：形参声明的内层容器必须与实参字面量一致（见
+                    // `check_nested_list_value`）。
+                    if let Some((_, _, declared)) = function.params.get(index) {
+                        self.check_nested_list_value(declared, &argument.value)?;
+                    }
                     let (code, ty) = self.emit_value(&argument.value)?;
                     // 按目标形参类型转换（LLVM 不做隐式提升）。
                     let target = function
@@ -7811,6 +7862,12 @@ impl<'a> Generator<'a> {
             }
             return Some(format!("hi_map#{}", self.llvm_type(value)));
         }
+        // **嵌套列表**（`List<List<T>>`）：元素是另一个列表容器 → `hi_list#<容器>`。
+        // 容器类型走 `llvm_type`（它能查 `named_types`，所以
+        // `List<List<记录>>` 也答 `%hi_rlist` 而不是整数列表）。
+        if let Ty::List(_) = inner {
+            return Some(format!("hi_list#{}", self.llvm_type(inner)));
+        }
         // **记录优先**：用户可能自己定义叫 `Json` 的记录（与 C 侧同一条口径）。
         // 判据落在 `named_types`（记录 / 类都在里面），再把类 / 接口挡掉——
         // 它们没有生成的打印器（与 `emit_print_record` 的拒绝同一条）。
@@ -7857,19 +7914,25 @@ impl<'a> Generator<'a> {
     /// `rlist_elements` 里存的是**记录名**（`Inner`），而 `hi_map` 与 Json 的元素
     /// 类型由键的形态决定——与 C 侧 `rlist_element_ctype_of_key` 同一条判据。
     fn record_name_of_llvm_key(&self, key: &str) -> Option<String> {
-        if key.starts_with("hi_map#") {
-            return Some("%hi_map".to_string());
+        // 键语法只有一份（见 `crate::ir_to_c::ValueKey`，与 C 侧同一个解析器）。
+        match crate::ir_to_c::ValueKey::parse(key) {
+            crate::ir_to_c::ValueKey::Map(_) => Some("%hi_map".to_string()),
+            // 嵌套列表的元素就是那个容器值本身（与 C 侧 `rlist_element_ctype_of_key`
+            // 同一条投影）。
+            crate::ir_to_c::ValueKey::List(container) => Some(container),
+            crate::ir_to_c::ValueKey::Scalar(text) => {
+                if text == "hi_json*" || text == "%hi_json*" {
+                    return Some("%hi_json*".to_string());
+                }
+                // `field_list_print_key` 给的是**裸记录名**（`Inner`），而
+                // `rlist_elements` 里存的是**带前缀的 LLVM 类型**（`%Inner`）——
+                // 统一在这里补前缀，但**已带的不重复加**（否则 `%%Inner`）。
+                if text.starts_with('%') {
+                    return Some(text);
+                }
+                Some(format!("%{text}"))
+            }
         }
-        if key == "hi_json*" {
-            return Some("%hi_json*".to_string());
-        }
-        // `field_list_print_key` 给的是**裸记录名**（`Inner`），而
-        // `rlist_elements` 里存的是**带前缀的 LLVM 类型**（`%Inner`）——
-        // 统一在这里补前缀，但**已带的不重复加**（否则 `%%Inner`）。
-        if key.starts_with('%') {
-            return Some(key.to_string());
-        }
-        Some(format!("%{key}"))
     }
 
     /// 一个**打印实参** → `%hi_rlist` 的打印器键。
@@ -7933,6 +7996,263 @@ impl<'a> Generator<'a> {
         self.rlist_printer_key_of_ty(inner)
     }
 
+    /// 元素值的**实际容器**（`%hi_ilist` / `%hi_slist` / `%hi_vlist` …）；不是容器、
+    /// 或形态里说不清就 `None`——不猜。
+    ///
+    /// 与 C 侧 `ir_to_c::value_ctype_opt + is_list_container` **同宽**：字面量；
+    /// 静态 Ty 是列表的值（槽 / 调用 / 字段 / 下标 / `if` 两支）；前导块。
+    /// 缺 Call / Field / If 那几支时，C 报「内层容器不一致」而 LLVM 落到
+    /// `%hi_ilist -> i64` 兜底报错——两边文案不一致（复核 §4.1）。
+    fn element_container_llvm(&self, value: &Value) -> Option<String> {
+        match value {
+            Value::List { items, .. } => self.list_literal_container(items).map(str::to_string),
+            Value::If {
+                then_value,
+                else_value,
+                ..
+            } => {
+                let a = self.element_container_llvm(then_value)?;
+                let b = self.element_container_llvm(else_value)?;
+                if a == b {
+                    Some(a)
+                } else {
+                    None
+                }
+            }
+            Value::Sequence { value, .. } | Value::Comptime { value, .. } => {
+                self.element_container_llvm(value)
+            }
+            // 列表的**搬运型**方法（`clone` / `sorted` / `slice` / `concat` /
+            // `distinct` / `iter` / `to`）：结果容器跟随接收者（与 C 侧
+            // `method_return` 表里这几条同一条判据）。LLVM 没有那张表，所以只认
+            // 「容器不变」的这几条；其余方法仍 `None`（`[a.clone()]` 与 C 一样
+            // 报「内层容器不一致」，不再落到 `%hi_ilist -> i64`）。
+            Value::Call {
+                callee: Callee::Method(name),
+                recv: Some(receiver),
+                ..
+            } => {
+                let folded = crate::overload::canonical_fn_name(name);
+                let same_container = matches!(
+                    folded.as_str(),
+                    "clone" | "sorted" | "slice" | "concat" | "distinct" | "iter" | "to"
+                );
+                if same_container {
+                    self.element_container_llvm(receiver)
+                } else {
+                    None
+                }
+            }
+            _ => {
+                let ty = self.value_static_ty(value)?;
+                if matches!(ty, Ty::List(_)) {
+                    Some(self.llvm_type(&ty))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// **嵌套列表的容器一致性闸门**（与 C 侧 `ir_to_c::check_nested_list_value`
+    /// 逐条对应，共用同一段报错文案）。
+    ///
+    /// 声明 `List<List<T>>` 时，元素的容器由 T 决定；而字面量里每个内层列表按
+    /// **自己的**元素装容器。两者不一致时，打印器 / 比较器 / 元素解引用会按错的
+    /// 布局读那份装箱副本——实测 `let xs: List<List<Number>> = [[1], [2]]` 在
+    /// C 上印出 `[[2], 6.95e-310]`、LLVM 上印出 `[[0], [0.0]]`（静默错值）。
+    fn check_nested_list_value(&self, declared: &Ty, value: &Value) -> Result<(), String> {
+        let Ty::List(inner) = declared else {
+            return Ok(());
+        };
+        let Ty::List(_) = &**inner else {
+            return Ok(());
+        };
+        let expected = self.llvm_type(inner);
+        // 闭包返回嵌套列表但**没有标注返回类型**（`Ty::Unknown`）：闸门拿不到内层
+        // 容器。不能放行（会按错容器读），也不能猜——统一要求补标注（与 C 同一条文案）。
+        if let Value::Call {
+            callee: crate::ir::Callee::Closure { id, .. },
+            ..
+        } = value
+        {
+            if let Some(closure) = self.mir.closures.get(id.0 as usize) {
+                if matches!(closure.ret, Ty::Unknown)
+                    && closure
+                        .body
+                        .tail
+                        .as_ref()
+                        .and_then(|tail| self.element_container_llvm(tail))
+                        .is_some()
+                {
+                    return Err(crate::ir_to_c::unannotated_closure_nested_list());
+                }
+            }
+        }
+        // 分支形态：`if` 的结果类型就是两支的类型，所以两支各自都要与声明一致。
+        match value {
+            Value::If {
+                then_value,
+                else_value,
+                ..
+            } => {
+                self.check_nested_list_value(declared, then_value)?;
+                return self.check_nested_list_value(declared, else_value);
+            }
+            Value::Match { arms, .. } => {
+                for arm in arms {
+                    match &arm.body {
+                        crate::ir::MatchBody::Value(value) => {
+                            self.check_nested_list_value(declared, value)?
+                        }
+                        crate::ir::MatchBody::Block(block) => {
+                            if let Some(value) = &block.tail {
+                                self.check_nested_list_value(declared, value)?;
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            Value::Sequence { value, .. } | Value::Comptime { value, .. } => {
+                return self.check_nested_list_value(declared, value);
+            }
+            _ => {}
+        }
+        if let Value::List {
+            items: ListInit::Items(elements),
+            ..
+        } = value
+        {
+            // 与 C 侧同一条顺序：**先判元素之间一致，再判是否等于声明**。
+            let mut first: Option<String> = None;
+            let mut actuals = Vec::new();
+            for element in elements {
+                let Some(actual) = self.element_container_llvm(element) else {
+                    continue;
+                };
+                match &first {
+                    None => first = Some(actual.clone()),
+                    Some(head) if *head != actual => {
+                        return Err(crate::ir_to_c::nested_list_elements_disagree(
+                            head, &actual,
+                        ));
+                    }
+                    _ => {}
+                }
+                actuals.push(actual);
+            }
+            for actual in actuals {
+                if actual != expected {
+                    return Err(crate::ir_to_c::nested_list_container_mismatch(
+                        &expected, &actual,
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        // **非字面量来源**（读槽 / 字段 / 下标 / 函数调用）：取静态 Ty，按
+        // `llvm_type(List<元素类型>)` 算它实际的内层容器。以前这里直接放行，于是
+        // `let xs: List<List<Number>> = a` / `= g()` / `f(a)` / `R(xs: a)` /
+        // `return a` / `xs = a` / `if … then a else …` 全部**静默错值**。
+        let Some(ty) = self.value_static_ty(value) else {
+            return Ok(());
+        };
+        let Ty::List(inner) = &ty else {
+            return Ok(());
+        };
+        let Ty::List(_) = &**inner else {
+            return Ok(());
+        };
+        // **内层**容器的名字：`ty` 是 `List<List<T>>`，`llvm_type(&ty)` 给的是
+        // `%hi_rlist`（外层）；要的是 `llvm_type(inner)` = `List<T>` 的容器。
+        let actual = self.llvm_type(inner);
+        if actual != expected {
+            return Err(crate::ir_to_c::nested_list_container_mismatch(
+                &expected, &actual,
+            ));
+        }
+        Ok(())
+    }
+
+    /// 一个**列表字面量**的静态容器类型（`%hi_ilist` / `%hi_slist` / `%hi_vlist` /
+    /// `%hi_rlist`），**不求值**。
+    ///
+    /// 为什么需要它：打印器键与相等闸门都要在**求值之前**知道元素容器（键是生成
+    /// 打印器 / 比较器函数的输入）。`emit_list` 那边是靠实际分派的分支决定容器的，
+    /// 所以这里的判据**逐条对应 `emit_list` 的分支顺序**（记录 → 映射 → Json →
+    /// 嵌套列表 → 值槽 → 文本 → 整数）。两处必须同步——`native_parity` 的
+    /// `nested_list_*` 三路用例钉住「打印形状」这一侧。
+    ///
+    /// `MapEntry` 列表（`%hi_entries`）不在覆盖范围：它的容器形状不在本函数的
+    /// 四种之内，返回 `None` 让调用方保留原来的明确报错。
+    fn list_literal_container(&self, init: &ListInit) -> Option<&'static str> {
+        let ListInit::Items(items) = init else {
+            return Some("%hi_ilist");
+        };
+        if items.is_empty() {
+            return Some("%hi_ilist");
+        }
+        let record_list = items.iter().all(|item| match item {
+            Value::Call {
+                callee: Callee::Construct(name),
+                ..
+            } => self.named_types.contains_key(name),
+            Value::Call {
+                callee: Callee::Function { name, .. },
+                ..
+            } => {
+                crate::net::constructor_fields(name).is_some()
+                    && self.named_types.contains_key(name)
+            }
+            _ => false,
+        });
+        if record_list
+            || items
+                .iter()
+                .all(|item| matches!(item, Value::Map { .. } | Value::List { .. }))
+        {
+            return Some("%hi_rlist");
+        }
+        if items.iter().all(|item| matches!(item, Value::Call {
+            callee: Callee::Builtin { owner, name },
+            ..
+        } if crate::stdlib_types::member_return_text(owner, &crate::overload::canonical_fn_name(name))
+            .and_then(|text| builtin_return_text_to_llvm(text))
+            .as_deref()
+            == Some("%hi_json*")))
+        {
+            return Some("%hi_rlist");
+        }
+        // 元素本身是**列表容器**（`[a]` 里 a: List<T>，或 `[[1]]`）→ 外层 `%hi_rlist`。
+        // 缺这一支时三层列表 `[[a]]` 的键落到兜底 `%hi_ilist`，永远走不到
+        // `nested_list_printer_body` 对 `%hi_rlist` 的拒绝，于是把指针当整数印
+        // （实测 `[[2891827543072]]`）。
+        if items
+            .iter()
+            .all(|item| self.element_container_llvm(item).is_some())
+        {
+            return Some("%hi_rlist");
+        }
+        let first_kind = items
+            .first()
+            .and_then(|item| self.literal_element_llvm(item))
+            .and_then(|ty| self.map_value_kind_of_llvm(&ty).ok());
+        if matches!(
+            first_kind,
+            Some(crate::ir_to_c::MapValueKind::Num | crate::ir_to_c::MapValueKind::Bool)
+        ) {
+            return Some("%hi_vlist");
+        }
+        if items
+            .iter()
+            .all(|item| self.literal_element_llvm(item).as_deref() == Some("i8*"))
+        {
+            return Some("%hi_slist");
+        }
+        Some("%hi_ilist")
+    }
+
     /// 单个**元素值** → `%hi_rlist` 的打印器键（字面量里的首位元素）。
     ///
     /// 与 C 侧 `rlist_print_key_of_literal` 同一份判据：先看容器本身（Map 元素
@@ -7970,6 +8290,23 @@ impl<'a> Generator<'a> {
                 return None;
             }
             return self.named_types.get(name).cloned();
+        }
+        // **嵌套列表**：元素是另一个列表容器 → `hi_list#<容器>`（与 C 侧
+        // `rlist_print_key_of_literal` 同一条，容器名取 LLVM 侧写法）。
+        // 缺这一支时内联形态的 `print([[1], [2]])` 与
+        // `[[1], [2]] == [[1], [2]]` 都拿不到元素类型，落到按整数落码的兜底。
+        if let Value::List { items, .. } = value {
+            return Some(format!("hi_list#{}", self.list_literal_container(items)?));
+        }
+        // 元素是**槽里的另一个列表**（`print([a, b])`，a/b: List<Text>）：容器就是
+        // 槽的静态类型。缺这一支时这类内联字面量拿不到键，报一句只说「记录 / Map /
+        // Json」的错（C 侧走 `value_ctype_opt`，一直是通的——两边因此不一致）。
+        if let Value::Load(Place::Slot(slot)) = value {
+            if let Ok(ty) = self.slot_ir_type(*slot) {
+                if crate::ir_to_c::is_list_container(&ty) {
+                    return Some(format!("hi_list#{ty}"));
+                }
+            }
         }
         None
     }
@@ -8384,6 +8721,21 @@ impl<'a> Generator<'a> {
                         .and_then(|text| builtin_return_text_to_llvm(text))
                         .as_deref()
                         == Some("%hi_json*")));
+                // 元素是**另一个列表容器**的列表（`[[1, 2], [3]]`）→ 同一个 `%hi_rlist`，
+                // 与 C 侧 `ListKind::Lists` 同一条判据的 LLVM 端：容器是聚合，塞不进
+                // `%hi_ilist` 的 `i64*`，所以每个元素同样先 `hi_record_box` 拷一份到堆上。
+                //
+                // 判据走 `element_container_llvm`（与 C 侧 `value_ctype_opt +
+                // `is_list_container` 同宽）：嵌套列表字面量，或静态 Ty 是列表的值
+                // （槽 / 调用 / 字段 / 下标 / `if` 表达式）。以前只认字面量与槽读取，
+                // 于是 `[g()]` / `[p.xs]` / `[if c then [1] else [2]]` 在 LLVM 落到
+                // `%hi_ilist -> i64`，而 C 报的是「内层容器不一致」（文案不一致）。
+                // `hi_illist`（`Iter.chunk` 的块列表）**不算容器**——见
+                // `ir_to_c::is_list_container` 的说明。
+                let nested_list = !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|item| self.element_container_llvm(item).is_some());
                 if record_list {
                     let count = items.len().to_string();
                     self.declare("declare i8* @malloc(i64)");
@@ -8436,7 +8788,29 @@ impl<'a> Generator<'a> {
                 // （与 C 侧 `ListKind::Jsons` 同一口径，也与
                 // `Map<Text, Json>.values()` 的 `hi_map_values_objs` 同形——
                 // 两者必须一致，否则 `print(xs)` 与 `print(m.values())` 会分家）。
-                if map_list || json_list {
+                // 嵌套列表（`nested_list`）与前两者同一条装箱路径：只有 Json 不装箱。
+                // 同一个嵌套列表里内层容器必须一致：外层 `%hi_rlist` 只能按**一个**
+                // 容器解释元素（打印器 / 比较器按键选），混合容器必然按错布局读其中
+                // 一种——实测 `let xs: List<List<Number>> = [[1.5], [2]]` 印 `[[1.5], [0.0]]`。
+                // 先判再发射，不留下半截 IR。
+                if nested_list {
+                    let mut first: Option<String> = None;
+                    for item in items {
+                        let Some(actual) = self.element_container_llvm(item) else {
+                            continue;
+                        };
+                        match &first {
+                            None => first = Some(actual),
+                            Some(expected) if *expected != actual => {
+                                return Err(crate::ir_to_c::nested_list_elements_disagree(
+                                    expected, &actual,
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if map_list || json_list || nested_list {
                     let count = items.len().to_string();
                     self.declare("declare i8* @malloc(i64)");
                     let bytes = self.temp();
@@ -8778,7 +9152,17 @@ impl<'a> Generator<'a> {
         &self,
         ty: &str,
     ) -> Result<crate::ir_to_c::MapValueKind, String> {
-        match ty {
+        // **先按唯一的一份键语法解析**（见 `crate::ir_to_c::ValueKey`，与 C 侧同一个
+        // 解析器）：本函数只答「V 是哪种标量 / 记录 / Json」——容器键
+        // （`hi_map#…` / `hi_list#…`）不是 V 类别，明确拒绝。
+        let key = crate::ir_to_c::ValueKey::parse(ty);
+        let crate::ir_to_c::ValueKey::Scalar(ty) = &key else {
+            return Err(format!(
+                "ir_to_llvm 暂不支持作为 Map 值的类型 {}（只支持 Integer / Number / Boolean / Text / 记录 / Json）",
+                key.text()
+            ));
+        };
+        match ty.as_str() {
             "i64" => Ok(crate::ir_to_c::MapValueKind::Int),
             "double" => Ok(crate::ir_to_c::MapValueKind::Num),
             "i32" => Ok(crate::ir_to_c::MapValueKind::Bool),
@@ -9358,7 +9742,11 @@ impl<'a> Generator<'a> {
                     return None;
                 };
                 let key = self.rlist_printers_keys.get(&slot.0)?;
-                key.strip_prefix("hi_map#").map(|v| v.to_string())
+                // 键语法只有一份（见 `crate::ir_to_c::ValueKey`）：取 Map 键里的 V。
+                match crate::ir_to_c::ValueKey::parse(key) {
+                    crate::ir_to_c::ValueKey::Map(value) => Some(value.text()),
+                    _ => None,
+                }
             }
             Value::Load(Place::Slot(slot)) => self
                 .map_value_slots
@@ -9434,10 +9822,15 @@ impl<'a> Generator<'a> {
         if let Some(name) = self.val_printers.get(ty) {
             return Ok(name.clone());
         }
+        // 键语法只有一份（见 `crate::ir_to_c::ValueKey`）：值槽打印器只认**标量 /
+        // 记录 / Json** 的键——容器键（`hi_map#…` / `hi_list#…`）不是值槽里的东西。
+        let crate::ir_to_c::ValueKey::Scalar(ty) = crate::ir_to_c::ValueKey::parse(ty) else {
+            return Err(format!("ir_to_llvm 暂不支持打印值为 {ty} 的 Map"));
+        };
         let name = format!("hi_valprint_{}", self.val_printers.len());
-        let definition = self.val_printer_definition(ty, &name)?;
+        let definition = self.val_printer_definition(&ty, &name)?;
         self.val_printer_definitions.extend(definition);
-        self.val_printers.insert(ty.to_string(), name.clone());
+        self.val_printers.insert(ty, name.clone());
         Ok(name)
     }
 
@@ -9594,6 +9987,57 @@ impl<'a> Generator<'a> {
         Ok(out)
     }
 
+    /// `hi_list#<容器>` 的元素打印器函数体（`i8* %v` 指向堆上的容器副本）。
+    ///
+    /// 与 C 侧 `ir_to_c::nested_list_printer_body` **逐条对应**：三种标量元素的
+    /// 容器各自复用现成的运行时入口（`hi_print_ilist_fields` /
+    /// `hi_print_slist_fields` / `hi_print_vlist_fields`），记录列表与条目流
+    /// 说不出内层元素类型，用两后端共享的同一段报错明确拒绝。
+    fn nested_list_printer_body(&mut self, container: &str) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        match container {
+            "%hi_ilist" | "%hi_slist" => {
+                let (element_ty, function) = if container == "%hi_ilist" {
+                    ("i64", "hi_print_ilist_fields")
+                } else {
+                    ("i8*", "hi_print_slist_fields")
+                };
+                self.declare(&format!("declare void @{function}(i64, {element_ty}*)"));
+                let list = self.temp();
+                out.push(format!("  {list} = bitcast i8* %v to {container}*"));
+                let loaded = self.temp();
+                out.push(format!("  {loaded} = load {container}, {container}* {list}"));
+                let len = self.temp();
+                out.push(format!("  {len} = extractvalue {container} {loaded}, 0"));
+                let items = self.temp();
+                out.push(format!("  {items} = extractvalue {container} {loaded}, 1"));
+                out.push(format!(
+                    "  call void @{function}(i64 {len}, {element_ty}* {items})"
+                ));
+            }
+            // 值槽列表的元素**按标签印**（与 `vlist_val_printer` 同一个生成器）。
+            "%hi_vlist" => {
+                let printer = self.vlist_val_printer("%hi_val")?;
+                self.declare(
+                    "declare void @hi_print_vlist_fields(i64, %hi_val*, void (i8*)*)",
+                );
+                let list = self.temp();
+                out.push(format!("  {list} = bitcast i8* %v to %hi_vlist*"));
+                let loaded = self.temp();
+                out.push(format!("  {loaded} = load %hi_vlist, %hi_vlist* {list}"));
+                let len = self.temp();
+                out.push(format!("  {len} = extractvalue %hi_vlist {loaded}, 0"));
+                let items = self.temp();
+                out.push(format!("  {items} = extractvalue %hi_vlist {loaded}, 1"));
+                out.push(format!(
+                    "  call void @hi_print_vlist_fields(i64 {len}, %hi_val* {items}, void (i8*)* @{printer})"
+                ));
+            }
+            other => return Err(crate::ir_to_c::nested_list_printer_unsupported(other)),
+        }
+        Ok(out)
+    }
+
     /// `%hi_rlist` 的元素打印器：`define void @hi_rprint_N(i8* %v)`。
     ///
     /// 交给运行时的 `hi_print_rlist_fields(len, items, print_one)` 当回调
@@ -9621,16 +10065,25 @@ impl<'a> Generator<'a> {
             format!("define void @{name}(i8* %v) {{"),
             "entry:".to_string(),
         ];
-        if key == "%hi_json*" {
+        // 键语法只有一份（见 `crate::ir_to_c::ValueKey`，与 C 侧同一个解析器）：
+        // 记录 / Map / 嵌套列表 / Json 四族各一支。
+        let value_key = crate::ir_to_c::ValueKey::parse(key);
+        if let crate::ir_to_c::ValueKey::List(container) = &value_key {
+            // 嵌套列表元素：容器有现成的打印入口（与 C 侧 `nested_list_printer_body`
+            // 同一覆盖范围——标量元素的三种容器支持，记录列表 / 条目流明确拒绝）。
+            let container = container.clone();
+            let printed = self.nested_list_printer_body(&container)?;
+            out.extend(printed);
+        } else if matches!(&value_key, crate::ir_to_c::ValueKey::Scalar(t) if t == "%hi_json*") {
             // Json 句柄：与 `print(Json 值)` / Map 的 Json 元素**同一个入口**。
             self.declare("declare void @hi_print_json_value(%hi_json*)");
             let json = self.temp();
             out.push(format!("  {json} = bitcast i8* %v to %hi_json*"));
             out.push(format!("  call void @hi_print_json_value(%hi_json* {json})"));
-        } else if let Some(value_ty) = key.strip_prefix("hi_map#") {
+        } else if let crate::ir_to_c::ValueKey::Map(value) = &value_key {
             // Map 元素：元素本身是指向堆上 `hi_map` 副本的指针。三个字段各 load 一次，
             // 值槽打印器按 V 生成（与 `map_printer` 同一入口）。
-            let value_ty = value_ty.to_string();
+            let value_ty = value.text();
             let printer = self.val_printer(&value_ty)?;
             let map = self.temp();
             out.push(format!("  {map} = bitcast i8* %v to %hi_map*"));
@@ -9695,6 +10148,43 @@ impl<'a> Generator<'a> {
         Ok(name)
     }
 
+    /// `hi_list#<容器>` 的元素比较器函数体（`i8* %a` / `%b` 指向堆上容器副本）。
+    ///
+    /// 与 C 侧 `ir_to_c::nested_list_equal_body` **逐条对应**：三种标量元素的容器
+    /// 各调运行时的结构相等入口；记录列表 / 条目流与打印共用同一条边界（明确拒绝，
+    /// 两后端同一段文案）。
+    fn nested_list_equal_body(&mut self, container: &str) -> Result<Vec<String>, String> {
+        let (items_ty, function) = match container {
+            "%hi_ilist" => ("i64*", "hi_ilist_equal"),
+            "%hi_slist" => ("i8**", "hi_slist_equal"),
+            "%hi_vlist" => ("%hi_val*", "hi_vlist_equal"),
+            other => return Err(crate::ir_to_c::nested_list_printer_unsupported(other)),
+        };
+        self.declare(&format!(
+            "declare i32 @{function}(i64, {items_ty}, i64, {items_ty})"
+        ));
+        let mut out = Vec::new();
+        let mut parts = Vec::new();
+        for side in ["a", "b"] {
+            let cast = self.temp();
+            out.push(format!("  {cast} = bitcast i8* %{side} to {container}*"));
+            let loaded = self.temp();
+            out.push(format!("  {loaded} = load {container}, {container}* {cast}"));
+            let len = self.temp();
+            out.push(format!("  {len} = extractvalue {container} {loaded}, 0"));
+            let items = self.temp();
+            out.push(format!("  {items} = extractvalue {container} {loaded}, 1"));
+            parts.push((len, items));
+        }
+        let equal = self.temp();
+        out.push(format!(
+            "  {equal} = call i32 @{function}(i64 {}, {items_ty} {}, i64 {}, {items_ty} {})",
+            parts[0].0, parts[0].1, parts[1].0, parts[1].1
+        ));
+        out.push(format!("  ret i32 {equal}"));
+        Ok(out)
+    }
+
     /// 记录列表的元素比较器：`define i32 @hi_requal_N(i8* %a, i8* %b)`。
     ///
     /// 与 `rlist_val_printer` 同一套机制（同一个 `key` 空间），区别只在返回类型与
@@ -9710,7 +10200,12 @@ impl<'a> Generator<'a> {
             format!("define i32 @{name}(i8* %a, i8* %b) {{"),
             "entry:".to_string(),
         ];
-        if key == "%hi_json*" {
+        // 键语法只有一份（见 `crate::ir_to_c::ValueKey`，与 C 侧同一个解析器）。
+        let value_key = crate::ir_to_c::ValueKey::parse(key);
+        if let crate::ir_to_c::ValueKey::List(container) = &value_key {
+            let container = container.clone();
+            out.extend(self.nested_list_equal_body(&container)?);
+        } else if matches!(&value_key, crate::ir_to_c::ValueKey::Scalar(t) if t == "%hi_json*") {
             self.declare("declare i32 @hi_json_equal_value(%hi_json*, %hi_json*)");
             let left = self.temp();
             let right = self.temp();
@@ -9796,6 +10291,9 @@ impl<'a> Generator<'a> {
             "store {llvm_ty} zeroinitializer, {llvm_ty}* {slot}"
         ));
         for (index, argument) in args.iter().enumerate() {
+            // 嵌套列表字段：字段声明的内层容器必须与实参字面量一致（见
+            // `check_nested_list_value`）。
+            self.check_nested_list_value(&declared[index].ty, &argument.value)?;
             let field_ty = self.llvm_type(&declared[index].ty);
             let pointer = self.temp();
             self.line(format!(
@@ -11278,9 +11776,8 @@ impl<'a> Generator<'a> {
     /// 声明处，打印 / 索引都要它。
     fn value_static_ty(&self, value: &Value) -> Option<Ty> {
         match value {
-            Value::Load(crate::ir::Place::Slot(slot)) => {
-                self.slot_mir_types.get(&slot.0).cloned()
-            }
+            Value::Load(place) | Value::Index(place) => self.place_static_ty(place),
+            Value::Field(place) => self.field_static_ty(place),
             Value::Call {
                 callee: crate::ir::Callee::Function { name, .. },
                 ..
@@ -11290,8 +11787,97 @@ impl<'a> Generator<'a> {
                 .iter()
                 .find(|function| &function.name == name)
                 .map(|function| function.ret.clone()),
+            Value::Sequence { value, .. } | Value::Comptime { value, .. } => {
+                self.value_static_ty(value)
+            }
+            Value::If {
+                then_value,
+                else_value,
+                ..
+            } => self
+                .value_static_ty(then_value)
+                .or_else(|| self.value_static_ty(else_value)),
+            // 用户方法的返回类型在**已规划的方法表**里（`MethodPlan.ret`）。
+            // 缺这一支时 `b.get()` 的静态 Ty 拿不到 → 加宽落位按错容器读（P0-S2）。
+            Value::Call {
+                callee: crate::ir::Callee::Method(name),
+                recv: Some(receiver),
+                ..
+            } => {
+                let receiver_ty = self.value_llvm_type_of(receiver)?;
+                self.method_static_ret(&receiver_ty, name)
+            }
+            // 闭包调用：返回类型只在闭包声明上（有标注才有；无标注由闸门明确拒绝）。
+            Value::Call {
+                callee: crate::ir::Callee::Closure { id, .. },
+                ..
+            } => self.mir.closures.get(id.0 as usize).map(|c| c.ret.clone()),
             _ => None,
         }
+    }
+
+    /// 用户方法的**声明返回类型**（`Ty`）：按接收者类型 + 折叠后的方法名查方法表。
+    ///
+    /// 与 `emit_method_call` 的 `(receiver_ty, name)` 分派同一套键，只是这里不需要
+    /// 发码（闸门要在求值之前知道类型）。
+    fn method_static_ret(&self, receiver_ty: &str, method: &str) -> Option<Ty> {
+        self.methods
+            .iter()
+            .find(|plan| {
+                plan.self_ty == receiver_ty
+                    && crate::overload::same_fn_name(&plan.name, method)
+            })
+            .map(|plan| plan.ret.clone())
+    }
+
+    /// 读位置的静态 MIR 类型（`value_static_ty` 的一半）。
+    fn place_static_ty(&self, place: &Place) -> Option<Ty> {
+        match place {
+            Place::Slot(slot) => self.slot_mir_types.get(&slot.0).cloned(),
+            Place::Field(..) => self.field_static_ty(place),
+            Place::Index(base, _) => match self.place_static_ty(base)? {
+                Ty::List(inner) => Some((*inner).clone()),
+                _ => None,
+            },
+            Place::Deref(value) => self.value_static_ty(value),
+        }
+    }
+
+    /// 字段读取的静态 MIR 类型：基座槽的声明类型 → `mir.types[].fields[].ty`。
+    ///
+    /// 与 `field_list_print_key` 同一套查法（那个只答「列表字段的元素键」）。
+    fn field_static_ty(&self, place: &Place) -> Option<Ty> {
+        let Place::Field(base, name) = place else {
+            return None;
+        };
+        // **基座不是槽**（`o.inner.xss`）：用 `place_static_ty` 取语义类型 →
+        // `Ty::Named(记录名)` 再查字段。以前这里直接 `None`，于是嵌套字段链的静态
+        // Ty 拿不到 → 闸门放行 → 加宽落位按错容器读（P0-S1 的静默错值）。
+        let type_name = match &**base {
+            Place::Slot(slot) => {
+                if matches!(self.slot_ir_type(*slot), Ok(ty) if ty == "%Header") {
+                    return None;
+                }
+                match self.slot_mir_types.get(&slot.0)? {
+                    Ty::Named(name) => name.clone(),
+                    _ => return None,
+                }
+            }
+            other => match self.place_static_ty(other)? {
+                Ty::Named(name) => name,
+                _ => return None,
+            },
+        };
+        let layout = self
+            .mir
+            .types
+            .iter()
+            .find(|layout| &layout.name == &type_name)?;
+        layout
+            .fields
+            .iter()
+            .find(|field| &field.name == name)
+            .map(|field| field.ty.clone())
     }
 
     /// 结果聚合的 Ok 载荷类型（`Result<Ok, Err>` 的 `Ok`）。
@@ -11960,12 +12546,26 @@ impl<'a> Generator<'a> {
                         self.line(format!("{casted} = bitcast i8* {raw} to {record}*"));
                         return Ok((casted, record));
                     }
-                    match rlist_key.as_deref() {
+                    // 键语法只有一份（见 `ir_to_c::ValueKey`）：**解析一次**再分派。
+                    let value_key = rlist_key
+                        .as_deref()
+                        .map(crate::ir_to_c::ValueKey::parse);
+                    match value_key.as_ref() {
                         // Map：装箱了，解引用得到 `hi_map` 值。
-                        Some(key) if key.starts_with("hi_map#") => {
+                        Some(crate::ir_to_c::ValueKey::Map(_)) => {
                             let casted = self.temp();
                             self.line(format!("{casted} = bitcast i8* {raw} to %hi_map*"));
                             return Ok((casted, "%hi_map".to_string()));
+                        }
+                        // 嵌套列表：元素同样是**装箱**的容器副本，解引用之后就是那个
+                        // 容器值（与 C 侧 `*(<容器> *)hi_rlist_get(…)` 同一条）。
+                        Some(crate::ir_to_c::ValueKey::List(container)) => {
+                            let container = container.clone();
+                            let casted = self.temp();
+                            self.line(format!(
+                                "{casted} = bitcast i8* {raw} to {container}*"
+                            ));
+                            return Ok((casted, container));
                         }
                         // Json：槽里存的 `i8*` **就是句柄的位模式**（`(void *)(句柄)`，
                         // 不装箱），所以「值的地址」是**槽本身**的地址，不是句柄指向的地方。
@@ -11976,7 +12576,7 @@ impl<'a> Generator<'a> {
                         // **不能**写 `bitcast i8* {raw} to %hi_json**` 再 load：raw 是句柄
                         // 的位模式，把它当指针会去读 `hi_json` 对象的前 8 字节（kind 标签），
                         // 当成 `%hi_json*` 用 ⇒ 段错误（0xC0000005）。
-                        Some("%hi_json*") => {
+                        Some(crate::ir_to_c::ValueKey::Scalar(text)) if text == "%hi_json*" => {
                             let casted = self.temp();
                             self.line(format!(
                                 "{casted} = bitcast i8** {element_pointer} to %hi_json**"
@@ -15368,6 +15968,9 @@ fn ir_type_of(ty: &Ty) -> String {
         // 映射元素的列表：`%hi_rlist`（与 C 侧 `list_ctype_of_ty` 的 `hi_map` 分支
         // 同一条）。`Ty::Map` 不是 `map_value_kind` 认的「V 类别」，必须先拦。
         Ty::List(inner) if matches!(&**inner, Ty::Map(..)) => "%hi_rlist".to_string(),
+        // **元素本身是列表**（`List<List<T>>`）：`%hi_rlist`（元素是装箱的容器副本），
+        // 与 C 侧 `list_ctype_of_ty` 的嵌套列表分支同一条判据。
+        Ty::List(inner) if matches!(&**inner, Ty::List(_)) => "%hi_rlist".to_string(),
         Ty::List(inner) => match crate::ir_to_c::map_value_kind(inner) {
             // Number / Boolean 只能进带标签的值槽列表（`%hi_val` 池）。
             Some(crate::ir_to_c::MapValueKind::Num) | Some(crate::ir_to_c::MapValueKind::Bool) => {

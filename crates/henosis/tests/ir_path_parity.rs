@@ -231,19 +231,228 @@ fn ir_path_matches_the_interpreter_on_covered_programs() {
 /// 所以这是 C 后端的能力缺口，不是输入非法——正是「明确报错而不是硬编」该管的情形。
 /// 哪天 `ir_to_c` 支持了 `List<List<T>>`，这条测试会红，那时应当把它改成
 /// 「生成 + 与解释器对拍」而不是删掉。
+///
+/// **2026-12-19 换过一次用例**（容器 PR1 / parity 基线 `matrix/m03-list-of-lists`）：
+/// `List<List<T>>` 已经落地，上面那句约定按时兑现——嵌套列表改为
+/// `nested_lists_generate_and_match_the_interpreter` 的「生成 + 对拍」。
+/// 「必须明确报错」这条判据本身没有删，而是钉在**还没有表示**的同类形态上：
+/// `for row in xs`（`xs: List<List<Integer>>` 的元素迭代）。`hi_rlist` 的元素是
+/// 装箱指针，循环体要按元素类型解引用，那一条在 C 侧仍未实现；而解释器能跑
+/// （`[1, 2]` / `[3]`），所以它仍然是「C 后端的能力缺口，不是输入非法」。
 #[test]
 fn unsupported_construct_is_rejected_loudly() {
-    let src = "let xs = [[1], [2]]\nprint(xs)\n";
-    let expected = henosis::eval::run(src).expect("解释器应当能跑嵌套列表（缺口在 C 侧）");
-    assert_eq!(expected, "[[1], [2]]\n", "解释器对嵌套列表的输出变了");
+    let src = "let xs = [[1, 2], [3]]\nfor row in xs {\n    print(row)\n}\n";
+    let expected = henosis::eval::run(src).expect("解释器应当能跑嵌套列表的元素迭代");
+    assert_eq!(expected, "[1, 2]\n[3]\n", "解释器对嵌套列表迭代的输出变了");
     let mir = henosis::lower::lower_source(src).expect("下降应当成功");
     match henosis::ir_to_c::compile(&mir) {
-        Ok(c) => panic!("嵌套列表在 C 路径上还没有表示，却生成了产物：\n{c}"),
+        Ok(c) => panic!("嵌套列表的元素迭代在 C 路径上还没有表示，却生成了产物：\n{c}"),
         Err(error) => assert!(
             error.contains("尚未支持") || error.contains("不支持"),
             "报错没有说清是「不支持」：{error}"
         ),
     }
+}
+
+/// `List<List<T>>` 的 C 产物必须逐字节复述解释器（原「明确拒绝」那条的兑现）。
+#[test]
+fn nested_lists_generate_and_match_the_interpreter() {
+    let src = "let xs = [[1], [2]]\nprint(xs)\n";
+    assert_eq!(
+        assert_matches_the_interpreter("嵌套列表", "nested-list", src),
+        "[[1], [2]]\n"
+    );
+}
+/// 两个原生后端都**必须明确拒绝**同一段源码，且文案里带上指定的关键词。
+///
+/// 与 `unsupported_construct_is_rejected_loudly` 的分工：那条钉「C 侧单独拒绝」，
+/// 这条钉「**两个后端**对同一段程序给出同一条理由」——嵌套列表的容器一致性闸门
+/// 正是这样一族的判据（静默错值比拒绝严重得多）。
+fn assert_both_backends_reject(name: &str, src: &str, needle: &str) {
+    let mir = henosis::lower::lower_source(src).expect("下降应当成功");
+    match henosis::ir_to_c::compile(&mir) {
+        Ok(_) => panic!("{name}: C 后端应当明确拒绝，却生成了产物"),
+        Err(error) => assert!(
+            error.contains(needle),
+            "{name}: C 侧的文案不含 {needle:?}：{error}"
+        ),
+    }
+    match henosis::ir_to_llvm::compile(&mir) {
+        Ok(_) => panic!("{name}: LLVM 后端应当明确拒绝，却生成了产物"),
+        Err(error) => assert!(
+            error.contains(needle),
+            "{name}: LLVM 侧的文案不含 {needle:?}：{error}"
+        ),
+    }
+}
+
+/// 声明 `List<List<Number>>` 而字面量的内层列表是整数容器（`hi_ilist` ≠ `hi_vlist`）。
+///
+/// 修之前这是**静默错值**：C 印 `[[2], 6.95148441688727e-310]`、
+/// `print(xs == xs)` 什么都不输出；LLVM 在参数 / 字段 / 返回三处同样错值。
+/// 现在两个后端都在生成期拒绝（逐元素核容器，再核是否等于声明）。
+#[test]
+fn nested_list_container_mismatch_is_rejected_by_both_backends() {
+    // 首现即声明（顶层 `let` 在 MIR 里是 `Assign`）。
+    assert_both_backends_reject(
+        "嵌套列表：整数内层落在数值声明下",
+        "let xs: List<List<Number>> = [[1], [2]]\nprint(xs)\n",
+        "拒绝生成这个嵌套列表",
+    );
+    // 槽达当元素。
+    assert_both_backends_reject(
+        "嵌套列表：槽达作内层",
+        "let a = [1]\nlet xs: List<List<Number>> = [a]\nprint(xs)\n",
+        "拒绝生成这个嵌套列表",
+    );
+    // 形参位置。
+    assert_both_backends_reject(
+        "嵌套列表：形参契约",
+        "fn show(g: List<List<Number>>) {\n    print(g)\n}\nshow([[1], [2]])\n",
+        "拒绝生成这个嵌套列表",
+    );
+    // 记录字段的构造。
+    assert_both_backends_reject(
+        "嵌套列表：记录字段构造",
+        "record R { xs: List<List<Number>> }\nlet r = R(xs: [[1], [2]])\nprint(r.xs)\n",
+        "拒绝生成这个嵌套列表",
+    );
+    // 返回值。
+    assert_both_backends_reject(
+        "嵌套列表：返回值",
+        "fn mk() -> List<List<Number>> {\n    [[1], [2]]\n}\nprint(mk())\n",
+        "拒绝生成这个嵌套列表",
+    );
+}
+
+/// **P0-R**：闸门必须取**值的静态 Ty**，不能只在「值是列表字面量」时核对。
+///
+/// `List<List<Integer>>` 的槽达 / 调用 / 形参 / 字段 / 返回值 / 重赋值 / `if` 两支
+/// 落到 `List<List<Number>>` 上时，`hi_rlist` 的元素仍是按 `hi_ilist` 装箱的副本，
+/// 而打印器按声明的 `hi_vlist` 解释它——**静默错值**。修之前 C 印指针、LLVM 印
+/// `[[0]]`，而这些程序在基线 `1dc2edfa` 上两后端都是明确拒绝的。
+#[test]
+fn nested_list_non_literal_widening_is_rejected_by_both_backends() {
+    // 1. 读槽
+    assert_both_backends_reject(
+        "P0-R：槽达加宽",
+        "let a: List<List<Integer>> = [[1]]\nlet xs: List<List<Number>> = a\nprint(xs)\n",
+        "拒绝生成这个嵌套列表",
+    );
+    // 2. 函数调用返回
+    assert_both_backends_reject(
+        "P0-R：调用返回加宽",
+        "fn g() -> List<List<Integer>> => [[1]]\nlet xs: List<List<Number>> = g()\nprint(xs)\n",
+        "拒绝生成这个嵌套列表",
+    );
+    // 3. 形参
+    assert_both_backends_reject(
+        "P0-R：形参加宽",
+        "fn f(xs: List<List<Number>>) -> Integer => xs.length\nlet a: List<List<Integer>> = [[1]]\nprint(f(a))\n",
+        "拒绝生成这个嵌套列表",
+    );
+    // 4. 记录字段构造
+    assert_both_backends_reject(
+        "P0-R：字段构造加宽",
+        "record Bag4 { xs: List<List<Number>> }\nlet a: List<List<Integer>> = [[1]]\nlet b = Bag4(xs: a)\nprint(b.xs)\n",
+        "拒绝生成这个嵌套列表",
+    );
+    // 5. return
+    assert_both_backends_reject(
+        "P0-R：返回值加宽",
+        "fn h() -> List<List<Number>> {\n    let a: List<List<Integer>> = [[1]]\n    return a\n}\nprint(h().length)\n",
+        "拒绝生成这个嵌套列表",
+    );
+    // 6. 重赋值
+    assert_both_backends_reject(
+        "P0-R：重赋值加宽",
+        "var xs: List<List<Number>> = [[1.5]]\nlet a: List<List<Integer>> = [[1]]\nxs = a\nprint(xs)\n",
+        "拒绝生成这个嵌套列表",
+    );
+    // 7. if 表达式（一支槽达、一支字面量）
+    assert_both_backends_reject(
+        "P0-R：if 表达式加宽",
+        "let a: List<List<Integer>> = [[1]]\nlet b: List<List<Number>> = if a.length == 1 then a else [[1.5]]\nprint(b)\n",
+        "拒绝生成这个嵌套列表",
+    );
+    // 8. if 表达式（两支都是字面量）
+    assert_both_backends_reject(
+        "P0-R：if 两支都是字面量",
+        "let c = 1 < 2\nlet xs: List<List<Number>> = if c then [[1]] else [[9]]\nprint(xs)\n",
+        "拒绝生成这个嵌套列表",
+    );
+}
+
+/// **P0-S1 / S2 / S3**：值的静态 Ty 还要跟得上**字段链 / 方法 / 闭包**三种来源。
+///
+/// - S1：`field_declared_ty` / `field_static_ty` 以前要求基座是槽，`o.inner.xss`（基座是
+///   另一个字段）取不到 Ty → 闸门放行 → 加宽落位按错容器读；
+/// - S2：`value_static_ty` 缺 `Callee::Method`，`b.get()` 同理；
+/// - S3：闭包返回嵌套列表——C 的 `closure_ret_ctype` 用 `Self::ctype` 生成 `hi_ilist`
+///   返回类型（**非法 C**），无标注的闭包更是 `hi_int`。
+#[test]
+fn nested_list_field_chain_and_callee_returns_are_rejected_by_both_backends() {
+    // S1：嵌套字段链（基座非槽）
+    assert_both_backends_reject(
+        "P0-S1：嵌套字段链",
+        "record Inner3 { xss: List<List<Integer>> }\nrecord Outer3 { inner: Inner3 }\nlet o = Outer3(inner: Inner3(xss: [[1]]))\nlet xs: List<List<Number>> = o.inner.xss\nprint(xs)\n",
+        "拒绝生成这个嵌套列表",
+    );
+    // S1 + 函数返回的字段（`mk8().xss`）
+    assert_both_backends_reject(
+        "P0-S1：函数返回值的字段",
+        "record Bag8 { xss: List<List<Integer>> }\nfn mk8() -> Bag8 => Bag8(xss: [[1]])\nlet xs: List<List<Number>> = mk8().xss\nprint(xs)\n",
+        "拒绝生成这个嵌套列表",
+    );
+    // S2：类方法返回
+    assert_both_backends_reject(
+        "P0-S2：类方法返回",
+        "class Box3(let rows: List<List<Integer>>) {\n    fn get() -> List<List<Integer>> => rows\n}\nlet b = Box3(rows: [[1]])\nlet xs: List<List<Number>> = b.get()\nprint(xs)\n",
+        "拒绝生成这个嵌套列表",
+    );
+    // S3：闭包（有标注）返回
+    assert_both_backends_reject(
+        "P0-S3：闭包标注返回",
+        "let f = () -> List<List<Integer>> => [[1]]\nlet xs: List<List<Number>> = f()\nprint(xs)\n",
+        "拒绝生成这个嵌套列表",
+    );
+    // S3：闭包（未标注）返回 —— 明确拒绝并要求补标注
+    assert_both_backends_reject(
+        "P0-S3：闭包未标注返回",
+        "let f = () => [[1]]\nlet xs: List<List<Integer>> = f()\nprint(xs)\n",
+        "必须标注返回类型",
+    );
+}
+
+/// 同一个嵌套列表里**内层容器不一致**（`[[1.5], [2]]`）：两个后端都必须明确拒绝。
+///
+/// 修之前 LLVM **构建成功并静默印错值**（`[[1.5], [0.0]]`，反向 `[[2], [1.5]]` 给
+/// `[[2], [2]]`）——`list_literal_container` 只看首个内层列表。
+#[test]
+fn nested_list_mixed_inner_containers_are_rejected_by_both_backends() {
+    assert_both_backends_reject(
+        "嵌套列表：混合内层（首浮点）",
+        "let xs: List<List<Number>> = [[1.5], [2]]\nprint(xs)\n",
+        "内层列表容器不一致",
+    );
+    assert_both_backends_reject(
+        "嵌套列表：混合内层（首整数）",
+        "let xs: List<List<Number>> = [[2], [1.5]]\nprint(xs)\n",
+        "内层列表容器不一致",
+    );
+}
+
+/// **三层**嵌套（`[[a]]`，a: List<Integer>）：内层是记录 / 列表容器，打印需要递归键。
+///
+/// 修之前 LLVM 静默把指针当整数印（`[[2891827543072]]`）——`list_literal_container`
+/// 对「内层字面量里又是列表」兜了 `%hi_ilist`，永远走不到 `%hi_rlist` 的明确拒绝。
+#[test]
+fn nested_list_three_levels_are_rejected_by_both_backends() {
+    assert_both_backends_reject(
+        "三层嵌套",
+        "let a = [1]\nprint([[a]])\n",
+        "还不能打印元素是",
+    );
 }
 
 /// 内联源码的并行对拍：不必往 examples 里加文件，也能钉住新支持的构造。

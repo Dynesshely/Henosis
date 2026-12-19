@@ -5985,3 +5985,188 @@ fn header_name_case_matches_interpreter_three_way() {
     );
     run_three_way("header-name-case", HEADER_NAME_CASE);
 }
+
+/// `List<List<T>>`（parity 基线 `matrix/m03-list-of-lists`）的三路回归。
+///
+/// 背景：两个原生后端都没有「列表的列表」的表示，`[[1, 2], [3]]` 在 MIR 路径上
+/// 各自停在第一处：C 报「还没有 `hi_int` 之外的运行期列表表示」（`list_kind` 把
+/// 它判成整数列表），LLVM 报「不支持的类型转换：%hi_ilist -> i64」（列表兜底把
+/// 元素按 `i64` 落）。解释器一直是完整的（长度 / 下标 / 双层下标 / 注解都对）。
+///
+/// 修法（PR1，不改运行时表示）：元素容器照样用 `hi_record_box(sizeof(T), &tmp)`
+/// 装箱进 `hi_rlist` 的 `void **`，元素类型登记成 `hi_list#<容器>` 键。
+/// 所以这条用例的第一要务是**钉住打印形状**：`[[1, 2], [3]]`（方括号与逗号
+/// 都要与解释器逐字节一致），而不是「能编过」。
+const NESTED_LIST_LITERAL: &str = r#"let xs = [[1, 2], [3]]
+print(xs)
+"#;
+
+#[test]
+fn nested_list_literal_three_way() {
+    let expected = henosis::eval::run(NESTED_LIST_LITERAL).expect("解释器执行失败");
+    assert_eq!(expected, "[[1, 2], [3]]\n", "嵌套列表打印的解释器基准变了");
+    run_three_way("nested-list-literal", NESTED_LIST_LITERAL);
+}
+
+/// 嵌套列表的**取用面**：长度 / 单层下标 / 双层下标 / 带注解的别名。
+///
+/// 这一组各自走不同的生成路径：`.length` 是 `hi_rlist.len`、`xs[0]` 是
+/// `hi_rlist_get` + 解引用回 `hi_ilist`、`xs[0][1]` 再走一次整数列表下标、
+/// 带注解的 `let ys: List<List<Integer>> = xs` 走签名侧的 `list_ctype_of_ty`。
+/// 任何一处漏了元素类型登记，症状都是**明确的**「无法确定元素类型」而不是错值。
+const NESTED_LIST_OPS: &str = r#"let xs = [[1, 2], [3]]
+print(xs.length)
+print(xs[0])
+print(xs[0][1])
+let ys: List<List<Integer>> = xs
+print(ys[1][0])
+"#;
+
+#[test]
+fn nested_list_ops_three_way() {
+    let expected = henosis::eval::run(NESTED_LIST_OPS).expect("解释器执行失败");
+    assert_eq!(expected, "2\n[1, 2]\n2\n3\n", "嵌套列表取用的解释器基准变了");
+    run_three_way("nested-list-ops", NESTED_LIST_OPS);
+}
+
+/// 嵌套列表的另外三种承载位置，以及**结构相等**。
+///
+/// - 记录字段（`Bag.xss`）：元素类型只写在字段声明上，取值 / 下标 / 长度三条路
+///   都靠 `field_declared_ty` 反查；
+/// - 函数形参（`width(g)`）：签名侧 `param_ctype` 必须把它判成 `hi_rlist`，
+///   否则实参 `[[1, 2], [3]]` 与形参类型不符；
+/// - 文本元素：内层是 `hi_slist` 的嵌套列表（`[[a], [b, c]]`）；
+/// - 相等：`[[1], [2]] == [[1], [2]]`。这一条在本批从「明确拒绝」变成「按元素
+///   结构比较」，与解释器的 `true` 对齐；**不相等**的那一条同时钉住「不是恒真」。
+const NESTED_LIST_CONTAINERS: &str = r#"record Bag { xss: List<List<Integer>> }
+
+fn width(g: List<List<Integer>>) -> Integer => g[0].length
+
+let b = Bag(xss: [[1], [2]])
+print(b.xss)
+print(b.xss[1][0])
+print(b.xss.length)
+print(width([[1, 2], [3]]))
+let t: List<List<Text>> = [["a"], ["b", "c"]]
+print(t)
+print(t[1][0])
+print([[1], [2]] == [[1], [2]])
+print([[1], [2]] == [[1], [3]])
+"#;
+
+#[test]
+fn nested_list_containers_and_equality_three_way() {
+    let expected = henosis::eval::run(NESTED_LIST_CONTAINERS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        concat!(
+            "[[1], [2]]\n",
+            "2\n",
+            "2\n",
+            "2\n",
+            "[[a], [b, c]]\n",
+            "b\n",
+            "true\n",
+            "false\n",
+        ),
+        "嵌套列表承载位置 / 相等的解释器基准变了"
+    );
+    run_three_way("nested-list-containers", NESTED_LIST_CONTAINERS);
+}
+/// `List<List<Number>>` 的**允许形态**：内层元素本身就是 Number（`[1.5]` / `[2.5]`），
+/// 于是内层容器与声明一致（都是 `hi_vlist` / `%hi_vlist`）。
+///
+/// 对应的**拒绝形态**（`[[1], [2]]`：声明要 `hi_vlist`，字面量给 `hi_ilist`）钉在
+/// `ir_path_parity` 的 `nested_list_container_mismatch_is_rejected_by_both_backends`：
+/// 那种形状在修好之前是**静默错值**（C 印 `[[2], 6.95e-310]`），不能只靠这条正例。
+/// 注意**不**覆盖 `xs[0][0]`：从 `hi_vlist` 形态的内层列表里取元素需要「元素 V 登记在
+/// 声明处」，而 `xs[0]` 是**下标基座**——那是 `List<Number>` 元素的既有边界
+/// （`let v: List<Number> = [1.5]; print(v[0])` 走槽基座是通的），与本批无关。
+const NESTED_LIST_NUMBERS: &str = r#"let xs: List<List<Number>> = [[1.5], [2.5]]
+print(xs)
+print(xs.length)
+"#;
+
+#[test]
+fn nested_list_number_annotation_three_way() {
+    let expected = henosis::eval::run(NESTED_LIST_NUMBERS).expect("解释器执行失败");
+    assert_eq!(expected, "[[1.5], [2.5]]\n2\n", "嵌套数值列表的解释器基准变了");
+    run_three_way("nested-list-numbers", NESTED_LIST_NUMBERS);
+}
+
+/// 嵌套列表的**元素写**：`xs[1] = [3]` 要把新元素装箱进 `hi_rlist` 的 `void **`。
+///
+/// 修之前 C 生成 `xs.items[i] = (hi_ilist){ … }`——`assigning to 'void *' from
+/// incompatible type 'hi_ilist'`（**非法 C**）。这条同时覆盖文本内层（`hi_slist`）。
+const NESTED_LIST_ELEMENT_WRITE: &str = r#"let xs = [[1], [2]]
+xs[1] = [3]
+print(xs)
+let ys = [["a"], ["b"]]
+ys[0] = ["z", "w"]
+print(ys)
+var ns: List<List<Number>> = [[1.5]]
+ns[0] = [1]
+print(ns)
+"#;
+
+#[test]
+fn nested_list_element_write_three_way() {
+    let expected = henosis::eval::run(NESTED_LIST_ELEMENT_WRITE).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "[[1], [3]]\n[[z, w], [b]]\n[[1]]\n",
+        "嵌套列表元素写的解释器基准变了"
+    );
+    run_three_way("nested-list-element-write", NESTED_LIST_ELEMENT_WRITE);
+}
+
+/// 同容器槽达 + `if` 表达式的**正向**用例（防闸门误杀）。
+///
+/// `let xs: List<List<Integer>> = a`（a 也是 `List<List<Integer>>`）必须继续三路
+/// SAME：静态 Ty 的内层容器与声明一致（`hi_ilist`），不能因为「非字面量」就拒。
+/// `if` 两支同容器同理；`xs == a` 钉住比较器也走同一个键。
+const NESTED_LIST_SAME_CONTAINER_SLOT: &str = r#"let a: List<List<Integer>> = [[1]]
+let xs: List<List<Integer>> = a
+print(xs)
+print(xs == a)
+let b: List<List<Integer>> = if a.length == 1 then a else [[2]]
+print(b)
+"#;
+
+#[test]
+fn nested_list_same_container_slot_and_if_three_way() {
+    let expected = henosis::eval::run(NESTED_LIST_SAME_CONTAINER_SLOT).expect("解释器执行失败");
+    assert_eq!(expected, "[[1]]\ntrue\n[[1]]\n", "同容器槽达的解释器基准变了");
+    run_three_way("nested-list-same-container-slot", NESTED_LIST_SAME_CONTAINER_SLOT);
+}
+
+/// 同容器的**字段链 / 类方法 / 闭包**（防闸门误杀）。
+///
+/// 三条都是「静态 Ty 的内层容器与声明一致」，必须三路 SAME：
+/// - S1 的 `o.inner.xss`（基座不是槽 → 走 `place_static_ty` 递归取记录名）；
+/// - S2 的 `b.get()`（类方法返回类型在 `ClassMethod.ret_ty` / `MethodPlan.ret`）；
+/// - S3 的闭包返回（C 的闭包返回类型必须走 `param_ctype`，否则 `List<List<T>>`
+///   落成 `hi_ilist`，连**同容器**都编译不过）。
+const NESTED_LIST_SAME_CONTAINER_CALLEES: &str = r#"record Inner5 { xss: List<List<Integer>> }
+record Outer5 { inner: Inner5 }
+let o = Outer5(inner: Inner5(xss: [[1]]))
+let a: List<List<Integer>> = o.inner.xss
+print(a)
+class Box5(let rows: List<List<Integer>>) {
+    fn get() -> List<List<Integer>> => rows
+}
+let b = Box5(rows: [[1]])
+let c: List<List<Integer>> = b.get()
+print(c)
+let f = () -> List<List<Integer>> => [[1]]
+let d: List<List<Integer>> = f()
+print(d)
+"#;
+
+#[test]
+fn nested_list_same_container_field_method_closure_three_way() {
+    let expected =
+        henosis::eval::run(NESTED_LIST_SAME_CONTAINER_CALLEES).expect("解释器执行失败");
+    assert_eq!(expected, "[[1]]\n[[1]]\n[[1]]\n", "同容器字段链/方法/闭包的基准变了");
+    run_three_way("nested-list-same-container-callees", NESTED_LIST_SAME_CONTAINER_CALLEES);
+}
