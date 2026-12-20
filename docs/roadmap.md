@@ -287,7 +287,7 @@ opaque pointer 下 clang 不校验 pointee，所以**能编译**。
 | 类别 | 缺什么 |
 |---|---|
 | **内存生命周期** | 模型已在 #15 / [0040](decisions/0040-memory-lifetime.md) 定为值语义 + 引用计数 + 可选 arena；解释器的 `Arc` 句柄与原生手写 C 的释放契约尚未统一，0035 的闭包捕获环境仍是每份 malloc 不释放；**还没有原生泄漏验收，不得宣称 leak-free** |
-| **保留语法：`\|>`** | 2026-12-19 决定（issue #9）：保留为 reserved syntax，**尚未实现**。解析器仍接受 `\|>`；`check` / `run` / `build` 现在报 `E-RESERVED`（专用“保留语法，尚未实现”诊断），不再误报成普通未知运算符。实现前不得宣称可用 |
+| **保留语法：`\|>`** | 2026-12-19 决定（issue #9）：保留为 reserved syntax，**尚未实现**。设计提案见 [0041](decisions/0041-pipeline.md)（proposed，待 owner 确认；不改变本行现状）。解析器仍接受 `\|>`；`check` / `run` / `build` 现在报 `E-RESERVED`（专用“保留语法，尚未实现”诊断），不再误报成普通未知运算符。实现前不得宣称可用 |
 | **保留语法：`view`** | 2026-12-19 决定（issue #9）：保留为 reserved syntax，**尚未实现**；没有执行/渲染语义。解析器仍接受 `view` 声明；`check` / `run` / `build` 现在报 `E-RESERVED`，**不再静默跳过**。渲染契约留待未来 ADR |
 | 顶层 `return` | 函数外的 `return` 三路未对齐：解释器把返回值当输出、C 明确报错、LLVM 落成 `ret i32 0` |
 | `return` 的边缘形状 | 非 void 函数的裸 `return`：解释器给 Unit、原生后端补零值；`comptime` / 宏体块中间的 `return` 原生后端明确报错 |
