@@ -96,28 +96,27 @@
 
 **2026-12-19 决定（#16 Option A）：下一里程碑 parity-first。** 三路仍是一等公民。
 
-**当前基线（2026-12-20 重跑，112 个探针，冻结 exe 快照 `f48059f0…738878` 的 `results.json`）：**
+**当前基线（2026-12-20 重跑，112 个探针，冻结 exe 快照 `e76b0b04…41ec5c` 的 `results.json`）：**
 
 | 四类 | 计数 |
 |---|---:|
-| SAME | 107 |
-| BUILD_FAIL | 5 |
+| SAME | 108 |
+| BUILD_FAIL | 3 |
 | VALUE_DIFF | 0 |
-| ASYMMETRY | 0 |
+| ASYMMETRY | 1 |
 | **合计** | **112** |
 
 其中 `interpreter_failed = 3`：解释器自身 exit=1、同时两个后端也构建失败，不是有效的三路基准。
 
-- 非 SAME 共 **5** 项 = **1 个可修** + **0 个 accepted-gap 候选** + **4 个撤下 / 改写**。
-  - **已关闭 6**（原「6 个可修」全部）：`hdr/p4`、`hdr/p5`（`7ed4ccf`：原生的 `with` / `set` 把 Header 名折成 ASCII 小写，与解释器和 `net.md` 一致）、`matrix/m03-list-of-lists`（`b772ad2`：`List<List<T>>` 的嵌套列表表示）、`matrix2/n01-opt-container`（`0da8768`：可空标量列表 `List<T>?`）、`matrix2/n08-record-opt-map`（`4713166`：可空 Map `Map<K,V>?`）、`matrix2/n10-nested-map-value`（`22ff8ec`：嵌套 Map 值 `Map<Text, Map<…>>` 的值槽）。
-  - **剩余可修：1 个**：`hdr/q1`（合法的 `Request` / `Response` / `Tls` 构造，两后端在 `Tls` 布局处显式报错并指向 [0030](decisions/0030-net-api.md)）。**#27 已于 2026-12-20 选择 Option B**：D8 的这三个构造器是 **B（未做）**、属于 P2 的三路承诺，因此 q1 是仍需修的真实缺口，不再是 accepted-gap 候选；`fetch` / `resolve` / `stream` 仍是 C 级。
-  - **撤下 / 改写 4**：`hdr/h1-with`（文档只承诺实例方法 `h.with(...)`，没有静态 `Header.with(...)`）、`hdr/q4`（解释器先在 `4: 未实现的成员 .value` 处失败，没走到 `Tls` 边界）、`hdr/q5`（`Tls.verify: 1`、`roots: [1, 2]`、`Request.method: "post"`、`NetError.kind: "dns"` 等不符合 0030 D5.1 / D6 的类型契约，不能算 accepted）、`matrix3/p08-map-iter`（`map.md` 明确 Map 不可直接迭代，要经 `entries()`；解释器自身也失败）。这 4 项是「解释器本来就失败 / 文档本来不承诺」，**不是漏修**。
-- **旧「9」不可再用**：issue #16 的 9 个 id 来自更早的 runner；`scripts/three-way.ps1:94` / `scripts/sweep.ps1:82` 用 PowerShell `-eq` 比较输出，而 `-eq` 默认大小写不敏感，把 `hdr/p4` / `hdr/p5`（小写 `x`/`y` vs 大写 `X`/`Y`）误判成 SAME；按大小写不敏感重算旧结果恰好得 `103 SAME + 9 BUILD_FAIL`。它既漏了这 2 个 `VALUE_DIFF`，又混进了上面 4 个无效 / 类型不合法探针。口径修正后的基线是 `101 / 9 / 2`，p4、p5、m03、n01、n08、n10 关闭后为 `107 / 5 / 0`。
-- **门（生效中，暂不解除）**：#27 已选 Option B，`hdr/q1` 是真实缺口（B 未做），accepted 清单仍为空——**在 q1 修复、矩阵归零之前，门不解除，仍不新增语言特性**。`Request` / `Response` / `Tls` 构造是 P2 要求实现的三路能力；`fetch` / `resolve` / `stream` 保持 C 级。Bug 修复、诊断、文档、已有语义的类型 / 内存实现和测试不受此门限制。
-- **已接受清单：当前为空。** `剩余缺口` 表是现状记录，不是豁免；#27 已把 `hdr/q1` 定为真实 B 级缺口，不能作为 accepted-gap 接受。
-- **解除条件**：矩阵零缺口，或在本文写下逐项 accepted-gap（含理由与复审条件）。若之后后端维护开始阻塞语言工作，再评估 #16 Option B。
-- 关联：#27 已选 Option B（`Request` / `Response` / `Tls` 构造是 P2 三路承诺；`fetch` / `resolve` / `stream` 仍是 C 级）；#21 的 `|>` 实现是新的语言特性，排在 parity 门之后；#22 的 `view` 契约等有明确消费方再启动。
-- 证据与复核：112 项逐条结果、独立重算 112 行、11 项 triage、旧 runner 大小写实测，以及「冻结 exe 只锁住解释器与 C 路、LLVM 路仍链接工作树里的 `cbackend_native.c`」这一可复现性限制，记录在工作区 `.meta` 下的 `parity-baseline/` 与 `parity-review/` 报告（不入库）。上表是 p4 / p5 / m03 / n01 / n08 / n10 关闭后的重跑结果；关闭前的 `101 / 9 / 2` 与 11 项 triage 留在同一份报告的历史记录里。
+- 非 SAME 共 **4** 项 = **0 个可修** + **0 个 accepted-gap 候选** + **4 个撤下 / 改写（无效探针）**。
+  - **已关闭 7**：`hdr/p4`、`hdr/p5`（`7ed4ccf`：原生的 `with` / `set` 把 Header 名折成 ASCII 小写，与解释器和 `net.md` 一致）、`matrix/m03-list-of-lists`（`b772ad2`：`List<List<T>>` 的嵌套列表表示）、`matrix2/n01-opt-container`（`0da8768`：可空标量列表 `List<T>?`）、`matrix2/n08-record-opt-map`（`4713166`：可空 Map `Map<K,V>?`）、`matrix2/n10-nested-map-value`（`22ff8ec`：嵌套 Map 值 `Map<Text, Map<…>>` 的值槽）、`hdr/q1`（`32f2d3e`：#27 选 Option B 后实现的 `Request` / `Response` / `Tls` 构造，BUILD_FAIL → SAME）。
+  - **剩余非 SAME 4 项，全是无效 / 待改写探针（不是有效 parity 缺口）**：`hdr/h1-with`（BUILD_FAIL；文档只承诺实例方法 `h.with(...)`，没有静态 `Header.with(...)`）、`hdr/q4`（**ASYMMETRY**：解释器仍在 `4: 未实现的成员 .value` 处 exit=1，两后端已 build / run exit=0——它们接受了未文档化的 `Result.value`，属内部实现差异；探针本身无效，改写为 `switch Ok(u)` 后重测）、`hdr/q5`（BUILD_FAIL；`Tls.verify: 1`、`roots: [1, 2]`、`Request.method: "post"`、`NetError.kind: "dns"` 等不符合 0030 D5.1 / D6 的类型契约，不能算 accepted）、`matrix3/p08-map-iter`（BUILD_FAIL；`map.md` 明确 Map 不可直接迭代，要经 `entries()`；解释器自身也失败）。这 4 项是「解释器本来就失败 / 文档本来不承诺」，**不是漏修，不是有效缺口**；`hdr/q4` 的 `ASYMMETRY` 同样不计入有效缺口。
+- **旧「9」不可再用**：issue #16 的 9 个 id 来自更早的 runner；`scripts/three-way.ps1:94` / `scripts/sweep.ps1:82` 用 PowerShell `-eq` 比较输出，而 `-eq` 默认大小写不敏感，把 `hdr/p4` / `hdr/p5`（小写 `x`/`y` vs 大写 `X`/`Y`）误判成 SAME；按大小写不敏感重算旧结果恰好得 `103 SAME + 9 BUILD_FAIL`。它既漏了这 2 个 `VALUE_DIFF`，又混进了上面 4 个无效 / 类型不合法探针。口径修正后的基线是 `101 / 9 / 2`，p4、p5、m03、n01、n08、n10、q1 关闭后为 `108 / 3 / 0 / 1`。
+- **门：条件已满足，已解除（lifted，2026-12-20）。** #16 的门条件是「所有有效缺口关闭，或写下逐项 accepted-gap」——现在 6 个可修缺口 + `hdr/q1` 全部关闭（`32f2d3e`），**有效 parity 缺口为 0**，已接受清单仍为空（没有需要接受的项），因此门解除，不再以 parity 为由限制新增语言特性。剩余 4 个非 SAME 都是无效 / 待改写探针（见上），不算缺口，也不阻塞门；清理 / 改写它们是独立的家务事项。
+- **已接受清单：当前为空。** #27 已选 Option B，`hdr/q1` 已作为真实缺口由 `32f2d3e` 修好并转为 SAME，目前没有 accepted-gap 候选。`剩余缺口` 表是现状记录，不是豁免。
+- **解除条件**：矩阵零缺口（有效缺口口径），或在本文写下逐项 accepted-gap（含理由与复审条件）。**本条件已满足**（有效缺口清零）。若之后后端维护开始阻塞语言工作，再评估 #16 Option B。
+- 关联：#27 已选 Option B（`Request` / `Response` / `Tls` 构造是 P2 三路承诺，已由 `32f2d3e` 实现；`fetch` / `resolve` / `stream` 仍是 C 级）；#21 的 `|>` 实现是新的语言特性，原先排在 parity 门之后——**门已解除**；#22 的 `view` 契约等有明确消费方再启动。
+- 证据与复核：112 项逐条结果、独立重算 112 行、11 项 triage、旧 runner 大小写实测，以及「冻结 exe 只锁住解释器与 C 路、LLVM 路仍链接工作树里的 `cbackend_native.c`」这一可复现性限制，记录在工作区 `.meta` 下的 `parity-baseline/` 与 `parity-review/` 报告（不入库）。上表是 p4 / p5 / m03 / n01 / n08 / n10 / q1 关闭后的重跑结果；关闭前的 `101 / 9 / 2` 与 11 项 triage 留在同一份报告的历史记录里。
 
 ## 抽 IR 的进度（[0033](decisions/0033-ir.md)）
 
@@ -316,7 +315,7 @@ opaque pointer 下 clang 不校验 pointee，所以**能编译**。
 > 但它找出的大多需要 ADR，小的那类已经基本扫干净了。
 ## 下一步候选
 
-> 当前先过 parity 门（#16）；下表是门解除后的候选。
+> parity 门（#16）已解除（见上文「下一里程碑：parity-first 门」）；下表是接下来的候选。
 > 分层目标与进入条件见 [长期发展目标方案](long-term-plan.md)。
 > 下面这张表是**近期**候选，方案里是**分层判据**。
 
