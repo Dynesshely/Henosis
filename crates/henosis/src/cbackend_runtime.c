@@ -36,8 +36,9 @@
  * C 生成器直接发出的 malloc（与运行时同一个 TU，自动覆盖），以及同 TU 内嵌的
  * `cbackend_native.c`。**不覆盖** libc/stdio 内部、henosis-rt（Rust）内部，也不覆盖
  * 独立编译的 native TU。LLVM 路线有 4 处直接 `call @malloc`（闭包环境 + 三类列表数组），
- * 宏管不到——由 `ir_to_llvm` 在探针构建里改调 `hi_mem_probe_malloc`，否则闭包环境
- * 会被整批漏数，`live` 永远是 0，测试就成了摆设。
+ * 宏管不到——由 `ir_to_llvm` 在探针构建里改调 `hi_mem_probe_malloc`。闭包环境自
+ * ADR 0040 P2 起改走 `hi_env_alloc`（运行边界 arena，见下面那一块），它在本 TU 里
+ * 用宏重定向后的 malloc，所以两条路线都会计入。
  *
  * 报告点由生成代码在 `main` 体末尾、`return` 之前发一次（`hi_mem_probe_report()`）。
  * **不能挂在 atexit 上**：`hi_native_release_all` 会先把已登记句柄释放掉，`live`
@@ -116,6 +117,61 @@ void hi_init(void) {
 
 typedef long long hi_int;
 typedef double hi_float;
+
+/* ---- 闭包捕获环境的运行边界 arena（ADR 0040 P2 / issue #23）----
+ *
+ * 捕获环境在构造点由 `hi_env_alloc` 分配，**按程序运行边界统一释放**：
+ * 生成代码在 `main` 体末尾、`return` 之前发一次 `hi_env_arena_release()`；
+ * 运行时另在第一次分配时登记 `atexit` 兜底，覆盖入口里的显式 `return` 与
+ * `exit(1)` 这类提前退出路径（释放可重入：清空链表后再次调用是空转）。
+ *
+ * **为什么不在调用点 free**：环境里存的是**捕获值的副本**，而 `hi_closure` 可以
+ * 自由复制、可以逃逸（返回、存进列表、跨函数传），闭包值本身没有引用计数。
+ * 任何"用完就 free"的点都会让另一个别名读到已释放的块。所以这里只做**运行边界
+ * 释放**：所有捕获值/环境在程序结束前保持有效——与本步之前完全一致，变的只是
+ * "退出前归还"。
+ *
+ * **为什么还没按最后句柄释放**：`hi_closure` 没有所有权/引用计数字段，复制点
+ * 无法计数（0035 D6）。按最后句柄释放要改闭包值表示与全部复制点，是 P2 的下一步，
+ * 不在本步；本步只兑现 ADR 0040 的"arena 分配由边界统一释放"。
+ *
+ * 每个环境块自带一个 `next` 头链成单向链表：分配 1 块、释放 1 块，探针的 `live`
+ * 因此就是"环境数 − 已释放数"，不额外引入登记表分配。头里垫一个 `double` 让载荷
+ * 落在 8 字节对齐上（环境字段最宽就是指针 / 整数 / 双精度）。
+ */
+typedef struct hi_env_block {
+    struct hi_env_block *next;
+    /* 只用于对齐：载荷从这之后开始（偏移 16，8 字节对齐）。 */
+    double payload_align;
+} hi_env_block;
+
+static hi_env_block *hi_env_arena_head = NULL;
+static int hi_env_arena_registered = 0;
+
+void hi_env_arena_release(void) {
+    hi_env_block *block = hi_env_arena_head;
+    while (block != NULL) {
+        hi_env_block *next = block->next;
+        free(block);
+        block = next;
+    }
+    hi_env_arena_head = NULL;
+}
+
+void *hi_env_alloc(hi_int size) {
+    if (!hi_env_arena_registered) {
+        hi_env_arena_registered = 1;
+        atexit(hi_env_arena_release);
+    }
+    hi_env_block *block = (hi_env_block *)malloc(sizeof(hi_env_block) + (size_t)size);
+    if (block == NULL) {
+        fprintf(stderr, "henosis: 闭包环境分配失败（%lld 字节）\n", size);
+        exit(1);
+    }
+    block->next = hi_env_arena_head;
+    hi_env_arena_head = block;
+    return (void *)(block + 1);
+}
 
 /* 标记运行时类型已定义：cbackend_native.c 内嵌进同一翻译单元时跳过重复 typedef。 */
 #define HI_RUNTIME_TYPES 1

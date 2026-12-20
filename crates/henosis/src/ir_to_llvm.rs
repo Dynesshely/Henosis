@@ -11,7 +11,7 @@
 //! | 层 | 形状 | 裁决 |
 //! |---|---|---|
 //! | 环境 | `%env_N = type { <captured 各槽的类型> }`，字段顺序即 `captured` 顺序 | §3.5-1 |
-//! | 构造 | **构造点** `malloc` 一份，逐字段 `load` 外层槽再 `store` 进环境 | D1 / D4 |
+//! | 构造 | **构造点**从运行边界 arena 分配（`@hi_env_alloc`），逐字段 `load` 外层槽再 `store` 进环境 | D1 / D4 |
 //! | 闭包值 | `%hi_closure = { i8* 函数, i8* 环境 }`（不捕获时环境为 `null`） | D5 / D6 |
 //!
 //! **最容易写错的一处**：环境必须存「构造点复制的值」。存成「指向外层 slot 的指针」
@@ -178,12 +178,16 @@ pub fn compile(mir: &Mir) -> Result<String, String> {
 
 /// 探针构建：与 [`compile`] 同一份生成器，额外做两件事：
 ///
-/// 1. 在 `main` 体末尾、`ret i32 0` 之前发一次 `call void @hi_mem_probe_report()`；
-/// 2. 把 4 处**直接** `call @malloc`（闭包环境 + 三类列表数组）改调运行时的
-///    `hi_mem_probe_malloc`——C 侧的宏重定向管不到 IR，不换入口的话闭包环境
-///    会被整批漏数（`live` 永远是 0，探针等于没接）。
+/// 1. 在 `main` 体末尾、`ret i32 0` 之前发一次 `call void @hi_mem_probe_report()`
+///    （插入点已终止时不发：裸 `return` / 值返回 main 的报告会不可达）；
+/// 2. 把三类列表数组那 3 处**直接** `call @malloc` 改调运行时的
+///    `hi_mem_probe_malloc`——C 侧的宏重定向管不到 IR，不换入口的话那几块
+///    会被漏数。闭包环境不走这条入口：它由 `@hi_env_alloc`（运行边界 arena）
+///    分配，运行时对象在本 TU 里被宏重定向，自然计入。
 ///
-/// 默认路径（[`compile`]）的产物一个字节都不变，所以 WASM / 常规构建不受影响。
+/// 默认路径（[`compile`]）不发探针、不换分配入口，所以 WASM / 常规构建不受影响。
+/// **没有捕获闭包**的程序在默认路径上逐字节不变；有捕获闭包的模块在**两条路径**上
+/// 都多出 `@hi_env_alloc` / `@hi_env_arena_release` 的环境生命周期指令（ADR 0040 P2）。
 pub fn compile_with_mem_probe(mir: &Mir) -> Result<String, String> {
     crate::ir_to_c::reject_unsupported_nullable_containers(mir)?;
     let mut generator = Generator::new(mir);
@@ -475,9 +479,15 @@ struct Generator<'a> {
     /// （同一个 `plan.self_ty`），所以传出去的类型必然与目标方法的形参一致。
     current_self_llvm: Option<(String, String)>,
     indent: usize,
-    /// 探针构建（[`compile_with_mem_probe`]）：`main` 末尾发一次报告，且 4 处直接
-    /// `@malloc` 改调 `hi_mem_probe_malloc`。默认 `false`——普通产物逐字节不变。
+    /// 探针构建（[`compile_with_mem_probe`]）：`main` 末尾发一次报告，且三处列表
+    /// 数组的直接 `@malloc` 改调 `hi_mem_probe_malloc`。默认 `false`——**无捕获闭包**
+    /// 的普通产物逐字节不变；有捕获闭包时两条路径都带 arena 生命周期指令（与探针无关）。
     mem_probe: bool,
+    /// 模块里是否存在**捕获了槽**的闭包：有才发环境 arena 的释放调用。
+    ///
+    /// 判据与 `ir_to_c::Generator::needs_env_arena` 同源（`Closure.captured` 非空），
+    /// 两条后端对同一个程序走同一条闭包环境生命周期。
+    needs_env_arena: bool,
 }
 
 impl<'a> Generator<'a> {
@@ -550,12 +560,44 @@ impl<'a> Generator<'a> {
             current_self_llvm: None,
             indent: 1,
             mem_probe: false,
+            needs_env_arena: mir
+                .closures
+                .iter()
+                .any(|closure| !closure.captured.is_empty()),
         }
     }
 
     fn line(&mut self, text: String) {
         let padding = "  ".repeat(self.indent);
         self.body.push(format!("{padding}{text}"));
+    }
+
+    /// 当前基本块的插入点是否已经终止：从 `body` 末尾往回找最近的一条标签行，
+    /// 标签之后最后一条指令是 `ret` / `br` / `switch` / `unreachable` 即已终止。
+    ///
+    /// 它决定 `main` 末尾的 arena 释放、探针报告与兜底 `ret i32 0` 要不要发：
+    /// 已终止的插入点上再发指令就是「终止符之后还有指令」。触发形状是
+    /// `main() { …; return }`（裸 return）与 `fn main() -> Integer` 的块尾 `ret`——
+    /// 这两种形状的捕获环境由运行时的 `atexit` 归还。
+    ///
+    /// **不能**只看 `exit_value`：那漏掉了 void 入口里的裸 `return`。
+    fn current_block_terminated(&self) -> bool {
+        for line in self.body.iter().rev() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // 标签行形如 `then1:` / `entry:`：标签之后还没有指令，不算终止。
+            if trimmed.ends_with(':') && !trimmed.contains(' ') && !trimmed.contains('=') {
+                return false;
+            }
+            return trimmed == "ret void"
+                || trimmed == "unreachable"
+                || trimmed.starts_with("ret ")
+                || trimmed.starts_with("br ")
+                || trimmed.starts_with("switch ");
+        }
+        false
     }
 
     fn temp(&mut self) -> String {
@@ -643,17 +685,32 @@ impl<'a> Generator<'a> {
             // `$script` 时 `current_return` 为 `None`，值位置不产生 `ret`。
             self.emit_block(body, true, true)?;
         }
-        if self.mem_probe {
+        // 插入点是否已终止（裸 `return` / 值返回 main 的块尾 `ret`）：已终止就
+        // 不再往下发释放 / 报告 / 兜底 `ret`——那会落在终止符之后。环境交给
+        // 运行时的 `atexit`。与 C 侧 `entry_terminated` 同一口径。
+        let entry_terminated = self.current_block_terminated();
+        if self.needs_env_arena && !entry_terminated {
+            // 运行边界 arena：`main` 体末尾统一释放闭包捕获环境（ADR 0040 P2）。
+            // 排在探针报告**之前**，报告读到的才是"退出前已经归还"的真实快照。
+            // 插入点已终止 / 提前 `exit(1)` 的形状走运行时的 `atexit` 兜底。
+            self.declare("declare void @hi_env_arena_release()");
+            self.line("call void @hi_env_arena_release()".to_string());
+        }
+        if self.mem_probe && !entry_terminated {
             // 报告点：`main` 体末尾、`ret` 之前。不能挂 atexit——
             // `hi_native_release_all` 会先把已登记句柄释放掉，`live` 会被洗成 0。
             //
-            // v0 局限：入口里的显式 `return`、`fn main() -> Integer` 的块尾 `ret`
-            // 都在这一行之前返回，那些形状不会报告。测试要求「恰有一行
-            // `HENOSIS-MEM-PROBE`」，缺报告是红，不会静默通过。
+            // 插入点已终止（裸 `return` / 值返回 main）时不发报告：那条指令不可达。
+            // 测试要求「恰有一行 `HENOSIS-MEM-PROBE`」，这类形状进探针套件会红，
+            // 不会静默通过。
             self.declare("declare void @hi_mem_probe_report()");
             self.line("call void @hi_mem_probe_report()".to_string());
         }
-        self.body.push("  ret i32 0".to_string());
+        // 兜底 `ret`：只有插入点未终止时才需要（值返回 main 的块尾 `ret` 已经在
+        // 上面收口，再补一条就是终止符后的指令）。
+        if !entry_terminated {
+            self.body.push("  ret i32 0".to_string());
+        }
         // 函数体在 `body` 里，收尾时插到 `entry:` 之后（入口块的 `alloca` 排在最前）。
         let allocas = std::mem::take(&mut self.entry_allocas);
         self.definitions.extend(allocas);
@@ -1968,7 +2025,7 @@ impl<'a> Generator<'a> {
     // | 层 | 形状 | 裁决 |
     // |---|---|---|
     // | 环境 | `%env_N = type { <captured 各槽的 llvm 类型> }`，字段顺序 = `captured` 顺序 | §3.5-1 |
-    // | 构造 | 构造点 `malloc` 一份，**逐字段 load 外层槽的值再 store**（复制值，不存指针） | D1 / D4 / §3.5-3 |
+    // | 构造 | 构造点从运行边界 arena 分配（`@hi_env_alloc`），**逐字段 load 外层槽的值再 store**（复制值，不存指针） | D1 / D4 / §3.5-3 |
     // | 闭包值 | `%hi_closure = { i8* 函数, i8* 环境 }`（不捕获时环境为 `null`） | D5 / D6 |
     //
     // **构造点复制**是这份实现唯一会静默出错的地方：若把环境做成「指向外层 slot 的
@@ -2030,7 +2087,9 @@ impl<'a> Generator<'a> {
 
     /// `Value::Closure` 的求值：**在构造点**复制环境，得到 `{ 函数, 环境 }`。
     ///
-    /// 环境一律堆分配（D6）：闭包可以逃出定义它的函数（p11 / p15），栈指针会悬空。
+    /// 环境一律从运行边界 arena 分配（D6 / ADR 0040 P2 的 `hi_env_alloc`）：闭包可以
+    /// 逃出定义它的函数（p11 / p15），栈指针会悬空；而 `%hi_closure` 可自由复制、没有
+    /// 引用计数，**不能在调用点 `@free`**——释放点只有 `main` 末尾与 `atexit`。
     fn emit_closure_value(
         &mut self,
         id: u32,
@@ -2046,8 +2105,11 @@ impl<'a> Generator<'a> {
             self.line(format!("{end} = getelementptr {env_ty}, {env_ty}* null, i32 1"));
             let bytes = self.temp();
             self.line(format!("{bytes} = ptrtoint {env_ty}* {end} to i64"));
-            self.declare_alloc_function();
-            let raw = self.call_alloc(&bytes);
+            // 运行边界 arena（ADR 0040 P2）：普通构建与探针构建都走同一个入口，
+            // 探针构建里由运行时那侧的宏计数；不再走 `call_alloc`（`@malloc`）。
+            self.declare("declare i8* @hi_env_alloc(i64)");
+            let raw = self.temp();
+            self.line(format!("{raw} = call i8* @hi_env_alloc(i64 {bytes})"));
             let pointer = self.temp();
             self.line(format!("{pointer} = bitcast i8* {raw} to {env_ty}*"));
             for (index, slot) in captured.iter().enumerate() {
@@ -16651,11 +16713,12 @@ impl<'a> Generator<'a> {
         }
     }
 
-    /// 堆分配入口：探针构建走运行时的 `hi_mem_probe_malloc`，否则直接 `@malloc`。
+    /// 列表数组的堆分配入口：探针构建走运行时的 `hi_mem_probe_malloc`，否则直接 `@malloc`。
     ///
     /// C 路线在同一个 TU 里靠宏重定向，生成代码的分配自动被覆盖；LLVM 这边宏管不到
-    /// IR，四处**直接** `call @malloc`（闭包环境 + 三类列表数组）必须显式换入口，
-    /// 否则闭包环境整批漏数。普通构建仍发 `@malloc`，产物逐字节不变。
+    /// IR，三处**直接** `call @malloc`（记录 / Map·Json·嵌套 / 文本列表数组）必须显式
+    /// 换入口。**闭包环境不走这里**：它由 `@hi_env_alloc` 从运行边界 arena 分配
+    /// （ADR 0040 P2），运行时内部再经宏计数。普通构建仍发 `@malloc`，产物逐字节不变。
     fn alloc_function(&self) -> &'static str {
         if self.mem_probe {
             "hi_mem_probe_malloc"

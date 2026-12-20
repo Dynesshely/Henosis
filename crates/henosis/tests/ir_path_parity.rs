@@ -1219,8 +1219,11 @@ fn closures_created_in_a_loop_snapshot_each_iteration() {
         "产物里没有 hi_closure 表示：\n{generated}"
     );
     assert!(
-        generated.contains("malloc(sizeof(hi_env_"),
-        "环境必须在构造点堆分配：\n{generated}"
+        // 构造点用运行边界 arena 的 `hi_env_alloc`（ADR 0040 P2）。**不能**写成
+        // `malloc(sizeof(hi_env_`：运行时的 arena 实现里那句
+        // `malloc(sizeof(hi_env_block))` 会让这个断言恒真，等于什么都没守。
+        generated.contains("hi_env_alloc(sizeof(hi_env_"),
+        "环境必须在构造点从运行边界 arena 分配：\n{generated}"
     );
     // 捕获的循环变量按**值**写进字段——「读外层槽 → 写环境字段」就是 D4 的全部实现。
     assert!(

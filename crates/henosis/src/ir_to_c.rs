@@ -23,6 +23,16 @@
 //! static hi_int hi_lam_0(void *hi_envp);           // 环境形参恒为 void*
 //! ```
 //!
+//! **环境块的生命周期**（ADR 0040 P2 / issue #23）：从运行边界 arena 分配
+//! （`hi_env_alloc`），由生成代码在 `main` 体末尾统一释放（`hi_env_arena_release`）；
+//! 插入点已终止（入口里的裸 `return`、`fn main() -> Integer` 的块尾 `return`）时
+//! 不发那条调用——它不可达。这两种形状与提前 `exit(1)` 都靠首次分配时登记的
+//! `atexit` 兜底。
+//! **不在调用点 free**：`hi_closure` 可自由复制 / 逃逸，环境里存的是捕获值的
+//! 副本，闭包值没有引用计数——任何"用完就 free"的点都会让另一个别名读到已释放
+//! 的块。所以所有捕获值 / 环境在程序结束前保持有效，与本步之前的语义完全一致，
+//! 变的只是"退出前归还"。
+//!
 //! **最容易写错的一处**：环境必须存「构造点复制的值」。存成「指向外层 slot 的
 //! 指针」会让循环里所有闭包读到终值（`0 / 2` 变 `2 / 2`），而 p1 / p5 / p11 / p15
 //! 这类非循环用例**照常通过**。回归用例见 `tests/ir_path_parity.rs` 的
@@ -213,13 +223,16 @@ pub fn compile(mir: &Mir) -> Result<String, String> {
 }
 
 /// 探针构建：与 [`compile`] 同一份生成器，只在 `main` 体末尾多发一次
-/// `hi_mem_probe_report()`（C 运行时在 `-DHENOSIS_MEM_PROBE` 下才定义它）。
+/// `hi_mem_probe_report()`（C 运行时在 `-DHENOSIS_MEM_PROBE` 下才定义它；插入点
+/// 已终止时同样不发——那条语句不可达，报告缺失会让探针套件直接红）。
 ///
 /// **为什么必须是另一个入口，而不是「永远发一个空调用」**：C 产物同时是 WASM 的
 /// 输入（`main.rs` 的 `build_wasm` 把运行时前缀换成 `wasm_runtime.c`），无条件发
-/// 报告调用会让 WASM 链接缺符号。默认路径（[`compile`]）的**用户代码段**因此逐字节
-/// 不变；运行时前缀里多出的探针块在缺省构建下被预处理掉，**预处理后与改动前完全一致**，
-/// 编译产物与运行行为无变化（整份 C 文本长度会变，那是前缀里的块，不参与用户代码）。
+/// 报告调用会让 WASM 链接缺符号。默认路径（[`compile`]）因此不发任何探针调用；
+/// **没有捕获闭包**的模块，用户代码段与探针接入前逐字节相同。有捕获闭包的模块在两条
+/// 路径上都会多出 `hi_env_alloc` / `hi_env_arena_release` 的环境生命周期调用
+/// （ADR 0040 P2，见文件头），那是修复本身、不是探针。运行时前缀里多出的探针块在
+/// 缺省构建下被预处理掉，**预处理后与改动前完全一致**。
 pub fn compile_with_mem_probe(mir: &Mir) -> Result<String, String> {
     compile_inner(mir, true)
 }
@@ -230,6 +243,12 @@ fn compile_inner(mir: &Mir, mem_probe: bool) -> Result<String, String> {
         mem_probe,
         ..Generator::default()
     };
+    // 捕获闭包才需要运行边界 arena 的释放调用。与 `ir_to_llvm::Generator::new`
+    // 同一判据（`Closure.captured` 非空），两条后端对同一个程序走同一条生命周期。
+    generator.needs_env_arena = mir
+        .closures
+        .iter()
+        .any(|closure| !closure.captured.is_empty());
 
     // 行号表：换行符的字节偏移（运行时错误信息要用真实行号）。
     generator.line_of_byte = mir
@@ -1207,9 +1226,15 @@ struct Generator {
     fn_ret_mir_types: HashMap<String, crate::ir::Ty>,    lines: Vec<String>,
     indent: usize,
     /// 探针构建（[`compile_with_mem_probe`]）：在 `main` 末尾多发一次
-    /// `hi_mem_probe_report()`。默认 `false`——**用户代码段**与现在逐字节相同（运行时
-    /// 前缀多出的探针块在缺省构建下被预处理掉，预处理后无任何行为变化）。
+    /// `hi_mem_probe_report()`。默认 `false`——**无捕获闭包**的模块用户代码段与探针
+    /// 接入前逐字节相同；有捕获闭包时两条路径都带 arena 生命周期调用（与探针无关）。
     mem_probe: bool,
+    /// 模块里是否存在**捕获了槽**的闭包：有才发环境 arena 的释放调用。
+    ///
+    /// 判据与 `ir_to_llvm::Generator::needs_env_arena` 同源（`Closure.captured` 非空），
+    /// **不按 `capturing_closures` 判**——后者在「有别名但没有任何捕获」时也为真，
+    /// 那时一个环境块都不会分配，发释放调用只是空转。
+    needs_env_arena: bool,
     /// 每个槽的 C 类型（声明时登记，打印时要用它选 hi_print_*）。
     slot_types: HashMap<u32, String>,
     /// 槽当前承载的**值语义**，只记 `hi_int` / `int` 这一根轴（Boolean ↔ Integer）。
@@ -2051,14 +2076,25 @@ impl Generator {
             self.emit_block(body, mir)?;
         }
         self.in_entry = false;
-        if self.mem_probe {
+        // 插入点是否已经终止（入口里的裸 `return`、`fn main() -> Integer` 的块尾
+        // `return` 都会让最后一条语句是 `return …;`）。已终止就不再往下发释放 /
+        // 报告：那种语句不可达，环境交给运行时的 `atexit`。**不能**只认
+        // `Ty::Int`——`main() { …; return }` 同样会在终止符之后留下语句。
+        let entry_terminated = self.entry_terminated();
+        if self.needs_env_arena && !entry_terminated {
+            // 运行边界 arena：`main` 体末尾统一释放闭包捕获环境（ADR 0040 P2）。
+            // 排在探针报告**之前**，报告读到的才是"退出前已经归还"的真实快照。
+            // 插入点已终止 / 提前 `exit(1)` 的形状走运行时的 `atexit` 兜底。
+            self.line("hi_env_arena_release();");
+        }
+        if self.mem_probe && !entry_terminated {
             // 报告点：`main` 体末尾、`return 0` **之前**。不能挂 atexit——
             // `hi_native_release_all` 会先把已登记句柄释放掉，`live` 会被洗成 0，
             // 「退出前未归还」的事实就看不见了。
             //
-            // v0 局限：入口里的显式 `return`、以及 `fn main() -> Integer` 的块尾
-            // `return` 都在这一行之前返回，那些形状不会报告。测试要求「恰有一行
-            // `HENOSIS-MEM-PROBE`」，所以缺报告是红，不会静默通过。
+            // 插入点已终止（裸 `return` / 值返回 main）时不发报告：那条语句不可达，
+            // 发了也不会打印。测试要求「恰有一行 `HENOSIS-MEM-PROBE`」，所以这类
+            // 形状进探针套件会红，不会静默通过。
             self.line("hi_mem_probe_report();");
         }
         self.line("return 0;");
@@ -2458,6 +2494,10 @@ impl Generator {
     /// **这一段「读外层槽 → 写环境字段」就是 D4 的全部实现**：复制值，不复制地址。
     /// 若把环境做成「指向外层槽的指针」，`for i in 0..3 { fs[i] = () => i }` 里
     /// 所有闭包会读到终值，而 p1 / p5 / p11 / p15 这类非循环用例**照常通过**。
+    ///
+    /// 环境块由 `hi_env_alloc` 从运行边界 arena 分配（ADR 0040 P2）：释放点只有
+    /// `main` 末尾 / `atexit` 两处，**不在调用点 free**——闭包值可以逃逸，
+    /// 调用点无法知道还有没有别的别名（见文件头「环境块的生命周期」）。
     fn emit_closure_value(
         &mut self,
         rank: usize,
@@ -2470,7 +2510,7 @@ impl Generator {
         let env = self.ensure_env_struct(rank, captured)?;
         self.temp_seq += 1;
         let holder = format!("hi_t{}", self.temp_seq);
-        let mut body = format!("{env} *{holder} = malloc(sizeof({env}));");
+        let mut body = format!("{env} *{holder} = hi_env_alloc(sizeof({env}));");
         for (field, slot) in captured.iter().enumerate() {
             let name = self.resolve_slot(*slot)?;
             body.push_str(&format!(" {holder}->f{field} = {name};"));
@@ -14966,6 +15006,24 @@ impl Generator {
         // 否则 c-diff 会把整段都算成差异。
         let pad = "    ".repeat(self.indent);
         self.lines.push(format!("{pad}{text}"));
+    }
+
+    /// 入口的插入点是否已经终止：最后一条非空语句是不是 `return …;`。
+    ///
+    /// 与 `ir_to_llvm::Generator::current_block_terminated` 同一口径（那边看的是
+    /// IR 基本块）。它决定 `main` 末尾的 arena 释放与探针报告要不要发：
+    /// `main() { …; return }` 与 `fn main() -> Integer` 的块尾 `return` 都会让
+    /// 插入点终止，那两种形状的捕获环境由运行时的 `atexit` 归还。
+    fn entry_terminated(&self) -> bool {
+        self.lines
+            .iter()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .map(|line| {
+                let trimmed = line.trim();
+                trimmed == "return;" || trimmed.starts_with("return ")
+            })
+            .unwrap_or(false)
     }
 
     /// 按**已经发射出来的文本**补齐运行时内嵌。
