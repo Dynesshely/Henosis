@@ -176,6 +176,22 @@ pub fn compile(mir: &Mir) -> Result<String, String> {
     Ok(generator.finish())
 }
 
+/// 探针构建：与 [`compile`] 同一份生成器，额外做两件事：
+///
+/// 1. 在 `main` 体末尾、`ret i32 0` 之前发一次 `call void @hi_mem_probe_report()`；
+/// 2. 把 4 处**直接** `call @malloc`（闭包环境 + 三类列表数组）改调运行时的
+///    `hi_mem_probe_malloc`——C 侧的宏重定向管不到 IR，不换入口的话闭包环境
+///    会被整批漏数（`live` 永远是 0，探针等于没接）。
+///
+/// 默认路径（[`compile`]）的产物一个字节都不变，所以 WASM / 常规构建不受影响。
+pub fn compile_with_mem_probe(mir: &Mir) -> Result<String, String> {
+    crate::ir_to_c::reject_unsupported_nullable_containers(mir)?;
+    let mut generator = Generator::new(mir);
+    generator.mem_probe = true;
+    generator.emit_module()?;
+    Ok(generator.finish())
+}
+
 struct Generator<'a> {
     mir: &'a Mir,
     /// 函数体行（含缩进）。
@@ -459,6 +475,9 @@ struct Generator<'a> {
     /// （同一个 `plan.self_ty`），所以传出去的类型必然与目标方法的形参一致。
     current_self_llvm: Option<(String, String)>,
     indent: usize,
+    /// 探针构建（[`compile_with_mem_probe`]）：`main` 末尾发一次报告，且 4 处直接
+    /// `@malloc` 改调 `hi_mem_probe_malloc`。默认 `false`——普通产物逐字节不变。
+    mem_probe: bool,
 }
 
 impl<'a> Generator<'a> {
@@ -530,6 +549,7 @@ impl<'a> Generator<'a> {
             current_return_ty: None,
             current_self_llvm: None,
             indent: 1,
+            mem_probe: false,
         }
     }
 
@@ -622,6 +642,16 @@ impl<'a> Generator<'a> {
             // 入口体：`main() -> Integer` 时块尾是退出码（值位置），
             // `$script` 时 `current_return` 为 `None`，值位置不产生 `ret`。
             self.emit_block(body, true, true)?;
+        }
+        if self.mem_probe {
+            // 报告点：`main` 体末尾、`ret` 之前。不能挂 atexit——
+            // `hi_native_release_all` 会先把已登记句柄释放掉，`live` 会被洗成 0。
+            //
+            // v0 局限：入口里的显式 `return`、`fn main() -> Integer` 的块尾 `ret`
+            // 都在这一行之前返回，那些形状不会报告。测试要求「恰有一行
+            // `HENOSIS-MEM-PROBE`」，缺报告是红，不会静默通过。
+            self.declare("declare void @hi_mem_probe_report()");
+            self.line("call void @hi_mem_probe_report()".to_string());
         }
         self.body.push("  ret i32 0".to_string());
         // 函数体在 `body` 里，收尾时插到 `entry:` 之后（入口块的 `alloca` 排在最前）。
@@ -2016,9 +2046,8 @@ impl<'a> Generator<'a> {
             self.line(format!("{end} = getelementptr {env_ty}, {env_ty}* null, i32 1"));
             let bytes = self.temp();
             self.line(format!("{bytes} = ptrtoint {env_ty}* {end} to i64"));
-            self.declare("declare i8* @malloc(i64)");
-            let raw = self.temp();
-            self.line(format!("{raw} = call i8* @malloc(i64 {bytes})"));
+            self.declare_alloc_function();
+            let raw = self.call_alloc(&bytes);
             let pointer = self.temp();
             self.line(format!("{pointer} = bitcast i8* {raw} to {env_ty}*"));
             for (index, slot) in captured.iter().enumerate() {
@@ -9363,12 +9392,11 @@ impl<'a> Generator<'a> {
                         .all(|item| self.element_container_llvm(item).is_some());
                 if record_list {
                     let count = items.len().to_string();
-                    self.declare("declare i8* @malloc(i64)");
+                    self.declare_alloc_function();
                     self.declare("declare i8* @hi_record_box(i64, i8*)");
                     let bytes = self.temp();
                     self.line(format!("{bytes} = mul i64 {count}, 8"));
-                    let raw = self.temp();
-                    self.line(format!("{raw} = call i8* @malloc(i64 {bytes})"));
+                    let raw = self.call_alloc(&bytes);
                     let items_ptr = self.temp();
                     self.line(format!("{items_ptr} = bitcast i8* {raw} to i8**"));
                     for (index, item) in items.iter().enumerate() {
@@ -9437,11 +9465,10 @@ impl<'a> Generator<'a> {
                 }
                 if map_list || json_list || nested_list {
                     let count = items.len().to_string();
-                    self.declare("declare i8* @malloc(i64)");
+                    self.declare_alloc_function();
                     let bytes = self.temp();
                     self.line(format!("{bytes} = mul i64 {count}, 8"));
-                    let raw = self.temp();
-                    self.line(format!("{raw} = call i8* @malloc(i64 {bytes})"));
+                    let raw = self.call_alloc(&bytes);
                     let items_ptr = self.temp();
                     self.line(format!("{items_ptr} = bitcast i8* {raw} to i8**"));
                     let boxed = !json_list;
@@ -9562,7 +9589,7 @@ impl<'a> Generator<'a> {
                 let aggregate = if text_list { "%hi_slist" } else { "%hi_ilist" };
                 let element_ty = if text_list { "i8*" } else { "i64" };
                 let count = items.len().to_string();
-                self.declare("declare i8* @malloc(i64)");
+                self.declare_alloc_function();
                 self.declare("declare i64* @hi_list_zeroed(i64)");
                 // **非常量文本元素要深拷贝到堆**——判据与 C 侧
                 // `ir_to_c::emit_list` 的 Texts 分支同一条（那边：全字面量 →
@@ -9596,8 +9623,7 @@ impl<'a> Generator<'a> {
                         // 字符串列表没有现成的分配器：`malloc(n * 8)` 再逐槽写。
                         let bytes = self.temp();
                         self.line(format!("{bytes} = mul i64 {count}, 8"));
-                        let raw = self.temp();
-                        self.line(format!("{raw} = call i8* @malloc(i64 {bytes})"));
+                        let raw = self.call_alloc(&bytes);
                         self.line(format!("{items_ptr} = bitcast i8* {raw} to i8**"));
                     } else {
                         self.line(format!(
@@ -16623,6 +16649,33 @@ impl<'a> Generator<'a> {
         if !self.declarations.iter().any(|existing| existing == text) {
             self.declarations.push(text.to_string());
         }
+    }
+
+    /// 堆分配入口：探针构建走运行时的 `hi_mem_probe_malloc`，否则直接 `@malloc`。
+    ///
+    /// C 路线在同一个 TU 里靠宏重定向，生成代码的分配自动被覆盖；LLVM 这边宏管不到
+    /// IR，四处**直接** `call @malloc`（闭包环境 + 三类列表数组）必须显式换入口，
+    /// 否则闭包环境整批漏数。普通构建仍发 `@malloc`，产物逐字节不变。
+    fn alloc_function(&self) -> &'static str {
+        if self.mem_probe {
+            "hi_mem_probe_malloc"
+        } else {
+            "malloc"
+        }
+    }
+
+    /// 发一条 `declare i8* @<分配入口>(i64)`（`declare` 自带按文本去重）。
+    fn declare_alloc_function(&mut self) {
+        let name = self.alloc_function();
+        self.declare(&format!("declare i8* @{name}(i64)"));
+    }
+
+    /// 一次堆分配，返回承载指针的临时名（`%tN`）。
+    fn call_alloc(&mut self, bytes: &str) -> String {
+        let raw = self.temp();
+        let name = self.alloc_function();
+        self.line(format!("{raw} = call i8* @{name}(i64 {bytes})"));
+        raw
     }
 
     /// 字符串常量：内容去重，名字按出现顺序编号。

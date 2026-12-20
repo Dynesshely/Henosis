@@ -15,6 +15,97 @@
 #include <unistd.h>
 #endif
 
+/* ---- HENOSIS_MEM_PROBE：opt-in 的原生泄漏计数探针（ADR 0040 / issue #23 P2 首步）----
+ *
+ * 只在**探针构建**（编译时定义 `HENOSIS_MEM_PROBE`）生效；普通构建（含 WASM 的输入）
+ * **预处理后**与改动前完全一致——非探针构建下整块被丢掉，`hi_mem_probe_report()`
+ * 也不会出现，编译产物与运行行为无变化（整份 C 文本长度会变，那只是被丢掉的一段）。
+ *
+ * 语义（v0，测试按这些数字钉基线）：
+ * - `allocs` / `callocs` / `reallocs` / `frees` 是**调用次数（尝试次数）**：每调一次包装器
+ *   就 +1，**不看 libc 成功与否**——别把它们读成「成功分配数」。只有 `live` 按成败判定；
+ * - `live` = `malloc`/`calloc` **成功**次数 + `realloc(NULL, n)` 成功次数
+ *            − `free(非 NULL)` 次数，即**净未归还块数**；
+ * - `realloc(p != NULL, n > 0)` 成功只是同一块改尺寸，不加减；失败时原块仍在，也不加减；
+ * - **不数字节**：要跟踪旧尺寸就得再建一张以指针为键的内部表，而那张表自己也要分配，
+ *   复杂度和风险上一个台阶，留待后续；
+ * - **不区分块身份**：不做 double-free / use-after-free / 越界检测（不是 ASan 的替代品）；
+ * - 计数器无锁：两个原生后端目前都只跑单线程。
+ *
+ * 覆盖边界：宏重定向只作用于**本翻译单元**——运行时全部 malloc/calloc/realloc/free、
+ * C 生成器直接发出的 malloc（与运行时同一个 TU，自动覆盖），以及同 TU 内嵌的
+ * `cbackend_native.c`。**不覆盖** libc/stdio 内部、henosis-rt（Rust）内部，也不覆盖
+ * 独立编译的 native TU。LLVM 路线有 4 处直接 `call @malloc`（闭包环境 + 三类列表数组），
+ * 宏管不到——由 `ir_to_llvm` 在探针构建里改调 `hi_mem_probe_malloc`，否则闭包环境
+ * 会被整批漏数，`live` 永远是 0，测试就成了摆设。
+ *
+ * 报告点由生成代码在 `main` 体末尾、`return` 之前发一次（`hi_mem_probe_report()`）。
+ * **不能挂在 atexit 上**：`hi_native_release_all` 会先把已登记句柄释放掉，`live`
+ * 会被洗成 0，"退出前未归还"的事实就看不见了。
+ */
+#ifdef HENOSIS_MEM_PROBE
+static unsigned long long hi_mem_probe_allocs;
+static unsigned long long hi_mem_probe_callocs;
+static unsigned long long hi_mem_probe_reallocs;
+static unsigned long long hi_mem_probe_frees;
+static unsigned long long hi_mem_probe_live;
+
+/* 包装器内部调到的必须是**真 libc**：宏重定向在本段之后才生效，所以这里的
+ * `malloc` / `calloc` / `realloc` / `free` 仍是系统符号。**顺序不能调换**。 */
+void *hi_mem_probe_malloc(size_t n) {
+    hi_mem_probe_allocs++;
+    void *block = malloc(n);
+    if (block) {
+        hi_mem_probe_live++;
+    }
+    return block;
+}
+
+void *hi_mem_probe_calloc(size_t count, size_t size) {
+    hi_mem_probe_callocs++;
+    void *block = calloc(count, size);
+    if (block) {
+        hi_mem_probe_live++;
+    }
+    return block;
+}
+
+void *hi_mem_probe_realloc(void *block, size_t n) {
+    hi_mem_probe_reallocs++;
+    void *grown = realloc(block, n);
+    /* 只有"从无到有"才新增一块：`p != NULL` 成功时是同一块改尺寸。
+     * （`realloc(p, 0)` 是实现定义行为，v0 的 workload 不触发，计数不作保证。） */
+    if (grown && !block) {
+        hi_mem_probe_live++;
+    }
+    return grown;
+}
+
+void hi_mem_probe_free(void *block) {
+    hi_mem_probe_frees++;
+    if (block) {
+        hi_mem_probe_live--;
+    }
+    free(block);
+}
+
+void hi_mem_probe_report(void) {
+    fprintf(stderr,
+            "HENOSIS-MEM-PROBE live=%llu allocs=%llu callocs=%llu reallocs=%llu frees=%llu\n",
+            hi_mem_probe_live, hi_mem_probe_allocs, hi_mem_probe_callocs,
+            hi_mem_probe_reallocs, hi_mem_probe_frees);
+    fflush(stderr);
+}
+
+/* 宏重定向：本 TU 之后的每一处分配（生成代码与内嵌 native 都算）都会进计数器。
+ * **不要**在命令行给整个工程传 `-Dmalloc=...`：那会把 stdlib 头与其它 TU 的分配
+ * 一起改名，噪声远大于收益。 */
+#define malloc hi_mem_probe_malloc
+#define calloc hi_mem_probe_calloc
+#define realloc hi_mem_probe_realloc
+#define free hi_mem_probe_free
+#endif /* HENOSIS_MEM_PROBE */
+
 /* Windows 上 stdout 默认是文本模式，会把 \n 写成 \r\n，与解释器输出不一致。 */
 void hi_init(void) {
 #ifdef _WIN32

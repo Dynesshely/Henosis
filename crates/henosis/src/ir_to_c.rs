@@ -209,8 +209,27 @@ pub(crate) const OPTIONAL_MAP_COALESCE_NULL_MESSAGE: &str =
 
 /// 把一个 MIR 模块生成 C 源码。
 pub fn compile(mir: &Mir) -> Result<String, String> {
+    compile_inner(mir, false)
+}
+
+/// 探针构建：与 [`compile`] 同一份生成器，只在 `main` 体末尾多发一次
+/// `hi_mem_probe_report()`（C 运行时在 `-DHENOSIS_MEM_PROBE` 下才定义它）。
+///
+/// **为什么必须是另一个入口，而不是「永远发一个空调用」**：C 产物同时是 WASM 的
+/// 输入（`main.rs` 的 `build_wasm` 把运行时前缀换成 `wasm_runtime.c`），无条件发
+/// 报告调用会让 WASM 链接缺符号。默认路径（[`compile`]）的**用户代码段**因此逐字节
+/// 不变；运行时前缀里多出的探针块在缺省构建下被预处理掉，**预处理后与改动前完全一致**，
+/// 编译产物与运行行为无变化（整份 C 文本长度会变，那是前缀里的块，不参与用户代码）。
+pub fn compile_with_mem_probe(mir: &Mir) -> Result<String, String> {
+    compile_inner(mir, true)
+}
+
+fn compile_inner(mir: &Mir, mem_probe: bool) -> Result<String, String> {
     reject_unsupported_nullable_containers(mir)?;
-    let mut generator = Generator::default();
+    let mut generator = Generator {
+        mem_probe,
+        ..Generator::default()
+    };
 
     // 行号表：换行符的字节偏移（运行时错误信息要用真实行号）。
     generator.line_of_byte = mir
@@ -1187,6 +1206,10 @@ struct Generator {
     /// 返回类型的 MIR 事实在 `Function::ret` 上。
     fn_ret_mir_types: HashMap<String, crate::ir::Ty>,    lines: Vec<String>,
     indent: usize,
+    /// 探针构建（[`compile_with_mem_probe`]）：在 `main` 末尾多发一次
+    /// `hi_mem_probe_report()`。默认 `false`——**用户代码段**与现在逐字节相同（运行时
+    /// 前缀多出的探针块在缺省构建下被预处理掉，预处理后无任何行为变化）。
+    mem_probe: bool,
     /// 每个槽的 C 类型（声明时登记，打印时要用它选 hi_print_*）。
     slot_types: HashMap<u32, String>,
     /// 槽当前承载的**值语义**，只记 `hi_int` / `int` 这一根轴（Boolean ↔ Integer）。
@@ -2028,6 +2051,16 @@ impl Generator {
             self.emit_block(body, mir)?;
         }
         self.in_entry = false;
+        if self.mem_probe {
+            // 报告点：`main` 体末尾、`return 0` **之前**。不能挂 atexit——
+            // `hi_native_release_all` 会先把已登记句柄释放掉，`live` 会被洗成 0，
+            // 「退出前未归还」的事实就看不见了。
+            //
+            // v0 局限：入口里的显式 `return`、以及 `fn main() -> Integer` 的块尾
+            // `return` 都在这一行之前返回，那些形状不会报告。测试要求「恰有一行
+            // `HENOSIS-MEM-PROBE`」，所以缺报告是红，不会静默通过。
+            self.line("hi_mem_probe_report();");
+        }
         self.line("return 0;");
         self.indent -= 1;
         self.line("}");
