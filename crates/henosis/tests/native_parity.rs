@@ -7322,3 +7322,94 @@ fn nested_map_in_explicit_list_runs_three_way() {
     );
     run_three_way("nested-map-lists", NESTED_MAP_LISTS);
 }
+
+/// ADR 0041：`|>` 管道在三路（解释器 / C / LLVM）上逐字节一致。
+///
+/// 覆盖：副作用求值顺序（LHS 之后才求显式实参）、嵌套 RHS、链式、命名实参、
+/// 标准库实例方法 / 静态函数、闭包绑定、用户类型实例方法。
+/// （`?` 在实参位的传播不在三路语料内：C / LLVM 后端只支持语句级 `?`，是既有限制。）
+const PIPE_THREE_WAY: &str = r#"fn add(a: Integer, b: Integer) -> Integer => a + b
+fn twice(x: Integer) -> Integer {
+    print("twice")
+    x * 2
+}
+fn arg() -> Integer {
+    print("arg")
+    10
+}
+fn g(y: Integer) -> Integer {
+    print("g")
+    y + 1
+}
+fn lhs() -> Integer {
+    print("lhs")
+    5
+}
+print(5 |> twice |> add(arg()))
+print(lhs() |> add(3 |> g))
+let gtwice = twice
+print(5 |> gtwice)
+print([3, 1, 3, 2] |> List.distinct)
+print([1, 2] |> List.get(0))
+print(-7 |> Math.abs)
+print(5 |> add(b: 2))
+class Box(let v: Integer) {
+    fn inc(k: Integer) -> Integer => v + k
+}
+let box = Box(v: 5)
+print(box |> Box.inc(2))
+fn maybe(flag: Boolean) -> Result<Integer, Text> {
+    if flag then Ok(7) else Err("no")
+}
+fn bump(x: Integer) -> Result<Integer, Text> => Ok(x + 1)
+fn go(flag: Boolean) -> Result<Integer, Text> {
+    let r = maybe(flag)?
+    let v = (r |> bump)?
+    Ok(v)
+}
+print(go(true))
+print(go(false))
+macro plus3(e) {
+    e |> add(3)
+}
+print($$plus3(4)$$)
+macro distinctit(e) {
+    e |> List.distinct
+}
+print($$distinctit([1, 2, 2])$$)
+macro boxadd(e) {
+    e |> Box.inc(2)
+}
+print($$boxadd(Box(v: 5))$$)
+"#;
+
+#[test]
+fn pipe_runs_three_way() {
+    let expected = henosis::eval::run(PIPE_THREE_WAY).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        "twice\narg\n20\nlhs\ng\n9\ntwice\n10\n[3, 1, 2]\n1\n7\n7\n7\nOk(8)\nErr(no)\n7\n[1, 2]\n7\n",
+        "管道的解释器基准变了"
+    );
+    run_three_way("pipe", PIPE_THREE_WAY);
+}
+
+/// ADR 0041 §5.1 / 复核 P0：实例管道的接收者必须先于显式实参求值。
+///
+/// `arg()` 会把 `xs` 换成 [3, 4]；管道的 LHS 必须取旧值 [1, 2]，第二行普通调用
+/// 才能看到新值。三路必须都是 1 / 3（修前解释器是 3 / 3）。
+const PIPE_RECEIVER_MUTATION: &str = r#"var xs = [1, 2]
+fn arg() -> Integer {
+    xs = [3, 4]
+    0
+}
+print(xs |> List.get(arg()))
+print(xs.get(arg()))
+"#;
+
+#[test]
+fn pipe_receiver_is_evaluated_before_arguments_three_way() {
+    let expected = henosis::eval::run(PIPE_RECEIVER_MUTATION).expect("解释器执行失败");
+    assert_eq!(expected, "1\n3\n", "接收者必须先于实参求值");
+    run_three_way("pipe-receiver-mutation", PIPE_RECEIVER_MUTATION);
+}

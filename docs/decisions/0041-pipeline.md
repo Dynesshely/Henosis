@@ -1,9 +1,9 @@
 # 0041 — `|>` 管道：左注入、限定名解析与求值契约
 
-- 状态：**proposed（设计提案，待 owner 确认；尚未实现）**
+- 状态：**accepted（2026-12-20 owner 确认 D1–D6 推荐默认；已实现）**
 - 日期：2026-12-20
 - 关联：issue #9（决定与补充约束）、issue #21（实现任务）；[0004](0004-syntax-baseline.md)、[0028](0028-syntax-revision.md)、[0005](0005-frontend-plan.md)（历史优先级表）
-- 说明：本文所有代码片段描述的是**目标语义**。当前 `check` / `run` / `build` 仍报 `E-RESERVED`；本文不构成“已实现”的声明。
+- 说明：D1–D6 已由 owner 确认，实现见 `crates/henosis/src/pipe.rs`（共享前端糖化）；本文仍是语义的单一事实源。剩余边界见实现报告。
 
 ## 1. 提案摘要
 
@@ -16,14 +16,14 @@
 | 优先级 | **保持解析器现状**：`\|>` 是优先级 1、左结合，仅高于赋值；低于 `or` / `and` / `??` / 比较 / 算术等全部二元运算符 |
 | 错误/可空 | 普通值传递；**不自动解包、不自动传播、不隐式短路**。传播仍用既有 `?`，兜底仍用 `??` / `switch` |
 | 实现路径 | 在共享前端阶段把管道**糖化成普通调用 AST**；不新增 MIR 指令、不新增后端分支 |
-| 状态 | 先由 owner 确认第 11 节列出的提案点；确认前保持 `E-RESERVED` |
+| 状态 | D1–D6 已经 owner 确认；2026-12-20 实现落地（`pipe.rs` 共享糖化） |
 
 ## 2. 设计输入与现状（已核对）
 
-1. **issue #9 的决定**：`|>` 保留为 reserved syntax 并承诺未来实现；左值必须可求值，右侧必须能接受参数，基本形式是 `<expression> |> <function>`，链式管道从左到右把每步结果传给下一步。实现前不得宣称可用。
+1. **issue #9 的决定**：`|>` 曾保留为 reserved syntax 并承诺未来实现；左值必须可求值，右侧必须能接受参数，基本形式是 `<expression> |> <function>`，链式管道从左到右把每步结果传给下一步。该承诺已于 2026-12-20 由本 ADR 实现落地。
 2. **issue #21 的开放项**：带已有实参的调用如何注入、`List.distinct` 这类限定名如何解析、与 `or` 等运算符的优先级、短路/错误传播与诊断行为，均要求先有 ADR。
 3. **解析器现状**（`crates/henosis/src/parser.rs`）：`|>` 已是二元运算符，`lprec = rprec = 1`、左结合（`peek_binary`）；`describe_json` 的运算符表也把它列为 precedence 1。现有测试 `pipe_is_lowest` 断言 `a |> b or c` 解析成 `(|> a (or b c))`。换行后以 `|>` 开头可续接上一行表达式。
-4. **实现现状**：`check::pre_lower_errors` 的 `reserved_syntax_errors` 对文本为 `|>` 的 Binary 报 `E-RESERVED`；`eval` 与 `lower` 也有各自的拒绝分支。`view` 的 `E-RESERVED` 独立，不在本文范围。
+4. **实现前现状（历史）**：`check::pre_lower_errors` 的 `reserved_syntax_errors` 曾对文本为 `|>` 的 Binary 报 `E-RESERVED`；`eval` 与 `lower` 也有各自的拒绝分支。实现落地后这些分支已删除，`|>` 改由 `pipe.rs` 共享糖化；`view` 的 `E-RESERVED` 独立保留，不在本文范围。
 5. **标准库调用惯例**（`crates/henosis/src/stdlib_members.rs`、`docs/stdlib/core/list.md`）：文档以接收者开头的签名为主（`xs.distinct()`、`xs.map(f)`、`xs.fold(init, f)`）。生成表带 `is_static` 标志：`List` 的当前成员全为实例成员（`false`），`Math.abs` 为静态函数（`true`），`String.trim` 为实例方法（`false`），`List.length` 是无参数列表的属性。表内当前没有同一 owner 下同名成员既标静态又标实例的冲突。
 6. **函数值现状**（`eval.rs` 的 `function_value` / `reject_fn_value_args`）：`let f = add` 可得到函数值，但重载函数、`by ref` 形参不能当值，函数值也不能作为实参传递。因此**不能**把管道定义为“先把右侧求值为函数值、再调用它”——那会让重载函数无法管道化。管道必须按**调用目标**做语法改写，让既有实参决议直接看到注入后的完整实参。
 7. **求值与错误模型**（0028、0004）：所有子表达式按源码文本顺序从左到右求值；`and` / `or` / `??` 保持短路；`?` 作用于 `Result` / 可空值并提前返回；没有异常通道、没有 `unwrap`。
@@ -143,7 +143,8 @@
 
 - 管道只是传值。`Result<T, E>` 或 `T?` 作为左侧值时原样传给右侧；右侧首形参（或接收者）必须按普通类型规则接受它。
 - **不自动**把 `Result` 解包成 `T`、**不自动**把 `Err` 短路、**不自动**在 `null` 时跳过后续步骤。若右侧函数要 `Integer` 而左侧是 `Integer?`，按普通调用的类型错误处理。
-- 需要错误/空值短路时显式用既有 `?`：`(x |> f)?` 在 `f` 返回 `Err`/`null` 后从外层函数提前返回；`x? |> f` 则先展开再做下一步。`x |> f?` 不是合法调用目标形态，应改写为括号形式。
+- 需要错误/空值短路时显式用既有 `?`：`(x |> f)?` 在 `f` 返回 `Err`/`null` 后从外层函数提前返回（三路支持）。
+- **`x? |> f` 由共享前端明确拒绝（`E-PIPE-TARGET`）**：C / LLVM 目前只支持语句级 `?`，实参位 / 表达式位 `?` 会在 codegen 才失败。正确写法是先展开再管道：`let v = x?` 然后 `v |> f`。`x |> f?` 同样不是合法调用目标形态。
 - 需要兜底时显式用 `??` / `switch`，并按第 3.2 节加括号：`(xs |> List.get(0)) ?? 0`。
 - 步骤内部发生的运行时错误/`?` 提前返回，与等价普通调用完全相同地中止后续步骤；没有管道专属错误通道。
 
@@ -185,7 +186,7 @@ print([1, 2, 3] |> List.map(x => x * 2))
 [2, 4, 6]
 ```
 
-当前现状：以上文件**不存在**；等价的普通调用 `add(5, 2)`、`add(twice(5), 1)`、`[3, 1, 3, 2].distinct()`、`[1, 2, 3].map(x => x * 2)` 已实测输出这四行。把管道版本送进当前 `check` 仍会报 `E-RESERVED`（并且当前检查器还会把 RHS 当普通调用报实参过少），所以在此之前不得把它列入可运行示例或在 README/roadmap 宣称可用。
+实现后：以上文件已落地为 `examples/runnable/66-pipeline.henosis` 与 `.out`，由 `tests/runnable.rs` 自动扫描并列入 `tests/ir_path_parity.rs` / `tests/ir_to_llvm_coverage.rs` 的 `COVERED`；三路输出逐字节一致。
 
 ## 7. 拒绝的歧义（验收必须覆盖）
 
@@ -201,7 +202,9 @@ print([1, 2, 3] |> List.map(x => x * 2))
 | `fn add(a: Integer, b: Integer) -> Integer`，写 `5 \|> add(a: 1)` | 既有实参重复绑定诊断（`E-ARITY`，文案同“形参 a 被赋值了两次”） | 位置注入占用 `a`，又用 `a:` 绑定同一形参；不得静默覆盖 |
 | `x \|> List.distinct(1)` | `E-ARITY`（改写为 `x.distinct(1)` 后） | 实例方法的显式实参按方法实参处理；不是给注入再找一个第二形参 |
 | `x \|> List.nope` | `E-PIPE-TARGET` | 限定成员不存在；不猜测/不改名重试 |
-| `x \|> f?` | `E-PIPE-TARGET` | `?` 是后缀，不是调用目标的一部分；写 `(x \|> f)?` 或 `x? \|> f` |
+| `x \|> f?` | `E-PIPE-TARGET` | `?` 是后缀，不是调用目标的一部分；写 `(x \|> f)?` |
+| `x? \|> f` | `E-PIPE-TARGET` | C / LLVM 只支持语句级 `?`；先写 `let v = x?` 再 `v \|> f`，不要把 `?` 放在管道 LHS |
+| `x \|> Math?.abs` / `x \|> List?.distinct` | `E-PIPE-TARGET` | 管道步骤只接受由 `.` 组成的限定名；`?.` 是可选的成员访问，不能静默丢掉语义 |
 | `x \|> List.distinct`，其中 `x` 静态类型不是 `List` | 既有成员/类型检查错误 | 改写为 `x.distinct()` 后由普通 receiver 检查报出 |
 
 补充边界：
@@ -232,7 +235,7 @@ L |> f                   ==>  f(L)                       // 自由函数，省�
 | 组件 | 必须同步的内容 |
 |---|---|
 | `parser.rs` / `lexer.rs` / `semantic.rs` | 不新增 token；`\|>` 仍是 operator、优先级 1、左结合；高亮 operator 与续行不变。新增左结合 AST 测试；`describe_json` 优先级若不变则无需改。 |
-| `lsp.rs` | 诊断来自 `check`，管道合法时不再有 `E-RESERVED`，非法步骤显示 `E-PIPE-TARGET`（范围为 RHS 调用目标/步骤）；`view` 仍报 `E-RESERVED`。语义高亮：`\|>` 仍是 operator；RHS 的函数/类型/成员分类与普通调用一致。hover 在整条管道上给最终结果类型，在 RHS 名字上给目标签名/定义；跳转定义指向 RHS 被调函数/方法声明；签名帮助按注入后的实参显示。大纲/折叠无需为管道新增结构。 |
+| `lsp.rs` | 诊断来自 `check`，管道合法时不再有 `E-RESERVED`，非法步骤显示 `E-PIPE-TARGET`（范围为 RHS 调用目标/步骤）；`view` 仍报 `E-RESERVED`。语义高亮：`\|>` 仍是 operator；RHS 的函数/类型/成员分类与普通调用一致。hover 在整条管道上给最终结果类型，在 RHS 名字上给目标签名/定义；跳转定义指向 RHS 被调函数/方法声明；签名帮助按注入后的实参显示（裸函数名与 `Owner.method` 标准库成员都覆盖：实例方法不平移、静态函数注入值占第一槽）。大纲/折叠无需为管道新增结构。 |
 | `completion.rs` | 在 `\|>` 之后进入“调用目标”补全上下文：只列可用调用目标（自由函数、当前作用域可调用闭包绑定、导入模块别名、标准库类型/门面），`.` 之后沿 `STD_MEMBERS`/符号表过滤，排除属性/常量与不可调用成员；不得把任意值变量或字段当管道步骤候选。现有 `at_expression_start` 已把 `\|>` 当作表达式起点，需补管道专属过滤测试。 |
 | `lint.rs` | 不复制 `check` 的 `E-PIPE-TARGET`/实参诊断，统一由 `check::check` 汇入；符号“已使用”分析必须遍历 RHS 调用目标，避免把只在管道右侧出现的函数/绑定误报为未使用。新增**警告**（非错误）`pipe/empty-parens`：`x \|> f()` / `x \|> List.distinct()` 的空括号可省略（提示改写为 `x \|> f` / `x \|> List.distinct`）；合法示例 lint 0 个 Error。 |
 | `fmt.rs` | 现有 `\|>` 两侧空格与续行缩进规则继续生效并补测试：`x\|>f` 归一为 `x \|> f`；多行 `\|>` 续行保持用户换行、缩进形状和幂等；**不**增删括号、不拆/并管道链、不把 `\|>` 改写成普通调用。`format --check` 对新示例 0 违规。 |
@@ -244,10 +247,10 @@ L |> f                   ==>  f(L)                       // 自由函数，省�
 
 1. **解析**：保留 `parser::tests::pipe_is_lowest`；新增 `a |> f |> g` → `(|> (|> a f) g)` 的左结合测试；如改动优先级，必须同时改对应测试与 `describe_json`。
 2. **check 正例**：`fn add(a: Integer, b: Integer) -> Integer => a + b` 下 `5 |> add(2)`、`5 |> add(b: 2)` 类型正确；`[3,1,3,2] |> List.distinct`、`... |> List.get(0)`、`... |> List.map(x => x * 2)` 类型正确；`s |> String.trim`、`x |> Math.abs` 类型正确；`x |> List.distinct` 在 `x: List<Integer>` 时结果 `List<Integer>`。
-3. **check 负例**：第 7 节逐条覆盖：`E-PIPE-TARGET` 对字面量/二元表达式/lambda/属性/未知限定成员/`f?`；`E-ARITY` 对零参函数、单参函数带已有实参（注入后变多参）；命名实参冲突；类型不匹配；`view` 仍报 `E-RESERVED`，合法管道无 `E-RESERVED`。
+3. **check 负例**：第 7 节逐条覆盖：`E-PIPE-TARGET` 对字面量/二元表达式/lambda/属性/未知限定成员/`f?`/`x?` LHS/`?.` 限定名；`E-ARITY` 对零参函数、单参函数带已有实参（注入后变多参）、闭包绑定元数、标准库回调缺参（`List.map()` / `filter()` / `fold(0)`）；命名实参冲突；类型不匹配；`view` 仍报 `E-RESERVED`，合法管道无 `E-RESERVED`。
 4. **求值顺序与一次求值**：用打印副作用的函数写三路对拍，例如 `print(5 |> step |> add(arg()))`，断言输出严格为先 `step`、再 `arg`、最后结果（且各一次）；左侧为带打印表达式时只打印一次；嵌套 `x |> f(y |> g)` 断言 `x` 后求 `y`/`g`。
 5. **闭包 / 函数值**：当 `let g = add` 或本地接收参数的闭包绑定时，`x |> g`、`x |> g(2)` 可用；重载函数 `x |> add(2)` 走普通重载决议；函数值不能作实参的既有约束不变。
-6. **错误 / 可空**：证明管道不会把 `Result`/`T?` 自动解包；`(x |> f)?` 与 `x? |> f` 预期提前返回；`(xs |> List.get(0)) ?? 0` 正确兜底；无隐式跳过。
+6. **错误 / 可空**：证明管道不会把 `Result`/`T?` 自动解包；`(x |> f)?` 预期提前返回且三路支持；`x? |> f` 由前端报 `E-PIPE-TARGET`（C / LLVM 的表达式位 `?` 是既有限制，不在本批扩后端）；`(xs |> List.get(0)) ?? 0` 正确兜底；无隐式跳过。
 7. **工具链**：completion 新增 `|>` 后 / `List.` 后候选断言（无属性）；LSP 诊断无 `E-RESERVED`、hover 结果类型、跳转与 semantic token 测试；lint 合法示例 0 error、空括号 warning、无未使用误报、`view` 仍 Error；fmt 空格/续行/幂等/不改写测试。
 
 ### 10.2 端到端三路与语料
@@ -262,17 +265,17 @@ L |> f                   ==>  f(L)                       // 自由函数，省�
 
 ### 10.3 完成门槛
 
-- [ ] owner 确认/修订第 11 节的提案点，ADR 状态改为 accepted。
-- [ ] 共享糖化落地，check / eval / lower 都只消费同一份改写结果；无 backend 特殊处理。
-- [ ] 第 10.1 / 10.2 测试通过，三路（解释器 / C / LLVM）逐字节一致。
-- [ ] LSP / completion / lint / fmt 全部按第 9 节同步。
-- [ ] 示例与 `.out` 存在、进入两处 COVERED 列表、roadmap 更新且不再宣称 reserved。
-- [ ] 只有此时才移除 `|>` 的 `E-RESERVED`；`view` 保持。
-- [ ] 未全部满足前保持本 ADR 为 proposed，不得删 `E-RESERVED`。
+- [x] owner 确认/修订第 11 节的提案点，ADR 状态改为 accepted。
+- [x] 共享糖化落地（`pipe.rs`），check / eval / lower 都只消费同一份改写结果；无 backend 特殊处理。
+- [x] 第 10.1 / 10.2 定向测试通过；`66-pipeline` / `PIPE_THREE_WAY` 三路（解释器 / C / LLVM）逐字节一致。**例外**：表达式位 / 实参位 `?` 是后端既有限制，管道 LHS `?` 因此由前端 `E-PIPE-TARGET` 拒绝，不纳入三路语料。
+- [x] LSP / completion / lint / fmt 按第 9 节同步（诊断 / hover / definition / inlayHint / 签名帮助的注入计数 / completion 过滤 / lint warning / fmt 测试）。
+- [x] 示例与 `.out` 存在、进入两处 COVERED 列表、roadmap 更新且不再宣称 reserved。
+- [x] 只有此时才移除 `|>` 的 `E-RESERVED`；`view` 保持。
+- [x] 未全部满足前保持本 ADR 为 proposed，不得删 `E-RESERVED`（已于满足后改名 accepted）。
 
-## 11. 需要 owner 拍板的提案点（不能从 #9 / #21 推导）
+## 11. owner 拍板的提案点（2026-12-20 已确认 D1–D6 推荐默认）
 
-以下均已在本 ADR 给出明确建议，但并非 #9 / #21 已决定；owner 不确认前本 ADR 不升为 accepted，也不应开始实现：
+以下提案均已由 owner 于 2026-12-20 确认采用推荐默认值（D1–D6）；保留在此作为决策记录：
 
 1. **注入槽**：采用 data-first（自由/静态函数第一个位置参数、实例方法接收者）。备选是末参数/部分应用；本提案不采用。
 2. **限定名的双重解析**：实例成员走接收者（`x |> List.distinct` = `x.distinct()`），静态/模块函数走第一参数（`x |> Math.abs` = `Math.abs(x)`）；属性拒绝。需要一个所有者确认这是否符合“右侧必须能接受参数”的边界。

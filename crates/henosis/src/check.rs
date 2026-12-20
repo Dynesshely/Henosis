@@ -103,8 +103,10 @@ pub enum CheckCode {
     IfBranchMixed,
     /// 两支都是 Unit 的 if 出现在了需要值的位置
     IfBranchUnitValue,
-    /// `view` / `|>` 是保留语法，尚未实现（issue #9）
+    /// `view` 是保留语法，尚未实现（issue #9）
     ReservedSyntax,
+    /// `|>` 右侧不是合法的调用目标（ADR 0041）
+    PipeTarget,
 }
 
 impl CheckCode {
@@ -141,6 +143,7 @@ impl CheckCode {
             CheckCode::IfBranchMixed => "E-IF-BRANCH",
             CheckCode::IfBranchUnitValue => "E-IF-UNIT-VALUE",
             CheckCode::ReservedSyntax => "E-RESERVED",
+            CheckCode::PipeTarget => "E-PIPE-TARGET",
         }
     }
 }
@@ -349,7 +352,50 @@ fn ty_of_expr(
     }
 }
 
+/// 把命名宏的定义体剪掉（保留 `Macro` 声明节点本身）。
+///
+/// 理由见 `check` 里的注释：宏模板在展开前没有形参绑定，任何基于当前作用域
+/// 的检查都只会误报。展开后的片段由 eval / lower 的 `sugar_with_program` 处理。
+///
+/// `comptime fn …` 也被解析成 `Macro`（text 是 `fn`），但它是**构建期函数**而不是
+/// 语法模板：它有自己的形参绑定，仍按原有语义检查（`basic/17-metaprogramming` 的
+/// KNOWN_CHECK_GAPS 就是这么来的）。
+fn prune_macro_templates(node: &Node) -> Node {
+    let is_template = node.kind == NodeKind::Macro
+        && node
+            .text
+            .as_deref()
+            .is_some_and(|text| !matches!(text, "fn" | "function"));
+    if is_template {
+        let mut out = node.clone();
+        out.children.clear();
+        return out;
+    }
+    let mut out = node.clone();
+    out.children = node.children.iter().map(prune_macro_templates).collect();
+    out
+}
+
 pub fn check(root: &Node, table: &SymbolTable) -> Vec<CheckError> {
+    // ADR 0041：管道在共享前端糖化成普通 Call；check / eval / lower 都只消费这一份改写。
+    let (sugared, pipe_errors) = crate::pipe::sugar(root, table);
+    // 命名宏的定义体是**模板**：形参（`e`）在这里没有绑定，宏体内的调用 / 成员
+    // 也没有可检查的实参类型。展开前对它做语义检查只会误报（`e |> add(3)` 的
+    // `add(3)` 会被当成真调用）。这里只保留声明节点本身，交给展开后的二次糖化。
+    let sugared = prune_macro_templates(&sugared);
+    let root = &sugared;
+    let mut errors: Vec<CheckError> = pipe_errors
+        .into_iter()
+        .map(|error| CheckError {
+            start: error.start,
+            end: error.end,
+            code: match error.kind {
+                crate::pipe::PipeErrorKind::Arity => CheckCode::Arity,
+                crate::pipe::PipeErrorKind::Target => CheckCode::PipeTarget,
+            },
+            message: error.message,
+        })
+        .collect();
     let resolution = resolve(root, table);
     let (vars, fns, is_a) = build_env(root);
     let mut question_errors = Vec::new();
@@ -357,7 +403,6 @@ pub fn check(root: &Node, table: &SymbolTable) -> Vec<CheckError> {
     let types = build_types(root);
     let vars = infer_bindings(root, &types);
     let pattern_bindings = collect_pattern_bindings(root);
-    let mut errors = Vec::new();
     let extends = collect_extends(root);
     walk(
         root,
@@ -723,10 +768,9 @@ pub fn pre_lower_errors(root: &Node) -> Vec<CheckError> {
     errors
 }
 
-/// `view` / `|>` 在 2026-12-19 的决定（issue #9）中保持为**保留语法**：
+/// `view` 在 2026-12-19 的决定（issue #9）中保持为**保留语法**：
 /// 语法仍可解析，但尚未实现；任何执行/构建路径都必须明确报错，不能静默跳过。
-pub const RESERVED_PIPE_MESSAGE: &str =
-    "`|>` 是保留语法，尚未实现（见 docs/roadmap.md 的「剩余缺口」/ issue #9）";
+/// `|>` 已按 ADR 0041 落地（共享前端糖化），不再是保留语法。
 pub const RESERVED_VIEW_MESSAGE: &str =
     "`view` 是保留语法，尚未实现（见 docs/roadmap.md 的「剩余缺口」/ issue #9）";
 
@@ -735,7 +779,6 @@ pub const RESERVED_VIEW_MESSAGE: &str =
 pub fn reserved_syntax_errors(root: &Node) -> Vec<CheckError> {
     fn walk(node: &Node, errors: &mut Vec<CheckError>) {
         let message = match node.kind {
-            NodeKind::Binary if node.text.as_deref() == Some("|>") => Some(RESERVED_PIPE_MESSAGE),
             NodeKind::View => Some(RESERVED_VIEW_MESSAGE),
             _ => None,
         };
@@ -929,9 +972,9 @@ fn stmt_yields_unit(stmt: &Node, void_names: &HashSet<String>) -> bool {
 }
 
 #[derive(Debug, Default)]
-struct TypeInfo {
-    fields: Vec<String>,
-    methods: Vec<String>,
+pub(crate) struct TypeInfo {
+    pub(crate) fields: Vec<String>,
+    pub(crate) methods: Vec<String>,
 }
 
 /// 子类 → 直接父类（`class B extends A`）。
@@ -981,7 +1024,7 @@ fn extends_chain(start: &str, extends: &HashMap<String, String>) -> Vec<String> 
     chain
 }
 
-fn build_types(root: &Node) -> HashMap<String, TypeInfo> {
+pub(crate) fn build_types(root: &Node) -> HashMap<String, TypeInfo> {
     let mut types = HashMap::new();
     fn walk(node: &Node, types: &mut HashMap<String, TypeInfo>) {
         if matches!(
@@ -1979,6 +2022,101 @@ pub fn find_fn<'a>(root: &'a Node, table: &SymbolTable, target: usize) -> Option
     search(root, start)
 }
 
+/// 符号表里 `start` 对应的 `Decl` 节点（`let` / `var` / `const`）。
+fn find_decl<'a>(root: &'a Node, start: usize) -> Option<&'a Node> {
+    fn search<'a>(node: &'a Node, start: usize) -> Option<&'a Node> {
+        if node.kind == NodeKind::Decl && node.start == start {
+            return Some(node);
+        }
+        for child in &node.children {
+            if let Some(found) = search(child, start) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    search(root, start)
+}
+
+/// 这个绑定在程序里有没有被重新赋值（`var g = f` 后 `g = g2`）。
+///
+/// 有的话初值签名就不是调用点的真实签名，闭包元数检查必须放弃，不能误杀。
+fn binding_is_reassigned(root: &Node, resolution: &Resolution, target: usize) -> bool {
+    fn walk(node: &Node, resolution: &Resolution, target: usize) -> bool {
+        if node.kind == NodeKind::Binary
+            && node
+                .text
+                .as_deref()
+                .is_some_and(|text| matches!(text, "=" | "+=" | "-=" | "*=" | "/=" | "%="))
+        {
+            if let Some(lhs) = node.children.first()
+                && lhs.kind == NodeKind::Name
+                && resolution
+                    .resolved
+                    .iter()
+                    .any(|entry| entry.start == lhs.start && entry.target == target)
+            {
+                return true;
+            }
+        }
+        node.children
+            .iter()
+            .any(|child| walk(child, resolution, target))
+    }
+    walk(root, resolution, target)
+}
+
+/// 可调用绑定（`let g = add` / `let g = x => …`）的签名。
+///
+/// 只认两种**形状确定**的初值：lambda、以及指向唯一函数声明的裸名字。
+/// 其余（条件表达式、成员、调用结果…）返回 None——推不出来就交回原有行为，不猜。
+fn closure_binding_signature(
+    root: &Node,
+    table: &SymbolTable,
+    resolution: &Resolution,
+    target: usize,
+) -> Option<Signature> {
+    let symbol = table.symbols.get(target)?;
+    if symbol.kind != "binding" {
+        return None;
+    }
+    let decl = find_decl(root, symbol.start)?;
+    let value = decl.children.last()?;
+    // 可变绑定后面可能被重新赋成另一个函数：拿初值签名做元数检查会误杀。
+    if binding_is_reassigned(root, resolution, target) {
+        return None;
+    }
+    match value.kind {
+        NodeKind::Lambda => Some(signature_of(value)),
+        NodeKind::Name => {
+            let referenced = resolution
+                .resolved
+                .iter()
+                .find(|entry| entry.start == value.start)?
+                .target;
+            if table.symbols.get(referenced)?.kind != "fn" {
+                return None;
+            }
+            // 重载函数不能当值（eval 的 function_value 已明确拒绝）；这里也不猜哪个签名。
+            let referenced_symbol = &table.symbols[referenced];
+            let overloads = table
+                .symbols
+                .iter()
+                .filter(|symbol| {
+                    symbol.kind == "fn"
+                        && symbol.scope == referenced_symbol.scope
+                        && crate::overload::same_fn_name(&symbol.name, &referenced_symbol.name)
+                })
+                .count();
+            if overloads > 1 {
+                return None;
+            }
+            find_fn(root, table, referenced).map(signature_of)
+        }
+        _ => None,
+    }
+}
+
 fn check_call(
     call: &Node,
     root: &Node,
@@ -2003,28 +2141,55 @@ fn check_call(
     else {
         return;
     };
-    if table.symbols[target].kind != "fn" {
-        return;
-    }
-    // 重载：实参能不能对上由 overload::resolve 统一判定（参数个数也含在决议里），
-    // 这里只对「只有一个同名声明」的情况做原有的具名实参 / 个数检查。
-    {
-        let scope = table.symbols[target].scope;
-        let declarations = table
+    // 内建 net 构造器（Tls / HeaderEntry / Request / Response / Url / Header / NetError）
+    // 优先于同名值绑定：eval 的 `net::constructor_fields` 分支只要没有同名
+    // class / record 就按构造器装配字段，不把它当闭包调用。这里必须同口径，
+    // 否则文件后部的 `let Tls = (x) => …` 会让较早的 `Tls(.pinned, serverName: …)`
+    // 被误报成闭包实参错误（net_constructor_argument_edges_run_three_way）。
+    if crate::net::constructor_fields(name).is_some()
+        && !table
             .symbols
             .iter()
-            .filter(|s| {
-                s.kind == "fn"
-                    && s.scope == scope
-                    && crate::overload::same_fn_name(&s.name, name)
-            })
-            .count();
-        if declarations > 1 {
+            .any(|symbol| matches!(symbol.kind, "class" | "record") && symbol.name == name)
+    {
+        return;
+    }
+    // 调用目标可以是函数，也可以是**装着可调用闭包 / 函数值的绑定**（`let g = add`）。
+    // 后者此前直接 return：`g(1)` 的实参个数从不在 check 报，直到解释器 / 下降期才炸。
+    let signature = if table.symbols[target].kind == "fn" {
+        // 重载：实参能不能对上由 overload::resolve 统一判定（参数个数也含在决议里），
+        // 这里只对「只有一个同名声明」的情况做原有的具名实参 / 个数检查。
+        {
+            let scope = table.symbols[target].scope;
+            let declarations = table
+                .symbols
+                .iter()
+                .filter(|s| {
+                    s.kind == "fn"
+                        && s.scope == scope
+                        && crate::overload::same_fn_name(&s.name, name)
+                })
+                .count();
+            if declarations > 1 {
+                return;
+            }
+        }
+        let Some(fn_node) = find_fn(root, table, target) else { return };
+        signature_of(fn_node)
+    } else if table.symbols[target].kind == "binding" {
+        // 定义顺序：**后声明**的同名绑定不能反过来影响较早的调用点。
+        // symbols::resolve 在同一作用域取最后一条声明，不在这里按调用位置截断的话，
+        // 文件后部的 `let Tls = …` / `let g = …` 会把前面的调用错误地算成闭包调用。
+        if table.symbols[target].start > call.start {
             return;
         }
-    }
-    let Some(fn_node) = find_fn(root, table, target) else { return };
-    let signature = signature_of(fn_node);
+        let Some(signature) = closure_binding_signature(root, table, resolution, target) else {
+            return;
+        };
+        signature
+    } else {
+        return;
+    };
 
     let args: Vec<&Node> = call
         .children
@@ -3100,8 +3265,18 @@ pub struct InferredType {
 ///    其余情况不往外爬——否则 `u` 会显示成 `u.name` 的类型，那是错的；
 /// 4. **整棵树都能确定才返回**（`is_concrete`）：`List<?>` 这种半成品是噪音，宁可不说。
 pub fn type_at(src: &str, parsed: &ParseResult, byte: usize) -> Option<InferredType> {
-    let typer = CallTyper::for_analysis(&parsed.root);
-    type_at_with_typer(src, parsed, byte, &typer)
+    // 管道糖化后的树才是类型推断看得见的形状（与 LSP 的 DocAnalysis::pipe_parsed 同源）。
+    let table = crate::symbols::collect(&parsed.root);
+    let (root, _) = crate::pipe::sugar(&parsed.root, &table);
+    let sugared = ParseResult {
+        root,
+        diags: parsed.diags.clone(),
+        tokens: parsed.tokens.clone(),
+        src_len: parsed.src_len,
+        stats: parsed.stats,
+    };
+    let typer = CallTyper::for_analysis(&sugared.root);
+    type_at_with_typer(src, &sugared, byte, &typer)
 }
 
 /// 与 [`type_at`] 同一套定位，但环境由调用方给（通常是 `DocAnalysis` 里缓存的那一份）。
@@ -6541,19 +6716,189 @@ mod missing_return_type_tests {
         );
     }
 
+    // ---- `|>` 管道（ADR 0041）----
+    //
+    // 合法管道不再报 E-RESERVED；RHS 不是调用目标时由共享糖化阶段报 E-PIPE-TARGET。
+    // 注入后的实参错误复用既有诊断（E-ARITY / E-PARAM-NAME / 类型不匹配）。
+
     #[test]
-    fn reserved_pipe_has_dedicated_error() {
-        let found = errors_of("print(1 |> 2)\n");
+    fn pipe_is_no_longer_reserved() {
+        let found = errors_of("fn twice(x: Integer) -> Integer => x * 2\nprint(5 |> twice)\n");
+        assert!(found.iter().all(|e| e.code != CheckCode::ReservedSyntax), "{found:?}");
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn pipe_accepts_data_first_function_and_named_arg() {
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nprint(5 |> add(2))\nprint(5 |> add(b: 2))\n";
+        let found = errors_of(src);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn pipe_accepts_namespace_instance_static_and_lambda_args() {
+        let cases = [
+            "print([3, 1, 3, 2] |> List.distinct)\n",
+            "print([1, 2] |> List.get(0))\n",
+            "print([1, 2, 3] |> List.map(x => x * 2))\n",
+            "let s: String = \" x \"\nprint(s |> String.trim)\n",
+            "let x: Integer = -3\nprint(x |> Math.abs)\n",
+            "let xs: List<Integer> = [1, 2]\nlet ys: List<Integer> = xs |> List.distinct\n",
+            "fn f(a: Integer, b: Integer) -> Integer => a + b\nprint(1 |> f(2) |> f(3))\n",
+        ];
+        for src in &cases {
+            let found = errors_of(src);
+            assert!(found.is_empty(), "{src:?} 应当合法：{found:?}");
+        }
+    }
+
+    #[test]
+    fn pipe_rejects_non_target_rhs_with_pipe_target() {
+        for src in [
+            "print(1 |> 2)\n",
+            "fn f(x: Integer) -> Integer => x\nfn g(x: Integer) -> Integer => x\nprint(5 |> (f or g))\n",
+            "print(5 |> (x => x + 1))\n",
+            "fn f(x: Integer) -> Integer => x\nprint(5 |> f + 1)\n",
+            "print([1, 2] |> List.length)\n",
+            "print([1, 2] |> List.nope)\n",
+            "fn f(x: Integer) -> Integer => x\nprint(5 |> f?)\n",
+            "let xs = [1, 2]\nprint(5 |> xs.length)\n",
+        ] {
+            let found = errors_of(src);
+            assert!(
+                found.iter().any(|e| e.code == CheckCode::PipeTarget),
+                "{src:?} 必须报 E-PIPE-TARGET：{found:?}"
+            );
+            assert!(
+                found.iter().all(|e| e.code == CheckCode::PipeTarget),
+                "{src:?} 不应叠加其它错误：{found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pipe_reuses_arity_and_argument_diagnostics() {
+        // 右侧不能接受注入的参数：既有 E-ARITY。
+        let found = errors_of("fn seed() -> Integer => 1\nprint(5 |> seed)\n");
+        assert!(found.iter().any(|e| e.code == CheckCode::Arity), "{found:?}");
+        let found = errors_of("fn f(a: Integer) -> Integer => a\nprint(5 |> f(1))\n");
+        assert!(found.iter().any(|e| e.code == CheckCode::Arity), "{found:?}");
+        // 命名实参撞上注入的第一个位置实参：重复绑定，不是静默覆盖。
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nprint(5 |> add(a: 1))\n";
+        let found = errors_of(src);
         assert!(
-            found.iter().any(|e| e.code == CheckCode::ReservedSyntax),
-            "|> 必须报 E-RESERVED：{found:?}"
+            found.iter().any(|e| e.code == CheckCode::Arity && e.message.contains("被赋值了两次")),
+            "{found:?}"
         );
+        // 实例方法显式实参按方法实参处理：注入的是接收者，不是第一形参。
+        let found = errors_of("print([1, 2] |> List.distinct(1))\n");
+        assert!(found.iter().any(|e| e.code == CheckCode::Arity), "{found:?}");
+    }
+
+    #[test]
+    fn pipe_receiver_type_is_checked_by_ordinary_member_rules() {
+        let found = errors_of("let x: Integer = 1\nprint(x |> List.distinct)\n");
+        assert!(found.iter().any(|e| e.message.contains("类型 Integer 没有成员 distinct")), "{found:?}");
+    }
+
+    #[test]
+    fn pipe_does_not_unwrap_result_or_nullable() {
+        let src = "fn f(x: Integer) -> Integer => x\nlet a: Integer? = null\nprint(a |> f)\n";
+        let found = errors_of(src);
+        assert!(found.iter().any(|e| e.code == CheckCode::ArgTypeMismatch), "{found:?}");
+        let src = "fn f(x: Integer) -> Integer => x\nfn g() -> Result<Integer, Text> => Ok(1)\nprint(g() |> f)\n";
+        let found = errors_of(src);
+        assert!(found.iter().any(|e| e.code == CheckCode::ArgTypeMismatch), "{found:?}");
+    }
+
+    #[test]
+    fn pipe_accepts_closure_binding_and_user_type_instance_method() {
+        let src = "fn twice(x: Integer) -> Integer => x * 2\nlet g = twice\nprint(5 |> g)\n";
+        let found = errors_of(src);
+        assert!(found.is_empty(), "{found:?}");
+        let src = "class Box(let v: Integer) {\n    fn add(k: Integer) -> Integer => v + k\n}\nlet b = Box(v: 5)\nprint(b |> Box.add(2))\n";
+        let found = errors_of(src);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn pipe_closure_binding_arity_is_checked() {
+        // `let g = twice`（单形参）后写 `g(1)`：注入后是两个实参，必须报 E-ARITY。
+        let src = "fn twice(x: Integer) -> Integer => x * 2\nlet g = twice\nprint(5 |> g(1))\n";
+        let found = errors_of(src);
         assert!(
-            found
-                .iter()
-                .any(|e| e.message.contains("保留语法") && e.message.contains("|>")),
-            "|> 的文案必须说明是保留语法：{found:?}"
+            found.iter().any(|e| e.code == CheckCode::Arity && e.message.contains("实参过多")),
+            "{found:?}"
         );
+        // 合法的闭包绑定元数仍然放行（`let add(a,b)` + `x |> add(2)`）。
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nlet g = add\nprint(5 |> g(2))\n";
+        let found = errors_of(src);
+        assert!(found.is_empty(), "{found:?}");
+        // `var` 绑定后面被重新赋值：初值签名不再可信，元数检查必须放弃（不误杀）。
+        let src = "fn twice(x: Integer) -> Integer => x * 2\nfn add(a: Integer, b: Integer) -> Integer => a + b\nvar g = twice\ng = add\nprint(5 |> g(2))\n";
+        let found = errors_of(src);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn closure_binding_arity_respects_definition_order_and_net_constructors() {
+        // 文件后部的同名 let 不能反过来把前面调用解析成闭包；
+        // 内建 net 构造器优先于同名值绑定（与 eval 的 constructor_fields 同口径）。
+        let src = "print(HeaderEntry(value: \"v\", name: \"n\"))\nprint(Tls(.pinned, serverName: \"x\"))\nlet Tls = (x) => x + 1\nlet HeaderEntry = (x) => x - 1\n";
+        let found = errors_of(src);
+        assert!(found.is_empty(), "{found:?}");
+        // 较早的同名普通调用同样不被后面的同名 let 影响（旧逻辑会报闭包实参过少）。
+        let src = "print(helper())\nlet helper = (x) => x + 1\n";
+        let found = errors_of(src);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn pipe_stdlib_callback_arity_is_not_mistaken_for_a_default() {
+        // `=>` 是函数类型箭头，不是默认值：`List.map` 的回调必填。
+        for src in [
+            "print([1, 2] |> List.map())\n",
+            "print([1, 2] |> List.filter())\n",
+            "print([1, 2] |> List.fold(0))\n",
+        ] {
+            let found = errors_of(src);
+            assert!(
+                found.iter().any(|e| e.code == CheckCode::Arity && e.message.contains("实参过少")),
+                "{src:?} 必须报 E-ARITY：{found:?}"
+            );
+        }
+        // 合法写法不能被误杀。
+        let src = "print([1, 2] |> List.map(x => x * 2))\nprint([1, 2] |> List.fold(0, (a, x) => a + x))\n";
+        let found = errors_of(src);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn pipe_rejects_lhs_question_and_optional_member_syntax() {
+        let src = "fn f(x: Integer) -> Integer => x\nfn g() -> Integer? => 7\nprint(g()? |> f)\n";
+        let found = errors_of(src);
+        assert!(
+            found.iter().any(|e| e.code == CheckCode::PipeTarget && e.message.contains("左侧")),
+            "{found:?}"
+        );
+        for src in ["print(5 |> Math?.abs)\n", "print([1] |> List?.distinct)\n"] {
+            let found = errors_of(src);
+            assert!(
+                found.iter().any(|e| e.code == CheckCode::PipeTarget && e.message.contains("可选成员")),
+                "{src:?} 必须拒绝可选成员：{found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pipe_inside_macro_template_is_not_checked_against_macro_parameters() {
+        // 宏模板里的 `e` 是占位符：提前糖化成 `e.distinct()` 会被成员检查当成普通变量。
+        let src = "macro distinctit(e) {\n    e |> List.distinct\n}\nprint($$distinctit([1, 2, 2])$$)\n";
+        let found = errors_of(src);
+        assert!(found.is_empty(), "{found:?}");
+        let src = "class Box(let v: Integer) {\n    fn add(k: Integer) -> Integer => v + k\n}\nmacro boxadd(e) {\n    e |> Box.add(2)\n}\nprint($$boxadd(Box(v: 5))$$)\n";
+        let found = errors_of(src);
+        assert!(found.is_empty(), "{found:?}");
     }
 
     #[test]

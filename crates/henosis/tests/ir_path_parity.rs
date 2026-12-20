@@ -110,6 +110,7 @@ const COVERED: &[&str] = &[
     // 只是多了一次「把被匹配值绑到槽」。C 侧原先在这里报「尚未支持该分支模式」，
     // 而解释器一直在跑——同一份程序两条腿两种行为。
     "65-bare-name-bind.henosis",
+    "66-pipeline.henosis",
 ];
 
 fn runnable(name: &str) -> Option<String> {

@@ -464,6 +464,10 @@ pub fn complete_at(text: &str, offset: usize) -> Vec<Item> {
     if let Some(items) = ctx.dot_context() {
         return items;
     }
+    // ADR 0041 §9：`|>` 右侧只列可调用的调用目标（不倾倒关键字 / 任意值变量）。
+    if ctx.after_pipe() {
+        return ctx.identifiers();
+    }
     if let Some(items) = ctx.decorator_context() {
         return items;
     }
@@ -1559,27 +1563,92 @@ impl<'a> Ctx<'a> {
     }
 
     fn members(&self, dot: usize) -> Vec<Item> {
-        if let Some((owner, namespace)) = self.std_namespace_before(dot) {
-            return self.std_namespace_items(&owner, &namespace);
-        }
-        let receiver = self.receiver(dot - 1);
-        match receiver {
-            Recv::Type(name) => {
-                if let Some(body) = self.types.get(&name) {
-                    self.member_items(&name, body, false)
-                } else {
-                    self.std_member_items(&name)
+        let mut items = if let Some((owner, namespace)) = self.std_namespace_before(dot) {
+            self.std_namespace_items(&owner, &namespace)
+        } else {
+            let receiver = self.receiver(dot - 1);
+            match receiver {
+                Recv::Type(name) => {
+                    if let Some(body) = self.types.get(&name) {
+                        self.member_items(&name, body, false)
+                    } else {
+                        self.std_member_items(&name)
+                    }
                 }
-            }
-            Recv::Name(name) => match self.type_by_normalized(&name) {
-                Some(type_name) => match self.types.get(&type_name) {
-                    Some(body) => self.member_items(&type_name, body, false),
+                Recv::Name(name) => match self.type_by_normalized(&name) {
+                    Some(type_name) => match self.types.get(&type_name) {
+                        Some(body) => self.member_items(&type_name, body, false),
+                        None => self.all_members_guess(),
+                    },
                     None => self.all_members_guess(),
                 },
-                None => self.all_members_guess(),
-            },
-            Recv::Unknown => self.all_members_guess(),
+                Recv::Unknown => self.all_members_guess(),
+            }
+        };
+        // ADR 0041 §9：`x |> List.` 之后只列可调用的成员（排除属性 / 常量）。
+        if self.pipe_qualified_root(dot) {
+            items.retain(|item| is_callable_kind(item.kind));
         }
+        items
+    }
+
+    /// 这个点号前的限定名链的根是不是紧接在 `|>` 之后（管道步骤的限定目标）。
+    fn pipe_qualified_root(&self, dot: usize) -> bool {
+        let Some(mut index) = dot.checked_sub(1) else {
+            return false;
+        };
+        if !matches!(self.tokens[index].kind, TokenKind::Ident | TokenKind::Backtick) {
+            return false;
+        }
+        while index >= 2
+            && self.is_punct(index - 1, ".")
+            && matches!(self.tokens[index - 2].kind, TokenKind::Ident | TokenKind::Backtick)
+        {
+            index -= 2;
+        }
+        index >= 1 && self.is_punct(index - 1, "|>")
+    }
+
+    /// 光标是否正处在 `|>` 右侧调用目标的起始处（直接跟在 `|>` 后）。
+    fn after_pipe(&self) -> bool {
+        let mut index = self.prev;
+        while let Some(i) = index {
+            if self.tokens[i].kind == TokenKind::Newline {
+                index = i.checked_sub(1);
+                continue;
+            }
+            return self.is_punct(i, "|>");
+        }
+        false
+    }
+
+    /// 可作为管道步骤的局部闭包绑定（`let g = add` / `let g = x => ...`）。
+    fn callable_binding_names(&self) -> HashSet<String> {
+        fn walk(node: &Node, fns: &HashSet<String>, out: &mut HashSet<String>) {
+            if node.kind == NodeKind::Decl {
+                if let (Some(name), Some(value)) = (&node.text, node.children.last()) {
+                    if value.kind == NodeKind::Lambda
+                        || (value.kind == NodeKind::Name
+                            && value.text.as_deref().is_some_and(|n| fns.contains(n)))
+                    {
+                        out.insert(name.clone());
+                    }
+                }
+            }
+            for child in &node.children {
+                walk(child, fns, out);
+            }
+        }
+        let fns: HashSet<String> = self
+            .table
+            .symbols
+            .iter()
+            .filter(|s| s.kind == "fn")
+            .map(|s| crate::overload::canonical_fn_name(&s.name))
+            .collect();
+        let mut out = HashSet::new();
+        walk(&self.parsed.root, &fns, &mut out);
+        out
     }
 
     /// 标准库门面成员：来自 docs/stdlib 的函数表（构建期生成，运行时零解析）。
@@ -2634,10 +2703,19 @@ impl<'a> Ctx<'a> {
         let empty_prefix = self.prefix.is_empty();
         let mut candidates: Vec<(Layer, RawItem)> = Vec::new();
 
+        let pipe = self.after_pipe();
+        let callable_bindings = if pipe { self.callable_binding_names() } else { HashSet::new() };
         for symbol in &self.table.symbols {
             let name = strip_backticks(&symbol.name).to_string();
             if name.is_empty() {
                 continue;
+            }
+            if pipe {
+                let callable_symbol = matches!(symbol.kind, "fn" | "import" | "class" | "record" | "interface" | "type")
+                    || (symbol.kind == "binding" && callable_bindings.contains(&name));
+                if !callable_symbol {
+                    continue;
+                }
             }
             if name.starts_with("prv_") && !chain.contains(&symbol.scope) {
                 continue;
@@ -2659,7 +2737,7 @@ impl<'a> Ctx<'a> {
             } else {
                 continue;
             };
-            if empty_prefix && !matches!(layer, Layer::Local | Layer::Param) {
+            if empty_prefix && !pipe && !matches!(layer, Layer::Local | Layer::Param) {
                 continue;
             }
             let (kind, foldable) = item_kind(symbol.kind, &layer);
@@ -2705,6 +2783,9 @@ impl<'a> Ctx<'a> {
             let mut std_names: Vec<&(&str, &str, u8)> = STD_NAMES.iter().collect();
             std_names.sort_by(|a, b| a.0.cmp(b.0));
             for (i, (name, module, kind)) in std_names.into_iter().enumerate() {
+                if pipe && !matches!(*kind, KIND_CLASS | KIND_INTERFACE) {
+                    continue;
+                }
                 let Some(quality) = prefix_quality(name, &self.prefix, false) else {
                     continue;
                 };
@@ -2830,6 +2911,11 @@ impl<'a> Ctx<'a> {
         let _ = kind;
         symbol.kind.to_string()
     }
+}
+
+/// 可调用的补全种类：管道右侧只接受这些（属性 / 常量 / 命名空间不算）。
+fn is_callable_kind(kind: u8) -> bool {
+    matches!(kind, KIND_FUNCTION | KIND_METHOD)
 }
 
 fn item_kind(symbol_kind: &str, layer: &Layer) -> (u8, bool) {
@@ -4293,6 +4379,33 @@ mod tests {
         assert!(complete_at(comment, 6).is_empty());
         let string = "let s = \"whil\"\n";
         assert!(complete_at(string, 13).is_empty());
+    }
+
+    // ---- `|>` 管道右侧的调用目标补全（ADR 0041 §9）----
+
+    #[test]
+    fn pipe_rhs_lists_only_callable_targets() {
+        let src = "fn twice(x: Integer) -> Integer => x * 2\nlet only_value = 1\nlet g = twice\nprint(5 |> ";
+        let items = after(src, "5 |> ");
+        let found = labels(&items);
+        assert!(found.iter().any(|l| l.starts_with("twice")), "自由函数应出现：{found:?}");
+        assert!(found.iter().any(|l| l == "g"), "可调用闭包绑定应出现：{found:?}");
+        assert!(!found.iter().any(|l| l == "only_value"), "普通值变量不该出现：{found:?}");
+        assert!(!found.iter().any(|l| l == "if" || l == "let"), "关键字不该出现：{found:?}");
+    }
+
+    #[test]
+    fn pipe_rhs_dot_filters_out_properties() {
+        let src = "print([1, 2] |> List.";
+        let items = after(src, "List.");
+        let found = labels(&items);
+        assert!(found.iter().any(|l| l == "distinct"), "实例方法应出现：{found:?}");
+        assert!(!found.iter().any(|l| l == "length"), "属性 length 不该出现：{found:?}");
+        let src = "print(5 |> Math.";
+        let items = after(src, "Math.");
+        let found = labels(&items);
+        assert!(found.iter().any(|l| l == "abs"), "静态函数应出现：{found:?}");
+        assert!(!found.iter().any(|l| l == "Constants"), "命名空间/常量不该出现：{found:?}");
     }
 }
 

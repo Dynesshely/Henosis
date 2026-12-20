@@ -299,6 +299,8 @@ fn collect_names_in_unit(unit: &Node, inherited: &HashSet<&str>, out: &mut Vec<S
 pub struct Lowerer<'a> {
     src: &'a str,
     tokens: &'a [Token],
+    /// 整份程序（糖化后）的 AST 根：宏展开后再糖化时要用它找用户类型方法。
+    program_root: Option<&'a Node>,
     scopes: Vec<HashMap<String, SymbolId>>,
     next_symbol: u32,
     /// 已下降的闭包（`ClosureId` 是这里的下标）。
@@ -515,10 +517,11 @@ impl<'a> Lowerer<'a> {
     }
 
     /// 带 AST 根节点的构造：重载名编码要用它建 `Overloads` / `CallTyper`。
-    pub fn new_with_root(src: &'a str, tokens: &'a [Token], root: Option<&crate::parser::Node>) -> Self {
+    pub fn new_with_root(src: &'a str, tokens: &'a [Token], root: Option<&'a crate::parser::Node>) -> Self {
         Self {
             src,
             tokens,
+            program_root: root,
             scopes: vec![HashMap::new()],
             next_symbol: 0,
             closures: Vec::new(),
@@ -3092,9 +3095,6 @@ impl<'a> Lowerer<'a> {
                 }
                 let op = match Self::binop_of(&op_text) {
                     Some(op) => op,
-                    None if op_text == "|>" => {
-                        return Err(self.err(node, crate::check::RESERVED_PIPE_MESSAGE));
-                    }
                     None => return Err(self.err(node, format!("未知二元运算符 {op_text}"))),
                 };
                 let left = node
@@ -3192,6 +3192,24 @@ impl<'a> Lowerer<'a> {
                 self.macro_seq += 1;
                 let expanded = crate::meta::expand(&definition, &actual, &format!("___macro{}", self.macro_seq))
                     .map_err(|message| self.err(node, message))?;
+                // ADR 0041 §8.6：宏展开产出的 `|>` 必须再经过同一糖化路径；类型 / 导入别名
+                // 上下文取**整个程序**，展开片段自己看不到顶层类型与 import。
+                let program = self.program_root.unwrap_or(&expanded);
+                let (expanded, pipe_errors) = crate::pipe::sugar_with_program(
+                    &expanded,
+                    program,
+                    &crate::symbols::SymbolTable::default(),
+                );
+                if let Some(error) = pipe_errors.first() {
+                    let offending = Node {
+                        kind: NodeKind::Binary,
+                        start: error.start,
+                        end: error.end,
+                        text: Some("|>".to_string()),
+                        children: Vec::new(),
+                    };
+                    return Err(self.err(&offending, error.message.clone()));
+                }
                 self.lower_value(&expanded)
             }
             // `comptime { expr }`：同一次运行内只求值一次并缓存（0026）。
@@ -6148,6 +6166,11 @@ impl<'a> Lowerer<'a> {
 ///    不必（也不该）在 `ir_to_c` / `ir_to_llvm` 里各抄一遍。
 pub fn lower_source(src: &str) -> R<Mir> {
     let parsed = crate::parser::parse(src);
+    // ADR 0041：共享前端糖化。lower 只消费普通 Call，不认识 `|>`。
+    let (parsed, pipe_errors) = crate::pipe::sugar_parse(parsed);
+    if let Some(error) = pipe_errors.first() {
+        return Err(check_error_at(src, &parsed.tokens, error.start, error.message.clone()));
+    }
     check_before_lowering(src, &parsed.tokens, &parsed.root)?;
     // 重载名编码要用 AST 上的签名信息（`Overloads` 按节点起始 token 索引），
     // 所以在构造时挂上——与两个原生后端同一份实现，不另造规则。

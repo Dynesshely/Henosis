@@ -22,7 +22,7 @@ The project is a **working prototype with three execution paths**. Lexer, parser
 
 | Path | What it is | Coverage |
 |---|---|---|
-| Interpreter | the semantic definition | all 65 runnable examples (the `.out` files) |
+| Interpreter | the semantic definition | all 66 runnable examples (the `.out` files) |
 | C backend | proves the semantics are portable | see `crates/henosis/tests/ir_path_parity.rs` |
 | LLVM backend | the optimisation route | see `crates/henosis/tests/ir_to_llvm_coverage.rs` |
 
@@ -31,7 +31,7 @@ The project is a **working prototype with three execution paths**. Lexer, parser
 ## Why a new language
 
 - **One way to do a thing.** A closed library surface is cheaper to learn than five competing idioms for the same job.
-- **Declarative direction.** `record` and chains are implemented today. `view` and `|>` are **reserved syntax**: parsed, but not implemented yet (see `docs/roadmap.md` known gaps and issue #9).
+- **Declarative direction.** `record`, chains and the `|>` pipeline (ADR 0041) are implemented today. `view` is still **reserved syntax**: parsed, but not implemented yet (see `docs/roadmap.md` known gaps and issue #9).
 - **Failure is a value.** `Result` and `T?`, with no `unwrap` and no exceptions — the compiler will not let you skip handling it.
 - **Machine-checkable by construction.** The examples are the specification and formatting is enforced, so tooling can reason about source code instead of guessing.
 
@@ -95,7 +95,7 @@ switch Integer.parse("42") {
 ## How to contribute
 
 - **Read the decisions first.** Every syntax rule has an ADR in `docs/decisions/` explaining why it exists; proposals without that context are hard to evaluate.
-- **Executable examples are the specification.** A syntax change is accepted only when the 65 runnable programs still pass. `examples/` also contains syntax, scenario, and benchmark samples that are not all executed:
+- **Executable examples are the specification.** A syntax change is accepted only when the 66 runnable programs still pass. `examples/` also contains syntax, scenario, and benchmark samples that are not all executed:
 
 ```bash
 cargo test

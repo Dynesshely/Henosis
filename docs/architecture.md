@@ -11,7 +11,7 @@
 | 原则 | 含义 | 落点 |
 |---|---|---|
 | 标准库即语言本体 | 安装 SDK 即覆盖主流场景 | 标准库分三层：`core` / `std` / `extra` |
-| 链式 + 声明式为主 | 表达"要什么"而不是"怎么做" | `a.b().c()`、`record`；`\|>` / `view` 是**保留语法，尚未实现**（issue #9） |
+| 链式 + 声明式为主 | 表达"要什么"而不是"怎么做" | `a.b().c()`、`record`、`\|>` 管道（[0041](decisions/0041-pipeline.md)）；`view` 仍是**保留语法，尚未实现**（issue #9） |
 | 数据与处理分离 | 复制/移动只属于数据，处理没有 | `record` 可克隆；函数是不可变代码对象 |
 | 可机器验证 | 语法要能被工具稳定解析 | 强制格式化、无分号、结构化诊断 |
 
@@ -20,12 +20,12 @@
 | 层 | 状态 |
 |---|---|
 | 语法设计 | 基线已定（`0004`），开放项见 `open-questions.md` |
-| 示例 corpus | **100 个** `.henosis`：17 basic / 5 scenarios / 2 demos / **65 runnable**（各带 `.out`）/ 8 bench / 1 network / 2 modules |
+| 示例 corpus | **101 个** `.henosis`：17 basic / 5 scenarios / 2 demos / **66 runnable**（各带 `.out`）/ 8 bench / 1 network / 2 modules |
 | 词法器 | ✅ 无损词法，含反引号、kebab、原始字符串、最长匹配 |
 | 解析器 | ✅ 语句 + 表达式（Pratt），四项兜底计数全为 0 |
 | 格式化器 | ✅ 行级三遍对齐，幂等 |
 | 语义层 | ✅ 符号收集、名字解析、实参数目、成员访问、`?` 传播、命名空间校验 |
-| 解释器 | ✅ **65 / 65** 可运行用例（`examples/runnable`），语义权威（[0006](decisions/0006-interpreter-plan.md)） |
+| 解释器 | ✅ **66 / 66** 可运行用例（`examples/runnable`），语义权威（[0006](decisions/0006-interpreter-plan.md)） |
 | C 后端 | ✅ 不再直译 AST：由 MIR 生成，逐字节一致由 `tests/ir_path_parity.rs` 强制（[0016](decisions/0016-c-backend.md) · [0033](decisions/0033-ir.md)） |
 | LLVM 后端 | ✅ 同样走 MIR，一致性由 `tests/ir_to_llvm_coverage.rs` 强制（[0019](decisions/0019-llvm-backend.md) · [0033](decisions/0033-ir.md)） |
 | 标准库 | 🟡 15 个模块（`core` 11 + `std` 4），对应 `docs/stdlib` 的 16 篇 `.md`（另 1 篇是顶层 README）；`net` / `process` / `test` 标 🟡，`fs` 有部分成员未实现（[stdlib/](stdlib/README.md)） |
@@ -61,7 +61,7 @@ crates/henosis-rt/       原生运行时静态库（Time / JSON / regex 等）
   src/completion.rs      补全候选
   src/scan.rs            引号感知的扫描工具
   tests/corpus.rs        corpus 测试（示例即规范）
-  tests/runnable.rs      65 个可运行用例的期望输出（`examples/runnable/*.out`）
+  tests/runnable.rs      66 个可运行用例的期望输出（`examples/runnable/*.out`）
   tests/ir_path_parity.rs       新 C 路径与解释器的一致性
   tests/ir_to_llvm_coverage.rs  LLVM 路径：clang 接受 + 运行输出与 C 后端一致
   tests/native_parity.rs        三路对拍
@@ -121,7 +121,7 @@ examples/bench/          微基准（light 三后端可比，heavy 只比原生�
 
 | 路径 | 定位 | 覆盖 |
 |---|---|---|
-| 解释器 | 语义定义 | 65 / 65（`examples/runnable`） |
+| 解释器 | 语义定义 | 66 / 66（`examples/runnable`） |
 | C 后端 | 证明「语义可移植」 | 见 `tests/ir_path_parity.rs` |
 | LLVM 后端 | 优化路线 | 见 `tests/ir_to_llvm_coverage.rs` |
 

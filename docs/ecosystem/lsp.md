@@ -22,7 +22,7 @@ LSP 规定 `Position.character` 以 **UTF-16 code unit** 计。仓库内部所�
 
 | 能力 | LSP 方法 | 状态 | 说明 |
 |---|---|---|---|
-| 诊断 | `textDocument/publishDiagnostics` | ✅ 已实现 | 数据来自 `check`：实参数目、成员访问、`?` 传播、符号重复定义、保留语法 `E-RESERVED`（`view` / `|>`） |
+| 诊断 | `textDocument/publishDiagnostics` | ✅ 已实现 | 数据来自 `check`：实参数目、成员访问、`?` 传播、符号重复定义、保留语法 `E-RESERVED`（仅 `view`）、管道非法步骤 `E-PIPE-TARGET` |
 | 语义高亮 | `textDocument/semanticTokens/full` | ✅ 已实现（17 类 token） | 映射见 [semantic-tokens.md](semantic-tokens.md) |
 | 补全 | `textDocument/completion` | ✅ 基础版（声明 + 关键字） | 场景见 [completion.md](completion.md) |
 | 悬停 | `textDocument/hover` | ✅ 已实现（符号 + 内置词法 + 多词固定搭配 + 推断类型） | 详见下节「悬停的返回约定」 |

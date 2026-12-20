@@ -494,6 +494,41 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
         });
     }
 
+    // 12. `|>` 右侧的空括号（ADR 0041 §9 / D6）：`x |> f()` 与 `x |> f` 等价，
+    //     括号可以省略。只是风格提示（Warning），不影响语义；错误由 check 统一给。
+    {
+        fn walk(node: &Node, src: &str, tokens: &[crate::lexer::Token], out: &mut Vec<(usize, usize)>) {
+            if node.kind == NodeKind::Binary && node.text.as_deref() == Some("|>") {
+                if let Some(rhs) = node.children.get(1) {
+                    if rhs.kind == NodeKind::Call && rhs.children.len() == 1 {
+                        let byte = tokens.get(rhs.start).map(|t| t.start).unwrap_or(0);
+                        let end_byte = tokens
+                            .get(rhs.end.saturating_sub(1))
+                            .map(|t| t.end)
+                            .unwrap_or(byte + 1);
+                        let length = src.get(byte..end_byte).map(|s| s.chars().count()).unwrap_or(1).max(1);
+                        out.push((byte, length));
+                    }
+                }
+            }
+            for child in &node.children {
+                walk(child, src, tokens, out);
+            }
+        }
+        let mut hits = Vec::new();
+        walk(&parsed.root, src, &parsed.tokens, &mut hits);
+        for (byte, length) in hits {
+            out.push(Diagnostic {
+                line: line_of(src, byte),
+                column: column_of(src, byte),
+                length,
+                severity: Severity::Warning,
+                code: "pipe/empty-parens",
+                message: "`|>` 右侧的空括号可以省略：写成 `x |> f` / `x |> List.distinct` 即可（语义相同）".into(),
+            });
+        }
+    }
+
     out.sort_by_key(|d| (d.line, d.column));
     out
 }
@@ -1517,5 +1552,39 @@ mod tests {
 "),
             1
         );
+    }
+
+    // ---- `|>` 管道（ADR 0041）----
+
+    #[test]
+    fn lint_accepts_pipe_without_errors_or_unused_false_positives() {
+        let src = "fn twice(x: Integer) -> Integer => x * 2\nprint(5 |> twice)\nprint([3, 1, 2] |> List.distinct)\n";
+        let found = lint(src);
+        assert!(found.is_empty(), "合法管道不该产生 lint 诊断：{found:?}");
+    }
+
+    #[test]
+    fn lint_warns_on_empty_parens_after_pipe() {
+        let found = lint("fn twice(x: Integer) -> Integer => x * 2\nprint(5 |> twice())\n");
+        let warning = found.iter().find(|d| d.code == "pipe/empty-parens");
+        assert!(warning.is_some(), "{found:?}");
+        assert_eq!(warning.unwrap().severity, Severity::Warning);
+        let found = lint("print([3, 1] |> List.distinct())\n");
+        assert!(found.iter().any(|d| d.code == "pipe/empty-parens" && d.severity == Severity::Warning), "{found:?}");
+    }
+
+    #[test]
+    fn lint_reports_pipe_target_as_check_error() {
+        let found = lint("print(5 |> 1)\n");
+        assert!(
+            found.iter().any(|d| d.code == "check" && d.severity == Severity::Error && d.message.contains("调用目标")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn lint_keeps_view_reserved_error() {
+        let found = lint("view X(a: Integer) {\n    heading \"x\"\n}\n");
+        assert!(found.iter().any(|d| d.code == "check" && d.severity == Severity::Error && d.message.contains("保留语法")), "{found:?}");
     }
 }

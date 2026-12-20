@@ -330,9 +330,69 @@ fn space_partition_timeout(src: &str) -> String {
 }
 
 /// 格式化整段源码。
+/// 定点规范化 `|>` 两侧的水平空格（ADR 0041 §9）。
+///
+/// 只碰 `|>` 紧邻的同一行空白：`x|>f` / `x  |>  f` 归一成 `x |> f`；
+/// 行首续行缩进与换行形状原样保留。解析 / 糖化 / 调用改写一律不在这里发生。
+fn space_pipe_operator(src: &str) -> String {
+    use crate::lexer::{lex, TokenKind};
+
+    let Ok(tokens) = lex(src) else { return src.to_string() };
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if token.kind != TokenKind::Punct || &src[token.start..token.end] != "|>" {
+            continue;
+        }
+        // 只有同一行上的空白才算「两侧空格」：换行后的续行缩进归 reindent 管。
+        let line_start = src[..token.start].rfind('\n').map(|pos| pos + 1).unwrap_or(0);
+        let at_line_start = src[line_start..token.start].trim().is_empty();
+        if !at_line_start {
+            if let Some(prev) = index.checked_sub(1).and_then(|i| tokens.get(i)) {
+                if prev.kind == TokenKind::Whitespace {
+                    if !src[prev.start..prev.end].contains('\n') && &src[prev.start..prev.end] != " " {
+                        edits.push((prev.start, prev.end, " ".to_string()));
+                    }
+                } else if !matches!(prev.kind, TokenKind::Newline | TokenKind::Comment | TokenKind::Eof) {
+                    edits.push((token.start, token.start, " ".to_string()));
+                }
+            }
+        }
+        if let Some(next) = tokens.get(index + 1) {
+            if next.kind == TokenKind::Whitespace && !src[next.start..next.end].contains('\n') {
+                if &src[next.start..next.end] != " " {
+                    edits.push((next.start, next.end, " ".to_string()));
+                }
+            } else if !matches!(
+                next.kind,
+                TokenKind::Newline | TokenKind::Comment | TokenKind::Eof
+            ) {
+                edits.push((token.end, token.end, " ".to_string()));
+            }
+        }
+    }
+    if edits.is_empty() {
+        return src.to_string();
+    }
+    edits.sort_by_key(|(start, _, _)| *start);
+    let mut out = String::with_capacity(src.len() + edits.len());
+    let mut cursor = 0usize;
+    for (start, end, text) in edits {
+        if start < cursor {
+            continue;
+        }
+        out.push_str(&src[cursor..start]);
+        out.push_str(&text);
+        cursor = end;
+    }
+    out.push_str(&src[cursor..]);
+    out
+}
+
 pub fn format_source(src: &str) -> String {
+    // 定点：`|>` 两侧各一个空格（与 normalize_spacing / LSP 的管道格式一致）。
+    let src = space_pipe_operator(src);
     // 定点：只给 `<=` / `>=` 两侧补空格（默认管线也做运算符合格化，见函数注释）。
-    let src = space_comparison_operators(src);
+    let src = space_comparison_operators(&src);
     // 定点：`then` 两侧各一个空格（表达式层与语句层同一条规则，见 0028「二·补」）。
     let src = space_then_keyword(&src);
     // 定点：`filled with` / `started with` / `ended with` 的空格（0038）。
@@ -1866,5 +1926,50 @@ mod spacing_tests {
     fn default_pipeline_keeps_range_operator_tight() {
         assert_eq!(format_source("let x = 1...n\n"), "let x = 1...n\n");
         assert_eq!(normalize_spacing("for i in 1...n\n"), "for i in 1...n\n");
+    }
+
+    // ---- `|>` 管道（ADR 0041 §9）：两侧空格、续行缩进、幂等、不改写 ----
+
+    #[test]
+    fn pipe_gets_spaces_on_both_sides() {
+        assert_eq!(normalize_spacing("print(5|>twice)\n"), "print(5 |> twice)\n");
+        assert_eq!(
+            normalize_spacing("print(a|>f(1,2)|>g)\n"),
+            "print(a |> f(1, 2) |> g)\n"
+        );
+    }
+
+    #[test]
+    fn pipe_continuation_keeps_user_shape_and_indents() {
+        let src = "let v = 1\n|> twice\n|> add(2)\nprint(v)\n";
+        let once = format_source(&normalize_spacing(&reindent(src)));
+        assert_eq!(
+            once,
+            "let v = 1\n    |> twice\n    |> add(2)\nprint(v)\n"
+        );
+        let twice = format_source(&normalize_spacing(&reindent(&once)));
+        assert_eq!(twice, once, "管道续行的格式化必须幂等");
+        // 单行写法仍然是单行，不拆链也不改写成普通调用。
+        let flat = format_source(&normalize_spacing(&reindent("print(5|>twice|>add(1))\n")));
+        assert_eq!(flat, "print(5 |> twice |> add(1))\n");
+        assert!(!flat.contains("twice(") && !flat.contains("add(5"), "formatter 不得把 |> 改写成普通调用：{flat:?}");
+    }
+
+    /// 默认 CLI 文件路径（`format --stdout` / `--write`）也必须归一 `|>` 两侧空格；
+    /// 归一只是空白，不改写糖化后的调用，也不动续行缩进。
+    #[test]
+    fn default_format_normalizes_pipe_spacing_only() {
+        assert_eq!(
+            format_source("print(5|>Math.abs)\n"),
+            "print(5 |> Math.abs)\n"
+        );
+        assert_eq!(
+            format_source("print(5   |>   Math.abs)\n"),
+            "print(5 |> Math.abs)\n"
+        );
+        let continuation = "let v = 1\n    |> twice\n    |> add(2)\n";
+        assert_eq!(format_source(continuation), continuation);
+        let out = format_source("print(5|>Math.abs)\n");
+        assert!(!out.contains("Math.abs(5)"), "格式器不得输出糖化后的普通调用：{out:?}");
     }
 }

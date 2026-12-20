@@ -96,5 +96,6 @@
 63-json-print-forms.henosis 5 17
 64-switch-statement-position.henosis 16 23
 65-bare-name-bind.henosis 14 35
+66-pipeline.henosis 6 7
 main.henosis 0 4
 math.henosis 4 0

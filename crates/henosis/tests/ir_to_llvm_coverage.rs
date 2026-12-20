@@ -197,6 +197,7 @@ const COVERED: &[&str] = &[
     // （整数 / 文本 / 浮点 / Boolean / union / Result / Json）与值 / 语句两个位置
     // 一起固定在覆盖清单里。
     "65-bare-name-bind.henosis",
+    "66-pipeline.henosis",
 ];
 
 /// 本次测试进程专属的临时目录。

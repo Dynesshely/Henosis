@@ -3252,6 +3252,13 @@ mod tests {
     #[test]
     fn pipe_is_lowest() {
         assert_eq!(render(&expr_of("a |> b or c")), "(|> a (or b c))");
+        assert_eq!(render(&expr_of("a |> f + 1")), "(|> a (+ f 1))");
+    }
+
+    #[test]
+    fn pipe_is_left_associative() {
+        assert_eq!(render(&expr_of("a |> f |> g")), "(|> (|> a f) g)");
+        assert_eq!(render(&expr_of("a |> f |> g |> h")), "(|> (|> (|> a f) g) h)");
     }
 
     #[test]

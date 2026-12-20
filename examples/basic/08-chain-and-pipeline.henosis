@@ -1,13 +1,13 @@
 // intent: 链式调用、管道，以及"声明式"的落点
 // shows: 链式 / 管道 / record / view 块
 // open: S-12 声明式形态
-// RESERVED: `|>` 与 `view` 是保留语法，尚未实现（issue #9）；本文件只是语法设计样本，不可执行。
+// RESERVED: `view` 仍是保留语法，尚未实现（issue #9）；`|>` 管道已按 ADR 0041 实现。本文件依赖未声明的 users，只是语法设计样本，不纳入可运行示例。
 
 let adultNames: List<String> = users
                                    .filter(u => u.age >= 18)
                                    .map(u => u.name)
                                    .sorted()
-                                   |> List.distinct()      // 管道把链的结果送入类型命名空间下的函数
+                                   |> List.distinct       // 实例成员走接收者：等价于 .distinct()
 
 let report = users
                  |> filterAdults

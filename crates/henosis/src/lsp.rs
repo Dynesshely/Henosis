@@ -162,8 +162,11 @@ struct DocAnalysis {
     parsed: ParseResult,
     table: SymbolTable,
     resolution: crate::symbols::Resolution,
-    /// 与 `parsed` 配套的调用点类型环境（`hover` / `inlayHint` / `typeDefinition` 共用）。
-    typer: check::CallTyper,
+    /// `|>` 糖化后的 AST（ADR 0041）：只给类型推断类请求用（hover / inlayHint / typeDefinition）。
+    /// 原树保留给符号 / 引用 / 诊断。
+    pipe_parsed: ParseResult,
+    /// 与 `pipe_parsed` 配套的调用点类型环境。
+    pipe_typer: check::CallTyper,
 }
 
 /// 取（必要时算）某份文档的分析结果。
@@ -184,7 +187,16 @@ fn doc_analysis<'a>(
         let table = collect(&parsed.root);
         let resolution = crate::symbols::resolve(&parsed.root, &table);
         // 和 AST 同一份源码、同一时刻构建：类型环境不可能比解析结果更旧。
-        let typer = check::CallTyper::for_analysis(&parsed.root);
+        // 管道：类型类请求看糖化树（`x |> f` 的 hover / inlayHint 才能看到结果类型）。
+        let (pipe_root, _) = crate::pipe::sugar(&parsed.root, &table);
+        let pipe_parsed = ParseResult {
+            root: pipe_root,
+            diags: parsed.diags.clone(),
+            tokens: parsed.tokens.clone(),
+            src_len: parsed.src_len,
+            stats: parsed.stats,
+        };
+        let pipe_typer = check::CallTyper::for_analysis(&pipe_parsed.root);
         cache.insert(
             uri.to_string(),
             DocAnalysis {
@@ -192,7 +204,8 @@ fn doc_analysis<'a>(
                 parsed,
                 table,
                 resolution,
-                typer,
+                pipe_parsed,
+                pipe_typer,
             },
         );
     }
@@ -450,7 +463,7 @@ fn handle(
             // `typer` 与 `parsed` 是同一时刻、同一份源码的产物（`DocAnalysis` 一起建、一起失效）。
             let analysis = doc_analysis(analysis_cache, &uri, text);
             let inferred =
-                check::type_at_with_typer(text, &analysis.parsed, byte, &analysis.typer);
+                check::type_at_with_typer(text, &analysis.pipe_parsed, byte, &analysis.pipe_typer);
             match word_at(text, byte) {
                 Some((start, end, word)) => {
                     // 内建词法要知道前一个字符：`.trace` 这类选项集成员只在点号后成立。
@@ -958,7 +971,7 @@ fn inlay_hints(text: &str, analysis: &DocAnalysis, range: &Json) -> Vec<Json> {
         .map(|position| position_to_byte(text, position))
         .unwrap_or(text.len());
     // 与 hover 共用同一份文档级缓存：AST 与类型环境都不再每请求重建。
-    check::inlay_hints_in_with_typer(text, &analysis.parsed, start, end, &analysis.typer)
+    check::inlay_hints_in_with_typer(text, &analysis.pipe_parsed, start, end, &analysis.pipe_typer)
         .into_iter()
         .map(|hint| {
             let (line, character) = offset_position(text, hint.byte);
@@ -1250,12 +1263,14 @@ fn call_containing<'a>(parsed: &'a ParseResult, node: &'a Node, byte: usize) -> 
     }
 }
 
-/// 完整调用处的光标定位：返回 (被调 Name 的 token 下标, 左括号 token, 右括号 token)。
-fn complete_call_site(parsed: &ParseResult, byte: usize) -> Option<(usize, usize, usize)> {
+/// 完整调用处的光标定位：返回 (被调节点, 左括号 token, 右括号 token)。
+///
+/// 裸 `Name` 与 `Owner.method`（Member）都返回；成员调用的签名由调用方从
+/// `STD_MEMBERS` 取（用户类型方法没有权威签名表 → 不给提示）。
+fn complete_call_site<'a>(parsed: &'a ParseResult, byte: usize) -> Option<(&'a Node, usize, usize)> {
     let call = call_containing(parsed, &parsed.root, byte)?;
     let callee = call.children.first()?;
-    if callee.kind != NodeKind::Name {
-        // todo.method(...) / math.add(...) 的被调不是裸名字：这一步不做成员解析
+    if !matches!(callee.kind, NodeKind::Name | NodeKind::Member) {
         return None;
     }
     // callee.end 是「被调之后」的 token 下标，也就是左括号那一个；call.end - 1 是右括号。
@@ -1265,7 +1280,7 @@ fn complete_call_site(parsed: &ParseResult, byte: usize) -> Option<(usize, usize
         // 光标在被调名或它和左括号之间：不给提示
         return None;
     }
-    Some((callee.start, open, close))
+    Some((callee, open, close))
 }
 
 /// 光标在左括号之后的实参列表里处于什么位置。
@@ -1434,33 +1449,98 @@ fn signature_help(text: &str, position: &Json) -> Json {
     let byte = position_to_byte(text, position);
     let parsed = parse(text);
     let table = collect(&parsed.root);
-    let Some((callee, open, close)) = complete_call_site(&parsed, byte) else {
+    let Some((callee_node, open, close)) = complete_call_site(&parsed, byte) else {
         return Json::Null;
+    };
+    let callee = callee_node.start;
+    // ADR 0041：`x |> f(...)` 的实参位看的是注入后的签名——`x` 占第一个位置形参，
+    // 所以已经写下的实参个数与高亮下标都要 +1。
+    let after_pipe = {
+        let mut index = callee;
+        let mut hit = false;
+        while index > 0 {
+            index -= 1;
+            match parsed.tokens.get(index) {
+                Some(token) if token.kind == crate::lexer::TokenKind::Newline => continue,
+                Some(_) => {
+                    hit = token_text(text, &parsed, index) == "|>";
+                    break;
+                }
+                None => break,
+            }
+        }
+        hit
     };
     let slot = argument_slot(text, &parsed, open, close, byte);
-    let resolution = crate::symbols::resolve(&parsed.root, &table);
-    let Some(target) = resolution
-        .resolved
-        .iter()
-        .find(|entry| entry.start == callee)
-        .map(|entry| entry.target)
-    else {
-        return Json::Null;
-    };
-    let Some(symbol) = table.symbols.get(target) else {
-        return Json::Null;
-    };
-    if symbol.kind != "fn" {
-        return Json::Null;
-    }
-    let entries: Vec<SignatureEntry> = same_scope_functions(&table, symbol)
-        .into_iter()
-        .filter_map(|index| signature_entry(&parsed, &table, index))
-        .collect();
+    // 被调种类决定签名来源与注入槽：
+    // - 裸函数名：同作用域重载；`|>` 注入占第一个位置形参；
+    // - `Owner.method`：只有标准库生成表有权威签名；实例成员不占形参槽，
+    //   静态函数（Math.abs / Math.max …）被管道注入时占第一槽。
+    let (entries, injected_first): (Vec<SignatureEntry>, bool) =
+        if callee_node.kind == NodeKind::Member {
+            let Some(root) = callee_node.children.first() else {
+                return Json::Null;
+            };
+            if root.kind != NodeKind::Name {
+                return Json::Null;
+            }
+            let Some(label) = callee_node.text.as_deref() else {
+                return Json::Null;
+            };
+            if label.starts_with("?.") {
+                return Json::Null;
+            }
+            let owner = root.text.clone().unwrap_or_default();
+            let member = label.trim_start_matches('.');
+            let mut found: Option<(String, crate::pipe::StdlibSignature, bool)> = None;
+            for (signature, is_static) in crate::pipe::stdlib_member_candidates(&owner, member) {
+                let Some(params) = crate::pipe::parse_stdlib_signature(signature) else {
+                    continue;
+                };
+                if found.is_some() {
+                    // 同名同时是静态与实例权威签名：不猜，交给 check 的歧义诊断。
+                    return Json::Null;
+                }
+                found = Some((signature.to_string(), params, is_static));
+            }
+            let Some((label, params, is_static)) = found else {
+                return Json::Null;
+            };
+            let entry = SignatureEntry {
+                label,
+                parameter_labels: params.labels,
+                names: params.names,
+                required: params.required,
+                total: params.total,
+            };
+            (vec![entry], after_pipe && is_static)
+        } else {
+            let resolution = crate::symbols::resolve(&parsed.root, &table);
+            let Some(target) = resolution
+                .resolved
+                .iter()
+                .find(|entry| entry.start == callee)
+                .map(|entry| entry.target)
+            else {
+                return Json::Null;
+            };
+            let Some(symbol) = table.symbols.get(target) else {
+                return Json::Null;
+            };
+            if symbol.kind != "fn" {
+                return Json::Null;
+            }
+            let entries: Vec<SignatureEntry> = same_scope_functions(&table, symbol)
+                .into_iter()
+                .filter_map(|index| signature_entry(&parsed, &table, index))
+                .collect();
+            (entries, after_pipe)
+        };
     if entries.is_empty() {
         return Json::Null;
     }
-    let active = pick_active_signature(&entries, slot.count, slot.label.as_deref());
+    let written_count = slot.count + usize::from(injected_first);
+    let active = pick_active_signature(&entries, written_count, slot.label.as_deref());
     let active_parameter = match &slot.label {
         // 命名实参：activeParameter 指向**声明里那个名字**的位置，不是它在调用里排第几。
         // LSP 3.16 的 SignatureInformation.activeParameter 就是按这个语义写的
@@ -1468,7 +1548,7 @@ fn signature_help(text: &str, position: &Json) -> Json {
         // 对不上时干脆不给 activeParameter：宁可不高亮，也不指到错误的形参上。
         Some(label) => entries[active].names.iter().position(|name| name == label),
         None if entries[active].total == 0 => None,
-        None => Some(slot.index.min(entries[active].total - 1)),
+        None => Some((slot.index + usize::from(injected_first)).min(entries[active].total - 1)),
     };
     let signatures: Vec<Json> = entries
         .iter()
@@ -1753,7 +1833,7 @@ fn type_definition(
             }
         }
     }
-    let inferred = check::type_at_with_typer(text, parsed, byte, &analysis.typer)?;
+    let inferred = check::type_at_with_typer(text, &analysis.pipe_parsed, byte, &analysis.pipe_typer)?;
     // 基础类型名由 check 提供（类型文本语法只在那里有一份实现）。
     let name = check::base_type_name(&inferred.text);
     if name.is_empty() {
@@ -3831,6 +3911,58 @@ mod signature_help_tests {
         assert!(triggers.contains(&"("), "{triggers:?}");
         assert!(triggers.contains(&","), "{triggers:?}");
     }
+
+    /// ADR 0041：`x |> f(...)` 的签名帮助按注入后的实参计数——`x` 已占第一个形参。
+    #[test]
+    fn pipe_injected_argument_shifts_active_parameter() {
+        let src = lines(&[
+            "fn area(w: Integer, h: Integer) -> Integer => w * h",
+            "fn main() {",
+            "    let r = 5 |> area(2)",
+            "}",
+        ]);
+        // 光标在 `2` 上：注入的 5 是第一个实参，2 是第二个 → activeParameter = 1
+        let cursor = src.find("area(2)").unwrap() + 5;
+        let response = help(&src, cursor);
+        let result = result_of(&response);
+        assert_eq!(
+            signature_labels(result),
+            vec!["fn area(w: Integer, h: Integer) -> Integer".to_string()],
+            "{result:?}"
+        );
+        assert_eq!(active_parameter(result), Some(1), "{result:?}");
+    }
+
+    /// ADR 0041 §9：`x |> List.map(...)` 的限定成员目标也要给签名帮助；
+    /// 实例方法的注入值是接收者，不占形参槽，所以 activeParameter 不平移。
+    #[test]
+    fn pipe_qualified_member_target_gets_signature_help() {
+        let src = lines(&[
+            "fn main() {",
+            "    let v = [1, 2] |> List.map(0)",
+            "}",
+        ]);
+        let cursor = src.find("List.map(0)").unwrap() + 9;
+        let response = help(&src, cursor);
+        let result = result_of(&response);
+        let labels = signature_labels(result);
+        assert!(
+            labels.iter().any(|label| label.contains("map(f: (T) => U)")),
+            "{result:?}"
+        );
+        assert_eq!(active_signature(result), Some(0));
+        assert_eq!(active_parameter(result), Some(0), "{result:?}");
+        // 静态成员：注入值占第一形参，显式实参从第二个形参开始。
+        let src = lines(&[
+            "fn main() {",
+            "    let v = 5 |> Math.max(1, 2)",
+            "}",
+        ]);
+        let cursor = src.find("Math.max(1").unwrap() + 9;
+        let response = help(&src, cursor);
+        let result = result_of(&response);
+        assert_eq!(active_parameter(result), Some(1), "{result:?}");
+    }
 }
 
 #[cfg(test)]
@@ -5097,3 +5229,79 @@ mod call_typer_cache_tests {
 
 
 
+
+#[cfg(test)]
+mod pipe_lsp_tests {
+    use super::*;
+
+    fn hover_md(state: &mut ServerState, uri: &str, text: &str, byte: usize) -> String {
+        let (line, character) = offset_position(text, byte);
+        let params = json::parse(&format!(
+            r#"{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":{line},"character":{character}}}}}"#
+        ))
+        .expect("hover 参数要是合法 JSON");
+        let out = handle("textDocument/hover", &params, state, Some(&Json::Num(1.0)));
+        let response = json::parse(&out[0]).expect("hover 响应要是合法 JSON");
+        response
+            .get("result")
+            .and_then(|result| result.get("contents"))
+            .and_then(|contents| contents.get("value"))
+            .and_then(|value| value.as_str())
+            .unwrap_or("<null>")
+            .to_string()
+    }
+
+    #[test]
+    fn pipe_diagnostics_use_pipe_target_and_keep_view_reserved() {
+        assert!(diagnostics_for("fn twice(x: Integer) -> Integer => x * 2\nprint(5 |> twice)\n").is_empty());
+        let items = diagnostics_for("fn twice(x: Integer) -> Integer => x * 2\nprint(5 |> 1)\n");
+        assert!(items.iter().any(|d| d.get("code").and_then(|c| c.as_str()) == Some("E-PIPE-TARGET")), "{items:?}");
+        assert!(!items.iter().any(|d| d.get("code").and_then(|c| c.as_str()) == Some("E-RESERVED")), "{items:?}");
+        let view = diagnostics_for("view X(a: Integer) {\n    heading \"x\"\n}\n");
+        assert!(view.iter().any(|d| d.get("code").and_then(|c| c.as_str()) == Some("E-RESERVED")), "{view:?}");
+    }
+
+    #[test]
+    fn pipe_hover_reports_final_type_and_rhs_signature() {
+        let text = "fn twice(x: Integer) -> Integer => x * 2\nprint(5 |> twice)\n";
+        let uri = "file:///pipe-hover.henosis";
+        let mut state = ServerState::default();
+        state.docs.insert(uri.to_string(), text.to_string());
+        let rhs = text.rfind("twice").unwrap();
+        let md = hover_md(&mut state, uri, text, rhs);
+        assert!(md.contains("推断类型：`Integer`"), "RHS 名字 hover 要给最终结果类型：{md}");
+        assert!(md.contains("twice"), "RHS 名字 hover 要给目标签名：{md}");
+        let op = text.find("|>").unwrap();
+        let md = hover_md(&mut state, uri, text, op);
+        assert!(md.contains("Integer"), "整条管道上的 hover 要给最终结果类型：{md}");
+    }
+
+    #[test]
+    fn pipe_definition_jumps_to_rhs_function_declaration() {
+        let text = "fn twice(x: Integer) -> Integer => x * 2\nprint(5 |> twice)\n";
+        let uri = "file:///pipe-def.henosis";
+        let mut state = ServerState::default();
+        state.docs.insert(uri.to_string(), text.to_string());
+        let byte = text.rfind("twice").unwrap();
+        let (line, character) = offset_position(text, byte);
+        let params = json::parse(&format!(
+            r#"{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":{line},"character":{character}}}}}"#
+        ))
+        .unwrap();
+        let out = handle("textDocument/definition", &params, &mut state, Some(&Json::Num(2.0)));
+        let response = json::parse(&out[0]).expect("definition 响应要是合法 JSON");
+        let result = response.get("result").expect("缺 result");
+        assert_eq!(
+            result.get("uri").and_then(|value| value.as_str()),
+            Some(uri),
+            "{result:?}"
+        );
+        let start = result.get("range").and_then(|range| range.get("start")).expect("缺 range.start");
+        assert_eq!(start.get("line").and_then(|value| value.as_usize()), Some(0), "{result:?}");
+        assert_eq!(
+            start.get("character").and_then(|value| value.as_usize()),
+            Some(3),
+            "\"fn twice\" 的名字从第 3 列开始：{result:?}"
+        );
+    }
+}

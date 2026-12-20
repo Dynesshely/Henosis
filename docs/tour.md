@@ -73,7 +73,7 @@ class Circle(let radius: Number) implements Shape {
 
 ## 5. 链式、管道与声明式 view
 
-> 2026-12-19：`|>` 与 `view` 是**保留语法，尚未实现**（issue #9）。下面涉及两者的片段是设计示意，不是可运行示例；当前 `check` / `run` / `build` 会报 `E-RESERVED`。
+> 2026-12-20：`|>` 管道已按 [0041](decisions/0041-pipeline.md) 实现（`x |> f`、`x |> f(a)`、`x |> List.distinct`，空括号可省略）；下面涉及 `view` 的片段仍是设计示意，`view` 依然报 `E-RESERVED`（issue #9）。
 
 定长空列表用 `...` 声明长度，运行期求值，元素初始化为零值（[0004](decisions/0004-syntax-baseline.md)）：
 
@@ -132,7 +132,7 @@ let adultNames: List<String> = users
                                    .filter(u => u.age >= 18)
                                    .map(u => u.name)
                                    .sorted()
-                                   |> List.distinct()      // 管道把链的结果送入类型命名空间下的函数
+                                   |> List.distinct       // 实例成员走接收者：等价于 .distinct()
 ```
 
 集合操作统一收尾为 `.to(.list)`，不提供 `.toList()`（[05-collections.henosis](../examples/basic/05-collections.henosis)）。当目标是“描述界面”时，改用 `record` + `view`；体内是“关键字 + 参数”的嵌套行式声明，构建器链仍合法但只算命令式构造：

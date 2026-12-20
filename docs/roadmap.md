@@ -47,7 +47,7 @@
 | M1 | 语法基线 | ✅ | [0004](decisions/0004-syntax-baseline.md) |
 | M2 | 词法 / 语法 / 格式化 / CST | ✅ | [0005](decisions/0005-frontend-plan.md) · [0007](decisions/0007-lossless-cst.md) |
 | M3 | 语义层（符号 / 名字 / 检查 / 重载决议） | ✅ 子集 | [0006](decisions/0006-interpreter-plan.md) |
-| M4 | 解释器 | ✅ 65 / 65 用例（`examples/runnable`） | [0006](decisions/0006-interpreter-plan.md) |
+| M4 | 解释器 | ✅ 66 / 66 用例（`examples/runnable`） | [0006](decisions/0006-interpreter-plan.md) |
 | M5 | 标准库 15 模块 | 🟡 `docs/stdlib` 共 16 篇文档，其中 `net` / `process` / `test` 仍标 🟡、`fs` 有部分成员未实现 | [0009](decisions/0009-stdlib-implementation.md) · [stdlib/](stdlib/README.md) |
 | M6 | 惰性迭代器 | ✅ | [0017](decisions/0017-lazy-iter.md) |
 | M7 | 模块系统（命名空间绑定文件结构） | ✅ | [0020](decisions/0020-cross-file-compilation.md) · [0021](decisions/0021-module-system.md) |
@@ -62,8 +62,8 @@
 
 | 项 | 数量 |
 |---|---|
-| `.henosis` 示例 | **100**（17 basic / 5 scenarios / 2 demos / **65 runnable** / 8 bench / 1 network / 2 modules） |
-| 可运行用例 | **65**，每个都有对应的 `.out` 期望输出 |
+| `.henosis` 示例 | **101**（17 basic / 5 scenarios / 2 demos / **66 runnable** / 8 bench / 1 network / 2 modules） |
+| 可运行用例 | **66**，每个都有对应的 `.out` 期望输出 |
 | 测试 | **1261**（`src/` 内嵌 962 + `tests/` 集成 299；`#[ignore]` 为 0） |
 | Rust 源码 | **75,145 行**，`crates/henosis/src` 下 37 个 `.rs` |
 | ADR | **40 份** |
@@ -72,7 +72,7 @@
 ## 三个后端的分工
 
 ```
-             ┌── 解释器（语义权威）  65 / 65
+             ┌── 解释器（语义权威）  66 / 66
 源码 ────────┼── C 后端             见 tests/ir_path_parity.rs ┐
              └── LLVM 后端          见 tests/ir_to_llvm_coverage.rs ┴ 输出与解释器逐字节一致
 ```
@@ -81,7 +81,7 @@
 
 - `tests/ir_path_parity.rs`：`ir_path_matches_the_interpreter_on_covered_programs`（C 产物运行输出 == 解释器）
 - `tests/ir_to_llvm_coverage.rs`：`covered_programs_generate_llvm_clang_accepts` + `ir_to_llvm_runs_match_c_backend`
-- `tests/runnable.rs`：65 个可运行用例的期望输出
+- `tests/runnable.rs`：66 个可运行用例的期望输出
 - `tests/native_parity.rs`：本轮新补的表达力回归（连字符标识符、顶层变量被函数引用、
   表达式 `if`、`break` / `continue`、`return` 语句、LLVM 下标读写与同名局部变量），
   同样三路逐字节比
@@ -89,7 +89,7 @@
 `examples/scenarios/algorithms/02-primes.henosis`（容量 10,000,010 的两个整数列表）现在
 **三路都跑通且输出逐字节一致**；它不在 `examples/runnable` 的计数里，属于场景示例。
 
-`examples/runnable` 现在有 **65** 个用例、65 个 `.out`；`ir_path_parity` 的覆盖面（含内联与跨语料程序）
+`examples/runnable` 现在有 **66** 个用例、66 个 `.out`；`ir_path_parity` 的覆盖面（含内联与跨语料程序）
 比逐个列出用例名更准，**以上面的测试为唯一事实源**，本文不再手抄清单一遍——手抄过一次，立刻与语料漂移。
 
 ## 下一里程碑：parity-first 门（#16）
@@ -273,7 +273,7 @@ opaque pointer 下 clang 不校验 pointee，所以**能编译**。
 
 ## 剩余缺口
 
-`examples/runnable` 的 **65** 个用例（65 个 `.out`）都有三路覆盖的用例；实际通过数不要从本文抄——
+`examples/runnable` 的 **66** 个用例（66 个 `.out`）都有三路覆盖的用例；实际通过数不要从本文抄——
 以 `tests/ir_path_parity.rs` 与 `tests/ir_to_llvm_coverage.rs` 的运行为准（本批未编译，未实测）。
 元编程这块（`quote` / `comptime` / 语法宏）已经可用，细节见 [0026](decisions/0026-metaprogramming-stage-one.md)。
 
@@ -287,7 +287,7 @@ opaque pointer 下 clang 不校验 pointee，所以**能编译**。
 | 类别 | 缺什么 |
 |---|---|
 | **内存生命周期** | 模型已在 #15 / [0040](decisions/0040-memory-lifetime.md) 定为值语义 + 引用计数 + 可选 arena；解释器的 `Arc` 句柄与原生手写 C 的释放契约尚未统一，0035 的闭包捕获环境仍是每份 malloc 不释放；**还没有原生泄漏验收，不得宣称 leak-free** |
-| **保留语法：`\|>`** | 2026-12-19 决定（issue #9）：保留为 reserved syntax，**尚未实现**。设计提案见 [0041](decisions/0041-pipeline.md)（proposed，待 owner 确认；不改变本行现状）。解析器仍接受 `\|>`；`check` / `run` / `build` 现在报 `E-RESERVED`（专用“保留语法，尚未实现”诊断），不再误报成普通未知运算符。实现前不得宣称可用 |
+| **管道：`\|>`** | ✅ 已实现（2026-12-20，owner 确认 D1–D6，[0041](decisions/0041-pipeline.md) accepted）：共享前端 `pipe.rs` 糖化成普通 `Call`；data-first，实例成员走接收者；`x \|> f()` 与 `x \|> f` 等价；RHS 非调用目标报 `E-PIPE-TARGET`；lint 新增仅 Warning 的 `pipe/empty-parens`；`E-RESERVED` 仅剩 `view`；示例 `66-pipeline.henosis` 三路覆盖 |
 | **保留语法：`view`** | 2026-12-19 决定（issue #9）：保留为 reserved syntax，**尚未实现**；没有执行/渲染语义。解析器仍接受 `view` 声明；`check` / `run` / `build` 现在报 `E-RESERVED`，**不再静默跳过**。渲染契约留待未来 ADR |
 | 顶层 `return` | 函数外的 `return` 三路未对齐：解释器把返回值当输出、C 明确报错、LLVM 落成 `ret i32 0` |
 | `return` 的边缘形状 | 非 void 函数的裸 `return`：解释器给 Unit、原生后端补零值；`comptime` / 宏体块中间的 `return` 原生后端明确报错 |

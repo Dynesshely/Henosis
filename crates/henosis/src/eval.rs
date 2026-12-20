@@ -151,6 +151,8 @@ struct Binding {
 pub struct Interp<'a> {
     src: &'a str,
     tokens: &'a [Token],
+    /// 整份程序（糖化后）的 AST 根：宏展开后再糖化时要用它找用户类型方法。
+    program_root: &'a Node,
     /// 函数名 → 各条声明（签名, 声明节点），按源码顺序。同名多条即重载；
     /// 单条时保持原有行为（不尝试决议）。
     ///
@@ -487,6 +489,14 @@ pub fn run_tests_units(units: &[(String, String)]) -> R<Vec<TestOutcome>> {
             message: format!("语法错误: {}", diag.message),
         });
     }
+    let parsed = {
+        let (parsed, pipe_errors) = crate::pipe::sugar_parse(parsed);
+        if let Some(error) = pipe_errors.first() {
+            let byte = parsed.tokens.get(error.start).map(|t| t.start).unwrap_or(0);
+            return Err(RuntimeError { line: line_of(src, byte), message: error.message.clone() });
+        }
+        parsed
+    };
     let mut interp = Interp::new(src, &parsed);
     for (_, unit) in units {
         let unit_parsed = parse(unit);
@@ -495,6 +505,11 @@ pub fn run_tests_units(units: &[(String, String)]) -> R<Vec<TestOutcome>> {
                 line: line_of(unit, diag.start),
                 message: format!("语法错误: {}", diag.message),
             });
+        }
+        let (unit_parsed, pipe_errors) = crate::pipe::sugar_parse(unit_parsed);
+        if let Some(error) = pipe_errors.first() {
+            let byte = unit_parsed.tokens.get(error.start).map(|t| t.start).unwrap_or(0);
+            return Err(RuntimeError { line: line_of(unit, byte), message: error.message.clone() });
         }
         interp.prepare(&unit_parsed.root);
     }
@@ -624,6 +639,11 @@ pub fn run_modules_with_jobs(units: &[(String, String)], jobs: usize) -> R<Strin
             message: error.message.clone(),
         });
     }
+    let (parsed_entry, pipe_errors) = crate::pipe::sugar_parse(parsed_entry);
+    if let Some(error) = pipe_errors.first() {
+        let byte = parsed_entry.tokens.get(error.start).map(|t| t.start).unwrap_or(0);
+        return Err(RuntimeError { line: line_of(entry, byte), message: error.message.clone() });
+    }
     let mut interp = Interp::new(entry, &parsed_entry);
     interp.jobs = jobs.max(1);
     for (_, src) in units {
@@ -633,6 +653,11 @@ pub fn run_modules_with_jobs(units: &[(String, String)], jobs: usize) -> R<Strin
                 line: line_of(src, diag.start),
                 message: format!("语法错误: {}", diag.message),
             });
+        }
+        let (parsed, pipe_errors) = crate::pipe::sugar_parse(parsed);
+        if let Some(error) = pipe_errors.first() {
+            let byte = parsed.tokens.get(error.start).map(|t| t.start).unwrap_or(0);
+            return Err(RuntimeError { line: line_of(src, byte), message: error.message.clone() });
         }
         interp.prepare(&parsed.root);
     }
@@ -718,6 +743,12 @@ pub fn run_with_jobs(src: &str, jobs: usize) -> R<String> {
             line: line_of(src, byte),
             message: error.message.clone(),
         });
+    }
+    // ADR 0041：管道在共享前端糖化成普通 Call，解释器只见到普通调用。
+    let (parsed, pipe_errors) = crate::pipe::sugar_parse(parsed);
+    if let Some(error) = pipe_errors.first() {
+        let byte = parsed.tokens.get(error.start).map(|t| t.start).unwrap_or(0);
+        return Err(RuntimeError { line: line_of(src, byte), message: error.message.clone() });
     }
     let mut interp = Interp::new(src, &parsed);
     interp.jobs = jobs.max(1);
@@ -1139,6 +1170,7 @@ impl<'a> Interp<'a> {
         Interp {
             src,
             tokens: &parsed.tokens,
+            program_root: &parsed.root,
             fns: HashMap::new(),
             typer: std::sync::Arc::new(crate::check::CallTyper::new(&parsed.root)),
             // MapEntry 是内建记录：entries() 的产物、Map.from 的入参（见 map.md）。
@@ -1551,6 +1583,13 @@ impl<'a> Interp<'a> {
         self.expansion_seq += 1;
         let expanded = crate::meta::expand(&def, &actual, &format!("${}", self.expansion_seq))
             .map_err(|message| self.err(node.start, message))?;
+        // ADR 0041 §8.6：宏展开产出的 `|>` 必须再经过同一糖化路径；类型 / 导入别名
+        // 上下文取**整个程序**，展开片段自己看不到顶层类型与 import。
+        let (expanded, pipe_errors) =
+            crate::pipe::sugar_with_program(&expanded, self.program_root, &crate::symbols::SymbolTable::default());
+        if let Some(error) = pipe_errors.first() {
+            return Err(self.err(error.start, error.message.clone()));
+        }
         self.expand_depth += 1;
         let result = self.exec_stmt(&expanded);
         self.expand_depth -= 1;
@@ -1722,6 +1761,11 @@ impl<'a> Interp<'a> {
                     Flow::Continue => return Ok(Flow::Continue),
                 }
             }
+            // `?` 在最后一条语句里短路（例如 `x? |> f`）：early_return 必须在这里
+            // 结账成 Flow::Return，不能泄漏给调用方的下一个求值点。
+            if let Some(value) = self.early_return.take() {
+                return Ok(Flow::Return(value));
+            }
             return Ok(Flow::Value(last));
         }
         self.push_scope();
@@ -1752,6 +1796,9 @@ impl<'a> Interp<'a> {
             }
         }
         self.pop_scope();
+        if let Some(value) = self.early_return.take() {
+            return Ok(Flow::Return(value));
+        }
         Ok(Flow::Value(last))
     }
 
@@ -2320,6 +2367,7 @@ impl<'a> Interp<'a> {
         Interp {
             src: self.src,
             tokens: self.tokens,
+            program_root: self.program_root,
             fns: self.fns.clone(),
             typer: std::sync::Arc::clone(&self.typer),
             records: self.records.clone(),
@@ -3331,7 +3379,6 @@ impl<'a> Interp<'a> {
             "<" | "<=" | ">" | ">=" => compare(&lhs, &rhs, &op, self, node.start),
             "+" => add(&lhs, &rhs, self, node.start),
             "-" | "*" | "/" | "%" | "**" => arith(&lhs, &rhs, &op, self, node.start),
-            "|>" => Err(self.err(node.start, crate::check::RESERVED_PIPE_MESSAGE)),
             other => Err(self.err(node.start, format!("未知二元运算符 {other}"))),
         }
     }
@@ -3526,26 +3573,60 @@ impl<'a> Interp<'a> {
                             }
                         }
                     }
+                    // **接收者是值时必须先求接收者，再从左到右求显式实参**（ADR 0041 §5.1）。
+                    // 早前这里先求 args、后求 `self.eval(inner)`：`xs.get(arg())` 里
+                    // arg() 改了 xs 之后才取接收者，解释器给出新值，C / LLVM 给出旧值。
+                    // 类型名 / 标准库门面没有绑定，继续走下面的静态分支。
+                    let receiver_first = self.lookup(&base).is_some();
+                    let receiver = if receiver_first {
+                        let value = self.eval(inner)?;
+                        if self.early_return.is_some() {
+                            return Ok(Value::Unit);
+                        }
+                        Some(value)
+                    } else {
+                        None
+                    };
                     let mut args = Vec::new();
                     for arg in node.children.iter().skip(1) {
                         if arg.kind == NodeKind::Param {
                             if let Some(value) = arg.children.first() {
                                 args.push(self.eval(value)?);
+                                // `?` 在实参里短路：不再调用外层函数，early_return 留给语句边界。
+                                if self.early_return.is_some() {
+                                    return Ok(Value::Unit);
+                                }
                             }
                         }
                     }
                     self.reject_fn_value_args(&args, node.start)?;
+                    if let Some(receiver) = receiver {
+                        if let Value::Record { name: type_name, fields } = &receiver {
+                            if let Some(method) = self.find_method(type_name, &member) {
+                                let fields = fields.clone();
+                                // owner 是**接收者声明的类型**（实例上的 name），不是方法定义处：
+                                // 继承来的方法执行时 `super` 要跳过的是「调用者看到的这一层」。
+                                let owner = type_name.clone();
+                                return self.call_method(&owner, &method, fields, args, node.start);
+                            }
+                        }
+                        return match self.call_builtin(&receiver, &member, &args, node.start)? {
+                            Some(v) => Ok(v),
+                            None => Err(self.err(node.start, format!("未实现的方法 {label}"))),
+                        };
+                    }
                     match self.call_global(&qualified, &args, node.start)? {
                         Some(v) => return Ok(v),
                         None => {}
                     }
                     // 落到普通成员调用：先查类方法，再查内建
                     let receiver = self.eval(inner)?;
+                    if self.early_return.is_some() {
+                        return Ok(Value::Unit);
+                    }
                     if let Value::Record { name: type_name, fields } = &receiver {
                         if let Some(method) = self.find_method(type_name, &member) {
                             let fields = fields.clone();
-                            // owner 是**接收者声明的类型**（实例上的 name），不是方法定义处：
-                            // 继承来的方法执行时 `super` 要跳过的是「调用者看到的这一层」。
                             let owner = type_name.clone();
                             return self.call_method(&owner, &method, fields, args, node.start);
                         }
@@ -3560,6 +3641,9 @@ impl<'a> Interp<'a> {
                 Some(r) => self.eval(r)?,
                 None => return Err(self.err(node.start, "成员调用缺少接收者")),
             };
+            if self.early_return.is_some() {
+                return Ok(Value::Unit);
+            }
             let label = callee.text.clone().unwrap_or_default();
             let name = crate::overload::canonical_fn_name(
                 label.trim_start_matches("?.").trim_start_matches('.'),
@@ -3581,6 +3665,9 @@ impl<'a> Interp<'a> {
                 if arg.kind == NodeKind::Param {
                     if let Some(value) = arg.children.first() {
                         args.push(self.eval(value)?);
+                        if self.early_return.is_some() {
+                            return Ok(Value::Unit);
+                        }
                     }
                 }
             }
@@ -3686,6 +3773,10 @@ impl<'a> Interp<'a> {
                 Some(expr) => self.eval(expr)?,
                 None => Value::Null,
             });
+            // `x? |> f` 糖化成 `f(x?)`：实参里的 `?` 短路后不得再调用 f。
+            if self.early_return.is_some() {
+                return Ok(Value::Unit);
+            }
         }
         if let Some(methods) = self.classes.get(&name).cloned() {
             // 构造实参按**声明顺序的字段**落位：位置实参填下一个未占用的字段、
@@ -8751,4 +8842,76 @@ print(kind(1))
         assert_eq!(format!("{value}"), "1");
     }
 
+    // ---- `|>` 管道（ADR 0041）：求值顺序、一次求值、闭包、可空/Result ----
+
+    #[test]
+    fn pipe_evaluates_left_to_right_and_once() {
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nfn twice(x: Integer) -> Integer {\n    print(\"twice\")\n    x * 2\n}\nfn arg() -> Integer {\n    print(\"arg\")\n    10\n}\nprint(5 |> twice |> add(arg()))\n";
+        assert_eq!(out(src), "twice\narg\n20\n");
+        let src = "fn id(x: Integer) -> Integer {\n    print(\"id\")\n    x\n}\nfn lhs() -> Integer {\n    print(\"lhs\")\n    5\n}\nprint(lhs() |> id)\n";
+        assert_eq!(out(src), "lhs\nid\n5\n");
+    }
+
+    #[test]
+    fn pipe_nested_rhs_argument_evaluates_after_left() {
+        let src = "fn g(y: Integer) -> Integer {\n    print(\"g\")\n    y + 1\n}\nfn f(x: Integer, y: Integer) -> Integer => x + y\nfn lhs() -> Integer {\n    print(\"lhs\")\n    5\n}\nprint(lhs() |> f(3 |> g))\n";
+        assert_eq!(out(src), "lhs\ng\n9\n");
+    }
+
+    #[test]
+    fn pipe_works_with_closure_bindings_and_user_methods() {
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nlet g = add\nprint(5 |> g(2))\n";
+        assert_eq!(out(src), "7\n");
+        let src = "fn twice(x: Integer) -> Integer => x * 2\nlet g = twice\nprint(5 |> g)\n";
+        assert_eq!(out(src), "10\n");
+        let src = "class Box(let v: Integer) {\n    fn add(k: Integer) -> Integer => v + k\n}\nlet b = Box(v: 5)\nprint(b |> Box.add(2))\n";
+        assert_eq!(out(src), "7\n");
+    }
+
+    #[test]
+    fn pipe_question_before_step_is_rejected_in_frontend() {
+        // C / LLVM 目前只支持语句级 `?`；前端明确拒绝管道 LHS 的 `?`，
+        // 不让它走到 codegen 才失败（ADR 0041 §5.2 已修订）。
+        let src = "fn get(flag: Boolean) -> Integer? {\n    if flag then 7 else null\n}\nfn bump(x: Integer) -> Integer => x + 1\nfn go(flag: Boolean) -> Integer? {\n    let x = get(flag)? |> bump\n    x\n}\nprint(go(true))\n";
+        let error = run(src).expect_err("LHS ? 必须在前端拒绝");
+        assert!(error.message.contains("左侧"), "{}", error.message);
+    }
+
+    #[test]
+    fn pipe_parenthesised_question_propagates_result() {
+        let src = "fn maybe(flag: Boolean) -> Result<Integer, Text> {\n    if flag then Ok(7) else Err(\"no\")\n}\nfn bump(x: Integer) -> Result<Integer, Text> => Ok(x + 1)\nfn go(flag: Boolean) -> Result<Integer, Text> {\n    let r = maybe(flag)?\n    let v = (r |> bump)?\n    Ok(v)\n}\nprint(go(true))\nprint(go(false))\n";
+        assert_eq!(out(src), "Ok(8)\nErr(no)\n");
+    }
+
+    #[test]
+    fn pipe_receiver_is_evaluated_before_explicit_arguments() {
+        let src = "var xs = [1, 2]\nfn arg() -> Integer {\n    xs = [3, 4]\n    0\n}\nprint(xs |> List.get(arg()))\nprint(xs.get(arg()))\n";
+        assert_eq!(out(src), "1\n3\n");
+    }
+
+    #[test]
+    fn pipe_macro_template_instances_use_full_program_context() {
+        let src = "macro distinctit(e) {\n    e |> List.distinct\n}\nprint($$distinctit([1, 2, 2])$$)\n";
+        assert_eq!(out(src), "[1, 2]\n");
+        let src = "class Box(let v: Integer) {\n    fn add(k: Integer) -> Integer => v + k\n}\nmacro boxadd(e) {\n    e |> Box.add(2)\n}\nprint($$boxadd(Box(v: 5))$$)\n";
+        assert_eq!(out(src), "7\n");
+    }
+
+    #[test]
+    fn pipe_null_coalescing_after_parenthesised_pipe() {
+        let src = "let xs: List<Integer> = [1, 2]\nprint((xs |> List.get(9)) ?? 0)\nprint((xs |> List.get(0)) ?? 0)\n";
+        assert_eq!(out(src), "0\n1\n");
+    }
+
+    #[test]
+    fn pipe_lambda_argument_can_itself_pipe() {
+        let src = "fn twice(x: Integer) -> Integer => x * 2\nprint([1, 2, 3] |> List.map(v => v |> twice))\n";
+        assert_eq!(out(src), "[2, 4, 6]\n");
+    }
+
+    #[test]
+    fn pipe_produced_by_a_macro_expansion_is_sugared_too() {
+        let src = "fn add(a: Integer, b: Integer) -> Integer => a + b\nmacro plus3(e) {\n    e |> add(3)\n}\nprint($$plus3(4)$$)\n";
+        assert_eq!(out(src), "7\n");
+    }
 }
