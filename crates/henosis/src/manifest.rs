@@ -102,7 +102,7 @@ pub struct Manifest {
     pub build: BuildSection,
     /// [toolchain]：解析但**不消费**（0032 D6-5）。
     pub toolchain: ToolchainSection,
-    /// [dependencies]：P1 只解析与校验，不做获取。
+    /// [dependencies]：P1 只解析与校验；自 0032 §9 起本地 path 依赖会被加载。
     pub dependencies: BTreeMap<String, DependencySpec>,
 }
 
@@ -156,7 +156,7 @@ impl Backend {
     }
 }
 
-/// 一条依赖声明：P1 只解析与校验，不下载、不解析版本（0032 P1 明确不做）。
+/// 一条依赖声明：P1 只解析与校验；0032 §9 只加载本地 `path` 来源，其余仍拒绝。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DependencySpec {
     /// 组织名；字符串形式没有 owner。
@@ -180,6 +180,241 @@ pub struct Loaded {
     pub manifest: Manifest,
     /// 未知键等非致命诊断。
     pub warnings: Vec<ManifestDiagnostic>,
+}
+
+/// 一个已加载的本地包：根包或 `path` 依赖（0032 §9，Option A）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPackage {
+    /// 依赖的 owner；根包为 None。
+    pub owner: Option<String>,
+    /// 包名；根包可缺省（`[project].name` 可省）。
+    pub name: Option<String>,
+    /// 已解析的清单。
+    pub manifest: Manifest,
+    /// 源码根：`[project].source`，否则入口文件所在目录（与 `Manifest::source_root` 同口径）。
+    pub source_root: PathBuf,
+}
+
+impl LocalPackage {
+    /// 可读标签：依赖用 `owner/name`，根包用项目名 / 目录名。
+    pub fn label(&self) -> String {
+        match (&self.owner, &self.name) {
+            (Some(owner), Some(name)) => format!("{owner}/{name}"),
+            _ => package_label(&self.manifest),
+        }
+    }
+}
+
+/// 本地 `path` 包图（0032 §9，Option A）：根包 + 全部（传递）`path` 依赖。
+///
+/// 只读本地磁盘：不联网、不下载、不做版本求解、不写锁文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageGraph {
+    /// 根包。
+    pub root: LocalPackage,
+    /// 可被 `@<owner>/<name>` 导入的依赖（含传递依赖），key = `owner/name`（不含 `@`）。
+    pub packages: BTreeMap<String, LocalPackage>,
+    /// 读取依赖清单时产生的非致命诊断（已带清单路径前缀）。
+    pub warnings: Vec<String>,
+}
+
+impl PackageGraph {
+    /// 以已加载的根清单为起点，加载全部（传递）本地 `path` 依赖。
+    ///
+    /// - 只有 `[dependencies.<name>] path = "…"`（且带 `owner`）会加载；
+    /// - 任何 `version` / `git` 等非 path 来源都明确拒绝（后续 P2）；
+    /// - 被依赖包的 `[project].name` 必须等于依赖名（0032 D4）；
+    /// - 包级依赖环报错；同一 `@owner/name` 指向两个不同目录时报错；
+    /// - 同一包被多处依赖（菱形）只加载一次。
+    pub fn load(root_manifest: &Manifest, root_source_root: &Path) -> Result<PackageGraph, String> {
+        let root = LocalPackage {
+            owner: None,
+            name: root_manifest.project.name.clone(),
+            manifest: root_manifest.clone(),
+            source_root: canonical_path(root_source_root),
+        };
+        let mut graph = PackageGraph {
+            root,
+            packages: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        let root_key = canonical_path(&root_manifest.root);
+        let label = package_label(root_manifest);
+        let mut stack: Vec<(PathBuf, String)> = vec![(root_key, label)];
+        load_path_dependencies(root_manifest, &mut graph, &mut stack)?;
+        Ok(graph)
+    }
+
+    /// 按 `owner` + 包名查依赖（参数不带 `@` / 斜杠）。
+    pub fn dependency(&self, owner: &str, name: &str) -> Option<&LocalPackage> {
+        self.packages.get(&format!("{owner}/{name}"))
+    }
+
+    /// 文件属于哪个依赖包（按清单根的最长前缀）；根包文件返回 None。
+    pub fn dependency_for_file(&self, file: &Path) -> Option<&LocalPackage> {
+        let file = canonical_path(file);
+        let mut best: Option<(usize, &LocalPackage)> = None;
+        for package in self.packages.values() {
+            let root = canonical_path(&package.manifest.root);
+            if file.starts_with(&root) {
+                let len = root.as_os_str().len();
+                if best.as_ref().map_or(true, |(best_len, _)| len > *best_len) {
+                    best = Some((len, package));
+                }
+            }
+        }
+        best.map(|(_, package)| package)
+    }
+}
+
+fn canonical_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn package_label(manifest: &Manifest) -> String {
+    manifest
+        .project
+        .name
+        .clone()
+        .or_else(|| {
+            manifest
+                .root
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+        })
+        .unwrap_or_else(|| "根包".to_string())
+}
+
+/// 依赖包的源码根：`[project].source`，否则入口文件目录，再否则清单目录。
+fn dependency_source_root(manifest: &Manifest) -> PathBuf {
+    match &manifest.project.source {
+        Some(source) => canonical_path(&manifest.root.join(source)),
+        None => match manifest.entry_path() {
+            Some(entry) => canonical_path(entry.parent().unwrap_or(&manifest.root)),
+            None => canonical_path(&manifest.root),
+        },
+    }
+}
+
+fn remote_dependency_error(name: &str, spec: &DependencySpec) -> String {
+    let source = if let Some(git) = &spec.git {
+        format!("git = \"{git}\"")
+    } else if let Some(version) = &spec.version {
+        format!("version = \"{version}\"")
+    } else {
+        "非 path 来源".to_string()
+    };
+    format!(
+        "依赖 \"{name}\" 使用 {source}：当前阶段（0032 §9，本地 path 包）只支持 [dependencies.{name}] 的 path + owner；不联网、不下载、不做版本求解，registry / git / 版本 / lockfile 属于后续 P2"
+    )
+}
+
+fn load_path_dependencies(
+    manifest: &Manifest,
+    graph: &mut PackageGraph,
+    stack: &mut Vec<(PathBuf, String)>,
+) -> Result<(), String> {
+    for (name, spec) in &manifest.dependencies {
+        if spec.path.is_none() {
+            return Err(remote_dependency_error(name, spec));
+        }
+        if spec.git.is_some() || spec.version.is_some() {
+            return Err(format!(
+                "[dependencies.{name}] 同时给出了 path 与 version / git：当前阶段只能使用本地 path 来源（0032 §9）"
+            ));
+        }
+        if spec.tag.is_some() || spec.rev.is_some() {
+            return Err(format!(
+                "[dependencies.{name}] 的 tag / rev 只用于 git 来源；本地 path 依赖不支持（0032 §9）"
+            ));
+        }
+        let Some(owner) = &spec.owner else {
+            return Err(format!(
+                "[dependencies.{name}] 是本地 path 依赖，但缺少 owner；导入名写作 @<owner>/{name}，请补上 owner = \"…\"（0032 D4）"
+            ));
+        };
+        let path_text = spec.path.as_deref().unwrap_or_default();
+        let dep_root = manifest.root.join(path_text);
+        let dep_manifest_path = dep_root.join("henosis.toml");
+        if !dep_manifest_path.is_file() {
+            return Err(format!(
+                "路径依赖 @{owner}/{name} 找不到清单 {}（path = \"{path_text}\"，相对 {}）",
+                dep_manifest_path.display(),
+                manifest.root.display()
+            ));
+        }
+        let loaded = load(&dep_manifest_path)
+            .map_err(|error| format!("路径依赖 @{owner}/{name} 的清单无效：{error}"))?
+            .ok_or_else(|| {
+                format!(
+                    "读取路径依赖 @{owner}/{name} 的清单失败：{}",
+                    dep_manifest_path.display()
+                )
+            })?;
+        for warning in &loaded.warnings {
+            graph.warnings.push(format!(
+                "{}（依赖 @{owner}/{name}）：{warning}",
+                dep_manifest_path.display()
+            ));
+        }
+        let dep_manifest = loaded.manifest;
+        let key = format!("{owner}/{name}");
+        let dep_canonical = canonical_path(&dep_manifest.root);
+
+        if let Some(position) = stack.iter().position(|(root, _)| root == &dep_canonical) {
+            let mut chain: Vec<String> = stack[position..]
+                .iter()
+                .map(|(_, label)| label.clone())
+                .collect();
+            chain.push(key.clone());
+            return Err(format!(
+                "本地 path 依赖成环：{}（0032 §9 不支持循环依赖）",
+                chain.join(" -> ")
+            ));
+        }
+
+        match &dep_manifest.project.name {
+            Some(actual) if actual == name => {}
+            Some(actual) => {
+                return Err(format!(
+                    "路径依赖 @{owner}/{name} 的 [project].name = \"{actual}\" 与依赖名 \"{name}\" 不一致（清单 {}；0032 D4）",
+                    dep_manifest_path.display()
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "路径依赖 @{owner}/{name} 的清单 {} 缺少 [project].name（被依赖时必须声明为 \"{name}\"，0032 D4）",
+                    dep_manifest_path.display()
+                ));
+            }
+        }
+
+        if let Some(existing) = graph.packages.get(&key) {
+            if canonical_path(&existing.manifest.root) != dep_canonical {
+                return Err(format!(
+                    "同一个导入名 @{key} 指向两个不同的本地包：{} 与 {}（本阶段不做版本 / 来源选择）",
+                    existing.manifest.root.display(),
+                    dep_manifest.root.display()
+                ));
+            }
+            continue;
+        }
+
+        let source_root = dependency_source_root(&dep_manifest);
+        graph.packages.insert(
+            key.clone(),
+            LocalPackage {
+                owner: Some(owner.clone()),
+                name: Some(name.clone()),
+                manifest: dep_manifest.clone(),
+                source_root,
+            },
+        );
+        stack.push((dep_canonical, key));
+        load_path_dependencies(&dep_manifest, graph, stack)?;
+        stack.pop();
+    }
+    Ok(())
 }
 
 /// 已知段与它们的已知键。
@@ -790,7 +1025,7 @@ fn apply_dependency_table(
         errors.push(invalid(
             first_line,
             &format!(
-                "[dependencies.{name}] 必须给出 version / git / path 中的恰好一个（P1 只校验，不下载）"
+                "[dependencies.{name}] 必须给出 version / git / path 中的恰好一个（本地 path 是当前唯一可加载的来源）"
             ),
         ));
         return;

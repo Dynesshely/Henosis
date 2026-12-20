@@ -582,3 +582,745 @@ fn anonymous_file_still_builds_like_before() {
     assert_eq!(stdout_of(&run), "7\n");
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// 0032 §9（#25 Option A）：本地 path 依赖 —— build / run / test 全离线
+// ---------------------------------------------------------------------------
+
+fn path_dependency_workspace(root: &Path) -> PathBuf {
+    write(
+        &root.join("base/henosis.toml"),
+        concat!(
+            "[project]\n",
+            "name = \"base\"\n",
+            "version = \"0.1.0\"\n",
+            "entry = \"src/main.henosis\"\n",
+            "source = \"src\"\n",
+        ),
+    );
+    write(
+        &root.join("base/src/main.henosis"),
+        "namespace me.base.main\n\nfn inc(n: Integer) -> Integer => n + 1\n",
+    );
+
+    write(
+        &root.join("util/henosis.toml"),
+        concat!(
+            "[project]\n",
+            "name = \"util\"\n",
+            "version = \"0.1.0\"\n",
+            "entry = \"src/main.henosis\"\n",
+            "source = \"src\"\n",
+            "\n",
+            "[dependencies.base]\n",
+            "owner = \"me\"\n",
+            "path = \"../base\"\n",
+        ),
+    );
+    write(
+        &root.join("util/src/main.henosis"),
+        concat!(
+            "namespace me.util.main\n",
+            "\n",
+            "import lib.helpers\n",
+            "import @me/base\n",
+            "\n",
+            "fn double_inc(n: Integer) -> Integer => plus_two(inc(n * 2))\n",
+        ),
+    );
+    write(
+        &root.join("util/src/lib/helpers.henosis"),
+        "namespace me.util.lib.helpers\n\nfn plus_two(n: Integer) -> Integer => n + 2\n",
+    );
+    write(
+        &root.join("util/src/extra.henosis"),
+        "namespace me.util.extra\n\nfn quadruple(n: Integer) -> Integer => n * 4\n",
+    );
+
+    write(
+        &root.join("app/henosis.toml"),
+        concat!(
+            "[project]\n",
+            "name = \"app\"\n",
+            "version = \"0.1.0\"\n",
+            "entry = \"src/main.henosis\"\n",
+            "source = \"src\"\n",
+            "\n",
+            "[dependencies.util]\n",
+            "owner = \"me\"\n",
+            "path = \"../util\"\n",
+        ),
+    );
+    write(
+        &root.join("app/src/main.henosis"),
+        concat!(
+            "import @me/util\n",
+            "import @me/util/extra\n",
+            "\n",
+            "fn main() {\n",
+            "    print(double_inc(20))\n",
+            "    print(quadruple(2))\n",
+            "}\n",
+            "\n",
+            "test \"path dependency\" {\n",
+            "    assert double_inc(3) == 9\n",
+            "    assert quadruple(3) == 12\n",
+            "}\n",
+        ),
+    );
+    root.join("app")
+}
+
+/// 代理指向不可达端口 + HENOSIS_LIB 指向不存在目录：path 依赖必须只靠本地清单解析。
+fn run_offline(dir: &Path, args: &[&str]) -> Output {
+    Command::new(henosis())
+        .args(args)
+        .current_dir(dir)
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("ALL_PROXY", "http://127.0.0.1:9")
+        .env("HENOSIS_LIB", dir.join("no-such-lib-root"))
+        .output()
+        .unwrap_or_else(|e| panic!("跑不动 henosis {args:?}: {e}"))
+}
+
+#[test]
+fn local_path_dependency_runs_tests_and_builds_offline() {
+    let root = scratch("pathdeps");
+    let app = path_dependency_workspace(&root);
+
+    let run = run_offline(&app, &["run"]);
+    assert_success(&run, "run（传递 path 依赖）");
+    assert_eq!(stdout_of(&run), "43\n8\n");
+
+    let test = run_offline(&app, &["test", &app.to_string_lossy()]);
+    assert_success(&test, "test（path 依赖）");
+    let report = stdout_of(&test);
+    assert!(report.contains("PASS main.henosis / path dependency"), "{report}");
+    assert!(report.contains("1 passed, 0 failed"), "{report}");
+
+    let main_path = app.join("src/main.henosis");
+    let modules = run_from(&app, &["modules", &main_path.to_string_lossy()]);
+    assert_success(&modules, "modules（path 依赖）");
+    let listing = stdout_of(&modules);
+    assert!(listing.contains("@me/util ->"), "{listing}");
+    assert!(listing.contains("@me/util/extra ->"), "{listing}");
+
+    let lint = run_from(&app, &["lint", &main_path.to_string_lossy()]);
+    assert_success(&lint, "lint（path 依赖）");
+    assert!(
+        !stdout_of(&lint).contains("module-not-found"),
+        "{}",
+        stdout_of(&lint)
+    );
+
+    if !have_c_compiler() {
+        eprintln!("跳过 build 部分：找不到 C 编译器");
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+    let build = run_offline(&app, &["build", &app.to_string_lossy()]);
+    assert_success(&build, "build（path 依赖）");
+    let exe = app.join("target").join(if cfg!(windows) {
+        "app.exe"
+    } else {
+        "app"
+    });
+    assert!(exe.is_file(), "没有产出 {}", exe.display());
+    assert_eq!(stdout_of(&Command::new(&exe).output().unwrap()), "43\n8\n");
+    // 依赖只被加载，不会被当成独立构建目标在各自目录里产出 target/。
+    assert!(!root.join("util/target").exists());
+    assert!(!root.join("base/target").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn path_dependency_errors_are_explicit() {
+    // 缺失清单（path 写错 / 目录不存在）
+    let root = scratch("pathmissing");
+    write(
+        &root.join("app/henosis.toml"),
+        concat!(
+            "[project]\nname = \"app\"\nentry = \"src/main.henosis\"\n",
+            "[dependencies.util]\nowner = \"me\"\npath = \"../missing\"\n",
+        ),
+    );
+    write(&root.join("app/src/main.henosis"), "fn main() { print(1) }\n");
+    let missing = run_in(&root.join("app"), &["run"]);
+    assert!(!missing.status.success());
+    let message = stderr_of(&missing) + &stdout_of(&missing);
+    assert!(message.contains("找不到清单"), "{message}");
+    assert!(message.contains("missing"), "{message}");
+
+    // [project].name 必须等于依赖名（0032 D4）
+    let mismatch_root = scratch("pathname");
+    write(
+        &mismatch_root.join("dep/henosis.toml"),
+        "[project]\nname = \"other\"\nentry = \"src/main.henosis\"\n",
+    );
+    write(&mismatch_root.join("dep/src/main.henosis"), "fn f() -> Integer => 1\n");
+    write(
+        &mismatch_root.join("app/henosis.toml"),
+        concat!(
+            "[project]\nname = \"app\"\nentry = \"src/main.henosis\"\n",
+            "[dependencies.dep]\nowner = \"me\"\npath = \"../dep\"\n",
+        ),
+    );
+    write(
+        &mismatch_root.join("app/src/main.henosis"),
+        "import @me/dep\n\nfn main() { print(f()) }\n",
+    );
+    let mismatch = run_in(&mismatch_root.join("app"), &["run"]);
+    assert!(!mismatch.status.success());
+    let message = stderr_of(&mismatch) + &stdout_of(&mismatch);
+    assert!(message.contains("[project].name"), "{message}");
+    assert!(message.contains("不一致"), "{message}");
+
+    // path 依赖没有 owner：说明导入名怎么写
+    let owner_root = scratch("pathowner");
+    write(
+        &owner_root.join("dep/henosis.toml"),
+        "[project]\nname = \"dep\"\nentry = \"src/main.henosis\"\n",
+    );
+    write(&owner_root.join("dep/src/main.henosis"), "fn f() -> Integer => 1\n");
+    write(
+        &owner_root.join("app/henosis.toml"),
+        concat!(
+            "[project]\nname = \"app\"\nentry = \"src/main.henosis\"\n",
+            "[dependencies.dep]\npath = \"../dep\"\n",
+        ),
+    );
+    write(&owner_root.join("app/src/main.henosis"), "fn main() { print(1) }\n");
+    let owner = run_in(&owner_root.join("app"), &["run"]);
+    assert!(!owner.status.success());
+    let message = stderr_of(&owner) + &stdout_of(&owner);
+    assert!(message.contains("owner"), "{message}");
+    assert!(message.contains("@<owner>/dep"), "{message}");
+
+    // 未声明的 @owner/pkg 导入：明确提示未声明依赖
+    let undeclared_root = scratch("pathundeclared");
+    write(
+        &undeclared_root.join("app/henosis.toml"),
+        "[project]\nname = \"app\"\nentry = \"src/main.henosis\"\n",
+    );
+    write(
+        &undeclared_root.join("app/src/main.henosis"),
+        "import @me/nope\n\nfn main() { print(1) }\n",
+    );
+    let undeclared = run_in(&undeclared_root.join("app"), &["run"]);
+    assert!(!undeclared.status.success());
+    let message = stderr_of(&undeclared) + &stdout_of(&undeclared);
+    assert!(message.contains("未声明依赖 @me/nope"), "{message}");
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&mismatch_root);
+    let _ = fs::remove_dir_all(&owner_root);
+    let _ = fs::remove_dir_all(&undeclared_root);
+}
+
+#[test]
+fn path_dependency_cycle_is_rejected() {
+    let root = scratch("pathcycle");
+    write(
+        &root.join("a/henosis.toml"),
+        concat!(
+            "[project]\nname = \"a\"\nentry = \"src/main.henosis\"\n",
+            "[dependencies.b]\nowner = \"me\"\npath = \"../b\"\n",
+        ),
+    );
+    write(&root.join("a/src/main.henosis"), "fn main() { print(1) }\n");
+    write(
+        &root.join("b/henosis.toml"),
+        concat!(
+            "[project]\nname = \"b\"\nentry = \"src/main.henosis\"\n",
+            "[dependencies.a]\nowner = \"me\"\npath = \"../a\"\n",
+        ),
+    );
+    write(&root.join("b/src/main.henosis"), "fn main() { print(2) }\n");
+    let output = run_in(&root.join("a"), &["run"]);
+    assert!(!output.status.success(), "包级 path 环不该成功");
+    let message = stderr_of(&output) + &stdout_of(&output);
+    assert!(message.contains("成环"), "{message}");
+    assert!(message.contains("me/a"), "{message}");
+    assert!(message.contains("me/b"), "{message}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn remote_dependency_sources_are_rejected_as_p2() {
+    for (name, manifest) in [
+        (
+            "git",
+            concat!(
+                "[project]\nname = \"app\"\nentry = \"src/main.henosis\"\n",
+                "[dependencies.remote]\nowner = \"acme\"\ngit = \"https://example.invalid/remote.git\"\ntag = \"v1.0.0\"\n",
+            ),
+        ),
+        (
+            "version",
+            concat!(
+                "[project]\nname = \"app\"\nentry = \"src/main.henosis\"\n",
+                "[dependencies]\nutil = \"1.2.3\"\n",
+            ),
+        ),
+    ] {
+        let root = scratch(&format!("remote-{name}"));
+        write(&root.join("henosis.toml"), manifest);
+        write(&root.join("src/main.henosis"), "fn main() { print(1) }\n");
+        for command in ["run", "build", "test"] {
+            let output = run_in(&root, &[command]);
+            assert!(!output.status.success(), "{command} 不该接受远程来源");
+            let message = stderr_of(&output) + &stdout_of(&output);
+            assert!(message.contains("后续 P2"), "{command}: {message}");
+            assert!(
+                message.contains("path"),
+                "{command} 的拒绝文案该说明只支持 path：{message}"
+            );
+        }
+        assert!(!root.join("target").exists(), "拒绝时不该产出 target/");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0032 §9：henosis new <dir>
+// ---------------------------------------------------------------------------
+
+#[test]
+fn henosis_new_scaffolds_a_package_that_runs_and_builds() {
+    let root = scratch("new");
+    let dir = root.join("my-app");
+    let created = run_from(&root, &["new", &dir.to_string_lossy()]);
+    assert_success(&created, "henosis new");
+    let manifest = fs::read_to_string(dir.join("henosis.toml")).expect("缺少 henosis.toml");
+    assert!(manifest.contains("name = \"my-app\""), "{manifest}");
+    assert!(manifest.contains("entry = \"src/main.henosis\""), "{manifest}");
+    assert!(dir.join("src/main.henosis").is_file());
+
+    let run = run_in(&dir, &["run"]);
+    assert_success(&run, "新包直接 run");
+    assert_eq!(stdout_of(&run), "hello from my-app\n");
+
+    let format = run_in(&dir, &["format", "--check", "src/main.henosis"]);
+    assert_success(&format, "新包入口应通过 format --check");
+
+    if have_c_compiler() {
+        let build = run_in(&dir, &["build"]);
+        assert_success(&build, "新包直接 build");
+        let exe = dir.join("target").join(if cfg!(windows) {
+            "my-app.exe"
+        } else {
+            "my-app"
+        });
+        assert!(exe.is_file(), "没有产出 {}", exe.display());
+        assert_eq!(stdout_of(&Command::new(&exe).output().unwrap()), "hello from my-app\n");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn henosis_new_never_overwrites_existing_paths() {
+    let root = scratch("newexists");
+
+    // 非空目录：拒绝，原文件保持不动
+    let occupied = root.join("occupied");
+    write(&occupied.join("keep.txt"), "keep");
+    let refused = run_from(&root, &["new", &occupied.to_string_lossy()]);
+    assert!(!refused.status.success(), "已有非空目录不该被覆盖");
+    let message = stderr_of(&refused) + &stdout_of(&refused);
+    assert!(message.contains("已存在") || message.contains("不会覆盖"), "{message}");
+    assert_eq!(fs::read_to_string(occupied.join("keep.txt")).unwrap(), "keep");
+    assert!(!occupied.join("henosis.toml").exists());
+    assert!(!occupied.join("src").exists());
+
+    // 空目录：同样拒绝（不往已有目录里写东西）
+    let empty = root.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let refused = run_from(&root, &["new", &empty.to_string_lossy()]);
+    assert!(!refused.status.success(), "已有空目录也应当拒绝");
+    assert!(!empty.join("henosis.toml").exists());
+
+    // 已有文件：拒绝且内容不变
+    let file = root.join("plain.txt");
+    write(&file, "original");
+    let refused = run_from(&root, &["new", &file.to_string_lossy()]);
+    assert!(!refused.status.success(), "已有文件不该被覆盖");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+
+    // 目录名不是合法包名时：清理成合法包名，不把奇怪字符写进清单
+    let odd = root.join("My App!");
+    let created = run_from(&root, &["new", &odd.to_string_lossy()]);
+    assert_success(&created, "henosis new（非常规目录名）");
+    let manifest = fs::read_to_string(odd.join("henosis.toml")).unwrap();
+    assert!(manifest.contains("name = \"my-app\""), "{manifest}");
+    let run = run_in(&odd, &["run"]);
+    assert_success(&run, "清理后的新包 run");
+    assert_eq!(stdout_of(&run), "hello from my-app\n");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+
+// ---------------------------------------------------------------------------
+// packages-review 回归：包图错误、符号链接、命名空间、.. 模块、lint / LSP
+// ---------------------------------------------------------------------------
+
+#[test]
+fn path_dependency_graph_error_cases_are_explicit() {
+    // 同一个 @owner/name 从两条依赖路径指向两个不同目录
+    let dup_root = scratch("pathdupe");
+    write(
+        &dup_root.join("shared-a/henosis.toml"),
+        "[project]\nname = \"shared\"\nentry = \"src/main.henosis\"\n",
+    );
+    write(&dup_root.join("shared-a/src/main.henosis"), "fn s() -> Integer => 1\n");
+    write(
+        &dup_root.join("shared-b/henosis.toml"),
+        "[project]\nname = \"shared\"\nentry = \"src/main.henosis\"\n",
+    );
+    write(&dup_root.join("shared-b/src/main.henosis"), "fn s() -> Integer => 2\n");
+    write(
+        &dup_root.join("left/henosis.toml"),
+        concat!(
+            "[project]\nname = \"left\"\nentry = \"src/main.henosis\"\n",
+            "[dependencies.shared]\nowner = \"me\"\npath = \"../shared-a\"\n",
+        ),
+    );
+    write(&dup_root.join("left/src/main.henosis"), "fn f() -> Integer => 1\n");
+    write(
+        &dup_root.join("right/henosis.toml"),
+        concat!(
+            "[project]\nname = \"right\"\nentry = \"src/main.henosis\"\n",
+            "[dependencies.shared]\nowner = \"me\"\npath = \"../shared-b\"\n",
+        ),
+    );
+    write(&dup_root.join("right/src/main.henosis"), "fn f() -> Integer => 2\n");
+    write(
+        &dup_root.join("app/henosis.toml"),
+        concat!(
+            "[project]\nname = \"app\"\nentry = \"src/main.henosis\"\n",
+            "[dependencies.left]\nowner = \"me\"\npath = \"../left\"\n",
+            "[dependencies.right]\nowner = \"me\"\npath = \"../right\"\n",
+        ),
+    );
+    write(&dup_root.join("app/src/main.henosis"), "fn main() { print(1) }\n");
+    let duplicate = run_in(&dup_root.join("app"), &["run"]);
+    assert!(!duplicate.status.success());
+    let message = stderr_of(&duplicate) + &stdout_of(&duplicate);
+    assert!(message.contains("同一个导入名 @me/shared"), "{message}");
+    assert!(message.contains("两个不同的本地包"), "{message}");
+
+    // 被依赖包缺 [project].name
+    let noname_root = scratch("pathnoname");
+    write(
+        &noname_root.join("dep/henosis.toml"),
+        "[project]\nentry = \"src/main.henosis\"\n",
+    );
+    write(&noname_root.join("dep/src/main.henosis"), "fn f() -> Integer => 1\n");
+    write(
+        &noname_root.join("app/henosis.toml"),
+        concat!(
+            "[project]\nname = \"app\"\nentry = \"src/main.henosis\"\n",
+            "[dependencies.dep]\nowner = \"me\"\npath = \"../dep\"\n",
+        ),
+    );
+    write(
+        &noname_root.join("app/src/main.henosis"),
+        "import @me/dep\n\nfn main() { print(f()) }\n",
+    );
+    let noname = run_in(&noname_root.join("app"), &["run"]);
+    assert!(!noname.status.success());
+    let message = stderr_of(&noname) + &stdout_of(&noname);
+    assert!(message.contains("缺少 [project].name"), "{message}");
+    assert!(message.contains("dep"), "{message}");
+
+    // 依赖里的命名空间反例：按依赖自己的源码根应为 main
+    let ns_root = scratch("pathbadns");
+    write(
+        &ns_root.join("util/henosis.toml"),
+        concat!(
+            "[project]\nname = \"util\"\nentry = \"src/main.henosis\"\nsource = \"src\"\n",
+        ),
+    );
+    write(
+        &ns_root.join("util/src/main.henosis"),
+        "namespace wrong.name\n\nfn util_fn() -> Integer => 1\n",
+    );
+    write(
+        &ns_root.join("app/henosis.toml"),
+        concat!(
+            "[project]\nname = \"app\"\nentry = \"src/main.henosis\"\nsource = \"src\"\n",
+            "[dependencies.util]\nowner = \"me\"\npath = \"../util\"\n",
+        ),
+    );
+    write(
+        &ns_root.join("app/src/main.henosis"),
+        "import @me/util\n\nfn main() { print(util_fn()) }\n",
+    );
+    let namespace = run_in(&ns_root.join("app"), &["run"]);
+    assert!(!namespace.status.success());
+    let message = stderr_of(&namespace) + &stdout_of(&namespace);
+    assert!(message.contains("声明了命名空间 wrong.name"), "{message}");
+    assert!(message.contains("应为 main"), "{message}");
+
+    // @owner/pkg 子路径里的 .. 必须拒绝（不能逃出依赖源码根）
+    let dotdot_root = scratch("pathdotdot");
+    write(
+        &dotdot_root.join("util/henosis.toml"),
+        "[project]\nname = \"util\"\nentry = \"src/main.henosis\"\nsource = \"src\"\n",
+    );
+    write(
+        &dotdot_root.join("util/src/main.henosis"),
+        "fn util_fn() -> Integer => 1\n",
+    );
+    write(
+        &dotdot_root.join("app/henosis.toml"),
+        concat!(
+            "[project]\nname = \"app\"\nentry = \"src/main.henosis\"\nsource = \"src\"\n",
+            "[dependencies.util]\nowner = \"me\"\npath = \"../util\"\n",
+        ),
+    );
+    write(
+        &dotdot_root.join("app/src/main.henosis"),
+        "import @me/util/../secret\n\nfn main() { print(util_fn()) }\n",
+    );
+    let dotdot = run_in(&dotdot_root.join("app"), &["run"]);
+    assert!(!dotdot.status.success(), ".. 模块路径不该成功");
+    let message = stderr_of(&dotdot) + &stdout_of(&dotdot);
+    assert!(message.contains("无效的模块名"), "{message}");
+
+    let _ = fs::remove_dir_all(&dup_root);
+    let _ = fs::remove_dir_all(&noname_root);
+    let _ = fs::remove_dir_all(&ns_root);
+    let _ = fs::remove_dir_all(&dotdot_root);
+}
+
+#[cfg(windows)]
+fn create_dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(target, link)
+}
+
+#[cfg(unix)]
+fn create_dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[test]
+fn henosis_new_refuses_existing_symlink_when_platform_allows() {
+    let root = scratch("newlink");
+    let real = root.join("real");
+    write(&real.join("keep.txt"), "keep");
+    let link = root.join("link");
+    if create_dir_symlink(&real, &link).is_err() {
+        eprintln!("跳过：当前平台 / 权限无法创建目录符号链接");
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+    let refused = run_from(&root, &["new", &link.to_string_lossy()]);
+    assert!(!refused.status.success(), "已有目录符号链接不该被覆盖");
+    assert_eq!(fs::read_to_string(real.join("keep.txt")).unwrap(), "keep");
+    assert!(!real.join("henosis.toml").exists());
+    assert!(!link.join("henosis.toml").exists());
+
+    // dangling symlink 也属于“已有路径”：symlink_metadata 能看到，拒绝写入。
+    let missing_target = root.join("missing-target");
+    let dangling = root.join("dangling-link");
+    if create_dir_symlink(&missing_target, &dangling).is_ok() {
+        let refused = run_from(&root, &["new", &dangling.to_string_lossy()]);
+        assert!(!refused.status.success(), "dangling symlink 也不该被写入");
+        assert!(!missing_target.exists());
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn henosis_new_dotdot_target_does_not_create_parent_dirs() {
+    let root = scratch("newdotdot");
+    let weird = root.join("never-created").join("..");
+    let refused = run_from(&root, &["new", &weird.to_string_lossy()]);
+    assert!(!refused.status.success(), "以 .. 结尾的目标路径应被拒绝");
+    assert!(
+        !root.join("never-created").exists(),
+        "拒绝前不该先建出空父目录"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn lint_reports_manifest_errors_instead_of_undeclared_import() {
+    let root = scratch("lintbadgraph");
+
+    // git 依赖 + import：应是 manifest-error（后续 P2），不是「未声明依赖」
+    write(
+        &root.join("gitapp/henosis.toml"),
+        concat!(
+            "[project]\nname = \"app\"\nentry = \"src/main.henosis\"\nsource = \"src\"\n",
+            "[dependencies.remote]\nowner = \"acme\"\ngit = \"https://example.invalid/remote.git\"\n",
+        ),
+    );
+    let git_main = root.join("gitapp/src/main.henosis");
+    write(
+        &git_main,
+        "import @acme/remote\n\nfn main() { print(remote_fn()) }\n",
+    );
+    let git_lint = run_from(&root, &["lint", &git_main.to_string_lossy()]);
+    assert!(!git_lint.status.success(), "清单错误在 lint 里应是 Error");
+    let message = stdout_of(&git_lint) + &stderr_of(&git_lint);
+    assert!(message.contains("manifest-error"), "{message}");
+    assert!(message.contains("后续 P2"), "{message}");
+    assert!(!message.contains("未声明依赖 @acme/remote"), "{message}");
+    assert!(!message.contains("module-not-found"), "{message}");
+
+    // 坏 path 依赖 + import：同样只报 manifest-error
+    write(
+        &root.join("badpath/henosis.toml"),
+        concat!(
+            "[project]\nname = \"app\"\nentry = \"src/main.henosis\"\nsource = \"src\"\n",
+            "[dependencies.util]\nowner = \"me\"\npath = \"../missing\"\n",
+        ),
+    );
+    let bad_main = root.join("badpath/src/main.henosis");
+    write(
+        &bad_main,
+        "import @me/util\n\nfn main() { print(util_fn()) }\n",
+    );
+    let bad_lint = run_from(&root, &["lint", &bad_main.to_string_lossy()]);
+    assert!(!bad_lint.status.success(), "坏 path 依赖在 lint 里应是 Error");
+    let message = stdout_of(&bad_lint) + &stderr_of(&bad_lint);
+    assert!(message.contains("manifest-error"), "{message}");
+    assert!(message.contains("找不到清单"), "{message}");
+    assert!(!message.contains("未声明依赖 @me/util"), "{message}");
+    assert!(!message.contains("module-not-found"), "{message}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+
+/// 启动真实 henosis lsp --stdio，发 initialize → didOpen → definition，返回 id=2 响应。
+fn lsp_definition_response(
+    project_dir: &Path,
+    lib_dir: &Path,
+    file: &Path,
+    text: &str,
+    needle: &str,
+) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+
+    fn send(stdin: &mut std::process::ChildStdin, body: &str) {
+        let frame = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+        stdin.write_all(frame.as_bytes()).expect("写 lsp stdin 失败");
+        stdin.flush().expect("flush lsp stdin 失败");
+    }
+
+    fn read_one(reader: &mut BufReader<std::process::ChildStdout>) -> String {
+        let mut length = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return String::new();
+            }
+            let trimmed = line.trim_end();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+                length = rest.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut buffer = vec![0u8; length];
+        if reader.read_exact(&mut buffer).is_err() {
+            return String::new();
+        }
+        String::from_utf8_lossy(&buffer).to_string()
+    }
+
+    let mut child = Command::new(henosis())
+        .args(["lsp", "--stdio"])
+        .current_dir(project_dir)
+        .env("HENOSIS_LIB", lib_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("启动 henosis lsp --stdio 失败");
+    let mut stdin = child.stdin.take().expect("lsp 没有 stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("lsp 没有 stdout"));
+
+    let uri = format!(
+        "file:///{}",
+        file.to_string_lossy().replace('\\', "/").replace(' ', "%20")
+    );
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}"#,
+    );
+    loop {
+        let message = read_one(&mut reader);
+        assert!(!message.is_empty(), "LSP 在 initialize 响应前关闭了输出");
+        if message.contains("\"id\":1") {
+            break;
+        }
+    }
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+    );
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r");
+    let did_open = format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"henosis","version":1,"text":"{escaped}"}}}}}}"#
+    );
+    send(&mut stdin, &did_open);
+
+    let byte = text.find(needle).expect("测试文本里没有 definition 目标名");
+    let line = text[..byte].matches('\n').count();
+    let line_start = text[..byte].rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let character = text[line_start..byte].chars().count();
+    let definition = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":{line},"character":{character}}}}}}}"#
+    );
+    send(&mut stdin, &definition);
+    let response = loop {
+        let message = read_one(&mut reader);
+        assert!(!message.is_empty(), "LSP 在 definition 响应前关闭了输出");
+        if message.contains("\"id\":2") {
+            break message;
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    response
+}
+
+#[test]
+fn lsp_definition_skips_manifest_error_instead_of_falling_back_to_lib_root() {
+    let root = scratch("lspbadgraph");
+    let app = root.join("app");
+    write(
+        &app.join("henosis.toml"),
+        concat!(
+            "[project]\nname = \"app\"\nentry = \"src/main.henosis\"\nsource = \"src\"\n",
+            "[dependencies.remote]\nowner = \"acme\"\ngit = \"https://example.invalid/remote.git\"\n",
+        ),
+    );
+    let text = "import @acme/remote\n\nfn main() {\n    print(remote_fn())\n}\n";
+    let main = app.join("src/main.henosis");
+    write(&main, text);
+    // 旧 for_file 吞掉包图错误后，会退回没有包上下文的 Resolver，再从 HENOSIS_LIB
+    // 命中这个同名文件并给出一个 definition——修复后必须返回 null。
+    write(
+        &root.join("lib/acme/remote.henosis"),
+        "fn remote_fn() -> Integer => 1\n",
+    );
+    let response = lsp_definition_response(&app, &root.join("lib"), &main, text, "remote_fn");
+    let parsed = henosis::json::parse(&response).expect("definition 响应不是合法 JSON");
+    assert!(
+        matches!(parsed.get("result"), Some(henosis::json::Json::Null)),
+        "清单有错时 definition 应返回 null（不走旧 lib 兜底）：{response}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}

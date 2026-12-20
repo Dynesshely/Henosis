@@ -4,10 +4,11 @@
 //!   ./x  与 ../x  相对于导入者文件
 //!   a.b.c         相对于**源码根**：<源码根>/a/b/c.henosis
 //!   @core/… @std/…  **内建模块表**优先（不碰磁盘），其次 <lib 根>/…
-//!   @<owner>/<pkg> P2 起由依赖图解析；P1 仍只查 <lib 根>
+//!   @<owner>/<pkg> 由本地 path 包图解析（0032 §9）；找不到时回退 <lib 根>
 //! lib 根默认取环境变量 HENOSIS_LIB，其次 <可执行文件>/../lib，再次项目根。
 
 use crate::parser::{Node, NodeKind};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// 一个已解析成磁盘文件或内建模块的 import 目标。
@@ -43,6 +44,10 @@ pub struct Resolver {
     pub lib_root: PathBuf,
     /// 点分模块名的根 = 包的**源码根**（0032 D1；无清单时退化为入口文件目录）。
     pub project_root: PathBuf,
+    /// 已加载的本地 path 依赖（key = `owner/name`）。
+    packages: BTreeMap<String, crate::manifest::LocalPackage>,
+    /// 根包的清单根：用来判断一个文件属于根包还是（可能嵌套在其中的）依赖包。
+    root_package_root: Option<PathBuf>,
 }
 
 impl Resolver {
@@ -60,7 +65,121 @@ impl Resolver {
         Resolver {
             lib_root,
             project_root: project_root.to_path_buf(),
+            packages: BTreeMap::new(),
+            root_package_root: None,
         }
+    }
+
+    /// 挂上已加载的本地 path 包图（0032 §9）。
+    pub fn attach_packages(&mut self, graph: &crate::manifest::PackageGraph) {
+        self.packages = graph.packages.clone();
+        self.root_package_root = Some(graph.root.manifest.root.clone());
+    }
+
+    /// 按文件位置构造解析器：最近的清单 → 源码根 + 本地 path 包图。
+    /// 没有清单（匿名文件）时沿用旧的「入口文件目录」行为；清单或包图有错时返回 Err，
+    /// 由调用方显式处理：lint 推 manifest-error 诊断，LSP 跳过跨文件查找。
+    pub fn try_for_file(path: &Path) -> Result<Self, String> {
+        let parent = path.parent().unwrap_or(Path::new("."));
+        let Some(manifest_path) = crate::manifest::find_manifest(path) else {
+            return Ok(Self::new(parent));
+        };
+        let Some(loaded) = crate::manifest::load(&manifest_path)? else {
+            return Err(format!("找不到清单 {}", manifest_path.display()));
+        };
+        let source_root = loaded.manifest.source_root(path);
+        let graph = crate::manifest::PackageGraph::load(&loaded.manifest, &source_root)?;
+        let mut resolver = Self::new(&source_root);
+        resolver.attach_packages(&graph);
+        Ok(resolver)
+    }
+
+    /// 一个文件所属包的源码根：依赖包按清单根的最长前缀判定；否则是根包。
+    fn source_root_for(&self, importer: &Path) -> PathBuf {
+        let importer =
+            std::fs::canonicalize(importer).unwrap_or_else(|_| importer.to_path_buf());
+        let mut best: Option<(usize, PathBuf)> = None;
+        if let Some(root) = &self.root_package_root {
+            let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            if importer.starts_with(&root) {
+                best = Some((root.as_os_str().len(), self.project_root.clone()));
+            }
+        }
+        for package in self.packages.values() {
+            let root = std::fs::canonicalize(&package.manifest.root)
+                .unwrap_or_else(|_| package.manifest.root.clone());
+            if importer.starts_with(&root) {
+                let len = root.as_os_str().len();
+                if best.as_ref().map_or(true, |(best_len, _)| len > *best_len) {
+                    best = Some((len, package.source_root.clone()));
+                }
+            }
+        }
+        best.map(|(_, root)| root)
+            .unwrap_or_else(|| self.project_root.clone())
+    }
+
+    /// 解析 `@<owner>/<pkg>[/<模块>]`（0032 §9）：
+    /// - `@owner/pkg` → 依赖清单的 `[project].entry`；
+    /// - `@owner/pkg/a/b`（也接受 `a.b`）→ 依赖源码根下的 `a/b.henosis`。
+    /// 不在已加载的 path 依赖里时返回 Ok(None)，让调用方回退旧的 lib_root 查找。
+    fn resolve_package(&self, module: &str, rest: &str) -> Result<Option<Resolved>, String> {
+        let segments: Vec<&str> = rest.split('/').collect();
+        if segments.len() < 2 || segments[0].is_empty() || segments[1].is_empty() {
+            return Ok(None);
+        }
+        let key = format!("{}/{}", segments[0], segments[1]);
+        let Some(package) = self.packages.get(&key) else {
+            return Ok(None);
+        };
+        if segments.len() == 2 {
+            let Some(entry) = package.manifest.entry_path() else {
+                return Err(format!(
+                    "依赖 @{key} 的清单没有 [project].entry：请写 @{key}/<模块>，或在被依赖包的清单里补上 [project].entry"
+                ));
+            };
+            if !entry.is_file() {
+                return Err(format!(
+                    "依赖 @{key} 的入口文件不存在：{}（[project].entry）",
+                    entry.display()
+                ));
+            }
+            return Ok(Some(Resolved::File(
+                std::fs::canonicalize(&entry).unwrap_or(entry),
+            )));
+        }
+        let mut path = package.source_root.clone();
+        for segment in &segments[2..] {
+            if segment.is_empty() || segment.contains('\\') || segment.contains(':') {
+                return Err(format!("无效的模块名：{module}"));
+            }
+            for part in segment.split('.') {
+                if part.is_empty()
+                    || part == "."
+                    || part == ".."
+                    || part.contains('\\')
+                    || part.contains(':')
+                {
+                    return Err(format!(
+                        "无效的模块名：{module}（@<owner>/<pkg>/<模块> 内不能有 .. 或空段）"
+                    ));
+                }
+                path.push(part);
+            }
+        }
+        path.set_extension("henosis");
+        if path.is_file() {
+            return Ok(Some(Resolved::File(
+                std::fs::canonicalize(&path).unwrap_or(path),
+            )));
+        }
+        Err(format!(
+            "找不到模块 {module}（依赖 @{key} 的源码根 {} 下没有 {}）",
+            package.source_root.display(),
+            path.strip_prefix(&package.source_root)
+                .unwrap_or(&path)
+                .display()
+        ))
     }
 
     /// 完整解析：内建模块表优先于磁盘（0032 D5）。
@@ -81,9 +200,29 @@ impl Resolver {
                     "找不到模块 {module}（内建标准库没有这个模块，见 docs/stdlib）"
                 ));
             }
+            // 本地 path 依赖（0032 §9）：@<owner>/<pkg> 或 @<owner>/<pkg>/<模块>。
+            if let Some(found) = self.resolve_package(module, rest)? {
+                return Ok(found);
+            }
             let candidate = self.lib_root.join(format!("{rest}.henosis"));
             if candidate.exists() {
                 return Ok(Resolved::File(candidate));
+            }
+            let segments: Vec<&str> = rest.split('/').collect();
+            if segments.len() >= 2
+                && segments[0] != "extra"
+                && !segments[0].is_empty()
+                && !segments[1].is_empty()
+            {
+                return Err(format!(
+                    "未声明依赖 @{}/{}：找不到模块 {module}（在清单里写 [dependencies.{}] owner = \"{}\" path = \"…\"，并确认被依赖包的 [project].name 为 \"{}\"；也查找了 {}）",
+                    segments[0],
+                    segments[1],
+                    segments[1],
+                    segments[0],
+                    segments[1],
+                    candidate.display()
+                ));
             }
             return Err(format!(
                 "找不到模块 {module}（查找 {}）",
@@ -110,12 +249,13 @@ impl Resolver {
             };
         }
         let relative = module.starts_with("./") || module.starts_with("../");
+        let importer_root = self.source_root_for(importer);
         let candidate = if relative {
             let base = importer.parent().unwrap_or(Path::new("."));
             base.join(format!("{module}.henosis"))
         } else if module.contains('.') && !module.contains('/') {
             // 点分模块名：相对源码根，与文件结构一一对应
-            let candidate = match path_from_namespace(module, &self.project_root) {
+            let candidate = match path_from_namespace(module, &importer_root) {
                 Some(path) => path,
                 None => return Err(format!("无效的模块名：{module}")),
             };
@@ -124,7 +264,7 @@ impl Resolver {
             }
             return Err(format!(
                 "找不到模块 {module}（按源码根 {} 查找 {}）",
-                self.project_root.display(),
+                importer_root.display(),
                 candidate.display()
             ));
         } else {
@@ -320,10 +460,8 @@ mod tests {
         std::fs::write(lib.join("extra/retry/index.henosis"), "").unwrap();
         std::fs::write(project.join("helper.henosis"), "").unwrap();
 
-        let resolver = Resolver {
-            lib_root: lib.clone(),
-            project_root: project.clone(),
-        };
+        let mut resolver = Resolver::new(&project);
+        resolver.lib_root = lib.clone();
         let importer = project.join("main.henosis");
         // @extra/* 走磁盘（0008:13 的前两级不变）。
         assert!(resolver.resolve(&importer, "@extra/retry/index").is_ok());
@@ -341,10 +479,8 @@ mod tests {
         std::fs::create_dir_all(dir.join("std")).unwrap();
         std::fs::write(dir.join("std/net.henosis"), "fn fetch() -> Integer => 1\n").unwrap();
 
-        let resolver = Resolver {
-            lib_root: dir.clone(),
-            project_root: dir.clone(),
-        };
+        let mut resolver = Resolver::new(&dir);
+        resolver.lib_root = dir.clone();
         let importer = dir.join("main.henosis");
         assert_eq!(
             resolver.resolve_module(&importer, "@std/net").unwrap(),
@@ -365,6 +501,8 @@ pub struct GraphOptions<'a> {
     pub source_root: Option<&'a Path>,
     /// @ 的磁盘根。None = 沿用 HENOSIS_LIB → <exe>/../lib → 源码根。
     pub lib_root: Option<&'a Path>,
+    /// 本地 path 包图（0032 §9）。None = 只有根包（匿名包 / 无 path 依赖）。
+    pub packages: Option<&'a crate::manifest::PackageGraph>,
 }
 
 /// 按 import 递归加载，返回**依赖在前、入口在后**的 (路径, 源码) 列表。
@@ -392,13 +530,18 @@ pub fn load_graph_with(
     if let Some(lib_root) = options.lib_root {
         resolver.lib_root = lib_root.to_path_buf();
     }
+    if let Some(graph) = options.packages {
+        resolver.attach_packages(graph);
+    }
     visit(entry, &resolver, &mut out, &mut seen)?;
     // 命名空间必须与文件结构一致（0021 的强制约束）
     for (path, src) in &out {
         let parsed = crate::parser::parse(src);
         if let Some(declared) = namespace_of(&parsed.root) {
-            // 以**源码根**为根（不是入口目录），允许更上层的目录参与命名空间
-            let expected = namespace_from_path(path, &source_root);
+            // 以文件所属包的**源码根**为根（不是入口目录）：依赖包里的点分 import 与
+            // 命名空间校验都相对它自己的源码根（0032 §9）。
+            let owner_root = resolver.source_root_for(path);
+            let expected = namespace_from_path(path, &owner_root);
             if let Some(expected) = expected {
                 if declared != expected && !declared.ends_with(&format!(".{expected}")) {
                     return Err(format!(

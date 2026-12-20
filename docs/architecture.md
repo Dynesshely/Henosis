@@ -107,6 +107,7 @@ examples/bench/          微基准（light 三后端可比，heavy 只比原生�
 | `henosis build <文件> [--out <exe>]` | 编译为原生可执行（C 后端） |
 | `henosis build <文件> --emit-llvm[=<ll>] --out <exe>` | 编译为原生可执行（LLVM 后端）；`--emit-llvm` 是开关，不给值就写默认命名 |
 | `henosis test [--update] [路径...]` | 跑 `test` / `property` / `snapshot` 块 |
+| `henosis new <目录>` | 生成最小 Henosis 包（`henosis.toml` + `src/main.henosis`）；目标已存在时拒绝，不覆盖 |
 | `henosis lint <路径>` | 诊断汇总（编辑器用） |
 | `henosis lsp --stdio` | 启动语言服务器 |
 ## 三条执行路径

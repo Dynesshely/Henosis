@@ -194,26 +194,37 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
 
     // 3.5 模块解析：import 的目标必须存在
     if let Some(path) = path {
-        let resolver = crate::modules::Resolver::new(path.parent().unwrap_or(std::path::Path::new(".")));
-        for node in &parsed.root.children {
-            if node.kind != NodeKind::Import {
-                continue;
-            }
-            let Some(module) = crate::modules::module_path_of(node) else {
-                continue;
-            };
-            if let Err(error) = resolver.resolve(path, &module) {
-                let byte = parsed.tokens.get(node.start).map(|t| t.start).unwrap_or(0);
-                // 标准库尚未提供时按警告处理：语法合法，缺的是实现
-                let std_module = module.starts_with("@std/") || module.starts_with("@extra/");
-                out.push(Diagnostic {
-                    line: line_of(src, byte),
-                    column: column_of(src, byte),
-                    length: 6,
-                    severity: if std_module { Severity::Warning } else { Severity::Error },
-                    code: "module-not-found",
-                    message: error,
-                });
+        match crate::modules::Resolver::try_for_file(path) {
+            Err(error) => out.push(Diagnostic {
+                line: 1,
+                column: 1,
+                length: 1,
+                severity: Severity::Error,
+                code: "manifest-error",
+                message: error,
+            }),
+            Ok(resolver) => {
+                for node in &parsed.root.children {
+                    if node.kind != NodeKind::Import {
+                        continue;
+                    }
+                    let Some(module) = crate::modules::module_path_of(node) else {
+                        continue;
+                    };
+                    if let Err(error) = resolver.resolve(path, &module) {
+                        let byte = parsed.tokens.get(node.start).map(|t| t.start).unwrap_or(0);
+                        // 标准库尚未提供时按警告处理：语法合法，缺的是实现
+                        let std_module = module.starts_with("@std/") || module.starts_with("@extra/");
+                        out.push(Diagnostic {
+                            line: line_of(src, byte),
+                            column: column_of(src, byte),
+                            length: 6,
+                            severity: if std_module { Severity::Warning } else { Severity::Error },
+                            code: "module-not-found",
+                            message: error,
+                        });
+                    }
+                }
             }
         }
     }

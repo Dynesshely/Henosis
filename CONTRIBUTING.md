@@ -51,7 +51,7 @@ A syntax change is not complete until it is reflected in **parser, formatter, LS
 
 ## Packages
 
-"Packages" today means the P1 layer: manifests, directory builds, `@std` modules and package test/build entry points. `[dependencies]` is parsed but not fetched; there is no registry or network package manager. The next agreed step is **local `path` dependencies plus `henosis new`**, after the type and memory work; remote dependencies are a later milestone. See [0032 §9](docs/decisions/0032-package-and-build.md).
+"Packages" today means the P1 manifest/directory-build layer plus local-only `path` dependencies and `henosis new <dir>` (0032 §9, Option A). A path dependency needs an explicit `owner` and is imported as `@<owner>/<pkg>` from its own `henosis.toml` / source root; the dependency's `[project].name` must match the dependency key. `version` / `git` sources are rejected: there is still no registry, network package manager, version solver, or lockfile. Full P2 remains a later milestone. See [0032 §9](docs/decisions/0032-package-and-build.md).
 
 ## Pull request checklist
 

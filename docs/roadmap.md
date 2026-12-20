@@ -11,7 +11,7 @@
 | #14 | 0.2 类型系统范围 | **Option A 增量**：保留当前 checker，补高价值漏报、加测试；完整统一是长期目标，排在包生态 / 稳定 API 之前 |
 | #15 | 内存与生命周期 | **Option A**：值语义 + 引用计数 + 可选 arena；无 tracing GC、无借用检查；见 [0040](decisions/0040-memory-lifetime.md)，目前不宣称 leak-free |
 | #16 | 原生后端范围 | **Option A parity-first**：下一里程碑按下面 parity 门先关可修缺口，维护成本压过语言工作时再评估 Option B |
-| #17 | 包管理 | **Option A 本地 path 包**（含 `henosis new`），排在 #14 / #15 之后；无 registry / 网络依赖；完整 P2 更晚 |
+| #17 | 包管理 | **Option A 本地 path 包**（含 `henosis new`）**已实现（#25，见 0032 §9.1）**；无 registry / 网络依赖；完整 P2 更晚 |
 | #18 | 官方平台支持 | **Option A**：Windows、Ubuntu、macOS 三平台同为正式支持，均有必需 CI |
 | #19 | 合并治理 | **搁置**：维持现状（admin bypass、1 个 approving review、DCO、CI）；第二位常规维护者出现再议 |
 | #20 | 旧历史与签名 | **Option A 接受**：701 个旧 GPG 签名失效不再处理、不重签；新提交继续签名 |
@@ -323,7 +323,7 @@ opaque pointer 下 clang 不校验 pointee，所以**能编译**。
 |---|---|---|
 | A | lambda / Map 的运行时表示 | 先出 ADR |
 | B | 元编程（`comptime` / `macro`） | 语法块从未实现 |
-| C | 本地 path 包 + `henosis new`（#17 Option A） | 排在 #14 类型、#15 内存之后；远程 registry 更晚，见 [0032](decisions/0032-package-and-build.md) §9 |
+| ~~C~~ | 本地 path 包 + `henosis new`（#17 Option A） | ✅ 已实现（#25，见 [0032](decisions/0032-package-and-build.md) §9）；远程 registry 仍属后续 P2 |
 | ~~D~~ | 优化验证（`-O0` vs `-O2`） | ✅ 已测，见 [0025](decisions/0025-optimization-evidence.md) |
 
 ## 工程约束

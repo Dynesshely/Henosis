@@ -60,7 +60,17 @@ Editor support ships separately: a VS Code extension with syntax highlighting, c
 
 ## Packages
 
-Packages today mean the P1 layer: `henosis.toml` manifests, directory builds, `@std` modules and `henosis build|run|test <dir>` works. `[dependencies]` is parsed and validated but **not fetched**; there is no registry or network package manager yet. The next package step is **local `path` dependencies plus `henosis new`**, after the type and memory work; remote dependencies remain a later milestone. See [0032 §9](docs/decisions/0032-package-and-build.md).
+Packages today cover the P1 manifest/directory-build layer and the local-only package stage (Option A): `henosis.toml` manifests, `@std` modules, `henosis build|run|test <dir>`, and `henosis new <dir>` for a minimal package scaffold.
+
+Local `path` dependencies are resolved offline from the manifest:
+
+```toml
+[dependencies.util]
+owner = "me"
+path = "../util"
+```
+
+The dependency package must declare `[project].name = "util"`; import its entry with `@me/util`, or a module under its source root with `@me/util/<module>`. Only local `path` sources are loaded. `version` / `git` sources are rejected as later P2 work; registry downloads, version solving, and lockfiles also remain out of scope. See [0032 §9](docs/decisions/0032-package-and-build.md).
 
 ## Your first Henosis
 

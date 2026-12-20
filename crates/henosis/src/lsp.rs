@@ -2801,7 +2801,12 @@ fn find_imported_symbol(
 ) -> Option<(String, (usize, usize), (usize, usize))> {
     let path = uri_to_path(uri)?;
     let parsed = parse(text);
-    let resolver = crate::modules::Resolver::new(path.parent().unwrap_or(std::path::Path::new(".")));
+    // 清单 / 包图有错时不进入跨文件查找，也不退回旧 lib 根（否则会把清单错误
+    // 掩盖成另一个结果）；definition 正常返回 null。
+    let resolver = match crate::modules::Resolver::try_for_file(&path) {
+        Ok(resolver) => resolver,
+        Err(_) => return None,
+    };
     for module in crate::modules::imports_of(&parsed.root) {
         let Ok(found) = resolver.resolve(&path, &module) else { continue };
         let Ok(source) = std::fs::read_to_string(&found) else { continue };

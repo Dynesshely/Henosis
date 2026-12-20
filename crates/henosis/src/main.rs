@@ -11,6 +11,7 @@ henosis — 语言前端原型
 
 用法:
   henosis format [--check|--write|--stdout] <路径>...
+  henosis new <目录>      生成一个最小 Henosis 包（henosis.toml + src/main.henosis）
 
   --check    只检查，不符合格式化规则时退出码为 1（默认）
   --write    就地重写文件
@@ -34,6 +35,7 @@ fn main() -> ExitCode {
         "run" => run_program(&args[1..]),
         "build" => run_build(&args[1..]),
         "test" => run_test(&args[1..]),
+        "new" => run_new(&args[1..]),
         "lint" => run_lint(&args[1..]),
         "lsp" => run_lsp(&args[1..]),
         "cst" => run_cst(&args[1..]),
@@ -62,6 +64,132 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+const NEW_USAGE: &str = "用法: henosis new <目录>\n\n  在 <目录>（必须尚不存在）生成一个最小 Henosis 包：\n    henosis.toml      项目清单（[project] + [build]）\n    src/main.henosis  可直接 build / run 的入口\n  已有路径一律拒绝，不会覆盖任何文件。\n";
+
+fn run_new(args: &[String]) -> ExitCode {
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        eprint!("{NEW_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if args.len() != 1 || args[0].starts_with('-') {
+        eprintln!("用法: henosis new <目录>");
+        eprint!("{NEW_USAGE}");
+        return ExitCode::from(2);
+    }
+    match scaffold_package(Path::new(&args[0])) {
+        Ok((name, manifest_path, entry_path)) => {
+            println!("已创建包 {name}");
+            println!("  {}", manifest_path.display());
+            println!("  {}", entry_path.display());
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// 把目录名收拾成清单允许的包名（[a-z0-9][a-z0-9-]*[a-z0-9]）。
+fn package_name_from_dir(dir: &Path) -> String {
+    let raw = dir
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut name = String::new();
+    let mut pending_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending_dash && !name.is_empty() {
+                name.push('-');
+            }
+            pending_dash = false;
+            name.push(ch.to_ascii_lowercase());
+        } else {
+            pending_dash = true;
+        }
+    }
+    while name.ends_with('-') {
+        name.pop();
+    }
+    if name.is_empty() {
+        "app".to_string()
+    } else {
+        name
+    }
+}
+
+/// 生成最小包。目标已存在（文件 / 目录 / 符号链接）时一律拒绝，不覆盖任何东西。
+fn scaffold_package(target: &Path) -> Result<(String, PathBuf, PathBuf), String> {
+    if target.as_os_str().is_empty() {
+        return Err("henosis new 需要目录名".to_string());
+    }
+    if target.file_name().is_none() {
+        return Err(format!(
+            "目标路径 {} 必须以普通目录名结尾（不能是 . 或 ..）",
+            target.display()
+        ));
+    }
+    if fs::symlink_metadata(target).is_ok() {
+        return Err(format!(
+            "目标 {} 已存在：henosis new 不会覆盖已有路径。请换一个不存在的目录名。",
+            target.display()
+        ));
+    }
+    let name = package_name_from_dir(target);
+    let manifest = format!(
+        "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\nentry = \"src/main.henosis\"\nsource = \"src\"\n\n[build]\nout = \"target\"\nopt = 2\n"
+    );
+    let main_source = format!("fn main() {{\n    print(\"hello from {name}\")\n}}\n");
+    let manifest_path = target.join("henosis.toml");
+    let src_dir = target.join("src");
+    let entry_path = src_dir.join("main.henosis");
+
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("无法创建目录 {}: {error}", parent.display()))?;
+        }
+    }
+    // 目标目录用 create_dir（不是 create_dir_all）独占创建：即使检查和创建之间
+    // 被别人抢先建好了同名目录，也以 AlreadyExists 失败，不会写进已有目录。
+    fs::create_dir(target)
+        .map_err(|error| format!("无法创建目录 {}（不会覆盖已有路径）: {error}", target.display()))?;
+    if let Err(error) = fs::create_dir(&src_dir) {
+        let _ = fs::remove_dir(target);
+        return Err(format!("无法创建目录 {}: {error}", src_dir.display()));
+    }
+    if let Err(error) = write_new_file(&manifest_path, &manifest) {
+        let _ = fs::remove_dir(&src_dir);
+        let _ = fs::remove_dir(target);
+        return Err(error);
+    }
+    if let Err(error) = write_new_file(&entry_path, &main_source) {
+        let _ = fs::remove_file(&manifest_path);
+        let _ = fs::remove_dir(&src_dir);
+        let _ = fs::remove_dir(target);
+        return Err(error);
+    }
+    Ok((name, manifest_path, entry_path))
+}
+
+/// 只创建新文件（create_new）：即使检查后被别人抢先创建，也不覆盖。
+fn write_new_file(path: &Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| {
+            format!(
+                "无法创建文件 {}（不会覆盖已有文件）: {error}",
+                path.display()
+            )
+        })?;
+    file.write_all(content.as_bytes())
+        .map_err(|error| format!("写入失败 {}: {error}", path.display()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -241,15 +369,32 @@ fn run_modules(args: &[String]) -> ExitCode {
     };
     let parsed = henosis::parser::parse(&src);
     // 点分 import 的根与 build/run/test 同一个口径：包有清单时用 [project].source（0032 D1）。
-    let source_root = match load_manifest(&path) {
-        Ok(Some(manifest)) => manifest.source_root(&path),
-        Ok(None) => path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+    let manifest = match load_manifest(&path) {
+        Ok(manifest) => manifest,
         Err(message) => {
             eprintln!("{message}");
             return ExitCode::from(2);
         }
     };
-    let resolver = henosis::modules::Resolver::new(&source_root);
+    let source_root = match &manifest {
+        Some(manifest) => manifest.source_root(&path),
+        None => path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+    };
+    let mut resolver = henosis::modules::Resolver::new(&source_root);
+    if let Some(manifest) = &manifest {
+        match henosis::manifest::PackageGraph::load(manifest, &source_root) {
+            Ok(graph) => {
+                for warning in &graph.warnings {
+                    eprintln!("{warning}");
+                }
+                resolver.attach_packages(&graph);
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
+    }
     println!("lib 根: {}", resolver.lib_root.display());
     println!("源码根: {}", resolver.project_root.display());
     let mut failed = 0usize;
@@ -402,6 +547,8 @@ enum TargetKind {
 struct Target {
     /// 清单；匿名包为 None。
     manifest: Option<henosis::manifest::Manifest>,
+    /// 本地 path 包图（0032 §9）；匿名包 / 无路径依赖时仍加载根包，匿名包为 None。
+    packages: Option<henosis::manifest::PackageGraph>,
     /// 点分 import 与命名空间校验的根（0032 D1）。
     source_root: PathBuf,
     /// 入口文件。
@@ -418,6 +565,7 @@ impl Target {
         henosis::modules::GraphOptions {
             source_root: Some(&self.source_root),
             lib_root: None,
+            packages: self.packages.as_ref(),
         }
     }
 
@@ -568,8 +716,22 @@ fn resolve_target(arg: Option<&str>) -> Result<Target, String> {
             .unwrap_or_else(|| "out".to_string()),
     };
 
+    // 本地 path 包图（0032 §9）：清单里的 path 依赖在这里真正加载；
+    // 远程 / 版本来源、缺失清单、包级环都会在这里明确报错。
+    let packages = match &manifest {
+        Some(manifest) => {
+            let graph = henosis::manifest::PackageGraph::load(manifest, &source_root)?;
+            for warning in &graph.warnings {
+                eprintln!("{warning}");
+            }
+            Some(graph)
+        }
+        None => None,
+    };
+
     Ok(Target {
         manifest,
+        packages,
         source_root,
         entry,
         out_dir,
@@ -1487,9 +1649,30 @@ fn run_test(args: &[String]) -> ExitCode {
             }
         };
         let source_root = manifest.as_ref().map(|manifest| manifest.source_root(file));
+        let packages = match &manifest {
+            Some(manifest) => {
+                let root = source_root
+                    .as_deref()
+                    .or_else(|| file.parent())
+                    .unwrap_or(Path::new("."));
+                let graph = match henosis::manifest::PackageGraph::load(manifest, root) {
+                    Ok(graph) => graph,
+                    Err(error) => {
+                        eprintln!("{error}");
+                        return ExitCode::from(2);
+                    }
+                };
+                for warning in &graph.warnings {
+                    eprintln!("{warning}");
+                }
+                Some(graph)
+            }
+            None => None,
+        };
         let options = henosis::modules::GraphOptions {
             source_root: source_root.as_deref(),
             lib_root: None,
+            packages: packages.as_ref(),
         };
         let units: Vec<(String, String)> = match henosis::modules::load_graph_with(file, &options)
         {

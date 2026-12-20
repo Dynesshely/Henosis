@@ -1,6 +1,6 @@
 # 0032 — 包管理与构建系统：构建单位、清单、依赖与 `@std` 的形态
 
-- 状态：设计已定；**P1 已落地**（落地记录见 §8；设计时的现状与差距见 §1）；**2026-12-19：下一阶段只做本地 path 包（§9，issue #17）**
+- 状态：设计已定；**P1 已落地**（落地记录见 §8；设计时的现状与差距见 §1）；**2026-12-21：本地 path 包 + `henosis new` 已落地（§9.1，issue #25）**；完整 P2 仍在后面
 - 日期：2026-11-25（P1 落地记录：2026-11-26）
 
 > **历史注记（2026-12-04 补注）**：本文写于 2026-11-25。文中 `cbackend.rs` / `llvm.rs` 的行号
@@ -471,7 +471,7 @@ Ok(42)
 | 解释器一致性 | `run_modules` 补 `run_entry_main` | ✅（0e034c4） |
 | 测试 | `test` 走依赖图 | ✅（0e034c4） |
 | 产物 | 全部落 `[build].out`（含 `.c` / `.ll` / `.ll.o`） | ✅ |
-| `henosis new` | — | ⏳ 未做（§8.5） |
+| `henosis new` | — | ✅ P1 后补（2026-12-21，#25，见 §9.1） |
 
 ### 8.2 清单键的处理方式
 
@@ -485,7 +485,7 @@ Ok(42)
 | `[build].opt` | 生效：0..=3，CLI `--opt=` 覆盖 | 2 |
 | `[build].backend` | 生效：`c` / `llvm`；CLI `--emit-llvm` / `--emit-c` 覆盖 | `c` |
 | `[toolchain].executable` | **只解析、不消费、不校验路径存在**（D6-5） | — |
-| `[dependencies]` / `[dependencies.<name>]` | **只解析与校验**（名字、版本约束形状、source 三选一），不下载 | — |
+| `[dependencies]` / `[dependencies.<name>]` | P1 只解析与校验；§9 起本地 `path` 依赖会加载（名字、版本约束形状、source 三选一仍校验） | — |
 | 未知段 | 静默忽略（0029:77） | — |
 | 未知键 | **warning 后继续**，不中断构建（0029:76、P1 验收 7） | — |
 | 语法错误 | **error + 行号，不回退默认值**（0029:75） | — |
@@ -535,10 +535,10 @@ Ok(42)
 
 | 项 | 原因 |
 |---|---|
-| `henosis new` | 不阻塞「按包构建」主链，脚手架命令单列 |
-| `[dependencies]` 的获取 / 锁 / 缓存 / 冲突三层检测 | P2 |
+| `henosis new` | ✅ 已由 §9.1（#25）补上 |
+| `[dependencies]` 的获取 / 锁 / 缓存 / 冲突三层检测 | P2（本地 `path` 加载见 §9.1；registry / git / 锁 / 缓存仍未做） |
 | `import … as` 的成员访问、`using`、限定解析（B2/B3/B6） | P2 |
-| 环检测（`modules.rs` 只去重不报环） | P2 |
+| 环检测（`modules.rs` 只去重不报环） | P2；包级 `path` 依赖环已在 §9.1 报错，模块级 import 环仍只去重 |
 
 `completion.rs` 的段与子段候选已改为读 `STD_MODULES`（`module_segments` 建「前缀 → 下一段」字典并缓存）：`import @` 出 `core`/`std`、`import @std/` 出 `fs`/`net`/`process`/`test`、`import @core/` 出十一个模块、`import @app/` 为空（表里没有就不猜）。**`@std/core/` 明确为空**——`core` 是层名不是模块，补出 `@std/core/io` 那种路径会被解析器直接拒绝（这正是 D5 要消灭的漂移）。新增模块时以 `STD_MODULES` 为准。
 
@@ -556,4 +556,21 @@ Ok(42)
 - 一个本地 `path` 依赖能被 `build` / `run` / `test` 解析、编译并运行；离线环境同样通过。
 - `henosis new <dir>` 生成最小包，开箱即可 `henosis build`。
 - 不引入网络请求；`[dependencies].git` 等远程来源继续明确拒绝，并说明是后续 P2。
-- README / CONTRIBUTING 对“今天的包 = P1 清单与目录构建、下一步 = 本地 path”的说明一致。
+- README / CONTRIBUTING 对“今天的包 = P1 清单与目录构建 + 本地 `path` 依赖与 `henosis new`，远程来源属于后续 P2”的说明一致。
+
+### 9.1 落地记录（2026-12-21，issue #25）
+
+| 项 | 落点 |
+|---|---|
+| 本地 `path` 包图 | `manifest.rs` 的 `PackageGraph::load`：从根清单加载全部（传递）`path` 依赖，只读本地磁盘 |
+| 依赖声明规则 | `path` 相对声明它的清单目录解析；必须写 `owner`；被依赖包的 `[project].name` 必须等于依赖名（D4）；`version` / `git` 等非 path 来源明确报“后续 P2” |
+| 导入 | `@<owner>/<pkg>` → 该依赖清单的 `[project].entry`；`@<owner>/<pkg>/<模块>`（也接受 `a.b`）→ 该依赖源码根下的模块文件 |
+| 包内解析 | 依赖包里的点分 import 与命名空间校验相对**该依赖自己的源码根**，不是根包源码根 |
+| 错误 | 缺失清单、`name` 不一致、缺少 `owner`、未声明依赖、同一 `@owner/name` 指向两个不同目录、包级依赖环都有明确报错（环会列出链路） |
+| 命令接入 | `build` / `run` / `test` 都加载包图；`modules` 与 lint / LSP 的模块查找也接同一个 `Resolver`（无清单时退化旧行为） |
+| `henosis new <dir>` | 目标不存在时才生成 `henosis.toml` + `src/main.henosis`；包名由目录名清理为合法 `[a-z0-9][a-z0-9-]*[a-z0-9]`；生成文件用 `create_new`，不覆盖任何已有路径（含空目录、文件、符号链接），开箱可 `run` / `build` |
+| 测试 | `tests/package_build.rs`：传递 path 依赖的离线 `run` / `test` / `build`、错误路径 / name 不一致 / 缺 owner / 未声明导入、包级环、远程来源拒绝、`henosis new` 生成与不覆盖 |
+
+边界（**不宣称完整 P2**）：没有 registry、git 依赖获取、网络请求、下载 / 缓存、版本求解或 lockfile；`[project].version` 仍只校验形状、不参与解析。模块级 import 环仍按 P1 去重而不是报错；命名空间校验沿用 P1 的后缀容忍规则，未实现 D4 的三层冲突检测。菱形重复依赖（同一目录、同一 `@owner/name`）只加载一次；同名不同目录明确报错，不做来源选择。
+
+与 D6 早期设想（“非空目录只加清单”）不同，本阶段 `<dir>` 已存在时一律拒绝，不往任何已有目录里写文件（#25 的路径安全约定）。
