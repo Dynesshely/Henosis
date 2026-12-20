@@ -764,8 +764,23 @@ fn walk_examples() -> Vec<PathBuf> {
     files
 }
 
+/// 这条集成测试逐个跑 `examples` 里解释器输出确定的样例，其中
+/// `bench/heavy/01-fib` 的 `fib(32)` 在解释器里是 32 层深的大帧递归。
+/// 测试线程默认栈只有 2 MiB，macOS(aarch64) 的帧更大时会刚好溢出
+/// （CI 的 "has overflowed its stack"）。这里显式给一个 32 MiB 的测试线程：
+/// **不改被测语义**，只是把「测试线程默认栈」这个与语言无关的默认值
+/// 从判据里拿掉；生产路径（CLI 主线程）不受影响。
 #[test]
 fn every_lowerable_example_generates_and_the_deterministic_ones_run() {
+    let handle = std::thread::Builder::new()
+        .name("examples-parity".to_string())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(run_all_lowerable_examples)
+        .expect("无法创建遍历 examples 的测试线程");
+    handle.join().expect("遍历 examples 的测试线程 panic");
+}
+
+fn run_all_lowerable_examples() {
     if !have_compiler() {
         eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
         return;
