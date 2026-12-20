@@ -303,3 +303,114 @@ fn same_block_redeclaration_resets_fallthrough_narrowing() {
         "同一块重声明为非空类型后，新绑定应直接满足返回标注：{found:?}"
     );
 }
+/// 0.2 增量：可空算术操作数。0004「可空值（不提供 unwrap）」明确规定
+/// 「未判空直接参与运算 → 编译错误」；以前 `a + 1`（a: Integer?）推成 Unknown 被放行，
+/// `m.get(k) + 1` 也一样。二元算术、一元 `-`、复合赋值都按同一规则：
+/// 操作数是 Nullable 或 null 字面量时必须报错。
+#[test]
+fn nullable_arithmetic_operands_are_rejected() {
+    let cases = [
+        "let a: Integer? = null\nlet b: Integer = a + 1\nprint(b)\n",
+        "let a: Integer? = null\nprint(a - 1)\n",
+        "let a: Integer? = null\nprint(a * 2)\n",
+        "let a: Integer? = null\nprint(a / 2)\n",
+        "let a: Integer? = null\nprint(a % 2)\n",
+        "let a: Integer? = null\nprint(a mod 2)\n",
+        "let a: Integer? = null\nprint(a ** 2)\n",
+        "let a: Integer? = null\nprint(1 + a)\n",
+        "let a: Integer? = 1\nprint(a + a)\n",
+        "let m: Map<Text, Integer> = { \"a\": 1 }\nprint(m.get(\"a\") + 1)\n",
+        "let a: Integer? = null\nprint(-a)\n",
+        "let a: Integer? = null\nprint(a + 2.5)\n",
+        "var a: Integer? = null\na += 1\nprint(a)\n",
+        "var a: Integer? = null\na *= 2\nprint(a)\n",
+        "var a: Integer? = null\na %= 2\nprint(a)\n",
+        "var n: Integer? = null\nn += \"x\"\nprint(n)\n",
+        "let a = null\nprint(a + 1)\n",
+        "let a: Text? = null\nlet b: Text? = null\nprint(a + b)\n",
+    ];
+    for src in cases {
+        let found = errors(src);
+        assert!(
+            found.iter().any(|e| e.code == CheckCode::NullableOperand),
+            "可空操作数直接参与算术必须报 NullableOperand in {src:?}: {found:?}"
+        );
+    }
+}
+
+/// 正例：判空后的窄化（then / else / guard 早返回）、用 `??` 兜底、
+/// 确定非 null 的值、以及推不出来的 Unknown 都必须继续放行。
+/// 另外钉住三条流敏感正例：guard 之后写回同一个局部变量时，右值仍按写入前的非空窄化检查
+///（语句走完旧窄化照样失效，不改变 F3 的安全边界）。
+#[test]
+fn nullable_arithmetic_accepts_narrowed_coalesced_and_unknown() {
+    let cases = [
+        "let a: Integer? = 1\nif a != null {\n    print(a + 1)\n}\n",
+        "let a: Integer? = 1\nif a == null { print(0) } else { print(a * 2) }\n",
+        "fn f(a: Integer?) -> Integer {\n    if a == null { return 0 }\n    return a + 1\n}\n",
+        "let a: Integer? = null\nprint((a ?? 0) + 1)\n",
+        "let m: Map<Text, Integer> = { \"a\": 1 }\nprint((m.get(\"a\") ?? 0) + 1)\n",
+        "let n: Number = 1\nprint(n * 2.5)\n",
+        "let a: Integer? = null\nlet b: Integer = a ?? 0\nprint(b + 1)\n",
+        "let m: Map<Text, Integer> = { \"a\": 1 }\nprint(\"a=\" + m.get(\"a\"))\n",
+        "let a: Text? = null\nprint(a + \"x\")\n",
+        "var s: Text = \"a\"\nvar n: Integer? = null\ns += n\nprint(s)\n",
+        "let f = () => 1\nprint(f() + 1)\n",
+        "fn f() -> Integer {\n    var a: Integer? = 1\n    if a == null { return 0 }\n    a = a + 1\n    print(a)\n    0\n}\n",
+        "fn f() -> Integer {\n    var a: Integer? = 1\n    if a == null { return 0 }\n    a += 1\n    print(a)\n    0\n}\n",
+        "fn f() -> Integer {\n    var a: Integer? = 10\n    if a == null { return 0 }\n    a %= 3\n    print(a)\n    0\n}\n",
+    ];
+    for src in cases {
+        let found = errors(src);
+        assert!(
+            found.is_empty(),
+            "判空后 / Unknown 的算术不能被新规则误报 in {src:?}: {found:?}"
+        );
+    }
+}
+/// 复核 R1：只有 RHS 内没有任何写回时，名字赋值才可以把失效推迟到语句之后。
+/// RHS 里的赋值 / by-ref / comptime 会在检查过程中改回 null，必须退回 F3 的整句先失效。
+/// r11 是同一时序问题在既有实参检查上的表现：`take(b)` 的 b 已被 RHS 改回可空。
+#[test]
+fn assignment_rhs_side_effects_keep_pre_statement_invalidation() {
+    let cases = [
+        "fn f() -> Integer {\n    var a: Integer? = 1\n    if a == null { return 0 }\n    a = ((a = null) then (a + 1))\n    return 0\n}\n",
+        "fn f() -> Integer {\n    var a: Integer? = 1\n    var b: Integer? = 1\n    if b == null { return 0 }\n    a = ((b = null) then (b + 1))\n    return 0\n}\n",
+        "fn f() -> Integer {\n    var a: Integer? = 1\n    if a == null { return 0 }\n    a += ((a = null) then 1)\n    return 0\n}\n",
+        "fn f() -> Integer {\n    var a: Integer? = 1\n    var b: Integer? = 1\n    if b == null { return 0 }\n    a = ((comptime { b = null }) then (b + 1))\n    return 0\n}\n",
+        "fn clear(x: Integer?) { x = null }\nfn f() -> Integer {\n    var a: Integer? = 1\n    var b: Integer? = 1\n    if b == null { return 0 }\n    a = ((clear(b) by ref) then (b + 1))\n    return 0\n}\n",
+    ];
+    for src in cases {
+        let found = errors(src);
+        assert!(
+            found.iter().any(|e| e.code == CheckCode::NullableOperand),
+            "RHS 内写回后仍须按写入前的保守口径检查，报 NullableOperand in {src:?}: {found:?}"
+        );
+    }
+
+    let call_arg = "fn take(x: Integer) -> Integer => x\nfn f() -> Integer {\n    var a: Integer? = 1\n    var b: Integer? = 1\n    if b == null { return 0 }\n    a = ((b = null) then take(b))\n    return 0\n}\n";
+    let found = errors(call_arg);
+    assert!(
+        found.iter().any(|e| e.code == CheckCode::ArgTypeMismatch),
+        "RHS 把 b 改回可空后，take(b) 必须继续报实参类型不符 in {call_arg:?}: {found:?}"
+    );
+}
+/// 复核 R5：RHS 里写的是**别的**变量时，不能把外层目标变量也一并恢复成可空。
+/// 外层 LHS 的写入发生在右值求值之后，因此 RHS 期间读外层变量仍是 guard 后的非空值；
+/// `take(a)` 的既有实参检查同理不能被误伤。
+#[test]
+fn rhs_writes_other_variables_keep_outer_target_narrowing() {
+    let cases = [
+        "fn f() -> Integer {\n    var a: Integer? = 1\n    var b: Integer? = 1\n    if a == null { return 0 }\n    a = ((b = null) then (a + 1))\n    return 0\n}\n",
+        "fn take(x: Integer) -> Integer => x\nfn f() -> Integer {\n    var a: Integer? = 1\n    var b: Integer? = 1\n    if a == null { return 0 }\n    a = ((b = null) then take(a))\n    return 0\n}\n",
+        "fn f() -> Integer {\n    var a: Integer? = 1\n    var b: Integer? = 1\n    if a == null { return 0 }\n    a = ((b = null) then 1)\n    return 0\n}\n",
+        "fn f() -> Integer {\n    var a: Integer? = 1\n    var b: Integer? = 1\n    if a == null { return 0 }\n    a = ((b = 1) then (a + 1))\n    return 0\n}\n",
+    ];
+    for src in cases {
+        let found = errors(src);
+        assert!(
+            found.is_empty(),
+            "RHS 只写无关变量时，外层目标的非空窄化必须保留 in {src:?}: {found:?}"
+        );
+    }
+}

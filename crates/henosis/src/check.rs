@@ -63,6 +63,8 @@ pub enum CheckCode {
     ReturnMismatch,
     /// 列表字面量里元素类型不一致
     MixedListElement,
+    /// 可空值（或 null）直接参与算术运算（0004「未判空直接参与运算 → 编译错误」）
+    NullableOperand,
     /// switch 分支的模式类型不可能匹配
     SwitchPattern,
     /// 元组解构模式里有不受支持的形式
@@ -122,6 +124,7 @@ impl CheckCode {
             CheckCode::AnnotationMismatch => "E-ANNOTATION",
             CheckCode::ReturnMismatch => "E-RETURN",
             CheckCode::MixedListElement => "E-LIST-ELEMENT",
+            CheckCode::NullableOperand => "E-NULLABLE-OPERAND",
             CheckCode::SwitchPattern => "E-SWITCH-PATTERN",
             CheckCode::TuplePattern => "E-TUPLE-PATTERN",
             CheckCode::TupleLength => "E-TUPLE-LENGTH",
@@ -613,9 +616,105 @@ fn branch_yields_value(branch: &Node, void_names: &HashSet<String>) -> bool {
     }
 }
 
-/// 赋值 / 复合赋值的操作符（与 lower::assign_op_of 同一张表，改一边必须同步）。
+/// 赋值 / 复合赋值的操作符：以 parser / eval 实际产生的 `%=` 为准；
+/// `lower::assign_op_of` 仍写旧拼写 `mod=`，两边尚未统一（复核 R3，见 type-next2 报告）。
 fn is_assign_op(text: &str) -> bool {
-    matches!(text, "=" | "+=" | "-=" | "*=" | "/=" | "mod=")
+    matches!(text, "=" | "+=" | "-=" | "*=" | "/=" | "%=")
+}
+
+/// 算术二元 / 复合赋值运算符：操作数必须确定非空（0004「未判空直接参与运算 → 编译错误」）。
+/// 单纯赋值 `=` 与比较 / 逻辑 / 位运算不在本规则内：`== null` / `is null` 仍是既有的判空写法。
+fn is_arithmetic_binary_op(text: &str) -> bool {
+    matches!(
+        text,
+        "+" | "-" | "*" | "/" | "%" | "mod" | "**" | "+=" | "-=" | "*=" | "/=" | "%="
+    )
+}
+
+/// 一元算术运算符；与 `is_arithmetic_binary_op` 同一口径（0004 的可空值规则）。
+/// parser 只有一元 `-`（没有一元 `+`），不要按二元表顺手加上死分支。
+fn is_arithmetic_unary_op(text: &str) -> bool {
+    matches!(text, "-")
+}
+
+/// 一个算术操作数若可能是 null（`T?` 类型或 null 字面量）就报 NullableOperand。
+/// 推不出来（Unknown）一律放行——与整个 checker 的「宁可漏报」同一口径。
+fn check_arithmetic_operand(operand: &Node, env: &TyEnv, op: &str, errors: &mut Vec<CheckError>) {
+    let ty = infer_vty(operand, env);
+    if matches!(ty, Vty::Nullable(_) | Vty::NoneTy) {
+        errors.push(CheckError {
+            start: operand.start,
+            end: operand.end,
+            code: CheckCode::NullableOperand,
+            message: format!(
+                "{op} 的操作数可能为 null（类型是 {}）；先用 is not null 判空，或用 ?? 兜底",
+                ty.describe()
+            ),
+        });
+    }
+}
+
+/// 一条「直接给名字赋值」语句（`x = rhs` / `x += rhs`）的 RHS 写回分类。
+///
+/// 右值先于外层目标写入求值，所以 RHS 只读时可以用写入前的窄化；RHS 自己写回的变量
+/// 才必须在检查前恢复，而**外层 LHS 目标不应被 Rhs 内无关的写入连带失效**（review R5）。
+enum AssignmentRhsMutation {
+    /// 外层不是可延迟分析的名字赋值（含索引 / 字段目标、非赋值语句）。
+    NotDeferable,
+    /// RHS 有不可精确归属的 by-ref 形状：检查前整份 vars 保守失效。
+    Opaque,
+    /// RHS 内没有任何可识别的写回：检查前保留窄化，语句结束后整句失效。
+    Pure,
+    /// RHS 内有可归属的写回：检查前只恢复这些名字，语句结束后再整句失效。
+    Names(HashSet<String>),
+}
+
+/// 对名字赋值语句的 RHS 做写回分类；`collect_mutated_names` 只看 RHS，不把外层 LHS
+/// 目标算进来。`a = ((b = null) then (a + 1))` 因此只失效 RHS 写到的 b，a 仍保留
+/// guard 后的非空窄化；若 RHS 自己写了 a，a 就在集合里，r1/r2/r3/r10 仍会报。
+fn assignment_rhs_mutation(stmt: &Node) -> AssignmentRhsMutation {
+    let expr = match stmt.kind {
+        NodeKind::ExprStmt if stmt.children.len() == 1 => &stmt.children[0],
+        _ => stmt,
+    };
+    if expr.kind != NodeKind::Binary
+        || !expr.text.as_deref().is_some_and(is_assign_op)
+        || !expr
+            .children
+            .first()
+            .is_some_and(|lhs| lhs.kind == NodeKind::Name)
+    {
+        return AssignmentRhsMutation::NotDeferable;
+    }
+    let Some(rhs) = expr.children.get(1) else {
+        return AssignmentRhsMutation::NotDeferable;
+    };
+    let mut mutated = HashSet::new();
+    if collect_mutated_names(rhs, &mut mutated) {
+        return AssignmentRhsMutation::Opaque;
+    }
+    if mutated.is_empty() {
+        AssignmentRhsMutation::Pure
+    } else {
+        AssignmentRhsMutation::Names(mutated)
+    }
+}
+
+/// 检查一条语句之前的失效动作；返回值表示语句走完后是否还要整句失效一次。
+/// - 不可延迟 / Opaque：检查前整句失效（Opaque 即整份 vars），返回 false；
+/// - RHS 只读 / RHS 有可归属写入：返回 true；Names 情况下检查前只恢复 RHS 写到的名字。
+fn invalidate_before_statement(original: &TyEnv, flow_env: &mut TyEnv, stmt: &Node) -> bool {
+    match assignment_rhs_mutation(stmt) {
+        AssignmentRhsMutation::NotDeferable | AssignmentRhsMutation::Opaque => {
+            invalidate_mutated_bindings(original, flow_env, stmt);
+            false
+        }
+        AssignmentRhsMutation::Pure => true,
+        AssignmentRhsMutation::Names(names) => {
+            invalidate_names(original, flow_env, &names);
+            true
+        }
+    }
 }
 
 /// 这个表达式求值后是不是 Unit（没有值可返回）。
@@ -4239,13 +4338,19 @@ fn invalidate_mutated_bindings(original: &TyEnv, flow_env: &mut TyEnv, stmt: &No
         flow_env.vars = original.vars.clone();
         return;
     }
-    for name in mutated {
-        match original.vars.get(&name) {
+    invalidate_names(original, flow_env, &mutated);
+}
+
+/// 只把 `names` 里的绑定恢复成进入块时的类型（没有则移除），不影响其它变量的窄化。
+/// `invalidate_mutated_bindings` 与 RHS 精确失效（review R5）共用这一份。
+fn invalidate_names(original: &TyEnv, flow_env: &mut TyEnv, names: &HashSet<String>) {
+    for name in names {
+        match original.vars.get(name) {
             Some(ty) => {
-                flow_env.vars.insert(name, ty.clone());
+                flow_env.vars.insert(name.clone(), ty.clone());
             }
             None => {
-                flow_env.vars.remove(&name);
+                flow_env.vars.remove(name);
             }
         }
     }
@@ -4322,9 +4427,12 @@ fn typing_env_at_tail(body: &Node, env: &TyEnv) -> TyEnv {
         return flow_env;
     };
     for stmt in preceding {
-        invalidate_mutated_bindings(env, &mut flow_env, stmt);
+        let invalidate_after = invalidate_before_statement(env, &mut flow_env, stmt);
         add_block_local_decl(&mut flow_env, stmt);
         narrow_after_guard(&mut flow_env, stmt);
+        if invalidate_after {
+            invalidate_mutated_bindings(env, &mut flow_env, stmt);
+        }
     }
     flow_env
 }
@@ -4925,10 +5033,16 @@ fn walk_typing_at(
         NodeKind::Block if node.text.is_none() => {
             let mut flow_env = env.clone();
             for (index, child) in node.children.iter().enumerate() {
-                invalidate_mutated_bindings(env, &mut flow_env, child);
+                // 纯读取 RHS：检查时保留写入前的窄化，语句走完后再整句失效；
+                // RHS 有可归属写回：检查前只恢复 RHS 写到的名字（外层目标写在其后，不能连带失效）；
+                // RHS 有不可归属 by-ref：检查前整份保守失效；其余语句保持原有时序。
+                let invalidate_after = invalidate_before_statement(env, &mut flow_env, child);
                 let child_expected = expected_for_child(node, index, &flow_env, expected)
                     .or_else(|| expected.cloned());
                 walk_typing_at(child, &flow_env, errors, child_expected.as_ref(), return_ty);
+                if invalidate_after {
+                    invalidate_mutated_bindings(env, &mut flow_env, child);
+                }
                 add_block_local_decl(&mut flow_env, child);
                 narrow_after_guard(&mut flow_env, child);
             }
@@ -4936,6 +5050,38 @@ fn walk_typing_at(
         }
         // 实参标注 vs 传入值
         NodeKind::Call => check_call_types(node, env, errors),
+        // 可空算术操作数（0004：未判空直接参与运算 → 编译错误）。
+        // 这里只查算术族；`==` / `!=`（既有判空窄化）与比较 / 逻辑 / 位运算不在本规则内。
+        NodeKind::Binary if is_arithmetic_binary_op(node.text.as_deref().unwrap_or("")) => {
+            let op = node.text.as_deref().unwrap_or("");
+            let left = node.children.first();
+            let right = node.children.get(1);
+            // `Text + x` / `x + Text` 是 String 拼接（runnable 43）：运行期 `add` 会把
+            // 另一侧（含 null）按 Display 文本化，因此不要求另一侧非空。
+            // `+=` 不同：它按**目标槽**的类型做拼接（runnable 44、ir_to_c 的文本目标分支），
+            // 所以只有左值为 Text 时才放行 `s += n`；`n += "x"`（n 可空数值）仍要报。
+            let left_text = left.is_some_and(|operand| infer_vty(operand, env) == Vty::Text);
+            let right_text = right.is_some_and(|operand| infer_vty(operand, env) == Vty::Text);
+            let text_concat = match op {
+                "+" => left_text || right_text,
+                "+=" => left_text,
+                _ => false,
+            };
+            if !text_concat {
+                if let Some(left) = left {
+                    check_arithmetic_operand(left, env, &format!("运算符 {op}"), errors);
+                }
+                if let Some(right) = right {
+                    check_arithmetic_operand(right, env, &format!("运算符 {op}"), errors);
+                }
+            }
+        }
+        NodeKind::Unary if is_arithmetic_unary_op(node.text.as_deref().unwrap_or("")) => {
+            let op = node.text.as_deref().unwrap_or("");
+            if let Some(inner) = node.children.first() {
+                check_arithmetic_operand(inner, env, &format!("一元 {op}"), errors);
+            }
+        }
         // 模式位置的 `.name` 是文本常量：被匹配值必须是 Text（见 0004）
         NodeKind::Switch | NodeKind::SwitchExpr => check_switch_pattern_types(node, env, errors),
         _ => {}
