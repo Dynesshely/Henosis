@@ -2800,6 +2800,12 @@ struct FnDecl {
 #[derive(Debug, Default, Clone)]
 struct TyEnv {
     vars: HashMap<String, Vty>,
+    /// 当前检查点可见的局部绑定名：函数 / lambda 形参、外层块已走过的声明，
+    /// 以及闭包按值捕获的父层局部。顶层全局变量不在其中。
+    ///
+    /// 只给 `walk_typing_at` 的 fall-through 窄化用。locals 随 Block 作用域推进；
+    /// 子块的声明只存在于子块自己的流环境副本里，不回流父块。
+    locals: HashSet<String>,
     /// 函数名 → 各条声明（按源码顺序）。单条声明与重载共用这一张表：
     /// 只有多条时才走 overload 决议，单条保持原来的逐参数检查与错误文案。
     fns: HashMap<String, Vec<FnDecl>>,
@@ -3988,6 +3994,166 @@ fn narrow_from_condition(cond: &Node, env: &TyEnv) -> Option<(String, Vty)> {
     Some((name, *inner))
 }
 
+/// 收集一条语句可能改写的当前作用域变量名（含嵌套分支 / 块 / 循环里的写入）。
+///
+/// - 直接赋值 / 复合赋值：左边是 Name 时记入 `out`；
+/// - `by ref` 调用：被调函数能通过地址改写入参，把直接 Name 实参记入 `out`；
+/// - `comptime`（无名字的 Macro）在当前作用域执行，递归扫描其体内写入；
+///   命名 macro 的定义体、quote 与嵌套函数 / lambda 不在这里执行，跳过。
+///
+/// 返回 true 表示遇到无法精确归属的 by-ref 形状，调用方须保守地丢弃全部窄化。
+fn collect_mutated_names(node: &Node, out: &mut HashSet<String>) -> bool {
+    if matches!(node.kind, NodeKind::Fn | NodeKind::Lambda | NodeKind::Quote) {
+        return false;
+    }
+    if node.kind == NodeKind::Macro && node.text.is_some() {
+        return false;
+    }
+    let mut all = node.kind == NodeKind::With && node.text.as_deref() == Some("by ref");
+    if node.kind == NodeKind::Postfix && node.text.as_deref() == Some("by ref") {
+        match node.children.first() {
+            Some(call) if call.kind == NodeKind::Call => {
+                for arg in call.children.iter().filter(|c| c.kind == NodeKind::Param) {
+                    let Some(value) = arg.children.first() else {
+                        continue;
+                    };
+                    if value.kind == NodeKind::Name
+                        && let Some(name) = &value.text
+                    {
+                        out.insert(name.clone());
+                    }
+                }
+            }
+            // 非调用形状的 by-ref 后缀没有可精确分析的实参，宁可整份失效。
+            _ => all = true,
+        }
+    }
+    if node.kind == NodeKind::Binary
+        && node.text.as_deref().is_some_and(is_assign_op)
+        && let Some(left) = node.children.first()
+        && left.kind == NodeKind::Name
+        && let Some(name) = &left.text
+    {
+        out.insert(name.clone());
+    }
+    for child in &node.children {
+        all |= collect_mutated_names(child, out);
+    }
+    all
+}
+
+/// 一条语句里若出现赋值、by-ref 写入、comptime 写入，或语句本身就是声明
+/// （同块重声明会建立新绑定，解构声明的每个 Pattern Name 也一样），
+/// 就把对应变量（或整份 vars）恢复成进入块时的类型。
+/// 先扫描整条语句，因此同一语句里写入之前的读取也不会使用旧窄化。
+/// 只恢复 vars，保留当前流环境已积累的 locals 作用域。
+fn invalidate_mutated_bindings(original: &TyEnv, flow_env: &mut TyEnv, stmt: &Node) {
+    let mut mutated = HashSet::new();
+    let all = collect_mutated_names(stmt, &mut mutated);
+    if stmt.kind == NodeKind::Decl {
+        if let Some(name) = &stmt.text {
+            mutated.insert(name.clone());
+        }
+        for pattern in stmt.children.iter().filter(|c| c.kind == NodeKind::Pattern) {
+            let mut names = Vec::new();
+            pattern_names(pattern, &mut names);
+            mutated.extend(names.into_iter().map(|(name, _)| name));
+        }
+    }
+    if all {
+        flow_env.vars = original.vars.clone();
+        return;
+    }
+    for name in mutated {
+        match original.vars.get(&name) {
+            Some(ty) => {
+                flow_env.vars.insert(name, ty.clone());
+            }
+            None => {
+                flow_env.vars.remove(&name);
+            }
+        }
+    }
+}
+
+/// 本块直接声明的变量名在走到该声明之后才进入可见作用域。
+/// 子块内的同名声明由子块自己的 `flow_env.locals` 副本处理，不会回流到父块。
+fn add_block_local_decl(flow_env: &mut TyEnv, stmt: &Node) {
+    if stmt.kind == NodeKind::Decl
+        && let Some(name) = &stmt.text
+    {
+        flow_env.locals.insert(name.clone());
+    }
+}
+
+/// then 分支顶层是否有一条直接 `return`。
+///
+/// 只认这一种足够简单的早返回形状：不递归证明嵌套 `if` / 循环 / lambda 是否必然返回。
+/// 顶层块里只要存在直接 `return`，控制流到达它就会离开当前函数；它之前的语句即使条件执行，
+/// 也不影响「到这儿若没返回就必然沿同一条路继续」的结论。
+fn branch_definitely_returns(branch: &Node) -> bool {
+    let statement_returns = |stmt: &Node| match stmt.kind {
+        NodeKind::Unary => stmt.text.as_deref() == Some("return"),
+        NodeKind::ExprStmt => stmt.children.first().is_some_and(|expr| {
+            expr.kind == NodeKind::Unary && expr.text.as_deref() == Some("return")
+        }),
+        _ => false,
+    };
+    match branch.kind {
+        NodeKind::Block => branch.children.iter().any(statement_returns),
+        _ => statement_returns(branch),
+    }
+}
+
+/// 一条 if 语句是否可以给同一块的后续语句留下 `a` 非空的 fall-through 事实。
+///
+/// 范围故意很窄：`if a == null { ... return ... }` / `if a is null { ... return ... }`，
+/// 没有 else，且 then 分支直接提前返回。`!=` / `is not` 的早返回不算；`and` / `or`、
+/// 循环、else 分支都不在这里猜。
+fn fallthrough_narrow_from_guard(stmt: &Node, env: &TyEnv) -> Option<(String, Vty)> {
+    if stmt.kind != NodeKind::If || stmt.children.get(2).is_some() {
+        return None;
+    }
+    let cond = stmt.children.first()?;
+    if !matches!(cond.text.as_deref(), Some("==") | Some("is")) {
+        return None;
+    }
+    if !branch_definitely_returns(stmt.children.get(1)?) {
+        return None;
+    }
+    narrow_from_condition(cond, env)
+}
+
+/// 把刚走完的简单 guard 的 fall-through 窄化写进当前块的流环境。
+/// 只处理当前检查点可见的局部绑定：顶层 `var` 可被普通调用改写，不在这里窄化；
+/// 局部绑定仍可能被 by-ref 调用或 comptime 改写，由 `invalidate_mutated_bindings` 提前失效。
+fn narrow_after_guard(flow_env: &mut TyEnv, stmt: &Node) {
+    let Some((name, inner)) = fallthrough_narrow_from_guard(stmt, flow_env) else {
+        return;
+    };
+    if flow_env.locals.contains(&name) {
+        flow_env.vars.insert(name, inner);
+    }
+}
+
+/// 函数 / lambda 的块尾表达式判断返回类型时，也要带上块尾之前简单 guard 留下的窄化。
+/// 与 `NodeKind::Block` 的实际遍历共用失效、局部声明入域与 guard 窄化三条更新规则。
+fn typing_env_at_tail(body: &Node, env: &TyEnv) -> TyEnv {
+    let mut flow_env = env.clone();
+    if body.kind != NodeKind::Block {
+        return flow_env;
+    }
+    let Some((_, preceding)) = body.children.split_last() else {
+        return flow_env;
+    };
+    for stmt in preceding {
+        invalidate_mutated_bindings(env, &mut flow_env, stmt);
+        add_block_local_decl(&mut flow_env, stmt);
+        narrow_after_guard(&mut flow_env, stmt);
+    }
+    flow_env
+}
+
 // ---- 标准库 API 面的类型（见 0024）----
 //
 // 签名的事实源是 docs/stdlib，经 scripts/gen-stdlib-members.ps1 生成到
@@ -4380,7 +4546,12 @@ fn walk_typing_at(
     let mut scoped;
     let env = if matches!(node.kind, NodeKind::Fn | NodeKind::Lambda) {
         scoped = env.clone();
+        // 闭包按值捕获外层局部绑定；保留父环境已进入作用域的 locals，体内 guard 也能使用该事实。
+        // 本函数体里的局部声明由 Block 遍历逐句加入，不能预先跨嵌套块收集同名 Decl。
         for param in node.children.iter().filter(|c| c.kind == NodeKind::Param) {
+            if let Some(name) = &param.text {
+                scoped.locals.insert(name.clone());
+            }
             if let (Some(name), Some(ty)) = (&param.text, vty_of_annotation(param)) {
                 scoped.vars.insert(name.clone(), ty);
             }
@@ -4428,7 +4599,8 @@ fn walk_typing_at(
             if let Some(expected) = vty_of_annotation(node) {
                 if let Some(body) = crate::eval::body_for(node) {
                     if let Some(tail) = tail_expression(body) {
-                        let actual = loosen_integral_literal(&infer_vty(tail, env), tail);
+                        let tail_env = typing_env_at_tail(body, env);
+                        let actual = loosen_integral_literal(&infer_vty(tail, &tail_env), tail);
                         if !is_sub_vty(&actual, &expected, env) {
                             errors.push(CheckError {
                                 start: tail.start,
@@ -4568,6 +4740,24 @@ fn walk_typing_at(
                 }
                 return;
             }
+        }
+        // 简单 guard 早返回后的 fall-through 窄化（SEM-15 的有限子集）：
+        // 同一块里，`if a == null { return ... }` / `if a is null { return ... }`
+        // 且没有 else、then 分支确定 return 时，后续语句才把局部 a 当作非空。
+        // 这里按语句顺序重建的是一张很薄的「当前块流环境」，不是完整 CFG：
+        // 赋值 / by-ref 调用 / comptime 写入会让相应旧窄化失效；
+        // locals 只在本块走到声明后加入，子块的同名声明与窄化都不会带回外层。
+        NodeKind::Block if node.text.is_none() => {
+            let mut flow_env = env.clone();
+            for (index, child) in node.children.iter().enumerate() {
+                invalidate_mutated_bindings(env, &mut flow_env, child);
+                let child_expected = expected_for_child(node, index, &flow_env, expected)
+                    .or_else(|| expected.cloned());
+                walk_typing_at(child, &flow_env, errors, child_expected.as_ref(), return_ty);
+                add_block_local_decl(&mut flow_env, child);
+                narrow_after_guard(&mut flow_env, child);
+            }
+            return;
         }
         // 实参标注 vs 传入值
         NodeKind::Call => check_call_types(node, env, errors),
