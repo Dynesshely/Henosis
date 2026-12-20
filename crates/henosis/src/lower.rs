@@ -3528,6 +3528,19 @@ impl<'a> Lowerer<'a> {
     ///   Member .abs Math.abs
     ///     Name Math Math          // 接收者是**类型名**而不是值
     /// ```
+    /// 把「按源码顺序求值的实参临时量」放进 Value::Sequence 的前导语句里。
+    ///
+    /// 调用表达式本身只引用这些槽，因此字段序不会改变求值顺序（ADR 0028）。
+    fn call_with_prelude(&self, node: &Node, prelude: Vec<crate::ir::Stmt>, value: Value) -> Value {
+        if prelude.is_empty() {
+            return value;
+        }
+        Value::Sequence {
+            prelude,
+            value: Box::new(value),
+            origin: self.origin_of(node),
+        }
+    }
     fn lower_call(&mut self, node: &Node) -> R<Value> {
         let callee_node = node
             .children
@@ -3595,12 +3608,22 @@ impl<'a> Lowerer<'a> {
                 // 槽与 id 都要：**槽决定从哪一格取闭包值**（别名 `let g = f` 之后
                 // `g(1)` 必须读 `g` 的槽，不能读 `f` 的），id 决定形状（返回类型 /
                 // 形参个数 / 环境布局）。同一条闭包可以有多个槽（原始绑定 + 各层别名）。
-                let closure_slot = self.resolve(&name).and_then(|slot| {
-                    self.closure_slots
-                        .get(&slot)
-                        .copied()
-                        .map(|id| (slot, id))
-                });
+                // **内建 net 构造器优先于同名闭包变量**：解释器 `eval_call`
+                // （eval.rs:3625）先查 `net::constructor_fields`，再落到闭包/函数。
+                // 不这样判的话 `let Tls = (x) => x + 1; Tls(41)` 会被降成 0 参闭包调用
+                // （位置实参已按内建语义丢弃），两个原生后端直接编译失败（net-review F5）。
+                let net_ctor = !self.type_names.contains(&name)
+                    && crate::net::constructor_fields(&name).is_some();
+                let closure_slot = if net_ctor {
+                    None
+                } else {
+                    self.resolve(&name).and_then(|slot| {
+                        self.closure_slots
+                            .get(&slot)
+                            .copied()
+                            .map(|id| (slot, id))
+                    })
+                };
                 // 闭包在**调用位置**被引用，也是「内层用到了外层的值」，同样要登记捕获。
                 //
                 // 只按 `Callee::Closure { id, .. }` 生成调用是不够的：调用位置的槽还得进
@@ -3647,6 +3670,8 @@ impl<'a> Lowerer<'a> {
                 //
                 // 判据复用 `check::align_args` —— 与函数调用**同一套**命名实参规则
                 // （命名实参按名落位、位置实参填未占用的格子）。不另写一份对齐。
+                // 命名实参按源码顺序求值、按字段顺序装配：前导语句在这里累积。
+                let mut call_prelude: Vec<crate::ir::Stmt> = Vec::new();
                 if self.type_names.contains(&name) {
                     let order = self.construct_fields.get(&name).cloned().unwrap_or_default();
                     let arg_names: Vec<Option<&str>> = node
@@ -3703,6 +3728,113 @@ impl<'a> Lowerer<'a> {
                         }
                         args = aligned;
                     }
+                } else if let Some(builtin_fields) = crate::net::constructor_fields(&name) {
+                    // **内建 net 记录构造**（Url / HeaderEntry / Header / Request / Response /
+                    // Tls / NetError）。解释器（eval.rs:3625）只认**命名**实参：按字段名装配，
+                    // 未知字段报错，位置实参被完全忽略（不求值）。原生后端却按实参位置对应
+                    // 字段顺序——不在这里对齐的话，`HeaderEntry(value: "v", name: "n")`
+                    // 两个后端都会给反（实测解释器 name=n,value=v；C 给出 name=v,value=n）。
+                    //
+                    // 同一张表（net::constructor_fields）既是字段顺序也是合法字段清单；
+                    // `align_args` 与用户 record 构造 / 函数调用共用。
+                    let params: Vec<&Node> = node
+                        .children
+                        .iter()
+                        .skip(1)
+                        .filter(|child| child.kind == NodeKind::Param)
+                        .collect();
+                    let mut named_positions: Vec<usize> = Vec::new();
+                    let mut named: Vec<Option<&str>> = Vec::new();
+                    for (index, param) in params.iter().enumerate() {
+                        let Some(field) = param.text.as_deref() else {
+                            continue;
+                        };
+                        if !builtin_fields.contains(&field) {
+                            return Err(self.err(*param, format!("{name} 没有字段 {field}")));
+                        }
+                        named_positions.push(index);
+                        named.push(Some(field));
+                    }
+                    if named.is_empty() {
+                        // 只有位置实参：解释器全部忽略 → 构造结果为全 null。
+                        args.clear();
+                    } else {
+                        let signature = crate::check::Signature {
+                            required: 0,
+                            total: builtin_fields.len(),
+                            names: builtin_fields.iter().map(|s| s.to_string()).collect(),
+                            has_default: vec![true; builtin_fields.len()],
+                        };
+                        // 重复命名实参：**统一拒绝**（net-review B2；解释器侧同样拒绝）。
+                        // 复用 align_args 的 Duplicate 文案，与用户 record / 函数调用同一条。
+                        let slots = match crate::check::align_args(&signature, &named) {
+                            Ok(slots) => slots,
+                            Err(error) => {
+                                return Err(self.err(
+                                    node,
+                                    crate::check::align_message(&name, &error),
+                                ));
+                            }
+                        };
+                        // **求值顺序（ADR 0028，左到右）**：先按源码顺序把每个命名实参落到
+                        // 临时槽（prelude），再按字段顺序引用这些槽。只重排「引用」，不重排
+                        // 「求值」——否则 Tls(serverName: next(), verify: next()) 的副作用
+                        // 顺序会与解释器相反（net-review B1）。
+                        let mut field_slots: Vec<Option<(crate::ir::SymbolId, crate::ir::Origin)>> =
+                            vec![None; builtin_fields.len()];
+                        for position in 0..named_positions.len() {
+                            let Some(field_index) =
+                                slots.iter().position(|slot| *slot == Some(position))
+                            else {
+                                continue;
+                            };
+                            let (value, origin) = (
+                                args[named_positions[position]].value.clone(),
+                                args[named_positions[position]].origin,
+                            );
+                            // 无副作用的字面量不落临时槽：既没有求值顺序可保，也避免
+                            // 空列表字面量被 Unknown 槽推断成 hi_ilist（再塞进
+                            // hi_rlist/hi_slist 目标会 C 编译失败：Tls(roots: []) /
+                            // Header(entries: [])）。
+                            let pure = match &value {
+                                Value::Literal(_) => true,
+                                Value::List {
+                                    items: crate::ir::ListInit::Items(items),
+                                    ..
+                                } => items.is_empty(),
+                                _ => false,
+                            };
+                            if pure {
+                                continue;
+                            }
+                            let (decls, place) = self.temporary_place(node, value);
+                            call_prelude.extend(decls);
+                            if let crate::ir::Place::Slot(slot) = place {
+                                field_slots[field_index] = Some((slot, origin));
+                            }
+                        }
+                        let mut aligned: Vec<crate::ir::Arg> =
+                            Vec::with_capacity(builtin_fields.len());
+                        for index in 0..builtin_fields.len() {
+                            if let Some((slot, origin)) = field_slots[index] {
+                                aligned.push(crate::ir::Arg {
+                                    value: Value::Load(crate::ir::Place::Slot(slot)),
+                                    mode: crate::ir::ArgMode::Value,
+                                    origin,
+                                });
+                            } else if let Some(position) = slots[index] {
+                                aligned.push(args[named_positions[position]].clone());
+                            } else {
+                                let origin = self.origin_of(node);
+                                aligned.push(crate::ir::Arg {
+                                    value: Value::Literal(crate::ir::Literal::Null),
+                                    mode: crate::ir::ArgMode::Value,
+                                    origin,
+                                });
+                            }
+                        }
+                        args = aligned;
+                    }
                 }
                 // 方法体里的**裸方法名**：`fn twice() => "{greet()}"`。
                 //
@@ -3713,18 +3845,22 @@ impl<'a> Lowerer<'a> {
                 // 发的是 `Callee::Method(name)` + `recv: SelfValue`：接收者就是 `this`。
                 // 落到哪个实现由后端按 `self` 的实际布局查表——接口默认方法在两个
                 // 后端都是逐实现类复制的，复制体里的 `self` 就是实现类，动态派发自带。
-                if closure_slot.is_none() && !self.type_names.contains(&name) {
+                if closure_slot.is_none() && !self.type_names.contains(&name) && !net_ctor {
                     if let Some(owner) = self.method_owner.clone() {
                         if !Self::is_builtin_global_call(&name)
                             && self.overloads.declaration_count(&name) == 0
                         {
                             if let Some(method) = self.bare_method_of(&owner, &name) {
-                                return Ok(Value::Call {
-                                    callee: crate::ir::Callee::Method(method),
-                                    recv: Some(Box::new(Value::SelfValue)),
-                                    args,
-                                    origin: self.origin_of(node),
-                                });
+                                return Ok(self.call_with_prelude(
+                                    node,
+                                    call_prelude,
+                                    Value::Call {
+                                        callee: crate::ir::Callee::Method(method),
+                                        recv: Some(Box::new(Value::SelfValue)),
+                                        args,
+                                        origin: self.origin_of(node),
+                                    },
+                                ));
                             }
                         }
                     }
@@ -3753,12 +3889,16 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                 };
-                Ok(Value::Call {
-                    callee,
-                    recv: None,
-                    args,
-                    origin: self.origin_of(node),
-                })
+                Ok(self.call_with_prelude(
+                    node,
+                    call_prelude,
+                    Value::Call {
+                        callee,
+                        recv: None,
+                        args,
+                        origin: self.origin_of(node),
+                    },
+                ))
             }
             NodeKind::Member => {
                 let receiver = callee_node

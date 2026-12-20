@@ -50,6 +50,10 @@ typedef struct {
 void hi_print_str(const char *text);
 void hi_print_int(hi_int value);
 void hi_print_bool(int value);
+/* Tls 的可空 roots 字段（hi_opt_tls 的运行时打印）要用它。 */
+void hi_print_slist_fields(hi_int len, const char **items);
+/* hi_url_equal 里的文本比较（定义在 cbackend_runtime.c）。 */
+int hi_text_equal(const char *a, const char *b);
 /* 不透明类型：C 侧只允许出现 hi_regex* / hi_json*，内存布局由 Rust 决定。 */
 typedef struct hi_regex hi_regex;
 typedef struct hi_json hi_json;
@@ -1185,6 +1189,24 @@ void hi_url_port_field_optional_ptr(hi_url *value, int32_t *has, hi_int *out) {
 
 /* `Err(e)` 位置上把错误当成值打印：与解释器 `Value::Display` 逐字节一致
  * （`NetError { kind: …, url: …, status: …, detail: … }`）。 */
+/* `NetError(...)` 字面构造（0030 D2 / #27 q1）。走既有 `hi_net_error *` 句柄：
+ * 字符串字段**借用**调用方指针（字面量 / 池化文本不会在打印前失效），
+ * NULL 就是解释器的 null。整块登记（kind 2）在作用域结束 / 退出时 free。 */
+hi_net_error *hi_net_error_construct(const char *kind, const char *url, int has_status,
+                                     hi_int status, const char *detail) {
+    hi_net_error *error = (hi_net_error *)malloc(sizeof(hi_net_error));
+    if (!error) {
+        hi_native_fail("内存分配失败");
+    }
+    error->kind = kind;
+    error->url = url;
+    error->has_status = has_status != 0;
+    error->status = status;
+    error->detail = detail;
+    hi_native_track(error, 2);
+    return error;
+}
+
 void hi_print_net_error(const hi_net_error *error) {
     hi_print_str("NetError { kind: ");
     hi_print_str(error ? error->kind : "null");
@@ -1204,6 +1226,33 @@ void hi_print_net_error(const hi_net_error *error) {
 /* `e.message()`：解释器 `NetError.message` 返回 `detail`（0030 D2）。 */
 const char *hi_net_error_message(const hi_net_error *error) {
     return error ? error->detail : "";
+}
+
+/* `NetError == NetError`：解释器的记录结构相等（逐 kind / url / status / detail）。
+ * 直接比 `hi_net_error*` 指针会把两个内容相同的构造结果静默判成 false。 */
+int hi_net_error_equal(const hi_net_error *a, const hi_net_error *b) {
+    if (a == b) {
+        return 1;
+    }
+    if (!a || !b) {
+        return 0;
+    }
+    if (!hi_text_equal(a->kind, b->kind)) {
+        return 0;
+    }
+    if (!hi_text_equal(a->url, b->url)) {
+        return 0;
+    }
+    if (a->has_status != b->has_status) {
+        return 0;
+    }
+    if (a->has_status && a->status != b->status) {
+        return 0;
+    }
+    if (!hi_text_equal(a->detail, b->detail)) {
+        return 0;
+    }
+    return 1;
 }
 
 /* `e.kind` / `e.url` / `e.detail`（`NetError` 的三个 `Text` 字段）。
@@ -1307,6 +1356,45 @@ void hi_print_header(hi_int len, void **items, hi_int name_off, hi_int value_off
     hi_header_print_name_off = name_off;
     hi_header_print_value_off = value_off;
     hi_print_rlist_fields(len, items, hi_print_header_entry_cb);
+    hi_print_str(" }");
+}
+
+/* 可空 Header / Tls 字段的打印（LLVM 侧把字段拆成标量后调这两个入口）。
+ * 缺失印 `null`；命中时与 hi_print_Header / Tls 记录打印逐字节一致。 */
+void hi_print_opt_header_fields(int has, hi_int len, void **items) {
+    if (!has) {
+        hi_print_str("null");
+        return;
+    }
+    hi_print_header(len, items, 0, 8);
+}
+
+void hi_print_opt_tls_fields(int has, int verify_has, const char *verify,
+                             int roots_has, hi_int roots_len, const char **roots_items,
+                             int name_has, const char *server_name) {
+    if (!has) {
+        hi_print_str("null");
+        return;
+    }
+    hi_print_str("Tls { verify: ");
+    if (verify_has) {
+        // hi_print_str 对 NULL 印 null（与解释器的 null 文本一致）。
+        hi_print_str(verify);
+    } else {
+        hi_print_str("null");
+    }
+    hi_print_str(", roots: ");
+    if (roots_has) {
+        hi_print_slist_fields(roots_len, roots_items);
+    } else {
+        hi_print_str("null");
+    }
+    hi_print_str(", serverName: ");
+    if (name_has) {
+        hi_print_str(server_name);
+    } else {
+        hi_print_str("null");
+    }
     hi_print_str(" }");
 }
 
@@ -1551,6 +1639,49 @@ void hi_url_join_ptr(hi_url *base, const char *reference, int32_t *is_err, hi_ur
  *
  * 字段顺序就是 `to_value` 的顺序（scheme / userinfo / host / port / path /
  * query / fragment），`Option` 字段缺席印 `null`——与 `Value::Null` 的 Display 一致。 */
+/* 可空 Url（Request.url / Response.url 的字段表示）。缺失印裸 \`null\`——
+ * hi_print_url_value(NULL) 会印出 Url { scheme: null, ... } 的整记录形状，
+ * 与解释器字段缺省（Value::Null → \`null\`）不同，所以另走这一入口。 */
+typedef struct {
+    int has;
+    hi_url *value;
+} hi_opt_url;
+
+void hi_print_url_value(hi_url *value);
+
+int hi_opt_url_has(hi_opt_url value) { return value.has; }
+
+void hi_print_opt_url_fields(int has, hi_url *value) {
+    if (has) {
+        hi_print_url_value(value);
+    } else {
+        hi_print_str("null");
+    }
+}
+
+void hi_print_opt_url(hi_opt_url value) {
+    hi_print_opt_url_fields(value.has, value.value);
+}
+
+/* Url 的结构相等（两个独立 parse 出来、字段相同的 Url 在解释器里 \`==\` 为真）。 */
+int hi_url_equal(hi_url *a, hi_url *b) {
+    if (a == b) {
+        return 1;
+    }
+    if (!a || !b) {
+        return 0;
+    }
+    if (!hi_text_equal(a->scheme, b->scheme)) return 0;
+    if (!hi_text_equal(a->userinfo, b->userinfo)) return 0;
+    if (!hi_text_equal(a->host, b->host)) return 0;
+    if (a->has_port != b->has_port) return 0;
+    if (a->has_port && a->port != b->port) return 0;
+    if (!hi_text_equal(a->path, b->path)) return 0;
+    if (!hi_text_equal(a->query, b->query)) return 0;
+    if (!hi_text_equal(a->fragment, b->fragment)) return 0;
+    return 1;
+}
+
 void hi_print_url_value(hi_url *value) {
     hi_print_str("Url { scheme: ");
     hi_print_str(value ? value->scheme : "null");

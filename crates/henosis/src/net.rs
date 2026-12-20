@@ -1354,21 +1354,22 @@ fn legacy(method: &str, args: &[Value]) -> Value {
     );
     fetch(&request)
 }
-// ------------------------------------------------ 原生后端边界（0030 D8 的 C 级）
+// ------------------------------------------------ 原生后端边界（0030 D8：fetch 族的 C 级）
 
-/// net 的 API 只在解释器实现：原生后端没有 HTTP/TLS 运行时（0030 D8 的 C 级）。
+/// net 的**调用**入口只在解释器实现：原生后端没有 HTTP/TLS 运行时（0030 D8 的 C 级）。
+///
+/// 注意：`Url` / `Header` / `NetError` 与 `Request` / `Response` / `Tls` 的
+/// **构造与字段读法**已是 P2 三路承诺（#27 Option B），不在这里的拒绝范围内。
 pub fn is_native_unsupported_api(qualified: &str) -> bool {
-    let base = qualified.split('.').next().unwrap_or(qualified);
-    matches!(
-        base,
-        "Url" | "HeaderEntry" | "Header" | "Request" | "Response" | "Tls" | "NetError" | "Net"
-    ) || qualified == "fetch"
+    matches!(qualified, "fetch" | "resolve" | "stream")
 }
 
 /// C / LLVM 共用的边界文案（只在 net.rs 写一份，两个后端都调它）。
+///
+/// 只用于 `fetch` / `resolve` / `stream`：构造器与字段读法不在 0030 的 C 级。
 pub fn native_unsupported(backend: &str, api: &str) -> String {
     format!(
-        "{backend}不支持 {api}：网络 API 只在解释器实现（P1），原生后端没有 HTTP/TLS 运行时；\
+        "{backend}不支持 {api}：网络调用只在解释器实现（P1），原生后端没有 HTTP/TLS 运行时；\
          请用解释器运行（henosis run），或把这段逻辑留在解释器侧，见 docs/decisions/0030-net-api.md（0030 D8）"
     )
 }

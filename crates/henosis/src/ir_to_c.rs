@@ -41,7 +41,10 @@
 
 use std::collections::HashMap;
 
-use crate::ir::{Block, Callee, BinOp, Literal, Mir, Place, Stmt, Ty, UnOp, Value};
+use crate::ir::{
+    Block, Callee, BinOp, InterpPart, ListInit, ListSegment, Literal, MatchBody, Mir, Place, Stmt, Ty,
+    UnOp, Value,
+};
 
 /// n08：可空 Map 的已收载荷判决（C / LLVM / lower 共用同一张表）。
 ///
@@ -652,6 +655,232 @@ pub(crate) fn stdlib_named_ctype(name: &str) -> Option<&'static str> {
     }
 }
 
+/// 内建 net 记录里**可合成 C 布局**的那几个（与 `synthesize_net_record` 同一张表）。
+fn is_builtin_net_record(name: &str) -> bool {
+    matches!(name, "HeaderEntry" | "Header" | "Tls" | "Request" | "Response")
+}
+
+/// 内建 net 记录在 C 侧的**内部保留类型名**（与 LLVM 的 %hi_net_* 对应）。
+/// 用户声明的同名 record 占可见名 `Header` / `Tls` / ...，内建占 `hi_net_*`，两者分开。
+fn net_c_type(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "HeaderEntry" => "hi_net_HeaderEntry",
+        "Header" => "hi_net_Header",
+        "Tls" => "hi_net_Tls",
+        "Request" => "hi_net_Request",
+        "Response" => "hi_net_Response",
+        _ => return None,
+    })
+}
+
+/// 保留名 → 逻辑名（打印时显示 Tls / Request 等用户可见记录名）。
+fn net_logical_name(c_name: &str) -> Option<&'static str> {
+    Some(match c_name {
+        "hi_net_HeaderEntry" => "HeaderEntry",
+        "hi_net_Header" => "Header",
+        "hi_net_Tls" => "Tls",
+        "hi_net_Request" => "Request",
+        "hi_net_Response" => "Response",
+        _ => return None,
+    })
+}
+
+/// 递归收集一个 `Ty` 里出现的内建 net 记录名（供「仅类型使用」预扫描）。
+fn collect_builtin_net_record_names(ty: &Ty, out: &mut std::collections::BTreeSet<String>) {
+    match ty {
+        Ty::Named(name) if is_builtin_net_record(name) => {
+            out.insert(name.clone());
+        }
+        Ty::List(inner) | Ty::Nullable(inner) => collect_builtin_net_record_names(inner, out),
+        Ty::Map(key, value) | Ty::Result(key, value) => {
+            collect_builtin_net_record_names(key, out);
+            collect_builtin_net_record_names(value, out);
+        }
+        _ => {}
+    }
+}
+
+/// 递归扫描 MIR 值里的内建 net 构造调用（`Author(...)` 等），用于生成前预合成布局。
+///
+/// 仅扫 `Ty` 声明不够：`Header(entries: [HeaderEntry(...)])` 的元素类型只出现在
+/// 内联列表字面量里（net-integration k2/p8）。布局若晚于 `list_kind` 合成，
+/// 列表会被误判成 `ListKind::Ints`。
+fn collect_net_ctor_calls_in_value(value: &Value, out: &mut std::collections::BTreeSet<String>) {
+    match value {
+        Value::Call { callee, recv, args, .. } => {
+            if let Callee::Function { name, .. } = callee {
+                if net_c_type(name).is_some() {
+                    out.insert(name.clone());
+                }
+            }
+            if let Some(recv) = recv {
+                collect_net_ctor_calls_in_value(recv, out);
+            }
+            for arg in args {
+                collect_net_ctor_calls_in_value(&arg.value, out);
+            }
+        }
+        Value::Binary { left, right, .. } => {
+            collect_net_ctor_calls_in_value(left, out);
+            collect_net_ctor_calls_in_value(right, out);
+        }
+        Value::Unary { operand, .. } => collect_net_ctor_calls_in_value(operand, out),
+        Value::List { items, .. } => collect_net_ctor_calls_in_list(items, out),
+        Value::Map { entries, .. } => {
+            for (key, value) in entries {
+                collect_net_ctor_calls_in_value(key, out);
+                collect_net_ctor_calls_in_value(value, out);
+            }
+        }
+        Value::Tuple { items, .. } => {
+            for item in items {
+                collect_net_ctor_calls_in_value(item, out);
+            }
+        }
+        Value::If { cond, then_value, else_value, .. } => {
+            collect_net_ctor_calls_in_value(cond, out);
+            collect_net_ctor_calls_in_value(then_value, out);
+            collect_net_ctor_calls_in_value(else_value, out);
+        }
+        Value::Match { scrutinee, arms, .. } => {
+            collect_net_ctor_calls_in_value(scrutinee, out);
+            for arm in arms {
+                match &arm.body {
+                    MatchBody::Block(block) => collect_net_ctor_calls_in_block(block, out),
+                    MatchBody::Value(value) => collect_net_ctor_calls_in_value(value, out),
+                }
+            }
+        }
+        Value::Interpolate { parts, .. } => {
+            for part in parts {
+                if let InterpPart::Value(value) = part {
+                    collect_net_ctor_calls_in_value(value, out);
+                }
+            }
+        }
+        Value::Comptime { prelude, value, .. } => {
+            for stmt in prelude {
+                collect_net_ctor_calls_in_stmt(stmt, out);
+            }
+            collect_net_ctor_calls_in_value(value, out);
+        }
+        Value::Sequence { prelude, value, .. } => {
+            for stmt in prelude {
+                collect_net_ctor_calls_in_stmt(stmt, out);
+            }
+            collect_net_ctor_calls_in_value(value, out);
+        }
+        Value::Assign { target, value, .. } => {
+            collect_net_ctor_calls_in_place(target, out);
+            collect_net_ctor_calls_in_value(value, out);
+        }
+        Value::Load(place) | Value::Field(place) | Value::Index(place) => {
+            collect_net_ctor_calls_in_place(place, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_net_ctor_calls_in_place(place: &Place, out: &mut std::collections::BTreeSet<String>) {
+    match place {
+        Place::Slot(_) => {}
+        Place::Index(base, index) => {
+            collect_net_ctor_calls_in_place(base, out);
+            collect_net_ctor_calls_in_value(index, out);
+        }
+        Place::Field(base, _) => collect_net_ctor_calls_in_place(base, out),
+        Place::Deref(value) => collect_net_ctor_calls_in_value(value, out),
+    }
+}
+
+fn collect_net_ctor_calls_in_list(init: &ListInit, out: &mut std::collections::BTreeSet<String>) {
+    match init {
+        ListInit::Items(items) => {
+            for item in items {
+                collect_net_ctor_calls_in_value(item, out);
+            }
+        }
+        ListInit::Sized(len) => collect_net_ctor_calls_in_value(len, out),
+        ListInit::Filled { len, value } => {
+            collect_net_ctor_calls_in_value(len, out);
+            collect_net_ctor_calls_in_value(value, out);
+        }
+        ListInit::Segmented { len, ops } => {
+            collect_net_ctor_calls_in_value(len, out);
+            for op in ops {
+                match op {
+                    ListSegment::Fill(value) => collect_net_ctor_calls_in_value(value, out),
+                    ListSegment::Started(values) | ListSegment::Ended(values) => {
+                        for value in values {
+                            collect_net_ctor_calls_in_value(value, out);
+                        }
+                    }
+                }
+            }
+        }
+        ListInit::Holes(slots) => {
+            for slot in slots.iter().flatten() {
+                collect_net_ctor_calls_in_value(slot, out);
+            }
+        }
+    }
+}
+
+fn collect_net_ctor_calls_in_block(block: &Block, out: &mut std::collections::BTreeSet<String>) {
+    for stmt in &block.stmts {
+        collect_net_ctor_calls_in_stmt(stmt, out);
+    }
+    if let Some(tail) = &block.tail {
+        collect_net_ctor_calls_in_value(tail, out);
+    }
+}
+
+fn collect_net_ctor_calls_in_stmt(stmt: &Stmt, out: &mut std::collections::BTreeSet<String>) {
+    match stmt {
+        Stmt::Decl { init: Some(value), .. } => collect_net_ctor_calls_in_value(value, out),
+        Stmt::Assign { target, value, .. } => {
+            collect_net_ctor_calls_in_place(target, out);
+            collect_net_ctor_calls_in_value(value, out);
+        }
+        Stmt::Expr(value) => collect_net_ctor_calls_in_value(value, out),
+        Stmt::If { cond, then_block, else_block, .. } => {
+            collect_net_ctor_calls_in_value(cond, out);
+            collect_net_ctor_calls_in_block(then_block, out);
+            if let Some(block) = else_block {
+                collect_net_ctor_calls_in_block(block, out);
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            collect_net_ctor_calls_in_value(cond, out);
+            collect_net_ctor_calls_in_block(body, out);
+        }
+        Stmt::For { iterable, body, .. } => {
+            collect_net_ctor_calls_in_value(iterable, out);
+            collect_net_ctor_calls_in_block(body, out);
+        }
+        Stmt::Partition { iterable, parts, timeout, body, .. } => {
+            collect_net_ctor_calls_in_value(iterable, out);
+            collect_net_ctor_calls_in_value(parts, out);
+            if let Some(value) = timeout {
+                collect_net_ctor_calls_in_value(value, out);
+            }
+            collect_net_ctor_calls_in_block(body, out);
+        }
+        Stmt::Switch { scrutinee, arms, .. } => {
+            collect_net_ctor_calls_in_value(scrutinee, out);
+            for arm in arms {
+                match &arm.body {
+                    MatchBody::Block(block) => collect_net_ctor_calls_in_block(block, out),
+                    MatchBody::Value(value) => collect_net_ctor_calls_in_value(value, out),
+                }
+            }
+        }
+        Stmt::Block(block) => collect_net_ctor_calls_in_block(block, out),
+        Stmt::Return { value: Some(value), .. } => collect_net_ctor_calls_in_value(value, out),
+        _ => {}
+    }
+}
+
 /// 一个 C 类型是不是 Json 句柄。
 ///
 /// 指针声明在既有产物里有两种写法（`hi_json*` / `hi_json *`），比对前抹掉空白
@@ -1107,6 +1336,10 @@ struct Generator {
     arrays: Vec<(String, Vec<String>)>,
     /// 记录的 C 布局：名字 → [(字段名, C 类型)]。
     record_layouts: Vec<(String, Vec<(String, String)>)>,
+    /// 由 `synthesize_net_record` 合成的内建 net 记录名（Header / HeaderEntry / Tls /
+    /// Request / Response）。决定 `Ty::Nullable(Named("Header" | "Tls"))` 是否映射到
+    /// `hi_opt_*`，以及 finish 要不要发 `hi_opt_header` / `hi_opt_tls` typedef。
+    net_synth_records: std::collections::BTreeSet<String>,
     /// 记录字段的**声明类型**（MIR 的 `TypeLayout.fields`）：名字 → [(字段名, Ty)]。
     ///
     /// 带目标记录的 `Json.parse` 要按声明类型选 `hi_json_field_*` 提取器，并判断是否可空；
@@ -1432,6 +1665,9 @@ impl Generator {
                 entry.1 = fields;
             }
         }
+        // 类型位置只引用内建 net 记录（不构造）时，布局也要在这里就位，
+        // 否则形参 / 字段会静默落成 hi_int（net-review F4）。
+        self.prepare_net_record_types(mir)?;
         // 方法表：**一份来源推导**（`Mir::method_sources`）决定一个类要拿到哪些方法。
         //
         // 这里只做「MIR 计划 → C 方法表」的翻译，**不再自己遍历 `implements` /
@@ -1947,7 +2183,7 @@ impl Generator {
         // 形参槽登记：方法体里读形参用的是 Slot，必须能查到名字。
         for (slot, name, ty) in &method.param_slots {
             self.names.insert(slot.0, name.clone());
-            self.slot_types.insert(slot.0, Self::ctype(ty.clone()));
+            self.slot_types.insert(slot.0, self.ctype(ty.clone()));
             // Map 形参（函数那条的同形）：方法形参同样不在 `Stmt::Decl` 里。
             self.note_map_value_of_ty(*slot, ty);
             // Result<记录, JsonError> 形参：记录名同样只在声明类型上。
@@ -2109,7 +2345,7 @@ impl Generator {
             closure
                 .params
                 .iter()
-                .map(|(_, _, ty)| Self::ctype(ty.clone()))
+                .map(|(_, _, ty)| self.ctype(ty.clone()))
                 .collect()
         })
     }
@@ -2537,6 +2773,12 @@ impl Generator {
             "hi_opt_slist" => "(hi_opt_slist){ 0, { 0, 0 } }".to_string(),
             // n08：可空 Map（载荷 hi_map 是 { len, keys, values } 三个字段）。
             "hi_opt_map" => "(hi_opt_map){ 0, { 0, 0, 0 } }".to_string(),
+            // 三个 net 记录字段用的新可空聚合（hi_opt_url 在 native 运行时定义，
+            // hi_opt_header / hi_opt_tls 在产物的 typedef 区定义，hi_opt_duration 在 runtime）。
+            "hi_opt_url" => "(hi_opt_url){ 0, 0 }".to_string(),
+            "hi_opt_header" => "(hi_opt_header){ 0, { 0 } }".to_string(),
+            "hi_opt_tls" => "(hi_opt_tls){ 0, { 0 } }".to_string(),
+            "hi_opt_duration" => "(hi_opt_duration){ 0, 0 }".to_string(),
             // 值槽结果（Number 的带标签承载，见 hi_vlist 的归约入口）。
             "hi_val" => "(hi_val){ 0, 0, 0.0, 0 }".to_string(),
             "hi_opt_val" => "(hi_opt_val){ 0, { 0, 0, 0.0, 0 } }".to_string(),
@@ -3545,6 +3787,47 @@ impl Generator {
                         }
                     }
                 }
+                // 三个 net 记录字段的新可空聚合结构相等：null 只等于 null，
+                // 两边有值时按载荷比（Url 深比较 / Header、Tls 走记录相等器 / Duration 比毫秒）。
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if let (Some(left_ty), Some(right_ty)) =
+                        (self.value_ctype_opt(left), self.value_ctype_opt(right))
+                    {
+                        if left_ty == right_ty
+                            && matches!(
+                                left_ty.as_str(),
+                                "hi_opt_url" | "hi_opt_header" | "hi_opt_tls" | "hi_opt_duration"
+                            )
+                        {
+                            let left_code = self.emit_value(left)?;
+                            let right_code = self.emit_value(right)?;
+                            let lh = self.fresh_temp();
+                            let rh = self.fresh_temp();
+                            let payload_ok = match left_ty.as_str() {
+                                "hi_opt_url" => {
+                                    self.used_native = true;
+                                    format!("hi_url_equal({lh}.value, {rh}.value)")
+                                }
+                                "hi_opt_header" => {
+                                    self.record_eq_used.insert("hi_net_Header".to_string());
+                                    format!("hi_eqeq_hi_net_Header({lh}.value, {rh}.value)")
+                                }
+                                "hi_opt_tls" => {
+                                    self.record_eq_used.insert("hi_net_Tls".to_string());
+                                    format!("hi_eqeq_hi_net_Tls({lh}.value, {rh}.value)")
+                                }
+                                _ => format!("({lh}.value == {rh}.value)"),
+                            };
+                            let call = format!(
+                                "({{ {left_ty} {lh} = {left_code}; {left_ty} {rh} = {right_code}; ({lh}.has == {rh}.has && (!{lh}.has || {payload_ok})); }})"
+                            );
+                            return Ok(match op {
+                                BinOp::Eq => format!("({call} != 0)"),
+                                _ => format!("({call} == 0)"),
+                            });
+                        }
+                    }
+                }
                 // n01：可空列表与**非空同类列表**的比较（`b.xs == [1, 2]`）：
                 // 非空一侧包成 has=1 再按可选列表比较；null 与任何非空列表不等。
                 if matches!(op, BinOp::Eq | BinOp::Ne) {
@@ -3827,6 +4110,14 @@ impl Generator {
                     if let (Some(left_ty), Some(right_ty)) =
                         (self.value_ctype_opt(left), self.value_ctype_opt(right))
                     {
+                        // 内建 net 记录的布局是**按需**合成的：Response(...) == Response(...)
+                        // 的判型发生在构造 emit 之前，这里要先把它合出来，否则相等会掉到
+                        // 「C 没有聚合 ==」的 clang 错误。
+                        if left_ty == right_ty {
+                            if let Some(logical) = net_logical_name(&left_ty) {
+                                self.synthesize_net_record(logical)?;
+                            }
+                        }
                         if left_ty == right_ty
                             && self.record_layouts.iter().any(|(name, _)| *name == left_ty)
                         {
@@ -3899,6 +4190,28 @@ impl Generator {
                         return Ok(format!(
                             "({{ hi_json *{lh} = {left_code}; hi_json *{rh} = {right_code}; {negate}({lh} == {rh} ? 1 : ({lh} && {rh} ? hi_json_equal_value({lh}, {rh}) : 0)); }})"
                         ));
+                    }
+                }
+                // `NetError == NetError`：解释器是记录的结构相等，C 的 `==` 只比指针
+                // （两个内容相同的构造结果会静默判 false）。走运行时逐字段比较。
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    let left_net = self
+                        .value_ctype_opt(left)
+                        .as_deref()
+                        .is_some_and(|ty| matches!(ty, "hi_net_error *" | "hi_net_error*"));
+                    let right_net = self
+                        .value_ctype_opt(right)
+                        .as_deref()
+                        .is_some_and(|ty| matches!(ty, "hi_net_error *" | "hi_net_error*"));
+                    if left_net && right_net {
+                        self.used_native = true;
+                        let left_code = self.emit_value(left)?;
+                        let right_code = self.emit_value(right)?;
+                        let call = format!("hi_net_error_equal({left_code}, {right_code})");
+                        return Ok(match op {
+                            BinOp::Eq => format!("({call} != 0)"),
+                            _ => format!("({call} == 0)"),
+                        });
                     }
                 }
                 if text_concat {
@@ -4096,6 +4409,32 @@ impl Generator {
                         let boxed = self.box_value(&fallback_ty, &right)?;
                         return Ok(format!(
                             "({{ hi_opt_val {temp} = {left}; {temp}.has ? {temp}.value : ({boxed}); }})"
+                        ));
+                    }
+                    // 三个 net 记录字段的新可空聚合：回退值落成**载荷类型**
+                    // （Url 句柄 / Header / Tls / Duration），已经同型就原样。
+                    // 右侧 null 落载荷的零值（与 LLVM 的 `?? null` 同一语义）。
+                    if matches!(
+                        opt_ty.as_str(),
+                        "hi_opt_url" | "hi_opt_header" | "hi_opt_tls" | "hi_opt_duration"
+                    ) {
+                        let payload = Self::optional_payload(&opt_ty).unwrap();
+                        let fallback = if matches!(right_ir, Value::Literal(Literal::Null)) {
+                            self.default_return(payload)
+                        } else {
+                            // 同名 record 遮蔽时把用户记录当作内建载荷的回退值：两种 C 类型
+                            // 不同，不能生成非法 C。明确拒绝（与 LLVM 的「不支持的类型转换」同类）。
+                            if let Some(right_ty) = self.value_ctype_opt(right_ir) {
+                                if right_ty != payload {
+                                    return Err(format!(
+                                        "ir_to_c `??` 的回退值类型不匹配：左侧载荷是 {payload}，右侧是 {right_ty}（同名 record 遮蔽时把用户记录当回退值未支持）"
+                                    ));
+                                }
+                            }
+                            self.coerce_to_ctype(payload, Some(right_ir), right)?
+                        };
+                        return Ok(format!(
+                            "({{ {opt_ty} {temp} = {left}; {temp}.has ? {temp}.value : ({fallback}); }})"
                         ));
                     }
                     // n01：可空列表的回退值要落成载荷列表（`[]` 还要按载荷
@@ -5372,37 +5711,38 @@ impl Generator {
                 // `Header` 在 C 里是普通记录 `{ hi_rlist entries; }`，运行时看不到那个
                 // typedef，所以元素大小 / 字段偏移由这里用 `sizeof` / `offsetof` 传进去
                 // （见 `cbackend_native.c` 的「Header 的条目操作」一节）。
-                ("Header", "get") => {
+                ("hi_net_Header", "get") => {
                     self.used_native = true;
                     // 返回 `Text?`：落成与 `hi_opt_str` 同构的聚合（`{ has, value }`），
                     // 判据是**指针是否为 NULL**——与 `Url.query` 那条完全同形。
                     //
-                    // 直接给裸 `const char*` 会让 `print(h.get("missing"))` 走
-                    // `hi_print_str`，而它对 NULL 是 `fputs(NULL)`——输出**空**而不是
-                    // 解释器的 `null`（实测少一整行）。
+                    // 裸 `const char*` 表达不了「缺席」：`print(h.get("missing"))` 打印
+                    // 走 `hi_print_str`（NULL 现在印 null，但 `== null` / `??` 仍需要
+                    // 聚合的 has 标志），所以这里必须落成 `{ has, value }`。
+                    // `has` 的判据是指针非 NULL——与运行期 NULL 文本包 `Text?` 同一条。
                     let has = self.fresh_temp();
                     let payload = self.fresh_temp();
                     let option = self.fresh_temp();
                     format!(
-                        "({{ hi_opt_str {option}; const char *{payload} = hi_header_get({value}.entries, offsetof(HeaderEntry, name), offsetof(HeaderEntry, value), {arg0}); int32_t {has} = {payload} != NULL; {option}.has = {has}; {option}.value = {payload}; {option}; }})"
+                        "({{ hi_opt_str {option}; const char *{payload} = hi_header_get({value}.entries, offsetof(hi_net_HeaderEntry, name), offsetof(hi_net_HeaderEntry, value), {arg0}); int32_t {has} = {payload} != NULL; {option}.has = {has}; {option}.value = {payload}; {option}; }})"
                     )
                 }
-                ("Header", "getAll") => {
+                ("hi_net_Header", "getAll") => {
                     self.used_native = true;
                     format!(
-                        "hi_header_get_all({value}.entries, offsetof(HeaderEntry, name), offsetof(HeaderEntry, value), {arg0})"
+                        "hi_header_get_all({value}.entries, offsetof(hi_net_HeaderEntry, name), offsetof(hi_net_HeaderEntry, value), {arg0})"
                     )
                 }
-                ("Header", "with") => {
+                ("hi_net_Header", "with") => {
                     self.used_native = true;
                     format!(
-                        "(Header){{ .entries = hi_header_with({value}.entries, sizeof(HeaderEntry), offsetof(HeaderEntry, name), offsetof(HeaderEntry, value), {arg0}, {arg1}) }}"
+                        "(hi_net_Header){{ .entries = hi_header_with({value}.entries, sizeof(hi_net_HeaderEntry), offsetof(hi_net_HeaderEntry, name), offsetof(hi_net_HeaderEntry, value), {arg0}, {arg1}) }}"
                     )
                 }
-                ("Header", "set") => {
+                ("hi_net_Header", "set") => {
                     self.used_native = true;
                     format!(
-                        "(Header){{ .entries = hi_header_set({value}.entries, sizeof(HeaderEntry), offsetof(HeaderEntry, name), offsetof(HeaderEntry, value), {arg0}, {arg1}) }}"
+                        "(hi_net_Header){{ .entries = hi_header_set({value}.entries, sizeof(hi_net_HeaderEntry), offsetof(hi_net_HeaderEntry, name), offsetof(hi_net_HeaderEntry, value), {arg0}, {arg1}) }}"
                     )
                 }
                 // `NetError.message()`：解释器 `NetError.message` 返回 `detail`
@@ -5661,44 +6001,73 @@ impl Generator {
         //
         // 这里按**同一张表**（`net::constructor_fields`）接住，不另立字段名清单。
         if let Some(fields) = crate::net::constructor_fields(name) {
+            // **NetError 字面构造**：它是已有不透明句柄 hi_net_error*（不是可合成布局）。
+            // 走运行时入口，字段顺序就是 constructor_fields 的顺序（lower 已对齐）。
+            if name == "NetError" {
+                self.used_native = true;
+                let mut ptrs: Vec<String> = Vec::new();
+                for index in 0..3usize {
+                    // constructor_fields: kind / url / status / detail → 0,1,3 取文本，
+                    // 2 是 status（整数字段，下面单取）。
+                    let field_index = if index == 2 { 3 } else { index };
+                    let code = match args.get(field_index) {
+                        Some(argument)
+                            if !matches!(argument.value, Value::Literal(crate::ir::Literal::Null)) =>
+                        {
+                            self.emit_value(&argument.value)?
+                        }
+                        _ => "0".to_string(),
+                    };
+                    ptrs.push(code);
+                }
+                let (has_status, status) = match args.get(2) {
+                    Some(argument) if !matches!(argument.value, Value::Literal(crate::ir::Literal::Null)) => {
+                        let code = self.emit_value(&argument.value)?;
+                        (1, format!("(hi_int)({code})"))
+                    }
+                    _ => (0, "0".to_string()),
+                };
+                return Ok(format!(
+                    "hi_net_error_construct({}, {}, {}, {}, {})",
+                    ptrs[0], ptrs[1], has_status, status, ptrs[2]
+                ));
+            }
             // 布局可能不存在：net 的内建记录**不在** `mir.types` 里（解释器用
             // `Value::Record` 的动态字段表，没有静态布局）。这里按需合成一份。
-            //
-            // 只合成**纯记录形状**的两个（`Header` / `HeaderEntry`）：它们的字段
-            // 都是语言里已有的类型（`List<HeaderEntry>` / `Text`），能直接落到
-            // C 布局。`Url` / `NetError` 走各自的不透明句柄（`hi_url` / `hi_net_error`），
-            // 不在这里合成——那会与既有表示打架。
-            if !self.record_layouts.iter().any(|(layout, _)| layout == name) {
+            // 内建 net 记录的 C 类型是**保留名** hi_net_*（用户同名 record 不撞车，B4）。
+            let c_name = net_c_type(name).unwrap_or(name);
+            if !self.record_layouts.iter().any(|(layout, _)| layout == c_name) {
                 self.synthesize_net_record(name)?;
             }
             // **无条件返回**：这里不能再套一层「布局是否存在」的判断。
             // 布局在第一次调用时就合成好了（`synthesize_net_record` 有副作用），
             // 于是第二次走到这里时布局已存在——按旧写法就跳过返回、落到下面的
-            // 「未知函数」（实测就是这个形状：布局表里明明有 `Header`，仍然报错）。
-            //
-            // 同一段 `emit_value` 会被反复调用（判型 / 落位 / 打印各一次），
-            // 所以分支的判据必须是**输入的性质**，不能是「我刚造成的副作用还在不在」。
+            // 「未知函数」。
+            let declared = self.record_declared.get(c_name).cloned().unwrap_or_default();
             let mut parts: Vec<String> = Vec::new();
             for (index, field) in fields.iter().enumerate() {
+                let ctype = declared
+                    .iter()
+                    .find(|(field_name, _)| field_name == field)
+                    .map(|(_, ty)| self.param_ctype(ty.clone()))
+                    .unwrap_or_else(|| "hi_int".to_string());
+                let zero = if ctype == "const char*" {
+                    // 文字字段的 null 落 NULL 指针（hi_print_str 现在把 NULL 印成 null）。
+                    "0".to_string()
+                } else {
+                    self.default_return(&ctype)
+                };
                 let code = match args.get(index) {
-                    Some(argument) => self.emit_value(&argument.value)?,
-                    // `Header.entries` 缺省是**空列表**而不是 null（0030 D4.2）。
-                    //
-                    // 直接给 `hi_rlist` 的零值，**不走** `emit_value(空列表字面量)`：
-                    // 空字面量没有首位元素，`list_kind` 只能猜成 `hi_ilist`，
-                    // 而字段声明的 C 类型是 `hi_rlist`（元素是 `HeaderEntry` 记录）。
-                    // 实测生成 `(Header){ .entries = (hi_ilist){ 0, hi_arr_0 } }`，
-                    // clang 报 `initializing 'hi_int' with an expression of
-                    // incompatible type 'hi_ilist'`。`hi_rlist` 的表示是
-                    // `{ len, items }`，零值合法。
-                    None if *field == "entries" && *name == "Header" => {
-                        "(hi_rlist){ 0, 0 }".to_string()
+                    Some(argument) if matches!(argument.value, Value::Literal(crate::ir::Literal::Null)) => zero,
+                    Some(argument) => {
+                        let code = self.emit_value(&argument.value)?;
+                        self.coerce_to_ctype(&ctype, Some(&argument.value), code)?
                     }
-                    None => "0".to_string(),
+                    None => zero,
                 };
                 parts.push(format!(".{field} = {code}"));
             }
-            return Ok(format!("({name}){{ {} }}", parts.join(", ")));
+            return Ok(format!("({c_name}){{ {} }}", parts.join(", ")));
         }
         if name != "print" {
             // 用户函数：按源码顺序传参（0028 的求值顺序从左到右）。
@@ -6020,6 +6389,11 @@ impl Generator {
                     // 列表类：runtime 里有对应的整体打印器。
                     Some("hi_ilist") => "hi_print_ilist",
                     Some("hi_slist") => "hi_print_slist",
+                    // Duration 槽（`let d = e.timeout ?? Duration.seconds(5)`）：
+                    // hi_duration 是标量 typedef，运行时入口收毫秒。
+                    Some("hi_duration") => {
+                        return Ok(format!("hi_print_duration_fields({arg_code}); hi_nl();"))
+                    }
                     // ---- 结果聚合（`let r = f(); print(r)`）----
                     //
                     // 这一支**漏了整整一族**：方法调用 / 函数调用 / Sequence 三处的
@@ -6199,9 +6573,10 @@ impl Generator {
                     //
                     // 缺这一条时 `print(Header())` 报「无法判断 `Header` 的返回类型」，
                     // 而同一个值落到变量上（`let h = Header()` + `print(h)`）是通的。
+                    .or_else(|| net_c_type(name).map(str::to_string))
                     .or_else(|| {
-                        matches!(name.as_str(), "Header" | "HeaderEntry")
-                            .then(|| name.clone())
+                        (name == "NetError" && !self.functions.contains(name))
+                            .then(|| "hi_net_error *".to_string())
                     })
                     .ok_or_else(|| format!("ir_to_c 无法判断 `{name}` 的返回类型"))?;
                 // 记录 / 类：交给生成的 `hi_print_<Record>`（读槽分支同一判据）。
@@ -6216,6 +6591,11 @@ impl Generator {
                     "const char*" => "hi_print_str",
                     "hi_ilist" => "hi_print_ilist",
                     "hi_slist" => "hi_print_slist",
+                    // NetError(...) 字面构造的返回值：句柄，整条打印走 runtime 入口。
+                    "hi_net_error *" | "hi_net_error*" => {
+                        self.used_native = true;
+                        return Ok(format!("hi_print_net_error({arg_code}); hi_nl();"));
+                    }
                     // 结果聚合（`-> Result<…>`）：**一张表**，见
                     // `result_print_statement`。这里曾经是一长串逐种 arm，
                     // `hi_slist_result` 与 `hi_dt_result` 各漏过一次——
@@ -6285,6 +6665,12 @@ impl Generator {
                     }
                     other if is_json_ctype(other) => {
                         return Ok(format!("hi_print_json_value({arg_code}); hi_nl();"))
+                    }
+                    // NetError：命名实参构造现在会包一层 Sequence（求值顺序 prelude），
+                    // 所以内联 print 会走这一支而不是 Call 分支。
+                    "hi_net_error *" | "hi_net_error*" => {
+                        self.used_native = true;
+                        return Ok(format!("hi_print_net_error({arg_code}); hi_nl();"))
                     }
                     // 其余（类 / Map / 值槽列表 / 记录列表）运行时都没有整值打印器：
                     // **明确报错**，不兜 `hi_print_int` —— 兜默认值正是本条修掉的形态。
@@ -6396,6 +6782,16 @@ impl Generator {
                 // 落到 `hi_print_int` 是把指针当整数打印——能编过、输出错值。
                 if is_json_ctype(&ty) {
                     return Ok(format!("hi_print_json_value({arg_code}); hi_nl();"));
+                }
+                // Url 句柄：`Request.url ?? u` 的载荷是 `hi_url *`。
+                // 缺这一格时 C 把句柄交给 `hi_print_int`，直接编译失败（net-review F2）。
+                if ty == "hi_url *" || ty == "hi_url*" {
+                    self.used_native = true;
+                    return Ok(format!("hi_print_url_value({arg_code}); hi_nl();"));
+                }
+                // Duration：`Request.timeout ?? Duration.seconds(5)` 的载荷。
+                if ty == "hi_duration" {
+                    return Ok(format!("hi_print_duration_fields({arg_code}); hi_nl();"));
                 }
                 match ty.as_str() {
                     "const char*" => "hi_print_str",
@@ -6673,6 +7069,21 @@ impl Generator {
                 "({{ hi_opt_map {holder} = {code}; hi_print_opt_map_fields({holder}.has, {holder}.value.len, {holder}.value.keys, {holder}.value.values, {printer}); }}); hi_nl();"
             ));
         }
+        // 三个 net 记录字段的新可空聚合：url / duration 走 runtime 入口；
+        // header / tls 是生成的记录布局，直接展开成 if 分支调用对应记录打印器
+        // （C 语句表达式作为打印语句，先落临时量避免重复求值）。
+        match opt_ty {
+            "hi_opt_url" => return Ok(format!("hi_print_opt_url({code}); hi_nl();")),
+            "hi_opt_duration" => return Ok(format!("hi_print_opt_duration({code}); hi_nl();")),
+            "hi_opt_header" | "hi_opt_tls" => {
+                let inner = if opt_ty == "hi_opt_header" { "hi_net_Header" } else { "hi_net_Tls" };
+                let holder = self.fresh_temp();
+                return Ok(format!(
+                    "({{ {opt_ty} {holder} = {code}; if ({holder}.has) {{ hi_print_{inner}({holder}.value); }} else {{ hi_print_str(\"null\"); }} }}); hi_nl();"
+                ));
+            }
+            _ => {}
+        }
         let printer = match opt_ty {
             "hi_opt_int" => "hi_print_opt_int",
             "hi_opt_str" => "hi_print_opt_str",
@@ -6881,7 +7292,7 @@ impl Generator {
         let base_ty = self.place_ctype(base)?;
         // `Header.length`：条目数（解释器 `net::header_length`）。
         // 它不是存储字段——C 里只有 `entries` 一个成员，长度要从列表取。
-        if base_ty == "Header" && name == "length" {
+        if base_ty == "hi_net_Header" && name == "length" {
             return Some("hi_int".to_string());
         }
 
@@ -7063,37 +7474,213 @@ impl Generator {
     ///
     /// `Url` / `NetError` **不在这里**：它们走各自的不透明句柄（`hi_url` /
     /// `hi_net_error`），合成记录会与既有表示打架。`Request` / `Response` / `Tls`
-    /// 承载 `fetch`，属于 0030 的 C 级，不参与三路承诺。
+    /// 是 P2 的三路承诺（#27 Option B），字段全部落可空聚合；它们不再承载任何
+    /// 网络调用——`fetch` / `resolve` / `stream` 仍是 0030 D8 的 C 级。
+    /// 类型位置**只引用、不构造**内建 net 记录时也要先合成布局（net-review F4）。
+    ///
+    /// 否则 `fn takes(r: Request)` 的形参走 `param_ctype` 的兜底落成 `hi_int`
+    /// （静默降型），而 LLVM 侧的类型是 `%Request`——两个后端对同一份源码给出不同
+    /// 的签名。预扫描只看**声明类型**，不扫表达式；构造调用另有自己的按需合成。
+    fn prepare_net_record_types(&mut self, mir: &Mir) -> Result<(), String> {
+        let mut names = std::collections::BTreeSet::new();
+        for (_, ty) in mir.all_slot_types() {
+            collect_builtin_net_record_names(&ty, &mut names);
+        }
+        for function in &mir.functions {
+            for (_, _, ty) in &function.params {
+                collect_builtin_net_record_names(ty, &mut names);
+            }
+            collect_builtin_net_record_names(&function.ret, &mut names);
+        }
+        for layout in &mir.types {
+            for field in &layout.fields {
+                collect_builtin_net_record_names(&field.ty, &mut names);
+            }
+            for method in &layout.methods {
+                for (_, _, ty) in &method.params {
+                    collect_builtin_net_record_names(ty, &mut names);
+                }
+                collect_builtin_net_record_names(&method.ret, &mut names);
+            }
+        }
+        for global in &mir.globals {
+            collect_builtin_net_record_names(&global.ty, &mut names);
+        }
+        for closure in &mir.closures {
+            for (_, _, ty) in &closure.params {
+                collect_builtin_net_record_names(ty, &mut names);
+            }
+            collect_builtin_net_record_names(&closure.ret, &mut names);
+        }
+        // 声明类型之外，还要扫**表达式里的内建 net 构造调用**：内联列表字面量里的
+        // `[HeaderEntry(...)]` 只出现在值里，不扫就会在布局合成前被 list_kind 归成 Ints。
+        let mut ctor_names = std::collections::BTreeSet::new();
+        for function in &mir.functions {
+            collect_net_ctor_calls_in_block(&function.body, &mut ctor_names);
+        }
+        for layout in &mir.types {
+            for method in &layout.methods {
+                collect_net_ctor_calls_in_block(&method.body, &mut ctor_names);
+            }
+        }
+        for closure in &mir.closures {
+            collect_net_ctor_calls_in_block(&closure.body, &mut ctor_names);
+        }
+        names.extend(ctor_names);
+        // 固定依赖顺序：HeaderEntry → Header → Tls → Request → Response。
+        // 用户已声明同名 record / class / interface 时不再多合成一份（class/interface
+        // 占的是别的 C 类型名，纯用户程序不该被塞进 net 打印器）。
+        for name in ["HeaderEntry", "Header", "Tls", "Request", "Response"] {
+            let user_declared = mir.types.iter().any(|layout| layout.name == name);
+            if names.contains(name)
+                && !user_declared
+                && !self.record_layouts.iter().any(|(known, _)| known == name)
+            {
+                self.synthesize_net_record(name)?;
+            }
+        }
+        Ok(())
+    }
+
     fn synthesize_net_record(&mut self, name: &str) -> Result<(), String> {
+        let Some(c_name) = net_c_type(name) else {
+            return Err(format!(
+                "ir_to_c 还不能为内建记录 `{name}` 合成 C 布局（Url / NetError 走不透明句柄；\
+                 Request / Response / Tls 已有合成布局，走到这里说明名字不在内建表里）"
+            ));
+        };
+        // 已登记（本函数自己合过）→ 不重复 typedef。**用户同名 record 不挡道**：
+        // 用户 record 占可见名 `Header`，内建占保留名 `hi_net_Header`（net-review B4）。
+        if self.record_layouts.iter().any(|(layout, _)| layout == c_name) {
+            return Ok(());
+        }
+        let nullable = |inner: Ty| Ty::Nullable(Box::new(inner));
+        // 内建记录之间的引用一律走保留名：`Ty::Named("Header")` 在用户声明了
+        // 同名 record 时代表的是**用户的** Header。
+        let header_entry = Ty::Named("hi_net_HeaderEntry".to_string());
+        let header = Ty::Named("hi_net_Header".to_string());
+        let tls = Ty::Named("hi_net_Tls".to_string());
         match name {
             "HeaderEntry" => {
                 let fields = vec![
                     ("name".to_string(), Ty::Text),
                     ("value".to_string(), Ty::Text),
                 ];
-                self.register_synthesized_record("HeaderEntry", &fields);
+                self.register_synthesized_record(c_name, &fields);
                 Ok(())
             }
             "Header" => {
                 // `entries` 的元素是记录，所以**先**保证 `HeaderEntry` 已登记：
                 // `param_ctype` 判「具名类型是记录」靠的就是布局表。
                 self.synthesize_net_record("HeaderEntry")?;
-                let fields = vec![(
-                    "entries".to_string(),
-                    Ty::List(Box::new(Ty::Named("HeaderEntry".to_string()))),
-                )];
-                self.register_synthesized_record("Header", &fields);
+                let fields = vec![("entries".to_string(), Ty::List(Box::new(header_entry)))];
+                self.register_synthesized_record(c_name, &fields);
                 Ok(())
             }
-            other => Err(format!(
-                "ir_to_c 还不能为内建记录 `{other}` 合成 C 布局（Url / NetError 走不透明句柄；\
-                 Request / Response / Tls 属于 0030 的 C 级，见 docs/decisions/0030-net-api.md）"
-            )),
+            // `Tls` / `Request` / `Response`：字段全部按**可空聚合**落（hi_opt_str /
+            // hi_opt_slist / hi_opt_int / hi_opt_ilist / hi_opt_bool 已是既有表示；
+            // Url / Header / Tls / Duration 四个新可选聚合见 optional_net_aggregate）。
+            // 缺字段是语言层 null（解释器 net::construct 的 `unwrap_or(Value::Null)`），
+            // 用可选聚合才能让 print / == null / 记录相等三路逐字节一致。
+            "Tls" => {
+                self.used_native = true;
+                let fields = vec![
+                    ("verify".to_string(), nullable(Ty::Text)),
+                    (
+                        "roots".to_string(),
+                        nullable(Ty::List(Box::new(Ty::Text))),
+                    ),
+                    ("serverName".to_string(), nullable(Ty::Text)),
+                ];
+                self.register_synthesized_record(c_name, &fields);
+                Ok(())
+            }
+            "Request" => {
+                self.used_native = true;
+                self.synthesize_net_record("Header")?;
+                self.synthesize_net_record("Tls")?;
+                let fields = vec![
+                    ("url".to_string(), nullable(Ty::Named("Url".to_string()))),
+                    ("method".to_string(), nullable(Ty::Text)),
+                    ("headers".to_string(), nullable(header.clone())),
+                    ("body".to_string(), nullable(Ty::Text)),
+                    (
+                        "bodyBytes".to_string(),
+                        nullable(Ty::List(Box::new(Ty::Int))),
+                    ),
+                    (
+                        "timeout".to_string(),
+                        nullable(Ty::Named("Duration".to_string())),
+                    ),
+                    ("tls".to_string(), nullable(tls.clone())),
+                    ("followRedirects".to_string(), nullable(Ty::Bool)),
+                ];
+                self.register_synthesized_record(c_name, &fields);
+                Ok(())
+            }
+            "Response" => {
+                self.used_native = true;
+                self.synthesize_net_record("Header")?;
+                let fields = vec![
+                    ("status".to_string(), nullable(Ty::Int)),
+                    ("headers".to_string(), nullable(header.clone())),
+                    ("url".to_string(), nullable(Ty::Named("Url".to_string()))),
+                    ("body".to_string(), nullable(Ty::Text)),
+                    (
+                        "bodyBytes".to_string(),
+                        nullable(Ty::List(Box::new(Ty::Int))),
+                    ),
+                ];
+                self.register_synthesized_record(c_name, &fields);
+                Ok(())
+            }
+            _ => unreachable!("net_c_type 与 synthesize_net_record 的分支必须一一对应"),
+        }
+    }
+
+    /// 这三个 net 记录字段的**新的**可空聚合：Url / Header / Tls / Duration。
+    ///
+    /// 合成字段用内部保留名 `hi_net_Header` / `hi_net_Tls` 引用；用户可见的 `Header` /
+    /// `Tls` 只有在用户**没有**声明同名 record / class 时才指内建记录（B4：用户同名
+    /// record 时 `Header?` 是用户的 Header，不能误映射到内建可空聚合）。
+    fn optional_net_aggregate(&self, inner: &Ty) -> Option<&'static str> {
+        let user_declares = |name: &str| {
+            self.record_layouts.iter().any(|(layout, _)| layout == name)
+                || self
+                    .class_layouts
+                    .iter()
+                    .any(|(layout, _)| *layout == format!("hi_cls_{name}"))
+        };
+        match inner {
+            Ty::Named(name) => match name.as_str() {
+                "Url" => Some("hi_opt_url"),
+                "Duration" => Some("hi_opt_duration"),
+                "hi_net_Header" if self.net_synth_records.contains("hi_net_Header") => {
+                    Some("hi_opt_header")
+                }
+                "hi_net_Tls" if self.net_synth_records.contains("hi_net_Tls") => {
+                    Some("hi_opt_tls")
+                }
+                "Header"
+                    if !user_declares("Header")
+                        && self.net_synth_records.contains("hi_net_Header") =>
+                {
+                    Some("hi_opt_header")
+                }
+                "Tls"
+                    if !user_declares("Tls") && self.net_synth_records.contains("hi_net_Tls") =>
+                {
+                    Some("hi_opt_tls")
+                }
+                _ => None,
+            },
+            _ => None,
         }
     }
 
     /// 把一份合成布局登记进两张表（名字先登记、字段后回填，与 `mir.types` 同一顺序）。
     fn register_synthesized_record(&mut self, name: &str, fields: &[(String, Ty)]) {
+        self.net_synth_records.insert(name.to_string());
         self.record_layouts.push((name.to_string(), Vec::new()));
         self.record_declared.insert(name.to_string(), fields.to_vec());
         let mut layout = Vec::new();
@@ -9044,7 +9631,8 @@ impl Generator {
         self.record_fmt_printers.insert(ctype.to_string(), name.clone());
         let record_names: std::collections::HashSet<String> =
             self.record_layouts.iter().map(|(n, _)| n.clone()).collect();
-        let mut body = format!("    hi_fmt_str(slot, \"{ctype} {{\");\n");
+        let display = net_logical_name(ctype).unwrap_or(ctype);
+        let mut body = format!("    hi_fmt_str(slot, \"{display} {{\");\n");
         for (index, (field, fctype)) in fields.iter().enumerate() {
             let separator = if index == 0 { " " } else { ", " };
             body.push_str(&format!(
@@ -10783,9 +11371,9 @@ impl Generator {
         ("hi_net_error *", "message") | ("hi_net_error*", "message") => Some("const char*"),
         // `Header` 的四个实例方法：`get` 是 `Text?`（载荷是 `const char*`，NULL = 缺席），
         // `getAll` 是 `List<Text>`，`with` / `set` 返回新的 `Header`。
-        ("Header", "get") => Some("hi_opt_str"),
-        ("Header", "getAll") => Some("hi_slist"),
-        ("Header", "with") | ("Header", "set") => Some("Header"),
+        ("hi_net_Header", "get") => Some("hi_opt_str"),
+        ("hi_net_Header", "getAll") => Some("hi_slist"),
+        ("hi_net_Header", "with") | ("hi_net_Header", "set") => Some("hi_net_Header"),
             ("hi_json_error", "path") => Some("const char*"),
             ("hi_ilist", "sum") => Some("hi_int"),
             ("hi_cell *", "advance") | ("hi_cell *", "jump") => Some("hi_int"),
@@ -11569,8 +12157,11 @@ impl Generator {
                     // （见 `synthesize_net_record`），布局**一定**会在 emit 时合成。
                     // 其余内建记录（Url / NetError / Request …）走各自的不透明句柄，
                     // 不在这里冒充记录。
-                    if matches!(name.as_str(), "Header" | "HeaderEntry") {
-                        return Some(name.clone());
+                    if let Some(c_name) = net_c_type(name) {
+                        return Some(c_name.to_string());
+                    }
+                    if name == "NetError" && !self.functions.contains(name) {
+                        return Some("hi_net_error *".to_string());
                     }
                     self.function_return(name)
                 }
@@ -11667,6 +12258,11 @@ impl Generator {
                         Some("hi_opt_slist") => Some("hi_slist".to_string()),
                         // n08：可空 Map 的 `??` 结果是它的载荷 Map。
                         Some("hi_opt_map") => Some("hi_map".to_string()),
+                        // 三个 net 记录字段的新可空聚合：`??` 的结果是载荷类型。
+                        Some("hi_opt_url") => Some("hi_url *".to_string()),
+                        Some("hi_opt_header") => Some("hi_net_Header".to_string()),
+                        Some("hi_opt_tls") => Some("hi_net_Tls".to_string()),
+                        Some("hi_opt_duration") => Some("hi_duration".to_string()),
                         // 左值不是可选值：`??` 的结果就是左值本身。
                         None => self.value_ctype_opt(left),
                         Some(_) => None,
@@ -13413,7 +14009,7 @@ impl Generator {
                 }
                 // `Header.length`：条目数。C 里没有这个成员，它等于 `entries.len`
                 // （解释器 `net::header_length` 数的是条目表）。
-                if name == "length" && base_ty.as_deref() == Some("Header") {
+                if name == "length" && base_ty.as_deref() == Some("hi_net_Header") {
                     return Ok(format!("{base}.entries.len"));
                 }
                 // 容器的 `.length` 在 C 里是 `len` 字段（槽 0）。`hi_entries` 同样是
@@ -13485,7 +14081,7 @@ impl Generator {
         }
     }
 
-    fn ctype(ty: Ty) -> String {
+    fn ctype(&self, ty: Ty) -> String {
         match ty {
             Ty::Int => "hi_int".to_string(),
             Ty::Num => "hi_float".to_string(),
@@ -13527,9 +14123,24 @@ impl Generator {
             // `hi_int`，于是报「尚未支持 `hi_int` 上的方法 toIso」。
             // 而内建调用（`DateTime.now()`）返回的值本来就是对的，
             // 所以 `examples/runnable/17-time.henosis` 一直是绿的，掩盖了这个洞。
-            Ty::Named(name) => stdlib_named_ctype(name.as_str())
-                .unwrap_or("hi_int")
-                .to_string(),
+            Ty::Named(name) => {
+                if let Some(reserved) = net_c_type(name.as_str()) {
+                    if self
+                        .record_layouts
+                        .iter()
+                        .any(|(layout, _)| layout == reserved)
+                        && !self
+                            .record_layouts
+                            .iter()
+                            .any(|(layout, _)| layout == name.as_str())
+                    {
+                        return reserved.to_string();
+                    }
+                }
+                stdlib_named_ctype(name.as_str())
+                    .unwrap_or("hi_int")
+                    .to_string()
+            }
             // `T?` 的 C 表示：**标量走可空聚合**（`hi_opt_int` / `hi_opt_str` /
             // `hi_opt_float` / `hi_opt_bool`），其余内层类型暂时仍按内层类型落。
             //
@@ -13541,9 +14152,11 @@ impl Generator {
             //
             // 内层类型还没有可空表示（记录 / 类 / Json / 列表）：仍按内层类型落，
             // 但那种位置上的 `null` 会**明确报错**（`coerce_to_ctype`），不静默落 0。
-            Ty::Nullable(inner) => match Self::optional_scalar(&inner) {
+            Ty::Nullable(inner) => match Self::optional_scalar(&inner)
+                .or_else(|| self.optional_net_aggregate(&inner))
+            {
                 Some(opt) => opt.to_string(),
-                None => Self::ctype(*inner),
+                None => self.ctype(*inner),
             },
             // 没有注解（`Ty::Unknown`）：C 侧的既有表示就是整数。这是**显式**的选择，
             // 不是「忘了处理」——无标注的闭包形参 / 返回类型在两个后端都按整数落
@@ -13849,7 +14462,9 @@ impl Generator {
         // `member reference base type 'hi_int' is not a structure or union`——
         // 也就是「生成的代码编译不过」，不是一句明确的不支持报错。
         if let crate::ir::Ty::Nullable(inner) = ty {
-            if let Some(opt) = Self::optional_scalar(&inner) {
+            if let Some(opt) = Self::optional_scalar(&inner)
+                .or_else(|| self.optional_net_aggregate(&inner))
+            {
                 return opt.to_string();
             }
             return self.param_ctype(*inner);
@@ -13875,6 +14490,16 @@ impl Generator {
             if self.record_layouts.iter().any(|(layout, _)| layout == name) {
                 return name.clone();
             }
+            // 内建 net 记录占保留名 `hi_net_*`（用户声明同名 record 时上面那条先返回用户名）。
+            if let Some(reserved) = net_c_type(name) {
+                if self
+                    .record_layouts
+                    .iter()
+                    .any(|(layout, _)| layout == reserved)
+                {
+                    return reserved.to_string();
+                }
+            }
         }
         // `Result<Ok, Err>` 的 C 聚合**由载荷决定**，不是一律 `hi_result`。
         //
@@ -13889,7 +14514,7 @@ impl Generator {
         if let crate::ir::Ty::Result(ok, err) = &ty {
             return self.result_ctype_of(ok, err).to_string();
         }
-        Self::ctype(ty)
+        self.ctype(ty)
     }
 
     /// 语言层 `T?` 的 C 聚合类型（标量四种）。
@@ -13936,6 +14561,11 @@ impl Generator {
             "hi_opt_slist" => Some("hi_slist"),
             // n08：可空 Map 的载荷就是 Map 聚合本身。
             "hi_opt_map" => Some("hi_map"),
+            // 三个 net 记录字段的新可空聚合载荷。
+            "hi_opt_url" => Some("hi_url *"),
+            "hi_opt_header" => Some("hi_net_Header"),
+            "hi_opt_tls" => Some("hi_net_Tls"),
+            "hi_opt_duration" => Some("hi_duration"),
             _ => None,
         }
     }
@@ -14113,10 +14743,29 @@ impl Generator {
                     }
                     _ => {}
                 }
+                // 载荷是**指针**（`hi_opt_str` 的 const char*、`hi_opt_url` 的 hi_url*）：
+                // 运行期 NULL 必须落成 has=0，否则解释器的 null 会被包成「有值、载荷为空」，
+                // 于是 `== Tls()` / `== null` / `??` 全错（net-review F1）。
+                // 判据与 `Header.get` 那条同源：指针非 NULL 才算有值。
+                if Self::optional_payload(target).is_some_and(|payload| payload.ends_with('*')) {
+                    let payload = Self::optional_payload(target).unwrap();
+                    let payload_code = self.coerce_to_ctype(payload, Some(value), code)?;
+                    let holder = self.fresh_temp();
+                    return Ok(format!(
+                        "({{ {payload} {holder} = {payload_code}; ({holder} ? ({target}){{ 1, {holder} }} : ({target}){{ 0, 0 }}); }})"
+                    ));
+                }
                 // n01：可空列表的载荷是**聚合**，C 不允许把聚合强转换成类型名
                 // （`(hi_ilist)(code)` 是约束违规）。落位走载荷目标的同一条
                 // `coerce_to_ctype`（含 `[]` 的容器换壳），再包成 `{ 1, 载荷 }`。
-                if target == "hi_opt_ilist" || target == "hi_opt_slist" || target == "hi_opt_map" {
+                if target == "hi_opt_ilist"
+                    || target == "hi_opt_slist"
+                    || target == "hi_opt_map"
+                    || target == "hi_opt_url"
+                    || target == "hi_opt_header"
+                    || target == "hi_opt_tls"
+                    || target == "hi_opt_duration"
+                {
                     let payload = Self::optional_payload(target).unwrap();
                     let payload_code = self.coerce_to_ctype(payload, Some(value), code)?;
                     return Ok(format!("({target}){{ 1, {payload_code} }}"));
@@ -14185,6 +14834,23 @@ impl Generator {
             return Err(format!(
                 "ir_to_c 只能把 null 与可空值比较，`{ty}` 不是可空类型"
             ));
+        }
+        // 三个 net 记录的新可空聚合（url/header/tls/duration）：直接读聚合的 has。
+        // 用语句表达式落一次临时量，避免把带副作用的 `code` 求值两遍。
+        if matches!(
+            ty.as_str(),
+            "hi_opt_url" | "hi_opt_header" | "hi_opt_tls" | "hi_opt_duration"
+        ) {
+            let code = if optional_map_get {
+                self.emit_option_value(other, "hi_opt_map")?
+            } else {
+                self.emit_value(other)?
+            };
+            let wanted = if op == BinOp::Eq { 0 } else { 1 };
+            let tmp = self.fresh_temp();
+            return Ok(Some(format!(
+                "({{ {ty} {tmp} = {code}; ({tmp}.has == {wanted}); }})"
+            )));
         }
         let Some(has) = Self::optional_has_fn(&ty) else {
             return Err(format!("ir_to_c 没有 {ty} 的判空入口"));
@@ -14379,6 +15045,14 @@ impl Generator {
                 out.push_str(&format!("    {ctype} {field};\n"));
             }
             out.push_str(&format!("}} {name};\n"));
+            // 新可空聚合的 typedef 紧随对应记录的 typedef（必须在引用它们的
+            // Request / Response 之前）。没有合成对应记录就不发——不多塞内容。
+            if name == "hi_net_Header" && self.net_synth_records.contains("hi_net_Header") {
+                out.push_str("typedef struct {\n    int has;\n    hi_net_Header value;\n} hi_opt_header;\n");
+            }
+            if name == "hi_net_Tls" && self.net_synth_records.contains("hi_net_Tls") {
+                out.push_str("typedef struct {\n    int has;\n    hi_net_Tls value;\n} hi_opt_tls;\n");
+            }
         }
         // `MapEntry`：entries() / Map.from 的元素类型，只在真的用到时才发
         // （旧路径同一条判据：避免给每个程序都塞一个用不到的 typedef）。
@@ -14589,7 +15263,9 @@ impl Generator {
         let layouts_snapshot = self.record_layouts.clone();
         for (name, fields) in &layouts_snapshot {
             out.push_str(&format!("\nstatic void hi_print_{name}({name} v) {{\n"));
-            out.push_str(&format!("    hi_print_str(\"{name} {{\");\n"));
+            // 内建 net 记录用保留 C 名，但 Display 的标题仍是语言层记录名（Tls / Request ...）。
+            let display = net_logical_name(name).unwrap_or(name.as_str());
+            out.push_str(&format!("    hi_print_str(\"{display} {{\");\n"));
             for (index, (field, ctype)) in fields.iter().enumerate() {
                 // 旧路径：第一个字段前是一个空格，之后是 ", "。
                 let separator = if index == 0 { " " } else { ", " };
@@ -14694,6 +15370,24 @@ impl Generator {
                     ));
                     continue;
                 }
+                // 三个 net 记录的新可空聚合字段（Request / Response / Tls）。
+                // 缺失印 `null`；命中时 url / duration 走 runtime 的 *_fields 入口，
+                // header / tls 递归调对应记录打印器。
+                if ctype == "hi_opt_url" {
+                    out.push_str(&format!("    hi_print_opt_url(v.{field});\n"));
+                    continue;
+                }
+                if ctype == "hi_opt_duration" {
+                    out.push_str(&format!("    hi_print_opt_duration(v.{field});\n"));
+                    continue;
+                }
+                if ctype == "hi_opt_header" || ctype == "hi_opt_tls" {
+                    let inner = if ctype == "hi_opt_header" { "hi_net_Header" } else { "hi_net_Tls" };
+                    out.push_str(&format!(
+                        "    if (v.{field}.has) {{ hi_print_{inner}(v.{field}.value); }} else {{ hi_print_str(\"null\"); }}\n"
+                    ));
+                    continue;
+                }
                 if ctype == "hi_rlist" {
                     let key = self
                         .record_declared
@@ -14749,6 +15443,9 @@ impl Generator {
         // 标量直接比、文本走 strcmp、嵌套记录递归、可选比 `has` + 载荷。
         // **其余字段类型明确报错**——不猜，猜错就是静默的 `false`。
         if !self.record_eq_used.is_empty() {
+            // 比较器的文本先写缓冲：生成比较器时可能按需追加元素比较器
+            // （Header.entries → hi_requal_N）；它的原型必须排在本块之前。
+            let mut eqeq_buf = String::new();
             // **传递闭包**：比较器会递归调用字段记录的比较器
             // （`record B { a: A }` 的 `hi_eqeq_B` 里调 `hi_eqeq_A`），
             // 所以被引用到的记录也要生成。只登记「用户直接比较的那个」时，
@@ -14760,11 +15457,48 @@ impl Generator {
                     if !self.record_eq_used.contains(name) {
                         continue;
                     }
-                    for (_, ctype) in fields {
+                    for (field, ctype) in fields {
                         if self.record_layouts.iter().any(|(other, _)| other == ctype)
                             && !self.record_eq_used.contains(ctype)
                         {
                             added.push(ctype.clone());
+                        }
+                        // 新可空聚合的载荷是记录：hi_eqeq_Header / hi_eqeq_Tls 也要在。
+                        let nested = match ctype.as_str() {
+                            "hi_opt_header" => Some("hi_net_Header"),
+                            "hi_opt_tls" => Some("hi_net_Tls"),
+                            _ => None,
+                        };
+                        if let Some(nested) = nested {
+                            if self
+                                .record_layouts
+                                .iter()
+                                .any(|(other, _)| other == nested)
+                                && !self.record_eq_used.contains(nested)
+                            {
+                                added.push(nested.to_string());
+                            }
+                        }
+                        // hi_rlist 字段（Header.entries）的元素记录：hi_requal_N 会调它的
+                        // hi_eqeq_<Element>，所以也要在闭包里。
+                        if ctype == "hi_rlist" {
+                            let key = self
+                                .record_declared
+                                .get(name.as_str())
+                                .and_then(|declared| {
+                                    declared.iter().find(|(field_name, _)| field_name == field)
+                                })
+                                .and_then(|(_, ty)| match ty {
+                                    Ty::List(inner) => self.rlist_printer_key_of_ty(inner),
+                                    _ => None,
+                                });
+                            if let Some(key) = key {
+                                if self.record_layouts.iter().any(|(other, _)| *other == key)
+                                    && !self.record_eq_used.contains(&key)
+                                {
+                                    added.push(key);
+                                }
+                            }
                         }
                     }
                 }
@@ -14777,18 +15511,18 @@ impl Generator {
             }
             // 互相引用（`record A { b: B }` + `record B { a: A }`）时先补一轮前置声明。
             for record in &self.record_eq_used {
-                out.push_str(&format!(
+                eqeq_buf.push_str(&format!(
                     "static int hi_eqeq_{record}({record} a, {record} b);\n"
                 ));
             }
-            out.push('\n');
+            eqeq_buf.push('\n');
             let layouts = self.record_layouts.clone();
             let used = self.record_eq_used.clone();
             for (name, fields) in &layouts {
                 if !used.contains(name) {
                     continue;
                 }
-                out.push_str(&format!(
+                eqeq_buf.push_str(&format!(
                     "\nstatic int hi_eqeq_{name}({name} a, {name} b) {{\n"
                 ));
                 for (field, ctype) in fields {
@@ -14817,6 +15551,34 @@ impl Generator {
                         // n08：可空 Map 字段先比 has，再按 Map 结构（键序 + 逐槽）比。
                         // V 被闸门限为 Integer / Text / Boolean，hi_map_equal 的逐槽比较就是答案。
                         "hi_opt_map" => format!("hi_opt_map_equal_fields(a.{field}.has, a.{field}.value.len, a.{field}.value.keys, a.{field}.value.values, b.{field}.has, b.{field}.value.len, b.{field}.value.keys, b.{field}.value.values)"),
+                        // 三个 net 记录字段的新可空聚合：先比 has，再比载荷。
+                        "hi_opt_url" => format!("({{ hi_opt_url _oa = a.{field}; hi_opt_url _ob = b.{field}; (_oa.has == _ob.has && (!_oa.has || hi_url_equal(_oa.value, _ob.value))); }})"),
+                        "hi_opt_header" => format!("({{ hi_opt_header _oa = a.{field}; hi_opt_header _ob = b.{field}; (_oa.has == _ob.has && (!_oa.has || hi_eqeq_hi_net_Header(_oa.value, _ob.value))); }})"),
+                        "hi_opt_tls" => format!("({{ hi_opt_tls _oa = a.{field}; hi_opt_tls _ob = b.{field}; (_oa.has == _ob.has && (!_oa.has || hi_eqeq_hi_net_Tls(_oa.value, _ob.value))); }})"),
+                        "hi_opt_duration" => format!("({{ hi_opt_duration _oa = a.{field}; hi_opt_duration _ob = b.{field}; (_oa.has == _ob.has && (!_oa.has || _oa.value == _ob.value)); }})"),
+                        // Header.entries 是 hi_rlist（元素 HeaderEntry）：按元素比较器比。
+                        // 这是 Request/Response 的 hi_opt_header 相等递归到 Header 时要用到的。
+                        "hi_rlist" => {
+                            let element_key = self
+                                .record_declared
+                                .get(name.as_str())
+                                .and_then(|declared| {
+                                    declared.iter().find(|(field_name, _)| field_name == field)
+                                })
+                                .and_then(|(_, ty)| match ty {
+                                    Ty::List(inner) => self.rlist_printer_key_of_ty(inner),
+                                    _ => None,
+                                });
+                            let Some(key) = element_key else {
+                                return Err(format!(
+                                    "ir_to_c 不能比较记录 {name} 的 hi_rlist 字段 {field}：取不到元素类型"
+                                ));
+                            };
+                            let equal = self.rlist_val_equal(&key)?;
+                            format!(
+                                "({{ hi_rlist _la = a.{field}; hi_rlist _lb = b.{field}; hi_rlist_equal(_la.len, _la.items, _lb.len, _lb.items, {equal}); }})"
+                            )
+                        }
                         other if used.contains(other) => {
                             format!("(hi_eqeq_{other}(a.{field}, b.{field}))")
                         }
@@ -14833,11 +15595,22 @@ impl Generator {
                     // 写成 `if (!{comparison})` 会被解析成 `if ((!a.v) == b.v)`——
                     // 实测 `P(v: 1) == P(v: 2)` 返回 `true`（`0 == 2` 是假，于是
                     // 不 return 0，走到 return 1）。必须包一层括号。
-                    out.push_str(&format!(
+                    eqeq_buf.push_str(&format!(
                         "    if (!({comparison})) {{\n        return 0;\n    }}\n"
                     ));
                 }
-                out.push_str("    return 1;\n}\n");
+                eqeq_buf.push_str("    return 1;\n}\n");
+            }
+            // 比较器按需生成的 hi_requal_N：原型先于 eqeq_buf，定义排在后面
+            // （C 只需要声明在调用之前）。
+            for prototype in std::mem::take(&mut self.val_printer_prototypes) {
+                out.push_str(&prototype);
+                out.push('\n');
+            }
+            out.push_str(&eqeq_buf);
+            for definition in std::mem::take(&mut self.val_printer_defs) {
+                out.push_str(&definition);
+                out.push('\n');
             }
         }
         // 记录的 **fmt 池**打印器（值位置插值 / 文本 `+` 用，见

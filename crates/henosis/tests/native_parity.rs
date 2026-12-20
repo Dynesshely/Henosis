@@ -5986,6 +5986,578 @@ fn header_name_case_matches_interpreter_three_way() {
     run_three_way("header-name-case", HEADER_NAME_CASE);
 }
 
+/// 内建 net 记录构造器（Request / Response / Tls / NetError）的 **all-null** 三路验收
+/// （#27 Option B；parity 基线 `hdr/q1`）。缺字段是语言层 null（解释器
+/// `net::construct` 的 unwrap_or(Value::Null)），C / LLVM 用可空聚合逐字段表达。
+const NET_CONSTRUCTORS_ALL_NULL: &str = r#"print(HeaderEntry())
+print(HeaderEntry(name: "a"))
+print(Header())
+print(Tls())
+print(Response())
+print(Request())
+print(NetError())
+"#;
+
+#[test]
+fn net_record_constructors_all_null_run_three_way() {
+    let expected = henosis::eval::run(NET_CONSTRUCTORS_ALL_NULL).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        concat!(
+            "HeaderEntry { name: null, value: null }\n",
+            "HeaderEntry { name: a, value: null }\n",
+            "Header { entries: [] }\n",
+            "Tls { verify: null, roots: null, serverName: null }\n",
+            "Response { status: null, headers: null, url: null, body: null, bodyBytes: null }\n",
+            "Request { url: null, method: null, headers: null, body: null, bodyBytes: null, timeout: null, tls: null, followRedirects: null }\n",
+            "NetError { kind: null, url: null, status: null, detail: null }\n",
+        ),
+        "内建 net 记录 all-null 的解释器基准变了"
+    );
+    run_three_way("net-constructors-all-null", NET_CONSTRUCTORS_ALL_NULL);
+}
+
+/// `Tls` 的合法非空字段、相等、判空与 `??`（0030 D6 / D8 的 P2 三路承诺）。
+const NET_TLS_FIELDS: &str = r#"let t = Tls(verify: .system, roots: ["ca.pem", "extra.pem"], serverName: "example.com")
+print(t)
+print(t.verify)
+print(t.roots)
+print(t.serverName)
+print(t == Tls(verify: .system, roots: ["ca.pem", "extra.pem"], serverName: "example.com"))
+print(t == Tls())
+print(Tls() == Tls())
+print(Tls(roots: []))
+let empty = Tls()
+print(empty.serverName == null)
+print(empty.verify is null)
+let pinned = Tls(verify: .pinned)
+let roots = pinned.roots ?? ["none"]
+print(roots)
+print(Tls(serverName: "example.com", verify: .system))
+"#;
+
+#[test]
+fn net_tls_constructor_fields_run_three_way() {
+    let expected = henosis::eval::run(NET_TLS_FIELDS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        concat!(
+            "Tls { verify: system, roots: [ca.pem, extra.pem], serverName: example.com }\n",
+            "system\n",
+            "[ca.pem, extra.pem]\n",
+            "example.com\n",
+            "true\n",
+            "false\n",
+            "true\n",
+            "Tls { verify: null, roots: [], serverName: null }\n",
+            "true\n",
+            "true\n",
+            "[none]\n",
+            "Tls { verify: system, roots: null, serverName: example.com }\n",
+        ),
+        "Tls 构造字段的解释器基准变了"
+    );
+    run_three_way("net-tls-fields", NET_TLS_FIELDS);
+}
+
+/// `Response` 的合法非空字段、字段读取、相等、判空与命名实参乱序。
+const NET_RESPONSE_FIELDS: &str = r#"switch Url.parse("http://example.com/a?x=1") {
+    Ok(u) => {
+        let r = Response(status: 200, headers: Header().with("A", "b"), url: u, body: "ok", bodyBytes: [111, 107])
+        print(r)
+        print(r.status)
+        print(r.headers)
+        print(r.url)
+        print(r.body)
+        print(r.bodyBytes)
+        print(r == Response(status: 200, headers: Header().with("A", "b"), url: u, body: "ok", bodyBytes: [111, 107]))
+        print(r == Response())
+        let empty = Response()
+        print(empty.status == null)
+        print(empty.headers == null)
+        print(empty == Response())
+        print(r.status ?? 0)
+        print(Response(body: "teapot", status: 418))
+    }
+    Err(e) => print(e)
+}
+"#;
+
+#[test]
+fn net_response_constructor_fields_run_three_way() {
+    let expected = henosis::eval::run(NET_RESPONSE_FIELDS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        concat!(
+            "Response { status: 200, headers: Header { entries: [HeaderEntry { name: a, value: b }] }, url: Url { scheme: http, userinfo: null, host: example.com, port: null, path: /a, query: x=1, fragment: null }, body: ok, bodyBytes: [111, 107] }\n",
+            "200\n",
+            "Header { entries: [HeaderEntry { name: a, value: b }] }\n",
+            "Url { scheme: http, userinfo: null, host: example.com, port: null, path: /a, query: x=1, fragment: null }\n",
+            "ok\n",
+            "[111, 107]\n",
+            "true\n",
+            "false\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "200\n",
+            "Response { status: 418, headers: null, url: null, body: teapot, bodyBytes: null }\n",
+        ),
+        "Response 构造字段的解释器基准变了"
+    );
+    run_three_way("net-response-fields", NET_RESPONSE_FIELDS);
+}
+
+/// `Request` 的合法非空字段（含 `List<Byte>` / `Duration` / 嵌套 `Tls`）、
+/// 字段读取、相等、判空，以及命名实参乱序。
+const NET_REQUEST_FIELDS: &str = r#"switch Url.parse("http://example.com/a?x=1") {
+    Ok(u) => {
+        let req = Request(url: u, method: .post, headers: Header().with("Content-Type", "text/plain"), body: "hi", bodyBytes: [104, 105], timeout: Duration.seconds(5), tls: Tls(verify: .system, serverName: "example.com"), followRedirects: false)
+        print(req)
+        print(req.url)
+        print(req.method)
+        print(req.headers)
+        print(req.body)
+        print(req.bodyBytes)
+        print(req.timeout)
+        print(req.tls)
+        print(req.followRedirects)
+        print(req == Request(url: u, method: .post, headers: Header().with("Content-Type", "text/plain"), body: "hi", bodyBytes: [104, 105], timeout: Duration.seconds(5), tls: Tls(verify: .system, serverName: "example.com"), followRedirects: false))
+        let empty = Request()
+        print(empty == Request())
+        print(empty.tls == null)
+        print(empty.timeout == null)
+        print(empty.followRedirects == null)
+        print(Request(followRedirects: true, method: .delete, body: "bye", url: u))
+    }
+    Err(e) => print(e)
+}
+"#;
+
+#[test]
+fn net_request_constructor_fields_run_three_way() {
+    let expected = henosis::eval::run(NET_REQUEST_FIELDS).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        concat!(
+            "Request { url: Url { scheme: http, userinfo: null, host: example.com, port: null, path: /a, query: x=1, fragment: null }, method: post, headers: Header { entries: [HeaderEntry { name: content-type, value: text/plain }] }, body: hi, bodyBytes: [104, 105], timeout: Duration { millis: 5000 }, tls: Tls { verify: system, roots: null, serverName: example.com }, followRedirects: false }\n",
+            "Url { scheme: http, userinfo: null, host: example.com, port: null, path: /a, query: x=1, fragment: null }\n",
+            "post\n",
+            "Header { entries: [HeaderEntry { name: content-type, value: text/plain }] }\n",
+            "hi\n",
+            "[104, 105]\n",
+            "Duration { millis: 5000 }\n",
+            "Tls { verify: system, roots: null, serverName: example.com }\n",
+            "false\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "Request { url: Url { scheme: http, userinfo: null, host: example.com, port: null, path: /a, query: x=1, fragment: null }, method: delete, headers: null, body: bye, bodyBytes: null, timeout: null, tls: null, followRedirects: true }\n",
+        ),
+        "Request 构造字段的解释器基准变了"
+    );
+    run_three_way("net-request-fields", NET_REQUEST_FIELDS);
+}
+
+/// `NetError(...)` 字面构造（#27 q1 的最后一行）：走既有 `hi_net_error*` 句柄。
+const NET_ERROR_LITERAL: &str = r#"let e = NetError(kind: .dns, url: "u", status: 3, detail: "d")
+print(e)
+print(e.kind)
+print(e.url)
+print(e.status)
+print(e.message())
+print(NetError())
+"#;
+
+#[test]
+fn net_error_literal_constructor_run_three_way() {
+    let expected = henosis::eval::run(NET_ERROR_LITERAL).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        concat!(
+            "NetError { kind: dns, url: u, status: 3, detail: d }\n",
+            "dns\n",
+            "u\n",
+            "3\n",
+            "d\n",
+            "NetError { kind: null, url: null, status: null, detail: null }\n",
+        ),
+        "NetError 字面构造的解释器基准变了"
+    );
+    run_three_way("net-error-literal", NET_ERROR_LITERAL);
+}
+
+/// 运行期 NULL 的 Text 装进 `T?` 必须仍是 null（net-review F1）：`HeaderEntry()`
+/// 的 name/value 是 NULL，包 `hi_opt_str` 时 `has` 必须按指针判。
+const NET_PRESENT_NULL_TEXT: &str = r#"let h = HeaderEntry()
+let t = Tls(verify: h.name, serverName: h.value)
+print(t)
+print(t == Tls())
+print(t.verify == null)
+print(t.verify is null)
+print(t.verify ?? "fallback")
+let r = Request(body: h.name, method: h.value)
+print(r)
+print(r == Request())
+print(r.body == null)
+print(r.body ?? "fb")
+let rt = Request(tls: Tls(verify: h.name, serverName: h.value))
+print(rt.tls)
+"#;
+
+#[test]
+fn net_present_null_text_stays_null_run_three_way() {
+    let expected = henosis::eval::run(NET_PRESENT_NULL_TEXT).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        concat!(
+            "Tls { verify: null, roots: null, serverName: null }\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "fallback\n",
+            "Request { url: null, method: null, headers: null, body: null, bodyBytes: null, timeout: null, tls: null, followRedirects: null }\n",
+            "true\n",
+            "true\n",
+            "fb\n",
+            "Tls { verify: null, roots: null, serverName: null }\n",
+        ),
+        "present-null Text 的解释器基准变了"
+    );
+    run_three_way("net-present-null-text", NET_PRESENT_NULL_TEXT);
+}
+
+/// 新四类可空聚合（url / header / tls / duration）的 `??` 与 `is null`
+/// （net-review F2）。直接 print `??` 结果、也 print 绑定后的结果。
+const NET_OPTIONAL_COALESCE_NEW: &str = r#"switch Url.parse("http://example.com/a?x=1") {
+  Ok(u) => {
+    let e = Request()
+    let fu = e.url ?? u
+    print(fu)
+    let fh = e.headers ?? Header().with("A", "b")
+    print(fh)
+    let ft = e.tls ?? Tls(serverName: "x")
+    print(ft)
+    let fd = e.timeout ?? Duration.seconds(5)
+    print(fd)
+    let r = Request(url: u, headers: Header().with("A", "b"), timeout: Duration.seconds(2), tls: Tls(verify: .system))
+    print(r.url ?? u)
+    print(r.headers ?? Header())
+    print(r.tls ?? Tls())
+    print(r.timeout ?? Duration.seconds(9))
+    print(e.url is null)
+    print(e.headers is null)
+    print(e.tls is null)
+    print(e.timeout is null)
+  }
+  Err(err) => print(err)
+}
+"#;
+
+#[test]
+fn net_optional_coalesce_new_aggregates_run_three_way() {
+    let expected = henosis::eval::run(NET_OPTIONAL_COALESCE_NEW).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        concat!(
+            "Url { scheme: http, userinfo: null, host: example.com, port: null, path: /a, query: x=1, fragment: null }\n",
+            "Header { entries: [HeaderEntry { name: a, value: b }] }\n",
+            "Tls { verify: null, roots: null, serverName: x }\n",
+            "Duration { millis: 5000 }\n",
+            "Url { scheme: http, userinfo: null, host: example.com, port: null, path: /a, query: x=1, fragment: null }\n",
+            "Header { entries: [HeaderEntry { name: a, value: b }] }\n",
+            "Tls { verify: system, roots: null, serverName: null }\n",
+            "Duration { millis: 2000 }\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+        ),
+        "新可空聚合 ?? / is null 的解释器基准变了"
+    );
+    run_three_way("net-optional-coalesce-new", NET_OPTIONAL_COALESCE_NEW);
+}
+
+/// `NetError` 字面量的结构相等（net-review F3）：C 不能只比指针，LLVM 不能
+/// 把 `%hi_net_error*` promote 成 i64。
+const NET_ERROR_LITERAL_EQUALITY: &str = r#"let a = NetError(kind: .dns, url: "u", status: 3, detail: "d")
+let b = NetError(kind: .dns, url: "u", status: 3, detail: "d")
+print(a == a)
+print(a == b)
+print(NetError() == NetError())
+print(a.detail)
+print(NetError(kind: .dns).kind)
+"#;
+
+#[test]
+fn net_error_literal_equality_run_three_way() {
+    let expected = henosis::eval::run(NET_ERROR_LITERAL_EQUALITY).expect("解释器执行失败");
+    assert_eq!(expected, "true\ntrue\ntrue\nd\ndns\n", "NetError 相等的解释器基准变了");
+    run_three_way("net-error-equality", NET_ERROR_LITERAL_EQUALITY);
+}
+
+/// **只把内建 net 记录当类型用**（不构造）：C 不能静默降成 hi_int，LLVM 必须
+/// 发出 `%Request` 定义（net-review F4）。
+const NET_TYPE_ONLY_REQUEST: &str = r#"fn takes(r: Request) -> Integer => 1
+print(1)
+"#;
+
+#[test]
+fn net_type_only_request_run_three_way() {
+    let expected = henosis::eval::run(NET_TYPE_ONLY_REQUEST).expect("解释器执行失败");
+    assert_eq!(expected, "1\n", "仅类型使用 Request 的解释器基准变了");
+    run_three_way("net-type-only-request", NET_TYPE_ONLY_REQUEST);
+}
+
+/// 构造器实参的边角语义：HeaderEntry 乱序、位置实参丢弃、重复命名取第一个、
+/// 内建构造器优先于同名闭包（net-review F5 / 覆盖表）。
+const NET_CONSTRUCTOR_ARGUMENT_EDGES: &str = r#"print(HeaderEntry(value: "v", name: "n"))
+print(HeaderEntry(value: "v", name: "n") == HeaderEntry(name: "n", value: "v"))
+print(Tls(.system))
+print(HeaderEntry("a", "b"))
+print(Tls(.pinned, serverName: "x"))
+let Tls = (x) => x + 1
+print(Tls(41))
+let Request = (x) => x * 2
+print(Request(21))
+let HeaderEntry = (x) => x - 1
+print(HeaderEntry(42))
+"#;
+
+#[test]
+fn net_constructor_argument_edges_run_three_way() {
+    let expected = henosis::eval::run(NET_CONSTRUCTOR_ARGUMENT_EDGES).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        concat!(
+            "HeaderEntry { name: n, value: v }\n",
+            "true\n",
+            "Tls { verify: null, roots: null, serverName: null }\n",
+            "HeaderEntry { name: null, value: null }\n",
+            "Tls { verify: null, roots: null, serverName: x }\n",
+            "Tls { verify: null, roots: null, serverName: null }\n",
+            "Request { url: null, method: null, headers: null, body: null, bodyBytes: null, timeout: null, tls: null, followRedirects: null }\n",
+            "HeaderEntry { name: null, value: null }\n",
+        ),
+        "构造器实参边角语义的解释器基准变了"
+    );
+    run_three_way("net-constructor-argument-edges", NET_CONSTRUCTOR_ARGUMENT_EDGES);
+}
+
+/// 命名实参的**求值顺序**必须按源码文本顺序（ADR 0028；net-review B1）。
+/// 字段序只决定装配顺序，不能把副作用顺序一起重排。
+const NET_NAMED_ARGUMENT_EVALUATION_ORDER: &str = r#"var n = 0
+fn next() -> Text {
+  n += 1
+  if n == 1 then "first" else "second"
+}
+print(Tls(serverName: next(), verify: next()))
+print(n)
+n = 0
+print(HeaderEntry(value: next(), name: next()))
+print(n)
+"#;
+
+#[test]
+fn net_named_argument_evaluation_order_run_three_way() {
+    let expected = henosis::eval::run(NET_NAMED_ARGUMENT_EVALUATION_ORDER).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        concat!(
+            "Tls { verify: second, roots: null, serverName: first }\n",
+            "2\n",
+            "HeaderEntry { name: second, value: first }\n",
+            "2\n",
+        ),
+        "命名实参求值顺序的解释器基准变了"
+    );
+    run_three_way(
+        "net-named-argument-order",
+        NET_NAMED_ARGUMENT_EVALUATION_ORDER,
+    );
+}
+
+/// 重复命名实参：**三路统一拒绝**（net-review B2），不再「全部求值取第一个」。
+const NET_DUPLICATE_NAMED_ARGS: &str = r#"print(Tls(verify: .system, verify: .pinned))
+print(HeaderEntry(name: "a", name: "b"))
+"#;
+
+#[test]
+fn net_duplicate_named_args_rejected_everywhere() {
+    let error = henosis::eval::run(NET_DUPLICATE_NAMED_ARGS).expect_err("解释器必须拒绝重复命名实参");
+    assert!(
+        error.message.contains("被赋值了两次"),
+        "解释器拒绝理由不对：{}",
+        error.message
+    );
+    for flavor in ["c", "llvm"] {
+        let out_dir = common::ScratchDir::new("native-parity-net-dup");
+        let src_path = out_dir.join(format!("net-dup-{flavor}.henosis"));
+        fs::write(&src_path, NET_DUPLICATE_NAMED_ARGS).unwrap();
+        let exe = out_dir.join(format!("net-dup-{flavor}{}", std::env::consts::EXE_SUFFIX));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_henosis"));
+        command
+            .arg("build")
+            .arg(&src_path)
+            .arg(format!("--out={}", exe.display()));
+        if flavor == "llvm" {
+            command.arg(format!(
+                "--emit-llvm={}",
+                out_dir.join("net-dup.ll").display()
+            ));
+        }
+        let build = command.output().unwrap();
+        assert!(
+            !build.status.success(),
+            "{flavor}: 重复命名实参本应在编译期拒绝，却构建成功"
+        );
+        let stderr = String::from_utf8_lossy(&build.stderr);
+        assert!(
+            stderr.contains("被赋值了两次"),
+            "{flavor}: 拒绝理由没说到点上：{stderr}"
+        );
+    }
+}
+
+/// 用户 class 占用了 Header / Tls 名字时，内建 net 记录改用内部保留类型名，
+/// 纯非 net 程序与 print(Request()) 都不能再触发未知/unsized 类型（net-review B3）。
+const NET_USER_CLASS_NAME_COLLISION: &str = r#"class Header {
+  fn label() -> Text => "ui"
+}
+class Tls {
+  fn label() -> Text => "ui"
+}
+print(Header().label())
+print(Tls().label())
+print(Request())
+"#;
+
+#[test]
+fn net_user_class_name_collision_run_three_way() {
+    let expected = henosis::eval::run(NET_USER_CLASS_NAME_COLLISION).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        concat!(
+            "ui\n",
+            "ui\n",
+            "Request { url: null, method: null, headers: null, body: null, bodyBytes: null, timeout: null, tls: null, followRedirects: null }\n",
+        ),
+        "用户 class 同名场景的解释器基准变了"
+    );
+    run_three_way("net-user-class-name", NET_USER_CLASS_NAME_COLLISION);
+}
+
+/// 用户 interface 占用 Header 名字时同样不能与内建 net 类型撞名（net-review B3）。
+const NET_USER_INTERFACE_NAME_COLLISION: &str = r#"interface Header {
+  fn label() -> Text
+}
+class H implements Header {
+  fn label() -> Text => "ui"
+}
+print(H().label())
+print(Tls())
+"#;
+
+#[test]
+fn net_user_interface_name_collision_run_three_way() {
+    let expected = henosis::eval::run(NET_USER_INTERFACE_NAME_COLLISION).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        concat!(
+            "ui\n",
+            "Tls { verify: null, roots: null, serverName: null }\n",
+        ),
+        "用户 interface 同名场景的解释器基准变了"
+    );
+    run_three_way(
+        "net-user-interface-name",
+        NET_USER_INTERFACE_NAME_COLLISION,
+    );
+}
+
+/// 用户声明同名 **record** Header：内建 net 用保留类型名，Request()/Response() 的
+/// headers 仍必须是 null（不能丢失可空性；net-review B4）。
+const NET_USER_RECORD_HEADER_COLLISION: &str = r#"record Header {
+  label: Text
+}
+print(Request())
+print(Response())
+let r = Request()
+print(r.headers == null)
+print(r == Request())
+print(Header(label: "x"))
+"#;
+
+#[test]
+fn net_user_record_header_collision_run_three_way() {
+    let expected = henosis::eval::run(NET_USER_RECORD_HEADER_COLLISION).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        concat!(
+            "Request { url: null, method: null, headers: null, body: null, bodyBytes: null, timeout: null, tls: null, followRedirects: null }\n",
+            "Response { status: null, headers: null, url: null, body: null, bodyBytes: null }\n",
+            "true\n",
+            "true\n",
+            "Header { label: x }\n",
+        ),
+        "record Header 同名场景的解释器基准变了"
+    );
+    run_three_way(
+        "net-user-record-header",
+        NET_USER_RECORD_HEADER_COLLISION,
+    );
+}
+
+/// 用户声明同名 **record** Tls：Request() 的 tls 仍是 null（net-review B4）。
+const NET_USER_RECORD_TLS_COLLISION: &str = r#"record Tls {
+  label: Text
+}
+print(Request())
+print(Tls(label: "x"))
+"#;
+
+#[test]
+fn net_user_record_tls_collision_run_three_way() {
+    let expected = henosis::eval::run(NET_USER_RECORD_TLS_COLLISION).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        concat!(
+            "Request { url: null, method: null, headers: null, body: null, bodyBytes: null, timeout: null, tls: null, followRedirects: null }\n",
+            "Tls { label: x }\n",
+        ),
+        "record Tls 同名场景的解释器基准变了"
+    );
+    run_three_way("net-user-record-tls", NET_USER_RECORD_TLS_COLLISION);
+}
+
+/// 内联列表字面量里的 `HeaderEntry(...)`（net-integration k2/p8 回归）：
+/// 布局预扫描必须先于 list_kind 分类，否则列表会落到 ListKind::Ints → C 编译失败。
+const NET_HEADER_INLINE_ENTRIES_LIST: &str = r#"let h = Header(entries: [HeaderEntry(name: "x", value: "1")])
+print(h.entries)
+print(h.length)
+print(Header(entries: [HeaderEntry(name: "a", value: "b")]))
+"#;
+
+#[test]
+fn net_header_inline_entries_list_run_three_way() {
+    let expected = henosis::eval::run(NET_HEADER_INLINE_ENTRIES_LIST).expect("解释器执行失败");
+    assert_eq!(
+        expected,
+        concat!(
+            "[HeaderEntry { name: x, value: 1 }]\n",
+            "1\n",
+            "Header { entries: [HeaderEntry { name: a, value: b }] }\n",
+        ),
+        "内联 HeaderEntry 列表的解释器基准变了"
+    );
+    run_three_way(
+        "net-header-inline-entries-list",
+        NET_HEADER_INLINE_ENTRIES_LIST,
+    );
+}
+
 /// `List<List<T>>`（parity 基线 `matrix/m03-list-of-lists`）的三路回归。
 ///
 /// 背景：两个原生后端都没有「列表的列表」的表示，`[[1, 2], [3]]` 在 MIR 路径上

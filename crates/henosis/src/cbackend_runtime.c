@@ -150,13 +150,21 @@ void hi_print_float(hi_float v) {
     fputs(buffer, stdout);
 }
 
-void hi_print_str(const char *s) { fputs(s, stdout); }
+void hi_print_str(const char *s) {
+    /* 内建 net 记录的缺省字段用 NULL 表示 `null`（与解释器 Value::Null 的 Display 一致）；
+     * 此前 fputs(NULL, stdout) 是未定义行为，三路在这里会分叉。 */
+    if (!s) {
+        fputs("null", stdout);
+        return;
+    }
+    fputs(s, stdout);
+}
 
 /* 文本的**值相等**（`record P { s: Text }` 的 `a == b` 要按内容比，不是比指针）。
  *
  * 与 `strcmp` 的关系：C 侧的 `==` 已经用 `strcmp(a, b) == 0`，但**记录比较器**
  * 是生成出来的逐字段表达式，用一个具名入口读起来更清楚，也避免生成侧再拼一次 `strcmp`。
- * NULL 当作空串（与 `hi_print_str` 对 NULL 的空行为一致，且解释器没有 NULL 文本）。 */
+ * NULL 与 NULL 相等、NULL 与空串不相等；打印由 `hi_print_str` 统一印 `null`。 */
 int hi_text_equal(const char *a, const char *b) {
     if (a == b) {
         return 1;
@@ -677,6 +685,29 @@ void hi_print_duration_fields(hi_int millis) {
     hi_print_str("Duration { millis: ");
     hi_print_int(millis);
     hi_print_str(" }");
+}
+
+/* 可空 Duration（Request.timeout 的字段表示）：{ int has; hi_duration value; }。
+ * 缺失印 null——与 Prompt 字段的缺省 null 一致。 */
+typedef struct {
+    int has;
+    /* hi_duration 的 typedef 在按需的 time_prelude 里；这里用同底层类型 hi_int，
+     * 不强迫每个用到 Request/Response/Tls 的程序都嵌入时间库。 */
+    hi_int value;
+} hi_opt_duration;
+
+int hi_opt_duration_has(hi_opt_duration value) { return value.has; }
+
+void hi_print_opt_duration_fields(int has, hi_int value) {
+    if (has) {
+        hi_print_duration_fields(value);
+    } else {
+        hi_print_str("null");
+    }
+}
+
+void hi_print_opt_duration(hi_opt_duration value) {
+    hi_print_opt_duration_fields(value.has, value.value);
 }
 
 void hi_print_dt_result_fields(int is_err, hi_int unix_millis, hi_int offset_minutes, const char *error) {

@@ -3624,6 +3624,28 @@ impl<'a> Interp<'a> {
         // 按字段名装配，缺字段为 null（0030 D5.1）。用户声明同名 record 时让位。
         if let Some(fields) = crate::net::constructor_fields(&name) {
             if !self.records.contains_key(&name) && !self.classes.contains_key(&name) {
+                // 重复命名实参：与原生后端同一判据（check::align_args 的 Duplicate）拒绝。
+                // 不再「全部求值后取第一个」——那样被丢弃实参的副作用次数三路不一致
+                // （net-review B2）。
+                let mut seen: Vec<&str> = Vec::new();
+                for arg in node.children.iter().skip(1) {
+                    if arg.kind != NodeKind::Param {
+                        continue;
+                    }
+                    let Some(field) = arg.text.as_deref() else {
+                        continue;
+                    };
+                    if seen.contains(&field) {
+                        return Err(self.err(
+                            arg.start,
+                            crate::check::align_message(
+                                &name,
+                                &crate::check::AlignError::Duplicate(field.to_string()),
+                            ),
+                        ));
+                    }
+                    seen.push(field);
+                }
                 let mut values: Vec<(String, Value)> = Vec::new();
                 for arg in node.children.iter().skip(1) {
                     if arg.kind != NodeKind::Param {
