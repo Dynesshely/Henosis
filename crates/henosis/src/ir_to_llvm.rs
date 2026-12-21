@@ -323,6 +323,14 @@ struct Generator<'a> {
     /// 不从 JSON 树或调用实参反推。与 C 侧 `ir_to_c::slot_record_result`
     /// 同表同名同来源，两个后端因此不会各推一次。
     slot_record_ok: std::collections::HashMap<u32, String>,
+    /// 「这个槽承载 `Result<记录, …>`」的**完整声明类型**（`slot_record_ok` 只记 Ok 记录名）。
+    ///
+    /// 绑定 `Err(e)` 要区分三种失败载荷（`JsonError` / `Text` / 用户记录），而
+    /// 「是哪一种」只写在声明类型里。函数体里 `let r: Result<Order, JsonError> = Json.parse(w)`
+    /// 的注解不在 `slot_mir_types`（`fill_slot_types` 不收 `Result`），于是
+    /// `e` 被绑成 `i8*`、`e.path` 报「基座类型 i8* 不是记录 / 类」（2026-12-21 实测）。
+    /// 顶层同一个程序是对的——`GlobalVar.ty` 在 `all_slot_types` 里。
+    slot_result_ty: std::collections::HashMap<u32, Ty>,
     /// 「Ok 载荷是 Duration」的结果槽（`Result<Duration, TimeError>`）。
     ///
     /// 与 C 侧 `ir_to_c::Generator::slot_duration_result` 同一件事、同一条理由：
@@ -519,6 +527,7 @@ impl<'a> Generator<'a> {
             map_values: std::collections::HashMap::new(),
             global_tys: std::collections::HashMap::new(),
             slot_record_ok: std::collections::HashMap::new(),
+        slot_result_ty: std::collections::HashMap::new(),
     slot_duration_result: std::collections::HashSet::new(),
             val_printers: std::collections::HashMap::new(),
             val_printer_definitions: Vec::new(),
@@ -1534,9 +1543,13 @@ impl<'a> Generator<'a> {
             global_tys.insert(global.slot.0, global.ty.clone());
         }
         let mut table: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        // 与记录名一起收**完整声明类型**：绑定 `Err(e)` 时要用它区分 JsonError / Text /
+        // 用户记录（见 `slot_result_ty` 的字段说明）。
+        let mut result_tys: std::collections::HashMap<u32, Ty> = std::collections::HashMap::new();
         for (slot, ty) in &global_tys {
             if let Some(record) = record_ok_name(ty, mir) {
                 table.insert(*slot, record);
+                result_tys.insert(*slot, ty.clone());
             }
         }
         // 形参（函数 / 方法 / 闭包）：声明类型同样带着 `Result<记录, JsonError>`。
@@ -1548,6 +1561,7 @@ impl<'a> Generator<'a> {
             }
             if let Some(record) = record_ok_name(ty, mir) {
                 table.insert(slot.0, record);
+                result_tys.insert(slot.0, ty.clone());
             }
         }
         let mut bodies: Vec<&Block> = Vec::new();
@@ -1563,10 +1577,11 @@ impl<'a> Generator<'a> {
             bodies.push(&closure.body);
         }
         for block in bodies {
-            scan_block_for_record_results(block, mir, &mut table);
+            scan_block_for_record_results(block, mir, &mut table, &mut result_tys);
         }
         self.global_tys = global_tys;
         self.slot_record_ok = table;
+        self.slot_result_ty = result_tys;
     }
 
     /// `Json.parse(文本)` 形态：返回那个文本实参；别的调用形态返回 `None`。
@@ -3301,11 +3316,11 @@ impl<'a> Generator<'a> {
         // 真实载荷只在初值（被传播的那次调用）的静态类型上。登记之后
         // `t.value` 才会从 `.obj` 解箱（见 `emit_place_address` 的 Field 分支）。
         if let Some(init) = init {
-            if let Some(record) = self
-                .value_static_ty(init)
-                .and_then(|ty| record_ok_name(&ty, self.mir))
-            {
-                self.slot_record_ok.insert(slot.0, record);
+            if let Some(init_ty) = self.value_static_ty(init) {
+                if let Some(record) = record_ok_name(&init_ty, self.mir) {
+                    self.slot_record_ok.insert(slot.0, record);
+                    self.slot_result_ty.insert(slot.0, init_ty);
+                }
             }
         }
         let declared_ty: Option<Ty> = if undecided_type(declared) {
@@ -13374,9 +13389,29 @@ impl<'a> Generator<'a> {
             .map(|field| field.ty.clone())
     }
 
+    /// 被匹配值的**声明类型**：先查 MIR 静态类型，缺失时回落到声明点登记的
+    /// 全量类型（`slot_result_ty`）。
+    ///
+    /// 回落这一格是 2026-12-21 的实测缺口：函数体里的
+    /// `let r: Result<Order, JsonError> = Json.parse(w)` 的注解不在
+    /// `slot_mir_types`（`fill_slot_types` 不收 `Result`），于是
+    /// `scrutinee_err_ty` 拿不到 Err 形态，`Err(e)` 被绑成 `i8*`，
+    /// `e.path` 报「基座类型 i8* 不是记录 / 类」。顶层同一个程序是对的。
+    fn scrutinee_declared_ty(&self, scrutinee: &Value) -> Option<Ty> {
+        if let Some(ty) = self.value_static_ty(scrutinee) {
+            if !undecided_type(&ty) {
+                return Some(ty);
+            }
+        }
+        if let Value::Load(Place::Slot(slot)) = scrutinee {
+            return self.slot_result_ty.get(&slot.0).cloned();
+        }
+        None
+    }
+
     /// 结果聚合的 Ok 载荷类型（`Result<Ok, Err>` 的 `Ok`）。
     fn scrutinee_ok_ty(&self, scrutinee: &Value) -> Option<Ty> {
-        match self.value_static_ty(scrutinee)? {
+        match self.scrutinee_declared_ty(scrutinee)? {
             Ty::Result(ok, _) => Some(*ok),
             _ => None,
         }
@@ -13455,7 +13490,7 @@ impl<'a> Generator<'a> {
     /// `scrutinee_ok_ty` 只交 Ok 内层，所以 Err 单独一条。取不到就是 `None`，
     /// 绑定按旧口径（文本错误）处理。
     fn scrutinee_err_ty(&self, scrutinee: &Value) -> Option<Ty> {
-        match self.value_static_ty(scrutinee)? {
+        match self.scrutinee_declared_ty(scrutinee)? {
             Ty::Result(_, err) => Some(*err),
             _ => None,
         }
@@ -18319,12 +18354,14 @@ fn scan_block_for_record_results(
     block: &Block,
     mir: &Mir,
     table: &mut std::collections::HashMap<u32, String>,
+    result_tys: &mut std::collections::HashMap<u32, Ty>,
 ) {
     for statement in &block.stmts {
         match statement {
             Stmt::Decl { slot, ty, .. } => {
                 if let Some(record) = record_ok_name(ty, mir) {
                     table.insert(slot.0, record);
+                    result_tys.insert(slot.0, ty.clone());
                 }
             }
             Stmt::If {
@@ -18332,22 +18369,22 @@ fn scan_block_for_record_results(
                 else_block,
                 ..
             } => {
-                scan_block_for_record_results(then_block, mir, table);
+                scan_block_for_record_results(then_block, mir, table, result_tys);
                 if let Some(otherwise) = else_block {
-                    scan_block_for_record_results(otherwise, mir, table);
+                    scan_block_for_record_results(otherwise, mir, table, result_tys);
                 }
             }
-            Stmt::While { body, .. } => scan_block_for_record_results(body, mir, table),
-            Stmt::For { body, .. } => scan_block_for_record_results(body, mir, table),
-            Stmt::Partition { body, .. } => scan_block_for_record_results(body, mir, table),
+            Stmt::While { body, .. } => scan_block_for_record_results(body, mir, table, result_tys),
+            Stmt::For { body, .. } => scan_block_for_record_results(body, mir, table, result_tys),
+            Stmt::Partition { body, .. } => scan_block_for_record_results(body, mir, table, result_tys),
             Stmt::Switch { arms, .. } => {
                 for arm in arms {
                     if let crate::ir::MatchBody::Block(body) = &arm.body {
-                        scan_block_for_record_results(body, mir, table);
+                        scan_block_for_record_results(body, mir, table, result_tys);
                     }
                 }
             }
-            Stmt::Block(inner) => scan_block_for_record_results(inner, mir, table),
+            Stmt::Block(inner) => scan_block_for_record_results(inner, mir, table, result_tys),
             _ => {}
         }
     }
@@ -18670,21 +18707,29 @@ mod tests {
     /// 说不清就报错，不许静默降级。
     #[test]
     fn unsupported_construct_is_rejected_loudly() {
-        // 用真正还没支持的构造：**值槽列表（`List<Number>`）的 `for` 迭代**。
+        // 用真正还没支持的构造：**Map 的值槽放下列表**（`Map<Text, List<Integer>>`）。
         //
-        // 这条测试换过五次反例——先是列表字面量、再是映射字面量、再是 comptime、
-        // 再是闭包（`09-lambdas`）、再是文本列表（`%hi_slist`，已落地）。
-        // 每次都是「那个构造落地那天测试变红」。
-        // 规则不变：换一个**还没做**的，**不要**把断言改松，它的价值全在「真的报错」。
+        // 这条测试换过六次反例——先是列表字面量、再是映射字面量、再是 comptime、
+        // 再是闭包（`09-lambdas`）、再是文本列表（`%hi_slist`，已落地）、
+        // 再是值槽列表（`List<Number>`）的 `for` 迭代（`8a7e3d5` 落地后两侧
+        // 都支持了，这条断言随之变红）。
+        // 每次都是「那个构造落地那天测试变红」。规则不变：换一个**还没做**的，
+        // **不要**把断言改松，它的价值全在「真的报错」。
         //
-        // 值槽列表在 C 后端同样没有生成器（`ir_to_c` 的 for 明确拒绝 `hi_vlist`），
-        // 所以它是两个原生后端**共同**的缺口，不会因为某一侧落地就悄悄失效。
+        // 为什么这次挑的样本比前五次更稳：V 能不能当 Map 值只有一个判决点
+        // （`ir_to_c::map_value_kind`，两侧都调它，各自只负责把类别落成本后端
+        // 的表示），所以它不是「某一侧的临时缺口」，要放行 `List` 作 V 必须同时
+        // 改判决点和两侧的表示——不会出现一侧偷偷落地、这条测试还假装有缺口。
         let mir = crate::lower::lower_source(
-            "let xs: List<Number> = [1.5, 2.5]\nfor x in xs {\n    print(x)\n}",
+            "let m: Map<String, List<Integer>> = { \"a\": [1, 2] }\nprint(m.length)",
         )
         .expect("下降失败");
         let error = compile(&mir).expect_err("应当报错");
         assert!(error.contains("ir_to_llvm"), "{error}");
+        assert!(
+            error.contains("暂不支持作为 Map 值的类型"),
+            "报错要点名「Map 的值槽不支持它」，而不是一句泛泛的类型转换失败：{error}"
+        );
     }
 
     /// 映射字面量要用**运行时那份布局**：键是模块级 `i8*` 数组、值槽走 `hi_vals`。

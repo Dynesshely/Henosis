@@ -237,17 +237,23 @@ fn ir_path_matches_the_interpreter_on_covered_programs() {
 /// `List<List<T>>` 已经落地，上面那句约定按时兑现——嵌套列表改为
 /// `nested_lists_generate_and_match_the_interpreter` 的「生成 + 对拍」。
 /// 「必须明确报错」这条判据本身没有删，而是钉在**还没有表示**的同类形态上：
-/// `for row in xs`（`xs: List<List<Integer>>` 的元素迭代）。`hi_rlist` 的元素是
-/// 装箱指针，循环体要按元素类型解引用，那一条在 C 侧仍未实现；而解释器能跑
-/// （`[1, 2]` / `[3]`），所以它仍然是「C 后端的能力缺口，不是输入非法」。
+/// `for row in xs`（`xs: List<List<Integer>>` 的元素迭代）。
+///
+/// **2026-12-21 又换过一次**（`8a7e3d5`）：嵌套列表的元素迭代也落地了，
+/// `for row in xs` 现在两个后端都能生成、且与解释器逐字节一致（`[1, 2]` / `[3]`）。
+/// 按同一句约定，它迁进 `nested_lists_generate_and_match_the_interpreter` 做对拍，
+/// 判据改钉在**Map 的值槽放下列表**（`Map<Text, List<Integer>>`）：解释器能跑
+/// （`m.length` 印 `1`），而两个原生后端都没有列表值的表示。选它是因为
+/// 它背后只有**一个**判决点（`ir_to_c::map_value_kind`，两侧共用），
+/// 不会再出现「某一侧偷偷落地、这条测试还在假装有缺口」。
 #[test]
 fn unsupported_construct_is_rejected_loudly() {
-    let src = "let xs = [[1, 2], [3]]\nfor row in xs {\n    print(row)\n}\n";
-    let expected = henosis::eval::run(src).expect("解释器应当能跑嵌套列表的元素迭代");
-    assert_eq!(expected, "[1, 2]\n[3]\n", "解释器对嵌套列表迭代的输出变了");
+    let src = "let m: Map<String, List<Integer>> = { \"a\": [1, 2] }\nprint(m.length)\n";
+    let expected = henosis::eval::run(src).expect("解释器应当能跑「Map 的值槽里放列表」");
+    assert_eq!(expected, "1\n", "解释器对「Map 的值槽放列表」的输出变了");
     let mir = henosis::lower::lower_source(src).expect("下降应当成功");
     match henosis::ir_to_c::compile(&mir) {
-        Ok(c) => panic!("嵌套列表的元素迭代在 C 路径上还没有表示，却生成了产物：\n{c}"),
+        Ok(c) => panic!("Map 的值槽放列表在 C 路径上还没有表示，却生成了产物：\n{c}"),
         Err(error) => assert!(
             error.contains("尚未支持") || error.contains("不支持"),
             "报错没有说清是「不支持」：{error}"
@@ -256,12 +262,22 @@ fn unsupported_construct_is_rejected_loudly() {
 }
 
 /// `List<List<T>>` 的 C 产物必须逐字节复述解释器（原「明确拒绝」那条的兑现）。
+///
+/// 2026-12-21（`8a7e3d5`）补上第二个用例：**元素迭代**（`for row in xs`）
+/// 原本被钉在 `unsupported_construct_is_rejected_loudly` 的「必须拒绝」那一侧，
+/// 现在 C 侧也能生成、且与解释器一致，于是按当时的约定迁到这里做对拍。
 #[test]
 fn nested_lists_generate_and_match_the_interpreter() {
     let src = "let xs = [[1], [2]]\nprint(xs)\n";
     assert_eq!(
         assert_matches_the_interpreter("嵌套列表", "nested-list", src),
         "[[1], [2]]\n"
+    );
+    let iter = "let xs = [[1, 2], [3]]\nfor row in xs {\n    print(row)\n}\n";
+    assert_eq!(
+        assert_matches_the_interpreter("嵌套列表元素迭代", "nested-list-iter", iter),
+        "[1, 2]\n[3]\n",
+        "C 路径的嵌套列表元素迭代与解释器不一致"
     );
 }
 /// 两个原生后端都**必须明确拒绝**同一段源码，且文案里带上指定的关键词。

@@ -1562,6 +1562,17 @@ struct Generator {
     /// 所以生成侧在 `Decl` 处把这条信息记下来，switch 绑定 Ok/Err 载荷时据此选类型：
     /// Ok 走 `.obj` 里的记录实例，Err 走 `.obj` 里的 `hi_json_error`。
     slot_record_result: HashMap<u32, String>,
+    /// 「这个槽承载 `Result<记录, …>`」的**完整声明类型**（`slot_record_result`
+    /// 只记 Ok 记录名，记不住 Err 是哪一种）。
+    ///
+    /// 为什么还要一份全量类型：绑定 `Err(e)` 要区分三种失败载荷——`JsonError`
+    /// 在 `.obj`、`Text` 在 `.error`、用户记录又回 `.obj` 但类型不同——而
+    /// 「是哪一种」只写在声明类型里。`slot_types` 故意不登记 `Result` 注解
+    /// （`fill_slot_types`：`Ty` 表达不了「哪一种 Result」），于是函数体里
+    /// `let r: Result<Order, JsonError> = Json.parse(w)` 的槽类型查不到：
+    /// 2026-12-21 实测 `e` 被绑成 `const char*`，`e.path` 当场报「无法判断
+    /// 该值的 C 类型」。顶层同一个程序是对的（`GlobalVar.ty` 在 `all_slot_types` 里）。
+    slot_result_ty: HashMap<u32, crate::ir::Ty>,
     /// 「Ok 载荷是 Duration」的结果槽（`Result<Duration, TimeError>`）。
     ///
     /// 与 `slot_record_result` 是同一类信息的另一个投影：`Duration.parse` 的 MIR
@@ -3085,7 +3096,7 @@ impl Generator {
                             None => "0".to_string(),
                         },
                     };
-                    self.register_record_result(*slot, name, &record);
+                    self.register_record_result(*slot, name, &record, Some(ty));
                     self.line(format!("hi_result {name} = {code};"));
                     return Ok(());
                 }
@@ -3127,12 +3138,11 @@ impl Generator {
                     .get(&slot.0)
                     .is_some_and(|ty| ty.as_str() == "hi_result")
                 {
-                    if let Some(record) = init
+                    if let Some(init_ty) = init
                         .as_ref()
                         .and_then(|init| self.value_static_ty(init))
-                        .and_then(|ty| self.record_result_target(&ty))
                     {
-                        self.slot_record_result.insert(slot.0, record);
+                        self.note_result_of_ty(*slot, &init_ty);
                     }
                 }
                 self.names.insert(slot.0, name.clone());
@@ -3275,7 +3285,7 @@ impl Generator {
                             Some(argument) => self.emit_typed_json_parse(&record, argument)?,
                             None => self.emit_value(value)?,
                         };
-                        self.register_record_result(*slot, &name, &record);
+                        self.register_record_result(*slot, &name, &record, declared.as_ref());
                         if self.hoisted.iter().any(|(_, n)| *n == name) {
                             self.line(format!("{name} = {code};"));
                         } else {
@@ -3372,11 +3382,8 @@ impl Generator {
                         .get(&slot.0)
                         .is_some_and(|ty| ty.as_str() == "hi_result")
                 {
-                    if let Some(record) = self
-                        .value_static_ty(value)
-                        .and_then(|ty| self.record_result_target(&ty))
-                    {
-                        self.slot_record_result.insert(slot.0, record);
+                    if let Some(init_ty) = self.value_static_ty(value) {
+                        self.note_result_of_ty(*slot, &init_ty);
                     }
                 }
                 self.record_map_value(*slot, mir);
@@ -4997,11 +5004,8 @@ impl Generator {
                                 // （否则记录会被当成 `hi_int` 读）。只对 `hi_result` 登记：
                                 // 别的结果聚合没有 `obj` 字段。
                                 if ctype == "hi_result" {
-                                    if let Some(record) = self
-                                        .value_static_ty(init)
-                                        .and_then(|ty| self.record_result_target(&ty))
-                                    {
-                                        self.slot_record_result.insert(slot.0, record);
+                                    if let Some(init_ty) = self.value_static_ty(init) {
+                                        self.note_result_of_ty(*slot, &init_ty);
                                     }
                                 }
                             }
@@ -7769,11 +7773,27 @@ impl Generator {
         slot: crate::ir::SymbolId,
         name: &str,
         record: &str,
+        ty: Option<&crate::ir::Ty>,
     ) {
         self.slot_types.insert(slot.0, "hi_result".to_string());
         self.names.insert(slot.0, name.to_string());
         self.slot_record_result.insert(slot.0, record.to_string());
+        if let Some(ty) = ty {
+            self.slot_result_ty.insert(slot.0, ty.clone());
+        }
         self.declared.insert(slot.0);
+    }
+
+    /// 登记「这个槽承载 `Result<记录, …>`」：Ok 记录名 **+ 完整声明类型**。
+    ///
+    /// 两个投影在同一处写，是为了不出现「记录名登记了、Err 形态没登记」的半截状态：
+    /// 绑定 `Err(e)` 时两者缺一不可——记录名决定走 `.obj`，声明类型决定 `.obj`
+    /// 里装的是 `hi_json_error` 还是用户记录，或者根本是 `.error` 里的文本。
+    fn note_result_of_ty(&mut self, slot: crate::ir::SymbolId, ty: &crate::ir::Ty) {
+        if let Some(record) = self.record_result_target(ty) {
+            self.slot_record_result.insert(slot.0, record);
+            self.slot_result_ty.insert(slot.0, ty.clone());
+        }
     }
 
     /// 从**声明的类型**登记「Ok 载荷是记录」的结果槽（形参）。
@@ -7792,9 +7812,7 @@ impl Generator {
         if self.slot_record_result.contains_key(&slot.0) {
             return;
         }
-        if let Some(record) = self.record_result_target(ty) {
-            self.slot_record_result.insert(slot.0, record);
-        }
+        self.note_result_of_ty(slot, ty);
     }
 
     /// 生成侧的一个新临时量名（`hi_tN`），与下降阶段共用同一个编号空间。
@@ -10830,6 +10848,16 @@ impl Generator {
                     Box::new(crate::ir::Ty::Named("Duration".to_string())),
                     Box::new(crate::ir::Ty::Named("TimeError".to_string())),
                 ));
+            }
+        }
+        // 登记表兜底：函数体里 `let r: Result<记录, JsonError> = Json.parse(w)` 的
+        // 注解**不在** `slot_types`（`fill_slot_types` 不收 `Result`——`Ty` 表达不了
+        // 「哪一种 Result」），`slot_mir_types` 同样没有它；只有声明点自己登记的
+        // 全量类型还在手边。缺这条时 `Err(e)` 的失败载荷形态判不出来（`ok_ty` 是
+        // `None`，绑定退回「错误文本」），`e.path` 随后就报「无法判断该值的 C 类型」。
+        if let Value::Load(Place::Slot(slot)) = scrutinee {
+            if let Some(ty) = self.slot_result_ty.get(&slot.0) {
+                return Some(ty.clone());
             }
         }
         self.value_mir_ty(scrutinee).cloned()
