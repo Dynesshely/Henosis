@@ -12,6 +12,15 @@
  * 这份文件有两种用法：
  *   - C 后端：作为 prelude 内嵌进生成的 .c（此时 hi_* 运行时类型已存在）；
  *   - LLVM 后端：单独编译成目标文件，与 cbackend_runtime.c 一起链接。
+ *
+ * **临时文本缓冲走运行边界 arena**（ADR 0040 P2 / issue #23）。正则的 findAll
+ * 结果数组与每个匹配串、replace 的结果串、Json 的 display / serialize / indent /
+ * 字符串载荷文本，都从 `hi_run_alloc` 分配，由 `main` 末尾的
+ * `hi_run_arena_release()`（或 `atexit` 兜底）统一归还。这些指针是可自由复制的
+ * `const char *`，运行时不掌握别名数量，**因此没有对应的 free**：arena 块交给
+ * libc free 是堆损坏（块头会被当成用户数据），不是「多释放一次」。
+ * 句柄（Regex / Json / Url / Header 的登记项、`hi_json_error`、记录实例）**不**走
+ * arena，仍由 `hi_native_track` 登记、`atexit` 归还。
  */
 /* `offsetof`（`Header` 的条目字段偏移由生成侧传进来）需要它。 */
 #include <stddef.h>
@@ -54,6 +63,11 @@ void hi_print_bool(int value);
 void hi_print_slist_fields(hi_int len, const char **items);
 /* hi_url_equal 里的文本比较（定义在 cbackend_runtime.c）。 */
 int hi_text_equal(const char *a, const char *b);
+/* 运行边界 arena 的分配入口（定义在 `cbackend_runtime.c`，见那里的「运行边界
+ * arena」一节）。本文件的**临时文本缓冲**走它（见文件头），语义是「不单独释放、
+ * 到程序结束统一归还」。与上面 `hi_print_*` 同一条理由必须在这里给原型：
+ * LLVM 路线把两份运行时**分别编译**再链接，缺原型就是隐式声明（ISO C99 报错）。 */
+void *hi_run_alloc(hi_int size);
 /* 不透明类型：C 侧只允许出现 hi_regex* / hi_json*，内存布局由 Rust 决定。 */
 typedef struct hi_regex hi_regex;
 typedef struct hi_json hi_json;
@@ -206,14 +220,20 @@ int hi_regex_is_match_text(hi_regex *regex, const char *text) {
     return matched;
 }
 
-/* findAll：逐个匹配分配独立字符串；与 Text.split 一样按调用分配（见遗留风险）。 */
+/* findAll：结果数组与每个匹配串都从运行边界 arena 分配（见文件头）。
+ *
+ * 为什么不能改成"用完就 free"：返回值是**可自由复制的** `const char **` / `const char *`
+ * （打印、插值、装进列表都不经过任何计数点），运行时不掌握别名数量；在任一调用点
+ * free 都会让另一个别名读到已释放的块。它们的有效范围本来就是"到程序结束"，所以
+ * 归还点只能是运行边界。**这里没有也不再需要对应的 free。** */
 void hi_regex_find_all_ptr(hi_regex *regex, const char *text, hi_int *len, const char ***items) {
     size_t length = strlen(text);
     int64_t count = rt_regex_find_count((void *)regex, (const uint8_t *)text, length);
     if (count < 0) {
         hi_native_fail("正则表达式无效");
     }
-    const char **out = (const char **)malloc(sizeof(const char *) * (size_t)(count > 0 ? count : 1));
+    const char **out = (const char **)hi_run_alloc(
+        (hi_int)(sizeof(const char *) * (size_t)(count > 0 ? count : 1)));
     if (!out) {
         hi_native_fail("内存分配失败");
     }
@@ -222,7 +242,7 @@ void hi_regex_find_all_ptr(hi_regex *regex, const char *text, hi_int *len, const
         if (needed < 0) {
             hi_native_fail("正则匹配失败");
         }
-        char *buffer = (char *)malloc((size_t)needed + 1);
+        char *buffer = (char *)hi_run_alloc((hi_int)((size_t)needed + 1));
         if (!buffer) {
             hi_native_fail("内存分配失败");
         }
@@ -241,13 +261,16 @@ const char *hi_regex_replace_text(hi_regex *regex, const char *text, const char 
     if (needed < 0) {
         hi_native_fail("正则替换失败");
     }
-    char *buffer = (char *)malloc((size_t)needed + 1);
+    /* 结果串同样是**可逃逸**的返回值（可以赋值、返回、再传给别的调用）：走运行边界
+     * arena，由 `main` 末尾 / `atexit` 归还，不掉在任何一个调用点上 free。 */
+    char *buffer = (char *)hi_run_alloc((hi_int)((size_t)needed + 1));
     if (!buffer) {
         hi_native_fail("内存分配失败");
     }
     if (rt_regex_replace((void *)regex, (const uint8_t *)text, length,
                          (const uint8_t *)with, with_length, (uint8_t *)buffer, (size_t)needed + 1) < 0) {
-        free(buffer);
+        /* arena 块不能单独 free（块头会被当成用户数据）：直接失败退出，
+         * `atexit` 的 arena 兜底会把这一块一并归还。 */
         hi_native_fail("正则替换失败");
     }
     return buffer;
@@ -255,21 +278,23 @@ const char *hi_regex_replace_text(hi_regex *regex, const char *text, const char 
 
 /* ---- JSON ---- */
 
-/* 两次调用协议：先问长度再分配写入；调用方负责 free。 */
+/* 两次调用协议：先问长度再从运行边界 arena 分配写入（见文件头的「临时文本缓冲」）。
+ *
+ * **调用方不再 free**：这些文本是渲染结果，会交给打印器 / 插值 / `Result` 载荷，
+ * 生命周期到程序结束。失败时返回 NULL（块留在 arena 里，随边界一起归还）。 */
 static char *hi_json_to_text(hi_json *value, int display) {
     int64_t needed = display ? rt_json_display((void *)value, NULL, 0)
                              : rt_json_stringify((void *)value, NULL, 0);
     if (needed < 0) {
         return NULL;
     }
-    char *buffer = (char *)malloc((size_t)needed + 1);
+    char *buffer = (char *)hi_run_alloc((hi_int)((size_t)needed + 1));
     if (!buffer) {
         hi_native_fail("内存分配失败");
     }
     int64_t written = display ? rt_json_display((void *)value, (uint8_t *)buffer, (size_t)needed + 1)
                               : rt_json_stringify((void *)value, (uint8_t *)buffer, (size_t)needed + 1);
     if (written < 0) {
-        free(buffer);
         return NULL;
     }
     return buffer;
@@ -280,12 +305,11 @@ static char *hi_json_to_text_indent(hi_json *value, hi_int indent) {
     if (needed < 0) {
         return NULL;
     }
-    char *buffer = (char *)malloc((size_t)needed + 1);
+    char *buffer = (char *)hi_run_alloc((hi_int)((size_t)needed + 1));
     if (!buffer) {
         hi_native_fail("内存分配失败");
     }
     if (rt_json_stringify_indent((void *)value, (int64_t)indent, (uint8_t *)buffer, (size_t)needed + 1) < 0) {
-        free(buffer);
         return NULL;
     }
     return buffer;
@@ -366,7 +390,6 @@ void hi_print_json_result_fields(int is_err, hi_json *value, const char *error) 
     char *text = hi_json_to_text(value, 1);
     if (text) {
         fputs(text, stdout);
-        free(text);
     }
     fputs(")", stdout);
 }
@@ -397,11 +420,11 @@ void hi_print_json_value(hi_json *value) {
     char *text = hi_json_to_text(value, 1);
     if (text) {
         fputs(text, stdout);
-        free(text);
     }
 }
 
-/* 插值需要一个 const char*：与解释器的按调用分配同一策略（见遗留风险）。
+/* 插值需要一个 const char*：与解释器的按调用分配同一策略，只是分配器换成运行边界
+ * arena（见文件头）——返回的文本在程序结束前一直有效，不需要调用方释放。
  * 缺席（空指针）在解释器里印 null，这里给同一段文本。 */
 const char *hi_json_display_text(hi_json *value) {
     if (value == NULL) {
@@ -456,18 +479,18 @@ hi_int hi_json_int_value(hi_json *value) { return (hi_int)rt_json_int_value((voi
 
 double hi_json_float_value(hi_json *value) { return rt_json_float_value((void *)value); }
 
-/* JsonString(s) 的载荷：两次调用协议。 */
+/* JsonString(s) 的载荷：两次调用协议。文本来自运行边界 arena（见文件头），
+ * 绑定值的生命周期本来就是到程序结束，不需要调用方释放。 */
 const char *hi_json_str_text(hi_json *value) {
     int64_t needed = rt_json_str_value((void *)value, NULL, 0);
     if (needed < 0) {
         return "";
     }
-    char *buffer = (char *)malloc((size_t)needed + 1);
+    char *buffer = (char *)hi_run_alloc((hi_int)((size_t)needed + 1));
     if (!buffer) {
         hi_native_fail("内存分配失败");
     }
     if (rt_json_str_value((void *)value, (uint8_t *)buffer, (size_t)needed + 1) < 0) {
-        free(buffer);
         return "";
     }
     return buffer;

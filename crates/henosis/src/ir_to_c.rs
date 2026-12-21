@@ -58,7 +58,9 @@ use crate::ir::{
 };
 
 /// 生成代码里出现这些名字，就说明程序用过**运行边界 arena**：闭包环境
-/// （`hi_run_alloc`）或 List / Cell / Map / record box 的载荷（ADR 0040 P2）。
+/// （`hi_run_alloc`）、List / Cell / Map / record box 的载荷（ADR 0040 P2 前两步），
+/// 以及原生适配层的**临时文本缓冲**——正则 findAll / replace 的数组与字符串、
+/// Json 的 display / serialize / stringify / 字符串载荷（P2 第三步）。
 ///
 /// 判据落在**已发射的文本**上，与 `finish` 里 `ensure_runtime_for_emitted_types` 同一
 /// 思路：文本就是产物本身。这样不必维护「哪些 MIR 形状会分配」的清单——那种清单
@@ -67,7 +69,7 @@ use crate::ir::{
 ///
 /// 误判方向只会是「多发一条空转的释放」（例如只读列表的打印器也命中前缀）——
 /// 安全的一侧；不会漏掉真的分配。
-pub(crate) const RUN_ARENA_MARKERS: [&str; 12] = [
+pub(crate) const RUN_ARENA_MARKERS: [&str; 20] = [
     "hi_run_alloc(",
     "hi_run_calloc(",
     "hi_list_",
@@ -80,6 +82,22 @@ pub(crate) const RUN_ARENA_MARKERS: [&str; 12] = [
     "hi_entries",
     "hi_record_box",
     "hi_math_primes",
+    // ---- 原生适配层（`cbackend_native.c`）的临时文本缓冲 ----
+    //
+    // 这些符号名的**函数体**里有 `hi_run_alloc`，所以用户代码只要调到其中之一，
+    // 就必须在 `main` 末尾发一次释放。C 与 LLVM 调的是同一批函数的**不同入口**
+    // （C 走 `*_text` 薄包装，LLVM 直接调 `*_ptr`），因此这里用前缀而不是逐个全名：
+    // 漏一个 `_text` / `_ptr` 变体，那条路线的归还点就退回 `atexit`，探针看得见。
+    //
+    // 过量命中的方向仍然安全：多一条空转的释放调用。
+    "hi_regex_find_all_",
+    "hi_regex_replace_text(",
+    "hi_json_stringify_",
+    "hi_json_serialize_",
+    "hi_json_display_text(",
+    "hi_json_str_text(",
+    "hi_print_json_value(",
+    "hi_print_json_result_fields(",
 ];
 
 /// n08：可空 Map 的已收载荷判决（C / LLVM / lower 共用同一张表）。

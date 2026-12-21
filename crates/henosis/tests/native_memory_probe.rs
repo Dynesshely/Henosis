@@ -12,21 +12,36 @@
 //!    标注的单边形状**（全文本字面量列表，见 `TEXT_LITERAL_LIST`——两种表示本来就不同）
 //!    之外，还要求两条路线的 `live` 相等。
 //!
-//! ## 运行边界 arena 已经覆盖闭包环境与 List / Cell / Map / record box
+//! ## 运行边界 arena 已经覆盖闭包环境、堆容器与原生适配层的临时文本
 //!
-//! ADR 0040 P2 的两个真实修复：
+//! ADR 0040 P2 的三步真实修复：
 //!
 //! - **S1**：闭包捕获环境改由运行边界 arena 分配，`main` 末尾 / `atexit` 统一释放；
-//! - **S2**（本批）：List / Cell / Map / record box 的载荷接进**同一个** arena
-//!   （`hi_run_alloc` / `hi_run_calloc`），归还点同样是 `main` 末尾 / `atexit`。
+//! - **S2**：List / Cell / Map / record box 的载荷接进**同一个** arena
+//!   （`hi_run_alloc` / `hi_run_calloc`），归还点同样是 `main` 末尾 / `atexit`；
+//! - **S3**（本批）：`cbackend_native.c` 里正则与 Json 的**临时文本缓冲**——
+//!   `findAll` 的结果数组与每段匹配串、`replace` 的结果串、Json 的
+//!   display / stringify / serialize(indent) 文本与 `JsonString(s)` 载荷——改从
+//!   同一个 arena 分配，并删掉那些「渲染完立刻 free」与出错时的 free
+//!   （arena 块交给 libc `free` 是堆损坏）。
 //!
-//! 于是本文件所有 workload 的 `live` 基线都是 **0**：报告点在 `main` 体末尾、
+//! 于是**堆容器类** workload 的 `live` 基线都是 **0**：报告点在 `main` 体末尾、
 //! arena 释放**之后**，读到的是"退出前已经归还"的真实快照。
 //!
-//! **`live == 0` 不是 leak-free 证明。** 它只说明这几个最小 workload 的堆块都回到
-//! 了 arena。仍然漏的路径（`hi_str_split_fields` 的字符串、解析错误文本、native
-//! 句柄、`henosis-rt` 内部）不在本文件覆盖范围内；arena 也只在运行边界归还，**峰值
-//! 内存不变**（循环里构造的每一块都活到程序结束）。公开文案不得据此宣称 leak-free。
+//! **原生模块 workload 的基线是 1，不是 0，这是已知且被钉住的剩余。** 那 1 块来自
+//! `hi_native_track` 的**句柄登记表**（第一次 `realloc(NULL, 8 × sizeof)`），它属于
+//! 「native 句柄」那一组：句柄表与它登记的 Regex / Json 句柄按 ADR 0040 的现状仍在
+//! `atexit` 归还（`hi_native_release_all`），而报告点**故意**排在 `atexit` 之前——
+//! 挂在 `atexit` 上会把 live 洗成 0，"退出前未归还"的事实就看不见了。
+//! 本批用**对照组**把这条余量固定住：只构造句柄、不渲染任何文本的 workload
+//! （`regex-handle-only` / `json-handle-only`）live 同样是 1，于是「临时文本缓冲
+//! 不再贡献任何 live 块」= 两条 workload 的 live 相等，而不是靠一个绝对值蒙对。
+//!
+//! **`live` 归零不是 leak-free 证明。** 它只说明这几个最小 workload 的堆块都回到了
+//! arena。仍然漏的路径（`hi_str_split_fields` 的字符串、解析错误文本、native 句柄
+//! 与 Header 的四处未登记分配、`henosis-rt` 内部）不在本文件覆盖范围内；arena 也只在
+//! 运行边界归还，**峰值内存不变**（循环里构造的每一块都活到程序结束）。
+//! 公开文案不得据此宣称 leak-free。
 //!
 //! ## 为什么只断言 `live` 总数、不断言 malloc/calloc 拆分
 //!
@@ -39,7 +54,12 @@
 //! ## 覆盖边界（与运行时里的注释同一口径）
 //!
 //! 只统计运行时 TU 的分配（C 路线含内嵌 native）；**不**混入 libc/stdio 内部与
-//! henosis-rt（Rust）内部。workload 因此刻意不碰 Regex / Json / Fs 等原生模块，
+//! henosis-rt（Rust）内部。S3 起 workload 会用 Regex / Json，因此这两条路线的
+//! 链接命令要带上内嵌的 `henosis-rt`（判据与 `henosis build` 同源：
+//! `rt::needs_native_module` / `rt::needs_native_lib`）；**当前构建没有内嵌静态库时
+//! 这些用例跳过**，与「找不到 C 编译器」同一条口径。`Fs` / `Process` 仍不碰：它们的
+//! 缓冲会 `realloc` / 自己 `free`，本来就不属于 arena。
+//!
 //! 也不数字节、不检测 double-free——v0 只回答「净未归还块数」。
 //!
 //! 没有 C 编译器时按 `native_parity.rs` 的老约定跳过（`have_compiler()`），
@@ -140,11 +160,61 @@ fn run_probe_exe(lane: &str, exe: &Path) -> (String, MemProbeReport) {
     (String::from_utf8_lossy(&output.stdout).into_owned(), report)
 }
 
+/// 一次链接要追加的原生运行时库（`henosis-rt`）的状态。
+///
+/// `Regex` / `Json` 的语义在 Rust 侧的 `henosis-rt` 里，`hi_regex_*` / `hi_json_*`
+/// 只是它的 C 适配层，所以这类 workload 必须链接内嵌的静态库。判据不另写一份：
+/// 直接用 `henosis build` 用的那两个函数（[`henosis::rt::needs_native_module`] /
+/// [`henosis::rt::needs_native_lib`]），否则「测试能跑、用户编不过」会漂开。
+enum NativeLink {
+    /// 程序没碰原生模块：不链接（与 `henosis build` 同一条判据）。
+    NotNeeded,
+    /// 需要，且拿到了内嵌库（临时目录在 `Drop` 时清理）。
+    Ready(henosis::rt::NativeLib),
+    /// 需要，但当前 henosis 构建没有内嵌 `henosis-rt`：跳过这条用例。
+    Unavailable,
+}
+
+fn native_link(artifact: &str) -> NativeLink {
+    if !(henosis::rt::needs_native_module(artifact) || henosis::rt::needs_native_lib(artifact)) {
+        return NativeLink::NotNeeded;
+    }
+    match henosis::rt::link_support(&compiler_name()) {
+        Ok(lib) => NativeLink::Ready(lib),
+        Err(_) => NativeLink::Unavailable,
+    }
+}
+
+/// C 产物的**用户代码段**：去掉开头那份运行时前缀（`cbackend_runtime.c`）后的部分。
+///
+/// 与 WASM 路线同一个刀法（`main.rs::build_wasm` 也是 `strip_prefix(runtime_prelude())`）。
+/// 判「要不要链 `henosis-rt`」**必须**落在这一段上：运行时前缀里有一批 `rt_*` 的注释与
+/// 声明（`cbackend_runtime.c:853` 的注释就写着 `rt_time_zone_text`），而
+/// `needs_native_lib` 是纯子串判定——拿整份产物去判，**每一个** C 产物都“看起来”
+/// 需要 henosis-rt；`link_support` 失败时用例静默 `return`，在没有内嵌静态库的机器上
+/// 整个 C lane 会假绿（复核 P2）。
+///
+/// **时间前缀 / 原生前缀是条件内嵌的**（真用到才出现在产物里），它们留在用户代码段
+/// 里是对的：出现在那里就说明程序真的调了 `rt_time_*` / `rt_regex_*`。
+fn c_user_code(code: &str) -> &str {
+    code.strip_prefix(henosis::runtime::runtime_prelude())
+        .expect("C 产物没有以运行时前缀开头（`finish` 的第一段就是它）")
+}
+
+/// 这条 C 产物是否需要在链接时追加 `henosis-rt`。判据只看用户代码段，见 [`c_user_code`]。
+fn c_needs_native_lib(code: &str) -> bool {
+    let user = c_user_code(code);
+    henosis::rt::needs_native_module(user) || henosis::rt::needs_native_lib(user)
+}
+
 /// C 路线：`compile_with_mem_probe` → 带 `-DHENOSIS_MEM_PROBE` 编译**同一个** TU。
 ///
 /// 关键点：宏块就在运行时前缀里，所以生成代码（含内嵌 native）的每一处分配都会
-/// 进计数器——不需要额外给生成代码注入口。
-fn run_c_lane(name: &str, mir: &henosis::ir::Mir) -> (String, MemProbeReport) {
+/// 进计数器——不需要额外给生成代码注入口。也因此**不能**把 native 适配层拆成第二个
+/// TU：那样它的分配会落在另一份计数器里，`live` 只会看见一半。
+///
+/// 返回 `None` = 环境不具备（没有内嵌 `henosis-rt`），调用方直接跳过。
+fn run_c_lane(name: &str, mir: &henosis::ir::Mir) -> Option<(String, MemProbeReport)> {
     let dir = common::ScratchDir::new("native-mem-probe");
     let code = henosis::ir_to_c::compile_with_mem_probe(mir)
         .unwrap_or_else(|error| panic!("{name}: C 代码生成失败：{error}"));
@@ -152,29 +222,51 @@ fn run_c_lane(name: &str, mir: &henosis::ir::Mir) -> (String, MemProbeReport) {
         code.contains("hi_mem_probe_report();"),
         "{name}: C 产物里没有报告调用（compile_with_mem_probe 没生效？）"
     );
+    // 只用**用户代码段**判（不是整份产物）：否则运行时前缀里的 `rt_*` 注释会让每条
+    // 用例都被判成需要 henosis-rt，没有内嵌库时全部静默跳过。
+    let native = match native_link(c_user_code(&code)) {
+        NativeLink::NotNeeded => None,
+        NativeLink::Ready(lib) => Some(lib),
+        NativeLink::Unavailable => {
+            eprintln!(
+                "跳过 {name}：用户代码段用到 Regex / Json / Time，但当前构建没有内嵌 henosis-rt"
+            );
+            return None;
+        }
+    };
     let source = dir.join("probe.c");
     let exe = dir.join(format!("probe-c{}", std::env::consts::EXE_SUFFIX));
     fs::write(&source, &code).unwrap();
-    let build = Command::new(compiler_name())
+    let mut build = Command::new(compiler_name());
+    build
         .arg("-O1")
         .arg("-DHENOSIS_MEM_PROBE")
         .arg("-o")
         .arg(&exe)
         .arg(&source)
-        .arg("-lm")
-        .output()
-        .unwrap();
+        .arg("-lm");
+    if let Some(native) = &native {
+        build.args(&native.args);
+    }
+    let build = build.output().unwrap();
     assert!(
         build.status.success(),
         "{name}: C 编译失败\n{}",
         String::from_utf8_lossy(&build.stderr)
     );
-    run_probe_exe(&format!("{name}/C"), &exe)
+    Some(run_probe_exe(&format!("{name}/C"), &exe))
 }
 
 /// LLVM 路线：IR 与**单独编译**的运行时对象链接；运行时必须带探针宏，
 /// 否则 `hi_mem_probe_malloc` / `hi_mem_probe_report` 都是未定义符号。
-fn run_llvm_lane(name: &str, mir: &henosis::ir::Mir) -> (String, MemProbeReport) {
+///
+/// **原生模块的 workload 把两份运行时拼成同一个 TU**（`cbackend_runtime.c` +
+/// `cbackend_native.c`，正是 C 后端 `finish` 的拼法）：探针计数器是 TU 内的静态量，
+/// 分成两个 TU 编译就会得到两份计数器，报告只看得见其中一份。链接时仍然只链**一份**
+/// 运行时对象，外加 `henosis-rt`。
+///
+/// 返回 `None` = 环境不具备（没有内嵌 `henosis-rt`），调用方直接跳过。
+fn run_llvm_lane(name: &str, mir: &henosis::ir::Mir) -> Option<(String, MemProbeReport)> {
     let dir = common::ScratchDir::new("native-mem-probe");
     let ir = henosis::ir_to_llvm::compile_with_mem_probe(mir)
         .unwrap_or_else(|error| panic!("{name}: LLVM 代码生成失败：{error}"));
@@ -202,6 +294,18 @@ fn run_llvm_lane(name: &str, mir: &henosis::ir::Mir) -> (String, MemProbeReport)
             "{name}: 有捕获闭包却没有发 @hi_run_arena_release()——环境块会被漏数"
         );
     }
+    // 原生适配层的符号在哪个 TU、静态库要不要链：判据与 `henosis build` 同源。
+    // IR 里只有用户代码（运行时那份前缀不在 IR 文本里），所以这条判据天然是精确的；
+    // C 路线必须先剥前缀，见 [`c_user_code`]。
+    let uses_native = henosis::rt::needs_native_module(&ir);
+    let native = match native_link(&ir) {
+        NativeLink::NotNeeded => None,
+        NativeLink::Ready(lib) => Some(lib),
+        NativeLink::Unavailable => {
+            eprintln!("跳过 {name}：当前构建没有内嵌 henosis-rt（原生运行库不可用）");
+            return None;
+        }
+    };
     let ir_path = dir.join("probe.ll");
     let ir_obj = dir.join("probe.o");
     let runtime_obj = dir.join("runtime.o");
@@ -220,11 +324,22 @@ fn run_llvm_lane(name: &str, mir: &henosis::ir::Mir) -> (String, MemProbeReport)
         "{name}: clang 编译 IR 失败\n{}",
         String::from_utf8_lossy(&compile_ir.stderr)
     );
+    let runtime_source = if uses_native {
+        // 与 `ir_to_c::finish` 的拼接同源：先运行时、再 native 适配层。
+        let combined = dir.join("runtime.c");
+        let mut text = String::from(henosis::runtime::runtime_prelude());
+        text.push('\n');
+        text.push_str(henosis::runtime::native_runtime());
+        fs::write(&combined, text).unwrap();
+        combined
+    } else {
+        runtime_path()
+    };
     let compile_runtime = Command::new(compiler_name())
         .arg("-O1")
         .arg("-DHENOSIS_MEM_PROBE")
         .arg("-c")
-        .arg(runtime_path())
+        .arg(&runtime_source)
         .arg("-o")
         .arg(&runtime_obj)
         .output()
@@ -234,21 +349,23 @@ fn run_llvm_lane(name: &str, mir: &henosis::ir::Mir) -> (String, MemProbeReport)
         "{name}: 编译运行时失败\n{}",
         String::from_utf8_lossy(&compile_runtime.stderr)
     );
-    let link = Command::new(compiler_name())
-        .arg("-O1")
+    let mut link = Command::new(compiler_name());
+    link.arg("-O1")
         .arg("-o")
         .arg(&exe)
         .arg(&ir_obj)
         .arg(&runtime_obj)
-        .arg("-lm")
-        .output()
-        .unwrap();
+        .arg("-lm");
+    if let Some(native) = &native {
+        link.args(&native.args);
+    }
+    let link = link.output().unwrap();
     assert!(
         link.status.success(),
         "{name}: 链接失败\n{}",
         String::from_utf8_lossy(&link.stderr)
     );
-    run_probe_exe(&format!("{name}/LLVM"), &exe)
+    Some(run_probe_exe(&format!("{name}/LLVM"), &exe))
 }
 
 /// 三路对拍 + 探针基线：解释器给 stdout 基准，C / LLVM 各给一条计数报告。
@@ -316,16 +433,26 @@ fn probe_three_way_with(
     let mir = henosis::lower::lower_source(src)
         .unwrap_or_else(|error| panic!("{name}: 下降到 MIR 失败：{error}"));
 
-    let (c_stdout, c_report) = run_c_lane(name, &mir);
-    assert_eq!(c_stdout, expected_stdout, "{name}: C 产物输出与解释器不一致");
+    let Some((c_stdout, c_report)) = run_c_lane(name, &mir) else {
+        return;
+    };
+    assert_eq!(
+        c_stdout, expected_stdout,
+        "{name}: C 产物输出与解释器不一致"
+    );
     assert_eq!(
         c_report.live, expected_c_live,
         "{name}: C 的 live 基线变了（{} != {expected_c_live}）。拆分仅作诊断：{c_report:?}",
         c_report.live
     );
 
-    let (llvm_stdout, llvm_report) = run_llvm_lane(name, &mir);
-    assert_eq!(llvm_stdout, expected_stdout, "{name}: LLVM 产物输出与解释器不一致");
+    let Some((llvm_stdout, llvm_report)) = run_llvm_lane(name, &mir) else {
+        return;
+    };
+    assert_eq!(
+        llvm_stdout, expected_stdout,
+        "{name}: LLVM 产物输出与解释器不一致"
+    );
     assert_eq!(
         llvm_report.live, expected_llvm_live,
         "{name}: LLVM 的 live 基线变了（{} != {expected_llvm_live}）。拆分仅作诊断：{llvm_report:?}",
@@ -809,3 +936,229 @@ fn text_literal_list_baseline_pins_the_fourth_alloc_site() {
 //
 // `live` 现在两边都是 0（都归 arena），所以**数字本身不再有回归价值**：分配次数的差异
 // 会随容器表示改动而变，钉它只会红得没有意义。全文本字面量列表则钉了单边（见上）。
+
+// ---- S3：原生适配层（Regex / Json）的临时文本缓冲 ----
+//
+// 这一组的形状统一：**先问长度、再分配、返回一个可自由复制的 `const char *` 或数组**。
+// 调用方（打印器 / 插值 / `Result` 载荷 / 列表元素）不掌握别名数量，所以处理方式与
+// List / Cell 的载荷完全一样：从 `hi_run_alloc` 分配、在运行边界归还、**没有 free**。
+//
+// ## 基线为什么是 1 而不是 0
+//
+// 任何用到 Regex / Json 的程序，第一次 `hi_native_track` 都会分配**句柄登记表**
+// （`realloc(NULL, 8 × sizeof(hi_native_handle))`）。那张表与它登记的句柄仍在 `atexit`
+// 归还（`hi_native_release_all`），而报告点**故意**排在 `atexit` 之前——所以
+// 「退出前还剩 1 块」正是**未修的那一组**（native 句柄）的真实快照，不是探针漏数。
+//
+// 每组因此都配一条**只构造句柄、不渲染任何文本**的对照组：只有当
+// 「临时文本 workload」与「对照组」的 live *相等*，才说明临时文本缓冲一块都不剩。
+// 只钉绝对值 1 的写法会退化成「碰巧相等」——把一处渲染改成不进 arena，两条仍会一起变。
+
+/// 对照组：只编译正则并做一次匹配，**不产生任何临时文本缓冲**。
+const REGEX_HANDLE_ONLY: &str = r#"switch Regex.compile("\\d+") {
+    Ok(re) => print(re.isMatch("abc 123"))
+    Err(e) => print("bad pattern: {e}")
+}
+"#;
+
+/// 正则的临时文本：`findAll` 的**结果数组 + 每段匹配串**、`replace` 的**结果串**。
+/// 一整组 5 块（数组 1 + 匹配串 3 + 替换结果 1），修前全部留在 live 里。
+// 原文里有 `"#`（`re.replace(..., "#")`），所以这里用 `r##"…"##`：`r#"…"#` 会在那
+// 一处提前收尾（实测报 `expected ;`）。
+const REGEX_TEXT: &str = r##"switch Regex.compile("\\d+") {
+    Ok(re) => {
+        print(re.findAll("a1 b22 c333"))
+        print(re.replace("a1 b22", "#"))
+    }
+    Err(e) => print("bad pattern: {e}")
+}
+"##;
+
+/// 对照组：只解析 JSON 并读 `length`，**不做任何渲染**（display / stringify 都会分配）。
+const JSON_HANDLE_ONLY: &str = r#"let wire = "\{\"name\":\"ada\",\"age\":36}"
+switch Json.parse(wire) {
+    Ok(doc) => print(doc.length)
+    Err(e) => print("bad json: {e}")
+}
+"#;
+
+/// Json 的临时文本：`stringify`（紧凑）、`serialize(indent)`、`print(Json 值)` 的
+/// display 文本。**C 与 LLVM 的分配块数不同**（C 侧这批调用被发射成三份、逐份求值，
+/// LLVM 只算一次），所以只钉「live 与对照组相同」，不钉分配次数。
+const JSON_TEXT: &str = r#"let wire = "\{\"name\":\"ada\",\"age\":36}"
+switch Json.parse(wire) {
+    Ok(doc) => {
+        print(Json.stringify(doc))
+        print(Json.serialize(doc, 2))
+        print(doc)
+        print("len={doc.length}")
+    }
+    Err(e) => print("bad json: {e}")
+}
+"#;
+
+#[test]
+fn regex_temp_text_baseline_matches_both_backends() {
+    probe_three_way("regex-text", REGEX_TEXT, "[1, 22, 333]\na# b#\n", 1, 1);
+}
+
+#[test]
+fn json_temp_text_baseline_matches_both_backends() {
+    probe_three_way(
+        "json-text",
+        JSON_TEXT,
+        concat!(
+            "Ok({\"name\":\"ada\",\"age\":36})\n",
+            "Ok({\n  \"name\": \"ada\",\n  \"age\": 36\n})\n",
+            "{name: ada, age: 36}\n",
+            "len=2\n",
+        ),
+        1,
+        1,
+    );
+}
+
+/// 对照组：**只构造句柄**的 workload，live 等于句柄表那一块（1）。
+///
+/// 这两条与上面的临时文本 workload 配对，用来证明「临时文本缓冲不再贡献 live 块」：
+/// 把任意一处 `hi_run_alloc` 改回 `malloc`，临时文本 workload 的 live 会涨到对照组之上。
+#[test]
+fn handle_only_baseline_is_the_native_handle_table() {
+    probe_three_way("regex-handle-only", REGEX_HANDLE_ONLY, "true\n", 1, 1);
+    probe_three_way("json-handle-only", JSON_HANDLE_ONLY, "2\n", 1, 1);
+}
+
+/// `signature` 处函数定义到**列 0 的收尾 `}`** 之间的源码文本（不含签名之前的注释）。
+fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
+    let start = source
+        .find(signature)
+        .unwrap_or_else(|| panic!("运行时里找不到 {signature}"));
+    let rest = &source[start..];
+    let end = rest
+        .find("\n}\n")
+        .unwrap_or_else(|| panic!("{signature} 之后没有函数收尾"))
+        + 3;
+    &rest[..end]
+}
+
+/// 分配入口钉在**运行时源码**上（不需要编译器，三平台都会跑）。
+///
+/// 这五个入口都是「先问长度、再分配」的临时文本缓冲。它们必须：
+/// 1. 从运行边界 arena 分配（`hi_run_alloc`）；
+/// 2. 不再出现裸 `malloc`；
+/// 3. 不再出现 `free` —— arena 块交给 libc `free` 是**堆损坏**（块头被当成用户数据），
+///    不是「多释放一次」，所以这条断言比 live 数字更早挡住回退。
+#[test]
+fn native_temp_text_allocators_are_the_run_arena() {
+    let source = henosis::runtime::native_runtime();
+    for signature in [
+        "void hi_regex_find_all_ptr(",
+        "const char *hi_regex_replace_text(",
+        "static char *hi_json_to_text(",
+        "static char *hi_json_to_text_indent(",
+        "const char *hi_json_str_text(",
+    ] {
+        let body = function_body(source, signature);
+        assert!(
+            body.contains("hi_run_alloc("),
+            "{signature} 的缓冲没有走运行边界 arena：\n{body}"
+        );
+        assert!(
+            !body.contains("malloc("),
+            "{signature} 里还有裸 malloc：\n{body}"
+        );
+        assert!(
+            !body.contains("free("),
+            "{signature} 里还有 free——arena 块交给 libc free 是堆损坏：\n{body}"
+        );
+    }
+}
+
+/// 默认产物：临时文本缓冲让「用到 Regex / Json」的程序也带上 arena 生命周期。
+///
+/// 这条不需要编译器。它守的是 `RUN_ARENA_MARKERS` 与 native 入口的**对应关系**：
+/// 新增一个进 arena 的适配层入口、却忘了把符号加进判据时，`main` 末尾不会发释放，
+/// 归还点退回 `atexit`——探针会把那几块算成 live（对有编译器的机器是红），
+/// 而这条在所有平台上都先红。
+#[test]
+fn native_temp_text_lives_in_the_run_arena() {
+    for (name, src) in [("regex-text", REGEX_TEXT), ("json-text", JSON_TEXT)] {
+        let mir = henosis::lower::lower_source(src)
+            .unwrap_or_else(|error| panic!("{name}: 下降到 MIR 失败：{error}"));
+        let c = henosis::ir_to_c::compile(&mir)
+            .unwrap_or_else(|error| panic!("{name}: C 代码生成失败：{error}"));
+        let user = c
+            .strip_prefix(henosis::runtime::runtime_prelude())
+            .unwrap_or_else(|| panic!("{name}: C 产物没有以运行时前缀开头"));
+        let main_body = &user[user
+            .find("int main(void) {")
+            .unwrap_or_else(|| panic!("{name}: 没有 main"))..];
+        let release = main_body
+            .find("hi_run_arena_release();")
+            .unwrap_or_else(|| {
+                panic!(
+                    "{name}: main 里没有发 hi_run_arena_release()——临时文本块会漏：\n{main_body}"
+                )
+            });
+        let ret = main_body
+            .find("return 0;")
+            .unwrap_or_else(|| panic!("{name}: main 里没有 return 0;"));
+        assert!(
+            release < ret,
+            "{name}: hi_run_arena_release() 排在 return 之后（死代码）：\n{main_body}"
+        );
+
+        let ir = henosis::ir_to_llvm::compile(&mir)
+            .unwrap_or_else(|error| panic!("{name}: LLVM 代码生成失败：{error}"));
+        let ir_main = &ir[ir
+            .find("define i32 @main() {")
+            .unwrap_or_else(|| panic!("{name}: 没有 @main"))..];
+        let ir_release = ir_main
+            .find("call void @hi_run_arena_release()")
+            .unwrap_or_else(|| {
+                panic!("{name}: LLVM main 里没有发 @hi_run_arena_release()：\n{ir_main}")
+            });
+        let ir_ret = ir_main
+            .find("ret i32 0")
+            .unwrap_or_else(|| panic!("{name}: LLVM main 里没有 ret i32 0"));
+        assert!(
+            ir_release < ir_ret,
+            "{name}: @hi_run_arena_release() 排在 ret 之后（死代码）：\n{ir_main}"
+        );
+    }
+}
+
+/// 判「要不要链 `henosis-rt`」只看**用户代码段**（复核 P2 的回归）。
+///
+/// 背景：运行时前缀里有一句注释（`cbackend_runtime.c:853`）写着 `rt_time_zone_text`，
+/// 而 `needs_native_lib` 是纯子串判定。这里曾经拿**整份 C 产物**去判，于是每个
+/// workload 都被判成「需要 henosis-rt」；`link_support` 失败时用例静默 `return` ——
+/// 在没有内嵌静态库的机器上，整条 C lane 会**假绿**（全绿，但一块都没测）。
+#[test]
+fn native_link_judgement_only_looks_at_the_user_code() {
+    let plain_mir = henosis::lower::lower_source(LIST_ONLY).expect("下降到 MIR 失败");
+    let plain = henosis::ir_to_c::compile_with_mem_probe(&plain_mir).expect("C 代码生成失败");
+    assert!(
+        henosis::rt::needs_native_lib(&plain),
+        "前提变了：运行时前缀里已经不含 `rt_*` 文本——这条回归的前提消失（可以删）"
+    );
+    assert!(
+        !c_needs_native_lib(&plain),
+        "用户代码段不需要 henosis-rt，判据却把整份产物算成需要：没有内嵌静态库的机器上 \
+         C lane 会静默跳过，测试假绿"
+    );
+    // 直接钉「根本不会去碰 link_support」：`NotNeeded` 在查库之前就返回，所以这条
+    // 在任何机器上（含没有内嵌 henosis-rt 的机器）都是 `NotNeeded`，不会走到 skip。
+    assert!(
+        matches!(native_link(c_user_code(&plain)), NativeLink::NotNeeded),
+        "纯标量 workload 应当判成 NotNeeded——判成 Unavailable 就是静默跳过"
+    );
+
+    // 真用到 Json 时必须仍然判成「需要」，否则就是漏链（undefined reference）。
+    let json_mir = henosis::lower::lower_source(JSON_TEXT).expect("下降到 MIR 失败");
+    let json = henosis::ir_to_c::compile_with_mem_probe(&json_mir).expect("C 代码生成失败");
+    assert!(
+        c_needs_native_lib(&json),
+        "Json workload 没有被判成需要 henosis-rt——那是漏链"
+    );
+}
