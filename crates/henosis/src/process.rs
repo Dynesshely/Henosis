@@ -1,6 +1,7 @@
 //! 进程与环境（std 层）。
 
 use crate::value::Value;
+use std::sync::RwLock;
 
 fn err(message: impl Into<String>) -> Value {
     Value::Err(Box::new(Value::Str(message.into())))
@@ -14,8 +15,45 @@ fn text(value: &Value) -> Option<String> {
     }
 }
 
+/// 进程级程序参数槽：`None` = 没有嵌入方设定，`Process.args()` 回退到宿主进程 argv。
+///
+/// 为什么是进程级、不是线程局部量：解释器的分区循环（`with N parts`）会把段循环放到
+/// 线程池里执行，段线程里的用户代码同样可能调用 `Process.args()`；线程局部量在那些
+/// 线程上是空的。槽由 [`crate::api`] 在运行期间设定、运行结束恢复，CLI 从不设置它，
+/// 因此 `henosis run` 的参数来源与以前逐字节相同。
+static PROGRAM_ARGS: RwLock<Option<Vec<String>>> = RwLock::new(None);
+
+/// 当前设定的嵌入参数（`None` = 未设定，读宿主 argv）。
+///
+/// 给 [`crate::api`] 的守卫式安装/恢复用：它需要先存下旧值，运行结束后写回去。
+pub fn program_args() -> Option<Vec<String>> {
+    PROGRAM_ARGS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// 设定 / 清除进程级参数槽；`None` 表示恢复「读宿主 argv」的行为。
+///
+/// 只给嵌入方用（[`crate::api::RunOptions::args`] 在 `api::run` / `api::run_modules`
+/// 的运行期间设定，结束即恢复）。CLI 不调用它，所以命令行行为不变。
+///
+/// 并发提醒：这是**进程级**状态，同一时刻只应有一次带参数的运行；两个线程用不同参数
+/// 同时跑会互相覆盖（解释器的段线程也必须看到同一份参数，所以不能改成线程局部量）。
+pub fn set_program_args(args: Option<Vec<String>>) {
+    let mut slot = PROGRAM_ARGS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = args;
+}
+
 /// Process.args() -> List<String>
+///
+/// 优先读进程级参数槽（嵌入方设定）；未设定时回退到宿主进程 argv（CLI 口径）。
 pub fn args() -> Value {
+    if let Some(overridden) = program_args() {
+        return Value::list(overridden.into_iter().map(Value::Str).collect());
+    }
     Value::list(
         std::env::args()
             .skip(1)
