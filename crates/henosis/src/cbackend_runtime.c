@@ -41,8 +41,10 @@
  * 也改调 `@hi_run_alloc`——它内部仍用本 TU 的 malloc，所以两条路线都会计入。
  *
  * 报告点由生成代码在 `main` 体末尾、`return` 之前发一次（`hi_mem_probe_report()`）。
- * **不能挂在 atexit 上**：`hi_native_release_all` 会先把已登记句柄释放掉，`live`
- * 会被洗成 0，"退出前未归还"的事实就看不见了。
+ * **不能挂在 atexit 上**：`atexit` 里还有 `hi_native_release_all` 与 arena 的兜底
+ * 释放，`live` 会被洗成 0，"退出前未归还"的事实就看不见了。报告点排在生成代码
+ * 发出的 `hi_run_arena_release()` / `hi_native_release_all()` **之后**：读到的
+ * 才是「归还点都跑完、还没进 atexit」的真实快照。
  */
 #ifdef HENOSIS_MEM_PROBE
 static unsigned long long hi_mem_probe_allocs;

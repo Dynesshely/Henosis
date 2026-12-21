@@ -22,8 +22,11 @@
  * 运行时不掌握别名数量，**因此没有对应的 free**：arena 块交给 libc free 是堆损坏
  * （块头会被当成用户数据），不是「多释放一次」。
  * 句柄（Regex / Json / Url 的登记项、`hi_json_error`、记录实例）**不**走 arena，
- * 仍由 `hi_native_track` 登记、`atexit` 归还；Header 没有句柄登记项，它只有上面
- * 那批条目物化缓冲。
+ * 仍由 `hi_native_track` 登记。它们的归还点有两个：生成代码在 `main` 末尾、
+ * `return` 之前发一次 `hi_native_release_all()`（与 arena 释放同一套占位 / 收尾
+ * 判据），运行时的 `atexit` 兜底覆盖裸 `return` 与 `exit(1)` 这类提前退出。
+ * **登记表自身也在这两处一起归还**，所以 opt-in 探针的 `live` 不再把句柄表算作
+ * 「退出前未归还」。Header 没有句柄登记项，它只有上面那批条目物化缓冲。
  */
 /* `offsetof`（`Header` 的条目字段偏移由生成侧传进来）需要它。 */
 #include <stddef.h>
@@ -138,8 +141,13 @@ static char *hi_native_err_slot(void) {
 
 /* ---- 句柄登记表 ----
  * JSON 解析结果是动态值，C 里没有对应类型，只能拿不透明指针。
- * 登记表让作用域结束（hi_native_release）与进程退出（atexit）都能归还，
- * 循环里解析 JSON 不会每轮都涨。 */
+ * 登记表让作用域结束（hi_native_release）与运行边界（main 末尾 / atexit）都能归还，
+ * 循环里解析 JSON 不会每轮都涨。
+ *
+ * 运行边界的两个调用点（`main` 末尾发射的 `hi_native_release_all()` 与 `atexit`
+ * 兜底）走同一个函数：它先逐个释放已登记句柄，再把登记表自身归还，最后把
+ * 指针 / 长度 / 容量全部清零。因此第二次调用是空转，不会 double free。
+ */
 typedef struct {
     void *pointer;
     /* 0 = 正则句柄（rt_regex_free），1 = JSON 树（rt_json_free），
@@ -162,11 +170,23 @@ static void hi_native_free_entry(hi_native_handle *entry) {
     }
 }
 
-static void hi_native_release_all(void) {
+/* **不能是 `static`**：LLVM 路线把本文件单独编译，生成的 IR 用
+ * `call void @hi_native_release_all()` 调它——静态函数没有外部链接，
+ * 链接期就是 undefined symbol。C 路线把本文件内嵌进同一个 TU，不受影响。 */
+void hi_native_release_all(void) {
     while (hi_native_len > 0) {
         hi_native_len--;
         hi_native_free_entry(&hi_native_handles[hi_native_len]);
     }
+    /* 登记表自身也是「退出前未归还」的一块：句柄清空后没有任何东西再引用它，
+     * 整块归还。指针与容量一起归零——下一次 `hi_native_track` 会按首次登记
+     * 重新 `realloc(NULL, …)`，语义与初建完全相同；重复调用（`main` 末尾
+     * 一次 + `atexit` 一次）因此是空转，不是 double free。 */
+    if (hi_native_handles != NULL) {
+        free(hi_native_handles);
+        hi_native_handles = NULL;
+    }
+    hi_native_capacity = 0;
 }
 
 static void hi_native_track(void *pointer, int kind) {

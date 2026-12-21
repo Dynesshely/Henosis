@@ -24,25 +24,35 @@
 //!   display / stringify / serialize(indent) 文本与 `JsonString(s)` 载荷——改从
 //!   同一个 arena 分配，并删掉那些「渲染完立刻 free」与出错时的 free
 //!   （arena 块交给 libc `free` 是堆损坏）。
-//! - **S4**（本批）：Header 的**条目物化**——`with` / `set` 复制的 entries 指针
+//! - **S4**（memory-s4）：Header 的**条目物化**——`with` / `set` 复制的 entries 指针
 //!   数组、`getAll` 的结果数组、堆上的 `HeaderEntry` 记录与小写头名——改从同一个
 //!   arena 分配。Header 没有句柄登记项，所以它的 live 基线是 **0**（不是 1）。
+//! - **S5**（本批）：原生**句柄登记表**与它登记的句柄（Regex 句柄、Json 树 / 错误
+//!   对象、Url / NetError 块、记录实例装箱）在 `main` 末尾由生成代码发一次
+//!   `hi_native_release_all()` 归还；`atexit` 仍是兜底（覆盖裸 `return` / `exit(1)`）。
+//!   释放时登记表本身也 `free`，并把指针 / 长度 / 容量清零，所以重复调用是空转、
+//!   不会 double free。**句柄的分配入口一个没动**。归还判据看「入口是否被调用」
+//!   而不是裸文本子串：字符串字面量里的同名文本不触发（见 P2 复核）。
 //!
 //! 于是**堆容器类** workload 与 **Header 条目物化** workload 的 `live` 基线都是 **0**：
 //! 报告点在 `main` 体末尾、arena 释放**之后**，读到的是"退出前已经归还"的真实快照。
 //!
-//! **原生模块 workload 的基线是 1，不是 0，这是已知且被钉住的剩余。** 那 1 块来自
-//! `hi_native_track` 的**句柄登记表**（第一次 `realloc(NULL, 8 × sizeof)`），它属于
-//! 「native 句柄」那一组：句柄表与它登记的 Regex / Json 句柄按 ADR 0040 的现状仍在
-//! `atexit` 归还（`hi_native_release_all`），而报告点**故意**排在 `atexit` 之前——
-//! 挂在 `atexit` 上会把 live 洗成 0，"退出前未归还"的事实就看不见了。
-//! S3 用**对照组**把这条余量固定住：只构造句柄、不渲染任何文本的 workload
-//! （`regex-handle-only` / `json-handle-only`）live 同样是 1，于是「临时文本缓冲
-//! 不再贡献任何 live 块」= 两条 workload 的 live 相等，而不是靠一个绝对值蒙对。
+//! **原生模块 workload 的基线现在也是 0**（S5）。S3 之前那 1 块来自
+//! `hi_native_track` 的**句柄登记表**（第一次 `realloc(NULL, 8 × sizeof)`）：
+//! 句柄表与它登记的 Regex / Json / Url 句柄原先只在 `atexit` 归还，而报告点
+//! **故意**排在 `atexit` 之前，所以那一块一直留在 live 里。S5 让生成代码在
+//! `main` 末尾（报告点之前）发一次 `hi_native_release_all()`：先逐个释放句柄，
+//! 再把登记表本身 `free` 掉，报告点因此读到 0。`atexit` 仍是兜底——它覆盖裸
+//! `return` / `exit(1)` 这类走不到 `main` 末尾的形状。
 //!
-//! **`live` 归零不是 leak-free 证明。** 它只说明这几个最小 workload 的堆块都回到了
-//! arena。仍然漏的路径（`hi_str_split_fields` 的字符串、解析错误文本、native 句柄
-//! 登记项、`henosis-rt` 内部）不在本文件覆盖范围内；arena 也只在
+//! S3 留下的**对照组**（只构造句柄、不渲染文本的 `regex-handle-only` /
+//! `json-handle-only`，S5 起再加 `url-handle-only` / `mixed-handles`）同样变成 0：
+//! 「临时文本缓冲不贡献 live 块」仍由「临时文本 workload 与对照组相等」钉住，
+//! 而不是靠一个绝对值蒙对。
+//!
+//! **`live` 归零不是 leak-free 证明。** 它只说明这几个最小 workload 的堆块都在
+//! 归还点上归还了。仍然漏的路径（`hi_str_split_fields` 的字符串、解析错误文本、
+//! `henosis-rt` 内部）不在本文件覆盖范围内；arena / 句柄表也只在
 //! 运行边界归还，**峰值内存不变**（循环里构造的每一块都活到程序结束）。
 //! 公开文案不得据此宣称 leak-free。
 //!
@@ -946,16 +956,19 @@ fn text_literal_list_baseline_pins_the_fourth_alloc_site() {
 // 调用方（打印器 / 插值 / `Result` 载荷 / 列表元素）不掌握别名数量，所以处理方式与
 // List / Cell 的载荷完全一样：从 `hi_run_alloc` 分配、在运行边界归还、**没有 free**。
 //
-// ## 基线为什么是 1 而不是 0
 //
-// 任何用到 Regex / Json 的程序，第一次 `hi_native_track` 都会分配**句柄登记表**
-// （`realloc(NULL, 8 × sizeof(hi_native_handle))`）。那张表与它登记的句柄仍在 `atexit`
-// 归还（`hi_native_release_all`），而报告点**故意**排在 `atexit` 之前——所以
-// 「退出前还剩 1 块」正是**未修的那一组**（native 句柄）的真实快照，不是探针漏数。
+// ## 基线为什么是 0（S5 之前是 1）
 //
-// 每组因此都配一条**只构造句柄、不渲染任何文本**的对照组：只有当
-// 「临时文本 workload」与「对照组」的 live *相等*，才说明临时文本缓冲一块都不剩。
-// 只钉绝对值 1 的写法会退化成「碰巧相等」——把一处渲染改成不进 arena，两条仍会一起变。
+// 任何用到 Regex / Json / Url 的程序，第一次 `hi_native_track` 都会分配**句柄登记表**
+// （`realloc(NULL, 8 × sizeof(hi_native_handle))`）。S5 之前那张表与它登记的句柄只在
+// `atexit` 归还（`hi_native_release_all`），而报告点**故意**排在 `atexit` 之前——所以
+// 「退出前还剩 1 块」是当时**未修的 native 句柄组**的真实快照，不是探针漏数。
+//
+// S5 起生成代码在 `main` 末尾（报告点之前）发 `hi_native_release_all()`：句柄逐个释放、
+// 登记表本身也 `free`，所以这组基线是 0。每组仍配一条**只构造句柄、不渲染文本**的
+// 对照组：只有当「临时文本 workload」与「对照组」的 live *相等*，才说明临时文本缓冲
+// 一块都不剩。只钉绝对值的写法会退化成「碰巧相等」——把一处渲染改成不进 arena，
+// 两条仍会一起变。
 
 /// 对照组：只编译正则并做一次匹配，**不产生任何临时文本缓冲**。
 const REGEX_HANDLE_ONLY: &str = r#"switch Regex.compile("\\d+") {
@@ -985,6 +998,41 @@ switch Json.parse(wire) {
 }
 "#;
 
+/// 对照组：只构造 `Url` 句柄并读一个字段，**不做任何文本渲染**。
+/// `Url` 的块是 `hi_url_take` 里一次 `malloc` + `hi_native_track(block, 2)`，
+/// 所以它是「kind 2 句柄」的独立代表（与 Regex 的 kind 0、Json 的 kind 1 分开）。
+const URL_HANDLE_ONLY: &str = r#"switch Url.parse("http://example.com/a?x=1") {
+    Ok(u) => print(u.path)
+    Err(e) => print(e)
+}
+"#;
+
+/// 三种句柄 + arena 临时文本混在一起：Regex `findAll`（arena 文本）、Json 句柄
+/// （kind 1）、Url 句柄（kind 2）。两个归还点（arena / 句柄表）都必须按顺序跑完，
+/// 报告点读到的 live 才是 0。
+const MIXED_HANDLES: &str = r#"switch Regex.compile("\\d+") {
+    Ok(re) => print(re.findAll("a1 b22 c333"))
+    Err(e) => print("bad")
+}
+let wire = "\{\"name\":\"ada\"}"
+switch Json.parse(wire) {
+    Ok(doc) => print(doc.length)
+    Err(e) => print("bad")
+}
+switch Url.parse("http://example.com/a?x=1") {
+    Ok(u) => print(u.path)
+    Err(e) => print("bad")
+}
+"#;
+
+/// 对照组：只构造 `NetError` 字面量并读一个字段。`NetError(...)` 走
+/// `hi_net_error_construct`（`hi_native_track(error, 2)`），是句柄表的一等入口；
+/// 它曾经不在 `NATIVE_HANDLE_MARKERS` 里，于是 live 停在 2（表 + 块），
+/// main 末尾也不发归还（复核 P1）。
+const NET_ERROR_HANDLE_ONLY: &str = r#"let e = NetError(kind: .dns, url: "u", status: 3, detail: "d")
+print(e.kind)
+"#;
+
 /// Json 的临时文本：`stringify`（紧凑）、`serialize(indent)`、`print(Json 值)` 的
 /// display 文本。**C 与 LLVM 的分配块数不同**（C 侧这批调用被发射成三份、逐份求值，
 /// LLVM 只算一次），所以只钉「live 与对照组相同」，不钉分配次数。
@@ -1002,7 +1050,7 @@ switch Json.parse(wire) {
 
 #[test]
 fn regex_temp_text_baseline_matches_both_backends() {
-    probe_three_way("regex-text", REGEX_TEXT, "[1, 22, 333]\na# b#\n", 1, 1);
+    probe_three_way("regex-text", REGEX_TEXT, "[1, 22, 333]\na# b#\n", 0, 0);
 }
 
 #[test]
@@ -1016,19 +1064,35 @@ fn json_temp_text_baseline_matches_both_backends() {
             "{name: ada, age: 36}\n",
             "len=2\n",
         ),
-        1,
-        1,
+        0,
+        0,
     );
 }
 
-/// 对照组：**只构造句柄**的 workload，live 等于句柄表那一块（1）。
+/// 对照组：**只构造句柄**的 workload，live 现在是 0（句柄表与句柄都在 `main` 末尾归还）。
 ///
-/// 这两条与上面的临时文本 workload 配对，用来证明「临时文本缓冲不再贡献 live 块」：
+/// 这三条与上面的临时文本 workload 配对，用来证明「临时文本缓冲不贡献 live 块」：
 /// 把任意一处 `hi_run_alloc` 改回 `malloc`，临时文本 workload 的 live 会涨到对照组之上。
+/// 反过来，把 `hi_native_release_all()` 从 `main` 末尾拿掉，这一组的 live 会回到 1。
 #[test]
-fn handle_only_baseline_is_the_native_handle_table() {
-    probe_three_way("regex-handle-only", REGEX_HANDLE_ONLY, "true\n", 1, 1);
-    probe_three_way("json-handle-only", JSON_HANDLE_ONLY, "2\n", 1, 1);
+fn handle_only_baseline_is_zero_after_the_native_release() {
+    probe_three_way("regex-handle-only", REGEX_HANDLE_ONLY, "true\n", 0, 0);
+    probe_three_way("json-handle-only", JSON_HANDLE_ONLY, "2\n", 0, 0);
+    probe_three_way("url-handle-only", URL_HANDLE_ONLY, "/a\n", 0, 0);
+    probe_three_way("neterror-handle-only", NET_ERROR_HANDLE_ONLY, "dns\n", 0, 0);
+}
+
+/// 混合 workload：三种句柄 + arena 文本。live 0 说明两条归还点都跑完了；
+/// 若只顾 arena、忘了句柄表，这里会是 1（Url 的 kind 2 块 + 表会留 2）。
+#[test]
+fn mixed_handle_workload_returns_every_handle_kind() {
+    probe_three_way(
+        "mixed-handles",
+        MIXED_HANDLES,
+        "[1, 22, 333]\n1\n/a\n",
+        0,
+        0,
+    );
 }
 
 /// `signature` 处函数定义到**列 0 的收尾 `}`** 之间的源码文本（不含签名之前的注释）。
@@ -1316,5 +1380,382 @@ fn native_link_judgement_only_looks_at_the_user_code() {
     assert!(
         c_needs_native_lib(&json),
         "Json workload 没有被判成需要 henosis-rt——那是漏链"
+    );
+}
+
+// ---- S5：原生句柄登记表的生命周期 ----
+//
+// `hi_native_track` 的登记项（Regex 句柄 / Json 树 / Url 块 / `hi_json_error` /
+// 记录实例）**不是** arena 块：表会 `realloc` 增长，句柄要交给 `rt_*_free` / `free`。
+// 所以它们有独立的归还点：`main` 末尾的 `hi_native_release_all()` + `atexit` 兜底。
+// 这一组钉四件事：
+//
+// 1. 生成代码在 `main` 末尾、报告点之前发这条调用（C / LLVM 同源）；
+// 2. 没构造过句柄的程序完全不长出这个符号（判据精度）；
+// 3. `hi_native_release_all` 把登记表本身也归还，且重复调用是空转（幂等 / 不 double free）；
+// 4. 句柄的**分配入口一个没动**（`hi_native_track` 仍是唯一登记点）。
+
+const HANDLE_ONLY_WORKLOADS: [(&str, &str); 5] = [
+    ("regex-handle-only", REGEX_HANDLE_ONLY),
+    ("json-handle-only", JSON_HANDLE_ONLY),
+    ("url-handle-only", URL_HANDLE_ONLY),
+    ("neterror-handle-only", NET_ERROR_HANDLE_ONLY),
+    ("mixed-handles", MIXED_HANDLES),
+];
+
+/// 默认产物 + 探针产物：两种后端都要在 `main` 末尾发句柄表归还，且排在报告之前。
+#[test]
+fn native_handle_release_is_emitted_before_the_probe_report() {
+    for (name, src) in HANDLE_ONLY_WORKLOADS {
+        let mir = henosis::lower::lower_source(src)
+            .unwrap_or_else(|error| panic!("{name}: 下降到 MIR 失败：{error}"));
+
+        let c = henosis::ir_to_c::compile(&mir)
+            .unwrap_or_else(|error| panic!("{name}: C 代码生成失败：{error}"));
+        let user = c
+            .strip_prefix(henosis::runtime::runtime_prelude())
+            .unwrap_or_else(|| panic!("{name}: C 产物没有以运行时前缀开头"));
+        let main_body = &user[user
+            .find("int main(void) {")
+            .unwrap_or_else(|| panic!("{name}: 没有 main"))..];
+        let release = main_body
+            .find("hi_native_release_all();")
+            .unwrap_or_else(|| {
+                panic!("{name}: C main 里没有发 hi_native_release_all()——句柄表会漏：\n{main_body}")
+            });
+        let ret = main_body
+            .find("return 0;")
+            .unwrap_or_else(|| panic!("{name}: main 里没有 return 0;"));
+        assert!(
+            release < ret,
+            "{name}: hi_native_release_all() 排在 return 之后（死代码）：\n{main_body}"
+        );
+
+        let probe_c = henosis::ir_to_c::compile_with_mem_probe(&mir)
+            .unwrap_or_else(|error| panic!("{name}: C 探针代码生成失败：{error}"));
+        let probe_user = probe_c
+            .strip_prefix(henosis::runtime::runtime_prelude())
+            .unwrap_or_else(|| panic!("{name}: C 探针产物没有以运行时前缀开头"));
+        let probe_main = &probe_user[probe_user
+            .find("int main(void) {")
+            .unwrap_or_else(|| panic!("{name}: 没有 main"))..];
+        let probe_release = probe_main
+            .find("hi_native_release_all();")
+            .unwrap_or_else(|| panic!("{name}: 探针 main 里没有发句柄表归还"));
+        let probe_report = probe_main
+            .find("hi_mem_probe_report();")
+            .unwrap_or_else(|| panic!("{name}: 探针 main 里没有发报告"));
+        assert!(
+            probe_release < probe_report,
+            "{name}: 句柄表归还必须排在探针报告之前，否则报告会把已归还的块又算进来"
+        );
+
+        let ir = henosis::ir_to_llvm::compile(&mir)
+            .unwrap_or_else(|error| panic!("{name}: LLVM 代码生成失败：{error}"));
+        assert!(
+            ir.contains("declare void @hi_native_release_all()"),
+            "{name}: LLVM 产物缺 @hi_native_release_all 的 declare：\n{ir}"
+        );
+        let ir_main = &ir[ir
+            .find("define i32 @main() {")
+            .unwrap_or_else(|| panic!("{name}: 没有 @main"))..];
+        let ir_release = ir_main
+            .find("call void @hi_native_release_all()")
+            .unwrap_or_else(|| {
+                panic!("{name}: LLVM main 里没有发 @hi_native_release_all：\n{ir_main}")
+            });
+        let ir_ret = ir_main
+            .find("ret i32 0")
+            .unwrap_or_else(|| panic!("{name}: 没有 ret i32 0"));
+        assert!(
+            ir_release < ir_ret,
+            "{name}: @hi_native_release_all() 排在 ret 之后（死代码）：\n{ir_main}"
+        );
+    }
+}
+
+/// 判据精度：没构造过句柄的程序**不长出**这个符号。
+///
+/// `Header` 是反例：它有堆物化（entries / 条目 / 小写名），但**不**登记句柄表；
+/// 它走的是 arena，所以不该出现 `hi_native_release_all`。纯标量程序同理。
+#[test]
+fn native_handle_release_is_not_emitted_without_handles() {
+    for (name, src) in [
+        ("header-only", HEADER_ONLY),
+        ("plain", "main() {\n    print(1)\n}\n"),
+    ] {
+        let mir = henosis::lower::lower_source(src)
+            .unwrap_or_else(|error| panic!("{name}: 下降到 MIR 失败：{error}"));
+        let c = henosis::ir_to_c::compile(&mir)
+            .unwrap_or_else(|error| panic!("{name}: C 代码生成失败：{error}"));
+        let user = c
+            .strip_prefix(henosis::runtime::runtime_prelude())
+            .unwrap_or_else(|| panic!("{name}: C 产物没有以运行时前缀开头"));
+        // 断言落在 **main 体**上，不是整段用户代码：`Header` 的程序会按需内嵌
+        // `cbackend_native.c`（`used_native`），那份运行时里本来就有归还函数的定义。
+        // 真正要钉的是「判据没有误发这条调用」，那只会出现在 main 里。
+        let main_body = &user[user
+            .find("int main(void) {")
+            .unwrap_or_else(|| panic!("{name}: 没有 main"))..];
+        assert!(
+            !main_body.contains("hi_native_release_all();"),
+            "{name}: 没构造句柄的程序出现了句柄表归还（判据误报）：\n{main_body}"
+        );
+        let ir = henosis::ir_to_llvm::compile(&mir)
+            .unwrap_or_else(|error| panic!("{name}: LLVM 代码生成失败：{error}"));
+        assert!(
+            !ir.contains("hi_native_release_all"),
+            "{name}: 没构造句柄的 IR 出现了句柄表归还（判据误报）：\n{ir}"
+        );
+    }
+}
+
+/// 占位行只认「整行就是标记」：字符串字面量里出现同一串文本时不会被误删。
+#[test]
+fn native_release_marker_inside_a_string_literal_is_not_treated_as_the_placeholder() {
+    let src = "main() {\n    print(\"/*HI_NATIVE_RELEASE*/x\")\n}\n";
+    assert_eq!(
+        henosis::eval::run(src).expect("解释器失败"),
+        "/*HI_NATIVE_RELEASE*/x\n"
+    );
+    let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
+    let c = henosis::ir_to_c::compile(&mir).expect("C 代码生成失败");
+    let user = c
+        .strip_prefix(henosis::runtime::runtime_prelude())
+        .expect("C 产物没有以运行时前缀开头");
+    assert!(
+        user.contains("\"/*HI_NATIVE_RELEASE*/x\""),
+        "用户字符串字面量所在语句被当成占位行删掉了：\n{user}"
+    );
+    assert!(
+        !user
+            .lines()
+            .any(|line| line.trim() == "/*HI_NATIVE_RELEASE*/"),
+        "没有句柄的程序，占位行却没有清掉：\n{user}"
+    );
+    assert!(
+        !user.contains("hi_native_release_all();"),
+        "没有句柄的程序不该发归还调用：\n{user}"
+    );
+}
+
+/// 插入点已终止时**不发**句柄表归还：那条语句不可达，归还点退回 `atexit`。
+///
+/// 两种终止形状都要覆盖：`main() { …; return }`（裸 `return`）与
+/// `fn main() -> Integer { … }`（块尾值即退出码）。运行时必须仍然登记 `atexit`
+/// ——只钉「不发调用」的话，把 `atexit` 删掉仍然全绿。
+#[test]
+fn native_handle_release_is_skipped_at_terminated_entry_points() {
+    let bare_return = "main() {\n    switch Json.parse(\"\\{\\\"a\\\":1}\") {\n        Ok(doc) => print(doc.length)\n        Err(e) => print(\"bad\")\n    }\n    return\n}\n";
+    let value_return = "fn main() -> Integer {\n    switch Json.parse(\"\\{\\\"a\\\":1}\") {\n        Ok(doc) => print(doc.length)\n        Err(e) => print(\"bad\")\n    }\n    0\n}\n";
+    for (name, src) in [("bare-return", bare_return), ("value-return", value_return)] {
+        let mir = henosis::lower::lower_source(src)
+            .unwrap_or_else(|error| panic!("{name}: 下降到 MIR 失败：{error}"));
+        let c = henosis::ir_to_c::compile(&mir)
+            .unwrap_or_else(|error| panic!("{name}: C 代码生成失败：{error}"));
+        let user = c
+            .strip_prefix(henosis::runtime::runtime_prelude())
+            .unwrap_or_else(|| panic!("{name}: C 产物没有以运行时前缀开头"));
+        let main_body = &user[user
+            .find("int main(void) {")
+            .unwrap_or_else(|| panic!("{name}: 没有 main"))..];
+        assert!(
+            !main_body.contains("hi_native_release_all();"),
+            "{name}: 插入点已终止，仍发了句柄表归还（不可达语句）：\n{main_body}"
+        );
+        let ir = henosis::ir_to_llvm::compile(&mir)
+            .unwrap_or_else(|error| panic!("{name}: LLVM 代码生成失败：{error}"));
+        assert!(
+            !ir.contains("hi_native_release_all"),
+            "{name}: 终止符之后又发了 @hi_native_release_all：\n{ir}"
+        );
+    }
+    // 兜底不是可选项：上面两种形状的句柄只能靠运行时的 atexit 归还。
+    assert!(
+        henosis::runtime::native_runtime().contains("atexit(hi_native_release_all)"),
+        "运行时的句柄表没有登记 atexit：插入点已终止的形状就真的漏了"
+    );
+}
+
+/// 运行时源码：归还函数必须（1）导出、（2）归还表本身、（3）仍挂 atexit，
+/// 且**分配入口一个没动**。
+#[test]
+fn native_handle_release_all_frees_the_table_and_stays_idempotent() {
+    let source = henosis::runtime::native_runtime();
+    assert!(
+        !source.contains("static void hi_native_release_all"),
+        "hi_native_release_all 不能是 static：LLVM 路线单独编译 native TU，静态函数没有外部链接"
+    );
+    let body = function_body(source, "void hi_native_release_all(void) {");
+    for needle in [
+        "free(hi_native_handles)",
+        "hi_native_handles = NULL",
+        "hi_native_capacity = 0",
+    ] {
+        assert!(
+            body.contains(needle),
+            "hi_native_release_all 没有做到「表也归还 + 归零」：缺 {needle}\n{body}"
+        );
+    }
+    assert!(
+        source.contains("atexit(hi_native_release_all)"),
+        "atexit 兜底被删了：裸 return / exit(1) 形状就真的漏了"
+    );
+    // 分配语义不变：登记点还是这几处，kind 不变。
+    for (signature, expected) in [
+        ("void hi_regex_compile_ptr(", "hi_native_track(out, 0)"),
+        ("static hi_json *hi_json_take(", "hi_native_track(raw, 1)"),
+        ("void *hi_result_record_box(", "hi_native_track(block, 2)"),
+        ("void *hi_json_error_new(", "hi_native_track(block, 2)"),
+        ("static hi_url *hi_url_take(", "hi_native_track(block, 2)"),
+        ("hi_net_error_construct(", "hi_native_track(error, 2)"),
+        ("int hi_json_field_string(", "hi_native_track(buffer, 2)"),
+    ] {
+        let body = function_body(source, signature);
+        assert!(
+            body.contains(expected),
+            "{signature} 的登记点变了：缺 {expected}\n{body}"
+        );
+    }
+}
+
+/// `hi_native_release_all` 的行为级验证：登记两个 kind 2 块后连调两次，再报告。
+///
+/// 第一次调用归还两个块 + 登记表；第二次必须是空转（表已归零）——不幂等就是
+/// `free` 同一个指针，进程会崩（退出码非 0），测试直接红。探针的数字同时说明
+/// 表本身也归还了：live 归零、frees 覆盖两块 + 表。
+#[test]
+fn native_release_all_is_idempotent_under_the_mem_probe() {
+    if !have_compiler() {
+        eprintln!("跳过：找不到 C 编译器（可用 HENOSIS_CC 指定）");
+        return;
+    }
+    let dir = common::ScratchDir::new("native-mem-probe");
+    let source_path = dir.join("release-idempotent.c");
+    let exe = dir.join(format!(
+        "release-idempotent{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let mut source = String::from(henosis::runtime::runtime_prelude());
+    source.push_str("\n");
+    source.push_str(henosis::runtime::native_runtime());
+    source.push_str(
+        r#"
+int main(void) {
+    /* 两个 kind 2 的登记项：第一次 hi_native_track 顺带把登记表长出来（8 项）。 */
+    void *first = hi_result_record_box(NULL, 16);
+    void *second = hi_result_record_box(NULL, 16);
+    (void)first;
+    (void)second;
+    /* main 末尾的归还点：句柄 + 表。 */
+    hi_native_release_all();
+    /* 幂等：第二次必须空转（表指针 / 长度 / 容量都已归零）。 */
+    hi_native_release_all();
+    hi_mem_probe_report();
+    return 0;
+}
+"#,
+    );
+    fs::write(&source_path, &source).unwrap();
+    // native 适配层整体都会进 TU，里面每个入口都引用 `rt_*`——即使本 harness 只用到
+    // `hi_result_record_box`，链接器仍然需要 henosis-rt。没有内嵌静态库时跳过。
+    let native = match henosis::rt::link_support(&compiler_name()) {
+        Ok(lib) => lib,
+        Err(_) => {
+            eprintln!("跳过：当前构建没有内嵌 henosis-rt（原生运行时不可用）");
+            return;
+        }
+    };
+    let mut build = Command::new(compiler_name());
+    build
+        .arg("-O1")
+        .arg("-DHENOSIS_MEM_PROBE")
+        .arg("-o")
+        .arg(&exe)
+        .arg(&source_path)
+        .arg("-lm")
+        .args(&native.args);
+    let build = build.output().unwrap();
+    assert!(
+        build.status.success(),
+        "编译幂等性 harness 失败\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let (stdout, report) = run_probe_exe("release-idempotent", &exe);
+    assert_eq!(stdout, "", "harness 不该有 stdout");
+    assert_eq!(report.live, 0, "登记表或句柄没归还：{report:?}");
+    assert_eq!(report.callocs, 2, "两个记录块都是 calloc：{report:?}");
+    assert_eq!(
+        report.reallocs, 1,
+        "登记表应当只长一次（realloc(NULL, …)）：{report:?}"
+    );
+    assert_eq!(
+        report.frees, 3,
+        "应当恰好 free 两块 + 登记表（重复调用不得多 free）：{report:?}"
+    );
+}
+
+/// P2 复核：标记文本只出现在**字符串字面量**里时，不许触发归还，也不许把 native
+/// 运行时内嵌进纯标量产物——那会让原本可编的 WASM 变成拒绝。
+///
+/// 两条各覆盖一类：`hi_url_parse_` 还含类型名前缀（`hi_url`），`hi_result_record_box`
+/// 不含。C 侧看产物形状（不需要编译器），LLVM 侧看 IR 里有没有调用。
+#[test]
+fn marker_text_in_a_string_literal_does_not_emit_the_release_or_embed_native() {
+    for (name, src, expected) in [
+        (
+            "marker-literal-url",
+            "main() {\n    print(\"hi_url_parse_\")\n}\n",
+            "hi_url_parse_\n",
+        ),
+        (
+            "marker-literal-box",
+            "main() {\n    print(\"hi_result_record_box\")\n}\n",
+            "hi_result_record_box\n",
+        ),
+    ] {
+        assert_eq!(henosis::eval::run(src).expect("解释器失败"), expected);
+        let mir = henosis::lower::lower_source(src)
+            .unwrap_or_else(|error| panic!("{name}: 下降到 MIR 失败：{error}"));
+        let c = henosis::ir_to_c::compile(&mir)
+            .unwrap_or_else(|error| panic!("{name}: C 代码生成失败：{error}"));
+        let user = c
+            .strip_prefix(henosis::runtime::runtime_prelude())
+            .unwrap_or_else(|| panic!("{name}: C 产物没有以运行时前缀开头"));
+        assert!(
+            !user.contains("hi_native_release_all();"),
+            "{name}: 字面量误命中，发了归还调用：\n{user}"
+        );
+        assert!(
+            !user.contains("void hi_native_release_all(void)"),
+            "{name}: 纯标量产物内嵌了 native 运行时（WASM 会被误拒）：\n{user}"
+        );
+        let ir = henosis::ir_to_llvm::compile(&mir)
+            .unwrap_or_else(|error| panic!("{name}: LLVM 代码生成失败：{error}"));
+        assert!(
+            !ir.contains("@hi_native_release_all"),
+            "{name}: IR 字面量误命中，发了 @hi_native_release_all：\n{ir}"
+        );
+    }
+}
+
+/// 与上一条同一组输入，走真实三路：C / LLVM 仍要编得过、跑得出原文、live=0。
+/// `hi_native_release_all` 不再被引用，但两个 lane 仍会按既有判据链上 henosis-rt
+/// （标记文本本身命中 `needs_native_module`），所以这条也顺手覆盖了链接面。
+#[test]
+fn marker_text_in_a_string_literal_still_runs_three_way() {
+    probe_three_way(
+        "marker-literal-url",
+        "main() {\n    print(\"hi_url_parse_\")\n}\n",
+        "hi_url_parse_\n",
+        0,
+        0,
+    );
+    probe_three_way(
+        "marker-literal-box",
+        "main() {\n    print(\"hi_result_record_box\")\n}\n",
+        "hi_result_record_box\n",
+        0,
+        0,
     );
 }

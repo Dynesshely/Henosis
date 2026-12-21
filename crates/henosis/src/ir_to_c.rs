@@ -111,6 +111,100 @@ pub(crate) const RUN_ARENA_MARKERS: [&str; 23] = [
     "hi_header_set",
 ];
 
+/// 生成代码里出现这些名字，就说明程序**创建过原生句柄**（`hi_native_track` 的登记项），
+/// `main` 末尾必须补一条 `hi_native_release_all()`（ADR 0040 P2 / issue #23）。
+///
+/// 登记表本身与它登记的句柄都**不走 arena**：句柄表的 `realloc` 会增长、句柄要交给
+/// `rt_regex_free` / `rt_json_free` / `free`，把它们塞进 arena 再统一 `free` 是堆损坏。
+/// 所以它们有独立的归还点：生成代码在 `main` 体末尾发一次 `hi_native_release_all()`，
+/// 运行时另在首次登记时挂 `atexit` 兜底（裸 `return` / `exit(1)` 形状）。
+///
+/// **只列"会走到 `hi_native_track`"的入口**，与 arena 表一样用前缀覆盖 C / LLVM 的
+/// 不同变体（C 走 `*_text` 薄包装，LLVM 直接调 `*_ptr`）：
+///
+/// - Regex 句柄（kind 0）：`hi_regex_compile_ptr` / `_text`；
+/// - Json 树 / 错误对象（kind 1 / 2）：`hi_json_parse_*`、`hi_json_new_*`、
+///   `hi_json_null_value`、`hi_json_clone_value`、`hi_json_at_text`、
+///   `hi_json_field_string`（次级入口，但它自己就会 `hi_native_track(buffer, 2)`）、
+///   `hi_json_error_new`；
+/// - 记录实例装箱（kind 2）：`hi_result_record_box`；
+/// - Url / NetError 块（kind 2）：`hi_url_parse_*`、`hi_url_join_*`，以及
+///   `hi_net_error_construct`（`NetError(...)` 字面构造；Url 的失败壳也走这一族）；
+///
+/// **判据是「这些入口被调用」，不是裸文本子串**（见 [`marker_is_called`]）：
+/// 字符串字面量里出现标记文本时，那条语句并没有调用入口，不该触发归还、更不该
+/// 把 native 运行时内嵌进来。过量命中的方向仍然安全：多一条空转的释放调用。
+pub(crate) const NATIVE_HANDLE_MARKERS: [&str; 12] = [
+    "hi_regex_compile_",
+    "hi_json_parse_",
+    "hi_json_new_",
+    "hi_json_null_value",
+    "hi_json_clone_value",
+    "hi_json_at_text",
+    "hi_json_field_string",
+    "hi_json_error_new",
+    "hi_result_record_box",
+    "hi_net_error_construct",
+    "hi_url_parse_",
+    "hi_url_join_",
+];
+
+/// `marker` 是否以**一次调用**的形状出现：后面只允许标识符续接字符，再紧跟 `(`。
+///
+/// 纯子串匹配会被用户字符串字面量骗到——`print("hi_url_parse_")` 里就有一份标记
+/// 文本，但那一行没有调用。C 侧真实调用是 `hi_url_parse_text(`，LLVM 是
+/// `@hi_url_parse_ptr(`：两者都在标记后面接一段标识符、再接 `(`，而字符串字面量
+/// 后面是引号 / 转义序列。因此判据落在「这是不是一次调用」上。
+pub(crate) fn marker_is_called(haystack: &str, marker: &str) -> bool {
+    let mut from = 0;
+    while let Some(offset) = haystack[from..].find(marker) {
+        let end = from + offset + marker.len();
+        let rest = &haystack[end..];
+        let mut ident_len = 0;
+        for (index, ch) in rest.char_indices() {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ident_len = index + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if rest[ident_len..].starts_with('(') {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// 类型名是否作为**独立的 C 类型名**出现（前后都不是标识符字符）。
+///
+/// 必须按词边界判：`NATIVE_ONLY_TYPES` 里有 `hi_url`，而用户字符串字面量
+/// `"hi_url_parse_"` 也包含它。朴素子串会把纯标量程序判成「用到 Url」，把整份
+/// native 运行时内嵌进去，连带 WASM 被 `wasm_unsupported` 拒绝（复核 P2）。
+/// 类型在生成代码里总是以 `hi_url *` / `hi_url;` / `hi_url)` 这类边界出现，
+/// 所以词边界不会漏判真实使用。
+fn mentions_c_type(haystack: &str, name: &str) -> bool {
+    let is_ident = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    let mut from = 0;
+    while let Some(offset) = haystack[from..].find(name) {
+        let start = from + offset;
+        let end = start + name.len();
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .map_or(true, |ch| !is_ident(ch));
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .map_or(true, |ch| !is_ident(ch));
+        if before_ok && after_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
 /// n08：可空 Map 的已收载荷判决（C / LLVM / lower 共用同一张表）。
 ///
 /// 只放行**已三路验证的值类别**的 `Map<Text, V>?`（V = Integer / Text / Boolean）。
@@ -2133,11 +2227,16 @@ impl Generator {
             // 排在探针报告**之前**，报告读到的才是"退出前已经归还"的真实快照。
             // 插入点已终止 / 提前 `exit(1)` 的形状走运行时的 `atexit` 兜底。
             self.line("/*HI_RUN_ARENA_RELEASE*/");
+            // 原生句柄表的归还点（native 句柄一组，见 `NATIVE_HANDLE_MARKERS`）。
+            // 同一套「先放占位、收尾时按已发射文本判」的机制：`main` 先于函数体发射，
+            // 此刻还不知道后面会不会出现句柄创建。排在探针报告之前，报告读到的才是
+            // 「归还点都跑完」的快照。
+            self.line("/*HI_NATIVE_RELEASE*/");
         }
         if self.mem_probe && !entry_terminated {
-            // 报告点：`main` 体末尾、`return 0` **之前**。不能挂 atexit——
-            // `hi_native_release_all` 会先把已登记句柄释放掉，`live` 会被洗成 0，
-            // 「退出前未归还」的事实就看不见了。
+            // 报告点：`main` 体末尾、`return 0` **之前**，且排在上面两条归还
+            // （arena / 原生句柄表）**之后**。不能挂 atexit——`atexit` 里还有这两条
+            // 兜底释放，`live` 会被洗成 0，「退出前未归还」的事实就看不见了。
             //
             // 插入点已终止（裸 `return` / 值返回 main）时不发报告：那条语句不可达，
             // 发了也不会打印。测试要求「恰有一行 `HENOSIS-MEM-PROBE`」，所以这类
@@ -15111,6 +15210,39 @@ impl Generator {
         }
     }
 
+    /// 收尾：按**已发射的用户代码**决定 `main` 末尾那条 `hi_native_release_all()`
+    /// 要不要留（ADR 0040 P2 / issue #23 的 native 句柄一组）。
+    ///
+    /// 与 [`Self::resolve_run_arena_release`] 同一套机制与同一条判据：占位行只认
+    /// 「整行就是标记」，收尾时按已发射文本匹配 [`NATIVE_HANDLE_MARKERS`]。
+    /// **句柄的分配语义没有改动**：`hi_native_track` 的调用点一个没动，变的只是
+    /// 归还点——从「只有 `atexit`」变成「`main` 末尾一次 + `atexit` 兜底」。
+    ///
+    /// **必须置位 `used_native`**：`hi_native_release_all` 定义在
+    /// `cbackend_native.c`，而这份运行时是按需内嵌的；不发就会引用一个没有定义的
+    /// 符号（clang 报 `call to undeclared function`）。真实句柄程序本来就会因为原生
+    /// 类型而内嵌它，这条只是把「判据命中」与「运行时在位」绑成不变式。
+    ///
+    /// 过量命中（用户字符串字面量里恰好出现标记串）方向仍然安全：多一条空转的释放。
+    fn resolve_native_release(&mut self) {
+        const MARKER: &str = "/*HI_NATIVE_RELEASE*/";
+        let Some(index) = self.lines.iter().position(|line| line.trim() == MARKER) else {
+            return;
+        };
+        let needed = {
+            let emitted = self.lines.join("\n");
+            NATIVE_HANDLE_MARKERS
+                .iter()
+                .any(|marker| marker_is_called(&emitted, marker))
+        };
+        if needed {
+            self.used_native = true;
+            self.lines[index] = self.lines[index].replace(MARKER, "hi_native_release_all();");
+        } else {
+            self.lines.remove(index);
+        }
+    }
+
     /// 按**已经发射出来的文本**补齐运行时内嵌。
     ///
     /// `used_native` / `used_time` 是「生成过程中顺手置位」的机制——那是 15+ 处手工
@@ -15169,7 +15301,10 @@ impl Generator {
         // 按「词边界」判，避免 `hi_json` 命中 `hi_json_error` 之外的偶然子串。
         // 这里刻意用朴素子串：类型名都以 `hi_` 开头且不以标识符字符续接，
         // 误判的方向只会是「多带一份运行时」（安全），不会是「少带」（编译失败）。
-        if NATIVE_ONLY_TYPES.iter().any(|name| haystack.contains(name)) {
+        if NATIVE_ONLY_TYPES
+            .iter()
+            .any(|name| mentions_c_type(&haystack, name))
+        {
             self.used_native = true;
         }
     }
@@ -15178,6 +15313,10 @@ impl Generator {
         // 运行边界 arena 的释放语句是否真的需要：判据是**已发射的用户代码**，
         // 见 `resolve_run_arena_release`。
         self.resolve_run_arena_release();
+        // 原生句柄表的归还点（native 句柄一组）：同一套「按已发射文本判」的机制。
+        // 排在下面 `ensure_runtime_for_emitted_types` 与运行时拼接之前——它可能置位
+        // `used_native`（见方法注释）。
+        self.resolve_native_release();
         // **不变式：产物里出现的每个 C 类型都必须有定义。**
         //
         // `run` / `native` 两份运行时各自定义一批聚合类型，而它们都是**按需内嵌**的。

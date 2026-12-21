@@ -40,8 +40,10 @@
   `Value::Closure` / `Value::Regex` / `Value::Iter` 只是下标，丢弃值句柄不会回收表项；
   这是 P1 判据要求显式列出的缺口。
 - 原生后端：手写 C 运行时，生成代码与运行时共享 ABI。原生句柄**不是**按作用域释放：
-  `cbackend_native.c` 的 `hi_native_mark` / `hi_native_release` 目前没有调用者，
-  已登记句柄实际依赖 `atexit` 才归还；Header 的条目物化（`cbackend_native.c` 的
+  `hi_native_mark` / `hi_native_release` 目前没有调用者；已登记句柄与句柄登记表自
+  P2 第五步（memory-s5）起在 `main` 末尾由生成代码发 `hi_native_release_all()` 归还，
+  `atexit` 仍是兜底（覆盖裸 `return` / `exit(1)`）。它仍**不是**按作用域释放，
+  也**不**等于 leak-free。Header 的条目物化（`cbackend_native.c` 的
   `hi_header_get_all` / `hi_header_copy_items` / `hi_header_lower_name` /
   `hi_header_make_entry`）自 P2 第四步起改由运行边界 arena 分配、`main` 末尾 / `atexit`
   统一归还——它仍**不是**按作用域释放，也**不**等于 leak-free。

@@ -630,6 +630,54 @@ impl<'a> Generator<'a> {
         }
     }
 
+    /// 收尾：按**已发射的 IR 文本**决定 `main` 末尾那条 `@hi_native_release_all()`
+    /// 要不要留（ADR 0040 P2 / issue #23 的 native 句柄一组）。与
+    /// [`Self::resolve_run_arena_release`] 同一套机制、同一组符号特征
+    /// （[`crate::ir_to_c::NATIVE_HANDLE_MARKERS`]）。
+    ///
+    /// **句柄分配语义没有改**：`hi_native_track` 的调用点一个没动，变的只是归还点
+    /// ——从「只有 `atexit`」变成「`main` 末尾一次 + `atexit` 兜底」。
+    ///
+    /// 与 C 侧的唯一差别：这里不需要额外置位「要链 native TU」——
+    /// `rt::needs_native_module` 认 `hi_native_` 前缀，生成的 `declare`/`call` 本身
+    /// 就会让链接命令带上 `cbackend_native.c`（真实句柄程序本来也会命中）。
+    ///
+    /// 判据与 C 同源且同样看「调用形状」：`crate::ir_to_c::marker_is_called`
+    /// 要求标记后面是标识符续接 + `(`，所以 IR 字符串常量里的标记文本
+    /// （`c"hi_result_record_box\00"`）不会被误判成调用。
+    fn resolve_native_release(&mut self) {
+        const MARKER: &str = ";HI_NATIVE_RELEASE";
+        let Some(index) = self
+            .definitions
+            .iter()
+            .position(|line| line.trim() == MARKER)
+        else {
+            return;
+        };
+        let needed = {
+            let mut emitted = self.definitions.join("\n");
+            for chunk in [
+                &self.wrapper_definitions,
+                &self.val_printer_definitions,
+                &self.record_fmt_printer_definitions,
+                &self.bridge_definitions,
+            ] {
+                emitted.push('\n');
+                emitted.push_str(&chunk.join("\n"));
+            }
+            crate::ir_to_c::NATIVE_HANDLE_MARKERS
+                .iter()
+                .any(|marker| crate::ir_to_c::marker_is_called(&emitted, marker))
+        };
+        if needed {
+            self.declare("declare void @hi_native_release_all()");
+            self.definitions[index] =
+                self.definitions[index].replace(MARKER, "call void @hi_native_release_all()");
+        } else {
+            self.definitions.remove(index);
+        }
+    }
+
     fn temp(&mut self) -> String {
         self.temp_seq += 1;
         format!("%t{}", self.temp_seq)
@@ -727,10 +775,14 @@ impl<'a> Generator<'a> {
             // "退出前已经归还"的真实快照。插入点已终止 / 提前 `exit(1)` 的形状走
             // 运行时的 `atexit` 兜底。
             self.line(";HI_RUN_ARENA_RELEASE".to_string());
+            // 原生句柄表的归还点（native 句柄一组）：同一套「先占位、收尾再判」。
+            // 排在探针报告之前，报告读到的才是「归还点都跑完」的快照。
+            self.line(";HI_NATIVE_RELEASE".to_string());
         }
         if self.mem_probe && !entry_terminated {
-            // 报告点：`main` 体末尾、`ret` 之前。不能挂 atexit——
-            // `hi_native_release_all` 会先把已登记句柄释放掉，`live` 会被洗成 0。
+            // 报告点：`main` 体末尾、`ret` 之前，且排在上面两条归还（arena /
+            // 原生句柄表）**之后**。不能挂 atexit——`atexit` 里还有这两条兜底
+            // 释放，`live` 会被洗成 0。
             //
             // 插入点已终止（裸 `return` / 值返回 main）时不发报告：那条指令不可达。
             // 测试要求「恰有一行 `HENOSIS-MEM-PROBE`」，这类形状进探针套件会红，
@@ -764,6 +816,8 @@ impl<'a> Generator<'a> {
         }
         // 全部定义发完之后再定 main 末尾那条释放要不要留（判据是已发射的 IR 文本）。
         self.resolve_run_arena_release();
+        // 原生句柄表的归还点：同一判据；必须在探针报告之后、全部定义发完之后跑。
+        self.resolve_native_release();
         Ok(())
     }
 
