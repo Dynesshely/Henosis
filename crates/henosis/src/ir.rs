@@ -1211,7 +1211,7 @@ impl<'a> Hir<'a> {
         Some((&node.children[0], &node.children[1]))
     }
 }
-/// 63 种 `NodeKind` 的下降计划（P1 的验收基础）。
+/// 64 种 `NodeKind` 的下降计划（P1 的验收基础）。
 ///
 /// 这张表是 P2 之前**唯一**能证明「IR 覆盖了语言」的手段：漏一个变体，
 /// P2 会以「某个 runnable 编不过」的形式暴露，而不是以「IR 有洞」的形式暴露——
@@ -1231,7 +1231,7 @@ pub enum Plan {
     Reject(&'static str),
 }
 
-/// 63 个 `NodeKind` 与它们的下降计划。**表长必须等于 63 且无重复**（见单测）。
+/// 64 个 `NodeKind` 与它们的下降计划。**表长必须等于 64 且无重复**（见单测）。
 pub const NODE_KIND_PLAN: &[(NodeKind, Plan)] = &[
     (NodeKind::Module, Plan::DeclOnly), // 根节点，只用来遍历
     (NodeKind::Namespace, Plan::DeclOnly), // 命名空间声明，只登记
@@ -1256,6 +1256,7 @@ pub const NODE_KIND_PLAN: &[(NodeKind, Plan)] = &[
     (NodeKind::Block, Plan::Mir("→ Block")),
     (NodeKind::ExprStmt, Plan::Mir("→ Stmt::Expr")),
     (NodeKind::Literal, Plan::Mir("→ Value::Literal / Literal")),
+    (NodeKind::BytesLiteral, Plan::Mir("→ Value::Literal(Literal::Bytes)（ADR 0044 D2）")),
     (NodeKind::Name, Plan::Mir("→ Value::Load / Place::Slot")),
     (NodeKind::DotName, Plan::Desugar("`.name` 在模式里是 Pattern::Constant，在表达式里是枚举成员")),
     (NodeKind::Member, Plan::Mir("→ Value::Field / Place::Field")),
@@ -1301,7 +1302,7 @@ pub const NODE_KIND_PLAN: &[(NodeKind, Plan)] = &[
 mod tests {
     use super::*;
 
-    /// 63 个变体一个都不能漏：表长 == 63，且无重复、无遗漏。
+    /// 64 个变体一个都不能漏：表长 == 64，且无重复、无遗漏。
     #[test]
     fn plan_table_covers_every_node_kind() {
         const ALL: &[NodeKind] = &[
@@ -1323,8 +1324,8 @@ mod tests {
             NodeKind::Wildcard, NodeKind::DefaultValue, NodeKind::Implements,
             NodeKind::Extends, NodeKind::Partition, NodeKind::Hole, NodeKind::ListFill,
         ];
-        assert_eq!(ALL.len(), 63, "变体清单本身应当是 63 个");
-        assert_eq!(NODE_KIND_PLAN.len(), 63, "下降计划漏了变体");
+        assert_eq!(ALL.len(), 64, "变体清单本身应当是 64 个");
+        assert_eq!(NODE_KIND_PLAN.len(), 64, "下降计划漏了变体");
 
         for kind in ALL {
             assert!(

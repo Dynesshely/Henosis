@@ -4858,9 +4858,11 @@ void hi_print_bytes(hi_bytes value) {
     }
     fputc(0x22, stdout);
 }
-/* 严格 UTF-8 解码的校验：合法返回 1，非法返回 0。
- * 拒绝过长编码、代理区（U+D800–U+DFFF）与 > U+10FFFF——与 Rust 的 `str::from_utf8` 同口径。 */
-static int hi_bytes_utf8_valid(hi_bytes value) {
+/* 严格 UTF-8 解码的校验：合法返回 -1，非法返回**第一个非法字节的下标**。
+ * 拒绝过长编码、代理区（U+D800–U+DFFF）与 > U+10FFFF——与 Rust 的 `str::from_utf8` 同口径。
+ * 下标口径也与 Rust 的 `Utf8Error::valid_up_to()` 一致：报的是这段非法序列的**起始**
+ * （非法首字节 / 断掉的续字节 / 被截断的序列都报它的 lead 字节位置），不是出错的续字节。 */
+static hi_int hi_bytes_utf8_error_at(hi_bytes value) {
     hi_int i = 0;
     while (i < value.len) {
         unsigned char lead = value.data[i];
@@ -4879,34 +4881,39 @@ static int hi_bytes_utf8_valid(hi_bytes value) {
             need = 3;
             code = lead & 0x07;
         } else {
-            return 0;
+            return i;
         }
         if (i + need >= value.len) {
-            return 0;
+            return i;
         }
         for (hi_int k = 1; k <= need; k++) {
             unsigned char next = value.data[i + k];
-            if ((next & 0xc0) != 0x80) return 0;
+            if ((next & 0xc0) != 0x80) return i;
             code = (code << 6) | (next & 0x3f);
         }
-        if (need == 1 && code < 0x80) return 0;
-        if (need == 2 && code < 0x800) return 0;
-        if (need == 3 && code < 0x10000) return 0;
-        if (code > 0x10ffff) return 0;
-        if (code >= 0xd800 && code <= 0xdfff) return 0;
+        if (need == 1 && code < 0x80) return i;
+        if (need == 2 && code < 0x800) return i;
+        if (need == 3 && code < 0x10000) return i;
+        if (code > 0x10ffff) return i;
+        if (code >= 0xd800 && code <= 0xdfff) return i;
         i += need + 1;
     }
-    return 1;
+    return -1;
 }
 
 /* `b.text()`：严格 UTF-8 解码。非法序列返回 Err(Text)，不做替换字符解码（ADR 0044 D1 / D7）。
  * 载荷是 `hi_str_result`（is_err / value / error），与 `Json.stringify` 同一形状。 */
 hi_str_result hi_bytes_to_text(hi_bytes value) {
     hi_str_result result;
-    if (!hi_bytes_utf8_valid(value)) {
+    hi_int invalid_at = hi_bytes_utf8_error_at(value);
+    if (invalid_at >= 0) {
         result.is_err = 1;
         result.value = NULL;
-        result.error = "Bytes.text()：不是合法的 UTF-8";
+        /* 与解释器 `eval.rs` 的 `Bytes.text()` 同一条文案：带上起始字节下标，
+         * 三路对拍才不会被「C 少一句括号」这种差异带偏（ADR 0044 D1 的严格解码）。 */
+        char *message = (char *)hi_run_alloc(128);
+        snprintf(message, 128, "Bytes.text()：不是合法的 UTF-8（第 %lld 个字节起）", (long long)invalid_at);
+        result.error = message;
         return result;
     }
     char *copy = (char *)hi_run_alloc(value.len + 1);
@@ -4919,4 +4926,3 @@ hi_str_result hi_bytes_to_text(hi_bytes value) {
     result.error = NULL;
     return result;
 }
-

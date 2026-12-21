@@ -2299,6 +2299,12 @@ impl<'a> Lowerer<'a> {
                     "text" | "string" => Ty::Text,
                     "boolean" | "bool" => Ty::Bool,
                     "none" => Ty::NoneTy,
+                    // ADR 0044 D2：`Bytes` 是与 Text 并列的内建类型（无简写）。
+                    // 不映射的话它落到 `Ty::Named("Bytes")`，下游按「未知具名类型 =
+                    // 整数」布局：`fn f(b: Bytes)` 的形参在 C 侧成了 `hi_int`
+                    // （clang 直接报 member reference base type 'hi_int'），LLVM 侧则
+                    // 根本认不出该拒绝——ADR 0044 P0 的 E-BYTES-TARGET 形同虚设。
+                    "bytes" => Ty::Bytes,
                     "list" => node
                         .children
                         .first()
