@@ -605,6 +605,18 @@ pub struct FieldDecl {
     pub origin: Origin,
 }
 
+/// 一条函数在链接期 C ABI 里的角色（ADR 0043 D1）。
+///
+/// 只携带**方向**：具体 C 形状（`hn_v1_` 符号、`hn_val` 映射、版本号）在
+/// [`abi`] 里，两个原生后端必须用同一份。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FfiRole {
+    /// `extern fn`：宿主提供实现，产物里只是外部声明（C 的 `extern` / LLVM 的 `declare`）。
+    Extern,
+    /// `export fn`：本模块实现，产物额外导出 `hn_v1_<名字>` 包装。
+    Export,
+}
+
 /// 一个函数。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
@@ -615,6 +627,11 @@ pub struct Function {
     pub body: Block,
     /// 形参是 `by ref` 的（真地址语义，见 0004 与 0033 D3）。
     pub by_ref_params: Vec<usize>,
+    /// 边界角色（ADR 0043）：`None` 是普通函数。
+    ///
+    /// `extern` 的函数体恒为空——实现由宿主提供；调用点照常按 `Callee::Function`
+    /// 解析，生成侧据这个字段决定「发定义」还是「发声明」。
+    pub ffi: Option<FfiRole>,
     pub origin: Origin,
 }
 
@@ -1382,6 +1399,7 @@ mod tests {
                 ret: Ty::NoneTy,
                 body: Block::default(),
                 by_ref_params: Vec::new(),
+                ffi: None,
                 origin: Origin::default(),
             }],
             types: vec![TypeLayout {
@@ -1477,6 +1495,81 @@ mod tests {
                 assert_eq!(item_slot.1, "x");
             }
             _ => unreachable!(),
+        }
+    }
+}
+
+/// 链接期 C ABI（ADR 0043）里**与后端无关**的那部分：符号命名、版本号、C 形状映射。
+///
+/// 两个原生后端（C / LLVM）必须用同一份映射表：`extern` 的名字不加前缀、
+/// `export` 的符号是 `hn_v1_<名字>`、类型按 `hn_text` / `hn_val` / 标量展开。
+///
+/// **生成路径尚未实现**：本模块只提供骨架与唯一一句拒绝文案，`henosis build`
+/// 遇到任何边界声明 / `--link` / `--lib` 时报 [`CODEGEN_UNIMPLEMENTED`]，不产出
+/// 「看起来成功」的产物（ADR 0043 第九 / 第十一节）。
+pub mod abi {
+    use super::Ty;
+
+    /// `hn_abi_version()` 的返回值：major / minor 各 16 位（ADR 0043 D2）。
+    pub const VERSION: u32 = 0x0001_0000;
+
+    /// `export` 的公共符号前缀：`hn_v1_<名字>`。
+    pub const EXPORT_PREFIX: &str = "hn_v1_";
+
+    /// 公共头（入库手写，不是编译器生成物）的路径，相对仓库根（ADR 0043 D2）。
+    pub const HEADER_PATH: &str = "include/henosis/ffi.h";
+
+    /// `henosis build` 目前对边界声明的明确拒绝：先做到「解析 + 校验」，生成还没做。
+    ///
+    /// 文案刻意把三件事说全（符号 / 链接 / 产物），否则读者会以为是 link 参数写错了。
+    pub const CODEGEN_UNIMPLEMENTED: &str = "E-FFI-TARGET: 链接期 C ABI（ADR 0043）的代码生成尚未实现：extern / export 声明、--link 与 --lib 目前只做到解析与校验，产物不会导出 hn_v1_* 符号，也不会链接宿主目标文件。请先按 ADR 0043 第九节准备宿主侧代码，等这一层落地后再构建";
+
+    /// `extern` 的 C 符号 = 源码里的名字（原样，不加前缀，ADR 0043 D2）。
+    pub fn extern_symbol(name: &str) -> String {
+        name.to_string()
+    }
+
+    /// `export` 的 C 符号 = `hn_v1_<名字>`（ADR 0043 D2）。
+    pub fn export_symbol(name: &str) -> String {
+        format!("{EXPORT_PREFIX}{name}")
+    }
+
+    /// 边界 ABI 里的 C 形状（ADR 0043 D3 的映射表）。
+    ///
+    /// 出参与入参的指针形态不同（例如 `Text`：入参 `const hn_text *`、出参 `hn_text`），
+    /// 所以这里只描述**值本体**，指针层次留给生成侧按「入参 / 出参」决定。
+    ///
+    /// `#[allow(dead_code)]`：骨架阶段赋值者只有 `shape_of` 的调用方（尚未存在）。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[allow(dead_code)]
+    pub enum CShape {
+        /// `int64_t`
+        Int64,
+        /// `double`（IEEE-754 binary64）
+        Double,
+        /// `uint8_t`（只许 0 / 1）
+        Byte,
+        /// `hn_text`（入参 `const hn_text *`）
+        Text,
+        /// `hn_val`（入参 `const hn_val *`）
+        Value,
+        /// 没有 out 参数（只有返回值 `None` 用；作形参 / 字段是 `check` 已经拒掉的）
+        Unit,
+    }
+
+    /// MIR 类型 → C 形状。闭集之外的形状返回 `None`。
+    ///
+    /// 闭集本身由 `check::ffi_errors` 保证；这里只是把类型翻成 C 侧的形状，
+    /// 不做二次判定（两处各判一次必然漂移）。
+    pub fn shape_of(ty: &Ty) -> Option<CShape> {
+        match ty {
+            Ty::Int => Some(CShape::Int64),
+            Ty::Num => Some(CShape::Double),
+            Ty::Bool => Some(CShape::Byte),
+            Ty::Text => Some(CShape::Text),
+            Ty::NoneTy => Some(CShape::Unit),
+            Ty::List(_) | Ty::Named(_) | Ty::Result(_, _) | Ty::Nullable(_) => Some(CShape::Value),
+            Ty::Map(_, _) | Ty::Unknown => None,
         }
     }
 }

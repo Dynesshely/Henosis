@@ -509,6 +509,8 @@ struct FnValueSig {
     by_ref: bool,
     /// 是不是用户写的入口 `main`（无参）：它的体被内联进入口，没有可调用的独立函数。
     entry: bool,
+    /// 是不是 `extern fn`（ADR 0043）：宿主提供的函数，**不能当函数值传**。
+    extern_ffi: bool,
 }
 
 impl<'a> Lowerer<'a> {
@@ -1036,6 +1038,7 @@ impl<'a> Lowerer<'a> {
                     tail,
                 },
                 by_ref_params: Vec::new(),
+                ffi: None,
                 origin: Origin::default(),
             });
         }
@@ -1822,6 +1825,8 @@ impl<'a> Lowerer<'a> {
                     ret: self.settled_return_type_of(item),
                     by_ref,
                     entry: Some(position) == user_main,
+                    extern_ffi: crate::parser::ffi_modifier(item)
+                        == Some(crate::parser::FfiModifier::Extern),
                 },
             );
         }
@@ -1860,6 +1865,16 @@ impl<'a> Lowerer<'a> {
             return Err(self.err(
                 node,
                 format!("函数 {name} 有 by ref 形参，暂时不能当值引用（闭包按值传参）"),
+            ));
+        }
+        // ADR 0043 D1：extern 没有函数体，不能当函数值传（包装闭包会去调一个
+        // 内部函数名，而 extern 在产物里是宿主符号）。
+        if sig.extern_ffi {
+            return Err(self.err(
+                node,
+                format!(
+                    "extern 函数 {name} 不能当值引用：它没有函数体，只在原生链接构建里按 C 符号由宿主实现（ADR 0043 D1）"
+                ),
             ));
         }
         let origin = self.origin_of(node);
@@ -2108,7 +2123,17 @@ impl<'a> Lowerer<'a> {
             params.push((slot, param_name, ty));
         }
         let ret = self.settled_return_type_of(node);
-        let body = self.lower_fn_body(node)?;
+        // ADR 0043 D1：`extern fn` 没有函数体（解析期已经判过「extern 不许带体 /
+        // export 必须有体」），这里不能再走 `lower_fn_body`——它会把「最后一个非
+        // 类型子节点」当成 `=> expr` 的体来降，而那里剩下的是修饰符节点。
+        let ffi = crate::parser::ffi_modifier(node);
+        let body = match ffi {
+            Some(crate::parser::FfiModifier::Extern) => Block {
+                stmts: Vec::new(),
+                tail: None,
+            },
+            _ => self.lower_fn_body(node)?,
+        };
         self.pop_scope();
         // 重载函数在产物里的名字是 mangling 后的唯一名（`show__1_Integer`）；
         // 单条声明保持原名。这张表与两个原生后端用的是同一份 `Overloads`。
@@ -2123,6 +2148,10 @@ impl<'a> Lowerer<'a> {
             ret,
             body,
             by_ref_params,
+            ffi: ffi.map(|modifier| match modifier {
+                crate::parser::FfiModifier::Extern => crate::ir::FfiRole::Extern,
+                crate::parser::FfiModifier::Export => crate::ir::FfiRole::Export,
+            }),
             origin: self.origin_of(node),
         })
     }

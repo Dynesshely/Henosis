@@ -118,6 +118,14 @@ pub enum CheckCode {
     /// 语言没有 `unwrap()`，取载荷只有 `?` 与 `switch` 两条明路（0004「错误模型」），
     /// 所以「有一个 Result 没人接」一定是写错了。
     MustUse,
+    /// 边界声明（ADR 0043）的命名不是 C 标识符
+    FfiName,
+    /// 边界声明的签名不完整（缺形参名 / 缺类型标注 / by ref / 默认值 / 非顶层）
+    FfiSignature,
+    /// 边界声明的类型不在闭集内
+    FfiType,
+    /// 边界函数重名（两个边界声明，或与普通 fn 重名）
+    FfiDup,
 }
 
 impl CheckCode {
@@ -158,6 +166,10 @@ impl CheckCode {
             CheckCode::ReservedSyntax => "E-RESERVED",
             CheckCode::PipeTarget => "E-PIPE-TARGET",
             CheckCode::MustUse => "E-MUST-USE",
+            CheckCode::FfiName => "E-FFI-NAME",
+            CheckCode::FfiSignature => "E-FFI-SIGNATURE",
+            CheckCode::FfiType => "E-FFI-TYPE",
+            CheckCode::FfiDup => "E-FFI-DUP",
         }
     }
 }
@@ -1222,7 +1234,347 @@ pub fn pre_lower_errors(root: &Node) -> Vec<CheckError> {
     errors.extend(partition_timeout_errors(root));
     errors.extend(missing_return_type_errors(root));
     errors.extend(if_branch_mix_errors(root));
+    // ADR 0043 D1：extern / export 的签名、名字与闭集类型。
+    errors.extend(ffi_errors(root));
     errors
+}
+
+// ---- 链接期 C ABI 的边界声明（ADR 0043 D1）----
+
+/// C 标识符判据：`[A-Za-z_][A-Za-z0-9_]*`（ADR 0043 D1）。
+///
+/// 边界函数名必须满足它：kebab、反引号、连字符一律不接受；也**不**参与函数名的
+/// 首字母大小写折叠（调用与导出都用原拼写）。
+pub fn is_c_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// 一条边界错误：`end` 至少比 `start` 大 1（零宽错误编辑器上看不见）。
+fn ffi_error(start: usize, end: usize, code: CheckCode, message: impl Into<String>) -> CheckError {
+    CheckError {
+        start,
+        end: end.max(start + 1),
+        code,
+        message: message.into(),
+    }
+}
+
+/// 收集到的一条边界声明：声明节点、方向，以及它在树里的父节点种类。
+///
+/// 父节点种类只用来判「是不是顶层」——`extern` / `export` 只能写模块作用域。
+struct FfiDecl<'a> {
+    node: &'a Node,
+    modifier: crate::parser::FfiModifier,
+    parent: Option<NodeKind>,
+}
+
+fn collect_ffi<'a>(
+    node: &'a Node,
+    parent: Option<NodeKind>,
+    ffi: &mut Vec<FfiDecl<'a>>,
+    plain: &mut Vec<(&'a Node, String)>,
+) {
+    if node.kind == NodeKind::Fn {
+        match crate::parser::ffi_modifier(node) {
+            Some(modifier) => ffi.push(FfiDecl {
+                node,
+                modifier,
+                parent,
+            }),
+            None => {
+                // 「普通 fn」只算顶层的：类型体 / extend 里的方法有自己的命名空间，
+                // 与一个自由函数同名并不构成 C 符号冲突。
+                if parent == Some(NodeKind::Module) {
+                    plain.push((node, node.text.clone().unwrap_or_default()));
+                }
+            }
+        }
+    }
+    for child in &node.children {
+        collect_ffi(child, Some(node.kind), ffi, plain);
+    }
+}
+
+/// 程序里声明了哪些 record（边界闭集允许「非泛型 record」作参数 / 返回值）。
+fn record_names(root: &Node) -> HashSet<String> {
+    fn walk(node: &Node, out: &mut HashSet<String>) {
+        if node.kind == NodeKind::Record {
+            if let Some(name) = &node.text {
+                out.insert(name.clone());
+            }
+        }
+        for child in &node.children {
+            walk(child, out);
+        }
+    }
+    let mut out = HashSet::new();
+    walk(root, &mut out);
+    out
+}
+
+/// 节点上挂的类型注解（`Type` / `TypeNullable` / `DecoratedType`）。
+fn ffi_type_child(node: &Node) -> Option<&Node> {
+    node.children.iter().find(|child| {
+        matches!(
+            child.kind,
+            NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType,
+        )
+    })
+}
+
+/// 函数的返回类型：`Block` 之前、最后一个类型注解节点（与 `lower::return_type_of` 同口径）。
+fn ffi_return_annotation(node: &Node) -> Option<&Node> {
+    node.children
+        .iter()
+        .take_while(|child| child.kind != NodeKind::Block)
+        .filter(|child| {
+            matches!(
+                child.kind,
+                NodeKind::Type | NodeKind::TypeNullable | NodeKind::DecoratedType,
+            )
+        })
+        .last()
+}
+
+/// 边界闭集（ADR 0043 D1 / D3）：`Integer` / `Number` / `Text` / `Boolean` /
+/// `None`（**仅返回值**）/ 非泛型 `record` / `List<T>` / `Result<T, E>` / `T?`，
+/// 递归套用。`Map` / `Cell` / class / interface / union / 函数值 / 闭包都不在内。
+fn ffi_abi_type(node: &Node, allow_none: bool, records: &HashSet<String>) -> Result<(), String> {
+    match node.kind {
+        NodeKind::TypeNullable => {
+            let inner = node
+                .children
+                .first()
+                .ok_or_else(|| "可空类型 T? 缺少内部类型".to_string())?;
+            ffi_abi_type(inner, allow_none, records)
+        }
+        NodeKind::DecoratedType => {
+            Err("带 with 修饰的类型（DecoratedType）不在边界闭集内".to_string())
+        }
+        NodeKind::Type => {
+            let Some(name) = node.text.as_deref() else {
+                return Err("元组类型不在边界闭集内".to_string());
+            };
+            match name {
+                "Integer" | "int" | "integer" => Ok(()),
+                "Number" | "number" | "float" | "Float" => Ok(()),
+                "Text" | "text" | "String" | "string" => Ok(()),
+                "Boolean" | "boolean" | "bool" => Ok(()),
+                "None" | "none" | "Unit" | "unit" if allow_none && node.children.is_empty() => Ok(()),
+                "None" | "none" | "Unit" | "unit" => {
+                    Err("None 只能作返回值，不能作形参 / 字段 / 泛型实参".to_string())
+                }
+                "List" | "list" => match node.children.as_slice() {
+                    [item] => ffi_abi_type(item, false, records),
+                    _ => Err("List 需要恰好一个元素类型（List<T>）".to_string()),
+                },
+                "Result" | "result" => match node.children.as_slice() {
+                    [ok, err] => {
+                        ffi_abi_type(ok, false, records)?;
+                        ffi_abi_type(err, false, records)
+                    }
+                    _ => Err("Result 需要恰好两个类型实参（Result<T, E>）".to_string()),
+                },
+                other => {
+                    if !records.contains(other) {
+                        return Err(format!(
+                            "{other} 不在边界闭集内：只接受 Integer / Number / Text / Boolean / None（仅返回值）/ 非泛型 record / List<T> / Result<T, E> / T?；Map / Cell / class / interface / union / 函数值 / 闭包都不在内（ADR 0043 D1）"
+                        ));
+                    }
+                    if node.children.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(format!("record {other} 不能带泛型实参（边界只收非泛型 record）"))
+                    }
+                }
+            }
+        }
+        _ => Err("这里不是类型节点".to_string()),
+    }
+}
+
+/// 边界声明的完整校验（ADR 0043 第一节）：命名、签名标注、闭集类型、重名与位置。
+///
+/// 判据只有这一处：`check::check` 经 `pre_lower_errors` 调它，于是 `check` /
+/// `run` / `build` / `lower_source` / `lint` / LSP 看到的是同一批 `E-FFI-*`。
+///
+/// 这里只校验**声明本身**；「解释器不能跑 extern」「WASM 一律拒绝 FFI」是目标级
+/// 拒绝，在 `main.rs`（判据用 [`has_extern`] / [`has_ffi`]）。
+pub fn ffi_errors(root: &Node) -> Vec<CheckError> {
+    let records = record_names(root);
+    let mut found: Vec<FfiDecl<'_>> = Vec::new();
+    let mut plain: Vec<(&Node, String)> = Vec::new();
+    collect_ffi(root, None, &mut found, &mut plain);
+    let mut errors = Vec::new();
+    for decl in &found {
+        let node = decl.node;
+        let modifier = decl.modifier.as_str();
+        if decl.parent != Some(NodeKind::Module) {
+            errors.push(ffi_error(
+                node.start,
+                node.end,
+                CheckCode::FfiSignature,
+                format!(
+                    "{modifier} fn 只能声明在顶层（模块作用域）：写在函数体 / 类型体里没有可链接的 C 符号（ADR 0043 D1）"
+                ),
+            ));
+        }
+        let name = node.text.clone().unwrap_or_default();
+        if name.is_empty() {
+            errors.push(ffi_error(
+                node.start,
+                node.end,
+                CheckCode::FfiName,
+                format!("{modifier} fn 缺少名字"),
+            ));
+        } else if !is_c_identifier(&name) {
+            errors.push(ffi_error(
+                node.start,
+                node.end,
+                CheckCode::FfiName,
+                format!(
+                    "边界函数名 {name} 不是 C 标识符（[A-Za-z_][A-Za-z0-9_]*）：kebab / 反引号 / 连字符都不行；边界函数也不参与首字母大小写折叠，调用与导出都用原拼写（ADR 0043 D1）"
+                ),
+            ));
+        }
+        for param in node
+            .children
+            .iter()
+            .filter(|child| child.kind == NodeKind::Param)
+        {
+            let param_name = param.text.clone().unwrap_or_default();
+            if param_name.is_empty() {
+                errors.push(ffi_error(
+                    param.start,
+                    param.end,
+                    CheckCode::FfiSignature,
+                    format!("{name} 的形参缺少名字：边界签名要求每个位置形参都显式命名（ADR 0043 D1）"),
+                ));
+                continue;
+            }
+            if param
+                .children
+                .iter()
+                .any(|child| child.kind == NodeKind::With && child.text.as_deref() == Some("by ref"))
+            {
+                errors.push(ffi_error(
+                    param.start,
+                    param.end,
+                    CheckCode::FfiSignature,
+                    format!(
+                        "{name} 的形参 {param_name} 用了 by ref：边界只按值传参（指针 / 引用语义不在 v1 的闭集内，ADR 0043 D1）"
+                    ),
+                ));
+            }
+            if param
+                .children
+                .iter()
+                .any(|child| child.kind == NodeKind::DefaultValue)
+            {
+                errors.push(ffi_error(
+                    param.start,
+                    param.end,
+                    CheckCode::FfiSignature,
+                    format!(
+                        "{name} 的形参 {param_name} 有默认值：边界签名不接受默认值 / 命名实参差异，C 侧也没有这个东西（ADR 0043 D1）"
+                    ),
+                ));
+            }
+            match ffi_type_child(param) {
+                None => errors.push(ffi_error(
+                    param.start,
+                    param.end,
+                    CheckCode::FfiSignature,
+                    format!("{name} 的形参 {param_name} 必须显式标注类型：边界声明不接受推断（ADR 0043 D1）"),
+                )),
+                Some(ty) => {
+                    if let Err(message) = ffi_abi_type(ty, false, &records) {
+                        errors.push(ffi_error(
+                            ty.start,
+                            ty.end,
+                            CheckCode::FfiType,
+                            format!("{name} 的形参 {param_name} 类型不在边界闭集内：{message}"),
+                        ));
+                    }
+                }
+            }
+        }
+        match ffi_return_annotation(node) {
+            None => errors.push(ffi_error(
+                node.start,
+                node.end,
+                CheckCode::FfiSignature,
+                format!("{name} 必须显式写后置返回类型（-> 类型；没有返回值就写 -> None，ADR 0043 D1）"),
+            )),
+            Some(ty) => {
+                if let Err(message) = ffi_abi_type(ty, true, &records) {
+                    errors.push(ffi_error(
+                        ty.start,
+                        ty.end,
+                        CheckCode::FfiType,
+                        format!("{name} 的返回类型不在边界闭集内：{message}"),
+                    ));
+                }
+            }
+        }
+    }
+    // 重名：两条边界声明同名，或边界函数与顶层普通 fn 同名。C 标识符不折叠大小写，
+    // 所以这里按原拼写比较；「折叠后同名」的那一类由符号表的 duplicates 报。
+    for (index, decl) in found.iter().enumerate() {
+        let Some(name) = decl.node.text.as_deref() else {
+            continue;
+        };
+        if found
+            .iter()
+            .take(index)
+            .any(|other| other.node.text.as_deref() == Some(name))
+        {
+            errors.push(ffi_error(
+                decl.node.start,
+                decl.node.end,
+                CheckCode::FfiDup,
+                format!(
+                    "边界函数 {name} 重复声明：同一个程序里同名的 extern / export 只能有一条（C 标识符不参与大小写折叠，同名即冲突，ADR 0043 D1）"
+                ),
+            ));
+        }
+        if plain.iter().any(|(_, plain_name)| plain_name.as_str() == name) {
+            errors.push(ffi_error(
+                decl.node.start,
+                decl.node.end,
+                CheckCode::FfiDup,
+                format!("边界函数 {name} 与普通 fn 重名：同一个 C 符号会被两处定义（ADR 0043 D1）"),
+            ));
+        }
+    }
+    errors
+}
+
+/// 程序里有没有 `extern` 声明：解释器必须在**运行前**拒绝（ADR 0043 D7）。
+pub fn has_extern(root: &Node) -> bool {
+    fn walk(node: &Node) -> bool {
+        if crate::parser::ffi_modifier(node) == Some(crate::parser::FfiModifier::Extern) {
+            return true;
+        }
+        node.children.iter().any(walk)
+    }
+    walk(root)
+}
+
+/// 程序里有没有任何边界声明（`extern` 或 `export`）：WASM 目标一律拒绝（ADR 0043 D7）。
+pub fn has_ffi(root: &Node) -> bool {
+    fn walk(node: &Node) -> bool {
+        if crate::parser::ffi_modifier(node).is_some() {
+            return true;
+        }
+        node.children.iter().any(walk)
+    }
+    walk(root)
 }
 
 /// `view` 在 2026-12-19 的决定（issue #9）中保持为**保留语法**：

@@ -128,6 +128,12 @@ pub struct BuildSection {
     pub opt: Option<u8>,
     /// 后端：c 或 llvm。
     pub backend: Option<Backend>,
+    /// 要链接的宿主目标文件（ADR 0043 D6）：`.c` / `.o` / `.obj` / `.a` / `.lib`，
+    /// 路径相对清单目录。
+    ///
+    /// CLI 一旦给出任何一个 `--link`，就**整体取代**这个数组（0032 D6-3：CLI > 清单，
+    /// 不隐式合并）。
+    pub link: Vec<String>,
 }
 
 /// [toolchain]：只存不消费。
@@ -420,7 +426,7 @@ fn load_path_dependencies(
 /// 已知段与它们的已知键。
 const KNOWN_KEYS: &[(&str, &[&str])] = &[
     ("project", &["name", "version", "entry", "source"]),
-    ("build", &["out", "opt", "backend"]),
+    ("build", &["out", "opt", "backend", "link"]),
     ("toolchain", &["executable"]),
 ];
 
@@ -812,6 +818,38 @@ fn apply_sections(
                 });
                 continue;
             }
+            // ADR 0043 D6：`[build].link` 是**字符串数组**（唯一一个数组键）。
+            if section == "build" && key == "link" {
+                match value {
+                    Value::Array(raw) => match read_string_array(raw) {
+                        Ok(items) => {
+                            for item in items {
+                                if is_absolute_path(&item) {
+                                    errors.push(invalid(
+                                        *line,
+                                        &format!(
+                                            "[build].link 里的 \"{item}\" 必须是相对清单目录的路径"
+                                        ),
+                                    ));
+                                } else {
+                                    loaded.manifest.build.link.push(item);
+                                }
+                            }
+                        }
+                        Err(message) => {
+                            errors.push(invalid(*line, &format!("[build].link：{message}")));
+                        }
+                    },
+                    other => errors.push(invalid(
+                        *line,
+                        &format!(
+                            "[build].link 需要字符串数组（例如 link = [\"native/host.c\"]），实际是{}",
+                            other.kind()
+                        ),
+                    )),
+                }
+                continue;
+            }
             let Some(text) = value.as_str() else {
                 errors.push(ManifestDiagnostic {
                     line: *line,
@@ -1160,6 +1198,68 @@ fn read_bracketed(sc: &mut Scanner<'_>, open: char, close: char) -> Result<Strin
     } else {
         "内联表没有闭合（缺少 }）".into()
     })
+}
+
+/// 解析一个**字符串数组**的原文（`[ \"a\", \"b\" ]`），供 `[build].link` 使用（ADR 0043 D6）。
+///
+/// `Value::Array` 保存的是数组原文（含方括号），这里只从里面取出带引号的元素：
+/// 裸标量（`link = [host.c]`）明确拒绝——`host.c` 与带引号的写法在 TOML 里是两种完全
+/// 不同的东西，放过去就等于自己发明一种语法。
+fn read_string_array(raw: &str) -> Result<Vec<String>, String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        match ch {
+            '[' | ']' | ',' | ' ' | '\t' | '\n' | '\r' => {
+                index += 1;
+            }
+            '#' => {
+                while index < chars.len() && chars[index] != '\n' {
+                    index += 1;
+                }
+            }
+            '\"' | '\'' => {
+                let quote = ch;
+                index += 1;
+                let mut text = String::new();
+                let mut closed = false;
+                while index < chars.len() {
+                    let current = chars[index];
+                    if quote == '\"' && current == '\\' {
+                        index += 1;
+                        match chars.get(index).copied() {
+                            Some('n') => text.push('\n'),
+                            Some('t') => text.push('\t'),
+                            Some('r') => text.push('\r'),
+                            Some(other) => text.push(other),
+                            None => return Err("字符串没有闭合（缺少结尾引号）".to_string()),
+                        }
+                        index += 1;
+                        continue;
+                    }
+                    if current == quote {
+                        index += 1;
+                        closed = true;
+                        break;
+                    }
+                    text.push(current);
+                    index += 1;
+                }
+                if !closed {
+                    return Err("字符串没有闭合（缺少结尾引号）".to_string());
+                }
+                out.push(text);
+            }
+            other => {
+                return Err(format!(
+                    "元素必须是带引号的字符串（遇到 {other}）；例如 link = [\"native/host.c\"]"
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn read_scalar(sc: &mut Scanner<'_>) -> Result<Value, String> {

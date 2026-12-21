@@ -76,6 +76,88 @@ pub fn is_tuple_type(node: &Node) -> bool {
     node.kind == NodeKind::Type && node.text.is_none()
 }
 
+// ---- 链接期 C ABI 的边界声明（ADR 0043 D1）----
+
+/// 边界声明的前缀修饰符：宿主提供的函数。
+///
+/// **不是保留字**：只在声明首、且紧跟 `fn` / `function` 时才是修饰符，其余位置
+/// 仍是普通标识符。判据只有 [`ffi_modifier`] 一处。
+pub const MODIFIER_EXTERN: &str = "extern";
+
+/// 边界声明的前缀修饰符：导出给宿主调用的函数。同样不是保留字。
+pub const MODIFIER_EXPORT: &str = "export";
+
+/// `extern fn` 带体 / `export fn` 缺体（ADR 0043 第一节的稳定码）。
+pub const CODE_FFI_BODY: &str = "E-FFI-BODY";
+
+/// 边界声明写错位置 / 修饰符用在非 `fn` 上（ADR 0043 第一节的稳定码）。
+pub const CODE_FFI_SIGNATURE: &str = "E-FFI-SIGNATURE";
+
+/// 一条边界声明的方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FfiModifier {
+    /// `extern fn name(…) -> R`：宿主提供实现，**没有函数体**。
+    Extern,
+    /// `export fn name(…) -> R { … }`：本模块实现，额外导出 `hn_v1_<name>`。
+    Export,
+}
+
+impl FfiModifier {
+    /// 源码里的写法（诊断文案用）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FfiModifier::Extern => MODIFIER_EXTERN,
+            FfiModifier::Export => MODIFIER_EXPORT,
+        }
+    }
+}
+
+/// 一条 `Fn` 声明上的边界修饰符；普通函数是 `None`。
+///
+/// 修饰符落成 `Fn` 的**第一个子节点**：`NodeKind::Decorator` + `text` 为
+/// `extern` / `export`。为什么复用 `Decorator` 而不新增 `NodeKind`：修饰符本来
+/// 就属于「挂在声明 / 类型上的标注」这一类，语义高亮（`semantic.rs` 的
+/// decorator 色）与修饰器同色也说得通；而新增一个 `NodeKind` 会把仓库里那批
+/// 「哪些节点算类型注解 / 算表达式 / 算声明」的清单全部要复核一遍。
+///
+/// 形状约定（下游只认这一处）：
+/// - 位置：`children[0]`（形参之前），于是 `Param` / `Type` / `Block` 的既有取法
+///   （按 kind 过滤）一字不改仍然成立；
+/// - `start` / `end` 只覆盖修饰符那一个 token，`Fn` 自己的 `start` 也指向它。
+pub fn ffi_modifier(node: &Node) -> Option<FfiModifier> {
+    if node.kind != NodeKind::Fn {
+        return None;
+    }
+    for child in &node.children {
+        if child.kind != NodeKind::Decorator {
+            continue;
+        }
+        match child.text.as_deref() {
+            Some(MODIFIER_EXTERN) => return Some(FfiModifier::Extern),
+            Some(MODIFIER_EXPORT) => return Some(FfiModifier::Export),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 函数有没有函数体（`{ … }` 或 `=> expr`）。
+///
+/// 判据与 `lower.rs` 里接口方法的 `has_body` 同一份（除形参 / 类型注解 / 修饰符
+/// 之外还有别的子节点就是有体）。`extern fn` 因此恒为 `false`。
+pub fn fn_has_body(node: &Node) -> bool {
+    node.children.iter().any(|child| {
+        !matches!(
+            child.kind,
+            NodeKind::Param
+                | NodeKind::Type
+                | NodeKind::TypeNullable
+                | NodeKind::DecoratedType
+                | NodeKind::Decorator
+        )
+    })
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Stats {
     /// let/var/const 的右值未能按表达式解析的次数
@@ -569,6 +651,21 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// 带**指定错误码**的诊断，位置与 [`Self::diag_at`] 相同（已吃过去的那个 token）。
+    ///
+    /// 边界声明的诊断码是 ADR 0043 定死的稳定码（E-FFI-BODY / E-FFI-SIGNATURE），
+    /// 不能跟着 [`Self::diag`] / [`Self::diag_at`] 落成通用的 E-SYNTAX——脚本与
+    /// 编辑器是按码分诊的。
+    fn diag_code_at(&mut self, index: usize, code: &'static str, message: impl Into<String>) {
+        let t = &self.tokens[index.min(self.tokens.len().saturating_sub(1))];
+        self.diags.push(Diag {
+            start: t.start,
+            end: t.end,
+            code,
+            message: message.into(),
+        });
+    }
+
     /// 递归下降的深度闸门。返回 false 表示已到上限：调用方必须走回退路径
     /// （返回 None 或跳过剩余输入），不能再往下递归。
     fn enter_depth(&mut self) -> bool {
@@ -732,6 +829,14 @@ impl<'a> Parser<'a> {
         if first == "expect" { return Some(self.parse_expect(start)); }
         if first == "override" { return Some(self.parse_override(start)); }
         if first == "on" && self.text_at(self.pos + 1) == "fail" { return Some(self.parse_on_fail(start)); }
+        // ADR 0043 D1：extern / export 只在声明首作修饰符，其余位置仍是普通标识符
+        // （不新增保留字）。所以只有「修饰符 + fn」才走边界声明这条路；不满足时
+        // 返回 None，原样落回下面既有的分支。
+        if matches!(first, MODIFIER_EXTERN | MODIFIER_EXPORT) {
+            if let Some(node) = self.parse_ffi_decl(start, first) {
+                return Some(node);
+            }
+        }
         if BLOCK_KEYWORDS.contains(&first) { return Some(self.parse_block_stmt(start, kind_for(first))); }
         if matches!(first, "for" | "while" | "if" | "switch") { return Some(self.parse_control(start, first)); }
         // 拼错的关键字（`fnn main() { … }` / `clas Foo { … }`）。
@@ -1040,6 +1145,58 @@ impl<'a> Parser<'a> {
         node.children = children;
         node.text = name;
         node
+    }
+
+    /// extern fn … / export fn …（ADR 0043 D1）。
+    ///
+    /// 返回 None 表示「这个位置不是边界声明」——调用方必须原样退回既有路径
+    /// （extern / export 作为普通标识符参与表达式）。
+    ///
+    /// 这里只做**语法结构**上的事：吃掉修饰符、把声明按普通 fn 解析、补上修饰符
+    /// 节点，再检查「该有体 / 不该有体」。签名与类型的闭集校验在 check::ffi_errors
+    /// （E-FFI-SIGNATURE / E-FFI-TYPE / E-FFI-NAME / E-FFI-DUP），那要用到类型名与
+    /// 声明表，不是解析器能判的。
+    fn parse_ffi_decl(&mut self, start: usize, modifier: &str) -> Option<Node> {
+        let keyword_at = self.pos + 1;
+        if !matches!(self.text_at(keyword_at), "fn" | "function") {
+            // extern class Foo / export record R 这类：修饰符用在了别的声明上。
+            // 只在「下一个词是一个声明关键字」时报这条；否则保持「它是普通标识符」，
+            // 交给既有的表达式路径 / 兜底去判。
+            if BLOCK_KEYWORDS.contains(&self.text_at(keyword_at)) {
+                let next = self.text_at(keyword_at).to_string();
+                let message = format!(
+                    "{modifier} 只能修饰 fn：边界声明写成 {modifier} fn 名字(…参数…) -> 类型（ADR 0043 D1），不能修饰 {next}"
+                );
+                self.diag_code_at(self.pos, CODE_FFI_SIGNATURE, message);
+            }
+            return None;
+        }
+        // 吃掉修饰符：parse_block_stmt 从 fn 开始，走的仍是普通函数那条路。
+        self.pos += 1;
+        let mut node = self.parse_block_stmt(start, NodeKind::Fn);
+        let marker = Node {
+            kind: NodeKind::Decorator,
+            start,
+            end: (start + 1).min(self.tokens.len()),
+            text: Some(modifier.to_string()),
+            children: Vec::new(),
+        };
+        node.children.insert(0, marker);
+        let has_body = fn_has_body(&node);
+        match modifier == MODIFIER_EXPORT {
+            // extern 声明的是宿主提供的函数：函数体只能写在宿主侧。
+            false if has_body => {
+                let message = "extern fn 不能写函数体：它声明的是宿主提供的函数，实现写在宿主侧（ADR 0043 D1）";
+                self.diag_code_at(start, CODE_FFI_BODY, message);
+            }
+            // export 导出的是这个函数自己的实现，没有体就没有可导出的东西。
+            true if !has_body => {
+                let message = "export fn 必须写函数体：导出的是这个函数自己的实现（ADR 0043 D1）";
+                self.diag_code_at(start, CODE_FFI_BODY, message);
+            }
+            _ => {}
+        }
+        Some(node)
     }
 
     /// 形参列表：解析到匹配的 ) 为止，返回 Param 节点。

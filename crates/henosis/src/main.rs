@@ -763,10 +763,16 @@ const BUILD_USAGE: &str = r#"用法: henosis build [<文件.henosis> | <包目�
                         产物是 .wasm、同名的 .mjs 加载器（Node 直接跑）和同目录的
                         index.html 浏览器演示页（须经 HTTP 打开，file:// 会被 CORS 挡）。
                         用到 Fs / Process / 时间 / Regex / Json 的程序会明确报错
+  --link=<路径>         链接一个宿主目标文件（可重复）。只接受 .c / .o / .obj /
+                        .a / .lib 的文件路径，不接受链接器选项；给了任何一个
+                        --link 就整体取代清单的 [build].link（ADR 0043 D6）
+  --lib                 产出静态库（不生成 main，源码里有 main 即错）。与 --link
+                        可同用；两者都只对 --target=native 有效（ADR 0043 D6）
   -h, --help            显示本帮助
 
 带值的选项一律写成 --name=value（等号形式），值里可以含空格与 = 以外的任何字符。
 优先级一律是：命令行显式值 > 清单 > 内建默认（0032 D6-3）。
+链接期 C ABI（ADR 0043）当前只做到解析与校验：带 extern / export 声明、--link 或 --lib 的构建会在生成前明确报 E-FFI-TARGET 失败，不会产出假成功的产物。
 
 示例:
   henosis build hello.henosis
@@ -776,6 +782,69 @@ const BUILD_USAGE: &str = r#"用法: henosis build [<文件.henosis> | <包目�
   henosis build hello.henosis --emit-llvm
   henosis build hello.henosis --emit-c --emit-llvm
 "#;
+/// `--link=` 的一个值是不是合法的宿主目标文件（ADR 0043 D6）。
+///
+/// 只收文件路径：`.c` / `.o` / `.obj` / `.a` / `.lib`。以 `-` 开头的一律拒绝——
+/// `--link=-lfoo` 等于把任意链接器参数塞进命令行（参数注入），清单也就不可移植了。
+fn ffi_link_name(value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("--link= 需要路径，例如 --link=native/host.c".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!(
+            "--link={trimmed}：只接受文件路径，不接受链接器选项（以 - 开头的参数会直接进链接命令行，ADR 0043 D6）"
+        ));
+    }
+    let extension = std::path::Path::new(trimmed)
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "c" | "o" | "obj" | "a" | "lib" => Ok(()),
+        _ => Err(format!(
+            "--link={trimmed}：只接受 .c / .o / .obj / .a / .lib（实际后缀是 {extension:?}）"
+        )),
+    }
+}
+
+/// 构建最终用哪一份 `--link` 清单（ADR 0043 D6）。
+///
+/// **CLI 一旦给出任何一个 `--link`，就整体取代清单的 `[build].link`**（沿用 0032 D6-3：
+/// CLI > 清单，不隐式合并）。清单里的路径相对清单目录，这里原样带出——解析留给
+/// 真正要链接的那一层（当前生成未实现，见 [`henosis::ir::abi::CODEGEN_UNIMPLEMENTED`]）。
+fn ffi_link_list(
+    link_given: bool,
+    cli: &[String],
+    manifest: Option<&henosis::manifest::Manifest>,
+) -> Result<Vec<String>, String> {
+    if link_given {
+        return Ok(cli.to_vec());
+    }
+    let Some(manifest) = manifest else {
+        return Ok(Vec::new());
+    };
+    for entry in &manifest.build.link {
+        ffi_link_name(entry).map_err(|message| format!("清单 [build].link：{message}"))?;
+    }
+    Ok(manifest.build.link.clone())
+}
+
+/// 解释器的 FFI 门（ADR 0043 D7）：含 `extern fn` 的程序不能 `run`。
+///
+/// 判据只有 `check::has_extern` 一份。必须放在**运行之前**：extern 没有函数体，
+/// 放它过去的话调用点会在运行期才炸（更糟的是空函数体被静默跑过、返回默认值）。
+fn reject_ffi_in_interpreter(src: &str) -> Option<ExitCode> {
+    let parsed = henosis::parser::parse(src);
+    if !henosis::check::has_extern(&parsed.root) {
+        return None;
+    }
+    eprintln!(
+        "E-FFI-TARGET: 这个程序声明了 extern fn，而解释器没有宿主符号：`henosis run` 不能运行它（ADR 0043 D7）"
+    );
+    eprintln!("边界函数只在原生链接构建里可用（henosis build --link=…）；`henosis check` 仍可校验签名。");
+    Some(ExitCode::from(1))
+}
 fn run_build(args: &[String]) -> ExitCode {
     // 参数解析规则（2026-11-25 统一）：
     // - 源文件是唯一的非选项位置参数，选项写在文件前后都行；
@@ -798,6 +867,11 @@ fn run_build(args: &[String]) -> ExitCode {
     let mut jobs: u32 = MAX_SUPPORTED_JOBS;
     let mut jobs_given = false;
     let mut target_kind = TargetKind::Native;
+    // 链接期 C ABI（ADR 0043 D6）：`--link=` 可重复，`--lib` 是开关。
+    // 两者都**只**在 `--target=native` 上有意义（WASM 一律拒绝，见后面的门）。
+    let mut link_cli: Vec<String> = Vec::new();
+    let mut link_given = false;
+    let mut lib = false;
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -847,6 +921,25 @@ fn run_build(args: &[String]) -> ExitCode {
                         return ExitCode::from(2);
                     }
                 }
+            }
+            "--lib" => lib = true,
+            other if other.starts_with("--link=") => {
+                let value = &other["--link=".len()..];
+                match ffi_link_name(value) {
+                    Ok(()) => {
+                        link_given = true;
+                        link_cli.push(value.to_string());
+                    }
+                    Err(message) => {
+                        eprintln!("{message}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--link" => {
+                eprintln!("--link 需要写成等号形式，例如 --link=native/host.c");
+                eprint!("{BUILD_USAGE}");
+                return ExitCode::from(2);
             }
             other if other.starts_with("--target=") => {
                 match &other["--target=".len()..] {
@@ -940,6 +1033,35 @@ fn run_build(args: &[String]) -> ExitCode {
     // 放行会让「结构还在、只缺一块」的兜底（`let x: Integer =`）一路生成出可执行文件。
     if let Some(code) = reject_static_errors(&src) {
         return code;
+    }
+    // 链接期 C ABI（ADR 0043 D6 / D7）：`--link` / `--lib` 与任何边界声明目前都只做到
+    // 「解析 + 校验」。生成这一层没落地之前**明确失败**：不产出「看起来成功」的产物，
+    // 也不允许「只有 C 后端能 extern」这种静默缺口（ADR 0043 第七节要求两个原生后端
+    // 实现同一 ABI，不支持就报 E-FFI-TARGET）。
+    let ffi_parsed = henosis::parser::parse(&src);
+    let has_ffi = henosis::check::has_ffi(&ffi_parsed.root);
+    let links = match ffi_link_list(link_given, &link_cli, target.manifest.as_ref()) {
+        Ok(links) => links,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(2);
+        }
+    };
+    if target_kind == TargetKind::Wasm && (has_ffi || !links.is_empty() || lib) {
+        eprintln!(
+            "E-FFI-TARGET: --target=wasm 一律拒绝链接期 C ABI：extern / export 声明、--link 与 --lib 在 WASM 上都没有实现（ADR 0043 D7；WASM 的线性内存 / import 名 / 分配器 ABI 另立 ADR）"
+        );
+        return ExitCode::from(1);
+    }
+    if lib && ffi_parsed.root.children.iter().any(henosis::check::is_entry_main) {
+        eprintln!(
+            "E-FFI-SIGNATURE: --lib 产出的是静态库，不能带 main：源码里存在 fn main()（ADR 0043 D6）"
+        );
+        return ExitCode::from(1);
+    }
+    if lib || !links.is_empty() || has_ffi {
+        eprintln!("{}", henosis::ir::abi::CODEGEN_UNIMPLEMENTED);
+        return ExitCode::from(1);
     }
     warn_undefined_extends(&src);
     let opt_level = effective_opt(opt_cli.as_deref(), target.manifest.as_ref());
@@ -1897,6 +2019,22 @@ fn run_program(args: &[String]) -> ExitCode {
         reject_static_errors(&src)
     };
     if let Some(code) = static_gate {
+        return code;
+    }
+    // ADR 0043 D7：含 extern 的程序必须在运行**之前**明确失败。
+    //
+    // 这里与上面同一个输入口径（多文件先拼成一份），判据只有 `check::has_extern`；
+    // 放在静态门之后是为了让 E-FFI-* / 其它静态错误先报出来——签名错了先说签名。
+    let interpreter_src = if units.len() > 1 {
+        units
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        src.clone()
+    };
+    if let Some(code) = reject_ffi_in_interpreter(&interpreter_src) {
         return code;
     }
     // 多文件走 run_modules（依赖在前、入口最后，末尾调 main）；单文件仍走 run——
