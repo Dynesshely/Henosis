@@ -1518,8 +1518,9 @@ mod tests {
 /// 两个原生后端（C / LLVM）必须用同一份映射表：`extern` 的名字不加前缀、
 /// `export` 的符号是 `hn_v1_<名字>`、类型按 `hn_text` / `hn_val` / 标量展开。
 ///
-/// **生成路径**在 C 后端已落地（`ir_to_c` 的 `ffi_*` 与 `cbackend_runtime.c` 的
-/// `#ifdef HENOSIS_FFI` 块）；LLVM 后端对边界声明仍由 `E-FFI-TARGET` 明确拒绝。
+/// **生成路径两个原生后端都已落地**：C 后端在 `ir_to_c` 的 `ffi_*` 与
+/// `cbackend_runtime.c` 的 `#ifdef HENOSIS_FFI` 块；LLVM 后端在 `ir_to_llvm` 的
+/// `prepare_ffi` / `hn_v1_*` 包装（`b495330` 起，`--lib` 仍明确拒绝）。
 /// [`CODEGEN_UNIMPLEMENTED`] 是那一层落地**之前**的拒绝文案，现在只作为历史与
 /// 外部引用的载荷保留，`henosis build` 不再发出它。
 pub mod abi {

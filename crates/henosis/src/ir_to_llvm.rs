@@ -202,7 +202,8 @@ pub fn compile_with_mem_probe(mir: &Mir) -> Result<String, String> {
 /// `Bytes?` / `Result<Bytes, _>` / `List<Bytes>` / `Map<_, Bytes>`（任意深度）。
 ///
 /// 与 `ir_to_c::reject_bytes_for_llvm` 的区别是它把**所有** Bytes 都拒掉——那扇门
-/// 在 `%hi_bytes` 落地后必须由这一份更窄的判据取代。C 后端不受这扇门影响。
+/// 在 `%hi_bytes` 落地后由这一份更窄的判据取代：旧门**不再被调用**，只作为历史对照
+/// 留着（见 `ir_to_c::reject_bytes_for_llvm` 的文档）。C 后端不受这扇门影响。
 pub fn reject_unsupported_bytes_shapes(mir: &Mir) -> Result<(), String> {
     const CODE: &str = "E-BYTES-TARGET";
     fn nested(ty: &Ty) -> bool {
@@ -4614,9 +4615,6 @@ impl<'a> Generator<'a> {
                 Ok((if *flag { "1" } else { "0" }.to_string(), "i32".to_string()))
             }
             Value::Literal(Literal::Text(text)) => Ok(self.emit_text_value(text)),
-            // 字节串（ADR 0044 D2）：LLVM 后端在 P0 **不发射** Bytes——见
-            // `ir_to_c::reject_bytes_for_llvm`。这里显式报稳定码，绝不落成
-            // `i8*`（那会让 `b"ab"` 变成一个以 NUL 结尾的 C 字符串，静默错值）。
             // 字节串（ADR 0044 D2）：静态只读数据 + `%hi_bytes { len, data }`。
             // 二进制字节写进模块级 `[N x i8]` 常量，不走 C 字符串语义。
             Value::Literal(Literal::Bytes(bytes)) => Ok(self.emit_bytes_value(bytes)),
@@ -17606,7 +17604,9 @@ impl<'a> Generator<'a> {
             Value::Literal(Literal::Int(_)) => Some("i64".to_string()),
             Value::Literal(Literal::Float(_)) => Some("double".to_string()),
             Value::Literal(Literal::Text(_)) => Some("i8*".to_string()),
-            // Bytes：P0 由 `reject_bytes_for_llvm` 在入口拒绝，这里不猜类型
+            // Bytes：静态聚合 `%hi_bytes { i64, i8* }`（ADR 0044 D2），与 C 的 `hi_bytes`
+            // 逐字段一致；嵌套形状由 `reject_unsupported_bytes_shapes` 在入口拒绝，
+            // 走到这里的一定是裸 Bytes。
             Value::Literal(Literal::Bytes(_)) => Some("%hi_bytes".to_string()),
             Value::Literal(Literal::Null) => None,
             // 比较 / 逻辑：语言层恒为 Boolean（与 `ir_to_c::op_yields_bool` 同一张表）。
@@ -19669,7 +19669,7 @@ fn map_entry_value_ty(generator: &Generator<'_>, value: &Value) -> Option<Ty> {
             Value::Literal(Literal::Int(_)) => Some(Ty::Int),
             Value::Literal(Literal::Float(_)) => Some(Ty::Num),
             Value::Literal(Literal::Text(_)) => Some(Ty::Text),
-            // 字节串字面量的静态类型（P0 在入口即被 `reject_bytes_for_llvm` 拒绝）
+            // 字节串字面量的静态类型（裸 Bytes 可用；嵌套形状由入口闸门拒绝）
             Value::Literal(Literal::Bytes(_)) => Some(Ty::Bytes),
             Value::Literal(Literal::Bool(_)) => Some(Ty::Bool),
             // n10：entry 值是嵌套 Map 字面量 → 它的类型是 Map<Text, 内层 V>。

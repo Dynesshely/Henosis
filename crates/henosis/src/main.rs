@@ -815,7 +815,8 @@ fn ffi_link_name(value: &str) -> Result<(), String> {
 ///
 /// **CLI 一旦给出任何一个 `--link`，就整体取代清单的 `[build].link`**（沿用 0032 D6-3：
 /// CLI > 清单，不隐式合并）。清单里的路径相对清单目录，这里原样带出——解析留给
-/// 真正要链接的那一层（C 后端原样追加到编译器命令行；LLVM 一侧仍由 E-FFI-TARGET 拒绝）。
+/// 真正要链接的那一层（C 与 LLVM 两个原生后端都原样追加到编译器命令行；WASM 侧由
+/// E-FFI-TARGET 明确拒绝）。
 fn ffi_link_list(
     link_given: bool,
     cli: &[String],
@@ -1062,8 +1063,8 @@ fn run_build(args: &[String]) -> ExitCode {
         );
         return ExitCode::from(1);
     }
-    // C 后端已实现最小形状（ADR 0043）：extern 声明 + shim、export 的 hn_v1_ 包装、
-    // --link 真进链接命令、--lib 出静态库。LLVM 一侧仍是 E-FFI-TARGET（见下面的门）。
+    // 两个原生后端都实现同一套最小形状（ADR 0043）：extern 声明 + shim、export 的
+    // hn_v1_ 包装、--link 真进链接命令、--lib 出静态库（LLVM 的 --lib 仍明确拒绝，见下面的门）。
     warn_undefined_extends(&src);
     let opt_level = effective_opt(opt_cli.as_deref(), target.manifest.as_ref());
     // 清单的 [build].backend = "llvm" 等同于 --emit-llvm（CLI 优先：--emit-c 可以把它压回去）。

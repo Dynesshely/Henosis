@@ -384,16 +384,17 @@ pub(crate) fn reject_unsupported_nullable_containers(mir: &Mir) -> Result<(), St
     Ok(())
 }
 
-/// ADR 0044 的 P0 边界：**LLVM 后端不发射 Bytes**。
+/// **历史闸门（ADR 0044 P0）**：`0143cf9` 之前，LLVM 后端不发射任何 Bytes。
 ///
-/// 为什么先拒绝而不是硬发：`%hi_bytes` 要新的聚合 ABI、切片 / 相等 / 打印的运行时入口，
+/// 当时先拒绝而不是硬发，是因为 `%hi_bytes` 要新的聚合 ABI、切片 / 相等 / 打印的运行时入口，
 /// 以及两个后端逐字段一致的类型定义；半成品留下的不是"少个功能"，而是
 /// **静默错值**（把 `b"ab"` 当 `i8*` 会得到以 NUL 结尾的 C 字符串）。
 /// 因此与 ADR 第九节对 WASM 的处置同一条口径：给稳定码 `E-BYTES-TARGET`，明确拒绝。
 ///
-/// 判据覆盖**声明事实**（槽 / 全局 / 形参 / 返回 / 字段 / 局部声明）与字面量本身；
-/// 字面量那条在 `ir_to_llvm::emit_value` 里另有一次明确报错（覆盖不落槽的临时值）。
-/// **C 后端不受此限制**（那里已经落地 `hi_bytes`）。
+/// **现状（`0143cf9` 起）：本函数不再被调用。** 裸 Bytes 在 LLVM 后端已经落地，
+/// 只剩没有原生表示的嵌套形状要拒——那由更窄的 `ir_to_llvm::reject_unsupported_bytes_shapes`
+/// 负责。这里保留原文案只作历史对照与回退参考，不要新接调用点（接上就等于把已实现的
+/// Bytes 又整片拒掉）。**C 后端从来不受此限制**（那里早已落地 `hi_bytes`）。
 pub fn reject_bytes_for_llvm(mir: &Mir) -> Result<(), String> {
     const CODE: &str = "E-BYTES-TARGET";
     fn has_bytes(ty: &Ty) -> bool {
