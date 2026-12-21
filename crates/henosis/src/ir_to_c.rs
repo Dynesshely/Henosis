@@ -3120,6 +3120,21 @@ impl Generator {
                 {
                     self.slot_types.insert(slot.0, ty);
                 }
+                // `let r = make()`（无注解）：MIR 的槽类型不一定带着结果载荷信息，
+                // 按初值（函数返回）的静态类型补一次「Ok 载荷是记录」。
+                if self
+                    .slot_types
+                    .get(&slot.0)
+                    .is_some_and(|ty| ty.as_str() == "hi_result")
+                {
+                    if let Some(record) = init
+                        .as_ref()
+                        .and_then(|init| self.value_static_ty(init))
+                        .and_then(|ty| self.record_result_target(&ty))
+                    {
+                        self.slot_record_result.insert(slot.0, record);
+                    }
+                }
                 self.names.insert(slot.0, name.clone());
                 self.record_map_value(*slot, mir);
                 self.note_record_list_element(*slot, mir, init.as_ref());
@@ -3348,6 +3363,22 @@ impl Generator {
                         self.slot_types.insert(slot.0, ty);
                     }
                 }
+                // 顶层 `let r = make()`（无注解）同样按初值的静态类型补一次
+                // 「Ok 载荷是记录」：`GlobalVar.ty` 在无注解时是下降期按初值形状
+                // 补出来的，未必写着 `Result<记录, …>`。
+                if !self.declared.contains(&slot.0)
+                    && self
+                        .slot_types
+                        .get(&slot.0)
+                        .is_some_and(|ty| ty.as_str() == "hi_result")
+                {
+                    if let Some(record) = self
+                        .value_static_ty(value)
+                        .and_then(|ty| self.record_result_target(&ty))
+                    {
+                        self.slot_record_result.insert(slot.0, record);
+                    }
+                }
                 self.record_map_value(*slot, mir);
                 self.note_record_list_element(*slot, mir, Some(value));
                 self.note_value_kind(*slot, value);
@@ -3519,16 +3550,33 @@ impl Generator {
                 // clang 报 incompatible type —— 那是「C 侧生成错类型」的来源。
                 let (holder_ty, element_ty) =
                     match self.value_ctype_opt(iterable).as_deref() {
-                        Some("hi_slist") => ("hi_slist", "const char*"),
-                        // 值槽列表（List<Number> / List<Boolean>）与记录列表的元素不是
-                        // 裸载荷：前者要按 V 拆箱、后者是 void* 再转记录指针。这一批
-                        // 还没接上，明确报错——不能生成一个必错的 C 声明。
-                        Some(other @ ("hi_vlist" | "hi_rlist")) => {
-                            return Err(format!(
-                                "ir_to_c 的 for 还不支持 {other} 迭代（只支持整数列表 / 字符串列表 / 条目流）"
-                            ))
+                        Some("hi_slist") => ("hi_slist", "const char*".to_string()),
+                        // 记录列表（`hi_rlist`）：元素是**指向堆上记录副本的指针**，
+                        // 元素类型只在声明处登记；`for x in xs` 取出来要按它解引用。
+                        Some("hi_rlist") => {
+                            let element = self
+                                .rlist_element_ctype_of_value(iterable)
+                                .ok_or_else(|| {
+                                    "ir_to_c 的 for 无法确定这个记录列表的元素类型（只登记在声明处）：\
+                                     请把列表落到带类型标注的变量上（`let xs: List<记录> = …`），\
+                                     或直接迭代列表字面量"
+                                        .to_string()
+                                })?;
+                            ("hi_rlist", element)
                         }
-                        _ => ("hi_ilist", "hi_int"),
+                        // 值槽列表（`List<Number>` / `List<Boolean>`）：元素是带标签的
+                        // `hi_val`，要按声明处的 V 拆箱成裸载荷。
+                        Some("hi_vlist") => {
+                            let element = self
+                                .vlist_element_ctype_of_value(iterable)
+                                .ok_or_else(|| {
+                                    "ir_to_c 的 for 无法确定这个值槽列表的元素类型（V 只登记在声明处）：\
+                                     请给列表写上元素类型（`List<Number>` / `List<Boolean>`）"
+                                        .to_string()
+                                })?;
+                            ("hi_vlist", element)
+                        }
+                        _ => ("hi_ilist", "hi_int".to_string()),
                     };
                 // 接收者先落到临时量上：后面要用 `<recv>.len` 与 `<recv>.items[i]`，
                 // 而且旧路径对表达式 iterable 也是先落临时量（`hi_ilist hi_t8 = xs;`）。
@@ -3561,10 +3609,28 @@ impl Generator {
                 // 绑定槽的类型跟着**元素类型**走：字符串列表的元素是 `const char*`，
                 // 后面 `print(x)` / `x + "!"` 都靠这个登记选对打印器与拼接。
                 self.slot_types
-                    .insert(item_slot_id.0, element_ty.to_string());
-                self.line(format!(
-                    "{element_ty} {item_name} = {receiver}.items[{counter}];"
-                ));
+                    .insert(item_slot_id.0, element_ty.clone());
+                let item_decl = match holder_ty {
+                    // 记录 / Map / Json 元素共用 `hi_rlist`（`void **`）：记录与 Map
+                    // 是装箱的（要解引用），Json 句柄不装箱（见 `emit_place` 的同一条判据）。
+                    "hi_rlist" => {
+                        let fetched = format!("hi_rlist_get({receiver}, {counter})");
+                        if element_ty == "hi_json*" {
+                            format!("hi_json *{item_name} = (hi_json *){fetched};")
+                        } else {
+                            format!("{element_ty} {item_name} = *({element_ty} *){fetched};")
+                        }
+                    }
+                    // 值槽列表：按声明处的 V 拆箱（`hi_val_number_of` 等，与下标读取同源）。
+                    "hi_vlist" => {
+                        let unbox = Self::vlist_unbox_of(&element_ty)?;
+                        format!(
+                            "{element_ty} {item_name} = {unbox}(&{receiver}.items[{counter}]);"
+                        )
+                    }
+                    _ => format!("{element_ty} {item_name} = {receiver}.items[{counter}];"),
+                };
+                self.line(item_decl);
                 self.line("{");
                 self.indent += 1;
                 self.emit_block(body, mir)?;
@@ -3841,7 +3907,21 @@ impl Generator {
                 Ok(())
             }
             Stmt::While { cond, body, .. } => {
-                let cond = self.emit_value(cond)?;
+                // 条件里的**前置语句**必须每轮重算。C 的 `while (cond)` 只求值
+                // 条件表达式一次，而 `emit_value` 可能把「函数调用落临时槽」或
+                // `?` 的临时声明写成前置行——那些行以前直接发在 `while` **之前**，
+                // 于是 `while peek(cur.state).kind == "op"` 里的 `peek(...)` 只调用
+                // 一次，循环条件永远停在第一次的值上（静默错值；LLVM 侧前置语句
+                // 在循环头块里，每轮都会重算）。这里用 GNU 语句表达式把前置语句
+                // 包进条件表达式，语义与 LLVM 对齐。
+                let start = self.lines.len();
+                let cond_code = self.emit_value(cond)?;
+                let prelude: Vec<String> = self.lines.drain(start..).collect();
+                let cond = if prelude.is_empty() {
+                    cond_code
+                } else {
+                    format!("({{ {} {}; }})", prelude.join("\n"), cond_code)
+                };
                 self.line(format!("while ({cond}) {{"));
                 self.indent += 1;
                 // 旧路径把循环体的 Block **整体**再包一层 `{ }`（它把 Block 当语句发射）。
@@ -4910,6 +4990,19 @@ impl Generator {
                             if let Some(init) = init {
                                 if Self::is_duration_parse_call(init) {
                                     self.slot_duration_result.insert(slot.0);
+                                }
+                                // `?` 的临时槽：`lower_try` 写的是占位名 `Ty::Named("Result")`，
+                                // 真实载荷只在初值（被传播的那次调用）的静态类型上。
+                                // 登记「Ok 载荷是记录」之后，`t.value` 才会从 `.obj` 解箱
+                                // （否则记录会被当成 `hi_int` 读）。只对 `hi_result` 登记：
+                                // 别的结果聚合没有 `obj` 字段。
+                                if ctype == "hi_result" {
+                                    if let Some(record) = self
+                                        .value_static_ty(init)
+                                        .and_then(|ty| self.record_result_target(&ty))
+                                    {
+                                        self.slot_record_result.insert(slot.0, record);
+                                    }
                                 }
                             }
                             // 可空目标：初值落成聚合（与普通 `Stmt::Decl` 同一份转换）。
@@ -6126,11 +6219,18 @@ impl Generator {
                     None
                 };
                 let payload = widened_payload.unwrap_or(payload);
-                // `Ok(记录)` 的载荷不能塞进 `hi_int value`：那会生成
+                // `Ok(记录)` / `Err(记录)` 的载荷不能塞进标量字段：那会生成
                 // `(hi_result){ 0, (Order){…}, 0 }`——clang 直接报
                 // 「initializing 'hi_int' with an expression of incompatible type 'Order'」。
-                // 记录载荷要拷进句柄表管理的一块存储，`obj` 槽指向它（旧路径同形）。
-                if is_err == 0 {
+                // 记录载荷（成功与失败都一样）要拷进句柄表管理的一块存储，`obj`
+                // 槽指向它（旧路径的 Ok(记录) 同形）。只有 `hi_result` 有 `obj` 字段；
+                // 别的结果聚合没有记录载荷的位置，保持原来的构造路径。
+                let record_aggregate = self
+                    .current_return
+                    .as_deref()
+                    .filter(|ty| Self::is_result_type(ty))
+                    .unwrap_or("hi_result");
+                if record_aggregate == "hi_result" {
                     let payload_ty = args
                         .first()
                         .and_then(|arg| self.value_ctype_opt(&arg.value));
@@ -6139,7 +6239,7 @@ impl Generator {
                             self.used_native = true;
                             let holder = self.fresh_temp();
                             return Ok(format!(
-                                "({{ {ctype} {holder} = {payload}; (hi_result){{ 0, 0, 0, hi_result_record_box(&{holder}, sizeof({ctype})) }}; }})"
+                                "({{ {ctype} {holder} = {payload}; (hi_result){{ .is_err = {is_err}, .obj = hi_result_record_box(&{holder}, sizeof({ctype})) }}; }})"
                             ));
                         }
                     }
@@ -7944,19 +8044,66 @@ impl Generator {
         let crate::ir::Ty::Result(ok, err) = ty else {
             return None;
         };
-        let crate::ir::Ty::Named(err_name) = &**err else {
-            return None;
-        };
-        if err_name != "JsonError" {
-            return None;
-        }
         let crate::ir::Ty::Named(record) = &**ok else {
             return None;
         };
         if !self.record_layouts.iter().any(|(name, _)| name == record) {
             return None;
         }
+        // **Err 载荷三种可表示形态**（不能只看 `JsonError`——那是历史缺口）：
+        //   - `JsonError`：失败对象是 `hi_json_error`，同样在 `.obj` 里；
+        //   - `Text`：错误文本在 `.error`；
+        //   - 用户记录：与 Ok 记录同一条装箱协议，`Err(e)` 也放 `.obj`。
+        // 其余错误载荷（List / Map / Number …）在这套 `hi_result` 里没有位置，
+        // 明确退回旧行为（由后续路径报错），**不**假装支持。
+        let err_supported = match &**err {
+            crate::ir::Ty::Text => true,
+            crate::ir::Ty::Named(name) => {
+                name == "JsonError" || self.record_layouts.iter().any(|(known, _)| known == name)
+            }
+            _ => false,
+        };
+        if !err_supported {
+            return None;
+        }
         Some(record.clone())
+    }
+
+    /// `Result<_, Err>` 的 Err 载荷是**用户记录**时返回记录名。
+    ///
+    /// 只在聚合本身是 `hi_result` 时成立：别的结果聚合（`hi_str_result` /
+    /// `hi_dt_result` …）没有 `.obj` 字段，装不下记录。`JsonError` 不在这里
+    /// （它走 `.obj` 里的 `hi_json_error`，与记录是两种不同的绑定形态）。
+    ///
+    /// 与 `ir_to_llvm::error_record_name` 是同一个判据的两种输出形式。
+    fn result_err_record(&self, ty: &crate::ir::Ty) -> Option<String> {
+        let crate::ir::Ty::Result(ok, err) = ty else {
+            return None;
+        };
+        if self.result_ctype_of(ok, err) != "hi_result" {
+            return None;
+        }
+        let crate::ir::Ty::Named(name) = &**err else {
+            return None;
+        };
+        if name == "JsonError" {
+            return None;
+        }
+        if self.record_layouts.iter().any(|(known, _)| known == name) {
+            Some(name.clone())
+        } else {
+            None
+        }
+    }
+
+    /// 一个位置承载 `Result<记录, …>` 时，它的 Ok 记录名（记录在聚合的 `.obj` 里）。
+    ///
+    /// 只认槽：字段 / 下标位置没有登记处，硬推就是猜。
+    fn record_result_record_of(&self, place: &Place) -> Option<String> {
+        match place {
+            Place::Slot(slot) => self.slot_record_result.get(&slot.0).cloned(),
+            _ => None,
+        }
     }
 
     /// 初值是「`Json.parse(一个实参)`」的表达式吗？是就返回那个文本实参的槽位。
@@ -8670,6 +8817,14 @@ impl Generator {
         let Place::Field(base, name) = place else {
             return None;
         };
+        // `Result<记录, …>.value`：语言层的载荷类型就是那个记录（C 里在 `.obj`）。
+        // 缺这一支时 `make()?.id` 的嵌套字段链取不到静态类型，嵌套列表闸门等
+        // 「按声明判」的路径会把它当成未知。
+        if name == "value" {
+            if let Some(record) = self.record_result_record_of(base) {
+                return Some(crate::ir::Ty::Named(record));
+            }
+        }
         // **基座不是槽**（`o.inner.xss`：基座是另一个字段读取）：用
         // `place_static_ty` 取语义类型 → `Ty::Named(记录名)` 再查字段。
         // 以前这里直接 `None`，于是嵌套字段链的静态 Ty 拿不到 → 闸门放行 →
@@ -10537,6 +10692,12 @@ impl Generator {
     ///
     /// 其余一律走 `result_payload_ctype`（聚合名本身已经带着载荷的那一族）。
     fn result_value_ctype(&self, base: &Place, base_ty: &str) -> String {
+        // Ok 载荷是**用户记录**时，`.value` 不是记录本身：记录在 `.obj` 里
+        // （`hi_result_record_box` 装箱的那块）。判据是声明处登记的记录名——
+        // `?` 也是从这里取载荷（`lower_try` 固定写成 `t.value`）。
+        if let Some(record) = self.record_result_record_of(base) {
+            return record;
+        }
         // 只有 `hi_result` 需要细化：别的聚合（`hi_dt_result` / `hi_json_result` …）
         // 的字段类型就写在结构体上，读出来天然是对的。
         if base_ty == "hi_result" {
@@ -10775,14 +10936,37 @@ impl Generator {
             };
             return Ok(Some(line));
         }
+        let is_err = matches!(
+            pattern,
+            crate::ir::Pattern::Variant { name, .. } if name == "Err"
+        );
+        // **Err 载荷是用户记录**：与 Ok 记录同一条装箱协议（`hi_result.obj`）。
+        // 这一支必须排在 `record_ok` 之前——`Result<记录, 记录错误>` 的 Ok 侧
+        // 也是记录，只看 `record_ok` 会把 Err 当成 `JsonError` / 文本读。
+        if is_err {
+            if let Some(err_record) = ok_ty.and_then(|ty| self.result_err_record(ty)) {
+                self.slot_types.insert(slot.0, err_record.clone());
+                return Ok(Some(format!(
+                    "{err_record} {name} = *({err_record} *)({binder}.obj);"
+                )));
+            }
+        }
         if let Some(record) = record_ok {
-            let is_err = matches!(
-                pattern,
-                crate::ir::Pattern::Variant { name, .. } if name == "Err"
-            );
             return Ok(Some(if is_err {
-                self.slot_types.insert(slot.0, "hi_json_error".to_string());
-                format!("hi_json_error {name} = *(hi_json_error *)({binder}.obj);")
+                // `Result<记录, JsonError>` 的失败对象是 `hi_json_error`（也在 `.obj`）；
+                // `Result<记录, Text>` 等其余形态的错误文本在 `.error`。
+                let json_error = matches!(
+                    ok_ty,
+                    Some(crate::ir::Ty::Result(_, err))
+                        if matches!(&**err, crate::ir::Ty::Named(name) if name == "JsonError")
+                );
+                if json_error {
+                    self.slot_types.insert(slot.0, "hi_json_error".to_string());
+                    format!("hi_json_error {name} = *(hi_json_error *)({binder}.obj);")
+                } else {
+                    self.slot_types.insert(slot.0, "const char*".to_string());
+                    format!("const char* {name} = {binder}.error;")
+                }
             } else {
                 self.slot_types.insert(slot.0, record.to_string());
                 format!("{record} {name} = *({record} *)({binder}.obj);")
@@ -12867,6 +13051,57 @@ impl Generator {
         }
     }
 
+    /// 一个**迭代源值**是记录列表（`hi_rlist`）时，元素的 C 值类型。
+    ///
+    /// 与 `index_element_ctype` 同一条判据，只是入口从 `Place` 放宽到 `Value`：
+    /// `for x in xs` 的 `xs` 可能是槽、字段、下标或函数调用。三条来源都只认
+    /// **声明事实**（槽表 / 字段声明 / 函数返回标注），拿不到就 `None`。
+    fn rlist_element_ctype_of_value(&self, value: &Value) -> Option<String> {
+        match value {
+            Value::Load(place) | Value::Field(place) | Value::Index(place) => {
+                self.index_element_ctype(place)
+            }
+            Value::List {
+                items: crate::ir::ListInit::Items(items),
+                ..
+            } => {
+                let key = self.rlist_print_key_of_literal(items)?;
+                Self::rlist_element_ctype_of_key(&key)
+            }
+            _ => {
+                let ty = self.value_static_ty(value)?;
+                let crate::ir::Ty::List(inner) = ty else {
+                    return None;
+                };
+                let key = self.rlist_printer_key_of_ty(&inner)?;
+                Self::rlist_element_ctype_of_key(&key)
+            }
+        }
+    }
+
+    /// 一个**迭代源值**是值槽列表（`hi_vlist`）时，元素的**载荷** C 类型。
+    ///
+    /// 与 `vlist_element_ctype_of` 同一优先级：发射期登记表 → MIR 声明类型；
+    /// 列表字面量按 `list_kind`（与 `emit_list` 实际发出的容器同一判据）。
+    fn vlist_element_ctype_of_value(&self, value: &Value) -> Option<String> {
+        match value {
+            Value::Load(place) | Value::Field(place) | Value::Index(place) => {
+                self.vlist_element_ctype_of(place)
+            }
+            Value::List { items, .. } => match self.list_kind(items) {
+                ListKind::Values(value_ty) => Some(value_ty),
+                _ => None,
+            },
+            _ => {
+                let ty = self.value_static_ty(value)?;
+                let crate::ir::Ty::List(inner) = ty else {
+                    return None;
+                };
+                self.map_value_ctype_of_ty(&inner)
+            }
+        }
+    }
+
     /// `xs[i]` 是 `hi_vlist` 的元素时，交出 (容器表达式, 下标表达式)。
     ///
     /// 打印 / 插值**不能**走解箱后的载荷：解箱按声明的 V 选函数，而拓宽后的
@@ -14094,6 +14329,16 @@ impl Generator {
                     other if name == "length" => self.place_ctype(other),
                     _ => None,
                 };
+                // `Result<记录, …>` 的 Ok 载荷在 `.obj` 里，**不在 `.value`**。
+                // `lower_try` 把 `expr?` 固定降成 `t.value`，所以这里是唯一能把
+                // 「取 Ok 载荷」重定向到记录的地方。`record_result_record_of` 只认
+                // 登记过的槽（声明 / `?` 临时槽），拿不到就保持原来的 `.value` 读法。
+                if name == "value" {
+                    if let Some(record) = self.record_result_record_of(base) {
+                        let base = self.emit_place(base)?;
+                        return Ok(format!("(*({record} *)({base}.obj))"));
+                    }
+                }
                 // `MapEntry`：`entry.key` 是普通字段；`entry.value` 是 hi_val 值槽，
                 // 要按 V 拆箱（外层再取字段 `entry.value.name` 也走这里）。
                 if base_ty.as_deref() == Some("MapEntry") {
