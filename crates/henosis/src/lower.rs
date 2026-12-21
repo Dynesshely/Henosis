@@ -1039,6 +1039,7 @@ impl<'a> Lowerer<'a> {
                 },
                 by_ref_params: Vec::new(),
                 ffi: None,
+                ffi_symbol: None,
                 origin: Origin::default(),
             });
         }
@@ -2135,6 +2136,10 @@ impl<'a> Lowerer<'a> {
             _ => self.lower_fn_body(node)?,
         };
         self.pop_scope();
+        // ADR 0043 D2：边界符号必须与**源码里写的名字**一致，而 `name` 下面会被
+        // `overloads` 换成 mangling 名、之后还要被 `encode_mir_names` 编码一次
+        // （`host_add` → `host__add`）。宿主侧只认源码名，所以在这里留一份未编码的。
+        let ffi_symbol = ffi.map(|_| name.clone());
         // 重载函数在产物里的名字是 mangling 后的唯一名（`show__1_Integer`）；
         // 单条声明保持原名。这张表与两个原生后端用的是同一份 `Overloads`。
         let name = self
@@ -2152,6 +2157,7 @@ impl<'a> Lowerer<'a> {
                 crate::parser::FfiModifier::Extern => crate::ir::FfiRole::Extern,
                 crate::parser::FfiModifier::Export => crate::ir::FfiRole::Export,
             }),
+            ffi_symbol,
             origin: self.origin_of(node),
         })
     }

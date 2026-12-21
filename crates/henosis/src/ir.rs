@@ -632,6 +632,13 @@ pub struct Function {
     /// `extern` 的函数体恒为空——实现由宿主提供；调用点照常按 `Callee::Function`
     /// 解析，生成侧据这个字段决定「发定义」还是「发声明」。
     pub ffi: Option<FfiRole>,
+    /// 边界符号的**源码名**（ADR 0043 D2：extern 用源码里的原名、export 用 `hn_v1_<原名>`）。
+    ///
+    /// 为什么不能直接用 `name`：`lower::encode_mir_names` 会把用户标识符编码一次
+    /// （`host_add` → `host__add`），那一份是**产物内部**符号。宿主侧的符号必须与
+    /// 用户源码里写的名字一致，否则 `--link` 的宿主实现按源码名写就成了「未定义符号」。
+    /// 于是边界角色另存一份未编码的名字；非边界函数恒为 `None`。
+    pub ffi_symbol: Option<String>,
     pub origin: Origin,
 }
 
@@ -1400,6 +1407,7 @@ mod tests {
                 body: Block::default(),
                 by_ref_params: Vec::new(),
                 ffi: None,
+                ffi_symbol: None,
                 origin: Origin::default(),
             }],
             types: vec![TypeLayout {
@@ -1504,9 +1512,10 @@ mod tests {
 /// 两个原生后端（C / LLVM）必须用同一份映射表：`extern` 的名字不加前缀、
 /// `export` 的符号是 `hn_v1_<名字>`、类型按 `hn_text` / `hn_val` / 标量展开。
 ///
-/// **生成路径尚未实现**：本模块只提供骨架与唯一一句拒绝文案，`henosis build`
-/// 遇到任何边界声明 / `--link` / `--lib` 时报 [`CODEGEN_UNIMPLEMENTED`]，不产出
-/// 「看起来成功」的产物（ADR 0043 第九 / 第十一节）。
+/// **生成路径**在 C 后端已落地（`ir_to_c` 的 `ffi_*` 与 `cbackend_runtime.c` 的
+/// `#ifdef HENOSIS_FFI` 块）；LLVM 后端对边界声明仍由 `E-FFI-TARGET` 明确拒绝。
+/// [`CODEGEN_UNIMPLEMENTED`] 是那一层落地**之前**的拒绝文案，现在只作为历史与
+/// 外部引用的载荷保留，`henosis build` 不再发出它。
 pub mod abi {
     use super::Ty;
 
@@ -1519,9 +1528,11 @@ pub mod abi {
     /// 公共头（入库手写，不是编译器生成物）的路径，相对仓库根（ADR 0043 D2）。
     pub const HEADER_PATH: &str = "include/henosis/ffi.h";
 
-    /// `henosis build` 目前对边界声明的明确拒绝：先做到「解析 + 校验」，生成还没做。
+    /// **历史文案**：C 后端落地之前，`henosis build` 对边界声明的无条件拒绝。
     ///
-    /// 文案刻意把三件事说全（符号 / 链接 / 产物），否则读者会以为是 link 参数写错了。
+    /// 生成路径已在 C 后端落地，`henosis build` 不再发出它；保留是因为外部可能按这个
+    /// 常量做断言 / 展示。新代码不要拿它当「边界声明必定失败」的依据。
+    #[deprecated(note = "C 后端的生成已落地；边界声明不再被无条件拒绝")]
     pub const CODEGEN_UNIMPLEMENTED: &str = "E-FFI-TARGET: 链接期 C ABI（ADR 0043）的代码生成尚未实现：extern / export 声明、--link 与 --lib 目前只做到解析与校验，产物不会导出 hn_v1_* 符号，也不会链接宿主目标文件。请先按 ADR 0043 第九节准备宿主侧代码，等这一层落地后再构建";
 
     /// `extern` 的 C 符号 = 源码里的名字（原样，不加前缀，ADR 0043 D2）。

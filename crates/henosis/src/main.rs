@@ -772,7 +772,10 @@ const BUILD_USAGE: &str = r#"用法: henosis build [<文件.henosis> | <包目�
 
 带值的选项一律写成 --name=value（等号形式），值里可以含空格与 = 以外的任何字符。
 优先级一律是：命令行显式值 > 清单 > 内建默认（0032 D6-3）。
-链接期 C ABI（ADR 0043）当前只做到解析与校验：带 extern / export 声明、--link 或 --lib 的构建会在生成前明确报 E-FFI-TARGET 失败，不会产出假成功的产物。
+链接期 C ABI（ADR 0043）在 C 后端可用：extern fn 只生成 extern 声明（实现由 --link 提供），
+export fn 额外导出 hn_v1_<名字> 包装，两边共用 include/henosis/ffi.h。边界类型闭集是
+Integer / Number / Boolean / Text / None / 非泛型 record，其余明确报 E-FFI-TARGET；
+LLVM 后端与 --target=wasm 对边界声明仍一律 E-FFI-TARGET（ADR 0043 D7）。
 
 示例:
   henosis build hello.henosis
@@ -812,7 +815,7 @@ fn ffi_link_name(value: &str) -> Result<(), String> {
 ///
 /// **CLI 一旦给出任何一个 `--link`，就整体取代清单的 `[build].link`**（沿用 0032 D6-3：
 /// CLI > 清单，不隐式合并）。清单里的路径相对清单目录，这里原样带出——解析留给
-/// 真正要链接的那一层（当前生成未实现，见 [`henosis::ir::abi::CODEGEN_UNIMPLEMENTED`]）。
+/// 真正要链接的那一层（C 后端原样追加到编译器命令行；LLVM 一侧仍由 E-FFI-TARGET 拒绝）。
 fn ffi_link_list(
     link_given: bool,
     cli: &[String],
@@ -1059,10 +1062,8 @@ fn run_build(args: &[String]) -> ExitCode {
         );
         return ExitCode::from(1);
     }
-    if lib || !links.is_empty() || has_ffi {
-        eprintln!("{}", henosis::ir::abi::CODEGEN_UNIMPLEMENTED);
-        return ExitCode::from(1);
-    }
+    // C 后端已实现最小形状（ADR 0043）：extern 声明 + shim、export 的 hn_v1_ 包装、
+    // --link 真进链接命令、--lib 出静态库。LLVM 一侧仍是 E-FFI-TARGET（见下面的门）。
     warn_undefined_extends(&src);
     let opt_level = effective_opt(opt_cli.as_deref(), target.manifest.as_ref());
     // 清单的 [build].backend = "llvm" 等同于 --emit-llvm（CLI 优先：--emit-c 可以把它压回去）。
@@ -1076,6 +1077,15 @@ fn run_build(args: &[String]) -> ExitCode {
     } else {
         emit_llvm_requested || manifest_llvm
     };
+    // 链接期 C ABI（ADR 0043 D7）：C 后端实现最小形状，LLVM 仍是明确拒绝——
+    // 不允许“只有 C 后端能 extern”的静默缺口。
+    let ffi_required = has_ffi || !links.is_empty() || lib;
+    if ffi_required && (emit_llvm.is_some() || emit_llvm_requested) {
+        eprintln!(
+            "E-FFI-TARGET: LLVM 后端尚未实现链接期 C ABI：extern / export 声明、--link 与 --lib 目前只在 C 后端可用（ADR 0043 D7）。请去掉 --emit-llvm 或清单里的 [build].backend = \"llvm\"，改用 --emit-c"
+        );
+        return ExitCode::from(1);
+    }
     // WASM 第一期只走 C 后端 + freestanding 运行时：两条后端同时要求时明确拒绝。
     if target_kind == TargetKind::Wasm && emit_llvm_requested {
         eprintln!("--target=wasm 不能与 LLVM 后端同用：WASM 走 C 后端 + src/wasm_runtime.c");
@@ -1211,7 +1221,11 @@ fn run_build(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let c_code = match henosis::ir_to_c::compile(&mir) {
+    let c_code = match if lib {
+        henosis::ir_to_c::compile_library(&mir)
+    } else {
+        henosis::ir_to_c::compile(&mir)
+    } {
         Ok(code) => code,
         Err(e) => {
             eprintln!("编译失败（MIR 路径）: {e}");
@@ -1262,6 +1276,20 @@ fn run_build(args: &[String]) -> ExitCode {
             "cc".to_string()
         }
     });
+    // --lib（ADR 0043 D6）：编成目标文件再归档，不产出 exe。
+    if lib {
+        // ADR 0043 D4 的「首次进入任一导出函数时幂等执行顶层初始化」尚未实现：静态库没有
+        // 入口，脚本式源码的顶层语句（含副作用）不会被执行。**明确告知**，不静默丢。
+        if let Some(entry) = mir.entry {
+            let script = &mir.functions[entry];
+            if !script.body.stmts.is_empty() || script.body.tail.is_some() {
+                eprintln!(
+                    "警告（--lib）：源码里的顶层语句不会执行——静态库没有入口，ADR 0043 D4 的\"首次调用导出函数时执行顶层初始化\"尚未实现（导出函数本身可用）"
+                );
+            }
+        }
+        return build_library(&compiler, &c_path, &opt_level, out_path.as_deref(), ffi_required);
+    }
     let native = match native_rt_for(&compiler, henosis::rt::needs_native_lib(&c_code)) {
         Ok(value) => value,
         Err(message) => {
@@ -1280,6 +1308,19 @@ fn run_build(args: &[String]) -> ExitCode {
             command.arg("-lm");
         }
     }
+    // 边界产物要能找到入库手写的公共头 include/henosis/ffi.h（ADR 0043 D2）。
+    if ffi_required {
+        let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../include");
+        if cfg!(windows) && compiler == "cl" {
+            command.arg(format!("/I{}", include.display()));
+        } else {
+            command.arg("-I").arg(&include);
+        }
+    }
+    // --link：路径原样进 C 链接命令（.c 由同一个编译器编，.o/.obj/.a/.lib 直接交给链接器）。
+    for link in &links {
+        command.arg(link);
+    }
     if let Some(native) = &native {
         command.args(&native.args);
     }
@@ -1297,6 +1338,103 @@ fn run_build(args: &[String]) -> ExitCode {
     }
     println!("已生成 {exe_path}（C 源码 {c_path}）");
     ExitCode::SUCCESS
+}
+
+/// \`--lib\`（ADR 0043 D6）：把生成的 C 编成目标文件，再归档成静态库。
+///
+/// 产物名随平台工具链：Windows 用 \`<名字>.lib\`（llvm-ar 格式，clang/cl 都认），
+/// 其余用 \`lib<名字>.a\`。归档工具可用 \`HENOSIS_AR\` 覆盖（默认 \`llvm-ar\` / \`ar\`）。
+fn build_library(
+    compiler: &str,
+    c_path: &str,
+    opt_level: &str,
+    out_path: Option<&str>,
+    ffi: bool,
+) -> ExitCode {
+    let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../include");
+    let object_path = format!("{c_path}.o");
+    let mut compile = std::process::Command::new(compiler);
+    if cfg!(windows) && compiler == "cl" {
+        compile.args(["/nologo", "/c", c_path, &format!("/Fo:{object_path}")]);
+    } else {
+        compile.args([
+            format!("-O{opt_level}").as_str(),
+            "-c",
+            c_path,
+            "-o",
+            &object_path,
+        ]);
+    }
+    if ffi {
+        if cfg!(windows) && compiler == "cl" {
+            compile.arg(format!("/I{}", include.display()));
+        } else {
+            compile.arg("-I").arg(&include);
+        }
+    }
+    match compile.output() {
+        Ok(result) if result.status.success() => {}
+        Ok(result) => {
+            eprintln!(
+                "C 编译失败（--lib）:\n{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            eprintln!("无法调用 C 编译器 {compiler}: {e}");
+            return ExitCode::from(2);
+        }
+    }
+    let archive = match out_path {
+        Some(value) => value.to_string(),
+        None => {
+            let stem = Path::new(c_path)
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().to_string())
+                .unwrap_or_else(|| "henosis".to_string());
+            let dir = Path::new(c_path)
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            if cfg!(windows) {
+                dir.join(format!("{stem}.lib")).to_string_lossy().to_string()
+            } else {
+                dir.join(format!("lib{stem}.a")).to_string_lossy().to_string()
+            }
+        }
+    };
+    let archiver = std::env::var("HENOSIS_AR").unwrap_or_else(|_| {
+        if cfg!(windows) {
+            "llvm-ar".to_string()
+        } else {
+            "ar".to_string()
+        }
+    });
+    let output = std::process::Command::new(&archiver)
+        .arg("rcs")
+        .arg(&archive)
+        .arg(&object_path)
+        .output();
+    match output {
+        Ok(result) if result.status.success() => {
+            // 归档后不留中间目标文件：产物目录只该有 C 源码与静态库。
+            let _ = fs::remove_file(&object_path);
+            println!("已生成 {archive}（静态库；C 源码 {c_path}）");
+            ExitCode::SUCCESS
+        }
+        Ok(result) => {
+            eprintln!(
+                "归档失败（{archiver}）:\n{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("无法调用归档工具 {archiver}（可设 HENOSIS_AR）: {e}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 /// WASM 目标第一期的运行时（freestanding 最小集，独立于 cbackend_runtime.c）。

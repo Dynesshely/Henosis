@@ -392,7 +392,15 @@ pub(crate) const OPTIONAL_MAP_COALESCE_NULL_MESSAGE: &str =
 
 /// 把一个 MIR 模块生成 C 源码。
 pub fn compile(mir: &Mir) -> Result<String, String> {
-    compile_inner(mir, false)
+    compile_inner(mir, false, false)
+}
+
+/// 静态库产物（`henosis build --lib`，ADR 0043 D6）：同一份生成器，只是**不发 main**。
+///
+/// 为什么不复用 `compile` 再删掉 main：删文本是"生成后手术"，与生成器自己的
+/// 结构脱节。这里只有一个开关（`suppress_main`），exit 仍走同一个 `finish`。
+pub fn compile_library(mir: &Mir) -> Result<String, String> {
+    compile_inner(mir, false, true)
 }
 
 /// 探针构建：与 [`compile`] 同一份生成器，只在 `main` 体末尾多发一次
@@ -408,13 +416,14 @@ pub fn compile(mir: &Mir) -> Result<String, String> {
 /// 见文件头），那是修复本身、不是探针。运行时前缀里多出的探针块在缺省构建下被
 /// 预处理掉，**预处理后与改动前完全一致**。
 pub fn compile_with_mem_probe(mir: &Mir) -> Result<String, String> {
-    compile_inner(mir, true)
+    compile_inner(mir, true, false)
 }
 
-fn compile_inner(mir: &Mir, mem_probe: bool) -> Result<String, String> {
+fn compile_inner(mir: &Mir, mem_probe: bool, lib: bool) -> Result<String, String> {
     reject_unsupported_nullable_containers(mir)?;
     let mut generator = Generator {
         mem_probe,
+        suppress_main: lib,
         ..Generator::default()
     };
     // 行号表：换行符的字节偏移（运行时错误信息要用真实行号）。
@@ -1397,6 +1406,18 @@ struct Generator {
     /// 接入前逐字节相同；用到了闭包环境 / List / Cell / Map 时两条路径都带 arena
     /// 生命周期调用（与探针无关）。
     mem_probe: bool,
+    /// 产物里有链接期 C ABI 声明（ADR 0043）：为真时文件顶部先 `#define HENOSIS_FFI 1`
+    /// 并包含公共头 `henosis/ffi.h`，运行时里那块 FFI arena 才会被编译进来。
+    ffi: bool,
+    /// `extern fn` 的源码名 → C 侧 shim 名（`hi_ffi_<name>`）。
+    ///
+    /// 为什么需要 shim：宿主按 ADR 0043 D3 的形状实现 `name(hn_ctx *cx, …, R *out)`，
+    /// 而 Henosis 内部的调用点是普通 C 调用 `name(a0, …)`。shim 把内部实参编组成
+    /// ABI 形状、再把 `R *out` 读回内部值——调用点因此不必知道边界存在。
+    /// 名字归一只有一处（[`Self::function_name`]）。
+    extern_shims: HashMap<String, String>,
+    /// `--lib`：静态库不生成 `main`（ADR 0043 D6）。
+    suppress_main: bool,
     /// 每个槽的 C 类型（声明时登记，打印时要用它选 hi_print_*）。
     slot_types: HashMap<u32, String>,
     /// 槽当前承载的**值语义**，只记 `hi_int` / `int` 这一根轴（Boolean ↔ Integer）。
@@ -1725,6 +1746,19 @@ impl Generator {
             .into_iter()
             .map(|(slot, ty)| (slot.0, ty))
             .collect();
+        // 链接期 C ABI（ADR 0043）：extern 的调用点要落到 shim 上，先登记名字映射。
+        // 真相只有一份（Function::ffi），这里只做"源码名 → C 侧名字"的翻译。
+        for function in &mir.functions {
+            match function.ffi {
+                Some(crate::ir::FfiRole::Extern) => {
+                    self.ffi = true;
+                    self.extern_shims
+                        .insert(function.name.clone(), format!("hi_ffi_{}", function.name));
+                }
+                Some(crate::ir::FfiRole::Export) => self.ffi = true,
+                None => {}
+            }
+        }
         self.fn_ret_mir_types = mir
             .functions
             .iter()
@@ -1986,6 +2020,27 @@ impl Generator {
                 function.params.iter().map(|(_, _, ty)| ty.clone()).collect(),
             );
         }
+        // extern 的调用点经 function_name 归一成 shim 名，四张表也各存一份 shim 键：
+        // 否则打印 shim 调用结果时查不到返回类型，会回落到 hi_int 打印器。
+        let shims: Vec<(String, String)> = self
+            .extern_shims
+            .iter()
+            .map(|(source, shim)| (source.clone(), shim.clone()))
+            .collect();
+        for (source, shim) in shims {
+            if let Some(value) = self.function_returns.get(&source).cloned() {
+                self.function_returns.insert(shim.clone(), value);
+            }
+            if let Some(value) = self.function_return_tys.get(&source).cloned() {
+                self.function_return_tys.insert(shim.clone(), value);
+            }
+            if let Some(value) = self.function_params.get(&source).cloned() {
+                self.function_params.insert(shim.clone(), value);
+            }
+            if let Some(value) = self.function_param_tys.get(&source).cloned() {
+                self.function_param_tys.insert(shim.clone(), value);
+            }
+        }
         // `mapValues` 的 lambda：形参 / 返回类型由 Map 的 V 决定。
         //
         // MIR 里闭包的形参与返回都是 `Unknown`（`lower` 不推断 lambda 签名），
@@ -2096,6 +2151,11 @@ impl Generator {
             if Some(index) == mir.entry {
                 continue;
             }
+            // extern 没有内部定义：它拿到的是 ABI 声明 + shim 原型（见
+            // emit_ffi_declarations），按内部签名发原型会与宿主符号冲突。
+            if function.ffi == Some(crate::ir::FfiRole::Extern) {
+                continue;
+            }
             let ret = self.param_ctype(function.ret.clone());
             let params = self.signature_params(function);
             prototypes.push(format!("{ret} {}({params});", function.name));
@@ -2157,6 +2217,8 @@ impl Generator {
         if has_prototypes {
             self.lines.extend(prototypes);
         }
+        // 边界 ABI 的声明与 shim 原型：必须排在用户函数体之前（调用点在函数体里）。
+        self.emit_ffi_declarations(mir)?;
         let prototype_insert_at = self.lines.len();
         if has_prototypes {
             self.lines.push(String::new());
@@ -2234,6 +2296,9 @@ impl Generator {
         // 它们可能在**生成 main 的过程中**才被用到（例子就是 print(make())），
         // 所以先记下插入点，等 main 生成完再回填。
         let val_printer_at = self.lines.len();
+        // `--lib`（ADR 0043 D6）：静态库不生成 main。值打印器与 arena 归还点仍然要发——
+        // 导出包装的函数体里可能会用到它们。
+        if !self.suppress_main {
         self.line("int main(void) {");
         self.indent += 1;
         self.line("hi_init();");
@@ -2281,6 +2346,7 @@ impl Generator {
         self.line("return 0;");
         self.indent -= 1;
         self.line("}");
+        }
         // 回填值槽打印器（与旧路径同形：每个 def 按行铺开，不留多余空行）
         let mut defs: Vec<String> = Vec::new();
         for def in std::mem::take(&mut self.val_printer_defs) {
@@ -2331,6 +2397,9 @@ impl Generator {
                 self.emit_closure(*rank, *index as u32, &mir.closures[*index], mir)?;
             }
         }
+        // 边界 shim 与导出包装：排在所有用户函数定义之后——它们调用那些函数，
+        // 定义在后不需要额外原型（原型已在上面统一发过）。
+        self.emit_ffi_bodies(mir)?;
         Ok(())
     }
 
@@ -2796,11 +2865,564 @@ impl Generator {
             .join(", ")
     }
 
+    // ---- 链接期 C ABI v1（ADR 0043 D1-D4）----
+    //
+    // 最小形状集：Integer / Number / Boolean / Text / None / 非泛型 record（字段递归
+    // 落在同一集合上）。List / Result / T? / Map / 类 / 接口一律 E-FFI-TARGET：
+    // 明确拒绝，不产出看起来成功的产物。
+
+    /// 边界类型检查 + 记录收集（内层先入表，外层后入）。
+    fn ffi_collect_records(
+        &self,
+        ty: &crate::ir::Ty,
+        what: &str,
+        out: &mut Vec<String>,
+    ) -> Result<(), String> {
+        match ty {
+            crate::ir::Ty::Int
+            | crate::ir::Ty::Num
+            | crate::ir::Ty::Bool
+            | crate::ir::Ty::Text
+            | crate::ir::Ty::NoneTy => Ok(()),
+            crate::ir::Ty::Named(name) => {
+                if self
+                    .class_layouts
+                    .iter()
+                    .any(|(class, _)| class == &format!("hi_cls_{name}"))
+                {
+                    return Err(format!(
+                        "E-FFI-TARGET: {what} 的类型 {name} 是类（带状态的 hi_cls_*）；v1 的边界闭集只有非泛型 record（ADR 0043 D3）"
+                    ));
+                }
+                let Some(fields) = self.record_declared.get(name) else {
+                    return Err(format!(
+                        "E-FFI-TARGET: {what} 的类型 {name} 不是可生成的 record（Map / 接口 / union / 未知类型不在 v1 闭集内，ADR 0043 D3）"
+                    ));
+                };
+                for (field, field_ty) in fields {
+                    self.ffi_collect_records(field_ty, &format!("记录 {name}.{field}"), out)?;
+                }
+                if !out.iter().any(|known| known == name) {
+                    out.push(name.clone());
+                }
+                Ok(())
+            }
+            other => Err(format!(
+                "E-FFI-TARGET: {what} 的类型 {other:?} 不在 C 后端的最小边界形状集内（v1 只支持 Integer / Number / Boolean / Text / None / record，ADR 0043 D3）"
+            )),
+        }
+    }
+
+    fn ffi_records(&self, functions: &[&crate::ir::Function]) -> Result<Vec<String>, String> {
+        let mut records = Vec::new();
+        for function in functions {
+            let what = format!("边界函数 {}", function.name);
+            self.ffi_collect_records(&function.ret, &what, &mut records)?;
+            for (_, _, ty) in &function.params {
+                self.ffi_collect_records(ty, &what, &mut records)?;
+            }
+        }
+        Ok(records)
+    }
+
+    /// 边界入参的 ABI C 类型（ADR 0043 D3 表的指针形态）。
+    /// 边界符号的**源码名**（`Function::ffi_symbol`），缺省回落到内部名。
+    ///
+    /// ADR 0043 D2 要求宿主侧的符号与用户写的名字一致（`extern` 原名 / `export` 的
+    /// `hn_v1_<原名>`），而 `Function::name` 已被 `encode_mir_names` 编成产物内部名
+    /// （`host_add` → `host__add`）。**只有边界符号**用这一份，内部函数照旧用 `name`。
+    fn ffi_symbol_of<'a>(function: &'a crate::ir::Function) -> &'a str {
+        function.ffi_symbol.as_deref().unwrap_or(&function.name)
+    }
+
+    fn ffi_param_abi(&self, ty: &crate::ir::Ty, what: &str) -> Result<String, String> {
+        use crate::ir::abi::CShape;
+        Ok(match crate::ir::abi::shape_of(ty) {
+            Some(CShape::Int64) => "int64_t".to_string(),
+            Some(CShape::Double) => "double".to_string(),
+            Some(CShape::Byte) => "uint8_t".to_string(),
+            Some(CShape::Text) => "const hn_text *".to_string(),
+            Some(CShape::Value) => "const hn_val *".to_string(),
+            Some(CShape::Unit) => {
+                return Err(format!(
+                    "E-FFI-TARGET: {what} 的 None 只能作返回值，不能作入参（ADR 0043 D3）"
+                ))
+            }
+            None => {
+                return Err(format!(
+                    "E-FFI-TARGET: {what} 的类型不在 C 后端最小形状集内（ADR 0043 D3）"
+                ))
+            }
+        })
+    }
+
+    /// 边界出参的 ABI C 类型；None = 没有 out 参数（Unit）。
+    fn ffi_out_abi(&self, ty: &crate::ir::Ty, what: &str) -> Result<Option<String>, String> {
+        use crate::ir::abi::CShape;
+        Ok(match crate::ir::abi::shape_of(ty) {
+            Some(CShape::Unit) => None,
+            Some(CShape::Int64) => Some("int64_t *".to_string()),
+            Some(CShape::Double) => Some("double *".to_string()),
+            Some(CShape::Byte) => Some("uint8_t *".to_string()),
+            Some(CShape::Text) => Some("hn_text *".to_string()),
+            Some(CShape::Value) => Some("hn_val *".to_string()),
+            None => {
+                return Err(format!(
+                    "E-FFI-TARGET: {what} 的返回类型不在 C 后端最小形状集内（ADR 0043 D3）"
+                ))
+            }
+        })
+    }
+
+    fn ffi_internal_params(&self, function: &crate::ir::Function) -> String {
+        function
+            .params
+            .iter()
+            .map(|(_, name, ty)| format!("{} {name}", self.param_ctype(ty.clone())))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn ffi_record_fields(
+        &self,
+        name: &str,
+    ) -> Result<Vec<(String, String, crate::ir::Ty)>, String> {
+        let ctypes = self
+            .record_layouts
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, fields)| fields.clone())
+            .ok_or_else(|| format!("E-FFI-TARGET: 边界记录 {name} 没有 C 布局"))?;
+        let tys = self
+            .record_declared
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("E-FFI-TARGET: 边界记录 {name} 没有声明字段"))?;
+        if ctypes.len() != tys.len() {
+            return Err(format!(
+                "E-FFI-TARGET: 边界记录 {name} 的 C 布局与声明字段数不一致（{} vs {}）",
+                ctypes.len(),
+                tys.len()
+            ));
+        }
+        Ok(ctypes
+            .into_iter()
+            .zip(tys)
+            .map(|((field, ctype), (_, ty))| (field, ctype, ty))
+            .collect())
+    }
+
+    /// 每个边界记录的两支转换：rd（hn_val -> 内部）与 wr（内部 -> hn_val）。
+    fn ffi_record_converters(&self, name: &str, block: &mut Vec<String>) -> Result<(), String> {
+        let fields = self.ffi_record_fields(name)?;
+        block.push(format!(
+            "/* 边界记录 {name}：hn_val 图 <-> 内部 C 记录（ADR 0043 D3） */"
+        ));
+        block.push(format!(
+            "static int hi_ffi_rd_{name}(hn_ctx *cx, const hn_val *v, {name} *out) {{"
+        ));
+        block.push("    const hn_val *f;".to_string());
+        block.push("    if (v == NULL || v->kind != HN_RECORD) return 0;".to_string());
+        block.push(format!(
+            "    if (v->as.record.field_count != {}) return 0;",
+            fields.len()
+        ));
+        block.push(
+            "    if (v->as.record.field_count > 0 && v->as.record.fields == NULL) return 0;"
+                .to_string(),
+        );
+        block.push("    f = v->as.record.fields;".to_string());
+        for (index, (field, ctype, ty)) in fields.iter().enumerate() {
+            match ty {
+                crate::ir::Ty::Int => block.push(format!(
+                    "    if (f[{index}].kind != HN_INT) return 0;\n    out->{field} = ({ctype})f[{index}].as.integer;"
+                )),
+                crate::ir::Ty::Num => block.push(format!(
+                    "    if (f[{index}].kind != HN_NUM) return 0;\n    out->{field} = ({ctype})f[{index}].as.number;"
+                )),
+                crate::ir::Ty::Bool => block.push(format!(
+                    "    if (f[{index}].kind != HN_BOOL || f[{index}].as.boolean > 1) return 0;\n    out->{field} = ({ctype})f[{index}].as.boolean;"
+                )),
+                crate::ir::Ty::Text => {
+                    block.push(format!("    if (f[{index}].kind != HN_TEXT) return 0;"));
+                    block.push(format!(
+                        "    out->{field} = hi_ffi_text_cstr(cx, f[{index}].as.text);"
+                    ));
+                    block.push(format!("    if (out->{field} == NULL) return 0;"));
+                }
+                crate::ir::Ty::Named(inner) => block.push(format!(
+                    "    if (!hi_ffi_rd_{inner}(cx, &f[{index}], &out->{field})) return 0;"
+                )),
+                other => {
+                    return Err(format!(
+                        "E-FFI-TARGET: 边界记录 {name}.{field} 的类型 {other:?} 不在最小形状集内"
+                    ))
+                }
+            }
+        }
+        block.push("    return 1;".to_string());
+        block.push("}".to_string());
+        block.push(format!(
+            "static int hi_ffi_wr_{name}(hn_ctx *cx, const {name} *in, hn_val *out) {{"
+        ));
+        block.push(format!(
+            "    hn_val *f = (hn_val *)hn_ctx_alloc(cx, sizeof(hn_val) * {});",
+            fields.len().max(1)
+        ));
+        block.push("    if (f == NULL) return 0;".to_string());
+        for (index, (field, ctype, ty)) in fields.iter().enumerate() {
+            match ty {
+                crate::ir::Ty::Int => block.push(format!(
+                    "    f[{index}].kind = HN_INT;\n    f[{index}].reserved = 0;\n    f[{index}].as.integer = (int64_t)in->{field};"
+                )),
+                crate::ir::Ty::Num => block.push(format!(
+                    "    f[{index}].kind = HN_NUM;\n    f[{index}].reserved = 0;\n    f[{index}].as.number = (double)in->{field};"
+                )),
+                crate::ir::Ty::Bool => block.push(format!(
+                    "    f[{index}].kind = HN_BOOL;\n    f[{index}].reserved = 0;\n    f[{index}].as.boolean = (uint8_t)((({ctype})in->{field}) ? 1 : 0);"
+                )),
+                crate::ir::Ty::Text => {
+                    block.push(format!("    f[{index}] = hi_ffi_text_val(cx, in->{field});"));
+                }
+                crate::ir::Ty::Named(inner) => block.push(format!(
+                    "    if (!hi_ffi_wr_{inner}(cx, &in->{field}, &f[{index}])) return 0;"
+                )),
+                other => {
+                    return Err(format!(
+                        "E-FFI-TARGET: 边界记录 {name}.{field} 的类型 {other:?} 不在最小形状集内"
+                    ))
+                }
+            }
+        }
+        block.push("    out->kind = HN_RECORD;".to_string());
+        block.push("    out->reserved = 0;".to_string());
+        block.push(format!(
+            "    out->as.record.field_count = {};",
+            fields.len()
+        ));
+        block.push("    out->as.record.fields = f;".to_string());
+        block.push("    return 1;".to_string());
+        block.push("}".to_string());
+        block.push(String::new());
+        Ok(())
+    }
+
+    /// extern 方向的 shim：内部调用形状 -> 宿主 ABI 形状 -> 内部返回值。
+    fn ffi_extern_shim(
+        &self,
+        function: &crate::ir::Function,
+        block: &mut Vec<String>,
+    ) -> Result<(), String> {
+        // 诊断文案用**源码名**：`function.name` 已经过编码（`host_double` → `host__double`），
+        // 报给用户时应是他自己写的那一个。
+        let what = format!("extern fn {}", Self::ffi_symbol_of(function));
+        let ret_ctype = self.param_ctype(function.ret.clone());
+        let internal = self.ffi_internal_params(function);
+        block.push(format!(
+            "/* extern fn {}：宿主实现，按 ADR 0043 D2 用原符号名 */",
+            function.name
+        ));
+        block.push(format!(
+            "static {ret_ctype} hi_ffi_{}({internal}) {{",
+            function.name
+        ));
+        block.push(
+            "    /* 边界 arena：导出调用里沿用同一个 cx；从 main 调用时用进程默认 ctx。 */"
+                .to_string(),
+        );
+        block.push("    hn_ctx *hi_cx = hi_ffi_ctx();".to_string());
+        let mut call_args: Vec<String> = vec!["hi_cx".to_string()];
+        for (index, (_, name, ty)) in function.params.iter().enumerate() {
+            match ty {
+                crate::ir::Ty::Int => {
+                    block.push(format!("    int64_t hi_a{index} = (int64_t)({name});"));
+                }
+                crate::ir::Ty::Num => {
+                    block.push(format!("    double hi_a{index} = (double)({name});"));
+                }
+                crate::ir::Ty::Bool => {
+                    block.push(format!(
+                        "    uint8_t hi_a{index} = (uint8_t)(({name}) ? 1 : 0);"
+                    ));
+                }
+                crate::ir::Ty::Text => {
+                    // ADR 0043 D3：Text 入参是 const hn_text *，所以按地址传。
+                    block.push(format!(
+                        "    hn_text hi_a{index} = hi_ffi_text_out(hi_cx, {name});"
+                    ));
+                }
+                crate::ir::Ty::Named(record) => {
+                    block.push(format!("    hn_val hi_a{index};"));
+                    block.push(format!(
+                        "    if (!hi_ffi_wr_{record}(hi_cx, &{name}, &hi_a{index})) hi_ffi_contract_fail(\"{what} 的实参 {name} 不是合法 ABI 值\");"
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "E-FFI-TARGET: {what} 的形参 {name} 类型 {other:?} 不在最小形状集内（ADR 0043 D3）"
+                    ))
+                }
+            }
+            // ADR 0043 D3：**按地址**传的入参是 `Text`（`const hn_text *`）与 record
+            // （`const hn_val *`）。漏掉 record 就会把 `hn_val` 按值塞给
+            // `const hn_val *` 形参——clang 当场报类型错（生成物编不过），
+            // 而不是「能编过但值不对」。两种形态走同一支，才不会再次漏。
+            call_args.push(match ty {
+                crate::ir::Ty::Text | crate::ir::Ty::Named(_) => format!("&hi_a{index}"),
+                _ => format!("hi_a{index}"),
+            });
+        }
+        let out_ty = self.ffi_out_abi(&function.ret, &what)?;
+        if let Some(out) = &out_ty {
+            if out.starts_with("hn_val") {
+                block.push("    hn_val hi_r = {0};".to_string());
+            } else if out.starts_with("hn_text") {
+                block.push("    hn_text hi_r = {NULL, 0};".to_string());
+            } else if out.starts_with("int64_t") {
+                block.push("    int64_t hi_r = 0;".to_string());
+            } else if out.starts_with("double") {
+                block.push("    double hi_r = 0;".to_string());
+            } else {
+                block.push("    uint8_t hi_r = 0;".to_string());
+            }
+            call_args.push("&hi_r".to_string());
+        }
+        block.push(format!(
+            "    if ({}({}) != HN_OK) hi_ffi_contract_fail(\"{what} 返回非 HN_OK（ADR 0043 D5）\");",
+            Self::ffi_symbol_of(function),
+            call_args.join(", ")
+        ));
+        match &function.ret {
+            crate::ir::Ty::NoneTy => block.push("    return;".to_string()),
+            crate::ir::Ty::Int => block.push("    return (hi_int)hi_r;".to_string()),
+            crate::ir::Ty::Num => block.push("    return (hi_float)hi_r;".to_string()),
+            crate::ir::Ty::Bool => block.push("    return (int)(hi_r ? 1 : 0);".to_string()),
+            crate::ir::Ty::Text => {
+                block.push("    {".to_string());
+                block.push(
+                    "        const char *hi_t = hi_ffi_text_cstr(hi_cx, hi_r);".to_string(),
+                );
+                block.push(format!(
+                    "        if (hi_t == NULL) hi_ffi_contract_fail(\"{what} 返回的文本含 NUL\");"
+                ));
+                block.push("        return hi_t;".to_string());
+                block.push("    }".to_string());
+            }
+            crate::ir::Ty::Named(record) => {
+                block.push(format!("    {{ {record} hi_rec;"));
+                block.push(format!(
+                    "      if (!hi_ffi_rd_{record}(hi_cx, &hi_r, &hi_rec)) hi_ffi_contract_fail(\"{what} 返回的 hn_val 不是合法记录\");"
+                ));
+                block.push("      return hi_rec; }".to_string());
+            }
+            other => {
+                return Err(format!(
+                    "E-FFI-TARGET: {what} 的返回类型 {other:?} 不在最小形状集内（ADR 0043 D3）"
+                ))
+            }
+        }
+        block.push("}".to_string());
+        block.push(String::new());
+        Ok(())
+    }
+
+    /// export 方向的包装：hn_v1_<name>(cx, 入参, out)。
+    fn ffi_export_wrapper(
+        &self,
+        function: &crate::ir::Function,
+        block: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let what = format!("export fn {}", Self::ffi_symbol_of(function));
+        let symbol = crate::ir::abi::export_symbol(Self::ffi_symbol_of(function));
+        let ret_ctype = self.param_ctype(function.ret.clone());
+        let out_ty = self.ffi_out_abi(&function.ret, &what)?;
+        let mut params = vec!["hn_ctx *cx".to_string()];
+        for (index, (_, _, ty)) in function.params.iter().enumerate() {
+            params.push(format!("{} hi_p{index}", self.ffi_param_abi(ty, &what)?));
+        }
+        if let Some(out) = &out_ty {
+            params.push(format!("{out} out"));
+        }
+        block.push(format!(
+            "/* export fn {} -> {}（ADR 0043 D2） */",
+            function.name, symbol
+        ));
+        block.push(format!("hn_status {symbol}({}) {{", params.join(", ")));
+        if function.ret != crate::ir::Ty::NoneTy {
+            block.push(format!("    {ret_ctype} hi_ret;"));
+        }
+        block.push("    hi_run_block *hi_saved = NULL;".to_string());
+        block.push("    if (cx == NULL) return HN_EINVAL;".to_string());
+        if out_ty.is_some() {
+            block.push("    if (out == NULL) return HN_EINVAL;".to_string());
+        }
+        let mut args: Vec<String> = Vec::new();
+        for (index, (_, name, ty)) in function.params.iter().enumerate() {
+            let ctype = self.param_ctype(ty.clone());
+            let fail = format!("参数 {}（{name}）不是声明类型的合法 ABI 值", index + 1);
+            match ty {
+                crate::ir::Ty::Int => {
+                    // ADR 0043 D3：Integer 入参是 int64_t**按值**传，不是 hn_val*。
+                    block.push(format!("    {ctype} hi_a{index} = ({ctype})hi_p{index};"));
+                }
+                crate::ir::Ty::Num => {
+                    // Number 入参是 double 按值传。
+                    block.push(format!("    {ctype} hi_a{index} = ({ctype})hi_p{index};"));
+                }
+                crate::ir::Ty::Bool => {
+                    // Boolean 入参是 uint8_t 按值传；只许 0 / 1（ADR 0043 D3）。
+                    block.push(format!(
+                        "    if (hi_p{index} > 1) {{ hi_ffi_fail(cx, \"{fail}（Boolean 只许 0 / 1）\"); return HN_EINVAL; }}"
+                    ));
+                    block.push(format!("    {ctype} hi_a{index} = ({ctype})hi_p{index};"));
+                }
+                crate::ir::Ty::Text => {
+                    // ADR 0043 D3：Text 入参的 C 类型是 const hn_text *（不是 hn_val*）。
+                    block.push(format!(
+                        "    if (hi_p{index} == NULL) {{ hi_ffi_fail(cx, \"{fail}\"); return HN_EINVAL; }}"
+                    ));
+                    block.push(format!(
+                        "    {ctype} hi_a{index} = hi_ffi_text_cstr(cx, *hi_p{index});"
+                    ));
+                    block.push(format!(
+                        "    if (hi_a{index} == NULL) {{ hi_ffi_fail(cx, \"{fail}（文本含 NUL 或分配失败）\"); return HN_EINVAL; }}"
+                    ));
+                }
+                crate::ir::Ty::Named(record) => {
+                    block.push(format!("    {ctype} hi_a{index};"));
+                    block.push(format!(
+                        "    if (!hi_ffi_rd_{record}(cx, hi_p{index}, &hi_a{index})) {{ hi_ffi_fail(cx, \"{fail}\"); return HN_EINVAL; }}"
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "E-FFI-TARGET: {what} 的形参 {name} 类型 {other:?} 不在最小形状集内（ADR 0043 D3）"
+                    ))
+                }
+            }
+            args.push(format!("hi_a{index}"));
+        }
+        block.push("    hi_saved = hi_ffi_enter(cx);".to_string());
+        if function.ret == crate::ir::Ty::NoneTy {
+            block.push(format!("    {}({});", function.name, args.join(", ")));
+        } else {
+            block.push(format!(
+                "    hi_ret = {}({});",
+                function.name,
+                args.join(", ")
+            ));
+        }
+        block.push("    hi_ffi_leave(cx, hi_saved);".to_string());
+        match &function.ret {
+            crate::ir::Ty::NoneTy => {}
+            crate::ir::Ty::Int => block.push("    *out = (int64_t)hi_ret;".to_string()),
+            crate::ir::Ty::Num => block.push("    *out = (double)hi_ret;".to_string()),
+            crate::ir::Ty::Bool => {
+                block.push("    *out = (uint8_t)(hi_ret ? 1 : 0);".to_string())
+            }
+            crate::ir::Ty::Text => {
+                block.push("    *out = hi_ffi_text_out(cx, hi_ret);".to_string())
+            }
+            crate::ir::Ty::Named(record) => block.push(format!(
+                "    if (!hi_ffi_wr_{record}(cx, &hi_ret, out)) {{ hi_ffi_fail(cx, \"返回值无法编组成 hn_val\"); return HN_EINVAL; }}"
+            )),
+            other => {
+                return Err(format!(
+                    "E-FFI-TARGET: {what} 的返回类型 {other:?} 不在最小形状集内（ADR 0043 D3）"
+                ))
+            }
+        }
+        block.push("    return HN_OK;".to_string());
+        block.push("}".to_string());
+        block.push(String::new());
+        Ok(())
+    }
+
+    /// 边界 ABI 的声明与 shim 原型（排在用户函数体之前）。
+    fn emit_ffi_declarations(&mut self, mir: &Mir) -> Result<(), String> {
+        let functions: Vec<&crate::ir::Function> = mir
+            .functions
+            .iter()
+            .filter(|function| function.ffi.is_some())
+            .collect();
+        if functions.is_empty() {
+            return Ok(());
+        }
+        self.ffi_records(&functions)?;
+        let mut block: Vec<String> = Vec::new();
+        block.push(
+            "/* ---- 链接期 C ABI v1（ADR 0043）：宿主符号与边界 shim 原型 ---- */".to_string(),
+        );
+        for function in &functions {
+            if function.ffi != Some(crate::ir::FfiRole::Extern) {
+                continue;
+            }
+            let what = format!("extern fn {}", Self::ffi_symbol_of(function));
+            let out_ty = self.ffi_out_abi(&function.ret, &what)?;
+            let ret_ctype = self.param_ctype(function.ret.clone());
+            let internal = self.ffi_internal_params(function);
+            let mut decl_params: Vec<String> = vec!["hn_ctx *cx".to_string()];
+            for (index, (_, _, ty)) in function.params.iter().enumerate() {
+                decl_params.push(format!("{} p{index}", self.ffi_param_abi(ty, &what)?));
+            }
+            if let Some(out) = &out_ty {
+                decl_params.push(format!("{out} out"));
+            }
+            block.push(format!(
+                "/* extern fn {} */",
+                Self::ffi_symbol_of(function)
+            ));
+            let host_symbol = crate::ir::abi::extern_symbol(Self::ffi_symbol_of(function));
+            block.push(format!(
+                "extern hn_status {}({});",
+                host_symbol,
+                decl_params.join(", ")
+            ));
+            block.push(format!(
+                "static {ret_ctype} hi_ffi_{}({internal});",
+                function.name
+            ));
+        }
+        block.push(String::new());
+        self.lines.extend(block);
+        Ok(())
+    }
+
+    /// shim 与导出包装的定义（排在所有用户函数之后）。
+    fn emit_ffi_bodies(&mut self, mir: &Mir) -> Result<(), String> {
+        let functions: Vec<&crate::ir::Function> = mir
+            .functions
+            .iter()
+            .filter(|function| function.ffi.is_some())
+            .collect();
+        if functions.is_empty() {
+            return Ok(());
+        }
+        let records = self.ffi_records(&functions)?;
+        let mut block: Vec<String> = Vec::new();
+        for name in &records {
+            self.ffi_record_converters(name, &mut block)?;
+        }
+        for function in &functions {
+            if function.ffi == Some(crate::ir::FfiRole::Extern) {
+                self.ffi_extern_shim(function, &mut block)?;
+            } else {
+                self.ffi_export_wrapper(function, &mut block)?;
+            }
+        }
+        self.lines.extend(block);
+        Ok(())
+    }
+
     fn emit_function(
         &mut self,
         function: &crate::ir::Function,
         mir: &Mir,
     ) -> Result<(), String> {
+        // extern fn 没有内部定义：产物里只有 ABI 声明 + shim（ADR 0043 D3）。
+        if function.ffi == Some(crate::ir::FfiRole::Extern) {
+            return Ok(());
+        }
         if !function.by_ref_params.is_empty() {
             return Err(format!(
                 "ir_to_c 尚未支持 by ref 形参（函数 `{}`）",
@@ -7583,6 +8205,11 @@ impl Generator {
     /// 别名槽里的闭包作实参（F-3，要 `lower` 先认「槽里存的是闭包」）、
     /// 捕获闭包作 `map` / `filter` / `fold` 的回调（运行时回调位置没有环境）。
     fn function_name(&self, name: &str) -> Option<String> {
+        // extern 的调用点落到 shim 上（ADR 0043）：宿主符号的形状是
+        // name(hn_ctx *cx, …, R *out)，内部调用点写的却是 name(a0, …)。
+        if let Some(shim) = self.extern_shims.get(name) {
+            return Some(shim.clone());
+        }
         if self.functions.contains(name) {
             return Some(name.to_string());
         }
@@ -15630,6 +16257,11 @@ impl Generator {
         // 判据是「这个类型名只由谁定义」，见 `NATIVE_ONLY_TYPES`。
         self.ensure_runtime_for_emitted_types();
         let mut out = String::new();
+        // ADR 0043：公共头必须先于运行时里那块 #ifdef HENOSIS_FFI，否则
+        // hn_ctx / hn_val 在运行时里是未知类型。
+        if self.ffi {
+            out.push_str("#define HENOSIS_FFI 1\n#include \"henosis/ffi.h\"\n\n");
+        }
         out.push_str(crate::runtime::runtime_prelude());
         out.push('\n');
         // 时间库与原生运行时按需内嵌（旧路径同口径：不用就不带，控制产物大小）。

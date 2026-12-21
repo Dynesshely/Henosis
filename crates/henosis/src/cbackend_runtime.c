@@ -4530,3 +4530,181 @@ int hi_vlist_equal(hi_int a_len, const hi_val *a_items, hi_int b_len, const hi_v
     }
     return 1;
 }
+
+/* ---- 链接期 C ABI v1（ADR 0043 D4）：边界 arena 与文本编组 ----
+ *
+ * 只有产物顶部 "#define HENOSIS_FFI 1" 并包含 henosis/ffi.h 时这块才参与编译；
+ * 不定义宏时整块被预处理掉，非 FFI 产物的编译单元与改动前语义一致。
+ *
+ * hn_ctx 就是一次导出调用的边界 arena：hi_ffi_enter 把进程级
+ * hi_run_arena_head 暂时换成 ctx 自己的链，调用期间所有 hi_run_alloc 因此落进
+ * ctx；hi_ffi_leave 把链尾收回、恢复原 head。这样不必改 hi_run_alloc 本体，
+ * exe 自己跑 main 的路径（以及 --lib 之外的构建）完全不变。
+ */
+#ifdef HENOSIS_FFI
+
+/* 自包含：生成物的顶部已经 include 过它（有头文件守卫，第二次是空操作），
+ * 但让本文件单独带 -DHENOSIS_FFI 也能编过（语法检查 / 未来的独立 TU）。 */
+#include "henosis/ffi.h"
+
+#define HI_FFI_MESSAGE_CAP 512
+
+struct hn_ctx {
+    hi_run_block *head;
+    char message[HI_FFI_MESSAGE_CAP];
+};
+
+/* 导出调用期间非 NULL；NULL 表示进程级 arena（exe 自己的 main）。 */
+static hn_ctx *hi_ffi_active = NULL;
+/* extern 方向从 main 调用时的默认 ctx：首次使用时创建。 */
+static hn_ctx *hi_ffi_default = NULL;
+
+static void hi_ffi_blocks_free(hi_run_block *head) {
+    while (head != NULL) {
+        hi_run_block *next = head->next;
+        free(head);
+        head = next;
+    }
+}
+
+hn_ctx *hn_ctx_new(void) {
+    hn_ctx *cx = (hn_ctx *)malloc(sizeof(hn_ctx));
+    if (cx == NULL) {
+        fprintf(stderr, "henosis: hn_ctx_new 分配失败\n");
+        exit(1);
+    }
+    cx->head = NULL;
+    cx->message[0] = '\0';
+    return cx;
+}
+
+void hn_ctx_free(hn_ctx *cx) {
+    if (cx == NULL) return;
+    if (hi_ffi_active == cx) hi_ffi_active = NULL;
+    hi_ffi_blocks_free(cx->head);
+    cx->head = NULL;
+    free(cx);
+}
+
+void *hn_ctx_alloc(hn_ctx *cx, size_t n) {
+    hi_run_block *block;
+    if (cx == NULL) return NULL;
+    block = (hi_run_block *)malloc(sizeof(hi_run_block) + n);
+    if (block == NULL) {
+        fprintf(stderr, "henosis: hn_ctx_alloc 分配失败（%zu 字节）\n", n);
+        exit(1);
+    }
+    /* 导出调用进行中（hi_ffi_active == cx）时，链头就是 hi_run_arena_head：生成代码的
+     * hi_run_alloc 只推那个头。这里必须推同一个头，否则两边各推一半——后推的那块会
+     * 从另一条链上被摘掉，hi_ffi_leave 交接时它既不在 cx 里也没人释放（每次调用漏一块）。
+     * 典型触发：导出的函数体里又调了一个 extern fn（shim 用 hn_ctx_alloc 复制文本入参）。 */
+    if (hi_ffi_active == cx) {
+        block->next = hi_run_arena_head;
+        hi_run_arena_head = block;
+        cx->head = block;
+    } else {
+        block->next = cx->head;
+        cx->head = block;
+    }
+    if (n > 0) memset((void *)(block + 1), 0, n);
+    return (void *)(block + 1);
+}
+
+hn_text hn_ctx_message(hn_ctx *cx) {
+    hn_text text;
+    if (cx == NULL) {
+        text.ptr = NULL;
+        text.len = 0;
+        return text;
+    }
+    text.ptr = (const uint8_t *)cx->message;
+    text.len = strlen(cx->message);
+    return text;
+}
+
+uint32_t hn_abi_version(void) {
+    return HN_ABI_VERSION;
+}
+
+void hi_ffi_fail(hn_ctx *cx, const char *message) {
+    if (cx == NULL) return;
+    if (message == NULL) message = "";
+    strncpy(cx->message, message, HI_FFI_MESSAGE_CAP - 1);
+    cx->message[HI_FFI_MESSAGE_CAP - 1] = '\0';
+}
+
+/* 宿主实现违反契约（extern 返回非 HN_OK / 实参无法编组）：按 ADR 0043 D5 当
+ * 运行期错误终止宿主进程，不伪装成业务错误。 */
+void hi_ffi_contract_fail(const char *message) {
+    fprintf(stderr, "运行时错误: %s\n", message ? message : "边界契约违例");
+    exit(1);
+}
+
+hn_ctx *hi_ffi_ctx(void) {
+    if (hi_ffi_active != NULL) return hi_ffi_active;
+    if (hi_ffi_default == NULL) hi_ffi_default = hn_ctx_new();
+    return hi_ffi_default;
+}
+
+hi_run_block *hi_ffi_enter(hn_ctx *cx) {
+    hi_run_block *saved = hi_run_arena_head;
+    if (cx == NULL) return saved;
+    hi_run_arena_head = cx->head;
+    hi_ffi_active = cx;
+    return saved;
+}
+
+void hi_ffi_leave(hn_ctx *cx, hi_run_block *saved) {
+    if (cx == NULL) return;
+    cx->head = hi_run_arena_head;
+    hi_run_arena_head = saved;
+    hi_ffi_active = NULL;
+}
+
+/* 出参文本：复制进 ctx（ADR 0043 D4：出参由 ctx 持有）。 */
+hn_text hi_ffi_text_out(hn_ctx *cx, const char *text) {
+    hn_text out;
+    size_t n = (text != NULL) ? strlen(text) : 0;
+    char *copy = (char *)hn_ctx_alloc(cx, n + 1);
+    if (copy == NULL) {
+        out.ptr = NULL;
+        out.len = 0;
+        return out;
+    }
+    if (n > 0) memcpy(copy, text, n);
+    copy[n] = '\0';
+    out.ptr = (const uint8_t *)copy;
+    out.len = n;
+    return out;
+}
+
+/* 入参文本：校验（v1 拒绝含 NUL 的 Text）并复制成内部 C 串；无效返回 NULL。 */
+const char *hi_ffi_text_cstr(hn_ctx *cx, hn_text text) {
+    char *copy;
+    size_t i;
+    if (text.len == 0) {
+        copy = (char *)hn_ctx_alloc(cx, 1);
+        if (copy == NULL) return NULL;
+        copy[0] = '\0';
+        return copy;
+    }
+    if (text.ptr == NULL) return NULL;
+    for (i = 0; i < text.len; i++) {
+        if (text.ptr[i] == 0) return NULL;
+    }
+    copy = (char *)hn_ctx_alloc(cx, text.len + 1);
+    if (copy == NULL) return NULL;
+    memcpy(copy, text.ptr, text.len);
+    copy[text.len] = '\0';
+    return copy;
+}
+
+hn_val hi_ffi_text_val(hn_ctx *cx, const char *text) {
+    hn_val value;
+    value.kind = HN_TEXT;
+    value.reserved = 0;
+    value.as.text = hi_ffi_text_out(cx, text);
+    return value;
+}
+
+#endif /* HENOSIS_FFI */
