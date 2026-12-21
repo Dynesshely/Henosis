@@ -123,6 +123,30 @@ LSP 规定 `Position.character` 以 **UTF-16 code unit** 计。仓库内部所�
 - 严重级别：语法/检查错误 `Error`；已知欠账（如未解析的标准库名字）不出诊断。
 - **一次解析产出全部诊断**，不要按需分次计算。
 - 解析失败时：只报语法错误，且**清空**上一次的语义诊断（避免残留）。
+- **错误码走稳定码**：`E-FFI-*` 等 `check` / `parser` 定义的 `E-` 码原样进 `code`，
+  不许在 LSP 侧另拟文案或另起命名（`diagnostics_for` 直接取 `CheckError::code`）。
+  唯一例外是 lint 的聚合值 `check`——它只是 lint 转手的粗粒度副本，LSP 丢弃后用
+  `check::check` 的真实区间与码重建。
+
+## 边界声明（`extern` / `export`）在编辑器里的表现
+
+语法见 `docs/decisions/0043-ffi-abi.md` D1。AST 上修饰符是 `Fn` 的**第一个子节点**
+（`Decorator`，`text` 为 `extern` / `export`），`Fn.start` 指向修饰符——这条形状
+决定了下面三处都**不能**用「`Fn.start` + 名字长度」取名字。
+
+| 能力 | 行为 |
+|---|---|
+| 语义高亮 | 修饰符按 `decorator` 类发（与 `with` 修饰器同色）；函数名仍按 `function` + `declaration` / `definition` |
+| 文档符号 | 与普通 `fn` 同 `kind`（12 = Function），`detail` 标 `extern` / `export`；`selectionRange` 用 `symbols::decl_name_span` 取**名字**，不是修饰符 |
+| 悬停 | 光标在修饰符上 → 一条边界声明说明（方向、该不该有体、会发什么符号）；光标在函数名上 → 签名带 `extern fn` / `export fn` 前缀，并追加一行「宿主提供实现」/「导出为 `hn_v1_<名字>`」 |
+| 文档内高亮 | 光标在修饰符上只高亮那一个词（修饰符不是符号，没有其他出现位置） |
+| 诊断 | `E-FFI-BODY` / `E-FFI-SIGNATURE` / `E-FFI-NAME` / `E-FFI-TYPE` / `E-FFI-DUP` 全部带真实区间；`E-FFI-TARGET` 是目标级拒绝，只由 `run` / `build` 打印，不进编辑器诊断 |
+| 补全 | 语句起始处（前缀 ≥ 2 字符）给 `extern fn` / `export fn` snippet；两者**不在** `is_expression_keyword` 名单里，表达式位置不出现 |
+| 格式化 | `extern` / `export` 与 `fn` 之间恰好一个空格；只认声明位（行首或 `{` `}` `;` 之后），幂等 |
+
+**去重约定**：同一声明上 `E-FFI-SIGNATURE` 已说明问题时，泛化的 `E-RETURN-TYPE`
+（同样指向该声明）不再重复出现——编辑器的两个重叠下划线不提供任何额外信息。
+这条去重只在 `lint` 侧做（`henosis check` 仍原样列出两条）。
 
 ## 悬停的返回约定
 

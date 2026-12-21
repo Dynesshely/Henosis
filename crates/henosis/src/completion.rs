@@ -305,6 +305,21 @@ const KEYWORD_SNIPPETS: &[KeywordSnippet] = &[
         detail: "function <name>(<params>) -> <Return> { … }（0004：与 fn 等价）",
         insert: "function ${1:name}(${2:params}) -> ${3:Return} {\n\t${4}\n}",
     },
+    // 边界声明（ADR 0043 D1）：extern / export 只在**语句起始**给出，不出现在
+    // 表达式位置——is_expression_keyword 不含它们，所以 `let f = extern` 不会弹这两个，
+    // 普通表达式不被污染。
+    KeywordSnippet {
+        keyword: "extern",
+        label: "extern fn",
+        detail: "extern fn <name>(<params>) -> <Return>（ADR 0043：宿主提供实现，不能写函数体）",
+        insert: "extern fn ${1:name}(${2:params}) -> ${3:Return}",
+    },
+    KeywordSnippet {
+        keyword: "export",
+        label: "export fn",
+        detail: "export fn <name>(<params>) -> <Return> { … }（ADR 0043：额外导出 hn_v1_<name>）",
+        insert: "export fn ${1:name}(${2:params}) -> ${3:Return} {\n\t${4}\n}",
+    },
     KeywordSnippet {
         keyword: "record",
         label: "record",
@@ -3683,12 +3698,23 @@ mod tests {
     // ---- 上下文语法：关键字固定结构（每条一个断言） ----
 
     /// 补全用的关键字必须都在 describe --json 里，避免编辑器侧对不上。
+    ///
+    /// 例外是**边界声明修饰符**（ADR 0043 D1）：`extern` / `export` 不是保留字
+    /// （`let extern = 1` 合法），所以它们不该进 describe 的 keywords——那条清单同时
+    /// 是语义高亮的 keyword 单一事实源，收进去会让同名变量被涂成关键字。这里反向锁住。
     #[test]
     fn ctx_keywords_stay_in_sync_with_describe_json() {
         let described = crate::parser::describe_json();
-        for snippet in KEYWORD_SNIPPETS {
+        const NOT_KEYWORDS: &[&str] = &["extern", "export"];
+        for snippet in KEYWORD_SNIPPETS.iter().filter(|s| !NOT_KEYWORDS.contains(&s.keyword)) {
             let needle = format!("\"{}\"", snippet.keyword);
             assert!(described.contains(&needle), "describe 缺 {}", snippet.keyword);
+        }
+        for keyword in NOT_KEYWORDS {
+            assert!(
+                !described.contains(&format!("\"{keyword}\"")),
+                "{keyword} 是边界声明修饰符、不是保留字（ADR 0043 D1），不应进 describe 的 keywords"
+            );
         }
         for keyword in ["filled", "started", "ended", "when", "by", "ref"] {
             let needle = format!("\"{}\"", keyword);

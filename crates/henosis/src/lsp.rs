@@ -468,6 +468,12 @@ fn handle(
                 Some((start, end, word)) => {
                     // 内建词法要知道前一个字符：`.trace` 这类选项集成员只在点号后成立。
                     let prev = text[..start].chars().next_back();
+                    // 边界修饰符（ADR 0043 D1）：extern / export 不是关键字、也没有符号表
+                    // 条目，但它们是真实的语法成分，必须能悬停出说明。判据是 AST 上真有
+                    // Fn 的 Decorator 子节点落在这个词的起点——同名变量不会有。
+                    if let Some(modifier) = ffi_modifier_at(&analysis.parsed, text, start) {
+                        return vec![hover_response(id, text, start, end, &ffi_modifier_markdown(modifier))];
+                    }
                     match find_symbol(&analysis.parsed, &analysis.table, text, &word, start) {
                         Some(hit) => {
                             let markdown =
@@ -766,7 +772,12 @@ fn diagnostics_for(text: &str) -> Vec<Json> {
     for d in lint::lint(text) {
         // `code == "check"` 是 lint 里语义错误的**粗粒度残留**：固定 1 字符宽、code 统一。
         // 丢掉它们，改由下面的 `check::check` 给出真实区间与具体 code。
-        if d.code == "check" {
+        //
+        // 边界声明（ADR 0043 D1）的 E-FFI-* 有两个来源：parser（如 E-FFI-BODY）与
+        // check（如 E-FFI-NAME）。parser 出过诊断时下面根本不跑 check（AST 不完整），
+        // 那一份必须留下；parser 干净时 check 会另给一份同码的**真实区间**诊断，
+        // 这里丢掉 lint 的转手副本，避免同一处出现两条。
+        if d.code == "check" || (parsed.diags.is_empty() && d.code.starts_with("E-FFI-")) {
             continue;
         }
         let length = d.length.max(1);
@@ -1145,6 +1156,47 @@ fn word_at(text: &str, byte: usize) -> Option<(usize, usize, String)> {
     Some((start, end, text[start..end].to_string()))
 }
 
+/// 光标所在的 extern / export 修饰符（ADR 0043 D1）。
+///
+/// 判据是 AST：`Fn` 的**第一个子节点**是 `Decorator`、且它的起始 token 的字节正好是
+/// 光标所在词的起点。不按「文本等于 extern」判——extern 不是保留字（ADR D1），
+/// 同名变量、`with extern` 这类类型修饰器都不该命中。
+fn ffi_modifier_at(
+    parsed: &ParseResult,
+    text: &str,
+    byte: usize,
+) -> Option<crate::parser::FfiModifier> {
+    let _ = text;
+    fn walk(
+        node: &Node,
+        tokens: &[crate::lexer::Token],
+        byte: usize,
+    ) -> Option<crate::parser::FfiModifier> {
+        if node.kind == NodeKind::Fn {
+            if let Some(decorator) = node.children.first() {
+                if decorator.kind == NodeKind::Decorator
+                    && tokens.get(decorator.start).map(|t| t.start) == Some(byte)
+                {
+                    return crate::parser::ffi_modifier(node);
+                }
+            }
+        }
+        node.children.iter().find_map(|child| walk(child, tokens, byte))
+    }
+    walk(&parsed.root, &parsed.tokens, byte)
+}
+
+/// 边界修饰符的悬停正文（ADR 0043 第一节）：说清方向、该不该有体、会发什么符号。
+///
+/// 第一行用 `**修饰符 fn**` 标记而不是代码块：与既有「`**关键字** x`」同属
+/// docs/ecosystem/lsp.md「悬停的返回约定」允许的两种首行形态。
+fn ffi_modifier_markdown(modifier: crate::parser::FfiModifier) -> String {
+    match modifier {
+        crate::parser::FfiModifier::Extern => "**extern fn**（边界声明，ADR 0043 D1）\n\n声明的是**宿主提供实现**的函数：本模块不生成定义，链接期由宿主侧（C 源码 / 目标文件）提供同名符号。因此不能写函数体（E-FFI-BODY）、必须在模块顶层（E-FFI-SIGNATURE）、名字必须是 C 标识符（E-FFI-NAME）、签名只能用边界闭集里的类型（E-FFI-TYPE）；`henosis run` 不能运行它（E-FFI-TARGET）。".to_string(),
+        crate::parser::FfiModifier::Export => "**export fn**（边界声明，ADR 0043 D1）\n\n把这个函数**导出**给宿主调用：必须是本模块自己的实现（缺函数体会报 E-FFI-BODY），产物里额外发一个 `hn_v1_<名字>` 符号；调用与导出都用原拼写，不参与首字母大小写折叠。".to_string(),
+    }
+}
+
 /// hover / definition 共用的一次查询结果。
 ///
 /// 解析与符号收集由调用方各做**一次**，这里只带引用出去——
@@ -1155,6 +1207,8 @@ struct SymbolHit<'a> {
     decl: usize,
     /// 与它同名的函数条数（含自己）；1 表示没有重载
     overloads: usize,
+    /// 边界修饰符（extern / export，ADR 0043 D1）；普通声明是 None
+    ffi: Option<crate::parser::FfiModifier>,
 }
 
 fn find_symbol<'a>(
@@ -1208,11 +1262,25 @@ fn find_symbol<'a>(
     };
     // 声明关键字本身不是标识符：取名字的规则只有 symbols 一份实现（见 §3.1）。
     let decl = crate::symbols::decl_name_byte(text, &parsed.tokens, chosen.start, &chosen.name);
+    // 边界声明（ADR 0043 D1）：hover 的签名要带修饰符前缀，还要说清会发什么符号。
+    let ffi = fn_node_at(&parsed.root, chosen.start).and_then(crate::parser::ffi_modifier);
     Some(SymbolHit {
         symbol: chosen,
         decl,
         overloads,
+        ffi,
     })
+}
+
+/// 起始 token 下标为 `start` 的 `Fn` 节点（判断边界修饰符用）。
+///
+/// 边界声明的 `Fn.start` 与修饰符 `Decorator.start` 都指向修饰符那一个 token，
+/// 所以符号表里的 `Symbol::start` 就是它——这里按同一个下标反查回 AST 节点。
+fn fn_node_at<'a>(node: &'a Node, start: usize) -> Option<&'a Node> {
+    if node.kind == NodeKind::Fn && node.start == start {
+        return Some(node);
+    }
+    node.children.iter().find_map(|child| fn_node_at(child, start))
 }
 
 // ---- signatureHelp ----
@@ -1767,6 +1835,22 @@ const HIGHLIGHT_KIND_TEXT: f64 = 1.0;
 ///    `includeDeclaration` 开关，漏掉声明就是漏了一处高亮；
 /// 2. 输出 `DocumentHighlight`（`{ range, kind }`），不是 `Location`（不带 `uri`）。
 fn document_highlight(text: &str, analysis: &DocAnalysis, position: &Json) -> Vec<Json> {
+    // 边界修饰符（ADR 0043 D1）不是符号，但确实是这一处的语法成分：光标落在
+    // extern / export 上时只把这一个词高亮（没有「其他出现位置」可连带）。
+    let byte = position_to_byte(text, position);
+    if let Some((start, end, _word)) = word_at(text, byte) {
+        if ffi_modifier_at(&analysis.parsed, text, start).is_some() {
+            let (line, character) = offset_position(text, start);
+            let (end_line, end_character) = offset_position(text, end);
+            return vec![Json::Obj(vec![
+                (
+                    "range".into(),
+                    range_json(line, character, end_line, end_character),
+                ),
+                ("kind".into(), Json::Num(HIGHLIGHT_KIND_TEXT)),
+            ])];
+        }
+    }
     let Some(target) = symbol_at_position(
         text,
         &analysis.parsed,
@@ -2313,7 +2397,12 @@ fn symbol_hover_markdown(hit: &SymbolHit, word: &str) -> String {
                     }
                 })
                 .collect();
-            let mut signature = format!("fn {word}({})", params.join(", "));
+            // 边界声明（ADR 0043 D1）的签名带修饰符前缀：hover 要能看出「这是宿主
+            // 提供的 / 导出给宿主的」，而不是一条普通 fn。
+            let mut signature = match hit.ffi {
+                Some(modifier) => format!("{} fn {word}({})", modifier.as_str(), params.join(", ")),
+                None => format!("fn {word}({})", params.join(", ")),
+            };
             if let Some(ret) = &symbol.ret {
                 signature.push_str(" -> ");
                 signature.push_str(ret);
@@ -2340,6 +2429,18 @@ fn symbol_hover_markdown(hit: &SymbolHit, word: &str) -> String {
     if hit.overloads > 1 {
         let others = hit.overloads - 1;
         value.push_str(&format!("\n// 另有 {others} 个重载"));
+    }
+    // 边界声明（ADR 0043 D1）：一行说清「谁提供实现 / 导出成什么符号」。
+    match hit.ffi {
+        Some(crate::parser::FfiModifier::Extern) => value.push_str(&format!(
+            "\n// 宿主提供实现（C ABI）：本模块不发定义，链接期需要宿主侧的 {} 符号",
+            symbol.name
+        )),
+        Some(crate::parser::FfiModifier::Export) => value.push_str(&format!(
+            "\n// 导出给宿主：产物里额外发 {}（ADR 0043 D1）",
+            crate::ir::abi::export_symbol(&symbol.name)
+        )),
+        None => {}
     }
     format!("```henosis\n{value}\n```")
 }
@@ -2860,11 +2961,23 @@ fn document_symbols(text: &str) -> Vec<Json> {
             .and_then(|i| parsed.tokens.get(i))
             .map(|t| t.end)
             .unwrap_or(start);
-        // 名字本身的范围：LSP 要求 selectionRange 是 range 的子区间，
-        // 名字长度按字节取，与源码里的标识符一致。
-        let name_end = (start + name.len()).min(text.len()).max(start);
+        // 名字本身的范围：LSP 要求 selectionRange 是 range 的子区间。
+        //
+        // 边界声明（ADR 0043 D1）的 Fn.start 指向 extern / export 修饰符，按
+        // 「首 token + 名字长度」算会把 ext 三个字母当成名字（大纲里选中错误的列）。
+        // 声明名的唯一取法是 symbols::decl_name_span（3 token 前视覆盖 extern fn 名字）；
+        // 普通声明保持原有口径不变。
+        let ffi = crate::parser::ffi_modifier(node);
+        let (name_start, name_end) = match ffi {
+            Some(_) => crate::symbols::decl_name_span(text, &parsed.tokens, node.start, &name),
+            None => {
+                let end = (start + name.len()).min(text.len()).max(start);
+                (start, end)
+            }
+        };
         let (start_line, start_char) = offset_position(text, start);
         let (end_line, end_char) = offset_position(text, end.max(start));
+        let (sel_start_line, sel_start_char) = offset_position(text, name_start.min(text.len()));
         let (sel_end_line, sel_end_char) = offset_position(text, name_end);
         let range = Json::Obj(vec![
             (
@@ -2886,8 +2999,8 @@ fn document_symbols(text: &str) -> Vec<Json> {
             (
                 "start".into(),
                 Json::Obj(vec![
-                    ("line".into(), Json::Num(start_line as f64)),
-                    ("character".into(), Json::Num(start_char as f64)),
+                    ("line".into(), Json::Num(sel_start_line as f64)),
+                    ("character".into(), Json::Num(sel_start_char as f64)),
                 ]),
             ),
             (
@@ -2898,7 +3011,7 @@ fn document_symbols(text: &str) -> Vec<Json> {
                 ]),
             ),
         ]);
-        out.push(Json::Obj(vec![
+        let mut fields = vec![
             ("name".into(), Json::Str(name)),
             ("kind".into(), Json::Num(kind)),
             ("range".into(), range),
@@ -2906,7 +3019,13 @@ fn document_symbols(text: &str) -> Vec<Json> {
             // （那条路径要求 location），进而抛 Cannot read properties of undefined，
             // 大纲与 Ctrl+Shift+O 直接失效。
             ("selectionRange".into(), selection_range),
-        ]));
+        ];
+        // 边界声明（ADR 0043 D1）在大纲里与普通 fn 同图标（Function），用 detail 区分方向：
+        // 只看名字分不出「宿主提供」和「导出给宿主」。
+        if let Some(modifier) = ffi {
+            fields.push(("detail".into(), Json::Str(modifier.as_str().to_string())));
+        }
+        out.push(Json::Obj(fields));
     }
     out
 }

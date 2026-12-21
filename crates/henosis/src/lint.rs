@@ -65,20 +65,43 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
     // 元组类型标注的误用（元素类型不符、元数不符）也走这一条：逐位置比较的唯一
     // 事实源是 check 的 Vty::Tuple 臂，lint 不再复制第二套规则（两层各报一遍
     // 同一条错，用户会在编辑器里看到两条重复的下划线）。
+    //
+    // 边界声明（ADR 0043）是**例外**：`E-FFI-*` 是 ADR 定死的稳定码，脚本与编辑器按码
+    // 分诊；落成聚合值 `check` 等于把码丢掉（`henosis lint` 只印 `[check]`）。
+    // 所以 FFI 家族原样透出真实码，其余语义错误仍是聚合值——`lsp.rs` 靠 `check`
+    // 认出「lint 转手的粗粒度副本」并丢弃，改这里要同步 `lsp::diagnostics_for`。
+    let mut ffi_spans: Vec<(usize, usize)> = Vec::new();
+    let mut check_diags: Vec<(usize, usize, Option<&'static str>, String)> = Vec::new();
     for error in check::check(&parsed.root, &table) {
         // 位置走 `CheckError::byte_range`——token 下标 → 字节区间只有这一份换算，
         // LSP 也用同一条。长度必须是**真实宽度**（以前固定 1 字符）：否则终端与
         // `--json` 只能指出「从哪开始」，看不出错覆盖了多大范围。
         let (start_byte, end_byte) = error.byte_range(&parsed.tokens);
+        let code = error.code.as_str();
+        let ffi = code.starts_with("E-FFI-");
+        if ffi {
+            ffi_spans.push((start_byte, end_byte));
+        }
+        check_diags.push((start_byte, end_byte, ffi.then_some(code), error.message));
+    }
+    for (start_byte, end_byte, ffi_code, message) in check_diags {
+        // 同一区间上已经有更具体的 `E-FFI-*` 时，不再补一条泛化诊断：
+        // `extern fn f()`（漏写返回类型）同时命中 `E-FFI-SIGNATURE` 与 `E-RETURN-TYPE`，
+        // 两条区间完全相同，编辑器里是两个重叠的下划线。只说更具体的那条。
+        if ffi_code.is_none()
+            && ffi_spans
+                .iter()
+                .any(|(start, end)| *start == start_byte && *end == end_byte)
+        {
+            continue;
+        }
         out.push(Diagnostic {
             line: line_of(src, start_byte),
             column: column_of(src, start_byte),
             length: span_length(src, start_byte, end_byte),
             severity: Severity::Error,
-            // code 仍是聚合值 `check`：`lsp.rs` 靠它认出「lint 转手的粗粒度副本」，
-            // 丢弃后由 `check::check` 给出真实 code（`E-` 前缀）。改这个字符串要同步 lsp。
-            code: "check",
-            message: error.message,
+            code: ffi_code.unwrap_or("check"),
+            message,
         });
     }
 

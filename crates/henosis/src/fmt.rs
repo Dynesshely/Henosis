@@ -388,9 +388,74 @@ fn space_pipe_operator(src: &str) -> String {
     out
 }
 
+/// 定点：`extern` / `export` 与紧随其后的 `fn` / `function` 之间恰好一个空格（ADR 0043 D1）。
+///
+/// 只认**声明位**：修饰符必须是行内第一个 token（前面只有换行），或紧跟 `{` / `}` / `;`。
+/// 理由：extern / export 不是保留字（ADR 0043 D1），`let extern = 1` 里的同名变量也会
+/// 出现在源码里，不能按文本一刀切。
+///
+/// 已经是「一个空格」时不改写任何字节，所以幂等；字符串 / 注释天然不受影响
+/// （它们是单个 token，里面的空白不参与重排）。
+fn space_ffi_modifier(src: &str) -> String {
+    use crate::lexer::{lex, TokenKind};
+    let Ok(tokens) = lex(src) else {
+        return src.to_string();
+    };
+    // 参与判断的 token 序列：空白与注释跳过。换行保留——它是「行首」的判据。
+    let sig: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment | TokenKind::Eof))
+        .map(|(i, _)| i)
+        .collect();
+    let text_of = |index: usize| tokens[sig[index]].text(src);
+    // (需要被替换成单个空格的区间起点, 区间终点)
+    let mut gaps: Vec<(usize, usize)> = Vec::new();
+    for i in 0..sig.len() {
+        if !matches!(text_of(i), "extern" | "export") {
+            continue;
+        }
+        let Some(&next) = sig.get(i + 1) else { continue };
+        if !matches!(tokens[next].text(src), "fn" | "function") {
+            continue;
+        }
+        let at_decl = match i.checked_sub(1) {
+            None => true,
+            Some(prev) => {
+                let before = &tokens[sig[prev]];
+                before.kind == TokenKind::Newline
+                    || (before.kind == TokenKind::Punct
+                        && matches!(before.text(src), "{" | "}" | ";"))
+            }
+        };
+        if !at_decl {
+            continue;
+        }
+        let gap_start = tokens[sig[i]].end;
+        let gap_end = tokens[next].start;
+        if gap_end <= gap_start || &src[gap_start..gap_end] == " " {
+            continue;
+        }
+        gaps.push((gap_start, gap_end));
+    }
+    if gaps.is_empty() {
+        return src.to_string();
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut copied = 0usize;
+    for (start, end) in gaps {
+        out.push_str(&src[copied..start]);
+        out.push(' ');
+        copied = end;
+    }
+    out.push_str(&src[copied..]);
+    out
+}
 pub fn format_source(src: &str) -> String {
+    // 定点：`extern` / `export` 与紧随的 `fn` 之间恰好一个空格（ADR 0043 D1）。
+    let src = space_ffi_modifier(src);
     // 定点：`|>` 两侧各一个空格（与 normalize_spacing / LSP 的管道格式一致）。
-    let src = space_pipe_operator(src);
+    let src = space_pipe_operator(&src);
     // 定点：只给 `<=` / `>=` 两侧补空格（默认管线也做运算符合格化，见函数注释）。
     let src = space_comparison_operators(&src);
     // 定点：`then` 两侧各一个空格（表达式层与语句层同一条规则，见 0028「二·补」）。
