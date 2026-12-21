@@ -62,7 +62,9 @@ use crate::ir::{
 /// 以及原生适配层的**临时文本缓冲**——正则 findAll / replace 的数组与字符串、
 /// Json 的 display / serialize / stringify / 字符串载荷（P2 第三步），
 /// 以及 Header 的**条目物化**——`with` / `set` 复制的 entries 数组、`getAll` 的
-/// 结果数组、条目记录与小写头名（P2 第四步）。
+/// 结果数组、条目记录与小写头名（P2 第四步），
+/// 以及**解析错误文本**——`Integer.parse` / `Number.parse` 的失败载荷
+/// （memory-s6）。
 ///
 /// 判据落在**已发射的文本**上，与 `finish` 里 `ensure_runtime_for_emitted_types` 同一
 /// 思路：文本就是产物本身。这样不必维护「哪些 MIR 形状会分配」的清单——那种清单
@@ -71,7 +73,7 @@ use crate::ir::{
 ///
 /// 误判方向只会是「多发一条空转的释放」（例如只读列表的打印器也命中前缀）——
 /// 安全的一侧；不会漏掉真的分配。
-pub(crate) const RUN_ARENA_MARKERS: [&str; 23] = [
+pub(crate) const RUN_ARENA_MARKERS: [&str; 25] = [
     "hi_run_alloc(",
     "hi_run_calloc(",
     "hi_list_",
@@ -109,6 +111,28 @@ pub(crate) const RUN_ARENA_MARKERS: [&str; 23] = [
     "hi_header_get_all",
     "hi_header_with",
     "hi_header_set",
+    // ---- 解析错误文本（`cbackend_runtime.c`）----
+    //
+    // `hi_parse_error_text` 是 `Integer.parse` / `Number.parse` **失败载荷**的唯一来源：
+    // 前缀 + trim 后的原文拼成一个新串，交给 `hi_result.error` / `hi_fresult.error`。
+    // 它不 realloc、不 free，运行时不掌握别名数量，所以从 `hi_run_alloc` 分配、
+    // 在运行边界归还（memory-s6）。C 后端发 `hi_parse_int_result(` /
+    // `hi_parse_float_result(`，LLVM 发 `@hi_parse_int_result_ptr(` /
+    // `@hi_parse_float_result_ptr(`——两条路线的入口名都以这两个全名为前缀，而
+    // `RUN_ARENA_MARKERS` 的判据是**已发射文本的全名子串匹配**（C 侧
+    // `resolve_run_arena_release`、LLVM 侧同名收尾函数都是 `emitted.contains(marker)`），
+    // 所以同一个全名就同时覆盖 C 与 `_ptr` 变体。这里**不**走 `marker_is_called`：那套
+    // 「标记 + 标识符 + `(`」的调用形状判据只服务 `NATIVE_HANDLE_MARKERS`（字面量误命中
+    // 会误发 `hi_native_release_all`），arena 表一直是纯子串判据。
+    //
+    // 因此字符串字面量里恰好出现这两个全名时也会多发一条空转释放——与表头其余前缀
+    // （`hi_slist_` 等）同一方向，安全侧。
+    //
+    // **故意不用 `hi_parse_` 前缀**：`tryParse` 走 `hi_parse_int_opt` /
+    // `hi_parse_float_opt`，那条路径不分配任何块，宽前缀会把它也拖进 arena 生命周期
+    // （多发一条空转的释放调用）。
+    "hi_parse_int_result",
+    "hi_parse_float_result",
 ];
 
 /// 生成代码里出现这些名字，就说明程序**创建过原生句柄**（`hi_native_track` 的登记项），

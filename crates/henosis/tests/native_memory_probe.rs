@@ -12,9 +12,9 @@
 //!    标注的单边形状**（全文本字面量列表，见 `TEXT_LITERAL_LIST`——两种表示本来就不同）
 //!    之外，还要求两条路线的 `live` 相等。
 //!
-//! ## 运行边界 arena 已经覆盖闭包环境、堆容器、原生临时文本与 Header 条目
+//! ## 运行边界 arena 已经覆盖闭包环境、堆容器、原生临时文本、Header 条目与解析错误文本
 //!
-//! ADR 0040 P2 的四步真实修复：
+//! ADR 0040 P2 的五步真实修复：
 //!
 //! - **S1**：闭包捕获环境改由运行边界 arena 分配，`main` 末尾 / `atexit` 统一释放；
 //! - **S2**：List / Cell / Map / record box 的载荷接进**同一个** arena
@@ -33,6 +33,13 @@
 //!   释放时登记表本身也 `free`，并把指针 / 长度 / 容量清零，所以重复调用是空转、
 //!   不会 double free。**句柄的分配入口一个没动**。归还判据看「入口是否被调用」
 //!   而不是裸文本子串：字符串字面量里的同名文本不触发（见 P2 复核）。
+//! - **S6**（memory-s6）：`Integer.parse` / `Number.parse` 的**失败载荷文本**
+//!   （`hi_parse_error_text`）改从同一个 arena 分配。它与 S3 的临时文本同一形状：
+//!   不 realloc、不 free，运行时不掌握别名数量，所以从 `hi_run_alloc` 分配、
+//!   在运行边界归还。同文件的 `hi_parse_f64` 那份临时 `buffer` **不放进来**——它
+//!   用完即 `free`，是自管生命周期的 libc 块，塞进 arena 再 free 就是堆损坏。
+//! - **S6 范围**（memory-s6）：只换了这一组入口；`hi_str_split_fields` 的数组
+//!   （构造中 `realloc`）、Fs / Process 自管的宽字符缓冲仍在原地，属后续批次。
 //!
 //! 于是**堆容器类** workload 与 **Header 条目物化** workload 的 `live` 基线都是 **0**：
 //! 报告点在 `main` 体末尾、arena 释放**之后**，读到的是"退出前已经归还"的真实快照。
@@ -51,8 +58,9 @@
 //! 而不是靠一个绝对值蒙对。
 //!
 //! **`live` 归零不是 leak-free 证明。** 它只说明这几个最小 workload 的堆块都在
-//! 归还点上归还了。仍然漏的路径（`hi_str_split_fields` 的字符串、解析错误文本、
-//! `henosis-rt` 内部）不在本文件覆盖范围内；arena / 句柄表也只在
+//! 归还点上归还了。仍然漏的路径（`hi_str_split_fields` 的数组与切分段、
+//! Fs / Process 自管的宽字符缓冲、`henosis-rt` 内部）不在本文件覆盖范围内；
+//! arena / 句柄表也只在
 //! 运行边界归还，**峰值内存不变**（循环里构造的每一块都活到程序结束）。
 //! 公开文案不得据此宣称 leak-free。
 //!
@@ -1757,5 +1765,166 @@ fn marker_text_in_a_string_literal_still_runs_three_way() {
         "hi_result_record_box\n",
         0,
         0,
+    );
+}
+
+// ---- S6：解析错误文本（`Integer.parse` / `Number.parse` 的 Err 载荷） ----
+//
+// `hi_parse_error_text` 是这两条 `parse` 失败载荷的**唯一**来源：前缀 + trim 后的原文
+// 拼成一个新串，交给 `hi_result.error` / `hi_fresult.error`。它与 S3 的正则 / Json
+// 临时文本同一形状：**不 realloc、也不 free**，运行时不掌握别名数量（打印、插值、
+// 存进记录 / 列表都行），所以从 `hi_run_alloc` 分配、在运行边界归还（memory-s6）。
+//
+// 同文件的 `hi_parse_f64` 里那份临时 `buffer` **不同**：它在 `strtod` 之后立刻 `free`，
+// 属于自己管理生命周期的 libc 块；把 arena 块交给 libc `free` 是堆损坏，所以它保持
+// 原样，**不在**本组——下面的结构断言双向钉住这条边界。
+
+/// 两条 `parse` 的失败路径 + 一条成功路径。
+///
+/// 修前每次失败各留 1 块（`hi_parse_error_text` 的 `malloc`），所以 C / LLVM 都是 2；
+/// 修后都是 0。成功路径（`Integer.parse("42")`）本身不分配，它只让输出里同时出现
+/// Ok 与 Err 两种载荷。
+const PARSE_ERROR_TEXT: &str = r#"main() {
+    switch Integer.parse("  nope ") {
+        Ok(n) => print(n)
+        Err(e) => print(e)
+    }
+    switch Number.parse("1x") {
+        Ok(v) => print(v)
+        Err(e) => print(e)
+    }
+    switch Integer.parse("42") {
+        Ok(n) => print(n)
+        Err(e) => print(e)
+    }
+}
+"#;
+
+#[test]
+fn parse_error_text_baseline_matches_both_backends() {
+    probe_three_way(
+        "parse-error-text",
+        PARSE_ERROR_TEXT,
+        "无法解析整数: nope\n无法解析数值: 1x\n42\n",
+        0,
+        0,
+    );
+}
+
+/// 分配入口钉在运行时源码上（不需要编译器，三平台都会跑）。
+///
+/// 与 S3 / S4 的结构断言同一目的：`live` 只说明这个 workload 没留下块，这条直接钉
+/// 「入口换了、且没有 free」。`hi_run_alloc(` 里含 `alloc(`，所以先剥掉它再查裸 libc
+/// 入口（与 S4 的写法同源）。反向同时钉住 `hi_parse_f64` 的临时 buffer **不**进
+/// arena——那才是「arena 块交给 libc free」的堆损坏入口。
+#[test]
+fn parse_error_text_allocator_is_the_run_arena() {
+    let source = henosis::runtime::runtime_prelude();
+    let body = function_body(source, "static char *hi_parse_error_text(");
+    assert!(
+        body.contains("hi_run_alloc("),
+        "hi_parse_error_text 的错误文本没有走运行边界 arena：\n{body}"
+    );
+    let bare = body.replace("hi_run_alloc(", "");
+    assert!(
+        !bare.contains("malloc("),
+        "hi_parse_error_text 里还有裸 malloc：\n{body}"
+    );
+    assert!(
+        !bare.contains("free("),
+        "hi_parse_error_text 里还有 free——arena 块交给 libc free 是堆损坏：\n{body}"
+    );
+    // 反例：临时 buffer 是**自己 free** 的 libc 块，塞进 arena 就是堆损坏。
+    let f64 = function_body(source, "static int hi_parse_f64(");
+    assert!(
+        !f64.contains("hi_run_alloc("),
+        "hi_parse_f64 的临时 buffer 不该进 arena（它用完即 free）：\n{f64}"
+    );
+    assert!(
+        f64.contains("free(buffer);"),
+        "hi_parse_f64 的临时 buffer 不再 free 了——判据前提变了：\n{f64}"
+    );
+}
+
+/// 默认产物：解析错误文本让程序带上 arena 生命周期（不需要编译器）。
+///
+/// 守的是 `RUN_ARENA_MARKERS` 与运行时入口的**对应关系**：换了分配入口却忘了加标记，
+/// `main` 末尾就不会发释放，归还点退回 `atexit`——探针在**有编译器的机器**上会红，
+/// 这条在**所有平台**上先红（与 S3 / S4 同一条防线）。
+#[test]
+fn parse_error_text_lives_in_the_run_arena() {
+    let mir = henosis::lower::lower_source(PARSE_ERROR_TEXT).expect("下降到 MIR 失败");
+    let c = henosis::ir_to_c::compile(&mir).expect("C 代码生成失败");
+    let user = c
+        .strip_prefix(henosis::runtime::runtime_prelude())
+        .expect("C 产物没有以运行时前缀开头");
+    for needle in ["hi_parse_int_result(", "hi_parse_float_result("] {
+        assert!(
+            user.contains(needle),
+            "C 产物里没有 {needle}（workload 的两个失败路径没被发射？）：\n{user}"
+        );
+    }
+    let main_body = &user[user.find("int main(void) {").expect("没有 main")..];
+    let release = main_body
+        .find("hi_run_arena_release();")
+        .expect("main 里没有发 hi_run_arena_release()——解析错误文本会漏");
+    let ret = main_body.find("return 0;").expect("main 里没有 return 0;");
+    assert!(
+        release < ret,
+        "hi_run_arena_release() 排在 return 之后（死代码）：\n{main_body}"
+    );
+
+    let ir = henosis::ir_to_llvm::compile(&mir).expect("LLVM 代码生成失败");
+    for needle in ["@hi_parse_int_result_ptr(", "@hi_parse_float_result_ptr("] {
+        assert!(
+            ir.contains(needle),
+            "IR 里没有 {needle}（workload 的两个失败路径没被发射？）：\n{ir}"
+        );
+    }
+    let ir_main = &ir[ir.find("define i32 @main() {").expect("没有 @main")..];
+    assert!(
+        ir_main
+            .find("call void @hi_run_arena_release()")
+            .expect("LLVM main 里没有发 @hi_run_arena_release()——解析错误文本会漏")
+            < ir_main
+                .find("ret i32 0")
+                .expect("LLVM main 里没有 ret i32 0"),
+        "LLVM 的 @hi_run_arena_release() 排在 ret 之后（死代码）：\n{ir_main}"
+    );
+}
+
+/// 标记精度：`tryParse` 只走 `hi_parse_*_opt`，**不分配**，所以不该发释放。
+///
+/// 若把标记放宽成 `hi_parse_` 前缀，这条会红——那是「多发一条空转释放」，虽然安全，
+/// 但会让「不用堆的产物逐字节不变」这条性质失真（与 Header `get` 同一条精度要求）。
+#[test]
+fn parse_try_parse_only_does_not_emit_the_release() {
+    const SRC: &str = "main() {\n    print(Integer.tryParse(\"7\"))\n}\n";
+    assert_eq!(
+        henosis::eval::run(SRC).expect("解释器失败"),
+        "7\n",
+        "tryParse 的解释器基准变了"
+    );
+    let mir = henosis::lower::lower_source(SRC).expect("下降到 MIR 失败");
+    let c = henosis::ir_to_c::compile(&mir).expect("C 代码生成失败");
+    let user = c
+        .strip_prefix(henosis::runtime::runtime_prelude())
+        .expect("C 产物没有以运行时前缀开头");
+    assert!(
+        user.contains("hi_parse_int_opt("),
+        "tryParse 没有落到 hi_parse_int_opt：\n{user}"
+    );
+    assert!(
+        !user.contains("hi_run_arena_release();"),
+        "只调 tryParse 不该发 hi_run_arena_release()——标记误报了：\n{user}"
+    );
+    let ir = henosis::ir_to_llvm::compile(&mir).expect("LLVM 代码生成失败");
+    assert!(
+        ir.contains("call void @hi_parse_int_opt_ptr("),
+        "LLVM 的 tryParse 没有落到 @hi_parse_int_opt_ptr：\n{ir}"
+    );
+    assert!(
+        !ir.contains("@hi_run_arena_release"),
+        "只调 tryParse 不该发 @hi_run_arena_release——标记误报了：\n{ir}"
     );
 }

@@ -133,6 +133,7 @@ typedef double hi_float;
  * | 记录 / Map 元素的装箱块 | `hi_record_box` | 到程序结束 |
  * | `Cell` | `hi_cell_new` | 到程序结束 |
  * | Map 的键数组 / 值槽 / entries | `hi_map_*` / `hi_vals` | 到程序结束 |
+ * | 原生解析错误文本（`Integer.parse` / `Number.parse` 的 Err 载荷） | `hi_parse_error_text` | 到程序结束 |
  *
  * 释放点：生成代码在 `main` 体末尾、`return` 之前发一次 `hi_run_arena_release()`；
  * 运行时另在第一次分配时登记 `atexit` 兜底，覆盖入口里的显式 `return` 与 C 侧
@@ -152,6 +153,11 @@ typedef double hi_float;
  * - `hi_parse_f64` 的临时 `buffer`（用完即 `free`）。
  * 这些仍用 libc 分配，生命周期由各自函数负责；把 arena 块交给 realloc/free 是
  * 堆损坏（块头会被当成用户数据），不是"多释放一次"。
+ *
+ * 反过来，**不 realloc、也不 free** 的临时文本可以进来：S3 的正则 / Json 文本、
+ * S4 的 Header 条目物化，以及 S6 的**解析错误文本**（`hi_parse_error_text`——它是
+ * `Result` 的 `error` 载荷，可能被打印、插值或存进容器，运行时不掌握别名数量）。
+ * 判据是「这块有没有第二个所有者会自己释放它」，不是「它是不是临时文本」。
  *
  * 每个块自带一个 `next` 头链成单向链表：分配 1 块、释放 1 块，探针的 `live`
  * 因此就是"未归还块数"，不额外引入登记表分配。头里垫一个 `double` 让载荷落在
@@ -2208,7 +2214,18 @@ static int hi_parse_int64(const char *text, hi_int *out) {
     return 1;
 }
 
-/* 错误信息与解释器一致：无法解析整数: <trim 后的原文>。 */
+/* 错误信息与解释器一致：无法解析整数: <trim 后的原文>。
+ *
+ * **运行边界 arena**（ADR 0040 P2 / issue #23，memory-s6）。这条文本是
+ * `Integer.parse` / `Number.parse` 失败载荷（`hi_result.error` / `hi_fresult.error`）
+ * 的**唯一**来源，形状与 S3 的正则 / Json 临时文本完全一样：**不 realloc、也不 free**，
+ * 运行时不掌握别名数量（打印、插值、存进记录 / 列表都可以）。所以它从
+ * `hi_run_alloc` 分配、由 `main` 末尾的 `hi_run_arena_release()` / `atexit` 兜底
+ * 统一归还。
+ *
+ * **不要**与同文件的 `hi_parse_f64` 那份临时 `buffer` 混为一谈：那份在 `strtod`
+ * 之后立刻 `free`，是自己管理生命周期的 libc 块；把 arena 块交给 libc `free` 是
+ * 堆损坏（块头被当成用户数据），不是「多释放一次」。 */
 static char *hi_parse_error_text(const char *prefix, const char *text) {
     const char *begin = text;
     const char *end = text + strlen(text);
@@ -2216,7 +2233,9 @@ static char *hi_parse_error_text(const char *prefix, const char *text) {
     while (end > begin && hi_is_ascii_space(end[-1])) end--;
     size_t prefix_len = strlen(prefix);
     size_t body_len = (size_t)(end - begin);
-    char *out = (char *)malloc(prefix_len + body_len + 1);
+    char *out = (char *)hi_run_alloc((hi_int)(prefix_len + body_len + 1));
+    /* `hi_run_alloc` 失败时已打印错误并 `exit(1)`；这个判断与其余 arena 调用点同形，
+     * 只是防御「入口以后改成返回 NULL」的改动。 */
     if (!out) {
         fputs("内存分配失败\n", stderr);
         exit(1);

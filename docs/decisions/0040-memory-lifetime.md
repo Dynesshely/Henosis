@@ -47,6 +47,10 @@
   `hi_header_get_all` / `hi_header_copy_items` / `hi_header_lower_name` /
   `hi_header_make_entry`）自 P2 第四步起改由运行边界 arena 分配、`main` 末尾 / `atexit`
   统一归还——它仍**不是**按作用域释放，也**不**等于 leak-free。
+- 原生解析错误文本（`cbackend_runtime.c` 的 `hi_parse_error_text`，即 `Integer.parse` /
+  `Number.parse` 的失败载荷）自 P2 第六步（memory-s6）起改由运行边界 arena 分配
+  （`hi_run_alloc`）、`main` 末尾 / `atexit` 统一归还——它仍**不是**按作用域释放，
+  也**不**等于 leak-free。
 - 闭包捕获环境自 memory-s1（P2 第一步）起由运行边界 arena 分配（`hi_run_alloc`），
   `main` 末尾 / `atexit` 统一归还；它仍是**每个构造一块、活到程序结束**，不是按作用域
   释放，也**不**等于 leak-free。0035 记录的是 S1 之前的行为。
