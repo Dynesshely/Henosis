@@ -207,6 +207,69 @@ fn wasm_reports_lists_as_phase_two() {
 }
 
 /// WASM 只走 C 后端：`--target=wasm` 与 `--emit-llvm` 同时给必须明确拒绝，而不是二选一静默生效。
+///
+/// # memory-s2 复核 R2 的回归：生成代码的 arena 释放调用
+///
+/// `hi_run_arena_release` 的「发不发」判据是**产物文本里有没有 arena 标记**，用户字符串
+/// 字面量（`print("hi_run_alloc(")` 这类）也会命中，于是纯标量程序的 `main` 末尾多一条
+/// 释放调用。wasm_runtime.c 必须给这个符号留空实现，否则原本能编的 WASM 程序会链接失败。
+#[test]
+fn wasm_scalar_program_with_arena_marker_literals_still_builds() {
+    if let Err(reason) = toolchain() {
+        eprintln!("skip wasm_scalar_program_with_arena_marker_literals_still_builds：{reason}");
+        return;
+    }
+    let dir = out_dir().join("arena-marker-literals");
+    fs::create_dir_all(&dir).expect("无法创建用例目录");
+    let entry = dir.join("arena-marker-literals.henosis");
+    fs::write(
+        &entry,
+        "main() {\n    print(\"hi_run_alloc(\")\n    print(\"hi_run_calloc(\")\n    print(\"hi_entries\")\n}\n",
+    )
+    .expect("写用例源码失败");
+    let wasm = dir.join("arena-marker-literals.wasm");
+    let output = build_wasm(&entry, &wasm);
+    assert!(
+        output.status.success(),
+        "纯标量程序不该因为字面量含 arena 标记而构建失败：\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr_of(&output)
+    );
+    assert!(wasm.is_file(), "没有生成 {}（构建成功却没有产物）", wasm.display());
+    if have_node() {
+        let stdout = run_with_node(&wasm.with_extension("mjs"), &wasm);
+        assert_eq!(
+            stdout, "hi_run_alloc(\nhi_run_calloc(\nhi_entries\n",
+            "含 arena 标记字面量的标量程序输出不对"
+        );
+    }
+}
+
+/// 闭包属于第二期：必须明确报「闭包」，而不是让 clang 喷未声明符号。
+///
+/// 判据用闭包特征符号（`hi_closure` / `hi_lam_`），**不用** arena 的分配入口
+/// `hi_run_`——后者会被用户字符串字面量误命中，而 wasm_runtime.c 已经给释放调用留了空实现。
+#[test]
+fn wasm_reports_closures_as_phase_two() {
+    let dir = out_dir().join("closure");
+    fs::create_dir_all(&dir).expect("无法创建用例目录");
+    let entry = dir.join("closure.henosis");
+    fs::write(
+        &entry,
+        "main() {\n    let base = 2\n    let add = (x: Integer) => x + base\n    print(add(1))\n}\n",
+    )
+    .expect("写用例源码失败");
+    let wasm = dir.join("closure.wasm");
+    let output = build_wasm(&entry, &wasm);
+    assert!(!output.status.success(), "捕获闭包不该构建成功");
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("--target=wasm 不支持") && stderr.contains("闭包"),
+        "错误信息没有指出闭包是第二期能力：\n{stderr}"
+    );
+    assert!(!wasm.exists(), "报错之后还留下了产物 {}", wasm.display());
+}
+
 #[test]
 fn wasm_rejects_llvm_backend() {
     let output = Command::new(env!("CARGO_BIN_EXE_henosis"))

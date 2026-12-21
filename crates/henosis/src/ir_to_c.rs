@@ -23,8 +23,9 @@
 //! static hi_int hi_lam_0(void *hi_envp);           // 环境形参恒为 void*
 //! ```
 //!
-//! **环境块的生命周期**（ADR 0040 P2 / issue #23）：从运行边界 arena 分配
-//! （`hi_env_alloc`），由生成代码在 `main` 体末尾统一释放（`hi_env_arena_release`）；
+//! **堆对象的生命周期**（ADR 0040 P2 / issue #23）：环境块与 List / Cell / Map /
+//! record box 的载荷都从**同一个运行边界 arena** 分配（`hi_run_alloc` /
+//! `hi_run_calloc`），由生成代码在 `main` 体末尾统一释放（`hi_run_arena_release`）；
 //! 插入点已终止（入口里的裸 `return`、`fn main() -> Integer` 的块尾 `return`）时
 //! 不发那条调用——它不可达。这两种形状与提前 `exit(1)` 都靠首次分配时登记的
 //! `atexit` 兜底。
@@ -55,6 +56,31 @@ use crate::ir::{
     Block, Callee, BinOp, InterpPart, ListInit, ListSegment, Literal, MatchBody, Mir, Place, Stmt, Ty,
     UnOp, Value,
 };
+
+/// 生成代码里出现这些名字，就说明程序用过**运行边界 arena**：闭包环境
+/// （`hi_run_alloc`）或 List / Cell / Map / record box 的载荷（ADR 0040 P2）。
+///
+/// 判据落在**已发射的文本**上，与 `finish` 里 `ensure_runtime_for_emitted_types` 同一
+/// 思路：文本就是产物本身。这样不必维护「哪些 MIR 形状会分配」的清单——那种清单
+/// 漏一项，就少一条释放语句（归还点退到 `atexit`，探针会看见 live 不归零）。
+/// 两个后端共用这一份判据，C 与 LLVM 因此对「同一个程序有没有 arena 生命周期」同源。
+///
+/// 误判方向只会是「多发一条空转的释放」（例如只读列表的打印器也命中前缀）——
+/// 安全的一侧；不会漏掉真的分配。
+pub(crate) const RUN_ARENA_MARKERS: [&str; 12] = [
+    "hi_run_alloc(",
+    "hi_run_calloc(",
+    "hi_list_",
+    "hi_cell_",
+    "hi_map_",
+    "hi_vals(",
+    "hi_rlist_",
+    "hi_slist_",
+    "hi_vlist_",
+    "hi_entries",
+    "hi_record_box",
+    "hi_math_primes",
+];
 
 /// n08：可空 Map 的已收载荷判决（C / LLVM / lower 共用同一张表）。
 ///
@@ -229,10 +255,11 @@ pub fn compile(mir: &Mir) -> Result<String, String> {
 /// **为什么必须是另一个入口，而不是「永远发一个空调用」**：C 产物同时是 WASM 的
 /// 输入（`main.rs` 的 `build_wasm` 把运行时前缀换成 `wasm_runtime.c`），无条件发
 /// 报告调用会让 WASM 链接缺符号。默认路径（[`compile`]）因此不发任何探针调用；
-/// **没有捕获闭包**的模块，用户代码段与探针接入前逐字节相同。有捕获闭包的模块在两条
-/// 路径上都会多出 `hi_env_alloc` / `hi_env_arena_release` 的环境生命周期调用
-/// （ADR 0040 P2，见文件头），那是修复本身、不是探针。运行时前缀里多出的探针块在
-/// 缺省构建下被预处理掉，**预处理后与改动前完全一致**。
+/// **不用堆容器**的模块，用户代码段与探针接入前逐字节相同：闭包环境与
+/// List / Cell / Map / record box 的载荷都走运行边界 arena，那类模块在两条路径上
+/// 都会多出 `hi_run_alloc` / `hi_run_arena_release` 的生命周期调用（ADR 0040 P2，
+/// 见文件头），那是修复本身、不是探针。运行时前缀里多出的探针块在缺省构建下被
+/// 预处理掉，**预处理后与改动前完全一致**。
 pub fn compile_with_mem_probe(mir: &Mir) -> Result<String, String> {
     compile_inner(mir, true)
 }
@@ -243,13 +270,6 @@ fn compile_inner(mir: &Mir, mem_probe: bool) -> Result<String, String> {
         mem_probe,
         ..Generator::default()
     };
-    // 捕获闭包才需要运行边界 arena 的释放调用。与 `ir_to_llvm::Generator::new`
-    // 同一判据（`Closure.captured` 非空），两条后端对同一个程序走同一条生命周期。
-    generator.needs_env_arena = mir
-        .closures
-        .iter()
-        .any(|closure| !closure.captured.is_empty());
-
     // 行号表：换行符的字节偏移（运行时错误信息要用真实行号）。
     generator.line_of_byte = mir
         .source_lines
@@ -1226,15 +1246,10 @@ struct Generator {
     fn_ret_mir_types: HashMap<String, crate::ir::Ty>,    lines: Vec<String>,
     indent: usize,
     /// 探针构建（[`compile_with_mem_probe`]）：在 `main` 末尾多发一次
-    /// `hi_mem_probe_report()`。默认 `false`——**无捕获闭包**的模块用户代码段与探针
-    /// 接入前逐字节相同；有捕获闭包时两条路径都带 arena 生命周期调用（与探针无关）。
+    /// `hi_mem_probe_report()`。默认 `false`——**不用堆容器**的模块用户代码段与探针
+    /// 接入前逐字节相同；用到了闭包环境 / List / Cell / Map 时两条路径都带 arena
+    /// 生命周期调用（与探针无关）。
     mem_probe: bool,
-    /// 模块里是否存在**捕获了槽**的闭包：有才发环境 arena 的释放调用。
-    ///
-    /// 判据与 `ir_to_llvm::Generator::needs_env_arena` 同源（`Closure.captured` 非空），
-    /// **不按 `capturing_closures` 判**——后者在「有别名但没有任何捕获」时也为真，
-    /// 那时一个环境块都不会分配，发释放调用只是空转。
-    needs_env_arena: bool,
     /// 每个槽的 C 类型（声明时登记，打印时要用它选 hi_print_*）。
     slot_types: HashMap<u32, String>,
     /// 槽当前承载的**值语义**，只记 `hi_int` / `int` 这一根轴（Boolean ↔ Integer）。
@@ -2078,14 +2093,17 @@ impl Generator {
         self.in_entry = false;
         // 插入点是否已经终止（入口里的裸 `return`、`fn main() -> Integer` 的块尾
         // `return` 都会让最后一条语句是 `return …;`）。已终止就不再往下发释放 /
-        // 报告：那种语句不可达，环境交给运行时的 `atexit`。**不能**只认
+        // 报告：那种语句不可达，堆块交给运行时的 `atexit`。**不能**只认
         // `Ty::Int`——`main() { …; return }` 同样会在终止符之后留下语句。
         let entry_terminated = self.entry_terminated();
-        if self.needs_env_arena && !entry_terminated {
-            // 运行边界 arena：`main` 体末尾统一释放闭包捕获环境（ADR 0040 P2）。
+        if !entry_terminated {
+            // 运行边界 arena 的释放点：闭包环境与 List / Cell / Map / record box 的
+            // 载荷都在这里归还（ADR 0040 P2）。**先放占位、收尾时再决定**——
+            // `main` 先于函数与闭包体发射，此刻还不知道后面会不会出现分配；
+            // 判据见 `resolve_run_arena_release`（按已发射的用户代码判）。
             // 排在探针报告**之前**，报告读到的才是"退出前已经归还"的真实快照。
             // 插入点已终止 / 提前 `exit(1)` 的形状走运行时的 `atexit` 兜底。
-            self.line("hi_env_arena_release();");
+            self.line("/*HI_RUN_ARENA_RELEASE*/");
         }
         if self.mem_probe && !entry_terminated {
             // 报告点：`main` 体末尾、`return 0` **之前**。不能挂 atexit——
@@ -2495,9 +2513,9 @@ impl Generator {
     /// 若把环境做成「指向外层槽的指针」，`for i in 0..3 { fs[i] = () => i }` 里
     /// 所有闭包会读到终值，而 p1 / p5 / p11 / p15 这类非循环用例**照常通过**。
     ///
-    /// 环境块由 `hi_env_alloc` 从运行边界 arena 分配（ADR 0040 P2）：释放点只有
+    /// 环境块由 `hi_run_alloc` 从运行边界 arena 分配（ADR 0040 P2）：释放点只有
     /// `main` 末尾 / `atexit` 两处，**不在调用点 free**——闭包值可以逃逸，
-    /// 调用点无法知道还有没有别的别名（见文件头「环境块的生命周期」）。
+    /// 调用点无法知道还有没有别的别名（见文件头「堆对象的生命周期」）。
     fn emit_closure_value(
         &mut self,
         rank: usize,
@@ -2510,7 +2528,7 @@ impl Generator {
         let env = self.ensure_env_struct(rank, captured)?;
         self.temp_seq += 1;
         let holder = format!("hi_t{}", self.temp_seq);
-        let mut body = format!("{env} *{holder} = hi_env_alloc(sizeof({env}));");
+        let mut body = format!("{env} *{holder} = hi_run_alloc(sizeof({env}));");
         for (field, slot) in captured.iter().enumerate() {
             let name = self.resolve_slot(*slot)?;
             body.push_str(&format!(" {holder}->f{field} = {name};"));
@@ -11952,9 +11970,11 @@ impl Generator {
         self.temp_seq += 1;
         let items = format!("hi_t{}", self.temp_seq);
         self.line(format!(
-            "hi_int *{items} = malloc(sizeof(hi_int) * (size_t){count});"
+            "hi_int *{items} = hi_run_alloc(sizeof(hi_int) * {count});"
         ));
-        self.line(format!("for (hi_int j = 0; j < {count}; j++) {items}[j] = {source}.items[{index} + j];"));
+        self.line(format!(
+            "for (hi_int j = 0; j < {count}; j++) {items}[j] = {source}.items[{index} + j];"
+        ));
         let (slot, name) = item_slot;
         self.names.insert(slot.0, name.clone());
         self.slot_types.insert(slot.0, "hi_ilist".to_string());
@@ -15013,7 +15033,7 @@ impl Generator {
     /// 与 `ir_to_llvm::Generator::current_block_terminated` 同一口径（那边看的是
     /// IR 基本块）。它决定 `main` 末尾的 arena 释放与探针报告要不要发：
     /// `main() { …; return }` 与 `fn main() -> Integer` 的块尾 `return` 都会让
-    /// 插入点终止，那两种形状的捕获环境由运行时的 `atexit` 归还。
+    /// 插入点终止，那两种形状的堆块由运行时的 `atexit` 归还。
     fn entry_terminated(&self) -> bool {
         self.lines
             .iter()
@@ -15024,6 +15044,42 @@ impl Generator {
                 trimmed == "return;" || trimmed.starts_with("return ")
             })
             .unwrap_or(false)
+    }
+
+    /// 收尾：按**已发射的用户代码**决定 `main` 末尾那条 `hi_run_arena_release()`
+    /// 要不要留（ADR 0040 P2）。
+    ///
+    /// `main` 体末尾放的是一行占位注释 `/*HI_RUN_ARENA_RELEASE*/`：入口先于函数与
+    /// 闭包体发射，那一刻还不知道后面会不会出现分配（闭包体排在 `main` 之后）。
+    /// 收尾时一次性判完：
+    ///
+    /// - 用户代码里出现 [`RUN_ARENA_MARKERS`] 之一 → 换成真调用；
+    /// - 一个都没有 → 整行删掉。
+    ///
+    /// 于是「不用闭包环境 / List / Cell / Map 的程序」用户代码段与改动前逐字节相同，
+    /// 而有分配的程序才多出这一条释放。判据不依赖 MIR 形状清单，不会因为以后新增
+    /// 一个分配入口就漏发（漏了归还点就退回 `atexit`，探针会看见 live 不归零）。
+    ///
+    /// **只认「整行就是占位」**（`line.trim() == MARKER`，与 LLVM 侧同一判据）：
+    /// 用户字符串字面量里出现同一串注释时，`print("/*HI_RUN_ARENA_RELEASE*/x")` 所在行
+    /// 前面还有别的东西、trim 不等于标记，不会被误认成占位行；用 `contains` 会先命中
+    /// 那一行、再把它整条删掉（静默改变输出）。
+    fn resolve_run_arena_release(&mut self) {
+        const MARKER: &str = "/*HI_RUN_ARENA_RELEASE*/";
+        let Some(index) = self.lines.iter().position(|line| line.trim() == MARKER) else {
+            return;
+        };
+        let needed = {
+            let emitted = self.lines.join("\n");
+            RUN_ARENA_MARKERS
+                .iter()
+                .any(|marker| emitted.contains(marker))
+        };
+        if needed {
+            self.lines[index] = self.lines[index].replace(MARKER, "hi_run_arena_release();");
+        } else {
+            self.lines.remove(index);
+        }
     }
 
     /// 按**已经发射出来的文本**补齐运行时内嵌。
@@ -15090,6 +15146,9 @@ impl Generator {
     }
 
     fn finish(mut self) -> Result<String, String> {
+        // 运行边界 arena 的释放语句是否真的需要：判据是**已发射的用户代码**，
+        // 见 `resolve_run_arena_release`。
+        self.resolve_run_arena_release();
         // **不变式：产物里出现的每个 C 类型都必须有定义。**
         //
         // `run` / `native` 两份运行时各自定义一批聚合类型，而它们都是**按需内嵌**的。

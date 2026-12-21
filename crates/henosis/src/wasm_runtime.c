@@ -42,6 +42,19 @@ void hi_init(void) {
      * 保留这个符号是因为生成的 C 里 main 第一行就调它（两条路径产物同形）。 */
 }
 
+/* 运行边界 arena 的释放调用：空实现，只为让「生成代码发出了释放」的程序仍能链接。
+ *
+ * 原生目标里这个函数由 cbackend_runtime.c 提供（P2 起闭包环境 / List / Cell / Map
+ * 的载荷都从 arena 分配、在 main 末尾归还）。WASM 第一期没有分配器，也**没有**这些
+ * 容器能力——真正用到容器的程序在 main.rs 的 wasm_unsupported 里就被明确拒绝，
+ * 走不到链接。但「用户字符串字面量里恰好出现 arena 标记」的**纯标量**程序不会被拒，
+ * 生成的 main 会照常发这条释放调用；没有这个空实现，clang 会报
+ * `call to undeclared function 'hi_run_arena_release'`——那会把原本可编的程序从成功
+ * 变成失败（memory-s2 复核 R2 的回归）。空实现下它是一次无害的死调用。 */
+void hi_run_arena_release(void) {
+    /* freestanding：没有堆，也没有需要归还的块。 */
+}
+
 static void hi_wasm_copy(char *out, const char *text) {
     while (*text) *out++ = *text++;
     *out = '\0';

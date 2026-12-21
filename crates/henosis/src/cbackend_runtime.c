@@ -3,6 +3,7 @@
 #include <string.h>
 #include <math.h>
 #include <errno.h>
+#include <limits.h>
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -33,12 +34,11 @@
  * - 计数器无锁：两个原生后端目前都只跑单线程。
  *
  * 覆盖边界：宏重定向只作用于**本翻译单元**——运行时全部 malloc/calloc/realloc/free、
- * C 生成器直接发出的 malloc（与运行时同一个 TU，自动覆盖），以及同 TU 内嵌的
+ * C 生成器直接发出的分配（与运行时同一个 TU，自动覆盖），以及同 TU 内嵌的
  * `cbackend_native.c`。**不覆盖** libc/stdio 内部、henosis-rt（Rust）内部，也不覆盖
- * 独立编译的 native TU。LLVM 路线有 4 处直接 `call @malloc`（闭包环境 + 三类列表数组），
- * 宏管不到——由 `ir_to_llvm` 在探针构建里改调 `hi_mem_probe_malloc`。闭包环境自
- * ADR 0040 P2 起改走 `hi_env_alloc`（运行边界 arena，见下面那一块），它在本 TU 里
- * 用宏重定向后的 malloc，所以两条路线都会计入。
+ * 独立编译的 native TU。闭包环境与 List / Cell / Map / record box 的载荷自 ADR 0040
+ * P2 起改走 `hi_run_alloc`（运行边界 arena，见下面那一块）；LLVM 路线那几处直接分配
+ * 也改调 `@hi_run_alloc`——它内部仍用本 TU 的 malloc，所以两条路线都会计入。
  *
  * 报告点由生成代码在 `main` 体末尾、`return` 之前发一次（`hi_mem_probe_report()`）。
  * **不能挂在 atexit 上**：`hi_native_release_all` 会先把已登记句柄释放掉，`live`
@@ -118,59 +118,100 @@ void hi_init(void) {
 typedef long long hi_int;
 typedef double hi_float;
 
-/* ---- 闭包捕获环境的运行边界 arena（ADR 0040 P2 / issue #23）----
+/* ---- 运行边界 arena：闭包环境 + List / Cell / Map / record box 的载荷 ----
+ * （ADR 0040 P2 / issue #23）
  *
- * 捕获环境在构造点由 `hi_env_alloc` 分配，**按程序运行边界统一释放**：
- * 生成代码在 `main` 体末尾、`return` 之前发一次 `hi_env_arena_release()`；
- * 运行时另在第一次分配时登记 `atexit` 兜底，覆盖入口里的显式 `return` 与
+ * 两类原本"构造一次 malloc、永不释放"的对象改由 `hi_run_alloc` 从**同一个**
+ * 运行边界 arena 分配，**按程序运行边界统一释放**：
+ *
+ * | 对象 | 分配入口 | 生命周期 |
+ * |---|---|---|
+ * | 闭包捕获环境（每构造一次一块） | 生成代码 `hi_run_alloc(sizeof(hi_env_N))` | 到程序结束 |
+ * | 列表 / 切片 / 迭代算子的元素数组 | `hi_slots_alloc` / `hi_list_*` | 到程序结束 |
+ * | 记录 / Map 元素的装箱块 | `hi_record_box` | 到程序结束 |
+ * | `Cell` | `hi_cell_new` | 到程序结束 |
+ * | Map 的键数组 / 值槽 / entries | `hi_map_*` / `hi_vals` | 到程序结束 |
+ *
+ * 释放点：生成代码在 `main` 体末尾、`return` 之前发一次 `hi_run_arena_release()`；
+ * 运行时另在第一次分配时登记 `atexit` 兜底，覆盖入口里的显式 `return` 与 C 侧
  * `exit(1)` 这类提前退出路径（释放可重入：清空链表后再次调用是空转）。
  *
- * **为什么不在调用点 free**：环境里存的是**捕获值的副本**，而 `hi_closure` 可以
- * 自由复制、可以逃逸（返回、存进列表、跨函数传），闭包值本身没有引用计数。
- * 任何"用完就 free"的点都会让另一个别名读到已释放的块。所以这里只做**运行边界
- * 释放**：所有捕获值/环境在程序结束前保持有效——与本步之前完全一致，变的只是
- * "退出前归还"。
+ * **为什么不在调用点 free**：语言级 `List` / `Cell` 句柄是**可自由复制的值**
+ * （赋值、返回、放进别的容器、跨函数传参都不经过任何计数点），闭包环境在构造点
+ * 逐字段复制，运行时不掌握别名数量。在任一点 free 都会让另一个别名读到已释放的块。
+ * ADR 0040 契约表里"最后一个句柄释放时"那一格需要先给句柄加引用计数并改所有复制点
+ * （0035 D6），是 P2 的后续步骤；本步只兑现契约表的"arena 分配：不单独释放；arena
+ * 边界统一释放"。**生命周期与本步之前完全一致**：所有列表 / Cell / 环境在程序结束前
+ * 始终有效，变的只是"退出前归还"。
  *
- * **为什么还没按最后句柄释放**：`hi_closure` 没有所有权/引用计数字段，复制点
- * 无法计数（0035 D6）。按最后句柄释放要改闭包值表示与全部复制点，是 P2 的下一步，
- * 不在本步；本步只兑现 ADR 0040 的"arena 分配由边界统一释放"。
+ * **哪些分配不能进来**（会 realloc / free 的块不属于 arena）：
+ * - `hi_str_split_fields` 的数组在构造过程中 `realloc`（增长中的输入数组）；
+ * - Fs / Process 一族自己管理的宽字符缓冲与路径字符串；
+ * - `hi_parse_f64` 的临时 `buffer`（用完即 `free`）。
+ * 这些仍用 libc 分配，生命周期由各自函数负责；把 arena 块交给 realloc/free 是
+ * 堆损坏（块头会被当成用户数据），不是"多释放一次"。
  *
- * 每个环境块自带一个 `next` 头链成单向链表：分配 1 块、释放 1 块，探针的 `live`
- * 因此就是"环境数 − 已释放数"，不额外引入登记表分配。头里垫一个 `double` 让载荷
- * 落在 8 字节对齐上（环境字段最宽就是指针 / 整数 / 双精度）。
+ * 每个块自带一个 `next` 头链成单向链表：分配 1 块、释放 1 块，探针的 `live`
+ * 因此就是"未归还块数"，不额外引入登记表分配。头里垫一个 `double` 让载荷落在
+ * 8 字节对齐上（块里最宽的对齐需求就是指针 / 整数 / 双精度；x64 的 malloc 给
+ * 16 字节对齐，载荷因此 16 字节对齐，32 位下是 8 字节对齐）。
  */
-typedef struct hi_env_block {
-    struct hi_env_block *next;
+typedef struct hi_run_block {
+    struct hi_run_block *next;
     /* 只用于对齐：载荷从这之后开始（偏移 16，8 字节对齐）。 */
     double payload_align;
-} hi_env_block;
+} hi_run_block;
 
-static hi_env_block *hi_env_arena_head = NULL;
-static int hi_env_arena_registered = 0;
+static hi_run_block *hi_run_arena_head = NULL;
+static int hi_run_arena_registered = 0;
 
-void hi_env_arena_release(void) {
-    hi_env_block *block = hi_env_arena_head;
+void hi_run_arena_release(void) {
+    hi_run_block *block = hi_run_arena_head;
     while (block != NULL) {
-        hi_env_block *next = block->next;
+        hi_run_block *next = block->next;
         free(block);
         block = next;
     }
-    hi_env_arena_head = NULL;
+    hi_run_arena_head = NULL;
 }
 
-void *hi_env_alloc(hi_int size) {
-    if (!hi_env_arena_registered) {
-        hi_env_arena_registered = 1;
-        atexit(hi_env_arena_release);
+void *hi_run_alloc(hi_int size) {
+    if (!hi_run_arena_registered) {
+        hi_run_arena_registered = 1;
+        atexit(hi_run_arena_release);
     }
-    hi_env_block *block = (hi_env_block *)malloc(sizeof(hi_env_block) + (size_t)size);
+    hi_run_block *block = (hi_run_block *)malloc(sizeof(hi_run_block) + (size_t)size);
     if (block == NULL) {
-        fprintf(stderr, "henosis: 闭包环境分配失败（%lld 字节）\n", size);
+        fprintf(stderr, "henosis: 运行边界 arena 分配失败（%lld 字节）\n", size);
         exit(1);
     }
-    block->next = hi_env_arena_head;
-    hi_env_arena_head = block;
+    block->next = hi_run_arena_head;
+    hi_run_arena_head = block;
     return (void *)(block + 1);
+}
+
+/* 零初始化变体：定长全零列表与 Map 的值槽都以"全零"为初值。
+ * `count * size` 必须先查溢出：溢出成小值时 `hi_run_alloc` 会「成功」分一小块，
+ * 随后的 `memset` 再按未截断的长度写——那是越界写，不是分配失败。 */
+void *hi_run_calloc(hi_int count, hi_int size) {
+    if (count < 0) count = 0;
+    if (size < 0) size = 0;
+    hi_int bytes = 0;
+    if (count > 0 && size > 0) {
+        /* 上限按 `hi_run_alloc` 的形参类型（hi_int = long long）取；32 位上若乘积超过
+         * size_t 能表达的范围，`malloc` 会直接失败、`hi_run_alloc` 报错退出。 */
+        if ((unsigned long long)count > (unsigned long long)LLONG_MAX / (unsigned long long)size) {
+            fprintf(stderr, "henosis: 运行边界 arena 零初始化大小溢出（%lld × %lld）\n",
+                    count, size);
+            exit(1);
+        }
+        bytes = count * size;
+    }
+    void *payload = hi_run_alloc(bytes);
+    if (bytes > 0) {
+        memset(payload, 0, (size_t)bytes);
+    }
+    return payload;
 }
 
 /* 标记运行时类型已定义：cbackend_native.c 内嵌进同一翻译单元时跳过重复 typedef。 */
@@ -340,9 +381,10 @@ void hi_check_div(hi_int b) {
  * const char* / 带 kind 标签的 hi_val），返回类型也分叉，强行参数化只会
  * 变成一堆函数指针 + 返回类型分叉。
  *
- * 这里只接受 void* 与元素宽度，不认具体列表类型：判据与表示解耦。 */
+ * 这里只接受 void* 与元素宽度，不认具体列表类型：判据与表示解耦。
+ * 分配走运行边界 arena（ADR 0040 P2）：列表数组活到程序结束，与句柄语义一致。 */
 static void *hi_slots_alloc(hi_int elem_size, hi_int count) {
-    void *copy = malloc((size_t)elem_size * (size_t)(count > 0 ? count : 1));
+    void *copy = hi_run_alloc(elem_size * (count > 0 ? count : 1));
     if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
     return copy;
 }
@@ -557,11 +599,12 @@ char *hi_slist_join_fields(hi_int len, const char **items, const char *sep) {
 }
 
 hi_slist hi_slist_clone_fields(hi_int len, const char **items) {
-    const char **copy = (const char **)malloc(sizeof(const char *) * (size_t)(len > 0 ? len : 1));
+    const char **copy =
+        (const char **)hi_run_alloc(sizeof(const char *) * (len > 0 ? len : 1));
     if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
     for (hi_int i = 0; i < len; i++) {
         size_t n = strlen(items[i]);
-        char *dup = (char *)malloc(n + 1);
+        char *dup = (char *)hi_run_alloc((hi_int)(n + 1));
         memcpy(dup, items[i], n + 1);
         copy[i] = dup;
     }
@@ -683,7 +726,7 @@ typedef struct {
 
 /* 把一个记录值复制到堆上，返回指针。 */
 void *hi_record_box(hi_int size, const void *value) {
-    void *copy = malloc((size_t)(size > 0 ? size : 1));
+    void *copy = hi_run_alloc(size > 0 ? size : 1);
     if (copy == NULL) {
         fprintf(stderr, "运行时错误: 内存不足\n");
         exit(1);
@@ -695,7 +738,7 @@ void *hi_record_box(hi_int size, const void *value) {
 hi_rlist hi_rlist_from(hi_int len, void **items) {
     hi_rlist out;
     out.len = len;
-    out.items = (void **)malloc(sizeof(void *) * (size_t)(len > 0 ? len : 1));
+    out.items = (void **)hi_run_alloc(sizeof(void *) * (len > 0 ? len : 1));
     if (out.items == NULL) {
         fprintf(stderr, "运行时错误: 内存不足\n");
         exit(1);
@@ -1251,19 +1294,17 @@ int hi_str_contains(const char *text, const char *needle) {
  * 长度在运行时才确定，因此不能用静态数组，只能分配一段零初始化内存。 */
 hi_int *hi_list_zeroed(hi_int len) {
     if (len < 0) len = 0;
-    size_t bytes = sizeof(hi_int) * (size_t)(len > 0 ? len : 1);
-    hi_int *items = (hi_int *)calloc((size_t)(len > 0 ? len : 1), sizeof(hi_int));
+    hi_int *items = (hi_int *)hi_run_calloc(len > 0 ? len : 1, (hi_int)sizeof(hi_int));
     if (!items) {
         fputs("内存分配失败\n", stderr);
         exit(1);
     }
-    (void)bytes;
     return items;
 }
 
 /* 指针版深拷贝，供 LLVM 后端使用（返回新的 items 数组）。 */
 hi_int *hi_list_clone(hi_int len, hi_int *items) {
-    hi_int *copy = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    hi_int *copy = (hi_int *)hi_run_alloc(sizeof(hi_int) * (len > 0 ? len : 1));
     if (!copy) {
         fputs("内存分配失败\n", stderr);
         exit(1);
@@ -1282,7 +1323,7 @@ hi_ilist hi_list_clone_fields(hi_int len, hi_int *items) {
 /* ---- 高阶方法（lambda 是 C 函数指针，见 0023）---- */
 
 hi_ilist hi_list_map_fields(hi_int len, hi_int *items, hi_int (*f)(hi_int)) {
-    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    hi_int *out = (hi_int *)hi_run_alloc(sizeof(hi_int) * (len > 0 ? len : 1));
     if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
     for (hi_int i = 0; i < len; i++) out[i] = f(items[i]);
     hi_ilist result;
@@ -1292,7 +1333,7 @@ hi_ilist hi_list_map_fields(hi_int len, hi_int *items, hi_int (*f)(hi_int)) {
 }
 
 hi_ilist hi_list_filter_fields(hi_int len, hi_int *items, hi_int (*f)(hi_int)) {
-    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    hi_int *out = (hi_int *)hi_run_alloc(sizeof(hi_int) * (len > 0 ? len : 1));
     if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
     hi_int count = 0;
     for (hi_int i = 0; i < len; i++) {
@@ -1307,7 +1348,7 @@ hi_ilist hi_list_filter_fields(hi_int len, hi_int *items, hi_int (*f)(hi_int)) {
 /* takeWhile：首个不满足处停止（`iter.md` 的 `it.takeWhile(p)`）。
  * 后端把迭代管道按急切求值实现，所以它就是对前缀的一次拷贝。 */
 hi_ilist hi_list_takewhile_fields(hi_int len, hi_int *items, hi_int (*f)(hi_int)) {
-    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    hi_int *out = (hi_int *)hi_run_alloc(sizeof(hi_int) * (len > 0 ? len : 1));
     if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
     hi_int count = 0;
     for (hi_int i = 0; i < len; i++) {
@@ -1328,7 +1369,7 @@ hi_int hi_list_fold_fields(hi_int len, hi_int *items, hi_int init, hi_int (*f)(h
 
 /* 指针版高阶方法，供 LLVM 后端使用。 */
 hi_int *hi_list_map(hi_int len, hi_int *items, hi_int (*f)(hi_int), hi_int *out_len) {
-    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    hi_int *out = (hi_int *)hi_run_alloc(sizeof(hi_int) * (len > 0 ? len : 1));
     if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
     for (hi_int i = 0; i < len; i++) out[i] = f(items[i]);
     *out_len = len;
@@ -1336,7 +1377,7 @@ hi_int *hi_list_map(hi_int len, hi_int *items, hi_int (*f)(hi_int), hi_int *out_
 }
 
 hi_int *hi_list_filter(hi_int len, hi_int *items, hi_int (*f)(hi_int), hi_int *out_len) {
-    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    hi_int *out = (hi_int *)hi_run_alloc(sizeof(hi_int) * (len > 0 ? len : 1));
     if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
     hi_int count = 0;
     for (hi_int i = 0; i < len; i++) if (f(items[i])) out[count++] = items[i];
@@ -1345,7 +1386,7 @@ hi_int *hi_list_filter(hi_int len, hi_int *items, hi_int (*f)(hi_int), hi_int *o
 }
 
 hi_int *hi_list_takewhile(hi_int len, hi_int *items, hi_int (*f)(hi_int), hi_int *out_len) {
-    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    hi_int *out = (hi_int *)hi_run_alloc(sizeof(hi_int) * (len > 0 ? len : 1));
     if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
     hi_int count = 0;
     for (hi_int i = 0; i < len; i++) {
@@ -1388,7 +1429,7 @@ const char **hi_slist_clone(hi_int len, const char **items) {
 /* 指针版整数列表方法，供 LLVM 后端使用。 */
 
 hi_int *hi_list_sorted(hi_int len, hi_int *items) {
-    hi_int *copy = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    hi_int *copy = (hi_int *)hi_run_alloc(sizeof(hi_int) * (len > 0 ? len : 1));
     if (!copy) { fputs("内存分配失败\n", stderr); exit(1); }
     for (hi_int i = 0; i < len; i++) copy[i] = items[i];
     qsort(copy, (size_t)len, sizeof(hi_int), hi_cmp_int);
@@ -1536,7 +1577,7 @@ hi_int hi_opt_map_length_fields(int has, hi_int len) {
 /* 值槽数组：堆上分配并清零（缺失即 HI_VAL_NONE），生成代码逐个写入。 */
 hi_val *hi_vals(hi_int len) {
     hi_int count = len > 0 ? len : 1;
-    hi_val *out = (hi_val *)calloc((size_t)count, sizeof(hi_val));
+    hi_val *out = (hi_val *)hi_run_calloc(count, (hi_int)sizeof(hi_val));
     if (out == NULL) {
         fputs("运行时错误: 内存不足\n", stderr);
         exit(1);
@@ -1647,7 +1688,7 @@ hi_int hi_map_try_get_ptr(hi_int len, const char **keys, const hi_val *values,
 
 /* keys() 的结果是字符串列表，直接复用 hi_slist 的排序/join（见 0023） */
 const char **hi_map_keys(hi_int len, const char **keys) {
-    const char **out = (const char **)malloc(sizeof(const char *) * (size_t)(len > 0 ? len : 1));
+    const char **out = (const char **)hi_run_alloc(sizeof(const char *) * (len > 0 ? len : 1));
     if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
     for (hi_int i = 0; i < len; i++) out[i] = keys[i];
     return out;
@@ -1665,8 +1706,8 @@ void hi_map_set_ptr(hi_int len, const char **keys, const hi_val *values,
                     hi_int *out_len, const char ***out_keys, hi_val **out_values) {
     hi_int at = hi_map_find(len, keys, key);
     hi_int n = at >= 0 ? len : len + 1;
-    const char **out_k = (const char **)malloc(sizeof(const char *) * (size_t)(n > 0 ? n : 1));
-    hi_val *out_v = (hi_val *)malloc(sizeof(hi_val) * (size_t)(n > 0 ? n : 1));
+    const char **out_k = (const char **)hi_run_alloc(sizeof(const char *) * (n > 0 ? n : 1));
+    hi_val *out_v = (hi_val *)hi_run_alloc(sizeof(hi_val) * (n > 0 ? n : 1));
     if (out_k == NULL || out_v == NULL) {
         fputs("运行时错误: 内存不足\n", stderr);
         exit(1);
@@ -1691,8 +1732,8 @@ void hi_map_remove_ptr(hi_int len, const char **keys, const hi_val *values,
                        hi_int *out_len, const char ***out_keys, hi_val **out_values) {
     hi_int at = hi_map_find(len, keys, key);
     hi_int n = at < 0 ? len : len - 1;
-    const char **out_k = (const char **)malloc(sizeof(const char *) * (size_t)(n > 0 ? n : 1));
-    hi_val *out_v = (hi_val *)malloc(sizeof(hi_val) * (size_t)(n > 0 ? n : 1));
+    const char **out_k = (const char **)hi_run_alloc(sizeof(const char *) * (n > 0 ? n : 1));
+    hi_val *out_v = (hi_val *)hi_run_alloc(sizeof(hi_val) * (n > 0 ? n : 1));
     if (out_k == NULL || out_v == NULL) {
         fputs("运行时错误: 内存不足\n", stderr);
         exit(1);
@@ -1728,21 +1769,21 @@ hi_val *hi_map_map_values(hi_int len, const hi_val *values, hi_val_map_fn f) {
 /* values()：按 V 的静态类型取出一份快照。只有有对应列表类型的 V 才提供
  * （Integer → hi_ilist、Text → hi_slist、记录 → hi_rlist；见 map.md）。 */
 void hi_map_values_ints(hi_int len, const hi_val *values, hi_int **out) {
-    hi_int *items = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    hi_int *items = (hi_int *)hi_run_alloc(sizeof(hi_int) * (len > 0 ? len : 1));
     if (items == NULL) { fputs("运行时错误: 内存不足\n", stderr); exit(1); }
     for (hi_int i = 0; i < len; i++) items[i] = values[i].i;
     *out = items;
 }
 
 void hi_map_values_texts(hi_int len, const hi_val *values, const char ***out) {
-    const char **items = (const char **)malloc(sizeof(const char *) * (size_t)(len > 0 ? len : 1));
+    const char **items = (const char **)hi_run_alloc(sizeof(const char *) * (len > 0 ? len : 1));
     if (items == NULL) { fputs("运行时错误: 内存不足\n", stderr); exit(1); }
     for (hi_int i = 0; i < len; i++) items[i] = values[i].p ? (const char *)values[i].p : "";
     *out = items;
 }
 
 void hi_map_values_objs(hi_int len, const hi_val *values, void ***out) {
-    void **items = (void **)malloc(sizeof(void *) * (size_t)(len > 0 ? len : 1));
+    void **items = (void **)hi_run_alloc(sizeof(void *) * (len > 0 ? len : 1));
     if (items == NULL) { fputs("运行时错误: 内存不足\n", stderr); exit(1); }
     for (hi_int i = 0; i < len; i++) items[i] = values[i].p;
     *out = items;
@@ -1760,7 +1801,7 @@ typedef struct {
 
 /* values() 的槽快照：元素就是 Map 里那份 hi_val，逐个拷贝。 */
 void hi_map_values_slots(hi_int len, const hi_val *values, hi_val **out) {
-    hi_val *items = (hi_val *)malloc(sizeof(hi_val) * (size_t)(len > 0 ? len : 1));
+    hi_val *items = (hi_val *)hi_run_alloc(sizeof(hi_val) * (len > 0 ? len : 1));
     if (items == NULL) { fputs("运行时错误: 内存不足\n", stderr); exit(1); }
     for (hi_int i = 0; i < len; i++) items[i] = values[i];
     *out = items;
@@ -1794,7 +1835,7 @@ void hi_print_vlist_fields(hi_int len, const hi_val *items, hi_val_printer print
  * 与 C 的 ABI 不一致（见 0019），那边只拿到 %hi_val* 自己拼结构。 */
 void hi_vlist_of_ilist_slots(hi_int len, const hi_int *items, hi_val **out) {
     hi_int count = len > 0 ? len : 1;
-    hi_val *values = (hi_val *)calloc((size_t)count, sizeof(hi_val));
+    hi_val *values = (hi_val *)hi_run_calloc(count, (hi_int)sizeof(hi_val));
     if (values == NULL) { fputs("运行时错误: 内存不足\n", stderr); exit(1); }
     for (hi_int i = 0; i < len; i++) {
         values[i].kind = HI_VAL_INT;
@@ -1848,8 +1889,8 @@ void hi_print_entries_fields(hi_int len, const char **keys, const hi_val *values
  * 因此重复键的位置是它**最后一次**出现的位置。 */
 void hi_map_from_entries_ptr(hi_int len, const char **keys, const hi_val *values,
                              hi_int *out_len, const char ***out_keys, hi_val **out_values) {
-    const char **out_k = (const char **)malloc(sizeof(const char *) * (size_t)(len > 0 ? len : 1));
-    hi_val *out_v = (hi_val *)malloc(sizeof(hi_val) * (size_t)(len > 0 ? len : 1));
+    const char **out_k = (const char **)hi_run_alloc(sizeof(const char *) * (len > 0 ? len : 1));
+    hi_val *out_v = (hi_val *)hi_run_alloc(sizeof(hi_val) * (len > 0 ? len : 1));
     if (out_k == NULL || out_v == NULL) {
         fputs("运行时错误: 内存不足\n", stderr);
         exit(1);
@@ -1888,7 +1929,7 @@ void hi_map_from_entries_ptr(hi_int len, const char **keys, const hi_val *values
 hi_ilist hi_list_take_fields(hi_int len, hi_int *items, hi_int count) {
     if (count < 0) count = 0;
     if (count > len) count = len;
-    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(count > 0 ? count : 1));
+    hi_int *out = (hi_int *)hi_run_alloc(sizeof(hi_int) * (count > 0 ? count : 1));
     if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
     for (hi_int i = 0; i < count; i++) out[i] = items[i];
     hi_ilist result;
@@ -1901,7 +1942,7 @@ hi_ilist hi_list_drop_fields(hi_int len, hi_int *items, hi_int count) {
     if (count < 0) count = 0;
     if (count > len) count = len;
     hi_int rest = len - count;
-    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(rest > 0 ? rest : 1));
+    hi_int *out = (hi_int *)hi_run_alloc(sizeof(hi_int) * (rest > 0 ? rest : 1));
     if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
     for (hi_int i = 0; i < rest; i++) out[i] = items[count + i];
     hi_ilist result;
@@ -1917,14 +1958,14 @@ hi_illist hi_list_chunk_fields(hi_int len, hi_int *items, hi_int size) {
     hi_int chunks = len > 0 ? (len + size - 1) / size : 0;
     hi_illist out;
     out.len = chunks;
-    out.items = (hi_ilist *)malloc(sizeof(hi_ilist) * (size_t)(chunks > 0 ? chunks : 1));
+    out.items = (hi_ilist *)hi_run_alloc(sizeof(hi_ilist) * (chunks > 0 ? chunks : 1));
     if (!out.items) { fputs("内存分配失败\n", stderr); exit(1); }
     for (hi_int c = 0; c < chunks; c++) {
         hi_int from = c * size;
         hi_int to = from + size;
         if (to > len) to = len;
         hi_int count = to - from;
-        hi_int *block = (hi_int *)malloc(sizeof(hi_int) * (size_t)(count > 0 ? count : 1));
+        hi_int *block = (hi_int *)hi_run_alloc(sizeof(hi_int) * (count > 0 ? count : 1));
         if (!block) { fputs("内存分配失败\n", stderr); exit(1); }
         for (hi_int i = 0; i < count; i++) block[i] = items[from + i];
         out.items[c].len = count;
@@ -1942,7 +1983,7 @@ hi_ilist *hi_list_chunk_ptr(hi_int len, hi_int *items, hi_int size, hi_int *out_
 
 hi_ilist hi_list_repeat(hi_int value, hi_int count) {
     if (count < 0) count = 0;
-    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(count > 0 ? count : 1));
+    hi_int *out = (hi_int *)hi_run_alloc(sizeof(hi_int) * (count > 0 ? count : 1));
     if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
     for (hi_int i = 0; i < count; i++) out[i] = value;
     hi_ilist result;
@@ -1957,7 +1998,7 @@ hi_int *hi_list_chunk_flat(hi_int len, hi_int *items, hi_int size, hi_int *out_l
     if (size <= 0) size = 1;
     hi_int chunks = (len + size - 1) / size;
     *out_chunks = chunks;
-    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    hi_int *out = (hi_int *)hi_run_alloc(sizeof(hi_int) * (len > 0 ? len : 1));
     if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
     for (hi_int i = 0; i < len; i++) out[i] = items[i];
     *out_len = len;
@@ -1968,7 +2009,7 @@ hi_int *hi_list_chunk_flat(hi_int len, hi_int *items, hi_int size, hi_int *out_l
 hi_int *hi_list_take_ptr(hi_int len, hi_int *items, hi_int count, hi_int *out_len) {
     if (count < 0) count = 0;
     if (count > len) count = len;
-    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(count > 0 ? count : 1));
+    hi_int *out = (hi_int *)hi_run_alloc(sizeof(hi_int) * (count > 0 ? count : 1));
     if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
     for (hi_int i = 0; i < count; i++) out[i] = items[i];
     *out_len = count;
@@ -1979,7 +2020,7 @@ hi_int *hi_list_drop_ptr(hi_int len, hi_int *items, hi_int count, hi_int *out_le
     if (count < 0) count = 0;
     if (count > len) count = len;
     hi_int rest = len - count;
-    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(rest > 0 ? rest : 1));
+    hi_int *out = (hi_int *)hi_run_alloc(sizeof(hi_int) * (rest > 0 ? rest : 1));
     if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
     for (hi_int i = 0; i < rest; i++) out[i] = items[count + i];
     *out_len = rest;
@@ -1988,7 +2029,7 @@ hi_int *hi_list_drop_ptr(hi_int len, hi_int *items, hi_int count, hi_int *out_le
 
 hi_int *hi_list_repeat_ptr(hi_int value, hi_int count, hi_int *out_len) {
     if (count < 0) count = 0;
-    hi_int *out = (hi_int *)malloc(sizeof(hi_int) * (size_t)(count > 0 ? count : 1));
+    hi_int *out = (hi_int *)hi_run_alloc(sizeof(hi_int) * (count > 0 ? count : 1));
     if (!out) { fputs("内存分配失败\n", stderr); exit(1); }
     for (hi_int i = 0; i < count; i++) out[i] = value;
     *out_len = count;
@@ -1997,7 +2038,7 @@ hi_int *hi_list_repeat_ptr(hi_int value, hi_int count, hi_int *out_len) {
 
 /* 带初值的定长列表（见 0028）：初值只求值一次，再复制到每个槽。 */
 hi_int *hi_list_filled(hi_int len, hi_int value) {
-    hi_int *items = (hi_int *)malloc(sizeof(hi_int) * (size_t)(len > 0 ? len : 1));
+    hi_int *items = (hi_int *)hi_run_alloc(sizeof(hi_int) * (len > 0 ? len : 1));
     if (!items) { fputs("内存分配失败\n", stderr); exit(1); }
     for (hi_int i = 0; i < len; i++) items[i] = value;
     return items;
@@ -2007,7 +2048,7 @@ hi_int *hi_list_filled(hi_int len, hi_int value) {
 typedef struct { hi_int value; } hi_cell;
 
 hi_cell *hi_cell_new(hi_int v) {
-    hi_cell *cell = (hi_cell *)malloc(sizeof(hi_cell));
+    hi_cell *cell = (hi_cell *)hi_run_alloc((hi_int)sizeof(hi_cell));
     if (!cell) { fputs("内存分配失败\n", stderr); exit(1); }
     cell->value = v;
     return cell;
@@ -2581,7 +2622,7 @@ hi_int *hi_math_primes_ptr(hi_int limit, hi_int *out_len) {
     for (hi_int n = 2; n < limit; n++) {
         if (hi_math_is_prime(n)) count++;
     }
-    hi_int *items = (hi_int *)malloc(sizeof(hi_int) * (size_t)(count > 0 ? count : 1));
+    hi_int *items = (hi_int *)hi_run_alloc(sizeof(hi_int) * (count > 0 ? count : 1));
     if (!items) {
         fputs("内存分配失败\n", stderr);
         exit(1);

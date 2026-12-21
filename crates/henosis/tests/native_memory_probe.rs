@@ -12,16 +12,21 @@
 //!    标注的单边形状**（全文本字面量列表，见 `TEXT_LITERAL_LIST`——两种表示本来就不同）
 //!    之外，还要求两条路线的 `live` 相等。
 //!
-//! ## 闭包环境已经是 0 / 1，剩下的正数来自**别的**未释放路径
+//! ## 运行边界 arena 已经覆盖闭包环境与 List / Cell / Map / record box
 //!
-//! ADR 0040 P2 的第一个真实修复（运行边界 arena）落地后，**闭包捕获环境在程序
-//! 正常结束前统一释放**：生成代码在 `main` 末尾发 `hi_env_arena_release()`，运行时
-//! 另有 `atexit` 兜底；释放排在探针报告之前。所以「只构造闭包」的 workload 基线是
-//! **0**，「闭包 + 一个动态列表」是 **1**——那 1 块是列表，不是环境。
+//! ADR 0040 P2 的两个真实修复：
 //!
-//! 剩下的正数是**其它**未释放路径（列表 / Cell / record box 还没有析构），不是漏测。
-//! 本组测试的价值是把「漏多少」变成确定、可回归的数字：那些路径以后修好时把期望
-//! 改成 0，并把 `live == 0` 写成显式验收。**绿色不代表整体 leak-free。**
+//! - **S1**：闭包捕获环境改由运行边界 arena 分配，`main` 末尾 / `atexit` 统一释放；
+//! - **S2**（本批）：List / Cell / Map / record box 的载荷接进**同一个** arena
+//!   （`hi_run_alloc` / `hi_run_calloc`），归还点同样是 `main` 末尾 / `atexit`。
+//!
+//! 于是本文件所有 workload 的 `live` 基线都是 **0**：报告点在 `main` 体末尾、
+//! arena 释放**之后**，读到的是"退出前已经归还"的真实快照。
+//!
+//! **`live == 0` 不是 leak-free 证明。** 它只说明这几个最小 workload 的堆块都回到
+//! 了 arena。仍然漏的路径（`hi_str_split_fields` 的字符串、解析错误文本、native
+//! 句柄、`henosis-rt` 内部）不在本文件覆盖范围内；arena 也只在运行边界归还，**峰值
+//! 内存不变**（循环里构造的每一块都活到程序结束）。公开文案不得据此宣称 leak-free。
 //!
 //! ## 为什么只断言 `live` 总数、不断言 malloc/calloc 拆分
 //!
@@ -189,12 +194,12 @@ fn run_llvm_lane(name: &str, mir: &henosis::ir::Mir) -> (String, MemProbeReport)
         .any(|closure| !closure.captured.is_empty())
     {
         assert!(
-            ir.contains("call i8* @hi_env_alloc(i64 "),
-            "{name}: 捕获环境没有走 @hi_env_alloc（运行边界 arena）入口"
+            ir.contains("call i8* @hi_run_alloc(i64 "),
+            "{name}: 捕获环境没有走 @hi_run_alloc（运行边界 arena）入口"
         );
         assert!(
-            ir.contains("call void @hi_env_arena_release()"),
-            "{name}: 有捕获闭包却没有发 @hi_env_arena_release()——环境块会被漏数"
+            ir.contains("call void @hi_run_arena_release()"),
+            "{name}: 有捕获闭包却没有发 @hi_run_arena_release()——环境块会被漏数"
         );
     }
     let ir_path = dir.join("probe.ll");
@@ -339,13 +344,14 @@ fn probe_three_way_with(
 
 // ---- workload ----
 //
-// 每个 workload 只碰「闭包环境」与「动态列表」两条路径：
-// - 捕获闭包每构造一次就是一块 env（两条路线都走 `hi_env_alloc`），它在 `main` 末尾
+// 每个 workload 只碰「闭包环境」与「动态列表 / Cell」几条路径：
+// - 捕获闭包每构造一次就是一块 env（两条路线都走 `hi_run_alloc`），它在 `main` 末尾
 //   被 arena 归还——所以环境块**不进** live 基线；
-// - 元素不是常量的列表要走 hi_list_clone_fields（C: malloc）/ hi_list_zeroed（LLVM: calloc）。
-// 标量与循环计数都在栈上，print 不新增我们的分配，所以剩下的计数就是「列表数」。
+// - 元素不是常量的列表要走 hi_list_clone_fields（C）/ hi_list_zeroed（LLVM），
+//   两者内部都改走 `hi_run_alloc` / `hi_run_calloc`，同样在 `main` 末尾归还。
+// 标量与循环计数都在栈上，print 不新增我们的分配，所以基线全部是 0。
 
-/// 8 次捕获闭包 + 1 个动态 int 列表 → live = 1：环境块已由 arena 归还，只剩列表那 1 块。
+/// 8 次捕获闭包 + 1 个动态 int 列表 → live = 0：环境与列表都在报告前归还。
 const CLOSURES_AND_LIST: &str = r#"fn make(n: Integer) -> Integer {
     let add = (x: Integer) => x + n
     add(0)
@@ -362,7 +368,7 @@ main() {
 }
 "#;
 
-/// 16 次捕获闭包 + 1 个动态列表 → 仍是 1：闭包数不再影响 live（环境块都已归还）。
+/// 16 次捕获闭包 + 1 个动态列表 → 仍是 0：闭包数不再影响 live（环境块都已归还）。
 const CLOSURES_16_AND_LIST: &str = r#"fn make(n: Integer) -> Integer {
     let add = (x: Integer) => x + n
     add(0)
@@ -393,8 +399,7 @@ main() {
 }
 "#;
 
-/// 只数动态列表：一个元素非常量的 int 列表 → live = 1（归因列表，不含闭包）。
-/// 这条的正数**不在本步范围内**：列表还没有析构，是 ADR 0040 P2 的后续项。
+/// 只数动态列表：一个元素非常量的 int 列表 → live = 0（列表数组也是运行边界 arena 的一块）。
 const LIST_ONLY: &str = r#"main() {
     let a = 3
     let xs = [a, a + 1, a + 2]
@@ -404,14 +409,14 @@ const LIST_ONLY: &str = r#"main() {
 
 #[test]
 fn closures_and_dynamic_list_baseline_matches_both_backends() {
-    probe_three_way("probe", CLOSURES_AND_LIST, "58\n", 1, 1);
+    probe_three_way("probe", CLOSURES_AND_LIST, "58\n", 0, 0);
 }
 
 #[test]
 fn closure_count_no_longer_changes_the_live_count() {
-    // 8 个与 16 个捕获闭包的 live 相同（都是 1）：环境块在报告前已由 arena 归还，
+    // 8 个与 16 个捕获闭包的 live 相同（都是 0）：环境块在报告前已由 arena 归还，
     // 所以这一行不会再随闭包数线性增长——这正是本步要钉死的回归。
-    probe_three_way("probe16", CLOSURES_16_AND_LIST, "242\n", 1, 1);
+    probe_three_way("probe16", CLOSURES_16_AND_LIST, "242\n", 0, 0);
 }
 
 #[test]
@@ -421,16 +426,98 @@ fn closures_only_baseline_is_zero_after_the_run_arena_release() {
 
 #[test]
 fn list_only_baseline_attributes_the_list_helper() {
-    probe_three_way("list-only", LIST_ONLY, "8\n", 1, 1);
+    probe_three_way("list-only", LIST_ONLY, "8\n", 0, 0);
 }
 
-/// 闭包环境的所有权：默认构建也得走运行边界 arena，而且释放必须是活代码。
+/// 共享单元 `Cell`：一块 `hi_cell`，同样由运行边界 arena 归还 → live = 0。
+const CELL_ONLY: &str = r#"main() {
+    let counter = Cell(0)
+    print(counter.advance(.after))
+    counter.jump(10)
+    print(counter.value)
+}
+"#;
+
+#[test]
+fn cell_baseline_matches_both_backends() {
+    probe_three_way("cell-only", CELL_ONLY, "0\n10\n", 0, 0);
+}
+
+/// List / Cell 的分配也走运行边界 arena（不是探针专属）。
+///
+/// 这条不需要编译器：直接看**默认 `compile`** 的产物形状，所以三平台都会真的跑。
+/// 它钉两件事：分配入口是 arena（不是裸 `malloc`），且 `main` 末尾有释放调用、
+/// 排在 `return` 之前（不是死代码）。C 与 LLVM 同一判据。
+#[test]
+fn heap_containers_live_in_the_run_arena() {
+    // 动态 int 列表：C 走 `hi_list_clone_fields`（内部 hi_run_alloc），
+    // LLVM 走 `@hi_list_zeroed`（运行时 hi_run_calloc）。
+    let mir = henosis::lower::lower_source(LIST_ONLY).expect("下降到 MIR 失败");
+    let c = henosis::ir_to_c::compile(&mir).expect("C 代码生成失败");
+    let user = c
+        .strip_prefix(henosis::runtime::runtime_prelude())
+        .expect("C 产物没有以运行时前缀开头");
+    assert!(
+        user.contains("hi_list_clone_fields("),
+        "动态列表没有走 hi_list_clone_fields：\n{user}"
+    );
+    let main_body = &user[user.find("int main(void) {").expect("没有 main")..];
+    let release = main_body
+        .find("hi_run_arena_release();")
+        .expect("main 里没有发 hi_run_arena_release()——列表数组会漏");
+    let ret = main_body.find("return 0;").expect("main 里没有 return 0;");
+    assert!(
+        release < ret,
+        "hi_run_arena_release() 排在 return 之后（死代码）：\n{main_body}"
+    );
+
+    let ir = henosis::ir_to_llvm::compile(&mir).expect("LLVM 代码生成失败");
+    assert!(
+        ir.contains("call i64* @hi_list_zeroed(i64 "),
+        "LLVM 的列表数组没有走 @hi_list_zeroed：\n{ir}"
+    );
+    let ir_main = &ir[ir.find("define i32 @main() {").expect("没有 @main")..];
+    assert!(
+        ir_main
+            .find("call void @hi_run_arena_release()")
+            .expect("LLVM main 里没有发 @hi_run_arena_release()")
+            < ir_main
+                .find("ret i32 0")
+                .expect("LLVM main 里没有 ret i32 0"),
+        "LLVM 的 @hi_run_arena_release() 排在 ret 之后（死代码）：\n{ir_main}"
+    );
+
+    // Cell：`hi_cell` 是运行时不透明结构，分配入口同样是 `hi_run_alloc`。
+    let cell_mir = henosis::lower::lower_source(CELL_ONLY).expect("下降到 MIR 失败");
+    let cell_c = henosis::ir_to_c::compile(&cell_mir).expect("C 代码生成失败");
+    let cell_user = cell_c
+        .strip_prefix(henosis::runtime::runtime_prelude())
+        .expect("C 产物没有以运行时前缀开头");
+    assert!(
+        cell_user.contains("hi_cell_new("),
+        "Cell 没有走 hi_cell_new：\n{cell_user}"
+    );
+    assert!(
+        cell_user.contains("hi_run_arena_release();"),
+        "Cell 程序没有发 hi_run_arena_release()：\n{cell_user}"
+    );
+    let cell_ir = henosis::ir_to_llvm::compile(&cell_mir).expect("LLVM 代码生成失败");
+    assert!(
+        cell_ir.contains("call %hi_cell* @hi_cell_new(i64 "),
+        "LLVM 的 Cell 没有走 @hi_cell_new：\n{cell_ir}"
+    );
+    assert!(
+        cell_ir.contains("call void @hi_run_arena_release()"),
+        "LLVM 的 Cell 程序没有发 @hi_run_arena_release()：\n{cell_ir}"
+    );
+}
+/// 运行边界 arena 的所有权（闭包环境 · S1）：默认构建也得走 arena，释放必须是活代码。
 ///
 /// 这条不需要编译器，所有平台都会真的跑。它钉四件事：
-/// 1. 默认 C / LLVM 产物用 `hi_env_alloc`，不再发裸 `malloc`（修复不是探针专属）；
-/// 2. 默认产物的 `hi_env_arena_release()` 在 `main` 的 `return` **之前**（不是死代码）；
+/// 1. 默认 C / LLVM 产物用 `hi_run_alloc`，不再发裸 `malloc`（修复不是探针专属）；
+/// 2. 默认产物的 `hi_run_arena_release()` 在 `main` 的 `return` **之前**（不是死代码）；
 /// 3. 探针构建里释放排在报告**之前**（否则报告会把已归还的块又算成 live）；
-/// 4. 不带捕获闭包的程序完全不出现 arena 符号（默认产物保持原样）。
+/// 4. 不用堆容器的程序完全不出现 arena 符号（默认产物保持原样）。
 #[test]
 fn closure_environment_lives_in_the_run_arena() {
     let mir = henosis::lower::lower_source(CLOSURES_ONLY).expect("下降到 MIR 失败");
@@ -439,18 +526,18 @@ fn closure_environment_lives_in_the_run_arena() {
         .strip_prefix(henosis::runtime::runtime_prelude())
         .expect("C 产物没有以运行时前缀开头");
     assert!(
-        user_code.contains("= hi_env_alloc(sizeof(hi_env_"),
-        "捕获环境没有走 hi_env_alloc（运行边界 arena）：\n{user_code}"
+        user_code.contains("= hi_run_alloc(sizeof(hi_env_"),
+        "捕获环境没有走 hi_run_alloc（运行边界 arena）：\n{user_code}"
     );
     let main_at = user_code.find("int main(void) {").expect("没有 main");
     let main_body = &user_code[main_at..];
     let release_at = main_body
-        .find("hi_env_arena_release();")
-        .expect("main 里没有发 hi_env_arena_release()——环境块会漏");
+        .find("hi_run_arena_release();")
+        .expect("main 里没有发 hi_run_arena_release()——环境块会漏");
     let return_at = main_body.find("return 0;").expect("main 里没有 return 0;");
     assert!(
         release_at < return_at,
-        "hi_env_arena_release() 排在 return 之后（死代码）：\n{main_body}"
+        "hi_run_arena_release() 排在 return 之后（死代码）：\n{main_body}"
     );
 
     let probe_c = henosis::ir_to_c::compile_with_mem_probe(&mir).expect("C 探针代码生成失败");
@@ -459,7 +546,7 @@ fn closure_environment_lives_in_the_run_arena() {
         .expect("C 探针产物没有以运行时前缀开头");
     let probe_main = &probe_user[probe_user.find("int main(void) {").expect("没有 main")..];
     let probe_release = probe_main
-        .find("hi_env_arena_release();")
+        .find("hi_run_arena_release();")
         .expect("探针 main 里没有发 arena 释放");
     let probe_report = probe_main
         .find("hi_mem_probe_report();")
@@ -471,25 +558,25 @@ fn closure_environment_lives_in_the_run_arena() {
 
     let ir = henosis::ir_to_llvm::compile(&mir).expect("LLVM 代码生成失败");
     assert!(
-        ir.contains("call i8* @hi_env_alloc(i64 "),
-        "LLVM 的捕获环境没有走 @hi_env_alloc：\n{ir}"
+        ir.contains("call i8* @hi_run_alloc(i64 "),
+        "LLVM 的捕获环境没有走 @hi_run_alloc：\n{ir}"
     );
     let ir_main_at = ir.find("define i32 @main() {").expect("没有 @main");
     let ir_main = &ir[ir_main_at..];
     let ir_release = ir_main
-        .find("call void @hi_env_arena_release()")
-        .expect("LLVM main 里没有发 @hi_env_arena_release()");
+        .find("call void @hi_run_arena_release()")
+        .expect("LLVM main 里没有发 @hi_run_arena_release()");
     let ir_ret = ir_main
         .find("ret i32 0")
         .expect("LLVM main 里没有 ret i32 0");
     assert!(
         ir_release < ir_ret,
-        "LLVM 的 @hi_env_arena_release() 排在 ret 之后（死代码）：\n{ir_main}"
+        "LLVM 的 @hi_run_arena_release() 排在 ret 之后（死代码）：\n{ir_main}"
     );
     let probe_ir = henosis::ir_to_llvm::compile_with_mem_probe(&mir).expect("LLVM 探针生成失败");
     assert!(
         probe_ir
-            .find("call void @hi_env_arena_release()")
+            .find("call void @hi_run_arena_release()")
             .expect("LLVM 探针 main 里没有 arena 释放")
             < probe_ir
                 .find("call void @hi_mem_probe_report()")
@@ -505,13 +592,13 @@ fn closure_environment_lives_in_the_run_arena() {
         .strip_prefix(henosis::runtime::runtime_prelude())
         .expect("C 产物没有以运行时前缀开头");
     assert!(
-        !plain_user.contains("hi_env_"),
-        "无捕获闭包的程序不该出现 arena 符号：\n{plain_user}"
+        !plain_user.contains("hi_run_alloc(") && !plain_user.contains("hi_run_arena_release"),
+        "不用堆容器的程序不该出现 arena 符号：\n{plain_user}"
     );
     let plain_ir = henosis::ir_to_llvm::compile(&plain_mir).expect("LLVM 代码生成失败");
     assert!(
-        !plain_ir.contains("hi_env_"),
-        "无捕获闭包的程序不该出现 arena 符号：\n{plain_ir}"
+        !plain_ir.contains("@hi_run_alloc(") && !plain_ir.contains("@hi_run_arena_release"),
+        "不用堆容器的程序不该出现 arena 符号：\n{plain_ir}"
     );
 }
 
@@ -521,7 +608,7 @@ fn closure_environment_lives_in_the_run_arena() {
 /// - `main() { …; return }`：裸 `return`（void 入口）；
 /// - `fn main() -> Integer { … }`：块尾 `return` 就是退出码。
 ///
-/// 这两种形状的捕获环境只能靠运行时的 `atexit` 归还，所以这里同时钉住它确实登记了——
+/// 这两种形状的堆块只能靠运行时的 `atexit` 归还，所以这里同时钉住它确实登记了——
 /// 只钉「不发 release」的话，把 `atexit` 删掉仍然全绿。
 #[test]
 fn arena_release_is_skipped_at_terminated_entry_points() {
@@ -544,12 +631,12 @@ fn arena_release_is_skipped_at_terminated_entry_points() {
             .strip_prefix(henosis::runtime::runtime_prelude())
             .expect("C 产物没有以运行时前缀开头");
         assert!(
-            user_code.contains("= hi_env_alloc(sizeof(hi_env_"),
-            "{name}: 捕获环境没有走 hi_env_alloc：\n{user_code}"
+            user_code.contains("= hi_run_alloc(sizeof(hi_env_"),
+            "{name}: 捕获环境没有走 hi_run_alloc：\n{user_code}"
         );
         assert!(
-            !user_code.contains("hi_env_arena_release();"),
-            "{name}: 插入点已终止，仍发了 hi_env_arena_release()（不可达语句）：\n{user_code}"
+            !user_code.contains("hi_run_arena_release();"),
+            "{name}: 插入点已终止，仍发了 hi_run_arena_release()（不可达语句）：\n{user_code}"
         );
 
         // 探针报告同一条判据：不发（发了也不可达，报告缺失会让套件直接红）。
@@ -568,12 +655,12 @@ fn arena_release_is_skipped_at_terminated_entry_points() {
         // `@hi_mem_probe_report()`，拿它断言「不存在」会恒真，什么都守不住。
         let ir = henosis::ir_to_llvm::compile(&mir).expect("LLVM 代码生成失败");
         assert!(
-            ir.contains("call i8* @hi_env_alloc(i64 "),
-            "{name}: LLVM 的捕获环境没有走 @hi_env_alloc：\n{ir}"
+            ir.contains("call i8* @hi_run_alloc(i64 "),
+            "{name}: LLVM 的捕获环境没有走 @hi_run_alloc：\n{ir}"
         );
         assert!(
-            !ir.contains("call void @hi_env_arena_release()"),
-            "{name}: 终止符之后又发了 @hi_env_arena_release()：\n{ir}"
+            !ir.contains("call void @hi_run_arena_release()"),
+            "{name}: 终止符之后又发了 @hi_run_arena_release()：\n{ir}"
         );
         let probe_ir =
             henosis::ir_to_llvm::compile_with_mem_probe(&mir).expect("LLVM 探针代码生成失败");
@@ -585,7 +672,7 @@ fn arena_release_is_skipped_at_terminated_entry_points() {
 
     // 兜底不是可选项：上面两种形状一旦不发 release，运行时就必须有 atexit。
     assert!(
-        henosis::runtime::runtime_prelude().contains("atexit(hi_env_arena_release)"),
+        henosis::runtime::runtime_prelude().contains("atexit(hi_run_arena_release)"),
         "运行时的 arena 没有登记 atexit：插入点已终止的形状就真的漏了"
     );
 }
@@ -619,17 +706,51 @@ fn default_builds_do_not_emit_the_probe() {
     );
 }
 
+/// 用户字符串字面量里出现占位注释文本时，**不许**被当成占位行删掉。
+///
+/// `resolve_run_arena_release` 只认「整行就是占位」（`line.trim() == MARKER`），与 LLVM
+/// 侧同一判据。C 侧曾用 `contains`：`print("/*HI_RUN_ARENA_RELEASE*/x")` 会先命中那条
+/// print 行；这条程序没有堆分配、`needed` 为假，于是**整条 print 被删掉**（静默改变输出）。
+#[test]
+fn run_arena_marker_inside_a_string_literal_is_not_treated_as_the_placeholder() {
+    let src = "main() {\n    print(\"/*HI_RUN_ARENA_RELEASE*/x\")\n}\n";
+    assert_eq!(
+        henosis::eval::run(src).expect("解释器失败"),
+        "/*HI_RUN_ARENA_RELEASE*/x\n"
+    );
+    let mir = henosis::lower::lower_source(src).expect("下降到 MIR 失败");
+    let c = henosis::ir_to_c::compile(&mir).expect("C 代码生成失败");
+    let user_code = c
+        .strip_prefix(henosis::runtime::runtime_prelude())
+        .expect("C 产物没有以运行时前缀开头");
+    assert!(
+        user_code.contains("\"/*HI_RUN_ARENA_RELEASE*/x\""),
+        "用户字符串字面量所在语句被当成占位行删掉了：\n{user_code}"
+    );
+    assert!(
+        !user_code
+            .lines()
+            .any(|line| line.trim() == "/*HI_RUN_ARENA_RELEASE*/"),
+        "程序不用堆容器，占位行却没有清掉：\n{user_code}"
+    );
+    assert!(
+        !user_code.contains("hi_run_arena_release();"),
+        "没有堆分配的程序不该发释放调用：\n{user_code}"
+    );
+}
+
 // ---- 另外几个「已换分配入口」的形状 ----
 //
-// LLVM 侧的分配入口共 4 处：闭包环境（`@hi_env_alloc`，运行边界 arena）、记录列表
-// 数组、Map/Json/嵌套列表数组、字符串列表数组（后三处是 `call_alloc`）。闭包环境由
-// 闭包那几条 workload 与 `closure_environment_lives_in_the_run_arena` 守着；记录列表与
-// Map 列表见下面的 workload；文本列表见 `TEXT_LITERAL_LIST`（两个后端表示不同，**只钉单边**）。
+// LLVM 侧的分配入口共 4 处，**全部**走运行边界 arena：闭包环境与三处列表数组
+// （记录 / Map·Json·嵌套 / 文本）都落成 `@hi_run_alloc`（后三处经 `call_alloc`）。
+// 闭包环境由闭包那几条 workload 与 `closure_environment_lives_in_the_run_arena` 守着；
+// 记录列表与 Map 列表见下面的 workload；文本列表见 `TEXT_LITERAL_LIST`。
 
-/// 记录列表：元素装箱（`hi_record_box`）+ 数组分配 → 两边都是 3 块。
+/// 记录列表：元素装箱（`hi_record_box`）+ 数组分配 → 两边各分配 3 块，归还后 live = 0。
 ///
 /// 覆盖 LLVM 的 `record_list` 分配点：漏换入口的话这里会少 1 块（数组）而不是漏 3 块，
-/// 因为 `hi_record_box` 走的是运行时 helper、本来就会被宏计数。
+/// 因为 `hi_record_box` 走的是运行时 helper、本来就会被宏计数；但**没归还**时 live 会
+/// 留 3——现在两条路线都是 0。
 const RECORD_LIST: &str = r#"record Point {
     n: Integer
 }
@@ -640,8 +761,7 @@ main() {
 }
 "#;
 
-/// Map 列表：数组分配（C: `hi_record_box` 前的 malloc / LLVM: 直接 malloc）
-/// + 每个 Map 一份 `hi_map`（calloc）→ 两边都是 5 块（3 malloc + 2 calloc）。
+/// Map 列表：数组分配 + 每个 Map 一份键/值数组 → 两边各分配 5 块，归还后 live = 0。
 ///
 /// 覆盖 LLVM 的 `map_list || json_list || nested_list` 分配点。
 const MAP_LIST: &str = r#"main() {
@@ -652,21 +772,21 @@ const MAP_LIST: &str = r#"main() {
 
 #[test]
 fn record_list_baseline_matches_both_backends() {
-    probe_three_way("record-list", RECORD_LIST, "2\n", 3, 3);
+    probe_three_way("record-list", RECORD_LIST, "2\n", 0, 0);
 }
 
 #[test]
 fn map_list_baseline_matches_both_backends() {
-    probe_three_way("map-list", MAP_LIST, "{a: 2}\n", 5, 5);
+    probe_three_way("map-list", MAP_LIST, "{a: 2}\n", 0, 0);
 }
 
-/// 全文本字面量列表：**只钉单边**（C 0 / LLVM 1），两个后端的表示本来就不同：
-/// C 走 file-scope static 数组 `hi_sarr_N`（不分配），LLVM 走 `malloc(n * 8)`。
+/// 全文本字面量列表：两个后端的**分配次数**不同（C 走 file-scope static 数组
+/// `hi_sarr_N`，0 次；LLVM 走 `hi_run_alloc(n * 8)`，1 次），但 `live` 都是 0。
 ///
-/// 它守的是第 4 个直接分配点：把 `call_alloc` 改回 `@malloc` 之后探针数不到那 1 块，
-/// 这条立刻红（`run_llvm_lane` 的 IR 符号断言先触发；若只是把分配**次数**改掉、符号还在，
-/// 就轮到这里的单边数字报错）。所以**不要**为了「好看」改成 C==LLVM 的等式断言——
-/// 那会让这个守护失效（C 恒为 0）。想让两边相等，得先统一容器表示（P2 之后的活）。
+/// 它守的是第 4 个直接分配点：把 `call_alloc` 改回裸 `@malloc`，`run_llvm_lane` 的
+/// 「IR 里不许有裸 `@malloc`」断言先红；再把 `hi_run_alloc` 换成别的入口，这条的
+/// `live` 会从 0 变回正数。这里仍然只钉**单边的分配次数**，不要求两边相等：
+/// C 恒不分配，等式断言会把守护变成恒真。
 const TEXT_LITERAL_LIST: &str = r#"main() {
     let xs = ["a", "b"]
     print(xs[1])
@@ -674,17 +794,18 @@ const TEXT_LITERAL_LIST: &str = r#"main() {
 
 #[test]
 fn text_literal_list_baseline_pins_the_fourth_alloc_site() {
-    probe_three_way_asymmetric("text-literal-list", TEXT_LITERAL_LIST, "b\n", 0, 1);
+    // C 不分配、LLVM 分配一块（都已归还），所以 live 两边都是 0：
+    // 仍用「不要求相等」的入口，是为了在表示再分叉时不会因为 live 恰好相同而误判。
+    probe_three_way_asymmetric("text-literal-list", TEXT_LITERAL_LIST, "b\n", 0, 0);
 }
 
 // ## 已知不对称（实测，**故意不**进等式表）
 //
-// 下面这种形状在 C / LLVM 上的 `live` 也不同，原因同样是**表示不同、分配次数不同**：
+// 下面这种形状在 C / LLVM 上的**分配次数**不同（表示不同）：
 //
-// | 形状 | C live | LLVM live | 差异来源 |
+// | 形状 | C 分配 | LLVM 分配 | 差异来源 |
 // |---|---|---|---|
-// | `let xs = [[1, 2], [3]]`（嵌套列表） | 3 | 5 | LLVM 的内层列表多两份 calloc |
+// | `let xs = [[1, 2], [3]]`（嵌套列表） | 3 | 5 | LLVM 的内层列表多两份分配 |
 //
-// 它比 `TEXT_LITERAL_LIST` 更不稳定（内层列表的分配点会随容器表示改动而变，而且没有
-// 一个「第四处直接分配点」要守），所以**不钉**：写成 `probe_three_way` 会红，而红得没有
-// 意义。全文本字面量列表则已经钉了单边（见上）。
+// `live` 现在两边都是 0（都归 arena），所以**数字本身不再有回归价值**：分配次数的差异
+// 会随容器表示改动而变，钉它只会红得没有意义。全文本字面量列表则钉了单边（见上）。

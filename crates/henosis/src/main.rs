@@ -1351,6 +1351,9 @@ fn wasm_unsupported(user_code: &str) -> Option<String> {
     // 前四组是能力**根本不存在**（freestanding 下没有文件系统、没有时钟）；
     // 后三组是**第一期还没实现**（第二期照这份运行时继续长）。两组都要明确报错：
     // 只让 clang 喷一堆 "use of undeclared identifier 'hi_ilist'" 属于「报了但没报清楚」。
+    // 闭包用 `hi_closure` / `hi_lam_` 判，**不用** arena 的分配入口（`hi_run_`）：
+    // 那是生成代码的符号，用户字符串字面量里也可能出现；而 wasm_runtime.c 已给
+    // `hi_run_arena_release` 留了空实现，纯标量程序不会因为文本误命中而链接失败。
     const GROUPS: [(&str, &[&str]); 7] = [
         (
             "文件系统 / 进程 / 环境变量（Fs / Process）",
@@ -1378,6 +1381,8 @@ fn wasm_unsupported(user_code: &str) -> Option<String> {
                 "hi_slist",
                 "hi_vlist",
                 "hi_rlist",
+                "hi_closure",
+                "hi_lam_",
                 "hi_list_",
                 "hi_map_",
                 "hi_val_",

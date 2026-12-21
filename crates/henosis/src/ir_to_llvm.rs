@@ -11,7 +11,7 @@
 //! | 层 | 形状 | 裁决 |
 //! |---|---|---|
 //! | 环境 | `%env_N = type { <captured 各槽的类型> }`，字段顺序即 `captured` 顺序 | §3.5-1 |
-//! | 构造 | **构造点**从运行边界 arena 分配（`@hi_env_alloc`），逐字段 `load` 外层槽再 `store` 进环境 | D1 / D4 |
+//! | 构造 | **构造点**从运行边界 arena 分配（`@hi_run_alloc`），逐字段 `load` 外层槽再 `store` 进环境 | D1 / D4 |
 //! | 闭包值 | `%hi_closure = { i8* 函数, i8* 环境 }`（不捕获时环境为 `null`） | D5 / D6 |
 //!
 //! **最容易写错的一处**：环境必须存「构造点复制的值」。存成「指向外层 slot 的指针」
@@ -176,18 +176,15 @@ pub fn compile(mir: &Mir) -> Result<String, String> {
     Ok(generator.finish())
 }
 
-/// 探针构建：与 [`compile`] 同一份生成器，额外做两件事：
+/// 探针构建：与 [`compile`] 同一份生成器，额外在 `main` 体末尾、`ret i32 0` 之前发一次
+/// `call void @hi_mem_probe_report()`（插入点已终止时不发：裸 `return` / 值返回 main
+/// 的报告会不可达）。
 ///
-/// 1. 在 `main` 体末尾、`ret i32 0` 之前发一次 `call void @hi_mem_probe_report()`
-///    （插入点已终止时不发：裸 `return` / 值返回 main 的报告会不可达）；
-/// 2. 把三类列表数组那 3 处**直接** `call @malloc` 改调运行时的
-///    `hi_mem_probe_malloc`——C 侧的宏重定向管不到 IR，不换入口的话那几块
-///    会被漏数。闭包环境不走这条入口：它由 `@hi_env_alloc`（运行边界 arena）
-///    分配，运行时对象在本 TU 里被宏重定向，自然计入。
-///
-/// 默认路径（[`compile`]）不发探针、不换分配入口，所以 WASM / 常规构建不受影响。
-/// **没有捕获闭包**的程序在默认路径上逐字节不变；有捕获闭包的模块在**两条路径**上
-/// 都多出 `@hi_env_alloc` / `@hi_env_arena_release` 的环境生命周期指令（ADR 0040 P2）。
+/// **分配入口不随探针切换**：闭包环境与三类列表数组都走 `@hi_run_alloc`（运行边界
+/// arena，ADR 0040 P2），运行时在本 TU 里由 malloc 宏计数——探针只加一条报告。
+/// 默认路径（[`compile`]）因此与探针路径共用同一套生命周期，WASM / 常规构建不受影响。
+/// **不用堆容器**的程序在默认路径上逐字节不变；用到闭包环境 / List / Cell / Map 的
+/// 模块在**两条路径**上都多出 `@hi_run_alloc` / `@hi_run_arena_release`（ADR 0040 P2）。
 pub fn compile_with_mem_probe(mir: &Mir) -> Result<String, String> {
     crate::ir_to_c::reject_unsupported_nullable_containers(mir)?;
     let mut generator = Generator::new(mir);
@@ -480,14 +477,10 @@ struct Generator<'a> {
     current_self_llvm: Option<(String, String)>,
     indent: usize,
     /// 探针构建（[`compile_with_mem_probe`]）：`main` 末尾发一次报告，且三处列表
-    /// 数组的直接 `@malloc` 改调 `hi_mem_probe_malloc`。默认 `false`——**无捕获闭包**
-    /// 的普通产物逐字节不变；有捕获闭包时两条路径都带 arena 生命周期指令（与探针无关）。
+    /// 数组的直接分配一并改走 `@hi_run_alloc`（那样回收点才在运行边界）。默认 `false`——
+    /// **不用堆容器**的普通产物逐字节不变；用到闭包环境 / List / Cell / Map 时两条路径
+    /// 都带 arena 生命周期指令（与探针无关）。
     mem_probe: bool,
-    /// 模块里是否存在**捕获了槽**的闭包：有才发环境 arena 的释放调用。
-    ///
-    /// 判据与 `ir_to_c::Generator::needs_env_arena` 同源（`Closure.captured` 非空），
-    /// 两条后端对同一个程序走同一条闭包环境生命周期。
-    needs_env_arena: bool,
 }
 
 impl<'a> Generator<'a> {
@@ -560,10 +553,6 @@ impl<'a> Generator<'a> {
             current_self_llvm: None,
             indent: 1,
             mem_probe: false,
-            needs_env_arena: mir
-                .closures
-                .iter()
-                .any(|closure| !closure.captured.is_empty()),
         }
     }
 
@@ -578,7 +567,7 @@ impl<'a> Generator<'a> {
     /// 它决定 `main` 末尾的 arena 释放、探针报告与兜底 `ret i32 0` 要不要发：
     /// 已终止的插入点上再发指令就是「终止符之后还有指令」。触发形状是
     /// `main() { …; return }`（裸 return）与 `fn main() -> Integer` 的块尾 `ret`——
-    /// 这两种形状的捕获环境由运行时的 `atexit` 归还。
+    /// 这两种形状的堆块由运行时的 `atexit` 归还。
     ///
     /// **不能**只看 `exit_value`：那漏掉了 void 入口里的裸 `return`。
     fn current_block_terminated(&self) -> bool {
@@ -598,6 +587,47 @@ impl<'a> Generator<'a> {
                 || trimmed.starts_with("switch ");
         }
         false
+    }
+
+    /// 收尾：按**已发射的 IR 文本**决定 `main` 末尾那条 `@hi_run_arena_release()`
+    /// 要不要留（ADR 0040 P2）。与 `ir_to_c::Generator::resolve_run_arena_release`
+    /// 同一套判据、同一组符号特征（[`crate::ir_to_c::RUN_ARENA_MARKERS`]）。
+    ///
+    /// `main` 体末尾放的是占位注释 `;HI_RUN_ARENA_RELEASE`：入口先于闭包体发射，
+    /// 那一刻还不知道后面会不会出现分配（闭包体排在 `main` 之后）。收尾时一次性判完：
+    /// 有 [`crate::ir_to_c::RUN_ARENA_MARKERS`] 之一 → 换成真调用 + 补 `declare`；
+    /// 一个都没有 → 整行删掉（于是不用堆容器的程序产物逐字节不变）。
+    fn resolve_run_arena_release(&mut self) {
+        const MARKER: &str = ";HI_RUN_ARENA_RELEASE";
+        let Some(index) = self
+            .definitions
+            .iter()
+            .position(|line| line.trim() == MARKER)
+        else {
+            return;
+        };
+        let needed = {
+            let mut emitted = self.definitions.join("\n");
+            for chunk in [
+                &self.wrapper_definitions,
+                &self.val_printer_definitions,
+                &self.record_fmt_printer_definitions,
+                &self.bridge_definitions,
+            ] {
+                emitted.push('\n');
+                emitted.push_str(&chunk.join("\n"));
+            }
+            crate::ir_to_c::RUN_ARENA_MARKERS
+                .iter()
+                .any(|marker| emitted.contains(marker))
+        };
+        if needed {
+            self.declare("declare void @hi_run_arena_release()");
+            self.definitions[index] =
+                self.definitions[index].replace(MARKER, "call void @hi_run_arena_release()");
+        } else {
+            self.definitions.remove(index);
+        }
     }
 
     fn temp(&mut self) -> String {
@@ -689,12 +719,14 @@ impl<'a> Generator<'a> {
         // 不再往下发释放 / 报告 / 兜底 `ret`——那会落在终止符之后。环境交给
         // 运行时的 `atexit`。与 C 侧 `entry_terminated` 同一口径。
         let entry_terminated = self.current_block_terminated();
-        if self.needs_env_arena && !entry_terminated {
-            // 运行边界 arena：`main` 体末尾统一释放闭包捕获环境（ADR 0040 P2）。
-            // 排在探针报告**之前**，报告读到的才是"退出前已经归还"的真实快照。
-            // 插入点已终止 / 提前 `exit(1)` 的形状走运行时的 `atexit` 兜底。
-            self.declare("declare void @hi_env_arena_release()");
-            self.line("call void @hi_env_arena_release()".to_string());
+        if !entry_terminated {
+            // 运行边界 arena 的释放点：闭包环境与 List / Cell / Map / record box 的
+            // 载荷都在这里归还（ADR 0040 P2）。**先放占位、收尾时再决定**——
+            // `main` 先于函数与闭包体发射，此刻还不知道后面会不会出现分配；判据见
+            // `resolve_run_arena_release`。排在探针报告**之前**，报告读到的才是
+            // "退出前已经归还"的真实快照。插入点已终止 / 提前 `exit(1)` 的形状走
+            // 运行时的 `atexit` 兜底。
+            self.line(";HI_RUN_ARENA_RELEASE".to_string());
         }
         if self.mem_probe && !entry_terminated {
             // 报告点：`main` 体末尾、`ret` 之前。不能挂 atexit——
@@ -730,6 +762,8 @@ impl<'a> Generator<'a> {
             let closure = self.mir.closures[id as usize].clone();
             self.emit_closure(id, &closure)?;
         }
+        // 全部定义发完之后再定 main 末尾那条释放要不要留（判据是已发射的 IR 文本）。
+        self.resolve_run_arena_release();
         Ok(())
     }
 
@@ -2025,7 +2059,7 @@ impl<'a> Generator<'a> {
     // | 层 | 形状 | 裁决 |
     // |---|---|---|
     // | 环境 | `%env_N = type { <captured 各槽的 llvm 类型> }`，字段顺序 = `captured` 顺序 | §3.5-1 |
-    // | 构造 | 构造点从运行边界 arena 分配（`@hi_env_alloc`），**逐字段 load 外层槽的值再 store**（复制值，不存指针） | D1 / D4 / §3.5-3 |
+    // | 构造 | 构造点从运行边界 arena 分配（`@hi_run_alloc`），**逐字段 load 外层槽的值再 store**（复制值，不存指针） | D1 / D4 / §3.5-3 |
     // | 闭包值 | `%hi_closure = { i8* 函数, i8* 环境 }`（不捕获时环境为 `null`） | D5 / D6 |
     //
     // **构造点复制**是这份实现唯一会静默出错的地方：若把环境做成「指向外层 slot 的
@@ -2087,7 +2121,7 @@ impl<'a> Generator<'a> {
 
     /// `Value::Closure` 的求值：**在构造点**复制环境，得到 `{ 函数, 环境 }`。
     ///
-    /// 环境一律从运行边界 arena 分配（D6 / ADR 0040 P2 的 `hi_env_alloc`）：闭包可以
+    /// 环境一律从运行边界 arena 分配（D6 / ADR 0040 P2 的 `@hi_run_alloc`）：闭包可以
     /// 逃出定义它的函数（p11 / p15），栈指针会悬空；而 `%hi_closure` 可自由复制、没有
     /// 引用计数，**不能在调用点 `@free`**——释放点只有 `main` 末尾与 `atexit`。
     fn emit_closure_value(
@@ -2106,10 +2140,10 @@ impl<'a> Generator<'a> {
             let bytes = self.temp();
             self.line(format!("{bytes} = ptrtoint {env_ty}* {end} to i64"));
             // 运行边界 arena（ADR 0040 P2）：普通构建与探针构建都走同一个入口，
-            // 探针构建里由运行时那侧的宏计数；不再走 `call_alloc`（`@malloc`）。
-            self.declare("declare i8* @hi_env_alloc(i64)");
+            // 探针构建里由运行时那侧的宏计数；不走 `call_alloc`（那也已经是 arena）。
+            self.declare("declare i8* @hi_run_alloc(i64)");
             let raw = self.temp();
-            self.line(format!("{raw} = call i8* @hi_env_alloc(i64 {bytes})"));
+            self.line(format!("{raw} = call i8* @hi_run_alloc(i64 {bytes})"));
             let pointer = self.temp();
             self.line(format!("{pointer} = bitcast i8* {raw} to {env_ty}*"));
             for (index, slot) in captured.iter().enumerate() {
@@ -9454,7 +9488,6 @@ impl<'a> Generator<'a> {
                         .all(|item| self.element_container_llvm(item).is_some());
                 if record_list {
                     let count = items.len().to_string();
-                    self.declare_alloc_function();
                     self.declare("declare i8* @hi_record_box(i64, i8*)");
                     let bytes = self.temp();
                     self.line(format!("{bytes} = mul i64 {count}, 8"));
@@ -9527,7 +9560,6 @@ impl<'a> Generator<'a> {
                 }
                 if map_list || json_list || nested_list {
                     let count = items.len().to_string();
-                    self.declare_alloc_function();
                     let bytes = self.temp();
                     self.line(format!("{bytes} = mul i64 {count}, 8"));
                     let raw = self.call_alloc(&bytes);
@@ -9651,7 +9683,6 @@ impl<'a> Generator<'a> {
                 let aggregate = if text_list { "%hi_slist" } else { "%hi_ilist" };
                 let element_ty = if text_list { "i8*" } else { "i64" };
                 let count = items.len().to_string();
-                self.declare_alloc_function();
                 self.declare("declare i64* @hi_list_zeroed(i64)");
                 // **非常量文本元素要深拷贝到堆**——判据与 C 侧
                 // `ir_to_c::emit_list` 的 Texts 分支同一条（那边：全字面量 →
@@ -16713,31 +16744,18 @@ impl<'a> Generator<'a> {
         }
     }
 
-    /// 列表数组的堆分配入口：探针构建走运行时的 `hi_mem_probe_malloc`，否则直接 `@malloc`。
+    /// 容器数组的堆分配入口：**一律**走运行边界 arena 的 `@hi_run_alloc`
+    /// （ADR 0040 P2）。
     ///
-    /// C 路线在同一个 TU 里靠宏重定向，生成代码的分配自动被覆盖；LLVM 这边宏管不到
-    /// IR，三处**直接** `call @malloc`（记录 / Map·Json·嵌套 / 文本列表数组）必须显式
-    /// 换入口。**闭包环境不走这里**：它由 `@hi_env_alloc` 从运行边界 arena 分配
-    /// （ADR 0040 P2），运行时内部再经宏计数。普通构建仍发 `@malloc`，产物逐字节不变。
-    fn alloc_function(&self) -> &'static str {
-        if self.mem_probe {
-            "hi_mem_probe_malloc"
-        } else {
-            "malloc"
-        }
-    }
-
-    /// 发一条 `declare i8* @<分配入口>(i64)`（`declare` 自带按文本去重）。
-    fn declare_alloc_function(&mut self) {
-        let name = self.alloc_function();
-        self.declare(&format!("declare i8* @{name}(i64)"));
-    }
-
-    /// 一次堆分配，返回承载指针的临时名（`%tN`）。
+    /// 以前这里按 `mem_probe` 在 `@malloc` 与 `hi_mem_probe_malloc` 之间二选一——
+    /// 计数是数上了，但那几块**永不归还**。改走 arena 之后，计数由运行时那侧的
+    /// malloc 宏负责（`-DHENOSIS_MEM_PROBE` 编译运行时即可），回收点统一在
+    /// `main` 末尾 / `atexit`。C 路线本来就靠同一份运行时的 `hi_run_alloc`，
+    /// 所以两条后端对同一个程序走同一套生命周期。
     fn call_alloc(&mut self, bytes: &str) -> String {
         let raw = self.temp();
-        let name = self.alloc_function();
-        self.line(format!("{raw} = call i8* @{name}(i64 {bytes})"));
+        self.declare("declare i8* @hi_run_alloc(i64)");
+        self.line(format!("{raw} = call i8* @hi_run_alloc(i64 {bytes})"));
         raw
     }
 
