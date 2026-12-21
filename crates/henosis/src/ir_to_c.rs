@@ -3738,6 +3738,11 @@ impl Generator {
             // 「returning 'int' from a function with incompatible result type 'hi_fresult'」。
             // 注意零值不是裸 `0.0`：`hi_fresult` 是聚合，必须给复合字面量。
             "hi_fresult" => "(hi_fresult){ 0, 0.0, 0 }".to_string(),
+            // Bytes（ADR 0044 D3）：`{ len, data }` 两个机器字段，零值是空字节串。
+            // 缺这一格时兜底落到 `_ => "0"`，而 hi_bytes 是聚合——`let x: Bytes = if …`
+            // 的汇合临时量于是生成 `hi_bytes hi_tN = 0;`，clang 报
+            // 「initializing 'hi_bytes' with an expression of incompatible type 'int'」。
+            "hi_bytes" => "(hi_bytes){ 0, 0 }".to_string(),
             _ => "0".to_string(),
         }
     }
@@ -6243,6 +6248,10 @@ impl Generator {
                     }
                     format!("hi_bytes_concat({value}, {arg0})")
                 }
+                // `b.clone()`：Bytes 是不可变值，clone 就是**身份复制**（ADR 0044 D1）。
+                // 解释器 `eval.rs` 的 `"clone" => Ok(Some(receiver.clone()))` 同一条语义；
+                // 缺这一支时落到末尾的泛化报错「ir_to_c 尚未支持 `hi_bytes` 上的方法 `clone`」。
+                ("hi_bytes", "clone") => value.clone(),
                 // `b.text()`：严格 UTF-8 解码，非法序列是 `Err(Text)`（ADR 0044 D7）
                 ("hi_bytes", "text") => format!("hi_bytes_to_text({value})"),
                 ("hi_bytes", "to" | "toList") => {
@@ -7427,7 +7436,18 @@ impl Generator {
             Value::Field(place)
                 if matches!(
                     self.field_ctype(place).as_deref(),
-                    Some("hi_int" | "int" | "hi_float" | "const char*" | "hi_ilist" | "hi_slist")
+                    Some(
+                        "hi_int"
+                            | "int"
+                            | "hi_float"
+                            | "const char*"
+                            | "hi_ilist"
+                            | "hi_slist"
+                            // Bytes 字段（`print(p.payload)`）：与 hi_ilist / hi_slist 同一条，
+                            // 缺这一格时字段读回落进末尾的 `_ => hi_print_int` 兜底，
+                            // 生成的 `hi_print_int(p.payload)` 把聚合传进 hi_int 形参。
+                            | "hi_bytes"
+                    )
                 ) =>
             {
                 match self.field_ctype(place).as_deref() {
@@ -10871,6 +10891,12 @@ impl Generator {
                 "hi_opt_map" => format!("hi_fmt_opt_map_display(slot, v.{field}.has, v.{field}.value.len, v.{field}.value.keys, v.{field}.value.values);"),
                 // 与 `hi_print_<Record>` 的同一条边界：类字段（`hi_cls_X`）没有
                 // 整值打印器，明确报错而不是猜一个。
+                // Bytes（ADR 0044 D2）：与 `hi_print_<Record>` 的 hi_print_bytes 同一份
+                // 规范文本（运行时共用 hi_bytes_escape），否则 `print(p)` 与 `print("p={p}")`
+                // 会把同一个字段印成两种形态。
+                "hi_bytes" => {
+                    format!("hi_fmt_bytes(slot, v.{field}.len, v.{field}.data);")
+                }
                 other => {
                     return Err(format!("记录字段 `{field}` 的类型 {other} 还不能插值"))
                 }
@@ -14117,6 +14143,16 @@ impl Generator {
             // （否则同一个布尔在拼接里印成 1、在 print 里印成 true）。
             "int" => "hi_fmt_bool",
             "hi_int" => "hi_fmt_int",
+            // Bytes（ADR 0044 D2）：追加规范字面量 `b"…"`，与 `print(b)` 逐字节一致。
+            //
+            // 这一支**提前 return**：`code` 可能是函数调用（`b.slice(…)`、
+            // `b"…".concat(…)`、`hi_bytes_from_text(…)`），在实参位置读 `.len` / `.data`
+            // 会把同一次求值做两遍，所以先落到语句表达式的临时量里（与 hi_map 同形）。
+            "hi_bytes" => {
+                return Ok(format!(
+                    "({{ hi_bytes hi_hb_fmt = {code}; hi_fmt_bytes({slot}, hi_hb_fmt.len, hi_hb_fmt.data); }});"
+                ))
+            }
             other => {
                 return Err(format!(
                     "文本拼接 / 插值不支持 {other} 类型的值：只支持 Text、Integer、Number、\
@@ -14360,6 +14396,8 @@ impl Generator {
                         Value::Literal(Literal::Text(_)) => "hi_print_str",
                         Value::Literal(Literal::Float(_)) => "hi_print_float",
                         Value::Literal(Literal::Bool(_)) => "hi_print_bool",
+                        // 字节串字面量（ADR 0044 D2）：与 `print(b"…")` 同一个打印器。
+                        Value::Literal(Literal::Bytes(_)) => "hi_print_bytes",
                         Value::Load(Place::Slot(slot)) => match self.slot_print_type(*slot) {
                             Some("hi_int") => "hi_print_int",
                             Some("const char*") => "hi_print_str",
@@ -14370,6 +14408,11 @@ impl Generator {
                             Some("int") => "hi_print_bool",
                             // `hi_json_error` 是不可直接打印的聚合：取 message 字段。
                             Some("hi_json_error") => "hi_print_str",
+                            // Bytes（ADR 0044 D2）：`print("v={b}")` —— 与 `print(b)`
+                            // 同一个入口，印规范字面量 `b"…"`。缺这一格时插值落到末尾的
+                            // 「插值里无法判断值的类型（槽类型 Some("hi_bytes")）」，
+                            // 而同一个值 `print(b)` 一直能打。
+                            Some("hi_bytes") => "hi_print_bytes",
                             // Json 句柄：与 `print(j)` 同一个入口，空指针印 null。
                             Some(ty) if is_json_ctype(ty) => "hi_print_json_value",
                             // 记录：与 `print(p)` **同一个入口**（`finish` 里生成的
@@ -14425,6 +14468,8 @@ impl Generator {
                                 "const char*" => "hi_print_str",
                                 "hi_float" => "hi_print_float",
                                 "int" => "hi_print_bool",
+                                // Bytes（字段 / 方法调用 / 内联字面量）：同上一条。
+                                "hi_bytes" => "hi_print_bytes",
                                 "hi_json_error" => {
                                     // 不可直接打印的聚合：取 message 字段（旧路径同形）。
                                     statements.push(format!("hi_print_str({code}.message);"));
@@ -16857,6 +16902,10 @@ impl Generator {
                     "hi_opt_bool" => "hi_print_opt_bool",
                     "hi_opt_ilist" => "hi_print_opt_ilist",
                     "hi_opt_slist" => "hi_print_opt_slist",
+                    // Bytes（ADR 0044 D2）：整值印规范字面量 `b"…"`，与 `print(b)` 同一入口。
+                    // 记录字段的打印器是**生成期定死**的，所以要在这里显式登记一格；
+                    // 漏了这一格，`record Packet { payload: Bytes }` 的任何打印都编不过。
+                    "hi_bytes" => "hi_print_bytes",
                     other => return Err(format!("记录字段 `{field}` 的类型 {other} 还不能打印")),
                 };
                 out.push_str(&format!("    {printer}(v.{field});\n"));
@@ -16963,6 +17012,12 @@ impl Generator {
                         "hi_int" | "int" | "hi_float" => format!("a.{field} == b.{field}"),
                         "const char*" => format!(
                             "(hi_text_equal(a.{field}, b.{field}))"
+                        ),
+                        // Bytes（ADR 0044 D2）：按**内容**逐字节比，不是比 data 指针。
+                        // 与解释器 `Value::PartialEq` 的 Bytes 分支同一条语义；缺这一格时
+                        // 含 Bytes 字段的记录一旦比较就报「还不能比较…」，而记录打印已能走。
+                        "hi_bytes" => format!(
+                            "(hi_bytes_equal(a.{field}, b.{field}))"
                         ),
                         // 可空：先比 `has`，都有值再比载荷。缺失与零值必须分开
                         // （`x: Integer?` 的 `null` 与 `0` 不相等）。

@@ -4778,10 +4778,20 @@ hi_bytes hi_bytes_concat(hi_bytes left, hi_bytes right) {
     return out;
 }
 
-/* `b[i]`：越界 / 负下标是**运行期错误**（带行号），绝不返回 0（ADR 0044 D1 / D7）。 */
+/* `b[i]`：越界 / 负下标是**运行期错误**（带行号），绝不返回 0（ADR 0044 D1 / D7）。
+ *
+ * 文案与解释器 `eval.rs`（`format!("字节下标越界: {i}（长度 {}）", bytes.len())`）
+ * **逐字一致**：索引与长度是这条错误的判据本身，必须带上。
+ *
+ * 行号目前只能是 0：MIR 的 `Place::Index` 不带 `Origin`（索引的来源位置没有在 IR 里
+ * 保留），生成侧给不出源码行号。解释器报的是真实行号，这个差异是 IR 的缺口，
+ * 不是文案的取舍——IR 补上 Origin 之后把调用点的 0 换成行号即可。 */
 hi_int hi_bytes_get(hi_bytes value, hi_int index, hi_int line) {
     if (index < 0 || index >= value.len) {
-        hi_runtime_error(line, "字节下标越界");
+        char message[128];
+        snprintf(message, sizeof message, "字节下标越界: %lld（长度 %lld）",
+                 (long long)index, (long long)value.len);
+        hi_runtime_error(line, message);
     }
     return (hi_int)value.data[index];
 }
@@ -4806,57 +4816,86 @@ int hi_bytes_equal(hi_bytes left, hi_bytes right) {
     return memcmp(left.data, right.data, (size_t)left.len) == 0;
 }
 
-/* 规范打印形式（必须与 lexer::format_bytes_literal 逐字节一致）。
+/* 一个字节的规范转义（ADR 0044 D2）：写进 out 的字节数（1 到 4）。
  *
- * 用 fputc + 数字字符码写转义，不写反斜杠字面量：这个函数本身就在生成「转义文本」，
+ * `hi_print_bytes`（写 stdout）与 `hi_fmt_bytes`（写插值池）**共用这一处**：
+ * 规范文本只能有一份转义表，两份必然漂。
+ * 可打印 ASCII 原样，反斜杠 / 双引号 / 换行 / 回车 / 制表 / NUL 用字面量转义，
+ * 其余字节写反斜杠 x 加两位小写十六进制。
+ *
+ * 用数字字符码写转义、不写反斜杠字面量：这个函数本身就在生成「转义文本」，
  * 源码里的反斜杠与输出里的反斜杠容易数错层，写成数字码就没有这一层歧义。 */
+static const char hi_bytes_hex[] = "0123456789abcdef";
+
+static hi_int hi_bytes_escape(unsigned char byte, char *out) {
+    switch (byte) {
+    case 0x5c: /* 反斜杠：输出两个 */
+        out[0] = 0x5c;
+        out[1] = 0x5c;
+        return 2;
+    case 0x22: /* 双引号：反斜杠 + 引号 */
+        out[0] = 0x5c;
+        out[1] = 0x22;
+        return 2;
+    case 0x0a:
+        out[0] = 0x5c;
+        out[1] = 'n';
+        return 2;
+    case 0x0d:
+        out[0] = 0x5c;
+        out[1] = 'r';
+        return 2;
+    case 0x09:
+        out[0] = 0x5c;
+        out[1] = 't';
+        return 2;
+    case 0x00:
+        out[0] = 0x5c;
+        out[1] = '0';
+        return 2;
+    default:
+        break;
+    }
+    if (byte >= 0x20 && byte <= 0x7e) {
+        out[0] = (char)byte;
+        return 1;
+    }
+    out[0] = 0x5c;
+    out[1] = 'x';
+    out[2] = hi_bytes_hex[(byte >> 4) & 0x0f];
+    out[3] = hi_bytes_hex[byte & 0x0f];
+    return 4;
+}
+
+/* 规范打印形式（必须与 lexer::format_bytes_literal 逐字节一致）。 */
 void hi_print_bytes(hi_bytes value) {
-    static const char hex[] = "0123456789abcdef";
     char escape[4];
     hi_int i;
     fputs("b", stdout);
     fputc(0x22, stdout);
     for (i = 0; i < value.len; i++) {
-        unsigned char byte = value.data[i];
-        switch (byte) {
-        case 0x5c: /* 反斜杠：输出两个 */
-            fputc(0x5c, stdout);
-            fputc(0x5c, stdout);
-            break;
-        case 0x22: /* 双引号：反斜杠 + 引号 */
-            fputc(0x5c, stdout);
-            fputc(0x22, stdout);
-            break;
-        case 0x0a:
-            fputc(0x5c, stdout);
-            fputc('n', stdout);
-            break;
-        case 0x0d:
-            fputc(0x5c, stdout);
-            fputc('r', stdout);
-            break;
-        case 0x09:
-            fputc(0x5c, stdout);
-            fputc('t', stdout);
-            break;
-        case 0x00:
-            fputc(0x5c, stdout);
-            fputc('0', stdout);
-            break;
-        default:
-            if (byte >= 0x20 && byte <= 0x7e) {
-                fputc((int)byte, stdout);
-            } else {
-                escape[0] = 0x5c;
-                escape[1] = 'x';
-                escape[2] = hex[(byte >> 4) & 0x0f];
-                escape[3] = hex[byte & 0x0f];
-                fwrite(escape, 1, 4, stdout);
-            }
-            break;
-        }
+        hi_int written = hi_bytes_escape(value.data[i], escape);
+        fwrite(escape, 1, (size_t)written, stdout);
     }
     fputc(0x22, stdout);
+}
+
+/* 把规范字面量追加进**插值池**：值位置插值（let s = ... {b} ...）与文本拼接走这里。
+ *
+ * 与 `hi_print_bytes` 共用 `hi_bytes_escape`，所以 `print(b)` 与 `print("b={b}")`
+ * 印出的是同一串文本。转义后的上限长度：1 个 b + 1 个引号 + 4*len + 1 个引号 + 1 个 NUL。 */
+void hi_fmt_bytes(char *slot, hi_int len, const unsigned char *data) {
+    hi_int i;
+    hi_int used = 0;
+    char *text = (char *)hi_run_alloc(len * 4 + 4);
+    text[used++] = 'b';
+    text[used++] = 0x22;
+    for (i = 0; i < len; i++) {
+        used += hi_bytes_escape(data[i], text + used);
+    }
+    text[used++] = 0x22;
+    text[used] = '\0';
+    hi_fmt_append(slot, text);
 }
 /* 严格 UTF-8 解码的校验：合法返回 -1，非法返回**第一个非法字节的下标**。
  * 拒绝过长编码、代理区（U+D800–U+DFFF）与 > U+10FFFF——与 Rust 的 `str::from_utf8` 同口径。
