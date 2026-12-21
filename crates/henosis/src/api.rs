@@ -98,21 +98,23 @@
 //!   静态指针即可，不需要释放）。
 //! - 计划中的 C 形状（字段顺序与宽度按此表，本轮不写代码）：
 //!
-//!        struct hi_diagnostic {
-//!            uint32_t severity;      /* 0 = error, 1 = warning */
-//!            uint32_t phase;         /* 与 Phase 的判别值一致 */
-//!            const char *code;       /* 静态 UTF-8、NUL 结尾，库不释放 */
-//!            const char *message;    /* 库分配，配合 message_len */
-//!            uint64_t message_len;
-//!            uint32_t line;          /* 0 表示无位置 */
-//!            uint32_t column;
-//!            uint64_t start;         /* UTF-8 字节偏移 */
-//!            uint64_t end;
-//!        };
-//!        struct hi_diagnostics { const hi_diagnostic *items; uint64_t len; };
-//!        struct hi_run_output { const char *stdout_ptr; uint64_t stdout_len;
-//!                               const char *stderr_ptr; uint64_t stderr_len;
-//!                               int32_t exit_code; int32_t reserved; };
+//! ```text
+//! struct hi_diagnostic {
+//!     uint32_t severity;      /* 0 = error, 1 = warning */
+//!     uint32_t phase;         /* 与 Phase 的判别值一致 */
+//!     const char *code;       /* 静态 UTF-8、NUL 结尾，库不释放 */
+//!     const char *message;    /* 库分配，配合 message_len */
+//!     uint64_t message_len;
+//!     uint32_t line;          /* 0 表示无位置 */
+//!     uint32_t column;
+//!     uint64_t start;         /* UTF-8 字节偏移 */
+//!     uint64_t end;
+//! };
+//! struct hi_diagnostics { const hi_diagnostic *items; uint64_t len; };
+//! struct hi_run_output { const char *stdout_ptr; uint64_t stdout_len;
+//!                        const char *stderr_ptr; uint64_t stderr_len;
+//!                        int32_t exit_code; int32_t reserved; };
+//! ```
 //!
 //! - 所有权：所有 `hi_*_free` 只接受本库返回的指针，不得二次释放。
 //! - 错误映射：C 侧不读 Rust 的 `Result`；[`ApiError`] 的判别值映射为返回码，
@@ -455,7 +457,10 @@ pub enum OutputPolicy {
 ///
 /// 用 `Default` + 链式 `with_*` 构造，避免字面量构造在将来加字段时被破坏：
 ///
-///     let options = RunOptions::default().with_jobs(4).with_output(OutputPolicy::MirrorToHost);
+/// ```
+/// use henosis::api::{OutputPolicy, RunOptions};
+/// let options = RunOptions::default().with_jobs(4).with_output(OutputPolicy::MirrorToHost);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOptions {
     /// 程序参数（`Process.args()` 看到的内容）。
@@ -584,7 +589,9 @@ impl ModuleUnit {
 ///
 /// 编译命令的形状（与 CLI 的 C 腿一致）：
 ///
-///     <cc> -O<opt> -o <exe> <file.c> [-lm] <link_support 的 args>
+/// ```text
+/// <cc> -O<opt> -o <exe> <file.c> [-lm] <link_support 的 args>
+/// ```
 ///
 /// C 路线把 native 适配层（`cbackend_native.c`）内嵌进产物，所以这里没有
 /// 「是否需要适配层」这一位；LLVM 路线不是这样，见 [`LlvmModule`]。
@@ -609,8 +616,10 @@ pub struct CTranslationUnit {
 ///
 /// 编译命令的形状（与 CLI 的 LLVM 腿一致；`.ll` 先单独 `-c`，避免 `-x c` 作用到 IR 上）：
 ///
-///     <cc> -O<opt> -c <file.ll> -o <file.o>
-///     <cc> -O<opt> -o <exe> <file.o> <runtime.c> [<native.c>] -lm <link_support 的 args>
+/// ```text
+/// <cc> -O<opt> -c <file.ll> -o <file.o>
+/// <cc> -O<opt> -o <exe> <file.o> <runtime.c> [<native.c>] -lm <link_support 的 args>
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlvmModule {
     /// LLVM IR 文本。
