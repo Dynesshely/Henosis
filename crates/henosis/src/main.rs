@@ -772,10 +772,10 @@ const BUILD_USAGE: &str = r#"用法: henosis build [<文件.henosis> | <包目�
 
 带值的选项一律写成 --name=value（等号形式），值里可以含空格与 = 以外的任何字符。
 优先级一律是：命令行显式值 > 清单 > 内建默认（0032 D6-3）。
-链接期 C ABI（ADR 0043）在 C 后端可用：extern fn 只生成 extern 声明（实现由 --link 提供），
-export fn 额外导出 hn_v1_<名字> 包装，两边共用 include/henosis/ffi.h。边界类型闭集是
+链接期 C ABI（ADR 0043）在 C 与 LLVM 后端均可用：extern fn 生成 ABI 声明（实现由 --link 提供），
+export fn 额外导出 hn_v1_<名字> 包装，两边共用 include/henosis/ffi.h。边界类型闭集目前是
 Integer / Number / Boolean / Text / None / 非泛型 record，其余明确报 E-FFI-TARGET；
-LLVM 后端与 --target=wasm 对边界声明仍一律 E-FFI-TARGET（ADR 0043 D7）。
+LLVM 后端的 --lib 尚未实现（会明确报错，请用 C 后端）；--target=wasm 一律 E-FFI-TARGET。
 
 示例:
   henosis build hello.henosis
@@ -1077,15 +1077,9 @@ fn run_build(args: &[String]) -> ExitCode {
     } else {
         emit_llvm_requested || manifest_llvm
     };
-    // 链接期 C ABI（ADR 0043 D7）：C 后端实现最小形状，LLVM 仍是明确拒绝——
-    // 不允许“只有 C 后端能 extern”的静默缺口。
+    // 链接期 C ABI（ADR 0043 D7）：C / LLVM 两个原生后端都实现同一 ABI。
+    // ffi_required 决定是否给运行时加 -DHENOSIS_FFI 与 -I include。
     let ffi_required = has_ffi || !links.is_empty() || lib;
-    if ffi_required && (emit_llvm.is_some() || emit_llvm_requested) {
-        eprintln!(
-            "E-FFI-TARGET: LLVM 后端尚未实现链接期 C ABI：extern / export 声明、--link 与 --lib 目前只在 C 后端可用（ADR 0043 D7）。请去掉 --emit-llvm 或清单里的 [build].backend = \"llvm\"，改用 --emit-c"
-        );
-        return ExitCode::from(1);
-    }
     // WASM 第一期只走 C 后端 + freestanding 运行时：两条后端同时要求时明确拒绝。
     if target_kind == TargetKind::Wasm && emit_llvm_requested {
         eprintln!("--target=wasm 不能与 LLVM 后端同用：WASM 走 C 后端 + src/wasm_runtime.c");
@@ -1109,6 +1103,13 @@ fn run_build(args: &[String]) -> ExitCode {
         .clone()
         .or_else(|| emit_llvm_requested.then(|| emit_path("ll").to_string_lossy().to_string()))
     {
+        // --lib（ADR 0043 D6）：LLVM 侧的静态库产物尚未实现——明确拒绝，不产出 exe 冒充。
+        if lib {
+            eprintln!(
+                "E-FFI-TARGET: LLVM 后端的 --lib（静态库产物）尚未实现：请改用 --emit-c 的 C 后端构建静态库（ADR 0043 D6）"
+            );
+            return ExitCode::from(1);
+        }
         // LLVM 路线**只有 MIR 一条**：`lower` → `ir_to_llvm`。
         //
         // 旧的 AST 直译（`llvm.rs` 的 `compile`）连同它的 `HENOSIS_LLVM_DIRECT` 逃生开关
@@ -1180,14 +1181,27 @@ fn run_build(args: &[String]) -> ExitCode {
         link.arg(format!("-O{opt_level}"))
             .arg("-o")
             .arg(&exe_path)
-            .arg(&object_path)
-            .arg(&runtime);
+            .arg(&object_path);
+        // 链接期 C ABI（ADR 0043 D2）：宿主与运行时段都要能找到公共头
+        // include/henosis/ffi.h；运行时必须以 -DHENOSIS_FFI 编译，否则
+        // cbackend_runtime.c 末尾的 hn_ctx / hi_ffi_* 块会被预处理掉。
+        if ffi_required {
+            let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../include");
+            link.arg("-I").arg(&include);
+            link.arg("-DHENOSIS_FFI");
+        }
+        link.arg(&runtime);
         // Regex / JSON 的适配层单独成文件：只在产物用到时才参与链接，
         // 否则所有 LLVM 产物都会被它拖去链接 henosis-rt。
         if uses_native_module {
             link.arg(
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cbackend_native.c"),
             );
+        }
+        // --link（ADR 0043 D6）：.c 由同一个编译器编，.o/.obj/.a/.lib 直接交给链接器。
+        // 路径原样追加（CLI 相对当前目录）；不把它解释成编译器选项。
+        for link_file in &links {
+            link.arg(link_file);
         }
         link.arg("-lm");
         if let Some(native) = &native {

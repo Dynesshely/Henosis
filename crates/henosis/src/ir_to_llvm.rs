@@ -492,6 +492,13 @@ struct Generator<'a> {
     /// **不用堆容器**的普通产物逐字节不变；用到闭包环境 / List / Cell / Map 时两条路径
     /// 都带 arena 生命周期指令（与探针无关）。
     mem_probe: bool,
+    /// 产物里有链接期 C ABI 边界函数（ADR 0043）：决定是否发 `%hn_text` / `%hn_val`
+    /// 类型与 FFI 辅助定义。没有边界函数时整段 FFI 代码都不存在（非 FFI 产物逐字节不变）。
+    ffi: bool,
+    /// 边界函数引用到的非泛型 record（内层先入表；rd / wr 转换器按这份列表生成）。
+    ffi_records: Vec<String>,
+    /// FFI 辅助函数 / shim / export 包装的模块级定义（finish 时追加）。
+    ffi_definitions: Vec<String>,
 }
 
 impl<'a> Generator<'a> {
@@ -565,6 +572,9 @@ impl<'a> Generator<'a> {
             current_self_llvm: None,
             indent: 1,
             mem_probe: false,
+            ffi: false,
+            ffi_records: Vec::new(),
+            ffi_definitions: Vec::new(),
         }
     }
 
@@ -705,6 +715,9 @@ impl<'a> Generator<'a> {
         let entry = self.mir.entry;
         // 具名类型要先登记：模块级槽、方法字段、函数签名都可能用它。
         self.prepare_types();
+        // 链接期 C ABI（ADR 0043）：先校验边界签名并收集 record 转换器清单。
+        // 不支持的签名在这里就返回 E-FFI-TARGET（不产出半坏的 IR）。
+        self.prepare_ffi()?;
         // 闭包的表要在任何发射之前建好：模块级槽的类型判断（`%hi_closure`）
         // 与 `Callee::Closure` 的槽查找都依赖它。
         self.prepare_closures();
@@ -722,6 +735,10 @@ impl<'a> Generator<'a> {
         // 先发全部非入口函数，再发入口（与 llvm.rs 的 `main` 在最后一致）。
         for (index, function) in self.mir.functions.iter().enumerate() {
             if Some(index) == entry {
+                continue;
+            }
+            // extern fn 只有宿主实现：不发内部定义（只发 shim，见 emit_ffi）。
+            if function.ffi == Some(crate::ir::FfiRole::Extern) {
                 continue;
             }
             self.emit_function(function)?;
@@ -826,6 +843,9 @@ impl<'a> Generator<'a> {
             let closure = self.mir.closures[id as usize].clone();
             self.emit_closure(id, &closure)?;
         }
+        // 链接期 C ABI（ADR 0043）：辅助转换器、extern shim 与 export 的 hn_v1_ 包装。
+        // 必须排在全部用户函数之后（包装要调用内部函数；转换器要引用记录类型）。
+        self.emit_ffi()?;
         // 全部定义发完之后再定 main 末尾那条释放要不要留（判据是已发射的 IR 文本）。
         self.resolve_run_arena_release();
         // 原生句柄表的归还点：同一判据；必须在探针报告之后、全部定义发完之后跑。
@@ -2069,6 +2089,10 @@ impl<'a> Generator<'a> {
     /// 形参与返回值的类型经 `ir_type_of` 从 MIR 的 `Ty` 映射——**函数签名与槽类型
     /// 走同一条映射**，不另写一份。
     fn emit_function(&mut self, function: &crate::ir::Function) -> Result<(), String> {
+        // extern fn 没有内部定义：产物里只有 ABI declare + hi_ffi_ shim（ADR 0043 D3）。
+        if function.ffi == Some(crate::ir::FfiRole::Extern) {
+            return Ok(());
+        }
         if !function.by_ref_params.is_empty() {
             return Err(format!(
                 "ir_to_llvm 尚未支持引用形参（{} 的 {} 个）",
@@ -7105,7 +7129,14 @@ impl<'a> Generator<'a> {
                     rendered.push(format!("{target} {code}"));
                 }
                 let signature = rendered.join(", ");
-                let call = format!("call {returns} @{other}({signature})");
+                // 链接期 C ABI：extern fn 的内部调用点落到 shim 上（宿主符号用原名，
+                // 但内部形参/返回值类型与宿主 ABI 不同，所以中间需要 hi_ffi_<name>）。
+                let callee_symbol = if function.ffi == Some(crate::ir::FfiRole::Extern) {
+                    format!("hi_ffi_{}", function.name)
+                } else {
+                    other.to_string()
+                };
+                let call = format!("call {returns} @{callee_symbol}({signature})");
                 if returns == "void" {
                     self.line(call);
                     Ok(("0".to_string(), "i32".to_string()))
@@ -17291,6 +17322,16 @@ impl<'a> Generator<'a> {
         // 与工具链一致的 triple：本机是 MSYS2 UCRT64（GNU ABI），
         // 写成 msvc 会让 clang 警告并覆盖。
         out.push_str("target triple = \"x86_64-w64-windows-gnu\"\n\n");
+        // 链接期 C ABI v1（ADR 0043）：与 `include/henosis/ffi.h` 逐字段一致的布局。
+        // `%hn_val = { kind: u32, reserved: u32, union {i64/int/ptr, i64/double/len} }`
+        // —— union 是 16 字节（最长成员是 hn_text / hn_record），所以用两个 i64 槽
+        // 表示载荷：word0 是 integer / double 位模式 / bool 低字节 / text.ptr /
+        // record.field_count（低 32 位）；word1 是 text.len / record.fields。
+        // 这两个类型只在有边界函数时才发，非 FFI 产物不受影响。
+        if self.ffi {
+            out.push_str("%hn_text = type { i8*, i64 }\n");
+            out.push_str("%hn_val = type { i32, i32, i64, i64 }\n\n");
+        }
         // 聚合类型定义：与 `cbackend_runtime.c` 里 `hi_ilist` / `hi_slist` 逐字段一致
         // （`{ 长度, 元素指针 }`）。未用到时多一行定义也合法，所以无条件发出——
         // 按需登记会在某个分支漏掉一处，报出来的是 `unknown type name`。
@@ -17449,6 +17490,12 @@ impl<'a> Generator<'a> {
             out.push_str(line);
             out.push('\n');
         }
+        // FFI 辅助转换器 / extern shim / export 的 hn_v1_ 包装：与用户定义同属
+        // 模块级定义；放在全部函数之后即可（LLVM 的符号是模块级解析的）。
+        for line in &self.ffi_definitions {
+            out.push_str(line);
+            out.push('\n');
+        }
         // 值槽打印器（`hi_valprint_N`）排在最后：它们由「打印 Map」的那一处按需
         // 生成，而那个调用点可能在**任何**先发射的函数体里。LLVM 的符号在模块级
         // 解析，所以定义出现在调用点之后完全合法——不需要 C 侧那种前置声明。
@@ -17464,6 +17511,982 @@ impl<'a> Generator<'a> {
             out.push('\n');
         }
         out
+    }
+
+    // ---- 链接期 C ABI v1（ADR 0043 D1-D4）：LLVM 侧 ----
+    //
+    // 与 ir_to_c 的 ffi_* 同一份映射 / 同一份 closed-set 校验：只支持
+    // Integer / Number / Boolean / Text / None / 非泛型 record（字段递归同一集合）。
+    // 其余签名在 prepare_ffi 就返回 E-FFI-TARGET，绝不产出看起来成功的 IR。
+    //
+    // 生成的辅助符号统一用 hi_ffifl_ 前缀（llvm），避免与 cbackend_runtime.c
+    // 里 HENOSIS_FFI 块的 hi_ffi_* 重名；运行时段直接复用后者的
+    // hn_ctx_alloc / hi_ffi_ctx / hi_ffi_enter / hi_ffi_leave / hi_ffi_fail /
+    // hi_ffi_contract_fail，以及 hn_ctx_new / hn_ctx_free / hn_ctx_message /
+    // hn_abi_version。
+
+    fn ffi_symbol_of(function: &crate::ir::Function) -> &str {
+        function.ffi_symbol.as_deref().unwrap_or(&function.name)
+    }
+
+    /// 边界签名校验 + record 转换器清单（内层先入表）。
+    fn prepare_ffi(&mut self) -> Result<(), String> {
+        let mir = self.mir;
+        let functions: Vec<&crate::ir::Function> = mir
+            .functions
+            .iter()
+            .filter(|function| function.ffi.is_some())
+            .collect();
+        if functions.is_empty() {
+            return Ok(());
+        }
+        self.ffi = true;
+        let mut records: Vec<String> = Vec::new();
+        for function in functions {
+            let what = format!("边界函数 {}", Self::ffi_symbol_of(function));
+            self.ffi_collect_records(&function.ret, &what, &mut records)?;
+            for (_, _, ty) in &function.params {
+                self.ffi_collect_records(ty, &what, &mut records)?;
+            }
+        }
+        self.ffi_records = records;
+        Ok(())
+    }
+
+    fn ffi_collect_records(
+        &self,
+        ty: &Ty,
+        what: &str,
+        out: &mut Vec<String>,
+    ) -> Result<(), String> {
+        match ty {
+            Ty::Int | Ty::Num | Ty::Bool | Ty::Text | Ty::NoneTy => Ok(()),
+            Ty::Named(name) => {
+                let Some(layout) = self.layout(name) else {
+                    return Err(format!(
+                        "E-FFI-TARGET: {what} 的类型 {name} 不是可生成的 record（Map / 接口 / union / 未知类型不在 v1 闭集内，ADR 0043 D3）"
+                    ));
+                };
+                if layout.is_class {
+                    return Err(format!(
+                        "E-FFI-TARGET: {what} 的类型 {name} 是类（带状态的 hi_cls_*）；v1 的边界闭集只有非泛型 record（ADR 0043 D3）"
+                    ));
+                }
+                if layout.is_interface {
+                    return Err(format!(
+                        "E-FFI-TARGET: {what} 的类型 {name} 不是可生成的 record（接口不在 v1 闭集内，ADR 0043 D3）"
+                    ));
+                }
+                for field in &layout.fields {
+                    self.ffi_collect_records(
+                        &field.ty,
+                        &format!("记录 {name}.{}", field.name),
+                        out,
+                    )?;
+                }
+                if !out.iter().any(|known| known == name) {
+                    out.push(name.clone());
+                }
+                Ok(())
+            }
+            other => Err(format!(
+                "E-FFI-TARGET: {what} 的类型 {other:?} 不在 LLVM 后端的最小边界形状集内（v1 只支持 Integer / Number / Boolean / Text / None / record，ADR 0043 D3）"
+            )),
+        }
+    }
+
+    /// ABI 入参的 LLVM 类型（None 只能是返回值）。
+    fn ffi_param_llvm(&self, ty: &Ty, what: &str) -> Result<String, String> {
+        match ty {
+            Ty::Int => Ok("i64".to_string()),
+            Ty::Num => Ok("double".to_string()),
+            Ty::Bool => Ok("i8".to_string()),
+            Ty::Text => Ok("%hn_text*".to_string()),
+            Ty::Named(_) => Ok("%hn_val*".to_string()),
+            Ty::NoneTy => Err(format!(
+                "E-FFI-TARGET: {what} 的 None 只能作返回值，不能作入参（ADR 0043 D3）"
+            )),
+            other => Err(format!(
+                "E-FFI-TARGET: {what} 的形参类型 {other:?} 不在 LLVM 后端最小边界形状集内（ADR 0043 D3）"
+            )),
+        }
+    }
+
+    /// ABI 出参指针指向的 LLVM 类型；None = 没有 out 参数（Unit 返回值）。
+    fn ffi_out_llvm(&self, ty: &Ty, what: &str) -> Result<Option<String>, String> {
+        match ty {
+            Ty::NoneTy => Ok(None),
+            Ty::Int => Ok(Some("i64".to_string())),
+            Ty::Num => Ok(Some("double".to_string())),
+            Ty::Bool => Ok(Some("i8".to_string())),
+            Ty::Text => Ok(Some("%hn_text".to_string())),
+            Ty::Named(_) => Ok(Some("%hn_val".to_string())),
+            other => Err(format!(
+                "E-FFI-TARGET: {what} 的返回类型 {other:?} 不在 LLVM 后端最小边界形状集内（ADR 0043 D3）"
+            )),
+        }
+    }
+
+    fn ffi_record_fields(&self, name: &str) -> Result<Vec<(String, Ty)>, String> {
+        let Some(layout) = self.layout(name) else {
+            return Err(format!("E-FFI-TARGET: 边界记录 {name} 没有声明字段"));
+        };
+        if layout.is_class || layout.is_interface {
+            return Err(format!("E-FFI-TARGET: 边界记录 {name} 不是非泛型 record"));
+        }
+        Ok(layout
+            .fields
+            .iter()
+            .map(|field| (field.name.clone(), field.ty.clone()))
+            .collect())
+    }
+
+    /// 把一条错误消息常量写进给定函数缓冲（不经过 self.body：FFI 定义在模块级缓冲里）。
+    fn ffi_msg_ptr(&mut self, lines: &mut Vec<String>, msg: &str) -> String {
+        let name = self.string_constant(msg);
+        let tmp = self.temp();
+        let length = msg.len() + 1;
+        lines.push(format!(
+            "  {tmp} = getelementptr inbounds [{length} x i8], [{length} x i8]* {name}, i64 0, i64 0"
+        ));
+        tmp
+    }
+
+    /// 发 FFI 需要的全部模块级定义（helper / record 转换器 / shim / export 包装）。
+    fn emit_ffi(&mut self) -> Result<(), String> {
+        if !self.ffi {
+            return Ok(());
+        }
+        self.declare("declare i8* @hn_ctx_alloc(i8*, i64)");
+        self.declare("declare i64 @strlen(i8*)");
+        self.declare("declare i8* @hi_ffi_ctx()");
+        self.declare("declare i8* @hi_ffi_enter(i8*)");
+        self.declare("declare void @hi_ffi_leave(i8*, i8*)");
+        self.declare("declare void @hi_ffi_fail(i8*, i8*)");
+        self.declare("declare void @hi_ffi_contract_fail(i8*)");
+        let mut lines: Vec<String> = Vec::new();
+        // 1) 文本编组 helpers：hn_text <-> 内部 C 串 / hn_val。
+        //    不直接调用运行时的 hi_ffi_text_cstr / hi_ffi_text_out / hi_ffi_text_val：
+        //    它们按值收发 16 字节的 hn_text 聚合，而本后端的跨语言约定是
+        //    「聚合一律不用值传递 / 返回，改走指针」（文件头 / 0019），所以
+        //    在 IR 里按同一份逻辑（校验 NUL、复制进 hn_ctx、写指针与长度）实现。
+        lines.push(
+            [
+                "define i8* @hi_ffifl_text_cstr(i8* %cx, i8* %ptr, i64 %len) {",
+                "entry:",
+                "  %is0 = icmp eq i64 %len, 0",
+                "  br i1 %is0, label %empty, label %nonempty",
+                "empty:",
+                "  %zbuf = call i8* @hn_ctx_alloc(i8* %cx, i64 1)",
+                "  %znull = icmp eq i8* %zbuf, null",
+                "  br i1 %znull, label %retnull, label %emptyok",
+                "emptyok:",
+                "  store i8 0, i8* %zbuf",
+                "  ret i8* %zbuf",
+                "nonempty:",
+                "  %pnull = icmp eq i8* %ptr, null",
+                "  br i1 %pnull, label %retnull, label %scan",
+                "scan:",
+                "  %i = phi i64 [ 0, %nonempty ], [ %inext, %scannext ]",
+                "  %bp = getelementptr i8, i8* %ptr, i64 %i",
+                "  %bv = load i8, i8* %bp",
+                "  %iszero = icmp eq i8 %bv, 0",
+                "  br i1 %iszero, label %retnull, label %scannext",
+                "scannext:",
+                "  %inext = add i64 %i, 1",
+                "  %idone = icmp eq i64 %inext, %len",
+                "  br i1 %idone, label %alloc, label %scan",
+                "alloc:",
+                "  %n1 = add i64 %len, 1",
+                "  %buf = call i8* @hn_ctx_alloc(i8* %cx, i64 %n1)",
+                "  %bufnull = icmp eq i8* %buf, null",
+                "  br i1 %bufnull, label %retnull, label %copy",
+                "copy:",
+                "  %j = phi i64 [ 0, %alloc ], [ %jnext, %copynext ]",
+                "  %sp = getelementptr i8, i8* %ptr, i64 %j",
+                "  %sv = load i8, i8* %sp",
+                "  %dp = getelementptr i8, i8* %buf, i64 %j",
+                "  store i8 %sv, i8* %dp",
+                "  %jnext = add i64 %j, 1",
+                "  br label %copynext",
+                "copynext:",
+                "  %cdone = icmp eq i64 %jnext, %len",
+                "  br i1 %cdone, label %term, label %copy",
+                "term:",
+                "  %ep = getelementptr i8, i8* %buf, i64 %len",
+                "  store i8 0, i8* %ep",
+                "  ret i8* %buf",
+                "retnull:",
+                "  ret i8* null",
+                "}",
+            ]
+            .join("\n"),
+        );
+        lines.push(
+            [
+                "define void @hi_ffifl_text_out(i8* %cx, i8* %text, %hn_text* %out) {",
+                "entry:",
+                "  %tn = icmp eq i8* %text, null",
+                "  br i1 %tn, label %empty, label %calc",
+                "calc:",
+                "  %n = call i64 @strlen(i8* %text)",
+                "  br label %alloc",
+                "empty:",
+                "  br label %alloc",
+                "alloc:",
+                "  %len = phi i64 [ %n, %calc ], [ 0, %empty ]",
+                "  %n1 = add i64 %len, 1",
+                "  %buf = call i8* @hn_ctx_alloc(i8* %cx, i64 %n1)",
+                "  %bufn = icmp eq i8* %buf, null",
+                "  br i1 %bufn, label %failout, label %copycheck",
+                "copycheck:",
+                "  %len0 = icmp eq i64 %len, 0",
+                "  br i1 %len0, label %term, label %copy",
+                "copy:",
+                "  %j = phi i64 [ 0, %copycheck ], [ %jnext, %copynext ]",
+                "  %sp = getelementptr i8, i8* %text, i64 %j",
+                "  %sv = load i8, i8* %sp",
+                "  %dp = getelementptr i8, i8* %buf, i64 %j",
+                "  store i8 %sv, i8* %dp",
+                "  %jnext = add i64 %j, 1",
+                "  br label %copynext",
+                "copynext:",
+                "  %cdone = icmp eq i64 %jnext, %len",
+                "  br i1 %cdone, label %term, label %copy",
+                "term:",
+                "  %ep = getelementptr i8, i8* %buf, i64 %len",
+                "  store i8 0, i8* %ep",
+                "  %op = getelementptr %hn_text, %hn_text* %out, i32 0, i32 0",
+                "  store i8* %buf, i8** %op",
+                "  %ol = getelementptr %hn_text, %hn_text* %out, i32 0, i32 1",
+                "  store i64 %len, i64* %ol",
+                "  ret void",
+                "failout:",
+                "  %op2 = getelementptr %hn_text, %hn_text* %out, i32 0, i32 0",
+                "  store i8* null, i8** %op2",
+                "  %ol2 = getelementptr %hn_text, %hn_text* %out, i32 0, i32 1",
+                "  store i64 0, i64* %ol2",
+                "  ret void",
+                "}",
+            ]
+            .join("\n"),
+        );
+        lines.push(
+            [
+                "define void @hi_ffifl_text_val(i8* %cx, i8* %text, %hn_val* %out) {",
+                "entry:",
+                "  %kp = getelementptr %hn_val, %hn_val* %out, i32 0, i32 0",
+                "  store i32 4, i32* %kp",
+                "  %rp = getelementptr %hn_val, %hn_val* %out, i32 0, i32 1",
+                "  store i32 0, i32* %rp",
+                "  %tmp = alloca %hn_text",
+                "  call void @hi_ffifl_text_out(i8* %cx, i8* %text, %hn_text* %tmp)",
+                "  %p0 = getelementptr %hn_text, %hn_text* %tmp, i32 0, i32 0",
+                "  %ptr = load i8*, i8** %p0",
+                "  %p1 = getelementptr %hn_text, %hn_text* %tmp, i32 0, i32 1",
+                "  %len = load i64, i64* %p1",
+                "  %pi = ptrtoint i8* %ptr to i64",
+                "  %w0 = getelementptr %hn_val, %hn_val* %out, i32 0, i32 2",
+                "  store i64 %pi, i64* %w0",
+                "  %w1 = getelementptr %hn_val, %hn_val* %out, i32 0, i32 3",
+                "  store i64 %len, i64* %w1",
+                "  ret void",
+                "}",
+            ]
+            .join("\n"),
+        );
+        // 2) record 转换器（rd: hn_val -> 内部记录，wr: 内部记录 -> hn_val）。
+        let records = self.ffi_records.clone();
+        for name in &records {
+            let fields = self.ffi_record_fields(name)?;
+            self.ffi_rd_record(name, &fields, &mut lines)?;
+            self.ffi_wr_record(name, &fields, &mut lines)?;
+        }
+        // 3) extern shim 与 export 包装。
+        let mir = self.mir;
+        let functions: Vec<&crate::ir::Function> = mir
+            .functions
+            .iter()
+            .filter(|function| function.ffi.is_some())
+            .collect();
+        for function in functions {
+            if function.ffi == Some(crate::ir::FfiRole::Extern) {
+                self.ffi_extern_shim(function, &mut lines)?;
+            } else {
+                self.ffi_export_wrapper(function, &mut lines)?;
+            }
+        }
+        self.ffi_definitions.extend(lines);
+        Ok(())
+    }
+
+    /// 边界 record 的读转换器：hn_val -> 内部记录。
+    ///
+    /// 与 ir_to_c 的 hi_ffi_rd 同一份校验：kind 必须是 HN_RECORD、字段数
+    /// 必须相等、字段指针在非空记录时必须非 NULL、每个字段按声明类型递归校验。
+    /// 任一不符返回 false（调用方把它变成 HN_EINVAL 或契约违例），不写半成品。
+    fn ffi_rd_record(
+        &self,
+        name: &str,
+        fields: &[(String, Ty)],
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let rec = format!("%{name}");
+        lines.push(format!(
+            "define i1 @hi_ffifl_rd_{name}(i8* %cx, %hn_val* %v, {rec}* %out) {{"
+        ));
+        lines.push("entry:".to_string());
+        lines.push("  %rdnull = icmp eq %hn_val* %v, null".to_string());
+        lines.push("  br i1 %rdnull, label %fail, label %kind".to_string());
+        lines.push("kind:".to_string());
+        lines.push("  %rdkp = getelementptr %hn_val, %hn_val* %v, i32 0, i32 0".to_string());
+        lines.push("  %rdk = load i32, i32* %rdkp".to_string());
+        lines.push("  %rdkok = icmp eq i32 %rdk, 5".to_string());
+        lines.push("  br i1 %rdkok, label %count, label %fail".to_string());
+        lines.push("count:".to_string());
+        lines.push("  %rdcp = getelementptr %hn_val, %hn_val* %v, i32 0, i32 2".to_string());
+        lines.push("  %rdcw = load i64, i64* %rdcp".to_string());
+        lines.push("  %rdcf = trunc i64 %rdcw to i32".to_string());
+        lines.push(format!("  %rdcfok = icmp eq i32 %rdcf, {}", fields.len()));
+        lines.push("  br i1 %rdcfok, label %fields, label %fail".to_string());
+        lines.push("fields:".to_string());
+        lines.push("  %rdfp = getelementptr %hn_val, %hn_val* %v, i32 0, i32 3".to_string());
+        lines.push("  %rdfw = load i64, i64* %rdfp".to_string());
+        lines.push("  %rdfv = inttoptr i64 %rdfw to %hn_val*".to_string());
+        if fields.is_empty() {
+            lines.push("  br label %ok".to_string());
+        } else {
+            lines.push("  %rdfnull = icmp eq %hn_val* %rdfv, null".to_string());
+            lines.push("  br i1 %rdfnull, label %fail, label %f0".to_string());
+        }
+        for (i, (_, ty)) in fields.iter().enumerate() {
+            let next = if i + 1 == fields.len() {
+                "ok".to_string()
+            } else {
+                format!("f{}", i + 1)
+            };
+            lines.push(format!("f{i}:"));
+            lines.push(format!(
+                "  %ep{i} = getelementptr %hn_val, %hn_val* %rdfv, i64 {i}"
+            ));
+            lines.push(format!(
+                "  %op{i} = getelementptr {rec}, {rec}* %out, i32 0, i32 {i}"
+            ));
+            lines.push(format!(
+                "  %kep{i} = getelementptr %hn_val, %hn_val* %ep{i}, i32 0, i32 0"
+            ));
+            lines.push(format!("  %ki{i} = load i32, i32* %kep{i}"));
+            match ty {
+                Ty::Int => {
+                    lines.push(format!("  %kok{i} = icmp eq i32 %ki{i}, 2"));
+                    lines.push(format!("  br i1 %kok{i}, label %f{i}ok, label %fail"));
+                    lines.push(format!("f{i}ok:"));
+                    lines.push(format!(
+                        "  %wp{i} = getelementptr %hn_val, %hn_val* %ep{i}, i32 0, i32 2"
+                    ));
+                    lines.push(format!("  %wv{i} = load i64, i64* %wp{i}"));
+                    lines.push(format!("  store i64 %wv{i}, i64* %op{i}"));
+                    lines.push(format!("  br label %{next}"));
+                }
+                Ty::Num => {
+                    lines.push(format!("  %kok{i} = icmp eq i32 %ki{i}, 3"));
+                    lines.push(format!("  br i1 %kok{i}, label %f{i}ok, label %fail"));
+                    lines.push(format!("f{i}ok:"));
+                    lines.push(format!(
+                        "  %wp{i} = getelementptr %hn_val, %hn_val* %ep{i}, i32 0, i32 2"
+                    ));
+                    lines.push(format!("  %wv{i} = load i64, i64* %wp{i}"));
+                    lines.push(format!("  %dv{i} = bitcast i64 %wv{i} to double"));
+                    lines.push(format!("  store double %dv{i}, double* %op{i}"));
+                    lines.push(format!("  br label %{next}"));
+                }
+                Ty::Bool => {
+                    lines.push(format!("  %kok{i} = icmp eq i32 %ki{i}, 1"));
+                    lines.push(format!("  br i1 %kok{i}, label %f{i}ok, label %fail"));
+                    lines.push(format!("f{i}ok:"));
+                    lines.push(format!(
+                        "  %wp{i} = getelementptr %hn_val, %hn_val* %ep{i}, i32 0, i32 2"
+                    ));
+                    lines.push(format!("  %wv{i} = load i64, i64* %wp{i}"));
+                    lines.push(format!("  %bv{i} = trunc i64 %wv{i} to i8"));
+                    lines.push(format!("  %bok{i} = icmp ule i8 %bv{i}, 1"));
+                    lines.push(format!("  br i1 %bok{i}, label %f{i}ok2, label %fail"));
+                    lines.push(format!("f{i}ok2:"));
+                    lines.push(format!("  %zi{i} = zext i8 %bv{i} to i32"));
+                    lines.push(format!("  store i32 %zi{i}, i32* %op{i}"));
+                    lines.push(format!("  br label %{next}"));
+                }
+                Ty::Text => {
+                    lines.push(format!("  %kok{i} = icmp eq i32 %ki{i}, 4"));
+                    lines.push(format!("  br i1 %kok{i}, label %f{i}ok, label %fail"));
+                    lines.push(format!("f{i}ok:"));
+                    lines.push(format!(
+                        "  %wp{i} = getelementptr %hn_val, %hn_val* %ep{i}, i32 0, i32 2"
+                    ));
+                    lines.push(format!("  %wv{i} = load i64, i64* %wp{i}"));
+                    lines.push(format!("  %tptr{i} = inttoptr i64 %wv{i} to i8*"));
+                    lines.push(format!(
+                        "  %lp{i} = getelementptr %hn_val, %hn_val* %ep{i}, i32 0, i32 3"
+                    ));
+                    lines.push(format!("  %tlen{i} = load i64, i64* %lp{i}"));
+                    lines.push(format!(
+                        "  %tc{i} = call i8* @hi_ffifl_text_cstr(i8* %cx, i8* %tptr{i}, i64 %tlen{i})"
+                    ));
+                    lines.push(format!("  %tcn{i} = icmp eq i8* %tc{i}, null"));
+                    lines.push(format!("  br i1 %tcn{i}, label %fail, label %f{i}ok2"));
+                    lines.push(format!("f{i}ok2:"));
+                    lines.push(format!("  store i8* %tc{i}, i8** %op{i}"));
+                    lines.push(format!("  br label %{next}"));
+                }
+                Ty::Named(inner) => {
+                    lines.push(format!(
+                        "  %rok{i} = call i1 @hi_ffifl_rd_{inner}(i8* %cx, %hn_val* %ep{i}, %{inner}* %op{i})"
+                    ));
+                    lines.push(format!("  br i1 %rok{i}, label %{next}, label %fail"));
+                }
+                other => {
+                    return Err(format!(
+                        "E-FFI-TARGET: 边界记录 {name} 的字段类型 {other:?} 不在最小形状集内"
+                    ))
+                }
+            }
+        }
+        lines.push("ok:".to_string());
+        lines.push("  ret i1 true".to_string());
+        lines.push("fail:".to_string());
+        lines.push("  ret i1 false".to_string());
+        lines.push("}".to_string());
+        Ok(())
+    }
+
+    /// 边界 record 的写转换器：内部记录 -> hn_val（字段数组从 hn_ctx_alloc）。
+    fn ffi_wr_record(
+        &self,
+        name: &str,
+        fields: &[(String, Ty)],
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let rec = format!("%{name}");
+        // sizeof(hn_val) = 24（u32 kind + u32 reserved + 16 字节 union，8 字节对齐）。
+        // 与 C 侧 fields.len().max(1) 一致：空记录也分配一块（field_count = 0）。
+        let alloc_bytes = fields.len().max(1) * 24;
+        lines.push(format!(
+            "define i1 @hi_ffifl_wr_{name}(i8* %cx, {rec}* %in, %hn_val* %out) {{"
+        ));
+        lines.push("entry:".to_string());
+        lines.push(format!(
+            "  %rdfraw = call i8* @hn_ctx_alloc(i8* %cx, i64 {alloc_bytes})"
+        ));
+        lines.push("  %rdfrawn = icmp eq i8* %rdfraw, null".to_string());
+        lines.push("  br i1 %rdfrawn, label %fail, label %body".to_string());
+        lines.push("body:".to_string());
+        lines.push("  %rdf = bitcast i8* %rdfraw to %hn_val*".to_string());
+        if fields.is_empty() {
+            lines.push("  br label %done".to_string());
+        } else {
+            lines.push("  br label %f0".to_string());
+        }
+        for (i, (_, ty)) in fields.iter().enumerate() {
+            let next = if i + 1 == fields.len() {
+                "done".to_string()
+            } else {
+                format!("f{}", i + 1)
+            };
+            lines.push(format!("f{i}:"));
+            lines.push(format!(
+                "  %ip{i} = getelementptr {rec}, {rec}* %in, i32 0, i32 {i}"
+            ));
+            lines.push(format!(
+                "  %fp{i} = getelementptr %hn_val, %hn_val* %rdf, i64 {i}"
+            ));
+            match ty {
+                Ty::Int | Ty::Num | Ty::Bool => {
+                    let kind = match ty {
+                        Ty::Int => 2,
+                        Ty::Num => 3,
+                        _ => 1,
+                    };
+                    lines.push(format!(
+                        "  %kp{i} = getelementptr %hn_val, %hn_val* %fp{i}, i32 0, i32 0"
+                    ));
+                    lines.push(format!("  store i32 {kind}, i32* %kp{i}"));
+                    lines.push(format!(
+                        "  %rp{i} = getelementptr %hn_val, %hn_val* %fp{i}, i32 0, i32 1"
+                    ));
+                    lines.push(format!("  store i32 0, i32* %rp{i}"));
+                    lines.push(format!(
+                        "  %wp{i} = getelementptr %hn_val, %hn_val* %fp{i}, i32 0, i32 2"
+                    ));
+                    match ty {
+                        Ty::Int => {
+                            lines.push(format!("  %iv{i} = load i64, i64* %ip{i}"));
+                            lines.push(format!("  store i64 %iv{i}, i64* %wp{i}"));
+                        }
+                        Ty::Num => {
+                            lines.push(format!("  %dv{i} = load double, double* %ip{i}"));
+                            lines.push(format!("  %nb{i} = bitcast double %dv{i} to i64"));
+                            lines.push(format!("  store i64 %nb{i}, i64* %wp{i}"));
+                        }
+                        _ => {
+                            lines.push(format!("  %bv{i} = load i32, i32* %ip{i}"));
+                            lines.push(format!("  %bt{i} = icmp ne i32 %bv{i}, 0"));
+                            lines.push(format!("  %bz{i} = zext i1 %bt{i} to i8"));
+                            lines.push(format!("  %bw{i} = zext i8 %bz{i} to i64"));
+                            lines.push(format!("  store i64 %bw{i}, i64* %wp{i}"));
+                        }
+                    }
+                    lines.push(format!("  br label %{next}"));
+                }
+                Ty::Text => {
+                    lines.push(format!("  %tv{i} = load i8*, i8** %ip{i}"));
+                    lines.push(format!(
+                        "  call void @hi_ffifl_text_val(i8* %cx, i8* %tv{i}, %hn_val* %fp{i})"
+                    ));
+                    lines.push(format!("  br label %{next}"));
+                }
+                Ty::Named(inner) => {
+                    lines.push(format!(
+                        "  %wok{i} = call i1 @hi_ffifl_wr_{inner}(i8* %cx, %{inner}* %ip{i}, %hn_val* %fp{i})"
+                    ));
+                    lines.push(format!("  br i1 %wok{i}, label %{next}, label %fail"));
+                }
+                other => {
+                    return Err(format!(
+                        "E-FFI-TARGET: 边界记录 {name} 的字段类型 {other:?} 不在最小形状集内"
+                    ))
+                }
+            }
+        }
+        lines.push("done:".to_string());
+        lines.push("  %dokp = getelementptr %hn_val, %hn_val* %out, i32 0, i32 0".to_string());
+        lines.push("  store i32 5, i32* %dokp".to_string());
+        lines.push("  %dorp = getelementptr %hn_val, %hn_val* %out, i32 0, i32 1".to_string());
+        lines.push("  store i32 0, i32* %dorp".to_string());
+        lines.push("  %docp = getelementptr %hn_val, %hn_val* %out, i32 0, i32 2".to_string());
+        lines.push(format!("  store i64 {}, i64* %docp", fields.len()));
+        lines.push("  %dofp = getelementptr %hn_val, %hn_val* %out, i32 0, i32 3".to_string());
+        lines.push("  %dofi = ptrtoint %hn_val* %rdf to i64".to_string());
+        lines.push("  store i64 %dofi, i64* %dofp".to_string());
+        lines.push("  ret i1 true".to_string());
+        lines.push("fail:".to_string());
+        lines.push("  ret i1 false".to_string());
+        lines.push("}".to_string());
+        Ok(())
+    }
+
+    /// extern 方向的 shim：内部调用形状 -> 宿主 ABI 形状 -> 内部返回值。
+    fn ffi_extern_shim(
+        &mut self,
+        function: &crate::ir::Function,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let source = Self::ffi_symbol_of(function).to_string();
+        let what = format!("extern fn {source}");
+        let ret_llvm = self.llvm_type(&function.ret);
+        let mut params: Vec<String> = Vec::new();
+        for (_, name, ty) in &function.params {
+            params.push(format!("{} %{name}", self.llvm_type(ty)));
+        }
+        lines.push(format!(
+            "define {ret_llvm} @hi_ffi_{}({}) {{",
+            function.name,
+            params.join(", ")
+        ));
+        lines.push("entry:".to_string());
+        let cx = self.temp();
+        lines.push(format!("  {cx} = call i8* @hi_ffi_ctx()"));
+        let mut abi_args: Vec<String> = vec![format!("i8* {cx}")];
+        let mut lab: usize = 0usize;
+        for (_, name, ty) in &function.params {
+            match ty {
+                Ty::Int => abi_args.push(format!("i64 %{name}")),
+                Ty::Num => abi_args.push(format!("double %{name}")),
+                Ty::Bool => {
+                    let cmp = self.temp();
+                    let z = self.temp();
+                    lines.push(format!("  {cmp} = icmp ne i32 %{name}, 0"));
+                    lines.push(format!("  {z} = zext i1 {cmp} to i8"));
+                    abi_args.push(format!("i8 {z}"));
+                }
+                Ty::Text => {
+                    let slot = self.temp();
+                    lines.push(format!("  {slot} = alloca %hn_text"));
+                    lines.push(format!(
+                        "  call void @hi_ffifl_text_out(i8* {cx}, i8* %{name}, %hn_text* {slot})"
+                    ));
+                    abi_args.push(format!("%hn_text* {slot}"));
+                }
+                Ty::Named(record) => {
+                    let slot = self.temp();
+                    let ok = self.temp();
+                    // 内部调用约定里 record 实参是按值传的（形如 "%Point %p"），
+                    // 而写转换器要的是记录指针：先落到本地槽，再把槽的地址传进去。
+                    let in_slot = self.temp();
+                    let fail_bb = format!("hffi_fail{lab}");
+                    let cont_bb = format!("hffi_cont{lab}");
+                    lab += 1;
+                    lines.push(format!("  {slot} = alloca %hn_val"));
+                    lines.push(format!("  {in_slot} = alloca %{record}"));
+                    lines.push(format!("  store %{record} %{name}, %{record}* {in_slot}"));
+                    lines.push(format!(
+                        "  {ok} = call i1 @hi_ffifl_wr_{record}(i8* {cx}, %{record}* {in_slot}, %hn_val* {slot})"
+                    ));
+                    lines.push(format!("  br i1 {ok}, label %{cont_bb}, label %{fail_bb}"));
+                    lines.push(format!("{fail_bb}:"));
+                    let msg = self.ffi_msg_ptr(
+                        lines,
+                        &format!("{what} 的实参 {name} 不是合法 ABI 值"),
+                    );
+                    lines.push(format!("  call void @hi_ffi_contract_fail(i8* {msg})"));
+                    lines.push("  unreachable".to_string());
+                    lines.push(format!("{cont_bb}:"));
+                    abi_args.push(format!("%hn_val* {slot}"));
+                }
+                other => {
+                    return Err(format!(
+                        "E-FFI-TARGET: {what} 的形参 {name} 类型 {other:?} 不在最小形状集内（ADR 0043 D3）"
+                    ))
+                }
+            }
+        }
+        let out_ty = self.ffi_out_llvm(&function.ret, &what)?;
+        let out_slot = if let Some(pointee) = &out_ty {
+            let slot = self.temp();
+            lines.push(format!("  {slot} = alloca {pointee}"));
+            abi_args.push(format!("{pointee}* {slot}"));
+            Some(slot)
+        } else {
+            None
+        };
+        let mut decl_params: Vec<String> = vec!["i8*".to_string()];
+        for (_, _, ty) in &function.params {
+            decl_params.push(self.ffi_param_llvm(ty, &what)?);
+        }
+        if let Some(pointee) = &out_ty {
+            decl_params.push(format!("{pointee}*"));
+        }
+        let host = crate::ir::abi::extern_symbol(&source);
+        self.declare(&format!(
+            "declare i32 @{host}({})",
+            decl_params.join(", ")
+        ));
+        let status = self.temp();
+        lines.push(format!(
+            "  {status} = call i32 @{host}({})",
+            abi_args.join(", ")
+        ));
+        let bad = self.temp();
+        lines.push(format!("  {bad} = icmp ne i32 {status}, 0"));
+        let contract_bb = format!("hffi_contract{lab}");
+        lab += 1;
+        lines.push(format!("  br i1 {bad}, label %{contract_bb}, label %hffi_ret"));
+        lines.push(format!("{contract_bb}:"));
+        let msg = self.ffi_msg_ptr(lines, &format!("{what} 返回非 HN_OK（ADR 0043 D5）"));
+        lines.push(format!("  call void @hi_ffi_contract_fail(i8* {msg})"));
+        lines.push("  unreachable".to_string());
+        lines.push("hffi_ret:".to_string());
+        match &function.ret {
+            Ty::NoneTy => lines.push("  ret void".to_string()),
+            Ty::Int => {
+                let slot = out_slot.as_ref().unwrap();
+                let v = self.temp();
+                lines.push(format!("  {v} = load i64, i64* {slot}"));
+                lines.push(format!("  ret i64 {v}"));
+            }
+            Ty::Num => {
+                let slot = out_slot.as_ref().unwrap();
+                let v = self.temp();
+                lines.push(format!("  {v} = load double, double* {slot}"));
+                lines.push(format!("  ret double {v}"));
+            }
+            Ty::Bool => {
+                let slot = out_slot.as_ref().unwrap();
+                let v = self.temp();
+                let c = self.temp();
+                let z = self.temp();
+                lines.push(format!("  {v} = load i8, i8* {slot}"));
+                lines.push(format!("  {c} = icmp ne i8 {v}, 0"));
+                lines.push(format!("  {z} = zext i1 {c} to i32"));
+                lines.push(format!("  ret i32 {z}"));
+            }
+            Ty::Text => {
+                let slot = out_slot.as_ref().unwrap().clone();
+                let pp = self.temp();
+                let pv = self.temp();
+                let lp = self.temp();
+                let lv = self.temp();
+                let cs = self.temp();
+                let cn = self.temp();
+                let fail_bb = format!("hffi_textfail{lab}");
+                lines.push(format!(
+                    "  {pp} = getelementptr %hn_text, %hn_text* {slot}, i32 0, i32 0"
+                ));
+                lines.push(format!("  {pv} = load i8*, i8** {pp}"));
+                lines.push(format!(
+                    "  {lp} = getelementptr %hn_text, %hn_text* {slot}, i32 0, i32 1"
+                ));
+                lines.push(format!("  {lv} = load i64, i64* {lp}"));
+                lines.push(format!(
+                    "  {cs} = call i8* @hi_ffifl_text_cstr(i8* {cx}, i8* {pv}, i64 {lv})"
+                ));
+                lines.push(format!("  {cn} = icmp eq i8* {cs}, null"));
+                lines.push(format!("  br i1 {cn}, label %{fail_bb}, label %hffi_retok"));
+                lines.push(format!("{fail_bb}:"));
+                let msg = self.ffi_msg_ptr(lines, &format!("{what} 返回的文本含 NUL"));
+                lines.push(format!("  call void @hi_ffi_contract_fail(i8* {msg})"));
+                lines.push("  unreachable".to_string());
+                lines.push("hffi_retok:".to_string());
+                lines.push(format!("  ret i8* {cs}"));
+            }
+            Ty::Named(record) => {
+                let slot = out_slot.as_ref().unwrap().clone();
+                let rec_slot = self.temp();
+                let okv = self.temp();
+                let fail_bb = format!("hffi_recfail{lab}");
+                lines.push(format!("  {rec_slot} = alloca %{record}"));
+                lines.push(format!(
+                    "  {okv} = call i1 @hi_ffifl_rd_{record}(i8* {cx}, %hn_val* {slot}, %{record}* {rec_slot})"
+                ));
+                lines.push(format!("  br i1 {okv}, label %hffi_recok, label %{fail_bb}"));
+                lines.push(format!("{fail_bb}:"));
+                let msg = self.ffi_msg_ptr(lines, &format!("{what} 返回的 hn_val 不是合法记录"));
+                lines.push(format!("  call void @hi_ffi_contract_fail(i8* {msg})"));
+                lines.push("  unreachable".to_string());
+                lines.push("hffi_recok:".to_string());
+                let v = self.temp();
+                lines.push(format!("  {v} = load %{record}, %{record}* {rec_slot}"));
+                lines.push(format!("  ret %{record} {v}"));
+            }
+            other => {
+                return Err(format!(
+                    "E-FFI-TARGET: {what} 的返回类型 {other:?} 不在最小形状集内（ADR 0043 D3）"
+                ))
+            }
+        }
+        lines.push("}".to_string());
+        Ok(())
+    }
+
+    /// export 方向的包装：hn_v1_<name>(cx, 入参..., out) -> hn_status。
+    ///
+    /// 与 ir_to_c::ffi_export_wrapper 相同的顺序与错误契约：
+    /// 先全量校验（坏值 -> hi_ffi_fail + HN_EINVAL，不执行函数体），
+    /// 再 hi_ffi_enter(cx) -> 内部函数 -> hi_ffi_leave(cx, saved) -> 写出参。
+    fn ffi_export_wrapper(
+        &mut self,
+        function: &crate::ir::Function,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let source = Self::ffi_symbol_of(function).to_string();
+        let what = format!("export fn {source}");
+        let symbol = crate::ir::abi::export_symbol(&source);
+        let ret_llvm = self.llvm_type(&function.ret);
+        let out_ty = self.ffi_out_llvm(&function.ret, &what)?;
+        let mut params: Vec<String> = vec!["i8* %cx".to_string()];
+        for (i, (_, _, ty)) in function.params.iter().enumerate() {
+            params.push(format!("{} %hi_p{i}", self.ffi_param_llvm(ty, &what)?));
+        }
+        if let Some(pointee) = &out_ty {
+            params.push(format!("{pointee}* %hi_out"));
+        }
+        lines.push(format!("define i32 @{symbol}({}) {{", params.join(", ")));
+        lines.push("entry:".to_string());
+        let cxnull = self.temp();
+        lines.push(format!("  {cxnull} = icmp eq i8* %cx, null"));
+        lines.push(format!(
+            "  br i1 {cxnull}, label %hffi_e0, label %hffi_checkout"
+        ));
+        lines.push("hffi_e0:".to_string());
+        lines.push("  ret i32 1".to_string());
+        lines.push("hffi_checkout:".to_string());
+        if let Some(pointee) = &out_ty {
+            let outnull = self.temp();
+            lines.push(format!("  {outnull} = icmp eq {pointee}* %hi_out, null"));
+            lines.push(format!(
+                "  br i1 {outnull}, label %hffi_e1, label %hffi_args"
+            ));
+            lines.push("hffi_e1:".to_string());
+            lines.push("  ret i32 1".to_string());
+        } else {
+            lines.push("  br label %hffi_args".to_string());
+        }
+        lines.push("hffi_args:".to_string());
+        let mut call_args: Vec<String> = Vec::new();
+        let mut lab: usize = 0usize;
+        for (i, (_, name, ty)) in function.params.iter().enumerate() {
+            match ty {
+                Ty::Int => call_args.push(format!("i64 %hi_p{i}")),
+                Ty::Num => call_args.push(format!("double %hi_p{i}")),
+                Ty::Bool => {
+                    let bad = self.temp();
+                    let fail_bb = format!("hffi_pfail{lab}");
+                    let ok_bb = format!("hffi_pok{lab}");
+                    lab += 1;
+                    lines.push(format!("  {bad} = icmp ugt i8 %hi_p{i}, 1"));
+                    lines.push(format!(
+                        "  br i1 {bad}, label %{fail_bb}, label %{ok_bb}"
+                    ));
+                    lines.push(format!("{fail_bb}:"));
+                    let msg = format!(
+                        "参数 {}（{name}）不是声明类型的合法 ABI 值（Boolean 只许 0 / 1）",
+                        i + 1
+                    );
+                    let mp = self.ffi_msg_ptr(lines, &msg);
+                    lines.push(format!("  call void @hi_ffi_fail(i8* %cx, i8* {mp})"));
+                    lines.push("  ret i32 1".to_string());
+                    lines.push(format!("{ok_bb}:"));
+                    let z = self.temp();
+                    lines.push(format!("  {z} = zext i8 %hi_p{i} to i32"));
+                    call_args.push(format!("i32 {z}"));
+                }
+                Ty::Text => {
+                    let fail_null_bb = format!("hffi_pnull{lab}");
+                    let cont_bb = format!("hffi_pcont{lab}");
+                    let fail_nul_bb = format!("hffi_pnul{lab}");
+                    let ok_bb = format!("hffi_ptext{lab}");
+                    lab += 1;
+                    let pnull = self.temp();
+                    lines.push(format!(
+                        "  {pnull} = icmp eq %hn_text* %hi_p{i}, null"
+                    ));
+                    lines.push(format!(
+                        "  br i1 {pnull}, label %{fail_null_bb}, label %{cont_bb}"
+                    ));
+                    lines.push(format!("{fail_null_bb}:"));
+                    let msg = format!(
+                        "参数 {}（{name}）不是声明类型的合法 ABI 值",
+                        i + 1
+                    );
+                    let mp = self.ffi_msg_ptr(lines, &msg);
+                    lines.push(format!("  call void @hi_ffi_fail(i8* %cx, i8* {mp})"));
+                    lines.push("  ret i32 1".to_string());
+                    lines.push(format!("{cont_bb}:"));
+                    let pp = self.temp();
+                    let pv = self.temp();
+                    let lp = self.temp();
+                    let lv = self.temp();
+                    let cs = self.temp();
+                    let cn = self.temp();
+                    lines.push(format!(
+                        "  {pp} = getelementptr %hn_text, %hn_text* %hi_p{i}, i32 0, i32 0"
+                    ));
+                    lines.push(format!("  {pv} = load i8*, i8** {pp}"));
+                    lines.push(format!(
+                        "  {lp} = getelementptr %hn_text, %hn_text* %hi_p{i}, i32 0, i32 1"
+                    ));
+                    lines.push(format!("  {lv} = load i64, i64* {lp}"));
+                    lines.push(format!(
+                        "  {cs} = call i8* @hi_ffifl_text_cstr(i8* %cx, i8* {pv}, i64 {lv})"
+                    ));
+                    lines.push(format!("  {cn} = icmp eq i8* {cs}, null"));
+                    lines.push(format!("  br i1 {cn}, label %{fail_nul_bb}, label %{ok_bb}"));
+                    lines.push(format!("{fail_nul_bb}:"));
+                    let msg = format!(
+                        "参数 {}（{name}）不是声明类型的合法 ABI 值（文本含 NUL 或分配失败）",
+                        i + 1
+                    );
+                    let mp = self.ffi_msg_ptr(lines, &msg);
+                    lines.push(format!("  call void @hi_ffi_fail(i8* %cx, i8* {mp})"));
+                    lines.push("  ret i32 1".to_string());
+                    lines.push(format!("{ok_bb}:"));
+                    call_args.push(format!("i8* {cs}"));
+                }
+                Ty::Named(record) => {
+                    let slot = self.temp();
+                    let okv = self.temp();
+                    let fail_bb = format!("hffi_rfail{lab}");
+                    let ok_bb = format!("hffi_rok{lab}");
+                    lab += 1;
+                    lines.push(format!("  {slot} = alloca %{record}"));
+                    lines.push(format!(
+                        "  {okv} = call i1 @hi_ffifl_rd_{record}(i8* %cx, %hn_val* %hi_p{i}, %{record}* {slot})"
+                    ));
+                    lines.push(format!("  br i1 {okv}, label %{ok_bb}, label %{fail_bb}"));
+                    lines.push(format!("{fail_bb}:"));
+                    let msg = format!(
+                        "参数 {}（{name}）不是声明类型的合法 ABI 值",
+                        i + 1
+                    );
+                    let mp = self.ffi_msg_ptr(lines, &msg);
+                    lines.push(format!("  call void @hi_ffi_fail(i8* %cx, i8* {mp})"));
+                    lines.push("  ret i32 1".to_string());
+                    lines.push(format!("{ok_bb}:"));
+                    let av = self.temp();
+                    lines.push(format!("  {av} = load %{record}, %{record}* {slot}"));
+                    call_args.push(format!("%{record} {av}"));
+                }
+                other => {
+                    return Err(format!(
+                        "E-FFI-TARGET: {what} 的形参 {name} 类型 {other:?} 不在最小形状集内（ADR 0043 D3）"
+                    ))
+                }
+            }
+        }
+        let saved = self.temp();
+        lines.push(format!("  {saved} = call i8* @hi_ffi_enter(i8* %cx)"));
+        let arg_list = call_args.join(", ");
+        if function.ret == Ty::NoneTy {
+            lines.push(format!("  call void @{}({arg_list})", function.name));
+            lines.push(format!("  call void @hi_ffi_leave(i8* %cx, i8* {saved})"));
+            lines.push("  ret i32 0".to_string());
+            lines.push("}".to_string());
+            return Ok(());
+        }
+        let retv = self.temp();
+        lines.push(format!(
+            "  {retv} = call {ret_llvm} @{}({arg_list})",
+            function.name
+        ));
+        lines.push(format!("  call void @hi_ffi_leave(i8* %cx, i8* {saved})"));
+        match &function.ret {
+            Ty::Int => {
+                lines.push(format!("  store i64 {retv}, i64* %hi_out"));
+                lines.push("  ret i32 0".to_string());
+            }
+            Ty::Num => {
+                lines.push(format!("  store double {retv}, double* %hi_out"));
+                lines.push("  ret i32 0".to_string());
+            }
+            Ty::Bool => {
+                let c = self.temp();
+                let z = self.temp();
+                lines.push(format!("  {c} = icmp ne i32 {retv}, 0"));
+                lines.push(format!("  {z} = zext i1 {c} to i8"));
+                lines.push(format!("  store i8 {z}, i8* %hi_out"));
+                lines.push("  ret i32 0".to_string());
+            }
+            Ty::Text => {
+                lines.push(format!(
+                    "  call void @hi_ffifl_text_out(i8* %cx, i8* {retv}, %hn_text* %hi_out)"
+                ));
+                lines.push("  ret i32 0".to_string());
+            }
+            Ty::Named(record) => {
+                let slot = self.temp();
+                let okv = self.temp();
+                let ok_bb = format!("hffi_wok{lab}");
+                let fail_bb = format!("hffi_wfail{lab}");
+                lines.push(format!("  {slot} = alloca %{record}"));
+                lines.push(format!("  store %{record} {retv}, %{record}* {slot}"));
+                lines.push(format!(
+                    "  {okv} = call i1 @hi_ffifl_wr_{record}(i8* %cx, %{record}* {slot}, %hn_val* %hi_out)"
+                ));
+                lines.push(format!("  br i1 {okv}, label %{ok_bb}, label %{fail_bb}"));
+                lines.push(format!("{fail_bb}:"));
+                let mp = self.ffi_msg_ptr(lines, "返回值无法编组成 hn_val");
+                lines.push(format!("  call void @hi_ffi_fail(i8* %cx, i8* {mp})"));
+                lines.push("  ret i32 1".to_string());
+                lines.push(format!("{ok_bb}:"));
+                lines.push("  ret i32 0".to_string());
+            }
+            other => {
+                return Err(format!(
+                    "E-FFI-TARGET: {what} 的返回类型 {other:?} 不在最小形状集内（ADR 0043 D3）"
+                ))
+            }
+        }
+        lines.push("}".to_string());
+        Ok(())
     }
 }
 
