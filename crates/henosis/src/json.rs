@@ -773,6 +773,14 @@ fn from_value_at(value: &Value, path: String, depth: usize) -> Result<Json, Json
             return Err(JsonErrorInfo::shape(path, "闭包不能序列化为 JSON"));
         }
         Value::Fn(_) => return Err(JsonErrorInfo::shape(path, "函数不能序列化为 JSON")),
+        // Bytes 没有 Json 变体（ADR 0044 D6）：**绝不隐式 Base64**——隐式编码会让同一个
+        // 字节串在不同序列化路径下得到不同文本，调用方也无法从 JSON 反推编码。
+        Value::Bytes(_) => {
+            return Err(JsonErrorInfo::shape(
+                path,
+                "Bytes 不能序列化为 JSON：先显式编码（b.to(.hex) / b.to(.base64)）再序列化（ADR 0044 D6）",
+            ))
+        }
         Value::Regex(_) => {
             return Err(JsonErrorInfo::shape(path, "正则对象不能序列化为 JSON"));
         }
@@ -1034,6 +1042,8 @@ fn to_json(value: &Value, depth: usize) -> Result<Json, String> {
         Value::Fn(_) => return Err("函数不能序列化为 JSON".into()),
         Value::Regex(_) => return Err("正则对象不能序列化为 JSON".into()),
         Value::Iter(_) => return Err("迭代器不能序列化为 JSON".into()),
+        // 同 `from_value` 一侧：Bytes 必须显式编码，不做隐式 Base64（ADR 0044 D6）
+        Value::Bytes(_) => return Err("Bytes 不能序列化为 JSON：先显式编码（b.to(.hex) / b.to(.base64)）（ADR 0044 D6）".into()),
         Value::Json(tree) => (**tree).clone(),
         Value::JsonError(info) => Json::Str(info.message.clone()),
         // 元组 → JSON 数组（与 from_value 那个方向同一条规则）

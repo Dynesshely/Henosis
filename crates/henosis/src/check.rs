@@ -36,6 +36,18 @@ const UNIVERSAL_MEMBERS: &[&str] = &[
     "clone", "to", "format", "length", "isEmpty", "toString", "equals", "hash", "okOr", "map",
 ];
 
+/// `Bytes` 的 P0 成员表（ADR 0044 D2）。
+///
+/// 为什么不直接写进 `stdlib_members::STD_MEMBERS`：那是 `docs/stdlib/**/*.md` 的**生成物**，
+/// 手改会与 `tests/stdlib_members.rs` 的守门测试打架。本期先在这里登记最小成员集，
+/// 等 `docs/stdlib/core/bytes.md` 落地后由生成表接管（届时删掉这张表）。
+///
+/// `to` / `toList` 也在表里：它们在**解释器与后端**里都有明确入口，只是形态是
+/// 「明确报未实现」而不是静默退化——「成员不存在」与「成员存在但没落地」必须分开。
+const BYTES_MEMBERS: &[&str] = &[
+    "length", "isEmpty", "get", "slice", "concat", "text", "clone", "to", "toList",
+];
+
 /// 一条语义错误的**稳定类别**。
 ///
 /// 为什么是枚举、不是字符串：新增构造点忘了给 code 会**编不过**。
@@ -804,7 +816,9 @@ fn is_definitely_non_arithmetic(ty: &Vty, accepts_text: bool, env: &TyEnv) -> bo
     match ty {
         Vty::Int | Vty::Num => false,
         Vty::Text => !accepts_text,
-        Vty::Bool
+        // Bytes 没有任何算术（ADR 0044 D1：只有相等，没有大小比较）
+        Vty::Bytes
+        | Vty::Bool
         | Vty::List(_)
         | Vty::Map(_, _)
         | Vty::MapEntry(_, _)
@@ -845,6 +859,8 @@ fn fresh_operand_vty(node: &Node, env: &TyEnv) -> Option<Vty> {
             let ty = literal_vty(node.text.as_deref().unwrap_or_default());
             ty.is_known().then_some(ty)
         }
+        // 字节串字面量的类型恒为 `Bytes`（ADR 0044 D2）
+        NodeKind::BytesLiteral => Some(Vty::Bytes),
         // 外层形状是语法本身决定的：即使元素类型推不出来，它仍然是 List / Map / Tuple。
         NodeKind::List | NodeKind::Map | NodeKind::Tuple => {
             let ty = infer_vty(node, env);
@@ -2114,6 +2130,8 @@ fn type_of_at(
                 None
             }
         }
+        // `b"…"` 的类型名就是 `Bytes`（ADR 0044 D2）
+        NodeKind::BytesLiteral => Some(Vty::Bytes.describe()),
         NodeKind::Call => {
             let callee = expr.children.first()?;
             match callee.kind {
@@ -2392,6 +2410,15 @@ fn check_member(
 /// - 生成表里的 `Constants.X` 两级常量（`Math.Constants.Pi`）：它们不在 `member`
 ///   这一层，比的是 `Constants` 这一段。
 fn stdlib_member_exists(type_name: &str, member: &str) -> bool {
+    // `Bytes` 的成员先查本地的 P0 表（见 BYTES_MEMBERS：生成表还没有 bytes.md 那一行）
+    if type_name == "Bytes" {
+        return BYTES_MEMBERS.contains(&member);
+    }
+    // Text → Bytes 的显式入口（ADR 0044 D2）。生成表尚未收录 text.md 的这一行，
+    // 与 BYTES_MEMBERS 一样先在这里临时放行。
+    if type_name == "Text" && member == "bytes" {
+        return true;
+    }
     // `members_of` 只归一 `int` / `integer` / `string` 三个小写别名；`Vty::describe`
     // 给出的规范名是 `Text` / `Integer` / `Number` / `Boolean`，正好与生成表的
     // 门面名（`String` / `Integer` / `Number` / `Boolean`）差 `Text` 这一个。
@@ -3428,6 +3455,8 @@ enum Vty {
     Int,
     Num,
     Text,
+    /// 不可变的原始字节序列（ADR 0044 D2）。与 `Text` 并列，不是它的子类型。
+    Bytes,
     Bool,
     NoneTy,
     List(Box<Vty>),
@@ -3486,6 +3515,7 @@ impl Vty {
             Vty::Int => "Integer".to_string(),
             Vty::Num => "Number".to_string(),
             Vty::Text => "Text".to_string(),
+            Vty::Bytes => "Bytes".to_string(),
             Vty::Bool => "Boolean".to_string(),
             Vty::NoneTy => "None".to_string(),
             Vty::List(inner) => format!("List<{}>", inner.describe()),
@@ -3518,6 +3548,7 @@ impl From<OverloadType> for Vty {
             OverloadType::Int => Vty::Int,
             OverloadType::Num => Vty::Num,
             OverloadType::Text => Vty::Text,
+            OverloadType::Bytes => Vty::Bytes,
             OverloadType::Bool => Vty::Bool,
             OverloadType::NoneTy => Vty::NoneTy,
             OverloadType::List(inner) => Vty::List(Box::new(Vty::from(*inner))),
@@ -3538,6 +3569,7 @@ impl From<&Vty> for OverloadType {
             Vty::Int => OverloadType::Int,
             Vty::Num => OverloadType::Num,
             Vty::Text => OverloadType::Text,
+            Vty::Bytes => OverloadType::Bytes,
             Vty::Bool => OverloadType::Bool,
             Vty::NoneTy => OverloadType::NoneTy,
             Vty::List(inner) => OverloadType::List(Box::new(OverloadType::from(&**inner))),
@@ -4389,7 +4421,8 @@ fn infer_at_node(
         | NodeKind::Unary
         | NodeKind::Postfix
         | NodeKind::List
-        | NodeKind::Map => Some(infer_vty(node, env)),
+        | NodeKind::Map
+        | NodeKind::BytesLiteral => Some(infer_vty(node, env)),
         _ => None,
     }
 }
@@ -4560,6 +4593,8 @@ fn infer_name_vty(name: &str, env: &TyEnv) -> Vty {
 fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
     match node.kind {
         NodeKind::Literal => literal_vty(&node.text.clone().unwrap_or_default()),
+        // 字节串字面量：类型恒为 `Bytes`（无插值、无多行，见 ADR 0044 D2）
+        NodeKind::BytesLiteral => Vty::Bytes,
         NodeKind::Name => node
             .text
             .as_ref()
@@ -4953,9 +4988,18 @@ fn builtin_member_vty(receiver: &Vty, member: &str) -> Vty {
     match (receiver, member) {
         (_, "length") => match receiver {
             // 文本**不在**这里：`Text.length` 不是语言的一部分（见 TEXT_LENGTH_MESSAGE）。
-            Vty::List(_) | Vty::Map(_, _) | Vty::Tuple(_) => Vty::Int,
+            // `Bytes.length` 是**字节数**（ADR 0044 D1）——与 List / Map 同类，不涉及单位歧义。
+            Vty::List(_) | Vty::Map(_, _) | Vty::Tuple(_) | Vty::Bytes => Vty::Int,
             _ => Vty::Unknown,
         },
+        // ---- Bytes 的成员（ADR 0044 D2，P0 最小集）----
+        (Vty::Bytes, "isEmpty") => Vty::Bool,
+        (Vty::Bytes, "get") => Vty::Nullable(Box::new(Vty::Int)),
+        (Vty::Bytes, "slice" | "concat" | "clone") => Vty::Bytes,
+        (Vty::Bytes, "text") => Vty::Result(Box::new(Vty::Text), Box::new(Vty::Text)),
+        (Vty::Bytes, "toList") => Vty::List(Box::new(Vty::Int)),
+        // Text → Bytes 的显式入口（全函数，UTF-8 编码）
+        (Vty::Text, "bytes") => Vty::Bytes,
         (Vty::List(inner), "get") => (**inner).clone(),
         (Vty::List(inner), "sorted" | "clone" | "iter" | "take" | "drop" | "filter") => {
             Vty::List(inner.clone())

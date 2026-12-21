@@ -302,6 +302,11 @@ pub enum Literal {
     /// 浮点保留**原文**：`1.0` / `1e0` / `0.1` 的格式由后端决定，IR 不归一化。
     Float(String),
     Text(String),
+    /// 字节串字面量（ADR 0044 D2）：解码后的字节，不是源码原文。
+    ///
+    /// 解码只发生在 `lower`（唯一一份 `lexer::decode_bytes_literal`），所以两个后端
+    /// 拿到的字节逐字节相同——它们的差别只在「静态数据怎么发」，不在「值是什么」。
+    Bytes(Vec<u8>),
     Bool(bool),
     Null,
 }
@@ -1306,7 +1311,7 @@ mod tests {
             NodeKind::Macro, NodeKind::DecorationSet, NodeKind::View, NodeKind::Transaction,
             NodeKind::For, NodeKind::While, NodeKind::If, NodeKind::Switch,
             NodeKind::Block, NodeKind::ExprStmt,
-            NodeKind::Literal, NodeKind::Name, NodeKind::DotName, NodeKind::Member,
+            NodeKind::Literal, NodeKind::BytesLiteral, NodeKind::Name, NodeKind::DotName, NodeKind::Member,
             NodeKind::Call, NodeKind::MacroCall, NodeKind::Index, NodeKind::Binary,
             NodeKind::Then, NodeKind::Unary, NodeKind::Postfix, NodeKind::List,
             NodeKind::Map, NodeKind::Tuple, NodeKind::Lambda, NodeKind::IfExpr,
@@ -1580,7 +1585,7 @@ pub mod abi {
             Ty::Text => Some(CShape::Text),
             Ty::NoneTy => Some(CShape::Unit),
             Ty::List(_) | Ty::Named(_) | Ty::Result(_, _) | Ty::Nullable(_) => Some(CShape::Value),
-            Ty::Map(_, _) | Ty::Unknown => None,
+            Ty::Map(_, _) | Ty::Unknown | Ty::Bytes => None,
         }
     }
 }

@@ -26,7 +26,7 @@ pub struct Diag {
 pub enum NodeKind {
     Module, Namespace, Using, Import, Decl, TypeAlias, Fn, Class, Record, Interface, Extend, Test, Macro,
     DecorationSet, View, Transaction, For, While, If, Switch, Block, ExprStmt,
-    Literal, Name, DotName, Member, Call, MacroCall, Index, Binary, Then, Unary, Postfix, List, Map, Tuple,
+    Literal, BytesLiteral, Name, DotName, Member, Call, MacroCall, Index, Binary, Then, Unary, Postfix, List, Map, Tuple,
     Lambda, IfExpr, SwitchExpr, Pattern, Param, Field, Type, ForClause, ForMarker, With, Expect, OnFail, ViewItem, ModulePath, Quote, TypeNullable, DecoratedType, Decorator, UnionType, ImportBinding, Wildcard, DefaultValue, Implements, Extends, Partition, Hole, ListFill,
 }
 
@@ -41,7 +41,8 @@ impl NodeKind {
             NodeKind::Transaction => "Transaction", NodeKind::For => "For",
             NodeKind::While => "While", NodeKind::If => "If", NodeKind::Switch => "Switch",
             NodeKind::Block => "Block", NodeKind::ExprStmt => "ExprStmt",
-            NodeKind::Literal => "Literal", NodeKind::Name => "Name", NodeKind::DotName => "DotName",
+            NodeKind::Literal => "Literal", NodeKind::BytesLiteral => "BytesLiteral",
+            NodeKind::Name => "Name", NodeKind::DotName => "DotName",
             NodeKind::Member => "Member", NodeKind::Call => "Call", NodeKind::MacroCall => "MacroCall", NodeKind::Index => "Index",
             NodeKind::Binary => "Binary", NodeKind::Then => "Then", NodeKind::Unary => "Unary", NodeKind::Postfix => "Postfix",
             NodeKind::List => "List", NodeKind::Map => "Map", NodeKind::Tuple => "Tuple",
@@ -3047,6 +3048,19 @@ impl<'a> Parser<'a> {
         self.skip_newlines();
         let start = self.pos;
         match self.kind() {
+            // 字节串字面量 `b"…"`（ADR 0044 D2）：**原文**存进 text，解码只有一份
+            // （`lexer::decode_bytes_literal`）。单独一个 NodeKind 而不是复用 Literal：
+            // 两个后端的字面量分类、打印与常量池形状完全不同，混在一起就得靠文本前缀反推。
+            TokenKind::BytesStr => {
+                self.pos += 1;
+                Some(Node {
+                    kind: NodeKind::BytesLiteral,
+                    start,
+                    end: self.pos,
+                    text: Some(self.text_at(start).to_string()),
+                    children: Vec::new(),
+                })
+            }
             TokenKind::Number | TokenKind::Str | TokenKind::RawStr | TokenKind::Backtick => {
                 let raw = self.kind() == TokenKind::RawStr;
                 self.pos += 1;
@@ -4659,7 +4673,8 @@ pub fn describe_json() -> String {
         out.push_str(&format!("\"{word}\""));
     }
     out.push(']');
-    out.push_str(",\"builtin_types\":[\"Integer\",\"Number\",\"Text\",\"Boolean\",\"None\",\"List\",\"Map\",\"Result\"]");
+    // `Bytes` 是 ADR 0044 D2 的类型（`henosis describe --json` 的 Workflow 评估依赖这张表）。
+    out.push_str(",\"builtin_types\":[\"Integer\",\"Number\",\"Text\",\"Boolean\",\"None\",\"List\",\"Map\",\"Result\",\"Bytes\"]");
     out.push_str(",\"type_aliases\":{\"int\":\"Integer\",\"bool\":\"Boolean\",\"string\":\"Text\",\"float\":\"Number\"}");
     // `!` 不在表里：0028 §三 的逻辑族没有符号别名，只有词形 `not`。
     out.push_str(",\"unary_operators\":[\"not\",\"-\",\"~\",\"bitnot\",\"assert\",\"return\"]");

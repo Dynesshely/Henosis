@@ -47,6 +47,14 @@ pub enum Value {
     Int(i128),
     Float(f64),
     Str(String),
+    /// 不可变的原始字节序列（ADR 0044 D1）。
+    ///
+    /// `Arc<[u8]>` 是**共享句柄**：绑定 / 传参 / 返回 / 放进容器都只复制这两个机器字，
+    /// 不复制字节；不可变保证别名安全。`deep_clone` 因此等同身份复制（值不可变，无需深拷贝）。
+    ///
+    /// 为什么不复用 `Str`：`Text` 是 UTF-8 + grapheme 语义，`Bytes` 没有编码与字符边界；
+    /// 也不复用 `List(Int)`：那是每个元素一个 48 字节 Value 的退化表示（ADR 0044 §一）。
+    Bytes(Arc<[u8]>),
     List(SharedList),
     Map(Vec<(Value, Value)>),
     Record { name: String, fields: Vec<(String, Value)> },
@@ -188,6 +196,8 @@ impl PartialEq for Value {
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a == b,
             (Value::Str(a), Value::Str(b)) => a == b,
+            // 内容逐字节比较（不是指针比较，见 ADR 0044 D1）；`Arc<[u8]>` 的 `==` 本来就是逐字节。
+            (Value::Bytes(a), Value::Bytes(b)) => a == b,
             (Value::List(a), Value::List(b)) => {
                 // 同一句柄：内容必然相等，直接短路——**绝不为它加锁**，
                 // 否则 `t == t` 会在同一线程上二次加锁。
@@ -262,6 +272,7 @@ impl fmt::Debug for Value {
             Value::Int(v) => f.debug_tuple("Int").field(v).finish(),
             Value::Float(v) => f.debug_tuple("Float").field(v).finish(),
             Value::Str(v) => f.debug_tuple("Str").field(v).finish(),
+            Value::Bytes(v) => f.debug_tuple("Bytes").field(v).finish(),
             Value::Variant(v) => f.debug_tuple("Variant").field(v).finish(),
             Value::Closure(v) => f.debug_tuple("Closure").field(v).finish(),
             Value::Regex(v) => f.debug_tuple("Regex").field(v).finish(),
@@ -286,6 +297,9 @@ impl fmt::Display for Value {
                 }
             }
             Value::Str(s) => write!(f, "{s}"),
+            // 规范文本形式：可回读的 `b"…"` 字面量（ADR 0044 D2）。
+            // 这是**唯一规范文本**，C / LLVM 的 `hi_print_bytes` 必须逐字节一致。
+            Value::Bytes(bytes) => write!(f, "{}", crate::lexer::format_bytes_literal(bytes)),
             Value::List(shared) => {
                 // 快照：元素的 Display 是递归的。外层若还持着这把锁，`Mutex` 会死锁
                 // （`RefCell` 时代那是确定性 panic）。所以先 clone 到 owned 值，

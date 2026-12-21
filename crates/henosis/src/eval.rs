@@ -4,6 +4,7 @@ use crate::lexer::Token;
 use crate::parser::{Node, NodeKind, parse};
 use crate::value::Value;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct RuntimeError {
@@ -1045,6 +1046,8 @@ fn sig_type_of_value(value: &Value) -> crate::overload::SigType {
         Value::Int(_) => SigType::Int,
         Value::Float(_) => SigType::Num,
         Value::Str(_) => SigType::Text,
+        // 字节串（ADR 0044 D2）：与静态侧 `Vty::Bytes` 一一对应，参与重载决议
+        Value::Bytes(_) => SigType::Bytes,
         Value::List(shared) => {
             // 快照（arc 级浅拷贝），锁在语句结束就释放：common_value_type 会对元素递归。
             let items: Vec<Value> = crate::value::lock_list(shared).clone();
@@ -1957,6 +1960,15 @@ impl<'a> Interp<'a> {
                     None
                 })
             }
+            // 字节串模式：按**内容**比较（与 `==` 同口径，见 ADR 0044 D1）
+            NodeKind::BytesLiteral => {
+                let literal = self.bytes_literal(pattern)?;
+                Ok(if literal == *value {
+                    Some(HashMap::new())
+                } else {
+                    None
+                })
+            }
             _ => Ok(None),
         }
     }
@@ -2816,6 +2828,8 @@ impl<'a> Interp<'a> {
         self.tick()?;
         match node.kind {
             NodeKind::Literal => self.literal(node),
+            // 字节串字面量（ADR 0044 D2）：`b"…"` → `Value::Bytes`
+            NodeKind::BytesLiteral => self.bytes_literal(node),
             NodeKind::Name => {
                 let name = node.text.clone().unwrap_or_default();
                 if matches!(name.as_str(), "true" | "false" | "null") {
@@ -3085,6 +3099,21 @@ impl<'a> Interp<'a> {
                         node.start,
                         format!("元组下标必须是整数，得到 {other}"),
                     )),
+                    // 字节串下标：`b[i]` 取第 i 个字节，返回 Integer（0–255）。
+                    // 越界 / 负下标是**运行期错误**（带行号，与 List 同口径，见 ADR 0044 D1）。
+                    (Value::Bytes(bytes), Value::Int(i)) => {
+                        if i < 0 || i as usize >= bytes.len() {
+                            return Err(self.err(
+                                node.start,
+                                format!("字节下标越界: {i}（长度 {}）", bytes.len()),
+                            ));
+                        }
+                        Ok(Value::Int(bytes[i as usize] as i128))
+                    }
+                    (Value::Bytes(_), other) => Err(self.err(
+                        node.start,
+                        format!("字节下标必须是整数，得到 {other}"),
+                    )),
                     _ => Err(self.err(node.start, "只支持列表下标")),
                 }
             }
@@ -3195,6 +3224,18 @@ impl<'a> Interp<'a> {
         crate::lexer::parse_int_literal(&text)
             .map(Value::Int)
             .ok_or_else(|| self.err(node.start, format!("无法解析整数 {text}")))
+    }
+
+    /// 字节串字面量 → `Value::Bytes`。
+    ///
+    /// 解码只有一份实现（`lexer::decode_bytes_literal`）：解释器与两个后端必须给出
+    /// 同一串字节，非法转义在三路里都是同一个错误（ADR 0044 D2）。
+    fn bytes_literal(&mut self, node: &Node) -> R<Value> {
+        let text = node.text.clone().unwrap_or_default();
+        match crate::lexer::decode_bytes_literal(&text) {
+            Ok(bytes) => Ok(Value::Bytes(std::sync::Arc::from(bytes))),
+            Err(message) => Err(self.err(node.start, message)),
+        }
     }
 
     fn interpolate(&mut self, text: &str, start: usize) -> R<Value> {
@@ -4198,6 +4239,8 @@ impl<'a> Interp<'a> {
             (Value::Str(_), "isEmpty") => {
                 Err(self.err(node.start, crate::check::TEXT_ISEMPTY_MESSAGE))
             }
+            // Bytes.length：**字节数**（ADR 0044 D1；Countable 属性，与 List / Map 同名同形）
+            (Value::Bytes(bytes), "length") => Ok(Value::Int(bytes.len() as i128)),
             // Json.length：非容器为 0（数组 / 对象的元素数）
             (Value::Json(tree), "length") => Ok(Value::Int(crate::json::length(tree) as i128)),
             // JsonError 的字段：path 是 JSON Pointer（"" 表示根），position 是解析位置
@@ -4818,6 +4861,16 @@ impl<'a> Interp<'a> {
             }
         }
         let value = match name {
+            // Bytes 的构造入口（ADR 0044 D2）：P0 **明确留桩**——报未实现，绝不静默
+            // 退化成 `List<Integer>`。迁移口 `Bytes.fromList` 在 P1 落地。
+            "Bytes.fromList" | "Bytes.fromHex" | "Bytes.fromBase64" => {
+                return Err(self.err(
+                    start,
+                    format!(
+                        "{name} 尚未实现（ADR 0044 P0 只落 b\"…\" 字面量、length / isEmpty / get / slice / concat / text / bytes 与相等）"
+                    ),
+                ))
+            }
             "Integer.parse" => match text_arg(&first).parse::<i128>() {
                 Ok(v) => Value::Ok(Box::new(Value::Int(v))),
                 Err(_) => Value::Err(Box::new(Value::Str(format!("无法解析整数: {}", text_arg(&first))))),
@@ -6567,6 +6620,56 @@ impl<'a> Interp<'a> {
                     _ => Ok(None),
                 }
             }
+            // ---- Bytes（ADR 0044 P0 的最小方法集）----
+            //
+            // 契约：不可变、每个变换返回新值；\`slice\` 复制一份（零拷贝留待流式阶段）。
+            // hex / base64 / toList / fromList 本期**明确报未实现**，不静默退化成 List。
+            Value::Bytes(bytes) => match name {
+                "isEmpty" => Ok(Some(Value::Bool(bytes.is_empty()))),
+                "length" => Ok(Some(Value::Int(bytes.len() as i128))),
+                "get" => {
+                    let index = match args.first() {
+                        Some(Value::Int(i)) => *i,
+                        _ => return Err(bad(self, "get 需要整数下标")),
+                    };
+                    Ok(Some(if index < 0 || index as usize >= bytes.len() {
+                        Value::Null
+                    } else {
+                        Value::Int(bytes[index as usize] as i128)
+                    }))
+                }
+                "slice" => {
+                    let from = arg_int(args, 0).unwrap_or(0).max(0) as usize;
+                    let to = arg_int(args, 1).unwrap_or(bytes.len() as i128).max(0) as usize;
+                    let to = to.min(bytes.len());
+                    let from = from.min(to);
+                    Ok(Some(Value::Bytes(Arc::from(&bytes[from..to]))))
+                }
+                "concat" => match args.first() {
+                    Some(Value::Bytes(other)) => {
+                        let mut out = Vec::with_capacity(bytes.len() + other.len());
+                        out.extend_from_slice(bytes);
+                        out.extend_from_slice(other);
+                        Ok(Some(Value::Bytes(Arc::from(out))))
+                    }
+                    _ => Err(bad(self, "concat 需要 Bytes")),
+                },
+                // 严格 UTF-8 解码：非法序列返回 Err，绝不做替换字符解码（ADR 0044 D1 / D7）。
+                "text" => Ok(Some(match std::str::from_utf8(bytes) {
+                    Ok(text) => Value::Ok(Box::new(Value::Str(text.to_string()))),
+                    Err(error) => Value::Err(Box::new(Value::Str(format!(
+                        "Bytes.text()：不是合法的 UTF-8（第 {} 个字节起）",
+                        error.valid_up_to()
+                    )))),
+                })),
+                // 不可变值的 clone 就是身份复制（ADR 0044 D1）
+                "clone" => Ok(Some(receiver.clone())),
+                "to" | "toList" => Err(bad(
+                    self,
+                    "Bytes 的 hex / base64 / toList 尚未实现（ADR 0044 P0 只落 length / isEmpty / get / slice / concat / text / bytes 与相等）",
+                )),
+                _ => Ok(None),
+            },
             Value::Str(text) => match name {
                 // 文本**没有** `.isEmpty()`：`isEmpty` 只在 List / Map 的
                 // `Countable` 契约上（`list.md:17` / `map.md:22`），`text.md` 没有登记。
@@ -6675,6 +6778,9 @@ impl<'a> Interp<'a> {
                 // 错误载荷取值：`Err(e)` 绑定的载荷当前统一是 Text，
                 // `e.message()` 因此是恒等取值（内建错误没有独立的错误对象）。
                 "message" => Ok(Some(Value::Str(text.clone()))),
+                // Text → Bytes 的唯一入口：按 UTF-8 编码，**全函数**（ADR 0044 D2）。
+                // 反向只走 `b.text()`（严格解码，失败是 Err）。
+                "bytes" => Ok(Some(Value::Bytes(Arc::from(text.as_bytes())))),
                 _ => Ok(None),
             },
             _ => Ok(None),

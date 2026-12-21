@@ -266,6 +266,8 @@ const BUILTIN_TYPES: &[&str] = &[
     // builtin_types 漂移）——元组类型 (Integer, Text) 一来就暴露了。
     "Integer", "int", "integer", "Number", "number", "Text", "text", "String", "string",
     "Boolean", "bool", "Decimal", "decimal", "List", "Map", "Result", "None", "DateTime", "Duration",
+    // ADR 0044 D2：`Bytes` 是与 Text 并列的内建类型（无简写）。
+    "Bytes",
 ];
 
 /// 标准库门面名（`docs/stdlib` 的入口名）：`Math` / `Time` / `Json` / `Regex` …

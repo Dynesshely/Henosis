@@ -673,6 +673,7 @@ fn is_call_paren(src: &str, tokens: &[Token], sig: &[usize], at: usize) -> bool 
         TokenKind::Ident
             | TokenKind::Number
             | TokenKind::Str
+            | TokenKind::BytesStr
             | TokenKind::RawStr
             | TokenKind::Backtick
     ) || matches!(text, ")" | "]" | "}")
@@ -765,6 +766,8 @@ fn is_subscript_bracket(src: &str, tokens: &[Token], sig: &[usize], at: usize) -
         crate::lexer::TokenKind::Ident
             | crate::lexer::TokenKind::Number
             | crate::lexer::TokenKind::Str
+            // `b"…"` 也是值：它后面紧跟的 `[` 同样是下标，不是泛型
+            | crate::lexer::TokenKind::BytesStr
             | crate::lexer::TokenKind::RawStr
             | crate::lexer::TokenKind::Backtick
     ) || matches!(prev.text(src), "]" | ")" | "}")

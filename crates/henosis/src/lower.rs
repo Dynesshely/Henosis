@@ -2405,6 +2405,7 @@ impl<'a> Lowerer<'a> {
         matches!(
             node.kind,
             NodeKind::Literal
+                | NodeKind::BytesLiteral
                 | NodeKind::Name
                 | NodeKind::DotName
                 | NodeKind::Member
@@ -3038,6 +3039,9 @@ impl<'a> Lowerer<'a> {
     fn lower_value(&mut self, node: &Node) -> R<Value> {
         match node.kind {
             NodeKind::Literal => self.lower_literal(node),
+            // 字节串字面量（ADR 0044 D2）：与普通字面量同一条下降路径，
+            // 解码后的字节落进 `Literal::Bytes`。
+            NodeKind::BytesLiteral => self.lower_literal(node),
             NodeKind::Name => {
                 let name = node
                     .text
@@ -5608,6 +5612,8 @@ impl<'a> Lowerer<'a> {
             Value::Literal(Literal::Int(_)) => Some(Ty::Int),
             Value::Literal(Literal::Float(_)) => Some(Ty::Num),
             Value::Literal(Literal::Text(_)) => Some(Ty::Text),
+            // 字节串字面量的槽类型就是 `Bytes`（ADR 0044 D2）；两个后端据此选 `hi_bytes`
+            Value::Literal(Literal::Bytes(_)) => Some(Ty::Bytes),
             Value::Literal(Literal::Bool(_)) => Some(Ty::Bool),
             // union 变体值（`Attack`）：类型就是声明它的那个 union 别名。
             //
@@ -6013,6 +6019,14 @@ impl<'a> Lowerer<'a> {
 
     fn lower_literal(&mut self, node: &Node) -> R<Value> {
         let text = node.text.clone().unwrap_or_default();
+        // `b"…"`：字节串（ADR 0044 D2）。先于其它分支判：它的定界符也是引号，
+        // 落到普通字符串分支会把 `b` 当正文（静默错值）。
+        if text.starts_with("b\"") {
+            return match crate::lexer::decode_bytes_literal(&text) {
+                Ok(bytes) => Ok(Value::Literal(Literal::Bytes(bytes))),
+                Err(message) => Err(self.err(node, message)),
+            };
+        }
         let literal = match text.as_str() {
             "true" => Literal::Bool(true),
             "false" => Literal::Bool(false),

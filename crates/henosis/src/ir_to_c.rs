@@ -383,6 +383,73 @@ pub(crate) fn reject_unsupported_nullable_containers(mir: &Mir) -> Result<(), St
     }
     Ok(())
 }
+
+/// ADR 0044 的 P0 边界：**LLVM 后端不发射 Bytes**。
+///
+/// 为什么先拒绝而不是硬发：`%hi_bytes` 要新的聚合 ABI、切片 / 相等 / 打印的运行时入口，
+/// 以及两个后端逐字段一致的类型定义；半成品留下的不是"少个功能"，而是
+/// **静默错值**（把 `b"ab"` 当 `i8*` 会得到以 NUL 结尾的 C 字符串）。
+/// 因此与 ADR 第九节对 WASM 的处置同一条口径：给稳定码 `E-BYTES-TARGET`，明确拒绝。
+///
+/// 判据覆盖**声明事实**（槽 / 全局 / 形参 / 返回 / 字段 / 局部声明）与字面量本身；
+/// 字面量那条在 `ir_to_llvm::emit_value` 里另有一次明确报错（覆盖不落槽的临时值）。
+/// **C 后端不受此限制**（那里已经落地 `hi_bytes`）。
+pub fn reject_bytes_for_llvm(mir: &Mir) -> Result<(), String> {
+    const CODE: &str = "E-BYTES-TARGET";
+    fn has_bytes(ty: &Ty) -> bool {
+        match ty {
+            Ty::Bytes => true,
+            Ty::List(inner) | Ty::Nullable(inner) => has_bytes(inner.as_ref()),
+            Ty::Map(k, v) | Ty::Result(k, v) => has_bytes(k.as_ref()) || has_bytes(v.as_ref()),
+            _ => false,
+        }
+    }
+    let reject = |ty: &Ty| -> Result<(), String> {
+        if has_bytes(ty) {
+            Err(format!(
+                "{CODE}：LLVM 后端尚未实现 Bytes（ADR 0044 P0 只落解释器与 C 后端），这里是 `{}`。用 --backend=c 或解释器运行",
+                ty.describe()
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    for ty in mir.slot_types.values() {
+        reject(ty)?;
+    }
+    for global in &mir.globals {
+        reject(&global.ty)?;
+    }
+    for function in &mir.functions {
+        for (_, _, ty) in &function.params {
+            reject(ty)?;
+        }
+        reject(&function.ret)?;
+    }
+    for layout in &mir.types {
+        for field in &layout.fields {
+            reject(&field.ty)?;
+        }
+        for method in &layout.methods {
+            for (_, _, ty) in &method.params {
+                reject(ty)?;
+            }
+            reject(&method.ret)?;
+        }
+    }
+    for closure in &mir.closures {
+        for (_, _, ty) in &closure.params {
+            reject(ty)?;
+        }
+        reject(&closure.ret)?;
+    }
+    for stmt in crate::lower::Lowerer::all_stmt_refs(mir) {
+        if let Stmt::Decl { ty, .. } = stmt {
+            reject(ty)?;
+        }
+    }
+    Ok(())
+}
 /// n01 的 `??` 负例文案（C / LLVM 共用）：`List<T>? ?? null` 本轮不做成可空结果。
 pub(crate) const OPTIONAL_LIST_COALESCE_NULL_MESSAGE: &str =
     "`??` 右侧为 null 的 `List<T>? ?? null` 尚未支持（本批不扩成可空结果类型）：右侧请给出同载荷的列表，例如 `?? []`";
@@ -4664,6 +4731,28 @@ impl Generator {
                 // **符号**可直接当 `Ordering` 用（`ir_to_llvm` 的文本比较分支早就是
                 // 这么做的，见那里的 `predicate` 表）。
                 //
+                // **Bytes 的内容相等**（ADR 0044 D1）：逐字节比较，不是指针比较。
+                // 运行时入口 `hi_bytes_equal` 收整个 `hi_bytes` 值（两个机器字段），
+                // 先各落一个临时量，避免表达式里的 prelude 被求值两遍。
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if let (Some(left_ty), Some(right_ty)) =
+                        (self.value_ctype_opt(left), self.value_ctype_opt(right))
+                    {
+                        if left_ty == "hi_bytes" && right_ty == "hi_bytes" {
+                            let left_code = self.emit_value(left)?;
+                            let right_code = self.emit_value(right)?;
+                            let left_holder = self.fresh_temp();
+                            let right_holder = self.fresh_temp();
+                            let call = format!(
+                                "({{ hi_bytes {left_holder} = {left_code}; hi_bytes {right_holder} = {right_code}; hi_bytes_equal({left_holder}, {right_holder}); }})"
+                            );
+                            return Ok(match op {
+                                BinOp::Eq => format!("({call} != 0)"),
+                                _ => format!("({call} == 0)"),
+                            });
+                        }
+                    }
+                }
                 // 判据对两类运算**故意不同**：
                 // - Eq / Ne：沿用 `value_is_text`（判不出类型就报错）。这是既有行为，
                 //   产物逐字节不变，不许在这里放松；
@@ -6124,6 +6213,44 @@ impl Generator {
                 // 错误载荷取值：`Err(e)` 绑定的 `e` 在 C 里就是 `const char*`，
                 // `e.message()` 是**恒等取值**（旧路径与 LLVM 侧同一条语义）。
                 ("const char*", "message") => value.clone(),
+                // ---- Bytes（ADR 0044 P0 的最小方法集）----
+                //
+                // 与解释器 `eval::call_builtin` 的 Bytes 分支逐个对应：语义只写一遍，
+                // 这里的字符串只是「同一语义的 C 入口」。hex / base64 / toList 明确报
+                // 未实现——不许静默退化成 `List<Integer>`。
+                ("const char*", "bytes") => format!("hi_bytes_from_text({value})"),
+                ("hi_bytes", "isEmpty") => format!("(({value}).len == 0)"),
+                ("hi_bytes", "get") => {
+                    if args.is_empty() {
+                        return Err("get 需要整数下标".to_string());
+                    }
+                    format!("hi_bytes_get_opt({value}, {arg0})")
+                }
+                // `b.slice(from, to)`：与 `hi_str_slice` 同一条 ABI（has_to 标志决定
+                // 「省略 to 切到末尾」还是「显式 to」），越界钳制、from > to 得空。
+                ("hi_bytes", "slice") => {
+                    let has_to = args.len() >= 2;
+                    let from = if args.is_empty() { "0".to_string() } else { arg0.clone() };
+                    let to = if has_to { arg1 } else { "0".to_string() };
+                    format!(
+                        "hi_bytes_slice({value}, {from}, {to}, {})",
+                        if has_to { 1 } else { 0 }
+                    )
+                }
+                ("hi_bytes", "concat") => {
+                    if args.is_empty() {
+                        return Err("concat 需要 Bytes 实参".to_string());
+                    }
+                    format!("hi_bytes_concat({value}, {arg0})")
+                }
+                // `b.text()`：严格 UTF-8 解码，非法序列是 `Err(Text)`（ADR 0044 D7）
+                ("hi_bytes", "text") => format!("hi_bytes_to_text({value})"),
+                ("hi_bytes", "to" | "toList") => {
+                    return Err(
+                        "Bytes 的 hex / base64 / toList 尚未实现（ADR 0044 P0 只落 length / isEmpty / get / slice / concat / text / bytes 与相等）"
+                            .to_string(),
+                    )
+                }
                 // `JsonError`：`e.message()` 是 `e.message` 字段，`e.path` 也是字段。
                 // 旧路径同一结论（cbackend 的 `json_errors` 分支）。
                 ("hi_json_error", "message") => format!("{value}.message"),
@@ -7283,6 +7410,8 @@ impl Generator {
             Value::Literal(Literal::Float(_)) => "hi_print_float",
             Value::Literal(Literal::Bool(_)) => "hi_print_bool",
             Value::Literal(Literal::Text(_)) => "hi_print_str",
+            // 字节串字面量（ADR 0044 D2）：规范形式 `b"…"`，与解释器 Display 逐字节一致
+            Value::Literal(Literal::Bytes(_)) => "hi_print_bytes",
             // **字段读取**（`print(r.items)`）：类型来自布局表，与读槽同一条分派。
             //
             // 以前这里只认 `Load(Slot)`，`Value::Field` 落到末尾的 `_ => hi_print_int`
@@ -7308,6 +7437,7 @@ impl Generator {
                     Some("const char*") => "hi_print_str",
                     Some("hi_ilist") => "hi_print_ilist",
                     Some("hi_slist") => "hi_print_slist",
+                    Some("hi_bytes") => "hi_print_bytes",
                     _ => "hi_print_int",
                 }
             }
@@ -7358,6 +7488,8 @@ impl Generator {
                     // 列表类：runtime 里有对应的整体打印器。
                     Some("hi_ilist") => "hi_print_ilist",
                     Some("hi_slist") => "hi_print_slist",
+                    // Bytes（ADR 0044 D2）：整体打印成规范字面量 `b"…"`
+                    Some("hi_bytes") => "hi_print_bytes",
                     // Duration 槽（`let d = e.timeout ?? Duration.seconds(5)`）：
                     // hi_duration 是标量 typedef，运行时入口收毫秒。
                     Some("hi_duration") => {
@@ -7498,6 +7630,10 @@ impl Generator {
                 match Self::method_return(&inner_ty, name) {
                     Some("hi_slist") => "hi_print_slist",
                     Some("hi_ilist") => "hi_print_ilist",
+                    // Bytes（ADR 0044 D2）：slice / concat / clone 的返回值。
+                    Some("hi_bytes") => "hi_print_bytes",
+                    // Bytes.get 返回 Integer?（hi_opt_int）；缺席时运行时就印 null。
+                    Some("hi_opt_int") => "hi_print_opt_int",
                     Some("const char*") => "hi_print_str",
                     Some("hi_int") => "hi_print_int",
                     Some("hi_float") => "hi_print_float",
@@ -7560,6 +7696,10 @@ impl Generator {
                     "const char*" => "hi_print_str",
                     "hi_ilist" => "hi_print_ilist",
                     "hi_slist" => "hi_print_slist",
+                    // Bytes：`fn f() -> Bytes` 的返回值（ADR 0044 D2）。
+                    "hi_bytes" => "hi_print_bytes",
+                    // Integer?：函数返回的可空整数（缺席印 null）。
+                    "hi_opt_int" => "hi_print_opt_int",
                     // NetError(...) 字面构造的返回值：句柄，整条打印走 runtime 入口。
                     "hi_net_error *" | "hi_net_error*" => {
                         self.used_native = true;
@@ -7622,6 +7762,8 @@ impl Generator {
                     "const char*" => "hi_print_str",
                     "hi_ilist" => "hi_print_ilist",
                     "hi_slist" => "hi_print_slist",
+                    "hi_bytes" => "hi_print_bytes",
+                    "hi_opt_int" => "hi_print_opt_int",
                     // 结果聚合：与其余四处同一张表（`result_print_statement`）。
                     ty if Self::is_result_type(ty) => {
                         return self.result_print_statement(
@@ -8248,6 +8390,8 @@ impl Generator {
         matches!(
             ty,
             "hi_ilist" | "hi_slist" | "hi_vlist" | "hi_rlist" | "hi_entries" | "hi_map"
+                // `hi_bytes` 的表示也是 `{ len, … }`（ADR 0044 D3），`.length` 因此同一条生成
+                | "hi_bytes"
         )
     }
 
@@ -12376,6 +12520,16 @@ impl Generator {
             ("hi_illist", "to") => Some("hi_illist"),
             ("hi_ilist", "to") => Some("hi_ilist"),
             ("hi_ilist", "fold") => Some("hi_int"),
+            // ---- Bytes（ADR 0044 P0 的最小方法集）----
+            // `slice` / `concat` / `clone` 跟随接收者；`get` 是 `Integer?`；
+            // `text` 是 `Result<Text, Text>`（`hi_str_result`）；`Text.bytes()` 进 Bytes。
+            ("hi_bytes", "slice") | ("hi_bytes", "concat") | ("hi_bytes", "clone") => {
+                Some("hi_bytes")
+            }
+            ("hi_bytes", "get") => Some("hi_opt_int"),
+            ("hi_bytes", "isEmpty") => Some("int"),
+            ("hi_bytes", "text") => Some("hi_str_result"),
+            ("const char*", "bytes") => Some("hi_bytes"),
             // 列表聚合终结子（`list.md` 的 27 / 30 / 32 / 33 行）：返回类型
             // **跟随元素类型**，文档写 `T?` / `Number`，共享表（按文档原文翻 C 类型）
             // 对泛型与可空一律答 `None`，所以这里按**接收者的 C 类型**给出唯一答案。
@@ -13204,6 +13358,8 @@ impl Generator {
         match value {
             Value::Literal(Literal::Int(_)) => Some("hi_int".to_string()),
             Value::Literal(Literal::Text(_)) => Some("const char*".to_string()),
+            // 字节串字面量（ADR 0044 D2）：C 表示是 `hi_bytes` 聚合
+            Value::Literal(Literal::Bytes(_)) => Some("hi_bytes".to_string()),
             Value::Literal(Literal::Float(_)) => Some("hi_float".to_string()),
             Value::Literal(Literal::Bool(_)) => Some("int".to_string()),
             // `null` 在 C 侧没有表示（两个原生后端都还不支持），所以是「不知道」。
@@ -13672,6 +13828,8 @@ impl Generator {
         match self.place_ctype(base)?.as_str() {
             "hi_ilist" => Some("hi_int".to_string()),
             "hi_slist" => Some("const char*".to_string()),
+            // `b[i]`：字节值 0..255，语言层是 Integer（ADR 0044 D1）。
+            "hi_bytes" => Some("hi_int".to_string()),
             // 记录 / Map / Json 三种元素共用 `hi_rlist`（`void**`），元素类型分两张表：
             // 记录名在 `rlist_elements`，Map / Json 在 `rlist_printers_keys`
             // （键：`hi_map#<V>` / `hi_json*`）。
@@ -14947,6 +15105,11 @@ impl Generator {
                         "({{ hi_vlist {slot} = {base}; {unboxed}(&{slot}.items[{index}]); }})"
                     ));
                 }
+                // 字节串下标：`hi_bytes.data` 是 `const unsigned char *`，不是 `items`。
+                // 越界 / 负下标走运行期错误（ADR 0044 D1 / D7），不返回 0。
+                if container.as_deref() == Some("hi_bytes") {
+                    return Ok(format!("hi_bytes_get({base}, {index}, 0)"));
+                }
                 Ok(format!("({base}.items[{index}])"))
             }
             Place::Field(base, name) => {
@@ -15231,6 +15394,9 @@ impl Generator {
             Ty::Int => "hi_int".to_string(),
             Ty::Num => "hi_float".to_string(),
             Ty::Text => "const char*".to_string(),
+            // Bytes（ADR 0044 D3）：`typedef struct { hi_int len; const unsigned char *data; } hi_bytes;`
+            // 与运行时逐字段一致，也与 LLVM 的 `%hi_bytes = { i64, i8* }` 逐字段一致。
+            Ty::Bytes => "hi_bytes".to_string(),
             Ty::Bool => "int".to_string(),
             // `-> None` / 无返回标注的单元类型落成 `void`。
             //
@@ -16068,8 +16234,28 @@ impl Generator {
             }
             // 文本字面量要按 C 规则转义：原始字符串（`r"..."`）里的引号不转义会破坏字面量。
             Literal::Text(text) => format!("\"{}\"", Self::escape_c(text)),
+            // 字节串（ADR 0044 D2）：**静态数据**，不在运行期分配。
+            //
+            // 每个字节一律 `\\xNN`，不用 C 的可打印字符：`\\x` 的贪婪匹配会让
+            // 「可打印字符紧跟十六进制数字」这类组合（`\x41` + `B`）被吃成一个转义。
+            // 全 `\\xNN` 形式下每个转义后面永远是 `\\` 或 `"`，不存在歧义。
+            // 长度单独传：C 字符串里的 `\0` 不会被 `strlen` 看见，也不能被看见。
+            Literal::Bytes(bytes) => format!(
+                "hi_bytes_from_static({}, (const unsigned char *)\"{}\")",
+                bytes.len(),
+                Self::escape_c_bytes(bytes)
+            ),
             Literal::Null => "0".to_string(),
         }
+    }
+
+    /// 字节序列 → C 字符串字面量的**正文**（每个字节都写成 `\\xNN`）。
+    fn escape_c_bytes(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 4);
+        for byte in bytes {
+            out.push_str(&format!("\\x{byte:02x}"));
+        }
+        out
     }
 
     fn line(&mut self, text: impl AsRef<str>) {

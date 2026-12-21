@@ -436,7 +436,7 @@ mod tests {
         fn render(node: &Node) -> String {
             match node.kind {
                 NodeKind::Name => node.text.clone().unwrap_or_default(),
-                NodeKind::Literal => node.text.clone().unwrap_or_default(),
+                NodeKind::Literal | NodeKind::BytesLiteral => node.text.clone().unwrap_or_default(),
                 NodeKind::Param => format!("({})", node.children.iter().map(render).collect::<Vec<_>>().join(" ")),
                 NodeKind::Member => {
                     let base = node.children.iter().map(render).collect::<Vec<_>>().join(" ");

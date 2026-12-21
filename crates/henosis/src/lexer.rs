@@ -16,6 +16,8 @@ pub enum TokenKind {
     Number,
     Str,
     RawStr,
+    /// `b"..."` 字节串字面量（ADR 0044 D2：无插值、无多行）。
+    BytesStr,
     Backtick,
     Punct,
     Eof,
@@ -135,6 +137,9 @@ impl<'a> Lexer<'a> {
                         self.ident(start);
                     }
                 }
+                // `b"..."`：字节串字面量（ADR 0044 D2）。`b` 单独出现仍是标识符——
+                // 只有**紧邻**一个双引号时才是字节串，于是 `b` / `b.x` / `b 1` 不受影响。
+                'b' if self.at(self.i + 1) == Some('"') => self.bytes_string(start)?,
                 '"' => self.string(start)?,
                 '`' => self.backtick(start)?,
                 c if c.is_ascii_digit() => self.number(start),
@@ -228,6 +233,34 @@ impl<'a> Lexer<'a> {
             }
         }
         self.emit(TokenKind::Str, start);
+        Ok(())
+    }
+
+    /// 字节串 `b"..."`：单行、内部转义与字符串同样跳过（`\\` 吃掉两个字符）。
+    ///
+    /// 与普通字符串的差别只在**语法层**：不许插值（`{` 是普通字节），不许三个引号的
+    /// 多行形态（ADR 0044 D2 明确不做）。转义的合法性在解码时判（`decode_bytes_literal`），
+    /// 词法器仍按「反斜杠跳过两个字符」保持一致。
+    fn bytes_string(&mut self, start: usize) -> Result<(), LexError> {
+        // b" 已经确认：光标在 'b' 上，下一个是 '"'
+        self.i += 2;
+        loop {
+            match self.at(self.i) {
+                None => {
+                    return Err(LexError {
+                        start,
+                        message: "字节串未闭合".into(),
+                    })
+                }
+                Some('\\') => self.i = (self.i + 2).min(self.chars.len()),
+                Some('"') => {
+                    self.i += 1;
+                    break;
+                }
+                Some(_) => self.i += 1,
+            }
+        }
+        self.emit(TokenKind::BytesStr, start);
         Ok(())
     }
 
@@ -662,3 +695,115 @@ pub fn parse_int_literal(text: &str) -> Option<i128> {
         .parse::<i128>()
         .ok()
 }
+
+// ---- 字节串字面量（ADR 0044 D2）----
+
+/// 字节串字面量原文（含 `b"…"` 定界符）→ 正文内容（只剥一层定界符，不解码转义）。
+///
+/// 与 [`string_body`] 同一形状：解析器把**原文**存进 `Node::text`，解码留给唯一一份
+/// [`decode_bytes_literal`]。只剥一层是因为转义里就有 `\"`，先解码再剥会把引号吃掉。
+pub fn bytes_body(text: &str) -> &str {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix('b').unwrap_or(trimmed);
+    rest.strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(rest)
+}
+
+/// 字节串正文 → 字节序列（**唯一一份解码器**：解释器与 MIR 下降都调它）。
+///
+/// 规则（ADR 0044 D2）：
+/// - 转义只有七个：`\\\\` `\\"` `\\n` `\\r` `\\t` `\\0` `\\xNN`（恰好一个字节）；
+/// - 其余 `\\` 序列是**编译期错误**（不像普通字符串那样宽容地丢反斜杠）；
+/// - 非 ASCII 源码字符按其 UTF-8 编码进字节串（源代码本身是 UTF-8）；
+/// - 不做插值：`{` 就是普通字节；不允许跨行（多行形态 `b"""…"""` 明确不做）。
+pub fn decode_bytes_literal(text: &str) -> Result<Vec<u8>, String> {
+    let body = bytes_body(text);
+    let mut out: Vec<u8> = Vec::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                let Some(next) = chars.next() else {
+                    return Err("字节串末尾有孤立的反斜杠".to_string());
+                };
+                match next {
+                    '\\' => out.push(b'\\'),
+                    '"' => out.push(b'"'),
+                    'n' => out.push(b'\n'),
+                    'r' => out.push(b'\r'),
+                    't' => out.push(b'\t'),
+                    '0' => out.push(0),
+                    'x' => {
+                        let hi = chars.next();
+                        let lo = chars.next();
+                        let (Some(hi), Some(lo)) = (hi, lo) else {
+                            return Err("`\\x` 后面必须紧跟两个十六进制数字".to_string());
+                        };
+                        let (Some(high), Some(low)) = (hi.to_digit(16), lo.to_digit(16)) else {
+                            return Err(format!("`\\x{hi}{lo}` 不是合法的十六进制字节"));
+                        };
+                        out.push((high * 16 + low) as u8);
+                    }
+                    other => {
+                        return Err(format!(
+                            "字节串里有未定义的转义 `\\{other}`：只允许 \\\\ \\\" \\n \\r \\t \\0 \\xNN"
+                        ));
+                    }
+                }
+            }
+            '\n' => {
+                return Err("字节串不能跨行：多行字节串不在本期（ADR 0044 D2），写成多个字面量再 concat".to_string());
+            }
+            // 非 ASCII 按 UTF-8 编码进字节串（源文件本身是 UTF-8）
+            other => {
+                let mut buffer = [0u8; 4];
+                out.extend_from_slice(other.encode_utf8(&mut buffer).as_bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 字节序列 → **规范字面量文本**（`b"…"`），三路打印的唯一形式（ADR 0044 D2）。
+///
+/// 可打印 ASCII（0x20–0x7E）原样，`\\` / `"` / 换行 / 回车 / 制表 / NUL 用字面量转义，
+/// 其余字节一律 `\\xNN`（小写两位十六进制）。C 运行时 `hi_print_bytes` 必须与之逐字节一致。
+pub fn format_bytes_literal(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() + 3);
+    out.push('b');
+    out.push('"');
+    for &byte in bytes {
+        match byte {
+            b'\\' => {
+                out.push('\\');
+                out.push('\\');
+            }
+            b'"' => {
+                out.push('\\');
+                out.push('"');
+            }
+            b'\n' => {
+                out.push('\\');
+                out.push('n');
+            }
+            b'\r' => {
+                out.push('\\');
+                out.push('r');
+            }
+            b'\t' => {
+                out.push('\\');
+                out.push('t');
+            }
+            0 => {
+                out.push('\\');
+                out.push('0');
+            }
+            0x20..=0x7e => out.push(byte as char),
+            other => out.push_str(&format!("\\x{other:02x}")),
+        }
+    }
+    out.push('"');
+    out
+}
+

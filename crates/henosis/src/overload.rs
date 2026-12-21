@@ -88,6 +88,8 @@ pub enum SigType {
     Int,
     Num,
     Text,
+    /// 不可变的原始字节序列（ADR 0044 D2：类型拼写 `Bytes`，无简写）。
+    Bytes,
     Bool,
     NoneTy,
     List(Box<SigType>),
@@ -109,6 +111,7 @@ impl SigType {
             SigType::Int => "Integer".to_string(),
             SigType::Num => "Number".to_string(),
             SigType::Text => "Text".to_string(),
+            SigType::Bytes => "Bytes".to_string(),
             SigType::Bool => "Boolean".to_string(),
             SigType::NoneTy => "None".to_string(),
             SigType::List(inner) => format!("List<{}>", inner.describe()),
@@ -133,6 +136,7 @@ impl SigType {
             SigType::Int => out.push_str("Integer"),
             SigType::Num => out.push_str("Number"),
             SigType::Text => out.push_str("Text"),
+            SigType::Bytes => out.push_str("Bytes"),
             SigType::Bool => out.push_str("Boolean"),
             SigType::NoneTy => out.push_str("None"),
             SigType::Unknown => out.push_str("Unknown"),
@@ -242,6 +246,8 @@ pub fn type_of_name(name: &str) -> SigType {
         "integer" | "int" => SigType::Int,
         "number" | "decimal" | "float" => SigType::Num,
         "text" | "string" => SigType::Text,
+        // ADR 0044 D2：类型拼写 `Bytes`，无简写（与 Text 一样大小写不敏感）。
+        "bytes" => SigType::Bytes,
         "boolean" | "bool" => SigType::Bool,
         "none" => SigType::NoneTy,
         _ => SigType::Named(name.to_string()),

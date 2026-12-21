@@ -607,7 +607,7 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
 /// 给 lint 的 `then` 规则用，宁可漏报也不误报。
 fn is_side_effect_free(node: &Node) -> bool {
     match node.kind {
-        NodeKind::Literal | NodeKind::Name => true,
+        NodeKind::Literal | NodeKind::BytesLiteral | NodeKind::Name => true,
         NodeKind::Unary => node
             .children
             .first()

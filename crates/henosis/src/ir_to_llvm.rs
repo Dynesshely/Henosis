@@ -171,6 +171,8 @@ impl ValueKind {
 /// 与 `ir_to_c::compile` 同签名：失败返回可读的中文原因，**不静默降级**。
 pub fn compile(mir: &Mir) -> Result<String, String> {
     crate::ir_to_c::reject_unsupported_nullable_containers(mir)?;
+    // ADR 0044 P0：LLVM 侧不发射 Bytes，遇到即用 E-BYTES-TARGET 明确拒绝（绝不发半坏的产物）
+    crate::ir_to_c::reject_bytes_for_llvm(mir)?;
     let mut generator = Generator::new(mir);
     generator.emit_module()?;
     Ok(generator.finish())
@@ -187,6 +189,7 @@ pub fn compile(mir: &Mir) -> Result<String, String> {
 /// 模块在**两条路径**上都多出 `@hi_run_alloc` / `@hi_run_arena_release`（ADR 0040 P2）。
 pub fn compile_with_mem_probe(mir: &Mir) -> Result<String, String> {
     crate::ir_to_c::reject_unsupported_nullable_containers(mir)?;
+    crate::ir_to_c::reject_bytes_for_llvm(mir)?;
     let mut generator = Generator::new(mir);
     generator.mem_probe = true;
     generator.emit_module()?;
@@ -4513,6 +4516,13 @@ impl<'a> Generator<'a> {
                 Ok((if *flag { "1" } else { "0" }.to_string(), "i32".to_string()))
             }
             Value::Literal(Literal::Text(text)) => Ok(self.emit_text_value(text)),
+            // 字节串（ADR 0044 D2）：LLVM 后端在 P0 **不发射** Bytes——见
+            // `ir_to_c::reject_bytes_for_llvm`。这里显式报稳定码，绝不落成
+            // `i8*`（那会让 `b"ab"` 变成一个以 NUL 结尾的 C 字符串，静默错值）。
+            Value::Literal(Literal::Bytes(_)) => Err(
+                "E-BYTES-TARGET：LLVM 后端尚未实现 Bytes（ADR 0044 P0 只落解释器与 C 后端）。用 --backend=c 或解释器运行；P1 再补 %hi_bytes 聚合与运行时入口"
+                    .to_string(),
+            ),
             // `null` 字面量：**没有独立表示**，它只在「目标类型是可空标量」时有意义。
             //
             // 所以这里返回一个占位：类型名 `"null"`（不是任何合法 LLVM 类型，任何
@@ -17157,6 +17167,8 @@ impl<'a> Generator<'a> {
             Value::Literal(Literal::Int(_)) => Some("i64".to_string()),
             Value::Literal(Literal::Float(_)) => Some("double".to_string()),
             Value::Literal(Literal::Text(_)) => Some("i8*".to_string()),
+            // Bytes：P0 由 `reject_bytes_for_llvm` 在入口拒绝，这里不猜类型
+            Value::Literal(Literal::Bytes(_)) => Some("%hi_bytes".to_string()),
             Value::Literal(Literal::Null) => None,
             // 比较 / 逻辑：语言层恒为 Boolean（与 `ir_to_c::op_yields_bool` 同一张表）。
             Value::Binary { op, .. }
@@ -17947,6 +17959,8 @@ fn map_entry_value_ty(generator: &Generator<'_>, value: &Value) -> Option<Ty> {
             Value::Literal(Literal::Int(_)) => Some(Ty::Int),
             Value::Literal(Literal::Float(_)) => Some(Ty::Num),
             Value::Literal(Literal::Text(_)) => Some(Ty::Text),
+            // 字节串字面量的静态类型（P0 在入口即被 `reject_bytes_for_llvm` 拒绝）
+            Value::Literal(Literal::Bytes(_)) => Some(Ty::Bytes),
             Value::Literal(Literal::Bool(_)) => Some(Ty::Bool),
             // n10：entry 值是嵌套 Map 字面量 → 它的类型是 Map<Text, 内层 V>。
             // 只放行一层、叶子 = Integer / Text / Boolean；其余返回 None（明确报错）。
@@ -18109,6 +18123,7 @@ fn static_ty_of_value(generator: &Generator<'_>, value: &Value) -> Option<Ty> {
         Value::Literal(Literal::Int(_)) => Some(Ty::Int),
         Value::Literal(Literal::Float(_)) => Some(Ty::Num),
         Value::Literal(Literal::Text(_)) => Some(Ty::Text),
+        Value::Literal(Literal::Bytes(_)) => Some(Ty::Bytes),
         Value::Literal(Literal::Bool(_)) => Some(Ty::Bool),
         // `let r = R(…)` 的槽类型本来就是 `Named("R")`，但接收者是字面构造时
         // 槽表里还没有它（`R(…).describe()`），这里按构造点补一级。

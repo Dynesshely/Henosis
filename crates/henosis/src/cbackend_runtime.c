@@ -4708,3 +4708,215 @@ hn_val hi_ffi_text_val(hn_ctx *cx, const char *text) {
 }
 
 #endif /* HENOSIS_FFI */
+/* ---- Bytes：不可变的原始字节序列（ADR 0044 D1 / D2）----
+ *
+ * 表示与 ADR 逐字段一致：`typedef struct { hi_int len; const unsigned char *data; }`。
+ * `data` 要么指向**静态字面量数据**（程序里的 `b"…"`），要么指向运行边界 arena
+ * （`hi_run_alloc`，ADR 0040）里的一块；**不逐值 free**——不可变 + 共享句柄，
+ * 生命周期到 `main` 末尾 / `hi_run_arena_release()` / `hn_ctx_free()`。
+ *
+ * 打印的规范形式与 Rust 侧 `lexer::format_bytes_literal` **逐字节一致**：
+ * `b"…"`，可打印 ASCII 原样，\\ / " / 换行 / 回车 / 制表 / NUL 用字面量转义，
+ * 其余字节 `\\xNN`（小写两位十六进制）。三路对拍以它为准。
+ */
+typedef struct {
+    hi_int len;
+    const unsigned char *data;
+} hi_bytes;
+
+/* 静态字面量数据：不回填、不复制（ADR 0044 D3「字面量静态数据」）。 */
+hi_bytes hi_bytes_from_static(hi_int len, const unsigned char *data) {
+    hi_bytes value;
+    value.len = len;
+    value.data = data;
+    return value;
+}
+
+/* arena 里要一块 len 字节的新 buffer（len 为 0 也拿 1 字节，避免空指针参与 memcmp）。 */
+hi_bytes hi_bytes_alloc(hi_int len) {
+    hi_bytes value;
+    if (len < 0) {
+        hi_runtime_error(0, "Bytes 长度不能为负");
+    }
+    value.len = len;
+    value.data = (const unsigned char *)hi_run_alloc(len > 0 ? len : 1);
+    return value;
+}
+
+/* `s.bytes()`：文本按 UTF-8 编码（源文本本来就是 UTF-8，这里取它的字节）。 */
+hi_bytes hi_bytes_from_text(const char *text) {
+    size_t size = text == NULL ? 0 : strlen(text);
+    hi_bytes value = hi_bytes_alloc((hi_int)size);
+    if (size > 0) {
+        memcpy((void *)value.data, text, size);
+    }
+    return value;
+}
+
+/* `b.slice(from, to)`：左闭右开、越界钳制、from > to 得空；**复制**一份（ADR 0044 D1）。 */
+hi_bytes hi_bytes_slice(hi_bytes value, hi_int from, hi_int to, int has_to) {
+    if (!has_to) to = value.len;
+    if (from < 0) from = 0;
+    if (to > value.len) to = value.len;
+    if (from > to) from = to;
+    hi_bytes out = hi_bytes_alloc(to - from);
+    if (to > from) {
+        memcpy((void *)out.data, value.data + from, (size_t)(to - from));
+    }
+    return out;
+}
+
+/* `b.concat(other)`：新 buffer，O(n)（ADR 0044 D2）。 */
+hi_bytes hi_bytes_concat(hi_bytes left, hi_bytes right) {
+    hi_bytes out = hi_bytes_alloc(left.len + right.len);
+    if (left.len > 0) {
+        memcpy((void *)out.data, left.data, (size_t)left.len);
+    }
+    if (right.len > 0) {
+        memcpy((void *)(out.data + left.len), right.data, (size_t)right.len);
+    }
+    return out;
+}
+
+/* `b[i]`：越界 / 负下标是**运行期错误**（带行号），绝不返回 0（ADR 0044 D1 / D7）。 */
+hi_int hi_bytes_get(hi_bytes value, hi_int index, hi_int line) {
+    if (index < 0 || index >= value.len) {
+        hi_runtime_error(line, "字节下标越界");
+    }
+    return (hi_int)value.data[index];
+}
+
+/* `b.get(i)`：越界为 null（`hi_opt_int` 的 has = 0）。 */
+hi_opt_int hi_bytes_get_opt(hi_bytes value, hi_int index) {
+    hi_opt_int out;
+    if (index < 0 || index >= value.len) {
+        out.has = 0;
+        out.value = 0;
+    } else {
+        out.has = 1;
+        out.value = (hi_int)value.data[index];
+    }
+    return out;
+}
+
+/* `==` 按内容逐字节比较（不是指针比较，ADR 0044 D1）。 */
+int hi_bytes_equal(hi_bytes left, hi_bytes right) {
+    if (left.len != right.len) return 0;
+    if (left.len == 0) return 1;
+    return memcmp(left.data, right.data, (size_t)left.len) == 0;
+}
+
+/* 规范打印形式（必须与 lexer::format_bytes_literal 逐字节一致）。
+ *
+ * 用 fputc + 数字字符码写转义，不写反斜杠字面量：这个函数本身就在生成「转义文本」，
+ * 源码里的反斜杠与输出里的反斜杠容易数错层，写成数字码就没有这一层歧义。 */
+void hi_print_bytes(hi_bytes value) {
+    static const char hex[] = "0123456789abcdef";
+    char escape[4];
+    hi_int i;
+    fputs("b", stdout);
+    fputc(0x22, stdout);
+    for (i = 0; i < value.len; i++) {
+        unsigned char byte = value.data[i];
+        switch (byte) {
+        case 0x5c: /* 反斜杠：输出两个 */
+            fputc(0x5c, stdout);
+            fputc(0x5c, stdout);
+            break;
+        case 0x22: /* 双引号：反斜杠 + 引号 */
+            fputc(0x5c, stdout);
+            fputc(0x22, stdout);
+            break;
+        case 0x0a:
+            fputc(0x5c, stdout);
+            fputc('n', stdout);
+            break;
+        case 0x0d:
+            fputc(0x5c, stdout);
+            fputc('r', stdout);
+            break;
+        case 0x09:
+            fputc(0x5c, stdout);
+            fputc('t', stdout);
+            break;
+        case 0x00:
+            fputc(0x5c, stdout);
+            fputc('0', stdout);
+            break;
+        default:
+            if (byte >= 0x20 && byte <= 0x7e) {
+                fputc((int)byte, stdout);
+            } else {
+                escape[0] = 0x5c;
+                escape[1] = 'x';
+                escape[2] = hex[(byte >> 4) & 0x0f];
+                escape[3] = hex[byte & 0x0f];
+                fwrite(escape, 1, 4, stdout);
+            }
+            break;
+        }
+    }
+    fputc(0x22, stdout);
+}
+/* 严格 UTF-8 解码的校验：合法返回 1，非法返回 0。
+ * 拒绝过长编码、代理区（U+D800–U+DFFF）与 > U+10FFFF——与 Rust 的 `str::from_utf8` 同口径。 */
+static int hi_bytes_utf8_valid(hi_bytes value) {
+    hi_int i = 0;
+    while (i < value.len) {
+        unsigned char lead = value.data[i];
+        hi_int need;
+        unsigned int code;
+        if (lead < 0x80) {
+            i += 1;
+            continue;
+        } else if ((lead & 0xe0) == 0xc0) {
+            need = 1;
+            code = lead & 0x1f;
+        } else if ((lead & 0xf0) == 0xe0) {
+            need = 2;
+            code = lead & 0x0f;
+        } else if ((lead & 0xf8) == 0xf0) {
+            need = 3;
+            code = lead & 0x07;
+        } else {
+            return 0;
+        }
+        if (i + need >= value.len) {
+            return 0;
+        }
+        for (hi_int k = 1; k <= need; k++) {
+            unsigned char next = value.data[i + k];
+            if ((next & 0xc0) != 0x80) return 0;
+            code = (code << 6) | (next & 0x3f);
+        }
+        if (need == 1 && code < 0x80) return 0;
+        if (need == 2 && code < 0x800) return 0;
+        if (need == 3 && code < 0x10000) return 0;
+        if (code > 0x10ffff) return 0;
+        if (code >= 0xd800 && code <= 0xdfff) return 0;
+        i += need + 1;
+    }
+    return 1;
+}
+
+/* `b.text()`：严格 UTF-8 解码。非法序列返回 Err(Text)，不做替换字符解码（ADR 0044 D1 / D7）。
+ * 载荷是 `hi_str_result`（is_err / value / error），与 `Json.stringify` 同一形状。 */
+hi_str_result hi_bytes_to_text(hi_bytes value) {
+    hi_str_result result;
+    if (!hi_bytes_utf8_valid(value)) {
+        result.is_err = 1;
+        result.value = NULL;
+        result.error = "Bytes.text()：不是合法的 UTF-8";
+        return result;
+    }
+    char *copy = (char *)hi_run_alloc(value.len + 1);
+    if (value.len > 0) {
+        memcpy(copy, value.data, (size_t)value.len);
+    }
+    copy[value.len] = '\0';
+    result.is_err = 0;
+    result.value = copy;
+    result.error = NULL;
+    return result;
+}
+

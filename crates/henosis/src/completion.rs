@@ -1441,6 +1441,8 @@ impl<'a> Ctx<'a> {
                 }
             }
             TokenKind::Str => Recv::Type("String".to_string()),
+            // `b"…"` 的接收者类型是 `Bytes`（ADR 0044 D2），补全据此给 Bytes 的成员
+            TokenKind::BytesStr => Recv::Type("Bytes".to_string()),
             TokenKind::Number => Recv::Type("Integer".to_string()),
             _ => Recv::Unknown,
         }
@@ -2154,6 +2156,7 @@ impl<'a> Ctx<'a> {
             TokenKind::Ident
             | TokenKind::Number
             | TokenKind::Str
+            | TokenKind::BytesStr
             | TokenKind::RawStr
             | TokenKind::Backtick => true,
             TokenKind::Punct => matches!(self.text_of(index), ")" | "]" | "?"),

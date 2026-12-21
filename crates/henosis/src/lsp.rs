@@ -2561,6 +2561,8 @@ fn builtin_type_doc(name: &str) -> Option<&'static str> {
         "Integer" => "任意精度整数，溢出自动提升。",
         "Number" => "双精度浮点（`f64`）；与整数混算时按需提升成 `Number`。",
         "Text" => "UTF-8 存储、grapheme 感知索引的不可变文本序列。",
+        // ADR 0044 D2：Bytes 与 Text 并列，不是它的子类型
+        "Bytes" => "不可变的原始字节序列；`b\"…\"` 字面量，长度是**字节数**，没有编码与字符边界。",
         "Boolean" => "布尔值：`true` / `false`。",
         "None" => "单元类型：只表示「没有值」（函数不返回值时的结果类型）。",
         "List" => "有序序列 `List<T>`；下标从 0 开始，长度用 `.length`。",
@@ -3559,7 +3561,7 @@ mod nav_tests {
     /// 内建类型：说明里的别名必须来自 describe_json 的 type_aliases。
     #[test]
     fn builtin_hover_covers_types_with_describe_aliases() {
-        for name in ["Integer", "Text", "Number", "Boolean", "List", "Map", "Result", "DateTime", "Duration"] {
+        for name in ["Integer", "Text", "Bytes", "Number", "Boolean", "List", "Map", "Result", "DateTime", "Duration"] {
             let hover = builtin_hover(name, None).unwrap_or_else(|| panic!("{name} 没有 hover"));
             assert!(hover.contains("内建类型"), "{name}: {hover}");
             assert!(hover.contains(name), "{name}: {hover}");
