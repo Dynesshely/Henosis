@@ -129,10 +129,10 @@ C / LLVM 没有 HTTP/TLS 运行时，因此 `fetch` / `Response.stream()` / `res
 不静默降级（0030 D8 的 C 级）。
 
 `Request` / `Response` / `Tls` **构造器**不属于这个 C 边界：按 #27 Option B，它们是
-**B 级未实现**，是 P2 的三路承诺。两个原生后端目前仍会在 `Tls` 布局/构造处编译期拒绝；
-这是待实现的缺口，不是承诺外行为。
+**B 级的三路承诺**，并已由 `32f2d3e` 在解释器、C 与 LLVM 三路实现（含缺省 null 与字段读取）。
+它们不再被原生后端拒绝，`hdr/q1` 也已从 BUILD_FAIL 转为 SAME。
 
-**2026-12-20 现状**（`ae9ae27` 之后，#27 Option B 决定）——B 级除三个构造器外均已落地：
+**2026-12-21 现状**（`ae9ae27` 之后，#27 Option B 决定，`32f2d3e` 实现）——B 级已全部落地：
 
 | 能力 | 解释器 | C | LLVM |
 |---|---|---|---|
@@ -141,7 +141,7 @@ C / LLVM 没有 HTTP/TLS 运行时，因此 `fetch` / `Response.stream()` / `res
 | `NetError` 的 `kind` / `url` / `status` / `detail` / `message()` | ✅ | ✅ | ✅ |
 | `Header()` 构造 / `entries` / `length` | ✅ | ✅ | ✅ |
 | `Header.get` / `getAll` / `with` / `set` | ✅ | ✅ | ✅ |
-| `Request` / `Response` / `Tls` 构造（B：P2 三路承诺，当前未实现） | ✅ | ❌ | ❌ |
+| `Request` / `Response` / `Tls` 构造（B：P2 三路承诺，`32f2d3e` 已实现） | ✅ | ✅ | ✅ |
 | `fetch`（C：不在三路承诺内；`resolve` / `Response.stream()` 仍留 P3） | ✅ | ❌ | ❌ |
 
 原生侧现在分两套 ABI（**有意的**）：C 后端按值传 `hi_rlist` 结构体（同一翻译单元，
@@ -149,8 +149,8 @@ C / LLVM 没有 HTTP/TLS 运行时，因此 `fetch` / `Response.stream()` / `res
 传参 / 返回不可靠）。所以运行时里有 `hi_header_get` 与 `hi_header_get_ptr` 两组入口。
 **底层形状跟着各自调用方的 ABI 安全边界走，风格统一是次要的。**
 
-原生侧目前还拒绝 `Request` / `Response` / `Tls` 构造（**B 级未实现，P2 要补**）以及
-`fetch` / `Response.stream()` / `resolve`（**C 级，不在三路承诺内**；后两者仍留 P3）。
+原生侧现在**只**拒绝 `fetch` / `Response.stream()` / `resolve`（**C 级，不在三路承诺内**；
+后两者仍留 P3）；`Request` / `Response` / `Tls` 构造已由 `32f2d3e` 实现，不再被拒绝。
 **不要为了「三路一致」把 `fetch` 降级成返回字符串**——那会同时毁掉错误模型与 0013 的语义。
 
 ### 实测工具

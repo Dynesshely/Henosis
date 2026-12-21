@@ -336,17 +336,14 @@ record Tls {
 | **`Url.parse` / `join` / 七个字段** | ✅ | ✅ `5a81ae7` | ✅ `5a81ae7` | **B ✅ 已落地** | 走 `hi_url` 不透明句柄（`rt_url_*`，照 `rt_json_*` 的堆对象 + `free` 协议）。`Option` 字段用**返回值表达「有没有」**：`rt_url_str_field` 缺席返 -1、`Some("")` 返 0——二者二进制不同（`http://a.com/x` 与 `http://a.com/x?` 因此可分）。顺带修了解释器侧 `Url::to_value` 把 `query` / `fragment` 编码成 `Value::Str` 的**既有一处歧义** |
 | **`Header` 构造 / `entries` / `length` / `get` / `getAll` / `with` / `set`** | ✅ | ✅ `a8f912d` | ✅ `ae9ae27` | **B ✅ 已落地** | 两处根因：① `Header()` 走 `Callee::Function`（不在 `lower::type_names` 里），到不了 `Construct` 分支；② 布局不在 `mir.types`（解释器用 `Value::Record` 的动态字段表），按需合成。**原生侧两套 ABI 并存是故意的**：C 按值传 `hi_rlist`（同一翻译单元），LLVM 走 `_ptr` 出参（0019）。`get` 必须返回 `hi_opt_str` 聚合——裸 `const char*` 会让 `print(null)` 走 `fputs(NULL)`，输出空而不是 `null` |
 | `NetError` 记录构造 + 五个字段 / `message()` | ✅ | ✅ `5a81ae7` | ✅ `5a81ae7` | **B ✅ 已落地** | `kind` / `url` / `detail` / `status` / `message()`。补掉三处「声明了但没实现 / 判型有但生成没有」：`hi_net_error_str_field` 只在 LLVM 侧 `declare` 过；`field_ctype` 缺分支（且判据要认带星号的 `hi_net_error *`）；`emit_place` 缺字段生成，曾发 `hi_print_int((*e).kind)` |
-| `Request` / `Response` / `Tls` 构造 | ✅ | ❌ | ❌ | **B（未做；P2 三路承诺）** | #27 Option B：三个构造器都要在两个原生后端实现，不能因 `fetch` 缺 HTTP/TLS 运行时一起豁免；剩余卡点是 `Tls` 等记录的布局/构造与 `List<Byte>` 字段表示 |
+| `Request` / `Response` / `Tls` 构造 | ✅ | ✅ `32f2d3e` | ✅ `32f2d3e` | **B ✅ 已落地** | #27 Option B 的 P2 三路承诺已由 `32f2d3e` 实现（含全部字段、缺省 null、字段读取与 `== null`）；`fetch` / `resolve` / `stream` 仍是 C 级，不在这条记录内 |
 | `fetch` / `resolve` / `stream` | P1/P3 可做 | ❌ | ❌ | **C** | 后端没有 HTTP/TLS 运行时，也不生成网络调用（实测 `C 后端未知的静态方法 Net.get`） |
 | `Net.get` 等过渡别名 | P1 保留 | ❌ | ❌ | **C** | 实测 `C 后端未知的静态方法 Net.get`（y02 构建） |
 
-> **2026-12-20 注记（#27 Option B 决定）**：除 `Request` / `Response` / `Tls` 构造
-> 仍为 **B（未做）**外，其余 B 级已落地——`Result<记录>` 载荷、记录持有列表、`Url.*`、
-> `Header.*`、`NetError` 的五个读法在两个原生后端都与解释器逐字节一致。
-> 这三个构造器是 **P2 的三路承诺**：两个原生后端都要实现记录布局与构造；实现前它们仍在
-> `Tls` 布局/构造处编译期显式拒绝，这是待实现缺口，不是承诺外行为。
-> `fetch` / `resolve` / `stream` 仍属 **C 级**，不在三路承诺内；不要把它们与构造器绑成一组后
-> 把这三个构造器也划出承诺。
+> **2026-12-21 注记（#27 Option B 已落地）**：`Request` / `Response` / `Tls` 构造已由
+> `32f2d3e` 在两个原生后端实现，B 级三路承诺兑现（`hdr/q1` 从 BUILD_FAIL 转为 SAME）；
+> D8 的 A / B 全部落地。只有 `fetch` / `resolve` / `stream` 仍属 **C 级**，不在三路承诺内；
+> 不要为了「三路一致」把 `fetch` 降级成「返回字符串」——那会同时毁掉错误模型与 0013 的语义。
 >
 > 进程中的三条教训，留给后来者：
 > 1. **同一判据往往有多种输入**（槽 / 字段 / 内联调用 / 形参）。修一处就以为完事的，
