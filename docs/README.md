@@ -15,6 +15,7 @@
 | [vscode-feature-sync-delivery.md](vscode-feature-sync-delivery.md) | **交付摘要**：六个提交、你能看到什么、验收清单 |
 | [tour.md](tour.md) | **语言导览**：从 hello world 到分区循环，代码全部摘自示例 |
 | [architecture.md](architecture.md) | **先读这个**：项目总览、前端管线、已知限制 |
+| [embedding.md](embedding.md) | **宿主嵌入 API**：`henosis::api` 六个入口、错误模型（`Diagnostic` / `Diagnostics` / `ApiError`）、`RunOptions` 语义、线程与并发、C / LLVM 产物的链接步骤、`API_VERSION` 与当前未做项 |
 | [handoff-cell-backends.md](handoff-cell-backends.md) | **历史交接（已失效）**：`Cell` 的原生后端支持，写于旧直译后端时期 |
 | [type-system-report.md](type-system-report.md) | **专题报告**：类型系统是否图灵完备、能否做类型体操 |
 | [0037-closure-alias.md](decisions/0037-closure-alias.md) | 闭包别名：值拷贝、不随源变量变；`Callee::Closure` 必须带槽 |
