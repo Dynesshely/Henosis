@@ -199,6 +199,8 @@ pub fn needs_native_lib(artifact: &str) -> bool {
 ///
 /// 符号清单（**只此一处**）：
 /// - `hi_regex_` / `hi_json_` / `hi_native_`：正则、JSON 与原生句柄表的适配层；
+/// - `hi_header_`：`Header` 的条目操作（`getAll` / `with` / `set` 与 `_ptr` 变体），
+///   同样定义在 `cbackend_native.c`；
 /// - `hi_result_record_box`：`Ok(记录)` 的装箱入口，纯记录载荷的程序也会用到；
 /// - `hi_print_json_value`：Json 值的打印入口（旧直译路径直接调它）。
 ///
@@ -207,6 +209,7 @@ pub fn needs_native_module(artifact: &str) -> bool {
     artifact.contains("hi_regex_")
         || artifact.contains("hi_json_")
         || artifact.contains("hi_native_")
+        || artifact.contains("hi_header_")
         || artifact.contains("hi_result_record_box")
         || artifact.contains("hi_print_json_value")
         // `Url` / `NetError` 的适配层（句柄物化、字段取值、打印器）在

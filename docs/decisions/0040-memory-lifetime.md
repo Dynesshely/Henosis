@@ -41,11 +41,13 @@
   这是 P1 判据要求显式列出的缺口。
 - 原生后端：手写 C 运行时，生成代码与运行时共享 ABI。原生句柄**不是**按作用域释放：
   `cbackend_native.c` 的 `hi_native_mark` / `hi_native_release` 目前没有调用者，
-  已登记句柄实际依赖 `atexit` 才归还；Header 的部分分配（`cbackend_native.c` 的
-  `hi_header_get_all`（`1383` 行）、`hi_header_copy_items`（`1400` 行）、
-  `hi_header_make_entry`（`1410` 行）等）未登记，`atexit` 也释放不到。
-- 关闭的捕获环境由 `malloc` 分配，0035 已明确记录**每个构造都 malloc 一份、不释放**；
-  这是已知泄漏，不是可以对外承诺的语义。
+  已登记句柄实际依赖 `atexit` 才归还；Header 的条目物化（`cbackend_native.c` 的
+  `hi_header_get_all` / `hi_header_copy_items` / `hi_header_lower_name` /
+  `hi_header_make_entry`）自 P2 第四步起改由运行边界 arena 分配、`main` 末尾 / `atexit`
+  统一归还——它仍**不是**按作用域释放，也**不**等于 leak-free。
+- 闭包捕获环境自 memory-s1（P2 第一步）起由运行边界 arena 分配（`hi_run_alloc`），
+  `main` 末尾 / `atexit` 统一归还；它仍是**每个构造一块、活到程序结束**，不是按作用域
+  释放，也**不**等于 leak-free。0035 记录的是 S1 之前的行为。
 - 解释器与两个原生后端还没有共享的生命周期验收；**docs 不得宣称 leak-free**。
 
 ## 实现计划

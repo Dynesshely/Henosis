@@ -12,34 +12,37 @@
 //!    标注的单边形状**（全文本字面量列表，见 `TEXT_LITERAL_LIST`——两种表示本来就不同）
 //!    之外，还要求两条路线的 `live` 相等。
 //!
-//! ## 运行边界 arena 已经覆盖闭包环境、堆容器与原生适配层的临时文本
+//! ## 运行边界 arena 已经覆盖闭包环境、堆容器、原生临时文本与 Header 条目
 //!
-//! ADR 0040 P2 的三步真实修复：
+//! ADR 0040 P2 的四步真实修复：
 //!
 //! - **S1**：闭包捕获环境改由运行边界 arena 分配，`main` 末尾 / `atexit` 统一释放；
 //! - **S2**：List / Cell / Map / record box 的载荷接进**同一个** arena
 //!   （`hi_run_alloc` / `hi_run_calloc`），归还点同样是 `main` 末尾 / `atexit`；
-//! - **S3**（本批）：`cbackend_native.c` 里正则与 Json 的**临时文本缓冲**——
+//! - **S3**：`cbackend_native.c` 里正则与 Json 的**临时文本缓冲**——
 //!   `findAll` 的结果数组与每段匹配串、`replace` 的结果串、Json 的
 //!   display / stringify / serialize(indent) 文本与 `JsonString(s)` 载荷——改从
 //!   同一个 arena 分配，并删掉那些「渲染完立刻 free」与出错时的 free
 //!   （arena 块交给 libc `free` 是堆损坏）。
+//! - **S4**（本批）：Header 的**条目物化**——`with` / `set` 复制的 entries 指针
+//!   数组、`getAll` 的结果数组、堆上的 `HeaderEntry` 记录与小写头名——改从同一个
+//!   arena 分配。Header 没有句柄登记项，所以它的 live 基线是 **0**（不是 1）。
 //!
-//! 于是**堆容器类** workload 的 `live` 基线都是 **0**：报告点在 `main` 体末尾、
-//! arena 释放**之后**，读到的是"退出前已经归还"的真实快照。
+//! 于是**堆容器类** workload 与 **Header 条目物化** workload 的 `live` 基线都是 **0**：
+//! 报告点在 `main` 体末尾、arena 释放**之后**，读到的是"退出前已经归还"的真实快照。
 //!
 //! **原生模块 workload 的基线是 1，不是 0，这是已知且被钉住的剩余。** 那 1 块来自
 //! `hi_native_track` 的**句柄登记表**（第一次 `realloc(NULL, 8 × sizeof)`），它属于
 //! 「native 句柄」那一组：句柄表与它登记的 Regex / Json 句柄按 ADR 0040 的现状仍在
 //! `atexit` 归还（`hi_native_release_all`），而报告点**故意**排在 `atexit` 之前——
 //! 挂在 `atexit` 上会把 live 洗成 0，"退出前未归还"的事实就看不见了。
-//! 本批用**对照组**把这条余量固定住：只构造句柄、不渲染任何文本的 workload
+//! S3 用**对照组**把这条余量固定住：只构造句柄、不渲染任何文本的 workload
 //! （`regex-handle-only` / `json-handle-only`）live 同样是 1，于是「临时文本缓冲
 //! 不再贡献任何 live 块」= 两条 workload 的 live 相等，而不是靠一个绝对值蒙对。
 //!
 //! **`live` 归零不是 leak-free 证明。** 它只说明这几个最小 workload 的堆块都回到了
 //! arena。仍然漏的路径（`hi_str_split_fields` 的字符串、解析错误文本、native 句柄
-//! 与 Header 的四处未登记分配、`henosis-rt` 内部）不在本文件覆盖范围内；arena 也只在
+//! 登记项、`henosis-rt` 内部）不在本文件覆盖范围内；arena 也只在
 //! 运行边界归还，**峰值内存不变**（循环里构造的每一块都活到程序结束）。
 //! 公开文案不得据此宣称 leak-free。
 //!
@@ -1126,6 +1129,159 @@ fn native_temp_text_lives_in_the_run_arena() {
             "{name}: @hi_run_arena_release() 排在 ret 之后（死代码）：\n{ir_main}"
         );
     }
+}
+
+// ---- S4：Header 的条目物化 ----
+//
+// `Header` 是不可变值：`with` / `set` 复制一份 entries 指针数组、追加 / 替换一条堆上的
+// `HeaderEntry`；每条条目还带一份 ASCII 小写头名；`getAll` 再分配一份结果数组。
+// 这些指针可以被赋值、返回、插进列表，运行时不掌握别名数量，所以与 S3 的临时文本
+// 同一条口径：从 `hi_run_alloc` / `hi_run_calloc` 分配、没有 free、运行边界归还。
+//
+// Header **不**经过 `hi_native_track`（它不是原生句柄），所以本组没有 S3 那种「句柄表
+// 1 块」的余量：修好后 live 是 0，不是 1。
+
+/// Header-only：3 次 `with`（每次 1 份数组复制 + 1 条记录 + 1 份小写名）、1 次 `getAll`
+/// （1 份结果数组）、1 次 `set`（1 份数组复制 + 1 条记录 + 1 份小写名），共 13 块。
+/// 修前这 13 块全部留在 live 里（C / LLVM 都是 13）；修后为 0。
+const HEADER_ONLY: &str = r#"main() {
+    let h = Header().with("X-Mixed-Case", "1").with("Y", "2").with("x-MIXED-CASE", "3")
+    print(h.get("x-mixed-case"))
+    print(h.getAll("X-Mixed-Case"))
+    let s = h.set("Y", "two")
+    print(s)
+    print(h)
+}
+"#;
+
+#[test]
+fn header_materialization_baseline_matches_both_backends() {
+    probe_three_way(
+        "header-only",
+        HEADER_ONLY,
+        concat!(
+            "1\n",
+            "[1, 3]\n",
+            "Header { entries: [HeaderEntry { name: x-mixed-case, value: 1 }, HeaderEntry { name: y, value: two }, HeaderEntry { name: x-mixed-case, value: 3 }] }\n",
+            "Header { entries: [HeaderEntry { name: x-mixed-case, value: 1 }, HeaderEntry { name: y, value: 2 }, HeaderEntry { name: x-mixed-case, value: 3 }] }\n",
+        ),
+        0,
+        0,
+    );
+}
+
+/// 四个物化入口钉在运行时源码上（不需要编译器，三平台都会跑）。
+///
+/// 与 S3 的结构断言同一目的：`live` 只能说明「这个 workload 没有留下块」，这条直接
+/// 钉住**每个入口**都换了分配器、且没有 free（arena 块交给 libc free 是堆损坏，
+/// 比漏分配更危险）。
+#[test]
+fn header_materialization_allocators_are_the_run_arena() {
+    let source = henosis::runtime::native_runtime();
+    for (signature, allocator) in [
+        ("hi_slist hi_header_get_all(", "hi_run_alloc("),
+        ("static void **hi_header_copy_items(", "hi_run_alloc("),
+        ("static const char *hi_header_lower_name(", "hi_run_alloc("),
+        ("static void *hi_header_make_entry(", "hi_run_calloc("),
+    ] {
+        let body = function_body(source, signature);
+        assert!(
+            body.contains(allocator),
+            "{signature} 的物化缓冲没有走 `{allocator}`：\n{body}"
+        );
+        // 去掉 arena 入口本身再查裸 libc 分配：`hi_run_calloc(` 里含 `calloc(`。
+        let bare = body
+            .replace("hi_run_calloc(", "")
+            .replace("hi_run_alloc(", "");
+        assert!(
+            !bare.contains("malloc(") && !bare.contains("calloc("),
+            "{signature} 里还有裸 libc 分配：\n{body}"
+        );
+        assert!(
+            !bare.contains("free("),
+            "{signature} 里还有 free——arena 块交给 libc free 是堆损坏：\n{body}"
+        );
+    }
+}
+
+/// 默认产物：Header 物化让程序带上 arena 生命周期（不需要编译器）。
+///
+/// 守的是 `RUN_ARENA_MARKERS` 与 `hi_header_*` 的对应关系：新增入口却忘了加标记，
+/// `main` 末尾就不会发释放，归还点退回 `atexit`——探针在**有编译器的机器**上会红，
+/// 而这条在**所有平台**上先红。
+#[test]
+fn header_materialization_lives_in_the_run_arena() {
+    let mir = henosis::lower::lower_source(HEADER_ONLY).expect("下降到 MIR 失败");
+    let c = henosis::ir_to_c::compile(&mir).expect("C 代码生成失败");
+    let user = c
+        .strip_prefix(henosis::runtime::runtime_prelude())
+        .expect("C 产物没有以运行时前缀开头");
+    assert!(
+        user.contains("hi_header_with("),
+        "Header 的 with 没有落到 hi_header_with：\n{user}"
+    );
+    let main_body = &user[user.find("int main(void) {").expect("没有 main")..];
+    let release = main_body
+        .find("hi_run_arena_release();")
+        .expect("main 里没有发 hi_run_arena_release()——Header 物化块会漏");
+    let ret = main_body.find("return 0;").expect("main 里没有 return 0;");
+    assert!(
+        release < ret,
+        "hi_run_arena_release() 排在 return 之后（死代码）：\n{main_body}"
+    );
+
+    let ir = henosis::ir_to_llvm::compile(&mir).expect("LLVM 代码生成失败");
+    assert!(
+        ir.contains("call void @hi_header_with_ptr("),
+        "LLVM 的 Header.with 没有落到 @hi_header_with_ptr：\n{ir}"
+    );
+    let ir_main = &ir[ir.find("define i32 @main() {").expect("没有 @main")..];
+    assert!(
+        ir_main
+            .find("call void @hi_run_arena_release()")
+            .expect("LLVM main 里没有发 @hi_run_arena_release()——Header 物化块会漏")
+            < ir_main
+                .find("ret i32 0")
+                .expect("LLVM main 里没有 ret i32 0"),
+        "LLVM 的 @hi_run_arena_release() 排在 ret 之后（死代码）：\n{ir_main}"
+    );
+}
+
+/// 只读 `get` 不分配，因此**不该**触发 arena 释放（标记精确性）。
+///
+/// 若把标记写成宽前缀 `hi_header_`，这条会红：`get` 路径（`hi_header_get` / `_ptr`）
+/// 只读条目、不分配。多一条空转释放虽然安全，但那会让「不用堆的产物逐字节不变」
+/// 这条性质失真，也说明判据在扩大误报面。
+#[test]
+fn header_get_only_does_not_emit_the_release() {
+    const SRC: &str = "main() {\n    print(Header().get(\"a\"))\n}\n";
+    assert_eq!(
+        henosis::eval::run(SRC).expect("解释器失败"),
+        "null\n",
+        "get 的解释器基准变了"
+    );
+    let mir = henosis::lower::lower_source(SRC).expect("下降到 MIR 失败");
+    let c = henosis::ir_to_c::compile(&mir).expect("C 代码生成失败");
+    let user = c
+        .strip_prefix(henosis::runtime::runtime_prelude())
+        .expect("C 产物没有以运行时前缀开头");
+    assert!(
+        user.contains("hi_header_get("),
+        "Header 的 get 没有落到 hi_header_get：\n{user}"
+    );
+    assert!(
+        !user.contains("hi_run_arena_release();"),
+        "只读 get 不该发 hi_run_arena_release()——标记误报了：\n{user}"
+    );
+    let ir = henosis::ir_to_llvm::compile(&mir).expect("LLVM 代码生成失败");
+    assert!(
+        ir.contains("call void @hi_header_get_ptr("),
+        "LLVM 的 Header.get 没有落到 @hi_header_get_ptr：\n{ir}"
+    );
+    assert!(
+        !ir.contains("@hi_run_arena_release"),
+        "只读 get 不该发 @hi_run_arena_release——标记误报了：\n{ir}"
+    );
 }
 
 /// 判「要不要链 `henosis-rt`」只看**用户代码段**（复核 P2 的回归）。

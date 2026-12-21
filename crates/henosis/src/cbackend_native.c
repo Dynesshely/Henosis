@@ -13,14 +13,17 @@
  *   - C 后端：作为 prelude 内嵌进生成的 .c（此时 hi_* 运行时类型已存在）；
  *   - LLVM 后端：单独编译成目标文件，与 cbackend_runtime.c 一起链接。
  *
- * **临时文本缓冲走运行边界 arena**（ADR 0040 P2 / issue #23）。正则的 findAll
- * 结果数组与每个匹配串、replace 的结果串、Json 的 display / serialize / indent /
- * 字符串载荷文本，都从 `hi_run_alloc` 分配，由 `main` 末尾的
- * `hi_run_arena_release()`（或 `atexit` 兜底）统一归还。这些指针是可自由复制的
- * `const char *`，运行时不掌握别名数量，**因此没有对应的 free**：arena 块交给
- * libc free 是堆损坏（块头会被当成用户数据），不是「多释放一次」。
- * 句柄（Regex / Json / Url / Header 的登记项、`hi_json_error`、记录实例）**不**走
- * arena，仍由 `hi_native_track` 登记、`atexit` 归还。
+ * **临时文本缓冲与 Header 的条目物化走运行边界 arena**（ADR 0040 P2 / issue #23）。
+ * 正则的 findAll 结果数组与每个匹配串、replace 的结果串、Json 的 display /
+ * serialize / indent / 字符串载荷文本，以及 Header 的 entries 指针数组（`with` /
+ * `set` 的复制与 `getAll` 的结果）、堆上的条目记录与小写头名，都从
+ * `hi_run_alloc` / `hi_run_calloc` 分配，由 `main` 末尾的 `hi_run_arena_release()`
+ * （或 `atexit` 兜底）统一归还。这些指针是可自由复制的 `const char *` / 数组，
+ * 运行时不掌握别名数量，**因此没有对应的 free**：arena 块交给 libc free 是堆损坏
+ * （块头会被当成用户数据），不是「多释放一次」。
+ * 句柄（Regex / Json / Url 的登记项、`hi_json_error`、记录实例）**不**走 arena，
+ * 仍由 `hi_native_track` 登记、`atexit` 归还；Header 没有句柄登记项，它只有上面
+ * 那批条目物化缓冲。
  */
 /* `offsetof`（`Header` 的条目字段偏移由生成侧传进来）需要它。 */
 #include <stddef.h>
@@ -68,6 +71,9 @@ int hi_text_equal(const char *a, const char *b);
  * 到程序结束统一归还」。与上面 `hi_print_*` 同一条理由必须在这里给原型：
  * LLVM 路线把两份运行时**分别编译**再链接，缺原型就是隐式声明（ISO C99 报错）。 */
 void *hi_run_alloc(hi_int size);
+/* 零初始化变体：Header 的条目记录（`hi_header_make_entry`）用。同一 arena、
+ * 同一条「失败即退出」的契约；单独编译时同样需要原型。 */
+void *hi_run_calloc(hi_int count, hi_int size);
 /* 不透明类型：C 侧只允许出现 hi_regex* / hi_json*，内存布局由 Rust 决定。 */
 typedef struct hi_regex hi_regex;
 typedef struct hi_json hi_json;
@@ -1434,6 +1440,13 @@ void hi_print_opt_tls_fields(int has, int verify_has, const char *verify,
  *
  * 条目按 0030 D4.2 的语义：保序、保重复，名字存小写、查值大小写不敏感。 */
 
+/* **条目物化走运行边界 arena**：entries 指针数组（`with` / `set` 的复制、
+ * `getAll` 的结果）、堆上的 `HeaderEntry` 记录与小写头名，全部从 `hi_run_alloc` /
+ * `hi_run_calloc` 分配。`Header` 是不可变值，这些指针会被复制 / 共享到任意作用域，
+ * 运行时不掌握别名数量——按 ADR 0040 P2 的口径活到程序结束、由边界统一归还。
+ * 它们**不**登记进 `hi_native_track`，所以也没有任何 `free` 路径（arena 块交给
+ * libc free 是堆损坏）。 */
+
 /* HTTP 头名的比较：**大小写不敏感**（`Content-Type` 与 `content-type` 是同一个头）。
  * 只做 ASCII 折叠——头名按 RFC 7230 是 ASCII token，非 ASCII 字节原样比。 */
 static int hi_header_name_eq(const char *a, const char *b) {
@@ -1491,7 +1504,7 @@ hi_slist hi_header_get_all(hi_rlist entries, hi_int name_off, hi_int value_off, 
     if (out.len == 0) {
         return out;
     }
-    out.items = (const char **)malloc(sizeof(const char *) * (size_t)out.len);
+    out.items = (const char **)hi_run_alloc((hi_int)(sizeof(const char *) * (size_t)out.len));
     hi_int at = 0;
     for (hi_int i = 0; i < entries.len; i++) {
         const void *entry = entries.items[i];
@@ -1508,7 +1521,7 @@ static void **hi_header_copy_items(hi_rlist entries, hi_int extra) {
     if (total == 0) {
         return NULL;
     }
-    void **items = (void **)malloc(sizeof(void *) * (size_t)total);
+    void **items = (void **)hi_run_alloc((hi_int)(sizeof(void *) * (size_t)total));
     for (hi_int i = 0; i < entries.len; i++) {
         items[i] = entries.items[i];
     }
@@ -1523,10 +1536,9 @@ static const char *hi_header_lower_name(const char *name) {
         return NULL;
     }
     size_t len = strlen(name);
-    char *lower = (char *)malloc(len + 1);
-    if (!lower) {
-        return name;
-    }
+    /* arena 分配失败会直接报错退出，所以这里没有 `malloc` 那种「退回原名」的分支
+     * （那条分支从来不是语义的一部分：它只把 OOM 变成大小写不敏感的比较失效）。 */
+    char *lower = (char *)hi_run_alloc((hi_int)(len + 1));
     for (size_t i = 0; i <= len; i++) {
         unsigned char c = (unsigned char)name[i];
         lower[i] = (char)((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
@@ -1537,10 +1549,7 @@ static const char *hi_header_lower_name(const char *name) {
 /* 堆上的一条 `HeaderEntry`（`{ name, value }` 两次指针，偏移由生成侧给）。 */
 static void *hi_header_make_entry(hi_int entry_size, hi_int name_off, hi_int value_off,
                                    const char *name, const char *value) {
-    char *entry = (char *)calloc(1, (size_t)entry_size);
-    if (!entry) {
-        return NULL;
-    }
+    char *entry = (char *)hi_run_calloc(1, entry_size);
     *(const char **)(entry + name_off) = hi_header_lower_name(name);
     *(const char **)(entry + value_off) = value;
     return entry;

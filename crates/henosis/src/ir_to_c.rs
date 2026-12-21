@@ -60,7 +60,9 @@ use crate::ir::{
 /// 生成代码里出现这些名字，就说明程序用过**运行边界 arena**：闭包环境
 /// （`hi_run_alloc`）、List / Cell / Map / record box 的载荷（ADR 0040 P2 前两步），
 /// 以及原生适配层的**临时文本缓冲**——正则 findAll / replace 的数组与字符串、
-/// Json 的 display / serialize / stringify / 字符串载荷（P2 第三步）。
+/// Json 的 display / serialize / stringify / 字符串载荷（P2 第三步），
+/// 以及 Header 的**条目物化**——`with` / `set` 复制的 entries 数组、`getAll` 的
+/// 结果数组、条目记录与小写头名（P2 第四步）。
 ///
 /// 判据落在**已发射的文本**上，与 `finish` 里 `ensure_runtime_for_emitted_types` 同一
 /// 思路：文本就是产物本身。这样不必维护「哪些 MIR 形状会分配」的清单——那种清单
@@ -69,7 +71,7 @@ use crate::ir::{
 ///
 /// 误判方向只会是「多发一条空转的释放」（例如只读列表的打印器也命中前缀）——
 /// 安全的一侧；不会漏掉真的分配。
-pub(crate) const RUN_ARENA_MARKERS: [&str; 20] = [
+pub(crate) const RUN_ARENA_MARKERS: [&str; 23] = [
     "hi_run_alloc(",
     "hi_run_calloc(",
     "hi_list_",
@@ -98,6 +100,15 @@ pub(crate) const RUN_ARENA_MARKERS: [&str; 20] = [
     "hi_json_str_text(",
     "hi_print_json_value(",
     "hi_print_json_result_fields(",
+    // ---- Header 的条目物化（`cbackend_native.c`）----
+    //
+    // `getAll` 的结果数组、`with` / `set` 复制的 entries 数组、条目记录与小写头名
+    // 都从 `hi_run_alloc` / `hi_run_calloc` 分配。C 后端调 `hi_header_get_all` /
+    // `hi_header_with` / `hi_header_set`，LLVM 调同族的 `_ptr` 变体；前缀同时覆盖
+    // 两者。`hi_header_get` / `_get_ptr` 不分配，故意不在表里。
+    "hi_header_get_all",
+    "hi_header_with",
+    "hi_header_set",
 ];
 
 /// n08：可空 Map 的已收载荷判决（C / LLVM / lower 共用同一张表）。
