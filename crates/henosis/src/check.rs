@@ -112,6 +112,12 @@ pub enum CheckCode {
     ReservedSyntax,
     /// `|>` 右侧不是合法的调用目标（ADR 0041）
     PipeTarget,
+    /// 语句位置**丢弃**了一个 `Result` 值（`Integer.parse("42")` 写完就走）
+    ///
+    /// 丢弃的 `Result` 会把 `Err` 静默吞掉：程序照常退出 0，错误再也看不到。
+    /// 语言没有 `unwrap()`，取载荷只有 `?` 与 `switch` 两条明路（0004「错误模型」），
+    /// 所以「有一个 Result 没人接」一定是写错了。
+    MustUse,
 }
 
 impl CheckCode {
@@ -151,6 +157,7 @@ impl CheckCode {
             CheckCode::IfBranchUnitValue => "E-IF-UNIT-VALUE",
             CheckCode::ReservedSyntax => "E-RESERVED",
             CheckCode::PipeTarget => "E-PIPE-TARGET",
+            CheckCode::MustUse => "E-MUST-USE",
         }
     }
 }
@@ -425,6 +432,9 @@ pub fn check(root: &Node, table: &SymbolTable) -> Vec<CheckError> {
     );
     errors.extend(question_errors);
     errors.extend(typing_check(root));
+    // 「Result 不许静默丢弃」：这一条是**语言规则**（0004 的错误模型只有 `?` 与
+    // `switch` 两条出口），不是风格提示，所以与其它编译期规则一起进同一个门。
+    errors.extend(must_use_errors(root));
     // 下降之前就必须跑完的规则（标识符混排 / 分区循环 / 返回类型标注）。
     // **判据只有 `pre_lower_errors` 这一处**：`lower_source` 入口与 `henosis build`
     // 都指向它，不在别处另抄一份。
@@ -435,6 +445,70 @@ pub fn check(root: &Node, table: &SymbolTable) -> Vec<CheckError> {
     // 判据与下降 / 解释器共用 `default_referencing_param`，文案共用 `default_param_message`。
     default_param_errors(root, &mut errors);
     errors
+}
+
+/// 「`Result` 不许静默丢弃」：语句位置的裸调用如果返回 `Result`，就必须被 `?` 传播、
+/// 被 `switch` 解构，或被 `let` 接住。
+///
+/// 判据只看**丢弃**的那一侧：语句块（`Block`）的最后一条语句是块尾值（函数返回值），
+/// 不是丢弃，所以整块跳过——`fn f() -> Result<…> { ok() }` 与 `Ok(x)` 作为分支体
+/// 照旧合法。保守取舍：`for` / `while` 体与语句位置 `if` 分支的「块尾」同样按块尾
+/// 放过；先把最典型的两处（顶层语句、块中非尾语句）钉住，宁可漏报也不误报。
+///
+/// 为什么是**编译错误**而不是警告：语言里取 `Result` 载荷只有 `?` 与 `switch`
+/// 两条明路（0004「错误模型」），丢掉一个 `Result` 等于把错误路径删掉——那是
+/// 语义改变，不是风格问题。`Integer.parse("42")` 一行写完曾被静默放行（实测 exit 0、无输出）。
+pub fn must_use_errors(root: &Node) -> Vec<CheckError> {
+    let env = collect_ty_env(root);
+    let mut errors = Vec::new();
+    walk_discarded(root, &env, &mut errors);
+    errors
+}
+
+fn walk_discarded(node: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
+    match node.kind {
+        // 块尾是这一块的**值**，不是丢弃：交给标注 / 返回类型那两条规则去判。
+        NodeKind::Block => {
+            let last = node.children.len().saturating_sub(1);
+            for (index, stmt) in node.children.iter().enumerate() {
+                if index != last {
+                    report_discarded(stmt, env, errors);
+                }
+                walk_discarded(stmt, env, errors);
+            }
+        }
+        // 模块顶层**没有**块尾值：每条语句的产物都是丢弃的（`Integer.parse("42")` 就写在这里）。
+        NodeKind::Module => {
+            for stmt in &node.children {
+                report_discarded(stmt, env, errors);
+                walk_discarded(stmt, env, errors);
+            }
+        }
+        _ => {
+            for child in &node.children {
+                walk_discarded(child, env, errors);
+            }
+        }
+    }
+}
+
+/// 一条语句是不是「丢弃了 Result」。
+fn report_discarded(stmt: &Node, env: &TyEnv, errors: &mut Vec<CheckError>) {
+    if stmt.kind != NodeKind::ExprStmt {
+        return;
+    }
+    let Some(value) = stmt.children.first() else {
+        return;
+    };
+    if !matches!(infer_vty(value, env), Vty::Result(_, _)) {
+        return;
+    }
+    errors.push(CheckError {
+        start: value.start,
+        end: value.end,
+        code: CheckCode::MustUse,
+        message: "这个表达式返回 Result，但结果被丢弃了：用 `?` 传播、用 `switch` 解构 Ok/Err，或先 `let` 接住再处理".to_string(),
+    });
 }
 
 /// 「默认值引用了形参」这条规则**只有一份判据**，三个执行体都调它。

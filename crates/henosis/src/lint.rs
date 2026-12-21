@@ -48,7 +48,9 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
             column: column_of(src, diag.start),
             length: diag.end.saturating_sub(diag.start).max(1),
             severity: Severity::Error,
-            code: "syntax",
+            // 错误码由 parser 给（`E-SYNTAX` / `E-UNKNOWN-KEYWORD`…），与 `check` /
+            // `run` / `build` 印的是同一个字符串——同一条规则只有一份命名。
+            code: diag.code,
             message: diag.message.clone(),
         });
     }
@@ -64,16 +66,17 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
     // 事实源是 check 的 Vty::Tuple 臂，lint 不再复制第二套规则（两层各报一遍
     // 同一条错，用户会在编辑器里看到两条重复的下划线）。
     for error in check::check(&parsed.root, &table) {
-        let byte = parsed
-            .tokens
-            .get(error.start)
-            .map(|t| t.start)
-            .unwrap_or(0);
+        // 位置走 `CheckError::byte_range`——token 下标 → 字节区间只有这一份换算，
+        // LSP 也用同一条。长度必须是**真实宽度**（以前固定 1 字符）：否则终端与
+        // `--json` 只能指出「从哪开始」，看不出错覆盖了多大范围。
+        let (start_byte, end_byte) = error.byte_range(&parsed.tokens);
         out.push(Diagnostic {
-            line: line_of(src, byte),
-            column: column_of(src, byte),
-            length: 1,
+            line: line_of(src, start_byte),
+            column: column_of(src, start_byte),
+            length: span_length(src, start_byte, end_byte),
             severity: Severity::Error,
+            // code 仍是聚合值 `check`：`lsp.rs` 靠它认出「lint 转手的粗粒度副本」，
+            // 丢弃后由 `check::check` 给出真实 code（`E-` 前缀）。改这个字符串要同步 lsp。
             code: "check",
             message: error.message,
         });
@@ -119,6 +122,11 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
     // `timeout` 是**上下文词**，只有紧跟 `parts` 且带冒号时才被 parser 认成超时预算。
     // 写错位置时 parser 不报错，而是把那一行当成**循环体**（`ExprStmt` fallback）——
     // 循环照跑、却没有任何超时保护。这类「看起来生效、实际没生效」必须给提示。
+    //
+    // 这条提示同时**豁免**同位置的语法兜底（见文末第 13 节）：那一行的兜底正是
+    // 「被当成循环体」的证据，0031 D6 定的处置是 Warning、不拒绝，所以不能再补一条
+    // Error——否则文档写的行为（循环照跑 + 一条警告）就被这条兜底推翻了。
+    let mut covered_by_timeout_warning: Vec<usize> = Vec::new();
     {
         /// `for` 后面第一条循环体语句（块或单语句，与 eval / check 同一取法）。
         fn first_body(node: &Node) -> Option<&Node> {
@@ -167,6 +175,7 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
         let mut misuses = Vec::new();
         walk_timeout_misuse(&parsed.root, src, &parsed.tokens, &mut misuses);
         for (token_index, message) in misuses {
+            covered_by_timeout_warning.push(token_index);
             let byte = parsed.tokens.get(token_index).map(|t| t.start).unwrap_or(0);
             out.push(Diagnostic {
                 line: line_of(src, byte),
@@ -538,6 +547,31 @@ pub fn lint_with_path(src: &str, path: Option<&std::path::Path>) -> Vec<Diagnost
                 message: "`|>` 右侧的空括号可以省略：写成 `x |> f` / `x |> List.distinct` 即可（语义相同）".into(),
             });
         }
+    }
+
+    // 13. 语法**兜底**（语法门的另一半）：`let x =` / 整条语句解析不出来 / `for` 头解析
+    //     不出来，这三类只记了计数与位置，**没有 diag**。以前 lint 只读 diags，于是这类
+    //     源码在编辑器里一条诊断都没有——`clas Foo { … }` 最典型（`check` / `run` 拒绝、
+    //     `lint` 全绿），`let x =` 加一行更是连 `run` 都能静默跑过。
+    //     判据与 `check` / `run` / `build` 完全同源：`parser::parse_gaps`。
+    //
+    //     放在**最后**而不是最前：同一处兜底可能已经有更具体的诊断（第 2.6 节的
+    //     `timeout:` 误用），那条是 Warning、也是 0031 D6 定的处置，不能被一条泛化的
+    //     兜底 Error 顶掉。
+    for gap in crate::parser::parse_gaps(src, &parsed) {
+        if covered_by_timeout_warning.contains(&gap.token) {
+            continue;
+        }
+        let byte = parsed.tokens.get(gap.token).map(|t| t.start).unwrap_or(0);
+        let end = parsed.tokens.get(gap.token).map(|t| t.end).unwrap_or(byte);
+        out.push(Diagnostic {
+            line: line_of(src, byte),
+            column: column_of(src, byte),
+            length: span_length(src, byte, end),
+            severity: Severity::Error,
+            code: gap.code,
+            message: format!("{}：{}", gap.message, gap.text),
+        });
     }
 
     out.sort_by_key(|d| (d.line, d.column));
@@ -1173,6 +1207,24 @@ pub fn column_of(src: &str, byte: usize) -> usize {
     src[line_start..byte.min(src.len())].chars().count() + 1
 }
 
+/// 一段字节区间在**这一行**上的字符宽度（`Diagnostic.length` 的单位是字符）。
+///
+/// 为什么不直接 `end - start`：字节差在含多字节字符（中文 / emoji）时会比字符数大，
+/// 编辑器里的下划线会画过头；跨行区间则截到行尾——一行以内的宽度才是编辑器要的。
+fn span_length(src: &str, start: usize, end: usize) -> usize {
+    let start = start.min(src.len());
+    let end = end.min(src.len()).max(start);
+    let line_start = src[..start].rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let line_end = src[start..]
+        .find('\n')
+        .map(|index| start + index)
+        .unwrap_or(src.len());
+    let visible_end = end.min(line_end);
+    let from = src[line_start..start].chars().count();
+    let to = src[line_start..visible_end].chars().count();
+    to.saturating_sub(from).max(1)
+}
+
 /// 供 LSP 复用的解析入口。
 pub fn analyze(src: &str) -> (Vec<Diagnostic>, Option<Node>, Option<SymbolTable>) {
     let diagnostics = lint(src);
@@ -1460,7 +1512,37 @@ mod tests {
     #[test]
     fn syntax_error_stops_further_checks() {
         let found = codes("fn {\n");
-        assert_eq!(found, vec!["syntax"]);
+        // 错误码来自 parser（`CODE_SYNTAX`），与 `check` / `run` / `build` 印的一致。
+        assert_eq!(found, vec!["E-SYNTAX"]);
+    }
+
+    /// 拼错的关键字必须**在 lint 里**报出来，而且是 Error。
+    ///
+    /// 回归背景：`fnn main() { print(1) }` 曾被 `looks_like_type_first_fn` 读成
+    /// 「返回类型 fnn 的函数」——lint 零诊断、`run` 还真的把 `main` 跑起来（打出 1）。
+    #[test]
+    fn misspelled_keyword_is_reported() {
+        let found = lint("fnn main() { print(1) }\n");
+        let diag = found
+            .iter()
+            .find(|d| d.code == "E-UNKNOWN-KEYWORD")
+            .unwrap_or_else(|| panic!("{found:?}"));
+        assert_eq!(diag.severity, Severity::Error);
+        assert_eq!((diag.line, diag.column), (1, 1));
+        assert!(diag.message.contains("fn"), "{diag:?}");
+    }
+
+    /// 语法兜底（没有 diag 的那一半）也必须报 Error：`let x =` 加一行就是这么静默的。
+    #[test]
+    fn parse_gaps_are_reported_as_errors() {
+        let found = lint("let x =\nprint(1)\n");
+        let diag = found
+            .iter()
+            .find(|d| d.code == "E-DECL-INITIALIZER")
+            .unwrap_or_else(|| panic!("{found:?}"));
+        assert_eq!(diag.severity, Severity::Error);
+        assert_eq!((diag.line, diag.column), (1, 1));
+        assert!(diag.message.contains("初值"), "{diag:?}");
     }
 
     /// 段修饰符（0038）：结构错误必须作为**错误**报出来。

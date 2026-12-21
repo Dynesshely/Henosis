@@ -1974,13 +1974,15 @@ fn reject_syntax_errors(src: &str, parsed: &henosis::parser::ParseResult) -> boo
         // 对同一份源码给出不同行号，正是这个错的证据。
         let byte = diag.start.min(src.len());
         let line = src[..byte].matches('\n').count() + 1;
-        eprintln!("{line}: 语法错误: {}", diag.message);
+        // 行号 + 稳定错误码 + 文案：三条命令（check / run / build）与 `lint`、LSP
+        // 报的是同一个 code（`parser::CODE_*`），不再各自拼一份。
+        eprintln!("{line}: 语法错误 [{}]: {}", diag.code, diag.message);
         rejected = true;
     }
     // 有 diag 时不再报兜底：语法树已经碎了，再报一条「兜底位置」只是噪声。
     if !rejected {
         if let Some(gap) = henosis::parser::first_parse_gap(src, parsed) {
-            eprintln!("{}: 语法错误: {}：{}", gap.line, gap.message, gap.text);
+            eprintln!("{}: 语法错误 [{}]: {}：{}", gap.line, gap.code, gap.message, gap.text);
             rejected = true;
         }
     }
@@ -2027,7 +2029,8 @@ fn print_check_error(
         .unwrap_or(0)
         .min(src.len());
     let line = src[..byte].matches('\n').count() + 1;
-    eprintln!("{line}: {}", error.message);
+    // 行号 + `E-` 错误码 + 文案。LLM / 脚本可以按码分诊，不必解析中文句子。
+    eprintln!("{line}: [{}] {}", error.code.as_str(), error.message);
 }
 
 fn run_stats(args: &[String]) -> ExitCode {

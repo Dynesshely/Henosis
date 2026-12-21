@@ -3,10 +3,22 @@
 
 use crate::lexer::{Token, TokenKind, lex};
 
+/// 解析诊断的**默认**错误码：语法本身不成立。
+///
+/// 与 `check::CheckCode::as_str` 是同一套 `E-` 命名（对外契约见
+/// `docs/ecosystem/lsp.md`）。`check` / `run` / `build` 的行前缀、`lint` 的 `[code]`
+/// 与 LSP 的 `Diagnostic.code` 都直接印这一个字符串，不再各自拼一份文案。
+pub const CODE_SYNTAX: &str = "E-SYNTAX";
+
+/// 语句开头那个词既不是关键字、也不是类型名（多半是拼错的关键字，`fnn` / `clas`）。
+pub const CODE_UNKNOWN_KEYWORD: &str = "E-UNKNOWN-KEYWORD";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diag {
     pub start: usize,
     pub end: usize,
+    /// 稳定错误码（`E-` 前缀）。**构造点必须显式给**：新增诊断忘了给码就编不过。
+    pub code: &'static str,
     pub message: String,
 }
 
@@ -159,6 +171,8 @@ pub struct ParseGap {
     pub line: usize,
     /// 该行源码（去首尾空白，最多 60 字）
     pub text: String,
+    /// 稳定错误码（`E-` 前缀），与 `check::CheckCode` 同一套命名。
+    pub code: &'static str,
     /// 给用户看的拒绝理由
     pub message: &'static str,
 }
@@ -173,6 +187,15 @@ pub const GAP_EXPRSTMT: &str = "这里还不支持的语法，整条语句会被
 /// `for_opaque` 的拒绝理由。
 pub const GAP_FOR: &str = "for 头解析不出来，循环结构会被静默跳过";
 
+/// `GAP_DECL` 的错误码：声明缺初值。
+pub const CODE_DECL_INITIALIZER: &str = "E-DECL-INITIALIZER";
+
+/// `GAP_EXPRSTMT` 的错误码：整条语句解析不出来（不支持的语法）。
+pub const CODE_STMT_UNSUPPORTED: &str = "E-STMT-UNSUPPORTED";
+
+/// `GAP_FOR` 的错误码：`for` 头解析不出来。
+pub const CODE_FOR_HEADER: &str = "E-FOR-HEADER";
+
 /// 每类兜底的**第一处**位置，按源码先后排序。
 ///
 /// 两类来源合在一起：
@@ -183,30 +206,33 @@ pub const GAP_FOR: &str = "for 头解析不出来，循环结构会被静默跳�
 /// 为什么必须两路都收：`exprstmt_fallback` 两头都命中（去重后只留一条），而
 /// `decl_fallback` 只有第 1 路能看见；反过来，某些空节点也可能没进计数。
 pub fn parse_gaps(src: &str, result: &ParseResult) -> Vec<ParseGap> {
-    let mut found: Vec<(usize, &'static str)> = Vec::new();
+    // (记号下标, 错误码, 拒绝理由)。同一处兜底可能被两条路命中，去重时留先入的那条
+    // （push 顺序 = 更具体的判据在前，见下），所以码也一起收进来。
+    let mut found: Vec<(usize, &'static str, &'static str)> = Vec::new();
     if let Some(token) = result.stats.decl_fallback_at {
-        found.push((token, GAP_DECL));
+        found.push((token, CODE_DECL_INITIALIZER, GAP_DECL));
     }
     if let Some(token) = result.stats.exprstmt_fallback_at {
-        found.push((token, GAP_EXPRSTMT));
+        found.push((token, CODE_STMT_UNSUPPORTED, GAP_EXPRSTMT));
     }
     if let Some(token) = result.stats.for_opaque_at {
-        found.push((token, GAP_FOR));
+        found.push((token, CODE_FOR_HEADER, GAP_FOR));
     }
     if let Some(token) = opaque_token(&result.root) {
-        found.push((token, GAP_EXPRSTMT));
+        found.push((token, CODE_STMT_UNSUPPORTED, GAP_EXPRSTMT));
     }
     // 记号下标就是源码顺序：词法器输出的记号本来就单调递增。
-    found.sort_by_key(|(token, _)| *token);
-    found.dedup_by_key(|(token, _)| *token);
+    found.sort_by_key(|(token, _, _)| *token);
+    found.dedup_by_key(|(token, _, _)| *token);
     found
         .into_iter()
-        .map(|(token, message)| {
+        .map(|(token, code, message)| {
             let byte = result.tokens.get(token).map(|t| t.start).unwrap_or(0);
             ParseGap {
                 token,
                 line: line_of_byte(src, byte),
                 text: line_text_at(src, byte),
+                code,
                 message,
             }
         })
@@ -323,6 +349,88 @@ fn then_rhs_is_statement(word: &str) -> bool {
         )
 }
 
+/// 这个词是不是语言关键字（含表达式层的 `return`）。
+///
+/// 与 `scan_type_at` / `looks_like_type_first_fn` 里那两处 `BLOCK_KEYWORDS … ||
+/// OTHER_KEYWORDS …` 的判据**故意分开**：`return` 不在 `OTHER_KEYWORDS` 里（它是
+/// 表达式层的一元词），改写那两处会改变类型扫描的口径。这里只服务于拼写提示。
+fn is_keyword(word: &str) -> bool {
+    word == "return"
+        || BLOCK_KEYWORDS.contains(&word)
+        || OTHER_KEYWORDS.contains(&word)
+}
+
+/// 语言里合法的小写类型名（`overload::type_of_name` 认得的那一批）。
+///
+/// 它们出现在类型位置是**正确**的（`string greet() => "x"` 实测能跑），
+/// 拼写提示必须放过：`none` 与 `on` 的编辑距离就是 2，不做这层豁免会把合法代码报成笔误。
+fn is_lowercase_type_alias(word: &str) -> bool {
+    matches!(
+        word,
+        "int"
+            | "integer"
+            | "bool"
+            | "boolean"
+            | "string"
+            | "text"
+            | "float"
+            | "number"
+            | "decimal"
+            | "none"
+            | "list"
+            | "map"
+            | "result"
+    )
+}
+
+/// 两个词的 Levenshtein 距离（拼写提示用；输入都很短，不做剪枝）。
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// 与 `word` 编辑距离最近的关键字（距离 ≤ `max`）。同样近时取更短的那个：
+/// `fnn` 既是 `fn` 的笔误也是 `function` 的笔误，用户想写的显然是短的。
+fn nearest_keyword(word: &str, max: usize) -> Option<&'static str> {
+    let mut best: Option<(&'static str, usize)> = None;
+    for candidate in BLOCK_KEYWORDS
+        .iter()
+        .copied()
+        .chain(OTHER_KEYWORDS.iter().copied())
+        .chain(std::iter::once("return"))
+    {
+        if candidate == word {
+            continue;
+        }
+        let distance = edit_distance(word, candidate);
+        if distance > max {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((existing, existing_distance)) => {
+                distance < existing_distance
+                    || (distance == existing_distance && candidate.len() < existing.len())
+            }
+        };
+        if better {
+            best = Some((candidate, distance));
+        }
+    }
+    best.map(|(candidate, _)| candidate)
+}
+
 /// 递归下降的嵌套上限。
 ///
 /// 深嵌套输入（`((((1))))`、几千层 `if` 块）在递归下降里会线性吃栈：
@@ -437,7 +545,12 @@ impl<'a> Parser<'a> {
 
     fn diag(&mut self, message: impl Into<String>) {
         let t = &self.tokens[self.pos.min(self.tokens.len() - 1)];
-        self.diags.push(Diag { start: t.start, end: t.end, message: message.into() });
+        self.diags.push(Diag {
+            start: t.start,
+            end: t.end,
+            code: CODE_SYNTAX,
+            message: message.into(),
+        });
     }
 
     /// 诊断挂在**指定 token** 上，而不是「当前位置」。
@@ -448,7 +561,12 @@ impl<'a> Parser<'a> {
     /// 行号因此多算一行（源码 `for\n` 的第 1 行报成第 2 行）。
     fn diag_at(&mut self, index: usize, message: impl Into<String>) {
         let t = &self.tokens[index.min(self.tokens.len().saturating_sub(1))];
-        self.diags.push(Diag { start: t.start, end: t.end, message: message.into() });
+        self.diags.push(Diag {
+            start: t.start,
+            end: t.end,
+            code: CODE_SYNTAX,
+            message: message.into(),
+        });
     }
 
     /// 递归下降的深度闸门。返回 false 表示已到上限：调用方必须走回退路径
@@ -461,6 +579,7 @@ impl<'a> Parser<'a> {
                 self.depth_diag = Some(Diag {
                     start: token.start,
                     end: token.end,
+                    code: CODE_SYNTAX,
                     message: format!("嵌套过深：超过 {MAX_DEPTH} 层，已从该处起按不透明区间收尾"),
                 });
             }
@@ -615,6 +734,15 @@ impl<'a> Parser<'a> {
         if first == "on" && self.text_at(self.pos + 1) == "fail" { return Some(self.parse_on_fail(start)); }
         if BLOCK_KEYWORDS.contains(&first) { return Some(self.parse_block_stmt(start, kind_for(first))); }
         if matches!(first, "for" | "while" | "if" | "switch") { return Some(self.parse_control(start, first)); }
+        // 拼错的关键字（`fnn main() { … }` / `clas Foo { … }`）。
+        //
+        // **必须在 `looks_like_type_first_fn` 之前判**：`fnn` 既不是关键字、又能按类型
+        // 语法读成「返回类型 fnn」，于是类型前置函数那条判据会把它收下——树完全正常、
+        // lint 零诊断，`run` 还会真的把 `main` 跑起来（实测 `fnn main(){print(1)}` 打出 1）。
+        // `clas Foo {` 走的是表达式语句兜底：`check` / `run` 拒绝，但 lint 一条诊断都没有。
+        if let Some(diag) = self.misspelled_keyword() {
+            self.diags.push(diag);
+        }
         if self.looks_like_type_first_fn() {
             return Some(self.parse_block_stmt(start, NodeKind::Fn));
         }
@@ -655,6 +783,7 @@ impl<'a> Parser<'a> {
             self.diags.push(Diag {
                 start: at,
                 end: at,
+                code: CODE_SYNTAX,
                 message: "when 不能用在声明上（名字的作用域会跟着 if 跑），请改写为 if".into(),
             });
             return Some(stmt);
@@ -667,6 +796,7 @@ impl<'a> Parser<'a> {
             self.diags.push(Diag {
                 start: at,
                 end: at,
+                code: CODE_SYNTAX,
                 message: "when 不能连续使用，嵌套条件请写成嵌套 if".into(),
             });
         }
@@ -705,6 +835,7 @@ impl<'a> Parser<'a> {
                 self.diags.push(Diag {
                     start: at,
                     end: at,
+                    code: CODE_SYNTAX,
                     message: "元组解构的显式类型标注尚未支持（见 0004「元组」）：\
 写 let (a, b) = …，类型由右侧元组逐元素决定"
                         .into(),
@@ -738,14 +869,28 @@ impl<'a> Parser<'a> {
             // 声明右侧的 `then` **归语句层**：`let v = a then b` 读作 `{ let v = a; b }`，
             // 即先把 v 定为 a，再把 b 当后续语句执行（v 的作用域就是这一对，见 0028 二）。
             // 要在声明里写表达式序列，用括号：`let v = (a then b)`。
-            match self.try_parse_expr() {
-                Some(expr) => children.push(expr),
-                None => {
-                    // 结构还在（名字、类型都可能已经收下），只有初值缺了一块：
-                    // 树形判据看不见，位置必须跟计数一起记，否则消费者无从定位。
-                    self.stats.decl_fallback += 1;
-                    self.stats.decl_fallback_at.get_or_insert(start);
-                    self.consume_expression_until_line_end();
+            // 空初值：`let x =` / `var x: Integer =` 后面直接是换行、文件结尾或 `}`。
+            //
+            // 必须先看一眼再解析：`try_parse_expr` 会**跨过换行**去抓下一行的表达式，
+            // 于是 `let x =` 把下面那条语句整个吞成初值——实测
+            // `let x =` + 换行 + `print(1)` 在 `run` 下静默打出 1，lint 也只报一条 unused。
+            // 合法写法不会踩这条闸门：多行初值总是从 `[` / `(` / 表达式首词开始，
+            // 不以一个裸换行开头（formatter 的产物同理）。
+            if matches!(self.kind(), TokenKind::Newline | TokenKind::Eof) || self.at_punct("}") {
+                // 结构与 `try_parse_expr` 失败那条路完全一致：只记计数与位置，
+                // 语法门（`check` / `run` / `build` / `lint`）据此拒绝。
+                self.stats.decl_fallback += 1;
+                self.stats.decl_fallback_at.get_or_insert(start);
+            } else {
+                match self.try_parse_expr() {
+                    Some(expr) => children.push(expr),
+                    None => {
+                        // 结构还在（名字、类型都可能已经收下），只有初值缺了一块：
+                        // 树形判据看不见，位置必须跟计数一起记，否则消费者无从定位。
+                        self.stats.decl_fallback += 1;
+                        self.stats.decl_fallback_at.get_or_insert(start);
+                        self.consume_expression_until_line_end();
+                    }
                 }
             }
         }
@@ -1181,6 +1326,7 @@ impl<'a> Parser<'a> {
                                 self.diags.push(Diag {
                                     start: t.start,
                                     end: t.end,
+                                    code: CODE_SYNTAX,
                                     message: "else if 缺少分支体（需要 { … } 或 then 后的语句）".into(),
                                 });
                             }
@@ -2169,6 +2315,84 @@ impl<'a> Parser<'a> {
         self.skip_newlines();
     }
 
+    /// 语句开头「像声明、其实拼错的关键字」的诊断（`fnn main() { … }` / `clas Foo { … }`）。
+    ///
+    /// 判据要**同时**满足三条，缺一不可：
+    ///
+    /// 1. 首词是小写开头的标识符，既不是关键字、也不是合法的小写类型别名
+    ///    （`int` / `string` / `list` 之类出现在类型位置是**正确**的，见
+    ///    `overload::type_of_name`）；
+    /// 2. 后面紧跟「一个标识符 +（可选的实参表）+ `{` / `=>`」——声明头的基本形状；
+    /// 3. 首词与某个关键字的编辑距离 ≤ 2（拼写提示的门槛）。
+    ///
+    /// 三条合起来把普通表达式语句挡在外面：`foo()`、`x + 1`、`xs.map(f)` 在第 1 或
+    /// 第 2 条就不成立；`form(x)` 这种「用户自己的名字 + 调用」也过不了形状要求
+    /// （`form` 后面是 `(` 而不是标识符）。
+    ///
+    /// 为什么要**单独**报，而不是等它自然失败：
+    ///
+    /// - `fnn main() { … }` 会被 [`Self::looks_like_type_first_fn`] 当成「返回类型 fnn 的
+    ///   函数」收下，树完全正常、lint 零诊断，`run` 还会真的把 `main` 跑起来；
+    /// - `clas Foo { … }` 退化成表达式语句兜底（`E-STMT-UNSUPPORTED`）：`check` / `run`
+    ///   会拒绝，但文案是「这里还不支持的语法」，用户看不出自己少打了一个 `s`。
+    fn misspelled_keyword(&self) -> Option<Diag> {
+        if self.kind() != TokenKind::Ident {
+            return None;
+        }
+        let word = self.text();
+        if is_keyword(word) || is_lowercase_type_alias(word) {
+            return None;
+        }
+        if !word.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+            return None;
+        }
+        // 第 2 条：`Word Name …`
+        if self.kind_at(self.pos + 1) != TokenKind::Ident {
+            return None;
+        }
+        let after_name = self.pos + 2;
+        let body = if self.text_at(after_name) == "(" {
+            self.matching_rparen(after_name)?
+        } else {
+            after_name
+        };
+        if !matches!(self.text_at(body), "{" | "=>") {
+            return None;
+        }
+        // 第 3 条：离某个关键字足够近。
+        let suggestion = nearest_keyword(word, 2)?;
+        let token = self.tokens.get(self.pos)?;
+        Some(Diag {
+            start: token.start,
+            end: token.end,
+            code: CODE_UNKNOWN_KEYWORD,
+            message: format!("`{word}` 不是关键字：这里看起来是要写声明。是不是想写 `{suggestion}`？"),
+        })
+    }
+
+    /// 与 `open`（指向 `(`）配对的 `)` **之后**那个下标。越界或撞到 EOF 返回 None。
+    fn matching_rparen(&self, open: usize) -> Option<usize> {
+        let mut depth = 0i32;
+        let mut i = open;
+        while i < self.tokens.len() {
+            match self.text_at(i) {
+                "(" => depth += 1,
+                ")" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                _ => {}
+            }
+            if self.kind_at(i) == TokenKind::Eof {
+                return None;
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// 类型前置函数声明：Type FnName(params) 后接 { 或 =>（ADR 0039 的姊妹条目见 0028）。
     ///
     /// 判据分三段，**每一段都必须成立**：
@@ -2498,6 +2722,7 @@ impl<'a> Parser<'a> {
                 self.bang_diag = Some(Diag {
                     start: t.start,
                     end: t.end,
+                    code: CODE_SYNTAX,
                     message: "这个语言用 `not` 表示逻辑取反，没有 `!`".into(),
                 });
             }
