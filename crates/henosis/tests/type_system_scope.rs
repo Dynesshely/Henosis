@@ -414,3 +414,198 @@ fn rhs_writes_other_variables_keep_outer_target_narrowing() {
         );
     }
 }
+
+/// 0.2 增量：`??` **只在兜底值本身非空时**才剥掉可空。
+///
+/// 左值可空的 `a ?? b` 在 `a` 为 null 时交出的是**兜底值本身**；`a ?? null`
+/// 交出的就是 null。以前这里无条件取左值载荷，等于替代码保证了一个它没有保证
+/// 的性质——`let c: Integer = a ?? b` 能编过，运行期 `c` 是 null（`check` 放过、
+/// `run` 打出 null，或随后在 `+` 上炸掉）。现在兜底值可空 / 为 null 时结果保持
+/// 可空，let 标注、返回标注、实参、算术四个消费点都按既有规则报出来。
+#[test]
+fn coalesce_with_nullable_or_null_fallback_stays_nullable() {
+    let cases = [
+        // 兜底值也是 `Integer?`：a 为 null 时 c 就是 b，可能为 null
+        (
+            "let a: Integer? = 1\nlet b: Integer? = 2\nlet c: Integer = a ?? b\nprint(c)\n",
+            CheckCode::AnnotationMismatch,
+        ),
+        // 兜底值直接写 null
+        (
+            "let a: Integer? = 1\nlet c: Integer = a ?? null\nprint(c)\n",
+            CheckCode::AnnotationMismatch,
+        ),
+        // 文本载荷同样要保持可空
+        (
+            "let a: Text? = \"x\"\nlet b: Text? = \"y\"\nlet c: Text = a ?? b\nprint(c)\n",
+            CheckCode::AnnotationMismatch,
+        ),
+        // 容器载荷：List<T>? 与 Map<K, V>? 同一条规则
+        (
+            "let a: List<Integer>? = null\nlet b: List<Integer>? = []\nlet c: List<Integer> = a ?? b\nprint(c)\n",
+            CheckCode::AnnotationMismatch,
+        ),
+        (
+            "let m: Map<Text, Integer>? = null\nlet n: Map<Text, Integer>? = {}\nlet o: Map<Text, Integer> = m ?? n\nprint(o)\n",
+            CheckCode::AnnotationMismatch,
+        ),
+        // 记录字段也可空：`r.n ?? b` 同样不能替调用方保证非空
+        (
+            "record R { n: Integer? }\nlet r = R(n: null)\nlet b: Integer? = 2\nlet c: Integer = r.n ?? b\nprint(c)\n",
+            CheckCode::AnnotationMismatch,
+        ),
+        // 链式：前一段剥掉了可空，末段兜底又是 null，整体仍可空
+        (
+            "let a: Integer? = 1\nlet b: Integer? = 2\nlet c: Integer = a ?? b ?? null\nprint(c)\n",
+            CheckCode::AnnotationMismatch,
+        ),
+        // 返回位置：尾表达式
+        (
+            "fn pick(a: Integer?, b: Integer?) -> Integer {\n    a ?? b\n}\nprint(pick(1, 2))\n",
+            CheckCode::ReturnMismatch,
+        ),
+        // 返回位置：显式 return
+        (
+            "fn wrap(a: Integer?) -> Integer {\n    return a ?? null\n}\nprint(wrap(1))\n",
+            CheckCode::ReturnMismatch,
+        ),
+        // 实参位置
+        (
+            "fn take(x: Integer) -> Integer => x\nfn f(a: Integer?, b: Integer?) -> Integer {\n    take(a ?? b)\n}\nprint(f(1, 2))\n",
+            CheckCode::ArgTypeMismatch,
+        ),
+        // 算术位置：结果仍可空，既有可空操作数规则继续生效
+        (
+            "let a: Integer? = 1\nlet b: Integer? = 2\nprint((a ?? b) + 1)\n",
+            CheckCode::NullableOperand,
+        ),
+        (
+            "let a: Integer? = 1\nvar total: Integer = 0\ntotal += a ?? null\nprint(total)\n",
+            CheckCode::NullableOperand,
+        ),
+    ];
+    for (src, code) in cases {
+        let found = errors(src);
+        assert!(
+            found.iter().any(|e| e.code == code),
+            "?? 的兜底值可空时结果仍须可空，这里应报 {code:?} in {src:?}: {found:?}"
+        );
+    }
+}
+
+/// 正例：兜底值确定非空时 `??` 仍然剥掉可空——这是 0024 第二阶段承诺的用法。
+/// 判空窄化后的兜底、嵌套 `??`、以非空值结尾的链、非空调用结果、`null` 字面量
+/// 作左值都放行；`print` / 插值位置的 `a ?? b` 不落在任何标注位置，也不能误报。
+/// 左值确定非空时 `??` 短路取左（右值不求值），因此结果按左值判、右值是否可空无关。
+#[test]
+fn coalesce_with_nonnullable_fallback_stays_nonnull() {
+    let cases = [
+        "let a: Integer? = null\nlet b: Integer = 1\nlet c: Integer = a ?? b\nprint(c)\n",
+        "let a: Integer? = null\nlet c: Integer = a ?? 0\nprint(c)\n",
+        "let a: Integer? = null\nlet b: Integer? = 1\nif b != null {\n    let c: Integer = a ?? b\n    print(c)\n}\n",
+        "let a: Integer? = null\nlet b: Integer? = 1\nlet c: Integer? = a ?? b\nprint(c)\n",
+        "let a: Integer? = null\nlet b: Integer? = 1\nlet c: Integer = a ?? (b ?? 0)\nprint(c)\n",
+        "let a: Integer? = null\nlet b: Integer? = 1\nlet c: Integer = a ?? b ?? 0\nprint(c)\n",
+        "let m: Map<Text, Integer> = { \"a\": 1 }\nlet v: Integer = m.get(\"a\") ?? 0\nprint(v)\n",
+        "let e: List<Text>? = null\nprint(e ?? [])\nlet xs: List<Text> = e ?? [\"z\"]\nprint(xs)\n",
+        "let x = null\nlet y: Integer = x ?? 7\nprint(y)\n",
+        "fn f(a: Integer?) -> Integer? => a ?? null\nprint(f(1) ?? 0)\n",
+        "fn f(a: Integer?, b: Integer?) -> Integer {\n    if b != null {\n        return a ?? b\n    }\n    0\n}\nprint(f(1, 2))\n",
+        "let a: Integer? = null\nlet b: Integer? = 1\nprint(a ?? b)\n",
+        "let a: Integer? = null\nlet b: Integer? = 1\nprint(\"v={a ?? b}\")\n",
+        // 左值确定非空：右值从不求值，`5 ?? a`（a 可空）的结果就是 5
+        "let a: Integer? = 1\nlet c: Integer = 5 ?? a\nprint(c)\n",
+        "let a: Text? = \"x\"\nlet c: Text = \"v\" ?? a\nprint(c)\n",
+        // 左值是 `null` 字面量：结果就是兜底值，兜底非空即非空
+        "let s: Text = null ?? \"x\"\nprint(s)\n",
+    ];
+    for src in cases {
+        let found = errors(src);
+        assert!(
+            found.is_empty(),
+            "兜底值非空 / 已判空窄化 / 不落在标注位置时不得报错 in {src:?}: {found:?}"
+        );
+    }
+}
+
+/// `??` 的结果类型跟着**它实际交出的那个值**走：
+/// - 左值是 `null` 字面量 → 结果就是兜底值（兜底可空时结果仍可空）；
+/// - 左值确定非空 → 运行期短路取左、右值根本不求值，结果按左值判；
+///   以前这里一律返回右值类型，`5 ?? a`（a 可空）会被推导成可空、在标注上误报。
+#[test]
+fn coalesce_type_follows_the_value_it_actually_yields() {
+    let cases = [
+        (
+            "let a: Integer? = 1\nlet c: Integer = null ?? a\nprint(c)\n",
+            CheckCode::AnnotationMismatch,
+        ),
+        (
+            "let n: Integer = \"a\" ?? 1\nprint(n)\n",
+            CheckCode::AnnotationMismatch,
+        ),
+        (
+            "let a: Text? = \"x\"\nlet n: Integer = \"v\" ?? a\nprint(n)\n",
+            CheckCode::AnnotationMismatch,
+        ),
+    ];
+    for (src, code) in cases {
+        let found = errors(src);
+        assert!(
+            found.iter().any(|e| e.code == code),
+            "?? 的结果按它实际交出的值判，这里应报 {code:?} in {src:?}: {found:?}"
+        );
+    }
+}
+
+/// 复核 R1：可空**只影响空值**，里面那层仍按普通子类型放宽。
+///
+/// `Integer?` 当 `Number?` 用、`C?` 当 `I?` 用都是合法的（与 `Integer` 当 `Number` 用同一条规则）；
+/// `a ?? b`（两侧都 `Integer?`）落在 `Number?` 的 let / 实参 / 返回位置时不该被误报。
+/// 以前 `(Nullable(_), _) => false` 排在「expected 可空」那条之前，整类放宽都被挡掉，
+/// 于是 `let n: Number? = a ?? b` 报「初值是 Integer?」。
+#[test]
+fn nullable_widening_matches_the_payload_widening() {
+    let positives = [
+        // 本项的三个消费点：let 标注、实参、返回
+        "let a: Integer? = 1\nlet b: Integer? = 2\nlet n: Number? = a ?? b\nprint(n)\n",
+        "fn take(x: Number?) -> Number? => x\nfn f(a: Integer?, b: Integer?) -> Number? {\n    take(a ?? b)\n}\nprint(f(1, 2))\n",
+        "fn f(a: Integer?, b: Integer?) -> Number? {\n    a ?? b\n}\nprint(f(1, 2))\n",
+        // 同一类放宽不只发生在 `??` 上：可空值本身也要能放宽
+        "let a: Integer? = 1\nlet n: Number? = a\nprint(n)\n",
+        "let a: List<Integer>? = null\nlet xs: List<Number>? = a\nprint(xs)\n",
+        // 具名类型沿 implements 放宽（可空不改变这条规则）
+        "interface I { }\nclass C implements I { }\nlet c: C? = C()\nlet i: I? = c\nprint(i)\n",
+    ];
+    for src in positives {
+        let found = errors(src);
+        assert!(
+            found.is_empty(),
+            "可空载荷的放宽（Integer? → Number?、C? → I?）不得被误报 in {src:?}: {found:?}"
+        );
+    }
+
+    let negatives = [
+        // expected 非可空：可空值仍然不能当非空用（这条判据不能被上一条吃掉）
+        (
+            "let a: Integer? = 1\nlet b: Integer? = 2\nlet n: Number = a ?? b\nprint(n)\n",
+            CheckCode::AnnotationMismatch,
+        ),
+        // 放宽是单向的：Number? 不能当 Integer? 用
+        (
+            "let d: Number? = 1.5\nlet n: Integer? = d\nprint(n)\n",
+            CheckCode::AnnotationMismatch,
+        ),
+        // 载荷类型不同：Integer? 不能当 Text? 用
+        (
+            "let a: Integer? = 1\nlet b: Integer? = 2\nlet n: Text? = a ?? b\nprint(n)\n",
+            CheckCode::AnnotationMismatch,
+        ),
+    ];
+    for (src, code) in negatives {
+        let found = errors(src);
+        assert!(
+            found.iter().any(|e| e.code == code),
+            "可空放宽之后，非空位置 / 反向 / 不同载荷仍须报 {code:?} in {src:?}: {found:?}"
+        );
+    }
+}

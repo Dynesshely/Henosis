@@ -2979,6 +2979,11 @@ fn is_sub_vty(actual: &Vty, expected: &Vty, env: &TyEnv) -> bool {
         (_, Vty::Named(name)) if name == "Error" => true,
         // null 字面量可以给任何可空类型
         (Vty::NoneTy, Vty::Nullable(_)) => true,
+        // 两侧都可空：可空只表示「可能没有」，里面那层仍按普通子类型判。
+        // `Integer?` 当 `Number?` 用、`C?` 当 `I?` 用都是合法的——与 `Integer` 当 `Number`
+        // 用同一条放宽规则；否则 `let n: Number? = a ?? b`（a/b 都是 `Integer?`）会被误报。
+        // 这条必须排在下一行「可空不能当非空用」之前：那条判的是 expected **非可空** 的情形。
+        (Vty::Nullable(a), Vty::Nullable(b)) => is_sub_vty(a, b, env),
         // 可能为 null 的值不能当成非空用——这是本阶段最想要的那类错误
         (Vty::Nullable(_), _) => false,
         (actual, Vty::Nullable(b)) => is_sub_vty(actual, b, env),
@@ -3917,16 +3922,36 @@ fn infer_vty(node: &Node, env: &TyEnv) -> Vty {
                         .get(1)
                         .map(|c| infer_vty(c, env))
                         .unwrap_or(Vty::Unknown);
-                    // ?? 的结果一定非空：左值可空就取里面那个
+                    // ?? 剥掉可空——**前提是兜底值本身非空**。
+                    //
+                    // 左值可空时，运行期在左值为 null 的那一刻交出的是**兜底值**：
+                    // `a ?? null` 得到 null，`a ?? b`（b 也是 `T?`）得到 b 本身。
+                    // 以前这里无条件取左值载荷，等于替代码保证了一个它没有保证的
+                    // 性质——下游的 let 标注 / 返回标注 / 实参 / 算术全部因此漏报
+                    // （`let c: Integer = a ?? b` 能编过，运行期 c 是 null）。
+                    // 因此兜底值仍是可空（或就是 null 字面量）时，结果保持可空。
+                    //
+                    // 右侧**非空但与载荷不相容**（`Integer? ?? Text`）不在这里判：
+                    // 结果是一个本阶段无法表达的联合，报错需要先定 join 口径
+                    // （见 type-next3 报告「边界」），这里只修正可空性这一条确定事实。
                     match left {
                         Vty::Nullable(inner) => {
-                            if inner.is_known() {
-                                *inner
-                            } else {
+                            if !inner.is_known() {
                                 right
+                            } else if matches!(&right, Vty::NoneTy | Vty::Nullable(_)) {
+                                Vty::Nullable(inner)
+                            } else {
+                                *inner
                             }
                         }
-                        _ => right,
+                        // 左边的 `null` 字面量与推不出来的左值：结果只能是兜底值。
+                        Vty::NoneTy | Vty::Unknown => right,
+                        // 左值确定非空：`??` 在运行期直接取左、**右值根本不求值**
+                        // （ir_to_c 的「非可选就取左」分支与解释器同一短路口径）。
+                        // 以前这里一律返回右值类型，于是 `5 ?? a`（a: Integer?）被推导成
+                        // 可空、在 let 标注 / 返回 / 实参位置误报——那是本次顺带修掉的
+                        // 既有误报，不是新规则。
+                        concrete => concrete,
                     }
                 }
                 "+" | "-" | "*" | "/" | "%" => {

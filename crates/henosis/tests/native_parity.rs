@@ -7089,6 +7089,36 @@ fn optional_map_coalesce_is_short_circuit_three_way() {
     );
 }
 
+/// R2（type-next3）：`??` 左侧**不是可选值**时退化成「直接取左」，右值不求值。
+///
+/// 以前 LLVM 侧对这种形状报「`??` 只支持可选值（左值的类型是 i64）」：C 侧走
+/// `ir_to_c.rs` 的「非可选就取左」，同一行程序一条腿编不过、另一条腿正常。
+/// 这里同时钉住语义（取左）与短路（`5 ?? noisy()` 不能打出 noise）。
+const NON_OPTIONAL_LEFT_COALESCE: &str = r#"fn noisy() -> Integer? {
+    print("noise")
+    return null
+}
+let a: Integer? = 1
+print(5 ?? a)
+let b: Integer? = null
+print(5 ?? b)
+print(5 ?? noisy())
+let c: Integer = 5 ?? a
+print(c)
+let t: Text? = "x"
+print("v" ?? t)
+"#;
+
+#[test]
+fn non_optional_left_coalesce_is_short_circuit_three_way() {
+    let expected = henosis::eval::run(NON_OPTIONAL_LEFT_COALESCE).expect("解释器执行失败");
+    assert_eq!(
+        expected, "5\n5\n5\n5\nv\n",
+        "非可选左值 `??`（取左、右值不求值）的解释器基准变了"
+    );
+    run_three_way("non-optional-left-coalesce", NON_OPTIONAL_LEFT_COALESCE);
+}
+
 /// n08：空 Map 回退 / 可空变量重赋值 / 类字段方法。
 const OPTIONAL_MAP_EMPTY_FALLBACK_AND_CLASS: &str = r#"let e: Map<Text, Text>? = null
 print(e ?? {})

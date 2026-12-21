@@ -4670,6 +4670,24 @@ impl<'a> Generator<'a> {
             {
                 return self.emit_coalesce_optional_scalar(left_code, &left_ty, right);
             }
+            // 左值不是可选值：`??` 退化成「非空值直接取左」，**右值不求值**
+            // （与 `ir_to_c.rs:4346-4349` 的「非可选就取左」同一结论；解释器的
+            // `Binary "??"` 分支也是同一条短路）。
+            //
+            // 必须在这里分流，不能落到下面的通用路径：`emit_value(right)` 会把 fallback
+            // 的副作用也执行一遍（`5 ?? noisy()` 会多打一行），而 `emit_coalesce` 对
+            // 非可选左值只会报「`??` 只支持可选值」——`5 ?? a`（a: Integer?）整条编不过。
+            //
+            // 例外：
+            // - `%hi_json*` 是**裸指针表示的可空值**（缺席 = 空指针），必须走后面的
+            //   `select`，不能按「非空值」取左；
+            // - `null` 字面量的求值类型是 `null`，它是缺失本身而不是非空值：解释器在这里
+            //   取右值，两个后端都还不支持。保持原有明确报错，不按「非空值」放过。
+            let optional_left =
+                Self::optional_parts(&left_ty).is_some() || left_ty == "%hi_opt_obj";
+            if !optional_left && left_ty != "%hi_json*" && left_ty != "null" {
+                return Ok((left_code, left_ty));
+            }
         }
         let (mut right_code, mut right_ty) = self.emit_value(right)?;
         // n01：可空列表与非空同类列表比较（`b.xs == [1, 2]`）：把非空一侧
