@@ -1736,6 +1736,23 @@ fn build_wasm(
         );
         return ExitCode::from(1);
     };
+    // ---- Bytes 闸门（ADR 0044 + docs/l4-wasm-plan.md 第九节）----
+    //
+    // Bytes 的运行时入口只在原生那份前缀里（`cbackend_runtime.c`），`wasm_runtime.c` 没有。
+    // 不拦的话产物会一路走到 clang，报出来的是「call to undeclared function
+    // 'hi_print_bytes'」这种半坏路径；这里给稳定码，且**排在 `wasm_unsupported` 之前**，
+    // 免得被那张通用特性表用别的说法盖过去。
+    //
+    // 判据与 `wasm_unsupported` 同一套手法（按生成的 C 里的符号特征认特性）：MIR 层面认不全
+    // ——`print(b"hi")` 的字节串字面量根本不落槽，`ir_to_c::reject_bytes_for_llvm` 只看声明
+    // 事实就会漏掉它；而只要程序用上 Bytes，**剥离运行时前缀之后**的用户代码段就必然出现
+    // `hi_bytes`（类型名 / `hi_bytes_from_static` / `hi_print_bytes`）。
+    if user_code.contains("hi_bytes") {
+        eprintln!(
+            "E-BYTES-TARGET：--target=wasm 第一期还没有 Bytes（Bytes 的运行时只在原生的 cbackend_runtime.c 里，wasm_runtime.c 没有对应入口）。用解释器运行，或去掉 --target=wasm 编原生目标"
+        );
+        return ExitCode::from(1);
+    }
     if let Some(message) = wasm_unsupported(user_code) {
         eprintln!("{message}");
         return ExitCode::from(1);

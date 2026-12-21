@@ -171,8 +171,9 @@ impl ValueKind {
 /// 与 `ir_to_c::compile` 同签名：失败返回可读的中文原因，**不静默降级**。
 pub fn compile(mir: &Mir) -> Result<String, String> {
     crate::ir_to_c::reject_unsupported_nullable_containers(mir)?;
-    // ADR 0044 P0：LLVM 侧不发射 Bytes，遇到即用 E-BYTES-TARGET 明确拒绝（绝不发半坏的产物）
-    crate::ir_to_c::reject_bytes_for_llvm(mir)?;
+    // ADR 0044：只拒绝「尚未有表示」的 Bytes 形状（Bytes?/Result/List/Map）；
+    // 裸 Ty::Bytes 现在有 %hi_bytes 表示，放行。
+    reject_unsupported_bytes_shapes(mir)?;
     let mut generator = Generator::new(mir);
     generator.emit_module()?;
     Ok(generator.finish())
@@ -189,11 +190,81 @@ pub fn compile(mir: &Mir) -> Result<String, String> {
 /// 模块在**两条路径**上都多出 `@hi_run_alloc` / `@hi_run_arena_release`（ADR 0040 P2）。
 pub fn compile_with_mem_probe(mir: &Mir) -> Result<String, String> {
     crate::ir_to_c::reject_unsupported_nullable_containers(mir)?;
-    crate::ir_to_c::reject_bytes_for_llvm(mir)?;
+    reject_unsupported_bytes_shapes(mir)?;
     let mut generator = Generator::new(mir);
     generator.mem_probe = true;
     generator.emit_module()?;
     Ok(generator.finish())
+}
+
+/// ADR 0044 的 LLVM 闸门：裸 `Bytes`（槽 / 形参 / 返回 / 字段 / 字面量）已可用，
+/// 但仍没有原生表示的嵌套形状继续用稳定码 `E-BYTES-TARGET` 明确拒绝：
+/// `Bytes?` / `Result<Bytes, _>` / `List<Bytes>` / `Map<_, Bytes>`（任意深度）。
+///
+/// 与 `ir_to_c::reject_bytes_for_llvm` 的区别是它把**所有** Bytes 都拒掉——那扇门
+/// 在 `%hi_bytes` 落地后必须由这一份更窄的判据取代。C 后端不受这扇门影响。
+pub fn reject_unsupported_bytes_shapes(mir: &Mir) -> Result<(), String> {
+    const CODE: &str = "E-BYTES-TARGET";
+    fn nested(ty: &Ty) -> bool {
+        match ty {
+            Ty::Bytes => false,
+            Ty::Nullable(inner) | Ty::List(inner) => {
+                matches!(inner.as_ref(), Ty::Bytes) || nested(inner.as_ref())
+            }
+            Ty::Map(k, v) | Ty::Result(k, v) => {
+                nested(k.as_ref())
+                    || nested(v.as_ref())
+                    || matches!(k.as_ref(), Ty::Bytes)
+                    || matches!(v.as_ref(), Ty::Bytes)
+            }
+            _ => false,
+        }
+    }
+    let reject = |ty: &Ty| -> Result<(), String> {
+        if nested(ty) {
+            Err(format!(
+                "{CODE}：LLVM 后端尚不支持这种 Bytes 形状 `{}`（Bytes? / Result<Bytes,…> / List<Bytes> / Map<_, Bytes> 还没有原生表示）。裸 Bytes 可用",
+                ty.describe()
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    for ty in mir.slot_types.values() {
+        reject(ty)?;
+    }
+    for global in &mir.globals {
+        reject(&global.ty)?;
+    }
+    for function in &mir.functions {
+        for (_, _, ty) in &function.params {
+            reject(ty)?;
+        }
+        reject(&function.ret)?;
+    }
+    for layout in &mir.types {
+        for field in &layout.fields {
+            reject(&field.ty)?;
+        }
+        for method in &layout.methods {
+            for (_, _, ty) in &method.params {
+                reject(ty)?;
+            }
+            reject(&method.ret)?;
+        }
+    }
+    for closure in &mir.closures {
+        for (_, _, ty) in &closure.params {
+            reject(ty)?;
+        }
+        reject(&closure.ret)?;
+    }
+    for stmt in crate::lower::Lowerer::all_stmt_refs(mir) {
+        if let Stmt::Decl { ty, .. } = stmt {
+            reject(ty)?;
+        }
+    }
+    Ok(())
 }
 
 struct Generator<'a> {
@@ -215,6 +286,8 @@ struct Generator<'a> {
     wrapper_definitions: Vec<String>,
     /// 字符串字面量池：内容 → 常量名。
     strings: Vec<(String, String)>,
+    /// 字节串字面量池：内容 → 常量名（`@.bytes.N`）。
+    byte_strings: Vec<(Vec<u8>, String)>,
     /// 临时序号（`%tN`）。
     temp_seq: u32,
     /// 槽 → LLVM 局部名（`%sN`）。
@@ -511,6 +584,7 @@ impl<'a> Generator<'a> {
             definitions: Vec::new(),
             wrapper_definitions: Vec::new(),
             strings: Vec::new(),
+            byte_strings: Vec::new(),
             temp_seq: 0,
             slot_names: std::collections::HashMap::new(),
             declared: std::collections::HashSet::new(),
@@ -4543,10 +4617,9 @@ impl<'a> Generator<'a> {
             // 字节串（ADR 0044 D2）：LLVM 后端在 P0 **不发射** Bytes——见
             // `ir_to_c::reject_bytes_for_llvm`。这里显式报稳定码，绝不落成
             // `i8*`（那会让 `b"ab"` 变成一个以 NUL 结尾的 C 字符串，静默错值）。
-            Value::Literal(Literal::Bytes(_)) => Err(
-                "E-BYTES-TARGET：LLVM 后端尚未实现 Bytes（ADR 0044 P0 只落解释器与 C 后端）。用 --backend=c 或解释器运行；P1 再补 %hi_bytes 聚合与运行时入口"
-                    .to_string(),
-            ),
+            // 字节串（ADR 0044 D2）：静态只读数据 + `%hi_bytes { len, data }`。
+            // 二进制字节写进模块级 `[N x i8]` 常量，不走 C 字符串语义。
+            Value::Literal(Literal::Bytes(bytes)) => Ok(self.emit_bytes_value(bytes)),
             // `null` 字面量：**没有独立表示**，它只在「目标类型是可空标量」时有意义。
             //
             // 所以这里返回一个占位：类型名 `"null"`（不是任何合法 LLVM 类型，任何
@@ -4721,6 +4794,62 @@ impl<'a> Generator<'a> {
             "{temp} = getelementptr inbounds [{length} x i8], [{length} x i8]* {name}, i64 0, i64 0"
         ));
         (temp, "i8*".to_string())
+    }
+
+    /// 字节串字面量 → `%hi_bytes { len, data }`（静态只读数据，ADR 0044 D3）。
+    fn emit_bytes_value(&mut self, bytes: &[u8]) -> (String, String) {
+        let name = self.bytes_constant(bytes);
+        let array_len = if bytes.is_empty() { 1 } else { bytes.len() };
+        let pointer = self.temp();
+        self.line(format!(
+            "{pointer} = getelementptr inbounds [{array_len} x i8], [{array_len} x i8]* {name}, i64 0, i64 0"
+        ));
+        let value = self.build_aggregate(
+            "%hi_bytes",
+            &[
+                (0, "i64".to_string(), bytes.len().to_string()),
+                (1, "i8*".to_string(), pointer),
+            ],
+        );
+        (value, "%hi_bytes".to_string())
+    }
+
+    /// 字节串常量：内容去重；空串也有一字节的合法地址（len 仍为 0）。
+    fn bytes_constant(&mut self, bytes: &[u8]) -> String {
+        if let Some((_, name)) = self
+            .byte_strings
+            .iter()
+            .find(|(existing, _)| existing.as_slice() == bytes)
+        {
+            return name.clone();
+        }
+        let name = format!("@.bytes.{}", self.byte_strings.len());
+        let mut escaped = String::new();
+        for byte in bytes {
+            match byte {
+                b'\\' => escaped.push_str("\\\\"),
+                0x20..=0x7E if *byte != b'"' => escaped.push(*byte as char),
+                b'|' => escaped.push_str("\\7C"),
+                other => escaped.push_str(&format!("\\{other:02X}")),
+            }
+        }
+        let array_len = if bytes.is_empty() { 1 } else { bytes.len() };
+        if bytes.is_empty() {
+            escaped.push_str("\\00");
+        }
+        self.globals.push(format!(
+            "{name} = private unnamed_addr constant [{array_len} x i8] c\"{escaped}\", align 1"
+        ));
+        self.byte_strings.push((bytes.to_vec(), name.clone()));
+        name
+    }
+
+    /// `%hi_bytes` 值 → (len, data) 两个标量（0019：聚合边界一律拆字段）。
+    fn bytes_parts(&mut self, code: &str) -> (String, String) {
+        let slot = self.spill("%hi_bytes", code);
+        let len = self.field_value("%hi_bytes", &slot, 0, "i64");
+        let data = self.field_value("%hi_bytes", &slot, 1, "i8*");
+        (len, data)
     }
 
     /// `comptime { ... }`：一次运行内只求值一次，但块内副作用保留（0026）。
@@ -4970,6 +5099,29 @@ impl<'a> Generator<'a> {
                 self.line(format!("{as_int} = zext i1 {result} to i32"));
                 return Ok((as_int, "i32".to_string()));
             }
+        }
+        // ADR 0044：Bytes 的内容相等（逐字节，不是指针比较）。
+        // 运行时 `hi_bytes_equal` 按值收聚合；LLVM 这里拆字段后走模块内小帮助函数（0019）。
+        if matches!(op, crate::ir::BinOp::Eq | crate::ir::BinOp::Ne)
+            && left_ty == "%hi_bytes"
+            && right_ty == "%hi_bytes"
+        {
+            let (left_len, left_data) = self.bytes_parts(&left_code);
+            let (right_len, right_data) = self.bytes_parts(&right_code);
+            // 注意：**不要**为 `@hi_hb_*` 发 `declare`。LLVM 22 的解析器把「同名 declare +
+            // define 并存」判为 `invalid redefinition of function`（crates 里其它符号都只有
+            // 声明、没有定义，所以从来不会撞）。帮助函数的定义在 `finish()` 末尾追加，
+            // 模块级前向引用合法。
+            let equal = self.temp();
+            self.line(format!("{equal} = call i32 @hi_hb_equal(i64 {left_len}, i8* {left_data}, i64 {right_len}, i8* {right_data})"));
+            let flag = self.temp();
+            self.line(format!("{flag} = icmp ne i32 {equal}, 0"));
+            let wanted = if matches!(op, crate::ir::BinOp::Eq) { "1" } else { "0" };
+            let result = self.temp();
+            self.line(format!("{result} = icmp eq i1 {flag}, {wanted}"));
+            let as_int = self.temp();
+            self.line(format!("{as_int} = zext i1 {result} to i32"));
+            return Ok((as_int, "i32".to_string()));
         }
         // n01：可空标量列表的结构相等（null 只等于 null；有值按载荷逐元素比）。
         // 运行时入口收拆开的标量字段（0019），与 C 侧共用同一份比较。
@@ -6980,6 +7132,11 @@ impl<'a> Generator<'a> {
                         self.line(format!(
                             "call void @hi_print_rlist_fields(i64 {len}, i8** {items}, void (i8*)* @{printer})"
                         ));
+                    }
+                    // ADR 0044：Bytes 按规范字面量 b"…" 打印（逐字节转义在 @hi_hb_print 里，与 C 逐字节一致）。
+                    "%hi_bytes" => {
+                        let (len, data) = self.bytes_parts(&code);
+                        self.line(format!("call void @hi_hb_print(i64 {len}, i8* {data})"));
                     }
                     "i64" => {
                         self.declare("declare void @hi_print_int(i64)");
@@ -14408,6 +14565,8 @@ impl<'a> Generator<'a> {
                         base_ty.as_str(),
                         "%hi_ilist"
                             | "%hi_slist"
+                            // ADR 0044：Bytes 布局也是 { i64 len, i8* data }（len 在第 0 槽）。
+                            | "%hi_bytes"
                             | "%hi_map"
                             | "%hi_vlist"
                             | "%hi_entries"
@@ -14456,6 +14615,64 @@ impl<'a> Generator<'a> {
 
     /// 读一个位置（`Value::Index` / `Value::Field`）。
     fn emit_place_read(&mut self, place: &Place) -> Result<(String, String), String> {
+        // ADR 0044：`b[i]` 取第 i 个字节（Integer 0–255），负下标 / 越界是运行期错误。
+        // C 侧 `hi_bytes_get(base, index, 0)` 传行号 0 与同一句文案，这里与之对齐。
+        if let Place::Index(base, index) = place {
+            // 先做**不发射指令**的静态判断，避免给普通列表下标多求值一次基座
+            // （`xs[noisy()][0]` 的索引表达式有副作用，不能求值两遍）。
+            let maybe_bytes = match base.as_ref() {
+                Place::Slot(slot) => self
+                    .slot_llvm_types
+                    .get(&slot.0)
+                    .map(|ty| ty.as_str() == "%hi_bytes")
+                    .unwrap_or(false)
+                    || matches!(self.slot_mir_types.get(&slot.0), Some(Ty::Bytes)),
+                other => matches!(self.place_static_ty(other), Some(Ty::Bytes)),
+            };
+            if !maybe_bytes {
+                // 不是 Bytes：走下面原来的列表下标路径（这里不能提前求值基座）。
+            } else {
+            let (base_pointer, base_ty) = self.emit_place_address(base)?;
+            if base_ty == "%hi_bytes" {
+                let receiver = self.load_slot("%hi_bytes", &base_pointer);
+                let (len, data) = self.bytes_parts(&receiver);
+                let (index_code, index_ty) = self.emit_value(index)?;
+                let index_code = self.promote(index_code, &index_ty, "i64")?;
+                let nonneg = self.temp();
+                self.line(format!("{nonneg} = icmp sge i64 {index_code}, 0"));
+                let below = self.temp();
+                self.line(format!("{below} = icmp slt i64 {index_code}, {len}"));
+                let inside = self.temp();
+                self.line(format!("{inside} = and i1 {nonneg}, {below}"));
+                let out_slot = self.scratch("i64");
+                self.line(format!("store i64 0, i64* {out_slot}"));
+                self.block_seq += 1;
+                let ok_block = format!("bytesindexok{}", self.block_seq);
+                self.block_seq += 1;
+                let bad_block = format!("bytesindexbad{}", self.block_seq);
+                self.block_seq += 1;
+                let done_block = format!("bytesindexdone{}", self.block_seq);
+                self.line(format!("br i1 {inside}, label %{ok_block}, label %{bad_block}"));
+                self.line(format!("{ok_block}:"));
+                let pointer = self.temp();
+                self.line(format!("{pointer} = getelementptr i8, i8* {data}, i64 {index_code}"));
+                let byte = self.temp();
+                self.line(format!("{byte} = load i8, i8* {pointer}"));
+                let widened = self.temp();
+                self.line(format!("{widened} = zext i8 {byte} to i64"));
+                self.line(format!("store i64 {widened}, i64* {out_slot}"));
+                self.line(format!("br label %{done_block}"));
+                self.line(format!("{bad_block}:"));
+                let message = self.text_constant("字节下标越界");
+                self.declare("declare void @hi_runtime_error(i64, i8*)");
+                self.line(format!("call void @hi_runtime_error(i64 0, i8* {message})"));
+                self.line("unreachable".to_string());
+                self.line(format!("{done_block}:"));
+                let out = self.load_slot("i64", &out_slot);
+                return Ok((out, "i64".to_string()));
+            }
+            }
+        }
         // `entry.key` / `entry.value`：`%MapEntry` 是生成侧合成的结构体，没有 MIR 布局，
         // 所以两条字段各走一段固定代码（`value` 是 hi_val 值槽，要按 V 拆箱）。
         if let Place::Field(base, name) = place {
@@ -15249,6 +15466,197 @@ impl<'a> Generator<'a> {
         }
         let (receiver_code, receiver_ty) = self.emit_value(receiver)?;
         match (receiver_ty.as_str(), name) {
+            // ---- Bytes（ADR 0044）：Text.bytes() 与 Bytes 的最小方法集 ----
+            ("i8*", "bytes") => {
+                self.declare("declare i64 @strlen(i8*)");
+                let length = self.temp();
+                self.line(format!("{length} = call i64 @strlen(i8* {receiver_code})"));
+                let positive = self.temp();
+                self.line(format!("{positive} = icmp sgt i64 {length}, 0"));
+                let alloc_len = self.temp();
+                self.line(format!("{alloc_len} = select i1 {positive}, i64 {length}, i64 1"));
+                let buffer = self.call_alloc(&alloc_len);
+                self.declare("declare i8* @memcpy(i8*, i8*, i64)");
+                self.line(format!("call i8* @memcpy(i8* {buffer}, i8* {receiver_code}, i64 {length})"));
+                Ok((self.build_aggregate("%hi_bytes", &[
+                    (0, "i64".to_string(), length),
+                    (1, "i8*".to_string(), buffer),
+                ]), "%hi_bytes".to_string()))
+            }
+            ("%hi_bytes", "isEmpty") => {
+                let (len, _data) = self.bytes_parts(&receiver_code);
+                let empty = self.temp();
+                self.line(format!("{empty} = icmp eq i64 {len}, 0"));
+                let out = self.temp();
+                self.line(format!("{out} = zext i1 {empty} to i32"));
+                Ok((out, "i32".to_string()))
+            }
+            ("%hi_bytes", "get") => {
+                let index = self.method_arg_as(args, 0, "i64", "get 需要整数下标")?;
+                let (len, data) = self.bytes_parts(&receiver_code);
+                let nonneg = self.temp();
+                self.line(format!("{nonneg} = icmp sge i64 {index}, 0"));
+                let below = self.temp();
+                self.line(format!("{below} = icmp slt i64 {index}, {len}"));
+                let inside = self.temp();
+                self.line(format!("{inside} = and i1 {nonneg}, {below}"));
+                let value_slot = self.scratch("i64");
+                self.line(format!("store i64 0, i64* {value_slot}"));
+                self.block_seq += 1;
+                let ok_block = format!("bytesgetok{}", self.block_seq);
+                self.block_seq += 1;
+                let done_block = format!("bytesgetdone{}", self.block_seq);
+                self.line(format!("br i1 {inside}, label %{ok_block}, label %{done_block}"));
+                self.line(format!("{ok_block}:"));
+                let pointer = self.temp();
+                self.line(format!("{pointer} = getelementptr i8, i8* {data}, i64 {index}"));
+                let byte = self.temp();
+                self.line(format!("{byte} = load i8, i8* {pointer}"));
+                let widened = self.temp();
+                self.line(format!("{widened} = zext i8 {byte} to i64"));
+                self.line(format!("store i64 {widened}, i64* {value_slot}"));
+                self.line(format!("br label %{done_block}"));
+                self.line(format!("{done_block}:"));
+                let value = self.load_slot("i64", &value_slot);
+                let has = self.temp();
+                self.line(format!("{has} = zext i1 {inside} to i32"));
+                Ok((self.build_aggregate("%hi_opt_int", &[
+                    (0, "i32".to_string(), has),
+                    (1, "i64".to_string(), value),
+                ]), "%hi_opt_int".to_string()))
+            }
+            ("%hi_bytes", "slice") => {
+                let (len, data) = self.bytes_parts(&receiver_code);
+                let from_raw = if args.is_empty() {
+                    "0".to_string()
+                } else {
+                    self.method_arg_as(args, 0, "i64", "slice 需要整数实参")?
+                };
+                let to_raw = if args.len() >= 2 {
+                    self.method_arg_as(args, 1, "i64", "slice 需要整数实参")?
+                } else {
+                    len.clone()
+                };
+                let from_neg = self.temp();
+                self.line(format!("{from_neg} = icmp slt i64 {from_raw}, 0"));
+                let from0 = self.temp();
+                self.line(format!("{from0} = select i1 {from_neg}, i64 0, i64 {from_raw}"));
+                let to_high = self.temp();
+                self.line(format!("{to_high} = icmp sgt i64 {to_raw}, {len}"));
+                let to0 = self.temp();
+                self.line(format!("{to0} = select i1 {to_high}, i64 {len}, i64 {to_raw}"));
+                let from_gt = self.temp();
+                self.line(format!("{from_gt} = icmp sgt i64 {from0}, {to0}"));
+                let from = self.temp();
+                self.line(format!("{from} = select i1 {from_gt}, i64 {to0}, i64 {from0}"));
+                let new_len = self.temp();
+                self.line(format!("{new_len} = sub i64 {to0}, {from}"));
+                let any = self.temp();
+                self.line(format!("{any} = icmp sgt i64 {new_len}, 0"));
+                let alloc_len = self.temp();
+                self.line(format!("{alloc_len} = select i1 {any}, i64 {new_len}, i64 1"));
+                let buffer = self.call_alloc(&alloc_len);
+                self.declare("declare i8* @memcpy(i8*, i8*, i64)");
+                self.block_seq += 1;
+                let copy_block = format!("bytesslice{}", self.block_seq);
+                self.block_seq += 1;
+                let done_block = format!("bytesslicedone{}", self.block_seq);
+                self.line(format!("br i1 {any}, label %{copy_block}, label %{done_block}"));
+                self.line(format!("{copy_block}:"));
+                let source = self.temp();
+                self.line(format!("{source} = getelementptr i8, i8* {data}, i64 {from}"));
+                self.line(format!("call i8* @memcpy(i8* {buffer}, i8* {source}, i64 {new_len})"));
+                self.line(format!("br label %{done_block}"));
+                self.line(format!("{done_block}:"));
+                Ok((self.build_aggregate("%hi_bytes", &[
+                    (0, "i64".to_string(), new_len),
+                    (1, "i8*".to_string(), buffer),
+                ]), "%hi_bytes".to_string()))
+            }
+            ("%hi_bytes", "concat") => {
+                let Some(argument) = args.first() else {
+                    return Err("concat 需要 Bytes 实参".to_string());
+                };
+                let (other_code, other_ty) = self.emit_value(&argument.value)?;
+                if other_ty != "%hi_bytes" {
+                    return Err("concat 需要 Bytes 实参".to_string());
+                }
+                let (left_len, left_data) = self.bytes_parts(&receiver_code);
+                let (right_len, right_data) = self.bytes_parts(&other_code);
+                let total = self.temp();
+                self.line(format!("{total} = add i64 {left_len}, {right_len}"));
+                let any = self.temp();
+                self.line(format!("{any} = icmp sgt i64 {total}, 0"));
+                let alloc_len = self.temp();
+                self.line(format!("{alloc_len} = select i1 {any}, i64 {total}, i64 1"));
+                let buffer = self.call_alloc(&alloc_len);
+                self.declare("declare i8* @memcpy(i8*, i8*, i64)");
+                self.line(format!("call i8* @memcpy(i8* {buffer}, i8* {left_data}, i64 {left_len})"));
+                let offset = self.temp();
+                self.line(format!("{offset} = getelementptr i8, i8* {buffer}, i64 {left_len}"));
+                self.line(format!("call i8* @memcpy(i8* {offset}, i8* {right_data}, i64 {right_len})"));
+                Ok((self.build_aggregate("%hi_bytes", &[
+                    (0, "i64".to_string(), total),
+                    (1, "i8*".to_string(), buffer),
+                ]), "%hi_bytes".to_string()))
+            }
+            ("%hi_bytes", "text") => {
+                let (len, data) = self.bytes_parts(&receiver_code);
+                let bad = self.temp();
+                self.line(format!("{bad} = call i64 @hi_hb_utf8_error(i64 {len}, i8* {data})"));
+                let is_ok = self.temp();
+                self.line(format!("{is_ok} = icmp slt i64 {bad}, 0"));
+                let flag_slot = self.scratch("i32");
+                let value_slot = self.scratch("i8*");
+                let error_slot = self.scratch("i8*");
+                self.line(format!("store i32 0, i32* {flag_slot}"));
+                self.line(format!("store i8* null, i8** {value_slot}"));
+                self.line(format!("store i8* null, i8** {error_slot}"));
+                self.block_seq += 1;
+                let ok_block = format!("bytestextok{}", self.block_seq);
+                self.block_seq += 1;
+                let bad_block = format!("bytestextbad{}", self.block_seq);
+                self.block_seq += 1;
+                let done_block = format!("bytestextdone{}", self.block_seq);
+                self.line(format!("br i1 {is_ok}, label %{ok_block}, label %{bad_block}"));
+                self.line(format!("{ok_block}:"));
+                let copy_len = self.temp();
+                self.line(format!("{copy_len} = add i64 {len}, 1"));
+                let copy = self.call_alloc(&copy_len);
+                self.declare("declare i8* @memcpy(i8*, i8*, i64)");
+                self.line(format!("call i8* @memcpy(i8* {copy}, i8* {data}, i64 {len})"));
+                let last = self.temp();
+                self.line(format!("{last} = getelementptr i8, i8* {copy}, i64 {len}"));
+                self.line(format!("store i8 0, i8* {last}"));
+                self.line(format!("store i32 0, i32* {flag_slot}"));
+                self.line(format!("store i8* {copy}, i8** {value_slot}"));
+                self.line(format!("br label %{done_block}"));
+                self.line(format!("{bad_block}:"));
+                self.declare("declare i8* @hi_fmt_begin()");
+                self.declare("declare void @hi_fmt_str(i8*, i8*)");
+                self.declare("declare void @hi_fmt_int(i8*, i64)");
+                let message = self.temp();
+                self.line(format!("{message} = call i8* @hi_fmt_begin()"));
+                let prefix = self.text_constant("Bytes.text()：不是合法的 UTF-8（第 ");
+                let suffix = self.text_constant(" 个字节起）");
+                self.line(format!("call void @hi_fmt_str(i8* {message}, i8* {prefix})"));
+                self.line(format!("call void @hi_fmt_int(i8* {message}, i64 {bad})"));
+                self.line(format!("call void @hi_fmt_str(i8* {message}, i8* {suffix})"));
+                self.line(format!("store i32 1, i32* {flag_slot}"));
+                self.line(format!("store i8* {message}, i8** {error_slot}"));
+                self.line(format!("br label %{done_block}"));
+                self.line(format!("{done_block}:"));
+                let flag = self.load_slot("i32", &flag_slot);
+                let value = self.load_slot("i8*", &value_slot);
+                let error = self.load_slot("i8*", &error_slot);
+                Ok((self.build_aggregate("%hi_str_result", &[
+                    (0, "i32".to_string(), flag),
+                    (1, "i8*".to_string(), value),
+                    (2, "i8*".to_string(), error),
+                ]), "%hi_str_result".to_string()))
+            }
+            ("%hi_bytes", "clone") => Ok((receiver_code, "%hi_bytes".to_string())),
+            ("%hi_bytes", "to" | "toList") => Err("Bytes 的 hex / base64 / toList 尚未实现（ADR 0044 P0 只落 length / isEmpty / get / slice / concat / text / bytes 与相等）".to_string()),
             // ---- 文本 ----
             ("i8*", "split") => {
                 let separator = self.method_arg(args, 0, "split 需要分隔符")?;
@@ -17337,6 +17745,16 @@ impl<'a> Generator<'a> {
         // 按需登记会在某个分支漏掉一处，报出来的是 `unknown type name`。
         out.push_str("%hi_ilist = type { i64, i64* }\n");
         out.push_str("%hi_slist = type { i64, i8** }\n");
+        // ADR 0044：`%hi_bytes = type { i64, i8* }`，与 C 的 `hi_bytes` 逐字段一致。
+        //
+        // 与上面那三行不同，它**按需发出**：这一段的位置在模块开头，而「用没用到
+        // Bytes」只有全篇发完才知道，所以这里只记插入点，末尾按全文里是否出现
+        // `%hi_bytes` 决定插不插（见函数末尾）。
+        //
+        // 为什么不能无条件发：`01-hello` / `02-fib` 这类不用 Bytes 的程序会凭空多
+        // 一行类型定义，而「Bytes 落地不改变既有 LLVM 产物」是本轮验收的一条——
+        // 多一行虽然语义上无害，但它让「逐字节不变」不再成立，也让 diff 变得不可信。
+        let bytes_type_anchor = out.len();
         // 块列表：`chunk` 的物化结果（元素是整数列表）。布局与 C 侧
         // `hi_illist` 逐字段一致（见 cbackend_runtime.c）。
         out.push_str("%hi_illist = type { i64, %hi_ilist* }\n");
@@ -17509,6 +17927,28 @@ impl<'a> Generator<'a> {
         for line in &self.record_fmt_printer_definitions {
             out.push_str(line);
             out.push('\n');
+        }
+        // ADR 0044：Bytes 的模块内帮助函数（只用标量 / 指针 ABI，不跨 C 的聚合 ABI）。
+        if out.contains("@hi_hb_") {
+            for declaration in [
+                "declare i8* @hi_run_alloc(i64)",
+                "declare void @hi_print_str(i8*)",
+                "declare i32 @memcmp(i8*, i8*, i64)",
+            ] {
+                if !out.contains(declaration) {
+                    out.push_str(declaration);
+                    out.push('\n');
+                }
+            }
+            out.push_str(BYTES_HELPER_IR);
+            out.push('\n');
+        }
+        // `%hi_bytes` 的类型定义：全篇发完之后才知道用没用到（见上面的插入点）。
+        // 插回**开头**那一段（不直接附加在末尾）是为了让聚合类型定义仍然连成一片；
+        // 顺带说明：LLVM 确实允许具名类型在使用点之后定义（实测 clang 接受），把末尾
+        // 追加当作省事的写法也「能过」，但那样类型定义会散落在模块尾，与既有风格相悖。
+        if out.contains("%hi_bytes") {
+            out.insert_str(bytes_type_anchor, "%hi_bytes = type { i64, i8* }\n");
         }
         out
     }
@@ -18505,6 +18945,249 @@ impl<'a> Generator<'a> {
 ///
 /// `Result<…>` 按**载荷**映射到八种聚合之一（`result_aggregate_of_text`）——
 /// 这是 0034 §1 那张表在 LLVM 侧的落点。
+const BYTES_HELPER_IR: &str = r#"define void @hi_hb_print(i64 %len, i8* %data) {
+entry:
+  %cap0 = mul i64 %len, 4
+  %cap = add i64 %cap0, 3
+  %buf = call i8* @hi_run_alloc(i64 %cap)
+  store i8 98, i8* %buf
+  %q1 = getelementptr i8, i8* %buf, i64 1
+  store i8 34, i8* %q1
+  %pos = alloca i64
+  store i64 2, i64* %pos
+  %idx = alloca i64
+  store i64 0, i64* %idx
+  br label %loop
+loop:
+  %i = load i64, i64* %idx
+  %more = icmp slt i64 %i, %len
+  br i1 %more, label %body, label %done
+body:
+  %src = getelementptr i8, i8* %data, i64 %i
+  %b8 = load i8, i8* %src
+  %b = zext i8 %b8 to i32
+  %p = load i64, i64* %pos
+  %dst = getelementptr i8, i8* %buf, i64 %p
+  switch i32 %b, label %other [ i32 92, label %esc_bs i32 34, label %esc_q i32 10, label %esc_n i32 13, label %esc_r i32 9, label %esc_t i32 0, label %esc_0 ]
+esc_bs:
+  store i8 92, i8* %dst
+  %bs2 = getelementptr i8, i8* %dst, i64 1
+  store i8 92, i8* %bs2
+  br label %adv2
+esc_q:
+  store i8 92, i8* %dst
+  %q2 = getelementptr i8, i8* %dst, i64 1
+  store i8 34, i8* %q2
+  br label %adv2
+esc_n:
+  store i8 92, i8* %dst
+  %n2 = getelementptr i8, i8* %dst, i64 1
+  store i8 110, i8* %n2
+  br label %adv2
+esc_r:
+  store i8 92, i8* %dst
+  %r2 = getelementptr i8, i8* %dst, i64 1
+  store i8 114, i8* %r2
+  br label %adv2
+esc_t:
+  store i8 92, i8* %dst
+  %t2 = getelementptr i8, i8* %dst, i64 1
+  store i8 116, i8* %t2
+  br label %adv2
+esc_0:
+  store i8 92, i8* %dst
+  %z2 = getelementptr i8, i8* %dst, i64 1
+  store i8 48, i8* %z2
+  br label %adv2
+other:
+  %ge32 = icmp uge i32 %b, 32
+  %le126 = icmp ule i32 %b, 126
+  %plain = and i1 %ge32, %le126
+  br i1 %plain, label %literal, label %hexesc
+literal:
+  store i8 %b8, i8* %dst
+  br label %adv1
+hexesc:
+  store i8 92, i8* %dst
+  %xp = getelementptr i8, i8* %dst, i64 1
+  store i8 120, i8* %xp
+  %hi = lshr i32 %b, 4
+  %lo = and i32 %b, 15
+  %hilt = icmp slt i32 %hi, 10
+  %hiadd = select i1 %hilt, i32 48, i32 87
+  %hich = add i32 %hi, %hiadd
+  %hich8 = trunc i32 %hich to i8
+  %hp = getelementptr i8, i8* %dst, i64 2
+  store i8 %hich8, i8* %hp
+  %lolt = icmp slt i32 %lo, 10
+  %loadd = select i1 %lolt, i32 48, i32 87
+  %loch = add i32 %lo, %loadd
+  %loch8 = trunc i32 %loch to i8
+  %lp = getelementptr i8, i8* %dst, i64 3
+  store i8 %loch8, i8* %lp
+  br label %adv4
+adv1:
+  %p1 = add i64 %p, 1
+  store i64 %p1, i64* %pos
+  br label %next
+adv2:
+  %p2 = add i64 %p, 2
+  store i64 %p2, i64* %pos
+  br label %next
+adv4:
+  %p4 = add i64 %p, 4
+  store i64 %p4, i64* %pos
+  br label %next
+next:
+  %i1 = add i64 %i, 1
+  store i64 %i1, i64* %idx
+  br label %loop
+done:
+  %pf = load i64, i64* %pos
+  %endp = getelementptr i8, i8* %buf, i64 %pf
+  store i8 34, i8* %endp
+  %nullp = getelementptr i8, i8* %endp, i64 1
+  store i8 0, i8* %nullp
+  call void @hi_print_str(i8* %buf)
+  ret void
+}
+
+define i32 @hi_hb_equal(i64 %la, i8* %a, i64 %lb, i8* %b) {
+entry:
+  %diff = icmp ne i64 %la, %lb
+  br i1 %diff, label %no, label %same
+same:
+  %empty = icmp eq i64 %la, 0
+  br i1 %empty, label %yes, label %cmp
+cmp:
+  %r = call i32 @memcmp(i8* %a, i8* %b, i64 %la)
+  %eq = icmp eq i32 %r, 0
+  br i1 %eq, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+
+define i64 @hi_hb_utf8_error(i64 %len, i8* %data) {
+entry:
+  %i.addr = alloca i64
+  %need.addr = alloca i32
+  %code.addr = alloca i32
+  %k.addr = alloca i32
+  store i64 0, i64* %i.addr
+  br label %loop
+loop:
+  %i = load i64, i64* %i.addr
+  %inlen = icmp slt i64 %i, %len
+  br i1 %inlen, label %body, label %ok
+body:
+  %p = getelementptr i8, i8* %data, i64 %i
+  %l8 = load i8, i8* %p
+  %lead = zext i8 %l8 to i32
+  %ascii = icmp ult i32 %lead, 128
+  br i1 %ascii, label %advance1, label %kind
+advance1:
+  %i1 = add i64 %i, 1
+  store i64 %i1, i64* %i.addr
+  br label %loop
+kind:
+  %m1 = and i32 %lead, 224
+  %is2 = icmp eq i32 %m1, 192
+  br i1 %is2, label %lead2, label %kind3
+lead2:
+  store i32 1, i32* %need.addr
+  %c2 = and i32 %lead, 31
+  store i32 %c2, i32* %code.addr
+  br label %after
+kind3:
+  %m2 = and i32 %lead, 240
+  %is3 = icmp eq i32 %m2, 224
+  br i1 %is3, label %lead3, label %kind4
+lead3:
+  store i32 2, i32* %need.addr
+  %c3 = and i32 %lead, 15
+  store i32 %c3, i32* %code.addr
+  br label %after
+kind4:
+  %m3 = and i32 %lead, 248
+  %is4 = icmp eq i32 %m3, 240
+  br i1 %is4, label %lead4, label %bad
+lead4:
+  store i32 3, i32* %need.addr
+  %c4 = and i32 %lead, 7
+  store i32 %c4, i32* %code.addr
+  br label %after
+after:
+  %need0 = load i32, i32* %need.addr
+  %need64 = sext i32 %need0 to i64
+  %sum = add i64 %i, %need64
+  %trunc = icmp sge i64 %sum, %len
+  br i1 %trunc, label %bad, label %kinit
+kinit:
+  store i32 1, i32* %k.addr
+  br label %khead
+khead:
+  %k = load i32, i32* %k.addr
+  %needk = load i32, i32* %need.addr
+  %kle = icmp sle i32 %k, %needk
+  br i1 %kle, label %kbody, label %checks
+kbody:
+  %k64 = sext i32 %k to i64
+  %kid = add i64 %i, %k64
+  %np = getelementptr i8, i8* %data, i64 %kid
+  %n8 = load i8, i8* %np
+  %next = zext i8 %n8 to i32
+  %cm = and i32 %next, 192
+  %cont = icmp eq i32 %cm, 128
+  br i1 %cont, label %kok, label %bad
+kok:
+  %code0 = load i32, i32* %code.addr
+  %shift = shl i32 %code0, 6
+  %mask = and i32 %next, 63
+  %nc = or i32 %shift, %mask
+  store i32 %nc, i32* %code.addr
+  %k1 = add i32 %k, 1
+  store i32 %k1, i32* %k.addr
+  br label %khead
+checks:
+  %needf = load i32, i32* %need.addr
+  %codef = load i32, i32* %code.addr
+  %need1 = icmp eq i32 %needf, 1
+  %lt80 = icmp slt i32 %codef, 128
+  %bad1 = and i1 %need1, %lt80
+  br i1 %bad1, label %bad, label %chk2
+chk2:
+  %need2 = icmp eq i32 %needf, 2
+  %lt800 = icmp slt i32 %codef, 2048
+  %bad2 = and i1 %need2, %lt800
+  br i1 %bad2, label %bad, label %chk3
+chk3:
+  %need3 = icmp eq i32 %needf, 3
+  %lt10000 = icmp slt i32 %codef, 65536
+  %bad3 = and i1 %need3, %lt10000
+  br i1 %bad3, label %bad, label %chk4
+chk4:
+  %big = icmp sgt i32 %codef, 1114111
+  br i1 %big, label %bad, label %chk5
+chk5:
+  %ges = icmp sge i32 %codef, 55296
+  %les = icmp sle i32 %codef, 57343
+  %sur = and i1 %ges, %les
+  br i1 %sur, label %bad, label %advance
+advance:
+  %need64b = load i32, i32* %need.addr
+  %need64c = sext i32 %need64b to i64
+  %step0 = add i64 %i, %need64c
+  %step = add i64 %step0, 1
+  store i64 %step, i64* %i.addr
+  br label %loop
+bad:
+  ret i64 %i
+ok:
+  ret i64 -1
+}
+"#;
 fn builtin_return_text_to_llvm(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if let Some((ok, err)) = crate::stdlib_types::result_payloads(trimmed) {
@@ -18536,6 +19219,8 @@ fn builtin_return_text_to_llvm(text: &str) -> Option<String> {
         "String" => "i8*",
         "Boolean" => "i32",
         "None" => "void",
+        // ADR 0044 的 `Bytes` 返回（`Text.bytes() -> Bytes` / `Bytes.concat → Bytes`）。
+        "Bytes" => "%hi_bytes",
         // 时间 / 正则 / JSON 的具名返回（非 Result 形态，例如 `DateTime.now`）。
         "DateTime" => "%hi_datetime",
         "Duration" => "%hi_duration",
@@ -18845,6 +19530,8 @@ fn ir_type_of(ty: &Ty) -> String {
         Ty::Int => "i64".to_string(),
         Ty::Num => "double".to_string(),
         Ty::Text => "i8*".to_string(),
+        // ADR 0044：不可变字节序列 → `{ i64 len, i8* data }`，与 C 的 `hi_bytes` 逐字段一致。
+        Ty::Bytes => "%hi_bytes".to_string(),
         Ty::Bool => "i32".to_string(),
         Ty::NoneTy => "void".to_string(),
         // 列表的表示由**元素类型**决定，判据与 C 侧**同一份**：
