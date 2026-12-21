@@ -609,3 +609,175 @@ fn nullable_widening_matches_the_payload_widening() {
         );
     }
 }
+
+/// ADR 0042 推荐 B（保守的 fresh-value 子集）：只有**刚写出来的值**才按类型报
+/// OperandType。名字 / 下标 / 字段 / 用户调用 / 形参一律 Unknown，不拿声明类型去判。
+///
+/// 覆盖 #26 的三个目标样例（`true + 1` / `[1] * 2` / `Ok(1) + 1`），以及白名单里的
+/// 每一种来源：字面量、容器 / 元组 / 闭包、构造器、比较 / 逻辑结果、静态 stdlib 调用、
+/// 函数名。Text 只在 `+` 拼接上合法。
+#[test]
+fn fresh_non_arithmetic_operands_are_rejected() {
+    let cases = [
+        // #26 的三个目标样例
+        "print(true + 1)\n",
+        "print([1] * 2)\n",
+        "print(Ok(1) + 1)\n",
+        // 字面量 / 容器 / 元组 / 闭包
+        "print(false - 1)\n",
+        "print(-true)\n",
+        "print(true mod 2)\n",
+        "print(1 - [2])\n",
+        "print({ \"a\": 1 } - 1)\n",
+        "print((1, 2) * 2)\n",
+        "print((x => x) + 1)\n",
+        // 比较 / 逻辑的结果一定是 Boolean
+        "print((1 < 2) + 1)\n",
+        "print((true and false) + 1)\n",
+        "print((not false) * 2)\n",
+        // 用户构造器（具名类型）
+        "record R { id: Integer }\nprint(R(id: 1) + 1)\n",
+        // 内建构造器的确定形状
+        "print(MapEntry(key: \"a\", value: 1) + 1)\n",
+        "print(Err(\"bad\") - 1)\n",
+        // Text 只在 `+` 拼接上合法，其它算术仍只认数值
+        "print(\"a\" - 1)\n",
+        "print(\"a\" * 2)\n",
+        "print(-\"abc\")\n",
+        "print(1 - \"a\")\n",
+        // 静态 stdlib 调用：返回值由签名确定（Duration 没有 +）
+        "print(Duration.seconds(1) + 1)\n",
+        // 函数名：唯一声明、未被绑定遮蔽
+        "fn inc(x: Integer) -> Integer => x + 1\nprint(inc + 1)\n",
+    ];
+    for src in cases {
+        let found = errors(src);
+        assert!(
+            found.iter().any(|e| e.code == CheckCode::OperandType),
+            "fresh 的确定非算术操作数必须报 OperandType in {src:?}: {found:?}"
+        );
+    }
+
+    // 文案要同时说清是哪个运算符、操作数是什么类型
+    let found = errors("print(true + 1)\n");
+    let message = &found
+        .iter()
+        .find(|e| e.code == CheckCode::OperandType)
+        .expect("必须报 OperandType")
+        .message;
+    assert!(message.contains("不能作用于"), "{message}");
+    assert!(message.contains("Boolean"), "{message}");
+    assert!(message.contains("运算符 +"), "{message}");
+}
+
+/// ADR 0042 B 的边界：名字（含 `let` / `var`、形参、别名）、下标、成员、用户函数 /
+/// 闭包 / 实例方法调用、`??` 结果都不是 fresh 值——即使声明类型是 Boolean / List /
+/// Result / Function，也不得报 OperandType（其中 r6 / r13 是 B0 已披露的漏报）。
+/// 这些样本（或同形的旧复核样本）在改前 `check` 0；`r1`–`r5` / `r11` / `s1`–`s6`
+/// 在解释器里也能 run 0。
+#[test]
+fn non_fresh_operand_sources_are_not_judged() {
+    let cases = [
+        // 数值与 Text 拼接（两侧都是 fresh）
+        "print(1 + 2)\n",
+        "print(1.5 * 2)\n",
+        "print(\"n=\" + 1)\n",
+        "print(1 + \"n=\")\n",
+        "print(\"x\" + [1])\n",
+        "print([1] + \"x\")\n",
+        "print(\"a\" + true)\n",
+        "print(true + \"a\")\n",
+        "var n: Integer = 1\nn += 2\nprint(n)\n",
+        // 名字一律 Unknown：r6 / r13 在 B0 下是已披露漏报，必须钉住「不报」
+        "let b: Boolean = true\nprint(b + 1)\n",
+        "var b: Boolean = true\nprint(b + 1)\n",
+        "let xs: List<Integer> = [1]\nprint(xs * 2)\n",
+        "let xs: List<Integer> = [1]\nprint(xs + 1)\n",
+        "let r: Result<Integer, Text> = Ok(1)\nprint(r + 1)\n",
+        "let m: Map<Text, Integer> = { \"a\": 1 }\nprint(m - 1)\n",
+        "let t = (1, 2)\nprint(t * 2)\n",
+        "let d = Duration.seconds(1)\nprint(d + d)\n",
+        "fn inc(x: Integer) -> Integer => x + 1\nlet f = inc\nprint(f + 1)\n",
+        "fn inc(x: Integer) -> Integer => x + 1\nlet f: Function = inc\nprint(f + 1)\n",
+        // 复核 R1：赋值 / 元素写入后解释器仍能算出值（r1–r5 / r11 的同形样本）
+        "var b: Boolean = true\nb = 1\nprint(b + 1)\n",
+        "var xs = [1]\nxs = 5\nprint(xs + 1)\n",
+        "var t: Text = \"a\"\nt = 5\nprint(t - 1)\n",
+        "var xs: List<Integer> = [1]\nxs[0] = \"a\"\nprint(xs[0] + true)\n",
+        // 下标 / 字段 / 成员读取不是 fresh 值
+        "let xs: List<Integer> = [1]\nprint(xs[0] + 1)\n",
+        "record R { flag: Boolean }\nlet r = R(flag: true)\nprint(r.flag + 1)\n",
+        "let m: Map<Text, Integer> = { \"a\": 1 }\nprint(m.length + 1)\n",
+        // 用户调用 / 实例方法 / 闭包调用不是 fresh 值
+        "fn toBool(x) -> Boolean {\n    return x\n}\nprint(toBool(1) + 1)\n",
+        "let f = () => 1\nprint(f() + 1)\n",
+        "let m: Map<Text, Integer> = { \"a\": 1 }\nprint((m.get(\"a\") ?? 0) + 1)\n",
+        // `+` 只在**两侧**都是 fresh 值时判：一侧是可能过期的名字时，另一侧的
+        // Boolean 字面量也不归新规则管（ADR 0042 B3 的 pair gate）。
+        "let b: Boolean = true\nprint(true + b)\n",
+        "let b: Boolean = true\nprint(b + true)\n",
+    ];
+    for src in cases {
+        let found = errors(src);
+        assert!(
+            found.is_empty(),
+            "fresh 边界之外（名字 / 下标 / 成员 / 用户调用 / Unknown）不得被新规则误报 in {src:?}: {found:?}"
+        );
+    }
+
+    // 复核 R1（r12）：`xs.get(0)` 的既有 NullableOperand 保留，但不得再叠 OperandType。
+    let found = errors("var xs: List<Integer> = [1]\nxs[0] = \"a\"\nprint(xs.get(0) + true)\n");
+    assert!(
+        !found.iter().any(|e| e.code == CheckCode::OperandType),
+        "实例方法读到的元素类型同样不是 fresh 值：{found:?}"
+    );
+
+    // `by ref` 实参写入过的名字不是 fresh 值（s7 的 run 失败，这里只钉住不误报新码）。
+    let found = errors(
+        "fn setNum(x: Boolean) { x = 1 }\nvar b: Boolean = true\nsetNum(b) by ref\nprint(b + 1)\n",
+    );
+    assert!(
+        !found.iter().any(|e| e.code == CheckCode::OperandType),
+        "`by ref` 写入过的实参不得被新规则拒绝：{found:?}"
+    );
+}
+
+/// 三轮复核里被判为「合法程序被误报」的全部样本（s1–s6、t1、t3、t6–t10）：
+/// B 不做名字级 facts / 作用域解析，这些程序的算术操作数都是名字或用户调用结果，
+/// 一律 Unknown；`check` 必须保持 0（它们在解释器里也是 run 0，输出 2）。
+#[test]
+fn review_probe_names_and_user_calls_stay_unknown() {
+    let cases = [
+        // s1：record 字段由未标注形参构造
+        "record R { flag: Boolean }\nfn make(x) -> R {\n    return R(flag: x)\n}\nlet r = make(1)\nprint(r.flag + 1)\n",
+        // s2：Boolean 形参 → `let` 别名
+        "fn takes(b: Boolean) -> Integer {\n    let c = b\n    return c + 1\n}\nfn relay(x) -> Integer => takes(x)\nprint(relay(1))\n",
+        // s3：返回标注 Boolean，实际返回未标注形参
+        "fn toBool(x) -> Boolean {\n    return x\n}\nprint(toBool(1) + 1)\n",
+        // s4：`make(1).flag` —— 字段读取接在用户函数调用上
+        "record R { flag: Boolean }\nfn make(x: Integer) -> R { return R(flag: x) }\nprint(make(1).flag + 1)\n",
+        // s5：Function 经 record 字段传递
+        "record R { cb: Function }\nfn make(x) -> R {\n    return R(cb: x)\n}\nlet r = make(1)\nprint(r.cb + 1)\n",
+        // s6：Function 经形参 → `let` 别名传递
+        "fn relay(g: Function) -> Integer {\n    let h = g\n    return h + 1\n}\nfn outer(x) -> Integer => relay(x)\nprint(outer(1))\n",
+        // t1 / t3：未标注别名链（B0 下没有 names 事实）
+        "let b = true\nlet c = b\nprint(c + 1)\n",
+        "let xs = [1]\nlet ys = xs\nprint(ys * 2)\n",
+        // t6 / t9：同名遮蔽 / 重声明（B 不按名字取类型）
+        "let b: Boolean = true\nfn f() -> Integer {\n    let b = 1\n    return b + 1\n}\nprint(f())\n",
+        "let b: Boolean = true\nfn f() -> Integer {\n    let b = 5\n    return b - 1\n}\nprint(f())\n",
+        // t7：局部 `let add = if ...` 遮蔽顶层函数名（`add` 仍是 Decl 绑定的名字）
+        "fn add(a: Integer, b: Integer) -> Integer => a + b\nfn probe() -> Integer {\n    let add = if true then 1 else 2\n    return add + 1\n}\nprint(probe())\n",
+        // t8：同作用域重声明
+        "let b: Boolean = true\nlet b = 1\nprint(b + 1)\n",
+        // t10：20 跳 Boolean 形参链（B0 没有 facts 上限问题）
+        "fn chain(b: Boolean) -> Integer {\n    let c01: Boolean = b\n    let c02: Boolean = c01\n    let c03: Boolean = c02\n    let c04: Boolean = c03\n    let c05: Boolean = c04\n    let c06: Boolean = c05\n    let c07: Boolean = c06\n    let c08: Boolean = c07\n    let c09: Boolean = c08\n    let c10: Boolean = c09\n    let c11: Boolean = c10\n    let c12: Boolean = c11\n    let c13: Boolean = c12\n    let c14: Boolean = c13\n    let c15: Boolean = c14\n    let c16: Boolean = c15\n    let c17: Boolean = c16\n    let c18: Boolean = c17\n    let c19: Boolean = c18\n    let c20: Boolean = c19\n    return c20 + 1\n}\nfn relay(x) -> Integer => chain(x)\nprint(relay(1))\n",
+    ];
+    for src in cases {
+        let found = errors(src);
+        assert!(
+            found.is_empty(),
+            "三轮复核的合法程序必须 check=0（不出现 OperandType） in {src:?}: {found:?}"
+        );
+    }
+}

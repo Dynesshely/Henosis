@@ -65,6 +65,9 @@ pub enum CheckCode {
     MixedListElement,
     /// 可空值（或 null）直接参与算术运算（0004「未判空直接参与运算 → 编译错误」）
     NullableOperand,
+    /// 算术运算符的操作数是一个刚写出来的值，但类型确定不是它接受的值
+    /// （Boolean / 容器 / Result / 具名类型……，见 ADR 0042 推荐 B）
+    OperandType,
     /// switch 分支的模式类型不可能匹配
     SwitchPattern,
     /// 元组解构模式里有不受支持的形式
@@ -125,6 +128,7 @@ impl CheckCode {
             CheckCode::ReturnMismatch => "E-RETURN",
             CheckCode::MixedListElement => "E-LIST-ELEMENT",
             CheckCode::NullableOperand => "E-NULLABLE-OPERAND",
+            CheckCode::OperandType => "E-OPERAND-TYPE",
             CheckCode::SwitchPattern => "E-SWITCH-PATTERN",
             CheckCode::TuplePattern => "E-TUPLE-PATTERN",
             CheckCode::TupleLength => "E-TUPLE-LENGTH",
@@ -637,9 +641,27 @@ fn is_arithmetic_unary_op(text: &str) -> bool {
     matches!(text, "-")
 }
 
-/// 一个算术操作数若可能是 null（`T?` 类型或 null 字面量）就报 NullableOperand。
-/// 推不出来（Unknown）一律放行——与整个 checker 的「宁可漏报」同一口径。
-fn check_arithmetic_operand(operand: &Node, env: &TyEnv, op: &str, errors: &mut Vec<CheckError>) {
+/// 一个算术操作数若可能是 null（`T?` 类型或 null 字面量）就报 NullableOperand；
+/// 若它是**刚写出来的值**且类型确定不是该运算符接受的值，就报 OperandType。
+///
+/// 推不出来（Unknown）或不是 fresh 值的名字 / 下标 / 成员 / 用户调用一律放行——与整个
+/// checker 的「宁可漏报」同一口径（ADR 0042 推荐 B：标注只是静态提示，不能拿一个可能
+/// 被写过的名字的声明类型去判「确定错了」）。
+///
+/// `accepts_text`：`+` 额外接受 Text 做拼接（解释器 `add` 的文本臂）。`+=` 只在左值
+/// 本身是 Text 时由调用点的 `text_concat` 整段跳过，不在这里给 Text 开绿灯。
+///
+/// `judge_type`：是否在这一侧做新的类型判据。`+` / `+=` 的拼接取决于**另一侧**，所以
+/// 调用点只在两侧都是 fresh 值时传 true（一侧可能过期就两侧都不判）。既有的
+/// NullableOperand 不受 `judge_type` 影响，两侧照旧都判。
+fn check_arithmetic_operand(
+    operand: &Node,
+    env: &TyEnv,
+    op: &str,
+    accepts_text: bool,
+    judge_type: bool,
+    errors: &mut Vec<CheckError>,
+) {
     let ty = infer_vty(operand, env);
     if matches!(ty, Vty::Nullable(_) | Vty::NoneTy) {
         errors.push(CheckError {
@@ -651,6 +673,268 @@ fn check_arithmetic_operand(operand: &Node, env: &TyEnv, op: &str, errors: &mut 
                 ty.describe()
             ),
         });
+        return;
+    }
+    if !judge_type {
+        return;
+    }
+    let Some(ty) = fresh_operand_vty(operand, env) else {
+        return;
+    };
+    if !is_definitely_non_arithmetic(&ty, accepts_text, env) {
+        return;
+    }
+    let accepted = if accepts_text {
+        "Integer、Number 或 Text"
+    } else {
+        "Integer 或 Number"
+    };
+    errors.push(CheckError {
+        start: operand.start,
+        end: operand.end,
+        code: CheckCode::OperandType,
+        message: format!(
+            "{op} 不能作用于 {}：该运算符只接受 {accepted}",
+            ty.describe()
+        ),
+    });
+}
+
+/// 这个类型**确定**不是算术运算符能接受的值吗？
+///
+/// 只在确定时返回 true。判据是运行期语义本身：解释器的 `add` / `arith` 只认
+/// `Value::Int` / `Value::Float` / `Value::Str`（`+` 对文本是拼接），其余一律报
+/// 「需要数值或字符串」/「需要数值」；语言也没有运算符重载——`docs/stdlib/time.md`
+/// 明确写「时间类型的唯一加减写法是 `.add`」。所以 Boolean、容器、元组、Result、
+/// 函数值，以及身份明确的具名类型（见下），都不能参与算术。
+///
+/// 放行：`Unknown`（推不出来）、可空（由 NullableOperand 单独判）、以及
+/// `accepts_text` 为真时的 Text。
+///
+/// 具名类型只认**能确定身份**的两类：`env.named_types`（本文件声明的 record / class /
+/// interface）与 stdlib 门面类型（`is_stdlib_type`）。其余具名名（如并集别名）本阶段
+/// 不建模，落「不知道」放行——它完全可能装着 Integer。
+fn is_definitely_non_arithmetic(ty: &Vty, accepts_text: bool, env: &TyEnv) -> bool {
+    match ty {
+        Vty::Int | Vty::Num => false,
+        Vty::Text => !accepts_text,
+        Vty::Bool
+        | Vty::List(_)
+        | Vty::Map(_, _)
+        | Vty::MapEntry(_, _)
+        | Vty::Result(_, _)
+        | Vty::Tuple(_)
+        | Vty::Fn { .. } => true,
+        // `Function` 是函数值形状的名字（`let f: Function = inc`），不是普通具名类型：
+        // 运行期它就是 `Value::Function`，同样没有算术。
+        Vty::Named(name) => {
+            name == FUNCTION_TYPE_NAME || env.named_types.contains(name) || is_stdlib_type(name)
+        }
+        Vty::Nullable(_) | Vty::NoneTy | Vty::Unknown => false,
+    }
+}
+
+/// 这个表达式是不是 ADR 0042 的「fresh 值」（**值的来源明确**）？
+///
+/// 白名单（刻意很短，只有语法上刚写出来的东西）：
+/// - 字面量（`true` / `"x"` / `1` / `null`）；
+/// - 列表 / 映射 / 元组 / 闭包字面量；
+/// - 内建构造器（`Integer` / `Number` / `Ok` / `Err` / `MapEntry`）与用户类型构造器
+///   （record / class / interface，`env.named_types`）；
+/// - 比较 / 逻辑运算的结果（`==` `!=` `<` `<=` `>` `>=` `is` `is not` `and` `or`
+///   `xor` 与一元 `not`）——结果一定是 Boolean；
+/// - 静态 stdlib 调用（接收者是未被遮蔽的 stdlib 类型名，如 `Duration.seconds(1)`）；
+/// - 函数名（唯一一条顶层函数声明的名字，且没有被任何绑定 / 形参 / 模式遮蔽）。
+///
+/// 其余一律 **Unknown**：名字（含 `let` / `var` 绑定、形参）、`Index`、`Member`、用户
+/// 函数 / 闭包 / 实例方法调用、`if` / `switch` 表达式、`??`、算术 / 拼接结果……。
+/// 名字不参与判定是 B 的设计：不需要作用域解析，遮蔽 / 同名重声明（`t6`–`t9`）与
+/// 赋值 / 元素写入后的过期类型（`r*`）都不再是被误拒的理由。宁可漏报。
+///
+/// 返回值是用于**报错文案**的确定类型；`None` 表示「不是 fresh 值，或推不出类型」，
+/// 新规则都按放行处理。既有 `NullableOperand` 仍用 `infer_vty`，不受这里影响。
+fn fresh_operand_vty(node: &Node, env: &TyEnv) -> Option<Vty> {
+    match node.kind {
+        NodeKind::Literal => {
+            let ty = literal_vty(node.text.as_deref().unwrap_or_default());
+            ty.is_known().then_some(ty)
+        }
+        // 外层形状是语法本身决定的：即使元素类型推不出来，它仍然是 List / Map / Tuple。
+        NodeKind::List | NodeKind::Map | NodeKind::Tuple => {
+            let ty = infer_vty(node, env);
+            ty.is_known().then_some(ty)
+        }
+        // `infer_vty` 对 Lambda 一律 Unknown（闭包参数类型未建模）。这里只做一个保守的
+        // 外形状判定：闭包字面量一定是函数值，用它做算术运行期必然失败。
+        NodeKind::Lambda => Some(Vty::Named(FUNCTION_TYPE_NAME.to_string())),
+        // 比较 / 逻辑运算的结果一定是 Boolean（与两侧能不能比无关：比不出来时 run 本来也失败）。
+        NodeKind::Binary
+            if is_outcome_binary_op(node.text.as_deref().unwrap_or("")) =>
+        {
+            Some(Vty::Bool)
+        }
+        NodeKind::Unary if node.text.as_deref() == Some("not") => Some(Vty::Bool),
+        NodeKind::Name => fresh_function_name_vty(node, env),
+        NodeKind::Call => fresh_call_vty(node, env),
+        _ => None,
+    }
+}
+
+/// 结果类型与操作数无关的二元运算：比较与逻辑。
+fn is_outcome_binary_op(text: &str) -> bool {
+    matches!(
+        text,
+        "==" | "!=" | "<" | "<=" | ">" | ">=" | "is" | "is not" | "and" | "or" | "xor"
+    )
+}
+
+/// 函数名作为值：只有**唯一一条**顶层声明、且没有被任何绑定遮蔽时才认。
+///
+/// 不看 `env.vars` 里的类型；只把函数声明自身的形状拿来报类型。参数/返回推不出来也
+/// 无所谓——`Vty::Fn { .. }` 已经是确定非算术的外形状。
+fn fresh_function_name_vty(node: &Node, env: &TyEnv) -> Option<Vty> {
+    let name = node.text.as_deref()?;
+    if env.bound_names.contains(name) || env.vars.contains_key(name) {
+        return None;
+    }
+    let declarations = env.fns.get(&crate::overload::canonical_fn_name(name))?;
+    if declarations.len() != 1 {
+        return None;
+    }
+    let declaration = &declarations[0];
+    Some(Vty::Fn {
+        params: declaration.params.clone(),
+        ret: Box::new(declaration.ret.clone()),
+    })
+}
+
+/// 构造器调用 / 静态 stdlib 调用：只有**结构上确定**的这两种调用结果才算 fresh。
+///
+/// 用户函数、闭包、实例方法 / 成员调用一律不算：调用点允许 `Unknown` 实参，返回标注
+/// 也不是运行期保证（复核 `s2` / `s3` / `s6`），实例方法还会读到被写过的元素（`r11`）。
+fn fresh_call_vty(call: &Node, env: &TyEnv) -> Option<Vty> {
+    let callee = call.children.first()?;
+    match callee.kind {
+        NodeKind::Name => fresh_constructor_call_vty(callee, env),
+        NodeKind::Member => fresh_static_stdlib_call_vty(call, callee, env),
+        _ => None,
+    }
+}
+
+/// 内建构造器（`Integer` / `Number` / `Ok` / `Err` / `MapEntry`）与用户构造器。
+///
+/// 名字必须是**未绑定**的：同名局部变量 / 形参 / 模式变量会遮蔽它（没有作用域解析，
+/// 所以全文件任何一处绑定同名都按遮蔽处理）。同名用户函数也不按内建构造器算——
+/// 函数返回值不是值的事实。
+fn fresh_constructor_call_vty(callee: &Node, env: &TyEnv) -> Option<Vty> {
+    let name = callee.text.as_deref()?;
+    if env.bound_names.contains(name) || env.vars.contains_key(name) {
+        return None;
+    }
+    // 同名用户函数优先按「用户函数」保守放行：`named_types` 是全文件扫出来的（也含
+    // 引号 / 宏里的声明），若它被函数名遮蔽，`R(...)` 的运行期结果是函数返回值，
+    // 返回值标注不是值的事实。真正同名 record + fn 同时存在时也只是少报。
+    if env.fns.contains_key(&crate::overload::canonical_fn_name(name)) {
+        return None;
+    }
+    if env.named_types.contains(name) {
+        return Some(Vty::Named(name.to_string()));
+    }
+    match name {
+        "Integer" => Some(Vty::Int),
+        "Number" => Some(Vty::Num),
+        "Ok" | "Err" => Some(Vty::Result(
+            Box::new(Vty::Unknown),
+            Box::new(Vty::Unknown),
+        )),
+        "MapEntry" => Some(Vty::MapEntry(
+            Box::new(Vty::Unknown),
+            Box::new(Vty::Unknown),
+        )),
+        _ => None,
+    }
+}
+
+/// 静态 stdlib 调用（`Duration.seconds(1)` / `Json.parse(...)` / `Math.max(...)`）：
+/// 接收者必须是一个 stdlib 类型名且没有被任何绑定遮蔽；同时表里确实有同名的静态成员。
+/// 只有这时 `infer_vty` 返回的类型才是「签名说了算」的结果，而不是实例方法的猜测。
+fn fresh_static_stdlib_call_vty(call: &Node, callee: &Node, env: &TyEnv) -> Option<Vty> {
+    let receiver = callee.children.first()?;
+    if receiver.kind != NodeKind::Name {
+        return None;
+    }
+    let base = receiver.text.as_deref()?;
+    if env.bound_names.contains(base) || env.vars.contains_key(base) || !is_stdlib_type(base) {
+        return None;
+    }
+    let member = crate::overload::canonical_fn_name(
+        callee
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .trim_start_matches("?.")
+            .trim_start_matches('.'),
+    );
+    let has_static = crate::stdlib_members::STD_MEMBERS.iter().any(|(owner, members)| {
+        *owner == base
+            && members
+                .iter()
+                .any(|(name, _, is_static)| *is_static && *name == member)
+    });
+    if !has_static {
+        return None;
+    }
+    let ty = infer_vty(call, env);
+    ty.is_known().then_some(ty)
+}
+
+/// 全文件扫描**被绑定的名字**：`let` / `var` / `const`、函数与 lambda 的形参、模式变量、
+/// import 绑定。只用于「这个名字有没有可能被一个绑定 / 形参遮蔽」这一条保守判据，
+/// 不参与任何类型推导（B 明确不做作用域解析，也不按名字取类型）。
+fn collect_bound_names(node: &Node, out: &mut HashSet<String>) {
+    match node.kind {
+        NodeKind::Decl => {
+            if let Some(name) = &node.text {
+                out.insert(name.clone());
+            }
+        }
+        // import 的 `show a, b` / `for(i, j) => ...` 把若干名字塞在一个字符串里；
+        // 按标识符拆开全加进去（多算一个名字只是少报，不会误报）。
+        NodeKind::ImportBinding | NodeKind::ForMarker => {
+            if let Some(text) = &node.text {
+                for word in text.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+                    if !word.is_empty() {
+                        out.insert(word.to_string());
+                    }
+                }
+            }
+        }
+        NodeKind::Fn | NodeKind::Lambda => {
+            for child in &node.children {
+                if child.kind == NodeKind::Param
+                    && let Some(name) = &child.text
+                {
+                    out.insert(name.clone());
+                }
+            }
+        }
+        NodeKind::Pattern => collect_pattern_names(node, out),
+        _ => {}
+    }
+    for child in &node.children {
+        collect_bound_names(child, out);
+    }
+}
+
+/// 模式里的 `Name` 节点是绑定（for 子句的循环变量、switch 模式变量等）。
+fn collect_pattern_names(node: &Node, out: &mut HashSet<String>) {
+    if node.kind == NodeKind::Name
+        && let Some(name) = &node.text
+    {
+        out.insert(name.clone());
+    }
+    for child in &node.children {
+        collect_pattern_names(child, out);
     }
 }
 
@@ -3087,6 +3371,10 @@ struct TyEnv {
     /// 类型标注的相容判断要靠它：「接口引用指向实现类实例」是接口的用途，
     /// 不是类型错误。只在**明确写了 implements / extends** 的地方登记，没写就没有关系。
     bases: HashMap<String, Vec<String>>,
+    /// 全文件里被绑定过的名字：`let` / `var` / `const`、函数与 lambda 形参、模式变量、
+    /// import 绑定。只用于 fresh 值的遮蔽判断（ADR 0042 B：不做作用域解析、不按名字取类型）——
+    /// 一个可能被绑定 / 形参遮蔽的名字，不能当函数名 / 构造器 / 静态 stdlib 类型名来信任。
+    bound_names: HashSet<String>,
 }
 
 impl TyEnv {
@@ -3761,6 +4049,7 @@ fn collect_ty_env(root: &Node) -> TyEnv {
         }
     }
     walk(root, &mut env, 0);
+    collect_bound_names(root, &mut env.bound_names);
     infer_decls_in(root, &mut env);
     env
 }
@@ -5093,18 +5382,51 @@ fn walk_typing_at(
                 _ => false,
             };
             if !text_concat {
+                // `+` 的 Text 拼接（已由上面整段跳过）之外，Text 只对 `+` 合法：`+=` 并不
+                // 因为右值是 Text 就放行——它只有左值本身是 Text 时才在运行期拼接。
+                let accepts_text = op == "+";
+                // `+` / `+=` 的拼接取决于另一侧的运行期类型；只有**两侧都是 fresh 值**时
+                // 这个前提才成立（ADR 0042 B）。一侧可能是会过期的名字 / 下标 / 字段，
+                // 就两侧都不判；其余算术运算符两侧各自独立。
+                let pair_is_fresh = if matches!(op, "+" | "+=") {
+                    left.is_some_and(|operand| fresh_operand_vty(operand, env).is_some())
+                        && right.is_some_and(|operand| fresh_operand_vty(operand, env).is_some())
+                } else {
+                    true
+                };
                 if let Some(left) = left {
-                    check_arithmetic_operand(left, env, &format!("运算符 {op}"), errors);
+                    check_arithmetic_operand(
+                        left,
+                        env,
+                        &format!("运算符 {op}"),
+                        accepts_text,
+                        pair_is_fresh,
+                        errors,
+                    );
                 }
                 if let Some(right) = right {
-                    check_arithmetic_operand(right, env, &format!("运算符 {op}"), errors);
+                    check_arithmetic_operand(
+                        right,
+                        env,
+                        &format!("运算符 {op}"),
+                        accepts_text,
+                        pair_is_fresh,
+                        errors,
+                    );
                 }
             }
         }
         NodeKind::Unary if is_arithmetic_unary_op(node.text.as_deref().unwrap_or("")) => {
             let op = node.text.as_deref().unwrap_or("");
             if let Some(inner) = node.children.first() {
-                check_arithmetic_operand(inner, env, &format!("一元 {op}"), errors);
+                check_arithmetic_operand(
+                    inner,
+                    env,
+                    &format!("一元 {op}"),
+                    false,
+                    true,
+                    errors,
+                );
             }
         }
         // 模式位置的 `.name` 是文本常量：被匹配值必须是 Text（见 0004）
