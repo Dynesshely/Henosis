@@ -97,7 +97,7 @@ fn main() {
 
 | 旧行为（修前实测） | 现行为（修后） |
 |---|---|
-| `Net.post(url, {}, [65, 66, 67])` 以空体发出、且不带 `Content-Type` | `Err(kind: .protocol)`，`detail` 说明 P1 不支持 `List<Byte>` 请求体 |
+| `Net.post(url, {}, [65, 66, 67])` 以空体发出、且不带 `Content-Type` | `Err(kind: .protocol)`，`detail` 要求把字节改用 `Bytes` 放进 `bodyBytes`（旧 `List<Integer>` 写法不再被接受） |
 | POST / PUT 的 `Content-Type` 被强制覆盖成 `application/json`（显式头无效） | 调用方给的 `Content-Type` 原样发出；缺省才补 `text/plain; charset=utf-8` |
 | 非 UTF-8 响应体被有损解码成替换字符（`FF FE 00 41` → 4 个字符），原字节丢失 | `body` 为空串、`text()` 返回 `Err(.protocol)`、`bytes()` 与服务器字节完全一致 |
 
