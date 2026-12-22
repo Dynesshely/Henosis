@@ -445,7 +445,7 @@ fn build_llvm(source: &str, dir: &str, exe: &str) -> Result<(), String> {
 | 目标 ABI 探测 | `rt::link_support` 内部（只服务于内嵌库能否混链） |
 | `--link` 附加目标、`--lib` 静态库归档、`HENOSIS_AR` | `main.rs` |
 | WASM 目标（`_start` 包装、加载器、`index.html`） | `main.rs` + [l4-wasm-plan.md](l4-wasm-plan.md) |
-| 链接期 C ABI（`extern fn` / `export fn`） | 仅 C 后端，见 [0043](decisions/0043-ffi-abi.md) |
+| 链接期 C ABI（`extern fn` / `export fn`） | C 与 LLVM 两个原生后端均实现，见 [0043](decisions/0043-ffi-abi.md) |
 
 ## 8. 版本策略：`API_VERSION`
 
