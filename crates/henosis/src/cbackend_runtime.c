@@ -4965,3 +4965,233 @@ hi_str_result hi_bytes_to_text(hi_bytes value) {
     result.error = NULL;
     return result;
 }
+
+
+/* ---- Bytes I/O：Bytes? / Result<Bytes, E> 与 Fs 二进制入口（ADR 0044 D3 / D5）----
+ *
+ * 布局与其它可选 / 结果聚合同一条口径：
+ *   hi_opt_bytes    { int has; hi_bytes value; }
+ *   hi_bytes_result { int is_err; hi_bytes value; const char *error; }
+ * 与 LLVM 侧的 %hi_opt_bytes / %hi_bytes_result 逐字段一致。
+ */
+typedef struct {
+    int has;
+    hi_bytes value;
+} hi_opt_bytes;
+
+int hi_opt_bytes_has(hi_opt_bytes option) { return option.has; }
+
+void hi_print_opt_bytes(hi_opt_bytes option) {
+    if (option.has) {
+        hi_print_bytes(option.value);
+    } else {
+        hi_print_str("null");
+    }
+}
+
+void hi_print_opt_bytes_fields(int has, hi_int len, const unsigned char *data) {
+    if (has) {
+        hi_bytes value;
+        value.len = len;
+        value.data = data;
+        hi_print_bytes(value);
+    } else {
+        hi_print_str("null");
+    }
+}
+
+void hi_fmt_opt_bytes(char *slot, int has, hi_int len, const unsigned char *data) {
+    if (has) {
+        hi_fmt_bytes(slot, len, data);
+    } else {
+        hi_fmt_str(slot, "null");
+    }
+}
+
+typedef struct {
+    int is_err;
+    hi_bytes value;
+    const char *error;
+} hi_bytes_result;
+
+void hi_print_bytes_result(hi_bytes_result result) {
+    if (result.is_err) {
+        hi_print_str("Err(");
+        hi_print_str(result.error ? result.error : "null");
+        hi_print_str(")");
+    } else {
+        hi_print_str("Ok(");
+        hi_print_bytes(result.value);
+        hi_print_str(")");
+    }
+}
+
+void hi_print_bytes_result_fields(int is_err, hi_int len, const unsigned char *data, const char *error) {
+    hi_bytes_result result;
+    result.is_err = is_err;
+    result.value.len = len;
+    result.value.data = data;
+    result.error = error;
+    hi_print_bytes_result(result);
+}
+
+int hi_bytes_result_equal(hi_bytes_result a, hi_bytes_result b) {
+    if (a.is_err != b.is_err) return 0;
+    if (a.is_err) return hi_text_equal(a.error, b.error);
+    return hi_bytes_equal(a.value, b.value);
+}
+
+/* 原始字节读取：与 hi_fs_read 同一组错误文案（读取失败 <path>: <os error>），只是不补 NUL、
+ * 也不做 UTF-8 解码。读到的字节复制进运行边界 arena（ADR 0044 D4）。 */
+void hi_fs_read_bytes_ptr(const char *path, int *is_err, hi_int *len, const unsigned char **data, const char **error) {
+    *is_err = 0;
+    *len = 0;
+    *data = NULL;
+    *error = NULL;
+    if (!path) path = "";
+#if defined(_WIN32)
+    wchar_t *wpath = hi_to_wide(path);
+    HANDLE handle = CreateFileW(wpath, GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD code = GetLastError();
+        free(wpath);
+        *is_err = 1;
+        *error = hi_fs_fail("读取失败 ", path, (long)code);
+        return;
+    }
+    free(wpath);
+    LARGE_INTEGER size;
+    size.QuadPart = 0;
+    GetFileSizeEx(handle, &size);
+    size_t capacity = (size_t)size.QuadPart;
+    unsigned char *buffer = (unsigned char *)hi_run_alloc((hi_int)(capacity > 0 ? capacity : 1));
+    size_t used = 0;
+    while (used < capacity) {
+        DWORD got = 0;
+        DWORD want = (DWORD)(capacity - used);
+        if (!ReadFile(handle, buffer + used, want, &got, NULL)) {
+            DWORD code = GetLastError();
+            CloseHandle(handle);
+            *is_err = 1;
+            *error = hi_fs_fail("读取失败 ", path, (long)code);
+            return;
+        }
+        if (got == 0) break;
+        used += (size_t)got;
+    }
+    CloseHandle(handle);
+    *len = (hi_int)used;
+    *data = buffer;
+#else
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        *is_err = 1;
+        *error = hi_fs_fail("读取失败 ", path, (long)errno);
+        return;
+    }
+    size_t capacity = 4096;
+    size_t used = 0;
+    unsigned char *scratch = (unsigned char *)malloc(capacity);
+    if (!scratch) {
+        fclose(file);
+        fputs("内存分配失败\n", stderr);
+        exit(1);
+    }
+    for (;;) {
+        if (used + 4096 > capacity) {
+            capacity *= 2;
+            scratch = (unsigned char *)realloc(scratch, capacity);
+            if (!scratch) { fclose(file); fputs("内存分配失败\n", stderr); exit(1); }
+        }
+        size_t got = fread(scratch + used, 1, 4096, file);
+        used += got;
+        if (got < 4096) {
+            if (ferror(file)) {
+                int code = errno;
+                fclose(file);
+                free(scratch);
+                *is_err = 1;
+                *error = hi_fs_fail("读取失败 ", path, (long)code);
+                return;
+            }
+            break;
+        }
+    }
+    fclose(file);
+    unsigned char *buffer = (unsigned char *)hi_run_alloc((hi_int)(used > 0 ? used : 1));
+    if (used > 0) memcpy(buffer, scratch, used);
+    free(scratch);
+    *len = (hi_int)used;
+    *data = buffer;
+#endif
+}
+
+/* 原始字节写入：与 hi_fs_write_common 同一组错误文案；按显式长度写，不经 strlen。 */
+static int hi_fs_write_bytes_common(const char *path, hi_int len, const unsigned char *data, const char **error) {
+#if defined(_WIN32)
+    wchar_t *wpath = hi_to_wide(path);
+    HANDLE handle = CreateFileW(wpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD code = GetLastError();
+        free(wpath);
+        *error = hi_fs_fail("写入失败 ", path, (long)code);
+        return 1;
+    }
+    free(wpath);
+    const unsigned char *cursor = data ? data : (const unsigned char *)"";
+    size_t left = len > 0 ? (size_t)len : 0;
+    while (left > 0) {
+        DWORD written = 0;
+        DWORD want = left > 0x7fffffff ? 0x7fffffff : (DWORD)left;
+        if (!WriteFile(handle, cursor, want, &written, NULL) || written == 0) {
+            DWORD code = GetLastError();
+            CloseHandle(handle);
+            *error = hi_fs_fail("写入失败 ", path, (long)code);
+            return 1;
+        }
+        cursor += written;
+        left -= written;
+    }
+    CloseHandle(handle);
+    return 0;
+#else
+    FILE *file = fopen(path, "wb");
+    if (!file) {
+        *error = hi_fs_fail("写入失败 ", path, (long)errno);
+        return 1;
+    }
+    if (len > 0 && fwrite(data, 1, (size_t)len, file) != (size_t)len) {
+        int code = errno;
+        fclose(file);
+        *error = hi_fs_fail("写入失败 ", path, (long)code);
+        return 1;
+    }
+    fclose(file);
+    return 0;
+#endif
+}
+
+void hi_fs_write_bytes_ptr(const char *path, hi_int len, const unsigned char *data, int *is_err, const char **error) {
+    *error = NULL;
+    *is_err = hi_fs_write_bytes_common(path, len, data, error);
+}
+
+hi_bytes_result hi_fs_read_bytes(const char *path) {
+    hi_bytes_result result;
+    hi_int len = 0;
+    const unsigned char *data = NULL;
+    hi_fs_read_bytes_ptr(path, &result.is_err, &len, &data, &result.error);
+    result.value.len = len;
+    result.value.data = data;
+    return result;
+}
+
+hi_result hi_fs_write_bytes(const char *path, hi_bytes content) {
+    hi_result result;
+    hi_fs_write_bytes_ptr(path, content.len, content.data, &result.is_err, &result.error);
+    result.value = 0;
+    result.obj = NULL;
+    return result;
+}

@@ -3744,6 +3744,9 @@ impl Generator {
             // 的汇合临时量于是生成 `hi_bytes hi_tN = 0;`，clang 报
             // 「initializing 'hi_bytes' with an expression of incompatible type 'int'」。
             "hi_bytes" => "(hi_bytes){ 0, 0 }".to_string(),
+            // Bytes? / Result<Bytes, E>（ADR 0044 D3）：载荷是 hi_bytes 聚合。
+            "hi_opt_bytes" => "(hi_opt_bytes){ 0, { 0, 0 } }".to_string(),
+            "hi_bytes_result" => "(hi_bytes_result){ 0, { 0, 0 }, 0 }".to_string(),
             _ => "0".to_string(),
         }
     }
@@ -4835,6 +4838,51 @@ impl Generator {
                     }
                 }
                 // 三个 net 记录字段的新可空聚合结构相等：null 只等于 null，
+                // Bytes?（ADR 0044 D3）：与被比较的裸 Bytes 一并处理；缺失只等于缺失。
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if let (Some(left_ty), Some(right_ty)) =
+                        (self.value_ctype_opt(left), self.value_ctype_opt(right))
+                    {
+                        if left_ty == "hi_opt_bytes" || right_ty == "hi_opt_bytes" {
+                            if left_ty == right_ty && left_ty == "hi_opt_bytes" {
+                                let left_code = self.emit_value(left)?;
+                                let right_code = self.emit_value(right)?;
+                                let lh = self.fresh_temp();
+                                let rh = self.fresh_temp();
+                                let call = format!(
+                                    "({{ hi_opt_bytes {lh} = {left_code}; hi_opt_bytes {rh} = {right_code}; ({lh}.has == {rh}.has && (!{lh}.has || hi_bytes_equal({lh}.value, {rh}.value))); }})"
+                                );
+                                return Ok(match op {
+                                    BinOp::Eq => format!("({call} != 0)"),
+                                    _ => format!("({call} == 0)"),
+                                });
+                            }
+                            let (opt_left, opt_code, plain_code) = if left_ty == "hi_opt_bytes" {
+                                (true, self.emit_value(left)?, self.emit_value(right)?)
+                            } else if right_ty == "hi_opt_bytes" {
+                                (false, self.emit_value(right)?, self.emit_value(left)?)
+                            } else {
+                                (false, String::new(), String::new())
+                            };
+                            if left_ty == "hi_opt_bytes" && right_ty == "hi_bytes"
+                                || left_ty == "hi_bytes" && right_ty == "hi_opt_bytes"
+                            {
+                                let oh = self.fresh_temp();
+                                let ph = self.fresh_temp();
+                                let call = if opt_left {
+                                    format!("({{ hi_opt_bytes {oh} = {opt_code}; hi_bytes {ph} = {plain_code}; ({oh}.has && hi_bytes_equal({oh}.value, {ph})); }})")
+                                } else {
+                                    format!("({{ hi_opt_bytes {oh} = {opt_code}; hi_bytes {ph} = {plain_code}; ({oh}.has && hi_bytes_equal({ph}, {oh}.value)); }})")
+                                };
+                                return Ok(match op {
+                                    BinOp::Eq => format!("({call} != 0)"),
+                                    _ => format!("({call} == 0)"),
+                                });
+                            }
+                        }
+                    }
+                }
+                // 三个 net 记录字段的新可空聚合结构相等：null 只等于 null，
                 // 两边有值时按载荷比（Url 深比较 / Header、Tls 走记录相等器 / Duration 比毫秒）。
                 if matches!(op, BinOp::Eq | BinOp::Ne) {
                     if let (Some(left_ty), Some(right_ty)) =
@@ -5113,6 +5161,7 @@ impl Generator {
                                 "hi_result" => Some("hi_result_equal"),
                                 "hi_ilist_result" => Some("hi_ilist_result_equal"),
                                 "hi_vlist_result" => Some("hi_vlist_result_equal"),
+                                "hi_bytes_result" => Some("hi_bytes_result_equal"),
                                 _ => None,
                             };
                             if let Some(function) = function {
@@ -5463,7 +5512,7 @@ impl Generator {
                     // 右侧 null 落载荷的零值（与 LLVM 的 `?? null` 同一语义）。
                     if matches!(
                         opt_ty.as_str(),
-                        "hi_opt_url" | "hi_opt_header" | "hi_opt_tls" | "hi_opt_duration"
+                        "hi_opt_url" | "hi_opt_header" | "hi_opt_tls" | "hi_opt_duration" | "hi_opt_bytes"
                     ) {
                         let payload = Self::optional_payload(&opt_ty).unwrap();
                         let fallback = if matches!(right_ir, Value::Literal(Literal::Null)) {
@@ -7929,6 +7978,9 @@ impl Generator {
                     "const char*" => "hi_print_str",
                     "hi_float" => "hi_print_float",
                     "int" => "hi_print_bool",
+                    // Bytes? 的 `??` 结果是载荷 Bytes（ADR 0044 D5）：走规范 `b"..."` 打印器；
+                    // 缺这一格会落进 `hi_print_int`，clang 报 passing 'hi_bytes' to 'hi_int'。
+                    "hi_bytes" => "hi_print_bytes",
                     _ => "hi_print_int",
                 }
             }
@@ -8226,6 +8278,7 @@ impl Generator {
             // n01：可空标量列表（缺失印 null，命中印列表）。
             "hi_opt_ilist" => "hi_print_opt_ilist",
             "hi_opt_slist" => "hi_print_opt_slist",
+            "hi_opt_bytes" => "hi_print_opt_bytes",
             other => return Err(format!("ir_to_c 没有可选值 {other} 的打印器")),
         };
         Ok(format!("{printer}({code}); hi_nl();"))
@@ -8292,6 +8345,10 @@ impl Generator {
             // `Result<List<Integer>, …>`：载荷是 `hi_ilist`，同样只收拆开的 len / items。
             ("hi_ilist_result", _) => Ok(format!(
                 "hi_print_ilist_result_fields({code}.is_err, {code}.value.len, {code}.value.items, {code}.error); hi_nl();"
+            )),
+            // `Result<Bytes, …>`：载荷是 hi_bytes，同样只收拆开的 len / data。
+            ("hi_bytes_result", _) => Ok(format!(
+                "hi_print_bytes_result_fields({code}.is_err, {code}.value.len, {code}.value.data, {code}.error); hi_nl();"
             )),
             // `Result<List<Number|Boolean>, …>`：载荷是 `hi_vlist`（值槽列表）。
             // 运行时按**动态标签**印元素——Number 的列表里可以有 Integer 标签的 1。
@@ -8759,7 +8816,7 @@ impl Generator {
                     ("body".to_string(), nullable(Ty::Text)),
                     (
                         "bodyBytes".to_string(),
-                        nullable(Ty::List(Box::new(Ty::Int))),
+                        nullable(Ty::Bytes),
                     ),
                     (
                         "timeout".to_string(),
@@ -8781,7 +8838,7 @@ impl Generator {
                     ("body".to_string(), nullable(Ty::Text)),
                     (
                         "bodyBytes".to_string(),
-                        nullable(Ty::List(Box::new(Ty::Int))),
+                        nullable(Ty::Bytes),
                     ),
                 ];
                 self.register_synthesized_record(c_name, &fields);
@@ -10888,6 +10945,7 @@ impl Generator {
                 // n01：可空标量列表的字段插值（缺失写 null）。
                 "hi_opt_ilist" => format!("hi_fmt_opt_ilist(slot, v.{field}.has, v.{field}.value.len, v.{field}.value.items);"),
                 "hi_opt_slist" => format!("hi_fmt_opt_slist(slot, v.{field}.has, v.{field}.value.len, v.{field}.value.items);"),
+                "hi_opt_bytes" => format!("hi_fmt_opt_bytes(slot, v.{field}.has, v.{field}.value.len, v.{field}.value.data);"),
                 // n08：可空 Map 的字段插值（缺失写 null；V 四类标量按动态标签写池）。
                 "hi_opt_map" => format!("hi_fmt_opt_map_display(slot, v.{field}.has, v.{field}.value.len, v.{field}.value.keys, v.{field}.value.values);"),
                 // 与 `hi_print_<Record>` 的同一条边界：类字段（`hi_cls_X`）没有
@@ -11452,6 +11510,8 @@ impl Generator {
             return "hi_json_str_result";
         }
         match ok {
+            // Bytes（ADR 0044 D5）：`Fs.readBytes` / `Response.bytes()` 的 Ok 载荷。
+            crate::ir::Ty::Bytes => "hi_bytes_result",
             crate::ir::Ty::Text => "hi_str_result",
             crate::ir::Ty::Num => "hi_fresult",
             crate::ir::Ty::Named(name) => match name.as_str() {
@@ -11582,6 +11642,7 @@ impl Generator {
             // 字段名是 `text` 而不是 `value`（见 `bind_payload` 的字段选择）。
             "hi_json_str_result" => "const char*",
             "hi_slist_result" => "hi_slist",
+            "hi_bytes_result" => "hi_bytes",
             "hi_ilist_result" => "hi_ilist",
             "hi_vlist_result" => "hi_vlist",
             "hi_rlist_result" => "hi_rlist",
@@ -12834,6 +12895,8 @@ impl Generator {
             ("Math", "pow") => format!("pow((double)({arg0}), (double)({arg1}))"),
             // ---- Fs ----
             ("Fs", "read") => format!("hi_fs_read({arg0})"),
+            ("Fs", "readBytes") => format!("hi_fs_read_bytes({arg0})"),
+            ("Fs", "writeBytes") => format!("hi_fs_write_bytes({arg0}, {arg1})"),
             ("Fs", "write") => format!("hi_fs_write({arg0}, {arg1})"),
             ("Fs", "append") => format!("hi_fs_append({arg0}, {arg1})"),
             ("Fs", "exists") => format!("hi_fs_exists({arg0})"),
@@ -13193,7 +13256,8 @@ impl Generator {
             ("Math", "pow") => Some("hi_float"),
             // ---- Fs ----
             ("Fs", "read") => Some("hi_str_result"),
-            ("Fs", "write") | ("Fs", "append") | ("Fs", "remove") | ("Fs", "mkdir") => {
+            ("Fs", "readBytes") => Some("hi_bytes_result"),
+            ("Fs", "write") | ("Fs", "writeBytes") | ("Fs", "append") | ("Fs", "remove") | ("Fs", "mkdir") => {
                 Some("hi_result")
             }
             ("Fs", "exists") | ("Fs", "isFile") | ("Fs", "isDirectory") => Some("int"),
@@ -13523,6 +13587,8 @@ impl Generator {
                         // n01：可空标量列表的 `??` 结果是它的载荷列表。
                         Some("hi_opt_ilist") => Some("hi_ilist".to_string()),
                         Some("hi_opt_slist") => Some("hi_slist".to_string()),
+                        // Bytes? 的 `??` 结果是载荷 Bytes。
+                        Some("hi_opt_bytes") => Some("hi_bytes".to_string()),
                         // n08：可空 Map 的 `??` 结果是它的载荷 Map。
                         Some("hi_opt_map") => Some("hi_map".to_string()),
                         // 三个 net 记录字段的新可空聚合：`??` 的结果是载荷类型。
@@ -14217,6 +14283,12 @@ impl Generator {
             };
             // n01：可空列表走拆字段的 `hi_fmt_opt_*`（列表聚合按值传参只在 C 侧；
             // 这里传字段，与 LLVM 侧同一个运行时入口）。
+            if ty == "hi_opt_bytes" {
+                return Ok((
+                    format!("{ty} {temp} = {code};"),
+                    format!("hi_fmt_opt_bytes({slot}, {temp}.has, {temp}.value.len, {temp}.value.data);"),
+                ));
+            }
             if ty == "hi_opt_ilist" {
                 return Ok((
                     format!("{ty} {temp} = {code};"),
@@ -14353,6 +14425,7 @@ impl Generator {
                             "hi_opt_val" => "hi_print_opt_val",
                             "hi_opt_ilist" => "hi_print_opt_ilist",
                             "hi_opt_slist" => "hi_print_opt_slist",
+                            "hi_opt_bytes" => "hi_print_opt_bytes",
                             _ => "hi_print_opt_str",
                         };
                         statements.push(format!("{printer}({code});"));
@@ -15885,6 +15958,8 @@ impl Generator {
             Ty::Text => Some("hi_opt_str"),
             Ty::Num => Some("hi_opt_float"),
             Ty::Bool => Some("hi_opt_bool"),
+            // Bytes?（ADR 0044 D3）：载荷是 hi_bytes 聚合。
+            Ty::Bytes => Some("hi_opt_bytes"),
             // n01：只收标量元素的两种列表（Integer / Text）。
             // 其余列表（Number / Boolean / 记录 / 嵌套列表）与 Map 的可空版本
             // 由 `reject_unsupported_nullable_containers` 明确拒绝。
@@ -15916,6 +15991,8 @@ impl Generator {
             // n01：可空标量列表的载荷就是列表聚合本身。
             "hi_opt_ilist" => Some("hi_ilist"),
             "hi_opt_slist" => Some("hi_slist"),
+            // Bytes?（ADR 0044 D3）。
+            "hi_opt_bytes" => Some("hi_bytes"),
             // n08：可空 Map 的载荷就是 Map 聚合本身。
             "hi_opt_map" => Some("hi_map"),
             // 三个 net 记录字段的新可空聚合载荷。
@@ -16117,6 +16194,7 @@ impl Generator {
                 // `coerce_to_ctype`（含 `[]` 的容器换壳），再包成 `{ 1, 载荷 }`。
                 if target == "hi_opt_ilist"
                     || target == "hi_opt_slist"
+                    || target == "hi_opt_bytes"
                     || target == "hi_opt_map"
                     || target == "hi_opt_url"
                     || target == "hi_opt_header"
@@ -16233,6 +16311,7 @@ impl Generator {
             "hi_opt_val" => Some("hi_opt_val_has"),
             "hi_opt_ilist" => Some("hi_opt_ilist_has"),
             "hi_opt_slist" => Some("hi_opt_slist_has"),
+            "hi_opt_bytes" => Some("hi_opt_bytes_has"),
             "hi_opt_map" => Some("hi_opt_map_has"),
             _ => None,
         }
@@ -16903,6 +16982,7 @@ impl Generator {
                     "hi_opt_bool" => "hi_print_opt_bool",
                     "hi_opt_ilist" => "hi_print_opt_ilist",
                     "hi_opt_slist" => "hi_print_opt_slist",
+                    "hi_opt_bytes" => "hi_print_opt_bytes",
                     // Bytes（ADR 0044 D2）：整值印规范字面量 `b"…"`，与 `print(b)` 同一入口。
                     // 记录字段的打印器是**生成期定死**的，所以要在这里显式登记一格；
                     // 漏了这一格，`record Packet { payload: Bytes }` 的任何打印都编不过。
@@ -17037,6 +17117,7 @@ impl Generator {
                         // n01：可空标量列表先比 has，两边都有值时逐元素比（null 只等于 null）。
                         "hi_opt_ilist" => format!("hi_opt_ilist_equal_fields(a.{field}.has, a.{field}.value.len, a.{field}.value.items, b.{field}.has, b.{field}.value.len, b.{field}.value.items)"),
                         "hi_opt_slist" => format!("hi_opt_slist_equal_fields(a.{field}.has, a.{field}.value.len, a.{field}.value.items, b.{field}.has, b.{field}.value.len, b.{field}.value.items)"),
+                        "hi_opt_bytes" => format!("(a.{field}.has == b.{field}.has && (!a.{field}.has || hi_bytes_equal(a.{field}.value, b.{field}.value)))"),
                         // n08：可空 Map 字段先比 has，再按 Map 结构（键序 + 逐槽）比。
                         // V 被闸门限为 Integer / Text / Boolean，hi_map_equal 的逐槽比较就是答案。
                         "hi_opt_map" => format!("hi_opt_map_equal_fields(a.{field}.has, a.{field}.value.len, a.{field}.value.keys, a.{field}.value.values, b.{field}.has, b.{field}.value.len, b.{field}.value.keys, b.{field}.value.values)"),

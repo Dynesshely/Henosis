@@ -6063,14 +6063,14 @@ fn net_tls_constructor_fields_run_three_way() {
 /// `Response` 的合法非空字段、字段读取、相等、判空与命名实参乱序。
 const NET_RESPONSE_FIELDS: &str = r#"switch Url.parse("http://example.com/a?x=1") {
     Ok(u) => {
-        let r = Response(status: 200, headers: Header().with("A", "b"), url: u, body: "ok", bodyBytes: [111, 107])
+        let r = Response(status: 200, headers: Header().with("A", "b"), url: u, body: "ok", bodyBytes: b"ok")
         print(r)
         print(r.status)
         print(r.headers)
         print(r.url)
         print(r.body)
         print(r.bodyBytes)
-        print(r == Response(status: 200, headers: Header().with("A", "b"), url: u, body: "ok", bodyBytes: [111, 107]))
+        print(r == Response(status: 200, headers: Header().with("A", "b"), url: u, body: "ok", bodyBytes: b"ok"))
         print(r == Response())
         let empty = Response()
         print(empty.status == null)
@@ -6089,12 +6089,12 @@ fn net_response_constructor_fields_run_three_way() {
     assert_eq!(
         expected,
         concat!(
-            "Response { status: 200, headers: Header { entries: [HeaderEntry { name: a, value: b }] }, url: Url { scheme: http, userinfo: null, host: example.com, port: null, path: /a, query: x=1, fragment: null }, body: ok, bodyBytes: [111, 107] }\n",
+            "Response { status: 200, headers: Header { entries: [HeaderEntry { name: a, value: b }] }, url: Url { scheme: http, userinfo: null, host: example.com, port: null, path: /a, query: x=1, fragment: null }, body: ok, bodyBytes: b\"ok\" }\n",
             "200\n",
             "Header { entries: [HeaderEntry { name: a, value: b }] }\n",
             "Url { scheme: http, userinfo: null, host: example.com, port: null, path: /a, query: x=1, fragment: null }\n",
             "ok\n",
-            "[111, 107]\n",
+            "b\"ok\"\n",
             "true\n",
             "false\n",
             "true\n",
@@ -6108,11 +6108,11 @@ fn net_response_constructor_fields_run_three_way() {
     run_three_way("net-response-fields", NET_RESPONSE_FIELDS);
 }
 
-/// `Request` 的合法非空字段（含 `List<Byte>` / `Duration` / 嵌套 `Tls`）、
+/// `Request` 的合法非空字段（含 `Bytes` / `Duration` / 嵌套 `Tls`）、
 /// 字段读取、相等、判空，以及命名实参乱序。
 const NET_REQUEST_FIELDS: &str = r#"switch Url.parse("http://example.com/a?x=1") {
     Ok(u) => {
-        let req = Request(url: u, method: .post, headers: Header().with("Content-Type", "text/plain"), body: "hi", bodyBytes: [104, 105], timeout: Duration.seconds(5), tls: Tls(verify: .system, serverName: "example.com"), followRedirects: false)
+        let req = Request(url: u, method: .post, headers: Header().with("Content-Type", "text/plain"), body: "hi", bodyBytes: b"hi", timeout: Duration.seconds(5), tls: Tls(verify: .system, serverName: "example.com"), followRedirects: false)
         print(req)
         print(req.url)
         print(req.method)
@@ -6122,7 +6122,7 @@ const NET_REQUEST_FIELDS: &str = r#"switch Url.parse("http://example.com/a?x=1")
         print(req.timeout)
         print(req.tls)
         print(req.followRedirects)
-        print(req == Request(url: u, method: .post, headers: Header().with("Content-Type", "text/plain"), body: "hi", bodyBytes: [104, 105], timeout: Duration.seconds(5), tls: Tls(verify: .system, serverName: "example.com"), followRedirects: false))
+        print(req == Request(url: u, method: .post, headers: Header().with("Content-Type", "text/plain"), body: "hi", bodyBytes: b"hi", timeout: Duration.seconds(5), tls: Tls(verify: .system, serverName: "example.com"), followRedirects: false))
         let empty = Request()
         print(empty == Request())
         print(empty.tls == null)
@@ -6140,12 +6140,12 @@ fn net_request_constructor_fields_run_three_way() {
     assert_eq!(
         expected,
         concat!(
-            "Request { url: Url { scheme: http, userinfo: null, host: example.com, port: null, path: /a, query: x=1, fragment: null }, method: post, headers: Header { entries: [HeaderEntry { name: content-type, value: text/plain }] }, body: hi, bodyBytes: [104, 105], timeout: Duration { millis: 5000 }, tls: Tls { verify: system, roots: null, serverName: example.com }, followRedirects: false }\n",
+            "Request { url: Url { scheme: http, userinfo: null, host: example.com, port: null, path: /a, query: x=1, fragment: null }, method: post, headers: Header { entries: [HeaderEntry { name: content-type, value: text/plain }] }, body: hi, bodyBytes: b\"hi\", timeout: Duration { millis: 5000 }, tls: Tls { verify: system, roots: null, serverName: example.com }, followRedirects: false }\n",
             "Url { scheme: http, userinfo: null, host: example.com, port: null, path: /a, query: x=1, fragment: null }\n",
             "post\n",
             "Header { entries: [HeaderEntry { name: content-type, value: text/plain }] }\n",
             "hi\n",
-            "[104, 105]\n",
+            "b\"hi\"\n",
             "Duration { millis: 5000 }\n",
             "Tls { verify: system, roots: null, serverName: example.com }\n",
             "false\n",

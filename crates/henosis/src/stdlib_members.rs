@@ -52,9 +52,9 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
     ]),
     ("Fs", &[
         ("read", "fs.read(path: Path) -> Result<String, FsError>", true),
-        ("readBytes", "fs.readBytes(path: Path) -> Result<List<Byte>, FsError>", true),
+        ("readBytes", "fs.readBytes(path: Path) -> Result<Bytes, FsError>", true),
         ("write", "fs.write(path: Path, content: String) -> Result<None, FsError>", true),
-        ("writeBytes", "fs.writeBytes(path: Path, content: List<Byte>) -> Result<None, FsError>", true),
+        ("writeBytes", "fs.writeBytes(path: Path, content: Bytes) -> Result<None, FsError>", true),
         ("append", "fs.append(path: Path, content: String) -> Result<None, FsError>", true),
         ("exists", "fs.exists(path: Path) -> Boolean", true),
         ("stat", "fs.stat(path: Path) -> Result<Entry, FsError>", true),
@@ -235,7 +235,7 @@ pub static STD_MEMBERS: &[(&str, &[(&str, &str, bool)])] = &[
     ]),
     ("Response", &[
         ("text", "r.text() -> Result<String, NetError>", false),
-        ("bytes", "r.bytes() -> Result<List<Byte>, NetError>", false),
+        ("bytes", "r.bytes() -> Result<Bytes, NetError>", false),
         ("isOk", "r.isOk() -> Boolean", false),
         ("stream", "r.stream() -> Iter<List<Byte>>", false),
     ]),

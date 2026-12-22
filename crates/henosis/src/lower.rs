@@ -5290,6 +5290,7 @@ impl<'a> Lowerer<'a> {
             Value::Literal(crate::ir::Literal::Text(_)) => Some(Ty::Text),
             Value::Literal(crate::ir::Literal::Float(_)) => Some(Ty::Num),
             Value::Literal(crate::ir::Literal::Bool(_)) => Some(Ty::Bool),
+            Value::Literal(crate::ir::Literal::Bytes(_)) => Some(Ty::Bytes),
             _ => None,
         }
     }
@@ -5308,7 +5309,7 @@ impl<'a> Lowerer<'a> {
             return None;
         };
         match **inner {
-            Ty::Int | Ty::Text | Ty::Num | Ty::Bool => Some(inner),
+            Ty::Int | Ty::Text | Ty::Num | Ty::Bool | Ty::Bytes => Some(inner),
             // n01：可空标量列表（List<Integer>? / List<Text>?）的可空标签也要
             // 落进 slot_types，否则局部槽 / 可空返回会被初值反推成裸列表。
             // 其余载荷（Number / Boolean / 记录 / 嵌套列表 / Map）不登记，

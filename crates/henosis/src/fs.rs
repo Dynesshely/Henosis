@@ -196,7 +196,7 @@ pub fn current_directory() -> Value {
 // 2. `walk` 返回 `List<Text>`（路径字符串），不是 `Iter<Entry>`；缺省**深度不限**，
 //    不是文档写的 `depth = 1`——不带参数的 `Fs.walk(dir)` 必须能递归列出后代。
 //    选 `List<Text>` 是与既有 `Fs.list`（`List<Text>` 名字列表）同一口径。
-// 3. `readBytes` / `writeBytes` 的字节用 `List<Integer>`（每个 0-255）表示，与
+// 3. `readBytes` / `writeBytes` 的字节用不可变 `Bytes`（ADR 0044 D5），与
 //    `@std/net` 的 `bodyBytes` / `r.bytes()` 同一个表示；语言里没有 Byte 类型。
 
 /// 递归删除（不跟随符号链接）。不存在视为成功（fs.md:31 的承诺）。
@@ -394,50 +394,28 @@ pub fn walk(path: &Value, depth: &Value) -> Value {
     ok(Value::list(out.into_iter().map(Value::Str).collect()))
 }
 
-/// `Fs.readBytes(path) -> Result<List<Integer>, String>`
+/// `Fs.readBytes(path) -> Result<Bytes, String>`
 ///
 /// 原始字节不做解码；表示与 `@std/net` 的 `bodyBytes` / `r.bytes()` 一致：
-/// `List<Integer>`，每个元素 0-255。语言里没有 `Byte` 类型。
+/// 不可变的 `Bytes`（ADR 0044 D5）。语言里没有 `Byte` 标量类型。
 pub fn read_bytes(path: &Value) -> Value {
     let Some(path) = text_of(path) else {
         return err("Fs.readBytes 需要路径");
     };
     match std::fs::read(&path) {
-        Ok(bytes) => ok(Value::list(
-            bytes.into_iter().map(|b| Value::Int(b as i128)).collect(),
-        )),
+        Ok(bytes) => ok(Value::Bytes(std::sync::Arc::from(bytes))),
         Err(e) => err(format!("读取失败 {path}: {e}")),
     }
 }
 
-/// 把 `List<Integer>` 收成 `Vec<u8>`；逐个校验 0-255，越界明确报错。
-fn byte_list_of(value: &Value) -> Result<Vec<u8>, &'static str> {
-    let Value::List(shared) = value else {
-        return Err("必须是字节列表 List<Integer>");
-    };
-    // 快照先落地：锁不跨语句（下面逐元素校验并可能多次早退）。
-    let items: Vec<Value> = crate::value::lock_list(&shared).clone();
-    let mut out: Vec<u8> = Vec::with_capacity(items.len());
-    for item in items.iter() {
-        let Value::Int(n) = item else {
-            return Err("里的元素必须都是 Integer");
-        };
-        if !(0i128..=255).contains(n) {
-            return Err("里的字节必须在 0-255 之间");
-        }
-        out.push(*n as u8);
-    }
-    Ok(out)
-}
-
-/// `Fs.writeBytes(path, content: List<Integer>) -> Result<None, String>`
+/// `Fs.writeBytes(path, content: Bytes) -> Result<None, String>`
 pub fn write_bytes(path: &Value, content: &Value) -> Value {
     let Some(path) = text_of(path) else {
         return err("Fs.writeBytes 需要路径");
     };
-    let bytes = match byte_list_of(content) {
-        Ok(bytes) => bytes,
-        Err(why) => return err(format!("Fs.writeBytes 的内容{why}")),
+    let bytes: &[u8] = match content {
+        Value::Bytes(bytes) => bytes.as_ref(),
+        _ => return err("Fs.writeBytes 的内容必须是 Bytes"),
     };
     match std::fs::write(&path, bytes) {
         Ok(()) => ok(Value::Unit),
@@ -593,7 +571,7 @@ mod tests {
     fn bytes_roundtrip_and_range_check() {
         let dir = temp_dir("bytes");
         let file = dir.join("b.bin").to_string_lossy().to_string();
-        let content = Value::list(vec![Value::Int(104), Value::Int(105)]);
+        let content = Value::Bytes(std::sync::Arc::from(vec![104u8, 105]));
         assert!(matches!(
             write_bytes(&Value::Str(file.clone()), &content),
             Value::Ok(_)
@@ -601,28 +579,14 @@ mod tests {
         let Value::Ok(read_back) = read_bytes(&Value::Str(file.clone())) else {
             panic!("readBytes 应当成功");
         };
-        let items: Vec<i128> = read_back
-            .as_list()
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|v| match v {
-                        Value::Int(n) => *n,
-                        other => panic!("字节应当是整数: {other:?}"),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        assert_eq!(items, vec![104, 105]);
-        // 越界 / 非整数都必须是 Err
-        let bad = Value::list(vec![Value::Int(256)]);
+        match *read_back {
+            Value::Bytes(bytes) => assert_eq!(&*bytes, &[104u8, 105]),
+            other => panic!("readBytes 应当返回 Bytes: {other:?}"),
+        }
+        // 旧 List<Integer> 写法必须明确报错（ADR 0044 D8：不保留同名重载）。
+        let old_list = Value::list(vec![Value::Int(104), Value::Int(105)]);
         assert!(matches!(
-            write_bytes(&Value::Str(file.clone()), &bad),
-            Value::Err(_)
-        ));
-        let not_int = Value::list(vec![Value::Str("x".into())]);
-        assert!(matches!(
-            write_bytes(&Value::Str(file), &not_int),
+            write_bytes(&Value::Str(file), &old_list),
             Value::Err(_)
         ));
     }

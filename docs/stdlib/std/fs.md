@@ -17,9 +17,9 @@
 | 名称 | 签名 | 说明 |
 |---|---|---|
 | `read` | `fs.read(path: Path) -> Result<String, FsError>` | 按 UTF-8 读全文；非法字节序列报 `.invalidEncoding` |
-| `readBytes` | `fs.readBytes(path: Path) -> Result<List<Byte>, FsError>` | 原始字节，不做解码 |
+| `readBytes` | `fs.readBytes(path: Path) -> Result<Bytes, FsError>` | 原始字节，不做解码 |
 | `write` | `fs.write(path: Path, content: String) -> Result<None, FsError>` | 原子替换：同目录临时文件写完后 rename |
-| `writeBytes` | `fs.writeBytes(path: Path, content: List<Byte>) -> Result<None, FsError>` | 同上，字节内容 |
+| `writeBytes` | `fs.writeBytes(path: Path, content: Bytes) -> Result<None, FsError>` | 同上，字节内容 |
 | `append` | `fs.append(path: Path, content: String) -> Result<None, FsError>` | 追加；不存在则创建；非原子 |
 | `exists` | `fs.exists(path: Path) -> Boolean` | 不报错；权限不足也返回 false |
 | `stat` | `fs.stat(path: Path) -> Result<Entry, FsError>` | 单条目元数据；不跟随符号链接 |
@@ -87,7 +87,8 @@ fn main() {
 | `import` 花括号点名 `@std/fs` 的成员 | ❌ 运行期不产生绑定（`ir.rs` 把 `ImportBinding` 归为 `DeclOnly`）。**用门面名 `Fs.read`，不要 import。** |
 | `Path` 类型 / `Path.of` / `Path.join` | ❌ 不存在；路径直接传 `Text` |
 | `Entry` / `File` 记录类型 | ❌ 尚未落地；`list` 只给名字，`open` 无实现 |
-| `stat` / `walk` / `removeAll` / `move` / `readBytes` / `writeBytes` / `open` | ❌ open: 三路都没有分派，调用报「未定义的变量 Fs」。示例因此改用 `Fs.list` |
+| `readBytes` / `writeBytes` | ✅ 三路一致；`Bytes` 按原始字节读写，不做 UTF-8 解码 |
+| `stat` / `walk` / `removeAll` / `move` / `open` | ❌ open: 三路都没有分派，调用报「未定义的变量 Fs」。示例因此改用 `Fs.list` |
 
 ### `?` 只剥不包
 

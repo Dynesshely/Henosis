@@ -206,25 +206,41 @@ pub fn compile_with_mem_probe(mir: &Mir) -> Result<String, String> {
 /// 留着（见 `ir_to_c::reject_bytes_for_llvm` 的文档）。C 后端不受这扇门影响。
 pub fn reject_unsupported_bytes_shapes(mir: &Mir) -> Result<(), String> {
     const CODE: &str = "E-BYTES-TARGET";
+    // `Bytes?` 与 `Result<Bytes, E>` 已有原生表示（%hi_opt_bytes / %hi_bytes_result）。
+    // 其余把 Bytes 装进列表 / Map / 可空 Result 的形状仍没有表示，继续拒绝。
+    fn contains_bytes(ty: &Ty) -> bool {
+        match ty {
+            Ty::Bytes => true,
+            Ty::Nullable(inner) | Ty::List(inner) => contains_bytes(inner.as_ref()),
+            Ty::Map(k, v) | Ty::Result(k, v) => {
+                contains_bytes(k.as_ref()) || contains_bytes(v.as_ref())
+            }
+            _ => false,
+        }
+    }
     fn nested(ty: &Ty) -> bool {
         match ty {
             Ty::Bytes => false,
-            Ty::Nullable(inner) | Ty::List(inner) => {
-                matches!(inner.as_ref(), Ty::Bytes) || nested(inner.as_ref())
+            Ty::Nullable(inner) => match inner.as_ref() {
+                Ty::Bytes => false,
+                other => contains_bytes(other),
+            },
+            Ty::Result(ok, err) => {
+                if matches!(ok.as_ref(), Ty::Bytes) && !contains_bytes(err.as_ref()) {
+                    false
+                } else {
+                    contains_bytes(ty)
+                }
             }
-            Ty::Map(k, v) | Ty::Result(k, v) => {
-                nested(k.as_ref())
-                    || nested(v.as_ref())
-                    || matches!(k.as_ref(), Ty::Bytes)
-                    || matches!(v.as_ref(), Ty::Bytes)
-            }
+            Ty::List(inner) => contains_bytes(inner.as_ref()),
+            Ty::Map(k, v) => contains_bytes(k.as_ref()) || contains_bytes(v.as_ref()),
             _ => false,
         }
     }
     let reject = |ty: &Ty| -> Result<(), String> {
         if nested(ty) {
             Err(format!(
-                "{CODE}：LLVM 后端尚不支持这种 Bytes 形状 `{}`（Bytes? / Result<Bytes,…> / List<Bytes> / Map<_, Bytes> 还没有原生表示）。裸 Bytes 可用",
+                "{CODE}：LLVM 后端尚不支持这种 Bytes 形状 `{}`（List<Bytes> / Map<_, Bytes> 还没有原生表示）。裸 Bytes、Bytes? 与 Result<Bytes, E> 可用",
                 ty.describe()
             ))
         } else {
@@ -1755,7 +1771,7 @@ impl<'a> Generator<'a> {
                     field("method", nullable(Ty::Text)),
                     field("headers", nullable(Ty::Named("Header".to_string()))),
                     field("body", nullable(Ty::Text)),
-                    field("bodyBytes", nullable(Ty::List(Box::new(Ty::Int)))),
+                    field("bodyBytes", nullable(Ty::Bytes)),
                     field("timeout", nullable(Ty::Named("Duration".to_string()))),
                     field("tls", nullable(Ty::Named("Tls".to_string()))),
                     field("followRedirects", nullable(Ty::Bool)),
@@ -1768,7 +1784,7 @@ impl<'a> Generator<'a> {
                     field("headers", nullable(Ty::Named("Header".to_string()))),
                     field("url", nullable(Ty::Named("Url".to_string()))),
                     field("body", nullable(Ty::Text)),
-                    field("bodyBytes", nullable(Ty::List(Box::new(Ty::Int)))),
+                    field("bodyBytes", nullable(Ty::Bytes)),
                 ],
             ),
             _ => return None,
@@ -1904,6 +1920,8 @@ impl<'a> Generator<'a> {
             Ty::Text => Some("%hi_opt_str"),
             Ty::Num => Some("%hi_opt_float"),
             Ty::Bool => Some("%hi_opt_bool"),
+            // ADR 0044 D3：Bytes? 的可选聚合。
+            Ty::Bytes => Some("%hi_opt_bytes"),
             // n01：只收标量元素的两种列表（Integer / Text）；其余由共享闸门拒绝。
             Ty::List(elem) => match &**elem {
                 Ty::Int => Some("%hi_opt_ilist"),
@@ -1931,6 +1949,7 @@ impl<'a> Generator<'a> {
             // n01：可空标量列表的载荷就是列表聚合本身。
             "%hi_opt_ilist" => Some("%hi_ilist"),
             "%hi_opt_slist" => Some("%hi_slist"),
+            "%hi_opt_bytes" => Some("%hi_bytes"),
             // n08：可空 Map 的载荷就是 %hi_map 聚合本身。
             "%hi_opt_map" => Some("%hi_map"),
             // 三个 net 记录字段的新可空聚合载荷。
@@ -1970,6 +1989,7 @@ impl<'a> Generator<'a> {
             // n01：可空标量列表。
             "%hi_opt_ilist" => Some(("i32", "%hi_ilist")),
             "%hi_opt_slist" => Some(("i32", "%hi_slist")),
+            "%hi_opt_bytes" => Some(("i32", "%hi_bytes")),
             "%hi_opt_map" => Some(("i32", "%hi_map")),
             // 三个 net 记录字段的新可空聚合。
             "%hi_opt_url" => Some(("i32", "%hi_url*")),
@@ -4967,7 +4987,7 @@ impl<'a> Generator<'a> {
         // P3：`??` 必须**短路**——右值只在左值缺席时求值。可空列表与可空标量
         // 走延迟求值入口（右值在 miss 块里才 emit）；其余左类型仍走原有路径。
         if matches!(op, crate::ir::BinOp::Coalesce) {
-            if matches!(left_ty.as_str(), "%hi_opt_ilist" | "%hi_opt_slist" | "%hi_opt_map") {
+            if matches!(left_ty.as_str(), "%hi_opt_ilist" | "%hi_opt_slist" | "%hi_opt_map" | "%hi_opt_bytes") {
                 return self.emit_coalesce_optional_list(left_code, &left_ty, right);
             }
             if matches!(
@@ -5008,6 +5028,9 @@ impl<'a> Generator<'a> {
                 // n08：可空 Map 与非空 Map 比较（`r.m == { "a": 1 }` / `{} == r.m`）。
                 ("%hi_opt_map", "%hi_map") => Some(("%hi_opt_map", "%hi_map", true)),
                 ("%hi_map", "%hi_opt_map") => Some(("%hi_opt_map", "%hi_map", false)),
+                // Bytes? 与裸 Bytes 比较：先包成 has=1 的可选聚合，再走可选 Bytes 比较。
+                ("%hi_opt_bytes", "%hi_bytes") => Some(("%hi_opt_bytes", "%hi_bytes", true)),
+                ("%hi_bytes", "%hi_opt_bytes") => Some(("%hi_opt_bytes", "%hi_bytes", false)),
                 // `List<Text>? == []`：空列表字面量默认发 `%hi_ilist`，按另一侧的
                 // 可空载荷先收敛到 `%hi_slist`。
                 ("%hi_opt_slist", "%hi_ilist")
@@ -5161,6 +5184,40 @@ impl<'a> Generator<'a> {
             let wanted = if matches!(op, crate::ir::BinOp::Eq) { "1" } else { "0" };
             let result = self.temp();
             self.line(format!("{result} = icmp eq i1 {flag}, {wanted}"));
+            let as_int = self.temp();
+            self.line(format!("{as_int} = zext i1 {result} to i32"));
+            return Ok((as_int, "i32".to_string()));
+        }
+        // ADR 0044：Bytes? 的结构相等（null 只等于 null；有值按内容逐字节比）。
+        if matches!(op, crate::ir::BinOp::Eq | crate::ir::BinOp::Ne)
+            && left_ty == "%hi_opt_bytes"
+            && right_ty == "%hi_opt_bytes"
+        {
+            let left_slot = self.spill("%hi_opt_bytes", &left_code);
+            let left_has = self.field_value("%hi_opt_bytes", &left_slot, 0, "i32");
+            let left_payload = self.field_value("%hi_opt_bytes", &left_slot, 1, "%hi_bytes");
+            let right_slot = self.spill("%hi_opt_bytes", &right_code);
+            let right_has = self.field_value("%hi_opt_bytes", &right_slot, 0, "i32");
+            let right_payload = self.field_value("%hi_opt_bytes", &right_slot, 1, "%hi_bytes");
+            let (left_len, left_data) = self.bytes_parts(&left_payload);
+            let (right_len, right_data) = self.bytes_parts(&right_payload);
+            let equal = self.temp();
+            self.line(format!(
+                "{equal} = call i32 @hi_hb_equal(i64 {left_len}, i8* {left_data}, i64 {right_len}, i8* {right_data})"
+            ));
+            let payload_same = self.temp();
+            self.line(format!("{payload_same} = icmp ne i32 {equal}, 0"));
+            let same_has = self.temp();
+            self.line(format!("{same_has} = icmp eq i32 {left_has}, {right_has}"));
+            let zero = self.temp();
+            self.line(format!("{zero} = icmp eq i32 {left_has}, 0"));
+            let payload_ok = self.temp();
+            self.line(format!("{payload_ok} = or i1 {zero}, {payload_same}"));
+            let combined = self.temp();
+            self.line(format!("{combined} = and i1 {same_has}, {payload_ok}"));
+            let wanted = if matches!(op, crate::ir::BinOp::Eq) { "1" } else { "0" };
+            let result = self.temp();
+            self.line(format!("{result} = icmp eq i1 {combined}, {wanted}"));
             let as_int = self.temp();
             self.line(format!("{as_int} = zext i1 {result} to i32"));
             return Ok((as_int, "i32".to_string()));
@@ -5321,6 +5378,7 @@ impl<'a> Generator<'a> {
         if matches!(op, crate::ir::BinOp::Eq | crate::ir::BinOp::Ne)
             && left_ty == right_ty
             && (left_ty == "%hi_result"
+                || left_ty == "%hi_bytes_result"
                 || left_ty == "%hi_ilist_result"
                 || left_ty == "%hi_vlist_result"
                 || left_ty == "%hi_rlist_result")
@@ -5356,6 +5414,16 @@ impl<'a> Generator<'a> {
                     "{code} = icmp eq i64 {left_payload}, {right_payload}"
                 ));
                 code
+            } else if left_ty == "%hi_bytes_result" {
+                let (left_len, left_data) = self.bytes_parts(&left_payload);
+                let (right_len, right_data) = self.bytes_parts(&right_payload);
+                let code = self.temp();
+                self.line(format!(
+                    "{code} = call i32 @hi_hb_equal(i64 {left_len}, i8* {left_data}, i64 {right_len}, i8* {right_data})"
+                ));
+                let flag = self.temp();
+                self.line(format!("{flag} = icmp ne i32 {code}, 0"));
+                flag
             } else if left_ty == "%hi_ilist_result" {
                 let left_len = self.temp();
                 let left_items = self.temp();
@@ -6031,6 +6099,20 @@ impl<'a> Generator<'a> {
                     "call void @{function}(i8* {buffer}, i32 {has}, i64 {len}, {items_ty} {items})"
                 ));
             }
+            // ADR 0044：可空 Bytes 的插值（缺失写 null，命中写规范字节字面量）。
+            "%hi_opt_bytes" => {
+                let slot = self.spill(ty, code);
+                let has = self.field_value(ty, &slot, 0, "i32");
+                let payload = self.field_value(ty, &slot, 1, "%hi_bytes");
+                let len = self.temp();
+                self.line(format!("{len} = extractvalue %hi_bytes {payload}, 0"));
+                let data = self.temp();
+                self.line(format!("{data} = extractvalue %hi_bytes {payload}, 1"));
+                self.declare("declare void @hi_fmt_opt_bytes(i8*, i32, i64, i8*)");
+                self.line(format!(
+                    "call void @hi_fmt_opt_bytes(i8* {buffer}, i32 {has}, i64 {len}, i8* {data})"
+                ));
+            }
             // n08：可空 Map 的插值（与 C 侧 hi_fmt_opt_map_display 同一入口）。
             "%hi_opt_map" => {
                 let slot = self.spill(ty, code);
@@ -6243,7 +6325,7 @@ impl<'a> Generator<'a> {
         }
         // n01：可空标量列表的载荷是聚合，`select` 不接受聚合——与 %hi_opt_obj
         // 同形走两条分支 + 汇合槽；右值已在 emit_binary 里按载荷类型落位。
-        if left_ty == "%hi_opt_ilist" || left_ty == "%hi_opt_slist" || left_ty == "%hi_opt_map" {
+        if left_ty == "%hi_opt_ilist" || left_ty == "%hi_opt_slist" || left_ty == "%hi_opt_map" || left_ty == "%hi_opt_bytes" {
             let Some((_, payload_ty)) = Self::optional_parts(left_ty) else {
                 return Err(format!("ir_to_llvm 的可空聚合 {left_ty} 缺少载荷类型"));
             };
@@ -7002,6 +7084,7 @@ impl<'a> Generator<'a> {
                     }
                     "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool"
                     | "%hi_opt_val" | "%hi_opt_ilist" | "%hi_opt_slist"
+                    | "%hi_opt_bytes"
                     | "%hi_opt_url" | "%hi_opt_header" | "%hi_opt_tls" | "%hi_opt_duration" => {
                         let ty = ty.clone();
                         self.emit_print_optional(&code, &ty)?;
@@ -7884,6 +7967,49 @@ impl<'a> Generator<'a> {
                 (
                     self.finish_result("%hi_str_result", &flag, "i8*", payload, &error),
                     "%hi_str_result".to_string(),
+                )
+            }
+            // ADR 0044 D5：Fs 的二进制入口。原始字节经 hi_bytes / hi_bytes_result 传递；
+            // 运行时入口按字段拆参（不按值跨 ABI 传聚合）。
+            ("Fs", "readBytes") => {
+                let path = self.builtin_arg(&rendered, 0, "i8*", "Fs.readBytes 需要一个路径实参")?;
+                let flag = self.out_param("i32");
+                let length = self.out_param("i64");
+                let data = self.out_param("i8*");
+                let error = self.out_param("i8*");
+                self.declare("declare void @hi_fs_read_bytes_ptr(i8*, i32*, i64*, i8**, i8**)");
+                self.line(format!(
+                    "call void @hi_fs_read_bytes_ptr(i8* {path}, i32* {flag}, i64* {length}, i8** {data}, i8** {error})"
+                ));
+                let count = self.load_slot("i64", &length);
+                let pointer = self.load_slot("i8*", &data);
+                let bytes = self.build_sequence("%hi_bytes", &[("i64", &count), ("i8*", &pointer)]);
+                (
+                    self.finish_result("%hi_bytes_result", &flag, "%hi_bytes", bytes, &error),
+                    "%hi_bytes_result".to_string(),
+                )
+            }
+            ("Fs", "writeBytes") => {
+                let path = self.builtin_arg(&rendered, 0, "i8*", "Fs.writeBytes 需要一个路径实参")?;
+                let (content, content_ty) = rendered
+                    .get(1)
+                    .cloned()
+                    .ok_or_else(|| "Fs.writeBytes 需要一个 Bytes 实参".to_string())?;
+                if content_ty != "%hi_bytes" {
+                    return Err(format!(
+                        "Fs.writeBytes 的内容必须是 Bytes（得到 {content_ty}）"
+                    ));
+                }
+                let (len, data) = self.bytes_parts(&content);
+                let flag = self.out_param("i32");
+                let error = self.out_param("i8*");
+                self.declare("declare void @hi_fs_write_bytes_ptr(i8*, i64, i8*, i32*, i8**)");
+                self.line(format!(
+                    "call void @hi_fs_write_bytes_ptr(i8* {path}, i64 {len}, i8* {data}, i32* {flag}, i8** {error})"
+                ));
+                (
+                    self.finish_result("%hi_result", &flag, "i64", "0".to_string(), &error),
+                    "%hi_result".to_string(),
                 )
             }
             ("Fs", method @ ("write" | "append")) => {
@@ -11829,6 +11955,17 @@ impl<'a> Generator<'a> {
                 self.declare(&format!("declare void @{function}(i32, i64, {items_ty})"));
                 self.line(format!("call void @{function}(i32 {has}, i64 {len}, {items_ty} {items})"));
             }
+            // ADR 0044：可空 Bytes 的打印（缺失印 null，命中按 len/data 拆字段）。
+            "%hi_opt_bytes" => {
+                let len = self.temp();
+                self.line(format!("{len} = extractvalue %hi_bytes {payload}, 0"));
+                let data = self.temp();
+                self.line(format!("{data} = extractvalue %hi_bytes {payload}, 1"));
+                self.declare("declare void @hi_print_opt_bytes_fields(i32, i64, i8*)");
+                self.line(format!(
+                    "call void @hi_print_opt_bytes_fields(i32 {has}, i64 {len}, i8* {data})"
+                ));
+            }
             // 三个 net 记录字段的新可空聚合：字段拆开后交给 cbackend_native.c
             // 的 *_fields 入口（与 C 记录打印器用的是同一批文本）。
             "%hi_opt_url" => {
@@ -12044,10 +12181,21 @@ impl<'a> Generator<'a> {
                 }
                 // 可空字段：运行时同一套 `hi_fmt_opt_*`（缺失写 null）。
                 "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool"
-                | "%hi_opt_ilist" | "%hi_opt_slist" | "%hi_opt_map" => {
+                | "%hi_opt_ilist" | "%hi_opt_slist" | "%hi_opt_map" | "%hi_opt_bytes" => {
                     for line in self.optional_fmt_lines("%slot", &value, &field_ty)? {
                         body.push(format!("  {line}"));
                     }
+                }
+                // ADR 0044：Bytes 字段的写池打印（规范字面量，与 hi_print_bytes 同一表）。
+                "%hi_bytes" => {
+                    let len = self.temp();
+                    body.push(format!("  {len} = extractvalue %hi_bytes {value}, 0"));
+                    let data = self.temp();
+                    body.push(format!("  {data} = extractvalue %hi_bytes {value}, 1"));
+                    self.declare("declare void @hi_fmt_bytes(i8*, i64, i8*)");
+                    body.push(format!(
+                        "  call void @hi_fmt_bytes(i8* %slot, i64 {len}, i8* {data})"
+                    ));
                 }
                 // 与 `hi_print_<Record>` 的同一条边界：其余类型明确报错，
                 // 不退回按整数追加（那会把指针低位写进文本）。
@@ -12105,6 +12253,18 @@ impl<'a> Generator<'a> {
             self.declare("declare void @hi_fmt_opt_map_display(i8*, i32, i64, i8**, %hi_val*)");
             out.push(format!(
                 "call void @hi_fmt_opt_map_display(i8* {buffer}, i32 {has}, i64 {len}, i8** {keys}, %hi_val* {values})"
+            ));
+            return Ok(out);
+        }
+        // ADR 0044：可空 Bytes 的插值（记录字段的 fmt 打印器用）。
+        if ty == "%hi_opt_bytes" {
+            let len = self.temp();
+            out.push(format!("{len} = extractvalue %hi_bytes {payload}, 0"));
+            let data = self.temp();
+            out.push(format!("{data} = extractvalue %hi_bytes {payload}, 1"));
+            self.declare("declare void @hi_fmt_opt_bytes(i8*, i32, i64, i8*)");
+            out.push(format!(
+                "call void @hi_fmt_opt_bytes(i8* {buffer}, i32 {has}, i64 {len}, i8* {data})"
             ));
             return Ok(out);
         }
@@ -12236,8 +12396,14 @@ impl<'a> Generator<'a> {
                 // 缺失印 `null`——退回载荷打印就是静默印零值 / 空行。
                 "%hi_opt_int" | "%hi_opt_str" | "%hi_opt_float" | "%hi_opt_bool"
                 | "%hi_opt_ilist" | "%hi_opt_slist"
+                | "%hi_opt_bytes"
                 | "%hi_opt_url" | "%hi_opt_header" | "%hi_opt_tls" | "%hi_opt_duration" => {
                     self.emit_print_optional(&value, &field_ty)?;
+                }
+                // ADR 0044：Bytes 记录字段的整值打印（与顶层 print(Bytes) 同一份规范文本）。
+                "%hi_bytes" => {
+                    let (len, data) = self.bytes_parts(&value);
+                    self.line(format!("call void @hi_hb_print(i64 {len}, i8* {data})"));
                 }
                 // n08：可空 Map 字段——V 从字段声明类型取，缺失印 null。
                 "%hi_opt_map" => {
@@ -12438,6 +12604,17 @@ impl<'a> Generator<'a> {
                 );
                 self.line(format!(
                     "call void @hi_print_ilist_result_fields(i32 {flag}, i64 {len}, i64* {items}, i8* {error})"
+                ));
+            }
+            "%hi_bytes_result" => {
+                let bytes = self.field_value(&ty, &slot, 1, "%hi_bytes");
+                let len = self.temp();
+                self.line(format!("{len} = extractvalue %hi_bytes {bytes}, 0"));
+                let data = self.temp();
+                self.line(format!("{data} = extractvalue %hi_bytes {bytes}, 1"));
+                self.declare("declare void @hi_print_bytes_result_fields(i32, i64, i8*, i8*)");
+                self.line(format!(
+                    "call void @hi_print_bytes_result_fields(i32 {flag}, i64 {len}, i8* {data}, i8* {error})"
                 ));
             }
             "%hi_vlist_result" => {
@@ -15306,6 +15483,46 @@ impl<'a> Generator<'a> {
                     self.line(format!("{flag} = icmp ne i32 {code}, 0"));
                     flag
                 }
+                // ADR 0044：Bytes 字段按内容逐字节比较。
+                "%hi_bytes" => {
+                    let (left_len, left_data) = self.bytes_parts(&left_value);
+                    let (right_len, right_data) = self.bytes_parts(&right_value);
+                    let code = self.temp();
+                    self.line(format!(
+                        "{code} = call i32 @hi_hb_equal(i64 {left_len}, i8* {left_data}, i64 {right_len}, i8* {right_data})"
+                    ));
+                    let flag = self.temp();
+                    self.line(format!("{flag} = icmp ne i32 {code}, 0"));
+                    flag
+                }
+                // ADR 0044：可选 Bytes 字段（先比 has，两边有值再按内容逐字节比）。
+                "%hi_opt_bytes" => {
+                    let left_has = self.temp();
+                    self.line(format!("{left_has} = extractvalue %hi_opt_bytes {left_value}, 0"));
+                    let left_payload = self.temp();
+                    self.line(format!("{left_payload} = extractvalue %hi_opt_bytes {left_value}, 1"));
+                    let right_has = self.temp();
+                    self.line(format!("{right_has} = extractvalue %hi_opt_bytes {right_value}, 0"));
+                    let right_payload = self.temp();
+                    self.line(format!("{right_payload} = extractvalue %hi_opt_bytes {right_value}, 1"));
+                    let same_has = self.temp();
+                    self.line(format!("{same_has} = icmp eq i32 {left_has}, {right_has}"));
+                    let (left_len, left_data) = self.bytes_parts(&left_payload);
+                    let (right_len, right_data) = self.bytes_parts(&right_payload);
+                    let code = self.temp();
+                    self.line(format!(
+                        "{code} = call i32 @hi_hb_equal(i64 {left_len}, i8* {left_data}, i64 {right_len}, i8* {right_data})"
+                    ));
+                    let payload_same = self.temp();
+                    self.line(format!("{payload_same} = icmp ne i32 {code}, 0"));
+                    let zero = self.temp();
+                    self.line(format!("{zero} = icmp eq i32 {left_has}, 0"));
+                    let payload_ok = self.temp();
+                    self.line(format!("{payload_ok} = or i1 {zero}, {payload_same}"));
+                    let combined = self.temp();
+                    self.line(format!("{combined} = and i1 {same_has}, {payload_ok}"));
+                    combined
+                }
                 // n08：可空 Map 字段（先比 has，两边有值再按 Map 结构逐位置比）。
                 "%hi_opt_map" => {
                     let left_has = self.temp();
@@ -17777,6 +17994,9 @@ impl<'a> Generator<'a> {
         // n01：可空标量列表（与 C 运行时 hi_opt_ilist / hi_opt_slist 逐字段一致）。
         out.push_str("%hi_opt_ilist = type { i32, %hi_ilist }\n");
         out.push_str("%hi_opt_slist = type { i32, %hi_slist }\n");
+        // ADR 0044 D3：Bytes 的可选 / 结果聚合（与 C 的 hi_opt_bytes / hi_bytes_result 同形）。
+        out.push_str("%hi_opt_bytes = type { i32, %hi_bytes }\n");
+        out.push_str("%hi_bytes_result = type { i32, %hi_bytes, i8* }\n");
         // n08：可空 Map（与 C 运行时 hi_opt_map { int has; hi_map value; } 逐字段一致）。
         out.push_str("%hi_opt_map = type { i32, %hi_map }\n");
         // `values()` / `entries()` 的容器表示，逐字段对齐 cbackend_runtime.c 的
@@ -17800,8 +18020,8 @@ impl<'a> Generator<'a> {
         out.push_str("%hi_net_HeaderEntry = type { i8*, i8* }\n");
         out.push_str("%hi_net_Header = type { %hi_rlist }\n");
         out.push_str("%hi_net_Tls = type { %hi_opt_str, %hi_opt_slist, %hi_opt_str }\n");
-        out.push_str("%hi_net_Request = type { %hi_opt_url, %hi_opt_str, %hi_opt_header, %hi_opt_str, %hi_opt_ilist, %hi_opt_duration, %hi_opt_tls, %hi_opt_bool }\n");
-        out.push_str("%hi_net_Response = type { %hi_opt_int, %hi_opt_header, %hi_opt_url, %hi_opt_str, %hi_opt_ilist }\n");
+        out.push_str("%hi_net_Request = type { %hi_opt_url, %hi_opt_str, %hi_opt_header, %hi_opt_str, %hi_opt_bytes, %hi_opt_duration, %hi_opt_tls, %hi_opt_bool }\n");
+        out.push_str("%hi_net_Response = type { %hi_opt_int, %hi_opt_header, %hi_opt_url, %hi_opt_str, %hi_opt_bytes }\n");
         out.push_str("%hi_opt_header = type { i32, %hi_net_Header }\n");
         out.push_str("%hi_opt_tls = type { i32, %hi_net_Tls }\n");
         // Url / Duration 是标准库具名类型（用户不能改它们的表示），这两个可空聚合
@@ -19197,6 +19417,7 @@ fn builtin_return_text_to_llvm(text: &str) -> Option<String> {
         return match inner.trim() {
             "Integer" | "int" => Some("%hi_opt_int".to_string()),
             "String" => Some("%hi_opt_str".to_string()),
+            "Bytes" => Some("%hi_opt_bytes".to_string()),
             // `Number?`（`Number.tryParse` 的返回）：可空浮点聚合，与 C 侧的
             // hi_opt_float 同形（9d4aaf7 的打印器）。
             "Number" => Some("%hi_opt_float".to_string()),
@@ -20147,6 +20368,7 @@ fn stdlib_named_llvm(name: &str) -> Option<&'static str> {
 fn result_payload_llvm(aggregate: &str) -> Option<&'static str> {
     match aggregate {
         "%hi_result" => Some("i64"),
+        "%hi_bytes_result" => Some("%hi_bytes"),
         "%hi_fresult" => Some("double"),
         // hi_str_result 的字段叫 value、hi_json_str_result 的叫 text，两者都是文本。
         "%hi_str_result" | "%hi_json_str_result" => Some("i8*"),
@@ -20190,6 +20412,7 @@ fn result_aggregate_of_tys(ok: &Ty, err: &Ty) -> &'static str {
         return "%hi_json_str_result";
     }
     match ok {
+        Ty::Bytes => "%hi_bytes_result",
         Ty::Text => "%hi_str_result",
         Ty::Num => "%hi_fresult",
         Ty::Named(name) => match name.as_str() {
@@ -20249,6 +20472,7 @@ fn result_aggregate_of_text(ok: &str, err: &str) -> &'static str {
     if err == "TimeError" && ok.trim() != "DateTime" {
         return match ok.trim() {
             "Duration" => "%hi_result",
+            "Bytes" => "%hi_bytes_result",
             "String" => "%hi_str_result",
             "Number" => "%hi_fresult",
             "Regex" => "%hi_regex_result",
@@ -20267,6 +20491,7 @@ fn result_aggregate_of_text(ok: &str, err: &str) -> &'static str {
         return "%hi_slist_result";
     }
     match ok {
+        "Bytes" => "%hi_bytes_result",
         "String" => "%hi_str_result",
         "Number" => "%hi_fresult",
         "DateTime" => "%hi_dt_result",
@@ -20294,6 +20519,7 @@ fn ok_result_aggregate(payload_ty: &str) -> &'static str {
         "%hi_regex*" => "%hi_regex_result",
         "%hi_json*" => "%hi_json_result",
         "%hi_datetime" => "%hi_dt_result",
+        "%hi_bytes" => "%hi_bytes_result",
         // `Ok(Url 句柄)`：与 `Result<Url, NetError>` 的声明聚合一致。
         "%hi_url*" => "%hi_url_result",
         _ => "%hi_result",

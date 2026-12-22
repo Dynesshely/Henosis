@@ -938,11 +938,13 @@ pub fn method(receiver: &Value, name: &str, args: &[Value]) -> Option<Result<Val
         "Response" => match name {
             "text" => Some(Ok(response_text(receiver))),
             "bytes" => {
-                let bytes = match record_field(receiver, "bodyBytes") {
-                    Value::List(shared) => crate::value::lock_list(&shared).clone(),
-                    _ => Vec::new(),
+                // `Response.bodyBytes: Bytes?`（ADR 0044 D5）。缺席时按空字节序列
+                // 返回（P1 的 Response 总是带 bodyBytes；这是对称的兜底）。
+                let bytes: std::sync::Arc<[u8]> = match record_field(receiver, "bodyBytes") {
+                    Value::Bytes(bytes) => bytes.clone(),
+                    _ => std::sync::Arc::from(Vec::new()),
                 };
-                Some(Ok(ok(Value::list(bytes))))
+                Some(Ok(ok(Value::Bytes(bytes))))
             }
             _ => None,
         },
@@ -959,17 +961,7 @@ pub fn method(receiver: &Value, name: &str, args: &[Value]) -> Option<Result<Val
 /// r.text() -> Result<String, NetError>：严格 UTF-8，不再做有损替换（0030 D5.2）。
 fn response_text(receiver: &Value) -> Value {
     let bytes: Vec<u8> = match record_field(receiver, "bodyBytes") {
-        Value::List(shared) => {
-            // 快照先落地：闭包里要遍历，锁不能跨语句。
-            let items: Vec<Value> = crate::value::lock_list(&shared).clone();
-            items
-                .iter()
-                .filter_map(|item| match item {
-                    Value::Int(byte) if (0..=255).contains(byte) => Some(*byte as u8),
-                    _ => None,
-                })
-                .collect()
-        }
+        Value::Bytes(bytes) => bytes.to_vec(),
         _ => Vec::new(),
     };
     let url_text = Url::from_value(record_field(receiver, "url"))
@@ -1195,39 +1187,40 @@ pub fn fetch(request: &Value) -> Value {
         }
     }
     let body = match request_field(fields, "body") {
-        Value::Null | Value::Unit => String::new(),
-        Value::Str(text) => text,
+        Value::Null | Value::Unit => None,
+        Value::Str(text) => Some(text),
         Value::List(_) => {
             return net_error(
                 "protocol",
                 &url_text,
                 None,
-                "Request.body 必须是 String；List<Byte> 请放进 bodyBytes（P1 尚不支持二进制请求体，见 0030 D5.3）",
+                "Request.body 必须是 String；字节请用 Bytes 放进 bodyBytes",
             )
         }
         _ => {
             return net_error("protocol", &url_text, None, "Request.body 必须是 String");
         }
     };
-    let body_bytes_present = match request_field(fields, "bodyBytes") {
-        Value::Null | Value::Unit => false,
-        Value::List(shared) => !crate::value::lock_list(&shared).is_empty(),
+    let body_bytes: Option<Vec<u8>> = match request_field(fields, "bodyBytes") {
+        Value::Null | Value::Unit => None,
+        // 空 Bytes 是**零长度体**，不是「无体」（ADR 0044 D5）。
+        Value::Bytes(bytes) => Some(bytes.to_vec()),
         _ => {
             return net_error(
                 "protocol",
                 &url_text,
                 None,
-                "Request.bodyBytes 必须是 List<Byte>?",
+                "Request.bodyBytes 必须是 Bytes?",
             )
         }
     };
-    if body_bytes_present {
-        // 修掉「List<Byte> 被静默丢弃」：P1 明确拒绝，不再装作发出去（0030 D5.3）
+    if body.is_some() && body_bytes.is_some() {
+        // ADR 0044 D5：body 与 bodyBytes 互斥。空字符串也是「给了文本体」。
         return net_error(
             "protocol",
             &url_text,
             None,
-            "P1 不支持 List<Byte> 请求体：旧实现会静默丢弃并以空体发出，现在明确返回 Err(.protocol)（见 0030 D5.3 / net.md）",
+            "Request.body 与 Request.bodyBytes 互斥，只能设置一个",
         );
     }
     let timeout = match request_timeout(&request_field(fields, "timeout")) {
@@ -1270,13 +1263,13 @@ pub fn fetch(request: &Value) -> Value {
         outgoing = outgoing.set(header, value);
     }
     // 修掉「POST 强制 application/json」：调用方的 Content-Type 优先，缺省才补 text/plain
-    if !body.is_empty() && !has_content_type {
+    if body.as_deref().is_some_and(|text| !text.is_empty()) && !has_content_type {
         outgoing = outgoing.set("Content-Type", "text/plain; charset=utf-8");
     }
-    let result = if body.is_empty() {
-        outgoing.call()
-    } else {
-        outgoing.send_string(&body)
+    let result = match (&body, &body_bytes) {
+        (Some(text), _) if !text.is_empty() => outgoing.send_string(text),
+        (_, Some(bytes)) => outgoing.send_bytes(bytes),
+        _ => outgoing.call(),
     };
     let response = match result {
         Ok(response) => response,
@@ -1319,12 +1312,7 @@ pub fn fetch(request: &Value) -> Value {
             ("body".to_string(), Value::Str(body_text)),
             (
                 "bodyBytes".to_string(),
-                Value::list(
-                    bytes
-                        .into_iter()
-                        .map(|byte| Value::Int(byte as i128))
-                        .collect(),
-                ),
+                Value::Bytes(std::sync::Arc::from(bytes)),
             ),
         ],
     })
@@ -1338,7 +1326,7 @@ fn legacy(method: &str, args: &[Value]) -> Value {
     let headers = args.get(1).cloned().unwrap_or(Value::Null);
     let (body, body_bytes) = match (method, args.get(2)) {
         ("post" | "put", Some(Value::Str(text))) => (Value::Str(text.clone()), Value::Null),
-        ("post" | "put", Some(Value::List(_))) => (Value::Null, args[2].clone()),
+        ("post" | "put", Some(Value::Bytes(_))) => (Value::Null, args[2].clone()),
         ("post" | "put", Some(other)) => (other.clone(), Value::Null),
         _ => (Value::Null, Value::Null),
     };
@@ -1718,18 +1706,10 @@ mod tests {
         assert_eq!(kind_of(&error_of(text)), "protocol");
         let bytes = method(&response, "bytes", &[]).unwrap().unwrap();
         match response_of(bytes) {
-            Value::List(shared) => {
-                let items: Vec<Value> = crate::value::lock_list(&shared).clone();
-                let raw: Vec<i128> = items
-                    .iter()
-                    .map(|item| match item {
-                        Value::Int(byte) => *byte,
-                        other => panic!("bodyBytes 应全是整数：{other:?}"),
-                    })
-                    .collect();
-                assert_eq!(raw, vec![0xff, 0xfe, 0x00, 0x41]);
+            Value::Bytes(raw) => {
+                assert_eq!(&*raw, &[0xffu8, 0xfe, 0x00, 0x41]);
             }
-            other => panic!("bytes() 应返回列表：{other:?}"),
+            other => panic!("bytes() 应返回 Bytes：{other:?}"),
         }
     }
 
@@ -1791,7 +1771,7 @@ mod tests {
         let error = error_of(fetch(&request));
         assert_eq!(kind_of(&error), "protocol");
         let detail = text_of(record_field(&error, "detail")).unwrap_or_default();
-        assert!(detail.contains("List<Byte>"), "detail 应说明原因：{detail}");
+        assert!(detail.contains("Bytes"), "detail 应说明原因：{detail}");
     }
 
     #[test]

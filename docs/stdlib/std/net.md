@@ -16,7 +16,7 @@ HTTP 客户端：DNS、URL、TLS、超时。一次 `fetch` 就是一次请求，
 - `Tls` —— `verify` / `roots` / `serverName`；`roots` 是 `Path` 列表，由 `fs` 读取。
 - `NetError implements Error` —— 带 `kind`（`.dns` / `.connect` / `.tls` / `.timeout` / `.protocol` / `.status`）、`url`、`status: Integer?` 与 `detail`（`message()` 返回它）。
 - 闭合选项集：`net.method`（`.get` / `.head` / `.post` / `.put` / `.patch` / `.delete`）、`net.verify`（`.system` / `.pinned` / `.disabled`）。
-- `body` 只接受 `String`（UTF-8）；P1 的请求体只有文本，`bodyBytes` 在发送时明确报错（见「当前实现」）。
+- `body` 接受 `String`（UTF-8）；`bodyBytes` 接受 `Bytes`（原始字节）。二者互斥，同时给出返回 `Err(.protocol)`。
 
 ## 函数表
 
@@ -33,7 +33,7 @@ HTTP 客户端：DNS、URL、TLS、超时。一次 `fetch` 就是一次请求，
 | `Header.with` | `h.with(name: String, value: String) -> Header` | 不可变**追加**一条（保留重复），可链式 |
 | `Header.set` | `h.set(name: String, value: String) -> Header` | 不可变**替换**全部同名条目，可链式 |
 | `Response.text` | `r.text() -> Result<String, NetError>` | 严格 UTF-8 解码；非 UTF-8 返回 Err |
-| `Response.bytes` | `r.bytes() -> Result<List<Byte>, NetError>` | 原始响应体字节（P1 恒为 Ok） |
+| `Response.bytes` | `r.bytes() -> Result<Bytes, NetError>` | 原始响应体字节（P1 恒为 Ok） |
 | `Response.isOk` | `r.isOk() -> Boolean` | 200..=299 的派生读法（属性写法 `r.status` 仍是唯一事实） |
 | `Response.stream` | `r.stream() -> Iter<List<Byte>>` | 分块读；P3 落地，P1 未实现 |
 | `NetError.message` | `e.message() -> String` | 返回 `detail`（面向人的说明） |

@@ -181,6 +181,7 @@ pub fn ty_of_return_text(text: &str) -> Ty {
         "String" => Ty::Text,
         "Boolean" => Ty::Bool,
         "None" => Ty::NoneTy,
+        "Bytes" => Ty::Bytes,
         other => Ty::Named(other.to_string()),
     }
 }
