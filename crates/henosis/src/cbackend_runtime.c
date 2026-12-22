@@ -4661,6 +4661,31 @@ void hi_ffi_leave(hn_ctx *cx, hi_run_block *saved) {
     hi_ffi_active = NULL;
 }
 
+/* `--lib` 的模块顶层初始化（ADR 0043 D4）：在进程级（默认 ctx）arena 里运行。
+ * 不能借用某一次导出调用的 cx——hn_ctx_free 一次释放后，模块级全局绑定的
+ * List / 闭包环境 / record box 还必须跨调用存活。
+ *
+ * 初始化期间把 hi_ffi_active 指向默认 ctx：hn_ctx_alloc 的 active 分支会同时
+ * 推进 hi_run_arena_head 与 ctx->head（与导出调用里的链修复同一条约束），
+ * 否则两条链会各推一半。顶层初始化只跑一次，leave 配平后恢复原 active。 */
+static hn_ctx *hi_ffi_module_init_prev_active = NULL;
+
+hi_run_block *hi_ffi_module_init_enter(void) {
+    hi_run_block *saved = hi_run_arena_head;
+    hi_ffi_module_init_prev_active = hi_ffi_active;
+    if (hi_ffi_default == NULL) hi_ffi_default = hn_ctx_new();
+    hi_run_arena_head = hi_ffi_default->head;
+    hi_ffi_active = hi_ffi_default;
+    return saved;
+}
+
+void hi_ffi_module_init_leave(hi_run_block *saved) {
+    if (hi_ffi_default != NULL) hi_ffi_default->head = hi_run_arena_head;
+    hi_run_arena_head = saved;
+    hi_ffi_active = hi_ffi_module_init_prev_active;
+    hi_ffi_module_init_prev_active = NULL;
+}
+
 /* 出参文本：复制进 ctx（ADR 0043 D4：出参由 ctx 持有）。 */
 hn_text hi_ffi_text_out(hn_ctx *cx, const char *text) {
     hn_text out;

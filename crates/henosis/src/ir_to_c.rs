@@ -2415,6 +2415,36 @@ impl Generator {
         self.indent -= 1;
         self.line("}");
         }
+        else if self.ffi {
+            // --lib（ADR 0043 D6 / D4）：静态库不生成 main。顶层语句（$script）不能丢：
+            // 编成 hi_ffi_module_init_body()，由每个 hn_v1_* 导出包装在首次进入时调用
+            // hi_ffi_module_init() 一次。初始化放在独立的 body 函数里：body 里的
+            // early return 只结束 body，外层仍能配对执行 hi_ffi_module_init_leave。
+            // 初始化用进程级（默认 ctx）arena（hi_ffi_module_init_enter/leave），
+            // 不能用某一次导出调用的 cx：hn_ctx_free 一次释放后模块级全局不能悬空。
+            self.line("/* ---- 模块顶层初始化（ADR 0043 D4）：首次进入任一导出函数时执行一次 ---- */");
+            self.line("static int hi_ffi_module_init_done = 0;");
+            self.line("static int hi_ffi_module_init_body(void) {");
+            self.indent += 1;
+            self.in_entry = true;
+            self.declared.clear();
+            // 与 main 的 void 入口同一口径：顶层语句的裸 return 落成 `return 0;`。
+            self.emit_block(body, mir)?;
+            self.in_entry = false;
+            self.line("return 0;");
+            self.indent -= 1;
+            self.line("}");
+            self.line("static void hi_ffi_module_init(void) {");
+            self.indent += 1;
+            self.line("hi_run_block *hi_init_saved;");
+            self.line("if (hi_ffi_module_init_done) return;");
+            self.line("hi_ffi_module_init_done = 1;");
+            self.line("hi_init_saved = hi_ffi_module_init_enter();");
+            self.line("(void)hi_ffi_module_init_body();");
+            self.line("hi_ffi_module_init_leave(hi_init_saved);");
+            self.indent -= 1;
+            self.line("}");
+        }
         // 回填值槽打印器（与旧路径同形：每个 def 按行铺开，不留多余空行）
         let mut defs: Vec<String> = Vec::new();
         for def in std::mem::take(&mut self.val_printer_defs) {
@@ -3369,6 +3399,11 @@ impl Generator {
                 }
             }
             args.push(format!("hi_a{index}"));
+        }
+        if self.suppress_main {
+            // --lib（ADR 0043 D4）：校验通过后、进入本次 cx 之前，幂等跑顶层初始化。
+            // 坏入参在到达这里之前已返回 HN_EINVAL，因此不会触发初始化 / 函数体。
+            block.push("    hi_ffi_module_init();".to_string());
         }
         block.push("    hi_saved = hi_ffi_enter(cx);".to_string());
         if function.ret == crate::ir::Ty::NoneTy {

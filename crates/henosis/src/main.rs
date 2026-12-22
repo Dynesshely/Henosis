@@ -767,7 +767,8 @@ const BUILD_USAGE: &str = r#"用法: henosis build [<文件.henosis> | <包目�
                         .a / .lib 的文件路径，不接受链接器选项；给了任何一个
                         --link 就整体取代清单的 [build].link（ADR 0043 D6）
   --lib                 产出静态库（不生成 main，源码里有 main 即错）。与 --link
-                        可同用；两者都只对 --target=native 有效（ADR 0043 D6）
+                        可同用：--link 的 .c 先编译成对象，.o/.obj 与 .a/.lib 的成员
+                        一并归档进最终静态库；两者都只对 --target=native 有效（ADR 0043 D6）
   -h, --help            显示本帮助
 
 带值的选项一律写成 --name=value（等号形式），值里可以含空格与 = 以外的任何字符。
@@ -775,7 +776,8 @@ const BUILD_USAGE: &str = r#"用法: henosis build [<文件.henosis> | <包目�
 链接期 C ABI（ADR 0043）在 C 与 LLVM 后端均可用：extern fn 生成 ABI 声明（实现由 --link 提供），
 export fn 额外导出 hn_v1_<名字> 包装，两边共用 include/henosis/ffi.h。边界类型闭集目前是
 Integer / Number / Boolean / Text / None / 非泛型 record，其余明确报 E-FFI-TARGET；
-LLVM 后端的 --lib 尚未实现（会明确报错，请用 C 后端）；--target=wasm 一律 E-FFI-TARGET。
+C 与 LLVM 后端都支持 --lib 静态库（不含 main；顶层初始化在首次进入导出函数时幂等执行），
+--lib 带 main 明确拒绝；--target=wasm 一律 E-FFI-TARGET。
 
 示例:
   henosis build hello.henosis
@@ -1038,10 +1040,9 @@ fn run_build(args: &[String]) -> ExitCode {
     if let Some(code) = reject_static_errors(&src) {
         return code;
     }
-    // 链接期 C ABI（ADR 0043 D6 / D7）：`--link` / `--lib` 与任何边界声明目前都只做到
-    // 「解析 + 校验」。生成这一层没落地之前**明确失败**：不产出「看起来成功」的产物，
-    // 也不允许「只有 C 后端能 extern」这种静默缺口（ADR 0043 第七节要求两个原生后端
-    // 实现同一 ABI，不支持就报 E-FFI-TARGET）。
+    // 链接期 C ABI（ADR 0043 D6 / D7）：`--link` / `--lib` 与边界声明的构建门。
+    // 两个原生后端都实现同一 ABI；WASM 一律 E-FFI-TARGET，--lib 带 main 报
+    // E-FFI-SIGNATURE。生成层不支持的边界签名由后端明确报 E-FFI-TARGET。
     let ffi_parsed = henosis::parser::parse(&src);
     let has_ffi = henosis::check::has_ffi(&ffi_parsed.root);
     let links = match ffi_link_list(link_given, &link_cli, target.manifest.as_ref()) {
@@ -1064,7 +1065,7 @@ fn run_build(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
     // 两个原生后端都实现同一套最小形状（ADR 0043）：extern 声明 + shim、export 的
-    // hn_v1_ 包装、--link 真进链接命令、--lib 出静态库（LLVM 的 --lib 仍明确拒绝，见下面的门）。
+    // hn_v1_ 包装、--link 真进链接命令、--lib 出静态库（C 与 LLVM 两条路线均可用）。
     warn_undefined_extends(&src);
     let opt_level = effective_opt(opt_cli.as_deref(), target.manifest.as_ref());
     // 清单的 [build].backend = "llvm" 等同于 --emit-llvm（CLI 优先：--emit-c 可以把它压回去）。
@@ -1104,13 +1105,6 @@ fn run_build(args: &[String]) -> ExitCode {
         .clone()
         .or_else(|| emit_llvm_requested.then(|| emit_path("ll").to_string_lossy().to_string()))
     {
-        // --lib（ADR 0043 D6）：LLVM 侧的静态库产物尚未实现——明确拒绝，不产出 exe 冒充。
-        if lib {
-            eprintln!(
-                "E-FFI-TARGET: LLVM 后端的 --lib（静态库产物）尚未实现：请改用 --emit-c 的 C 后端构建静态库（ADR 0043 D6）"
-            );
-            return ExitCode::from(1);
-        }
         // LLVM 路线**只有 MIR 一条**：`lower` → `ir_to_llvm`。
         //
         // 旧的 AST 直译（`llvm.rs` 的 `compile`）连同它的 `HENOSIS_LLVM_DIRECT` 逃生开关
@@ -1125,7 +1119,11 @@ fn run_build(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        let ir = match henosis::ir_to_llvm::compile(&mir) {
+        let ir = match if lib {
+            henosis::ir_to_llvm::compile_library(&mir)
+        } else {
+            henosis::ir_to_llvm::compile(&mir)
+        } {
             Ok(ir) => ir,
             Err(e) => {
                 eprintln!("LLVM 代码生成失败（MIR 路径）: {e}");
@@ -1136,9 +1134,6 @@ fn run_build(args: &[String]) -> ExitCode {
             eprintln!("写入 IR 失败 {llvm_path}: {e}");
             return ExitCode::from(2);
         }
-        let exe_path = out_path
-            .clone()
-            .unwrap_or_else(|| target.exe_path().to_string_lossy().to_string());
         let compiler = std::env::var("HENOSIS_CC").unwrap_or_else(|_| {
             if cfg!(windows) {
                 "clang".to_string()
@@ -1149,6 +1144,90 @@ fn run_build(args: &[String]) -> ExitCode {
         // 用到原生模块时把内嵌的 henosis-rt 解到临时目录，链接后随 NativeLib 的 Drop 清理。
         // 两个判据都来自 `henosis::rt`（唯一一份，测试里自建的 clang 命令也调它们）。
         let uses_native_module = henosis::rt::needs_native_module(&ir);
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cbackend_runtime.c");
+        let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../include");
+        if lib {
+            // --lib（ADR 0043 D6 / D4）：LLVM 的 IR 目标 + 运行时目标（以及用到原生
+            // 适配层时的 cbackend_native.c 目标）与 --link 的宿主目标一起归档。
+            // 运行时目标以 -DHENOSIS_FFI 编译：hn_ctx_* / hn_abi_version 必须随库交付，
+            // 否则宿主只链这个静态库会缺符号（与 C 后端的 .lib 内含运行时等价）。
+            let staging = match library_staging_dir() {
+                Ok(dir) => dir,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return ExitCode::from(2);
+                }
+            };
+            let result: Result<String, String> = (|| {
+                let ir_object = staging.join("generated.o");
+                let compile_ir = std::process::Command::new(&compiler)
+                    .arg(format!("-O{opt_level}"))
+                    .arg("-c")
+                    .arg(&llvm_path)
+                    .arg("-o")
+                    .arg(&ir_object)
+                    .output()
+                    .map_err(|e| format!("无法调用 clang: {e}"))?;
+                if !compile_ir.status.success() {
+                    return Err(format!(
+                        "clang 编译 IR 失败:\n{}",
+                        String::from_utf8_lossy(&compile_ir.stderr)
+                    ));
+                }
+                let runtime_object = staging.join("runtime.o");
+                compile_c_object(
+                    &compiler,
+                    &opt_level,
+                    &runtime.to_string_lossy(),
+                    &runtime_object,
+                    &include,
+                    true,
+                )?;
+                let mut objects = vec![ir_object, runtime_object];
+                if uses_native_module {
+                    let native_source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cbackend_native.c");
+                    let native_object = staging.join("native.o");
+                    compile_c_object(
+                        &compiler,
+                        &opt_level,
+                        &native_source.to_string_lossy(),
+                        &native_object,
+                        &include,
+                        true,
+                    )?;
+                    objects.push(native_object);
+                }
+                let archive = match out_path.clone() {
+                    Some(path) => path,
+                    None => default_library_path(&llvm_path),
+                };
+                let archiver = library_archiver();
+                archive_library(
+                    &staging,
+                    &compiler,
+                    &opt_level,
+                    &archiver,
+                    &archive,
+                    &objects,
+                    &links,
+                )?;
+                Ok(format!("已生成 {archive}（静态库；LLVM IR {llvm_path}）"))
+            })();
+            let _ = fs::remove_dir_all(&staging);
+            return match result {
+                Ok(message) => {
+                    println!("{message}");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        let exe_path = out_path
+            .clone()
+            .unwrap_or_else(|| target.exe_path().to_string_lossy().to_string());
         let needs_native_rt = henosis::rt::needs_native_lib(&ir) || uses_native_module;
         let native = match native_rt_for(&compiler, needs_native_rt) {
             Ok(value) => value,
@@ -1157,7 +1236,6 @@ fn run_build(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cbackend_runtime.c");
         // 先编成目标文件，再与运行时一起链接（避免 -x c 作用到 .ll 上）
         let object_path = format!("{llvm_path}.o");
         let compile_object = std::process::Command::new(&compiler)
@@ -1187,7 +1265,6 @@ fn run_build(args: &[String]) -> ExitCode {
         // include/henosis/ffi.h；运行时必须以 -DHENOSIS_FFI 编译，否则
         // cbackend_runtime.c 末尾的 hn_ctx / hi_ffi_* 块会被预处理掉。
         if ffi_required {
-            let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../include");
             link.arg("-I").arg(&include);
             link.arg("-DHENOSIS_FFI");
         }
@@ -1293,17 +1370,16 @@ fn run_build(args: &[String]) -> ExitCode {
     });
     // --lib（ADR 0043 D6）：编成目标文件再归档，不产出 exe。
     if lib {
-        // ADR 0043 D4 的「首次进入任一导出函数时幂等执行顶层初始化」尚未实现：静态库没有
-        // 入口，脚本式源码的顶层语句（含副作用）不会被执行。**明确告知**，不静默丢。
-        if let Some(entry) = mir.entry {
-            let script = &mir.functions[entry];
-            if !script.body.stmts.is_empty() || script.body.tail.is_some() {
-                eprintln!(
-                    "警告（--lib）：源码里的顶层语句不会执行——静态库没有入口，ADR 0043 D4 的\"首次调用导出函数时执行顶层初始化\"尚未实现（导出函数本身可用）"
-                );
-            }
-        }
-        return build_library(&compiler, &c_path, &opt_level, out_path.as_deref(), ffi_required);
+        // 顶层初始化（ADR 0043 D4）由生成的 hi_ffi_module_init() 在首次进入任一导出
+        // 函数时幂等执行（生成器在 --lib 下把 $script 编成 init body，不再只是警告）。
+        return build_library(
+            &compiler,
+            &c_path,
+            &opt_level,
+            out_path.as_deref(),
+            ffi_required,
+            &links,
+        );
     }
     let native = match native_rt_for(&compiler, henosis::rt::needs_native_lib(&c_code)) {
         Ok(value) => value,
@@ -1355,102 +1431,308 @@ fn run_build(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// \`--lib\`（ADR 0043 D6）：把生成的 C 编成目标文件，再归档成静态库。
+/// \`--lib\`（ADR 0043 D6）：把生成的 C 编成目标文件，再与 --link 的宿主目标一起归档成静态库。
 ///
 /// 产物名随平台工具链：Windows 用 \`<名字>.lib\`（llvm-ar 格式，clang/cl 都认），
 /// 其余用 \`lib<名字>.a\`。归档工具可用 \`HENOSIS_AR\` 覆盖（默认 \`llvm-ar\` / \`ar\`）。
+///
+/// `--link` 的宿主目标也进同一个归档（ADR 0043 D6 的 --lib 与 --link 可同用）：
+/// .c 用同一个编译器先编成对象；.o / .obj 直接作为成员；.a / .lib 展开成员后并入。
 fn build_library(
     compiler: &str,
     c_path: &str,
     opt_level: &str,
     out_path: Option<&str>,
     ffi: bool,
+    links: &[String],
 ) -> ExitCode {
     let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../include");
-    let object_path = format!("{c_path}.o");
-    let mut compile = std::process::Command::new(compiler);
-    if cfg!(windows) && compiler == "cl" {
-        compile.args(["/nologo", "/c", c_path, &format!("/Fo:{object_path}")]);
-    } else {
-        compile.args([
-            format!("-O{opt_level}").as_str(),
-            "-c",
-            c_path,
-            "-o",
-            &object_path,
-        ]);
-    }
-    if ffi {
-        if cfg!(windows) && compiler == "cl" {
-            compile.arg(format!("/I{}", include.display()));
-        } else {
-            compile.arg("-I").arg(&include);
-        }
-    }
-    match compile.output() {
-        Ok(result) if result.status.success() => {}
-        Ok(result) => {
-            eprintln!(
-                "C 编译失败（--lib）:\n{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            return ExitCode::from(1);
-        }
-        Err(e) => {
-            eprintln!("无法调用 C 编译器 {compiler}: {e}");
-            return ExitCode::from(2);
-        }
-    }
     let archive = match out_path {
         Some(value) => value.to_string(),
-        None => {
-            let stem = Path::new(c_path)
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().to_string())
-                .unwrap_or_else(|| "henosis".to_string());
-            let dir = Path::new(c_path)
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .to_path_buf();
-            if cfg!(windows) {
-                dir.join(format!("{stem}.lib")).to_string_lossy().to_string()
-            } else {
-                dir.join(format!("lib{stem}.a")).to_string_lossy().to_string()
-            }
+        None => default_library_path(c_path),
+    };
+    let staging = match library_staging_dir() {
+        Ok(dir) => dir,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(2);
         }
     };
-    let archiver = std::env::var("HENOSIS_AR").unwrap_or_else(|_| {
+    let result: Result<(), String> = (|| {
+        let object_path = staging.join("generated.o");
+        let mut compile = std::process::Command::new(compiler);
+        if cfg!(windows) && compiler == "cl" {
+            compile.args([
+                "/nologo",
+                "/c",
+                c_path,
+                &format!("/Fo:{}", object_path.display()),
+            ]);
+        } else {
+            compile.args([format!("-O{opt_level}").as_str(), "-c", c_path, "-o"]);
+            compile.arg(&object_path);
+        }
+        if ffi {
+            if cfg!(windows) && compiler == "cl" {
+                compile.arg(format!("/I{}", include.display()));
+            } else {
+                compile.arg("-I").arg(&include);
+            }
+        }
+        let output = compile
+            .output()
+            .map_err(|e| format!("无法调用 C 编译器 {compiler}: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "C 编译失败（--lib）:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let archiver = library_archiver();
+        archive_library(
+            &staging,
+            compiler,
+            opt_level,
+            &archiver,
+            &archive,
+            &[object_path],
+            links,
+        )
+    })();
+    // 暂存目录（对象 / 展开的归档成员）在成功或失败后都不留在工作区。
+    let _ = fs::remove_dir_all(&staging);
+    match result {
+        Ok(()) => {
+            println!("已生成 {archive}（静态库；C 源码 {c_path}）");
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `HENOSIS_AR` 覆盖归档工具；默认与平台工具链一致（Windows 上 llvm-ar 可读 COFF .lib）。
+fn library_archiver() -> String {
+    std::env::var("HENOSIS_AR").unwrap_or_else(|_| {
         if cfg!(windows) {
             "llvm-ar".to_string()
         } else {
             "ar".to_string()
         }
-    });
-    let output = std::process::Command::new(&archiver)
-        .arg("rcs")
-        .arg(&archive)
-        .arg(&object_path)
-        .output();
-    match output {
-        Ok(result) if result.status.success() => {
-            // 归档后不留中间目标文件：产物目录只该有 C 源码与静态库。
-            let _ = fs::remove_file(&object_path);
-            println!("已生成 {archive}（静态库；C 源码 {c_path}）");
-            ExitCode::SUCCESS
-        }
-        Ok(result) => {
-            eprintln!(
-                "归档失败（{archiver}）:\n{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            ExitCode::from(1)
-        }
-        Err(e) => {
-            eprintln!("无法调用归档工具 {archiver}（可设 HENOSIS_AR）: {e}");
-            ExitCode::from(2)
-        }
+    })
+}
+
+/// 静态库构建的暂存目录：对象文件 / 编译出来的宿主 .c 对象 / 展开的归档成员都放这里，
+/// 构建结束（成功或失败）整目录删除。放在系统 temp，不往工作区落中间产物。
+fn library_staging_dir() -> Result<PathBuf, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "henosis-lib-{}-{}-{}",
+        std::process::id(),
+        serial,
+        nanos
+    ));
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("无法创建静态库暂存目录 {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+/// `--lib` 的默认产物路径：沿用锚点路径（C 源码 `<名字>.c` / LLVM IR `<名字>.ll`）的
+/// stem，与旧 `--lib` 口径一致。Windows 用 `<名字>.lib`，其余用 `lib<名字>.a`。
+fn default_library_path(anchor: &str) -> String {
+    let stem = Path::new(anchor)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "henosis".to_string());
+    let dir = Path::new(anchor)
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    if cfg!(windows) {
+        dir.join(format!("{stem}.lib")).to_string_lossy().to_string()
+    } else {
+        dir.join(format!("lib{stem}.a")).to_string_lossy().to_string()
     }
 }
+
+/// 用同一个 C 编译器把单个 .c 编成目标文件（LLVM 路径的运行时 / 原生适配层也走这里）。
+/// `define_ffi` 只给运行时段加 `-DHENOSIS_FFI`；`--link` 的宿主 .c 不加（与 C 后端一致：
+/// 生成物自己在顶部 `#define HENOSIS_FFI 1`，宿主文件不继承这个宏）。
+fn compile_c_object(
+    compiler: &str,
+    opt_level: &str,
+    source: &str,
+    object: &Path,
+    include: &Path,
+    define_ffi: bool,
+) -> Result<(), String> {
+    let mut command = std::process::Command::new(compiler);
+    if cfg!(windows) && compiler == "cl" {
+        command.args([
+            "/nologo",
+            "/c",
+            source,
+            &format!("/Fo:{}", object.display()),
+        ]);
+        command.arg(format!("/I{}", include.display()));
+        if define_ffi {
+            command.arg("/DHENOSIS_FFI");
+        }
+    } else {
+        command
+            .arg(format!("-O{opt_level}"))
+            .arg("-c")
+            .arg(source)
+            .arg("-o")
+            .arg(object)
+            .arg("-I")
+            .arg(include);
+        if define_ffi {
+            command.arg("-DHENOSIS_FFI");
+        }
+    }
+    let output = command
+        .output()
+        .map_err(|e| format!("无法调用 C 编译器 {compiler}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "C 编译失败（{source}）:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// 把「生成物目标（objects）」与 `--link` 的宿主目标归档成一个最终静态库（ADR 0043 D6）。
+///
+/// - `.c` 用同一编译器编译成对象后入档；
+/// - `.o` / `.obj` 复制到暂存目录后入档（避免成员名与生成物或其他输入撞名）；
+/// - `.a` / `.lib` 用归档工具展开成员，再逐个以唯一成员名并入（嵌套归档不会被链接器展开，
+///   所以必须把成员摊平，而不是把内层 .a 当作一个成员塞进去）。
+///
+/// 归档工具可用 `HENOSIS_AR` 覆盖（默认 `llvm-ar` / `ar`）。
+fn archive_library(
+    staging: &Path,
+    compiler: &str,
+    opt_level: &str,
+    archiver: &str,
+    archive: &str,
+    objects: &[PathBuf],
+    links: &[String],
+) -> Result<(), String> {
+    let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../include");
+    let mut members: Vec<PathBuf> = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        let target = staging.join(format!("henosis-obj-{index}.o"));
+        fs::copy(object, &target).map_err(|e| {
+            format!("无法把目标文件 {} 放入暂存目录: {e}", object.display())
+        })?;
+        members.push(target);
+    }
+    for (index, link) in links.iter().enumerate() {
+        let extension = Path::new(link)
+            .extension()
+            .map(|extension| extension.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        match extension.as_str() {
+            "c" => {
+                let object = staging.join(format!("henosis-host-{index}.o"));
+                compile_c_object(compiler, opt_level, link, &object, &include, false)?;
+                members.push(object);
+            }
+            "o" | "obj" => {
+                let target = staging.join(format!("henosis-host-{index}.o"));
+                fs::copy(link, &target).map_err(|e| format!("无法读取 --link={link}: {e}"))?;
+                members.push(target);
+            }
+            "a" | "lib" => {
+                // 先展开到自己的子目录：归档里的成员同名很常见，不能直接覆盖彼此的副本。
+                let extract_dir = staging.join(format!("henosis-host-{index}"));
+                fs::create_dir_all(&extract_dir).map_err(|e| {
+                    format!("无法创建归档展开目录 {}: {e}", extract_dir.display())
+                })?;
+                let source = fs::canonicalize(link)
+                    .map_err(|e| format!("无法读取 --link={link}: {e}"))?;
+                let output = std::process::Command::new(archiver)
+                    .arg("x")
+                    .arg(&source)
+                    .current_dir(&extract_dir)
+                    .output()
+                    .map_err(|e| {
+                        format!("无法调用归档工具 {archiver}（可设 HENOSIS_AR）: {e}")
+                    })?;
+                if !output.status.success() {
+                    return Err(format!(
+                        "无法展开 --link={link} 的归档成员（{archiver} x）:\n{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    ));
+                }
+                let mut extracted: Vec<PathBuf> = fs::read_dir(&extract_dir)
+                    .map_err(|e| {
+                        format!("无法读取归档展开目录 {}: {e}", extract_dir.display())
+                    })?
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_file())
+                    .collect();
+                extracted.sort();
+                for (member_index, path) in extracted.into_iter().enumerate() {
+                    let name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "member".to_string());
+                    let target = staging.join(format!(
+                        "henosis-host-{index}-{member_index}-{name}"
+                    ));
+                    fs::rename(&path, &target).map_err(|e| {
+                        format!("无法暂存 --link={link} 的归档成员 {name}: {e}")
+                    })?;
+                    members.push(target);
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "--link={link}：静态库只接受 .c / .o / .obj / .a / .lib"
+                ))
+            }
+        }
+    }
+    if let Some(parent) = Path::new(archive).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("无法创建输出目录 {}: {e}", parent.display()))?;
+    }
+    // 覆盖旧产物：ar rcs 不会移除上一次构建多出来的成员，先删再建保证结果只含本次输入。
+    if Path::new(archive).exists() {
+        fs::remove_file(archive)
+            .map_err(|e| format!("无法覆盖旧静态库 {archive}: {e}"))?;
+    }
+    let mut command = std::process::Command::new(archiver);
+    command.arg("rcs").arg(archive);
+    for member in &members {
+        command.arg(member);
+    }
+    let output = command
+        .output()
+        .map_err(|e| format!("无法调用归档工具 {archiver}（可设 HENOSIS_AR）: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "归档失败（{archiver}）:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
 
 /// WASM 目标第一期的运行时（freestanding 最小集，独立于 cbackend_runtime.c）。
 const WASM_RUNTIME: &str = include_str!("wasm_runtime.c");

@@ -197,6 +197,21 @@ pub fn compile_with_mem_probe(mir: &Mir) -> Result<String, String> {
     Ok(generator.finish())
 }
 
+/// 静态库产物（`henosis build --lib`，ADR 0043 D6）：与 [`compile`] 同一份生成器，
+/// 只是**不发 `@main`**，并把顶层语句（`$script`）收进一个由 `hn_v1_*` 导出包装
+/// 首次进入时幂等调用的 `@hi_ffi_module_init`（ADR 0043 D4）。
+///
+/// 与 C 后端的 `ir_to_c::compile_library` 同一口径：没有 main 就没有入口，顶层语句
+/// 不能静默丢掉；库的定位符 / 放行判定仍与 `compile` 共用同一份生成器与 `finish`。
+pub fn compile_library(mir: &Mir) -> Result<String, String> {
+    crate::ir_to_c::reject_unsupported_nullable_containers(mir)?;
+    reject_unsupported_bytes_shapes(mir)?;
+    let mut generator = Generator::new(mir);
+    generator.suppress_main = true;
+    generator.emit_module()?;
+    Ok(generator.finish())
+}
+
 /// ADR 0044 的 LLVM 闸门：裸 `Bytes`（槽 / 形参 / 返回 / 字段 / 字面量）已可用，
 /// 但仍没有原生表示的嵌套形状继续用稳定码 `E-BYTES-TARGET` 明确拒绝：
 /// `Bytes?` / `Result<Bytes, _>` / `List<Bytes>` / `Map<_, Bytes>`（任意深度）。
@@ -582,6 +597,9 @@ struct Generator<'a> {
     /// **不用堆容器**的普通产物逐字节不变；用到闭包环境 / List / Cell / Map 时两条路径
     /// 都带 arena 生命周期指令（与探针无关）。
     mem_probe: bool,
+    /// `--lib`（ADR 0043 D6）：不生成 `@main`，把 `$script` 收进首次导出调用时执行的
+    /// `@hi_ffi_module_init_body`（幂等由 `@hi_ffi_module_init` 的模块级旗标保证）。
+    suppress_main: bool,
     /// 产物里有链接期 C ABI 边界函数（ADR 0043）：决定是否发 `%hn_text` / `%hn_val`
     /// 类型与 FFI 辅助定义。没有边界函数时整段 FFI 代码都不存在（非 FFI 产物逐字节不变）。
     ffi: bool,
@@ -663,6 +681,7 @@ impl<'a> Generator<'a> {
             current_self_llvm: None,
             indent: 1,
             mem_probe: false,
+            suppress_main: false,
             ffi: false,
             ffi_records: Vec::new(),
             ffi_definitions: Vec::new(),
@@ -855,6 +874,7 @@ impl<'a> Generator<'a> {
             ),
             None => (Vec::new(), None, Ty::NoneTy),
         };
+        if !self.suppress_main {
         let exit_value = matches!(entry_ret, Ty::Int);
         self.definitions.push("define i32 @main() {".to_string());
         self.definitions.push("entry:".to_string());
@@ -921,6 +941,33 @@ impl<'a> Generator<'a> {
         let body = std::mem::take(&mut self.body);
         self.definitions.extend(body);
         self.definitions.push("}".to_string());
+        } else if self.ffi {
+            // --lib（ADR 0043 D6/D4）：不生成 @main。没有入口时顶层语句不能静默丢掉：
+            // 把 $script 编成 @hi_ffi_module_init_body()，由每个 hn_v1_* 导出包装在
+            // 首次进入时经 @hi_ffi_module_init 幂等调用一次（见 emit_ffi）。
+            // 不调 @hi_init：它会把宿主的 stdout / stderr 切到二进制模式（ADR 0043 D4）。
+            self.definitions.push("define i32 @hi_ffi_module_init_body() {".to_string());
+            self.definitions.push("entry:".to_string());
+            self.entry_allocas.clear();
+            self.declared.clear();
+            self.declared.extend(self.global_names.keys().copied());
+            self.params = Vec::new();
+            // 与脚本式入口同一口径：块尾表达式求值后丢弃，恒定 `ret i32 0`。
+            self.current_return = None;
+            self.current_return_ty = None;
+            if let Some(body) = entry_body {
+                self.emit_block(body, true, true)?;
+            }
+            let terminated = self.current_block_terminated();
+            if !terminated {
+                self.body.push("  ret i32 0".to_string());
+            }
+            let allocas = std::mem::take(&mut self.entry_allocas);
+            self.definitions.extend(allocas);
+            let body = std::mem::take(&mut self.body);
+            self.definitions.extend(body);
+            self.definitions.push("}".to_string());
+        }
         // 闭包定义**最后**发，而且按 id 倒序。
         //
         // 两个理由，都是关于「环境字段的类型从哪来」：
@@ -18324,6 +18371,11 @@ impl<'a> Generator<'a> {
         self.declare("declare void @hi_ffi_leave(i8*, i8*)");
         self.declare("declare void @hi_ffi_fail(i8*, i8*)");
         self.declare("declare void @hi_ffi_contract_fail(i8*)");
+        if self.suppress_main {
+            // --lib 的顶层初始化专用：运行时把 arena 切到进程级（默认 ctx）再切回。
+            self.declare("declare i8* @hi_ffi_module_init_enter()");
+            self.declare("declare void @hi_ffi_module_init_leave(i8*)");
+        }
         let mut lines: Vec<String> = Vec::new();
         // 1) 文本编组 helpers：hn_text <-> 内部 C 串 / hn_val。
         //    不直接调用运行时的 hi_ffi_text_cstr / hi_ffi_text_out / hi_ffi_text_val：
@@ -18475,6 +18527,27 @@ impl<'a> Generator<'a> {
             } else {
                 self.ffi_export_wrapper(function, &mut lines)?;
             }
+        }
+        if self.suppress_main {
+            // --lib（ADR 0043 D4）：首次进入任一导出函数时幂等执行顶层初始化。
+            // 旗标先置位再跑 body：顶层语句若经宿主回调再次进入导出包装也不会递
+            // 归重入；body 自己返回时仍会回到这里调 leave（初始化用进程级 arena，
+            // 不能用本次调用的 cx——hn_ctx_free 一次释放后模块级全局不能悬空）。
+            lines.push("@hi_ffi_module_init_done = internal global i8 0".to_string());
+            lines.push("define void @hi_ffi_module_init() {".to_string());
+            lines.push("entry:".to_string());
+            lines.push("  %midone = load i8, i8* @hi_ffi_module_init_done".to_string());
+            lines.push("  %mialready = icmp ne i8 %midone, 0".to_string());
+            lines.push("  br i1 %mialready, label %miret, label %mirun".to_string());
+            lines.push("mirun:".to_string());
+            lines.push("  store i8 1, i8* @hi_ffi_module_init_done".to_string());
+            lines.push("  %misaved = call i8* @hi_ffi_module_init_enter()".to_string());
+            lines.push("  %mibody = call i32 @hi_ffi_module_init_body()".to_string());
+            lines.push("  call void @hi_ffi_module_init_leave(i8* %misaved)".to_string());
+            lines.push("  br label %miret".to_string());
+            lines.push("miret:".to_string());
+            lines.push("  ret void".to_string());
+            lines.push("}".to_string());
         }
         self.ffi_definitions.extend(lines);
         Ok(())
@@ -19083,6 +19156,11 @@ impl<'a> Generator<'a> {
             }
         }
         let saved = self.temp();
+        if self.suppress_main {
+            // --lib（ADR 0043 D4）：校验通过后、进入本次 cx 之前，幂等跑顶层初始化。
+            // 坏入参在到达这里之前已返回 HN_EINVAL，因此不会触发初始化 / 函数体。
+            lines.push("  call void @hi_ffi_module_init()".to_string());
+        }
         lines.push(format!("  {saved} = call i8* @hi_ffi_enter(i8* %cx)"));
         let arg_list = call_args.join(", ");
         if function.ret == Ty::NoneTy {
