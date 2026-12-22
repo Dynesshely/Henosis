@@ -4861,15 +4861,31 @@ impl<'a> Interp<'a> {
             }
         }
         let value = match name {
-            // Bytes 的构造入口（ADR 0044 D2）：P0 **明确留桩**——报未实现，绝不静默
-            // 退化成 `List<Integer>`。迁移口 `Bytes.fromList` 在 P1 落地。
-            "Bytes.fromList" | "Bytes.fromHex" | "Bytes.fromBase64" => {
-                return Err(self.err(
-                    start,
-                    format!(
-                        "{name} 尚未实现（ADR 0044 P0 只落 b\"…\" 字面量、length / isEmpty / get / slice / concat / text / bytes 与相等）"
-                    ),
-                ))
+            // Bytes 的构造入口（ADR 0044 D2）：一律 `Result<Bytes, Text>`。
+            //
+            // 三个入口的语义都在下面的自由函数里（`bytes_from_hex` 一族），
+            // C 运行时的同名入口逐字复刻同一套判据与文案——**不许静默退化**成
+            // `List<Integer>`（ADR 0044 D8 的破坏性迁移口只有 `toList` / `fromList`）。
+            "Bytes.fromHex" | "Bytes.fromBase64" | "Bytes.fromList" => {
+                let parsed = match name {
+                    "Bytes.fromHex" => match &first {
+                        Value::Str(text) => bytes_from_hex(text),
+                        _ => return Err(self.err(start, "Bytes.fromHex 需要文本实参")),
+                    },
+                    "Bytes.fromBase64" => match &first {
+                        Value::Str(text) => bytes_from_base64(text),
+                        _ => return Err(self.err(start, "Bytes.fromBase64 需要文本实参")),
+                    },
+                    // 迁移口：`Bytes.fromList(List<Integer>)`，逐个校验 0..255。
+                    _ => match first.as_list() {
+                        Some(items) => bytes_from_values(&items),
+                        None => return Err(self.err(start, "Bytes.fromList 需要 List<Integer>")),
+                    },
+                };
+                match parsed {
+                    Ok(bytes) => Value::Ok(Box::new(Value::Bytes(Arc::from(bytes)))),
+                    Err(message) => Value::Err(Box::new(Value::Str(message))),
+                }
             }
             "Integer.parse" => match text_arg(&first).parse::<i128>() {
                 Ok(v) => Value::Ok(Box::new(Value::Int(v))),
@@ -6664,10 +6680,26 @@ impl<'a> Interp<'a> {
                 })),
                 // 不可变值的 clone 就是身份复制（ADR 0044 D1）
                 "clone" => Ok(Some(receiver.clone())),
-                "to" | "toList" => Err(bad(
-                    self,
-                    "Bytes 的 hex / base64 / toList 尚未实现（ADR 0044 P0 只落 length / isEmpty / get / slice / concat / text / bytes 与相等）",
-                )),
+                // `b.to(.hex)` / `b.to(.base64)`（ADR 0044 D2）：选项名与
+                // `Text.to(.upper)` 同一种写法（IR 里是去点号的 Text）。
+                "to" => {
+                    let option = match args.first() {
+                        Some(Value::Str(option)) => option.trim_start_matches('.').to_string(),
+                        _ => return Err(bad(self, "to 需要 .hex / .base64 之类的选项")),
+                    };
+                    match option.as_str() {
+                        "hex" => Ok(Some(Value::Str(bytes_to_hex(bytes)))),
+                        "base64" => Ok(Some(Value::Str(bytes_to_base64(bytes)))),
+                        other => Err(bad(
+                            self,
+                            &format!("Bytes.to 不认识 .{other}（只支持 .hex / .base64）"),
+                        )),
+                    }
+                }
+                // 迁移口：`b.toList() -> List<Integer>`，显式 O(n)（ADR 0044 D2 / D8）。
+                "toList" => Ok(Some(Value::list(
+                    bytes.iter().map(|byte| Value::Int(*byte as i128)).collect(),
+                ))),
                 _ => Ok(None),
             },
             Value::Str(text) => match name {
@@ -6800,6 +6832,195 @@ fn part_code(field: &str) -> Option<i32> {
         "weekday" => Some(crate::time::PART_WEEKDAY),
         _ => None,
     }
+}
+
+/* ---- Bytes 的文本编码（ADR 0044 D2）----
+ *
+ * 这三对入口（hex / base64 / List<Integer>）在解释器里是**权威实现**：
+ * C 运行时（`cbackend_runtime.c` 的 `hi_bytes_from_*_ptr` / `hi_bytes_to_*_fields`）
+ * 逐字复刻同一套判据，连错误文案都是同一句——三路对拍以这里为准。
+ *
+ * 规则（ADR 0044 D2 / D7）：
+ *   - `fromHex` 只收偶数个十六进制数字，大小写都认；
+ *   - `fromBase64` 是 RFC 4648 标准字母表、要求补位、拒绝非规范的多余位；
+ *   - `fromList` 逐个校验 0..255；
+ *   - `to(.hex)` 小写、无分隔、无前缀；`to(.base64)` 标准字母表、带补位；
+ *   - 非法输入一律 `Err(Text)`，**绝不**返回截断 / 替换过的字节。
+ */
+fn bytes_hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn bytes_from_hex(text: &str) -> Result<Vec<u8>, String> {
+    let raw = text.as_bytes();
+    if raw.len() % 2 != 0 {
+        return Err(format!(
+            "Bytes.fromHex：十六进制数字的个数必须是偶数（实际 {}）",
+            raw.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let mut index = 0;
+    while index < raw.len() {
+        // 报**第一个**非法字节的位置（ADR 0044 D7），与 C 侧逐字一致。
+        let Some(high) = bytes_hex_digit(raw[index]) else {
+            return Err(format!("Bytes.fromHex：第 {index} 个字节不是十六进制数字"));
+        };
+        let Some(low) = bytes_hex_digit(raw[index + 1]) else {
+            return Err(format!(
+                "Bytes.fromHex：第 {} 个字节不是十六进制数字",
+                index + 1
+            ));
+        };
+        out.push((high << 4) | low);
+        index += 2;
+    }
+    Ok(out)
+}
+
+fn bytes_base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn bytes_from_base64(text: &str) -> Result<Vec<u8>, String> {
+    let raw = text.as_bytes();
+    let size = raw.len();
+    if size % 4 != 0 {
+        return Err(format!(
+            "Bytes.fromBase64：Base64 文本长度必须是 4 的倍数（实际 {size}）"
+        ));
+    }
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    // 补位只能是**末尾连续**的一段、且最多两个：先数出长度再逐字节校验。
+    // 不先定形状的话，`"ab=c"`（'=' 在倒数第二位、末位却是数据）会被当成 pad=1
+    // 去查多余位，报出一句与事实无关的文案——C 侧是同一份判据。
+    let mut pad = 0usize;
+    while pad < size && raw[size - 1 - pad] == b'=' {
+        pad += 1;
+    }
+    if pad > 2 {
+        return Err(format!(
+            "Bytes.fromBase64：第 {} 个字节的 '=' 不在补位位置",
+            size - pad
+        ));
+    }
+    for (index, byte) in raw.iter().enumerate() {
+        if *byte == b'=' {
+            if index < size - pad {
+                return Err(format!(
+                    "Bytes.fromBase64：第 {index} 个字节的 '=' 不在补位位置"
+                ));
+            }
+            continue;
+        }
+        if bytes_base64_value(*byte).is_none() {
+            return Err(format!("Bytes.fromBase64：第 {index} 个字节不是 Base64 字符"));
+        }
+    }
+    // 补位前多余位必须为 0（RFC 4648 §3.5 的规范形式；Rust 的 base64 严格模式同口径）。
+    if pad == 2 {
+        let value = bytes_base64_value(raw[size - 3]).unwrap_or(0);
+        if value & 0x0f != 0 {
+            return Err("Bytes.fromBase64：末尾补位的多余位不为 0".to_string());
+        }
+    } else if pad == 1 {
+        let value = bytes_base64_value(raw[size - 2]).unwrap_or(0);
+        if value & 0x03 != 0 {
+            return Err("Bytes.fromBase64：末尾补位的多余位不为 0".to_string());
+        }
+    }
+    let mut out = Vec::with_capacity(size / 4 * 3);
+    let mut group = 0;
+    while group < size {
+        // '=' 在上一轮已经限定只能是最后两个位置，这里按模型字母表补 0 即可。
+        let v0 = bytes_base64_value(raw[group]).unwrap_or(0) as u32;
+        let v1 = bytes_base64_value(raw[group + 1]).unwrap_or(0) as u32;
+        let v2 = bytes_base64_value(raw[group + 2]).unwrap_or(0) as u32;
+        let v3 = bytes_base64_value(raw[group + 3]).unwrap_or(0) as u32;
+        out.push(((v0 << 2) | (v1 >> 4)) as u8);
+        out.push((((v1 & 0x0f) << 4) | (v2 >> 2)) as u8);
+        out.push((((v2 & 0x03) << 6) | v3) as u8);
+        group += 4;
+    }
+    out.truncate(size / 4 * 3 - pad);
+    Ok(out)
+}
+
+/// `Bytes.fromList(xs: List<Integer>)`：逐个校验 0..255（ADR 0044 D2 的迁移口）。
+fn bytes_from_values(items: &[Value]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        match item {
+            Value::Int(value) if (0..=255).contains(value) => out.push(*value as u8),
+            Value::Int(value) => {
+                return Err(format!(
+                    "Bytes.fromList：第 {index} 个元素 {value} 不在 0-255 范围内"
+                ))
+            }
+            // 只有解释器能走到这里（原生的 `hi_ilist` 元素一定是整数）。
+            _ => return Err(format!("Bytes.fromList：第 {index} 个元素不是整数")),
+        }
+    }
+    Ok(out)
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn bytes_to_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut index = 0;
+    while index + 3 <= bytes.len() {
+        let block = ((bytes[index] as u32) << 16)
+            | ((bytes[index + 1] as u32) << 8)
+            | (bytes[index + 2] as u32);
+        out.push(TABLE[((block >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((block >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((block >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(block & 0x3f) as usize] as char);
+        index += 3;
+    }
+    match bytes.len() - index {
+        1 => {
+            let block = (bytes[index] as u32) << 16;
+            out.push(TABLE[((block >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((block >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let block = ((bytes[index] as u32) << 16) | ((bytes[index + 1] as u32) << 8);
+            out.push(TABLE[((block >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((block >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((block >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
 }
 
 fn arg_int(args: &[Value], index: usize) -> Option<i128> {

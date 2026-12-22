@@ -8000,6 +8000,76 @@ impl<'a> Generator<'a> {
                     "%hi_opt_str".to_string(),
                 )
             }
+            // ---- Bytes 的构造入口（ADR 0044 D2）：一律 Result<Bytes, Text> ----
+            // 与 `Fs.readBytes` 同一套出参形状：运行时只收 / 发标量，
+            // 聚合在这里组装（0019：不按值跨 ABI）。
+            ("Bytes", method @ ("fromHex" | "fromBase64")) => {
+                let text = self.builtin_arg(
+                    &rendered,
+                    0,
+                    "i8*",
+                    "Bytes.fromHex / fromBase64 需要一个文本实参",
+                )?;
+                let function = if method == "fromHex" {
+                    "hi_bytes_from_hex_ptr"
+                } else {
+                    "hi_bytes_from_base64_ptr"
+                };
+                let flag = self.out_param("i32");
+                let length = self.out_param("i64");
+                let data = self.out_param("i8*");
+                let error = self.out_param("i8*");
+                self.declare(&format!(
+                    "declare void @{function}(i8*, i32*, i64*, i8**, i8**)"
+                ));
+                self.line(format!(
+                    "call void @{function}(i8* {text}, i32* {flag}, i64* {length}, i8** {data}, i8** {error})"
+                ));
+                let count = self.load_slot("i64", &length);
+                let pointer = self.load_slot("i8*", &data);
+                let bytes = self.build_sequence(
+                    "%hi_bytes",
+                    &[("i64", &count), ("i8*", &pointer)],
+                );
+                (
+                    self.finish_result("%hi_bytes_result", &flag, "%hi_bytes", bytes, &error),
+                    "%hi_bytes_result".to_string(),
+                )
+            }
+            // 迁移口的实参必须是 `List<Integer>` 的稠密表示（`%hi_ilist`）：
+            // 其余形态（`List<Number>` 的 `%hi_vlist` 等）明确拒绝，不猜。
+            ("Bytes", "fromList") => {
+                let (code, ty) = rendered
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "Bytes.fromList 需要一个 List<Integer> 实参".to_string())?;
+                if ty != "%hi_ilist" {
+                    return Err(format!(
+                        "Bytes.fromList 需要 List<Integer>（得到 {ty}）；先用 List<Integer> 收集再转换"
+                    ));
+                }
+                let (count, items, _) = self.list_parts("%hi_ilist", &code)?;
+                let flag = self.out_param("i32");
+                let length = self.out_param("i64");
+                let data = self.out_param("i8*");
+                let error = self.out_param("i8*");
+                self.declare(
+                    "declare void @hi_bytes_from_ilist_ptr(i64, i64*, i32*, i64*, i8**, i8**)",
+                );
+                self.line(format!(
+                    "call void @hi_bytes_from_ilist_ptr(i64 {count}, i64* {items}, i32* {flag}, i64* {length}, i8** {data}, i8** {error})"
+                ));
+                let out_count = self.load_slot("i64", &length);
+                let pointer = self.load_slot("i8*", &data);
+                let bytes = self.build_sequence(
+                    "%hi_bytes",
+                    &[("i64", &out_count), ("i8*", &pointer)],
+                );
+                (
+                    self.finish_result("%hi_bytes_result", &flag, "%hi_bytes", bytes, &error),
+                    "%hi_bytes_result".to_string(),
+                )
+            }
             // ---- Fs：四个返回 Result<…> 的入口（失败语义全部在运行时里） ----
             ("Fs", "read") => {
                 let path = self.builtin_arg(&rendered, 0, "i8*", "Fs.read 需要一个路径实参")?;
@@ -15918,7 +15988,47 @@ impl<'a> Generator<'a> {
                 ]), "%hi_str_result".to_string()))
             }
             ("%hi_bytes", "clone") => Ok((receiver_code, "%hi_bytes".to_string())),
-            ("%hi_bytes", "to" | "toList") => Err("Bytes 的 hex / base64 / toList 尚未实现（ADR 0044 P0 只落 length / isEmpty / get / slice / concat / text / bytes 与相等）".to_string()),
+            // `b.to(.hex)` / `b.to(.base64)`（ADR 0044 D2）：只读选项名，不把它当值求值。
+            // 运行时入口按字段收（0019：聚合不按值跨 ABI），语义在 `cbackend_runtime.c`。
+            ("%hi_bytes", "to") => {
+                let option = self.method_option(args, 0, "to")?;
+                let (len, data) = self.bytes_parts(&receiver_code);
+                let function = match option.as_str() {
+                    "hex" => "hi_bytes_to_hex_fields",
+                    "base64" => "hi_bytes_to_base64_fields",
+                    other => {
+                        return Err(format!(
+                            "Bytes.to 不认识 .{other}（只支持 .hex / .base64）"
+                        ))
+                    }
+                };
+                self.declare(&format!("declare i8* @{function}(i64, i8*)"));
+                let out = self.temp();
+                self.line(format!(
+                    "{out} = call i8* @{function}(i64 {len}, i8* {data})"
+                ));
+                Ok((out, "i8*".to_string()))
+            }
+            // 迁移口：`b.toList() -> List<Integer>`（ADR 0044 D2 / D8）。
+            // 运行时按出参给（长度 + 元素数组），这里组装 `%hi_ilist`。
+            ("%hi_bytes", "toList") => {
+                let (len, data) = self.bytes_parts(&receiver_code);
+                let out_len = self.out_param("i64");
+                let out_items = self.out_param("i64**");
+                self.declare("declare void @hi_bytes_to_ilist_fields(i64, i8*, i64*, i64**)");
+                self.line(format!(
+                    "call void @hi_bytes_to_ilist_fields(i64 {len}, i8* {data}, i64* {out_len}, i64** {out_items})"
+                ));
+                let count = self.load_slot("i64", &out_len);
+                let items = self.load_slot("i64**", &out_items);
+                Ok((
+                    self.build_sequence(
+                        "%hi_ilist",
+                        &[("i64", &count), ("i64*", &items)],
+                    ),
+                    "%hi_ilist".to_string(),
+                ))
+            }
             // ---- 文本 ----
             ("i8*", "split") => {
                 let separator = self.method_arg(args, 0, "split 需要分隔符")?;

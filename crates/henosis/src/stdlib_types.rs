@@ -52,8 +52,45 @@ pub fn return_type_text(signature: &str) -> Option<&str> {
 /// 新增条目要同上：先用两个后端的手写表比对出偏差，再把成因写在这段注释里。
 pub const BACKEND_ONLY: &[&str] = &[];
 
+/// **临时**：`Bytes` 的静态构造入口（ADR 0044 D2）。
+///
+/// 与 `check::BYTES_MEMBERS` 是同一批工作留下的**同一性质**的临时事实源：
+/// `docs/stdlib/core/bytes.md` 还没落地，而下面两件事都必须问「共享事实源」——
+///
+/// 1. `?` 的传播载荷（`propagated_result_ty`）：问不到就退回占位名
+///    `Ty::Named("Result")`，两个后端于是各猜一次（猜出 `hi_result` / `%hi_result`，
+///    而 `Bytes` 载荷要的是 `hi_bytes_result` / `%hi_bytes_result`）；
+/// 2. `let b = Bytes.fromHex(s)` 这类槽的**初值类型**（`builtin_member_ty`）。
+///
+/// `bytes.md` 落地、生成表接管之后，把这张表与 `check.rs` 的同名临时表一起删掉。
+pub const BYTES_STATIC_SIGNATURES: &[(&str, &str)] = &[
+    ("fromHex", "Bytes.fromHex(s: String) -> Result<Bytes, Text>"),
+    (
+        "fromBase64",
+        "Bytes.fromBase64(s: String) -> Result<Bytes, Text>",
+    ),
+    (
+        "fromList",
+        "Bytes.fromList(xs: List<Integer>) -> Result<Bytes, Text>",
+    ),
+];
+
+/// 查临时表（`Bytes` 之外一律返回 `None`）。
+fn bytes_static_signature(owner: &str, name: &str) -> Option<&'static str> {
+    if owner != "Bytes" {
+        return None;
+    }
+    BYTES_STATIC_SIGNATURES
+        .iter()
+        .find(|(member, _)| *member == name)
+        .map(|(_, signature)| *signature)
+}
+
 /// 内建成员的返回类型（查生成的签名表）。
 pub fn member_return_ty(owner: &str, name: &str) -> Option<Ty> {
+    if let Some(signature) = bytes_static_signature(owner, name) {
+        return Some(ty_of_return_text(return_type_text(signature)?));
+    }
     let rows = crate::stdlib_members::members_of(owner)?;
     let signature = rows
         .iter()
@@ -72,6 +109,9 @@ pub fn member_return_ty(owner: &str, name: &str) -> Option<Ty> {
 /// 所以分工是：**「文档说了什么」由这里提供**（一份事实源），
 /// **「这个返回类型在我的后端里长什么样」由后端翻译**（各家一份，可验证）。
 pub fn member_return_text(owner: &str, name: &str) -> Option<&'static str> {
+    if let Some(signature) = bytes_static_signature(owner, name) {
+        return return_type_text(signature);
+    }
     let rows = crate::stdlib_members::members_of(owner)?;
     let signature = rows
         .iter()

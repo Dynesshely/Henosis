@@ -6339,12 +6339,23 @@ impl Generator {
                 ("hi_bytes", "clone") => value.clone(),
                 // `b.text()`：严格 UTF-8 解码，非法序列是 `Err(Text)`（ADR 0044 D7）
                 ("hi_bytes", "text") => format!("hi_bytes_to_text({value})"),
-                ("hi_bytes", "to" | "toList") => {
-                    return Err(
-                        "Bytes 的 hex / base64 / toList 尚未实现（ADR 0044 P0 只落 length / isEmpty / get / slice / concat / text / bytes 与相等）"
-                            .to_string(),
-                    )
+                // `b.to(.hex)` / `b.to(.base64)`（ADR 0044 D2）：选项名与
+                // `Text.to(.upper)` 同一条形态（IR 里是去点号的 `Literal::Text`）。
+                // 运行时入口分两种：按值（C 内联，只求值一次接收者）/ 按字段（LLVM）。
+                ("hi_bytes", "to") => {
+                    let option = arg0.trim_matches('"').trim_start_matches('.');
+                    match option {
+                        "hex" => format!("hi_bytes_to_hex({value})"),
+                        "base64" => format!("hi_bytes_to_base64({value})"),
+                        other => {
+                            return Err(format!(
+                                "Bytes.to 不认识 .{other}（只支持 .hex / .base64）"
+                            ))
+                        }
+                    }
                 }
+                // 迁移口：`b.toList() -> List<Integer>`（ADR 0044 D2 / D8）。
+                ("hi_bytes", "toList") => format!("hi_bytes_to_ilist({value})"),
                 // `JsonError`：`e.message()` 是 `e.message` 字段，`e.path` 也是字段。
                 // 旧路径同一结论（cbackend 的 `json_errors` 分支）。
                 ("hi_json_error", "message") => format!("{value}.message"),
@@ -12652,6 +12663,10 @@ impl Generator {
             ("hi_bytes", "get") => Some("hi_opt_int"),
             ("hi_bytes", "isEmpty") => Some("int"),
             ("hi_bytes", "text") => Some("hi_str_result"),
+            // `b.to(.hex)` / `b.to(.base64)` 是 Text；`b.toList()` 是
+            // `List<Integer>` 的稠密表示 `hi_ilist`（ADR 0044 D2）。
+            ("hi_bytes", "to") => Some("const char*"),
+            ("hi_bytes", "toList") => Some("hi_ilist"),
             ("const char*", "bytes") => Some("hi_bytes"),
             // 列表聚合终结子（`list.md` 的 27 / 30 / 32 / 33 行）：返回类型
             // **跟随元素类型**，文档写 `T?` / `Number`，共享表（按文档原文翻 C 类型）
@@ -12928,6 +12943,40 @@ impl Generator {
             ("Math", "isPrime") => format!("hi_math_is_prime({arg0})"),
             ("Math", "primes") => format!("hi_math_primes({arg0})"),
             ("Math", "pow") => format!("pow((double)({arg0}), (double)({arg1}))"),
+            // ---- Bytes（ADR 0044 D2 的构造入口）----
+            // 三者都返回 `Result<Bytes, Text>`（聚合 `hi_bytes_result`）；
+            // 语义与错误文案在运行时里，与解释器 `eval.rs` 逐字一致。
+            // 形状不对时**在生成期明确拒绝**，不让 clang 用一句
+            // 「incompatible type」替我们解释（ADR 0044 §十一：不支持的形状明确拒绝）。
+            ("Bytes", "fromHex") | ("Bytes", "fromBase64") => {
+                let entry = if name == "fromHex" {
+                    "hi_bytes_from_hex"
+                } else {
+                    "hi_bytes_from_base64"
+                };
+                if let Some(argument) = args.first() {
+                    // 已知类型时**在生成期**拒绝（不让 clang 用一句 incompatible type
+                    // 替我们解释）；推不出类型时放行，交给 clang 的同一处检查。
+                    if let Some(ctype) = self.value_ctype_opt(&argument.value) {
+                        if !ctype.ends_with("char*") {
+                            return Err(format!("Bytes.{name} 需要 Text（得到 {ctype}）"));
+                        }
+                    }
+                }
+                format!("{entry}({arg0})")
+            }
+            ("Bytes", "fromList") => {
+                if let Some(argument) = args.first() {
+                    if let Some(ctype) = self.value_ctype_opt(&argument.value) {
+                        if ctype != "hi_ilist" {
+                            return Err(format!(
+                                "Bytes.fromList 需要 List<Integer>（得到 {ctype}）；先收集成 List<Integer> 再转换"
+                            ));
+                        }
+                    }
+                }
+                format!("hi_bytes_from_ilist({arg0})")
+            }
             // ---- Fs ----
             ("Fs", "read") => format!("hi_fs_read({arg0})"),
             ("Fs", "readBytes") => format!("hi_fs_read_bytes({arg0})"),
@@ -13289,6 +13338,10 @@ impl Generator {
             ("Math", "isPrime") => Some("int"),
             ("Math", "primes") => Some("hi_ilist"),
             ("Math", "pow") => Some("hi_float"),
+            // ---- Bytes ----
+            ("Bytes", "fromHex") | ("Bytes", "fromBase64") | ("Bytes", "fromList") => {
+                Some("hi_bytes_result")
+            }
             // ---- Fs ----
             ("Fs", "read") => Some("hi_str_result"),
             ("Fs", "readBytes") => Some("hi_bytes_result"),

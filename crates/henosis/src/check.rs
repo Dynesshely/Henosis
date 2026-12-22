@@ -4998,6 +4998,8 @@ fn builtin_member_vty(receiver: &Vty, member: &str) -> Vty {
         (Vty::Bytes, "slice" | "concat" | "clone") => Vty::Bytes,
         (Vty::Bytes, "text") => Vty::Result(Box::new(Vty::Text), Box::new(Vty::Text)),
         (Vty::Bytes, "toList") => Vty::List(Box::new(Vty::Int)),
+        // `b.to(.hex)` / `b.to(.base64)` 都是文本（ADR 0044 D2）
+        (Vty::Bytes, "to") => Vty::Text,
         // Text → Bytes 的显式入口（全函数，UTF-8 编码）
         (Vty::Text, "bytes") => Vty::Bytes,
         (Vty::List(inner), "get") => (**inner).clone(),

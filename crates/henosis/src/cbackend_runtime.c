@@ -4,6 +4,8 @@
 #include <math.h>
 #include <errno.h>
 #include <limits.h>
+/* Bytes 编解码的错误文案要用可变参数拼（ADR 0044 D2 的「说明第一个非法位置」）。 */
+#include <stdarg.h>
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -3793,6 +3795,74 @@ static const char *hi_os_error_text(long code) {
 
 #endif
 
+/* ---- 严格 UTF-8 校验（**唯一实现**）----
+ *
+ * 合法返回 -1，非法返回**第一个非法字节的下标**。拒绝过长编码、代理区
+ * （U+D800–U+DFFF）与 > U+10FFFF——与 Rust 的 `str::from_utf8` 同口径。
+ * 下标口径也与 Rust 的 `Utf8Error::valid_up_to()` 一致：报的是这段非法序列的
+ * **起始**（非法首字节 / 断掉的续字节 / 被截断的序列都报它的 lead 字节位置），
+ * 不是出错的续字节。
+ *
+ * 两个调用方：`Fs.read`（文本语义，非法即 Err）与 `Bytes.text()`（严格解码）。
+ * **必须只有这一份**：两处各写一遍，同一个文件在 `Fs.read` 与 `b.text()`
+ * 上迟早会得到不同结论（ADR 0044 D1 的严格方向）。 */
+static hi_int hi_utf8_error_at(hi_int len, const unsigned char *data) {
+    hi_int i = 0;
+    while (i < len) {
+        unsigned char lead = data[i];
+        hi_int need;
+        unsigned int code;
+        if (lead < 0x80) {
+            i += 1;
+            continue;
+        } else if ((lead & 0xe0) == 0xc0) {
+            need = 1;
+            code = lead & 0x1f;
+        } else if ((lead & 0xf0) == 0xe0) {
+            need = 2;
+            code = lead & 0x0f;
+        } else if ((lead & 0xf8) == 0xf0) {
+            need = 3;
+            code = lead & 0x07;
+        } else {
+            return i;
+        }
+        if (i + need >= len) {
+            return i;
+        }
+        for (hi_int k = 1; k <= need; k++) {
+            unsigned char next = data[i + k];
+            if ((next & 0xc0) != 0x80) return i;
+            code = (code << 6) | (next & 0x3f);
+        }
+        if (need == 1 && code < 0x80) return i;
+        if (need == 2 && code < 0x800) return i;
+        if (need == 3 && code < 0x10000) return i;
+        if (code > 0x10ffff) return i;
+        if (code >= 0xd800 && code <= 0xdfff) return i;
+        i += need + 1;
+    }
+    return -1;
+}
+
+/* `Fs.read` 遇到非法 UTF-8 的载荷：与解释器**逐字同一条文案**。
+ *
+ * 解释器走 `std::fs::read_to_string`，失败时 `fs.rs::read` 拼的是
+ * `读取失败 <path>: {e}`，而 Rust 的 `{e}` 正是
+ * `stream did not contain valid UTF-8`。原生侧照抄这一句：
+ * 换一句更"友好"的话就不再是「与解释器一致」（ADR 0044 D1 / D7）。
+ * 载荷从 arena 取：错误字符串的生命周期与运行边界一致，不会像 fmt 槽那样被下一次
+ * 插值覆盖。 */
+static const char *hi_fs_invalid_utf8(const char *path) {
+    static const char prefix[] = "读取失败 ";
+    static const char detail[] = ": stream did not contain valid UTF-8";
+    if (path == NULL) path = "";
+    size_t need = sizeof prefix - 1 + strlen(path) + sizeof detail;
+    char *message = (char *)hi_run_alloc((hi_int)need);
+    snprintf(message, need, "%s%s%s", prefix, path, detail);
+    return message;
+}
+
 static const char *hi_fs_fail(const char *prefix, const char *path, long code) {
     const char *detail = hi_os_error_text(code);
     char *slot = hi_fmt_begin();
@@ -3836,6 +3906,13 @@ void hi_fs_read_ptr(const char *path, int *is_err, const char **value, const cha
     }
     CloseHandle(handle);
     buffer[used] = '\0';
+    /* 文本语义：非法 UTF-8 是 Err，**不做有损替换**（与解释器 `std::fs::read_to_string` 同口径）。 */
+    if (hi_utf8_error_at((hi_int)used, (const unsigned char *)buffer) >= 0) {
+        free(buffer);
+        *is_err = 1;
+        *error = hi_fs_invalid_utf8(path);
+        return;
+    }
     *value = buffer;
 #else
     FILE *file = fopen(path, "rb");
@@ -3862,6 +3939,13 @@ void hi_fs_read_ptr(const char *path, int *is_err, const char **value, const cha
     }
     fclose(file);
     buffer[used] = '\0';
+    /* 同 Windows 分支：非法 UTF-8 返回与解释器同一句 Err。 */
+    if (hi_utf8_error_at((hi_int)used, (const unsigned char *)buffer) >= 0) {
+        free(buffer);
+        *is_err = 1;
+        *error = hi_fs_invalid_utf8(path);
+        return;
+    }
     *value = buffer;
 #endif
 }
@@ -4922,54 +5006,15 @@ void hi_fmt_bytes(char *slot, hi_int len, const unsigned char *data) {
     text[used] = '\0';
     hi_fmt_append(slot, text);
 }
-/* 严格 UTF-8 解码的校验：合法返回 -1，非法返回**第一个非法字节的下标**。
- * 拒绝过长编码、代理区（U+D800–U+DFFF）与 > U+10FFFF——与 Rust 的 `str::from_utf8` 同口径。
- * 下标口径也与 Rust 的 `Utf8Error::valid_up_to()` 一致：报的是这段非法序列的**起始**
- * （非法首字节 / 断掉的续字节 / 被截断的序列都报它的 lead 字节位置），不是出错的续字节。 */
-static hi_int hi_bytes_utf8_error_at(hi_bytes value) {
-    hi_int i = 0;
-    while (i < value.len) {
-        unsigned char lead = value.data[i];
-        hi_int need;
-        unsigned int code;
-        if (lead < 0x80) {
-            i += 1;
-            continue;
-        } else if ((lead & 0xe0) == 0xc0) {
-            need = 1;
-            code = lead & 0x1f;
-        } else if ((lead & 0xf0) == 0xe0) {
-            need = 2;
-            code = lead & 0x0f;
-        } else if ((lead & 0xf8) == 0xf0) {
-            need = 3;
-            code = lead & 0x07;
-        } else {
-            return i;
-        }
-        if (i + need >= value.len) {
-            return i;
-        }
-        for (hi_int k = 1; k <= need; k++) {
-            unsigned char next = value.data[i + k];
-            if ((next & 0xc0) != 0x80) return i;
-            code = (code << 6) | (next & 0x3f);
-        }
-        if (need == 1 && code < 0x80) return i;
-        if (need == 2 && code < 0x800) return i;
-        if (need == 3 && code < 0x10000) return i;
-        if (code > 0x10ffff) return i;
-        if (code >= 0xd800 && code <= 0xdfff) return i;
-        i += need + 1;
-    }
-    return -1;
-}
-
 /* `b.text()`：严格 UTF-8 解码。非法序列返回 Err(Text)，不做替换字符解码（ADR 0044 D1 / D7）。
- * 载荷是 `hi_str_result`（is_err / value / error），与 `Json.stringify` 同一形状。 */
+ * 载荷是 `hi_str_result`（is_err / value / error），与 `Json.stringify` 同一形状。
+ *
+ * 校验器 `hi_utf8_error_at` 定义在本文件前半（`hi_fs_read_ptr` 之前）：
+ * `Fs.read` 的文本语义与 `b.text()` 必须用**同一份**判据，
+ * 否则「非法 UTF-8」会在两条路径上得到不同结论。 */
 hi_str_result hi_bytes_to_text(hi_bytes value) {
     hi_str_result result;
-    hi_int invalid_at = hi_bytes_utf8_error_at(value);
+    hi_int invalid_at = hi_utf8_error_at(value.len, value.data);
     if (invalid_at >= 0) {
         result.is_err = 1;
         result.value = NULL;
@@ -5064,6 +5109,306 @@ int hi_bytes_result_equal(hi_bytes_result a, hi_bytes_result b) {
     if (a.is_err != b.is_err) return 0;
     if (a.is_err) return hi_text_equal(a.error, b.error);
     return hi_bytes_equal(a.value, b.value);
+}
+
+/* ---- Bytes 的文本编码：hex / base64 / List<Integer>（ADR 0044 D2）----
+ *
+ * 语义的**权威实现**在解释器（`eval.rs` 的 `bytes_from_hex` /
+ * `bytes_from_base64` / `bytes_with_list` / `bytes_to_hex` / `bytes_to_base64`），
+ * 这里逐字复刻：连错误文案都是同一句，三路对拍才不会被「C 少了半句括号」带偏。
+ *
+ * 传参形状（0019：聚合不按值跨 ABI）：
+ *   - `_ptr` / `_fields` 入口只收发标量，供 LLVM 侧按字段 / 出参调用；
+ *   - 不带后缀的入口按值收发聚合，供 C 后端直接内联（同一份 TU，不存在 ABI 问题）。
+ *
+ * 约束（ADR 0044 D2 / D7）：非法输入一律 `Err(Text)`，
+ * **绝不**返回截断 / 替换过的字节；`to(.hex)` 小写无前缀，`to(.base64)` 带补位。
+ */
+static const char *hi_bytes_message(const char *format, ...) {
+    char *message = (char *)hi_run_alloc(192);
+    va_list arguments;
+    va_start(arguments, format);
+    vsnprintf(message, 192, format, arguments);
+    va_end(arguments);
+    return message;
+}
+
+static int hi_hex_digit(unsigned char byte) {
+    if (byte >= '0' && byte <= '9') return byte - '0';
+    if (byte >= 'a' && byte <= 'f') return byte - 'a' + 10;
+    if (byte >= 'A' && byte <= 'F') return byte - 'A' + 10;
+    return -1;
+}
+
+void hi_bytes_from_hex_ptr(const char *text, int *is_err, hi_int *len,
+                           const unsigned char **data, const char **error) {
+    *is_err = 0;
+    *len = 0;
+    *data = NULL;
+    *error = NULL;
+    if (text == NULL) text = "";
+    size_t size = strlen(text);
+    if (size % 2 != 0) {
+        *is_err = 1;
+        *error = hi_bytes_message(
+            "Bytes.fromHex：十六进制数字的个数必须是偶数（实际 %lld）", (long long)size);
+        return;
+    }
+    hi_bytes out = hi_bytes_alloc((hi_int)(size / 2));
+    for (size_t i = 0; i < size; i += 2) {
+        int high = hi_hex_digit((unsigned char)text[i]);
+        if (high < 0) {
+            *is_err = 1;
+            *error = hi_bytes_message("Bytes.fromHex：第 %lld 个字节不是十六进制数字",
+                                      (long long)i);
+            return;
+        }
+        int low = hi_hex_digit((unsigned char)text[i + 1]);
+        if (low < 0) {
+            *is_err = 1;
+            *error = hi_bytes_message("Bytes.fromHex：第 %lld 个字节不是十六进制数字",
+                                      (long long)(i + 1));
+            return;
+        }
+        ((unsigned char *)out.data)[i / 2] = (unsigned char)((high << 4) | low);
+    }
+    *len = out.len;
+    *data = out.data;
+}
+
+static const char hi_base64_table[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static int hi_base64_value(unsigned char byte) {
+    if (byte >= 'A' && byte <= 'Z') return byte - 'A';
+    if (byte >= 'a' && byte <= 'z') return byte - 'a' + 26;
+    if (byte >= '0' && byte <= '9') return byte - '0' + 52;
+    if (byte == '+') return 62;
+    if (byte == '/') return 63;
+    return -1;
+}
+
+/* RFC 4648 标准字母表、**要求补位**、拒绝非规范的多余位（与解释器同一套判据）。 */
+void hi_bytes_from_base64_ptr(const char *text, int *is_err, hi_int *len,
+                              const unsigned char **data, const char **error) {
+    *is_err = 0;
+    *len = 0;
+    *data = NULL;
+    *error = NULL;
+    if (text == NULL) text = "";
+    size_t size = strlen(text);
+    if (size % 4 != 0) {
+        *is_err = 1;
+        *error = hi_bytes_message(
+            "Bytes.fromBase64：Base64 文本长度必须是 4 的倍数（实际 %lld）", (long long)size);
+        return;
+    }
+    if (size == 0) {
+        hi_bytes empty = hi_bytes_alloc(0);
+        *len = empty.len;
+        *data = empty.data;
+        return;
+    }
+    /* 补位只能是**末尾连续**的一段、且最多两个：先数出长度再逐字节校验。
+     * 不先定形状的话，`"ab=c"` 这种「'=' 在倒数第二位、末位却是数据」会被当成
+     * pad=1 去查多余位，报出一句与事实无关的文案（同一条判据在 `eval.rs` 里）。 */
+    size_t pad = 0;
+    while (pad < size && text[size - 1 - pad] == '=') pad++;
+    if (pad > 2) {
+        *is_err = 1;
+        *error = hi_bytes_message("Bytes.fromBase64：第 %lld 个字节的 '=' 不在补位位置",
+                                  (long long)(size - pad));
+        return;
+    }
+    for (size_t i = 0; i < size; i++) {
+        unsigned char byte = (unsigned char)text[i];
+        if (byte == '=') {
+            if (i < size - pad) {
+                *is_err = 1;
+                *error = hi_bytes_message("Bytes.fromBase64：第 %lld 个字节的 '=' 不在补位位置",
+                                          (long long)i);
+                return;
+            }
+            continue;
+        }
+        if (hi_base64_value(byte) < 0) {
+            *is_err = 1;
+            *error = hi_bytes_message("Bytes.fromBase64：第 %lld 个字节不是 Base64 字符",
+                                      (long long)i);
+            return;
+        }
+    }
+    if (pad == 2) {
+        int value = hi_base64_value((unsigned char)text[size - 3]);
+        if (value < 0 || (value & 0x0f) != 0) {
+            *is_err = 1;
+            *error = hi_bytes_message("Bytes.fromBase64：末尾补位的多余位不为 0");
+            return;
+        }
+    } else if (pad == 1) {
+        int value = hi_base64_value((unsigned char)text[size - 2]);
+        if (value < 0 || (value & 0x03) != 0) {
+            *is_err = 1;
+            *error = hi_bytes_message("Bytes.fromBase64：末尾补位的多余位不为 0");
+            return;
+        }
+    }
+    size_t out_size = size / 4 * 3 - pad;
+    hi_bytes out = hi_bytes_alloc((hi_int)out_size);
+    size_t write = 0;
+    for (size_t group = 0; group < size; group += 4) {
+        int v0 = hi_base64_value((unsigned char)text[group]);
+        int v1 = hi_base64_value((unsigned char)text[group + 1]);
+        int v2 = hi_base64_value((unsigned char)text[group + 2]);
+        int v3 = hi_base64_value((unsigned char)text[group + 3]);
+        if (v0 < 0) v0 = 0;
+        if (v1 < 0) v1 = 0;
+        if (v2 < 0) v2 = 0;
+        if (v3 < 0) v3 = 0;
+        if (write < out_size) ((unsigned char *)out.data)[write++] =
+            (unsigned char)((v0 << 2) | (v1 >> 4));
+        if (write < out_size) ((unsigned char *)out.data)[write++] =
+            (unsigned char)(((v1 & 0x0f) << 4) | (v2 >> 2));
+        if (write < out_size) ((unsigned char *)out.data)[write++] =
+            (unsigned char)(((v2 & 0x03) << 6) | v3);
+    }
+    *len = out.len;
+    *data = out.data;
+}
+
+/* 迁移口：`Bytes.fromList(List<Integer>)`，逐个校验 0..255（ADR 0044 D2 / D8）。 */
+void hi_bytes_from_ilist_ptr(hi_int count, const hi_int *items, int *is_err, hi_int *len,
+                             const unsigned char **data, const char **error) {
+    *is_err = 0;
+    *len = 0;
+    *data = NULL;
+    *error = NULL;
+    if (count < 0) count = 0;
+    for (hi_int i = 0; i < count; i++) {
+        if (items[i] < 0 || items[i] > 255) {
+            *is_err = 1;
+            *error = hi_bytes_message(
+                "Bytes.fromList：第 %lld 个元素 %lld 不在 0-255 范围内",
+                (long long)i, (long long)items[i]);
+            return;
+        }
+    }
+    hi_bytes out = hi_bytes_alloc(count);
+    for (hi_int i = 0; i < count; i++) {
+        ((unsigned char *)out.data)[i] = (unsigned char)items[i];
+    }
+    *len = out.len;
+    *data = out.data;
+}
+
+/* `b.to(.hex)`：小写、无分隔、无前缀。 */
+const char *hi_bytes_to_hex_fields(hi_int len, const unsigned char *data) {
+    static const char digits[] = "0123456789abcdef";
+    hi_int size = len > 0 ? len : 0;
+    char *text = (char *)hi_run_alloc(size * 2 + 1);
+    for (hi_int i = 0; i < size; i++) {
+        text[i * 2] = digits[data[i] >> 4];
+        text[i * 2 + 1] = digits[data[i] & 0x0f];
+    }
+    text[size * 2] = '\0';
+    return text;
+}
+
+/* `b.to(.base64)`：标准字母表、带补位。 */
+const char *hi_bytes_to_base64_fields(hi_int len, const unsigned char *data) {
+    hi_int size = len > 0 ? len : 0;
+    hi_int out_len = (size + 2) / 3 * 4;
+    char *text = (char *)hi_run_alloc(out_len + 1);
+    hi_int write = 0;
+    hi_int index = 0;
+    while (index + 3 <= size) {
+        unsigned int block = ((unsigned int)data[index] << 16) |
+                             ((unsigned int)data[index + 1] << 8) |
+                             (unsigned int)data[index + 2];
+        text[write++] = hi_base64_table[(block >> 18) & 0x3f];
+        text[write++] = hi_base64_table[(block >> 12) & 0x3f];
+        text[write++] = hi_base64_table[(block >> 6) & 0x3f];
+        text[write++] = hi_base64_table[block & 0x3f];
+        index += 3;
+    }
+    if (size - index == 1) {
+        unsigned int block = (unsigned int)data[index] << 16;
+        text[write++] = hi_base64_table[(block >> 18) & 0x3f];
+        text[write++] = hi_base64_table[(block >> 12) & 0x3f];
+        text[write++] = '=';
+        text[write++] = '=';
+    } else if (size - index == 2) {
+        unsigned int block = ((unsigned int)data[index] << 16) |
+                             ((unsigned int)data[index + 1] << 8);
+        text[write++] = hi_base64_table[(block >> 18) & 0x3f];
+        text[write++] = hi_base64_table[(block >> 12) & 0x3f];
+        text[write++] = hi_base64_table[(block >> 6) & 0x3f];
+        text[write++] = '=';
+    }
+    text[write] = '\0';
+    return text;
+}
+
+/* `b.toList() -> List<Integer>`：每个元素 0..255，显式 O(n)。 */
+void hi_bytes_to_ilist_fields(hi_int len, const unsigned char *data, hi_int *out_len,
+                              const hi_int **out_items) {
+    hi_int size = len > 0 ? len : 0;
+    hi_int *items = (hi_int *)hi_run_alloc(sizeof(hi_int) * (size > 0 ? size : 1));
+    for (hi_int i = 0; i < size; i++) {
+        items[i] = (hi_int)data[i];
+    }
+    *out_len = size;
+    *out_items = items;
+}
+
+/* ---- 按值的便捷入口（C 后端内联用；只求值一次接收者） ---- */
+
+hi_bytes_result hi_bytes_from_hex(const char *text) {
+    hi_bytes_result result;
+    hi_int len = 0;
+    const unsigned char *data = NULL;
+    hi_bytes_from_hex_ptr(text, &result.is_err, &len, &data, &result.error);
+    result.value.len = len;
+    result.value.data = data;
+    return result;
+}
+
+hi_bytes_result hi_bytes_from_base64(const char *text) {
+    hi_bytes_result result;
+    hi_int len = 0;
+    const unsigned char *data = NULL;
+    hi_bytes_from_base64_ptr(text, &result.is_err, &len, &data, &result.error);
+    result.value.len = len;
+    result.value.data = data;
+    return result;
+}
+
+hi_bytes_result hi_bytes_from_ilist(hi_ilist items) {
+    hi_bytes_result result;
+    hi_int len = 0;
+    const unsigned char *data = NULL;
+    hi_bytes_from_ilist_ptr(items.len, items.items, &result.is_err, &len, &data, &result.error);
+    result.value.len = len;
+    result.value.data = data;
+    return result;
+}
+
+const char *hi_bytes_to_hex(hi_bytes value) {
+    return hi_bytes_to_hex_fields(value.len, value.data);
+}
+
+const char *hi_bytes_to_base64(hi_bytes value) {
+    return hi_bytes_to_base64_fields(value.len, value.data);
+}
+
+hi_ilist hi_bytes_to_ilist(hi_bytes value) {
+    hi_ilist list;
+    hi_int len = 0;
+    const hi_int *items = NULL;
+    hi_bytes_to_ilist_fields(value.len, value.data, &len, &items);
+    list.len = len;
+    list.items = (hi_int *)items;
+    return list;
 }
 
 /* 原始字节读取：与 hi_fs_read 同一组错误文案（读取失败 <path>: <os error>），只是不补 NUL、
